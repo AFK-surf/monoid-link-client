@@ -1,5 +1,6 @@
-///| What may be in a name or a task of a join link, and how a message is shown, by the cases of
-///| `vectors/protocol_vectors.json` (`join_text`, `message_text`), which every implementation tests against.
+///| What may be in a name or a task of a join link, what people are called, and how a message is shown, by the cases of
+///| `vectors/protocol_vectors.json` (`join_text`, `join_name`, `shown_names`, `message_text`), which every implementation
+///| tests against.
 
 import "link_core"
 import "fs"
@@ -35,7 +36,7 @@ fn jx_cleaned(s : String, name : String) -> String {
   c
 }
 
-fn jx_cases(w : World, section : String) -> Array[json::Json] {
+fn jx_section(w : World, section : String) -> json::Json {
   let path = "vectors/protocol_vectors.json"
   let raw = match fs::read_file(w, path) {
     Ok(b) => b
@@ -45,9 +46,40 @@ fn jx_cases(w : World, section : String) -> Array[json::Json] {
     }
   }
   let all = match json::parse(raw.to_string()) { Ok(j) => j; Err(_) => panic("not JSON") }
-  match all.get(section) {
-    Some(t) => match t.get("cases") { Some(json::Json::Array(a)) => a; _ => [] }
-    None => []
+  match all.get(section) { Some(t) => t; None => panic("there is no " + section) }
+}
+
+fn jx_list(j : json::Json, field : String) -> Array[json::Json] {
+  match j.get(field) { Some(json::Json::Array(a)) => a; _ => panic("there is no list of " + field) }
+}
+
+fn jx_cases(w : World, section : String) -> Array[json::Json] {
+  jx_list(jx_section(w, section), "cases")
+}
+
+///| The first `most` texts of a list, all of them for -1.
+fn jx_texts(c : json::Json, field : String, most : Int) -> Array[String] {
+  let mut out : Array[String] = []
+  for j in jx_list(c, field) {
+    if most >= 0 && out.length() == most {
+      break
+    }
+    out.push(match j { json::Json::Str(s) => s; _ => panic("no text in " + field) })
+  }
+  out
+}
+
+fn jx_bytes(c : json::Json, field : String) -> Bytes {
+  match link_core::b64url_decode(jx_text(c, field)) { Ok(b) => b; Err(_) => panic(field + " is not base64url") }
+}
+
+fn jx_says(c : json::Json, r : Result[Unit, link_core::CoreError]) -> Unit {
+  let name = jx_text(c, "name")
+  match (r, c.get("valid")) {
+    (Ok(_), Some(json::Json::Bool(true))) => ()
+    (Err(_), Some(json::Json::Bool(false))) => ()
+    (Ok(_), _) => panic(name + ": taken")
+    (Err(e), _) => panic(name + ": refused, " + link_core::core_error_message(e))
   }
 }
 
@@ -87,6 +119,60 @@ test "whatever a text is made of, cleaned it is empty or valid" {
     jx_cleaned(s, "mix " + x.to_string())
     if x < k * k * k * k {
       jx_cleaned(long + s, "long mix " + x.to_string())
+    }
+  }
+}
+
+test "a person need not have a name, but only an empty one says so" (w : World) {
+  let names = jx_section(w, "join_name")
+  for c in jx_list(names, "cases") {
+    jx_says(c, link_core::validate_join_name(jx_raw(c, "utf8"), "member_name"))
+  }
+  let link = jx_section(w, "join_link")
+  let nonce = jx_bytes(link, "card_nonce")
+  let card_key = jx_bytes(link, "k_card")
+  for c in jx_list(names, "cards") {
+    jx_says(c, match link_core::open_join_card(card_key, jx_bytes(c, "sealed")) {
+      Ok(link_core::JoinCardContent::Chat(card)) => match link_core::seal_join_card(card_key, nonce, card) {
+        Ok(again) => if again == jx_bytes(c, "sealed") { Ok(()) } else { panic("sealed into something else") }
+        Err(e) => Err(e)
+      }
+      Ok(_) => panic("a card of a chat")
+      Err(e) => Err(e)
+    })
+  }
+  let chain = fn(user : String, field : String) -> link_core::VerifiedMemberChain {
+    let entry = jv_ok(link_core::person_entry_from_cbor_bytes(jx_bytes(link, field)), field)
+    link_core::VerifiedMemberChain::{ user_id: user, chain: jv_ok(link_core::replay_person_chain([entry]), field) }
+  }
+  let chains = [
+    chain("11111111-1111-4111-8111-111111111111", "lin_genesis_cbor_signed"),
+    chain("22222222-2222-4222-8222-222222222222", "maya_genesis_cbor_signed"),
+  ]
+  let create = jv_ok(link_core::roster_entry_from_cbor_bytes(jx_bytes(link, "create_cbor_signed")), "create")
+  let open = jv_ok(link_core::roster_entry_from_cbor_bytes(jx_bytes(link, "join_open_cbor_signed")), "join.open")
+  let opened = jv_ok(link_core::apply_roster_entry(jv_ok(link_core::init_roster(create.channel_id, create, chains), "create"), open, chains), "join.open")
+  for c in jx_list(names, "member_joins") {
+    jx_says(c, match link_core::roster_entry_from_cbor_bytes(jx_bytes(c, "cbor_signed")) {
+      Ok(e) => match link_core::apply_roster_entry(opened, e, chains) { Ok(_) => Ok(()); Err(e) => Err(e) }
+      Err(e) => Err(e)
+    })
+  }
+}
+
+test "people are told apart by the names they are shown with" (w : World) {
+  for c in jx_cases(w, "shown_names") {
+    let names = jx_texts(c, "names", -1)
+    let shown = jx_texts(c, "shown", -1)
+    let have = link_core::shown_names(names, jx_text(c, "nameless"), jx_text(c, "open"), jx_text(c, "close"))
+    if have != shown {
+      panic(jx_text(c, "name") + ": shown as " + have.join(" | "))
+    }
+    // Whoever comes later changes nobody's name.
+    for n in 0..<names.length() {
+      if link_core::shown_names(jx_texts(c, "names", n), jx_text(c, "nameless"), jx_text(c, "open"), jx_text(c, "close")) != jx_texts(c, "shown", n) {
+        panic(jx_text(c, "name") + ": a name changed when " + n.to_string() + " were in and one more came")
+      }
     }
   }
 }

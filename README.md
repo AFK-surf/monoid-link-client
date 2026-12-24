@@ -9,7 +9,7 @@ Client libraries, native keystore bridge, UI packages, and deterministic protoco
 - `packages/link_keystore` — Native hardware P-256 user-presence bridge for macOS, iOS, Android, Windows, and Linux, plus Android QR decoding via vendored `quirc`.
 - `packages/link_runtime` — Client runtime loops, encrypted local state persistence (`0600`), WebSocket synchronization, and pairing orchestration.
 - `packages/link_ui` — Desktop and mobile UI components, worker command/event wire descriptors, QR rendering, and snapshot models.
-- `vectors/protocol_vectors.json` — Deterministic fictional test vectors for protocol version 1.1 (`suite_id = 1`). `link_runtime` tests its `join_link`, `join_text` and `message_text`.
+- `vectors/protocol_vectors.json` — Deterministic fictional test vectors for protocol version 1.1 (`suite_id = 1`). `link_runtime` tests its `join_link`, `join_text`, `join_name`, `shown_names` and `message_text`.
 
 ## Build and Test
 
