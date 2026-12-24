@@ -5,7 +5,7 @@
 //   AIs left in a chat that is over. They go first, as whoever is still in the chat can let an AI in again after each
 //   change. The key that comes with their removal is not given to an AI they brought.
 // - What is under way is kept on this device until it is done, and gone on with at every sync. Until the person is out,
-//   the chat says that they are not (`going_words_native`), also after the app is opened anew.
+//   the chat says that they are not (`undone_native`), also after the app is opened anew.
 // - Whose an AI is, is who let it in by the signed list (`admitted_by_root_id`), never who they say invited it.
 // - Whoever made a chat removes people and any AI for as long as they are in it. Everybody else removes their own AI, and
 //   leaves.
@@ -101,7 +101,7 @@ fn sign_change_after_native(
 ) -> Result[ListEntry, String] {
   let id = match load_json_state_checked(world, cfg.home_dir, "identity")? {
     Some(j) => j
-    None => return Err("缺少本地身份")
+    None => return Err("no identity on this device")
   }
   let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
   let sk_sign = b64url_decode(id.get_str("sk_device_sign").unwrap_or(""))?
@@ -246,7 +246,7 @@ fn kick_agents_native(
       if is_out_of_list_native(list, lid) {
         wipe_change_native(last)
         last = None
-        emit(link_ui::Ev::LinkDisconnected(lid))
+        emit(link_ui::Ev::LinkDisconnected(channel_id, lid))
         break
       }
       let change = if is_in_list_native(list, lid) { ListChange::RemoveAi(lid) } else { ListChange::WithdrawInvite(lid) }
@@ -254,12 +254,12 @@ fn kick_agents_native(
         Ok(done) => {
           wipe_change_native(last)
           last = Some(done)
-          emit(link_ui::Ev::LinkDisconnected(lid))
+          emit(link_ui::Ev::LinkDisconnected(channel_id, lid))
           break
         }
         // (an invite withdrawn already)
         Err(FetchOpError::Other(410, _)) if change is ListChange::WithdrawInvite(_) => {
-          emit(link_ui::Ev::LinkDisconnected(lid))
+          emit(link_ui::Ev::LinkDisconnected(channel_id, lid))
           break
         }
         Err(e) => {
@@ -309,7 +309,7 @@ fn kick_and_rotate_agents_native(
 ) -> Result[(Int64, Bytes, Int64, Bytes, Int64, Bytes), String] {
   match kick_agents_native(world, cfg, channel_id, kick_link_ids, info_j, roster, emit)? {
     Some(d) => Ok((d.epoch, d.key, d.roster_seq, d.head, d.anchor_seq, d.anchor_hash))
-    None => Err("聊天刚刚有变化，请再试一次")
+    None => Err("another device did the last of it")
   }
 }
 
@@ -438,7 +438,7 @@ fn go_on_native(world : World, cfg : RelayConfig, channel_id : String, going : G
         Ok(done) => {
           wipe_bytes(done.key)
           match change {
-            ListChange::RemoveAi(lid) => emit(link_ui::Ev::LinkDisconnected(lid))
+            ListChange::RemoveAi(lid) => emit(link_ui::Ev::LinkDisconnected(channel_id, lid))
             ListChange::RemovePerson(_, root) if bytes_eq(root, my_root) => return Ok(GoneOn::Out)
             _ => ()
           }
@@ -505,35 +505,39 @@ fn all_going_native(world : World, home_dir : String) -> Array[(String, Going, B
   out
 }
 
-/// What a chat says at its top while somebody is not out of it yet, or I am not (empty: nothing).
-fn going_words_native(world : World, home_dir : String, channel_id : String, going : Going, offline : Bool) -> String {
+/// What is not done yet of what is under way in a chat.
+fn undone_native(world : World, home_dir : String, channel_id : String, going : Going, offline : Bool) -> link_ui::Undone {
   match going {
     // (their AIs have no key any more: nothing a person has to know of)
-    Going::Remove(who) => if who.out {
-      ""
-    } else {
-      "还没移出" + leaver_name_native(world, home_dir, channel_id, who) + (if offline { "，联网后会接着移出。" } else { "，会自动再试。" })
-    }
-    Going::Leave => if offline { "还没离开，联网后会接着离开。" } else { "还没离开，会自动再试。" }
+    Going::Remove(who) if who.out => link_ui::Undone::Nothing
+    Going::Remove(who) => link_ui::Undone::Remove(leaver_native(world, home_dir, channel_id, who), offline)
+    Going::Leave => link_ui::Undone::Leave(offline)
   }
 }
 
-fn leaver_name_native(world : World, home_dir : String, channel_id : String, who : Leaver) -> String {
-  if who.root.length() == 32 {
-    return name_kept_native(load_room_names_native(world, home_dir, channel_id), who.root)
-  }
-  for k in kept_chats_native(world, home_dir) {
-    if k.get_str("channel_id").unwrap_or("") == channel_id && k.get_str("peer_user_id").unwrap_or("") == who.user_id {
-      return name_or_somebody_native(k.get_str("peer_display_name").unwrap_or(""))
+fn leaver_native(world : World, home_dir : String, channel_id : String, who : Leaver) -> link_ui::Who {
+  let kept = kept_chats_native(world, home_dir)
+  let people = kept_people_native(kept, channel_id)
+  for i in 0..<people.length() {
+    if people[i].user_id == who.user_id {
+      return link_ui::Who::{ people: people, at: i }
     }
   }
-  SOMEBODY
+  if who.root.length() == 32 {
+    return who_kept_native(load_room_names_native(world, home_dir, channel_id), who.root)
+  }
+  for k in kept {
+    if k.get_str("channel_id").unwrap_or("") == channel_id && k.get_str("peer_user_id").unwrap_or("") == who.user_id {
+      return link_ui::Who::named(shown_name_native(k.get_str("peer_display_name").unwrap_or("")))
+    }
+  }
+  link_ui::Who::nobody()
 }
 
 /// Says in every chat what is not done there yet: the page forgets it when an account is shown anew.
 fn say_undone_native(world : World, home_dir : String, emit : (link_ui::Ev) -> Unit) -> Unit {
   for g in all_going_native(world, home_dir) {
-    emit(link_ui::Ev::ChatUndone(g.0, going_words_native(world, home_dir, g.0, g.1, g.2)))
+    emit(link_ui::Ev::ChatUndone(g.0, undone_native(world, home_dir, g.0, g.1, g.2)))
   }
 }
 
@@ -542,12 +546,12 @@ fn go_on_and_say_native(world : World, cfg : RelayConfig, channel_id : String, g
   match go_on_native(world, cfg, channel_id, going, emit) {
     Ok(how) => {
       match (going, how) {
-        (Going::Leave, _) => keep_over_native(world, cfg.home_dir, channel_id, "你离开了这个聊天")
-        (_, GoneOn::NotMine) => emit(link_ui::Ev::StatusNotice(ONLY_ITS_MAKER))
+        (Going::Leave, _) => keep_over_native(world, cfg.home_dir, channel_id, link_ui::ChatEnd::ILeft, ImmArray::new())
+        (_, GoneOn::NotMine) => emit(link_ui::Ev::StatusNotice(link_ui::Notice::OnlyMakerRemoves))
         _ => ()
       }
       let _ = keep_going_native(world, cfg.home_dir, channel_id, None)
-      emit(link_ui::Ev::ChatUndone(channel_id, ""))
+      emit(link_ui::Ev::ChatUndone(channel_id, link_ui::Undone::Nothing))
     }
     Err(e) => {
       log_fault_native(world, "a chat is not left yet, or a person not removed", fetch_op_error_msg(e))
@@ -556,27 +560,25 @@ fn go_on_and_say_native(world : World, cfg : RelayConfig, channel_id : String, g
       for g in all_going_native(world, cfg.home_dir) { if g.0 == channel_id { now = g.1 } }
       let offline = no_answer_native(e)
       let _ = keep_going_native(world, cfg.home_dir, channel_id, Some(now), offline=offline)
-      emit(link_ui::Ev::ChatUndone(channel_id, going_words_native(world, cfg.home_dir, channel_id, now, offline)))
+      emit(link_ui::Ev::ChatUndone(channel_id, undone_native(world, cfg.home_dir, channel_id, now, offline)))
     }
   }
   let _ = catch_up_channel_from_last_seq_native(world, cfg, channel_id, emit)
 }
 
-let ONLY_ITS_MAKER : String = "只有发起聊天的人能移出别人"
-
 /// It is kept before the relay is asked anything, so that it is done in the end even if there is no network now.
 fn remove_person_native(world : World, cfg : RelayConfig, channel_id : String, user_id : String, emit : (link_ui::Ev) -> Unit) -> Unit {
   if user_id == load_auth_user_id_native(world, cfg.home_dir) {
-    return emit(link_ui::Ev::StatusNotice(ONLY_ITS_MAKER))
+    return emit(link_ui::Ev::StatusNotice(link_ui::Notice::OnlyMakerRemoves))
   }
-  begin_native(world, cfg, channel_id, Going::Remove(Leaver::{ user_id: user_id, root: Bytes::new(0), out: false }), "没能移出，请再试一次。", emit)
+  begin_native(world, cfg, channel_id, Going::Remove(Leaver::{ user_id: user_id, root: Bytes::new(0), out: false }), link_ui::Notice::NotRemoved, emit)
 }
 
 fn leave_chat_native(world : World, cfg : RelayConfig, channel_id : String, emit : (link_ui::Ev) -> Unit) -> Unit {
-  begin_native(world, cfg, channel_id, Going::Leave, "没能离开，请再试一次。", emit)
+  begin_native(world, cfg, channel_id, Going::Leave, link_ui::Notice::NotLeft, emit)
 }
 
-fn begin_native(world : World, cfg : RelayConfig, channel_id : String, going : Going, not_kept : String, emit : (link_ui::Ev) -> Unit) -> Unit {
+fn begin_native(world : World, cfg : RelayConfig, channel_id : String, going : Going, not_kept : link_ui::Notice, emit : (link_ui::Ev) -> Unit) -> Unit {
   match keep_going_native(world, cfg.home_dir, channel_id, Some(going)) {
     Ok(_) => go_on_and_say_native(world, cfg, channel_id, going, emit)
     Err(e) => {
@@ -597,14 +599,14 @@ fn go_on_leaving_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -
   }
   // (done meanwhile, by a sync)
   if !any && only.length() > 0 {
-    emit(link_ui::Ev::ChatUndone(only, ""))
+    emit(link_ui::Ev::ChatUndone(only, link_ui::Undone::Nothing))
   }
 }
 
 /// In a chat that is over, as somebody left it, the AIs that are mine to remove stop too. Read from the signed list at
 /// every sync, so one that fails is only tried again at the next. Gives whether the list was changed.
 fn stop_ais_when_over_native(world : World, cfg : RelayConfig, channel_id : String, sync : ChannelSyncOutput, emit : (link_ui::Ev) -> Unit) -> Bool {
-  if !sync.roster_read || sync.over.length() == 0 {
+  if !sync.roster_read || sync.over == link_ui::ChatEnd::GoesOn {
     return false
   }
   let left : Array[String] = []

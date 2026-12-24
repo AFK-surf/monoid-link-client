@@ -2,6 +2,7 @@
 // only the parts whose own data came out otherwise are made again, so a field keeps the keys, the caret and a word
 // half composed, and a list stays where it is scrolled.
 
+import "link_core"
 import "signals"
 import "ui"
 import "view"
@@ -84,23 +85,52 @@ fn Page::messages(self : Page, parent : view::View, channel_id : String, row : (
   )
 }
 
-/// (one message a `seq`, and one row a `row`: `merge_messages_ordered`)
+fn is_unreadable(m : ChatMessage) -> Bool {
+  m.row == 0L && m.note is ChatNote::Unread(_)
+}
+
+/// (one message a `seq`, and one row a `row`: `merge_messages_ordered`) Those nobody can read, one after another, are one
+/// line, in the first one's place.
 fn room_messages(cur : UiSnapshot, channel_id : String) -> Array[ChatMessage] {
   let out : Array[ChatMessage] = []
-  for m in cur.messages {
-    if m.channel_id == channel_id {
-      out.push(m)
+  let people = match find_channel(cur, channel_id) { Some(ch) => ch.people; None => ImmArray::new() }
+  let mut lost = 0
+  for said in cur.messages {
+    if said.channel_id == channel_id {
+      let m = ChatMessage::{ ..said, who: said.who.among(people) }
+      lost = if is_unreadable(m) { lost + 1 } else { 0 }
+      if lost > 1 {
+        out[out.length() - 1] = ChatMessage::{ ..out[out.length() - 1], note: ChatNote::Unread(lost) }
+      } else {
+        out.push(m)
+      }
     }
   }
   out
 }
 
+/// Who said it, as it stands over a message.
+pub fn ChatMessage::speaker(self : ChatMessage) -> String {
+  match self.speaker_role {
+    SpeakerRole::MyAgent | SpeakerRole::PeerAgent => whose_ai(self.who, self.ai)
+    _ => if self.who.is_me() { say_me() } else { self.who.name() }
+  }
+}
+
+/// What it says: the message as it may be shown, or what happened.
+pub fn ChatMessage::shown(self : ChatMessage) -> String {
+  if self.note == ChatNote::Said { link_core::clean_message_text(self.body) } else { self.note.words() }
+}
+
 /// The AIs shown over a room, each with what it reads as by now.
 fn room_links(cur : UiSnapshot, channel_id : String) -> Array[(ActiveLink, AgentState)] {
+  // (an AI the link says is waiting stays until somebody comes in by it)
+  // (while somebody is still to go, trying that again is all there is to do)
+  let kept = room_link_waits(cur, channel_id) || room_undone(cur, channel_id) != Undone::Nothing
   let out : Array[(ActiveLink, AgentState)] = []
   for l in cur.links {
     if !l.is_app_link && l.channel_id == channel_id && l.state != AgentState::DisconnectedBlinded {
-      out.push((l, effective_link_state(l, cur.now_ms)))
+      out.push((ActiveLink::{ ..l, may_remove: l.may_remove && !kept }, effective_link_state(l, cur.now_ms)))
     }
   }
   out
@@ -111,126 +141,217 @@ fn room_links(cur : UiSnapshot, channel_id : String) -> Array[(ActiveLink, Agent
 struct RoomLook {
   id : String
   name : String
-  status : String
-  tag : String
-  tag_short : String
+  /// Whether nobody took up the link yet.
+  waits : Bool
+  /// What the AIs are to do there ("": not said).
+  task : String
+  /// The last message, and when it was said.
   preview : String
-  ephemeral : Bool
+  at_ms : Int64
+  has_ai : Bool
+  /// When it ends (`""`: it stays), and whether that is soon.
+  ends : String
+  ends_soon : Bool
+  /// What ended it, in words (`""`: it goes on).
+  over : String
+  /// Whether there is anything in its menu.
+  has_menu : Bool
 }
 
-fn room_look(cur : UiSnapshot, ch : ChannelRecoverability) -> RoomLook {
-  RoomLook::{
-    id: ch.channel_id,
-    name: if ch.peer_display_name != "" { ch.peer_display_name } else { ch.channel_name },
-    status: room_status_summary(cur, ch, cur.now_ms),
-    tag: ephemeral_room_badge_label(ch, cur.now_ms),
-    tag_short: ephemeral_room_badge_label(ch, cur.now_ms, short=true),
-    preview: room_latest_preview(cur, ch.channel_id),
-    ephemeral: ch.mode == ChannelMode::Ephemeral,
-  }
-}
-
-fn room_looks(cur : UiSnapshot) -> Array[RoomLook] {
-  let out : Array[RoomLook] = []
-  for ch in cur.onboarding.channels {
-    out.push(room_look(cur, ch))
-  }
-  out
-}
-
-/// (the preview left out: it is not said over the room)
-fn room_head(cur : UiSnapshot, channel_id : String) -> Option[RoomLook] {
-  match find_channel(cur, channel_id) {
-    Some(ch) => Some(RoomLook::{ ..room_look(cur, ch), preview: "" })
-    None => None
-  }
-}
-
-fn room_is_persistent(cur : UiSnapshot, channel_id : String) -> Bool {
-  match find_channel(cur, channel_id) {
-    Some(ch) => ch.mode == ChannelMode::Persistent
-    None => false
-  }
-}
-
-fn room_wants_to_stay(cur : UiSnapshot, channel_id : String) -> Bool {
-  match find_channel(cur, channel_id) {
-    Some(ch) => ch.mode == ChannelMode::Ephemeral && ch.promote_state == PromoteState::PendingByPeer
-    None => false
-  }
-}
-
-/// What an open sheet sees of the data. One with a field sees nothing here: what changes in it is a part of its own.
-#derive(Eq)
-struct SheetSees {
-  sheet : ActiveSheet
-  tab : Int
-  mode : PairMode
-  room_id : String
-  code : String
-  pair : Option[PairSessionState]
-  room : Option[ChannelRecoverability]
-  friends : Array[FriendPeer]
-  requests : Array[FriendRequest]
-  links : Array[ActiveLink]
-  name : String
-  handle : String
-}
-
-fn sheet_sees(cur : UiSnapshot, sheet : ActiveSheet, tab : Int, mode : PairMode, room_id : String, code : String) -> SheetSees {
-  let none = SheetSees::{
-    sheet: sheet,
-    tab: 0,
-    mode: PairMode::EphemeralRoom,
-    room_id: "",
-    code: "",
-    pair: None,
-    room: None,
-    friends: [],
-    requests: [],
-    links: [],
-    name: "",
-    handle: "",
-  }
-  match sheet {
-    ActiveSheet::FaceToFace => SheetSees::{ ..none, tab: tab, mode: mode, pair: if tab == 0 { Some(cur.pair_session) } else { None } }
-    ActiveSheet::ConnectAgent => SheetSees::{ ..none, room_id: room_id }
-    ActiveSheet::FriendDetail(_) => SheetSees::{ ..none, friends: cur.friends }
-    ActiveSheet::DisconnectConfirm(_, _) => SheetSees::{ ..none, links: cur.links }
-    ActiveSheet::AccountPopover => SheetSees::{ ..none, name: cur.onboarding.display_name, handle: cur.onboarding.handle }
-    ActiveSheet::RoomMenu => SheetSees::{ ..none, room: find_channel(cur, room_id), friends: cur.friends, requests: cur.friend_requests }
-    ActiveSheet::RecoveryCode => SheetSees::{ ..none, code: code }
-    ActiveSheet::None | ActiveSheet::EditHandle | ActiveSheet::ConfirmRegenerateRecovery => none
-  }
-}
-
-/// Why the last pairing did not come about ("": nothing wrong).
-fn pair_error(cur : UiSnapshot) -> String {
-  if cur.pair_session.active { "" } else { cur.pair_session.error }
-}
-
-/// Whether a room asks for an AI of one's own: online, and none there yet.
-fn room_wants_ai(cur : UiSnapshot, channel_id : String) -> Bool {
-  !is_offline(cur) && !has_my_active_ai(cur, channel_id, cur.now_ms) && find_channel(cur, channel_id) is Some(ch) && ch.over == ""
-}
-
-/// What ended a room, in words (`""`: it goes on).
-fn room_over(cur : UiSnapshot, channel_id : String) -> String {
-  match find_channel(cur, channel_id) { Some(ch) => ch.over; None => "" }
-}
-
-/// What is not done yet in a room, in words (`""`: nothing).
-fn room_undone(cur : UiSnapshot, channel_id : String) -> String {
-  for u in cur.undone {
-    if u.0 == channel_id {
-      return u.1
+fn room_task(cur : UiSnapshot, channel_id : String) -> String {
+  for t in cur.room_tasks {
+    if t.0 == channel_id {
+      return shown_task(t.1)
     }
   }
   ""
 }
 
-fn Page::undone(self : Page, channel_id : String, words : String) -> Unit {
-  self.told.v = UiSnapshot::{ ..self.told.v, undone: set_chat_undone(self.told.v.undone, channel_id, words) }
+/// Whether nobody took up its link yet.
+fn room_waits(ch : ChannelRecoverability) -> Bool {
+  ch.peer_user_id == "" && ch.over == ChatEnd::GoesOn
+}
+
+fn shown_room_name(ch : ChannelRecoverability) -> String {
+  if room_waits(ch) { say_waiting_for_them() } else { peer_of(ch).called() }
+}
+
+fn room_look(cur : UiSnapshot, ch : ChannelRecoverability) -> RoomLook {
+  RoomLook::{
+    id: ch.channel_id,
+    name: shown_room_name(ch),
+    waits: room_waits(ch),
+    task: room_task(cur, ch.channel_id),
+    preview: room_latest_preview(cur, ch.channel_id),
+    at_ms: room_latest_ms(cur, ch.channel_id),
+    has_ai: room_has_ai(cur, ch.channel_id, cur.now_ms),
+    ends: if ch.over == ChatEnd::GoesOn { room_ends_label(ch, cur.now_ms) } else { "" },
+    ends_soon: room_ends_soon(ch, cur.now_ms),
+    over: ch.over.words(),
+    has_menu: room_undone(cur, ch.channel_id) == Undone::Nothing && room_menu(ch).length() > 0,
+  }
+}
+
+/// The rooms as they are listed: those that go on, then those that are over, each with what was said last on top (a link
+/// just made over them all).
+fn room_looks(cur : UiSnapshot) -> Array[RoomLook] {
+  let out : Array[RoomLook] = []
+  for ch in cur.onboarding.channels {
+    let look = room_look(cur, ch)
+    let mut at = out.length()
+    while at > 0 && room_before(look, out[at - 1]) {
+      at = at - 1
+    }
+    out.insert(at, look)
+  }
+  out
+}
+
+fn room_before(a : RoomLook, b : RoomLook) -> Bool {
+  if (a.over != "") != (b.over != "") {
+    return b.over != ""
+  }
+  let new_a = a.waits && a.at_ms == 0L
+  let new_b = b.waits && b.at_ms == 0L
+  if new_a || new_b { new_a && !new_b } else { a.at_ms > b.at_ms }
+}
+
+/// What a room's menu holds, each with the page that asks before it is done.
+fn room_menu(ch : ChannelRecoverability) -> Array[(String, ActiveSheet)] {
+  if ch.over != ChatEnd::GoesOn {
+    []
+  } else if !ch.made_by_me {
+    [(say_leave_chat(), ActiveSheet::LeaveConfirm(ch.channel_id))]
+  } else if !room_waits(ch) {
+    [(say_remove_who(shown_room_name(ch)), ActiveSheet::RemoveConfirm(ch.channel_id))]
+  } else {
+    []
+  }
+}
+
+fn room_made_by_me(cur : UiSnapshot, channel_id : String) -> Bool {
+  find_channel(cur, channel_id) is Some(ch) && ch.made_by_me
+}
+
+/// Whether nothing can be said in a room: nobody took up its link yet, the other cannot be reached, or somebody is still
+/// to go (what is said would still reach them).
+fn room_is_mute(cur : UiSnapshot, channel_id : String) -> Bool {
+  room_link_waits(cur, channel_id) || room_out_of_reach(cur, channel_id) || room_undone(cur, channel_id) != Undone::Nothing
+}
+
+/// Whether a room is mine and nobody took up its link yet: it can be sent once more.
+fn room_link_waits(cur : UiSnapshot, channel_id : String) -> Bool {
+  find_channel(cur, channel_id) is Some(ch) && room_waits(ch) && ch.made_by_me
+}
+
+fn room_out_of_reach(cur : UiSnapshot, channel_id : String) -> Bool {
+  for id in cur.rooms_out_of_reach {
+    if id == channel_id {
+      return room_over(cur, channel_id) == ChatEnd::GoesOn
+    }
+  }
+  false
+}
+
+/// (the last message left out: it is not said over the room)
+fn room_head(cur : UiSnapshot, channel_id : String) -> Option[RoomLook] {
+  match find_channel(cur, channel_id) {
+    Some(ch) => Some(RoomLook::{ ..room_look(cur, ch), preview: "", at_ms: 0L })
+    None => None
+  }
+}
+
+/// What an open sheet sees of the data. What changes in one with a field is a part of its own.
+#derive(Eq)
+struct SheetSees {
+  sheet : ActiveSheet
+  code : String
+  room : Option[ChannelRecoverability]
+  links : Array[ActiveLink]
+  name : String
+  from : Option[LinkFrom]
+  step : AiStep
+  lang : Lang
+}
+
+fn sheet_sees(cur : UiSnapshot, sheet : ActiveSheet, room_id : String, code : String) -> SheetSees {
+  let none = SheetSees::{ sheet: sheet, code: "", room: None, links: [], name: "", from: None, step: AiStep::Idle, lang: lang_seen() }
+  match sheet {
+    ActiveSheet::DisconnectConfirm(_, _) => SheetSees::{ ..none, links: cur.links }
+    ActiveSheet::RemoveConfirm(id) => SheetSees::{ ..none, room: find_channel(cur, id) }
+    ActiveSheet::AccountPopover => SheetSees::{ ..none, name: cur.onboarding.display_name }
+    ActiveSheet::RoomMenu => SheetSees::{ ..none, room: find_channel(cur, room_id) }
+    ActiveSheet::RecoveryCode => SheetSees::{ ..none, code: code }
+    ActiveSheet::JoinByLink => SheetSees::{ ..none, from: cur.link_from }
+    ActiveSheet::AiElsewhere => SheetSees::{ ..none, step: cur.ai_step }
+    _ => none
+  }
+}
+
+/// What a page asks before it is done: over it, under that, and on the button that does it.
+struct SheetAsk {
+  title : String
+  detail : String
+  yes : String
+  /// Whether it cannot be taken back.
+  final : Bool
+}
+
+fn sheet_ask(cur : UiSnapshot, sheet : ActiveSheet) -> Option[SheetAsk] {
+  match sheet {
+    ActiveSheet::DisconnectConfirm(cid, lid) => {
+      let mut title = say_ask_remove(say_this_ai())
+      for l in cur.links {
+        if l.link_id == lid && l.channel_id == cid {
+          title = if l.owner_is_me && l.agent_label != "" { say_ask_remove_mine(l.agent_label) } else { say_ask_remove(link_pill_label(l)) }
+        }
+      }
+      Some(SheetAsk::{ title: title, detail: say_gone_for_good(), yes: say_remove(), final: true })
+    }
+    ActiveSheet::RemoveConfirm(cid) =>
+    Some(SheetAsk::{ title: say_ask_remove(room_name(cur, cid)), detail: say_remove_ends(), yes: say_remove(), final: true })
+    ActiveSheet::LeaveConfirm(_) =>
+    Some(SheetAsk::{ title: say_ask_leave(), detail: say_leave_takes_ai(), yes: say_leave(), final: true })
+    ActiveSheet::ConfirmRegenerateRecovery =>
+    Some(SheetAsk::{ title: say_ask_new_code(), detail: say_old_code_dies(), yes: say_new_code(), final: false })
+    _ => None
+  }
+}
+
+/// What was asked is done.
+fn sheet_ask_done(cur : UiSnapshot, sheet : ActiveSheet) -> Option[Cmd] {
+  match sheet {
+    ActiveSheet::DisconnectConfirm(cid, lid) => Some(Cmd::DisconnectLink(cid, lid))
+    ActiveSheet::RemoveConfirm(cid) => match find_channel(cur, cid) {
+      Some(ch) => Some(Cmd::RemovePerson(cid, ch.peer_user_id))
+      None => None
+    }
+    ActiveSheet::LeaveConfirm(cid) => Some(Cmd::LeaveChat(cid))
+    ActiveSheet::ConfirmRegenerateRecovery => Some(Cmd::RegenerateRecoveryCode)
+    _ => None
+  }
+}
+
+/// Whether a room asks for an AI of one's own: online, and none there yet.
+fn room_wants_ai(cur : UiSnapshot, channel_id : String) -> Bool {
+  !is_offline(cur) && room_undone(cur, channel_id) == Undone::Nothing && !has_my_active_ai(cur, channel_id, cur.now_ms) && find_channel(cur, channel_id) is Some(ch) && ch.over == ChatEnd::GoesOn
+}
+
+fn room_over(cur : UiSnapshot, channel_id : String) -> ChatEnd {
+  match find_channel(cur, channel_id) { Some(ch) => ch.over; None => ChatEnd::GoesOn }
+}
+
+fn room_undone(cur : UiSnapshot, channel_id : String) -> Undone {
+  for u in cur.undone {
+    if u.0 == channel_id {
+      return u.1
+    }
+  }
+  Undone::Nothing
+}
+
+fn Page::undone(self : Page, channel_id : String, what : Undone) -> Unit {
+  self.told.v = UiSnapshot::{ ..self.told.v, undone: set_of_chat(self.told.v.undone, channel_id, what, Undone::Nothing) }
   if self.trying.untracked() == channel_id {
     self.trying.set("")
   }
@@ -245,7 +366,7 @@ fn Page::try_again(self : Page, channel_id : String, on_go_on : (String) -> Unit
 }
 
 fn Page::try_again_words(self : Page, channel_id : String) -> String {
-  if self.trying.get() == channel_id { "正在试…" } else { "再试一次" }
+  if self.trying.get() == channel_id { say_trying() } else { say_try_again() }
 }
 
 fn room_waits_for_net(cur : UiSnapshot, channel_id : String) -> Bool {
@@ -254,8 +375,8 @@ fn room_waits_for_net(cur : UiSnapshot, channel_id : String) -> Bool {
 
 fn room_name(cur : UiSnapshot, channel_id : String) -> String {
   match find_channel(cur, channel_id) {
-    Some(ch) => if ch.peer_display_name != "" { ch.peer_display_name } else { ch.channel_name }
-    None => "协作"
+    Some(ch) => shown_room_name(ch)
+    None => say_a_chat()
   }
 }
 
@@ -269,23 +390,29 @@ fn code_unconfirmed(cur : UiSnapshot) -> Bool {
 }
 
 fn shown_name_or_me(cur : UiSnapshot) -> String {
-  if cur.onboarding.display_name != "" { cur.onboarding.display_name } else { "我" }
+  if cur.onboarding.display_name != "" { cur.onboarding.display_name } else { say_me() }
 }
 
-/// What the friends page sees of the data, under its search field.
-#derive(Eq)
-struct FriendsSee {
-  lookup : HandleLookupResult
-  no_handle : Bool
-  friends : Array[FriendPeer]
-  requests : Array[FriendRequest]
-}
-
-fn FriendsSee::of(cur : UiSnapshot) -> FriendsSee {
-  FriendsSee::{
-    lookup: cur.lookup_result,
-    no_handle: cur.onboarding.handle == "",
-    friends: cur.friends,
-    requests: cur.friend_requests,
+/// What stands over an open sheet.
+fn sheet_title(cur : UiSnapshot, sheet : ActiveSheet, room_id : String) -> String {
+  match sheet_ask(cur, sheet) {
+    Some(ask) => return ask.title
+    None => ()
   }
+  match sheet {
+    ActiveSheet::NewChat => say_new_chat()
+    ActiveSheet::LinkSent(_) => say_waiting_for_them()
+    ActiveSheet::LinkFailed(why) => why.title()
+    ActiveSheet::JoinByLink => match cur.link_from { Some(from) => say_wants_together(Who::named(from.name).name()); None => "" }
+    ActiveSheet::AiElsewhere => say_ai_elsewhere()
+    ActiveSheet::AccountPopover => say_my_account()
+    ActiveSheet::RoomMenu => room_name(cur, room_id)
+    ActiveSheet::RecoveryCode => say_keep_code()
+    _ => ""
+  }
+}
+
+fn is_last_room(cur : UiSnapshot, id : String) -> Bool {
+  let all = room_looks(cur)
+  all.length() > 0 && all[all.length() - 1].id == id
 }
