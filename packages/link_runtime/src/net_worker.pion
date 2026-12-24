@@ -512,7 +512,10 @@ fn fetch_verified_keychain_typed_native(
   let entries = parsed.get_array("entries").unwrap_or([])
   let mut pinned = expected_root_id_b64
   if pinned.length() == 0 {
-    pinned = lookup_pinned_peer_root_native(world, cfg.home_dir, target_user_id)
+    pinned = match lookup_pinned_peer_root_native(world, cfg.home_dir, target_user_id) {
+      Ok(root) => root
+      Err(e) => return Err(FetchOpError::Other(0, e))
+    }
   }
   if pinned.length() == 0 && target_user_id == load_auth_user_id_native(world, cfg.home_dir) {
     match load_json_state_checked(world, cfg.home_dir, "identity") {
@@ -534,7 +537,10 @@ fn fetch_verified_keychain_typed_native(
     })
   }
   if expected_root_id_b64.length() > 0 {
-    let fpin = lookup_pinned_peer_root_native(world, cfg.home_dir, target_user_id)
+    let fpin = match lookup_pinned_peer_root_native(world, cfg.home_dir, target_user_id) {
+      Ok(root) => root
+      Err(e) => return Err(FetchOpError::Other(0, e))
+    }
     if fpin.length() > 0 {
       match check_trust_break(fpin, kc.root_id_b64) {
         Ok(_) => ()
@@ -2136,7 +2142,8 @@ fn list_as_kept_native(world : World, cfg : RelayConfig, channel_id : String) ->
   let chains : Array[link_core::VerifiedMemberChain] = []
   for uid in uids {
     let records = match read("/api/v1/users/" + uid + "/keychain") { Some(j) => j.get_array("entries").unwrap_or([]); None => return None }
-    match keychain_that_holds_native(records, lookup_pinned_peer_root_native(world, cfg.home_dir, uid)) {
+    let pinned = match lookup_pinned_peer_root_native(world, cfg.home_dir, uid) { Ok(root) => root; Err(_) => return None }
+    match keychain_that_holds_native(records, pinned) {
       Some(kc) => chains.push(link_core::VerifiedMemberChain::{ user_id: uid, chain: kc.core_chain })
       None => return None
     }
@@ -2875,6 +2882,14 @@ fn doubt_of_sync_native(sout : ChannelSyncOutput) -> Option[(link_ui::RoomDoubt,
   }
 }
 
+/// Ends a sync for a file of the account that can't be read here.
+fn say_file_fault_native(world : World, what : String, e : String, emit : (link_ui::Ev) -> Unit) -> Unit {
+  log_fault_native(world, what, e)
+  let why = link_ui::Notice::AccountUnconfirmed(local_file_fault_kind(e))
+  emit(link_ui::Ev::StatusNotice(why))
+  emit(link_ui::Ev::ServerSyncDone(false, why))
+}
+
 pub fn hydrate_all_native_opts(
   world : World,
   cfg : RelayConfig,
@@ -3236,9 +3251,7 @@ pub fn hydrate_all_native_opts(
   let (local_peers_in, issued_invites) = match load_friends_state_native(world, cfg.home_dir) {
     Ok(pair) => pair
     Err(e) => {
-      log_fault_native(world, "the friends file", e)
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
-      emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
+      say_file_fault_native(world, "the friends file", e, emit)
       return 1
     }
   }
@@ -3280,7 +3293,13 @@ pub fn hydrate_all_native_opts(
         if puid.length() == 0 {
           continue
         }
-        let pinned_root = lookup_pinned_peer_root_native(world, cfg.home_dir, puid)
+        let pinned_root = match lookup_pinned_peer_root_native(world, cfg.home_dir, puid) {
+          Ok(root) => root
+          Err(e) => {
+            say_file_fault_native(world, "the friends file", e, emit)
+            return 1
+          }
+        }
         if pinned_root.length() > 0 && proot_srv.length() > 0 && pinned_root != proot_srv {
           push_unique_str(people_doubted, puid)
           continue
@@ -3457,9 +3476,7 @@ pub fn hydrate_all_native_opts(
     }) {
       Ok(_) => ()
       Err(e) => {
-        log_fault_native(world, "the friends file", e)
-        emit(link_ui::Ev::StatusNotice(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
-        emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
+        say_file_fault_native(world, "the friends file", e, emit)
         return 1
       }
     }
@@ -5358,7 +5375,11 @@ pub fn hydrate_local_cache_native(
         }))
       }
     }
-    Err(_) => ()
+    // (nobody would look like having no friends)
+    Err(e) => {
+      log_fault_native(world, "the friends file", e)
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::AccountUnconfirmed(local_file_fault_kind(e))))
+    }
   }
   for item in kept_chats_native(world, cfg.home_dir) {
     match kept_chat_native(item, now_ms) {
@@ -6264,7 +6285,7 @@ fn accept_friend_request_native(
     return Err("未找到对应的好友请求：" + short_id(request_id))
   }
   let from_root = b64url_decode(from_root_b64)?
-  let existing_pin = lookup_pinned_peer_root_native(world, cfg.home_dir, from_uid)
+  let existing_pin = lookup_pinned_peer_root_native(world, cfg.home_dir, from_uid)?
   if existing_pin.length() > 0 && existing_pin != from_root_b64 {
     let err = "TRUST_BREAK: peer root_id changed for " + short_id(from_uid)
     emit(link_ui::Ev::PersonDoubted(from_uid, err))
@@ -6436,7 +6457,7 @@ fn add_channel_member_tx_native(
   let root_id = b64url_decode(id.get_str("root_id").unwrap_or(""))?
   let my_uid = load_auth_user_id_native(world, cfg.home_dir)
   let (info_j, roster) = fetch_channel_info_and_roster_native(world, cfg, channel_id)?
-  let local_pin = lookup_pinned_peer_root_native(world, cfg.home_dir, member_uid)
+  let local_pin = lookup_pinned_peer_root_native(world, cfg.home_dir, member_uid)?
   if expected_member_root_b64.length() > 0 && local_pin.length() > 0 && local_pin != expected_member_root_b64 {
     return Err("TRUST_BREAK: peer root_id conflicts with locally pinned anchor")
   }
@@ -7468,7 +7489,14 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少好友 ID，无法核对安全码")))
         return cfg
       }
-      let pinned_root = lookup_pinned_peer_root_native(world, cfg.home_dir, peer_user_id)
+      let pinned_root = match lookup_pinned_peer_root_native(world, cfg.home_dir, peer_user_id) {
+        Ok(root) => root
+        Err(e) => {
+          log_fault_native(world, "the friends file", e)
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::AccountUnconfirmed(local_file_fault_kind(e))))
+          return cfg
+        }
+      }
       if pinned_root.length() == 0 {
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少对方的本机身份锚点，无法核对安全码")))
         return cfg
@@ -8396,8 +8424,9 @@ pub fn handle_cmd_native_step_opts(
       let user_kcs : Array[(String, VerifiedKeychain)] = [(my_uid, my_kc)]
       let mut expected_peer_root = ""
       if member_uids.length() > 1 {
-        let pinned_peer = lookup_pinned_peer_root_native(world, cfg.home_dir, member_uids[1])
-        let peer_kc = match fetch_verified_keychain_native(world, cfg, member_uids[1], pinned_peer) {
+        let peer_kc = match (fn() -> Result[VerifiedKeychain, String] {
+          fetch_verified_keychain_native(world, cfg, member_uids[1], lookup_pinned_peer_root_native(world, cfg.home_dir, member_uids[1])?)
+        })() {
           Ok(kc) => kc
           Err(e) => {
             wipe_bytes(k_epoch)

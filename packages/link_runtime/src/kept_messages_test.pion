@@ -1,5 +1,6 @@
 // Messages kept on this device: read back as they were with no network, sealed, and gone at sign-out.
 
+import "crypto"
 import "fs"
 import "json"
 import "link_ui"
@@ -67,7 +68,7 @@ test "with no network a chat shows what was last read in it, sealed on this devi
   km_same(km_offline(w, r), first.msgs, "after a whole read")
   let raw = sf_bytes(w, km_file(r))
   if !is_sealed(raw) || str_contains(raw.to_string(), "from lin") || str_contains(raw.to_string(), "Codex") { panic("messages are sealed") }
-  if !is_sealed(sf_bytes(w, state_file_path(r.home, ROOM_NAMES))) { panic("names are sealed") }
+  for name in [ROOM_NAMES, "channels_summary"] { if !is_sealed(sf_bytes(w, state_file_path(r.home, name))) { panic(name + " is sealed") } }
   // the same read again writes nothing
   let _ = km_look(w, r)
   if !same_bytes(raw, sf_bytes(w, km_file(r))) { panic("written with nothing new") }
@@ -87,6 +88,10 @@ test "signing out forgets the messages, the names and their key, and keeps what 
   let key = join_path(r.home, KeyKind::Messages.file())
   if !fs_exists(w, key) || !fs_exists(w, km_file(r)) { panic("they were kept") }
   sf_ok(write_secret_file_0600(w, km_file(r) + ".tmp.1.2", "cut short".to_bytes()))
+  let met = b64url_encode(crypto::sha256("maya's identity".to_bytes()))
+  sf_ok(mark_peer_verified_local_native(w, r.home, "u-maya", "maya", "苏明", met, true, 1L))
+  let friends = state_text(w, r.home, "friends")
+  if str_contains(sf_bytes(w, state_file_path(r.home, "friends")).to_string(), "苏明") { panic("friends are sealed") }
   let identity = state_text(w, r.home, "identity")
   let chat = state_text(w, r.home, "channel_" + r.a.cid)
   sf_ok(clear_auth_session_only_native(w, r.home))
@@ -96,13 +101,18 @@ test "signing out forgets the messages, the names and their key, and keeps what 
   match fs::read_dir_names_unsorted(w, r.home) {
     Ok(names) => {
       for nm in names {
-        if str_contains(nm, "messages") || str_contains(nm, ROOM_NAMES) || nm == "auth.json" { panic("still there: " + nm) }
+        if str_contains(nm, "messages") || str_contains(nm, ROOM_NAMES) || str_contains(nm, "channels_summary") || nm == "auth.json" { panic("still there: " + nm) }
       }
     }
     Err(e) => panic(e.message)
   }
   keep_keys_in_native(r.home, KeyStore::InFiles)
   if state_text(w, r.home, "identity") != identity || state_text(w, r.home, "channel_" + r.a.cid) != chat { panic("what opens the chats stays") }
+  if state_text(w, r.home, "friends") != friends || sf_ok(lookup_pinned_peer_root_native(w, r.home, "u-maya")) != met { panic("who a friend is, and that they were checked, stays") }
+  match pin_peer_unverified_local_native(w, r.home, "u-maya", "maya", "苏明", b64url_encode(crypto::sha256("another".to_bytes())), "", 2L) {
+    Err(e) => if !str_contains(e, "TRUST_BREAK") { panic(e) }
+    Ok(_) => panic("another identity passed for a first meeting")
+  }
   // signed in again, it is kept again, under another key
   let again = km_look(w, r)
   km_same(km_offline(w, r), again.msgs, "signed in again")
@@ -171,4 +181,79 @@ test "with nobody to keep the keys, no message is written down" (w : World) {
   ao_look(w, lin, [lin, maya], [a], [], home=home).sound()
   if fs_exists(w, state_file_path(home, messages_name(a.cid))) { panic("messages in the plain") }
   let _ = fs::remove_all(w, home)
+}
+
+/// Maya in the list of friends the service gives, by the identity `as_` has.
+fn km_friend(as_ : AoPerson) -> String {
+  json_stringify_or_empty(json::Json::obj([
+    ("peer_user_id", json::Json::str(as_.uid)), ("peer_handle", json::Json::str("maya")), ("peer_display_name", json::Json::str(as_.name)),
+    ("peer_root_id", json::Json::str(b64url_encode(as_.root))),
+  ]))
+}
+
+/// Who the service says is Maya: the same account, under keys of somebody else's.
+fn km_other_maya() -> AoPerson { ao_person(2, "not-maya", "苏明", ao_uuid(102)) }
+
+fn km_checked_friend(w : World, n : Int) -> KmRoom {
+  let r = km_room(w, n)
+  ao_look(w, r.lin, [r.lin, r.maya, r.chen], [], [], home=r.home, friends=km_friend(r.maya)).sound()
+  sf_ok(mark_peer_verified_local_native(w, r.home, r.maya.uid, "maya", r.maya.name, b64url_encode(r.maya.root), true, 1L))
+  r
+}
+
+test "signed out and in again: a friend's other identity still warns, and that they were checked face to face stays" (w : World) {
+  let r = km_checked_friend(w, 871)
+  sf_ok(clear_auth_session_only_native(w, r.home))
+  keep_keys_in_native(r.home, KeyStore::InFiles)
+  let other = km_other_maya()
+  if other.uid != r.maya.uid || bytes_eq(other.root, r.maya.root) { panic("the same account, another identity") }
+  let seen = ao_look(w, r.lin, [r.lin, other, r.chen], [], [], home=r.home, friends=km_friend(other))
+  if !str_in_array(seen.doubted, r.maya.uid) { panic("no warning") }
+  if sf_ok(lookup_pinned_peer_root_native(w, r.home, r.maya.uid)) != b64url_encode(r.maya.root) { panic("the identity met first is still the one known") }
+  let mut checked = false
+  for p in sf_ok(load_friends_state_native(w, r.home)).0 {
+    if p.get_str("peer_user_id").unwrap_or("") == r.maya.uid { checked = p.get_bool("verified_face_to_face").unwrap_or(false) }
+  }
+  if !checked { panic("checked face to face") }
+  let _ = fs::remove_all(w, r.home)
+}
+
+test "a friends file that can't be opened is said to be damaged, online and off: nobody in it passes for new" (w : World) {
+  let damaged = link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile).words()
+  for how in ["spoilt", "not text"] {
+    let r = km_checked_friend(w, if how == "spoilt" { 881 } else { 891 })
+    let path = state_file_path(r.home, "friends")
+    if how == "spoilt" {
+      let raw = sf_bytes(w, path)
+      raw[raw.length() - 1] = (raw[raw.length() - 1].to_int() ^ 1).to_byte()
+      sf_ok(write_secret_file_0600(w, path, raw))
+    } else {
+      sf_ok(write_secret_file_0600(w, path, "{\"peers\":[".to_bytes()))
+    }
+    let before = sf_bytes(w, path)
+    let other = km_other_maya()
+    let online = ao_look(w, r.lin, [r.lin, other, r.chen], [], [], home=r.home, friends=km_friend(other), doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      for root in [b64url_encode(other.root), ""] {
+        match fetch_verified_keychain_native(w, cfg, other.uid, root) {
+          Ok(_) => panic(how + ": another identity was taken for a first meeting")
+          Err(e) => if !str_contains(e, "friends.json") { panic(e) }
+        }
+      }
+      let _ = handle_cmd_native(w, cfg, link_ui::Cmd::CreateChannel("", "chat", other.uid), take)
+    }))
+    if !str_in_array(online.notices, damaged) || !str_in_array(online.notices, "sync: " + damaged) { panic(how + ": not said: " + online.notices.length().to_string()) }
+    if online.friends.length() > 0 || online.posts.length() > 0 { panic(how + ": a friend shown, or something sent") }
+    let mut said = false
+    keep_keys_in_native(r.home, KeyStore::InFiles)
+    sf_ok(rmw_json_state_locked_native(w, r.home, "auth", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+      Ok(JsonRmwOp::Write(ao_with(cur?.unwrap_or(json::Json::null()), "monoid_sub", json::Json::str("sub_lin_1"))))
+    }))
+    let cfg = RelayConfig::{ base_url: sf_url, session_token: "tok", home_dir: r.home, root_home_dir: r.home }
+    let _ = hydrate_local_cache_native(w, cfg, "sub_lin_1", fn(ev : link_ui::Ev) -> Unit {
+      match ev { link_ui::Ev::StatusNotice(m) => if m.words() == damaged { said = true }; _ => () }
+    })
+    if !said { panic(how + ": not said with no network") }
+    if !same_bytes(before, sf_bytes(w, path)) { panic(how + ": the file was written over") }
+    let _ = fs::remove_all(w, r.home)
+  }
 }
