@@ -759,6 +759,10 @@ fn fetch_all_envelopes_native(
   }
 }
 
+/// What the message after `target_seq` says of it: its hash, or 32 zero bytes when it is certain nobody can read it (the
+/// key of its epoch is the one the signed list commits to, and still it does not open or is not in the right form).
+/// None when that cannot be said: the relay did not answer, or there is no such key here. Never zeros then, as a reader
+/// that can open the message would take the next one as out of order.
 fn fetch_tail_envelope_hash_native(
   world : World,
   cfg : RelayConfig,
@@ -781,82 +785,103 @@ fn fetch_tail_envelope_hash_native(
   }
   let j = match json::parse(body) { Ok(v) => v; Err(_) => return None }
   let tail = j.get_array("tail").unwrap_or([])
-  let cached_j = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
-    Ok(Some(cj)) => cj
-    _ => json::Json::obj([])
-  }
+  let mut found : Option[json::Json] = None
   for i in 0..<tail.length() {
-    let item = tail[i]
-    if item.get_i64("seq").unwrap_or(0L) == target_seq {
-      let ep = item.get_i64("epoch_id").unwrap_or(0L)
-      let mid = item.get_str("client_msg_id").unwrap_or("")
-      let mut key_opt = match lookup_cached_epoch_key_native(cached_j, ep) {
-        Some(k) => if k.length() == 32 { Some(k) } else { None }
-        None => if fallback_k_epoch.length() == 32 { Some(fallback_k_epoch) } else { None }
-      }
-      if key_opt is None {
-        match load_json_state_checked(world, cfg.home_dir, "identity") {
-          Ok(Some(id)) => {
-            let dev = id.get("device").unwrap_or(json::Json::null())
-            let dev_id = dev.get_str("device_id").unwrap_or("")
-            let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
-            if dev_id.length() > 0 && sk_box.length() == 32 {
-              match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
-                Ok((_, roster)) => {
-                  match fetch_missing_device_epoch_key_native(world, cfg, channel_id, ep, dev_id, sk_box, roster.epoch_commit(ep)) {
-                    Ok(k) => {
-                      key_opt = Some(k)
-                      let _ = save_channel_epoch_key_only_native(world, cfg.home_dir, channel_id, ep, k)
-                    }
-                    Err(_) => ()
-                  }
-                }
-                Err(_) => ()
-              }
-            }
-          }
-          _ => ()
-        }
-      }
-      match (key_opt, b64url_decode(item.get_str("nonce_b64").unwrap_or("")), b64url_decode(item.get_str("ct_b64").unwrap_or(""))) {
-        (Some(k), Ok(nonce), Ok(ct)) => {
-          match open_envelope_native(k, nonce, channel_id, ep, mid, ct) {
-            Ok(pt) => return Some(crypto::sha256(pt))
-            Err(_) => {
-              match load_json_state_checked(world, cfg.home_dir, "identity") {
-                Ok(Some(id)) => {
-                  let dev = id.get("device").unwrap_or(json::Json::null())
-                  let dev_id = dev.get_str("device_id").unwrap_or("")
-                  let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
-                  if dev_id.length() > 0 && sk_box.length() == 32 {
-                    match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
-                      Ok((_, roster)) => {
-                        match fetch_missing_device_epoch_key_native(world, cfg, channel_id, ep, dev_id, sk_box, roster.epoch_commit(ep)) {
-                          Ok(k2) => match open_envelope_native(k2, nonce, channel_id, ep, mid, ct) {
-                            Ok(pt2) => {
-                              let _ = save_channel_epoch_key_only_native(world, cfg.home_dir, channel_id, ep, k2)
-                              return Some(crypto::sha256(pt2))
-                            }
-                            Err(_) => return None
-                          }
-                          Err(_) => return None
-                        }
-                      }
-                      Err(_) => return None
-                    }
-                  }
-                  return None
-                }
-                _ => return None
-              }
-            }
-          }
-        }
-        _ => return None
-      }
+    if tail[i].get_i64("seq").unwrap_or(0L) == target_seq {
+      found = Some(tail[i])
+      break
     }
   }
-  None
+  let item = match found { Some(v) => v; None => return None }
+  let ep = item.get_i64("epoch_id").unwrap_or(0L)
+  let kept_key = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
+    Ok(Some(cj)) => lookup_cached_epoch_key_native(cj, ep)
+    _ => None
+  }
+  let tries : Array[Bytes] = []
+  match kept_key {
+    Some(k) => if k.length() == 32 { tries.push(k) }
+    None => ()
+  }
+  if fallback_k_epoch.length() == 32 {
+    tries.push(fallback_k_epoch)
+  }
+  for k in tries {
+    match tail_message_hash_native(item, channel_id, k) {
+      Some(h) => return Some(h)
+      None => ()
+    }
+  }
+  // It does not open: is that the message, or the key?
+  let roster = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
+    Ok((_, r)) => r
+    Err(_) => return None
+  }
+  let commit = roster.epoch_commit(ep)
+  for k in tries {
+    if verify_epoch_key_commit_str(channel_id, ep, k, commit) is Ok(_) {
+      return Some(zeros(32))
+    }
+  }
+  // Somebody who came after it has no key to it: whoever let them in signed what its hash is.
+  for a in roster.member_add_anchors {
+    if a.2 == target_seq && a.3.length() == 32 && !is_all_zero(a.3) {
+      return Some(a.3)
+    }
+  }
+  let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
+    Ok(Some(v)) => v
+    _ => return None
+  }
+  let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+  let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
+  if dev_id.length() == 0 || sk_box.length() != 32 {
+    return None
+  }
+  // (what this gives is the key the list commits to, or nothing)
+  match fetch_missing_device_epoch_key_native(world, cfg, channel_id, ep, dev_id, sk_box, commit) {
+    Ok(k) => {
+      let _ = save_channel_epoch_key_only_native(world, cfg.home_dir, channel_id, ep, k)
+      match tail_message_hash_native(item, channel_id, k) {
+        Some(h) => Some(h)
+        None => Some(zeros(32))
+      }
+    }
+    Err(_) => None
+  }
+}
+
+/// The hash of what `item` holds, if `k` opens it and it is a message.
+fn tail_message_hash_native(item : json::Json, channel_id : String, k : Bytes) -> Option[Bytes] {
+  match (b64url_decode(item.get_str("nonce_b64").unwrap_or("")), b64url_decode(item.get_str("ct_b64").unwrap_or(""))) {
+    (Ok(nonce), Ok(ct)) => {
+      match open_envelope_native(
+        k, nonce, channel_id, item.get_i64("epoch_id").unwrap_or(0L), item.get_str("client_msg_id").unwrap_or(""), ct,
+      ) {
+        Ok(pt) => if link_core::envelope_inner_from_cbor_bytes(pt) is Ok(_) { Some(crypto::sha256(pt)) } else { None }
+        Err(_) => None
+      }
+    }
+    _ => None
+  }
+}
+
+/// `kept`, or what the last message's hash is when none is kept of it (it could not be read when it came).
+fn prev_hash_or_ask_native(
+  world : World,
+  cfg : RelayConfig,
+  channel_id : String,
+  tail_seq : Int64,
+  kept : Bytes,
+  k_epoch : Bytes,
+) -> Result[Bytes, String] {
+  if tail_seq <= 0L || !is_all_zero(kept) {
+    return Ok(kept)
+  }
+  match fetch_tail_envelope_hash_native(world, cfg, channel_id, tail_seq, k_epoch) {
+    Some(h) => Ok(h)
+    None => Err("无法校验最新消息指纹，已暂停发送")
+  }
 }
 
 fn resolve_channel_tail_anchor_native(
@@ -927,7 +952,7 @@ fn send_channel_envelope_with_id_native(
   let mut cur_roster_head = roster_head_hash
   let mut cur_sender_tag = compute_sender_tag_native(cur_k_epoch, sender_id)
   let mut cur_tail_seq = tail_seq
-  let mut cur_prev_hash = prev_msg_hash
+  let mut cur_prev_hash = prev_hash_or_ask_native(world, cfg, channel_id, tail_seq, prev_msg_hash, k_epoch)?
   let mut attempt = 0
   while attempt < 5 {
     let nonce = random_bytes_or_err(world, 24)?
@@ -1021,20 +1046,7 @@ fn send_channel_envelope_with_id_native(
             None => {
               match fetch_tail_envelope_hash_native(world, cfg, channel_id, srv_tail, cur_k_epoch) {
                 Some(h) => cur_prev_hash = h
-                None => {
-                  let mut anchor_h : Option[Bytes] = None
-                  for ai in 0..<roster.member_add_anchors.length() {
-                    let anc = roster.member_add_anchors[ai]
-                    if anc.2 == srv_tail && anc.3.length() == 32 && !is_all_zero(anc.3) {
-                      anchor_h = Some(anc.3)
-                      break
-                    }
-                  }
-                  match anchor_h {
-                    Some(h) => cur_prev_hash = h
-                    None => return Err("conflict: failed to fetch tail envelope hash at seq " + srv_tail.to_string())
-                  }
-                }
+                None => return Err("conflict: failed to fetch tail envelope hash at seq " + srv_tail.to_string())
               }
             }
           }
@@ -1479,6 +1491,12 @@ fn send_channel_text_outbox_native(
     }
     None => ()
   }
+  if !use_cached {
+    match prev_hash_or_ask_native(world, cfg, channel_id, tail_seq, prev_msg_hash, k_epoch) {
+      Ok(h) => cur_prev_hash = h
+      Err(e) => return Err((0, e))
+    }
+  }
   let mut attempt = 0
   while attempt < 5 {
     let mut nonce_b64 = ""
@@ -1629,20 +1647,7 @@ fn send_channel_text_outbox_native(
             None => {
               match fetch_tail_envelope_hash_native(world, cfg, channel_id, srv_tail, cur_k_epoch) {
                 Some(h) => cur_prev_hash = h
-                None => {
-                  let mut anchor_h : Option[Bytes] = None
-                  for ai in 0..<roster.member_add_anchors.length() {
-                    let anc = roster.member_add_anchors[ai]
-                    if anc.2 == srv_tail && anc.3.length() == 32 && !is_all_zero(anc.3) {
-                      anchor_h = Some(anc.3)
-                      break
-                    }
-                  }
-                  match anchor_h {
-                    Some(h) => cur_prev_hash = h
-                    None => return Err((st, "conflict: failed to fetch tail envelope hash at seq " + srv_tail.to_string()))
-                  }
-                }
+                None => return Err((st, "conflict: failed to fetch tail envelope hash at seq " + srv_tail.to_string()))
               }
             }
           }
@@ -1959,6 +1964,31 @@ struct ChannelSyncOutput {
   integrity_detail : String
 }
 
+/// Whether a message was written under a signed list that `list` has never been.
+fn names_unknown_list_native(read : Result[link_core::EnvelopeInner, link_core::CoreError], list : VerifiedRoster) -> Bool {
+  match read {
+    Ok(inner) => !list.knows_entry(inner.roster_head_hash)
+    Err(_) => false
+  }
+}
+
+/// What a message nobody can read is shown as, in its place.
+fn unreadable_message_native(channel_id : String, seq : Int64, epoch_id : Int64) -> link_ui::ChatMessage {
+  link_ui::ChatMessage::{
+    channel_id: channel_id,
+    seq: seq,
+    epoch_id: epoch_id,
+    sender_kind: link_ui::SenderKind::AppSystem,
+    attribution: "系统",
+    body: "1 条读不了",
+    sent_at_ms: 0L,
+    join_divider_before: "",
+    speaker_role: link_ui::SpeakerRole::SystemNote,
+    speaker_name: "系统",
+    agent_status_tag: "",
+  }
+}
+
 fn sync_channel_from_seq_native(
   world : World,
   cfg : RelayConfig,
@@ -2107,6 +2137,11 @@ fn sync_channel_from_seq_native(
   let ai_labels : Array[(String, String)] = []
   let came : Array[(Int, RoomAi)] = []
   let told_ais : Array[String] = []
+  // The last one read was one nobody can read: progress is kept past it, with no hash.
+  let mut at_unreadable = false
+  // The signed list as last read: read once more when a message names one this device does not know.
+  let mut list = roster
+  let mut list_read_again = false
 
   for i in 0..<tail.length() {
     let env = tail[i]
@@ -2123,6 +2158,7 @@ fn sync_channel_from_seq_native(
         integrity_detail = "FORK_ALERT: duplicate/regressed seq " + seq.to_string()
       }
     }
+    let mut unreadable = false
     let mut k_opt : Option[Bytes] = None
     for ki in 0..<epoch_keys.length() {
       if epoch_keys[ki].0 == e_id {
@@ -2136,7 +2172,26 @@ fn sync_channel_from_seq_native(
           (Ok(nonce), Ok(ct)) => {
             match open_envelope_native(k, nonce, channel_id, e_id, mid, ct) {
               Ok(pt) => {
-                match link_core::envelope_inner_from_cbor_bytes(pt) {
+                let read = link_core::envelope_inner_from_cbor_bytes(pt)
+                if !list_read_again && names_unknown_list_native(read, list) {
+                  match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
+                    Ok((_, newer)) => {
+                      list = newer
+                      list_read_again = true
+                    }
+                    Err(e) => {
+                      // Not known to be unreadable: read again from here next time.
+                      if e is FetchOpError::Integrity(_) {
+                        alert_count = alert_count + 1
+                        fork_alert = true
+                        integrity_detail = fetch_op_error_msg(e)
+                      }
+                      break
+                    }
+                  }
+                }
+                match read {
+                  Ok(_) if names_unknown_list_native(read, list) => unreadable = true
                   Ok(inner) => {
                     if have_baseline && expected_seq == seq && seq > 1L && !bytes_eq(inner.prev_channel_msg_hash, last_hash) {
                       alert_count = alert_count + 1
@@ -2144,7 +2199,7 @@ fn sync_channel_from_seq_native(
                       integrity_detail = "FORK_ALERT: prev_channel_msg_hash mismatch at seq " + seq.to_string()
                     }
                     let mut sig_verified = false
-                    match link_core::verify_envelope_historical(channel_id, e_id, mid, inner, roster.core_roster, roster.member_chains) {
+                    match link_core::verify_envelope_historical(channel_id, e_id, mid, inner, list.core_roster, list.member_chains) {
                       Ok(_) => sig_verified = true
                       Err(e) => {
                         alert_count = alert_count + 1
@@ -2333,28 +2388,13 @@ fn sync_channel_from_seq_native(
                       agent_status_tag: agent_status_tag,
                     })
                   }
-                  Err(e) => {
-                    have_baseline = false
-                    alert_count = alert_count + 1
-                    fork_alert = true
-                    integrity_detail = link_core::core_error_message(e)
-                  }
+                  Err(_) => unreadable = true
                 }
               }
-              Err(e) => {
-                have_baseline = false
-                alert_count = alert_count + 1
-                fork_alert = true
-                integrity_detail = e
-              }
+              Err(_) => unreadable = true
             }
           }
-          _ => {
-            have_baseline = false
-            alert_count = alert_count + 1
-            fork_alert = true
-            integrity_detail = "invalid envelope nonce/ct base64url"
-          }
+          _ => unreadable = true
         }
       }
       None => {
@@ -2368,6 +2408,12 @@ fn sync_channel_from_seq_native(
         }
       }
     }
+    if unreadable {
+      // Said in its place, and the next message is not held to it.
+      have_baseline = false
+      msgs.push(unreadable_message_native(channel_id, seq, e_id))
+    }
+    at_unreadable = unreadable
     last_seq_seen = seq
     expected_seq = seq + 1L
   }
@@ -2408,6 +2454,8 @@ fn sync_channel_from_seq_native(
     let prev_ss = match ch_opt { Some(cj) => cj.get_i64("sender_seq").unwrap_or(0L); None => 0L }
     let (persist_ls, persist_lh) = if tail.length() > 0 && last_seq_seen >= prev_ls && have_baseline {
       (last_seq_seen, last_hash)
+    } else if tail.length() > 0 && last_seq_seen >= prev_ls && at_unreadable {
+      (last_seq_seen, zeros(32))
     } else {
       (prev_ls, prev_lh)
     }
@@ -8398,6 +8446,7 @@ pub fn handle_cmd_native_step_opts(
       // Recover backup epoch keys & verify all accessible history across channels.
       let mut recovered_boxes = 0
       let mut recovered_msgs = 0
+      let mut unreadable_msgs = 0
       let mut total_alerts = 0
       let mut transient_fetch_errors = 0
       let mut integrity_failed_channels = 0
@@ -8520,6 +8569,8 @@ pub fn handle_cmd_native_step_opts(
               let mut contiguous_ok = true
               let mut contiguous_seq = 0L
               let mut contiguous_hash = zeros(32)
+              let mut list = roster
+              let mut list_read_again = false
               let verified_hashes : Array[(Int64, Bytes)] = []
               for ti in 0..<env_tail.length() {
                 let env = env_tail[ti]
@@ -8530,6 +8581,7 @@ pub fn handle_cmd_native_step_opts(
                   ch_alerts = ch_alerts + 1
                   contiguous_ok = false
                 }
+                let mut unreadable = false
                 let mut key_opt : Option[Bytes] = None
                 for ki in 0..<epoch_keys.length() {
                   if epoch_keys[ki].0 == e_id { key_opt = Some(epoch_keys[ki].1); break }
@@ -8540,14 +8592,31 @@ pub fn handle_cmd_native_step_opts(
                       (Ok(nonce), Ok(ct)) => {
                         match open_envelope_native(k, nonce, cid, e_id, mid, ct) {
                           Ok(pt) => {
-                            match link_core::envelope_inner_from_cbor_bytes(pt) {
+                            let read = link_core::envelope_inner_from_cbor_bytes(pt)
+                            if !list_read_again && names_unknown_list_native(read, list) {
+                              match fetch_channel_info_and_roster_typed_native(world, cfg, cid) {
+                                Ok((_, newer)) => {
+                                  list = newer
+                                  list_read_again = true
+                                }
+                                Err(e) => {
+                                  ch_alerts = ch_alerts + 1
+                                  if !(e is FetchOpError::Integrity(_)) {
+                                    transient_fetch_errors = transient_fetch_errors + 1
+                                  }
+                                  break
+                                }
+                              }
+                            }
+                            match read {
+                              Ok(_) if names_unknown_list_native(read, list) => unreadable = true
                               Ok(inner) => {
                                 let mut entry_ok = true
                                 if have_baseline && expected_seq == seq && seq > 1L && !bytes_eq(inner.prev_channel_msg_hash, last_hash) {
                                   ch_alerts = ch_alerts + 1
                                   entry_ok = false
                                 }
-                                match link_core::verify_envelope_historical(cid, e_id, mid, inner, roster.core_roster, roster.member_chains) {
+                                match link_core::verify_envelope_historical(cid, e_id, mid, inner, list.core_roster, list.member_chains) {
                                   Ok(_) => ()
                                   Err(_) => {
                                     ch_alerts = ch_alerts + 1
@@ -8568,13 +8637,13 @@ pub fn handle_cmd_native_step_opts(
                                   contiguous_ok = false
                                 }
                               }
-                              Err(_) => { have_baseline = false; contiguous_ok = false; ch_alerts = ch_alerts + 1 }
+                              Err(_) => unreadable = true
                             }
                           }
-                          Err(_) => { have_baseline = false; contiguous_ok = false; ch_alerts = ch_alerts + 1 }
+                          Err(_) => unreadable = true
                         }
                       }
-                      _ => { have_baseline = false; contiguous_ok = false; ch_alerts = ch_alerts + 1 }
+                      _ => unreadable = true
                     }
                   }
                   None => {
@@ -8585,6 +8654,14 @@ pub fn handle_cmd_native_step_opts(
                     } else {
                       ch_alerts = ch_alerts + 1
                     }
+                  }
+                }
+                if unreadable {
+                  have_baseline = false
+                  unreadable_msgs = unreadable_msgs + 1
+                  if contiguous_ok && seq == expected_seq {
+                    contiguous_seq = seq
+                    contiguous_hash = zeros(32)
                   }
                 }
                 expected_seq = seq + 1L
@@ -8641,10 +8718,11 @@ pub fn handle_cmd_native_step_opts(
         ))
       } else {
         let dev_note = if enrolled_dev_id.length() > 0 { "设备=" + short_id(enrolled_dev_id) + "，" } else { "" }
+        let unreadable_note = if unreadable_msgs > 0 { "，" + unreadable_msgs.to_string() + " 条读不了" } else { "" }
         let partial_note = if total_alerts > 0 { "（部分较早记录暂未解开）" } else { "" }
         emit(link_ui::Ev::RecoveryDrillDone(
           true,
-          "已恢复账号与历史协作（" + dev_note + recovered_boxes.to_string() + " 段密钥，" + recovered_msgs.to_string() + " 条消息）" + partial_note,
+          "已恢复账号与历史协作（" + dev_note + recovered_boxes.to_string() + " 段密钥，" + recovered_msgs.to_string() + " 条消息" + unreadable_note + "）" + partial_note,
         ))
       }
       cfg
@@ -8771,7 +8849,10 @@ pub fn handle_cmd_native_step_opts(
           }
         }
       }
-      if ep_id != pre_roster.current_epoch && r_seq <= pre_roster.roster_seq {
+      // (a kept key the list does not commit to would seal a message nobody can read)
+      let key_holds = ep_id == pre_roster.current_epoch &&
+        verify_epoch_key_commit_str(channel_id, ep_id, k_ep, pre_roster.epoch_commit(ep_id)) is Ok(_)
+      if !key_holds && r_seq <= pre_roster.roster_seq {
         let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
         if sk_box.length() != 32 {
           let err = "缺少本机密钥，请先同步"
