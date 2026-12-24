@@ -321,6 +321,8 @@ pub fn execute_relay_request(
   execute_relay_request_pop(world, cfg, spec, None)
 }
 
+let AI_NOT_REMOVED : String = "没能移出，请再试一次。"
+
 pub enum FetchOpError {
   Transient(Int, String)
   NotFound(String)
@@ -777,22 +779,23 @@ fn fetch_all_envelopes_native(
 
 /// What the message after `target_seq` says of it: its hash, or 32 zero bytes when it is certain nobody can read it (the
 /// key of its epoch is the one the signed list commits to, and still it does not open or is not in the right form).
-/// None when that cannot be said: the relay did not answer, or there is no such key here. Never zeros then, as a reader
+/// An error when that cannot be said: the relay did not answer, or there is no such key here. Never zeros then, as a reader
 /// that can open the message would take the next one as out of order.
 ///
 /// `past_bad_box` (removing an AI or a person, which changes the key): zeros too when this device was in the chat then, by
 /// the list just read, and was given no box for that epoch, or one that certainly holds no such key. Else whoever made
 /// the boxes could never be removed. Once somebody signed that change, the next message says zeros as well.
-fn fetch_tail_envelope_hash_native(
+fn fetch_tail_envelope_hash_typed_native(
   world : World,
   cfg : RelayConfig,
   channel_id : String,
   target_seq : Int64,
   fallback_k_epoch : Bytes,
   past_bad_box~ : Bool = false,
-) -> Option[Bytes] {
+) -> Result[Bytes, FetchOpError] {
+  let unknown = FetchOpError::Integrity("no hash of message " + target_seq.to_string())
   if target_seq <= 0L {
-    return None
+    return Err(unknown)
   }
   let after = target_seq - 1L
   let path = "/api/v1/channels/" + channel_id + "/envelopes?after_seq=" + after.to_string() + "&limit=5"
@@ -802,9 +805,9 @@ fn fetch_tail_envelope_hash_native(
     body_json: "",
   })
   if !should_commit_http_status(st) {
-    return None
+    return Err(classify_http_fetch_error(st, body))
   }
-  let j = match json::parse(body) { Ok(v) => v; Err(_) => return None }
+  let j = match json::parse(body) { Ok(v) => v; Err(_) => return Err(unknown) }
   let tail = j.get_array("tail").unwrap_or([])
   let mut found : Option[json::Json] = None
   for i in 0..<tail.length() {
@@ -813,7 +816,7 @@ fn fetch_tail_envelope_hash_native(
       break
     }
   }
-  let item = match found { Some(v) => v; None => return None }
+  let item = match found { Some(v) => v; None => return Err(unknown) }
   let ep = item.get_i64("epoch_id").unwrap_or(0L)
   let kept_key = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
     Ok(Some(cj)) => lookup_cached_epoch_key_native(cj, ep)
@@ -829,50 +832,60 @@ fn fetch_tail_envelope_hash_native(
   }
   for k in tries {
     match tail_message_hash_native(item, channel_id, k) {
-      Some(h) => return Some(h)
+      Some(h) => return Ok(h)
       None => ()
     }
   }
   // It does not open: is that the message, or the key?
-  let roster = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
-    Ok((_, r)) => r
-    Err(_) => return None
-  }
+  let (_, roster) = fetch_channel_info_and_roster_typed_native(world, cfg, channel_id)?
   if signed_unread_native(roster, target_seq) {
-    return Some(zeros(32))
+    return Ok(zeros(32))
   }
   let commit = roster.epoch_commit(ep)
   for k in tries {
     if verify_epoch_key_commit_str(channel_id, ep, k, commit) is Ok(_) {
-      return Some(zeros(32))
+      return Ok(zeros(32))
     }
   }
   // Somebody who came after it has no key to it: whoever let them in signed what its hash is.
   for a in roster.member_add_anchors {
     if a.2 == target_seq && a.3.length() == 32 && !is_all_zero(a.3) {
-      return Some(a.3)
+      return Ok(a.3)
     }
   }
   let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
     Ok(Some(v)) => v
-    _ => return None
+    _ => return Err(unknown)
   }
   let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
   let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
   if dev_id.length() == 0 || sk_box.length() != 32 {
-    return None
+    return Err(unknown)
   }
   // (what this gives is the key the list commits to, or nothing)
   match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, commit) {
     Ok(k) => {
       let _ = save_channel_epoch_key_only_native(world, cfg.home_dir, channel_id, ep, k)
       match tail_message_hash_native(item, channel_id, k) {
-        Some(h) => Some(h)
-        None => Some(zeros(32))
+        Some(h) => Ok(h)
+        None => Ok(zeros(32))
       }
     }
-    Err(FetchOpError::BadBox(_)) if past_bad_box => Some(zeros(32))
-    Err(FetchOpError::NotFound(_)) if past_bad_box && was_user_member_in_epoch_native(roster, load_auth_user_id_native(world, cfg.home_dir), ep) => Some(zeros(32))
+    Err(FetchOpError::BadBox(_)) if past_bad_box => Ok(zeros(32))
+    Err(FetchOpError::NotFound(_)) if past_bad_box && was_user_member_in_epoch_native(roster, load_auth_user_id_native(world, cfg.home_dir), ep) => Ok(zeros(32))
+    Err(e) => Err(e)
+  }
+}
+
+fn fetch_tail_envelope_hash_native(
+  world : World,
+  cfg : RelayConfig,
+  channel_id : String,
+  target_seq : Int64,
+  fallback_k_epoch : Bytes,
+) -> Option[Bytes] {
+  match fetch_tail_envelope_hash_typed_native(world, cfg, channel_id, target_seq, fallback_k_epoch) {
+    Ok(h) => Some(h)
     Err(_) => None
   }
 }
@@ -929,16 +942,26 @@ fn prev_hash_or_ask_native(
   }
 }
 
-fn resolve_channel_tail_anchor_native(
+fn resolve_channel_tail_anchor_native(world : World, cfg : RelayConfig, channel_id : String, info_j : json::Json) -> Result[(Int64, Bytes, Int64), String] {
+  match resolve_channel_tail_anchor_typed_native(world, cfg, channel_id, info_j) {
+    Ok(v) => Ok(v)
+    Err(e) => Err(fetch_op_error_msg(e))
+  }
+}
+
+fn resolve_channel_tail_anchor_typed_native(
   world : World,
   cfg : RelayConfig,
   channel_id : String,
   info_j : json::Json,
   past_bad_box~ : Bool = false,
-) -> Result[(Int64, Bytes, Int64), String] {
+) -> Result[(Int64, Bytes, Int64), FetchOpError] {
   let next_seq_srv = info_j.get_i64("next_seq").unwrap_or(1L)
   let srv_tail = if next_seq_srv > 1L { next_seq_srv - 1L } else { 0L }
-  let local_ch = load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id)?
+  let local_ch = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
+    Ok(v) => v
+    Err(e) => return Err(FetchOpError::Integrity(e))
+  }
   let prev_ss = match local_ch { Some(cj) => cj.get_i64("sender_seq").unwrap_or(0L); None => 0L }
   if srv_tail == 0L {
     return Ok((0L, zeros(32), prev_ss))
@@ -950,10 +973,8 @@ fn resolve_channel_tail_anchor_native(
     }
     None => ()
   }
-  match fetch_tail_envelope_hash_native(world, cfg, channel_id, srv_tail, Bytes::new(0), past_bad_box=past_bad_box) {
-    Some(h) => Ok((srv_tail, h, prev_ss))
-    None => Err("failed to resolve tail envelope hash at seq " + srv_tail.to_string())
-  }
+  let h = fetch_tail_envelope_hash_typed_native(world, cfg, channel_id, srv_tail, Bytes::new(0), past_bad_box=past_bad_box)?
+  Ok((srv_tail, h, prev_ss))
 }
 
 fn collect_channel_member_keychains_native(
@@ -1912,6 +1933,51 @@ fn unreadable_message_native(channel_id : String, seq : Int64, epoch_id : Int64)
   }
 }
 
+/// The local file of the epochs whose key was kept from this device, by chat.
+let UNREAD_EPOCHS : String = "unread_epochs"
+
+fn has_epoch_native(epochs : Array[Int64], epoch_id : Int64) -> Bool {
+  for e in epochs { if e == epoch_id { return true } }
+  false
+}
+
+fn unread_epochs_native(world : World, home_dir : String, channel_id : String) -> Array[Int64] {
+  let out : Array[Int64] = []
+  match load_json_state_checked(world, home_dir, UNREAD_EPOCHS) {
+    Ok(Some(j)) => {
+      for e in j.get_array(channel_id).unwrap_or([]) {
+        out.push(e.get_i64("epoch").unwrap_or(0L))
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn keep_unread_epochs_native(world : World, home_dir : String, channel_id : String, was : Array[Int64], now : Array[Int64]) -> Unit {
+  let mut same = was.length() == now.length()
+  for e in now { if !has_epoch_native(was, e) { same = false } }
+  if same || home_dir.length() == 0 {
+    return ()
+  }
+  let _ = rmw_json_state_locked_native(world, home_dir, UNREAD_EPOCHS, fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let left : Array[(String, json::Json)] = []
+    match cur? {
+      Some(j) => match j.as_obj() {
+        Some(obj) => { for f in obj.entries() { if f.0 != channel_id { left.push(f) } } }
+        None => ()
+      }
+      None => ()
+    }
+    if now.length() > 0 {
+      let items : Array[json::Json] = []
+      for e in now { items.push(json::Json::obj([("epoch", json::Json::int(e))])) }
+      left.push((channel_id, json::Json::arr(items)))
+    }
+    Ok(if left.length() == 0 { JsonRmwOp::Delete } else { JsonRmwOp::Write(json::Json::obj(left)) })
+  })
+}
+
 fn sync_channel_from_seq_native(
   world : World,
   cfg : RelayConfig,
@@ -1970,6 +2036,14 @@ fn sync_channel_from_seq_native(
   let ch_opt = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) { Ok(v) => v; Err(_) => None }
 
   let epoch_keys : Array[(Int64, Bytes)] = []
+  // Epochs whose key was kept from this device: it was in the chat then, and got no box, or one that holds no such key.
+  // Their messages are ones nobody here can read, and nobody is blamed for that.
+  let kept_from_me : Array[Int64] = []
+  // Those of them whose key was not there when their messages were read before, and is now.
+  let mut key_came = false
+  let without_key = unread_epochs_native(world, cfg.home_dir, channel_id)
+  // Epochs whose key the relay did not answer for: their messages wait for the next sync.
+  let not_answered : Array[Int64] = []
   let mut ep = if from_epoch > 0L { from_epoch } else { 1L }
   while ep <= cur_epoch {
     let expected_commit = roster.epoch_commit(ep)
@@ -1997,15 +2071,12 @@ fn sync_channel_from_seq_native(
           let dev_id = dev.get_str("device_id").unwrap_or("")
           let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
           if dev_id.length() > 0 && sk_box.length() == 32 {
-            match fetch_missing_device_epoch_key_native(world, cfg, channel_id, ep, dev_id, sk_box, expected_commit) {
+            match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, expected_commit) {
               Ok(k) => got = Some(k)
-              Err(e) => {
-                if str_contains(e, "epoch_key_commit") {
-                  alert_count = alert_count + 1
-                  fork_alert = true
-                  integrity_detail = e
-                }
-              }
+              Err(FetchOpError::BadBox(_)) => kept_from_me.push(ep)
+              Err(FetchOpError::NotFound(_)) => if was_user_member_in_epoch_native(roster, my_uid, ep) { kept_from_me.push(ep) }
+              Err(FetchOpError::Transient(_, _)) => not_answered.push(ep)
+              Err(_) => ()
             }
           }
         }
@@ -2013,11 +2084,18 @@ fn sync_channel_from_seq_native(
       }
     }
     match got {
-      Some(k) => epoch_keys.push((ep, k))
+      Some(k) => {
+        epoch_keys.push((ep, k))
+        if has_epoch_native(without_key, ep) {
+          key_came = true
+        }
+      }
       None => ()
     }
     ep = ep + 1L
   }
+  // Read again from the start then: the words take the place of what stood for them.
+  let after_seq = if key_came { 0L } else { after_seq }
 
   let tail = match fetch_all_envelopes_native(world, cfg, channel_id, after_seq, 200) {
     Ok(rows) => rows
@@ -2316,7 +2394,12 @@ fn sync_channel_from_seq_native(
           _ => unreadable = true
         }
       }
+      None if has_epoch_native(kept_from_me, e_id) => unreadable = true
       None => {
+        // Nothing is known of it yet: read again from here next time.
+        if has_epoch_native(not_answered, e_id) {
+          break
+        }
         have_baseline = false
         if e_id < from_epoch || !was_user_member_in_epoch_native(roster, my_uid, e_id) {
           ()
@@ -2337,6 +2420,14 @@ fn sync_channel_from_seq_native(
     expected_seq = seq + 1L
   }
 
+  // (one the relay did not answer for this time is still not read)
+  let still_without = kept_from_me.copy()
+  for e in without_key {
+    if not_answered.length() > 0 && !has_epoch_native(still_without, e) {
+      still_without.push(e)
+    }
+  }
+  keep_unread_epochs_native(world, cfg.home_dir, channel_id, without_key, still_without)
   let ai_names = ai_names_native(world, cfg.home_dir, channel_id, ais, ai_labels)
   for m in list_rows_native(channel_id, roster, ais, people, ai_names, my_root_cached, my_uid, from_epoch, tail, last_seq_seen, read_at_ms) {
     msgs.push(m)
@@ -2636,7 +2727,10 @@ pub fn hydrate_all_native_opts(
         let mut note = "已同步元信息"
         let mut over = kept_over_native(kept_chats, cid)
         if cid.length() > 0 && id_opt is Some(_) {
-          let sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag)
+          let mut sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag)
+          if stop_ais_when_over_native(world, cfg, cid, sout, emit) {
+            sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag)
+          }
           synced_seen_mids.push((cid, sout.seen_client_msg_ids))
           for m in sout.messages {
             all_msgs.push(m)
@@ -3137,6 +3231,7 @@ pub fn hydrate_all_native_opts(
     hydrated_ch_recs.push(ch_full)
     emit(link_ui::Ev::HydrateChannel(ch_full))
   }
+  say_undone_native(world, cfg.home_dir, emit)
   if cfg.home_dir.length() > 0 && user_id.length() > 0 {
     let _ = save_channels_summary_native(world, cfg.home_dir, hydrated_ch_recs, ch_statuses, emit_now_ms)
   }
@@ -3689,7 +3784,7 @@ pub fn reseal_channel_backup_boxes_typed_native(
     ep = ep + 1L
   }
   if sk_box.length() > 0 { wipe_bytes(sk_box) }
-  let keep_agents : Array[(String, Bytes)] = []
+  let keep_agents = ais_to_key_native(roster, Bytes::new(0))
   let check_now_ms = clock_now_ms(world)
   if roster.channel_kind != "app_audit" {
     for i in 0..<roster.active_agents.length() {
@@ -3698,7 +3793,6 @@ pub fn reseal_channel_backup_boxes_typed_native(
         wipe_bytes(new_k_epoch)
         return Err(FetchOpError::Transient(0, "存在已到期 AI 尚未完成移除，稍后重试"))
       }
-      keep_agents.push((ag.link_id, ag.pk_agent_box))
     }
   }
   let include_apps = roster_include_apps_native(roster)
@@ -4929,6 +5023,7 @@ pub fn hydrate_local_cache_native(
       None => ()
     }
   }
+  say_undone_native(world, cfg.home_dir, emit)
   let cached_approvals = load_approvals_cache(world, cfg.home_dir)
   for app_item in cached_approvals {
     emit_cached_approval(emit, app_item, now_ms)
@@ -6428,9 +6523,9 @@ fn admit_verified_agent_native(
     Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
   }
   let agents : Array[(String, Bytes)] = []
-  for i in 0..<roster.active_agents.length() {
-    if roster.active_agents[i].link_id != link_id {
-      agents.push((roster.active_agents[i].link_id, roster.active_agents[i].pk_agent_box))
+  for a in ais_to_key_native(roster, Bytes::new(0)) {
+    if a.0 != link_id {
+      agents.push(a)
     }
   }
   agents.push((link_id, pk_agent_box))
@@ -7409,7 +7504,11 @@ pub fn handle_cmd_native_step_opts(
       }
       let (info_j, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
         Ok(p) => p
-        Err(e) => { emit(link_ui::Ev::StatusNotice("读取协作记录失败：" + e)); return cfg }
+        Err(e) => {
+          log_fault_native(world, "an AI is not removed", e)
+          emit(link_ui::Ev::StatusNotice(AI_NOT_REMOVED))
+          return cfg
+        }
       }
       let my_root = match load_json_state_checked(world, cfg.home_dir, "identity") {
         Ok(Some(id)) => b64_decode_or_empty(id.get_str("root_id").unwrap_or(""))
@@ -7429,7 +7528,10 @@ pub fn handle_cmd_native_step_opts(
           wipe_change_native(done)
           emit(link_ui::Ev::StatusNotice("已断开，" + link_ui::disconnect_honest_detail))
         }
-        Err(e) => emit(link_ui::Ev::StatusNotice(e))
+        Err(e) => {
+          log_fault_native(world, "an AI is not removed", e)
+          emit(link_ui::Ev::StatusNotice(AI_NOT_REMOVED))
+        }
       }
       cfg
     }
@@ -7439,6 +7541,10 @@ pub fn handle_cmd_native_step_opts(
     }
     link_ui::Cmd::LeaveChat(channel_id) => {
       leave_chat_native(world, cfg, channel_id, emit)
+      cfg
+    }
+    link_ui::Cmd::GoOn(channel_id) => {
+      go_on_leaving_native(world, cfg, emit, only=channel_id)
       cfg
     }
     link_ui::Cmd::RefreshAll => {
