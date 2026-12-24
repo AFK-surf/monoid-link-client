@@ -1,0 +1,329 @@
+// A message nobody can read, put last in a chat by somebody who wants to stop the others: it is said in its place, the
+// ones after it are read, and people can still remove an AI, let somebody in and send.
+
+import "crypto"
+import "fs"
+import "json"
+import "link_core"
+import "link_ui"
+
+/// The ways a message can be one nobody can read, though the relay took it.
+enum UrBad {
+  OtherKey
+  NotAMessage
+  NotBase64
+}
+
+fn ur_ways() -> Array[(UrBad, String)] {
+  [(UrBad::OtherKey, "sealed with another key"), (UrBad::NotAMessage, "opens, but is not a message"), (UrBad::NotBase64, "not base64url")]
+}
+
+/// Somebody in the room, or their AI, sends one: the relay keeps nothing that says which.
+fn ur_spoil(room : AoRoom, how : UrBad) -> Unit {
+  let seq = room.tail.length() + 1
+  let mid = ao_uuid(80000 + seq)
+  let ep = room.epoch[0]
+  let nonce = crypto::sha256(mid.to_bytes()).slice(0, 24)
+  let key = match how {
+    UrBad::OtherKey => crypto::sha256("ur-other".to_bytes())
+    _ => room.keys[room.keys.length() - 1].1
+  }
+  let ct = ao_ok(seal_envelope_native(key, nonce, room.cid, ep, mid, "nothing anyone wrote".to_bytes()))
+  let said = match how { UrBad::NotBase64 => "***"; _ => b64url_encode(ct) }
+  room.tail.push(json::Json::obj([
+    ("seq", json::Json::int(seq.to_int64())), ("epoch_id", json::Json::int(ep)), ("client_msg_id", json::Json::str(mid)),
+    ("nonce_b64", json::Json::str(b64url_encode(nonce))), ("ct_b64", json::Json::str(said)),
+  ]))
+  // (whoever writes next cannot say what it was)
+  room.last[0] = zeros(32)
+}
+
+/// Lin's chat with Maya, each with an AI in it; Maya wrote that somebody else brought hers.
+fn ur_room(n : Int, lin : AoPerson, maya : AoPerson, chen : AoPerson) -> (AoRoom, String, String) {
+  let r = ao_room(n, lin, [maya])
+  let (mine, hers) = (ao_uuid(n + 700), ao_uuid(n + 750))
+  ao_admit(r, lin, mine, None, "Claude")
+  ao_admit(r, maya, hers, Some(chen.root), "Codex")
+  ao_say(r, lin, "hello")
+  (r, mine, hers)
+}
+
+fn ur_tail_page(r : AoRoom) -> String {
+  "/api/v1/channels/" + r.cid + "/envelopes?after_seq=" + (r.tail.length() - 1).to_string()
+}
+
+/// The signed entries sent with the first post to a path that ends in `to`.
+fn AoSeen::signed(self : AoSeen, to : String) -> Array[link_core::RosterEntry] {
+  let out : Array[link_core::RosterEntry] = []
+  for p in self.posts {
+    if str_ends_with_ascii(p.0, to) {
+      for e in p.1.get_array("roster_entries").unwrap_or([]) {
+        match link_core::roster_entry_from_cbor_bytes(ao_ok(b64url_decode(e.get_str("entry_b64").unwrap_or("")))) {
+          Ok(v) => out.push(v)
+          Err(_) => panic("a signed entry")
+        }
+      }
+      break
+    }
+  }
+  out
+}
+
+/// The message sent last, opened.
+fn AoSeen::sent(self : AoSeen, r : AoRoom) -> Option[(Int64, link_core::EnvelopeInner)] {
+  let mut out : Option[(Int64, link_core::EnvelopeInner)] = None
+  for p in self.posts {
+    if str_ends_with_ascii(p.0, "/envelopes") {
+      let ep = p.1.get_i64("expected_epoch_id").unwrap_or(0L)
+      let mut key = Bytes::new(0)
+      for k in r.keys { if k.0 == ep { key = k.1 } }
+      let pt = ao_ok(open_envelope_native(
+        key, ao_ok(b64url_decode(p.1.get_str("nonce_b64").unwrap_or(""))), r.cid, ep, p.1.get_str("client_msg_id").unwrap_or(""),
+        ao_ok(b64url_decode(p.1.get_str("ct_b64").unwrap_or(""))),
+      ))
+      match link_core::envelope_inner_from_cbor_bytes(pt) {
+        Ok(v) => out = Some((p.1.get_i64("expected_tail_seq").unwrap_or(0L), v))
+        Err(_) => panic("a message")
+      }
+    }
+  }
+  out
+}
+
+fn AoSeen::told(self : AoSeen) -> String {
+  let mut out = ""
+  for n in self.notices { out = out + n + "; " }
+  out
+}
+
+fn AoSeen::unreadable(self : AoSeen) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for m in self.msgs { if m.body == "1 条读不了" { out.push(m.seq) } }
+  out
+}
+
+fn ur_must(ok : Bool, what : String) -> Unit {
+  if !ok { panic(what) }
+}
+
+test "an AI is removed from a chat whose last message nobody can read" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  for way in ur_ways() {
+    let (r, mine, hers) = ur_room(231, lin, maya, chen)
+    ur_spoil(r, way.0)
+    for ai in [(hers, "hers"), (mine, "mine")] {
+      let seen = ao_look(w, lin, [lin, maya, chen], [r], [(r, mine, "Claude")], remove=Some((r, ai.0)))
+      let entries = seen.signed("/disconnect")
+      ur_must(entries.length() == 1, way.1 + ": " + ai.1 + " is removed: " + seen.told())
+      let e = entries[0]
+      ur_must(e.payload.anchor_seq.unwrap_or(-1L) == 2L, way.1 + ": it says which message is last")
+      ur_must(bytes_eq(e.payload.anchor_msg_hash.unwrap_or(Bytes::new(0)), zeros(32)), way.1 + ": and that its hash is not known")
+      ur_must(e.payload.epoch_key_commit is Some(_), way.1 + ": the key changes")
+    }
+  }
+}
+
+test "somebody is let into a chat whose last message nobody can read" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, _) = ur_room(232, lin, maya, chen)
+  ur_spoil(r, UrBad::OtherKey)
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], doing=Some(fn(cfg : RelayConfig, _take : (link_ui::Ev) -> Unit) -> Unit {
+    match add_channel_member_tx_native(w, cfg, r.cid, chen.uid, "") {
+      Ok(_) => ()
+      Err(e) => panic("let in: " + e)
+    }
+  }))
+  let mut sent = 0
+  for p in seen.posts { if p.1.get_array("epoch_boxes").unwrap_or([]).length() > 0 { sent = sent + 1 } }
+  ur_must(sent == 1, "the list goes to the relay: " + seen.told())
+}
+
+test "a message is sent after one nobody can read, and does not say what that was" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  for way in ur_ways() {
+    let (r, _, _) = ur_room(233, lin, maya, chen)
+    ur_spoil(r, way.0)
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      handle_cmd_native(w, cfg, link_ui::Cmd::SendMessage(r.cid, ao_uuid(9331), "still here"), take)
+    }))
+    match seen.sent(r) {
+      Some((after, m)) => {
+        ur_must(after == 2L, way.1 + ": after the last one")
+        ur_must(bytes_eq(m.prev_channel_msg_hash, zeros(32)), way.1 + ": zeros for what cannot be read")
+      }
+      None => panic(way.1 + ": sent: " + seen.told())
+    }
+  }
+}
+
+test "with the relay failing, or without the right key, nothing is sent as if the last message could not be read" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, mine, _) = ur_room(234, lin, maya, chen)
+  ur_spoil(r, UrBad::OtherKey)
+  let last = r.keys.length() - 1
+  let but_last : Array[(Int64, Bytes)] = []
+  for i in 0..<last { but_last.push(r.keys[i]) }
+  let wrong = but_last.copy()
+  wrong.push((r.keys[last].0, crypto::sha256("not the key".to_bytes())))
+  let acts = fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    handle_cmd_native(w, cfg, link_ui::Cmd::DisconnectLink(r.cid, mine), take)
+    handle_cmd_native(w, cfg, link_ui::Cmd::SendMessage(r.cid, ao_uuid(9341), "still here"), take)
+  }
+  let cases : Array[(String, Option[Array[(Int64, Bytes)]], Array[String])] = [
+    ("the relay fails", None, [ur_tail_page(r)]),
+    ("the list is not answered", None, ["/api/v1/channels/" + r.cid + "/roster"]),
+    ("no key", Some(but_last), []),
+    ("a key the list does not commit to", Some(wrong), []),
+  ]
+  for c in cases {
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [(r, mine, "Claude")], keys=c.1, failing=c.2, doing=Some(acts))
+    let mut sent = ""
+    for p in seen.posts { sent = sent + p.0 + " " + json_stringify_or_empty(p.1) + "; " }
+    ur_must(sent == "", c.0 + ": nothing is sent, not " + sent)
+    ur_must(str_contains(seen.told(), "not sent: "), c.0 + ": and it says so: " + seen.told())
+  }
+}
+
+test "a message that can be read is never left out of what the next one says" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, _) = ur_room(235, lin, maya, chen)
+  // its list is one this device does not know, but it opens
+  let head = r.head[0]
+  r.head[0] = crypto::sha256("no such list".to_bytes())
+  ao_say(r, maya, "under no list")
+  r.head[0] = head
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    handle_cmd_native(w, cfg, link_ui::Cmd::SendMessage(r.cid, ao_uuid(9351), "still here"), take)
+  }))
+  match seen.sent(r) {
+    Some((_, m)) => ur_must(bytes_eq(m.prev_channel_msg_hash, r.last[0]), "its real hash")
+    None => panic("sent: " + seen.told())
+  }
+}
+
+test "somebody new sends first, after messages from before they came" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, _) = ur_room(236, lin, maya, chen)
+  ao_write(r, lin, lin.did, lin.sk_sign, 0L, "member.add", fn(p : RosterPayload) -> RosterPayload {
+    RosterPayload::{ ..p, member_user_id: chen.uid, member_root_id: Some(chen.root) }
+  })
+  r.active.push(chen)
+  let now = r.keys[r.keys.length() - 1]
+  let seen = ao_look(w, chen, [lin, maya, chen], [r], [], keys=Some([now]), doing=Some(fn(cfg : RelayConfig, _take : (link_ui::Ev) -> Unit) -> Unit {
+    match fetch_tail_envelope_hash_native(w, cfg, r.cid, 1L, now.1) {
+      Some(h) => ur_must(bytes_eq(h, r.last[0]), "what the one who let them in signed")
+      None => panic("the last message's hash is known")
+    }
+  }))
+  ur_must(seen.unreadable().length() == 0, "what was said before they came is not told as unreadable")
+}
+
+test "a message nobody can read is said in its place, and the ones after it are read as ever" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  for way in ur_ways() {
+    let (r, _, _) = ur_room(237, lin, maya, chen)
+    ur_spoil(r, way.0)
+    ao_say(r, maya, "after it")
+    ur_spoil(r, way.0)
+    let home = ao_home(w, 237)
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [], home=home)
+    seen.sound()
+    let at = seen.unreadable()
+    ur_must(at.length() == 2 && at[0] == 2L && at[1] == 4L, way.1 + ": two are said to be unreadable, in their places")
+    ao_says(seen.said("after it"), "苏明", way.1)
+    // read up to and past it: only what is new is read next, and that is not held to it
+    ao_say(r, maya, "later")
+    let next = ao_look(w, lin, [lin, maya, chen], [r], [], home=home, only_new=true)
+    next.sound()
+    ur_must(next.msgs.length() == 1 && next.msgs[0].body == "later", way.1 + ": only the new one is read, not " + next.msgs.length().to_string())
+    let _ = fs::remove_dir(w, home)
+  }
+}
+
+test "a message that says nothing of a readable one before it is still told as out of order" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, _) = ur_room(238, lin, maya, chen)
+  r.last[0] = zeros(32)
+  ao_say(r, maya, "leaves one out")
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [])
+  ur_must(str_contains(seen.told(), "prev_channel_msg_hash mismatch at seq 2"), "out of order: " + seen.told())
+  ur_must(seen.unreadable().length() == 0, "and not as unreadable")
+}
+
+test "a message under a list nobody knows is unreadable, after the list is read once more" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, _) = ur_room(239, lin, maya, chen)
+  let head = r.head[0]
+  r.head[0] = crypto::sha256("no such list".to_bytes())
+  ao_say(r, maya, "under no list")
+  r.head[0] = head
+  ao_say(r, maya, "after it")
+  let home = ao_home(w, 239)
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], home=home)
+  seen.sound()
+  let at = seen.unreadable()
+  ur_must(at.length() == 1 && at[0] == 2L, "the one is unreadable")
+  ao_says(seen.said("under no list"), "(no such message)", "its words are not shown")
+  ao_says(seen.said("after it"), "苏明", "the next one is")
+  let next = ao_look(w, lin, [lin, maya, chen], [r], [], home=home, only_new=true)
+  ur_must(next.msgs.length() == 0, "it is not read over and over")
+  let _ = fs::remove_dir(w, home)
+}
+
+test "a message under a newer list than this device read is read once that list is" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, _) = ur_room(240, lin, maya, chen)
+  let info = json_stringify_or_empty(json::Json::obj([
+    ("channel_id", json::Json::str(r.cid)), ("kind", json::Json::str("chat")), ("mode", json::Json::str("persistent")), ("title", json::Json::str("")),
+    ("current_epoch", json::Json::int(r.epoch[0])), ("recoverable_from_epoch", json::Json::int(1L)), ("members_meta", json::Json::arr([
+      json::Json::obj([("user_id", json::Json::str(lin.uid)), ("display_name", json::Json::str(lin.name))]),
+      json::Json::obj([("user_id", json::Json::str(maya.uid)), ("display_name", json::Json::str(maya.name))]),
+    ])),
+  ]))
+  let list = json_stringify_or_empty(json::Json::obj([("roster_entries", json::Json::arr(r.entries.copy()))]))
+  let key = r.keys.length() - 1
+  ao_write(r, lin, lin.did, lin.sk_sign, 0L, "member.add", fn(p : RosterPayload) -> RosterPayload {
+    RosterPayload::{ ..p, member_user_id: chen.uid, member_root_id: Some(chen.root) }
+  })
+  r.active.push(chen)
+  // sent with the key from before that change, naming the list after it
+  let newest = r.keys[key + 1]
+  let _ = r.keys.pop()
+  r.epoch[0] = r.epoch[0] - 1L
+  ao_say(r, maya, "under the new list")
+  r.epoch[0] = r.epoch[0] + 1L
+  r.keys.push(newest)
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], first=[("/api/v1/channels/" + r.cid, info), ("/api/v1/channels/" + r.cid + "/roster", list)])
+  seen.sound()
+  ur_must(seen.unreadable().length() == 0, "nothing is unreadable")
+  ao_says(seen.said("under the new list"), "苏明", "it is read")
+}
+
+test "getting a history back counts what nobody can read, and goes on past it" (w : World) {
+  let ent = crypto::sha256("ur-recovery".to_bytes()).slice(0, 20)
+  let code = match link_ui::format_recovery_code_mrk1(ent) { Ok(s) => s; Err(e) => panic(e) }
+  let km = ao_ok(derive_backup_keys_native(ent))
+  let lin = ao_person(1, "lin", "林小满", ao_uuid(101), backup=Some(km))
+  let (_, maya, chen) = ao_people()
+  let (r, _, _) = ur_room(241, lin, maya, chen)
+  ur_spoil(r, UrBad::OtherKey)
+  let head = r.head[0]
+  r.head[0] = crypto::sha256("no such list".to_bytes())
+  ao_say(r, maya, "under no list")
+  r.head[0] = head
+  ao_say(r, maya, "after them")
+  let boxes : Array[(String, String)] = []
+  for k in r.keys {
+    let eb = ao_ok(seal_epoch_box_native(r.cid, k.0, "backup:" + lin.uid, km.pk_backup_box, k.1, crypto::sha256("ur-eph".to_bytes())))
+    boxes.push(("/api/v1/channels/" + r.cid + "/epochs/" + k.0.to_string() + "/box", json_stringify_or_empty(json::Json::obj([
+      ("epoch_id", json::Json::int(k.0)), ("recipient_id", json::Json::str(eb.recipient_id)), ("suite_id", json::Json::int(eb.suite_id.to_int64())),
+      ("enc_b64", json::Json::str(b64url_encode(eb.enc))), ("ct_b64", json::Json::str(b64url_encode(eb.ct))),
+    ]))))
+  }
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], more=boxes, doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    handle_cmd_native(w, cfg, link_ui::Cmd::RecoverIdentityAndHistory(code), take)
+  }))
+  seen.sound()
+  let told = seen.told()
+  ur_must(str_contains(told, "，2 条消息，2 条读不了）;"), "two back and two unreadable, and no more to say: " + told)
+}
