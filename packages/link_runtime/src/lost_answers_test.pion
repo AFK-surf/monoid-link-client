@@ -1,0 +1,487 @@
+// A request that never came to the relay, and one it did whose answer was lost: what the person is told, and what is there after they try again.
+
+import "crypto"
+import "json"
+import "link_core"
+import "link_ui"
+
+/// An AI that took up my invite and waits to be let in.
+fn la_waits(room : AoRoom, lid : String) -> Bytes {
+  let sk_invite = crypto::sha256(("la-invite-" + lid).to_bytes())
+  let pk_invite = match crypto::ed25519_public_key(sk_invite) { Ok(p) => p; Err(_) => panic("invite key") }
+  let (pks, pkb) = ao_ai_keys(lid)
+  let bare = link_core::AgentDelegation::{
+    channel_id: room.cid, link_id: lid, agent_id: lid, pk_agent_sign: pks, pk_agent_box: pkb, created_at_ms: ao_t0, sig: Bytes::new(0),
+  }
+  let un = match link_core::agent_delegation_to_cbor_bytes(bare, false) { Ok(v) => v; Err(_) => panic("delegation") }
+  let sig = match link_core::sign_agent_delegation(bare, sk_invite) { Ok(v) => v.sig; Err(_) => panic("delegation") }
+  room.links.push(json::Json::obj([
+    ("link_id", json::Json::str(lid)), ("channel_id", json::Json::str(room.cid)), ("kind", json::Json::str("chat_agent")),
+    ("state", json::Json::str("pending_redeem")), ("agent_label", json::Json::str("Codex")), ("link_mode", json::Json::str("persistent")),
+    ("pk_agent_sign", json::Json::str(b64url_encode(pks))), ("pk_agent_box", json::Json::str(b64url_encode(pkb))),
+    ("delegation_b64", json::Json::str(b64url_encode(un))), ("delegation_sig_b64", json::Json::str(b64url_encode(sig))),
+  ]))
+  pk_invite
+}
+
+/// What a page is told, in turn.
+struct LaHeard { words : Array[String] }
+
+fn LaHeard::take(self : LaHeard) -> String {
+  let mut out = ""
+  for x in self.words { out = out + (if out == "" { "" } else { "; " }) + x }
+  self.words.clear()
+  out
+}
+
+fn la_heard(heard : LaHeard, pass : (link_ui::Ev) -> Unit) -> (link_ui::Ev) -> Unit {
+  fn(ev : link_ui::Ev) -> Unit {
+    let say = fn(x : String) -> Unit { heard.words.push(x) }
+    match ev {
+      link_ui::Ev::StatusNotice(x) => say("\"" + x.words() + "\"")
+      link_ui::Ev::MessageSendResult(id, _, ok, unsure, _) => say(id + (if ok { " sent" } else if unsure { " unsure" } else { " not sent" }))
+      link_ui::Ev::UnsentMessages(all) => {
+        let mut now = all.length().to_string() + " left"
+        for m in all {
+          now = now + ", " + m.body + ": " + match m.state { link_ui::SendState::Sending => "sending"; link_ui::SendState::Unsure => "unsure"; link_ui::SendState::NotSent(_) => "not sent" }
+        }
+        say(now)
+      }
+      link_ui::Ev::AiWaits(_, _, how) => say(match how {
+        link_ui::AiWait::Nothing => "waits for nothing"
+        link_ui::AiWait::Trying(_) => "tried again"
+        link_ui::AiWait::Stopped(why) => "stopped, " + ai_wait_code(link_ui::AiWait::Stopped(why))
+      })
+      link_ui::Ev::LinkAdmitted(_, _, _) => say("in")
+      link_ui::Ev::LinkDisconnected(_, _) => say("out")
+      link_ui::Ev::RoomDoubted(_, d, _, _) => if d.any() { say("ALARM") }
+      link_ui::Ev::ChatOver(_, link_ui::ChatEnd::Unusable) => say("ALARM")
+      _ => ()
+    }
+    pass(ev)
+  }
+}
+
+/// Every message sent, as it was sent.
+fn la_envelopes(seen : AoSeen) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for p in seen.posts {
+    if p.0.ends_with("/envelopes") { out.push((p.1.get_str("client_msg_id").unwrap_or(""), json_stringify_or_empty(p.1))) }
+  }
+  out
+}
+
+fn la_same(all : Array[(String, String)], from : Int, to : Int, what : String) -> Unit {
+  for i in from..<to { debug_assert(all[i].1 == all[from].1, what + ": the very same bytes, " + i.to_string()) }
+}
+
+/// How often the chat has it, by a read of it all.
+fn la_there(w : World, cfg : RelayConfig, cid : String, text : String) -> Int {
+  let mut n = 0
+  let sout = sync_channel_from_seq_native(w, cfg, cid, load_auth_user_id_native(w, cfg.home_dir), "os_keyring", 0L)
+  for m in sout.messages { if m.body == text { n = n + 1 } }
+  n
+}
+
+fn la_port(cfg : RelayConfig) -> Int {
+  let url = cfg.base_url
+  ao_ok(parse_i64(url.slice("http://127.0.0.1:".length(), url.length()))).to_int()
+}
+
+/// Lin's chat with Maya and an AI of Lin's, and what is done there. `fates`: what becomes of the requests (`ao_look`).
+fn la_chat(w : World, n : Int, fates : Array[(String, Int)], act : (RelayConfig, AoRoom, String, LaHeard, (link_ui::Cmd) -> Unit) -> Unit) -> AoSeen {
+  let (lin, maya, chen) = ao_people()
+  let r = ao_room(n, lin, [maya])
+  let ai = ao_uuid(n + 1000)
+  ao_admit(r, lin, ai, None, "Claude")
+  ao_say(r, maya, "hi")
+  ao_look(w, lin, [lin, maya, chen], [r], [], loses=fates, doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    keep_keys_in_native(cfg.home_dir, KeyStore::InFiles)
+    let heard = LaHeard::{ words: [] }
+    act(cfg, r, ai, heard, fn(c : link_ui::Cmd) -> Unit { handle_cmd_native(w, cfg, c, la_heard(heard, take)) })
+  }))
+}
+
+let LA_OFFLINE : String = "\"网络连不上，请检查后重试。\""
+
+test "a message or its answer lost once is sent once, and the person sees nothing of it" (w : World) {
+  for fate in [0, 1, 500] {
+    let seen = la_chat(w, 910 + fate, [("/envelopes", fate)], fn(cfg : RelayConfig, r : AoRoom, _ai : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+      does(link_ui::Cmd::SendMessage(r.cid, "m-1", "words"))
+      ao_says(heard.take(), "1 left, words: sending; 0 left; m-1 sent", "told")
+      debug_assert(la_there(w, cfg, r.cid, "words") == 1, "it is there once")
+    })
+    seen.sound()
+    let all = la_envelopes(seen)
+    debug_assert(all.length() == 2, "sent twice")
+    la_same(all, 0, 2, "sent again")
+  }
+}
+
+test "a message with no answer at all is unsure, never not sent, and is found out about by the next sync" (w : World) {
+  for fate in [0, 1] {
+    let e = "/envelopes"
+    let seen = la_chat(w, 920 + fate, [(e, fate), (e, fate), (e, fate)], fn(cfg : RelayConfig, r : AoRoom, _ai : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+      does(link_ui::Cmd::SendMessage(r.cid, "m-1", "words"))
+      ao_says(heard.take(), "1 left, words: sending; 1 left, words: unsure; m-1 unsure; " + LA_OFFLINE, "told")
+      // (all of it is on the disk: this is as after the app was closed)
+      does(link_ui::Cmd::RefreshAll)
+      let told = heard.take()
+      debug_assert(told.contains("0 left; m-1 sent") && !told.contains("not sent"), "the sync finds out: " + told)
+      debug_assert(la_there(w, cfg, r.cid, "words") == 1, "it is there once")
+    })
+    seen.sound()
+    let all = la_envelopes(seen)
+    debug_assert(all.length() == 4, "three times, and once by the sync")
+    la_same(all, 0, 4, "never sealed anew without a refusal")
+  }
+}
+
+test "a message with no answer over a new key: the old bytes are asked about first" (w : World) {
+  for fate in [0, 1] {
+    let e = "/envelopes"
+    let seen = la_chat(w, 930 + fate, [(e, fate), (e, fate), (e, fate)], fn(cfg : RelayConfig, r : AoRoom, ai : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+      does(link_ui::Cmd::SendMessage(r.cid, "m-1", "words"))
+      does(link_ui::Cmd::DisconnectLink(r.cid, ai))
+      let _ = heard.take()
+      does(link_ui::Cmd::RefreshAll)
+      let told = heard.take()
+      debug_assert(told.contains("0 left; m-1 sent"), "told: " + told)
+      debug_assert(la_there(w, cfg, r.cid, "words") == 1, "it is there once")
+    })
+    seen.sound()
+    let all = la_envelopes(seen)
+    la_same(all, 0, 4, "the old bytes")
+    if fate == 1 {
+      debug_assert(all.length() == 4, "it was there: nothing is sealed anew")
+    } else {
+      // the relay refused the old key, so it is not there
+      debug_assert(all.length() == 5 && all[4].1 != all[0].1 && all[4].0 == all[0].0, "sealed anew by the same id")
+    }
+  }
+}
+
+test "a refusal that says nothing of the message leaves it unsure" (w : World) {
+  let e = "/envelopes"
+  let seen = la_chat(w, 940, [(e, 1), (e, 401)], fn(cfg : RelayConfig, r : AoRoom, _ai : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+    does(link_ui::Cmd::SendMessage(r.cid, "m-1", "words"))
+    let told = heard.take()
+    debug_assert(told.contains("m-1 unsure") && !told.contains("not sent"), "told: " + told)
+    // pressed again: still one message
+    does(link_ui::Cmd::SendMessage(r.cid, "m-1", "words"))
+    ao_says(heard.take(), "1 left, words: sending; 0 left; m-1 sent", "told")
+    debug_assert(la_there(w, cfg, r.cid, "words") == 1, "it is there once")
+  })
+  la_same(la_envelopes(seen), 0, 3, "the same bytes")
+}
+
+test "a message surely not sent keeps its words, and goes out when the person presses again" (w : World) {
+  let seen = la_chat(w, 941, [("/envelopes", 403)], fn(cfg : RelayConfig, r : AoRoom, _ai : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+    does(link_ui::Cmd::SendMessage(r.cid, "m-1", "words"))
+    ao_says(heard.take(), "1 left, words: sending; 1 left, words: not sent; m-1 not sent; \"没发出去。请再试一次。\"", "told")
+    ao_ask(w, la_port(cfg), "/net-off")
+    does(link_ui::Cmd::SendMessage(r.cid, "m-1", "words"))
+    ao_says(heard.take(), "1 left, words: sending; 1 left, words: not sent; m-1 not sent; \"没发出去。网络连不上，请检查后重试。\"", "with no network nothing went out")
+    ao_ask(w, la_port(cfg), "/net-on")
+    does(link_ui::Cmd::RefreshAll)
+    let told = heard.take()
+    debug_assert(told.contains("1 left, words: not sent") && !told.contains("m-1"), "it waits for the person: " + told)
+    // (another text by the id of a message that is kept is refused)
+    does(link_ui::Cmd::SendMessage(r.cid, "m-1", "other words"))
+    debug_assert(heard.take().contains("m-1 not sent"), "not by the same id")
+    does(link_ui::Cmd::SendMessage(r.cid, "m-2", "more"))
+    ao_says(heard.take(), "2 left, words: not sent, more: sending; 1 left, words: not sent; m-2 sent", "another one")
+    does(link_ui::Cmd::SendMessage(r.cid, "m-1", "words"))
+    ao_says(heard.take(), "1 left, words: sending; 0 left; m-1 sent", "pressed again")
+    debug_assert(la_there(w, cfg, r.cid, "words") == 1 && la_there(w, cfg, r.cid, "other words") == 0, "it is there once")
+    does(link_ui::Cmd::SendMessage("", "m-3", "nowhere"))
+    let _ = heard.take()
+  })
+  debug_assert(la_envelopes(seen).length() == 3, "refused, more, words")
+}
+
+test "a message that did not arrive goes out late only by the person's hand, and one forgotten never" (w : World) {
+  let e = "/envelopes"
+  let seen = la_chat(w, 942, [(e, 0), (e, 0), (e, 0), (e, 0), (e, 0), (e, 0)], fn(cfg : RelayConfig, r : AoRoom, ai : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+    does(link_ui::Cmd::SendMessage(r.cid, "m-1", "words"))
+    does(link_ui::Cmd::SendMessage(r.cid, "m-2", "a slip"))
+    does(link_ui::Cmd::DiscardPendingSend(r.cid, "m-2"))
+    does(link_ui::Cmd::DisconnectLink(r.cid, ai))
+    let _ = ao_ok(note_unsent_native(w, cfg.home_dir, r.cid, "m-1", [("at_ms", json::Json::int(clock_now_ms(w) - SEND_LATE_MS - 1000L))]))
+    let _ = heard.take()
+    does(link_ui::Cmd::RefreshAll)
+    let told = heard.take()
+    debug_assert(told.contains("1 left, words: not sent; m-1 not sent"), "told: " + told)
+    debug_assert(la_there(w, cfg, r.cid, "words") == 0, "not by itself")
+    does(link_ui::Cmd::SendMessage(r.cid, "m-1", "words"))
+    debug_assert(la_there(w, cfg, r.cid, "words") == 1 && la_there(w, cfg, r.cid, "a slip") == 0, "by hand")
+  })
+  seen.sound()
+}
+
+test "what is known of a message is on this device before it goes out, and is not mistaken later" (w : World) {
+  let e = "/envelopes"
+  let id = ao_uuid(3944)
+  let seen = la_chat(w, 944, [(e, 1), (e, 1), (e, 1), (e, 1)], fn(cfg : RelayConfig, r : AoRoom, ai : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+    let quiet = fn(_e : link_ui::Ev) -> Unit {}
+    // the app is closed before an answer comes
+    let item = ao_ok(keep_unsent_native(w, cfg.home_dir, r.cid, id, "words"))
+    let _ = seal_and_send_native(w, cfg, load_auth_user_id_native(w, cfg.home_dir), r.cid, item, quiet)
+    debug_assert(has_unsure_native(w, cfg.home_dir), "it may be there")
+    // asked about, and still no answer
+    debug_assert(go_on_waiting_native(w, cfg, la_heard(heard, quiet)), "still nobody knows")
+    ao_says(heard.take(), "1 left, words: unsure", "told")
+    // the relay has it by this id, sealed otherwise: that one counts, whatever the key is by now
+    does(link_ui::Cmd::DisconnectLink(r.cid, ai))
+    let _ = heard.take()
+    let _ = ao_ok(note_unsent_native(w, cfg.home_dir, r.cid, id, [("ct_b64", json::Json::str(b64url_encode(zeros(64))))]))
+    debug_assert(!go_on_waiting_native(w, cfg, la_heard(heard, quiet)), "it is known now")
+    ao_says(heard.take(), "0 left; " + id + " sent", "told")
+    debug_assert(la_there(w, cfg, r.cid, "words") == 1, "it is there once")
+    // forgotten while it was about to go
+    let slip = ao_ok(keep_unsent_native(w, cfg.home_dir, r.cid, "m-2", "a slip"))
+    drop_unsent_native(w, cfg.home_dir, r.cid, "m-2")
+    let _ = send_kept_native(w, cfg, slip, false, quiet)
+    debug_assert(la_there(w, cfg, r.cid, "a slip") == 0, "it does not go out")
+  })
+  seen.sound()
+  debug_assert(la_envelopes(seen)[0].0 == id, "the relay knows it by the page's id")
+}
+
+test "what is not sent is sealed on this device, shown with no network, and gone at sign-out" (w : World) {
+  let e = "/envelopes"
+  let _ = la_chat(w, 943, [(e, 1), (e, 1), (e, 1)], fn(cfg : RelayConfig, r : AoRoom, _ai : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+    does(link_ui::Cmd::SendMessage(r.cid, "m-1", "a secret plan"))
+    let path = state_file_path(cfg.home_dir, UNSENT)
+    let raw = ao_ok(fs_read_bytes(w, path))
+    debug_assert(raw.length() > HEAD_LEN && raw[0].to_int() == 0x89, "sealed")
+    debug_assert(assert_file_mode_0600(w, path).is_ok(), "0600")
+    let _ = heard.take()
+    let auth = ao_ok(load_json_state_checked(w, cfg.home_dir, "auth")).unwrap_or(json::Json::null())
+    let _ = save_json_state(w, cfg.home_dir, "auth", json_with(auth, [("monoid_sub", json::Json::str("sub_lin_1"))]))
+    debug_assert(hydrate_local_cache_native(w, cfg, "sub_lin_1", la_heard(heard, fn(_e : link_ui::Ev) -> Unit {})), "opened with no network")
+    let told = heard.take()
+    debug_assert(told.contains("1 left, a secret plan: unsure"), "told: " + told)
+    // a file that can't be read: nothing goes out that might be there already, and the file stays
+    let _ = write_secret_file_0600(w, path, "\x89MLKF damaged".to_bytes())
+    let damaged = ao_ok(fs_read_bytes(w, path))
+    does(link_ui::Cmd::SendMessage(r.cid, "m-2", "next"))
+    debug_assert(heard.take().starts_with("m-2 not sent; \"本机账号文件损坏"), "it says so")
+    debug_assert(la_there(w, cfg, r.cid, "next") == 0 && bytes_eq(ao_ok(fs_read_bytes(w, path)), damaged), "nothing sent, nothing written over")
+    let _ = write_secret_file_0600(w, path, raw)
+    debug_assert(clear_auth_session_only_native(w, cfg.home_dir).is_ok(), "signed out")
+    debug_assert(!fs_exists(w, path), "gone")
+  })
+}
+
+/// The same chat with an AI that waits to be let in on Lin's invite. `state`: of its link.
+fn la_knock(w : World, n : Int, fates : Array[(String, Int)], act : (RelayConfig, AoRoom, String, LaHeard, (link_ui::Ev) -> Unit) -> Unit, state~ : String = "pending_redeem", ends~ : Int64 = 0L, more~ : (AoRoom, String) -> Unit = fn(_r : AoRoom, _l : String) -> Unit {}) -> AoSeen {
+  let (lin, maya, chen) = ao_people()
+  let r = ao_room(n, lin, [maya])
+  let lid = ao_uuid(n + 2000)
+  let pk = la_waits(r, lid)
+  let link = r.links[r.links.length() - 1]
+  let _ = r.links.pop()
+  r.links.push(ao_with(ao_with(link, "state", json::Json::str(state)), "expires_at_ms", if ends > 0L { json::Json::int(ends) } else { json::Json::null() }))
+  more(r, lid)
+  ao_look(w, lin, [lin, maya, chen], [r], [], loses=fates, doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let _ = ao_ok(record_link_invite_pin_full_native(w, cfg.home_dir, lid, r.cid, b64url_encode(pk), "Codex", "persistent", ends))
+    let heard = LaHeard::{ words: [] }
+    act(cfg, r, lid, heard, la_heard(heard, take))
+  }))
+}
+
+fn la_posts(seen : AoSeen, end : String) -> Int {
+  let mut n = 0
+  for p in seen.posts { if p.0.ends_with(end) { n = n + 1 } }
+  n
+}
+
+test "an AI let in with the request or the answer lost once is in, whoever asked" (w : World) {
+  let mut n = 950
+  for fate in [0, 1] {
+    for pressed in [true, false] {
+      n = n + 1
+      let seen = la_knock(w, n, [("/admit", fate)], fn(cfg : RelayConfig, r : AoRoom, lid : String, heard : LaHeard, take : (link_ui::Ev) -> Unit) -> Unit {
+        if pressed { handle_cmd_native(w, cfg, link_ui::Cmd::AdmitAgentLink(r.cid, lid), take) } else { let _ = handle_auto_admit_event_native(w, cfg, r.cid, lid, take) }
+        ao_says(heard.take(), "waits for nothing; in; \"AI 进来了\"", "told")
+        // the key that came with it is the chat's now
+        handle_cmd_native(w, cfg, link_ui::Cmd::SendMessage(r.cid, "m-1", "welcome"), take)
+        debug_assert(la_there(w, cfg, r.cid, "welcome") == 1, "the chat goes on")
+        let _ = heard.take()
+        // pressed once more: it is in, by the same keys
+        handle_cmd_native(w, cfg, link_ui::Cmd::AdmitAgentLink(r.cid, lid), take)
+        ao_says(heard.take(), "waits for nothing; in; \"AI 进来了\"", "once more")
+      })
+      seen.sound()
+      debug_assert(la_posts(seen, "/admit") == 2 - fate, "asked for again only where the list does not have it")
+    }
+  }
+}
+
+test "an AI that could not be let in for want of an answer is tried again, until it is in" (w : World) {
+  let a = "/admit"
+  let seen = la_knock(w, 960, [(a, 0), (a, 503), (a, 0), (a, 0), (a, 0), (a, 0)], fn(cfg : RelayConfig, r : AoRoom, lid : String, heard : LaHeard, take : (link_ui::Ev) -> Unit) -> Unit {
+    debug_assert(handle_auto_admit_event_native(w, cfg, r.cid, lid, take).is_err(), "no answer")
+    ao_says(heard.take(), "tried again", "nothing is said to have failed")
+    debug_assert(go_on_waiting_native(w, cfg, take), "after a while: still waits")
+    ao_says(heard.take(), "tried again", "told")
+    debug_assert(!go_on_waiting_native(w, cfg, take), "after a while: nothing waits")
+    ao_says(heard.take(), "waits for nothing; in; \"AI 进来了\"", "told")
+  })
+  seen.sound()
+  // an answer cut short says nothing of the invite
+  let cut = la_knock(w, 962, [], fn(cfg : RelayConfig, r : AoRoom, lid : String, heard : LaHeard, take : (link_ui::Ev) -> Unit) -> Unit {
+    ao_ask(w, la_port(cfg), "/cut-links")
+    debug_assert(handle_auto_admit_event_native(w, cfg, r.cid, lid, take).is_err(), "no word on it")
+    ao_says(heard.take(), "tried again", "not withdrawn")
+    debug_assert(!go_on_waiting_native(w, cfg, take), "in the end")
+  })
+  debug_assert(la_posts(cut, "/admit") == 1, "let in")
+  // a sync does it as well: also for one whose knock this device never heard
+  let slept = la_knock(w, 961, [], fn(cfg : RelayConfig, _r : AoRoom, _lid : String, heard : LaHeard, take : (link_ui::Ev) -> Unit) -> Unit {
+    handle_cmd_native(w, cfg, link_ui::Cmd::RefreshAll, take)
+    let told = heard.take()
+    debug_assert(told.contains("waits for nothing; in; "), "told: " + told)
+  })
+  debug_assert(la_posts(slept, "/admit") == 1, "once")
+}
+
+test "an AI is not tried again where that is no use, and the person is told why" (w : World) {
+  let kick = fn(r : AoRoom, lid : String) -> Unit {
+    let (lin, _, _) = ao_people()
+    ao_admit(r, lin, lid, None, "Codex")
+    let _ = r.links.pop()
+    ao_write(r, lin, lin.did, lin.sk_sign, 0L, "agent.kick", fn(p : RosterPayload) -> RosterPayload { RosterPayload::{ ..p, link_id: lid } })
+  }
+  let by_maya = fn(r : AoRoom, lid : String) -> Unit {
+    let (_, maya, _) = ao_people()
+    ao_admit(r, maya, lid, None, "Codex")
+    let _ = r.links.pop()
+  }
+  let nothing = fn(_r : AoRoom, _l : String) -> Unit {}
+  let ways : Array[(String, String, Int64, Array[(String, Int)], (AoRoom, String) -> Unit)] = [
+    ("expired", "expired", 1000L, [], nothing), ("withdrawn", "revoked", 0L, [], nothing), ("refused", "pending_redeem", 0L, [("/admit", 403)], nothing),
+    ("withdrawn", "pending_redeem", 0L, [("/admit", 404)], nothing), ("withdrawn", "pending_redeem", 0L, [], kick), ("not_itself", "pending_redeem", 0L, [], by_maya),
+  ]
+  for i in 0..<ways.length() {
+    let (why, state, ends, fates, more) = ways[i]
+    let seen = la_knock(w, 970 + i, fates, state=state, ends=ends, more=more, fn(cfg : RelayConfig, r : AoRoom, lid : String, heard : LaHeard, take : (link_ui::Ev) -> Unit) -> Unit {
+      debug_assert(handle_auto_admit_event_native(w, cfg, r.cid, lid, take).is_err(), why)
+      ao_says(heard.take(), "stopped, " + why + "; \"AI 没能进来，请让它再试一次\"", why)
+      debug_assert(!go_on_waiting_native(w, cfg, take), why + ": nothing waits")
+      handle_cmd_native(w, cfg, link_ui::Cmd::RefreshAll, take)
+      let told = heard.take()
+      debug_assert(told.contains("stopped, " + why) && !told.contains("in; "), why + ", after a sync: " + told)
+    })
+    debug_assert(la_posts(seen, "/admit") == fates.length(), why + ": not asked for again")
+  }
+}
+
+test "another device's invite is not this one's to answer" (w : World) {
+  let seen = la_knock(w, 980, [], fn(cfg : RelayConfig, r : AoRoom, lid : String, heard : LaHeard, take : (link_ui::Ev) -> Unit) -> Unit {
+    let _ = remove_link_invite_pin_native(w, cfg.home_dir, lid)
+    debug_assert(handle_auto_admit_event_native(w, cfg, r.cid, lid, take).is_err(), "not let in")
+    handle_cmd_native(w, cfg, link_ui::Cmd::RefreshAll, take)
+    let told = heard.take()
+    debug_assert(!told.contains("AI 没能进来") && !told.contains("stopped"), "and nothing is said of it: " + told)
+  })
+  debug_assert(la_posts(seen, "/admit") == 0, "nothing sent")
+}
+
+test "a list that does not hold is an alarm, also after a lost answer" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  for what in ["admit", "cut"] {
+    let r = ao_room(if what == "admit" { 981 } else { 982 }, lin, [maya])
+    let ai = ao_uuid(1981)
+    ao_admit(r, lin, ai, None, "Claude")
+    let lid = ao_uuid(2981)
+    let pk = la_waits(r, lid)
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [], more=[br_list(r, br_forged(r.entries))], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let _ = ao_ok(record_link_invite_pin_full_native(w, cfg.home_dir, lid, r.cid, b64url_encode(pk), "Codex", "persistent", 0L))
+      let heard = LaHeard::{ words: [] }
+      handle_cmd_native(w, cfg, if what == "admit" { link_ui::Cmd::AdmitAgentLink(r.cid, lid) } else { link_ui::Cmd::DisconnectLink(r.cid, ai) }, la_heard(heard, take))
+      let told = heard.take()
+      debug_assert(told.contains("ALARM") && !told.contains("网络"), what + ": " + told)
+    }))
+    debug_assert(seen.posts.length() == 0, "nothing is written on such a list")
+  }
+}
+
+test "only the very entry sent counts, and only the very AI let in" (w : World) {
+  let no_answer = fn() -> (Int, String) { (0, "") }
+  let _ = la_chat(w, 983, [], fn(cfg : RelayConfig, r : AoRoom, ai : String, _heard : LaHeard, _does : (link_ui::Cmd) -> Unit) -> Unit {
+    let (_, roster) = ao_ok(fetch_channel_info_and_roster_native(w, cfg, r.cid))
+    debug_assert(post_change_native(w, cfg, r.cid, roster.roster_seq, roster.head_hash, no_answer) is Ok(_), "it is in the list")
+    debug_assert(post_change_native(w, cfg, r.cid, roster.roster_seq, zeros(32), no_answer) is Err(FetchOpError::Other(409, _)), "another change came first")
+    debug_assert(post_change_native(w, cfg, r.cid, roster.roster_seq + 1L, zeros(32), no_answer) is Err(FetchOpError::Transient(_, _)), "nobody knows")
+    let (pks, pkb) = ao_ai_keys(ai)
+    let a = roster.core_roster.agents[0]
+    let root = a.admitted_by_root_id
+    debug_assert(ai_by_list_native(roster, ai, pks, pkb, a.expires_at_ms, root) is Some(Ok(_)), "in")
+    debug_assert(ai_by_list_native(roster, ai, zeros(32), pkb, a.expires_at_ms, root) is Some(Err(_)), "another signing key")
+    debug_assert(ai_by_list_native(roster, ai, pks, zeros(32), a.expires_at_ms, root) is Some(Err(_)), "another box key")
+    debug_assert(ai_by_list_native(roster, ai, pks, pkb, a.expires_at_ms + 1L, root) is Some(Err(_)), "another end")
+    debug_assert(ai_by_list_native(roster, ao_uuid(1), pks, pkb, a.expires_at_ms, root) is None, "not there")
+  })
+  let (lin, maya, chen) = ao_people()
+  let r = ao_room(984, lin, [maya])
+  let _ = ao_look(w, lin, [lin, maya, chen], [r], [], more=[br_list(r, br_forged(r.entries))], doing=Some(fn(cfg : RelayConfig, _take : (link_ui::Ev) -> Unit) -> Unit {
+    match post_change_native(w, cfg, r.cid, 9L, zeros(32), no_answer) {
+      Err(e) => debug_assert(is_integrity_native(e), "no network does not explain it")
+      Ok(_) => panic("taken")
+    }
+  }))
+}
+
+test "an AI disconnected with the request or the answer lost is out, and is not said to be in" (w : World) {
+  for fate in [0, 1] {
+    let seen = la_chat(w, 985 + fate, [("/disconnect", fate)], fn(cfg : RelayConfig, r : AoRoom, ai : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+      does(link_ui::Cmd::DisconnectLink(r.cid, ai))
+      ao_says(heard.take(), "out; waits for nothing; \"AI 已断开，以后的消息它都看不到了，之前看过的收不回。\"", "told")
+      does(link_ui::Cmd::SendMessage(r.cid, "m-1", "just us"))
+      debug_assert(la_there(w, cfg, r.cid, "just us") == 1, "the chat goes on under the new key")
+    })
+    seen.sound()
+    debug_assert(la_posts(seen, "/disconnect") == 2 - fate, "asked for again only where the list has it")
+  }
+  let d = "/disconnect"
+  let _ = la_chat(w, 987, [(d, 0), (d, 0), (d, 0)], fn(_cfg : RelayConfig, r : AoRoom, ai : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+    does(link_ui::Cmd::DisconnectLink(r.cid, ai))
+    ao_says(heard.take(), LA_OFFLINE, "no network is not a refusal")
+  })
+}
+
+test "one that somebody else took out is out, and the chat says who did it" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let r = ao_room(988, maya, [lin])
+  let ai = ao_uuid(1988)
+  ao_admit(r, lin, ai, None, "Claude")
+  ao_write(r, maya, maya.did, maya.sk_sign, 0L, "agent.kick", fn(p : RosterPayload) -> RosterPayload { RosterPayload::{ ..p, link_id: ai } })
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    handle_cmd_native(w, cfg, link_ui::Cmd::DisconnectLink(r.cid, ai), take)
+    handle_cmd_native(w, cfg, link_ui::Cmd::RefreshAll, take)
+  }))
+  debug_assert(seen.posts.length() == 0, "nothing is left to do")
+  debug_assert(seen.rows().contains("苏明移出了") && !seen.rows().contains("你移出了"), "who did it: " + seen.rows())
+}
+
+test "a person removed with the request or the answer lost is out, once" (w : World) {
+  for fate in [0, 1] {
+    let (_, maya, _) = ao_people()
+    let seen = la_chat(w, 990 + fate, [("/roster", fate)], fn(_cfg : RelayConfig, r : AoRoom, _ai : String, _heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+      does(link_ui::Cmd::RemovePerson(r.cid, maya.uid))
+    })
+    seen.sound()
+    debug_assert(la_posts(seen, "/roster") == 2 - fate, "asked for again only where the list has them")
+    debug_assert(seen.overs[seen.overs.length() - 1].1 == "你移出了苏明，聊天已结束", "over: " + seen.overs[seen.overs.length() - 1].1)
+    debug_assert(seen.undone[seen.undone.length() - 1].1 == "", "nothing is left undone")
+  }
+  // under way for somebody by another key: who is there now is not the one
+  let (_, maya, _) = ao_people()
+  let seen = la_chat(w, 992, [], fn(cfg : RelayConfig, r : AoRoom, _ai : String, _heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+    let _ = ao_ok(keep_going_native(w, cfg.home_dir, r.cid, Some(Going::Remove(Leaver::{ user_id: maya.uid, root: crypto::sha256("another".to_bytes()), out: false }))))
+    does(link_ui::Cmd::RefreshAll)
+  })
+  debug_assert(la_posts(seen, "/roster") == 0 && seen.over(ao_room(992, maya, [])) == "", "Maya stays")
+}

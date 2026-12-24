@@ -17,6 +17,8 @@ pub struct GenEmitGate {
   pub hook_active : AtomicInt
   pub hook_entered : AtomicInt
   pub hook_release : AtomicInt
+  /// Told when an event says that something waits to be gone on with (`waits_native`).
+  pub waiting : Channel[Int]
 }
 
 /// Single canonical emit helper: acquires `emit_mu` FIRST, checks `account_gen == expected_gen`
@@ -43,7 +45,37 @@ pub fn emit_if_current_gen(
       sent = true
     }
   })
+  if sent && waits_native(ev) {
+    let _ = gate.waiting.try_send(1)
+  }
   sent
+}
+
+/// Whether an event says that something had no answer and is to be gone on with.
+fn waits_native(ev : link_ui::Ev) -> Bool {
+  match ev {
+    link_ui::Ev::UnsentMessages(all) => {
+      for m in all { if m.state == link_ui::SendState::Unsure { return true } }
+      false
+    }
+    link_ui::Ev::AiWaits(_, _, link_ui::AiWait::Trying(_)) => true
+    _ => false
+  }
+}
+
+/// How long to wait before the next try: 5, 15, 45, 135 seconds, then every 5 minutes.
+fn go_on_after_ms(tries : Int) -> Int {
+  let mut ms = 5000
+  for _ in 0..<(if tries > 4 { 4 } else { tries }) { ms = ms * 3 }
+  if ms > 300000 { 300000 } else { ms }
+}
+
+/// Goes on with all that waits, and gives whether something still does.
+fn go_on_waiting_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Bool {
+  go_on_sending_native(world, cfg, emit)
+  go_on_admitting_native(world, cfg, emit)
+  for a in all_ai_waits_native(world, cfg.home_dir) { if a.2 is link_ui::AiWait::Trying(_) { return true } }
+  has_unsure_native(world, cfg.home_dir)
 }
 
 pub struct LinkRuntimeHandle {
@@ -382,6 +414,7 @@ pub fn LinkRuntimeHandle::shutdown(self : LinkRuntimeHandle) -> Unit {
   self.ws_wake.close()
   self.sync_retry_wake.close()
   self.grace_wake.close()
+  self.gate.waiting.close()
   self.ws_cfg_box.update(fn(old : (String, String, String, Int)) -> (String, String, String, Int) {
     (old.0, "", "", self.account_gen.load())
   })
@@ -876,6 +909,7 @@ pub fn start_link_plugin_runtime(
     hook_active: AtomicInt::new(0),
     hook_entered: AtomicInt::new(0),
     hook_release: AtomicInt::new(0),
+    waiting: Channel::new(1),
   }
   let conn_box : Mutex[ConnMachine] = Mutex::new(ConnMachine::new(0, eff_conn_cfg.offline_grace_ms))
   let host_sub_box : Mutex[String] = Mutex::new(init_sub)
@@ -1031,6 +1065,41 @@ pub fn start_link_plugin_runtime(
           fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
         )
         break
+      }
+    }
+  })
+
+  // 0c. Goes on with what had no answer while the connection stays up (a sync does it whenever that comes back). Blocks
+  // while nothing waits.
+  spawn(s, fn() -> Unit {
+    while ws_stop.load() == 0 {
+      match gate.waiting.recv() {
+        Some(_) => ()
+        None => break
+      }
+      let my_gen = account_gen.load()
+      let mut tries = 0
+      let mut waits = true
+      while waits && ws_stop.load() == 0 && account_gen.load() == my_gen {
+        let mut left = if eff_conn_cfg.offline_grace_ms > 0L && eff_conn_cfg.offline_grace_ms < 500L { 100 } else { go_on_after_ms(tries) }
+        while left > 0 && ws_stop.load() == 0 && account_gen.load() == my_gen {
+          let slice = if left > 100 { 100 } else { left }
+          sleep_ms(world, slice)
+          left = left - slice
+        }
+        cmd_exec_mu.with_lock(fn(_u : Int) -> Unit {
+          let mut now = ("", "", "", -1)
+          ws_cfg_box.with_lock(fn(v : (String, String, String, Int)) -> Unit { now = v })
+          if ws_stop.load() != 0 || now.3 != my_gen || now.1.length() == 0 {
+            waits = false
+            return ()
+          }
+          waits = go_on_waiting_native(
+            world, RelayConfig::{ base_url: now.0, session_token: now.1, home_dir: now.2, root_home_dir: root_home_dir },
+            fn(ev : link_ui::Ev) -> Unit { let _ = emit_if_current_gen(world, gate, my_gen, ev, fn(e : link_ui::Ev) -> Unit { ctx.emit(e) }) },
+          )
+        })
+        tries = tries + 1
       }
     }
   })

@@ -399,21 +399,80 @@ fn ao_foe_admits(answers : String, room : String, foe : AoFoe, n : Int) -> Strin
   ao_put(out, "/api/v1/links", json_stringify_or_empty(json::Json::obj([("links", json::Json::arr(links))])))
 }
 
-/// What the relay does with a message: it takes one that says which was last.
-fn ao_take_message(answers : String, room : String, body : String) -> (Int, String) {
+/// What the relay does with an AI let in: once, by an entry for the epoch after this one.
+fn ao_take_admission(answers : String, path : String, body : String) -> (Int, String) {
+  let has = fn(p : String) -> json::Json {
+    json::parse(json::parse(answers).unwrap_or(json::Json::null()).get_str(p).unwrap_or("")).unwrap_or(json::Json::null())
+  }
+  let room = path.slice(0, "/api/v1/channels/".length() + 36)
+  let lid = path.slice(room.length() + 7, path.length() - 6)
+  let (info, said) = (has(room), json::parse(body).unwrap_or(json::Json::null()))
+  let entry = said.get("roster_entry").unwrap_or(json::Json::null())
+  let entries = has(room + "/roster").get_array("roster_entries").unwrap_or([])
+  let now = info.get_i64("current_epoch").unwrap_or(0L)
+  let links : Array[json::Json] = []
+  let mut state = ""
+  for l in has("/api/v1/links").get_array("links").unwrap_or([]) {
+    if l.get_str("link_id").unwrap_or("") == lid {
+      state = l.get_str("state").unwrap_or("")
+      links.push(ao_with(l, "state", json::Json::str("active")))
+    } else {
+      links.push(l)
+    }
+  }
+  if state == "" { return (404, answers) }
+  if state != "pending_redeem" || entry.get_i64("epoch_id").unwrap_or(0L) != now + 1L || said.get_i64("expected_epoch_id").unwrap_or(0L) != now ||
+    entry.get_str("prev_hash").unwrap_or("") != entries[entries.length() - 1].get_str("entry_hash").unwrap_or("") {
+    return (409, answers)
+  }
+  entries.push(entry)
+  let next_info = ao_with(info, "current_epoch", json::Json::int(now + 1L))
+  let chans : Array[json::Json] = []
+  for c in has("/api/v1/channels").get_array("channels").unwrap_or([]) {
+    chans.push(if c.get_str("channel_id").unwrap_or("") == info.get_str("channel_id").unwrap_or("") { next_info } else { c })
+  }
+  let mut out = ao_put(answers, room, json_stringify_or_empty(next_info))
+  out = ao_put(out, "/api/v1/channels", json_stringify_or_empty(json::Json::obj([("channels", json::Json::arr(chans))])))
+  out = ao_put(out, room + "/roster", json_stringify_or_empty(json::Json::obj([("roster_entries", json::Json::arr(entries))])))
+  (200, ao_put(out, "/api/v1/links", json_stringify_or_empty(json::Json::obj([("links", json::Json::arr(links))]))))
+}
+
+/// What the relay does with a message, and the code or the place in the chat it answers with. As the service: first it
+/// looks for the message by its id and key; then the key must be the one of now; then it must say which was last.
+fn ao_take_message(answers : String, room : String, body : String) -> (Int, String, String) {
   let all = json::parse(answers).unwrap_or(json::Json::null())
   let info = json::parse(all.get_str(room).unwrap_or("")).unwrap_or(json::Json::null())
   let m = json::parse(body).unwrap_or(json::Json::null())
   let next = info.get_i64("next_seq").unwrap_or(1L)
-  if m.get_i64("expected_tail_seq").unwrap_or(-1L) != next - 1L { return (409, answers) }
+  // (one it has already, by its id under the same key: the same again is taken, another refused)
+  let had = json::parse(all.get_str(room + "/taken").unwrap_or("{}")).unwrap_or(json::Json::null())
+  let by = m.get_str("sender_tag").unwrap_or("") + "/" + m.get_str("client_msg_id").unwrap_or("")
+  match had.get_str(by) {
+    Some(kept) => return if kept.ends_with("/" + m.get_str("ct_b64").unwrap_or("")) {
+      (200, "{\"deduplicated\":true,\"seq\":" + kept.slice(0, str_index_of_byte(kept, 47)) + "}", answers)
+    } else {
+      (409, "{\"code\":\"idempotency_conflict\"}", answers)
+    }
+    None => ()
+  }
+  if m.get_i64("expected_epoch_id").unwrap_or(-1L) != info.get_i64("current_epoch").unwrap_or(0L) { return (409, "{\"code\":\"conflict\"}", answers) }
+  if m.get_i64("expected_tail_seq").unwrap_or(-1L) != next - 1L {
+    return (409, "{\"code\":\"stale_tail\",\"current_tail_seq\":" + (next - 1L).to_string() + "}", answers)
+  }
   let page = fn(tail : Array[json::Json]) -> String {
     json_stringify_or_empty(json::Json::obj([("tail", json::Json::arr(tail)), ("has_more", json::Json::bool(false))]))
   }
   let kept = ao_with(ao_with(m, "seq", json::Json::int(next)), "epoch_id", json::Json::int(m.get_i64("expected_epoch_id").unwrap_or(0L)))
   let mut out = ao_put(answers, room, json_stringify_or_empty(ao_with(info, "next_seq", json::Json::int(next + 1L))))
-  out = ao_put(out, room + "/envelopes?after_seq=" + (next - 1L).to_string(), page([kept]))
+  out = ao_put(out, room + "/taken", json_stringify_or_empty(ao_with(had, by, json::Json::str(next.to_string() + "/" + m.get_str("ct_b64").unwrap_or("")))))
+  for after in 0..<next.to_int() {
+    let at = room + "/envelopes?after_seq=" + after.to_string()
+    let tail = json::parse(all.get_str(at).unwrap_or("")).unwrap_or(json::Json::null()).get_array("tail").unwrap_or([])
+    tail.push(kept)
+    out = ao_put(out, at, page(tail))
+  }
   out = ao_put(out, room + "/envelopes?after_seq=" + next.to_string(), page([]))
-  (200, out)
+  (200, "{\"seq\":" + next.to_string() + "}", out)
 }
 
 /// `me` syncs `rooms`; `invited` are the invites this device made (room, link, name); then `remove` is asked for.
@@ -423,8 +482,10 @@ fn ao_take_message(answers : String, room : String, body : String) -> (Int, Stri
 /// failing at each path of `failing` from then on (`path` or `path=status`). `posts`: how the relay answers each change
 /// of a list in turn (0, and all after: it takes it; -1: it takes it, and the answer is lost). `foe`: lets an AI in again
 /// after each change the relay takes (30 times at the most, so that a removal that never ends fails and does not hang).
+/// `loses`: what becomes of a POST whose path ends so, each once and in turn: 0: it never came; 1: it is done, and the
+/// answer is lost; else it is answered with that status, and not done.
 /// The relay is out of reach after a GET of `/net-off`, until one of `/net-on`.
-fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom], invited : Array[(AoRoom, String, String)], remove~ : Option[(AoRoom, String)] = None, friends~ : String = "", home~ : String = "", only_new~ : Bool = false, keys~ : Option[Array[(Int64, Bytes)]] = None, more~ : Array[(String, String)] = [], first~ : Array[(String, String)] = [], failing~ : Array[String] = [], posts~ : Array[Int] = [], foe~ : Option[AoFoe] = None, doing~ : Option[(RelayConfig, (link_ui::Ev) -> Unit) -> Unit] = None) -> AoSeen {
+fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom], invited : Array[(AoRoom, String, String)], remove~ : Option[(AoRoom, String)] = None, friends~ : String = "", home~ : String = "", only_new~ : Bool = false, keys~ : Option[Array[(Int64, Bytes)]] = None, more~ : Array[(String, String)] = [], first~ : Array[(String, String)] = [], failing~ : Array[String] = [], posts~ : Array[Int] = [], loses~ : Array[(String, Int)] = [], foe~ : Option[AoFoe] = None, doing~ : Option[(RelayConfig, (link_ui::Ev) -> Unit) -> Unit] = None) -> AoSeen {
   let replies : Array[(String, String)] = []
   let texts = fn(items : Array[json::Json]) -> json::Json { json::Json::arr(items) }
   let room_json = fn(r : AoRoom) -> json::Json {
@@ -497,6 +558,7 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
   let changes = AtomicInt::new(0)
   let net_off = AtomicInt::new(0)
   let (my_uid, how_posts) = (me.uid, Mutex::new(posts))
+  let to_lose : Mutex[Array[(String, Int)]] = Mutex::new(loses)
   let take = fn(ev : link_ui::Ev) -> Unit {
     match ev {
       link_ui::Ev::HydrateMessage(m) => seen.msgs.push(m)
@@ -539,6 +601,12 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
           tcp_close(w, cfd)
           continue
         }
+        if target == "/cut-links" {
+          answers_first.update(fn(_old : String) -> String { "{\"/api/v1/links\":\"{}\"}" })
+          mock_http_reply(w, cfd, 200, "{}")
+          tcp_close(w, cfd)
+          continue
+        }
         if net_off.load() == 1 {
           tcp_close(w, cfd)
           continue
@@ -550,7 +618,25 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
           posted.update(fn(old : String) -> String { old + path + "\t" + body + "\n" })
           if str_ends_with_ascii(path, "/disconnect") { sent.update(fn(old : String) -> String { old + body + "\n" }) }
           let mut st = 200
-          let mut tail_now = 0L
+          let mut said = ""
+          let mut fate = -1
+          to_lose.update(fn(old : Array[(String, Int)]) -> Array[(String, Int)] {
+            let left : Array[(String, Int)] = []
+            for l in old { if fate < 0 && str_ends_with_ascii(path, l.0) { fate = l.1 } else { left.push(l) } }
+            left
+          })
+          if fate == 0 || fate > 1 {
+            if fate > 1 { mock_http_reply(w, cfd, fate, ao_error(fate)) }
+            tcp_close(w, cfd)
+            continue
+          }
+          if str_ends_with_ascii(path, "/admit") {
+            answers.update(fn(old : String) -> String {
+              let (taken, next) = ao_take_admission(old, path, body)
+              st = taken
+              next
+            })
+          }
           if str_ends_with_ascii(path, "/disconnect") || str_ends_with_ascii(path, "/roster") {
             let turn = changes.fetch_add(1)
             let mut how = 0
@@ -572,13 +658,13 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
           if str_ends_with_ascii(path, "/envelopes") {
             answers.update(fn(old : String) -> String {
               let room = path.slice(0, path.length() - 10)
-              let (taken, next) = ao_take_message(old, room, body)
-              tail_now = json::parse(json::parse(old).unwrap_or(json::Json::null()).get_str(room).unwrap_or("")).unwrap_or(json::Json::null()).get_i64("next_seq").unwrap_or(1L) - 1L
+              let (taken, says, next) = ao_take_message(old, room, body)
               st = taken
+              said = says
               next
             })
           }
-          if st != 0 { mock_http_reply(w, cfd, st, if st == 200 { "{\"ok\":true}" } else if st == 409 && str_ends_with_ascii(path, "/envelopes") { "{\"code\":\"stale_tail\",\"current_tail_seq\":" + tail_now.to_string() + "}" } else { ao_error(st) }) }
+          if st != 0 && fate != 1 { mock_http_reply(w, cfd, st, if said.length() > 0 { said } else if st == 200 { "{\"ok\":true}" } else { ao_error(st) }) }
         } else {
           let mut kept = ""
           answers.with_lock(fn(v : String) -> Unit { kept = v })

@@ -1,0 +1,332 @@
+// Letting in an AI that took up an invite: one entry of the signed list, with a new key for the chat.
+//
+// The relay says once that an AI knocks, so what comes of it is kept with the invite on this device. For want of an
+// answer it is tried again by itself, after a while and at every sync; where the invite is over, withdrawn or refused, or
+// the AI is not the one it was for, it is not, and the person is told why. Pressing the button tries in any case.
+//
+// An AI counts as let in where the signed list has the very entry this device sent, or, when that is not known any more,
+// has the AI by the same keys and end, signed for by me. A list that does not hold is an alarm, never a bad network.
+
+import "json"
+import "link_core"
+import "link_ui"
+
+enum AdmitFault {
+  /// It is tried again by itself.
+  Later(FetchOpError)
+  Stop(link_ui::AiStop, String)
+  /// Nothing for this device to do: nobody took the invite up yet, or another device made it.
+  NotMine(String)
+}
+
+fn AdmitFault::said(self : AdmitFault) -> String {
+  match self {
+    AdmitFault::Later(e) => fetch_op_error_msg(e)
+    AdmitFault::Stop(_, e) => e
+    AdmitFault::NotMine(e) => e
+  }
+}
+
+/// Only one is let in at a time: a sync, a push and a command come from different threads.
+let ADMITTING : Mutex[Int] = Mutex::new(0)
+
+fn ai_wait_code(how : link_ui::AiWait) -> String {
+  match how {
+    link_ui::AiWait::Nothing => ""
+    link_ui::AiWait::Trying(why) => "trying " + why_code(why)
+    link_ui::AiWait::Stopped(why) => match why {
+      link_ui::AiStop::Expired => "expired"
+      link_ui::AiStop::Withdrawn => "withdrawn"
+      link_ui::AiStop::Refused => "refused"
+      link_ui::AiStop::NotItself => "not_itself"
+      link_ui::AiStop::ChatOver => "chat_over"
+    }
+  }
+}
+
+fn ai_wait_of_code(code : String) -> link_ui::AiWait {
+  if str_starts_with_ascii(code, "trying ") {
+    return link_ui::AiWait::Trying(why_of_code(code.slice(7, code.length())))
+  }
+  for why in [link_ui::AiStop::Expired, link_ui::AiStop::Withdrawn, link_ui::AiStop::Refused, link_ui::AiStop::NotItself, link_ui::AiStop::ChatOver] {
+    if ai_wait_code(link_ui::AiWait::Stopped(why)) == code { return link_ui::AiWait::Stopped(why) }
+  }
+  link_ui::AiWait::Nothing
+}
+
+/// How every AI invited from this device waits, `(channel_id, link_id, how)`, those with nothing to tell left out.
+fn all_ai_waits_native(world : World, home_dir : String) -> Array[(String, String, link_ui::AiWait)] {
+  let out : Array[(String, String, link_ui::AiWait)] = []
+  match load_json_state_checked(world, home_dir, "link_invites") {
+    Ok(Some(j)) => match j.as_obj() {
+      Some(obj) => {
+        for f in obj.entries() {
+          let how = ai_wait_of_code(f.1.get_str("wait").unwrap_or(""))
+          if how != link_ui::AiWait::Nothing { out.push((f.1.get_str("channel_id").unwrap_or(""), f.0, how)) }
+        }
+      }
+      None => ()
+    }
+    _ => ()
+  }
+  out
+}
+
+fn say_ai_waits_native(world : World, home_dir : String, emit : (link_ui::Ev) -> Unit) -> Unit {
+  if home_dir.length() > 0 {
+    for a in all_ai_waits_native(world, home_dir) { emit(link_ui::Ev::AiWaits(a.0, a.1, a.2)) }
+  }
+}
+
+/// Keeps it with the invite, and tells the page.
+fn say_ai_wait_native(world : World, home_dir : String, channel_id : String, link_id : String, how : link_ui::AiWait, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let _ = rmw_json_state_locked_native(world, home_dir, "link_invites", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let whole = match cur? { Some(j) => j; None => return Ok(JsonRmwOp::Keep) }
+    match whole.get(link_id) {
+      Some(invite) if invite.get_str("wait").unwrap_or("") != ai_wait_code(how) =>
+        Ok(JsonRmwOp::Write(json_with(whole, [(link_id, json_with(invite, [("wait", json::Json::str(ai_wait_code(how)))]))])))
+      _ => Ok(JsonRmwOp::Keep)
+    }
+  })
+  emit(link_ui::Ev::AiWaits(channel_id, link_id, how))
+}
+
+/// Whether an AI that knocks is for this device to let in by itself.
+fn ai_to_let_in_native(world : World, home_dir : String, channel_id : String, link_id : String) -> Bool {
+  if my_invite_native(world, home_dir, channel_id, link_id) is None {
+    return false
+  }
+  for a in all_ai_waits_native(world, home_dir) {
+    if a.1 == link_id && a.2 is link_ui::AiWait::Stopped(_) { return false }
+  }
+  true
+}
+
+/// Tries again those that failed for want of an answer.
+fn go_on_admitting_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit {
+  for a in all_ai_waits_native(world, cfg.home_dir) {
+    if a.2 is link_ui::AiWait::Trying(_) {
+      match let_ai_in_native(world, cfg, a.0, a.1, false, emit) {
+        // (no use in trying the others now)
+        Err(AdmitFault::Later(FetchOpError::Transient(0, _))) => break
+        _ => ()
+      }
+    }
+  }
+}
+
+/// Lets an AI in, and says what comes of it. `pressed`: the person asked for it now.
+fn let_ai_in_native(world : World, cfg : RelayConfig, channel_id : String, link_id : String, pressed : Bool, emit : (link_ui::Ev) -> Unit) -> Result[Int64, AdmitFault] {
+  let mut out : Result[Int64, AdmitFault] = Err(AdmitFault::NotMine("no chat, no AI, or nobody signed in"))
+  if channel_id.length() == 0 || link_id.length() == 0 || cfg.session_token.length() == 0 {
+    return out
+  }
+  ADMITTING.with_lock(fn(_u : Int) -> Unit { out = admit_ai_native(world, cfg, channel_id, link_id, pressed, emit) })
+  match out {
+    Ok(epoch) => {
+      say_ai_wait_native(world, cfg.home_dir, channel_id, link_id, link_ui::AiWait::Nothing, emit)
+      emit(link_ui::Ev::LinkAdmitted(channel_id, link_id, epoch))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiIn))
+    }
+    Err(fault) => {
+      log_fault_native(world, "an AI is not in", fault.said())
+      match fault {
+        AdmitFault::Later(e) => {
+          let why = why_of_said_native(fetch_op_error_msg(e))
+          say_ai_wait_native(world, cfg.home_dir, channel_id, link_id, link_ui::AiWait::Trying(why), emit)
+          if is_integrity_native(e) {
+            // (this read says what is wrong with the chat)
+            let _ = catch_up_channel_from_last_seq_native(world, cfg, channel_id, emit)
+          }
+          if pressed { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(why))) }
+        }
+        AdmitFault::Stop(why, _) => {
+          say_ai_wait_native(world, cfg.home_dir, channel_id, link_id, link_ui::AiWait::Stopped(why), emit)
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiNotIn))
+        }
+        AdmitFault::NotMine(_) => if pressed { emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiNotIn)) }
+      }
+    }
+  }
+  out
+}
+
+/// What the signed list says of the AI: in as I let it in, or never to be; `None` where it is not there.
+fn ai_by_list_native(roster : VerifiedRoster, link_id : String, pks : Bytes, pkb : Bytes, ends_ms : Int64, my_root : Bytes) -> Option[Result[Int64, AdmitFault]] {
+  for a in roster.core_roster.agents {
+    if a.link_id == link_id {
+      return Some(if a.kicked {
+        Err(AdmitFault::Stop(link_ui::AiStop::Withdrawn, "the AI was removed from the chat"))
+      } else if bytes_eq(a.pk_agent_sign, pks) && bytes_eq(a.pk_agent_box, pkb) && a.expires_at_ms == ends_ms && bytes_eq(a.admitted_by_root_id, my_root) {
+        Ok(a.admitted_epoch)
+      } else {
+        Err(AdmitFault::Stop(link_ui::AiStop::NotItself, "ROSTER_ALERT: the list has this AI with other keys, another end, or by somebody else"))
+      })
+    }
+  }
+  None
+}
+
+/// Whether the AI is the one the invite was for.
+fn check_ai_native(world : World, home_dir : String, channel_id : String, link_id : String, link : json::Json, pks : Bytes, pkb : Bytes, ends_ms : Int64, roster : VerifiedRoster, pressed : Bool) -> Result[Unit, AdmitFault] {
+  let text = fn(name : String) -> String { link.get_str(name).unwrap_or("") }
+  let now_ms = clock_now_ms(world)
+  let mode = match text("link_mode") { "" => "temporary"; m => m }
+  let mine = lookup_link_invite_pin_full_native(world, home_dir, link_id) is Some(_)
+  let checked = if mine {
+    // Strict local-pin check: NEVER falls back to what the relay says of the invite, nor takes another mode or end of it.
+    verify_auto_admit_pinned_delegation_full_native(
+      world, home_dir, channel_id, link_id, pks, pkb, text("delegation_b64"), text("delegation_sig_b64"), mode, ends_ms, now_ms,
+    )
+  } else if !pressed {
+    return Err(AdmitFault::NotMine("DELEGATION_MISSING_LOCAL_PIN: the invite was made by another device"))
+  } else {
+    match collect_channel_member_keychains_native(roster) {
+      Ok(people) => verify_admit_delegation_native(
+        world, home_dir, channel_id, link_id, pks, pkb, text("delegation_b64"), text("delegation_sig_b64"), text("admission_cert_b64"), people, now_ms,
+      )
+      Err(e) => return Err(AdmitFault::Later(FetchOpError::Integrity(e)))
+    }
+  }
+  match checked {
+    Ok(_) => Ok(())
+    Err(e) => Err(AdmitFault::Stop(if str_contains(e, "DELEGATION_EXPIRED") { link_ui::AiStop::Expired } else { link_ui::AiStop::NotItself }, e))
+  }
+}
+
+fn admit_ai_native(world : World, cfg : RelayConfig, channel_id : String, link_id : String, pressed : Bool, emit : (link_ui::Ev) -> Unit) -> Result[Int64, AdmitFault] {
+  let (st, body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/api/v1/links?channel_id=" + channel_id, body_json: "" })
+  if !should_commit_http_status(st) {
+    return Err(AdmitFault::Later(classify_http_fetch_error(st, body)))
+  }
+  // (an answer cut short is no word on the invite)
+  let links = match json::parse(body).unwrap_or(json::Json::null()).get_array("links") {
+    Some(v) => v
+    None => return Err(AdmitFault::Later(FetchOpError::Transient(st, SAID_SERVICE_DOWN)))
+  }
+  let mut found : Option[json::Json] = None
+  for l in links {
+    if l.get_str("link_id").unwrap_or("") == link_id { found = Some(l) }
+  }
+  let link = match found {
+    Some(l) => l
+    None => return Err(AdmitFault::Stop(link_ui::AiStop::Withdrawn, "the service has no such invite"))
+  }
+  let pks = b64_decode_or_empty(link.get_str("pk_agent_sign").unwrap_or(""))
+  let pkb = b64_decode_or_empty(link.get_str("pk_agent_box").unwrap_or(""))
+  let ends_ms = link.get_i64("expires_at_ms").unwrap_or(0L)
+  let state = link.get_str("state").unwrap_or("")
+  if pks.length() != 32 || pkb.length() != 32 {
+    return Err(if state == "revoked" {
+      AdmitFault::Stop(link_ui::AiStop::Withdrawn, "the invite was withdrawn")
+    } else {
+      AdmitFault::NotMine("no AI took the invite up")
+    })
+  }
+  let my_root = my_root_native(world, cfg.home_dir)
+  let mut beaten = 0
+  while true {
+    let (info, roster) = match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
+      Ok(p) => p
+      Err(FetchOpError::NotFound(e)) => return Err(AdmitFault::Stop(link_ui::AiStop::ChatOver, e))
+      Err(e) => return Err(AdmitFault::Later(e))
+    }
+    match ai_by_list_native(roster, link_id, pks, pkb, ends_ms, my_root) {
+      Some(done) => return done
+      None => ()
+    }
+    if over_move_native(roster) is Some(_) {
+      return Err(AdmitFault::Stop(link_ui::AiStop::ChatOver, "the chat is over"))
+    }
+    if state == "revoked" {
+      return Err(AdmitFault::Stop(link_ui::AiStop::Withdrawn, "the invite was withdrawn"))
+    }
+    check_ai_native(world, cfg.home_dir, channel_id, link_id, link, pks, pkb, ends_ms, roster, pressed)?
+    match admit_once_native(world, cfg, channel_id, link_id, pks, pkb, ends_ms, info, roster) {
+      Ok(epoch) => return Ok(epoch)
+      Err(e) => {
+        beaten = beaten + 1
+        if !(e is AdmitFault::Later(FetchOpError::Other(409, _))) || beaten > MAX_BEATEN {
+          return Err(e)
+        }
+      }
+    }
+  }
+  Err(AdmitFault::Later(FetchOpError::Transient(0, SAID_OFFLINE)))
+}
+
+/// Signs the entry that lets the AI in on top of `roster`, and has the relay take it.
+fn admit_once_native(world : World, cfg : RelayConfig, channel_id : String, link_id : String, pks : Bytes, pkb : Bytes, ends_ms : Int64, info : json::Json, roster : VerifiedRoster) -> Result[Int64, AdmitFault] {
+  let key = match random_bytes_or_err(world, 32) {
+    Ok(k) => k
+    Err(e) => return Err(AdmitFault::Later(FetchOpError::Other(0, e)))
+  }
+  let out = admit_with_key_native(world, cfg, channel_id, link_id, pks, pkb, ends_ms, info, roster, key)
+  wipe_bytes(key)
+  out
+}
+
+fn admit_with_key_native(world : World, cfg : RelayConfig, channel_id : String, link_id : String, pks : Bytes, pkb : Bytes, ends_ms : Int64, info : json::Json, roster : VerifiedRoster, key : Bytes) -> Result[Int64, AdmitFault] {
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let epoch = roster.current_epoch + 1L
+  let made = fn() -> Result[(json::Json, Bytes, Array[json::Json], Int64, Bytes, Int64), String] {
+    let id = match load_json_state_checked(world, cfg.home_dir, "identity")? {
+      Some(j) => j
+      None => return Err("no identity on this device")
+    }
+    let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+    let people = collect_channel_member_keychains_native(roster)?
+    let (anchor_seq, anchor_hash, sender_seq) = resolve_channel_tail_anchor_native(world, cfg, channel_id, info)?
+    let (entry, head) = build_signed_roster_entry_native(
+      dev_id, "device", b64url_decode(id.get_str("root_id").unwrap_or(""))?, find_keychain_head_seq_native(people, my_uid)?,
+      b64url_decode(id.get_str("sk_device_sign").unwrap_or(""))?, channel_id, clock_now_ms(world), epoch, "agent.admit",
+      RosterPayload::{
+        ..roster_payload_empty(),
+        link_id: link_id, pk_agent_sign: Some(pks), pk_agent_box: Some(pkb), expires_at_ms: if ends_ms > 0L { Some(ends_ms) } else { None },
+        anchor_seq: Some(anchor_seq), anchor_msg_hash: Some(anchor_hash), epoch_key_commit: Some(compute_epoch_key_commit_str(channel_id, epoch, key)?),
+      },
+      roster.head_hash, roster.roster_seq + 1L,
+    )?
+    let _ = dry_run_apply_roster_entry(roster, entry, [])?
+    let ais = ais_to_key_native(roster, Bytes::new(0))
+    ais.push((link_id, pkb))
+    let boxes = seal_epoch_boxes_for_users_native(world, channel_id, epoch, key, people, "", ais, roster_include_apps_native(roster))?
+    Ok((entry, head, boxes, anchor_seq, anchor_hash, sender_seq))
+  }
+  let (entry, head, boxes, anchor_seq, anchor_hash, sender_seq) = match made() {
+    Ok(m) => m
+    // (what it takes may not have been had from the relay)
+    Err(e) => return Err(AdmitFault::Later(FetchOpError::Other(0, e)))
+  }
+  let path = "/api/v1/channels/" + channel_id + "/links/" + link_id + "/admit"
+  let body = json_stringify_or_empty(json::Json::obj([
+    ("expected_epoch_id", json::Json::int(roster.current_epoch)), ("roster_entry", entry), ("epoch_boxes", json::Json::arr(boxes)),
+  ]))
+  let mut code = ""
+  let sent = post_change_native(world, cfg, channel_id, roster.roster_seq + 1L, head, fn() -> (Int, String) {
+    let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "POST", path, body)
+    let (st, answer) = execute_relay_request_pop(world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path: path, body_json: body }, pop)
+    code = parse_error_code(answer)
+    (st, answer)
+  })
+  match sent {
+    Ok(_) => ()
+    Err(e) => return Err(match e {
+      FetchOpError::Other(409, _) if code == "not_redeemed" => AdmitFault::NotMine("no AI took the invite up")
+      FetchOpError::Other(410, m) => AdmitFault::Stop(if code == "expired" {
+        link_ui::AiStop::Expired
+      } else if code == "channel_expired" {
+        link_ui::AiStop::ChatOver
+      } else {
+        link_ui::AiStop::Withdrawn
+      }, m)
+      FetchOpError::NotFound(m) => AdmitFault::Stop(link_ui::AiStop::Withdrawn, m)
+      FetchOpError::Forbidden(m) => AdmitFault::Stop(link_ui::AiStop::Refused, m)
+      FetchOpError::Other(400, m) | FetchOpError::Other(422, m) => AdmitFault::Stop(link_ui::AiStop::Refused, m)
+      _ => AdmitFault::Later(e)
+    })
+  }
+  let _ = advance_channel_chain_tail_native(world, cfg.home_dir, channel_id, epoch, key, roster.roster_seq + 1L, head, anchor_seq, anchor_hash, sender_seq)
+  let _ = save_channel_creator_root_native(world, cfg.home_dir, channel_id, roster.creator_root_id)
+  Ok(epoch)
+}

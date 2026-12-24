@@ -1,0 +1,676 @@
+// Messages the person wrote that are not surely sent. Each is on this device, sealed, with its id before anything of it
+// goes out, and stays until the relay has it or the person forgets it.
+//
+// The relay knows a message by its id and the key it is sealed under, and looks there before anything else. So:
+// - One that had no answer may have arrived. It is asked about by sending the very same bytes again, whatever key the
+//   chat has by now: the relay says that it has it, or refuses it by a check that comes after that look.
+// - Only such a refusal is a proof that it is not there. Then it is sealed anew, under the key of now, by the same id.
+// - No answer, or a refusal from before that look (a sign-in run out, a limit), proves nothing: it stays unsure.
+// Each request is signed anew, as the relay takes none twice.
+
+import "crypto"
+import "json"
+import "link_keystore"
+import "link_ui"
+
+/// The local file of them, `{items: [..]}`, oldest first.
+let UNSENT : String = "ui_pending_outbox"
+
+/// How often one is sent before the person is told that nobody knows.
+let SEND_TRIES : Int = 3
+/// No more tries after so long: the person's next command waits behind them.
+let SEND_TRIES_MS : Int64 = 20000L
+
+/// One that surely did not arrive is sealed anew by itself only for so long after the person pressed send. Later the
+/// chat has gone on without it, and they are asked.
+let SEND_LATE_MS : Int64 = 600000L
+
+/// Only one message is on its way at a time: a sync, a push and a command come from different threads.
+let SENDING : Mutex[Int] = Mutex::new(0)
+
+fn json_with(j : json::Json, fields : Array[(String, json::Json)]) -> json::Json {
+  let out : Array[(String, json::Json)] = []
+  match j.as_obj() {
+    Some(obj) => {
+      for f in obj.entries() {
+        let mut anew = false
+        for g in fields { if g.0 == f.0 { anew = true } }
+        if !anew { out.push(f) }
+      }
+    }
+    None => ()
+  }
+  for g in fields { out.push(g) }
+  json::Json::obj(out)
+}
+
+fn is_unsent_native(item : json::Json, channel_id : String, req_id : String) -> Bool {
+  item.get_str("channel_id").unwrap_or("") == channel_id && item.get_str("req_id").unwrap_or("") == req_id
+}
+
+fn all_unsent_native(world : World, home_dir : String) -> Result[Array[json::Json], String] {
+  Ok(match load_json_state_checked(world, home_dir, UNSENT)? {
+    Some(j) => j.get_array("items").unwrap_or([])
+    None => []
+  })
+}
+
+fn find_unsent_native(world : World, home_dir : String, channel_id : String, req_id : String) -> Option[json::Json] {
+  match all_unsent_native(world, home_dir) {
+    Ok(items) => {
+      for it in items { if is_unsent_native(it, channel_id, req_id) { return Some(it) } }
+      None
+    }
+    Err(_) => None
+  }
+}
+
+/// Changes all of them at once. A file that can't be read is left as it is.
+fn change_all_unsent_native(world : World, home_dir : String, f : (Array[json::Json]) -> Result[Array[json::Json], String]) -> Result[Unit, String] {
+  rmw_json_state_locked_native(world, home_dir, UNSENT, fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let left = f(match cur? { Some(j) => j.get_array("items").unwrap_or([]); None => [] })?
+    Ok(if left.length() == 0 { JsonRmwOp::Delete } else { JsonRmwOp::Write(json::Json::obj([("items", json::Json::arr(left))])) })
+  })
+}
+
+/// Keeps a message the person pressed send for, once more or for the first time, and gives it as it is kept.
+fn keep_unsent_native(world : World, home_dir : String, channel_id : String, req_id : String, text : String) -> Result[json::Json, String] {
+  let wire_id = if uuid_to_bytes(req_id) is Ok(_) { req_id } else { new_uuid_v4(world)? }
+  let now = json::Json::int(clock_now_ms(world))
+  let mut kept = json::Json::obj([
+    ("channel_id", json::Json::str(channel_id)), ("req_id", json::Json::str(req_id)), ("wire_msg_id", json::Json::str(wire_id)),
+    ("text", json::Json::str(text)), ("at_ms", now), ("may_be_there", json::Json::bool(false)),
+  ])
+  change_all_unsent_native(world, home_dir, fn(items : Array[json::Json]) -> Result[Array[json::Json], String] {
+    let out : Array[json::Json] = []
+    let mut had = false
+    for it in items {
+      if is_unsent_native(it, channel_id, req_id) {
+        // (another text would go out by the id of a message that may be there)
+        if it.get_str("text").unwrap_or("") != text { return Err("another message has this request's id") }
+        had = true
+        kept = json_with(it, [("at_ms", now)])
+        out.push(kept)
+      } else {
+        out.push(it)
+      }
+    }
+    if !had { out.push(kept) }
+    Ok(out)
+  })?
+  Ok(kept)
+}
+
+/// Writes down more of one that is still kept. One forgotten meanwhile is not brought back: `Ok(false)`.
+fn note_unsent_native(world : World, home_dir : String, channel_id : String, req_id : String, fields : Array[(String, json::Json)]) -> Result[Bool, String] {
+  let mut there = false
+  change_all_unsent_native(world, home_dir, fn(items : Array[json::Json]) -> Result[Array[json::Json], String] {
+    let out : Array[json::Json] = []
+    for it in items {
+      if is_unsent_native(it, channel_id, req_id) {
+        there = true
+        out.push(json_with(it, fields))
+      } else {
+        out.push(it)
+      }
+    }
+    Ok(out)
+  })?
+  Ok(there)
+}
+
+fn drop_unsent_native(world : World, home_dir : String, channel_id : String, req_id : String) -> Unit {
+  let _ = change_all_unsent_native(world, home_dir, fn(items : Array[json::Json]) -> Result[Array[json::Json], String] {
+    let out : Array[json::Json] = []
+    for it in items { if !is_unsent_native(it, channel_id, req_id) { out.push(it) } }
+    Ok(out)
+  })
+}
+
+/// Drops those that a read of their chat (`seen`: the ids of the messages there, by chat) found arrived. Gives them.
+fn settle_arrived_native(world : World, home_dir : String, seen : Array[(String, Array[String])]) -> Array[json::Json] {
+  let arrived : Array[json::Json] = []
+  if seen.length() == 0 || home_dir.length() == 0 || !fs_exists(world, state_file_path(home_dir, UNSENT)) {
+    return arrived
+  }
+  let _ = change_all_unsent_native(world, home_dir, fn(items : Array[json::Json]) -> Result[Array[json::Json], String] {
+    let out : Array[json::Json] = []
+    for it in items {
+      let wire_id = it.get_str("wire_msg_id").unwrap_or("")
+      let mut there = false
+      for s in seen {
+        if s.0 == it.get_str("channel_id").unwrap_or("") && wire_id.length() > 0 && str_in_array(s.1, wire_id) { there = true }
+      }
+      if there { arrived.push(it) } else { out.push(it) }
+    }
+    Ok(out)
+  })
+  arrived
+}
+
+fn say_arrived_native(world : World, home_dir : String, arrived : Array[json::Json], emit : (link_ui::Ev) -> Unit) -> Unit {
+  for it in arrived {
+    emit(link_ui::Ev::MessageSendResult(it.get_str("req_id").unwrap_or(""), it.get_str("channel_id").unwrap_or(""), true, false, link_ui::Notice::Nothing))
+  }
+  if arrived.length() > 0 {
+    say_unsent_native(world, home_dir, emit)
+  }
+}
+
+fn why_code(why : link_ui::Why) -> String {
+  match why {
+    link_ui::Why::Offline => "offline"
+    link_ui::Why::Slow => "slow"
+    link_ui::Why::SignInAgain => "sign_in"
+    link_ui::Why::ServiceDown => "service"
+    link_ui::Why::Again => ""
+  }
+}
+
+fn why_of_code(code : String) -> link_ui::Why {
+  if code == "offline" {
+    link_ui::Why::Offline
+  } else if code == "slow" {
+    link_ui::Why::Slow
+  } else if code == "sign_in" {
+    link_ui::Why::SignInAgain
+  } else if code == "service" {
+    link_ui::Why::ServiceDown
+  } else {
+    link_ui::Why::Again
+  }
+}
+
+/// Tells the page all of them. Of a file that can't be read nothing is said, as "none" would not be true.
+fn say_unsent_native(world : World, home_dir : String, emit : (link_ui::Ev) -> Unit, sending~ : (String, String) = ("", "")) -> Unit {
+  if home_dir.length() == 0 {
+    return ()
+  }
+  match all_unsent_native(world, home_dir) {
+    Ok(items) => {
+      let out : Array[link_ui::UnsentMessage] = []
+      for it in items {
+        let (cid, rid) = (it.get_str("channel_id").unwrap_or(""), it.get_str("req_id").unwrap_or(""))
+        // (one of an app that kept no text has nothing to show)
+        if it.get_str("text") is None { continue }
+        out.push(link_ui::UnsentMessage::{
+          channel_id: cid, req_id: rid, body: it.get_str("text").unwrap_or(""), at_ms: it.get_i64("at_ms").unwrap_or(0L),
+          state: if sending.0 == cid && sending.1 == rid {
+            link_ui::SendState::Sending
+          } else if it.get_bool("may_be_there").unwrap_or(false) {
+            link_ui::SendState::Unsure
+          } else {
+            link_ui::SendState::NotSent(why_of_code(it.get_str("why").unwrap_or("")))
+          },
+        })
+      }
+      emit(link_ui::Ev::UnsentMessages(out.to_imm()))
+    }
+    Err(e) => log_fault_native(world, "the messages not sent yet", e)
+  }
+}
+
+/// Whether a refusal comes from after the relay looked for the message, so that it surely is not there.
+fn refused_after_look_native(status : Int, code : String) -> Bool {
+  (status == 409 && (code == "conflict" || code == "stale_tail" || code == "epoch_rotation_required" || code == "waiting_for_peer" || code == "peer_gone")) ||
+  (status == 410 && code == "channel_expired")
+}
+
+enum PostEnd {
+  /// The relay's answer: it has the message.
+  Taken(json::Json)
+  /// The relay has one by this id, sealed otherwise.
+  IdTaken
+  /// It surely is not there.
+  Refused(Int, String)
+  /// With whether the relay answered at all.
+  Unsure(String, Bool)
+}
+
+/// Sends the same bytes until something is known of them. `before`: they were sent already, with no answer.
+fn post_message_native(world : World, cfg : RelayConfig, auth_uid : String, path : String, body : String, before : Bool, tries : Int) -> PostEnd {
+  let began = clock_now_ms(world)
+  let mut unanswered = before
+  let mut said = SAID_OFFLINE
+  for n in 0..<tries {
+    if n > 0 {
+      if clock_now_ms(world) - began > SEND_TRIES_MS { break }
+      sleep_ms(world, 300 * n)
+    }
+    let pop = make_device_pop_if_ready_native(world, cfg.home_dir, auth_uid, "POST", path, body)
+    let (st, answer) = execute_relay_request_pop(world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path: path, body_json: body }, pop)
+    if should_commit_http_status(st) {
+      return PostEnd::Taken(json::parse(answer).unwrap_or(json::Json::obj([])))
+    }
+    if st == 0 || st >= 500 {
+      unanswered = true
+      said = format_http_error_short(st, answer)
+      continue
+    }
+    let code = parse_error_code(answer)
+    if st == 409 && code == "idempotency_conflict" {
+      return PostEnd::IdTaken
+    }
+    return if !unanswered || refused_after_look_native(st, code) { PostEnd::Refused(st, answer) } else { PostEnd::Unsure(format_http_error_short(st, answer), true) }
+  }
+  PostEnd::Unsure(said, false)
+}
+
+/// What a message goes out with.
+struct SendWith {
+  dev_id : String
+  root_id : Bytes
+  sk_sign : Bytes
+  sender_seq : Int64
+  epoch : Int64
+  key : Bytes
+  roster_seq : Int64
+  roster_head : Bytes
+  tail_seq : Int64
+  tail_hash : Bytes
+}
+
+/// Reads the signed list, and gets the chat's key of now. Zero-trust: an AI whose time is over is taken out first, and
+/// never left to the relay to find.
+fn ready_to_send_native(world : World, cfg : RelayConfig, auth_uid : String, channel_id : String, emit : (link_ui::Ev) -> Unit) -> Result[SendWith, String] {
+  let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
+    Ok(Some(j)) => j
+    _ => return Err("缺少本地身份 identity.json，无法发送消息")
+  }
+  let dev = id.get("device").unwrap_or(json::Json::null())
+  let dev_id = dev.get_str("device_id").unwrap_or("")
+  let kept_chat = fn() -> Option[json::Json] {
+    match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) { Ok(v) => v; Err(_) => None }
+  }
+  let mut ch_opt = kept_chat()
+  if ch_opt is None {
+    let _ = sync_channel_native(world, cfg, channel_id, auth_uid, dev.get_str("hw_presence").unwrap_or("os_keyring"))
+    ch_opt = kept_chat()
+  }
+  let ch = match ch_opt {
+    Some(c) => c
+    None => return Err("缺少频道密钥缓存：" + short_id(channel_id))
+  }
+  let sk_sign = b64url_decode(id.get_str("sk_device_sign").unwrap_or(""))?
+  let root_id = b64url_decode(id.get_str("root_id").unwrap_or(""))?
+  let hash_or_zeros = fn(b : Bytes) -> Bytes { if b.length() == 32 { b } else { zeros(32) } }
+  let shown_seq = ch.get_i64("last_seq").unwrap_or(0L)
+  let tail_seq = ch.get_i64("chain_tail_seq").unwrap_or(0L)
+  let tail_hash = ch.get_str("chain_tail_hash").unwrap_or("")
+  let by_tail = tail_seq > shown_seq || (tail_seq == shown_seq && tail_hash.length() > 0)
+  let as_kept = SendWith::{
+    dev_id: dev_id, root_id: root_id, sk_sign: sk_sign,
+    sender_seq: ch.get_i64("sender_seq").unwrap_or(0L) + 1L,
+    epoch: ch.get_i64("epoch_id").unwrap_or(1L),
+    key: b64url_decode(ch.get_str("k_epoch").unwrap_or(""))?,
+    roster_seq: ch.get_i64("roster_seq").unwrap_or(0L),
+    roster_head: hash_or_zeros(b64_decode_or_empty(ch.get_str("roster_head").unwrap_or(""))),
+    tail_seq: if tail_seq >= shown_seq { tail_seq } else { shown_seq },
+    tail_hash: hash_or_zeros(b64_decode_or_empty(if by_tail { tail_hash } else { ch.get_str("last_msg_hash").unwrap_or("") })),
+  }
+  let (info, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
+    Ok(p) => p
+    Err(e) => return Err("校验协作状态失败，已暂停发送：" + e)
+  }
+  let now_ms = clock_now_ms(world)
+  if check_verified_roster_expiry_native(roster, now_ms) is Err(_) {
+    let over = find_expired_roster_agent_ids(roster.active_agents, now_ms)
+    if over.length() == 0 {
+      return Err("检测到有 AI 链接已到期，已拒绝使用旧密钥发送")
+    }
+    return match kick_and_rotate_agents_native(world, cfg, channel_id, over, info, roster, emit) {
+      Ok((epoch, key, roster_seq, head, tail, tail_hash)) => {
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiRunOut))
+        Ok(SendWith::{ ..as_kept, epoch: epoch, key: key, roster_seq: roster_seq, roster_head: head, tail_seq: tail, tail_hash: tail_hash })
+      }
+      Err(e) => Err("更新安全密钥失败，已暂停发送：" + e)
+    }
+  }
+  // (a kept key the list does not commit to would seal a message nobody can read)
+  let key_holds = as_kept.epoch == roster.current_epoch &&
+    verify_epoch_key_commit_str(channel_id, as_kept.epoch, as_kept.key, roster.epoch_commit(as_kept.epoch)) is Ok(_)
+  if key_holds || as_kept.roster_seq > roster.roster_seq {
+    return Ok(as_kept)
+  }
+  with_key_of_now_native(world, cfg, channel_id, id, ch, info, roster, as_kept)
+}
+
+/// `with`, for the key the chat has by `roster`.
+fn with_key_of_now_native(world : World, cfg : RelayConfig, channel_id : String, id : json::Json, ch : json::Json, info : json::Json, roster : VerifiedRoster, with : SendWith) -> Result[SendWith, String] {
+  let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
+  if sk_box.length() != 32 {
+    return Err("缺少本机密钥，请先同步")
+  }
+  let epoch = roster.current_epoch
+  let key = match fetch_missing_device_epoch_key_native(world, cfg, channel_id, epoch, with.dev_id, sk_box, roster.epoch_commit(epoch)) {
+    Ok(k) => k
+    Err(e) => return Err("同步最新密钥失败，已暂停发送：" + e)
+  }
+  let next = info.get_i64("next_seq").unwrap_or(1L)
+  let tail = if next > 1L { next - 1L } else { 0L }
+  let tail_hash = if tail == 0L {
+    zeros(32)
+  } else {
+    match lookup_cached_seq_hash_native(ch, tail) {
+      Some(h) => h
+      None => match fetch_tail_envelope_hash_native(world, cfg, channel_id, tail, key) {
+        Some(h) => h
+        None => return Err("无法校验最新消息指纹，已暂停发送")
+      }
+    }
+  }
+  Ok(SendWith::{ ..with, epoch: epoch, key: key, roster_seq: roster.roster_seq, roster_head: roster.head_hash, tail_seq: tail, tail_hash: tail_hash })
+}
+
+enum SendEnd {
+  /// With the sender's number it went under, and when it was sealed.
+  Sent(SendEnvelopeNativeOk, Int64, Int64)
+  /// The relay has it, and a read of the chat will show it.
+  IsThere
+  NotSent(String)
+  Unsure(String, Bool)
+}
+
+fn envelope_body_native(sealed : json::Json) -> String {
+  json_stringify_or_empty(json::Json::obj([
+    ("expected_epoch_id", json::Json::int(sealed.get_i64("epoch_id").unwrap_or(0L))),
+    ("expected_roster_seq", json::Json::int(sealed.get_i64("roster_seq").unwrap_or(0L))),
+    ("expected_tail_seq", json::Json::int(sealed.get_i64("tail_seq").unwrap_or(0L))),
+    ("sender_tag", json::Json::str(sealed.get_str("sender_tag").unwrap_or(""))),
+    ("client_msg_id", json::Json::str(sealed.get_str("wire_msg_id").unwrap_or(""))),
+    ("nonce_b64", json::Json::str(sealed.get_str("nonce_b64").unwrap_or(""))),
+    ("ct_b64", json::Json::str(sealed.get_str("ct_b64").unwrap_or(""))),
+  ]))
+}
+
+/// One the relay has, as it was sealed. `key`: what it was sealed under, empty where this device has it no more.
+fn sent_native(channel_id : String, sealed : json::Json, key : Bytes, answer : json::Json) -> SendEnd {
+  let seq = answer.get_i64("seq").unwrap_or(sealed.get_i64("tail_seq").unwrap_or(0L) + 1L)
+  let epoch = answer.get_i64("epoch_id").unwrap_or(sealed.get_i64("epoch_id").unwrap_or(0L))
+  let hash = sealed.get_str("msg_hash_b64").unwrap_or("")
+  SendEnd::Sent(
+    SendEnvelopeNativeOk::{
+      out_json: json::Json::obj([
+        ("ok", json::Json::bool(true)), ("channel_id", json::Json::str(channel_id)), ("seq", json::Json::int(seq)),
+        ("epoch_id", json::Json::int(epoch)), ("client_msg_id", json::Json::str(sealed.get_str("wire_msg_id").unwrap_or(""))),
+        ("msg_hash", json::Json::str(hash)),
+      ]),
+      seq: seq, epoch_id: epoch, k_epoch: key, roster_seq: sealed.get_i64("roster_seq").unwrap_or(0L),
+      roster_head: b64_decode_or_empty(sealed.get_str("roster_head_b64").unwrap_or("")), msg_hash: b64_decode_or_empty(hash),
+    },
+    sealed.get_i64("sender_seq").unwrap_or(0L),
+    sealed.get_i64("sealed_at_ms").unwrap_or(0L),
+  )
+}
+
+/// Asks the relay for one that had no answer. `None`: it surely is not there.
+fn ask_again_native(world : World, cfg : RelayConfig, auth_uid : String, channel_id : String, item : json::Json, tries : Int) -> Option[SendEnd] {
+  match post_message_native(world, cfg, auth_uid, "/api/v1/channels/" + channel_id + "/envelopes", envelope_body_native(item), true, tries) {
+    PostEnd::Taken(answer) => {
+      let key = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
+        Ok(Some(ch)) => lookup_cached_epoch_key_native(ch, item.get_i64("epoch_id").unwrap_or(0L)).unwrap_or(Bytes::new(0))
+        _ => Bytes::new(0)
+      }
+      Some(if key.length() == 32 { sent_native(channel_id, item, key, answer) } else { SendEnd::IsThere })
+    }
+    PostEnd::IdTaken => Some(SendEnd::IsThere)
+    PostEnd::Refused(_, _) => None
+    PostEnd::Unsure(e, answered) => Some(SendEnd::Unsure(e, answered))
+  }
+}
+
+/// Seals one that surely is not there under the key of now, and sends it. Sealed again where the chat went on meanwhile.
+fn seal_and_send_native(world : World, cfg : RelayConfig, auth_uid : String, channel_id : String, item : json::Json, emit : (link_ui::Ev) -> Unit) -> SendEnd {
+  let path = "/api/v1/channels/" + channel_id + "/envelopes"
+  let req_id = item.get_str("req_id").unwrap_or("")
+  let wire_id = item.get_str("wire_msg_id").unwrap_or("")
+  let body = encode_human_structured_message(item.get_str("text").unwrap_or(""))
+  let mut with = match ready_to_send_native(world, cfg, auth_uid, channel_id, emit) {
+    Ok(v) => v
+    Err(e) => return SendEnd::NotSent(e)
+  }
+  match prev_hash_or_ask_native(world, cfg, channel_id, with.tail_seq, with.tail_hash, with.key) {
+    Ok(h) => with = SendWith::{ ..with, tail_hash: h }
+    Err(e) => return SendEnd::NotSent(e)
+  }
+  for _ in 0..<5 {
+    let sealed = match seal_message_native(world, channel_id, wire_id, body, with) {
+      Ok(s) => s
+      Err(e) => return SendEnd::NotSent(e)
+    }
+    // (from here on it may be there, also if the app is closed before an answer comes)
+    let noted : Array[(String, json::Json)] = [("may_be_there", json::Json::bool(true))]
+    for f in sealed { noted.push(f) }
+    match note_unsent_native(world, cfg.home_dir, channel_id, req_id, noted) {
+      Ok(true) => ()
+      Ok(false) => return SendEnd::NotSent("it was forgotten")
+      Err(e) => return SendEnd::NotSent(e)
+    }
+    let whole = json_with(item, sealed)
+    let (st, answer) = match post_message_native(world, cfg, auth_uid, path, envelope_body_native(whole), false, SEND_TRIES) {
+      PostEnd::Taken(answer) => return sent_native(channel_id, whole, with.key, answer)
+      PostEnd::IdTaken => return SendEnd::IsThere
+      PostEnd::Unsure(e, answered) => return SendEnd::Unsure(e, answered)
+      PostEnd::Refused(st, answer) => (st, answer)
+    }
+    let code = if st == 409 { parse_error_code(answer) } else { "" }
+    if code == "stale_tail" {
+      let tail = json::parse(answer).unwrap_or(json::Json::obj([])).get_i64("current_tail_seq").unwrap_or(with.tail_seq + 1L)
+      with = match fetch_tail_envelope_hash_native(world, cfg, channel_id, tail, with.key) {
+        Some(h) => SendWith::{ ..with, tail_seq: tail, tail_hash: h }
+        None => return SendEnd::NotSent("stale_tail: failed to fetch tail envelope hash at seq " + tail.to_string())
+      }
+    } else if code == "conflict" || code == "epoch_rotation_required" {
+      with = match ready_anew_native(world, cfg, channel_id, code, with, emit) {
+        Ok(v) => v
+        Err(e) => return SendEnd::NotSent(e)
+      }
+    } else {
+      return SendEnd::NotSent(format_http_error_short(st, answer))
+    }
+  }
+  SendEnd::NotSent("conflict: exceeded CAS retry limit")
+}
+
+/// `with`, after the list changed under it or an AI's time ran out.
+fn ready_anew_native(world : World, cfg : RelayConfig, channel_id : String, code : String, with : SendWith, emit : (link_ui::Ev) -> Unit) -> Result[SendWith, String] {
+  let (info, roster) = fetch_channel_info_and_roster_native(world, cfg, channel_id)?
+  if code == "epoch_rotation_required" {
+    let over = find_expired_roster_agent_ids(roster.active_agents, clock_now_ms(world))
+    if over.length() == 0 {
+      return Err("epoch_rotation_required: no expired agent found in signed roster")
+    }
+    let (epoch, key, roster_seq, head, tail, tail_hash) = kick_and_rotate_agents_native(world, cfg, channel_id, over, info, roster, emit)?
+    return Ok(SendWith::{ ..with, epoch: epoch, key: key, roster_seq: roster_seq, roster_head: head, tail_seq: tail, tail_hash: tail_hash })
+  }
+  let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
+    Ok(Some(j)) => j
+    _ => return Err("conflict: identity not initialized")
+  }
+  let ch = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
+    Ok(Some(j)) => j
+    _ => json::Json::obj([])
+  }
+  with_key_of_now_native(world, cfg, channel_id, id, ch, info, roster, with)
+}
+
+/// What is kept of a message sealed under `with`: all it takes to send the very same bytes again.
+fn seal_message_native(world : World, channel_id : String, wire_id : String, body : String, with : SendWith) -> Result[Array[(String, json::Json)], String] {
+  let nonce = random_bytes_or_err(world, 24)?
+  let now_ms = clock_now_ms(world)
+  let inner = fn(sig : Option[Bytes]) -> Result[Bytes, String] {
+    envelope_inner_cbor_native(
+      body, channel_id, wire_id, now_ms, with.epoch, "text", with.tail_hash, with.roster_head,
+      with.dev_id, "human", with.root_id, with.sender_seq, "", sig,
+    )
+  }
+  let signed = inner(Some(sign_envelope_inner_native(with.sk_sign, inner(None)?)?))?
+  let ct = seal_envelope_native(with.key, nonce, channel_id, with.epoch, wire_id, signed)?
+  Ok([
+    ("epoch_id", json::Json::int(with.epoch)), ("roster_seq", json::Json::int(with.roster_seq)),
+    ("roster_head_b64", json::Json::str(b64url_encode(with.roster_head))), ("tail_seq", json::Json::int(with.tail_seq)),
+    ("sender_tag", json::Json::str(compute_sender_tag_native(with.key, with.dev_id))),
+    ("nonce_b64", json::Json::str(b64url_encode(nonce))), ("ct_b64", json::Json::str(b64url_encode(ct))),
+    ("msg_hash_b64", json::Json::str(b64url_encode(crypto::sha256(signed)))), ("sender_seq", json::Json::int(with.sender_seq)),
+    ("sealed_at_ms", json::Json::int(now_ms)),
+  ])
+}
+
+/// Sends one that is kept, and says how it ended. `by_itself`: nobody pressed for it now. Gives whether the relay
+/// answered.
+fn send_kept_native(world : World, cfg : RelayConfig, item : json::Json, by_itself : Bool, emit : (link_ui::Ev) -> Unit) -> Bool {
+  let (channel_id, req_id) = (item.get_str("channel_id").unwrap_or(""), item.get_str("req_id").unwrap_or(""))
+  let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
+  // (one asked about by itself stays "nobody knows" on the page until somebody does)
+  if !by_itself {
+    say_unsent_native(world, cfg.home_dir, emit, sending=(channel_id, req_id))
+  }
+  let asked = if item.get_bool("may_be_there").unwrap_or(false) {
+    ask_again_native(world, cfg, auth_uid, channel_id, item, if by_itself { 1 } else { SEND_TRIES })
+  } else {
+    None
+  }
+  let end = match asked {
+    Some(e) => e
+    None => if by_itself && clock_now_ms(world) - item.get_i64("at_ms").unwrap_or(0L) > SEND_LATE_MS {
+      SendEnd::NotSent("it did not arrive, and is too old to go by itself")
+    } else {
+      seal_and_send_native(world, cfg, auth_uid, channel_id, item, emit)
+    }
+  }
+  let failed = fn(e : String, unsure : Bool) -> Unit {
+    log_fault_native(world, if unsure { "whether a message is sent is not known" } else { "a message is not sent" }, e)
+    let why = why_of_said_native(e)
+    let _ = note_unsent_native(world, cfg.home_dir, channel_id, req_id, [("may_be_there", json::Json::bool(unsure)), ("why", json::Json::str(why_code(why)))])
+    say_unsent_native(world, cfg.home_dir, emit)
+    // (never "not sent" of one that may be there)
+    let notice = if unsure { link_ui::Notice::Failed(why) } else { link_ui::Notice::NotSent(why) }
+    if !(by_itself && unsure) {
+      emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, unsure, notice))
+    }
+    if !by_itself {
+      emit(link_ui::Ev::StatusNotice(notice))
+    }
+  }
+  match end {
+    SendEnd::NotSent(e) => {
+      failed(e, false)
+      return true
+    }
+    SendEnd::Unsure(e, answered) => {
+      failed(e, true)
+      return answered
+    }
+    SendEnd::IsThere => {
+      drop_unsent_native(world, cfg.home_dir, channel_id, req_id)
+      let _ = catch_up_channel_from_last_seq_native(world, cfg, channel_id, emit)
+    }
+    SendEnd::Sent(sent, sender_seq, sealed_at_ms) => {
+      drop_unsent_native(world, cfg.home_dir, channel_id, req_id)
+      show_sent_native(world, cfg, channel_id, item.get_str("text").unwrap_or(""), sent, sender_seq, sealed_at_ms, emit)
+    }
+  }
+  say_unsent_native(world, cfg.home_dir, emit)
+  emit(link_ui::Ev::MessageSendResult(req_id, channel_id, true, false, link_ui::Notice::Nothing))
+  true
+}
+
+/// Shows a message of mine the relay has, keeps it, and remembers the chat's end as it left it.
+fn show_sent_native(world : World, cfg : RelayConfig, channel_id : String, text : String, sent : SendEnvelopeNativeOk, sender_seq : Int64, sealed_at_ms : Int64, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let ch = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
+    Ok(Some(j)) => j
+    _ => json::Json::obj([])
+  }
+  let shown_seq = ch.get_i64("last_seq").unwrap_or(0L)
+  let kept_key = b64_decode_or_empty(ch.get_str("k_epoch").unwrap_or(""))
+  let kept_head = b64_decode_or_empty(ch.get_str("roster_head").unwrap_or(""))
+  let kept_tail_hash = match ch.get_str("chain_tail_hash").unwrap_or("") {
+    "" => b64_decode_or_empty(ch.get_str("last_msg_hash").unwrap_or(""))
+    h => b64_decode_or_empty(h)
+  }
+  let kept_epoch = ch.get_i64("epoch_id").unwrap_or(sent.epoch_id)
+  let (epoch, key, roster_seq, head) = if sent.epoch_id >= kept_epoch || kept_key.length() != 32 || kept_head.length() != 32 {
+    (sent.epoch_id, sent.k_epoch, sent.roster_seq, sent.roster_head)
+  } else {
+    (kept_epoch, kept_key, ch.get_i64("roster_seq").unwrap_or(sent.roster_seq), kept_head)
+  }
+  let kept_tail = ch.get_i64("chain_tail_seq").unwrap_or(shown_seq)
+  let (tail, tail_hash) = if (sent.seq >= kept_tail && sent.msg_hash.length() == 32) || kept_tail_hash.length() != 32 {
+    (sent.seq, sent.msg_hash)
+  } else {
+    (kept_tail, kept_tail_hash)
+  }
+  let kept_sender_seq = ch.get_i64("sender_seq").unwrap_or(0L)
+  // Advance chain_tail only so verified display watermark `last_seq` never skips earlier peer messages.
+  let _ = advance_channel_chain_tail_native(
+    world, cfg.home_dir, channel_id, epoch, key, roster_seq, head, tail, tail_hash,
+    if sender_seq > kept_sender_seq { sender_seq } else { kept_sender_seq },
+  )
+  let mine = link_ui::ChatMessage::{
+    channel_id: channel_id,
+    seq: sent.seq,
+    epoch_id: sent.epoch_id,
+    sender_kind: link_ui::SenderKind::HumanDevice,
+    who: link_ui::Who::myself(),
+    ai: "",
+    note: link_ui::ChatNote::Said,
+    body: text,
+    sent_at_ms: sealed_at_ms,
+    row: 0L,
+    speaker_role: link_ui::SpeakerRole::MyHuman,
+    agent_status_tag: "",
+  }
+  emit(link_ui::Ev::HydrateMessage(mine))
+  keep_messages_native(world, cfg.home_dir, channel_id, [mine], false)
+  if sent.seq > shown_seq + 1L {
+    let _ = catch_up_channel_from_last_seq_native(world, cfg, channel_id, emit)
+  }
+}
+
+/// The person pressed send, for a message or for one of `Ev::UnsentMessages` once more.
+fn send_message_native(world : World, cfg : RelayConfig, channel_id : String, req_id : String, text : String, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let not_kept = fn(why : link_ui::Notice, e : String) -> Unit {
+    log_fault_native(world, "a message is not sent", e)
+    emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, why))
+    emit(link_ui::Ev::StatusNotice(why))
+  }
+  if channel_id.length() == 0 || req_id.length() == 0 || text.length() == 0 {
+    return not_kept(link_ui::Notice::NotSent(link_ui::Why::Again), "no chat, no id or no text")
+  }
+  SENDING.with_lock(fn(_u : Int) -> Unit {
+    // (one that can't be told from those that may be there is not sent)
+    match all_unsent_native(world, cfg.home_dir) {
+      Ok(_) => ()
+      Err(e) => return not_kept(link_ui::Notice::AccountUnconfirmed(local_file_fault_kind(e)), e)
+    }
+    match keep_unsent_native(world, cfg.home_dir, channel_id, req_id, text) {
+      Ok(item) => { let _ = send_kept_native(world, cfg, item, false, emit) }
+      Err(e) => not_kept(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalSave), e)
+    }
+  })
+}
+
+/// Finds out about those that had no answer, in every chat. Those that surely did not arrive wait for the person.
+fn go_on_sending_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit {
+  if !has_unsure_native(world, cfg.home_dir) {
+    return ()
+  }
+  SENDING.with_lock(fn(_u : Int) -> Unit {
+    for it in all_unsent_native(world, cfg.home_dir).unwrap_or([]) {
+      if it.get_bool("may_be_there").unwrap_or(false) && !send_kept_native(world, cfg, it, true, emit) {
+        // (no use in asking for the others now)
+        break
+      }
+    }
+  })
+}
+
+fn has_unsure_native(world : World, home_dir : String) -> Bool {
+  if home_dir.length() == 0 {
+    return false
+  }
+  for it in all_unsent_native(world, home_dir).unwrap_or([]) {
+    if it.get_bool("may_be_there").unwrap_or(false) { return true }
+  }
+  false
+}
