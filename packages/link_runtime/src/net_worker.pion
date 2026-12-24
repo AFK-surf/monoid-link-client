@@ -4127,6 +4127,12 @@ pub fn is_keychain_conflict_error(status : Int, body : String) -> Bool {
     code == "stale_tail"
 }
 
+/// Whether the id of a new device is somebody else's already. The relay takes one's own again, so nothing made with this id
+/// is on it: the keys may go, and new ones be made.
+fn is_device_id_taken_error(status : Int, body : String) -> Bool {
+  status == 409 && json::parse(body) is Ok(j) && j.get_str("code").unwrap_or("") == "device_id_taken"
+}
+
 /// `detail` is for tests and debugging and may name files or paths: people only ever see the words of its kind.
 pub struct IdentityFault {
   pub kind : link_ui::IdentityFaultKind
@@ -4334,6 +4340,22 @@ pub fn reconcile_pending_identity_native_opts(
         }
       }
     }
+    if is_device_id_taken_error(pst, pbody) {
+      clear_unconfirmed_partial_identity_native(world, cfg.home_dir, root_b64)
+      remove_identity_pending_native(world, cfg.home_dir)
+      return match initialize_personal_keychain_genesis_checked_native(world, cfg, user_id, new_id_if_taken=false) {
+        GenesisInitOutcome::Created(mrk1) => {
+          emit(link_ui::Ev::HydrateRecoveryReminder(true))
+          if !silent_genesis {
+            emit(link_ui::Ev::OneTimeRecoveryCode(mrk1))
+          }
+          reseal_pending_channels_native(world, cfg, user_id, emit)
+          Ok((0, if silent_genesis { "" } else { mrk1 }))
+        }
+        GenesisInitOutcome::ConflictRecoveryRequired(_) => Ok((2, ""))
+        GenesisInitOutcome::Failed(f) => Err(f)
+      }
+    }
     if is_keychain_conflict_error(pst, pbody) {
       let target_hash = pending.get_str("head_hash").unwrap_or("")
       match inspect_keychain_after_conflict_native(world, cfg, user_id, root_b64, target_hash) {
@@ -4481,10 +4503,12 @@ fn initialize_personal_keychain_genesis_native(
   }
 }
 
+/// `new_id_if_taken`: tries once more, with a new id and new keys, when the id is somebody else's.
 fn initialize_personal_keychain_genesis_checked_native(
   world : World,
   cfg : RelayConfig,
   user_id : String,
+  new_id_if_taken~ : Bool = true,
 ) -> GenesisInitOutcome {
   match load_json_state_checked(world, cfg.home_dir, "identity") {
     Ok(_) => ()
@@ -4627,6 +4651,13 @@ fn initialize_personal_keychain_genesis_checked_native(
     body_json: body,
   })
   if !should_commit_http_status(st) {
+    if is_device_id_taken_error(st, resp_body) {
+      remove_identity_pending_native(world, cfg.home_dir)
+      if new_id_if_taken {
+        return initialize_personal_keychain_genesis_checked_native(world, cfg, user_id, new_id_if_taken=false)
+      }
+      return GenesisInitOutcome::Failed(identity_fault_from_http(st, resp_body))
+    }
     if is_keychain_conflict_error(st, resp_body) {
       // Concurrent genesis conflict: check if our own entry committed (lost response); otherwise
       // wipe pending + any partial identity ONLY when the server keychain verifies cleanly with a
