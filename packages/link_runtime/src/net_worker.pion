@@ -371,7 +371,16 @@ pub enum FetchOpError {
   Transient(Int, String)
   NotFound(String)
   Forbidden(String)
+  /// What came does not fit together, or was not all there: it may be the relay's fault, or this device's.
   Integrity(String)
+  /// The keychain of somebody else in a chat is another one than the list, or this device, knows them by.
+  OtherKey(String)
+  /// My own keychain is not what this device knows of it, or does not hold: it is the account that is wrong, no chat.
+  OwnKeys(String)
+  /// A signed record in a chat's list, or in the keychain of somebody in it, came whole and does not hold, twice.
+  BadRecord(String)
+  /// Such a record is of a kind only a newer version knows.
+  NewerRecord(String)
   /// The relay gave this device a box that does not open, or holds another key than the signed list commits to.
   BadBox(String)
   Other(Int, String)
@@ -396,9 +405,89 @@ fn fetch_op_error_msg(e : FetchOpError) -> String {
     FetchOpError::NotFound(m) => m
     FetchOpError::Forbidden(m) => m
     FetchOpError::Integrity(m) => m
+    FetchOpError::OtherKey(m) => m
+    FetchOpError::OwnKeys(m) => m
+    FetchOpError::BadRecord(m) => m
+    FetchOpError::NewerRecord(m) => m
     FetchOpError::BadBox(m) => m
     FetchOpError::Other(_, m) => m
   }
+}
+
+fn is_integrity_native(e : FetchOpError) -> Bool {
+  match e {
+    FetchOpError::Integrity(_) | FetchOpError::OtherKey(_) | FetchOpError::OwnKeys(_) | FetchOpError::BadRecord(_) | FetchOpError::NewerRecord(_) => true
+    _ => false
+  }
+}
+
+/// Why signed records cannot be read, if they cannot. One that is not there is the relay's fault, and says nothing of the
+/// record.
+fn unread_record_native(entries : Array[json::Json], what : String, read : (Bytes) -> Result[Unit, link_core::CoreError]) -> Option[FetchOpError] {
+  if entries.length() == 0 {
+    return Some(FetchOpError::Integrity(what + ": empty chain"))
+  }
+  for i in 0..<entries.length() {
+    let said = entries[i].get_str("entry_b64").unwrap_or("")
+    if said == "" {
+      return Some(FetchOpError::Integrity(what + ": no entry_b64 at " + i.to_string()))
+    }
+    let raw = match b64url_decode(said) {
+      Ok(b) => b
+      Err(e) => return Some(FetchOpError::BadRecord(what + ": invalid entry_b64 at " + i.to_string() + ": " + e))
+    }
+    match read(raw) {
+      Ok(_) => ()
+      Err(link_core::CoreError::UnknownKind(m)) => return Some(FetchOpError::NewerRecord(what + ": " + m + " at " + i.to_string()))
+      Err(e) => return Some(FetchOpError::BadRecord(what + ": " + link_core::core_error_message(e) + " at " + i.to_string()))
+    }
+  }
+  None
+}
+
+/// What of a chain that does not hold is certain. Records missing among those read, or a hash the relay said that is not
+/// theirs, are the relay's doing: `again` reads the records alone, without what it said of them.
+fn chain_fault_native(said : String, again : () -> Option[String]) -> FetchOpError {
+  let mut why = said
+  if str_contains(said, "entry_hash mismatch") {
+    match again() {
+      Some(e) => why = e
+      None => return FetchOpError::Integrity(said)
+    }
+  }
+  for m in ["non-dense", "not in verified chains", "exceeds verified keychain head", "not on personal chain", "(user_id, root_id) not verified", "does not match verified creator keychain"] {
+    if str_contains(why, m) {
+      return FetchOpError::Integrity(said)
+    }
+  }
+  FetchOpError::BadRecord(why)
+}
+
+fn records_alone_native(entries : Array[json::Json]) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for e in entries { out.push(json::Json::obj([("entry_b64", json::Json::str(e.get_str("entry_b64").unwrap_or("")))])) }
+  out
+}
+
+/// What a fault says of a chat: that it cannot be used, that a newer app is needed, or (`GoesOn`) nothing.
+fn over_of_fault_native(e : FetchOpError) -> link_ui::ChatEnd {
+  match e {
+    FetchOpError::BadRecord(_) => link_ui::ChatEnd::Unusable
+    FetchOpError::NewerRecord(_) => link_ui::ChatEnd::NeedsUpdate
+    _ => link_ui::ChatEnd::GoesOn
+  }
+}
+
+fn unread_person_native(entries : Array[json::Json]) -> Option[FetchOpError] {
+  unread_record_native(entries, "INVALID_KEYCHAIN", fn(raw : Bytes) -> Result[Unit, link_core::CoreError] {
+    match link_core::person_entry_from_cbor_bytes(raw) { Ok(_) => Ok(()); Err(e) => Err(e) }
+  })
+}
+
+fn unread_list_native(entries : Array[json::Json]) -> Option[FetchOpError] {
+  unread_record_native(entries, "ROSTER_ALERT", fn(raw : Bytes) -> Result[Unit, link_core::CoreError] {
+    match link_core::roster_entry_from_cbor_bytes(raw) { Ok(_) => Ok(()); Err(e) => Err(e) }
+  })
 }
 
 fn fetch_verified_keychain_typed_native(
@@ -431,9 +520,18 @@ fn fetch_verified_keychain_typed_native(
       _ => ()
     }
   }
+  match unread_person_native(entries) {
+    Some(e) => return Err(e)
+    None => ()
+  }
   let kc = match verify_person_keychain_native(entries, pinned) {
     Ok(k) => k
-    Err(e) => return Err(FetchOpError::Integrity(e))
+    // (a keychain of another root may be sound: it is not the one known here)
+    Err(e) => return Err(if str_contains(e, "TRUST_BREAK") {
+      FetchOpError::Integrity(e)
+    } else {
+      chain_fault_native(e, fn() { match verify_person_keychain_native(records_alone_native(entries), pinned) { Ok(_) => None; Err(x) => Some(x) } })
+    })
   }
   if expected_root_id_b64.length() > 0 {
     let fpin = lookup_pinned_peer_root_native(world, cfg.home_dir, target_user_id)
@@ -477,7 +575,27 @@ fn find_keychain_head_seq_native(user_kcs : Array[(String, VerifiedKeychain)], u
   Err("ROSTER_ALERT: missing local actor keychain for " + uid)
 }
 
+/// A record that does not hold is read once more, all of it anew: a list read a moment after a keychain may name what that
+/// one did not have yet.
 fn fetch_channel_info_and_roster_anchored_typed_native(
+  world : World,
+  cfg : RelayConfig,
+  channel_id : String,
+  extra_user_pins : Array[(String, String)],
+  expected_creator_root : Option[Bytes],
+  anchor_roster_seq : Int64,
+  anchor_roster_head : Option[Bytes],
+) -> Result[(json::Json, VerifiedRoster), FetchOpError] {
+  let read = fn() -> Result[(json::Json, VerifiedRoster), FetchOpError] {
+    fetch_channel_info_and_roster_once_native(world, cfg, channel_id, extra_user_pins, expected_creator_root, anchor_roster_seq, anchor_roster_head)
+  }
+  match read() {
+    Err(FetchOpError::BadRecord(_)) => read()
+    got => got
+  }
+}
+
+fn fetch_channel_info_and_roster_once_native(
   world : World,
   cfg : RelayConfig,
   channel_id : String,
@@ -530,9 +648,13 @@ fn fetch_channel_info_and_roster_anchored_typed_native(
       Err(e) => return Err(FetchOpError::Integrity(e))
     }
     let entries = r_j.get_array("roster_entries").unwrap_or([])
-    if entries.length() == 0 {
-      return Err(FetchOpError::Integrity("ROSTER_ALERT: empty roster chain"))
+    match unread_list_native(entries) {
+      Some(e) => return Err(e)
+      None => ()
     }
+    // Those the list itself names: whoever else the relay adds decides nothing about the chat.
+    let named : Array[String] = []
+    let named_roots : Array[(String, Bytes)] = []
     let member_uids : Array[String] = []
     let metas = info_j.get_array("members_meta").unwrap_or([])
     for mi in 0..<metas.length() {
@@ -545,11 +667,11 @@ fn fetch_channel_info_and_roster_anchored_typed_native(
     for i in 0..<entries.length() {
       let raw = match b64url_decode(entries[i].get_str("entry_b64").unwrap_or("")) {
         Ok(b) => b
-        Err(e) => return Err(FetchOpError::Integrity("ROSTER_ALERT: invalid entry_b64 at " + i.to_string() + ": " + e))
+        Err(e) => return Err(FetchOpError::BadRecord("ROSTER_ALERT: invalid entry_b64 at " + i.to_string() + ": " + e))
       }
       let ce = match link_core::roster_entry_from_cbor_bytes(raw) {
         Ok(e) => e
-        Err(e) => return Err(FetchOpError::Integrity("ROSTER_ALERT: " + link_core::core_error_message(e)))
+        Err(e) => return Err(FetchOpError::BadRecord("ROSTER_ALERT: " + link_core::core_error_message(e)))
       }
       if i == 0 {
         match eff_creator_root {
@@ -562,7 +684,11 @@ fn fetch_channel_info_and_roster_anchored_typed_native(
         }
       }
       match ce.payload.member_user_id {
-        Some(uid) => push_unique_str(member_uids, uid)
+        Some(uid) => {
+          push_unique_str(member_uids, uid)
+          push_unique_str(named, uid)
+          match ce.payload.member_root_id { Some(root) => named_roots.push((uid, root)); None => () }
+        }
         None => ()
       }
     }
@@ -585,6 +711,9 @@ fn fetch_channel_info_and_roster_anchored_typed_native(
           let pin_b64 = find_extra_pin_native(extra_user_pins, uid)
           let fetched = match fetch_verified_keychain_typed_native(world, cfg, uid, pin_b64) {
             Ok(k) => k
+            Err(e) if uid == my_uid && is_integrity_native(e) => return Err(FetchOpError::OwnKeys(fetch_op_error_msg(e)))
+            Err(FetchOpError::BadRecord(e)) | Err(FetchOpError::NewerRecord(e)) if !str_in_array(named, uid) => return Err(FetchOpError::Integrity(e))
+            Err(FetchOpError::Integrity(e)) if str_contains(e, "TRUST_BREAK_ALERT") => return Err(FetchOpError::OtherKey(e))
             Err(e) => return Err(e)
           }
           kc_cache.push((uid, fetched))
@@ -598,7 +727,20 @@ fn fetch_channel_info_and_roster_anchored_typed_native(
     }
     let verified_raw = match verify_roster_chain_with_chains(entries, channel_id, chains) {
       Ok(v) => v
-      Err(e) => return Err(FetchOpError::Integrity(e))
+      Err(e) => {
+        let fault = chain_fault_native(e, fn() {
+          match verify_roster_chain_with_chains(records_alone_native(entries), channel_id, chains) { Ok(_) => None; Err(x) => Some(x) }
+        })
+        // (whoever is in the chat with another key than theirs now is why)
+        for p in named_roots {
+          for kc in kc_cache {
+            if fault is FetchOpError::Integrity(_) && p.0 != my_uid && kc.0 == p.0 && !bytes_eq(kc.1.root_id, p.1) {
+              return Err(FetchOpError::OtherKey("TRUST_BREAK_ALERT: " + short_id(p.0) + " has another key than the list says: " + e))
+            }
+          }
+        }
+        return Err(fault)
+      }
     }
     let active_kcs : Array[(String, VerifiedKeychain)] = []
     for ki in 0..<kc_cache.length() {
@@ -621,6 +763,7 @@ fn fetch_channel_info_and_roster_anchored_typed_native(
         if srv_ep != verified.current_epoch {
           if attempt == 0 {
             attempt = attempt + 1
+            kc_cache.clear()
             continue
           }
           return Err(FetchOpError::Integrity("ROSTER_ALERT: server current_epoch (" + srv_ep.to_string() +
@@ -1954,6 +2097,61 @@ struct ChannelSyncOutput {
   integrity_detail : String
 }
 
+/// The signed list up to where this device last read it whole, and the last message it read then. What came after does not
+/// hold, so the relay's word is taken for nothing else.
+fn list_as_kept_native(world : World, cfg : RelayConfig, channel_id : String) -> Option[(json::Json, VerifiedRoster, Int64)] {
+  let (_, kept_seq, kept_head) = load_channel_roster_anchor_native(world, cfg.home_dir, channel_id)
+  let head = match kept_head { Some(h) => h; None => return None }
+  let last_seq = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
+    Ok(Some(j)) => j.get_i64("last_seq").unwrap_or(0L)
+    _ => return None
+  }
+  let read = fn(path : String) -> Option[json::Json] {
+    let (st, body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{ method: "GET", path: path, body_json: "" })
+    if !should_commit_http_status(st) {
+      return None
+    }
+    match json::parse(body) { Ok(j) => Some(j); Err(_) => None }
+  }
+  let info = match read("/api/v1/channels/" + channel_id) { Some(j) => j; None => return None }
+  let all = match read("/api/v1/channels/" + channel_id + "/roster") { Some(j) => j.get_array("roster_entries").unwrap_or([]); None => return None }
+  if all.length().to_int64() <= kept_seq {
+    return None
+  }
+  let entries : Array[json::Json] = []
+  let uids : Array[String] = []
+  for e in all {
+    if entries.length().to_int64() > kept_seq {
+      break
+    }
+    match link_core::roster_entry_from_cbor_bytes(b64_decode_or_empty(e.get_str("entry_b64").unwrap_or(""))) {
+      Ok(ce) => match ce.payload.member_user_id { Some(uid) => push_unique_str(uids, uid); None => () }
+      Err(_) => return None
+    }
+    entries.push(e)
+  }
+  if !bytes_eq(crypto::sha256(b64_decode_or_empty(entries[entries.length() - 1].get_str("entry_b64").unwrap_or(""))), head) {
+    return None
+  }
+  let chains : Array[link_core::VerifiedMemberChain] = []
+  for uid in uids {
+    let records = match read("/api/v1/users/" + uid + "/keychain") { Some(j) => j.get_array("entries").unwrap_or([]); None => return None }
+    match keychain_that_holds_native(records, lookup_pinned_peer_root_native(world, cfg.home_dir, uid)) {
+      Some(kc) => chains.push(link_core::VerifiedMemberChain::{ user_id: uid, chain: kc.core_chain })
+      None => return None
+    }
+  }
+  match verify_roster_chain_with_chains(entries, channel_id, chains) {
+    Ok(list) => Some((info, list, last_seq))
+    Err(_) => None
+  }
+}
+
+/// A person's keychain up to the first record that does not hold.
+fn keychain_that_holds_native(records : Array[json::Json], pinned : String) -> Option[VerifiedKeychain] {
+  match read_person_chain_native(records, pinned, check_person_entry_native).0 { Some(st) => Some(keychain_of_state_native(st)); None => None }
+}
+
 /// Whether a message was written under a signed list that `list` has never been.
 fn names_unknown_list_native(read : Result[link_core::EnvelopeInner, link_core::CoreError], list : VerifiedRoster) -> Bool {
   match read {
@@ -2025,6 +2223,20 @@ fn keep_unread_epochs_native(world : World, home_dir : String, channel_id : Stri
   })
 }
 
+/// Whether a message is the one this device read before: signed by somebody who was in the chat, and the same as was kept.
+fn is_as_read_native(kept : Option[json::Json], seq : Int64, said : Bytes, signed : Bool) -> Bool {
+  signed && (match kept {
+    Some(j) => match lookup_cached_seq_hash_native(j, seq) { Some(h) => bytes_eq(h, crypto::sha256(said)); None => true }
+    None => false
+  })
+}
+
+fn known_rows_native(rows : Array[json::Json], last : Int64) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for e in rows { if e.get_i64("seq").unwrap_or(0L) <= last { out.push(e) } }
+  out
+}
+
 fn sync_channel_from_seq_native(
   world : World,
   cfg : RelayConfig,
@@ -2044,11 +2256,26 @@ fn sync_channel_from_seq_native(
   let mut integrity_detail = ""
   let mut alert_count = 0
 
+  let mut fault_over = link_ui::ChatEnd::GoesOn
+  // The last message read before the list went bad (-1: the list holds). Only those are read again then, by the list as it
+  // was; nothing is kept or warned of, and nothing newer is shown.
+  let mut known_to = -1L
   let (info_j, roster) = match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
     Ok(pair) => pair
     Err(fault) => {
-      let over = if fault is FetchOpError::NotFound(_) { over_when_out_native(world, cfg, channel_id) } else { link_ui::ChatEnd::GoesOn }
       let e = fetch_op_error_msg(fault)
+      fault_over = over_of_fault_native(fault)
+      let over = if fault is FetchOpError::NotFound(_) { over_when_out_native(world, cfg, channel_id) } else { fault_over }
+      if fault_over != link_ui::ChatEnd::GoesOn {
+        log_fault_native(world, "a chat's records do not hold", e)
+      }
+      let known = if fault_over != link_ui::ChatEnd::GoesOn && after_seq == 0L { list_as_kept_native(world, cfg, channel_id) } else { None }
+      match known {
+        Some((info, list, last)) => {
+          known_to = last
+          (info, list)
+        }
+        None =>
       return ChannelSyncOutput::{
         messages: msgs,
         approvals: approvals,
@@ -2060,16 +2287,19 @@ fn sync_channel_from_seq_native(
         roster_read: false,
         over: over,
         made_by_me: false,
-        trust_alert: false,
-        trust_detail: "",
-        fork_alert: over == link_ui::ChatEnd::GoesOn,
+        trust_alert: fault is FetchOpError::OtherKey(_),
+        trust_detail: if fault is FetchOpError::OtherKey(_) { e } else { "" },
+        // (no answer says nothing of the chat)
+        fork_alert: fault is FetchOpError::Integrity(_),
         gap_alert: false,
         integrity_detail: if over == link_ui::ChatEnd::GoesOn { e } else { "" },
       }
+      }
     }
   }
+  let known_only = known_to >= 0L
 
-  let cur_epoch = info_j.get_i64("current_epoch").unwrap_or(roster.current_epoch)
+  let cur_epoch = if known_only { roster.current_epoch } else { info_j.get_i64("current_epoch").unwrap_or(roster.current_epoch) }
   let from_epoch = info_j.get_i64("recoverable_from_epoch").unwrap_or(1L)
   let id_opt = match load_json_state_checked(world, cfg.home_dir, "identity") { Ok(v) => v; Err(_) => None }
   let my_root_cached = match id_opt {
@@ -2078,9 +2308,11 @@ fn sync_channel_from_seq_native(
   }
   let kept_names = load_room_names_native(world, cfg.home_dir, channel_id)
   let people = room_people_native(roster, info_j.get_array("members_meta").unwrap_or([]), kept_names, my_root_cached)
-  keep_room_names_native(world, cfg.home_dir, channel_id, people, kept_names)
+  if !known_only {
+    keep_room_names_native(world, cfg.home_dir, channel_id, people, kept_names)
+  }
   let ais = room_ais_native(channel_id, roster, people, my_root_cached)
-  let over = over_end_native(roster, people)
+  let mut over = if known_only { fault_over } else { over_end_native(roster, people) }
   let ch_opt = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) { Ok(v) => v; Err(_) => None }
 
   let epoch_keys : Array[(Int64, Bytes)] = []
@@ -2146,7 +2378,7 @@ fn sync_channel_from_seq_native(
   let after_seq = if key_came { 0L } else { after_seq }
 
   let tail = match fetch_all_envelopes_native(world, cfg, channel_id, after_seq, 200) {
-    Ok(rows) => rows
+    Ok(rows) => if known_only { known_rows_native(rows, known_to) } else { rows }
     Err(e) => {
       return ChannelSyncOutput::{
         messages: msgs,
@@ -2154,9 +2386,9 @@ fn sync_channel_from_seq_native(
         receipt_updates: receipt_updates,
         seen_client_msg_ids: seen_client_msg_ids,
         current_epoch: cur_epoch,
-        ais: ais,
-        people: people,
-        roster_read: true,
+        ais: if known_only { [] } else { ais },
+        people: if known_only { [] } else { people },
+        roster_read: !known_only,
         over: over,
         made_by_me: made_and_here_native(roster, my_root_cached),
         trust_alert: trust_alert,
@@ -2226,7 +2458,7 @@ fn sync_channel_from_seq_native(
             match open_envelope_native(k, nonce, channel_id, e_id, mid, ct) {
               Ok(pt) => {
                 let read = link_core::envelope_inner_from_cbor_bytes(pt)
-                if !list_read_again && names_unknown_list_native(read, list) {
+                if !known_only && !list_read_again && names_unknown_list_native(read, list) {
                   match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
                     Ok((_, newer)) => {
                       list = newer
@@ -2234,7 +2466,15 @@ fn sync_channel_from_seq_native(
                     }
                     Err(e) => {
                       // Not known to be unreadable: read again from here next time.
-                      if e is FetchOpError::Integrity(_) {
+                      let bad = over_of_fault_native(e)
+                      if bad != link_ui::ChatEnd::GoesOn {
+                        log_fault_native(world, "a chat's records do not hold", fetch_op_error_msg(e))
+                        over = bad
+                      } else if e is FetchOpError::OtherKey(_) {
+                        alert_count = alert_count + 1
+                        trust_alert = true
+                        trust_detail = fetch_op_error_msg(e)
+                      } else if e is FetchOpError::Integrity(_) {
                         alert_count = alert_count + 1
                         fork_alert = true
                         integrity_detail = fetch_op_error_msg(e)
@@ -2244,6 +2484,7 @@ fn sync_channel_from_seq_native(
                   }
                 }
                 match read {
+                  Ok(inner) if known_only && !is_as_read_native(ch_opt, seq, pt, link_core::verify_envelope_historical(channel_id, e_id, mid, inner, list.core_roster, list.member_chains) is Ok(_)) => ()
                   Ok(_) if names_unknown_list_native(read, list) => unreadable = true
                   Ok(inner) => {
                     if have_baseline && expected_seq == seq && seq > 1L && out_of_order_native(list, seq, inner.prev_channel_msg_hash, last_hash) {
@@ -2287,7 +2528,7 @@ fn sync_channel_from_seq_native(
                       display_body = db
                       agent_status_tag = st_tag
                       msg_agent_label = ag_l
-                    } else if inner.msg_type.as_str() == "approval_challenge" && sig_verified && inner.sender_kind == link_core::SenderKind::App {
+                    } else if inner.msg_type.as_str() == "approval_challenge" && !known_only && sig_verified && inner.sender_kind == link_core::SenderKind::App {
                       match json::parse(inner.body_json) {
                         Ok(bj) => {
                           let chal_j = bj.get("challenge").unwrap_or(bj)
@@ -2352,7 +2593,7 @@ fn sync_channel_from_seq_native(
                         }
                         Err(_) => ()
                       }
-                    } else if inner.msg_type.as_str() == "approval_decision" && sig_verified {
+                    } else if inner.msg_type.as_str() == "approval_decision" && !known_only && sig_verified {
                       match json::parse(inner.body_json) {
                         Ok(bj) => {
                           let cid = bj.get_str("challenge_id").unwrap_or("")
@@ -2366,7 +2607,7 @@ fn sync_channel_from_seq_native(
                         }
                         Err(_) => ()
                       }
-                    } else if inner.msg_type.as_str() == "audit_receipt" && sig_verified && inner.sender_kind == link_core::SenderKind::App {
+                    } else if inner.msg_type.as_str() == "audit_receipt" && !known_only && sig_verified && inner.sender_kind == link_core::SenderKind::App {
                       match json::parse(inner.body_json) {
                         Ok(bj) => {
                           let rec_j = bj.get("receipt").unwrap_or(bj)
@@ -2466,6 +2707,18 @@ fn sync_channel_from_seq_native(
     at_unreadable = unreadable
     last_seq_seen = seq
     expected_seq = seq + 1L
+  }
+
+  if known_only {
+    let ai_names = ai_names_native(world, cfg.home_dir, channel_id, ais, ai_labels)
+    for m in list_rows_native(channel_id, roster, ais, people, ai_names, my_root_cached, my_uid, from_epoch, tail, last_seq_seen, read_at_ms) {
+      msgs.push(m)
+    }
+    return ChannelSyncOutput::{
+      messages: msgs, approvals: [], receipt_updates: [], seen_client_msg_ids: seen_client_msg_ids, current_epoch: cur_epoch,
+      ais: [], people: [], roster_read: false, over: over, made_by_me: false,
+      trust_alert: false, trust_detail: "", fork_alert: false, gap_alert: false, integrity_detail: "",
+    }
   }
 
   // (one the relay did not answer for this time is still not read)
@@ -2612,6 +2865,16 @@ pub fn hydrate_all_native(
   hydrate_all_native_opts(world, cfg, false, emit)
 }
 
+/// What a read of a chat found wrong with it, or that it found nothing (`None`: it says nothing).
+fn doubt_of_sync_native(sout : ChannelSyncOutput) -> Option[(link_ui::RoomDoubt, String)] {
+  let doubt = link_ui::RoomDoubt::{ peer: sout.trust_alert, order: sout.fork_alert || sout.gap_alert }
+  if sout.roster_read || doubt.any() {
+    Some((doubt, if sout.trust_alert { sout.trust_detail } else { sout.integrity_detail }))
+  } else {
+    None
+  }
+}
+
 pub fn hydrate_all_native_opts(
   world : World,
   cfg : RelayConfig,
@@ -2669,8 +2932,7 @@ pub fn hydrate_all_native_opts(
   let mut pending_recovery_mrk1 = ""
   let mut root_id = ""
   let mut rec_since = 0L
-  let mut trust_alert = false
-  let mut trust_detail = ""
+  let people_doubted : Array[String] = []
   let mut my_kc_opt : Option[VerifiedKeychain] = None
   if cfg.home_dir.length() > 0 && user_id.length() > 0 {
     let (gate_rc, gate_mrk1, gate_kc_opt) = ensure_local_identity_ready_native_opts(world, cfg, user_id, email, silent_genesis, emit)
@@ -2717,9 +2979,9 @@ pub fn hydrate_all_native_opts(
   let rooms_read : Array[String] = []
   let room_people : Array[(String, RoomPerson)] = []
   let synced_seen_mids : Array[(String, Array[String])] = []
-  let mut fork_alert = false
-  let mut gap_alert = false
-  let mut integrity_detail = ""
+  // What is wrong with each chat whose list or messages were read, and those not read this time.
+  let doubts : Array[(String, link_ui::RoomDoubt, String)] = []
+  let not_read : Array[String] = []
 
   let kept_chats = kept_chats_native(world, cfg.home_dir)
   let (ch_status, ch_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
@@ -2801,18 +3063,15 @@ pub fn hydrate_all_native_opts(
             over = sout.over
             people = chat_people_native(sout.people)
             made_by_me = sout.made_by_me
+          } else if sout.over != link_ui::ChatEnd::GoesOn {
+            over = sout.over
           }
-          if sout.trust_alert {
-            trust_alert = true
-            trust_detail = sout.trust_detail
+          if !sout.roster_read && sout.messages.length() == 0 {
+            not_read.push(cid)
           }
-          if sout.fork_alert {
-            fork_alert = true
-            integrity_detail = sout.integrity_detail
-          }
-          if sout.gap_alert {
-            gap_alert = true
-            integrity_detail = sout.integrity_detail
+          match doubt_of_sync_native(sout) {
+            Some(d) => doubts.push((cid, d.0, d.1))
+            None => ()
           }
           note = "已同步解密 " + sout.messages.length().to_string() + " 条消息"
         }
@@ -3018,20 +3277,17 @@ pub fn hydrate_all_native_opts(
         }
         let pinned_root = lookup_pinned_peer_root_native(world, cfg.home_dir, puid)
         if pinned_root.length() > 0 && proot_srv.length() > 0 && pinned_root != proot_srv {
-          trust_alert = true
-          trust_detail = "TRUST_BREAK: friend " + short_id(puid) + " root_id changed on relay"
+          push_unique_str(people_doubted, puid)
           continue
         }
         match fetch_verified_keychain_native(world, cfg, puid, pinned_root) {
           Ok(peer_kc) => {
             if pinned_root.length() > 0 && peer_kc.root_id_b64 != pinned_root {
-              trust_alert = true
-              trust_detail = "TRUST_BREAK: friend " + short_id(puid) + " keychain root mismatch"
+              push_unique_str(people_doubted, puid)
               continue
             }
             if proot_srv.length() > 0 && peer_kc.root_id_b64 != proot_srv {
-              trust_alert = true
-              trust_detail = "TRUST_BREAK: friend " + short_id(puid) + " relay root differs from verified keychain"
+              push_unique_str(people_doubted, puid)
               continue
             }
             let mut inv_cert_ok = false
@@ -3107,8 +3363,7 @@ pub fn hydrate_all_native_opts(
           }
           Err(e) => {
             if str_contains(e, "TRUST_BREAK") {
-              trust_alert = true
-              trust_detail = e
+              push_unique_str(people_doubted, puid)
             }
           }
         }
@@ -3371,12 +3626,13 @@ pub fn hydrate_all_native_opts(
   for app_item in cached_approvals {
     emit_cached_approval(emit, app_item, emit_now_ms)
   }
-  if trust_alert {
-    emit(link_ui::Ev::HydrateTrustAlert(true, trust_detail))
+  for cid in not_read {
+    emit(link_ui::Ev::ChatNotRead(cid))
   }
-  if fork_alert || gap_alert {
-    emit(link_ui::Ev::HydrateIntegrityAlert(fork_alert, gap_alert, integrity_detail))
+  for d in doubts {
+    emit(link_ui::Ev::RoomDoubted(d.0, d.1, true, d.2))
   }
+  emit(link_ui::Ev::PeopleDoubted(people_doubted.to_imm()))
   if !silent_genesis && pending_recovery_mrk1.length() > 0 {
     emit(link_ui::Ev::OneTimeRecoveryCode(pending_recovery_mrk1))
   }
@@ -3943,7 +4199,7 @@ fn reseal_pending_channels_native(
       Err(FetchOpError::Forbidden(_)) => remove_pending_reseal_channel_native(world, cfg.home_dir, cid)
       Err(FetchOpError::Transient(_, _)) => retryable_failed_count = retryable_failed_count + 1
       Err(FetchOpError::Other(409, _)) => retryable_failed_count = retryable_failed_count + 1
-      Err(FetchOpError::Integrity(_)) | Err(FetchOpError::BadBox(_)) => integrity_failed_count = integrity_failed_count + 1
+      Err(FetchOpError::Integrity(_)) | Err(FetchOpError::OtherKey(_)) | Err(FetchOpError::OwnKeys(_)) | Err(FetchOpError::BadRecord(_)) | Err(FetchOpError::NewerRecord(_)) | Err(FetchOpError::BadBox(_)) => integrity_failed_count = integrity_failed_count + 1
       Err(FetchOpError::Other(_, _)) => integrity_failed_count = integrity_failed_count + 1
     }
   }
@@ -4897,9 +5153,7 @@ fn ensure_local_identity_ready_native_opts(
       (2, "", None)
     }
     Err(e) => {
-      if str_contains(e, "TRUST_BREAK") {
-        emit(link_ui::Ev::HydrateTrustAlert(true, e))
-      }
+      log_fault_native(world, "my own keys", e)
       emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, true))
       emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
       emit(link_ui::Ev::HydrateDeviceRecoveryRequired(true, ""))
@@ -5991,14 +6245,14 @@ fn accept_friend_request_native(
   let existing_pin = lookup_pinned_peer_root_native(world, cfg.home_dir, from_uid)
   if existing_pin.length() > 0 && existing_pin != from_root_b64 {
     let err = "TRUST_BREAK: peer root_id changed for " + short_id(from_uid)
-    emit(link_ui::Ev::HydrateTrustAlert(true, err))
+    emit(link_ui::Ev::PersonDoubted(from_uid, err))
     return Err(err)
   }
   let from_kc = match fetch_verified_keychain_native(world, cfg, from_uid, from_root_b64) {
     Ok(kc) => kc
     Err(e) => {
       if str_contains(e, "TRUST_BREAK") {
-        emit(link_ui::Ev::HydrateTrustAlert(true, e))
+        emit(link_ui::Ev::PersonDoubted(from_uid, e))
       }
       return Err(e)
     }
@@ -6038,7 +6292,7 @@ fn accept_friend_request_native(
     Ok(_) => ()
     Err(e) => {
       if str_contains(e, "TRUST_BREAK") {
-        emit(link_ui::Ev::HydrateTrustAlert(true, e))
+        emit(link_ui::Ev::PersonDoubted(from_uid, e))
       }
       return Err(e)
     }
@@ -7231,7 +7485,7 @@ pub fn handle_cmd_native_step_opts(
         }
         Err(e) => {
           if str_contains(e, "TRUST_BREAK") {
-            emit(link_ui::Ev::HydrateTrustAlert(true, e))
+            emit(link_ui::Ev::PersonDoubted(peer_user_id, e))
           }
           emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("核对失败，对方身份密钥已变化：" + e)))
         }
@@ -7767,7 +8021,7 @@ pub fn handle_cmd_native_step_opts(
       }
       let inviter_kc = match fetch_verified_keychain_native(world, cfg, peer_user_id, peer_root_b64) {
         Ok(kc) => kc
-        Err(e) => { emit(link_ui::Ev::HydrateTrustAlert(true, e)); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("邀请方密钥链校验失败：" + e))); return cfg }
+        Err(e) => { if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::PersonDoubted(peer_user_id, e)) }; emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("邀请方密钥链校验失败：" + e))); return cfg }
       }
       let mut cert_ok = false
       for i in 0..<inviter_kc.all_devices.length() {
@@ -7832,7 +8086,7 @@ pub fn handle_cmd_native_step_opts(
         }
       }
       if pinned_conflict {
-        emit(link_ui::Ev::HydrateTrustAlert(true, "TRUST_BREAK: peer " + short_id(peer_user_id) + " root_id differs from local pin"))
+        emit(link_ui::Ev::PersonDoubted(peer_user_id, "TRUST_BREAK: peer " + short_id(peer_user_id) + " root_id differs from local pin"))
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("安全警告：好友 root_id 与本地已固定根不一致，已拒绝覆盖")))
         return cfg
       }
@@ -7885,7 +8139,7 @@ pub fn handle_cmd_native_step_opts(
       }) {
         Ok(_) => ()
         Err(e) => {
-          emit(link_ui::Ev::HydrateTrustAlert(true, e))
+          if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::PersonDoubted(peer_user_id, e)) }
           emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("安全警告：好友 root_id 与本地已固定根不一致，已拒绝覆盖")))
           return cfg
         }
@@ -8110,7 +8364,7 @@ pub fn handle_cmd_native_step_opts(
         Ok(kc) => kc
         Err(e) => {
           wipe_bytes(k_epoch)
-          if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::HydrateTrustAlert(true, e)) }
+          log_fault_native(world, "my own keys", e)
           let err = "校验本机密钥链失败：" + e
           emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
           emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
@@ -8125,7 +8379,7 @@ pub fn handle_cmd_native_step_opts(
           Ok(kc) => kc
           Err(e) => {
             wipe_bytes(k_epoch)
-            if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::HydrateTrustAlert(true, e)) }
+            if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::PersonDoubted(member_uids[1], e)) }
             let err = "校验好友密钥链失败：" + e
             emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
             emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
@@ -8217,7 +8471,7 @@ pub fn handle_cmd_native_step_opts(
         match add_channel_member_tx_native(world, cfg, channel_id, member_uids[1], expected_peer_root) {
           Ok((new_ep, _, _)) => final_ep = new_ep
           Err(e) => {
-            if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::HydrateTrustAlert(true, e)) }
+            if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::RoomDoubted(channel_id, link_ui::RoomDoubt::{ peer: true, order: false }, false, e)) }
             emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已建好协作，但邀请好友失败：" + e)))
           }
         }
@@ -8316,7 +8570,7 @@ pub fn handle_cmd_native_step_opts(
       let user_kcs = match collect_channel_member_keychains_native(roster) {
         Ok(u) => u
         Err(e) => {
-          if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::HydrateTrustAlert(true, e)) }
+          if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::RoomDoubted(channel_id, link_ui::RoomDoubt::{ peer: true, order: false }, false, e)) }
           emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("校验成员密钥链失败：" + e)))
           return cfg
         }
@@ -8418,7 +8672,6 @@ pub fn handle_cmd_native_step_opts(
         Ok(k) => k
         Err(e) => {
           wipe_backup_keys_native(km)
-          if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::HydrateTrustAlert(true, e)) }
           log_fault_native(world, "restoring the account", "云端密钥链校验失败：" + e)
           emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
           return cfg
@@ -8607,7 +8860,7 @@ pub fn handle_cmd_native_step_opts(
               let mut ch_alerts = 0
               let (info_j, roster) = match fetch_channel_info_and_roster_typed_native(world, cfg, cid) {
                 Ok(pair) => pair
-                Err(FetchOpError::Integrity(msg)) => {
+                Err(FetchOpError::Integrity(msg)) | Err(FetchOpError::OtherKey(msg)) | Err(FetchOpError::OwnKeys(msg)) | Err(FetchOpError::BadRecord(msg)) | Err(FetchOpError::NewerRecord(msg)) => {
                   integrity_failed_channels = integrity_failed_channels + 1
                   if integrity_detail.length() == 0 { integrity_detail = msg }
                   continue
@@ -8675,7 +8928,7 @@ pub fn handle_cmd_native_step_opts(
                     FetchOpError::Other(_, _) => {
                       transient_fetch_errors = transient_fetch_errors + 1
                     }
-                    FetchOpError::Integrity(_) | FetchOpError::BadBox(_) => {
+                    FetchOpError::Integrity(_) | FetchOpError::OtherKey(_) | FetchOpError::OwnKeys(_) | FetchOpError::BadRecord(_) | FetchOpError::NewerRecord(_) | FetchOpError::BadBox(_) => {
                       ch_alerts = ch_alerts + 1
                     }
                   }
@@ -8741,7 +8994,7 @@ pub fn handle_cmd_native_step_opts(
                                 }
                                 Err(e) => {
                                   ch_alerts = ch_alerts + 1
-                                  if !(e is FetchOpError::Integrity(_)) {
+                                  if !is_integrity_native(e) {
                                     transient_fetch_errors = transient_fetch_errors + 1
                                   }
                                   break
@@ -8848,10 +9101,6 @@ pub fn handle_cmd_native_step_opts(
       emit(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
       let _ = hydrate_all_native_opts(world, cfg, silent_genesis, emit)
       if integrity_failed_channels > 0 {
-        emit(link_ui::Ev::HydrateTrustAlert(
-          true,
-          "安全警告：有 " + integrity_failed_channels.to_string() + " 个协作的名册校验未通过（" + integrity_detail + "）",
-        ))
         emit(link_ui::Ev::RecoveryDrillDone(true, link_ui::Notice::ChatsLeftOut(integrity_failed_channels)))
       } else {
         log_fault_native(
