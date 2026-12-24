@@ -1,0 +1,232 @@
+// Saving one's own username: what the service answers and what is said of it, this device's file of the account, and a
+// change of account while the request is on its way.
+
+import "fs"
+import "json"
+import "link_ui"
+
+fn sh_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("saving a username: " + msg)
+  }
+}
+
+fn sh_auth(w : World, dir : String) -> json::Json {
+  match load_json_state_checked(w, dir, "auth") {
+    Ok(Some(j)) => j
+    _ => panic("the account's auth.json")
+  }
+}
+
+/// An account signed in under `root`, without a username yet; its directory.
+fn sh_account(w : World, root : String, url : String) -> String {
+  let dir = match ensure_account_dir_native(w, root, url, "u-lin") {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let _ = save_json_state(w, dir, "auth", build_auth_json_obj_native(
+    service_id_for_server_native(url).unwrap_or(""), url, "u-lin", "", "", "Lin", "tok-lin", "sub_lin_1",
+  ))
+  let _ = save_active_account_native(w, root, url, "u-lin", dir)
+  dir
+}
+
+/// What one save of `typed` told: the username now shown ("": none said), and how it ended.
+fn sh_save(w : World, cfg : RelayConfig, typed : String) -> (String, Result[String, link_ui::HandleSaveError]) {
+  let mut shown = ""
+  let mut ended : Option[Result[String, link_ui::HandleSaveError]] = None
+  let _ = handle_cmd_native_step(w, cfg, link_ui::Cmd::SetHandle(typed), fn(ev : link_ui::Ev) -> Unit {
+    match ev {
+      link_ui::Ev::HydrateProfile(h, _) => shown = h
+      link_ui::Ev::HandleSaveDone(r) => ended = Some(r)
+      _ => ()
+    }
+  })
+  match ended {
+    Some(r) => (shown, r)
+    None => panic("a save always ends")
+  }
+}
+
+fn sh_is(r : Result[String, link_ui::HandleSaveError], e : link_ui::HandleSaveError) -> Bool {
+  match r {
+    Err(got) => got == e
+    Ok(_) => false
+  }
+}
+
+test "a username is saved at the service and on this device; every way it is not says why and changes nothing" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let root = "/tmp/mlk-set-handle-" + clock_now_ms(w).to_string()
+  let asked = AtomicInt::new(0)
+  let last_body = Mutex::new("")
+  let answer = AtomicInt::new(200)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let (method, target, body) = mock_http_req_target(mock_http_read_full(w, cfd))
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "PATCH" && target == "/api/v1/me" {
+          let _ = asked.fetch_add(1)
+          last_body.update(fn(_old : String) -> String { body })
+          match answer.load() {
+            200 => mock_http_reply(w, cfd, 200, "{\"user_id\":\"u-lin\",\"handle\":\"lin_01\",\"display_name\":\"Lin\"}")
+            400 => mock_http_reply(w, cfd, 400, "{\"code\":\"invalid_handle\",\"message\":\"Handle is reserved: root\"}")
+            st => mock_http_reply(w, cfd, st, "{\"code\":\"conflict\"}")
+          }
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let dir = sh_account(w, root, url)
+    let cfg = RelayConfig::{ base_url: url, session_token: "tok-lin", home_dir: dir, root_home_dir: root }
+
+    // what may not be one is never asked for
+    sh_must(sh_is(sh_save(w, cfg, "ab").1, .Format) && sh_is(sh_save(w, cfg, "lin-01").1, .Format), "a wrong form is said")
+    sh_must(sh_is(sh_save(w, cfg, "admin").1, .Reserved), "a word kept is said")
+    sh_must(sh_is(sh_save(w, RelayConfig::{ ..cfg, session_token: "", home_dir: "", root_home_dir: "" }, "lin_01").1, .SignedOut), "signed out is said")
+    sh_must(asked.load() == 0, "none of them asks the service")
+
+    for c in [(409, link_ui::HandleSaveError::Taken), (400, .Reserved), (401, .SignedOut), (503, .Unavailable)] {
+      answer.store(c.0)
+      let (shown, ended) = sh_save(w, cfg, "lin_01")
+      sh_must(shown == "" && sh_is(ended, c.1), "\{c.0} is told as it is, not: " + (match ended { Ok(h) => h; Err(e) => e.message(false) }))
+    }
+    sh_must(sh_is(sh_save(w, RelayConfig::{ ..cfg, base_url: "http://127.0.0.1:1" }, "lin_01").1, .Offline), "no network is said")
+    sh_must(sh_auth(w, dir).get_str("handle").unwrap_or("?") == "", "a save that failed leaves this device's file alone")
+
+    answer.store(200)
+    let (shown, ended) = sh_save(w, cfg, " @Lin_01 ")
+    sh_must(shown == "lin_01" && ended is Ok("lin_01"), "saved, it is shown at once")
+    let mut sent = ""
+    last_body.with_lock(fn(v : String) -> Unit { sent = v })
+    sh_must(sent == "{\"handle\":\"lin_01\"}", "the username alone is sent, in small letters: " + sent)
+    let kept = sh_auth(w, dir)
+    sh_must(kept.get_str("handle").unwrap_or("") == "lin_01" && kept.get_str("display_name").unwrap_or("") == "Lin", "kept on this device")
+    sh_must(kept.get_str("session_token").unwrap_or("") == "tok-lin" && kept.get_str("monoid_sub").unwrap_or("") == "sub_lin_1", "with the session as it was")
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_dir(w, root)
+}
+
+test "a username saved as the Monoid account changes is told to nobody and written to no other account; a refused session signs in again" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  // 0: not asked yet; 1: the save is on its way; 2: it may be answered
+  let stage = AtomicInt::new(0)
+  let refuse = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let (method, target, _body) = mock_http_req_target(mock_http_read_full(w, cfd))
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "PATCH" && target == "/api/v1/me" {
+          stage.store(1)
+          let mut k = 0
+          while refuse.load() == 0 && stage.load() == 1 && k < 300 {
+            sleep_ms(w, 10)
+            k = k + 1
+          }
+          if refuse.load() != 0 {
+            mock_http_reply(w, cfd, 401, "{\"code\":\"unauthorized\"}")
+          } else {
+            mock_http_reply(w, cfd, 200, "{\"user_id\":\"u-lin\",\"handle\":\"lin_01\",\"display_name\":\"Lin\"}")
+          }
+        } else if target == "/api/v1/me" && refuse.load() != 0 && stage.load() != 0 {
+          mock_http_reply(w, cfd, 401, "{\"code\":\"unauthorized\"}")
+        } else {
+          // (offline otherwise: the kept account shows)
+          mock_http_reply(w, cfd, 503, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    for case in ["switch", "refused"] {
+      let root = "/tmp/mlk-set-handle-" + case + "-" + clock_now_ms(w).to_string()
+      let dir = sh_account(w, root, url)
+      let host_sub : Mutex[String] = Mutex::new("sub_lin_1")
+      let host = link_ui::LinkPluginHost::{
+        embedded_in_monoid: true,
+        request_monoid_identity_token: fn(_n : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit { done(link_ui::MonoidIdentityTokenResult::SignedOut) },
+        monoid_account_sub: fn() -> String {
+          let mut v = ""
+          host_sub.with_lock(fn(x : String) -> Unit { v = x })
+          v
+        },
+        monoid_account_label: fn() -> String { "Lin" },
+        monoid_user_name: fn() -> String { "Lin" },
+        relay_origin: url,
+        on_request_monoid_login: fn() { () },
+        on_copy_text: fn(_s : String) { () },
+        on_open_url: fn(_u : String) { () },
+        on_exit_plugin: None,
+        back_hook: None,
+        dark_mode: None,
+      }
+      stage.store(0)
+      refuse.store(if case == "refused" { 1 } else { 0 })
+      scope(w, fn(rs : Scope) -> Unit {
+        let (worker, handle) = start_link_plugin_runtime(w, rs, host, root, url, "", default_server_url=url)
+        let _ = worker.send(link_ui::Cmd::SetHandle("lin_01"))
+        let mut k = 0
+        while stage.load() == 0 && k < 300 {
+          sleep_ms(w, 10)
+          k = k + 1
+        }
+        sh_must(stage.load() == 1, case + ": the save is on its way")
+        if case == "switch" {
+          host_sub.update(fn(_old : String) -> String { "sub_maya_2" })
+          handle.notify_host_account_changed("sub_maya_2")
+          stage.store(2)
+          // (this device's file of the account that asked says when the save is over)
+          let mut n = 0
+          while sh_auth(w, dir).get_str("handle").unwrap_or("") == "" && n < 300 {
+            sleep_ms(w, 10)
+            n = n + 1
+          }
+        }
+        let mut switched = false
+        let mut late = ""
+        let mut said = false
+        let mut again = false
+        let mut n = 0
+        while n < (if case == "switch" { 10 } else { 300 }) && !(said && again) {
+          let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+            match ev {
+              link_ui::Ev::AccountSwitched(_) => switched = true
+              link_ui::Ev::HydrateProfile(h, _) => if switched { late = late + "profile " + h }
+              link_ui::Ev::HandleSaveDone(r) => {
+                if switched { late = late + "done" }
+                if sh_is(r, .SignedOut) { said = true }
+              }
+              link_ui::Ev::MonoidIdentityChallenge(_, _, _) => if said { again = true }
+              _ => ()
+            }
+          })
+          sleep_ms(w, 10)
+          n = n + 1
+        }
+        if case == "switch" {
+          sh_must(switched && late == "", "the new account is told nothing of it: " + late)
+          sh_must(sh_auth(w, dir).get_str("handle").unwrap_or("") == "lin_01", "it is kept for the account that asked")
+        } else {
+          sh_must(said && again, "the refusal is said, and it signs in again by itself")
+        }
+        handle.shutdown()
+      })
+      let _ = fs::remove_dir(w, root)
+    }
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+}

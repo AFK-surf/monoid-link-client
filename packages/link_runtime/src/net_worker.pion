@@ -4965,6 +4965,82 @@ fn build_auth_json_obj_native(
   json::Json::obj(fields)
 }
 
+/// Why the service (`st` 0: none reached) did not save a username of the right form.
+fn handle_refusal(st : Int, body : String) -> link_ui::HandleSaveError {
+  if st == 0 {
+    return link_ui::HandleSaveError::Offline
+  }
+  if st == 401 {
+    return link_ui::HandleSaveError::SignedOut
+  }
+  if st == 409 {
+    return link_ui::HandleSaveError::Taken
+  }
+  // (its form was right here, so the service keeps the word for itself)
+  if st == 400 && parse_error_code(body) == "invalid_handle" {
+    return link_ui::HandleSaveError::Reserved
+  }
+  link_ui::HandleSaveError::Unavailable
+}
+
+/// Saves the person's own username at the service, then in this device's `auth.json` of the account that asked, so it is
+/// shown offline too. Neither is another account's: the token is the asking account's, and so is `cfg.home_dir`, whose
+/// file is left alone once it holds another session.
+fn set_handle_native(
+  world : World,
+  cfg : RelayConfig,
+  handle_in : String,
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  let wrong = fn(e : link_ui::HandleSaveError) -> Unit { emit(link_ui::Ev::HandleSaveDone(Err(e))) }
+  match link_ui::check_new_handle(handle_in) {
+    Ok(_) => ()
+    Err(e) => return wrong(e)
+  }
+  if cfg.session_token.length() == 0 {
+    return wrong(link_ui::HandleSaveError::SignedOut)
+  }
+  let spec = match link_ui::cmd_http_spec(link_ui::Cmd::SetHandle(handle_in)) {
+    Some(s) => s
+    None => return wrong(link_ui::HandleSaveError::Format)
+  }
+  let (st, body) = execute_relay_request(world, cfg, spec)
+  if !should_commit_http_status(st) {
+    return wrong(handle_refusal(st, body))
+  }
+  let (handle, display_name) = match json::parse(body) {
+    Ok(j) => (j.get_str("handle").unwrap_or(""), j.get_str("display_name").unwrap_or(""))
+    Err(_) => ("", "")
+  }
+  if handle.length() == 0 {
+    return wrong(link_ui::HandleSaveError::Unavailable)
+  }
+  if cfg.home_dir.length() > 0 {
+    let _ = rmw_json_state_locked_native(world, cfg.home_dir, "auth", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+      match cur {
+        Ok(Some(j)) => {
+          if j.get_str("session_token").unwrap_or("") != cfg.session_token {
+            return Ok(JsonRmwOp::Keep)
+          }
+          Ok(JsonRmwOp::Write(build_auth_json_obj_native(
+            j.get_str("service_id").unwrap_or(""),
+            j.get_str("server").unwrap_or(""),
+            j.get_str("user_id").unwrap_or(""),
+            j.get_str("email").unwrap_or(""),
+            handle,
+            display_name,
+            cfg.session_token,
+            j.get_str("monoid_sub").unwrap_or(""),
+          )))
+        }
+        _ => Ok(JsonRmwOp::Keep)
+      }
+    })
+  }
+  emit(link_ui::Ev::HydrateProfile(handle, display_name))
+  emit(link_ui::Ev::HandleSaveDone(Ok(handle)))
+}
+
 fn restore_or_clear_auth_if_token_matches_native(
   world : World,
   acct_dir : String,
@@ -6830,6 +6906,10 @@ pub fn handle_cmd_native_step_opts(
         world, cfg, if is_email { raw } else { "" }, if is_email { "" } else { link_ui::normalize_handle(raw) }, "", resp_body, emit,
       )
     }
+    link_ui::Cmd::SetHandle(handle_in) => {
+      set_handle_native(world, cfg, handle_in, emit)
+      cfg
+    }
     link_ui::Cmd::LookupHandle(handle_in) => {
       let h = link_ui::normalize_handle(handle_in)
       if h.length() == 0 {
@@ -6847,7 +6927,7 @@ pub fn handle_cmd_native_step_opts(
       if !should_commit_http_status(st) {
         emit(link_ui::Ev::HydrateLookupResult(link_ui::HandleLookupResult::{
           ..link_ui::empty_lookup_result(),
-          error: format_http_error_short(st, resp_body),
+          error: if st == 404 { "没有找到 @" + h } else { format_http_error_short(st, resp_body) },
         }))
         return cfg
       }
