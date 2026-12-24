@@ -1,0 +1,239 @@
+///| Short texts people sign and others read before they know who wrote them: names and the task of a join link.
+///| What may be in one, and how to make any text into one. `vectors/protocol_vectors.json` (`join_text`) has the cases.
+
+///| What the ends of a text and the places between its words are to these rules.
+enum TextPlace {
+  ///| Drawn as something.
+  Seen
+  ///| A space that is allowed: U+0020, and U+3000 of Chinese and Japanese.
+  Space
+  ///| U+FE0F, which asks for the colour form of the character before it.
+  Emoji
+  ///| U+200D, which makes one emoji of the two around it.
+  Joiner
+  ///| Not drawn, or drawn as an empty place that is no allowed space.
+  Refused
+}
+
+///| Whether a character is drawn as an empty place.
+pub fn is_blank_cp(cp : Int) -> Bool {
+  cp == 0x20 || cp == 0xa0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x202f || cp == 0x205f ||
+  cp == 0x2800 || cp == 0x3000
+}
+
+///| Whether a character is not drawn at all: controls, joiners, direction marks, fillers, variation selectors and tags.
+pub fn is_hidden_cp(cp : Int) -> Bool {
+  cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp == 0xad || cp == 0x34f || cp == 0x61c || cp == 0x115f || cp == 0x1160 ||
+  cp == 0x17b4 || cp == 0x17b5 || (cp >= 0x180b && cp <= 0x180f) || (cp >= 0x200b && cp <= 0x200f) ||
+  (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f) || cp == 0x3164 || (cp >= 0xfe00 && cp <= 0xfe0f) ||
+  cp == 0xfeff || cp == 0xffa0 || (cp >= 0xfff0 && cp <= 0xfffb) || (cp >= 0x1bca0 && cp <= 0x1bca3) ||
+  (cp >= 0x1d173 && cp <= 0x1d17a) || (cp >= 0xe0000 && cp <= 0xe0fff)
+}
+
+///| Whether a character ends a line or moves along it: hidden to `is_hidden_cp`, but it stands between two words.
+fn is_break_cp(cp : Int) -> Bool {
+  (cp >= 0x09 && cp <= 0x0d) || cp == 0x85 || cp == 0x2028 || cp == 0x2029
+}
+
+fn text_place(cp : Int) -> TextPlace {
+  if cp == 0x20 || cp == 0x3000 {
+    TextPlace::Space
+  } else if cp == 0xfe0f {
+    TextPlace::Emoji
+  } else if cp == 0x200d {
+    TextPlace::Joiner
+  } else if is_hidden_cp(cp) || is_blank_cp(cp) {
+    TextPlace::Refused
+  } else {
+    TextPlace::Seen
+  }
+}
+
+///| The character at `i` and its length in bytes; `(-1, 1)` where the bytes are not UTF-8 (one cut short, one written
+///| longer than it needs, half of a surrogate pair, one past U+10FFFF).
+fn utf8_at(b : Bytes, i : Int) -> (Int, Int) {
+  let b0 = b[i].to_int()
+  if b0 < 0x80 {
+    return (b0, 1)
+  }
+  let (n, lead, least) = if b0 >= 0xc2 && b0 <= 0xdf {
+    (2, b0 & 0x1f, 0x80)
+  } else if (b0 & 0xf0) == 0xe0 {
+    (3, b0 & 0x0f, 0x800)
+  } else if b0 >= 0xf0 && b0 <= 0xf4 {
+    (4, b0 & 0x07, 0x10000)
+  } else {
+    return (-1, 1)
+  }
+  if i + n > b.length() {
+    return (-1, 1)
+  }
+  let mut cp = lead
+  for k in 1..<n {
+    let c = b[i + k].to_int()
+    if (c & 0xc0) != 0x80 {
+      return (-1, 1)
+    }
+    cp = (cp << 6) | (c & 0x3f)
+  }
+  if cp < least || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) {
+    return (-1, 1)
+  }
+  (cp, n)
+}
+
+fn push_utf8(out : StringBuilder, cp : Int) -> Unit {
+  if cp < 0x80 {
+    out.write_byte(cp.to_byte())
+    return
+  }
+  if cp < 0x800 {
+    out.write_byte((0xc0 | (cp >> 6)).to_byte())
+  } else {
+    if cp < 0x10000 {
+      out.write_byte((0xe0 | (cp >> 12)).to_byte())
+    } else {
+      out.write_byte((0xf0 | (cp >> 18)).to_byte())
+      out.write_byte((0x80 | ((cp >> 12) & 0x3f)).to_byte())
+    }
+    out.write_byte((0x80 | ((cp >> 6) & 0x3f)).to_byte())
+  }
+  out.write_byte((0x80 | (cp & 0x3f)).to_byte())
+}
+
+///| A name or task: 1 to 80 characters, at most 320 bytes, and nothing in it that is not seen.
+///|
+///| - No hidden character, but U+FE0F right after a seen one, and U+200D right between two seen ones (the first may
+///|   have its U+FE0F).
+///| - No empty place but U+0020 and U+3000, and none at either end.
+pub fn validate_join_text(s : String, field : String) -> Result[Unit, CoreError] {
+  let b = s.to_bytes()
+  if b.length() == 0 {
+    return Err(CoreError::InvalidInput(field + " must not be empty"))
+  }
+  if b.length() > join_text_max_bytes {
+    return Err(CoreError::InvalidLength(field + " exceeds 320 bytes"))
+  }
+  let mut count = 0
+  let mut i = 0
+  let mut before = TextPlace::Space
+  // (whether a U+200D may come here)
+  let mut joinable = false
+  while i < b.length() {
+    let (cp, n) = utf8_at(b, i)
+    if cp < 0 {
+      return Err(CoreError::InvalidEncoding(field + " is not UTF-8"))
+    }
+    let here = text_place(cp)
+    match (before, here) {
+      (_, TextPlace::Refused) => return Err(CoreError::InvalidEncoding(field + " has a hidden character or a space that is not allowed"))
+      (TextPlace::Joiner, TextPlace::Seen) => ()
+      (TextPlace::Joiner, _) => return Err(CoreError::InvalidEncoding(field + " has a U+200D that joins nothing"))
+      (_, TextPlace::Joiner) => if !joinable {
+        return Err(CoreError::InvalidEncoding(field + " has a U+200D that joins nothing"))
+      }
+      (TextPlace::Seen, TextPlace::Emoji) => ()
+      (_, TextPlace::Emoji) => return Err(CoreError::InvalidEncoding(field + " has a U+FE0F after nothing"))
+      (_, TextPlace::Space) => if i == 0 {
+        return Err(CoreError::InvalidEncoding(field + " has a space around it"))
+      }
+      _ => ()
+    }
+    joinable = match here {
+      TextPlace::Seen => true
+      TextPlace::Emoji => true
+      _ => false
+    }
+    before = here
+    count = count + 1
+    i = i + n
+  }
+  match before {
+    TextPlace::Joiner => return Err(CoreError::InvalidEncoding(field + " has a U+200D that joins nothing"))
+    TextPlace::Space => return Err(CoreError::InvalidEncoding(field + " has a space around it"))
+    _ => ()
+  }
+  if count > join_text_max_cp {
+    return Err(CoreError::InvalidLength(field + " exceeds 80 characters"))
+  }
+  Ok(())
+}
+
+///| Whether `cp` is drawn onto the character before it: a skin tone, the key cap, an accent.
+fn joins_before(cp : Int) -> Bool {
+  (cp >= 0x1f3fb && cp <= 0x1f3ff) || cp == 0x20e3 || (cp >= 0x0300 && cp <= 0x036f)
+}
+
+fn is_flag_half(cp : Int) -> Bool {
+  cp >= 0x1f1e6 && cp <= 0x1f1ff
+}
+
+///| How many of the first `max` characters of `cps` to keep so that no emoji is cut in two. One that is longer than
+///| that by itself is cut all the same.
+fn whole_emoji_cut(cps : Array[Int], max : Int) -> Int {
+  if cps.length() <= max {
+    return cps.length()
+  }
+  let mut n = max
+  while n > 0 {
+    let mut flags = 0
+    while flags < n && is_flag_half(cps[n - 1 - flags]) {
+      flags = flags + 1
+    }
+    let inside = joins_before(cps[n]) || cps[n] == 0xfe0f || cps[n] == 0x200d || cps[n - 1] == 0x200d ||
+      (is_flag_half(cps[n]) && flags % 2 == 1)
+    if !inside {
+      return n
+    }
+    n = n - 1
+  }
+  if cps[max - 1] == 0x200d { max - 1 } else { max }
+}
+
+///| Any text made into one `validate_join_text` takes, or an empty one when nothing in it can be seen. For what is shown
+///| before signing: hidden characters go, a line break or another empty place becomes a space, and what is too long is cut.
+pub fn clean_join_text(raw : String) -> String {
+  let b = raw.to_bytes()
+  let mut said : Array[Int] = []
+  let mut i = 0
+  while i < b.length() {
+    let (cp, n) = utf8_at(b, i)
+    i = i + n
+    if cp < 0 {
+      continue
+    }
+    if is_break_cp(cp) || (is_blank_cp(cp) && cp != 0x3000) {
+      said.push(0x20)
+    } else if cp == 0xfe0f || cp == 0x200d || !is_hidden_cp(cp) {
+      said.push(cp)
+    }
+  }
+  let mut kept : Array[Int] = []
+  for k in 0..<said.length() {
+    let last = if kept.length() > 0 { text_place(kept[kept.length() - 1]) } else { TextPlace::Space }
+    let keep = match (text_place(said[k]), last) {
+      (TextPlace::Space, _) => kept.length() > 0
+      (TextPlace::Emoji, TextPlace::Seen) => true
+      (TextPlace::Emoji, _) => false
+      (TextPlace::Joiner, TextPlace::Space) => false
+      (TextPlace::Joiner, _) => if k + 1 < said.length() {
+        match text_place(said[k + 1]) { TextPlace::Seen => true; _ => false }
+      } else {
+        false
+      }
+      _ => true
+    }
+    if keep {
+      kept.push(said[k])
+    }
+  }
+  let mut n = whole_emoji_cut(kept, join_text_max_cp)
+  while n > 0 && is_blank_cp(kept[n - 1]) {
+    n = n - 1
+  }
+  let out = StringBuilder::new()
+  for k in 0..<n {
+    push_utf8(out, kept[k])
+  }
+  out.to_string()
+}
