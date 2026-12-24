@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 #include <dpapi.h>
+#include <winerror.h>
 #include <string.h>
 #include "secret_store.h"
 
@@ -32,7 +33,16 @@ int32_t mlk_secret_unwrap(const char *slot, int64_t slot_len, const uint8_t *blo
   DATA_BLOB salt = {(DWORD)slot_len, (BYTE *)slot};
   DATA_BLOB plain = {0, NULL};
   if (!CryptUnprotectData(&in, NULL, &salt, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &plain)) {
-    return GetLastError() == ERROR_INVALID_DATA ? MLK_KS_ERR_AUTH_FAILED : MLK_KS_ERR_UNAVAILABLE;
+    switch (GetLastError()) {
+      case ERROR_INVALID_DATA:
+      case ERROR_INVALID_PARAMETER:
+        return MLK_KS_ERR_AUTH_FAILED;
+      case (DWORD)NTE_BAD_KEY_STATE:
+        // Sealed by another Windows user or on another computer: unlocking this one would not help.
+        return MLK_KS_ERR_NOT_FOUND;
+      default:
+        return MLK_KS_ERR_UNAVAILABLE;
+    }
   }
   int32_t rc = MLK_KS_ERR_AUTH_FAILED;
   if (plain.cbData == MLK_SECRET_KEY_LEN) {
