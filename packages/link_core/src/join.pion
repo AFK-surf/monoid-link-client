@@ -1,0 +1,614 @@
+///| Join links (`https://app.monoid.build/join#<S>`): what is derived from the link's secret `S`, the encrypted card
+///| the person who opens it sees first, and the card key kept for the members' other devices.
+///|
+///| The server stores `SHA256(lookup_key)`, `pk_join` and the sealed card. It never sees `S`, `card_key` or `sign_seed`.
+
+import "crypto"
+import "cbor"
+
+pub let join_link_prefix : String = "https://app.monoid.build/join#"
+pub let tag_join_lookup : String = "monoid.link/join-lookup/v1"
+pub let tag_join_card_key : String = "monoid.link/join-card/v1"
+pub let tag_join_sign : String = "monoid.link/join-sign/v1"
+pub let tag_join_card : String = "monoid.link/join-card/v1\u{0000}"
+pub let tag_join_card_wrap : String = "monoid.link/join-card-key/v1\u{0000}"
+pub let tag_member_join : String = "monoid.link/member-join/v1\u{0000}"
+
+pub let join_card_version : Int64 = 1L
+pub let join_card_kind_chat : String = "chat"
+///| Length of a card before it is sealed: `u16_be(CBOR length) || CBOR || zeros`.
+pub let join_card_padded_len : Int = 2048
+///| `nonce(24) || ciphertext(2048) || tag(16)`.
+pub let join_card_sealed_len : Int = 2088
+///| `nonce(24) || ciphertext(32) || tag(16)`.
+pub let join_card_key_box_len : Int = 72
+pub let join_text_max_cp : Int = 80
+pub let join_text_max_bytes : Int = 320
+pub let join_link_max_ttl_ms : Int64 = 86400000L
+
+///| Everything a holder of the link derives from `S`.
+pub struct JoinLinkKeys {
+  pub lookup_key : Bytes
+  pub mut card_key : Bytes
+  pub mut sign_seed : Bytes
+  pub pk_join : Bytes
+}
+
+///| What the inviter says about the chat, readable only with the link (or, for members, through the card key box).
+pub struct JoinCard {
+  pub join_id : String
+  pub channel_id : String
+  pub inviter_user_id : String
+  pub inviter_root_id : Bytes
+  pub inviter_name : String
+  ///| Empty when the inviter had not chosen an AI yet.
+  pub inviter_agent_name : String
+  ///| What the AIs are asked to do.
+  pub task : String
+  pub keychain_seq : Int64
+  pub keychain_head : Bytes
+  ///| The roster entry just before `join.open`.
+  pub prev_roster_seq : Int64
+  pub prev_roster_head : Bytes
+  pub created_at_ms : Int64
+  pub expires_at_ms : Int64
+}
+
+pub enum JoinCardContent {
+  Chat(JoinCard)
+  ///| Sealed correctly, but of a version or kind this client does not know: ask for an update, and do not use the link.
+  Unsupported(Int64, String)
+}
+
+///| The one `join.open` of a chat, and who used it.
+pub struct RosterJoinLink {
+  pub join_id : String
+  pub pk_join : Bytes
+  pub card_hash : Bytes
+  pub open_key_box : Bytes
+  pub open_epoch : Int64
+  pub opened_at_ms : Int64
+  pub expires_at_ms : Int64
+  pub prev_roster_seq : Int64
+  pub prev_roster_head : Bytes
+  pub joined : Option[RosterJoined]
+}
+
+pub struct RosterJoined {
+  pub user_id : String
+  pub root_id : Bytes
+  pub name : String
+  pub key_box : Bytes
+  pub epoch_id : Int64
+  pub joined_at_ms : Int64
+}
+
+pub fn encode_join_link(secret : Bytes) -> Result[String, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("join secret must be 32 bytes"))
+  }
+  Ok(join_link_prefix + b64url_encode(secret))
+}
+
+///| The secret of a join link. Only the exact address and exactly 43 characters after `#` are accepted.
+pub fn decode_join_link(url : String) -> Result[Bytes, CoreError] {
+  let n = join_link_prefix.length()
+  if url.length() != n + 43 || url.slice(0, n) != join_link_prefix {
+    return Err(CoreError::InvalidEncoding("not a join link"))
+  }
+  let said = url.slice(n, url.length())
+  // (one more spelling of the same bytes is refused)
+  match b64url_decode(said) {
+    Ok(b) => if b.length() == 32 && b64url_encode(b) == said { Ok(b) } else { Err(CoreError::InvalidEncoding("not a join link")) }
+    Err(_) => Err(CoreError::InvalidEncoding("not a join link"))
+  }
+}
+
+fn join_hkdf(ikm : Bytes, info : Bytes) -> Result[Bytes, CoreError] {
+  match crypto::hkdf_sha256(Bytes::new(0), ikm, info, 32) {
+    Ok(k) => Ok(k)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+pub fn derive_join_link_keys(secret : Bytes) -> Result[JoinLinkKeys, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("join secret must be 32 bytes"))
+  }
+  let seed = join_hkdf(secret, tag_join_sign.to_bytes())?
+  let pk = match crypto::ed25519_public_key(seed) {
+    Ok(p) => p
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(JoinLinkKeys::{
+    lookup_key: join_hkdf(secret, tag_join_lookup.to_bytes())?,
+    card_key: join_hkdf(secret, tag_join_card_key.to_bytes())?,
+    sign_seed: seed,
+    pk_join: pk,
+  })
+}
+
+///| What the server stores of `lookup_key`.
+pub fn join_lookup_hash(lookup_key : Bytes) -> Result[Bytes, CoreError] {
+  if lookup_key.length() != 32 {
+    return Err(CoreError::InvalidLength("lookup_key must be 32 bytes"))
+  }
+  Ok(crypto::sha256(lookup_key))
+}
+
+///| A name or task: 1 to 80 code points, at most 320 bytes, no space around it, no line break, no control or
+///| direction-changing character.
+pub fn validate_join_text(s : String, field : String) -> Result[Unit, CoreError] {
+  let b = s.to_bytes()
+  if b.length() == 0 {
+    return Err(CoreError::InvalidInput(field + " must not be empty"))
+  }
+  if b.length() > join_text_max_bytes {
+    return Err(CoreError::InvalidLength(field + " exceeds 320 bytes"))
+  }
+  let (clean, count) = strip_preview_text(s)
+  if clean != s {
+    return Err(CoreError::InvalidEncoding(field + " has a control or direction character, or is not UTF-8"))
+  }
+  if count > join_text_max_cp {
+    return Err(CoreError::InvalidLength(field + " exceeds 80 characters"))
+  }
+  // (U+3000 is the space of Chinese and Japanese)
+  let wide = "\u{3000}"
+  let n = s.length()
+  let wide_around = b.length() >= 3 && (s.slice(0, 3) == wide || s.slice(n - 3, n) == wide)
+  if b[0].to_int() == 0x20 || b[b.length() - 1].to_int() == 0x20 || wide_around {
+    return Err(CoreError::InvalidEncoding(field + " has a space around it"))
+  }
+  // Line and paragraph separators (U+2028, U+2029).
+  for i in 0..<(b.length() - 2) {
+    if b[i].to_int() == 0xE2 && b[i + 1].to_int() == 0x80 && (b[i + 2].to_int() == 0xA8 || b[i + 2].to_int() == 0xA9) {
+      return Err(CoreError::InvalidEncoding(field + " has a line break"))
+    }
+  }
+  Ok(())
+}
+
+///| A link lives for more than nothing and at most 24 hours.
+fn check_join_times(from_ms : Int64, until_ms : Int64) -> Result[Unit, CoreError] {
+  if from_ms <= 0L || until_ms <= from_ms || until_ms - from_ms > join_link_max_ttl_ms {
+    return Err(CoreError::InvalidInput("a join link lasts at most 24 hours"))
+  }
+  Ok(())
+}
+
+fn check_join_card(c : JoinCard) -> Result[Unit, CoreError] {
+  if c.inviter_root_id.length() != 32 || c.keychain_head.length() != 32 || c.prev_roster_head.length() != 32 {
+    return Err(CoreError::InvalidLength("join card hash or root must be 32 bytes"))
+  }
+  if c.keychain_seq < 0L || c.prev_roster_seq < 0L {
+    return Err(CoreError::InvalidInput("join card positions must be >= 0"))
+  }
+  validate_join_text(c.inviter_name, "inviter_name")?
+  if c.inviter_agent_name.length() > 0 {
+    validate_join_text(c.inviter_agent_name, "inviter_agent_name")?
+  }
+  validate_join_text(c.task, "task")?
+  check_join_times(c.created_at_ms, c.expires_at_ms)
+}
+
+///| Deterministic CBOR of a card, without padding.
+pub fn join_card_to_cbor_bytes(c : JoinCard) -> Result[Bytes, CoreError] {
+  check_join_card(c)?
+  encode_cbor_det(cbor::CborValue::Map([
+    kv("v", cbor_i64(join_card_version)),
+    kv("kind", cbor::CborValue::Text(join_card_kind_chat)),
+    kv_uuid("join_id", c.join_id)?,
+    kv_uuid("channel_id", c.channel_id)?,
+    kv_uuid("inviter_user_id", c.inviter_user_id)?,
+    kv("inviter_root_id", cbor::CborValue::Bytes(c.inviter_root_id)),
+    kv("inviter_name", cbor::CborValue::Text(c.inviter_name)),
+    kv("inviter_agent_name", cbor::CborValue::Text(c.inviter_agent_name)),
+    kv("task", cbor::CborValue::Text(c.task)),
+    kv("keychain_seq", cbor_i64(c.keychain_seq)),
+    kv("keychain_head", cbor::CborValue::Bytes(c.keychain_head)),
+    kv("prev_roster_seq", cbor_i64(c.prev_roster_seq)),
+    kv("prev_roster_head", cbor::CborValue::Bytes(c.prev_roster_head)),
+    kv("created_at_ms", cbor_i64(c.created_at_ms)),
+    kv("expires_at_ms", cbor_i64(c.expires_at_ms)),
+  ]))
+}
+
+fn join_seal(key : Bytes, nonce : Bytes, aad : Bytes, pt : Bytes) -> Result[Bytes, CoreError] {
+  if key.length() != 32 || nonce.length() != 24 {
+    return Err(CoreError::InvalidLength("join seal requires a 32-byte key and a 24-byte nonce"))
+  }
+  match crypto::xchacha20_poly1305_seal(key, nonce, aad, pt) {
+    Ok(ct) => Ok(concat2(nonce, ct))
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+fn join_open(key : Bytes, aad : Bytes, sealed : Bytes, len : Int) -> Result[Bytes, CoreError] {
+  if key.length() != 32 || sealed.length() != len {
+    return Err(CoreError::InvalidLength("sealed join data has the wrong length"))
+  }
+  match crypto::xchacha20_poly1305_open(key, sealed.slice(0, 24), aad, sealed.slice(24, len)) {
+    Ok(pt) => Ok(pt)
+    Err(_) => Err(CoreError::DecryptFailed)
+  }
+}
+
+///| Seal the CBOR of a card, padded to one fixed length so that it does not tell how long the texts are.
+fn seal_join_card_cbor(card_key : Bytes, nonce_24b : Bytes, body : Bytes) -> Result[Bytes, CoreError] {
+  if body.length() > join_card_padded_len - 2 {
+    return Err(CoreError::InvalidLength("join card does not fit"))
+  }
+  let mut pt = Bytes::new(join_card_padded_len)
+  pt[0] = (body.length() / 256).to_byte()
+  pt[1] = (body.length() % 256).to_byte()
+  let _ = copy_into(mut pt, 2, body)
+  join_seal(card_key, nonce_24b, tag_join_card.to_bytes(), pt)
+}
+
+pub fn seal_join_card(card_key : Bytes, nonce_24b : Bytes, card : JoinCard) -> Result[Bytes, CoreError] {
+  seal_join_card_cbor(card_key, nonce_24b, join_card_to_cbor_bytes(card)?)
+}
+
+pub fn open_join_card(card_key : Bytes, sealed : Bytes) -> Result[JoinCardContent, CoreError] {
+  let pt = join_open(card_key, tag_join_card.to_bytes(), sealed, join_card_sealed_len)?
+  let n = (pt[0].to_int() & 255) * 256 + (pt[1].to_int() & 255)
+  if n > join_card_padded_len - 2 {
+    return Err(CoreError::InvalidEncoding("join card length"))
+  }
+  if !is_all_zero(pt.slice(2 + n, pt.length())) {
+    return Err(CoreError::InvalidEncoding("join card padding"))
+  }
+  let pairs = decode_cbor_map_det(pt.slice(2, 2 + n))?
+  let v = cbor_req_i64(pairs, "v")?
+  let kind = cbor_req_text(pairs, "kind")?
+  if v != join_card_version || kind != join_card_kind_chat {
+    return Ok(JoinCardContent::Unsupported(v, kind))
+  }
+  cbor_require_exact_keys(pairs, [
+    "v", "kind", "join_id", "channel_id", "inviter_user_id", "inviter_root_id", "inviter_name", "inviter_agent_name",
+    "task", "keychain_seq", "keychain_head", "prev_roster_seq", "prev_roster_head", "created_at_ms", "expires_at_ms",
+  ])?
+  let card = JoinCard::{
+    join_id: cbor_req_uuid(pairs, "join_id")?,
+    channel_id: cbor_req_uuid(pairs, "channel_id")?,
+    inviter_user_id: cbor_req_uuid(pairs, "inviter_user_id")?,
+    inviter_root_id: cbor_req_bytes(pairs, "inviter_root_id")?,
+    inviter_name: cbor_req_text(pairs, "inviter_name")?,
+    inviter_agent_name: cbor_req_text(pairs, "inviter_agent_name")?,
+    task: cbor_req_text(pairs, "task")?,
+    keychain_seq: cbor_req_i64(pairs, "keychain_seq")?,
+    keychain_head: cbor_req_bytes(pairs, "keychain_head")?,
+    prev_roster_seq: cbor_req_i64(pairs, "prev_roster_seq")?,
+    prev_roster_head: cbor_req_bytes(pairs, "prev_roster_head")?,
+    created_at_ms: cbor_req_i64(pairs, "created_at_ms")?,
+    expires_at_ms: cbor_req_i64(pairs, "expires_at_ms")?,
+  }
+  check_join_card(card)?
+  Ok(JoinCardContent::Chat(card))
+}
+
+///| `card_hash` of `join.open`: what the inviter's device signs of the card.
+pub fn join_card_hash(sealed : Bytes) -> Result[Bytes, CoreError] {
+  if sealed.length() != join_card_sealed_len {
+    return Err(CoreError::InvalidLength("sealed join card has the wrong length"))
+  }
+  Ok(crypto::sha256(sealed))
+}
+
+fn join_uuid(id : String) -> Result[Bytes, CoreError] {
+  match uuid_to_bytes(id) {
+    Ok(b) => Ok(b)
+    Err(m) => Err(CoreError::InvalidEncoding(m))
+  }
+}
+
+fn join_card_wrap_key(k_epoch : Bytes, channel_id : String, epoch_id : Int64) -> Result[Bytes, CoreError] {
+  if k_epoch.length() != 32 {
+    return Err(CoreError::InvalidLength("k_epoch must be 32 bytes"))
+  }
+  if epoch_id < 1L {
+    return Err(CoreError::InvalidInput("epoch_id must be >= 1"))
+  }
+  join_hkdf(k_epoch, concat_all([
+    tag_join_card_wrap.to_bytes(),
+    join_uuid(channel_id)?,
+    u64_be_bytes(epoch_id.to_uint64()),
+  ]))
+}
+
+///| `card_key` for whoever has the room's key of `epoch_id`: the members' other devices, which never had the link.
+pub fn seal_join_card_key(
+  k_epoch : Bytes,
+  channel_id : String,
+  epoch_id : Int64,
+  join_id : String,
+  nonce_24b : Bytes,
+  card_key : Bytes,
+) -> Result[Bytes, CoreError] {
+  if card_key.length() != 32 {
+    return Err(CoreError::InvalidLength("card_key must be 32 bytes"))
+  }
+  let mut key = join_card_wrap_key(k_epoch, channel_id, epoch_id)?
+  let out = join_seal(key, nonce_24b, join_uuid(join_id)?, card_key)
+  wipe_bytes(mut key)
+  out
+}
+
+pub fn open_join_card_key(
+  k_epoch : Bytes,
+  channel_id : String,
+  epoch_id : Int64,
+  join_id : String,
+  key_box : Bytes,
+) -> Result[Bytes, CoreError] {
+  let mut key = join_card_wrap_key(k_epoch, channel_id, epoch_id)?
+  let out = join_open(key, join_uuid(join_id)?, key_box, join_card_key_box_len)
+  wipe_bytes(mut key)
+  out
+}
+
+fn member_join_input(channel_id : String, join_id : String, user_id : String, root_id : Bytes) -> Result[Bytes, CoreError] {
+  if root_id.length() != 32 {
+    return Err(CoreError::InvalidLength("member_root_id must be 32 bytes"))
+  }
+  let body = encode_cbor_det(cbor::CborValue::Map([
+    kv_uuid("channel_id", channel_id)?,
+    kv_uuid("join_id", join_id)?,
+    kv_uuid("member_user_id", user_id)?,
+    kv("member_root_id", cbor::CborValue::Bytes(root_id)),
+  ]))?
+  Ok(concat2(tag_member_join.to_bytes(), body))
+}
+
+///| `join_sig` of `member.join`: only a holder of the link can make it, for one person and one chat.
+pub fn sign_member_join(
+  sign_seed : Bytes,
+  channel_id : String,
+  join_id : String,
+  user_id : String,
+  root_id : Bytes,
+) -> Result[Bytes, CoreError] {
+  match crypto::ed25519_sign(sign_seed, member_join_input(channel_id, join_id, user_id, root_id)?) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+pub fn verify_member_join(
+  pk_join : Bytes,
+  channel_id : String,
+  join_id : String,
+  user_id : String,
+  root_id : Bytes,
+  join_sig : Bytes,
+) -> Result[Unit, CoreError] {
+  match crypto::ed25519_verify_strict(pk_join, member_join_input(channel_id, join_id, user_id, root_id)?, join_sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("join_sig was not made with the link"))
+  }
+}
+
+///| Check that the verified roster and the sealed card are of one link: same chat, same `join.open`, same creator, and
+///| the card's place in the roster is the entry just before `join.open`.
+pub fn check_join_card_of_roster(roster : RosterState, sealed : Bytes, card : JoinCard) -> Result[Unit, CoreError] {
+  let link = match roster.join_link {
+    Some(l) => l
+    None => return Err(CoreError::TrustBreak("the chat has no join link"))
+  }
+  if !ct_bytes_eq(join_card_hash(sealed)?, link.card_hash) {
+    return Err(CoreError::TrustBreak("the join card is not the one the inviter signed"))
+  }
+  if card.channel_id != roster.channel_id || card.join_id != link.join_id || card.expires_at_ms != link.expires_at_ms {
+    return Err(CoreError::TrustBreak("the join card is of another link"))
+  }
+  let creator_is_inviter = ct_bytes_eq(card.inviter_root_id, roster.creator_root_id) &&
+    roster.member_history.length() > 0 && roster.member_history[0].user_id == card.inviter_user_id
+  if !creator_is_inviter {
+    return Err(CoreError::TrustBreak("the join card names another inviter than the chat's creator"))
+  }
+  if card.prev_roster_seq != link.prev_roster_seq || !ct_bytes_eq(card.prev_roster_head, link.prev_roster_head) {
+    return Err(CoreError::TrustBreak("the roster is not the one the join card was made for"))
+  }
+  Ok(())
+}
+
+///| For a person who opens the link: the verified roster is the one the card speaks of, the link can still be used, and
+///| `pk_join` is the one of their own link.
+pub fn check_join_offer(roster : RosterState, sealed : Bytes, card : JoinCard, pk_join : Bytes, now_ms : Int64) -> Result[Unit, CoreError] {
+  check_join_card_of_roster(roster, sealed, card)?
+  match roster.join_link {
+    Some(l) => {
+      if !ct_bytes_eq(l.pk_join, pk_join) {
+        return Err(CoreError::TrustBreak("the chat was opened for another link"))
+      }
+      if l.joined is Some(_) {
+        return Err(CoreError::InvalidChainState("the join link was used already"))
+      }
+      if now_ms >= l.expires_at_ms {
+        return Err(CoreError::InvalidChainState("the join link has expired"))
+      }
+      Ok(())
+    }
+    None => Err(CoreError::TrustBreak("the chat has no join link"))
+  }
+}
+
+///| Read the card as a member who has the room's key of `epoch_id` and never needs the link. `epoch_id` is that of
+///| `join.open` (the creator) or of `member.join` (the person who joined).
+pub fn read_join_card_as_member(
+  roster : RosterState,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+  sealed : Bytes,
+) -> Result[JoinCard, CoreError] {
+  let link = match roster.join_link {
+    Some(l) => l
+    None => return Err(CoreError::InvalidInput("the chat has no join link"))
+  }
+  let joined_box = match link.joined {
+    Some(j) => if j.epoch_id == epoch_id { Some(j.key_box) } else { None }
+    None => None
+  }
+  let key_box = match joined_box {
+    Some(b) => b
+    None => if link.open_epoch == epoch_id { link.open_key_box } else { return Err(CoreError::InvalidInput("no card key was sealed for this epoch")) }
+  }
+  if !ct_bytes_eq(join_card_hash(sealed)?, link.card_hash) {
+    return Err(CoreError::TrustBreak("the join card is not the one the inviter signed"))
+  }
+  let mut card_key = open_join_card_key(k_epoch, roster.channel_id, epoch_id, link.join_id, key_box)?
+  let said = open_join_card(card_key, sealed)
+  wipe_bytes(mut card_key)
+  match said? {
+    JoinCardContent::Chat(card) => {
+      check_join_card_of_roster(roster, sealed, card)?
+      Ok(card)
+    }
+    JoinCardContent::Unsupported(_, _) => Err(CoreError::InvalidEncoding("the join card is of a kind this client does not know"))
+  }
+}
+
+fn join_len(b : Option[Bytes], n : Int, field : String) -> Result[Bytes, CoreError] {
+  match b {
+    Some(x) => if x.length() == n { Ok(x) } else { Err(CoreError::InvalidLength(field + " has the wrong length")) }
+    None => Err(CoreError::InvalidInput(field + " is required"))
+  }
+}
+
+///| The fields of `join.open` and `member.join` in those entries only, and no others in them. The decoder says the same
+///| of an entry from the wire.
+fn check_join_fields(entry : RosterEntry) -> Result[Unit, CoreError] {
+  let p = entry.payload
+  match entry.kind {
+    RosterEntryKind::JoinOpen => {
+      if !join_common_only(p) || p.member_user_id is Some(_) || p.member_root_id is Some(_) || p.member_name is Some(_) ||
+        p.join_sig is Some(_) || p.anchor_seq is Some(_) || p.anchor_msg_hash is Some(_) {
+        return Err(CoreError::InvalidInput("join.open has a field that does not belong to it"))
+      }
+    }
+    RosterEntryKind::MemberJoin => {
+      if !join_common_only(p) || p.pk_join is Some(_) || p.card_hash is Some(_) || p.expires_at_ms is Some(_) {
+        return Err(CoreError::InvalidInput("member.join has a field that does not belong to it"))
+      }
+    }
+    _ => {
+      if p.join_id is Some(_) || p.pk_join is Some(_) || p.card_hash is Some(_) || p.card_key_box is Some(_) ||
+        p.join_sig is Some(_) || p.member_name is Some(_) {
+        return Err(CoreError::InvalidInput("a field of a join entry only"))
+      }
+    }
+  }
+  Ok(())
+}
+
+fn join_common_only(p : RosterPayload) -> Bool {
+  p.channel_kind is None && p.binding_id is None && p.pk_app_sign is None && p.pk_app_box is None && p.link_id is None &&
+    p.pk_agent_sign is None && p.pk_agent_box is None && p.inviter_root_id is None
+}
+
+///| The creator is alone in the chat, and nobody else was ever in it.
+fn creator_alone_since_start(state : RosterState) -> Bool {
+  state.members.length() == 1 && ct_bytes_eq(state.members[0].root_id, state.creator_root_id) &&
+    state.member_history.length() == 1 && state.member_history[0].removed_epoch is None
+}
+
+///| `join.open`: the creator, alone since the start, opens the chat's one link. The room's key stays.
+fn apply_join_open(state : RosterState, entry : RosterEntry) -> Result[RosterJoinLink, CoreError] {
+  match (state.channel_kind, entry.actor_kind) {
+    (ChannelKind::Chat, RosterActorKind::Device) => ()
+    _ => return Err(CoreError::UnauthorizedSigner("join.open is for a chat, by a person's device"))
+  }
+  if !ct_bytes_eq(entry.actor_root_id, state.creator_root_id) {
+    return Err(CoreError::UnauthorizedSigner("only the creator can open a join link"))
+  }
+  if state.join_link is Some(_) {
+    return Err(CoreError::InvalidChainState("the chat has a join link already"))
+  }
+  if !creator_alone_since_start(state) {
+    return Err(CoreError::InvalidChainState("a join link is only for a chat nobody else was ever in"))
+  }
+  if entry.epoch_id != state.current_epoch {
+    return Err(CoreError::InvalidChainState("join.open must keep the epoch"))
+  }
+  let until = match entry.payload.expires_at_ms {
+    Some(t) => t
+    None => return Err(CoreError::InvalidInput("join.open requires expires_at_ms"))
+  }
+  check_join_times(entry.created_at_ms, until)?
+  Ok(RosterJoinLink::{
+    join_id: match entry.payload.join_id { Some(id) => id; None => return Err(CoreError::InvalidInput("join.open requires join_id")) },
+    pk_join: join_len(entry.payload.pk_join, 32, "pk_join")?,
+    card_hash: join_len(entry.payload.card_hash, 32, "card_hash")?,
+    open_key_box: join_len(entry.payload.card_key_box, join_card_key_box_len, "card_key_box")?,
+    open_epoch: entry.epoch_id,
+    opened_at_ms: entry.created_at_ms,
+    expires_at_ms: until,
+    prev_roster_seq: state.roster_seq,
+    prev_roster_head: state.head_hash,
+    joined: None,
+  })
+}
+
+///| `member.join`: a person who holds the link lets themselves in, once, with a new room key.
+///| The caller has verified the entry's own signature against `chains`.
+fn apply_member_join(state : RosterState, entry : RosterEntry, chains : Array[VerifiedMemberChain]) -> Result[RosterJoinLink, CoreError] {
+  if entry.actor_kind is RosterActorKind::App {
+    return Err(CoreError::UnauthorizedSigner("member.join is by a person's device"))
+  }
+  let link = match state.join_link {
+    Some(l) => l
+    None => return Err(CoreError::InvalidChainState("the chat has no join link"))
+  }
+  if link.joined is Some(_) {
+    return Err(CoreError::InvalidChainState("the join link was used already"))
+  }
+  if !creator_alone_since_start(state) {
+    return Err(CoreError::InvalidChainState("a join link is only for a chat nobody else was ever in"))
+  }
+  match entry.payload.join_id {
+    Some(id) => if id != link.join_id { return Err(CoreError::InvalidChainState("member.join is for another link")) }
+    None => return Err(CoreError::InvalidInput("member.join requires join_id"))
+  }
+  let root = join_len(entry.payload.member_root_id, 32, "member_root_id")?
+  let uid = match entry.payload.member_user_id {
+    Some(u) => u
+    None => return Err(CoreError::InvalidInput("member.join requires member_user_id"))
+  }
+  if !ct_bytes_eq(entry.actor_root_id, root) || find_chain_by_user_and_root(chains, uid, root) is None {
+    return Err(CoreError::UnauthorizedSigner("a person can only let themselves in"))
+  }
+  if state.has_member_user(uid) || state.has_member_root(root) {
+    return Err(CoreError::InvalidChainState("the creator cannot join their own chat"))
+  }
+  if entry.epoch_id != state.current_epoch + 1L {
+    return Err(CoreError::InvalidChainState("member.join must advance the epoch by one"))
+  }
+  if entry.created_at_ms < link.opened_at_ms || entry.created_at_ms >= link.expires_at_ms {
+    return Err(CoreError::InvalidChainState("member.join is outside the time of the link"))
+  }
+  match entry.payload.anchor_seq {
+    Some(0L) => ()
+    _ => return Err(CoreError::InvalidInput("member.join requires anchor_seq 0"))
+  }
+  if !is_all_zero(join_len(entry.payload.anchor_msg_hash, 32, "anchor_msg_hash")?) {
+    return Err(CoreError::InvalidInput("member.join requires an anchor_msg_hash of zeros"))
+  }
+  let name = match entry.payload.member_name {
+    Some(n) => n
+    None => return Err(CoreError::InvalidInput("member.join requires member_name"))
+  }
+  validate_join_text(name, "member_name")?
+  verify_member_join(link.pk_join, state.channel_id, link.join_id, uid, root, join_len(entry.payload.join_sig, 64, "join_sig")?)?
+  Ok(RosterJoinLink::{
+    ..link,
+    joined: Some(RosterJoined::{
+      user_id: uid,
+      root_id: root,
+      name: name,
+      key_box: join_len(entry.payload.card_key_box, join_card_key_box_len, "card_key_box")?,
+      epoch_id: entry.epoch_id,
+      joined_at_ms: entry.created_at_ms,
+    }),
+  })
+}

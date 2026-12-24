@@ -63,6 +63,8 @@ pub struct RosterState {
   pub agents : Array[RosterAgent]
   pub epoch_commits : Array[(Int64, Bytes)]
   pub member_keychain_seqs : Array[(Bytes, Int64)]
+  ///| The chat's one join link, once `join.open` is on the roster.
+  pub join_link : Option[RosterJoinLink]
 }
 
 ///| Check whether `root_id` was an active member of this channel in `epoch_id`
@@ -460,6 +462,7 @@ pub fn init_roster(
     }
     ChannelKind::Chat => None
   }
+  check_join_fields(entry)?
   let maybe_creator = verify_roster_actor(entry, chains, app_bind, [])?
   let epoch_commits = check_and_record_epoch_commit([], entry.epoch_id, entry.payload.epoch_key_commit)?
   let mut members : Array[RosterMember] = []
@@ -525,6 +528,7 @@ pub fn init_roster(
     agents: [],
     epoch_commits: epoch_commits,
     member_keychain_seqs: kc_seqs,
+    join_link: None,
   })
 }
 
@@ -545,12 +549,14 @@ pub fn apply_roster_entry(
   }
   match entry.actor_kind {
     RosterActorKind::Device => {
-      if !state.has_member_root(entry.actor_root_id) {
+      // (who joins by the link signs their own way in)
+      if !(entry.kind is RosterEntryKind::MemberJoin) && !state.has_member_root(entry.actor_root_id) {
         return Err(CoreError::UnauthorizedSigner("actor is not an active channel member"))
       }
     }
     RosterActorKind::App => ()
   }
+  check_join_fields(entry)?
   let maybe_actor = verify_roster_actor(entry, chains, state.app_binding, state.member_keychain_seqs)?
   let next_kc_seqs = match maybe_actor {
     Some(_) => record_member_kc_seq(state.member_keychain_seqs, entry.actor_root_id, entry.actor_keychain_seq)
@@ -571,10 +577,32 @@ pub fn apply_roster_entry(
   }
   let mut next_commits = check_and_record_epoch_commit(state.epoch_commits, entry.epoch_id, entry.payload.epoch_key_commit)?
   let mut next_epoch = state.current_epoch
+  let mut next_join = state.join_link
 
   match entry.kind {
     RosterEntryKind::ChannelCreate => return Err(CoreError::InvalidChainState("duplicate channel.create"))
+    RosterEntryKind::JoinOpen => next_join = Some(apply_join_open(state, entry)?)
+    RosterEntryKind::MemberJoin => {
+      let link = apply_member_join(state, entry, chains)?
+      match link.joined {
+        Some(j) => {
+          next_members.push(RosterMember::{ user_id: j.user_id, root_id: j.root_id })
+          next_member_history.push(RosterMemberHistory::{
+            user_id: j.user_id,
+            root_id: j.root_id,
+            added_epoch: entry.epoch_id,
+            removed_epoch: None,
+          })
+        }
+        None => ()
+      }
+      next_join = Some(link)
+      next_epoch = entry.epoch_id
+    }
     RosterEntryKind::MemberAdd => {
+      if state.join_link is Some(_) {
+        return Err(CoreError::InvalidChainState("only the join link lets a person into this chat"))
+      }
       let m_root = match entry.payload.member_root_id {
         Some(r) => if r.length() == 32 { r } else { return Err(CoreError::InvalidLength("member_root_id must be 32 bytes")) }
         None => return Err(CoreError::InvalidInput("member.add requires member_root_id"))
@@ -616,6 +644,9 @@ pub fn apply_roster_entry(
       let m_root = match entry.payload.member_root_id {
         Some(r) => r
         None => return Err(CoreError::InvalidInput("member.remove requires member_root_id"))
+      }
+      if state.join_link is Some(_) {
+        check_link_chat_removal(state, entry, m_root)?
       }
       let target_uids : Array[String] = []
       match entry.payload.member_user_id {
@@ -785,7 +816,43 @@ pub fn apply_roster_entry(
     agents: next_agents,
     epoch_commits: next_commits,
     member_keychain_seqs: next_kc_seqs,
+    join_link: next_join,
   })
+}
+
+///| In a chat made by a join link the creator removes others, and everybody else can only leave: whoever took the link
+///| first cannot throw out the person who made it.
+fn check_link_chat_removal(state : RosterState, entry : RosterEntry, target_root : Bytes) -> Result[Unit, CoreError] {
+  if entry.actor_kind is RosterActorKind::App {
+    return Err(CoreError::UnauthorizedSigner("member.remove is by a person's device"))
+  }
+  let by_creator = ct_bytes_eq(entry.actor_root_id, state.creator_root_id)
+  if !by_creator && !ct_bytes_eq(entry.actor_root_id, target_root) {
+    return Err(CoreError::UnauthorizedSigner("only the creator can remove another person"))
+  }
+  // The name of the account must be that of the root, or it would take another person out along with it.
+  let mut found = false
+  for i in 0..<state.members.length() {
+    if ct_bytes_eq(state.members[i].root_id, target_root) {
+      found = match entry.payload.member_user_id {
+        Some(u) => u == state.members[i].user_id
+        None => true
+      }
+    }
+  }
+  if !found {
+    return Err(CoreError::InvalidChainState("member.remove names nobody in the chat"))
+  }
+  Ok(())
+}
+
+///| How a person's time in the chat ended, from the signed entry: `Some(true)` they left, `Some(false)` another member
+///| removed them, `None` for an entry of another kind.
+pub fn roster_entry_is_leave(entry : RosterEntry) -> Option[Bool] {
+  match (entry.kind, entry.payload.member_root_id) {
+    (RosterEntryKind::MemberRemove, Some(r)) => Some(ct_bytes_eq(r, entry.actor_root_id))
+    _ => None
+  }
 }
 
 ///| Compare two UTF-8 strings lexicographically by raw bytes (deterministic ordering).
