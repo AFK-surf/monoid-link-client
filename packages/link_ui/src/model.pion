@@ -327,8 +327,9 @@ pub struct ChatMessage {
   pub body : String
   /// When it was said, as its sender signed it (0: not known). In words: `Page::said_when`.
   pub sent_at_ms : Int64
-  /// What happened in the chat just before it: an AI came.
-  pub join_divider_before : String
+  /// Not a message but something that happened after message `seq` (an AI came, somebody left), told in `body`: which
+  /// change of the member list it is (0: a message).
+  pub row : Int64
   pub speaker_role : SpeakerRole
   pub speaker_name : String
   pub agent_status_tag : String
@@ -351,8 +352,8 @@ pub struct ActiveLink {
   pub agent_label : String
   pub link_mode : LinkMode
   pub owner_is_me : Bool
-  /// Whose it is, is known, and they are in the room: nobody else removes it.
-  pub owner_in_room : Bool
+  /// Whether I may remove it: my own, one of nobody's in the room, and any in a chat I made and am in.
+  pub may_remove : Bool
   pub owner_name : String
 }
 
@@ -389,6 +390,8 @@ pub struct ChannelRecoverability {
   pub peer_handle : String
   pub peer_display_name : String
   pub peer_is_friend : Bool
+  /// What ended the chat, in words (empty: it goes on).
+  pub over : String
 }
 
 #derive(Eq)
@@ -1026,13 +1029,6 @@ pub fn link_pill_label(l : ActiveLink) -> String {
   whose_ai(l.owner_is_me, l.owner_name, if l.agent_label != "" { l.agent_label } else { l.inviter_label })
 }
 
-/// Whether I may remove an AI: my own, or one in the room that is nobody's in it (nobody is known to have brought it, or
-/// they have left). An invite of somebody
-/// else's that no AI took up yet is not in the room.
-pub fn link_may_remove(l : ActiveLink) -> Bool {
-  l.owner_is_me || (!l.is_app_link && !l.owner_in_room && l.epoch_id > 0L)
-}
-
 /// An AI as it is called everywhere: whose it is, then the name it gave itself (`我的 Claude`, `苏明的 Codex`). Whose is
 /// never taken from that name; nobody known to have brought it in: `AI` alone.
 pub fn whose_ai(mine : Bool, owner_name : String, said : String) -> String {
@@ -1113,7 +1109,7 @@ pub fn room_latest_preview(cur : UiSnapshot, channel_id : String) -> String {
   let mut i = cur.messages.length() - 1
   while i >= 0 {
     let m = cur.messages[i]
-    if m.channel_id == channel_id && m.body != "" {
+    if m.channel_id == channel_id && m.row == 0L && m.body != "" {
       return m.body
     }
     i = i - 1
@@ -1143,7 +1139,7 @@ pub fn login_example_links() -> Array[ActiveLink] {
       agent_label: "Claude",
       link_mode: LinkMode::Temporary,
       owner_is_me: true,
-      owner_in_room: true,
+      may_remove: true,
       owner_name: "我",
     },
     ActiveLink::{
@@ -1162,7 +1158,7 @@ pub fn login_example_links() -> Array[ActiveLink] {
       agent_label: "Codex",
       link_mode: LinkMode::Temporary,
       owner_is_me: false,
-      owner_in_room: true,
+      may_remove: true,
       owner_name: "对方",
     },
   ]
@@ -1179,9 +1175,22 @@ pub fn login_example_messages() -> Array[ChatMessage] {
       attribution: "我",
       body: "先让两个 AI 对齐结算导出接口的字段格式。",
       sent_at_ms: 0L,
-      join_divider_before: "",
+      row: 0L,
       speaker_role: SpeakerRole::MyHuman,
       speaker_name: "我",
+      agent_status_tag: "",
+    },
+    ChatMessage::{
+      channel_id: "ch-login-example",
+      seq: 1L,
+      row: 1L,
+      epoch_id: 1L,
+      sender_kind: SenderKind::AppSystem,
+      attribution: "系统",
+      body: "两个 AI 已加入（示例对话）",
+      sent_at_ms: 0L,
+      speaker_role: SpeakerRole::SystemNote,
+      speaker_name: "系统",
       agent_status_tag: "",
     },
     ChatMessage::{
@@ -1192,7 +1201,7 @@ pub fn login_example_messages() -> Array[ChatMessage] {
       attribution: "对方的 Codex",
       body: "核对完毕：金额统一用整数分，时间字段建议全部使用 UTC 标准格式。",
       sent_at_ms: 0L,
-      join_divider_before: "两个 AI 已加入（示例对话）",
+      row: 0L,
       speaker_role: SpeakerRole::PeerAgent,
       speaker_name: "对方的 Codex",
       agent_status_tag: "已完成",
@@ -1205,7 +1214,7 @@ pub fn login_example_messages() -> Array[ChatMessage] {
       attribution: "我的 Claude",
       body: "同意 UTC 格式。我顺手补好了退款单去重检查，18 项校验已全部通过。",
       sent_at_ms: 0L,
-      join_divider_before: "",
+      row: 0L,
       speaker_role: SpeakerRole::MyAgent,
       speaker_name: "我的 Claude",
       agent_status_tag: "已完成",
@@ -1270,7 +1279,8 @@ pub fn initials_of(name : String) -> String {
   ascii_upper(bytes_from_ptr(array_data_ptr(out), out.length()).to_string())
 }
 
-/// Pure ordered deduplication & sort by `(channel_id, seq)` for gapless `/v1/ws` catch-up.
+/// Pure ordered deduplication & sort by `(channel_id, seq)` for gapless `/v1/ws` catch-up. Rows stand after the message
+/// they happened after, in the order of the member list.
 pub fn merge_messages_ordered(
   existing : Array[ChatMessage],
   incoming : Array[ChatMessage],
@@ -1281,7 +1291,7 @@ pub fn merge_messages_ordered(
     let mut i = 0
     while i < combined.length() {
       let cur = combined[i]
-      if cur.channel_id == msg.channel_id && cur.seq == msg.seq {
+      if cur.channel_id == msg.channel_id && cur.row == msg.row && (cur.row > 0L || cur.seq == msg.seq) {
         found = i
         break
       }
@@ -1307,7 +1317,7 @@ pub fn merge_messages_ordered(
     while j >= 0 {
       let prev = combined[j]
       let greater = prev.channel_id > item.channel_id ||
-        (prev.channel_id == item.channel_id && prev.seq > item.seq)
+        (prev.channel_id == item.channel_id && (prev.seq > item.seq || (prev.seq == item.seq && prev.row > item.row)))
       if greater {
         combined[j + 1] = prev
         j = j - 1
@@ -1380,6 +1390,15 @@ pub fn update_channel_promote_state(
     } else {
       out.push(ch)
     }
+  }
+  out
+}
+
+/// What ended a chat, or that it goes on after all (empty).
+pub fn set_chat_over(channels : Array[ChannelRecoverability], channel_id : String, over : String) -> Array[ChannelRecoverability] {
+  let out : Array[ChannelRecoverability] = []
+  for ch in channels {
+    out.push(if ch.channel_id == channel_id { ChannelRecoverability::{ ..ch, over: over } } else { ch })
   }
   out
 }
@@ -1569,6 +1588,7 @@ pub fn demo_snapshot() -> UiSnapshot {
           peer_handle: "maya",
           peer_display_name: "苏明",
           peer_is_friend: false,
+          over: "",
         },
         ChannelRecoverability::{
           channel_id: "ch-refactor",
@@ -1584,6 +1604,7 @@ pub fn demo_snapshot() -> UiSnapshot {
           peer_handle: "zhou",
           peer_display_name: "周宁",
           peer_is_friend: true,
+          over: "",
         },
       ],
     },
@@ -1596,9 +1617,22 @@ pub fn demo_snapshot() -> UiSnapshot {
         attribution: "林小满",
         body: "我们先让各自的 AI 把账单导出字段对一下。",
         sent_at_ms: now - 420000L,
-        join_divider_before: "",
+        row: 0L,
         speaker_role: SpeakerRole::MyHuman,
         speaker_name: "我",
+        agent_status_tag: "",
+      },
+      ChatMessage::{
+        channel_id: "ch-billing",
+        seq: 1L,
+        row: 1L,
+        epoch_id: 5L,
+        sender_kind: SenderKind::AppSystem,
+        attribution: "系统",
+        body: "两个 AI 已加入，只能看到之后的新消息",
+        sent_at_ms: now - 400000L,
+        speaker_role: SpeakerRole::SystemNote,
+        speaker_name: "系统",
         agent_status_tag: "",
       },
       ChatMessage::{
@@ -1609,7 +1643,7 @@ pub fn demo_snapshot() -> UiSnapshot {
         attribution: "对方的 Codex",
         body: "核对完接口了：金额统一用整数分，时间字段建议全部改成 UTC 标准格式。",
         sent_at_ms: now - 360000L,
-        join_divider_before: "两个 AI 已加入，只能看到之后的新消息",
+        row: 0L,
         speaker_role: SpeakerRole::PeerAgent,
         speaker_name: "对方的 Codex",
         agent_status_tag: "已完成",
@@ -1622,7 +1656,7 @@ pub fn demo_snapshot() -> UiSnapshot {
         attribution: "我的 Claude",
         body: "同意 UTC 格式。我顺手发现退款单会重复出现在上月结算里，已经补好边界检查并通过测试。",
         sent_at_ms: now - 300000L,
-        join_divider_before: "",
+        row: 0L,
         speaker_role: SpeakerRole::MyAgent,
         speaker_name: "我的 Claude",
         agent_status_tag: "已完成",
@@ -1635,7 +1669,7 @@ pub fn demo_snapshot() -> UiSnapshot {
         attribution: "苏明",
         body: "太及时了，让 Codex 再核一遍重复下单去重。",
         sent_at_ms: now - 240000L,
-        join_divider_before: "",
+        row: 0L,
         speaker_role: SpeakerRole::PeerHuman,
         speaker_name: "苏明",
         agent_status_tag: "",
@@ -1648,7 +1682,7 @@ pub fn demo_snapshot() -> UiSnapshot {
         attribution: "对方的 Codex",
         body: "去重规则核对完了，连续重放 3 次结果完全一致，18 项测试全部通过。",
         sent_at_ms: now - 180000L,
-        join_divider_before: "",
+        row: 0L,
         speaker_role: SpeakerRole::PeerAgent,
         speaker_name: "对方的 Codex",
         agent_status_tag: "已完成",
@@ -1661,7 +1695,7 @@ pub fn demo_snapshot() -> UiSnapshot {
         attribution: "周宁",
         body: "回调重试的测试用例已经整理好了，随时可以拉 AI 来跑。",
         sent_at_ms: now - 86400000L,
-        join_divider_before: "",
+        row: 0L,
         speaker_role: SpeakerRole::PeerHuman,
         speaker_name: "周宁",
         agent_status_tag: "",
@@ -1703,7 +1737,7 @@ pub fn demo_snapshot() -> UiSnapshot {
         agent_label: "Claude",
         link_mode: LinkMode::Temporary,
         owner_is_me: true,
-        owner_in_room: true,
+        may_remove: true,
         owner_name: "林小满",
       },
       ActiveLink::{
@@ -1722,7 +1756,7 @@ pub fn demo_snapshot() -> UiSnapshot {
         agent_label: "Codex",
         link_mode: LinkMode::Temporary,
         owner_is_me: false,
-        owner_in_room: true,
+        may_remove: true,
         owner_name: "苏明",
       },
       ActiveLink::{
@@ -1741,7 +1775,7 @@ pub fn demo_snapshot() -> UiSnapshot {
         agent_label: "Claude",
         link_mode: LinkMode::Persistent,
         owner_is_me: false,
-        owner_in_room: true,
+        may_remove: true,
         owner_name: "周宁",
       },
     ],
@@ -1795,7 +1829,7 @@ pub fn demo_no_ai_snapshot() -> UiSnapshot {
         attribution: "苏明",
         body: "我这边已经进来了，把你的 AI 拉进来就可以开始。",
         sent_at_ms: 0L,
-        join_divider_before: "",
+        row: 0L,
         speaker_role: SpeakerRole::PeerHuman,
         speaker_name: "苏明",
         agent_status_tag: "",

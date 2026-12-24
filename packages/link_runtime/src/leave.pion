@@ -1,0 +1,455 @@
+// Changing who is in a chat: removing an AI, removing a person, leaving. Each is one entry of the signed list with a new
+// key for those who stay.
+//
+// - The relay takes one entry a request, so removing a person is several: their AIs one by one, then them, then the AIs
+//   left in a chat that is over. What is under way is kept on this device until it is done, and gone on with at every
+//   sync: a chat never stays with somebody's AI removed and the person still there without a word.
+// - Whoever made a chat removes people and any AI for as long as they are in it. Everybody else removes their own AI, and
+//   leaves.
+// - A last message nobody can read, or a key kept from me, stops none of these: `past_bad_box`.
+
+import "json"
+import "link_core"
+import "link_ui"
+
+/// The local file of what is under way, by chat.
+let GOING : String = "going"
+
+/// How often another device's change may come first before this gives up until the next sync.
+let MAX_BEATEN : Int = 5
+
+enum ListChange {
+  RemoveAi(String)
+  /// An invite no AI took up: the list has nobody to remove, so only the key changes, and the relay withdraws it.
+  WithdrawInvite(String)
+  RemovePerson(String, Bytes)
+}
+
+struct ListChanged {
+  epoch : Int64
+  key : Bytes
+  roster_seq : Int64
+  head : Bytes
+  anchor_seq : Int64
+  anchor_hash : Bytes
+}
+
+/// A signed entry ready to be sent.
+struct ListEntry {
+  entry : json::Json
+  boxes : Array[json::Json]
+  sender_seq : Int64
+  after : ListChanged
+}
+
+/// Whether I made the chat and am still in it.
+fn made_and_here_native(roster : VerifiedRoster, my_root : Bytes) -> Bool {
+  my_root.length() == 32 && bytes_eq(roster.creator_root_id, my_root) && is_here_native(roster, my_root)
+}
+
+fn is_here_native(roster : VerifiedRoster, root : Bytes) -> Bool {
+  for m in roster.core_roster.members {
+    if bytes_eq(m.root_id, root) {
+      return true
+    }
+  }
+  false
+}
+
+fn sign_change_native(world : World, cfg : RelayConfig, channel_id : String, change : ListChange, info_j : json::Json, roster : VerifiedRoster) -> Result[ListEntry, String] {
+  let id = match load_json_state_checked(world, cfg.home_dir, "identity")? {
+    Some(j) => j
+    None => return Err("缺少本地身份")
+  }
+  let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+  let sk_sign = b64url_decode(id.get_str("sk_device_sign").unwrap_or(""))?
+  let root_id = b64url_decode(id.get_str("root_id").unwrap_or(""))?
+  let here = collect_channel_member_keychains_native(roster)?
+  let my_seq = find_keychain_head_seq_native(here, load_auth_user_id_native(world, cfg.home_dir))?
+  let (anchor_seq, anchor_hash, sender_seq) = resolve_channel_tail_anchor_native(world, cfg, channel_id, info_j, past_bad_box=true)?
+  let stay : Array[(String, VerifiedKeychain)] = []
+  for p in here {
+    match change {
+      ListChange::RemovePerson(_, root) if bytes_eq(p.1.root_id, root) => ()
+      _ => stay.push(p)
+    }
+  }
+  let ais : Array[(String, Bytes)] = []
+  if roster.channel_kind != "app_audit" {
+    for a in roster.active_agents {
+      match change {
+        ListChange::RemoveAi(lid) if lid == a.link_id => ()
+        _ => ais.push((a.link_id, a.pk_agent_box))
+      }
+    }
+  }
+  let epoch = roster.current_epoch + 1L
+  let key = random_bytes_or_err(world, 32)?
+  let made = fn() -> Result[ListEntry, String] {
+    let base = RosterPayload::{
+      ..roster_payload_empty(),
+      anchor_seq: Some(anchor_seq), anchor_msg_hash: Some(anchor_hash),
+      epoch_key_commit: Some(compute_epoch_key_commit_str(channel_id, epoch, key)?),
+    }
+    let (kind, payload) = match change {
+      ListChange::RemoveAi(lid) => ("agent.kick", RosterPayload::{ ..base, link_id: lid })
+      ListChange::WithdrawInvite(_) => ("epoch.rotate", base)
+      ListChange::RemovePerson(uid, root) => ("member.remove", RosterPayload::{ ..base, member_user_id: uid, member_root_id: Some(root) })
+    }
+    let (entry, head) = build_signed_roster_entry_native(
+      dev_id, "device", root_id, my_seq, sk_sign, channel_id, clock_now_ms(world), epoch, kind, payload, roster.head_hash, roster.roster_seq + 1L,
+    )?
+    let _ = dry_run_apply_roster_entry(roster, entry, [])?
+    let boxes = seal_epoch_boxes_for_users_native(world, channel_id, epoch, key, stay, "", ais, roster_include_apps_native(roster))?
+    Ok(ListEntry::{
+      entry: entry, boxes: boxes, sender_seq: sender_seq,
+      after: ListChanged::{ epoch: epoch, key: key, roster_seq: roster.roster_seq + 1L, head: head, anchor_seq: anchor_seq, anchor_hash: anchor_hash },
+    })
+  }
+  let out = made()
+  wipe_bytes(sk_sign)
+  if out is Err(_) {
+    wipe_bytes(key)
+  }
+  out
+}
+
+/// Makes one change of the list as `roster` has it. An error comes with the relay's answer (0: it was not asked, or gave
+/// none; 409: the list changed meanwhile).
+fn change_list_native(world : World, cfg : RelayConfig, channel_id : String, change : ListChange, info_j : json::Json, roster : VerifiedRoster) -> Result[ListChanged, (Int, String)] {
+  let made = match sign_change_native(world, cfg, channel_id, change, info_j, roster) {
+    Ok(m) => m
+    Err(e) => return Err((0, e))
+  }
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let post = fn(path : String, body_j : json::Json) -> (Int, String) {
+    let body = json_stringify_or_empty(body_j)
+    let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "POST", path, body)
+    execute_relay_request_pop(world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path: path, body_json: body }, pop)
+  }
+  let room = "/api/v1/channels/" + channel_id
+  let append = fn() -> (Int, String) {
+    post(room + "/roster", json::Json::obj([
+      ("expected_roster_seq", json::Json::int(roster.roster_seq)),
+      ("expected_epoch_id", json::Json::int(roster.current_epoch)),
+      ("entry", made.entry),
+      ("epoch_boxes", json::Json::arr(made.boxes)),
+    ]))
+  }
+  let disconnect = fn(lid : String) -> (Int, String) {
+    post(room + "/links/" + lid + "/disconnect", json::Json::obj([
+      ("expected_epoch_id", json::Json::int(roster.current_epoch)),
+      ("roster_entries", json::Json::arr([made.entry])),
+      ("epoch_boxes", json::Json::arr(made.boxes)),
+    ]))
+  }
+  let (st, answer) = match change {
+    ListChange::RemoveAi(lid) => {
+      let (st, answer) = disconnect(lid)
+      // An AI of the list whose link the relay has already withdrawn, or never had: the list alone is changed.
+      if st == 404 || st == 410 { append() } else { (st, answer) }
+    }
+    ListChange::WithdrawInvite(lid) => disconnect(lid)
+    ListChange::RemovePerson(_, _) => append()
+  }
+  if !should_commit_http_status(st) {
+    wipe_bytes(made.after.key)
+    return Err((st, format_http_error_short(st, answer)))
+  }
+  let _ = advance_channel_chain_tail_native(
+    world, cfg.home_dir, channel_id, made.after.epoch, made.after.key, made.after.roster_seq, made.after.head,
+    made.after.anchor_seq, made.after.anchor_hash, made.sender_seq,
+  )
+  let _ = save_channel_creator_root_native(world, cfg.home_dir, channel_id, roster.creator_root_id)
+  Ok(made.after)
+}
+
+/// Removes AIs one by one, the list read again between them; one not in the list is an invite nobody took up yet, which is
+/// withdrawn. One that fails does not keep the others in: all of them are tried, and then the failure is told. Gives the
+/// chat as the last change left it, or nothing where another device did the last of it.
+fn kick_agents_native(
+  world : World,
+  cfg : RelayConfig,
+  channel_id : String,
+  link_ids : Array[String],
+  info_j : json::Json,
+  roster : VerifiedRoster,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Option[ListChanged], String] {
+  let mut now = Some((info_j, roster))
+  let mut last : Option[ListChanged] = None
+  let mut failed = ""
+  for lid in link_ids {
+    let mut beaten = 0
+    while true {
+      let (info, list) = match now {
+        Some(p) => p
+        None => match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
+          Ok(p) => p
+          Err(e) => {
+            failed = e
+            break
+          }
+        }
+      }
+      now = None
+      if is_out_of_list_native(list, lid) {
+        wipe_change_native(last)
+        last = None
+        emit(link_ui::Ev::LinkDisconnected(lid))
+        break
+      }
+      let change = if is_in_list_native(list, lid) { ListChange::RemoveAi(lid) } else { ListChange::WithdrawInvite(lid) }
+      match change_list_native(world, cfg, channel_id, change, info, list) {
+        Ok(done) => {
+          wipe_change_native(last)
+          last = Some(done)
+          emit(link_ui::Ev::LinkDisconnected(lid))
+          break
+        }
+        // (an invite withdrawn already)
+        Err((410, _)) if change is ListChange::WithdrawInvite(_) => {
+          emit(link_ui::Ev::LinkDisconnected(lid))
+          break
+        }
+        Err((st, e)) => {
+          beaten = beaten + 1
+          if st != 409 || beaten > MAX_BEATEN {
+            failed = e
+            break
+          }
+        }
+      }
+    }
+  }
+  if failed.length() > 0 {
+    wipe_change_native(last)
+    return Err("断开链接失败：" + failed)
+  }
+  Ok(last)
+}
+
+fn wipe_change_native(c : Option[ListChanged]) -> Unit {
+  match c { Some(d) => wipe_bytes(d.key); None => () }
+}
+
+fn is_in_list_native(roster : VerifiedRoster, link_id : String) -> Bool {
+  for a in roster.active_agents { if a.link_id == link_id { return true } }
+  false
+}
+
+fn is_out_of_list_native(roster : VerifiedRoster, link_id : String) -> Bool {
+  if is_in_list_native(roster, link_id) {
+    return false
+  }
+  for a in roster.known_agents { if a.link_id == link_id { return true } }
+  false
+}
+
+/// `kick_agents_native` before a message is sent with the key of the last change:
+/// `(new_epoch, new_k_epoch, new_roster_seq, rot_hash, anchor_seq, anchor_hash)`.
+fn kick_and_rotate_agents_native(
+  world : World,
+  cfg : RelayConfig,
+  channel_id : String,
+  kick_link_ids : Array[String],
+  info_j : json::Json,
+  roster : VerifiedRoster,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[(Int64, Bytes, Int64, Bytes, Int64, Bytes), String] {
+  match kick_agents_native(world, cfg, channel_id, kick_link_ids, info_j, roster, emit)? {
+    Some(d) => Ok((d.epoch, d.key, d.roster_seq, d.head, d.anchor_seq, d.anchor_hash))
+    None => Err("聊天刚刚有变化，请再试一次")
+  }
+}
+
+/// What is under way in a chat: its maker removes a person, or I leave.
+enum Going {
+  Remove(Bytes)
+  Leave
+}
+
+enum GoneOn {
+  Done
+  /// I am not in the chat any more: there is nothing left to do.
+  Out
+  /// Only the one who made a chat removes others.
+  NotMine
+}
+
+/// The next thing to do for `going`, by the list as it is now.
+enum NextStep {
+  Do(ListChange)
+  Stop(GoneOn)
+}
+
+fn next_step_native(roster : VerifiedRoster, going : Going, my_root : Bytes) -> NextStep {
+  let of = fn(root : Bytes) -> Option[ListChange] {
+    for a in roster.core_roster.agents {
+      if !a.kicked && (bytes_eq(a.admitted_by_root_id, root) || bytes_eq(a.inviter_root_id, root)) {
+        return Some(ListChange::RemoveAi(a.link_id))
+      }
+    }
+    for m in roster.core_roster.members {
+      if bytes_eq(m.root_id, root) {
+        return Some(ListChange::RemovePerson(m.user_id, m.root_id))
+      }
+    }
+    None
+  }
+  match going {
+    Going::Leave => match of(my_root) {
+      Some(c) if is_here_native(roster, my_root) => NextStep::Do(c)
+      _ => NextStep::Stop(GoneOn::Out)
+    }
+    Going::Remove(root) => {
+      if !made_and_here_native(roster, my_root) || bytes_eq(root, my_root) {
+        return NextStep::Stop(GoneOn::NotMine)
+      }
+      match of(root) {
+        Some(c) => NextStep::Do(c)
+        // Nobody is left to talk to: the AIs stop as well.
+        None => if over_move_native(roster) is Some(_) && roster.active_agents.length() > 0 {
+          NextStep::Do(ListChange::RemoveAi(roster.active_agents[0].link_id))
+        } else {
+          NextStep::Stop(GoneOn::Done)
+        }
+      }
+    }
+  }
+}
+
+/// Goes on with it from wherever the signed list says it is, to the end or to the first thing that fails.
+fn go_on_native(world : World, cfg : RelayConfig, channel_id : String, going : Going, emit : (link_ui::Ev) -> Unit) -> Result[GoneOn, String] {
+  let my_root = my_root_native(world, cfg.home_dir)
+  let mut beaten = 0
+  while true {
+    let (info, roster) = match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
+      Ok(p) => p
+      Err(e) => {
+        if e is FetchOpError::NotFound(_) && out_of_native(world, cfg, channel_id) is Some(_) {
+          return Ok(GoneOn::Out)
+        }
+        return Err(fetch_op_error_msg(e))
+      }
+    }
+    match next_step_native(roster, going, my_root) {
+      NextStep::Stop(how) => return Ok(how)
+      NextStep::Do(change) => match change_list_native(world, cfg, channel_id, change, info, roster) {
+        Ok(done) => {
+          wipe_bytes(done.key)
+          match change {
+            ListChange::RemoveAi(lid) => emit(link_ui::Ev::LinkDisconnected(lid))
+            ListChange::RemovePerson(_, root) if bytes_eq(root, my_root) => return Ok(GoneOn::Out)
+            _ => ()
+          }
+        }
+        Err((st, e)) => {
+          beaten = beaten + 1
+          if st != 409 || beaten > MAX_BEATEN {
+            return Err(e)
+          }
+        }
+      }
+    }
+  }
+  Ok(GoneOn::Done)
+}
+
+fn my_root_native(world : World, home_dir : String) -> Bytes {
+  match load_json_state_checked(world, home_dir, "identity") {
+    Ok(Some(id)) => b64_decode_or_empty(id.get_str("root_id").unwrap_or(""))
+    _ => Bytes::new(0)
+  }
+}
+
+/// Keeps what is under way in a chat, or that nothing is.
+fn keep_going_native(world : World, home_dir : String, channel_id : String, going : Option[Going]) -> Result[Unit, String] {
+  rmw_json_state_locked_native(world, home_dir, GOING, fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let left : Array[(String, json::Json)] = []
+    match cur? {
+      Some(j) => match j.as_obj() {
+        Some(obj) => { for f in obj.entries() { if f.0 != channel_id { left.push(f) } } }
+        None => ()
+      }
+      None => ()
+    }
+    match going {
+      Some(Going::Remove(root)) => left.push((channel_id, json::Json::obj([("remove_root_id", json::Json::str(b64url_encode(root)))])))
+      Some(Going::Leave) => left.push((channel_id, json::Json::obj([("leave", json::Json::bool(true))])))
+      None => ()
+    }
+    Ok(if left.length() == 0 { JsonRmwOp::Delete } else { JsonRmwOp::Write(json::Json::obj(left)) })
+  })
+}
+
+/// Goes on, says what came of it, and forgets it once there is nothing left to do.
+fn go_on_and_say_native(world : World, cfg : RelayConfig, channel_id : String, going : Going, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let whom = match going {
+    Going::Remove(root) => name_kept_native(load_room_names_native(world, cfg.home_dir, channel_id), root)
+    Going::Leave => ""
+  }
+  match go_on_native(world, cfg, channel_id, going, emit) {
+    Ok(how) => {
+      match (going, how) {
+        (Going::Leave, _) => keep_over_native(world, cfg.home_dir, channel_id, "你离开了这个聊天")
+        (_, GoneOn::NotMine) => emit(link_ui::Ev::StatusNotice(ONLY_ITS_MAKER))
+        _ => ()
+      }
+      let _ = keep_going_native(world, cfg.home_dir, channel_id, None)
+    }
+    Err(e) => emit(link_ui::Ev::StatusNotice(match going {
+      Going::Remove(_) => "还没移出" + whom + "，联网后会接着移出。" + e
+      Going::Leave => "还没离开，联网后会接着离开。" + e
+    }))
+  }
+  let _ = catch_up_channel_from_last_seq_native(world, cfg, channel_id, emit)
+}
+
+let ONLY_ITS_MAKER : String = "只有发起聊天的人能移出别人"
+
+fn remove_person_native(world : World, cfg : RelayConfig, channel_id : String, user_id : String, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let roster = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
+    Ok((_, r)) => r
+    Err(e) => return emit(link_ui::Ev::StatusNotice("没能移出，请再试一次。" + e))
+  }
+  let my_root = my_root_native(world, cfg.home_dir)
+  if !made_and_here_native(roster, my_root) {
+    return emit(link_ui::Ev::StatusNotice(ONLY_ITS_MAKER))
+  }
+  for m in roster.core_roster.members {
+    if m.user_id == user_id && !bytes_eq(m.root_id, my_root) {
+      let going = Going::Remove(m.root_id)
+      match keep_going_native(world, cfg.home_dir, channel_id, Some(going)) {
+        Ok(_) => go_on_and_say_native(world, cfg, channel_id, going, emit)
+        Err(e) => emit(link_ui::Ev::StatusNotice("没能移出，请再试一次。" + e))
+      }
+      return ()
+    }
+  }
+  // (gone already, by their own or another device)
+  let _ = catch_up_channel_from_last_seq_native(world, cfg, channel_id, emit)
+}
+
+fn leave_chat_native(world : World, cfg : RelayConfig, channel_id : String, emit : (link_ui::Ev) -> Unit) -> Unit {
+  match keep_going_native(world, cfg.home_dir, channel_id, Some(Going::Leave)) {
+    Ok(_) => go_on_and_say_native(world, cfg, channel_id, Going::Leave, emit)
+    Err(e) => emit(link_ui::Ev::StatusNotice("没能离开，请再试一次。" + e))
+  }
+}
+
+/// Goes on with what a failure or a closed app left half done, in every chat.
+fn go_on_leaving_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let kept = match load_json_state_checked(world, cfg.home_dir, GOING) {
+    Ok(Some(j)) => match j.as_obj() { Some(obj) => obj.entries(); None => [] }
+    _ => []
+  }
+  for f in kept {
+    let root = b64_decode_or_empty(f.1.get_str("remove_root_id").unwrap_or(""))
+    if root.length() == 32 {
+      go_on_and_say_native(world, cfg, f.0, Going::Remove(root), emit)
+    } else if f.1.get_bool("leave").unwrap_or(false) {
+      go_on_and_say_native(world, cfg, f.0, Going::Leave, emit)
+    }
+  }
+}

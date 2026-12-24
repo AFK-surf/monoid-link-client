@@ -205,6 +205,23 @@ struct AoSeen {
   removals : Array[String]
   /// everything sent to the relay: where, and what
   posts : Array[(String, json::Json)]
+  /// what ended a chat, as told last
+  overs : Array[(String, String)]
+}
+
+fn AoSeen::over(self : AoSeen, room : AoRoom) -> String {
+  let mut out = ""
+  for o in self.overs { if o.0 == room.cid { out = o.1 } }
+  out
+}
+
+/// The rows of a chat in their places, each with the number of the message it stands after.
+fn AoSeen::rows(self : AoSeen) -> String {
+  let mut out = ""
+  for m in link_ui::merge_messages_ordered([], self.msgs) {
+    if m.row > 0L { out = out + (if out == "" { "" } else { " | " }) + m.seq.to_string() + " " + m.body }
+  }
+  out
 }
 
 fn AoSeen::said(self : AoSeen, text : String) -> String {
@@ -235,12 +252,111 @@ fn AoSeen::ai(self : AoSeen, room : AoRoom, lid : String) -> link_ui::ActiveLink
   panic("no such AI")
 }
 
+fn ao_status(digits : String) -> Int {
+  let mut n = 0
+  let b = digits.to_bytes()
+  for i in 0..<b.length() { n = n * 10 + b[i].to_int() - 48 }
+  n
+}
+
+fn ao_error(st : Int) -> String {
+  "{\"code\":\"" + (if st == 404 { "not_found" } else if st == 409 { "conflict" } else { "error" }) + "\"}"
+}
+
+/// The answers with the one of `path` changed (`""`: there is none).
+fn ao_put(answers : String, path : String, to : String) -> String {
+  let next : Array[(String, json::Json)] = []
+  match json::parse(answers).unwrap_or(json::Json::null()).as_obj() {
+    Some(all) => { for e in all.entries() { if e.0 != path { next.push(e) } } }
+    None => ()
+  }
+  if to != "" { next.push((path, json::Json::str(to))) }
+  json_stringify_or_empty(json::Json::obj(next))
+}
+
+fn ao_with(j : json::Json, key : String, v : json::Json) -> json::Json {
+  let next : Array[(String, json::Json)] = []
+  match j.as_obj() {
+    Some(all) => { for e in all.entries() { if e.0 != key { next.push(e) } } }
+    None => ()
+  }
+  next.push((key, v))
+  json::Json::obj(next)
+}
+
+/// What the relay does with a change of a list: one entry a request, for the epoch after this one, and one link withdrawn
+/// with it. Whoever is out gets no answers any more. Returns the status and the answers from then on.
+fn ao_take(answers : String, path : String, body : String, me : String) -> (Int, String) {
+  let has = fn(p : String) -> json::Json {
+    json::parse(json::parse(answers).unwrap_or(json::Json::null()).get_str(p).unwrap_or("")).unwrap_or(json::Json::null())
+  }
+  let room = path.slice(0, "/api/v1/channels/".length() + 36)
+  let (info, list, links, said) = (has(room), has(room + "/roster"), has("/api/v1/links"), json::parse(body).unwrap_or(json::Json::null()))
+  if info.get_str("channel_id") is None { return (404, answers) }
+  let cut = str_ends_with_ascii(path, "/disconnect")
+  let next_links : Array[json::Json] = []
+  if cut {
+    let lid = path.slice(room.length() + 7, path.length() - 11)
+    let mut state = ""
+    for l in links.get_array("links").unwrap_or([]) {
+      if l.get_str("link_id").unwrap_or("") == lid {
+        state = l.get_str("state").unwrap_or("")
+        next_links.push(ao_with(l, "state", json::Json::str("revoked")))
+      } else {
+        next_links.push(l)
+      }
+    }
+    if state == "" { return (404, answers) }
+    if state == "revoked" { return (410, answers) }
+  }
+  let entries = list.get_array("roster_entries").unwrap_or([])
+  let last = entries[entries.length() - 1]
+  let added = if cut { said.get_array("roster_entries").unwrap_or([]) } else { [said.get("entry").unwrap_or(json::Json::null())] }
+  let now = info.get_i64("current_epoch").unwrap_or(0L)
+  if added.length() != 1 || added[0].get_i64("epoch_id").unwrap_or(0L) != now + 1L || said.get_i64("expected_epoch_id").unwrap_or(0L) != now ||
+    added[0].get_str("prev_hash").unwrap_or("") != last.get_str("entry_hash").unwrap_or("") {
+    return (409, answers)
+  }
+  entries.push(added[0])
+  let gone = if added[0].get_str("kind").unwrap_or("") == "member.remove" { added[0].get_str("member_user_id").unwrap_or("") } else { "" }
+  let metas : Array[json::Json] = []
+  for m in info.get_array("members_meta").unwrap_or([]) { if m.get_str("user_id").unwrap_or("") != gone { metas.push(m) } }
+  let next_info = ao_with(ao_with(info, "current_epoch", json::Json::int(now + 1L)), "members_meta", json::Json::arr(metas))
+  let chans : Array[json::Json] = []
+  for c in has("/api/v1/channels").get_array("channels").unwrap_or([]) {
+    if c.get_str("channel_id").unwrap_or("") != info.get_str("channel_id").unwrap_or("") { chans.push(c) } else if gone != me { chans.push(next_info) }
+  }
+  let mut out = ao_put(answers, "/api/v1/channels", json_stringify_or_empty(json::Json::obj([("channels", json::Json::arr(chans))])))
+  out = ao_put(out, room, if gone == me { "" } else { json_stringify_or_empty(next_info) })
+  out = ao_put(out, room + "/roster", if gone == me { "" } else { json_stringify_or_empty(json::Json::obj([("roster_entries", json::Json::arr(entries))])) })
+  if cut { out = ao_put(out, "/api/v1/links", json_stringify_or_empty(json::Json::obj([("links", json::Json::arr(next_links))]))) }
+  (200, out)
+}
+
+/// What the relay does with a message: it takes one that says which was last.
+fn ao_take_message(answers : String, room : String, body : String) -> (Int, String) {
+  let all = json::parse(answers).unwrap_or(json::Json::null())
+  let info = json::parse(all.get_str(room).unwrap_or("")).unwrap_or(json::Json::null())
+  let m = json::parse(body).unwrap_or(json::Json::null())
+  let next = info.get_i64("next_seq").unwrap_or(1L)
+  if m.get_i64("expected_tail_seq").unwrap_or(-1L) != next - 1L { return (409, answers) }
+  let page = fn(tail : Array[json::Json]) -> String {
+    json_stringify_or_empty(json::Json::obj([("tail", json::Json::arr(tail)), ("has_more", json::Json::bool(false))]))
+  }
+  let kept = ao_with(ao_with(m, "seq", json::Json::int(next)), "epoch_id", json::Json::int(m.get_i64("expected_epoch_id").unwrap_or(0L)))
+  let mut out = ao_put(answers, room, json_stringify_or_empty(ao_with(info, "next_seq", json::Json::int(next + 1L))))
+  out = ao_put(out, room + "/envelopes?after_seq=" + (next - 1L).to_string(), page([kept]))
+  out = ao_put(out, room + "/envelopes?after_seq=" + next.to_string(), page([]))
+  (200, out)
+}
+
 /// `me` syncs `rooms`; `invited` are the invites this device made (room, link, name); then `remove` is asked for.
 /// `home`: a device used before, kept for the next look; `only_new`: it reads only what came since.
 /// `keys`: the room keys this device has, if not all of them. `more`: what else the relay answers. `first`: what it
 /// answers once, before what it answers from then on. `doing`: what the person does after the look, with the relay
-/// failing at each path of `failing` from then on.
-fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom], invited : Array[(AoRoom, String, String)], remove~ : Option[(AoRoom, String)] = None, friends~ : String = "", home~ : String = "", only_new~ : Bool = false, keys~ : Option[Array[(Int64, Bytes)]] = None, more~ : Array[(String, String)] = [], first~ : Array[(String, String)] = [], failing~ : Array[String] = [], doing~ : Option[(RelayConfig, (link_ui::Ev) -> Unit) -> Unit] = None) -> AoSeen {
+/// failing at each path of `failing` from then on (`path` or `path=status`). `posts`: how the relay answers each change
+/// of a list in turn (0, and all after: it takes it; -1: it takes it, and the answer is lost).
+fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom], invited : Array[(AoRoom, String, String)], remove~ : Option[(AoRoom, String)] = None, friends~ : String = "", home~ : String = "", only_new~ : Bool = false, keys~ : Option[Array[(Int64, Bytes)]] = None, more~ : Array[(String, String)] = [], first~ : Array[(String, String)] = [], failing~ : Array[String] = [], posts~ : Array[Int] = [], doing~ : Option[(RelayConfig, (link_ui::Ev) -> Unit) -> Unit] = None) -> AoSeen {
   let replies : Array[(String, String)] = []
   let texts = fn(items : Array[json::Json]) -> json::Json { json::Json::arr(items) }
   let room_json = fn(r : AoRoom) -> json::Json {
@@ -297,7 +413,7 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
     debug_assert(record_link_invite_pin_full_native(w, home, i.1, i.0.cid, "cGs", i.2, "persistent", 0L).is_ok(), "invite kept")
   }
   let cfg = RelayConfig::{ base_url: url, session_token: "tok-test-session", home_dir: home, root_home_dir: "" }
-  let seen = AoSeen::{ msgs: [], links: [], friends: [], notices: [], removals: [], posts: [] }
+  let seen = AoSeen::{ msgs: [], links: [], friends: [], notices: [], removals: [], posts: [], overs: [] }
   let sent : Mutex[String] = Mutex::new("")
   let table : Array[(String, json::Json)] = []
   for r in replies {
@@ -310,10 +426,14 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
   }
   let answers_first : Mutex[String] = Mutex::new(json_stringify_or_empty(json::Json::obj(once)))
   let posted : Mutex[String] = Mutex::new("")
+  let changes = AtomicInt::new(0)
+  let (my_uid, how_posts) = (me.uid, Mutex::new(posts))
   let take = fn(ev : link_ui::Ev) -> Unit {
     match ev {
       link_ui::Ev::HydrateMessage(m) => seen.msgs.push(m)
       link_ui::Ev::HydrateLink(l) => seen.links.push(l)
+      link_ui::Ev::HydrateChannel(c) => seen.overs.push((c.channel_id, c.over))
+      link_ui::Ev::ChatOver(c, o) => seen.overs.push((c, o))
       link_ui::Ev::HydrateFriend(f) => seen.friends.push(f.label)
       link_ui::Ev::StatusNotice(s) => seen.notices.push(s)
       link_ui::Ev::RecoveryDrillDone(_, d) => seen.notices.push("recovered: " + d)
@@ -331,13 +451,39 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
         let raw = mock_http_read_full(w, cfd)
         let (method, target, body) = mock_http_req_target(raw)
         if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
-        // (the page of messages is asked for by where it starts, everything else by its path)
-        let q = str_index_of_byte(target, if target.contains("/envelopes?") { 38 } else { 63 })
+        // (a page of messages is asked for by where it starts, a box by whose it is, everything else by its path)
+        let q = if target.contains("/box?") { -1 } else { str_index_of_byte(target, if target.contains("/envelopes?") { 38 } else { 63 }) }
         let path = if q >= 0 { target.slice(0, q) } else { target }
         if method == "POST" {
           posted.update(fn(old : String) -> String { old + path + "\t" + body + "\n" })
           if str_ends_with_ascii(path, "/disconnect") { sent.update(fn(old : String) -> String { old + body + "\n" }) }
-          mock_http_reply(w, cfd, 200, "{\"ok\":true}")
+          let mut st = 200
+          let mut tail_now = 0L
+          if str_ends_with_ascii(path, "/disconnect") || str_ends_with_ascii(path, "/roster") {
+            let turn = changes.fetch_add(1)
+            let mut how = 0
+            how_posts.with_lock(fn(v : Array[Int]) -> Unit { if turn < v.length() { how = v[turn] } })
+            if how > 0 {
+              st = how
+            } else {
+              answers.update(fn(old : String) -> String {
+                let (taken, next) = ao_take(old, path, body, my_uid)
+                st = taken
+                next
+              })
+              if how < 0 { st = 0 }
+            }
+          }
+          if str_ends_with_ascii(path, "/envelopes") {
+            answers.update(fn(old : String) -> String {
+              let room = path.slice(0, path.length() - 10)
+              let (taken, next) = ao_take_message(old, room, body)
+              tail_now = json::parse(json::parse(old).unwrap_or(json::Json::null()).get_str(room).unwrap_or("")).unwrap_or(json::Json::null()).get_i64("next_seq").unwrap_or(1L) - 1L
+              st = taken
+              next
+            })
+          }
+          if st != 0 { mock_http_reply(w, cfd, st, if st == 200 { "{\"ok\":true}" } else if st == 409 && str_ends_with_ascii(path, "/envelopes") { "{\"code\":\"stale_tail\",\"current_tail_seq\":" + tail_now.to_string() + "}" } else { ao_error(st) }) }
         } else {
           let mut kept = ""
           answers.with_lock(fn(v : String) -> Unit { kept = v })
@@ -359,8 +505,8 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
               None => old
             }
           })
-          let st = if out == "" { 404 } else if out == "fails" { 503 } else { 200 }
-          mock_http_reply(w, cfd, st, if st == 200 { out } else { "{}" })
+          let st = if out == "" { 404 } else if out.starts_with("fails=") { ao_status(out.slice(6, 9)) } else { 200 }
+          mock_http_reply(w, cfd, st, if st == 200 { out } else if out.contains("+bare") { "{}" } else if out.contains("+left") { "{\"code\":\"not_found\",\"membership_ended\":\"left\"}" } else if out.contains("+removed") { "{\"code\":\"not_found\",\"membership_ended\":\"removed\"}" } else { ao_error(st) })
         }
         tcp_close(w, cfd)
       }
@@ -378,10 +524,16 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
     }
     match doing {
       Some(act) => {
-        for f in failing { table.push((f, json::Json::str("fails"))) }
-        let then_on : Array[(String, json::Json)] = []
-        for t in table { if t.1.as_str().unwrap_or("") == "fails" || !str_in_array(failing, t.0) { then_on.push(t) } }
-        answers.update(fn(_old : String) -> String { json_stringify_or_empty(json::Json::obj(then_on)) })
+        answers.update(fn(old : String) -> String {
+          let mut now = old
+          for f in failing {
+            let at = str_index_of_byte(f, 61)
+            // (a page of messages has `=` in its path)
+            let split = at > 0 && !f.contains("?")
+            now = ao_put(now, if split { f.slice(0, at) } else { f }, "fails=" + (if split { f.slice(at + 1, f.length()) } else { "503" }))
+          }
+          now
+        })
         act(cfg, take)
       }
       None => ()
@@ -459,7 +611,7 @@ test "a member cannot make an AI mine, or a third person's, by writing so" (w : 
   for l in [as_me, as_chen] {
     let ai = seen.ai(r, l)
     debug_assert(!ai.owner_is_me && ai.owner_name == "", "nobody is named: " + ai.owner_name)
-    debug_assert(link_ui::link_may_remove(ai), "anyone can remove it")
+    debug_assert(ai.may_remove, "anyone can remove it")
   }
 }
 
@@ -675,19 +827,15 @@ test "who left is told from who stayed by one name, also after the app is opened
     ao_says(link_ui::link_pill_label(seen.ai(r, gone_ai)), "陈远（已离开）的 Codex", "their AI in the list")
     ao_says(seen.said("two"), "陈远", "who stayed")
     ao_says(seen.said("ai two"), "陈远的 Claude", "the AI of who stayed")
-    debug_assert(link_ui::link_may_remove(seen.ai(r, gone_ai)), "the AI of who left can be removed")
-    debug_assert(!link_ui::link_may_remove(seen.ai(r, there_ai)), "the AI of who stayed cannot")
+    debug_assert(seen.ai(r, gone_ai).may_remove, "the AI of who left can be removed")
+    debug_assert(seen.ai(r, there_ai).may_remove, "and any other, by who made the chat")
   }
-  let refused = ao_look(w, lin, all, [r], [], remove=Some((r, there_ai)), home=home)
-  debug_assert(refused.removals.length() == 0, "the other is not")
   // signed out, the names are gone from this device
   debug_assert(clear_auth_session_only_native(w, home).is_ok(), "signed out")
-  let after = ao_look(w, lin, all, [r], [], home=home)
+  let after = ao_look(w, lin, all, [r], [], home=home, remove=Some((r, gone_ai)))
   after.sound()
   ao_says(after.said("one"), "对方（已离开）", "who left, after signing out")
-  // (last: the fake server does not take up the signed removal)
-  let asked = ao_look(w, lin, all, [r], [], remove=Some((r, gone_ai)), home=home)
-  debug_assert(asked.removals.length() == 1, "it is removed")
+  debug_assert(after.removals.length() == 1, "their AI is removed")
   let _ = fs::remove_dir(w, home)
 }
 

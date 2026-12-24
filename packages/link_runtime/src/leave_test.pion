@@ -1,0 +1,491 @@
+// Removing people and AIs and leaving, against a relay that takes one change a request (`ao_take`).
+
+import "crypto"
+import "fs"
+import "json"
+import "link_core"
+import "link_ui"
+
+/// What was sent to change a list, each kind once taken or not, in order.
+fn AoSeen::changes(self : AoSeen) -> String {
+  let mut out = ""
+  for p in self.posts {
+    for e in p.1.get_array("roster_entries").unwrap_or([p.1.get("entry").unwrap_or(json::Json::null())]) {
+      let kind = e.get_str("kind").unwrap_or("")
+      if kind != "" { out = out + (if out == "" { "" } else { " " }) + kind }
+    }
+  }
+  out
+}
+
+/// Who got the key that came with the last change: `dev:` and `agent:` ids.
+fn AoSeen::last_boxes(self : AoSeen) -> Array[String] {
+  let mut out : Array[String] = []
+  for p in self.posts {
+    let boxes = p.1.get_array("epoch_boxes").unwrap_or([])
+    if boxes.length() > 0 {
+      out = []
+      for b in boxes { out.push(b.get_str("recipient_id").unwrap_or("")) }
+    }
+  }
+  out
+}
+
+fn lv_do(w : World, cmds : Array[link_ui::Cmd]) -> Option[(RelayConfig, (link_ui::Ev) -> Unit) -> Unit] {
+  Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    for c in cmds { handle_cmd_native(w, cfg, c, take) }
+  })
+}
+
+/// Lin's chat with Maya: his AI, and two of hers (one she says Chen brought).
+fn lv_room(n : Int, lin : AoPerson, maya : AoPerson, chen : AoPerson) -> (AoRoom, String, String) {
+  let r = ao_room(n, lin, [maya])
+  let (his, hers) = (ao_uuid(n + 700), ao_uuid(n + 750))
+  ao_admit(r, lin, his, None, "Claude")
+  ao_admit(r, maya, hers, None, "Codex")
+  ao_admit(r, maya, ao_uuid(n + 800), Some(chen.root), "Codex")
+  ao_say(r, lin, "hello")
+  (r, his, hers)
+}
+
+/// The key of the last epoch is sealed so that Lin cannot have it: he has every key but that one.
+fn lv_bad_box(r : AoRoom, lin : AoPerson, holds : Bytes) -> (Array[(Int64, Bytes)], Array[(String, String)]) {
+  let last = r.keys[r.keys.length() - 1]
+  let keys : Array[(Int64, Bytes)] = []
+  for k in r.keys { if k.0 != last.0 { keys.push(k) } }
+  let eb = ao_ok(seal_epoch_box_native(r.cid, last.0, "dev:" + lin.did, lin.pk_box, holds, crypto::sha256("lv-eph".to_bytes())))
+  (keys, [(lv_box_path(r, lin), lv_box(b64url_encode(eb.enc), b64url_encode(eb.ct)))])
+}
+
+fn lv_box_path(r : AoRoom, lin : AoPerson) -> String {
+  "/api/v1/channels/" + r.cid + "/epochs/" + r.epoch[0].to_string() + "/box?recipient_id=dev:" + lin.did
+}
+
+fn lv_box(enc : String, ct : String) -> String {
+  json_stringify_or_empty(json::Json::obj([("suite_id", json::Json::int(1L)), ("enc_b64", json::Json::str(enc)), ("ct_b64", json::Json::str(ct))]))
+}
+
+test "whoever made a chat removes any AI in it, the other only their own, and nobody any once out of it" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let all = [lin, maya, chen]
+  let (r, his, hers) = lv_room(251, lin, maya, chen)
+  let by_lin = ao_look(w, lin, all, [r], [], remove=Some((r, hers)))
+  ur_must(by_lin.ai(r, hers).may_remove && by_lin.changes() == "agent.kick", "hers, by who made the chat: " + by_lin.told())
+  let by_maya = ao_look(w, maya, all, [r], [], remove=Some((r, his)))
+  ur_must(!by_maya.ai(r, his).may_remove && by_maya.changes() == "", "his, by her: " + by_maya.changes())
+  ur_must(by_maya.ai(r, hers).may_remove, "her own")
+  // he made it, left, and was let in again by nobody: his words count for nothing
+  let q = ao_room(252, lin, [maya, chen])
+  let hers_too = ao_uuid(953)
+  ao_admit(q, maya, hers_too, None, "Codex")
+  ao_leave(q, lin, lin)
+  let out = ao_look(w, lin, all, [q], [], remove=Some((q, hers_too)))
+  ur_must(!out.ai(q, hers_too).may_remove && out.changes() == "", "by who made it and left: " + out.changes())
+  let stays = ao_look(w, chen, all, [q], [], remove=Some((q, hers_too)))
+  ur_must(!stays.ai(q, hers_too).may_remove && stays.changes() == "", "nor by another who stays")
+}
+
+test "removing a person removes their AIs one by one, then them, then the AI left behind" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, _) = lv_room(253, lin, maya, chen)
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], doing=lv_do(w, [link_ui::Cmd::RemovePerson(r.cid, maya.uid), link_ui::Cmd::RefreshAll]))
+  seen.sound()
+  ao_says(seen.changes(), "agent.kick agent.kick member.remove agent.kick", "what is sent")
+  ao_says(seen.over(r), "你移出了苏明，聊天已结束", "what he is told")
+  for b in seen.last_boxes() { ur_must(b == "dev:" + lin.did || b == "dev:" + lin.did2 || b == "backup:" + lin.uid, "only his devices get the last key, not " + b) }
+  for p in seen.posts {
+    if p.1.get("entry") is Some(_) {
+      for b in p.1.get_array("epoch_boxes").unwrap_or([]) {
+        ur_must(b.get_str("recipient_id").unwrap_or("") != "dev:" + maya.did, "the key that comes with her removal is not for her")
+      }
+    }
+  }
+}
+
+test "a removal that fails halfway says so, and is gone on with at the next sync" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  // (each request in turn: refused, or taken with the answer lost)
+  for c in [([0, 503], "refused"), ([0, -1], "the answer lost"), ([0, 0, 503], "she is left"), ([0, 0, -1], "she is out, the answer lost"), ([0, 0, 0, 503], "his own AI is left")] {
+    let (r, _, _) = lv_room(254, lin, maya, chen)
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [], posts=c.0, doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      handle_cmd_native(w, cfg, link_ui::Cmd::RemovePerson(r.cid, maya.uid), take)
+      ur_must(load_json_state_checked(w, cfg.home_dir, GOING) is Ok(Some(_)), c.1 + ": it is kept")
+      let _ = hydrate_all_native(w, cfg, take)
+      ur_must(load_json_state_checked(w, cfg.home_dir, GOING) is Ok(None), c.1 + ": and done")
+      let _ = hydrate_all_native(w, cfg, take)
+    }))
+    ur_must(str_contains(seen.told(), "还没移出苏明，联网后会接着移出"), c.1 + ": it says so: " + seen.told())
+    ao_says(seen.over(r), "你移出了苏明，聊天已结束", c.1)
+    let mut people = 0
+    for k in seen.changes().split(" ") { if k == "member.remove" { people = people + 1 } }
+    ur_must(people <= 2, c.1 + ": she is not removed over and over: " + seen.changes())
+  }
+}
+
+test "a change that another device made first is taken up, and the removal goes on" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, _) = lv_room(255, lin, maya, chen)
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], posts=[409, 0, 409], doing=lv_do(w, [link_ui::Cmd::RemovePerson(r.cid, maya.uid)]))
+  ao_says(seen.over(r), "你移出了苏明，聊天已结束", seen.told())
+  let never = ao_look(w, lin, [lin, maya, chen], [r], [], posts=[409, 409, 409, 409, 409, 409, 409, 409], doing=lv_do(w, [link_ui::Cmd::RemovePerson(r.cid, maya.uid)]))
+  ur_must(never.posts.length() == MAX_BEATEN + 1, "not for ever: " + never.posts.length().to_string())
+}
+
+test "only whoever made a chat removes people" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, _) = lv_room(256, lin, maya, chen)
+  let seen = ao_look(w, maya, [lin, maya, chen], [r], [], doing=lv_do(w, [link_ui::Cmd::RemovePerson(r.cid, lin.uid)]))
+  ur_must(seen.changes() == "" && str_contains(seen.told(), ONLY_ITS_MAKER), "refused: " + seen.told())
+  let own = ao_look(w, lin, [lin, maya, chen], [r], [], doing=lv_do(w, [link_ui::Cmd::RemovePerson(r.cid, lin.uid)]))
+  ur_must(own.changes() == "", "nor themselves this way")
+}
+
+test "leaving removes my AI, then me, and the chat stays as one I left" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, his, _) = lv_room(257, lin, maya, chen)
+  for who in [lin, maya] {
+    let seen = ao_look(w, who, [lin, maya, chen], [r], [], doing=lv_do(w, [link_ui::Cmd::LeaveChat(r.cid), link_ui::Cmd::RefreshAll]))
+    seen.sound()
+    ao_says(seen.changes(), if who.uid == lin.uid { "agent.kick member.remove" } else { "agent.kick agent.kick member.remove" }, who.handle)
+    ao_says(seen.over(r), "你离开了这个聊天", who.handle)
+  }
+  // halfway: gone on with, also when the last answer was lost
+  for c in [[0, 503], [0, -1], [503]] {
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [], posts=c, doing=lv_do(w, [link_ui::Cmd::LeaveChat(r.cid), link_ui::Cmd::RefreshAll]))
+    ur_must(str_contains(seen.told(), "还没离开，联网后会接着离开"), "it says so: " + seen.told())
+    ao_says(seen.over(r), "你离开了这个聊天", "in the end")
+  }
+  let _ = his
+}
+
+test "each side is told how a chat ended, from the signed list or from what it read before" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let all = [lin, maya, chen]
+  // she leaves
+  let (r, _, _) = lv_room(258, lin, maya, chen)
+  let his_home = ao_home(w, 258)
+  ao_look(w, lin, all, [r], [], home=his_home).sound()
+  ao_leave(r, maya, maya)
+  let left = ao_look(w, lin, all, [r], [], home=his_home)
+  ao_says(left.over(r), "苏明离开了，聊天已结束", "she left")
+  let _ = fs::remove_dir(w, his_home)
+  // three people: it goes on, with a row
+  let q = ao_room(259, lin, [maya, chen])
+  ao_say(q, lin, "one")
+  let home = ao_home(w, 259)
+  ao_look(w, chen, all, [q], [], home=home).sound()
+  ao_leave(q, lin, maya)
+  let goes_on = ao_look(w, chen, all, [q], [], home=home)
+  ao_says(goes_on.over(q), "", "it goes on")
+  ao_says(goes_on.rows(), "1 林小满移出了苏明", "with a row")
+  let _ = fs::remove_dir(w, home)
+}
+
+test "one who is out of a chat is told so once the relay says it, and by whom only if it tells how" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let all = [lin, maya, chen]
+  let (r, _, _) = lv_room(260, lin, maya, chen)
+  let room = "/api/v1/channels/" + r.cid
+  let gone = [("/api/v1/channels", "{\"channels\":[]}"), (room, ""), (room + "/roster", "")]
+  for only_new in [false, true] {
+    let home = ao_home(w, 260)
+    ao_look(w, maya, all, [r], [], home=home).sound()
+    // the relay fails, or leaves it out of the list: nothing is concluded
+    for st in ["401", "408", "429", "503"] {
+      let fails = ao_look(w, maya, all, [r], [], home=home, only_new=only_new, more=[("/api/v1/channels", "{\"channels\":[]}"), (room, "fails=" + st)])
+      ao_says(fails.over(r), "", st)
+    }
+    let seen = ao_look(w, maya, all, [r], [], home=home, only_new=only_new, more=gone)
+    seen.sound()
+    ao_says(seen.over(r), "这个聊天已结束", "out of it, and nothing tells how")
+    // back in: it goes on
+    ao_says(ao_look(w, maya, all, [r], [], home=home, only_new=only_new).over(r), "", "back in it")
+    let _ = fs::remove_dir(w, home)
+  }
+  for c in [("left", "你离开了这个聊天"), ("removed", "林小满结束了这个聊天")] {
+    let home = ao_home(w, 261)
+    ao_look(w, maya, all, [r], [], home=home).sound()
+    let told = ao_look(w, maya, all, [r], [], home=home, more=[gone[0], (room, "fails=404+" + c.0), gone[2]])
+    ao_says(told.over(r), c.1, "once the relay tells")
+    let _ = fs::remove_dir(w, home)
+  }
+}
+
+test "neither a message nobody can read nor a key that is not one keeps a person in the chat" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let all = [lin, maya, chen]
+  for way in ur_ways() {
+    let (r, _, _) = lv_room(262, lin, maya, chen)
+    ur_spoil(r, way.0)
+    let seen = ao_look(w, lin, all, [r], [], doing=lv_do(w, [link_ui::Cmd::RemovePerson(r.cid, maya.uid)]))
+    ao_says(seen.over(r), "你移出了苏明，聊天已结束", way.1 + ": " + seen.told())
+  }
+  let (r, _, hers) = lv_room(263, lin, maya, chen)
+  let (keys, other_key) = lv_bad_box(r, lin, crypto::sha256("another key".to_bytes()))
+  let boxes = [("holds another key", other_key), ("does not open", [(lv_box_path(r, lin), lv_box(b64url_encode(zeros(32)), b64url_encode(zeros(48))))]), ("is not one", [(lv_box_path(r, lin), lv_box("***", "***"))])]
+  for b in boxes {
+    let seen = ao_look(w, lin, all, [r], [], keys=Some(keys), more=b.1, doing=lv_do(w, [link_ui::Cmd::RemovePerson(r.cid, maya.uid)]))
+    ao_says(seen.over(r), "你移出了苏明，聊天已结束", "her box " + b.0 + ": " + seen.told())
+    // nothing is sent before the key is changed; her AI removed, everything is as before
+    let sends = ao_look(w, lin, all, [r], [], keys=Some(keys), more=b.1, doing=lv_do(w, [
+      link_ui::Cmd::SendMessage(r.cid, ao_uuid(9361), "too early"),
+      link_ui::Cmd::DisconnectLink(r.cid, hers),
+      link_ui::Cmd::SendMessage(r.cid, ao_uuid(9362), "with the new key"),
+    ]))
+    ur_must(str_contains(sends.told(), "not sent: ") && str_ends_with_ascii(sends.posts[0].0, "/disconnect"), b.0 + ": not sent before: " + sends.told())
+    let e = sends.signed("/disconnect")[0]
+    ur_must(bytes_eq(e.payload.anchor_msg_hash.unwrap_or(Bytes::new(0)), zeros(32)), b.0 + ": the last message's hash is not known")
+    let sent = sends.posts[sends.posts.length() - 1]
+    ur_must(sends.posts.length() == 2 && str_ends_with_ascii(sent.0, "/envelopes") && sent.1.get_i64("expected_epoch_id").unwrap_or(0L) == r.epoch[0] + 1L, b.0 + ": sent after, with the new key: " + sends.told())
+  }
+}
+
+test "with the relay failing, no removal is signed as if the last message could not be read" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, hers) = lv_room(264, lin, maya, chen)
+  let (keys, _) = lv_bad_box(r, lin, zeros(32))
+  for st in ["401", "403", "408", "429", "500", "503", "404+bare"] {
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [], keys=Some(keys), more=[(lv_box_path(r, lin), "fails=" + st)], doing=lv_do(w, [
+      link_ui::Cmd::DisconnectLink(r.cid, hers), link_ui::Cmd::RemovePerson(r.cid, maya.uid),
+    ]))
+    ur_must(seen.changes() == "", st + ": nothing is sent, not " + seen.changes())
+    ur_must(str_contains(seen.told(), "断开链接失败") && str_contains(seen.told(), "还没移出苏明"), st + ": and both say so: " + seen.told())
+  }
+  let page = ao_look(w, lin, [lin, maya, chen], [r], [], keys=Some(keys), more=[(lv_box_path(r, lin), "<html>")], doing=lv_do(w, [link_ui::Cmd::DisconnectLink(r.cid, hers)]))
+  ur_must(page.changes() == "", "an answer that is no box")
+}
+
+test "an AI whose link the relay has withdrawn already, or never knew, is removed from the list all the same" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  for state in ["revoked", ""] {
+    let (r, _, hers) = lv_room(265, lin, maya, chen)
+    let links : Array[json::Json] = []
+    for l in r.links {
+      if l.get_str("link_id").unwrap_or("") != hers { links.push(l) } else if state != "" { links.push(ao_with(l, "state", json::Json::str(state))) }
+    }
+    let told = [("/api/v1/links", json_stringify_or_empty(json::Json::obj([("links", json::Json::arr(links))])))]
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [], more=told, doing=lv_do(w, [link_ui::Cmd::RemovePerson(r.cid, maya.uid)]))
+    ao_says(seen.over(r), "你移出了苏明，聊天已结束", "[" + state + "] " + seen.told())
+  }
+}
+
+test "several AIs whose time is up are removed in a request each, and the message goes out" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let r = ao_room(266, lin, [maya])
+  for n in [966, 967] {
+    let (pks, pkb) = ao_ai_keys(ao_uuid(n))
+    ao_write(r, maya, maya.did, maya.sk_sign, 0L, "agent.admit", fn(p : RosterPayload) -> RosterPayload {
+      RosterPayload::{ ..p, link_id: ao_uuid(n), pk_agent_sign: Some(pks), pk_agent_box: Some(pkb), expires_at_ms: Some(ao_t0 + 1000L) }
+    })
+    ao_link(r, ao_uuid(n), "active", "Codex")
+  }
+  ao_say(r, lin, "hello")
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], doing=lv_do(w, [link_ui::Cmd::SendMessage(r.cid, ao_uuid(9363), "on time"), link_ui::Cmd::RefreshAll]))
+  ao_says(seen.changes(), "agent.kick agent.kick", seen.told())
+  ur_must(str_ends_with_ascii(seen.posts[seen.posts.length() - 1].0, "/envelopes"), "the message goes out")
+  ur_must(str_contains(seen.rows(), "苏明的 AI 离开了") && !str_contains(seen.rows(), "移出"), "nobody is said to have removed them: " + seen.rows())
+}
+
+/// Lin on his other device.
+fn lv_other_device(lin : AoPerson) -> AoPerson {
+  let pk = match crypto::ed25519_public_key(lin.sk_sign2) { Ok(p) => p; Err(_) => panic("pk") }
+  AoPerson::{ ..lin, did: lin.did2, sk_sign: lin.sk_sign2, pk_sign: pk, dev: PersonDevice::{ ..lin.dev, device_id: lin.did2, pk_device_sign: pk } }
+}
+
+/// The last message sent, opened with the key that came to `me` with the last change before it.
+fn AoSeen::sent_under_new_key(self : AoSeen, r : AoRoom, me : AoPerson) -> Option[link_core::EnvelopeInner] {
+  let mut key = Bytes::new(0)
+  let mut out : Option[link_core::EnvelopeInner] = None
+  for p in self.posts {
+    for b in p.1.get_array("epoch_boxes").unwrap_or([]) {
+      if b.get_str("recipient_id").unwrap_or("") == "dev:" + me.did {
+        let (enc, ct) = (ao_ok(b64url_decode(b.get_str("enc_b64").unwrap_or(""))), ao_ok(b64url_decode(b.get_str("ct_b64").unwrap_or(""))))
+        key = ao_ok(open_epoch_box_native(r.cid, p.1.get_i64("expected_epoch_id").unwrap_or(0L) + 1L, "dev:" + me.did, me.sk_box, enc, ct))
+      }
+    }
+    if str_ends_with_ascii(p.0, "/envelopes") && key.length() == 32 {
+      let (nonce, ct) = (ao_ok(b64url_decode(p.1.get_str("nonce_b64").unwrap_or(""))), ao_ok(b64url_decode(p.1.get_str("ct_b64").unwrap_or(""))))
+      let pt = ao_ok(open_envelope_native(key, nonce, r.cid, p.1.get_i64("expected_epoch_id").unwrap_or(0L), p.1.get_str("client_msg_id").unwrap_or(""), ct))
+      match link_core::envelope_inner_from_cbor_bytes(pt) { Ok(v) => out = Some(v); Err(_) => panic("a message") }
+    }
+  }
+  out
+}
+
+/// Maya changed the key, kept it from Lin and wrote under it. Whatever she did about his box, he disconnects her AI, sends
+/// after that, and removes her.
+fn lv_kept_out(w : World, n : Int, way : String, on_other_device : Bool, boxes : (AoRoom, AoPerson, AoPerson) -> Array[(String, String)]) -> Unit {
+  let (lin, maya, chen) = ao_people()
+  let all = [lin, maya, chen]
+  let (r, _, hers) = lv_room(n, lin, maya, chen)
+  ao_admit(r, maya, ao_uuid(n + 850), None, "Codex")
+  ao_say(r, maya, "under a key he was not given")
+  let me = if on_other_device { lv_other_device(lin) } else { lin }
+  let (keys, _) = lv_bad_box(r, me, zeros(32))
+  let more = boxes(r, lin, maya)
+  let seen = ao_look(w, me, all, [r], [], keys=Some(keys), more=more, doing=lv_do(w, [
+    link_ui::Cmd::SendMessage(r.cid, ao_uuid(9371), "too early"),
+    link_ui::Cmd::DisconnectLink(r.cid, hers),
+    link_ui::Cmd::SendMessage(r.cid, ao_uuid(9372), "after it"),
+  ]))
+  ao_says(seen.changes(), "agent.kick", way + ": her AI is disconnected: " + seen.told())
+  let e = seen.signed("/disconnect")[0]
+  ur_must(e.payload.anchor_seq.unwrap_or(0L) == 2L && bytes_eq(e.payload.anchor_msg_hash.unwrap_or(Bytes::new(0)), zeros(32)), way + ": signed as not read")
+  ur_must(seen.posts.length() == 2 && str_contains(seen.told(), "not sent: "), way + ": nothing goes out before: " + seen.told())
+  match seen.sent_under_new_key(r, me) {
+    Some(m) => ur_must(bytes_eq(m.prev_channel_msg_hash, zeros(32)), way + ": the message says so too")
+    None => panic(way + ": sent after it: " + seen.told())
+  }
+  let gone = ao_look(w, me, all, [r], [], keys=Some(keys), more=more, doing=lv_do(w, [link_ui::Cmd::RemovePerson(r.cid, maya.uid)]))
+  ao_says(gone.over(r), "你移出了苏明，聊天已结束", way + ": she is removed: " + gone.told())
+}
+
+test "a key kept from who made the chat: no box for them" (w : World) {
+  lv_kept_out(w, 270, "no box", false, fn(_r : AoRoom, _lin : AoPerson, _maya : AoPerson) -> Array[(String, String)] { [] })
+}
+
+test "a key kept from who made the chat: another key in their box" (w : World) {
+  lv_kept_out(w, 271, "another key", false, fn(r : AoRoom, lin : AoPerson, _maya : AoPerson) -> Array[(String, String)] {
+    lv_bad_box(r, lin, crypto::sha256("another key".to_bytes())).1
+  })
+}
+
+test "a key kept from who made the chat: one of their devices left out, on that device" (w : World) {
+  lv_kept_out(w, 272, "one device left out", true, fn(r : AoRoom, lin : AoPerson, _maya : AoPerson) -> Array[(String, String)] {
+    lv_bad_box(r, lin, r.keys[r.keys.length() - 1].1).1
+  })
+}
+
+/// Lin disconnects `lid`, and says he could not read message `anchor`, the last.
+fn lv_kick_unread(r : AoRoom, lin : AoPerson, lid : String, anchor : Int64) -> Unit {
+  ao_write(r, lin, lin.did, lin.sk_sign, 0L, "agent.kick", fn(p : RosterPayload) -> RosterPayload {
+    RosterPayload::{ ..p, link_id: lid, anchor_seq: Some(anchor), anchor_msg_hash: Some(zeros(32)) }
+  })
+}
+
+test "a message after one its writer could not read is no alarm to who can, if the list says so" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let all = [lin, maya, chen]
+  // what the list says of which message, and whether that covers the next one
+  for c in [(2L, true), (1L, false), (0L, false)] {
+    let (r, _, hers) = lv_room(273, lin, maya, chen)
+    ao_say(r, maya, "he cannot read this")
+    let home = ao_home(w, 273)
+    ao_look(w, maya, all, [r], [], home=home).sound()
+    let real = r.last[0]
+    if c.0 > 0L {
+      lv_kick_unread(r, lin, hers, c.0)
+    }
+    r.last[0] = zeros(32)
+    ao_say(r, lin, "after it")
+    ur_must(!bytes_eq(real, zeros(32)), "she can read it")
+    // read anew, and only what is new
+    for seen in [ao_look(w, maya, all, [r], []), ao_look(w, maya, all, [r], [], home=home, only_new=true)] {
+      let alarm = str_contains(seen.told(), "prev_channel_msg_hash mismatch at seq 3")
+      ur_must(alarm != c.1, "the list says it of message " + c.0.to_string() + ": " + seen.told())
+      if c.1 { ao_says(seen.said("after it"), "林小满", "and it is read") }
+    }
+    let _ = fs::remove_dir(w, home)
+  }
+}
+
+test "who comes back without the last message's hash sends after it only as the list says" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  for signed in [true, false] {
+    let (r, _, hers) = lv_room(274, lin, maya, chen)
+    ao_say(r, maya, "he cannot read this")
+    let (keys, _) = lv_bad_box(r, lin, zeros(32))
+    // (his other device made the change; or the change says what the message was, which it cannot know)
+    if signed { lv_kick_unread(r, lin, hers, 2L) } else { ao_admit(r, maya, ao_uuid(275), None, "Codex") }
+    let now = r.keys[r.keys.length() - 1]
+    keys.push(now)
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [], keys=Some(keys), doing=lv_do(w, [link_ui::Cmd::SendMessage(r.cid, ao_uuid(9374), "hello again")]))
+    // (one that does not say which message was last is refused)
+    let went = seen.notices.length() > 0 && str_contains("; " + seen.told(), "; sent; ")
+    ur_must(went == signed, "it goes out only then: " + seen.told())
+    match seen.sent(r) {
+      Some((after, m)) => if signed { ur_must(after == 2L && bytes_eq(m.prev_channel_msg_hash, zeros(32)), "after the last one, with zeros") }
+      None => ur_must(!signed, "it goes out")
+    }
+  }
+}
+
+test "one AI whose time is up that cannot be removed keeps no other in, and holds the message back" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let r = ao_room(276, lin, [maya])
+  for n in [976, 977, 978] {
+    let (pks, pkb) = ao_ai_keys(ao_uuid(n))
+    ao_write(r, maya, maya.did, maya.sk_sign, 0L, "agent.admit", fn(p : RosterPayload) -> RosterPayload {
+      RosterPayload::{ ..p, link_id: ao_uuid(n), pk_agent_sign: Some(pks), pk_agent_box: Some(pkb), expires_at_ms: Some(ao_t0 + 1000L) }
+    })
+    ao_link(r, ao_uuid(n), "active", "Codex")
+  }
+  ao_say(r, lin, "hello")
+  let to = fn(n : Int) -> String { "/links/" + ao_uuid(n) + "/disconnect" }
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], posts=[0, 503], doing=lv_do(w, [
+    link_ui::Cmd::SendMessage(r.cid, ao_uuid(9375), "held back"), link_ui::Cmd::SendMessage(r.cid, ao_uuid(9376), "goes out"),
+  ]))
+  let mut where_to = ""
+  for p in seen.posts { where_to = where_to + p.0.slice(53, p.0.length()) + " " }
+  ao_says(where_to, to(976) + " " + to(977) + " " + to(978) + " " + to(977) + " /envelopes ", seen.told())
+  ur_must(str_contains(seen.told(), "not sent: "), "the first is said not to be sent")
+  // another device was first: the list is read again
+  let beaten = ao_look(w, lin, [lin, maya, chen], [r], [], posts=[409], doing=lv_do(w, [link_ui::Cmd::SendMessage(r.cid, ao_uuid(9377), "goes out")]))
+  ao_says(beaten.changes(), "agent.kick agent.kick agent.kick agent.kick", beaten.told())
+  ur_must(!str_contains(beaten.told(), "not sent: "), "and it goes out")
+}
+
+test "an AI another device has disconnected meanwhile counts as disconnected" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let (r, _, hers) = lv_room(277, lin, maya, chen)
+  lv_kick_unread(r, lin, hers, 1L)
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [], doing=lv_do(w, [link_ui::Cmd::DisconnectLink(r.cid, hers)]))
+  ur_must(seen.changes() == "" && !str_contains(seen.told(), "失败") && str_contains(seen.told(), "已断开"), "nothing is sent, and it is said to be done: " + seen.told())
+}
+
+test "who came in by the link is told of in their place, and reads what is said from then on" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let r = ao_room(278, lin, [])
+  let (join_id, at) = (ao_uuid(979), ao_t0 + 1L)
+  let keys = match link_core::derive_join_link_keys(crypto::sha256("lv-link".to_bytes())) { Ok(k) => k; Err(_) => panic("keys") }
+  let put = fn(by : AoPerson, kind : link_core::RosterEntryKind, epoch : Int64, p : link_core::RosterPayload) -> Unit {
+    let e = match link_core::sign_roster_entry(link_core::RosterEntry::{
+      channel_id: r.cid, roster_seq: r.entries.length().to_int64(), prev_hash: r.head[0], kind: kind, epoch_id: epoch,
+      actor_kind: link_core::RosterActorKind::Device, actor_root_id: by.root, actor_id: by.did, actor_keychain_seq: 0L, payload: p,
+      created_at_ms: at + epoch, sig: Bytes::new(0),
+    }, by.sk_sign) { Ok(v) => v; Err(e) => panic(link_core::core_error_message(e)) }
+    let raw = match link_core::roster_entry_to_cbor_bytes(e, true) { Ok(b) => b; Err(_) => panic("wire") }
+    r.head[0] = crypto::sha256(raw)
+    r.entries.push(json::Json::obj([
+      ("roster_seq", json::Json::int(e.roster_seq)), ("prev_hash", json::Json::str(b64url_encode(e.prev_hash))), ("entry_hash", json::Json::str(b64url_encode(r.head[0]))),
+      ("kind", json::Json::str(kind.as_str())), ("epoch_id", json::Json::int(epoch)), ("entry_b64", json::Json::str(b64url_encode(raw))),
+    ]))
+  }
+  let card_box = fn(k : Bytes, epoch : Int64) -> Option[Bytes] {
+    match link_core::seal_join_card_key(k, r.cid, epoch, join_id, crypto::sha256("lv-nonce".to_bytes()).slice(0, 24), keys.card_key) { Ok(b) => Some(b); Err(_) => panic("box") }
+  }
+  let k1 = r.keys[0].1
+  put(lin, link_core::RosterEntryKind::JoinOpen, 1L, link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(), join_id: Some(join_id), pk_join: Some(keys.pk_join), expires_at_ms: Some(at + 86400000L),
+    card_hash: Some(crypto::sha256("lv-card".to_bytes())), card_key_box: card_box(k1, 1L), epoch_key_commit: Some(ao_ok(compute_epoch_key_commit_str(r.cid, 1L, k1))),
+  })
+  let k2 = crypto::sha256("lv-k2".to_bytes())
+  let sig = match link_core::sign_member_join(keys.sign_seed, r.cid, join_id, maya.uid, maya.root) { Ok(s) => s; Err(_) => panic("sig") }
+  put(maya, link_core::RosterEntryKind::MemberJoin, 2L, link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(), join_id: Some(join_id), member_user_id: Some(maya.uid), member_root_id: Some(maya.root), member_name: Some("苏明"),
+    join_sig: Some(sig), card_key_box: card_box(k2, 2L), epoch_key_commit: Some(ao_ok(compute_epoch_key_commit_str(r.cid, 2L, k2))),
+    anchor_seq: Some(0L), anchor_msg_hash: Some(zeros(32)),
+  })
+  r.epoch[0] = 2L
+  r.keys.push((2L, k2))
+  r.active.push(maya)
+  ao_admit(r, maya, ao_uuid(980), None, "Codex")
+  ao_say(r, lin, "hello")
+  let his = ao_look(w, lin, [lin, maya, chen], [r], [])
+  his.sound()
+  ao_says(his.rows(), "0 苏明进来了 | 0 苏明的 AI 来了", "he is told")
+  let hers = ao_look(w, maya, [lin, maya, chen], [r], [], keys=Some([(2L, k2), r.keys[2]]))
+  hers.sound()
+  ao_says(hers.rows(), "0 我的 AI 来了", "she is not told of herself")
+  ao_says(hers.said("hello"), "林小满", "and reads on")
+}

@@ -1,0 +1,311 @@
+// What a chat says besides its messages: that somebody or their AI came, was removed or left, and that the chat is over.
+//
+// - Where, when and by whom is read from the signed list, never from the relay.
+// - A chat is over when somebody left it and one person remains, or when I am out of it. The relay answers nothing more to
+//   whoever is out, so what they are told rests on what this device read before.
+
+import "json"
+import "link_core"
+import "link_ui"
+
+let AI_NAME : String = "ai:"
+
+/// What the AIs of a room called themselves first, by link: kept on this device, so that a later read of only what is new
+/// says the same. `heard` is from the messages of this read.
+fn ai_names_native(world : World, home_dir : String, channel_id : String, ais : Array[RoomAi], heard : Array[(String, String)]) -> Array[(String, String)] {
+  let kept = load_room_names_native(world, home_dir, channel_id)
+  let out : Array[(String, String)] = []
+  let fresh : Array[(String, String)] = []
+  for a in ais {
+    let mut name = name_of_native(kept, AI_NAME + a.link_id)
+    if name.length() == 0 {
+      name = name_of_native(heard, a.link_id)
+      if name.length() == 0 && a.mine {
+        name = match my_invite_native(world, home_dir, channel_id, a.link_id) { Some((lbl, _)) => lbl; None => "" }
+      }
+      if name.length() > 0 {
+        fresh.push((AI_NAME + a.link_id, name))
+      }
+    }
+    out.push((a.link_id, name))
+  }
+  keep_names_native(world, home_dir, channel_id, fresh, kept)
+  out
+}
+
+/// The first name under `key`, or nothing.
+fn name_of_native(names : Array[(String, String)], key : String) -> String {
+  for n in names {
+    if n.0 == key {
+      return n.1
+    }
+  }
+  ""
+}
+
+/// What this device last read somebody of a room to be called.
+fn name_kept_native(names : Array[(String, String)], root : Bytes) -> String {
+  name_or_somebody_native(name_of_native(names, b64url_encode(root)))
+}
+
+/// What somebody is called in a line about what they did: as in the room, and once they left by their name alone.
+fn doer_native(people : Array[RoomPerson], root : Bytes) -> String {
+  match person_by_root_native(people, root) {
+    Some(p) => if p.here { p.name } else if p.said.length() > 0 { p.said } else { SOMEBODY }
+    None => SOMEBODY
+  }
+}
+
+/// The change that ended the chat for the one who is still in it.
+fn over_move_native(roster : VerifiedRoster) -> Option[ListMove] {
+  if roster.core_roster.members.length() != 1 {
+    return None
+  }
+  let mut out : Option[ListMove] = None
+  for m in roster.moves {
+    if m.kind is link_core::RosterEntryKind::MemberRemove {
+      out = Some(m)
+    }
+  }
+  out
+}
+
+fn over_line_native(roster : VerifiedRoster, people : Array[RoomPerson], my_root : Bytes) -> String {
+  match over_move_native(roster) {
+    Some(m) => person_gone_native(m, people, my_root) + "，聊天已结束"
+    None => ""
+  }
+}
+
+fn person_gone_native(m : ListMove, people : Array[RoomPerson], my_root : Bytes) -> String {
+  if bytes_eq(m.by, m.member_root) {
+    doer_native(people, m.member_root) + "离开了"
+  } else {
+    (if bytes_eq(m.by, my_root) { "你" } else { doer_native(people, m.by) }) + "移出了" + doer_native(people, m.member_root)
+  }
+}
+
+/// Whose AI it is and what it is called, `mine` as I am called there.
+fn ai_called_native(a : RoomAi, whose : String, name : String, people : Array[RoomPerson], mine : String) -> String {
+  if a.mine {
+    mine + "的 " + ai_name_native(name, people)
+  } else if whose.length() > 0 {
+    whose + "的 " + ai_name_native(name, people)
+  } else {
+    "AI"
+  }
+}
+
+fn ai_gone_native(m : ListMove, a : RoomAi, name : String, people : Array[RoomPerson], my_root : Bytes) -> String {
+  let its = if a.owner_root.length() == 32 { doer_native(people, a.owner_root) } else { "" }
+  if a.expires_at_ms > 0L && m.at_ms >= a.expires_at_ms {
+    // Its time was up: whose device wrote that down says nothing.
+    return ai_called_native(a, its, name, people, "我") + " 离开了"
+  }
+  let by_me = bytes_eq(m.by, my_root)
+  let whose = if !by_me && bytes_eq(a.owner_root, m.by) { "自己" } else { its }
+  let which = if whose.length() == 0 { "一个 AI" } else { ai_called_native(a, whose, name, people, "你") }
+  (if by_me { "你" } else { doer_native(people, m.by) }) + "移出了" + which
+}
+
+/// The rows of a chat, all of them at each read (one already shown is only said again). `read` are the messages of this
+/// read, up to `tail`.
+///
+/// A row stands after the message its signer said was last, but never after one the relay took later than the change, and
+/// never before an earlier change.
+fn list_rows_native(
+  channel_id : String,
+  roster : VerifiedRoster,
+  ais : Array[RoomAi],
+  people : Array[RoomPerson],
+  ai_names : Array[(String, String)],
+  my_root : Bytes,
+  my_uid : String,
+  from_epoch : Int64,
+  read : Array[json::Json],
+  tail : Int64,
+  now_ms : Int64,
+) -> Array[link_ui::ChatMessage] {
+  let end = match over_move_native(roster) { Some(m) => m.seq; None => roster.roster_seq + 1L }
+  let out : Array[link_ui::ChatMessage] = []
+  let mut above = 0L
+  for m in roster.moves {
+    if m.seq >= end {
+      break
+    }
+    let mut after = if m.anchor < tail { m.anchor } else { tail }
+    for e in read {
+      let seq = e.get_i64("seq").unwrap_or(0L)
+      if e.get_i64("epoch_id").unwrap_or(0L) >= m.epoch && seq <= after {
+        after = seq - 1L
+      }
+    }
+    if after < above {
+      after = above
+    }
+    above = after
+    // (who was not in the chat then is not told)
+    if m.epoch < from_epoch || !was_user_member_in_epoch_native(roster, my_uid, m.epoch) {
+      continue
+    }
+    let words = match (m.kind, find_room_ai_native(ais, channel_id, m.link_id)) {
+      (link_core::RosterEntryKind::AgentAdmit, Some(a)) => ai_called_native(a, a.owner, name_of_native(ai_names, a.link_id), people, "我") + " 来了"
+      (link_core::RosterEntryKind::AgentKick, Some(a)) => ai_gone_native(m, a, name_of_native(ai_names, a.link_id), people, my_root)
+      (link_core::RosterEntryKind::MemberJoin, _) if !bytes_eq(m.member_root, my_root) => doer_native(people, m.member_root) + "进来了"
+      (link_core::RosterEntryKind::MemberRemove, _) => person_gone_native(m, people, my_root)
+      _ => continue
+    }
+    out.push(link_ui::ChatMessage::{
+      channel_id: channel_id,
+      seq: after,
+      row: m.seq,
+      epoch_id: m.epoch,
+      sender_kind: link_ui::SenderKind::AppSystem,
+      attribution: "系统",
+      body: words,
+      sent_at_ms: said_at_native(m.at_ms, now_ms),
+      speaker_role: link_ui::SpeakerRole::SystemNote,
+      speaker_name: "系统",
+      agent_status_tag: "",
+    })
+  }
+  out
+}
+
+/// Whether the relay says I am out of a chat, by its answer alone: 404 with `not_found`, and never a failure, which
+/// changes nothing. Gives `membership_ended` with it, if the relay tells how (`left` or `removed`).
+fn out_of_native(world : World, cfg : RelayConfig, channel_id : String) -> Option[String] {
+  let (st, body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/api/v1/channels/" + channel_id, body_json: "" })
+  if st != 404 || parse_error_code(body) != "not_found" {
+    return None
+  }
+  Some(match json::parse(body) { Ok(j) => j.get_str("membership_ended").unwrap_or(""); Err(_) => "" })
+}
+
+/// What ended a chat I am out of (empty: I may well be in it). Who ended it is said only where the relay tells that I was
+/// removed: only the one who made a chat removes others, and their name is the one this device last read.
+fn over_when_out_native(world : World, cfg : RelayConfig, channel_id : String) -> String {
+  let how = match out_of_native(world, cfg, channel_id) { Some(h) => h; None => return "" }
+  let told = kept_over_native(kept_chats_native(world, cfg.home_dir), channel_id)
+  if told.length() > 0 {
+    return told
+  }
+  if how == "left" {
+    return "你离开了这个聊天"
+  }
+  let (maker, _, _) = load_channel_roster_anchor_native(world, cfg.home_dir, channel_id)
+  match maker {
+    Some(root) if how == "removed" && !bytes_eq(root, my_root_native(world, cfg.home_dir)) => {
+      name_kept_native(load_room_names_native(world, cfg.home_dir, channel_id), root) + "结束了这个聊天"
+    }
+    _ => "这个聊天已结束"
+  }
+}
+
+/// The chats this device knew at the last sync.
+fn kept_chats_native(world : World, home_dir : String) -> Array[json::Json] {
+  match load_json_state_checked(world, home_dir, "channels_summary") {
+    Ok(Some(j)) => j.get_array("channels").unwrap_or([])
+    _ => []
+  }
+}
+
+fn kept_over_native(kept : Array[json::Json], channel_id : String) -> String {
+  for k in kept {
+    if k.get_str("channel_id").unwrap_or("") == channel_id {
+      return k.get_str("over").unwrap_or("")
+    }
+  }
+  ""
+}
+
+/// A chat as it was kept, unless it is not to be shown: withdrawn, or a temporary one past its time.
+fn kept_chat_native(item : json::Json, now_ms : Int64) -> Option[link_ui::ChannelRecoverability] {
+  let cid = item.get_str("channel_id").unwrap_or("")
+  let st = str_trim(item.get_str("status").unwrap_or("active"))
+  if cid.length() == 0 || st == "disconnected" || st == "revoked" || st == "closed" {
+    return None
+  }
+  let mode = link_ui::parse_channel_mode(item.get_str("mode").unwrap_or("persistent"))
+  let exp_ms = item.get_i64("expires_at_ms").unwrap_or(0L)
+  if mode == link_ui::ChannelMode::Ephemeral && exp_ms > 0L && now_ms >= exp_ms {
+    return None
+  }
+  let cur_ep = item.get_i64("current_epoch").unwrap_or(1L)
+  let rec_ep = item.get_i64("recoverable_from_epoch").unwrap_or(cur_ep)
+  let name = item.get_str("channel_name").unwrap_or("")
+  Some(link_ui::ChannelRecoverability::{
+    channel_id: cid,
+    channel_name: if name.length() > 0 { name } else { short_id(cid) },
+    current_epoch: cur_ep,
+    recoverable_from_epoch: rec_ep,
+    recoverable: item.get_bool("recoverable").unwrap_or(rec_ep <= 1L),
+    status_note: "离线缓存",
+    mode: mode,
+    expires_at_ms: exp_ms,
+    promote_state: parse_promote_state(item.get_str("promote_state").unwrap_or("none")),
+    peer_user_id: item.get_str("peer_user_id").unwrap_or(""),
+    peer_handle: item.get_str("peer_handle").unwrap_or(""),
+    peer_display_name: item.get_str("peer_display_name").unwrap_or(""),
+    peer_is_friend: item.get_bool("peer_is_friend").unwrap_or(false),
+    over: item.get_str("over").unwrap_or(""),
+  })
+}
+
+/// The chats this device knows that the relay's list leaves out. One stays as it was until the relay says I am out of it.
+fn chats_out_of_native(world : World, cfg : RelayConfig, kept : Array[json::Json], listed : Array[json::Json], now_ms : Int64) -> Array[link_ui::ChannelRecoverability] {
+  let there : Array[String] = []
+  for l in listed {
+    there.push(l.get_str("channel_id").unwrap_or(""))
+  }
+  let out : Array[link_ui::ChannelRecoverability] = []
+  for item in kept {
+    match kept_chat_native(item, now_ms) {
+      Some(ch) if !str_in_array(there, ch.channel_id) => {
+        out.push(if ch.over.length() > 0 { ch } else { link_ui::ChannelRecoverability::{ ..ch, over: over_when_out_native(world, cfg, ch.channel_id) } })
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+/// Keeps what ended a chat, or that it goes on, for a page opened anew.
+fn keep_over_native(world : World, home_dir : String, channel_id : String, over : String) -> Unit {
+  if home_dir.length() == 0 {
+    return ()
+  }
+  let _ = rmw_json_state_locked_native(world, home_dir, "channels_summary", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let was = match cur? { Some(j) => j; None => json::Json::obj([]) }
+    let items : Array[json::Json] = []
+    let mut found = false
+    for it in was.get_array("channels").unwrap_or([]) {
+      if it.get_str("channel_id").unwrap_or("") != channel_id {
+        items.push(it)
+        continue
+      }
+      found = true
+      if it.get_str("over").unwrap_or("") == over {
+        return Ok(JsonRmwOp::Keep)
+      }
+      let fields : Array[(String, json::Json)] = []
+      match it.as_obj() {
+        Some(obj) => { for f in obj.entries() { if f.0 != "over" { fields.push(f) } } }
+        None => ()
+      }
+      fields.push(("over", json::Json::str(over)))
+      items.push(json::Json::obj(fields))
+    }
+    if !found {
+      if over.length() == 0 {
+        return Ok(JsonRmwOp::Keep)
+      }
+      items.push(json::Json::obj([("channel_id", json::Json::str(channel_id)), ("over", json::Json::str(over))]))
+    }
+    Ok(JsonRmwOp::Write(json::Json::obj([
+      ("version", json::Json::int(1L)),
+      ("synced_at_ms", json::Json::int(was.get_i64("synced_at_ms").unwrap_or(0L))),
+      ("channels", json::Json::arr(items)),
+    ])))
+  })
+}
