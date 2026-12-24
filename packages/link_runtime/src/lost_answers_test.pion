@@ -293,18 +293,19 @@ test "what is not sent is sealed on this device, shown with no network, and gone
   })
 }
 
-/// The same chat with an AI that waits to be let in on Lin's invite. `state`: of its link.
-fn la_knock(w : World, n : Int, fates : Array[(String, Int)], act : (RelayConfig, AoRoom, String, LaHeard, (link_ui::Ev) -> Unit) -> Unit, state~ : String = "pending_redeem", ends~ : Int64 = 0L, more~ : (AoRoom, String) -> Unit = fn(_r : AoRoom, _l : String) -> Unit {}) -> AoSeen {
+/// The same chat with an AI that waits to be let in on Lin's invite. `state`: of its link; `mine`: made by this device.
+fn la_knock(w : World, n : Int, fates : Array[(String, Int)], act : (RelayConfig, AoRoom, String, LaHeard, (link_ui::Ev) -> Unit) -> Unit, state~ : String = "pending_redeem", ends~ : Int64 = 0L, mine~ : Bool = true, more~ : (AoRoom, String) -> Unit = fn(_r : AoRoom, _l : String) -> Unit {}) -> AoSeen {
   let (lin, maya, chen) = ao_people()
   let r = ao_room(n, lin, [maya])
   let lid = ao_uuid(n + 2000)
   let pk = la_waits(r, lid)
   let link = r.links[r.links.length() - 1]
   let _ = r.links.pop()
-  r.links.push(ao_with(ao_with(link, "state", json::Json::str(state)), "expires_at_ms", if ends > 0L { json::Json::int(ends) } else { json::Json::null() }))
+  let mode = if ends > 0L { "temporary" } else { "persistent" }
+  r.links.push(ao_with(ao_with(ao_with(link, "state", json::Json::str(state)), "link_mode", json::Json::str(mode)), "expires_at_ms", if ends > 0L { json::Json::int(ends) } else { json::Json::null() }))
   more(r, lid)
   ao_look(w, lin, [lin, maya, chen], [r], [], loses=fates, doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
-    let _ = ao_ok(record_link_invite_pin_full_native(w, cfg.home_dir, lid, r.cid, b64url_encode(pk), "Codex", "persistent", ends))
+    if mine { let _ = ao_ok(record_link_invite_pin_full_native(w, cfg.home_dir, lid, r.cid, b64url_encode(pk), "Codex", mode, ends)) }
     let heard = LaHeard::{ words: [] }
     act(cfg, r, lid, heard, la_heard(heard, take))
   }))
@@ -588,4 +589,69 @@ test "a message sent once more by hand is new, one asked about by itself is not"
     let again = what_waits_native(w, cfg.home_dir)
     debug_assert(again.length() == 1 && again[0] != first[0], "another")
   }).sound()
+}
+
+/// How long an invite was signed for, and what the relay says of it to a device of the same person that did not make it.
+struct LaEnd {
+  what : String
+  mode : String
+  signed : Int64
+  said_mode : String
+  said : Int64
+  /// when the AI has to leave by the signed list; below zero where it must not be let in
+  want : Int64
+}
+
+test "how long an AI stays is what was signed with its invite, whatever the relay says" (w : World) {
+  let now = clock_now_ms(w)
+  let hour = 3600000L
+  let (short, long) = (now + hour, now + 100L * hour)
+  let rows = [
+    LaEnd::{ what: "as it was signed", mode: "temporary", signed: short, said_mode: "temporary", said: short, want: short },
+    LaEnd::{ what: "made longer", mode: "temporary", signed: short, said_mode: "temporary", said: long, want: -1L },
+    LaEnd::{ what: "made shorter", mode: "temporary", signed: long, said_mode: "temporary", said: short, want: -1L },
+    LaEnd::{ what: "the end left out", mode: "temporary", signed: short, said_mode: "temporary", said: 0L, want: -1L },
+    LaEnd::{ what: "said to be for good", mode: "temporary", signed: short, said_mode: "persistent", said: 0L, want: -1L },
+    LaEnd::{ what: "said to be for good, the end as signed", mode: "temporary", signed: short, said_mode: "persistent", said: short, want: -1L },
+    LaEnd::{ what: "for a while, signed without an end", mode: "temporary", signed: 0L, said_mode: "temporary", said: 0L, want: -1L },
+    LaEnd::{ what: "for good", mode: "persistent", signed: 0L, said_mode: "persistent", said: 0L, want: 0L },
+    LaEnd::{ what: "for good, by an app that signed a year", mode: "persistent", signed: now + 31536000000L, said_mode: "persistent", said: 0L, want: 0L },
+    LaEnd::{ what: "for good, said to be for a while", mode: "persistent", signed: 0L, said_mode: "temporary", said: short, want: -1L },
+  ]
+  for i in 0..<rows.length() {
+    let row = rows[i]
+    let (lin, _, _) = ao_people()
+    let seen = la_knock(w, 990 + i, [], fn(cfg : RelayConfig, r : AoRoom, lid : String, heard : LaHeard, take : (link_ui::Ev) -> Unit) -> Unit {
+      handle_cmd_native(w, cfg, link_ui::Cmd::AdmitAgentLink(r.cid, lid), take)
+      let mut got = -1L
+      match fetch_channel_info_and_roster_typed_native(w, cfg, r.cid) {
+        Ok(p) => { for a in p.1.core_roster.agents { if a.link_id == lid { got = a.expires_at_ms } } }
+        Err(e) => panic(fetch_op_error_msg(e))
+      }
+      debug_assert(got == row.want, row.what + ": expected " + row.want.to_string() + ", got " + got.to_string() + ", told " + heard.take())
+    }, mine=false, more=fn(r : AoRoom, lid : String) -> Unit {
+      let pk = match crypto::ed25519_public_key(crypto::sha256(("la-invite-" + lid).to_bytes())) { Ok(p) => p; Err(_) => panic("invite key") }
+      let sig = ao_ok(sign_admission_cert_native(lin.sk_sign, r.cid, lid, row.mode, pk, lin.root, lin.did, ao_t0, row.signed))
+      let cert = ao_ok(admission_cert_signed_cbor_native(r.cid, ao_t0, row.signed, lin.did, lin.root, lid, row.mode, pk, sig))
+      let link = match r.links.pop() { Some(l) => l; None => panic("no link") }
+      let said = ao_with(ao_with(link, "link_mode", json::Json::str(row.said_mode)), "admission_cert_b64", json::Json::str(b64url_encode(cert)))
+      r.links.push(ao_with(said, "expires_at_ms", if row.said > 0L { json::Json::int(row.said) } else { json::Json::null() }))
+    })
+    debug_assert(la_posts(seen, "/admit") == (if row.want < 0L { 0 } else { 1 }), row.what + ": sent to the relay")
+  }
+}
+
+test "an invite for good is signed without an end, one for a while with the end the relay is told" (w : World) {
+  let seen = la_chat(w, 985, [], fn(_cfg : RelayConfig, r : AoRoom, _ai : String, _heard : LaHeard, does : (link_ui::Cmd) -> Unit) -> Unit {
+    does(link_ui::Cmd::CreateAgentLinkV3(r.cid, link_ui::LinkMode::Persistent, "Codex", 0L))
+    does(link_ui::Cmd::CreateAgentLinkV3(r.cid, link_ui::LinkMode::Temporary, "Codex", 3600000L))
+  })
+  let mut told = ""
+  for p in seen.posts {
+    if p.0.ends_with("/links") {
+      let cert = match link_core::decode_admission_cert_cbor(b64_decode_or_empty(p.1.get_str("admission_cert_b64").unwrap_or(""))) { Ok(c) => c; Err(_) => panic("certificate") }
+      told = told + cert.link_mode + (if cert.expires_at_ms == 0L { " no end" } else { " an end" }) + (if cert.expires_at_ms == p.1.get_i64("expires_at_ms").unwrap_or(0L) { ", as told; " } else { ", not as told; " })
+    }
+  }
+  ao_says(told, "persistent no end, as told; temporary an end, as told; ", "signed")
 }

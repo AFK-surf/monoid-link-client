@@ -1380,28 +1380,6 @@ pub fn record_link_invite_pin_full_native(
   })
 }
 
-pub fn record_link_invite_pin_meta_native(
-  w : World,
-  home_dir : String,
-  link_id : String,
-  channel_id : String,
-  pk_invite_b64 : String,
-  agent_label : String,
-  link_mode : String,
-) -> Result[Unit, String] {
-  record_link_invite_pin_full_native(w, home_dir, link_id, channel_id, pk_invite_b64, agent_label, link_mode, 0L)
-}
-
-pub fn record_link_invite_pin_native(
-  w : World,
-  home_dir : String,
-  link_id : String,
-  channel_id : String,
-  pk_invite_b64 : String,
-) -> Result[Unit, String] {
-  record_link_invite_pin_full_native(w, home_dir, link_id, channel_id, pk_invite_b64, "", "temporary", 0L)
-}
-
 pub fn lookup_link_invite_pin_full_native(
   w : World,
   home_dir : String,
@@ -1465,7 +1443,7 @@ pub fn lookup_link_invite_pin_native(
 /// Strict pinned verification for `/v1/ws` `link_pending_redeem` auto-admission:
 /// MUST read locally pinned `(channel_id, pk_invite, link_mode, expires_at_ms)` created with the invite;
 /// NEVER falls back to relay-supplied `pk_invite` or `admission_cert_b64`, rejects missing signatures,
-/// and refuses relay-mutated `link_mode` or `expires_at_ms` (or expired invites).
+/// and refuses relay-mutated `link_mode` or `expires_at_ms` (or expired invites). Gives when the AI has to leave.
 pub fn verify_auto_admit_pinned_delegation_full_native(
   w : World,
   home_dir : String,
@@ -1478,7 +1456,7 @@ pub fn verify_auto_admit_pinned_delegation_full_native(
   observed_link_mode : String,
   observed_expires_at_ms : Int64,
   now_ms : Int64,
-) -> Result[Unit, String] {
+) -> Result[Int64, String] {
   if delegation_b64.length() == 0 {
     return Err("DELEGATION_MISSING: link is missing delegation_b64")
   }
@@ -1492,14 +1470,8 @@ pub fn verify_auto_admit_pinned_delegation_full_native(
   if pin_ch != channel_id {
     return Err("DELEGATION_CHANNEL_MISMATCH: pinned invite belongs to another channel")
   }
-  let obs_mode = if observed_link_mode.length() > 0 { observed_link_mode } else { "temporary" }
-  if pin_mode != obs_mode {
-    return Err("DELEGATION_MODE_MISMATCH: relay link_mode=" + obs_mode + " differs from pinned link_mode=" + pin_mode)
-  }
-  if pin_expires != observed_expires_at_ms {
-    return Err("DELEGATION_EXPIRY_MISMATCH: relay expires_at_ms differs from locally pinned expiry")
-  }
-  if pin_expires > 0L && now_ms > 0L && now_ms >= pin_expires {
+  let ends_ms = invite_end_as_told_native(pin_mode, pin_expires, observed_link_mode, observed_expires_at_ms)?
+  if ends_ms > 0L && now_ms >= ends_ms {
     return Err("DELEGATION_EXPIRED: invite expired locally")
   }
   let pin_pk = b64url_decode(pin_pk_b64)?
@@ -1517,26 +1489,26 @@ pub fn verify_auto_admit_pinned_delegation_full_native(
     pk_agent_box,
     pin_pk,
   ) {
-    Ok(_) => Ok(())
+    Ok(_) => Ok(ends_ms)
     Err(e) => Err("DELEGATION_INVALID: " + link_core::core_error_message(e))
   }
 }
 
-pub fn verify_auto_admit_pinned_delegation_native(
-  w : World,
-  home_dir : String,
-  channel_id : String,
-  link_id : String,
-  pk_agent_sign : Bytes,
-  pk_agent_box : Bytes,
-  delegation_b64 : String,
-  delegation_sig_b64 : String,
-) -> Result[Unit, String] {
-  verify_auto_admit_pinned_delegation_full_native(
-    w, home_dir, channel_id, link_id, pk_agent_sign, pk_agent_box, delegation_b64, delegation_sig_b64, "temporary", 0L, 0L,
-  )
+/// When the AI has to leave by the signed `mode` and `ends_ms`; an error where the relay says otherwise.
+fn invite_end_as_told_native(mode : String, ends_ms : Int64, told_mode : String, told_ends_ms : Int64) -> Result[Int64, String] {
+  let told = if told_mode.length() > 0 { told_mode } else { "temporary" }
+  if mode != told {
+    return Err("DELEGATION_MODE_MISMATCH: relay link_mode=" + told + " differs from the signed " + mode)
+  }
+  match link_core::invite_end_ms(mode, ends_ms) {
+    Ok(end) if end == told_ends_ms => Ok(end)
+    Ok(_) => Err("DELEGATION_EXPIRY_MISMATCH: relay expires_at_ms differs from the signed one")
+    Err(e) => Err("DELEGATION_EXPIRY_MISMATCH: " + link_core::core_error_message(e))
+  }
 }
 
+/// The same for an invite that another device of mine made: by its signed certificate, as this one has no record of it.
+/// Gives when the AI has to leave.
 pub fn verify_admit_delegation_native(
   w : World,
   home_dir : String,
@@ -1548,13 +1520,15 @@ pub fn verify_admit_delegation_native(
   delegation_sig_b64 : String,
   admission_cert_b64 : String,
   member_kcs : Array[(String, VerifiedKeychain)],
+  observed_link_mode : String,
+  observed_expires_at_ms : Int64,
   now_ms : Int64,
-) -> Result[Unit, String] {
+) -> Result[Int64, String] {
   if delegation_b64.length() == 0 {
     return Err("DELEGATION_MISSING: link is missing delegation_b64")
   }
-  let trusted_pk_invite = match lookup_link_invite_pin_native(w, home_dir, link_id) {
-    Some((pin_ch, pin_pk_b64)) => {
+  let (trusted_pk_invite, mode, signed_end_ms) = match lookup_link_invite_pin_full_native(w, home_dir, link_id) {
+    Some((pin_ch, pin_pk_b64, pin_mode, pin_expires)) => {
       if pin_ch != channel_id {
         return Err("DELEGATION_CHANNEL_MISMATCH: pinned invite belongs to another channel")
       }
@@ -1562,7 +1536,7 @@ pub fn verify_admit_delegation_native(
       if pin_pk.length() != 32 {
         return Err("DELEGATION_BAD_PIN: pinned pk_invite is not 32 bytes")
       }
-      pin_pk
+      (pin_pk, pin_mode, pin_expires)
     }
     None => {
       if admission_cert_b64.length() == 0 {
@@ -1595,9 +1569,10 @@ pub fn verify_admit_delegation_native(
         Ok(_) => ()
         Err(e) => return Err("DELEGATION_BAD_CERT: " + link_core::core_error_message(e))
       }
-      cert.pk_invite
+      (cert.pk_invite, cert.link_mode, cert.expires_at_ms)
     }
   }
+  let ends_ms = invite_end_as_told_native(mode, signed_end_ms, observed_link_mode, observed_expires_at_ms)?
   let del_bytes = b64url_decode(delegation_b64)?
   let sig_opt = if delegation_sig_b64.length() > 0 {
     Some(b64url_decode(delegation_sig_b64)?)
@@ -1613,7 +1588,7 @@ pub fn verify_admit_delegation_native(
     pk_agent_box,
     trusted_pk_invite,
   ) {
-    Ok(_) => Ok(())
+    Ok(_) => Ok(ends_ms)
     Err(e) => Err("DELEGATION_INVALID: " + link_core::core_error_message(e))
   }
 }
