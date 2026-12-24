@@ -1,0 +1,670 @@
+// Deterministic ui::Tester, sanitizer, protocol spec, and native UI audit tests.
+
+import "desktop_audit"
+import "mobile_audit"
+import "ui"
+import "view"
+
+test "sanitize_preview_text strips bidi and control characters and caps length" {
+  let dirty = "Amount: $1.00\u{202E}\u{2066}\u{200F}\n\r\t\u{0000}FAKE"
+  let clean = sanitize_preview_text(dirty, 512)
+  debug_assert(!clean.contains("\u{202E}"), "RLO stripped")
+  debug_assert(!clean.contains("\u{2066}"), "LRI stripped")
+  debug_assert(!clean.contains("\u{200F}"), "RLM stripped")
+  debug_assert(!clean.contains("\n"), "newline stripped")
+  debug_assert(!clean.contains("\u{0000}"), "NUL stripped")
+  debug_assert(clean.contains("Amount: $1.00"), "visible text preserved")
+  debug_assert(sanitize_preview_text("abcdefghijklmnopqrstuvwxyz", 10).length() == 10, "length capped")
+}
+
+test "sanitize_preview_fields enforces v1.1 16-field limit and app_fact non-truncation" {
+  let raw : Array[PreviewField] = []
+  let mut i = 0
+  while i < 20 {
+    raw.push(PreviewField::{ label: "F\{i}", value: "V\{i}", source: .AgentArg })
+    i = i + 1
+  }
+  match sanitize_preview_fields_strict(raw) {
+    Err(e) => debug_assert(e == "invalid_preview", "17+ fields rejected")
+    Ok(_) => debug_assert(false, "expected invalid_preview on >16 fields")
+  }
+  let long_buf = StringBuilder::new()
+  let mut k = 0
+  while k < 520 {
+    long_buf.write_string("a")
+    k = k + 1
+  }
+  let long_val = long_buf.to_string()
+  match sanitize_preview_fields_strict([
+    PreviewField::{ label: "Memo", value: long_val, source: .AppFact },
+  ]) {
+    Err(e) => debug_assert(e == "invalid_preview", "oversized app_fact rejected loudly")
+    Ok(_) => debug_assert(false, "expected invalid_preview on oversized app_fact")
+  }
+  match sanitize_preview_fields_strict([
+    PreviewField::{ label: "Note", value: long_val, source: .AgentArg },
+  ]) {
+    Ok(fs) => debug_assert(fs[0].value.contains("…[truncated]"), "oversized agent_arg marked truncated")
+    Err(_) => debug_assert(false, "expected truncated agent_arg")
+  }
+}
+
+test "integer countdown and minor amount formatting" {
+  debug_assert(format_minor_amount(250000L, "USD") == "USD 2500.00", "250000 cents")
+  debug_assert(format_minor_amount(505L, "EUR") == "EUR 5.05", "leading zero cents")
+  debug_assert(countdown_label(1000L, 1000L) == "已到期", "exact expiry")
+  debug_assert(countdown_label(522000L, 0L) == "08:42 剩余", "8m42s left")
+  debug_assert(countdown_label(1797894000742L, 0L) == "时间同步中", "unix deadline with zero clock never shows bogus minutes")
+  debug_assert(countdown_label(1797894000742L, 1797893403742L) == "09:57 剩余", "unix deadline with live clock formats accurately")
+  let sn34 = format_safety_number_3x4(demo_snapshot().safety_number)
+  debug_assert(sn34.contains("48291 03746 81529 60417\n"), "row 1 of 3x4 safety number")
+  debug_assert(sn34.contains("\n92163 48720 15938 64027"), "row 3 of 3x4 safety number")
+}
+
+test "worker HTTP specs target canonical /api/v1 routes including monoid auth exchange" {
+  let demo_v = "monoid_link_demo_verifier_0123456789abcdef0"
+  debug_assert(demo_v.length() == 43, "verifier length must be 43 base64url chars")
+  match cmd_http_spec(Cmd::ExchangeMonoidIdentity("idjwt_123", demo_v)) {
+    Some(spec) => {
+      debug_assert(spec.method == "POST", "POST monoid auth")
+      debug_assert(spec.path == "/api/v1/auth/monoid", "monoid auth route")
+      debug_assert(spec.body_json == "{\"identity_token\":\"idjwt_123\",\"verifier\":\"\{demo_v}\"}", "monoid auth JSON body")
+    }
+    None => debug_assert(false, "expected monoid auth spec")
+  }
+  debug_assert(cmd_http_spec(Cmd::ExchangeMonoidIdentity("", demo_v)).is_none(), "empty identity token rejected")
+  debug_assert(cmd_http_spec(Cmd::ExchangeMonoidIdentity("idjwt_123", "short")).is_none(), "short verifier rejected")
+  match cmd_http_spec(Cmd::DisconnectLink("ch-1", "lnk-1")) {
+    Some(spec) => {
+      debug_assert(spec.method == "POST", "POST disconnect")
+      debug_assert(spec.path == "/api/v1/channels/ch-1/links/lnk-1/disconnect", "disconnect route")
+      debug_assert(spec.body_json == "", "must never fabricate empty roster_entries")
+    }
+    None => debug_assert(false, "expected disconnect spec")
+  }
+  match cmd_http_spec(Cmd::DecideApproval("ch-real-1", "chg-1", true)) {
+    Some(spec) => {
+      debug_assert(spec.path == "/api/v1/channels/ch-real-1/envelopes", "parameterized approval channel")
+      debug_assert(!spec.path.contains("app-audit"), "no hardcoded app-audit")
+    }
+    None => debug_assert(false, "expected decide spec")
+  }
+  match cmd_http_spec(Cmd::QueryOutcome("ch-real-1", "req-1")) {
+    Some(spec) => {
+      debug_assert(spec.path == "/api/v1/channels/ch-real-1/envelopes?after_seq=0&limit=50", "parameterized outcome channel")
+    }
+    None => debug_assert(false, "expected query spec")
+  }
+  debug_assert(cmd_http_spec(Cmd::DecideApproval("", "chg-1", true)).is_none(), "empty channel rejected")
+  debug_assert(cmd_http_spec(Cmd::QueryOutcome("", "req-1")).is_none(), "empty channel rejected")
+  match cmd_http_spec(Cmd::LookupHandle("@Maya")) {
+    Some(spec) => {
+      debug_assert(spec.method == "GET", "GET lookup")
+      debug_assert(spec.path == "/api/v1/users/lookup?handle=maya", "normalized lookup handle")
+    }
+    None => debug_assert(false, "expected lookup spec")
+  }
+  match cmd_http_spec(Cmd::PromoteChannel("ch-eph-1")) {
+    Some(spec) => {
+      debug_assert(spec.method == "POST", "POST promote")
+      debug_assert(spec.path == "/api/v1/channels/ch-eph-1/promote", "promote route")
+    }
+    None => debug_assert(false, "expected promote spec")
+  }
+  let ws = build_ws_auth_frame("tok-123", ["ch-1", "ch-2"])
+  debug_assert(ws.contains("\"v\":1"), "ws v1 schema")
+  debug_assert(ws.contains("\"type\":\"auth\""), "ws auth type")
+  debug_assert(ws.contains("\"ch-1\""), "ws channel 1")
+}
+
+test "default views start in honest empty live state without demo fixtures" {
+  let w_d = ui::Worker::inline(handle_cmd_pure)
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_desktop_view(root, w_d) },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  debug_assert(td.find("lin@example.com").is_none(), "desktop default has no demo email")
+  debug_assert(td.find("INV-2026-0412").is_none(), "desktop default has no demo invoice")
+  debug_assert(td.find("48291 03746").is_none(), "desktop default has no demo safety number")
+  desktop_audit::assert_desktop_native(td, label="desktop_empty")
+  w_d.close()
+  td.dispose()
+
+  for android in [false, true] {
+    let w_m = ui::Worker::inline(handle_cmd_pure)
+    let tm = ui::Tester::tree(
+      fn(root : view::View) -> Unit { build_mobile_view(root, w_m, android=android) },
+      w=390.0,
+      h=844.0,
+      platform=if android { 2 } else { 1 },
+    )
+    debug_assert(tm.find("lin@example.com").is_none(), "mobile default has no demo email")
+    debug_assert(tm.find("INV-2026-0412").is_none(), "mobile default has no demo invoice")
+    debug_assert(tm.find("48291 03746").is_none(), "mobile default has no demo safety number")
+    mobile_audit::assert_mobile_native(tm, label=if android { "mobile_empty_android" } else { "mobile_empty_ios" }, android=android)
+    w_m.close()
+    tm.dispose()
+  }
+}
+
+test "desktop views pass lg audits, show security alerts, and open honest disconnect dialog" {
+  let base = demo_snapshot()
+  let alerted = UiSnapshot::{
+    ..base,
+    trust_break_alert: true,
+    trust_break_detail: "peer root changed",
+    fork_alert: true,
+    integrity_detail: "fork detected",
+  }
+  let tabs : Array[SurfaceTab] = [.Chats, .Friends]
+  for dark in [false, true] {
+    for tab in tabs {
+      let worker = ui::Worker::inline(handle_cmd_pure)
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          build_desktop_view(root, worker, initial_tab=tab, initial_dark=dark, initial_snapshot=alerted)
+        },
+        w=1280.0,
+        h=800.0,
+        theme=ui::Theme::light,
+      )
+      desktop_audit::assert_desktop_native(t, label="desktop")
+
+      if tab == SurfaceTab::Chats {
+        debug_assert(t.find("对方身份有变化").is_some(), "trust-break alert shown")
+        debug_assert(t.find("消息顺序异常").is_some(), "fork alert shown")
+        t.click(view::Role::Button, label="断开 我的 Claude")
+        t.frame(ms=16.0)
+        debug_assert(t.find("断开后，你的 AI 看不到后面的新消息（之前看过的收不回）").is_some(), "honest disconnect dialog opened")
+        desktop_audit::assert_desktop_native(t, label="desktop_after_disconnect")
+      }
+      worker.close()
+      t.dispose()
+    }
+  }
+}
+
+test "account switch wipes all prior account caches" {
+  let before = demo_snapshot()
+  debug_assert(before.messages.length() > 0, "demo has messages")
+  debug_assert(before.links.length() > 0, "demo has links")
+  let after = reset_for_account_switch(before, "maya@example.com")
+  debug_assert(after.onboarding.account_email == "maya@example.com", "next email set")
+  debug_assert(!after.onboarding.account_signed_in, "signed-in cleared")
+  debug_assert(!after.onboarding.recovery_drill_passed, "drill cleared")
+  debug_assert(after.messages.length() == 0, "messages wiped")
+  debug_assert(after.approvals.length() == 0, "approvals wiped")
+  debug_assert(after.links.length() == 0, "links wiped")
+  debug_assert(after.friends.length() == 0, "friends wiped")
+  debug_assert(after.friend_requests.length() == 0, "friend requests wiped")
+  debug_assert(after.onboarding.channels.length() == 0, "channels wiped")
+  debug_assert(after.safety_number == "", "safety number wiped")
+  debug_assert(after.pending_invites.length() == 0, "invite token wiped")
+  debug_assert(!after.trust_break_alert, "trust break cleared")
+  debug_assert(!after.fork_alert, "fork alert cleared")
+}
+
+test "desktop narrow (960x720) views pass lg::assert_apple_ui and assert_no_nested_glass" {
+  let tabs : Array[SurfaceTab] = [.Chats, .Friends]
+  for tab in tabs {
+    let worker = ui::Worker::inline(handle_cmd_pure)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_desktop_view(root, worker, initial_tab=tab, initial_dark=false, initial_snapshot=demo_snapshot())
+      },
+      w=960.0,
+      h=720.0,
+      theme=ui::Theme::light,
+    )
+    desktop_audit::assert_desktop_native(t, label="desktop_narrow")
+    worker.close()
+    t.dispose()
+  }
+}
+
+test "mobile views pass mobile_audit::assert_mobile_native and assert_idle_quiet at 390pt and 1.3x" {
+  let tabs : Array[SurfaceTab] = [.Chats, .Friends]
+  for dark in [false, true] {
+    for scale in [1.0, 1.3] {
+      for android in [false, true] {
+        for tab in tabs {
+          let worker = ui::Worker::inline(handle_cmd_pure)
+          let t = ui::Tester::tree(
+            fn(root : view::View) -> Unit {
+              build_mobile_view(root, worker, initial_tab=tab, initial_dark=dark, type_scale=scale, android=android, initial_snapshot=demo_mobile_snapshot())
+            },
+            w=390.0,
+            h=844.0,
+            platform=if android { 2 } else { 1 },
+          )
+          mobile_audit::assert_mobile_native(t, label=if android { "mobile_android" } else { "mobile_ios" }, android=android)
+          mobile_audit::assert_idle_quiet(t, ms=1000.0, most=0, label="mobile_idle")
+          worker.close()
+          t.dispose()
+        }
+      }
+    }
+  }
+}
+
+test "hydration isolates channels, shows plain promote & security alerts, and wipes on switch" {
+  let handler = fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::RefreshAll => {
+        emit(Ev::HydrateClock(1999999477999L))
+        emit(Ev::HydrateAccount("lin@example.com", "root1234", 0L, true, true))
+        emit(Ev::HydrateProfile("lin", "林小满"))
+        emit(Ev::HydrateChannel(ChannelRecoverability::{
+          channel_id: "ch-live-1",
+          channel_name: "苏明",
+          current_epoch: 1L,
+          recoverable_from_epoch: 1L,
+          recoverable: true,
+          status_note: "synced",
+          mode: ChannelMode::Ephemeral,
+          expires_at_ms: 1999999999999L,
+          promote_state: PromoteState::PendingByPeer,
+          peer_user_id: "u-maya",
+          peer_handle: "maya",
+          peer_display_name: "苏明",
+          peer_is_friend: false,
+        }))
+        emit(Ev::HydrateMessage(ChatMessage::{
+          channel_id: "ch-live-1",
+          seq: 1L,
+          epoch_id: 1L,
+          sender_kind: .HumanDevice,
+          attribution: "我",
+          body: "hydrated-hello-msg",
+          time_label: "14:01",
+          join_divider_before: "",
+          speaker_role: SpeakerRole::MyHuman,
+          speaker_name: "我",
+          agent_status_tag: "",
+        }))
+        emit(Ev::HydrateMessage(ChatMessage::{
+          channel_id: "ch-other-2",
+          seq: 1L,
+          epoch_id: 1L,
+          sender_kind: .HumanDevice,
+          attribution: "对方",
+          body: "hidden-other-channel-msg",
+          time_label: "14:02",
+          join_divider_before: "",
+          speaker_role: SpeakerRole::PeerHuman,
+          speaker_name: "对方",
+          agent_status_tag: "",
+        }))
+        emit(Ev::HydrateTrustAlert(true, "root changed"))
+        emit(Ev::HydrateIntegrityAlert(true, false, "fork detected"))
+      }
+      Cmd::SwitchAccount(_) => emit(Ev::HydrateAccount("maya@example.com", "", 0L, false, false))
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  }
+
+  let w_ch = ui::Worker::inline(handler)
+  let t_ch = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_desktop_view(root, w_ch, initial_tab=.Chats) },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  w_ch.send(Cmd::RefreshAll)
+  t_ch.frame(ms=16.0)
+  debug_assert(t_ch.find("hydrated-hello-msg").is_some(), "hydrated message rendered")
+  debug_assert(t_ch.find("hidden-other-channel-msg").is_none(), "other channel message must NOT leak into active channel")
+  debug_assert(t_ch.find("对方想长期保留这段协作").is_some(), "peer promote banner rendered")
+  debug_assert(t_ch.find("对方身份有变化").is_some(), "hydrated trust alert rendered")
+  debug_assert(t_ch.find("消息顺序异常").is_some(), "hydrated fork alert rendered")
+  w_ch.send(Cmd::SwitchAccount("maya@example.com"))
+  t_ch.frame(ms=16.0)
+  debug_assert(t_ch.find("hydrated-hello-msg").is_none(), "HydrateAccount cleared message")
+  debug_assert(t_ch.find("对方身份有变化").is_none(), "HydrateAccount cleared trust alert")
+  debug_assert(t_ch.find("消息顺序异常").is_none(), "HydrateAccount cleared fork alert")
+  w_ch.close()
+  t_ch.dispose()
+}
+
+test "clipboard copy writes system clipboard and reports honest refusal" {
+  let w = ui::Worker::inline(handle_cmd_pure)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_desktop_view(root, w, initial_tab=.Chats) },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  w.send(Cmd::CopyInviteToken("mlk1_clip_test"))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(t.clipboard() == "mlk1_clip_test", "clipboard text written")
+  debug_assert(t.clipboard_writes() == 1, "single clipboard write")
+  debug_assert(t.find("已复制到剪贴板").is_some(), "success notice shown")
+
+  t.clipboard_refuses(true)
+  w.send(Cmd::CopyInviteToken("mlk1_refused"))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(t.find("剪贴板写入被拒绝").is_some(), "honest refusal notice shown")
+  debug_assert(t.clipboard() == "mlk1_clip_test", "previous clipboard preserved on refusal")
+  w.close()
+  t.dispose()
+}
+
+test "restored: multi-channel isolation and pre-admission link states on desktop and mobile" {
+  let mk_ch = fn(cid : String, name : String, peer_uid : String) -> ChannelRecoverability {
+    ChannelRecoverability::{
+      channel_id: cid,
+      channel_name: name,
+      current_epoch: 1L,
+      recoverable_from_epoch: 1L,
+      recoverable: true,
+      status_note: "进行中",
+      mode: ChannelMode::Ephemeral,
+      expires_at_ms: 0L,
+      promote_state: PromoteState::None,
+      peer_user_id: peer_uid,
+      peer_handle: "",
+      peer_display_name: name,
+      peer_is_friend: false,
+    }
+  }
+  let mk_msg = fn(cid : String, seq : Int64, body : String) -> ChatMessage {
+    ChatMessage::{
+      channel_id: cid,
+      seq: seq,
+      epoch_id: 1L,
+      sender_kind: SenderKind::HumanDevice,
+      attribution: "我",
+      body: body,
+      time_label: "seq \{seq}",
+      join_divider_before: "",
+      speaker_role: SpeakerRole::MyHuman,
+      speaker_name: "我",
+      agent_status_tag: "",
+    }
+  }
+  let mk_link = fn(cid : String, lid : String, state : AgentState) -> ActiveLink {
+    ActiveLink::{
+      link_id: lid,
+      channel_id: cid,
+      channel_name: cid,
+      is_app_link: false,
+      inviter_label: "我的 AI",
+      state: state,
+      epoch_id: if state == AgentState::Connected { 2L } else { 0L },
+      ttl_label: state.label(),
+      app_domain: "",
+      domain_verified: false,
+      token_preview: "chat_agent",
+      expires_at_ms: 0L,
+      agent_label: "我的 AI",
+      link_mode: LinkMode::Temporary,
+      owner_is_me: true,
+      owner_name: "我",
+    }
+  }
+  let sent : Array[(String, String)] = []
+  let h = fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::SendMessage(cid, _rid, body) => {
+        sent.push((cid, body))
+        emit(Ev::HydrateMessage(mk_msg(cid, 1L, body)))
+      }
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  }
+  let w = ui::Worker::inline(h)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_desktop_view(root, w, initial_tab=.Chats) },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  w.send(Cmd::RefreshAll)
+  t.frame(ms=16.0)
+  // Hydrate account and two isolated rooms
+  let base = empty_live_snapshot(DEFAULT_SERVER_URL, "desktop", "os_keyring")
+  let snap = UiSnapshot::{
+    ..base,
+    online: true,
+    ws_connected: true,
+    onboarding: OnboardingState::{
+      ..base.onboarding,
+      account_email: "lin@example.com",
+      account_signed_in: true,
+      handle: "lin",
+      display_name: "林小满",
+      channels: [mk_ch("ch-alpha", "alpha-room", "u-a"), mk_ch("ch-beta", "beta-room", "u-b")],
+    },
+    messages: [
+      mk_msg("ch-alpha", 1L, "alpha-secret-line"),
+      mk_msg("ch-alpha", 2L, "alpha-latest-preview"),
+      mk_msg("ch-beta", 1L, "beta-only-line"),
+      mk_msg("ch-beta", 2L, "beta-latest-preview"),
+    ],
+    links: [mk_link("ch-alpha", "lnk-wait", AgentState::WaitingRedeem)],
+  }
+  w.close()
+  t.dispose()
+
+  let w2 = ui::Worker::inline(h)
+  let t2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_desktop_view(root, w2, initial_tab=.Chats, initial_snapshot=snap) },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  t2.frame(ms=16.0)
+  debug_assert(t2.find("alpha-secret-line").is_some(), "ch-alpha shows alpha message")
+  debug_assert(t2.find("beta-only-line").is_none(), "ch-alpha isolates beta older body")
+  debug_assert(t2.find("待接入").is_some(), "U15 waiting redeem state visible, never shown as online")
+  debug_assert(t2.find("在线").is_none(), "U15 pre-admission link must not claim online")
+
+  t2.click(view::Role::Button, label="beta-room")
+  t2.frame(ms=16.0)
+  debug_assert(t2.find("beta-only-line").is_some(), "ch-beta shows beta message")
+  debug_assert(t2.find("alpha-secret-line").is_none(), "ch-beta isolates alpha message")
+  w2.close()
+  t2.dispose()
+}
+
+test "restored: channel draft isolation and account switch draft wipe" {
+  let d0 : Array[ChannelDraft] = []
+  let d1 = save_channel_draft(d0, "lin@example.com", "ch-alpha", "draft for alpha")
+  let d2 = save_channel_draft(d1, "lin@example.com", "ch-beta", "draft for beta")
+  let d3 = save_channel_draft(d2, "maya@example.com", "ch-alpha", "maya draft")
+  debug_assert(load_channel_draft(d3, "lin@example.com", "ch-alpha") == "draft for alpha", "lin alpha draft isolated")
+  debug_assert(load_channel_draft(d3, "lin@example.com", "ch-beta") == "draft for beta", "lin beta draft isolated")
+  debug_assert(load_channel_draft(d3, "maya@example.com", "ch-alpha") == "maya draft", "account alpha draft isolated")
+  let d4 = prune_drafts_to_channels(d3, "lin@example.com", [
+    ChannelRecoverability::{
+      channel_id: "ch-other",
+      channel_name: "other",
+      current_epoch: 1L,
+      recoverable_from_epoch: 1L,
+      recoverable: true,
+      status_note: "",
+      mode: ChannelMode::Ephemeral,
+      expires_at_ms: 0L,
+      promote_state: PromoteState::None,
+      peer_user_id: "",
+      peer_handle: "",
+      peer_display_name: "",
+      peer_is_friend: false,
+    },
+  ])
+  debug_assert(load_channel_draft(d4, "lin@example.com", "ch-alpha") == "", "removed channel draft pruned")
+  debug_assert(load_channel_draft(d4, "lin@example.com", "ch-beta") == "", "removed beta draft pruned")
+  debug_assert(load_channel_draft(d4, "maya@example.com", "ch-alpha") == "", "removed channel draft pruned across accounts")
+  let d5 = clear_channel_draft(d3, "lin@example.com", "ch-alpha")
+  debug_assert(load_channel_draft(d5, "lin@example.com", "ch-alpha") == "", "cleared lin alpha draft")
+  debug_assert(load_channel_draft(d5, "maya@example.com", "ch-alpha") == "maya draft", "other account draft preserved")
+}
+
+test "restored: invite scoping, expiry pruning, and live reconciliation" {
+  let now = 1797893400000L
+  let base = demo_snapshot()
+  let ch_alpha = ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: "ch-alpha", channel_name: "alpha" }
+  let ch_beta = ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: "ch-beta", channel_name: "beta" }
+  let link_a = ActiveLink::{ ..base.links[0], link_id: "lnk-a", channel_id: "ch-alpha", state: AgentState::WaitingRedeem, expires_at_ms: now + 60000L }
+  let link_done = ActiveLink::{ ..base.links[0], link_id: "lnk-done", channel_id: "ch-alpha", state: AgentState::Connected, expires_at_ms: now + 60000L }
+  let inv0 : Array[ChannelInviteCmd] = []
+  let inv1 = upsert_pending_invite(inv0, [link_a, link_done], "ch-alpha", "lnk-a", "monoid-link join mlk1_a", now + 60000L, now)
+  let inv2 = upsert_pending_invite(inv1, [link_a, link_done], "ch-alpha", "lnk-done", "monoid-link join mlk1_done", now + 60000L, now)
+  debug_assert(inv2.length() == 1 && inv2[0].link_id == "lnk-a", "non-redeemable admitted link invite rejected")
+  let snap = UiSnapshot::{
+    ..base,
+    now_ms: now,
+    onboarding: OnboardingState::{ ..base.onboarding, channels: [ch_alpha, ch_beta] },
+    links: [link_a, link_done],
+    pending_invites: inv2,
+  }
+  debug_assert(active_invite_cmd_for_channel(snap, "ch-alpha", now) == "monoid-link join mlk1_a", "scoped to alpha")
+  debug_assert(active_invite_cmd_for_channel(snap, "ch-beta", now) == "", "must not leak alpha invite to beta")
+  let (pruned, changed) = prune_expired_invites(inv2, [link_a], now + 60001L)
+  debug_assert(changed && pruned.length() == 0, "expired invite pruned past TTL")
+  let kept = reconcile_pending_invites(inv2, "lnk-a,lnk-other")
+  debug_assert(kept.length() == 1 && kept[0].link_id == "lnk-a", "reconcile keeps waiting invite")
+  let cleared = reconcile_pending_invites(inv2, "")
+  debug_assert(cleared.length() == 0, "reconcile wipes consumed invites")
+}
+
+test "restored: approval countdown expiry and integer-only zero-crossing" {
+  let t0 = 1797893400000L
+  let ap = ApprovalChallenge::{
+    challenge_id: "ap-1",
+    channel_id: "ch-a",
+    binding_id: "b-1",
+    link_id: "lnk-1",
+    req_id: "r-1",
+    app_name: "Demo",
+    app_domain: "demo.example",
+    domain_verified: true,
+    tool: "pay",
+    action_hash_short: "a1",
+    preview_hash_short: "p1",
+    hw_presence_tag: "se",
+    expires_at_ms: t0 + 15000L,
+    status: ApprovalStatus::Pending,
+    fields: [],
+  }
+  debug_assert(effective_approval_status(ap, t0 + 14999L) == ApprovalStatus::Pending, "pending before expiry")
+  debug_assert(effective_approval_status(ap, t0 + 15000L) == ApprovalStatus::Expired, "expired at exact boundary")
+  let (expired_list, ids) = expire_overdue_approvals([ap], t0 + 20000L)
+  debug_assert(expired_list[0].status == ApprovalStatus::Expired && ids.length() == 1 && ids[0] == "ap-1", "overdue approval expired")
+  debug_assert(!has_live_pending_approval(expired_list, t0 + 20000L), "no live pending approval left")
+  debug_assert(countdown_label(t0 + 65000L, t0) == "01:05 剩余", "MM:SS countdown")
+  debug_assert(countdown_label(t0 + 1000L, t0 + 2000L) == "已到期", "past deadline displays 已到期")
+}
+
+test "restored: transient offline sync preserves recovery code and drafts while auth loss and switch clear them" {
+  let base = demo_snapshot()
+  // Transient sync failure keeps online=false but preserves existing state and recovery code outcome.
+  let (after_fail, chg_fail) = apply_server_sync_done(base, false)
+  debug_assert(chg_fail && !after_fail.online, "transient failure flips online=false")
+  debug_assert(after_fail.onboarding.account_signed_in, "transient failure keeps session signed in")
+  debug_assert(after_fail.onboarding.channels.length() == base.onboarding.channels.length(), "transient failure keeps rooms")
+
+  // Same-account HydrateAccount preserves recovery code flag and edit fields.
+  let same = apply_hydrate_account(after_fail, "lin@example.com", "m9Tx4nLp", 3L, true, true)
+  debug_assert(same.same_account && !same.clear_recovery_code && !same.clear_edit_fields, "same account keeps recovery code & drafts")
+
+  // Auth loss (empty email) clears recovery code and drafts.
+  let lost = apply_hydrate_account(after_fail, "", "", 0L, false, false)
+  debug_assert(lost.clear_recovery_code && lost.clear_edit_fields && lost.clear_account_session, "auth loss clears recovery code & drafts")
+
+  // Account switch clears recovery code and drafts.
+  let switched = apply_hydrate_account(after_fail, "maya@example.com", "r7kP2mQx", 0L, true, true)
+  debug_assert(!switched.same_account && switched.clear_recovery_code && switched.clear_edit_fields, "account switch clears recovery code & drafts")
+}
+
+test "restored: offline and in-flight SendMessage draft protection, retry, and reconciliation" {
+  let mut ps : Array[PendingSend] = []
+  ps = add_pending_send(ps, PendingSend::{
+    account_email: "lin@example.com",
+    channel_id: "ch-a",
+    client_req_id: "req-1",
+    text: "hello world",
+  })
+  debug_assert(ps.length() == 1, "pending send recorded")
+  let dr0 : Array[DraftRetryBinding] = []
+  let dr1 = save_draft_retry(dr0, "lin@example.com", "ch-a", "req-1", "hello world")
+  debug_assert(lookup_draft_retry(dr1, "lin@example.com", "ch-a", "hello world") == Some("req-1"), "exact draft reuses req-1 for safe retry")
+  debug_assert(lookup_draft_retry(dr1, "lin@example.com", "ch-a", "newer draft text") == None, "modified draft must NOT reuse req-1")
+  let (found1, ps_after1) = take_pending_send(ps, "lin@example.com", "ch-a", "req-1")
+  debug_assert(found1.is_some() && ps_after1.length() == 0, "matching ack removes pending send")
+  let (cleared_retry, dr2) = take_draft_retry_by_req(dr1, "lin@example.com", "ch-a", "req-1")
+  debug_assert(cleared_retry.is_some() && dr2.length() == 0, "ack clears retry binding by req_id")
+  let dr3 = save_draft_retry([], "lin@example.com", "ch-a", "req-2", "exact text")
+  let dr4 = clear_draft_retry_for_channel(dr3, "lin@example.com", "ch-a")
+  debug_assert(dr4.length() == 0, "clear_draft_retry_for_channel removes binding")
+}
+
+test "restored: onboarding commands dispatch from minimal login and recovery views" {
+  let events : Array[String] = []
+  let h = fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::RecoverIdentityAndHistory(code) => {
+        events.push("recover:\{code}")
+        emit(Ev::HydrateDeviceRecoveryRequired(false, ""))
+        emit(Ev::RecoveryDrillDone(true, "已恢复账号与历史消息"))
+      }
+      Cmd::SwitchAccount(_) => {
+        events.push("logout")
+        emit(Ev::OneTimeRecoveryCode(""))
+        emit(Ev::HydrateDeviceRecoveryRequired(false, ""))
+        emit(Ev::AccountSwitched(""))
+      }
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  }
+  let base = demo_snapshot()
+  let rec_snap = UiSnapshot::{
+    ..base,
+    onboarding: OnboardingState::{
+      ..base.onboarding,
+      needs_device_recovery: true,
+      recovery_root_short: "m9Tx4nLp",
+    },
+  }
+  let wd = ui::Worker::inline(h)
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_desktop_view(root, wd, initial_snapshot=rec_snap) },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  td.frame(ms=16.0)
+  debug_assert(td.find("这台设备需要恢复账号").is_some(), "desktop recovery screen rendered")
+  debug_assert(td.find("这个账号在别的设备上用过。输入当时保存的恢复码，就能在这里继续使用。").is_some(), "plain recovery copy shown")
+  debug_assert(td.find("m9Tx4nLp").is_none(), "fingerprint removed from recovery screen")
+  debug_assert(td.find("钥匙").is_none(), "no 钥匙 jargon on recovery screen")
+  td.click(view::Role::TextField, label="恢复码")
+  td.type_text("REC_TEST_ABC")
+  td.click(view::Role::Button, label="恢复并继续")
+  td.frame(ms=16.0)
+  debug_assert(events.length() == 1 && events[0] == "recover:REC_TEST_ABC", "desktop dispatched RecoverIdentityAndHistory")
+  wd.close()
+  td.dispose()
+
+  let wm = ui::Worker::inline(h)
+  let tm = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_mobile_view(root, wm, initial_snapshot=rec_snap) },
+    w=390.0,
+    h=844.0,
+    scale=3.0,
+    platform=1,
+  )
+  tm.frame(ms=16.0)
+  debug_assert(tm.find("这台设备需要恢复账号").is_some(), "mobile recovery screen rendered")
+  tm.click(view::Role::TextField, label="恢复码")
+  tm.type_text("REC_MOB_XYZ")
+  tm.click(view::Role::Button, label="恢复并继续")
+  tm.frame(ms=16.0)
+  debug_assert(events.length() == 2 && events[1] == "recover:REC_MOB_XYZ", "mobile dispatched RecoverIdentityAndHistory")
+  wm.close()
+  tm.dispose()
+}

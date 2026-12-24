@@ -1,0 +1,615 @@
+///| 30-char App intro strict validation, hardware-signed `AppGrant`, and `AppGrantRevocation`
+///| using deterministic CBOR and strict length checks. Hard-rejects invalid or oversized intros without truncating.
+
+import "cbor"
+import "crypto"
+
+fn is_ascii_alpha(b : Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_ascii_alnum(b : Int) -> Bool {
+  is_ascii_alpha(b) || (b >= 48 && b <= 57)
+}
+
+fn ascii_lower_byte(b : Int) -> Int {
+  if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn bytes_contains_ascii_ci(hay : Bytes, needle : String) -> Bool {
+  let nb = needle.to_bytes()
+  let hlen = hay.length()
+  let nlen = nb.length()
+  if nlen == 0 || nlen > hlen {
+    return false
+  }
+  let limit = hlen - nlen + 1
+  for i in 0..<limit {
+    let mut ok = true
+    for j in 0..<nlen {
+      if ascii_lower_byte(hay[i + j].to_int()) != ascii_lower_byte(nb[j].to_int()) {
+        ok = false
+        break
+      }
+    }
+    if ok {
+      return true
+    }
+  }
+  false
+}
+
+fn contains_domain_pattern(hay : Bytes) -> Bool {
+  let n = hay.length()
+  for i in 1..<n {
+    if hay[i].to_int() == 46 {
+      let prev = hay[i - 1].to_int()
+      if is_ascii_alnum(prev) && i + 2 < n {
+        let a1 = hay[i + 1].to_int()
+        let a2 = hay[i + 2].to_int()
+        if is_ascii_alpha(a1) && is_ascii_alpha(a2) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+///| Reject entire Unicode `Cc` (Control), `Cf` (Format), `Zl`/`Zp` (Line/Paragraph Separators),
+///| `Default_Ignorable_Code_Point` (including Plane 14 Tags `U+E0000..E007F`, Variation Selectors
+///| `U+FE00..FE0F` / `U+E0100..E01EF`, `U+2065`, `U+206A..206F`, `U+FFF0..FFFB`), and noncharacters.
+fn is_forbidden_intro_cp(cp : Int) -> Bool {
+  // Cc (C0 & C1 controls)
+  if (cp >= 0 && cp <= 0x1F) || (cp >= 0x7F && cp <= 0x9F) {
+    return true
+  }
+  // Zl / Zp (Line & Paragraph Separators)
+  if cp == 0x2028 || cp == 0x2029 {
+    return true
+  }
+  // Default_Ignorable_Code_Point & Cf (Format)
+  if cp == 0x00AD || cp == 0x034F {
+    return true
+  }
+  if (cp >= 0x0600 && cp <= 0x0605) || cp == 0x061C || cp == 0x06DD || cp == 0x070F {
+    return true
+  }
+  if cp == 0x0890 || cp == 0x0891 || cp == 0x08E2 {
+    return true
+  }
+  if cp == 0x115F || cp == 0x1160 || cp == 0x17B4 || cp == 0x17B5 {
+    return true
+  }
+  if cp >= 0x180B && cp <= 0x180F {
+    return true
+  }
+  if (cp >= 0x200B && cp <= 0x200F) ||
+    (cp >= 0x202A && cp <= 0x202E) ||
+    (cp >= 0x2060 && cp <= 0x206F) {
+    return true
+  }
+  if cp == 0x3164 || (cp >= 0xD800 && cp <= 0xDFFF) || (cp >= 0xFDD0 && cp <= 0xFDEF) {
+    return true
+  }
+  if (cp >= 0xFE00 && cp <= 0xFE0F) || cp == 0xFEFF || cp == 0xFFA0 {
+    return true
+  }
+  if cp >= 0xFFF0 && cp <= 0xFFFB {
+    return true
+  }
+  if (cp & 0xFFFF) == 0xFFFE || (cp & 0xFFFF) == 0xFFFF {
+    return true
+  }
+  if cp == 0x110BD || cp == 0x110CD {
+    return true
+  }
+  if (cp >= 0x13430 && cp <= 0x1343F) ||
+    (cp >= 0x1BCA0 && cp <= 0x1BCA3) ||
+    (cp >= 0x1D173 && cp <= 0x1D17A) {
+    return true
+  }
+  // Plane 14 Tags (E0000..E007F), Variation Selectors Supplement (E0100..E01EF), and reserved ignorables
+  if cp >= 0xE0000 && cp <= 0xE0FFF {
+    return true
+  }
+  false
+}
+
+fn is_intro_whitespace(cp : Int) -> Bool {
+  cp == 0x20 || cp == 0xA0 || cp == 0x1680 ||
+    (cp >= 0x2000 && cp <= 0x200A) ||
+    cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+fn is_wide_display_cp(cp : Int) -> Bool {
+  (cp >= 0x1100 && cp <= 0x115F) ||
+    (cp >= 0x2E80 && cp <= 0xA4CF) ||
+    (cp >= 0xAC00 && cp <= 0xD7A3) ||
+    (cp >= 0xF900 && cp <= 0xFAFF) ||
+    (cp >= 0xFE10 && cp <= 0xFE6F) ||
+    (cp >= 0xFF00 && cp <= 0xFF60) ||
+    (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+    (cp >= 0x1F000 && cp <= 0x1FAFF) ||
+    (cp >= 0x20000 && cp <= 0x3FFFD)
+}
+
+///| Validate App intro text (hard-rejects, NEVER truncates).
+///| Returns display width in half-width units (`<= 60`, i.e. `<= 30` full-width chars).
+pub fn validate_app_intro(intro : String) -> Result[Int, CoreError] {
+  let bytes = intro.to_bytes()
+  let n = bytes.length()
+  if n == 0 {
+    return Err(CoreError::InvalidIntro("intro must not be empty"))
+  }
+  let mut i = 0
+  let mut width = 0
+  let mut has_non_ws = false
+  while i < n {
+    let b0 = bytes[i].to_int()
+    let mut cp = 0
+    if b0 < 0x80 {
+      cp = b0
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= n {
+        return Err(CoreError::InvalidIntro("truncated UTF-8 sequence"))
+      }
+      let b1 = bytes[i + 1].to_int()
+      if (b1 & 0xC0) != 0x80 {
+        return Err(CoreError::InvalidIntro("invalid UTF-8 continuation byte"))
+      }
+      cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      i = i + 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if i + 2 >= n {
+        return Err(CoreError::InvalidIntro("truncated UTF-8 sequence"))
+      }
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+        return Err(CoreError::InvalidIntro("invalid UTF-8 continuation byte"))
+      }
+      if b0 == 0xE0 && b1 < 0xA0 {
+        return Err(CoreError::InvalidIntro("overlong UTF-8 encoding"))
+      }
+      if b0 == 0xED && b1 > 0x9F {
+        return Err(CoreError::InvalidIntro("UTF-16 surrogate rejected"))
+      }
+      cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      i = i + 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if i + 3 >= n {
+        return Err(CoreError::InvalidIntro("truncated UTF-8 sequence"))
+      }
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      let b3 = bytes[i + 3].to_int()
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+        return Err(CoreError::InvalidIntro("invalid UTF-8 continuation byte"))
+      }
+      if b0 == 0xF0 && b1 < 0x90 {
+        return Err(CoreError::InvalidIntro("overlong UTF-8 encoding"))
+      }
+      if b0 == 0xF4 && b1 > 0x8F {
+        return Err(CoreError::InvalidIntro("Unicode scalar out of range"))
+      }
+      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      i = i + 4
+    } else {
+      return Err(CoreError::InvalidIntro("invalid UTF-8 lead byte"))
+    }
+    if is_forbidden_intro_cp(cp) {
+      return Err(CoreError::InvalidIntro("forbidden control/bidi/zero-width character"))
+    }
+    if !is_intro_whitespace(cp) {
+      has_non_ws = true
+    }
+    width = width + (if is_wide_display_cp(cp) { 2 } else { 1 })
+    if width > max_app_intro_display_width {
+      return Err(CoreError::InvalidIntro("intro exceeds 30 full-width chars (60 display units)"))
+    }
+  }
+  if !has_non_ws {
+    return Err(CoreError::InvalidIntro("intro must not be whitespace-only"))
+  }
+  if bytes_contains_ascii_ci(bytes, "://") ||
+    bytes_contains_ascii_ci(bytes, "www.") ||
+    bytes_contains_ascii_ci(bytes, "mailto:") ||
+    contains_domain_pattern(bytes) {
+    return Err(CoreError::InvalidIntro("intro must not contain URLs or domains"))
+  }
+  Ok(width)
+}
+
+///| Validate an App-declared action display `title` using the exact same
+///| 30 full-width char (60 display unit), no-invisible/bidi/ctrl, no-URL/domain rules as `intro`.
+pub fn validate_action_title(title : String) -> Result[Int, CoreError] {
+  validate_app_intro(title)
+}
+
+///| Validate an App-returned call result `summary` using the exact same
+///| 30 full-width char (60 display unit), no-invisible/bidi/ctrl, no-URL/domain rules as `intro`.
+pub fn validate_result_summary(summary : String) -> Result[Int, CoreError] {
+  validate_app_intro(summary)
+}
+
+pub struct AppGrant {
+  pub v : Int
+  pub grant_id : String
+  pub app_id : String
+  pub app_install_pk : Bytes
+  pub app_install_noise_pk : Bytes
+  pub app_verified : Bool
+  pub intro : String
+  pub intro_sha256 : Bytes
+  pub agent_pk : Bytes
+  pub issued_at_ms : Int64
+  pub expires_at_ms : Int64
+  pub max_runs_per_day : Int64
+  pub max_turns_per_run : Int64
+  pub sig : Bytes
+}
+
+///| Canonical Core Deterministic CBOR of `AppGrant`, optionally including `sig`.
+pub fn app_grant_to_cbor_bytes(g : AppGrant, include_sig : Bool) -> Result[Bytes, CoreError] {
+  let mut pairs : Array[(cbor::CborValue, cbor::CborValue)] = [
+    kv("agent_pk", cbor::CborValue::Bytes(g.agent_pk)),
+    kv("app_id", cbor::CborValue::Text(g.app_id)),
+    kv("app_install_noise_pk", cbor::CborValue::Bytes(g.app_install_noise_pk)),
+    kv("app_install_pk", cbor::CborValue::Bytes(g.app_install_pk)),
+    kv("app_verified", cbor::CborValue::Bool(g.app_verified)),
+    kv("expires_at_ms", cbor_i64(g.expires_at_ms)),
+    kv_uuid("grant_id", g.grant_id)?,
+    kv("intro", cbor::CborValue::Text(g.intro)),
+    kv("intro_sha256", cbor::CborValue::Bytes(g.intro_sha256)),
+    kv("issued_at_ms", cbor_i64(g.issued_at_ms)),
+    kv("max_runs_per_day", cbor_i64(g.max_runs_per_day)),
+    kv("max_turns_per_run", cbor_i64(g.max_turns_per_run)),
+    kv("v", cbor::CborValue::Unsigned(g.v.to_int64().to_uint64())),
+  ]
+  if include_sig {
+    pairs.push(kv("sig", cbor::CborValue::Bytes(g.sig)))
+  }
+  encode_cbor_det(cbor::CborValue::Map(pairs))
+}
+
+///| Strictly decode signed `AppGrant` (exact 14-key Core Deterministic CBOR map).
+pub fn decode_app_grant_cbor(data : Bytes) -> Result[AppGrant, CoreError] {
+  let pairs = decode_cbor_map_det(data)?
+  cbor_require_exact_keys(pairs, [
+    "agent_pk",
+    "app_id",
+    "app_install_noise_pk",
+    "app_install_pk",
+    "app_verified",
+    "expires_at_ms",
+    "grant_id",
+    "intro",
+    "intro_sha256",
+    "issued_at_ms",
+    "max_runs_per_day",
+    "max_turns_per_run",
+    "sig",
+    "v",
+  ])?
+  let v_i64 = cbor_req_i64(pairs, "v")?
+  let app_install_pk = cbor_req_bytes(pairs, "app_install_pk")?
+  let app_install_noise_pk = cbor_req_bytes(pairs, "app_install_noise_pk")?
+  let intro_sha256 = cbor_req_bytes(pairs, "intro_sha256")?
+  let agent_pk = cbor_req_bytes(pairs, "agent_pk")?
+  let sig = cbor_req_bytes(pairs, "sig")?
+  if app_install_pk.length() != 32 || app_install_noise_pk.length() != 32 || agent_pk.length() != 32 {
+    return Err(CoreError::InvalidLength("AppGrant public keys must be 32 bytes"))
+  }
+  if intro_sha256.length() != 32 {
+    return Err(CoreError::InvalidLength("AppGrant intro_sha256 must be 32 bytes"))
+  }
+  if sig.length() != 64 {
+    return Err(CoreError::InvalidLength("AppGrant sig must be 64 bytes (ES256 r||s)"))
+  }
+  Ok(AppGrant::{
+    v: v_i64.to_int(),
+    grant_id: cbor_req_uuid(pairs, "grant_id")?,
+    app_id: cbor_req_text(pairs, "app_id")?,
+    app_install_pk: app_install_pk,
+    app_install_noise_pk: app_install_noise_pk,
+    app_verified: cbor_req_bool(pairs, "app_verified")?,
+    intro: cbor_req_text(pairs, "intro")?,
+    intro_sha256: intro_sha256,
+    agent_pk: agent_pk,
+    issued_at_ms: cbor_req_i64(pairs, "issued_at_ms")?,
+    expires_at_ms: cbor_req_i64(pairs, "expires_at_ms")?,
+    max_runs_per_day: cbor_req_i64(pairs, "max_runs_per_day")?,
+    max_turns_per_run: cbor_req_i64(pairs, "max_turns_per_run")?,
+    sig: sig,
+  })
+}
+
+///| Validate `AppGrant`, populate `intro_sha256`, and return `(unsigned_grant, signing_input)`
+///| so non-exportable hardware keys (Android Keystore/StrongBox, Secure Enclave) can sign externally.
+pub fn app_grant_signing_input(g : AppGrant) -> Result[(AppGrant, Bytes), CoreError] {
+  if g.v != proto_v2 {
+    return Err(CoreError::InvalidInput("AppGrant version must be 2"))
+  }
+  let _ = validate_app_intro(g.intro)?
+  if g.app_id.length() == 0 {
+    return Err(CoreError::InvalidInput("AppGrant app_id must not be empty"))
+  }
+  if g.app_install_pk.length() != 32 || g.app_install_noise_pk.length() != 32 || g.agent_pk.length() != 32 {
+    return Err(CoreError::InvalidLength("AppGrant public keys must be 32 bytes"))
+  }
+  if g.expires_at_ms <= g.issued_at_ms {
+    return Err(CoreError::InvalidInput("AppGrant expires_at_ms must exceed issued_at_ms"))
+  }
+  if g.max_runs_per_day <= 0L || g.max_turns_per_run <= 0L {
+    return Err(CoreError::InvalidInput("AppGrant quotas must be positive"))
+  }
+  let intro_hash = crypto::sha256(g.intro.to_bytes())
+  let unsigned = AppGrant::{
+    v: g.v,
+    grant_id: g.grant_id,
+    app_id: g.app_id,
+    app_install_pk: g.app_install_pk,
+    app_install_noise_pk: g.app_install_noise_pk,
+    app_verified: g.app_verified,
+    intro: g.intro,
+    intro_sha256: intro_hash,
+    agent_pk: g.agent_pk,
+    issued_at_ms: g.issued_at_ms,
+    expires_at_ms: g.expires_at_ms,
+    max_runs_per_day: g.max_runs_per_day,
+    max_turns_per_run: g.max_turns_per_run,
+    sig: Bytes::new(0),
+  }
+  let body = app_grant_to_cbor_bytes(unsigned, false)?
+  Ok((unsigned, concat2(tag_app_grant_v2.to_bytes(), body)))
+}
+
+///| Attach an external 64-byte ES256 signature (`r || s`) to `AppGrant` and immediately verify it.
+pub fn finalize_app_grant_with_sig(
+  g : AppGrant,
+  sig : Bytes,
+  pk_phone_p256 : Bytes,
+) -> Result[AppGrant, CoreError] {
+  if sig.length() != 64 {
+    return Err(CoreError::InvalidLength("AppGrant sig must be 64 bytes (ES256 r||s)"))
+  }
+  let (unsigned, input) = app_grant_signing_input(g)?
+  match crypto::p256_verify_es256(pk_phone_p256, input, sig) {
+    Ok(_) => ()
+    Err(_) => return Err(CoreError::InvalidSignature("AppGrant external P-256 ES256 signature verification failed"))
+  }
+  Ok(AppGrant::{
+    v: unsigned.v,
+    grant_id: unsigned.grant_id,
+    app_id: unsigned.app_id,
+    app_install_pk: unsigned.app_install_pk,
+    app_install_noise_pk: unsigned.app_install_noise_pk,
+    app_verified: unsigned.app_verified,
+    intro: unsigned.intro,
+    intro_sha256: unsigned.intro_sha256,
+    agent_pk: unsigned.agent_pk,
+    issued_at_ms: unsigned.issued_at_ms,
+    expires_at_ms: unsigned.expires_at_ms,
+    max_runs_per_day: unsigned.max_runs_per_day,
+    max_turns_per_run: unsigned.max_turns_per_run,
+    sig: sig.slice(0, 64),
+  })
+}
+
+///| Validate intro, populate `intro_sha256`, and sign `AppGrant` with raw 32-byte P-256 scalar (tests/software).
+pub fn sign_app_grant(g : AppGrant, sk_phone_p256 : Bytes) -> Result[AppGrant, CoreError] {
+  if sk_phone_p256.length() != 32 {
+    return Err(CoreError::InvalidLength("P-256 secret scalar must be 32 bytes"))
+  }
+  let (unsigned, input) = app_grant_signing_input(g)?
+  let sig = match crypto::p256_sign_es256(sk_phone_p256, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(AppGrant::{
+    v: unsigned.v,
+    grant_id: unsigned.grant_id,
+    app_id: unsigned.app_id,
+    app_install_pk: unsigned.app_install_pk,
+    app_install_noise_pk: unsigned.app_install_noise_pk,
+    app_verified: unsigned.app_verified,
+    intro: unsigned.intro,
+    intro_sha256: unsigned.intro_sha256,
+    agent_pk: unsigned.agent_pk,
+    issued_at_ms: unsigned.issued_at_ms,
+    expires_at_ms: unsigned.expires_at_ms,
+    max_runs_per_day: unsigned.max_runs_per_day,
+    max_turns_per_run: unsigned.max_turns_per_run,
+    sig: sig,
+  })
+}
+
+///| Verify `AppGrant` integrity, intro hash & rules, quotas, expiry, and P-256 ES256 signature.
+pub fn verify_app_grant(g : AppGrant, pk_phone_p256 : Bytes, now_ms : Int64) -> Result[Unit, CoreError] {
+  if g.v != proto_v2 {
+    return Err(CoreError::InvalidInput("unsupported AppGrant version"))
+  }
+  if g.app_id.length() == 0 {
+    return Err(CoreError::InvalidInput("AppGrant app_id must not be empty"))
+  }
+  let _ = validate_app_intro(g.intro)?
+  let expected_hash = crypto::sha256(g.intro.to_bytes())
+  if !ct_bytes_eq(g.intro_sha256, expected_hash) {
+    return Err(CoreError::ActionMismatch("AppGrant intro_sha256 mismatch"))
+  }
+  if g.app_install_pk.length() != 32 || g.app_install_noise_pk.length() != 32 || g.agent_pk.length() != 32 {
+    return Err(CoreError::InvalidLength("AppGrant public keys must be 32 bytes"))
+  }
+  if g.sig.length() != 64 {
+    return Err(CoreError::InvalidLength("AppGrant sig must be 64 bytes"))
+  }
+  if g.expires_at_ms <= g.issued_at_ms {
+    return Err(CoreError::InvalidInput("AppGrant expires_at_ms must exceed issued_at_ms"))
+  }
+  if now_ms >= g.expires_at_ms {
+    return Err(CoreError::GrantExpired)
+  }
+  if g.max_runs_per_day <= 0L || g.max_turns_per_run <= 0L {
+    return Err(CoreError::InvalidInput("AppGrant quotas must be positive"))
+  }
+  let body = app_grant_to_cbor_bytes(g, false)?
+  let input = concat2(tag_app_grant_v2.to_bytes(), body)
+  match crypto::p256_verify_es256(pk_phone_p256, input, g.sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("AppGrant P-256 ES256 verification failed"))
+  }
+}
+
+pub struct AppGrantRevocation {
+  pub v : Int
+  pub grant_id : String
+  pub revoked_at_ms : Int64
+  pub reason : String
+  pub sig : Bytes
+}
+
+///| Canonical Core Deterministic CBOR of `AppGrantRevocation`, optionally including `sig`.
+pub fn app_grant_revocation_to_cbor_bytes(r : AppGrantRevocation, include_sig : Bool) -> Result[Bytes, CoreError] {
+  let mut pairs : Array[(cbor::CborValue, cbor::CborValue)] = [
+    kv_uuid("grant_id", r.grant_id)?,
+    kv("reason", cbor::CborValue::Text(r.reason)),
+    kv("revoked_at_ms", cbor_i64(r.revoked_at_ms)),
+    kv("v", cbor::CborValue::Unsigned(r.v.to_int64().to_uint64())),
+  ]
+  if include_sig {
+    pairs.push(kv("sig", cbor::CborValue::Bytes(r.sig)))
+  }
+  encode_cbor_det(cbor::CborValue::Map(pairs))
+}
+
+///| Strictly decode signed `AppGrantRevocation` (exact 5-key Core Deterministic CBOR map).
+pub fn decode_app_grant_revocation_cbor(data : Bytes) -> Result[AppGrantRevocation, CoreError] {
+  let pairs = decode_cbor_map_det(data)?
+  cbor_require_exact_keys(pairs, ["grant_id", "reason", "revoked_at_ms", "sig", "v"])?
+  let sig = cbor_req_bytes(pairs, "sig")?
+  if sig.length() != 64 {
+    return Err(CoreError::InvalidLength("AppGrantRevocation sig must be 64 bytes"))
+  }
+  Ok(AppGrantRevocation::{
+    v: cbor_req_i64(pairs, "v")?.to_int(),
+    grant_id: cbor_req_uuid(pairs, "grant_id")?,
+    revoked_at_ms: cbor_req_i64(pairs, "revoked_at_ms")?,
+    reason: cbor_req_text(pairs, "reason")?,
+    sig: sig,
+  })
+}
+
+///| Build the exact domain-separated signing input for `AppGrantRevocation` (for hardware signers).
+pub fn app_grant_revocation_signing_input(r : AppGrantRevocation) -> Result[Bytes, CoreError] {
+  if r.v != proto_v2 {
+    return Err(CoreError::InvalidInput("AppGrantRevocation version must be 2"))
+  }
+  let body = app_grant_revocation_to_cbor_bytes(r, false)?
+  Ok(concat2(tag_app_grant_revoke_v2.to_bytes(), body))
+}
+
+///| Attach an external 64-byte ES256 signature to `AppGrantRevocation` and verify it.
+pub fn finalize_app_grant_revocation_with_sig(
+  r : AppGrantRevocation,
+  sig : Bytes,
+  pk_phone_p256 : Bytes,
+) -> Result[AppGrantRevocation, CoreError] {
+  if sig.length() != 64 {
+    return Err(CoreError::InvalidLength("AppGrantRevocation sig must be 64 bytes"))
+  }
+  let input = app_grant_revocation_signing_input(r)?
+  match crypto::p256_verify_es256(pk_phone_p256, input, sig) {
+    Ok(_) => ()
+    Err(_) => return Err(CoreError::InvalidSignature("AppGrantRevocation external P-256 ES256 signature verification failed"))
+  }
+  Ok(AppGrantRevocation::{
+    v: r.v,
+    grant_id: r.grant_id,
+    revoked_at_ms: r.revoked_at_ms,
+    reason: r.reason,
+    sig: sig.slice(0, 64),
+  })
+}
+
+///| Sign `AppGrantRevocation` with raw 32-byte P-256 scalar (tests/software).
+pub fn sign_app_grant_revocation(r : AppGrantRevocation, sk_phone_p256 : Bytes) -> Result[AppGrantRevocation, CoreError] {
+  if sk_phone_p256.length() != 32 {
+    return Err(CoreError::InvalidLength("P-256 secret scalar must be 32 bytes"))
+  }
+  let input = app_grant_revocation_signing_input(r)?
+  let sig = match crypto::p256_sign_es256(sk_phone_p256, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(AppGrantRevocation::{
+    v: r.v,
+    grant_id: r.grant_id,
+    revoked_at_ms: r.revoked_at_ms,
+    reason: r.reason,
+    sig: sig,
+  })
+}
+
+///| Verify `AppGrantRevocation` against phone P-256 public key.
+pub fn verify_app_grant_revocation(r : AppGrantRevocation, pk_phone_p256 : Bytes) -> Result[Unit, CoreError] {
+  if r.v != proto_v2 {
+    return Err(CoreError::InvalidInput("unsupported AppGrantRevocation version"))
+  }
+  if r.sig.length() != 64 {
+    return Err(CoreError::InvalidLength("AppGrantRevocation sig must be 64 bytes"))
+  }
+  let body = app_grant_revocation_to_cbor_bytes(r, false)?
+  let input = concat2(tag_app_grant_revoke_v2.to_bytes(), body)
+  match crypto::p256_verify_es256(pk_phone_p256, input, r.sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("AppGrantRevocation P-256 ES256 verification failed"))
+  }
+}
+
+///| Check local daemon enforcement before starting a new run under `g`.
+pub fn check_grant_run_allowed(
+  g : AppGrant,
+  is_revoked : Bool,
+  runs_today : Int64,
+  now_ms : Int64,
+) -> Result[Unit, CoreError] {
+  if is_revoked {
+    return Err(CoreError::GrantRevoked)
+  }
+  if now_ms >= g.expires_at_ms {
+    return Err(CoreError::GrantExpired)
+  }
+  if runs_today >= g.max_runs_per_day {
+    return Err(CoreError::QuotaExceeded("max_runs_per_day reached"))
+  }
+  Ok(())
+}
+
+///| Derive an isolated per-grant 32-byte Noise PSK from the pairing root PSK so no App
+///| ever receives the raw pairing PSK and compromising one App cannot affect any other App.
+///| `HKDF-SHA256(salt = grant_id_utf8, ikm = root_noise_psk,
+///|              info = "monoid.link/v2/grant-psk\0" || app_install_pk_32 || app_install_noise_pk_32, len = 32)`
+pub fn derive_grant_psk(
+  root_noise_psk : Bytes,
+  grant_id : String,
+  app_install_pk : Bytes,
+  app_install_noise_pk : Bytes,
+) -> Result[Bytes, CoreError] {
+  if root_noise_psk.length() != 32 {
+    return Err(CoreError::InvalidLength("root_noise_psk must be 32 bytes"))
+  }
+  if app_install_pk.length() != 32 || app_install_noise_pk.length() != 32 {
+    return Err(CoreError::InvalidLength("app_install_pk and app_install_noise_pk must be 32 bytes"))
+  }
+  let _ = match uuid_to_bytes(grant_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  let info = concat_all([tag_v2_grant_psk.to_bytes(), app_install_pk, app_install_noise_pk])
+  match crypto::hkdf_sha256(grant_id.to_bytes(), root_noise_psk, info, 32) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}

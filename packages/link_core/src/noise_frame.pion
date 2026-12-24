@@ -1,0 +1,181 @@
+///| Pure-Pion chunking and reassembly for payloads carried inside Noise transport frames.
+///| Frame header (5 bytes): `[flags: u8, chunk_index: u32_be]`.
+///| Flags: `FLAG_FIRST = 0x01`, `FLAG_FINAL = 0x02`, `FLAG_SINGLE = 0x03`.
+
+pub let max_noise_plaintext : Int = 65519
+pub let frame_header_len : Int = 5
+pub let max_chunk_payload : Int = 65514
+pub let max_reassembled_len : Int = 4194304
+
+pub let flag_first : Int = 1
+pub let flag_final : Int = 2
+pub let flag_single : Int = 3
+
+fn nf_put_u32_be(mut dst : Bytes, off : Int, v : Int) -> Unit {
+  dst[off] = ((v >> 24) & 0xff).to_byte()
+  dst[off + 1] = ((v >> 16) & 0xff).to_byte()
+  dst[off + 2] = ((v >> 8) & 0xff).to_byte()
+  dst[off + 3] = (v & 0xff).to_byte()
+}
+
+fn nf_read_u32_be(src : Bytes, off : Int) -> Int64 {
+  let b0 = src[off].to_int().to_int64()
+  let b1 = src[off + 1].to_int().to_int64()
+  let b2 = src[off + 2].to_int().to_int64()
+  let b3 = src[off + 3].to_int().to_int64()
+  (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+fn nf_copy_into(mut dst : Bytes, off : Int, src : Bytes, src_off : Int, len : Int) -> Unit {
+  let mut i = 0
+  while i < len {
+    dst[off + i] = src[src_off + i]
+    i = i + 1
+  }
+}
+
+///| Split `payload` into Noise-safe chunk frames (each `<= 65519` bytes including 5-byte header).
+pub fn encode_noise_chunks(payload : Bytes) -> Result[Array[Bytes], String] {
+  let total = payload.length()
+  if total > max_reassembled_len {
+    return Err("noise frame payload exceeds 4 MiB limit")
+  }
+  if total <= max_chunk_payload {
+    let mut frame = Bytes::new(frame_header_len + total)
+    frame[0] = flag_single.to_byte()
+    nf_put_u32_be(mut frame, 1, 0)
+    if total > 0 {
+      nf_copy_into(mut frame, frame_header_len, payload, 0, total)
+    }
+    return Ok([frame])
+  }
+  let out : Array[Bytes] = []
+  let mut off = 0
+  let mut idx = 0
+  while off < total {
+    let rem = total - off
+    let take = if rem > max_chunk_payload { max_chunk_payload } else { rem }
+    let is_first = idx == 0
+    let is_final = off + take == total
+    let flags = (if is_first { flag_first } else { 0 }) | (if is_final { flag_final } else { 0 })
+    let mut frame = Bytes::new(frame_header_len + take)
+    frame[0] = flags.to_byte()
+    nf_put_u32_be(mut frame, 1, idx)
+    nf_copy_into(mut frame, frame_header_len, payload, off, take)
+    out.push(frame)
+    off = off + take
+    idx = idx + 1
+  }
+  Ok(out)
+}
+
+///| Stateful chunk reassembler enforcing monotonic `chunk_index`, valid flags, and 4 MiB cap.
+pub struct FrameReassembler {
+  mut in_progress : Bool
+  mut next_index : Int64
+  mut total_len : Int
+  mut chunks : Array[Bytes]
+}
+
+pub fn FrameReassembler::new() -> FrameReassembler {
+  FrameReassembler::{
+    in_progress: false,
+    next_index: 0L,
+    total_len: 0,
+    chunks: [],
+  }
+}
+
+pub fn FrameReassembler::reset(mut self : FrameReassembler) -> Unit {
+  for i in 0..<self.chunks.length() {
+    let mut c = self.chunks[i]
+    wipe_bytes(mut c)
+  }
+  self.in_progress = false
+  self.next_index = 0L
+  self.total_len = 0
+  self.chunks = []
+}
+
+///| Push a decrypted Noise chunk frame. Returns `Ok(Some(message))` once the final chunk arrives.
+pub fn FrameReassembler::push_chunk(
+  mut self : FrameReassembler,
+  frame : Bytes,
+) -> Result[Option[Bytes], String] {
+  if frame.length() < frame_header_len {
+    self.reset()
+    return Err("noise frame truncated (< 5 bytes)")
+  }
+  let flags = frame[0].to_int()
+  if flags < 0 || flags > flag_single {
+    self.reset()
+    return Err("noise frame invalid flags")
+  }
+  let idx = nf_read_u32_be(frame, 1)
+  let payload_len = frame.length() - frame_header_len
+  if payload_len > max_chunk_payload {
+    self.reset()
+    return Err("noise frame chunk payload exceeds 65514 bytes")
+  }
+  let is_first = (flags & flag_first) != 0
+  let is_final = (flags & flag_final) != 0
+  if payload_len == 0 && !is_final {
+    self.reset()
+    return Err("noise frame empty non-final chunk rejected")
+  }
+
+  if is_first {
+    if self.in_progress {
+      self.reset()
+      return Err("noise frame unexpected FIRST while reassembly in progress")
+    }
+    if idx != 0L {
+      self.reset()
+      return Err("noise frame FIRST chunk must have index 0")
+    }
+    if payload_len > max_reassembled_len {
+      self.reset()
+      return Err("noise frame payload exceeds 4 MiB limit")
+    }
+    let body = frame.slice(frame_header_len, frame.length())
+    if is_final {
+      return Ok(Some(body))
+    }
+    self.in_progress = true
+    self.next_index = 1L
+    self.total_len = payload_len
+    self.chunks = [body]
+    return Ok(None)
+  }
+
+  if !self.in_progress {
+    self.reset()
+    return Err("noise frame continuation without FIRST")
+  }
+  if idx != self.next_index {
+    self.reset()
+    return Err("noise frame out-of-order chunk index")
+  }
+  if self.total_len + payload_len > max_reassembled_len {
+    self.reset()
+    return Err("noise frame reassembled payload exceeds 4 MiB limit")
+  }
+  let body = frame.slice(frame_header_len, frame.length())
+  self.chunks.push(body)
+  self.total_len = self.total_len + payload_len
+  self.next_index = self.next_index + 1L
+
+  if !is_final {
+    return Ok(None)
+  }
+
+  let mut out = Bytes::new(self.total_len)
+  let mut off = 0
+  for i in 0..<self.chunks.length() {
+    let c = self.chunks[i]
+    nf_copy_into(mut out, off, c, 0, c.length())
+    off = off + c.length()
+  }
+  self.reset()
+  Ok(Some(out))
+}

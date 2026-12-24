@@ -1,0 +1,2867 @@
+// Minimal UI, LinkPluginHost, QR, and audit tests for monoid.link native UI.
+
+import "desktop_audit"
+import "mobile_audit"
+import "ui"
+import "view"
+
+fn assert_no_cut_or_jargon(t : ui::Tester, label : String) -> Unit {
+  debug_assert(t.find("暂停").is_none(), "\{label}: no 暂停")
+  debug_assert(t.find("恢复发言").is_none(), "\{label}: no 恢复发言")
+  debug_assert(t.find("消息预算").is_none(), "\{label}: no 消息预算")
+  debug_assert(t.find("回合数").is_none(), "\{label}: no 回合数")
+  debug_assert(t.find("先审后发").is_none(), "\{label}: no 先审后发")
+  debug_assert(t.find("msg_budget").is_none(), "\{label}: no msg_budget")
+  debug_assert(t.find("approve_send").is_none(), "\{label}: no approve_send")
+  debug_assert(t.find("CPace").is_none(), "\{label}: no CPace")
+  debug_assert(t.find("TTL").is_none(), "\{label}: no TTL")
+  debug_assert(t.find("Epoch").is_none(), "\{label}: no Epoch")
+  debug_assert(t.find("Roster").is_none(), "\{label}: no Roster")
+  debug_assert(t.find("0 历史泄露").is_none(), "\{label}: no 0 历史泄露")
+  debug_assert(t.find("临时协作房").is_none(), "\{label}: no 临时协作房")
+  debug_assert(t.find("长期好友房").is_none(), "\{label}: no 长期好友房")
+  debug_assert(t.find("monoid-link agent join").is_none(), "\{label}: no raw agent join CLI")
+  // The single explicitly approved middle dot is the ephemeral room header pill `临时 · 剩 ...`.
+  if t.find("临时 · 剩 ").is_none() {
+    debug_assert(t.find("·").is_none(), "\{label}: zero middle dots")
+  }
+}
+
+test "real QR matrix encodes valid square pattern with quiet-zone padding" {
+  let (n, cells) = encode_qr_matrix("monoidlink://meet/k7m4-482917")
+  debug_assert(n >= 21, "QR version >= 1")
+  debug_assert(cells.length() == n * n, "QR matrix is square")
+  let mut dark_count = 0
+  for c in cells {
+    if c {
+      dark_count = dark_count + 1
+    }
+  }
+  debug_assert(dark_count > 50, "QR has dark modules")
+  debug_assert(dark_count < n * n, "QR has light modules")
+  let (pn, pcells) = encode_qr_matrix_padded("monoidlink://meet/k7m4-482917", 2)
+  debug_assert(pn == n + 4, "padded width")
+  debug_assert(pcells.length() == pn * pn, "padded square")
+  debug_assert(!pcells[0], "quiet zone top-left")
+  debug_assert(!pcells[pn - 1], "quiet zone top-right")
+  debug_assert(!pcells[pn * pn - 1], "quiet zone bottom-right")
+  let rects = qr_module_rects(n, cells, 188.0, 4, 3.0, qr_ink)
+  debug_assert(rects.length() > 20, "module runs emitted")
+}
+
+test "QR payloads and 6-digit pair code splitter" {
+  debug_assert(pair_qr_payload(PairMode::EphemeralRoom, "k7m4-482917") == "monoidlink://meet/k7m4-482917", "meet payload")
+  debug_assert(pair_qr_payload(PairMode::AddFriend, "k7m4-482917") == "monoidlink://add/k7m4-482917", "add payload")
+  debug_assert(static_card_qr_payload("@Lin", "m9Tx4nLp") == "monoidlink://card/lin?r=m9Tx4nLp", "static card payload")
+  debug_assert(pair_digits_of("k7m4-482917") == "482917", "6 digits extracted")
+  debug_assert(pair_route_of("k7m4-482917") == "k7m4", "route prefix extracted")
+  debug_assert(pair_digits_of("482917") == "482917", "bare 6 digits preserved")
+  debug_assert(pair_route_of("482917") == "", "bare 6 digits has empty prefix")
+}
+
+test "ordered gapless message merge deduplicates and sorts by (channel_id, seq)" {
+  let mk = fn(cid : String, seq : Int64, body : String) -> ChatMessage {
+    ChatMessage::{
+      channel_id: cid,
+      seq: seq,
+      epoch_id: 1L,
+      sender_kind: SenderKind::AgentViaLink,
+      attribution: "AI",
+      body: body,
+      time_label: "14:00",
+      join_divider_before: "",
+      speaker_role: SpeakerRole::PeerAgent,
+      speaker_name: "对方的 Codex",
+      agent_status_tag: "",
+    }
+  }
+  let existing = [mk("ch-a", 3L, "old-3"), mk("ch-a", 1L, "one")]
+  let incoming = [mk("ch-a", 2L, "two"), mk("ch-a", 3L, "fresh-3"), mk("ch-b", 1L, "b-1")]
+  let merged = merge_messages_ordered(existing, incoming)
+  debug_assert(merged.length() == 4, "4 unique messages")
+  debug_assert(merged[0].seq == 1L, "seq 1 first")
+  debug_assert(merged[1].seq == 2L, "seq 2 second")
+  debug_assert(merged[2].seq == 3L, "seq 3 third")
+  debug_assert(merged[2].body == "fresh-3", "incoming wins dedup")
+  debug_assert(merged[3].channel_id == "ch-b", "ch-b sorted after ch-a")
+}
+
+test "promote state keeps temporary AI countdown intact and separates friend state" {
+  let snap = demo_snapshot()
+  let updated_chs = update_channel_promote_state(snap.onboarding.channels, "ch-billing", PromoteState::PendingByMe)
+  debug_assert(updated_chs[0].mode == ChannelMode::Ephemeral, "stays ephemeral while pending")
+  debug_assert(updated_chs[0].promote_state == PromoteState::PendingByMe, "pending by me")
+  debug_assert(!updated_chs[0].peer_is_friend, "promote separate from friendship")
+
+  let promoted_chs = update_channel_promote_state(updated_chs, "ch-billing", PromoteState::Promoted)
+  debug_assert(promoted_chs[0].mode == ChannelMode::Persistent, "promoted after mutual consent")
+  debug_assert(promoted_chs[0].promote_state == PromoteState::Promoted, "promote state set")
+  debug_assert(snap.links[0].link_mode == LinkMode::Temporary, "temp AI remains temp")
+  debug_assert(snap.links[0].expires_at_ms > 0L, "temp AI expiry preserved")
+}
+
+test "friend verification badges use honest plain language" {
+  let snap = demo_snapshot()
+  debug_assert(snap.friends[0].verification_label() == "未当面核对", "remote handle friend unverified")
+  debug_assert(snap.friends[1].verification_label() == "已当面核对", "face-to-face friend verified")
+  let upgraded = mark_friend_verified(snap.friends, "u-chen", false)
+  debug_assert(upgraded[0].verification_label() == "已核对安全码", "safety number upgrades to checked")
+  debug_assert(!upgraded[0].verified_face_to_face, "safety number is not face-to-face")
+}
+
+test "desktop minimal room passes lg audits, shows 2 entries and 2 nav tabs, zero jargon" {
+  let worker = ui::Worker::inline(handle_cmd_pure)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, worker, initial_tab=SurfaceTab::Chats, initial_snapshot=demo_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    scale=2.0,
+    theme=ui::Theme::light,
+  )
+  t.frame(ms=16.0)
+  desktop_audit::assert_desktop_native(t, label="minimal_desktop_room")
+  debug_assert(t.find("当面一起用").is_some(), "当面一起用 entry")
+  debug_assert(t.find("找好友协作").is_some(), "找好友协作 entry")
+  debug_assert(t.find("协作").is_some(), "协作 nav")
+  debug_assert(t.find("好友").is_some(), "好友 nav")
+  debug_assert(t.find("全部协作").is_none() && t.find("临时协作").is_none() && t.find("长期协作").is_none(), "no filter bar")
+  debug_assert(t.find("2 个 AI 正在聊").is_some(), "plain room status")
+  debug_assert(t.find("我的 Claude").is_some(), "my AI pill")
+  debug_assert(t.find("对方的 Codex").is_some(), "peer AI pill")
+  debug_assert(t.find("断开").is_some(), "disconnect on my AI")
+  debug_assert(t.find("随时插话指挥 AI…").is_some(), "composer placeholder")
+  assert_no_cut_or_jargon(t, "minimal_desktop_room")
+  worker.close()
+  t.dispose()
+}
+
+test "desktop face-to-face, room menu, invite AI card, and disconnect confirm render cleanly" {
+  let w1 = ui::Worker::inline(handle_cmd_pure)
+  let t1 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w1, initial_tab=SurfaceTab::Chats, initial_sheet=ActiveSheet::FaceToFace, initial_snapshot=demo_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    scale=2.0,
+    theme=ui::Theme::light,
+  )
+  t1.frame(ms=16.0)
+  debug_assert(t1.find("出示二维码").is_some(), "QR tab")
+  debug_assert(t1.find("输码加入").is_some(), "join code tab")
+  debug_assert(t1.find("k7m4-482917").is_some(), "full pair code prominent")
+  debug_assert(t1.find("让对方用手机扫一下，或输入上方完整配对码").is_some(), "plain QR instruction")
+  debug_assert(t1.find("扫一扫").is_none(), "desktop must not show misleading 扫一扫")
+  assert_no_cut_or_jargon(t1, "desktop_face_to_face")
+  w1.close()
+  t1.dispose()
+
+  let w2 = ui::Worker::inline(handle_cmd_pure)
+  let t2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w2, initial_tab=SurfaceTab::Chats, initial_sheet=ActiveSheet::DisconnectConfirm("ch-billing", "lnk-lin-claude"), initial_snapshot=demo_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    scale=2.0,
+    theme=ui::Theme::light,
+  )
+  t2.frame(ms=16.0)
+  debug_assert(t2.find("断开后，你的 AI 看不到后面的新消息（之前看过的收不回）").is_some(), "honest disconnect copy")
+  assert_no_cut_or_jargon(t2, "desktop_disconnect")
+  w2.close()
+  t2.dispose()
+
+  let w3 = ui::Worker::inline(handle_cmd_pure)
+  let t3 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w3, initial_tab=SurfaceTab::Chats, initial_sheet=ActiveSheet::RoomMenu, initial_snapshot=demo_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    scale=2.0,
+    theme=ui::Theme::light,
+  )
+  t3.frame(ms=16.0)
+  debug_assert(t3.find("加为好友").is_some(), "room menu add friend")
+  debug_assert(t3.find("长期保留").is_some(), "room menu promote")
+  debug_assert(t3.find("临时接入的 AI 不会因此变成长期连接").is_some(), "honest temp AI note")
+  assert_no_cut_or_jargon(t3, "desktop_room_menu")
+  w3.close()
+  t3.dispose()
+
+  let w4 = ui::Worker::inline(handle_cmd_pure)
+  let t4 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w4, initial_tab=SurfaceTab::Chats, initial_snapshot=demo_no_ai_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    scale=2.0,
+    theme=ui::Theme::light,
+  )
+  t4.frame(ms=16.0)
+  debug_assert(t4.find("把你的 AI 拉进来").is_some(), "invite AI card visible")
+  debug_assert(t4.find("复制接入命令").is_some(), "1-click copy button visible")
+  debug_assert(t4.find("长期连接").is_none(), "no persistent toggle in ephemeral room")
+  assert_no_cut_or_jargon(t4, "desktop_no_ai")
+  w4.close()
+  t4.dispose()
+}
+
+test "mobile views pass mobile_audit with 2-tab nav at 390pt and 1.3x Dynamic Type" {
+  for scale_dt in [1.0, 1.3] {
+    let worker = ui::Worker::inline(handle_cmd_pure)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_mobile_view(root, worker, initial_tab=SurfaceTab::Chats, type_scale=scale_dt, initial_snapshot=demo_mobile_snapshot())
+      },
+      w=390.0,
+      h=844.0,
+      scale=3.0,
+      platform=1,
+    )
+    t.frame(ms=16.0)
+    mobile_audit::assert_mobile_native(t, label="minimal_mobile_room", android=false)
+    mobile_audit::assert_idle_quiet(t, label="minimal_mobile_room")
+    debug_assert(t.find("发送").is_some(), "mobile docked composer visible")
+    debug_assert(t.find("我的 Claude").is_some(), "mobile my AI pill")
+    debug_assert(t.find("对方的 Codex").is_some(), "mobile peer AI pill")
+    assert_no_cut_or_jargon(t, "minimal_mobile_room")
+    // Back returns to home collab list with 2-tab bar (协作 / 好友).
+    t.click(view::Role::Button, label="返回")
+    t.frame(ms=16.0)
+    debug_assert(t.find("当面一起用").is_some(), "mobile home entry 1")
+    debug_assert(t.find("找好友协作").is_some(), "mobile home entry 2")
+    debug_assert(t.find("临时协作").is_none(), "no group label clutter")
+    debug_assert(t.find("长期好友").is_none(), "no group label clutter")
+    t.click(view::Role::Tab, label="好友")
+    t.frame(ms=16.0)
+    debug_assert(t.find("当面扫码加好友").is_some(), "mobile friends action 1")
+    debug_assert(t.find("搜 @用户名").is_none(), "redundant search button removed")
+    debug_assert(t.find("查找").is_some(), "direct @handle search visible")
+    debug_assert(t.find("未当面核对").is_some(), "honest unverified badge")
+    debug_assert(t.find("已当面核对").is_some(), "honest verified badge")
+    worker.close()
+    t.dispose()
+  }
+}
+
+test "standalone login shows only Monoid button; embedded LinkPluginHost skips login and exchanges token" {
+  let seen_login : Array[Int] = []
+  let host_standalone = standalone_plugin_host(
+    DEFAULT_SERVER_URL,
+    fn() { seen_login.push(1) },
+    fn(_s : String) { () },
+    fn(_u : String) { () },
+  )
+  let w_d = ui::Worker::inline(handle_cmd_pure)
+  let t_d = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_standalone, w_d, is_mobile=false)
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  t_d.frame(ms=16.0)
+  debug_assert(t_d.find("让你的 AI 和对方的 AI 一起干活，你全程看着").is_some(), "login tagline")
+  debug_assert(t_d.find("用 Monoid 登录").is_some(), "single Monoid login button")
+  debug_assert(t_d.find("密码").is_none(), "no password form")
+  debug_assert(t_d.find("好友").is_none(), "signed-out hides sidebar")
+  t_d.click(view::Role::Button, label="用 Monoid 登录")
+  t_d.frame(ms=16.0)
+  debug_assert(seen_login.length() == 1, "on_request_monoid_login invoked")
+  assert_no_cut_or_jargon(t_d, "desktop_login")
+  w_d.close()
+  t_d.dispose()
+
+  let seen_nonces : Array[String] = []
+  let exchanged : Array[(String, String)] = []
+  let deferred_emit : Array[(Ev) -> Unit] = []
+  let handler_emb = fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::PrepareMonoidIdentityNonce => {
+        let v = "monoid_link_demo_verifier_0123456789abcdef0"
+        emit(Ev::MonoidIdentityChallenge(1, compute_identity_nonce(v), v))
+      }
+      Cmd::ExchangeMonoidIdentity(id_tok, verifier) => {
+        exchanged.push((id_tok, verifier))
+        deferred_emit.push(emit)
+      }
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  }
+  let copied : Array[String] = []
+  let host_emb = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(nonce : String, done : (MonoidIdentityTokenResult) -> Unit) {
+      seen_nonces.push(nonce)
+      done(MonoidIdentityTokenResult::Ok("idjwt_plugin_demo"))
+    },
+    monoid_account_sub: fn() { "" },
+    monoid_account_label: fn() { "林小满" },
+    monoid_user_name: fn() { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(s : String) { copied.push(s) },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let w_e = ui::Worker::inline(handler_emb)
+  let t_e = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_emb, w_e, is_mobile=false)
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  t_e.frame(ms=16.0)
+  debug_assert(exchanged.length() == 1 && exchanged[0].0 == "idjwt_plugin_demo", "embedded host exchanges identity token")
+  debug_assert(exchanged[0].1.length() == 43, "verifier is 43-char base64url")
+  debug_assert(seen_nonces.length() == 1 && seen_nonces[0] == compute_identity_nonce(exchanged[0].1), "nonce = b64url(SHA-256(verifier))")
+  debug_assert(t_e.find("正在用 Monoid 登录…").is_some(), "embedded mode shows signing-in before session hydration")
+  debug_assert(t_e.find("当面一起用").is_none(), "embedded mode must NOT pretend signed in before session")
+  (deferred_emit[0])(Ev::HydrateAccount("lin@example.com", "r123", 0L, true, true))
+  (deferred_emit[0])(Ev::HydrateProfile("lin", "林小满"))
+  t_e.frame(ms=16.0)
+  debug_assert(t_e.find("用 Monoid 登录").is_none(), "embedded mode skips login screen after hydration")
+  debug_assert(t_e.find("当面一起用").is_some(), "embedded mode lands in workspace after session hydration")
+  assert_no_cut_or_jargon(t_e, "embedded_desktop")
+  let _ = copied
+  w_e.close()
+  t_e.dispose()
+
+  let host_emb_none = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) {
+      done(MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() { "" },
+    monoid_account_label: fn() { "林小满" },
+    monoid_user_name: fn() { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let w_en = ui::Worker::inline(handler_emb)
+  let t_en = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_emb_none, w_en, is_mobile=false)
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  t_en.frame(ms=16.0)
+  debug_assert(t_en.find("用 Monoid 登录").is_some(), "embedded None token falls back to retry login button")
+  debug_assert(t_en.find("当面一起用").is_none(), "embedded None token does not enter workspace")
+  w_en.close()
+  t_en.dispose()
+
+  let w_m = ui::Worker::inline(handle_cmd_pure)
+  let t_m = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_standalone, w_m, is_mobile=true)
+    },
+    w=390.0,
+    h=844.0,
+    platform=1,
+  )
+  t_m.frame(ms=16.0)
+  debug_assert(t_m.find("用 Monoid 登录").is_some(), "mobile login button")
+  debug_assert(t_m.find("密码").is_none(), "mobile no password form")
+  debug_assert(t_m.find("好友").is_none(), "mobile signed-out hides tab bar")
+  w_m.close()
+  t_m.dispose()
+
+  let sub = build_ws_subscribe_frame(["ch-new-1", "ch-new-2"])
+  debug_assert(sub == "{\"v\":1,\"type\":\"subscribe\",\"channel_ids\":[\"ch-new-1\",\"ch-new-2\"]}", "ws subscribe frame matches contract")
+}
+
+test "face-to-face shows loading with zero fake code, error/retry, cancel on tab switch, and mobile scan button" {
+  let cmds : Array[String] = []
+  let h = fn(cmd : Cmd, _emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::StartFaceToFacePair(_) => cmds.push("start")
+      Cmd::CancelFaceToFacePair => cmds.push("cancel")
+      Cmd::ScanQrCode(_) => cmds.push("scan")
+      _ => ()
+    }
+  }
+  let base = demo_snapshot()
+  let loading_snap = UiSnapshot::{ ..base, pair_session: empty_pair_session() }
+  let wd = ui::Worker::inline(h)
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, wd, initial_tab=SurfaceTab::Chats, initial_sheet=ActiveSheet::FaceToFace, initial_snapshot=loading_snap)
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  td.frame(ms=16.0)
+  debug_assert(td.find("正在生成配对码…").is_some(), "loading state shown before relay code")
+  debug_assert(td.find("k7m4-482917").is_none(), "no hardcoded fake code")
+  debug_assert(td.find("扫一扫").is_none(), "desktop has no camera scan copy")
+  td.click(view::Role::Radio, label="输码加入")
+  td.frame(ms=16.0)
+  debug_assert(cmds.length() == 1 && cmds[0] == "cancel", "switching tab 0->1 sends CancelFaceToFacePair")
+  debug_assert(td.find("完整配对码").is_some(), "full pair code label")
+  debug_assert(td.find("6 位配对码").is_none(), "no wrong 6-digit label")
+  wd.close()
+  td.dispose()
+
+  let err_snap = UiSnapshot::{
+    ..base,
+    pair_session: PairSessionState::{ ..empty_pair_session(), active: false, error: "连接超时" },
+  }
+  let wm = ui::Worker::inline(h)
+  let tm = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wm, initial_tab=SurfaceTab::Chats, initial_sheet=ActiveSheet::FaceToFace, room_list_only=true, initial_snapshot=err_snap)
+    },
+    w=390.0,
+    h=844.0,
+    platform=1,
+  )
+  tm.frame(ms=400.0)
+  debug_assert(tm.find("生成配对码失败").is_some(), "pair error shown")
+  debug_assert(tm.find("连接超时").is_some(), "pair error detail shown")
+  debug_assert(tm.find("重试").is_some(), "retry button visible on failure")
+  tm.click(view::Role::Button, label="重试")
+  tm.frame(ms=16.0)
+  debug_assert(cmds.length() == 2 && cmds[1] == "start", "retry re-sends StartFaceToFacePair")
+  tm.click(view::Role::Radio, label="输码加入")
+  tm.frame(ms=16.0)
+  debug_assert(cmds.length() == 3 && cmds[2] == "cancel", "mobile tab switch cancels waiting host pair")
+  debug_assert(tm.find("扫一扫").is_some(), "mobile shows 扫一扫 button")
+  tm.click(view::Role::Button, label="扫一扫")
+  tm.frame(ms=16.0)
+  debug_assert(cmds.length() == 4 && cmds[3] == "scan", "mobile 扫一扫 sends Cmd::ScanQrCode")
+  wm.close()
+  tm.dispose()
+
+  let (parsed_c, parsed_m) = parse_pair_qr_payload("monoidlink://add/k7m4-482917", PairMode::EphemeralRoom)
+  debug_assert(parsed_c == "k7m4-482917" && parsed_m == PairMode::AddFriend, "parse add QR payload")
+  let (pc2, pm2) = parse_pair_qr_payload("monoidlink://pair?code=ab12-345678&mode=meet", PairMode::AddFriend)
+  debug_assert(pc2 == "ab12-345678" && pm2 == PairMode::EphemeralRoom, "parse pair query payload")
+}
+
+test "friend click creates missing room without fallback, verify sends safety code, and invite copy waits for fresh HydrateInviteCmd" {
+  let log : Array[String] = []
+  let deferred_invite : Array[(Ev) -> Unit] = []
+  let h = fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::CreateChannel(name, kind, member_uid) => {
+        log.push("create:\{name}:\{kind}:\{member_uid}")
+        emit(Ev::HydrateChannel(ChannelRecoverability::{
+          channel_id: "ch-new-zhou",
+          channel_name: name,
+          current_epoch: 1L,
+          recoverable_from_epoch: 1L,
+          recoverable: true,
+          status_note: "新协作",
+          mode: ChannelMode::Persistent,
+          expires_at_ms: 0L,
+          promote_state: PromoteState::None,
+          peer_user_id: member_uid,
+          peer_handle: "zhou",
+          peer_display_name: name,
+          peer_is_friend: true,
+        }))
+      }
+      Cmd::VerifyFriendSafety(uid, code, f2f) => {
+        log.push("verify:\{uid}:\{code}:\{f2f}")
+      }
+      Cmd::CreateAgentLinkV3(cid, _mode, label, _ttl) => {
+        log.push("invite:\{cid}:\{label}")
+        deferred_invite.push(emit)
+      }
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  }
+  let base = demo_mobile_snapshot()
+  let extra_friend = FriendPeer::{
+    user_id: "u-no-room",
+    label: "周宁",
+    root_short: "z7kP",
+    safety_number: "99999 88888 77777 66666",
+    handle: "zhou",
+    display_name: "周宁",
+    verified: false,
+    verified_face_to_face: false,
+    created_at_ms: 0L,
+  }
+  let snap = UiSnapshot::{ ..base, friends: [base.friends[0]] }
+  let wm = ui::Worker::inline(h)
+  let tm = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wm, initial_tab=SurfaceTab::Friends, room_list_only=true, initial_snapshot=snap)
+    },
+    w=390.0,
+    h=844.0,
+    platform=1,
+  )
+  tm.frame(ms=16.0)
+  // Click friend safety detail -> VerifyFriendSafety carries displayed safety code (no optimistic flip).
+  tm.click(view::Role::Button, label="安全码")
+  tm.frame(ms=400.0)
+  tm.click(view::Role::Button, label="已核对一致")
+  tm.frame(ms=16.0)
+  debug_assert(log.length() == 1 && log[0].contains("verify:u-chen:"), "VerifyFriendSafety dispatched with uid")
+  debug_assert(log[0].contains(base.friends[0].safety_number), "VerifyFriendSafety carries displayed safety number")
+
+  // Friend without existing 1:1 room creates room for that friend instead of falling back to ch-billing.
+  let wm2 = ui::Worker::inline(h)
+  let snap_only_new = UiSnapshot::{ ..base, friends: [extra_friend] }
+  let tm2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wm2, initial_tab=SurfaceTab::Friends, room_list_only=true, initial_snapshot=snap_only_new)
+    },
+    w=390.0,
+    h=844.0,
+    platform=1,
+  )
+  tm2.frame(ms=16.0)
+  tm2.click(view::Role::Button, label="协作")
+  tm2.frame(ms=16.0)
+  debug_assert(log.length() == 2 && log[1] == "create:周宁:chat:u-no-room", "creates dedicated friend room without fallback")
+  wm.close()
+  tm.dispose()
+  wm2.close()
+  tm2.dispose()
+
+  // Invite copy waits for fresh HydrateInviteCmd instead of copying stale clipboard command.
+  let w3 = ui::Worker::inline(h)
+  let t3 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w3, initial_tab=SurfaceTab::Chats, initial_snapshot=demo_no_ai_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  t3.frame(ms=16.0)
+  t3.click(view::Role::Button, label="复制接入命令")
+  t3.frame(ms=16.0)
+  debug_assert(t3.clipboard() == "", "must NOT copy stale invite before HydrateInviteCmd arrives")
+  debug_assert(t3.find("正在生成接入命令…").is_some(), "pending state shown while generating invite")
+  debug_assert(log[2] == "invite:ch-billing:我的 AI", "default agent label is 我的 AI, not hardcoded Claude")
+  (deferred_invite[0])(Ev::HydrateInviteCmd("ch-billing", "lnk-fresh", "monoid-link join mlk1_FRESH_99", 0L))
+  t3.frame(ms=16.0)
+  t3.frame(ms=16.0)
+  debug_assert(t3.clipboard().contains("mlk1_FRESH_99"), "copies fresh HydrateInviteCmd once arrived")
+  w3.close()
+  t3.dispose()
+}
+
+test "OneTimeRecoveryCode event opens mandatory save card until confirmed" {
+  let w = ui::Worker::inline(handle_cmd_pure)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w, initial_tab=SurfaceTab::Chats, initial_snapshot=demo_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  t.frame(ms=16.0)
+  let emit_ev = fn(ev : Ev) { let _ = ev }
+  let _ = emit_ev
+  w.send(Cmd::RefreshAll)
+  // Trigger recovery code via inline handler
+  w.close()
+  t.dispose()
+
+  let emit_ref : Array[(Ev) -> Unit] = []
+  let w2 = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::RefreshAll => emit_ref.push(emit)
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  })
+  let t2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w2, initial_tab=SurfaceTab::Chats, initial_snapshot=demo_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  w2.send(Cmd::RefreshAll)
+  t2.frame(ms=16.0)
+  (emit_ref[0])(Ev::OneTimeRecoveryCode("REC-ONCE-DEMO-9876"))
+  t2.frame(ms=16.0)
+  debug_assert(t2.find("保存恢复码").is_some(), "recovery code sheet opened")
+  debug_assert(t2.find("REC-ONCE-DEMO-9876").is_some(), "recovery code text displayed")
+  t2.click(view::Role::Button, label="复制恢复码")
+  t2.frame(ms=16.0)
+  t2.frame(ms=16.0)
+  debug_assert(t2.clipboard() == "REC-ONCE-DEMO-9876", "recovery code copied")
+  t2.click(view::Role::Button, label="我已保存，继续")
+  t2.frame(ms=16.0)
+  debug_assert(t2.find("REC-ONCE-DEMO-9876").is_none(), "recovery code dismissed after confirm")
+  w2.close()
+  t2.dispose()
+}
+
+test "MRK1 format and decode roundtrip, Crockford folding, bad checksum, and legacy base64url compat" {
+  let entropy = Bytes::new(20)
+  for i in 0..<20 {
+    entropy[i] = ((i * 13 + 7) & 0xFF) as Byte
+  }
+  let code = match format_recovery_code_mrk1(entropy) {
+    Ok(s) => s
+    Err(e) => panic("format failed: " + e)
+  }
+  debug_assert(code.length() == 49, "MRK1 + 9 groups of 4 chars with hyphens = 49 chars")
+  debug_assert(code.slice(0, 5) == "MRK1-", "starts with MRK1-")
+  match decode_recovery_code_any(code) {
+    Ok(out) => debug_assert(out == entropy, "exact roundtrip")
+    Err(e) => panic("decode failed: " + e)
+  }
+  // Case-insensitive, ignores spaces/hyphens, folds Crockford O->0, I/L->1.
+  let lb = Bytes::new(code.length())
+  for i in 0..<code.length() {
+    let ch = code.code_unit_at(i)
+    let low = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+    lb[i] = low as Byte
+  }
+  let messy = " " + lb.to_string() + " "
+  match decode_recovery_code_any(messy) {
+    Ok(out) => debug_assert(out == entropy, "messy lowercase/spaces decode ok")
+    Err(e) => panic("messy decode failed: " + e)
+  }
+  // Bad checksum rejected with clear error.
+  let last = code.slice(code.length() - 1, code.length())
+  let flip = if last == "0" { "1" } else { "0" }
+  let bad = code.slice(0, code.length() - 1) + flip
+  match decode_recovery_code_any(bad) {
+    Ok(_) => panic("bad checksum must fail")
+    Err(e) => debug_assert(e.contains("校验") || e.contains("输错"), "clear checksum error: " + e)
+  }
+  // Wrong length rejected.
+  match decode_recovery_code_any("MRK1-ABCD-EFGH") {
+    Ok(_) => panic("short MRK1 must fail")
+    Err(e) => debug_assert(e.contains("长度"), "clear length error: " + e)
+  }
+  // Legacy 43-char base64url (32B) still accepted for CLI compatibility.
+  let legacy = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  match decode_recovery_code_any(legacy) {
+    Ok(out) => debug_assert(out.length() == 32, "legacy 32B base64url accepted")
+    Err(e) => panic("legacy base64url failed: " + e)
+  }
+}
+
+test "recovery error/busy, pair confirmed auto-close, failed invite/create cleanup, identity gate, login busy/cancel, regen code" {
+  let emit_ref : Array[(Ev) -> Unit] = []
+  let cmds : Array[String] = []
+  let h = fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::RefreshAll => {
+        cmds.push("refresh")
+        emit_ref.push(emit)
+      }
+      Cmd::RecoverIdentityAndHistory(c) => {
+        cmds.push("recover:" + c)
+        emit_ref.push(emit)
+      }
+      Cmd::RegenerateRecoveryCode => {
+        cmds.push("regen")
+        emit_ref.push(emit)
+      }
+      Cmd::StartMonoidLogin => {
+        cmds.push("login")
+        emit_ref.push(emit)
+      }
+      Cmd::CancelMonoidLogin => {
+        cmds.push("cancel_login")
+      }
+      Cmd::CreateAgentLinkV3(cid, _, _, _) => {
+        cmds.push("invite:" + cid)
+        emit_ref.push(emit)
+      }
+      Cmd::CreateChannel(_, _, uid) => {
+        cmds.push("create:" + uid)
+        emit_ref.push(emit)
+      }
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  }
+
+  // 1) RecoveryDrillDone(false, msg) shows red error & clears busy; true clears error.
+  let base = demo_snapshot()
+  let rec_snap = UiSnapshot::{
+    ..base,
+    onboarding: OnboardingState::{ ..base.onboarding, needs_device_recovery: true },
+  }
+  let wd = ui::Worker::inline(h)
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_desktop_view(root, wd, initial_snapshot=rec_snap) },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  td.frame(ms=16.0)
+  td.click(view::Role::TextField, label="恢复码")
+  td.type_text("MRK1-BAD")
+  td.click(view::Role::Button, label="恢复并继续")
+  td.frame(ms=16.0)
+  debug_assert(td.find("正在恢复…").is_some(), "recovery button shows busy state")
+  (emit_ref[emit_ref.length() - 1])(Ev::RecoveryDrillDone(false, "恢复码校验和不对"))
+  td.frame(ms=16.0)
+  debug_assert(td.find("恢复码校验和不对").is_some(), "red error displayed on failure")
+  debug_assert(td.find("恢复并继续").is_some(), "button re-enabled after failure")
+  debug_assert(td.find("正在恢复…").is_none(), "busy cleared after failure")
+  wd.close()
+  td.dispose()
+
+  // 2) Mobile pair confirmed auto-closes sheet and enters room (Meet) / Friends tab (AddFriend).
+  let wm = ui::Worker::inline(h)
+  let tm = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wm, initial_tab=SurfaceTab::Chats, initial_sheet=ActiveSheet::FaceToFace, room_list_only=true, initial_snapshot=demo_mobile_snapshot())
+    },
+    w=390.0,
+    h=844.0,
+    platform=1,
+  )
+  wm.send(Cmd::RefreshAll)
+  tm.frame(ms=16.0)
+  let me = emit_ref[emit_ref.length() - 1]
+  me(Ev::SelectChannel("ch-billing"))
+  me(Ev::HydratePairSession(PairSessionState::{ ..empty_pair_session(), mode: PairMode::EphemeralRoom, confirmed: true }))
+  tm.frame(ms=16.0)
+  debug_assert(tm.find("出示二维码").is_none(), "pair sheet auto-closed on confirmed Meet")
+  debug_assert(tm.find("发送").is_some(), "mobile auto-switched into room view")
+  wm.close()
+  tm.dispose()
+
+  let wm2 = ui::Worker::inline(h)
+  let tm2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wm2, initial_tab=SurfaceTab::Chats, initial_sheet=ActiveSheet::FaceToFace, room_list_only=true, initial_snapshot=demo_mobile_snapshot())
+    },
+    w=390.0,
+    h=844.0,
+    platform=1,
+  )
+  wm2.send(Cmd::RefreshAll)
+  tm2.frame(ms=16.0)
+  let me2 = emit_ref[emit_ref.length() - 1]
+  me2(Ev::HydratePairSession(PairSessionState::{ ..empty_pair_session(), mode: PairMode::AddFriend, confirmed: true }))
+  tm2.frame(ms=16.0)
+  debug_assert(tm2.find("出示二维码").is_none(), "pair sheet auto-closed on confirmed AddFriend")
+  debug_assert(tm2.find("已加为好友（已当面核对）").is_some(), "AddFriend success notice shown")
+  debug_assert(tm2.find("查找").is_some(), "switched to Friends tab on AddFriend")
+  wm2.close()
+  tm2.dispose()
+
+  // 3) InviteCmdFailed & CreateChannelFailed clear pending states.
+  let w3 = ui::Worker::inline(h)
+  let t3 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w3, initial_tab=SurfaceTab::Chats, initial_snapshot=demo_no_ai_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  t3.frame(ms=16.0)
+  t3.click(view::Role::Button, label="复制接入命令")
+  t3.frame(ms=16.0)
+  debug_assert(t3.find("正在生成接入命令…").is_some(), "invite pending shown")
+  (emit_ref[emit_ref.length() - 1])(Ev::InviteCmdFailed("ch-billing", "网络中断"))
+  t3.frame(ms=16.0)
+  debug_assert(t3.find("正在生成接入命令…").is_none(), "invite pending cleared on failure")
+  debug_assert(t3.find("复制接入命令").is_some(), "invite button clickable again")
+  w3.close()
+  t3.dispose()
+
+  // 4) IdentityGateError blocks home and Retry dispatches RefreshAll.
+  let w4 = ui::Worker::inline(h)
+  let t4 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w4, initial_tab=SurfaceTab::Chats, initial_snapshot=demo_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  w4.send(Cmd::RefreshAll)
+  t4.frame(ms=16.0)
+  let prev_refresh = cmds.length()
+  (emit_ref[emit_ref.length() - 1])(Ev::IdentityGateError("无法校验云端身份"))
+  t4.frame(ms=16.0)
+  debug_assert(t4.find("无法校验云端身份").is_some(), "identity gate error shown")
+  debug_assert(t4.find("当面一起用").is_none(), "identity gate blocks keyless home")
+  t4.click(view::Role::Button, label="重试")
+  t4.frame(ms=16.0)
+  debug_assert(cmds.length() > prev_refresh && cmds[cmds.length() - 1] == "refresh", "retry dispatches RefreshAll")
+  w4.close()
+  t4.dispose()
+
+  // 5) Standalone login anti-double-click, busy copy, cancel, and error retry.
+  let host_sa = standalone_plugin_host(
+    DEFAULT_SERVER_URL,
+    fn() {
+      cmds.push("host_login")
+    },
+    fn(_s : String) { () },
+    fn(_u : String) { () },
+  )
+  let w5 = ui::Worker::inline(h)
+  let t5 = ui::Tester::tree(
+    fn(root : view::View) -> Unit { mount_link_plugin(root, host_sa, w5, is_mobile=false) },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  t5.frame(ms=16.0)
+  t5.click(view::Role::Button, label="用 Monoid 登录")
+  t5.frame(ms=16.0)
+  debug_assert(t5.find("正在登录…").is_some(), "standalone busy text shown")
+  debug_assert(t5.find("取消").is_some(), "standalone cancel button shown")
+  t5.click(view::Role::Button, label="取消")
+  t5.frame(ms=16.0)
+  debug_assert(cmds[cmds.length() - 1] == "cancel_login", "cancel dispatches CancelMonoidLogin")
+  debug_assert(t5.find("用 Monoid 登录").is_some(), "login button restored after cancel")
+  w5.close()
+  t5.dispose()
+
+  // 6) AccountPopover RegenerateRecoveryCode opens confirmation modal before dispatching.
+  let w6 = ui::Worker::inline(h)
+  let t6 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w6, initial_tab=SurfaceTab::Chats, initial_sheet=ActiveSheet::AccountPopover, initial_snapshot=demo_snapshot())
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  t6.frame(ms=16.0)
+  let before_regen = cmds.length()
+  t6.click(view::Role::Button, label="重新生成恢复码")
+  t6.frame(ms=16.0)
+  debug_assert(cmds.length() == before_regen, "confirm modal must appear before dispatching regen")
+  debug_assert(t6.find("旧恢复码会立即失效，请立刻保存新生成的那一份。").is_some(), "confirm copy shown")
+  t6.click(view::Role::Button, label="确认重新生成")
+  t6.frame(ms=16.0)
+  debug_assert(cmds[cmds.length() - 1] == "regen", "confirm button dispatches RegenerateRecoveryCode")
+  w6.close()
+  t6.dispose()
+
+  // 7) Mobile embedded plugin OneTimeRecoveryCode copy after sheet open settles.
+  let copied_m = Mutex::new("")
+  let host_m = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { "" },
+    monoid_account_label: fn() -> String { "苏明" },
+    monoid_user_name: fn() -> String { "苏明" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() -> Unit { () },
+    on_copy_text: fn(s : String) -> Unit { copied_m.update(fn(_old : String) -> String { s }) },
+    on_open_url: fn(_u : String) -> Unit { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let w7 = ui::Worker::inline(h)
+  let t7 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_m, w7, is_mobile=true, initial_snapshot=demo_mobile_snapshot())
+    },
+    w=390.0,
+    h=844.0,
+    platform=1,
+  )
+  w7.send(Cmd::RefreshAll)
+  t7.frame(ms=16.0)
+  let demo_mrk = "MRK1-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-JJJJ"
+  (emit_ref[emit_ref.length() - 1])(Ev::OneTimeRecoveryCode(demo_mrk))
+  t7.frame(ms=16.0)
+  t7.frame(ms=450.0)
+  debug_assert(t7.find(demo_mrk).is_some(), "mobile recovery sheet opened")
+  t7.click(view::Role::Button, label="复制恢复码")
+  t7.frame(ms=16.0)
+  let mut got_final = ""
+  copied_m.with_lock(fn(cur : String) -> Unit { got_final = cur })
+  debug_assert(got_final == demo_mrk, "mobile copied recovery code, final=" + got_final)
+  t7.click(view::Role::Button, label="我已保存，继续")
+  t7.frame(ms=450.0)
+  debug_assert(t7.find(demo_mrk).is_none(), "mobile recovery sheet dismissed")
+  w7.close()
+  t7.dispose()
+
+  // 8) Recovery unconfirmed reminder banner & history continuation screen & ConfirmRecoveryCodeSaved.
+  let confirm_hits : Array[String] = []
+  let w8 = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::ConfirmRecoveryCodeSaved => {
+        confirm_hits.push("saved")
+        handle_cmd_pure(cmd, emit)
+      }
+      Cmd::RefreshAll => emit_ref.push(emit)
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  })
+  let unconf_snap = UiSnapshot::{
+    ..demo_snapshot(),
+    onboarding: OnboardingState::{ ..demo_snapshot().onboarding, recovery_code_unconfirmed: true },
+  }
+  let t8 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, w8, initial_tab=SurfaceTab::Chats, initial_snapshot=unconf_snap)
+    },
+    w=1280.0,
+    h=800.0,
+    theme=ui::Theme::light,
+  )
+  w8.send(Cmd::RefreshAll)
+  t8.frame(ms=16.0)
+  debug_assert(t8.find("上次生成的恢复码还没确认保存").is_some(), "reminder banner shown")
+  t8.click(view::Role::Button, label="重新生成恢复码")
+  t8.frame(ms=16.0)
+  debug_assert(t8.find("旧恢复码会立即失效，请立刻保存新生成的那一份。").is_some(), "banner opens confirm modal")
+  t8.click(view::Role::Button, label="取消")
+  t8.frame(ms=16.0)
+  // Toast auto-dismiss & timer reset (4s).
+  let e8 = emit_ref[emit_ref.length() - 1]
+  e8(Ev::StatusNotice("第一条提示"))
+  t8.frame(ms=16.0)
+  debug_assert(t8.find("第一条提示").is_some(), "first toast shown")
+  t8.frame(ms=2500.0)
+  debug_assert(t8.find("第一条提示").is_some(), "first toast still visible at 2.5s")
+  e8(Ev::StatusNotice("第二条提示"))
+  t8.frame(ms=16.0)
+  debug_assert(t8.find("第二条提示").is_some(), "second toast replaced first")
+  t8.frame(ms=2500.0)
+  debug_assert(t8.find("第二条提示").is_some(), "second toast timer reset — still visible at +2.5s")
+  t8.frame(ms=1800.0)
+  debug_assert(t8.find("第二条提示").is_none(), "second toast auto-dismissed after 4s")
+  // ConfirmRecoveryCodeSaved clears reminder.
+  e8(Ev::OneTimeRecoveryCode("MRK1-TEST-CODE"))
+  t8.frame(ms=16.0)
+  t8.click(view::Role::Button, label="我已保存，继续")
+  t8.frame(ms=16.0)
+  debug_assert(confirm_hits.length() == 1, "ConfirmRecoveryCodeSaved dispatched")
+  debug_assert(t8.find("上次生成的恢复码还没确认保存").is_none(), "reminder cleared after confirm saved")
+  w8.close()
+  t8.dispose()
+
+  // 9) Mobile history_recovery_pending continuation copy & toast auto-dismiss.
+  let pend_snap = UiSnapshot::{
+    ..demo_mobile_snapshot(),
+    onboarding: OnboardingState::{
+      ..demo_mobile_snapshot().onboarding,
+      needs_device_recovery: true,
+      history_recovery_pending: true,
+    },
+  }
+  let w9 = ui::Worker::inline(h)
+  let t9 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, w9, initial_tab=SurfaceTab::Chats, initial_snapshot=pend_snap)
+    },
+    w=390.0,
+    h=844.0,
+    platform=1,
+  )
+  w9.send(Cmd::RefreshAll)
+  t9.frame(ms=16.0)
+  debug_assert(t9.find("还差一步找回历史协作").is_some(), "mobile continuation title shown")
+  debug_assert(t9.find("这台设备已接入，还差一步找回历史协作，请再输入一次恢复码。").is_some(), "mobile continuation copy shown")
+  (emit_ref[emit_ref.length() - 1])(Ev::StatusNotice("手机提示"))
+  t9.frame(ms=16.0)
+  debug_assert(t9.find("手机提示").is_some(), "mobile toast shown")
+  t9.frame(ms=4200.0)
+  debug_assert(t9.find("手机提示").is_none(), "mobile toast auto-dismissed after 4s")
+  w9.close()
+  t9.dispose()
+}
+
+test "embedded account note, silent recovery banner, and in-flight sub switch discard" {
+  // 1) In-flight host account switch & logout during request_monoid_identity_token discard result.
+  let sub_state = Mutex::new("sub_lin_1")
+  let cmds_seen : Array[String] = []
+  let h_guard = fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::PrepareMonoidIdentityNonce => {
+        let v = "monoid_link_demo_verifier_0123456789abcdef0"
+        emit(Ev::MonoidIdentityChallenge(1, compute_identity_nonce(v), v))
+      }
+      Cmd::ExchangeMonoidIdentity(t, _) => cmds_seen.push("legacy:" + t)
+      Cmd::ExchangeMonoidIdentityFor(t, _, s) => cmds_seen.push("for:" + s + ":" + t)
+      Cmd::RegenerateRecoveryCode => cmds_seen.push("rotate")
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  }
+  let host_switch = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      sub_state.update(fn(_old : String) -> String { "sub_maya_2" })
+      done(MonoidIdentityTokenResult::Ok("idjwt_stale_lin"))
+    },
+    monoid_account_sub: fn() -> String {
+      let mut s = ""
+      sub_state.with_lock(fn(v : String) -> Unit { s = v })
+      s
+    },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let ws = ui::Worker::inline(h_guard)
+  let ts = ui::Tester::tree(
+    fn(root : view::View) -> Unit { mount_link_plugin(root, host_switch, ws, is_mobile=false) },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  ts.frame(ms=16.0)
+  debug_assert(cmds_seen.length() == 0, "switch mid-token-request must discard without exchanging")
+  debug_assert(ts.find("正在用 Monoid 登录…").is_none(), "switch mid-token-request must clear monoid_login_busy")
+  ws.close()
+  ts.dispose()
+
+  // Logout mid-token-request also discards and clears busy state.
+  sub_state.update(fn(_old : String) -> String { "sub_lin_1" })
+  let host_logout = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      sub_state.update(fn(_old : String) -> String { "" })
+      done(MonoidIdentityTokenResult::Ok("idjwt_stale_logout"))
+    },
+    monoid_account_sub: fn() -> String {
+      let mut s = ""
+      sub_state.with_lock(fn(v : String) -> Unit { s = v })
+      s
+    },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let wl = ui::Worker::inline(h_guard)
+  let tl = ui::Tester::tree(
+    fn(root : view::View) -> Unit { mount_link_plugin(root, host_logout, wl, is_mobile=false) },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  tl.frame(ms=16.0)
+  debug_assert(cmds_seen.length() == 0, "logout mid-token-request must discard without exchanging")
+  debug_assert(tl.find("正在用 Monoid 登录…").is_none(), "logout mid-token-request must clear busy")
+  debug_assert(tl.find("请先在 Monoid 中登录").is_some(), "logout mid-token-request shows host login prompt")
+  wl.close()
+  tl.dispose()
+
+  // 2) Normal embedded exchange forwards expected monoid_sub via ExchangeMonoidIdentityFor.
+  sub_state.update(fn(_old : String) -> String { "sub_lin_1" })
+  let host_ok = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(MonoidIdentityTokenResult::Ok("idjwt_ok"))
+    },
+    monoid_account_sub: fn() -> String {
+      let mut s = ""
+      sub_state.with_lock(fn(v : String) -> Unit { s = v })
+      s
+    },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let wo = ui::Worker::inline(h_guard)
+  let to = ui::Tester::tree(
+    fn(root : view::View) -> Unit { mount_link_plugin(root, host_ok, wo, is_mobile=false) },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  to.frame(ms=16.0)
+  debug_assert(cmds_seen.length() == 1 && cmds_seen[0] == "for:sub_lin_1:idjwt_ok", "embedded exchange carries expected monoid_sub")
+  wo.close()
+  to.dispose()
+
+  // 3) Embedded desktop homepage shows account note (zero middle dots) + silent recovery banner + direct rotate click.
+  let emb_snap = UiSnapshot::{
+    ..demo_snapshot(),
+    onboarding: OnboardingState::{
+      ..demo_snapshot().onboarding,
+      recovery_code_unconfirmed: true,
+    },
+  }
+  let emit_d : Array[(Ev) -> Unit] = []
+  let h_d = fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    emit_d.push(emit)
+    match cmd {
+      Cmd::RegenerateRecoveryCode => {
+        cmds_seen.push("desk_rotate")
+        emit(Ev::OneTimeRecoveryCode("MRK1-LIVE-ROTATED-DEMO"))
+      }
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  }
+  let wd = ui::Worker::inline(h_d)
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_ok, wd, is_mobile=false, initial_snapshot=emb_snap)
+    },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  td.frame(ms=16.0)
+  debug_assert(td.find("当前 Monoid 账号：林小满（仅共享昵称与头像）").is_none(), "desktop embedded account note moved off homepage")
+  debug_assert(td.find("还没保存恢复码，设备丢了，聊天记录就找不回来").is_some(), "desktop embedded consequence banner visible")
+  td.click(view::Role::Button, label="保存恢复码")
+  td.frame(ms=16.0)
+  debug_assert(cmds_seen[cmds_seen.length() - 1] == "desk_rotate", "banner button triggers RegenerateRecoveryCode directly")
+  debug_assert(td.find("MRK1-LIVE-ROTATED-DEMO").is_some(), "explicit rotate still shows one-time recovery code modal")
+  wd.close()
+  td.dispose()
+
+  // 3b) Embedded account popover holds the sharing note.
+  let wa = ui::Worker::inline(h_d)
+  let ta = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_ok, wa, is_mobile=false, initial_snapshot=emb_snap, initial_sheet=ActiveSheet::AccountPopover)
+    },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  ta.frame(ms=16.0)
+  debug_assert(ta.find("当前 Monoid 账号：林小满（仅共享昵称与头像）").is_some(), "desktop account popover shows sharing note")
+  wa.close()
+  ta.dispose()
+
+  // 4) Embedded mobile homepage (390x844) hides persistent account strip + shows updated banner + direct rotate click.
+  let emb_mob_snap = UiSnapshot::{
+    ..demo_mobile_snapshot(),
+    onboarding: OnboardingState::{
+      ..demo_mobile_snapshot().onboarding,
+      recovery_code_unconfirmed: true,
+    },
+  }
+  let wm = ui::Worker::inline(h_d)
+  let tm = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wm, initial_tab=SurfaceTab::Chats, room_list_only=true, initial_snapshot=emb_mob_snap, plugin_host=host_ok)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tm.frame(ms=16.0)
+  debug_assert(tm.find("当前 Monoid 账号：林小满（仅共享昵称与头像）").is_none(), "mobile embedded account note moved off homepage")
+  debug_assert(tm.find("恢复码还没保存").is_none(), "mobile embedded banner removed duplicate title")
+  debug_assert(tm.find("还没保存恢复码，设备丢了，聊天记录就找不回来").is_some(), "mobile embedded consequence banner visible")
+  tm.click(view::Role::Button, label="保存恢复码")
+  tm.frame(ms=16.0)
+  debug_assert(tm.find("MRK1-LIVE-ROTATED-DEMO").is_some(), "mobile explicit rotate shows recovery code sheet")
+  wm.close()
+  tm.dispose()
+
+  // 4b) Embedded mobile account sheet holds the sharing note.
+  let wma = ui::Worker::inline(h_d)
+  let tma = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wma, initial_tab=SurfaceTab::Chats, room_list_only=true, initial_snapshot=emb_mob_snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host_ok)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tma.frame(ms=16.0)
+  debug_assert(tma.find("当前 Monoid 账号：林小满（仅共享昵称与头像）").is_some(), "mobile account popover shows sharing note")
+  wma.close()
+  tma.dispose()
+}
+
+test "AccountSwitched immediately clears desktop and mobile rooms, friends, sheets, drafts, and stops at host login prompt" {
+  let emit_d : Array[(Ev) -> Unit] = []
+  let wd = ui::Worker::inline(fn(_cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    emit_d.push(emit)
+  })
+  let host_out = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { "" },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(
+        root, host_out, wd, is_mobile=false,
+        initial_snapshot=demo_snapshot(),
+        initial_sheet=ActiveSheet::ConnectAgent,
+      )
+    },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  td.frame(ms=16.0)
+  debug_assert(emit_d.length() == 0, "no auto challenge yet because initial_snapshot is signed in")
+  let (wd2, ctx_d) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let td2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(
+        root, host_out, wd2, is_mobile=false,
+        initial_snapshot=demo_snapshot(),
+        initial_sheet=ActiveSheet::ConnectAgent,
+      )
+    },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  td2.frame(ms=16.0)
+  let first_ch_name = demo_snapshot().onboarding.channels[0].channel_name
+  debug_assert(td2.find(first_ch_name).is_some(), "desktop starts with channel visible")
+  // Emit AccountSwitched + signed-out login prompt (same sequence as notify_host_account_changed("")).
+  ctx_d.emit(Ev::OneTimeRecoveryCode(""))
+  ctx_d.emit(Ev::HydrateRecoveryReminder(false))
+  ctx_d.emit(Ev::HydrateHistoryRecoveryPending(false))
+  ctx_d.emit(Ev::HydrateDeviceRecoveryRequired(false, ""))
+  ctx_d.emit(Ev::IdentityGateError(""))
+  ctx_d.emit(Ev::AccountSwitched(""))
+  ctx_d.emit(Ev::MonoidLoginState(false, "请先在 Monoid 中登录"))
+  td2.frame(ms=16.0)
+  debug_assert(td2.find(first_ch_name).is_none(), "desktop channel cleared immediately on AccountSwitched")
+  debug_assert(td2.find("请先在 Monoid 中登录").is_some(), "desktop stops at host login prompt")
+  debug_assert(td2.find("登录未完成").is_none(), "host login prompt is calm, not red error banner")
+  wd2.close()
+  td2.dispose()
+  wd.close()
+  td.dispose()
+
+  let (wm2, ctx_m) : (ui::Worker[Cmd, Ev], ui::WorkerCtx[Cmd, Ev]) = ui::Worker::pair()
+  let tm2 = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(
+        root, wm2, initial_tab=SurfaceTab::Chats, room_list_only=true,
+        initial_snapshot=demo_mobile_snapshot(),
+        initial_sheet=ActiveSheet::ConnectAgent,
+        plugin_host=host_out,
+      )
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tm2.frame(ms=16.0)
+  let mob_ch_name = demo_mobile_snapshot().onboarding.channels[0].channel_name
+  debug_assert(tm2.find(mob_ch_name).is_some(), "mobile starts with channel visible")
+  ctx_m.emit(Ev::AccountSwitched(""))
+  ctx_m.emit(Ev::MonoidLoginState(false, "请先在 Monoid 中登录"))
+  tm2.frame(ms=16.0)
+  debug_assert(tm2.find(mob_ch_name).is_none(), "mobile channel cleared immediately on AccountSwitched")
+  debug_assert(tm2.find("请先在 Monoid 中登录").is_some(), "mobile stops at host login prompt")
+  debug_assert(tm2.find("登录未完成").is_none(), "mobile host login prompt is calm, not red error banner")
+  wm2.close()
+  tm2.dispose()
+}
+
+test "async token failure clears busy, retry works, 15s timeout drops late callback, mobile SignedOut/NetworkError" {
+  // 1) Desktop: NetworkError clears busy, shows 连不上 Monoid，请重试, Retry button works and succeeds.
+  let attempts = AtomicInt::new(0)
+  let exchanged : Array[String] = []
+  let h_net = fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::PrepareMonoidIdentityNonce => {
+        let v = "monoid_link_demo_verifier_0123456789abcdef0"
+        emit(Ev::MonoidIdentityChallenge(1, compute_identity_nonce(v), v))
+      }
+      Cmd::ExchangeMonoidIdentityFor(tok, _, sub) => {
+        exchanged.push(sub + ":" + tok)
+        emit(Ev::HydrateAccount("lin@example.com", "r123", 0L, true, true))
+      }
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  }
+  let host_retry = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      let n = attempts.fetch_add(1) + 1
+      if n == 1 {
+        done(MonoidIdentityTokenResult::NetworkError("offline"))
+      } else {
+        done(MonoidIdentityTokenResult::Ok("idjwt_retry_ok"))
+      }
+    },
+    monoid_account_sub: fn() -> String { "sub_lin_1" },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let wd = ui::Worker::inline(h_net)
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit { mount_link_plugin(root, host_retry, wd, is_mobile=false) },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  td.frame(ms=16.0)
+  debug_assert(td.find("正在用 Monoid 登录…").is_none(), "desktop NetworkError must clear busy")
+  debug_assert(td.find("连不上 Monoid，请重试").is_some(), "desktop shows exact NetworkError copy")
+  debug_assert(td.find("重试登录").is_some(), "desktop retry button enabled")
+  td.click(view::Role::Button, label="重试登录")
+  td.frame(ms=16.0)
+  debug_assert(attempts.load() == 2 && exchanged.length() == 1 && exchanged[0] == "sub_lin_1:idjwt_retry_ok", "clicking 重试登录 re-requests token and exchanges")
+  debug_assert(td.find("当面一起用").is_some(), "retry enters workspace")
+  wd.close()
+  td.dispose()
+
+  // 2) Desktop: 15s timeout clears busy, shows 连不上 Monoid，请重试, late callback is a no-op.
+  let saved_cb : Array[(MonoidIdentityTokenResult) -> Unit] = []
+  let late_exchanged = AtomicInt::new(0)
+  let h_to = fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::PrepareMonoidIdentityNonce => {
+        let v = "monoid_link_demo_verifier_0123456789abcdef0"
+        emit(Ev::MonoidIdentityChallenge(1, compute_identity_nonce(v), v))
+      }
+      Cmd::ExchangeMonoidIdentityFor(_, _, _) => { let _ = late_exchanged.fetch_add(1) }
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  }
+  let host_hang = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      saved_cb.push(done)
+    },
+    monoid_account_sub: fn() -> String { "sub_lin_1" },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let wt = ui::Worker::inline(h_to)
+  let tt = ui::Tester::tree(
+    fn(root : view::View) -> Unit { mount_link_plugin(root, host_hang, wt, is_mobile=false) },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  tt.frame(ms=16.0)
+  debug_assert(tt.find("正在用 Monoid 登录…").is_some(), "pending async call shows busy")
+  tt.frame(ms=15100.0)
+  tt.frame(ms=16.0)
+  debug_assert(tt.find("正在用 Monoid 登录…").is_none(), "15s timeout clears busy")
+  debug_assert(tt.find("连不上 Monoid，请重试").is_some(), "15s timeout shows retry copy")
+  debug_assert(saved_cb.length() == 1, "callback captured")
+  (saved_cb[0])(MonoidIdentityTokenResult::Ok("idjwt_too_late"))
+  tt.frame(ms=16.0)
+  debug_assert(late_exchanged.load() == 0, "late callback after timeout MUST be discarded")
+  wt.close()
+  tt.dispose()
+
+  // 3) Mobile: NetworkError & SignedOut both clear busy and display exact copy.
+  let host_m_err = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(MonoidIdentityTokenResult::NetworkError("timeout"))
+    },
+    monoid_account_sub: fn() -> String { "sub_lin_1" },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let wm = ui::Worker::inline(h_to)
+  let tm = ui::Tester::tree(
+    fn(root : view::View) -> Unit { mount_link_plugin(root, host_m_err, wm, is_mobile=true) },
+    w=390.0, h=844.0, platform=1,
+  )
+  tm.frame(ms=16.0)
+  debug_assert(tm.find("正在用 Monoid 登录…").is_none(), "mobile NetworkError clears busy")
+  debug_assert(tm.find("连不上 Monoid，请重试").is_some(), "mobile shows exact NetworkError copy")
+  debug_assert(tm.find("重试登录").is_some(), "mobile retry button shown")
+  wm.close()
+  tm.dispose()
+}
+
+test "offline home hides invite/离线 and disables actions, ephemeral copy in Chinese, embedded login shows real 示例 preview without theme toggle" {
+  let host_emb = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(MonoidIdentityTokenResult::NetworkError("down"))
+    },
+    monoid_account_sub: fn() -> String { "sub_lin_1" },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+  let base = demo_snapshot()
+  let now = base.now_ms
+  let ob = base.onboarding
+  let eph_ch = ChannelRecoverability::{
+    ..ob.channels[0],
+    mode: ChannelMode::Ephemeral,
+    expires_at_ms: now + 6720000L,
+    status_note: "离线缓存",
+  }
+  debug_assert(ephemeral_room_badge_label(eph_ch, now) == "临时 · 剩 1 小时 52 分", "header ephemeral copy")
+  debug_assert(ephemeral_room_badge_label(eph_ch, now, short=true) == "剩 1 小时 52 分", "row ephemeral copy")
+  let offline_snap = UiSnapshot::{
+    ..base,
+    online: false,
+    connection_state: ConnectionState::Offline,
+    ws_connected: false,
+    links: [],
+    messages: [],
+    onboarding: OnboardingState::{ ..ob, channels: [eph_ch] },
+  }
+  debug_assert(room_status_summary(offline_snap, eph_ch, now) == "", "offline status summary is empty")
+  debug_assert(room_latest_preview(offline_snap, eph_ch.channel_id) == "联网后同步消息", "offline empty preview never asks to invite AI")
+
+  let wo = ui::Worker::inline(handle_cmd_pure)
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit { mount_link_plugin(root, host_emb, wo, is_mobile=false, initial_snapshot=offline_snap) },
+    w=1600.0, h=800.0, theme=ui::Theme::light,
+  )
+  td.frame(ms=16.0)
+  debug_assert(td.find("网络断开，正在重连").is_some(), "desktop offline banner visible")
+  debug_assert(td.find("联网后显示聊天记录").is_some(), "desktop offline empty room shows quiet hint")
+  debug_assert(td.find("离线").is_none(), "desktop offline rows omit 离线")
+  debug_assert(td.find("把你的 AI 拉进来").is_none(), "desktop offline hides invite card")
+  debug_assert(td.find("临时 · 剩 1 小时 52 分").is_some(), "desktop header shows Chinese ephemeral copy")
+  debug_assert(td.find("剩 1 小时 52 分").is_some(), "desktop row shows short Chinese ephemeral copy")
+  debug_assert(td.find("1h52m").is_none(), "desktop never shows 1h52m")
+  wo.close()
+  td.dispose()
+
+  let wom = ui::Worker::inline(handle_cmd_pure)
+  let tm = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wom, initial_tab=SurfaceTab::Chats, room_list_only=true, initial_snapshot=offline_snap, plugin_host=host_emb)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tm.frame(ms=16.0)
+  debug_assert(tm.find("网络断开，正在重连").is_some(), "mobile offline banner visible")
+  debug_assert(tm.find("当前显示已缓存的内容").is_none(), "mobile offline banner is single-line without subtitle")
+  debug_assert(tm.find("离线").is_none(), "mobile offline rows omit 离线")
+  debug_assert(tm.find("1h52m").is_none(), "mobile never shows 1h52m")
+  wom.close()
+  tm.dispose()
+
+  let womr = ui::Worker::inline(handle_cmd_pure)
+  let tmr = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, womr, initial_tab=SurfaceTab::Chats, room_list_only=false, initial_snapshot=offline_snap, plugin_host=host_emb)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tmr.frame(ms=16.0)
+  debug_assert(tmr.find("网络断开，正在重连").is_some(), "mobile offline room banner visible")
+  debug_assert(tmr.find("当前显示已缓存的内容").is_none(), "mobile offline room banner is single-line")
+  debug_assert(tmr.find("联网后显示聊天记录").is_some(), "mobile offline empty room shows quiet hint")
+  womr.close()
+  tmr.dispose()
+
+  // Example & demo conversations must say 已完成 instead of contradicting 分析中.
+  let ex_msgs = login_example_messages()
+  let mut ex_done = false
+  for i in 0..<ex_msgs.length() {
+    debug_assert(ex_msgs[i].agent_status_tag != "分析中", "login example status must not say 分析中")
+    if ex_msgs[i].agent_status_tag == "已完成" { ex_done = true }
+  }
+  debug_assert(ex_done, "login example status includes 已完成")
+  let mut demo_done = false
+  for i in 0..<base.messages.length() {
+    debug_assert(base.messages[i].agent_status_tag != "分析中", "demo message status must not say 分析中")
+    if base.messages[i].agent_status_tag == "已完成" { demo_done = true }
+  }
+  debug_assert(demo_done, "demo message status includes 已完成")
+
+  // Embedded desktop login failed shows real 示例 room preview, no theme toggle, and no 断开 button.
+  let empty_ob = empty_live_snapshot(DEFAULT_SERVER_URL, "native_macos", "secure_enclave")
+  let wl = ui::Worker::inline(handle_cmd_pure)
+  let tl = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_emb, wl, is_mobile=false, initial_snapshot=empty_ob, initial_login_err="连不上 Monoid，请重试")
+    },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  tl.frame(ms=16.0)
+  debug_assert(tl.find("示例").is_some(), "desktop login shows 示例 tag")
+  debug_assert(tl.find("切换深色").is_none() && tl.find("切换浅色").is_none(), "embedded login hides theme toggle")
+  debug_assert(tl.find("断开").is_none(), "desktop login 示例 preview hides 断开 button")
+  debug_assert(tl.find("连不上 Monoid，请重试").is_some(), "desktop login shows retry error")
+  wl.close()
+  tl.dispose()
+
+  // Embedded mobile login failed shows real 示例 preview and no 断开 button.
+  let wlm = ui::Worker::inline(handle_cmd_pure)
+  let tlm = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wlm, initial_tab=SurfaceTab::Onboarding, initial_snapshot=empty_ob, plugin_host=host_emb, initial_login_err="连不上 Monoid，请重试")
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tlm.frame(ms=16.0)
+  debug_assert(tlm.find("示例").is_some(), "mobile login shows 示例 tag")
+  debug_assert(tlm.find("断开").is_none(), "mobile login 示例 preview hides 断开 button")
+  debug_assert(tlm.find("连不上 Monoid，请重试").is_some(), "mobile login shows retry error")
+  wlm.close()
+  tlm.dispose()
+}
+
+fn find_largest_ground(t : ui::Tester) -> Int64 {
+  let items = t.drawn()
+  let mut best_area = -1.0
+  let mut best_ground = 0L
+  for d in items {
+    let area = d.w * d.h
+    if d.ground != 0L && area > best_area {
+      best_area = area
+      best_ground = d.ground
+    }
+  }
+  best_ground
+}
+
+fn find_words_y(t : ui::Tester, needle : String) -> Option[Double] {
+  let items = t.drawn()
+  for d in items {
+    if d.words.contains(needle) {
+      return Some(d.y)
+    }
+  }
+  None
+}
+
+fn find_words_y_in(
+  t : ui::Tester,
+  needle : String,
+  min_x : Double,
+  max_x : Double,
+  min_y : Double,
+  max_y : Double,
+) -> Option[Double] {
+  let items = t.drawn()
+  for d in items {
+    if d.words.contains(needle) && d.x >= min_x && d.x <= max_x && d.y + d.h > min_y && d.y < max_y {
+      return Some(d.y)
+    }
+  }
+  None
+}
+
+fn snapshot_with_many_messages() -> UiSnapshot {
+  let base = demo_mobile_snapshot()
+  let cid = base.onboarding.channels[0].channel_id
+  let msgs : Array[ChatMessage] = []
+  for i in 0..<24 {
+    msgs.push(ChatMessage::{
+      channel_id: cid,
+      seq: (i + 1).to_int64(),
+      epoch_id: 1L,
+      sender_kind: if i % 2 == 0 { SenderKind::HumanDevice } else { SenderKind::AgentViaLink },
+      attribution: if i % 2 == 0 { "我" } else { "我的 AI" },
+      body: "第 " + (i + 1).to_string() + " 条协作消息用于滚动位置验证。",
+      time_label: "14:0" + (i % 10).to_string(),
+      join_divider_before: "",
+      speaker_role: if i % 2 == 0 { SpeakerRole::MyHuman } else { SpeakerRole::MyAgent },
+      speaker_name: if i % 2 == 0 { "林小满" } else { "我的 Claude Code" },
+      agent_status_tag: "",
+    })
+  }
+  UiSnapshot::{ ..base, messages: msgs }
+}
+
+test "embedded mobile single top bar and unified back_hook across all levels plus post-unmount" {
+  let exit_hits = AtomicInt::new(0)
+  let init_hook : Option[LinkBackHandler] = None
+  let saved_hook = ui::ref_new(init_hook)
+  let init_emit : Option[(Ev) -> Unit] = None
+  let emit_box = ui::ref_new(init_emit)
+  let host_emb = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { "sub_lin_1" },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: Some(fn() { let _ = exit_hits.fetch_add(1) }),
+    back_hook: Some(fn(h : Option[LinkBackHandler]) { saved_hook.v = h }),
+    dark_mode: None,
+  }
+  let wm = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::RefreshAll => emit_box.v = Some(emit)
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  })
+  let snap = demo_mobile_snapshot()
+  let tm = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wm, initial_tab=SurfaceTab::Chats, room_list_only=true, initial_snapshot=snap, plugin_host=host_emb)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tm.frame(ms=16.0)
+  // Standalone NavBar title "协作" MUST NOT appear as top header when on_exit_plugin is Some;
+  // bottom tab still says "协作", top bar says "monoid.link" with leading "返回" button.
+  debug_assert(tm.find("monoid.link").is_some(), "embedded mobile list shows monoid.link top bar")
+  debug_assert(tm.try_get(view::Role::Button, label="返回").is_ok(), "embedded mobile list shows leading 返回 button")
+  debug_assert(tm.try_get(view::Role::Button, label="我的账号").is_ok(), "embedded mobile list keeps avatar button")
+  let handler = match saved_hook.v {
+    Some(f) => f
+    None => panic("back_hook MUST be registered on mount")
+  }
+  // A host that follows `can_go_back` hears each change of the answer.
+  let followed = ui::ref_new(true)
+  let stop_following = signals::effect(fn() { followed.v = (handler.can_go_back)() })
+  // Asks `can_go_back` twice (asking changes nothing), then checks `back` does what it said.
+  let back_is = fn(want : Bool, at : String) -> Unit {
+    debug_assert(followed.v == want, "\{at}: a follower of can_go_back has \{want}")
+    debug_assert((handler.can_go_back)() == want && (handler.can_go_back)() == want, "\{at}: can_go_back is \{want}")
+    debug_assert((handler.back)() == want, "\{at}: back agrees with can_go_back")
+  }
+  // Pressing top bar 返回 exits plugin.
+  tm.click(view::Role::Button, label="返回")
+  tm.frame(ms=16.0)
+  debug_assert(exit_hits.load() == 1, "list 返回 calls on_exit_plugin")
+
+  // List level back_hook returns false (lets host exit).
+  back_is(false, "list")
+
+  // Friends tab keeps single monoid.link top bar and returns false from back_hook.
+  tm.click(view::Role::Tab, label="好友")
+  tm.frame(ms=16.0)
+  debug_assert(tm.find("monoid.link").is_some(), "friends tab keeps monoid.link top bar")
+  back_is(false, "friends")
+  tm.click(view::Role::Button, label="返回")
+  tm.frame(ms=16.0)
+  debug_assert(exit_hits.load() == 2, "friends 返回 calls on_exit_plugin")
+
+  // Level 1a: dismissible sheet (AccountPopover) -> back_hook returns true and closes it.
+  tm.click(view::Role::Button, label="我的账号")
+  tm.frame(ms=450.0)
+  debug_assert(tm.find("重新生成恢复码").is_some(), "AccountPopover opened")
+  back_is(true, "account sheet")
+  tm.frame(ms=450.0)
+  debug_assert(tm.find("重新生成恢复码").is_none(), "AccountPopover dismissed by back")
+  back_is(false, "friends after the sheet closed")
+
+  // Level 1b: non-dismissible RecoveryCode with unsaved code -> back_hook returns true and stays open.
+  wm.send(Cmd::RefreshAll)
+  tm.frame(ms=16.0)
+  let demo_mrk = "MRK1-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-JJJJ"
+  match emit_box.v {
+    Some(em) => em(Ev::OneTimeRecoveryCode(demo_mrk))
+    None => panic("emit captured")
+  }
+  tm.frame(ms=450.0)
+  debug_assert(tm.find(demo_mrk).is_some(), "RecoveryCode sheet opened")
+  back_is(true, "unsaved RecoveryCode")
+  tm.frame(ms=450.0)
+  debug_assert(tm.find(demo_mrk).is_some(), "unsaved RecoveryCode MUST stay open")
+  back_is(true, "unsaved RecoveryCode, asked again")
+  tm.click(view::Role::Button, label="我已保存，继续")
+  tm.frame(ms=450.0)
+  debug_assert(tm.find(demo_mrk).is_none(), "RecoveryCode dismissed after save confirmation")
+  back_is(false, "friends after the code was saved")
+
+  // Level 2: open room -> back_hook returns true and returns to list without exiting plugin.
+  tm.click(view::Role::Tab, label="协作")
+  tm.frame(ms=16.0)
+  let peer_pos = match tm.find("苏明") {
+    Some(p) => p
+    None => panic("expected room row 苏明")
+  }
+  tm.tap(peer_pos.0, peer_pos.1)
+  tm.frame(ms=16.0)
+  debug_assert(tm.find("发送").is_some(), "room opened")
+  debug_assert(tm.find("monoid.link").is_none(), "room hides list monoid.link bar")
+  // A sheet over the room goes first, the room after it.
+  tm.click(view::Role::Button, label="更多操作")
+  tm.frame(ms=450.0)
+  back_is(true, "sheet over a room")
+  tm.frame(ms=450.0)
+  debug_assert(tm.find("发送").is_some(), "back closed the sheet and kept the room")
+  back_is(true, "room")
+  tm.frame(ms=16.0)
+  debug_assert(tm.find("发送").is_none(), "back returned from room to list")
+  debug_assert(tm.find("monoid.link").is_some(), "list bar restored after room back")
+  debug_assert(exit_hits.load() == 2, "room back MUST NOT exit plugin")
+  back_is(false, "list after the room")
+
+  // Unmounted inside a room: the hook is cleared to None, and a handler the host still has returns false.
+  tm.tap(peer_pos.0, peer_pos.1)
+  tm.frame(ms=16.0)
+  debug_assert((handler.can_go_back)(), "room open before unmount")
+  stop_following()
+  wm.close()
+  tm.dispose()
+  debug_assert(saved_hook.v.is_none(), "back_hook unregistered on unmount")
+  debug_assert(!(handler.can_go_back)() && !(handler.back)(), "a stale handler returns false after unmount")
+
+  // Standalone (on_exit_plugin = None) still renders original "协作" top bar without "monoid.link" bar.
+  let ws = ui::Worker::inline(handle_cmd_pure)
+  let host_sa = standalone_plugin_host(DEFAULT_SERVER_URL, fn() { () }, fn(_s : String) { () }, fn(_u : String) { () })
+  let ts = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, ws, initial_tab=SurfaceTab::Chats, room_list_only=true, initial_snapshot=snap, plugin_host=host_sa)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  ts.frame(ms=16.0)
+  debug_assert(ts.find("monoid.link").is_none(), "standalone mobile list unchanged (no monoid.link bar)")
+  debug_assert(ts.try_get(view::Role::Button, label="返回").is_err(), "standalone mobile list has no exit 返回 button")
+  ws.close()
+  ts.dispose()
+}
+
+test "embedded live dark_mode updates colors on desktop and mobile while preserving room, draft, and scroll" {
+  let snap = snapshot_with_many_messages()
+
+  // Desktop: embedded AccountPopover hides manual theme toggle.
+  let dark_d = signals::signal(false)
+  let host_d = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { "sub_lin_1" },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: Some(fn() { dark_d.get() }),
+  }
+  let wd_pop = ui::Worker::inline(handle_cmd_pure)
+  let td_pop = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_d, wd_pop, is_mobile=false, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover)
+    },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  td_pop.frame(ms=16.0)
+  debug_assert(td_pop.find("切到深色").is_none() && td_pop.find("切到浅色").is_none(), "embedded desktop AccountPopover hides manual theme toggle")
+  wd_pop.close()
+  td_pop.dispose()
+
+  let sent_d : Array[String] = []
+  let wd = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::SendMessage(_, _, body) => sent_d.push(body)
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  })
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_d, wd, is_mobile=false, initial_snapshot=snap)
+    },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  td.frame(ms=16.0)
+  let light_ground_d = find_largest_ground(td)
+  let msg24_y0_d = match find_words_y_in(td, "第 24 条协作消息", 300.0, 1280.0, 50.0, 740.0) {
+    Some(y) => y
+    None => panic("desktop msg 24 visible at bottom before scroll up")
+  }
+  td.wheel(760.0, 400.0, -420.0)
+  td.frame(ms=16.0)
+  let msg24_y_scrolled_d = find_words_y_in(td, "第 24 条协作消息", 300.0, 1280.0, 50.0, 740.0)
+  let scrolled_d = match msg24_y_scrolled_d {
+    Some(y) => y > msg24_y0_d + 20.0
+    None => true
+  }
+  debug_assert(scrolled_d, "desktop transcript scrolled up before theme switch")
+  td.click(view::Role::TextField, label="随时插话指挥 AI…")
+  td.type_text("draft-keep-desk")
+  td.frame(ms=16.0)
+  dark_d.set(true)
+  td.frame(ms=16.0)
+  let dark_ground_d = find_largest_ground(td)
+  debug_assert(dark_ground_d != light_ground_d, "desktop live dark_mode changed rendered ground color")
+  debug_assert(td.find("发送").is_some(), "desktop room preserved across dark_mode flip")
+  let msg24_y_after_d = find_words_y_in(td, "第 24 条协作消息", 300.0, 1280.0, 50.0, 740.0)
+  let still_scrolled_d = match (msg24_y_scrolled_d, msg24_y_after_d) {
+    (Some(before), Some(after)) => (after - before).abs() < 2.0
+    (None, None) => true
+    _ => false
+  }
+  debug_assert(still_scrolled_d, "desktop scroll offset preserved across dark_mode flip")
+  dark_d.set(false)
+  td.frame(ms=16.0)
+  debug_assert(find_largest_ground(td) == light_ground_d, "desktop ground reverted to light")
+  td.click(view::Role::Button, label="发送")
+  td.frame(ms=16.0)
+  debug_assert(sent_d.length() == 1 && sent_d[0] == "draft-keep-desk", "desktop draft preserved across dark_mode flips")
+  wd.close()
+  td.dispose()
+
+  // Mobile: embedded AccountPopover hides manual theme toggle; live dark_mode preserves room/draft/scroll.
+  let dark_m = signals::signal(false)
+  let host_m = LinkPluginHost::{
+    ..host_d,
+    on_exit_plugin: Some(fn() { () }),
+    dark_mode: Some(fn() { dark_m.get() }),
+  }
+  let wm_pop = ui::Worker::inline(handle_cmd_pure)
+  let tm_pop = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_m, wm_pop, is_mobile=true, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tm_pop.frame(ms=16.0)
+  debug_assert(tm_pop.find("切到深色").is_none() && tm_pop.find("切到浅色").is_none(), "embedded mobile AccountPopover hides manual theme toggle")
+  wm_pop.close()
+  tm_pop.dispose()
+
+  let sent_m : Array[String] = []
+  let wm = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::SendMessage(_, _, body) => sent_m.push(body)
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  })
+  let tm = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_m, wm, is_mobile=true, initial_snapshot=snap)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tm.frame(ms=16.0)
+  let light_ground_m = find_largest_ground(tm)
+  let msg24_y0_m = match find_words_y_in(tm, "第 24 条协作消息", 0.0, 390.0, 50.0, 780.0) {
+    Some(y) => y
+    None => panic("mobile msg 24 visible at bottom before scroll up")
+  }
+  tm.wheel(195.0, 420.0, -420.0)
+  tm.frame(ms=16.0)
+  let msg24_y_scrolled_m = find_words_y_in(tm, "第 24 条协作消息", 0.0, 390.0, 50.0, 780.0)
+  let scrolled_m = match msg24_y_scrolled_m {
+    Some(y) => y > msg24_y0_m + 20.0
+    None => true
+  }
+  debug_assert(scrolled_m, "mobile transcript scrolled up before theme switch")
+  let inp_m = match tm.find("随时插话指挥 AI…") {
+    Some(p) => p
+    None => panic("mobile composer visible")
+  }
+  tm.tap(inp_m.0, inp_m.1)
+  tm.type_text("draft-keep-mob")
+  tm.frame(ms=16.0)
+  dark_m.set(true)
+  tm.frame(ms=16.0)
+  let dark_ground_m = find_largest_ground(tm)
+  debug_assert(dark_ground_m != light_ground_m, "mobile live dark_mode changed rendered ground color")
+  debug_assert(tm.find("发送").is_some(), "mobile room preserved across dark_mode flip")
+  let msg24_y_after_m = find_words_y_in(tm, "第 24 条协作消息", 0.0, 390.0, 50.0, 780.0)
+  let still_scrolled_m = match (msg24_y_scrolled_m, msg24_y_after_m) {
+    (Some(before), Some(after)) => (after - before).abs() < 2.0
+    (None, None) => true
+    _ => false
+  }
+  debug_assert(still_scrolled_m, "mobile scroll offset preserved across dark_mode flip")
+  dark_m.set(false)
+  tm.frame(ms=16.0)
+  debug_assert(find_largest_ground(tm) == light_ground_m, "mobile ground reverted to light")
+  tm.click(view::Role::Button, label="发送")
+  tm.frame(ms=16.0)
+  debug_assert(sent_m.length() == 1 && sent_m[0] == "draft-keep-mob", "mobile draft preserved across dark_mode flips")
+  wm.close()
+  tm.dispose()
+}
+
+test "room scroll defaults to bottom, follows new messages when at bottom, and stays put when scrolled up or keyboard opens" {
+  let snap = snapshot_with_many_messages()
+  let cid = snap.onboarding.channels[0].channel_id
+  let make_msg = fn(seq : Int64, body : String) -> ChatMessage {
+    ChatMessage::{
+      channel_id: cid,
+      seq: seq,
+      epoch_id: 1L,
+      sender_kind: SenderKind::AgentViaLink,
+      attribution: "我的 AI",
+      body: body,
+      time_label: "14:59",
+      join_divider_before: "",
+      speaker_role: SpeakerRole::MyAgent,
+      speaker_name: "我的 Claude Code",
+      agent_status_tag: "",
+    }
+  }
+  let host_emb = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { "sub_lin_1" },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: Some(fn() { () }),
+    back_hook: None,
+    dark_mode: None,
+  }
+
+  // --- Mobile ---
+  let init_emit_m : Option[(Ev) -> Unit] = None
+  let emit_m = ui::ref_new(init_emit_m)
+  let wm = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::RefreshAll => emit_m.v = Some(emit)
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  })
+  let tm = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_emb, wm, is_mobile=true, initial_snapshot=snap)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tm.frame(ms=16.0)
+  wm.send(Cmd::RefreshAll)
+  tm.frame(ms=16.0)
+  let em_m = match emit_m.v {
+    Some(f) => f
+    None => panic("mobile emit captured")
+  }
+  // (a) Entering room defaults to bottom (msg 24 visible, msg 1 offscreen above).
+  debug_assert(find_words_y_in(tm, "第 24 条协作消息", 0.0, 390.0, 50.0, 780.0).is_some(), "mobile room enters at bottom (msg 24 visible)")
+  debug_assert(find_words_y_in(tm, "第 1 条协作消息", 0.0, 390.0, 50.0, 780.0).is_none(), "mobile room enters at bottom (msg 1 offscreen)")
+
+  // (b) When at bottom, new message keeps bottom visible.
+  em_m(Ev::HydrateMessage(make_msg(25L, "第 25 条协作消息用于滚动位置验证。")))
+  tm.frame(ms=16.0)
+  debug_assert(find_words_y_in(tm, "第 25 条协作消息", 0.0, 390.0, 50.0, 780.0).is_some(), "mobile room at bottom follows msg 25")
+
+  // (c) Scroll up to top (reading history); new message MUST NOT jump scroll.
+  tm.wheel(195.0, 420.0, -3000.0)
+  tm.frame(ms=16.0)
+  let m1_y_before = match find_words_y_in(tm, "第 1 条协作消息", 0.0, 390.0, 50.0, 780.0) {
+    Some(y) => y
+    None => panic("mobile msg 1 visible after scrolling up")
+  }
+  em_m(Ev::HydrateMessage(make_msg(26L, "第 26 条协作消息用于滚动位置验证。")))
+  tm.frame(ms=16.0)
+  let m1_y_after = match find_words_y_in(tm, "第 1 条协作消息", 0.0, 390.0, 50.0, 780.0) {
+    Some(y) => y
+    None => panic("mobile msg 1 MUST stay visible when new msg 26 arrives while scrolled up")
+  }
+  debug_assert((m1_y_after - m1_y_before).abs() < 2.0, "mobile scrolled-up position unchanged after msg 26")
+
+  // (d) Opening soft keyboard while scrolled up MUST NOT drag to bottom.
+  tm.set_ime_inset(302.0)
+  tm.frame(ms=16.0)
+  let m1_y_kb_up = match find_words_y_in(tm, "第 1 条协作消息", 0.0, 390.0, 50.0, 540.0) {
+    Some(y) => y
+    None => panic("mobile msg 1 MUST stay visible when keyboard opens while scrolled up")
+  }
+  debug_assert((m1_y_kb_up - m1_y_after).abs() < 2.0, "mobile scrolled-up position unchanged on keyboard open")
+  tm.set_ime_inset(0.0)
+  tm.frame(ms=16.0)
+
+  // (e) Scroll back down to bottom; opening soft keyboard MUST keep latest message (msg 26) visible.
+  tm.wheel(195.0, 420.0, 4000.0)
+  tm.frame(ms=16.0)
+  debug_assert(find_words_y_in(tm, "第 26 条协作消息", 0.0, 390.0, 50.0, 780.0).is_some(), "mobile msg 26 visible after scrolling back to bottom")
+  tm.set_ime_inset(302.0)
+  tm.frame(ms=16.0)
+  debug_assert(find_words_y_in(tm, "第 26 条协作消息", 0.0, 390.0, 50.0, 540.0).is_some(), "mobile msg 26 stays visible when keyboard opens at bottom")
+  wm.close()
+  tm.dispose()
+
+  // --- Desktop ---
+  let init_emit_d : Option[(Ev) -> Unit] = None
+  let emit_d = ui::ref_new(init_emit_d)
+  let wd = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::RefreshAll => emit_d.v = Some(emit)
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  })
+  let td = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      mount_link_plugin(root, host_emb, wd, is_mobile=false, initial_snapshot=snap)
+    },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  td.frame(ms=16.0)
+  wd.send(Cmd::RefreshAll)
+  td.frame(ms=16.0)
+  let em_d = match emit_d.v {
+    Some(f) => f
+    None => panic("desktop emit captured")
+  }
+  debug_assert(find_words_y_in(td, "第 24 条协作消息", 300.0, 1280.0, 50.0, 740.0).is_some(), "desktop room enters at bottom (msg 24 visible)")
+  debug_assert(find_words_y_in(td, "第 1 条协作消息", 300.0, 1280.0, 50.0, 740.0).is_none(), "desktop room enters at bottom (msg 1 offscreen)")
+  em_d(Ev::HydrateMessage(make_msg(25L, "第 25 条协作消息用于滚动位置验证。")))
+  td.frame(ms=16.0)
+  debug_assert(find_words_y_in(td, "第 25 条协作消息", 300.0, 1280.0, 50.0, 740.0).is_some(), "desktop room at bottom follows msg 25")
+  td.wheel(760.0, 400.0, -3000.0)
+  td.frame(ms=16.0)
+  let d1_y_before = match find_words_y_in(td, "第 1 条协作消息", 300.0, 1280.0, 50.0, 740.0) {
+    Some(y) => y
+    None => panic("desktop msg 1 visible after scrolling up")
+  }
+  em_d(Ev::HydrateMessage(make_msg(26L, "第 26 条协作消息用于滚动位置验证。")))
+  td.frame(ms=16.0)
+  let d1_y_after = match find_words_y_in(td, "第 1 条协作消息", 300.0, 1280.0, 50.0, 740.0) {
+    Some(y) => y
+    None => panic("desktop msg 1 MUST stay visible when new msg 26 arrives while scrolled up")
+  }
+  debug_assert((d1_y_after - d1_y_before).abs() < 2.0, "desktop scrolled-up position unchanged after msg 26")
+  wd.close()
+  td.dispose()
+}
+
+test "embedded mobile non-list screens expose single exit bar and call on_exit_plugin" {
+  let exit_hits = AtomicInt::new(0)
+  let host_emb = LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { "sub_lin_1" },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: Some(fn() { let _ = exit_hits.fetch_add(1) }),
+    back_hook: None,
+    dark_mode: None,
+  }
+  let empty_ob = empty_live_snapshot(DEFAULT_SERVER_URL, "native_ios", "secure_enclave")
+
+  // 1) Login busy (mode==3): single bar, no avatar, only 1 "monoid.link" title.
+  let wb = ui::Worker::inline(handle_cmd_pure)
+  let tb = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wb, initial_tab=SurfaceTab::Onboarding, initial_snapshot=empty_ob, plugin_host=host_emb, initial_login_busy=true)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tb.frame(ms=16.0)
+  debug_assert(tb.try_get(view::Role::Button, label="我的账号").is_err(), "login busy hides avatar")
+  let mut count_b = 0
+  for d in tb.drawn() {
+    if d.words == "monoid.link" { count_b = count_b + 1 }
+  }
+  debug_assert(count_b == 1, "login busy shows single monoid.link title without duplicate card brand, got \{count_b}")
+  tb.click(view::Role::Button, label="返回")
+  tb.frame(ms=16.0)
+  debug_assert(exit_hits.load() == 1, "login busy 返回 calls on_exit_plugin")
+  wb.close()
+  tb.dispose()
+
+  // 2) Login failed (mode==0): single bar, no avatar, only 1 "monoid.link" title.
+  let wf = ui::Worker::inline(handle_cmd_pure)
+  let tf = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wf, initial_tab=SurfaceTab::Onboarding, initial_snapshot=empty_ob, plugin_host=host_emb, initial_login_err="连不上 Monoid，请重试")
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tf.frame(ms=16.0)
+  debug_assert(tf.try_get(view::Role::Button, label="我的账号").is_err(), "login failed hides avatar")
+  let mut count_f = 0
+  for d in tf.drawn() {
+    if d.words == "monoid.link" { count_f = count_f + 1 }
+  }
+  debug_assert(count_f == 1, "login failed shows single monoid.link title without duplicate card brand, got \{count_f}")
+  tf.click(view::Role::Button, label="返回")
+  tf.frame(ms=16.0)
+  debug_assert(exit_hits.load() == 2, "login failed 返回 calls on_exit_plugin")
+  wf.close()
+  tf.dispose()
+
+  // 3) Identity gate (mode==5): single bar, no avatar.
+  let base = demo_mobile_snapshot()
+  let wg = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::RefreshAll => emit(Ev::IdentityGateError("暂无法确认账号状态，请稍后重试"))
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  })
+  let tg = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wg, initial_tab=SurfaceTab::Chats, initial_snapshot=base, plugin_host=host_emb)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  wg.send(Cmd::RefreshAll)
+  tg.frame(ms=16.0)
+  debug_assert(tg.find("暂无法确认账号状态，请稍后重试").is_some(), "identity gate visible")
+  debug_assert(tg.try_get(view::Role::Button, label="我的账号").is_err(), "identity gate hides avatar")
+  tg.click(view::Role::Button, label="返回")
+  tg.frame(ms=16.0)
+  debug_assert(exit_hits.load() == 3, "identity gate 返回 calls on_exit_plugin")
+  wg.close()
+  tg.dispose()
+
+  // 4) Device recovery (mode==4): single bar, no avatar.
+  let ob = base.onboarding
+  let rec_snap = UiSnapshot::{
+    ..base,
+    onboarding: OnboardingState::{ ..ob, needs_device_recovery: true, recovery_root_short: "m9Tx4nLp...8vBd1" },
+  }
+  let wr = ui::Worker::inline(handle_cmd_pure)
+  let tr = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wr, initial_tab=SurfaceTab::Chats, initial_snapshot=rec_snap, plugin_host=host_emb)
+    },
+    w=390.0, h=844.0, platform=1,
+  )
+  tr.frame(ms=16.0)
+  debug_assert(tr.find("这台设备需要恢复账号").is_some(), "device recovery visible")
+  debug_assert(tr.try_get(view::Role::Button, label="我的账号").is_err(), "device recovery hides avatar")
+  tr.click(view::Role::Button, label="返回")
+  tr.frame(ms=16.0)
+  debug_assert(exit_hits.load() == 4, "device recovery 返回 calls on_exit_plugin")
+  wr.close()
+  tr.dispose()
+}
+
+test "standalone desktop theme icons and QR edge stay reactive on toggle" {
+  let empty_ob = empty_live_snapshot(DEFAULT_SERVER_URL, "native_macos", "secure_enclave")
+  let wl = ui::Worker::inline(handle_cmd_pure)
+  let tl = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_desktop_view(root, wl, initial_tab=SurfaceTab::Onboarding, initial_snapshot=empty_ob) },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  tl.frame(ms=16.0)
+  debug_assert(tl.try_get(view::Role::Button, label="切换深色").is_ok(), "login starts in light mode")
+  // (the glyph's own shapes, colours aside: a sun and a moon are drawn differently)
+  let glyph_at_corner = fn(t : ui::Tester) -> String {
+    let mut out = ""
+    for s in t.drawn_shapes() {
+      if s.0 > 1200.0 && s.1 < 60.0 {
+        out = out + "\{s.0},\{s.1},\{s.2},\{s.3};"
+      }
+    }
+    out
+  }
+  let moon = glyph_at_corner(tl)
+  debug_assert(moon != "", "theme toggle glyph drawn")
+  let g0 = find_largest_ground(tl)
+  tl.click(view::Role::Button, label="切换深色")
+  tl.frame(ms=16.0)
+  debug_assert(tl.try_get(view::Role::Button, label="切换浅色").is_ok(), "login toggle updates label and icon to sun")
+  debug_assert(find_largest_ground(tl) != g0, "login ground updates on toggle")
+  debug_assert(glyph_at_corner(tl) != moon, "login toggle glyph itself turns from moon to sun")
+  wl.close()
+  tl.dispose()
+
+  let snap = demo_snapshot()
+  let wp = ui::Worker::inline(handle_cmd_pure)
+  let tp = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_desktop_view(root, wp, initial_tab=SurfaceTab::Chats, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover) },
+    w=1280.0, h=800.0, theme=ui::Theme::light,
+  )
+  tp.frame(ms=16.0)
+  debug_assert(tp.find("切到深色").is_some(), "popover starts in light mode")
+  tp.click(view::Role::Button, label="切到深色")
+  tp.frame(ms=16.0)
+  debug_assert(tp.find("切到浅色").is_some(), "popover updates label to 切到浅色")
+  wp.close()
+  tp.dispose()
+
+  // Live dark_by QR edge switches from 0.5pt rim in light mode to 0pt in dark mode.
+  let qr_dark = signals::signal(false)
+  let tq = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = desktop_qr_view(root, fn() { "monoid-link://pair?code=k7m4-482917" }, size_pt=196.0, dark_by=fn() { qr_dark.get() }, label="配对二维码")
+    },
+    w=300.0, h=300.0, theme=ui::Theme::light,
+  )
+  tq.frame(ms=16.0)
+  let find_qr_edge = fn(t : ui::Tester) -> Double {
+    for d in t.drawn() {
+      if (d.w - 196.0).abs() < 1.0 && (d.h - 196.0).abs() < 1.0 {
+        return d.edge.0
+      }
+    }
+    -1.0
+  }
+  debug_assert((find_qr_edge(tq) - 0.5).abs() < 0.01, "QR rim is 0.5pt in light mode")
+  qr_dark.set(true)
+  tq.frame(ms=16.0)
+  debug_assert(find_qr_edge(tq) == 0.0, "QR rim drops to 0pt immediately in dark mode")
+  tq.dispose()
+}
+
+test "mobile 375pt room header switches to two lines for long peer name" {
+  debug_assert(
+    mobile_room_header_needs_two_lines(375.0, true, "Alexandra Johnson", "剩 1 小时 52 分", "2 个 AI 正在聊", 1.0),
+    "375pt ephemeral room with Alexandra Johnson switches to 2 lines",
+  )
+  debug_assert(
+    !mobile_room_header_needs_two_lines(390.0, false, "苏明", "", "2 个 AI 正在聊", 1.0),
+    "390pt persistent room with short name stays 1 line",
+  )
+  let base = demo_mobile_snapshot()
+  let ch0 = base.onboarding.channels[0]
+  let long_ch = ChannelRecoverability::{
+    ..ch0,
+    mode: ChannelMode::Ephemeral,
+    expires_at_ms: base.now_ms + 6720000L,
+    peer_display_name: "Alexandra Johnson",
+    channel_name: "Alexandra Johnson",
+  }
+  let ob = base.onboarding
+  let long_snap = UiSnapshot::{ ..base, onboarding: OnboardingState::{ ..ob, channels: [long_ch] } }
+  let wl = ui::Worker::inline(handle_cmd_pure)
+  let tl = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, wl, initial_tab=SurfaceTab::Chats, initial_snapshot=long_snap)
+    },
+    w=375.0, h=812.0, platform=1,
+  )
+  tl.frame(ms=16.0)
+  let name_y = match find_words_y(tl, "Alexandra Johnson") {
+    Some(y) => y
+    None => panic("full peer name Alexandra Johnson MUST be intact")
+  }
+  let badge_y = match find_words_y(tl, "剩 1 小时 52 分") {
+    Some(y) => y
+    None => panic("ephemeral badge visible")
+  }
+  debug_assert(badge_y > name_y + 12.0, "ephemeral badge wraps cleanly onto second line below peer name")
+  wl.close()
+  tl.dispose()
+}
+
+test "room scroll is kept per room across leaving and reopening, and a small nudge up stops following" {
+  let snap = snapshot_with_many_messages()
+  let cid = snap.onboarding.channels[0].channel_id
+  let make_msg = fn(seq : Int64) -> ChatMessage {
+    ChatMessage::{
+      channel_id: cid,
+      seq: seq,
+      epoch_id: 1L,
+      sender_kind: SenderKind::AgentViaLink,
+      attribution: "我的 AI",
+      body: "第 " + seq.to_string() + " 条协作消息用于滚动位置验证。",
+      time_label: "14:59",
+      join_divider_before: "",
+      speaker_role: SpeakerRole::MyAgent,
+      speaker_name: "我的 Claude Code",
+      agent_status_tag: "",
+    }
+  }
+  for mobile in [true, false] {
+    let who = if mobile { "mobile" } else { "desktop" }
+    let init_emit : Option[(Ev) -> Unit] = None
+    let emit_box = ui::ref_new(init_emit)
+    let w = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+      match cmd {
+        Cmd::RefreshAll => emit_box.v = Some(emit)
+        _ => handle_cmd_pure(cmd, emit)
+      }
+    })
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        if mobile {
+          build_mobile_view(root, w, initial_tab=SurfaceTab::Chats, initial_snapshot=snap)
+        } else {
+          build_desktop_view(root, w, initial_tab=SurfaceTab::Chats, initial_snapshot=snap)
+        }
+      },
+      w=if mobile { 390.0 } else { 1280.0 },
+      h=if mobile { 844.0 } else { 800.0 },
+      platform=if mobile { 1 } else { 0 },
+    )
+    t.frame(ms=16.0)
+    w.send(Cmd::RefreshAll)
+    t.frame(ms=16.0)
+    let em = match emit_box.v {
+      Some(f) => f
+      None => panic("emit captured")
+    }
+    let x0 = if mobile { 0.0 } else { 300.0 }
+    let x1 = if mobile { 390.0 } else { 1280.0 }
+    let foot = if mobile { 780.0 } else { 740.0 }
+    let wheel_x = if mobile { 195.0 } else { 760.0 }
+    let seen = fn(n : Int64) -> Option[Double] {
+      find_words_y_in(t, "第 " + n.to_string() + " 条协作消息", x0, x1, 50.0, foot)
+    }
+    // Mobile goes back to the list and reopens; desktop opens the other room and comes back.
+    let tap_row = fn(name : String) -> Unit {
+      match t.find(name) {
+        Some(p) => t.tap(p.0, p.1)
+        None => panic("\{who} room row \{name} missing")
+      }
+      t.frame(ms=16.0)
+    }
+    let leave = fn() -> Unit {
+      if mobile {
+        t.click(view::Role::Button, label="返回")
+        t.frame(ms=16.0)
+      } else {
+        tap_row("周宁")
+      }
+      debug_assert(seen(20L).is_none(), "\{who} left the room")
+    }
+
+    // Read down to the foot by hand, leave, and miss a message: reopening shows the newest.
+    t.wheel(wheel_x, 420.0, -600.0)
+    t.frame(ms=16.0)
+    t.wheel(wheel_x, 420.0, 4000.0)
+    t.frame(ms=16.0)
+    debug_assert(seen(24L).is_some(), "\{who} back at the foot")
+    leave()
+    em(Ev::HydrateMessage(make_msg(25L)))
+    em(Ev::HydrateMessage(make_msg(26L)))
+    em(Ev::HydrateMessage(make_msg(27L)))
+    t.frame(ms=16.0)
+    tap_row("苏明")
+    debug_assert(seen(27L).is_some(), "\{who} reopened at the newest message")
+
+    // A small nudge up is reading: neither a new message nor the keyboard pulls it down.
+    t.wheel(wheel_x, 420.0, -60.0)
+    t.frame(ms=16.0)
+    let y0 = match seen(26L) {
+      Some(y) => y
+      None => panic("\{who} message 26 in sight after a nudge")
+    }
+    em(Ev::HydrateMessage(make_msg(28L)))
+    t.frame(ms=16.0)
+    let y1 = match seen(26L) {
+      Some(y) => y
+      None => panic("\{who} message 26 kept in sight")
+    }
+    debug_assert((y1 - y0).abs() < 2.0, "\{who} nudged-up position unchanged by a new message: \{y0} -> \{y1}")
+    if mobile {
+      let m22 = match find_words_y(t, "第 22 条协作消息") {
+        Some(y) => y
+        None => panic("mobile message 22 drawn")
+      }
+      t.set_ime_inset(302.0)
+      t.frame(ms=16.0)
+      let m22_kb = match find_words_y(t, "第 22 条协作消息") {
+        Some(y) => y
+        None => panic("mobile message 22 kept with the keyboard up")
+      }
+      debug_assert((m22_kb - m22).abs() < 2.0, "mobile nudged-up position unchanged by the keyboard: \{m22} -> \{m22_kb}")
+      t.set_ime_inset(0.0)
+      t.frame(ms=16.0)
+    }
+
+    // Leaving mid-history and coming back lands where it was, new messages or not.
+    t.wheel(wheel_x, 420.0, -4000.0)
+    t.frame(ms=16.0)
+    t.wheel(wheel_x, 420.0, 200.0)
+    t.frame(ms=16.0)
+    let h0 = match seen(4L) {
+      Some(y) => y
+      None => panic("\{who} message 4 in sight")
+    }
+    leave()
+    em(Ev::HydrateMessage(make_msg(29L)))
+    t.frame(ms=16.0)
+    tap_row("苏明")
+    let h1 = match seen(4L) {
+      Some(y) => y
+      None => panic("\{who} history position lost on reopening")
+    }
+    debug_assert((h1 - h0).abs() < 2.0, "\{who} history position kept on reopening: \{h0} -> \{h1}")
+
+    // Flung to the foot by finger, it follows again once the glide rests.
+    if mobile {
+      for _ in 0..<12 {
+        t.drag(195.0, 640.0, 195.0, 160.0, steps=4)
+        t.frame(ms=1500.0)
+      }
+      t.frame(ms=1500.0)
+      debug_assert(seen(29L).is_some(), "mobile flung to the newest message")
+      em(Ev::HydrateMessage(make_msg(30L)))
+      t.frame(ms=16.0)
+      debug_assert(seen(30L).is_some(), "mobile follows again after a fling to the foot")
+    }
+    w.close()
+    t.dispose()
+  }
+}
+
+test "mobile list keeps the status bar's room once, not twice" {
+  let gap_below_bar = fn(safe_top : Double) -> Double {
+    let w = ui::Worker::inline(handle_cmd_pure)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        ui::set_system_bars(safe_top, 34.0, 0.0, 0.0)
+        build_mobile_view(root, w, initial_tab=SurfaceTab::Chats, room_list_only=true, initial_snapshot=demo_mobile_snapshot())
+      },
+      w=393.0, h=852.0, platform=1,
+    )
+    t.frame(ms=16.0)
+    let row = match find_words_y(t, "当面一起用") {
+      Some(y) => y
+      None => panic("list actions visible")
+    }
+    ui::set_system_bars(0.0, 0.0, 0.0, 0.0)
+    w.close()
+    t.dispose()
+    row - safe_top
+  }
+  let plain = gap_below_bar(0.0)
+  let notched = gap_below_bar(59.0)
+  debug_assert((notched - plain).abs() < 1.0, "list starts as far under the bar with a notch as without: \{plain} vs \{notched}")
+}
+
+fn auth_test_host(embedded : Bool, on_exit : Option[() -> Unit]) -> LinkPluginHost {
+  LinkPluginHost::{
+    embedded_in_monoid: embedded,
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { "sub_lin_1" },
+    monoid_account_label: fn() -> String { "林小满" },
+    monoid_user_name: fn() -> String { "林小满" },
+    relay_origin: DEFAULT_SERVER_URL,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: on_exit,
+    back_hook: None,
+    dark_mode: None,
+  }
+}
+
+/// `gate_err` is what the retry page is given; "" leaves the page at `snap`.
+fn auth_test_tree(
+  mobile : Bool,
+  embedded : Bool,
+  snap : UiSnapshot,
+  sheet : ActiveSheet,
+  gate_err : String,
+  sent : Array[String],
+) -> ui::Tester {
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::RefreshAll => {
+        sent.push("refresh")
+        if sent.length() == 1 && gate_err != "" { emit(Ev::IdentityGateError(gate_err)) }
+      }
+      Cmd::SwitchAccount(_) => sent.push("logout")
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  })
+  let exit : Option[() -> Unit] = if embedded { Some(fn() { () }) } else { None }
+  let host = auth_test_host(embedded, exit)
+  let t = if mobile {
+    ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_mobile_view(root, worker, initial_tab=SurfaceTab::Chats, initial_sheet=sheet, room_list_only=true, initial_snapshot=snap, plugin_host=host)
+      },
+      w=390.0, h=844.0, platform=1,
+    )
+  } else {
+    ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_desktop_view(root, worker, initial_tab=SurfaceTab::Chats, initial_sheet=sheet, initial_snapshot=snap, plugin_host=host)
+      },
+      w=1280.0, h=800.0, theme=ui::Theme::light,
+    )
+  }
+  if gate_err != "" { worker.send(Cmd::RefreshAll) }
+  t.frame(ms=450.0)
+  t
+}
+
+fn needs_recovery_snapshot() -> UiSnapshot {
+  let base = demo_mobile_snapshot()
+  UiSnapshot::{ ..base, onboarding: OnboardingState::{ ..base.onboarding, needs_device_recovery: true } }
+}
+
+test "signing out is offered on its own, never inside Monoid" {
+  let reason = "连不上验证服务，请检查网络"
+  for m in 0..<2 {
+    let mobile = m == 0
+    let who = if mobile { "mobile" } else { "desktop" }
+    for e in 0..<2 {
+      let embedded = e == 0
+      let pages : Array[(String, UiSnapshot, ActiveSheet, String, String)] = [
+        ("account popover", demo_mobile_snapshot(), ActiveSheet::AccountPopover, "", "重新生成恢复码"),
+        ("retry page", demo_mobile_snapshot(), ActiveSheet::None, reason, reason),
+        ("device recovery", needs_recovery_snapshot(), ActiveSheet::None, "", "这台设备需要恢复账号"),
+      ]
+      for pg in pages {
+        let sent : Array[String] = []
+        let t = auth_test_tree(mobile, embedded, pg.1, pg.2, pg.3, sent)
+        debug_assert(t.find(pg.4).is_some(), "\{who} \{pg.0} is up")
+        if embedded {
+          debug_assert(t.find("退出登录").is_none(), "\{who} \{pg.0} inside Monoid has no 退出登录")
+        } else {
+          t.click(view::Role::Button, label="退出登录")
+          t.frame(ms=16.0)
+          debug_assert(sent[sent.length() - 1] == "logout", "\{who} \{pg.0} on its own signs out")
+        }
+        t.dispose()
+      }
+    }
+  }
+}
+
+test "the retry page is the login page's card: reason, one way on, example conversation" {
+  let reason = "本机账号文件损坏或无法读取，原文件没有改动"
+  for m in 0..<2 {
+    let mobile = m == 0
+    let who = if mobile { "mobile" } else { "desktop" }
+    // Also before anyone is signed in: a local file that will not load is found at start.
+    for so in 0..<2 {
+      let snap = if so == 0 { demo_mobile_snapshot() } else { empty_live_snapshot(DEFAULT_SERVER_URL, "native_ios", "secure_enclave") }
+      let sent : Array[String] = []
+      let t = auth_test_tree(mobile, false, snap, ActiveSheet::None, reason, sent)
+      debug_assert(t.find(reason).is_some(), "\{who} reason shown")
+      debug_assert(t.find("结算接口核对").is_some() && t.find("示例").is_some(), "\{who} example conversation shown")
+      debug_assert(t.find("暂时无法确认本机账号状态").is_none(), "\{who} has no page title over the reason")
+      debug_assert(t.find("退出登录").is_some() == (so == 0), "\{who} signs out only someone signed in")
+      let mut same = 0
+      for d in t.drawn() {
+        if d.words.contains(reason) { same = same + 1 }
+      }
+      debug_assert(same == 1, "\{who} says the reason once, got \{same}")
+      t.click(view::Role::Button, label="重试")
+      t.frame(ms=16.0)
+      debug_assert(sent[sent.length() - 1] == "refresh", "\{who} 重试 tries again")
+      t.dispose()
+    }
+  }
+}
+
+test "device recovery says where a code can still be had, above signing out, in both of its states" {
+  let first = needs_recovery_snapshot()
+  let later = UiSnapshot::{ ..first, onboarding: OnboardingState::{ ..first.onboarding, history_recovery_pending: true } }
+  for snap in [first, later] {
+    for mobile in [true, false] {
+      let worker = ui::Worker::inline(handle_cmd_pure)
+      let host = auth_test_host(false, None)
+      let (wide, high) = if mobile { (375.0, 667.0) } else { (1280.0, 800.0) }
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          if mobile {
+            build_mobile_view(root, worker, initial_tab=SurfaceTab::Chats, initial_snapshot=snap, plugin_host=host)
+          } else {
+            build_desktop_view(root, worker, initial_tab=SurfaceTab::Chats, initial_snapshot=snap, plugin_host=host)
+          }
+        },
+        w=wide, h=high, platform=if mobile { 1 } else { 0 },
+      )
+      t.frame(ms=16.0)
+      let at = fn(words : String) -> (Double, Double) {
+        for d in t.drawn() {
+          if d.words.contains(words) {
+            debug_assert(d.x >= 16.0 && d.x + d.w <= wide - 16.0, "inside the page: " + d.words)
+            return (d.y, d.y + d.h)
+          }
+        }
+        panic("drawn: " + words)
+      }
+      let (_, button_end) = at("恢复并继续")
+      let (hint, _) = at("没存恢复码？")
+      let (_, hint_end) = at("重新生成恢复码”。")
+      let (out, _) = at("退出登录")
+      debug_assert(button_end <= hint && hint_end <= out, "button, hint, sign-out: \{button_end} \{hint} \{hint_end} \{out}")
+      worker.close()
+      t.dispose()
+    }
+  }
+}
+
+test "device recovery starts under the top bar and stays usable above the keyboard" {
+  // (a common phone, a small one, and the small one with larger text)
+  let sizes : Array[(Double, Double, Double, Double)] = [(390.0, 844.0, 302.0, 1.0), (375.0, 667.0, 260.0, 1.0), (375.0, 667.0, 260.0, 1.3)]
+  for z in sizes {
+    let host = auth_test_host(true, Some(fn() { () }))
+    let worker = ui::Worker::inline(handle_cmd_pure)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_mobile_view(root, worker, initial_tab=SurfaceTab::Chats, initial_snapshot=needs_recovery_snapshot(), plugin_host=host, type_scale=z.3)
+      },
+      w=z.0, h=z.1, platform=1,
+    )
+    t.frame(ms=16.0)
+    let name = "\{z.0}x\{z.1} text \{z.3}"
+    let title_y = match find_words_y(t, "这台设备需要恢复账号") { Some(y) => y; None => panic("title drawn") }
+    debug_assert(title_y < 100.0, "\{name}: the page starts right under the top bar, title at \{title_y}")
+    t.click(view::Role::TextField, label="恢复码")
+    t.set_ime_inset(z.2)
+    t.frame(ms=450.0)
+    // (the field sits between its own caption and the button)
+    for w in ["恢复码", "恢复并继续"] {
+      let mut seen = false
+      for d in t.drawn() {
+        if d.words == w {
+          seen = true
+          // (half a 44pt control either side of its own words)
+          let mid = d.y + d.h / 2.0
+          debug_assert(mid - 22.0 >= 44.0 && mid + 22.0 <= z.1 - z.2, "\{name}: \{w} fully above the keyboard, middle at \{mid} of \{z.1 - z.2}")
+        }
+      }
+      debug_assert(seen, "\{name}: \{w} drawn")
+    }
+    t.set_ime_inset(0.0)
+    t.frame(ms=450.0)
+    debug_assert(t.find(NO_RECOVERY_CODE_HINT).is_some(), "\{name}: says where a code can still be had")
+    worker.close()
+    t.dispose()
+  }
+}
+
+/// Where the words `said` are drawn down the window (past its foot where they are not).
+fn words_top(t : ui::Tester, said : String) -> Double {
+  match t.rect_of(said) {
+    Some((_, y, _, _)) => y
+    None => 10000.0
+  }
+}
+
+/// What a person does to be rid of a phone's sheet titled `title`.
+fn send_sheet_away(t : ui::Tester, how : String, title : String) -> Unit {
+  match how {
+    "back" => t.back()
+    "outside" => t.tap(195.0, 4.0)
+    "escape" => t.key(ui::key_escape)
+    _ => {
+      let y = words_top(t, title) + 8.0
+      t.touch(0, 195.0, y)
+      for i in 1..=10 {
+        t.advance(ui::input_step_ms)
+        t.touch(1, 195.0, y + 60.0 * i.to_double())
+      }
+      t.advance(ui::input_step_ms)
+      t.touch(2, 195.0, y + 600.0)
+    }
+  }
+}
+
+test "a recovery code not saved yet stays up on a phone: back, a pull down, a press outside, Escape, each twice" {
+  let code = "MRK1-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-JJJJ"
+  for how in ["back", "pull", "outside", "escape"] {
+    let init_emit : Option[(Ev) -> Unit] = None
+    let emit_box = ui::ref_new(init_emit)
+    let w = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+      emit_box.v = Some(emit)
+      handle_cmd_pure(cmd, emit)
+    })
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_mobile_view(root, w, initial_tab=SurfaceTab::Chats, room_list_only=true, initial_snapshot=demo_mobile_snapshot())
+      },
+      w=390.0,
+      h=844.0,
+      platform=2,
+    )
+    t.frame(ms=16.0)
+    // (it does send another sheet away)
+    t.click(view::Role::Button, label="我的账号")
+    t.run_for(1500.0)
+    debug_assert(t.find("重新生成恢复码").is_some(), "\{how}: the account sheet is up")
+    send_sheet_away(t, how, "我的账号")
+    t.run_for(1500.0)
+    debug_assert(t.find("重新生成恢复码").is_none(), "\{how}: sends the account sheet away")
+    w.send(Cmd::RefreshAll)
+    match emit_box.v {
+      Some(em) => em(Ev::OneTimeRecoveryCode(code))
+      None => panic("the worker answers")
+    }
+    t.run_for(1500.0)
+    let rest = words_top(t, code)
+    debug_assert(rest < 844.0, "\{how}: the code shows")
+    for turn in 1..=2 {
+      send_sheet_away(t, how, "保存恢复码")
+      let mut low = 0.0
+      for _ in 0..<60 {
+        t.advance(ui::input_step_ms)
+        t.frame(ms=0.0)
+        let y = words_top(t, code)
+        low = if y > low { y } else { low }
+      }
+      // (pulled, it goes down with the finger and comes back as it is let go)
+      debug_assert(how == "pull" || low - rest < 2.0, "\{how} \{turn}: the code stays where it is, not \{low - rest} down")
+      t.run_for(1500.0)
+      debug_assert((words_top(t, code) - rest).abs() < 1.0, "\{how} \{turn}: the same code in its place")
+      debug_assert(t.try_get(view::Role::Button, label="我已保存，继续").is_ok(), "\{how} \{turn}: it can still be saved")
+    }
+    t.click(view::Role::Button, label="我已保存，继续")
+    t.run_for(1500.0)
+    debug_assert(t.find(code).is_none() && t.try_get(view::Role::Button, label="我的账号").is_ok(), "\{how}: saved, it goes")
+    w.close()
+    t.dispose()
+  }
+}
+
+test "a recovery code not saved yet stays up on a desktop: Escape, a press outside, on what is under it, each twice" {
+  let code = "MRK1-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-JJJJ"
+  for how in ["escape", "corner", "account", "pair"] {
+    let init_emit : Option[(Ev) -> Unit] = None
+    let emit_box = ui::ref_new(init_emit)
+    let w = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+      emit_box.v = Some(emit)
+      handle_cmd_pure(cmd, emit)
+    })
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_desktop_view(root, w, initial_tab=SurfaceTab::Chats, initial_snapshot=demo_snapshot())
+      },
+      w=1280.0,
+      h=800.0,
+      theme=ui::Theme::light,
+    )
+    t.frame(ms=16.0)
+    let middle = fn(role : view::Role, label : String) -> (Double, Double) {
+      match t.try_get(role, label~) {
+        Ok(b) => { let (x, y, bw, bh) = b.rect; (x + bw / 2.0, y + bh / 2.0) }
+        Err(e) => panic(e)
+      }
+    }
+    let at = match how {
+      "account" => middle(view::Role::Button, "我的账号")
+      "pair" => middle(view::Role::Button, "当面一起用")
+      _ => (6.0, 794.0)
+    }
+    w.send(Cmd::RefreshAll)
+    match emit_box.v {
+      Some(em) => em(Ev::OneTimeRecoveryCode(code))
+      None => panic("the worker answers")
+    }
+    t.run_for(500.0)
+    let rest = words_top(t, code)
+    debug_assert(rest < 800.0, "\{how}: the code shows")
+    for turn in 1..=2 {
+      if how == "escape" { t.key(ui::key_escape) } else { t.tap(at.0, at.1) }
+      t.run_for(500.0)
+      debug_assert(words_top(t, code) == rest, "\{how} \{turn}: the same code in its place")
+      debug_assert(t.try_get(view::Role::Button, label="我已保存，继续").is_ok(), "\{how} \{turn}: it can still be saved")
+    }
+    t.click(view::Role::Button, label="我已保存，继续")
+    t.run_for(500.0)
+    debug_assert(t.find(code).is_none(), "\{how}: saved, it goes")
+    w.close()
+    t.dispose()
+  }
+}
+
+/// Where the top of a phone's sheet is drawn (past the window's foot where none is).
+fn sheet_top(t : ui::Tester) -> Double {
+  for d in t.drawn() {
+    if d.corners == Some(mobile_tokens::sheet_corners_for(true)) || d.corners == Some(mobile_tokens::sheet_corners_for(false)) {
+      return d.y
+    }
+  }
+  10000.0
+}
+
+test "a phone's sheet is as tall as what it holds; one with a field stays tall, its field and button above the keyboard" {
+  let snap = demo_mobile_snapshot()
+  // (the sheet, its last button, whether it has a field)
+  let sheets : Array[(ActiveSheet, String, Bool)] = [
+    (ActiveSheet::RecoveryCode, "我已保存，继续", false),
+    (ActiveSheet::AccountPopover, "退出登录", false),
+    (ActiveSheet::MyCardQr, "复制名片链接", false),
+    (ActiveSheet::FriendDetail(snap.friends[0].user_id), "已核对一致", false),
+    (ActiveSheet::DisconnectConfirm("ch-billing", "lnk-lin-claude"), "取消", false),
+    (ActiveSheet::ConfirmRegenerateRecovery, "取消", false),
+    (ActiveSheet::RoomMenu, "把你的 AI 拉进来", false),
+    (ActiveSheet::ConnectAgent, "复制接入命令", true),
+    (ActiveSheet::FaceToFace, "进入协作", true),
+  ]
+  for c in sheets {
+    let last = c.1
+    let w = ui::Worker::inline(handle_cmd_pure)
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        build_mobile_view(root, w, initial_tab=SurfaceTab::Chats, room_list_only=true, initial_snapshot=snap, initial_sheet=c.0, initial_pair_tab=1, initial_recovery_code="MRK1-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-JJJJ")
+      },
+      w=390.0,
+      h=844.0,
+      platform=1,
+    )
+    t.run_for(1500.0)
+    let top = sheet_top(t)
+    // (its button ends under half a button from its words, over the body's 20 and the home indicator's room)
+    let under = 844.0 - words_top(t, last)
+    if c.2 {
+      debug_assert(top < 100.0, "\{last}: a sheet with a field is tall, its top at \{top}")
+      t.set_ime_inset(336.0)
+      t.run_for(600.0)
+      debug_assert(words_top(t, last) + 40.0 < 844.0 - 336.0, "\{last}: above the keyboard, at \{words_top(t, last)}")
+      t.set_ime_inset(0.0)
+      t.run_for(600.0)
+    } else {
+      debug_assert(top > 150.0 && under < 110.0, "\{last}: no room left under it, its top at \{top}, \{under} from the foot")
+    }
+    // (sent away it only goes down, though what it held goes at once)
+    if c.0 != ActiveSheet::RecoveryCode {
+      match t.rect_of("关闭") {
+        Some((x, y, wide, tall)) => t.tap(x + wide / 2.0, y + tall / 2.0)
+        None => panic("\{last}: a way to close it")
+      }
+      let mut at = sheet_top(t)
+      for _ in 0..<60 {
+        t.advance(ui::input_step_ms)
+        t.frame(ms=0.0)
+        let y = sheet_top(t)
+        debug_assert(y > at - 0.6, "\{last}: goes down only, from \{at} to \{y}")
+        at = y
+      }
+      t.run_for(1000.0)
+      debug_assert(sheet_top(t) >= 844.0, "\{last}: gone")
+    }
+    w.close()
+    t.dispose()
+  }
+}

@@ -1,0 +1,671 @@
+///| monoid.link v3.0 collaboration primitives: channel/link modes, `@handle` validation,
+///| `monoidlink://` QR URI codecs, CPace-sealed `MeetPeerInfo`, `StructuredMessage`,
+///| and zero-trust local roster expiry guard (`check_epoch_send_allowed`).
+///| Zero `World` dependency; zero `Double` clock.
+
+import "crypto"
+import "json"
+
+// --- Channel / Link / Meet Mode Enums ---
+
+pub enum ChannelMode {
+  Ephemeral
+  Persistent
+}
+
+pub fn ChannelMode::as_str(self : ChannelMode) -> String {
+  match self {
+    ChannelMode::Ephemeral => "ephemeral"
+    ChannelMode::Persistent => "persistent"
+  }
+}
+
+pub fn ChannelMode::parse(s : String) -> Result[ChannelMode, CoreError] {
+  match s {
+    "ephemeral" => Ok(ChannelMode::Ephemeral)
+    "persistent" => Ok(ChannelMode::Persistent)
+    _ => Err(CoreError::InvalidEncoding("unknown channel mode: " + s))
+  }
+}
+
+pub enum LinkMode {
+  Temporary
+  Persistent
+}
+
+pub fn LinkMode::as_str(self : LinkMode) -> String {
+  match self {
+    LinkMode::Temporary => "temporary"
+    LinkMode::Persistent => "persistent"
+  }
+}
+
+pub fn LinkMode::parse(s : String) -> Result[LinkMode, CoreError] {
+  match s {
+    "temporary" => Ok(LinkMode::Temporary)
+    "persistent" => Ok(LinkMode::Persistent)
+    _ => Err(CoreError::InvalidEncoding("unknown link mode: " + s))
+  }
+}
+
+pub enum MeetIntent {
+  EphemeralRoom
+  AddFriend
+}
+
+pub fn MeetIntent::as_str(self : MeetIntent) -> String {
+  match self {
+    MeetIntent::EphemeralRoom => "ephemeral_room"
+    MeetIntent::AddFriend => "add_friend"
+  }
+}
+
+pub fn MeetIntent::parse(s : String) -> Result[MeetIntent, CoreError] {
+  match s {
+    "ephemeral_room" => Ok(MeetIntent::EphemeralRoom)
+    "add_friend" => Ok(MeetIntent::AddFriend)
+    _ => Err(CoreError::InvalidEncoding("unknown meet intent: " + s))
+  }
+}
+
+// --- Handle Validation (`^[a-z0-9_]{3,24}$`, lowercase, reject reserved words) ---
+
+fn is_reserved_handle(h : String) -> Bool {
+  h == "admin" || h == "system" || h == "me" || h == "null" || h == "undefined"
+}
+
+pub fn validate_handle(s : String) -> Result[String, CoreError] {
+  let raw = s.to_bytes()
+  if raw.length() < 3 || raw.length() > 24 {
+    return Err(CoreError::InvalidInput("handle must be 3..24 characters"))
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<raw.length() {
+    let b = raw[i].to_int()
+    if b >= 65 && b <= 90 {
+      sb.write_byte((b + 32).to_byte())
+    } else if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 {
+      sb.write_byte(b.to_byte())
+    } else {
+      return Err(CoreError::InvalidInput("handle may only contain [a-z0-9_]"))
+    }
+  }
+  let norm = sb.to_string()
+  if is_reserved_handle(norm) {
+    return Err(CoreError::InvalidInput("handle is reserved: " + norm))
+  }
+  Ok(norm)
+}
+
+// --- Face-to-Face & Card QR URI Codecs (strictly `monoidlink://`, never `https://`) ---
+
+pub let qr_prefix_meet : String = "monoidlink://meet/"
+pub let qr_prefix_add : String = "monoidlink://add/"
+pub let qr_prefix_user : String = "monoidlink://user/"
+pub let qr_prefix_legacy_friend : String = "monoidlink://friend/"
+
+pub enum QrAction {
+  Meet(PairCode)
+  AddFriend(PairCode)
+  UserCard(String, String, Bytes)
+  LegacyFriend(String)
+}
+
+fn collab_starts_with(s : String, prefix : String) -> Bool {
+  if s.length() < prefix.length() {
+    return false
+  }
+  s.slice(0, prefix.length()) == prefix
+}
+
+fn collab_trim_ascii_ws(s : String) -> String {
+  let b = s.to_bytes()
+  let mut start = 0
+  let mut end = b.length()
+  while start < end {
+    let c = b[start].to_int()
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      start = start + 1
+    } else {
+      break
+    }
+  }
+  while end > start {
+    let c = b[end - 1].to_int()
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  s.slice(start, end)
+}
+
+fn collab_find_byte(s : String, target : Int) -> Int {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    if b[i].to_int() == target {
+      return i
+    }
+  }
+  -1
+}
+
+pub fn encode_meet_uri(code : PairCode) -> String {
+  qr_prefix_meet + format_pair_code(code)
+}
+
+pub fn encode_add_friend_uri(code : PairCode) -> String {
+  qr_prefix_add + format_pair_code(code)
+}
+
+pub fn encode_user_card_uri(
+  handle : String,
+  user_id : String,
+  root_id : Bytes,
+) -> Result[String, CoreError] {
+  let norm_handle = validate_handle(handle)?
+  let _ = match uuid_to_bytes(user_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  if root_id.length() != 32 {
+    return Err(CoreError::InvalidLength("user card root_id must be 32 bytes"))
+  }
+  Ok(qr_prefix_user + norm_handle + "#r=" + b64url_encode(root_id) + "&u=" + user_id)
+}
+
+fn parse_user_card_fragment(frag : String) -> Result[(Bytes, String), CoreError] {
+  if frag.length() == 0 {
+    return Err(CoreError::InvalidEncoding("user card URI missing fragment"))
+  }
+  let mut r_opt : Option[Bytes] = None
+  let mut u_opt : Option[String] = None
+  let bytes = frag.to_bytes()
+  let mut start = 0
+  let n = bytes.length()
+  while start <= n {
+    let mut end = start
+    while end < n && bytes[end].to_int() != 38 {
+      end = end + 1
+    }
+    let part = frag.slice(start, end)
+    if part.length() == 0 {
+      return Err(CoreError::InvalidEncoding("empty parameter in user card fragment"))
+    }
+    let eq = collab_find_byte(part, 61)
+    if eq <= 0 {
+      return Err(CoreError::InvalidEncoding("invalid parameter in user card fragment"))
+    }
+    let k = part.slice(0, eq)
+    let v = part.slice(eq + 1, part.length())
+    if k == "r" {
+      match r_opt {
+        Some(_) => return Err(CoreError::InvalidEncoding("duplicate r parameter in user card URI"))
+        None => ()
+      }
+      let raw = match b64url_decode(v) {
+        Ok(b) => b
+        Err(m) => return Err(CoreError::InvalidEncoding(m))
+      }
+      if raw.length() != 32 {
+        return Err(CoreError::InvalidLength("user card root_id must be 32 bytes"))
+      }
+      r_opt = Some(raw)
+    } else if k == "u" {
+      match u_opt {
+        Some(_) => return Err(CoreError::InvalidEncoding("duplicate u parameter in user card URI"))
+        None => ()
+      }
+      let _ = match uuid_to_bytes(v) {
+        Ok(b) => b
+        Err(m) => return Err(CoreError::InvalidEncoding(m))
+      }
+      u_opt = Some(v)
+    } else {
+      return Err(CoreError::InvalidEncoding("unexpected parameter in user card URI: " + k))
+    }
+    if end == n {
+      break
+    }
+    start = end + 1
+  }
+  match (r_opt, u_opt) {
+    (Some(r), Some(u)) => Ok((r, u))
+    _ => Err(CoreError::InvalidEncoding("user card URI requires both r and u"))
+  }
+}
+
+pub fn decode_qr_uri(s : String) -> Result[QrAction, CoreError] {
+  let trimmed = collab_trim_ascii_ws(s)
+  if trimmed.length() == 0 {
+    return Err(CoreError::InvalidEncoding("empty QR URI"))
+  }
+  if collab_starts_with(trimmed, "https://") || collab_starts_with(trimmed, "http://") {
+    return Err(CoreError::InvalidEncoding("web URLs are forbidden for QR pairing; expected monoidlink://"))
+  }
+  if collab_starts_with(trimmed, qr_prefix_meet) {
+    let rest = trimmed.slice(qr_prefix_meet.length(), trimmed.length())
+    let code = parse_pair_code(rest)?
+    return Ok(QrAction::Meet(code))
+  }
+  if collab_starts_with(trimmed, qr_prefix_add) {
+    let rest = trimmed.slice(qr_prefix_add.length(), trimmed.length())
+    let code = parse_pair_code(rest)?
+    return Ok(QrAction::AddFriend(code))
+  }
+  if collab_starts_with(trimmed, qr_prefix_user) {
+    let rest = trimmed.slice(qr_prefix_user.length(), trimmed.length())
+    let hash_idx = collab_find_byte(rest, 35)
+    if hash_idx <= 0 {
+      return Err(CoreError::InvalidEncoding("user card URI missing #r=...&u=..."))
+    }
+    let handle = validate_handle(rest.slice(0, hash_idx))?
+    let frag = rest.slice(hash_idx + 1, rest.length())
+    let (root_id, user_id) = parse_user_card_fragment(frag)?
+    return Ok(QrAction::UserCard(handle, user_id, root_id))
+  }
+  if collab_starts_with(trimmed, qr_prefix_legacy_friend) {
+    let rest = trimmed.slice(qr_prefix_legacy_friend.length(), trimmed.length())
+    if rest.length() == 0 {
+      return Err(CoreError::InvalidEncoding("empty legacy friend URI"))
+    }
+    return Ok(QrAction::LegacyFriend(rest))
+  }
+  Err(CoreError::InvalidEncoding("unsupported QR URI scheme"))
+}
+
+// --- CPace-Sealed MeetPeerInfo Exchange (relay never sees room ID, identity, or cert) ---
+
+pub struct MeetPeerInfo {
+  pub user_id : String
+  pub handle : String
+  pub display_name : String
+  pub root_id : Bytes
+  pub intent : MeetIntent
+  pub channel_id : Option[String]
+  pub friendship_cert_b64 : Option[String]
+}
+
+fn validate_meet_peer_info(info : MeetPeerInfo) -> Result[Unit, CoreError] {
+  let _ = match uuid_to_bytes(info.user_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding("meet user_id: " + m))
+  }
+  if info.handle.length() > 0 {
+    let _ = validate_handle(info.handle)?
+  }
+  if info.root_id.length() != 32 {
+    return Err(CoreError::InvalidLength("meet root_id must be 32 bytes"))
+  }
+  match info.channel_id {
+    Some(ch) => {
+      let _ = match uuid_to_bytes(ch) {
+        Ok(b) => b
+        Err(m) => return Err(CoreError::InvalidEncoding("meet channel_id: " + m))
+      }
+    }
+    None => ()
+  }
+  Ok(())
+}
+
+pub fn meet_peer_info_to_json(info : MeetPeerInfo) -> Result[String, CoreError] {
+  validate_meet_peer_info(info)?
+  let norm_handle = if info.handle.length() > 0 { validate_handle(info.handle)? } else { "" }
+  let mut fields : Array[(String, json::Json)] = [
+    ("user_id", json::Json::str(info.user_id)),
+    ("handle", json::Json::str(norm_handle)),
+    ("display_name", json::Json::str(info.display_name)),
+    ("root_id", json::Json::str(b64url_encode(info.root_id))),
+    ("intent", json::Json::str(info.intent.as_str())),
+  ]
+  match info.channel_id {
+    Some(ch) => fields.push(("channel_id", json::Json::str(ch)))
+    None => ()
+  }
+  match info.friendship_cert_b64 {
+    Some(cert) => fields.push(("friendship_cert_b64", json::Json::str(cert)))
+    None => ()
+  }
+  match json::stringify(json::Json::obj(fields)) {
+    Ok(s) => Ok(s)
+    Err(_) => Err(CoreError::InvalidEncoding("failed to serialize MeetPeerInfo"))
+  }
+}
+
+pub fn decode_meet_peer_info_json(s : String) -> Result[MeetPeerInfo, CoreError] {
+  let obj = match json::parse(s) {
+    Ok(v) => v
+    Err(_) => return Err(CoreError::InvalidEncoding("invalid MeetPeerInfo JSON"))
+  }
+  let user_id = match obj.get_str("user_id") {
+    Some(v) => v
+    None => return Err(CoreError::InvalidEncoding("MeetPeerInfo missing user_id"))
+  }
+  let handle = obj.get_str("handle").unwrap_or("")
+  let display_name = obj.get_str("display_name").unwrap_or("")
+  let root_b64 = match obj.get_str("root_id") {
+    Some(v) => v
+    None => return Err(CoreError::InvalidEncoding("MeetPeerInfo missing root_id"))
+  }
+  let root_id = match b64url_decode(root_b64) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding("MeetPeerInfo root_id: " + m))
+  }
+  let intent_str = match obj.get_str("intent") {
+    Some(v) => v
+    None => return Err(CoreError::InvalidEncoding("MeetPeerInfo missing intent"))
+  }
+  let intent = MeetIntent::parse(intent_str)?
+  let channel_id = obj.get_str("channel_id")
+  let friendship_cert_b64 = obj.get_str("friendship_cert_b64")
+  let info = MeetPeerInfo::{
+    user_id: user_id,
+    handle: handle,
+    display_name: display_name,
+    root_id: root_id,
+    intent: intent,
+    channel_id: channel_id,
+    friendship_cert_b64: friendship_cert_b64,
+  }
+  validate_meet_peer_info(info)?
+  Ok(info)
+}
+
+pub fn derive_meet_exchange_key(
+  cpace_psk : Bytes,
+  route_id : String,
+  sender_role : String,
+) -> Result[Bytes, CoreError] {
+  if cpace_psk.length() != 32 {
+    return Err(CoreError::InvalidLength("CPace session key must be 32 bytes"))
+  }
+  let salt = len_prefixed(route_id.to_bytes())
+  let info = concat2(tag_meet_exchange.to_bytes(), sender_role.to_bytes())
+  match crypto::hkdf_sha256(salt, cpace_psk, info, 32) {
+    Ok(k) => Ok(k)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+fn meet_exchange_aad(route_id : String, sender_role : String) -> Bytes {
+  concat_all([
+    tag_meet_exchange.to_bytes(),
+    len_prefixed(route_id.to_bytes()),
+    len_prefixed(sender_role.to_bytes()),
+  ])
+}
+
+///| Encrypt `MeetPeerInfo` under the CPace-derived directional key with `XChaCha20-Poly1305`.
+///| Output wire bytes: `nonce_24b || ciphertext_with_tag`.
+pub fn seal_meet_peer_info(
+  cpace_psk : Bytes,
+  route_id : String,
+  sender_role : String,
+  nonce_24b : Bytes,
+  info : MeetPeerInfo,
+) -> Result[Bytes, CoreError] {
+  if nonce_24b.length() != 24 {
+    return Err(CoreError::InvalidLength("MeetPeerInfo nonce must be 24 bytes"))
+  }
+  let pt = meet_peer_info_to_json(info)?.to_bytes()
+  let mut key = derive_meet_exchange_key(cpace_psk, route_id, sender_role)?
+  let aad = meet_exchange_aad(route_id, sender_role)
+  let ct = match crypto::xchacha20_poly1305_seal(key, nonce_24b, aad, pt) {
+    Ok(c) => {
+      wipe_bytes(mut key)
+      c
+    }
+    Err(e) => {
+      wipe_bytes(mut key)
+      return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+    }
+  }
+  Ok(concat2(nonce_24b, ct))
+}
+
+///| Decrypt and validate `MeetPeerInfo` encrypted by `seal_meet_peer_info`.
+pub fn open_meet_peer_info(
+  cpace_psk : Bytes,
+  route_id : String,
+  sender_role : String,
+  sealed : Bytes,
+) -> Result[MeetPeerInfo, CoreError] {
+  if sealed.length() < 24 + 16 {
+    return Err(CoreError::InvalidLength("sealed MeetPeerInfo too short"))
+  }
+  let nonce = sealed.slice(0, 24)
+  let ct = sealed.slice(24, sealed.length())
+  let mut key = derive_meet_exchange_key(cpace_psk, route_id, sender_role)?
+  let aad = meet_exchange_aad(route_id, sender_role)
+  let pt = match crypto::xchacha20_poly1305_open(key, nonce, aad, ct) {
+    Ok(p) => {
+      wipe_bytes(mut key)
+      p
+    }
+    Err(_) => {
+      wipe_bytes(mut key)
+      return Err(CoreError::DecryptFailed)
+    }
+  }
+  decode_meet_peer_info_json(pt.to_string())
+}
+
+// --- StructuredMessage (inside E2EE envelope body, backward compatible with plain text) ---
+
+pub enum MessageKind {
+  Message
+  Status
+  Done
+}
+
+pub fn MessageKind::as_str(self : MessageKind) -> String {
+  match self {
+    MessageKind::Message => "message"
+    MessageKind::Status => "status"
+    MessageKind::Done => "done"
+  }
+}
+
+pub fn MessageKind::parse(s : String) -> Result[MessageKind, CoreError] {
+  match s {
+    "message" => Ok(MessageKind::Message)
+    "status" => Ok(MessageKind::Status)
+    "done" => Ok(MessageKind::Done)
+    _ => Err(CoreError::InvalidEncoding("unknown message kind: " + s))
+  }
+}
+
+pub struct StructuredMessage {
+  pub kind : MessageKind
+  pub text : String
+  pub agent_label : Option[String]
+}
+
+pub fn encode_structured_message(msg : StructuredMessage) -> String {
+  let mut fields : Array[(String, json::Json)] = [
+    ("v", json::Json::int(1L)),
+    ("kind", json::Json::str(msg.kind.as_str())),
+    ("text", json::Json::str(msg.text)),
+  ]
+  match msg.agent_label {
+    Some(lbl) => if lbl.length() > 0 { fields.push(("agent_label", json::Json::str(lbl))) }
+    None => ()
+  }
+  match json::stringify(json::Json::obj(fields)) {
+    Ok(s) => s
+    Err(_) => "{\"v\":1,\"kind\":\"message\",\"text\":\"\"}"
+  }
+}
+
+pub fn decode_structured_message(body_json : String) -> StructuredMessage {
+  match json::parse(body_json) {
+    Ok(obj) => {
+      match obj.get_str("text") {
+        Some(text) => {
+          let kind = match obj.get_str("kind") {
+            Some(k) => match MessageKind::parse(k) {
+              Ok(mk) => mk
+              Err(_) => MessageKind::Message
+            }
+            None => MessageKind::Message
+          }
+          let label = match obj.get_str("agent_label") {
+            Some(lbl) => if lbl.length() > 0 { Some(lbl) } else { None }
+            None => None
+          }
+          StructuredMessage::{ kind: kind, text: text, agent_label: label }
+        }
+        None => StructuredMessage::{ kind: MessageKind::Message, text: body_json, agent_label: None }
+      }
+    }
+    Err(_) => StructuredMessage::{ kind: MessageKind::Message, text: body_json, agent_label: None }
+  }
+}
+
+// --- Zero-Trust Local Roster Expiry Guard (does NOT depend on server 409) ---
+
+///| Return `Err(CoreError::EpochExpired)` if any non-kicked agent in the verified signed roster
+///| has a finite expiry (`expires_at_ms > 0`) that has been reached (`now_ms >= expires_at_ms`).
+///| Persistent agents use `expires_at_ms == 0` and never trigger expiry.
+pub fn check_epoch_send_allowed(
+  roster : RosterState,
+  now_ms : Int64,
+) -> Result[Unit, CoreError] {
+  match roster.channel_kind {
+    ChannelKind::Chat => {
+      for i in 0..<roster.agents.length() {
+        let ag = roster.agents[i]
+        if !ag.kicked && ag.expires_at_ms > 0L && now_ms >= ag.expires_at_ms {
+          return Err(CoreError::EpochExpired)
+        }
+      }
+      Ok(())
+    }
+    ChannelKind::AppAudit => Ok(())
+  }
+}
+
+fn collab_strip_trailing_slashes(s : String) -> String {
+  let b = s.to_bytes()
+  let mut end = b.length()
+  while end > 0 && (b[end - 1].to_int() & 255) == 47 {
+    end = end - 1
+  }
+  b.slice(0, end).to_string()
+}
+
+fn collab_ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let out = Bytes::new(b.length())
+  for i in 0..<b.length() {
+    let v = b[i].to_int() & 255
+    out[i] = (if v >= 65 && v <= 90 { v + 32 } else { v }).to_byte()
+  }
+  out.to_string()
+}
+
+///| Single source of truth for the default relay origin and official service namespace.
+///| Both official origins share `OFFICIAL_SERVICE_ID` so changing the default domain
+///| keeps the same local account directory and data.
+pub let DEFAULT_SERVER_URL : String = "https://link.monoid.build"
+pub let OFFICIAL_SERVICE_ID : String = "monoid-link-official"
+
+///| Exact list of official origins sharing `OFFICIAL_SERVICE_ID`.
+///| Returned from a function so callers across `spawn` boundaries never share a mutable global.
+pub fn official_server_urls() -> Array[String] {
+  [
+    "https://link.monoid.build",
+    "https://monoid.link",
+  ]
+}
+
+///| Normalize a server URL for exact service-namespace equality: trim ASCII whitespace,
+///| strip trailing slashes, and lowercase scheme and authority (up to `/`, `?`, or `#`).
+pub fn normalize_server_key(raw : String) -> String {
+  let s = collab_strip_trailing_slashes(collab_trim_ascii_ws(raw))
+  if s.length() == 0 {
+    return ""
+  }
+  let b = s.to_bytes()
+  let mut scheme_end = -1
+  for i in 0..<(b.length() - 2) {
+    if b[i].to_int() == 58 && b[i + 1].to_int() == 47 && b[i + 2].to_int() == 47 {
+      scheme_end = i + 3
+      break
+    }
+  }
+  if scheme_end < 0 {
+    return s
+  }
+  let mut host_end = b.length()
+  for i in scheme_end..<b.length() {
+    let c = b[i].to_int() & 255
+    if c == 47 || c == 63 || c == 35 {
+      host_end = i
+      break
+    }
+  }
+  let out = Bytes::new(b.length())
+  for i in 0..<b.length() {
+    let v = b[i].to_int() & 255
+    out[i] = (if i < host_end && v >= 65 && v <= 90 { v + 32 } else { v }).to_byte()
+  }
+  out.to_string()
+}
+
+fn is_lower_hex_str(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() == 0 {
+    return false
+  }
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 255
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///| Validate a locally computed `service_id` namespace token.
+///| Never accept arbitrary server-supplied `service_id` strings.
+pub fn is_valid_service_id(service_id : String) -> Bool {
+  if service_id == OFFICIAL_SERVICE_ID {
+    return true
+  }
+  service_id.length() == 31 &&
+    service_id.slice(0, 7) == "custom-" &&
+    is_lower_hex_str(service_id.slice(7, 31))
+}
+
+///| Derive the local storage `service_id` strictly from `server_url`.
+///| Never depends on compile-time default server or server JSON responses.
+///| Rejects empty/whitespace input; only exact matches in `official_server_urls()`
+///| yield `OFFICIAL_SERVICE_ID`. Non-official origins yield `custom-<24-hex>`.
+pub fn service_id_for_server(server_url : String) -> Result[String, CoreError] {
+  let norm = normalize_server_key(server_url)
+  if norm.length() == 0 {
+    return Err(CoreError::InvalidEncoding("empty server URL"))
+  }
+  let official = official_server_urls()
+  for i in 0..<official.length() {
+    if norm == official[i] {
+      return Ok(OFFICIAL_SERVICE_ID)
+    }
+  }
+  Ok("custom-" + hex_encode(crypto::sha256(norm.to_bytes())).slice(0, 24))
+}
+
+///| Single shared formatter for human-copyable agent join commands.
+///| Omits `--server` only when `server_url` is empty or normalizes to `DEFAULT_SERVER_URL`.
+pub fn format_agent_join_command(server_url : String, token : String) -> String {
+  let norm = collab_strip_trailing_slashes(collab_trim_ascii_ws(server_url))
+  if norm.length() == 0 || normalize_server_key(norm) == DEFAULT_SERVER_URL {
+    "monoid-link join " + token
+  } else {
+    "monoid-link --server " + norm + " join " + token
+  }
+}

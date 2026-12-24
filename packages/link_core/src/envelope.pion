@@ -1,0 +1,380 @@
+///| Channel Envelope encryption (`XChaCha20-Poly1305`, random 192-bit nonce),
+///| inner strict Ed25519 signature verification, and anti-equivocation fork/gap detector.
+///| Wire format binds protocol version, channel ID, epoch, and client message ID in AAD and verifies inner Ed25519 signatures strictly.
+
+import "crypto"
+
+///| Derive opaque 16-byte `sender_tag = HMAC-SHA256(K_epoch, "monoid.link/sender-tag/v1\0" || sender_id_utf8)[0..16]`.
+pub fn derive_sender_tag(k_epoch : Bytes, sender_id : String) -> Result[Bytes, CoreError] {
+  if k_epoch.length() != 32 {
+    return Err(CoreError::InvalidLength("k_epoch must be 32 bytes"))
+  }
+  let mac = crypto::hmac_sha256(k_epoch, concat2(tag_sender_tag.to_bytes(), sender_id.to_bytes()))
+  Ok(mac.slice(0, 16))
+}
+
+///| Compute inner signature input: `"monoid.link/envelope-sig/v1\0" || CBOR(EnvelopeInner without sig)`.
+pub fn envelope_sig_input(inner : EnvelopeInner) -> Result[Bytes, CoreError] {
+  let body = envelope_inner_to_cbor_bytes(inner, false)?
+  Ok(concat2(tag_envelope_sig.to_bytes(), body))
+}
+
+///| Compute `inner_hash = SHA256(CBOR(EnvelopeInner with sig))`.
+pub fn envelope_inner_hash(inner : EnvelopeInner) -> Result[Bytes, CoreError] {
+  let raw = envelope_inner_to_cbor_bytes(inner, true)?
+  Ok(crypto::sha256(raw))
+}
+
+///| Sign and seal an `EnvelopeInner` with `XChaCha20-Poly1305` (24-byte random nonce).
+pub fn sign_and_seal_envelope(
+  k_epoch : Bytes,
+  nonce_24b : Bytes,
+  inner : EnvelopeInner,
+  sk_sign_seed : Bytes,
+) -> Result[(EnvelopeRecord, Bytes), CoreError] {
+  if k_epoch.length() != 32 {
+    return Err(CoreError::InvalidLength("k_epoch must be 32 bytes"))
+  }
+  if nonce_24b.length() != 24 {
+    return Err(CoreError::InvalidLength("XChaCha20-Poly1305 nonce must be 24 bytes"))
+  }
+  let sig_input = envelope_sig_input(inner)?
+  let sig = match crypto::ed25519_sign(sk_sign_seed, sig_input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  let signed = EnvelopeInner::{
+    proto_v: inner.proto_v,
+    channel_id: inner.channel_id,
+    epoch_id: inner.epoch_id,
+    roster_head_hash: inner.roster_head_hash,
+    prev_channel_msg_hash: inner.prev_channel_msg_hash,
+    sender_kind: inner.sender_kind,
+    sender_root_id: inner.sender_root_id,
+    sender_id: inner.sender_id,
+    via_link_id: inner.via_link_id,
+    sender_seq: inner.sender_seq,
+    client_msg_id: inner.client_msg_id,
+    msg_type: inner.msg_type,
+    body_json: inner.body_json,
+    created_at_ms: inner.created_at_ms,
+    sig: sig,
+  }
+  let ch_bytes = match uuid_to_bytes(signed.channel_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  let msg_id_bytes = match uuid_to_bytes(signed.client_msg_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  let aad = envelope_aad_bytes(signed.proto_v, ch_bytes, signed.epoch_id, msg_id_bytes)?
+  let pt = envelope_inner_to_cbor_bytes(signed, true)?
+  let ct = match crypto::xchacha20_poly1305_seal(k_epoch, nonce_24b, aad, pt) {
+    Ok(c) => c
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  let sender_tag = derive_sender_tag(k_epoch, signed.sender_id)?
+  let hash = crypto::sha256(pt)
+  Ok((
+    EnvelopeRecord::{
+      channel_id: signed.channel_id,
+      seq: 0L,
+      epoch_id: signed.epoch_id,
+      sender_tag: sender_tag,
+      client_msg_id: signed.client_msg_id,
+      nonce: nonce_24b,
+      ct: ct,
+    },
+    hash,
+  ))
+}
+
+///| Decrypt an `EnvelopeRecord` using `k_epoch` and return the raw inner CBOR bytes.
+pub fn open_envelope_bytes(
+  k_epoch : Bytes,
+  record : EnvelopeRecord,
+) -> Result[Bytes, CoreError] {
+  if k_epoch.length() != 32 {
+    return Err(CoreError::InvalidLength("k_epoch must be 32 bytes"))
+  }
+  if record.nonce.length() != 24 {
+    return Err(CoreError::InvalidLength("XChaCha20-Poly1305 nonce must be 24 bytes"))
+  }
+  let ch_bytes = match uuid_to_bytes(record.channel_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  let msg_id_bytes = match uuid_to_bytes(record.client_msg_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  let aad = envelope_aad_bytes(proto_version, ch_bytes, record.epoch_id, msg_id_bytes)?
+  match crypto::xchacha20_poly1305_open(k_epoch, record.nonce, aad, record.ct) {
+    Ok(pt) => Ok(pt)
+    Err(_) => Err(CoreError::DecryptFailed)
+  }
+}
+
+///| Strictly verify an `EnvelopeInner`'s Ed25519 signature against the verified
+///| Roster × Personal Key Chains (inclusive expiry: expired iff `now_ms >= expires_at_ms`).
+pub fn verify_envelope_sender(
+  inner : EnvelopeInner,
+  roster : RosterState,
+  chains : Array[VerifiedMemberChain],
+  now_ms : Int64,
+) -> Result[Unit, CoreError] {
+  if inner.proto_v != proto_version {
+    return Err(CoreError::InvalidInput("unsupported envelope proto_v"))
+  }
+  if inner.channel_id != roster.channel_id {
+    return Err(CoreError::ActionMismatch("envelope channel_id mismatch"))
+  }
+  if inner.sig.length() != 64 {
+    return Err(CoreError::InvalidLength("envelope sig must be 64 bytes"))
+  }
+  let pk_sign = match inner.sender_kind {
+    SenderKind::Human => {
+      if !roster.has_member_root(inner.sender_root_id) {
+        return Err(CoreError::UnauthorizedSigner("human sender not in channel roster"))
+      }
+      let vc = match find_chain_by_root(chains, inner.sender_root_id) {
+        Some(c) => c
+        None => return Err(CoreError::UnauthorizedSigner("human sender chain missing"))
+      }
+      let ds = match vc.chain.find_device(inner.sender_id) {
+        Some(d) => d
+        None => return Err(CoreError::UnauthorizedSigner("human sender device not on chain"))
+      }
+      if ds.revoked {
+        return Err(CoreError::DeviceRevoked(inner.sender_id))
+      }
+      ds.device.pk_device_sign
+    }
+    SenderKind::Agent => {
+      match roster.channel_kind {
+        ChannelKind::AppAudit => return Err(CoreError::UnauthorizedSigner("agents forbidden in app_audit channel"))
+        ChannelKind::Chat => ()
+      }
+      match inner.via_link_id {
+        Some(v) => if v != inner.sender_id {
+          return Err(CoreError::UnauthorizedSigner("agent via_link_id must equal sender_id"))
+        }
+        None => return Err(CoreError::UnauthorizedSigner("agent envelope missing via_link_id"))
+      }
+      let ag = match roster.find_agent(inner.sender_id) {
+        Some(a) => a
+        None => return Err(CoreError::UnauthorizedSigner("agent link not admitted in roster"))
+      }
+      if ag.kicked {
+        return Err(CoreError::DeviceRevoked(ag.link_id))
+      }
+      if ag.expires_at_ms > 0L && now_ms >= ag.expires_at_ms {
+        return Err(CoreError::EpochExpired)
+      }
+      ag.pk_agent_sign
+    }
+    SenderKind::App => {
+      match roster.channel_kind {
+        ChannelKind::AppAudit => ()
+        ChannelKind::Chat => return Err(CoreError::UnauthorizedSigner("app sender only valid in app_audit channel"))
+      }
+      if !is_all_zero(inner.sender_root_id) {
+        return Err(CoreError::InvalidInput("app sender_root_id must be 32 zero bytes"))
+      }
+      let ab = match roster.app_binding {
+        Some(b) => b
+        None => return Err(CoreError::UnauthorizedSigner("app_audit channel missing app_binding"))
+      }
+      if ab.binding_id != inner.sender_id {
+        return Err(CoreError::UnauthorizedSigner("app sender_id mismatch"))
+      }
+      ab.pk_app_sign
+    }
+  }
+  let input = envelope_sig_input(inner)?
+  match crypto::ed25519_verify_strict(pk_sign, input, inner.sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("envelope inner ed25519_verify_strict failed"))
+  }
+}
+
+///| Unified historical envelope verification (`outer` envelope header binding +
+///| signed-roster membership/agent epoch intervals + strict Ed25519 signature).
+///| Allows later-revoked devices, removed members, and kicked/expired agents strictly
+///| for envelopes sealed in epochs where they were legitimately active.
+pub fn verify_envelope_historical(
+  outer_channel_id : String,
+  outer_epoch_id : Int64,
+  outer_client_msg_id : String,
+  inner : EnvelopeInner,
+  roster : RosterState,
+  chains : Array[VerifiedMemberChain],
+) -> Result[Unit, CoreError] {
+  if inner.proto_v != proto_version {
+    return Err(CoreError::InvalidInput("unsupported envelope proto_v"))
+  }
+  if inner.channel_id != outer_channel_id || inner.channel_id != roster.channel_id {
+    return Err(CoreError::ActionMismatch("envelope outer/inner channel_id mismatch"))
+  }
+  if inner.epoch_id != outer_epoch_id {
+    return Err(CoreError::ActionMismatch("envelope outer/inner epoch_id mismatch"))
+  }
+  if inner.client_msg_id != outer_client_msg_id {
+    return Err(CoreError::ActionMismatch("envelope outer/inner client_msg_id mismatch"))
+  }
+  if inner.sig.length() != 64 {
+    return Err(CoreError::InvalidLength("envelope sig must be 64 bytes"))
+  }
+  let pk_sign = match inner.sender_kind {
+    SenderKind::Human => {
+      if !roster.was_member_root_in_epoch(inner.sender_root_id, outer_epoch_id) {
+        return Err(CoreError::UnauthorizedSigner("human sender was not a signed-roster member in epoch " + outer_epoch_id.to_string()))
+      }
+      let vc = match find_chain_by_root(chains, inner.sender_root_id) {
+        Some(c) => c
+        None => return Err(CoreError::UnauthorizedSigner("human sender chain missing"))
+      }
+      let ds = match vc.chain.find_device(inner.sender_id) {
+        Some(d) => d
+        None => return Err(CoreError::UnauthorizedSigner("human sender device not on chain"))
+      }
+      ds.device.pk_device_sign
+    }
+    SenderKind::Agent => {
+      match roster.channel_kind {
+        ChannelKind::AppAudit => return Err(CoreError::UnauthorizedSigner("agents forbidden in app_audit channel"))
+        ChannelKind::Chat => ()
+      }
+      match inner.via_link_id {
+        Some(v) => if v != inner.sender_id {
+          return Err(CoreError::UnauthorizedSigner("agent via_link_id must equal sender_id"))
+        }
+        None => return Err(CoreError::UnauthorizedSigner("agent envelope missing via_link_id"))
+      }
+      let ag = match roster.find_agent_in_epoch(inner.sender_id, outer_epoch_id) {
+        Some(a) => a
+        None => return Err(CoreError::UnauthorizedSigner("agent link was not active in epoch " + outer_epoch_id.to_string()))
+      }
+      ag.pk_agent_sign
+    }
+    SenderKind::App => {
+      match roster.channel_kind {
+        ChannelKind::AppAudit => ()
+        ChannelKind::Chat => return Err(CoreError::UnauthorizedSigner("app sender only valid in app_audit channel"))
+      }
+      if !is_all_zero(inner.sender_root_id) {
+        return Err(CoreError::InvalidInput("app sender_root_id must be 32 zero bytes"))
+      }
+      let ab = match roster.app_binding {
+        Some(b) => b
+        None => return Err(CoreError::UnauthorizedSigner("app_audit channel missing app_binding"))
+      }
+      if ab.binding_id != inner.sender_id {
+        return Err(CoreError::UnauthorizedSigner("app sender_id mismatch"))
+      }
+      ab.pk_app_sign
+    }
+  }
+  let input = envelope_sig_input(inner)?
+  match crypto::ed25519_verify_strict(pk_sign, input, inner.sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("envelope inner ed25519_verify_strict failed"))
+  }
+}
+
+///| Anti-equivocation and missing-message detector for a single channel (supports late-joiner anchor).
+pub struct AntiEquivocationTracker {
+  pub last_seq : Int64
+  pub last_msg_hash : Bytes
+  pub seen_hashes : Array[(Int64, Bytes)]
+  pub known_roster_heads : Array[Bytes]
+}
+
+///| Create a fresh tracker starting at `anchor_seq` / `anchor_msg_hash` (`0` / 32 zeros for full history).
+pub fn AntiEquivocationTracker::new_at(
+  initial_roster_head : Bytes,
+  anchor_seq : Int64,
+  anchor_msg_hash : Bytes,
+) -> AntiEquivocationTracker {
+  AntiEquivocationTracker::{
+    last_seq: anchor_seq,
+    last_msg_hash: anchor_msg_hash,
+    seen_hashes: [],
+    known_roster_heads: [initial_roster_head],
+  }
+}
+
+///| Create a fresh tracker expecting the first message at `seq = 1`.
+pub fn AntiEquivocationTracker::new(initial_roster_head : Bytes) -> AntiEquivocationTracker {
+  AntiEquivocationTracker::new_at(initial_roster_head, 0L, zero_32())
+}
+
+///| Record an observed valid `roster_head_hash`.
+pub fn AntiEquivocationTracker::add_roster_head(
+  self : AntiEquivocationTracker,
+  head_hash : Bytes,
+) -> AntiEquivocationTracker {
+  let mut heads = self.known_roster_heads
+  let mut exists = false
+  for i in 0..<heads.length() {
+    if ct_bytes_eq(heads[i], head_hash) {
+      exists = true
+    }
+  }
+  if !exists {
+    heads.push(head_hash)
+  }
+  AntiEquivocationTracker::{
+    last_seq: self.last_seq,
+    last_msg_hash: self.last_msg_hash,
+    seen_hashes: self.seen_hashes,
+    known_roster_heads: heads,
+  }
+}
+
+///| Check an incoming decrypted envelope against dense `seq`, `prev_channel_msg_hash`,
+///| and known verified `roster_head_hash` values.
+pub fn AntiEquivocationTracker::observe(
+  self : AntiEquivocationTracker,
+  seq : Int64,
+  inner_hash : Bytes,
+  prev_channel_msg_hash : Bytes,
+  roster_head_hash : Bytes,
+) -> Result[AntiEquivocationTracker, CoreError] {
+  let mut head_ok = false
+  for i in 0..<self.known_roster_heads.length() {
+    if ct_bytes_eq(self.known_roster_heads[i], roster_head_hash) {
+      head_ok = true
+    }
+  }
+  if !head_ok {
+    return Err(CoreError::RosterHeadMismatch)
+  }
+  for i in 0..<self.seen_hashes.length() {
+    if self.seen_hashes[i].0 == seq {
+      if ct_bytes_eq(self.seen_hashes[i].1, inner_hash) {
+        return Ok(self)
+      }
+      return Err(CoreError::ForkDetected(seq))
+    }
+  }
+  let expected_seq = self.last_seq + 1L
+  if seq > expected_seq {
+    return Err(CoreError::GapDetected(expected_seq, seq))
+  }
+  if seq < expected_seq {
+    return Err(CoreError::ForkDetected(seq))
+  }
+  if !ct_bytes_eq(prev_channel_msg_hash, self.last_msg_hash) {
+    return Err(CoreError::ForkDetected(seq))
+  }
+  let mut next_seen = self.seen_hashes
+  next_seen.push((seq, inner_hash))
+  Ok(AntiEquivocationTracker::{
+    last_seq: seq,
+    last_msg_hash: inner_hash,
+    seen_hashes: next_seen,
+    known_roster_heads: self.known_roster_heads,
+  })
+}

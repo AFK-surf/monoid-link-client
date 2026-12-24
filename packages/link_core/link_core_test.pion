@@ -1,0 +1,1948 @@
+///| Comprehensive v1.1 tests for `link_core` covering byte-exact protocol rules,
+///| negative security cases, Lane A hybrid Noise anti-replay, and deterministic
+///| virtual-clock FSM simulations (`#verify` kernel).
+
+import "crypto"
+
+fn must_core[T](r : Result[T, CoreError], ctx : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(ctx + ": " + core_error_message(e))
+  }
+}
+
+fn must_c[T](r : Result[T, crypto::CryptoError], ctx : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(ctx + ": " + crypto::crypto_error_message(e))
+  }
+}
+
+fn must_s[T](r : Result[T, String], ctx : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(m) => panic(ctx + ": " + m)
+  }
+}
+
+fn tseed(tag : Int) -> Bytes {
+  let mut b = Bytes::new(32)
+  b[0] = (tag & 0xff).to_byte()
+  crypto::sha256(b)
+}
+
+fn make_device(id : String, label : String, plat : Platform, hw : HwPresence, tag : Int, ts : Int64) -> (PersonDevice, Bytes, Bytes, Bytes) {
+  let sk_sign = tseed(tag)
+  let pk_sign = must_c(crypto::ed25519_public_key(sk_sign), "ed25519 pk")
+  let sk_box = tseed(tag + 1)
+  let pk_box = must_c(crypto::x25519_public_key(sk_box), "x25519 pk")
+  let sk_p256 = tseed(tag + 2)
+  let pk_p256 = must_c(crypto::p256_public_key(sk_p256), "p256 pk")
+  (
+    PersonDevice::{
+      device_id: id,
+      label: label,
+      platform: plat,
+      hw_presence: hw,
+      pk_device_sign: pk_sign,
+      pk_device_box: pk_box,
+      pk_approval_p256: pk_p256,
+      added_at_ms: ts,
+    },
+    sk_sign,
+    sk_box,
+    sk_p256,
+  )
+}
+
+test "person_chain_v1_1_matrix_recovery_atomic_revoke_friendship_and_safety_number" {
+  let t0 = 1797866000000L
+  let bk1 = must_core(derive_backup_keys(tseed(1)), "bk1")
+  let bk2 = must_core(derive_backup_keys(tseed(2)), "bk2")
+
+  // Reject weak <128-bit backup secret.
+  match derive_backup_keys(Bytes::new(15)) {
+    Err(_) => ()
+    Ok(_) => debug_assert(false, "short backup secret must fail")
+  }
+
+  let (d1, d1_sk, _, _) = make_device("33333333-3333-4333-8333-333333333331", "D1", Platform::NativeMacos, HwPresence::SecureEnclave, 10, t0)
+  let (d2, d2_sk, _, _) = make_device("33333333-3333-4333-8333-333333333332", "D2", Platform::NativeAndroid, HwPresence::StrongboxTee, 20, t0 + 1000L)
+
+  let g = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis,
+    device: Some(d1), revoked_device_id: None,
+    pk_recovery: Some(bk1.pk_recovery), pk_backup_box: Some(bk1.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d1.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "sign genesis")
+  let s0 = must_core(init_person_chain(g), "init s0")
+  debug_assert(s0.recovered_since_seq.is_none(), "genesis not recovery-signed")
+
+  // v1.1 matrix: device.add forbids pk_recovery / pk_backup_box / revoked_device_id.
+  let bad_add = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 1L, prev_hash: s0.head_hash, kind: PersonEntryKind::DeviceAdd,
+    device: Some(d2), revoked_device_id: None,
+    pk_recovery: Some(bk2.pk_recovery), pk_backup_box: None,
+    signer_kind: SignerKind::Recovery, signer_id: "recovery", created_at_ms: t0 + 1000L, sig: Bytes::new(0),
+  }, bk1.sk_recovery_seed), "sign bad add")
+  match apply_person_entry(s0, bad_add) {
+    Err(CoreError::InvalidInput(_)) => ()
+    _ => debug_assert(false, "device.add with pk_recovery must be rejected")
+  }
+
+  // Same-root recovery adds D2.
+  let add = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 1L, prev_hash: s0.head_hash, kind: PersonEntryKind::DeviceAdd,
+    device: Some(d2), revoked_device_id: None,
+    pk_recovery: None, pk_backup_box: None,
+    signer_kind: SignerKind::Recovery, signer_id: "recovery", created_at_ms: t0 + 1000L, sig: Bytes::new(0),
+  }, bk1.sk_recovery_seed), "sign add")
+  let s1 = must_core(apply_person_entry(s0, add), "apply add")
+  debug_assert(ct_bytes_eq(s1.root_id, s0.root_id), "same-root recovery preserves root_id")
+  debug_assert(s1.recovered_since_seq == Some(1L), "recovery marker set")
+
+  // Reject unrotated revoke (reusing old pk_recovery / pk_backup_box).
+  let bad_rev = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 2L, prev_hash: s1.head_hash, kind: PersonEntryKind::DeviceRevoke,
+    device: None, revoked_device_id: Some(d2.device_id),
+    pk_recovery: Some(bk1.pk_recovery), pk_backup_box: Some(bk1.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d1.device_id, created_at_ms: t0 + 2000L, sig: Bytes::new(0),
+  }, d1_sk), "sign bad rev")
+  match apply_person_entry(s1, bad_rev) {
+    Err(CoreError::MissingRotationKeys) => ()
+    _ => debug_assert(false, "unrotated revoke must be rejected")
+  }
+
+  // Accept atomic revoke with rotated pk_recovery + pk_backup_box.
+  let good_rev = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 2L, prev_hash: s1.head_hash, kind: PersonEntryKind::DeviceRevoke,
+    device: None, revoked_device_id: Some(d2.device_id),
+    pk_recovery: Some(bk2.pk_recovery), pk_backup_box: Some(bk2.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d1.device_id, created_at_ms: t0 + 2000L, sig: Bytes::new(0),
+  }, d1_sk), "sign good rev")
+  let s2 = must_core(apply_person_entry(s1, good_rev), "apply good rev")
+  debug_assert(s2.active_devices().length() == 1, "only D1 active after revoke")
+
+  // Reject revoked D2 and old bk1 recovery key signing subsequent entry.
+  let (d3, _, _, _) = make_device("33333333-3333-4333-8333-333333333333", "D3", Platform::NativeLinux, HwPresence::OsKeyring, 30, t0 + 3000L)
+  let evil_d2 = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 3L, prev_hash: s2.head_hash, kind: PersonEntryKind::DeviceAdd,
+    device: Some(d3), revoked_device_id: None,
+    pk_recovery: None, pk_backup_box: None,
+    signer_kind: SignerKind::Device, signer_id: d2.device_id, created_at_ms: t0 + 3000L, sig: Bytes::new(0),
+  }, d2_sk), "sign evil d2")
+  match apply_person_entry(s2, evil_d2) {
+    Err(CoreError::DeviceRevoked(_)) => ()
+    _ => debug_assert(false, "revoked device must not sign")
+  }
+  let evil_old_rec = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 3L, prev_hash: s2.head_hash, kind: PersonEntryKind::DeviceAdd,
+    device: Some(d3), revoked_device_id: None,
+    pk_recovery: None, pk_backup_box: None,
+    signer_kind: SignerKind::Recovery, signer_id: "recovery", created_at_ms: t0 + 3000L, sig: Bytes::new(0),
+  }, bk1.sk_recovery_seed), "sign evil old rec")
+  match apply_person_entry(s2, evil_old_rec) {
+    Err(CoreError::InvalidSignature(_)) => ()
+    _ => debug_assert(false, "old recovery key must fail after rotation")
+  }
+
+  // Bilateral FriendshipCert & self-invite rejection.
+  let (maya_d1, maya_sk, _, _) = make_device("44444444-4444-4444-8444-444444444441", "M1", Platform::NativeLinux, HwPresence::OsKeyring, 40, t0)
+  let maya_bk = must_core(derive_backup_keys(tseed(3)), "maya bk")
+  let maya_g = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(maya_d1),
+    revoked_device_id: None, pk_recovery: Some(maya_bk.pk_recovery), pk_backup_box: Some(maya_bk.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: maya_d1.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, maya_sk), "maya genesis")
+  let maya_chain = must_core(init_person_chain(maya_g), "maya chain")
+  let inv_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+  let sig_a = must_core(sign_friendship_party(inv_id, s2.root_id, maya_chain.root_id, d1_sk), "sig a")
+  let sig_b = must_core(sign_friendship_party(inv_id, s2.root_id, maya_chain.root_id, maya_sk), "sig b")
+  let cert = FriendshipCert::{
+    invite_id: inv_id, inviter_root_id: s2.root_id, invitee_root_id: maya_chain.root_id,
+    accepted_at_ms: t0 + 5000L, inviter_sig: sig_a, invitee_sig: sig_b,
+  }
+  let _ = must_core(verify_friendship_cert(cert, d1.device_id, s2, maya_d1.device_id, maya_chain), "verify cert")
+  match sign_friendship_party(inv_id, s2.root_id, s2.root_id, d1_sk) {
+    Err(CoreError::InvalidInput(_)) => ()
+    _ => debug_assert(false, "self-invite must fail")
+  }
+
+  // Trust-break & 60-digit Safety Number symmetry.
+  match verify_pinned_root_id(s0.root_id, maya_chain.root_id) {
+    Err(CoreError::TrustBreak(_)) => ()
+    _ => debug_assert(false, "root swap must raise trust break")
+  }
+  let sn_ab = must_core(safety_number(s0.root_id, maya_chain.root_id), "sn ab")
+  let sn_ba = must_core(safety_number(maya_chain.root_id, s0.root_id), "sn ba")
+  debug_assert(sn_ab == sn_ba, "safety number must be symmetric")
+  debug_assert(sn_ab.length() == 71, "12 groups of 5 digits + 11 spaces")
+}
+
+test "roster_v1_1_anchors_app_audit_isolation_epoch_box_and_anti_equivocation" {
+  let t0 = 1797866000000L
+  let ch_id = "55555555-5555-4555-8555-555555555555"
+  let audit_ch_id = "55555555-5555-4555-8555-555555555556"
+  let lin_uid = "11111111-1111-4111-8111-111111111111"
+  let maya_uid = "22222222-2222-4222-8222-222222222222"
+  let ag1_id = "66666666-6666-4666-8666-666666666661"
+  let ag2_id = "66666666-6666-4666-8666-666666666662"
+  let binding_id = "77777777-7777-4777-8777-777777777777"
+
+  let lin_bk = must_core(derive_backup_keys(tseed(1)), "lin bk")
+  let maya_bk = must_core(derive_backup_keys(tseed(2)), "maya bk")
+  let (lin_d1, lin_sk, _, _) = make_device("33333333-3333-4333-8333-333333333331", "Lin1", Platform::NativeMacos, HwPresence::SecureEnclave, 10, t0)
+  let (maya_d1, maya_sk, maya_box_sk, _) = make_device("44444444-4444-4444-8444-444444444441", "Maya1", Platform::NativeLinux, HwPresence::OsKeyring, 20, t0)
+
+  let lin_g = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(lin_d1),
+    revoked_device_id: None, pk_recovery: Some(lin_bk.pk_recovery), pk_backup_box: Some(lin_bk.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: lin_d1.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, lin_sk), "lin g")
+  let lin_chain = must_core(init_person_chain(lin_g), "lin chain")
+  let maya_g = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(maya_d1),
+    revoked_device_id: None, pk_recovery: Some(maya_bk.pk_recovery), pk_backup_box: Some(maya_bk.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: maya_d1.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, maya_sk), "maya g")
+  let maya_chain = must_core(init_person_chain(maya_g), "maya chain")
+
+  let chains = [
+    VerifiedMemberChain::{ user_id: lin_uid, chain: lin_chain },
+    VerifiedMemberChain::{ user_id: maya_uid, chain: maya_chain },
+  ]
+  let p0 = RosterPayload::{
+    channel_kind: Some(ChannelKind::Chat), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch_id, 1L, tseed(41)), "c1")),
+    member_root_id: None, member_user_id: Some(lin_uid),
+    binding_id: None, pk_app_sign: None, pk_app_box: None,
+    link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+    anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+  }
+  let r0 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch_id, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: lin_chain.root_id,
+    actor_id: lin_d1.device_id, actor_keychain_seq: 0L, payload: p0, created_at_ms: t0, sig: Bytes::new(0),
+  }, lin_sk), "r0")
+  let rs0 = must_core(init_roster(ch_id, r0, chains), "rs0")
+
+  let r1 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch_id, roster_seq: 1L, prev_hash: rs0.head_hash, kind: RosterEntryKind::MemberAdd,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: lin_chain.root_id,
+    actor_id: lin_d1.device_id, actor_keychain_seq: 0L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch_id, 1L, tseed(41)), "c1b")),
+      member_root_id: Some(maya_chain.root_id), member_user_id: Some(maya_uid),
+      binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+      anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), expires_at_ms: None,
+    },
+    created_at_ms: t0 + 100L, sig: Bytes::new(0),
+  }, lin_sk), "r1")
+  let rs1 = must_core(apply_roster_entry(rs0, r1, chains), "rs1")
+
+  let ag1_pk_sign = must_c(crypto::ed25519_public_key(tseed(30)), "ag1 pk s")
+  let ag1_pk_box = must_c(crypto::x25519_public_key(tseed(31)), "ag1 pk b")
+  let ag2_pk_sign = must_c(crypto::ed25519_public_key(tseed(32)), "ag2 pk s")
+  let ag2_pk_box = must_c(crypto::x25519_public_key(tseed(33)), "ag2 pk b")
+
+  let r2 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch_id, roster_seq: 2L, prev_hash: rs1.head_hash, kind: RosterEntryKind::AgentAdmit,
+    epoch_id: 2L, actor_kind: RosterActorKind::Device, actor_root_id: lin_chain.root_id,
+    actor_id: lin_d1.device_id, actor_keychain_seq: 0L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch_id, 2L, tseed(42)), "c2")),
+      member_root_id: None, member_user_id: None,
+      binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: Some(ag1_id), pk_agent_sign: Some(ag1_pk_sign), pk_agent_box: Some(ag1_pk_box),
+      inviter_root_id: Some(lin_chain.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()),
+      expires_at_ms: Some(t0 + 60000L),
+    },
+    created_at_ms: t0 + 200L, sig: Bytes::new(0),
+  }, lin_sk), "r2")
+  let rs2 = must_core(apply_roster_entry(rs1, r2, chains), "rs2")
+
+  let r3 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch_id, roster_seq: 3L, prev_hash: rs2.head_hash, kind: RosterEntryKind::AgentAdmit,
+    epoch_id: 3L, actor_kind: RosterActorKind::Device, actor_root_id: maya_chain.root_id,
+    actor_id: maya_d1.device_id, actor_keychain_seq: 0L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch_id, 3L, tseed(43)), "c3")),
+      member_root_id: None, member_user_id: None,
+      binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: Some(ag2_id), pk_agent_sign: Some(ag2_pk_sign), pk_agent_box: Some(ag2_pk_box),
+      inviter_root_id: Some(maya_chain.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()),
+      expires_at_ms: Some(t0 + 60000L),
+    },
+    created_at_ms: t0 + 300L, sig: Bytes::new(0),
+  }, maya_sk), "r3")
+  let rs3 = must_core(apply_roster_entry(rs2, r3, chains), "rs3")
+  debug_assert(must_core(derive_epoch_recipients(rs3, chains, t0 + 500L), "recips3").length() == 6, "both agents in roster")
+
+  // Kick Agent 1 -> epoch 4; Agent 2 still present!
+  let r4 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch_id, roster_seq: 4L, prev_hash: rs3.head_hash, kind: RosterEntryKind::AgentKick,
+    epoch_id: 4L, actor_kind: RosterActorKind::Device, actor_root_id: lin_chain.root_id,
+    actor_id: lin_d1.device_id, actor_keychain_seq: 0L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch_id, 4L, tseed(44)), "c4")),
+      member_root_id: None, member_user_id: None,
+      binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: Some(ag1_id), pk_agent_sign: None, pk_agent_box: None,
+      inviter_root_id: None, anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+    },
+    created_at_ms: t0 + 400L, sig: Bytes::new(0),
+  }, lin_sk), "r4")
+  let rs4 = must_core(apply_roster_entry(rs3, r4, chains), "rs4")
+  let recips4 = must_core(derive_epoch_recipients(rs4, chains, t0 + 500L), "recips4")
+  debug_assert(recips4.length() == 5, "kicked agent1 dropped, agent2 preserved")
+
+  // app_audit strictly forbids agent.admit.
+  let app_pk_s = must_c(crypto::ed25519_public_key(tseed(35)), "app pk s")
+  let app_pk_b = must_c(crypto::x25519_public_key(tseed(36)), "app pk b")
+  let ra0 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: audit_ch_id, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: lin_chain.root_id,
+    actor_id: lin_d1.device_id, actor_keychain_seq: 0L,
+    payload: RosterPayload::{
+      channel_kind: Some(ChannelKind::AppAudit), epoch_key_commit: Some(must_core(compute_epoch_key_commit(audit_ch_id, 1L, tseed(46)), "ca1")),
+      member_root_id: None, member_user_id: Some(lin_uid),
+      binding_id: Some(binding_id), pk_app_sign: Some(app_pk_s), pk_app_box: Some(app_pk_b),
+      link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+      anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+    },
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, lin_sk), "ra0")
+  let audit_rs = must_core(init_roster(audit_ch_id, ra0, chains), "audit rs")
+  let bad_audit_agent = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: audit_ch_id, roster_seq: 1L, prev_hash: audit_rs.head_hash, kind: RosterEntryKind::AgentAdmit,
+    epoch_id: 2L, actor_kind: RosterActorKind::Device, actor_root_id: lin_chain.root_id,
+    actor_id: lin_d1.device_id, actor_keychain_seq: 0L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(audit_ch_id, 2L, tseed(47)), "ca2")),
+      member_root_id: None, member_user_id: None,
+      binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: Some(ag1_id), pk_agent_sign: Some(ag1_pk_sign), pk_agent_box: Some(ag1_pk_box),
+      inviter_root_id: Some(lin_chain.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()),
+      expires_at_ms: Some(t0 + 60000L),
+    },
+    created_at_ms: t0 + 100L, sig: Bytes::new(0),
+  }, lin_sk), "bad audit agent")
+  match apply_roster_entry(audit_rs, bad_audit_agent, chains) {
+    Err(CoreError::UnauthorizedSigner(_)) => ()
+    _ => debug_assert(false, "agent.admit in app_audit must fail")
+  }
+
+  // Epoch box roundtrip + wrong key fails.
+  let k_epoch = tseed(44)
+  let box_maya = must_core(seal_epoch_box(ch_id, 4L, "dev:" + maya_d1.device_id, maya_d1.pk_device_box, k_epoch, tseed(45)), "seal box")
+  debug_assert(ct_bytes_eq(must_core(open_epoch_box(box_maya, maya_box_sk), "open box"), k_epoch), "epoch box open")
+  match open_epoch_box(box_maya, lin_bk.sk_backup_box) {
+    Err(CoreError::DecryptFailed) => ()
+    _ => debug_assert(false, "wrong recipient must fail epoch box open")
+  }
+
+  // Envelope seal/open + tamper rejection + fork/gap alarms.
+  let inner = EnvelopeInner::{
+    proto_v: 1, channel_id: ch_id, epoch_id: 4L,
+    roster_head_hash: rs4.head_hash, prev_channel_msg_hash: zero_32(),
+    sender_kind: SenderKind::Human, sender_root_id: lin_chain.root_id,
+    sender_id: lin_d1.device_id, via_link_id: None,
+    sender_seq: 1L, client_msg_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    msg_type: MsgType::Text, body_json: "{\"text\":\"hi\"}", created_at_ms: t0 + 500L, sig: Bytes::new(0),
+  }
+  let (rec, h1) = must_core(sign_and_seal_envelope(k_epoch, tseed(50).slice(0, 24), inner, lin_sk), "seal env")
+  let _ = must_core(open_envelope_bytes(k_epoch, rec), "open env")
+  let mut bad_ct = rec.ct.slice(0, rec.ct.length())
+  bad_ct[0] = (bad_ct[0].to_int() ^ 1).to_byte()
+  let bad_rec = EnvelopeRecord::{
+    channel_id: rec.channel_id, seq: rec.seq, epoch_id: rec.epoch_id,
+    sender_tag: rec.sender_tag, client_msg_id: rec.client_msg_id, nonce: rec.nonce, ct: bad_ct,
+  }
+  match open_envelope_bytes(k_epoch, bad_rec) {
+    Err(CoreError::DecryptFailed) => ()
+    _ => debug_assert(false, "tampered ciphertext must fail")
+  }
+
+  let trk1 = must_core(AntiEquivocationTracker::new(rs4.head_hash).observe(1L, h1, zero_32(), rs4.head_hash), "obs 1")
+  match trk1.observe(3L, tseed(51), h1, rs4.head_hash) {
+    Err(CoreError::GapDetected(2L, 3L)) => ()
+    _ => debug_assert(false, "seq gap must alarm")
+  }
+  match trk1.observe(1L, tseed(52), zero_32(), rs4.head_hash) {
+    Err(CoreError::ForkDetected(1L)) => ()
+    _ => debug_assert(false, "fork at seq=1 must alarm")
+  }
+  match trk1.observe(2L, tseed(53), zero_32(), rs4.head_hash) {
+    Err(CoreError::ForkDetected(2L)) => ()
+    _ => debug_assert(false, "prev_hash mismatch must alarm")
+  }
+}
+
+test "tokens_v1_1_pop_approval_receipt_and_lane_a_noise_anti_replay" {
+  let ch_id = "55555555-5555-4555-8555-555555555555"
+  let lk_id = "66666666-6666-4666-8666-666666666661"
+  let b_id = "77777777-7777-4777-8777-777777777777"
+  let c_id = "88888888-8888-4888-8888-888888888888"
+  let r_id = "99999999-9999-4999-8999-999999999999"
+  let ch_bytes = must_s(uuid_to_bytes(ch_id), "ch uuid")
+  let lk_bytes = must_s(uuid_to_bytes(lk_id), "lk uuid")
+  let secret = tseed(60)
+  let noise_app_sk = tseed(61)
+  let noise_app_pk = must_c(crypto::x25519_public_key(noise_app_sk), "noise app pk")
+
+  // flags MUST be 0x00.
+  let creator_root = tseed(59)
+  let r_head = tseed(58)
+  let chat_str = must_core(encode_chat_token(ChatToken::{
+    channel_id: ch_bytes, link_id: lk_bytes, secret: secret,
+    creator_root_id: creator_root, roster_seq: 7L, roster_head: r_head, flags: 0,
+  }), "enc chat")
+  let chat_dec = must_core(decode_chat_token(chat_str), "dec chat")
+  debug_assert(ct_bytes_eq(chat_dec.secret, secret) && chat_dec.flags == 0, "chat token roundtrip")
+  debug_assert(ct_bytes_eq(chat_dec.creator_root_id, creator_root) && chat_dec.roster_seq == 7L && ct_bytes_eq(chat_dec.roster_head, r_head), "chat token pins")
+  match encode_chat_token(ChatToken::{
+    channel_id: ch_bytes, link_id: lk_bytes, secret: secret,
+    creator_root_id: creator_root, roster_seq: 7L, roster_head: r_head, flags: 1,
+  }) {
+    Err(_) => ()
+    Ok(_) => debug_assert(false, "nonzero flags must fail")
+  }
+
+  let app_str = must_core(encode_app_token(AppToken::{
+    channel_id: ch_bytes, link_id: lk_bytes, secret: secret, pk_app_noise_static: noise_app_pk, flags: 0,
+  }), "enc app")
+  let app_dec = must_core(decode_app_token(app_str), "dec app")
+  debug_assert(ct_bytes_eq(app_dec.pk_app_noise_static, noise_app_pk), "app token roundtrip")
+
+  // AppLinkMetadata sign & verify.
+  let t0 = 1797866000000L
+  let app_sk = tseed(84)
+  let app_pk = must_c(crypto::ed25519_public_key(app_sk), "app pk")
+  let meta = must_core(sign_app_link_metadata(AppLinkMetadata::{
+    v: 1, suite_id: 1, binding_id: b_id, link_id: lk_id, channel_id: ch_id,
+    pk_app_noise_static: noise_app_pk, pk_app_sign: app_pk, expires_at_ms: t0 + 60000L,
+    allowed_tools: ["pay_invoice"], sig: Bytes::new(0),
+  }, app_sk), "sign meta")
+  let _ = must_core(verify_app_link_metadata(meta, app_dec, app_pk, t0 + 100L), "verify meta")
+  match verify_app_link_metadata(meta, app_dec, app_pk, t0 + 60000L) {
+    Err(CoreError::EpochExpired) => ()
+    _ => debug_assert(false, "inclusive expiry must reject now_ms == expires_at_ms")
+  }
+
+  // PoP v1.1 binds actor_kind & actor_id + inclusive 300_000ms skew.
+  let sk_pop = tseed(70)
+  let pk_pop = must_c(crypto::ed25519_public_key(sk_pop), "pop pk")
+  let hdr = must_core(sign_pop_headers(ActorKind::Agent, lk_id, sk_pop, "POST", "/api/v1/x", "{}".to_bytes(), t0, tseed(71).slice(0, 16)), "sign pop")
+  let _ = must_core(verify_pop_headers(hdr, pk_pop, "POST", "/api/v1/x", "{}".to_bytes(), t0 + 300000L), "verify pop")
+  match verify_pop_headers(hdr, pk_pop, "POST", "/api/v1/x", "{}".to_bytes(), t0 + 300001L) {
+    Err(CoreError::ClockSkewExceeded) => ()
+    _ => debug_assert(false, "skew > 300_000ms must fail")
+  }
+
+  // Preview sanitization: oversized app_fact fails loudly; oversized agent_arg truncates with suffix.
+  let big_buf = StringBuilder::new()
+  for _ in 0..<600 {
+    big_buf.write_string("a")
+  }
+  let big = big_buf.to_string()
+  match sanitize_preview_fields([PreviewField::{ label: "Invoice", value: big, source: PreviewSource::AppFact }]) {
+    Err(CoreError::InvalidPreview(_)) => ()
+    _ => debug_assert(false, "oversized app_fact must fail loudly")
+  }
+  let clean_arg = must_core(sanitize_preview_fields([PreviewField::{ label: "Note", value: big, source: PreviewSource::AgentArg }]), "clean arg")
+  debug_assert(clean_arg[0].value.length() > 500, "truncated agent_arg retains prefix + suffix")
+
+  let dirty = "Amount: $1.00\u{202e}\u{2066}\n\u{0000}APPROVED"
+  let (clean_s, _) = strip_preview_text(dirty)
+  debug_assert(clean_s == "Amount: $1.00APPROVED", "bidi/control stripped")
+
+  // ApprovalChallenge / ApprovalDecision (with user_root_id) + AuditReceipt.
+  let bk = must_core(derive_backup_keys(tseed(1)), "bk")
+  let (d1, d1_sk, _, d1_p256_sk) = make_device("33333333-3333-4333-8333-333333333331", "D1", Platform::NativeLinux, HwPresence::OsKeyring, 80, t0)
+  let g = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(d1),
+    revoked_device_id: None, pk_recovery: Some(bk.pk_recovery), pk_backup_box: Some(bk.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d1.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "g")
+  let chain = must_core(init_person_chain(g), "chain")
+  let pa = PendingAction::{ kind: "pay_invoice", target_id: "p1", currency: "USD", amount_minor: 250000L, version_token: "v1", expires_at_ms: t0 + 60000L }
+  let ah = must_core(compute_action_hash(b_id, lk_id, r_id, app_pk, "pay_invoice", "{\"invoiceId\":\"1\"}".to_bytes(), pa), "ah")
+  let fields = [PreviewField::{ label: "Note", value: dirty, source: PreviewSource::AgentArg }]
+  let ph = must_core(compute_preview_hash(fields), "ph")
+  let ch = must_core(sign_approval_challenge(ApprovalChallenge::{
+    challenge_id: c_id, binding_id: b_id, link_id: lk_id, req_id: r_id, user_root_id: chain.root_id,
+    tool: "pay_invoice", action_hash: ah, preview_hash: ph, fields: fields, expires_at_ms: t0 + 60000L,
+    app_domain: "acme-finance.example", app_domain_verified: true, app_sig: Bytes::new(0),
+  }, app_sk), "sign ch")
+  let _ = must_core(verify_approval_challenge(ch, app_pk, t0 + 100L), "verify ch")
+
+  let dec = must_core(sign_approval_decision(ApprovalDecision::{
+    challenge_id: c_id, binding_id: b_id, link_id: lk_id, req_id: r_id, user_root_id: chain.root_id,
+    action_hash: ah, preview_hash: ph, decision: ApprovalChoice::Approve, decided_at_ms: t0 + 200L,
+    signer_device_id: d1.device_id, signer_hw_presence: HwPresence::OsKeyring, signer_chain_head: chain.head_hash,
+    p256_sig: Bytes::new(0),
+  }, d1_p256_sk), "sign dec")
+  let _ = must_core(verify_approval_decision(ch, dec, chain, HwPresence::OsKeyring, t0 + 300L), "verify dec")
+  match verify_approval_decision(ch, dec, chain, HwPresence::SecureEnclave, t0 + 300L) {
+    Err(CoreError::HwPresenceInsufficient) => ()
+    _ => debug_assert(false, "os_keyring must fail secure_enclave requirement")
+  }
+
+  let rc = must_core(sign_audit_receipt(AuditReceipt::{
+    challenge_id: Some(c_id), binding_id: b_id, link_id: lk_id, req_id: r_id, action_hash: ah,
+    status: OutcomeStatus::Executed, executed_at_ms: t0 + 400L,
+    summary_fields: [PreviewField::{ label: "Status", value: "executed", source: PreviewSource::AppFact }],
+    app_sig: Bytes::new(0),
+  }, app_sk), "sign rc")
+  let _ = must_core(verify_audit_receipt(rc, app_pk), "verify rc")
+
+  // Lane A Noise_IKhfs+psk2 handshake with v1.1 prologue + replay rejection.
+  let prologue = must_core(lane_a_prologue(ch_id, lk_id), "prologue")
+  let ag_sk = tseed(90)
+  let ag_eph = tseed(91)
+  let kem_seed = concat2(tseed(92), tseed(93))
+  let app_eph = tseed(94)
+  let kem_rand = tseed(95)
+
+  let mut init_state = must_core(LaneAInitiator::new(ag_sk, ag_eph, kem_seed, noise_app_pk, prologue, secret), "lane a init")
+  let init_msg = must_core(init_state.write_init("hello".to_bytes()), "write init")
+  let resp_tuple = must_core(lane_a_responder_accept(noise_app_sk, app_eph, kem_rand, prologue, secret, init_msg, "ok".to_bytes()), "resp accept")
+  let early = resp_tuple.1
+  let resp_msg = resp_tuple.2
+  let mut app_tr = resp_tuple.3
+  debug_assert(early.to_string() == "hello", "lane A early payload")
+  let ag_tuple = must_core(init_state.read_response_and_split(resp_msg), "read resp")
+  let resp_pl = ag_tuple.0
+  let mut ag_tr = ag_tuple.1
+  debug_assert(resp_pl.to_string() == "ok", "lane A resp payload")
+  debug_assert(ct_bytes_eq(ag_tr.handshake_hash, app_tr.handshake_hash), "matching transcript hash")
+
+  let frame1 = must_core(ag_tr.seal("pay_invoice:5000".to_bytes()), "seal f1")
+  let pt1 = must_core(app_tr.open(frame1), "open f1")
+  debug_assert(pt1.to_string() == "pay_invoice:5000", "lane A frame1")
+  match app_tr.open(frame1) {
+    Err(CoreError::ReplayRejected) => ()
+    _ => debug_assert(false, "replayed Lane A frame must be rejected")
+  }
+}
+
+test "fsm_virtual_clock_simulation" {
+  let mut st = fsm_initial(5)
+  let t0 = 1000L
+
+  let (st1, _) = fsm_step(st, FsmEvent::CreateLink(1L, t0 + 10000L), t0)
+  let (st2, eff2) = fsm_step(st1, FsmEvent::RedeemLink(1L, 101L), t0 + 100L)
+  match eff2[0] { FsmEffect::RedeemAccepted(1L, 101L) => (), _ => debug_assert(false, "redeem 1") }
+  let (st3, eff3) = fsm_step(st2, FsmEvent::RedeemLink(1L, 101L), t0 + 200L)
+  match eff3[0] { FsmEffect::RedeemIdempotentReplay(1L, 101L) => (), _ => debug_assert(false, "idempotent replay") }
+  let (_, eff_diff) = fsm_step(st3, FsmEvent::RedeemLink(1L, 999L), t0 + 200L)
+  match eff_diff[0] { FsmEffect::RejectLinkUsed(1L) => (), _ => debug_assert(false, "different key must fail") }
+
+  let (st4, _) = fsm_step(st3, FsmEvent::AdmitLink(1L), t0 + 300L)
+  let (st5, _) = fsm_step(st4, FsmEvent::CreateLink(2L, t0 + 10000L), t0 + 350L)
+  let (st6, _) = fsm_step(st5, FsmEvent::RedeemLink(2L, 202L), t0 + 400L)
+  let (st7, eff7) = fsm_step(st6, FsmEvent::AdmitLink(2L), t0 + 500L)
+  debug_assert(st7.epoch_id == 3L, "epoch advances to 3")
+  match eff7[0] { FsmEffect::RotateEpoch(3L, 2) => (), _ => debug_assert(false, "2 active agents") }
+
+  let (st8, eff8) = fsm_step(st7, FsmEvent::DisconnectLink(1L), t0 + 600L)
+  debug_assert(st8.epoch_id == 4L, "disconnect rotates epoch")
+  match eff8[0] { FsmEffect::RotateEpoch(4L, 1) => (), _ => debug_assert(false, "agent 2 remains active") }
+
+  st = st8
+  for i in 1..<6 {
+    let (ns, ef) = fsm_step(st, FsmEvent::AppInvoke(i.to_int64(), 2L, 777L, t0 + 5000L, true), t0 + 700L)
+    match ef[0] { FsmEffect::AppPending(_) => (), _ => debug_assert(false, "pending under cap") }
+    st = ns
+  }
+  let (st_cap, eff_cap) = fsm_step(st, FsmEvent::AppInvoke(6L, 2L, 777L, t0 + 5000L, true), t0 + 700L)
+  match eff_cap[0] { FsmEffect::RejectMaxPending(2L) => (), _ => debug_assert(false, "6th pending rejected") }
+
+  let (_, eff_same) = fsm_step(st_cap, FsmEvent::AppInvoke(1L, 2L, 777L, t0 + 5000L, true), t0 + 700L)
+  match eff_same[0] { FsmEffect::AppCachedOutcome(1L, ReqStatus::Pending) => (), _ => debug_assert(false, "same args cached") }
+  let (_, eff_bad) = fsm_step(st_cap, FsmEvent::AppInvoke(1L, 2L, 888L, t0 + 5000L, true), t0 + 700L)
+  match eff_bad[0] { FsmEffect::RejectIdempotencyConflict(1L) => (), _ => debug_assert(false, "diff args conflict") }
+
+  let (st_a, _) = fsm_step(st_cap, FsmEvent::AppDecide(1L, true), t0 + 800L)
+  let (_, eff_dup) = fsm_step(st_a, FsmEvent::AppDecide(1L, false), t0 + 810L)
+  match eff_dup[0] { FsmEffect::RejectAlreadyTerminal(1L) => (), _ => debug_assert(false, "second decision rejected") }
+  let (st_exec, _) = fsm_step(st_a, FsmEvent::AppCommit(1L, true), t0 + 820L)
+  debug_assert(st_exec.reqs[0].exec_count == 1, "exec_count == 1")
+  let (st_a2, _) = fsm_step(st_exec, FsmEvent::AppDecide(2L, true), t0 + 830L)
+  let (_, eff_unk) = fsm_step(st_a2, FsmEvent::AppTimeoutUnknown(2L), t0 + 840L)
+  match eff_unk[0] { FsmEffect::RecordOutcomeUnknown(2L) => (), _ => debug_assert(false, "honest outcome_unknown") }
+  let (st_a3, _) = fsm_step(st_a2, FsmEvent::AppDecide(3L, true), t0 + 850L)
+  let (_, eff_drift) = fsm_step(st_a3, FsmEvent::AppCommit(3L, false), t0 + 860L)
+  match eff_drift[0] { FsmEffect::RecordVersionDrift(3L) => (), _ => debug_assert(false, "version_drift recorded") }
+}
+
+test "pairing_v2_cpace_roundtrip_mitm_lockout_and_noise_psk_tunnel" {
+  let code = must_core(parse_pair_code("Ｋ７Ｍ４－４８２９１７"), "parse fullwidth pair code")
+  debug_assert(code.route_id == "k7m4" && code.secret_digits == "482917", "normalized code")
+  debug_assert(format_pair_code(code) == "k7m4-482917", "formatted code")
+
+  // Reject ambiguous route char ('0', 'o', '1', 'i', 'l', 'u') and wrong length.
+  match parse_pair_code("07m4-482917") { Err(_) => (), Ok(_) => debug_assert(false, "0 invalid") }
+  match parse_pair_code("o7m4-482917") { Err(_) => (), Ok(_) => debug_assert(false, "o invalid") }
+  match parse_pair_code("k7m4-48291") { Err(_) => (), Ok(_) => debug_assert(false, "5 digits invalid") }
+
+  // Deterministic unbiased generation test.
+  let mut ctr = 0
+  let det_rng = fn(n : Int) -> Bytes {
+    let mut out = Bytes::new(n)
+    for i in 0..<n {
+      out[i] = ((ctr * 37 + i * 13 + 7) & 0xff).to_byte()
+    }
+    ctr = ctr + 1
+    out
+  }
+  let gen_code = must_core(generate_pair_code(det_rng), "generate_pair_code")
+  debug_assert(gen_code.route_id.length() == 4 && gen_code.secret_digits.length() == 6, "generated shape")
+  let parsed_gen = must_core(parse_pair_code(format_pair_code(gen_code)), "roundtrip generated")
+  debug_assert(parsed_gen.route_id == gen_code.route_id && parsed_gen.secret_digits == gen_code.secret_digits, "generated roundtrip")
+
+  // Attempt tracker locks out on 3rd failure.
+  let mut tracker = PairAttemptTracker::new()
+  debug_assert(must_core(tracker.record_failure(), "f1") == 2, "2 left")
+  debug_assert(must_core(tracker.record_failure(), "f2") == 1, "1 left")
+  match tracker.record_failure() {
+    Err(CoreError::PairAttemptsExhausted) => ()
+    _ => debug_assert(false, "3rd failure must exhaust")
+  }
+  debug_assert(tracker.is_exhausted(), "tracker exhausted")
+
+  let pk_phone_sign = must_c(crypto::ed25519_public_key(tseed(201)), "pk_phone_sign")
+  let pk_phone_p256 = must_c(crypto::p256_public_key(tseed(202)), "pk_phone_p256")
+  let sk_daemon_sign = tseed(203)
+  let pk_daemon_sign = must_c(crypto::ed25519_public_key(sk_daemon_sign), "pk_daemon_sign")
+  let sk_daemon_noise = tseed(204)
+  let pk_daemon_noise = must_c(crypto::x25519_public_key(sk_daemon_noise), "pk_daemon_noise")
+  let phone_nonce = tseed(205).slice(0, 16)
+  let daemon_nonce = tseed(206).slice(0, 16)
+  let ids = PairIdentityBundle::{
+    pk_phone_sign: pk_phone_sign,
+    pk_phone_p256: pk_phone_p256,
+    pk_daemon_sign: pk_daemon_sign,
+    pk_daemon_noise: pk_daemon_noise,
+    phone_nonce: phone_nonce,
+    daemon_nonce: daemon_nonce,
+  }
+
+  let s_phone_scalar = must_c(crypto::ristretto255_scalar_reduce_64(concat2(tseed(210), tseed(211))), "s1")
+  let s_daemon_scalar = must_c(crypto::ristretto255_scalar_reduce_64(concat2(tseed(212), tseed(213))), "s2")
+  let mut ps = must_core(pair_start_with_scalar(code, s_phone_scalar), "phone start")
+  let mut ds = must_core(pair_start_with_scalar(code, s_daemon_scalar), "daemon start")
+  let phone_share = ps.share
+  let daemon_share = ds.share
+
+  let mut pp = must_core(pair_finish(mut ps, PairRole::Phone, daemon_share, ids), "phone finish")
+  let mut dp = must_core(pair_finish(mut ds, PairRole::Daemon, phone_share, ids), "daemon finish")
+  debug_assert(ct_bytes_eq(pp.transcript_hash, dp.transcript_hash), "matching transcript_hash")
+  let pc = must_core(pp.confirm(dp.my_mac), "phone confirms daemon MAC")
+  let dc = must_core(dp.confirm(pp.my_mac), "daemon confirms phone MAC")
+  debug_assert(ct_bytes_eq(pc.noise_psk, dc.noise_psk), "matching noise_psk")
+  debug_assert(ct_bytes_eq(pc.transcript_hash, dc.transcript_hash), "confirmed transcript_hash")
+
+  // Re-confirming an already finalized pending state must fail.
+  match pp.confirm(dp.my_mac) {
+    Err(CoreError::InvalidChainState(_)) => ()
+    _ => debug_assert(false, "already confirmed pending state must reject reuse")
+  }
+
+  // Reusing finished session must fail (secret wiped).
+  match pair_finish(mut ps, PairRole::Phone, daemon_share, ids) {
+    Err(CoreError::InvalidChainState(_)) => ()
+    _ => debug_assert(false, "finished session must reject reuse")
+  }
+
+  // Wrong secret -> confirm rejects peer MAC, withholds noise_psk, and wipes state.
+  let wrong_code = must_core(parse_pair_code("k7m4-999999"), "wrong code")
+  let mut ws_phone = must_core(pair_start_with_scalar(code, s_phone_scalar), "ws_phone")
+  let mut ws_daemon = must_core(pair_start_with_scalar(wrong_code, s_daemon_scalar), "ws_daemon")
+  let mut wpp = must_core(pair_finish(mut ws_phone, PairRole::Phone, ws_daemon.share, ids), "wpp")
+  let mut wdp = must_core(pair_finish(mut ws_daemon, PairRole::Daemon, ws_phone.share, ids), "wdp")
+  match wpp.confirm(wdp.my_mac) {
+    Err(CoreError::InvalidSignature(_)) => ()
+    _ => debug_assert(false, "wrong secret must fail confirm and not release noise_psk")
+  }
+  match wdp.confirm(wpp.my_mac) {
+    Err(CoreError::InvalidSignature(_)) => ()
+    _ => debug_assert(false, "daemon wrong secret must fail confirm")
+  }
+
+  // Tampered MAC on otherwise matching pair -> fails and wipes pending state so even real MAC fails afterwards.
+  let mut ts_phone = must_core(pair_start_with_scalar(code, s_phone_scalar), "ts_phone")
+  let mut ts_daemon = must_core(pair_start_with_scalar(code, s_daemon_scalar), "ts_daemon")
+  let mut tpp = must_core(pair_finish(mut ts_phone, PairRole::Phone, ts_daemon.share, ids), "tpp")
+  let tdp = must_core(pair_finish(mut ts_daemon, PairRole::Daemon, ts_phone.share, ids), "tdp")
+  let mut bad_mac = Bytes::new(64)
+  let _ = copy_into(mut bad_mac, 0, tdp.my_mac)
+  bad_mac[0] = (bad_mac[0].to_int() ^ 0x01).to_byte()
+  match tpp.confirm(bad_mac) {
+    Err(CoreError::InvalidSignature(_)) => ()
+    _ => debug_assert(false, "tampered MAC must fail confirm")
+  }
+  match tpp.confirm(tdp.my_mac) {
+    Err(CoreError::InvalidChainState(_)) => ()
+    _ => debug_assert(false, "failed confirm must wipe and refuse subsequent retry")
+  }
+
+  // Relay swapping pk_daemon_noise -> confirm rejects MAC.
+  let fake_noise = must_c(crypto::x25519_public_key(tseed(299)), "fake noise")
+  let ids_swapped = PairIdentityBundle::{
+    pk_phone_sign: pk_phone_sign,
+    pk_phone_p256: pk_phone_p256,
+    pk_daemon_sign: pk_daemon_sign,
+    pk_daemon_noise: fake_noise,
+    phone_nonce: phone_nonce,
+    daemon_nonce: daemon_nonce,
+  }
+  let mut ms_phone = must_core(pair_start_with_scalar(code, s_phone_scalar), "ms_phone")
+  let mut ms_daemon = must_core(pair_start_with_scalar(code, s_daemon_scalar), "ms_daemon")
+  let mut mpp = must_core(pair_finish(mut ms_phone, PairRole::Phone, ms_daemon.share, ids_swapped), "mpp")
+  let mdp = must_core(pair_finish(mut ms_daemon, PairRole::Daemon, ms_phone.share, ids), "mdp")
+  match mpp.confirm(mdp.my_mac) {
+    Err(CoreError::InvalidSignature(_)) => ()
+    _ => debug_assert(false, "swapped pubkey must fail confirm")
+  }
+
+  // Identity point share rejected (canonical encoding of Ristretto255 identity is 32 zero bytes).
+  let mut id_sess = must_core(pair_start_with_scalar(code, s_phone_scalar), "id_sess")
+  let id_pt = Bytes::new(32)
+  match pair_finish(mut id_sess, PairRole::Phone, id_pt, ids) {
+    Err(CoreError::InvalidInput(_)) => ()
+    _ => debug_assert(false, "identity share must be rejected")
+  }
+
+  // Feed CPace-derived noise_psk into v2 Noise_IKhfs+psk2 tunnel.
+  let sk_app_noise = tseed(220)
+  let pk_app_noise = must_c(crypto::x25519_public_key(sk_app_noise), "pk_app_noise")
+  let prologue = must_core(v2_tunnel_prologue("55555555-5555-4555-8555-555555555555", pk_app_noise, pk_daemon_noise), "v2 prologue")
+  let mut psk_init_in = Bytes::new(32)
+  let _ = copy_into(mut psk_init_in, 0, pc.noise_psk)
+  let mut init = must_core(LaneAInitiator::new_with_psk(sk_daemon_noise, tseed(221), concat2(tseed(222), tseed(223)), pk_app_noise, prologue, psk_init_in), "init_with_psk")
+  wipe_bytes(mut psk_init_in)
+  let m1 = must_core(init.write_init("hello-v2".to_bytes()), "write_init")
+  let (_, early, m2, tr_app0) = must_core(lane_a_responder_accept_with_psk(sk_app_noise, tseed(224), tseed(225), prologue, dc.noise_psk, m1, "ack-v2".to_bytes()), "accept_with_psk")
+  let mut tr_app = tr_app0
+  let (resp_pt, tr_daemon0) = must_core(init.read_response_and_split(m2), "read_response")
+  let mut tr_daemon = tr_daemon0
+  debug_assert(early.to_string() == "hello-v2" && resp_pt.to_string() == "ack-v2", "handshake payloads match")
+  let ct = must_core(tr_daemon.seal("look-ok".to_bytes()), "seal")
+  let pt = must_core(tr_app.open(ct), "open")
+  debug_assert(pt.to_string() == "look-ok", "tunnel roundtrip")
+  match tr_app.open(ct) {
+    Err(CoreError::ReplayRejected) => ()
+    _ => debug_assert(false, "replay must fail")
+  }
+}
+
+test "app_intro_validation_and_app_grant_v2_sign_verify_revoke_quota" {
+  // 30 full-width CJK chars == 60 display units (accepted); 31 chars == 62 units (rejected).
+  let ok_30 = "帮你导入订阅并自动测速选择最快的节点完成全部网络配置操作吧啦"
+  debug_assert(must_core(validate_app_intro(ok_30), "30 CJK chars") == 60, "width == 60")
+  let bad_31 = "帮你导入订阅并自动测速选择最快的节点完成全部网络配置操作吧啦呀"
+  match validate_app_intro(bad_31) {
+    Err(CoreError::InvalidIntro(_)) => ()
+    _ => debug_assert(false, "31 CJK chars must fail without truncation")
+  }
+  // Version string allowed; URLs/domains/Cc/Cf/Zl/Zp/Default_Ignorable/noncharacters rejected.
+  let _ = must_core(validate_app_intro("帮助配置代理 v1.2 并测速"), "version allowed")
+  match validate_app_intro("访问 https://evil.com 登录") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "url") }
+  match validate_app_intro("访问 evil.io 登录") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "domain") }
+  match validate_app_intro("配置\u{202E}反转") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "bidi Cf") }
+  match validate_app_intro("配置\u{200B}隐藏") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "zwsp Cf/Default_Ignorable") }
+  match validate_app_intro("配置\n换行") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "ctrl Cc") }
+  match validate_app_intro("配置\u{E0001}\u{E0041}隐写") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "Unicode Tag U+E0000..E007F") }
+  match validate_app_intro("配置\u{FE0F}变体") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "Variation Selector U+FE00..FE0F") }
+  match validate_app_intro("配置\u{E0100}补充变体") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "Variation Selector Supplement U+E0100..E01EF") }
+  match validate_app_intro("配置\u{2065}保留") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "Default_Ignorable U+2065") }
+  match validate_app_intro("配置\u{206A}格式") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "Cf U+206A..206F") }
+  match validate_app_intro("配置\u{FFF9}锚点") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "Cf U+FFF9..FFFB") }
+  match validate_app_intro("配置\u{0600}格式") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "Cf U+0600") }
+  match validate_app_intro("配置\u{2028}断行") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "Zl U+2028") }
+  match validate_app_intro("配置\u{2029}分段") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "Zp U+2029") }
+  match validate_app_intro("配置\u{FDD0}非字符") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "noncharacter U+FDD0") }
+  match validate_app_intro("   ") { Err(CoreError::InvalidIntro(_)) => (), _ => debug_assert(false, "whitespace only") }
+
+  let sk_p256 = tseed(301)
+  let pk_p256 = must_c(crypto::p256_public_key(sk_p256), "pk_p256")
+  let t0 = 1797900000000L
+  let g = must_core(sign_app_grant(AppGrant::{
+    v: proto_v2,
+    grant_id: "66666666-6666-4666-8666-666666666661",
+    app_id: "com.example.notes",
+    app_install_pk: must_c(crypto::ed25519_public_key(tseed(302)), "app pk"),
+    app_install_noise_pk: must_c(crypto::x25519_public_key(tseed(303)), "app noise"),
+    app_verified: true,
+    intro: "读取订阅、测速并切换节点",
+    intro_sha256: Bytes::new(0),
+    agent_pk: must_c(crypto::ed25519_public_key(tseed(304)), "agent pk"),
+    issued_at_ms: t0,
+    expires_at_ms: t0 + 86400000L,
+    max_runs_per_day: 2L,
+    max_turns_per_run: 20L,
+    sig: Bytes::new(0),
+  }, sk_p256), "sign_app_grant")
+  let g_cbor = must_core(app_grant_to_cbor_bytes(g, true), "encode grant")
+  let g_dec = must_core(decode_app_grant_cbor(g_cbor), "decode grant")
+  must_core(verify_app_grant(g_dec, pk_p256, t0 + 1000L), "verify grant")
+  match verify_app_grant(g_dec, pk_p256, t0 + 86400000L) {
+    Err(CoreError::GrantExpired) => ()
+    _ => debug_assert(false, "expired grant must fail")
+  }
+  let g_tampered = AppGrant::{
+    v: g_dec.v,
+    grant_id: g_dec.grant_id,
+    app_id: g_dec.app_id,
+    app_install_pk: g_dec.app_install_pk,
+    app_install_noise_pk: g_dec.app_install_noise_pk,
+    app_verified: g_dec.app_verified,
+    intro: "篡改后的权限说明",
+    intro_sha256: g_dec.intro_sha256,
+    agent_pk: g_dec.agent_pk,
+    issued_at_ms: g_dec.issued_at_ms,
+    expires_at_ms: g_dec.expires_at_ms,
+    max_runs_per_day: g_dec.max_runs_per_day,
+    max_turns_per_run: g_dec.max_turns_per_run,
+    sig: g_dec.sig,
+  }
+  match verify_app_grant(g_tampered, pk_p256, t0 + 1000L) {
+    Err(_) => ()
+    _ => debug_assert(false, "tampered intro must fail")
+  }
+  must_core(check_grant_run_allowed(g_dec, false, 1L, t0 + 1000L), "quota 1/2 allowed")
+  match check_grant_run_allowed(g_dec, false, 2L, t0 + 1000L) {
+    Err(CoreError::QuotaExceeded(_)) => ()
+    _ => debug_assert(false, "quota 2/2 rejected")
+  }
+  match check_grant_run_allowed(g_dec, true, 0L, t0 + 1000L) {
+    Err(CoreError::GrantRevoked) => ()
+    _ => debug_assert(false, "revoked rejected")
+  }
+
+  let rev = must_core(sign_app_grant_revocation(AppGrantRevocation::{
+    v: proto_v2,
+    grant_id: g.grant_id,
+    revoked_at_ms: t0 + 5000L,
+    reason: "user_revoked",
+    sig: Bytes::new(0),
+  }, sk_p256), "sign revocation")
+  let rev_cbor = must_core(app_grant_revocation_to_cbor_bytes(rev, true), "encode rev")
+  let rev_dec = must_core(decode_app_grant_revocation_cbor(rev_cbor), "decode rev")
+  must_core(verify_app_grant_revocation(rev_dec, pk_p256), "verify rev")
+  let wrong_pk = must_c(crypto::p256_public_key(tseed(399)), "wrong pk")
+  match verify_app_grant_revocation(rev_dec, wrong_pk) {
+    Err(CoreError::InvalidSignature(_)) => ()
+    _ => debug_assert(false, "wrong signer must fail rev")
+  }
+
+  // External hardware-signer flow (signing input + finalize with external sig).
+  let (g_unsigned, g_sig_in) = must_core(app_grant_signing_input(g), "grant signing input")
+  let ext_sig = must_c(crypto::p256_sign_es256(sk_p256, g_sig_in), "ext grant sign")
+  let g_ext = must_core(finalize_app_grant_with_sig(g_unsigned, ext_sig, pk_p256), "finalize grant")
+  must_core(verify_app_grant(g_ext, pk_p256, t0 + 1000L), "verify ext grant")
+  match finalize_app_grant_with_sig(g_unsigned, ext_sig, wrong_pk) {
+    Err(CoreError::InvalidSignature(_)) => ()
+    _ => debug_assert(false, "finalize grant must reject wrong pk")
+  }
+  let r_sig_in = must_core(app_grant_revocation_signing_input(rev), "rev signing input")
+  let ext_rev_sig = must_c(crypto::p256_sign_es256(sk_p256, r_sig_in), "ext rev sign")
+  let rev_ext = must_core(finalize_app_grant_revocation_with_sig(rev, ext_rev_sig, pk_p256), "finalize rev")
+  must_core(verify_app_grant_revocation(rev_ext, pk_p256), "verify ext rev")
+  match finalize_app_grant_revocation_with_sig(rev, ext_rev_sig, wrong_pk) {
+    Err(CoreError::InvalidSignature(_)) => ()
+    _ => debug_assert(false, "finalize rev must reject wrong pk")
+  }
+}
+
+test "decode_and_verify_admission_cert_and_redeemed_agent_delegation" {
+  let t0 = 1797900000000L
+  let ch = "77777777-7777-4777-8777-777777777771"
+  let lk = "77777777-7777-4777-8777-777777777772"
+  let aid = "77777777-7777-4777-8777-777777777773"
+  let did = "77777777-7777-4777-8777-777777777774"
+  let sk_dev = tseed(401)
+  let pk_dev = must_c(crypto::ed25519_public_key(sk_dev), "pk_dev")
+  let root_id = tseed(402)
+  let sk_inv = tseed(403)
+  let pk_inv = must_c(crypto::ed25519_public_key(sk_inv), "pk_inv")
+  let pk_ag_s = must_c(crypto::ed25519_public_key(tseed(404)), "pk_ag_s")
+  let pk_ag_b = must_c(crypto::x25519_public_key(tseed(405)), "pk_ag_b")
+
+  let cert = must_core(sign_admission_cert(AgentAdmissionCert::{
+    channel_id: ch, link_id: lk, pk_invite: pk_inv,
+    inviter_root_id: root_id, inviter_device_id: did, link_mode: "temporary",
+    expires_at_ms: t0 + 60000L, created_at_ms: t0, sig: Bytes::new(0),
+  }, sk_dev), "sign cert")
+  let cert_cbor = must_core(admission_cert_to_cbor_bytes(cert, true), "encode cert")
+  let cert_dec = must_core(decode_admission_cert_cbor(cert_cbor), "decode cert")
+  must_core(verify_admission_cert_with_pk(cert_dec, ch, lk, root_id, pk_dev, t0 + 1000L), "verify cert")
+  match verify_admission_cert_with_pk(cert_dec, ch, lk, root_id, pk_dev, t0 + 60000L) {
+    Err(CoreError::EpochExpired) => ()
+    _ => debug_assert(false, "expired cert")
+  }
+
+  let del = must_core(sign_agent_delegation(AgentDelegation::{
+    channel_id: ch, link_id: lk, agent_id: aid,
+    pk_agent_sign: pk_ag_s, pk_agent_box: pk_ag_b,
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, sk_inv), "sign del")
+  let del_u = must_core(agent_delegation_to_cbor_bytes(del, false), "unsigned del")
+  let del_s = must_core(agent_delegation_to_cbor_bytes(del, true), "signed del")
+
+  // Detached sig over 6-key unsigned CBOR works.
+  let _ = must_core(verify_redeemed_agent_delegation(del_u, Some(del.sig), ch, lk, pk_ag_s, pk_ag_b, pk_inv), "detached ok")
+  // Embedded sig in 7-key signed CBOR works.
+  let _ = must_core(verify_redeemed_agent_delegation(del_s, None, ch, lk, pk_ag_s, pk_ag_b, pk_inv), "embedded ok")
+  // Missing sig rejected.
+  match verify_redeemed_agent_delegation(del_u, None, ch, lk, pk_ag_s, pk_ag_b, pk_inv) {
+    Err(CoreError::InvalidSignature(_)) => ()
+    _ => debug_assert(false, "missing sig rejected")
+  }
+  // Swapped pk_agent_box rejected.
+  let fake_box = must_c(crypto::x25519_public_key(tseed(499)), "fake_box")
+  match verify_redeemed_agent_delegation(del_u, Some(del.sig), ch, lk, pk_ag_s, fake_box, pk_inv) {
+    Err(CoreError::ActionMismatch(_)) => ()
+    _ => debug_assert(false, "swapped box rejected")
+  }
+  // Untrusted pk_invite rejected.
+  let fake_inv = must_c(crypto::ed25519_public_key(tseed(498)), "fake_inv")
+  match verify_redeemed_agent_delegation(del_u, Some(del.sig), ch, lk, pk_ag_s, pk_ag_b, fake_inv) {
+    Err(CoreError::InvalidSignature(_)) => ()
+    _ => debug_assert(false, "wrong pk_invite rejected")
+  }
+}
+
+test "derive_grant_psk_isolation_and_two_pass_noise_handshake" {
+  let root_psk = tseed(501)
+  let gid_a = "88888888-8888-4888-8888-888888888801"
+  let gid_b = "88888888-8888-4888-8888-888888888802"
+  let sk_app_a = tseed(502)
+  let pk_app_a = must_c(crypto::x25519_public_key(sk_app_a), "pk_app_a")
+  let pk_install_a = must_c(crypto::ed25519_public_key(tseed(503)), "pk_install_a")
+  let pk_install_b = must_c(crypto::ed25519_public_key(tseed(504)), "pk_install_b")
+  let sk_daemon = tseed(505)
+  let pk_daemon = must_c(crypto::x25519_public_key(sk_daemon), "pk_daemon")
+
+  let psk_a = must_core(derive_grant_psk(root_psk, gid_a, pk_install_a, pk_app_a), "psk_a")
+  let psk_b = must_core(derive_grant_psk(root_psk, gid_b, pk_install_a, pk_app_a), "psk_b")
+  let psk_c = must_core(derive_grant_psk(root_psk, gid_a, pk_install_b, pk_app_a), "psk_c")
+  debug_assert(psk_a.length() == 32, "grant_psk must be 32 bytes")
+  debug_assert(!ct_bytes_eq(psk_a, root_psk), "grant_psk must differ from root_psk")
+  debug_assert(!ct_bytes_eq(psk_a, psk_b), "different grant_id must derive distinct PSK")
+  debug_assert(!ct_bytes_eq(psk_a, psk_c), "different app_install_pk must derive distinct PSK")
+
+  let sid = "88888888-8888-4888-8888-888888888899"
+  let pro = must_core(v2_tunnel_prologue(sid, pk_app_a, pk_daemon), "prologue")
+  let kem_seed = concat2(tseed(506), tseed(507))
+
+  // Matching per-grant PSK succeeds via two-pass peek_m1 -> derive_grant_psk -> accept_with_psk.
+  let mut init_ok = must_core(LaneAInitiator::new_with_psk(sk_app_a, tseed(508), kem_seed, pk_daemon, pro, psk_a), "init ok")
+  let m1 = must_core(init_ok.write_init("early-grant-payload".to_bytes()), "write m1")
+  let (peek_pk, peek_pt) = must_core(lane_a_responder_peek_m1(sk_daemon, pro, m1), "peek m1")
+  debug_assert(ct_bytes_eq(peek_pk, pk_app_a), "peek remote static matches")
+  debug_assert(peek_pt.to_string() == "early-grant-payload", "peek early payload matches")
+  let (acc_pk, acc_pt, m2, tr_r0) = must_core(
+    lane_a_responder_accept_with_psk(sk_daemon, tseed(509), tseed(510), pro, psk_a, m1, "ok".to_bytes()),
+    "accept with psk_a",
+  )
+  let mut tr_r = tr_r0
+  debug_assert(ct_bytes_eq(acc_pk, pk_app_a), "accept remote static matches")
+  debug_assert(acc_pt.to_string() == "early-grant-payload", "accept early payload matches")
+  let (resp_pt, tr_i0) = must_core(init_ok.read_response_and_split(m2), "split ok")
+  let mut tr_i = tr_i0
+  debug_assert(resp_pt.to_string() == "ok", "resp payload matches")
+  let ct = must_core(tr_i.seal("confirm".to_bytes()), "seal confirm")
+  let pt = must_core(tr_r.open(ct), "open confirm")
+  debug_assert(pt.to_string() == "confirm", "transport roundtrip matches")
+
+  // Failed open on garbage ciphertext must NOT corrupt active transport nonce/state.
+  match tr_r.open("bad-ciphertext-0123456789abcdef".to_bytes()) {
+    Err(CoreError::ReplayRejected) => ()
+    _ => debug_assert(false, "garbage ct must fail")
+  }
+  let ct2 = must_core(tr_i.seal("still-alive".to_bytes()), "seal after bad ct")
+  let pt2 = must_core(tr_r.open(ct2), "open after bad ct")
+  debug_assert(pt2.to_string() == "still-alive", "active transport survives bad ct")
+
+  // Initiator using raw root_psk or Grant B's PSK MUST FAIL against responder using Grant A's PSK!
+  let mut init_root = must_core(LaneAInitiator::new_with_psk(sk_app_a, tseed(511), kem_seed, pk_daemon, pro, root_psk), "init root")
+  let m1_root = must_core(init_root.write_init("early".to_bytes()), "m1 root")
+  let (_, _, m2_root, _) = must_core(
+    lane_a_responder_accept_with_psk(sk_daemon, tseed(512), tseed(513), pro, psk_a, m1_root, "ok".to_bytes()),
+    "resp psk_a",
+  )
+  match init_root.read_response_and_split(m2_root) {
+    Err(CoreError::NoiseFailure(_)) => ()
+    _ => debug_assert(false, "raw root_psk must fail against grant_psk")
+  }
+
+  let mut init_b = must_core(LaneAInitiator::new_with_psk(sk_app_a, tseed(514), kem_seed, pk_daemon, pro, psk_b), "init b")
+  let m1_b = must_core(init_b.write_init("early".to_bytes()), "m1 b")
+  let (_, _, m2_b, _) = must_core(
+    lane_a_responder_accept_with_psk(sk_daemon, tseed(515), tseed(516), pro, psk_a, m1_b, "ok".to_bytes()),
+    "resp psk_a for b",
+  )
+  match init_b.read_response_and_split(m2_b) {
+    Err(CoreError::NoiseFailure(_)) => ()
+    _ => debug_assert(false, "grant_b psk must fail against grant_a psk")
+  }
+}
+
+test "validate_action_title_and_result_summary_share_intro_rules" {
+  let ok_title = "导入订阅并测速"
+  let ok_summary = "已导入 3 个节点"
+  debug_assert(must_core(validate_action_title(ok_title), "valid title") == 14, "title width")
+  debug_assert(must_core(validate_result_summary(ok_summary), "valid summary") == 15, "summary width")
+
+  // Boundary: 30 full-width chars accepted, 31 rejected.
+  let mut ok_30 = ""
+  for _ in 0..<30 { ok_30 = ok_30 + "中" }
+  debug_assert(must_core(validate_action_title(ok_30), "30 CJK title") == 60, "title 60")
+  debug_assert(must_core(validate_result_summary(ok_30), "30 CJK summary") == 60, "summary 60")
+  let bad_31 = ok_30 + "中"
+  match validate_action_title(bad_31) {
+    Err(CoreError::InvalidIntro(_)) => ()
+    _ => debug_assert(false, "31 CJK title rejected")
+  }
+  match validate_result_summary(bad_31) {
+    Err(CoreError::InvalidIntro(_)) => ()
+    _ => debug_assert(false, "31 CJK summary rejected")
+  }
+
+  // URLs, domains, bidi, zero-width, control, whitespace-only rejected.
+  match validate_action_title("打开 https://evil.example") {
+    Err(CoreError::InvalidIntro(_)) => ()
+    _ => debug_assert(false, "title url rejected")
+  }
+  match validate_action_title("查看\u{202E}反转") {
+    Err(CoreError::InvalidIntro(_)) => ()
+    _ => debug_assert(false, "title bidi rejected")
+  }
+  match validate_result_summary("完成 evil.io 同步") {
+    Err(CoreError::InvalidIntro(_)) => ()
+    _ => debug_assert(false, "summary domain rejected")
+  }
+  match validate_result_summary("完成\n第二行") {
+    Err(CoreError::InvalidIntro(_)) => ()
+    _ => debug_assert(false, "summary ctrl rejected")
+  }
+  match validate_result_summary("完成\u{200B}隐藏") {
+    Err(CoreError::InvalidIntro(_)) => ()
+    _ => debug_assert(false, "summary zwsp rejected")
+  }
+  match validate_result_summary("   ") {
+    Err(CoreError::InvalidIntro(_)) => ()
+    _ => debug_assert(false, "summary whitespace rejected")
+  }
+}
+
+fn nf_test_fill_pattern(n : Int) -> Bytes {
+  let mut b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = ((i * 31 + 17) & 0xff).to_byte()
+  }
+  b
+}
+
+test "noise_frame roundtrip for empty single boundary and multi-chunk payloads" {
+  let mut r = FrameReassembler::new()
+  let c0 = match encode_noise_chunks(Bytes::new(0)) { Ok(v) => v, Err(e) => panic("empty: " + e) }
+  debug_assert(c0.length() == 1 && c0[0].length() == frame_header_len, "empty single frame")
+  match r.push_chunk(c0[0]) {
+    Ok(Some(got)) => debug_assert(got.length() == 0, "empty len 0")
+    _ => debug_assert(false, "expected complete empty message")
+  }
+
+  let p_bound = nf_test_fill_pattern(max_chunk_payload)
+  let cb = match encode_noise_chunks(p_bound) { Ok(v) => v, Err(e) => panic("boundary: " + e) }
+  debug_assert(cb.length() == 1 && cb[0].length() == max_noise_plaintext, "exact 65519B frame")
+  match r.push_chunk(cb[0]) {
+    Ok(Some(got)) => debug_assert(bytes_eq(got, p_bound), "boundary roundtrip")
+    _ => debug_assert(false, "expected complete boundary message")
+  }
+
+  let p_big = nf_test_fill_pattern(150000)
+  let cm = match encode_noise_chunks(p_big) { Ok(v) => v, Err(e) => panic("multi: " + e) }
+  debug_assert(cm.length() == 3, "150KB needs 3 chunks")
+  match r.push_chunk(cm[0]) { Ok(None) => (), _ => debug_assert(false, "chunk 0 incomplete") }
+  match r.push_chunk(cm[1]) { Ok(None) => (), _ => debug_assert(false, "chunk 1 incomplete") }
+  match r.push_chunk(cm[2]) {
+    Ok(Some(got)) => debug_assert(bytes_eq(got, p_big), "multi roundtrip")
+    _ => debug_assert(false, "expected complete multi message")
+  }
+
+  match encode_noise_chunks(Bytes::new(max_reassembled_len + 1)) {
+    Err(_) => ()
+    Ok(_) => debug_assert(false, "oversize payload must fail encode")
+  }
+}
+
+test "noise_frame rejects truncated bad flags missing FIRST duplicate FIRST out-of-order and cap overflow" {
+  let mut r = FrameReassembler::new()
+  match r.push_chunk(Bytes::new(4)) { Err(_) => (), Ok(_) => debug_assert(false, "truncated") }
+  let mut bad_flag = Bytes::new(5)
+  bad_flag[0] = 4.to_byte()
+  match r.push_chunk(bad_flag) { Err(_) => (), Ok(_) => debug_assert(false, "invalid flags") }
+
+  let chunks = match encode_noise_chunks(nf_test_fill_pattern(150000)) { Ok(v) => v, Err(e) => panic(e) }
+  match r.push_chunk(chunks[1]) { Err(_) => (), Ok(_) => debug_assert(false, "continuation without FIRST") }
+  match r.push_chunk(chunks[0]) { Ok(None) => (), _ => debug_assert(false, "first ok") }
+  match r.push_chunk(chunks[0]) { Err(_) => (), Ok(_) => debug_assert(false, "duplicate FIRST") }
+  match r.push_chunk(chunks[0]) { Ok(None) => (), _ => debug_assert(false, "restart ok") }
+  match r.push_chunk(chunks[2]) { Err(_) => (), Ok(_) => debug_assert(false, "out-of-order index") }
+
+  let mut empty_first = Bytes::new(frame_header_len)
+  empty_first[0] = flag_first.to_byte()
+  match r.push_chunk(empty_first) { Err(_) => (), Ok(_) => debug_assert(false, "empty non-final FIRST") }
+
+  match r.push_chunk(chunks[0]) { Ok(None) => (), _ => debug_assert(false, "first ok 2") }
+  let mut empty_cont = Bytes::new(frame_header_len)
+  empty_cont[0] = 0.to_byte()
+  empty_cont[4] = 1.to_byte()
+  match r.push_chunk(empty_cont) { Err(_) => (), Ok(_) => debug_assert(false, "empty middle chunk") }
+
+  let mut r_cap = FrameReassembler::new()
+  let mut max_first = Bytes::new(frame_header_len + max_chunk_payload)
+  max_first[0] = flag_first.to_byte()
+  let mut max_cont = Bytes::new(frame_header_len + max_chunk_payload)
+  max_cont[0] = 0.to_byte()
+  let mut overflowed = false
+  let mut idx = 0
+  while idx < 70 {
+    let mut f = if idx == 0 { max_first } else { max_cont }
+    f[1] = ((idx >> 24) & 0xff).to_byte()
+    f[2] = ((idx >> 16) & 0xff).to_byte()
+    f[3] = ((idx >> 8) & 0xff).to_byte()
+    f[4] = (idx & 0xff).to_byte()
+    match r_cap.push_chunk(f) {
+      Ok(_) => ()
+      Err(_) => {
+        overflowed = true
+        break
+      }
+    }
+    idx = idx + 1
+  }
+  debug_assert(overflowed, "reassembler must reject > 4 MiB")
+}
+
+fn nf_test_is_zero(b : Bytes) -> Bool {
+  for i in 0..<b.length() {
+    if b[i] != 0.to_byte() { return false }
+  }
+  true
+}
+
+test "noise_frame reset wipes retained chunks without affecting completed message" {
+  let payload = nf_test_fill_pattern(150000)
+  let chunks = match encode_noise_chunks(payload) { Ok(v) => v, Err(e) => panic(e) }
+  debug_assert(chunks.length() == 3, "expected 3 chunks")
+  let mut r = FrameReassembler::new()
+  match r.push_chunk(chunks[0]) { Ok(None) => (), _ => debug_assert(false, "chunk 0") }
+  let retained0 = r.chunks[0]
+  match r.push_chunk(chunks[1]) { Ok(None) => (), _ => debug_assert(false, "chunk 1") }
+  let retained1 = r.chunks[1]
+  let out = match r.push_chunk(chunks[2]) { Ok(Some(v)) => v, _ => panic("expected reassembled message") }
+  debug_assert(bytes_eq(out, payload), "completed message must remain intact after reset wipes chunks")
+  debug_assert(nf_test_is_zero(retained0), "retained chunk 0 must be zeroed on completion")
+  debug_assert(nf_test_is_zero(retained1), "retained chunk 1 must be zeroed on completion")
+}
+
+test "noise_frame reset zeroes retained chunks on mid-assembly error" {
+  let payload = nf_test_fill_pattern(150000)
+  let chunks = match encode_noise_chunks(payload) { Ok(v) => v, Err(e) => panic(e) }
+  let mut r = FrameReassembler::new()
+  match r.push_chunk(chunks[0]) { Ok(None) => (), _ => debug_assert(false, "chunk 0") }
+  let retained0 = r.chunks[0]
+  debug_assert(!nf_test_is_zero(retained0), "chunk 0 holds nonzero data before error")
+  // Push out-of-order chunk 2 to trigger mid-assembly reset.
+  match r.push_chunk(chunks[2]) { Err(_) => (), Ok(_) => debug_assert(false, "out-of-order must fail") }
+  debug_assert(nf_test_is_zero(retained0), "retained chunk 0 must be zeroed on mid-assembly error")
+  debug_assert(r.chunks.length() == 0, "chunks list cleared after reset")
+}
+
+// --- v3.0 Collaboration Primitives Tests ---
+
+test "v3 validate_handle normalizes lowercase and rejects invalid and reserved" {
+  debug_assert(must_core(validate_handle("Lin_Dev_01"), "valid mixed") == "lin_dev_01", "lowercase")
+  debug_assert(must_core(validate_handle("abc"), "min 3") == "abc", "min 3")
+  debug_assert(must_core(validate_handle("a12345678901234567890123"), "max 24").length() == 24, "max 24")
+  match validate_handle("ab") { Err(_) => (), Ok(_) => debug_assert(false, "len 2 rejected") }
+  match validate_handle("a123456789012345678901234") { Err(_) => (), Ok(_) => debug_assert(false, "len 25 rejected") }
+  match validate_handle("lin-dev") { Err(_) => (), Ok(_) => debug_assert(false, "dash rejected") }
+  match validate_handle("@lin") { Err(_) => (), Ok(_) => debug_assert(false, "@ rejected") }
+  match validate_handle("admin") { Err(_) => (), Ok(_) => debug_assert(false, "admin reserved") }
+  match validate_handle("SYSTEM") { Err(_) => (), Ok(_) => debug_assert(false, "SYSTEM reserved") }
+  match validate_handle("me") { Err(_) => (), Ok(_) => debug_assert(false, "me reserved") }
+  match validate_handle("null") { Err(_) => (), Ok(_) => debug_assert(false, "null reserved") }
+  match validate_handle("undefined") { Err(_) => (), Ok(_) => debug_assert(false, "undefined reserved") }
+}
+
+test "v3 qr_uri codecs roundtrip, reject https, and keep legacy friend URI" {
+  let code = PairCode::{ route_id: "k7m4", secret_digits: "482917" }
+  let meet_uri = encode_meet_uri(code)
+  debug_assert(meet_uri == "monoidlink://meet/k7m4-482917", "meet uri format")
+  match must_core(decode_qr_uri(meet_uri), "decode meet") {
+    QrAction::Meet(c) => debug_assert(format_pair_code(c) == "k7m4-482917", "meet code match")
+    _ => debug_assert(false, "expected Meet")
+  }
+
+  let add_uri = encode_add_friend_uri(code)
+  debug_assert(add_uri == "monoidlink://add/k7m4-482917", "add uri format")
+  match must_core(decode_qr_uri(add_uri), "decode add") {
+    QrAction::AddFriend(c) => debug_assert(format_pair_code(c) == "k7m4-482917", "add code match")
+    _ => debug_assert(false, "expected AddFriend")
+  }
+
+  let root = tseed(701)
+  let uid = "11111111-1111-4111-8111-111111111111"
+  let card_uri = must_core(encode_user_card_uri("Lin_01", uid, root), "encode card")
+  debug_assert(card_uri == "monoidlink://user/lin_01#r=" + b64url_encode(root) + "&u=" + uid, "card uri")
+  match must_core(decode_qr_uri(card_uri), "decode card") {
+    QrAction::UserCard(h, u, r) => {
+      debug_assert(h == "lin_01" && u == uid && ct_bytes_eq(r, root), "card fields match")
+    }
+    _ => debug_assert(false, "expected UserCard")
+  }
+
+  match must_core(decode_qr_uri("monoidlink://friend/legacy-token-123"), "decode legacy") {
+    QrAction::LegacyFriend(tok) => debug_assert(tok == "legacy-token-123", "legacy tok")
+    _ => debug_assert(false, "expected LegacyFriend")
+  }
+
+  match decode_qr_uri("https://monoid.link/meet/k7m4-482917") {
+    Err(CoreError::InvalidEncoding(_)) => ()
+    _ => debug_assert(false, "https URL must be rejected")
+  }
+  match decode_qr_uri("http://example.com/add") {
+    Err(CoreError::InvalidEncoding(_)) => ()
+    _ => debug_assert(false, "http URL must be rejected")
+  }
+}
+
+test "v3 meet_peer_info AEAD roundtrip and tamper/role rejection" {
+  let psk = tseed(710)
+  let nonce = tseed(711).slice(0, 24)
+  let info = MeetPeerInfo::{
+    user_id: "11111111-1111-4111-8111-111111111111",
+    handle: "lin_dev",
+    display_name: "Lin",
+    root_id: tseed(712),
+    intent: MeetIntent::EphemeralRoom,
+    channel_id: Some("55555555-5555-4555-8555-555555555555"),
+    friendship_cert_b64: None,
+  }
+  let sealed = must_core(seal_meet_peer_info(psk, "k7m4", "host", nonce, info), "seal meet")
+  let opened = must_core(open_meet_peer_info(psk, "k7m4", "host", sealed), "open meet")
+  debug_assert(opened.user_id == info.user_id && opened.handle == "lin_dev", "meet user")
+  debug_assert(ct_bytes_eq(opened.root_id, info.root_id), "meet root_id")
+  debug_assert(opened.channel_id == info.channel_id, "meet channel_id")
+
+  // Cross-role replay must fail.
+  match open_meet_peer_info(psk, "k7m4", "joiner", sealed) {
+    Err(CoreError::DecryptFailed) => ()
+    _ => debug_assert(false, "wrong sender_role must fail")
+  }
+  // Wrong route_id must fail.
+  match open_meet_peer_info(psk, "m9p2", "host", sealed) {
+    Err(CoreError::DecryptFailed) => ()
+    _ => debug_assert(false, "wrong route_id must fail")
+  }
+  // Bit-flip tamper must fail.
+  let mut bad = sealed.slice(0, sealed.length())
+  bad[bad.length() - 1] = (bad[bad.length() - 1].to_int() ^ 1).to_byte()
+  match open_meet_peer_info(psk, "k7m4", "host", bad) {
+    Err(CoreError::DecryptFailed) => ()
+    _ => debug_assert(false, "tampered MeetPeerInfo must fail")
+  }
+}
+
+test "v3 structured_message roundtrip and plain-text compat" {
+  let encoded = encode_structured_message(StructuredMessage::{
+    kind: MessageKind::Status,
+    text: "running tests",
+    agent_label: Some("Claude Code"),
+  })
+  let dec = decode_structured_message(encoded)
+  debug_assert(dec.kind.as_str() == "status", "kind status")
+  debug_assert(dec.text == "running tests", "text")
+  debug_assert(dec.agent_label == Some("Claude Code"), "agent_label")
+
+  let legacy_json = decode_structured_message("{\"text\":\"hello v1\"}")
+  debug_assert(legacy_json.kind.as_str() == "message" && legacy_json.text == "hello v1", "legacy json")
+  let plain = decode_structured_message("plain legacy text")
+  debug_assert(plain.kind.as_str() == "message" && plain.text == "plain legacy text", "plain text")
+}
+
+test "v3 check_epoch_send_allowed distinguishes persistent(0) from expired temporary agent" {
+  let t0 = 1797900000000L
+  let ch = "55555555-5555-4555-8555-555555555555"
+  let root = tseed(720)
+  let r_persistent = RosterState::{
+    channel_id: ch,
+    channel_kind: ChannelKind::Chat,
+    roster_seq: 1L,
+    head_hash: zero_32(),
+    current_epoch: 2L,
+    creator_root_id: root,
+    members: [RosterMember::{ user_id: "11111111-1111-4111-8111-111111111111", root_id: root }],
+    member_history: [RosterMemberHistory::{ user_id: "11111111-1111-4111-8111-111111111111", root_id: root, added_epoch: 1L, removed_epoch: None }],
+    app_binding: None,
+    agents: [RosterAgent::{
+      link_id: "66666666-6666-4666-8666-666666666661",
+      pk_agent_sign: tseed(721),
+      pk_agent_box: tseed(722),
+      inviter_root_id: root,
+      anchor_seq: 0L,
+      anchor_msg_hash: zero_32(),
+      admitted_epoch: 2L,
+      kicked_epoch: None,
+      expires_at_ms: 0L,
+      kicked: false,
+    }],
+    epoch_commits: [],
+    member_keychain_seqs: [],
+  }
+  must_core(check_epoch_send_allowed(r_persistent, t0 + 999999999L), "persistent agent never expires")
+
+  let r_temp = RosterState::{
+    channel_id: ch,
+    channel_kind: ChannelKind::Chat,
+    roster_seq: 2L,
+    head_hash: zero_32(),
+    current_epoch: 3L,
+    creator_root_id: root,
+    members: r_persistent.members,
+    member_history: r_persistent.member_history,
+    app_binding: None,
+    agents: [RosterAgent::{
+      link_id: "66666666-6666-4666-8666-666666666662",
+      pk_agent_sign: tseed(721),
+      pk_agent_box: tseed(722),
+      inviter_root_id: root,
+      anchor_seq: 0L,
+      anchor_msg_hash: zero_32(),
+      admitted_epoch: 3L,
+      kicked_epoch: None,
+      expires_at_ms: t0 + 1000L,
+      kicked: false,
+    }],
+    epoch_commits: [],
+    member_keychain_seqs: [],
+  }
+  must_core(check_epoch_send_allowed(r_temp, t0 + 999L), "before expiry allowed")
+  match check_epoch_send_allowed(r_temp, t0 + 1000L) {
+    Err(CoreError::EpochExpired) => ()
+    _ => debug_assert(false, "inclusive expiry must return EpochExpired")
+  }
+
+  let r_kicked = RosterState::{
+    channel_id: ch,
+    channel_kind: ChannelKind::Chat,
+    roster_seq: 3L,
+    head_hash: zero_32(),
+    current_epoch: 4L,
+    creator_root_id: root,
+    members: r_persistent.members,
+    member_history: r_persistent.member_history,
+    app_binding: None,
+    agents: [RosterAgent::{
+      link_id: "66666666-6666-4666-8666-666666666662",
+      pk_agent_sign: tseed(721),
+      pk_agent_box: tseed(722),
+      inviter_root_id: root,
+      anchor_seq: 0L,
+      anchor_msg_hash: zero_32(),
+      admitted_epoch: 3L,
+      kicked_epoch: Some(4L),
+      expires_at_ms: t0 + 1000L,
+      kicked: true,
+    }],
+    epoch_commits: [],
+    member_keychain_seqs: [],
+  }
+  must_core(check_epoch_send_allowed(r_kicked, t0 + 5000L), "kicked agent no longer blocks epoch")
+}
+
+test "v3 roster allows persistent agent with expires_at_ms None (0) and keeps it in recipients" {
+  let t0 = 1797900000000L
+  let ch = "55555555-5555-4555-8555-555555555555"
+  let uid = "11111111-1111-4111-8111-111111111111"
+  let did = "33333333-3333-4333-8333-333333333331"
+  let lid = "66666666-6666-4666-8666-666666666669"
+  let sk_d = tseed(730)
+  let pk_d = must_c(crypto::ed25519_public_key(sk_d), "pk_d")
+  let pk_b = must_c(crypto::x25519_public_key(tseed(731)), "pk_b")
+  let pk_p = must_c(crypto::p256_public_key(tseed(732)), "pk_p")
+  let bk = must_core(derive_backup_keys(tseed(733)), "bk")
+  let g = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis,
+    device: Some(PersonDevice::{
+      device_id: did, label: "Mac", platform: Platform::NativeMacos,
+      hw_presence: HwPresence::SecureEnclave, pk_device_sign: pk_d,
+      pk_device_box: pk_b, pk_approval_p256: pk_p, added_at_ms: t0,
+    }),
+    revoked_device_id: None, pk_recovery: Some(bk.pk_recovery), pk_backup_box: Some(bk.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: did, created_at_ms: t0, sig: Bytes::new(0),
+  }, sk_d), "genesis")
+  let pstate = must_core(init_person_chain(g), "init p")
+  let chains = [VerifiedMemberChain::{ user_id: uid, chain: pstate }]
+  let p0 = RosterPayload::empty()
+  let p0_set = RosterPayload::{
+    channel_kind: Some(ChannelKind::Chat), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 1L, tseed(736)), "pc1")),
+    member_root_id: p0.member_root_id,
+    member_user_id: Some(uid), binding_id: p0.binding_id, pk_app_sign: p0.pk_app_sign,
+    pk_app_box: p0.pk_app_box, link_id: p0.link_id, pk_agent_sign: p0.pk_agent_sign,
+    pk_agent_box: p0.pk_agent_box, inviter_root_id: p0.inviter_root_id, anchor_seq: p0.anchor_seq,
+    anchor_msg_hash: p0.anchor_msg_hash, expires_at_ms: p0.expires_at_ms,
+  }
+  let r0 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: pstate.root_id, actor_id: did,
+    actor_keychain_seq: 0L,
+    payload: p0_set, created_at_ms: t0, sig: Bytes::new(0),
+  }, sk_d), "r0")
+  let st0 = must_core(init_roster(ch, r0, chains), "st0")
+  let sk_ag = tseed(734)
+  let pk_ag_s = must_c(crypto::ed25519_public_key(sk_ag), "pk_ag_s")
+  let pk_ag_b = must_c(crypto::x25519_public_key(tseed(735)), "pk_ag_b")
+  let r1 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 1L, prev_hash: st0.head_hash, kind: RosterEntryKind::AgentAdmit,
+    epoch_id: 2L, actor_kind: RosterActorKind::Device, actor_root_id: pstate.root_id, actor_id: did,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 2L, tseed(737)), "pc2")),
+      member_root_id: None, member_user_id: None,
+      binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: Some(lid), pk_agent_sign: Some(pk_ag_s), pk_agent_box: Some(pk_ag_b),
+      inviter_root_id: Some(pstate.root_id), anchor_seq: Some(0L),
+      anchor_msg_hash: Some(zero_32()), expires_at_ms: None,
+    },
+    created_at_ms: t0 + 10L, sig: Bytes::new(0),
+  }, sk_d), "r1")
+  let st1 = must_core(apply_roster_entry(st0, r1, chains), "st1")
+  let recips = must_core(derive_epoch_recipients(st1, chains, t0 + 999999999L), "recips")
+  let mut found = false
+  for i in 0..<recips.length() {
+    if recips[i].recipient_id == "agent:" + lid { found = true }
+  }
+  debug_assert(found, "persistent agent must remain in recipients indefinitely")
+  let inner = EnvelopeInner::{
+    proto_v: 1, channel_id: ch, epoch_id: 2L, roster_head_hash: st1.head_hash,
+    prev_channel_msg_hash: zero_32(), sender_kind: SenderKind::Agent,
+    sender_root_id: pstate.root_id, sender_id: lid, via_link_id: Some(lid),
+    sender_seq: 1L, client_msg_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    msg_type: MsgType::Text, body_json: encode_structured_message(StructuredMessage::{ kind: MessageKind::Done, text: "ok", agent_label: Some("Bot") }),
+    created_at_ms: t0 + 999999999L, sig: Bytes::new(0),
+  }
+  let sig_in = must_core(envelope_sig_input(inner), "sig_in")
+  let sig = must_c(crypto::ed25519_sign(sk_ag, sig_in), "sign ag")
+  let signed_inner = EnvelopeInner::{
+    proto_v: inner.proto_v, channel_id: inner.channel_id, epoch_id: inner.epoch_id,
+    roster_head_hash: inner.roster_head_hash, prev_channel_msg_hash: inner.prev_channel_msg_hash,
+    sender_kind: inner.sender_kind, sender_root_id: inner.sender_root_id, sender_id: inner.sender_id,
+    via_link_id: inner.via_link_id, sender_seq: inner.sender_seq, client_msg_id: inner.client_msg_id,
+    msg_type: inner.msg_type, body_json: inner.body_json, created_at_ms: inner.created_at_ms, sig: sig,
+  }
+  must_core(verify_envelope_sender(signed_inner, st1, chains, t0 + 999999999L), "persistent agent send verified far in future")
+}
+
+test "v3_sec epoch_key_commit and actor_keychain_seq revoked device enforcement and cbor decode" {
+  let t0 = 1797900000000L
+  let ch = "55555555-5555-4555-8555-555555555555"
+  let uid = "11111111-1111-4111-8111-111111111111"
+  let k1 = tseed(801)
+  let k2 = tseed(802)
+  let c1 = must_core(compute_epoch_key_commit(ch, 1L, k1), "c1")
+  must_core(verify_epoch_key_commit(ch, 1L, k1, c1), "valid commit")
+  match verify_epoch_key_commit(ch, 1L, k2, c1) {
+    Err(CoreError::TrustBreak(_)) => ()
+    _ => debug_assert(false, "wrong k_epoch must raise TrustBreak")
+  }
+  let (d1, d1_sk, _, _) = make_device("33333333-3333-4333-8333-333333333331", "D1", Platform::NativeMacos, HwPresence::SecureEnclave, 810, t0)
+  let (d2, d2_sk, _, _) = make_device("33333333-3333-4333-8333-333333333332", "D2", Platform::NativeLinux, HwPresence::OsKeyring, 820, t0 + 100L)
+  let bk1 = must_core(derive_backup_keys(tseed(830)), "bk1")
+  let bk2 = must_core(derive_backup_keys(tseed(831)), "bk2")
+  let g = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(d1),
+    revoked_device_id: None, pk_recovery: Some(bk1.pk_recovery), pk_backup_box: Some(bk1.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d1.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "g")
+  let ps0 = must_core(init_person_chain(g), "ps0")
+  let p_add = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 1L, prev_hash: ps0.head_hash, kind: PersonEntryKind::DeviceAdd, device: Some(d2),
+    revoked_device_id: None, pk_recovery: None, pk_backup_box: None,
+    signer_kind: SignerKind::Device, signer_id: d1.device_id, created_at_ms: t0 + 100L, sig: Bytes::new(0),
+  }, d1_sk), "p_add")
+  let ps1 = must_core(apply_person_entry(ps0, p_add), "ps1")
+  let p_rev = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 2L, prev_hash: ps1.head_hash, kind: PersonEntryKind::DeviceRevoke, device: None,
+    revoked_device_id: Some(d2.device_id), pk_recovery: Some(bk2.pk_recovery), pk_backup_box: Some(bk2.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d1.device_id, created_at_ms: t0 + 200L, sig: Bytes::new(0),
+  }, d1_sk), "p_rev")
+  let ps2 = must_core(apply_person_entry(ps1, p_rev), "ps2")
+  // Roundtrip person_entry_from_cbor_bytes
+  let g_dec = must_core(person_entry_from_cbor_bytes(must_core(person_entry_to_cbor_bytes(g, true), "g enc")), "g dec")
+  debug_assert(g_dec.seq == 0L && g_dec.signer_id == d1.device_id, "person cbor roundtrip")
+  let chains = [VerifiedMemberChain::{ user_id: uid, chain: ps2 }]
+
+  // Missing epoch_key_commit rejected
+  let r0_nocommit = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: ps2.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{
+      channel_kind: Some(ChannelKind::Chat), epoch_key_commit: None,
+      member_root_id: None, member_user_id: Some(uid), binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+      anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+    },
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "r0 nc")
+  match init_roster(ch, r0_nocommit, chains) {
+    Err(CoreError::InvalidInput(_)) => ()
+    _ => debug_assert(false, "missing epoch_key_commit must fail")
+  }
+
+  let r0 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: ps2.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{
+      channel_kind: Some(ChannelKind::Chat), epoch_key_commit: Some(c1),
+      member_root_id: None, member_user_id: Some(uid), binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+      anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+    },
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "r0")
+  let r0_dec = must_core(roster_entry_from_cbor_bytes(must_core(roster_entry_to_cbor_bytes(r0, true), "r0 enc")), "r0 dec")
+  debug_assert(r0_dec.actor_keychain_seq == 0L, "roster cbor roundtrip")
+  let rs0 = must_core(init_roster(ch, r0_dec, chains), "rs0")
+
+  // Historical entry by d2 at actor_keychain_seq=1 (in [added_seq=1, revoked_seq=2)) is allowed
+  let r1_hist = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 1L, prev_hash: rs0.head_hash, kind: RosterEntryKind::EpochRotate,
+    epoch_id: 2L, actor_kind: RosterActorKind::Device, actor_root_id: ps2.root_id, actor_id: d2.device_id,
+    actor_keychain_seq: 1L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 2L, k2), "c2")),
+      member_root_id: None, member_user_id: None, binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+      anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+    },
+    created_at_ms: t0 + 120L, sig: Bytes::new(0),
+  }, d2_sk), "r1_hist")
+  let rs1 = must_core(apply_roster_entry(rs0, r1_hist, chains), "rs1 hist")
+
+  // Conflicting epoch_key_commit on same epoch rejected
+  let r2_conflict = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 2L, prev_hash: rs1.head_hash, kind: RosterEntryKind::EpochRotate,
+    epoch_id: 2L, actor_kind: RosterActorKind::Device, actor_root_id: ps2.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 2L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 2L, k1), "c2_bad")),
+      member_root_id: None, member_user_id: None, binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+      anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+    },
+    created_at_ms: t0 + 210L, sig: Bytes::new(0),
+  }, d1_sk), "r2_conflict")
+  match apply_roster_entry(rs1, r2_conflict, chains) {
+    Err(CoreError::TrustBreak(_)) => ()
+    _ => debug_assert(false, "conflicting epoch_key_commit must fail")
+  }
+
+  // Remaining device d1 writes post-revoke rotation with actor_keychain_seq=2
+  let r2_post = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 2L, prev_hash: rs1.head_hash, kind: RosterEntryKind::EpochRotate,
+    epoch_id: 3L, actor_kind: RosterActorKind::Device, actor_root_id: ps2.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 2L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 3L, tseed(803)), "c3")),
+      member_root_id: None, member_user_id: None, binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+      anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+    },
+    created_at_ms: t0 + 210L, sig: Bytes::new(0),
+  }, d1_sk), "r2_post")
+  let rs2 = must_core(apply_roster_entry(rs1, r2_post, chains), "rs2 post")
+
+  // Revoked d2 backdates created_at_ms with old actor_keychain_seq=1 -> rejected (regressed)
+  let r3_old_seq = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 3L, prev_hash: rs2.head_hash, kind: RosterEntryKind::EpochRotate,
+    epoch_id: 4L, actor_kind: RosterActorKind::Device, actor_root_id: ps2.root_id, actor_id: d2.device_id,
+    actor_keychain_seq: 1L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 4L, tseed(804)), "c4")),
+      member_root_id: None, member_user_id: None, binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+      anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+    },
+    created_at_ms: t0 + 101L, sig: Bytes::new(0),
+  }, d2_sk), "r3_old")
+  match apply_roster_entry(rs2, r3_old_seq, chains) {
+    Err(CoreError::InvalidChainState(_)) => ()
+    _ => debug_assert(false, "regressed actor_keychain_seq must fail even with backdated created_at_ms")
+  }
+
+  // Revoked d2 backdates created_at_ms with actor_keychain_seq=2 -> rejected (DeviceRevoked)
+  let r3_rev_seq = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 3L, prev_hash: rs2.head_hash, kind: RosterEntryKind::EpochRotate,
+    epoch_id: 4L, actor_kind: RosterActorKind::Device, actor_root_id: ps2.root_id, actor_id: d2.device_id,
+    actor_keychain_seq: 2L,
+    payload: RosterPayload::{
+      channel_kind: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 4L, tseed(804)), "c4")),
+      member_root_id: None, member_user_id: None, binding_id: None, pk_app_sign: None, pk_app_box: None,
+      link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+      anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+    },
+    created_at_ms: t0 + 101L, sig: Bytes::new(0),
+  }, d2_sk), "r3_rev")
+  match apply_roster_entry(rs2, r3_rev_seq, chains) {
+    Err(CoreError::DeviceRevoked(_)) => ()
+    _ => debug_assert(false, "revoked actor_keychain_seq must fail even with backdated created_at_ms")
+  }
+}
+
+test "struct2 verify_envelope_historical enforces outer bindings, via_link_id, and epoch intervals" {
+  let t0 = 1797900000000L
+  let ch = "55555555-5555-4555-8555-555555555555"
+  let u1 = "11111111-1111-4111-8111-111111111111"
+  let u2 = "22222222-2222-4222-8222-222222222222"
+  let u_out = "99999999-9999-4999-8999-999999999999"
+  let (d1, d1_sk, _, _) = make_device("33333333-3333-4333-8333-333333333331", "D1", Platform::NativeMacos, HwPresence::SecureEnclave, 910, t0)
+  let (d2, d2_sk, _, _) = make_device("33333333-3333-4333-8333-333333333332", "D2", Platform::NativeLinux, HwPresence::OsKeyring, 920, t0)
+  let (d_out, d_out_sk, _, _) = make_device("33333333-3333-4333-8333-333333333339", "DO", Platform::NativeLinux, HwPresence::OsKeyring, 930, t0)
+  let bk1 = must_core(derive_backup_keys(tseed(940)), "bk1")
+  let bk2 = must_core(derive_backup_keys(tseed(941)), "bk2")
+  let bk3 = must_core(derive_backup_keys(tseed(942)), "bk3")
+  let p1 = must_core(init_person_chain(must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(d1),
+    revoked_device_id: None, pk_recovery: Some(bk1.pk_recovery), pk_backup_box: Some(bk1.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d1.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "g1")), "p1")
+  let p2 = must_core(init_person_chain(must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(d2),
+    revoked_device_id: None, pk_recovery: Some(bk2.pk_recovery), pk_backup_box: Some(bk2.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d2.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, d2_sk), "g2")), "p2")
+  let p_out = must_core(init_person_chain(must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(d_out),
+    revoked_device_id: None, pk_recovery: Some(bk3.pk_recovery), pk_backup_box: Some(bk3.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d_out.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, d_out_sk), "go")), "po")
+  let chains = [
+    VerifiedMemberChain::{ user_id: u1, chain: p1 },
+    VerifiedMemberChain::{ user_id: u2, chain: p2 },
+    VerifiedMemberChain::{ user_id: u_out, chain: p_out },
+  ]
+  let r0 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), channel_kind: Some(ChannelKind::Chat), member_user_id: Some(u1), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 1L, tseed(951)), "c1")) },
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "r0")
+  let s0 = must_core(init_roster(ch, r0, chains), "s0")
+  let r1 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 1L, prev_hash: s0.head_hash, kind: RosterEntryKind::MemberAdd,
+    epoch_id: 2L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), member_user_id: Some(u2), member_root_id: Some(p2.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 2L, tseed(952)), "c2")) },
+    created_at_ms: t0 + 10L, sig: Bytes::new(0),
+  }, d1_sk), "r1")
+  let s1 = must_core(apply_roster_entry(s0, r1, chains), "s1")
+  let lid_a = "66666666-6666-4666-8666-666666666661"
+  let lid_b = "66666666-6666-4666-8666-666666666662"
+  let sk_a = tseed(961)
+  let sk_b = tseed(962)
+  let r2 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 2L, prev_hash: s1.head_hash, kind: RosterEntryKind::AgentAdmit,
+    epoch_id: 3L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), link_id: Some(lid_a), pk_agent_sign: Some(must_c(crypto::ed25519_public_key(sk_a), "pka")), pk_agent_box: Some(must_c(crypto::x25519_public_key(tseed(963)), "bxa")), inviter_root_id: Some(p1.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), expires_at_ms: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 3L, tseed(953)), "c3")) },
+    created_at_ms: t0 + 20L, sig: Bytes::new(0),
+  }, d1_sk), "r2")
+  let s2 = must_core(apply_roster_entry(s1, r2, chains), "s2")
+  let r3 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 3L, prev_hash: s2.head_hash, kind: RosterEntryKind::AgentAdmit,
+    epoch_id: 4L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), link_id: Some(lid_b), pk_agent_sign: Some(must_c(crypto::ed25519_public_key(sk_b), "pkb")), pk_agent_box: Some(must_c(crypto::x25519_public_key(tseed(964)), "bxb")), inviter_root_id: Some(p1.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), expires_at_ms: None, epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 4L, tseed(954)), "c4")) },
+    created_at_ms: t0 + 30L, sig: Bytes::new(0),
+  }, d1_sk), "r3")
+  let s3 = must_core(apply_roster_entry(s2, r3, chains), "s3")
+  let r4 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 4L, prev_hash: s3.head_hash, kind: RosterEntryKind::MemberRemove,
+    epoch_id: 5L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), member_user_id: Some(u2), member_root_id: Some(p2.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 5L, tseed(955)), "c5")) },
+    created_at_ms: t0 + 40L, sig: Bytes::new(0),
+  }, d1_sk), "r4")
+  let s4 = must_core(apply_roster_entry(s3, r4, chains), "s4")
+  let r5 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 5L, prev_hash: s4.head_hash, kind: RosterEntryKind::AgentKick,
+    epoch_id: 6L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), link_id: Some(lid_a), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 6L, tseed(956)), "c6")) },
+    created_at_ms: t0 + 50L, sig: Bytes::new(0),
+  }, d1_sk), "r5")
+  let s5 = must_core(apply_roster_entry(s4, r5, chains), "s5")
+
+  let sign_env = fn(ep : Int64, mid : String, sk : SenderKind, sroot : Bytes, sid : String, via : Option[String], sk_b : Bytes) -> EnvelopeInner {
+    let base = EnvelopeInner::{
+      proto_v: 1, channel_id: ch, epoch_id: ep, roster_head_hash: s5.head_hash,
+      prev_channel_msg_hash: zero_32(), sender_kind: sk, sender_root_id: sroot,
+      sender_id: sid, via_link_id: via, sender_seq: 1L, client_msg_id: mid,
+      msg_type: MsgType::Text, body_json: "{\"text\":\"hi\"}", created_at_ms: t0 + 100L, sig: Bytes::new(0),
+    }
+    let sig = must_c(crypto::ed25519_sign(sk_b, must_core(envelope_sig_input(base), "env in")), "env sig")
+    EnvelopeInner::{ ..base, sig: sig }
+  }
+  let mid1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
+  let mid2 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2"
+
+  // Valid historical member (u2 in epoch 3, removed in epoch 5)
+  let e_u2_ep3 = sign_env(3L, mid1, SenderKind::Human, p2.root_id, d2.device_id, None, d2_sk)
+  let dec_rt = must_core(envelope_inner_from_cbor_bytes(must_core(envelope_inner_to_cbor_bytes(e_u2_ep3, true), "enc")), "dec")
+  must_core(verify_envelope_historical(ch, 3L, mid1, dec_rt, s5, chains), "u2 valid in epoch 3")
+  // Swapped outer client_msg_id & epoch_id rejected
+  debug_assert(verify_envelope_historical(ch, 3L, mid2, e_u2_ep3, s5, chains).is_err(), "swapped outer client_msg_id must fail")
+  debug_assert(verify_envelope_historical(ch, 4L, mid1, e_u2_ep3, s5, chains).is_err(), "swapped outer epoch_id must fail")
+  // Removed member in epoch 5 rejected
+  let e_u2_ep5 = sign_env(5L, mid1, SenderKind::Human, p2.root_id, d2.device_id, None, d2_sk)
+  debug_assert(verify_envelope_historical(ch, 5L, mid1, e_u2_ep5, s5, chains).is_err(), "removed u2 rejected in epoch 5")
+  // Out-of-roster human rejected even when chain is passed
+  let e_out = sign_env(4L, mid1, SenderKind::Human, p_out.root_id, d_out.device_id, None, d_out_sk)
+  debug_assert(verify_envelope_historical(ch, 4L, mid1, e_out, s5, chains).is_err(), "non-member human must fail")
+  // Agent A impersonating B via via_link_id=A, sender_id=B rejected
+  let e_imp = sign_env(4L, mid1, SenderKind::Agent, zero_32(), lid_b, Some(lid_a), sk_a)
+  debug_assert(verify_envelope_historical(ch, 4L, mid1, e_imp, s5, chains).is_err(), "agent via_link_id mismatch must fail")
+  // Agent A missing via_link_id rejected in both strict and historical
+  let e_novia = sign_env(4L, mid1, SenderKind::Agent, zero_32(), lid_a, None, sk_a)
+  debug_assert(verify_envelope_historical(ch, 4L, mid1, e_novia, s5, chains).is_err(), "agent missing via_link_id must fail")
+  debug_assert(verify_envelope_sender(e_novia, s5, chains, t0 + 100L).is_err(), "verify_envelope_sender must require via_link_id")
+  // Agent A valid in epoch 4 (admitted 3, kicked 6), rejected in epoch 2 (pre-admit) and 6 (post-kick)
+  let e_a_ep4 = sign_env(4L, mid1, SenderKind::Agent, zero_32(), lid_a, Some(lid_a), sk_a)
+  must_core(verify_envelope_historical(ch, 4L, mid1, e_a_ep4, s5, chains), "agent A valid in epoch 4")
+  let e_a_ep2 = sign_env(2L, mid1, SenderKind::Agent, zero_32(), lid_a, Some(lid_a), sk_a)
+  debug_assert(verify_envelope_historical(ch, 2L, mid1, e_a_ep2, s5, chains).is_err(), "agent A rejected before admit")
+  let e_a_ep6 = sign_env(6L, mid1, SenderKind::Agent, zero_32(), lid_a, Some(lid_a), sk_a)
+  debug_assert(verify_envelope_historical(ch, 6L, mid1, e_a_ep6, s5, chains).is_err(), "agent A rejected after kick")
+}
+
+test "init_roster creator binding, duplicate member.add, and member.remove all roots" {
+  let t0 = 1797900000000L
+  let ch = "77777777-7777-4777-8777-777777777777"
+  let u1 = "11111111-1111-4111-8111-111111111111"
+  let u2 = "22222222-2222-4222-8222-222222222222"
+  let u3 = "33333333-3333-4333-8333-333333333333"
+  let fake_alias = "99999999-9999-4999-8999-999999999999"
+  let (d1, d1_sk, _, _) = make_device("44444444-4444-4444-8444-444444444441", "D1", Platform::NativeMacos, HwPresence::SecureEnclave, 1010, t0)
+  let (d2, d2_sk, _, _) = make_device("44444444-4444-4444-8444-444444444442", "D2", Platform::NativeLinux, HwPresence::OsKeyring, 1020, t0)
+  let (d3, d3_sk, _, _) = make_device("44444444-4444-4444-8444-444444444443", "D3", Platform::NativeLinux, HwPresence::OsKeyring, 1030, t0)
+  let bk1 = must_core(derive_backup_keys(tseed(1040)), "bk1")
+  let bk2 = must_core(derive_backup_keys(tseed(1041)), "bk2")
+  let bk3 = must_core(derive_backup_keys(tseed(1042)), "bk3")
+  let p1 = must_core(init_person_chain(must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(d1),
+    revoked_device_id: None, pk_recovery: Some(bk1.pk_recovery), pk_backup_box: Some(bk1.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d1.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "g1")), "p1")
+  let p2 = must_core(init_person_chain(must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(d2),
+    revoked_device_id: None, pk_recovery: Some(bk2.pk_recovery), pk_backup_box: Some(bk2.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d2.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, d2_sk), "g2")), "p2")
+  let p3 = must_core(init_person_chain(must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(d3),
+    revoked_device_id: None, pk_recovery: Some(bk3.pk_recovery), pk_backup_box: Some(bk3.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d3.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, d3_sk), "g3")), "p3")
+
+  // 1) fake_alias ordered BEFORE creator u1 must still bind strictly to signed member_user_id (u1).
+  let chains_with_alias = [
+    VerifiedMemberChain::{ user_id: fake_alias, chain: p1 },
+    VerifiedMemberChain::{ user_id: u1, chain: p1 },
+    VerifiedMemberChain::{ user_id: u2, chain: p2 },
+    VerifiedMemberChain::{ user_id: u3, chain: p3 },
+  ]
+  let c1 = must_core(compute_epoch_key_commit(ch, 1L, tseed(1051)), "c1")
+  let r0_ok = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), channel_kind: Some(ChannelKind::Chat), member_user_id: Some(u1), member_root_id: Some(p1.root_id), epoch_key_commit: Some(c1) },
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "r0_ok")
+  let s0 = must_core(init_roster(ch, r0_ok, chains_with_alias), "s0")
+  debug_assert(s0.members.length() == 1 && s0.members[0].user_id == u1 && ct_bytes_eq(s0.members[0].root_id, p1.root_id), "init_roster binds to signed creator user_id")
+
+  // Missing, empty, wrong member_user_id, and mismatched member_root_id must all be rejected.
+  let r0_none = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), channel_kind: Some(ChannelKind::Chat), member_user_id: None, epoch_key_commit: Some(c1) },
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "r0_none")
+  debug_assert(init_roster(ch, r0_none, chains_with_alias).is_err(), "missing member_user_id rejected")
+  let r0_empty = RosterEntry::{
+    channel_id: ch, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), channel_kind: Some(ChannelKind::Chat), member_user_id: Some(""), epoch_key_commit: Some(c1) },
+    created_at_ms: t0, sig: Bytes::new(64),
+  }
+  debug_assert(init_roster(ch, r0_empty, chains_with_alias).is_err(), "empty member_user_id rejected")
+  let r0_wrong_uid = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), channel_kind: Some(ChannelKind::Chat), member_user_id: Some(u2), epoch_key_commit: Some(c1) },
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "r0_wrong_uid")
+  debug_assert(init_roster(ch, r0_wrong_uid, chains_with_alias).is_err(), "mismatched member_user_id rejected")
+  let r0_wrong_root = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), channel_kind: Some(ChannelKind::Chat), member_user_id: Some(u1), member_root_id: Some(p2.root_id), epoch_key_commit: Some(c1) },
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, d1_sk), "r0_wrong_root")
+  debug_assert(init_roster(ch, r0_wrong_root, chains_with_alias).is_err(), "mismatched member_root_id rejected")
+
+  // 2) Add u2 (p2), then reject duplicate member.add (same root OR swapped root) and duplicate root (new uid).
+  let r1 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 1L, prev_hash: s0.head_hash, kind: RosterEntryKind::MemberAdd,
+    epoch_id: 2L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), member_user_id: Some(u2), member_root_id: Some(p2.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 2L, tseed(1052)), "c2")) },
+    created_at_ms: t0 + 10L, sig: Bytes::new(0),
+  }, d1_sk), "r1")
+  let s1 = must_core(apply_roster_entry(s0, r1, chains_with_alias), "s1")
+
+  let r2_same = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 2L, prev_hash: s1.head_hash, kind: RosterEntryKind::MemberAdd,
+    epoch_id: 3L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), member_user_id: Some(u2), member_root_id: Some(p2.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 3L, tseed(1053)), "c3")) },
+    created_at_ms: t0 + 20L, sig: Bytes::new(0),
+  }, d1_sk), "r2_same")
+  debug_assert(apply_roster_entry(s1, r2_same, chains_with_alias).is_err(), "duplicate member.add same root rejected")
+
+  let r2_swap = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 2L, prev_hash: s1.head_hash, kind: RosterEntryKind::MemberAdd,
+    epoch_id: 3L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), member_user_id: Some(u2), member_root_id: Some(p3.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 3L, tseed(1053)), "c3")) },
+    created_at_ms: t0 + 20L, sig: Bytes::new(0),
+  }, d1_sk), "r2_swap")
+  debug_assert(apply_roster_entry(s1, r2_swap, [VerifiedMemberChain::{ user_id: u1, chain: p1 }, VerifiedMemberChain::{ user_id: u2, chain: p3 }]).is_err(), "duplicate member.add swapped root rejected")
+
+  let r2_dup_root = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 2L, prev_hash: s1.head_hash, kind: RosterEntryKind::MemberAdd,
+    epoch_id: 3L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), member_user_id: Some(u3), member_root_id: Some(p2.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 3L, tseed(1053)), "c3")) },
+    created_at_ms: t0 + 20L, sig: Bytes::new(0),
+  }, d1_sk), "r2_dup_root")
+  debug_assert(apply_roster_entry(s1, r2_dup_root, [VerifiedMemberChain::{ user_id: u1, chain: p1 }, VerifiedMemberChain::{ user_id: u3, chain: p2 }]).is_err(), "duplicate root rejected")
+
+  // 3) Synthetic legacy state containing two roots for u2 -> member.remove removes ALL entries and closes ALL open history intervals for u2 while keeping u1 and u3 intact.
+  let r2_rm = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 2L, prev_hash: s1.head_hash, kind: RosterEntryKind::MemberRemove,
+    epoch_id: 3L, actor_kind: RosterActorKind::Device, actor_root_id: p1.root_id, actor_id: d1.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), member_user_id: Some(u2), member_root_id: Some(p2.root_id), epoch_key_commit: Some(must_core(compute_epoch_key_commit(ch, 3L, tseed(1054)), "c3rm")) },
+    created_at_ms: t0 + 30L, sig: Bytes::new(0),
+  }, d1_sk), "r2_rm")
+  let dup_state = RosterState::{
+    ..s1,
+    members: [
+      RosterMember::{ user_id: u1, root_id: p1.root_id },
+      RosterMember::{ user_id: u2, root_id: p2.root_id },
+      RosterMember::{ user_id: u2, root_id: tseed(1099) },
+      RosterMember::{ user_id: u3, root_id: p3.root_id },
+    ],
+    member_history: [
+      RosterMemberHistory::{ user_id: u1, root_id: p1.root_id, added_epoch: 1L, removed_epoch: None },
+      RosterMemberHistory::{ user_id: u2, root_id: p2.root_id, added_epoch: 2L, removed_epoch: None },
+      RosterMemberHistory::{ user_id: u2, root_id: tseed(1099), added_epoch: 2L, removed_epoch: None },
+      RosterMemberHistory::{ user_id: u3, root_id: p3.root_id, added_epoch: 2L, removed_epoch: None },
+    ],
+  }
+  let s2_rm = must_core(apply_roster_entry(dup_state, r2_rm, chains_with_alias), "s2_rm")
+  debug_assert(s2_rm.members.length() == 2 && s2_rm.has_member_user(u1) && s2_rm.has_member_user(u3) && !s2_rm.has_member_user(u2), "u1 and distinct u3 remain intact while both u2 roots are removed")
+  debug_assert(!s2_rm.has_member_root(p2.root_id) && !s2_rm.has_member_root(tseed(1099)), "both u2 roots gone")
+  debug_assert(s2_rm.was_member_root_in_epoch(p2.root_id, 2L) && !s2_rm.was_member_root_in_epoch(p2.root_id, 3L), "p2 closed at epoch 3")
+  debug_assert(s2_rm.was_member_root_in_epoch(tseed(1099), 2L) && !s2_rm.was_member_root_in_epoch(tseed(1099), 3L), "second u2 root history closed at epoch 3")
+  debug_assert(s2_rm.was_member_root_in_epoch(p3.root_id, 3L), "distinct u3 history stays open")
+}
+
+test "format_agent_join_command omits --server only for empty or DEFAULT_SERVER_URL" {
+  let tok = "mlk1_example_token_value"
+  debug_assert(format_agent_join_command("", tok) == "monoid-link join " + tok, "empty origin")
+  debug_assert(format_agent_join_command("   ", tok) == "monoid-link join " + tok, "whitespace origin")
+  debug_assert(format_agent_join_command(DEFAULT_SERVER_URL, tok) == "monoid-link join " + tok, "default prod origin")
+  debug_assert(format_agent_join_command("https://link.monoid.build///", tok) == "monoid-link join " + tok, "default trailing slash")
+  debug_assert(format_agent_join_command("HTTPS://LINK.MONOID.BUILD/", tok) == "monoid-link join " + tok, "default uppercase")
+  debug_assert(
+    format_agent_join_command("https://monoid.link", tok) == "monoid-link --server https://monoid.link join " + tok,
+    "alias official origin MUST keep --server until it becomes DEFAULT_SERVER_URL",
+  )
+  debug_assert(
+    format_agent_join_command("https://monoid.link///", tok) == "monoid-link --server https://monoid.link join " + tok,
+    "alias official origin trailing slash keeps --server",
+  )
+  debug_assert(
+    format_agent_join_command("https://staging.example.com/", tok) == "monoid-link --server https://staging.example.com join " + tok,
+    "non-default https origin",
+  )
+  debug_assert(
+    format_agent_join_command("http://127.0.0.1:8787///", tok) == "monoid-link --server http://127.0.0.1:8787 join " + tok,
+    "loopback origin",
+  )
+}
+
+test "service_id_for_server maps only exact official origins to OFFICIAL_SERVICE_ID and rejects empty" {
+  debug_assert(service_id_for_server("") is Err(_), "empty server rejected")
+  debug_assert(service_id_for_server("   ") is Err(_), "whitespace server rejected")
+  let official_inputs = [
+    "https://link.monoid.build",
+    "HTTPS://LINK.MONOID.BUILD///",
+    "https://monoid.link",
+    "HTTPS://MONOID.LINK/",
+  ]
+  for i in 0..<official_inputs.length() {
+    let u = official_inputs[i]
+    match service_id_for_server(u) {
+      Ok(svc) => debug_assert(svc == OFFICIAL_SERVICE_ID, "expected official for " + u + ", got " + svc)
+      Err(e) => panic("expected official for " + u + ", err=" + core_error_message(e))
+    }
+  }
+  let bad_origins = [
+    "https://evil-monoid.link",
+    "https://x.monoid.link",
+    "https://link.monoid.build.evil.example",
+    "http://monoid.link",
+    "https://monoid.link:8443",
+    "http://link.monoid.build",
+    "https://link.monoid.build/sub",
+    "http://127.0.0.1:8787",
+  ]
+  for i in 0..<bad_origins.length() {
+    let u = bad_origins[i]
+    match service_id_for_server(u) {
+      Ok(svc) => {
+        debug_assert(svc != OFFICIAL_SERVICE_ID, "must NOT be official: " + u)
+        debug_assert(svc.length() == 31 && svc.slice(0, 7) == "custom-", "expected custom-<24-hex> for " + u + ", got " + svc)
+        debug_assert(is_valid_service_id(svc), "valid custom service_id: " + svc)
+      }
+      Err(e) => panic("non-official origin should yield custom-*, not Err: " + u + " err=" + core_error_message(e))
+    }
+  }
+}

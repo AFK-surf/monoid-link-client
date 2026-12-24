@@ -1,0 +1,3284 @@
+// Mobile native UI (iOS / Android) for monoid.link.
+// Built strictly on `invar-component` (`mobile_ui` + `mobile_tokens` + `IconStyle::Invar`).
+// - Pure solid floating surfaces ONLY (zero Liquid Glass, zero blur, zero Web controls).
+// - Minimal 5-screen flow: Login, Collab List, Collab Room (>=80% transcript), Face-to-Face, Friends.
+// - 2-tab bottom bar (`协作` / `好友`) with top-right avatar popover for account actions.
+// - >= 44pt iOS / >= 48dp Android hit targets, 390pt zero truncation, 1.3x Dynamic Type safe.
+// - Zero protocol/developer jargon, zero cut controls, zero middle dots (`·`) or pipes (`|`).
+
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn mobile_min_hit(android : Bool) -> Double {
+  if android { 48.0 } else { 44.0 }
+}
+
+fn mobile_tab_index(tab : SurfaceTab) -> Int {
+  match tab {
+    SurfaceTab::Friends => 1
+    _ => 0
+  }
+}
+
+fn scroll_pos_inf() -> Double {
+  Double::from_bits(0x7ff0000000000000L)
+}
+
+/// A room's scroll position, kept outside the view so a rebuild (new message, new state) or leaving the room does not
+/// lose it.
+struct RoomScrollEntry {
+  channel_id : String
+  scroll : view::Scroll
+}
+
+/// The room's own scroll, at the newest message the first time it is opened.
+fn room_scroll_for(
+  entries : signals::Ref[Array[RoomScrollEntry]],
+  channel_id : String,
+) -> view::Scroll {
+  for e in entries.v {
+    if e.channel_id == channel_id {
+      return e.scroll
+    }
+  }
+  let s = view::Scroll::new()
+  s.put(scroll_pos_inf())
+  entries.v.push(RoomScrollEntry::{ channel_id: channel_id, scroll: s })
+  s
+}
+
+/// Follows the newest message once the reader comes to rest at the foot. Resting there is stored as "the foot, however
+/// far that is", so new messages, the keyboard and leaving the room all keep it there; anywhere else is left as it is.
+fn scroll_follows_newest(host : view::View, s : view::Scroll) -> Unit {
+  let pin = fn() -> Unit {
+    signals::untracked(fn() {
+      // (nothing to scroll, or not laid out yet: the kept position stands)
+      if s.reach() > 0.0 && s.at_foot_now() && !s.in_hand() && s.glides_till().is_none() {
+        s.put(scroll_pos_inf())
+      }
+    })
+  }
+  host.reacts(
+    fn() { s.at_foot_now() && !s.in_hand() && s.reach() > 0.0 },
+    fn(at_foot : Bool) -> Unit {
+      if at_foot {
+        match s.glides_till() {
+          Some(t) => {
+            let _ = host.at_moment(t + 1.0, pin)
+          }
+          None => pin()
+        }
+      }
+    },
+  )
+}
+
+fn est_header_text_width(s : String, font_pt : Double) -> Double {
+  let b = s.to_bytes()
+  let n = b.length()
+  let mut i = 0
+  let mut w = 0.0
+  while i < n {
+    let (cp, next_i) = decode_utf8_scalar(b, i)
+    if cp < 128 {
+      w = w + font_pt * 0.58
+    } else {
+      w = w + font_pt * 1.02
+    }
+    i = if next_i > i { next_i } else { i + 1 }
+  }
+  w
+}
+
+fn mobile_room_header_needs_two_lines(
+  hdr_w : Double,
+  is_eph : Bool,
+  peer_name : String,
+  eph_tag : String,
+  status_txt : String,
+  type_scale : Double,
+) -> Bool {
+  if eph_tag == "" && status_txt == "" {
+    return false
+  }
+  if type_scale > 1.1 {
+    return true
+  }
+  let chrome = 4.0 + 44.0 + 6.0 + 8.0 + (if is_eph { 50.0 } else { 0.0 })
+  let avail = hdr_w - chrome
+  if avail <= 0.0 {
+    return true
+  }
+  let mut needed = est_header_text_width(peer_name, 17.5 * type_scale)
+  if eph_tag != "" {
+    needed = needed + 8.0 + est_header_text_width(eph_tag, 12.0 * type_scale) + 14.0
+  }
+  if status_txt != "" {
+    needed = needed + 8.0 + est_header_text_width(status_txt, 12.0 * type_scale)
+  }
+  needed > avail
+}
+
+fn mobile_embedded_exit_bar(parent : view::View, exit_fn : () -> Unit) -> Unit {
+  let _ = mobile_ui::NavBar(
+    parent,
+    leading=fn(ld : view::View) -> Unit {
+      let _ = mobile_ui::IconButton(
+        ld,
+        icon="chevron-left",
+        label=fn() { "返回" },
+        on_press=exit_fn,
+        kind=mobile_ui::IconButtonKind::Plain,
+        tier=mobile_ui::RoundTier::Compact,
+      )
+    },
+    title=fn() { "monoid.link" },
+    mode=mobile_ui::TitleMode::Inline,
+  )
+}
+
+fn mobile_nav_avatar_button(
+  tr : view::View,
+  min_hit : Double,
+  snap_ref : signals::Ref[UiSnapshot],
+  on_open_account : () -> Unit,
+) -> Unit {
+  let _ = tr.box(fn(av_tap : view::View) -> Unit {
+    let _ = av_tap
+      .fixed(min_hit, min_hit)
+      .center()
+      .says(view::Live::Is(Some(view::said(view::Role::Button, label="我的账号"))))
+      .presses(view::Live::Is(true))
+      .on_press(on_open_account)
+    let _ = av_tap.box(fn(disc : view::View) -> Unit {
+      let uname = if snap_ref.v.onboarding.display_name != "" { snap_ref.v.onboarding.display_name } else { "我" }
+      let _ = disc
+        .fixed(30.0, 30.0)
+        .corners(view::Live::Is(Some((15.0, 15.0, 15.0, 15.0))))
+        .center()
+        .ground(view::Live::By(fn() { mobile_tokens::theme(disc).floating }))
+        .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(disc).rule) }))
+      let _ = mobile_ui::Label(
+        disc,
+        text=fn() { initials_of(uname) },
+        style=mobile_tokens::TextStyle::Caption1,
+        weight=600,
+      )
+    })
+  })
+}
+
+fn mobile_tab_title(idx : Int) -> String {
+  if idx == 1 { "好友" } else { "协作" }
+}
+
+fn mobile_labeled_field(
+  parent : view::View,
+  label_text : String,
+  field : ui::Field,
+  placeholder : String,
+) -> Unit {
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.fills_across(view::Live::Is(true)).gap(view::Live::Is(5.0))
+    let _ = mobile_ui::Caption(col, text=fn() { label_text }, ink=mobile_ui::Ink::Secondary)
+    let _ = mobile_ui::TextField(
+      col,
+      field=field,
+      placeholder=fn() { placeholder },
+      label=fn() { label_text },
+    )
+  })
+}
+
+fn mobile_status_pill(
+  parent : view::View,
+  text_fn : () -> String,
+  ink : mobile_ui::Ink,
+) -> view::View {
+  mobile_ui::Surface(
+    parent,
+    kind=mobile_ui::SurfaceKind::Pill,
+    radius=mobile_ui::SurfaceRadius::R(7.0),
+    children=fn(pill : view::View) -> Unit {
+      let _ = pill
+        .padding(view::Live::Is((8.0, 2.5, 8.0, 2.5)))
+        .shrink(view::Live::Is(0.0))
+      let _ = mobile_ui::Caption(pill, text=text_fn, ink=ink)
+    },
+  )
+}
+
+fn mobile_agent_pill_compact(
+  parent : view::View,
+  lnk : ActiveLink,
+  now_ms : Int64,
+  min_hit : Double,
+  on_disconnect : (String, String) -> Unit,
+  preview_only~ : Bool = false,
+) -> Unit {
+  let eff_state = effective_link_state(lnk, now_ms)
+  let online = eff_state == AgentState::Connected
+  let expired = eff_state == AgentState::Expired
+  let show_disc = !preview_only && lnk.owner_is_me && eff_state != AgentState::DisconnectedBlinded
+  let _ = mobile_ui::Surface(
+    parent,
+    kind=mobile_ui::SurfaceKind::Well,
+    radius=mobile_ui::SurfaceRadius::R(10.0),
+    children=fn(pill : view::View) -> Unit {
+      let _ = pill
+        .row(view::Live::Is(true))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((10.0, 3.0, if show_disc { 4.0 } else { 10.0 }, 3.0)))
+        .gap(view::Live::Is(6.0))
+      let _ = pill.box(fn(dot : view::View) -> Unit {
+        let _ = dot
+          .fixed(6.0, 6.0)
+          .shrink(view::Live::Is(0.0))
+          .corners(view::Live::Is(Some((3.0, 3.0, 3.0, 3.0))))
+          .ground(view::Live::By(fn() {
+            let th = mobile_tokens::theme(dot)
+            if online {
+              th.positive
+            } else if expired {
+              th.warning
+            } else {
+              th.ink3
+            }
+          }))
+      })
+      let _ = mobile_ui::Label(
+        pill,
+        text=fn() { link_pill_label(lnk) },
+        style=mobile_tokens::TextStyle::Caption1,
+        weight=500,
+        ink=mobile_ui::Ink::Primary,
+        wrap=true,
+      )
+      if expired {
+        let _ = mobile_ui::Caption(pill, text=fn() { "已过期" }, ink=mobile_ui::Ink::WarningText)
+      }
+      if show_disc {
+        let _ = mobile_ui::Button(
+          pill,
+          label=fn() { "断开" },
+          said_by=fn() { "断开 \{link_pill_label(lnk)}" },
+          kind=mobile_ui::ButtonKind::Destructive,
+          size=mobile_ui::ButtonSize::Xs,
+          on_press=fn() { on_disconnect(lnk.channel_id, lnk.link_id) },
+        )
+          .shrink(view::Live::Is(0.0))
+          .min_height(view::Live::Is(Some(if min_hit > 32.0 { 32.0 } else { min_hit })))
+      }
+    },
+  )
+}
+
+fn mobile_invite_ai_card(
+  parent : view::View,
+  is_persistent : Bool,
+  min_hit : Double,
+  long_term_on : signals::Signal[Bool],
+  agent_name_field : ui::Field,
+  copy_pending : Bool,
+  on_copy_cmd : () -> Unit,
+) -> Unit {
+  let _ = mobile_ui::Surface(
+    parent,
+    kind=mobile_ui::SurfaceKind::Floating,
+    radius=mobile_ui::SurfaceRadius::R(18.0),
+    children=fn(card : view::View) -> Unit {
+      let _ = card
+        .fills_across(view::Live::Is(true))
+        .padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+        .gap(view::Live::Is(12.0))
+        .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(card).rule) }))
+      let _ = card.box(fn(top : view::View) -> Unit {
+        let _ = top
+          .row(view::Live::Is(true))
+          .fills_across(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Start)))
+          .gap(view::Live::Is(10.0))
+        let _ = mobile_ui::Avatar(
+          top,
+          content=fn() { mobile_ui::AvatarContent::Glyph("terminal") },
+          size=mobile_ui::AvatarSize::M,
+          tint=mobile_ui::AvatarTint::Neutral,
+        )
+        let _ = top.box(fn(meta : view::View) -> Unit {
+          let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).gap(view::Live::Is(2.0))
+          let _ = mobile_ui::Label(meta, text=fn() { "把你的 AI 拉进来" }, style=mobile_tokens::TextStyle::Headline, weight=600, wrap=true)
+          let _ = mobile_ui::Footnote(meta, text=fn() { "复制命令发给你的 AI，它就能进来一起干活。" }, ink=mobile_ui::Ink::Secondary)
+        })
+      })
+      mobile_labeled_field(card, "AI 名称（可选）", agent_name_field, default_agent_label())
+      if is_persistent {
+        let _ = mobile_ui::Surface(
+          card,
+          kind=mobile_ui::SurfaceKind::Well,
+          radius=mobile_ui::SurfaceRadius::R(12.0),
+          children=fn(trow : view::View) -> Unit {
+            let _ = trow
+              .row(view::Live::Is(true))
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((12.0, 6.0, 10.0, 6.0)))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = trow.box(fn(tl : view::View) -> Unit {
+              let _ = tl.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+              let _ = mobile_ui::Label(tl, text=fn() { "长期连接" }, style=mobile_tokens::TextStyle::Subheadline, weight=500)
+            })
+            let _ = mobile_ui::Toggle(
+              trow,
+              label=fn() { "长期连接" },
+              on=fn() { long_term_on.get() },
+              on_change=fn(v : Bool) { long_term_on.set(v) },
+            )
+          },
+        )
+      }
+      let _ = mobile_ui::Button(
+        card,
+        label=fn() { if copy_pending { "正在生成接入命令…" } else { "复制接入命令" } },
+        kind=if copy_pending { mobile_ui::ButtonKind::Secondary } else { mobile_ui::ButtonKind::Ink },
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        icon="copy",
+        disabled=fn() { copy_pending },
+        on_press=on_copy_cmd,
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+    },
+  )
+}
+
+fn mobile_message_item(parent : view::View, m : ChatMessage) -> Unit {
+  if m.join_divider_before != "" {
+    let _ = parent.box(fn(div : view::View) -> Unit {
+      let _ = div
+        .fills_across(view::Live::Is(true))
+        .padding(view::Live::Is((8.0, 4.0, 8.0, 4.0)))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = mobile_ui::Caption(
+        div,
+        text=fn() { m.join_divider_before },
+        ink=mobile_ui::Ink::Tertiary,
+        centered=true,
+      )
+    })
+  }
+  match m.speaker_role {
+    SpeakerRole::MyHuman => {
+      let _ = parent.box(fn(wrap_v : view::View) -> Unit {
+        let _ = wrap_v
+          .fills_across(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::End)))
+          .gap(view::Live::Is(4.0))
+        let _ = mobile_ui::Caption(
+          wrap_v,
+          text=fn() { "\{m.speaker_name}  \{m.time_label}" },
+          ink=mobile_ui::Ink::Tertiary,
+          tabular=true,
+        )
+        let _ = wrap_v.box(fn(bub : view::View) -> Unit {
+          let _ = bub
+            .max_width(view::Live::Is(Some(300.0)))
+            .corners(view::Live::Is(Some((18.0, 18.0, 18.0, 18.0))))
+            .padding(view::Live::Is((14.0, 10.0, 14.0, 10.0)))
+            .ground(view::Live::By(fn() { mobile_tokens::theme(bub).ink }))
+          let _ = mobile_ui::Label(
+            bub,
+            text=fn() { m.body },
+            style=mobile_tokens::TextStyle::Body,
+            ink_by=fn() { mobile_tokens::theme(bub).canvas },
+            wrap=true,
+          )
+        })
+      })
+    }
+    SpeakerRole::PeerHuman => {
+      let _ = parent.box(fn(wrap_v : view::View) -> Unit {
+        let _ = wrap_v
+          .fills_across(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Start)))
+          .gap(view::Live::Is(4.0))
+        let _ = mobile_ui::Caption(
+          wrap_v,
+          text=fn() { "\{m.speaker_name}  \{m.time_label}" },
+          ink=mobile_ui::Ink::Tertiary,
+          tabular=true,
+        )
+        let _ = mobile_ui::Surface(
+          wrap_v,
+          kind=mobile_ui::SurfaceKind::Pill,
+          radius=mobile_ui::SurfaceRadius::R(18.0),
+          children=fn(bub : view::View) -> Unit {
+            let _ = bub
+              .max_width(view::Live::Is(Some(300.0)))
+              .padding(view::Live::Is((14.0, 10.0, 14.0, 10.0)))
+            let _ = mobile_ui::Body(bub, text=fn() { m.body })
+          },
+        )
+      })
+    }
+    SpeakerRole::MyAgent => {
+      let _ = parent.box(fn(wrap_v : view::View) -> Unit {
+        let _ = wrap_v
+          .fills_across(view::Live::Is(true))
+          .padding(view::Live::Is((36.0, 0.0, 0.0, 0.0)))
+        let _ = mobile_ui::Surface(
+          wrap_v,
+          kind=mobile_ui::SurfaceKind::Well,
+          radius=mobile_ui::SurfaceRadius::R(18.0),
+          children=fn(card : view::View) -> Unit {
+            let _ = card
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
+              .gap(view::Live::Is(6.0))
+              .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(card).rule) }))
+            let _ = card.box(fn(hdr : view::View) -> Unit {
+              let _ = hdr
+                .row(view::Live::Is(true))
+                .fills_across(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Start)))
+                .gap(view::Live::Is(8.0))
+              let _ = mobile_ui::Avatar(
+                hdr,
+                content=fn() { mobile_ui::AvatarContent::Glyph("terminal") },
+                size=mobile_ui::AvatarSize::S,
+                tint=mobile_ui::AvatarTint::Neutral,
+              )
+              let _ = hdr.box(fn(meta : view::View) -> Unit {
+                let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).gap(view::Live::Is(1.0))
+                let _ = mobile_ui::Label(
+                  meta,
+                  text=fn() { m.speaker_name },
+                  style=mobile_tokens::TextStyle::Subheadline,
+                  weight=500,
+                  ink=mobile_ui::Ink::Primary,
+                  wrap=true,
+                )
+                let _ = mobile_ui::Caption(
+                  meta,
+                  text=fn() {
+                    if m.agent_status_tag != "" {
+                      "\{m.agent_status_tag}  \{m.time_label}"
+                    } else {
+                      m.time_label
+                    }
+                  },
+                  ink=if m.agent_status_tag == "已完成" { mobile_ui::Ink::PositiveText } else { mobile_ui::Ink::Secondary },
+                  tabular=true,
+                )
+              })
+            })
+            let _ = mobile_ui::Body(card, text=fn() { m.body })
+          },
+        )
+      })
+    }
+    SpeakerRole::PeerAgent => {
+      let _ = parent.box(fn(wrap_v : view::View) -> Unit {
+        let _ = wrap_v
+          .fills_across(view::Live::Is(true))
+          .padding(view::Live::Is((0.0, 0.0, 36.0, 0.0)))
+        let _ = mobile_ui::Surface(
+          wrap_v,
+          kind=mobile_ui::SurfaceKind::Floating,
+          radius=mobile_ui::SurfaceRadius::R(18.0),
+          children=fn(card : view::View) -> Unit {
+            let _ = card
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
+              .gap(view::Live::Is(6.0))
+              .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(card).rule) }))
+            let _ = card.box(fn(hdr : view::View) -> Unit {
+              let _ = hdr
+                .row(view::Live::Is(true))
+                .fills_across(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Start)))
+                .gap(view::Live::Is(8.0))
+              let _ = mobile_ui::Avatar(
+                hdr,
+                content=fn() { mobile_ui::AvatarContent::Glyph("bot") },
+                size=mobile_ui::AvatarSize::S,
+                tint=mobile_ui::AvatarTint::Accent,
+              )
+              let _ = hdr.box(fn(meta : view::View) -> Unit {
+                let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).gap(view::Live::Is(1.0))
+                let _ = mobile_ui::Label(
+                  meta,
+                  text=fn() { m.speaker_name },
+                  style=mobile_tokens::TextStyle::Subheadline,
+                  weight=500,
+                  ink=mobile_ui::Ink::Primary,
+                  wrap=true,
+                )
+                let _ = mobile_ui::Caption(
+                  meta,
+                  text=fn() {
+                    if m.agent_status_tag != "" {
+                      "\{m.agent_status_tag}  \{m.time_label}"
+                    } else {
+                      m.time_label
+                    }
+                  },
+                  ink=if m.agent_status_tag == "已完成" { mobile_ui::Ink::PositiveText } else { mobile_ui::Ink::Secondary },
+                  tabular=true,
+                )
+              })
+            })
+            let _ = mobile_ui::Body(card, text=fn() { m.body })
+          },
+        )
+      })
+    }
+    SpeakerRole::SystemNote => {
+      let _ = parent.box(fn(sys : view::View) -> Unit {
+        let _ = sys.fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = mobile_ui::Caption(sys, text=fn() { m.body }, ink=mobile_ui::Ink::Tertiary, centered=true)
+      })
+    }
+  }
+}
+
+fn mobile_empty_rooms_view(
+  parent : view::View,
+  min_hit : Double,
+  on_open_face_to_face : () -> Unit,
+  on_go_friends : () -> Unit,
+) -> Unit {
+  let _ = parent.box(fn(pad : view::View) -> Unit {
+    let _ = pad.padding(view::Live::Is((16.0, 12.0, 16.0, 16.0))).gap(view::Live::Is(12.0))
+    let _ = mobile_ui::Surface(
+      pad,
+      kind=mobile_ui::SurfaceKind::Floating,
+      radius=mobile_ui::SurfaceRadius::R(20.0),
+      children=fn(card : view::View) -> Unit {
+        let _ = card
+          .fills_across(view::Live::Is(true))
+          .padding(view::Live::Is((18.0, 18.0, 18.0, 18.0)))
+          .gap(view::Live::Is(12.0))
+          .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(card).rule) }))
+        let _ = mobile_ui::Label(card, text=fn() { "当面一起用" }, style=mobile_tokens::TextStyle::Title3, weight=600, wrap=true)
+        let _ = mobile_ui::Footnote(card, text=fn() { "扫一扫或输入完整配对码，先不加好友，马上开始。" }, ink=mobile_ui::Ink::Secondary)
+        let _ = mobile_ui::PairingCode(
+          card,
+          label=fn() { "示例完整配对码" },
+          code=fn() { "k7m4-482917" },
+          peer=fn() { "5 分钟内有效" },
+        )
+        let _ = mobile_ui::Button(
+          card,
+          label=fn() { "当面一起用" },
+          kind=mobile_ui::ButtonKind::Ink,
+          size=mobile_ui::ButtonSize::L,
+          fill=true,
+          icon="link",
+          on_press=on_open_face_to_face,
+        )
+          .min_height(view::Live::Is(Some(min_hit)))
+      },
+    )
+    let _ = mobile_ui::Surface(
+      pad,
+      kind=mobile_ui::SurfaceKind::Well,
+      radius=mobile_ui::SurfaceRadius::R(20.0),
+      children=fn(card : view::View) -> Unit {
+        let _ = card
+          .fills_across(view::Live::Is(true))
+          .padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+          .gap(view::Live::Is(10.0))
+        let _ = mobile_ui::Label(card, text=fn() { "找好友协作" }, style=mobile_tokens::TextStyle::Body, weight=600, wrap=true)
+        let _ = mobile_ui::Footnote(card, text=fn() { "搜 @用户名 或当面扫码加好友，点一下直接开房。" }, ink=mobile_ui::Ink::Secondary)
+        let _ = mobile_ui::Button(
+          card,
+          label=fn() { "找好友协作" },
+          kind=mobile_ui::ButtonKind::Secondary,
+          size=mobile_ui::ButtonSize::M,
+          fill=true,
+          icon="users",
+          on_press=on_go_friends,
+        )
+          .min_height(view::Live::Is(Some(min_hit)))
+      },
+    )
+  })
+}
+
+fn mobile_rooms_list_page(
+  parent : view::View,
+  cur : UiSnapshot,
+  min_hit : Double,
+  clock_ms : Int64,
+  on_open_room : (String) -> Unit,
+  on_open_face_to_face : () -> Unit,
+  on_go_friends : () -> Unit,
+) -> Unit {
+  if cur.onboarding.channels.length() == 0 {
+    mobile_empty_rooms_view(parent, min_hit, on_open_face_to_face, on_go_friends)
+    return ()
+  }
+  let _ = parent.box(fn(pad : view::View) -> Unit {
+    let _ = pad.padding(view::Live::Is((16.0, 8.0, 16.0, 16.0))).gap(view::Live::Is(12.0))
+    // Top 2 straightforward entries
+    let _ = pad.box(fn(qrow : view::View) -> Unit {
+      let _ = qrow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+      let _ = qrow.box(fn(b1 : view::View) -> Unit {
+        let _ = b1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = mobile_ui::Button(
+          b1,
+          label=fn() { "当面一起用" },
+          kind=mobile_ui::ButtonKind::Ink,
+          size=mobile_ui::ButtonSize::M,
+          fill=true,
+          icon="link",
+          disabled=fn() { is_offline(cur) },
+          on_press=fn() { if !is_offline(cur) { on_open_face_to_face() } },
+        )
+          .min_height(view::Live::Is(Some(min_hit)))
+      })
+      let _ = qrow.box(fn(b2 : view::View) -> Unit {
+        let _ = b2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = mobile_ui::Button(
+          b2,
+          label=fn() { "找好友协作" },
+          kind=mobile_ui::ButtonKind::Secondary,
+          size=mobile_ui::ButtonSize::M,
+          fill=true,
+          icon="users",
+          disabled=fn() { is_offline(cur) },
+          on_press=fn() { if !is_offline(cur) { on_go_friends() } },
+        )
+          .min_height(view::Live::Is(Some(min_hit)))
+      })
+    })
+    // Flat active collab list (zero group labels, zero filter bar, zero stacked tags)
+    for ch in cur.onboarding.channels {
+      let peer_name = if ch.peer_display_name != "" { ch.peer_display_name } else { ch.channel_name }
+      let status_txt = room_status_summary(cur, ch, clock_ms)
+      let preview = room_latest_preview(cur, ch.channel_id)
+      let _ = mobile_ui::Surface(
+        pad,
+        kind=mobile_ui::SurfaceKind::Floating,
+        radius=mobile_ui::SurfaceRadius::R(16.0),
+        children=fn(card : view::View) -> Unit {
+          let _ = card
+            .row(view::Live::Is(true))
+            .fills_across(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Start)))
+            .padding(view::Live::Is((14.0, 12.0, 12.0, 12.0)))
+            .gap(view::Live::Is(12.0))
+            .min_height(view::Live::Is(Some(min_hit)))
+            .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(card).rule) }))
+            .says(view::Live::Is(Some(view::said(view::Role::Button, label=peer_name))))
+            .presses(view::Live::Is(true))
+            .on_press(fn() { on_open_room(ch.channel_id) })
+          let _ = mobile_ui::Avatar(
+            card,
+            content=fn() { mobile_ui::AvatarContent::Initials(initials_of(peer_name)) },
+            size=mobile_ui::AvatarSize::M,
+            tint=mobile_ui::AvatarTint::Neutral,
+          )
+          let _ = card.box(fn(meta : view::View) -> Unit {
+            let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(3.0))
+            let _ = meta.box(fn(top : view::View) -> Unit {
+              let _ = top.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+              let _ = mobile_ui::Label(top, text=fn() { peer_name }, style=mobile_tokens::TextStyle::Body, weight=600)
+              let _ = top.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+              if status_txt != "" {
+                let _ = mobile_ui::Caption(top, text=fn() { status_txt }, ink=mobile_ui::Ink::Secondary, tabular=true)
+              }
+            })
+            let eph_tag = ephemeral_room_badge_label(ch, clock_ms, short=true)
+            if eph_tag != "" {
+              let _ = meta.box(fn(tag_row : view::View) -> Unit {
+                let _ = tag_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                let _ = mobile_ui::Surface(
+                  tag_row,
+                  kind=mobile_ui::SurfaceKind::Well,
+                  radius=mobile_ui::SurfaceRadius::Capsule,
+                  children=fn(pill : view::View) -> Unit {
+                    let _ = pill.padding(view::Live::Is((8.0, 2.0, 8.0, 2.0)))
+                    let _ = mobile_ui::Caption(pill, text=fn() { eph_tag }, ink=mobile_ui::Ink::WarningText, tabular=true)
+                  },
+                )
+              })
+            }
+            let _ = mobile_ui::Label(
+              meta,
+              text=fn() { preview },
+              style=mobile_tokens::TextStyle::Footnote,
+              ink=mobile_ui::Ink::Secondary,
+              wrap=false,
+            )
+          })
+          let _ = card.box(fn(cv : view::View) -> Unit {
+            let _ = cv.height(view::Live::Is(Some(36.0))).shrink(view::Live::Is(0.0)).center()
+            let _ = mobile_ui::Glyph(cv, name="chevron-right", size=16.0, ink=mobile_ui::Ink::Tertiary)
+          })
+        },
+      )
+    }
+  })
+}
+
+fn mobile_room_detail_view(
+  parent : view::View,
+  cur : UiSnapshot,
+  ch : ChannelRecoverability,
+  room_scrolls : signals::Ref[Array[RoomScrollEntry]],
+  min_hit : Double,
+  message_field : ui::Field,
+  agent_name_field : ui::Field,
+  pending_invite_copy_cid : String,
+  long_term_on : signals::Signal[Bool],
+  on_back : () -> Unit,
+  on_send_message : () -> Unit,
+  on_open_room_menu : () -> Unit,
+  on_copy_invite_inline : (ChannelRecoverability, Bool) -> Unit,
+  on_request_disconnect : (String, String) -> Unit,
+  on_promote_channel : (String) -> Unit,
+  clock_ms : Int64,
+  type_scale~ : Double = 1.0,
+) -> Unit {
+  let is_eph = ch.mode == ChannelMode::Ephemeral
+  let peer_name = if ch.peer_display_name != "" { ch.peer_display_name } else { ch.channel_name }
+  let status_txt = room_status_summary(cur, ch, clock_ms)
+  let eph_tag = ephemeral_room_badge_label(ch, clock_ms)
+  let rs = room_scroll_for(room_scrolls, ch.channel_id)
+  let present_links : Array[ActiveLink] = []
+  for l in cur.links {
+    if !l.is_app_link && l.channel_id == ch.channel_id && l.state != AgentState::DisconnectedBlinded {
+      present_links.push(l)
+    }
+  }
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col
+      .fill()
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::By(fn() {
+        let kb = col.keyboard_inset()
+        (0.0, 0.0, 0.0, if kb > 0.0 { kb } else { 0.0 })
+      }))
+      .ground(view::Live::By(fn() { mobile_tokens::theme(col).canvas }))
+    // 1. Adaptive top bar (switches to 2 lines whenever single line would squeeze peer_name)
+    let hdr_w = signals::signal(390.0)
+    let _ = col.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr
+        .row(view::Live::Is(true))
+        .fills_across(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::By(fn() { (4.0, mobile_tokens::safe_top(hdr) + 4.0, 8.0, 4.0) }))
+        .gap(view::Live::Is(6.0))
+        .shrink(view::Live::Is(0.0))
+        .ground(view::Live::By(fn() { mobile_tokens::theme(hdr).canvas }))
+        .on_layout(fn(_x : Double, _y : Double, w : Double, _h : Double) -> Unit {
+          if w > 0.0 && (w - hdr_w.untracked()).abs() >= 1.0 {
+            hdr_w.set(w)
+          }
+        })
+      let _ = mobile_ui::IconButton(
+        hdr,
+        icon="chevron-left",
+        label=fn() { "返回" },
+        on_press=on_back,
+        kind=mobile_ui::IconButtonKind::Plain,
+        tier=mobile_ui::RoundTier::Compact,
+      )
+      let _ = hdr.box(fn(tbox : view::View) -> Unit {
+        let _ = tbox
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(0.0)))
+        let _ = tbox.switch_by(
+          fn() {
+            if mobile_room_header_needs_two_lines(hdr_w.get(), is_eph, peer_name, eph_tag, status_txt, type_scale) {
+              1
+            } else {
+              0
+            }
+          },
+          fn(inner_t : view::View, two_line : Int) -> Unit {
+            if two_line == 1 {
+              let _ = inner_t
+                .fills_across(view::Live::Is(true))
+                .gap(view::Live::Is(3.0))
+              let _ = mobile_ui::Label(inner_t, text=fn() { peer_name }, style=mobile_tokens::TextStyle::Body, weight=600)
+              let _ = inner_t.box(fn(sub : view::View) -> Unit {
+                let _ = sub
+                  .row(view::Live::Is(true))
+                  .fills_across(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .gap(view::Live::Is(6.0))
+                if eph_tag != "" {
+                  let _ = mobile_ui::Surface(
+                    sub,
+                    kind=mobile_ui::SurfaceKind::Well,
+                    radius=mobile_ui::SurfaceRadius::Capsule,
+                    children=fn(pill : view::View) -> Unit {
+                      let _ = pill.padding(view::Live::Is((7.0, 2.0, 7.0, 2.0))).shrink(view::Live::Is(0.0))
+                      let _ = mobile_ui::Caption(pill, text=fn() { eph_tag }, ink=mobile_ui::Ink::WarningText, tabular=true)
+                    },
+                  )
+                }
+                if status_txt != "" {
+                  let _ = mobile_ui::Caption(sub, text=fn() { status_txt }, ink=mobile_ui::Ink::Secondary, tabular=true)
+                }
+              })
+            } else {
+              let _ = inner_t
+                .row(view::Live::Is(true))
+                .fills_across(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(8.0))
+              let _ = mobile_ui::Label(inner_t, text=fn() { peer_name }, style=mobile_tokens::TextStyle::Body, weight=600)
+              if eph_tag != "" {
+                let _ = mobile_ui::Surface(
+                  inner_t,
+                  kind=mobile_ui::SurfaceKind::Well,
+                  radius=mobile_ui::SurfaceRadius::Capsule,
+                  children=fn(pill : view::View) -> Unit {
+                    let _ = pill.padding(view::Live::Is((7.0, 2.0, 7.0, 2.0)))
+                    let _ = mobile_ui::Caption(pill, text=fn() { eph_tag }, ink=mobile_ui::Ink::WarningText, tabular=true)
+                  },
+                )
+              }
+              if status_txt != "" {
+                let _ = mobile_ui::Caption(inner_t, text=fn() { status_txt }, ink=mobile_ui::Ink::Secondary, tabular=true)
+              }
+            }
+          },
+        )
+      })
+      if is_eph {
+        let _ = mobile_ui::IconButton(
+          hdr,
+          icon="more-horizontal",
+          label=fn() { "更多操作" },
+          on_press=on_open_room_menu,
+          kind=mobile_ui::IconButtonKind::Plain,
+          tier=mobile_ui::RoundTier::Compact,
+        )
+      }
+    })
+    // 2. Thin AI online pill bar (only when AIs are present)
+    if present_links.length() > 0 {
+      let _ = col.box(fn(ag_strip : view::View) -> Unit {
+        let _ = ag_strip
+          .row(view::Live::Is(true))
+          .fills_across(view::Live::Is(true))
+          .shrink(view::Live::Is(0.0))
+          .padding(view::Live::Is((12.0, 2.0, 12.0, 6.0)))
+          .gap(view::Live::Is(6.0))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        for l in present_links {
+          mobile_agent_pill_compact(ag_strip, l, clock_ms, min_hit, on_request_disconnect)
+        }
+      })
+    }
+    if is_offline(cur) {
+      mobile_offline_banner(col, 12.0, 4.0, 6.0)
+    }
+    if is_eph && ch.promote_state == PromoteState::PendingByPeer {
+      let _ = col.box(fn(pb : view::View) -> Unit {
+        let _ = pb.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((12.0, 2.0, 12.0, 6.0)))
+        let _ = mobile_ui::Banner(
+          pb,
+          title=fn() { "对方想长期保留这段协作" },
+          text=fn() { "临时接入的 AI 不会变成常驻。" },
+          tone=mobile_ui::NoticeTone::Info,
+          action=(fn() { "同意" }, fn() { on_promote_channel(ch.channel_id) }),
+        )
+      })
+    }
+    let _ = col.box(fn(div : view::View) -> Unit {
+      let _ = div.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(0.5))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { mobile_tokens::theme(div).rule }))
+    })
+    // 3. Scrollable live transcript (>=80% viewport)
+    let my_ai_here = has_my_active_ai(cur, ch.channel_id, clock_ms)
+    let mut has_room_msgs = false
+    for m in cur.messages {
+      if m.channel_id == ch.channel_id {
+        has_room_msgs = true
+        break
+      }
+    }
+    let _ = col.box(fn(mid : view::View) -> Unit {
+      let _ = mid.fill().fills_across(view::Live::Is(true))
+      let _ = ui::scroll_box(mid, fn(sc : view::View) -> Unit {
+        let _ = sc.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 10.0, 14.0, 12.0))).gap(view::Live::Is(10.0))
+        if cur.trust_break_alert {
+          let _ = mobile_ui::Banner(
+            sc,
+            title=fn() { "对方身份有变化" },
+            text=fn() { cur.trust_break_detail },
+            tone=mobile_ui::NoticeTone::Danger,
+          )
+        }
+        if cur.fork_alert || cur.gap_alert {
+          let _ = mobile_ui::Banner(
+            sc,
+            title=fn() { "消息顺序异常" },
+            text=fn() { cur.integrity_detail },
+            tone=mobile_ui::NoticeTone::Warning,
+          )
+        }
+        for m in cur.messages {
+          if m.channel_id == ch.channel_id {
+            mobile_message_item(sc, m)
+          }
+        }
+        if !is_offline(cur) && !my_ai_here {
+          mobile_invite_ai_card(
+            sc,
+            ch.mode == ChannelMode::Persistent,
+            min_hit,
+            long_term_on,
+            agent_name_field,
+            pending_invite_copy_cid == ch.channel_id,
+            fn() { on_copy_invite_inline(ch, ch.mode == ChannelMode::Persistent && long_term_on.untracked()) },
+          )
+        }
+      }, scroll=rs, bar=false)
+      scroll_follows_newest(mid, rs)
+    })
+    if is_offline(cur) && !has_room_msgs {
+      let _ = col.box(fn(hint_wrap : view::View) -> Unit {
+        let _ = hint_wrap
+          .fills_across(view::Live::Is(true))
+          .shrink(view::Live::Is(0.0))
+          .padding(view::Live::Is((16.0, 6.0, 16.0, 8.0)))
+        let _ = mobile_ui::Footnote(hint_wrap, text=fn() { "联网后显示聊天记录" }, ink=mobile_ui::Ink::Tertiary)
+      })
+    }
+    // 4. Single bottom composer
+    let _ = col.box(fn(div2 : view::View) -> Unit {
+      let _ = div2.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(0.5))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { mobile_tokens::theme(div2).rule }))
+    })
+    let _ = col.box(fn(dock : view::View) -> Unit {
+      let _ = dock
+        .row(view::Live::Is(true))
+        .fills_across(view::Live::Is(true))
+        .shrink(view::Live::Is(0.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::By(fn() {
+          let kb = dock.keyboard_inset()
+          let sb = mobile_tokens::safe_bottom(dock)
+          (12.0, 8.0, 12.0, if kb > 0.0 || sb <= 0.0 { 10.0 } else { sb + 6.0 })
+        }))
+        .gap(view::Live::Is(8.0))
+        .ground(view::Live::By(fn() { mobile_tokens::theme(dock).floating }))
+      let _ = mobile_ui::Surface(
+        dock,
+        kind=mobile_ui::SurfaceKind::Well,
+        radius=mobile_ui::SurfaceRadius::R(22.0),
+        children=fn(fwrap : view::View) -> Unit {
+          let _ = fwrap
+            .grow(view::Live::Is(1.0))
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
+          let _ = mobile_ui::TextField(
+            fwrap,
+            field=message_field,
+            placeholder=fn() { "随时插话指挥 AI…" },
+            style=mobile_ui::FieldStyle::InRow,
+            on_submit=fn() { if !is_offline(cur) { on_send_message() } },
+          )
+        },
+      )
+      let _ = mobile_ui::Button(
+        dock,
+        label=fn() { "发送" },
+        kind=mobile_ui::ButtonKind::Ink,
+        size=mobile_ui::ButtonSize::S,
+        disabled=fn() { is_offline(cur) },
+        on_press=fn() { if !is_offline(cur) { on_send_message() } },
+      )
+        .shrink(view::Live::Is(0.0))
+        .min_height(view::Live::Is(Some(min_hit)))
+        .min_width(view::Live::Is(Some(58.0)))
+    })
+  })
+}
+
+fn mobile_friends_page(
+  parent : view::View,
+  cur : UiSnapshot,
+  min_hit : Double,
+  lookup_field : ui::Field,
+  on_lookup_handle : () -> Unit,
+  on_send_request : (String) -> Unit,
+  on_accept_request : (String, Bool) -> Unit,
+  on_decline_request : (String) -> Unit,
+  on_open_face_to_face_friend : () -> Unit,
+  on_open_friend_detail : (String) -> Unit,
+  on_open_friend_room : (String) -> Unit,
+) -> Unit {
+  let _ = parent.box(fn(pad : view::View) -> Unit {
+    let _ = pad.padding(view::Live::Is((16.0, 8.0, 16.0, 16.0))).gap(view::Live::Is(14.0))
+    // Primary action + direct @username search bar (no duplicate toggle button)
+    let _ = mobile_ui::Button(
+      pad,
+      label=fn() { "当面扫码加好友" },
+      kind=mobile_ui::ButtonKind::Ink,
+      size=mobile_ui::ButtonSize::M,
+      fill=true,
+      icon="camera",
+      on_press=on_open_face_to_face_friend,
+    )
+      .min_height(view::Live::Is(Some(min_hit)))
+    let _ = pad.box(fn(srow : view::View) -> Unit {
+      let _ = srow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = srow.box(fn(sw : view::View) -> Unit {
+        let _ = sw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = mobile_ui::SearchField(
+          sw,
+          field=lookup_field,
+          placeholder=fn() { "输入对方 @用户名" },
+          on_submit=fn(_s : String) { on_lookup_handle() },
+        )
+      })
+      let _ = mobile_ui::Button(
+        srow,
+        label=fn() { "查找" },
+        kind=mobile_ui::ButtonKind::Ink,
+        size=mobile_ui::ButtonSize::S,
+        on_press=on_lookup_handle,
+      )
+        .shrink(view::Live::Is(0.0))
+        .min_height(view::Live::Is(Some(min_hit)))
+        .min_width(view::Live::Is(Some(60.0)))
+    })
+    if cur.lookup_result.found {
+      let lr = cur.lookup_result
+      let _ = mobile_ui::Surface(
+        pad,
+        kind=mobile_ui::SurfaceKind::Floating,
+        radius=mobile_ui::SurfaceRadius::R(16.0),
+        children=fn(card : view::View) -> Unit {
+          let _ = card
+            .fills_across(view::Live::Is(true))
+            .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
+            .gap(view::Live::Is(8.0))
+            .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(card).rule) }))
+          let _ = card.box(fn(top : view::View) -> Unit {
+            let _ = top.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+            let _ = mobile_ui::Avatar(
+              top,
+              content=fn() { mobile_ui::AvatarContent::Initials(initials_of(lr.display_name)) },
+              size=mobile_ui::AvatarSize::M,
+              tint=mobile_ui::AvatarTint::Neutral,
+            )
+            let _ = top.box(fn(meta : view::View) -> Unit {
+              let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).gap(view::Live::Is(1.0))
+              let _ = mobile_ui::Label(meta, text=fn() { lr.display_name }, style=mobile_tokens::TextStyle::Body, weight=500, wrap=true)
+              let _ = mobile_ui::Caption(meta, text=fn() { "@\{lr.handle}" }, ink=mobile_ui::Ink::Secondary)
+            })
+            let _ = mobile_ui::Button(
+              top,
+              label=fn() { "加好友" },
+              kind=mobile_ui::ButtonKind::Secondary,
+              size=mobile_ui::ButtonSize::S,
+              on_press=fn() { on_send_request(lr.user_id) },
+            )
+              .shrink(view::Live::Is(0.0))
+              .min_height(view::Live::Is(Some(min_hit)))
+          })
+          let _ = mobile_ui::Caption(card, text=fn() { handle_unverified_note }, ink=mobile_ui::Ink::Tertiary)
+        },
+      )
+    }
+    // Pending requests strip
+    let incoming : Array[FriendRequest] = []
+    for req in cur.friend_requests {
+      if req.incoming {
+        incoming.push(req)
+      }
+    }
+    if incoming.length() > 0 {
+      let _ = mobile_ui::Caption(pad, text=fn() { "待处理请求" }, ink=mobile_ui::Ink::Secondary)
+      for req in incoming {
+        let _ = mobile_ui::Surface(
+          pad,
+          kind=mobile_ui::SurfaceKind::Floating,
+          radius=mobile_ui::SurfaceRadius::R(16.0),
+          children=fn(card : view::View) -> Unit {
+            let _ = card
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
+              .gap(view::Live::Is(10.0))
+              .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(card).rule) }))
+            let _ = card.box(fn(top : view::View) -> Unit {
+              let _ = top.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+              let _ = mobile_ui::Avatar(
+                top,
+                content=fn() { mobile_ui::AvatarContent::Initials(initials_of(req.display_name)) },
+                size=mobile_ui::AvatarSize::M,
+                tint=mobile_ui::AvatarTint::Accent,
+              )
+              let _ = top.box(fn(meta : view::View) -> Unit {
+                let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).gap(view::Live::Is(1.0))
+                let _ = mobile_ui::Label(meta, text=fn() { req.display_name }, style=mobile_tokens::TextStyle::Body, weight=500, wrap=true)
+                let _ = mobile_ui::Caption(meta, text=fn() { "@\{req.handle}" }, ink=mobile_ui::Ink::Secondary)
+              })
+            })
+            let _ = card.box(fn(acts : view::View) -> Unit {
+              let _ = acts.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+              let _ = acts.box(fn(b1 : view::View) -> Unit {
+                let _ = b1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = mobile_ui::Button(
+                  b1,
+                  label=fn() { "同意" },
+                  kind=mobile_ui::ButtonKind::Ink,
+                  size=mobile_ui::ButtonSize::S,
+                  fill=true,
+                  on_press=fn() { on_accept_request(req.request_id, false) },
+                )
+                  .min_height(view::Live::Is(Some(min_hit)))
+              })
+              let _ = acts.box(fn(b2 : view::View) -> Unit {
+                let _ = b2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = mobile_ui::Button(
+                  b2,
+                  label=fn() { "忽略" },
+                  kind=mobile_ui::ButtonKind::Secondary,
+                  size=mobile_ui::ButtonSize::S,
+                  fill=true,
+                  on_press=fn() { on_decline_request(req.request_id) },
+                )
+                  .min_height(view::Live::Is(Some(min_hit)))
+              })
+            })
+          },
+        )
+      }
+    }
+    // Friends list
+    let _ = mobile_ui::Caption(pad, text=fn() { "好友列表" }, ink=mobile_ui::Ink::Secondary)
+    if cur.friends.length() == 0 {
+      let _ = mobile_ui::Surface(
+        pad,
+        kind=mobile_ui::SurfaceKind::Well,
+        radius=mobile_ui::SurfaceRadius::R(16.0),
+        children=fn(empty : view::View) -> Unit {
+          let _ = empty.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 14.0, 14.0, 14.0))).gap(view::Live::Is(6.0))
+          let _ = mobile_ui::Footnote(empty, text=fn() { "还没有好友，点上方按钮扫码或输入 @用户名查找添加。" }, ink=mobile_ui::Ink::Secondary)
+        },
+      )
+    } else {
+      for fp in cur.friends {
+        let _ = mobile_ui::Surface(
+          pad,
+          kind=mobile_ui::SurfaceKind::Floating,
+          radius=mobile_ui::SurfaceRadius::R(16.0),
+          children=fn(card : view::View) -> Unit {
+            let _ = card
+              .row(view::Live::Is(true))
+              .fills_across(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .padding(view::Live::Is((14.0, 10.0, 10.0, 10.0)))
+              .gap(view::Live::Is(10.0))
+              .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(card).rule) }))
+            let _ = mobile_ui::Avatar(
+              card,
+              content=fn() { mobile_ui::AvatarContent::Initials(initials_of(fp.shown_name())) },
+              size=mobile_ui::AvatarSize::M,
+              tint=if fp.verified { mobile_ui::AvatarTint::Accent } else { mobile_ui::AvatarTint::Neutral },
+            )
+            let _ = card.box(fn(meta : view::View) -> Unit {
+              let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(3.0))
+              let _ = mobile_ui::Label(meta, text=fn() { fp.shown_name() }, style=mobile_tokens::TextStyle::Body, weight=500, wrap=false)
+              let _ = meta.box(fn(sub : view::View) -> Unit {
+                let _ = sub.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                let _ = mobile_status_pill(
+                  sub,
+                  fn() { fp.verification_label() },
+                  if fp.verified { mobile_ui::Ink::PositiveText } else { mobile_ui::Ink::WarningText },
+                )
+              })
+            })
+            let _ = card.box(fn(fbtns : view::View) -> Unit {
+              let _ = fbtns.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).shrink(view::Live::Is(0.0))
+              let _ = mobile_ui::Button(
+                fbtns,
+                label=fn() { "安全码" },
+                kind=mobile_ui::ButtonKind::Secondary,
+                size=mobile_ui::ButtonSize::Xs,
+                on_press=fn() { on_open_friend_detail(fp.user_id) },
+              )
+                .shrink(view::Live::Is(0.0))
+              let _ = mobile_ui::Button(
+                fbtns,
+                label=fn() { "协作" },
+                kind=mobile_ui::ButtonKind::Ink,
+                size=mobile_ui::ButtonSize::Xs,
+                on_press=fn() { on_open_friend_room(fp.user_id) },
+              )
+                .shrink(view::Live::Is(0.0))
+            })
+          },
+        )
+      }
+    }
+  })
+}
+
+fn mobile_offline_banner(parent : view::View, pad_h : Double, pad_t : Double, pad_b : Double) -> Unit {
+  let _ = parent.box(fn(ob : view::View) -> Unit {
+    let _ = ob.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((pad_h, pad_t, pad_h, pad_b)))
+    let _ = mobile_ui::Surface(
+      ob,
+      kind=mobile_ui::SurfaceKind::Well,
+      radius=mobile_ui::SurfaceRadius::R(12.0),
+      children=fn(bar : view::View) -> Unit {
+        let _ = bar
+          .row(view::Live::Is(true))
+          .fills_across(view::Live::Is(true))
+          .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+          .gap(view::Live::Is(7.0))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = mobile_ui::Glyph(bar, name="wifi-off", size=14.0, ink=mobile_ui::Ink::WarningText)
+        let _ = mobile_ui::Label(
+          bar,
+          text=fn() { "网络断开，正在重连" },
+          style=mobile_tokens::TextStyle::Footnote,
+          weight=500,
+          ink=mobile_ui::Ink::WarningText,
+        )
+      },
+    )
+  })
+}
+
+/// The page people see before they are in: a card with the reason and the way on, over an example conversation.
+/// Signing in and confirming the local account are both this page.
+fn mobile_auth_page(
+  parent : view::View,
+  min_hit : Double,
+  on_exit_plugin : Option[() -> Unit],
+  reason : String,
+  actions : (view::View) -> Unit,
+  reason_ink~ : mobile_ui::Ink = mobile_ui::Ink::Danger,
+) -> Unit {
+  let has_exit_bar = on_exit_plugin.is_some()
+  let ex_links = login_example_links()
+  let ex_msgs = login_example_messages()
+  let _ = parent.fill().ground(view::Live::By(fn() { mobile_tokens::theme(parent).canvas }))
+  let _ = ui::scroll_box(parent, fn(ob_root : view::View) -> Unit {
+    let _ = ob_root
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::By(fn() {
+        let top_pad = if has_exit_bar {
+          mobile_tokens::safe_top(ob_root) + mobile_tokens::bar_h + 14.0
+        } else {
+          let st = mobile_tokens::safe_top(ob_root)
+          if st > 0.0 { st + 16.0 } else { 48.0 }
+        }
+        let bot_pad = mobile_tokens::safe_bottom(ob_root) + 24.0
+        (16.0, top_pad, 16.0, bot_pad)
+      }))
+      .gap(view::Live::Is(14.0))
+    // Fixed-height header card, the same in every state (zero jump): what went wrong, then what to do about it.
+    let _ = mobile_ui::Surface(
+      ob_root,
+      kind=mobile_ui::SurfaceKind::Floating,
+      radius=mobile_ui::SurfaceRadius::R(16.0),
+      children=fn(auth_card : view::View) -> Unit {
+        let _ = auth_card
+          .fills_across(view::Live::Is(true))
+          .padding(view::Live::Is((16.0, 14.0, 16.0, 14.0)))
+          .gap(view::Live::Is(10.0))
+          .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(auth_card).rule) }))
+        if !has_exit_bar {
+          let _ = auth_card.box(fn(brand : view::View) -> Unit {
+            let _ = brand.row(view::Live::Is(true)).gap(view::Live::Is(7.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = mobile_ui::Glyph(brand, name="shield-check", size=17.0, ink=mobile_ui::Ink::Primary)
+            let _ = mobile_ui::Label(brand, text=fn() { "monoid.link" }, style=mobile_tokens::TextStyle::Headline, weight=600)
+          })
+        }
+        let _ = mobile_ui::Label(
+          auth_card,
+          text=fn() { "让你的 AI 和对方的 AI 一起干活，你全程看着" },
+          style=mobile_tokens::TextStyle::Footnote,
+          ink=mobile_ui::Ink::Secondary,
+          wrap=true,
+        )
+        let _ = auth_card.box(fn(status_slot : view::View) -> Unit {
+          let _ = status_slot.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(22.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+          if reason != "" {
+            let _ = mobile_ui::Label(
+              status_slot,
+              text=fn() { reason },
+              style=mobile_tokens::TextStyle::Footnote,
+              ink=reason_ink,
+              wrap=true,
+            )
+          }
+        })
+        actions(auth_card)
+      },
+    )
+    // Real room & message preview card clearly labeled as 示例; hugs content height naturally.
+    let _ = mobile_ui::Surface(
+      ob_root,
+      kind=mobile_ui::SurfaceKind::Floating,
+      radius=mobile_ui::SurfaceRadius::R(16.0),
+      children=fn(preview : view::View) -> Unit {
+        let _ = preview
+          .fills_across(view::Live::Is(true))
+          .clip()
+          .edge(view::Live::By(fn() { (0.5, mobile_tokens::theme(preview).rule) }))
+        let _ = preview.box(fn(hdr : view::View) -> Unit {
+          let _ = hdr
+            .row(view::Live::Is(true))
+            .fills_across(view::Live::Is(true))
+            .padding(view::Live::Is((14.0, 11.0, 14.0, 11.0)))
+            .gap(view::Live::Is(8.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = mobile_ui::Label(hdr, text=fn() { "结算接口核对" }, style=mobile_tokens::TextStyle::Body, weight=600)
+          let _ = mobile_ui::Surface(
+            hdr,
+            kind=mobile_ui::SurfaceKind::Well,
+            radius=mobile_ui::SurfaceRadius::Capsule,
+            children=fn(pill : view::View) -> Unit {
+              let _ = pill.padding(view::Live::Is((8.0, 2.0, 8.0, 2.0)))
+              let _ = mobile_ui::Caption(pill, text=fn() { "示例" }, ink=mobile_ui::Ink::Secondary)
+            },
+          )
+        })
+        let _ = preview.box(fn(ag_strip : view::View) -> Unit {
+          let _ = ag_strip
+            .row(view::Live::Is(true))
+            .fills_across(view::Live::Is(true))
+            .padding(view::Live::Is((12.0, 0.0, 12.0, 8.0)))
+            .gap(view::Live::Is(6.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          for l in ex_links {
+            mobile_agent_pill_compact(ag_strip, l, 0L, min_hit, fn(_c : String, _l : String) { () }, preview_only=true)
+          }
+        })
+        let _ = preview.box(fn(div : view::View) -> Unit {
+          let _ = div.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(0.5))).ground(view::Live::By(fn() { mobile_tokens::theme(div).rule }))
+        })
+        let _ = preview.box(fn(list : view::View) -> Unit {
+          let _ = list.fills_across(view::Live::Is(true)).padding(view::Live::Is((18.0, 12.0, 18.0, 16.0))).gap(view::Live::Is(10.0))
+          for m in ex_msgs {
+            mobile_message_item(list, m)
+          }
+        })
+      },
+    )
+  }, bar=false)
+  match on_exit_plugin {
+    Some(exit_fn) => mobile_embedded_exit_bar(parent, exit_fn)
+    None => ()
+  }
+}
+
+fn mobile_login_screen(
+  parent : view::View,
+  min_hit : Double,
+  signing_in : Bool,
+  embedded_mode : Bool,
+  on_exit_plugin : Option[() -> Unit],
+  login_err : String,
+  on_login : () -> Unit,
+  on_cancel_login : () -> Unit,
+) -> Unit {
+  let needs_host_login = embedded_mode && login_err == "请先在 Monoid 中登录"
+  mobile_auth_page(
+    parent,
+    min_hit,
+    on_exit_plugin,
+    if signing_in { "" } else { login_err },
+    fn(auth_card : view::View) -> Unit {
+      if signing_in {
+        let _ = mobile_ui::Button(
+          auth_card,
+          label=fn() { if embedded_mode { "正在用 Monoid 登录…" } else { "正在登录…" } },
+          kind=mobile_ui::ButtonKind::Secondary,
+          size=mobile_ui::ButtonSize::L,
+          fill=true,
+          disabled=fn() { true },
+          on_press=fn() { () },
+        )
+          .min_height(view::Live::Is(Some(min_hit)))
+        if !embedded_mode {
+          let _ = mobile_ui::Button(
+            auth_card,
+            label=fn() { "取消" },
+            kind=mobile_ui::ButtonKind::Text,
+            size=mobile_ui::ButtonSize::M,
+            fill=true,
+            on_press=on_cancel_login,
+          )
+            .min_height(view::Live::Is(Some(min_hit)))
+        }
+      } else {
+        let _ = mobile_ui::Button(
+          auth_card,
+          label=fn() { if login_err != "" && !needs_host_login { "重试登录" } else { "用 Monoid 登录" } },
+          kind=mobile_ui::ButtonKind::Ink,
+          size=mobile_ui::ButtonSize::L,
+          fill=true,
+          on_press=on_login,
+        )
+          .min_height(view::Live::Is(Some(min_hit)))
+      }
+    },
+    reason_ink=if needs_host_login { mobile_ui::Ink::Secondary } else { mobile_ui::Ink::Danger },
+  )
+}
+
+fn mobile_identity_gate_screen(
+  parent : view::View,
+  min_hit : Double,
+  on_exit_plugin : Option[() -> Unit],
+  err_msg : String,
+  on_retry : () -> Unit,
+  on_logout : Option[() -> Unit],
+) -> Unit {
+  mobile_auth_page(parent, min_hit, on_exit_plugin, err_msg, fn(auth_card : view::View) -> Unit {
+    let _ = mobile_ui::Button(
+      auth_card,
+      label=fn() { "重试" },
+      kind=mobile_ui::ButtonKind::Ink,
+      size=mobile_ui::ButtonSize::L,
+      fill=true,
+      on_press=on_retry,
+    )
+      .min_height(view::Live::Is(Some(min_hit)))
+    mobile_logout_text_button(auth_card, min_hit, on_logout)
+  })
+}
+
+/// Signing out of a page with no account menu. Inside Monoid the account is Monoid's, so there is nothing to draw.
+fn mobile_logout_text_button(parent : view::View, min_hit : Double, on_logout : Option[() -> Unit]) -> Unit {
+  match on_logout {
+    Some(logout) => {
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { "退出登录" },
+        kind=mobile_ui::ButtonKind::Text,
+        size=mobile_ui::ButtonSize::M,
+        fill=true,
+        on_press=logout,
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+    }
+    None => ()
+  }
+}
+
+fn mobile_device_recovery_screen(
+  parent : view::View,
+  min_hit : Double,
+  has_exit_bar : Bool,
+  history_recovery_pending : Bool,
+  recovery_input_field : ui::Field,
+  recovery_busy : Bool,
+  recovery_err : String,
+  on_recover : () -> Unit,
+  on_logout : Option[() -> Unit],
+) -> Unit {
+  let _ = parent.fill().ground(view::Live::By(fn() { mobile_tokens::theme(parent).canvas }))
+  let _ = ui::scroll_box(parent, fn(root_v : view::View) -> Unit {
+    let _ = root_v
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::By(fn() {
+        let bar = if has_exit_bar { mobile_tokens::bar_h } else { 0.0 }
+        let kb = root_v.keyboard_inset()
+        let foot = if kb > 0.0 { kb } else { mobile_tokens::safe_bottom(root_v) }
+        (16.0, mobile_tokens::safe_top(root_v) + bar + 14.0, 16.0, foot + 16.0)
+      }))
+      .gap(view::Live::Is(12.0))
+    let _ = mobile_ui::Label(
+      root_v,
+      text=fn() {
+        if history_recovery_pending { "还差一步找回历史协作" } else { "这台设备需要恢复账号" }
+      },
+      style=mobile_tokens::TextStyle::Title3,
+      weight=600,
+      wrap=true,
+    )
+    let _ = mobile_ui::Footnote(
+      root_v,
+      text=fn() {
+        if history_recovery_pending {
+          "这台设备已接入，还差一步找回历史协作，请再输入一次恢复码。"
+        } else {
+          "这个账号在别的设备上用过。输入当时保存的恢复码，就能在这里继续使用。"
+        }
+      },
+      ink=mobile_ui::Ink::Secondary,
+    )
+    let _ = root_v.box(fn(fw : view::View) -> Unit {
+      let _ = fw.fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+      mobile_labeled_field(fw, "恢复码", recovery_input_field, "MRK1-XXXX-...")
+      if recovery_err != "" {
+        let _ = mobile_ui::Banner(
+          fw,
+          title=fn() { "恢复未成功" },
+          text=fn() { recovery_err },
+          tone=mobile_ui::NoticeTone::Danger,
+        )
+      }
+      let _ = mobile_ui::Button(
+        fw,
+        label=fn() { if recovery_busy { "正在恢复…" } else { "恢复并继续" } },
+        kind=if recovery_busy { mobile_ui::ButtonKind::Secondary } else { mobile_ui::ButtonKind::Ink },
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        disabled=fn() { recovery_busy },
+        on_press=on_recover,
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+      let _ = mobile_ui::Footnote(fw, text=fn() { NO_RECOVERY_CODE_HINT }, ink=mobile_ui::Ink::Secondary)
+      mobile_logout_text_button(fw, min_hit, on_logout)
+    })
+  }, bar=false)
+}
+
+fn mobile_sheet_body(
+  parent : view::View,
+  cur : UiSnapshot,
+  active_sheet : ActiveSheet,
+  embedded : Bool,
+  plugin_host : Option[LinkPluginHost],
+  min_hit : Double,
+  dark : signals::Signal[Bool],
+  pair_tab : signals::Signal[Int],
+  pair_mode : signals::Signal[PairMode],
+  pair_code_field : ui::Field,
+  agent_name_field : ui::Field,
+  pending_invite_copy_cid : String,
+  recovery_code_to_save : String,
+  long_term_on : signals::Signal[Bool],
+  selected_channel_id : String,
+  clock_ms : Int64,
+  worker : ui::Worker[Cmd, Ev],
+  on_close : () -> Unit,
+  on_copy : (String) -> Unit,
+  on_confirm_disconnect : (String, String) -> Unit,
+  on_verify_friend : (String, String) -> Unit,
+  on_open_my_card : () -> Unit,
+  on_open_connect_agent : () -> Unit,
+  on_copy_invite_sheet : (String, LinkMode, String) -> Unit,
+  on_add_peer_friend : (String) -> Unit,
+  on_promote_channel : (String) -> Unit,
+  on_open_regen_confirm : () -> Unit,
+  on_confirm_recovery_saved : () -> Unit,
+) -> Unit {
+  let _ = parent.padding(view::Live::Is((16.0, 6.0, 16.0, 20.0))).gap(view::Live::Is(14.0))
+  match active_sheet {
+    ActiveSheet::FaceToFace => {
+      let _ = mobile_ui::Segmented(
+        parent,
+        labels=fn() { ["出示二维码", "输码加入"] },
+        selected=fn() { pair_tab.get() },
+        on_select=fn(k : Int) {
+          let prev = pair_tab.untracked()
+          pair_tab.set(k)
+          if k == 1 && prev != 1 {
+            worker.send(Cmd::CancelFaceToFacePair)
+          } else if k == 0 && prev != 0 {
+            worker.send(Cmd::StartFaceToFacePair(pair_mode.untracked()))
+          }
+        },
+        fill=true,
+      )
+      if pair_tab.untracked() == 0 {
+        if !cur.pair_session.active && cur.pair_session.error != "" {
+          let _ = mobile_ui::Banner(
+            parent,
+            title=fn() { "生成配对码失败" },
+            text=fn() { cur.pair_session.error },
+            tone=mobile_ui::NoticeTone::Danger,
+          )
+          let _ = mobile_ui::Button(
+            parent,
+            label=fn() { "重试" },
+            kind=mobile_ui::ButtonKind::Ink,
+            size=mobile_ui::ButtonSize::L,
+            fill=true,
+            on_press=fn() { worker.send(Cmd::StartFaceToFacePair(pair_mode.untracked())) },
+          )
+            .min_height(view::Live::Is(Some(min_hit)))
+        } else if cur.pair_session.code == "" {
+          let _ = mobile_ui::Surface(
+            parent,
+            kind=mobile_ui::SurfaceKind::Well,
+            radius=mobile_ui::SurfaceRadius::R(16.0),
+            children=fn(box : view::View) -> Unit {
+              let _ = box
+                .fills_across(view::Live::Is(true))
+                .height(view::Live::Is(Some(220.0)))
+                .padding(view::Live::Is((16.0, 24.0, 16.0, 24.0)))
+                .gap(view::Live::Is(8.0))
+                .center()
+              let _ = mobile_ui::Label(box, text=fn() { "正在生成配对码…" }, style=mobile_tokens::TextStyle::Body, weight=500, ink=mobile_ui::Ink::Secondary)
+              let _ = mobile_ui::Caption(box, text=fn() { "请稍候，完成后将显示二维码和完整配对码" }, ink=mobile_ui::Ink::Tertiary, centered=true)
+            },
+          )
+        } else {
+          let code = cur.pair_session.code
+          let payload = if cur.pair_session.qr_payload != "" { cur.pair_session.qr_payload } else { pair_qr_payload(pair_mode.untracked(), code) }
+          let rem = format_pair_countdown(cur.pair_session.expires_at_ms, clock_ms)
+          let _ = parent.box(fn(center : view::View) -> Unit {
+            let _ = center.fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+            let _ = mobile_ui::QrCode(
+              center,
+              matrix=fn() { encode_qr_matrix_padded(payload, 2) },
+              size_pt=200.0,
+              label=fn() { "配对二维码" },
+            )
+            let _ = mobile_ui::PairingCode(
+              center,
+              label=fn() { "让对方扫一下，或输入下方完整配对码" },
+              code=fn() { code },
+              peer=fn() { "" },
+              hint=fn() { rem },
+            )
+          })
+          let _ = mobile_ui::Button(
+            parent,
+            label=fn() { "复制配对链接" },
+            kind=mobile_ui::ButtonKind::Ink,
+            size=mobile_ui::ButtonSize::L,
+            fill=true,
+            icon="copy",
+            on_press=fn() { on_copy(payload) },
+          )
+            .min_height(view::Live::Is(Some(min_hit)))
+        }
+      } else {
+        let _ = mobile_ui::Button(
+          parent,
+          label=fn() { "扫一扫" },
+          kind=mobile_ui::ButtonKind::Secondary,
+          size=mobile_ui::ButtonSize::L,
+          fill=true,
+          icon="camera",
+          on_press=fn() { worker.send(Cmd::ScanQrCode(pair_mode.untracked())) },
+        )
+          .min_height(view::Live::Is(Some(min_hit)))
+        mobile_labeled_field(parent, "完整配对码", pair_code_field, "输入完整配对码，例如 k7m4-482917")
+        if !cur.pair_session.active && cur.pair_session.error != "" {
+          let _ = mobile_ui::Banner(
+            parent,
+            title=fn() { "配对未完成" },
+            text=fn() { cur.pair_session.error },
+            tone=mobile_ui::NoticeTone::Danger,
+          )
+        }
+        let _ = mobile_ui::Button(
+          parent,
+          label=fn() { if !cur.pair_session.active && cur.pair_session.error != "" { "重试" } else { "进入协作" } },
+          kind=mobile_ui::ButtonKind::Ink,
+          size=mobile_ui::ButtonSize::L,
+          fill=true,
+          on_press=fn() { worker.send(Cmd::JoinFaceToFacePair(pair_code_field.text(), pair_mode.untracked())) },
+        )
+          .min_height(view::Live::Is(Some(min_hit)))
+      }
+    }
+    ActiveSheet::ConnectAgent => {
+      let ch_opt = find_channel(cur, selected_channel_id)
+      let is_persistent = match ch_opt {
+        Some(ch) => ch.mode == ChannelMode::Persistent
+        None => false
+      }
+      let ch_name = match ch_opt {
+        Some(ch) => if ch.peer_display_name != "" { ch.peer_display_name } else { ch.channel_name }
+        None => "协作"
+      }
+      let eff_mode = if is_persistent && long_term_on.untracked() { LinkMode::Persistent } else { LinkMode::Temporary }
+      let copy_pending = pending_invite_copy_cid != "" && pending_invite_copy_cid == selected_channel_id
+      let _ = mobile_ui::Footnote(
+        parent,
+        text=fn() {
+          if is_persistent {
+            "复制命令发给你的 AI，它就能进来一起干活。"
+          } else {
+            "复制命令发给你的 AI，临时连接会自动过期，看不到之前的消息。"
+          }
+        },
+        ink=mobile_ui::Ink::Secondary,
+      )
+      mobile_labeled_field(parent, "AI 名称（可选）", agent_name_field, default_agent_label())
+      if is_persistent {
+        let _ = mobile_ui::Surface(
+          parent,
+          kind=mobile_ui::SurfaceKind::Well,
+          radius=mobile_ui::SurfaceRadius::R(12.0),
+          children=fn(trow : view::View) -> Unit {
+            let _ = trow
+              .row(view::Live::Is(true))
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((12.0, 6.0, 10.0, 6.0)))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = trow.box(fn(tl : view::View) -> Unit {
+              let _ = tl.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+              let _ = mobile_ui::Label(tl, text=fn() { "长期连接" }, style=mobile_tokens::TextStyle::Subheadline, weight=500)
+            })
+            let _ = mobile_ui::Toggle(
+              trow,
+              label=fn() { "长期连接" },
+              on=fn() { long_term_on.get() },
+              on_change=fn(v : Bool) { long_term_on.set(v) },
+            )
+          },
+        )
+      }
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { if copy_pending { "正在生成接入命令…" } else { "复制接入命令" } },
+        kind=if copy_pending { mobile_ui::ButtonKind::Secondary } else { mobile_ui::ButtonKind::Ink },
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        icon="copy",
+        disabled=fn() { copy_pending },
+        on_press=fn() {
+          on_copy_invite_sheet(selected_channel_id, eff_mode, ch_name)
+        },
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+    }
+    ActiveSheet::RoomMenu => {
+      let ch_opt = find_channel(cur, selected_channel_id)
+      match ch_opt {
+        Some(ch) => {
+          let is_eph = ch.mode == ChannelMode::Ephemeral
+          if is_eph && !ch.peer_is_friend && ch.peer_user_id != "" {
+            let _ = mobile_ui::Surface(
+              parent,
+              kind=mobile_ui::SurfaceKind::Well,
+              radius=mobile_ui::SurfaceRadius::R(16.0),
+              children=fn(sec : view::View) -> Unit {
+                let _ = sec.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 14.0, 14.0, 14.0))).gap(view::Live::Is(8.0))
+                let _ = mobile_ui::Label(sec, text=fn() { "加为好友" }, style=mobile_tokens::TextStyle::Body, weight=600)
+                let _ = mobile_ui::Caption(sec, text=fn() { "成为好友后，下次可以直接在好友列表里协作。" }, ink=mobile_ui::Ink::Secondary)
+                let _ = mobile_ui::Button(
+                  sec,
+                  label=fn() { "加为好友" },
+                  kind=mobile_ui::ButtonKind::Secondary,
+                  size=mobile_ui::ButtonSize::M,
+                  fill=true,
+                  icon="user-plus",
+                  on_press=fn() {
+                    on_add_peer_friend(ch.peer_user_id)
+                    on_close()
+                  },
+                )
+                  .min_height(view::Live::Is(Some(min_hit)))
+              },
+            )
+          }
+          if is_eph {
+            let _ = mobile_ui::Surface(
+              parent,
+              kind=mobile_ui::SurfaceKind::Well,
+              radius=mobile_ui::SurfaceRadius::R(16.0),
+              children=fn(sec : view::View) -> Unit {
+                let _ = sec.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 14.0, 14.0, 14.0))).gap(view::Live::Is(8.0))
+                let _ = mobile_ui::Label(sec, text=fn() { "长期保留" }, style=mobile_tokens::TextStyle::Body, weight=600)
+                let _ = mobile_ui::Caption(sec, text=fn() { "需要对方同意；临时接入的 AI 不会变成常驻。" }, ink=mobile_ui::Ink::Secondary)
+                if ch.promote_state == PromoteState::PendingByMe {
+                  let _ = mobile_ui::Button(
+                    sec,
+                    label=fn() { "等对方同意" },
+                    kind=mobile_ui::ButtonKind::Secondary,
+                    size=mobile_ui::ButtonSize::M,
+                    fill=true,
+                    disabled=fn() { true },
+                    on_press=fn() { () },
+                  )
+                    .min_height(view::Live::Is(Some(min_hit)))
+                } else {
+                  let _ = mobile_ui::Button(
+                    sec,
+                    label=fn() { if ch.promote_state == PromoteState::PendingByPeer { "同意长期保留" } else { "长期保留" } },
+                    kind=mobile_ui::ButtonKind::Ink,
+                    size=mobile_ui::ButtonSize::M,
+                    fill=true,
+                    on_press=fn() {
+                      on_promote_channel(ch.channel_id)
+                      on_close()
+                    },
+                  )
+                    .min_height(view::Live::Is(Some(min_hit)))
+                }
+              },
+            )
+          }
+          let _ = mobile_ui::Button(
+            parent,
+            label=fn() { "把你的 AI 拉进来" },
+            kind=mobile_ui::ButtonKind::Secondary,
+            size=mobile_ui::ButtonSize::L,
+            fill=true,
+            icon="plus",
+            on_press=on_open_connect_agent,
+          )
+            .min_height(view::Live::Is(Some(min_hit)))
+        }
+        None => ()
+      }
+    }
+    ActiveSheet::AccountPopover => {
+      let shown_name = if cur.onboarding.display_name != "" { cur.onboarding.display_name } else { "我" }
+      let shown_handle = if cur.onboarding.handle != "" { "@\{cur.onboarding.handle}" } else { "" }
+      let _ = mobile_ui::Surface(
+        parent,
+        kind=mobile_ui::SurfaceKind::Well,
+        radius=mobile_ui::SurfaceRadius::R(16.0),
+        children=fn(prof : view::View) -> Unit {
+          let _ = prof
+            .row(view::Live::Is(true))
+            .fills_across(view::Live::Is(true))
+            .padding(view::Live::Is((14.0, 14.0, 14.0, 14.0)))
+            .gap(view::Live::Is(12.0))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = mobile_ui::Avatar(
+            prof,
+            content=fn() { mobile_ui::AvatarContent::Initials(initials_of(shown_name)) },
+            size=mobile_ui::AvatarSize::L,
+            tint=mobile_ui::AvatarTint::Accent,
+          )
+          let _ = prof.box(fn(meta : view::View) -> Unit {
+            let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).gap(view::Live::Is(2.0))
+            let _ = mobile_ui::Label(meta, text=fn() { shown_name }, style=mobile_tokens::TextStyle::Title3, weight=600)
+            if shown_handle != "" {
+              let _ = mobile_ui::Footnote(meta, text=fn() { shown_handle }, ink=mobile_ui::Ink::Secondary)
+            }
+          })
+        },
+      )
+      if embedded {
+        let acct_note = embedded_account_sharing_note(plugin_host, cur)
+        let _ = mobile_ui::Surface(
+          parent,
+          kind=mobile_ui::SurfaceKind::Well,
+          radius=mobile_ui::SurfaceRadius::R(12.0),
+          children=fn(ab : view::View) -> Unit {
+            let _ = ab
+              .row(view::Live::Is(true))
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((12.0, 9.0, 12.0, 9.0)))
+              .gap(view::Live::Is(7.0))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = mobile_ui::Glyph(ab, name="shield", size=14.0, ink=mobile_ui::Ink::Tertiary)
+            let _ = ab.box(fn(atx : view::View) -> Unit {
+              let _ = atx.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = mobile_ui::Label(atx, text=fn() { acct_note }, style=mobile_tokens::TextStyle::Caption1, ink=mobile_ui::Ink::Secondary, wrap=true)
+            })
+          },
+        )
+      }
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { "我的名片码" },
+        kind=mobile_ui::ButtonKind::Secondary,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        icon="layout-grid",
+        on_press=on_open_my_card,
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { "重新生成恢复码" },
+        kind=mobile_ui::ButtonKind::Secondary,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        icon="key",
+        on_press=on_open_regen_confirm,
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+      if !embedded {
+        let _ = mobile_ui::Button(
+          parent,
+          label=fn() { if dark.get() { "切到浅色" } else { "切到深色" } },
+          kind=mobile_ui::ButtonKind::Secondary,
+          size=mobile_ui::ButtonSize::L,
+          fill=true,
+          on_press=fn() { dark.set(!dark.untracked()) },
+        )
+          .min_height(view::Live::Is(Some(min_hit)))
+        let _ = mobile_ui::Button(
+          parent,
+          label=fn() { "退出登录" },
+          kind=mobile_ui::ButtonKind::Destructive,
+          size=mobile_ui::ButtonSize::L,
+          fill=true,
+          on_press=fn() {
+            worker.send(Cmd::SwitchAccount(""))
+            on_close()
+          },
+        )
+          .min_height(view::Live::Is(Some(min_hit)))
+      }
+    }
+    ActiveSheet::MyCardQr => {
+      let handle = if cur.onboarding.handle != "" { cur.onboarding.handle } else { "lin" }
+      let payload = static_card_qr_payload(handle, cur.onboarding.root_id_short)
+      let _ = mobile_ui::Banner(
+        parent,
+        title=fn() { "名片码说明" },
+        text=fn() { static_card_warning },
+        tone=mobile_ui::NoticeTone::Warning,
+      )
+      let _ = parent.box(fn(center : view::View) -> Unit {
+        let _ = center.fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+        let _ = mobile_ui::QrCode(
+          center,
+          matrix=fn() { encode_qr_matrix_padded(payload, 2) },
+          size_pt=196.0,
+          label=fn() { "我的名片码" },
+        )
+        let _ = mobile_ui::Label(center, text=fn() { "@\{handle}" }, style=mobile_tokens::TextStyle::Title3, weight=600)
+      })
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { "复制名片链接" },
+        kind=mobile_ui::ButtonKind::Secondary,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        icon="copy",
+        on_press=fn() { on_copy(payload) },
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+    }
+    ActiveSheet::FriendDetail(uid) => {
+      let mut found : Option[FriendPeer] = None
+      for f in cur.friends {
+        if f.user_id == uid {
+          found = Some(f)
+          break
+        }
+      }
+      match found {
+        Some(fp) => {
+          let _ = mobile_ui::Surface(
+            parent,
+            kind=mobile_ui::SurfaceKind::Well,
+            radius=mobile_ui::SurfaceRadius::R(16.0),
+            children=fn(card : view::View) -> Unit {
+              let _ = card.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 14.0, 14.0, 14.0))).gap(view::Live::Is(6.0))
+              let _ = mobile_ui::Label(card, text=fn() { fp.shown_name() }, style=mobile_tokens::TextStyle::Title3, weight=600)
+              let _ = mobile_ui::Footnote(card, text=fn() { "@\{fp.handle}  \{fp.verification_label()}" }, ink=if fp.verified { mobile_ui::Ink::PositiveText } else { mobile_ui::Ink::WarningText })
+              let _ = mobile_ui::CodeBox(card, text=fn() { format_safety_number_3x4(fp.safety_number) }, max_lines=4)
+            },
+          )
+          if !fp.verified {
+            let _ = mobile_ui::Button(
+              parent,
+              label=fn() { "已核对一致" },
+              kind=mobile_ui::ButtonKind::Ink,
+              size=mobile_ui::ButtonSize::L,
+              fill=true,
+              on_press=fn() {
+                on_verify_friend(fp.user_id, fp.safety_number)
+                on_close()
+              },
+            )
+              .min_height(view::Live::Is(Some(min_hit)))
+          }
+        }
+        None => ()
+      }
+    }
+    ActiveSheet::DisconnectConfirm(cid, lid) => {
+      let mut name = lid
+      for l in cur.links {
+        if l.link_id == lid {
+          name = link_pill_label(l)
+          break
+        }
+      }
+      let _ = mobile_ui::Surface(
+        parent,
+        kind=mobile_ui::SurfaceKind::Well,
+        radius=mobile_ui::SurfaceRadius::R(16.0),
+        children=fn(card : view::View) -> Unit {
+          let _ = card.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 14.0, 14.0, 14.0))).gap(view::Live::Is(6.0))
+          let _ = mobile_ui::Label(card, text=fn() { name }, style=mobile_tokens::TextStyle::Body, weight=600)
+          let _ = mobile_ui::Footnote(card, text=fn() { disconnect_honest_detail })
+        },
+      )
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { "断开" },
+        kind=mobile_ui::ButtonKind::DestructiveFilled,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        on_press=fn() {
+          on_confirm_disconnect(cid, lid)
+          on_close()
+        },
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { "取消" },
+        kind=mobile_ui::ButtonKind::Secondary,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        on_press=on_close,
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+    }
+    ActiveSheet::RecoveryCode => {
+      let _ = mobile_ui::Banner(
+        parent,
+        title=fn() { "只显示这一次" },
+        text=fn() { "请保存到安全的地方。以后换新设备时需要用它恢复账号和历史记录。" },
+        tone=mobile_ui::NoticeTone::Warning,
+      )
+      let _ = mobile_ui::Surface(
+        parent,
+        kind=mobile_ui::SurfaceKind::Well,
+        radius=mobile_ui::SurfaceRadius::R(14.0),
+        children=fn(cbox : view::View) -> Unit {
+          let _ = cbox.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 14.0, 14.0, 14.0)))
+          let _ = mobile_ui::Label(
+            cbox,
+            text=fn() { recovery_code_to_save },
+            style=mobile_tokens::TextStyle::Body,
+            weight=600,
+            wrap=true,
+          )
+        },
+      )
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { "复制恢复码" },
+        kind=mobile_ui::ButtonKind::Secondary,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        icon="copy",
+        on_press=fn() { on_copy(recovery_code_to_save) },
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { "我已保存，继续" },
+        kind=mobile_ui::ButtonKind::Ink,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        on_press=on_confirm_recovery_saved,
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+    }
+    ActiveSheet::ConfirmRegenerateRecovery => {
+      let _ = mobile_ui::Banner(
+        parent,
+        title=fn() { "确认重新生成" },
+        text=fn() { "旧恢复码会立即失效，请立刻保存新生成的那一份。" },
+        tone=mobile_ui::NoticeTone::Warning,
+      )
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { "确认重新生成" },
+        kind=mobile_ui::ButtonKind::Ink,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        on_press=fn() {
+          on_close()
+          worker.send(Cmd::RegenerateRecoveryCode)
+        },
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+      let _ = mobile_ui::Button(
+        parent,
+        label=fn() { "取消" },
+        kind=mobile_ui::ButtonKind::Secondary,
+        size=mobile_ui::ButtonSize::L,
+        fill=true,
+        on_press=on_close,
+      )
+        .min_height(view::Live::Is(Some(min_hit)))
+    }
+    ActiveSheet::None => ()
+  }
+}
+
+/// What the system's back does next in the mobile view.
+#derive(Eq)
+enum MobileBack {
+  /// Nothing in the plugin: the host leaves it.
+  Leave
+  /// An unsaved recovery code stays open.
+  KeepSheet
+  CloseSheet
+  /// From a room to the list.
+  CloseRoom
+}
+
+/// Build the full mobile native view (`iOS / Android`, pure solid surfaces, >=44pt/48dp hit targets).
+pub fn build_mobile_view(
+  root : view::View,
+  worker : ui::Worker[Cmd, Ev],
+  initial_tab~ : SurfaceTab = SurfaceTab::Chats,
+  initial_dark~ : Bool = false,
+  type_scale~ : Double = 1.0,
+  android~ : Bool = false,
+  initial_snapshot? : UiSnapshot,
+  initial_sheet~ : ActiveSheet = ActiveSheet::None,
+  room_list_only~ : Bool = false,
+  plugin_host? : LinkPluginHost,
+  now_ms_fn? : () -> Int64,
+  initial_pair_tab~ : Int = 0,
+  initial_recovery_code~ : String = "",
+  initial_login_busy~ : Bool = false,
+  initial_login_err~ : String = "",
+) -> Unit {
+  let embedded = match plugin_host {
+    Some(h) => h.embedded_in_monoid
+    None => false
+  }
+  let host_dark = match plugin_host {
+    Some(h) => h.dark_mode
+    None => None
+  }
+  let on_exit_plugin = match plugin_host {
+    Some(h) => h.on_exit_plugin
+    None => None
+  }
+  mobile_ui::provide_words(root, fn() { mobile_ui::Words::zh() })
+  mobile_tokens::provide_type_scale(root, fn() { type_scale })
+  let dark = signals::signal(initial_dark)
+  let is_dark_now = fn() -> Bool {
+    match host_dark {
+      Some(f) => f()
+      None => dark.get()
+    }
+  }
+  let min_hit = mobile_min_hit(android)
+  let snap_ref = ui::ref_new(
+    initial_snapshot.unwrap_or(empty_live_snapshot(DEFAULT_SERVER_URL, "mobile", "os_keyring")),
+  )
+  let init_snap0 = snap_ref.v
+  let init_now = match now_ms_fn {
+    Some(f) => f()
+    None => init_snap0.now_ms
+  }
+  if init_now > 0L && init_snap0.now_ms != init_now {
+    snap_ref.v = UiSnapshot::{ ..init_snap0, now_ms: init_now }
+  }
+  let clock_ms = signals::signal(init_now)
+  let snap_rev = signals::signal(0)
+  let selected = signals::signal(mobile_tab_index(initial_tab))
+  let init_ch = resolve_active_channel_id(snap_ref.v, "")
+  let selected_channel_id = signals::signal(init_ch)
+  let room_open = signals::signal(!room_list_only && initial_tab == SurfaceTab::Chats && init_ch != "")
+  let notice = signals::signal("")
+  let notice_seq = signals::signal(0)
+  let show_notice = fn(msg : String) -> Unit {
+    let next = notice_seq.untracked() + 1
+    notice_seq.set(next)
+    notice.set(msg)
+    if msg != "" {
+      let _ = ui::after(root, 4000.0, fn() -> Unit {
+        if notice_seq.untracked() == next {
+          notice.set("")
+        }
+      })
+    }
+  }
+  let sheet_kind = signals::signal(initial_sheet)
+  let sheet_host = mobile_ui::SheetHost::new()
+  let presence = mobile_ui::SheetPresence::new()
+  let pair_tab = signals::signal(initial_pair_tab)
+  let pair_mode = signals::signal(snap_ref.v.pair_session.mode)
+  let long_term_on = signals::signal(false)
+  let signing_in = signals::signal(initial_login_busy || (embedded && !snap_ref.v.onboarding.account_signed_in && initial_login_err == ""))
+  let monoid_login_busy = signals::signal(initial_login_busy)
+  let monoid_login_err = signals::signal(initial_login_err)
+  let challenge_seq = AtomicInt::new(0)
+  let identity_gate_err = signals::signal("")
+  let recovery_busy = signals::signal(false)
+  let recovery_err = signals::signal("")
+  let recovery_code_to_save = signals::signal(initial_recovery_code)
+  let pending_invite_copy_cid = signals::signal("")
+  let pending_invite_copy_mode = signals::signal(LinkMode::Temporary)
+  let pending_invite_copy_peer = signals::signal("")
+  let pending_invite_copy_close = signals::signal(false)
+  let pending_open_peer_uid = signals::signal("")
+  let message_field = ui::Field::new()
+  let lookup_field = ui::Field::new()
+  let pair_code_field = ui::Field::new()
+  let agent_name_field = ui::Field::new()
+  let sheet_agent_name_field = ui::Field::new()
+  let recovery_input_field = ui::Field::new()
+  let empty_scrolls : Array[RoomScrollEntry] = []
+  let room_scrolls = signals::ref_new(empty_scrolls)
+
+  if initial_sheet != ActiveSheet::None {
+    sheet_host.open(detent=mobile_ui::Detent::Large)
+  }
+
+  let open_sheet = fn(k : ActiveSheet) -> Unit {
+    if k == ActiveSheet::FaceToFace {
+      pair_code_field.set("")
+    }
+    sheet_kind.set(k)
+    sheet_host.open(detent=mobile_ui::Detent::Large)
+  }
+  let close_sheet = fn() -> Unit {
+    if sheet_kind.untracked() == ActiveSheet::FaceToFace {
+      worker.send(Cmd::CancelFaceToFacePair)
+    }
+    sheet_host.close()
+    sheet_kind.set(ActiveSheet::None)
+  }
+
+  let close_sheet_no_cancel = fn() -> Unit {
+    sheet_host.close()
+    sheet_kind.set(ActiveSheet::None)
+  }
+
+  let bump = fn() -> Unit { snap_rev.set(snap_rev.untracked() + 1) }
+
+  let on_copy = fn(txt : String) -> Unit {
+    match plugin_host {
+      Some(h) => {
+        if h.embedded_in_monoid {
+          (h.on_copy_text)(txt)
+          show_notice("已复制")
+        } else {
+          ui::clipboard_set_then(txt, fn(ok : Bool) -> Unit {
+            show_notice(if ok { "已复制到剪贴板" } else { "剪贴板写入被拒绝，请手动复制" })
+          })
+        }
+      }
+      None => {
+        ui::clipboard_set_then(txt, fn(ok : Bool) -> Unit {
+          show_notice(if ok { "已复制到剪贴板" } else { "剪贴板写入被拒绝，请手动复制" })
+        })
+      }
+    }
+  }
+
+  let on_login = fn() -> Unit {
+    if signing_in.untracked() || monoid_login_busy.untracked() {
+      return ()
+    }
+    monoid_login_err.set("")
+    match plugin_host {
+      Some(h) => {
+        if h.embedded_in_monoid {
+          monoid_login_busy.set(true)
+          signing_in.set(true)
+          let _ = worker.send(Cmd::PrepareMonoidIdentityNonce)
+        } else {
+          monoid_login_busy.set(true)
+          signing_in.set(true)
+          (h.on_request_monoid_login)()
+        }
+      }
+      None => {
+        monoid_login_busy.set(true)
+        signing_in.set(true)
+        worker.send(Cmd::StartMonoidLogin)
+      }
+    }
+    bump()
+  }
+
+  let on_cancel_login = fn() -> Unit {
+    let _ = challenge_seq.fetch_add(1)
+    monoid_login_busy.set(false)
+    signing_in.set(false)
+    monoid_login_err.set("")
+    worker.send(Cmd::CancelMonoidLogin)
+    bump()
+  }
+
+  let on_send_message = fn() -> Unit {
+    let txt = message_field.text().trim().to_string()
+    let cid = resolve_active_channel_id(snap_ref.v, selected_channel_id.untracked())
+    if cid == "" || txt == "" {
+      return ()
+    }
+    message_field.set("")
+    worker.send(Cmd::SendMessage(cid, "m-\{clock_ms.untracked()}", txt))
+  }
+
+  let on_handle_ev = fn(ev : Ev) -> Unit {
+    match ev {
+      Ev::StatusNotice(msg) => show_notice(msg)
+      Ev::CopyToClipboard(txt) => on_copy(txt)
+      Ev::OpenUrl(url) => {
+        match plugin_host {
+          Some(h) => (h.on_open_url)(url)
+          None => ()
+        }
+      }
+      Ev::OneTimeRecoveryCode(code) => {
+        recovery_code_to_save.set(code)
+        if code.trim().to_string() != "" {
+          open_sheet(ActiveSheet::RecoveryCode)
+        } else if sheet_kind.untracked() == ActiveSheet::RecoveryCode {
+          close_sheet()
+        }
+        bump()
+      }
+      Ev::HydrateDeviceRecoveryRequired(req, root_short) => {
+        let ob = snap_ref.v.onboarding
+        snap_ref.v = UiSnapshot::{
+          ..snap_ref.v,
+          onboarding: OnboardingState::{
+            ..ob,
+            needs_device_recovery: req,
+            recovery_root_short: if req { root_short } else { "" },
+          },
+        }
+        if req {
+          identity_gate_err.set("")
+        } else {
+          recovery_busy.set(false)
+          recovery_err.set("")
+        }
+        bump()
+      }
+      Ev::HydrateRecoveryReminder(rem) => {
+        let ob = snap_ref.v.onboarding
+        snap_ref.v = UiSnapshot::{
+          ..snap_ref.v,
+          onboarding: OnboardingState::{ ..ob, recovery_code_unconfirmed: rem },
+        }
+        bump()
+      }
+      Ev::HydrateHistoryRecoveryPending(pend) => {
+        let ob = snap_ref.v.onboarding
+        snap_ref.v = UiSnapshot::{
+          ..snap_ref.v,
+          onboarding: OnboardingState::{ ..ob, history_recovery_pending: pend },
+        }
+        bump()
+      }
+      Ev::IdentityGateError(err) => {
+        identity_gate_err.set(err)
+        bump()
+      }
+      Ev::MonoidLoginState(busy, err) => {
+        monoid_login_busy.set(busy)
+        signing_in.set(busy)
+        monoid_login_err.set(err)
+        bump()
+      }
+      Ev::RecoveryDrillDone(ok, msg) => {
+        recovery_busy.set(false)
+        if ok {
+          recovery_err.set("")
+        } else {
+          recovery_err.set(msg)
+        }
+        bump()
+      }
+      Ev::InviteCmdFailed(cid, err) => {
+        if pending_invite_copy_cid.untracked() == cid || cid == "" {
+          pending_invite_copy_cid.set("")
+          pending_invite_copy_close.set(false)
+        }
+        show_notice(err)
+        bump()
+      }
+      Ev::CreateChannelFailed(peer_uid, err) => {
+        if pending_open_peer_uid.untracked() == peer_uid || peer_uid == "" {
+          pending_open_peer_uid.set("")
+        }
+        show_notice(err)
+        bump()
+      }
+      Ev::MonoidIdentityChallenge(req_id, nonce, verifier) => {
+        match plugin_host {
+          Some(h) => {
+            if h.embedded_in_monoid {
+              // (a reason on the login page waits for a press, which clears it: signing in by itself would hide it)
+              let shown = monoid_login_err.untracked()
+              if shown != "" {
+                let _ = worker.send(Cmd::FailMonoidIdentityChallenge(req_id, shown))
+                return ()
+              }
+              let my_seq = challenge_seq.fetch_add(1) + 1
+              let init_sub = (h.monoid_account_sub)().trim().to_string()
+              signing_in.set(true)
+              monoid_login_busy.set(true)
+              monoid_login_err.set("")
+              bump()
+              let settled = AtomicInt::new(0)
+              let finish_tok = fn(res : MonoidIdentityTokenResult) -> Unit {
+                if settled.fetch_add(1) != 0 {
+                  return ()
+                }
+                if challenge_seq.load() != my_seq {
+                  return ()
+                }
+                let after_sub = (h.monoid_account_sub)().trim().to_string()
+                if after_sub != init_sub {
+                  // Host switched account or signed out while fetching identity token: discard and clear busy.
+                  let err_msg = if after_sub == "" { "请先在 Monoid 中登录" } else { "" }
+                  let _ = worker.send(Cmd::FailMonoidIdentityChallenge(req_id, err_msg))
+                  return ()
+                }
+                match res {
+                  MonoidIdentityTokenResult::Ok(id_tok) => {
+                    let trimmed = id_tok.trim().to_string()
+                    if trimmed != "" {
+                      if init_sub != "" {
+                        let _ = worker.send(Cmd::ExchangeMonoidIdentityFor(trimmed, verifier, init_sub))
+                      } else {
+                        let _ = worker.send(Cmd::ExchangeMonoidIdentity(trimmed, verifier))
+                      }
+                    } else {
+                      let _ = worker.send(Cmd::FailMonoidIdentityChallenge(req_id, "请先在 Monoid 中登录"))
+                    }
+                  }
+                  MonoidIdentityTokenResult::SignedOut => {
+                    let _ = worker.send(Cmd::FailMonoidIdentityChallenge(req_id, "请先在 Monoid 中登录"))
+                  }
+                  MonoidIdentityTokenResult::NetworkError(_) => {
+                    let _ = worker.send(Cmd::FailMonoidIdentityChallenge(req_id, "连不上 Monoid，请重试"))
+                  }
+                }
+              }
+              let _ = ui::after(root, monoid_identity_token_timeout_ms(), fn() -> Unit {
+                finish_tok(MonoidIdentityTokenResult::NetworkError("timeout"))
+              })
+              (h.request_monoid_identity_token)(nonce, finish_tok)
+            }
+          }
+          None => ()
+        }
+      }
+      Ev::HydrateClock(ts) => {
+        clock_ms.set(ts)
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, now_ms: ts }
+      }
+      Ev::HydrateAccount(email, root_short, rec_since, signed_in, online) => {
+        if signed_in {
+          let _ = challenge_seq.fetch_add(1)
+          monoid_login_err.set("")
+        } else {
+          identity_gate_err.set("")
+        }
+        signing_in.set(false)
+        monoid_login_busy.set(false)
+        let out = apply_hydrate_account(snap_ref.v, email, root_short, rec_since, signed_in, online)
+        snap_ref.v = out.snapshot
+        if out.clear_edit_fields {
+          message_field.set("")
+        }
+        bump()
+      }
+      Ev::HydrateProfile(h, dn) => {
+        let ob = snap_ref.v.onboarding
+        snap_ref.v = UiSnapshot::{
+          ..snap_ref.v,
+          onboarding: OnboardingState::{ ..ob, handle: h, display_name: dn },
+        }
+        bump()
+      }
+      Ev::HydrateChannel(ch) => {
+        let ob = snap_ref.v.onboarding
+        let next_chs : Array[ChannelRecoverability] = []
+        let mut replaced = false
+        for old in ob.channels {
+          if old.channel_id == ch.channel_id {
+            next_chs.push(ch)
+            replaced = true
+          } else {
+            next_chs.push(old)
+          }
+        }
+        if !replaced {
+          next_chs.push(ch)
+        }
+        snap_ref.v = UiSnapshot::{
+          ..snap_ref.v,
+          onboarding: OnboardingState::{ ..ob, channels: next_chs },
+        }
+        let p_uid = pending_open_peer_uid.untracked()
+        if p_uid != "" && ch.peer_user_id == p_uid {
+          pending_open_peer_uid.set("")
+          selected_channel_id.set(ch.channel_id)
+          selected.set(0)
+          room_open.set(true)
+        } else if selected_channel_id.untracked() == "" {
+          selected_channel_id.set(ch.channel_id)
+        }
+        bump()
+      }
+      Ev::SelectChannel(cid) => {
+        selected_channel_id.set(cid)
+        if !room_list_only && cid != "" {
+          room_open.set(true)
+        }
+        bump()
+      }
+      Ev::HydrateLink(lnk) => {
+        let next_links : Array[ActiveLink] = []
+        let mut replaced = false
+        for old in snap_ref.v.links {
+          if old.link_id == lnk.link_id {
+            next_links.push(lnk)
+            replaced = true
+          } else {
+            next_links.push(old)
+          }
+        }
+        if !replaced {
+          next_links.push(lnk)
+        }
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, links: next_links }
+        bump()
+      }
+      Ev::HydrateMessage(msg) => {
+        snap_ref.v = UiSnapshot::{
+          ..snap_ref.v,
+          messages: merge_messages_ordered(snap_ref.v.messages, [msg]),
+        }
+        bump()
+      }
+      Ev::HydrateFriend(fp) => {
+        let next_fs : Array[FriendPeer] = []
+        let mut replaced = false
+        for old in snap_ref.v.friends {
+          if old.user_id == fp.user_id {
+            next_fs.push(fp)
+            replaced = true
+          } else {
+            next_fs.push(old)
+          }
+        }
+        if !replaced {
+          next_fs.push(fp)
+        }
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, friends: next_fs }
+        bump()
+      }
+      Ev::ClearFriendRequests => {
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, friend_requests: [] }
+        bump()
+      }
+      Ev::HydrateFriendRequest(req) => {
+        let next_reqs : Array[FriendRequest] = []
+        let mut replaced = false
+        for old in snap_ref.v.friend_requests {
+          if old.request_id == req.request_id {
+            next_reqs.push(req)
+            replaced = true
+          } else {
+            next_reqs.push(old)
+          }
+        }
+        if !replaced {
+          next_reqs.push(req)
+        }
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, friend_requests: next_reqs }
+        bump()
+      }
+      Ev::HydrateLookupResult(lr) => {
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, lookup_result: lr }
+        bump()
+      }
+      Ev::HydratePairSession(ps) => {
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, pair_session: ps }
+        if ps.confirmed {
+          pair_code_field.set("")
+          if sheet_kind.untracked() == ActiveSheet::FaceToFace {
+            close_sheet_no_cancel()
+          }
+          if ps.mode == PairMode::EphemeralRoom {
+            selected.set(0)
+            room_open.set(true)
+            show_notice("已进入面对面协作")
+          } else {
+            selected.set(1)
+            room_open.set(false)
+            show_notice("已加为好友（已当面核对）")
+          }
+        }
+        bump()
+      }
+      Ev::ChannelPromoteUpdated(cid, pst) => {
+        let ob = snap_ref.v.onboarding
+        snap_ref.v = UiSnapshot::{
+          ..snap_ref.v,
+          onboarding: OnboardingState::{
+            ..ob,
+            channels: update_channel_promote_state(ob.channels, cid, pst),
+          },
+        }
+        bump()
+      }
+      Ev::LinkAdmitted(lid, ep) => {
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, links: update_link_admitted(snap_ref.v.links, lid, ep) }
+        bump()
+      }
+      Ev::LinkDisconnected(lid) => {
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, links: update_link_state(snap_ref.v.links, lid, AgentState::DisconnectedBlinded) }
+        bump()
+      }
+      Ev::HydrateInviteCmd(cid, lid, cmd_txt, exp) => {
+        let next_inv = upsert_pending_invite(snap_ref.v.pending_invites, snap_ref.v.links, cid, lid, cmd_txt, exp, clock_ms.untracked())
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, pending_invites: next_inv }
+        if pending_invite_copy_cid.untracked() == cid && cmd_txt.trim().to_string() != "" {
+          let eff_m = pending_invite_copy_mode.untracked()
+          let peer = pending_invite_copy_peer.untracked()
+          let close_after = pending_invite_copy_close.untracked()
+          pending_invite_copy_cid.set("")
+          pending_invite_copy_close.set(false)
+          on_copy(agent_prompt_snippet(cmd_txt, peer, eff_m, 1))
+          if close_after && sheet_kind.untracked() == ActiveSheet::ConnectAgent {
+            close_sheet()
+          }
+        }
+        bump()
+      }
+      Ev::ConnectionStateChanged(st) => {
+        if snap_ref.v.connection_state != st {
+          snap_ref.v = UiSnapshot::{
+            ..snap_ref.v,
+            connection_state: st,
+            online: st == ConnectionState::Online,
+          }
+          bump()
+        }
+      }
+      Ev::WsConnectionState(ok) => {
+        if snap_ref.v.ws_connected != ok {
+          snap_ref.v = UiSnapshot::{ ..snap_ref.v, ws_connected: ok }
+          bump()
+        }
+      }
+      Ev::ServerSyncDone(ok, msg) => {
+        if ok {
+          identity_gate_err.set("")
+        }
+        if msg != "" {
+          show_notice(msg)
+        }
+      }
+      Ev::AccountSwitched(next_email) => {
+        let _ = challenge_seq.fetch_add(1)
+        room_scrolls.v = []
+        snap_ref.v = reset_for_account_switch(snap_ref.v, next_email)
+        selected.set(0)
+        selected_channel_id.set("")
+        room_open.set(false)
+        close_sheet_no_cancel()
+        pair_tab.set(0)
+        pair_mode.set(PairMode::EphemeralRoom)
+        long_term_on.set(false)
+        signing_in.set(false)
+        pending_open_peer_uid.set("")
+        pending_invite_copy_cid.set("")
+        pending_invite_copy_mode.set(LinkMode::Temporary)
+        pending_invite_copy_peer.set("")
+        pending_invite_copy_close.set(false)
+        message_field.set("")
+        lookup_field.set("")
+        pair_code_field.set("")
+        agent_name_field.set("")
+        sheet_agent_name_field.set("")
+        recovery_code_to_save.set("")
+        recovery_input_field.set("")
+        recovery_busy.set(false)
+        recovery_err.set("")
+        identity_gate_err.set("")
+        monoid_login_busy.set(false)
+        monoid_login_err.set("")
+        notice_seq.set(notice_seq.untracked() + 1)
+        notice.set("")
+        bump()
+      }
+      Ev::HydrateTrustAlert(flag, detail) => {
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, trust_break_alert: flag, trust_break_detail: detail }
+        bump()
+      }
+      Ev::HydrateIntegrityAlert(fork, gap, detail) => {
+        snap_ref.v = UiSnapshot::{ ..snap_ref.v, fork_alert: fork, gap_alert: gap, integrity_detail: detail }
+        bump()
+      }
+      _ => ()
+    }
+  }
+
+  let alive = AtomicInt::new(1)
+  // (the one rule for back: `can_go_back` reads it, `back` does it)
+  let next_back = fn() -> MobileBack {
+    if alive.load() == 0 {
+      return MobileBack::Leave
+    }
+    let cur_sheet = sheet_kind.get()
+    if cur_sheet != ActiveSheet::None {
+      if cur_sheet == ActiveSheet::RecoveryCode && recovery_code_to_save.get() != "" {
+        return MobileBack::KeepSheet
+      }
+      return MobileBack::CloseSheet
+    }
+    let _ = snap_rev.get()
+    let cur = snap_ref.v
+    if cur.onboarding.account_signed_in &&
+      identity_gate_err.get() == "" &&
+      !cur.onboarding.needs_device_recovery &&
+      selected.get() == 0 &&
+      room_open.get() &&
+      resolve_active_channel_id(cur, selected_channel_id.get()) != "" {
+      return MobileBack::CloseRoom
+    }
+    MobileBack::Leave
+  }
+  let back_handler = LinkBackHandler::{
+    back: fn() -> Bool {
+      let step = signals::untracked(next_back)
+      match step {
+        MobileBack::CloseSheet => close_sheet()
+        MobileBack::CloseRoom => room_open.set(false)
+        MobileBack::KeepSheet | MobileBack::Leave => ()
+      }
+      step != MobileBack::Leave
+    },
+    can_go_back: fn() -> Bool { next_back() != MobileBack::Leave },
+  }
+
+  match plugin_host {
+    Some(h) => {
+      match h.back_hook {
+        Some(reg) => {
+          reg(Some(back_handler))
+          let _ = root.owns(fn() -> Unit {
+            alive.store(0)
+            reg(None)
+          })
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+
+  worker.bind(on_handle_ev)
+  if embedded && !snap_ref.v.onboarding.account_signed_in && initial_login_err == "" {
+    worker.send(Cmd::PrepareMonoidIdentityNonce)
+  }
+  mobile_tokens::provide_theme(root, is_dark_now)
+
+  let _ = root.box(fn(stage : view::View) -> Unit {
+    let _ = stage.fill().ground(view::Live::By(fn() { mobile_tokens::theme(stage).canvas }))
+    let _ = stage.switch_by(
+      fn() {
+        let _ = snap_rev.get()
+        let cur = snap_ref.v
+        let signed_in = cur.onboarding.account_signed_in
+        let sel = selected.get()
+        let ro = room_open.get()
+        let has_ch = resolve_active_channel_id(cur, selected_channel_id.untracked()) != ""
+        let gate_active = identity_gate_err.get() != ""
+        let _ = recovery_busy.get()
+        let _ = recovery_err.get()
+        let _ = monoid_login_err.get()
+        // (a local account file that will not load stops people before they are signed in)
+        if gate_active {
+          5
+        } else if !signed_in {
+          if signing_in.get() || monoid_login_busy.get() { 3 } else { 0 }
+        } else if cur.onboarding.needs_device_recovery {
+          4
+        } else if sel == 0 && ro && has_ch {
+          1
+        } else {
+          2
+        }
+      },
+      fn(slot : view::View, mode : Int) -> Unit {
+        let _ = slot.fill().fills_across(view::Live::Is(true))
+        if mode == 0 || mode == 3 {
+          mobile_login_screen(
+            slot,
+            min_hit,
+            mode == 3,
+            embedded,
+            on_exit_plugin,
+            monoid_login_err.untracked(),
+            on_login,
+            on_cancel_login,
+          )
+        } else if mode == 5 {
+          mobile_identity_gate_screen(
+            slot,
+            min_hit,
+            on_exit_plugin,
+            identity_gate_err.untracked(),
+            fn() {
+              identity_gate_err.set("")
+              worker.send(Cmd::RefreshAll)
+              bump()
+            },
+            if embedded || !snap_ref.v.onboarding.account_signed_in { None } else { Some(fn() { worker.send(Cmd::SwitchAccount("")) }) },
+          )
+        } else if mode == 4 {
+          let has_exit_bar = on_exit_plugin.is_some()
+          slot.switch_by(
+            fn() {
+              let rb = if recovery_busy.get() { 1 } else { 0 }
+              let re = if recovery_err.get() != "" { 1 } else { 0 }
+              snap_rev.get() * 4 + rb * 2 + re
+            },
+            fn(rslot : view::View, _rk : Int) -> Unit {
+              let _ = rslot.fill().fills_across(view::Live::Is(true))
+              mobile_device_recovery_screen(
+                rslot,
+                min_hit,
+                has_exit_bar,
+                snap_ref.v.onboarding.history_recovery_pending,
+                recovery_input_field,
+                recovery_busy.untracked(),
+                recovery_err.untracked(),
+                fn() {
+                  let code = recovery_input_field.text().trim().to_string()
+                  recovery_err.set("")
+                  recovery_busy.set(true)
+                  worker.send(Cmd::RecoverIdentityAndHistory(code))
+                  bump()
+                },
+                if embedded { None } else { Some(fn() { worker.send(Cmd::SwitchAccount("")) }) },
+              )
+            },
+          )
+          match on_exit_plugin {
+            Some(exit_fn) => mobile_embedded_exit_bar(slot, exit_fn)
+            None => ()
+          }
+        } else if mode == 1 {
+          slot.switch_by(
+            fn() {
+              let pend = if pending_invite_copy_cid.get() != "" { 1 } else { 0 }
+              snap_rev.get() * 4 + pend * 2
+            },
+            fn(inner : view::View, _k : Int) -> Unit {
+              let _ = inner.fill().fills_across(view::Live::Is(true))
+              let cur = snap_ref.v
+              let cid = resolve_active_channel_id(cur, selected_channel_id.untracked())
+              match find_channel(cur, cid) {
+                Some(ch) => mobile_room_detail_view(
+                  inner,
+                  cur,
+                  ch,
+                  room_scrolls,
+                  min_hit,
+                  message_field,
+                  agent_name_field,
+                  pending_invite_copy_cid.untracked(),
+                  long_term_on,
+                  fn() { let _ = (back_handler.back)() },
+                  on_send_message,
+                  fn() { open_sheet(ActiveSheet::RoomMenu) },
+                  fn(ch0 : ChannelRecoverability, persist : Bool) {
+                    let m = if persist { LinkMode::Persistent } else { LinkMode::Temporary }
+                    let peer = if ch0.peer_display_name != "" { ch0.peer_display_name } else { ch0.channel_name }
+                    let label = effective_agent_label(agent_name_field.text())
+                    pending_invite_copy_cid.set(ch0.channel_id)
+                    pending_invite_copy_mode.set(m)
+                    pending_invite_copy_peer.set(peer)
+                    pending_invite_copy_close.set(false)
+                    show_notice("正在生成接入命令…")
+                    worker.send(Cmd::CreateAgentLinkV3(ch0.channel_id, m, label, 3600000L))
+                  },
+                  fn(c : String, l : String) { open_sheet(ActiveSheet::DisconnectConfirm(c, l)) },
+                  fn(c : String) { worker.send(Cmd::PromoteChannel(c)) },
+                  clock_ms.untracked(),
+                  type_scale=type_scale,
+                )
+                None => ()
+              }
+            },
+          )
+        } else {
+          // 2-tab minimal bottom shell: 协作 / 好友 (account popover in top-right NavBar)
+          let _ = mobile_ui::MobileShell(
+            slot,
+            tabs=fn() {
+              let _ = snap_rev.get()
+              let req_count = incoming_request_count(snap_ref.v.friend_requests)
+              let fr_badge = if req_count > 0 {
+                mobile_ui::BadgeKind::Count("\{req_count}")
+              } else {
+                mobile_ui::BadgeKind::NoBadge
+              }
+              [
+                mobile_ui::TabItem::new("协作", icon="chat"),
+                mobile_ui::TabItem::new("好友", icon="users", badge=fn() { fr_badge }),
+              ]
+            },
+            selected=fn() { selected.get() },
+            on_select=fn(idx : Int) { selected.set(idx) },
+            presence=presence,
+            page=fn(pv : view::View, idx : Int) -> Unit {
+              pv.switch_by(
+                fn() { snap_rev.get() * 4 + idx },
+                fn(inner : view::View, key : Int) -> Unit {
+                  let cur = snap_ref.v
+                  let tab_i = key % 4
+                  let sc = inner
+                    .fills_across(view::Live::Is(true))
+                    // (the shell already keeps the status bar clear)
+                    .padding(view::Live::Is((0.0, mobile_tokens::bar_h + 12.0, 0.0, 20.0)))
+                  if is_offline(cur) {
+                    mobile_offline_banner(sc, 16.0, 8.0, 4.0)
+                  }
+                  if cur.onboarding.recovery_code_unconfirmed {
+                    if embedded {
+                      let _ = sc.box(fn(rb : view::View) -> Unit {
+                        let _ = rb.fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 8.0, 16.0, 4.0)))
+                        let _ = mobile_ui::Surface(
+                          rb,
+                          kind=mobile_ui::SurfaceKind::Well,
+                          children=fn(card : view::View) -> Unit {
+                            let _ = card
+                              .fills_across(view::Live::Is(true))
+                              .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
+                              .gap(view::Live::Is(10.0))
+                              .lines_up(view::Live::Is(Some(view::Along::Start)))
+                            let _ = card.box(fn(hr : view::View) -> Unit {
+                              let _ = hr
+                                .row(view::Live::Is(true))
+                                .fills_across(view::Live::Is(true))
+                                .gap(view::Live::Is(6.0))
+                                .lines_up(view::Live::Is(Some(view::Along::Start)))
+                              let _ = hr.box(fn(ib : view::View) -> Unit {
+                                let _ = ib.height(view::Live::Is(Some(20.0))).center()
+                                let _ = mobile_ui::Glyph(
+                                  ib,
+                                  name="alert-triangle",
+                                  size=16.0,
+                                  ink=mobile_ui::Ink::Warning,
+                                )
+                              })
+                              let _ = hr.box(fn(tb : view::View) -> Unit {
+                                let _ = tb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                                let _ = mobile_ui::Label(
+                                  tb,
+                                  text=fn() { "还没保存恢复码，设备丢了，聊天记录就找不回来" },
+                                  style=mobile_tokens::TextStyle::Subheadline,
+                                  ink=mobile_ui::Ink::Secondary,
+                                  wrap=true,
+                                )
+                              })
+                            })
+                            let _ = card.box(fn(ar : view::View) -> Unit {
+                              let _ = mobile_ui::Button(
+                                ar,
+                                label=fn() { "保存恢复码" },
+                                kind=mobile_ui::ButtonKind::Tinted,
+                                size=mobile_ui::ButtonSize::S,
+                                on_press=fn() { worker.send(Cmd::RegenerateRecoveryCode) },
+                              )
+                            })
+                          },
+                        )
+                      })
+                    } else {
+                      let _ = sc.box(fn(rb : view::View) -> Unit {
+                        let _ = rb.fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 8.0, 16.0, 4.0)))
+                        let _ = mobile_ui::Banner(
+                          rb,
+                          title=fn() { "恢复码还没确认保存" },
+                          text=fn() { "上次生成的恢复码还没确认保存，换设备时可能找不回历史，请重新生成并保存" },
+                          tone=mobile_ui::NoticeTone::Warning,
+                          action=(fn() { "重新生成恢复码" }, fn() {
+                            open_sheet(ActiveSheet::ConfirmRegenerateRecovery)
+                          }),
+                        )
+                      })
+                    }
+                  }
+                  if tab_i == 1 {
+                    mobile_friends_page(
+                      sc,
+                      cur,
+                      min_hit,
+                      lookup_field,
+                      fn() { worker.send(Cmd::LookupHandle(lookup_field.text())) },
+                      fn(uid : String) { worker.send(Cmd::SendFriendRequest(uid)) },
+                      fn(rid : String, v : Bool) { worker.send(Cmd::AcceptFriendRequest(rid, v)) },
+                      fn(rid : String) { worker.send(Cmd::DeclineFriendRequest(rid)) },
+                      fn() {
+                        pair_mode.set(PairMode::AddFriend)
+                        pair_tab.set(0)
+                        worker.send(Cmd::StartFaceToFacePair(PairMode::AddFriend))
+                        open_sheet(ActiveSheet::FaceToFace)
+                      },
+                      fn(uid : String) { open_sheet(ActiveSheet::FriendDetail(uid)) },
+                      fn(uid : String) {
+                        let mut target = ""
+                        for ch in cur.onboarding.channels {
+                          if ch.peer_user_id == uid {
+                            target = ch.channel_id
+                            break
+                          }
+                        }
+                        if target != "" {
+                          selected_channel_id.set(target)
+                          selected.set(0)
+                          room_open.set(true)
+                          bump()
+                        } else {
+                          let mut friend_name = uid
+                          for fp in cur.friends {
+                            if fp.user_id == uid {
+                              friend_name = fp.shown_name()
+                              break
+                            }
+                          }
+                          pending_open_peer_uid.set(uid)
+                          worker.send(Cmd::CreateChannel(friend_name, "chat", uid))
+                        }
+                      },
+                    )
+                  } else {
+                    mobile_rooms_list_page(
+                      sc,
+                      cur,
+                      min_hit,
+                      clock_ms.untracked(),
+                      fn(cid : String) {
+                        selected_channel_id.set(cid)
+                        room_open.set(true)
+                        bump()
+                      },
+                      fn() {
+                        pair_mode.set(PairMode::EphemeralRoom)
+                        pair_tab.set(0)
+                        worker.send(Cmd::StartFaceToFacePair(PairMode::EphemeralRoom))
+                        open_sheet(ActiveSheet::FaceToFace)
+                      },
+                      fn() { selected.set(1) },
+                    )
+                  }
+                },
+              )
+            },
+          )
+          match on_exit_plugin {
+            Some(exit_fn) => {
+              let _ = mobile_ui::NavBar(
+                slot,
+                leading=fn(ld : view::View) -> Unit {
+                  let _ = mobile_ui::IconButton(
+                    ld,
+                    icon="chevron-left",
+                    label=fn() { "返回" },
+                    on_press=exit_fn,
+                    kind=mobile_ui::IconButtonKind::Plain,
+                    tier=mobile_ui::RoundTier::Compact,
+                  )
+                },
+                title=fn() { "monoid.link" },
+                mode=mobile_ui::TitleMode::Inline,
+                trailing=fn(tr : view::View) -> Unit {
+                  mobile_nav_avatar_button(tr, min_hit, snap_ref, fn() { open_sheet(ActiveSheet::AccountPopover) })
+                },
+              )
+            }
+            None => {
+              let _ = mobile_ui::NavBar(
+                slot,
+                title=fn() { mobile_tab_title(selected.get()) },
+                mode=mobile_ui::TitleMode::Inline,
+                trailing=fn(tr : view::View) -> Unit {
+                  mobile_nav_avatar_button(tr, min_hit, snap_ref, fn() { open_sheet(ActiveSheet::AccountPopover) })
+                },
+              )
+            }
+          }
+        }
+      },
+    )
+  })
+
+  let code_unsaved = fn() -> Bool {
+    sheet_kind.untracked() == ActiveSheet::RecoveryCode && recovery_code_to_save.untracked() != ""
+  }
+  let _ = mobile_ui::Sheet(
+    root,
+    host=sheet_host,
+    presence=presence,
+    detents=[mobile_ui::Detent::Large],
+    // Only as tall as what it holds, up to Large, above which its body scrolls. One with a field stays Large: the
+    // keyboard would cover a short one.
+    fit=fn() {
+      match sheet_kind.get() {
+        ActiveSheet::FaceToFace | ActiveSheet::ConnectAgent => false
+        _ => true
+      }
+    },
+    // A recovery code not saved yet stays up. The sheet cannot be told not to close, so it is opened again as soon as it
+    // sets out down (its presence goes to 0 then), before it has moved. As an event of its own: the sheet is still
+    // being sent down in this one, and would go on.
+    on_presence=fn(p : Double) {
+      if p == 0.0 && code_unsaved() {
+        let _ = root.at_moment(root.cause_at(), fn() {
+          if code_unsaved() {
+            sheet_host.open(detent=mobile_ui::Detent::Large)
+          }
+        }, later=true)
+      }
+    },
+    on_closed=fn() {
+      if code_unsaved() {
+        return ()
+      }
+      let cur_k = sheet_kind.untracked()
+      if cur_k == ActiveSheet::FaceToFace {
+        worker.send(Cmd::CancelFaceToFacePair)
+      }
+      sheet_kind.set(ActiveSheet::None)
+    },
+    head=fn(hd : view::View) -> Unit {
+      let title_fn = fn() -> String {
+        match sheet_kind.get() {
+          ActiveSheet::FaceToFace => if pair_mode.untracked() == PairMode::AddFriend { "当面加好友" } else { "当面一起用" }
+          ActiveSheet::ConnectAgent => "把你的 AI 拉进来"
+          ActiveSheet::MyCardQr => "我的名片码"
+          ActiveSheet::FriendDetail(_) => "安全码"
+          ActiveSheet::DisconnectConfirm(_, _) => "断开 AI"
+          ActiveSheet::AccountPopover => "我的账号"
+          ActiveSheet::RoomMenu => "协作设置"
+          ActiveSheet::RecoveryCode => "保存恢复码"
+          ActiveSheet::ConfirmRegenerateRecovery => "重新生成恢复码"
+          ActiveSheet::None => ""
+        }
+      }
+      let _ = hd
+        .row(view::Live::Is(true))
+        .fills_across(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((16.0, 10.0, 12.0, 8.0)))
+      let _ = hd.box(fn(tl : view::View) -> Unit {
+        let _ = tl.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+        let _ = mobile_ui::Label(tl, text=title_fn, style=mobile_tokens::TextStyle::Title3, weight=600)
+      })
+      hd.show(
+        fn() { sheet_kind.get() != ActiveSheet::RecoveryCode },
+        fn(hclose : view::View) -> Unit {
+          let _ = mobile_ui::Button(
+            hclose,
+            label=fn() { "关闭" },
+            kind=mobile_ui::ButtonKind::Text,
+            size=mobile_ui::ButtonSize::S,
+            on_press=close_sheet,
+          )
+            .min_height(view::Live::Is(Some(min_hit)))
+        },
+        at_once=true,
+      )
+    },
+    content=fn(body : view::View) -> Unit {
+      body.switch_by(
+        fn() {
+          let k = match sheet_kind.get() {
+            ActiveSheet::None => 0
+            ActiveSheet::FaceToFace => 1
+            ActiveSheet::ConnectAgent => 2
+            ActiveSheet::MyCardQr => 3
+            ActiveSheet::FriendDetail(_) => 4
+            ActiveSheet::DisconnectConfirm(_, _) => 5
+            ActiveSheet::AccountPopover => 6
+            ActiveSheet::RoomMenu => 7
+            ActiveSheet::RecoveryCode => 8
+            ActiveSheet::ConfirmRegenerateRecovery => 9
+          }
+          let pm = if pair_mode.get() == PairMode::EphemeralRoom { 0 } else { 1 }
+          let lt = if long_term_on.get() { 1 } else { 0 }
+          let pend = if pending_invite_copy_cid.get() != "" { 1 } else { 0 }
+          let rec_k = if recovery_code_to_save.get() != "" { 1 } else { 0 }
+          snap_rev.get() * 1024 + k * 64 + pair_tab.get() * 32 + pm * 16 + lt * 8 + pend * 4 + rec_k * 2
+        },
+        fn(inner : view::View, _r : Int) -> Unit {
+          let cur = snap_ref.v
+          let cid = resolve_active_channel_id(cur, selected_channel_id.untracked())
+          mobile_sheet_body(
+            inner,
+            cur,
+            sheet_kind.untracked(),
+            embedded,
+            plugin_host,
+            min_hit,
+            dark,
+            pair_tab,
+            pair_mode,
+            pair_code_field,
+            sheet_agent_name_field,
+            pending_invite_copy_cid.untracked(),
+            recovery_code_to_save.untracked(),
+            long_term_on,
+            cid,
+            clock_ms.untracked(),
+            worker,
+            close_sheet,
+            on_copy,
+            fn(c : String, l : String) { worker.send(Cmd::DisconnectLink(c, l)) },
+            fn(uid : String, expected_code : String) {
+              worker.send(Cmd::VerifyFriendSafety(uid, expected_code, false))
+            },
+            fn() { open_sheet(ActiveSheet::MyCardQr) },
+            fn() { open_sheet(ActiveSheet::ConnectAgent) },
+            fn(c : String, m : LinkMode, peer : String) {
+              let label = effective_agent_label(sheet_agent_name_field.text())
+              pending_invite_copy_cid.set(c)
+              pending_invite_copy_mode.set(m)
+              pending_invite_copy_peer.set(peer)
+              pending_invite_copy_close.set(true)
+              show_notice("正在生成接入命令…")
+              worker.send(Cmd::CreateAgentLinkV3(c, m, label, 3600000L))
+            },
+            fn(uid : String) { worker.send(Cmd::SendFriendRequest(uid)) },
+            fn(c : String) { worker.send(Cmd::PromoteChannel(c)) },
+            fn() { open_sheet(ActiveSheet::ConfirmRegenerateRecovery) },
+            fn() {
+              worker.send(Cmd::ConfirmRecoveryCodeSaved)
+              recovery_code_to_save.set("")
+              close_sheet()
+              bump()
+            },
+          )
+        },
+      )
+    },
+  )
+  root.show(
+    fn() { notice.get() != "" },
+    fn(holder : view::View) -> Unit {
+      let _ = holder
+        .over(view::Live::Is(true))
+        .padding(view::Live::Is((16.0, 56.0, 16.0, 0.0)))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .points(view::Live::Is(false))
+      let _ = mobile_ui::Surface(
+        holder,
+        kind=mobile_ui::SurfaceKind::Pill,
+        radius=mobile_ui::SurfaceRadius::R(999.0),
+        children=fn(pill : view::View) -> Unit {
+          let _ = pill.padding(view::Live::Is((14.0, 7.0, 14.0, 7.0)))
+          let _ = mobile_ui::Label(
+            pill,
+            text=fn() { notice.get() },
+            style=mobile_tokens::TextStyle::Footnote,
+            weight=500,
+            ink=mobile_ui::Ink::Primary,
+          )
+        },
+      )
+    },
+    at_once=true,
+  )
+}

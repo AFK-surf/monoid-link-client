@@ -1,0 +1,481 @@
+///| Non-clickable opaque CLI tokens (`mlk1_`), authentication-only `S` derivations,
+///| `AdmissionCert`, `Delegation`, `AppLinkMetadata`, and HTTP Proof-of-Possession (v1.1) canonical signing helpers.
+
+import "crypto"
+
+///| Encode a Chat Agent token (139 raw bytes → `mlk1_<base64url>`). `flags` MUST be `0x00`.
+pub fn encode_chat_token(tok : ChatToken) -> Result[String, CoreError] {
+  if tok.channel_id.length() != 16 || tok.link_id.length() != 16 || tok.secret.length() != 32 || tok.creator_root_id.length() != 32 || tok.roster_head.length() != 32 {
+    return Err(CoreError::InvalidLength("chat token requires channel_id(16), link_id(16), secret(32), creator_root_id(32), roster_head(32)"))
+  }
+  if tok.roster_seq < 0L {
+    return Err(CoreError::InvalidInput("chat token roster_seq must be >= 0"))
+  }
+  if tok.flags != 0 {
+    return Err(CoreError::InvalidInput("v1.1 token flags must be 0x00"))
+  }
+  let mut raw = Bytes::new(chat_token_raw_len)
+  raw[0] = proto_version.to_byte()
+  raw[1] = token_kind_chat.to_byte()
+  let off1 = copy_into(mut raw, 2, tok.channel_id)
+  let off2 = copy_into(mut raw, off1, tok.link_id)
+  let off3 = copy_into(mut raw, off2, tok.secret)
+  let off4 = copy_into(mut raw, off3, tok.creator_root_id)
+  let off5 = copy_into(mut raw, off4, u64_be_bytes(tok.roster_seq.to_uint64()))
+  let off6 = copy_into(mut raw, off5, tok.roster_head)
+  raw[off6] = 0.to_byte()
+  Ok(token_prefix + b64url_encode(raw))
+}
+
+///| Decode a Chat Agent token (`mlk1_...`, strictly 139 raw bytes, `flags == 0x00`).
+pub fn decode_chat_token(s : String) -> Result[ChatToken, CoreError] {
+  if s.length() < token_prefix.length() || s.slice(0, token_prefix.length()) != token_prefix {
+    return Err(CoreError::InvalidEncoding("token must start with mlk1_"))
+  }
+  let raw = match b64url_decode(s.slice(token_prefix.length(), s.length())) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  if raw.length() != chat_token_raw_len {
+    return Err(CoreError::InvalidLength("chat token must decode to 139 bytes"))
+  }
+  if raw[0].to_int() != proto_version || raw[1].to_int() != token_kind_chat {
+    return Err(CoreError::InvalidEncoding("unexpected chat token version or kind"))
+  }
+  if raw[138].to_int() != 0 {
+    return Err(CoreError::InvalidEncoding("nonzero chat token flags rejected"))
+  }
+  if raw[98].to_int() >= 0x80 {
+    return Err(CoreError::InvalidEncoding("chat token roster_seq overflows Int64"))
+  }
+  let mut seq_u : UInt64 = 0UL
+  for i in 98..<106 {
+    seq_u = (seq_u << 8) | raw[i].to_int().to_int64().to_uint64()
+  }
+  Ok(ChatToken::{
+    channel_id: raw.slice(2, 18),
+    link_id: raw.slice(18, 34),
+    secret: raw.slice(34, 66),
+    creator_root_id: raw.slice(66, 98),
+    roster_seq: seq_u.to_int64(),
+    roster_head: raw.slice(106, 138),
+    flags: 0,
+  })
+}
+
+///| Encode an App Agent token (99 raw bytes → `mlk1_<base64url>`). `flags` MUST be `0x00`.
+pub fn encode_app_token(tok : AppToken) -> Result[String, CoreError] {
+  if tok.channel_id.length() != 16 || tok.link_id.length() != 16 || tok.secret.length() != 32 || tok.pk_app_noise_static.length() != 32 {
+    return Err(CoreError::InvalidLength("app token requires channel_id(16), link_id(16), secret(32), pk_app_noise_static(32)"))
+  }
+  if tok.flags != 0 {
+    return Err(CoreError::InvalidInput("v1.1 token flags must be 0x00"))
+  }
+  let mut raw = Bytes::new(app_token_raw_len)
+  raw[0] = proto_version.to_byte()
+  raw[1] = token_kind_app.to_byte()
+  let off1 = copy_into(mut raw, 2, tok.channel_id)
+  let off2 = copy_into(mut raw, off1, tok.link_id)
+  let off3 = copy_into(mut raw, off2, tok.secret)
+  let off4 = copy_into(mut raw, off3, tok.pk_app_noise_static)
+  raw[off4] = 0.to_byte()
+  Ok(token_prefix + b64url_encode(raw))
+}
+
+///| Decode an App Agent token (`mlk1_...`, strictly 99 raw bytes, `flags == 0x00`).
+pub fn decode_app_token(s : String) -> Result[AppToken, CoreError] {
+  if s.length() < token_prefix.length() || s.slice(0, token_prefix.length()) != token_prefix {
+    return Err(CoreError::InvalidEncoding("token must start with mlk1_"))
+  }
+  let raw = match b64url_decode(s.slice(token_prefix.length(), s.length())) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  if raw.length() != app_token_raw_len {
+    return Err(CoreError::InvalidLength("app token must decode to 99 bytes"))
+  }
+  if raw[0].to_int() != proto_version || raw[1].to_int() != token_kind_app {
+    return Err(CoreError::InvalidEncoding("unexpected app token version or kind"))
+  }
+  if raw[98].to_int() != 0 {
+    return Err(CoreError::InvalidEncoding("nonzero app token flags rejected"))
+  }
+  Ok(AppToken::{
+    channel_id: raw.slice(2, 18),
+    link_id: raw.slice(18, 34),
+    secret: raw.slice(34, 66),
+    pk_app_noise_static: raw.slice(66, 98),
+    flags: 0,
+  })
+}
+
+///| Derive `K_redeem = HKDF-SHA256(salt=b"", ikm=S, info="monoid.link/redeem-auth/v1", len=32)`.
+pub fn derive_redeem_key(secret : Bytes) -> Result[Bytes, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("token secret S must be 32 bytes"))
+  }
+  match crypto::hkdf_sha256(Bytes::new(0), secret, tag_redeem_auth.to_bytes(), 32) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| Compute server-stored `redeem_hash = SHA256(K_redeem)`.
+pub fn derive_redeem_hash(secret : Bytes) -> Result[Bytes, CoreError] {
+  let k = derive_redeem_key(secret)?
+  Ok(crypto::sha256(k))
+}
+
+///| Derive Ed25519 seed `HKDF-SHA256(salt=b"", ikm=S, info="monoid.link/invite-sign/v1", len=32)`.
+pub fn derive_invite_seed(secret : Bytes) -> Result[Bytes, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("token secret S must be 32 bytes"))
+  }
+  match crypto::hkdf_sha256(Bytes::new(0), secret, tag_invite_sign.to_bytes(), 32) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| Derive `pk_invite` (32B Ed25519 public key) from `S`.
+pub fn derive_invite_pubkey(secret : Bytes) -> Result[Bytes, CoreError] {
+  let mut seed = derive_invite_seed(secret)?
+  match crypto::ed25519_public_key(seed) {
+    Ok(pk) => {
+      wipe_bytes(mut seed)
+      Ok(pk)
+    }
+    Err(e) => {
+      wipe_bytes(mut seed)
+      Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+    }
+  }
+}
+
+///| Derive App Lane A Noise PSK = `HKDF-SHA256(salt=b"", ikm=S, info="monoid.link/app-psk/v1", len=32)`.
+pub fn derive_app_psk(secret : Bytes) -> Result[Bytes, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("token secret S must be 32 bytes"))
+  }
+  match crypto::hkdf_sha256(Bytes::new(0), secret, tag_app_psk.to_bytes(), 32) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| Sign an `AgentAdmissionCert` with inviter device's Ed25519 signing seed.
+pub fn sign_admission_cert(
+  cert : AgentAdmissionCert,
+  sk_inviter_device_sign : Bytes,
+) -> Result[AgentAdmissionCert, CoreError] {
+  let _ = LinkMode::parse(cert.link_mode)?
+  let body = admission_cert_to_cbor_bytes(cert, false)?
+  let input = concat2(tag_admission_cert.to_bytes(), body)
+  let sig = match crypto::ed25519_sign(sk_inviter_device_sign, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(AgentAdmissionCert::{
+    channel_id: cert.channel_id,
+    link_id: cert.link_id,
+    pk_invite: cert.pk_invite,
+    inviter_root_id: cert.inviter_root_id,
+    inviter_device_id: cert.inviter_device_id,
+    link_mode: cert.link_mode,
+    expires_at_ms: cert.expires_at_ms,
+    created_at_ms: cert.created_at_ms,
+    sig: sig,
+  })
+}
+
+///| Verify an `AgentAdmissionCert` against inviter's verified Personal Key Chain.
+pub fn verify_admission_cert(
+  cert : AgentAdmissionCert,
+  inviter_chain : PersonChainState,
+  now_ms : Int64,
+) -> Result[Unit, CoreError] {
+  let _ = LinkMode::parse(cert.link_mode)?
+  verify_pinned_root_id(inviter_chain.root_id, cert.inviter_root_id)?
+  if cert.expires_at_ms > 0L && now_ms >= cert.expires_at_ms {
+    return Err(CoreError::EpochExpired)
+  }
+  let ds = match inviter_chain.find_device(cert.inviter_device_id) {
+    Some(d) => d
+    None => return Err(CoreError::UnauthorizedSigner("inviter device not found"))
+  }
+  if ds.revoked {
+    return Err(CoreError::DeviceRevoked(cert.inviter_device_id))
+  }
+  let body = admission_cert_to_cbor_bytes(cert, false)?
+  let input = concat2(tag_admission_cert.to_bytes(), body)
+  match crypto::ed25519_verify_strict(ds.device.pk_device_sign, input, cert.sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("admission cert signature invalid"))
+  }
+}
+
+///| Sign an `AgentDelegation` using `sk_invite` (derived from `S`).
+pub fn sign_agent_delegation(
+  del : AgentDelegation,
+  sk_invite_seed : Bytes,
+) -> Result[AgentDelegation, CoreError] {
+  let body = agent_delegation_to_cbor_bytes(del, false)?
+  let input = concat2(tag_agent_delegation.to_bytes(), body)
+  let sig = match crypto::ed25519_sign(sk_invite_seed, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(AgentDelegation::{
+    channel_id: del.channel_id,
+    link_id: del.link_id,
+    agent_id: del.agent_id,
+    pk_agent_sign: del.pk_agent_sign,
+    pk_agent_box: del.pk_agent_box,
+    created_at_ms: del.created_at_ms,
+    sig: sig,
+  })
+}
+
+///| Verify an `AgentDelegation` against `pk_invite`.
+pub fn verify_agent_delegation(
+  del : AgentDelegation,
+  pk_invite : Bytes,
+) -> Result[Unit, CoreError] {
+  if pk_invite.length() != 32 || del.sig.length() != 64 {
+    return Err(CoreError::InvalidLength("invalid pk_invite or delegation sig length"))
+  }
+  let body = agent_delegation_to_cbor_bytes(del, false)?
+  let input = concat2(tag_agent_delegation.to_bytes(), body)
+  match crypto::ed25519_verify_strict(pk_invite, input, del.sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("agent delegation signature invalid"))
+  }
+}
+
+///| Verify an `AgentAdmissionCert` directly against a caller-verified inviter device Ed25519 pubkey.
+pub fn verify_admission_cert_with_pk(
+  cert : AgentAdmissionCert,
+  expected_channel_id : String,
+  expected_link_id : String,
+  expected_inviter_root_id : Bytes,
+  inviter_device_pk_sign : Bytes,
+  now_ms : Int64,
+) -> Result[Unit, CoreError] {
+  let _ = LinkMode::parse(cert.link_mode)?
+  if cert.pk_invite.length() != 32 || cert.inviter_root_id.length() != 32 || inviter_device_pk_sign.length() != 32 || cert.sig.length() != 64 {
+    return Err(CoreError::InvalidLength("invalid admission cert key or sig length"))
+  }
+  if cert.channel_id != expected_channel_id || cert.link_id != expected_link_id {
+    return Err(CoreError::ActionMismatch("admission cert channel_id/link_id mismatch"))
+  }
+  if !ct_bytes_eq(cert.inviter_root_id, expected_inviter_root_id) {
+    return Err(CoreError::TrustBreak("admission cert inviter_root_id mismatch"))
+  }
+  if cert.expires_at_ms > 0L && now_ms >= cert.expires_at_ms {
+    return Err(CoreError::EpochExpired)
+  }
+  let body = admission_cert_to_cbor_bytes(cert, false)?
+  let input = concat2(tag_admission_cert.to_bytes(), body)
+  match crypto::ed25519_verify_strict(inviter_device_pk_sign, input, cert.sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("admission cert signature invalid"))
+  }
+}
+
+///| Strictly decode and verify a redeemed `AgentDelegation` against trusted `pk_invite` and expected link/keys.
+pub fn verify_redeemed_agent_delegation(
+  delegation_cbor : Bytes,
+  delegation_sig_opt : Option[Bytes],
+  expected_channel_id : String,
+  expected_link_id : String,
+  expected_pk_agent_sign : Bytes,
+  expected_pk_agent_box : Bytes,
+  trusted_pk_invite : Bytes,
+) -> Result[AgentDelegation, CoreError] {
+  let del = decode_agent_delegation_cbor(delegation_cbor)?
+  let resolved_sig = match delegation_sig_opt {
+    Some(s) => {
+      if s.length() != 64 {
+        return Err(CoreError::InvalidLength("detached delegation signature must be 64 bytes"))
+      }
+      if del.sig.length() > 0 && !ct_bytes_eq(s, del.sig) {
+        return Err(CoreError::InvalidSignature("detached and embedded delegation signatures disagree"))
+      }
+      s
+    }
+    None => {
+      if del.sig.length() != 64 {
+        return Err(CoreError::InvalidSignature("missing agent delegation signature"))
+      }
+      del.sig
+    }
+  }
+  if del.channel_id != expected_channel_id || del.link_id != expected_link_id {
+    return Err(CoreError::ActionMismatch("agent delegation channel_id/link_id mismatch"))
+  }
+  if !ct_bytes_eq(del.pk_agent_sign, expected_pk_agent_sign) || !ct_bytes_eq(del.pk_agent_box, expected_pk_agent_box) {
+    return Err(CoreError::ActionMismatch("agent delegation keys do not match redeemed link"))
+  }
+  let signed = AgentDelegation::{
+    channel_id: del.channel_id,
+    link_id: del.link_id,
+    agent_id: del.agent_id,
+    pk_agent_sign: del.pk_agent_sign,
+    pk_agent_box: del.pk_agent_box,
+    created_at_ms: del.created_at_ms,
+    sig: resolved_sig,
+  }
+  verify_agent_delegation(signed, trusted_pk_invite)?
+  Ok(signed)
+}
+
+///| Sign `AppLinkMetadata` over `tag_app_link_meta || deterministic_cbor(meta)` with `sk_app_sign`.
+pub fn sign_app_link_metadata(
+  meta : AppLinkMetadata,
+  sk_app_sign_seed : Bytes,
+) -> Result[AppLinkMetadata, CoreError] {
+  let body = app_link_metadata_to_cbor_bytes(meta, false)?
+  let input = concat2(tag_app_link_meta.to_bytes(), body)
+  let sig = match crypto::ed25519_sign(sk_app_sign_seed, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(AppLinkMetadata::{
+    v: meta.v,
+    suite_id: meta.suite_id,
+    binding_id: meta.binding_id,
+    link_id: meta.link_id,
+    channel_id: meta.channel_id,
+    pk_app_noise_static: meta.pk_app_noise_static,
+    pk_app_sign: meta.pk_app_sign,
+    expires_at_ms: meta.expires_at_ms,
+    allowed_tools: meta.allowed_tools,
+    sig: sig,
+  })
+}
+
+///| Verify `AppLinkMetadata` against the decoded `AppToken`, pinned `pk_app_sign`, and clock.
+pub fn verify_app_link_metadata(
+  meta : AppLinkMetadata,
+  token : AppToken,
+  pinned_pk_app_sign : Bytes,
+  now_ms : Int64,
+) -> Result[Unit, CoreError] {
+  if meta.v != proto_version || meta.suite_id != suite_id_v1 {
+    return Err(CoreError::InvalidInput("unsupported AppLinkMetadata version or suite"))
+  }
+  if now_ms >= meta.expires_at_ms {
+    return Err(CoreError::EpochExpired)
+  }
+  let meta_ch = match uuid_to_bytes(meta.channel_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  let meta_lk = match uuid_to_bytes(meta.link_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  if !ct_bytes_eq(meta_ch, token.channel_id) || !ct_bytes_eq(meta_lk, token.link_id) {
+    return Err(CoreError::ActionMismatch("AppLinkMetadata channel_id/link_id mismatch with token"))
+  }
+  if !ct_bytes_eq(meta.pk_app_noise_static, token.pk_app_noise_static) {
+    return Err(CoreError::ActionMismatch("AppLinkMetadata pk_app_noise_static mismatch with token"))
+  }
+  if !ct_bytes_eq(meta.pk_app_sign, pinned_pk_app_sign) {
+    return Err(CoreError::TrustBreak("AppLinkMetadata pk_app_sign does not match pinned AppBinding"))
+  }
+  let body = app_link_metadata_to_cbor_bytes(meta, false)?
+  let input = concat2(tag_app_link_meta.to_bytes(), body)
+  match crypto::ed25519_verify_strict(pinned_pk_app_sign, input, meta.sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("AppLinkMetadata signature invalid"))
+  }
+}
+
+///| Canonical HTTP Proof-of-Possession (v1.1) signing input (newline-separated fields after domain tag):
+///| `"monoid.link/pop-http/v1\0" || ACTOR_KIND || "\n" || ACTOR_ID || "\n" || METHOD_UPPER || "\n" || ORIGIN_FORM_TARGET || "\n" || LOWER_HEX_SHA256_BODY || "\n" || DECIMAL_TS_MS || "\n" || NONCE_RAW`
+pub fn pop_signing_input(
+  actor_kind : ActorKind,
+  actor_id : String,
+  method : String,
+  path_and_query : String,
+  body : Bytes,
+  timestamp_ms : Int64,
+  nonce_b64 : String,
+) -> Bytes {
+  let body_hex = crypto::sha256_hex(body)
+  let s = tag_pop_http
+    + actor_kind.as_str() + "\n"
+    + actor_id + "\n"
+    + method + "\n"
+    + path_and_query + "\n"
+    + body_hex + "\n"
+    + timestamp_ms.to_string() + "\n"
+    + nonce_b64
+  s.to_bytes()
+}
+
+///| Sign HTTP/WS PoP v1.1 headers with an Ed25519 32-byte seed.
+pub fn sign_pop_headers(
+  actor_kind : ActorKind,
+  actor_id : String,
+  sk_seed : Bytes,
+  method : String,
+  path_and_query : String,
+  body : Bytes,
+  timestamp_ms : Int64,
+  nonce_16b : Bytes,
+) -> Result[PopHeaders, CoreError] {
+  if nonce_16b.length() != 16 {
+    return Err(CoreError::InvalidLength("PoP nonce must be 16 bytes"))
+  }
+  let nonce_b64 = b64url_encode(nonce_16b)
+  let input = pop_signing_input(actor_kind, actor_id, method, path_and_query, body, timestamp_ms, nonce_b64)
+  let sig = match crypto::ed25519_sign(sk_seed, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(PopHeaders::{
+    actor_kind: actor_kind,
+    actor_id: actor_id,
+    timestamp_ms: timestamp_ms,
+    nonce: nonce_16b,
+    sig: sig,
+  })
+}
+
+///| Verify HTTP/WS PoP v1.1 headers (`abs(now_ms - ts_ms) <= 300_000` inclusive + strict Ed25519).
+pub fn verify_pop_headers(
+  headers : PopHeaders,
+  pk_sign : Bytes,
+  method : String,
+  path_and_query : String,
+  body : Bytes,
+  now_ms : Int64,
+) -> Result[Unit, CoreError] {
+  if headers.nonce.length() != 16 || headers.sig.length() != 64 || pk_sign.length() != 32 {
+    return Err(CoreError::InvalidLength("invalid PoP header field length"))
+  }
+  let delta = if now_ms >= headers.timestamp_ms {
+    now_ms - headers.timestamp_ms
+  } else {
+    headers.timestamp_ms - now_ms
+  }
+  if delta > pop_max_skew_ms {
+    return Err(CoreError::ClockSkewExceeded)
+  }
+  let nonce_b64 = b64url_encode(headers.nonce)
+  let input = pop_signing_input(
+    headers.actor_kind,
+    headers.actor_id,
+    method,
+    path_and_query,
+    body,
+    headers.timestamp_ms,
+    nonce_b64,
+  )
+  match crypto::ed25519_verify_strict(pk_sign, input, headers.sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("PoP ed25519_verify_strict failed"))
+  }
+}

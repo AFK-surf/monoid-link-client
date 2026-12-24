@@ -1,0 +1,637 @@
+///| App Approval Integrity, Preview Sanitization (loud `invalid_preview` on oversized `app_fact`),
+///| `action_hash`, `preview_hash`, `ApprovalChallenge`, `ApprovalDecision` (`P-256` ES256),
+///| `AuditReceipt`, and Lane A `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s` wrapper
+///| following the v1.1 approval wire format: canonical CBOR, raw-bytes hashes, and P-256 ES256 signatures.
+
+import "crypto"
+import "noise"
+
+///| True if a Unicode scalar value is a control or bidi override/isolate character
+///| stripped from approval preview text (`U+0000..001F`, `U+007F..009F`, `U+200E..200F`, `U+202A..202E`, `U+2066..2069`).
+fn is_forbidden_preview_cp(cp : Int) -> Bool {
+  if cp >= 0 && cp <= 0x1F {
+    return true
+  }
+  if cp >= 0x7F && cp <= 0x9F {
+    return true
+  }
+  if cp == 0x200E || cp == 0x200F {
+    return true
+  }
+  if cp >= 0x202A && cp <= 0x202E {
+    return true
+  }
+  if cp >= 0x2066 && cp <= 0x2069 {
+    return true
+  }
+  false
+}
+
+///| Strip control and bidi characters from UTF-8 text; return `(cleaned, scalar_count)`.
+pub fn strip_preview_text(s : String) -> (String, Int) {
+  let bytes = s.to_bytes()
+  let n = bytes.length()
+  let mut out : Array[Byte] = []
+  let mut i = 0
+  let mut count = 0
+  while i < n {
+    let b0 = bytes[i].to_int()
+    if b0 < 0x80 {
+      if !is_forbidden_preview_cp(b0) {
+        out.push(b0.to_byte())
+        count = count + 1
+      }
+      i = i + 1
+    } else if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+      let b1 = bytes[i + 1].to_int()
+      let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      if !is_forbidden_preview_cp(cp) {
+        out.push(b0.to_byte())
+        out.push(b1.to_byte())
+        count = count + 1
+      }
+      i = i + 2
+    } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if !is_forbidden_preview_cp(cp) {
+        out.push(b0.to_byte())
+        out.push(b1.to_byte())
+        out.push(b2.to_byte())
+        count = count + 1
+      }
+      i = i + 3
+    } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      let b3 = bytes[i + 3].to_int()
+      let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      if !is_forbidden_preview_cp(cp) {
+        out.push(b0.to_byte())
+        out.push(b1.to_byte())
+        out.push(b2.to_byte())
+        out.push(b3.to_byte())
+        count = count + 1
+      }
+      i = i + 4
+    } else {
+      i = i + 1
+    }
+  }
+  let mut buf = Bytes::new(out.length())
+  for k in 0..<out.length() {
+    buf[k] = out[k]
+  }
+  (buf.to_string(), count)
+}
+
+///| Take the first `max_cp` Unicode scalar values from already-stripped UTF-8 text.
+fn take_codepoints(s : String, max_cp : Int) -> String {
+  let bytes = s.to_bytes()
+  let n = bytes.length()
+  let mut i = 0
+  let mut count = 0
+  while i < n && count < max_cp {
+    let b0 = bytes[i].to_int()
+    if b0 < 0x80 {
+      i = i + 1
+    } else if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+      i = i + 2
+    } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+      i = i + 3
+    } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+      i = i + 4
+    } else {
+      i = i + 1
+    }
+    count = count + 1
+  }
+  bytes.slice(0, i).to_string()
+}
+
+///| Sanitize approval preview fields (strip control/bidi characters and enforce length limits):
+///| - Max 16 fields (excess -> `InvalidPreview`).
+///| - `label` <= 64 scalars (excess -> `InvalidPreview`).
+///| - `app_fact` value > 512 scalars -> loud `InvalidPreview` (NEVER silently truncated).
+///| - `agent_arg` value > 512 scalars -> capped with explicit `"…[truncated]"` suffix.
+pub fn sanitize_preview_fields(fields : Array[PreviewField]) -> Result[Array[PreviewField], CoreError] {
+  if fields.length() > max_preview_fields {
+    return Err(CoreError::InvalidPreview("preview exceeds maximum of 16 fields"))
+  }
+  let mut out : Array[PreviewField] = []
+  for i in 0..<fields.length() {
+    let f = fields[i]
+    let (clean_label, label_len) = strip_preview_text(f.label)
+    if label_len > max_preview_label_cp {
+      return Err(CoreError::InvalidPreview("preview label exceeds 64 Unicode scalars"))
+    }
+    let (clean_val, val_len) = strip_preview_text(f.value)
+    let final_val = if val_len > max_preview_value_cp {
+      match f.source {
+        PreviewSource::AppFact => {
+          return Err(CoreError::InvalidPreview("app_fact value exceeds 512 Unicode scalars"))
+        }
+        PreviewSource::AgentArg => {
+          let keep = max_preview_value_cp - 12 // len("…[truncated]") == 12 scalars
+          take_codepoints(clean_val, keep) + truncated_suffix
+        }
+      }
+    } else {
+      clean_val
+    }
+    out.push(PreviewField::{
+      label: clean_label,
+      value: final_val,
+      source: f.source,
+    })
+  }
+  Ok(out)
+}
+
+///| Compute raw-bytes `action_hash` with big-endian u32 length prefixes:
+///| `SHA256("monoid.link/app-action/v1\0" || lp(binding_id_16B) || lp(link_id_16B) || lp(req_id_16B) || pk_app_sign_32B || lp(tool_utf8) || lp(raw_args_bytes) || lp(canonical_action_bytes))`
+///| where `lp(x) = u32_be(len(x)) || x`.
+pub fn compute_action_hash(
+  binding_id : String,
+  link_id : String,
+  req_id : String,
+  pk_app_sign : Bytes,
+  tool : String,
+  raw_args_bytes : Bytes,
+  pending_action : PendingAction,
+) -> Result[Bytes, CoreError] {
+  if pk_app_sign.length() != 32 {
+    return Err(CoreError::InvalidLength("pk_app_sign must be 32 bytes"))
+  }
+  let b_id = match uuid_to_bytes(binding_id) { Ok(b) => b, Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  let l_id = match uuid_to_bytes(link_id) { Ok(b) => b, Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  let r_id = match uuid_to_bytes(req_id) { Ok(b) => b, Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  let action_cbor = pending_action_to_cbor_bytes(pending_action)?
+  let input = concat_all([
+    tag_app_action.to_bytes(),
+    len_prefixed(b_id),
+    len_prefixed(l_id),
+    len_prefixed(r_id),
+    pk_app_sign,
+    len_prefixed(tool.to_bytes()),
+    len_prefixed(raw_args_bytes),
+    len_prefixed(action_cbor),
+  ])
+  Ok(crypto::sha256(input))
+}
+
+///| Compute `preview_hash = SHA256("monoid.link/approval-preview/v1\0" || CBOR(sanitized_fields[]))`.
+pub fn compute_preview_hash(fields : Array[PreviewField]) -> Result[Bytes, CoreError] {
+  let clean = sanitize_preview_fields(fields)?
+  let cbor_bytes = encode_cbor_det(preview_fields_to_cbor(clean))?
+  Ok(crypto::sha256(concat2(tag_approval_preview.to_bytes(), cbor_bytes)))
+}
+
+///| Sign an `ApprovalChallenge` with `sk_app_sign` (Ed25519 32-byte seed).
+pub fn sign_approval_challenge(
+  ch : ApprovalChallenge,
+  sk_app_sign_seed : Bytes,
+) -> Result[ApprovalChallenge, CoreError] {
+  let clean_fields = sanitize_preview_fields(ch.fields)?
+  let clean = ApprovalChallenge::{
+    challenge_id: ch.challenge_id,
+    binding_id: ch.binding_id,
+    link_id: ch.link_id,
+    req_id: ch.req_id,
+    user_root_id: ch.user_root_id,
+    tool: ch.tool,
+    action_hash: ch.action_hash,
+    preview_hash: ch.preview_hash,
+    fields: clean_fields,
+    expires_at_ms: ch.expires_at_ms,
+    app_domain: ch.app_domain,
+    app_domain_verified: ch.app_domain_verified,
+    app_sig: Bytes::new(0),
+  }
+  let body = approval_challenge_to_cbor_bytes(clean, false)?
+  let input = concat2(tag_approval_challenge.to_bytes(), body)
+  let sig = match crypto::ed25519_sign(sk_app_sign_seed, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(ApprovalChallenge::{
+    challenge_id: clean.challenge_id,
+    binding_id: clean.binding_id,
+    link_id: clean.link_id,
+    req_id: clean.req_id,
+    user_root_id: clean.user_root_id,
+    tool: clean.tool,
+    action_hash: clean.action_hash,
+    preview_hash: clean.preview_hash,
+    fields: clean.fields,
+    expires_at_ms: clean.expires_at_ms,
+    app_domain: clean.app_domain,
+    app_domain_verified: clean.app_domain_verified,
+    app_sig: sig,
+  })
+}
+
+///| Verify an `ApprovalChallenge` signature and confirm `preview_hash` matches `fields`.
+pub fn verify_approval_challenge(
+  ch : ApprovalChallenge,
+  pk_app_sign : Bytes,
+  now_ms : Int64,
+) -> Result[Unit, CoreError] {
+  if pk_app_sign.length() != 32 || ch.app_sig.length() != 64 {
+    return Err(CoreError::InvalidLength("invalid pk_app_sign or app_sig length"))
+  }
+  if now_ms >= ch.expires_at_ms {
+    return Err(CoreError::EpochExpired)
+  }
+  let computed_ph = compute_preview_hash(ch.fields)?
+  if !ct_bytes_eq(computed_ph, ch.preview_hash) {
+    return Err(CoreError::ActionMismatch("challenge preview_hash does not match fields"))
+  }
+  let body = approval_challenge_to_cbor_bytes(ch, false)?
+  let input = concat2(tag_approval_challenge.to_bytes(), body)
+  match crypto::ed25519_verify_strict(pk_app_sign, input, ch.app_sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("approval challenge ed25519_verify_strict failed"))
+  }
+}
+
+///| Sign an `ApprovalDecision` using the device's `P-256` (`ES256`, 64B `r || s`) key.
+pub fn sign_approval_decision(
+  dec : ApprovalDecision,
+  sk_approval_p256 : Bytes,
+) -> Result[ApprovalDecision, CoreError] {
+  if sk_approval_p256.length() != 32 {
+    return Err(CoreError::InvalidLength("P-256 secret scalar must be 32 bytes"))
+  }
+  let body = approval_decision_to_cbor_bytes(dec, false)?
+  let input = concat2(tag_approval_decision.to_bytes(), body)
+  let sig = match crypto::p256_sign_es256(sk_approval_p256, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(ApprovalDecision::{
+    challenge_id: dec.challenge_id,
+    binding_id: dec.binding_id,
+    link_id: dec.link_id,
+    req_id: dec.req_id,
+    user_root_id: dec.user_root_id,
+    action_hash: dec.action_hash,
+    preview_hash: dec.preview_hash,
+    decision: dec.decision,
+    decided_at_ms: dec.decided_at_ms,
+    signer_device_id: dec.signer_device_id,
+    signer_hw_presence: dec.signer_hw_presence,
+    signer_chain_head: dec.signer_chain_head,
+    p256_sig: sig,
+  })
+}
+
+///| Verify an `ApprovalDecision` against its `ApprovalChallenge`, `PersonChainState`,
+///| `min_hw_presence`, and inclusive expiry.
+pub fn verify_approval_decision(
+  challenge : ApprovalChallenge,
+  decision : ApprovalDecision,
+  user_chain : PersonChainState,
+  min_hw_presence : HwPresence,
+  now_ms : Int64,
+) -> Result[Unit, CoreError] {
+  if now_ms >= challenge.expires_at_ms {
+    return Err(CoreError::EpochExpired)
+  }
+  if decision.challenge_id != challenge.challenge_id
+    || decision.binding_id != challenge.binding_id
+    || decision.link_id != challenge.link_id
+    || decision.req_id != challenge.req_id
+    || !ct_bytes_eq(decision.user_root_id, challenge.user_root_id) {
+    return Err(CoreError::ActionMismatch("decision identifiers do not match challenge"))
+  }
+  verify_pinned_root_id(user_chain.root_id, decision.user_root_id)?
+  if !ct_bytes_eq(decision.action_hash, challenge.action_hash) {
+    return Err(CoreError::ActionMismatch("decision action_hash mismatch"))
+  }
+  if !ct_bytes_eq(decision.preview_hash, challenge.preview_hash) {
+    return Err(CoreError::ActionMismatch("decision preview_hash mismatch"))
+  }
+  let ds = match user_chain.find_device(decision.signer_device_id) {
+    Some(d) => d
+    None => return Err(CoreError::UnauthorizedSigner("approval signer device not on chain"))
+  }
+  if ds.revoked {
+    return Err(CoreError::DeviceRevoked(decision.signer_device_id))
+  }
+  if !ds.device.hw_presence.meets(min_hw_presence) {
+    return Err(CoreError::HwPresenceInsufficient)
+  }
+  if decision.signer_hw_presence.as_str() != ds.device.hw_presence.as_str() {
+    return Err(CoreError::ActionMismatch("decision hw_presence disagrees with personal chain"))
+  }
+  if decision.p256_sig.length() != 64 {
+    return Err(CoreError::InvalidLength("P-256 ES256 sig must be 64 bytes (r || s)"))
+  }
+  let body = approval_decision_to_cbor_bytes(decision, false)?
+  let input = concat2(tag_approval_decision.to_bytes(), body)
+  match crypto::p256_verify_es256(ds.device.pk_approval_p256, input, decision.p256_sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("approval decision P-256 ES256 verification failed"))
+  }
+}
+
+///| Sign an `AuditReceipt` over its domain-separated deterministic CBOR payload with `sk_app_sign`.
+pub fn sign_audit_receipt(
+  rc : AuditReceipt,
+  sk_app_sign_seed : Bytes,
+) -> Result[AuditReceipt, CoreError] {
+  let clean_fields = sanitize_preview_fields(rc.summary_fields)?
+  let clean = AuditReceipt::{
+    challenge_id: rc.challenge_id,
+    binding_id: rc.binding_id,
+    link_id: rc.link_id,
+    req_id: rc.req_id,
+    action_hash: rc.action_hash,
+    status: rc.status,
+    executed_at_ms: rc.executed_at_ms,
+    summary_fields: clean_fields,
+    app_sig: Bytes::new(0),
+  }
+  let body = audit_receipt_to_cbor_bytes(clean, false)?
+  let input = concat2(tag_audit_receipt.to_bytes(), body)
+  let sig = match crypto::ed25519_sign(sk_app_sign_seed, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(AuditReceipt::{
+    challenge_id: clean.challenge_id,
+    binding_id: clean.binding_id,
+    link_id: clean.link_id,
+    req_id: clean.req_id,
+    action_hash: clean.action_hash,
+    status: clean.status,
+    executed_at_ms: clean.executed_at_ms,
+    summary_fields: clean.summary_fields,
+    app_sig: sig,
+  })
+}
+
+///| Verify an `AuditReceipt` signature against `pk_app_sign`.
+pub fn verify_audit_receipt(rc : AuditReceipt, pk_app_sign : Bytes) -> Result[Unit, CoreError] {
+  if pk_app_sign.length() != 32 || rc.app_sig.length() != 64 {
+    return Err(CoreError::InvalidLength("invalid pk_app_sign or receipt sig length"))
+  }
+  let body = audit_receipt_to_cbor_bytes(rc, false)?
+  let input = concat2(tag_audit_receipt.to_bytes(), body)
+  match crypto::ed25519_verify_strict(pk_app_sign, input, rc.app_sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("audit receipt signature invalid"))
+  }
+}
+
+// --- Lane A: `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s` ---
+
+///| Lane A Noise prologue bytes:
+///| `"monoid.link/app-lane-a/v1\0" || channel_id_16B || link_id_16B`.
+pub fn lane_a_prologue(channel_id : String, link_id : String) -> Result[Bytes, CoreError] {
+  let ch_b = match uuid_to_bytes(channel_id) { Ok(b) => b, Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  let lk_b = match uuid_to_bytes(link_id) { Ok(b) => b, Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  Ok(concat_all([tag_app_lane_a.to_bytes(), ch_b, lk_b]))
+}
+
+///| v2 tunnel Noise prologue binding session ID and both static X25519 keys:
+///| `"monoid.link/v2/tunnel\0" || session_id_16B || pk_app_noise_static_32B || pk_daemon_noise_static_32B`.
+pub fn v2_tunnel_prologue(
+  session_id : String,
+  pk_app_noise_static : Bytes,
+  pk_daemon_noise_static : Bytes,
+) -> Result[Bytes, CoreError] {
+  if pk_app_noise_static.length() != 32 || pk_daemon_noise_static.length() != 32 {
+    return Err(CoreError::InvalidLength("v2 tunnel static keys must be 32 bytes"))
+  }
+  let sid_b = match uuid_to_bytes(session_id) { Ok(b) => b, Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  Ok(concat_all([tag_v2_tunnel.to_bytes(), sid_b, pk_app_noise_static, pk_daemon_noise_static]))
+}
+
+///| Bidirectional anti-replay transport cipher state wrapping `noise::Transport`.
+pub struct LaneATransport {
+  mut inner : noise::Transport
+  pub handshake_hash : Bytes
+}
+
+///| Encrypt an outbound frame inside the Lane A Noise tunnel (max 65519B plaintext, monotonic nonce).
+pub fn LaneATransport::seal(mut self : LaneATransport, plaintext : Bytes) -> Result[Bytes, CoreError] {
+  if plaintext.length() > max_lane_a_plaintext_len {
+    return Err(CoreError::InvalidLength("lane-a plaintext exceeds 65519 bytes"))
+  }
+  match self.inner.send.encrypt(Bytes::new(0), plaintext) {
+    Ok(ct) => Ok(ct)
+    Err(_) => Err(CoreError::NoiseFailure("lane-a encrypt failed or nonce exhausted"))
+  }
+}
+
+///| Decrypt an inbound frame inside the Lane A Noise tunnel (rejects replay/reorder/tamper).
+pub fn LaneATransport::open(mut self : LaneATransport, ciphertext : Bytes) -> Result[Bytes, CoreError] {
+  match self.inner.receive.decrypt(Bytes::new(0), ciphertext) {
+    Ok(pt) => Ok(pt)
+    Err(_) => Err(CoreError::ReplayRejected)
+  }
+}
+
+///| Initiator (Agent) side of the Lane A hybrid handshake.
+///| Responder has ONLY a 32-byte X25519 static key (`pk_app_noise_static`); no static ML-KEM key.
+pub struct LaneAInitiator {
+  mut hs : noise::HandshakeState
+}
+
+pub fn LaneAInitiator::new_with_psk(
+  agent_static_sk : Bytes,
+  agent_ephemeral_sk : Bytes,
+  kem_seed_64b : Bytes,
+  pk_app_noise_static : Bytes,
+  prologue : Bytes,
+  psk_32b : Bytes,
+) -> Result[LaneAInitiator, CoreError] {
+  if psk_32b.length() != 32 {
+    return Err(CoreError::InvalidLength("noise PSK must be 32 bytes"))
+  }
+  let mut psk_owned = Bytes::new(32)
+  let _ = copy_into(mut psk_owned, 0, psk_32b)
+  let hs = match noise::HandshakeState::initiator_hfs(
+    agent_static_sk,
+    agent_ephemeral_sk,
+    kem_seed_64b,
+    pk_app_noise_static,
+    prologue,
+    psk_owned,
+  ) {
+    Ok(h) => h
+    Err(_) => {
+      wipe_bytes(mut psk_owned)
+      return Err(CoreError::NoiseFailure("initiator_hfs setup failed"))
+    }
+  }
+  Ok(LaneAInitiator::{ hs: hs })
+}
+
+pub fn LaneAInitiator::new(
+  agent_static_sk : Bytes,
+  agent_ephemeral_sk : Bytes,
+  kem_seed_64b : Bytes,
+  pk_app_noise_static : Bytes,
+  prologue : Bytes,
+  token_secret : Bytes,
+) -> Result[LaneAInitiator, CoreError] {
+  let mut psk = derive_app_psk(token_secret)?
+  let res = LaneAInitiator::new_with_psk(
+    agent_static_sk,
+    agent_ephemeral_sk,
+    kem_seed_64b,
+    pk_app_noise_static,
+    prologue,
+    psk,
+  )
+  wipe_bytes(mut psk)
+  res
+}
+
+pub fn LaneAInitiator::write_init(mut self : LaneAInitiator, payload : Bytes) -> Result[Bytes, CoreError] {
+  match self.hs.write(payload) {
+    Ok(m) => Ok(m)
+    Err(_) => Err(CoreError::NoiseFailure("write_init failed"))
+  }
+}
+
+pub fn LaneAInitiator::read_response_and_split(
+  mut self : LaneAInitiator,
+  response : Bytes,
+) -> Result[(Bytes, LaneATransport), CoreError] {
+  let payload = match self.hs.read(response) {
+    Ok(p) => p
+    Err(_) => return Err(CoreError::NoiseFailure("read_response failed"))
+  }
+  let h = self.hs.transcript_hash()
+  let tr = match self.hs.split() {
+    Ok(t) => t
+    Err(_) => return Err(CoreError::NoiseFailure("split failed"))
+  }
+  Ok((payload, LaneATransport::{ inner: tr, handshake_hash: h }))
+}
+
+///| Responder step 1 helper for `Noise_IKhfs+psk2`: decrypt `init_msg` (`-> e, es, s, ss`)
+///| WITHOUT needing the per-grant PSK yet (since `psk2` is mixed only in message 2),
+///| returning `(peer_static, early_payload)` so the daemon can verify `AppGrant` and derive
+///| `grant_psk` before calling `lane_a_responder_accept_with_psk`.
+pub fn lane_a_responder_peek_m1(
+  responder_static_sk : Bytes,
+  prologue : Bytes,
+  init_msg : Bytes,
+) -> Result[(Bytes, Bytes), CoreError] {
+  let mut dummy_e = Bytes::new(32)
+  dummy_e[0] = 1.to_byte()
+  let mut dummy_kem = Bytes::new(32)
+  dummy_kem[0] = 2.to_byte()
+  let dummy_psk = Bytes::new(32)
+  let mut hs = match noise::HandshakeState::responder_hfs(
+    responder_static_sk,
+    dummy_e,
+    dummy_kem,
+    prologue,
+    dummy_psk,
+  ) {
+    Ok(h) => h
+    Err(_) => return Err(CoreError::NoiseFailure("responder_hfs peek setup failed"))
+  }
+  let early_payload = match hs.read(init_msg) {
+    Ok(p) => p
+    Err(_) => {
+      hs.wipe()
+      return Err(CoreError::NoiseFailure("responder peek read init_msg failed"))
+    }
+  }
+  let peer_static = match hs.remote_static() {
+    Some(pk) => pk
+    None => {
+      hs.wipe()
+      return Err(CoreError::NoiseFailure("missing peer static key"))
+    }
+  }
+  hs.wipe()
+  Ok((peer_static, early_payload))
+}
+
+///| Responder (App) one-shot accept + split with an explicit 32-byte PSK.
+pub fn lane_a_responder_accept_with_psk(
+  app_static_sk : Bytes,
+  app_ephemeral_sk : Bytes,
+  kem_randomness_32b : Bytes,
+  prologue : Bytes,
+  psk_32b : Bytes,
+  init_msg : Bytes,
+  response_payload : Bytes,
+) -> Result[(Bytes, Bytes, Bytes, LaneATransport), CoreError] {
+  if psk_32b.length() != 32 {
+    return Err(CoreError::InvalidLength("noise PSK must be 32 bytes"))
+  }
+  let mut hs = match noise::HandshakeState::responder_hfs(
+    app_static_sk,
+    app_ephemeral_sk,
+    kem_randomness_32b,
+    prologue,
+    psk_32b,
+  ) {
+    Ok(h) => h
+    Err(_) => return Err(CoreError::NoiseFailure("responder_hfs setup failed"))
+  }
+  let early_payload = match hs.read(init_msg) {
+    Ok(p) => p
+    Err(_) => {
+      hs.wipe()
+      return Err(CoreError::NoiseFailure("responder read init_msg failed"))
+    }
+  }
+  let peer_static = match hs.remote_static() {
+    Some(pk) => pk
+    None => {
+      hs.wipe()
+      return Err(CoreError::NoiseFailure("missing peer static key"))
+    }
+  }
+  let resp_msg = match hs.write(response_payload) {
+    Ok(m) => m
+    Err(_) => {
+      hs.wipe()
+      return Err(CoreError::NoiseFailure("responder write response failed"))
+    }
+  }
+  let h = hs.transcript_hash()
+  let tr = match hs.split() {
+    Ok(t) => t
+    Err(_) => {
+      hs.wipe()
+      return Err(CoreError::NoiseFailure("responder split failed"))
+    }
+  }
+  Ok((peer_static, early_payload, resp_msg, LaneATransport::{ inner: tr, handshake_hash: h }))
+}
+
+///| Responder (App) one-shot accept + split for `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s`.
+pub fn lane_a_responder_accept(
+  app_static_sk : Bytes,
+  app_ephemeral_sk : Bytes,
+  kem_randomness_32b : Bytes,
+  prologue : Bytes,
+  token_secret : Bytes,
+  init_msg : Bytes,
+  response_payload : Bytes,
+) -> Result[(Bytes, Bytes, Bytes, LaneATransport), CoreError] {
+  let mut psk = derive_app_psk(token_secret)?
+  let res = lane_a_responder_accept_with_psk(
+    app_static_sk,
+    app_ephemeral_sk,
+    kem_randomness_32b,
+    prologue,
+    psk,
+    init_msg,
+    response_payload,
+  )
+  wipe_bytes(mut psk)
+  res
+}

@@ -1,0 +1,608 @@
+///| Pure `#verify`-compatible protocol state machine for `monoid.link`.
+///| Strictly free of `World`, global mutable state, closures, `Double`, and `Byte` shifts.
+///| Designed for direct Lean 4 extraction via `pionc extract-lean` and deterministic
+///| virtual-clock simulation testing (`(state, event, now_ms: Int64) -> (state, effects)`).
+
+///| Lifecycle state of a single-use temporary link.
+#verify
+pub enum LinkStatus {
+  Unused
+  PendingAdmission
+  Admitted
+  Expired
+  Revoked
+}
+
+///| Single-use link record stored in the pure FSM.
+#verify
+pub struct FsmLink {
+  pub link_id : Int64
+  pub status : LinkStatus
+  pub agent_key_tag : Int64
+  pub expires_at_ms : Int64
+}
+
+///| Lifecycle state of a canonical App approval request.
+#verify
+pub enum ReqStatus {
+  Pending
+  Approved
+  Denied
+  Cancelled
+  Expired
+  Executed
+  OutcomeUnknown
+  VersionDrift
+}
+
+///| Canonical App approval request tracked by the pure FSM.
+#verify
+pub struct FsmReq {
+  pub req_id : Int64
+  pub link_id : Int64
+  pub args_hash_tag : Int64
+  pub status : ReqStatus
+  pub expires_at_ms : Int64
+  pub exec_count : Int
+}
+
+///| Input events processed by `fsm_step`.
+#verify
+pub enum FsmEvent {
+  /// Create a single-use link with `max_uses = 1` and `expires_at_ms`.
+  CreateLink(Int64, Int64)
+  /// Agent submits `redeem + delegation` with `(link_id, agent_key_tag)`.
+  RedeemLink(Int64, Int64)
+  /// Online inviter admits pending link, minting `epoch_id + 1`.
+  AdmitLink(Int64)
+  /// Human clicks `断开` (single-tx kick + epoch rotate + revoke).
+  DisconnectLink(Int64)
+  /// Advance clock / expire links & pending approval requests.
+  TickExpire
+  /// Observe a channel envelope `(seq, prev_hash_tag, msg_hash_tag)`.
+  ObserveMessage(Int64, Int64, Int64)
+  /// App receives `invoke(req_id, link_id, args_hash_tag, expires_at_ms, needs_approval)`.
+  AppInvoke(Int64, Int64, Int64, Int64, Bool)
+  /// User submits terminal decision `(req_id, approve)`.
+  AppDecide(Int64, Bool)
+  /// App attempts commit with `version_ok` (`false` => `version_drift`).
+  AppCommit(Int64, Bool)
+  /// App encounters ambiguous downstream timeout/crash after consuming approval.
+  AppTimeoutUnknown(Int64)
+}
+
+///| Explicit effect emitted by `fsm_step` (zero callbacks / zero closures).
+#verify
+pub enum FsmEffect {
+  LinkCreated(Int64)
+  RedeemAccepted(Int64, Int64)
+  RedeemIdempotentReplay(Int64, Int64)
+  RejectLinkUsed(Int64)
+  RejectLinkExpired(Int64)
+  RejectLinkRevoked(Int64)
+  RejectNotFound(Int64)
+  RotateEpoch(Int64, Int)
+  MessageAccepted(Int64)
+  AlarmFork(Int64)
+  AlarmGap(Int64, Int64)
+  AppExecuteNow(Int64)
+  AppPending(Int64)
+  AppCachedOutcome(Int64, ReqStatus)
+  RejectIdempotencyConflict(Int64)
+  RejectMaxPending(Int64)
+  RejectAlreadyTerminal(Int64)
+  RecordOutcomeUnknown(Int64)
+  RecordVersionDrift(Int64)
+}
+
+///| Complete pure protocol state (integer IDs & `Int64` millisecond clocks only).
+#verify
+pub struct FsmState {
+  pub epoch_id : Int64
+  pub roster_seq : Int64
+  pub next_expected_seq : Int64
+  pub last_msg_hash_tag : Int64
+  pub max_pending_approvals : Int
+  pub nonce_counter : UInt64
+  pub links : Array[FsmLink]
+  pub reqs : Array[FsmReq]
+}
+
+///| Initial empty channel/app FSM state.
+#verify
+pub fn fsm_initial(max_pending : Int) -> FsmState {
+  FsmState::{
+    epoch_id: 1L,
+    roster_seq: 0L,
+    next_expected_seq: 1L,
+    last_msg_hash_tag: 0L,
+    max_pending_approvals: max_pending,
+    nonce_counter: 0UL,
+    links: [],
+    reqs: [],
+  }
+}
+
+///| Checked monotonic 64-bit transport nonce increment (reserves `u64::MAX`).
+#verify
+pub fn fsm_next_nonce(current : UInt64) -> Option[UInt64] {
+  if current == 0xFFFFFFFFFFFFFFFFUL {
+    None
+  } else {
+    Some(current + 1UL)
+  }
+}
+
+///| Count active (non-kicked, non-expired) admitted Agents.
+#verify
+pub fn fsm_active_agent_count(links : Array[FsmLink], now_ms : Int64) -> Int {
+  let mut count = 0
+  let mut i = 0
+  while i < links.length() {
+    let l = links[i]
+    match l.status {
+      LinkStatus::Admitted => {
+        if l.expires_at_ms > now_ms {
+          count = count + 1
+        }
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+  count
+}
+
+///| Count currently `Pending` approval requests for `link_id`.
+#verify
+pub fn fsm_pending_count(reqs : Array[FsmReq], link_id : Int64) -> Int {
+  let mut count = 0
+  let mut i = 0
+  while i < reqs.length() {
+    let r = reqs[i]
+    if r.link_id == link_id {
+      match r.status {
+        ReqStatus::Pending => { count = count + 1 }
+        _ => ()
+      }
+    }
+    i = i + 1
+  }
+  count
+}
+
+///| True if an approval status is terminal (no second winning CAS transition allowed).
+#verify
+pub fn fsm_is_terminal_req(status : ReqStatus) -> Bool {
+  match status {
+    ReqStatus::Pending => false
+    _ => true
+  }
+}
+
+///| Find link index by `link_id`, or `-1`.
+#verify
+fn find_link_idx(links : Array[FsmLink], link_id : Int64) -> Int {
+  let mut i = 0
+  while i < links.length() {
+    if links[i].link_id == link_id {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///| Find approval request index by `req_id`, or `-1`.
+#verify
+fn find_req_idx(reqs : Array[FsmReq], req_id : Int64) -> Int {
+  let mut i = 0
+  while i < reqs.length() {
+    if reqs[i].req_id == req_id {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///| Pure state transition `(state, event, now_ms) -> (next_state, effects)`.
+#verify
+pub fn fsm_step(
+  state : FsmState,
+  event : FsmEvent,
+  now_ms : Int64,
+) -> (FsmState, Array[FsmEffect]) {
+  let mut links : Array[FsmLink] = []
+  let mut li = 0
+  while li < state.links.length() {
+    links.push(state.links[li])
+    li = li + 1
+  }
+  let mut reqs : Array[FsmReq] = []
+  let mut ri = 0
+  while ri < state.reqs.length() {
+    reqs.push(state.reqs[ri])
+    ri = ri + 1
+  }
+  let mut epoch_id = state.epoch_id
+  let mut roster_seq = state.roster_seq
+  let mut next_seq = state.next_expected_seq
+  let mut last_hash = state.last_msg_hash_tag
+  let mut effects : Array[FsmEffect] = []
+
+  match event {
+    FsmEvent::CreateLink(link_id, expires_at_ms) => {
+      if find_link_idx(links, link_id) >= 0 {
+        effects.push(FsmEffect::RejectLinkUsed(link_id))
+      } else {
+        links.push(FsmLink::{
+          link_id: link_id,
+          status: LinkStatus::Unused,
+          agent_key_tag: 0L,
+          expires_at_ms: expires_at_ms,
+        })
+        effects.push(FsmEffect::LinkCreated(link_id))
+      }
+    }
+    FsmEvent::RedeemLink(link_id, agent_key_tag) => {
+      let idx = find_link_idx(links, link_id)
+      if idx < 0 {
+        effects.push(FsmEffect::RejectNotFound(link_id))
+      } else {
+        let l = links[idx]
+        if l.expires_at_ms <= now_ms {
+          links[idx] = FsmLink::{
+            link_id: l.link_id,
+            status: LinkStatus::Expired,
+            agent_key_tag: l.agent_key_tag,
+            expires_at_ms: l.expires_at_ms,
+          }
+          effects.push(FsmEffect::RejectLinkExpired(link_id))
+        } else {
+          match l.status {
+            LinkStatus::Unused => {
+              links[idx] = FsmLink::{
+                link_id: l.link_id,
+                status: LinkStatus::PendingAdmission,
+                agent_key_tag: agent_key_tag,
+                expires_at_ms: l.expires_at_ms,
+              }
+              effects.push(FsmEffect::RedeemAccepted(link_id, agent_key_tag))
+            }
+            LinkStatus::PendingAdmission => {
+              if l.agent_key_tag == agent_key_tag {
+                effects.push(FsmEffect::RedeemIdempotentReplay(link_id, agent_key_tag))
+              } else {
+                effects.push(FsmEffect::RejectLinkUsed(link_id))
+              }
+            }
+            LinkStatus::Admitted => {
+              if l.agent_key_tag == agent_key_tag {
+                effects.push(FsmEffect::RedeemIdempotentReplay(link_id, agent_key_tag))
+              } else {
+                effects.push(FsmEffect::RejectLinkUsed(link_id))
+              }
+            }
+            LinkStatus::Expired => {
+              effects.push(FsmEffect::RejectLinkExpired(link_id))
+            }
+            LinkStatus::Revoked => {
+              effects.push(FsmEffect::RejectLinkRevoked(link_id))
+            }
+          }
+        }
+      }
+    }
+    FsmEvent::AdmitLink(link_id) => {
+      let idx = find_link_idx(links, link_id)
+      if idx < 0 {
+        effects.push(FsmEffect::RejectNotFound(link_id))
+      } else {
+        let l = links[idx]
+        if l.expires_at_ms <= now_ms {
+          links[idx] = FsmLink::{
+            link_id: l.link_id,
+            status: LinkStatus::Expired,
+            agent_key_tag: l.agent_key_tag,
+            expires_at_ms: l.expires_at_ms,
+          }
+          effects.push(FsmEffect::RejectLinkExpired(link_id))
+        } else {
+          match l.status {
+            LinkStatus::PendingAdmission => {
+              links[idx] = FsmLink::{
+                link_id: l.link_id,
+                status: LinkStatus::Admitted,
+                agent_key_tag: l.agent_key_tag,
+                expires_at_ms: l.expires_at_ms,
+              }
+              epoch_id = epoch_id + 1L
+              roster_seq = roster_seq + 1L
+              let active_agents = fsm_active_agent_count(links, now_ms)
+              effects.push(FsmEffect::RotateEpoch(epoch_id, active_agents))
+            }
+            LinkStatus::Revoked => effects.push(FsmEffect::RejectLinkRevoked(link_id))
+            LinkStatus::Expired => effects.push(FsmEffect::RejectLinkExpired(link_id))
+            _ => effects.push(FsmEffect::RejectLinkUsed(link_id))
+          }
+        }
+      }
+    }
+    FsmEvent::DisconnectLink(link_id) => {
+      let idx = find_link_idx(links, link_id)
+      if idx < 0 {
+        effects.push(FsmEffect::RejectNotFound(link_id))
+      } else {
+        let l = links[idx]
+        match l.status {
+          LinkStatus::Revoked => effects.push(FsmEffect::RejectLinkRevoked(link_id))
+          _ => {
+            links[idx] = FsmLink::{
+              link_id: l.link_id,
+              status: LinkStatus::Revoked,
+              agent_key_tag: l.agent_key_tag,
+              expires_at_ms: l.expires_at_ms,
+            }
+            epoch_id = epoch_id + 1L
+            roster_seq = roster_seq + 1L
+            let active_agents = fsm_active_agent_count(links, now_ms)
+            effects.push(FsmEffect::RotateEpoch(epoch_id, active_agents))
+          }
+        }
+      }
+    }
+    FsmEvent::TickExpire => {
+      let mut rotated = false
+      let mut i = 0
+      while i < links.length() {
+        let l = links[i]
+        if l.expires_at_ms <= now_ms {
+          match l.status {
+            LinkStatus::Admitted => {
+              links[i] = FsmLink::{
+                link_id: l.link_id,
+                status: LinkStatus::Expired,
+                agent_key_tag: l.agent_key_tag,
+                expires_at_ms: l.expires_at_ms,
+              }
+              rotated = true
+            }
+            LinkStatus::Unused => {
+              links[i] = FsmLink::{
+                link_id: l.link_id,
+                status: LinkStatus::Expired,
+                agent_key_tag: l.agent_key_tag,
+                expires_at_ms: l.expires_at_ms,
+              }
+            }
+            LinkStatus::PendingAdmission => {
+              links[i] = FsmLink::{
+                link_id: l.link_id,
+                status: LinkStatus::Expired,
+                agent_key_tag: l.agent_key_tag,
+                expires_at_ms: l.expires_at_ms,
+              }
+            }
+            _ => ()
+          }
+        }
+        i = i + 1
+      }
+      if rotated {
+        epoch_id = epoch_id + 1L
+        roster_seq = roster_seq + 1L
+        effects.push(FsmEffect::RotateEpoch(epoch_id, fsm_active_agent_count(links, now_ms)))
+      }
+      let mut j = 0
+      while j < reqs.length() {
+        let r = reqs[j]
+        if r.expires_at_ms <= now_ms {
+          match r.status {
+            ReqStatus::Pending => {
+              reqs[j] = FsmReq::{
+                req_id: r.req_id,
+                link_id: r.link_id,
+                args_hash_tag: r.args_hash_tag,
+                status: ReqStatus::Expired,
+                expires_at_ms: r.expires_at_ms,
+                exec_count: r.exec_count,
+              }
+            }
+            _ => ()
+          }
+        }
+        j = j + 1
+      }
+    }
+    FsmEvent::ObserveMessage(seq, prev_hash_tag, msg_hash_tag) => {
+      if seq > next_seq {
+        effects.push(FsmEffect::AlarmGap(next_seq, seq))
+      } else if seq < next_seq {
+        effects.push(FsmEffect::AlarmFork(seq))
+      } else if prev_hash_tag != last_hash {
+        effects.push(FsmEffect::AlarmFork(seq))
+      } else {
+        next_seq = seq + 1L
+        last_hash = msg_hash_tag
+        effects.push(FsmEffect::MessageAccepted(seq))
+      }
+    }
+    FsmEvent::AppInvoke(req_id, link_id, args_hash_tag, expires_at_ms, needs_approval) => {
+      let existing = find_req_idx(reqs, req_id)
+      if existing >= 0 {
+        let r = reqs[existing]
+        if r.link_id == link_id && r.args_hash_tag == args_hash_tag {
+          effects.push(FsmEffect::AppCachedOutcome(req_id, r.status))
+        } else {
+          effects.push(FsmEffect::RejectIdempotencyConflict(req_id))
+        }
+      } else if expires_at_ms <= now_ms {
+        effects.push(FsmEffect::RejectLinkExpired(link_id))
+      } else {
+        let lidx = find_link_idx(links, link_id)
+        if lidx < 0 {
+          effects.push(FsmEffect::RejectNotFound(link_id))
+        } else {
+          let l = links[lidx]
+          if l.expires_at_ms <= now_ms {
+            effects.push(FsmEffect::RejectLinkExpired(link_id))
+          } else {
+            match l.status {
+              LinkStatus::Revoked => effects.push(FsmEffect::RejectLinkRevoked(link_id))
+              LinkStatus::Expired => effects.push(FsmEffect::RejectLinkExpired(link_id))
+              _ => {
+                if needs_approval {
+                  if fsm_pending_count(reqs, link_id) >= state.max_pending_approvals {
+                    effects.push(FsmEffect::RejectMaxPending(link_id))
+                  } else {
+                    reqs.push(FsmReq::{
+                      req_id: req_id,
+                      link_id: link_id,
+                      args_hash_tag: args_hash_tag,
+                      status: ReqStatus::Pending,
+                      expires_at_ms: expires_at_ms,
+                      exec_count: 0,
+                    })
+                    effects.push(FsmEffect::AppPending(req_id))
+                  }
+                } else {
+                  reqs.push(FsmReq::{
+                    req_id: req_id,
+                    link_id: link_id,
+                    args_hash_tag: args_hash_tag,
+                    status: ReqStatus::Approved,
+                    expires_at_ms: expires_at_ms,
+                    exec_count: 0,
+                  })
+                  effects.push(FsmEffect::AppExecuteNow(req_id))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    FsmEvent::AppDecide(req_id, approve) => {
+      let idx = find_req_idx(reqs, req_id)
+      if idx < 0 {
+        effects.push(FsmEffect::RejectNotFound(req_id))
+      } else {
+        let r = reqs[idx]
+        if fsm_is_terminal_req(r.status) {
+          effects.push(FsmEffect::RejectAlreadyTerminal(req_id))
+        } else if r.expires_at_ms <= now_ms {
+          reqs[idx] = FsmReq::{
+            req_id: r.req_id,
+            link_id: r.link_id,
+            args_hash_tag: r.args_hash_tag,
+            status: ReqStatus::Expired,
+            expires_at_ms: r.expires_at_ms,
+            exec_count: r.exec_count,
+          }
+          effects.push(FsmEffect::RejectLinkExpired(r.link_id))
+        } else if approve {
+          reqs[idx] = FsmReq::{
+            req_id: r.req_id,
+            link_id: r.link_id,
+            args_hash_tag: r.args_hash_tag,
+            status: ReqStatus::Approved,
+            expires_at_ms: r.expires_at_ms,
+            exec_count: r.exec_count,
+          }
+          effects.push(FsmEffect::AppExecuteNow(req_id))
+        } else {
+          reqs[idx] = FsmReq::{
+            req_id: r.req_id,
+            link_id: r.link_id,
+            args_hash_tag: r.args_hash_tag,
+            status: ReqStatus::Denied,
+            expires_at_ms: r.expires_at_ms,
+            exec_count: r.exec_count,
+          }
+          effects.push(FsmEffect::AppCachedOutcome(req_id, ReqStatus::Denied))
+        }
+      }
+    }
+    FsmEvent::AppCommit(req_id, version_ok) => {
+      let idx = find_req_idx(reqs, req_id)
+      if idx < 0 {
+        effects.push(FsmEffect::RejectNotFound(req_id))
+      } else {
+        let r = reqs[idx]
+        match r.status {
+          ReqStatus::Approved => {
+            if r.expires_at_ms <= now_ms {
+              reqs[idx] = FsmReq::{
+                req_id: r.req_id,
+                link_id: r.link_id,
+                args_hash_tag: r.args_hash_tag,
+                status: ReqStatus::Expired,
+                expires_at_ms: r.expires_at_ms,
+                exec_count: r.exec_count,
+              }
+              effects.push(FsmEffect::RejectLinkExpired(r.link_id))
+            } else if !version_ok {
+              reqs[idx] = FsmReq::{
+                req_id: r.req_id,
+                link_id: r.link_id,
+                args_hash_tag: r.args_hash_tag,
+                status: ReqStatus::VersionDrift,
+                expires_at_ms: r.expires_at_ms,
+                exec_count: r.exec_count,
+              }
+              effects.push(FsmEffect::RecordVersionDrift(req_id))
+            } else {
+              reqs[idx] = FsmReq::{
+                req_id: r.req_id,
+                link_id: r.link_id,
+                args_hash_tag: r.args_hash_tag,
+                status: ReqStatus::Executed,
+                expires_at_ms: r.expires_at_ms,
+                exec_count: r.exec_count + 1,
+              }
+              effects.push(FsmEffect::AppCachedOutcome(req_id, ReqStatus::Executed))
+            }
+          }
+          _ => effects.push(FsmEffect::RejectAlreadyTerminal(req_id))
+        }
+      }
+    }
+    FsmEvent::AppTimeoutUnknown(req_id) => {
+      let idx = find_req_idx(reqs, req_id)
+      if idx < 0 {
+        effects.push(FsmEffect::RejectNotFound(req_id))
+      } else {
+        let r = reqs[idx]
+        match r.status {
+          ReqStatus::Approved => {
+            reqs[idx] = FsmReq::{
+              req_id: r.req_id,
+              link_id: r.link_id,
+              args_hash_tag: r.args_hash_tag,
+              status: ReqStatus::OutcomeUnknown,
+              expires_at_ms: r.expires_at_ms,
+              exec_count: r.exec_count,
+            }
+            effects.push(FsmEffect::RecordOutcomeUnknown(req_id))
+          }
+          _ => effects.push(FsmEffect::RejectAlreadyTerminal(req_id))
+        }
+      }
+    }
+  }
+
+  (
+    FsmState::{
+      epoch_id: epoch_id,
+      roster_seq: roster_seq,
+      next_expected_seq: next_seq,
+      last_msg_hash_tag: last_hash,
+      max_pending_approvals: state.max_pending_approvals,
+      nonce_counter: state.nonce_counter,
+      links: links,
+      reqs: reqs,
+    },
+    effects,
+  )
+}

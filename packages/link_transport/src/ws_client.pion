@@ -1,0 +1,469 @@
+///| Pure-Pion RFC 6455 WebSocket client for `/v1/ws` and arbitrary WS/WSS paths.
+///| Supports both `ws://` and `wss://`, text and binary frames, zero `json` dependency.
+import "dial"
+import "net"
+import "rand"
+import "tls"
+import "url"
+import "websocket"
+
+pub struct WsConn {
+  pub is_tls : Bool
+  pub tcp_fd : Int
+  pub poller : Option[net::Poller]
+  pub tls_conn : Option[tls::TlsConn]
+  pub decoder : websocket::Decoder
+  pub mut closed : Bool
+}
+
+pub struct WsEndpoint {
+  pub is_tls : Bool
+  pub host : String
+  pub port : Int
+  pub host_header : String
+  pub path_and_query : String
+}
+
+fn lt_bytes_cat(a : Bytes, b : Bytes) -> Bytes {
+  let mut out = Bytes::new(a.length() + b.length())
+  for i in 0..<a.length() {
+    out[i] = a[i]
+  }
+  for i in 0..<b.length() {
+    out[a.length() + i] = b[i]
+  }
+  out
+}
+
+fn lt_trim_trailing_slash(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && s.code_unit_at(end - 1) == 47 {
+    end = end - 1
+  }
+  s.slice(0, end)
+}
+
+fn lt_ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn lt_random_bytes(w : World, n : Int) -> Result[Bytes, String] {
+  match rand::random_bytes(w, n) {
+    Ok(b) => Ok(b)
+    Err(e) => Err("csprng error: " + e.message)
+  }
+}
+
+///| Convert an HTTP(S) or WS(S) base URL + path into a parsed `WsEndpoint`.
+pub fn ws_endpoint_from_base(base_url : String, path_and_query : String) -> Result[WsEndpoint, String] {
+  let trimmed = lt_trim_trailing_slash(base_url)
+  let parsed = match url::Url::parse(trimmed) {
+    Ok(u) => u
+    Err(_) => return Err("invalid server URL: " + base_url)
+  }
+  let scheme = lt_ascii_lower(parsed.scheme())
+  let is_tls = if scheme == "https" || scheme == "wss" {
+    true
+  } else if scheme == "http" || scheme == "ws" {
+    false
+  } else {
+    return Err("unsupported URL scheme for WebSocket: " + scheme)
+  }
+  let host = parsed.hostname()
+  if host.length() == 0 {
+    return Err("missing host in server URL: " + base_url)
+  }
+  let port = match parsed.port_or_known_default() {
+    Some(p) => p
+    None => if is_tls { 443 } else { 80 }
+  }
+  let host_header = parsed.host_and_port()
+  let pq = if path_and_query.length() == 0 { "/v1/ws" } else { path_and_query }
+  Ok(WsEndpoint::{
+    is_tls: is_tls,
+    host: host,
+    port: port,
+    host_header: host_header,
+    path_and_query: pq,
+  })
+}
+
+fn ws_random_mask(w : World) -> Result[UInt, String] {
+  let b = lt_random_bytes(w, 4)?
+  let v = ((b[0].to_int() << 24) |
+    (b[1].to_int() << 16) |
+    (b[2].to_int() << 8) |
+    b[3].to_int())
+  Ok(v.to_uint())
+}
+
+fn ws_write_all_tcp(w : World, fd : Int, p : net::Poller, data : Bytes, timeout_ms : Int) -> Result[Unit, String] {
+  let mut off = 0
+  let deadline = clock_now_ms(w) + timeout_ms.to_int64()
+  while off < data.length() {
+    match net::tcp_write_bytes_nb_result(w, fd, data, off) {
+      net::IoResult::Bytes(n) => {
+        if n == 0 {
+          return Err("ws tcp write stalled")
+        }
+        off = off + n
+      }
+      net::IoResult::WouldBlock => {
+        let rem = deadline - clock_now_ms(w)
+        if rem <= 0L {
+          return Err("ws tcp write timeout")
+        }
+        let _ = net::poller_mod(w, p, fd, net::interest(false, true))
+        let wait_ms = if rem > 250L { 250 } else { rem.to_int() }
+        match net::poller_wait_result(w, p, wait_ms) {
+          net::WaitResult::Error => return Err("ws poller write error")
+          _ => ()
+        }
+      }
+      net::IoResult::Eof => return Err("ws tcp closed during write")
+      net::IoResult::Error => return Err("ws tcp write error")
+    }
+  }
+  let _ = net::poller_mod(w, p, fd, net::interest(true, false))
+  Ok(())
+}
+
+fn ws_write_all(w : World, conn : WsConn, data : Bytes, timeout_ms : Int) -> Result[Unit, String] {
+  if conn.closed {
+    return Err("ws connection closed")
+  }
+  if conn.is_tls {
+    match conn.tls_conn {
+      Some(tc) => {
+        let mut off = 0
+        while off < data.length() {
+          let chunk = if off == 0 { data } else { data.slice(off, data.length()) }
+          match tls::tls_write_bytes(w, tc, chunk) {
+            Ok(n) => {
+              if n <= 0 {
+                return Err("ws tls write stalled")
+              }
+              off = off + n
+            }
+            Err(e) => return Err("ws tls write failed: " + e)
+          }
+        }
+        Ok(())
+      }
+      None => Err("ws missing tls_conn")
+    }
+  } else {
+    match conn.poller {
+      Some(p) => ws_write_all_tcp(w, conn.tcp_fd, p, data, timeout_ms)
+      None => Err("ws missing poller")
+    }
+  }
+}
+
+fn ws_read_chunk(w : World, conn : WsConn, max_bytes : Int, timeout_ms : Int) -> Result[Option[Bytes], String] {
+  if conn.closed {
+    return Err("ws_closed")
+  }
+  if conn.is_tls {
+    match conn.tls_conn {
+      Some(tc) => {
+        match tls::tls_read_bytes_result(w, tc, max_bytes, timeout_ms) {
+          tls::TlsReadResult::Data(b) => Ok(Some(b))
+          tls::TlsReadResult::Timeout => Ok(None)
+          tls::TlsReadResult::Woken => Ok(None)
+          tls::TlsReadResult::Eof => Err("ws_closed")
+          tls::TlsReadResult::Error(e) => Err("ws tls read error: " + e)
+        }
+      }
+      None => Err("ws missing tls_conn")
+    }
+  } else {
+    match conn.poller {
+      Some(p) => {
+        let deadline = clock_now_ms(w) + timeout_ms.to_int64()
+        let sb = StringBuilder::new()
+        while true {
+          match net::tcp_read_nb_result(w, conn.tcp_fd, sb, max_bytes) {
+            net::IoResult::Bytes(_) => return Ok(Some(sb.to_string().to_bytes()))
+            net::IoResult::Eof => return Err("ws_closed")
+            net::IoResult::Error => return Err("ws tcp read error")
+            net::IoResult::WouldBlock => {
+              let rem = deadline - clock_now_ms(w)
+              if rem <= 0L {
+                return Ok(None)
+              }
+              let _ = net::poller_mod(w, p, conn.tcp_fd, net::interest(true, false))
+              let wait_ms = if rem > 250L { 250 } else { rem.to_int() }
+              match net::poller_wait_result(w, p, wait_ms) {
+                net::WaitResult::Error => return Err("ws poller read error")
+                _ => ()
+              }
+            }
+          }
+        }
+        Ok(None)
+      }
+      None => Err("ws missing poller")
+    }
+  }
+}
+
+fn find_header_end(buf : Bytes) -> Int {
+  if buf.length() < 4 {
+    return -1
+  }
+  let limit = buf.length() - 3
+  for i in 0..<limit {
+    if buf[i].to_int() == 13 &&
+       buf[i + 1].to_int() == 10 &&
+       buf[i + 2].to_int() == 13 &&
+       buf[i + 3].to_int() == 10 {
+      return i
+    }
+  }
+  -1
+}
+
+///| Connect to `<base_url><path_and_query>` and complete the RFC 6455 Upgrade handshake.
+pub fn ws_connect_path(
+  w : World,
+  base_url : String,
+  path_and_query : String,
+  timeout_ms : Int,
+) -> Result[WsConn, String] {
+  let ep = ws_endpoint_from_base(base_url, path_and_query)?
+  let key_bytes = lt_random_bytes(w, 16)?
+  let sec_key = websocket::base64_encode(key_bytes)
+  let hs_req = match websocket::try_build_client_handshake(ep.host_header, ep.path_and_query, sec_key, []) {
+    Ok(s) => s
+    Err(e) => return Err("ws handshake build failed: " + websocket::ws_error_string(e))
+  }
+  let conn = if ep.is_tls {
+    let tc = match tls::tls_connect(w, ep.host, ep.port, true) {
+      Ok(c) => c
+      Err(e) => return Err("ws tls connect failed: " + e)
+    }
+    WsConn::{
+      is_tls: true,
+      tcp_fd: -1,
+      poller: None,
+      tls_conn: Some(tc),
+      decoder: websocket::Decoder::new(websocket::Role::Client, 4194304),
+      closed: false,
+    }
+  } else {
+    let fd = match dial::tcp_connect_timeout(w, ep.host, ep.port, timeout_ms) {
+      Ok(f) => f
+      Err(e) => return Err("ws tcp connect failed: " + e.message)
+    }
+    if !tcp_set_nonblock(w, fd, true) {
+      tcp_close(w, fd)
+      return Err("ws tcp_set_nonblock failed")
+    }
+    let p = match net::poller_new(w) {
+      Ok(pol) => pol
+      Err(e) => {
+        tcp_close(w, fd)
+        return Err("ws poller_new failed: " + e)
+      }
+    }
+    if !net::poller_add(w, p, fd, net::interest(true, false)) {
+      net::poller_close(w, p)
+      tcp_close(w, fd)
+      return Err("ws poller_add failed")
+    }
+    WsConn::{
+      is_tls: false,
+      tcp_fd: fd,
+      poller: Some(p),
+      tls_conn: None,
+      decoder: websocket::Decoder::new(websocket::Role::Client, 4194304),
+      closed: false,
+    }
+  }
+  match ws_write_all(w, conn, hs_req.to_bytes(), timeout_ms) {
+    Ok(_) => ()
+    Err(e) => {
+      ws_close(w, conn)
+      return Err(e)
+    }
+  }
+  let deadline = clock_now_ms(w) + timeout_ms.to_int64()
+  let mut buf = Bytes::new(0)
+  while true {
+    let rem = deadline - clock_now_ms(w)
+    if rem <= 0L {
+      ws_close(w, conn)
+      return Err("ws handshake response timeout")
+    }
+    let wait_ms = if rem > 250L { 250 } else { rem.to_int() }
+    match ws_read_chunk(w, conn, 8192, wait_ms) {
+      Ok(Some(chunk)) => {
+        buf = lt_bytes_cat(buf, chunk)
+        let hdr_end = find_header_end(buf)
+        if hdr_end >= 0 {
+          let head_str = buf.slice(0, hdr_end + 4).to_string()
+          match websocket::verify_server_handshake(head_str, sec_key, []) {
+            Ok(_) => {
+              if hdr_end + 4 < buf.length() {
+                conn.decoder.feed(buf.slice(hdr_end + 4, buf.length()))
+              }
+              return Ok(conn)
+            }
+            Err(e) => {
+              ws_close(w, conn)
+              return Err("ws handshake rejected: " + websocket::ws_error_string(e))
+            }
+          }
+        }
+        if buf.length() > 32768 {
+          ws_close(w, conn)
+          return Err("ws handshake response too large")
+        }
+      }
+      Ok(None) => ()
+      Err(e) => {
+        ws_close(w, conn)
+        return Err(e)
+      }
+    }
+  }
+  ws_close(w, conn)
+  Err("ws handshake failed")
+}
+
+///| Connect to `<base_url>/v1/ws` and complete the RFC 6455 Upgrade handshake.
+pub fn ws_connect(w : World, base_url : String, timeout_ms : Int) -> Result[WsConn, String] {
+  ws_connect_path(w, base_url, "/v1/ws", timeout_ms)
+}
+
+///| Send a masked RFC 6455 text frame.
+pub fn ws_send_text(w : World, conn : WsConn, text : String) -> Result[Unit, String] {
+  let mask = ws_random_mask(w)?
+  let wire = websocket::encode_message(websocket::Message::Text(text), Some(mask))
+  ws_write_all(w, conn, wire, 5000)
+}
+
+///| Send a masked RFC 6455 binary frame.
+pub fn ws_send_binary(w : World, conn : WsConn, data : Bytes) -> Result[Unit, String] {
+  let mask = ws_random_mask(w)?
+  let wire = websocket::encode_message(websocket::Message::Binary(data), Some(mask))
+  ws_write_all(w, conn, wire, 5000)
+}
+
+///| Send a masked RFC 6455 close frame and close underlying socket.
+pub fn ws_close(w : World, conn : WsConn) -> Unit {
+  if conn.closed {
+    return ()
+  }
+  if conn.is_tls {
+    match conn.tls_conn {
+      Some(tc) => {
+        match ws_random_mask(w) {
+          Ok(m) => {
+            let wire = websocket::encode_message(websocket::Message::Close(None), Some(m))
+            let _ = tls::tls_write_bytes(w, tc, wire)
+          }
+          Err(_) => ()
+        }
+        tls::tls_close(w, tc)
+      }
+      None => ()
+    }
+  } else {
+    match conn.poller {
+      Some(p) => {
+        let _ = net::poller_del(w, p, conn.tcp_fd)
+        net::poller_close(w, p)
+      }
+      None => ()
+    }
+    if conn.tcp_fd >= 0 {
+      tcp_close(w, conn.tcp_fd)
+    }
+  }
+  conn.closed = true
+}
+
+///| Receive the next text message on `conn` (auto-responds Pong to Ping).
+///| Returns `Ok(None)` on timeout, `Err("ws_closed")` on orderly close/EOF.
+pub fn ws_recv_text(w : World, conn : WsConn, timeout_ms : Int) -> Result[Option[String], String] {
+  let deadline = clock_now_ms(w) + timeout_ms.to_int64()
+  while true {
+    match conn.decoder.next_message() {
+      Ok(Some(websocket::Message::Text(t))) => return Ok(Some(t))
+      Ok(Some(websocket::Message::Binary(b))) => return Ok(Some(b.to_string()))
+      Ok(Some(websocket::Message::Ping(p))) => {
+        match ws_random_mask(w) {
+          Ok(m) => {
+            let wire = websocket::encode_message(websocket::Message::Pong(p), Some(m))
+            let _ = ws_write_all(w, conn, wire, 2000)
+          }
+          Err(_) => ()
+        }
+        continue
+      }
+      Ok(Some(websocket::Message::Pong(_))) => continue
+      Ok(Some(websocket::Message::Close(_))) => return Err("ws_closed")
+      Ok(None) => ()
+      Err(e) => return Err("ws decode error: " + websocket::ws_error_string(e))
+    }
+    let rem = deadline - clock_now_ms(w)
+    if rem <= 0L {
+      return Ok(None)
+    }
+    let wait_ms = if rem > 250L { 250 } else { rem.to_int() }
+    match ws_read_chunk(w, conn, 65536, wait_ms) {
+      Ok(Some(chunk)) => conn.decoder.feed(chunk)
+      Ok(None) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(None)
+}
+
+///| Receive the next binary message on `conn` (auto-responds Pong to Ping).
+///| Returns `Ok(None)` on timeout, `Err("ws_closed")` on orderly close/EOF.
+pub fn ws_recv_binary(w : World, conn : WsConn, timeout_ms : Int) -> Result[Option[Bytes], String] {
+  let deadline = clock_now_ms(w) + timeout_ms.to_int64()
+  while true {
+    match conn.decoder.next_message() {
+      Ok(Some(websocket::Message::Binary(b))) => return Ok(Some(b))
+      Ok(Some(websocket::Message::Text(t))) => return Ok(Some(t.to_bytes()))
+      Ok(Some(websocket::Message::Ping(p))) => {
+        match ws_random_mask(w) {
+          Ok(m) => {
+            let wire = websocket::encode_message(websocket::Message::Pong(p), Some(m))
+            let _ = ws_write_all(w, conn, wire, 2000)
+          }
+          Err(_) => ()
+        }
+        continue
+      }
+      Ok(Some(websocket::Message::Pong(_))) => continue
+      Ok(Some(websocket::Message::Close(_))) => return Err("ws_closed")
+      Ok(None) => ()
+      Err(e) => return Err("ws decode error: " + websocket::ws_error_string(e))
+    }
+    let rem = deadline - clock_now_ms(w)
+    if rem <= 0L {
+      return Ok(None)
+    }
+    let wait_ms = if rem > 250L { 250 } else { rem.to_int() }
+    match ws_read_chunk(w, conn, 65536, wait_ms) {
+      Ok(Some(chunk)) => conn.decoder.feed(chunk)
+      Ok(None) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(None)
+}

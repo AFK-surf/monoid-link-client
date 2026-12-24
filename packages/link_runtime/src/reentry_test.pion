@@ -1,0 +1,113 @@
+// A person leaves the plugin's page and comes back while its runtime goes on: the page is built anew over the same
+// runtime, and shows the account and what is kept on this device, with no new sign-in.
+
+import "fs"
+import "json"
+import "link_ui"
+import "ui"
+import "view"
+
+fn reentry_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("coming back to the plugin's page: " + msg)
+  }
+}
+
+/// A signed-in account with one room kept under `root`, for a service at `url`.
+fn reentry_account(w : World, root : String, url : String) -> Unit {
+  let uid = "u-reentry-lin"
+  let dir = match ensure_account_dir_native(w, root, url, uid) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  let _ = save_json_state(w, dir, "auth", json::Json::obj([
+    ("service_id", json::Json::str(service_id_for_server_native(url).unwrap_or(""))),
+    ("server", json::Json::str(url)),
+    ("user_id", json::Json::str(uid)),
+    ("email", json::Json::str("lin@example.com")),
+    ("handle", json::Json::str("lin")),
+    ("display_name", json::Json::str("Lin")),
+    ("session_token", json::Json::str("tok-reentry")),
+    ("monoid_sub", json::Json::str("sub_lin_1")),
+  ]))
+  let _ = save_channels_summary_native(
+    w,
+    dir,
+    [
+      link_ui::ChannelRecoverability::{
+        channel_id: "ch-reentry",
+        channel_name: "Maya",
+        current_epoch: 1L,
+        recoverable_from_epoch: 1L,
+        recoverable: true,
+        status_note: "",
+        mode: link_ui::ChannelMode::Persistent,
+        expires_at_ms: 0L,
+        promote_state: link_ui::PromoteState::None,
+        peer_user_id: "u-reentry-maya",
+        peer_handle: "maya",
+        peer_display_name: "Maya",
+        peer_is_friend: true,
+      },
+    ],
+    ["active"],
+    clock_now_ms(w),
+  )
+  let _ = save_active_account_native(w, root, url, uid, dir)
+}
+
+test "leaving the plugin's page and coming back keeps the same runtime signed in and shows its rooms again, on a phone and a desktop" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let url = "http://127.0.0.1:" + tcp_local_port(w, lfd).to_string()
+  tcp_close(w, lfd)
+  for is_mobile in [true, false] {
+    let root = "/tmp/mlk-reentry-" + clock_now_ms(w).to_string() + (if is_mobile { "-phone" } else { "-desk" })
+    reentry_account(w, root, url)
+    let asked = AtomicInt::new(0)
+    let host = link_ui::LinkPluginHost::{
+      embedded_in_monoid: true,
+      request_monoid_identity_token: fn(_n : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit {
+        let _ = asked.fetch_add(1)
+        done(link_ui::MonoidIdentityTokenResult::SignedOut)
+      },
+      monoid_account_sub: fn() -> String { "sub_lin_1" },
+      monoid_account_label: fn() -> String { "Lin" },
+      monoid_user_name: fn() -> String { "Lin" },
+      relay_origin: url,
+      on_request_monoid_login: fn() { () },
+      on_copy_text: fn(_s : String) { () },
+      on_open_url: fn(_u : String) { () },
+      on_exit_plugin: None,
+      back_hook: None,
+      dark_mode: None,
+    }
+    scope(w, fn(s : Scope) -> Unit {
+      let (worker, handle) = start_link_plugin_runtime(w, s, host, root, url, "", default_server_url=url)
+      let gen = handle.current_account_gen()
+      for visit in 1..=3 {
+        let t = ui::Tester::tree(
+          fn(root_view : view::View) -> Unit {
+            link_ui::mount_link_plugin(root_view, host, worker, is_mobile=is_mobile, initial_snapshot=link_ui::empty_live_snapshot(url, "native_ios", "secure_enclave"))
+          },
+          w=if is_mobile { 390.0 } else { 1280.0 },
+          h=844.0,
+          platform=if is_mobile { 1 } else { 0 },
+        )
+        // (the runtime answers on its own thread: up to 2 s of it, far more than reading a few files takes)
+        let mut left = 100
+        while left > 0 && t.find("Maya") is None {
+          sleep_ms(w, 20)
+          t.frame(ms=16.0)
+          left = left - 1
+        }
+        let on = if is_mobile { "phone" } else { "desktop" }
+        reentry_must(t.find("Maya") is Some(_), "\{on}, visit \{visit}: the room kept on this device shows")
+        reentry_must(asked.load() == 0, "\{on}, visit \{visit}: no new sign-in is asked for")
+        reentry_must(handle.current_account_gen() == gen, "\{on}, visit \{visit}: the same session goes on")
+        t.dispose()
+      }
+      handle.shutdown()
+    })
+    let _ = fs::remove_dir(w, root)
+  }
+}

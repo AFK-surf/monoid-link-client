@@ -1,0 +1,125 @@
+# Zero-secret CI workflow safe for external pull requests.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    # From zero on 2 CPUs, check + test took about 70 s; GitHub runners are slower.
+    timeout-minutes: 8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch pinned pionc
+        id: pionc
+        uses: AFK-surf/pion/.github/actions/setup-pion@7702e90c45db1f9ebaa4c71828a92eeac98d0a4e
+        with:
+          mode: fetch
+          pion-rev: 7702e90c45db1f9ebaa4c71828a92eeac98d0a4e
+
+      - name: Require pinned pionc
+        env:
+          HIT: ${{ steps.pionc.outputs.toolchain-hit }}
+          MISS: ${{ steps.pionc.outputs.miss-reason }}
+        run: |
+          if [[ "$HIT" != "true" ]]; then
+            echo "::error title=pionc unavailable::no prebuilt toolchain for 7702e90c45db1f9ebaa4c71828a92eeac98d0a4e: $MISS"
+            exit 1
+          fi
+          pionc --version
+
+      - name: Restore Pion cache (read-only on PRs)
+        uses: AFK-surf/pion/.github/actions/setup-pion@7702e90c45db1f9ebaa4c71828a92eeac98d0a4e
+        with:
+          mode: restore
+          pion-id: 7702e90c45db1f9ebaa4c71828a92eeac98d0a4e
+          prefix: monoid-link-client
+
+      - name: Guard default server constants
+        run: |
+          set -euo pipefail
+          if grep -rnF "relay.monoid.link" packages/link_ui/ packages/link_core/; then
+            echo "ERROR: stale relay.monoid.link reference in packages/link_ui/ or packages/link_core/" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          def scan_defs(pattern: str):
+              hits = []
+              rx = re.compile(pattern)
+              for p in sorted(Path("packages").rglob("*.pion")):
+                  for ln, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                      if rx.search(line):
+                          hits.append((p.as_posix(), ln, line.strip()))
+              return hits
+
+          def_lits = scan_defs(r'^pub let DEFAULT_SERVER_URL\s*:\s*String\s*=\s*"')
+          assert len(def_lits) == 1 and def_lits[0][0] == "packages/link_core/src/collab.pion", f"bad DEFAULT_SERVER_URL: {def_lits}"
+          assert '"https://link.monoid.build"' in def_lits[0][2], f"wrong default URL: {def_lits}"
+
+          svc_lits = scan_defs(r'^pub let OFFICIAL_SERVICE_ID\s*:\s*String\s*=\s*"')
+          assert len(svc_lits) == 1 and svc_lits[0][0] == "packages/link_core/src/collab.pion", f"bad OFFICIAL_SERVICE_ID: {svc_lits}"
+          assert '"monoid-link-official"' in svc_lits[0][2], f"wrong service id: {svc_lits}"
+
+          off_defs = scan_defs(r'^pub fn official_server_urls\b')
+          assert len(off_defs) == 1 and off_defs[0][0] == "packages/link_core/src/collab.pion", f"bad official_server_urls: {off_defs}"
+          collab = Path("packages/link_core/src/collab.pion").read_text(encoding="utf-8")
+          m = re.search(r'pub fn official_server_urls\(\)\s*->\s*Array\[String\]\s*\{\s*\[(.*?)\]\s*\}', collab, re.DOTALL)
+          assert m, "official_server_urls array not found"
+          urls = re.findall(r'"([^"]+)"', m.group(1))
+          assert urls == ["https://link.monoid.build", "https://monoid.link"], f"wrong official URLs: {urls}"
+
+          reexport = Path("packages/link_ui/src/default_server.pion").read_text(encoding="utf-8")
+          assert "pub let DEFAULT_SERVER_URL : String = link_core::DEFAULT_SERVER_URL" in reexport
+          assert "pub let OFFICIAL_SERVICE_ID : String = link_core::OFFICIAL_SERVICE_ID" in reexport
+          PY
+
+      - name: Guard cut supervision controls
+        run: |
+          set -euo pipefail
+          # Chat supervision is disconnect-only. Comment lines are fine.
+          rc=0
+          out="$(git grep -nE 'approve_send|msg_budget|sent_count' -- \
+            packages/link_ui/src/model.pion \
+            packages/link_ui/src/view_desktop.pion \
+            packages/link_ui/src/view_mobile.pion \
+            packages/link_core/src)" || rc=$?
+          if (( rc >= 2 )); then
+            echo "ERROR: git grep failed (rc=$rc)" >&2
+            exit 1
+          fi
+          if (( rc == 0 )) && grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' <<<"$out"; then
+            echo "ERROR: cut supervision control found" >&2
+            exit 1
+          fi
+
+      - name: Check and test packages
+        run: |
+          set -euo pipefail
+          pionc check --locked
+          pionc test --locked
+
+      - name: Save Pion cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: AFK-surf/pion/.github/actions/setup-pion@7702e90c45db1f9ebaa4c71828a92eeac98d0a4e
+        with:
+          mode: save
+          pion-id: 7702e90c45db1f9ebaa4c71828a92eeac98d0a4e
+          prefix: monoid-link-client

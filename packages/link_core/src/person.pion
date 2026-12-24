@@ -1,0 +1,535 @@
+///| Standalone monoid.link Personal Key Chain (v1.1 append-only signed hash chain).
+///| Uses `hpke::derive_private_key` for `sk_backup_box`, strict per-`kind` field matrix,
+///| atomic dual-key rotation on `device.revoke`, bilateral `FriendshipCert`, and
+///| deterministic 60-digit Safety Number via HKDF-SHA256 (`len = 60`).
+
+import "crypto"
+import "hpke"
+
+///| Derive `(sk_recovery_seed, pk_recovery, sk_backup_box, pk_backup_box)` from
+///| a machine-generated `>= 128`-bit (`>= 16` byte) recovery secret `r_backup`.
+///| Uses RFC 9180 §7.1.3 `hpke::derive_private_key` for `sk_backup_box`.
+pub fn derive_backup_keys(r_backup : Bytes) -> Result[BackupKeys, CoreError] {
+  if r_backup.length() < min_backup_entropy_bytes {
+    return Err(CoreError::InvalidLength("R_backup must be at least 16 bytes (128 bits)"))
+  }
+  let salt = Bytes::new(0)
+  let mut rec_seed = match crypto::hkdf_sha256(salt, r_backup, tag_backup_kdf_recovery.to_bytes(), 32) {
+    Ok(b) => b
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  let pk_rec = match crypto::ed25519_public_key(rec_seed) {
+    Ok(b) => b
+    Err(e) => {
+      wipe_bytes(mut rec_seed)
+      return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+    }
+  }
+  let mut box_ikm = match crypto::hkdf_sha256(salt, r_backup, tag_backup_kdf_box.to_bytes(), 32) {
+    Ok(b) => b
+    Err(e) => {
+      wipe_bytes(mut rec_seed)
+      return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+    }
+  }
+  let mut box_sk = match hpke::derive_private_key(box_ikm) {
+    Ok(b) => {
+      wipe_bytes(mut box_ikm)
+      b
+    }
+    Err(e) => {
+      wipe_bytes(mut box_ikm)
+      wipe_bytes(mut rec_seed)
+      return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+    }
+  }
+  let pk_box = match hpke::public_key(box_sk) {
+    Ok(b) => b
+    Err(e) => {
+      wipe_bytes(mut rec_seed)
+      wipe_bytes(mut box_sk)
+      return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+    }
+  }
+  Ok(BackupKeys::{
+    sk_recovery_seed: rec_seed,
+    pk_recovery: pk_rec,
+    sk_backup_box: box_sk,
+    pk_backup_box: pk_box,
+  })
+}
+
+///| Wipe all secret material inside `BackupKeys`.
+pub fn wipe_backup_keys(mut k : BackupKeys) -> Unit {
+  wipe_bytes(mut k.sk_recovery_seed)
+  wipe_bytes(mut k.sk_backup_box)
+}
+
+///| Compute immutable `root_id = SHA256("monoid.link/person-genesis/v1\0" || CBOR(entry_0 without sig))`.
+pub fn compute_root_id(genesis : PersonKeyChainEntry) -> Result[Bytes, CoreError] {
+  match genesis.kind {
+    PersonEntryKind::Genesis => ()
+    _ => return Err(CoreError::InvalidInput("root_id requires a genesis entry"))
+  }
+  if genesis.seq != 0L {
+    return Err(CoreError::InvalidInput("genesis entry must have seq=0"))
+  }
+  let body = person_entry_to_cbor_bytes(genesis, false)?
+  Ok(crypto::sha256(concat2(tag_person_genesis.to_bytes(), body)))
+}
+
+///| Compute `entry_hash = SHA256(CBOR(entry with sig))`.
+pub fn person_entry_hash(entry : PersonKeyChainEntry) -> Result[Bytes, CoreError] {
+  let raw = person_entry_to_cbor_bytes(entry, true)?
+  Ok(crypto::sha256(raw))
+}
+
+///| Compute exact signature input: `"monoid.link/person-entry/v1\0" || CBOR(entry without sig)`.
+pub fn person_entry_sig_input(entry : PersonKeyChainEntry) -> Result[Bytes, CoreError] {
+  let body = person_entry_to_cbor_bytes(entry, false)?
+  Ok(concat2(tag_person_entry.to_bytes(), body))
+}
+
+///| Sign a `PersonKeyChainEntry` with an Ed25519 32-byte seed.
+pub fn sign_person_entry(
+  entry : PersonKeyChainEntry,
+  sk_seed : Bytes,
+) -> Result[PersonKeyChainEntry, CoreError] {
+  let input = person_entry_sig_input(entry)?
+  let sig = match crypto::ed25519_sign(sk_seed, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(PersonKeyChainEntry::{
+    seq: entry.seq,
+    prev_hash: entry.prev_hash,
+    kind: entry.kind,
+    device: entry.device,
+    revoked_device_id: entry.revoked_device_id,
+    pk_recovery: entry.pk_recovery,
+    pk_backup_box: entry.pk_backup_box,
+    signer_kind: entry.signer_kind,
+    signer_id: entry.signer_id,
+    created_at_ms: entry.created_at_ms,
+    sig: sig,
+  })
+}
+
+///| Validate a `PersonDevice`'s public key lengths and P-256 curve point validity.
+pub fn validate_person_device(d : PersonDevice) -> Result[Unit, CoreError] {
+  let _ = match uuid_to_bytes(d.device_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  if d.pk_device_sign.length() != 32 {
+    return Err(CoreError::InvalidLength("pk_device_sign must be 32 bytes"))
+  }
+  if d.pk_device_box.length() != 32 {
+    return Err(CoreError::InvalidLength("pk_device_box must be 32 bytes"))
+  }
+  if d.pk_approval_p256.length() != 65 {
+    return Err(CoreError::InvalidLength("pk_approval_p256 must be 65 bytes uncompressed SEC1"))
+  }
+  match crypto::p256_validate_pubkey_strict(d.pk_approval_p256) {
+    Ok(_) => Ok(())
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| Tracked device record inside a verified `PersonChainState`.
+pub struct ChainDeviceState {
+  pub device : PersonDevice
+  pub revoked : Bool
+  pub added_seq : Int64
+  pub revoked_seq : Option[Int64]
+}
+
+///| Verified state of a single user's standalone Personal Key Chain.
+pub struct PersonChainState {
+  pub root_id : Bytes
+  pub head_seq : Int64
+  pub head_hash : Bytes
+  pub pk_recovery : Bytes
+  pub pk_backup_box : Bytes
+  pub devices : Array[ChainDeviceState]
+  pub recovered_since_seq : Option[Int64]
+}
+
+///| Find a device record by `device_id`.
+pub fn PersonChainState::find_device(self : PersonChainState, device_id : String) -> Option[ChainDeviceState] {
+  for i in 0..<self.devices.length() {
+    if self.devices[i].device.device_id == device_id {
+      return Some(self.devices[i])
+    }
+  }
+  None
+}
+
+///| Return all active (non-revoked) devices on this Personal Key Chain.
+pub fn PersonChainState::active_devices(self : PersonChainState) -> Array[PersonDevice] {
+  let mut out : Array[PersonDevice] = []
+  for i in 0..<self.devices.length() {
+    if !self.devices[i].revoked {
+      out.push(self.devices[i].device)
+    }
+  }
+  out
+}
+
+///| Check a pinned `root_id` against a fetched chain root (loud trust-break detection).
+pub fn verify_pinned_root_id(pinned_root_id : Bytes, observed_root_id : Bytes) -> Result[Unit, CoreError] {
+  if !ct_bytes_eq(pinned_root_id, observed_root_id) {
+    return Err(CoreError::TrustBreak("root_id mismatch against pinned identity root"))
+  }
+  Ok(())
+}
+
+///| Verify strict Ed25519 signature of a `PersonKeyChainEntry`.
+fn verify_person_sig(entry : PersonKeyChainEntry, pk_sign : Bytes) -> Result[Unit, CoreError] {
+  if entry.sig.length() != 64 {
+    return Err(CoreError::InvalidLength("person entry sig must be 64 bytes"))
+  }
+  let input = person_entry_sig_input(entry)?
+  match crypto::ed25519_verify_strict(pk_sign, input, entry.sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("person entry ed25519_verify_strict failed"))
+  }
+}
+
+///| Verify and initialize a `PersonChainState` from its `genesis` entry (`seq = 0`).
+pub fn init_person_chain(genesis : PersonKeyChainEntry) -> Result[PersonChainState, CoreError] {
+  match genesis.kind {
+    PersonEntryKind::Genesis => ()
+    _ => return Err(CoreError::InvalidChainState("first entry must be genesis"))
+  }
+  if genesis.seq != 0L {
+    return Err(CoreError::InvalidChainState("genesis seq must be 0"))
+  }
+  if genesis.prev_hash.length() != 32 || !is_all_zero(genesis.prev_hash) {
+    return Err(CoreError::InvalidChainState("genesis prev_hash must be 32 zero bytes"))
+  }
+  match genesis.revoked_device_id {
+    Some(_) => return Err(CoreError::InvalidInput("genesis forbids revoked_device_id"))
+    None => ()
+  }
+  let dev = match genesis.device {
+    Some(d) => d
+    None => return Err(CoreError::InvalidInput("genesis requires device"))
+  }
+  validate_person_device(dev)?
+  let pk_rec = match genesis.pk_recovery {
+    Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_recovery must be 32 bytes")) }
+    None => return Err(CoreError::InvalidInput("genesis requires pk_recovery"))
+  }
+  let pk_box = match genesis.pk_backup_box {
+    Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_backup_box must be 32 bytes")) }
+    None => return Err(CoreError::InvalidInput("genesis requires pk_backup_box"))
+  }
+  match genesis.signer_kind {
+    SignerKind::Device => ()
+    SignerKind::Recovery => return Err(CoreError::UnauthorizedSigner("genesis must be signed by initial device"))
+  }
+  if genesis.signer_id != dev.device_id {
+    return Err(CoreError::UnauthorizedSigner("genesis signer_id must match device_id"))
+  }
+  verify_person_sig(genesis, dev.pk_device_sign)?
+  let root_id = compute_root_id(genesis)?
+  let head_hash = person_entry_hash(genesis)?
+  Ok(PersonChainState::{
+    root_id: root_id,
+    head_seq: 0L,
+    head_hash: head_hash,
+    pk_recovery: pk_rec,
+    pk_backup_box: pk_box,
+    devices: [ChainDeviceState::{ device: dev, revoked: false, added_seq: 0L, revoked_seq: None }],
+    recovered_since_seq: None,
+  })
+}
+
+///| Verify and apply a subsequent entry (`seq = head_seq + 1`) enforcing the exact
+///| v1.1 per-`kind` required and forbidden field matrix (each entry kind accepts only its allowed device/recovery fields).
+pub fn apply_person_entry(
+  state : PersonChainState,
+  entry : PersonKeyChainEntry,
+) -> Result[PersonChainState, CoreError] {
+  match entry.kind {
+    PersonEntryKind::Genesis => return Err(CoreError::InvalidChainState("duplicate genesis entry"))
+    _ => ()
+  }
+  if entry.seq != state.head_seq + 1L {
+    return Err(CoreError::InvalidChainState("non-monotonic person chain seq"))
+  }
+  if !ct_bytes_eq(entry.prev_hash, state.head_hash) {
+    return Err(CoreError::ForkDetected(entry.seq))
+  }
+
+  // Authenticate signer against the state BEFORE applying this entry.
+  let signer_pk = match entry.signer_kind {
+    SignerKind::Recovery => {
+      if entry.signer_id != "recovery" {
+        return Err(CoreError::UnauthorizedSigner("recovery signer_id must be 'recovery'"))
+      }
+      state.pk_recovery
+    }
+    SignerKind::Device => {
+      match state.find_device(entry.signer_id) {
+        Some(ds) => {
+          if ds.revoked {
+            return Err(CoreError::DeviceRevoked(entry.signer_id))
+          }
+          ds.device.pk_device_sign
+        }
+        None => return Err(CoreError::UnauthorizedSigner("unknown signing device: " + entry.signer_id))
+      }
+    }
+  }
+  verify_person_sig(entry, signer_pk)?
+
+  let mut next_devices : Array[ChainDeviceState] = []
+  for i in 0..<state.devices.length() {
+    next_devices.push(state.devices[i])
+  }
+  let mut next_pk_rec = state.pk_recovery
+  let mut next_pk_box = state.pk_backup_box
+
+  match entry.kind {
+    PersonEntryKind::Genesis => return Err(CoreError::InvalidChainState("unreachable genesis"))
+    PersonEntryKind::DeviceAdd => {
+      match entry.revoked_device_id {
+        Some(_) => return Err(CoreError::InvalidInput("device.add forbids revoked_device_id"))
+        None => ()
+      }
+      match entry.pk_recovery {
+        Some(_) => return Err(CoreError::InvalidInput("device.add forbids pk_recovery"))
+        None => ()
+      }
+      match entry.pk_backup_box {
+        Some(_) => return Err(CoreError::InvalidInput("device.add forbids pk_backup_box"))
+        None => ()
+      }
+      let dev = match entry.device {
+        Some(d) => d
+        None => return Err(CoreError::InvalidInput("device.add requires device"))
+      }
+      validate_person_device(dev)?
+      match state.find_device(dev.device_id) {
+        Some(_) => return Err(CoreError::InvalidChainState("duplicate device_id: " + dev.device_id))
+        None => ()
+      }
+      next_devices.push(ChainDeviceState::{
+        device: dev,
+        revoked: false,
+        added_seq: entry.seq,
+        revoked_seq: None,
+      })
+    }
+    PersonEntryKind::DeviceRevoke => {
+      match entry.device {
+        Some(_) => return Err(CoreError::InvalidInput("device.revoke forbids device"))
+        None => ()
+      }
+      let rev_id = match entry.revoked_device_id {
+        Some(id) => id
+        None => return Err(CoreError::InvalidInput("device.revoke requires revoked_device_id"))
+      }
+      let new_rec = match entry.pk_recovery {
+        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_recovery must be 32 bytes")) }
+        None => return Err(CoreError::MissingRotationKeys)
+      }
+      let new_box = match entry.pk_backup_box {
+        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_backup_box must be 32 bytes")) }
+        None => return Err(CoreError::MissingRotationKeys)
+      }
+      if ct_bytes_eq(new_rec, state.pk_recovery) || ct_bytes_eq(new_box, state.pk_backup_box) {
+        return Err(CoreError::MissingRotationKeys)
+      }
+      let mut found = false
+      for i in 0..<next_devices.length() {
+        if next_devices[i].device.device_id == rev_id {
+          if next_devices[i].revoked {
+            return Err(CoreError::InvalidChainState("device already revoked: " + rev_id))
+          }
+          let old = next_devices[i]
+          next_devices[i] = ChainDeviceState::{
+            device: old.device,
+            revoked: true,
+            added_seq: old.added_seq,
+            revoked_seq: Some(entry.seq),
+          }
+          found = true
+        }
+      }
+      if !found {
+        return Err(CoreError::InvalidChainState("cannot revoke unknown device: " + rev_id))
+      }
+      next_pk_rec = new_rec
+      next_pk_box = new_box
+    }
+    PersonEntryKind::RecoveryRotate => {
+      match entry.device {
+        Some(_) => return Err(CoreError::InvalidInput("recovery.rotate forbids device"))
+        None => ()
+      }
+      match entry.revoked_device_id {
+        Some(_) => return Err(CoreError::InvalidInput("recovery.rotate forbids revoked_device_id"))
+        None => ()
+      }
+      let new_rec = match entry.pk_recovery {
+        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_recovery must be 32 bytes")) }
+        None => return Err(CoreError::MissingRotationKeys)
+      }
+      let new_box = match entry.pk_backup_box {
+        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_backup_box must be 32 bytes")) }
+        None => return Err(CoreError::MissingRotationKeys)
+      }
+      if ct_bytes_eq(new_rec, state.pk_recovery) || ct_bytes_eq(new_box, state.pk_backup_box) {
+        return Err(CoreError::MissingRotationKeys)
+      }
+      next_pk_rec = new_rec
+      next_pk_box = new_box
+    }
+  }
+
+  let new_hash = person_entry_hash(entry)?
+  let rec_since = match entry.signer_kind {
+    SignerKind::Recovery => Some(entry.seq)
+    SignerKind::Device => state.recovered_since_seq
+  }
+
+  Ok(PersonChainState::{
+    root_id: state.root_id,
+    head_seq: entry.seq,
+    head_hash: new_hash,
+    pk_recovery: next_pk_rec,
+    pk_backup_box: next_pk_box,
+    devices: next_devices,
+    recovered_since_seq: rec_since,
+  })
+}
+
+///| Verify a full ordered list of entries starting from `genesis`, returning final state.
+pub fn replay_person_chain(entries : Array[PersonKeyChainEntry]) -> Result[PersonChainState, CoreError] {
+  if entries.length() == 0 {
+    return Err(CoreError::InvalidChainState("empty person key chain"))
+  }
+  let mut state = init_person_chain(entries[0])?
+  for i in 1..<entries.length() {
+    state = apply_person_entry(state, entries[i])?
+  }
+  Ok(state)
+}
+
+///| Compare two byte buffers lexicographically. Returns -1, 0, or 1.
+pub fn cmp_bytes(a : Bytes, b : Bytes) -> Int {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<n {
+    let x = a[i].to_int()
+    let y = b[i].to_int()
+    if x < y {
+      return -1
+    }
+    if x > y {
+      return 1
+    }
+  }
+  if a.length() < b.length() { -1 } else if a.length() > b.length() { 1 } else { 0 }
+}
+
+///| Compute a symmetric 60-digit Safety Number by sorting both 32-byte root IDs lexicographically before hashing:
+///| `digest = SHA256("monoid.link/safety-number/v1\0" || min_root || max_root)`
+///| `raw = HKDF-SHA256(salt=b"", ikm=digest, info="digits", len=60)`
+///| 12 consecutive 5-byte chunks: `u40_be % 100_000`, zero-padded to 5 digits, space-separated.
+pub fn safety_number(root_a : Bytes, root_b : Bytes) -> Result[String, CoreError] {
+  if root_a.length() != 32 || root_b.length() != 32 {
+    return Err(CoreError::InvalidLength("root_id must be 32 bytes"))
+  }
+  let ordered = if cmp_bytes(root_a, root_b) <= 0 {
+    concat2(root_a, root_b)
+  } else {
+    concat2(root_b, root_a)
+  }
+  let digest = crypto::sha256(concat2(tag_safety_number.to_bytes(), ordered))
+  let raw = match crypto::hkdf_sha256(Bytes::new(0), digest, "digits".to_bytes(), 60) {
+    Ok(b) => b
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  let sb = StringBuilder::new()
+  for g in 0..<12 {
+    if g > 0 {
+      sb.write_string(" ")
+    }
+    let off = g * 5
+    let mut v = 0UL
+    for j in 0..<5 {
+      v = (v << 8) | raw[off + j].to_int().to_int64().to_uint64()
+    }
+    let group_num = (v % 100000UL).to_int()
+    let s = group_num.to_string()
+    let pad = 5 - s.length()
+    for _ in 0..<pad {
+      sb.write_string("0")
+    }
+    sb.write_string(s)
+  }
+  Ok(sb.to_string())
+}
+
+///| Exact signing input for both parties of a `FriendshipCert`:
+///| `"monoid.link/friendship/v1\0" || CBOR({ invite_id, inviter_root_id, invitee_root_id })`.
+pub fn friendship_cert_sig_input(
+  invite_id : String,
+  inviter_root_id : Bytes,
+  invitee_root_id : Bytes,
+) -> Result[Bytes, CoreError] {
+  let body = friendship_sig_cbor_bytes(invite_id, inviter_root_id, invitee_root_id)?
+  Ok(concat2(tag_friendship.to_bytes(), body))
+}
+
+///| Sign one party's signature over a `FriendshipCert` payload.
+pub fn sign_friendship_party(
+  invite_id : String,
+  inviter_root_id : Bytes,
+  invitee_root_id : Bytes,
+  sk_device_sign : Bytes,
+) -> Result[Bytes, CoreError] {
+  if ct_bytes_eq(inviter_root_id, invitee_root_id) {
+    return Err(CoreError::InvalidInput("self-invite friendship forbidden"))
+  }
+  let input = friendship_cert_sig_input(invite_id, inviter_root_id, invitee_root_id)?
+  match crypto::ed25519_sign(sk_device_sign, input) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| Verify a bilateral `FriendshipCert` against both verified `PersonChainState`s.
+pub fn verify_friendship_cert(
+  cert : FriendshipCert,
+  inviter_device_id : String,
+  inviter_chain : PersonChainState,
+  invitee_device_id : String,
+  invitee_chain : PersonChainState,
+) -> Result[Unit, CoreError] {
+  if ct_bytes_eq(cert.inviter_root_id, cert.invitee_root_id) {
+    return Err(CoreError::InvalidInput("self-invite friendship forbidden"))
+  }
+  verify_pinned_root_id(inviter_chain.root_id, cert.inviter_root_id)?
+  verify_pinned_root_id(invitee_chain.root_id, cert.invitee_root_id)?
+  let d1 = match inviter_chain.find_device(inviter_device_id) {
+    Some(d) => if d.revoked { return Err(CoreError::DeviceRevoked(inviter_device_id)) } else { d }
+    None => return Err(CoreError::UnauthorizedSigner("inviter device not found"))
+  }
+  let d2 = match invitee_chain.find_device(invitee_device_id) {
+    Some(d) => if d.revoked { return Err(CoreError::DeviceRevoked(invitee_device_id)) } else { d }
+    None => return Err(CoreError::UnauthorizedSigner("invitee device not found"))
+  }
+  let input = friendship_cert_sig_input(cert.invite_id, cert.inviter_root_id, cert.invitee_root_id)?
+  match crypto::ed25519_verify_strict(d1.device.pk_device_sign, input, cert.inviter_sig) {
+    Ok(_) => ()
+    Err(_) => return Err(CoreError::InvalidSignature("friendship inviter_sig invalid"))
+  }
+  match crypto::ed25519_verify_strict(d2.device.pk_device_sign, input, cert.invitee_sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("friendship invitee_sig invalid"))
+  }
+}

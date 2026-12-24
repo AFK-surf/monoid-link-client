@@ -1,0 +1,1013 @@
+///| Signed Channel Roster Hash Chain & HPKE X25519 Epoch Boxes (`suite_id = 1`).
+///| Implements the v1.1 signed roster chain (`channel_id`, `actor_kind`,
+///| `anchor_seq`/`anchor_msg_hash`, `app_audit` isolation, unified recipient set validation).
+
+import "crypto"
+import "hpke"
+
+///| Association between a `user_id` and its verified `PersonChainState`.
+pub struct VerifiedMemberChain {
+  pub user_id : String
+  pub chain : PersonChainState
+}
+
+///| Active human member entry on the verified roster.
+pub struct RosterMember {
+  pub user_id : String
+  pub root_id : Bytes
+}
+
+///| Historical membership epoch interval `[added_epoch, removed_epoch)` on the verified roster.
+pub struct RosterMemberHistory {
+  pub user_id : String
+  pub root_id : Bytes
+  pub added_epoch : Int64
+  pub removed_epoch : Option[Int64]
+}
+
+///| Paired App identity on an `app_audit` channel (`app:<binding_id>`).
+pub struct RosterAppBinding {
+  pub binding_id : String
+  pub pk_app_sign : Bytes
+  pub pk_app_box : Bytes
+}
+
+///| Active (or kicked) temporary Agent link entry on the verified `chat` roster.
+pub struct RosterAgent {
+  pub link_id : String
+  pub pk_agent_sign : Bytes
+  pub pk_agent_box : Bytes
+  pub inviter_root_id : Bytes
+  pub anchor_seq : Int64
+  pub anchor_msg_hash : Bytes
+  pub admitted_epoch : Int64
+  pub kicked_epoch : Option[Int64]
+  pub expires_at_ms : Int64
+  pub kicked : Bool
+}
+
+///| Verified state of a channel's Signed Roster Chain.
+pub struct RosterState {
+  pub channel_id : String
+  pub channel_kind : ChannelKind
+  pub roster_seq : Int64
+  pub head_hash : Bytes
+  pub current_epoch : Int64
+  pub creator_root_id : Bytes
+  pub members : Array[RosterMember]
+  pub member_history : Array[RosterMemberHistory]
+  pub app_binding : Option[RosterAppBinding]
+  pub agents : Array[RosterAgent]
+  pub epoch_commits : Array[(Int64, Bytes)]
+  pub member_keychain_seqs : Array[(Bytes, Int64)]
+}
+
+///| Check whether `root_id` was an active member of this channel in `epoch_id`
+///| strictly according to the signed roster history `[added_epoch, removed_epoch)`.
+pub fn RosterState::was_member_root_in_epoch(
+  self : RosterState,
+  root_id : Bytes,
+  epoch_id : Int64,
+) -> Bool {
+  if root_id.length() != 32 {
+    return false
+  }
+  for i in 0..<self.member_history.length() {
+    let h = self.member_history[i]
+    if ct_bytes_eq(h.root_id, root_id) && epoch_id >= h.added_epoch {
+      match h.removed_epoch {
+        None => return true
+        Some(rem_ep) => if epoch_id < rem_ep { return true }
+      }
+    }
+  }
+  false
+}
+
+///| Check whether `user_id` was an active member of this channel in `epoch_id`
+///| strictly according to the signed roster history `[added_epoch, removed_epoch)`.
+pub fn RosterState::was_user_member_in_epoch(
+  self : RosterState,
+  user_id : String,
+  epoch_id : Int64,
+) -> Bool {
+  if user_id.length() == 0 {
+    return false
+  }
+  for i in 0..<self.member_history.length() {
+    let h = self.member_history[i]
+    if h.user_id == user_id && epoch_id >= h.added_epoch {
+      match h.removed_epoch {
+        None => return true
+        Some(rem_ep) => if epoch_id < rem_ep { return true }
+      }
+    }
+  }
+  false
+}
+
+///| Look up an agent that was admitted and not yet kicked in `epoch_id`
+///| strictly according to `[admitted_epoch, kicked_epoch)`.
+pub fn RosterState::find_agent_in_epoch(
+  self : RosterState,
+  link_id : String,
+  epoch_id : Int64,
+) -> Option[RosterAgent] {
+  for i in 0..<self.agents.length() {
+    let ag = self.agents[i]
+    if ag.link_id == link_id && epoch_id >= ag.admitted_epoch {
+      match ag.kicked_epoch {
+        None => return Some(ag)
+        Some(kick_ep) => if epoch_id < kick_ep { return Some(ag) }
+      }
+    }
+  }
+  None
+}
+
+///| Look up the highest `actor_keychain_seq` observed for `root_id` in this roster.
+pub fn RosterState::last_keychain_seq(self : RosterState, root_id : Bytes) -> Option[Int64] {
+  for i in 0..<self.member_keychain_seqs.length() {
+    if ct_bytes_eq(self.member_keychain_seqs[i].0, root_id) {
+      return Some(self.member_keychain_seqs[i].1)
+    }
+  }
+  None
+}
+
+fn find_last_kc_seq(seqs : Array[(Bytes, Int64)], root_id : Bytes) -> Option[Int64] {
+  for i in 0..<seqs.length() {
+    if ct_bytes_eq(seqs[i].0, root_id) {
+      return Some(seqs[i].1)
+    }
+  }
+  None
+}
+
+fn record_member_kc_seq(seqs : Array[(Bytes, Int64)], root_id : Bytes, kc_seq : Int64) -> Array[(Bytes, Int64)] {
+  let next : Array[(Bytes, Int64)] = []
+  let mut found = false
+  for i in 0..<seqs.length() {
+    if ct_bytes_eq(seqs[i].0, root_id) {
+      let best = if kc_seq > seqs[i].1 { kc_seq } else { seqs[i].1 }
+      next.push((seqs[i].0, best))
+      found = true
+    } else {
+      next.push(seqs[i])
+    }
+  }
+  if !found {
+    next.push((root_id, kc_seq))
+  }
+  next
+}
+
+///| Look up the signed `epoch_key_commit` for `epoch_id`.
+pub fn RosterState::epoch_commit(self : RosterState, epoch_id : Int64) -> Option[Bytes] {
+  for i in 0..<self.epoch_commits.length() {
+    if self.epoch_commits[i].0 == epoch_id {
+      return Some(self.epoch_commits[i].1)
+    }
+  }
+  None
+}
+
+///| Compute `epoch_key_commit = SHA256("monoid.link/epoch-key-commit/v1\0" || uuid_bytes(channel_id) || u64_be(epoch_id) || k_epoch)`.
+pub fn compute_epoch_key_commit(
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+) -> Result[Bytes, CoreError] {
+  if k_epoch.length() != 32 {
+    return Err(CoreError::InvalidLength("k_epoch must be 32 bytes"))
+  }
+  if epoch_id < 1L {
+    return Err(CoreError::InvalidInput("epoch_id must be >= 1"))
+  }
+  let ch_bytes = match uuid_to_bytes(channel_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  Ok(crypto::sha256(concat_all([
+    tag_epoch_key_commit.to_bytes(),
+    ch_bytes,
+    u64_be_bytes(epoch_id.to_uint64()),
+    k_epoch,
+  ])))
+}
+
+///| Constant-time verification of a decrypted `k_epoch` against the signed roster's `epoch_key_commit`.
+pub fn verify_epoch_key_commit(
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+  expected_commit : Bytes,
+) -> Result[Unit, CoreError] {
+  if expected_commit.length() != 32 {
+    return Err(CoreError::InvalidLength("expected epoch_key_commit must be 32 bytes"))
+  }
+  let actual = compute_epoch_key_commit(channel_id, epoch_id, k_epoch)?
+  if !ct_bytes_eq(actual, expected_commit) {
+    return Err(CoreError::TrustBreak("epoch_key_commit mismatch for epoch " + epoch_id.to_string()))
+  }
+  Ok(())
+}
+
+fn check_and_record_epoch_commit(
+  commits : Array[(Int64, Bytes)],
+  epoch_id : Int64,
+  commit_opt : Option[Bytes],
+) -> Result[Array[(Int64, Bytes)], CoreError] {
+  let c = match commit_opt {
+    Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("epoch_key_commit must be 32 bytes")) }
+    None => return Err(CoreError::InvalidInput("roster entry requires 32-byte epoch_key_commit"))
+  }
+  let next : Array[(Int64, Bytes)] = []
+  let mut found = false
+  for i in 0..<commits.length() {
+    if commits[i].0 == epoch_id {
+      if !ct_bytes_eq(commits[i].1, c) {
+        return Err(CoreError::TrustBreak("conflicting epoch_key_commit for epoch " + epoch_id.to_string()))
+      }
+      found = true
+    }
+    next.push(commits[i])
+  }
+  if !found {
+    next.push((epoch_id, c))
+  }
+  Ok(next)
+}
+
+///| Look up a member chain by `root_id`.
+pub fn find_chain_by_root(
+  chains : Array[VerifiedMemberChain],
+  root_id : Bytes,
+) -> Option[VerifiedMemberChain] {
+  for i in 0..<chains.length() {
+    if ct_bytes_eq(chains[i].chain.root_id, root_id) {
+      return Some(chains[i])
+    }
+  }
+  None
+}
+
+///| Look up a member chain matching BOTH `(user_id, root_id)`.
+pub fn find_chain_by_user_and_root(
+  chains : Array[VerifiedMemberChain],
+  user_id : String,
+  root_id : Bytes,
+) -> Option[VerifiedMemberChain] {
+  if user_id.length() == 0 || root_id.length() != 32 {
+    return None
+  }
+  for i in 0..<chains.length() {
+    if chains[i].user_id == user_id && ct_bytes_eq(chains[i].chain.root_id, root_id) {
+      return Some(chains[i])
+    }
+  }
+  None
+}
+
+///| Look up a member on the roster by `root_id`.
+pub fn RosterState::has_member_root(self : RosterState, root_id : Bytes) -> Bool {
+  for i in 0..<self.members.length() {
+    if ct_bytes_eq(self.members[i].root_id, root_id) {
+      return true
+    }
+  }
+  false
+}
+
+///| Look up whether `user_id` is currently an active member on the roster.
+pub fn RosterState::has_member_user(self : RosterState, user_id : String) -> Bool {
+  if user_id.length() == 0 {
+    return false
+  }
+  for i in 0..<self.members.length() {
+    if self.members[i].user_id == user_id {
+      return true
+    }
+  }
+  false
+}
+
+///| Look up an agent on the roster by `link_id`.
+pub fn RosterState::find_agent(self : RosterState, link_id : String) -> Option[RosterAgent] {
+  for i in 0..<self.agents.length() {
+    if self.agents[i].link_id == link_id {
+      return Some(self.agents[i])
+    }
+  }
+  None
+}
+
+///| Compute `roster_head_hash = SHA256(CBOR(signed RosterEntry))`.
+pub fn roster_entry_hash(entry : RosterEntry) -> Result[Bytes, CoreError] {
+  let raw = roster_entry_to_cbor_bytes(entry, true)?
+  Ok(crypto::sha256(raw))
+}
+
+///| Compute exact signature input: `"monoid.link/roster-entry/v1\0" || CBOR(entry without sig)`.
+pub fn roster_entry_sig_input(entry : RosterEntry) -> Result[Bytes, CoreError] {
+  let body = roster_entry_to_cbor_bytes(entry, false)?
+  Ok(concat2(tag_roster_entry.to_bytes(), body))
+}
+
+///| Sign a `RosterEntry` using the actor's Ed25519 seed.
+pub fn sign_roster_entry(entry : RosterEntry, sk_sign_seed : Bytes) -> Result[RosterEntry, CoreError] {
+  let input = roster_entry_sig_input(entry)?
+  let sig = match crypto::ed25519_sign(sk_sign_seed, input) {
+    Ok(s) => s
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  Ok(RosterEntry::{
+    channel_id: entry.channel_id,
+    roster_seq: entry.roster_seq,
+    prev_hash: entry.prev_hash,
+    kind: entry.kind,
+    epoch_id: entry.epoch_id,
+    actor_kind: entry.actor_kind,
+    actor_root_id: entry.actor_root_id,
+    actor_id: entry.actor_id,
+    actor_keychain_seq: entry.actor_keychain_seq,
+    payload: entry.payload,
+    created_at_ms: entry.created_at_ms,
+    sig: sig,
+  })
+}
+
+///| Verify a roster entry's actor signature against verified Personal Key Chains or App binding.
+///| For device actors, enforces monotonic `actor_keychain_seq` against the device's
+///| `[added_seq, revoked_seq)` interval on the verified Personal Key Chain (never trusting
+///| signer-chosen `created_at_ms`).
+fn verify_roster_actor(
+  entry : RosterEntry,
+  chains : Array[VerifiedMemberChain],
+  app_binding : Option[RosterAppBinding],
+  prior_kc_seqs : Array[(Bytes, Int64)],
+) -> Result[Option[VerifiedMemberChain], CoreError] {
+  if entry.sig.length() != 64 {
+    return Err(CoreError::InvalidLength("roster sig must be 64 bytes"))
+  }
+  let input = roster_entry_sig_input(entry)?
+  match entry.actor_kind {
+    RosterActorKind::Device => {
+      if entry.actor_keychain_seq < 0L {
+        return Err(CoreError::InvalidInput("actor_keychain_seq must be >= 0"))
+      }
+      let vc = match find_chain_by_root(chains, entry.actor_root_id) {
+        Some(c) => c
+        None => return Err(CoreError::UnauthorizedSigner("actor_root_id not in verified chains"))
+      }
+      if entry.actor_keychain_seq > vc.chain.head_seq {
+        return Err(CoreError::InvalidChainState("actor_keychain_seq exceeds verified keychain head"))
+      }
+      match find_last_kc_seq(prior_kc_seqs, entry.actor_root_id) {
+        Some(last_seq) => {
+          if entry.actor_keychain_seq < last_seq {
+            return Err(CoreError::InvalidChainState("actor_keychain_seq regressed for actor_root_id"))
+          }
+        }
+        None => ()
+      }
+      let ds = match vc.chain.find_device(entry.actor_id) {
+        Some(d) => d
+        None => return Err(CoreError::UnauthorizedSigner("actor_id device not on personal chain"))
+      }
+      if entry.actor_keychain_seq < ds.added_seq {
+        return Err(CoreError::UnauthorizedSigner("actor_keychain_seq predates device addition: " + entry.actor_id))
+      }
+      match ds.revoked_seq {
+        Some(rs) => {
+          if entry.actor_keychain_seq >= rs {
+            return Err(CoreError::DeviceRevoked(entry.actor_id))
+          }
+        }
+        None => ()
+      }
+      match crypto::ed25519_verify_strict(ds.device.pk_device_sign, input, entry.sig) {
+        Ok(_) => Ok(Some(vc))
+        Err(_) => Err(CoreError::InvalidSignature("roster entry ed25519_verify_strict failed"))
+      }
+    }
+    RosterActorKind::App => {
+      if entry.actor_keychain_seq != 0L {
+        return Err(CoreError::InvalidInput("app actor_keychain_seq must be 0"))
+      }
+      if !is_all_zero(entry.actor_root_id) {
+        return Err(CoreError::InvalidInput("app actor_root_id must be 32 zero bytes"))
+      }
+      let ab = match app_binding {
+        Some(b) => b
+        None => return Err(CoreError::UnauthorizedSigner("app actor requires app_audit binding"))
+      }
+      if ab.binding_id != entry.actor_id {
+        return Err(CoreError::UnauthorizedSigner("actor_id does not match app binding_id"))
+      }
+      match crypto::ed25519_verify_strict(ab.pk_app_sign, input, entry.sig) {
+        Ok(_) => Ok(None)
+        Err(_) => Err(CoreError::InvalidSignature("roster entry app sig invalid"))
+      }
+    }
+  }
+}
+
+///| Initialize a `RosterState` from `channel.create` (`roster_seq = 0`, `epoch_id = 1`).
+pub fn init_roster(
+  channel_id : String,
+  entry : RosterEntry,
+  chains : Array[VerifiedMemberChain],
+) -> Result[RosterState, CoreError] {
+  if entry.channel_id != channel_id {
+    return Err(CoreError::ActionMismatch("roster channel_id mismatch"))
+  }
+  match entry.kind {
+    RosterEntryKind::ChannelCreate => ()
+    _ => return Err(CoreError::InvalidChainState("roster seq=0 must be channel.create"))
+  }
+  if entry.roster_seq != 0L {
+    return Err(CoreError::InvalidChainState("channel.create must have roster_seq=0"))
+  }
+  if entry.prev_hash.length() != 32 || !is_all_zero(entry.prev_hash) {
+    return Err(CoreError::InvalidChainState("channel.create prev_hash must be 32 zero bytes"))
+  }
+  if entry.epoch_id < 1L {
+    return Err(CoreError::InvalidChainState("initial epoch_id must be >= 1"))
+  }
+  let ck = match entry.payload.channel_kind {
+    Some(k) => k
+    None => return Err(CoreError::InvalidInput("channel.create requires payload.channel_kind"))
+  }
+  let app_bind = match ck {
+    ChannelKind::AppAudit => {
+      let bid = match entry.payload.binding_id {
+        Some(id) => id
+        None => return Err(CoreError::InvalidInput("app_audit channel.create requires binding_id"))
+      }
+      let pk_s = match entry.payload.pk_app_sign {
+        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_app_sign must be 32 bytes")) }
+        None => return Err(CoreError::InvalidInput("app_audit channel.create requires pk_app_sign"))
+      }
+      let pk_b = match entry.payload.pk_app_box {
+        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_app_box must be 32 bytes")) }
+        None => return Err(CoreError::InvalidInput("app_audit channel.create requires pk_app_box"))
+      }
+      Some(RosterAppBinding::{ binding_id: bid, pk_app_sign: pk_s, pk_app_box: pk_b })
+    }
+    ChannelKind::Chat => None
+  }
+  let maybe_creator = verify_roster_actor(entry, chains, app_bind, [])?
+  let epoch_commits = check_and_record_epoch_commit([], entry.epoch_id, entry.payload.epoch_key_commit)?
+  let mut members : Array[RosterMember] = []
+  let mut member_history : Array[RosterMemberHistory] = []
+  let mut kc_seqs : Array[(Bytes, Int64)] = []
+  match maybe_creator {
+    Some(_) => {
+      let muid = match entry.payload.member_user_id {
+        Some(u) => if u.length() > 0 { u } else { return Err(CoreError::InvalidInput("channel.create requires non-empty payload.member_user_id")) }
+        None => return Err(CoreError::InvalidInput("channel.create requires payload.member_user_id"))
+      }
+      match entry.payload.member_root_id {
+        Some(mr) => {
+          if !ct_bytes_eq(mr, entry.actor_root_id) {
+            return Err(CoreError::UnauthorizedSigner("channel.create member_root_id must match actor_root_id"))
+          }
+        }
+        None => ()
+      }
+      let bound_vc = match find_chain_by_user_and_root(chains, muid, entry.actor_root_id) {
+        Some(c) => c
+        None => return Err(CoreError::UnauthorizedSigner("channel.create member_user_id does not match verified creator keychain"))
+      }
+      members.push(RosterMember::{ user_id: bound_vc.user_id, root_id: bound_vc.chain.root_id })
+      member_history.push(RosterMemberHistory::{
+        user_id: bound_vc.user_id,
+        root_id: bound_vc.chain.root_id,
+        added_epoch: entry.epoch_id,
+        removed_epoch: None,
+      })
+      kc_seqs = record_member_kc_seq(kc_seqs, entry.actor_root_id, entry.actor_keychain_seq)
+    }
+    None => {
+      match entry.payload.member_root_id {
+        Some(mroot) => {
+          let muid = match entry.payload.member_user_id {
+            Some(u) => if u.length() > 0 { u } else { return Err(CoreError::InvalidInput("app-created app_audit requires non-empty member_user_id")) }
+            None => return Err(CoreError::InvalidInput("app-created app_audit requires member_user_id"))
+          }
+          members.push(RosterMember::{ user_id: muid, root_id: mroot })
+          member_history.push(RosterMemberHistory::{
+            user_id: muid,
+            root_id: mroot,
+            added_epoch: entry.epoch_id,
+            removed_epoch: None,
+          })
+        }
+        None => ()
+      }
+    }
+  }
+  let hash = roster_entry_hash(entry)?
+  Ok(RosterState::{
+    channel_id: channel_id,
+    channel_kind: ck,
+    roster_seq: 0L,
+    head_hash: hash,
+    current_epoch: entry.epoch_id,
+    creator_root_id: entry.actor_root_id,
+    members: members,
+    member_history: member_history,
+    app_binding: app_bind,
+    agents: [],
+    epoch_commits: epoch_commits,
+    member_keychain_seqs: kc_seqs,
+  })
+}
+
+///| Verify and apply a subsequent `RosterEntry` (`roster_seq = state.roster_seq + 1`).
+pub fn apply_roster_entry(
+  state : RosterState,
+  entry : RosterEntry,
+  chains : Array[VerifiedMemberChain],
+) -> Result[RosterState, CoreError] {
+  if entry.channel_id != state.channel_id {
+    return Err(CoreError::ActionMismatch("roster entry channel_id mismatch"))
+  }
+  if entry.roster_seq != state.roster_seq + 1L {
+    return Err(CoreError::InvalidChainState("non-monotonic roster_seq"))
+  }
+  if !ct_bytes_eq(entry.prev_hash, state.head_hash) {
+    return Err(CoreError::ForkDetected(entry.roster_seq))
+  }
+  match entry.actor_kind {
+    RosterActorKind::Device => {
+      if !state.has_member_root(entry.actor_root_id) {
+        return Err(CoreError::UnauthorizedSigner("actor is not an active channel member"))
+      }
+    }
+    RosterActorKind::App => ()
+  }
+  let maybe_actor = verify_roster_actor(entry, chains, state.app_binding, state.member_keychain_seqs)?
+  let next_kc_seqs = match maybe_actor {
+    Some(_) => record_member_kc_seq(state.member_keychain_seqs, entry.actor_root_id, entry.actor_keychain_seq)
+    None => state.member_keychain_seqs
+  }
+
+  let mut next_members : Array[RosterMember] = []
+  for i in 0..<state.members.length() {
+    next_members.push(state.members[i])
+  }
+  let mut next_member_history : Array[RosterMemberHistory] = []
+  for i in 0..<state.member_history.length() {
+    next_member_history.push(state.member_history[i])
+  }
+  let mut next_agents : Array[RosterAgent] = []
+  for i in 0..<state.agents.length() {
+    next_agents.push(state.agents[i])
+  }
+  let mut next_commits = check_and_record_epoch_commit(state.epoch_commits, entry.epoch_id, entry.payload.epoch_key_commit)?
+  let mut next_epoch = state.current_epoch
+
+  match entry.kind {
+    RosterEntryKind::ChannelCreate => return Err(CoreError::InvalidChainState("duplicate channel.create"))
+    RosterEntryKind::MemberAdd => {
+      let m_root = match entry.payload.member_root_id {
+        Some(r) => if r.length() == 32 { r } else { return Err(CoreError::InvalidLength("member_root_id must be 32 bytes")) }
+        None => return Err(CoreError::InvalidInput("member.add requires member_root_id"))
+      }
+      let m_uid = match entry.payload.member_user_id {
+        Some(u) => if u.length() > 0 { u } else { return Err(CoreError::InvalidInput("member.add requires non-empty member_user_id")) }
+        None => return Err(CoreError::InvalidInput("member.add requires member_user_id"))
+      }
+      let _ = match entry.payload.anchor_seq {
+        Some(s) => if s < 0L { return Err(CoreError::InvalidInput("anchor_seq must be >= 0")) } else { s }
+        None => return Err(CoreError::InvalidInput("member.add requires anchor_seq"))
+      }
+      let _ = match entry.payload.anchor_msg_hash {
+        Some(h) => if h.length() == 32 { h } else { return Err(CoreError::InvalidLength("anchor_msg_hash must be 32 bytes")) }
+        None => return Err(CoreError::InvalidInput("member.add requires anchor_msg_hash"))
+      }
+      if state.has_member_user(m_uid) {
+        return Err(CoreError::InvalidChainState("member.add user_id is already an active member: " + m_uid))
+      }
+      if state.has_member_root(m_root) {
+        return Err(CoreError::InvalidChainState("member.add root_id is already an active member"))
+      }
+      match find_chain_by_user_and_root(chains, m_uid, m_root) {
+        Some(_) => ()
+        None => return Err(CoreError::UnauthorizedSigner("member.add target (user_id, root_id) not verified"))
+      }
+      next_members.push(RosterMember::{ user_id: m_uid, root_id: m_root })
+      next_member_history.push(RosterMemberHistory::{
+        user_id: m_uid,
+        root_id: m_root,
+        added_epoch: entry.epoch_id,
+        removed_epoch: None,
+      })
+      if entry.epoch_id > next_epoch {
+        next_epoch = entry.epoch_id
+      }
+    }
+    RosterEntryKind::MemberRemove => {
+      let m_root = match entry.payload.member_root_id {
+        Some(r) => r
+        None => return Err(CoreError::InvalidInput("member.remove requires member_root_id"))
+      }
+      let target_uids : Array[String] = []
+      match entry.payload.member_user_id {
+        Some(u) => if u.length() > 0 { target_uids.push(u) }
+        None => ()
+      }
+      for i in 0..<next_members.length() {
+        if ct_bytes_eq(next_members[i].root_id, m_root) {
+          let u = next_members[i].user_id
+          let mut seen = false
+          for j in 0..<target_uids.length() {
+            if target_uids[j] == u { seen = true }
+          }
+          if !seen && u.length() > 0 {
+            target_uids.push(u)
+          }
+        }
+      }
+      let should_remove = fn(u : String, r : Bytes) -> Bool {
+        if ct_bytes_eq(r, m_root) {
+          return true
+        }
+        for j in 0..<target_uids.length() {
+          if target_uids[j] == u {
+            return true
+          }
+        }
+        false
+      }
+      let mut filtered : Array[RosterMember] = []
+      for i in 0..<next_members.length() {
+        if !should_remove(next_members[i].user_id, next_members[i].root_id) {
+          filtered.push(next_members[i])
+        }
+      }
+      next_members = filtered
+      for i in 0..<next_member_history.length() {
+        let h = next_member_history[i]
+        if should_remove(h.user_id, h.root_id) && h.removed_epoch is None {
+          next_member_history[i] = RosterMemberHistory::{
+            user_id: h.user_id,
+            root_id: h.root_id,
+            added_epoch: h.added_epoch,
+            removed_epoch: Some(entry.epoch_id),
+          }
+        }
+      }
+      if entry.epoch_id <= state.current_epoch {
+        return Err(CoreError::InvalidChainState("member.remove must advance epoch_id"))
+      }
+      next_epoch = entry.epoch_id
+    }
+    RosterEntryKind::AgentAdmit => {
+      match state.channel_kind {
+        ChannelKind::AppAudit => {
+          return Err(CoreError::UnauthorizedSigner("agents may never be admitted to app_audit channels"))
+        }
+        ChannelKind::Chat => ()
+      }
+      let link_id = match entry.payload.link_id {
+        Some(id) => id
+        None => return Err(CoreError::InvalidInput("agent.admit requires link_id"))
+      }
+      let pk_sign = match entry.payload.pk_agent_sign {
+        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_agent_sign must be 32 bytes")) }
+        None => return Err(CoreError::InvalidInput("agent.admit requires pk_agent_sign"))
+      }
+      let pk_box = match entry.payload.pk_agent_box {
+        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_agent_box must be 32 bytes")) }
+        None => return Err(CoreError::InvalidInput("agent.admit requires pk_agent_box"))
+      }
+      let inviter = match entry.payload.inviter_root_id {
+        Some(r) => r
+        None => entry.actor_root_id
+      }
+      let anchor_seq = match entry.payload.anchor_seq {
+        Some(s) => if s < 0L { return Err(CoreError::InvalidInput("anchor_seq must be >= 0")) } else { s }
+        None => return Err(CoreError::InvalidInput("agent.admit requires anchor_seq"))
+      }
+      let anchor_hash = match entry.payload.anchor_msg_hash {
+        Some(h) => if h.length() == 32 { h } else { return Err(CoreError::InvalidLength("anchor_msg_hash must be 32 bytes")) }
+        None => return Err(CoreError::InvalidInput("agent.admit requires anchor_msg_hash"))
+      }
+      let exp = match entry.payload.expires_at_ms {
+        Some(ts) => {
+          if ts < 0L {
+            return Err(CoreError::InvalidInput("agent.admit expires_at_ms must be >= 0"))
+          }
+          ts
+        }
+        None => 0L
+      }
+      if entry.epoch_id <= state.current_epoch {
+        return Err(CoreError::InvalidChainState("agent.admit must mint fresh epoch_id > current_epoch"))
+      }
+      match state.find_agent(link_id) {
+        Some(_) => return Err(CoreError::InvalidChainState("agent link_id already recorded: " + link_id))
+        None => ()
+      }
+      next_agents.push(RosterAgent::{
+        link_id: link_id,
+        pk_agent_sign: pk_sign,
+        pk_agent_box: pk_box,
+        inviter_root_id: inviter,
+        anchor_seq: anchor_seq,
+        anchor_msg_hash: anchor_hash,
+        admitted_epoch: entry.epoch_id,
+        kicked_epoch: None,
+        expires_at_ms: exp,
+        kicked: false,
+      })
+      next_epoch = entry.epoch_id
+    }
+    RosterEntryKind::AgentKick => {
+      let link_id = match entry.payload.link_id {
+        Some(id) => id
+        None => return Err(CoreError::InvalidInput("agent.kick requires link_id"))
+      }
+      if entry.epoch_id <= state.current_epoch {
+        return Err(CoreError::InvalidChainState("agent.kick must advance epoch_id"))
+      }
+      let mut found = false
+      for i in 0..<next_agents.length() {
+        if next_agents[i].link_id == link_id {
+          let old = next_agents[i]
+          next_agents[i] = RosterAgent::{
+            link_id: old.link_id,
+            pk_agent_sign: old.pk_agent_sign,
+            pk_agent_box: old.pk_agent_box,
+            inviter_root_id: old.inviter_root_id,
+            anchor_seq: old.anchor_seq,
+            anchor_msg_hash: old.anchor_msg_hash,
+            admitted_epoch: old.admitted_epoch,
+            kicked_epoch: Some(entry.epoch_id),
+            expires_at_ms: old.expires_at_ms,
+            kicked: true,
+          }
+          found = true
+        }
+      }
+      if !found {
+        return Err(CoreError::InvalidChainState("cannot kick unknown agent link_id: " + link_id))
+      }
+      next_epoch = entry.epoch_id
+    }
+    RosterEntryKind::EpochRotate => {
+      if entry.epoch_id <= state.current_epoch {
+        return Err(CoreError::InvalidChainState("epoch.rotate must advance epoch_id"))
+      }
+      next_epoch = entry.epoch_id
+    }
+  }
+
+  let new_hash = roster_entry_hash(entry)?
+  Ok(RosterState::{
+    channel_id: state.channel_id,
+    channel_kind: state.channel_kind,
+    roster_seq: entry.roster_seq,
+    head_hash: new_hash,
+    current_epoch: next_epoch,
+    creator_root_id: state.creator_root_id,
+    members: next_members,
+    member_history: next_member_history,
+    app_binding: state.app_binding,
+    agents: next_agents,
+    epoch_commits: next_commits,
+    member_keychain_seqs: next_kc_seqs,
+  })
+}
+
+///| Compare two UTF-8 strings lexicographically by raw bytes (deterministic ordering).
+fn str_lt(a : String, b : String) -> Bool {
+  cmp_bytes(a.to_bytes(), b.to_bytes()) < 0
+}
+
+///| Unified recipient set for an epoch:
+///| `(active human devices) ∪ (backup:<user_id>) ∪ (active unexpired agent:<link_id>, chat only) ∪ (app:<binding_id>, app_audit only)`.
+///| Inclusive expiry: expired iff `now_ms >= expires_at_ms`.
+pub fn derive_epoch_recipients(
+  roster : RosterState,
+  chains : Array[VerifiedMemberChain],
+  now_ms : Int64,
+) -> Result[Array[EpochRecipient], CoreError] {
+  let mut out : Array[EpochRecipient] = []
+
+  for i in 0..<roster.members.length() {
+    let m = roster.members[i]
+    let vc = match find_chain_by_root(chains, m.root_id) {
+      Some(c) => c
+      None => return Err(CoreError::InvalidChainState("missing verified chain for member: " + m.user_id))
+    }
+    let active = vc.chain.active_devices()
+    for j in 0..<active.length() {
+      out.push(EpochRecipient::{
+        recipient_id: "dev:" + active[j].device_id,
+        pk_box: active[j].pk_device_box,
+      })
+    }
+    out.push(EpochRecipient::{
+      recipient_id: "backup:" + m.user_id,
+      pk_box: vc.chain.pk_backup_box,
+    })
+  }
+
+  match roster.channel_kind {
+    ChannelKind::Chat => {
+      for i in 0..<roster.agents.length() {
+        let ag = roster.agents[i]
+        if !ag.kicked && (ag.expires_at_ms == 0L || now_ms < ag.expires_at_ms) {
+          out.push(EpochRecipient::{
+            recipient_id: "agent:" + ag.link_id,
+            pk_box: ag.pk_agent_box,
+          })
+        }
+      }
+    }
+    ChannelKind::AppAudit => {
+      match roster.app_binding {
+        Some(ab) => {
+          out.push(EpochRecipient::{
+            recipient_id: "app:" + ab.binding_id,
+            pk_box: ab.pk_app_box,
+          })
+        }
+        None => return Err(CoreError::InvalidChainState("app_audit channel missing app_binding"))
+      }
+    }
+  }
+
+  // Deterministic insertion sort by recipient_id.
+  for i in 1..<out.length() {
+    let cur = out[i]
+    let mut j = i - 1
+    while j >= 0 && str_lt(cur.recipient_id, out[j].recipient_id) {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = cur
+  }
+  Ok(out)
+}
+
+///| Validate an EpochBox list matches the exact derived recipient set (no missing, duplicate, or extra boxes).
+pub fn validate_epoch_boxes(
+  expected : Array[EpochRecipient],
+  boxes : Array[EpochBox],
+  is_app_audit : Bool,
+) -> Result[Unit, CoreError] {
+  for i in 0..<boxes.length() {
+    if is_app_audit && boxes[i].recipient_id.length() >= 6 && boxes[i].recipient_id.slice(0, 6) == "agent:" {
+      return Err(CoreError::UnauthorizedSigner("agent epoch box forbidden in app_audit channel"))
+    }
+    for j in (i + 1)..<boxes.length() {
+      if boxes[i].recipient_id == boxes[j].recipient_id {
+        return Err(CoreError::InvalidInput("duplicate epoch box recipient: " + boxes[i].recipient_id))
+      }
+    }
+  }
+  if boxes.length() != expected.length() {
+    return Err(CoreError::InvalidChainState("epoch box count does not match derived recipient roster"))
+  }
+  for i in 0..<expected.length() {
+    let mut found = false
+    for j in 0..<boxes.length() {
+      if boxes[j].recipient_id == expected[i].recipient_id {
+        found = true
+      }
+    }
+    if !found {
+      return Err(CoreError::InvalidChainState("missing epoch box for recipient: " + expected[i].recipient_id))
+    }
+  }
+  Ok(())
+}
+
+///| Construct HPKE `info = "monoid.link/epoch-box/v1\0" || channel_id_16B || u64_be(epoch_id) || recipient_id_utf8`.
+pub fn epoch_box_info(
+  channel_id : String,
+  epoch_id : Int64,
+  recipient_id : String,
+) -> Result[Bytes, CoreError] {
+  let ch_bytes = match uuid_to_bytes(channel_id) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  Ok(concat_all([
+    tag_epoch_box.to_bytes(),
+    ch_bytes,
+    u64_be_bytes(epoch_id.to_uint64()),
+    recipient_id.to_bytes(),
+  ]))
+}
+
+///| HPKE Base suite `suite_id = 1`: DHKEM(X25519, HKDF-SHA256) + HKDF-SHA256 + ChaCha20Poly1305.
+fn hpke_suite_v1() -> Result[hpke::Suite, CoreError] {
+  match hpke::Suite::new(hpke::kem_x25519_hkdf_sha256, hpke::kdf_hkdf_sha256, hpke::aead_chacha20_poly1305) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+}
+
+///| Wrap 32-byte `k_epoch` for a single recipient using HPKE X25519 (`suite_id = 1`, `aad = b""`).
+pub fn seal_epoch_box(
+  channel_id : String,
+  epoch_id : Int64,
+  recipient_id : String,
+  recipient_pk_box : Bytes,
+  k_epoch : Bytes,
+  ephemeral_sk : Bytes,
+) -> Result[EpochBox, CoreError] {
+  if k_epoch.length() != 32 {
+    return Err(CoreError::InvalidLength("k_epoch must be 32 bytes"))
+  }
+  if recipient_pk_box.length() != 32 || ephemeral_sk.length() != 32 {
+    return Err(CoreError::InvalidLength("x25519 keys must be 32 bytes"))
+  }
+  let suite = hpke_suite_v1()?
+  let info = epoch_box_info(channel_id, epoch_id, recipient_id)?
+  let (enc, sender) = match hpke::setup_sender(suite, recipient_pk_box, info, ephemeral_sk) {
+    Ok(v) => v
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  let ct = match sender.seal(Bytes::new(0), k_epoch) {
+    Ok(v) => {
+      sender.wipe()
+      v
+    }
+    Err(e) => {
+      sender.wipe()
+      return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+    }
+  }
+  Ok(EpochBox::{
+    channel_id: channel_id,
+    epoch_id: epoch_id,
+    recipient_id: recipient_id,
+    suite_id: suite_id_v1,
+    enc: enc,
+    ct: ct,
+  })
+}
+
+///| Open an HPKE X25519 (`suite_id = 1`, `aad = b""`) Epoch Box and recover 32-byte `k_epoch`.
+pub fn open_epoch_box(
+  epoch_box : EpochBox,
+  recipient_sk_box : Bytes,
+) -> Result[Bytes, CoreError] {
+  if epoch_box.suite_id != suite_id_v1 {
+    return Err(CoreError::InvalidInput("unsupported epoch box suite_id"))
+  }
+  if recipient_sk_box.length() != 32 {
+    return Err(CoreError::InvalidLength("recipient_sk_box must be 32 bytes"))
+  }
+  let suite = hpke_suite_v1()?
+  let info = epoch_box_info(epoch_box.channel_id, epoch_box.epoch_id, epoch_box.recipient_id)?
+  let rx = match hpke::setup_recipient(suite, epoch_box.enc, recipient_sk_box, info) {
+    Ok(v) => v
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  match rx.open(Bytes::new(0), epoch_box.ct) {
+    Ok(k) => {
+      rx.wipe()
+      if k.length() != 32 {
+        return Err(CoreError::DecryptFailed)
+      }
+      Ok(k)
+    }
+    Err(_) => {
+      rx.wipe()
+      Err(CoreError::DecryptFailed)
+    }
+  }
+}
+
+///| Seal `k_epoch` to every recipient in `recipients`, using one 32-byte ephemeral key per box.
+pub fn seal_epoch_boxes_for_recipients(
+  channel_id : String,
+  epoch_id : Int64,
+  recipients : Array[EpochRecipient],
+  k_epoch : Bytes,
+  ephemeral_sks : Array[Bytes],
+) -> Result[Array[EpochBox], CoreError] {
+  if recipients.length() != ephemeral_sks.length() {
+    return Err(CoreError::InvalidLength("ephemeral_sks count must match recipients count"))
+  }
+  let mut out : Array[EpochBox] = []
+  for i in 0..<recipients.length() {
+    out.push(seal_epoch_box(
+      channel_id,
+      epoch_id,
+      recipients[i].recipient_id,
+      recipients[i].pk_box,
+      k_epoch,
+      ephemeral_sks[i],
+    )?)
+  }
+  Ok(out)
+}

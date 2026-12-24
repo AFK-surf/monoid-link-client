@@ -1,0 +1,257 @@
+// Single pure connection state machine for `link_runtime`.
+// Zero I/O, zero threads, zero globals: owns every transition of `link_ui::ConnectionState`.
+
+import "link_ui"
+
+/// Tunable connection timings (production defaults match real-network budgets).
+pub struct ConnConfig {
+  pub offline_grace_ms : Int64
+  pub connect_timeout_ms : Int
+  pub ping_interval_ms : Int64
+  pub pong_timeout_ms : Int64
+  pub wake_jump_ms : Int64
+}
+
+pub fn ConnConfig::default() -> ConnConfig {
+  ConnConfig::{
+    offline_grace_ms: 2000L,
+    connect_timeout_ms: 5000,
+    ping_interval_ms: 25000L,
+    pong_timeout_ms: 10000L,
+    wake_jump_ms: 5000L,
+  }
+}
+
+pub fn ConnConfig::normalized(self : ConnConfig) -> ConnConfig {
+  ConnConfig::{
+    offline_grace_ms: if self.offline_grace_ms > 0L { self.offline_grace_ms } else { 2000L },
+    connect_timeout_ms: if self.connect_timeout_ms > 0 { self.connect_timeout_ms } else { 5000 },
+    ping_interval_ms: if self.ping_interval_ms > 0L { self.ping_interval_ms } else { 25000L },
+    pong_timeout_ms: if self.pong_timeout_ms > 0L { self.pong_timeout_ms } else { 10000L },
+    wake_jump_ms: if self.wake_jump_ms > 0L { self.wake_jump_ms } else { 5000L },
+  }
+}
+
+#derive(Eq)
+pub enum ConnInput {
+  SyncSucceeded(Int)
+  SyncNetworkFailed(Int)
+  /// Delivered ONLY after `/v1/ws` receives `type == "auth_ok"`.
+  WsAuthed(Int)
+  /// Delivered when `/v1/ws` receives `type == "auth_error"` with `code == "unauthorized"`.
+  WsAuthRejected(Int)
+  /// Delivered when `/v1/ws` connect/auth/ping fails, disconnects, or starts a new connect attempt.
+  WsDropped(Int, Int64)
+  /// Delivered by the independent grace watchdog when elapsed time reaches `offline_grace_ms`.
+  GraceTimerFired(Int, Int64)
+  AccountChanged(Int)
+  SignedOut(Int)
+}
+
+#derive(Eq)
+pub enum ConnEffect {
+  EmitState(Int, link_ui::ConnectionState)
+  WakeWsReconnect
+  ScheduleSyncRetry(Int)
+  CancelSyncRetry
+  RequestImmediateSync(Int)
+}
+
+/// Pure connection state machine.
+/// Invariant: `ConnectionState::Online` requires BOTH `sync_ok == true` AND `ws_authed == true`.
+/// Cache hydration leaves state at `Connecting` (never flashes `Offline` on normal startup).
+pub struct ConnMachine {
+  pub gen : Int
+  pub sync_ok : Bool
+  pub ws_authed : Bool
+  pub auth_rejected_synced : Bool
+  pub down_since_ms : Int64
+  pub grace_fired : Bool
+  pub emitted : link_ui::ConnectionState
+  pub has_emitted : Bool
+  pub offline_grace_ms : Int64
+}
+
+pub fn ConnMachine::new(gen : Int, offline_grace_ms : Int64) -> ConnMachine {
+  ConnMachine::{
+    gen: gen,
+    sync_ok: false,
+    ws_authed: false,
+    auth_rejected_synced: false,
+    down_since_ms: 0L,
+    grace_fired: false,
+    emitted: link_ui::ConnectionState::Connecting,
+    has_emitted: false,
+    offline_grace_ms: if offline_grace_ms > 0L { offline_grace_ms } else { 2000L },
+  }
+}
+
+fn push_state_if_changed(
+  m : ConnMachine,
+  next : link_ui::ConnectionState,
+  effects : Array[ConnEffect],
+) -> ConnMachine {
+  if !m.has_emitted || m.emitted != next {
+    effects.push(ConnEffect::EmitState(m.gen, next))
+    ConnMachine::{ ..m, emitted: next, has_emitted: true }
+  } else {
+    m
+  }
+}
+
+pub fn ConnMachine::step(self : ConnMachine, input : ConnInput) -> (ConnMachine, Array[ConnEffect]) {
+  let effects : Array[ConnEffect] = []
+  match input {
+    ConnInput::AccountChanged(new_gen) | ConnInput::SignedOut(new_gen) => {
+      // Monotonic guard: stale generation transitions must never roll `ConnMachine` back.
+      if new_gen < self.gen {
+        return (self, effects)
+      }
+      effects.push(ConnEffect::CancelSyncRetry)
+      return (ConnMachine::new(new_gen, self.offline_grace_ms), effects)
+    }
+    ConnInput::SyncSucceeded(g) => {
+      if g != self.gen {
+        return (self, effects)
+      }
+      effects.push(ConnEffect::CancelSyncRetry)
+      let mut m = ConnMachine::{ ..self, sync_ok: true }
+      if m.ws_authed {
+        m = ConnMachine::{ ..m, down_since_ms: 0L, grace_fired: false }
+        m = push_state_if_changed(m, link_ui::ConnectionState::Online, effects)
+      } else if self.emitted == link_ui::ConnectionState::Offline && !self.auth_rejected_synced {
+        // HTTP is back while we are Offline (WS disconnected): wake WS immediately instead of waiting out 15s backoff.
+        // Never wake WS when `auth_rejected_synced` is latched, otherwise HTTP 200 + WS unauthorized would spin forever.
+        effects.push(ConnEffect::WakeWsReconnect)
+      }
+      (m, effects)
+    }
+    ConnInput::SyncNetworkFailed(g) => {
+      if g != self.gen {
+        return (self, effects)
+      }
+      let mut m = ConnMachine::{ ..self, sync_ok: false, grace_fired: true }
+      m = push_state_if_changed(m, link_ui::ConnectionState::Offline, effects)
+      effects.push(ConnEffect::ScheduleSyncRetry(g))
+      (m, effects)
+    }
+    ConnInput::WsAuthed(g) => {
+      if g != self.gen {
+        return (self, effects)
+      }
+      let mut m = ConnMachine::{
+        ..self,
+        ws_authed: true,
+        auth_rejected_synced: false,
+        down_since_ms: 0L,
+        grace_fired: false,
+      }
+      if m.sync_ok {
+        m = push_state_if_changed(m, link_ui::ConnectionState::Online, effects)
+      }
+      effects.push(ConnEffect::RequestImmediateSync(g))
+      (m, effects)
+    }
+    ConnInput::WsAuthRejected(g) => {
+      if g != self.gen || self.auth_rejected_synced {
+        return (self, effects)
+      }
+      effects.push(ConnEffect::RequestImmediateSync(g))
+      (ConnMachine::{ ..self, auth_rejected_synced: true }, effects)
+    }
+    ConnInput::WsDropped(g, now_ms) => {
+      if g != self.gen {
+        return (self, effects)
+      }
+      let safe_now = if now_ms > 0L { now_ms } else { 1L }
+      let next_down = if self.down_since_ms > 0L { self.down_since_ms } else { safe_now }
+      let next_fired = if self.down_since_ms > 0L { self.grace_fired } else { false }
+      (ConnMachine::{ ..self, ws_authed: false, down_since_ms: next_down, grace_fired: next_fired }, effects)
+    }
+    ConnInput::GraceTimerFired(g, now_ms) => {
+      if g != self.gen || self.ws_authed || self.down_since_ms <= 0L || self.grace_fired {
+        return (self, effects)
+      }
+      if now_ms - self.down_since_ms < self.offline_grace_ms {
+        return (self, effects)
+      }
+      let mut m = ConnMachine::{ ..self, grace_fired: true }
+      m = push_state_if_changed(m, link_ui::ConnectionState::Offline, effects)
+      (m, effects)
+    }
+  }
+}
+
+/// Shared connection-state handles coordinated by `advance_account_gen_locked`.
+pub struct ConnGenSync {
+  pub conn_box : Mutex[ConnMachine]
+  pub last_emitted_conn_code : AtomicInt
+  pub ws_reconnect_now : AtomicInt
+  pub wake_probe_flag : AtomicInt
+  pub sync_retry_gen : AtomicInt
+  pub sync_retry_attempt : AtomicInt
+  pub refresh_now_gen : AtomicInt
+  pub ws_wake : Channel[Int]
+}
+
+/// Single canonical account-generation advance helper (the ONLY non-shutdown production caller
+/// of `account_gen.fetch_add`).
+/// Caller MUST already hold `host_sub_box`. Strict lock order: `host_sub_box -> conn_box -> ws_cfg_box`;
+/// NEVER acquires `gate.emit_mu`.
+/// Atomically advances `account_gen`, resets `ConnMachine` + `last_emitted_conn_code`, updates `ws_cfg_box`
+/// (when `update_ws_cfg == true`), clears retry/reconnect flags, and wakes `ws_wake`.
+pub fn advance_account_gen_locked(
+  account_gen : AtomicInt,
+  conn_sync_opt : Option[ConnGenSync],
+  ws_cfg_box_opt : Option[Mutex[(String, String, String, Int)]],
+  pair_cancel_gen_opt : Option[AtomicInt],
+  next_url : String,
+  next_token : String,
+  next_home : String,
+  signed_out : Bool,
+  update_ws_cfg : Bool,
+) -> Int {
+  let next_gen = account_gen.fetch_add(1) + 1
+  match pair_cancel_gen_opt {
+    Some(pcg) => { let _ = pcg.fetch_add(1) }
+    None => ()
+  }
+  match conn_sync_opt {
+    Some(sync) => {
+      sync.sync_retry_gen.store(-1)
+      sync.sync_retry_attempt.store(0)
+      sync.refresh_now_gen.store(-1)
+      sync.ws_reconnect_now.store(0)
+      sync.wake_probe_flag.store(0)
+      let conn_in = if signed_out {
+        ConnInput::SignedOut(next_gen)
+      } else {
+        ConnInput::AccountChanged(next_gen)
+      }
+      sync.conn_box.update(fn(m : ConnMachine) -> ConnMachine {
+        let (nm, _effs) = m.step(conn_in)
+        sync.last_emitted_conn_code.store(-1)
+        nm
+      })
+    }
+    None => ()
+  }
+  match ws_cfg_box_opt {
+    Some(wb) => {
+      if update_ws_cfg {
+        wb.update(fn(old : (String, String, String, Int)) -> (String, String, String, Int) {
+          let eff_url = if next_url.length() > 0 { next_url } else { old.0 }
+          (eff_url, next_token, next_home, next_gen)
+        })
+      }
+    }
+    None => ()
+  }
+  match conn_sync_opt {
+    Some(sync) => {
+      let _ = sync.ws_wake.try_send(1)
+    }
+    None => ()
+  }
+  next_gen
+}

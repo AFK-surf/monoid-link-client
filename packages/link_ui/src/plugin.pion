@@ -1,0 +1,176 @@
+// Client-only plugin embedding boundary for monoid.link.
+// Zero Station dependency: both the standalone app (`monoid_link_app`) and the Monoid client plugin
+// mount the exact same `link_ui` surface via `mount_link_plugin(root, host, worker, ...)`.
+
+import "ui"
+import "view"
+
+/// Result returned asynchronously by the host for a single `request_monoid_identity_token` call.
+pub enum MonoidIdentityTokenResult {
+  Ok(String)
+  SignedOut
+  NetworkError(String)
+}
+
+/// Default client-side timeout for an async `request_monoid_identity_token` host call.
+pub fn monoid_identity_token_timeout_ms() -> Double {
+  15000.0
+}
+
+/// How the mounted plugin takes the system's back. Both members decide by the same rule, so what
+/// `can_go_back` says is what `back` does next. Both return `false` after the plugin is unmounted.
+pub struct LinkBackHandler {
+  /// Go back one step inside the plugin. `true` means the plugin handled it (closed a sheet, kept an
+  /// unsaved recovery code open, or went from a room to the list); `false` lets the host leave.
+  pub back : () -> Bool
+  /// Whether `back` would handle it now. Changes nothing, so a host can ask as an edge swipe begins:
+  /// `false` lets its own page follow the finger. Reads signals: an effect that calls it runs again
+  /// when the answer changes.
+  pub can_go_back : () -> Bool
+}
+
+pub struct LinkPluginHost {
+  pub embedded_in_monoid : Bool
+  /// Receives plugin-generated `nonce = base64url(SHA-256(verifier))` and a completion callback.
+  /// The host MUST fetch a short-lived `monoid-identity+jwt` off the UI thread via
+  /// `POST /v1/auth/identity-token` and invoke the callback with `MonoidIdentityTokenResult`.
+  /// The plugin never sees a general Monoid access token.
+  pub request_monoid_identity_token : (String, (MonoidIdentityTokenResult) -> Unit) -> Unit
+  /// Stable ID (`sub`) of the Monoid account currently signed in on the host, or `""` when signed out.
+  /// May be called from background worker threads; host implementations MUST be thread-safe.
+  pub monoid_account_sub : () -> String
+  /// Display label (e.g. name or email) for the host's signed-in Monoid account.
+  pub monoid_account_label : () -> String
+  pub monoid_user_name : () -> String
+  pub relay_origin : String
+  pub on_request_monoid_login : () -> Unit
+  pub on_copy_text : (String) -> Unit
+  pub on_open_url : (String) -> Unit
+  /// Optional host exit callback for embedded mobile shells. When `Some`, the plugin renders the
+  /// single mobile top bar (`‹ monoid.link` + avatar) and calls this handler when returning from the
+  /// root list/friends view.
+  pub on_exit_plugin : Option[() -> Unit]
+  /// Optional system-back registration hook (Android Back / iOS edge swipe). The plugin registers
+  /// `Some(handler)` on mount and clears it with `None` on unmount.
+  pub back_hook : Option[(Option[LinkBackHandler]) -> Unit]
+  /// Optional reactive dark-mode getter supplied by the host so appearance updates live without
+  /// remounting rooms or clearing drafts. Falls back to `initial_dark` when `None`.
+  pub dark_mode : Option[() -> Bool]
+}
+
+/// Shared account & sharing-scope note shown on the embedded homepage (zero middle dots).
+pub fn embedded_account_sharing_note(
+  plugin_host : Option[LinkPluginHost],
+  cur : UiSnapshot,
+) -> String {
+  let host_label = match plugin_host {
+    Some(h) => {
+      let lbl = (h.monoid_account_label)().trim().to_string()
+      if lbl != "" { lbl } else { (h.monoid_user_name)().trim().to_string() }
+    }
+    None => ""
+  }
+  let shown = if host_label != "" {
+    host_label
+  } else if cur.onboarding.display_name.trim().to_string() != "" {
+    cur.onboarding.display_name.trim().to_string()
+  } else if cur.onboarding.account_email.trim().to_string() != "" {
+    cur.onboarding.account_email.trim().to_string()
+  } else {
+    "已登录"
+  }
+  "当前 Monoid 账号：\{shown}（仅共享昵称与头像）"
+}
+
+/// Default standalone host adapter using system clipboard and the provided login/open callbacks.
+pub fn standalone_plugin_host(
+  relay_origin : String,
+  on_request_monoid_login : () -> Unit,
+  on_copy_text : (String) -> Unit,
+  on_open_url : (String) -> Unit,
+) -> LinkPluginHost {
+  LinkPluginHost::{
+    embedded_in_monoid: false,
+    request_monoid_identity_token: fn(_nonce : String, done : (MonoidIdentityTokenResult) -> Unit) {
+      done(MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() { "" },
+    monoid_account_label: fn() { "" },
+    monoid_user_name: fn() { "" },
+    relay_origin: relay_origin,
+    on_request_monoid_login: on_request_monoid_login,
+    on_copy_text: on_copy_text,
+    on_open_url: on_open_url,
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+  }
+}
+
+/// Unified mount entry shared by embedded Monoid client plugin and standalone `monoid_link_app`.
+/// When `host.embedded_in_monoid` is true and no local session exists yet, NEVER pretends to be
+/// signed in: requests a CSPRNG `verifier` + `nonce` from the worker, calls
+/// `host.request_monoid_identity_token(nonce)`, and enters the workspace only after
+/// `POST /api/v1/auth/monoid` hydrates a verified session.
+pub fn mount_link_plugin(
+  root : view::View,
+  host : LinkPluginHost,
+  worker : ui::Worker[Cmd, Ev],
+  is_mobile~ : Bool = false,
+  android~ : Bool = false,
+  initial_tab~ : SurfaceTab = SurfaceTab::Chats,
+  initial_dark~ : Bool = false,
+  font_scale~ : Double = 1.0,
+  type_scale~ : Double = 1.0,
+  initial_snapshot? : UiSnapshot,
+  initial_sheet~ : ActiveSheet = ActiveSheet::None,
+  now_ms_fn? : () -> Int64,
+  initial_login_err~ : String = "",
+) -> Unit {
+  let base_snap = match initial_snapshot {
+    Some(s) => s
+    None => empty_live_snapshot(
+      host.relay_origin,
+      if is_mobile { if android { "native_android" } else { "native_ios" } } else { "desktop" },
+      "os_keyring",
+    )
+  }
+  let host_name = (host.monoid_user_name)().trim().to_string()
+  let ob = base_snap.onboarding
+  let effective_snap = UiSnapshot::{
+    ..base_snap,
+    server_url: host.relay_origin,
+    onboarding: OnboardingState::{
+      ..ob,
+      display_name: if ob.display_name != "" { ob.display_name } else if host.embedded_in_monoid && base_snap.onboarding.account_signed_in { host_name } else { ob.display_name },
+    },
+  }
+  if is_mobile {
+    build_mobile_view(
+      root,
+      worker,
+      initial_tab=initial_tab,
+      initial_dark=initial_dark,
+      type_scale=type_scale,
+      android=android,
+      initial_snapshot=effective_snap,
+      initial_sheet=initial_sheet,
+      plugin_host=host,
+      now_ms_fn?=now_ms_fn,
+      initial_login_err=initial_login_err,
+    )
+  } else {
+    build_desktop_view(
+      root,
+      worker,
+      initial_tab=initial_tab,
+      initial_dark=initial_dark,
+      font_scale=font_scale,
+      initial_snapshot=effective_snap,
+      initial_sheet=initial_sheet,
+      plugin_host=host,
+      now_ms_fn?=now_ms_fn,
+      initial_login_err=initial_login_err,
+    )
+  }
+}

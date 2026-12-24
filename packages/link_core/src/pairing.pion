@@ -1,0 +1,432 @@
+///| Short-code Ristretto255 CPace pairing (`k7m4-482917`) for monoid.link v2.
+///| Zero `World` dependency; randomness is supplied by caller CSPRNG callback.
+///| `transcript_hash` covers ONLY public inputs (no `shared_bytes`); `shared_bytes`
+///| and `master_key` are wiped immediately after deriving MACs and `noise_psk`.
+
+import "crypto"
+
+let pair_route_alphabet : String = "23456789abcdefghjkmnpqrstvwxyz"
+
+pub struct PairCode {
+  pub route_id : String
+  pub secret_digits : String
+}
+
+pub fn format_pair_code(c : PairCode) -> String {
+  c.route_id + "-" + c.secret_digits
+}
+
+fn is_pair_route_char(b : Int) -> Bool {
+  let ab = pair_route_alphabet.to_bytes()
+  for i in 0..<ab.length() {
+    if ab[i].to_int() == b {
+      return true
+    }
+  }
+  false
+}
+
+///| Generate an unbiased pairing code: 4-char route prefix + 6-digit PAKE secret.
+pub fn generate_pair_code(random : (Int) -> Bytes) -> Result[PairCode, CoreError] {
+  let ab = pair_route_alphabet.to_bytes()
+  let route_sb = StringBuilder::new()
+  let mut got = 0
+  let mut tries = 0
+  while got < 4 {
+    if tries > 128 {
+      return Err(CoreError::CryptoFailure("pair code route rng stalled"))
+    }
+    tries = tries + 1
+    let mut b = random(1)
+    if b.length() != 1 {
+      return Err(CoreError::InvalidLength("random(1) returned wrong length"))
+    }
+    let v = b[0].to_int()
+    wipe_bytes(mut b)
+    if v < 240 {
+      route_sb.write_byte(ab[v % 30])
+      got = got + 1
+    }
+  }
+
+  let digits_sb = StringBuilder::new()
+  let mut d_done = false
+  let mut d_guard = 0
+  while !d_done {
+    if d_guard > 128 {
+      return Err(CoreError::CryptoFailure("pair code digits rng stalled"))
+    }
+    d_guard = d_guard + 1
+    let mut b = random(4)
+    if b.length() != 4 {
+      return Err(CoreError::InvalidLength("random(4) returned wrong length"))
+    }
+    let n = read_u32_be(b, 0)
+    wipe_bytes(mut b)
+    if n < 4294000000UL {
+      let v = n % 1000000UL
+      let mut place = 100000UL
+      while place > 0UL {
+        let digit = ((v / place) % 10UL + 48UL).to_int().to_byte()
+        digits_sb.write_byte(digit)
+        place = place / 10UL
+      }
+      d_done = true
+    }
+  }
+
+  Ok(PairCode::{
+    route_id: route_sb.to_string(),
+    secret_digits: digits_sb.to_string(),
+  })
+}
+
+fn is_pair_gap_cp(cp : Int) -> Bool {
+  cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D ||
+    cp == 0x20 || cp == 0xA0 || cp == 0x1680 ||
+    (cp >= 0x2000 && cp <= 0x200A) ||
+    cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F ||
+    cp == 0x3000 || cp == 0xFEFF ||
+    cp == 0x2D || cp == 0x2013 || cp == 0x2014
+}
+
+///| Parse a user-typed pairing code (normalizes full-width ASCII/digits, strips whitespace/dashes).
+pub fn parse_pair_code(typed : String) -> Result[PairCode, CoreError] {
+  let bytes = typed.to_bytes()
+  let n = bytes.length()
+  let mut i = 0
+  let mut chars : Array[Int] = []
+  while i < n {
+    let b0 = bytes[i].to_int()
+    let mut cp = 0
+    if b0 < 0x80 {
+      cp = b0
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n {
+      let b1 = bytes[i + 1].to_int()
+      if (b1 & 0xC0) != 0x80 {
+        return Err(CoreError::InvalidEncoding("invalid UTF-8 in pair code"))
+      }
+      cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      i = i + 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n {
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+        return Err(CoreError::InvalidEncoding("invalid UTF-8 in pair code"))
+      }
+      if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 > 0x9F) {
+        return Err(CoreError::InvalidEncoding("invalid UTF-8 in pair code"))
+      }
+      cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      i = i + 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n {
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      let b3 = bytes[i + 3].to_int()
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+        return Err(CoreError::InvalidEncoding("invalid UTF-8 in pair code"))
+      }
+      if (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 > 0x8F) {
+        return Err(CoreError::InvalidEncoding("invalid UTF-8 in pair code"))
+      }
+      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      i = i + 4
+    } else {
+      return Err(CoreError::InvalidEncoding("invalid UTF-8 in pair code"))
+    }
+    if cp >= 0xFF01 && cp <= 0xFF5E {
+      cp = cp - 0xFEE0
+    }
+    if is_pair_gap_cp(cp) {
+      continue
+    }
+    if cp >= 65 && cp <= 90 {
+      cp = cp + 32
+    }
+    if cp < 0x20 || cp > 0x7E {
+      return Err(CoreError::InvalidEncoding("invalid character in pair code"))
+    }
+    chars.push(cp)
+    if chars.length() > 10 {
+      return Err(CoreError::InvalidLength("pair code must have 4 route chars and 6 digits"))
+    }
+  }
+  if chars.length() != 10 {
+    return Err(CoreError::InvalidLength("pair code must have 4 route chars and 6 digits"))
+  }
+  let route_sb = StringBuilder::new()
+  for k in 0..<4 {
+    if !is_pair_route_char(chars[k]) {
+      return Err(CoreError::InvalidEncoding("invalid route character in pair code"))
+    }
+    route_sb.write_byte(chars[k].to_byte())
+  }
+  let digits_sb = StringBuilder::new()
+  for k in 4..<10 {
+    if chars[k] < 48 || chars[k] > 57 {
+      return Err(CoreError::InvalidEncoding("pair code secret must be 6 ASCII digits"))
+    }
+    digits_sb.write_byte(chars[k].to_byte())
+  }
+  Ok(PairCode::{
+    route_id: route_sb.to_string(),
+    secret_digits: digits_sb.to_string(),
+  })
+}
+
+///| Tracks failed pairing attempts; after 3 failures the phone must rotate to a new code.
+pub struct PairAttemptTracker {
+  pub mut failures : Int
+  pub max_attempts : Int
+}
+
+pub fn PairAttemptTracker::new() -> PairAttemptTracker {
+  PairAttemptTracker::{
+    failures: 0,
+    max_attempts: pair_max_attempts,
+  }
+}
+
+pub fn PairAttemptTracker::is_exhausted(self : PairAttemptTracker) -> Bool {
+  self.failures >= self.max_attempts
+}
+
+pub fn PairAttemptTracker::record_failure(mut self : PairAttemptTracker) -> Result[Int, CoreError] {
+  self.failures = self.failures + 1
+  if self.failures >= self.max_attempts {
+    return Err(CoreError::PairAttemptsExhausted)
+  }
+  Ok(self.max_attempts - self.failures)
+}
+
+pub enum PairRole {
+  Phone
+  Daemon
+}
+
+pub struct PairIdentityBundle {
+  pub pk_phone_sign : Bytes
+  pub pk_phone_p256 : Bytes
+  pub pk_daemon_sign : Bytes
+  pub pk_daemon_noise : Bytes
+  pub phone_nonce : Bytes
+  pub daemon_nonce : Bytes
+}
+
+pub struct PairSession {
+  priv mut secret : Bytes
+  pub share : Bytes
+  pub route_id : String
+}
+
+pub fn PairSession::forget(mut self : PairSession) -> Unit {
+  wipe_bytes(mut self.secret)
+}
+
+///| Pending CPace confirmation state: exposes ONLY `my_mac` and `transcript_hash`.
+///| `noise_psk` is withheld until `PairPending::confirm(peer_mac)` succeeds, and is
+///| immediately wiped on confirmation failure, cancellation, or after release.
+pub struct PairPending {
+  pub my_mac : Bytes
+  pub transcript_hash : Bytes
+  priv mut expected_peer_mac : Bytes
+  priv mut noise_psk : Bytes
+  priv mut consumed : Bool
+}
+
+pub struct PairConfirmed {
+  pub noise_psk : Bytes
+  pub transcript_hash : Bytes
+}
+
+///| Verify the peer's 64-byte HMAC-SHA512 confirmation MAC before releasing `noise_psk`.
+///| Consumes and wipes internal key material on both success and failure.
+pub fn PairPending::confirm(
+  mut self : PairPending,
+  peer_mac : Bytes,
+) -> Result[PairConfirmed, CoreError] {
+  if self.consumed {
+    return Err(CoreError::InvalidChainState("CPace pairing already finalized"))
+  }
+  self.consumed = true
+  let ok = verify_pair_mac(self.expected_peer_mac, peer_mac)
+  wipe_bytes(mut self.expected_peer_mac)
+  if !ok {
+    wipe_bytes(mut self.noise_psk)
+    return Err(CoreError::InvalidSignature("CPace peer confirmation MAC mismatch"))
+  }
+  let mut out_psk = Bytes::new(32)
+  let _ = copy_into(mut out_psk, 0, self.noise_psk)
+  wipe_bytes(mut self.noise_psk)
+  Ok(PairConfirmed::{
+    noise_psk: out_psk,
+    transcript_hash: self.transcript_hash,
+  })
+}
+
+///| Abort a pending pairing and immediately wipe withheld key material.
+pub fn PairPending::cancel(mut self : PairPending) -> Unit {
+  self.consumed = true
+  wipe_bytes(mut self.expected_peer_mac)
+  wipe_bytes(mut self.noise_psk)
+}
+
+///| Hash pairing route and secret to a Ristretto255 generator (RFC 9380).
+pub fn pair_generator(route_id : String, secret_digits : String) -> Result[crypto::Ristretto255Point, CoreError] {
+  let mut msg = concat_all([
+    tag_pair_v2_gen.to_bytes(),
+    len_prefixed(route_id.to_bytes()),
+    len_prefixed(secret_digits.to_bytes()),
+  ])
+  let res = match crypto::ristretto255_hash_to_group(msg, tag_pair_v2_dst.to_bytes()) {
+    Ok(g) => Ok(g)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  wipe_bytes(mut msg)
+  res
+}
+
+///| Start a CPace session using an explicit canonical non-zero scalar (tests & deterministic vectors).
+pub fn pair_start_with_scalar(code : PairCode, secret_scalar : Bytes) -> Result[PairSession, CoreError] {
+  if !crypto::ristretto255_scalar_is_canonical(secret_scalar) || is_all_zero(secret_scalar) {
+    return Err(CoreError::InvalidInput("CPace scalar must be 32 bytes canonical and non-zero"))
+  }
+  let g = pair_generator(code.route_id, code.secret_digits)?
+  let own = secret_scalar.slice(0, 32)
+  let share = match g.scalar_mul(own) {
+    Ok(pt) => pt.encode()
+    Err(e) => {
+      let mut own_m = own
+      wipe_bytes(mut own_m)
+      return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+    }
+  }
+  Ok(PairSession::{
+    secret: own,
+    share: share,
+    route_id: code.route_id,
+  })
+}
+
+///| Start a CPace session using fresh CSPRNG bytes reduced modulo group order l.
+pub fn pair_start(code : PairCode, random : (Int) -> Bytes) -> Result[PairSession, CoreError] {
+  let mut secret = Bytes::new(32)
+  let mut tries = 0
+  while is_all_zero(secret) {
+    if tries > 64 {
+      return Err(CoreError::CryptoFailure("CPace scalar generation stalled"))
+    }
+    tries = tries + 1
+    let mut wide = random(64)
+    if wide.length() != 64 {
+      return Err(CoreError::InvalidLength("random(64) returned wrong length"))
+    }
+    secret = match crypto::ristretto255_scalar_reduce_64(wide) {
+      Ok(s) => s
+      Err(e) => {
+        wipe_bytes(mut wide)
+        return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+      }
+    }
+    wipe_bytes(mut wide)
+  }
+  let res = pair_start_with_scalar(code, secret)
+  wipe_bytes(mut secret)
+  res
+}
+
+///| Finish CPace exchange, binding both sides' long-term keys & nonces into public `transcript_hash`,
+///| computing directional HMAC-SHA512 confirmation MACs, and withholding 32B `noise_psk` inside
+///| `PairPending` until `confirm(peer_mac)` verifies the peer's MAC.
+pub fn pair_finish(
+  mut session : PairSession,
+  role : PairRole,
+  peer_share : Bytes,
+  ids : PairIdentityBundle,
+) -> Result[PairPending, CoreError] {
+  if is_all_zero(session.secret) {
+    return Err(CoreError::InvalidChainState("CPace session already forgotten"))
+  }
+  if peer_share.length() != 32 {
+    return Err(CoreError::InvalidLength("peer CPace share must be 32 bytes"))
+  }
+  if ids.pk_phone_sign.length() != 32 ||
+    (ids.pk_phone_p256.length() != 33 && ids.pk_phone_p256.length() != 65) ||
+    ids.pk_daemon_sign.length() != 32 ||
+    ids.pk_daemon_noise.length() != 32 ||
+    ids.phone_nonce.length() != 16 ||
+    ids.daemon_nonce.length() != 16 {
+    return Err(CoreError::InvalidLength("invalid PairIdentityBundle field length"))
+  }
+  let q = match crypto::Ristretto255Point::decode(peer_share) {
+    Ok(pt) => pt
+    Err(_) => return Err(CoreError::InvalidEncoding("invalid Ristretto255 peer share"))
+  }
+  let shared = match q.scalar_mul(session.secret) {
+    Ok(pt) => pt
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  if shared.is_identity() {
+    return Err(CoreError::InvalidInput("CPace shared point is identity"))
+  }
+  let mut shared_bytes = shared.encode()
+  let (phone_share, daemon_share) = match role {
+    PairRole::Phone => (session.share, peer_share)
+    PairRole::Daemon => (peer_share, session.share)
+  }
+  let transcript_hash = crypto::sha256(concat_all([
+    tag_pair_v2_transcript.to_bytes(),
+    len_prefixed(session.route_id.to_bytes()),
+    phone_share,
+    daemon_share,
+    ids.pk_phone_sign,
+    len_prefixed(ids.pk_phone_p256),
+    ids.pk_daemon_sign,
+    ids.pk_daemon_noise,
+    ids.phone_nonce,
+    ids.daemon_nonce,
+  ]))
+  let mut key_in = concat_all([
+    tag_pair_v2_key.to_bytes(),
+    transcript_hash,
+    shared_bytes,
+  ])
+  wipe_bytes(mut shared_bytes)
+  let mut master_key = crypto::sha512(key_in)
+  wipe_bytes(mut key_in)
+  wipe_bytes(mut session.secret)
+
+  let mac_phone = crypto::hmac_sha512(master_key, concat2(tag_pair_v2_mac_phone.to_bytes(), transcript_hash))
+  let mac_daemon = crypto::hmac_sha512(master_key, concat2(tag_pair_v2_mac_daemon.to_bytes(), transcript_hash))
+  let noise_psk = match crypto::hkdf_sha256(transcript_hash, master_key, tag_pair_v2_psk.to_bytes(), 32) {
+    Ok(k) => k
+    Err(e) => {
+      wipe_bytes(mut master_key)
+      return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+    }
+  }
+  wipe_bytes(mut master_key)
+
+  match role {
+    PairRole::Phone => Ok(PairPending::{
+      my_mac: mac_phone,
+      transcript_hash: transcript_hash,
+      expected_peer_mac: mac_daemon,
+      noise_psk: noise_psk,
+      consumed: false,
+    })
+    PairRole::Daemon => Ok(PairPending::{
+      my_mac: mac_daemon,
+      transcript_hash: transcript_hash,
+      expected_peer_mac: mac_phone,
+      noise_psk: noise_psk,
+      consumed: false,
+    })
+  }
+}
+
+///| Constant-time verification of a 64-byte HMAC-SHA512 pairing confirmation MAC.
+pub fn verify_pair_mac(expected : Bytes, got : Bytes) -> Bool {
+  expected.length() == 64 && ct_bytes_eq(expected, got)
+}

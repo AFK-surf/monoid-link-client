@@ -1,0 +1,310 @@
+// Standalone Monoid Cloud loopback OAuth PKCE + nonce login helper for `monoid_link_app`.
+// Zero-trust rules:
+// - `MONOID_CLOUD_ORIGIN` must be https:// (or http://127.0.0.1 / http://localhost for testing).
+// - Wrong OAuth `state` sends HTTP 400 and keeps waiting for the real callback.
+// - `identity_token` and `nonce_verifier` are NEVER written to disk or logged.
+
+import "crypto"
+import "fetch"
+import "http"
+import "json"
+import "link_ui"
+import "net"
+import "url"
+
+pub let DEFAULT_MONOID_CLOUD_ORIGIN : String = "https://app.monoid.build"
+pub let MONOID_CLIENT_ID : String = "monoid-link"
+
+fn ascii_lower_str(s : String) -> String {
+  let b = s.to_bytes()
+  let out = Bytes::new(b.length())
+  for i in 0..<b.length() {
+    let v = b[i].to_int() & 255
+    out[i] = (if v >= 65 && v <= 90 { v + 32 } else { v }).to_byte()
+  }
+  out.to_string()
+}
+
+pub fn validate_cloud_origin_native(raw : String) -> Result[String, String] {
+  let trimmed = str_trim_trailing_slash(str_trim(raw))
+  let candidate = if trimmed.length() == 0 { DEFAULT_MONOID_CLOUD_ORIGIN } else { trimmed }
+  if str_contains(candidate, "@") {
+    return Err("Monoid 登录地址不能包含账号信息")
+  }
+  if str_contains(candidate, "?") || str_contains(candidate, "#") {
+    return Err("Monoid 登录地址不能包含查询参数或锚点")
+  }
+  let parsed = match url::Url::parse(candidate) {
+    Ok(u) => u
+    Err(_) => return Err("无效的 Monoid 登录地址：" + candidate)
+  }
+  let scheme = ascii_lower_str(parsed.scheme())
+  let host = ascii_lower_str(parsed.hostname())
+  let path = str_trim_trailing_slash(parsed.path())
+  if path.length() > 0 {
+    return Err("Monoid 登录地址不能包含路径：" + candidate)
+  }
+  if host.length() == 0 {
+    return Err("Monoid 登录地址缺少主机名")
+  }
+  if scheme == "https" {
+    return Ok(scheme + "://" + ascii_lower_str(parsed.host_and_port()))
+  }
+  if scheme == "http" && (host == "127.0.0.1" || host == "localhost") {
+    return Ok(scheme + "://" + ascii_lower_str(parsed.host_and_port()))
+  }
+  Err("Monoid 登录地址必须使用 https://（本地测试仅允许 127.0.0.1 / localhost）")
+}
+
+fn is_url_unreserved_byte(b : Int) -> Bool {
+  (b >= 65 && b <= 90) ||
+    (b >= 97 && b <= 122) ||
+    (b >= 48 && b <= 57) ||
+    b == 45 || b == 95 || b == 46 || b == 126
+}
+
+fn hex_upper_nibble_native(n : Int) -> String {
+  let digits = "0123456789ABCDEF"
+  digits.slice(n & 15, (n & 15) + 1)
+}
+
+pub fn url_encode_query_native(s : String) -> String {
+  let b = s.to_bytes()
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let v = b[i].to_int() & 255
+    if is_url_unreserved_byte(v) {
+      sb.write_byte(v.to_byte())
+    } else {
+      sb.write_string("%")
+      sb.write_string(hex_upper_nibble_native(v >> 4))
+      sb.write_string(hex_upper_nibble_native(v))
+    }
+  }
+  sb.to_string()
+}
+
+pub fn generate_pkce_pair_native(w : World) -> Result[(String, String), String] {
+  let verifier = b64url_encode(random_bytes_or_err(w, 32)?)
+  let challenge = b64url_encode(crypto::sha256(verifier.to_bytes()))
+  Ok((verifier, challenge))
+}
+
+fn read_oauth_http_req_nb(w : World, cfd : Int, timeout_ms : Int64) -> Result[http::HttpRequest, String] {
+  let sb = StringBuilder::new()
+  let deadline = clock_now_ms(w) + timeout_ms
+  while clock_now_ms(w) <= deadline {
+    match net::tcp_read_nb_result(w, cfd, sb, 8192) {
+      net::IoResult::Bytes(_) => {
+        let cur = sb.to_string()
+        if str_contains(cur, "\r\n\r\n") || str_contains(cur, "\n\n") {
+          return http::parse_request(cur)
+        }
+      }
+      net::IoResult::Eof => return http::parse_request(sb.to_string())
+      net::IoResult::WouldBlock => sleep_ms(w, 10)
+      net::IoResult::Error => return Err("读取登录回调失败")
+    }
+  }
+  Err("读取登录回调超时")
+}
+
+pub fn resolve_monoid_cloud_origin_native(w : World) -> Result[String, String] {
+  let raw = match env_get(w, "MONOID_CLOUD_ORIGIN") {
+    Some(v) => v
+    None => DEFAULT_MONOID_CLOUD_ORIGIN
+  }
+  validate_cloud_origin_native(raw)
+}
+
+pub fn monoid_pkce_browser_login_cancellable_native(
+  w : World,
+  cloud_origin_in : String,
+  timeout_sec : Int64,
+  cancel_gen : AtomicInt,
+  my_gen : Int,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[(String, String), String] {
+  let cloud_origin = if str_trim(cloud_origin_in).length() > 0 {
+    validate_cloud_origin_native(cloud_origin_in)?
+  } else {
+    resolve_monoid_cloud_origin_native(w)?
+  }
+  let state = b64url_encode(random_bytes_or_err(w, 32)?)
+  let (code_verifier, code_challenge) = generate_pkce_pair_native(w)?
+  let (nonce_verifier, nonce) = generate_pkce_pair_native(w)?
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 {
+    return Err("无法在本地开启登录回调端口")
+  }
+  let port = tcp_local_port(w, lfd)
+  if port <= 0 {
+    tcp_close(w, lfd)
+    return Err("无法获取本地登录回调端口")
+  }
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => {
+      tcp_close(w, lfd)
+      return Err(e)
+    }
+  }
+  match net::tcp_set_nonblock_result(w, lfd, true) {
+    Ok(_) => ()
+    Err(_) => {
+      net::poller_close(w, poller)
+      tcp_close(w, lfd)
+      return Err("设置登录回调端口非阻塞失败")
+    }
+  }
+  match net::poller_add_result(w, poller, lfd, net::EV_READ) {
+    Ok(_) => ()
+    Err(_) => {
+      net::poller_close(w, poller)
+      tcp_close(w, lfd)
+      return Err("监听登录回调端口失败")
+    }
+  }
+
+  let redirect_uri = "http://127.0.0.1:" + port.to_string() + "/oauth/callback"
+  let auth_url = cloud_origin +
+    "/v1/auth/google/start?redirect_uri=" + url_encode_query_native(redirect_uri) +
+    "&state=" + url_encode_query_native(state) +
+    "&code_challenge=" + url_encode_query_native(code_challenge) +
+    "&code_challenge_method=S256" +
+    "&client_id=" + url_encode_query_native(MONOID_CLIENT_ID) +
+    "&nonce=" + url_encode_query_native(nonce) +
+    "&name=monoid.link"
+  emit(link_ui::Ev::OpenUrl(auth_url))
+  emit(link_ui::Ev::StatusNotice("已在浏览器打开 Monoid 登录页，请完成授权"))
+
+  let deadline = clock_now_ms(w) + timeout_sec * 1000L
+  let mut got_code = ""
+  let mut err_msg = ""
+  let mut waiting = true
+  while waiting && clock_now_ms(w) <= deadline {
+    if cancel_gen.load() != my_gen {
+      err_msg = "已取消登录"
+      break
+    }
+    let _ = net::poller_wait(w, poller, 200)
+    if cancel_gen.load() != my_gen {
+      err_msg = "已取消登录"
+      break
+    }
+    match net::tcp_accept_nb_result(w, lfd) {
+      net::AcceptResult::Accepted(cfd) => {
+        let _ = net::tcp_set_nonblock_result(w, cfd, true)
+        match read_oauth_http_req_nb(w, cfd, 2000L) {
+          Ok(req) => {
+            if req.path != "/oauth/callback" {
+              let _ = http::write_http_response(w, cfd, http::HttpResponse::{
+                status: 404,
+                status_text: "Not Found",
+                content_type: "text/plain; charset=utf-8",
+                body: "Not found\n",
+              })
+              tcp_close(w, cfd)
+              continue
+            }
+            let params = http::query_params(req.query)
+            match params.get("error") {
+              Some(oauth_err) => {
+                let _ = http::write_http_response(w, cfd, http::HttpResponse::{
+                  status: 400,
+                  status_text: "Bad Request",
+                  content_type: "text/plain; charset=utf-8",
+                  body: "Monoid sign-in failed: " + oauth_err + "\n",
+                })
+                tcp_close(w, cfd)
+                err_msg = "oauth_error: " + oauth_err
+                waiting = false
+              }
+              None => {
+                let got_state = params.get("state").unwrap_or("")
+                if !bytes_eq(got_state.to_bytes(), state.to_bytes()) {
+                  // Ignore spoofed/stale callback state and keep waiting for the genuine callback.
+                  let _ = http::write_http_response(w, cfd, http::HttpResponse::{
+                    status: 400,
+                    status_text: "Bad Request",
+                    content_type: "text/plain; charset=utf-8",
+                    body: "Invalid OAuth state.\n",
+                  })
+                  tcp_close(w, cfd)
+                  continue
+                }
+                let code = params.get("code").unwrap_or("")
+                if code.length() == 0 {
+                  let _ = http::write_http_response(w, cfd, http::HttpResponse::{
+                    status: 400,
+                    status_text: "Bad Request",
+                    content_type: "text/plain; charset=utf-8",
+                    body: "Missing authorization code.\n",
+                  })
+                  tcp_close(w, cfd)
+                  continue
+                }
+                let _ = http::write_http_response(w, cfd, http::HttpResponse::{
+                  status: 200,
+                  status_text: "OK",
+                  content_type: "text/plain; charset=utf-8",
+                  body: "Monoid sign-in complete. You can close this tab.\n",
+                })
+                tcp_close(w, cfd)
+                got_code = code
+                waiting = false
+              }
+            }
+          }
+          Err(_) => tcp_close(w, cfd)
+        }
+      }
+      net::AcceptResult::WouldBlock => ()
+      net::AcceptResult::Error => {
+        err_msg = "本地登录回调监听异常"
+        waiting = false
+      }
+    }
+  }
+  net::poller_close(w, poller)
+  tcp_close(w, lfd)
+  if err_msg.length() > 0 {
+    return Err(err_msg)
+  }
+  if got_code.length() == 0 {
+    return Err("等待浏览器登录授权超时")
+  }
+  let tok_body = json_stringify_or_empty(json::Json::obj([
+    ("code", json::Json::str(got_code)),
+    ("code_verifier", json::Json::str(code_verifier)),
+    ("redirect_uri", json::Json::str(redirect_uri)),
+  ]))
+  let tok_url = cloud_origin + "/v1/auth/token"
+  let req = fetch::request("POST", tok_url)
+  req.connect_timeout_ms = 10000
+  req.read_timeout_ms = 20000
+  req.timeout_ms = 30000
+  if str_starts_with(tok_url, "http://") {
+    fetch::allow_http(req)
+  }
+  fetch::no_redirects(req)
+  let _ = fetch::set_header(req, "Accept", "application/json")
+  let _ = fetch::set_header(req, "Content-Type", "application/json")
+  fetch::set_body_string(req, tok_body)
+  let resp = match fetch::send(w, req) {
+    Ok(r) => r
+    Err(_) => return Err("换取 Monoid 身份凭证失败：网络错误")
+  }
+  if resp.status >= 300 && resp.status < 400 {
+    return Err("换取 Monoid 身份凭证失败：服务器返回重定向，已拒绝发送凭证 (HTTP " + resp.status.to_string() + ")")
+  }
+  if resp.status < 200 || resp.status >= 300 {
+    return Err("换取 Monoid 身份凭证失败：HTTP " + resp.status.to_string())
+  }
+  let tj = json_parse_or_err(fetch::text(resp))?
+  let identity_token = tj.get_str("identity_token").unwrap_or("")
+  if identity_token.length() == 0 {
+    return Err("Monoid 登录响应缺少 identity_token")
+  }
+  Ok((identity_token, nonce_verifier))
+}

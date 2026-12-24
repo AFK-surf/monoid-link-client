@@ -1,0 +1,53 @@
+# monoid-link-client
+
+Client libraries, native keystore bridge, UI packages, and deterministic protocol test vectors for monoid.link.
+
+## Packages
+
+- `packages/link_core` — Pure cryptographic protocol core (personal key chain, signed roster chains, HPKE epoch boxes, envelopes, tokens, HTTP PoP, approval hashes, CPace pairing, and grant validation).
+- `packages/link_transport` — Pure-Pion RFC 6455 WebSocket transport client for `/v1/ws` and `/v2/ws`.
+- `packages/link_keystore` — Native hardware P-256 user-presence bridge for macOS, iOS, Android, Windows, and Linux, plus Android QR decoding via vendored `quirc`.
+- `packages/link_runtime` — Client runtime loops, encrypted local state persistence (`0600`), WebSocket synchronization, and pairing orchestration.
+- `packages/link_ui` — Desktop and mobile UI components, worker command/event wire descriptors, QR rendering, and snapshot models.
+- `vectors/protocol_vectors.json` — Deterministic fictional test vectors for protocol version 1.1 (`suite_id = 1`). No test in this repository reads this file yet.
+
+## Build and Test
+
+Use the pinned `pionc` toolchain listed in `.github/workflows/ci.yml`:
+
+```sh
+pionc check --locked
+pionc test --locked
+```
+
+Two `link_runtime` tests need a running relay. Without `MONOID_LINK_LIVE_E2E_JSON` or `MONOID_LINK_DUAL_E2E_JSON` they return at once and still count as passed, so CI does not cover them.
+
+## CI Platform Coverage
+
+`.github/workflows/ci.yml` runs on `ubuntu-latest` with no repository secrets and executes:
+
+- default-server constant guard across `packages/`
+- cut supervision control guard (`approve_send`, `msg_budget`, `sent_count`)
+- `pionc check --locked` and `pionc test --locked` (Linux x64)
+
+Native platform keystore code is **not** compiled or tested by this CI workflow:
+
+| Platform | Files | Built / Tested in CI |
+| --- | --- | --- |
+| Linux (Pion packages + tests) | `packages/link_*`, `vectors/` | Yes (`ubuntu-latest`) |
+| macOS / iOS | `packages/link_keystore/native/keystore_apple.m` | No |
+| Windows | `packages/link_keystore/native/keystore_windows.c` | No |
+| Android (NDK + Java + `quirc`) | `packages/link_keystore/native/{keystore_android.c,qr_decode.c,quirc/*}`, `packages/link_keystore/android/*.java` | No |
+
+## Secret Scanning
+
+`.gitleaks.toml` extends the default ruleset and allowlists only three exact synthetic `generic-api-key` values, each only in its own file (no file is ignored as a whole):
+
+- `packages/link_runtime/src/net_worker_test.pion`: synthetic outbox canary string `ULTRA_SECRET_NEVER_ON_DISK_9981`
+- `vectors/protocol_vectors.json`: fictional deterministic `r0_epoch_key_commit` vector value
+- `vectors/protocol_vectors.json`: fictional deterministic `app_token` vector value
+
+## License
+
+- First-party code is licensed under the MIT License (`LICENSE`).
+- `packages/link_keystore/native/quirc/` is vendored under the ISC License (`packages/link_keystore/native/quirc/LICENSE`).

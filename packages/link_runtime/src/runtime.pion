@@ -1,0 +1,1587 @@
+// Reusable client plugin runtime for monoid.link.
+// Exposes `start_link_plugin_runtime` and `LinkRuntimeHandle` so both standalone
+// `monoid_link_app` and the embedded `AFK-surf/monoid` client share the exact same
+// background OS-thread command, pairing, and WebSocket runtime with zero Web deps.
+
+import "link_keystore"
+import "link_ui"
+import "ui"
+
+/// Shared TOCTOU-free generation gate used by EVERY emit source in `link_runtime`
+/// (initial offline hydrate, full sync, WebSocket push, face-to-face pairing, and login).
+pub struct GenEmitGate {
+  pub emit_mu : Mutex[Int]
+  pub account_gen : AtomicInt
+  /// Optional deterministic concurrency-test barrier executed right before acquiring `emit_mu`.
+  /// In production `hook_active` stays `0` (single atomic load, zero allocation).
+  pub hook_active : AtomicInt
+  pub hook_entered : AtomicInt
+  pub hook_release : AtomicInt
+}
+
+/// Single canonical emit helper: acquires `emit_mu` FIRST, checks `account_gen == expected_gen`
+/// while holding `emit_mu`, and only then delivers `ev`.
+pub fn emit_if_current_gen(
+  world : World,
+  gate : GenEmitGate,
+  expected_gen : Int,
+  ev : link_ui::Ev,
+  emit : (link_ui::Ev) -> Unit,
+) -> Bool {
+  if gate.hook_active.load() == 1 {
+    let _ = gate.hook_entered.fetch_add(1)
+    let mut spins = 0
+    while gate.hook_release.load() == 0 && spins < 1000 {
+      sleep_ms(world, 2)
+      spins = spins + 1
+    }
+  }
+  let mut sent = false
+  gate.emit_mu.with_lock(fn(_u : Int) -> Unit {
+    if gate.account_gen.load() == expected_gen {
+      emit(ev)
+      sent = true
+    }
+  })
+  sent
+}
+
+pub struct LinkRuntimeHandle {
+  pub worker : ui::Worker[link_ui::Cmd, link_ui::Ev]
+  ws_stop : AtomicInt
+  account_gen : AtomicInt
+  pair_cancel_gen : AtomicInt
+  login_cancel_gen : AtomicInt
+  reauth_attempted : AtomicInt
+  active_challenge_gen : AtomicInt
+  challenge_req_seq : AtomicInt
+  active_challenge_req_id : AtomicInt
+  committed_login_gen : AtomicInt
+  last_emitted_conn_code : AtomicInt
+  ws_reconnect_now : AtomicInt
+  wake_probe_flag : AtomicInt
+  sync_retry_gen : AtomicInt
+  sync_retry_attempt : AtomicInt
+  refresh_now_gen : AtomicInt
+  pub gate : GenEmitGate
+  conn_sync : ConnGenSync
+  conn_box : Mutex[ConnMachine]
+  host_sub_box : Mutex[String]
+  ws_cfg_box : Mutex[(String, String, String, Int)]
+  cmd_exec_mu : Mutex[Int]
+  root_home_dir : String
+  pair_queue : Mutex[Array[(Int, Int, link_ui::PairMode, String)]]
+  login_queue : Mutex[Array[Int]]
+  cleanup_queue : Mutex[Array[Int]]
+  cleanup_wake : Channel[Int]
+  pair_wake : Channel[Int]
+  login_wake : Channel[Int]
+  ws_wake : Channel[Int]
+  sync_retry_wake : Channel[Int]
+  grace_wake : Channel[Int]
+  channels_ver : AtomicInt
+  emit_ev_fn : (link_ui::Ev) -> Unit
+  make_challenge_fn : () -> Option[(String, String)]
+  pub embedded_in_monoid : Bool
+}
+
+fn conn_state_code(st : link_ui::ConnectionState) -> Int {
+  match st {
+    link_ui::ConnectionState::Connecting => 0
+    link_ui::ConnectionState::Online => 1
+    link_ui::ConnectionState::Offline => 2
+  }
+}
+
+/// Read-only snapshot of the runtime's current `account_gen`.
+pub fn LinkRuntimeHandle::current_account_gen(self : LinkRuntimeHandle) -> Int {
+  self.account_gen.load()
+}
+
+/// Read-only snapshot of `ConnMachine.gen` inside `conn_box`.
+pub fn LinkRuntimeHandle::conn_machine_gen(self : LinkRuntimeHandle) -> Int {
+  let mut g = -1
+  self.conn_box.with_lock(fn(m : ConnMachine) -> Unit { g = m.gen })
+  g
+}
+
+fn commit_standalone_pkce_login_native(
+  world : World,
+  cmd_exec_mu : Mutex[Int],
+  host_sub_box : Mutex[String],
+  account_gen : AtomicInt,
+  login_cancel_gen : AtomicInt,
+  expected_cancel_gen : Int,
+  conn_sync : ConnGenSync,
+  ws_cfg_box : Mutex[(String, String, String, Int)],
+  pair_cancel_gen : AtomicInt,
+  channels_ver : AtomicInt,
+  root_home_dir : String,
+  ex_url : String,
+  resp_body : String,
+  emit : (link_ui::Ev) -> Unit,
+) -> Int {
+  let mut next_gen_id = -1
+  let mut revoke_url = ex_url
+  cmd_exec_mu.with_lock(fn(_u : Int) -> Unit {
+    if expected_cancel_gen != login_cancel_gen.load() {
+      if revoke_url.length() == 0 {
+        ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+          revoke_url = quad.0
+        })
+      }
+      return ()
+    }
+    let mut l_url = ""
+    let mut l_tok = ""
+    let mut l_home = ""
+    ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+      l_url = quad.0
+      l_tok = quad.1
+      l_home = quad.2
+    })
+    host_sub_box.with_lock(fn(_s : String) -> Unit {
+      next_gen_id = advance_account_gen_locked(
+        account_gen,
+        Some(conn_sync),
+        Some(ws_cfg_box),
+        Some(pair_cancel_gen),
+        l_url,
+        "",
+        "",
+        false,
+        true,
+      )
+    })
+    let next_cfg = finish_login_session_native(
+      world,
+      RelayConfig::{ base_url: l_url, session_token: l_tok, home_dir: l_home, root_home_dir: root_home_dir },
+      "", "", "", resp_body,
+      emit,
+    )
+    emit(link_ui::Ev::MonoidLoginState(false, ""))
+    host_sub_box.with_lock(fn(_s : String) -> Unit {
+      if account_gen.load() == next_gen_id {
+        ws_cfg_box.update(fn(_old : (String, String, String, Int)) -> (String, String, String, Int) {
+          (next_cfg.base_url, next_cfg.session_token, next_cfg.home_dir, next_gen_id)
+        })
+        let _ = conn_sync.ws_wake.try_send(1)
+      }
+    })
+    let _ = channels_ver.fetch_add(1)
+  })
+  if next_gen_id < 0 {
+    revoke_temp_session_token_best_effort_native(world, revoke_url, resp_body)
+  }
+  next_gen_id
+}
+
+/// Read-only snapshot of the runtime's `login_cancel_gen`.
+pub fn LinkRuntimeHandle::current_login_cancel_gen(self : LinkRuntimeHandle) -> Int {
+  self.login_cancel_gen.load()
+}
+
+/// Send-safe handle to `cmd_exec_mu` and standalone PKCE commit state (excludes non-Send `worker`).
+pub struct PkceCommitProbe {
+  cmd_exec_mu : Mutex[Int]
+  host_sub_box : Mutex[String]
+  account_gen : AtomicInt
+  login_cancel_gen : AtomicInt
+  conn_sync : ConnGenSync
+  ws_cfg_box : Mutex[(String, String, String, Int)]
+  pair_cancel_gen : AtomicInt
+  channels_ver : AtomicInt
+  root_home_dir : String
+}
+
+pub fn PkceCommitProbe::with_cmd_exec_lock(self : PkceCommitProbe, f : () -> Unit) -> Unit {
+  self.cmd_exec_mu.with_lock(fn(_u : Int) -> Unit { f() })
+}
+
+pub fn PkceCommitProbe::commit(
+  self : PkceCommitProbe,
+  world : World,
+  resp_body : String,
+  expected_cancel_gen : Int,
+  ex_url : String,
+) -> Int {
+  commit_standalone_pkce_login_native(
+    world,
+    self.cmd_exec_mu,
+    self.host_sub_box,
+    self.account_gen,
+    self.login_cancel_gen,
+    expected_cancel_gen,
+    self.conn_sync,
+    self.ws_cfg_box,
+    self.pair_cancel_gen,
+    self.channels_ver,
+    self.root_home_dir,
+    ex_url,
+    resp_body,
+    fn(_e : link_ui::Ev) -> Unit {},
+  )
+}
+
+/// Expose a Send-safe probe for deterministic cancel-while-locked PKCE tests.
+pub fn LinkRuntimeHandle::pkce_commit_probe(self : LinkRuntimeHandle) -> PkceCommitProbe {
+  PkceCommitProbe::{
+    cmd_exec_mu: self.cmd_exec_mu,
+    host_sub_box: self.host_sub_box,
+    account_gen: self.account_gen,
+    login_cancel_gen: self.login_cancel_gen,
+    conn_sync: self.conn_sync,
+    ws_cfg_box: self.ws_cfg_box,
+    pair_cancel_gen: self.pair_cancel_gen,
+    channels_ver: self.channels_ver,
+    root_home_dir: self.root_home_dir,
+  }
+}
+
+/// Commit a standalone PKCE login HTTP response through the exact production path.
+/// Used by standalone login tests without launching a system browser.
+pub fn LinkRuntimeHandle::commit_standalone_login_response(
+  self : LinkRuntimeHandle,
+  world : World,
+  resp_body : String,
+  expected_cancel_gen~ : Int = -1,
+  ex_url~ : String = "",
+) -> Int {
+  let eff_cancel = if expected_cancel_gen >= 0 {
+    expected_cancel_gen
+  } else {
+    self.login_cancel_gen.load()
+  }
+  commit_standalone_pkce_login_native(
+    world,
+    self.cmd_exec_mu,
+    self.host_sub_box,
+    self.account_gen,
+    self.login_cancel_gen,
+    eff_cancel,
+    self.conn_sync,
+    self.ws_cfg_box,
+    self.pair_cancel_gen,
+    self.channels_ver,
+    self.root_home_dir,
+    ex_url,
+    resp_body,
+    self.emit_ev_fn,
+  )
+}
+
+/// Notify the runtime that the host device just woke from sleep so `/v1/ws` immediately
+/// probes liveness with a `ping` frame instead of waiting out `ping_interval_ms`.
+pub fn LinkRuntimeHandle::notify_system_wake(self : LinkRuntimeHandle) -> Unit {
+  self.wake_probe_flag.store(1)
+}
+
+/// Notify the runtime that the host Monoid account changed or logged out.
+/// - Same non-empty `sub` as the currently active account is a strict no-op (never clears UI/drafts).
+/// - Strictly non-blocking wrt disk I/O: bumps generation counters, updates `host_sub_box` and
+///   in-memory queues/credentials, enqueues async `active_account.json` cleanup onto the background
+///   cleanup worker, and emits the full UI clear sequence + prompt/challenge under `gate.emit_mu`.
+///   (If the process exits before background cleanup runs, next boot's `auth.json` `monoid_sub`
+///   verification still prevents loading the previous user's data.)
+pub fn LinkRuntimeHandle::notify_host_account_changed(
+  self : LinkRuntimeHandle,
+  new_monoid_sub : String,
+) -> Unit {
+  let clean_sub = str_trim(new_monoid_sub)
+  let mut changed = false
+  let mut next_gen = 0
+  self.host_sub_box.update(fn(old : String) -> String {
+    if clean_sub.length() > 0 && str_trim(old) == clean_sub {
+      return old
+    }
+    changed = true
+    next_gen = advance_account_gen_locked(
+      self.account_gen,
+      Some(self.conn_sync),
+      Some(self.ws_cfg_box),
+      Some(self.pair_cancel_gen),
+      "",
+      "",
+      "",
+      clean_sub.length() == 0,
+      true,
+    )
+    let _ = self.login_cancel_gen.fetch_add(1)
+    self.reauth_attempted.store(0)
+    self.active_challenge_gen.store(next_gen)
+    self.pair_queue.update(fn(_q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] { [] })
+    self.login_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
+    self.cleanup_queue.update(fn(q : Array[Int]) -> Array[Int] {
+      q.push(next_gen)
+      q
+    })
+    let _ = self.cleanup_wake.try_send(1)
+    self.gate.emit_mu.with_lock(fn(_u : Int) -> Unit {
+      self.last_emitted_conn_code.store(-1)
+      (self.emit_ev_fn)(link_ui::Ev::OneTimeRecoveryCode(""))
+      (self.emit_ev_fn)(link_ui::Ev::HydrateRecoveryReminder(false))
+      (self.emit_ev_fn)(link_ui::Ev::HydrateHistoryRecoveryPending(false))
+      (self.emit_ev_fn)(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
+      (self.emit_ev_fn)(link_ui::Ev::IdentityGateError(""))
+      (self.emit_ev_fn)(link_ui::Ev::AccountSwitched(""))
+      if clean_sub.length() == 0 {
+        self.active_challenge_req_id.store(0)
+        (self.emit_ev_fn)(link_ui::Ev::MonoidLoginState(false, "请先在 Monoid 中登录"))
+        (self.emit_ev_fn)(link_ui::Ev::StatusNotice("请先在 Monoid 中登录"))
+      } else {
+        (self.emit_ev_fn)(link_ui::Ev::MonoidLoginState(true, ""))
+        match (self.make_challenge_fn)() {
+          Some((nonce, verifier)) => {
+            let req_id = self.challenge_req_seq.fetch_add(1) + 1
+            self.active_challenge_req_id.store(req_id)
+            (self.emit_ev_fn)(link_ui::Ev::MonoidIdentityChallenge(req_id, nonce, verifier))
+          }
+          None => {
+            self.active_challenge_req_id.store(0)
+            (self.emit_ev_fn)(link_ui::Ev::MonoidLoginState(false, "生成登录校验码失败"))
+          }
+        }
+      }
+    })
+    clean_sub
+  })
+  let _ = changed
+}
+
+/// Read the currently tracked host `monoid_sub` snapshot.
+pub fn LinkRuntimeHandle::current_host_sub(self : LinkRuntimeHandle) -> String {
+  let mut s = ""
+  self.host_sub_box.with_lock(fn(v : String) -> Unit { s = v })
+  s
+}
+
+/// Stop background WebSocket, pairing, login, and command worker loops cleanly.
+pub fn LinkRuntimeHandle::shutdown(self : LinkRuntimeHandle) -> Unit {
+  self.ws_stop.store(1)
+  let _ = self.account_gen.fetch_add(1)
+  let _ = self.pair_cancel_gen.fetch_add(1)
+  let _ = self.login_cancel_gen.fetch_add(1)
+  self.pair_queue.update(fn(_q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] { [] })
+  self.login_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
+  self.cleanup_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
+  self.sync_retry_gen.store(-1)
+  self.refresh_now_gen.store(-1)
+  self.ws_reconnect_now.store(0)
+  self.wake_probe_flag.store(0)
+  self.cleanup_wake.close()
+  self.pair_wake.close()
+  self.login_wake.close()
+  self.ws_wake.close()
+  self.sync_retry_wake.close()
+  self.grace_wake.close()
+  self.ws_cfg_box.update(fn(old : (String, String, String, Int)) -> (String, String, String, Int) {
+    (old.0, "", "", self.account_gen.load())
+  })
+  self.worker.close()
+}
+
+/// Which local file kept the last sign-in from loading, told by where the read failed. The text is for tests and
+/// debugging and may name files or paths.
+pub enum BootFault {
+  Clean
+  /// `active_account.json` alone. It only says who signed in last, so signing in again writes it anew.
+  LastSignIn(String)
+  /// A file inside the account's own directory. Nothing here may write over it.
+  AccountFile(String)
+}
+
+pub fn BootFault::detail(self : BootFault) -> String {
+  match self {
+    BootFault::Clean => ""
+    BootFault::LastSignIn(e) => e
+    BootFault::AccountFile(e) => e
+  }
+}
+
+fn BootFault::holds_retry_page(self : BootFault) -> Bool {
+  match self {
+    BootFault::AccountFile(_) => true
+    _ => false
+  }
+}
+
+let LAST_SIGN_IN_UNREADABLE : String = "上次的登录记录读不出来，请重新登录"
+
+fn is_legacy_active_account_path_mismatch(err : String) -> Bool {
+  err == "active_account.json 目录路径校验失败，已拒绝切换"
+}
+
+fn load_boot_config_internal_native(
+  world : World,
+  root_home_dir : String,
+  server_override : String,
+  token_override : String,
+  default_server_url : String,
+  embedded_mode : Bool,
+  expected_monoid_sub : String,
+) -> (RelayConfig, BootFault) {
+  let norm_default = normalize_server_key_native(default_server_url)
+  let eff_default = if norm_default.length() > 0 { norm_default } else { link_ui::DEFAULT_SERVER_URL }
+  let norm_override = normalize_server_key_native(server_override)
+  let target_url = if norm_override.length() > 0 { norm_override } else { eff_default }
+  let want_sub = str_trim(expected_monoid_sub)
+  if embedded_mode && want_sub.length() == 0 {
+    return (
+      RelayConfig::{
+        base_url: target_url,
+        session_token: "",
+        home_dir: "",
+        root_home_dir: root_home_dir,
+      },
+      BootFault::Clean,
+    )
+  }
+  let target_svc = match service_id_for_server_native(target_url) {
+    Ok(svc) => svc
+    Err(e) => {
+      return (
+        RelayConfig::{
+          base_url: target_url,
+          session_token: "",
+          home_dir: "",
+          root_home_dir: root_home_dir,
+        },
+        BootFault::LastSignIn(e),
+      )
+    }
+  }
+  let mut active_svc = ""
+  let mut active_home_dir = ""
+  let mut fault = BootFault::Clean
+  match load_active_account_full_native(world, root_home_dir) {
+    Ok(Some((svc, _srv, _uid, acct_dir))) => {
+      active_svc = svc
+      active_home_dir = acct_dir
+    }
+    Ok(None) => ()
+    Err(e) => {
+      // Older test builds used a legacy directory hashing scheme in `active_account.json`.
+      // Treat pure path-scheme mismatch as signed-out so the user lands on the login screen
+      // with nothing said about it; corrupt JSON or bad permissions are reported.
+      if !is_legacy_active_account_path_mismatch(e) {
+        fault = BootFault::LastSignIn(e)
+      }
+    }
+  }
+  let service_mismatch = active_svc.length() > 0 && active_svc != target_svc
+  if service_mismatch {
+    active_home_dir = ""
+  }
+  let auth_opt = if active_home_dir.length() > 0 {
+    match load_json_state_checked(world, active_home_dir, "auth") {
+      Ok(v) => v
+      Err(e) => {
+        fault = BootFault::AccountFile("auth.json 损坏或权限异常：" + e)
+        None
+      }
+    }
+  } else {
+    None
+  }
+  if embedded_mode {
+    let saved_sub = match auth_opt {
+      Some(j) => str_trim(j.get_str("monoid_sub").unwrap_or(""))
+      None => ""
+    }
+    if saved_sub.length() == 0 || saved_sub != want_sub {
+      return (
+        RelayConfig::{
+          base_url: target_url,
+          session_token: "",
+          home_dir: "",
+          root_home_dir: root_home_dir,
+        },
+        fault,
+      )
+    }
+  }
+  let auth_token = if !service_mismatch {
+    match auth_opt {
+      Some(j) => j.get_str("session_token").unwrap_or("")
+      None => ""
+    }
+  } else {
+    ""
+  }
+  let token = if token_override.length() > 0 { token_override } else { auth_token }
+  let cfg = RelayConfig::{
+    base_url: target_url,
+    session_token: token,
+    home_dir: active_home_dir,
+    root_home_dir: root_home_dir,
+  }
+  (cfg, fault)
+}
+
+/// Load boot configuration strictly scoped to `(service_id, account)`.
+/// `service_id` is derived strictly from the resolved target URL via `link_core::service_id_for_server`
+/// (never from `default_server_url`, server responses, or `auth.json`).
+/// `default_server_url` is used only when `server_override` is empty at startup.
+/// Switching between `https://link.monoid.build` and `https://monoid.link` keeps the same
+/// `OFFICIAL_SERVICE_ID` account directory and session token while moving traffic to the new URL;
+/// switching to or from any non-official server never reuses the official directory or token.
+pub fn load_boot_config_native(
+  world : World,
+  root_home_dir : String,
+  server_override : String,
+  token_override : String,
+  default_server_url~ : String = link_ui::DEFAULT_SERVER_URL,
+) -> (RelayConfig, BootFault) {
+  load_boot_config_internal_native(
+    world, root_home_dir, server_override, token_override, default_server_url, false, "",
+  )
+}
+
+/// Embedded boot config loader: requires `auth.json`'s `monoid_sub` to strictly equal
+/// `expected_monoid_sub` (non-empty); otherwise returns empty token and empty `home_dir`
+/// so no prior user's token or cached rooms are loaded.
+pub fn load_boot_config_embedded_native(
+  world : World,
+  root_home_dir : String,
+  server_override : String,
+  token_override : String,
+  expected_monoid_sub : String,
+  default_server_url~ : String = link_ui::DEFAULT_SERVER_URL,
+) -> (RelayConfig, BootFault) {
+  load_boot_config_internal_native(
+    world, root_home_dir, server_override, token_override, default_server_url, true, expected_monoid_sub,
+  )
+}
+
+fn make_identity_challenge_native(world : World) -> Option[(String, String)] {
+  match random_bytes_or_err(world, 32) {
+    Ok(raw) => {
+      let verifier = b64url_encode(raw)
+      wipe_bytes(raw)
+      let nonce = link_ui::compute_identity_nonce(verifier)
+      Some((nonce, verifier))
+    }
+    Err(_) => None
+  }
+}
+
+struct RefreshCtx {
+  root_home_dir : String
+  embedded : Bool
+  cmd_exec_mu : Mutex[Int]
+  ws_cfg_box : Mutex[(String, String, String, Int)]
+  ws_stop : AtomicInt
+  account_gen : AtomicInt
+  gate : GenEmitGate
+  host_sub_box : Mutex[String]
+  reauth_attempted : AtomicInt
+  active_challenge_gen : AtomicInt
+  challenge_req_seq : AtomicInt
+  active_challenge_req_id : AtomicInt
+  conn_sync : ConnGenSync
+  conn_box : Mutex[ConnMachine]
+  last_emitted_conn_code : AtomicInt
+  ws_reconnect_now : AtomicInt
+  sync_retry_gen : AtomicInt
+  sync_retry_attempt : AtomicInt
+  refresh_now_gen : AtomicInt
+  sync_retry_wake : Channel[Int]
+  ws_wake : Channel[Int]
+  grace_wake : Channel[Int]
+  channels_ver : AtomicInt
+  conn_cfg : ConnConfig
+}
+
+fn dispatch_conn_input(
+  world : World,
+  rctx : RefreshCtx,
+  input : ConnInput,
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  let mut effects : Array[ConnEffect] = []
+  let mut wake_grace = false
+  rctx.conn_box.update(fn(m : ConnMachine) -> ConnMachine {
+    let prev_down = m.down_since_ms
+    let (nm, effs) = m.step(input)
+    effects = effs
+    if nm.down_since_ms > 0L && !nm.grace_fired && (prev_down == 0L || nm.down_since_ms != prev_down) {
+      wake_grace = true
+    }
+    nm
+  })
+  if wake_grace {
+    let _ = rctx.grace_wake.try_send(1)
+  }
+  for i in 0..<effects.length() {
+    match effects[i] {
+      ConnEffect::EmitState(eg, _st) => {
+        // Lock order is strictly `gate.emit_mu -> conn_box`. Check `account_gen == eg` and
+        // update `last_emitted_conn_code` inside `conn_box.with_lock` so concurrent transitions
+        // via `advance_account_gen_locked` never interleave or emit out of order.
+        rctx.gate.emit_mu.with_lock(fn(_u : Int) -> Unit {
+          if rctx.ws_stop.load() != 0 || rctx.gate.account_gen.load() != eg {
+            return ()
+          }
+          let mut emit_st : Option[link_ui::ConnectionState] = None
+          rctx.conn_box.with_lock(fn(m : ConnMachine) -> Unit {
+            if rctx.ws_stop.load() == 0 && rctx.gate.account_gen.load() == eg && m.gen == eg && m.has_emitted {
+              let code = conn_state_code(m.emitted)
+              if rctx.last_emitted_conn_code.load() != code {
+                rctx.last_emitted_conn_code.store(code)
+                emit_st = Some(m.emitted)
+              }
+            }
+          })
+          match emit_st {
+            Some(st) => emit(link_ui::Ev::ConnectionStateChanged(st))
+            None => ()
+          }
+        })
+      }
+      ConnEffect::WakeWsReconnect => {
+        rctx.ws_reconnect_now.store(1)
+      }
+      ConnEffect::ScheduleSyncRetry(rg) => {
+        rctx.sync_retry_gen.store(rg)
+        let _ = rctx.sync_retry_wake.try_send(1)
+      }
+      ConnEffect::CancelSyncRetry => {
+        rctx.sync_retry_gen.store(-1)
+        rctx.sync_retry_attempt.store(0)
+      }
+      ConnEffect::RequestImmediateSync(sg) => {
+        rctx.refresh_now_gen.store(sg)
+        let _ = rctx.sync_retry_wake.try_send(1)
+      }
+    }
+  }
+}
+
+fn exec_refresh_all_native(
+  world : World,
+  rctx : RefreshCtx,
+  is_auto_sync : Bool,
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  rctx.cmd_exec_mu.with_lock(fn(_u : Int) -> Unit {
+    if rctx.ws_stop.load() != 0 {
+      return ()
+    }
+    let mut cur_url = ""
+    let mut cur_tok = ""
+    let mut cur_home = ""
+    let mut cur_gen = 0
+    rctx.ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+      cur_url = quad.0
+      cur_tok = quad.1
+      cur_home = quad.2
+      cur_gen = quad.3
+    })
+    let r_cfg = RelayConfig::{
+      base_url: cur_url,
+      session_token: cur_tok,
+      home_dir: cur_home,
+      root_home_dir: rctx.root_home_dir,
+    }
+    let r_emit = fn(ev : link_ui::Ev) -> Unit {
+      let out_ev = match ev {
+        link_ui::Ev::StatusNotice(_) => {
+          if is_auto_sync {
+            return ()
+          }
+          ev
+        }
+        link_ui::Ev::ServerSyncDone(ok, _msg) => {
+          if is_auto_sync {
+            link_ui::Ev::ServerSyncDone(ok, "")
+          } else {
+            ev
+          }
+        }
+        _ => ev
+      }
+      let _ = emit_if_current_gen(world, rctx.gate, cur_gen, out_ev, emit)
+    }
+    let rc = hydrate_all_native_opts(world, r_cfg, rctx.embedded, r_emit)
+    if (rc == 0 || rc == 3) && cur_tok.length() > 0 {
+      rctx.reauth_attempted.store(0)
+      dispatch_conn_input(world, rctx, ConnInput::SyncSucceeded(cur_gen), emit)
+    } else if rc == 1 && cur_tok.length() > 0 {
+      dispatch_conn_input(world, rctx, ConnInput::SyncNetworkFailed(cur_gen), emit)
+    } else if rctx.embedded && rc == 2 && cur_tok.length() > 0 {
+      rctx.sync_retry_gen.store(-1)
+      rctx.sync_retry_attempt.store(0)
+      let mut should_reauth = false
+      let mut reauth_gen = cur_gen
+      rctx.host_sub_box.with_lock(fn(cur_s : String) -> Unit {
+        if rctx.account_gen.load() != cur_gen {
+          return ()
+        }
+        let next_gen = advance_account_gen_locked(
+          rctx.account_gen,
+          Some(rctx.conn_sync),
+          Some(rctx.ws_cfg_box),
+          None,
+          cur_url,
+          "",
+          cur_home,
+          false,
+          true,
+        )
+        reauth_gen = next_gen
+        if str_trim(cur_s).length() > 0 && rctx.reauth_attempted.fetch_add(1) == 0 {
+          should_reauth = true
+          rctx.active_challenge_gen.store(next_gen)
+        }
+      })
+      rctx.gate.emit_mu.with_lock(fn(_u : Int) -> Unit {
+        if rctx.gate.account_gen.load() == reauth_gen {
+          rctx.last_emitted_conn_code.store(-1)
+        }
+      })
+      if should_reauth {
+        match make_identity_challenge_native(world) {
+          Some((nonce, verifier)) => {
+            let mut issued_req = 0
+            rctx.host_sub_box.with_lock(fn(v : String) -> Unit {
+              if rctx.account_gen.load() == reauth_gen && str_trim(v).length() > 0 {
+                issued_req = rctx.challenge_req_seq.fetch_add(1) + 1
+                rctx.active_challenge_req_id.store(issued_req)
+              }
+            })
+            if issued_req > 0 {
+              let _ = emit_if_current_gen(world, rctx.gate, reauth_gen, link_ui::Ev::MonoidLoginState(true, ""), emit)
+              let _ = emit_if_current_gen(world, rctx.gate, reauth_gen, link_ui::Ev::MonoidIdentityChallenge(issued_req, nonce, verifier), emit)
+            }
+          }
+          None => {
+            rctx.host_sub_box.with_lock(fn(_v : String) -> Unit {
+              if rctx.active_challenge_gen.load() == reauth_gen {
+                rctx.active_challenge_req_id.store(0)
+              }
+            })
+            let _ = emit_if_current_gen(world, rctx.gate, reauth_gen, link_ui::Ev::MonoidLoginState(false, "生成登录校验码失败"), emit)
+          }
+        }
+      }
+    }
+    let _ = rctx.channels_ver.fetch_add(1)
+  })
+}
+
+/// A page opened over a runtime already signed in starts empty, and what was told before went to the page before it:
+/// tell it the account and rooms kept on this device and the connection's state, then sync as on start.
+/// The session and its connection go on as they are.
+fn tell_reopened_page_native(
+  world : World,
+  rctx : RefreshCtx,
+  cur_gen : Int,
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  let mut cfg = RelayConfig::{ base_url: "", session_token: "", home_dir: "", root_home_dir: rctx.root_home_dir }
+  rctx.ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+    cfg = RelayConfig::{ base_url: quad.0, session_token: quad.1, home_dir: quad.2, root_home_dir: rctx.root_home_dir }
+  })
+  let mut sub = ""
+  rctx.host_sub_box.with_lock(fn(v : String) -> Unit { sub = v })
+  let _ = hydrate_local_cache_native(world, cfg, sub, fn(ev : link_ui::Ev) -> Unit {
+    let _ = emit_if_current_gen(world, rctx.gate, cur_gen, ev, emit)
+  })
+  // Read under `emit_mu`, so a change on its way is told after this and not before.
+  rctx.gate.emit_mu.with_lock(fn(_u : Int) -> Unit {
+    if rctx.account_gen.load() != cur_gen {
+      return ()
+    }
+    let mut st : Option[link_ui::ConnectionState] = None
+    rctx.conn_box.with_lock(fn(m : ConnMachine) -> Unit {
+      if m.gen == cur_gen && m.has_emitted {
+        st = Some(m.emitted)
+      }
+    })
+    match st {
+      Some(v) => emit(link_ui::Ev::ConnectionStateChanged(v))
+      None => ()
+    }
+  })
+  rctx.refresh_now_gen.store(cur_gen)
+  let _ = rctx.sync_retry_wake.try_send(1)
+}
+
+/// Start the reusable monoid.link client runtime within a structured-concurrency `Scope`.
+/// Call `handle.shutdown()` before leaving the scope or closing an embedded tab/view.
+/// `default_server_url` is used only when `initial_server_url` and `host.relay_origin` are empty.
+pub fn start_link_plugin_runtime(
+  world : World,
+  s : Scope,
+  host : link_ui::LinkPluginHost,
+  root_home_dir : String,
+  initial_server_url : String,
+  initial_session_token : String,
+  default_server_url~ : String = link_ui::DEFAULT_SERVER_URL,
+  conn_cfg~ : ConnConfig = ConnConfig::default(),
+  monoid_cloud_origin~ : String = "",
+) -> (ui::Worker[link_ui::Cmd, link_ui::Ev], LinkRuntimeHandle) {
+  let eff_conn_cfg = conn_cfg.normalized()
+  let embedded = host.embedded_in_monoid
+  let init_sub = str_trim((host.monoid_account_sub)())
+  let server_override = if str_trim(initial_server_url).length() > 0 { initial_server_url } else { host.relay_origin }
+  let (cfg, boot_fault) = load_boot_config_internal_native(
+    world, root_home_dir, server_override, initial_session_token, default_server_url, embedded, init_sub,
+  )
+  // 1 while a local account file that would not load holds the retry page.
+  let boot_held = AtomicInt::new(if boot_fault.holds_retry_page() { 1 } else { 0 })
+  let (worker, ctx) : (ui::Worker[link_ui::Cmd, link_ui::Ev], ui::WorkerCtx[link_ui::Cmd, link_ui::Ev]) =
+    ui::Worker::pair()
+  let ws_stop = AtomicInt::new(0)
+  let state_mu : Mutex[Int] = Mutex::new(0)
+  let cmd_exec_mu : Mutex[Int] = Mutex::new(0)
+  let emit_mu : Mutex[Int] = Mutex::new(0)
+  let channels_ver = AtomicInt::new(0)
+  let account_gen = AtomicInt::new(0)
+  let reauth_attempted = AtomicInt::new(0)
+  let active_challenge_gen = AtomicInt::new(0)
+  let challenge_req_seq = AtomicInt::new(0)
+  let active_challenge_req_id = AtomicInt::new(0)
+  let committed_login_gen = AtomicInt::new(0)
+  // How many times a page asked to be signed in: each page asks once as it opens.
+  let pages_opened = AtomicInt::new(0)
+  let last_emitted_conn_code = AtomicInt::new(-1)
+  let ws_reconnect_now = AtomicInt::new(0)
+  let wake_probe_flag = AtomicInt::new(0)
+  let sync_retry_gen = AtomicInt::new(-1)
+  let sync_retry_attempt = AtomicInt::new(0)
+  let refresh_now_gen = AtomicInt::new(-1)
+  let gate = GenEmitGate::{
+    emit_mu: emit_mu,
+    account_gen: account_gen,
+    hook_active: AtomicInt::new(0),
+    hook_entered: AtomicInt::new(0),
+    hook_release: AtomicInt::new(0),
+  }
+  let conn_box : Mutex[ConnMachine] = Mutex::new(ConnMachine::new(0, eff_conn_cfg.offline_grace_ms))
+  let host_sub_box : Mutex[String] = Mutex::new(init_sub)
+  let ws_cfg_box : Mutex[(String, String, String, Int)] =
+    Mutex::new((cfg.base_url, cfg.session_token, cfg.home_dir, 0))
+  let pair_cancel_gen = AtomicInt::new(0)
+  let pair_queue : Mutex[Array[(Int, Int, link_ui::PairMode, String)]] = Mutex::new([])
+  let login_cancel_gen = AtomicInt::new(0)
+  let login_queue : Mutex[Array[Int]] = Mutex::new([])
+  let cleanup_queue : Mutex[Array[Int]] = Mutex::new([])
+  let cleanup_wake : Channel[Int] = Channel::new(1)
+  let pair_wake : Channel[Int] = Channel::new(1)
+  let login_wake : Channel[Int] = Channel::new(1)
+  let ws_wake : Channel[Int] = Channel::new(1)
+  let sync_retry_wake : Channel[Int] = Channel::new(1)
+  let grace_wake : Channel[Int] = Channel::new(1)
+  let conn_sync = ConnGenSync::{
+    conn_box: conn_box,
+    last_emitted_conn_code: last_emitted_conn_code,
+    ws_reconnect_now: ws_reconnect_now,
+    wake_probe_flag: wake_probe_flag,
+    sync_retry_gen: sync_retry_gen,
+    sync_retry_attempt: sync_retry_attempt,
+    refresh_now_gen: refresh_now_gen,
+    ws_wake: ws_wake,
+  }
+  let rctx = RefreshCtx::{
+    root_home_dir: root_home_dir,
+    embedded: embedded,
+    cmd_exec_mu: cmd_exec_mu,
+    ws_cfg_box: ws_cfg_box,
+    ws_stop: ws_stop,
+    account_gen: account_gen,
+    gate: gate,
+    host_sub_box: host_sub_box,
+    reauth_attempted: reauth_attempted,
+    active_challenge_gen: active_challenge_gen,
+    challenge_req_seq: challenge_req_seq,
+    active_challenge_req_id: active_challenge_req_id,
+    conn_sync: conn_sync,
+    conn_box: conn_box,
+    last_emitted_conn_code: last_emitted_conn_code,
+    ws_reconnect_now: ws_reconnect_now,
+    sync_retry_gen: sync_retry_gen,
+    sync_retry_attempt: sync_retry_attempt,
+    refresh_now_gen: refresh_now_gen,
+    sync_retry_wake: sync_retry_wake,
+    ws_wake: ws_wake,
+    grace_wake: grace_wake,
+    channels_ver: channels_ver,
+    conn_cfg: eff_conn_cfg,
+  }
+  let emit_ev_fn = fn(ev : link_ui::Ev) -> Unit {
+    ctx.emit(ev)
+  }
+  let make_challenge_fn = fn() -> Option[(String, String)] {
+    make_identity_challenge_native(world)
+  }
+
+  let handle = LinkRuntimeHandle::{
+    worker: worker,
+    ws_stop: ws_stop,
+    account_gen: account_gen,
+    pair_cancel_gen: pair_cancel_gen,
+    login_cancel_gen: login_cancel_gen,
+    reauth_attempted: reauth_attempted,
+    active_challenge_gen: active_challenge_gen,
+    challenge_req_seq: challenge_req_seq,
+    active_challenge_req_id: active_challenge_req_id,
+    committed_login_gen: committed_login_gen,
+    last_emitted_conn_code: last_emitted_conn_code,
+    ws_reconnect_now: ws_reconnect_now,
+    wake_probe_flag: wake_probe_flag,
+    sync_retry_gen: sync_retry_gen,
+    sync_retry_attempt: sync_retry_attempt,
+    refresh_now_gen: refresh_now_gen,
+    gate: gate,
+    conn_sync: conn_sync,
+    conn_box: conn_box,
+    host_sub_box: host_sub_box,
+    ws_cfg_box: ws_cfg_box,
+    cmd_exec_mu: cmd_exec_mu,
+    root_home_dir: root_home_dir,
+    pair_queue: pair_queue,
+    login_queue: login_queue,
+    cleanup_queue: cleanup_queue,
+    cleanup_wake: cleanup_wake,
+    pair_wake: pair_wake,
+    login_wake: login_wake,
+    ws_wake: ws_wake,
+    sync_retry_wake: sync_retry_wake,
+    grace_wake: grace_wake,
+    channels_ver: channels_ver,
+    emit_ev_fn: emit_ev_fn,
+    make_challenge_fn: make_challenge_fn,
+    embedded_in_monoid: embedded,
+  }
+
+  // 0b. Backoff retry & boot / WS-reconnect auto-refresh worker (zero idle polling and zero StatusNotice).
+  spawn(s, fn() -> Unit {
+    while ws_stop.load() == 0 {
+      match sync_retry_wake.recv() {
+        Some(_) => ()
+        None => break
+      }
+      while ws_stop.load() == 0 {
+        let imm_gen = refresh_now_gen.load()
+        if imm_gen >= 0 {
+          refresh_now_gen.store(-1)
+          if account_gen.load() == imm_gen {
+            exec_refresh_all_native(
+              world, rctx, true,
+              fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+            )
+          }
+          break
+        }
+        let target_gen = sync_retry_gen.load()
+        if target_gen < 0 || account_gen.load() != target_gen {
+          break
+        }
+        let att = sync_retry_attempt.load()
+        let shift = if att > 4 { 4 } else { att }
+        let mut delay_ms = 500
+        for _ in 0..<shift {
+          delay_ms = delay_ms * 2
+        }
+        if delay_ms > 5000 {
+          delay_ms = 5000
+        }
+        if rctx.conn_cfg.offline_grace_ms > 0L && rctx.conn_cfg.offline_grace_ms < 500L {
+          delay_ms = 100
+        }
+        let mut waited = 0
+        while waited < delay_ms && ws_stop.load() == 0 && refresh_now_gen.load() < 0 && sync_retry_gen.load() == target_gen && account_gen.load() == target_gen {
+          let rem = delay_ms - waited
+          let slice = if rem > 50 { 50 } else { rem }
+          sleep_ms(world, slice)
+          waited = waited + slice
+        }
+        if ws_stop.load() != 0 {
+          break
+        }
+        if refresh_now_gen.load() >= 0 {
+          continue
+        }
+        if sync_retry_gen.load() != target_gen || account_gen.load() != target_gen {
+          break
+        }
+        let _ = sync_retry_attempt.fetch_add(1)
+        exec_refresh_all_native(
+          world, rctx, true,
+          fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+        )
+        break
+      }
+    }
+  })
+
+  // 0. Asynchronous account-switch disk cleanup worker (blocks on wake channel, zero idle polling).
+  spawn(s, fn() -> Unit {
+    while ws_stop.load() == 0 {
+      let mut latest_cg = -1
+      cleanup_queue.update(fn(q : Array[Int]) -> Array[Int] {
+        for i in 0..<q.length() {
+          if q[i] > latest_cg {
+            latest_cg = q[i]
+          }
+        }
+        []
+      })
+      if latest_cg >= 0 {
+        if committed_login_gen.load() <= latest_cg {
+          let _ = clear_active_account_native(world, root_home_dir)
+        }
+      } else {
+        match cleanup_wake.recv() {
+          Some(_) => ()
+          None => break
+        }
+      }
+    }
+  })
+
+  // 1. Command loop
+  spawn(s, fn() -> Unit {
+    ctx.run_loop(fn(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
+      if ws_stop.load() != 0 {
+        return ()
+      }
+      match cmd {
+        link_ui::Cmd::StartFaceToFacePair(mode) => {
+          let gen = pair_cancel_gen.fetch_add(1) + 1
+          pair_queue.update(fn(_q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] {
+            [(gen, 0, mode, "")]
+          })
+          let _ = pair_wake.try_send(1)
+          return ()
+        }
+        link_ui::Cmd::JoinFaceToFacePair(raw_code, mode) => {
+          let gen = pair_cancel_gen.fetch_add(1) + 1
+          pair_queue.update(fn(_q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] {
+            [(gen, 1, mode, raw_code)]
+          })
+          let _ = pair_wake.try_send(1)
+          return ()
+        }
+        link_ui::Cmd::ScanQrCode(mode) => {
+          let gen = pair_cancel_gen.fetch_add(1) + 1
+          pair_queue.update(fn(_q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] {
+            [(gen, 2, mode, "")]
+          })
+          let _ = pair_wake.try_send(1)
+          return ()
+        }
+        link_ui::Cmd::CancelFaceToFacePair => {
+          let _ = pair_cancel_gen.fetch_add(1)
+          pair_queue.update(fn(_q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] { [] })
+          let _ = emit_if_current_gen(world, gate, account_gen.load(), link_ui::Ev::HydratePairSession(link_ui::empty_pair_session()), emit)
+          return ()
+        }
+        link_ui::Cmd::StartMonoidLogin => {
+          let gen = login_cancel_gen.fetch_add(1) + 1
+          login_queue.update(fn(_q : Array[Int]) -> Array[Int] { [gen] })
+          let _ = login_wake.try_send(1)
+          let _ = emit_if_current_gen(world, gate, account_gen.load(), link_ui::Ev::MonoidLoginState(true, ""), emit)
+          return ()
+        }
+        link_ui::Cmd::CancelMonoidLogin => {
+          let _ = login_cancel_gen.fetch_add(1)
+          login_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
+          host_sub_box.with_lock(fn(_s : String) -> Unit {
+            active_challenge_req_id.store(0)
+          })
+          let cur_g = account_gen.load()
+          let _ = emit_if_current_gen(world, gate, cur_g, link_ui::Ev::MonoidLoginState(false, ""), emit)
+          let _ = emit_if_current_gen(world, gate, cur_g, link_ui::Ev::StatusNotice("已取消登录"), emit)
+          return ()
+        }
+        link_ui::Cmd::FailMonoidIdentityChallenge(req_id, err) => {
+          let mut matched = false
+          let mut cg = 0
+          host_sub_box.with_lock(fn(_s : String) -> Unit {
+            let pending_req = active_challenge_req_id.load()
+            if pending_req > 0 && req_id == pending_req {
+              matched = true
+              cg = active_challenge_gen.load()
+              active_challenge_req_id.store(0)
+            }
+          })
+          if matched {
+            let _ = emit_if_current_gen(world, gate, cg, link_ui::Ev::MonoidLoginState(false, err), emit)
+          }
+          return ()
+        }
+        _ => ()
+      }
+      // In embedded mode: skip redundant challenge when a verified session for this `monoid_sub`
+      // is already loaded (still emit `MonoidLoginState(false, "")` so busy never sticks);
+      // if signed out (`host_sub == ""`), stop cleanly at the login prompt.
+      match cmd {
+        link_ui::Cmd::PrepareMonoidIdentityNonce => {
+          let mut cur_tok = ""
+          let mut cur_gen = 0
+          ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+            cur_tok = quad.1
+            cur_gen = quad.3
+          })
+          let reopened = pages_opened.fetch_add(1) > 0
+          if embedded {
+            if cur_tok.length() > 0 {
+              if reopened {
+                tell_reopened_page_native(world, rctx, cur_gen, emit)
+              }
+              let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::MonoidLoginState(false, ""), emit)
+              return ()
+            }
+            let mut cur_sub = ""
+            host_sub_box.with_lock(fn(v : String) -> Unit { cur_sub = str_trim(v) })
+            if cur_sub.length() == 0 {
+              let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::MonoidLoginState(false, "请先在 Monoid 中登录"), emit)
+              let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::StatusNotice("请先在 Monoid 中登录"), emit)
+              return ()
+            }
+          }
+          match make_identity_challenge_native(world) {
+            Some((nonce, verifier)) => {
+              let mut issued_req = 0
+              host_sub_box.with_lock(fn(v : String) -> Unit {
+                if account_gen.load() != cur_gen {
+                  return ()
+                }
+                if embedded && str_trim(v).length() == 0 {
+                  return ()
+                }
+                active_challenge_gen.store(cur_gen)
+                issued_req = challenge_req_seq.fetch_add(1) + 1
+                active_challenge_req_id.store(issued_req)
+              })
+              if issued_req > 0 {
+                let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::MonoidIdentityChallenge(issued_req, nonce, verifier), emit)
+              }
+            }
+            None => {
+              let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::MonoidLoginState(false, "生成登录校验码失败"), emit)
+              let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::StatusNotice("生成登录校验码失败"), emit)
+            }
+          }
+          return ()
+        }
+        _ => ()
+      }
+      // Guarded embedded exchange: memory-only `host_sub_box` checks, unified `emit_if_current_gen`
+      // during sync, and CAS rollback + best-effort revoke on mid-sync account switch or logout.
+      match cmd {
+        link_ui::Cmd::ExchangeMonoidIdentity(id_tok, ver) => {
+          cmd_exec_mu.with_lock(fn(_u : Int) -> Unit {
+            let mut cur_url = ""
+            let mut cur_tok = ""
+            let mut cur_home = ""
+            ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+              cur_url = quad.0
+              cur_tok = quad.1
+              cur_home = quad.2
+            })
+            let my_gen = account_gen.load()
+            let cur_cfg = RelayConfig::{ base_url: cur_url, session_token: cur_tok, home_dir: cur_home, root_home_dir: root_home_dir }
+            let (_, committed) = exchange_monoid_identity_guarded_commit_v2_native(
+              world, cur_cfg, id_tok, ver, "", account_gen, my_gen, host_sub_box, embedded,
+              Some(ws_cfg_box), Some(pair_cancel_gen), Some(channels_ver),
+              Some(reauth_attempted), Some(committed_login_gen), Some(gate), Some(conn_sync), emit,
+            )
+            if committed {
+              host_sub_box.with_lock(fn(_s : String) -> Unit {
+                if active_challenge_gen.load() == my_gen {
+                  active_challenge_req_id.store(0)
+                }
+              })
+              let _ = ws_wake.try_send(1)
+            }
+          })
+          return ()
+        }
+        link_ui::Cmd::ExchangeMonoidIdentityFor(id_tok, ver, expected_sub) => {
+          cmd_exec_mu.with_lock(fn(_u : Int) -> Unit {
+            let mut cur_url = ""
+            let mut cur_tok = ""
+            let mut cur_home = ""
+            ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+              cur_url = quad.0
+              cur_tok = quad.1
+              cur_home = quad.2
+            })
+            let my_gen = account_gen.load()
+            let cur_cfg = RelayConfig::{ base_url: cur_url, session_token: cur_tok, home_dir: cur_home, root_home_dir: root_home_dir }
+            let (_, committed) = exchange_monoid_identity_guarded_commit_v2_native(
+              world, cur_cfg, id_tok, ver, expected_sub, account_gen, my_gen, host_sub_box, embedded,
+              Some(ws_cfg_box), Some(pair_cancel_gen), Some(channels_ver),
+              Some(reauth_attempted), Some(committed_login_gen), Some(gate), Some(conn_sync), emit,
+            )
+            if committed {
+              host_sub_box.with_lock(fn(_s : String) -> Unit {
+                if active_challenge_gen.load() == my_gen {
+                  active_challenge_req_id.store(0)
+                }
+              })
+              let _ = ws_wake.try_send(1)
+            }
+          })
+          return ()
+        }
+        link_ui::Cmd::RefreshAll => {
+          let mut signed_out = true
+          let mut cur_gen = 0
+          ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+            signed_out = quad.1.length() == 0
+            cur_gen = quad.3
+          })
+          // Retrying after a local file would not load means reading it again, not asking the service.
+          if signed_out && boot_held.load() != 0 {
+            let mut sub = ""
+            host_sub_box.with_lock(fn(v : String) -> Unit { sub = v })
+            let (_, fault) = load_boot_config_internal_native(
+              world, root_home_dir, server_override, "", default_server_url, embedded, sub,
+            )
+            if fault.holds_retry_page() {
+              let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::IdentityGateError(identity_fault_message(.LocalFile)), emit)
+              return ()
+            }
+            boot_held.store(0)
+            let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::HydrateAccount("", "", 0L, false, false), emit)
+            match fault {
+              BootFault::LastSignIn(_) => {
+                let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::MonoidLoginState(false, LAST_SIGN_IN_UNREADABLE), emit)
+              }
+              _ => ()
+            }
+            return ()
+          }
+          exec_refresh_all_native(world, rctx, false, emit)
+          return ()
+        }
+        _ => ()
+      }
+      let is_auth_cmd = match cmd {
+        link_ui::Cmd::SwitchAccount(_) |
+        link_ui::Cmd::LoginAccount(_, _) |
+        link_ui::Cmd::LoginWithHandle(_, _) |
+        link_ui::Cmd::RegisterAccount(_, _) |
+        link_ui::Cmd::RegisterWithHandle(_, _, _, _) |
+        link_ui::Cmd::StartMonoidLogin => true
+        _ => false
+      }
+      cmd_exec_mu.with_lock(fn(_u : Int) -> Unit {
+        let mut cur_url = ""
+        let mut cur_tok = ""
+        let mut cur_home = ""
+        let mut cur_gen = 0
+        ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+          cur_url = quad.0
+          cur_tok = quad.1
+          cur_home = quad.2
+          cur_gen = quad.3
+        })
+        let is_switch = match cmd {
+          link_ui::Cmd::SwitchAccount(_) => true
+          _ => false
+        }
+        if is_switch {
+          host_sub_box.with_lock(fn(_s : String) -> Unit {
+            cur_gen = advance_account_gen_locked(
+              account_gen,
+              Some(conn_sync),
+              Some(ws_cfg_box),
+              Some(pair_cancel_gen),
+              cur_url,
+              "",
+              "",
+              false,
+              true,
+            )
+          })
+        }
+        let step_emit = if is_auth_cmd && !embedded {
+          emit
+        } else {
+          fn(ev : link_ui::Ev) -> Unit {
+            let _ = emit_if_current_gen(world, gate, cur_gen, ev, emit)
+          }
+        }
+        let active_cfg = handle_cmd_native_step_opts(
+          world,
+          RelayConfig::{ base_url: cur_url, session_token: cur_tok, home_dir: cur_home, root_home_dir: root_home_dir },
+          cmd,
+          embedded,
+          step_emit,
+        )
+        if is_switch || active_cfg.base_url != cur_url || active_cfg.session_token != cur_tok || active_cfg.home_dir != cur_home {
+          host_sub_box.with_lock(fn(_s : String) -> Unit {
+            // Abort commit if a concurrent host account change already superseded `cur_gen`.
+            if account_gen.load() != cur_gen {
+              return ()
+            }
+            if is_switch {
+              ws_cfg_box.update(fn(_old : (String, String, String, Int)) -> (String, String, String, Int) {
+                (active_cfg.base_url, active_cfg.session_token, active_cfg.home_dir, cur_gen)
+              })
+              let _ = ws_wake.try_send(1)
+            } else {
+              let _ = advance_account_gen_locked(
+                account_gen,
+                Some(conn_sync),
+                Some(ws_cfg_box),
+                Some(pair_cancel_gen),
+                active_cfg.base_url,
+                active_cfg.session_token,
+                active_cfg.home_dir,
+                active_cfg.session_token.length() == 0,
+                true,
+              )
+            }
+          })
+        }
+        let _ = channels_ver.fetch_add(1)
+      })
+    })
+  })
+
+  // 2. Face-to-face pairing worker loop
+  spawn(s, fn() -> Unit {
+    while ws_stop.load() == 0 {
+      let mut next_task : Option[(Int, Int, link_ui::PairMode, String)] = None
+      pair_queue.update(fn(q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] {
+        if q.length() > 0 {
+          next_task = Some(q[q.length() - 1])
+        }
+        []
+      })
+      match next_task {
+        Some((gen, kind, mode, raw_code)) => {
+          if gen == pair_cancel_gen.load() {
+            let mut p_url = ""
+            let mut p_tok = ""
+            let mut p_home = ""
+            let mut p_gen = 0
+            ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+              p_url = quad.0
+              p_tok = quad.1
+              p_home = quad.2
+              p_gen = quad.3
+            })
+            let pcfg = RelayConfig::{ base_url: p_url, session_token: p_tok, home_dir: p_home, root_home_dir: root_home_dir }
+            let p_emit = fn(ev : link_ui::Ev) -> Unit {
+              let _ = emit_if_current_gen(world, gate, p_gen, ev, fn(e : link_ui::Ev) -> Unit {
+                if gen == pair_cancel_gen.load() {
+                  ctx.emit(e)
+                }
+              })
+            }
+            if kind == 0 {
+              start_face_to_face_pair_cancellable_native(world, pcfg, mode, state_mu, pair_cancel_gen, gen, p_emit)
+              let _ = channels_ver.fetch_add(1)
+            } else if kind == 1 {
+              join_face_to_face_pair_cancellable_native(world, pcfg, raw_code, mode, state_mu, pair_cancel_gen, gen, p_emit)
+              let _ = channels_ver.fetch_add(1)
+            } else {
+              let scan_res = link_keystore::scan_qr_code()
+              handle_scanned_qr_result_cancellable_native(world, pcfg, scan_res, mode, state_mu, pair_cancel_gen, gen, p_emit)
+              let _ = channels_ver.fetch_add(1)
+            }
+          }
+        }
+        None => {
+          match pair_wake.recv() {
+            Some(_) => ()
+            None => break
+          }
+        }
+      }
+    }
+  })
+
+  // 3. Standalone browser PKCE login loop (skipped when embedded in Monoid)
+  if !embedded {
+    spawn(s, fn() -> Unit {
+      while ws_stop.load() == 0 {
+        let mut next_gen : Option[Int] = None
+        login_queue.update(fn(q : Array[Int]) -> Array[Int] {
+          if q.length() > 0 {
+            next_gen = Some(q[q.length() - 1])
+          }
+          []
+        })
+        match next_gen {
+          Some(gen) => {
+            if gen == login_cancel_gen.load() {
+              match monoid_pkce_browser_login_cancellable_native(world, monoid_cloud_origin, 180L, login_cancel_gen, gen, fn(ev : link_ui::Ev) -> Unit {
+                if gen == login_cancel_gen.load() {
+                  ctx.emit(ev)
+                }
+              }) {
+                Ok((id_tok, ver)) => {
+                  let mut ex_url = ""
+                  ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+                    ex_url = quad.0
+                  })
+                  match exchange_monoid_identity_http_native(world, ex_url, id_tok, ver) {
+                    Ok(resp_body) => {
+                      let _ = commit_standalone_pkce_login_native(
+                        world,
+                        cmd_exec_mu,
+                        host_sub_box,
+                        account_gen,
+                        login_cancel_gen,
+                        gen,
+                        conn_sync,
+                        ws_cfg_box,
+                        pair_cancel_gen,
+                        channels_ver,
+                        root_home_dir,
+                        ex_url,
+                        resp_body,
+                        fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+                      )
+                    }
+                    Err(e) => {
+                      if gen == login_cancel_gen.load() && ws_stop.load() == 0 {
+                        ctx.emit(link_ui::Ev::MonoidLoginState(false, e))
+                        ctx.emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
+                        ctx.emit(link_ui::Ev::StatusNotice("用 Monoid 登录失败：" + e))
+                      }
+                    }
+                  }
+                }
+                Err(e) => {
+                  if gen == login_cancel_gen.load() && ws_stop.load() == 0 {
+                    ctx.emit(link_ui::Ev::MonoidLoginState(false, e))
+                    ctx.emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
+                    ctx.emit(link_ui::Ev::StatusNotice("用 Monoid 登录失败：" + e))
+                  }
+                }
+              }
+            }
+          }
+          None => {
+            match login_wake.recv() {
+              Some(_) => ()
+              None => break
+            }
+          }
+        }
+      }
+    })
+  }
+
+  // 4. `/v1/ws` push loop (strict `auth_ok`, ping/pong liveness, independent grace watchdog).
+  spawn(s, fn() -> Unit {
+    run_v1_ws_loop_managed_native(
+      world,
+      ws_cfg_box,
+      account_gen,
+      ws_stop,
+      state_mu,
+      channels_ver,
+      Some(gate),
+      Some(ws_wake),
+      Some(ws_reconnect_now),
+      Some(wake_probe_flag),
+      eff_conn_cfg,
+      fn(my_gen : Int) -> Unit {
+        if ws_stop.load() == 0 && account_gen.load() == my_gen {
+          dispatch_conn_input(
+            world,
+            rctx,
+            ConnInput::WsAuthed(my_gen),
+            fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+          )
+        }
+      },
+      fn(my_gen : Int) -> Unit {
+        if ws_stop.load() == 0 && account_gen.load() == my_gen {
+          dispatch_conn_input(
+            world,
+            rctx,
+            ConnInput::WsDropped(my_gen, clock_now_ms(world)),
+            fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+          )
+        }
+      },
+      fn(my_gen : Int) -> Unit {
+        if ws_stop.load() == 0 && account_gen.load() == my_gen {
+          dispatch_conn_input(
+            world,
+            rctx,
+            ConnInput::WsAuthRejected(my_gen),
+            fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+          )
+        }
+      },
+      fn(ev : link_ui::Ev) -> Unit {
+        ctx.emit(ev)
+      },
+    )
+  })
+
+  // 4b. Independent offline-grace watchdog thread (blocks on `grace_wake` when healthy or signed out;
+  // fires `GraceTimerFired` promptly even when `ws_connect`/TLS handshake hangs past `offline_grace_ms`).
+  spawn(s, fn() -> Unit {
+    while ws_stop.load() == 0 {
+      let mut pending_gen = -1
+      let mut down_since = 0L
+      let mut fired = false
+      conn_box.with_lock(fn(m : ConnMachine) -> Unit {
+        if !m.ws_authed && m.down_since_ms > 0L && !m.grace_fired {
+          pending_gen = m.gen
+          down_since = m.down_since_ms
+          fired = m.grace_fired
+        }
+      })
+      if pending_gen < 0 || fired || down_since <= 0L {
+        match grace_wake.recv() {
+          Some(_) => continue
+          None => break
+        }
+      }
+      let now = clock_now_ms(world)
+      let elapsed = now - down_since
+      if elapsed >= eff_conn_cfg.offline_grace_ms {
+        dispatch_conn_input(
+          world,
+          rctx,
+          ConnInput::GraceTimerFired(pending_gen, now),
+          fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+        )
+        continue
+      }
+      let rem = eff_conn_cfg.offline_grace_ms - elapsed
+      let slice = if rem > 50L { 50 } else if rem > 0L { rem.to_int() } else { 1 }
+      sleep_ms(world, slice)
+    }
+  })
+
+  let boot_gen = account_gen.load()
+  let boot_emit = fn(ev : link_ui::Ev) -> Unit {
+    let _ = emit_if_current_gen(world, gate, boot_gen, ev, fn(e : link_ui::Ev) -> Unit {
+      ctx.emit(e)
+    })
+  }
+  if boot_fault.holds_retry_page() {
+    // (nothing has been asked of the network yet)
+    boot_emit(link_ui::Ev::IdentityGateError(identity_fault_message(.LocalFile)))
+  } else if embedded && init_sub.length() == 0 {
+    boot_emit(link_ui::Ev::MonoidLoginState(false, "请先在 Monoid 中登录"))
+  } else if cfg.session_token.length() > 0 {
+    if embedded {
+      let _ = hydrate_local_cache_native(world, cfg, init_sub, boot_emit)
+    }
+    refresh_now_gen.store(boot_gen)
+    let _ = sync_retry_wake.try_send(1)
+  } else {
+    match boot_fault {
+      BootFault::LastSignIn(_) => boot_emit(link_ui::Ev::MonoidLoginState(false, LAST_SIGN_IN_UNREADABLE))
+      _ => ()
+    }
+  }
+
+  (worker, handle)
+}

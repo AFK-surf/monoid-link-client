@@ -1,0 +1,3966 @@
+// Real v1.1 wire protocol helpers, 0600 atomic persistence, CBOR/crypto parity,
+// DeviceActor HTTP PoP signing, backup key derivation, and channel/roster verification
+// for native clients. Uses the same storage, crypto, and PoP wire formats as the CLI
+// byte-for-byte without any Web/CLI-shell dependency.
+// Zero-resident rule: `R_backup`, `sk_recovery`, and `sk_backup_box` are NEVER persisted.
+
+import "base64"
+import "cbor"
+import "crypto"
+import "fs"
+import "hpke"
+import "json"
+import "link_core"
+import "rand"
+import "uuid"
+
+// Exact v1.1 domain separation tags (do not alter; changing breaks wire compatibility)
+pub let TAG_PERSON_GENESIS : String = "monoid.link/person-genesis/v1\u{0}"
+pub let TAG_PERSON_ENTRY : String = "monoid.link/person-entry/v1\u{0}"
+pub let TAG_BACKUP_RECOVERY : String = "monoid.link/backup-kdf/v1/recovery"
+pub let TAG_BACKUP_BOX : String = "monoid.link/backup-kdf/v1/box"
+pub let TAG_ROSTER_ENTRY : String = "monoid.link/roster-entry/v1\u{0}"
+pub let TAG_EPOCH_BOX : String = "monoid.link/epoch-box/v1\u{0}"
+pub let TAG_ENVELOPE_SIG : String = "monoid.link/envelope-sig/v1\u{0}"
+pub let TAG_SENDER_TAG : String = "monoid.link/sender-tag/v1\u{0}"
+pub let TAG_POP_HTTP : String = "monoid.link/pop-http/v1\u{0}"
+pub let TAG_REDEEM_AUTH : String = "monoid.link/redeem-auth/v1"
+pub let TAG_INVITE_SIGN : String = "monoid.link/invite-sign/v1"
+pub let TAG_ADMISSION_CERT : String = "monoid.link/admission-cert/v1\u{0}"
+pub let TAG_FRIENDSHIP : String = "monoid.link/friendship/v1\u{0}"
+pub let TAG_APPROVAL_DECISION : String = "monoid.link/approval-decision/v1\u{0}"
+pub let TAG_SAFETY_NUMBER : String = "monoid.link/safety-number/v1\u{0}"
+
+pub let PROTO_VERSION : Int = 1
+pub let TOKEN_PREFIX : String = "mlk1_"
+pub let TOKEN_KIND_CHAT : Int = 1
+pub let CHAT_TOKEN_BYTES : Int = 139
+pub let DEFAULT_LINK_TTL_MS : Int64 = 3600000L
+pub let EPOCH_SUITE_X25519 : Int = 1
+pub let MODE_DIR_PRIVATE : Int = 448   // 0o700
+pub let MODE_FILE_PRIVATE : Int = 384  // 0o600
+pub let PERM_MASK_9BIT : Int = 511     // 0o777
+pub let PREVIEW_TRUNCATED_SUFFIX : String = "…[truncated]"
+
+// ============================================================
+// Byte, Encoding, JSON, UUID, String & URL Helpers
+// ============================================================
+
+pub fn b64url_encode(b : Bytes) -> String {
+  base64::url_encode_no_pad(b)
+}
+
+pub fn b64url_decode(s : String) -> Result[Bytes, String] {
+  match base64::url_decode_no_pad(s) {
+    Ok(b) => Ok(b)
+    Err(_) => Err("invalid unpadded base64url encoding")
+  }
+}
+
+pub fn b64_decode_or_empty(s : String) -> Bytes {
+  if s.length() == 0 {
+    return Bytes::new(0)
+  }
+  match b64url_decode(s) {
+    Ok(b) => b
+    Err(_) => Bytes::new(0)
+  }
+}
+
+pub fn bytes_eq(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut diff = 0
+  for i in 0..<a.length() {
+    diff = diff | (a[i].to_int() ^ b[i].to_int())
+  }
+  diff == 0
+}
+
+pub fn bytes_cat(a : Bytes, b : Bytes) -> Bytes {
+  let out = Bytes::new(a.length() + b.length())
+  a.blit_to(out, 0, 0, a.length())
+  b.blit_to(out, 0, a.length(), b.length())
+  out
+}
+
+pub fn bytes_cat_many(parts : Array[Bytes]) -> Bytes {
+  let mut total = 0
+  for i in 0..<parts.length() {
+    total = total + parts[i].length()
+  }
+  let out = Bytes::new(total)
+  let mut off = 0
+  for i in 0..<parts.length() {
+    let p = parts[i]
+    p.blit_to(out, 0, off, p.length())
+    off = off + p.length()
+  }
+  out
+}
+
+pub fn zeros(n : Int) -> Bytes {
+  Bytes::new(n)
+}
+
+pub fn is_all_zero(b : Bytes) -> Bool {
+  let mut acc = 0
+  for i in 0..<b.length() {
+    acc = acc | b[i].to_int()
+  }
+  acc == 0
+}
+
+pub fn wipe_bytes(b : Bytes) -> Unit {
+  for i in 0..<b.length() {
+    b[i] = (0).to_byte()
+  }
+}
+
+pub fn u64_be(n : UInt64) -> Bytes {
+  let out = Bytes::new(8)
+  out[0] = ((n >> 56) & 255UL).to_int().to_byte()
+  out[1] = ((n >> 48) & 255UL).to_int().to_byte()
+  out[2] = ((n >> 40) & 255UL).to_int().to_byte()
+  out[3] = ((n >> 32) & 255UL).to_int().to_byte()
+  out[4] = ((n >> 24) & 255UL).to_int().to_byte()
+  out[5] = ((n >> 16) & 255UL).to_int().to_byte()
+  out[6] = ((n >> 8) & 255UL).to_int().to_byte()
+  out[7] = (n & 255UL).to_int().to_byte()
+  out
+}
+
+pub fn sha256_hex_lower(b : Bytes) -> String {
+  crypto::sha256_hex(b)
+}
+
+pub fn random_bytes_or_err(w : World, n : Int) -> Result[Bytes, String] {
+  match rand::random_bytes(w, n) {
+    Ok(b) => Ok(b)
+    Err(e) => Err("csprng error: " + e.message)
+  }
+}
+
+pub fn new_uuid_v4(w : World) -> Result[String, String] {
+  let raw = random_bytes_or_err(w, 16)?
+  match uuid::Uuid::from_random_bytes_v4(raw) {
+    Ok(u) => Ok(u.to_hyphenated())
+    Err(_) => Err("failed to generate uuid v4")
+  }
+}
+
+pub fn uuid_to_bytes(s : String) -> Result[Bytes, String] {
+  match uuid::Uuid::parse(s) {
+    Ok(u) => Ok(u.to_bytes())
+    Err(_) => Err("invalid uuid: " + s)
+  }
+}
+
+pub fn bytes_to_uuid(b : Bytes) -> Result[String, String] {
+  match uuid::Uuid::from_bytes(b) {
+    Ok(u) => Ok(u.to_hyphenated())
+    Err(_) => Err("invalid 16-byte uuid")
+  }
+}
+
+pub fn json_stringify_or_empty(v : json::Json) -> String {
+  match json::stringify(v) {
+    Ok(s) => s
+    Err(_) => "{}"
+  }
+}
+
+pub fn json_parse_or_err(s : String) -> Result[json::Json, String] {
+  match json::parse(s) {
+    Ok(v) => Ok(v)
+    Err(e) => Err("json parse failed: " + e.to_string())
+  }
+}
+
+pub fn json_str_array(arr : Array[String]) -> json::Json {
+  let out : Array[json::Json] = []
+  for i in 0..<arr.length() {
+    out.push(json::Json::str(arr[i]))
+  }
+  json::Json::arr(out)
+}
+
+pub fn parse_i64(s : String) -> Result[Int64, String] {
+  if s.length() == 0 {
+    return Err("empty integer")
+  }
+  let mut idx = 0
+  let mut neg = false
+  if s.code_unit_at(0) == 45 {
+    neg = true
+    idx = 1
+  } else if s.code_unit_at(0) == 43 {
+    idx = 1
+  }
+  if idx >= s.length() {
+    return Err("invalid integer: " + s)
+  }
+  let mut acc = 0L
+  while idx < s.length() {
+    let c = s.code_unit_at(idx)
+    if c < 48 || c > 57 {
+      return Err("invalid integer: " + s)
+    }
+    acc = acc * 10L + (c - 48).to_int64()
+    idx = idx + 1
+  }
+  Ok(if neg { 0L - acc } else { acc })
+}
+
+pub fn str_starts_with(s : String, prefix : String) -> Bool {
+  if prefix.length() > s.length() {
+    return false
+  }
+  for i in 0..<prefix.length() {
+    if s.code_unit_at(i) != prefix.code_unit_at(i) {
+      return false
+    }
+  }
+  true
+}
+
+pub fn str_contains(haystack : String, needle : String) -> Bool {
+  if needle.length() == 0 {
+    return true
+  }
+  if needle.length() > haystack.length() {
+    return false
+  }
+  let limit = haystack.length() - needle.length() + 1
+  for i in 0..<limit {
+    let mut ok = true
+    for j in 0..<needle.length() {
+      if haystack.code_unit_at(i + j) != needle.code_unit_at(j) {
+        ok = false
+        break
+      }
+    }
+    if ok {
+      return true
+    }
+  }
+  false
+}
+
+pub fn str_index_of_byte(s : String, b : Int) -> Int {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == b {
+      return i
+    }
+  }
+  -1
+}
+
+pub fn str_trim_trailing_slash(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && s.code_unit_at(end - 1) == 47 {
+    end = end - 1
+  }
+  s.slice(0, end)
+}
+
+pub fn str_trim(s : String) -> String {
+  let mut start = 0
+  while start < s.length() {
+    let c = s.code_unit_at(start)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      start = start + 1
+    } else {
+      break
+    }
+  }
+  let mut end = s.length()
+  while end > start {
+    let c = s.code_unit_at(end - 1)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  s.slice(start, end)
+}
+
+pub fn join_path(dir : String, name : String) -> String {
+  if dir.length() == 0 {
+    return name
+  }
+  let d = str_trim_trailing_slash(dir)
+  if d.length() == 0 {
+    "/" + name
+  } else {
+    d + "/" + name
+  }
+}
+
+pub fn ascii_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 97 && c <= 122 {
+      sb.write_byte((c - 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+pub fn push_unique_str(arr : Array[String], s : String) -> Unit {
+  if s.length() == 0 {
+    return ()
+  }
+  for i in 0..<arr.length() {
+    if arr[i] == s {
+      return ()
+    }
+  }
+  arr.push(s)
+}
+
+pub fn extract_query_param(raw_url : String, key : String) -> String {
+  let hash_idx = str_index_of_byte(raw_url, 35)
+  let no_frag = if hash_idx >= 0 { raw_url.slice(0, hash_idx) } else { raw_url }
+  let q_idx = str_index_of_byte(no_frag, 63)
+  if q_idx < 0 || q_idx + 1 >= no_frag.length() {
+    return ""
+  }
+  let qs = no_frag.slice(q_idx + 1, no_frag.length())
+  let prefix = key + "="
+  let mut start = 0
+  while start < qs.length() {
+    let mut end = start
+    while end < qs.length() && qs.code_unit_at(end) != 38 {
+      end = end + 1
+    }
+    let part = qs.slice(start, end)
+    if str_starts_with(part, prefix) {
+      return part.slice(prefix.length(), part.length())
+    }
+    start = end + 1
+  }
+  ""
+}
+
+pub fn extract_invite_token_from_url(raw_url : String) -> String {
+  let q_tok = extract_query_param(raw_url, "token")
+  if q_tok.length() > 0 {
+    return str_trim(q_tok)
+  }
+  let hash_idx = str_index_of_byte(raw_url, 35)
+  let no_frag = if hash_idx >= 0 { raw_url.slice(0, hash_idx) } else { raw_url }
+  let q_idx = str_index_of_byte(no_frag, 63)
+  let base = if q_idx >= 0 { no_frag.slice(0, q_idx) } else { no_frag }
+  let prefix = "monoidlink://friend/"
+  if str_starts_with(base, prefix) {
+    return str_trim(base.slice(prefix.length(), base.length()))
+  }
+  str_trim(base)
+}
+
+pub fn extract_invite_id_from_url(raw_url : String) -> String {
+  let q_id = extract_query_param(raw_url, "invite_id")
+  if q_id.length() > 0 {
+    return str_trim(q_id)
+  }
+  if extract_query_param(raw_url, "token").length() > 0 {
+    let hash_idx = str_index_of_byte(raw_url, 35)
+    let no_frag = if hash_idx >= 0 { raw_url.slice(0, hash_idx) } else { raw_url }
+    let q_idx = str_index_of_byte(no_frag, 63)
+    let base = if q_idx >= 0 { no_frag.slice(0, q_idx) } else { no_frag }
+    let prefix = "monoidlink://friend/"
+    if str_starts_with(base, prefix) {
+      return str_trim(base.slice(prefix.length(), base.length()))
+    }
+  }
+  ""
+}
+
+pub fn count_utf8_scalars(s : String) -> Int {
+  let bytes = s.to_bytes()
+  let mut i = 0
+  let mut count = 0
+  while i < bytes.length() {
+    let b0 = bytes[i].to_int()
+    if b0 < 0x80 {
+      count = count + 1
+      i = i + 1
+    } else if (b0 & 0xe0) == 0xc0 && i + 1 < bytes.length() {
+      count = count + 1
+      i = i + 2
+    } else if (b0 & 0xf0) == 0xe0 && i + 2 < bytes.length() {
+      count = count + 1
+      i = i + 3
+    } else if (b0 & 0xf8) == 0xf0 && i + 3 < bytes.length() {
+      count = count + 1
+      i = i + 4
+    } else {
+      i = i + 1
+    }
+  }
+  count
+}
+
+pub fn strip_bidi_and_controls(s : String) -> String {
+  let bytes = s.to_bytes()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < bytes.length() {
+    let b0 = bytes[i].to_int()
+    if b0 < 0x80 {
+      if b0 >= 0x20 && b0 != 0x7f {
+        sb.write_byte(b0.to_byte())
+      }
+      i = i + 1
+    } else if (b0 & 0xe0) == 0xc0 && i + 1 < bytes.length() {
+      let b1 = bytes[i + 1].to_int()
+      let cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+      if cp > 0x9f {
+        sb.write_byte(b0.to_byte())
+        sb.write_byte(b1.to_byte())
+      }
+      i = i + 2
+    } else if (b0 & 0xf0) == 0xe0 && i + 2 < bytes.length() {
+      let b1 = bytes[i + 1].to_int()
+      let b2 = bytes[i + 2].to_int()
+      let cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+      let is_bidi = cp == 0x200e || cp == 0x200f ||
+        (cp >= 0x202a && cp <= 0x202e) ||
+        (cp >= 0x2066 && cp <= 0x2069)
+      if !is_bidi {
+        sb.write_byte(b0.to_byte())
+        sb.write_byte(b1.to_byte())
+        sb.write_byte(b2.to_byte())
+      }
+      i = i + 3
+    } else if (b0 & 0xf8) == 0xf0 && i + 3 < bytes.length() {
+      sb.write_byte(bytes[i])
+      sb.write_byte(bytes[i + 1])
+      sb.write_byte(bytes[i + 2])
+      sb.write_byte(bytes[i + 3])
+      i = i + 4
+    } else {
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+pub fn sanitize_preview_text_proto(s : String, max_codepoints : Int) -> String {
+  let cleaned = strip_bidi_and_controls(s)
+  let bytes = cleaned.to_bytes()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let mut count = 0
+  while i < bytes.length() && count < max_codepoints {
+    let b0 = bytes[i].to_int()
+    if b0 < 0x80 {
+      sb.write_byte(b0.to_byte())
+      count = count + 1
+      i = i + 1
+    } else if (b0 & 0xe0) == 0xc0 && i + 1 < bytes.length() {
+      sb.write_byte(bytes[i])
+      sb.write_byte(bytes[i + 1])
+      count = count + 1
+      i = i + 2
+    } else if (b0 & 0xf0) == 0xe0 && i + 2 < bytes.length() {
+      sb.write_byte(bytes[i])
+      sb.write_byte(bytes[i + 1])
+      sb.write_byte(bytes[i + 2])
+      count = count + 1
+      i = i + 3
+    } else if (b0 & 0xf8) == 0xf0 && i + 3 < bytes.length() {
+      sb.write_byte(bytes[i])
+      sb.write_byte(bytes[i + 1])
+      sb.write_byte(bytes[i + 2])
+      sb.write_byte(bytes[i + 3])
+      count = count + 1
+      i = i + 4
+    } else {
+      i = i + 1
+    }
+  }
+  sb.to_string()
+}
+
+pub struct ProtoPreviewField {
+  pub label : String
+  pub value : String
+  pub source : String
+}
+
+pub fn sanitize_app_preview_fields(fields : Array[ProtoPreviewField]) -> Result[Array[ProtoPreviewField], String] {
+  if fields.length() > 16 {
+    return Err("invalid_preview: preview exceeds 16 fields")
+  }
+  let out : Array[ProtoPreviewField] = []
+  for i in 0..<fields.length() {
+    let f = fields[i]
+    let src = if f.source == "app_fact" { "app_fact" } else { "agent_arg" }
+    let clean_label = strip_bidi_and_controls(f.label)
+    let clean_val = strip_bidi_and_controls(f.value)
+    let label_len = count_utf8_scalars(clean_label)
+    let val_len = count_utf8_scalars(clean_val)
+    if label_len > 64 {
+      return Err("invalid_preview: field label exceeds 64 Unicode scalars")
+    }
+    if src == "app_fact" {
+      if val_len > 512 {
+        return Err("invalid_preview: app_fact field exceeds length cap")
+      }
+      out.push(ProtoPreviewField::{ label: clean_label, value: clean_val, source: src })
+    } else {
+      let final_val = if val_len > 512 {
+        sanitize_preview_text_proto(clean_val, 500) + PREVIEW_TRUNCATED_SUFFIX
+      } else {
+        clean_val
+      }
+      out.push(ProtoPreviewField::{ label: clean_label, value: final_val, source: src })
+    }
+  }
+  Ok(out)
+}
+
+pub fn compute_safety_number(root_a : Bytes, root_b : Bytes) -> Result[String, String] {
+  if root_a.length() != 32 || root_b.length() != 32 {
+    return Err("root_id must be 32 bytes")
+  }
+  let mut a_lt_b = false
+  for i in 0..<32 {
+    if root_a[i].to_int() < root_b[i].to_int() {
+      a_lt_b = true
+      break
+    } else if root_a[i].to_int() > root_b[i].to_int() {
+      a_lt_b = false
+      break
+    }
+  }
+  let min_r = if a_lt_b { root_a } else { root_b }
+  let max_r = if a_lt_b { root_b } else { root_a }
+  let digest = crypto::sha256(bytes_cat_many([
+    TAG_SAFETY_NUMBER.to_bytes(),
+    min_r,
+    max_r,
+  ]))
+  let raw = match crypto::hkdf_sha256(Bytes::new(0), digest, "digits".to_bytes(), 60) {
+    Ok(b) => b
+    Err(_) => return Err("safety number HKDF failed")
+  }
+  let sb = StringBuilder::new()
+  for g in 0..<12 {
+    if g > 0 {
+      sb.write_char(' ')
+    }
+    let off = g * 5
+    let mut acc = 0UL
+    for j in 0..<5 {
+      acc = (acc << 8) | raw[off + j].to_int().to_int64().to_uint64()
+    }
+    let chunk = acc % 100000UL
+    let mut div = 10000UL
+    for _ in 0..<5 {
+      let d = ((chunk / div) % 10UL).to_int()
+      sb.write_byte((48 + d).to_byte())
+      div = div / 10UL
+    }
+  }
+  Ok(sb.to_string())
+}
+
+// ============================================================
+// 0600 Atomic Persistence (Zero Resident Backup Secret)
+// ============================================================
+
+pub fn resolve_home_dir(w : World) -> String {
+  match env_get(w, "MONOID_LINK_HOME") {
+    Some(v) => if v.length() > 0 { return v }
+    None => ()
+  }
+  match env_get(w, "HOME") {
+    Some(h) => if h.length() > 0 { join_path(h, ".monoid-link") } else { ".monoid-link" }
+    None => ".monoid-link"
+  }
+}
+
+pub fn ensure_private_dir(w : World, dir : String) -> Result[Unit, String] {
+  if !fs_exists(w, dir) {
+    if !fs_mkdir_p(w, dir) {
+      return Err("failed to create home dir: " + dir)
+    }
+    match fs::open_dir(w, dir) {
+      Ok(d) => {
+        let _ = fs::dir_set_permissions(w, d, MODE_DIR_PRIVATE.to_int64())
+        let _ = fs::dir_close(w, d)
+      }
+      Err(_) => ()
+    }
+  }
+  Ok(())
+}
+
+pub fn assert_file_mode_0600(w : World, path : String) -> Result[Unit, String] {
+  if fs::is_windows() {
+    return Ok(())
+  }
+  let meta = match fs::lstat(w, path) {
+    Ok(m) => m
+    Err(e) => return Err("lstat failed on " + path + ": " + e.message)
+  }
+  let perms = meta.mode & PERM_MASK_9BIT
+  if perms != MODE_FILE_PRIVATE {
+    return Err("SECURITY_PERM_VIOLATION: expected mode 0600 on " + path +
+      ", got octal mode bits " + perms.to_string())
+  }
+  Ok(())
+}
+
+// Module-level monotonic sequence for unique atomic temp filenames within the same millisecond.
+let LOCAL_TMP_SEQ : AtomicInt = AtomicInt::new(0)
+// Narrow lock serializing ALL pure local state file I/O and RMW (NEVER held across HTTP/WS!).
+let LOCAL_STATE_IO_MU : Mutex[Int] = Mutex::new(0)
+
+pub enum JsonRmwOp {
+  Keep
+  Write(json::Json)
+  Delete
+}
+
+fn write_secret_file_0600_unlocked(w : World, path : String, data : Bytes) -> Result[Unit, String] {
+  let seq = LOCAL_TMP_SEQ.fetch_add(1)
+  let tmp = path + ".tmp." + (clock_now_ms(w)).to_string() + "." + seq.to_string()
+  let opts = fs::OpenOptions::{
+    read: true,
+    write: true,
+    append: false,
+    truncate: true,
+    create: true,
+    create_new: false,
+    mode: MODE_FILE_PRIVATE,
+    nofollow: true,
+    nonblock: false,
+  }
+  let f = match fs::open(w, tmp, opts) {
+    Ok(file) => file
+    Err(e) => return Err("open temp secret file failed: " + e.message)
+  }
+  if !fs::is_windows() {
+    match fs::file_set_permissions(w, f, MODE_FILE_PRIVATE) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = fs::close(w, f)
+        let _ = fs::remove_file(w, tmp)
+        return Err("chmod 0600 failed on temp file: " + e.message)
+      }
+    }
+  }
+  match fs::write_all(w, f, data) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::close(w, f)
+      let _ = fs::remove_file(w, tmp)
+      return Err("write temp secret file failed: " + e.message)
+    }
+  }
+  let _ = fs::close(w, f)
+  match fs::rename(w, tmp, path) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = fs::remove_file(w, tmp)
+      return Err("atomic rename failed: " + e.message)
+    }
+  }
+  assert_file_mode_0600(w, path)
+}
+
+pub fn write_secret_file_0600(w : World, path : String, data : Bytes) -> Result[Unit, String] {
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    res = write_secret_file_0600_unlocked(w, path, data)
+  })
+  res
+}
+
+pub fn state_file_path(home_dir : String, name : String) -> String {
+  join_path(home_dir, name + ".json")
+}
+
+fn load_json_state_checked_unlocked(w : World, home_dir : String, name : String) -> Result[Option[json::Json], String] {
+  if home_dir.length() == 0 {
+    return Ok(None)
+  }
+  let path = state_file_path(home_dir, name)
+  if !fs_exists(w, path) {
+    return Ok(None)
+  }
+  assert_file_mode_0600(w, path)?
+  let raw = match fs_read_bytes(w, path) {
+    Ok(b) => b
+    Err(e) => return Err("read failed (" + path + "): " + e)
+  }
+  let parsed = json_parse_or_err(raw.to_string())?
+  Ok(Some(parsed))
+}
+
+pub fn load_json_state_checked(w : World, home_dir : String, name : String) -> Result[Option[json::Json], String] {
+  let mut res : Result[Option[json::Json], String] = Ok(None)
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    res = load_json_state_checked_unlocked(w, home_dir, name)
+  })
+  res
+}
+
+fn save_json_state_unlocked(w : World, home_dir : String, name : String, v : json::Json) -> Result[Unit, String] {
+  if home_dir.length() == 0 {
+    return Err("empty home_dir")
+  }
+  ensure_private_dir(w, home_dir)?
+  let path = state_file_path(home_dir, name)
+  let s = json_stringify_or_empty(v) + "\n"
+  write_secret_file_0600_unlocked(w, path, s.to_bytes())
+}
+
+pub fn save_json_state(w : World, home_dir : String, name : String, v : json::Json) -> Result[Unit, String] {
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    res = save_json_state_unlocked(w, home_dir, name, v)
+  })
+  res
+}
+
+fn delete_state_file_unlocked(w : World, home_dir : String, name : String) -> Unit {
+  if home_dir.length() == 0 {
+    return ()
+  }
+  let path = state_file_path(home_dir, name)
+  if fs_exists(w, path) {
+    let _ = fs::remove_file(w, path)
+  }
+}
+
+pub fn delete_state_file(w : World, home_dir : String, name : String) -> Unit {
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    delete_state_file_unlocked(w, home_dir, name)
+  })
+}
+
+/// Atomically read-modify-write a single local JSON state file under `LOCAL_STATE_IO_MU`.
+/// Callers MUST NOT perform any HTTP/WS network I/O inside `f`.
+pub fn rmw_json_state_locked_native(
+  w : World,
+  home_dir : String,
+  name : String,
+  f : (Result[Option[json::Json], String]) -> Result[JsonRmwOp, String],
+) -> Result[Unit, String] {
+  if home_dir.length() == 0 {
+    return Ok(())
+  }
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    let cur = load_json_state_checked_unlocked(w, home_dir, name)
+    match f(cur) {
+      Ok(JsonRmwOp::Keep) => res = Ok(())
+      Ok(JsonRmwOp::Write(next_v)) => res = save_json_state_unlocked(w, home_dir, name, next_v)
+      Ok(JsonRmwOp::Delete) => {
+        delete_state_file_unlocked(w, home_dir, name)
+        res = Ok(())
+      }
+      Err(e) => res = Err(e)
+    }
+  })
+  res
+}
+
+fn record_channel_index_unlocked(w : World, home_dir : String, channel_id : String) -> Result[Unit, String] {
+  if home_dir.length() == 0 || channel_id.length() == 0 {
+    return Ok(())
+  }
+  let existing : Array[String] = []
+  let mut found = false
+  match load_json_state_checked_unlocked(w, home_dir, "channels_index") {
+    Ok(Some(j)) => {
+      let arr = j.get_array("channels").unwrap_or([])
+      for i in 0..<arr.length() {
+        match arr[i].as_str() {
+          Some(s) => {
+            if s == channel_id {
+              found = true
+            }
+            if s.length() > 0 {
+              existing.push(s)
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  if found {
+    return Ok(())
+  }
+  existing.push(channel_id)
+  save_json_state_unlocked(w, home_dir, "channels_index", json::Json::obj([
+    ("channels", json_str_array(existing)),
+  ]))
+}
+
+pub fn record_channel_index(w : World, home_dir : String, channel_id : String) -> Result[Unit, String] {
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    res = record_channel_index_unlocked(w, home_dir, channel_id)
+  })
+  res
+}
+
+/// Normalize a server origin/URL for strict `(service_id, account)` directory isolation.
+/// Delegates directly to `link_core::normalize_server_key` (single source of truth).
+pub fn normalize_server_key_native(raw : String) -> String {
+  link_core::normalize_server_key(raw)
+}
+
+/// Validate a locally computed `service_id` namespace token.
+/// Never accept arbitrary server-supplied `service_id` strings.
+pub fn is_valid_service_id_native(service_id : String) -> Bool {
+  link_core::is_valid_service_id(service_id)
+}
+
+/// Derive local storage `service_id` strictly from `server` via `link_core`.
+/// Never depends on compile-time default server or server JSON responses.
+/// Fails closed on empty/whitespace server URL.
+pub fn service_id_for_server_native(server : String) -> Result[String, String] {
+  match link_core::service_id_for_server(server) {
+    Ok(svc) => Ok(svc)
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
+pub fn service_dir_name_native(service_id : String) -> String {
+  if service_id == link_ui::OFFICIAL_SERVICE_ID {
+    "svc-" + link_ui::OFFICIAL_SERVICE_ID
+  } else {
+    service_id
+  }
+}
+
+pub fn account_dir_for_service_native(root_home_dir : String, service_id : String, user_id : String) -> String {
+  let acct_dir_name = "acct-" + sha256_hex_lower(user_id.to_bytes())
+  join_path(join_path(join_path(root_home_dir, "accounts"), service_dir_name_native(service_id)), acct_dir_name)
+}
+
+pub fn account_dir_native(root_home_dir : String, server : String, user_id : String) -> String {
+  match service_id_for_server_native(server) {
+    Ok(svc) => account_dir_for_service_native(root_home_dir, svc, user_id)
+    Err(_) => ""
+  }
+}
+
+/// Check whether a locally saved identity JSON belongs to `(user_id, service_id)`.
+/// `service_id` is derived strictly from URLs via `link_core::service_id_for_server`.
+/// Legacy identities missing `service_id` compare derived service IDs (never raw URLs)
+/// and treat an empty saved `server` as a mismatch.
+pub fn identity_matches_account_service_native(
+  idj : json::Json,
+  user_id : String,
+  cfg_base_url : String,
+) -> Bool {
+  if idj.get_str("user_id").unwrap_or("") != user_id {
+    return false
+  }
+  let cfg_svc = match service_id_for_server_native(cfg_base_url) {
+    Ok(s) => s
+    Err(_) => return false
+  }
+  let id_svc = idj.get_str("service_id").unwrap_or("")
+  if id_svc.length() > 0 {
+    return is_valid_service_id_native(id_svc) && id_svc == cfg_svc
+  }
+  match service_id_for_server_native(idj.get_str("server").unwrap_or("")) {
+    Ok(saved_svc) => saved_svc == cfg_svc
+    Err(_) => false
+  }
+}
+
+/// Alias kept for direct path lookup across existing tests.
+pub fn account_archive_dir_native(root_home_dir : String, server : String, user_id : String) -> String {
+  account_dir_native(root_home_dir, server, user_id)
+}
+
+fn ensure_account_dir_native_unlocked(
+  w : World,
+  root_home_dir : String,
+  server : String,
+  user_id : String,
+) -> Result[String, String] {
+  if root_home_dir.length() == 0 || user_id.length() == 0 {
+    return Err("empty root_home_dir or user_id")
+  }
+  let svc = service_id_for_server_native(server)?
+  ensure_private_dir(w, root_home_dir)?
+  let accounts_dir = join_path(root_home_dir, "accounts")
+  ensure_private_dir(w, accounts_dir)?
+  ensure_private_dir(w, join_path(accounts_dir, service_dir_name_native(svc)))?
+  let dir = account_dir_for_service_native(root_home_dir, svc, user_id)
+  ensure_private_dir(w, dir)?
+  Ok(dir)
+}
+
+pub fn ensure_account_dir_native(
+  w : World,
+  root_home_dir : String,
+  server : String,
+  user_id : String,
+) -> Result[String, String] {
+  let mut res : Result[String, String] = Err("uninitialized")
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    res = ensure_account_dir_native_unlocked(w, root_home_dir, server, user_id)
+  })
+  res
+}
+
+fn save_active_account_native_unlocked(
+  w : World,
+  root_home_dir : String,
+  server : String,
+  user_id : String,
+  account_dir : String,
+) -> Result[Unit, String] {
+  let norm_srv = normalize_server_key_native(server)
+  let svc_id = service_id_for_server_native(norm_srv)?
+  save_json_state_unlocked(w, root_home_dir, "active_account", json::Json::obj([
+    ("service_id", json::Json::str(svc_id)),
+    ("server", json::Json::str(norm_srv)),
+    ("user_id", json::Json::str(user_id)),
+    ("account_dir", json::Json::str(account_dir)),
+  ]))
+}
+
+pub fn save_active_account_native(
+  w : World,
+  root_home_dir : String,
+  server : String,
+  user_id : String,
+  account_dir : String,
+) -> Result[Unit, String] {
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    res = save_active_account_native_unlocked(w, root_home_dir, server, user_id, account_dir)
+  })
+  res
+}
+
+fn load_active_account_full_native_unlocked(
+  w : World,
+  root_home_dir : String,
+) -> Result[Option[(String, String, String, String)], String] {
+  match load_json_state_checked_unlocked(w, root_home_dir, "active_account") {
+    Ok(Some(j)) => {
+      let srv = normalize_server_key_native(j.get_str("server").unwrap_or(""))
+      let uid = j.get_str("user_id").unwrap_or("")
+      if uid.length() == 0 {
+        return Ok(None)
+      }
+      let saved_svc = j.get_str("service_id").unwrap_or("")
+      let svc = if saved_svc.length() > 0 {
+        if !is_valid_service_id_native(saved_svc) {
+          return Err("active_account.json service_id 非法，已拒绝切换")
+        }
+        saved_svc
+      } else {
+        service_id_for_server_native(srv)?
+      }
+      let derived = account_dir_for_service_native(root_home_dir, svc, uid)
+      let saved_dir = j.get_str("account_dir").unwrap_or("")
+      if saved_dir.length() > 0 && saved_dir != derived {
+        return Err("active_account.json 目录路径校验失败，已拒绝切换")
+      }
+      Ok(Some((svc, srv, uid, derived)))
+    }
+    Ok(None) => Ok(None)
+    Err(e) => Err("active_account.json 损坏或权限异常：" + e),
+  }
+}
+
+pub fn load_active_account_full_native(
+  w : World,
+  root_home_dir : String,
+) -> Result[Option[(String, String, String, String)], String] {
+  let mut res : Result[Option[(String, String, String, String)], String] = Ok(None)
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    res = load_active_account_full_native_unlocked(w, root_home_dir)
+  })
+  res
+}
+
+pub fn load_active_account_native(
+  w : World,
+  root_home_dir : String,
+) -> Result[Option[(String, String, String)], String] {
+  match load_active_account_full_native(w, root_home_dir) {
+    Ok(Some((_svc, srv, uid, derived))) => Ok(Some((srv, uid, derived)))
+    Ok(None) => Ok(None)
+    Err(e) => Err(e)
+  }
+}
+
+pub fn clear_active_account_native(w : World, root_home_dir : String) -> Result[Unit, String] {
+  if root_home_dir.length() == 0 {
+    return Ok(())
+  }
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    match load_json_state_checked_unlocked(w, root_home_dir, "active_account") {
+      Ok(_) => {
+        delete_state_file_unlocked(w, root_home_dir, "active_account")
+        res = Ok(())
+      }
+      Err(e) => res = Err("active_account.json 损坏或权限异常，已拒绝删除：" + e),
+    }
+  })
+  res
+}
+
+fn collect_channel_ids_from_dir_unlocked(w : World, dir : String) -> Array[String] {
+  let out : Array[String] = []
+  let idx_path = state_file_path(dir, "channels_index")
+  if fs_exists(w, idx_path) {
+    match fs_read_bytes(w, idx_path) {
+      Ok(raw) => match json::parse(raw.to_string()) {
+        Ok(j) => {
+          let arr = j.get_array("channels").unwrap_or([])
+          for i in 0..<arr.length() {
+            match arr[i].as_str() {
+              Some(cid) => if cid.length() > 0 { push_unique_str(out, cid) }
+              None => ()
+            }
+          }
+        }
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+  }
+  match fs::read_dir_names_unsorted(w, dir) {
+    Ok(names) => {
+      for i in 0..<names.length() {
+        let nm = names[i]
+        if nm.length() > 13 && str_starts_with(nm, "channel_") && nm.slice(nm.length() - 5, nm.length()) == ".json" {
+          let cid = nm.slice(8, nm.length() - 5)
+          if cid.length() > 0 && cid != "index" {
+            push_unique_str(out, cid)
+          }
+        }
+      }
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+pub struct AccountFlags {
+  pub recovery_code_unconfirmed : Bool
+  pub history_recovery_pending : Bool
+  pub pending_reseal_channels : Array[String]
+}
+
+pub fn default_account_flags() -> AccountFlags {
+  AccountFlags::{
+    recovery_code_unconfirmed: false,
+    history_recovery_pending: false,
+    pending_reseal_channels: [],
+  }
+}
+
+fn account_flags_from_json(j : json::Json) -> AccountFlags {
+  let raw_chs = j.get_array("pending_reseal_channels").unwrap_or([])
+  let chs : Array[String] = []
+  for i in 0..<raw_chs.length() {
+    match raw_chs[i].as_str() {
+      Some(s) => {
+        if s.length() > 0 {
+          let mut dup = false
+          for k in 0..<chs.length() {
+            if chs[k] == s { dup = true; break }
+          }
+          if !dup { chs.push(s) }
+        }
+      }
+      None => ()
+    }
+  }
+  AccountFlags::{
+    recovery_code_unconfirmed: j.get_bool("recovery_code_unconfirmed").unwrap_or(false),
+    history_recovery_pending: j.get_bool("history_recovery_pending").unwrap_or(false),
+    pending_reseal_channels: chs,
+  }
+}
+
+fn account_flags_to_json(f : AccountFlags) -> json::Json {
+  json::Json::obj([
+    ("recovery_code_unconfirmed", json::Json::bool(f.recovery_code_unconfirmed)),
+    ("history_recovery_pending", json::Json::bool(f.history_recovery_pending)),
+    ("pending_reseal_channels", json_str_array(f.pending_reseal_channels)),
+  ])
+}
+
+pub fn load_account_flags_native(w : World, home_dir : String) -> Result[AccountFlags, String] {
+  match load_json_state_checked(w, home_dir, "account_flags") {
+    Ok(Some(j)) => {
+      if contains_forbidden_resident_secret(j) {
+        return Err("SECURITY_VIOLATION: account_flags.json contains forbidden secret field")
+      }
+      Ok(account_flags_from_json(j))
+    }
+    Ok(None) => Ok(default_account_flags())
+    Err(e) => Err("account_flags.json 损坏或权限异常：" + e),
+  }
+}
+
+pub fn save_account_flags_native(w : World, home_dir : String, flags : AccountFlags) -> Result[Unit, String] {
+  let j = account_flags_to_json(flags)
+  if contains_forbidden_resident_secret(j) {
+    return Err("SECURITY_VIOLATION: refusing to persist secret in account_flags.json")
+  }
+  save_json_state(w, home_dir, "account_flags", j)
+}
+
+pub fn update_account_flags_native(
+  w : World,
+  home_dir : String,
+  f : (AccountFlags) -> AccountFlags,
+) -> Result[AccountFlags, String] {
+  let mut out = default_account_flags()
+  rmw_json_state_locked_native(w, home_dir, "account_flags", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let base = match cur {
+      Ok(Some(j)) => {
+        if contains_forbidden_resident_secret(j) {
+          return Err("SECURITY_VIOLATION: account_flags.json contains forbidden secret field")
+        }
+        account_flags_from_json(j)
+      }
+      Ok(None) => default_account_flags()
+      Err(e) => return Err("account_flags.json 损坏或权限异常：" + e),
+    }
+    let next = f(base)
+    out = next
+    Ok(JsonRmwOp::Write(account_flags_to_json(next)))
+  })?
+  Ok(out)
+}
+
+pub fn save_identity_pending_native(w : World, home_dir : String, pending : json::Json) -> Result[Unit, String] {
+  if contains_forbidden_resident_secret(pending) {
+    return Err("SECURITY_VIOLATION: refusing to persist r_backup/sk_recovery/sk_backup_box in identity_pending.json")
+  }
+  save_json_state(w, home_dir, "identity_pending", pending)
+}
+
+pub fn load_identity_pending_native(w : World, home_dir : String) -> Result[Option[json::Json], String] {
+  load_json_state_checked(w, home_dir, "identity_pending")
+}
+
+pub fn remove_identity_pending_native(w : World, home_dir : String) -> Unit {
+  delete_state_file(w, home_dir, "identity_pending")
+}
+
+/// Logout-only clear: removes ONLY `auth.json`, `app_session.json`, and `agent_session.json`
+/// inside the account directory after verifying `auth.json` is not corrupt/bad-mode.
+/// Preserves `identity.json`, `identity_pending.json`, `account_flags.json`, `friends.json`,
+/// `channels_index.json`, `channel_*.json`, and `link_invites.json`.
+pub fn clear_auth_session_only_native(w : World, home_dir : String) -> Result[Unit, String] {
+  if home_dir.length() == 0 {
+    return Ok(())
+  }
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    match load_json_state_checked_unlocked(w, home_dir, "auth") {
+      Ok(_) => {
+        delete_state_file_unlocked(w, home_dir, "auth")
+        delete_state_file_unlocked(w, home_dir, "app_session")
+        delete_state_file_unlocked(w, home_dir, "agent_session")
+        res = Ok(())
+      }
+      Err(e) => res = Err("auth.json 损坏或权限异常，已拒绝删除：" + e),
+    }
+  })
+  res
+}
+
+/// Explicit wipe of all files in a single account directory (checks `auth.json` and `identity.json` first).
+pub fn clear_account_state_checked_native(w : World, home_dir : String) -> Result[Unit, String] {
+  if home_dir.length() == 0 {
+    return Ok(())
+  }
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    match load_json_state_checked_unlocked(w, home_dir, "auth") {
+      Ok(_) => ()
+      Err(e) => {
+        res = Err("auth.json 损坏或权限异常，已拒绝删除或覆盖：" + e)
+        return ()
+      }
+    }
+    match load_json_state_checked_unlocked(w, home_dir, "identity") {
+      Ok(_) => ()
+      Err(e) => {
+        res = Err("identity.json 损坏或权限异常，已拒绝删除或覆盖：" + e)
+        return ()
+      }
+    }
+    let cids = collect_channel_ids_from_dir_unlocked(w, home_dir)
+    for i in 0..<cids.length() {
+      delete_state_file_unlocked(w, home_dir, "channel_" + cids[i])
+    }
+    delete_state_file_unlocked(w, home_dir, "channels_index")
+    delete_state_file_unlocked(w, home_dir, "auth")
+    delete_state_file_unlocked(w, home_dir, "identity")
+    delete_state_file_unlocked(w, home_dir, "identity_pending")
+    delete_state_file_unlocked(w, home_dir, "account_flags")
+    delete_state_file_unlocked(w, home_dir, "friends")
+    delete_state_file_unlocked(w, home_dir, "approvals_cache")
+    delete_state_file_unlocked(w, home_dir, "outbox")
+    delete_state_file_unlocked(w, home_dir, "ui_pending_outbox")
+    delete_state_file_unlocked(w, home_dir, "app_session")
+    delete_state_file_unlocked(w, home_dir, "agent_session")
+    delete_state_file_unlocked(w, home_dir, "link_invites")
+    res = Ok(())
+  })
+  res
+}
+
+pub fn clear_account_state_native(w : World, home_dir : String) -> Unit {
+  let _ = clear_account_state_checked_native(w, home_dir)
+}
+
+pub fn list_known_channel_ids_native(w : World, home_dir : String) -> Array[String] {
+  if home_dir.length() == 0 {
+    return []
+  }
+  let mut out : Array[String] = []
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    match load_json_state_checked_unlocked(w, home_dir, "channels_index") {
+      Ok(Some(j)) => {
+        let arr = j.get_array("channels").unwrap_or([])
+        let acc : Array[String] = []
+        for i in 0..<arr.length() {
+          let s = arr[i].as_str().unwrap_or("")
+          if s.length() > 0 {
+            acc.push(s)
+          }
+        }
+        out = acc
+      }
+      _ => out = []
+    }
+  })
+  out
+}
+
+pub fn remove_link_invite_pin_native(
+  w : World,
+  home_dir : String,
+  link_id : String,
+) -> Result[Unit, String] {
+  if home_dir.length() == 0 || link_id.length() == 0 {
+    return Ok(())
+  }
+  rmw_json_state_locked_native(w, home_dir, "link_invites", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    match cur {
+      Ok(Some(j)) => match j.as_obj() {
+        Some(obj) => {
+          let kept : Array[(String, json::Json)] = []
+          let entries = obj.entries()
+          let mut removed = false
+          for i in 0..<entries.length() {
+            if entries[i].0 == link_id {
+              removed = true
+            } else {
+              kept.push(entries[i])
+            }
+          }
+          if !removed {
+            Ok(JsonRmwOp::Keep)
+          } else {
+            Ok(JsonRmwOp::Write(json::Json::obj(kept)))
+          }
+        }
+        None => Ok(JsonRmwOp::Keep)
+      }
+      Ok(None) => Ok(JsonRmwOp::Keep)
+      Err(e) => Err(e)
+    }
+  })
+}
+
+pub fn record_link_invite_pin_full_native(
+  w : World,
+  home_dir : String,
+  link_id : String,
+  channel_id : String,
+  pk_invite_b64 : String,
+  agent_label : String,
+  link_mode : String,
+  expires_at_ms : Int64,
+) -> Result[Unit, String] {
+  if home_dir.length() == 0 || link_id.length() == 0 || channel_id.length() == 0 || pk_invite_b64.length() == 0 {
+    return Err("link invite pin fields must be non-empty")
+  }
+  rmw_json_state_locked_native(w, home_dir, "link_invites", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let existing : Array[(String, json::Json)] = []
+    match cur {
+      Ok(Some(j)) => match j.as_obj() {
+        Some(obj) => {
+          let entries = obj.entries()
+          for i in 0..<entries.length() {
+            if entries[i].0 != link_id {
+              existing.push(entries[i])
+            }
+          }
+        }
+        None => ()
+      }
+      Ok(None) => ()
+      Err(e) => return Err(e)
+    }
+    existing.push((link_id, json::Json::obj([
+      ("channel_id", json::Json::str(channel_id)),
+      ("pk_invite", json::Json::str(pk_invite_b64)),
+      ("agent_label", json::Json::str(agent_label)),
+      ("link_mode", json::Json::str(if link_mode.length() > 0 { link_mode } else { "temporary" })),
+      ("expires_at_ms", json::Json::int(expires_at_ms)),
+    ])))
+    Ok(JsonRmwOp::Write(json::Json::obj(existing)))
+  })
+}
+
+pub fn record_link_invite_pin_meta_native(
+  w : World,
+  home_dir : String,
+  link_id : String,
+  channel_id : String,
+  pk_invite_b64 : String,
+  agent_label : String,
+  link_mode : String,
+) -> Result[Unit, String] {
+  record_link_invite_pin_full_native(w, home_dir, link_id, channel_id, pk_invite_b64, agent_label, link_mode, 0L)
+}
+
+pub fn record_link_invite_pin_native(
+  w : World,
+  home_dir : String,
+  link_id : String,
+  channel_id : String,
+  pk_invite_b64 : String,
+) -> Result[Unit, String] {
+  record_link_invite_pin_full_native(w, home_dir, link_id, channel_id, pk_invite_b64, "", "temporary", 0L)
+}
+
+pub fn lookup_link_invite_pin_full_native(
+  w : World,
+  home_dir : String,
+  link_id : String,
+) -> Option[(String, String, String, Int64)] {
+  if home_dir.length() == 0 || link_id.length() == 0 {
+    return None
+  }
+  match load_json_state_checked(w, home_dir, "link_invites") {
+    Ok(Some(j)) => match j.get(link_id) {
+      Some(entry) => {
+        let ch = entry.get_str("channel_id").unwrap_or("")
+        let pk = entry.get_str("pk_invite").unwrap_or("")
+        let md = entry.get_str("link_mode").unwrap_or("temporary")
+        let exp = entry.get_i64("expires_at_ms").unwrap_or(0L)
+        if ch.length() > 0 && pk.length() > 0 {
+          Some((ch, pk, md, exp))
+        } else {
+          None
+        }
+      }
+      None => None
+    }
+    _ => None
+  }
+}
+
+pub fn lookup_link_invite_meta_native(
+  w : World,
+  home_dir : String,
+  link_id : String,
+) -> Option[(String, String, String)] {
+  if home_dir.length() == 0 || link_id.length() == 0 {
+    return None
+  }
+  match load_json_state_checked(w, home_dir, "link_invites") {
+    Ok(Some(j)) => match j.get(link_id) {
+      Some(entry) => {
+        let ch = entry.get_str("channel_id").unwrap_or("")
+        let lbl = entry.get_str("agent_label").unwrap_or("")
+        let md = entry.get_str("link_mode").unwrap_or("temporary")
+        if ch.length() > 0 { Some((ch, lbl, md)) } else { None }
+      }
+      None => None
+    }
+    _ => None
+  }
+}
+
+pub fn lookup_link_invite_pin_native(
+  w : World,
+  home_dir : String,
+  link_id : String,
+) -> Option[(String, String)] {
+  match lookup_link_invite_pin_full_native(w, home_dir, link_id) {
+    Some((ch, pk, _, _)) => Some((ch, pk))
+    None => None
+  }
+}
+
+/// Strict pinned verification for `/v1/ws` `link_pending_redeem` auto-admission:
+/// MUST read locally pinned `(channel_id, pk_invite, link_mode, expires_at_ms)` created with the invite;
+/// NEVER falls back to relay-supplied `pk_invite` or `admission_cert_b64`, rejects missing signatures,
+/// and refuses relay-mutated `link_mode` or `expires_at_ms` (or expired invites).
+pub fn verify_auto_admit_pinned_delegation_full_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+  link_id : String,
+  pk_agent_sign : Bytes,
+  pk_agent_box : Bytes,
+  delegation_b64 : String,
+  delegation_sig_b64 : String,
+  observed_link_mode : String,
+  observed_expires_at_ms : Int64,
+  now_ms : Int64,
+) -> Result[Unit, String] {
+  if delegation_b64.length() == 0 {
+    return Err("DELEGATION_MISSING: link is missing delegation_b64")
+  }
+  if delegation_sig_b64.length() == 0 {
+    return Err("DELEGATION_SIG_MISSING: link is missing delegation_sig_b64")
+  }
+  let (pin_ch, pin_pk_b64, pin_mode, pin_expires) = match lookup_link_invite_pin_full_native(w, home_dir, link_id) {
+    Some(p) => p
+    None => return Err("DELEGATION_MISSING_LOCAL_PIN: refusing auto-admit without locally pinned pk_invite")
+  }
+  if pin_ch != channel_id {
+    return Err("DELEGATION_CHANNEL_MISMATCH: pinned invite belongs to another channel")
+  }
+  let obs_mode = if observed_link_mode.length() > 0 { observed_link_mode } else { "temporary" }
+  if pin_mode != obs_mode {
+    return Err("DELEGATION_MODE_MISMATCH: relay link_mode=" + obs_mode + " differs from pinned link_mode=" + pin_mode)
+  }
+  if pin_expires != observed_expires_at_ms {
+    return Err("DELEGATION_EXPIRY_MISMATCH: relay expires_at_ms differs from locally pinned expiry")
+  }
+  if pin_expires > 0L && now_ms > 0L && now_ms >= pin_expires {
+    return Err("DELEGATION_EXPIRED: invite expired locally")
+  }
+  let pin_pk = b64url_decode(pin_pk_b64)?
+  if pin_pk.length() != 32 {
+    return Err("DELEGATION_BAD_PIN: pinned pk_invite is not 32 bytes")
+  }
+  let del_bytes = b64url_decode(delegation_b64)?
+  let sig_bytes = b64url_decode(delegation_sig_b64)?
+  match link_core::verify_redeemed_agent_delegation(
+    del_bytes,
+    Some(sig_bytes),
+    channel_id,
+    link_id,
+    pk_agent_sign,
+    pk_agent_box,
+    pin_pk,
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err("DELEGATION_INVALID: " + link_core::core_error_message(e))
+  }
+}
+
+pub fn verify_auto_admit_pinned_delegation_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+  link_id : String,
+  pk_agent_sign : Bytes,
+  pk_agent_box : Bytes,
+  delegation_b64 : String,
+  delegation_sig_b64 : String,
+) -> Result[Unit, String] {
+  verify_auto_admit_pinned_delegation_full_native(
+    w, home_dir, channel_id, link_id, pk_agent_sign, pk_agent_box, delegation_b64, delegation_sig_b64, "temporary", 0L, 0L,
+  )
+}
+
+pub fn verify_admit_delegation_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+  link_id : String,
+  pk_agent_sign : Bytes,
+  pk_agent_box : Bytes,
+  delegation_b64 : String,
+  delegation_sig_b64 : String,
+  admission_cert_b64 : String,
+  member_kcs : Array[(String, VerifiedKeychain)],
+  now_ms : Int64,
+) -> Result[Unit, String] {
+  if delegation_b64.length() == 0 {
+    return Err("DELEGATION_MISSING: link is missing delegation_b64")
+  }
+  let trusted_pk_invite = match lookup_link_invite_pin_native(w, home_dir, link_id) {
+    Some((pin_ch, pin_pk_b64)) => {
+      if pin_ch != channel_id {
+        return Err("DELEGATION_CHANNEL_MISMATCH: pinned invite belongs to another channel")
+      }
+      let pin_pk = b64url_decode(pin_pk_b64)?
+      if pin_pk.length() != 32 {
+        return Err("DELEGATION_BAD_PIN: pinned pk_invite is not 32 bytes")
+      }
+      pin_pk
+    }
+    None => {
+      if admission_cert_b64.length() == 0 {
+        return Err("DELEGATION_UNTRUSTED_INVITE: missing local pin and admission_cert_b64")
+      }
+      let cert_bytes = b64url_decode(admission_cert_b64)?
+      let cert = match link_core::decode_admission_cert_cbor(cert_bytes) {
+        Ok(c) => c
+        Err(e) => return Err("DELEGATION_BAD_CERT: " + link_core::core_error_message(e))
+      }
+      let mut found_pk = Bytes::new(0)
+      let mut found_root = Bytes::new(0)
+      for i in 0..<member_kcs.length() {
+        let kc = member_kcs[i].1
+        if bytes_eq(kc.root_id, cert.inviter_root_id) {
+          for j in 0..<kc.active_devices.length() {
+            if kc.active_devices[j].device_id == cert.inviter_device_id {
+              found_pk = kc.active_devices[j].pk_device_sign
+              found_root = kc.root_id
+              break
+            }
+          }
+          break
+        }
+      }
+      if found_pk.length() != 32 {
+        return Err("DELEGATION_UNTRUSTED_INVITE: admission cert signer is not an active device of a verified channel member")
+      }
+      match link_core::verify_admission_cert_with_pk(cert, channel_id, link_id, found_root, found_pk, now_ms) {
+        Ok(_) => ()
+        Err(e) => return Err("DELEGATION_BAD_CERT: " + link_core::core_error_message(e))
+      }
+      cert.pk_invite
+    }
+  }
+  let del_bytes = b64url_decode(delegation_b64)?
+  let sig_opt = if delegation_sig_b64.length() > 0 {
+    Some(b64url_decode(delegation_sig_b64)?)
+  } else {
+    None
+  }
+  match link_core::verify_redeemed_agent_delegation(
+    del_bytes,
+    sig_opt,
+    channel_id,
+    link_id,
+    pk_agent_sign,
+    pk_agent_box,
+    trusted_pk_invite,
+  ) {
+    Ok(_) => Ok(())
+    Err(e) => Err("DELEGATION_INVALID: " + link_core::core_error_message(e))
+  }
+}
+
+pub fn contains_forbidden_resident_secret(obj : json::Json) -> Bool {
+  match obj.get("r_backup") {
+    Some(_) => return true
+    None => ()
+  }
+  match obj.get("R_backup") {
+    Some(_) => return true
+    None => ()
+  }
+  match obj.get("sk_recovery") {
+    Some(_) => return true
+    None => ()
+  }
+  match obj.get("sk_backup_box") {
+    Some(_) => return true
+    None => ()
+  }
+  false
+}
+
+pub fn lookup_pinned_peer_root_native(w : World, home_dir : String, peer_user_id : String) -> String {
+  if home_dir.length() == 0 || peer_user_id.length() == 0 {
+    return ""
+  }
+  match load_json_state_checked(w, home_dir, "friends") {
+    Ok(Some(j)) => {
+      let peers = j.get_array("peers").unwrap_or([])
+      for i in 0..<peers.length() {
+        if peers[i].get_str("peer_user_id").unwrap_or("") == peer_user_id {
+          return peers[i].get_str("pinned_root_id").unwrap_or("")
+        }
+      }
+      ""
+    }
+    _ => ""
+  }
+}
+
+// ============================================================
+// CBOR, Backup KDF, HPKE, Envelope, Roster, PoP, Approvals
+// ============================================================
+
+fn hkdf_derive_32(ikm : Bytes, info : String) -> Result[Bytes, String] {
+  match crypto::hkdf_sha256(Bytes::new(0), ikm, info.to_bytes(), 32) {
+    Ok(k) => Ok(k)
+    Err(_) => Err("hkdf-sha256 derivation failed")
+  }
+}
+
+fn cbor_encode_det(v : cbor::CborValue) -> Result[Bytes, String] {
+  match cbor::encode(v, cbor::EncodeOptions::deterministic()) {
+    Ok(b) => Ok(b)
+    Err(e) => Err("cbor encode failed: " + cbor::error_message(e))
+  }
+}
+
+fn cbor_i64(n : Int64) -> cbor::CborValue {
+  if n >= 0L {
+    cbor::CborValue::Unsigned(n.to_uint64())
+  } else {
+    cbor::CborValue::Negative((0L - 1L - n).to_uint64())
+  }
+}
+
+fn cbor_decode_map(data : Bytes) -> Result[Array[(cbor::CborValue, cbor::CborValue)], String] {
+  match cbor::decode_strict(data, cbor::SortMode::CoreDeterministic) {
+    Ok(cbor::CborValue::Map(pairs)) => Ok(pairs)
+    Ok(_) => Err("invalid_encoding: expected CBOR map")
+    Err(e) => Err("invalid_encoding: " + cbor::error_message(e))
+  }
+}
+
+fn cbor_map_get(pairs : Array[(cbor::CborValue, cbor::CborValue)], key : String) -> Option[cbor::CborValue] {
+  for i in 0..<pairs.length() {
+    match pairs[i].0 {
+      cbor::CborValue::Text(k) => if k == key { return Some(pairs[i].1) }
+      _ => ()
+    }
+  }
+  None
+}
+
+fn cbor_map_without_sig(pairs : Array[(cbor::CborValue, cbor::CborValue)]) -> Result[Bytes, String] {
+  let out : Array[(cbor::CborValue, cbor::CborValue)] = []
+  for i in 0..<pairs.length() {
+    match pairs[i].0 {
+      cbor::CborValue::Text(k) => if k == "sig" { continue }
+      _ => ()
+    }
+    out.push(pairs[i])
+  }
+  cbor_encode_det(cbor::CborValue::Map(out))
+}
+
+fn cbor_req_bytes(pairs : Array[(cbor::CborValue, cbor::CborValue)], key : String) -> Result[Bytes, String] {
+  match cbor_map_get(pairs, key) {
+    Some(cbor::CborValue::Bytes(b)) => Ok(b)
+    _ => Err("missing/invalid CBOR bytes field: " + key)
+  }
+}
+
+fn cbor_opt_bytes(pairs : Array[(cbor::CborValue, cbor::CborValue)], key : String) -> Option[Bytes] {
+  match cbor_map_get(pairs, key) {
+    Some(cbor::CborValue::Bytes(b)) => Some(b)
+    _ => None
+  }
+}
+
+fn cbor_req_text(pairs : Array[(cbor::CborValue, cbor::CborValue)], key : String) -> Result[String, String] {
+  match cbor_map_get(pairs, key) {
+    Some(cbor::CborValue::Text(s)) => Ok(s)
+    _ => Err("missing/invalid CBOR text field: " + key)
+  }
+}
+
+fn cbor_opt_text(pairs : Array[(cbor::CborValue, cbor::CborValue)], key : String) -> String {
+  match cbor_map_get(pairs, key) {
+    Some(cbor::CborValue::Text(s)) => s
+    _ => ""
+  }
+}
+
+fn cbor_req_i64(pairs : Array[(cbor::CborValue, cbor::CborValue)], key : String) -> Result[Int64, String] {
+  match cbor_map_get(pairs, key) {
+    Some(cbor::CborValue::Unsigned(u)) => Ok(u.to_int64())
+    Some(cbor::CborValue::Negative(m)) => Ok(0L - 1L - m.to_int64())
+    _ => Err("missing/invalid CBOR integer field: " + key)
+  }
+}
+
+fn cbor_opt_i64(pairs : Array[(cbor::CborValue, cbor::CborValue)], key : String) -> Option[Int64] {
+  match cbor_map_get(pairs, key) {
+    Some(cbor::CborValue::Unsigned(u)) => Some(u.to_int64())
+    Some(cbor::CborValue::Negative(m)) => Some(0L - 1L - m.to_int64())
+    _ => None
+  }
+}
+
+fn cbor_req_uuid(pairs : Array[(cbor::CborValue, cbor::CborValue)], key : String) -> Result[String, String] {
+  match cbor_map_get(pairs, key) {
+    Some(cbor::CborValue::Bytes(b)) => bytes_to_uuid(b)
+    _ => Err("missing/invalid CBOR uuid bstr(16) field: " + key)
+  }
+}
+
+fn cbor_opt_uuid(pairs : Array[(cbor::CborValue, cbor::CborValue)], key : String) -> String {
+  match cbor_map_get(pairs, key) {
+    Some(cbor::CborValue::Bytes(b)) => match bytes_to_uuid(b) { Ok(u) => u; Err(_) => "" }
+    _ => ""
+  }
+}
+
+pub struct BackupKeyMaterial {
+  pub sk_recovery : Bytes
+  pub pk_recovery : Bytes
+  pub sk_backup_box : Bytes
+  pub pk_backup_box : Bytes
+}
+
+pub fn derive_backup_keys_native(r_backup : Bytes) -> Result[BackupKeyMaterial, String] {
+  if r_backup.length() < 16 {
+    return Err("R_backup must contain at least 128 bits (16 bytes) of entropy")
+  }
+  let sk_rec = hkdf_derive_32(r_backup, TAG_BACKUP_RECOVERY)?
+  let pk_rec = match crypto::ed25519_public_key(sk_rec) {
+    Ok(pk) => pk
+    Err(_) => {
+      wipe_bytes(sk_rec)
+      return Err("failed to derive pk_recovery")
+    }
+  }
+  let box_ikm = hkdf_derive_32(r_backup, TAG_BACKUP_BOX)?
+  let sk_box = match hpke::derive_private_key(box_ikm) {
+    Ok(k) => {
+      wipe_bytes(box_ikm)
+      k
+    }
+    Err(_) => {
+      wipe_bytes(box_ikm)
+      wipe_bytes(sk_rec)
+      return Err("hpke derive_private_key failed for backup box")
+    }
+  }
+  let pk_box = match hpke::public_key(sk_box) {
+    Ok(pk) => pk
+    Err(_) => {
+      wipe_bytes(sk_rec)
+      wipe_bytes(sk_box)
+      return Err("failed to derive pk_backup_box")
+    }
+  }
+  Ok(BackupKeyMaterial::{
+    sk_recovery: sk_rec,
+    pk_recovery: pk_rec,
+    sk_backup_box: sk_box,
+    pk_backup_box: pk_box,
+  })
+}
+
+pub fn wipe_backup_keys_native(km : BackupKeyMaterial) -> Unit {
+  wipe_bytes(km.sk_recovery)
+  wipe_bytes(km.sk_backup_box)
+}
+
+// ============================================================
+// Personal Key Chain Verification
+// ============================================================
+
+pub struct PersonDevice {
+  pub device_id : String
+  pub label : String
+  pub platform : String
+  pub hw_presence : String
+  pub pk_device_sign : Bytes
+  pub pk_device_box : Bytes
+  pub pk_approval_p256 : Bytes
+  pub added_at_ms : Int64
+}
+
+pub struct DecodedPersonEntry {
+  pub seq : Int64
+  pub prev_hash : Bytes
+  pub kind : String
+  pub device : Option[PersonDevice]
+  pub revoked_device_id : String
+  pub pk_recovery : Option[Bytes]
+  pub pk_backup_box : Option[Bytes]
+  pub signer_kind : String
+  pub signer_id : String
+  pub created_at_ms : Int64
+  pub sig : Bytes
+  pub unsigned_cbor : Bytes
+}
+
+fn decode_device_from_cbor(v : cbor::CborValue) -> Result[PersonDevice, String] {
+  match v {
+    cbor::CborValue::Map(dp) => {
+      Ok(PersonDevice::{
+        device_id: cbor_req_uuid(dp, "device_id")?,
+        label: cbor_req_text(dp, "label")?,
+        platform: cbor_req_text(dp, "platform")?,
+        hw_presence: cbor_req_text(dp, "hw_presence")?,
+        pk_device_sign: cbor_req_bytes(dp, "pk_device_sign")?,
+        pk_device_box: cbor_req_bytes(dp, "pk_device_box")?,
+        pk_approval_p256: cbor_req_bytes(dp, "pk_approval_p256")?,
+        added_at_ms: cbor_req_i64(dp, "added_at_ms")?,
+      })
+    }
+    _ => Err("invalid device CBOR map")
+  }
+}
+
+fn decode_person_entry_cbor(raw : Bytes) -> Result[DecodedPersonEntry, String] {
+  let pairs = cbor_decode_map(raw)?
+  let dev_opt = match cbor_map_get(pairs, "device") {
+    Some(dv) => Some(decode_device_from_cbor(dv)?)
+    None => None
+  }
+  Ok(DecodedPersonEntry::{
+    seq: cbor_req_i64(pairs, "seq")?,
+    prev_hash: cbor_req_bytes(pairs, "prev_hash")?,
+    kind: cbor_req_text(pairs, "kind")?,
+    device: dev_opt,
+    revoked_device_id: cbor_opt_uuid(pairs, "revoked_device_id"),
+    pk_recovery: cbor_opt_bytes(pairs, "pk_recovery"),
+    pk_backup_box: cbor_opt_bytes(pairs, "pk_backup_box"),
+    signer_kind: cbor_req_text(pairs, "signer_kind")?,
+    signer_id: cbor_req_text(pairs, "signer_id")?,
+    created_at_ms: cbor_req_i64(pairs, "created_at_ms")?,
+    sig: cbor_req_bytes(pairs, "sig")?,
+    unsigned_cbor: cbor_map_without_sig(pairs)?,
+  })
+}
+
+pub fn compute_root_id(unsigned_genesis_cbor : Bytes) -> Bytes {
+  crypto::sha256(bytes_cat(TAG_PERSON_GENESIS.to_bytes(), unsigned_genesis_cbor))
+}
+
+pub fn verify_person_entry_sig(pk : Bytes, unsigned_cbor : Bytes, sig : Bytes) -> Result[Unit, String] {
+  let msg = bytes_cat(TAG_PERSON_ENTRY.to_bytes(), unsigned_cbor)
+  match crypto::ed25519_verify_strict(pk, msg, sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err("invalid person keychain entry signature")
+  }
+}
+
+pub fn generate_p256_keypair_native(w : World) -> Result[(Bytes, Bytes), String] {
+  for _ in 0..<16 {
+    let sk = random_bytes_or_err(w, 32)?
+    match crypto::p256_public_key(sk) {
+      Ok(pk) => return Ok((sk, pk))
+      Err(_) => wipe_bytes(sk)
+    }
+  }
+  Err("failed to generate P-256 keypair")
+}
+
+pub fn device_to_cbor_native(d : PersonDevice) -> Result[cbor::CborValue, String] {
+  let did = uuid_to_bytes(d.device_id)?
+  Ok(cbor::CborValue::Map([
+    (cbor::CborValue::Text("added_at_ms"), cbor_i64(d.added_at_ms)),
+    (cbor::CborValue::Text("device_id"), cbor::CborValue::Bytes(did)),
+    (cbor::CborValue::Text("hw_presence"), cbor::CborValue::Text(d.hw_presence)),
+    (cbor::CborValue::Text("label"), cbor::CborValue::Text(d.label)),
+    (cbor::CborValue::Text("pk_approval_p256"), cbor::CborValue::Bytes(d.pk_approval_p256)),
+    (cbor::CborValue::Text("pk_device_box"), cbor::CborValue::Bytes(d.pk_device_box)),
+    (cbor::CborValue::Text("pk_device_sign"), cbor::CborValue::Bytes(d.pk_device_sign)),
+    (cbor::CborValue::Text("platform"), cbor::CborValue::Text(d.platform)),
+  ]))
+}
+
+pub fn device_to_json_native(d : PersonDevice) -> json::Json {
+  json::Json::obj([
+    ("device_id", json::Json::str(d.device_id)),
+    ("label", json::Json::str(d.label)),
+    ("platform", json::Json::str(d.platform)),
+    ("hw_presence", json::Json::str(d.hw_presence)),
+    ("pk_device_sign", json::Json::str(b64url_encode(d.pk_device_sign))),
+    ("pk_device_box", json::Json::str(b64url_encode(d.pk_device_box))),
+    ("pk_approval_p256", json::Json::str(b64url_encode(d.pk_approval_p256))),
+    ("added_at_ms", json::Json::int(d.added_at_ms)),
+  ])
+}
+
+pub fn person_entry_unsigned_cbor_native(
+  seq : Int64,
+  prev_hash : Bytes,
+  kind : String,
+  device : Option[PersonDevice],
+  revoked_device_id : String,
+  pk_recovery : Bytes,
+  pk_backup_box : Bytes,
+  signer_kind : String,
+  signer_id : String,
+  created_at_ms : Int64,
+) -> Result[Bytes, String] {
+  let mut pairs : Array[(cbor::CborValue, cbor::CborValue)] = [
+    (cbor::CborValue::Text("created_at_ms"), cbor_i64(created_at_ms)),
+    (cbor::CborValue::Text("kind"), cbor::CborValue::Text(kind)),
+    (cbor::CborValue::Text("prev_hash"), cbor::CborValue::Bytes(prev_hash)),
+    (cbor::CborValue::Text("seq"), cbor_i64(seq)),
+    (cbor::CborValue::Text("signer_id"), cbor::CborValue::Text(signer_id)),
+    (cbor::CborValue::Text("signer_kind"), cbor::CborValue::Text(signer_kind)),
+  ]
+  match device {
+    Some(d) => pairs.push((cbor::CborValue::Text("device"), device_to_cbor_native(d)?))
+    None => ()
+  }
+  if revoked_device_id.length() > 0 {
+    let rid = uuid_to_bytes(revoked_device_id)?
+    pairs.push((cbor::CborValue::Text("revoked_device_id"), cbor::CborValue::Bytes(rid)))
+  }
+  if pk_recovery.length() > 0 {
+    pairs.push((cbor::CborValue::Text("pk_recovery"), cbor::CborValue::Bytes(pk_recovery)))
+  }
+  if pk_backup_box.length() > 0 {
+    pairs.push((cbor::CborValue::Text("pk_backup_box"), cbor::CborValue::Bytes(pk_backup_box)))
+  }
+  cbor_encode_det(cbor::CborValue::Map(pairs))
+}
+
+pub fn person_entry_signed_cbor_native(
+  seq : Int64,
+  prev_hash : Bytes,
+  kind : String,
+  device : Option[PersonDevice],
+  revoked_device_id : String,
+  pk_recovery : Bytes,
+  pk_backup_box : Bytes,
+  signer_kind : String,
+  signer_id : String,
+  created_at_ms : Int64,
+  sig : Bytes,
+) -> Result[Bytes, String] {
+  let mut pairs : Array[(cbor::CborValue, cbor::CborValue)] = [
+    (cbor::CborValue::Text("created_at_ms"), cbor_i64(created_at_ms)),
+    (cbor::CborValue::Text("kind"), cbor::CborValue::Text(kind)),
+    (cbor::CborValue::Text("prev_hash"), cbor::CborValue::Bytes(prev_hash)),
+    (cbor::CborValue::Text("seq"), cbor_i64(seq)),
+    (cbor::CborValue::Text("sig"), cbor::CborValue::Bytes(sig)),
+    (cbor::CborValue::Text("signer_id"), cbor::CborValue::Text(signer_id)),
+    (cbor::CborValue::Text("signer_kind"), cbor::CborValue::Text(signer_kind)),
+  ]
+  match device {
+    Some(d) => pairs.push((cbor::CborValue::Text("device"), device_to_cbor_native(d)?))
+    None => ()
+  }
+  if revoked_device_id.length() > 0 {
+    let rid = uuid_to_bytes(revoked_device_id)?
+    pairs.push((cbor::CborValue::Text("revoked_device_id"), cbor::CborValue::Bytes(rid)))
+  }
+  if pk_recovery.length() > 0 {
+    pairs.push((cbor::CborValue::Text("pk_recovery"), cbor::CborValue::Bytes(pk_recovery)))
+  }
+  if pk_backup_box.length() > 0 {
+    pairs.push((cbor::CborValue::Text("pk_backup_box"), cbor::CborValue::Bytes(pk_backup_box)))
+  }
+  cbor_encode_det(cbor::CborValue::Map(pairs))
+}
+
+pub fn sign_person_entry_native(sk_seed : Bytes, unsigned_cbor : Bytes) -> Result[Bytes, String] {
+  let msg = bytes_cat(TAG_PERSON_ENTRY.to_bytes(), unsigned_cbor)
+  match crypto::ed25519_sign(sk_seed, msg) {
+    Ok(sig) => Ok(sig)
+    Err(_) => Err("failed to sign person keychain entry")
+  }
+}
+
+fn validate_revoke_rotation(
+  prev_pk_recovery : Bytes,
+  prev_pk_backup_box : Bytes,
+  new_pk_recovery : Bytes,
+  new_pk_backup_box : Bytes,
+) -> Result[Unit, String] {
+  if new_pk_recovery.length() != 32 || new_pk_backup_box.length() != 32 {
+    return Err("device.revoke requires new 32-byte pk_recovery and pk_backup_box")
+  }
+  if bytes_eq(prev_pk_recovery, new_pk_recovery) {
+    return Err("device.revoke must rotate pk_recovery (cannot reuse old key)")
+  }
+  if bytes_eq(prev_pk_backup_box, new_pk_backup_box) {
+    return Err("device.revoke must rotate pk_backup_box (cannot reuse old key)")
+  }
+  Ok(())
+}
+
+fn check_trust_break(pinned_root_id : String, observed_root_id : String) -> Result[Unit, String] {
+  if pinned_root_id.length() > 0 && pinned_root_id != observed_root_id {
+    return Err("TRUST_BREAK_ALERT: pinned root_id=" + pinned_root_id +
+      " does not match observed root_id=" + observed_root_id)
+  }
+  Ok(())
+}
+
+pub struct VerifiedKeychain {
+  pub root_id : Bytes
+  pub root_id_b64 : String
+  pub head_seq : Int64
+  pub head_hash : Bytes
+  pub pk_recovery : Bytes
+  pub pk_backup_box : Bytes
+  pub active_devices : Array[PersonDevice]
+  pub all_devices : Array[PersonDevice]
+  pub recovered_since_seq : Option[Int64]
+  pub core_chain : link_core::PersonChainState
+}
+
+pub fn make_synthetic_core_chain_native(
+  root_id : Bytes,
+  head_seq : Int64,
+  pk_recovery : Bytes,
+  pk_backup_box : Bytes,
+  active_devices : Array[PersonDevice],
+) -> link_core::PersonChainState {
+  let devs : Array[link_core::ChainDeviceState] = []
+  for i in 0..<active_devices.length() {
+    let d = active_devices[i]
+    let plat = link_core::Platform::parse(d.platform).unwrap_or(link_core::Platform::NativeLinux)
+    let hw = link_core::HwPresence::parse(d.hw_presence).unwrap_or(link_core::HwPresence::OsKeyring)
+    devs.push(link_core::ChainDeviceState::{
+      device: link_core::PersonDevice::{
+        device_id: d.device_id,
+        label: d.label,
+        platform: plat,
+        hw_presence: hw,
+        pk_device_sign: d.pk_device_sign,
+        pk_device_box: d.pk_device_box,
+        pk_approval_p256: d.pk_approval_p256,
+        added_at_ms: d.added_at_ms,
+      },
+      revoked: false,
+      added_seq: 0L,
+      revoked_seq: None,
+    })
+  }
+  link_core::PersonChainState::{
+    root_id: root_id,
+    head_seq: head_seq,
+    head_hash: zeros(32),
+    pk_recovery: pk_recovery,
+    pk_backup_box: pk_backup_box,
+    devices: devs,
+    recovered_since_seq: None,
+  }
+}
+
+fn core_device_to_native_device(d : link_core::PersonDevice) -> PersonDevice {
+  PersonDevice::{
+    device_id: d.device_id,
+    label: d.label,
+    platform: d.platform.as_str(),
+    hw_presence: d.hw_presence.as_str(),
+    pk_device_sign: d.pk_device_sign,
+    pk_device_box: d.pk_device_box,
+    pk_approval_p256: d.pk_approval_p256,
+    added_at_ms: d.added_at_ms,
+  }
+}
+
+/// Strictly verify a fetched personal key chain directly via `link_core`.
+pub fn verify_person_keychain_native(
+  entries_json : Array[json::Json],
+  expected_root_id_b64 : String,
+) -> Result[VerifiedKeychain, String] {
+  if entries_json.length() == 0 {
+    return Err("INVALID_KEYCHAIN: empty keychain entries")
+  }
+  let mut state_opt : Option[link_core::PersonChainState] = None
+  for i in 0..<entries_json.length() {
+    let ej = entries_json[i]
+    let raw = match b64url_decode(ej.get_str("entry_b64").unwrap_or("")) {
+      Ok(b) => b
+      Err(e) => return Err("INVALID_KEYCHAIN: entry " + i.to_string() + " bad entry_b64: " + e)
+    }
+    let ehash = crypto::sha256(raw)
+    let claimed_hash = ej.get_str("entry_hash").unwrap_or("")
+    if claimed_hash.length() > 0 && b64url_encode(ehash) != claimed_hash {
+      return Err("INVALID_KEYCHAIN: entry_hash mismatch at seq " + i.to_string())
+    }
+    let core_entry = match link_core::person_entry_from_cbor_bytes(raw) {
+      Ok(ce) => ce
+      Err(e) => return Err("INVALID_KEYCHAIN: " + link_core::core_error_message(e))
+    }
+    if core_entry.seq != i.to_int64() {
+      return Err("INVALID_KEYCHAIN: non-dense seq expected " + i.to_string() + ", got " + core_entry.seq.to_string())
+    }
+    match state_opt {
+      None => {
+        let st = match link_core::init_person_chain(core_entry) {
+          Ok(s) => s
+          Err(e) => return Err("INVALID_KEYCHAIN_SIGNATURE: " + link_core::core_error_message(e))
+        }
+        check_trust_break(expected_root_id_b64, b64url_encode(st.root_id))?
+        state_opt = Some(st)
+      }
+      Some(st) => {
+        let next_st = match link_core::apply_person_entry(st, core_entry) {
+          Ok(s) => s
+          Err(e) => return Err("INVALID_KEYCHAIN_SIGNATURE: " + link_core::core_error_message(e))
+        }
+        state_opt = Some(next_st)
+      }
+    }
+  }
+  let final_st = match state_opt {
+    Some(s) => s
+    None => return Err("INVALID_KEYCHAIN: empty keychain state")
+  }
+  let active : Array[PersonDevice] = []
+  let all_devs : Array[PersonDevice] = []
+  for di in 0..<final_st.devices.length() {
+    let ds = final_st.devices[di]
+    let cd = core_device_to_native_device(ds.device)
+    all_devs.push(cd)
+    if !ds.revoked {
+      active.push(cd)
+    }
+  }
+  Ok(VerifiedKeychain::{
+    root_id: final_st.root_id,
+    root_id_b64: b64url_encode(final_st.root_id),
+    head_seq: final_st.head_seq,
+    head_hash: final_st.head_hash,
+    pk_recovery: final_st.pk_recovery,
+    pk_backup_box: final_st.pk_backup_box,
+    active_devices: active,
+    all_devices: all_devs,
+    recovered_since_seq: final_st.recovered_since_seq,
+    core_chain: final_st,
+  })
+}
+
+// ============================================================
+// HPKE Epoch Boxes
+// ============================================================
+
+pub fn epoch_box_info_native(channel_id : String, epoch_id : UInt64, recipient_id : String) -> Result[Bytes, String] {
+  let cid = uuid_to_bytes(channel_id)?
+  Ok(bytes_cat_many([
+    TAG_EPOCH_BOX.to_bytes(),
+    cid,
+    u64_be(epoch_id),
+    recipient_id.to_bytes(),
+  ]))
+}
+
+pub struct EpochBox {
+  pub channel_id : String
+  pub epoch_id : Int64
+  pub recipient_id : String
+  pub suite_id : Int
+  pub enc : Bytes
+  pub ct : Bytes
+}
+
+pub fn seal_epoch_box_native(
+  channel_id : String,
+  epoch_id : Int64,
+  recipient_id : String,
+  recipient_pk_x25519 : Bytes,
+  k_epoch : Bytes,
+  ephemeral_sk : Bytes,
+) -> Result[EpochBox, String] {
+  if k_epoch.length() != 32 {
+    return Err("K_epoch must be 32 bytes")
+  }
+  let suite = match hpke::Suite::new(hpke::kem_x25519_hkdf_sha256, hpke::kdf_hkdf_sha256, hpke::aead_chacha20_poly1305) {
+    Ok(s) => s
+    Err(e) => return Err(hpke::hpke_error_message(e))
+  }
+  let info = epoch_box_info_native(channel_id, epoch_id.to_uint64(), recipient_id)?
+  let (enc, ctx) = match hpke::setup_sender(suite, recipient_pk_x25519, info, ephemeral_sk) {
+    Ok(pair) => pair
+    Err(e) => return Err(hpke::hpke_error_message(e))
+  }
+  let ct = match ctx.seal(Bytes::new(0), k_epoch) {
+    Ok(c) => {
+      ctx.wipe()
+      c
+    }
+    Err(e) => {
+      ctx.wipe()
+      return Err(hpke::hpke_error_message(e))
+    }
+  }
+  Ok(EpochBox::{
+    channel_id: channel_id,
+    epoch_id: epoch_id,
+    recipient_id: recipient_id,
+    suite_id: EPOCH_SUITE_X25519,
+    enc: enc,
+    ct: ct,
+  })
+}
+
+pub fn open_epoch_box_native(
+  channel_id : String,
+  epoch_id : Int64,
+  recipient_id : String,
+  recipient_sk_x25519 : Bytes,
+  enc : Bytes,
+  ct : Bytes,
+) -> Result[Bytes, String] {
+  let suite = match hpke::Suite::new(hpke::kem_x25519_hkdf_sha256, hpke::kdf_hkdf_sha256, hpke::aead_chacha20_poly1305) {
+    Ok(s) => s
+    Err(e) => return Err(hpke::hpke_error_message(e))
+  }
+  let info = epoch_box_info_native(channel_id, epoch_id.to_uint64(), recipient_id)?
+  let ctx = match hpke::setup_recipient(suite, enc, recipient_sk_x25519, info) {
+    Ok(c) => c
+    Err(e) => return Err(hpke::hpke_error_message(e))
+  }
+  match ctx.open(Bytes::new(0), ct) {
+    Ok(pt) => {
+      ctx.wipe()
+      if pt.length() != 32 {
+        return Err("decrypted K_epoch is not 32 bytes")
+      }
+      Ok(pt)
+    }
+    Err(e) => {
+      ctx.wipe()
+      Err("epoch box decrypt failed: " + hpke::hpke_error_message(e))
+    }
+  }
+}
+
+pub fn seal_epoch_boxes_for_users_native(
+  w : World,
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+  user_keychains : Array[(String, VerifiedKeychain)],
+  exclude_device_id : String,
+  include_agents : Array[(String, Bytes)],
+  include_apps : Array[(String, Bytes)],
+) -> Result[Array[json::Json], String] {
+  let boxes : Array[json::Json] = []
+  for ui in 0..<user_keychains.length() {
+    let uid = user_keychains[ui].0
+    let kc = user_keychains[ui].1
+    for di in 0..<kc.active_devices.length() {
+      let dev = kc.active_devices[di]
+      if exclude_device_id.length() > 0 && dev.device_id == exclude_device_id {
+        continue
+      }
+      let eph = random_bytes_or_err(w, 32)?
+      let eb = seal_epoch_box_native(channel_id, epoch_id, "dev:" + dev.device_id, dev.pk_device_box, k_epoch, eph)?
+      wipe_bytes(eph)
+      boxes.push(json::Json::obj([
+        ("recipient_id", json::Json::str(eb.recipient_id)),
+        ("suite_id", json::Json::int(eb.suite_id.to_int64())),
+        ("enc_b64", json::Json::str(b64url_encode(eb.enc))),
+        ("ct_b64", json::Json::str(b64url_encode(eb.ct))),
+      ]))
+    }
+    let eph_b = random_bytes_or_err(w, 32)?
+    let eb_b = seal_epoch_box_native(channel_id, epoch_id, "backup:" + uid, kc.pk_backup_box, k_epoch, eph_b)?
+    wipe_bytes(eph_b)
+    boxes.push(json::Json::obj([
+      ("recipient_id", json::Json::str(eb_b.recipient_id)),
+      ("suite_id", json::Json::int(eb_b.suite_id.to_int64())),
+      ("enc_b64", json::Json::str(b64url_encode(eb_b.enc))),
+      ("ct_b64", json::Json::str(b64url_encode(eb_b.ct))),
+    ]))
+  }
+  for ai in 0..<include_agents.length() {
+    let lid = include_agents[ai].0
+    let pk_box = include_agents[ai].1
+    let eph_a = random_bytes_or_err(w, 32)?
+    let eb_a = seal_epoch_box_native(channel_id, epoch_id, "agent:" + lid, pk_box, k_epoch, eph_a)?
+    wipe_bytes(eph_a)
+    boxes.push(json::Json::obj([
+      ("recipient_id", json::Json::str(eb_a.recipient_id)),
+      ("suite_id", json::Json::int(eb_a.suite_id.to_int64())),
+      ("enc_b64", json::Json::str(b64url_encode(eb_a.enc))),
+      ("ct_b64", json::Json::str(b64url_encode(eb_a.ct))),
+    ]))
+  }
+  for pi in 0..<include_apps.length() {
+    let bid = include_apps[pi].0
+    let pk_box = include_apps[pi].1
+    if bid.length() > 0 && pk_box.length() == 32 {
+      let eph_p = random_bytes_or_err(w, 32)?
+      let eb_p = seal_epoch_box_native(channel_id, epoch_id, "app:" + bid, pk_box, k_epoch, eph_p)?
+      wipe_bytes(eph_p)
+      boxes.push(json::Json::obj([
+        ("recipient_id", json::Json::str(eb_p.recipient_id)),
+        ("suite_id", json::Json::int(eb_p.suite_id.to_int64())),
+        ("enc_b64", json::Json::str(b64url_encode(eb_p.enc))),
+        ("ct_b64", json::Json::str(b64url_encode(eb_p.ct))),
+      ]))
+    }
+  }
+  Ok(boxes)
+}
+
+// ============================================================
+// Signed Envelopes
+// ============================================================
+
+fn envelope_aad(channel_id : String, epoch_id : Int64, client_msg_id : String) -> Result[Bytes, String] {
+  let cid = uuid_to_bytes(channel_id)?
+  let mid = uuid_to_bytes(client_msg_id)?
+  cbor_encode_det(cbor::CborValue::Array([
+    cbor::CborValue::Unsigned(PROTO_VERSION.to_int64().to_uint64()),
+    cbor::CborValue::Bytes(cid),
+    cbor::CborValue::Unsigned(epoch_id.to_uint64()),
+    cbor::CborValue::Bytes(mid),
+  ]))
+}
+
+pub fn envelope_inner_cbor_native(
+  body_json : String,
+  channel_id : String,
+  client_msg_id : String,
+  created_at_ms : Int64,
+  epoch_id : Int64,
+  msg_type : String,
+  prev_channel_msg_hash : Bytes,
+  roster_head_hash : Bytes,
+  sender_id : String,
+  sender_kind : String,
+  sender_root_id : Bytes,
+  sender_seq : Int64,
+  via_link_id : String,
+  sig_opt : Option[Bytes],
+) -> Result[Bytes, String] {
+  let mut pairs : Array[(cbor::CborValue, cbor::CborValue)] = [
+    (cbor::CborValue::Text("body"), cbor::CborValue::Text(body_json)),
+    (cbor::CborValue::Text("channel_id"), cbor::CborValue::Bytes(uuid_to_bytes(channel_id)?)),
+    (cbor::CborValue::Text("client_msg_id"), cbor::CborValue::Bytes(uuid_to_bytes(client_msg_id)?)),
+    (cbor::CborValue::Text("created_at_ms"), cbor_i64(created_at_ms)),
+    (cbor::CborValue::Text("epoch_id"), cbor_i64(epoch_id)),
+    (cbor::CborValue::Text("msg_type"), cbor::CborValue::Text(msg_type)),
+    (cbor::CborValue::Text("prev_channel_msg_hash"), cbor::CborValue::Bytes(prev_channel_msg_hash)),
+    (cbor::CborValue::Text("proto_v"), cbor::CborValue::Unsigned(PROTO_VERSION.to_int64().to_uint64())),
+    (cbor::CborValue::Text("roster_head_hash"), cbor::CborValue::Bytes(roster_head_hash)),
+    (cbor::CborValue::Text("sender_id"), cbor::CborValue::Bytes(uuid_to_bytes(sender_id)?)),
+    (cbor::CborValue::Text("sender_kind"), cbor::CborValue::Text(sender_kind)),
+    (cbor::CborValue::Text("sender_root_id"), cbor::CborValue::Bytes(sender_root_id)),
+    (cbor::CborValue::Text("sender_seq"), cbor_i64(sender_seq)),
+  ]
+  if via_link_id.length() > 0 {
+    pairs.push((cbor::CborValue::Text("via_link_id"), cbor::CborValue::Bytes(uuid_to_bytes(via_link_id)?)))
+  }
+  match sig_opt {
+    Some(s) => pairs.push((cbor::CborValue::Text("sig"), cbor::CborValue::Bytes(s)))
+    None => ()
+  }
+  cbor_encode_det(cbor::CborValue::Map(pairs))
+}
+
+pub fn sign_envelope_inner_native(sk_seed : Bytes, inner_unsigned_cbor : Bytes) -> Result[Bytes, String] {
+  let msg = bytes_cat(TAG_ENVELOPE_SIG.to_bytes(), inner_unsigned_cbor)
+  match crypto::ed25519_sign(sk_seed, msg) {
+    Ok(sig) => Ok(sig)
+    Err(_) => Err("envelope sign failed")
+  }
+}
+
+pub fn verify_envelope_inner_sig_native(pk : Bytes, inner_unsigned_cbor : Bytes, sig : Bytes) -> Result[Unit, String] {
+  let msg = bytes_cat(TAG_ENVELOPE_SIG.to_bytes(), inner_unsigned_cbor)
+  match crypto::ed25519_verify_strict(pk, msg, sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err("envelope signature verification failed")
+  }
+}
+
+pub fn seal_envelope_native(
+  k_epoch : Bytes,
+  nonce_24 : Bytes,
+  channel_id : String,
+  epoch_id : Int64,
+  client_msg_id : String,
+  inner_signed_cbor : Bytes,
+) -> Result[Bytes, String] {
+  let aad = envelope_aad(channel_id, epoch_id, client_msg_id)?
+  match crypto::xchacha20_poly1305_seal(k_epoch, nonce_24, aad, inner_signed_cbor) {
+    Ok(ct) => Ok(ct)
+    Err(_) => Err("xchacha20-poly1305 seal failed")
+  }
+}
+
+pub fn open_envelope_native(
+  k_epoch : Bytes,
+  nonce_24 : Bytes,
+  channel_id : String,
+  epoch_id : Int64,
+  client_msg_id : String,
+  ct : Bytes,
+) -> Result[Bytes, String] {
+  let aad = envelope_aad(channel_id, epoch_id, client_msg_id)?
+  match crypto::xchacha20_poly1305_open(k_epoch, nonce_24, aad, ct) {
+    Ok(pt) => Ok(pt)
+    Err(_) => Err("xchacha20-poly1305 open failed")
+  }
+}
+
+pub fn compute_sender_tag_native(k_epoch : Bytes, sender_id : String) -> String {
+  let mac = crypto::hmac_sha256(k_epoch, (TAG_SENDER_TAG + sender_id).to_bytes())
+  b64url_encode(mac.slice(0, 16))
+}
+
+pub struct DecodedEnvelopeInner {
+  pub body_json : String
+  pub channel_id : String
+  pub client_msg_id : String
+  pub created_at_ms : Int64
+  pub epoch_id : Int64
+  pub msg_type : String
+  pub prev_channel_msg_hash : Bytes
+  pub roster_head_hash : Bytes
+  pub sender_id : String
+  pub sender_kind : String
+  pub sender_root_id : Bytes
+  pub sender_seq : Int64
+  pub via_link_id : String
+  pub sig : Bytes
+  pub unsigned_cbor : Bytes
+}
+
+pub fn decode_envelope_inner_cbor_native(raw : Bytes) -> Result[DecodedEnvelopeInner, String] {
+  let pairs = cbor_decode_map(raw)?
+  let body_json = match cbor_map_get(pairs, "body") {
+    Some(cbor::CborValue::Text(t)) => t
+    _ => return Err("invalid EnvelopeInner.body (expected Text JSON string)")
+  }
+  Ok(DecodedEnvelopeInner::{
+    body_json: body_json,
+    channel_id: cbor_req_uuid(pairs, "channel_id")?,
+    client_msg_id: cbor_req_uuid(pairs, "client_msg_id")?,
+    created_at_ms: cbor_req_i64(pairs, "created_at_ms")?,
+    epoch_id: cbor_req_i64(pairs, "epoch_id")?,
+    msg_type: cbor_req_text(pairs, "msg_type")?,
+    prev_channel_msg_hash: cbor_req_bytes(pairs, "prev_channel_msg_hash")?,
+    roster_head_hash: cbor_req_bytes(pairs, "roster_head_hash")?,
+    sender_id: cbor_req_uuid(pairs, "sender_id")?,
+    sender_kind: cbor_req_text(pairs, "sender_kind")?,
+    sender_root_id: cbor_req_bytes(pairs, "sender_root_id")?,
+    sender_seq: cbor_req_i64(pairs, "sender_seq")?,
+    via_link_id: cbor_opt_uuid(pairs, "via_link_id"),
+    sig: cbor_req_bytes(pairs, "sig")?,
+    unsigned_cbor: cbor_map_without_sig(pairs)?,
+  })
+}
+
+// ============================================================
+// Roster Chain Encoding & Verification
+// ============================================================
+
+pub struct RosterPayload {
+  pub anchor_msg_hash : Option[Bytes]
+  pub anchor_seq : Option[Int64]
+  pub binding_id : String
+  pub channel_kind : String
+  pub epoch_key_commit : Option[Bytes]
+  pub expires_at_ms : Option[Int64]
+  pub inviter_root_id : Option[Bytes]
+  pub link_id : String
+  pub member_root_id : Option[Bytes]
+  pub member_user_id : String
+  pub pk_agent_box : Option[Bytes]
+  pub pk_agent_sign : Option[Bytes]
+  pub pk_app_box : Option[Bytes]
+  pub pk_app_sign : Option[Bytes]
+}
+
+pub fn roster_payload_empty() -> RosterPayload {
+  RosterPayload::{
+    anchor_msg_hash: None,
+    anchor_seq: None,
+    binding_id: "",
+    channel_kind: "",
+    epoch_key_commit: None,
+    expires_at_ms: None,
+    inviter_root_id: None,
+    link_id: "",
+    member_root_id: None,
+    member_user_id: "",
+    pk_agent_box: None,
+    pk_agent_sign: None,
+    pk_app_box: None,
+    pk_app_sign: None,
+  }
+}
+
+fn roster_payload_to_cbor(p : RosterPayload) -> Result[cbor::CborValue, String] {
+  let mut pairs : Array[(cbor::CborValue, cbor::CborValue)] = []
+  match p.anchor_msg_hash {
+    Some(h) => pairs.push((cbor::CborValue::Text("anchor_msg_hash"), cbor::CborValue::Bytes(h)))
+    None => ()
+  }
+  match p.anchor_seq {
+    Some(s) => pairs.push((cbor::CborValue::Text("anchor_seq"), cbor_i64(s)))
+    None => ()
+  }
+  if p.binding_id.length() > 0 {
+    pairs.push((cbor::CborValue::Text("binding_id"), cbor::CborValue::Bytes(uuid_to_bytes(p.binding_id)?)))
+  }
+  if p.channel_kind.length() > 0 {
+    pairs.push((cbor::CborValue::Text("channel_kind"), cbor::CborValue::Text(p.channel_kind)))
+  }
+  match p.epoch_key_commit {
+    Some(c) => pairs.push((cbor::CborValue::Text("epoch_key_commit"), cbor::CborValue::Bytes(c)))
+    None => ()
+  }
+  match p.expires_at_ms {
+    Some(ts) => pairs.push((cbor::CborValue::Text("expires_at_ms"), cbor_i64(ts)))
+    None => ()
+  }
+  match p.inviter_root_id {
+    Some(r) => pairs.push((cbor::CborValue::Text("inviter_root_id"), cbor::CborValue::Bytes(r)))
+    None => ()
+  }
+  if p.link_id.length() > 0 {
+    pairs.push((cbor::CborValue::Text("link_id"), cbor::CborValue::Bytes(uuid_to_bytes(p.link_id)?)))
+  }
+  match p.member_root_id {
+    Some(r) => pairs.push((cbor::CborValue::Text("member_root_id"), cbor::CborValue::Bytes(r)))
+    None => ()
+  }
+  if p.member_user_id.length() > 0 {
+    pairs.push((cbor::CborValue::Text("member_user_id"), cbor::CborValue::Bytes(uuid_to_bytes(p.member_user_id)?)))
+  }
+  match p.pk_agent_box {
+    Some(pk) => pairs.push((cbor::CborValue::Text("pk_agent_box"), cbor::CborValue::Bytes(pk)))
+    None => ()
+  }
+  match p.pk_agent_sign {
+    Some(pk) => pairs.push((cbor::CborValue::Text("pk_agent_sign"), cbor::CborValue::Bytes(pk)))
+    None => ()
+  }
+  match p.pk_app_box {
+    Some(pk) => pairs.push((cbor::CborValue::Text("pk_app_box"), cbor::CborValue::Bytes(pk)))
+    None => ()
+  }
+  match p.pk_app_sign {
+    Some(pk) => pairs.push((cbor::CborValue::Text("pk_app_sign"), cbor::CborValue::Bytes(pk)))
+    None => ()
+  }
+  Ok(cbor::CborValue::Map(pairs))
+}
+
+fn roster_entry_cbor(
+  actor_id : String,
+  actor_kind : String,
+  actor_root_id : Bytes,
+  actor_keychain_seq : Int64,
+  channel_id : String,
+  created_at_ms : Int64,
+  epoch_id : Int64,
+  kind : String,
+  payload : RosterPayload,
+  prev_hash : Bytes,
+  roster_seq : Int64,
+  sig_opt : Option[Bytes],
+) -> Result[Bytes, String] {
+  let mut pairs : Array[(cbor::CborValue, cbor::CborValue)] = [
+    (cbor::CborValue::Text("actor_id"), cbor::CborValue::Bytes(uuid_to_bytes(actor_id)?)),
+    (cbor::CborValue::Text("actor_keychain_seq"), cbor_i64(actor_keychain_seq)),
+    (cbor::CborValue::Text("actor_kind"), cbor::CborValue::Text(actor_kind)),
+    (cbor::CborValue::Text("actor_root_id"), cbor::CborValue::Bytes(actor_root_id)),
+    (cbor::CborValue::Text("channel_id"), cbor::CborValue::Bytes(uuid_to_bytes(channel_id)?)),
+    (cbor::CborValue::Text("created_at_ms"), cbor_i64(created_at_ms)),
+    (cbor::CborValue::Text("epoch_id"), cbor_i64(epoch_id)),
+    (cbor::CborValue::Text("kind"), cbor::CborValue::Text(kind)),
+    (cbor::CborValue::Text("payload"), roster_payload_to_cbor(payload)?),
+    (cbor::CborValue::Text("prev_hash"), cbor::CborValue::Bytes(prev_hash)),
+    (cbor::CborValue::Text("roster_seq"), cbor_i64(roster_seq)),
+  ]
+  match sig_opt {
+    Some(s) => pairs.push((cbor::CborValue::Text("sig"), cbor::CborValue::Bytes(s)))
+    None => ()
+  }
+  cbor_encode_det(cbor::CborValue::Map(pairs))
+}
+
+pub fn build_signed_roster_entry_native(
+  actor_id : String,
+  actor_kind : String,
+  actor_root_id : Bytes,
+  actor_keychain_seq : Int64,
+  sk_sign : Bytes,
+  channel_id : String,
+  created_at_ms : Int64,
+  epoch_id : Int64,
+  kind : String,
+  payload : RosterPayload,
+  prev_hash : Bytes,
+  roster_seq : Int64,
+) -> Result[(json::Json, Bytes), String] {
+  let unsigned = roster_entry_cbor(
+    actor_id, actor_kind, actor_root_id, actor_keychain_seq, channel_id, created_at_ms, epoch_id, kind, payload, prev_hash, roster_seq, None,
+  )?
+  let sig_msg = bytes_cat(TAG_ROSTER_ENTRY.to_bytes(), unsigned)
+  let sig = match crypto::ed25519_sign(sk_sign, sig_msg) {
+    Ok(s) => s
+    Err(_) => return Err("failed to sign roster entry")
+  }
+  let signed = roster_entry_cbor(
+    actor_id, actor_kind, actor_root_id, actor_keychain_seq, channel_id, created_at_ms, epoch_id, kind, payload, prev_hash, roster_seq, Some(sig),
+  )?
+  let entry_hash = crypto::sha256(signed)
+  let mut fields : Array[(String, json::Json)] = [
+    ("roster_seq", json::Json::int(roster_seq)),
+    ("prev_hash", json::Json::str(b64url_encode(prev_hash))),
+    ("entry_hash", json::Json::str(b64url_encode(entry_hash))),
+    ("kind", json::Json::str(kind)),
+    ("epoch_id", json::Json::int(epoch_id)),
+    ("entry_b64", json::Json::str(b64url_encode(signed))),
+  ]
+  match payload.anchor_seq {
+    Some(s) => fields.push(("anchor_seq", json::Json::int(s)))
+    None => ()
+  }
+  match payload.anchor_msg_hash {
+    Some(h) => fields.push(("anchor_msg_hash", json::Json::str(b64url_encode(h))))
+    None => ()
+  }
+  if payload.member_user_id.length() > 0 {
+    fields.push(("member_user_id", json::Json::str(payload.member_user_id)))
+  }
+  Ok((json::Json::obj(fields), entry_hash))
+}
+
+pub struct ActiveRosterAgent {
+  pub link_id : String
+  pub pk_agent_sign : Bytes
+  pub pk_agent_box : Bytes
+  pub admitted_epoch : Int64
+  pub expires_at_ms : Int64
+  pub anchor_seq : Int64
+  pub anchor_msg_hash : Bytes
+}
+
+pub struct VerifiedRoster {
+  pub core_roster : link_core::RosterState
+  pub member_keychains : Array[(String, VerifiedKeychain)]
+  pub roster_seq : Int64
+  pub head_hash : Bytes
+  pub current_epoch : Int64
+  pub creator_root_id : Bytes
+  pub channel_kind : String
+  pub member_user_ids : Array[String]
+  pub member_epochs : Array[(String, Int64, Int64)]
+  pub member_add_anchors : Array[(String, Int64, Int64, Bytes)]
+  pub member_chains : Array[link_core::VerifiedMemberChain]
+  pub entry_hashes : Array[(Int64, Bytes)]
+  pub epoch_commits : Array[(Int64, Bytes)]
+  pub member_keychain_seqs : Array[(Bytes, Int64)]
+  pub active_agents : Array[ActiveRosterAgent]
+  pub known_agents : Array[ActiveRosterAgent]
+  pub app_binding_id : String
+  pub app_pk_sign : Option[Bytes]
+  pub app_pk_box : Option[Bytes]
+}
+
+pub fn core_roster_has_member_pair(
+  core_roster : link_core::RosterState,
+  user_id : String,
+  root_id : Bytes,
+) -> Bool {
+  if user_id.length() == 0 || root_id.length() != 32 {
+    return false
+  }
+  for i in 0..<core_roster.members.length() {
+    let m = core_roster.members[i]
+    if m.user_id == user_id && bytes_eq(m.root_id, root_id) {
+      return true
+    }
+  }
+  false
+}
+
+/// Return verified member keychains strictly for active members in `self.core_roster.members`,
+/// matching BOTH `(m.user_id, m.root_id)` (never includes non-roster users or aliased user_ids
+/// injected via relay `members_meta`). Fails closed if any active roster member lacks a chain.
+pub fn VerifiedRoster::current_member_keychains(
+  self : VerifiedRoster,
+) -> Result[Array[(String, VerifiedKeychain)], String] {
+  let out : Array[(String, VerifiedKeychain)] = []
+  for mi in 0..<self.core_roster.members.length() {
+    let m = self.core_roster.members[mi]
+    let mut found : Option[(String, VerifiedKeychain)] = None
+    for ki in 0..<self.member_keychains.length() {
+      let entry = self.member_keychains[ki]
+      if entry.0 == m.user_id && bytes_eq(entry.1.root_id, m.root_id) {
+        found = Some(entry)
+        break
+      }
+    }
+    match found {
+      Some(pair) => {
+        let mut dup = false
+        for j in 0..<out.length() {
+          if out[j].0 == m.user_id && bytes_eq(out[j].1.root_id, m.root_id) {
+            dup = true
+            break
+          }
+        }
+        if !dup {
+          out.push(pair)
+        }
+      }
+      None => return Err("ROSTER_ALERT: missing verified keychain for roster member " + m.user_id)
+    }
+  }
+  Ok(out)
+}
+
+pub fn VerifiedRoster::epoch_commit(self : VerifiedRoster, epoch_id : Int64) -> Option[Bytes] {
+  for i in 0..<self.epoch_commits.length() {
+    if self.epoch_commits[i].0 == epoch_id {
+      return Some(self.epoch_commits[i].1)
+    }
+  }
+  None
+}
+
+pub fn VerifiedRoster::entry_hash_at(self : VerifiedRoster, seq : Int64) -> Option[Bytes] {
+  for i in 0..<self.entry_hashes.length() {
+    if self.entry_hashes[i].0 == seq {
+      return Some(self.entry_hashes[i].1)
+    }
+  }
+  None
+}
+
+pub fn verify_epoch_key_commit_str(
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+  expected_commit_opt : Option[Bytes],
+) -> Result[Unit, String] {
+  let expected = match expected_commit_opt {
+    Some(c) => c
+    None => return Err("ROSTER_ALERT: missing epoch_key_commit for epoch " + epoch_id.to_string())
+  }
+  match link_core::verify_epoch_key_commit(channel_id, epoch_id, k_epoch, expected) {
+    Ok(_) => Ok(())
+    Err(e) => Err("ROSTER_ALERT: " + link_core::core_error_message(e))
+  }
+}
+
+pub fn compute_epoch_key_commit_str(
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+) -> Result[Bytes, String] {
+  match link_core::compute_epoch_key_commit(channel_id, epoch_id, k_epoch) {
+    Ok(c) => Ok(c)
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
+pub fn dry_run_init_roster(
+  expected_channel_id : String,
+  entry_json : json::Json,
+  chains : Array[link_core::VerifiedMemberChain],
+) -> Result[link_core::RosterState, String] {
+  let raw = b64url_decode(entry_json.get_str("entry_b64").unwrap_or(""))?
+  let core_entry = match link_core::roster_entry_from_cbor_bytes(raw) {
+    Ok(ce) => ce
+    Err(e) => return Err("ROSTER_ALERT: " + link_core::core_error_message(e))
+  }
+  match link_core::init_roster(expected_channel_id, core_entry, chains) {
+    Ok(st) => Ok(st)
+    Err(e) => Err("ROSTER_ALERT: " + link_core::core_error_message(e))
+  }
+}
+
+pub fn dry_run_apply_roster_entry(
+  roster : VerifiedRoster,
+  entry_json : json::Json,
+  extra_chains : Array[link_core::VerifiedMemberChain],
+) -> Result[link_core::RosterState, String] {
+  let raw = b64url_decode(entry_json.get_str("entry_b64").unwrap_or(""))?
+  let core_entry = match link_core::roster_entry_from_cbor_bytes(raw) {
+    Ok(ce) => ce
+    Err(e) => return Err("ROSTER_ALERT: " + link_core::core_error_message(e))
+  }
+  let chains : Array[link_core::VerifiedMemberChain] = []
+  for i in 0..<roster.member_chains.length() {
+    chains.push(roster.member_chains[i])
+  }
+  for i in 0..<extra_chains.length() {
+    let ec = extra_chains[i]
+    let mut dup = false
+    for j in 0..<chains.length() {
+      if chains[j].user_id == ec.user_id && bytes_eq(chains[j].chain.root_id, ec.chain.root_id) {
+        dup = true
+        break
+      }
+    }
+    if !dup {
+      chains.push(ec)
+    }
+  }
+  match link_core::apply_roster_entry(roster.core_roster, core_entry, chains) {
+    Ok(st) => Ok(st)
+    Err(e) => Err("ROSTER_ALERT: " + link_core::core_error_message(e))
+  }
+}
+
+pub fn dry_run_apply_roster_state(
+  core_state : link_core::RosterState,
+  entry_json : json::Json,
+  chains : Array[link_core::VerifiedMemberChain],
+) -> Result[link_core::RosterState, String] {
+  let raw = b64url_decode(entry_json.get_str("entry_b64").unwrap_or(""))?
+  let core_entry = match link_core::roster_entry_from_cbor_bytes(raw) {
+    Ok(ce) => ce
+    Err(e) => return Err("ROSTER_ALERT: " + link_core::core_error_message(e))
+  }
+  match link_core::apply_roster_entry(core_state, core_entry, chains) {
+    Ok(st) => Ok(st)
+    Err(e) => Err("ROSTER_ALERT: " + link_core::core_error_message(e))
+  }
+}
+
+pub fn was_user_member_in_epoch_native(roster : VerifiedRoster, user_id : String, epoch_id : Int64) -> Bool {
+  roster.core_roster.was_user_member_in_epoch(user_id, epoch_id)
+}
+
+pub fn roster_include_apps_native(roster : VerifiedRoster) -> Array[(String, Bytes)] {
+  if roster.channel_kind == "app_audit" && roster.app_binding_id.length() > 0 {
+    match roster.app_pk_box {
+      Some(pk) => if pk.length() == 32 { [(roster.app_binding_id, pk)] } else { [] }
+      None => []
+    }
+  } else {
+    []
+  }
+}
+
+/// Strictly verify a channel roster chain via `link_core::init_roster` and
+/// `link_core::apply_roster_entry` against verified Personal Key Chains.
+pub fn verify_roster_chain_with_chains(
+  entries_json : Array[json::Json],
+  expected_channel_id : String,
+  chains : Array[link_core::VerifiedMemberChain],
+) -> Result[VerifiedRoster, String] {
+  if entries_json.length() == 0 {
+    return Err("ROSTER_ALERT: empty roster chain")
+  }
+  let mut state_opt : Option[link_core::RosterState] = None
+  let mut member_epochs : Array[(String, Int64, Int64)] = []
+  let member_add_anchors : Array[(String, Int64, Int64, Bytes)] = []
+  let entry_hashes : Array[(Int64, Bytes)] = []
+  let mut admitted_epochs : Array[(String, Int64)] = []
+  for i in 0..<entries_json.length() {
+    let ej = entries_json[i]
+    let raw = match b64url_decode(ej.get_str("entry_b64").unwrap_or("")) {
+      Ok(b) => b
+      Err(e) => return Err("ROSTER_ALERT: invalid entry_b64 at " + i.to_string() + ": " + e)
+    }
+    let ehash = crypto::sha256(raw)
+    let claimed = ej.get_str("entry_hash").unwrap_or("")
+    if claimed.length() > 0 && b64url_encode(ehash) != claimed {
+      return Err("ROSTER_ALERT: entry_hash mismatch at roster_seq " + i.to_string())
+    }
+    let core_entry = match link_core::roster_entry_from_cbor_bytes(raw) {
+      Ok(ce) => ce
+      Err(e) => return Err("ROSTER_ALERT: " + link_core::core_error_message(e))
+    }
+    if core_entry.roster_seq != i.to_int64() {
+      return Err("ROSTER_ALERT: non-dense roster_seq expected " + i.to_string() + ", got " + core_entry.roster_seq.to_string())
+    }
+    let next_state = match state_opt {
+      None => match link_core::init_roster(expected_channel_id, core_entry, chains) {
+        Ok(st) => {
+          for mi in 0..<st.members.length() {
+            member_epochs.push((st.members[mi].user_id, core_entry.epoch_id, 0L))
+          }
+          st
+        }
+        Err(e) => return Err("ROSTER_ALERT: " + link_core::core_error_message(e))
+      }
+      Some(st) => match link_core::apply_roster_entry(st, core_entry, chains) {
+        Ok(nst) => {
+          match core_entry.kind {
+            link_core::RosterEntryKind::MemberAdd => {
+              let muid = core_entry.payload.member_user_id.unwrap_or("")
+              if muid.length() > 0 {
+                member_epochs.push((muid, core_entry.epoch_id, 0L))
+                let aseq = core_entry.payload.anchor_seq.unwrap_or(0L)
+                let ahash = match core_entry.payload.anchor_msg_hash {
+                  Some(h) => if h.length() == 32 { h } else { zeros(32) }
+                  None => zeros(32)
+                }
+                member_add_anchors.push((muid, core_entry.epoch_id, aseq, ahash))
+              }
+            }
+            link_core::RosterEntryKind::MemberRemove => {
+              let muid = match core_entry.payload.member_user_id {
+                Some(u) => u
+                None => {
+                  let mut found_u = ""
+                  match core_entry.payload.member_root_id {
+                    Some(mr) => {
+                      for ci in 0..<chains.length() {
+                        if bytes_eq(chains[ci].chain.root_id, mr) {
+                          found_u = chains[ci].user_id
+                          break
+                        }
+                      }
+                    }
+                    None => ()
+                  }
+                  found_u
+                }
+              }
+              let next_ranges : Array[(String, Int64, Int64)] = []
+              for ri in 0..<member_epochs.length() {
+                let r = member_epochs[ri]
+                if r.0 == muid && r.2 == 0L {
+                  next_ranges.push((r.0, r.1, core_entry.epoch_id))
+                } else {
+                  next_ranges.push(r)
+                }
+              }
+              member_epochs = next_ranges
+            }
+            link_core::RosterEntryKind::AgentAdmit => {
+              match core_entry.payload.link_id {
+                Some(lid) => {
+                  let next_ae : Array[(String, Int64)] = []
+                  for ai in 0..<admitted_epochs.length() {
+                    if admitted_epochs[ai].0 != lid {
+                      next_ae.push(admitted_epochs[ai])
+                    }
+                  }
+                  next_ae.push((lid, core_entry.epoch_id))
+                  admitted_epochs = next_ae
+                }
+                None => ()
+              }
+            }
+            _ => ()
+          }
+          nst
+        }
+        Err(e) => return Err("ROSTER_ALERT: " + link_core::core_error_message(e))
+      }
+    }
+    entry_hashes.push((core_entry.roster_seq, ehash))
+    state_opt = Some(next_state)
+  }
+  let final_st = match state_opt {
+    Some(s) => s
+    None => return Err("ROSTER_ALERT: empty roster state")
+  }
+  let members : Array[String] = []
+  for mi in 0..<final_st.members.length() {
+    push_unique_str(members, final_st.members[mi].user_id)
+  }
+  let active_agents : Array[ActiveRosterAgent] = []
+  let known_agents : Array[ActiveRosterAgent] = []
+  for ai in 0..<final_st.agents.length() {
+    let ag = final_st.agents[ai]
+    let mut adm_ep = ag.admitted_epoch
+    for ei in 0..<admitted_epochs.length() {
+      if admitted_epochs[ei].0 == ag.link_id {
+        adm_ep = admitted_epochs[ei].1
+        break
+      }
+    }
+    let rec = ActiveRosterAgent::{
+      link_id: ag.link_id,
+      pk_agent_sign: ag.pk_agent_sign,
+      pk_agent_box: ag.pk_agent_box,
+      admitted_epoch: adm_ep,
+      expires_at_ms: ag.expires_at_ms,
+      anchor_seq: ag.anchor_seq,
+      anchor_msg_hash: ag.anchor_msg_hash,
+    }
+    known_agents.push(rec)
+    if !ag.kicked {
+      active_agents.push(rec)
+    }
+  }
+  let (app_bid, app_pks, app_pkb) = match final_st.app_binding {
+    Some(ab) => (ab.binding_id, Some(ab.pk_app_sign), Some(ab.pk_app_box))
+    None => ("", None, None)
+  }
+  let filtered_chains : Array[link_core::VerifiedMemberChain] = []
+  for ci in 0..<chains.length() {
+    let ch_root = chains[ci].chain.root_id
+    let mut in_hist = false
+    for hi in 0..<final_st.member_history.length() {
+      if bytes_eq(final_st.member_history[hi].root_id, ch_root) {
+        in_hist = true
+        break
+      }
+    }
+    if in_hist {
+      filtered_chains.push(chains[ci])
+    }
+  }
+  Ok(VerifiedRoster::{
+    core_roster: final_st,
+    member_keychains: [],
+    roster_seq: final_st.roster_seq,
+    head_hash: final_st.head_hash,
+    current_epoch: final_st.current_epoch,
+    creator_root_id: final_st.creator_root_id,
+    channel_kind: final_st.channel_kind.as_str(),
+    member_user_ids: members,
+    member_epochs: member_epochs,
+    member_add_anchors: member_add_anchors,
+    member_chains: filtered_chains,
+    entry_hashes: entry_hashes,
+    epoch_commits: final_st.epoch_commits,
+    member_keychain_seqs: final_st.member_keychain_seqs,
+    active_agents: active_agents,
+    known_agents: known_agents,
+    app_binding_id: app_bid,
+    app_pk_sign: app_pks,
+    app_pk_box: app_pkb,
+  })
+}
+
+pub fn check_verified_roster_expiry_native(
+  roster : VerifiedRoster,
+  now_ms : Int64,
+) -> Result[Unit, String] {
+  match link_core::check_epoch_send_allowed(roster.core_roster, now_ms) {
+    Ok(_) => Ok(())
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
+// ============================================================
+// DeviceActor HTTP PoP Signing
+// ============================================================
+
+pub struct PopHeaders {
+  pub actor_kind : String
+  pub actor_id : String
+  pub timestamp_ms : Int64
+  pub nonce_b64 : String
+  pub sig_b64 : String
+}
+
+pub fn sign_pop_headers_native(
+  sk_seed : Bytes,
+  actor_kind : String,
+  actor_id : String,
+  method : String,
+  path_and_query : String,
+  body : Bytes,
+  timestamp_ms : Int64,
+  nonce_bytes_16 : Bytes,
+) -> Result[PopHeaders, String] {
+  if nonce_bytes_16.length() != 16 {
+    return Err("PoP nonce must be 16 bytes")
+  }
+  let nonce_b64 = b64url_encode(nonce_bytes_16)
+  let s = TAG_POP_HTTP +
+    actor_kind + "\n" +
+    actor_id + "\n" +
+    ascii_upper(method) + "\n" +
+    path_and_query + "\n" +
+    sha256_hex_lower(body) + "\n" +
+    timestamp_ms.to_string() + "\n" +
+    nonce_b64
+  let sig = match crypto::ed25519_sign(sk_seed, s.to_bytes()) {
+    Ok(sg) => sg
+    Err(_) => return Err("failed to sign PoP header")
+  }
+  Ok(PopHeaders::{
+    actor_kind: actor_kind,
+    actor_id: actor_id,
+    timestamp_ms: timestamp_ms,
+    nonce_b64: nonce_b64,
+    sig_b64: b64url_encode(sig),
+  })
+}
+
+pub fn make_pop_native(
+  w : World,
+  sk_seed : Bytes,
+  actor_kind : String,
+  actor_id : String,
+  method : String,
+  path_and_query : String,
+  body : String,
+) -> Result[PopHeaders, String] {
+  let nonce = random_bytes_or_err(w, 16)?
+  let now = clock_now_ms(w)
+  sign_pop_headers_native(sk_seed, actor_kind, actor_id, method, path_and_query, body.to_bytes(), now, nonce)
+}
+
+pub fn make_device_pop_if_ready_native(
+  w : World,
+  home_dir : String,
+  auth_uid : String,
+  method : String,
+  path_and_query : String,
+  body : String,
+) -> Option[PopHeaders] {
+  let id = match load_json_state_checked(w, home_dir, "identity") {
+    Ok(Some(j)) => j
+    _ => return None
+  }
+  let id_uid = id.get_str("user_id").unwrap_or("")
+  if id_uid.length() > 0 && auth_uid.length() > 0 && id_uid != auth_uid {
+    return None
+  }
+  if !id.get_bool("synced").unwrap_or(true) {
+    return None
+  }
+  let dev = id.get("device").unwrap_or(json::Json::null())
+  let dev_id = dev.get_str("device_id").unwrap_or("")
+  let sk_sign = b64_decode_or_empty(id.get_str("sk_device_sign").unwrap_or(""))
+  if dev_id.length() == 0 || sk_sign.length() != 32 {
+    return None
+  }
+  match make_pop_native(w, sk_sign, "device", dev_id, method, path_and_query, body) {
+    Ok(p) => Some(p)
+    Err(_) => None
+  }
+}
+
+// ============================================================
+// Friendship Certificates & P-256 ApprovalDecision
+// ============================================================
+
+pub fn sign_friendship_cert_native(
+  sk_seed : Bytes,
+  invite_id : String,
+  inviter_root_id : Bytes,
+  invitee_root_id : Bytes,
+) -> Result[Bytes, String] {
+  let inv_id_b = uuid_to_bytes(invite_id)?
+  let payload = cbor_encode_det(cbor::CborValue::Map([
+    (cbor::CborValue::Text("invite_id"), cbor::CborValue::Bytes(inv_id_b)),
+    (cbor::CborValue::Text("invitee_root_id"), cbor::CborValue::Bytes(invitee_root_id)),
+    (cbor::CborValue::Text("inviter_root_id"), cbor::CborValue::Bytes(inviter_root_id)),
+  ]))?
+  let msg = bytes_cat(TAG_FRIENDSHIP.to_bytes(), payload)
+  match crypto::ed25519_sign(sk_seed, msg) {
+    Ok(sig) => Ok(sig)
+    Err(_) => Err("failed to sign friendship cert")
+  }
+}
+
+pub fn verify_friendship_sig_native(
+  pk_sign : Bytes,
+  invite_id : String,
+  inviter_root_id : Bytes,
+  invitee_root_id : Bytes,
+  sig : Bytes,
+) -> Result[Unit, String] {
+  if pk_sign.length() != 32 || sig.length() != 64 {
+    return Err("invalid friendship cert key or signature length")
+  }
+  let inv_id_b = uuid_to_bytes(invite_id)?
+  let payload = cbor_encode_det(cbor::CborValue::Map([
+    (cbor::CborValue::Text("invite_id"), cbor::CborValue::Bytes(inv_id_b)),
+    (cbor::CborValue::Text("invitee_root_id"), cbor::CborValue::Bytes(invitee_root_id)),
+    (cbor::CborValue::Text("inviter_root_id"), cbor::CborValue::Bytes(inviter_root_id)),
+  ]))?
+  let msg = bytes_cat(TAG_FRIENDSHIP.to_bytes(), payload)
+  match crypto::ed25519_verify_strict(pk_sign, msg, sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err("invalid friendship signature")
+  }
+}
+
+pub fn approval_decision_cbor_native(
+  challenge_id : String,
+  binding_id : String,
+  link_id : String,
+  req_id : String,
+  action_hash : Bytes,
+  preview_hash : Bytes,
+  decision : String,
+  decided_at_ms : Int64,
+  signer_device_id : String,
+  signer_hw_presence : String,
+  signer_chain_head : Bytes,
+  user_root_id : Bytes,
+) -> Result[Bytes, String] {
+  if decision != "approve" && decision != "deny" {
+    return Err("decision must be 'approve' or 'deny'")
+  }
+  if user_root_id.length() != 32 {
+    return Err("user_root_id must be 32 bytes")
+  }
+  let bid = uuid_to_bytes(binding_id)?
+  let cid = uuid_to_bytes(challenge_id)?
+  let lid = uuid_to_bytes(link_id)?
+  let rid = uuid_to_bytes(req_id)?
+  let did = uuid_to_bytes(signer_device_id)?
+  cbor_encode_det(cbor::CborValue::Map([
+    (cbor::CborValue::Text("action_hash"), cbor::CborValue::Bytes(action_hash)),
+    (cbor::CborValue::Text("binding_id"), cbor::CborValue::Bytes(bid)),
+    (cbor::CborValue::Text("challenge_id"), cbor::CborValue::Bytes(cid)),
+    (cbor::CborValue::Text("decided_at_ms"), cbor_i64(decided_at_ms)),
+    (cbor::CborValue::Text("decision"), cbor::CborValue::Text(decision)),
+    (cbor::CborValue::Text("link_id"), cbor::CborValue::Bytes(lid)),
+    (cbor::CborValue::Text("preview_hash"), cbor::CborValue::Bytes(preview_hash)),
+    (cbor::CborValue::Text("req_id"), cbor::CborValue::Bytes(rid)),
+    (cbor::CborValue::Text("signer_chain_head"), cbor::CborValue::Bytes(signer_chain_head)),
+    (cbor::CborValue::Text("signer_device_id"), cbor::CborValue::Bytes(did)),
+    (cbor::CborValue::Text("signer_hw_presence"), cbor::CborValue::Text(signer_hw_presence)),
+    (cbor::CborValue::Text("user_root_id"), cbor::CborValue::Bytes(user_root_id)),
+  ]))
+}
+
+pub fn sign_approval_decision_p256_native(
+  p256_secret_32 : Bytes,
+  decision_cbor : Bytes,
+) -> Result[Bytes, String] {
+  let msg = bytes_cat(TAG_APPROVAL_DECISION.to_bytes(), decision_cbor)
+  match crypto::p256_sign_es256(p256_secret_32, msg) {
+    Ok(sig) => Ok(sig)
+    Err(_) => Err("failed to sign approval decision with P-256 ES256")
+  }
+}
+
+// ============================================================
+// Channel Epoch Key & Hash Cache Helpers
+// ============================================================
+
+pub fn upsert_epoch_key_map_native(existing_obj : json::Json, epoch_id : Int64, k_b64 : String) -> json::Json {
+  let mut k_map_fields : Array[(String, json::Json)] = []
+  let mut found = false
+  let target = epoch_id.to_string()
+  match existing_obj.as_obj() {
+    Some(obj) => {
+      let entries = obj.entries()
+      for i in 0..<entries.length() {
+        let ek = entries[i].0
+        if ek == target {
+          k_map_fields.push((ek, json::Json::str(k_b64)))
+          found = true
+        } else {
+          k_map_fields.push(entries[i])
+        }
+      }
+    }
+    None => ()
+  }
+  if !found && k_b64.length() > 0 {
+    k_map_fields.push((target, json::Json::str(k_b64)))
+  }
+  json::Json::obj(k_map_fields)
+}
+
+pub fn upsert_seq_hash_map_native(
+  existing_obj : json::Json,
+  extra_hashes : Array[(Int64, Bytes)],
+  min_keep_seq : Int64,
+) -> json::Json {
+  let mut fields : Array[(String, json::Json)] = []
+  match existing_obj.as_obj() {
+    Some(obj) => {
+      let entries = obj.entries()
+      for i in 0..<entries.length() {
+        let k = entries[i].0
+        let seq_val = match parse_i64(k) { Ok(n) => n; Err(_) => 0L }
+        if seq_val <= 0L || seq_val < min_keep_seq {
+          continue
+        }
+        let mut replaced = false
+        for j in 0..<extra_hashes.length() {
+          if extra_hashes[j].0 == seq_val {
+            replaced = true
+            break
+          }
+        }
+        if !replaced {
+          fields.push(entries[i])
+        }
+      }
+    }
+    None => ()
+  }
+  for j in 0..<extra_hashes.length() {
+    let s = extra_hashes[j].0
+    let h = extra_hashes[j].1
+    if s > 0L && s >= min_keep_seq && h.length() == 32 && !is_all_zero(h) {
+      let key = s.to_string()
+      let mut dup = false
+      let next_fields : Array[(String, json::Json)] = []
+      for k in 0..<fields.length() {
+        if fields[k].0 == key {
+          next_fields.push((key, json::Json::str(b64url_encode(h))))
+          dup = true
+        } else {
+          next_fields.push(fields[k])
+        }
+      }
+      if !dup {
+        next_fields.push((key, json::Json::str(b64url_encode(h))))
+      }
+      fields = next_fields
+    }
+  }
+  json::Json::obj(fields)
+}
+
+pub fn lookup_cached_seq_hash_native(ch : json::Json, seq : Int64) -> Option[Bytes] {
+  if seq <= 0L {
+    return None
+  }
+  let sh = ch.get("seq_hashes").unwrap_or(json::Json::obj([]))
+  match sh.get_str(seq.to_string()) {
+    Some(b64) => match b64url_decode(b64) {
+      Ok(b) => if b.length() == 32 && !is_all_zero(b) { Some(b) } else { None }
+      Err(_) => None
+    }
+    None => {
+      if ch.get_i64("last_seq").unwrap_or(0L) == seq {
+        match b64url_decode(ch.get_str("last_msg_hash").unwrap_or("")) {
+          Ok(b) => if b.length() == 32 && !is_all_zero(b) { Some(b) } else { None }
+          Err(_) => None
+        }
+      } else {
+        None
+      }
+    }
+  }
+}
+
+pub fn lookup_cached_epoch_key_native(ch : json::Json, epoch_id : Int64) -> Option[Bytes] {
+  let ek = ch.get("epoch_keys").unwrap_or(json::Json::obj([]))
+  match ek.get_str(epoch_id.to_string()) {
+    Some(b64) => match b64url_decode(b64) { Ok(b) => Some(b); Err(_) => None }
+    None => {
+      if ch.get_i64("epoch_id").unwrap_or(0L) == epoch_id {
+        match b64url_decode(ch.get_str("k_epoch").unwrap_or("")) {
+          Ok(b) => Some(b)
+          Err(_) => None
+        }
+      } else {
+        None
+      }
+    }
+  }
+}
+
+pub fn load_channel_roster_anchor_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+) -> (Option[Bytes], Int64, Option[Bytes]) {
+  if home_dir.length() == 0 || channel_id.length() == 0 {
+    return (None, 0L, None)
+  }
+  match load_json_state_checked(w, home_dir, "channel_" + channel_id) {
+    Ok(Some(ej)) => {
+      let cr_opt = match b64url_decode(ej.get_str("creator_root_id").unwrap_or("")) {
+        Ok(b) => if b.length() == 32 && !is_all_zero(b) { Some(b) } else { None }
+        Err(_) => None
+      }
+      let rseq = ej.get_i64("roster_seq").unwrap_or(0L)
+      let rh_opt = match b64url_decode(ej.get_str("roster_head").unwrap_or("")) {
+        Ok(b) => if b.length() == 32 && !is_all_zero(b) { Some(b) } else { None }
+        Err(_) => None
+      }
+      (cr_opt, rseq, rh_opt)
+    }
+    _ => (None, 0L, None)
+  }
+}
+
+pub fn save_channel_creator_root_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+  creator_root_id : Bytes,
+) -> Result[Unit, String] {
+  if home_dir.length() == 0 || channel_id.length() == 0 || creator_root_id.length() != 32 || is_all_zero(creator_root_id) {
+    return Ok(())
+  }
+  let cr_b64 = b64url_encode(creator_root_id)
+  rmw_json_state_locked_native(w, home_dir, "channel_" + channel_id, fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    match cur? {
+      Some(ej) => {
+        let existing_cr = ej.get_str("creator_root_id").unwrap_or("")
+        if existing_cr.length() > 0 && existing_cr != cr_b64 {
+          return Err("TRUST_BREAK: refusing to change pinned creator_root_id for channel " + channel_id)
+        }
+        let existing_name = ej.get_str("channel_name").unwrap_or("")
+        let fields : Array[(String, json::Json)] = [
+          ("channel_id", json::Json::str(channel_id)),
+          ("creator_root_id", json::Json::str(cr_b64)),
+          ("epoch_id", ej.get("epoch_id").unwrap_or(json::Json::int(0L))),
+          ("k_epoch", ej.get("k_epoch").unwrap_or(json::Json::str(""))),
+          ("epoch_keys", ej.get("epoch_keys").unwrap_or(json::Json::obj([]))),
+          ("roster_seq", ej.get("roster_seq").unwrap_or(json::Json::int(0L))),
+          ("roster_head", ej.get("roster_head").unwrap_or(json::Json::str(b64url_encode(zeros(32))))),
+          ("last_seq", ej.get("last_seq").unwrap_or(json::Json::int(0L))),
+          ("last_msg_hash", ej.get("last_msg_hash").unwrap_or(json::Json::str(b64url_encode(zeros(32))))),
+          ("chain_tail_seq", ej.get("chain_tail_seq").unwrap_or(ej.get("last_seq").unwrap_or(json::Json::int(0L)))),
+          ("chain_tail_hash", ej.get("chain_tail_hash").unwrap_or(ej.get("last_msg_hash").unwrap_or(json::Json::str(b64url_encode(zeros(32)))))),
+          ("sender_seq", ej.get("sender_seq").unwrap_or(json::Json::int(0L))),
+          ("seq_hashes", ej.get("seq_hashes").unwrap_or(json::Json::obj([]))),
+        ]
+        if existing_name.length() > 0 {
+          fields.push(("channel_name", json::Json::str(existing_name)))
+        }
+        Ok(JsonRmwOp::Write(json::Json::obj(fields)))
+      }
+      None => Ok(JsonRmwOp::Keep)
+    }
+  })
+}
+
+fn store_channel_epoch_key_with_hashes_native_unlocked(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+  roster_seq : Int64,
+  roster_head : Bytes,
+  last_seq : Int64,
+  last_msg_hash : Bytes,
+  sender_seq : Int64,
+  extra_seq_hashes : Array[(Int64, Bytes)],
+) -> Result[Unit, String] {
+  let existing = load_json_state_checked_unlocked(w, home_dir, "channel_" + channel_id)?
+  let existing_ek = match existing {
+    Some(ej) => ej.get("epoch_keys").unwrap_or(json::Json::obj([]))
+    None => json::Json::obj([])
+  }
+  let existing_sh = match existing {
+    Some(ej) => ej.get("seq_hashes").unwrap_or(json::Json::obj([]))
+    None => json::Json::obj([])
+  }
+  let existing_name = match existing {
+    Some(ej) => ej.get_str("channel_name").unwrap_or("")
+    None => ""
+  }
+  let existing_cr = match existing {
+    Some(ej) => ej.get_str("creator_root_id").unwrap_or("")
+    None => ""
+  }
+  let existing_ls = match existing {
+    Some(ej) => ej.get_i64("last_seq").unwrap_or(0L)
+    None => 0L
+  }
+  let existing_lh = match existing {
+    Some(ej) => ej.get_str("last_msg_hash").unwrap_or(b64url_encode(zeros(32)))
+    None => b64url_encode(zeros(32))
+  }
+  let keep_ls = if last_seq >= existing_ls { last_seq } else { existing_ls }
+  let keep_lh = if last_seq >= existing_ls { b64url_encode(last_msg_hash) } else { existing_lh }
+  let existing_tail_seq = match existing {
+    Some(ej) => ej.get_i64("chain_tail_seq").unwrap_or(existing_ls)
+    None => 0L
+  }
+  let existing_tail_hash = match existing {
+    Some(ej) => ej.get_str("chain_tail_hash").unwrap_or(existing_lh)
+    None => b64url_encode(zeros(32))
+  }
+  let next_tail_seq = if keep_ls >= existing_tail_seq { keep_ls } else { existing_tail_seq }
+  let next_tail_hash = if keep_ls >= existing_tail_seq { keep_lh } else { existing_tail_hash }
+  let existing_ep = match existing {
+    Some(ej) => ej.get_i64("epoch_id").unwrap_or(0L)
+    None => -1L
+  }
+  let existing_k = match existing {
+    Some(ej) => ej.get_str("k_epoch").unwrap_or("")
+    None => ""
+  }
+  let existing_rseq = match existing {
+    Some(ej) => ej.get_i64("roster_seq").unwrap_or(0L)
+    None => -1L
+  }
+  let existing_rhead = match existing {
+    Some(ej) => ej.get_str("roster_head").unwrap_or(b64url_encode(zeros(32)))
+    None => b64url_encode(zeros(32))
+  }
+  let existing_ss = match existing {
+    Some(ej) => ej.get_i64("sender_seq").unwrap_or(0L)
+    None => 0L
+  }
+  let save_ss = if sender_seq >= existing_ss { sender_seq } else { existing_ss }
+  let advance_group = match existing {
+    None => true
+    Some(_) => roster_seq > existing_rseq || (roster_seq == existing_rseq && epoch_id >= existing_ep)
+  }
+  let save_rseq = if advance_group { roster_seq } else { existing_rseq }
+  let save_ep = if advance_group { epoch_id } else { existing_ep }
+  let save_k = if advance_group {
+    if k_epoch.length() == 32 { b64url_encode(k_epoch) } else { existing_k }
+  } else {
+    existing_k
+  }
+  let save_rhead = if advance_group {
+    if roster_head.length() == 32 && (roster_seq > existing_rseq || !is_all_zero(roster_head)) {
+      b64url_encode(roster_head)
+    } else {
+      existing_rhead
+    }
+  } else {
+    existing_rhead
+  }
+  let ek_obj = if k_epoch.length() == 32 {
+    upsert_epoch_key_map_native(existing_ek, epoch_id, b64url_encode(k_epoch))
+  } else {
+    existing_ek
+  }
+  let all_hashes : Array[(Int64, Bytes)] = []
+  for i in 0..<extra_seq_hashes.length() {
+    all_hashes.push(extra_seq_hashes[i])
+  }
+  if last_seq > 0L && last_msg_hash.length() == 32 && !is_all_zero(last_msg_hash) {
+    all_hashes.push((last_seq, last_msg_hash))
+  }
+  let min_keep = if next_tail_seq > 2048L { next_tail_seq - 2048L } else { 1L }
+  let sh_obj = upsert_seq_hash_map_native(existing_sh, all_hashes, min_keep)
+  let fields : Array[(String, json::Json)] = [
+    ("channel_id", json::Json::str(channel_id)),
+    ("creator_root_id", json::Json::str(existing_cr)),
+    ("epoch_id", json::Json::int(save_ep)),
+    ("k_epoch", json::Json::str(save_k)),
+    ("epoch_keys", ek_obj),
+    ("roster_seq", json::Json::int(save_rseq)),
+    ("roster_head", json::Json::str(save_rhead)),
+    ("last_seq", json::Json::int(keep_ls)),
+    ("last_msg_hash", json::Json::str(keep_lh)),
+    ("chain_tail_seq", json::Json::int(next_tail_seq)),
+    ("chain_tail_hash", json::Json::str(next_tail_hash)),
+    ("sender_seq", json::Json::int(save_ss)),
+    ("seq_hashes", sh_obj),
+  ]
+  if existing_name.length() > 0 {
+    fields.push(("channel_name", json::Json::str(existing_name)))
+  }
+  let state = json::Json::obj(fields)
+  save_json_state_unlocked(w, home_dir, "channel_" + channel_id, state)?
+  record_channel_index_unlocked(w, home_dir, channel_id)
+}
+
+pub fn store_channel_epoch_key_with_hashes_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+  roster_seq : Int64,
+  roster_head : Bytes,
+  last_seq : Int64,
+  last_msg_hash : Bytes,
+  sender_seq : Int64,
+  extra_seq_hashes : Array[(Int64, Bytes)],
+) -> Result[Unit, String] {
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    res = store_channel_epoch_key_with_hashes_native_unlocked(
+      w, home_dir, channel_id, epoch_id, k_epoch, roster_seq, roster_head, last_seq, last_msg_hash, sender_seq, extra_seq_hashes,
+    )
+  })
+  res
+}
+
+pub fn store_channel_epoch_key_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+  roster_seq : Int64,
+  roster_head : Bytes,
+  last_seq : Int64,
+  last_msg_hash : Bytes,
+  sender_seq : Int64,
+) -> Result[Unit, String] {
+  store_channel_epoch_key_with_hashes_native(
+    w, home_dir, channel_id, epoch_id, k_epoch, roster_seq, roster_head, last_seq, last_msg_hash, sender_seq, [],
+  )
+}
+
+/// Advance `chain_tail_seq`/`chain_tail_hash` (used for sending `prev_hash`) and epoch/roster
+/// metadata WITHOUT advancing the linearly verified display watermark (`last_seq`/`last_msg_hash`).
+pub fn advance_channel_chain_tail_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+  roster_seq : Int64,
+  roster_head : Bytes,
+  tail_seq : Int64,
+  tail_hash : Bytes,
+  sender_seq : Int64,
+) -> Result[Unit, String] {
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    let existing = match load_json_state_checked_unlocked(w, home_dir, "channel_" + channel_id) {
+      Ok(v) => v
+      Err(e) => { res = Err(e); return () }
+    }
+    let existing_ek = match existing {
+      Some(ej) => ej.get("epoch_keys").unwrap_or(json::Json::obj([]))
+      None => json::Json::obj([])
+    }
+    let existing_sh = match existing {
+      Some(ej) => ej.get("seq_hashes").unwrap_or(json::Json::obj([]))
+      None => json::Json::obj([])
+    }
+    let existing_name = match existing {
+      Some(ej) => ej.get_str("channel_name").unwrap_or("")
+      None => ""
+    }
+    let existing_cr = match existing {
+      Some(ej) => ej.get_str("creator_root_id").unwrap_or("")
+      None => ""
+    }
+    let keep_ls = match existing {
+      Some(ej) => ej.get_i64("last_seq").unwrap_or(0L)
+      None => 0L
+    }
+    let keep_lh = match existing {
+      Some(ej) => ej.get_str("last_msg_hash").unwrap_or(b64url_encode(zeros(32)))
+      None => b64url_encode(zeros(32))
+    }
+    let existing_tail_seq = match existing {
+      Some(ej) => ej.get_i64("chain_tail_seq").unwrap_or(keep_ls)
+      None => 0L
+    }
+    let existing_tail_hash = match existing {
+      Some(ej) => ej.get_str("chain_tail_hash").unwrap_or(keep_lh)
+      None => b64url_encode(zeros(32))
+    }
+    let next_tail_seq = if tail_seq >= existing_tail_seq { tail_seq } else { existing_tail_seq }
+    let next_tail_hash = if tail_seq >= existing_tail_seq && tail_hash.length() == 32 {
+      b64url_encode(tail_hash)
+    } else {
+      existing_tail_hash
+    }
+    let existing_ep = match existing {
+      Some(ej) => ej.get_i64("epoch_id").unwrap_or(0L)
+      None => -1L
+    }
+    let existing_k = match existing {
+      Some(ej) => ej.get_str("k_epoch").unwrap_or("")
+      None => ""
+    }
+    let existing_rseq = match existing {
+      Some(ej) => ej.get_i64("roster_seq").unwrap_or(0L)
+      None => -1L
+    }
+    let existing_rhead = match existing {
+      Some(ej) => ej.get_str("roster_head").unwrap_or(b64url_encode(zeros(32)))
+      None => b64url_encode(zeros(32))
+    }
+    let advance_group = match existing {
+      None => true
+      Some(_) => roster_seq > existing_rseq || (roster_seq == existing_rseq && epoch_id >= existing_ep)
+    }
+    let save_rseq = if advance_group { roster_seq } else { existing_rseq }
+    let save_ep = if advance_group { epoch_id } else { existing_ep }
+    let save_k = if advance_group {
+      if k_epoch.length() == 32 { b64url_encode(k_epoch) } else { existing_k }
+    } else {
+      existing_k
+    }
+    let save_rhead = if advance_group {
+      if roster_head.length() == 32 && (roster_seq > existing_rseq || !is_all_zero(roster_head)) {
+        b64url_encode(roster_head)
+      } else {
+        existing_rhead
+      }
+    } else {
+      existing_rhead
+    }
+    let existing_ss = match existing {
+      Some(ej) => ej.get_i64("sender_seq").unwrap_or(0L)
+      None => 0L
+    }
+    let save_ss = if sender_seq >= existing_ss { sender_seq } else { existing_ss }
+    let ek_obj = if k_epoch.length() == 32 {
+      upsert_epoch_key_map_native(existing_ek, epoch_id, b64url_encode(k_epoch))
+    } else {
+      existing_ek
+    }
+    let add_hashes : Array[(Int64, Bytes)] = []
+    if tail_seq > 0L && tail_hash.length() == 32 && !is_all_zero(tail_hash) {
+      add_hashes.push((tail_seq, tail_hash))
+    }
+    let min_keep = if next_tail_seq > 2048L { next_tail_seq - 2048L } else { 1L }
+    let sh_obj = upsert_seq_hash_map_native(existing_sh, add_hashes, min_keep)
+    let fields : Array[(String, json::Json)] = [
+      ("channel_id", json::Json::str(channel_id)),
+      ("creator_root_id", json::Json::str(existing_cr)),
+      ("epoch_id", json::Json::int(save_ep)),
+      ("k_epoch", json::Json::str(save_k)),
+      ("epoch_keys", ek_obj),
+      ("roster_seq", json::Json::int(save_rseq)),
+      ("roster_head", json::Json::str(save_rhead)),
+      ("last_seq", json::Json::int(keep_ls)),
+      ("last_msg_hash", json::Json::str(keep_lh)),
+      ("chain_tail_seq", json::Json::int(next_tail_seq)),
+      ("chain_tail_hash", json::Json::str(next_tail_hash)),
+      ("sender_seq", json::Json::int(save_ss)),
+      ("seq_hashes", sh_obj),
+    ]
+    if existing_name.length() > 0 {
+      fields.push(("channel_name", json::Json::str(existing_name)))
+    }
+    match save_json_state_unlocked(w, home_dir, "channel_" + channel_id, json::Json::obj(fields)) {
+      Ok(_) => res = record_channel_index_unlocked(w, home_dir, channel_id)
+      Err(e) => res = Err(e)
+    }
+  })
+  res
+}
+
+pub fn save_channel_epoch_key_only_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+) -> Result[Unit, String] {
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    let existing = match load_json_state_checked_unlocked(w, home_dir, "channel_" + channel_id) {
+      Ok(v) => v
+      Err(e) => { res = Err(e); return () }
+    }
+    match existing {
+      Some(ej) => {
+        let existing_ep = ej.get_i64("epoch_id").unwrap_or(0L)
+        let existing_name = ej.get_str("channel_name").unwrap_or("")
+        let existing_cr = ej.get_str("creator_root_id").unwrap_or("")
+        let ek_obj = upsert_epoch_key_map_native(ej.get("epoch_keys").unwrap_or(json::Json::obj([])), epoch_id, b64url_encode(k_epoch))
+        let top_ep = if epoch_id >= existing_ep { epoch_id } else { existing_ep }
+        let top_k = if epoch_id >= existing_ep { b64url_encode(k_epoch) } else { ej.get_str("k_epoch").unwrap_or("") }
+        let fields : Array[(String, json::Json)] = [
+          ("channel_id", json::Json::str(channel_id)),
+          ("creator_root_id", json::Json::str(existing_cr)),
+          ("epoch_id", json::Json::int(top_ep)),
+          ("k_epoch", json::Json::str(top_k)),
+          ("epoch_keys", ek_obj),
+          ("roster_seq", ej.get("roster_seq").unwrap_or(json::Json::int(0L))),
+          ("roster_head", ej.get("roster_head").unwrap_or(json::Json::str(b64url_encode(zeros(32))))),
+          ("last_seq", ej.get("last_seq").unwrap_or(json::Json::int(0L))),
+          ("last_msg_hash", ej.get("last_msg_hash").unwrap_or(json::Json::str(b64url_encode(zeros(32))))),
+          ("chain_tail_seq", ej.get("chain_tail_seq").unwrap_or(ej.get("last_seq").unwrap_or(json::Json::int(0L)))),
+          ("chain_tail_hash", ej.get("chain_tail_hash").unwrap_or(ej.get("last_msg_hash").unwrap_or(json::Json::str(b64url_encode(zeros(32)))))),
+          ("sender_seq", ej.get("sender_seq").unwrap_or(json::Json::int(0L))),
+          ("seq_hashes", ej.get("seq_hashes").unwrap_or(json::Json::obj([]))),
+        ]
+        if existing_name.length() > 0 {
+          fields.push(("channel_name", json::Json::str(existing_name)))
+        }
+        let state = json::Json::obj(fields)
+        match save_json_state_unlocked(w, home_dir, "channel_" + channel_id, state) {
+          Ok(_) => res = record_channel_index_unlocked(w, home_dir, channel_id)
+          Err(e) => res = Err(e)
+        }
+      }
+      None => res = store_channel_epoch_key_with_hashes_native_unlocked(w, home_dir, channel_id, epoch_id, k_epoch, 0L, zeros(32), 0L, zeros(32), 0L, [])
+    }
+  })
+  res
+}
+
+pub fn save_channel_name_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+  name : String,
+) -> Result[Unit, String] {
+  if home_dir.length() == 0 || channel_id.length() == 0 || name.length() == 0 {
+    return Ok(())
+  }
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    let existing = match load_json_state_checked_unlocked(w, home_dir, "channel_" + channel_id) {
+      Ok(v) => v
+      Err(e) => { res = Err(e); return () }
+    }
+    match existing {
+      Some(ej) => {
+        let state = json::Json::obj([
+          ("channel_id", json::Json::str(channel_id)),
+          ("creator_root_id", ej.get("creator_root_id").unwrap_or(json::Json::str(""))),
+          ("epoch_id", ej.get("epoch_id").unwrap_or(json::Json::int(0L))),
+          ("k_epoch", ej.get("k_epoch").unwrap_or(json::Json::str(""))),
+          ("epoch_keys", ej.get("epoch_keys").unwrap_or(json::Json::obj([]))),
+          ("roster_seq", ej.get("roster_seq").unwrap_or(json::Json::int(0L))),
+          ("roster_head", ej.get("roster_head").unwrap_or(json::Json::str(b64url_encode(zeros(32))))),
+          ("last_seq", ej.get("last_seq").unwrap_or(json::Json::int(0L))),
+          ("last_msg_hash", ej.get("last_msg_hash").unwrap_or(json::Json::str(b64url_encode(zeros(32))))),
+          ("chain_tail_seq", ej.get("chain_tail_seq").unwrap_or(ej.get("last_seq").unwrap_or(json::Json::int(0L)))),
+          ("chain_tail_hash", ej.get("chain_tail_hash").unwrap_or(ej.get("last_msg_hash").unwrap_or(json::Json::str(b64url_encode(zeros(32)))))),
+          ("sender_seq", ej.get("sender_seq").unwrap_or(json::Json::int(0L))),
+          ("seq_hashes", ej.get("seq_hashes").unwrap_or(json::Json::obj([]))),
+          ("channel_name", json::Json::str(name)),
+        ])
+        match save_json_state_unlocked(w, home_dir, "channel_" + channel_id, state) {
+          Ok(_) => res = record_channel_index_unlocked(w, home_dir, channel_id)
+          Err(e) => res = Err(e)
+        }
+      }
+      None => res = Ok(())
+    }
+  })
+  res
+}
+
+pub fn load_channel_name_native(
+  w : World,
+  home_dir : String,
+  channel_id : String,
+) -> String {
+  if home_dir.length() == 0 || channel_id.length() == 0 {
+    return ""
+  }
+  match load_json_state_checked(w, home_dir, "channel_" + channel_id) {
+    Ok(Some(ej)) => ej.get_str("channel_name").unwrap_or("")
+    _ => ""
+  }
+}
+
+// ============================================================
+// CLI-Parity 139B Chat Agent Token & Admission Cert Helpers
+// (delegates directly to `link_core`)
+// ============================================================
+
+pub fn encode_chat_token_native(
+  channel_id : String,
+  link_id : String,
+  secret : Bytes,
+  creator_root_id : Bytes,
+  roster_seq : Int64,
+  roster_head : Bytes,
+  flags : Int,
+) -> Result[String, String] {
+  let cid = uuid_to_bytes(channel_id)?
+  let lid = uuid_to_bytes(link_id)?
+  match link_core::encode_chat_token(link_core::ChatToken::{
+    channel_id: cid,
+    link_id: lid,
+    secret: secret,
+    creator_root_id: creator_root_id,
+    roster_seq: roster_seq,
+    roster_head: roster_head,
+    flags: flags,
+  }) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
+pub fn derive_redeem_hash_b64_native(secret : Bytes) -> Result[String, String] {
+  match link_core::derive_redeem_hash(secret) {
+    Ok(h) => Ok(b64url_encode(h))
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
+pub fn derive_invite_seed_native(secret : Bytes) -> Result[Bytes, String] {
+  match link_core::derive_invite_seed(secret) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
+pub fn admission_cert_unsigned_cbor_native(
+  channel_id : String,
+  created_at_ms : Int64,
+  expires_at_ms : Int64,
+  inviter_device_id : String,
+  inviter_root_id : Bytes,
+  link_id : String,
+  link_mode : String,
+  pk_invite : Bytes,
+) -> Result[Bytes, String] {
+  match link_core::admission_cert_to_cbor_bytes(link_core::AgentAdmissionCert::{
+    channel_id: channel_id,
+    link_id: link_id,
+    pk_invite: pk_invite,
+    inviter_root_id: inviter_root_id,
+    inviter_device_id: inviter_device_id,
+    link_mode: link_mode,
+    expires_at_ms: expires_at_ms,
+    created_at_ms: created_at_ms,
+    sig: Bytes::new(0),
+  }, false) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
+pub fn sign_admission_cert_native(
+  sk_inviter_seed : Bytes,
+  channel_id : String,
+  link_id : String,
+  link_mode : String,
+  pk_invite : Bytes,
+  inviter_root_id : Bytes,
+  inviter_device_id : String,
+  created_at_ms : Int64,
+  expires_at_ms : Int64,
+) -> Result[Bytes, String] {
+  match link_core::sign_admission_cert(link_core::AgentAdmissionCert::{
+    channel_id: channel_id,
+    link_id: link_id,
+    pk_invite: pk_invite,
+    inviter_root_id: inviter_root_id,
+    inviter_device_id: inviter_device_id,
+    link_mode: link_mode,
+    expires_at_ms: expires_at_ms,
+    created_at_ms: created_at_ms,
+    sig: Bytes::new(0),
+  }, sk_inviter_seed) {
+    Ok(c) => Ok(c.sig)
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
+pub fn admission_cert_signed_cbor_native(
+  channel_id : String,
+  created_at_ms : Int64,
+  expires_at_ms : Int64,
+  inviter_device_id : String,
+  inviter_root_id : Bytes,
+  link_id : String,
+  link_mode : String,
+  pk_invite : Bytes,
+  sig : Bytes,
+) -> Result[Bytes, String] {
+  match link_core::admission_cert_to_cbor_bytes(link_core::AgentAdmissionCert::{
+    channel_id: channel_id,
+    link_id: link_id,
+    pk_invite: pk_invite,
+    inviter_root_id: inviter_root_id,
+    inviter_device_id: inviter_device_id,
+    link_mode: link_mode,
+    expires_at_ms: expires_at_ms,
+    created_at_ms: created_at_ms,
+    sig: sig,
+  }, true) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}

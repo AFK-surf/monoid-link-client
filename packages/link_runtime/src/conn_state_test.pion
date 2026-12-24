@@ -1,0 +1,150 @@
+// Pure unit tests for `ConnMachine` state transitions.
+
+import "link_ui"
+
+test "conn_state: Online requires BOTH sync_ok and ws_authed; HTTP recovery wakes WS without flashing Online" {
+  let m0 = ConnMachine::new(1, 2000L)
+  debug_assert(m0.emitted == link_ui::ConnectionState::Connecting && !m0.has_emitted, "initial state stays Connecting")
+
+  // HTTP succeeds first while WS is still connecting -> MUST stay Connecting (no premature WakeWsReconnect).
+  let (m1, e1) = m0.step(ConnInput::SyncSucceeded(1))
+  debug_assert(m1.sync_ok && !m1.ws_authed, "sync_ok=true ws_authed=false")
+  debug_assert(m1.emitted == link_ui::ConnectionState::Connecting && !m1.has_emitted, "HTTP alone must NOT enter Online")
+  debug_assert(e1.length() == 1 && e1[0] == ConnEffect::CancelSyncRetry, "initial HTTP success cancels retry without wiping initial WS backoff")
+
+  // WS drops and grace timer expires -> MUST enter Offline even though sync_ok is true!
+  let (m2, e2) = m1.step(ConnInput::WsDropped(1, 1000L))
+  debug_assert(e2.length() == 0 && !m2.has_emitted, "brief WS drop inside grace emits nothing")
+  let (m3, e3) = m2.step(ConnInput::GraceTimerFired(1, 2500L))
+  debug_assert(e3.length() == 0 && !m3.has_emitted, "premature grace timer is ignored")
+  let (m4, e4) = m3.step(ConnInput::GraceTimerFired(1, 3000L))
+  debug_assert(m4.emitted == link_ui::ConnectionState::Offline && m4.has_emitted, "grace expiry enters Offline even with sync_ok=true")
+  debug_assert(e4.length() == 1 && e4[0] == ConnEffect::EmitState(1, link_ui::ConnectionState::Offline), "emits Offline once")
+
+  // Another HTTP sync succeeds while WS is still down -> MUST stay Offline and wake WS again.
+  let (m5, e5) = m4.step(ConnInput::SyncSucceeded(1))
+  debug_assert(m5.emitted == link_ui::ConnectionState::Offline, "HTTP success with dead WS stays Offline")
+  debug_assert(e5.length() == 2 && e5[0] == ConnEffect::CancelSyncRetry && e5[1] == ConnEffect::WakeWsReconnect, "wakes WS again")
+
+  // WS finally receives auth_ok -> enters Online and requests immediate catch-up sync.
+  let (m6, e6) = m5.step(ConnInput::WsAuthed(1))
+  debug_assert(m6.emitted == link_ui::ConnectionState::Online && m6.down_since_ms == 0L && !m6.grace_fired, "WS auth_ok enters Online and resets grace")
+  debug_assert(e6.length() == 2 && e6[0] == ConnEffect::EmitState(1, link_ui::ConnectionState::Online) && e6[1] == ConnEffect::RequestImmediateSync(1), "emits Online + immediate sync")
+}
+
+test "conn_state: WsAuthed alone stays Connecting until SyncSucceeded; repeated drops reset grace" {
+  let m0 = ConnMachine::new(2, 2000L)
+  let (m1, e1) = m0.step(ConnInput::WsAuthed(2))
+  debug_assert(m1.ws_authed && !m1.sync_ok && m1.emitted == link_ui::ConnectionState::Connecting, "WS alone stays Connecting")
+  debug_assert(e1.length() == 1 && e1[0] == ConnEffect::RequestImmediateSync(2), "WS auth triggers immediate sync")
+
+  let (m2, e2) = m1.step(ConnInput::SyncSucceeded(2))
+  debug_assert(m2.emitted == link_ui::ConnectionState::Online, "both ready enters Online")
+  debug_assert(e2.length() == 2 && e2[0] == ConnEffect::CancelSyncRetry && e2[1] == ConnEffect::EmitState(2, link_ui::ConnectionState::Online), "cancels retry and emits Online")
+
+  // First drop + grace -> Offline; duplicate GraceTimerFired is idempotent; recover -> second drop fires Offline again!
+  let (m3, _) = m2.step(ConnInput::WsDropped(2, 5000L))
+  let (m4, e4) = m3.step(ConnInput::GraceTimerFired(2, 7000L))
+  debug_assert(e4.length() == 1 && e4[0] == ConnEffect::EmitState(2, link_ui::ConnectionState::Offline), "first drop emits Offline")
+  let (_, e4_dup) = m4.step(ConnInput::GraceTimerFired(2, 9000L))
+  debug_assert(e4_dup.length() == 0, "duplicate grace fire is no-op")
+  let (m5, _) = m4.step(ConnInput::WsAuthed(2))
+  debug_assert(m5.emitted == link_ui::ConnectionState::Online && !m5.grace_fired && m5.down_since_ms == 0L, "reconnect resets grace")
+  let (m6, _) = m5.step(ConnInput::WsDropped(2, 10000L))
+  let (m7, e7) = m6.step(ConnInput::GraceTimerFired(2, 12000L))
+  debug_assert(m7.emitted == link_ui::ConnectionState::Offline && e7.length() == 1, "second drop fires Offline cleanly")
+}
+
+test "conn_state: SyncNetworkFailed enters Offline + retry; stale gen ignored; AccountChanged and SignedOut reset" {
+  let m0 = ConnMachine::new(3, 2000L)
+  let (m1, e1) = m0.step(ConnInput::SyncNetworkFailed(3))
+  debug_assert(m1.emitted == link_ui::ConnectionState::Offline && !m1.sync_ok, "network fail enters Offline")
+  debug_assert(e1.length() == 2 && e1[0] == ConnEffect::EmitState(3, link_ui::ConnectionState::Offline) && e1[1] == ConnEffect::ScheduleSyncRetry(3), "schedules retry")
+
+  // Stale gen events are strict no-ops.
+  let (m_s1, es1) = m1.step(ConnInput::SyncSucceeded(2))
+  let (m_s2, es2) = m_s1.step(ConnInput::WsAuthed(2))
+  let (m_s3, es3) = m_s2.step(ConnInput::WsDropped(2, 100L))
+  let (m_s4, es4) = m_s3.step(ConnInput::GraceTimerFired(2, 99999L))
+  debug_assert(es1.length() == 0 && es2.length() == 0 && es3.length() == 0 && es4.length() == 0 && m_s4.emitted == link_ui::ConnectionState::Offline, "stale gen ignored")
+
+  // AccountChanged resets completely and cancels retry.
+  let (m2, e2) = m1.step(ConnInput::AccountChanged(4))
+  debug_assert(m2.gen == 4 && !m2.sync_ok && !m2.ws_authed && !m2.has_emitted && m2.emitted == link_ui::ConnectionState::Connecting, "AccountChanged resets machine")
+  debug_assert(e2.length() == 1 && e2[0] == ConnEffect::CancelSyncRetry, "cancels pending retry")
+
+  let (m3, e3) = m2.step(ConnInput::SignedOut(5))
+  debug_assert(m3.gen == 5 && !m3.has_emitted && e3.length() == 1 && e3[0] == ConnEffect::CancelSyncRetry, "SignedOut resets machine")
+}
+
+test "conn_state: AccountChanged and SignedOut ignore stale gen < self.gen" {
+  let (m0, _) = ConnMachine::new(5, 2000L).step(ConnInput::WsAuthed(5))
+  let (m1, _) = m0.step(ConnInput::SyncSucceeded(5))
+  debug_assert(m1.gen == 5 && m1.emitted == link_ui::ConnectionState::Online && m1.sync_ok && m1.ws_authed, "seeded gen=5 Online")
+
+  let (m_old_acct, e_old_acct) = m1.step(ConnInput::AccountChanged(4))
+  debug_assert(
+    m_old_acct.gen == 5 && m_old_acct.emitted == link_ui::ConnectionState::Online && m_old_acct.sync_ok && m_old_acct.ws_authed && e_old_acct.length() == 0,
+    "AccountChanged(g < self.gen) MUST be ignored",
+  )
+
+  let (m_old_out, e_old_out) = m1.step(ConnInput::SignedOut(3))
+  debug_assert(
+    m_old_out.gen == 5 && m_old_out.emitted == link_ui::ConnectionState::Online && m_old_out.sync_ok && m_old_out.ws_authed && e_old_out.length() == 0,
+    "SignedOut(g < self.gen) MUST be ignored",
+  )
+
+  // Equal or greater generation still resets as expected.
+  let (m_eq, e_eq) = m1.step(ConnInput::AccountChanged(5))
+  debug_assert(m_eq.gen == 5 && !m_eq.has_emitted && !m_eq.sync_ok && !m_eq.ws_authed && e_eq.length() == 1, "AccountChanged(g == self.gen) resets")
+  let (m_gt, e_gt) = m_eq.step(ConnInput::SignedOut(6))
+  debug_assert(m_gt.gen == 6 && !m_gt.has_emitted && e_gt.length() == 1, "SignedOut(g > self.gen) advances and resets")
+}
+
+test "conn_state: WsAuthRejected latches one immediate sync, suppresses WakeWsReconnect, and resets only on WsAuthed or gen change" {
+  let m0 = ConnMachine::new(7, 2000L)
+  // Stale gen WsAuthRejected is ignored without setting latch.
+  let (m_stale, e_stale) = m0.step(ConnInput::WsAuthRejected(6))
+  debug_assert(!m_stale.auth_rejected_synced && e_stale.length() == 0, "stale WsAuthRejected ignored")
+
+  // First WsAuthRejected latches and requests immediate HTTP sync.
+  let (m1, e1) = m0.step(ConnInput::WsAuthRejected(7))
+  debug_assert(m1.auth_rejected_synced, "latch set on first WsAuthRejected")
+  debug_assert(e1.length() == 1 && e1[0] == ConnEffect::RequestImmediateSync(7), "first WsAuthRejected emits RequestImmediateSync")
+
+  // Repeated WsAuthRejected while latched is strictly ignored.
+  let (m2, e2) = m1.step(ConnInput::WsAuthRejected(7))
+  debug_assert(m2.auth_rejected_synced && e2.length() == 0, "duplicate WsAuthRejected ignored")
+
+  // Drop + grace enters Offline while preserving the latch.
+  let (m3, _) = m2.step(ConnInput::WsDropped(7, 1000L))
+  let (m4, e4) = m3.step(ConnInput::GraceTimerFired(7, 3000L))
+  debug_assert(m4.emitted == link_ui::ConnectionState::Offline && m4.auth_rejected_synced && e4.length() == 1, "Offline preserves latch")
+
+  // HTTP 200 (SyncSucceeded) MUST NOT clear the latch or emit WakeWsReconnect while latched!
+  let (m5, e5) = m4.step(ConnInput::SyncSucceeded(7))
+  debug_assert(m5.sync_ok && m5.auth_rejected_synced && m5.emitted == link_ui::ConnectionState::Offline, "SyncSucceeded keeps latch and stays Offline")
+  debug_assert(e5.length() == 1 && e5[0] == ConnEffect::CancelSyncRetry, "SyncSucceeded MUST NOT emit WakeWsReconnect while latched")
+
+  // Further WsAuthRejected still ignored after SyncSucceeded.
+  let (_, e5_dup) = m5.step(ConnInput::WsAuthRejected(7))
+  debug_assert(e5_dup.length() == 0, "WsAuthRejected remains suppressed after SyncSucceeded")
+
+  // WsAuthed clears the latch so a future rejection can trigger one immediate sync again.
+  let (m6, _) = m5.step(ConnInput::WsAuthed(7))
+  debug_assert(!m6.auth_rejected_synced && m6.emitted == link_ui::ConnectionState::Online, "WsAuthed clears latch")
+  let (m7, e7) = m6.step(ConnInput::WsAuthRejected(7))
+  debug_assert(m7.auth_rejected_synced && e7.length() == 1 && e7[0] == ConnEffect::RequestImmediateSync(7), "post-WsAuthed WsAuthRejected triggers once")
+
+  // AccountChanged clears the latch.
+  let (m8, _) = m7.step(ConnInput::AccountChanged(8))
+  debug_assert(!m8.auth_rejected_synced && m8.gen == 8, "AccountChanged clears latch")
+  let (m9, e9) = m8.step(ConnInput::WsAuthRejected(8))
+  debug_assert(m9.auth_rejected_synced && e9.length() == 1 && e9[0] == ConnEffect::RequestImmediateSync(8), "post-AccountChanged WsAuthRejected triggers once")
+
+  // SignedOut clears the latch.
+  let (m10, _) = m9.step(ConnInput::SignedOut(9))
+  debug_assert(!m10.auth_rejected_synced && m10.gen == 9, "SignedOut clears latch")
+  let (m11, e11) = m10.step(ConnInput::WsAuthRejected(9))
+  debug_assert(m11.auth_rejected_synced && e11.length() == 1 && e11[0] == ConnEffect::RequestImmediateSync(9), "post-SignedOut WsAuthRejected triggers once")
+}
