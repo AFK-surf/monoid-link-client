@@ -19,6 +19,14 @@ struct Page {
   day : signals::Signal[(Int64, Int)]
   /// The chat whose removal, or leaving, is being tried again now.
   trying : signals::Signal[String]
+  /// Has the device do something.
+  does : signals::Ref[(Cmd) -> Unit]
+  /// How often send was pressed.
+  presses : signals::Ref[Int]
+  /// My messages that were seen on their way, by chat and `seq`.
+  landed : signals::Ref[Array[(String, Int64)]]
+  /// What a message in the open chat says of itself.
+  said_there : signals::Ref[Notice]
 }
 
 fn Page::new(first : UiSnapshot) -> Page {
@@ -30,6 +38,10 @@ fn Page::new(first : UiSnapshot) -> Page {
     holds: signals::ref_new(0),
     day: signals::signal(day_now()),
     trying: signals::signal(""),
+    does: signals::ref_new(fn(_c : Cmd) -> Unit { () }),
+    presses: signals::ref_new(0),
+    landed: signals::ref_new([]),
+    said_there: signals::ref_new(Notice::Nothing),
   }
 }
 
@@ -73,9 +85,9 @@ fn Page::part[K : Eq](self : Page, parent : view::View, sees : (UiSnapshot) -> K
 }
 
 /// The messages of `channel_id`, a row each, one made again only as it changes itself.
-fn Page::messages(self : Page, parent : view::View, channel_id : String, row : (view::View, ChatMessage) -> Unit) -> Unit {
+fn Page::messages(self : Page, parent : view::View, channel_id : String, folded : () -> Bool, row : (view::View, ChatMessage) -> Unit) -> Unit {
   parent.each(
-    fn() { room_messages(self.now(), channel_id) },
+    fn() { shown_messages(self.now(), channel_id, folded()) },
     fn(m : ChatMessage) -> Int64 { if m.row > 0L { -m.row } else { m.seq } },
     fn(v : view::View, m : signals::Signal[ChatMessage]) -> Unit {
       v.switch_by(fn() { m.get() }, fn(v2 : view::View, one : ChatMessage) -> Unit { row(v2, one) }, contents=true)
@@ -90,7 +102,7 @@ fn is_unreadable(m : ChatMessage) -> Bool {
 }
 
 /// (one message a `seq`, and one row a `row`: `merge_messages_ordered`) Those nobody can read, one after another, are one
-/// line, in the first one's place.
+/// line, in the first one's place. Those not sent yet come last.
 fn room_messages(cur : UiSnapshot, channel_id : String) -> Array[ChatMessage] {
   let out : Array[ChatMessage] = []
   let people = match find_channel(cur, channel_id) { Some(ch) => ch.people; None => ImmArray::new() }
@@ -106,6 +118,7 @@ fn room_messages(cur : UiSnapshot, channel_id : String) -> Array[ChatMessage] {
       }
     }
   }
+  for u in room_unsent(cur, channel_id) { out.push(u.0) }
   out
 }
 
@@ -149,10 +162,10 @@ struct RoomLook {
   waits : Bool
   /// What the AIs are to do there ("": not said).
   task : String
-  /// The last message, and when it was said.
-  preview : String
+  /// What stands under that, and when the last message was said.
+  line : String
+  seats : Array[Seat]
   at_ms : Int64
-  has_ai : Bool
   /// When it ends (`""`: it stays), and whether that is soon.
   ends : String
   ends_soon : Bool
@@ -186,13 +199,13 @@ fn room_look(cur : UiSnapshot, ch : ChannelRecoverability) -> RoomLook {
     name: shown_room_name(ch),
     waits: room_waits(ch),
     task: room_task(cur, ch.channel_id),
-    preview: room_latest_preview(cur, ch.channel_id),
+    line: row_line(cur, ch.channel_id),
+    seats: room_seats(cur, ch.channel_id),
     at_ms: room_latest_ms(cur, ch.channel_id),
-    has_ai: room_has_ai(cur, ch.channel_id, cur.now_ms),
     ends: if ch.over == ChatEnd::GoesOn { room_ends_label(ch, cur.now_ms) } else { "" },
     ends_soon: room_ends_soon(ch, cur.now_ms),
     over: ch.over.words(),
-    has_menu: room_undone(cur, ch.channel_id) == Undone::Nothing && room_menu(ch).length() > 0,
+    has_menu: room_undone(cur, ch.channel_id) == Undone::Nothing && room_menu(cur, ch).length() > 0,
   }
 }
 
@@ -215,14 +228,21 @@ fn room_before(a : RoomLook, b : RoomLook) -> Bool {
   if (a.over != "") != (b.over != "") {
     return b.over != ""
   }
-  let new_a = a.waits && a.at_ms == 0L
-  let new_b = b.waits && b.at_ms == 0L
+  // (with nothing said yet it was only just begun: it does not drop down the list when they come in)
+  let new_a = a.over == "" && a.at_ms == 0L
+  let new_b = b.over == "" && b.at_ms == 0L
   if new_a || new_b { new_a && !new_b } else { a.at_ms > b.at_ms }
 }
 
 /// What a room's menu holds, each with the page that asks before it is done.
-fn room_menu(ch : ChannelRecoverability) -> Array[(String, ActiveSheet)] {
-  if ch.over != ChatEnd::GoesOn {
+fn room_menu(cur : UiSnapshot, ch : ChannelRecoverability) -> Array[(String, ActiveSheet)] {
+  let out : Array[(String, ActiveSheet)] = []
+  for l in room_links(cur, ch.channel_id) {
+    if l.0.may_remove {
+      out.push((say_remove_who(link_pill_label(l.0)), ActiveSheet::DisconnectConfirm(ch.channel_id, l.0.link_id)))
+    }
+  }
+  let more : Array[(String, ActiveSheet)] = if ch.over != ChatEnd::GoesOn {
     []
   } else if !ch.made_by_me {
     [(say_leave_chat(), ActiveSheet::LeaveConfirm(ch.channel_id))]
@@ -231,6 +251,8 @@ fn room_menu(ch : ChannelRecoverability) -> Array[(String, ActiveSheet)] {
   } else {
     []
   }
+  for m in more { out.push(m) }
+  out
 }
 
 fn room_made_by_me(cur : UiSnapshot, channel_id : String) -> Bool {
@@ -260,7 +282,7 @@ fn room_out_of_reach(cur : UiSnapshot, channel_id : String) -> Bool {
 /// (the last message left out: it is not said over the room)
 fn room_head(cur : UiSnapshot, channel_id : String) -> Option[RoomLook] {
   match find_channel(cur, channel_id) {
-    Some(ch) => Some(RoomLook::{ ..room_look(cur, ch), preview: "", at_ms: 0L })
+    Some(ch) => Some(RoomLook::{ ..room_look(cur, ch), line: "", at_ms: 0L })
     None => None
   }
 }
@@ -271,6 +293,7 @@ struct SheetSees {
   sheet : ActiveSheet
   code : String
   room : Option[ChannelRecoverability]
+  menu : Array[String]
   links : Array[ActiveLink]
   name : String
   from : Option[LinkFrom]
@@ -279,15 +302,20 @@ struct SheetSees {
 }
 
 fn sheet_sees(cur : UiSnapshot, sheet : ActiveSheet, room_id : String, code : String) -> SheetSees {
-  let none = SheetSees::{ sheet: sheet, code: "", room: None, links: [], name: "", from: None, step: AiStep::Idle, lang: lang_seen() }
+  let none = SheetSees::{ sheet: sheet, code: "", room: None, menu: [], links: [], name: "", from: None, step: AiStep::Idle, lang: lang_seen() }
   match sheet {
     ActiveSheet::DisconnectConfirm(_, _) => SheetSees::{ ..none, links: cur.links }
     ActiveSheet::RemoveConfirm(id) => SheetSees::{ ..none, room: find_channel(cur, id) }
     ActiveSheet::AccountPopover => SheetSees::{ ..none, name: cur.onboarding.display_name }
-    ActiveSheet::RoomMenu => SheetSees::{ ..none, room: find_channel(cur, room_id) }
+    ActiveSheet::RoomMenu => {
+      let menu : Array[String] = []
+      match find_channel(cur, room_id) { Some(ch) => { for m in room_menu(cur, ch) { menu.push(m.0) } }; None => () }
+      SheetSees::{ ..none, room: find_channel(cur, room_id), menu: menu }
+    }
     ActiveSheet::RecoveryCode => SheetSees::{ ..none, code: code }
     ActiveSheet::JoinByLink => SheetSees::{ ..none, from: cur.link_from }
     ActiveSheet::AiElsewhere => SheetSees::{ ..none, step: cur.ai_step }
+    ActiveSheet::SignOutConfirm => SheetSees::{ ..none, name: say_unsent_go(cur.unsent.length()) }
     _ => none
   }
 }
@@ -316,6 +344,8 @@ fn sheet_ask(cur : UiSnapshot, sheet : ActiveSheet) -> Option[SheetAsk] {
     Some(SheetAsk::{ title: say_ask_remove(room_name(cur, cid)), detail: say_remove_ends(), yes: say_remove(), final: true })
     ActiveSheet::LeaveConfirm(_) =>
     Some(SheetAsk::{ title: say_ask_leave(), detail: say_leave_takes_ai(), yes: say_leave(), final: true })
+    ActiveSheet::SignOutConfirm =>
+    Some(SheetAsk::{ title: say_ask_sign_out(), detail: say_unsent_go(cur.unsent.length()), yes: say_sign_out(), final: true })
     ActiveSheet::ConfirmRegenerateRecovery =>
     Some(SheetAsk::{ title: say_ask_new_code(), detail: say_old_code_dies(), yes: say_new_code(), final: false })
     _ => None
@@ -331,6 +361,7 @@ fn sheet_ask_done(cur : UiSnapshot, sheet : ActiveSheet) -> Option[Cmd] {
       None => None
     }
     ActiveSheet::LeaveConfirm(cid) => Some(Cmd::LeaveChat(cid))
+    ActiveSheet::SignOutConfirm => Some(Cmd::SwitchAccount(""))
     ActiveSheet::ConfirmRegenerateRecovery => Some(Cmd::RegenerateRecoveryCode)
     _ => None
   }
@@ -394,16 +425,18 @@ fn sheet_title(cur : UiSnapshot, sheet : ActiveSheet, room_id : String) -> Strin
     None => ()
   }
   match sheet {
-    ActiveSheet::NewChat => say_new_chat()
-    ActiveSheet::LinkSent(_) => say_waiting_for_them()
     ActiveSheet::LinkFailed(why) => why.title()
-    ActiveSheet::JoinByLink => match cur.link_from { Some(from) => say_wants_together(Who::named(from.name).name()); None => "" }
     ActiveSheet::AiElsewhere => say_ai_elsewhere()
     ActiveSheet::AccountPopover => say_my_account()
     ActiveSheet::RoomMenu => room_name(cur, room_id)
     ActiveSheet::RecoveryCode => say_keep_code()
     _ => ""
   }
+}
+
+/// What a chat goes by over its messages: what it is for, else whom it is with.
+fn RoomLook::title(self : RoomLook) -> String {
+  if self.task != "" { self.task } else { self.name }
 }
 
 fn is_last_room(cur : UiSnapshot, id : String) -> Bool {

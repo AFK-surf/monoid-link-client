@@ -32,6 +32,10 @@ struct LinkFlow {
   /// The chat whose link was copied, not shared, and the one whose link is on its way.
   copied : signals::Signal[String]
   fetching : signals::Signal[String]
+  /// Whether a chat's AIs are folded away, as the reader last left it, by its id.
+  folds : signals::Ref[Array[(String, Bool)]]
+  /// To the page of a new chat, from wherever they are.
+  begin : () -> Unit
 }
 
 fn LinkFlow::offline_now(self : LinkFlow) -> Bool {
@@ -58,7 +62,25 @@ fn LinkFlow::new_chat(self : LinkFlow) -> Unit {
     self.task_field.set("")
   }
   self.afresh()
-  (self.open)(ActiveSheet::NewChat)
+  (self.begin)()
+}
+
+/// Whether a chat opens with its AIs folded away: as it was left, else where there is a status to stand for them.
+fn LinkFlow::opens_folded(self : LinkFlow, channel_id : String) -> Bool {
+  for f in self.folds.v {
+    if f.0 == channel_id { return f.1 }
+  }
+  room_status(self.page.shown.v, channel_id) is Some(_)
+}
+
+fn LinkFlow::fold(self : LinkFlow, channel_id : String, folded : signals::Signal[Bool]) -> Unit {
+  let next = !folded.untracked()
+  let out : Array[(String, Bool)] = [(channel_id, next)]
+  for f in self.folds.v {
+    if f.0 != channel_id { out.push(f) }
+  }
+  self.folds.v = out
+  folded.set(next)
 }
 
 /// Only the page that asked says how its AI is coming.
@@ -94,8 +116,8 @@ fn LinkFlow::ask_new(self : LinkFlow) -> AiAsk {
   self.ask(
     AiAsker::NewChat,
     say_send_link,
-    Some("link"),
-    ai_told_words,
+    None,
+    fn() { [] },
     fn() { shown_task(self.task_field.text()) != "" },
     fn(elsewhere : Bool) { Cmd::StartChat(shown_task(self.task_field.text()), elsewhere) },
   )
@@ -156,24 +178,44 @@ fn LinkFlow::give(self : LinkFlow, channel_id : String, link : String) -> Unit {
 /// Whether the page that wants the link of `channel_id` is still open: a link comes up over no other.
 fn LinkFlow::wants_link(self : LinkFlow, channel_id : String) -> Bool {
   match self.sheet.untracked() {
-    ActiveSheet::NewChat => self.asker.untracked() == AiAsker::NewChat
     ActiveSheet::AiElsewhere => self.asker.untracked() == AiAsker::NewChat
-    ActiveSheet::LinkSent(id) => id == channel_id
-    ActiveSheet::None => self.fetching.untracked() == channel_id && signals::untracked(self.room_now) == channel_id
+    ActiveSheet::None => {
+      let room = signals::untracked(self.room_now)
+      if self.fetching.untracked() == channel_id {
+        room == channel_id
+      } else {
+        // (the page of a new chat, or, had there been none before, the new one itself)
+        self.asker.untracked() == AiAsker::NewChat && (room == "" || room == channel_id)
+      }
+    }
     _ => false
   }
 }
 
 fn LinkFlow::on_link(self : LinkFlow, channel_id : String, link : String) -> Unit {
   let wanted = self.wants_link(channel_id)
-  if self.fetching.untracked() == channel_id {
+  let again = self.fetching.untracked() == channel_id
+  if again {
     self.fetching.set("")
   }
   if !wanted {
+    // (the new chat is made all the same: what was written for it is used up, and would make a second one)
+    if !again && self.asker.untracked() == AiAsker::NewChat {
+      self.asker.set(AiAsker::Nobody)
+      self.task_field.set("")
+    }
     return ()
   }
-  if self.sheet.untracked() != ActiveSheet::None && self.sheet.untracked() != ActiveSheet::LinkSent(channel_id) {
-    (self.open)(ActiveSheet::LinkSent(channel_id))
+  // (a new chat is entered as its link is given)
+  if self.sheet.untracked() == ActiveSheet::AiElsewhere {
+    (self.close)()
+  }
+  if signals::untracked(self.room_now) != channel_id {
+    (self.enter)(channel_id)
+  }
+  if self.asker.untracked() == AiAsker::NewChat {
+    self.asker.set(AiAsker::Nobody)
+    self.task_field.set("")
   }
   self.give(channel_id, link)
 }
@@ -185,7 +227,7 @@ fn LinkFlow::on_step(self : LinkFlow, step : AiStep) -> Unit {
   match step {
     AiStep::Elsewhere(_, _) => {
       let asks = match who {
-        AiAsker::NewChat => at == ActiveSheet::NewChat
+        AiAsker::NewChat => at == ActiveSheet::None && signals::untracked(self.room_now) == ""
         AiAsker::Link => at == ActiveSheet::JoinByLink
         AiAsker::Room(id) => at == ActiveSheet::None && signals::untracked(self.room_now) == id
         AiAsker::Nobody => false
@@ -232,6 +274,10 @@ fn LinkFlow::hears(self : LinkFlow, ev : Ev) -> Bool {
       self.page.told.v = UiSnapshot::{ ..self.page.told.v, room_tasks: set_of_chat(self.page.told.v.room_tasks, channel_id, task, "") }
       self.page.say()
     }
+    Ev::RoomStatus(channel_id, status) => {
+      self.page.told.v = UiSnapshot::{ ..self.page.told.v, statuses: set_of_chat(self.page.told.v.statuses, channel_id, status, ChatStatus::nothing()) }
+      self.page.say()
+    }
     Ev::OutOfReach(channel_id, out) => {
       let ids : Array[String] = []
       for id in self.page.told.v.rooms_out_of_reach {
@@ -246,18 +292,11 @@ fn LinkFlow::hears(self : LinkFlow, ev : Ev) -> Bool {
   true
 }
 
-/// Someone took up the link that is being waited on: the page that waited gives way to their chat.
-fn LinkFlow::on_chat(self : LinkFlow, ch : ChannelRecoverability) -> Unit {
-  if self.sheet.untracked() == ActiveSheet::LinkSent(ch.channel_id) && !room_waits(ch) {
-    (self.close)()
-    (self.enter)(ch.channel_id)
-  }
-}
-
 /// Another account: nothing of the last one's stays.
 fn LinkFlow::reset(self : LinkFlow) -> Unit {
   self.task_field.set("")
   self.asker.set(AiAsker::Nobody)
   self.copied.set("")
   self.fetching.set("")
+  self.folds.v = []
 }

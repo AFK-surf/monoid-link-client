@@ -1,0 +1,246 @@
+// A message on its way, and an AI that is kept out, as the pages show them.
+
+import "signals"
+import "ui"
+import "view"
+
+fn iw_unsent(state : SendState) -> Ev {
+  Ev::UnsentMessages([UnsentMessage::{ channel_id: "ch-billing", req_id: "m-kept", body: "on-its-way", at_ms: 1797866500000L, state: state }].to_imm())
+}
+
+fn iw_count(t : ui::Tester, words : String) -> Int {
+  let mut n = 0
+  for d in t.drawn() { if d.words == words { n = n + 1 } }
+  n
+}
+
+fn iw_tap(t : ui::Tester, words : String) -> Unit {
+  match t.find(words) {
+    Some(at) => t.tap(at.0, at.1)
+    None => panic("nothing to press: " + words)
+  }
+}
+
+/// The chat open on a phone and on a desktop, with no AI of mine still to come. `see` gets the page, a way to tell it
+/// something, and what it had the device do.
+fn iw_pages(see : (ui::Tester, (Ev) -> Unit, signals::Ref[Array[Cmd]], String) -> Unit) -> Unit {
+  for phone in [true, false] {
+    let mut tell : Option[(Ev) -> Unit] = None
+    let done : signals::Ref[Array[Cmd]] = signals::ref_new([])
+    let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+      tell = Some(emit)
+      done.v.push(cmd)
+    })
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let snap = ts_snapshot(phone, None)
+        if phone { build_mobile_view(root, worker, initial_snapshot=snap) } else { build_desktop_view(root, worker, initial_snapshot=snap) }
+      },
+      w=if phone { 390.0 } else { 1280.0 }, h=844.0, theme=ui::Theme::light,
+    )
+    worker.send(Cmd::RefreshAll)
+    t.frame(ms=400.0)
+    done.v = []
+    let say = fn(ev : Ev) -> Unit {
+      match tell { Some(f) => f(ev); None => panic("the page has no worker") }
+      t.frame(ms=1200.0)
+      t.frame(ms=1200.0)
+    }
+    see(t, say, done, if phone { "phone" } else { "desktop" })
+    worker.close()
+    t.dispose()
+  }
+}
+
+test "a message on its way says how far it is, and is never said to have failed when nobody knows" {
+  iw_pages(fn(t, say, _done, on) -> Unit {
+    say(iw_unsent(SendState::Sending))
+    ts_must(t, "on-its-way", true, on)
+    ts_must(t, say_sending(), true, on)
+    say(iw_unsent(SendState::Unsure))
+    ts_must(t, say_maybe_sent(), true, on)
+    ts_must(t, say_ask_no_more(), true, on)
+    ts_must(t, say_send_again(), false, on)
+    say(iw_unsent(SendState::NotSent(Why::Offline)))
+    ts_must(t, say_not_sent(Why::Offline), true, on)
+    say(Ev::UnsentMessages(ImmArray::new()))
+    ts_must(t, "on-its-way", false, on)
+  })
+}
+
+test "sending again keeps the first id and words, and forgetting one takes it away" {
+  iw_pages(fn(t, say, done, on) -> Unit {
+    say(iw_unsent(SendState::NotSent(Why::Slow)))
+    iw_tap(t, say_send_again())
+    t.frame(ms=1200.0)
+    let again = done.v.length() == 1 && (match done.v[0] { Cmd::SendAgain("ch-billing", "m-kept") => true; _ => false })
+    if !again { panic("not sent again as it was, " + on) }
+    say(iw_unsent(SendState::Unsure))
+    // (the device was still at another one: only an end of its own ends it)
+    ts_must(t, say_sending(), true, on)
+    say(Ev::MessageSendResult("m-kept", "ch-billing", false, true, Notice::Failed(Why::Slow)))
+    iw_tap(t, say_ask_no_more())
+    t.frame(ms=1200.0)
+    let gone = done.v.length() == 2 && (match done.v[1] { Cmd::DiscardPendingSend("ch-billing", "m-kept") => true; _ => false })
+    if !gone { panic("not forgotten, " + on) }
+    ts_must(t, "on-its-way", false, on)
+  })
+}
+
+test "one that arrives is there once" {
+  iw_pages(fn(t, say, _done, on) -> Unit {
+    say(iw_unsent(SendState::Sending))
+    let like = ts_snapshot(true, None).messages[0]
+    say(Ev::HydrateMessage(ChatMessage::{ ..like, seq: 9L, body: "on-its-way", sent_at_ms: 1797866500400L }))
+    let n = iw_count(t, "on-its-way")
+    if n != 1 { panic("there \{n} times, " + on) }
+    ts_must(t, say_sending(), false, on)
+  })
+}
+
+fn iw_page() -> (Page, signals::Ref[Array[Cmd]]) {
+  let page = Page::new(ts_snapshot(true, None))
+  let done : signals::Ref[Array[Cmd]] = signals::ref_new([])
+  page.does.v = fn(c : Cmd) -> Unit { done.v.push(c) }
+  (page, done)
+}
+
+test "a press shows the message at once, each under an id of its own, till the device has it" {
+  let (page, done) = iw_page()
+  page.send_message("ch-billing", "same", 5L)
+  page.send_message("ch-billing", "same", 5L)
+  let ids : Array[String] = []
+  for c in done.v { match c { Cmd::SendMessage(_, id, _) => ids.push(id); _ => () } }
+  debug_assert(ids.length() == 2 && ids[0] != ids[1], "step 1")
+  // (a list from before the presses does not take them away)
+  page.unsent_told(ImmArray::new())
+  let rows = room_unsent(page.shown.v, "ch-billing")
+  debug_assert(rows.length() == 2 && rows[0].0.seq < rows[1].0.seq, "step 2")
+  // (the device's own time for one does not move it)
+  page.unsent_told([UnsentMessage::{ channel_id: "ch-billing", req_id: ids[0], body: "same", at_ms: 900L, state: SendState::Sending }].to_imm())
+  debug_assert(room_unsent(page.shown.v, "ch-billing").length() == 2, "step 3")
+  debug_assert(page.told.v.unsent[0].said.at_ms == 5L, "step 4")
+  page.send_ended(ids[1], "ch-billing", false, true, Notice::Failed(Why::Slow), true)
+  debug_assert(page.told.v.unsent[1].said.state == SendState::Unsure, "step 5")
+  debug_assert(page.is_said_there(Notice::Failed(Why::Slow)) && !page.is_said_there(Notice::Failed(Why::Slow)), "step 6")
+  page.unsent_told(ImmArray::new())
+  debug_assert(page.told.v.unsent.length() == 1, "step 7")
+  page.send_ended(ids[1], "ch-billing", true, false, Notice::Nothing, true)
+  debug_assert(page.told.v.unsent.length() == 0, "step 8")
+}
+
+test "an old message with the same words is not taken for the one on its way" {
+  let (page, _done) = iw_page()
+  page.send_message("ch-billing", "ok", 1000L)
+  let like = ts_snapshot(true, None).messages[0]
+  page.message_came(ChatMessage::{ ..like, seq: 8L, body: "ok", sent_at_ms: 10L })
+  debug_assert(page.told.v.unsent.length() == 1, "step 9")
+  page.message_came(ChatMessage::{ ..like, seq: 9L, body: "ok", sent_at_ms: 1001L })
+  debug_assert(page.told.v.unsent.length() == 0, "step 10")
+  debug_assert(page.has_landed(ChatMessage::{ ..like, seq: 9L }) && !page.has_landed(ChatMessage::{ ..like, seq: 8L }), "step 11")
+}
+
+test "one pressed for stays on its way till its own end, and a reason of another kind is told by its notice" {
+  let (page, done) = iw_page()
+  let two = fn(b : SendState) -> ImmArray[UnsentMessage] {
+    [
+      UnsentMessage::{ channel_id: "ch-billing", req_id: "a", body: "a", at_ms: 1L, state: SendState::Sending },
+      UnsentMessage::{ channel_id: "ch-billing", req_id: "b", body: "b", at_ms: 2L, state: b },
+    ].to_imm()
+  }
+  let failed = SendState::NotSent(Why::Slow)
+  page.unsent_told(two(failed))
+  page.send_again(page.told.v.unsent[1].said)
+  page.unsent_told(two(failed))
+  debug_assert(page.told.v.unsent[1].said.state == SendState::Sending, "step 20")
+  page.send_ended("b", "ch-billing", false, false, Notice::NotSent(Why::Slow), true)
+  page.unsent_told(two(failed))
+  debug_assert(page.told.v.unsent[1].said.state == failed, "step 21")
+  let _ = page.is_said_there(Notice::Nothing)
+  // the device could not keep it: it is new to it the next time as well
+  page.send_message("ch-billing", "c", 3L)
+  let why = Notice::AccountUnconfirmed(IdentityFaultKind::LocalSave)
+  let id = page.told.v.unsent[2].said.req_id
+  page.send_ended(id, "ch-billing", false, false, why, true)
+  debug_assert(!page.is_said_there(why), "step 22")
+  page.send_again(page.told.v.unsent[2].said)
+  debug_assert(match done.v[done.v.length() - 1] { Cmd::SendMessage("ch-billing", x, "c") => x == id; _ => false }, "step 23")
+}
+
+test "a message not sent is not the news of a chat that went on" {
+  let (page, _done) = iw_page()
+  page.unsent_told([UnsentMessage::{ channel_id: "ch-billing", req_id: "a", body: "old-one", at_ms: 1L, state: SendState::NotSent(Why::Slow) }].to_imm())
+  debug_assert(!row_line(page.told.v, "ch-billing").contains("old-one") && room_latest_ms(page.told.v, "ch-billing") > 1L, "step 24")
+  let at = room_latest_ms(page.told.v, "ch-billing") + 1L
+  page.send_message("ch-billing", "new-one", at)
+  debug_assert(row_line(page.told.v, "ch-billing").contains("new-one") && room_latest_ms(page.told.v, "ch-billing") == at, "step 25")
+  // (the question about signing out counts anew as they go)
+  let two = sheet_sees(page.told.v, ActiveSheet::SignOutConfirm, "", "")
+  page.unsent_told(ImmArray::new())
+  debug_assert(sheet_sees(page.told.v, ActiveSheet::SignOutConfirm, "", "") != two, "step 26")
+}
+
+test "signing out asks first only where messages would go with it" {
+  let (page, done) = iw_page()
+  let asked = signals::ref_new(ActiveSheet::None)
+  page.sign_out(fn(s) { asked.v = s }, fn() { () })
+  debug_assert(asked.v == ActiveSheet::None && done.v.length() == 1, "step 12")
+  page.send_message("ch-billing", "x", 1L)
+  page.sign_out(fn(s) { asked.v = s }, fn() { () })
+  debug_assert(asked.v == ActiveSheet::SignOutConfirm && done.v.length() == 2, "step 13")
+  // (what waits is this account's alone)
+  debug_assert(reset_for_account_switch(page.told.v, "").unsent.length() == 0, "step 14")
+  debug_assert(apply_hydrate_account(page.told.v, "lin@example.com", "r", 0L, true, true).snapshot.unsent.length() == (if page.told.v.onboarding.account_email == "lin@example.com" { 1 } else { 0 }), "step 15")
+}
+
+test "an AI that is kept out says why, and may be let in again where that helps" {
+  let (page, done) = iw_page()
+  let links : Array[ActiveLink] = []
+  for l in page.told.v.links { if !(l.channel_id == "ch-billing" && l.owner_is_me) { links.push(l) } }
+  page.told.v = UiSnapshot::{ ..page.told.v, links: links }
+  page.ai_waits("ch-billing", "l-1", AiWait::Trying(Why::Slow))
+  debug_assert(room_ai_wait(page.shown.v, "ch-billing") == Some(("l-1", AiWait::Trying(Why::Slow))), "step 16")
+  page.ai_waits("ch-billing", "l-1", AiWait::Stopped(AiStop::Refused))
+  debug_assert(room_wants_ai(page.shown.v, "ch-billing"), "another one may come instead")
+  page.let_ai_in("ch-billing", "l-1")
+  debug_assert(done.v.length() == 1 && (match done.v[0] { Cmd::AdmitAgentLink("ch-billing", "l-1") => true; _ => false }), "step 17")
+  page.ai_waits("ch-billing", "l-1", AiWait::Stopped(AiStop::Expired))
+  debug_assert(is_spent(page.shown.v, "ch-billing", "l-1") && room_wants_ai(page.shown.v, "ch-billing"), "step 18")
+  page.ai_waits("ch-billing", "l-1", AiWait::Stopped(AiStop::Past))
+  debug_assert(is_spent(page.shown.v, "ch-billing", "l-1") && room_ai_wait(page.shown.v, "ch-billing") is None, "over")
+  page.ai_waits("ch-billing", "l-1", AiWait::Nothing)
+  debug_assert(room_ai_wait(page.shown.v, "ch-billing") is None, "step 19")
+}
+
+test "in English nothing on its way is told in Chinese" {
+  set_language("en")
+  for w in [
+    AiWait::Trying(Why::SignInAgain).words(), AiWait::Trying(Why::Slow).words(), AiWait::Stopped(AiStop::Expired).words(), AiWait::Stopped(AiStop::Withdrawn).words(),
+    AiWait::Stopped(AiStop::Refused).words(), AiWait::Stopped(AiStop::NotItself).words(), say_sending(), say_maybe_sent(), say_not_sent(Why::Offline), say_not_sent(Why::Slow), say_not_sent(Why::SignInAgain), say_not_sent(Why::ServiceDown), say_not_sent(Why::Again), say_ask_no_more(), say_send_again(), say_do_not_send(),
+    say_ask_sign_out(), say_unsent_go(0), say_unsent_go(1), say_unsent_go(2),
+  ] {
+    for i in 0..<w.length() { if w.code_unit_at(i).to_int() >= 0xE3 && w.code_unit_at(i).to_int() <= 0xE9 { panic("in Chinese: " + w) } }
+  }
+  set_language("zh")
+}
+
+test "a new chat made while its page was left is not made a second time" {
+  let (page, _done) = iw_page()
+  let field = ui::Field::new()
+  let worker = ui::Worker::inline(fn(_c : Cmd, _e : (Ev) -> Unit) -> Unit {})
+  let room = signals::ref_new("ch-billing")
+  let given = signals::ref_new(0)
+  let flow = LinkFlow::{
+    page: page, worker: worker, host: None, task_field: field, sheet: signals::signal(ActiveSheet::None), open: fn(_s) { () }, close: fn() { () },
+    room_now: fn() { room.v }, enter: fn(_c) { () }, copy: fn(_l, _d) { given.v = given.v + 1 }, say: fn(_w) { () }, asker: signals::signal(AiAsker::NewChat),
+    copied: signals::signal(""), fetching: signals::signal(""), folds: signals::ref_new([]), begin: fn() { () },
+  }
+  field.set("align the fields")
+  // (a link asked for once more in an older chat says nothing of the new one)
+  flow.fetching.set("ch-old")
+  flow.on_link("ch-old", "https://example.com/old")
+  debug_assert(field.text() == "align the fields" && flow.asker.untracked() == AiAsker::NewChat, "step 27")
+  flow.on_link("ch-new", "https://example.com/new")
+  debug_assert(field.text() == "" && flow.asker.untracked() == AiAsker::Nobody && given.v == 0, "step 28")
+  worker.close()
+}
