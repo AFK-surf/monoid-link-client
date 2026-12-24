@@ -1,0 +1,247 @@
+// Signed records that do not hold: a chat's list, or the keychain of somebody in it. Only that chat stops, for as long as
+// they do not hold; no answer, half an answer or a wrong word of the relay's is never taken for it.
+
+import "crypto"
+import "json"
+import "link_core"
+import "link_ui"
+
+let br_gone : String = "这个聊天用不了了"
+let br_update : String = "更新 App 后才能接着用这个聊天"
+
+fn br_copy(raw : Bytes) -> Bytes {
+  let out = Bytes::new(raw.length())
+  for i in 0..<raw.length() { out[i] = raw[i] }
+  out
+}
+
+/// The entries as the relay gives them, the last one signed by somebody else's key: whole, and with its own right hash.
+fn br_forged(entries : Array[json::Json]) -> Array[json::Json] {
+  br_last(entries, fn(raw : Bytes) -> Bytes {
+    // (the signature is the one string of 64 bytes, `58 40`)
+    let b = br_copy(raw)
+    let mut at = -1
+    for i in 0..<(b.length() - 65) { if b[i].to_int() == 88 && b[i + 1].to_int() == 64 { at = i + 2 } }
+    if at < 0 { panic("no signature") }
+    b[at + 5] = (b[at + 5].to_int() ^ 1).to_byte()
+    b
+  })
+}
+
+/// The last one is of a kind this version does not know (`from` and `to` of one length).
+fn br_newer(entries : Array[json::Json], from : String, to : String) -> Array[json::Json] {
+  br_last(entries, fn(raw : Bytes) -> Bytes {
+    let (b, f, t) = (br_copy(raw), from.to_bytes(), to.to_bytes())
+    let mut at = -1
+    for i in 0..<(b.length() - f.length() + 1) {
+      let mut same = true
+      for k in 0..<f.length() { if b[i + k] != f[k] { same = false; break } }
+      if same { at = i }
+    }
+    if at < 0 { panic("no " + from) }
+    for k in 0..<t.length() { b[at + k] = t[k] }
+    b
+  })
+}
+
+fn br_last(entries : Array[json::Json], change : (Bytes) -> Bytes) -> Array[json::Json] {
+  let out = entries.copy()
+  let last = out[out.length() - 1]
+  let raw = change(ao_ok(b64url_decode(last.get_str("entry_b64").unwrap_or(""))))
+  out[out.length() - 1] = ao_with(ao_with(last, "entry_b64", json::Json::str(b64url_encode(raw))), "entry_hash", json::Json::str(b64url_encode(crypto::sha256(raw))))
+  out
+}
+
+fn br_list(r : AoRoom, entries : Array[json::Json]) -> (String, String) {
+  ("/api/v1/channels/" + r.cid + "/roster", json_stringify_or_empty(json::Json::obj([("roster_entries", json::Json::arr(entries))])))
+}
+
+fn br_keys(p : AoPerson, entries : Array[json::Json]) -> (String, String) {
+  ("/api/v1/users/" + p.uid + "/keychain", json_stringify_or_empty(json::Json::obj([("entries", json::Json::arr(entries))])))
+}
+
+fn br_has(seen : AoSeen, words : String) -> Bool { seen.said(words) != "(no such message)" }
+
+fn br_doubts(seen : AoSeen, r : AoRoom) -> link_ui::RoomDoubt {
+  let mut out = link_ui::RoomDoubt::{ peer: false, order: false }
+  for d in seen.doubts { if d.0 == r.cid { out = d.1 } }
+  out
+}
+
+/// Two chats of Lin's, with Maya and with Chen, read once on one device. Then each has a new message, and Maya's chat a new AI.
+struct BrTwo {
+  lin : AoPerson
+  maya : AoPerson
+  chen : AoPerson
+  a : AoRoom
+  b : AoRoom
+  home : String
+}
+
+fn br_two(w : World, n : Int) -> BrTwo {
+  let (lin, maya, chen) = ao_people()
+  let (a, b) = (ao_room(n, lin, [maya]), ao_room(n + 1, lin, [chen]))
+  ao_say(a, maya, "maya before")
+  ao_say(b, chen, "chen before")
+  let two = BrTwo::{ lin: lin, maya: maya, chen: chen, a: a, b: b, home: ao_home(w, n) }
+  let first = br_look(w, two, [])
+  first.sound()
+  ur_must(br_has(first, "maya before") && br_has(first, "chen before"), "both are read")
+  ao_say(a, maya, "maya between")
+  ao_admit(a, maya, ao_uuid(n + 700), None, "Codex")
+  ao_say(a, maya, "maya after")
+  ao_say(b, chen, "chen after")
+  two
+}
+
+fn br_look(w : World, t : BrTwo, more : Array[(String, String)]) -> AoSeen {
+  ao_look(w, t.lin, [t.lin, t.maya, t.chen], [t.a, t.b], [], home=t.home, more=more)
+}
+
+/// Chen's chat is as it would be with nothing wrong anywhere.
+fn br_other_goes_on(seen : AoSeen, t : BrTwo, what : String) -> Unit {
+  ao_says(seen.over(t.b), "", what + ": the other chat goes on")
+  ur_must(br_has(seen, "chen before") && br_has(seen, "chen after"), what + ": and is read")
+  ur_must(!br_doubts(seen, t.b).any(), what + ": and warns of nothing")
+}
+
+test "a chat whose list or somebody's keychain does not hold stops alone, shows what was read before, and goes on once it holds" (w : World) {
+  let mut n = 401
+  for c in [("list", false), ("keychain", false), ("list", true), ("keychain", true)] {
+    let t = br_two(w, n)
+    n = n + 10
+    let what = c.0 + (if c.1 { " of a newer kind" } else { "" })
+    let bad = match c {
+      ("list", false) => br_list(t.a, br_forged(t.a.entries))
+      ("list", _) => br_list(t.a, br_newer(t.a.entries, "agent.admit", "agent.later"))
+      (_, false) => br_keys(t.maya, br_forged([t.maya.entry, t.maya.entry2]))
+      _ => br_keys(t.maya, br_newer([t.maya.entry, t.maya.entry2], "device.add", "device.new"))
+    }
+    for again in ["", " (once more)"] {
+      let seen = br_look(w, t, [bad])
+      ao_says(seen.over(t.a), if c.1 { br_update } else { br_gone }, what + again)
+      ur_must(br_has(seen, "maya before"), what + again + ": what was read is still there")
+      ur_must(!br_has(seen, "maya after") && !br_has(seen, "maya between"), what + again + ": nothing newer is shown")
+      ur_must(!br_doubts(seen, t.a).any(), what + again + ": it says one thing alone")
+      ur_must(seen.posts.length() == 0, what + again + ": nothing is asked of the relay")
+      br_other_goes_on(seen, t, what + again)
+    }
+    // (the relay gives another message in the place of one read before: hers too, but not the one that was read)
+    let other = ao_room(n - 10, t.lin, [t.maya])
+    ao_say(other, t.maya, "maya otherwise")
+    let page = json_stringify_or_empty(json::Json::obj([("tail", json::Json::arr([other.tail[0]])), ("has_more", json::Json::bool(false))]))
+    let seen = br_look(w, t, [bad, ("/api/v1/channels/" + t.a.cid + "/envelopes?after_seq=0", page)])
+    ur_must(!br_has(seen, "maya otherwise"), what + ": what was read is not another thing now")
+    let seen = br_look(w, t, [])
+    seen.sound()
+    ao_says(seen.over(t.a), "", what + ": it holds again")
+    ur_must(br_has(seen, "maya before") && br_has(seen, "maya after"), what + ": all of it is read")
+    br_other_goes_on(seen, t, what + ", in the end")
+  }
+}
+
+test "no answer, half an answer and a wrong word of the relay's never say that a chat cannot be used" (w : World) {
+  let t = br_two(w, 451)
+  let path = br_list(t.a, t.a.entries).0
+  let keys = br_keys(t.maya, []).0
+  let part = [t.a.entries[0], t.a.entries[1]]
+  let whole = br_list(t.a, t.a.entries).1
+  let wrong = t.a.entries.copy()
+  wrong[wrong.length() - 1] = ao_with(wrong[wrong.length() - 1], "entry_hash", json::Json::str(b64url_encode(crypto::sha256("x".to_bytes()))))
+  for c in [
+    ("the relay fails", (path, "fails=500")), ("it is slow", (path, "fails=504")), ("too many at once", (path, "fails=429")),
+    ("cut in the middle", (path, whole.slice(0, whole.length() / 2))), ("nothing in it", (path, "{}")), ("a list without its end", br_list(t.a, part)),
+    ("one missing in the middle", br_list(t.a, [t.a.entries[0], t.a.entries[2]])), ("a hash that is not the record's", br_list(t.a, wrong)),
+    ("her keys: the relay fails", (keys, "fails=503")), ("her keys: nothing in it", br_keys(t.maya, [])), ("her keys: only the end", br_keys(t.maya, [t.maya.entry2])),
+  ] {
+    let seen = br_look(w, t, [c.1])
+    ao_says(seen.over(t.a), "", c.0)
+    ur_must(!br_has(seen, "maya after"), c.0 + ": nothing is shown that was not checked")
+    ur_must(seen.not_read.length() == 1 && seen.not_read[0] == t.a.cid, c.0 + ": the page keeps what it showed")
+    br_other_goes_on(seen, t, c.0)
+  }
+}
+
+test "a chat that went bad takes no message and no removal, and one not left yet is left no more" (w : World) {
+  let act = fn(t : BrTwo, bad : Array[(String, String)], cmds : Array[link_ui::Cmd]) -> AoSeen {
+    ao_look(w, t.lin, [t.lin, t.maya, t.chen], [t.a, t.b], [], home=t.home, more=bad, doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      for c in cmds { handle_cmd_native(w, cfg, c, take) }
+    }))
+  }
+  let t = br_two(w, 471)
+  let ai = ao_uuid(471 + 700)
+  let seen = act(t, [br_list(t.a, br_forged(t.a.entries))], [
+    link_ui::Cmd::SendMessage(t.a.cid, "m-1", "hello"), link_ui::Cmd::DisconnectLink(t.a.cid, ai), link_ui::Cmd::RemovePerson(t.a.cid, t.maya.uid),
+  ])
+  for p in seen.posts { ur_must(!str_contains(p.0, t.a.cid), "sent to the bad chat: " + p.0) }
+  ur_must(str_contains(seen.told(), "not sent: "), "it is said that it was not sent: " + seen.told())
+  // begun while the relay was away, and then the list went bad
+  for newer in [false, true] {
+    let t = br_two(w, if newer { 491 } else { 481 })
+    let first = ao_look(w, t.lin, [t.lin, t.maya, t.chen], [t.a, t.b], [], home=t.home, posts=[503], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      handle_cmd_native(w, cfg, link_ui::Cmd::RemovePerson(t.a.cid, t.maya.uid), take)
+    }))
+    ao_says(first.undone[first.undone.length() - 1].1, "还没移出苏明，会自动再试。", "it is not done")
+    let bad = if newer { br_newer(t.a.entries, "agent.admit", "agent.later") } else { br_forged(t.a.entries) }
+    let seen = br_look(w, t, [br_list(t.a, bad)])
+    ur_must(seen.posts.length() == 0, "nothing is written to it")
+    let left = match load_json_state_checked(w, t.home, GOING) { Ok(v) => v is Some(_); Err(e) => panic(e) }
+    ur_must(left == newer, if newer { "with a newer app it goes on" } else { "it is stopped for good" })
+  }
+}
+
+test "somebody whose key is another now is warned of in the chats with them, whether or not they are a friend" (w : World) {
+  for pinned in [false, true] {
+    let t = br_two(w, if pinned { 501 } else { 506 })
+    let what = if pinned { "a key kept here" } else { "the key of the list" }
+    if pinned { ur_must(pin_peer_unverified_local_native(w, t.home, t.maya.uid, "maya", "苏明", b64url_encode(t.maya.root), "", ao_t0).is_ok(), "kept") }
+    let other = br_keys(t.maya, [ao_person(2, "mallory", "苏明", ao_uuid(102)).entry])
+    let seen = br_look(w, t, [other])
+    let doubt = br_doubts(seen, t.a)
+    ur_must(doubt.peer && !doubt.order, what + ": it is who she is that is warned of: " + seen.told())
+    ao_says(seen.over(t.a), "", what + ": it may be used again")
+    ur_must(!br_has(seen, "maya after"), what + ": nothing is read by another key")
+    br_other_goes_on(seen, t, what)
+    let seen = br_look(w, t, [])
+    ur_must(!br_doubts(seen, t.a).any() && br_has(seen, "maya after"), what + ": hers again")
+  }
+}
+
+/// Lin's own keychain, as the relay says it: with a record that does not hold, or of another root than this device's.
+fn br_own(lin : AoPerson) -> Array[(String, (String, String))] {
+  let other = ao_person(1, "mallory", "林小满", ao_uuid(101))
+  [("a bad record", br_keys(lin, br_forged([lin.entry, lin.entry2]))), ("another root", br_keys(lin, [other.entry]))]
+}
+
+test "with my own keys not matching, signing in, a new chat and getting the account back each say they failed, and go no further" (w : World) {
+  let ent = crypto::sha256("br-recovery".to_bytes()).slice(0, 20)
+  let code = match link_ui::format_recovery_code_mrk1(ent) { Ok(s) => s; Err(e) => panic(e) }
+  let lin = ao_person(1, "lin", "林小满", ao_uuid(101), backup=Some(ao_ok(derive_backup_keys_native(ent))))
+  let (_, maya, chen) = ao_people()
+  for own in br_own(lin) {
+    let r = ao_room(511, lin, [maya])
+    ao_say(r, maya, "hello")
+    // signing in: what is read after it
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [], more=[own.1])
+    ur_must(str_contains(seen.told(), "the code is needed") && str_contains(seen.told(), "这台设备上的账号和云端对不上"), own.0 + ": signing in says so: " + seen.told())
+    ur_must(seen.msgs.length() == 0 && seen.overs.length() == 0, own.0 + ": no chat is read")
+    ur_must(seen.doubts.length() == 0 && seen.doubted.length() == 0, own.0 + ": and none is blamed")
+    ur_must(seen.posts.length() == 0, own.0 + ": nothing is sent")
+    // what comes while the app is open is not read either
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], [], only_new=true, more=[own.1])
+    ur_must(seen.msgs.length() == 0 && seen.doubts.length() == 0 && seen.over(r) == "", own.0 + ": no chat is blamed while the app is open: " + seen.told())
+    // the other two, each asked for by itself
+    for c in [
+      ("a new chat", link_ui::Cmd::CreateChannel("", "chat", maya.uid), "no chat: "),
+      ("getting the account back", link_ui::Cmd::RecoverIdentityAndHistory(code), "recovered: 没能恢复。"),
+    ] {
+      let seen = ao_look(w, lin, [lin, maya, chen], [r], [], more=[own.1], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+        handle_cmd_native(w, cfg, c.1, take)
+      }))
+      ur_must(str_contains(seen.told(), c.2), own.0 + ", " + c.0 + ": it says so: " + seen.told())
+      ur_must(!str_contains(seen.told(), "都找回来了"), own.0 + ", " + c.0 + ": and not that it went well")
+      ur_must(seen.posts.length() == 0, own.0 + ", " + c.0 + ": nothing is sent")
+      ur_must(seen.doubts.length() == 0 && seen.doubted.length() == 0, own.0 + ", " + c.0 + ": no chat is blamed")
+    }
+  }
+}
