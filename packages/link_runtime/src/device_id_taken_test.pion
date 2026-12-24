@@ -1,0 +1,180 @@
+// A new device whose id is somebody else's already: an account is made with another one, and getting one back does not
+// stay stuck on it.
+
+import "crypto"
+import "fs"
+import "json"
+import "link_core"
+import "link_ui"
+
+/// What the relay was asked to add, in order, and what is kept on this device after `act`.
+struct DtSeen {
+  ids : Array[String]
+  roots : Array[String]
+  told : Array[String]
+}
+
+/// A relay that has `kept` of Lin's keychain, and answers `refuses` to the first `n` entries sent to it.
+fn dt_with(w : World, dir : String, kept : Array[json::Json], n : Int, refuses : (Int, String), act : (RelayConfig, (link_ui::Ev) -> Unit) -> Unit) -> DtSeen {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let chain : Mutex[String] = Mutex::new(json_stringify_or_empty(json::Json::arr(kept)))
+  let posted : Mutex[String] = Mutex::new("")
+  let turn = AtomicInt::new(0)
+  let seen = DtSeen::{ ids: [], roots: [], told: [] }
+  let _ = ensure_private_dir(w, dir)
+  let cfg = RelayConfig::{ base_url: "http://127.0.0.1:" + port.to_string(), session_token: "tok", home_dir: dir, root_home_dir: dir }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let (method, target, body) = mock_http_req_target(mock_http_read_full(w, cfd))
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          posted.update(fn(old : String) -> String { old + body + "\n" })
+          if turn.fetch_add(1) < n {
+            mock_http_reply(w, cfd, refuses.0, refuses.1)
+          } else {
+            chain.update(fn(old : String) -> String {
+              let all = json::parse(old).unwrap_or(json::Json::null()).as_array().unwrap_or([])
+              all.push(json::parse(body).unwrap_or(json::Json::null()))
+              json_stringify_or_empty(json::Json::arr(all))
+            })
+            mock_http_reply(w, cfd, 201, "{\"ok\":true}")
+          }
+        } else if str_ends_with_ascii(target, "/keychain") {
+          let mut now = "[]"
+          chain.with_lock(fn(v : String) -> Unit { now = v })
+          if now == "[]" { mock_http_reply(w, cfd, 404, "{\"code\":\"not_found\"}") } else { mock_http_reply(w, cfd, 200, "{\"entries\":" + now + "}") }
+        } else if target == "/api/v1/me" {
+          mock_http_reply(w, cfd, 200, "{\"user_id\":\"" + ao_uuid(1) + "\",\"handle\":\"lin\",\"display_name\":\"Lin\"}")
+        } else {
+          mock_http_reply(w, cfd, 200, "{\"channels\":[],\"links\":[],\"friends\":[],\"incoming\":[],\"outgoing\":[]}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    act(cfg, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::IdentityGateError(e) => if e != link_ui::Notice::Nothing { seen.told.push("gate: " + e.words()) }
+        link_ui::Ev::OneTimeRecoveryCode(_) => seen.told.push("a code")
+        link_ui::Ev::RecoveryDrillDone(ok, e) => seen.told.push((if ok { "back: " } else { "not back: " }) + e.words())
+        _ => ()
+      }
+    })
+    ao_ask(w, port, "/quit")
+  })
+  tcp_close(w, lfd)
+  posted.with_lock(fn(v : String) -> Unit {
+    for line in v.split("\n") {
+      match json::parse(line) {
+        Ok(j) => {
+          seen.ids.push(j.get_str("device_id").unwrap_or(""))
+          seen.roots.push(j.get_str("root_id").unwrap_or(""))
+        }
+        Err(_) => ()
+      }
+    }
+  })
+  seen
+}
+
+let DT_TAKEN : (Int, String) = (409, "{\"code\":\"device_id_taken\"}")
+
+fn dt_dir(w : World, n : Int) -> String { "/tmp/mlk-id-taken-" + clock_now_ms(w).to_string() + "-" + n.to_string() }
+
+fn dt_kept_root(w : World, dir : String, name : String) -> String {
+  match load_json_state_checked(w, dir, name) { Ok(Some(j)) => j.get_str("root_id").unwrap_or(""); Ok(None) => ""; Err(e) => panic(e) }
+}
+
+fn dt_gate(w : World, cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Int {
+  ensure_local_identity_ready_native(w, cfg, ao_uuid(1), "lin@example.com", emit).0
+}
+
+test "a new account whose device id is taken is made with another id and other keys" (w : World) {
+  let dir = dt_dir(w, 1)
+  let rc = AtomicInt::new(-1)
+  let seen = dt_with(w, dir, [], 1, DT_TAKEN, fn(cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit { rc.store(dt_gate(w, cfg, emit)) })
+  ur_must(rc.load() == 0 && seen.told.length() == 0, "the account is made, and nobody is told of it")
+  ur_must(seen.ids.length() == 2 && seen.ids[0] != seen.ids[1] && seen.roots[0] != seen.roots[1], "once more, with nothing of the first")
+  ur_must(dt_kept_root(w, dir, "identity") == seen.roots[1] && dt_kept_root(w, dir, "identity_pending") == "", "the second one is kept")
+  let _ = fs::remove_dir(w, dir)
+}
+
+test "a device id taken twice stops at the page to try again, which then begins anew" (w : World) {
+  let dir = dt_dir(w, 2)
+  let codes : Array[Int] = []
+  let seen = dt_with(w, dir, [], 2, DT_TAKEN, fn(cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit {
+    codes.push(dt_gate(w, cfg, emit))
+    ur_must(dt_kept_root(w, dir, "identity") == "" && dt_kept_root(w, dir, "identity_pending") == "", "neither is kept")
+    codes.push(dt_gate(w, cfg, emit))
+  })
+  ur_must(codes[0] == 1 && codes[1] == 0 && seen.told.length() == 1, "it stops once, and goes on when tried again")
+  ur_must(seen.ids.length() == 3 && seen.ids[2] != seen.ids[0] && seen.ids[2] != seen.ids[1], "two tries, then one")
+  let _ = fs::remove_dir(w, dir)
+}
+
+test "an account whose first answer was lost, and whose id turns out taken, is made with another" (w : World) {
+  for twice in [false, true] {
+    let dir = dt_dir(w, if twice { 4 } else { 3 })
+    let codes : Array[Int] = []
+    // (the first answer says nothing: the keys are kept, and sent again)
+    let first = dt_with(w, dir, [], 1, (500, "{\"code\":\"internal\"}"), fn(cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit { codes.push(dt_gate(w, cfg, emit)) })
+    ur_must(codes[0] == 1 && dt_kept_root(w, dir, "identity_pending") == first.roots[0], "kept for the next try")
+    // (each relay here has a port of its own, and what is kept is of one server)
+    let seen = dt_with(w, dir, [], if twice { 2 } else { 1 }, DT_TAKEN, fn(cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit {
+      let p = match load_identity_pending_native(w, dir) { Ok(Some(j)) => j; _ => panic("pending") }
+      let _ = save_identity_pending_native(w, dir, ao_with(ao_with(p, "server", json::Json::str(cfg.base_url)), "service_id", json::Json::str(ao_ok(service_id_for_server_native(cfg.base_url)))))
+      codes.push(dt_gate(w, cfg, emit))
+    })
+    ur_must(seen.ids.length() == 2 && seen.roots[0] == first.roots[0] && seen.roots[1] != first.roots[0] && seen.ids[1] != seen.ids[0], "sent again, then a new one")
+    ur_must(dt_kept_root(w, dir, "identity_pending") == "", "nothing is left to send again")
+    if twice {
+      ur_must(codes[1] == 1 && dt_kept_root(w, dir, "identity") == "", "twice: the page to try again")
+    } else {
+      ur_must(codes[1] == 0 && dt_kept_root(w, dir, "identity") == seen.roots[1], "once: the account is made")
+      ur_must(seen.told.length() == 1 && seen.told[0] == "a code", "its code is shown")
+    }
+    let _ = fs::remove_dir(w, dir)
+  }
+}
+
+test "no other refusal gives up the keys of a new account" (w : World) {
+  let others = [(409, "{\"code\":\"other\"}"), (409, "{\"error\":\"device_id_taken\"}"), (409, "device_id_taken"), (400, DT_TAKEN.1), (403, DT_TAKEN.1), (500, DT_TAKEN.1)]
+  for i in 0..<others.length() {
+    let dir = dt_dir(w, 10 + i)
+    let codes : Array[Int] = []
+    let seen = dt_with(w, dir, [], 1, others[i], fn(cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit { codes.push(dt_gate(w, cfg, emit)) })
+    ur_must(codes[0] == 1 && seen.ids.length() == 1, "one try: " + others[i].1)
+    ur_must(dt_kept_root(w, dir, "identity_pending") == seen.roots[0], "its keys are kept: " + others[i].1)
+    let _ = fs::remove_dir(w, dir)
+  }
+}
+
+test "getting an account back on a device whose id is taken works at the next try, or after the app is opened anew" (w : World) {
+  let ent = crypto::sha256("dt-recovery".to_bytes()).slice(0, 20)
+  let code = match link_ui::format_recovery_code_mrk1(ent) { Ok(s) => s; Err(e) => panic(e) }
+  let lin = ao_person(1, "lin", "林小满", ao_uuid(101), backup=Some(ao_ok(derive_backup_keys_native(ent))))
+  for reopened in [false, true] {
+    let dir = dt_dir(w, if reopened { 6 } else { 5 })
+    // (opened anew, the kept entry is sent once more, and is refused again)
+    let seen = dt_with(w, dir, [lin.entry], if reopened { 2 } else { 1 }, DT_TAKEN, fn(cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit {
+      let _ = save_json_state(w, dir, "auth", json::Json::obj([
+        ("user_id", json::Json::str(lin.uid)), ("session_token", json::Json::str("tok")), ("server", json::Json::str(cfg.base_url)),
+      ]))
+      handle_cmd_native(w, cfg, link_ui::Cmd::RecoverIdentityAndHistory(code), emit)
+      ur_must(dt_kept_root(w, dir, "identity") == "", "not back yet")
+      if reopened {
+        ur_must(dt_gate(w, cfg, emit) == 2, "it asks for the code again")
+        ur_must(dt_kept_root(w, dir, "identity_pending") == "", "and the refused entry is not sent for ever")
+      }
+      handle_cmd_native(w, cfg, link_ui::Cmd::RecoverIdentityAndHistory(code), emit)
+    })
+    let last = seen.ids.length() - 1
+    ur_must(last == (if reopened { 2 } else { 1 }) && seen.ids[last] != seen.ids[0], "the next try is with another id: " + seen.ids.length().to_string())
+    ur_must(seen.told[0].starts_with("not back: ") && seen.told[seen.told.length() - 1].starts_with("back: "), "told it is back: " + seen.told[seen.told.length() - 1])
+    ur_must(dt_kept_root(w, dir, "identity") == b64url_encode(lin.root), "the same account")
+    let _ = fs::remove_dir(w, dir)
+  }
+}
