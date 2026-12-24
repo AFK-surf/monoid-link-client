@@ -1,0 +1,251 @@
+// What a page shows, made again part by part. A sync tells the whole account anew, each minute and with each message:
+// only the parts whose own data came out otherwise are made again, so a field keeps the keys, the caret and a word
+// half composed, and a list stays where it is scrolled.
+
+import "signals"
+import "ui"
+import "view"
+
+/// The page's data: `told` as the events so far leave it, `shown` as the page reads it.
+struct Page {
+  told : signals::Ref[UiSnapshot]
+  shown : signals::Ref[UiSnapshot]
+  rev : signals::Signal[Int]
+  /// The hold still on (0: none), and how many there were.
+  hold : signals::Ref[Int]
+  holds : signals::Ref[Int]
+}
+
+fn Page::new(first : UiSnapshot) -> Page {
+  Page::{
+    told: signals::ref_new(first),
+    shown: signals::ref_new(first),
+    rev: signals::signal(0),
+    hold: signals::ref_new(0),
+    holds: signals::ref_new(0),
+  }
+}
+
+/// What is shown, read again as it changes.
+fn Page::now(self : Page) -> UiSnapshot {
+  let _ = self.rev.get()
+  self.shown.v
+}
+
+/// What is told is shown from now on (once a sync under way has told all of it).
+fn Page::say(self : Page) -> Unit {
+  if self.hold.v == 0 {
+    self.shown.v = self.told.v
+    self.rev.set(self.rev.untracked() + 1)
+  }
+}
+
+/// The same account is being told anew, its lists empty until they are: what is shown stays till `let_go`, or a moment
+/// at the longest.
+fn Page::hold_on(self : Page, root : view::View) -> Unit {
+  self.holds.v = self.holds.v + 1
+  let mine = self.holds.v
+  self.hold.v = mine
+  let _ = ui::after(root, 250.0, fn() -> Unit {
+    if self.hold.v == mine {
+      self.let_go()
+    }
+  })
+}
+
+fn Page::let_go(self : Page) -> Unit {
+  if self.hold.v != 0 {
+    self.hold.v = 0
+    self.say()
+  }
+}
+
+/// A part of `parent`, laid out as though made in it, made again only as what it `sees` of the data changes.
+fn Page::part[K : Eq](self : Page, parent : view::View, sees : (UiSnapshot) -> K, make : (view::View, UiSnapshot) -> Unit) -> Unit {
+  parent.switch_by(fn() { sees(self.now()) }, fn(v : view::View, _k : K) -> Unit { make(v, self.shown.v) }, contents=true)
+}
+
+/// The messages of `channel_id`, a row each, one made again only as it changes itself.
+fn Page::messages(self : Page, parent : view::View, channel_id : String, row : (view::View, ChatMessage) -> Unit) -> Unit {
+  parent.each(
+    fn() { room_messages(self.now(), channel_id) },
+    fn(m : ChatMessage) -> Int64 { m.seq },
+    fn(v : view::View, m : signals::Signal[ChatMessage]) -> Unit {
+      v.switch_by(fn() { m.get() }, fn(v2 : view::View, one : ChatMessage) -> Unit { row(v2, one) }, contents=true)
+    },
+    contents=true,
+    at_once=true,
+  )
+}
+
+/// (one message a `seq`: `merge_messages_ordered`)
+fn room_messages(cur : UiSnapshot, channel_id : String) -> Array[ChatMessage] {
+  let out : Array[ChatMessage] = []
+  for m in cur.messages {
+    if m.channel_id == channel_id {
+      out.push(m)
+    }
+  }
+  out
+}
+
+/// The AIs shown over a room, each with what it reads as by now.
+fn room_links(cur : UiSnapshot, channel_id : String) -> Array[(ActiveLink, AgentState)] {
+  let out : Array[(ActiveLink, AgentState)] = []
+  for l in cur.links {
+    if !l.is_app_link && l.channel_id == channel_id && l.state != AgentState::DisconnectedBlinded {
+      out.push((l, effective_link_state(l, cur.now_ms)))
+    }
+  }
+  out
+}
+
+/// What a room says of itself in a list and over its messages.
+#derive(Eq)
+struct RoomLook {
+  id : String
+  name : String
+  status : String
+  tag : String
+  tag_short : String
+  preview : String
+  ephemeral : Bool
+}
+
+fn room_look(cur : UiSnapshot, ch : ChannelRecoverability) -> RoomLook {
+  RoomLook::{
+    id: ch.channel_id,
+    name: if ch.peer_display_name != "" { ch.peer_display_name } else { ch.channel_name },
+    status: room_status_summary(cur, ch, cur.now_ms),
+    tag: ephemeral_room_badge_label(ch, cur.now_ms),
+    tag_short: ephemeral_room_badge_label(ch, cur.now_ms, short=true),
+    preview: room_latest_preview(cur, ch.channel_id),
+    ephemeral: ch.mode == ChannelMode::Ephemeral,
+  }
+}
+
+fn room_looks(cur : UiSnapshot) -> Array[RoomLook] {
+  let out : Array[RoomLook] = []
+  for ch in cur.onboarding.channels {
+    out.push(room_look(cur, ch))
+  }
+  out
+}
+
+/// (the preview left out: it is not said over the room)
+fn room_head(cur : UiSnapshot, channel_id : String) -> Option[RoomLook] {
+  match find_channel(cur, channel_id) {
+    Some(ch) => Some(RoomLook::{ ..room_look(cur, ch), preview: "" })
+    None => None
+  }
+}
+
+fn room_is_persistent(cur : UiSnapshot, channel_id : String) -> Bool {
+  match find_channel(cur, channel_id) {
+    Some(ch) => ch.mode == ChannelMode::Persistent
+    None => false
+  }
+}
+
+fn room_wants_to_stay(cur : UiSnapshot, channel_id : String) -> Bool {
+  match find_channel(cur, channel_id) {
+    Some(ch) => ch.mode == ChannelMode::Ephemeral && ch.promote_state == PromoteState::PendingByPeer
+    None => false
+  }
+}
+
+/// What an open sheet sees of the data. One with a field sees nothing here: what changes in it is a part of its own.
+#derive(Eq)
+struct SheetSees {
+  sheet : ActiveSheet
+  tab : Int
+  mode : PairMode
+  room_id : String
+  code : String
+  pair : Option[PairSessionState]
+  room : Option[ChannelRecoverability]
+  friends : Array[FriendPeer]
+  requests : Array[FriendRequest]
+  links : Array[ActiveLink]
+  name : String
+  handle : String
+}
+
+fn sheet_sees(cur : UiSnapshot, sheet : ActiveSheet, tab : Int, mode : PairMode, room_id : String, code : String) -> SheetSees {
+  let none = SheetSees::{
+    sheet: sheet,
+    tab: 0,
+    mode: PairMode::EphemeralRoom,
+    room_id: "",
+    code: "",
+    pair: None,
+    room: None,
+    friends: [],
+    requests: [],
+    links: [],
+    name: "",
+    handle: "",
+  }
+  match sheet {
+    ActiveSheet::FaceToFace => SheetSees::{ ..none, tab: tab, mode: mode, pair: if tab == 0 { Some(cur.pair_session) } else { None } }
+    ActiveSheet::ConnectAgent => SheetSees::{ ..none, room_id: room_id }
+    ActiveSheet::FriendDetail(_) => SheetSees::{ ..none, friends: cur.friends }
+    ActiveSheet::DisconnectConfirm(_, _) => SheetSees::{ ..none, links: cur.links }
+    ActiveSheet::AccountPopover => SheetSees::{ ..none, name: cur.onboarding.display_name, handle: cur.onboarding.handle }
+    ActiveSheet::RoomMenu => SheetSees::{ ..none, room: find_channel(cur, room_id), friends: cur.friends, requests: cur.friend_requests }
+    ActiveSheet::RecoveryCode => SheetSees::{ ..none, code: code }
+    ActiveSheet::None | ActiveSheet::EditHandle | ActiveSheet::ConfirmRegenerateRecovery => none
+  }
+}
+
+/// Why the last pairing did not come about ("": nothing wrong).
+fn pair_error(cur : UiSnapshot) -> String {
+  if cur.pair_session.active { "" } else { cur.pair_session.error }
+}
+
+/// Whether a room asks for an AI of one's own: online, and none there yet.
+fn room_wants_ai(cur : UiSnapshot, channel_id : String) -> Bool {
+  !is_offline(cur) && !has_my_active_ai(cur, channel_id, cur.now_ms) && find_channel(cur, channel_id) is Some(_)
+}
+
+fn room_waits_for_net(cur : UiSnapshot, channel_id : String) -> Bool {
+  is_offline(cur) && room_messages(cur, channel_id).length() == 0
+}
+
+fn room_name(cur : UiSnapshot, channel_id : String) -> String {
+  match find_channel(cur, channel_id) {
+    Some(ch) => if ch.peer_display_name != "" { ch.peer_display_name } else { ch.channel_name }
+    None => "协作"
+  }
+}
+
+/// What a room warns of: who the other is, then the order of its messages ("": nothing).
+fn room_alerts(cur : UiSnapshot) -> (Bool, String, Bool, String) {
+  (cur.trust_break_alert, cur.trust_break_detail, cur.fork_alert || cur.gap_alert, cur.integrity_detail)
+}
+
+fn code_unconfirmed(cur : UiSnapshot) -> Bool {
+  cur.onboarding.recovery_code_unconfirmed
+}
+
+fn shown_name_or_me(cur : UiSnapshot) -> String {
+  if cur.onboarding.display_name != "" { cur.onboarding.display_name } else { "我" }
+}
+
+/// What the friends page sees of the data, under its search field.
+#derive(Eq)
+struct FriendsSee {
+  lookup : HandleLookupResult
+  no_handle : Bool
+  friends : Array[FriendPeer]
+  requests : Array[FriendRequest]
+}
+
+fn FriendsSee::of(cur : UiSnapshot) -> FriendsSee {
+  FriendsSee::{
+    lookup: cur.lookup_result,
+    no_handle: cur.onboarding.handle == "",
+    friends: cur.friends,
+    requests: cur.friend_requests,
+  }
+}
