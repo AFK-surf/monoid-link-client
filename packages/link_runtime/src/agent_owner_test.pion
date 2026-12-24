@@ -1,0 +1,508 @@
+// Whose an AI is, and who wrote a message, as a room's signed member list says: never by a link's id or a device's id
+// alone, which anyone can copy, and never by what a member or the relay claims.
+
+import "crypto"
+import "fs"
+import "json"
+import "link_core"
+import "link_ui"
+
+let ao_t0 : Int64 = 1735000000000L
+
+/// Somebody with an account and a device.
+struct AoPerson {
+  uid : String
+  handle : String
+  name : String
+  did : String
+  sk_sign : Bytes
+  sk_box : Bytes
+  pk_sign : Bytes
+  pk_box : Bytes
+  dev : PersonDevice
+  root : Bytes
+  head : Bytes
+  entry : json::Json
+  /// a second device, not used unless a test says so
+  sk_sign2 : Bytes
+  did2 : String
+  entry2 : json::Json
+}
+
+/// A room as its members made it. The one-item arrays hold what changes.
+struct AoRoom {
+  cid : String
+  entries : Array[json::Json]
+  head : Array[Bytes]
+  epoch : Array[Int64]
+  keys : Array[(Int64, Bytes)]
+  tail : Array[json::Json]
+  last : Array[Bytes]
+  active : Array[AoPerson]
+  links : Array[json::Json]
+}
+
+fn ao_ok[T](r : Result[T, String]) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+}
+
+fn ao_uuid(n : Int) -> String {
+  let tail = n.to_string()
+  let mut pad = ""
+  for _i in 0..<(12 - tail.length()) {
+    pad = pad + "0"
+  }
+  "a0000000-0000-4000-8000-" + pad + tail
+}
+
+fn ao_person(n : Int, handle : String, name : String, did : String) -> AoPerson {
+  let sk = crypto::sha256(("ao-sign-" + handle).to_bytes())
+  let skb = crypto::sha256(("ao-box-" + handle).to_bytes())
+  let sk2 = crypto::sha256(("ao-sign2-" + handle).to_bytes())
+  let pk = match crypto::ed25519_public_key(sk) { Ok(p) => p; Err(_) => panic("pk") }
+  let pk2 = match crypto::ed25519_public_key(sk2) { Ok(p) => p; Err(_) => panic("pk2") }
+  let pkb = match crypto::x25519_public_key(skb) { Ok(p) => p; Err(_) => panic("pkb") }
+  let p256 = match crypto::p256_public_key(crypto::sha256(("ao-p256-" + handle).to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let (dev, root, head, entry) = make_signed_test_genesis_entry(ao_uuid(n), did, sk, pk, pkb, p256, pk, pkb, ao_t0)
+  let did2 = ao_uuid(n + 500)
+  let dev2 = PersonDevice::{ ..dev, device_id: did2, pk_device_sign: pk2 }
+  let un = ao_ok(person_entry_unsigned_cbor_native(1L, head, "device.add", Some(dev2), "", Bytes::new(0), Bytes::new(0), "device", did, ao_t0 + 1L))
+  let sig = ao_ok(sign_person_entry_native(sk, un))
+  let signed = ao_ok(person_entry_signed_cbor_native(1L, head, "device.add", Some(dev2), "", Bytes::new(0), Bytes::new(0), "device", did, ao_t0 + 1L, sig))
+  let entry2 = json::Json::obj([
+    ("root_id", json::Json::str(b64url_encode(root))),
+    ("seq", json::Json::int(1L)),
+    ("prev_hash", json::Json::str(b64url_encode(head))),
+    ("entry_hash", json::Json::str(b64url_encode(crypto::sha256(signed)))),
+    ("kind", json::Json::str("device.add")),
+    ("signer_kind", json::Json::str("device")),
+    ("signer_id", json::Json::str(did)),
+    ("device_id", json::Json::str(did2)),
+    ("pk_device_sign", json::Json::str(b64url_encode(pk2))),
+    ("entry_b64", json::Json::str(b64url_encode(signed))),
+    ("created_at_ms", json::Json::int(ao_t0 + 1L)),
+  ])
+  AoPerson::{
+    uid: ao_uuid(n), handle: handle, name: name, did: did, sk_sign: sk, sk_box: skb, pk_sign: pk, pk_box: pkb,
+    dev: dev, root: root, head: head, entry: entry, sk_sign2: sk2, did2: did2, entry2: entry2,
+  }
+}
+
+/// `did` and `sk` sign (`by`'s first device or the second).
+fn ao_write(room : AoRoom, by : AoPerson, did : String, sk : Bytes, kc_seq : Int64, kind : String, fill : (RosterPayload) -> RosterPayload) -> Unit {
+  let ep = room.epoch[0] + 1L
+  let key = crypto::sha256(("ao-key-" + room.cid + ep.to_string()).to_bytes())
+  let commit = ao_ok(compute_epoch_key_commit_str(room.cid, ep, key))
+  let payload = fill(RosterPayload::{
+    ..roster_payload_empty(), epoch_key_commit: Some(commit),
+    anchor_seq: Some(room.tail.length().to_int64()), anchor_msg_hash: Some(room.last[0]),
+  })
+  let (ej, h) = ao_ok(build_signed_roster_entry_native(
+    did, "device", by.root, kc_seq, sk, room.cid, ao_t0 + ep, ep, kind, payload, room.head[0], room.entries.length().to_int64(),
+  ))
+  room.entries.push(ej)
+  room.head[0] = h
+  room.epoch[0] = ep
+  room.keys.push((ep, key))
+}
+
+fn ao_room(n : Int, by : AoPerson, others : Array[AoPerson]) -> AoRoom {
+  let room = AoRoom::{
+    cid: ao_uuid(n), entries: [], head: [zeros(32)], epoch: [0L], keys: [], tail: [], last: [zeros(32)], active: [by], links: [],
+  }
+  ao_write(room, by, by.did, by.sk_sign, 0L, "channel.create", fn(p : RosterPayload) -> RosterPayload {
+    RosterPayload::{ ..p, channel_kind: "chat", member_user_id: by.uid, member_root_id: Some(by.root), anchor_seq: None, anchor_msg_hash: None }
+  })
+  for o in others {
+    ao_write(room, by, by.did, by.sk_sign, 0L, "member.add", fn(p : RosterPayload) -> RosterPayload {
+      RosterPayload::{ ..p, member_user_id: o.uid, member_root_id: Some(o.root) }
+    })
+    room.active.push(o)
+  }
+  room
+}
+
+fn ao_leave(room : AoRoom, by : AoPerson, who : AoPerson) -> Unit {
+  ao_write(room, by, by.did, by.sk_sign, 0L, "member.remove", fn(p : RosterPayload) -> RosterPayload {
+    RosterPayload::{ ..p, member_user_id: who.uid, member_root_id: Some(who.root) }
+  })
+  let keep : Array[AoPerson] = []
+  for a in room.active {
+    if a.uid != who.uid { keep.push(a) }
+  }
+  while room.active.length() > 0 { let _ = room.active.pop() }
+  for k in keep { room.active.push(k) }
+}
+
+/// An AI let in by `by`, who may write that somebody else invited it.
+fn ao_admit(room : AoRoom, by : AoPerson, lid : String, says_inviter : Option[Bytes], label : String, second_device~ : Bool = false) -> Unit {
+  let (pks, pkb) = ao_ai_keys(lid)
+  let (did, sk, ks) = if second_device { (by.did2, by.sk_sign2, 1L) } else { (by.did, by.sk_sign, 0L) }
+  ao_write(room, by, did, sk, ks, "agent.admit", fn(p : RosterPayload) -> RosterPayload {
+    RosterPayload::{ ..p, link_id: lid, pk_agent_sign: Some(pks), pk_agent_box: Some(pkb), inviter_root_id: says_inviter }
+  })
+  ao_link(room, lid, "active", label)
+}
+
+fn ao_ai_keys(lid : String) -> (Bytes, Bytes) {
+  let pks = match crypto::ed25519_public_key(crypto::sha256(("ao-ai-s-" + lid).to_bytes())) { Ok(p) => p; Err(_) => panic("ai s") }
+  let pkb = match crypto::x25519_public_key(crypto::sha256(("ao-ai-b-" + lid).to_bytes())) { Ok(p) => p; Err(_) => panic("ai b") }
+  (pks, pkb)
+}
+
+/// What the relay says of a link. The real one says nothing of whose it is.
+fn ao_link(room : AoRoom, lid : String, state : String, label : String) -> Unit {
+  room.links.push(json::Json::obj([
+    ("link_id", json::Json::str(lid)), ("channel_id", json::Json::str(room.cid)), ("kind", json::Json::str("chat_agent")),
+    ("state", json::Json::str(state)), ("agent_label", json::Json::str(label)), ("link_mode", json::Json::str("persistent")),
+  ]))
+}
+
+fn ao_send(room : AoRoom, kind : String, sender : String, root : Bytes, sk : Bytes, via : String, body : String) -> Unit {
+  let seq = room.tail.length() + 1
+  let mid = ao_uuid(70000 + seq + room.cid.to_bytes()[35].to_int() * 1000)
+  let ep = room.epoch[0]
+  let key = room.keys[room.keys.length() - 1].1
+  let un = ao_ok(envelope_inner_cbor_native(body, room.cid, mid, ao_t0 + 1000L + seq.to_int64(), ep, "text", room.last[0], room.head[0], sender, kind, root, seq.to_int64(), via, None))
+  let sig = ao_ok(sign_envelope_inner_native(sk, un))
+  let inner = ao_ok(envelope_inner_cbor_native(body, room.cid, mid, ao_t0 + 1000L + seq.to_int64(), ep, "text", room.last[0], room.head[0], sender, kind, root, seq.to_int64(), via, Some(sig)))
+  let nonce = crypto::sha256(mid.to_bytes()).slice(0, 24)
+  let ct = ao_ok(seal_envelope_native(key, nonce, room.cid, ep, mid, inner))
+  room.tail.push(json::Json::obj([
+    ("seq", json::Json::int(seq.to_int64())), ("epoch_id", json::Json::int(ep)), ("client_msg_id", json::Json::str(mid)),
+    ("nonce_b64", json::Json::str(b64url_encode(nonce))), ("ct_b64", json::Json::str(b64url_encode(ct))),
+  ]))
+  room.last[0] = crypto::sha256(inner)
+}
+
+fn ao_say(room : AoRoom, by : AoPerson, text : String) -> Unit {
+  ao_send(room, "human", by.did, by.root, by.sk_sign, "", encode_human_structured_message(text))
+}
+
+fn ao_ai_says(room : AoRoom, lid : String, label : String, text : String) -> Unit {
+  let body = json_stringify_or_empty(json::Json::obj([
+    ("v", json::Json::int(1L)), ("kind", json::Json::str("message")), ("text", json::Json::str(text)), ("agent_label", json::Json::str(label)),
+  ]))
+  ao_send(room, "agent", lid, zeros(32), crypto::sha256(("ao-ai-s-" + lid).to_bytes()), lid, body)
+}
+
+/// What a person's device shows after a sync, and what it sent when asked to remove an AI.
+struct AoSeen {
+  msgs : Array[link_ui::ChatMessage]
+  links : Array[link_ui::ActiveLink]
+  friends : Array[String]
+  notices : Array[String]
+  removals : Array[String]
+}
+
+fn AoSeen::said(self : AoSeen, text : String) -> String {
+  for m in self.msgs {
+    if m.body == text { return m.speaker_name }
+  }
+  "(no such message)"
+}
+
+fn AoSeen::role(self : AoSeen, text : String) -> link_ui::SpeakerRole {
+  for m in self.msgs {
+    if m.body == text { return m.speaker_role }
+  }
+  panic("no such message: " + text)
+}
+
+fn AoSeen::ai(self : AoSeen, room : AoRoom, lid : String) -> link_ui::ActiveLink {
+  for l in self.links {
+    if l.link_id == lid && l.channel_id == room.cid { return l }
+  }
+  panic("no such AI")
+}
+
+/// `me` syncs `rooms`; `invited` are the invites this device made (room, link, name); then `remove` is asked for.
+fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom], invited : Array[(AoRoom, String, String)], remove~ : Option[(AoRoom, String)] = None, friends~ : String = "") -> AoSeen {
+  let replies : Array[(String, String)] = []
+  let texts = fn(items : Array[json::Json]) -> json::Json { json::Json::arr(items) }
+  let room_json = fn(r : AoRoom) -> json::Json {
+    let metas : Array[json::Json] = []
+    for a in r.active {
+      metas.push(json::Json::obj([("user_id", json::Json::str(a.uid)), ("handle", json::Json::str(a.handle)), ("display_name", json::Json::str(a.name))]))
+    }
+    json::Json::obj([
+      ("channel_id", json::Json::str(r.cid)), ("kind", json::Json::str("chat")), ("mode", json::Json::str("persistent")), ("title", json::Json::str("")),
+      ("current_epoch", json::Json::int(r.epoch[0])), ("recoverable_from_epoch", json::Json::int(1L)),
+      ("next_seq", json::Json::int(r.tail.length().to_int64() + 1L)), ("members_meta", json::Json::arr(metas)),
+    ])
+  }
+  replies.push(("/api/v1/me", "{\"user_id\":\"" + me.uid + "\",\"handle\":\"" + me.handle + "\",\"display_name\":\"" + me.name + "\"}"))
+  for p in all {
+    replies.push(("/api/v1/users/" + p.uid + "/keychain", json_stringify_or_empty(json::Json::obj([("entries", texts([p.entry, p.entry2]))]))))
+  }
+  let chans : Array[json::Json] = []
+  let links : Array[json::Json] = []
+  for r in rooms {
+    chans.push(room_json(r))
+    for l in r.links { links.push(l) }
+    replies.push(("/api/v1/channels/" + r.cid, json_stringify_or_empty(room_json(r))))
+    replies.push(("/api/v1/channels/" + r.cid + "/roster", json_stringify_or_empty(json::Json::obj([("roster_entries", texts(r.entries))]))))
+    replies.push(("/api/v1/channels/" + r.cid + "/envelopes", json_stringify_or_empty(json::Json::obj([("tail", texts(r.tail)), ("has_more", json::Json::bool(false))]))))
+  }
+  replies.push(("/api/v1/channels", json_stringify_or_empty(json::Json::obj([("channels", texts(chans))]))))
+  replies.push(("/api/v1/links", json_stringify_or_empty(json::Json::obj([("links", texts(links))]))))
+  replies.push(("/api/v1/friends", "{\"friends\":[" + friends + "]}"))
+  replies.push(("/api/v1/friends/requests", "{\"incoming\":[],\"outgoing\":[]}"))
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-owner-" + clock_now_ms(w).to_string() + "-" + port.to_string()
+  seed_local_test_account(w, home, url, me.uid, me.dev, me.root, me.head, me.sk_sign, me.sk_box, me.pk_sign, me.pk_box, ao_t0)
+  for r in rooms {
+    let _ = record_channel_index(w, home, r.cid)
+    for k in r.keys {
+      let _ = save_channel_epoch_key_only_native(w, home, r.cid, k.0, k.1)
+    }
+  }
+  for i in invited {
+    debug_assert(record_link_invite_pin_full_native(w, home, i.1, i.0.cid, "cGs", i.2, "persistent", 0L).is_ok(), "invite kept")
+  }
+  let cfg = RelayConfig::{ base_url: url, session_token: "tok-test-session", home_dir: home, root_home_dir: "" }
+  let seen = AoSeen::{ msgs: [], links: [], friends: [], notices: [], removals: [] }
+  let sent : Mutex[String] = Mutex::new("")
+  let table : Array[(String, json::Json)] = []
+  for r in replies {
+    table.push((r.0, json::Json::str(r.1)))
+  }
+  let answers : Mutex[String] = Mutex::new(json_stringify_or_empty(json::Json::obj(table)))
+  let take = fn(ev : link_ui::Ev) -> Unit {
+    match ev {
+      link_ui::Ev::HydrateMessage(m) => seen.msgs.push(m)
+      link_ui::Ev::HydrateLink(l) => seen.links.push(l)
+      link_ui::Ev::HydrateFriend(f) => seen.friends.push(f.label)
+      link_ui::Ev::StatusNotice(s) => seen.notices.push(s)
+      link_ui::Ev::ServerSyncDone(ok, e) => if !ok { seen.notices.push("sync: " + e) }
+      link_ui::Ev::HydrateIntegrityAlert(_, _, d) => if d.length() > 0 { seen.notices.push("integrity: " + d) }
+      _ => ()
+    }
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        let q = str_index_of_byte(target, 63)
+        let path = if q >= 0 { target.slice(0, q) } else { target }
+        if method == "POST" {
+          if str_ends_with_ascii(path, "/disconnect") { sent.update(fn(old : String) -> String { old + body + "\n" }) }
+          mock_http_reply(w, cfd, 200, "{\"ok\":true}")
+        } else {
+          let mut kept = ""
+          answers.with_lock(fn(v : String) -> Unit { kept = v })
+          let out = json::parse(kept).unwrap_or(json::Json::null()).get_str(path).unwrap_or("")
+          mock_http_reply(w, cfd, if out == "" { 404 } else { 200 }, if out == "" { "{}" } else { out })
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let rc = hydrate_all_native(w, cfg, take)
+    if rc != 0 { seen.notices.push("sync: ended with " + rc.to_string() + ", " + seen.notices.length().to_string() + " notices") }
+    match remove {
+      Some((r, lid)) => handle_cmd_native(w, cfg, link_ui::Cmd::DisconnectLink(r.cid, lid), take)
+      None => ()
+    }
+    let qfd = tcp_connect(w, "127.0.0.1", port)
+    let _ = tcp_write(w, qfd, "GET /quit HTTP/1.1\r\nHost: x\r\n\r\n")
+    let _ = tcp_read(w, qfd, 1024)
+    tcp_close(w, qfd)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_dir(w, home)
+  sent.with_lock(fn(v : String) -> Unit { if v != "" { seen.removals.push(v) } })
+  seen
+}
+
+/// Whether anything but whose it is went wrong: a chain or a signature that did not hold would make a test say nothing.
+fn AoSeen::sound(self : AoSeen) -> Unit {
+  let mut wrong = ""
+  for n in self.notices {
+    if n.starts_with("integrity: ") || n.starts_with("sync: ") { wrong = wrong + n + "; " }
+  }
+  debug_assert(wrong == "", wrong)
+}
+
+fn ao_people() -> (AoPerson, AoPerson, AoPerson) {
+  (ao_person(1, "lin", "林小满", ao_uuid(101)), ao_person(2, "maya", "苏明", ao_uuid(102)), ao_person(3, "chen", "陈远", ao_uuid(103)))
+}
+
+fn ao_says(got : String, want : String, what : String) -> Unit {
+  debug_assert(got == want, what + ": expected " + want + ", got " + got)
+}
+
+test "an AI in another room under the same link id is not mine" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let lid = ao_uuid(900)
+  let a = ao_room(201, lin, [maya])
+  ao_admit(a, lin, lid, None, "Claude")
+  ao_ai_says(a, lid, "Claude", "from my own AI")
+  // Maya lets an AI into a room of hers under the id of my invite
+  let b = ao_room(202, maya, [lin])
+  ao_admit(b, maya, lid, None, "Codex")
+  ao_ai_says(b, lid, "Codex", "from her AI")
+  let seen = ao_look(w, lin, [lin, maya, chen], [a, b], [(a, lid, "Claude")])
+  seen.sound()
+  ao_says(seen.said("from my own AI"), "我的 Claude", "my AI")
+  ao_says(seen.said("from her AI"), "苏明的 Codex", "her AI")
+  debug_assert(seen.role("from her AI") == link_ui::SpeakerRole::PeerAgent, "her AI stands on the other side")
+  debug_assert(seen.ai(a, lid).owner_is_me, "mine in my room")
+  debug_assert(!seen.ai(b, lid).owner_is_me, "not mine in hers")
+  ao_says(seen.ai(b, lid).owner_name, "苏明", "whose it is in the list")
+}
+
+test "a member cannot make an AI mine, or a third person's, by writing so" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let as_me = ao_uuid(901)
+  let as_chen = ao_uuid(902)
+  let r = ao_room(203, lin, [maya, chen])
+  ao_admit(r, maya, as_me, Some(lin.root), "我的 Claude")
+  ao_admit(r, maya, as_chen, Some(chen.root), "陈远的 Codex")
+  ao_ai_says(r, as_me, "我的 Claude", "as if mine")
+  ao_ai_says(r, as_chen, "陈远的 Codex", "as if his")
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [])
+  // the room still opens
+  seen.sound()
+  for t in ["as if mine", "as if his"] {
+    ao_says(seen.said(t), "AI", t)
+    debug_assert(seen.role(t) == link_ui::SpeakerRole::PeerAgent, t)
+  }
+  for l in [as_me, as_chen] {
+    let ai = seen.ai(r, l)
+    debug_assert(!ai.owner_is_me && ai.owner_name == "", "nobody is named: " + ai.owner_name)
+  }
+}
+
+test "anyone in the room can remove an AI nobody is known to have brought, and only that one of others" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let unknown = ao_uuid(903)
+  let hers = ao_uuid(904)
+  let r = ao_room(204, maya, [lin, chen])
+  ao_admit(r, maya, unknown, Some(chen.root), "Codex")
+  ao_admit(r, maya, hers, None, "Claude")
+  for me in [lin, chen] {
+    let gone = ao_look(w, me, [lin, maya, chen], [r], [], remove=Some((r, unknown)))
+    gone.sound()
+    debug_assert(gone.removals.length() == 1 && str_contains(gone.removals[0], "roster_entries"), me.handle + " removes it")
+    let kept = ao_look(w, me, [lin, maya, chen], [r], [], remove=Some((r, hers)))
+    debug_assert(kept.removals.length() == 0, me.handle + " cannot remove hers")
+  }
+}
+
+test "an AI whose person left is nobody's, and the rest can remove it" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let lid = ao_uuid(905)
+  let r = ao_room(205, lin, [maya, chen])
+  ao_admit(r, maya, lid, None, "Codex")
+  ao_ai_says(r, lid, "Codex", "still here")
+  ao_say(r, maya, "goodbye")
+  ao_leave(r, lin, maya)
+  let seen = ao_look(w, chen, [lin, maya, chen], [r], [], remove=Some((r, lid)))
+  seen.sound()
+  ao_says(seen.said("still here"), "AI", "her AI after she left")
+  ao_says(seen.said("goodbye"), "对方", "her own words after she left")
+  debug_assert(seen.removals.length() == 1, "removed by one who stayed")
+}
+
+test "an AI let in on my other device is mine on both" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let lid = ao_uuid(906)
+  let r = ao_room(206, lin, [maya])
+  ao_admit(r, lin, lid, None, "Claude", second_device=true)
+  ao_ai_says(r, lid, "Claude", "hello")
+  // this device never made the invite; the other did
+  for invited in [[], [(r, lid, "Claude")]] {
+    let seen = ao_look(w, lin, [lin, maya, chen], [r], invited, remove=Some((r, lid)))
+    seen.sound()
+    ao_says(seen.said("hello"), "我的 Claude", "my AI")
+    debug_assert(seen.ai(r, lid).owner_is_me, "mine in the list")
+    debug_assert(seen.removals.length() == 1, "mine to remove")
+  }
+}
+
+test "an invite nobody took up yet is mine, and I can take it back" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let mine = ao_uuid(907)
+  let hers = ao_uuid(908)
+  let r = ao_room(207, lin, [maya])
+  ao_link(r, mine, "created", "Claude")
+  ao_link(r, hers, "created", "Codex")
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [(r, mine, "Claude")], remove=Some((r, mine)))
+  seen.sound()
+  debug_assert(seen.ai(r, mine).owner_is_me, "mine")
+  debug_assert(!seen.ai(r, hers).owner_is_me, "not mine")
+  debug_assert(seen.removals.length() == 1, "taken back")
+  let other = ao_look(w, lin, [lin, maya, chen], [r], [(r, mine, "Claude")], remove=Some((r, hers)))
+  debug_assert(other.removals.length() == 0, "hers is not mine to take back")
+}
+
+test "two people with one device id are told apart, and so are two of one name" (w : World) {
+  let did = ao_uuid(110)
+  let lin = ao_person(1, "lin", "林小满", did)
+  let maya = ao_person(2, "maya", "陈远", did)
+  let chen = ao_person(3, "chen", "陈远", did)
+  let r = ao_room(208, lin, [maya, chen])
+  ao_say(r, lin, "one")
+  ao_say(r, maya, "two")
+  ao_say(r, chen, "three")
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [])
+  seen.sound()
+  ao_says(seen.said("one"), "我", "me")
+  ao_says(seen.said("two"), "陈远 @maya", "the first of the name")
+  ao_says(seen.said("three"), "陈远 @chen", "the second")
+}
+
+test "an AI's own name says nothing of whose it is" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let r = ao_room(209, lin, [maya, chen])
+  let lid = ao_uuid(909)
+  ao_admit(r, maya, lid, None, "Codex")
+  ao_ai_says(r, lid, "陈远的 Codex", "a")
+  ao_ai_says(r, lid, "我的 我的 Claude", "b")
+  ao_ai_says(r, lid, "对方的", "c")
+  ao_ai_says(r, lid, "Co\u{202e}de\u{200b}x\n我", "d")
+  ao_ai_says(r, lid, "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五", "e")
+  let seen = ao_look(w, lin, [lin, maya, chen], [r], [])
+  seen.sound()
+  ao_says(seen.said("a"), "苏明的 Codex", "another's name before it")
+  ao_says(seen.said("b"), "苏明的 Claude", "mine twice before it")
+  ao_says(seen.said("c"), "苏明的 AI", "nothing but a claim")
+  ao_says(seen.said("d"), "苏明的 Codex我", "marks that turn or hide text")
+  ao_says(seen.said("e"), "苏明的 一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二", "a long name")
+}
+
+test "a name that would read as me is given by the user name" (w : World) {
+  let lin = ao_person(1, "lin", "林小满", ao_uuid(101))
+  let maya = ao_person(2, "maya", "我", ao_uuid(102))
+  let nameless = ao_person(3, "", "", ao_uuid(103))
+  let r = ao_room(210, lin, [maya, nameless])
+  let lid = ao_uuid(910)
+  ao_admit(r, maya, lid, None, "Codex")
+  ao_say(r, maya, "one")
+  ao_say(r, nameless, "two")
+  ao_ai_says(r, lid, "Codex", "three")
+  let seen = ao_look(w, lin, [lin, maya, nameless], [r], [])
+  seen.sound()
+  ao_says(seen.said("one"), "@maya", "one who calls themselves me")
+  ao_says(seen.said("two"), "对方", "one with no name at all")
+  ao_says(seen.said("three"), "@maya的 Codex", "her AI")
+}
+
+test "a friend with no name is not called by their email" (w : World) {
+  let (lin, maya, chen) = ao_people()
+  let friend = "{\"peer_user_id\":\"" + maya.uid + "\",\"peer_email\":\"maya@example.com\",\"peer_handle\":\"\",\"peer_display_name\":\"\"}"
+  let seen = ao_look(w, lin, [lin, maya, chen], [], [], friends=friend)
+  seen.sound()
+  debug_assert(seen.friends.length() == 1, "one friend")
+  ao_says(seen.friends[0], "对方", "the friend")
+}
