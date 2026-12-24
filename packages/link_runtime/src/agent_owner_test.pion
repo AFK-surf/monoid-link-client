@@ -161,14 +161,15 @@ fn ao_link(room : AoRoom, lid : String, state : String, label : String) -> Unit 
   ]))
 }
 
-fn ao_send(room : AoRoom, kind : String, sender : String, root : Bytes, sk : Bytes, via : String, body : String) -> Unit {
+fn ao_send(room : AoRoom, kind : String, sender : String, root : Bytes, sk : Bytes, via : String, body : String, at~ : Int64 = 0L) -> Unit {
   let seq = room.tail.length() + 1
   let mid = ao_uuid(70000 + seq + room.cid.to_bytes()[35].to_int() * 1000)
   let ep = room.epoch[0]
   let key = room.keys[room.keys.length() - 1].1
-  let un = ao_ok(envelope_inner_cbor_native(body, room.cid, mid, ao_t0 + 1000L + seq.to_int64(), ep, "text", room.last[0], room.head[0], sender, kind, root, seq.to_int64(), via, None))
+  let said_at = if at != 0L { at } else { ao_t0 + 1000L + seq.to_int64() }
+  let un = ao_ok(envelope_inner_cbor_native(body, room.cid, mid, said_at, ep, "text", room.last[0], room.head[0], sender, kind, root, seq.to_int64(), via, None))
   let sig = ao_ok(sign_envelope_inner_native(sk, un))
-  let inner = ao_ok(envelope_inner_cbor_native(body, room.cid, mid, ao_t0 + 1000L + seq.to_int64(), ep, "text", room.last[0], room.head[0], sender, kind, root, seq.to_int64(), via, Some(sig)))
+  let inner = ao_ok(envelope_inner_cbor_native(body, room.cid, mid, said_at, ep, "text", room.last[0], room.head[0], sender, kind, root, seq.to_int64(), via, Some(sig)))
   let nonce = crypto::sha256(mid.to_bytes()).slice(0, 24)
   let ct = ao_ok(seal_envelope_native(key, nonce, room.cid, ep, mid, inner))
   room.tail.push(json::Json::obj([
@@ -178,8 +179,8 @@ fn ao_send(room : AoRoom, kind : String, sender : String, root : Bytes, sk : Byt
   room.last[0] = crypto::sha256(inner)
 }
 
-fn ao_say(room : AoRoom, by : AoPerson, text : String) -> Unit {
-  ao_send(room, "human", by.did, by.root, by.sk_sign, "", encode_human_structured_message(text))
+fn ao_say(room : AoRoom, by : AoPerson, text : String, at~ : Int64 = 0L) -> Unit {
+  ao_send(room, "human", by.did, by.root, by.sk_sign, "", encode_human_structured_message(text), at=at)
 }
 
 fn ao_ai_says(room : AoRoom, lid : String, label : String, text : String) -> Unit {
@@ -209,6 +210,13 @@ fn AoSeen::said(self : AoSeen, text : String) -> String {
   "(no such message)"
 }
 
+fn AoSeen::message(self : AoSeen, text : String) -> link_ui::ChatMessage {
+  for m in self.msgs {
+    if m.body == text { return m }
+  }
+  panic("no such message: " + text)
+}
+
 fn AoSeen::role(self : AoSeen, text : String) -> link_ui::SpeakerRole {
   for m in self.msgs {
     if m.body == text { return m.speaker_role }
@@ -224,8 +232,8 @@ fn AoSeen::ai(self : AoSeen, room : AoRoom, lid : String) -> link_ui::ActiveLink
 }
 
 /// `me` syncs `rooms`; `invited` are the invites this device made (room, link, name); then `remove` is asked for.
-/// `home`: a device used before, kept for the next look.
-fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom], invited : Array[(AoRoom, String, String)], remove~ : Option[(AoRoom, String)] = None, friends~ : String = "", home~ : String = "") -> AoSeen {
+/// `home`: a device used before, kept for the next look; `only_new`: it reads only what came since.
+fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom], invited : Array[(AoRoom, String, String)], remove~ : Option[(AoRoom, String)] = None, friends~ : String = "", home~ : String = "", only_new~ : Bool = false) -> AoSeen {
   let replies : Array[(String, String)] = []
   let texts = fn(items : Array[json::Json]) -> json::Json { json::Json::arr(items) }
   let room_json = fn(r : AoRoom) -> json::Json {
@@ -250,7 +258,14 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
     for l in r.links { links.push(l) }
     replies.push(("/api/v1/channels/" + r.cid, json_stringify_or_empty(room_json(r))))
     replies.push(("/api/v1/channels/" + r.cid + "/roster", json_stringify_or_empty(json::Json::obj([("roster_entries", texts(r.entries))]))))
-    replies.push(("/api/v1/channels/" + r.cid + "/envelopes", json_stringify_or_empty(json::Json::obj([("tail", texts(r.tail)), ("has_more", json::Json::bool(false))]))))
+    for after in 0..<(r.tail.length() + 1) {
+      let rest : Array[json::Json] = []
+      for i in after..<r.tail.length() { rest.push(r.tail[i]) }
+      replies.push((
+        "/api/v1/channels/" + r.cid + "/envelopes?after_seq=" + after.to_string(),
+        json_stringify_or_empty(json::Json::obj([("tail", texts(rest)), ("has_more", json::Json::bool(false))])),
+      ))
+    }
   }
   replies.push(("/api/v1/channels", json_stringify_or_empty(json::Json::obj([("channels", texts(chans))]))))
   replies.push(("/api/v1/links", json_stringify_or_empty(json::Json::obj([("links", texts(links))]))))
@@ -299,7 +314,8 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
         let raw = mock_http_read_full(w, cfd)
         let (method, target, body) = mock_http_req_target(raw)
         if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
-        let q = str_index_of_byte(target, 63)
+        // (the page of messages is asked for by where it starts, everything else by its path)
+        let q = str_index_of_byte(target, if target.contains("/envelopes?") { 38 } else { 63 })
         let path = if q >= 0 { target.slice(0, q) } else { target }
         if method == "POST" {
           if str_ends_with_ascii(path, "/disconnect") { sent.update(fn(old : String) -> String { old + body + "\n" }) }
@@ -313,7 +329,12 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
         tcp_close(w, cfd)
       }
     })
-    let rc = hydrate_all_native(w, cfg, take)
+    let rc = if only_new {
+      for r in rooms { let _ = catch_up_channel_from_last_seq_native(w, cfg, r.cid, take) }
+      0
+    } else {
+      hydrate_all_native(w, cfg, take)
+    }
     if rc != 0 { seen.notices.push("sync: ended with " + rc.to_string() + ", " + seen.notices.length().to_string() + " notices") }
     match remove {
       Some((r, lid)) => handle_cmd_native(w, cfg, link_ui::Cmd::DisconnectLink(r.cid, lid), take)
