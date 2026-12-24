@@ -1,0 +1,207 @@
+// Who is who in a room: whose an AI is, who wrote a message, and what each is called.
+//
+// - A person is found by the root their message or entry was signed under, in the signed member list. A device id would
+//   not do: each device picks its own, so one can copy another's.
+// - An AI is somebody's when the one who let it in is the one written as its inviter, and is still in the room. When the
+//   two differ, the entry stands (the room must open) and the AI is nobody's.
+// - Names come from people and AIs themselves, through the relay. They prove nothing, so no name can read as a claim of
+//   whose an AI is, or as me.
+
+import "json"
+import "link_ui"
+
+let NAME_MAX : Int = 32
+let SOMEBODY : String = "对方"
+
+/// One member's name as the others read it.
+struct RoomPerson {
+  user_id : String
+  root_id : Bytes
+  name : String
+}
+
+/// An AI of the signed list. `owner` is empty when it is nobody's.
+struct RoomAi {
+  channel_id : String
+  link_id : String
+  epoch : Int64
+  removed : Bool
+  mine : Bool
+  owner : String
+}
+
+///| A self-chosen name fit for one line: no line breaks, control, direction or invisible characters.
+fn clean_name_native(raw : String) -> String {
+  let b = strip_bidi_and_controls(raw).to_bytes()
+  let sb = StringBuilder::new()
+  let mut i = 0
+  while i < b.length() {
+    if i + 2 < b.length() {
+      let u = (b[i].to_int() << 16) | (b[i + 1].to_int() << 8) | b[i + 2].to_int()
+      // U+061C is two bytes and below; U+200B..U+200D, U+2028, U+2029, U+2060, U+3164, U+FEFF
+      if (u >= 0xe2808b && u <= 0xe2808d) || u == 0xe280a8 || u == 0xe280a9 || u == 0xe281a0 || u == 0xe385a4 || u == 0xefbbbf {
+        i = i + 3
+        continue
+      }
+    }
+    // U+00AD, U+034F, U+061C
+    if i + 1 < b.length() {
+      let u = (b[i].to_int() << 8) | b[i + 1].to_int()
+      if u == 0xc2ad || u == 0xcd8f || u == 0xd89c {
+        i = i + 2
+        continue
+      }
+    }
+    sb.write_byte(b[i])
+    i = i + 1
+  }
+  str_trim(sb.to_string())
+}
+
+fn short_name_native(raw : String) -> String {
+  str_trim(sanitize_preview_text_proto(clean_name_native(raw), NAME_MAX))
+}
+
+/// What a person goes by: their name, else `@` and their user name, else nothing. A name that would read as me, or as
+/// nobody in particular, is not one.
+fn shown_name_native(display_name : String, handle : String) -> String {
+  let name = short_name_native(display_name)
+  let at = short_name_native(handle)
+  if name.length() > 0 && name != "我" && name != SOMEBODY && name != "AI" {
+    name
+  } else if at.length() > 0 {
+    "@" + at
+  } else {
+    ""
+  }
+}
+
+///| Everyone who ever was a member, from the signed list, each by a name no other has. `metas` are the names the relay
+///| gives of those in the room now, and `peers` my own kept list of friends, for those who left.
+fn room_people_native(roster : VerifiedRoster, metas : Array[json::Json], peers : Array[json::Json]) -> Array[RoomPerson] {
+  let hist = roster.core_roster.member_history
+  let names : Array[(String, String, String)] = []
+  let seen : Array[String] = []
+  for i in 0..<hist.length() {
+    let uid = hist[i].user_id
+    if str_in_array(seen, uid) {
+      continue
+    }
+    seen.push(uid)
+    let mut name = ""
+    let mut handle = ""
+    for p in peers {
+      if p.get_str("peer_user_id").unwrap_or("") == uid {
+        name = p.get_str("peer_display_name").unwrap_or("")
+        handle = p.get_str("peer_handle").unwrap_or("")
+      }
+    }
+    for m in metas {
+      if m.get_str("user_id").unwrap_or("") == uid {
+        name = m.get_str("display_name").unwrap_or("")
+        handle = m.get_str("handle").unwrap_or("")
+      }
+    }
+    names.push((uid, shown_name_native(name, handle), short_name_native(handle)))
+  }
+  let out : Array[RoomPerson] = []
+  for i in 0..<hist.length() {
+    let mut shown = ""
+    for n in names {
+      if n.0 == hist[i].user_id {
+        shown = n.1
+        for o in names {
+          if o.0 != n.0 && o.1 == n.1 && n.2.length() > 0 && !n.1.starts_with("@") {
+            shown = n.1 + " @" + n.2
+          }
+        }
+      }
+    }
+    out.push(RoomPerson::{ user_id: hist[i].user_id, root_id: hist[i].root_id, name: shown })
+  }
+  out
+}
+
+fn person_by_root_native(people : Array[RoomPerson], root_id : Bytes) -> Option[RoomPerson] {
+  if root_id.length() != 32 {
+    return None
+  }
+  for p in people {
+    if bytes_eq(p.root_id, root_id) {
+      return Some(p)
+    }
+  }
+  None
+}
+
+///| Every AI of the signed list, removed ones too, and whose each is. The one place that says so: for the name on a
+///| message, for the list of AIs, and for who may remove one.
+fn room_ais_native(channel_id : String, roster : VerifiedRoster, people : Array[RoomPerson], my_root : Bytes) -> Array[RoomAi] {
+  let out : Array[RoomAi] = []
+  for ag in roster.core_roster.agents {
+    let whose = if ag.admitted_by_root_id.length() == 32 &&
+    bytes_eq(ag.admitted_by_root_id, ag.inviter_root_id) &&
+    roster.core_roster.has_member_root(ag.inviter_root_id) {
+      person_by_root_native(people, ag.inviter_root_id)
+    } else {
+      None
+    }
+    let mine = whose is Some(_) && my_root.length() == 32 && bytes_eq(ag.inviter_root_id, my_root)
+    out.push(RoomAi::{
+      channel_id: channel_id,
+      link_id: ag.link_id,
+      epoch: ag.admitted_epoch,
+      removed: ag.kicked,
+      mine: mine,
+      owner: if mine {
+        "我"
+      } else {
+        match whose {
+          Some(p) => if p.name.length() > 0 { p.name } else { SOMEBODY }
+          None => ""
+        }
+      },
+    })
+  }
+  out
+}
+
+fn find_room_ai_native(ais : Array[RoomAi], channel_id : String, link_id : String) -> Option[RoomAi] {
+  for a in ais {
+    if a.channel_id == channel_id && a.link_id == link_id {
+      return Some(a)
+    }
+  }
+  None
+}
+
+///| An AI's own name, without any claim of whose it is before it.
+fn ai_name_native(said : String, people : Array[RoomPerson]) -> String {
+  let claims : Array[String] = ["我的", SOMEBODY + "的"]
+  for p in people {
+    if p.name.length() > 0 {
+      claims.push(p.name + "的")
+    }
+  }
+  let mut name = clean_name_native(said)
+  let mut again = true
+  while again {
+    again = false
+    for c in claims {
+      if name.starts_with(c) {
+        name = str_trim(name.slice(c.length(), name.length()))
+        again = true
+      }
+    }
+  }
+  let short = short_name_native(name)
+  if short.length() > 0 { short } else { "AI" }
+}
+
+/// The name I kept with an invite made on this device, if it was for this room.
+fn my_invite_native(world : World, home_dir : String, channel_id : String, link_id : String) -> Option[(String, String)] {
+  match lookup_link_invite_meta_native(world, home_dir, link_id) {
+    Some((cid, label, mode)) => if cid == channel_id { Some((label, mode)) } else { None }
+    None => None
+  }
+}

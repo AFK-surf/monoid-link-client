@@ -1201,6 +1201,8 @@ fn str_in_array(arr : Array[String], needle : String) -> Bool {
 
 /// Single-transaction `agent.kick` (for each link ID) + `epoch.rotate` to `Epoch N+1`.
 /// Returns `(new_epoch, new_k_epoch, new_roster_seq, rot_hash, anchor_seq, anchor_hash)`.
+/// `not_in_yet`: the one link is an invite nobody took up. The list has no such AI to kick, so the entry only changes the
+/// key (`epoch.rotate`), and the relay withdraws the invite with it.
 fn kick_and_rotate_agents_native(
   world : World,
   cfg : RelayConfig,
@@ -1209,6 +1211,7 @@ fn kick_and_rotate_agents_native(
   info_j : json::Json,
   roster : VerifiedRoster,
   emit : (link_ui::Ev) -> Unit,
+  not_in_yet~ : Bool = false,
 ) -> Result[(Int64, Bytes, Int64, Bytes, Int64, Bytes), String] {
   if kick_link_ids.length() == 0 {
     return Err("no link IDs specified for kick rotation")
@@ -1257,13 +1260,13 @@ fn kick_and_rotate_agents_native(
     }
     let kick_payload = RosterPayload::{
       ..roster_payload_empty(),
-      link_id: kick_link_ids[ki],
+      link_id: if not_in_yet { "" } else { kick_link_ids[ki] },
       anchor_seq: Some(anchor_seq),
       anchor_msg_hash: Some(anchor_hash),
       epoch_key_commit: Some(commit_i),
     }
     let (kick_json, kick_hash) = match build_signed_roster_entry_native(
-      dev_id, "device", root_id, actor_kc_seq, sk_sign, channel_id, now_ms, ep_i, "agent.kick", kick_payload, prev_hash, cur_rseq + 1L,
+      dev_id, "device", root_id, actor_kc_seq, sk_sign, channel_id, now_ms, ep_i, if not_in_yet { "epoch.rotate" } else { "agent.kick" }, kick_payload, prev_hash, cur_rseq + 1L,
     ) {
       Ok(p) => p
       Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
@@ -1945,7 +1948,10 @@ struct ChannelSyncOutput {
   receipt_updates : Array[(String, String, String)] // (challenge_id, req_id, status_str)
   seen_client_msg_ids : Array[String]
   current_epoch : Int64
-  known_agent_epochs : Array[(String, Int64)]
+  /// The AIs of the signed list; none when it could not be read.
+  ais : Array[RoomAi]
+  people : Array[RoomPerson]
+  roster_read : Bool
   trust_alert : Bool
   trust_detail : String
   fork_alert : Bool
@@ -1965,7 +1971,6 @@ fn sync_channel_from_seq_native(
   let approvals : Array[json::Json] = []
   let receipt_updates : Array[(String, String, String)] = []
   let seen_client_msg_ids : Array[String] = []
-  let known_agent_epochs : Array[(String, Int64)] = []
   let mut trust_alert = false
   let mut trust_detail = ""
   let mut fork_alert = false
@@ -1982,7 +1987,9 @@ fn sync_channel_from_seq_native(
         receipt_updates: receipt_updates,
         seen_client_msg_ids: seen_client_msg_ids,
         current_epoch: 0L,
-        known_agent_epochs: known_agent_epochs,
+        ais: [],
+        people: [],
+        roster_read: false,
         trust_alert: false,
         trust_detail: "",
         fork_alert: true,
@@ -1992,14 +1999,16 @@ fn sync_channel_from_seq_native(
     }
   }
 
-  for ai in 0..<roster.known_agents.length() {
-    let ag = roster.known_agents[ai]
-    upsert_i64_map(known_agent_epochs, ag.link_id, ag.admitted_epoch)
-  }
-
   let cur_epoch = info_j.get_i64("current_epoch").unwrap_or(roster.current_epoch)
   let from_epoch = info_j.get_i64("recoverable_from_epoch").unwrap_or(1L)
   let id_opt = match load_json_state_checked(world, cfg.home_dir, "identity") { Ok(v) => v; Err(_) => None }
+  let my_root_cached = match id_opt {
+    Some(id) => b64_decode_or_empty(id.get_str("root_id").unwrap_or(""))
+    None => Bytes::new(0)
+  }
+  let kept_peers = match load_friends_state_native(world, cfg.home_dir) { Ok(pair) => pair.0; Err(_) => [] }
+  let people = room_people_native(roster, info_j.get_array("members_meta").unwrap_or([]), kept_peers)
+  let ais = room_ais_native(channel_id, roster, people, my_root_cached)
   let ch_opt = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) { Ok(v) => v; Err(_) => None }
 
   let epoch_keys : Array[(Int64, Bytes)] = []
@@ -2061,7 +2070,9 @@ fn sync_channel_from_seq_native(
         receipt_updates: receipt_updates,
         seen_client_msg_ids: seen_client_msg_ids,
         current_epoch: cur_epoch,
-        known_agent_epochs: known_agent_epochs,
+        ais: ais,
+        people: people,
+        roster_read: true,
         trust_alert: trust_alert,
         trust_detail: trust_detail,
         fork_alert: fork_alert,
@@ -2071,10 +2082,6 @@ fn sync_channel_from_seq_native(
     }
   }
 
-  let my_root_cached = match id_opt {
-    Some(id) => b64_decode_or_empty(id.get_str("root_id").unwrap_or(""))
-    None => Bytes::new(0)
-  }
   let mut expected_seq = if after_seq > 0L { after_seq + 1L } else { 1L }
   let mut last_hash = if after_seq > 0L {
     match ch_opt {
@@ -2152,19 +2159,10 @@ fn sync_channel_from_seq_native(
                       }
                     }
 
-                    let (s_kind, attr) = match inner.sender_kind {
-                      link_core::SenderKind::Agent => (
-                        link_ui::SenderKind::AgentViaLink,
-                        "AI " + short_id(inner.via_link_id.unwrap_or(inner.sender_id)),
-                      )
-                      link_core::SenderKind::App => (
-                        link_ui::SenderKind::AppSystem,
-                        "应用 " + short_id(inner.sender_id),
-                      )
-                      link_core::SenderKind::Human => (
-                        link_ui::SenderKind::HumanDevice,
-                        "成员设备 " + short_id(inner.sender_id),
-                      )
+                    let s_kind = match inner.sender_kind {
+                      link_core::SenderKind::Agent => link_ui::SenderKind::AgentViaLink
+                      link_core::SenderKind::App => link_ui::SenderKind::AppSystem
+                      link_core::SenderKind::Human => link_ui::SenderKind::HumanDevice
                     }
 
                     let mut agent_status_tag = ""
@@ -2270,43 +2268,48 @@ fn sync_channel_from_seq_native(
                       }
                     }
 
+                    // Nobody is named, and nothing is mine, on a signature that does not hold.
                     let (sp_role, sp_name) = match inner.sender_kind {
                       link_core::SenderKind::Agent => {
-                        let via_lid = inner.via_link_id.unwrap_or(inner.sender_id)
-                        match lookup_link_invite_meta_native(world, cfg.home_dir, via_lid) {
-                          Some((_, lbl, _)) => {
-                            let eff_lbl = if msg_agent_label.length() > 0 { msg_agent_label } else { lbl }
+                        match find_room_ai_native(ais, channel_id, inner.sender_id) {
+                          Some(a) if sig_verified => {
+                            let said = if msg_agent_label.length() > 0 {
+                              msg_agent_label
+                            } else {
+                              match my_invite_native(world, cfg.home_dir, channel_id, a.link_id) {
+                                Some((lbl, _)) => if a.mine { lbl } else { "" }
+                                None => ""
+                              }
+                            }
                             (
-                              link_ui::SpeakerRole::MyAgent,
-                              if eff_lbl.length() > 0 { "我的 " + eff_lbl } else { "我的 AI" },
+                              if a.mine { link_ui::SpeakerRole::MyAgent } else { link_ui::SpeakerRole::PeerAgent },
+                              link_ui::whose_ai(a.mine, a.owner, ai_name_native(said, people)),
                             )
                           }
-                          None => (
-                            link_ui::SpeakerRole::PeerAgent,
-                            if msg_agent_label.length() > 0 { msg_agent_label } else { "对方的 AI" },
-                          )
+                          _ => (link_ui::SpeakerRole::PeerAgent, "AI")
                         }
                       }
                       link_core::SenderKind::App => (link_ui::SpeakerRole::SystemNote, "系统"),
                       link_core::SenderKind::Human => {
-                        if my_root_cached.length() == 32 && bytes_eq(inner.sender_root_id, my_root_cached) {
+                        if !sig_verified {
+                          (link_ui::SpeakerRole::PeerHuman, SOMEBODY)
+                        } else if my_root_cached.length() == 32 && bytes_eq(inner.sender_root_id, my_root_cached) {
                           (link_ui::SpeakerRole::MyHuman, "我")
                         } else {
-                          (link_ui::SpeakerRole::PeerHuman, "对方")
+                          let name = match person_by_root_native(people, inner.sender_root_id) {
+                            Some(p) => p.name
+                            None => ""
+                          }
+                          (link_ui::SpeakerRole::PeerHuman, if name.length() > 0 { name } else { SOMEBODY })
                         }
                       }
-                    }
-                    let eff_attr = if inner.sender_kind == link_core::SenderKind::Agent && msg_agent_label.length() > 0 {
-                      msg_agent_label
-                    } else {
-                      attr
                     }
                     msgs.push(link_ui::ChatMessage::{
                       channel_id: channel_id,
                       seq: seq,
                       epoch_id: e_id,
                       sender_kind: s_kind,
-                      attribution: eff_attr,
+                      attribution: sp_name,
                       body: strip_bidi_and_controls(display_body),
                       time_label: "",
                       join_divider_before: "",
@@ -2391,7 +2394,9 @@ fn sync_channel_from_seq_native(
     receipt_updates: receipt_updates,
     seen_client_msg_ids: seen_client_msg_ids,
     current_epoch: cur_epoch,
-    known_agent_epochs: known_agent_epochs,
+    ais: ais,
+    people: people,
+    roster_read: true,
     trust_alert: trust_alert,
     trust_detail: trust_detail,
     fork_alert: fork_alert,
@@ -2576,7 +2581,9 @@ pub fn hydrate_all_native_opts(
   let all_msgs : Array[link_ui::ChatMessage] = []
   let ch_name_map : Array[(String, String)] = []
   let ch_epoch_map : Array[(String, Int64)] = []
-  let known_link_epochs : Array[(String, Int64)] = []
+  let room_ais : Array[RoomAi] = []
+  let rooms_read : Array[String] = []
+  let room_people : Array[(String, RoomPerson)] = []
   let synced_seen_mids : Array[(String, Array[String])] = []
   let mut fork_alert = false
   let mut gap_alert = false
@@ -2643,8 +2650,14 @@ pub fn hydrate_all_native_opts(
           for m in sout.messages {
             all_msgs.push(m)
           }
-          for ke in sout.known_agent_epochs {
-            upsert_i64_map(known_link_epochs, ke.0, ke.1)
+          for a in sout.ais {
+            room_ais.push(a)
+          }
+          for p in sout.people {
+            room_people.push((cid, p))
+          }
+          if sout.roster_read {
+            rooms_read.push(cid)
           }
           if sout.trust_alert {
             trust_alert = true
@@ -2721,10 +2734,11 @@ pub fn hydrate_all_native_opts(
         let mapped_name = lookup_str_map(ch_name_map, cid)
         let ch_label = if mapped_name.length() > 0 { mapped_name } else { short_id(cid) }
         let ch_ep = lookup_i64_map(ch_epoch_map, cid)
+        let listed = find_room_ai_native(room_ais, cid, lid)
         let ep_id = if st_str == "created" || st_str == "pending_redeem" {
           0L
         } else {
-          let known_ep = lookup_i64_map(known_link_epochs, lid)
+          let known_ep = match listed { Some(a) => a.epoch; None => 0L }
           if known_ep > 0L {
             known_ep
           } else if is_app {
@@ -2733,33 +2747,38 @@ pub fn hydrate_all_native_opts(
             0L
           }
         }
-        let local_meta = lookup_link_invite_meta_native(world, cfg.home_dir, lid)
+        // What this device kept of an invite counts only until the AI is in the signed list, and only in the invite's room.
+        let waits = st_str == "created" || st_str == "pending_redeem"
+        let local_meta = match listed {
+          Some(_) => None
+          None => if waits || str_in_array(rooms_read, cid) { my_invite_native(world, cfg.home_dir, cid, lid) } else { None }
+        }
         let ag_lbl_srv = item.get_str("agent_label").unwrap_or("")
-        let ag_lbl = if ag_lbl_srv.length() > 0 {
-          ag_lbl_srv
+        let ag_lbl = if is_app {
+          if ag_lbl_srv.length() > 0 { ag_lbl_srv } else { "Agent " + short_id(lid) }
         } else {
-          match local_meta {
-            Some((_, lbl, _)) => if lbl.length() > 0 { lbl } else { "Agent " + short_id(lid) }
-            None => "Agent " + short_id(lid)
+          let said = if ag_lbl_srv.length() > 0 { ag_lbl_srv } else { match local_meta { Some((lbl, _)) => lbl; None => "" } }
+          let claims : Array[RoomPerson] = []
+          for p in room_people {
+            if p.0 == cid { claims.push(p.1) }
           }
+          ai_name_native(said, claims)
         }
         let lk_mode_srv = item.get_str("link_mode").unwrap_or("")
         let lk_mode = if lk_mode_srv.length() > 0 {
           link_ui::parse_link_mode(lk_mode_srv)
         } else {
           match local_meta {
-            Some((_, _, md)) => link_ui::parse_link_mode(md)
+            Some((_, md)) => link_ui::parse_link_mode(md)
             None => link_ui::LinkMode::Temporary
           }
         }
-        let owner_is_me = match local_meta {
-          Some(_) => true
-          None => item.get_str("owner_user_id").unwrap_or("") == user_id
-        }
-        let owner_name = if owner_is_me {
-          if display_name.length() > 0 { display_name } else if handle.length() > 0 { handle } else { "我" }
-        } else {
-          item.get_str("owner_display_name").unwrap_or("对方")
+        let (owner_is_me, owner_name) = match listed {
+          Some(a) => (a.mine, a.owner)
+          None => match local_meta {
+            Some(_) => (true, "我")
+            None => (is_app && item.get_str("owner_user_id").unwrap_or("") == user_id, "")
+          }
         }
         active_links.push(link_ui::ActiveLink::{
           link_id: lid,
@@ -2767,7 +2786,10 @@ pub fn hydrate_all_native_opts(
           channel_name: ch_label,
           is_app_link: is_app,
           inviter_label: (if is_app { "App Link " } else { "Agent " }) + short_id(lid),
-          state: map_link_state_at(st_str, exp_ms, now_ms),
+          state: match listed {
+            Some(a) if a.removed => link_ui::AgentState::DisconnectedBlinded
+            _ => map_link_state_at(st_str, exp_ms, now_ms)
+          },
           epoch_id: ep_id,
           ttl_label: map_link_ttl_label(st_str, exp_ms, now_ms),
           app_domain: "",
@@ -2887,10 +2909,8 @@ pub fn hydrate_all_native_opts(
               pdisplay
             } else if phandle.length() > 0 {
               "@" + phandle
-            } else if pemail.length() > 0 {
-              pemail
             } else {
-              short_id(puid)
+              SOMEBODY
             }
             let mut local_verified = false
             let mut local_f2f = false
@@ -2970,7 +2990,7 @@ pub fn hydrate_all_native_opts(
       let created = lp.get_i64("pinned_at_ms").unwrap_or(0L)
       hydrated_friends.push(link_ui::FriendPeer::{
         user_id: puid,
-        label: if pdisplay.length() > 0 { pdisplay } else if phandle.length() > 0 { "@" + phandle } else if pemail.length() > 0 { pemail } else { short_id(puid) },
+        label: if pdisplay.length() > 0 { pdisplay } else if phandle.length() > 0 { "@" + phandle } else { SOMEBODY },
         root_short: short_id(proot),
         safety_number: safety,
         handle: phandle,
@@ -4890,7 +4910,7 @@ pub fn hydrate_local_cache_native(
         let created = lp.get_i64("pinned_at_ms").unwrap_or(0L)
         emit(link_ui::Ev::HydrateFriend(link_ui::FriendPeer::{
           user_id: puid,
-          label: if pdisplay.length() > 0 { pdisplay } else if phandle.length() > 0 { "@" + phandle } else if pemail.length() > 0 { pemail } else { short_id(puid) },
+          label: if pdisplay.length() > 0 { pdisplay } else if phandle.length() > 0 { "@" + phandle } else { SOMEBODY },
           root_short: short_id(proot),
           safety_number: safety,
           handle: phandle,
@@ -7417,7 +7437,20 @@ pub fn handle_cmd_native_step_opts(
         Ok(p) => p
         Err(e) => { emit(link_ui::Ev::StatusNotice("读取协作记录失败：" + e)); return cfg }
       }
-      match kick_and_rotate_agents_native(world, cfg, channel_id, [link_id], info_j, roster, emit) {
+      let my_root = match load_json_state_checked(world, cfg.home_dir, "identity") {
+        Ok(Some(id)) => b64_decode_or_empty(id.get_str("root_id").unwrap_or(""))
+        _ => Bytes::new(0)
+      }
+      let ais = room_ais_native(channel_id, roster, room_people_native(roster, [], []), my_root)
+      let (listed, may) = match find_room_ai_native(ais, channel_id, link_id) {
+        Some(a) => (true, a.mine || a.owner.length() == 0)
+        None => (false, my_invite_native(world, cfg.home_dir, channel_id, link_id) is Some(_))
+      }
+      if !may {
+        emit(link_ui::Ev::StatusNotice("只有带它来的人能移出它"))
+        return cfg
+      }
+      match kick_and_rotate_agents_native(world, cfg, channel_id, [link_id], info_j, roster, emit, not_in_yet=!listed) {
         Ok((_new_epoch, new_k_epoch, _, _, _, _)) => {
           wipe_bytes(new_k_epoch)
           emit(link_ui::Ev::StatusNotice("已断开，" + link_ui::disconnect_honest_detail))
@@ -7661,7 +7694,7 @@ pub fn handle_cmd_native_step_opts(
       }
       emit(link_ui::Ev::HydrateFriend(link_ui::FriendPeer::{
         user_id: peer_user_id,
-        label: if peer_email.length() > 0 { peer_email } else { short_id(peer_user_id) },
+        label: SOMEBODY,
         root_short: short_id(peer_root_b64),
         safety_number: safety,
         handle: "",
