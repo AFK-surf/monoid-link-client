@@ -154,12 +154,57 @@ fn is_terminal_approval_status_str(s : String) -> Bool {
   s == "outcome_unknown" || s == "version_drift" || s == "failed"
 }
 
+let SAID_OFFLINE : String = "网络连不上，请检查后重试"
+let SAID_SLOW : String = "连接超时，请重试"
+let SAID_SIGN_IN_AGAIN : String = "登录已失效，请重新登录"
+let SAID_SERVICE_DOWN : String = "服务暂时不可用，请稍后重试"
+let SAID_TOO_LATE : String = "等待浏览器登录授权超时"
+let SAID_CANCELLED : String = "已取消登录"
+let SAID_CODE_UNSURE : String = "旧恢复码可能已失效，当前无法确认是否更新成功，请重试重新生成恢复码"
+
+/// Why, by what a failed call said of itself (`format_http_error_short`): only that much of it is for people.
+fn why_of_said_native(said : String) -> link_ui::Why {
+  if str_contains(said, SAID_OFFLINE) {
+    link_ui::Why::Offline
+  } else if str_contains(said, SAID_SLOW) {
+    link_ui::Why::Slow
+  } else if str_contains(said, SAID_SIGN_IN_AGAIN) {
+    link_ui::Why::SignInAgain
+  } else if str_contains(said, SAID_SERVICE_DOWN) {
+    link_ui::Why::ServiceDown
+  } else {
+    link_ui::Why::Again
+  }
+}
+
+fn sign_in_failed_native(said : String) -> link_ui::Notice {
+  if said == SAID_CANCELLED {
+    link_ui::Notice::SignInCancelled
+  } else if said == SAID_TOO_LATE {
+    link_ui::Notice::SignInTooLate
+  } else {
+    link_ui::Notice::SignInFailed(why_of_said_native(said))
+  }
+}
+
+fn code_refused_native(said : String) -> link_ui::Notice {
+  if said == SAID_CODE_UNSURE { link_ui::Notice::CodeUnsure } else { link_ui::Notice::CodeNotMade(why_of_said_native(said)) }
+}
+
+fn not_restored_native(said : String) -> link_ui::Notice {
+  link_ui::Notice::NotRestored(why_of_said_native(said))
+}
+
+fn not_sent_native(said : String) -> link_ui::Notice {
+  link_ui::Notice::NotSent(why_of_said_native(said))
+}
+
 fn format_http_error_short(status : Int, body : String) -> String {
   if status == 0 {
     if body == "timeout" {
-      return "连接超时，请重试"
+      return SAID_SLOW
     }
-    return "网络连不上，请检查后重试"
+    return SAID_OFFLINE
   }
   if (status >= 300 && status < 400) || body == "redirect_blocked" {
     return "服务器返回重定向，已拒绝发送凭证"
@@ -169,10 +214,10 @@ fn format_http_error_short(status : Int, body : String) -> String {
       let code = j.get_str("code").unwrap_or(j.get_str("error").unwrap_or("http_error"))
       let msg = j.get_str("message").unwrap_or("")
       if status == 401 {
-        return "登录已失效，请重新登录"
+        return SAID_SIGN_IN_AGAIN
       }
       if status >= 500 {
-        return "服务暂时不可用，请稍后重试"
+        return SAID_SERVICE_DOWN
       }
       if msg.length() > 0 && !str_contains(msg, "pk_recovery") && !str_contains(msg, "pk_backup_box") {
         msg
@@ -188,9 +233,9 @@ fn format_http_error_short(status : Int, body : String) -> String {
     }
     Err(_) => {
       if status == 401 {
-        "登录已失效，请重新登录"
+        SAID_SIGN_IN_AGAIN
       } else if status >= 500 {
-        "服务暂时不可用，请稍后重试"
+        SAID_SERVICE_DOWN
       } else {
         "请求未完成（" + status.to_string() + "）"
       }
@@ -321,7 +366,6 @@ pub fn execute_relay_request(
   execute_relay_request_pop(world, cfg, spec, None)
 }
 
-let AI_NOT_REMOVED : String = "没能移出，请再试一次。"
 
 pub enum FetchOpError {
   Transient(Int, String)
@@ -1900,7 +1944,9 @@ struct ChannelSyncOutput {
   people : Array[RoomPerson]
   roster_read : Bool
   /// What ended the chat, in words (empty: it goes on).
-  over : String
+  over : link_ui::ChatEnd
+  /// Whether I made it, and may remove people from it.
+  made_by_me : Bool
   trust_alert : Bool
   trust_detail : String
   fork_alert : Bool
@@ -1923,12 +1969,13 @@ fn unreadable_message_native(channel_id : String, seq : Int64, epoch_id : Int64)
     seq: seq,
     epoch_id: epoch_id,
     sender_kind: link_ui::SenderKind::AppSystem,
-    attribution: "系统",
-    body: "1 条读不了",
+    who: link_ui::Who::nobody(),
+    ai: "",
+    note: link_ui::ChatNote::Unread(1),
+    body: "",
     sent_at_ms: 0L,
     row: 0L,
     speaker_role: link_ui::SpeakerRole::SystemNote,
-    speaker_name: "系统",
     agent_status_tag: "",
   }
 }
@@ -2000,7 +2047,7 @@ fn sync_channel_from_seq_native(
   let (info_j, roster) = match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
     Ok(pair) => pair
     Err(fault) => {
-      let over = if fault is FetchOpError::NotFound(_) { over_when_out_native(world, cfg, channel_id) } else { "" }
+      let over = if fault is FetchOpError::NotFound(_) { over_when_out_native(world, cfg, channel_id) } else { link_ui::ChatEnd::GoesOn }
       let e = fetch_op_error_msg(fault)
       return ChannelSyncOutput::{
         messages: msgs,
@@ -2012,11 +2059,12 @@ fn sync_channel_from_seq_native(
         people: [],
         roster_read: false,
         over: over,
+        made_by_me: false,
         trust_alert: false,
         trust_detail: "",
-        fork_alert: over.length() == 0,
+        fork_alert: over == link_ui::ChatEnd::GoesOn,
         gap_alert: false,
-        integrity_detail: if over.length() == 0 { e } else { "" },
+        integrity_detail: if over == link_ui::ChatEnd::GoesOn { e } else { "" },
       }
     }
   }
@@ -2029,10 +2077,10 @@ fn sync_channel_from_seq_native(
     None => Bytes::new(0)
   }
   let kept_names = load_room_names_native(world, cfg.home_dir, channel_id)
-  let people = room_people_native(roster, info_j.get_array("members_meta").unwrap_or([]), kept_names)
+  let people = room_people_native(roster, info_j.get_array("members_meta").unwrap_or([]), kept_names, my_root_cached)
   keep_room_names_native(world, cfg.home_dir, channel_id, people, kept_names)
   let ais = room_ais_native(channel_id, roster, people, my_root_cached)
-  let over = over_line_native(roster, people, my_root_cached)
+  let over = over_end_native(roster, people)
   let ch_opt = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) { Ok(v) => v; Err(_) => None }
 
   let epoch_keys : Array[(Int64, Bytes)] = []
@@ -2110,6 +2158,7 @@ fn sync_channel_from_seq_native(
         people: people,
         roster_read: true,
         over: over,
+        made_by_me: made_and_here_native(roster, my_root_cached),
         trust_alert: trust_alert,
         trust_detail: trust_detail,
         fork_alert: fork_alert,
@@ -2334,7 +2383,7 @@ fn sync_channel_from_seq_native(
                     }
 
                     // Nobody is named, and nothing is mine, on a signature that does not hold.
-                    let (sp_role, sp_name) = match inner.sender_kind {
+                    let (sp_role, sp_who, sp_ai) = match inner.sender_kind {
                       link_core::SenderKind::Agent => {
                         match find_room_ai_native(ais, channel_id, inner.sender_id) {
                           Some(a) if sig_verified => {
@@ -2351,23 +2400,21 @@ fn sync_channel_from_seq_native(
                             }
                             (
                               if a.mine { link_ui::SpeakerRole::MyAgent } else { link_ui::SpeakerRole::PeerAgent },
-                              link_ui::whose_ai(a.mine, a.owner, ai_name_native(said, people)),
+                              a.owner,
+                              ai_name_native(said, chat_people_native(people)),
                             )
                           }
-                          _ => (link_ui::SpeakerRole::PeerAgent, "AI")
+                          _ => (link_ui::SpeakerRole::PeerAgent, link_ui::Who::nobody(), "")
                         }
                       }
-                      link_core::SenderKind::App => (link_ui::SpeakerRole::SystemNote, "系统"),
+                      link_core::SenderKind::App => (link_ui::SpeakerRole::SystemNote, link_ui::Who::nobody(), "")
                       link_core::SenderKind::Human => {
                         if !sig_verified {
-                          (link_ui::SpeakerRole::PeerHuman, SOMEBODY)
+                          (link_ui::SpeakerRole::PeerHuman, link_ui::Who::nobody(), "")
                         } else if my_root_cached.length() == 32 && bytes_eq(inner.sender_root_id, my_root_cached) {
-                          (link_ui::SpeakerRole::MyHuman, "我")
+                          (link_ui::SpeakerRole::MyHuman, who_native(people, inner.sender_root_id), "")
                         } else {
-                          (link_ui::SpeakerRole::PeerHuman, match person_by_root_native(people, inner.sender_root_id) {
-                            Some(p) => p.name
-                            None => SOMEBODY
-                          })
+                          (link_ui::SpeakerRole::PeerHuman, who_native(people, inner.sender_root_id), "")
                         }
                       }
                     }
@@ -2376,12 +2423,13 @@ fn sync_channel_from_seq_native(
                       seq: seq,
                       epoch_id: e_id,
                       sender_kind: s_kind,
-                      attribution: sp_name,
-                      body: strip_bidi_and_controls(display_body),
+                      who: sp_who,
+                      ai: sp_ai,
+                      note: link_ui::ChatNote::Said,
+                      body: display_body,
                       sent_at_ms: if sig_verified { said_at_native(inner.created_at_ms, read_at_ms) } else { 0L },
                       row: 0L,
                       speaker_role: sp_role,
-                      speaker_name: sp_name,
                       agent_status_tag: agent_status_tag,
                     })
                   }
@@ -2476,6 +2524,7 @@ fn sync_channel_from_seq_native(
     people: people,
     roster_read: true,
     over: over,
+    made_by_me: made_and_here_native(roster, my_root_cached),
     trust_alert: trust_alert,
     trust_detail: trust_detail,
     fork_alert: fork_alert,
@@ -2572,7 +2621,7 @@ pub fn hydrate_all_native_opts(
   if cfg.session_token.length() == 0 {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
     emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-    emit(link_ui::Ev::ServerSyncDone(false, "未配置会话令牌，已保持空实时态"))
+    emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::Why::SignInAgain)))
     return 2
   }
   let (me_status, me_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
@@ -2583,12 +2632,13 @@ pub fn hydrate_all_native_opts(
   if me_status == 401 {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
     emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-    emit(link_ui::Ev::ServerSyncDone(false, "会话认证已失效（401），请重新登录"))
+    emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::Why::SignInAgain)))
     return 2
   }
   if !should_commit_http_status(me_status) {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
-    emit(link_ui::Ev::ServerSyncDone(false, "同步账号失败（" + format_http_error_short(me_status, me_body) + "），已保留当前状态，恢复网络后可重试"))
+    log_fault_native(world, "a sync did not come through", "同步账号失败（" + format_http_error_short(me_status, me_body) + "），已保留当前状态，恢复网络后可重试")
+    emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::why_of_status(me_status, me_body))))
     return 1
   }
   let mut user_id = ""
@@ -2603,13 +2653,15 @@ pub fn hydrate_all_native_opts(
       display_name = mj.get_str("display_name").unwrap_or("")
       if user_id.length() == 0 && email.length() == 0 && handle.length() == 0 {
         emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
-        emit(link_ui::Ev::ServerSyncDone(false, "账号响应缺少用户信息，已保留当前状态，恢复网络后可重试"))
+        log_fault_native(world, "a sync did not come through", "账号响应缺少用户信息，已保留当前状态，恢复网络后可重试")
+        emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::Why::ServiceDown)))
         return 1
       }
     }
     Err(_) => {
       emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
-      emit(link_ui::Ev::ServerSyncDone(false, "账号响应 JSON 解析失败，已保留当前状态，恢复网络后可重试"))
+      log_fault_native(world, "a sync did not come through", "账号响应 JSON 解析失败，已保留当前状态，恢复网络后可重试")
+      emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::Why::ServiceDown)))
       return 1
     }
   }
@@ -2640,7 +2692,7 @@ pub fn hydrate_all_native_opts(
     reseal_pending_channels_native(world, cfg, user_id, emit)
     go_on_leaving_native(world, cfg, emit)
   }
-  emit(link_ui::Ev::IdentityGateError(""))
+  emit(link_ui::Ev::IdentityGateError(link_ui::Notice::Nothing))
 
   let id_opt = match load_json_state_checked(world, cfg.home_dir, "identity") { Ok(v) => v; Err(_) => None }
   let local_hw_tag = match id_opt {
@@ -2678,12 +2730,13 @@ pub fn hydrate_all_native_opts(
   if ch_status == 401 {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
     emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-    emit(link_ui::Ev::ServerSyncDone(false, "会话认证已失效（401），请重新登录"))
+    emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::Why::SignInAgain)))
     return 2
   }
   if !should_commit_http_status(ch_status) {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
-    emit(link_ui::Ev::ServerSyncDone(false, "同步频道列表失败（" + format_http_error_short(ch_status, ch_body) + "），已保留当前状态，恢复网络后可重试"))
+    log_fault_native(world, "a sync did not come through", "同步频道列表失败（" + format_http_error_short(ch_status, ch_body) + "），已保留当前状态，恢复网络后可重试")
+    emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::why_of_status(ch_status, ch_body))))
     return 1
   }
   match json::parse(ch_body) {
@@ -2706,7 +2759,7 @@ pub fn hydrate_all_native_opts(
           if muid.length() > 0 && muid != user_id {
             peer_uid = muid
             peer_handle = mm[mi].get_str("handle").unwrap_or("")
-            peer_display = name_or_somebody_native(mm[mi].get_str("display_name").unwrap_or(""))
+            peer_display = shown_name_native(mm[mi].get_str("display_name").unwrap_or(""))
             break
           }
         }
@@ -2726,6 +2779,8 @@ pub fn hydrate_all_native_opts(
         upsert_i64_map(ch_epoch_map, cid, cur_ep)
         let mut note = "已同步元信息"
         let mut over = kept_over_native(kept_chats, cid)
+        let mut people = kept_people_native(kept_chats, cid)
+        let mut made_by_me = made_by_me_native(kept_chats, cid)
         if cid.length() > 0 && id_opt is Some(_) {
           let mut sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag)
           if stop_ais_when_over_native(world, cfg, cid, sout, emit) {
@@ -2739,14 +2794,13 @@ pub fn hydrate_all_native_opts(
             room_ais.push(a)
           }
           for p in sout.people {
-            if p.here && p.user_id == peer_uid {
-              peer_display = p.name
-            }
             room_people.push((cid, p))
           }
           if sout.roster_read {
             rooms_read.push(cid)
             over = sout.over
+            people = chat_people_native(sout.people)
+            made_by_me = sout.made_by_me
           }
           if sout.trust_alert {
             trust_alert = true
@@ -2782,6 +2836,8 @@ pub fn hydrate_all_native_opts(
           peer_handle: peer_handle,
           peer_display_name: peer_display,
           peer_is_friend: false,
+          made_by_me: made_by_me,
+          people: people,
           over: over,
         })
       }
@@ -2792,7 +2848,8 @@ pub fn hydrate_all_native_opts(
     }
     Err(_) => {
       emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
-      emit(link_ui::Ev::ServerSyncDone(false, "同步频道列表 JSON 解析失败，已保留当前状态，恢复网络后可重试"))
+      log_fault_native(world, "a sync did not come through", "同步频道列表 JSON 解析失败，已保留当前状态，恢复网络后可重试")
+      emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::Why::ServiceDown)))
       return 1
     }
   }
@@ -2807,12 +2864,13 @@ pub fn hydrate_all_native_opts(
   if l_status == 401 {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
     emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-    emit(link_ui::Ev::ServerSyncDone(false, "会话认证已失效（401），请重新登录"))
+    emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::Why::SignInAgain)))
     return 2
   }
   if !should_commit_http_status(l_status) {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
-    emit(link_ui::Ev::ServerSyncDone(false, "同步链接列表失败（" + format_http_error_short(l_status, l_body) + "），已保留当前状态，恢复网络后可重试"))
+    log_fault_native(world, "a sync did not come through", "同步链接列表失败（" + format_http_error_short(l_status, l_body) + "），已保留当前状态，恢复网络后可重试")
+    emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::why_of_status(l_status, l_body))))
     return 1
   }
   match json::parse(l_body) {
@@ -2856,7 +2914,7 @@ pub fn hydrate_all_native_opts(
           for p in room_people {
             if p.0 == cid { claims.push(p.1) }
           }
-          ai_name_native(said, claims)
+          ai_name_native(said, chat_people_native(claims))
         }
         let lk_mode_srv = item.get_str("link_mode").unwrap_or("")
         let lk_mode = if lk_mode_srv.length() > 0 {
@@ -2868,13 +2926,13 @@ pub fn hydrate_all_native_opts(
           }
         }
         // (an invite that no AI took up is its maker's, whoever that is)
-        let (owner_is_me, may_remove, owner_name) = match listed {
+        let (owner_is_me, may_remove, owner) = match listed {
           Some(a) => (a.mine, a.may_remove, a.owner)
           None => match local_meta {
-            Some(_) => (true, true, "我")
+            Some(_) => (true, true, link_ui::Who::myself())
             None => {
               let mine = is_app && item.get_str("owner_user_id").unwrap_or("") == user_id
-              (mine, mine, "")
+              (mine, mine, link_ui::Who::nobody())
             }
           }
         }
@@ -2898,13 +2956,14 @@ pub fn hydrate_all_native_opts(
           link_mode: lk_mode,
           owner_is_me: owner_is_me,
           may_remove: may_remove,
-          owner_name: owner_name,
+          owner: owner,
         })
       }
     }
     Err(_) => {
       emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
-      emit(link_ui::Ev::ServerSyncDone(false, "同步链接列表 JSON 解析失败，已保留当前状态，恢复网络后可重试"))
+      log_fault_native(world, "a sync did not come through", "同步链接列表 JSON 解析失败，已保留当前状态，恢复网络后可重试")
+      emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::Why::ServiceDown)))
       return 1
     }
   }
@@ -2913,8 +2972,9 @@ pub fn hydrate_all_native_opts(
   let (local_peers_in, issued_invites) = match load_friends_state_native(world, cfg.home_dir) {
     Ok(pair) => pair
     Err(e) => {
-      emit(link_ui::Ev::StatusNotice(e))
-      emit(link_ui::Ev::ServerSyncDone(false, e))
+      log_fault_native(world, "the friends file", e)
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
+      emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
       return 1
     }
   }
@@ -2931,12 +2991,13 @@ pub fn hydrate_all_native_opts(
   if f_status == 401 {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
     emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-    emit(link_ui::Ev::ServerSyncDone(false, "会话认证已失效（401），请重新登录"))
+    emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::Why::SignInAgain)))
     return 2
   }
   if !should_commit_http_status(f_status) {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
-    emit(link_ui::Ev::ServerSyncDone(false, "同步好友列表失败（" + format_http_error_short(f_status, f_body) + "），已保留当前状态，恢复网络后可重试"))
+    log_fault_native(world, "a sync did not come through", "同步好友列表失败（" + format_http_error_short(f_status, f_body) + "），已保留当前状态，恢复网络后可重试")
+    emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::why_of_status(f_status, f_body))))
     return 1
   }
   match json::parse(f_body) {
@@ -3004,7 +3065,7 @@ pub fn hydrate_all_native_opts(
             } else {
               ""
             }
-            let label = name_or_somebody_native(pdisplay)
+            let label = shown_name_native(pdisplay)
             let mut local_verified = false
             let mut local_f2f = false
             for li in 0..<local_peers_in.length() {
@@ -3055,7 +3116,8 @@ pub fn hydrate_all_native_opts(
     }
     Err(_) => {
       emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
-      emit(link_ui::Ev::ServerSyncDone(false, "同步好友列表 JSON 解析失败，已保留当前状态，恢复网络后可重试"))
+      log_fault_native(world, "a sync did not come through", "同步好友列表 JSON 解析失败，已保留当前状态，恢复网络后可重试")
+      emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::Why::ServiceDown)))
       return 1
     }
   }
@@ -3083,7 +3145,7 @@ pub fn hydrate_all_native_opts(
       let created = lp.get_i64("pinned_at_ms").unwrap_or(0L)
       hydrated_friends.push(link_ui::FriendPeer::{
         user_id: puid,
-        label: name_or_somebody_native(pdisplay),
+        label: shown_name_native(pdisplay),
         root_short: short_id(proot),
         safety_number: safety,
         handle: phandle,
@@ -3135,8 +3197,9 @@ pub fn hydrate_all_native_opts(
     }) {
       Ok(_) => ()
       Err(e) => {
-        emit(link_ui::Ev::StatusNotice(e))
-        emit(link_ui::Ev::ServerSyncDone(false, e))
+        log_fault_native(world, "the friends file", e)
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
+        emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
         return 1
       }
     }
@@ -3303,7 +3366,7 @@ pub fn hydrate_all_native_opts(
     emit(link_ui::Ev::HydrateMessage(msg))
   }
   for rs in reconciled_sends {
-    emit(link_ui::Ev::MessageSendResult(rs.0, rs.1, true, false, ""))
+    emit(link_ui::Ev::MessageSendResult(rs.0, rs.1, true, false, link_ui::Notice::Nothing))
   }
   for app_item in cached_approvals {
     emit_cached_approval(emit, app_item, emit_now_ms)
@@ -3317,7 +3380,7 @@ pub fn hydrate_all_native_opts(
   if !silent_genesis && pending_recovery_mrk1.length() > 0 {
     emit(link_ui::Ev::OneTimeRecoveryCode(pending_recovery_mrk1))
   }
-  emit(link_ui::Ev::ServerSyncDone(true, ""))
+  emit(link_ui::Ev::ServerSyncDone(true, link_ui::Notice::Nothing))
   0
 }
 
@@ -3885,9 +3948,9 @@ fn reseal_pending_channels_native(
     }
   }
   if retryable_failed_count > 0 {
-    emit(link_ui::Ev::StatusNotice("部分协作的历史备份还没更新完，联网后会自动继续"))
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::BackupGoesOn))
   } else if integrity_failed_count > 0 {
-    emit(link_ui::Ev::StatusNotice("部分协作校验未通过，未能更新历史备份"))
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::BackupPartly))
   }
 }
 
@@ -4011,7 +4074,7 @@ pub fn rotate_recovery_code_native(
     match keychain_contains_verified_entry_hash_native(world, cfg, user_id, root_b64, new_head_hash_b64) {
       Ok(Some(_)) => confirmed_on_chain = true
       _ => {
-        return Err("旧恢复码可能已失效，当前无法确认是否更新成功，请重试重新生成恢复码")
+        return Err(SAID_CODE_UNSURE)
       }
     }
   }
@@ -4064,51 +4127,25 @@ pub fn is_keychain_conflict_error(status : Int, body : String) -> Bool {
     code == "stale_tail"
 }
 
-/// Why the local identity could not be confirmed. Decided where the failure happens, so the page never has to
-/// guess it from an error string.
-pub enum IdentityFaultKind {
-  Offline
-  ServiceBusy
-  SignInExpired
-  ServiceReply
-  CloudRecord
-  LocalFile
-  LocalSave
-  DeviceKeys
-}
-
-/// `detail` is for tests and debugging and may name files or paths: people only ever see `identity_fault_message`.
+/// `detail` is for tests and debugging and may name files or paths: people only ever see the words of its kind.
 pub struct IdentityFault {
-  pub kind : IdentityFaultKind
+  pub kind : link_ui::IdentityFaultKind
   pub detail : String
 }
 
-pub fn identity_fault_message(kind : IdentityFaultKind) -> String {
-  match kind {
-    IdentityFaultKind::Offline => "连不上验证服务，请检查网络"
-    IdentityFaultKind::ServiceBusy => "验证服务暂时不可用，请稍后重试"
-    IdentityFaultKind::SignInExpired => "登录已失效，请重试"
-    IdentityFaultKind::ServiceReply => "验证服务没有正常回应，请稍后重试"
-    IdentityFaultKind::CloudRecord => "云端的账号记录没通过校验，请稍后重试"
-    IdentityFaultKind::LocalFile => "本机账号文件损坏或无法读取，原文件没有改动"
-    IdentityFaultKind::LocalSave => "账号信息没能保存到本机，请检查存储空间"
-    IdentityFaultKind::DeviceKeys => "这台设备没能创建账号密钥，请重试"
-  }
-}
-
-fn identity_fault(kind : IdentityFaultKind, detail : String) -> IdentityFault {
+fn identity_fault(kind : link_ui::IdentityFaultKind, detail : String) -> IdentityFault {
   IdentityFault::{ kind, detail }
 }
 
 fn identity_fault_from_http(status : Int, body : String) -> IdentityFault {
   let kind = if status == 0 {
-    IdentityFaultKind::Offline
+    link_ui::IdentityFaultKind::Offline
   } else if status == 408 || status == 429 || status >= 500 {
-    IdentityFaultKind::ServiceBusy
+    link_ui::IdentityFaultKind::ServiceBusy
   } else if status == 401 {
-    IdentityFaultKind::SignInExpired
+    link_ui::IdentityFaultKind::SignInExpired
   } else {
-    IdentityFaultKind::ServiceReply
+    link_ui::IdentityFaultKind::ServiceReply
   }
   identity_fault(kind, format_http_error_short(status, body))
 }
@@ -4291,7 +4328,8 @@ pub fn reconcile_pending_identity_native_opts(
         }
         Err(e) => {
           emit(link_ui::Ev::HydrateRecoveryReminder(true))
-          emit(link_ui::Ev::StatusNotice("身份已恢复，但重生成恢复码失败，可在账号菜单里重试：" + e))
+          log_fault_native(world, "a new recovery code", "身份已恢复，但重生成恢复码失败，可在账号菜单里重试：" + e)
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeNotThere))
           return Ok((0, ""))
         }
       }
@@ -4321,7 +4359,8 @@ pub fn reconcile_pending_identity_native_opts(
               return Ok((0, mrk1))
             }
             Err(e) => {
-              emit(link_ui::Ev::StatusNotice("身份已确认，但重生成恢复码失败，可在账号菜单里重试：" + e))
+              log_fault_native(world, "a new recovery code", "身份已确认，但重生成恢复码失败，可在账号菜单里重试：" + e)
+              emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeNotThere))
               return Ok((0, ""))
             }
           }
@@ -4386,7 +4425,8 @@ pub fn reconcile_pending_identity_native_opts(
         }
         Err(e) => {
           emit(link_ui::Ev::HydrateRecoveryReminder(true))
-          emit(link_ui::Ev::StatusNotice("身份已确认，但重生成恢复码失败，可在账号菜单里重试：" + e))
+          log_fault_native(world, "a new recovery code", "身份已确认，但重生成恢复码失败，可在账号菜单里重试：" + e)
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeNotThere))
           return Ok((0, ""))
         }
       }
@@ -4646,7 +4686,7 @@ fn emit_identity_gate(
 ) -> (Int, String, Option[VerifiedKeychain]) {
   emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, false))
   emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
-  emit(link_ui::Ev::IdentityGateError(identity_fault_message(fault.kind)))
+  emit(link_ui::Ev::IdentityGateError(link_ui::Notice::AccountUnconfirmed(fault.kind)))
   (1, "", None)
 }
 
@@ -4689,9 +4729,9 @@ fn ensure_local_identity_ready_native_opts(
       emit(link_ui::Ev::HydrateHistoryRecoveryPending(h_pend))
       emit(link_ui::Ev::HydrateDeviceRecoveryRequired(true, rec_root_short))
       if h_pend {
-        emit(link_ui::Ev::StatusNotice("这台设备已接入，还差一步找回历史协作，请再输入一次恢复码"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeOnceMore))
       } else {
-        emit(link_ui::Ev::StatusNotice("检测到新设备，请输入恢复码以恢复个人身份"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeNeeded))
       }
       return (2, "", None)
     }
@@ -4740,7 +4780,7 @@ fn ensure_local_identity_ready_native_opts(
           emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
           emit(link_ui::Ev::HydrateHistoryRecoveryPending(true))
           emit(link_ui::Ev::HydrateDeviceRecoveryRequired(true, short_id(local_root_b64)))
-          emit(link_ui::Ev::StatusNotice("这台设备已接入，还差一步找回历史协作，请再输入一次恢复码"))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeOnceMore))
           return (2, "", None)
         }
         emit(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
@@ -4789,7 +4829,7 @@ fn ensure_local_identity_ready_native_opts(
           emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, true))
           emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
           emit(link_ui::Ev::HydrateDeviceRecoveryRequired(true, root_short))
-          emit(link_ui::Ev::StatusNotice("检测到另一台设备已初始化账号，请输入恢复码以恢复个人身份"))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeNeeded))
           return (2, "", None)
         }
         GenesisInitOutcome::Failed(f) => return emit_identity_gate(world, email, f, emit)
@@ -4810,7 +4850,7 @@ fn ensure_local_identity_ready_native_opts(
               emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
               emit(link_ui::Ev::HydrateHistoryRecoveryPending(true))
               emit(link_ui::Ev::HydrateDeviceRecoveryRequired(true, short_id(kc.root_id_b64)))
-              emit(link_ui::Ev::StatusNotice("这台设备已接入，还差一步找回历史协作，请再输入一次恢复码"))
+              emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeOnceMore))
               return (2, "", None)
             }
             emit(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
@@ -4822,7 +4862,7 @@ fn ensure_local_identity_ready_native_opts(
       emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, true))
       emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
       emit(link_ui::Ev::HydrateDeviceRecoveryRequired(true, short_id(kc.root_id_b64)))
-      emit(link_ui::Ev::StatusNotice("检测到新设备，请输入恢复码以恢复个人身份"))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeNeeded))
       (2, "", None)
     }
     Err(e) => {
@@ -4832,7 +4872,7 @@ fn ensure_local_identity_ready_native_opts(
       emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, true))
       emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
       emit(link_ui::Ev::HydrateDeviceRecoveryRequired(true, ""))
-      emit(link_ui::Ev::StatusNotice("本机身份与云端不一致，请使用恢复码恢复"))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::DeviceUnknown))
       (2, "", None)
     }
   }
@@ -4843,7 +4883,7 @@ fn ensure_local_identity_ready_native_opts(
 fn tell_another_account_native(shown : String, emit : (link_ui::Ev) -> Unit) -> Unit {
   emit(link_ui::Ev::OneTimeRecoveryCode(""))
   emit(link_ui::Ev::AccountSwitched(shown))
-  emit(link_ui::Ev::MonoidLoginState(true, ""))
+  emit(link_ui::Ev::MonoidLoginState(true, link_ui::Notice::Nothing))
 }
 
 // ============================================================
@@ -4922,7 +4962,9 @@ pub fn save_channels_summary_native(
       ("peer_handle", json::Json::str(ch.peer_handle)),
       ("peer_display_name", json::Json::str(ch.peer_display_name)),
       ("peer_is_friend", json::Json::bool(ch.peer_is_friend)),
-      ("over", json::Json::str(ch.over)),
+      ("made_by_me", json::Json::bool(ch.made_by_me)),
+      ("over", over_json_native(ch.over)),
+      ("people", people_json_native(ch.people)),
     ]))
   }
   save_json_state(world, home_dir, "channels_summary", json::Json::obj([
@@ -5004,7 +5046,7 @@ pub fn hydrate_local_cache_native(
         let created = lp.get_i64("pinned_at_ms").unwrap_or(0L)
         emit(link_ui::Ev::HydrateFriend(link_ui::FriendPeer::{
           user_id: puid,
-          label: name_or_somebody_native(pdisplay),
+          label: shown_name_native(pdisplay),
           root_short: short_id(proot),
           safety_number: safety,
           handle: phandle,
@@ -5183,7 +5225,8 @@ pub fn finish_login_session_native_opts(
           Ok(d) => d
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice(e))
+            log_fault_native(world, "signing in", e)
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFailed(link_ui::Why::Again)))
             return cfg
           }
         }
@@ -5194,7 +5237,8 @@ pub fn finish_login_session_native_opts(
           Ok(_) => ()
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice("auth.json 损坏或权限异常，已拒绝登录覆盖：" + e))
+            log_fault_native(world, "signing in", "auth.json 损坏或权限异常，已拒绝登录覆盖：" + e)
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
             return cfg
           }
         }
@@ -5202,7 +5246,8 @@ pub fn finish_login_session_native_opts(
           Ok(_) => ()
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice("identity.json 损坏或权限异常，已拒绝登录覆盖：" + e))
+            log_fault_native(world, "signing in", "identity.json 损坏或权限异常，已拒绝登录覆盖：" + e)
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
             return cfg
           }
         }
@@ -5210,7 +5255,8 @@ pub fn finish_login_session_native_opts(
           Ok(s) => s
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice(e))
+            log_fault_native(world, "signing in", e)
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFailed(link_ui::Why::Again)))
             return cfg
           }
         }
@@ -5220,7 +5266,8 @@ pub fn finish_login_session_native_opts(
           Ok(_) => ()
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice("保存登录状态失败：" + e))
+            log_fault_native(world, "signing in", "保存登录状态失败：" + e)
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFailed(link_ui::Why::Again)))
             return cfg
           }
         }
@@ -5228,7 +5275,8 @@ pub fn finish_login_session_native_opts(
           Ok(_) => ()
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice(e))
+            log_fault_native(world, "signing in", e)
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFailed(link_ui::Why::Again)))
             return cfg
           }
         }
@@ -5244,15 +5292,15 @@ pub fn finish_login_session_native_opts(
       let sync_rc = hydrate_all_native_opts(world, next_cfg, silent_genesis, emit)
       if sync_rc == 1 {
         emit(link_ui::Ev::HydrateAccount(em_out, "", 0L, true, false))
-        emit(link_ui::Ev::StatusNotice("已登录：" + label + "（首次同步失败，当前离线）"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignedInOffline))
       } else if sync_rc == 0 {
         emit(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
-        emit(link_ui::Ev::StatusNotice("已登录：" + label))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignedIn))
       }
       next_cfg
     }
     Err(_) => {
-      emit(link_ui::Ev::StatusNotice("登录响应异常，请重试"))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFailed(link_ui::Why::ServiceDown)))
       cfg
     }
   }
@@ -5282,7 +5330,7 @@ fn finish_register_session_native(
           Ok(d) => d
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice(e))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e)))
             return cfg
           }
         }
@@ -5293,7 +5341,7 @@ fn finish_register_session_native(
           Ok(_) => ()
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice("auth.json 损坏或权限异常，已拒绝覆盖：" + e))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("auth.json 损坏或权限异常，已拒绝覆盖：" + e)))
             return cfg
           }
         }
@@ -5301,7 +5349,7 @@ fn finish_register_session_native(
           Ok(_) => ()
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice("identity.json 损坏或权限异常，已拒绝覆盖：" + e))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("identity.json 损坏或权限异常，已拒绝覆盖：" + e)))
             return cfg
           }
         }
@@ -5316,7 +5364,7 @@ fn finish_register_session_native(
           Ok(_) => ()
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice("保存登录状态失败：" + e))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("保存登录状态失败：" + e)))
             return cfg
           }
         }
@@ -5324,7 +5372,7 @@ fn finish_register_session_native(
           Ok(_) => ()
           Err(e) => {
             emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-            emit(link_ui::Ev::StatusNotice(e))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e)))
             return cfg
           }
         }
@@ -5355,7 +5403,7 @@ fn finish_register_session_native(
             emit(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
             emit(link_ui::Ev::HydrateRecoveryReminder(true))
             emit(link_ui::Ev::OneTimeRecoveryCode(r_backup_b64))
-            emit(link_ui::Ev::StatusNotice("已创建身份：" + label + "（请离线保存恢复码）"))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已创建身份：" + label + "（请离线保存恢复码）")))
             return next_cfg
           }
           Err(e) => {
@@ -5363,7 +5411,7 @@ fn finish_register_session_native(
             if sync_rc == 1 {
               emit(link_ui::Ev::HydrateAccount(em_out, "", 0L, true, false))
             }
-            emit(link_ui::Ev::StatusNotice("账号已注册，但初始化身份失败：" + e))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("账号已注册，但初始化身份失败：" + e)))
             return next_cfg
           }
         }
@@ -5372,11 +5420,11 @@ fn finish_register_session_native(
       if sync_rc == 1 {
         emit(link_ui::Ev::HydrateAccount(em_out, "", 0L, true, false))
       }
-      emit(link_ui::Ev::StatusNotice("已注册并登录：" + label))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已注册并登录：" + label)))
       next_cfg
     }
     Err(_) => {
-      emit(link_ui::Ev::StatusNotice("注册响应异常，请重试"))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("注册响应异常，请重试")))
       cfg
     }
   }
@@ -5490,9 +5538,10 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
       if err_discarded {
         return (cfg, false)
       }
-      emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, ""))
+      emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
       emit_for_gen(my_gen, link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-      emit_for_gen(my_gen, link_ui::Ev::StatusNotice("用 Monoid 登录失败：" + e))
+      log_fault_native(world, "signing in", "用 Monoid 登录失败：" + e)
+      emit_for_gen(my_gen, link_ui::Ev::StatusNotice(sign_in_failed_native(e)))
       return (cfg, false)
     }
   }
@@ -5506,8 +5555,8 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
         }
       })
       if !err_discarded {
-        emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, "登录响应异常，请重试"))
-        emit_for_gen(my_gen, link_ui::Ev::StatusNotice("登录响应异常，请重试"))
+        emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::SignInFailed(link_ui::Why::ServiceDown)))
+        emit_for_gen(my_gen, link_ui::Ev::StatusNotice(link_ui::Notice::SignInFailed(link_ui::Why::ServiceDown)))
       }
       return (cfg, false)
     }
@@ -5544,8 +5593,8 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
   if pre_mismatch {
     revoke_temp_session_token_best_effort_native(world, cfg.base_url, resp_body)
     let msg = "返回账号与当前 Monoid 账号不一致，已中止登录"
-    emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, msg))
-    emit_for_gen(my_gen, link_ui::Ev::StatusNotice(msg))
+    emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::SignInOther))
+    emit_for_gen(my_gen, link_ui::Ev::StatusNotice(link_ui::Notice::SignInOther))
     return (cfg, false)
   }
 
@@ -5596,13 +5645,14 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
   }
   if pre_err.length() > 0 {
     revoke_temp_session_token_best_effort_native(world, cfg.base_url, resp_body)
-    emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, ""))
+    emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
     emit_for_gen(my_gen, link_ui::Ev::HydrateAccount("", "", 0L, false, false))
     if account_file_broken {
       // (Monoid signs people in by itself: that must not put the login page over the reason)
-      emit_for_gen(my_gen, link_ui::Ev::IdentityGateError(identity_fault_message(.LocalFile)))
+      emit_for_gen(my_gen, link_ui::Ev::IdentityGateError(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalFile)))
     } else {
-      emit_for_gen(my_gen, link_ui::Ev::StatusNotice(pre_err))
+      log_fault_native(world, "signing in", pre_err)
+      emit_for_gen(my_gen, link_ui::Ev::StatusNotice(link_ui::Notice::SignInFailed(link_ui::Why::Again)))
     }
     return (cfg, false)
   }
@@ -5683,7 +5733,7 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
     if auth_written {
       restore_or_clear_auth_if_token_matches_native(world, acct_dir, tok, prev_auth_opt)
     }
-    emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, ""))
+    emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
     return (cfg, false)
   }
   if root_dir.length() > 0 && uid.length() > 0 && tok.length() > 0 {
@@ -5707,12 +5757,12 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
   }
   if sync_rc == 1 {
     emit_for_gen(committed_gen, link_ui::Ev::HydrateAccount(em_out, "", 0L, true, false))
-    emit_for_gen(committed_gen, link_ui::Ev::StatusNotice("已登录：" + label + "（首次同步失败，当前离线）"))
+    emit_for_gen(committed_gen, link_ui::Ev::StatusNotice(link_ui::Notice::SignedInOffline))
   } else if sync_rc == 0 {
     emit_for_gen(committed_gen, link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
-    emit_for_gen(committed_gen, link_ui::Ev::StatusNotice("已登录：" + label))
+    emit_for_gen(committed_gen, link_ui::Ev::StatusNotice(link_ui::Notice::SignedIn))
   }
-  emit_for_gen(committed_gen, link_ui::Ev::MonoidLoginState(false, ""))
+  emit_for_gen(committed_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
   (next_cfg, true)
 }
 
@@ -5963,7 +6013,7 @@ fn accept_friend_request_native(
     }
   }
   let _ = hydrate_all_native(world, cfg, emit)
-  emit(link_ui::Ev::StatusNotice("已同意好友请求（未当面核对）"))
+  emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已同意好友请求（未当面核对）")))
   Ok(())
 }
 
@@ -6053,12 +6103,12 @@ fn send_friend_request_signed_native(
     } else {
       "发送好友请求失败：" + format_http_error_short(st, resp_body)
     }
-    emit(link_ui::Ev::StatusNotice(err))
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
     return Err(err)
   }
   // The request comes back in the service's own list, so what says it was sent holds on a page opened anew.
   let _ = hydrate_all_native(world, cfg, emit)
-  emit(link_ui::Ev::StatusNotice("已发送好友请求，对方同意后可当面核对"))
+  emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已发送好友请求，对方同意后可当面核对")))
   Ok(())
 }
 
@@ -6245,7 +6295,9 @@ fn create_channel_v3_native(
     peer_handle: "",
     peer_display_name: "",
     peer_is_friend: false,
-    over: "",
+    made_by_me: true,
+    people: ImmArray::new(),
+    over: link_ui::ChatEnd::GoesOn,
   }))
   emit(link_ui::Ev::SelectChannel(channel_id))
   Ok(channel_id)
@@ -6262,22 +6314,22 @@ fn create_agent_link_native(
 ) -> Unit {
   if channel_id.length() == 0 {
     let err = "请先选择一个协作"
-    emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-    emit(link_ui::Ev::StatusNotice(err))
+    emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
     return ()
   }
   if cfg.session_token.length() == 0 {
     let err = "请先用 Monoid 登录"
-    emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-    emit(link_ui::Ev::StatusNotice(err))
+    emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
     return ()
   }
   let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
     Ok(Some(j)) => j
     _ => {
       let err = "本地身份尚未准备好"
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6287,8 +6339,8 @@ fn create_agent_link_native(
     Ok(b) => b
     Err(e) => {
       let err = "设备签名私钥无效：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6296,8 +6348,8 @@ fn create_agent_link_native(
     Ok(b) => b
     Err(e) => {
       let err = "身份公钥无效：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6305,8 +6357,8 @@ fn create_agent_link_native(
     Ok(p) => p
     Err(e) => {
       let err = "校验房间成员失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6314,8 +6366,8 @@ fn create_agent_link_native(
     Ok(u) => u
     Err(e) => {
       let err = "生成接入 ID 失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6323,8 +6375,8 @@ fn create_agent_link_native(
     Ok(b) => b
     Err(e) => {
       let err = "生成接入密钥失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6335,8 +6387,8 @@ fn create_agent_link_native(
     Err(e) => {
       wipe_bytes(secret)
       let err = "生成接入码失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6345,8 +6397,8 @@ fn create_agent_link_native(
     Err(e) => {
       wipe_bytes(secret)
       let err = "派生接入摘要失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6355,8 +6407,8 @@ fn create_agent_link_native(
     Err(e) => {
       wipe_bytes(secret)
       let err = "派生邀请密钥失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6366,8 +6418,8 @@ fn create_agent_link_native(
     Err(_) => {
       wipe_bytes(invite_seed)
       let err = "生成邀请公钥失败"
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6387,8 +6439,8 @@ fn create_agent_link_native(
     Ok(s) => s
     Err(e) => {
       let err = "签名准入证书失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6398,8 +6450,8 @@ fn create_agent_link_native(
     Ok(b) => b
     Err(e) => {
       let err = "编码准入证书失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6423,8 +6475,8 @@ fn create_agent_link_native(
     Ok(_) => ()
     Err(e) => {
       let err = "保存本地安全锚点失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-      emit(link_ui::Ev::StatusNotice(err))
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
       return ()
     }
   }
@@ -6437,8 +6489,8 @@ fn create_agent_link_native(
       let _ = remove_link_invite_pin_native(world, cfg.home_dir, link_id)
     }
     let err = "生成接入命令失败：" + format_http_error_short(st, resp_body)
-    emit(link_ui::Ev::InviteCmdFailed(channel_id, err))
-    emit(link_ui::Ev::StatusNotice(err))
+    emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
     return ()
   }
   let join_cmd = link_core::format_agent_join_command(cfg.base_url, token_str)
@@ -6463,9 +6515,9 @@ fn create_agent_link_native(
     link_mode: link_mode,
     owner_is_me: true,
     may_remove: true,
-    owner_name: "我",
+    owner: link_ui::Who::myself(),
   }))
-  emit(link_ui::Ev::StatusNotice("已生成接入命令，复制给你的 AI 即可"))
+  emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已生成接入命令，复制给你的 AI 即可")))
 }
 
 fn admit_verified_agent_native(
@@ -6554,7 +6606,7 @@ fn admit_verified_agent_native(
   let saved_name = load_channel_name_native(world, cfg.home_dir, channel_id)
   let ch_label = if saved_name.length() > 0 { saved_name } else { short_id(channel_id) }
   let ch_mode = link_ui::parse_channel_mode(info_j.get_str("mode").unwrap_or("persistent"))
-  emit(link_ui::Ev::LinkAdmitted(link_id, new_epoch))
+  emit(link_ui::Ev::LinkAdmitted(channel_id, link_id, new_epoch))
   emit(link_ui::Ev::HydrateChannel(link_ui::ChannelRecoverability::{
     channel_id: channel_id,
     channel_name: ch_label,
@@ -6569,9 +6621,11 @@ fn admit_verified_agent_native(
     peer_handle: "",
     peer_display_name: "",
     peer_is_friend: false,
-    over: "",
+    made_by_me: made_and_here_native(roster, root_id),
+    people: ImmArray::new(),
+    over: link_ui::ChatEnd::GoesOn,
   }))
-  emit(link_ui::Ev::StatusNotice("AI 已加入协作"))
+  emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiIn))
   Ok(new_epoch)
 }
 
@@ -6605,9 +6659,22 @@ pub fn handle_cmd_native_step_opts(
       }
       cfg
     }
+    // (no station has a way in for an AI yet, nor the relay one for a link)
+    link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::BringMyAi(_, _) => {
+      emit(link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::StationOld, false)))
+      cfg
+    }
+    link_ui::Cmd::EnterByLink(_) => {
+      emit(link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::StationOld, true)))
+      cfg
+    }
+    link_ui::Cmd::LinkAgain(channel_id) => {
+      emit(link_ui::Ev::LinkAgainFailed(channel_id, link_ui::Notice::Failed(link_ui::Why::Offline)))
+      cfg
+    }
     link_ui::Cmd::CopyInviteToken(tok) => {
       if tok.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("当前无可复制的接入令牌"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("当前无可复制的接入令牌")))
       } else {
         emit(link_ui::Ev::CopyToClipboard(tok))
       }
@@ -6616,23 +6683,23 @@ pub fn handle_cmd_native_step_opts(
     link_ui::Cmd::RunRecoveryDrill(code) => {
       let trimmed = str_trim(code)
       if trimmed.length() == 0 {
-        emit(link_ui::Ev::RecoveryDrillDone(false, "请输入恢复码以执行恢复校验演练"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("请输入恢复码以执行恢复校验演练")))
         return cfg
       }
       if cfg.session_token.length() == 0 {
-        emit(link_ui::Ev::RecoveryDrillDone(false, "未登录会话，无法执行恢复校验演练"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("未登录会话，无法执行恢复校验演练")))
         return cfg
       }
       let r_backup = match link_ui::decode_recovery_code_any(trimmed) {
         Ok(b) => b
         Err(e) => {
-          emit(link_ui::Ev::RecoveryDrillDone(false, e))
+          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::CodeWrong(e)))
           return cfg
         }
       }
       if r_backup.length() < 16 {
         wipe_bytes(r_backup)
-        emit(link_ui::Ev::RecoveryDrillDone(false, "恢复码熵不足（至少 16 字节 / 128 位）"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("恢复码熵不足（至少 16 字节 / 128 位）")))
         return cfg
       }
       let km = match derive_backup_keys_native(r_backup) {
@@ -6642,7 +6709,7 @@ pub fn handle_cmd_native_step_opts(
         }
         Err(e) => {
           wipe_bytes(r_backup)
-          emit(link_ui::Ev::RecoveryDrillDone(false, "备份密钥派生失败：" + e))
+          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份密钥派生失败：" + e)))
           return cfg
         }
       }
@@ -6653,7 +6720,7 @@ pub fn handle_cmd_native_step_opts(
       })
       if !should_commit_http_status(me_status) {
         wipe_backup_keys_native(km)
-        emit(link_ui::Ev::RecoveryDrillDone(false, "无法获取账号信息（" + format_http_error_short(me_status, me_body) + "）"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("无法获取账号信息（" + format_http_error_short(me_status, me_body) + "）")))
         return cfg
       }
       let user_id = match json::parse(me_body) {
@@ -6662,20 +6729,20 @@ pub fn handle_cmd_native_step_opts(
       }
       if user_id.length() == 0 {
         wipe_backup_keys_native(km)
-        emit(link_ui::Ev::RecoveryDrillDone(false, "响应缺少 user_id，恢复演练未通过"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("响应缺少 user_id，恢复演练未通过")))
         return cfg
       }
       let kc = match fetch_verified_keychain_native(world, cfg, user_id, "") {
         Ok(k) => k
         Err(e) => {
           wipe_backup_keys_native(km)
-          emit(link_ui::Ev::RecoveryDrillDone(false, "云端密钥链校验失败：" + e))
+          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("云端密钥链校验失败：" + e)))
           return cfg
         }
       }
       if !bytes_eq(km.pk_recovery, kc.pk_recovery) || !bytes_eq(km.pk_backup_box, kc.pk_backup_box) {
         wipe_backup_keys_native(km)
-        emit(link_ui::Ev::RecoveryDrillDone(false, "这个恢复码不对，或已被新的替换"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("这个恢复码不对，或已被新的替换")))
         return cfg
       }
       // Verify real HPKE backup epoch box opening when a channel exists; otherwise verify in-memory roundtrip.
@@ -6703,14 +6770,14 @@ pub fn handle_cmd_native_step_opts(
                 })
                 if !should_commit_http_status(b_st) {
                   wipe_backup_keys_native(km)
-                  emit(link_ui::Ev::RecoveryDrillDone(false, "备份 epoch box 读取失败：" + format_http_error_short(b_st, b_body)))
+                  emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份 epoch box 读取失败：" + format_http_error_short(b_st, b_body))))
                   return cfg
                 }
                 let bj = match json::parse(b_body) {
                   Ok(j) => j
                   Err(_) => {
                     wipe_backup_keys_native(km)
-                    emit(link_ui::Ev::RecoveryDrillDone(false, "备份 epoch box JSON 无效"))
+                    emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份 epoch box JSON 无效")))
                     return cfg
                   }
                 }
@@ -6724,14 +6791,14 @@ pub fn handle_cmd_native_step_opts(
                       }
                       Err(e) => {
                         wipe_backup_keys_native(km)
-                        emit(link_ui::Ev::RecoveryDrillDone(false, "备份 epoch box 解密失败：" + e))
+                        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份 epoch box 解密失败：" + e)))
                         return cfg
                       }
                     }
                   }
                   _ => {
                     wipe_backup_keys_native(km)
-                    emit(link_ui::Ev::RecoveryDrillDone(false, "备份 epoch box base64url 无效"))
+                    emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份 epoch box base64url 无效")))
                     return cfg
                   }
                 }
@@ -6755,7 +6822,7 @@ pub fn handle_cmd_native_step_opts(
                     wipe_bytes(opened)
                     if !match_ok {
                       wipe_backup_keys_native(km)
-                      emit(link_ui::Ev::RecoveryDrillDone(false, "HPKE 备份密钥自检不一致"))
+                      emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("HPKE 备份密钥自检不一致")))
                       return cfg
                     }
                     hpke_verified = true
@@ -6764,7 +6831,7 @@ pub fn handle_cmd_native_step_opts(
                   Err(e) => {
                     wipe_bytes(probe_k)
                     wipe_backup_keys_native(km)
-                    emit(link_ui::Ev::RecoveryDrillDone(false, "HPKE 备份解密自检失败：" + e))
+                    emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("HPKE 备份解密自检失败：" + e)))
                     return cfg
                   }
                 }
@@ -6773,20 +6840,20 @@ pub fn handle_cmd_native_step_opts(
                 wipe_bytes(probe_k)
                 wipe_bytes(eph)
                 wipe_backup_keys_native(km)
-                emit(link_ui::Ev::RecoveryDrillDone(false, "HPKE 备份封装自检失败：" + e))
+                emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("HPKE 备份封装自检失败：" + e)))
                 return cfg
               }
             }
           }
           _ => {
             wipe_backup_keys_native(km)
-            emit(link_ui::Ev::RecoveryDrillDone(false, "CSPRNG 不可用，演练中止"))
+            emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("CSPRNG 不可用，演练中止")))
             return cfg
           }
         }
       }
       wipe_backup_keys_native(km)
-      emit(link_ui::Ev::RecoveryDrillDone(true, "校验演练通过（root=" + short_id(kc.root_id_b64) + "，" + hpke_note + "，零本地落盘）"))
+      emit(link_ui::Ev::RecoveryDrillDone(true, link_ui::Notice::Unlisted("校验演练通过（root=" + short_id(kc.root_id_b64) + "，" + hpke_note + "，零本地落盘）")))
       cfg
     }
     link_ui::Cmd::SwitchAccount(next_email) => {
@@ -6804,14 +6871,16 @@ pub fn handle_cmd_native_step_opts(
       match clear_auth_session_only_native(world, cfg.home_dir) {
         Ok(_) => ()
         Err(e) => {
-          emit(link_ui::Ev::StatusNotice(e))
+          log_fault_native(world, "signing out", e)
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::NotSignedOut))
           return cfg
         }
       }
       match clear_active_account_native(world, root_dir) {
         Ok(_) => ()
         Err(e) => {
-          emit(link_ui::Ev::StatusNotice(e))
+          log_fault_native(world, "signing out", e)
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::NotSignedOut))
           return cfg
         }
       }
@@ -6821,9 +6890,9 @@ pub fn handle_cmd_native_step_opts(
       emit(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
       emit(link_ui::Ev::AccountSwitched(next_email))
       if str_trim(next_email).length() == 0 {
-        emit(link_ui::Ev::StatusNotice("已退出登录（本机身份密钥、好友与房间密钥已保留）"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignedOut))
       } else {
-        emit(link_ui::Ev::StatusNotice("已切换账号（原账号数据已安全保留）"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::AccountChanged))
       }
       RelayConfig::{ base_url: cfg.base_url, session_token: "", home_dir: "", root_home_dir: root_dir }
     }
@@ -6835,7 +6904,10 @@ pub fn handle_cmd_native_step_opts(
           let nonce = link_ui::compute_identity_nonce(verifier)
           emit(link_ui::Ev::MonoidIdentityChallenge(1, nonce, verifier))
         }
-        Err(e) => emit(link_ui::Ev::StatusNotice("生成登录校验码失败：" + e))
+        Err(e) => {
+          log_fault_native(world, "signing in", "生成登录校验码失败：" + e)
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInNotStarted))
+        }
       }
       cfg
     }
@@ -6843,13 +6915,14 @@ pub fn handle_cmd_native_step_opts(
       match exchange_monoid_identity_http_native(world, cfg.base_url, identity_token_in, verifier_in) {
         Ok(resp_body) => {
           let next_cfg = finish_login_session_native_opts(world, cfg, "", "", "", resp_body, silent_genesis, emit)
-          emit(link_ui::Ev::MonoidLoginState(false, ""))
+          emit(link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
           next_cfg
         }
         Err(e) => {
-          emit(link_ui::Ev::MonoidLoginState(false, ""))
+          emit(link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
           emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-          emit(link_ui::Ev::StatusNotice("用 Monoid 登录失败：" + e))
+          log_fault_native(world, "signing in", "用 Monoid 登录失败：" + e)
+          emit(link_ui::Ev::StatusNotice(sign_in_failed_native(e)))
           cfg
         }
       }
@@ -6864,19 +6937,19 @@ pub fn handle_cmd_native_step_opts(
     }
     link_ui::Cmd::RegenerateRecoveryCode => {
       if cfg.session_token.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("请先登录再重新生成恢复码"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFirst))
         return cfg
       }
       let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
       if auth_uid.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("缺少当前账号信息，无法重新生成恢复码"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeNotMade(link_ui::Why::SignInAgain)))
         return cfg
       }
       match rotate_recovery_code_native(world, cfg, auth_uid) {
         Ok(mrk1) => {
           emit(link_ui::Ev::HydrateRecoveryReminder(true))
           emit(link_ui::Ev::OneTimeRecoveryCode(mrk1))
-          emit(link_ui::Ev::StatusNotice("已生成新的恢复码，旧恢复码已失效，请立刻保存"))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeMade))
           reseal_pending_channels_native(world, cfg, auth_uid, emit)
         }
         Err(e) => {
@@ -6887,7 +6960,8 @@ pub fn handle_cmd_native_step_opts(
           if rem {
             emit(link_ui::Ev::HydrateRecoveryReminder(true))
           }
-          emit(link_ui::Ev::StatusNotice(e))
+          log_fault_native(world, "a new recovery code", e)
+          emit(link_ui::Ev::StatusNotice(code_refused_native(e)))
         }
       }
       cfg
@@ -6899,9 +6973,12 @@ pub fn handle_cmd_native_step_opts(
         }) {
           Ok(_) => {
             emit(link_ui::Ev::HydrateRecoveryReminder(false))
-            emit(link_ui::Ev::StatusNotice("已确认保存恢复码"))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeKept))
           }
-          Err(e) => emit(link_ui::Ev::StatusNotice(e))
+          Err(e) => {
+            log_fault_native(world, "the account flags", e)
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::Why::Again)))
+          }
         }
       } else {
         emit(link_ui::Ev::HydrateRecoveryReminder(false))
@@ -6909,8 +6986,8 @@ pub fn handle_cmd_native_step_opts(
       cfg
     }
     link_ui::Cmd::CancelMonoidLogin => {
-      emit(link_ui::Ev::MonoidLoginState(false, ""))
-      emit(link_ui::Ev::StatusNotice("已取消登录"))
+      emit(link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInCancelled))
       cfg
     }
     link_ui::Cmd::StartMonoidLogin => {
@@ -6921,14 +6998,16 @@ pub fn handle_cmd_native_step_opts(
             Ok(resp_body) => finish_login_session_native(world, cfg, "", "", "", resp_body, emit)
             Err(e) => {
               emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-              emit(link_ui::Ev::StatusNotice("用 Monoid 登录失败：" + e))
+              log_fault_native(world, "signing in", "用 Monoid 登录失败：" + e)
+              emit(link_ui::Ev::StatusNotice(sign_in_failed_native(e)))
               cfg
             }
           }
         }
         Err(e) => {
           emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-          emit(link_ui::Ev::StatusNotice("用 Monoid 登录失败：" + e))
+          log_fault_native(world, "signing in", "用 Monoid 登录失败：" + e)
+          emit(link_ui::Ev::StatusNotice(sign_in_failed_native(e)))
           cfg
         }
       }
@@ -6936,7 +7015,7 @@ pub fn handle_cmd_native_step_opts(
     link_ui::Cmd::LoginAccount(email_in, password) => {
       let email = str_trim(email_in)
       if email.length() == 0 || password.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("请输入邮箱和密码"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("请输入邮箱和密码")))
         return cfg
       }
       let body = json_stringify_or_empty(json::Json::obj([
@@ -6949,7 +7028,7 @@ pub fn handle_cmd_native_step_opts(
         body_json: body,
       })
       if !should_commit_http_status(status) {
-        emit(link_ui::Ev::StatusNotice("登录失败（" + format_http_error_short(status, resp_body) + "）"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("登录失败（" + format_http_error_short(status, resp_body) + "）")))
         return cfg
       }
       finish_login_session_native(world, cfg, email, "", "", resp_body, emit)
@@ -6959,7 +7038,7 @@ pub fn handle_cmd_native_step_opts(
       let display_name = str_trim(display_name_in)
       let email = str_trim(email_in)
       if handle.length() == 0 || password.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("请填写 @handle 和密码"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("请填写 @handle 和密码")))
         return cfg
       }
       let fields : Array[(String, json::Json)] = [
@@ -6976,7 +7055,7 @@ pub fn handle_cmd_native_step_opts(
         body_json: json_stringify_or_empty(json::Json::obj(fields)),
       })
       if !should_commit_http_status(status) {
-        emit(link_ui::Ev::StatusNotice("注册失败（" + format_http_error_short(status, resp_body) + "）"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("注册失败（" + format_http_error_short(status, resp_body) + "）")))
         return cfg
       }
       finish_register_session_native(world, cfg, email, handle, display_name, resp_body, emit)
@@ -6984,7 +7063,7 @@ pub fn handle_cmd_native_step_opts(
     link_ui::Cmd::LoginWithHandle(handle_or_email_in, password) => {
       let raw = str_trim(handle_or_email_in)
       if raw.length() == 0 || password.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("请输入 @handle 或邮箱以及密码"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("请输入 @handle 或邮箱以及密码")))
         return cfg
       }
       let is_email = str_contains(raw, "@") && !str_starts_with_ascii(raw, "@")
@@ -6999,7 +7078,7 @@ pub fn handle_cmd_native_step_opts(
         body_json: json_stringify_or_empty(json::Json::obj(fields)),
       })
       if !should_commit_http_status(status) {
-        emit(link_ui::Ev::StatusNotice("登录失败（" + format_http_error_short(status, resp_body) + "）"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("登录失败（" + format_http_error_short(status, resp_body) + "）")))
         return cfg
       }
       finish_login_session_native(
@@ -7054,7 +7133,7 @@ pub fn handle_cmd_native_step_opts(
     link_ui::Cmd::AcceptFriendRequest(request_id, _verified) => {
       match accept_friend_request_native(world, cfg, request_id, emit) {
         Ok(_) => ()
-        Err(e) => emit(link_ui::Ev::StatusNotice("同意好友请求失败：" + e))
+        Err(e) => emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("同意好友请求失败：" + e)))
       }
       cfg
     }
@@ -7070,46 +7149,46 @@ pub fn handle_cmd_native_step_opts(
         world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path: path, body_json: "" }, pop,
       )
       if !should_commit_http_status(st) {
-        emit(link_ui::Ev::StatusNotice("忽略好友请求失败：" + format_http_error_short(st, resp_body)))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("忽略好友请求失败：" + format_http_error_short(st, resp_body))))
         return cfg
       }
       let _ = hydrate_all_native(world, cfg, emit)
-      emit(link_ui::Ev::StatusNotice("已忽略好友请求"))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已忽略好友请求")))
       cfg
     }
     link_ui::Cmd::VerifyFriendSafety(peer_user_id, expected_safety_code, face_to_face) => {
       if peer_user_id.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("缺少好友 ID，无法核对安全码"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少好友 ID，无法核对安全码")))
         return cfg
       }
       let pinned_root = lookup_pinned_peer_root_native(world, cfg.home_dir, peer_user_id)
       if pinned_root.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("缺少对方的本机身份锚点，无法核对安全码"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少对方的本机身份锚点，无法核对安全码")))
         return cfg
       }
       let norm_expected = normalize_safety_code_native(expected_safety_code)
       if norm_expected.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("缺少展示的安全码，未标记为已核对"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少展示的安全码，未标记为已核对")))
         return cfg
       }
       let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
         Ok(Some(j)) => j
-        _ => { emit(link_ui::Ev::StatusNotice("缺少本地身份，无法核对安全码")); return cfg }
+        _ => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少本地身份，无法核对安全码"))); return cfg }
       }
       let my_root = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
         Ok(b) => b
-        Err(_) => { emit(link_ui::Ev::StatusNotice("本机身份公钥无效，无法核对安全码")); return cfg }
+        Err(_) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("本机身份公钥无效，无法核对安全码"))); return cfg }
       }
       let peer_root = match b64url_decode(pinned_root) {
         Ok(b) => b
-        Err(_) => { emit(link_ui::Ev::StatusNotice("对方身份锚点无效，无法核对安全码")); return cfg }
+        Err(_) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("对方身份锚点无效，无法核对安全码"))); return cfg }
       }
       let actual_sn = match compute_safety_number(my_root, peer_root) {
         Ok(sn) => sn
-        Err(e) => { emit(link_ui::Ev::StatusNotice("计算安全码失败：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("计算安全码失败：" + e))); return cfg }
       }
       if normalize_safety_code_native(actual_sn) != norm_expected {
-        emit(link_ui::Ev::StatusNotice("安全码与本机计算结果不一致，未标记为已核对"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("安全码与本机计算结果不一致，未标记为已核对")))
         return cfg
       }
       match mark_peer_verified_local_native(
@@ -7117,13 +7196,13 @@ pub fn handle_cmd_native_step_opts(
       ) {
         Ok(_) => {
           let _ = hydrate_all_native(world, cfg, emit)
-          emit(link_ui::Ev::StatusNotice(if face_to_face { "已当面核对" } else { "已核对安全码" }))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(if face_to_face { "已当面核对" } else { "已核对安全码" })))
         }
         Err(e) => {
           if str_contains(e, "TRUST_BREAK") {
             emit(link_ui::Ev::HydrateTrustAlert(true, e))
           }
-          emit(link_ui::Ev::StatusNotice("核对失败，对方身份密钥已变化：" + e))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("核对失败，对方身份密钥已变化：" + e)))
         }
       }
       cfg
@@ -7139,7 +7218,7 @@ pub fn handle_cmd_native_step_opts(
         world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path: path, body_json: "{}" }, pop,
       )
       if !should_commit_http_status(st) {
-        emit(link_ui::Ev::StatusNotice("提议转长期失败：" + format_http_error_short(st, resp_body)))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("提议转长期失败：" + format_http_error_short(st, resp_body))))
         return cfg
       }
       let pj = json::parse(resp_body).unwrap_or(json::Json::obj([]))
@@ -7149,10 +7228,10 @@ pub fn handle_cmd_native_step_opts(
       if promoted {
         emit(link_ui::Ev::ChannelPromoteUpdated(channel_id, link_ui::PromoteState::Promoted))
         let _ = hydrate_all_native(world, cfg, emit)
-        emit(link_ui::Ev::StatusNotice("已长期保留（临时接入的 AI 不会变成常驻）"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已长期保留（临时接入的 AI 不会变成常驻）")))
       } else {
         emit(link_ui::Ev::ChannelPromoteUpdated(channel_id, link_ui::PromoteState::PendingByMe))
-        emit(link_ui::Ev::StatusNotice("已发出请求，等对方同意"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已发出请求，等对方同意")))
       }
       cfg
     }
@@ -7182,7 +7261,7 @@ pub fn handle_cmd_native_step_opts(
     link_ui::Cmd::RegisterAccount(email_in, password) => {
       let email = str_trim(email_in)
       if email.length() == 0 || password.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("请输入邮箱和密码"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("请输入邮箱和密码")))
         return cfg
       }
       let body = json_stringify_or_empty(json::Json::obj([
@@ -7195,7 +7274,7 @@ pub fn handle_cmd_native_step_opts(
         body_json: body,
       })
       if !should_commit_http_status(status) {
-        emit(link_ui::Ev::StatusNotice("注册失败（" + format_http_error_short(status, resp_body) + "）"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("注册失败（" + format_http_error_short(status, resp_body) + "）")))
         return cfg
       }
       match json::parse(resp_body) {
@@ -7210,7 +7289,7 @@ pub fn handle_cmd_native_step_opts(
               Ok(d) => d
               Err(e) => {
                 emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-                emit(link_ui::Ev::StatusNotice(e))
+                emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e)))
                 return cfg
               }
             }
@@ -7221,7 +7300,7 @@ pub fn handle_cmd_native_step_opts(
               Ok(_) => ()
               Err(e) => {
                 emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-                emit(link_ui::Ev::StatusNotice("auth.json 损坏或权限异常，已拒绝覆盖：" + e))
+                emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("auth.json 损坏或权限异常，已拒绝覆盖：" + e)))
                 return cfg
               }
             }
@@ -7229,7 +7308,7 @@ pub fn handle_cmd_native_step_opts(
               Ok(_) => ()
               Err(e) => {
                 emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-                emit(link_ui::Ev::StatusNotice("identity.json 损坏或权限异常，已拒绝覆盖：" + e))
+                emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("identity.json 损坏或权限异常，已拒绝覆盖：" + e)))
                 return cfg
               }
             }
@@ -7243,7 +7322,7 @@ pub fn handle_cmd_native_step_opts(
               Ok(_) => ()
               Err(e) => {
                 emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
-                emit(link_ui::Ev::StatusNotice(e))
+                emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e)))
                 return cfg
               }
             }
@@ -7270,9 +7349,9 @@ pub fn handle_cmd_native_step_opts(
                 emit(link_ui::Ev::HydrateRecoveryReminder(true))
                 emit(link_ui::Ev::OneTimeRecoveryCode(r_backup_b64))
                 if sync_rc == 0 {
-                  emit(link_ui::Ev::StatusNotice("已注册并初始化个人身份：" + email + "（请离线保存恢复码）"))
+                  emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已注册并初始化个人身份：" + email + "（请离线保存恢复码）")))
                 } else {
-                  emit(link_ui::Ev::StatusNotice("已注册并初始化个人身份：" + email + "（请先离线保存恢复码；首次同步失败，恢复网络后可重试刷新）"))
+                  emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已注册并初始化个人身份：" + email + "（请先离线保存恢复码；首次同步失败，恢复网络后可重试刷新）")))
                 }
                 return next_cfg
               }
@@ -7281,7 +7360,7 @@ pub fn handle_cmd_native_step_opts(
                 if sync_rc == 1 {
                   emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, false))
                 }
-                emit(link_ui::Ev::StatusNotice("账号已注册，但初始化身份失败：" + e))
+                emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("账号已注册，但初始化身份失败：" + e)))
                 return next_cfg
               }
             }
@@ -7289,38 +7368,38 @@ pub fn handle_cmd_native_step_opts(
           let sync_rc = hydrate_all_native(world, next_cfg, emit)
           if sync_rc == 1 {
             emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, false))
-            emit(link_ui::Ev::StatusNotice("已注册并登录账号：" + email + "（首次同步失败，当前离线，恢复网络后可重试刷新）"))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已注册并登录账号：" + email + "（首次同步失败，当前离线，恢复网络后可重试刷新）")))
           } else if sync_rc == 0 {
-            emit(link_ui::Ev::StatusNotice("已注册并登录账号：" + email))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已注册并登录账号：" + email)))
           }
           next_cfg
         }
         Err(_) => {
-          emit(link_ui::Ev::StatusNotice("注册响应 JSON 解析失败"))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("注册响应 JSON 解析失败")))
           cfg
         }
       }
     }
     link_ui::Cmd::DecideApproval(channel_id, challenge_id, approve) => {
       if channel_id.length() == 0 || challenge_id.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("缺少审批通道或挑战 ID，未签批"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少审批通道或挑战 ID，未签批")))
         return cfg
       }
       if cfg.session_token.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("未登录会话，无法签批"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("未登录会话，无法签批")))
         return cfg
       }
       let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
         Ok(Some(j)) => j
         _ => {
-          emit(link_ui::Ev::StatusNotice("未找到本地身份文件 identity.json，无法签批"))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("未找到本地身份文件 identity.json，无法签批")))
           return cfg
         }
       }
       let chal = match find_cached_approval(world, cfg.home_dir, challenge_id) {
         Some(c) => c
         None => {
-          emit(link_ui::Ev::StatusNotice("未找到缓存的审批挑战：" + short_id(challenge_id) + "，请先刷新同步"))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("未找到缓存的审批挑战：" + short_id(challenge_id) + "，请先刷新同步")))
           return cfg
         }
       }
@@ -7331,7 +7410,7 @@ pub fn handle_cmd_native_step_opts(
         let _ = update_approval_cache_status(world, cfg.home_dir, challenge_id, chal_req_id, "expired")
         emit(link_ui::Ev::HydrateClock(pre_now_ms))
         emit(link_ui::Ev::ApprovalUpdated(challenge_id, link_ui::ApprovalStatus::Expired))
-        emit(link_ui::Ev::StatusNotice("该审批请求已到期，未签署或提交"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("该审批请求已到期，未签署或提交")))
         let _ = hydrate_all_native(world, cfg, emit)
         return cfg
       }
@@ -7353,22 +7432,22 @@ pub fn handle_cmd_native_step_opts(
       let ch = match ch_opt {
         Some(c) => c
         None => {
-          emit(link_ui::Ev::StatusNotice("缺少这段协作的加密密钥缓存：" + short_id(channel_id)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少这段协作的加密密钥缓存：" + short_id(channel_id))))
           return cfg
         }
       }
       let root_b64 = id.get_str("root_id").unwrap_or("")
       let user_root_id = match b64url_decode(root_b64) {
-        Ok(b) => if b.length() == 32 { b } else { emit(link_ui::Ev::StatusNotice("root_id 长度异常")); return cfg }
-        Err(e) => { emit(link_ui::Ev::StatusNotice("root_id 无效：" + e)); return cfg }
+        Ok(b) => if b.length() == 32 { b } else { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("root_id 长度异常"))); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("root_id 无效：" + e))); return cfg }
       }
       let head_hash = match b64url_decode(id.get_str("head_hash").unwrap_or("")) {
         Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice("head_hash 无效：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("head_hash 无效：" + e))); return cfg }
       }
       let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
         Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice("设备签名私钥无效：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("设备签名私钥无效：" + e))); return cfg }
       }
       let binding_id = chal.get_str("binding_id").unwrap_or("")
       let link_id = chal.get_str("link_id").unwrap_or("")
@@ -7377,11 +7456,11 @@ pub fn handle_cmd_native_step_opts(
       let preview_hash_b64 = chal.get_str("preview_hash").unwrap_or("")
       let action_hash = match b64url_decode(action_hash_b64) {
         Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice("action_hash 无效：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("action_hash 无效：" + e))); return cfg }
       }
       let preview_hash = match b64url_decode(preview_hash_b64) {
         Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice("preview_hash 无效：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("preview_hash 无效：" + e))); return cfg }
       }
       let decision = if approve { "approve" } else { "deny" }
       let now_ms = clock_now_ms(world)
@@ -7389,7 +7468,7 @@ pub fn handle_cmd_native_step_opts(
         let _ = update_approval_cache_status(world, cfg.home_dir, challenge_id, req_id, "expired")
         emit(link_ui::Ev::HydrateClock(now_ms))
         emit(link_ui::Ev::ApprovalUpdated(challenge_id, link_ui::ApprovalStatus::Expired))
-        emit(link_ui::Ev::StatusNotice("该审批请求已到期，未签署或提交"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("该审批请求已到期，未签署或提交")))
         let _ = hydrate_all_native(world, cfg, emit)
         return cfg
       }
@@ -7397,12 +7476,12 @@ pub fn handle_cmd_native_step_opts(
         challenge_id, binding_id, link_id, req_id, action_hash, preview_hash, decision, now_ms, dev_id, hw, head_hash, user_root_id,
       ) {
         Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice("审批载荷编码失败：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("审批载荷编码失败：" + e))); return cfg }
       }
       let approval_key_id = match resolve_approval_key_id(id) {
         Ok(k) => k
         Err(e) => {
-          emit(link_ui::Ev::StatusNotice(e))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e)))
           return cfg
         }
       }
@@ -7411,39 +7490,39 @@ pub fn handle_cmd_native_step_opts(
       let sig = match link_keystore::sign_p256_es256(approval_key_id, prompt, sig_msg) {
         Ok(b) => b
         Err(link_keystore::KeystoreErr::Cancelled) => {
-          emit(link_ui::Ev::StatusNotice("已取消生物识别/在场确认，未签批"))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已取消生物识别/在场确认，未签批")))
           return cfg
         }
         Err(link_keystore::KeystoreErr::AuthFailed) => {
-          emit(link_ui::Ev::StatusNotice("硬件在场鉴权失败，未签批"))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("硬件在场鉴权失败，未签批")))
           return cfg
         }
         Err(link_keystore::KeystoreErr::Unavailable) | Err(link_keystore::KeystoreErr::NotFound) => {
           if hw != "os_keyring" {
-            emit(link_ui::Ev::StatusNotice("硬件密钥不可用，拒绝软件降级"))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("硬件密钥不可用，拒绝软件降级")))
             return cfg
           }
           let sk_p256 = match b64url_decode(id.get_str("sk_approval_p256").unwrap_or("")) {
             Ok(b) => b
-            Err(e) => { emit(link_ui::Ev::StatusNotice("缺少本地 P-256 审批私钥：" + e)); return cfg }
+            Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少本地 P-256 审批私钥：" + e))); return cfg }
           }
           match sign_approval_decision_p256_native(sk_p256, cbor_bytes) {
             Ok(s) => s
-            Err(e) => { emit(link_ui::Ev::StatusNotice("P-256 签批失败：" + e)); return cfg }
+            Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("P-256 签批失败：" + e))); return cfg }
           }
         }
         Err(_) => {
-          emit(link_ui::Ev::StatusNotice("硬件密钥签名失败，未提交"))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("硬件密钥签名失败，未提交")))
           return cfg
         }
       }
       if sig.length() != 64 {
-        emit(link_ui::Ev::StatusNotice("P-256 签名长度异常，未提交"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("P-256 签名长度异常，未提交")))
         return cfg
       }
       let k_ep = match b64url_decode(ch.get_str("k_epoch").unwrap_or("")) {
         Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice("加密密钥无效：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("加密密钥无效：" + e))); return cfg }
       }
       let ep_id = ch.get_i64("epoch_id").unwrap_or(1L)
       let r_seq = ch.get_i64("roster_seq").unwrap_or(0L)
@@ -7455,7 +7534,7 @@ pub fn handle_cmd_native_step_opts(
       let ss = ch.get_i64("sender_seq").unwrap_or(0L) + 1L
       let msg_id = match new_uuid_v4(world) {
         Ok(u) => u
-        Err(e) => { emit(link_ui::Ev::StatusNotice("生成消息 ID 失败：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("生成消息 ID 失败：" + e))); return cfg }
       }
       let decision_obj = json::Json::obj([
         ("ok", json::Json::bool(true)),
@@ -7487,26 +7566,26 @@ pub fn handle_cmd_native_step_opts(
           let _ = update_approval_cache_status(world, cfg.home_dir, challenge_id, req_id, next_st_str)
           // NEVER emit Executed here — only an App-signed audit_receipt can advance to Executed!
           emit(link_ui::Ev::ApprovalUpdated(challenge_id, next_ev_st))
-          emit(link_ui::Ev::StatusNotice(if approve {
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(if approve {
             "已签批并加密提交（Submitted，等待 App 回执）：" + short_id(challenge_id)
           } else {
             "已拒绝并加密提交（Denied）：" + short_id(challenge_id)
-          }))
+          })))
         }
-        Err(e) => emit(link_ui::Ev::StatusNotice("提交审批决定失败：" + e))
+        Err(e) => emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("提交审批决定失败：" + e)))
       }
       cfg
     }
     link_ui::Cmd::DisconnectLink(channel_id, link_id) => {
       if channel_id.length() == 0 || link_id.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("缺少频道或链接 ID，未断开"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::NotRemoved))
         return cfg
       }
       let (info_j, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
         Ok(p) => p
         Err(e) => {
           log_fault_native(world, "an AI is not removed", e)
-          emit(link_ui::Ev::StatusNotice(AI_NOT_REMOVED))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::NotRemoved))
           return cfg
         }
       }
@@ -7514,23 +7593,23 @@ pub fn handle_cmd_native_step_opts(
         Ok(Some(id)) => b64_decode_or_empty(id.get_str("root_id").unwrap_or(""))
         _ => Bytes::new(0)
       }
-      let ais = room_ais_native(channel_id, roster, room_people_native(roster, [], []), my_root)
+      let ais = room_ais_native(channel_id, roster, room_people_native(roster, [], [], my_root), my_root)
       let may = match find_room_ai_native(ais, channel_id, link_id) {
         Some(a) => a.may_remove
         None => my_invite_native(world, cfg.home_dir, channel_id, link_id) is Some(_)
       }
       if !may {
-        emit(link_ui::Ev::StatusNotice("只有带它来的人能移出它"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::OnlyBringerRemoves))
         return cfg
       }
       match kick_agents_native(world, cfg, channel_id, [link_id], info_j, roster, emit) {
         Ok(done) => {
           wipe_change_native(done)
-          emit(link_ui::Ev::StatusNotice("已断开，" + link_ui::disconnect_honest_detail))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiGone))
         }
         Err(e) => {
           log_fault_native(world, "an AI is not removed", e)
-          emit(link_ui::Ev::StatusNotice(AI_NOT_REMOVED))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::NotRemoved))
         }
       }
       cfg
@@ -7553,7 +7632,7 @@ pub fn handle_cmd_native_step_opts(
     }
     link_ui::Cmd::QueryOutcome(channel_id, req_id) => {
       if channel_id.length() == 0 || req_id.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("缺少通道 ID 或 req_id，无法查询结果"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少通道 ID 或 req_id，无法查询结果")))
         return cfg
       }
       let my_uid = load_auth_user_id_native(world, cfg.home_dir)
@@ -7592,20 +7671,20 @@ pub fn handle_cmd_native_step_opts(
       }
       if found_status.length() > 0 && found_cid.length() > 0 {
         emit(link_ui::Ev::ApprovalUpdated(found_cid, map_approval_status_str(found_status)))
-        emit(link_ui::Ev::StatusNotice("请求 " + short_id(req_id) + " 状态：" + found_status))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("请求 " + short_id(req_id) + " 状态：" + found_status)))
       } else {
-        emit(link_ui::Ev::StatusNotice("未找到请求 " + short_id(req_id) + " 的已验证回执"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("未找到请求 " + short_id(req_id) + " 的已验证回执")))
       }
       cfg
     }
     link_ui::Cmd::AcceptFriendInvite(invite_url) => {
       if invite_url.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("好友邀请链接为空"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("好友邀请链接为空")))
         return cfg
       }
       let hash_idx = str_index_of_byte(invite_url, 35)
       if hash_idx < 0 || hash_idx + 1 >= invite_url.length() {
-        emit(link_ui::Ev::StatusNotice("好友邀请链接缺少 #r=<root_id> 锚点"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("好友邀请链接缺少 #r=<root_id> 锚点")))
         return cfg
       }
       let raw_frag = invite_url.slice(hash_idx + 1, invite_url.length())
@@ -7615,8 +7694,8 @@ pub fn handle_cmd_native_step_opts(
         raw_frag
       }
       let peer_root = match b64url_decode(peer_root_b64) {
-        Ok(b) => if b.length() == 32 { b } else { emit(link_ui::Ev::StatusNotice("对端 root_id 长度异常")); return cfg }
-        Err(e) => { emit(link_ui::Ev::StatusNotice("对端 root_id 无效：" + e)); return cfg }
+        Ok(b) => if b.length() == 32 { b } else { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("对端 root_id 长度异常"))); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("对端 root_id 无效：" + e))); return cfg }
       }
       let invite_token = extract_invite_token_from_url(invite_url)
       let peer_user_id = extract_query_param(invite_url, "inviter")
@@ -7628,36 +7707,36 @@ pub fn handle_cmd_native_step_opts(
       if q_exp.length() > 0 {
         match parse_i64(q_exp) {
           Ok(exp_ms) => if exp_ms > 0L && now_ms >= exp_ms {
-            emit(link_ui::Ev::StatusNotice("好友邀请已过期"))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("好友邀请已过期")))
             return cfg
           }
-          Err(_) => { emit(link_ui::Ev::StatusNotice("好友邀请 exp 参数无效")); return cfg }
+          Err(_) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("好友邀请 exp 参数无效"))); return cfg }
         }
       }
       let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
         Ok(Some(j)) => j
-        _ => { emit(link_ui::Ev::StatusNotice("缺少本地身份 identity.json，无法接受好友邀请")); return cfg }
+        _ => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少本地身份 identity.json，无法接受好友邀请"))); return cfg }
       }
       let my_root_b64 = id.get_str("root_id").unwrap_or("")
       let my_root = match b64url_decode(my_root_b64) {
         Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice("本地 root_id 无效：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("本地 root_id 无效：" + e))); return cfg }
       }
       if bytes_eq(my_root, peer_root) {
-        emit(link_ui::Ev::StatusNotice("已拒绝自我邀请"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已拒绝自我邀请")))
         return cfg
       }
       if peer_user_id.length() == 0 || invite_id.length() == 0 || inviter_cert_b64.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("好友邀请缺少 inviter、invite_id 或 inviter_cert"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("好友邀请缺少 inviter、invite_id 或 inviter_cert")))
         return cfg
       }
       let inviter_cert_bytes = match b64url_decode(inviter_cert_b64) {
-        Ok(b) => if b.length() == 64 { b } else { emit(link_ui::Ev::StatusNotice("inviter_cert 长度须为 64 字节")); return cfg }
-        Err(e) => { emit(link_ui::Ev::StatusNotice("inviter_cert 无效：" + e)); return cfg }
+        Ok(b) => if b.length() == 64 { b } else { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("inviter_cert 长度须为 64 字节"))); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("inviter_cert 无效：" + e))); return cfg }
       }
       let inviter_kc = match fetch_verified_keychain_native(world, cfg, peer_user_id, peer_root_b64) {
         Ok(kc) => kc
-        Err(e) => { emit(link_ui::Ev::HydrateTrustAlert(true, e)); emit(link_ui::Ev::StatusNotice("邀请方密钥链校验失败：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::HydrateTrustAlert(true, e)); emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("邀请方密钥链校验失败：" + e))); return cfg }
       }
       let mut cert_ok = false
       for i in 0..<inviter_kc.all_devices.length() {
@@ -7671,16 +7750,16 @@ pub fn handle_cmd_native_step_opts(
         }
       }
       if !cert_ok {
-        emit(link_ui::Ev::StatusNotice("INVALID_INVITER_CERT：邀请方设备签名核验失败"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("INVALID_INVITER_CERT：邀请方设备签名核验失败")))
         return cfg
       }
       let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
         Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice("设备签名私钥无效：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("设备签名私钥无效：" + e))); return cfg }
       }
       let accepter_cert = match sign_friendship_cert_native(sk_sign, invite_id, peer_root, my_root) {
         Ok(s) => s
-        Err(e) => { emit(link_ui::Ev::StatusNotice("签名接受证书失败：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("签名接受证书失败：" + e))); return cfg }
       }
       let accepter_cert_b64 = b64url_encode(accepter_cert)
       let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
@@ -7700,16 +7779,16 @@ pub fn handle_cmd_native_step_opts(
         pop,
       )
       if !should_commit_http_status(st) {
-        emit(link_ui::Ev::StatusNotice("接受好友邀请失败：" + format_http_error_short(st, resp_body)))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("接受好友邀请失败：" + format_http_error_short(st, resp_body))))
         return cfg
       }
       let safety = match compute_safety_number(my_root, peer_root) {
         Ok(s) => s
-        Err(e) => { emit(link_ui::Ev::StatusNotice("计算安全码失败：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("计算安全码失败：" + e))); return cfg }
       }
       let (existing_peers, _issued_invites_ignored) = match load_friends_state_native(world, cfg.home_dir) {
         Ok(pair) => pair
-        Err(e) => { emit(link_ui::Ev::StatusNotice(e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return cfg }
       }
       let mut pinned_conflict = false
       for i in 0..<existing_peers.length() {
@@ -7723,7 +7802,7 @@ pub fn handle_cmd_native_step_opts(
       }
       if pinned_conflict {
         emit(link_ui::Ev::HydrateTrustAlert(true, "TRUST_BREAK: peer " + short_id(peer_user_id) + " root_id differs from local pin"))
-        emit(link_ui::Ev::StatusNotice("安全警告：好友 root_id 与本地已固定根不一致，已拒绝覆盖"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("安全警告：好友 root_id 与本地已固定根不一致，已拒绝覆盖")))
         return cfg
       }
       let mut peer_email = ""
@@ -7776,13 +7855,13 @@ pub fn handle_cmd_native_step_opts(
         Ok(_) => ()
         Err(e) => {
           emit(link_ui::Ev::HydrateTrustAlert(true, e))
-          emit(link_ui::Ev::StatusNotice("安全警告：好友 root_id 与本地已固定根不一致，已拒绝覆盖"))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("安全警告：好友 root_id 与本地已固定根不一致，已拒绝覆盖")))
           return cfg
         }
       }
       emit(link_ui::Ev::HydrateFriend(link_ui::FriendPeer::{
         user_id: peer_user_id,
-        label: SOMEBODY,
+        label: "",
         root_short: short_id(peer_root_b64),
         safety_number: safety,
         handle: "",
@@ -7791,33 +7870,33 @@ pub fn handle_cmd_native_step_opts(
         verified_face_to_face: false,
         created_at_ms: now_ms,
       }))
-      emit(link_ui::Ev::StatusNotice("已核验双向签名并 pinned 好友 root_id=" + short_id(peer_root_b64) + " Safety=" + safety))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已核验双向签名并 pinned 好友 root_id=" + short_id(peer_root_b64) + " Safety=" + safety)))
       cfg
     }
     link_ui::Cmd::CreateFriendInvite => {
       if cfg.session_token.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("未登录会话，无法生成好友邀请"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("未登录会话，无法生成好友邀请")))
         return cfg
       }
       let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
         Ok(Some(j)) => j
-        _ => { emit(link_ui::Ev::StatusNotice("缺少本地身份 identity.json，无法生成好友邀请")); return cfg }
+        _ => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少本地身份 identity.json，无法生成好友邀请"))); return cfg }
       }
       let root_id_b64 = id.get_str("root_id").unwrap_or("")
       let root_id = match b64url_decode(root_id_b64) {
-        Ok(b) => if b.length() == 32 { b } else { emit(link_ui::Ev::StatusNotice("本地 root_id 长度异常")); return cfg }
-        Err(e) => { emit(link_ui::Ev::StatusNotice("本地 root_id 无效：" + e)); return cfg }
+        Ok(b) => if b.length() == 32 { b } else { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("本地 root_id 长度异常"))); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("本地 root_id 无效：" + e))); return cfg }
       }
       let dev = id.get("device").unwrap_or(json::Json::null())
       let dev_id = dev.get_str("device_id").unwrap_or("")
       let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
-        Ok(b) => if b.length() == 32 { b } else { emit(link_ui::Ev::StatusNotice("设备签名私钥长度异常")); return cfg }
-        Err(e) => { emit(link_ui::Ev::StatusNotice("设备签名私钥无效：" + e)); return cfg }
+        Ok(b) => if b.length() == 32 { b } else { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("设备签名私钥长度异常"))); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("设备签名私钥无效：" + e))); return cfg }
       }
       let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
       match load_friends_state_native(world, cfg.home_dir) {
         Ok(_) => ()
-        Err(e) => { emit(link_ui::Ev::StatusNotice(e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return cfg }
       }
       let ttl_ms = 86400000L
       let path = "/api/v1/friends/invites"
@@ -7832,12 +7911,12 @@ pub fn handle_cmd_native_step_opts(
         pop,
       )
       if !should_commit_http_status(st) {
-        emit(link_ui::Ev::StatusNotice("生成好友邀请失败：" + format_http_error_short(st, resp_body)))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("生成好友邀请失败：" + format_http_error_short(st, resp_body))))
         return cfg
       }
       let parsed = match json::parse(resp_body) {
         Ok(j) => j
-        Err(_) => { emit(link_ui::Ev::StatusNotice("好友邀请响应 JSON 无效")); return cfg }
+        Err(_) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("好友邀请响应 JSON 无效"))); return cfg }
       }
       let invite_id = parsed.get_str("invite_id").unwrap_or("")
       let invite_token = parsed.get_str("invite_token").unwrap_or("")
@@ -7845,12 +7924,12 @@ pub fn handle_cmd_native_step_opts(
       let now_ms = clock_now_ms(world)
       let exp_ms = parsed.get_i64("expires_at_ms").unwrap_or(now_ms + ttl_ms)
       if invite_id.length() == 0 || invite_token.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("服务端响应缺少 invite_id/invite_token"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("服务端响应缺少 invite_id/invite_token")))
         return cfg
       }
       let inviter_cert = match sign_friendship_cert_native(sk_sign, invite_id, root_id, zeros(32)) {
         Ok(s) => s
-        Err(e) => { emit(link_ui::Ev::StatusNotice("签名好友邀请证书失败：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("签名好友邀请证书失败：" + e))); return cfg }
       }
       let inviter_cert_b64 = b64url_encode(inviter_cert)
       let invite_url = "monoidlink://friend/" + invite_id +
@@ -7881,11 +7960,11 @@ pub fn handle_cmd_native_step_opts(
         ])))
       }) {
         Ok(_) => ()
-        Err(e) => { emit(link_ui::Ev::StatusNotice(e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e))); return cfg }
       }
       emit(link_ui::Ev::HydrateFriendInvite(invite_url))
       emit(link_ui::Ev::CopyToClipboard(invite_url))
-      emit(link_ui::Ev::StatusNotice("已生成好友邀请链接（24h 有效，已复制）"))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已生成好友邀请链接（24h 有效，已复制）")))
       cfg
     }
     link_ui::Cmd::CreateChannel(name, kind_in, member_in) => {
@@ -7895,8 +7974,8 @@ pub fn handle_cmd_native_step_opts(
         Ok(Some(j)) => j
         _ => {
           let err = "缺少本地身份 identity.json，无法创建频道"
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
         }
       }
@@ -7907,8 +7986,8 @@ pub fn handle_cmd_native_step_opts(
         Ok(b) => b
         Err(e) => {
           let err = "设备签名私钥无效：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
         }
       }
@@ -7916,8 +7995,8 @@ pub fn handle_cmd_native_step_opts(
         Ok(b) => b
         Err(e) => {
           let err = "root_id 无效：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
         }
       }
@@ -7926,8 +8005,8 @@ pub fn handle_cmd_native_step_opts(
         let (local_peers, _) = match load_friends_state_native(world, cfg.home_dir) {
           Ok(pair) => pair
           Err(e) => {
-            emit(link_ui::Ev::CreateChannelFailed(member_raw, e))
-            emit(link_ui::Ev::StatusNotice(e))
+            emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(e)))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e)))
             return cfg
           }
         }
@@ -7967,8 +8046,8 @@ pub fn handle_cmd_native_step_opts(
             Ok(_) => peer_uid = member_raw
             Err(_) => {
               let err = "未找到该好友：" + member_raw + "（请先建立好友关系或填写有效的 user_id UUID）"
-              emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-              emit(link_ui::Ev::StatusNotice(err))
+              emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+              emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
               return cfg
             }
           }
@@ -7982,8 +8061,8 @@ pub fn handle_cmd_native_step_opts(
         Ok(u) => u
         Err(e) => {
           let err = "生成 channel_id 失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
         }
       }
@@ -7991,8 +8070,8 @@ pub fn handle_cmd_native_step_opts(
         Ok(b) => b
         Err(e) => {
           let err = "生成加密密钥失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
         }
       }
@@ -8002,8 +8081,8 @@ pub fn handle_cmd_native_step_opts(
           wipe_bytes(k_epoch)
           if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::HydrateTrustAlert(true, e)) }
           let err = "校验本机密钥链失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
         }
       }
@@ -8017,8 +8096,8 @@ pub fn handle_cmd_native_step_opts(
             wipe_bytes(k_epoch)
             if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::HydrateTrustAlert(true, e)) }
             let err = "校验好友密钥链失败：" + e
-            emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-            emit(link_ui::Ev::StatusNotice(err))
+            emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
             return cfg
           }
         }
@@ -8030,8 +8109,8 @@ pub fn handle_cmd_native_step_opts(
         Err(e) => {
           wipe_bytes(k_epoch)
           let err = "生成加密密钥失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
         }
       }
@@ -8040,8 +8119,8 @@ pub fn handle_cmd_native_step_opts(
         Err(e) => {
           wipe_bytes(k_epoch)
           let err = "生成密钥校验失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
         }
       }
@@ -8059,8 +8138,8 @@ pub fn handle_cmd_native_step_opts(
         Err(e) => {
           wipe_bytes(k_epoch)
           let err = "签名成员记录失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
         }
       }
@@ -8069,8 +8148,8 @@ pub fn handle_cmd_native_step_opts(
         Err(e) => {
           wipe_bytes(k_epoch)
           let err = "成员记录自检未通过：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
         }
       }
@@ -8092,8 +8171,8 @@ pub fn handle_cmd_native_step_opts(
       if !should_commit_http_status(st) {
         wipe_bytes(k_epoch)
         let err = "创建协作失败：" + format_http_error_short(st, resp_body)
-        emit(link_ui::Ev::CreateChannelFailed(member_raw, err))
-        emit(link_ui::Ev::StatusNotice(err))
+        emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
         return cfg
       }
       let _ = store_channel_epoch_key_native(world, cfg.home_dir, channel_id, 1L, k_epoch, 0L, roster_head_hash, 0L, zeros(32), 0L)
@@ -8108,7 +8187,7 @@ pub fn handle_cmd_native_step_opts(
           Ok((new_ep, _, _)) => final_ep = new_ep
           Err(e) => {
             if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::HydrateTrustAlert(true, e)) }
-            emit(link_ui::Ev::StatusNotice("已建好协作，但邀请好友失败：" + e))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已建好协作，但邀请好友失败：" + e)))
           }
         }
       }
@@ -8127,10 +8206,12 @@ pub fn handle_cmd_native_step_opts(
         peer_handle: "",
         peer_display_name: "",
         peer_is_friend: peer_uid.length() > 0,
-        over: "",
+        made_by_me: true,
+        people: ImmArray::new(),
+        over: link_ui::ChatEnd::GoesOn,
       }))
       emit(link_ui::Ev::SelectChannel(channel_id))
-      emit(link_ui::Ev::StatusNotice("已创建协作"))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已创建协作")))
       cfg
     }
     link_ui::Cmd::CreateAgentLink(channel_id) => {
@@ -8139,31 +8220,31 @@ pub fn handle_cmd_native_step_opts(
     }
     link_ui::Cmd::AdmitAgentLink(channel_id, link_id) => {
       if channel_id.length() == 0 || link_id.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("缺少频道或链接 ID，无法准入"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少频道或链接 ID，无法准入")))
         return cfg
       }
       if cfg.session_token.length() == 0 {
-        emit(link_ui::Ev::StatusNotice("未登录，暂时无法让 AI 加入"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("未登录，暂时无法让 AI 加入")))
         return cfg
       }
       let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
         Ok(Some(j)) => j
-        _ => { emit(link_ui::Ev::StatusNotice("缺少本地身份 identity.json，无法执行准入")); return cfg }
+        _ => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少本地身份 identity.json，无法执行准入"))); return cfg }
       }
       let dev = id.get("device").unwrap_or(json::Json::null())
       let dev_id = dev.get_str("device_id").unwrap_or("")
       let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
         Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice("设备签名私钥无效：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("设备签名私钥无效：" + e))); return cfg }
       }
       let root_id = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
         Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice("root_id 无效：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("root_id 无效：" + e))); return cfg }
       }
       let my_uid = load_auth_user_id_native(world, cfg.home_dir)
       let (info_j, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
         Ok(p) => p
-        Err(e) => { emit(link_ui::Ev::StatusNotice("读取协作记录失败：" + e)); return cfg }
+        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("读取协作记录失败：" + e))); return cfg }
       }
       let cur_epoch = info_j.get_i64("current_epoch").unwrap_or(roster.current_epoch)
       let new_epoch = cur_epoch + 1L
@@ -8173,7 +8254,7 @@ pub fn handle_cmd_native_step_opts(
         body_json: "",
       })
       if !should_commit_http_status(l_st) {
-        emit(link_ui::Ev::StatusNotice("读取链接列表失败：" + format_http_error_short(l_st, l_body)))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("读取链接列表失败：" + format_http_error_short(l_st, l_body))))
         return cfg
       }
       let lj = json::parse(l_body).unwrap_or(json::Json::obj([]))
@@ -8198,14 +8279,14 @@ pub fn handle_cmd_native_step_opts(
         }
       }
       if pk_agent_sign.length() != 32 || pk_agent_box.length() != 32 {
-        emit(link_ui::Ev::StatusNotice("这个邀请还没被 AI 使用，暂不能接入"))
+        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("这个邀请还没被 AI 使用，暂不能接入")))
         return cfg
       }
       let user_kcs = match collect_channel_member_keychains_native(roster) {
         Ok(u) => u
         Err(e) => {
           if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::HydrateTrustAlert(true, e)) }
-          emit(link_ui::Ev::StatusNotice("校验成员密钥链失败：" + e))
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("校验成员密钥链失败：" + e)))
           return cfg
         }
       }
@@ -8214,7 +8295,8 @@ pub fn handle_cmd_native_step_opts(
         Some((pin_ch, _, pin_mode, pin_expires)) => {
           let obs_mode = if link_mode_str.length() > 0 { link_mode_str } else { "temporary" }
           if pin_ch != channel_id || pin_mode != obs_mode || pin_expires != link_expires || (pin_expires > 0L && now_ms > 0L && now_ms >= pin_expires) {
-            emit(link_ui::Ev::StatusNotice("AI 接入参数与本地记录不一致或已过期，已拒绝"))
+            log_fault_native(world, "an AI is not in", "its link is not the one this device made, or is over")
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiNotIn))
             return cfg
           }
         }
@@ -8235,43 +8317,48 @@ pub fn handle_cmd_native_step_opts(
       ) {
         Ok(_) => ()
         Err(e) => {
-          emit(link_ui::Ev::StatusNotice("AI 接入校验未通过，已拒绝：" + e))
+          log_fault_native(world, "an AI is not in", e)
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiNotIn))
           return cfg
         }
       }
       match admit_verified_agent_native(world, cfg, channel_id, link_id, pk_agent_sign, pk_agent_box, link_expires, emit) {
         Ok(_) => ()
-        Err(e) => emit(link_ui::Ev::StatusNotice(e))
+        Err(e) => {
+          log_fault_native(world, "an AI is not in", e)
+          emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiNotIn))
+        }
       }
       cfg
     }
     link_ui::Cmd::RecoverIdentityAndHistory(code) => {
       let trimmed = str_trim(code)
       if trimmed.length() == 0 {
-        emit(link_ui::Ev::RecoveryDrillDone(false, "请输入恢复码以恢复身份与云端历史"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::CodeWrong(link_ui::CodeFault::Empty)))
         return cfg
       }
       if cfg.session_token.length() == 0 {
-        emit(link_ui::Ev::RecoveryDrillDone(false, "请先登录账号，再恢复身份与云端历史"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::SignInFirst))
         return cfg
       }
       let r_backup = match link_ui::decode_recovery_code_any(trimmed) {
         Ok(b) => b
         Err(e) => {
-          emit(link_ui::Ev::RecoveryDrillDone(false, e))
+          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::CodeWrong(e)))
           return cfg
         }
       }
       if r_backup.length() < 16 {
         wipe_bytes(r_backup)
-        emit(link_ui::Ev::RecoveryDrillDone(false, "恢复码熵不足（至少 16 字节 / 128 位）"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::CodeWrong(link_ui::CodeFault::Length)))
         return cfg
       }
       let km = match derive_backup_keys_native(r_backup) {
         Ok(k) => { wipe_bytes(r_backup); k }
         Err(e) => {
           wipe_bytes(r_backup)
-          emit(link_ui::Ev::RecoveryDrillDone(false, "备份密钥派生失败：" + e))
+          log_fault_native(world, "restoring the account", "备份密钥派生失败：" + e)
+          emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
           return cfg
         }
       }
@@ -8282,7 +8369,8 @@ pub fn handle_cmd_native_step_opts(
       })
       if !should_commit_http_status(me_status) {
         wipe_backup_keys_native(km)
-        emit(link_ui::Ev::RecoveryDrillDone(false, "无法获取账号信息（" + format_http_error_short(me_status, me_body) + "）"))
+        log_fault_native(world, "restoring the account", "无法获取账号信息（" + format_http_error_short(me_status, me_body) + "）")
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::NotRestored(link_ui::why_of_status(me_status, me_body))))
         return cfg
       }
       let user_id = match json::parse(me_body) {
@@ -8291,7 +8379,8 @@ pub fn handle_cmd_native_step_opts(
       }
       if user_id.length() == 0 {
         wipe_backup_keys_native(km)
-        emit(link_ui::Ev::RecoveryDrillDone(false, "响应缺少 user_id，恢复中止"))
+        log_fault_native(world, "restoring the account", "响应缺少 user_id，恢复中止")
+        emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native("")))
         return cfg
       }
       let kc = match fetch_verified_keychain_native(world, cfg, user_id, "") {
@@ -8299,13 +8388,14 @@ pub fn handle_cmd_native_step_opts(
         Err(e) => {
           wipe_backup_keys_native(km)
           if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::HydrateTrustAlert(true, e)) }
-          emit(link_ui::Ev::RecoveryDrillDone(false, "云端密钥链校验失败：" + e))
+          log_fault_native(world, "restoring the account", "云端密钥链校验失败：" + e)
+          emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
           return cfg
         }
       }
       if !bytes_eq(km.pk_recovery, kc.pk_recovery) || !bytes_eq(km.pk_backup_box, kc.pk_backup_box) {
         wipe_backup_keys_native(km)
-        emit(link_ui::Ev::RecoveryDrillDone(false, "这个恢复码不对，或已被新的替换"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::CodeWrong(link_ui::CodeFault::NotTheOne)))
         return cfg
       }
       // Enroll this fresh device via `device.add` signed by recovery key when local identity does not match.
@@ -8322,7 +8412,8 @@ pub fn handle_cmd_native_step_opts(
           Ok(_) => ()
           Err(e) => {
             wipe_backup_keys_native(km)
-            emit(link_ui::Ev::RecoveryDrillDone(false, e))
+            log_fault_native(world, "restoring the account", e)
+            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
             return cfg
           }
         }
@@ -8331,7 +8422,8 @@ pub fn handle_cmd_native_step_opts(
           Ok(t) => t
           Err(e) => {
             wipe_backup_keys_native(km)
-            emit(link_ui::Ev::RecoveryDrillDone(false, "生成恢复设备密钥失败：" + e))
+            log_fault_native(world, "restoring the account", "生成恢复设备密钥失败：" + e)
+            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
             return cfg
           }
         }
@@ -8343,7 +8435,8 @@ pub fn handle_cmd_native_step_opts(
           Err(e) => {
             wipe_bytes(sk_sign); wipe_bytes(sk_box); if sk_p256.length() > 0 { wipe_bytes(sk_p256) }
             wipe_backup_keys_native(km)
-            emit(link_ui::Ev::RecoveryDrillDone(false, "编码 device.add 失败：" + e))
+            log_fault_native(world, "restoring the account", "编码 device.add 失败：" + e)
+            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
             return cfg
           }
         }
@@ -8352,7 +8445,8 @@ pub fn handle_cmd_native_step_opts(
           Err(e) => {
             wipe_bytes(sk_sign); wipe_bytes(sk_box); if sk_p256.length() > 0 { wipe_bytes(sk_p256) }
             wipe_backup_keys_native(km)
-            emit(link_ui::Ev::RecoveryDrillDone(false, "恢复密钥签名 device.add 失败：" + e))
+            log_fault_native(world, "restoring the account", "恢复密钥签名 device.add 失败：" + e)
+            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
             return cfg
           }
         }
@@ -8363,7 +8457,8 @@ pub fn handle_cmd_native_step_opts(
           Err(e) => {
             wipe_bytes(sk_sign); wipe_bytes(sk_box); if sk_p256.length() > 0 { wipe_bytes(sk_p256) }
             wipe_backup_keys_native(km)
-            emit(link_ui::Ev::RecoveryDrillDone(false, "封装签名 device.add 失败：" + e))
+            log_fault_native(world, "restoring the account", "封装签名 device.add 失败：" + e)
+            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
             return cfg
           }
         }
@@ -8394,7 +8489,8 @@ pub fn handle_cmd_native_step_opts(
             wipe_bytes(sk_sign)
             wipe_bytes(sk_box)
             if sk_p256.length() > 0 { wipe_bytes(sk_p256) }
-            emit(link_ui::Ev::RecoveryDrillDone(false, e))
+            log_fault_native(world, "restoring the account", e)
+            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
             return cfg
           }
         }
@@ -8425,7 +8521,8 @@ pub fn handle_cmd_native_step_opts(
           Ok(_) => ()
           Err(e) => {
             wipe_backup_keys_native(km)
-            emit(link_ui::Ev::RecoveryDrillDone(false, "保存待确认设备身份失败：" + e))
+            log_fault_native(world, "restoring the account", "保存待确认设备身份失败：" + e)
+            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
             return cfg
           }
         }
@@ -8439,7 +8536,8 @@ pub fn handle_cmd_native_step_opts(
             remove_identity_pending_native(world, cfg.home_dir)
           }
           wipe_backup_keys_native(km)
-          emit(link_ui::Ev::RecoveryDrillDone(false, "注册恢复设备失败：" + format_http_error_short(st, resp_body)))
+          log_fault_native(world, "restoring the account", "注册恢复设备失败：" + format_http_error_short(st, resp_body))
+          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::NotRestored(link_ui::why_of_status(st, resp_body))))
           return cfg
         }
         match promote_pending_to_identity_native(
@@ -8448,7 +8546,8 @@ pub fn handle_cmd_native_step_opts(
           Ok(_) => enrolled_dev_id = dev.device_id
           Err(e) => {
             wipe_backup_keys_native(km)
-            emit(link_ui::Ev::RecoveryDrillDone(false, "保存恢复设备身份失败：" + e))
+            log_fault_native(world, "restoring the account", "保存恢复设备身份失败：" + e)
+            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
             return cfg
           }
         }
@@ -8708,7 +8807,7 @@ pub fn handle_cmd_native_step_opts(
         })
         emit(link_ui::Ev::HydrateHistoryRecoveryPending(true))
         emit(link_ui::Ev::HydrateDeviceRecoveryRequired(true, short_id(kc.root_id_b64)))
-        emit(link_ui::Ev::RecoveryDrillDone(false, "历史协作还没全部找回，请检查网络后再输入一次恢复码继续"))
+        emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::PartlyRestored))
         return cfg
       }
       let _ = update_account_flags_native(world, cfg.home_dir, fn(f : AccountFlags) -> AccountFlags {
@@ -8722,34 +8821,32 @@ pub fn handle_cmd_native_step_opts(
           true,
           "安全警告：有 " + integrity_failed_channels.to_string() + " 个协作的名册校验未通过（" + integrity_detail + "）",
         ))
-        emit(link_ui::Ev::RecoveryDrillDone(
-          true,
-          "安全警告：有 " + integrity_failed_channels.to_string() + " 个协作的名册校验未通过，已跳过该协作，其余协作已正常恢复",
-        ))
+        emit(link_ui::Ev::RecoveryDrillDone(true, link_ui::Notice::ChatsLeftOut(integrity_failed_channels)))
       } else {
-        let dev_note = if enrolled_dev_id.length() > 0 { "设备=" + short_id(enrolled_dev_id) + "，" } else { "" }
-        let unreadable_note = if unreadable_msgs > 0 { "，" + unreadable_msgs.to_string() + " 条读不了" } else { "" }
-        let partial_note = if total_alerts > 0 { "（部分较早记录暂未解开）" } else { "" }
-        emit(link_ui::Ev::RecoveryDrillDone(
-          true,
-          "已恢复账号与历史协作（" + dev_note + recovered_boxes.to_string() + " 段密钥，" + recovered_msgs.to_string() + " 条消息" + unreadable_note + "）" + partial_note,
-        ))
+        log_fault_native(
+          world, "the account is restored",
+          recovered_boxes.to_string() + " keys, " + recovered_msgs.to_string() + " messages, " + unreadable_msgs.to_string() + " unreadable, " +
+          total_alerts.to_string() + " alerts, new device: " + short_id(enrolled_dev_id),
+        )
+        emit(link_ui::Ev::RecoveryDrillDone(true, link_ui::Notice::Restored))
       }
       cfg
     }
     link_ui::Cmd::SendMessage(channel_id, req_id, text) => {
       if channel_id.length() == 0 || text.length() == 0 {
         let err = "缺少频道 ID 或消息内容"
-        emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-        emit(link_ui::Ev::StatusNotice("发送消息失败：" + err))
+        log_fault_native(world, "a message is not sent", err)
+        emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+        emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
         return cfg
       }
       let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
         Ok(Some(j)) => j
         _ => {
           let err = "缺少本地身份 identity.json，无法发送消息"
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-          emit(link_ui::Ev::StatusNotice("发送消息失败：" + err))
+          log_fault_native(world, "a message is not sent", err)
+          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
           return cfg
         }
       }
@@ -8772,8 +8869,9 @@ pub fn handle_cmd_native_step_opts(
         Some(c) => c
         None => {
           let err = "缺少频道密钥缓存：" + short_id(channel_id)
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-          emit(link_ui::Ev::StatusNotice("发送消息失败：" + err))
+          log_fault_native(world, "a message is not sent", err)
+          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
           return cfg
         }
       }
@@ -8781,8 +8879,9 @@ pub fn handle_cmd_native_step_opts(
         Ok(b) => b
         Err(e) => {
           let err = "设备签名私钥无效：" + e
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-          emit(link_ui::Ev::StatusNotice("发送消息失败：" + err))
+          log_fault_native(world, "a message is not sent", err)
+          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
           return cfg
         }
       }
@@ -8790,8 +8889,9 @@ pub fn handle_cmd_native_step_opts(
         Ok(b) => b
         Err(e) => {
           let err = "root_id 无效：" + e
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-          emit(link_ui::Ev::StatusNotice("发送消息失败：" + err))
+          log_fault_native(world, "a message is not sent", err)
+          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
           return cfg
         }
       }
@@ -8799,8 +8899,9 @@ pub fn handle_cmd_native_step_opts(
         Ok(b) => b
         Err(e) => {
           let err = "k_epoch 无效：" + e
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-          emit(link_ui::Ev::StatusNotice("发送消息失败：" + err))
+          log_fault_native(world, "a message is not sent", err)
+          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
           return cfg
         }
       }
@@ -8824,8 +8925,9 @@ pub fn handle_cmd_native_step_opts(
         Ok(p) => p
         Err(e) => {
           let err = "校验协作状态失败，已暂停发送：" + e
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          log_fault_native(world, "a message is not sent", err)
+          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
           return cfg
         }
       }
@@ -8836,8 +8938,9 @@ pub fn handle_cmd_native_step_opts(
           let exp_ids = find_expired_roster_agent_ids(pre_roster.active_agents, now_send_ms)
           if exp_ids.length() == 0 {
             let err = "检测到有 AI 链接已到期，已拒绝使用旧密钥发送"
-            emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-            emit(link_ui::Ev::StatusNotice(err))
+            log_fault_native(world, "a message is not sent", err)
+            emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+            emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
             return cfg
           }
           match kick_and_rotate_agents_native(world, cfg, channel_id, exp_ids, pre_info_j, pre_roster, emit) {
@@ -8848,12 +8951,13 @@ pub fn handle_cmd_native_step_opts(
               rh_32 = new_rh
               ls = new_tail
               lh_32 = new_prev_h
-              emit(link_ui::Ev::StatusNotice("已自动踢出到期的 AI 并更新安全密钥"))
+              emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiRunOut))
             }
             Err(e) => {
               let err = "更新安全密钥失败，已暂停发送：" + e
-              emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-              emit(link_ui::Ev::StatusNotice(err))
+              log_fault_native(world, "a message is not sent", err)
+              emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+              emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
               return cfg
             }
           }
@@ -8866,8 +8970,9 @@ pub fn handle_cmd_native_step_opts(
         let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
         if sk_box.length() != 32 {
           let err = "缺少本机密钥，请先同步"
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-          emit(link_ui::Ev::StatusNotice(err))
+          log_fault_native(world, "a message is not sent", err)
+          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
           return cfg
         }
         match fetch_missing_device_epoch_key_native(world, cfg, channel_id, pre_roster.current_epoch, dev_id, sk_box, pre_roster.epoch_commit(pre_roster.current_epoch)) {
@@ -8888,8 +8993,9 @@ pub fn handle_cmd_native_step_opts(
                   Some(h) => lh_32 = h
                   None => {
                     let err = "无法校验最新消息指纹，已暂停发送"
-                    emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-                    emit(link_ui::Ev::StatusNotice(err))
+                    log_fault_native(world, "a message is not sent", err)
+                    emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+                    emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
                     return cfg
                   }
                 }
@@ -8898,8 +9004,9 @@ pub fn handle_cmd_native_step_opts(
           }
           Err(e) => {
             let err = "同步最新密钥失败，已暂停发送：" + e
-            emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, err))
-            emit(link_ui::Ev::StatusNotice(err))
+            log_fault_native(world, "a message is not sent", err)
+            emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
+            emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
             return cfg
           }
         }
@@ -8953,27 +9060,28 @@ pub fn handle_cmd_native_step_opts(
             seq: sent.seq,
             epoch_id: sent.epoch_id,
             sender_kind: link_ui::SenderKind::HumanDevice,
-            attribution: "我",
-            body: strip_bidi_and_controls(text),
+            who: link_ui::Who::myself(),
+            ai: "",
+            note: link_ui::ChatNote::Said,
+            body: text,
             sent_at_ms: clock_now_ms(world),
             row: 0L,
             speaker_role: link_ui::SpeakerRole::MyHuman,
-            speaker_name: "我",
             agent_status_tag: "",
           }))
           if sent.seq > cur_ls + 1L {
             let _ = catch_up_channel_from_last_seq_native(world, cfg, channel_id, emit)
           }
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, true, false, ""))
-          emit(link_ui::Ev::StatusNotice("已发送"))
+          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, true, false, link_ui::Notice::Nothing))
         }
         Err((st, e)) => {
           let uncertain = st == 0 || st >= 500
           if !uncertain {
             remove_ui_pending_outbox_entry(world, cfg.home_dir, channel_id, req_id)
           }
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, uncertain, e))
-          emit(link_ui::Ev::StatusNotice("发送消息失败：" + e))
+          log_fault_native(world, "a message is not sent", e)
+          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, uncertain, not_sent_native(e)))
+          emit(link_ui::Ev::StatusNotice(not_sent_native(e)))
         }
       }
       cfg

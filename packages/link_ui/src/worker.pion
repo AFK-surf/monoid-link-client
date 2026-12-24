@@ -16,6 +16,14 @@ pub enum Cmd {
   /// `(channel_id, user_id)`: removes a person and their AIs from a chat I made.
   RemovePerson(String, String)
   LeaveChat(String)
+  /// `(task, elsewhere)`: a new chat with an AI of mine in it, one opened anew or one from elsewhere, and a link to it.
+  StartChat(String, Bool)
+  /// `(elsewhere)`: into the chat whose link was opened, with an AI of mine.
+  EnterByLink(Bool)
+  /// `(channel_id, elsewhere)`: an AI of mine into a chat I am in.
+  BringMyAi(String, Bool)
+  /// The link to a chat nobody came into yet, told anew (`Ev::LinkReady`).
+  LinkAgain(String)
   /// Goes on now with a removal, or a leaving, that did not come through (`Ev::ChatUndone`).
   GoOn(String)
   DecideApproval(String, String, Bool)
@@ -32,9 +40,9 @@ pub enum Cmd {
   ExchangeMonoidIdentity(String, String)
   /// `(identity_token, verifier, expected_monoid_sub)` — used by embedded mode to enforce account match.
   ExchangeMonoidIdentityFor(String, String, String)
-  /// `(challenge_req_id, ui_error_message)` — settles an async identity-token failure/timeout/discard
+  /// `(challenge_req_id, why)` — settles an async identity-token failure/timeout/discard
   /// safely through the worker thread so background host callbacks never touch UI signals directly.
-  FailMonoidIdentityChallenge(Int, String)
+  FailMonoidIdentityChallenge(Int, Notice)
   RegisterAccount(String, String)
   LoginAccount(String, String)
   RegisterWithHandle(String, String, String, String)
@@ -62,17 +70,17 @@ pub enum Cmd {
 }
 
 pub enum Ev {
-  StatusNotice(String)
+  StatusNotice(Notice)
   CopyToClipboard(String)
   OpenUrl(String)
   OneTimeRecoveryCode(String)
   HydrateDeviceRecoveryRequired(Bool, String)
   HydrateRecoveryReminder(Bool)
   HydrateHistoryRecoveryPending(Bool)
-  IdentityGateError(String)
-  MonoidLoginState(Bool, String)
-  InviteCmdFailed(String, String)
-  CreateChannelFailed(String, String)
+  IdentityGateError(Notice)
+  MonoidLoginState(Bool, Notice)
+  InviteCmdFailed(String, Notice)
+  CreateChannelFailed(String, Notice)
   /// `(req_id, nonce, verifier)` for a host identity-token challenge.
   MonoidIdentityChallenge(Int, String, String)
   HydrateFriendInvite(String)
@@ -87,15 +95,32 @@ pub enum Ev {
   ConnectionStateChanged(ConnectionState)
   WsConnectionState(Bool)
   ChannelPromoteUpdated(String, PromoteState)
-  LinkAdmitted(String, Int64)
-  LinkDisconnected(String)
-  /// `(channel_id, words)`: what ended a chat (empty: it goes on).
-  ChatOver(String, String)
-  /// `(channel_id, words)`: a person is not removed from a chat yet, or I have not left it yet (empty: nothing is left to do).
-  ChatUndone(String, String)
+  /// `(channel_id, link_id, epoch_id)`: a link's id is its own chat's alone.
+  LinkAdmitted(String, String, Int64)
+  /// `(channel_id, link_id)`
+  LinkDisconnected(String, String)
+  /// How far the AI asked for is. `Idle`: it is in.
+  AiStepChanged(AiStep)
+  /// `(channel_id, link)`: a link to be sent. It holds a key: it goes to the person's hand alone, and is kept nowhere.
+  LinkReady(String, String)
+  /// A link was opened, and this is what it says.
+  LinkOpened(LinkFrom)
+  LinkOpenFailed(LinkTrouble)
+  /// `(channel_id, why)`: a link asked for once more is not to be had.
+  LinkAgainFailed(String, Notice)
+  /// `(channel_id, task)`: what the AIs are to do there.
+  RoomTask(String, String)
+  /// `(channel_id, out)`: whether its other person cannot be reached.
+  OutOfReach(String, Bool)
+  /// `(channel_id, people)`: everybody who ever came in, as `ChannelRecoverability` has them.
+  ChatPeople(String, ImmArray[ChatPerson])
+  /// `(channel_id, how)`: what ended a chat, or that it goes on.
+  ChatOver(String, ChatEnd)
+  /// `(channel_id, what)`: a person is not removed from a chat yet, or I have not left it yet, or nothing is left to do.
+  ChatUndone(String, Undone)
   ApprovalUpdated(String, ApprovalStatus)
-  RecoveryDrillDone(Bool, String)
-  ServerSyncDone(Bool, String)
+  RecoveryDrillDone(Bool, Notice)
+  ServerSyncDone(Bool, Notice)
   AccountSwitched(String)
   HydrateAccount(String, String, Int64, Bool, Bool)
   HydrateProfile(String, String)
@@ -104,7 +129,8 @@ pub enum Ev {
   SelectChannel(String)
   HydrateLink(ActiveLink)
   HydrateMessage(ChatMessage)
-  MessageSendResult(String, String, Bool, Bool, String)
+  /// `(req_id, channel_id, sent, unsure, why)`
+  MessageSendResult(String, String, Bool, Bool, Notice)
   HydrateApproval(String, String, String, String, String, String, String, Bool, String, String, String, String, Int64, ApprovalStatus)
   HydrateApprovalField(String, PreviewField)
   HydrateTrustAlert(Bool, String)
@@ -167,6 +193,7 @@ pub fn cmd_http_spec(cmd : Cmd) -> Option[HttpRequestSpec] {
     Cmd::RecoverIdentityAndHistory(_) =>
     Some(HttpRequestSpec::{ method: "GET", path: "/api/v1/channels", body_json: "" })
     Cmd::CopyInviteToken(_) => None
+    Cmd::StartChat(_, _) | Cmd::EnterByLink(_) | Cmd::BringMyAi(_, _) | Cmd::LinkAgain(_) => None
     Cmd::SwitchAccount(_) =>
     Some(HttpRequestSpec::{ method: "POST", path: "/api/v1/auth/logout", body_json: "{}" })
     Cmd::StartMonoidLogin => None
@@ -388,39 +415,43 @@ pub fn build_ws_subscribe_frame(channel_ids : Array[String]) -> String {
 /// Pure inline command handler for deterministic `ui::Tester` & offscreen snapshots.
 pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
   match cmd {
-    Cmd::RefreshAll => emit(Ev::ServerSyncDone(true, ""))
-    Cmd::DisconnectLink(_channel_id, link_id) => {
-      emit(Ev::LinkDisconnected(link_id))
-      emit(Ev::StatusNotice("已断开，\{disconnect_honest_detail}"))
+    Cmd::RefreshAll => emit(Ev::ServerSyncDone(true, Notice::Nothing))
+    Cmd::DisconnectLink(channel_id, link_id) => {
+      emit(Ev::LinkDisconnected(channel_id, link_id))
+      emit(Ev::StatusNotice(Notice::AiGone))
     }
-    Cmd::RemovePerson(channel_id, _) => emit(Ev::ChatOver(channel_id, "你移出了对方，聊天已结束"))
-    Cmd::LeaveChat(channel_id) => emit(Ev::ChatOver(channel_id, "你离开了这个聊天"))
-    Cmd::GoOn(channel_id) => emit(Ev::ChatUndone(channel_id, ""))
+    Cmd::RemovePerson(channel_id, _) => emit(Ev::ChatOver(channel_id, ChatEnd::PersonRemoved(Who::myself(), Who::nobody())))
+    Cmd::LeaveChat(channel_id) => emit(Ev::ChatOver(channel_id, ChatEnd::ILeft))
+    // (no station here to open an AI on)
+    Cmd::StartChat(_, _) | Cmd::BringMyAi(_, _) => emit(Ev::AiStepChanged(AiStep::Failed(AiTrouble::StationOld, false)))
+    Cmd::EnterByLink(_) => emit(Ev::AiStepChanged(AiStep::Failed(AiTrouble::StationOld, true)))
+    Cmd::LinkAgain(channel_id) => emit(Ev::LinkAgainFailed(channel_id, Notice::Failed(Why::Offline)))
+    Cmd::GoOn(channel_id) => emit(Ev::ChatUndone(channel_id, Undone::Nothing))
     Cmd::DecideApproval(_channel_id, challenge_id, approve) => {
       let next = if approve { ApprovalStatus::Submitted } else { ApprovalStatus::Denied }
       emit(Ev::ApprovalUpdated(challenge_id, next))
-      emit(Ev::StatusNotice(if approve { "已同意，等待对方回执" } else { "已拒绝该请求" }))
+      emit(Ev::StatusNotice(Notice::Unlisted(if approve { "已同意，等待对方回执" } else { "已拒绝该请求" })))
     }
     Cmd::QueryOutcome(_channel_id, _req_id) =>
-    emit(Ev::StatusNotice("仍在等待对方回执"))
+    emit(Ev::StatusNotice(Notice::Unlisted("仍在等待对方回执")))
     Cmd::RunRecoveryDrill(code) => {
       if code.length() == 0 {
-        emit(Ev::RecoveryDrillDone(false, "请输入恢复码"))
+        emit(Ev::RecoveryDrillDone(false, Notice::CodeWrong(CodeFault::Empty)))
       } else {
-        emit(Ev::RecoveryDrillDone(true, "恢复码校验通过"))
+        emit(Ev::RecoveryDrillDone(true, Notice::Nothing))
       }
     }
     Cmd::RecoverIdentityAndHistory(code) => {
       if code.length() == 0 {
-        emit(Ev::RecoveryDrillDone(false, "请输入恢复码"))
+        emit(Ev::RecoveryDrillDone(false, Notice::CodeWrong(CodeFault::Empty)))
       } else {
         emit(Ev::HydrateDeviceRecoveryRequired(false, ""))
-        emit(Ev::RecoveryDrillDone(true, "已恢复账号与历史消息"))
+        emit(Ev::RecoveryDrillDone(true, Notice::Restored))
       }
     }
     Cmd::CopyInviteToken(tok) => {
       if tok.length() == 0 {
-        emit(Ev::StatusNotice("暂无可复制的命令"))
+        emit(Ev::StatusNotice(Notice::Unlisted("暂无可复制的命令")))
       } else {
         emit(Ev::CopyToClipboard(tok))
       }
@@ -429,10 +460,10 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
       emit(Ev::OneTimeRecoveryCode(""))
       emit(Ev::HydrateDeviceRecoveryRequired(false, ""))
       emit(Ev::AccountSwitched(next_email))
-      emit(Ev::StatusNotice("已退出登录"))
+      emit(Ev::StatusNotice(Notice::SignedOut))
     }
     Cmd::StartMonoidLogin =>
-    emit(Ev::StatusNotice("正在打开 Monoid 登录…"))
+    emit(Ev::MonoidLoginState(true, Notice::Nothing))
     Cmd::PrepareMonoidIdentityNonce => {
       let demo_v = "monoid_link_demo_verifier_0123456789abcdef0"
       emit(Ev::MonoidIdentityChallenge(1, compute_identity_nonce(demo_v), demo_v))
@@ -441,11 +472,10 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
     Cmd::ExchangeMonoidIdentityFor(id_tok, verifier, _) => {
       if id_tok.trim().to_string() == "" || verifier.trim().to_string().length() != 43 {
         emit(Ev::HydrateAccount("", "", 0L, false, false))
-        emit(Ev::StatusNotice("缺少 Monoid 登录凭证，请重试"))
+        emit(Ev::StatusNotice(Notice::SignInFailed(Why::Again)))
       } else {
         emit(Ev::HydrateAccount("lin@example.com", "root_demo", 0L, true, true))
         emit(Ev::HydrateProfile("lin", "林小满"))
-        emit(Ev::StatusNotice("已用 Monoid 登录"))
       }
     }
     Cmd::FailMonoidIdentityChallenge(req_id, err) => {
@@ -454,31 +484,31 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
       }
     }
     Cmd::RegisterAccount(email, _pw) =>
-    emit(Ev::StatusNotice("已提交注册：\{email}"))
+    emit(Ev::StatusNotice(Notice::Unlisted("已提交注册：\{email}")))
     Cmd::LoginAccount(email, _pw) =>
-    emit(Ev::StatusNotice("已提交登录：\{email}"))
+    emit(Ev::StatusNotice(Notice::Unlisted("已提交登录：\{email}")))
     Cmd::RegisterWithHandle(handle, display_name, _pw, email) => {
       let h = normalize_handle(handle)
       let shown = if display_name != "" { display_name } else { h }
       let acct = if email != "" { email } else { "\{h}@example.com" }
       emit(Ev::HydrateAccount(acct, "root_demo", 0L, true, true))
       emit(Ev::HydrateProfile(h, shown))
-      emit(Ev::StatusNotice("已创建账号 @\{h}"))
+      emit(Ev::StatusNotice(Notice::Unlisted("已创建账号 @\{h}")))
     }
     Cmd::LoginWithHandle(handle_or_email, _pw) => {
       let h = normalize_handle(handle_or_email)
       emit(Ev::HydrateAccount(handle_or_email, "root_demo", 0L, true, true))
       emit(Ev::HydrateProfile(h, h))
-      emit(Ev::StatusNotice("已登录 @\{h}"))
+      emit(Ev::StatusNotice(Notice::Unlisted("已登录 @\{h}")))
     }
     Cmd::CreateFriendInvite => {
       let demo_url = "monoidlink://friend/demo"
       emit(Ev::HydrateFriendInvite(demo_url))
       emit(Ev::CopyToClipboard(demo_url))
-      emit(Ev::StatusNotice("已生成好友邀请链接"))
+      emit(Ev::StatusNotice(Notice::Unlisted("已生成好友邀请链接")))
     }
     Cmd::AcceptFriendInvite(_url) =>
-    emit(Ev::StatusNotice("需要双方确认后才会加为好友"))
+    emit(Ev::StatusNotice(Notice::Unlisted("需要双方确认后才会加为好友")))
     // (an offline fixture knows one name taken: 'maya', the demo friend's)
     Cmd::SetHandle(raw) => {
       match check_new_handle(raw) {
@@ -515,42 +545,42 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
         incoming: false,
         created_at_ms: 0L,
       }))
-      emit(Ev::StatusNotice("已发送好友请求，对方同意后可当面核对"))
+      emit(Ev::StatusNotice(Notice::Unlisted("已发送好友请求，对方同意后可当面核对")))
     }
     Cmd::AcceptFriendRequest(request_id, verified) => {
-      emit(Ev::StatusNotice(if verified { "已同意，已当面核对" } else { "已同意好友请求（未当面核对）" }))
+      emit(Ev::StatusNotice(Notice::Unlisted(if verified { "已同意，已当面核对" } else { "已同意好友请求（未当面核对）" })))
       let _ = request_id
     }
     Cmd::DeclineFriendRequest(_request_id) =>
-    emit(Ev::StatusNotice("已忽略好友请求"))
+    emit(Ev::StatusNotice(Notice::Unlisted("已忽略好友请求")))
     Cmd::VerifyFriendSafety(user_id, expected_code, f2f) => {
       let _ = user_id
       if expected_code.trim().to_string() == "" {
-        emit(Ev::StatusNotice("安全码为空，请重新打开核对"))
+        emit(Ev::StatusNotice(Notice::Unlisted("安全码为空，请重新打开核对")))
       } else {
-        emit(Ev::StatusNotice(if f2f { "已完成当面核对" } else { "已核对安全码" }))
+        emit(Ev::StatusNotice(Notice::Unlisted(if f2f { "已完成当面核对" } else { "已核对安全码" })))
       }
     }
     Cmd::CreateChannel(name, _kind, _member_hint) =>
-    emit(Ev::StatusNotice("已创建协作：\{name}"))
+    emit(Ev::StatusNotice(Notice::Unlisted("已创建协作：\{name}")))
     Cmd::PromoteChannel(channel_id) => {
       emit(Ev::ChannelPromoteUpdated(channel_id, PromoteState::PendingByMe))
-      emit(Ev::StatusNotice("已发出请求，等对方同意"))
+      emit(Ev::StatusNotice(Notice::Unlisted("已发出请求，等对方同意")))
     }
     Cmd::CreateAgentLink(cid) => {
       let join_cmd = "monoid-link join mlk1_demo"
       emit(Ev::HydrateInviteCmd(cid, "lnk-pure-\{cid}", join_cmd, 0L))
-      emit(Ev::StatusNotice("已准备好接入命令"))
+      emit(Ev::StatusNotice(Notice::Unlisted("已准备好接入命令")))
     }
     Cmd::CreateAgentLinkV3(cid, mode, label, _ttl_ms) => {
       let shown = effective_agent_label(label)
       let join_cmd = "monoid-link join mlk1_\{mode.wire_name()}_\{shown}"
       emit(Ev::HydrateInviteCmd(cid, "lnk-pure-\{cid}", join_cmd, 0L))
-      emit(Ev::StatusNotice("已准备好「\{shown}」的接入命令"))
+      emit(Ev::StatusNotice(Notice::Unlisted("已准备好「\{shown}」的接入命令")))
     }
-    Cmd::AdmitAgentLink(_cid, lid) => {
-      emit(Ev::LinkAdmitted(lid, 2L))
-      emit(Ev::StatusNotice("AI 已加入协作"))
+    Cmd::AdmitAgentLink(cid, lid) => {
+      emit(Ev::LinkAdmitted(cid, lid, 2L))
+      emit(Ev::StatusNotice(Notice::Unlisted("AI 已加入协作")))
     }
     Cmd::StartFaceToFacePair(mode) => {
       let code = "k7m4-482917"
@@ -573,7 +603,7 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
       if clean == "" {
         emit(Ev::HydratePairSession(PairSessionState::{ ..empty_pair_session(), mode: mode, error: "请输入完整配对码，例如 k7m4-482917" }))
       } else {
-        emit(Ev::StatusNotice("正在连接对方…"))
+        emit(Ev::StatusNotice(Notice::Unlisted("正在连接对方…")))
       }
     }
     Cmd::CancelFaceToFacePair =>
@@ -585,41 +615,40 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
         Ok(code) => {
           emit(Ev::HydrateRecoveryReminder(true))
           emit(Ev::OneTimeRecoveryCode(code))
-          emit(Ev::StatusNotice("已生成新的恢复码，请妥善保存"))
+          emit(Ev::StatusNotice(Notice::CodeMade))
         }
-        Err(err) => emit(Ev::StatusNotice("生成恢复码失败：\{err}"))
+        Err(_) => emit(Ev::StatusNotice(Notice::CodeNotMade(Why::Again)))
       }
     }
     Cmd::ConfirmRecoveryCodeSaved => {
       emit(Ev::HydrateRecoveryReminder(false))
-      emit(Ev::StatusNotice("已确认保存恢复码"))
+      emit(Ev::StatusNotice(Notice::CodeKept))
     }
     Cmd::CancelMonoidLogin => {
-      emit(Ev::MonoidLoginState(false, ""))
-      emit(Ev::StatusNotice("已取消登录"))
+      emit(Ev::MonoidLoginState(false, Notice::Nothing))
+      emit(Ev::StatusNotice(Notice::SignInCancelled))
     }
     Cmd::ScanQrCode(_mode) =>
-    emit(Ev::StatusNotice("当前环境不支持相机扫码，请手动输入完整配对码"))
+    emit(Ev::StatusNotice(Notice::Unlisted("当前环境不支持相机扫码，请手动输入完整配对码")))
     Cmd::SendMessage(channel_id, req_id, body) => {
       if channel_id.length() == 0 || body.length() == 0 {
-        emit(Ev::MessageSendResult(req_id, channel_id, false, false, "请输入内容"))
-        emit(Ev::StatusNotice("请输入内容"))
+        emit(Ev::MessageSendResult(req_id, channel_id, false, false, Notice::Unlisted("请输入内容")))
+        emit(Ev::StatusNotice(Notice::Unlisted("请输入内容")))
       } else {
         emit(Ev::HydrateMessage(ChatMessage::{
           channel_id: channel_id,
           seq: 99L,
           epoch_id: 5L,
           sender_kind: SenderKind::HumanDevice,
-          attribution: "我",
+          who: Who::myself(), ai: "", note: ChatNote::Said,
           body: body,
           sent_at_ms: 0L,
           row: 0L,
           speaker_role: SpeakerRole::MyHuman,
-          speaker_name: "我",
           agent_status_tag: "",
         }))
-        emit(Ev::MessageSendResult(req_id, channel_id, true, false, ""))
-        emit(Ev::StatusNotice("已发送"))
+        emit(Ev::MessageSendResult(req_id, channel_id, true, false, Notice::Nothing))
+        emit(Ev::StatusNotice(Notice::Unlisted("已发送")))
       }
     }
     Cmd::DiscardPendingSend(_, _) => ()
