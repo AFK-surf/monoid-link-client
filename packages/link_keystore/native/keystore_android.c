@@ -20,6 +20,9 @@ Java_dev_monoid_link_KeystoreBridge_nativeAttach(JNIEnv *env, jclass cls, jobjec
   g_app_ctx = ctx ? (*env)->NewGlobalRef(env, ctx) : NULL;
 }
 
+/* The VM `nativeAttach` was told, for secret_android.c. */
+JavaVM *mlk_android_vm(void) { return g_jvm; }
+
 static JNIEnv *mlk_jni_env(int *out_detach) {
   *out_detach = 0;
   if (!g_jvm || !g_bridge_cls) return NULL;
