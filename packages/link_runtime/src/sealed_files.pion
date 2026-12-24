@@ -1,5 +1,6 @@
-// What an account keeps on this device that opens its chats (its identity, the chats' keys, the AIs' invites) is sealed
-// under a key the operating system keeps (`link_keystore`'s `wrap_secret`).
+// What an account keeps on this device is sealed under two keys the operating system keeps (`link_keystore`'s
+// `wrap_secret`): what opens its chats (its identity, the chats' keys, the AIs' invites) under one that stays at sign-out,
+// and copies of what was said (messages, the names people had) under one forgotten then.
 //
 // A sealed file keeps its old name, `<name>.json`, and is not JSON:
 //   mark[8] || format version[1] || which key[1] || the key's slot[16] || nonce[24] || XChaCha20-Poly1305
@@ -43,21 +44,26 @@ pub enum KeyStore {
   InFiles
   /// A system store that can't be opened. For tests.
   Locked
+  /// A system store without the key: the files came to another device in a backup, the key did not. For tests.
+  Elsewhere
 }
 
 enum KeyKind {
   Identity
+  Messages
 }
 
 fn KeyKind::byte(self : KeyKind) -> Int {
   match self {
     KeyKind::Identity => 1
+    KeyKind::Messages => 2
   }
 }
 
 fn KeyKind::file(self : KeyKind) -> String {
   match self {
     KeyKind::Identity => "key_identity"
+    KeyKind::Messages => "key_messages"
   }
 }
 
@@ -65,6 +71,9 @@ fn KeyKind::file(self : KeyKind) -> String {
 fn key_kind_of(name : String) -> Option[KeyKind] {
   if name == "identity" || name == "identity_pending" || name == "link_invites" || str_starts_with(name, "channel_") {
     return Some(KeyKind::Identity)
+  }
+  if name == ROOM_NAMES || is_messages_name(name) {
+    return Some(KeyKind::Messages)
   }
   None
 }
@@ -228,7 +237,7 @@ fn from_store(r : Result[Bytes, link_keystore::KeystoreErr]) -> Result[Bytes, St
 fn KeyStore::wrap(self : KeyStore, slot : Bytes, key : Bytes) -> Result[Bytes, String] {
   match self {
     KeyStore::System => from_store(link_keystore::wrap_secret(hex_of(slot), key))
-    KeyStore::InFiles => Ok(key)
+    KeyStore::InFiles | KeyStore::Elsewhere => Ok(key)
     KeyStore::Locked => Err(store_fault(link_keystore::KeystoreErr::Unavailable))
   }
 }
@@ -237,6 +246,7 @@ fn KeyStore::unwrap(self : KeyStore, slot : Bytes, blob : Bytes) -> Result[Bytes
   match self {
     KeyStore::System => from_store(link_keystore::unwrap_secret(hex_of(slot), blob))
     KeyStore::InFiles => if blob.length() == 32 { Ok(blob) } else { Err(store_fault(link_keystore::KeystoreErr::AuthFailed)) }
+    KeyStore::Elsewhere => Err(store_fault(link_keystore::KeystoreErr::NotFound))
     KeyStore::Locked => Err(store_fault(link_keystore::KeystoreErr::Unavailable))
   }
 }
@@ -337,6 +347,8 @@ fn unsealed_state_unlocked(w : World, dir : String, name : String, raw : Bytes) 
 /// A state file's bytes to write for its text.
 fn state_to_write_unlocked(w : World, dir : String, name : String, plain : Bytes) -> Result[Bytes, String] {
   match (key_kind_of(name), store_of(dir)) {
+    // (a sync still running as the person signs out must not bring back what was just forgotten)
+    (Some(KeyKind::Messages), Some(_)) if !fs_exists(w, state_file_path(dir, "auth")) => Err("signed out: " + name + " is not kept")
     (Some(kind), Some(_)) => seal_bytes(w, name, kind, key_of_unlocked(w, dir, kind, true)?, plain)
     _ => Ok(plain)
   }
@@ -425,6 +437,8 @@ fn seal_account_files_unlocked(w : World, dir : String, goes_on : (String, MoveS
   }
   let plain : Array[(String, KeyKind, Bytes)] = []
   let sealed : Array[String] = []
+  let mut needs_identity = false
+  let mut needs_messages = false
   for name in state_names_unlocked(w, dir)? {
     let kind = match key_kind_of(name) {
       Some(k) => k
@@ -434,6 +448,10 @@ fn seal_account_files_unlocked(w : World, dir : String, goes_on : (String, MoveS
       Ok(b) => b
       // (whoever needs it says so)
       Err(_) => continue
+    }
+    match kind {
+      KeyKind::Identity => needs_identity = true
+      KeyKind::Messages => needs_messages = true
     }
     if is_sealed(raw) {
       // Any file from a newer app holds the whole account: what this one wrote beside it could undo it.
@@ -446,10 +464,23 @@ fn seal_account_files_unlocked(w : World, dir : String, goes_on : (String, MoveS
       plain.push((name, kind, raw))
     }
   }
-  if sealed.length() > 0 || plain.length() > 0 {
+  if needs_identity {
     let _ = key_of_unlocked(w, dir, KeyKind::Identity, true)?
   }
+  if needs_messages {
+    match key_of_unlocked(w, dir, KeyKind::Messages, true) {
+      Ok(_) => ()
+      Err(e) if str_contains(e, KEYS_LOCKED) || str_contains(e, NEWER_FORMAT) => return Err(e)
+      Err(e) => {
+        // Copies nothing opens any more: dropped, and read from the service again.
+        log_fault_native(w, "the messages kept", e)
+        forget_said_unlocked(w, dir)
+      }
+    }
+  }
   for p in plain {
+    // (dropped just above)
+    if !fs_exists(w, state_file_path(dir, p.0)) { continue }
     match seal_in_place_unlocked(w, dir, p.0, p.1, p.2, goes_on) {
       Ok(_) => sealed.push(p.0)
       Err("stopped") => return Err("stopped")
@@ -469,6 +500,22 @@ fn sweep_left_over_unlocked(w : World, dir : String, sealed : Array[String]) -> 
           if nm == name + ".json.new" || str_starts_with(nm, name + ".json.tmp.") {
             let _ = fs::remove_file(w, join_path(dir, nm))
           }
+        }
+      }
+    }
+    Err(_) => ()
+  }
+}
+
+/// Forgets the copies of what was said, and their key.
+fn forget_said_unlocked(w : World, dir : String) -> Unit {
+  forget_key_unlocked(w, dir, KeyKind::Messages)
+  // (with what a write cut short left of them)
+  match fs::read_dir_names_unsorted(w, dir) {
+    Ok(names) => {
+      for nm in names {
+        if is_messages_name(nm) || str_starts_with(nm, ROOM_NAMES + ".json") {
+          let _ = fs::remove_file(w, join_path(dir, nm))
         }
       }
     }
