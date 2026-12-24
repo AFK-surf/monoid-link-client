@@ -74,8 +74,55 @@ fn go_on_after_ms(tries : Int) -> Int {
 fn go_on_waiting_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Bool {
   go_on_sending_native(world, cfg, emit)
   go_on_admitting_native(world, cfg, emit)
-  for a in all_ai_waits_native(world, cfg.home_dir) { if a.2 is link_ui::AiWait::Trying(_) { return true } }
-  has_unsure_native(world, cfg.home_dir)
+  what_waits_native(world, cfg.home_dir).length() > 0
+}
+
+/// A name for each thing that had no answer. A message sent once more by hand has another name than before.
+fn what_waits_native(world : World, home_dir : String) -> Array[String] {
+  let out = unsure_names_native(world, home_dir)
+  for a in all_ai_waits_native(world, home_dir) { if a.2 is link_ui::AiWait::Trying(_) { out.push("ai " + a.0 + " " + a.1) } }
+  out
+}
+
+/// Goes on, first after `after(0)`, then ever less often, until nothing waits. What is new is not made to wait for long
+/// because of what is old: it is gone on with after `after(0)` at the latest. `told` says only that something waits, also
+/// when `go_on` itself said so, so what is new is found by its name.
+fn go_on_until_known(
+  told : Channel[Int],
+  stopped : () -> Bool,
+  nap : (Int) -> Unit,
+  after : (Int) -> Int,
+  what_waits : () -> Array[String],
+  go_on : () -> Bool,
+) -> Unit {
+  let mut known = what_waits()
+  // Whether there is something new since the last look.
+  let look = fn(now : Array[String]) -> Bool {
+    let mut anew = false
+    for x in now { if !known.contains(x) { anew = true } }
+    known = now
+    anew
+  }
+  let mut tries = 0
+  let mut waits = true
+  while waits && !stopped() {
+    let mut left = after(tries)
+    while left > 0 && !stopped() {
+      let slice = if left > 100 { 100 } else { left }
+      nap(slice)
+      left = left - slice
+      if told.try_recv() is Ok(Some(_)) && look(what_waits()) {
+        tries = 0
+        if left > after(0) { left = after(0) }
+      }
+    }
+    if !stopped() {
+      waits = go_on()
+      tries = if look(what_waits()) { 0 } else { tries + 1 }
+    }
+  }
+  // (what was told last may be of the account that comes after)
+  if stopped() { let _ = told.try_send(1) }
 }
 
 pub struct LinkRuntimeHandle {
@@ -1078,29 +1125,39 @@ pub fn start_link_plugin_runtime(
         None => break
       }
       let my_gen = account_gen.load()
-      let mut tries = 0
-      let mut waits = true
-      while waits && ws_stop.load() == 0 && account_gen.load() == my_gen {
-        let mut left = if eff_conn_cfg.offline_grace_ms > 0L && eff_conn_cfg.offline_grace_ms < 500L { 100 } else { go_on_after_ms(tries) }
-        while left > 0 && ws_stop.load() == 0 && account_gen.load() == my_gen {
-          let slice = if left > 100 { 100 } else { left }
-          sleep_ms(world, slice)
-          left = left - slice
+      let quick = eff_conn_cfg.offline_grace_ms > 0L && eff_conn_cfg.offline_grace_ms < 500L
+      let cfg_now = fn() -> Option[RelayConfig] {
+        let mut now = ("", "", "", -1)
+        ws_cfg_box.with_lock(fn(v : (String, String, String, Int)) -> Unit { now = v })
+        if ws_stop.load() != 0 || now.3 != my_gen || now.1.length() == 0 {
+          return None
         }
-        cmd_exec_mu.with_lock(fn(_u : Int) -> Unit {
-          let mut now = ("", "", "", -1)
-          ws_cfg_box.with_lock(fn(v : (String, String, String, Int)) -> Unit { now = v })
-          if ws_stop.load() != 0 || now.3 != my_gen || now.1.length() == 0 {
-            waits = false
-            return ()
-          }
-          waits = go_on_waiting_native(
-            world, RelayConfig::{ base_url: now.0, session_token: now.1, home_dir: now.2, root_home_dir: root_home_dir },
-            fn(ev : link_ui::Ev) -> Unit { let _ = emit_if_current_gen(world, gate, my_gen, ev, fn(e : link_ui::Ev) -> Unit { ctx.emit(e) }) },
-          )
-        })
-        tries = tries + 1
+        Some(RelayConfig::{ base_url: now.0, session_token: now.1, home_dir: now.2, root_home_dir: root_home_dir })
       }
+      go_on_until_known(
+        gate.waiting,
+        fn() -> Bool { ws_stop.load() != 0 || account_gen.load() != my_gen },
+        fn(ms : Int) -> Unit { sleep_ms(world, ms) },
+        fn(tries : Int) -> Int { if quick { 100 } else { go_on_after_ms(tries) } },
+        fn() -> Array[String] {
+          match cfg_now() { Some(cfg) => what_waits_native(world, cfg.home_dir); None => [] }
+        },
+        fn() -> Bool {
+          let mut waits = false
+          cmd_exec_mu.with_lock(fn(_u : Int) -> Unit {
+            match cfg_now() {
+              Some(cfg) => {
+                waits = go_on_waiting_native(
+                  world, cfg,
+                  fn(ev : link_ui::Ev) -> Unit { let _ = emit_if_current_gen(world, gate, my_gen, ev, fn(e : link_ui::Ev) -> Unit { ctx.emit(e) }) },
+                )
+              }
+              None => ()
+            }
+          })
+          waits
+        },
+      )
     }
   })
 
