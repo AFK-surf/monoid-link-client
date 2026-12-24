@@ -1,0 +1,254 @@
+///| An agent's requests to the server, as values: the caller has the network, the clock and the randomness.
+///| Nothing here reads a file, opens a socket or keeps state.
+
+import "crypto"
+import "json"
+import "link_core"
+
+pub enum AgentError {
+  // The agent was removed, or its time in the room is up: nothing more is read or sent.
+  Gone(String)
+  // The other side has not come in yet: nothing to retry, a push says when they do.
+  Waiting
+  // Another try may pass: the network, a busy server, a room that moved on meanwhile.
+  Again(String)
+  // The room, the invite or an answer cannot be trusted or read: never tried again by itself.
+  Refused(String)
+}
+
+pub fn agent_error_message(e : AgentError) -> String {
+  match e {
+    AgentError::Gone(m) => "gone: " + m
+    AgentError::Waiting => "waiting: the other side is not in the room yet"
+    AgentError::Again(m) => "again: " + m
+    AgentError::Refused(m) => "refused: " + m
+  }
+}
+
+fn refused(e : link_core::CoreError) -> AgentError {
+  AgentError::Refused(link_core::core_error_message(e))
+}
+
+fn b64_field(j : json::Json, key : String) -> Result[Bytes, AgentError] {
+  match j.get_str(key) {
+    Some(s) => match link_core::b64url_decode(s) {
+      Ok(b) => Ok(b)
+      Err(m) => Err(AgentError::Refused(key + ": " + m))
+    }
+    None => Err(AgentError::Refused("missing " + key))
+  }
+}
+
+fn int_field(j : json::Json, key : String) -> Result[Int64, AgentError] {
+  match j.get_i64(key) {
+    Some(n) => Ok(n)
+    None => Err(AgentError::Refused("missing " + key))
+  }
+}
+
+fn str_field(j : json::Json, key : String) -> Result[String, AgentError] {
+  match j.get_str(key) {
+    Some(s) => Ok(s)
+    None => Err(AgentError::Refused("missing " + key))
+  }
+}
+
+fn json_text(j : json::Json) -> Result[String, AgentError] {
+  match json::stringify(j) {
+    Ok(s) => Ok(s)
+    Err(_) => Err(AgentError::Refused("request is not JSON"))
+  }
+}
+
+///| What an answer of the server means. `Ok` for 2xx alone; a body that is no JSON is judged by its status.
+pub fn answer_of(status : Int, body : String) -> Result[json::Json, AgentError] {
+  let parsed = json::parse(body)
+  if status >= 200 && status < 300 {
+    return match parsed {
+      Ok(j) => Ok(j)
+      Err(_) => Err(AgentError::Again("answer is not JSON"))
+    }
+  }
+  let code = match parsed { Ok(j) => j.get_str("code").unwrap_or(""); Err(_) => "" }
+  let said = status.to_string() + (if code == "" { "" } else { " " + code })
+  if status == 410 { return Err(AgentError::Gone(if code == "" { "revoked" } else { code })) }
+  // 401 is a clock too far from the server's as well, so it never counts as having been removed.
+  let passes = status == 401 || status == 408 || status == 429 || status >= 500 || status < 200
+  if status == 409 {
+    return match code {
+      "waiting_for_peer" => Err(AgentError::Waiting)
+      "peer_gone" => Err(AgentError::Gone(code))
+      _ => Err(AgentError::Again(said))
+    }
+  }
+  if passes { return Err(AgentError::Again(said)) }
+  Err(AgentError::Refused(said))
+}
+
+pub struct AgentKeys {
+  pub sign_seed : Bytes
+  pub sign_pub : Bytes
+  pub box_secret : Bytes
+  pub box_pub : Bytes
+}
+
+///| The agent's two key pairs, from 32 random bytes each.
+pub fn AgentKeys::from_secrets(sign_seed : Bytes, box_secret : Bytes) -> Result[AgentKeys, AgentError] {
+  let sign_pub = match crypto::ed25519_public_key(sign_seed) {
+    Ok(k) => k
+    Err(e) => return Err(AgentError::Refused(crypto::crypto_error_message(e)))
+  }
+  let box_pub = match crypto::x25519_public_key(box_secret) {
+    Ok(k) => k
+    Err(e) => return Err(AgentError::Refused(crypto::crypto_error_message(e)))
+  }
+  Ok(AgentKeys::{ sign_seed, sign_pub, box_secret, box_pub })
+}
+
+///| One HTTP request: `target` is the path with its query, exactly as it is signed.
+pub struct Ask {
+  pub verb : String
+  pub target : String
+  pub headers : Array[(String, String)]
+  pub body : Bytes
+}
+
+///| A request signed as the agent of `link_id`. `nonce` is 16 fresh random bytes for each try.
+pub fn signed_ask(
+  link_id : String,
+  keys : AgentKeys,
+  verb : String,
+  target : String,
+  body : Bytes,
+  now_ms : Int64,
+  nonce : Bytes,
+) -> Result[Ask, AgentError] {
+  let signed = pop_fields(link_id, keys, verb, target, body, now_ms, nonce)?
+  let headers = [("content-type", "application/json")]
+  for h in signed { headers.push(h) }
+  Ok(Ask::{ verb, target, headers, body })
+}
+
+fn pop_fields(
+  link_id : String,
+  keys : AgentKeys,
+  verb : String,
+  target : String,
+  body : Bytes,
+  now_ms : Int64,
+  nonce : Bytes,
+) -> Result[Array[(String, String)], AgentError] {
+  match link_core::sign_pop_headers(link_core::ActorKind::Agent, link_id, keys.sign_seed, verb, target, body, now_ms, nonce) {
+    Ok(h) => Ok([
+      ("x-monoid-actor-kind", h.actor_kind.as_str()),
+      ("x-monoid-actor-id", h.actor_id),
+      ("x-monoid-timestamp-ms", h.timestamp_ms.to_string()),
+      ("x-monoid-nonce", link_core::b64url_encode(h.nonce)),
+      ("x-monoid-sig", link_core::b64url_encode(h.sig)),
+    ])
+    Err(e) => Err(refused(e))
+  }
+}
+
+///| The requests a room is read with, unsigned: each is signed anew with `signed_ask` for every try.
+pub fn room_target(invite : Invite) -> String {
+  "/api/v1/channels/" + invite.channel_id
+}
+
+pub fn roster_target(invite : Invite) -> String {
+  room_target(invite) + "/roster"
+}
+
+pub fn person_target(user_id : String) -> Result[String, AgentError] {
+  // The id comes out of the room's log: only a UUID goes into a path.
+  match link_core::uuid_to_bytes(user_id) {
+    Ok(_) => Ok("/api/v1/users/" + user_id + "/keychain")
+    Err(_) => Err(AgentError::Refused("a member's id is not a UUID"))
+  }
+}
+
+pub fn epoch_target(invite : Invite, epoch_id : Int64) -> String {
+  room_target(invite) + "/epochs/" + epoch_id.to_string() + "/box?recipient_id=agent:" + invite.link_id
+}
+
+pub fn messages_target(invite : Invite, after_seq : Int64, limit : Int) -> String {
+  room_target(invite) + "/envelopes?after_seq=" + after_seq.to_string() + "&limit=" + limit.to_string()
+}
+
+///| What an invite says, and what every later answer about its room is held to.
+pub struct Invite {
+  pub channel_id : String
+  pub link_id : String
+  pub creator_root_id : Bytes
+  pub roster_seq : Int64
+  pub roster_head : Bytes
+  secret : Bytes
+}
+
+pub fn read_invite(token : String) -> Result[Invite, AgentError] {
+  let t = match link_core::decode_chat_token(token) { Ok(t) => t; Err(e) => return Err(refused(e)) }
+  let channel_id = match link_core::bytes_to_uuid(t.channel_id) { Ok(s) => s; Err(m) => return Err(AgentError::Refused(m)) }
+  let link_id = match link_core::bytes_to_uuid(t.link_id) { Ok(s) => s; Err(m) => return Err(AgentError::Refused(m)) }
+  Ok(Invite::{
+    channel_id,
+    link_id,
+    creator_root_id: t.creator_root_id,
+    roster_seq: t.roster_seq,
+    roster_head: t.roster_head,
+    secret: t.secret,
+  })
+}
+
+///| Uses the invite. The same keys, `agent_id` and `created_at_ms` again are the same request, so a retry after an
+///| unknown outcome is safe: keep all four before the first try.
+pub fn redeem_ask(
+  invite : Invite,
+  keys : AgentKeys,
+  agent_id : String,
+  label : String,
+  created_at_ms : Int64,
+) -> Result[Ask, AgentError] {
+  let redeem_key = match link_core::derive_redeem_key(invite.secret) { Ok(k) => k; Err(e) => return Err(refused(e)) }
+  let seed = match link_core::derive_invite_seed(invite.secret) { Ok(k) => k; Err(e) => return Err(refused(e)) }
+  let unsigned = link_core::AgentDelegation::{
+    channel_id: invite.channel_id,
+    link_id: invite.link_id,
+    agent_id,
+    pk_agent_sign: keys.sign_pub,
+    pk_agent_box: keys.box_pub,
+    created_at_ms,
+    sig: Bytes::new(0),
+  }
+  let signed = match link_core::sign_agent_delegation(unsigned, seed) { Ok(d) => d; Err(e) => return Err(refused(e)) }
+  let raw = match link_core::agent_delegation_to_cbor_bytes(signed, false) { Ok(b) => b; Err(e) => return Err(refused(e)) }
+  let body = json_text(json::Json::obj([
+    ("redeem_key_b64", json::Json::str(link_core::b64url_encode(redeem_key))),
+    ("pk_agent_sign", json::Json::str(link_core::b64url_encode(keys.sign_pub))),
+    ("pk_agent_box", json::Json::str(link_core::b64url_encode(keys.box_pub))),
+    ("delegation_b64", json::Json::str(link_core::b64url_encode(raw))),
+    ("delegation_sig_b64", json::Json::str(link_core::b64url_encode(signed.sig))),
+    ("agent_label", json::Json::str(label)),
+  ]))?
+  Ok(Ask::{
+    verb: "POST",
+    target: "/api/v1/links/" + invite.link_id + "/redeem",
+    headers: [("content-type", "application/json")],
+    body: body.to_bytes(),
+  })
+}
+
+///| Whether a member's device let the agent in already. The answer must be about this invite and these keys.
+pub fn redeemed(invite : Invite, keys : AgentKeys, answer : json::Json) -> Result[Bool, AgentError] {
+  if str_field(answer, "link_id")? != invite.link_id || str_field(answer, "channel_id")? != invite.channel_id {
+    return Err(AgentError::Refused("the answer is about another invite"))
+  }
+  if !link_core::ct_bytes_eq(b64_field(answer, "pk_agent_sign")?, keys.sign_pub) ||
+  !link_core::ct_bytes_eq(b64_field(answer, "pk_agent_box")?, keys.box_pub) {
+    return Err(AgentError::Refused("the answer is about another agent's keys"))
+  }
+  match str_field(answer, "state")? {
+    "active" => Ok(true)
+    "pending_redeem" => Ok(false)
+    other => Err(AgentError::Refused("unknown state: " + other))
+  }
+}
