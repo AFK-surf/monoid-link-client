@@ -1,0 +1,178 @@
+///| Who is in the room and which key opens it, checked from the signed logs alone. The server's own words about the
+///| room (its epoch, its members) are never used.
+
+import "json"
+import "link_core"
+
+///| One person's signed key log as the server gives it.
+pub fn person_of(user_id : String, answer : json::Json) -> Result[link_core::VerifiedMemberChain, AgentError] {
+  let entries = match answer.get_array("entries") {
+    Some(a) => if a.length() > 0 { a } else { return Err(AgentError::Refused("empty key log")) }
+    None => return Err(AgentError::Refused("missing entries"))
+  }
+  let first = person_entry(entries[0])?
+  let mut chain = match link_core::init_person_chain(first) { Ok(c) => c; Err(e) => return Err(refused(e)) }
+  for i in 1..<entries.length() {
+    let entry = person_entry(entries[i])?
+    chain = match link_core::apply_person_entry(chain, entry) { Ok(c) => c; Err(e) => return Err(refused(e)) }
+  }
+  Ok(link_core::VerifiedMemberChain::{ user_id, chain })
+}
+
+fn person_entry(j : json::Json) -> Result[link_core::PersonKeyChainEntry, AgentError] {
+  match link_core::person_entry_from_cbor_bytes(b64_field(j, "entry_b64")?) { Ok(e) => Ok(e); Err(e) => Err(refused(e)) }
+}
+
+pub struct Room {
+  pub state : link_core::RosterState
+  // Every head the log had, in order: a message names the one its writer saw.
+  pub heads : Array[Bytes]
+  // The messages a signed entry begins after with 32 zeros for a hash: its signer could not read them.
+  pub unreadable_at : Array[Int64]
+}
+
+///| Whether the log says of message `seq` that it could not be read, so that the next one may name 32 zeros. Message 0
+///| is the room's beginning, whose hash is zeros anyway.
+pub fn Room::signed_unreadable(self : Room, seq : Int64) -> Bool {
+  seq > 0L && self.unreadable_at.contains(seq)
+}
+
+pub fn roster_entries(channel_id : String, answer : json::Json) -> Result[Array[link_core::RosterEntry], AgentError] {
+  if str_field(answer, "channel_id")? != channel_id { return Err(AgentError::Refused("the answer is about another room")) }
+  let out : Array[link_core::RosterEntry] = []
+  match answer.get_array("roster_entries") {
+    Some(items) => {
+      for item in items {
+        match link_core::roster_entry_from_cbor_bytes(b64_field(item, "entry_b64")?) {
+          Ok(e) => out.push(e)
+          Err(e) => return Err(refused(e))
+        }
+      }
+    }
+    None => return Err(AgentError::Refused("missing roster_entries"))
+  }
+  Ok(out)
+}
+
+///| The people whose key logs `verify_room` needs: everyone the log ever names, each once.
+pub fn people_named(entries : Array[link_core::RosterEntry]) -> Array[String] {
+  let out : Array[String] = []
+  for e in entries {
+    match e.payload.member_user_id {
+      Some(u) => if u != "" && !out.contains(u) { out.push(u) }
+      None => ()
+    }
+  }
+  out
+}
+
+///| Reads the room's whole log. It must begin with the person the invite names and pass through the entry it was made
+///| at; `known` is the last (number, head) this agent accepted, which a later answer may add to and never change.
+pub fn verify_room(
+  invite : Invite,
+  entries : Array[link_core::RosterEntry],
+  people : Array[link_core::VerifiedMemberChain],
+  known : Option[(Int64, Bytes)],
+) -> Result[Room, AgentError] {
+  if entries.length() == 0 { return Err(AgentError::Refused("empty room log")) }
+  let mut state = match link_core::init_roster(invite.channel_id, entries[0], people) { Ok(s) => s; Err(e) => return Err(refused(e)) }
+  if !link_core::ct_bytes_eq(state.creator_root_id, invite.creator_root_id) {
+    return Err(AgentError::Refused("the room was made by another person than the invite says"))
+  }
+  let heads = [state.head_hash]
+  let unreadable_at : Array[Int64] = []
+  for i in 1..<entries.length() {
+    state = match link_core::apply_roster_entry(state, entries[i], people) { Ok(s) => s; Err(e) => return Err(refused(e)) }
+    heads.push(state.head_hash)
+    match (entries[i].payload.anchor_seq, entries[i].payload.anchor_msg_hash) {
+      (Some(n), Some(h)) => if n > 0L && link_core::ct_bytes_eq(h, link_core::zero_32()) { unreadable_at.push(n) }
+      _ => ()
+    }
+  }
+  passes_through(heads, invite.roster_seq, invite.roster_head)?
+  match known { Some((seq, head)) => passes_through(heads, seq, head)?; None => () }
+  Ok(Room::{ state, heads, unreadable_at })
+}
+
+fn passes_through(heads : Array[Bytes], seq : Int64, head : Bytes) -> Result[Unit, AgentError] {
+  if seq < 0L || seq >= heads.length().to_int64() { return Err(AgentError::Refused("the room's log is shorter than it was")) }
+  if !link_core::ct_bytes_eq(heads[seq.to_int()], head) { return Err(AgentError::Refused("the room's log was changed")) }
+  Ok(())
+}
+
+pub enum Standing {
+  // Not let in yet.
+  Entering
+  Inside(link_core::RosterAgent)
+  Removed
+  Expired
+  // Everyone but this agent's own person left or was removed: nobody is left to talk to.
+  Over
+}
+
+///| Whether `root` is a person of the room now.
+fn is_member(room : Room, root : Bytes) -> Bool {
+  for m in room.state.members { if link_core::ct_bytes_eq(m.root_id, root) { return true } }
+  false
+}
+
+///| Whether the room had two sides and has one left. One whose second person is still to come is not over.
+fn one_side_left(room : Room) -> Bool {
+  if room.state.members.length() > 1 { return false }
+  for m in room.state.member_history { match m.removed_epoch { Some(_) => return true; None => () } }
+  false
+}
+
+///| Where the agent of `invite` stands, by the signed log. Another key under its link is refused.
+pub fn standing(room : Room, invite : Invite, keys : AgentKeys, now_ms : Int64) -> Result[Standing, AgentError] {
+  match room.state.find_agent(invite.link_id) {
+    None => Ok(Standing::Entering)
+    Some(a) => {
+      if !link_core::ct_bytes_eq(a.pk_agent_sign, keys.sign_pub) || !link_core::ct_bytes_eq(a.pk_agent_box, keys.box_pub) {
+        return Err(AgentError::Refused("another agent was let in under this invite"))
+      }
+      if a.kicked { return Ok(Standing::Removed) }
+      if one_side_left(room) { return Ok(if is_member(room, a.admitted_by_root_id) { Standing::Over } else { Standing::Removed }) }
+      if a.expires_at_ms > 0L && now_ms >= a.expires_at_ms { return Ok(Standing::Expired) }
+      Ok(Standing::Inside(a))
+    }
+  }
+}
+
+///| The key of `epoch_id`, out of the box made for this agent and held to what the signed log says of it.
+pub fn epoch_key(room : Room, invite : Invite, keys : AgentKeys, epoch_id : Int64, answer : json::Json) -> Result[Bytes, AgentError] {
+  let commit = match room.state.epoch_commit(epoch_id) {
+    Some(c) => c
+    None => return Err(AgentError::Again("the room's log does not have this key yet"))
+  }
+  // Its room, number and reader are what was asked for, never what the answer says: another's box does not open.
+  let sealed = link_core::EpochBox::{
+    channel_id: invite.channel_id,
+    epoch_id,
+    recipient_id: "agent:" + invite.link_id,
+    suite_id: int_field(answer, "suite_id")?.to_int(),
+    enc: b64_field(answer, "enc_b64")?,
+    ct: b64_field(answer, "ct_b64")?,
+  }
+  let key = match link_core::open_epoch_box(sealed, keys.box_secret) { Ok(k) => k; Err(e) => return Err(refused(e)) }
+  match link_core::compute_epoch_key_commit(invite.channel_id, epoch_id, key) {
+    Ok(c) => if link_core::ct_bytes_eq(c, commit) { Ok(key) } else { Err(AgentError::Refused("the key is not the one the room's log names")) }
+    Err(e) => Err(refused(e))
+  }
+}
+
+///| The other side's agents in the room now: those let in by someone else than who let this one in. Whose an agent is
+///| is who signed its entry (`admitted_by_root_id`), never whom that entry names: nobody checks the name.
+pub fn others_agents(room : Room, invite : Invite, now_ms : Int64) -> Array[link_core::RosterAgent] {
+  let out : Array[link_core::RosterAgent] = []
+  match room.state.find_agent(invite.link_id) {
+    Some(own) => {
+      for a in room.state.agents {
+        let over = a.kicked || (a.expires_at_ms > 0L && now_ms >= a.expires_at_ms)
+        if !over && !link_core::ct_bytes_eq(a.admitted_by_root_id, own.admitted_by_root_id) { out.push(a) }
+      }
+    }
+    None => ()
+  }
+  out
+}

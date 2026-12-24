@@ -1,0 +1,206 @@
+///| Reading a room: every message opened, checked against the signed log and chained to the one before it.
+
+import "json"
+import "link_core"
+
+///| The last message taken in: its number and hash. The next one must name that hash.
+///|
+///| What did not open has none: 32 zeros when nobody can have one (the key the log names does not open it, or whoever
+///| let this agent in signed so), no bytes when only this agent cannot tell, having no key to it.
+pub struct Cursor {
+  pub seq : Int64
+  pub hash : Bytes
+}
+
+fn Cursor::hash_known(self : Cursor) -> Bool {
+  self.hash.length() == 32 && (self.seq == 0L || !link_core::ct_bytes_eq(self.hash, link_core::zero_32()))
+}
+
+///| Where this agent begins: right after the message its admission names. Nothing from before is readable to it.
+pub fn first_cursor(self_agent : link_core::RosterAgent) -> Cursor {
+  Cursor::{ seq: self_agent.anchor_seq, hash: self_agent.anchor_msg_hash }
+}
+
+pub struct Message {
+  pub seq : Int64
+  // Its hash: `Cursor { seq, hash }` is where reading goes on once it was taken in.
+  pub hash : Bytes
+  // Whose words these are, by the signed log: a person, or the person whose agent wrote them.
+  pub user_id : String
+  pub by_agent : Bool
+  // Written by the side that let this agent in, its own person's or another agent of theirs.
+  pub own_side : Bool
+  // This agent's own message: it moves the reading on and is never shown to it as new.
+  pub mine : Bool
+  pub client_msg_id : String
+  // The name an agent gave itself, cleaned: a claim, never a proof of who it is.
+  pub label : Option[String]
+  // As a person sees it: nothing hidden from them is told to an agent.
+  pub text : String
+  pub sent_at_ms : Int64
+}
+
+pub struct Page {
+  pub messages : Array[Message]
+  // Messages that did not open, do not follow the one before them, or whose writer or place in the room's log does not
+  // check out. They are told as a number, never shown, and never stop the reading: anyone in the room can write one.
+  pub unreadable : Int
+  pub cursor : Cursor
+  pub has_more : Bool
+}
+
+///| No bytes for a field that is not there or not base64url. A message's writer chose everything in it but the number and
+///| the epoch, and the server takes it as it comes: what is badly written there makes this one message unreadable, never
+///| the answer it is in. (A bad `sender_tag` not even that: it is for the server alone, and nothing here looks at it.)
+fn bytes_or_none(j : json::Json, key : String) -> Bytes { match b64_field(j, key) { Ok(b) => b; Err(_) => Bytes::new(0) } }
+
+fn rows_after(invite : Invite, after_seq : Int64, answer : json::Json) -> Result[Array[link_core::EnvelopeRecord], AgentError] {
+  let items = match answer.get_array("tail") { Some(a) => a; None => return Err(AgentError::Refused("missing tail")) }
+  let out : Array[link_core::EnvelopeRecord] = []
+  for item in items {
+    let seq = int_field(item, "seq")?
+    if seq > after_seq {
+      out.push(link_core::EnvelopeRecord::{
+        channel_id: invite.channel_id,
+        seq,
+        epoch_id: int_field(item, "epoch_id")?,
+        sender_tag: bytes_or_none(item, "sender_tag"),
+        client_msg_id: item.get_str("client_msg_id").unwrap_or(""),
+        nonce: bytes_or_none(item, "nonce_b64"),
+        ct: bytes_or_none(item, "ct_b64"),
+      })
+    }
+  }
+  Ok(out)
+}
+
+fn key_of(keys : Array[(Int64, Bytes)], epoch_id : Int64) -> Option[Bytes] {
+  for k in keys { if k.0 == epoch_id { return Some(k.1) } }
+  None
+}
+
+///| The keys `read_page` needs for this answer and does not have.
+pub fn keys_missing(invite : Invite, cursor : Cursor, keys : Array[(Int64, Bytes)], answer : json::Json) -> Result[Array[Int64], AgentError] {
+  let out : Array[Int64] = []
+  for r in rows_after(invite, cursor.seq, answer)? {
+    let e = r.epoch_id
+    match key_of(keys, e) { Some(_) => (); None => if !out.contains(e) { out.push(e) } }
+  }
+  Ok(out)
+}
+
+///| Takes in one answer of the messages after `cursor`. `Again` when it runs ahead of `room`, `people` or `keys`: read
+///| the log, everyone's key logs and the missing keys, then give the same answer again. `log_read_since`: the room's log
+///| and everyone's key logs were read after this answer came, so an entry a message names and the log does not have is
+///| made up, and one whose writer does not check out is false. (A person's new device is in their own key log alone.) A
+///| key given with no bytes is one whose box does not open: the messages under it are counted as unreadable.
+pub fn read_page(
+  invite : Invite,
+  room : Room,
+  people : Array[link_core::VerifiedMemberChain],
+  keys : Array[(Int64, Bytes)],
+  cursor : Cursor,
+  answer : json::Json,
+  log_read_since~ : Bool = false,
+) -> Result[Page, AgentError] {
+  let own_root = match room.state.find_agent(invite.link_id) {
+    Some(a) => a.admitted_by_root_id
+    None => return Err(AgentError::Again("not in the room yet"))
+  }
+  let messages : Array[Message] = []
+  let mut unreadable = 0
+  let mut at = cursor
+  for r in rows_after(invite, cursor.seq, answer)? {
+    if r.seq != at.seq + 1L { return Err(AgentError::Again("a message is missing before " + r.seq.to_string())) }
+    if r.epoch_id > room.state.current_epoch { return Err(AgentError::Again("the room's log is behind its messages")) }
+    let key = match key_of(keys, r.epoch_id) {
+      Some(k) => k
+      None => return Err(AgentError::Again("no key for epoch " + r.epoch_id.to_string()))
+    }
+    let (inner, hash) = match opened(key, r) {
+      Some(x) => x
+      None => {
+        unreadable = unreadable + 1
+        at = Cursor::{ seq: r.seq, hash: if key.length() == 32 { link_core::zero_32() } else { Bytes::new(0) } }
+        continue
+      }
+    }
+    // After one that did not open there is nothing to compare with: it was counted already.
+    let follows = !at.hash_known() || link_core::ct_bytes_eq(inner.prev_channel_msg_hash, at.hash) ||
+    (room.signed_unreadable(at.seq) && link_core::ct_bytes_eq(inner.prev_channel_msg_hash, link_core::zero_32()))
+    at = Cursor::{ seq: r.seq, hash }
+    if !follows {
+      unreadable = unreadable + 1
+      continue
+    }
+    let checked = link_core::verify_envelope_historical(
+      invite.channel_id, r.epoch_id, r.client_msg_id, inner, room.state, people,
+    )
+    match checked {
+      Err(_) => {
+        if !log_read_since { return Err(AgentError::Again("a message was written with a key of its writer not read yet")) }
+        unreadable = unreadable + 1
+        continue
+      }
+      Ok(_) => ()
+    }
+    if !known_head(room, inner.roster_head_hash) {
+      if !log_read_since { return Err(AgentError::Again("a message was written after an entry of the room's log not read yet")) }
+      unreadable = unreadable + 1
+      continue
+    }
+    match message_of(invite, room, own_root, r.seq, hash, inner) {
+      Some(m) => messages.push(m)
+      None => ()
+    }
+  }
+  let has_more = match answer.get("has_more") { Some(json::Json::Bool(b)) => b; _ => false }
+  Ok(Page::{ messages, unreadable, cursor: at, has_more })
+}
+
+fn opened(key : Bytes, r : link_core::EnvelopeRecord) -> Option[(link_core::EnvelopeInner, Bytes)] {
+  if key.length() != 32 { return None }
+  let raw = match link_core::open_envelope_bytes(key, r) { Ok(b) => b; Err(_) => return None }
+  let inner = match link_core::envelope_inner_from_cbor_bytes(raw) { Ok(i) => i; Err(_) => return None }
+  match link_core::envelope_inner_hash(inner) { Ok(h) => Some((inner, h)); Err(_) => None }
+}
+
+fn known_head(room : Room, head : Bytes) -> Bool {
+  for h in room.heads { if link_core::ct_bytes_eq(h, head) { return true } }
+  false
+}
+
+///| None for what is no talk between people and agents (`msg_type` other than text).
+fn message_of(invite : Invite, room : Room, own_root : Bytes, seq : Int64, hash : Bytes, inner : link_core::EnvelopeInner) -> Option[Message] {
+  match inner.msg_type { link_core::MsgType::Text => (); _ => return None }
+  // An agent's person is the one who signed its entry in the log, never whom that entry or its message names.
+  let (root, by_agent) = match inner.sender_kind {
+    link_core::SenderKind::Agent => match room.state.find_agent_in_epoch(inner.sender_id, inner.epoch_id) {
+      Some(a) => (a.admitted_by_root_id, true)
+      None => return None
+    }
+    _ => (inner.sender_root_id, false)
+  }
+  let said = link_core::decode_structured_message(inner.body_json)
+  let label = match said.agent_label {
+    Some(l) => if by_agent { let c = link_core::clean_join_text(l); if c == "" { None } else { Some(c) } } else { None }
+    None => None
+  }
+  Some(Message::{
+    seq,
+    hash,
+    user_id: user_of(room, root),
+    by_agent,
+    own_side: link_core::ct_bytes_eq(root, own_root),
+    mine: by_agent && inner.sender_id == invite.link_id,
+    client_msg_id: inner.client_msg_id,
+    label,
+    text: link_core::clean_message_text(said.text),
+    sent_at_ms: inner.created_at_ms,
+  })
+}
+
+fn user_of(room : Room, root : Bytes) -> String {
+  for m in room.state.member_history { if link_core::ct_bytes_eq(m.root_id, root) { return m.user_id } }
+  ""
+}

@@ -11,6 +11,7 @@ Client-only repository rules for `monoid-link-client`.
 ## Architecture Rules
 
 - Keep `packages/link_core` pure: no `World`, no global mutable state, no closures in verification paths, and no floating-point arithmetic in clock or counter logic (use integer `Int64` milliseconds).
+- Keep `packages/link_agent` pure too: the caller has the network, the clock, the randomness and the storage. It takes crypto and roster checks from `link_core` and never makes its own.
 - Keep all domain separation tags unchanged unless the wire version is intentionally bumped.
 - Keep `DEFAULT_SERVER_URL`, `OFFICIAL_SERVICE_ID`, and `official_server_urls()` defined once in `packages/link_core/src/collab.pion` (re-exported by `packages/link_ui/src/default_server.pion`), and do not reintroduce `relay.monoid.link`.
 - Never weaken local verification checks, `0600` file-permission checks, or fail-closed error handling for corrupt local state.

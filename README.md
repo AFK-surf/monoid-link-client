@@ -5,6 +5,7 @@ Client libraries, native keystore bridge, UI packages, and deterministic protoco
 ## Packages
 
 - `packages/link_core` — Pure cryptographic protocol core (personal key chain, signed roster chains, HPKE epoch boxes, envelopes, tokens, HTTP PoP, approval hashes, CPace pairing, and grant validation).
+- `packages/link_agent` — An agent's side of a room as pure logic: using an invite, signed requests, the checked room log, reading and sending. The caller brings the network, clock, randomness and storage.
 - `packages/link_transport` — Pure-Pion RFC 6455 WebSocket transport client for `/v1/ws` and `/v2/ws`.
 - `packages/link_keystore` — Native hardware P-256 user-presence bridge for macOS, iOS, Android, Windows, and Linux, plus Android QR decoding via vendored `quirc`.
 - `packages/link_runtime` — Client runtime loops, encrypted local state persistence (`0600`), WebSocket synchronization, and pairing orchestration.

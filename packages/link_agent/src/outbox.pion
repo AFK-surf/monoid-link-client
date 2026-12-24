@@ -1,0 +1,131 @@
+///| Sending: a message is kept before its first try, and sealed again only once the server says it does not have it.
+
+import "json"
+import "link_core"
+
+///| What to say, kept by the caller before anything is sent. `client_msg_id` is what makes it one message however
+///| often it is tried; `sender_seq` only ever rises for one agent.
+pub struct Draft {
+  pub client_msg_id : String
+  pub sender_seq : Int64
+  pub text : String
+  pub label : String
+  pub created_at_ms : Int64
+}
+
+///| One sealed form of a draft, kept too before it is sent: an unknown outcome is asked again with these very bytes.
+pub struct Sealed {
+  pub client_msg_id : String
+  pub body : String
+}
+
+///| Seals `draft` right after `tail`, the last message taken in. `nonce` is 24 fresh random bytes for each sealing.
+pub fn seal(
+  invite : Invite,
+  room : Room,
+  keys : AgentKeys,
+  key : Bytes,
+  tail : Cursor,
+  draft : Draft,
+  now_ms : Int64,
+  nonce : Bytes,
+) -> Result[Sealed, AgentError] {
+  let own = match standing(room, invite, keys, now_ms)? {
+    Standing::Inside(a) => a
+    Standing::Entering => return Err(AgentError::Again("not in the room yet"))
+    Standing::Removed => return Err(AgentError::Gone("revoked"))
+    Standing::Expired => return Err(AgentError::Gone("expired"))
+    Standing::Over => return Err(AgentError::Gone("peer_gone"))
+  }
+  match link_core::check_epoch_send_allowed(room.state, now_ms) {
+    Ok(_) => ()
+    Err(_) => return Err(AgentError::Again("an agent whose time is up is still to be taken out of the room"))
+  }
+  let commit = match link_core::compute_epoch_key_commit(invite.channel_id, room.state.current_epoch, key) {
+    Ok(c) => c
+    Err(e) => return Err(refused(e))
+  }
+  match room.state.epoch_commit(room.state.current_epoch) {
+    Some(c) => if !link_core::ct_bytes_eq(c, commit) { return Err(AgentError::Again("the key is not the room's current one")) }
+    None => return Err(AgentError::Refused("the room's log names no current key"))
+  }
+  let prev = if tail.hash.length() == 32 {
+    tail.hash
+  } else if room.signed_unreadable(tail.seq) {
+    link_core::zero_32()
+  } else {
+    // Zeros here would read as out of order to those who can open it.
+    return Err(AgentError::Again("the last message cannot be read here, so nothing can be said to follow it"))
+  }
+  let inner = link_core::EnvelopeInner::{
+    proto_v: link_core::proto_version,
+    channel_id: invite.channel_id,
+    epoch_id: room.state.current_epoch,
+    roster_head_hash: room.state.head_hash,
+    prev_channel_msg_hash: prev,
+    sender_kind: link_core::SenderKind::Agent,
+    sender_root_id: own.admitted_by_root_id,
+    sender_id: invite.link_id,
+    via_link_id: Some(invite.link_id),
+    sender_seq: draft.sender_seq,
+    client_msg_id: draft.client_msg_id,
+    msg_type: link_core::MsgType::Text,
+    body_json: link_core::encode_structured_message(link_core::StructuredMessage::{
+      kind: link_core::MessageKind::Message,
+      text: draft.text,
+      agent_label: if draft.label == "" { None } else { Some(draft.label) },
+    }),
+    created_at_ms: draft.created_at_ms,
+    sig: Bytes::new(0),
+  }
+  let (record, _) = match link_core::sign_and_seal_envelope(key, nonce, inner, keys.sign_seed) {
+    Ok(r) => r
+    Err(e) => return Err(refused(e))
+  }
+  let body = json_text(json::Json::obj([
+    ("expected_epoch_id", json::Json::int(record.epoch_id)),
+    ("expected_roster_seq", json::Json::int(room.state.roster_seq)),
+    ("expected_tail_seq", json::Json::int(tail.seq)),
+    ("sender_tag", json::Json::str(link_core::b64url_encode(record.sender_tag))),
+    ("client_msg_id", json::Json::str(record.client_msg_id)),
+    ("nonce_b64", json::Json::str(link_core::b64url_encode(record.nonce))),
+    ("ct_b64", json::Json::str(link_core::b64url_encode(record.ct))),
+  ]))?
+  Ok(Sealed::{ client_msg_id: draft.client_msg_id, body })
+}
+
+pub fn send_target(invite : Invite) -> String {
+  room_target(invite) + "/envelopes"
+}
+
+pub enum Sent {
+  // In the room.
+  Done
+  // Not in the room, which moved on meanwhile: read it to its end, seal the same draft again and send that.
+  SealAgain
+  // Unknown or not now: send the same sealed bytes again, later.
+  SameAgain(String)
+  // Not sent, and trying again does not help until the other side comes in.
+  PeerNotIn
+  // Out of the room for good.
+  Out(String)
+  // Never taken by this server as it is.
+  Failed(String)
+}
+
+///| What the server's answer to a sealed message means. No answer at all is `SameAgain`.
+pub fn sent_of(status : Int, body : String) -> Sent {
+  if status == 409 {
+    let code = match json::parse(body) { Ok(j) => j.get_str("code").unwrap_or(""); Err(_) => "" }
+    // `idempotency_conflict`: an earlier sealing of this same draft is in the room already.
+    if code == "idempotency_conflict" { return Sent::Done }
+    if code == "conflict" || code == "stale_tail" { return Sent::SealAgain }
+  }
+  match answer_of(status, body) {
+    Ok(_) => Sent::Done
+    Err(AgentError::Waiting) => Sent::PeerNotIn
+    Err(AgentError::Gone(m)) => Sent::Out(m)
+    Err(AgentError::Again(m)) => Sent::SameAgain(m)
+    Err(AgentError::Refused(m)) => Sent::Failed(m)
+  }
+}
