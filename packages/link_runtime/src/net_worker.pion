@@ -326,6 +326,8 @@ pub enum FetchOpError {
   NotFound(String)
   Forbidden(String)
   Integrity(String)
+  /// The relay gave this device a box that does not open, or holds another key than the signed list commits to.
+  BadBox(String)
   Other(Int, String)
 }
 
@@ -348,6 +350,7 @@ fn fetch_op_error_msg(e : FetchOpError) -> String {
     FetchOpError::NotFound(m) => m
     FetchOpError::Forbidden(m) => m
     FetchOpError::Integrity(m) => m
+    FetchOpError::BadBox(m) => m
     FetchOpError::Other(_, m) => m
   }
 }
@@ -665,29 +668,42 @@ fn fetch_missing_device_epoch_key_typed_native(
     body_json: "",
   })
   if !should_commit_http_status(st) {
-    return Err(classify_http_fetch_error(st, body))
+    return Err(match classify_http_fetch_error(st, body) {
+      // (only the relay's own word says there is none)
+      FetchOpError::NotFound(m) if parse_error_code(body) != "not_found" => FetchOpError::Other(st, m)
+      e => e
+    })
   }
   let bj = match json_parse_or_err(body) {
     Ok(j) => j
     Err(e) => return Err(FetchOpError::Integrity(e))
   }
-  let enc = match b64url_decode(bj.get_str("enc_b64").unwrap_or("")) {
-    Ok(b) => b
-    Err(e) => return Err(FetchOpError::Integrity(e))
+  match (bj.get_str("enc_b64"), bj.get_str("ct_b64")) {
+    (Some(enc), Some(ct)) => match open_my_box_native(channel_id, epoch_id, recipient_id, sk_device_box, enc, ct, expected_commit) {
+      Ok(k) => Ok(k)
+      // (what the relay holds for me is no key of this chat, and asking again changes nothing)
+      Err(e) => Err(if expected_commit is Some(_) { FetchOpError::BadBox(e) } else { FetchOpError::Integrity(e) })
+    }
+    _ => Err(FetchOpError::Integrity("epoch box response is not one"))
   }
-  let ct = match b64url_decode(bj.get_str("ct_b64").unwrap_or("")) {
-    Ok(b) => b
-    Err(e) => return Err(FetchOpError::Integrity(e))
-  }
-  let k_ep = match open_epoch_box_native(channel_id, epoch_id, recipient_id, sk_device_box, enc, ct) {
-    Ok(k) => k
-    Err(e) => return Err(FetchOpError::Integrity(e))
-  }
+}
+
+/// The key in a box made for this device, if it is the one the signed list commits to.
+fn open_my_box_native(
+  channel_id : String,
+  epoch_id : Int64,
+  recipient_id : String,
+  sk_device_box : Bytes,
+  enc_b64 : String,
+  ct_b64 : String,
+  expected_commit : Option[Bytes],
+) -> Result[Bytes, String] {
+  let k_ep = open_epoch_box_native(channel_id, epoch_id, recipient_id, sk_device_box, b64url_decode(enc_b64)?, b64url_decode(ct_b64)?)?
   match verify_epoch_key_commit_str(channel_id, epoch_id, k_ep, expected_commit) {
     Ok(_) => Ok(k_ep)
     Err(e) => {
       wipe_bytes(k_ep)
-      Err(FetchOpError::Integrity(e))
+      Err(e)
     }
   }
 }
@@ -763,12 +779,17 @@ fn fetch_all_envelopes_native(
 /// key of its epoch is the one the signed list commits to, and still it does not open or is not in the right form).
 /// None when that cannot be said: the relay did not answer, or there is no such key here. Never zeros then, as a reader
 /// that can open the message would take the next one as out of order.
+///
+/// `past_bad_box` (removing an AI or a person, which changes the key): zeros too when this device was in the chat then, by
+/// the list just read, and was given no box for that epoch, or one that certainly holds no such key. Else whoever made
+/// the boxes could never be removed. Once somebody signed that change, the next message says zeros as well.
 fn fetch_tail_envelope_hash_native(
   world : World,
   cfg : RelayConfig,
   channel_id : String,
   target_seq : Int64,
   fallback_k_epoch : Bytes,
+  past_bad_box~ : Bool = false,
 ) -> Option[Bytes] {
   if target_seq <= 0L {
     return None
@@ -817,6 +838,9 @@ fn fetch_tail_envelope_hash_native(
     Ok((_, r)) => r
     Err(_) => return None
   }
+  if signed_unread_native(roster, target_seq) {
+    return Some(zeros(32))
+  }
   let commit = roster.epoch_commit(ep)
   for k in tries {
     if verify_epoch_key_commit_str(channel_id, ep, k, commit) is Ok(_) {
@@ -839,7 +863,7 @@ fn fetch_tail_envelope_hash_native(
     return None
   }
   // (what this gives is the key the list commits to, or nothing)
-  match fetch_missing_device_epoch_key_native(world, cfg, channel_id, ep, dev_id, sk_box, commit) {
+  match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, commit) {
     Ok(k) => {
       let _ = save_channel_epoch_key_only_native(world, cfg.home_dir, channel_id, ep, k)
       match tail_message_hash_native(item, channel_id, k) {
@@ -847,8 +871,29 @@ fn fetch_tail_envelope_hash_native(
         None => Some(zeros(32))
       }
     }
+    Err(FetchOpError::BadBox(_)) if past_bad_box => Some(zeros(32))
+    Err(FetchOpError::NotFound(_)) if past_bad_box && was_user_member_in_epoch_native(roster, load_auth_user_id_native(world, cfg.home_dir), ep) => Some(zeros(32))
     Err(_) => None
   }
+}
+
+/// Whether the signed list has a change whose signer could not read message `seq`, the last one then: the message after
+/// it may say zeros in place of its hash.
+fn signed_unread_native(roster : VerifiedRoster, seq : Int64) -> Bool {
+  if seq <= 0L {
+    return false
+  }
+  for m in roster.moves {
+    if m.anchor == seq && m.anchor_hash.length() == 32 && is_all_zero(m.anchor_hash) {
+      return true
+    }
+  }
+  false
+}
+
+/// Whether what a message says of the one before it does not hold: `last` is that one's hash.
+fn out_of_order_native(roster : VerifiedRoster, seq : Int64, says : Bytes, last : Bytes) -> Bool {
+  !bytes_eq(says, last) && !(says.length() == 32 && is_all_zero(says) && signed_unread_native(roster, seq - 1L))
 }
 
 /// The hash of what `item` holds, if `k` opens it and it is a message.
@@ -889,6 +934,7 @@ fn resolve_channel_tail_anchor_native(
   cfg : RelayConfig,
   channel_id : String,
   info_j : json::Json,
+  past_bad_box~ : Bool = false,
 ) -> Result[(Int64, Bytes, Int64), String] {
   let next_seq_srv = info_j.get_i64("next_seq").unwrap_or(1L)
   let srv_tail = if next_seq_srv > 1L { next_seq_srv - 1L } else { 0L }
@@ -904,7 +950,7 @@ fn resolve_channel_tail_anchor_native(
     }
     None => ()
   }
-  match fetch_tail_envelope_hash_native(world, cfg, channel_id, srv_tail, Bytes::new(0)) {
+  match fetch_tail_envelope_hash_native(world, cfg, channel_id, srv_tail, Bytes::new(0), past_bad_box=past_bad_box) {
     Some(h) => Ok((srv_tail, h, prev_ss))
     None => Err("failed to resolve tail envelope hash at seq " + srv_tail.to_string())
   }
@@ -1209,131 +1255,6 @@ fn str_in_array(arr : Array[String], needle : String) -> Bool {
     }
   }
   false
-}
-
-/// Single-transaction `agent.kick` (for each link ID) + `epoch.rotate` to `Epoch N+1`.
-/// Returns `(new_epoch, new_k_epoch, new_roster_seq, rot_hash, anchor_seq, anchor_hash)`.
-/// `not_in_yet`: the one link is an invite nobody took up. The list has no such AI to kick, so the entry only changes the
-/// key (`epoch.rotate`), and the relay withdraws the invite with it.
-fn kick_and_rotate_agents_native(
-  world : World,
-  cfg : RelayConfig,
-  channel_id : String,
-  kick_link_ids : Array[String],
-  info_j : json::Json,
-  roster : VerifiedRoster,
-  emit : (link_ui::Ev) -> Unit,
-  not_in_yet~ : Bool = false,
-) -> Result[(Int64, Bytes, Int64, Bytes, Int64, Bytes), String] {
-  if kick_link_ids.length() == 0 {
-    return Err("no link IDs specified for kick rotation")
-  }
-  let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
-    Ok(Some(j)) => j
-    _ => return Err("缺少本地身份文件 identity.json，无法执行断开轮换")
-  }
-  let dev = id.get("device").unwrap_or(json::Json::null())
-  let dev_id = dev.get_str("device_id").unwrap_or("")
-  let sk_sign = b64url_decode(id.get_str("sk_device_sign").unwrap_or(""))?
-  let root_id = b64url_decode(id.get_str("root_id").unwrap_or(""))?
-  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
-  let user_kcs = collect_channel_member_keychains_native(roster)?
-  let actor_kc_seq = find_keychain_head_seq_native(user_kcs, my_uid)?
-  let cur_epoch = roster.current_epoch
-  let new_epoch = cur_epoch + kick_link_ids.length().to_int64()
-  let now_ms = clock_now_ms(world)
-  let (anchor_seq, anchor_hash, prev_sender_seq) = resolve_channel_tail_anchor_native(world, cfg, channel_id, info_j)?
-  let new_k_epoch = random_bytes_or_err(world, 32)?
-  let entries_json : Array[json::Json] = []
-  let mut prev_hash = roster.head_hash
-  let mut cur_rseq = roster.roster_seq
-  let mut sim_state = roster.core_roster
-  for ki in 0..<kick_link_ids.length() {
-    let ep_i = cur_epoch + 1L + ki.to_int64()
-    let is_last = ki + 1 == kick_link_ids.length()
-    let k_i = if is_last {
-      new_k_epoch
-    } else {
-      match random_bytes_or_err(world, 32) {
-        Ok(b) => b
-        Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
-      }
-    }
-    let commit_i = match compute_epoch_key_commit_str(channel_id, ep_i, k_i) {
-      Ok(c) => {
-        if !is_last { wipe_bytes(k_i) }
-        c
-      }
-      Err(e) => {
-        if !is_last { wipe_bytes(k_i) }
-        wipe_bytes(new_k_epoch)
-        return Err(e)
-      }
-    }
-    let kick_payload = RosterPayload::{
-      ..roster_payload_empty(),
-      link_id: if not_in_yet { "" } else { kick_link_ids[ki] },
-      anchor_seq: Some(anchor_seq),
-      anchor_msg_hash: Some(anchor_hash),
-      epoch_key_commit: Some(commit_i),
-    }
-    let (kick_json, kick_hash) = match build_signed_roster_entry_native(
-      dev_id, "device", root_id, actor_kc_seq, sk_sign, channel_id, now_ms, ep_i, if not_in_yet { "epoch.rotate" } else { "agent.kick" }, kick_payload, prev_hash, cur_rseq + 1L,
-    ) {
-      Ok(p) => p
-      Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
-    }
-    sim_state = match dry_run_apply_roster_state(sim_state, kick_json, roster.member_chains) {
-      Ok(st) => st
-      Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
-    }
-    entries_json.push(kick_json)
-    prev_hash = kick_hash
-    cur_rseq = cur_rseq + 1L
-  }
-  let rot_hash = prev_hash
-  let keep_agents : Array[(String, Bytes)] = []
-  if roster.channel_kind != "app_audit" {
-    for i in 0..<roster.active_agents.length() {
-      let ag = roster.active_agents[i]
-      if !str_in_array(kick_link_ids, ag.link_id) {
-        keep_agents.push((ag.link_id, ag.pk_agent_box))
-      }
-    }
-  }
-  let include_apps = roster_include_apps_native(roster)
-  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, user_kcs, "", keep_agents, include_apps) {
-    Ok(b) => b
-    Err(e) => {
-      wipe_bytes(new_k_epoch)
-      return Err("生成新密钥失败：" + e)
-    }
-  }
-  let body = json_stringify_or_empty(json::Json::obj([
-    ("expected_epoch_id", json::Json::int(cur_epoch)),
-    ("roster_entries", json::Json::arr(entries_json)),
-    ("epoch_boxes", json::Json::arr(boxes)),
-  ]))
-  let path = "/api/v1/channels/" + channel_id + "/links/" + kick_link_ids[0] + "/disconnect"
-  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "POST", path, body)
-  let (st, resp_body) = execute_relay_request_pop(
-    world,
-    cfg,
-    link_ui::HttpRequestSpec::{ method: "POST", path: path, body_json: body },
-    pop,
-  )
-  if !should_commit_http_status(st) {
-    wipe_bytes(new_k_epoch)
-    return Err("断开链接失败：" + format_http_error_short(st, resp_body))
-  }
-  let _ = advance_channel_chain_tail_native(
-    world, cfg.home_dir, channel_id, new_epoch, new_k_epoch, cur_rseq, rot_hash, anchor_seq, anchor_hash, prev_sender_seq,
-  )
-  let _ = save_channel_creator_root_native(world, cfg.home_dir, channel_id, roster.creator_root_id)
-  for ki in 0..<kick_link_ids.length() {
-    emit(link_ui::Ev::LinkDisconnected(kick_link_ids[ki]))
-  }
-  Ok((new_epoch, new_k_epoch, cur_rseq, rot_hash, anchor_seq, anchor_hash))
 }
 
 pub fn encode_human_structured_message(text : String) -> String {
@@ -1957,6 +1878,8 @@ struct ChannelSyncOutput {
   ais : Array[RoomAi]
   people : Array[RoomPerson]
   roster_read : Bool
+  /// What ended the chat, in words (empty: it goes on).
+  over : String
   trust_alert : Bool
   trust_detail : String
   fork_alert : Bool
@@ -1982,7 +1905,7 @@ fn unreadable_message_native(channel_id : String, seq : Int64, epoch_id : Int64)
     attribution: "系统",
     body: "1 条读不了",
     sent_at_ms: 0L,
-    join_divider_before: "",
+    row: 0L,
     speaker_role: link_ui::SpeakerRole::SystemNote,
     speaker_name: "系统",
     agent_status_tag: "",
@@ -2008,9 +1931,11 @@ fn sync_channel_from_seq_native(
   let mut integrity_detail = ""
   let mut alert_count = 0
 
-  let (info_j, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
+  let (info_j, roster) = match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
     Ok(pair) => pair
-    Err(e) => {
+    Err(fault) => {
+      let over = if fault is FetchOpError::NotFound(_) { over_when_out_native(world, cfg, channel_id) } else { "" }
+      let e = fetch_op_error_msg(fault)
       return ChannelSyncOutput::{
         messages: msgs,
         approvals: approvals,
@@ -2020,11 +1945,12 @@ fn sync_channel_from_seq_native(
         ais: [],
         people: [],
         roster_read: false,
+        over: over,
         trust_alert: false,
         trust_detail: "",
-        fork_alert: true,
+        fork_alert: over.length() == 0,
         gap_alert: false,
-        integrity_detail: e,
+        integrity_detail: if over.length() == 0 { e } else { "" },
       }
     }
   }
@@ -2040,6 +1966,7 @@ fn sync_channel_from_seq_native(
   let people = room_people_native(roster, info_j.get_array("members_meta").unwrap_or([]), kept_names)
   keep_room_names_native(world, cfg.home_dir, channel_id, people, kept_names)
   let ais = room_ais_native(channel_id, roster, people, my_root_cached)
+  let over = over_line_native(roster, people, my_root_cached)
   let ch_opt = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) { Ok(v) => v; Err(_) => None }
 
   let epoch_keys : Array[(Int64, Bytes)] = []
@@ -2104,6 +2031,7 @@ fn sync_channel_from_seq_native(
         ais: ais,
         people: people,
         roster_read: true,
+        over: over,
         trust_alert: trust_alert,
         trust_detail: trust_detail,
         fork_alert: fork_alert,
@@ -2133,10 +2061,8 @@ fn sync_channel_from_seq_native(
   let mut last_seq_seen = after_seq
   let verified_hashes : Array[(Int64, Bytes)] = []
   let read_at_ms = clock_now_ms(world)
-  // What AIs call themselves in their messages; the AIs that came, by the message they came before.
+  // What AIs call themselves in their messages.
   let ai_labels : Array[(String, String)] = []
-  let came : Array[(Int, RoomAi)] = []
-  let told_ais : Array[String] = []
   // The last one read was one nobody can read: progress is kept past it, with no hash.
   let mut at_unreadable = false
   // The signed list as last read: read once more when a message names one this device does not know.
@@ -2193,7 +2119,7 @@ fn sync_channel_from_seq_native(
                 match read {
                   Ok(_) if names_unknown_list_native(read, list) => unreadable = true
                   Ok(inner) => {
-                    if have_baseline && expected_seq == seq && seq > 1L && !bytes_eq(inner.prev_channel_msg_hash, last_hash) {
+                    if have_baseline && expected_seq == seq && seq > 1L && out_of_order_native(list, seq, inner.prev_channel_msg_hash, last_hash) {
                       alert_count = alert_count + 1
                       fork_alert = true
                       integrity_detail = "FORK_ALERT: prev_channel_msg_hash mismatch at seq " + seq.to_string()
@@ -2367,13 +2293,6 @@ fn sync_channel_from_seq_native(
                         }
                       }
                     }
-                    for a in ais {
-                      if ai_came_before_native(a, e_id, from_epoch, after_seq) &&
-                        was_user_member_in_epoch_native(roster, my_uid, a.epoch) && !str_in_array(told_ais, a.link_id) {
-                        told_ais.push(a.link_id)
-                        came.push((msgs.length(), a))
-                      }
-                    }
                     msgs.push(link_ui::ChatMessage::{
                       channel_id: channel_id,
                       seq: seq,
@@ -2382,7 +2301,7 @@ fn sync_channel_from_seq_native(
                       attribution: sp_name,
                       body: strip_bidi_and_controls(display_body),
                       sent_at_ms: if sig_verified { said_at_native(inner.created_at_ms, read_at_ms) } else { 0L },
-                      join_divider_before: "",
+                      row: 0L,
                       speaker_role: sp_role,
                       speaker_name: sp_name,
                       agent_status_tag: agent_status_tag,
@@ -2418,20 +2337,9 @@ fn sync_channel_from_seq_native(
     expected_seq = seq + 1L
   }
 
-  for c in came {
-    let (at, a) = c
-    let mut said = ""
-    for l in ai_labels {
-      if l.0 == a.link_id && said.length() == 0 {
-        said = l.1
-      }
-    }
-    if a.mine && said.length() == 0 {
-      said = match my_invite_native(world, cfg.home_dir, channel_id, a.link_id) { Some((lbl, _)) => lbl; None => "" }
-    }
-    let line = link_ui::whose_ai(a.mine, a.owner, ai_name_native(said, people)) + " 来了"
-    let above = msgs[at].join_divider_before
-    msgs[at] = link_ui::ChatMessage::{ ..msgs[at], join_divider_before: if above.length() > 0 { above + "，" + line } else { line } }
+  let ai_names = ai_names_native(world, cfg.home_dir, channel_id, ais, ai_labels)
+  for m in list_rows_native(channel_id, roster, ais, people, ai_names, my_root_cached, my_uid, from_epoch, tail, last_seq_seen, read_at_ms) {
+    msgs.push(m)
   }
 
   for ri in 0..<receipt_updates.length() {
@@ -2476,6 +2384,7 @@ fn sync_channel_from_seq_native(
     ais: ais,
     people: people,
     roster_read: true,
+    over: over,
     trust_alert: trust_alert,
     trust_detail: trust_detail,
     fork_alert: fork_alert,
@@ -2638,6 +2547,7 @@ pub fn hydrate_all_native_opts(
       None => ()
     }
     reseal_pending_channels_native(world, cfg, user_id, emit)
+    go_on_leaving_native(world, cfg, emit)
   }
   emit(link_ui::Ev::IdentityGateError(""))
 
@@ -2668,6 +2578,7 @@ pub fn hydrate_all_native_opts(
   let mut gap_alert = false
   let mut integrity_detail = ""
 
+  let kept_chats = kept_chats_native(world, cfg.home_dir)
   let (ch_status, ch_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
     method: "GET",
     path: "/api/v1/channels",
@@ -2723,6 +2634,7 @@ pub fn hydrate_all_native_opts(
         ch_name_map.push((cid, ch_label))
         upsert_i64_map(ch_epoch_map, cid, cur_ep)
         let mut note = "已同步元信息"
+        let mut over = kept_over_native(kept_chats, cid)
         if cid.length() > 0 && id_opt is Some(_) {
           let sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag)
           synced_seen_mids.push((cid, sout.seen_client_msg_ids))
@@ -2740,6 +2652,7 @@ pub fn hydrate_all_native_opts(
           }
           if sout.roster_read {
             rooms_read.push(cid)
+            over = sout.over
           }
           if sout.trust_alert {
             trust_alert = true
@@ -2775,7 +2688,12 @@ pub fn hydrate_all_native_opts(
           peer_handle: peer_handle,
           peer_display_name: peer_display,
           peer_is_friend: false,
+          over: over,
         })
+      }
+      for kept in chats_out_of_native(world, cfg, kept_chats, arr, clock_now_ms(world)) {
+        ch_recs.push(kept)
+        ch_statuses.push("active")
       }
     }
     Err(_) => {
@@ -2856,11 +2774,14 @@ pub fn hydrate_all_native_opts(
           }
         }
         // (an invite that no AI took up is its maker's, whoever that is)
-        let (owner_is_me, owner_in_room, owner_name) = match listed {
-          Some(a) => (a.mine, a.owned, a.owner)
+        let (owner_is_me, may_remove, owner_name) = match listed {
+          Some(a) => (a.mine, a.may_remove, a.owner)
           None => match local_meta {
             Some(_) => (true, true, "我")
-            None => (is_app && item.get_str("owner_user_id").unwrap_or("") == user_id, true, "")
+            None => {
+              let mine = is_app && item.get_str("owner_user_id").unwrap_or("") == user_id
+              (mine, mine, "")
+            }
           }
         }
         active_links.push(link_ui::ActiveLink::{
@@ -2882,7 +2803,7 @@ pub fn hydrate_all_native_opts(
           agent_label: ag_lbl,
           link_mode: lk_mode,
           owner_is_me: owner_is_me,
-          owner_in_room: owner_in_room,
+          may_remove: may_remove,
           owner_name: owner_name,
         })
       }
@@ -3608,8 +3529,8 @@ pub fn reseal_channel_backup_boxes_typed_native(
   let now_ms = clock_now_ms(world)
   let exp_ids = find_expired_roster_agent_ids(roster.active_agents, now_ms)
   if exp_ids.length() > 0 {
-    match kick_and_rotate_agents_native(world, cfg, channel_id, exp_ids, info_j, roster, fn(_ev : link_ui::Ev) -> Unit {}) {
-      Ok(_) => ()
+    match kick_agents_native(world, cfg, channel_id, exp_ids, info_j, roster, fn(_ev : link_ui::Ev) -> Unit {}) {
+      Ok(done) => wipe_change_native(done)
       Err(e) => {
         wipe_bytes(sk_sign)
         if sk_box.length() > 0 { wipe_bytes(sk_box) }
@@ -3865,7 +3786,7 @@ fn reseal_pending_channels_native(
       Err(FetchOpError::Forbidden(_)) => remove_pending_reseal_channel_native(world, cfg.home_dir, cid)
       Err(FetchOpError::Transient(_, _)) => retryable_failed_count = retryable_failed_count + 1
       Err(FetchOpError::Other(409, _)) => retryable_failed_count = retryable_failed_count + 1
-      Err(FetchOpError::Integrity(_)) => integrity_failed_count = integrity_failed_count + 1
+      Err(FetchOpError::Integrity(_)) | Err(FetchOpError::BadBox(_)) => integrity_failed_count = integrity_failed_count + 1
       Err(FetchOpError::Other(_, _)) => integrity_failed_count = integrity_failed_count + 1
     }
   }
@@ -4907,6 +4828,7 @@ pub fn save_channels_summary_native(
       ("peer_handle", json::Json::str(ch.peer_handle)),
       ("peer_display_name", json::Json::str(ch.peer_display_name)),
       ("peer_is_friend", json::Json::bool(ch.peer_is_friend)),
+      ("over", json::Json::str(ch.over)),
     ]))
   }
   save_json_state(world, home_dir, "channels_summary", json::Json::obj([
@@ -5001,43 +4923,11 @@ pub fn hydrate_local_cache_native(
     }
     Err(_) => ()
   }
-  match load_json_state_checked(world, cfg.home_dir, "channels_summary") {
-    Ok(Some(sj)) => {
-      let arr = sj.get_array("channels").unwrap_or([])
-      for i in 0..<arr.length() {
-        let item = arr[i]
-        let cid = item.get_str("channel_id").unwrap_or("")
-        if cid.length() == 0 { continue }
-        let st = str_trim(item.get_str("status").unwrap_or("active"))
-        if st == "disconnected" || st == "revoked" || st == "closed" {
-          continue
-        }
-        let mode = link_ui::parse_channel_mode(item.get_str("mode").unwrap_or("persistent"))
-        let exp_ms = item.get_i64("expires_at_ms").unwrap_or(0L)
-        if mode == link_ui::ChannelMode::Ephemeral && exp_ms > 0L && now_ms >= exp_ms {
-          continue
-        }
-        let cur_ep = item.get_i64("current_epoch").unwrap_or(1L)
-        let rec_ep = item.get_i64("recoverable_from_epoch").unwrap_or(cur_ep)
-        let name = item.get_str("channel_name").unwrap_or("")
-        emit(link_ui::Ev::HydrateChannel(link_ui::ChannelRecoverability::{
-          channel_id: cid,
-          channel_name: if name.length() > 0 { name } else { short_id(cid) },
-          current_epoch: cur_ep,
-          recoverable_from_epoch: rec_ep,
-          recoverable: item.get_bool("recoverable").unwrap_or(rec_ep <= 1L),
-          status_note: "离线缓存",
-          mode: mode,
-          expires_at_ms: exp_ms,
-          promote_state: parse_promote_state(item.get_str("promote_state").unwrap_or("none")),
-          peer_user_id: item.get_str("peer_user_id").unwrap_or(""),
-          peer_handle: item.get_str("peer_handle").unwrap_or(""),
-          peer_display_name: item.get_str("peer_display_name").unwrap_or(""),
-          peer_is_friend: item.get_bool("peer_is_friend").unwrap_or(false),
-        }))
-      }
+  for item in kept_chats_native(world, cfg.home_dir) {
+    match kept_chat_native(item, now_ms) {
+      Some(ch) => emit(link_ui::Ev::HydrateChannel(ch))
+      None => ()
     }
-    _ => ()
   }
   let cached_approvals = load_approvals_cache(world, cfg.home_dir)
   for app_item in cached_approvals {
@@ -6260,6 +6150,7 @@ fn create_channel_v3_native(
     peer_handle: "",
     peer_display_name: "",
     peer_is_friend: false,
+    over: "",
   }))
   emit(link_ui::Ev::SelectChannel(channel_id))
   Ok(channel_id)
@@ -6476,7 +6367,7 @@ fn create_agent_link_native(
     agent_label: label,
     link_mode: link_mode,
     owner_is_me: true,
-    owner_in_room: true,
+    may_remove: true,
     owner_name: "我",
   }))
   emit(link_ui::Ev::StatusNotice("已生成接入命令，复制给你的 AI 即可"))
@@ -6502,6 +6393,9 @@ fn admit_verified_agent_native(
   let root_id = b64url_decode(id.get_str("root_id").unwrap_or(""))?
   let my_uid = load_auth_user_id_native(world, cfg.home_dir)
   let (info_j, roster) = fetch_channel_info_and_roster_native(world, cfg, channel_id)?
+  if over_move_native(roster) is Some(_) {
+    return Err("聊天已结束")
+  }
   let cur_epoch = roster.current_epoch
   let new_epoch = cur_epoch + 1L
   let user_kcs = collect_channel_member_keychains_native(roster)?
@@ -6580,6 +6474,7 @@ fn admit_verified_agent_native(
     peer_handle: "",
     peer_display_name: "",
     peer_is_friend: false,
+    over: "",
   }))
   emit(link_ui::Ev::StatusNotice("AI 已加入协作"))
   Ok(new_epoch)
@@ -7521,21 +7416,29 @@ pub fn handle_cmd_native_step_opts(
         _ => Bytes::new(0)
       }
       let ais = room_ais_native(channel_id, roster, room_people_native(roster, [], []), my_root)
-      let (listed, may) = match find_room_ai_native(ais, channel_id, link_id) {
-        Some(a) => (true, a.mine || !a.owned)
-        None => (false, my_invite_native(world, cfg.home_dir, channel_id, link_id) is Some(_))
+      let may = match find_room_ai_native(ais, channel_id, link_id) {
+        Some(a) => a.may_remove
+        None => my_invite_native(world, cfg.home_dir, channel_id, link_id) is Some(_)
       }
       if !may {
         emit(link_ui::Ev::StatusNotice("只有带它来的人能移出它"))
         return cfg
       }
-      match kick_and_rotate_agents_native(world, cfg, channel_id, [link_id], info_j, roster, emit, not_in_yet=!listed) {
-        Ok((_new_epoch, new_k_epoch, _, _, _, _)) => {
-          wipe_bytes(new_k_epoch)
+      match kick_agents_native(world, cfg, channel_id, [link_id], info_j, roster, emit) {
+        Ok(done) => {
+          wipe_change_native(done)
           emit(link_ui::Ev::StatusNotice("已断开，" + link_ui::disconnect_honest_detail))
         }
         Err(e) => emit(link_ui::Ev::StatusNotice(e))
       }
+      cfg
+    }
+    link_ui::Cmd::RemovePerson(channel_id, user_id) => {
+      remove_person_native(world, cfg, channel_id, user_id, emit)
+      cfg
+    }
+    link_ui::Cmd::LeaveChat(channel_id) => {
+      leave_chat_native(world, cfg, channel_id, emit)
       cfg
     }
     link_ui::Cmd::RefreshAll => {
@@ -8118,6 +8021,7 @@ pub fn handle_cmd_native_step_opts(
         peer_handle: "",
         peer_display_name: "",
         peer_is_friend: peer_uid.length() > 0,
+        over: "",
       }))
       emit(link_ui::Ev::SelectChannel(channel_id))
       emit(link_ui::Ev::StatusNotice("已创建协作"))
@@ -8535,7 +8439,7 @@ pub fn handle_cmd_native_step_opts(
                     FetchOpError::Other(_, _) => {
                       transient_fetch_errors = transient_fetch_errors + 1
                     }
-                    FetchOpError::Integrity(_) => {
+                    FetchOpError::Integrity(_) | FetchOpError::BadBox(_) => {
                       ch_alerts = ch_alerts + 1
                     }
                   }
@@ -8612,7 +8516,7 @@ pub fn handle_cmd_native_step_opts(
                               Ok(_) if names_unknown_list_native(read, list) => unreadable = true
                               Ok(inner) => {
                                 let mut entry_ok = true
-                                if have_baseline && expected_seq == seq && seq > 1L && !bytes_eq(inner.prev_channel_msg_hash, last_hash) {
+                                if have_baseline && expected_seq == seq && seq > 1L && out_of_order_native(list, seq, inner.prev_channel_msg_hash, last_hash) {
                                   ch_alerts = ch_alerts + 1
                                   entry_ok = false
                                 }
@@ -8946,7 +8850,7 @@ pub fn handle_cmd_native_step_opts(
             attribution: "我",
             body: strip_bidi_and_controls(text),
             sent_at_ms: clock_now_ms(world),
-            join_divider_before: "",
+            row: 0L,
             speaker_role: link_ui::SpeakerRole::MyHuman,
             speaker_name: "我",
             agent_status_tag: "",
