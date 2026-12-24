@@ -2079,55 +2079,68 @@ fn core_device_to_native_device(d : link_core::PersonDevice) -> PersonDevice {
   }
 }
 
-/// Strictly verify a fetched personal key chain directly via `link_core`.
-pub fn verify_person_keychain_native(
+/// Reads a person's keychain from its start: how far it holds, and why no further. Each record is checked once at the
+/// most, by `check`, and none after the first that does not hold: whoever writes the records does not say how much work
+/// they make.
+fn read_person_chain_native(
   entries_json : Array[json::Json],
   expected_root_id_b64 : String,
-) -> Result[VerifiedKeychain, String] {
-  if entries_json.length() == 0 {
-    return Err("INVALID_KEYCHAIN: empty keychain entries")
-  }
+  check : (Option[link_core::PersonChainState], link_core::PersonKeyChainEntry) -> Result[link_core::PersonChainState, link_core::CoreError],
+) -> (Option[link_core::PersonChainState], Option[String]) {
   let mut state_opt : Option[link_core::PersonChainState] = None
   for i in 0..<entries_json.length() {
     let ej = entries_json[i]
     let raw = match b64url_decode(ej.get_str("entry_b64").unwrap_or("")) {
       Ok(b) => b
-      Err(e) => return Err("INVALID_KEYCHAIN: entry " + i.to_string() + " bad entry_b64: " + e)
+      Err(e) => return (state_opt, Some("INVALID_KEYCHAIN: entry " + i.to_string() + " bad entry_b64: " + e))
     }
     let ehash = crypto::sha256(raw)
     let claimed_hash = ej.get_str("entry_hash").unwrap_or("")
     if claimed_hash.length() > 0 && b64url_encode(ehash) != claimed_hash {
-      return Err("INVALID_KEYCHAIN: entry_hash mismatch at seq " + i.to_string())
+      return (state_opt, Some("INVALID_KEYCHAIN: entry_hash mismatch at seq " + i.to_string()))
     }
     let core_entry = match link_core::person_entry_from_cbor_bytes(raw) {
       Ok(ce) => ce
-      Err(e) => return Err("INVALID_KEYCHAIN: " + link_core::core_error_message(e))
+      Err(e) => return (state_opt, Some("INVALID_KEYCHAIN: " + link_core::core_error_message(e)))
     }
     if core_entry.seq != i.to_int64() {
-      return Err("INVALID_KEYCHAIN: non-dense seq expected " + i.to_string() + ", got " + core_entry.seq.to_string())
+      return (state_opt, Some("INVALID_KEYCHAIN: non-dense seq expected " + i.to_string() + ", got " + core_entry.seq.to_string()))
     }
-    match state_opt {
-      None => {
-        let st = match link_core::init_person_chain(core_entry) {
-          Ok(s) => s
-          Err(e) => return Err("INVALID_KEYCHAIN_SIGNATURE: " + link_core::core_error_message(e))
-        }
-        check_trust_break(expected_root_id_b64, b64url_encode(st.root_id))?
-        state_opt = Some(st)
-      }
-      Some(st) => {
-        let next_st = match link_core::apply_person_entry(st, core_entry) {
-          Ok(s) => s
-          Err(e) => return Err("INVALID_KEYCHAIN_SIGNATURE: " + link_core::core_error_message(e))
-        }
-        state_opt = Some(next_st)
+    let next = match check(state_opt, core_entry) {
+      Ok(s) => s
+      Err(e) => return (state_opt, Some("INVALID_KEYCHAIN_SIGNATURE: " + link_core::core_error_message(e)))
+    }
+    if i == 0 {
+      match check_trust_break(expected_root_id_b64, b64url_encode(next.root_id)) {
+        Ok(_) => ()
+        Err(e) => return (None, Some(e))
       }
     }
+    state_opt = Some(next)
   }
-  let final_st = match state_opt {
-    Some(s) => s
-    None => return Err("INVALID_KEYCHAIN: empty keychain state")
+  (state_opt, None)
+}
+
+fn check_person_entry_native(before : Option[link_core::PersonChainState], entry : link_core::PersonKeyChainEntry) -> Result[link_core::PersonChainState, link_core::CoreError] {
+  match before {
+    None => link_core::init_person_chain(entry)
+    Some(st) => link_core::apply_person_entry(st, entry)
   }
+}
+
+/// Strictly verify a fetched personal key chain directly via `link_core`.
+pub fn verify_person_keychain_native(
+  entries_json : Array[json::Json],
+  expected_root_id_b64 : String,
+) -> Result[VerifiedKeychain, String] {
+  match read_person_chain_native(entries_json, expected_root_id_b64, check_person_entry_native) {
+    (_, Some(e)) => Err(e)
+    (Some(st), None) => Ok(keychain_of_state_native(st))
+    (None, None) => Err("INVALID_KEYCHAIN: empty keychain entries")
+  }
+}
+
+fn keychain_of_state_native(final_st : link_core::PersonChainState) -> VerifiedKeychain {
   let active : Array[PersonDevice] = []
   let all_devs : Array[PersonDevice] = []
   for di in 0..<final_st.devices.length() {
@@ -2138,7 +2151,7 @@ pub fn verify_person_keychain_native(
       active.push(cd)
     }
   }
-  Ok(VerifiedKeychain::{
+  VerifiedKeychain::{
     root_id: final_st.root_id,
     root_id_b64: b64url_encode(final_st.root_id),
     head_seq: final_st.head_seq,
@@ -2149,7 +2162,7 @@ pub fn verify_person_keychain_native(
     all_devices: all_devs,
     recovered_since_seq: final_st.recovered_since_seq,
     core_chain: final_st,
-  })
+  }
 }
 
 // ============================================================
