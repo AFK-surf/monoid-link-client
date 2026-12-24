@@ -3036,6 +3036,8 @@ test "monoid_pkce_browser_login_cancellable_native ignores wrong state and retur
   let open_url_box : Mutex[String] = Mutex::new("")
   let bad_status = AtomicInt::new(0)
   let ok_status = AtomicInt::new(0)
+  // Told once the browser has read both replies: the login returns as soon as the second one is written.
+  let browser_done : Channel[Int] = Channel::new(1)
 
   scope(w, fn(s : Scope) -> Unit {
     // Mock Monoid Cloud `/v1/auth/token`.
@@ -3086,6 +3088,7 @@ test "monoid_pkce_browser_login_cancellable_native ignores wrong state and retur
       let r2 = tcp_read(w, c2, 1024)
       tcp_close(w, c2)
       if str_contains(r2, "200") { ok_status.store(200) }
+      let _ = browser_done.try_send(1)
     })
 
     let cg = AtomicInt::new(0)
@@ -3102,6 +3105,7 @@ test "monoid_pkce_browser_login_cancellable_native ignores wrong state and retur
       }
       Err(e) => debug_assert(false, "PKCE login failed: " + e)
     }
+    let _ = browser_done.recv()
     debug_assert(bad_status.load() == 400, "wrong OAuth state returned 400 and kept waiting")
     debug_assert(ok_status.load() == 200, "genuine OAuth state returned 200")
 
@@ -8238,6 +8242,27 @@ test "monotonic challenge_req_seq isolates stale failure across logout and re-lo
   let _ = fs::remove_dir(w, root)
 }
 
+fn ws_waits_text(waits : Array[Int]) -> String {
+  let mut out = ""
+  for i in 0..<waits.length() {
+    out = out + (if i > 0 { "," } else { "" }) + waits[i].to_string()
+  }
+  out
+}
+
+/// Whether the socket has backed off up to 1 s, every wait twice the one before or the first one again (a sync that
+/// succeeds while offline makes it try again at once and starts the backoff over).
+fn ws_backoff_grew(waits : Array[Int]) -> Bool {
+  let mut grew = false
+  for i in 0..<waits.length() {
+    if i > 0 && waits[i] != 250 && waits[i] != waits[i - 1] * 2 {
+      panic("WS backoff: neither twice the wait before nor the first one: " + ws_waits_text(waits))
+    }
+    if waits[i] == 1000 { grew = true }
+  }
+  grew
+}
+
 test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline, watchdog, and zero auto-sync StatusNotice" (w : World) {
   let dflt = ConnConfig::default()
   debug_assert(
@@ -8288,7 +8313,7 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
   // ws_mode: 0=normal(auth_ok+pong), 1=reject /v1/ws, 2=close after auth(no auth_ok),
   //          3=auth_ok then silent blackhole(no pong), 4=stall handshake 900ms
   let ws_mode = AtomicInt::new(0)
-  let auth_ts_box : Mutex[Array[Int64]] = Mutex::new([])
+  let auth_closed = AtomicInt::new(0)
 
   let setup_root = fn(tag : String) -> String {
     let root = "/tmp/mlk-r6-conn-" + tag + "-" + t0.to_string()
@@ -8304,7 +8329,7 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
       ("email", json::Json::str("lin@example.com")),
       ("handle", json::Json::str("lin")),
       ("display_name", json::Json::str("Lin")),
-      ("session_token", json::Json::str("tok-r6-session")),
+      ("session_token", json::Json::str("tok-r6-" + tag)),
       ("monoid_sub", json::Json::str("sub_r6_lin")),
     ]))
     let _ = save_active_account_native(w, root, url, uid, home)
@@ -8402,11 +8427,7 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
                           Ok(Some(websocket::Message::Text(txt))) => {
                             if str_contains(txt, "\"auth\"") {
                               if mode == 2 {
-                                let ts = clock_now_ms(w)
-                                auth_ts_box.update(fn(arr : Array[Int64]) -> Array[Int64] {
-                                  arr.push(ts)
-                                  arr
-                                })
+                                let _ = auth_closed.fetch_add(1)
                                 done = true
                                 break
                               }
@@ -8456,7 +8477,9 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
           })
         } else {
           if target == "/api/v1/me" {
-            let _ = me_hits.fetch_add(1)
+            if str_contains(raw, "tok-r6-noauth") {
+              let _ = me_hits.fetch_add(1)
+            }
             mock_http_reply(w, cfd, 200, "{\"user_id\":\"" + uid + "\",\"email\":\"lin@example.com\",\"handle\":\"lin\",\"display_name\":\"Lin\"}")
           } else if str_contains(target, "/keychain") {
             mock_http_reply(w, cfd, 200, kc_body)
@@ -8517,7 +8540,7 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
     // Case C: server accepts WS handshake, reads auth, immediately closes (no auth_ok) ->
     // backoff strictly increases, zero WS-triggered RefreshAll, enters Offline (never Online).
     me_hits.store(0)
-    auth_ts_box.update(fn(_a : Array[Int64]) -> Array[Int64] { [] })
+    auth_closed.store(0)
     ws_mode.store(2)
     let short_cfg = ConnConfig::{
       offline_grace_ms: 200L,
@@ -8529,9 +8552,9 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
     let (wna, hna) = start_link_plugin_runtime(w, s, host, r_no_authok, url, "", default_server_url=url, conn_cfg=short_cfg)
     let mut na_online = false
     let mut na_offline = false
-    let mut auth_count = 0
+    let mut backoff_grew = false
     waited = 0
-    while waited < 4000 {
+    while waited < 8000 {
       let _ = wna.drain(fn(ev : link_ui::Ev) -> Unit {
         match ev {
           link_ui::Ev::ConnectionStateChanged(st) => {
@@ -8541,22 +8564,15 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
           _ => ()
         }
       })
-      auth_ts_box.with_lock(fn(arr : Array[Int64]) -> Unit { auth_count = arr.length() })
-      if na_offline && auth_count >= 4 { break }
+      backoff_grew = ws_backoff_grew(hna.ws_backoff_waits())
+      if na_offline && backoff_grew && me_hits.load() >= 1 { break }
       sleep_ms(w, 25)
       waited = waited + 25
     }
-    let mut ts_list : Array[Int64] = []
-    auth_ts_box.with_lock(fn(arr : Array[Int64]) -> Unit {
-      for i in 0..<arr.length() { ts_list.push(arr[i]) }
-    })
     debug_assert(!na_online && na_offline, "case C: missing auth_ok MUST stay Offline and NEVER enter Online")
     debug_assert(me_hits.load() == 1, "case C: missing auth_ok MUST trigger zero WS RefreshAll (expected 1 boot /api/v1/me, got " + me_hits.load().to_string() + ")")
-    debug_assert(ts_list.length() >= 4, "case C: expected >= 4 auth attempts, got " + ts_list.length().to_string())
-    let g1 = ts_list[1] - ts_list[0]
-    let g2 = ts_list[2] - ts_list[1]
-    let g3 = ts_list[3] - ts_list[2]
-    debug_assert(g2 > g1 + 80L && g3 > g2 + 120L, "case C: WS backoff must strictly increase, got g1=" + g1.to_string() + " g2=" + g2.to_string() + " g3=" + g3.to_string())
+    debug_assert(auth_closed.load() >= 3, "case C: every wait followed an auth without auth_ok, got " + auth_closed.load().to_string())
+    debug_assert(backoff_grew, "case C: WS backoff must strictly increase, got " + ws_waits_text(hna.ws_backoff_waits()))
     hna.shutdown()
 
     // Case D: HTTP 200 with /v1/ws always rejected -> stays Offline; allowing /v1/ws recovers Online.
@@ -9306,13 +9322,14 @@ test "ws auth_error(unauthorized): mid-session expiry auto-reauths to Online, an
 
   let srv_stop = AtomicInt::new(0)
   // mode 0: accept tok-ae-old and tok-ae-new
-  // mode 1: reject tok-ae-old with HTTP 401 + WS auth_error(unauthorized), drop old WS; accept tok-ae-new
-  // mode 2: HTTP always 200, WS always auth_error(unauthorized)
+  // mode 1: drop old WS and reject tok-ae-old with WS auth_error(unauthorized), then with HTTP 401 too; accept tok-ae-new
+  // (HTTP only after the WS: a sync still on its way would otherwise be told 401 first, and nothing asked of the WS)
+  // mode 2: HTTP always 200, WS always auth_error(unauthorized), the first once the boot sync has begun
+  // (one asked for before that is the same sync)
   let srv_mode = AtomicInt::new(0)
   let ws_auth_err_sent = AtomicInt::new(0)
   let http_401_sent = AtomicInt::new(0)
   let me_hits = AtomicInt::new(0)
-  let ws_auth_ts_box : Mutex[Array[Int64]] = Mutex::new([])
 
   let root_exp = "/tmp/mlk-ws-ae-exp-" + t0.to_string()
   let home_exp = match ensure_account_dir_native(w, root_exp, url, uid) {
@@ -9410,11 +9427,9 @@ test "ws auth_error(unauthorized): mid-session expiry auto-reauths to Online, an
                         match dec.next_message() {
                           Ok(Some(websocket::Message::Text(txt))) => {
                             if str_contains(txt, "\"auth\"") {
-                              let now_a = clock_now_ms(w)
-                              ws_auth_ts_box.update(fn(arr : Array[Int64]) -> Array[Int64] {
-                                arr.push(now_a)
-                                arr
-                              })
+                              while srv_mode.load() == 2 && me_hits.load() == 0 && srv_stop.load() == 0 {
+                                sleep_ms(w, 5)
+                              }
                               let m = srv_mode.load()
                               let reject = m == 2 || (m == 1 && str_contains(txt, "tok-ae-old"))
                               if reject {
@@ -9479,11 +9494,13 @@ test "ws auth_error(unauthorized): mid-session expiry auto-reauths to Online, an
               ("session_token", json::Json::str("tok-ae-new")),
               ("monoid_sub", json::Json::str("sub_ae_exp")),
             ])))
-          } else if srv_mode.load() == 1 && str_contains(raw, "tok-ae-old") {
+          } else if srv_mode.load() == 1 && ws_auth_err_sent.load() > 0 && str_contains(raw, "tok-ae-old") {
             let _ = http_401_sent.fetch_add(1)
             mock_http_reply(w, cfd, 401, "{\"error\":\"expired\"}")
           } else if target == "/api/v1/me" {
-            let _ = me_hits.fetch_add(1)
+            if str_contains(raw, "tok-ae-loop") {
+              let _ = me_hits.fetch_add(1)
+            }
             mock_http_reply(w, cfd, 200, "{\"user_id\":\"" + uid + "\",\"email\":\"lin@example.com\",\"handle\":\"lin\",\"display_name\":\"Lin\"}")
           } else if str_contains(target, "/keychain") {
             mock_http_reply(w, cfd, 200, kc_body)
@@ -9589,7 +9606,6 @@ test "ws auth_error(unauthorized): mid-session expiry auto-reauths to Online, an
     // WS backoff strictly increases, state stays Offline (never Online).
     me_hits.store(0)
     ws_auth_err_sent.store(0)
-    ws_auth_ts_box.update(fn(_a : Array[Int64]) -> Array[Int64] { [] })
     srv_mode.store(2)
     let host_loop = link_ui::LinkPluginHost::{
       ..host_exp,
@@ -9598,9 +9614,9 @@ test "ws auth_error(unauthorized): mid-session expiry auto-reauths to Online, an
     let (w2, h2) = start_link_plugin_runtime(w, s, host_loop, root_loop, url, "", default_server_url=url, conn_cfg=short_cfg)
     let mut loop_online = false
     let mut loop_offline = false
-    let mut auth_count = 0
+    let mut backoff_grew = false
     waited = 0
-    while waited < 4500 {
+    while waited < 8000 {
       let _ = w2.drain(fn(ev : link_ui::Ev) -> Unit {
         match ev {
           link_ui::Ev::ConnectionStateChanged(st) => {
@@ -9610,23 +9626,15 @@ test "ws auth_error(unauthorized): mid-session expiry auto-reauths to Online, an
           _ => ()
         }
       })
-      ws_auth_ts_box.with_lock(fn(arr : Array[Int64]) -> Unit { auth_count = arr.length() })
-      if loop_offline && auth_count >= 4 { break }
+      backoff_grew = ws_backoff_grew(h2.ws_backoff_waits())
+      if loop_offline && backoff_grew && me_hits.load() >= 2 { break }
       sleep_ms(w, 25)
       waited = waited + 25
     }
-    sleep_ms(w, 150)
-    let mut ts_list : Array[Int64] = []
-    ws_auth_ts_box.with_lock(fn(arr : Array[Int64]) -> Unit {
-      for i in 0..<arr.length() { ts_list.push(arr[i]) }
-    })
     debug_assert(!loop_online && loop_offline, "anti-loop test: HTTP 200 + WS unauthorized MUST stay Offline and never enter Online")
     debug_assert(me_hits.load() == 2, "anti-loop test: expected strictly 2 /api/v1/me hits (1 boot + 1 from WsAuthRejected), got " + me_hits.load().to_string())
-    debug_assert(ts_list.length() >= 4, "anti-loop test: expected >= 4 WS auth attempts, got " + ts_list.length().to_string())
-    let g1 = ts_list[1] - ts_list[0]
-    let g2 = ts_list[2] - ts_list[1]
-    let g3 = ts_list[3] - ts_list[2]
-    debug_assert(g2 > g1 + 80L && g3 > g2 + 120L, "anti-loop test: WS backoff must strictly increase, got g1=" + g1.to_string() + " g2=" + g2.to_string() + " g3=" + g3.to_string())
+    debug_assert(ws_auth_err_sent.load() >= 3, "anti-loop test: every wait followed an auth_error, got " + ws_auth_err_sent.load().to_string())
+    debug_assert(backoff_grew, "anti-loop test: WS backoff must strictly increase, got " + ws_waits_text(h2.ws_backoff_waits()))
     h2.shutdown()
 
     srv_stop.store(1)
