@@ -62,7 +62,6 @@ pub struct LinkRuntimeHandle {
   wake_probe_flag : AtomicInt
   sync_retry_gen : AtomicInt
   sync_retry_attempt : AtomicInt
-  refresh_now_gen : AtomicInt
   pub gate : GenEmitGate
   conn_sync : ConnGenSync
   conn_box : Mutex[ConnMachine]
@@ -365,7 +364,6 @@ pub fn LinkRuntimeHandle::shutdown(self : LinkRuntimeHandle) -> Unit {
   self.login_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
   self.cleanup_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
   self.sync_retry_gen.store(-1)
-  self.refresh_now_gen.store(-1)
   self.ws_reconnect_now.store(0)
   self.wake_probe_flag.store(0)
   self.cleanup_wake.close()
@@ -584,7 +582,7 @@ struct RefreshCtx {
   ws_reconnect_now : AtomicInt
   sync_retry_gen : AtomicInt
   sync_retry_attempt : AtomicInt
-  refresh_now_gen : AtomicInt
+  sync_request : SyncRequest
   sync_retry_wake : Channel[Int]
   ws_wake : Channel[Int]
   grace_wake : Channel[Int]
@@ -650,7 +648,7 @@ fn dispatch_conn_input(
         rctx.sync_retry_attempt.store(0)
       }
       ConnEffect::RequestImmediateSync(sg) => {
-        rctx.refresh_now_gen.store(sg)
+        rctx.sync_request.ask(sg)
         let _ = rctx.sync_retry_wake.try_send(1)
       }
     }
@@ -803,7 +801,7 @@ fn tell_reopened_page_native(
       None => ()
     }
   })
-  rctx.refresh_now_gen.store(cur_gen)
+  rctx.sync_request.ask(cur_gen)
   let _ = rctx.sync_retry_wake.try_send(1)
 }
 
@@ -850,7 +848,7 @@ pub fn start_link_plugin_runtime(
   let wake_probe_flag = AtomicInt::new(0)
   let sync_retry_gen = AtomicInt::new(-1)
   let sync_retry_attempt = AtomicInt::new(0)
-  let refresh_now_gen = AtomicInt::new(-1)
+  let sync_request = SyncRequest::new()
   let gate = GenEmitGate::{
     emit_mu: emit_mu,
     account_gen: account_gen,
@@ -880,7 +878,6 @@ pub fn start_link_plugin_runtime(
     wake_probe_flag: wake_probe_flag,
     sync_retry_gen: sync_retry_gen,
     sync_retry_attempt: sync_retry_attempt,
-    refresh_now_gen: refresh_now_gen,
     ws_wake: ws_wake,
   }
   let rctx = RefreshCtx::{
@@ -902,7 +899,7 @@ pub fn start_link_plugin_runtime(
     ws_reconnect_now: ws_reconnect_now,
     sync_retry_gen: sync_retry_gen,
     sync_retry_attempt: sync_retry_attempt,
-    refresh_now_gen: refresh_now_gen,
+    sync_request: sync_request,
     sync_retry_wake: sync_retry_wake,
     ws_wake: ws_wake,
     grace_wake: grace_wake,
@@ -932,7 +929,6 @@ pub fn start_link_plugin_runtime(
     wake_probe_flag: wake_probe_flag,
     sync_retry_gen: sync_retry_gen,
     sync_retry_attempt: sync_retry_attempt,
-    refresh_now_gen: refresh_now_gen,
     gate: gate,
     conn_sync: conn_sync,
     conn_box: conn_box,
@@ -963,15 +959,15 @@ pub fn start_link_plugin_runtime(
         None => break
       }
       while ws_stop.load() == 0 {
-        let imm_gen = refresh_now_gen.load()
+        let imm_gen = sync_request.take()
         if imm_gen >= 0 {
-          refresh_now_gen.store(-1)
-          if account_gen.load() == imm_gen {
-            exec_refresh_all_native(
-              world, rctx, true,
-              fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
-            )
+          if account_gen.load() != imm_gen {
+            continue
           }
+          exec_refresh_all_native(
+            world, rctx, true,
+            fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+          )
           break
         }
         let target_gen = sync_retry_gen.load()
@@ -991,7 +987,7 @@ pub fn start_link_plugin_runtime(
           delay_ms = 100
         }
         let mut waited = 0
-        while waited < delay_ms && ws_stop.load() == 0 && refresh_now_gen.load() < 0 && sync_retry_gen.load() == target_gen && account_gen.load() == target_gen {
+        while waited < delay_ms && ws_stop.load() == 0 && !sync_request.is_asked() && sync_retry_gen.load() == target_gen && account_gen.load() == target_gen {
           let rem = delay_ms - waited
           let slice = if rem > 50 { 50 } else { rem }
           sleep_ms(world, slice)
@@ -1000,7 +996,7 @@ pub fn start_link_plugin_runtime(
         if ws_stop.load() != 0 {
           break
         }
-        if refresh_now_gen.load() >= 0 {
+        if sync_request.is_asked() {
           continue
         }
         if sync_retry_gen.load() != target_gen || account_gen.load() != target_gen {
@@ -1574,7 +1570,7 @@ pub fn start_link_plugin_runtime(
     if embedded {
       let _ = hydrate_local_cache_native(world, cfg, init_sub, boot_emit)
     }
-    refresh_now_gen.store(boot_gen)
+    sync_request.ask(boot_gen)
     let _ = sync_retry_wake.try_send(1)
   } else {
     match boot_fault {
