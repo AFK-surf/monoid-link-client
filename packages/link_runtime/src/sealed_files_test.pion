@@ -1,0 +1,321 @@
+// What opens an account's chats is sealed on this device. The keys stay out of the system's store here (`InFiles`), and
+// `Locked` is a store that can't be opened.
+
+import "fs"
+import "json"
+import "link_ui"
+
+fn sf_names() -> Array[String] { ["channel_c1", "channel_c2", "identity", "identity_pending", "link_invites"] }
+
+struct SfHome {
+  root : String
+  dir : String
+}
+
+let sf_url : String = "http://127.0.0.1:9"
+let sf_uid : String = "a9000000-0000-4000-8000-000000000031"
+
+/// An account's directory as an app from before this left it: every file plain.
+fn sf_old(w : World, n : Int) -> SfHome {
+  let root = "/tmp/mlk-sealed-" + clock_now_ms(w).to_string() + "-" + n.to_string()
+  let dir = match ensure_account_dir_native(w, root, sf_url, sf_uid) { Ok(d) => d; Err(e) => panic(e) }
+  for name in sf_names() { sf_ok(save_json_state(w, dir, name, sf_said(name))) }
+  sf_ok(save_json_state(w, dir, "friends", sf_said("friends")))
+  sf_ok(save_json_state(w, dir, "auth", json::Json::obj([
+    ("server", json::Json::str(sf_url)), ("user_id", json::Json::str(sf_uid)), ("session_token", json::Json::str("tok")),
+  ])))
+  sf_ok(save_active_account_native(w, root, sf_url, sf_uid, dir))
+  for name in sf_names() { if !str_contains(sf_raw(w, dir, name), "secret of " + name) { panic("an old file is plain") } }
+  SfHome::{ root, dir }
+}
+
+fn sf_said(name : String) -> json::Json { json::Json::obj([("user_id", json::Json::str(sf_uid)), ("k", json::Json::str("secret of " + name))]) }
+
+fn sf_ok[T](r : Result[T, String]) -> T { match r { Ok(v) => v; Err(e) => panic(e) } }
+
+fn sf_bytes(w : World, path : String) -> Bytes { fs_read_bytes(w, path).unwrap_or(Bytes::new(0)) }
+
+fn sf_raw(w : World, dir : String, name : String) -> String { sf_bytes(w, state_file_path(dir, name)).to_string() }
+
+fn sf_text(w : World, dir : String, name : String) -> String {
+  match load_json_state_checked(w, dir, name) {
+    Ok(Some(j)) => j.get_str("k").unwrap_or("?")
+    Ok(None) => "(none)"
+    Err(e) => "(" + e + ")"
+  }
+}
+
+/// Every file says what it said, whether it was moved or not.
+fn sf_all_there(w : World, h : SfHome, when : String) -> Unit {
+  for name in sf_names() {
+    let t = sf_text(w, h.dir, name)
+    if t != "secret of " + name { panic(when + ": " + name + " says " + t) }
+  }
+}
+
+fn sf_all_sealed(w : World, h : SfHome, when : String) -> Unit {
+  sf_all_there(w, h, when)
+  for name in sf_names() {
+    let raw = sf_bytes(w, state_file_path(h.dir, name))
+    if !is_sealed(raw) || str_contains(raw.to_string(), "secret") { panic(when + ": " + name + " is not sealed") }
+    if json::parse(raw.to_string()).is_ok() { panic(when + ": an app from before must not take it for JSON") }
+    if assert_file_mode_0600(w, state_file_path(h.dir, name)).is_err() { panic(when + ": " + name + " is private") }
+  }
+  match fs::read_dir_names_unsorted(w, h.dir) {
+    Ok(names) => { for nm in names { if str_contains(nm, ".new") || str_contains(nm, ".tmp.") { panic(when + ": left over: " + nm) } } }
+    Err(e) => panic(e.message)
+  }
+}
+
+/// The app starts again: nothing of the keys is in hand.
+fn sf_restart(h : SfHome, store : KeyStore) -> Unit { keep_keys_in_native(h.root, store) }
+
+fn sf_away(w : World, h : SfHome) -> Unit { let _ = fs::remove_all(w, h.root) }
+
+test "what opens the chats is sealed under its old name, and opens after a restart" (w : World) {
+  let h = sf_old(w, 1)
+  // (what a write cut short left, in the plain)
+  let left = state_file_path(h.dir, "identity") + ".tmp.1.2"
+  sf_ok(write_secret_file_0600(w, left, "{\"k\":\"secret\"}".to_bytes()))
+  sf_restart(h, KeyStore::InFiles)
+  sf_ok(open_account_files_native(w, h.dir))
+  sf_all_sealed(w, h, "moved")
+  if !str_contains(sf_raw(w, h.dir, "friends"), "secret of friends") { panic("a file with no key in it stays as it is") }
+  sf_restart(h, KeyStore::InFiles)
+  sf_all_sealed(w, h, "after a restart")
+  // what is written from here on is sealed too, and never twice the same
+  let before = sf_bytes(w, state_file_path(h.dir, "identity"))
+  sf_ok(save_json_state(w, h.dir, "identity", sf_said("identity")))
+  sf_all_sealed(w, h, "written again")
+  if same_bytes(before, sf_bytes(w, state_file_path(h.dir, "identity"))) { panic("a nonce was used twice") }
+  sf_away(w, h)
+}
+
+test "the power goes at any point of the move: every file is still there, and the next start goes on" (w : World) {
+  let mut n = 10
+  for at in sf_names() {
+    for step in 0..<2 {
+      n = n + 1
+      let h = sf_old(w, n)
+      sf_restart(h, KeyStore::InFiles)
+      let cut = open_account_files_stepping_native(w, h.dir, fn(name : String, s : MoveStep) -> Bool {
+        let now = match s { MoveStep::Written => 0; MoveStep::Checked => 1 }
+        !(name == at && now == step)
+      })
+      if cut.is_ok() { panic("it was cut") }
+      let how = "cut at " + at + ", step " + step.to_string()
+      if !str_contains(sf_raw(w, h.dir, at), "secret of " + at) { panic(how + ": the old file was touched before the new one was in place") }
+      sf_restart(h, KeyStore::InFiles)
+      sf_all_there(w, h, how)
+      sf_ok(open_account_files_native(w, h.dir))
+      sf_all_sealed(w, h, how + ", then started again")
+      sf_away(w, h)
+    }
+  }
+  // the new file itself half written
+  let h = sf_old(w, 9)
+  sf_restart(h, KeyStore::InFiles)
+  let next = state_file_path(h.dir, "identity") + ".new"
+  sf_ok(write_secret_file_0600(w, next, "half".to_bytes()))
+  sf_all_there(w, h, "half a new file")
+  sf_ok(open_account_files_native(w, h.dir))
+  sf_all_sealed(w, h, "half a new file, then started again")
+  sf_away(w, h)
+}
+
+test "a new file that can't be written leaves the old one, and the next start goes on" (w : World) {
+  let h = sf_old(w, 30)
+  sf_restart(h, KeyStore::InFiles)
+  let next = state_file_path(h.dir, "identity") + ".new"
+  let _ = fs_mkdir_p(w, next)
+  sf_ok(open_account_files_native(w, h.dir))
+  if !str_contains(sf_raw(w, h.dir, "identity"), "secret of identity") { panic("the old file is as it was") }
+  sf_all_there(w, h, "one not written")
+  let _ = fs::remove_dir(w, next)
+  sf_restart(h, KeyStore::InFiles)
+  sf_ok(open_account_files_native(w, h.dir))
+  sf_all_sealed(w, h, "room again")
+  sf_away(w, h)
+}
+
+test "a new file that does not read back as written never takes the old one's place" (w : World) {
+  let h = sf_old(w, 31)
+  sf_restart(h, KeyStore::InFiles)
+  let next = state_file_path(h.dir, "channel_c1") + ".new"
+  sf_ok(open_account_files_stepping_native(w, h.dir, fn(name : String, s : MoveStep) -> Bool {
+    match s {
+      MoveStep::Written => if name == "channel_c1" {
+        let raw = sf_bytes(w, next)
+        raw[raw.length() - 1] = (raw[raw.length() - 1].to_int() ^ 1).to_byte()
+        // (inside the move, which holds the files' lock)
+        sf_ok(write_secret_file_0600_unlocked(w, next, raw))
+      }
+      MoveStep::Checked => if name == "channel_c1" { panic("a spoilt file passed") }
+    }
+    true
+  }))
+  if !str_contains(sf_raw(w, h.dir, "channel_c1"), "secret of channel_c1") { panic("the old file is as it was") }
+  sf_all_there(w, h, "one spoilt")
+  sf_restart(h, KeyStore::InFiles)
+  sf_ok(open_account_files_native(w, h.dir))
+  sf_all_sealed(w, h, "then a sound disk")
+  sf_away(w, h)
+}
+
+fn sf_all_raw(w : World, h : SfHome) -> String {
+  let mut out = ""
+  let names = match fs::read_dir_names_unsorted(w, h.dir) { Ok(n) => n; Err(e) => panic(e.message) }
+  names.sort()
+  for nm in names { out = out + nm + "=" + sha256_hex_lower(sf_bytes(w, join_path(h.dir, nm))) + "\n" }
+  out
+}
+
+/// What the page says when the app starts on `h`, and again after a retry. Nothing listens where the relay should be.
+fn sf_start(w : World, h : SfHome, store : KeyStore) -> String {
+  let mut out = ""
+  scope(w, fn(s : Scope) -> Unit {
+    let (worker, handle) = start_link_plugin_runtime(w, s, sf_host(), h.root, sf_url, "", default_server_url=sf_url, keys=store)
+    for turn in 0..<2 {
+      sleep_ms(w, 120)
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::IdentityGateError(m) => out = out + "|" + m.words()
+          link_ui::Ev::HydrateDeviceRecoveryRequired(true, _) => out = out + "|asks for a recovery code"
+          link_ui::Ev::OneTimeRecoveryCode(c) => if c != "" { out = out + "|a new identity" }
+          link_ui::Ev::HydrateAccount(_, _, _, true, _) => out = out + "|in"
+          _ => ()
+        }
+      })
+      if turn == 0 { let _ = worker.send(link_ui::Cmd::RefreshAll) }
+    }
+    handle.shutdown()
+  })
+  out
+}
+
+fn sf_host() -> link_ui::LinkPluginHost {
+  link_ui::LinkPluginHost::{
+    embedded_in_monoid: false,
+    request_monoid_identity_token: fn(_n : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(link_ui::MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { "" },
+    monoid_account_label: fn() -> String { "Lin" },
+    monoid_user_name: fn() -> String { "Lin" },
+    relay_origin: sf_url,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+    send_button: None, on_share_link: None, on_mend_ai: None, language: fn() -> String { "zh" },
+  }
+}
+
+let sf_locked : String = "请先解锁这台设备，再试一次"
+let sf_newer : String = "更新 App 后才能打开这个账号"
+let sf_damaged : String = "本机账号文件损坏或无法读取，原文件没有改动"
+
+test "a system store that can't be opened: it says to unlock, makes no new identity and writes nothing" (w : World) {
+  for moved in [false, true] {
+    let h = sf_old(w, if moved { 41 } else { 40 })
+    if moved {
+      sf_restart(h, KeyStore::InFiles)
+      sf_ok(open_account_files_native(w, h.dir))
+    }
+    let before = sf_all_raw(w, h)
+    let how = if moved { "sealed files: " } else { "old plain files: " }
+    let said = sf_start(w, h, KeyStore::Locked)
+    if said != "|" + sf_locked + "|" + sf_locked { panic(how + said) }
+    if sf_all_raw(w, h) != before { panic(how + "something was written") }
+    // nothing can be written over them meanwhile either
+    if save_json_state(w, h.dir, "identity", sf_said("another")).is_ok() { panic(how + "the identity was written over") }
+    if sf_all_raw(w, h) != before { panic(how + "something was written") }
+    // unlocked, it is the same account
+    sf_restart(h, KeyStore::InFiles)
+    sf_ok(open_account_files_native(w, h.dir))
+    sf_all_sealed(w, h, how + "unlocked")
+    sf_away(w, h)
+  }
+}
+
+/// Says `name` was written by the next version of the app, which may have changed all that follows the number.
+fn sf_make_newer(w : World, h : SfHome, name : String) -> Unit {
+  let raw = sf_bytes(w, state_file_path(h.dir, name))
+  let out = part(raw, 0, 60)
+  out[MARK_LEN] = (FORMAT_VERSION + 1).to_byte()
+  out[MARK_LEN + 1] = 77.to_byte()
+  sf_ok(write_secret_file_0600(w, state_file_path(h.dir, name), out))
+}
+
+fn sf_newer_file(w : World, name : String, n : Int) -> Unit {
+  let h = sf_old(w, n)
+  sf_restart(h, KeyStore::InFiles)
+  sf_ok(open_account_files_native(w, h.dir))
+  sf_make_newer(w, h, name)
+  let before = sf_all_raw(w, h)
+  // (a locked store is not the reason: unlocking would not help)
+  for store in [KeyStore::InFiles, KeyStore::Locked] {
+    let said = sf_start(w, h, store)
+    if said != "|" + sf_newer + "|" + sf_newer { panic(name + " of a newer app: " + said) }
+  }
+  if sf_all_raw(w, h) != before { panic(name + " of a newer app: something was written") }
+  match open_account_files_native(w, h.dir) {
+    Err(e) => if local_file_fault_kind(e) != link_ui::IdentityFaultKind::NeedsUpdate { panic(e) }
+    Ok(_) => panic("signing in again must not go on either")
+  }
+  sf_away(w, h)
+}
+
+test "an account file of a newer app: it says to update the app, and leaves every file alone" (w : World) {
+  sf_newer_file(w, "identity", 50)
+}
+
+test "a chat's file of a newer app: it says to update the app, and leaves every file alone" (w : World) {
+  sf_newer_file(w, "channel_c2", 51)
+}
+
+test "a spoilt, swapped or cut file, or a key that is gone, is damage: said so, and nothing is written over" (w : World) {
+  for how in ["spoilt", "swapped", "cut", "wrong mark", "key gone", "key spoilt"] {
+    let h = sf_old(w, 60)
+    sf_restart(h, KeyStore::InFiles)
+    sf_ok(open_account_files_native(w, h.dir))
+    let path = state_file_path(h.dir, "identity")
+    let raw = sf_bytes(w, path)
+    let key = join_path(h.dir, KeyKind::Identity.file())
+    if how == "spoilt" {
+      raw[raw.length() - 20] = (raw[raw.length() - 20].to_int() ^ 4).to_byte()
+      sf_ok(write_secret_file_0600(w, path, raw))
+    } else if how == "swapped" {
+      sf_ok(write_secret_file_0600(w, path, sf_bytes(w, state_file_path(h.dir, "channel_c1"))))
+    } else if how == "cut" {
+      sf_ok(write_secret_file_0600(w, path, part(raw, 0, 40)))
+    } else if how == "wrong mark" {
+      raw[2] = 0.to_byte()
+      sf_ok(write_secret_file_0600(w, path, raw))
+    } else if how == "key gone" {
+      let _ = fs::remove_file(w, key)
+    } else {
+      sf_ok(write_secret_file_0600(w, key, "?".to_bytes()))
+    }
+    let before = sf_all_raw(w, h)
+    let said = sf_start(w, h, KeyStore::InFiles)
+    if said != "|" + sf_damaged + "|" + sf_damaged { panic(how + ": " + said) }
+    if sf_all_raw(w, h) != before { panic(how + ": something was written") }
+    sf_away(w, h)
+  }
+}
+
+test "wiping an account forgets its key" (w : World) {
+  let h = sf_old(w, 70)
+  sf_restart(h, KeyStore::InFiles)
+  sf_ok(open_account_files_native(w, h.dir))
+  let key = join_path(h.dir, KeyKind::Identity.file())
+  let first = sf_bytes(w, key)
+  sf_ok(clear_account_state_checked_native(w, h.dir))
+  if fs_exists(w, key) { panic("the key's file is still there") }
+  sf_ok(save_json_state(w, h.dir, "identity", sf_said("identity")))
+  if same_bytes(first, sf_bytes(w, key)) { panic("the same key came back") }
+  sf_away(w, h)
+}

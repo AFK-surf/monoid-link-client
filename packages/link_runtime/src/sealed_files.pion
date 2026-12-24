@@ -1,0 +1,495 @@
+// What an account keeps on this device that opens its chats (its identity, the chats' keys, the AIs' invites) is sealed
+// under a key the operating system keeps (`link_keystore`'s `wrap_secret`).
+//
+// A sealed file keeps its old name, `<name>.json`, and is not JSON:
+//   mark[8] || format version[1] || which key[1] || the key's slot[16] || nonce[24] || XChaCha20-Poly1305
+// with all of the head and the file's name bound in, so no file opens as another one. An app from before this finds a
+// file it can't read, says so and leaves it alone; under another name it would find none and make a new device.
+//
+// The key itself is told apart by its slot, in a file beside them (`KeyKind::file`) that holds what the system store
+// gave back for it:
+//   mark[8] || format version[1] || which key[1] || slot[16] || the store's bytes
+//
+// Three things are told apart (`local_file_fault_kind`) and nothing is ever written over for any of them:
+//   the system store can't be opened now; a newer app wrote the file; the file is damaged.
+// A key is made only where no sealed file needs one that is gone.
+
+import "crypto"
+import "fs"
+import "json"
+import "link_keystore"
+import "link_ui"
+
+// (never the start of any text)
+fn sealed_mark() -> Array[Int] { [0x89, 0x4d, 0x4c, 0x4b, 0x46, 0x0d, 0x0a, 0x1a] }
+fn key_mark() -> Array[Int] { [0x89, 0x4d, 0x4c, 0x4b, 0x4b, 0x0d, 0x0a, 0x1a] }
+let FORMAT_VERSION : Int = 1
+let MARK_LEN : Int = 8
+let SLOT_LEN : Int = 16
+/// Mark, version, which key, slot.
+let HEAD_LEN : Int = 26
+let NONCE_LEN : Int = 24
+let TAG_LEN : Int = 16
+
+// What an error of this file's begins with, wherever it is passed on: `local_file_fault_kind` reads it back.
+let KEYS_LOCKED : String = "KEYS_LOCKED"
+let NEWER_FORMAT : String = "NEWER_FORMAT"
+
+/// Who keeps the keys of the accounts under a data directory.
+pub enum KeyStore {
+  /// The operating system.
+  System
+  /// Nobody: a key is in its own file as it is. For tests, which must not touch the system's store.
+  InFiles
+  /// A system store that can't be opened. For tests.
+  Locked
+}
+
+enum KeyKind {
+  Identity
+}
+
+fn KeyKind::byte(self : KeyKind) -> Int {
+  match self {
+    KeyKind::Identity => 1
+  }
+}
+
+fn KeyKind::file(self : KeyKind) -> String {
+  match self {
+    KeyKind::Identity => "key_identity"
+  }
+}
+
+/// The key a state file is sealed under. `None`: the file holds no secret of its own and stays as it is.
+fn key_kind_of(name : String) -> Option[KeyKind] {
+  if name == "identity" || name == "identity_pending" || name == "link_invites" || str_starts_with(name, "channel_") {
+    return Some(KeyKind::Identity)
+  }
+  None
+}
+
+struct OpenKey {
+  dir : String
+  kind : Int
+  slot : Bytes
+  key : Bytes
+}
+
+struct LocalKeys {
+  /// The data directories running, each with who keeps its keys.
+  stores : Array[(String, KeyStore)]
+  /// Keys had from the store once: an account open stays open when the device is locked.
+  open : Array[OpenKey]
+}
+
+// (taken inside `LOCAL_STATE_IO_MU`, never around it)
+let LOCAL_KEYS : Mutex[LocalKeys] = Mutex::new(LocalKeys::{ stores: [], open: [] })
+
+/// Every account under `root_home_dir` keeps its keys in `store` from here on. Said once, before anything is read there.
+pub fn keep_keys_in_native(root_home_dir : String, store : KeyStore) -> Unit {
+  if root_home_dir.length() == 0 {
+    return ()
+  }
+  LOCAL_KEYS.update(fn(old : LocalKeys) -> LocalKeys {
+    let stores : Array[(String, KeyStore)] = []
+    let open : Array[OpenKey] = []
+    for s in old.stores { if s.0 != root_home_dir { stores.push(s) } }
+    for k in old.open { if !is_under(k.dir, root_home_dir) { open.push(k) } }
+    stores.push((root_home_dir, store))
+    LocalKeys::{ stores, open }
+  })
+}
+
+fn is_under(dir : String, root : String) -> Bool {
+  dir == root || str_starts_with(dir, join_path(root, ""))
+}
+
+/// (`None`: nobody said: files there are written as they always were)
+fn store_of(dir : String) -> Option[KeyStore] {
+  let mut best = -1
+  let mut found : Option[KeyStore] = None
+  LOCAL_KEYS.with_lock(fn(k : LocalKeys) -> Unit {
+    for s in k.stores {
+      if is_under(dir, s.0) && s.0.length() > best {
+        best = s.0.length()
+        found = Some(s.1)
+      }
+    }
+  })
+  found
+}
+
+/// What a person is told of an account's file that would not load, from its error.
+pub fn local_file_fault_kind(err : String) -> link_ui::IdentityFaultKind {
+  if str_contains(err, KEYS_LOCKED) {
+    link_ui::IdentityFaultKind::KeysLocked
+  } else if str_contains(err, NEWER_FORMAT) {
+    link_ui::IdentityFaultKind::NeedsUpdate
+  } else {
+    link_ui::IdentityFaultKind::LocalFile
+  }
+}
+
+fn part(b : Bytes, from : Int, to : Int) -> Bytes {
+  let out = Bytes::new(to - from)
+  b.blit_to(out, from, 0, to - from)
+  out
+}
+
+fn same_bytes(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut diff = 0
+  for i in 0..<a.length() {
+    diff = diff | (a[i].to_int() ^ b[i].to_int())
+  }
+  diff == 0
+}
+
+fn starts_with_mark(raw : Bytes, mark : Array[Int]) -> Bool {
+  if raw.length() < MARK_LEN {
+    return false
+  }
+  for i in 0..<MARK_LEN {
+    if raw[i].to_int() != mark[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn head_of(mark : Array[Int], kind : KeyKind, slot : Bytes) -> Bytes {
+  let out = Bytes::new(HEAD_LEN)
+  for i in 0..<MARK_LEN {
+    out[i] = mark[i].to_byte()
+  }
+  out[MARK_LEN] = FORMAT_VERSION.to_byte()
+  out[MARK_LEN + 1] = kind.byte().to_byte()
+  slot.blit_to(out, 0, MARK_LEN + 2, SLOT_LEN)
+  out
+}
+
+/// The slot a marked file names, if this version may read it.
+fn slot_in(what : String, raw : Bytes, kind : KeyKind) -> Result[Bytes, String] {
+  // (a newer version may have changed all that comes after its own number)
+  if raw.length() > MARK_LEN && raw[MARK_LEN].to_int() > FORMAT_VERSION {
+    return Err(NEWER_FORMAT + ": " + what + " is of format " + raw[MARK_LEN].to_int().to_string())
+  }
+  if raw.length() < HEAD_LEN || raw[MARK_LEN].to_int() != FORMAT_VERSION || raw[MARK_LEN + 1].to_int() != kind.byte() {
+    return Err(what + " is damaged")
+  }
+  Ok(part(raw, MARK_LEN + 2, HEAD_LEN))
+}
+
+fn is_sealed(raw : Bytes) -> Bool {
+  starts_with_mark(raw, sealed_mark())
+}
+
+fn seal_bytes(w : World, name : String, kind : KeyKind, k : OpenKey, plain : Bytes) -> Result[Bytes, String] {
+  let nonce = random_bytes_or_err(w, NONCE_LEN)?
+  let head = head_of(sealed_mark(), kind, k.slot)
+  match crypto::xchacha20_poly1305_seal(k.key, nonce, bytes_cat(head, name.to_bytes()), plain) {
+    Ok(ct) => Ok(bytes_cat_many([head, nonce, ct]))
+    Err(_) => Err(name + ": could not be sealed")
+  }
+}
+
+fn open_bytes(name : String, kind : KeyKind, k : OpenKey, raw : Bytes) -> Result[Bytes, String] {
+  let slot = slot_in(name, raw, kind)?
+  if raw.length() < HEAD_LEN + NONCE_LEN + TAG_LEN || !same_bytes(slot, k.slot) {
+    return Err(name + " is damaged")
+  }
+  let aad = bytes_cat(part(raw, 0, HEAD_LEN), name.to_bytes())
+  let ct_from = HEAD_LEN + NONCE_LEN
+  match crypto::xchacha20_poly1305_open(k.key, part(raw, HEAD_LEN, ct_from), aad, part(raw, ct_from, raw.length())) {
+    Ok(plain) => Ok(plain)
+    Err(_) => Err(name + " is damaged")
+  }
+}
+
+fn store_fault(e : link_keystore::KeystoreErr) -> String {
+  match e {
+    link_keystore::KeystoreErr::NotFound => "the key is gone from the system's store"
+    link_keystore::KeystoreErr::AuthFailed => "the key's file is damaged"
+    link_keystore::KeystoreErr::BadArg => "the key's file is damaged"
+    _ => KEYS_LOCKED + ": the system's store can't be opened now"
+  }
+}
+
+fn from_store(r : Result[Bytes, link_keystore::KeystoreErr]) -> Result[Bytes, String] {
+  match r {
+    Ok(b) => Ok(b)
+    Err(e) => Err(store_fault(e))
+  }
+}
+
+fn KeyStore::wrap(self : KeyStore, slot : Bytes, key : Bytes) -> Result[Bytes, String] {
+  match self {
+    KeyStore::System => from_store(link_keystore::wrap_secret(hex_of(slot), key))
+    KeyStore::InFiles => Ok(key)
+    KeyStore::Locked => Err(store_fault(link_keystore::KeystoreErr::Unavailable))
+  }
+}
+
+fn KeyStore::unwrap(self : KeyStore, slot : Bytes, blob : Bytes) -> Result[Bytes, String] {
+  match self {
+    KeyStore::System => from_store(link_keystore::unwrap_secret(hex_of(slot), blob))
+    KeyStore::InFiles => if blob.length() == 32 { Ok(blob) } else { Err(store_fault(link_keystore::KeystoreErr::AuthFailed)) }
+    KeyStore::Locked => Err(store_fault(link_keystore::KeystoreErr::Unavailable))
+  }
+}
+
+fn hex_of(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let v = b[i].to_int()
+    sb.write_string(digits.slice(v >> 4, (v >> 4) + 1))
+    sb.write_string(digits.slice(v & 15, (v & 15) + 1))
+  }
+  sb.to_string()
+}
+
+fn read_key_file(w : World, dir : String, kind : KeyKind, store : KeyStore) -> Result[OpenKey, String] {
+  let path = join_path(dir, kind.file())
+  assert_file_mode_0600(w, path)?
+  let raw = match fs_read_bytes(w, path) {
+    Ok(b) => b
+    Err(e) => return Err("read failed (" + path + "): " + e)
+  }
+  if !starts_with_mark(raw, key_mark()) {
+    return Err(kind.file() + " is damaged")
+  }
+  let slot = slot_in(kind.file(), raw, kind)?
+  let key = store.unwrap(slot, part(raw, HEAD_LEN, raw.length()))?
+  Ok(OpenKey::{ dir: dir, kind: kind.byte(), slot: slot, key: key })
+}
+
+/// The account's key, made when it has none yet (`make`) and no sealed file is there to say it had one.
+fn key_of_unlocked(w : World, dir : String, kind : KeyKind, make : Bool) -> Result[OpenKey, String] {
+  let mut had : Option[OpenKey] = None
+  LOCAL_KEYS.with_lock(fn(k : LocalKeys) -> Unit {
+    for o in k.open {
+      if o.dir == dir && o.kind == kind.byte() { had = Some(o) }
+    }
+  })
+  match had {
+    Some(k) => return Ok(k)
+    None => ()
+  }
+  let store = match store_of(dir) {
+    Some(s) => s
+    None => return Err(KEYS_LOCKED + ": nobody was said to keep the keys of " + dir)
+  }
+  let k = if fs_exists(w, join_path(dir, kind.file())) {
+    read_key_file(w, dir, kind, store)?
+  } else {
+    if !make {
+      return Err(kind.file() + " is gone")
+    }
+    for name in state_names_unlocked(w, dir)? {
+      match key_kind_of(name) {
+        Some(of) if of.byte() == kind.byte() => match fs_read_bytes(w, state_file_path(dir, name)) {
+          Ok(raw) => if is_sealed(raw) { return Err(kind.file() + " is gone, and " + name + " needs it") }
+          Err(e) => return Err("read failed (" + name + "): " + e)
+        }
+        _ => ()
+      }
+    }
+    let slot = random_bytes_or_err(w, SLOT_LEN)?
+    let key = random_bytes_or_err(w, 32)?
+    let blob = store.wrap(slot, key)?
+    ensure_private_dir(w, dir)?
+    let path = join_path(dir, kind.file())
+    write_new_file_0600_unlocked(w, path + ".new", bytes_cat(head_of(key_mark(), kind, slot), blob), true)?
+    put_in_place_unlocked(w, path + ".new", path)?
+    // (what will be there after a restart, not what is in hand)
+    let back = read_key_file(w, dir, kind, store)?
+    if !same_bytes(back.key, key) {
+      return Err(kind.file() + " did not read back as written")
+    }
+    back
+  }
+  LOCAL_KEYS.update(fn(old : LocalKeys) -> LocalKeys {
+    old.open.push(k)
+    old
+  })
+  Ok(k)
+}
+
+/// A state file's text as it was said, sealed or not.
+fn unsealed_state_unlocked(w : World, dir : String, name : String, raw : Bytes) -> Result[Bytes, String] {
+  if !is_sealed(raw) {
+    return Ok(raw)
+  }
+  match key_kind_of(name) {
+    Some(kind) => {
+      // (said before the key is asked for: a newer app may keep its keys another way)
+      let _ = slot_in(name, raw, kind)?
+      open_bytes(name, kind, key_of_unlocked(w, dir, kind, false)?, raw)
+    }
+    None => Err(name + " is damaged")
+  }
+}
+
+/// A state file's bytes to write for its text.
+fn state_to_write_unlocked(w : World, dir : String, name : String, plain : Bytes) -> Result[Bytes, String] {
+  match (key_kind_of(name), store_of(dir)) {
+    (Some(kind), Some(_)) => seal_bytes(w, name, kind, key_of_unlocked(w, dir, kind, true)?, plain)
+    _ => Ok(plain)
+  }
+}
+
+fn state_names_unlocked(w : World, dir : String) -> Result[Array[String], String] {
+  let out : Array[String] = []
+  match fs::read_dir_names_unsorted(w, dir) {
+    Ok(names) => {
+      for nm in names {
+        if nm.length() > 5 && nm.slice(nm.length() - 5, nm.length()) == ".json" {
+          out.push(nm.slice(0, nm.length() - 5))
+        }
+      }
+    }
+    Err(e) => return Err("read failed (" + dir + "): " + e.message)
+  }
+  out.sort()
+  Ok(out)
+}
+
+/// How far the move of one file has come. A test stops the move here as a power cut would, or spoils what is on disk.
+enum MoveStep {
+  Written
+  Checked
+}
+
+/// Seals one file that is still plain. The old file is not touched until the new one, beside it, was read back from the
+/// disk and opened to the very same bytes; then it takes the old one's place in one step. Stopped at any point, one whole
+/// file is there under the name, and the next opening goes on.
+fn seal_in_place_unlocked(
+  w : World,
+  dir : String,
+  name : String,
+  kind : KeyKind,
+  plain : Bytes,
+  goes_on : (String, MoveStep) -> Bool,
+) -> Result[Unit, String] {
+  let k = key_of_unlocked(w, dir, kind, true)?
+  let path = state_file_path(dir, name)
+  let next = path + ".new"
+  write_new_file_0600_unlocked(w, next, seal_bytes(w, name, kind, k, plain)?, true)?
+  if !goes_on(name, MoveStep::Written) {
+    return Err("stopped")
+  }
+  let back = match fs_read_bytes(w, next) {
+    Ok(raw) => open_bytes(name, kind, k, raw)
+    Err(e) => Err("read failed (" + next + "): " + e)
+  }
+  match back {
+    Ok(b) if same_bytes(b, plain) => ()
+    _ => {
+      let _ = fs::remove_file(w, next)
+      return Err(name + " did not read back as written")
+    }
+  }
+  if !goes_on(name, MoveStep::Checked) {
+    return Err("stopped")
+  }
+  put_in_place_unlocked(w, next, path)
+}
+
+/// What an account keeps is readable here, or why it is not. Files an app from before this left plain are sealed on the
+/// way. One that could not be sealed (a full disk) stays as it was, still good, for the next opening.
+pub fn open_account_files_native(w : World, dir : String) -> Result[Unit, String] {
+  open_account_files_stepping_native(w, dir, fn(_n : String, _s : MoveStep) -> Bool { true })
+}
+
+fn open_account_files_stepping_native(w : World, dir : String, goes_on : (String, MoveStep) -> Bool) -> Result[Unit, String] {
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    res = match seal_account_files_unlocked(w, dir, goes_on) {
+      Ok(_) => match load_json_state_checked_unlocked(w, dir, "identity") {
+        Ok(_) => Ok(())
+        Err(e) => Err(e)
+      }
+      Err(e) => Err(e)
+    }
+  })
+  res
+}
+
+fn seal_account_files_unlocked(w : World, dir : String, goes_on : (String, MoveStep) -> Bool) -> Result[Unit, String] {
+  if dir.length() == 0 || !fs_exists(w, dir) || store_of(dir).is_none() {
+    return Ok(())
+  }
+  let plain : Array[(String, KeyKind, Bytes)] = []
+  let sealed : Array[String] = []
+  for name in state_names_unlocked(w, dir)? {
+    let kind = match key_kind_of(name) {
+      Some(k) => k
+      None => continue
+    }
+    let raw = match fs_read_bytes(w, state_file_path(dir, name)) {
+      Ok(b) => b
+      // (whoever needs it says so)
+      Err(_) => continue
+    }
+    if is_sealed(raw) {
+      // Any file from a newer app holds the whole account: what this one wrote beside it could undo it.
+      match slot_in(name, raw, kind) {
+        Err(e) if str_contains(e, NEWER_FORMAT) => return Err(e)
+        _ => ()
+      }
+      sealed.push(name)
+    } else if assert_file_mode_0600(w, state_file_path(dir, name)).is_ok() && json::parse(raw.to_string()).is_ok() {
+      plain.push((name, kind, raw))
+    }
+  }
+  if sealed.length() > 0 || plain.length() > 0 {
+    let _ = key_of_unlocked(w, dir, KeyKind::Identity, true)?
+  }
+  for p in plain {
+    match seal_in_place_unlocked(w, dir, p.0, p.1, p.2, goes_on) {
+      Ok(_) => sealed.push(p.0)
+      Err("stopped") => return Err("stopped")
+      Err(e) => log_fault_native(w, "sealing " + p.0, e)
+    }
+  }
+  sweep_left_over_unlocked(w, dir, sealed)
+  Ok(())
+}
+
+/// What a write cut short left beside a file now sealed: it may hold the file's text in the plain.
+fn sweep_left_over_unlocked(w : World, dir : String, sealed : Array[String]) -> Unit {
+  match fs::read_dir_names_unsorted(w, dir) {
+    Ok(names) => {
+      for nm in names {
+        for name in sealed {
+          if nm == name + ".json.new" || str_starts_with(nm, name + ".json.tmp.") {
+            let _ = fs::remove_file(w, join_path(dir, nm))
+          }
+        }
+      }
+    }
+    Err(_) => ()
+  }
+}
+
+/// Forgets a key, and with it whatever is still sealed under it.
+fn forget_key_unlocked(w : World, dir : String, kind : KeyKind) -> Unit {
+  let path = join_path(dir, kind.file())
+  match (store_of(dir), fs_read_bytes(w, path)) {
+    (Some(KeyStore::System), Ok(raw)) => match slot_in(kind.file(), raw, kind) {
+      Ok(slot) => { let _ = link_keystore::forget_secret(hex_of(slot)) }
+      Err(_) => ()
+    }
+    _ => ()
+  }
+  let _ = fs::remove_file(w, path)
+  LOCAL_KEYS.update(fn(old : LocalKeys) -> LocalKeys {
+    let open : Array[OpenKey] = []
+    for k in old.open { if k.dir != dir || k.kind != kind.byte() { open.push(k) } }
+    LocalKeys::{ stores: old.stores, open }
+  })
+}
