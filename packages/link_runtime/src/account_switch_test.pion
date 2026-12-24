@@ -1,0 +1,171 @@
+// The account behind the page changes: while the new one is read for the first time, the page says that it is signing in.
+// It offers no sign-in button, and a press where one would be starts no second sign-in and does not stop this one.
+
+import "fs"
+import "link_ui"
+import "ui"
+import "view"
+
+/// One way to come to another account inside Monoid.
+struct AsCase {
+  name : String
+  /// Monoid's account is changed under the page (else the service refuses the session and gives a new account for the same one).
+  host_changes : Bool
+  is_mobile : Bool
+}
+
+/// Whether the page says just `label` somewhere (`find` takes a part of it too).
+fn as_says(t : ui::Tester, label : String) -> Bool {
+  for said in t.words() {
+    if said.0 == label {
+      return true
+    }
+  }
+  false
+}
+
+test "while another account is read, the page offers no second sign-in, on a phone and a desktop" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  // 0: nothing asked of the new account; 1: its first read waits; 2: it may be answered
+  let stage = AtomicInt::new(0)
+  let exchanges = AtomicInt::new(0)
+  // whether the service refuses the first account's session (else it is out of reach, and the page shows what is kept)
+  let refuses = AtomicInt::new(0)
+  let next_sub : Mutex[String] = Mutex::new("")
+  let wrong : Array[String] = []
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, _body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "POST" && target == "/api/v1/auth/monoid" {
+          let _ = exchanges.fetch_add(1)
+          let mut sub = ""
+          next_sub.with_lock(fn(v : String) -> Unit { sub = v })
+          mock_http_reply(w, cfd, 200, "{\"user_id\":\"u-next\",\"email\":\"\",\"handle\":\"\",\"display_name\":\"Maya\",\"monoid_sub\":\"\{sub}\",\"session_token\":\"tok-next\"}")
+        } else if target == "/api/v1/me" && str_contains(raw, "tok-next") {
+          if stage.load() == 0 {
+            stage.store(1)
+            let mut k = 0
+            while stage.load() == 1 && k < 500 {
+              sleep_ms(w, 10)
+              k = k + 1
+            }
+          }
+          mock_http_reply(w, cfd, 503, "{}")
+        } else if target == "/api/v1/me" && refuses.load() != 0 {
+          mock_http_reply(w, cfd, 401, "{\"code\":\"unauthorized\"}")
+        } else {
+          mock_http_reply(w, cfd, 503, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    for c in [
+      AsCase::{ name: "phone, account changed in Monoid", host_changes: true, is_mobile: true },
+      AsCase::{ name: "desktop, account changed in Monoid", host_changes: true, is_mobile: false },
+      AsCase::{ name: "phone, session refused and a new account given", host_changes: false, is_mobile: true },
+      AsCase::{ name: "desktop, session refused and a new account given", host_changes: false, is_mobile: false },
+    ] {
+      let root = "/tmp/mlk-account-switch-" + clock_now_ms(w).to_string()
+      reentry_account(w, root, url)
+      stage.store(0)
+      exchanges.store(0)
+      refuses.store(0)
+      let asked = AtomicInt::new(0)
+      let host_sub : Mutex[String] = Mutex::new("sub_lin_1")
+      let sub_now = fn() -> String {
+        let mut v = ""
+        host_sub.with_lock(fn(x : String) -> Unit { v = x })
+        v
+      }
+      next_sub.update(fn(_old : String) -> String { if c.host_changes { "sub_maya_2" } else { "sub_lin_1" } })
+      let host = link_ui::LinkPluginHost::{
+        embedded_in_monoid: true,
+        request_monoid_identity_token: fn(_n : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit {
+          let _ = asked.fetch_add(1)
+          done(link_ui::MonoidIdentityTokenResult::Ok("idjwt-next"))
+        },
+        monoid_account_sub: sub_now,
+        monoid_account_label: fn() -> String { "Lin" },
+        monoid_user_name: fn() -> String { "Lin" },
+        relay_origin: url,
+        on_request_monoid_login: fn() { () },
+        on_copy_text: fn(_s : String) { () },
+        on_open_url: fn(_u : String) { () },
+        on_exit_plugin: None,
+        back_hook: None,
+        dark_mode: None,
+      }
+      scope(w, fn(rs : Scope) -> Unit {
+        let (worker, handle) = start_link_plugin_runtime(w, rs, host, root, url, "", default_server_url=url)
+        let t = ui::Tester::tree(
+          fn(root_view : view::View) -> Unit {
+            link_ui::mount_link_plugin(root_view, host, worker, is_mobile=c.is_mobile, initial_snapshot=link_ui::empty_live_snapshot(url, "native_ios", "secure_enclave"))
+          },
+          w=if c.is_mobile { 390.0 } else { 1280.0 },
+          h=844.0,
+          platform=if c.is_mobile { 1 } else { 0 },
+        )
+        // (the runtime answers on its own thread: each wait ends as soon as what it waits for is there)
+        let pump = fn(over : () -> Bool) -> Bool {
+          let mut left = 250
+          while left > 0 && !over() {
+            sleep_ms(w, 20)
+            t.frame(ms=16.0)
+            left = left - 1
+          }
+          over()
+        }
+        // (the first account is on the page: its room, kept on this device)
+        if !pump(fn() { t.find("Maya") is Some(_) }) { panic(c.name + ": the first account shows") }
+        if c.host_changes {
+          host_sub.update(fn(_old : String) -> String { "sub_maya_2" })
+          handle.notify_host_account_changed("sub_maya_2")
+        } else {
+          refuses.store(1)
+          let _ = worker.send(link_ui::Cmd::RefreshAll)
+        }
+        if !pump(fn() { stage.load() == 1 }) { panic(c.name + ": the new account is read") }
+        // (what the runtime said before that read is all on the page)
+        for _ in 0..<5 {
+          sleep_ms(w, 10)
+          t.frame(ms=16.0)
+        }
+        let before = asked.load()
+        let offers = as_says(t, "用 Monoid 登录")
+        if offers { wrong.push(c.name + ": a sign-in button is offered") }
+        if !offers && !as_says(t, "正在用 Monoid 登录…") { wrong.push(c.name + ": the page does not say that it is signing in") }
+        // a press where the button is, or would be
+        if t.find("用 Monoid 登录") is Some(_) {
+          t.tap_text("用 Monoid 登录")
+        }
+        for _ in 0..<10 {
+          sleep_ms(w, 10)
+          t.frame(ms=16.0)
+        }
+        if asked.load() != before { wrong.push(c.name + ": the press starts another sign-in") }
+        stage.store(2)
+        let gone = pump(fn() { !as_says(t, "用 Monoid 登录") && !as_says(t, "正在用 Monoid 登录…") })
+        if !gone { wrong.push(c.name + ": the new account is not shown in the end") }
+        let mut kept = ""
+        handle.ws_cfg_box.with_lock(fn(q : (String, String, String, Int)) -> Unit { kept = q.1 })
+        if kept != "tok-next" { wrong.push(c.name + ": the change of account was stopped") }
+        if exchanges.load() != 1 { wrong.push(c.name + ": \{exchanges.load()} sign-ins, not 1") }
+        t.dispose()
+        handle.shutdown()
+      })
+      let _ = fs::remove_dir(w, root)
+    }
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  if wrong.length() > 0 {
+    panic("another account is read: " + wrong.join("; "))
+  }
+}
