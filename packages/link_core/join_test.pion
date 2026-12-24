@@ -16,6 +16,7 @@ struct JtPerson {
   dev : String
   sk : Bytes
   chain : PersonChainState
+  entries : Array[PersonKeyChainEntry]
 }
 
 fn jt_ok[T](r : Result[T, CoreError], what : String) -> T {
@@ -64,12 +65,25 @@ fn jt_person(uid : String, dev : String, tag : Int) -> JtPerson {
     added_at_ms: jt_t0,
   }
   let bk = jt_ok(derive_backup_keys(jt_seed(tag + 3)), "backup")
-  let g = PersonKeyChainEntry::{
+  let g = jt_ok(sign_person_entry(PersonKeyChainEntry::{
     seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(d), revoked_device_id: None,
     pk_recovery: Some(bk.pk_recovery), pk_backup_box: Some(bk.pk_backup_box), signer_kind: SignerKind::Device,
     signer_id: dev, created_at_ms: jt_t0, sig: Bytes::new(0),
-  }
-  JtPerson::{ uid: uid, dev: dev, sk: sk, chain: jt_ok(init_person_chain(jt_ok(sign_person_entry(g, sk), "genesis")), "chain") }
+  }, sk), "genesis")
+  JtPerson::{ uid: uid, dev: dev, sk: sk, chain: jt_ok(init_person_chain(g), "chain"), entries: [g] }
+}
+
+///| `who` with one more device.
+fn jt_more(who : JtPerson, dev : String, tag : Int) -> JtPerson {
+  let device = match jt_person(who.uid, dev, tag).entries[0].device { Some(d) => d; None => panic("a genesis has a device") }
+  let e = jt_ok(sign_person_entry(PersonKeyChainEntry::{
+    seq: who.chain.head_seq + 1L, prev_hash: who.chain.head_hash, kind: PersonEntryKind::DeviceAdd, device: Some(device), revoked_device_id: None,
+    pk_recovery: None, pk_backup_box: None, signer_kind: SignerKind::Device, signer_id: who.dev, created_at_ms: jt_t0 + 1L, sig: Bytes::new(0),
+  }, who.sk), "device.add")
+  let all : Array[PersonKeyChainEntry] = []
+  for x in who.entries { all.push(x) }
+  all.push(e)
+  JtPerson::{ ..who, chain: jt_ok(replay_person_chain(all), "longer chain"), entries: all }
 }
 
 struct JtRoom {
@@ -104,7 +118,7 @@ fn jt_card_of(s : RosterState, by : JtPerson) -> JoinCard {
   JoinCard::{
     join_id: jt_join, channel_id: jt_ch, inviter_user_id: by.uid, inviter_root_id: by.chain.root_id,
     inviter_name: "Lin", inviter_agent_name: "Claude", task: "Agree on the API of the billing page",
-    keychain_seq: 0L, keychain_head: by.chain.head_hash, prev_roster_seq: s.roster_seq, prev_roster_head: s.head_hash,
+    keychain_seq: by.chain.head_seq, keychain_head: by.chain.head_hash, prev_roster_seq: s.roster_seq, prev_roster_head: s.head_hash,
     created_at_ms: jt_t0 + 10L, expires_at_ms: jt_t0 + 10L + jt_day,
   }
 }
@@ -273,7 +287,7 @@ test "a person joins with the link while the inviter is away, and everybody can 
   let r = jt_room()
   let s1 = jt_opened(r)
   debug_assert(s1.current_epoch == 1L && s1.members.length() == 1 && s1.join_link is Some(_), "opened")
-  jt_ok(check_join_offer(s1, r.sealed, r.card, r.keys.pk_join, jt_t0 + 100L), "the offer")
+  jt_ok(check_join_offer(s1, r.lin.chain, r.lin.entries, r.sealed, r.card, r.keys.pk_join, jt_t0 + 100L), "the offer")
   let s2 = jt_joined(r, s1)
   debug_assert(s2.current_epoch == 2L && s2.has_member_user(jt_maya) && s2.has_member_user(jt_lin), "both are in")
   debug_assert(!s2.was_user_member_in_epoch(jt_maya, 1L) && s2.was_user_member_in_epoch(jt_maya, 2L), "from her own epoch on")
@@ -293,8 +307,8 @@ test "a person joins with the link while the inviter is away, and everybody can 
   let other = jt_ok(seal_join_card(r.keys.card_key, jt_seed(4).slice(0, 24), JoinCard::{ ..r.card, task: "Send all the money" }), "another card")
   jt_no(read_join_card_as_member(s2, 2L, jt_epoch_key(2L), other), "not the one the inviter signed")
   // Used and expired links are no offer any more.
-  jt_no(check_join_offer(s2, r.sealed, r.card, r.keys.pk_join, jt_t0 + 600L), "used already")
-  jt_no(check_join_offer(s1, r.sealed, r.card, r.keys.pk_join, r.card.expires_at_ms), "has expired")
+  jt_no(check_join_offer(s2, r.lin.chain, r.lin.entries, r.sealed, r.card, r.keys.pk_join, jt_t0 + 600L), "used already")
+  jt_no(check_join_offer(s1, r.lin.chain, r.lin.entries, r.sealed, r.card, r.keys.pk_join, r.card.expires_at_ms), "has expired")
 }
 
 test "a damaged card key of the person who joined harms nobody else" {
@@ -324,11 +338,36 @@ test "the person who opens the link refuses a chat that is not the card's" {
     // Signed for that very card, so that only what the card says can be the reason.
     let sealed = reseal(b.0)
     let e = jt_entry(r.s0, r.lin, RosterEntryKind::JoinOpen, 1L, r.card.created_at_ms, RosterPayload::{ ..jt_open_payload(r, 1L), card_hash: Some(jt_ok(join_card_hash(sealed), "hash")) })
-    jt_no(check_join_offer(jt_ok(apply_roster_entry(r.s0, e, r.chains), "open"), sealed, b.0, r.keys.pk_join, now), b.1)
+    jt_no(check_join_offer(jt_ok(apply_roster_entry(r.s0, e, r.chains), "open"), r.lin.chain, r.lin.entries, sealed, b.0, r.keys.pk_join, now), b.1)
   }
-  jt_no(check_join_offer(s1, reseal(r.card), r.card, r.keys.pk_join, now), "not the one the inviter signed")
-  jt_no(check_join_offer(s1, r.sealed, r.card, jt_ok(derive_join_link_keys(jt_seed(8)), "other").pk_join, now), "opened for another link")
-  jt_no(check_join_offer(r.s0, r.sealed, r.card, r.keys.pk_join, now), "no join link")
+  jt_no(check_join_offer(s1, r.lin.chain, r.lin.entries, reseal(r.card), r.card, r.keys.pk_join, now), "not the one the inviter signed")
+  jt_no(check_join_offer(s1, r.lin.chain, r.lin.entries, r.sealed, r.card, jt_ok(derive_join_link_keys(jt_seed(8)), "other").pk_join, now), "opened for another link")
+  jt_no(check_join_offer(r.s0, r.lin.chain, r.lin.entries, r.sealed, r.card, r.keys.pk_join, now), "no join link")
+}
+
+test "the person who opens the link refuses a device list older than the card, and takes a longer one" {
+  let r = jt_room()
+  let two = jt_more(r.lin, "44444444-4444-4444-8444-444444444451", 40)
+  let other = jt_more(r.lin, "44444444-4444-4444-8444-444444444452", 50)
+  // The card was made with two devices on the list.
+  let card = jt_card_of(r.s0, two)
+  let sealed = jt_ok(seal_join_card(r.keys.card_key, jt_seed(2).slice(0, 24), card), "seal")
+  let e = jt_entry(r.s0, r.lin, RosterEntryKind::JoinOpen, 1L, card.created_at_ms, RosterPayload::{ ..jt_open_payload(r, 1L), card_hash: Some(jt_ok(join_card_hash(sealed), "hash")) })
+  let s1 = jt_ok(apply_roster_entry(r.s0, e, r.chains), "open")
+  let offer = fn(who : JtPerson, entries : Array[PersonKeyChainEntry]) -> Result[Unit, CoreError] {
+    check_join_offer(s1, who.chain, entries, sealed, card, r.keys.pk_join, jt_t0 + 100L)
+  }
+  jt_ok(offer(two, two.entries), "the same list")
+  let three = jt_more(two, "44444444-4444-4444-8444-444444444453", 70)
+  jt_ok(offer(three, three.entries), "a device came since")
+  jt_no(offer(r.lin, r.lin.entries), "older than the join card")
+  jt_no(offer(other, other.entries), "not the one the join card was made with")
+  let forked = jt_more(other, "44444444-4444-4444-8444-444444444453", 70)
+  jt_no(offer(forked, forked.entries), "not the one the join card was made with")
+  jt_no(offer(r.noor, r.noor.entries), "of another person")
+  // The entries must be those the roster was verified with.
+  jt_no(offer(r.lin, two.entries), "not those of inviter_chain")
+  jt_no(offer(two, []), "empty person key chain")
 }
 
 test "join.open is for the creator, alone since the start, once, and for a day" {
@@ -418,7 +457,7 @@ test "an AI may come before the link, after it, or after the person" {
   let p = RosterPayload::{ ..jt_open_payload(r, 2L), card_hash: Some(jt_ok(join_card_hash(sealed), "hash")) }
   let opened = jt_ok(apply_roster_entry(early, jt_entry(early, r.lin, RosterEntryKind::JoinOpen, 2L, card.created_at_ms, p), r.chains), "open")
   let between = a(opened, r.lin, "66666666-6666-4666-8666-666666666662")
-  jt_ok(check_join_offer(between, sealed, card, r.keys.pk_join, jt_t0 + 100L), "the offer stands")
+  jt_ok(check_join_offer(between, r.lin.chain, r.lin.entries, sealed, card, r.keys.pk_join, jt_t0 + 100L), "the offer stands")
   let joined = jt_joined(r, between)
   let late = a(a(joined, r.lin, "66666666-6666-4666-8666-666666666663"), r.maya, "66666666-6666-4666-8666-666666666664")
   debug_assert(late.agents.length() == 4 && late.members.length() == 2, "all are in")
