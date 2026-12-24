@@ -17,6 +17,8 @@ struct Page {
   holds : signals::Ref[Int]
   /// Today, and how far the reader's clock is ahead of UTC, in minutes: what the words of a time go by.
   day : signals::Signal[(Int64, Int)]
+  /// The messages of all chats before they were last read anew.
+  before : signals::Ref[Array[ChatMessage]]
   /// The chat whose removal, or leaving, is being tried again now.
   trying : signals::Signal[String]
 }
@@ -29,6 +31,7 @@ fn Page::new(first : UiSnapshot) -> Page {
     hold: signals::ref_new(0),
     holds: signals::ref_new(0),
     day: signals::signal(day_now()),
+    before: signals::ref_new([]),
     trying: signals::signal(""),
   }
 }
@@ -187,7 +190,7 @@ fn room_look(cur : UiSnapshot, ch : ChannelRecoverability) -> RoomLook {
     has_ai: room_has_ai(cur, ch.channel_id, cur.now_ms),
     ends: if ch.over == ChatEnd::GoesOn { room_ends_label(ch, cur.now_ms) } else { "" },
     ends_soon: room_ends_soon(ch, cur.now_ms),
-    over: ch.over.words(),
+    over: if ch.over == ChatEnd::NeedsUpdate { "" } else { ch.over.words() },
     has_menu: room_undone(cur, ch.channel_id) == Undone::Nothing && room_menu(ch).length() > 0,
   }
 }
@@ -208,6 +211,7 @@ fn room_looks(cur : UiSnapshot) -> Array[RoomLook] {
 }
 
 fn room_before(a : RoomLook, b : RoomLook) -> Bool {
+  // (one that waits for an update is not over)
   if (a.over != "") != (b.over != "") {
     return b.over != ""
   }
@@ -380,9 +384,140 @@ fn room_name(cur : UiSnapshot, channel_id : String) -> String {
   }
 }
 
-/// What a room warns of: who the other is, then the order of its messages ("": nothing).
-fn room_alerts(cur : UiSnapshot) -> (Bool, String, Bool, String) {
-  (cur.trust_break_alert, cur.trust_break_detail, cur.fork_alert || cur.gap_alert, cur.integrity_detail)
+/// What a room warns of: itself, or by who is in it. One that cannot be used says only that.
+fn room_doubt(cur : UiSnapshot, channel_id : String) -> RoomDoubt {
+  let mut out = RoomDoubt::{ peer: false, order: false }
+  let ch = match find_channel(cur, channel_id) { Some(c) => c; None => return out }
+  if ch.over == ChatEnd::Unusable || ch.over == ChatEnd::NeedsUpdate {
+    return out
+  }
+  for d in cur.room_doubts {
+    if d.0 == channel_id { out = d.1 }
+  }
+  for uid in cur.people_doubted {
+    let mut here = uid != "" && ch.peer_user_id == uid
+    for p in ch.people {
+      if uid != "" && p.user_id == uid && !p.me { here = true }
+    }
+    if here { out = RoomDoubt::{ ..out, peer: true } }
+  }
+  out
+}
+
+/// What stands at a room's foot.
+#derive(Eq)
+enum RoomFoot {
+  Say
+  NewChat
+  /// Words alone.
+  Told(String)
+  Nothing
+}
+
+fn room_foot(cur : UiSnapshot, channel_id : String) -> RoomFoot {
+  match room_over(cur, channel_id) {
+    ChatEnd::Unusable => RoomFoot::NewChat
+    ChatEnd::NeedsUpdate => RoomFoot::Told(ChatEnd::NeedsUpdate.words())
+    // (nothing can be said before the other is in, or to one who cannot be reached)
+    _ if room_is_mute(cur, channel_id) => RoomFoot::Nothing
+    ChatEnd::GoesOn => RoomFoot::Say
+    _ => RoomFoot::NewChat
+  }
+}
+
+/// What a room says under its last message of its end.
+fn room_end_words(cur : UiSnapshot, channel_id : String) -> String {
+  match room_over(cur, channel_id) { ChatEnd::NeedsUpdate => ""; over => over.words() }
+}
+
+/// Words typed and not said yet, by chat: what is typed in one is never found in another's field, and what could not be
+/// sent comes back to the field of its own.
+struct Drafts {
+  field : ui::Field
+  /// The chat the field is of.
+  at : signals::Ref[String]
+  kept : signals::Ref[Array[(String, String)]]
+  /// `(req_id, channel_id, words)`: those on their way, and those that came back. One that came back is sent under the same
+  /// id again, so that it is said once if it had got through.
+  sent : signals::Ref[Array[(String, String, String)]]
+  back : signals::Ref[Array[(String, String, String)]]
+  count : signals::Ref[Int]
+}
+
+fn Drafts::new(field : ui::Field) -> Drafts {
+  Drafts::{ field: field, at: signals::ref_new(""), kept: signals::ref_new([]), sent: signals::ref_new([]), back: signals::ref_new([]), count: signals::ref_new(0) }
+}
+
+fn Drafts::clear(self : Drafts) -> Unit {
+  self.field.set("")
+  self.kept.v = []
+  self.sent.v = []
+  self.back.v = []
+}
+
+/// The field is of `channel_id` from now on.
+fn Drafts::go(self : Drafts, channel_id : String) -> Unit {
+  if self.at.v == channel_id {
+    return ()
+  }
+  self.kept.v = set_of_chat(self.kept.v, self.at.v, self.field.text(), "")
+  self.at.v = channel_id
+  self.field.set(self.kept_of(channel_id))
+}
+
+fn Drafts::kept_of(self : Drafts, channel_id : String) -> String {
+  for d in self.kept.v { if d.0 == channel_id { return d.1 } }
+  ""
+}
+
+/// What is typed, off the field and on its way, with the id it goes under.
+fn Drafts::send(self : Drafts, now_ms : Int64) -> Option[(String, String)] {
+  let words = self.field.text().trim().to_string()
+  if self.at.v == "" || words == "" {
+    return None
+  }
+  self.count.v = self.count.v + 1
+  let mut id = "m-\{now_ms}-\{self.count.v}"
+  for b in self.back.v { if b.1 == self.at.v && b.2 == words { id = b.0 } }
+  self.back.v = without_send(self.back.v, id)
+  self.sent.v.push((id, self.at.v, words))
+  self.field.set("")
+  Some((id, words))
+}
+
+fn without_send(all : Array[(String, String, String)], id : String) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  for s in all { if s.0 != id { out.push(s) } }
+  out
+}
+
+fn Drafts::told(self : Drafts, id : String, went : Bool) -> Unit {
+  if went {
+    // (it had got through after all: it does not wait to be said twice)
+    for b in self.back.v {
+      if b.0 == id && self.at.v == b.1 && self.field.text().trim().to_string() == b.2 { self.field.set("") }
+      if b.0 == id && self.at.v != b.1 && self.kept_of(b.1) == b.2 { self.kept.v = set_of_chat(self.kept.v, b.1, "", "") }
+    }
+    self.back.v = without_send(self.back.v, id)
+  } else {
+    for s in self.sent.v {
+      if s.0 == id {
+        let here = self.at.v == s.1
+        let typed = if here { self.field.text() } else { self.kept_of(s.1) }
+        let words = if typed.trim().to_string() == "" { s.2 } else { s.2 + " " + typed }
+        if here { self.field.set(words) } else { self.kept.v = set_of_chat(self.kept.v, s.1, words, "") }
+        self.back.v.push(s)
+      }
+    }
+  }
+  self.sent.v = without_send(self.sent.v, id)
+}
+
+/// What a chat still shows though it was not read this time: what it showed before.
+fn Page::keep_as_was(self : Page, channel_id : String) -> Unit {
+  let kept : Array[ChatMessage] = []
+  for m in self.before.v { if m.channel_id == channel_id { kept.push(m) } }
+  self.told.v = UiSnapshot::{ ..self.told.v, messages: merge_messages_ordered(self.told.v.messages, kept) }
 }
 
 fn code_unconfirmed(cur : UiSnapshot) -> Bool {
