@@ -1,0 +1,240 @@
+// The messages of each chat as this device last read them, so a page opened without a network shows them. They are a copy:
+// the service has them too, a sync reads them again, and one that can't be read is dropped.
+//
+// They are sealed under a key of their own (`KeyKind::Messages`), forgotten at sign-out with every copy under it. Nothing
+// is kept where nobody keeps keys, nor of a chat this device no longer shows (a temporary one past its time).
+
+import "fs"
+import "json"
+import "link_ui"
+
+/// The last ones of a chat; what came before is read from the service.
+let MESSAGES_KEPT : Int = 500
+
+fn messages_name(channel_id : String) -> String {
+  "messages_" + channel_id
+}
+
+fn is_messages_name(name : String) -> Bool {
+  str_starts_with(name, "messages_")
+}
+
+/// The people messages speak of, each list once: nearly every message of a chat has the same one.
+struct PeopleTable {
+  lists : Array[ImmArray[link_ui::ChatPerson]]
+}
+
+fn PeopleTable::json_of(self : PeopleTable, who : link_ui::Who) -> json::Json {
+  let mut at = -1
+  // (the newest list is the likeliest)
+  for i in 0..<self.lists.length() {
+    let k = self.lists.length() - 1 - i
+    if self.lists[k] == who.people {
+      at = k
+      break
+    }
+  }
+  if at < 0 {
+    at = self.lists.length()
+    self.lists.push(who.people)
+  }
+  json::Json::obj([("of", json::Json::int(at.to_int64())), ("at", json::Json::int(who.at.to_int64()))])
+}
+
+fn PeopleTable::who_of(self : PeopleTable, j : Option[json::Json]) -> link_ui::Who {
+  let v = match j { Some(v) => v; None => return link_ui::Who::nobody() }
+  let at = v.get_i64("of").unwrap_or(-1L).to_int()
+  if at < 0 || at >= self.lists.length() {
+    return link_ui::Who::nobody()
+  }
+  link_ui::Who::{ people: self.lists[at], at: v.get_i64("at").unwrap_or(-1L).to_int() }
+}
+
+fn PeopleTable::note_json(self : PeopleTable, note : link_ui::ChatNote) -> json::Json {
+  let of = fn(kind : String, whos : Array[link_ui::Who], name : String, count : Int) -> json::Json {
+    let list : Array[json::Json] = []
+    for who in whos { list.push(self.json_of(who)) }
+    json::Json::obj([
+      ("kind", json::Json::str(kind)), ("who", json::Json::arr(list)), ("name", json::Json::str(name)),
+      ("count", json::Json::int(count.to_int64())),
+    ])
+  }
+  match note {
+    link_ui::ChatNote::Said => json::Json::null()
+    link_ui::ChatNote::Unread(n) => of("unread", [], "", n)
+    link_ui::ChatNote::PersonIn(who) => of("person_in", [who], "", 0)
+    link_ui::ChatNote::PersonLeft(who) => of("person_left", [who], "", 0)
+    link_ui::ChatNote::PersonRemoved(by, who) => of("person_removed", [by, who], "", 0)
+    link_ui::ChatNote::AiIn(whose, name) => of("ai_in", [whose], name, 0)
+    link_ui::ChatNote::AiLeft(whose, name) => of("ai_left", [whose], name, 0)
+    link_ui::ChatNote::AiRemoved(by, whose, name) => of("ai_removed", [by, whose], name, 0)
+  }
+}
+
+fn PeopleTable::note_of(self : PeopleTable, j : json::Json) -> Option[link_ui::ChatNote] {
+  let whos = j.get_array("who").unwrap_or([])
+  let who = fn(i : Int) -> link_ui::Who { self.who_of(if i < whos.length() { Some(whos[i]) } else { None }) }
+  let name = j.get_str("name").unwrap_or("")
+  match j.get_str("kind").unwrap_or("") {
+    "" => Some(link_ui::ChatNote::Said)
+    "unread" => Some(link_ui::ChatNote::Unread(j.get_i64("count").unwrap_or(1L).to_int()))
+    "person_in" => Some(link_ui::ChatNote::PersonIn(who(0)))
+    "person_left" => Some(link_ui::ChatNote::PersonLeft(who(0)))
+    "person_removed" => Some(link_ui::ChatNote::PersonRemoved(who(0), who(1)))
+    "ai_in" => Some(link_ui::ChatNote::AiIn(who(0), name))
+    "ai_left" => Some(link_ui::ChatNote::AiLeft(who(0), name))
+    "ai_removed" => Some(link_ui::ChatNote::AiRemoved(who(0), who(1), name))
+    _ => None
+  }
+}
+
+fn sender_kind_word(k : link_ui::SenderKind) -> String {
+  match k {
+    link_ui::SenderKind::HumanDevice => "person"
+    link_ui::SenderKind::AgentViaLink => "ai"
+    link_ui::SenderKind::AppSystem => "app"
+  }
+}
+
+fn sender_kind_of(word : String) -> Option[link_ui::SenderKind] {
+  match word {
+    "person" => Some(link_ui::SenderKind::HumanDevice)
+    "ai" => Some(link_ui::SenderKind::AgentViaLink)
+    "app" => Some(link_ui::SenderKind::AppSystem)
+    _ => None
+  }
+}
+
+fn role_word(r : link_ui::SpeakerRole) -> String {
+  match r {
+    link_ui::SpeakerRole::MyHuman => "me"
+    link_ui::SpeakerRole::PeerHuman => "other"
+    link_ui::SpeakerRole::MyAgent => "my_ai"
+    link_ui::SpeakerRole::PeerAgent => "other_ai"
+    link_ui::SpeakerRole::SystemNote => "note"
+  }
+}
+
+fn role_of(word : String) -> Option[link_ui::SpeakerRole] {
+  match word {
+    "me" => Some(link_ui::SpeakerRole::MyHuman)
+    "other" => Some(link_ui::SpeakerRole::PeerHuman)
+    "my_ai" => Some(link_ui::SpeakerRole::MyAgent)
+    "other_ai" => Some(link_ui::SpeakerRole::PeerAgent)
+    "note" => Some(link_ui::SpeakerRole::SystemNote)
+    _ => None
+  }
+}
+
+fn messages_json(msgs : Array[link_ui::ChatMessage]) -> json::Json {
+  let table = PeopleTable::{ lists: [] }
+  let items : Array[json::Json] = []
+  for m in msgs {
+    items.push(json::Json::obj([
+      ("seq", json::Json::int(m.seq)), ("epoch", json::Json::int(m.epoch_id)), ("row", json::Json::int(m.row)),
+      ("by", json::Json::str(sender_kind_word(m.sender_kind))), ("role", json::Json::str(role_word(m.speaker_role))),
+      ("who", table.json_of(m.who)), ("ai", json::Json::str(m.ai)), ("note", table.note_json(m.note)),
+      ("body", json::Json::str(m.body)), ("at", json::Json::int(m.sent_at_ms)), ("tag", json::Json::str(m.agent_status_tag)),
+    ]))
+  }
+  let lists : Array[json::Json] = []
+  for p in table.lists { lists.push(people_json_native(p)) }
+  json::Json::obj([("people", json::Json::arr(lists)), ("messages", json::Json::arr(items))])
+}
+
+fn messages_of_json(channel_id : String, j : json::Json) -> Array[link_ui::ChatMessage] {
+  let table = PeopleTable::{ lists: [] }
+  for l in j.get_array("people").unwrap_or([]) {
+    table.lists.push(people_kept_native(json::Json::obj([("people", l)])))
+  }
+  let out : Array[link_ui::ChatMessage] = []
+  for it in j.get_array("messages").unwrap_or([]) {
+    match (sender_kind_of(it.get_str("by").unwrap_or("")), role_of(it.get_str("role").unwrap_or("")), table.note_of(it.get("note").unwrap_or(json::Json::null()))) {
+      (Some(kind), Some(role), Some(note)) => out.push(link_ui::ChatMessage::{
+        channel_id: channel_id,
+        seq: it.get_i64("seq").unwrap_or(0L),
+        epoch_id: it.get_i64("epoch").unwrap_or(0L),
+        sender_kind: kind,
+        who: table.who_of(it.get("who")),
+        ai: it.get_str("ai").unwrap_or(""),
+        note: note,
+        body: it.get_str("body").unwrap_or(""),
+        sent_at_ms: it.get_i64("at").unwrap_or(0L),
+        row: it.get_i64("row").unwrap_or(0L),
+        speaker_role: role,
+        agent_status_tag: it.get_str("tag").unwrap_or(""),
+      })
+      _ => ()
+    }
+  }
+  out
+}
+
+fn kept_messages_native(world : World, home_dir : String, channel_id : String) -> Array[link_ui::ChatMessage] {
+  match load_json_state_checked(world, home_dir, messages_name(channel_id)) {
+    Ok(Some(j)) => messages_of_json(channel_id, j)
+    _ => []
+  }
+}
+
+/// The last ones, in order.
+fn last_messages(msgs : Array[link_ui::ChatMessage]) -> Array[link_ui::ChatMessage] {
+  let mut top = 0L
+  for m in msgs { if m.seq > top { top = m.seq } }
+  let some : Array[link_ui::ChatMessage] = []
+  for m in msgs { if m.seq > top - MESSAGES_KEPT.to_int64() { some.push(m) } }
+  dedup_sort_messages([], some)
+}
+
+/// Keeps `read` of a chat: the whole chat as just read (`whole`), or what came since. Written only when something changed.
+fn keep_messages_native(world : World, home_dir : String, channel_id : String, read : Array[link_ui::ChatMessage], whole : Bool) -> Unit {
+  if home_dir.length() == 0 || channel_id.length() == 0 || read.length() == 0 || store_of(home_dir).is_none() {
+    return ()
+  }
+  let msgs = last_messages(read)
+  match rmw_json_state_locked_native(world, home_dir, messages_name(channel_id), fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let had = match cur { Ok(Some(j)) => json_stringify_or_empty(j); _ => "" }
+    let all : Array[link_ui::ChatMessage] = []
+    if !whole {
+      match cur {
+        Ok(Some(j)) => {
+          for m in messages_of_json(channel_id, j) {
+            let mut again = false
+            for n in msgs { if n.row == m.row && (m.row > 0L || n.seq == m.seq) { again = true; break } }
+            if !again { all.push(m) }
+          }
+        }
+        _ => ()
+      }
+    }
+    for m in msgs { all.push(m) }
+    let j = messages_json(last_messages(all))
+    if json_stringify_or_empty(j) == had { Ok(JsonRmwOp::Keep) } else { Ok(JsonRmwOp::Write(j)) }
+  }) {
+    Ok(_) => ()
+    // (a copy: the page has them, and the service)
+    Err(e) => log_fault_native(world, "keeping messages", e)
+  }
+}
+
+/// Drops the copies of the chats not in `shown`.
+fn drop_messages_but_native(world : World, home_dir : String, shown : Array[String]) -> Unit {
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    drop_messages_unlocked(world, home_dir, shown)
+  })
+}
+
+fn drop_messages_unlocked(world : World, home_dir : String, shown : Array[String]) -> Unit {
+  let kept : Array[String] = []
+  for cid in shown { kept.push(messages_name(cid)) }
+  match state_names_unlocked(world, home_dir) {
+    Ok(names) => {
+      for name in names {
+        if is_messages_name(name) && !str_in_array(kept, name) {
+          delete_state_file_unlocked(world, home_dir, name)
+        }
+      }
+    }
+    Err(_) => ()
+  }
+}

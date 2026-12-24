@@ -1,0 +1,174 @@
+// Messages kept on this device: read back as they were with no network, sealed, and gone at sign-out.
+
+import "fs"
+import "json"
+import "link_ui"
+
+struct KmRoom {
+  lin : AoPerson
+  maya : AoPerson
+  chen : AoPerson
+  a : AoRoom
+  home : String
+}
+
+/// A chat with people and AIs who come, speak, leave and are removed.
+fn km_room(w : World, n : Int) -> KmRoom {
+  let (lin, maya, chen) = ao_people()
+  let a = ao_room(n, lin, [maya, chen])
+  let ai = ao_uuid(n + 700)
+  ao_admit(a, maya, ai, None, "Codex")
+  ao_say(a, lin, "from lin")
+  ao_say(a, maya, "from \"maya\"\n第二行")
+  ao_ai_says(a, ai, "Codex", "from an ai")
+  ao_leave(a, lin, chen)
+  let home = ao_home(w, n)
+  keep_keys_in_native(home, KeyStore::InFiles)
+  KmRoom::{ lin, maya, chen, a, home }
+}
+
+fn km_look(w : World, r : KmRoom, only_new~ : Bool = false) -> AoSeen {
+  let seen = ao_look(w, r.lin, [r.lin, r.maya, r.chen], [r.a], [], home=r.home, only_new=only_new)
+  seen.sound()
+  seen
+}
+
+/// What a page opened with no network is given: the app was started again.
+fn km_offline(w : World, r : KmRoom) -> Array[link_ui::ChatMessage] {
+  keep_keys_in_native(r.home, KeyStore::InFiles)
+  sf_ok(rmw_json_state_locked_native(w, r.home, "auth", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    match cur? {
+      Some(j) => Ok(JsonRmwOp::Write(ao_with(j, "monoid_sub", json::Json::str("sub_lin_1"))))
+      None => Ok(JsonRmwOp::Keep)
+    }
+  }))
+  let out : Array[link_ui::ChatMessage] = []
+  let cfg = RelayConfig::{ base_url: sf_url, session_token: "tok", home_dir: r.home, root_home_dir: r.home }
+  let _ = hydrate_local_cache_native(w, cfg, "sub_lin_1", fn(ev : link_ui::Ev) -> Unit {
+    match ev { link_ui::Ev::HydrateMessage(m) => out.push(m); _ => () }
+  })
+  out
+}
+
+fn km_same(got : Array[link_ui::ChatMessage], want : Array[link_ui::ChatMessage], what : String) -> Unit {
+  let all = link_ui::merge_messages_ordered([], want)
+  if got.length() != all.length() { panic(what + ": " + got.length().to_string() + " messages, not " + all.length().to_string()) }
+  for i in 0..<all.length() { if got[i] != all[i] { panic(what + ": not the same: " + got[i].shown() + " / " + all[i].shown()) } }
+}
+
+fn km_file(r : KmRoom) -> String { state_file_path(r.home, messages_name(r.a.cid)) }
+
+test "with no network a chat shows what was last read in it, sealed on this device" (w : World) {
+  let r = km_room(w, 801)
+  let first = km_look(w, r)
+  let mut rows = 0
+  for m in first.msgs { if m.row > 0L { rows = rows + 1 } }
+  if rows < 2 || first.msgs.length() < rows + 3 { panic("a chat with messages and things that happened") }
+  km_same(km_offline(w, r), first.msgs, "after a whole read")
+  let raw = sf_bytes(w, km_file(r))
+  if !is_sealed(raw) || str_contains(raw.to_string(), "from lin") || str_contains(raw.to_string(), "Codex") { panic("messages are sealed") }
+  if !is_sealed(sf_bytes(w, state_file_path(r.home, ROOM_NAMES))) { panic("names are sealed") }
+  // the same read again writes nothing
+  let _ = km_look(w, r)
+  if !same_bytes(raw, sf_bytes(w, km_file(r))) { panic("written with nothing new") }
+  // and what comes after is added to it
+  ao_say(r.a, r.maya, "later")
+  let later = km_look(w, r, only_new=true)
+  if later.said("later") == "(no such message)" || later.said("from lin") != "(no such message)" { panic("only what is new is read") }
+  let all = first.msgs.copy()
+  for m in later.msgs { all.push(m) }
+  km_same(km_offline(w, r), all, "after what came since")
+  let _ = fs::remove_all(w, r.home)
+}
+
+test "signing out forgets the messages, the names and their key, and keeps what opens the chats" (w : World) {
+  let r = km_room(w, 811)
+  let seen = km_look(w, r)
+  let key = join_path(r.home, KeyKind::Messages.file())
+  if !fs_exists(w, key) || !fs_exists(w, km_file(r)) { panic("they were kept") }
+  sf_ok(write_secret_file_0600(w, km_file(r) + ".tmp.1.2", "cut short".to_bytes()))
+  let identity = state_text(w, r.home, "identity")
+  let chat = state_text(w, r.home, "channel_" + r.a.cid)
+  sf_ok(clear_auth_session_only_native(w, r.home))
+  // (a sync that was still running)
+  keep_messages_native(w, r.home, r.a.cid, seen.msgs, true)
+  keep_names_native(w, r.home, r.a.cid, [("x", "陈远")], [])
+  match fs::read_dir_names_unsorted(w, r.home) {
+    Ok(names) => {
+      for nm in names {
+        if str_contains(nm, "messages") || str_contains(nm, ROOM_NAMES) || nm == "auth.json" { panic("still there: " + nm) }
+      }
+    }
+    Err(e) => panic(e.message)
+  }
+  keep_keys_in_native(r.home, KeyStore::InFiles)
+  if state_text(w, r.home, "identity") != identity || state_text(w, r.home, "channel_" + r.a.cid) != chat { panic("what opens the chats stays") }
+  // signed in again, it is kept again, under another key
+  let again = km_look(w, r)
+  km_same(km_offline(w, r), again.msgs, "signed in again")
+  let _ = fs::remove_all(w, r.home)
+}
+
+test "messages of a temporary chat past its time are deleted, with no network too" (w : World) {
+  for offline in [true, false] {
+    let r = km_room(w, if offline { 821 } else { 831 })
+    let _ = km_look(w, r)
+    if offline {
+      sf_ok(rmw_json_state_locked_native(w, r.home, "channels_summary", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+        let j = cur?.unwrap_or(json::Json::null())
+        let ch = j.get_array("channels").unwrap_or([])
+        Ok(JsonRmwOp::Write(ao_with(j, "channels", json::Json::arr([ao_with(ao_with(ch[0], "mode", json::Json::str("ephemeral")), "expires_at_ms", json::Json::int(1L))]))))
+      }))
+      if km_offline(w, r).length() != 0 { panic("nothing of it is shown") }
+    } else {
+      // (a chat this device shows no more)
+      delete_state_file(w, r.home, "channels_summary")
+      ao_look(w, r.lin, [r.lin, r.maya, r.chen], [], [], home=r.home).sound()
+    }
+    if fs_exists(w, km_file(r)) { panic("its messages are still on the disk") }
+    let _ = fs::remove_all(w, r.home)
+  }
+}
+
+test "messages whose key is gone are dropped and read again; a locked store drops nothing" (w : World) {
+  let r = km_room(w, 841)
+  let seen = km_look(w, r)
+  let raw = sf_bytes(w, km_file(r))
+  keep_keys_in_native(r.home, KeyStore::Locked)
+  match open_account_files_native(w, r.home) {
+    Err(e) => if local_file_fault_kind(e) != link_ui::IdentityFaultKind::KeysLocked { panic(e) }
+    Ok(_) => panic("it can't be opened")
+  }
+  if !same_bytes(raw, sf_bytes(w, km_file(r))) { panic("a locked store is no reason to drop anything") }
+  keep_keys_in_native(r.home, KeyStore::InFiles)
+  let _ = fs::remove_file(w, join_path(r.home, KeyKind::Messages.file()))
+  sf_ok(open_account_files_native(w, r.home))
+  if fs_exists(w, km_file(r)) { panic("nothing opens it any more") }
+  let _ = km_look(w, r)
+  km_same(km_offline(w, r), seen.msgs, "read again")
+  let _ = fs::remove_all(w, r.home)
+}
+
+test "a long chat keeps its last messages alone, and one written over takes its place" (w : World) {
+  let r = km_room(w, 851)
+  let one = km_look(w, r).msgs[0]
+  let of = fn(seq : Int, body : String) -> link_ui::ChatMessage { link_ui::ChatMessage::{ ..one, seq: seq.to_int64(), row: 0L, body: body } }
+  let long : Array[link_ui::ChatMessage] = []
+  for i in 1..<(MESSAGES_KEPT + 8) { long.push(of(i, "m" + i.to_string())) }
+  keep_messages_native(w, r.home, r.a.cid, long, true)
+  keep_messages_native(w, r.home, r.a.cid, [of(MESSAGES_KEPT + 8, "last"), of(MESSAGES_KEPT, "over")], false)
+  let kept = kept_messages_native(w, r.home, r.a.cid)
+  if kept.length() != MESSAGES_KEPT { panic(kept.length().to_string()) }
+  if kept[0].body != "m9" || kept[MESSAGES_KEPT - 1].body != "last" || kept[MESSAGES_KEPT - 9].body != "over" { panic("the last ones, in order") }
+  let _ = fs::remove_all(w, r.home)
+}
+
+test "with nobody to keep the keys, no message is written down" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let a = ao_room(861, lin, [maya])
+  ao_say(a, maya, "said")
+  let home = ao_home(w, 861)
+  ao_look(w, lin, [lin, maya], [a], [], home=home).sound()
+  if fs_exists(w, state_file_path(home, messages_name(a.cid))) { panic("messages in the plain") }
+  let _ = fs::remove_all(w, home)
+}
