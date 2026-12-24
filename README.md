@@ -44,7 +44,7 @@ Native platform keystore code is **not** compiled or tested by this CI workflow:
 
 `.gitleaks.toml` extends the default ruleset and allowlists only three exact synthetic `generic-api-key` values, each only in its own file (no file is ignored as a whole):
 
-- `packages/link_runtime/src/net_worker_test.pion`: synthetic outbox canary string `ULTRA_SECRET_NEVER_ON_DISK_9981`
+- `packages/link_runtime/src/net_worker_test.pion`: synthetic outbox canary string `ULTRA_SECRET_NEVER_ON_DISK_9981` (now in the history alone)
 - `vectors/protocol_vectors.json`: fictional deterministic `r0_epoch_key_commit` vector value
 - `vectors/protocol_vectors.json`: fictional deterministic `app_token` vector value
 

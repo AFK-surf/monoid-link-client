@@ -1343,109 +1343,6 @@ fn send_channel_envelope_with_id_native(
   Err("conflict: exceeded CAS retry limit")
 }
 
-// ============================================================
-// Ciphertext-Only UI Pending Outbox (`ui_pending_outbox.json`, mode 0600, ZERO plaintext)
-// ============================================================
-
-fn load_ui_pending_outbox_native(world : World, home_dir : String) -> Array[json::Json] {
-  if home_dir.length() == 0 {
-    return []
-  }
-  match load_json_state_checked(world, home_dir, "ui_pending_outbox") {
-    Ok(Some(j)) => j.get_array("items").unwrap_or([])
-    _ => []
-  }
-}
-
-fn save_ui_pending_outbox_native(world : World, home_dir : String, items : Array[json::Json]) -> Unit {
-  if home_dir.length() == 0 {
-    return ()
-  }
-  if items.length() == 0 {
-    delete_state_file(world, home_dir, "ui_pending_outbox")
-    return ()
-  }
-  let _ = save_json_state(world, home_dir, "ui_pending_outbox", json::Json::obj([
-    ("items", json::Json::arr(items)),
-  ]))
-}
-
-fn find_ui_pending_outbox_entry(
-  items : Array[json::Json],
-  channel_id : String,
-  req_id : String,
-  text_sha256 : String,
-) -> Option[json::Json] {
-  for i in 0..<items.length() {
-    let it = items[i]
-    if it.get_str("channel_id").unwrap_or("") == channel_id &&
-       it.get_str("req_id").unwrap_or("") == req_id &&
-       it.get_str("text_sha256").unwrap_or("") == text_sha256 {
-      return Some(it)
-    }
-  }
-  None
-}
-
-fn upsert_ui_pending_outbox_entry(world : World, home_dir : String, entry : json::Json) -> Unit {
-  if home_dir.length() == 0 {
-    return ()
-  }
-  let cid = entry.get_str("channel_id").unwrap_or("")
-  let rid = entry.get_str("req_id").unwrap_or("")
-  if cid.length() == 0 || rid.length() == 0 {
-    return ()
-  }
-  let _ = rmw_json_state_locked_native(world, home_dir, "ui_pending_outbox", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
-    let items = match cur {
-      Ok(Some(j)) => j.get_array("items").unwrap_or([])
-      _ => []
-    }
-    let out : Array[json::Json] = []
-    for i in 0..<items.length() {
-      let it = items[i]
-      if !(it.get_str("channel_id").unwrap_or("") == cid && it.get_str("req_id").unwrap_or("") == rid) {
-        out.push(it)
-      }
-    }
-    out.push(entry)
-    Ok(JsonRmwOp::Write(json::Json::obj([
-      ("items", json::Json::arr(out)),
-    ])))
-  })
-}
-
-fn remove_ui_pending_outbox_entry(world : World, home_dir : String, channel_id : String, req_id : String) -> Unit {
-  if home_dir.length() == 0 || channel_id.length() == 0 || req_id.length() == 0 {
-    return ()
-  }
-  let _ = rmw_json_state_locked_native(world, home_dir, "ui_pending_outbox", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
-    let items = match cur {
-      Ok(Some(j)) => j.get_array("items").unwrap_or([])
-      _ => []
-    }
-    let out : Array[json::Json] = []
-    let mut removed = false
-    for i in 0..<items.length() {
-      let it = items[i]
-      if it.get_str("channel_id").unwrap_or("") == channel_id && it.get_str("req_id").unwrap_or("") == req_id {
-        removed = true
-      } else {
-        out.push(it)
-      }
-    }
-    if !removed {
-      Ok(JsonRmwOp::Keep)
-    } else if out.length() == 0 {
-      Ok(JsonRmwOp::Delete)
-    } else {
-      Ok(JsonRmwOp::Write(json::Json::obj([
-        ("items", json::Json::arr(out)),
-      ])))
-    }
-  })
-}
-
 /// Return every active roster agent whose signed `expires_at_ms` has passed (`now_ms >= expires_at_ms`).
 /// Zero-trust check: ignores any server-reported `status: "active"` flag completely.
 pub fn find_expired_roster_agent_ids(
@@ -1534,293 +1431,6 @@ pub fn parse_lookup_keychain_head(pj : json::Json) -> String {
     }
     None => ""
   }
-}
-
-fn send_channel_text_outbox_native(
-  world : World,
-  cfg : RelayConfig,
-  auth_uid : String,
-  channel_id : String,
-  req_id : String,
-  text : String,
-  sender_id : String,
-  sender_root_id : Bytes,
-  default_sender_seq : Int64,
-  sk_sign : Bytes,
-  ch_json : json::Json,
-  k_epoch : Bytes,
-  epoch_id : Int64,
-  roster_seq : Int64,
-  roster_head_hash : Bytes,
-  tail_seq : Int64,
-  prev_msg_hash : Bytes,
-  emit : (link_ui::Ev) -> Unit,
-) -> Result[(SendEnvelopeNativeOk, Int64, String), (Int, String)] {
-  let path = "/api/v1/channels/" + channel_id + "/envelopes"
-  let text_sha256 = b64url_encode(crypto::sha256(text.to_bytes()))
-  let body_json = encode_human_structured_message(text)
-  let outbox_items = load_ui_pending_outbox_native(world, cfg.home_dir)
-  let cached_opt = find_ui_pending_outbox_entry(outbox_items, channel_id, req_id, text_sha256)
-  let wire_msg_id = match cached_opt {
-    Some(c) => {
-      let existing_mid = c.get_str("wire_msg_id").unwrap_or("")
-      if uuid_to_bytes(existing_mid) is Ok(_) {
-        existing_mid
-      } else {
-        match new_uuid_v4(world) {
-          Ok(u) => u
-          Err(e) => return Err((0, "生成消息 ID 失败：" + e))
-        }
-      }
-    }
-    None => if uuid_to_bytes(req_id) is Ok(_) {
-      req_id
-    } else {
-      match new_uuid_v4(world) {
-        Ok(u) => u
-        Err(e) => return Err((0, "生成消息 ID 失败：" + e))
-      }
-    }
-  }
-  let mut cur_k_epoch = k_epoch
-  let mut cur_epoch_id = epoch_id
-  let mut cur_roster_seq = roster_seq
-  let mut cur_roster_head = roster_head_hash
-  let mut cur_sender_tag = compute_sender_tag_native(cur_k_epoch, sender_id)
-  let mut cur_tail_seq = tail_seq
-  let mut cur_prev_hash = prev_msg_hash
-  let mut cur_sender_seq = default_sender_seq
-  let mut use_cached = false
-  let mut cached_nonce_b64 = ""
-  let mut cached_ct_b64 = ""
-  let mut cached_msg_hash = Bytes::new(0)
-  match cached_opt {
-    Some(c) => {
-      let c_ep = c.get_i64("epoch_id").unwrap_or(epoch_id)
-      let c_rseq = c.get_i64("roster_seq").unwrap_or(roster_seq)
-      let c_rhead_b = b64_decode_or_empty(c.get_str("roster_head_b64").unwrap_or(""))
-      let c_tseq = c.get_i64("tail_seq").unwrap_or(tail_seq)
-      let c_stag = c.get_str("sender_tag").unwrap_or("")
-      let c_nonce = c.get_str("nonce_b64").unwrap_or("")
-      let c_ct = c.get_str("ct_b64").unwrap_or("")
-      let c_mhash = b64_decode_or_empty(c.get_str("msg_hash_b64").unwrap_or(""))
-      let c_sseq = c.get_i64("sender_seq").unwrap_or(default_sender_seq)
-      if c_ep == epoch_id && c_stag.length() > 0 && c_nonce.length() > 0 && c_ct.length() > 0 {
-        cur_epoch_id = c_ep
-        match lookup_cached_epoch_key_native(ch_json, c_ep) {
-          Some(ck) => if ck.length() == 32 { cur_k_epoch = ck }
-          None => ()
-        }
-        cur_roster_seq = c_rseq
-        if c_rhead_b.length() == 32 {
-          cur_roster_head = c_rhead_b
-        }
-        cur_tail_seq = c_tseq
-        cur_sender_tag = c_stag
-        cur_sender_seq = c_sseq
-        cached_nonce_b64 = c_nonce
-        cached_ct_b64 = c_ct
-        cached_msg_hash = c_mhash
-        use_cached = true
-      }
-    }
-    None => ()
-  }
-  if !use_cached {
-    match prev_hash_or_ask_native(world, cfg, channel_id, tail_seq, prev_msg_hash, k_epoch) {
-      Ok(h) => cur_prev_hash = h
-      Err(e) => return Err((0, e))
-    }
-  }
-  let mut attempt = 0
-  while attempt < 5 {
-    let mut nonce_b64 = ""
-    let mut ct_b64 = ""
-    let mut msg_hash = Bytes::new(0)
-    if use_cached {
-      nonce_b64 = cached_nonce_b64
-      ct_b64 = cached_ct_b64
-      msg_hash = cached_msg_hash
-      use_cached = false
-    } else {
-      let nonce = match random_bytes_or_err(world, 24) {
-        Ok(b) => b
-        Err(e) => return Err((0, e))
-      }
-      let now_ms = clock_now_ms(world)
-      let inner_unsigned = match envelope_inner_cbor_native(
-        body_json, channel_id, wire_msg_id, now_ms, cur_epoch_id, "text", cur_prev_hash, cur_roster_head,
-        sender_id, "human", sender_root_id, cur_sender_seq, "", None,
-      ) {
-        Ok(b) => b
-        Err(e) => return Err((0, e))
-      }
-      let sig = match sign_envelope_inner_native(sk_sign, inner_unsigned) {
-        Ok(s) => s
-        Err(e) => return Err((0, e))
-      }
-      let inner_signed = match envelope_inner_cbor_native(
-        body_json, channel_id, wire_msg_id, now_ms, cur_epoch_id, "text", cur_prev_hash, cur_roster_head,
-        sender_id, "human", sender_root_id, cur_sender_seq, "", Some(sig),
-      ) {
-        Ok(b) => b
-        Err(e) => return Err((0, e))
-      }
-      let ct = match seal_envelope_native(cur_k_epoch, nonce, channel_id, cur_epoch_id, wire_msg_id, inner_signed) {
-        Ok(b) => b
-        Err(e) => return Err((0, e))
-      }
-      nonce_b64 = b64url_encode(nonce)
-      ct_b64 = b64url_encode(ct)
-      msg_hash = crypto::sha256(inner_signed)
-      // Persist ciphertext-only envelope BEFORE POST so dropped responses replay identically.
-      upsert_ui_pending_outbox_entry(world, cfg.home_dir, json::Json::obj([
-        ("channel_id", json::Json::str(channel_id)),
-        ("req_id", json::Json::str(req_id)),
-        ("wire_msg_id", json::Json::str(wire_msg_id)),
-        ("text_sha256", json::Json::str(text_sha256)),
-        ("epoch_id", json::Json::int(cur_epoch_id)),
-        ("roster_seq", json::Json::int(cur_roster_seq)),
-        ("roster_head_b64", json::Json::str(b64url_encode(cur_roster_head))),
-        ("tail_seq", json::Json::int(cur_tail_seq)),
-        ("sender_tag", json::Json::str(cur_sender_tag)),
-        ("nonce_b64", json::Json::str(nonce_b64)),
-        ("ct_b64", json::Json::str(ct_b64)),
-        ("msg_hash_b64", json::Json::str(b64url_encode(msg_hash))),
-        ("sender_seq", json::Json::int(cur_sender_seq)),
-      ]))
-    }
-    let body = json_stringify_or_empty(json::Json::obj([
-      ("expected_epoch_id", json::Json::int(cur_epoch_id)),
-      ("expected_roster_seq", json::Json::int(cur_roster_seq)),
-      ("expected_tail_seq", json::Json::int(cur_tail_seq)),
-      ("sender_tag", json::Json::str(cur_sender_tag)),
-      ("client_msg_id", json::Json::str(wire_msg_id)),
-      ("nonce_b64", json::Json::str(nonce_b64)),
-      ("ct_b64", json::Json::str(ct_b64)),
-    ]))
-    let pop = make_device_pop_if_ready_native(world, cfg.home_dir, auth_uid, "POST", path, body)
-    let (st, resp_body) = execute_relay_request_pop(
-      world,
-      cfg,
-      link_ui::HttpRequestSpec::{ method: "POST", path: path, body_json: body },
-      pop,
-    )
-    if st == 409 {
-      let err_code = parse_error_code(resp_body)
-      if err_code == "epoch_rotation_required" {
-        let (info_j, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
-          Ok(p) => p
-          Err(e) => return Err((st, e))
-        }
-        let exp_ids = find_expired_roster_agent_ids(roster.active_agents, clock_now_ms(world))
-        if exp_ids.length() == 0 {
-          return Err((st, "epoch_rotation_required: no expired agent found in signed roster"))
-        }
-        match kick_and_rotate_agents_native(world, cfg, channel_id, exp_ids, info_j, roster, emit) {
-          Ok((new_ep, new_k, new_rseq, new_rh, new_tail, new_prev_h)) => {
-            cur_epoch_id = new_ep
-            cur_k_epoch = new_k
-            cur_roster_seq = new_rseq
-            cur_roster_head = new_rh
-            cur_tail_seq = new_tail
-            cur_prev_hash = new_prev_h
-            cur_sender_tag = compute_sender_tag_native(cur_k_epoch, sender_id)
-            use_cached = false
-            attempt = attempt + 1
-            continue
-          }
-          Err(e) => return Err((st, e))
-        }
-      }
-      if err_code == "stale_tail" {
-        let parsed = json::parse(resp_body).unwrap_or(json::Json::obj([]))
-        cur_tail_seq = parsed.get_i64("current_tail_seq").unwrap_or(cur_tail_seq + 1L)
-        match fetch_tail_envelope_hash_native(world, cfg, channel_id, cur_tail_seq, cur_k_epoch) {
-          Some(h) => cur_prev_hash = h
-          None => return Err((st, "stale_tail: failed to fetch tail envelope hash at seq " + cur_tail_seq.to_string()))
-        }
-        attempt = attempt + 1
-        continue
-      }
-      if err_code == "conflict" {
-        let (info_j, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
-          Ok(p) => p
-          Err(e) => return Err((st, e))
-        }
-        let srv_epoch = info_j.get_i64("current_epoch").unwrap_or(roster.current_epoch)
-        let id_j = match load_json_state_checked(world, cfg.home_dir, "identity") {
-          Ok(Some(ij)) => ij
-          _ => return Err((st, "conflict: identity not initialized"))
-        }
-        let sk_box = b64_decode_or_empty(id_j.get_str("sk_device_box").unwrap_or(""))
-        if sk_box.length() != 32 {
-          return Err((st, "conflict: missing device box key for epoch refresh"))
-        }
-        let new_k = match fetch_missing_device_epoch_key_native(world, cfg, channel_id, srv_epoch, sender_id, sk_box, roster.epoch_commit(srv_epoch)) {
-          Ok(k) => k
-          Err(e) => return Err((st, e))
-        }
-        cur_k_epoch = new_k
-        cur_epoch_id = srv_epoch
-        cur_roster_seq = roster.roster_seq
-        cur_roster_head = roster.head_hash
-        cur_sender_tag = compute_sender_tag_native(cur_k_epoch, sender_id)
-        let next_seq_srv = info_j.get_i64("next_seq").unwrap_or(1L)
-        let srv_tail = if next_seq_srv > 1L { next_seq_srv - 1L } else { 0L }
-        cur_tail_seq = srv_tail
-        if srv_tail == 0L {
-          cur_prev_hash = zeros(32)
-        } else {
-          let mut cached_h : Option[Bytes] = None
-          match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
-            Ok(Some(cj)) => cached_h = lookup_cached_seq_hash_native(cj, srv_tail)
-            _ => ()
-          }
-          match cached_h {
-            Some(h) => cur_prev_hash = h
-            None => {
-              match fetch_tail_envelope_hash_native(world, cfg, channel_id, srv_tail, cur_k_epoch) {
-                Some(h) => cur_prev_hash = h
-                None => return Err((st, "conflict: failed to fetch tail envelope hash at seq " + srv_tail.to_string()))
-              }
-            }
-          }
-        }
-        attempt = attempt + 1
-        continue
-      }
-      return Err((st, format_http_error_short(st, resp_body)))
-    }
-    if !should_commit_http_status(st) {
-      return Err((st, format_http_error_short(st, resp_body)))
-    }
-    let rj = json::parse(resp_body).unwrap_or(json::Json::obj([]))
-    let seq = rj.get_i64("seq").unwrap_or(cur_tail_seq + 1L)
-    let resp_ep = rj.get_i64("epoch_id").unwrap_or(cur_epoch_id)
-    let out_j = json::Json::obj([
-      ("ok", json::Json::bool(true)),
-      ("channel_id", json::Json::str(channel_id)),
-      ("seq", json::Json::int(seq)),
-      ("epoch_id", json::Json::int(resp_ep)),
-      ("client_msg_id", json::Json::str(wire_msg_id)),
-      ("msg_hash", json::Json::str(b64url_encode(msg_hash))),
-    ])
-    return Ok((
-      SendEnvelopeNativeOk::{
-        out_json: out_j,
-        seq: seq,
-        epoch_id: resp_ep,
-        k_epoch: cur_k_epoch,
-        roster_seq: cur_roster_seq,
-        roster_head: cur_roster_head,
-        msg_hash: msg_hash,
-      },
-      cur_sender_seq,
-      wire_msg_id,
-    ))
-  }
-  Err((409, "conflict: exceeded CAS retry limit"))
 }
 
 // ============================================================
@@ -2968,6 +2578,7 @@ pub fn hydrate_all_native_opts(
     }
     reseal_pending_channels_native(world, cfg, user_id, emit)
     go_on_leaving_native(world, cfg, emit)
+    go_on_sending_native(world, cfg, emit)
   }
   emit(link_ui::Ev::IdentityGateError(link_ui::Notice::Nothing))
 
@@ -3134,6 +2745,7 @@ pub fn hydrate_all_native_opts(
   }
 
   let active_links : Array[link_ui::ActiveLink] = []
+  let knocking : Array[(String, String)] = []
   let now_ms = clock_now_ms(world)
   let (l_status, l_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
     method: "GET",
@@ -3214,6 +2826,9 @@ pub fn hydrate_all_native_opts(
               (mine, mine, link_ui::Who::nobody())
             }
           }
+        }
+        if st_str == "pending_redeem" && ai_to_let_in_native(world, cfg.home_dir, cid, lid) {
+          knocking.push((cid, lid))
         }
         active_links.push(link_ui::ActiveLink::{
           link_id: lid,
@@ -3596,61 +3211,12 @@ pub fn hydrate_all_native_opts(
     }
   }
   emit(link_ui::Ev::ReconcilePendingInvites(waiting_buf.to_string()))
-  let reconciled_sends : Array[(String, String)] = []
-  if synced_seen_mids.length() > 0 && cfg.home_dir.length() > 0 {
-    let _ = rmw_json_state_locked_native(world, cfg.home_dir, "ui_pending_outbox", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
-      let outbox_items = match cur {
-        Ok(Some(j)) => j.get_array("items").unwrap_or([])
-        _ => []
-      }
-      if outbox_items.length() == 0 {
-        return Ok(JsonRmwOp::Keep)
-      }
-      let remaining_outbox : Array[json::Json] = []
-      let mut outbox_dirty = false
-      for oi in 0..<outbox_items.length() {
-        let entry = outbox_items[oi]
-        let ecid = entry.get_str("channel_id").unwrap_or("")
-        let erid = entry.get_str("req_id").unwrap_or("")
-        let ewid = entry.get_str("wire_msg_id").unwrap_or("")
-        let mut committed = false
-        for si in 0..<synced_seen_mids.length() {
-          if synced_seen_mids[si].0 == ecid {
-            let mids = synced_seen_mids[si].1
-            for mi in 0..<mids.length() {
-              if ewid.length() > 0 && mids[mi] == ewid {
-                committed = true
-                break
-              }
-            }
-            break
-          }
-        }
-        if committed {
-          outbox_dirty = true
-          reconciled_sends.push((erid, ecid))
-        } else {
-          remaining_outbox.push(entry)
-        }
-      }
-      if !outbox_dirty {
-        Ok(JsonRmwOp::Keep)
-      } else if remaining_outbox.length() == 0 {
-        Ok(JsonRmwOp::Delete)
-      } else {
-        Ok(JsonRmwOp::Write(json::Json::obj([
-          ("items", json::Json::arr(remaining_outbox)),
-        ])))
-      }
-    })
-  }
-
+  let arrived = settle_arrived_native(world, cfg.home_dir, synced_seen_mids)
   for msg in all_msgs {
     emit(link_ui::Ev::HydrateMessage(msg))
   }
-  for rs in reconciled_sends {
-    emit(link_ui::Ev::MessageSendResult(rs.0, rs.1, true, false, link_ui::Notice::Nothing))
-  }
+  say_arrived_native(world, cfg.home_dir, arrived, emit)
+  say_unsent_native(world, cfg.home_dir, emit)
   for app_item in cached_approvals {
     emit_cached_approval(emit, app_item, emit_now_ms)
   }
@@ -3663,6 +3229,10 @@ pub fn hydrate_all_native_opts(
   emit(link_ui::Ev::PeopleDoubted(people_doubted.to_imm()))
   if !silent_genesis && pending_recovery_mrk1.length() > 0 {
     emit(link_ui::Ev::OneTimeRecoveryCode(pending_recovery_mrk1))
+  }
+  say_ai_waits_native(world, cfg.home_dir, emit)
+  for k in knocking {
+    let _ = let_ai_in_native(world, cfg, k.0, k.1, false, emit)
   }
   emit(link_ui::Ev::ServerSyncDone(true, link_ui::Notice::Nothing))
   0
@@ -3976,7 +3546,7 @@ pub fn reseal_channel_backup_boxes_typed_native(
       Err(e) => {
         wipe_bytes(sk_sign)
         if sk_box.length() > 0 { wipe_bytes(sk_box) }
-        return Err(FetchOpError::Transient(0, "踢出已到期 AI 失败：" + e))
+        return Err(FetchOpError::Transient(0, "踢出已到期 AI 失败：" + fetch_op_error_msg(e)))
       }
     }
     match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
@@ -5394,6 +4964,8 @@ pub fn hydrate_local_cache_native(
     }
   }
   say_undone_native(world, cfg.home_dir, emit)
+  say_unsent_native(world, cfg.home_dir, emit)
+  say_ai_waits_native(world, cfg.home_dir, emit)
   let cached_approvals = load_approvals_cache(world, cfg.home_dir)
   for app_item in cached_approvals {
     emit_cached_approval(emit, app_item, now_ms)
@@ -6118,6 +5690,7 @@ pub fn exchange_monoid_identity_guarded_commit_native(
       hook_active: AtomicInt::new(0),
       hook_entered: AtomicInt::new(0),
       hook_release: AtomicInt::new(0),
+      waiting: Channel::new(1),
     })
     None => None
   }
@@ -6846,115 +6419,6 @@ fn create_agent_link_native(
     owner: link_ui::Who::myself(),
   }))
   emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已生成接入命令，复制给你的 AI 即可")))
-}
-
-fn admit_verified_agent_native(
-  world : World,
-  cfg : RelayConfig,
-  channel_id : String,
-  link_id : String,
-  pk_agent_sign : Bytes,
-  pk_agent_box : Bytes,
-  link_expires : Int64,
-  emit : (link_ui::Ev) -> Unit,
-) -> Result[Int64, String] {
-  let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
-    Ok(Some(j)) => j
-    _ => return Err("本地身份尚未准备好")
-  }
-  let dev = id.get("device").unwrap_or(json::Json::null())
-  let dev_id = dev.get_str("device_id").unwrap_or("")
-  let sk_sign = b64url_decode(id.get_str("sk_device_sign").unwrap_or(""))?
-  let root_id = b64url_decode(id.get_str("root_id").unwrap_or(""))?
-  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
-  let (info_j, roster) = fetch_channel_info_and_roster_native(world, cfg, channel_id)?
-  if over_move_native(roster) is Some(_) {
-    return Err("聊天已结束")
-  }
-  let cur_epoch = roster.current_epoch
-  let new_epoch = cur_epoch + 1L
-  let user_kcs = collect_channel_member_keychains_native(roster)?
-  let actor_kc_seq = find_keychain_head_seq_native(user_kcs, my_uid)?
-  let (anchor_seq, anchor_hash, prev_ss) = resolve_channel_tail_anchor_native(world, cfg, channel_id, info_j)?
-  let now_ms = clock_now_ms(world)
-  let new_k_epoch = random_bytes_or_err(world, 32)?
-  let commit = match compute_epoch_key_commit_str(channel_id, new_epoch, new_k_epoch) {
-    Ok(c) => c
-    Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
-  }
-  let payload = RosterPayload::{
-    ..roster_payload_empty(),
-    link_id: link_id,
-    pk_agent_sign: Some(pk_agent_sign),
-    pk_agent_box: Some(pk_agent_box),
-    expires_at_ms: if link_expires > 0L { Some(link_expires) } else { None },
-    anchor_seq: Some(anchor_seq),
-    anchor_msg_hash: Some(anchor_hash),
-    epoch_key_commit: Some(commit),
-  }
-  let (entry_json, entry_hash) = match build_signed_roster_entry_native(
-    dev_id, "device", root_id, actor_kc_seq, sk_sign, channel_id, now_ms, new_epoch, "agent.admit", payload, roster.head_hash, roster.roster_seq + 1L,
-  ) {
-    Ok(p) => p
-    Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
-  }
-  match dry_run_apply_roster_entry(roster, entry_json, []) {
-    Ok(_) => ()
-    Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
-  }
-  let agents : Array[(String, Bytes)] = []
-  for a in ais_to_key_native(roster, Bytes::new(0)) {
-    if a.0 != link_id {
-      agents.push(a)
-    }
-  }
-  agents.push((link_id, pk_agent_box))
-  let include_apps = roster_include_apps_native(roster)
-  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, user_kcs, "", agents, include_apps) {
-    Ok(b) => b
-    Err(e) => { wipe_bytes(new_k_epoch); return Err("生成新密钥失败：" + e) }
-  }
-  let path = "/api/v1/channels/" + channel_id + "/links/" + link_id + "/admit"
-  let body = json_stringify_or_empty(json::Json::obj([
-    ("expected_epoch_id", json::Json::int(cur_epoch)),
-    ("roster_entry", entry_json),
-    ("epoch_boxes", json::Json::arr(boxes)),
-  ]))
-  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "POST", path, body)
-  let (st, resp_body) = execute_relay_request_pop(
-    world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path: path, body_json: body }, pop,
-  )
-  if !should_commit_http_status(st) {
-    wipe_bytes(new_k_epoch)
-    return Err("允许 AI 加入失败：" + format_http_error_short(st, resp_body))
-  }
-  let _ = advance_channel_chain_tail_native(world, cfg.home_dir, channel_id, new_epoch, new_k_epoch, roster.roster_seq + 1L, entry_hash, anchor_seq, anchor_hash, prev_ss)
-  let _ = save_channel_creator_root_native(world, cfg.home_dir, channel_id, roster.creator_root_id)
-  wipe_bytes(new_k_epoch)
-  let saved_name = load_channel_name_native(world, cfg.home_dir, channel_id)
-  let ch_label = if saved_name.length() > 0 { saved_name } else { short_id(channel_id) }
-  let ch_mode = link_ui::parse_channel_mode(info_j.get_str("mode").unwrap_or("persistent"))
-  emit(link_ui::Ev::LinkAdmitted(channel_id, link_id, new_epoch))
-  emit(link_ui::Ev::HydrateChannel(link_ui::ChannelRecoverability::{
-    channel_id: channel_id,
-    channel_name: ch_label,
-    current_epoch: new_epoch,
-    recoverable_from_epoch: info_j.get_i64("recoverable_from_epoch").unwrap_or(1L),
-    recoverable: info_j.get_i64("recoverable_from_epoch").unwrap_or(1L) <= 1L,
-    status_note: "AI 已加入",
-    mode: ch_mode,
-    expires_at_ms: info_j.get_i64("expires_at_ms").unwrap_or(0L),
-    promote_state: link_ui::PromoteState::None,
-    peer_user_id: "",
-    peer_handle: "",
-    peer_display_name: "",
-    peer_is_friend: false,
-    made_by_me: made_and_here_native(roster, root_id),
-    people: ImmArray::new(),
-    over: link_ui::ChatEnd::GoesOn,
-  }))
-  emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiIn))
-  Ok(new_epoch)
 }
 
 // ============================================================
@@ -7916,11 +7380,10 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::NotRemoved))
         return cfg
       }
-      let (info_j, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
+      let (info_j, roster) = match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
         Ok(p) => p
         Err(e) => {
-          log_fault_native(world, "an AI is not removed", e)
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::NotRemoved))
+          say_not_removed_native(world, cfg, channel_id, e, emit)
           return cfg
         }
       }
@@ -7940,11 +7403,11 @@ pub fn handle_cmd_native_step_opts(
       match kick_agents_native(world, cfg, channel_id, [link_id], info_j, roster, emit) {
         Ok(done) => {
           wipe_change_native(done)
+          say_ai_wait_native(world, cfg.home_dir, channel_id, link_id, link_ui::AiWait::Nothing, emit)
           emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiGone))
         }
         Err(e) => {
-          log_fault_native(world, "an AI is not removed", e)
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::NotRemoved))
+          say_not_removed_native(world, cfg, channel_id, e, emit)
         }
       }
       cfg
@@ -8555,116 +8018,7 @@ pub fn handle_cmd_native_step_opts(
       cfg
     }
     link_ui::Cmd::AdmitAgentLink(channel_id, link_id) => {
-      if channel_id.length() == 0 || link_id.length() == 0 {
-        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少频道或链接 ID，无法准入")))
-        return cfg
-      }
-      if cfg.session_token.length() == 0 {
-        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("未登录，暂时无法让 AI 加入")))
-        return cfg
-      }
-      let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
-        Ok(Some(j)) => j
-        _ => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("缺少本地身份 identity.json，无法执行准入"))); return cfg }
-      }
-      let dev = id.get("device").unwrap_or(json::Json::null())
-      let dev_id = dev.get_str("device_id").unwrap_or("")
-      let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
-        Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("设备签名私钥无效：" + e))); return cfg }
-      }
-      let root_id = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
-        Ok(b) => b
-        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("root_id 无效：" + e))); return cfg }
-      }
-      let my_uid = load_auth_user_id_native(world, cfg.home_dir)
-      let (info_j, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
-        Ok(p) => p
-        Err(e) => { emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("读取协作记录失败：" + e))); return cfg }
-      }
-      let cur_epoch = info_j.get_i64("current_epoch").unwrap_or(roster.current_epoch)
-      let new_epoch = cur_epoch + 1L
-      let (l_st, l_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
-        method: "GET",
-        path: "/api/v1/links?channel_id=" + channel_id,
-        body_json: "",
-      })
-      if !should_commit_http_status(l_st) {
-        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("读取链接列表失败：" + format_http_error_short(l_st, l_body))))
-        return cfg
-      }
-      let lj = json::parse(l_body).unwrap_or(json::Json::obj([]))
-      let links = lj.get_array("links").unwrap_or([])
-      let mut pk_agent_sign = Bytes::new(0)
-      let mut pk_agent_box = Bytes::new(0)
-      let mut delegation_b64 = ""
-      let mut delegation_sig_b64 = ""
-      let mut admission_cert_b64 = ""
-      let mut link_mode_str = "temporary"
-      let mut link_expires = 0L
-      for i in 0..<links.length() {
-        if links[i].get_str("link_id").unwrap_or("") == link_id {
-          pk_agent_sign = b64_decode_or_empty(links[i].get_str("pk_agent_sign").unwrap_or(""))
-          pk_agent_box = b64_decode_or_empty(links[i].get_str("pk_agent_box").unwrap_or(""))
-          delegation_b64 = links[i].get_str("delegation_b64").unwrap_or("")
-          delegation_sig_b64 = links[i].get_str("delegation_sig_b64").unwrap_or("")
-          admission_cert_b64 = links[i].get_str("admission_cert_b64").unwrap_or("")
-          link_mode_str = links[i].get_str("link_mode").unwrap_or("temporary")
-          link_expires = links[i].get_i64("expires_at_ms").unwrap_or(0L)
-          break
-        }
-      }
-      if pk_agent_sign.length() != 32 || pk_agent_box.length() != 32 {
-        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("这个邀请还没被 AI 使用，暂不能接入")))
-        return cfg
-      }
-      let user_kcs = match collect_channel_member_keychains_native(roster) {
-        Ok(u) => u
-        Err(e) => {
-          if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::RoomDoubted(channel_id, link_ui::RoomDoubt::{ peer: true, order: false }, false, e)) }
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("校验成员密钥链失败：" + e)))
-          return cfg
-        }
-      }
-      let now_ms = clock_now_ms(world)
-      match lookup_link_invite_pin_full_native(world, cfg.home_dir, link_id) {
-        Some((pin_ch, _, pin_mode, pin_expires)) => {
-          let obs_mode = if link_mode_str.length() > 0 { link_mode_str } else { "temporary" }
-          if pin_ch != channel_id || pin_mode != obs_mode || pin_expires != link_expires || (pin_expires > 0L && now_ms > 0L && now_ms >= pin_expires) {
-            log_fault_native(world, "an AI is not in", "its link is not the one this device made, or is over")
-            emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiNotIn))
-            return cfg
-          }
-        }
-        None => ()
-      }
-      match verify_admit_delegation_native(
-        world,
-        cfg.home_dir,
-        channel_id,
-        link_id,
-        pk_agent_sign,
-        pk_agent_box,
-        delegation_b64,
-        delegation_sig_b64,
-        admission_cert_b64,
-        user_kcs,
-        now_ms,
-      ) {
-        Ok(_) => ()
-        Err(e) => {
-          log_fault_native(world, "an AI is not in", e)
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiNotIn))
-          return cfg
-        }
-      }
-      match admit_verified_agent_native(world, cfg, channel_id, link_id, pk_agent_sign, pk_agent_box, link_expires, emit) {
-        Ok(_) => ()
-        Err(e) => {
-          log_fault_native(world, "an AI is not in", e)
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiNotIn))
-        }
-      }
+      let _ = let_ai_in_native(world, cfg, channel_id, link_id, true, emit)
       cfg
     }
     link_ui::Cmd::RecoverIdentityAndHistory(code) => {
@@ -9164,263 +8518,12 @@ pub fn handle_cmd_native_step_opts(
       cfg
     }
     link_ui::Cmd::SendMessage(channel_id, req_id, text) => {
-      if channel_id.length() == 0 || text.length() == 0 {
-        let err = "缺少频道 ID 或消息内容"
-        log_fault_native(world, "a message is not sent", err)
-        emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-        emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-        return cfg
-      }
-      let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
-        Ok(Some(j)) => j
-        _ => {
-          let err = "缺少本地身份 identity.json，无法发送消息"
-          log_fault_native(world, "a message is not sent", err)
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-          return cfg
-        }
-      }
-      let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
-      let dev = id.get("device").unwrap_or(json::Json::null())
-      let dev_id = dev.get_str("device_id").unwrap_or("")
-      let local_hw_tag = dev.get_str("hw_presence").unwrap_or("os_keyring")
-      let mut ch_opt = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
-        Ok(v) => v
-        Err(_) => None
-      }
-      if ch_opt is None {
-        let _ = sync_channel_native(world, cfg, channel_id, auth_uid, local_hw_tag)
-        ch_opt = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
-          Ok(v) => v
-          Err(_) => None
-        }
-      }
-      let ch = match ch_opt {
-        Some(c) => c
-        None => {
-          let err = "缺少频道密钥缓存：" + short_id(channel_id)
-          log_fault_native(world, "a message is not sent", err)
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-          return cfg
-        }
-      }
-      let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
-        Ok(b) => b
-        Err(e) => {
-          let err = "设备签名私钥无效：" + e
-          log_fault_native(world, "a message is not sent", err)
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-          return cfg
-        }
-      }
-      let root_id = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
-        Ok(b) => b
-        Err(e) => {
-          let err = "root_id 无效：" + e
-          log_fault_native(world, "a message is not sent", err)
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-          return cfg
-        }
-      }
-      let mut k_ep = match b64url_decode(ch.get_str("k_epoch").unwrap_or("")) {
-        Ok(b) => b
-        Err(e) => {
-          let err = "k_epoch 无效：" + e
-          log_fault_native(world, "a message is not sent", err)
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-          return cfg
-        }
-      }
-      let mut ep_id = ch.get_i64("epoch_id").unwrap_or(1L)
-      let mut r_seq = ch.get_i64("roster_seq").unwrap_or(0L)
-      let rh_raw = b64_decode_or_empty(ch.get_str("roster_head").unwrap_or(""))
-      let mut rh_32 = if rh_raw.length() == 32 { rh_raw } else { zeros(32) }
-      let ls_disp = ch.get_i64("last_seq").unwrap_or(0L)
-      let tail_seq_raw = ch.get_i64("chain_tail_seq").unwrap_or(0L)
-      let mut ls = if tail_seq_raw >= ls_disp { tail_seq_raw } else { ls_disp }
-      let tail_h_str = ch.get_str("chain_tail_hash").unwrap_or("")
-      let lh_raw = if tail_seq_raw > ls_disp || (tail_seq_raw == ls_disp && tail_h_str.length() > 0) {
-        b64_decode_or_empty(tail_h_str)
-      } else {
-        b64_decode_or_empty(ch.get_str("last_msg_hash").unwrap_or(""))
-      }
-      let mut lh_32 = if lh_raw.length() == 32 { lh_raw } else { zeros(32) }
-      let ss = ch.get_i64("sender_seq").unwrap_or(0L) + 1L
-      // Zero-trust pre-send check against locally verified signed roster (fail-closed; never relies on server 409).
-      let (pre_info_j, pre_roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
-        Ok(p) => p
-        Err(e) => {
-          let err = "校验协作状态失败，已暂停发送：" + e
-          log_fault_native(world, "a message is not sent", err)
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-          return cfg
-        }
-      }
-      let now_send_ms = clock_now_ms(world)
-      match check_verified_roster_expiry_native(pre_roster, now_send_ms) {
-        Ok(_) => ()
-        Err(_) => {
-          let exp_ids = find_expired_roster_agent_ids(pre_roster.active_agents, now_send_ms)
-          if exp_ids.length() == 0 {
-            let err = "检测到有 AI 链接已到期，已拒绝使用旧密钥发送"
-            log_fault_native(world, "a message is not sent", err)
-            emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-            emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-            return cfg
-          }
-          match kick_and_rotate_agents_native(world, cfg, channel_id, exp_ids, pre_info_j, pre_roster, emit) {
-            Ok((new_ep, new_k, new_rseq, new_rh, new_tail, new_prev_h)) => {
-              ep_id = new_ep
-              k_ep = new_k
-              r_seq = new_rseq
-              rh_32 = new_rh
-              ls = new_tail
-              lh_32 = new_prev_h
-              emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiRunOut))
-            }
-            Err(e) => {
-              let err = "更新安全密钥失败，已暂停发送：" + e
-              log_fault_native(world, "a message is not sent", err)
-              emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-              emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-              return cfg
-            }
-          }
-        }
-      }
-      // (a kept key the list does not commit to would seal a message nobody can read)
-      let key_holds = ep_id == pre_roster.current_epoch &&
-        verify_epoch_key_commit_str(channel_id, ep_id, k_ep, pre_roster.epoch_commit(ep_id)) is Ok(_)
-      if !key_holds && r_seq <= pre_roster.roster_seq {
-        let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
-        if sk_box.length() != 32 {
-          let err = "缺少本机密钥，请先同步"
-          log_fault_native(world, "a message is not sent", err)
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-          emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-          return cfg
-        }
-        match fetch_missing_device_epoch_key_native(world, cfg, channel_id, pre_roster.current_epoch, dev_id, sk_box, pre_roster.epoch_commit(pre_roster.current_epoch)) {
-          Ok(new_k) => {
-            ep_id = pre_roster.current_epoch
-            k_ep = new_k
-            r_seq = pre_roster.roster_seq
-            rh_32 = pre_roster.head_hash
-            let next_srv = pre_info_j.get_i64("next_seq").unwrap_or(1L)
-            let srv_tail = if next_srv > 1L { next_srv - 1L } else { 0L }
-            ls = srv_tail
-            if srv_tail == 0L {
-              lh_32 = zeros(32)
-            } else {
-              match lookup_cached_seq_hash_native(ch, srv_tail) {
-                Some(h) => lh_32 = h
-                None => match fetch_tail_envelope_hash_native(world, cfg, channel_id, srv_tail, new_k) {
-                  Some(h) => lh_32 = h
-                  None => {
-                    let err = "无法校验最新消息指纹，已暂停发送"
-                    log_fault_native(world, "a message is not sent", err)
-                    emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-                    emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-                    return cfg
-                  }
-                }
-              }
-            }
-          }
-          Err(e) => {
-            let err = "同步最新密钥失败，已暂停发送：" + e
-            log_fault_native(world, "a message is not sent", err)
-            emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, not_sent_native(err)))
-            emit(link_ui::Ev::StatusNotice(not_sent_native(err)))
-            return cfg
-          }
-        }
-      }
-      match send_channel_text_outbox_native(
-        world, cfg, auth_uid, channel_id, req_id, text,
-        dev_id, root_id, ss, sk_sign, ch, k_ep, ep_id, r_seq, rh_32, ls, lh_32, emit,
-      ) {
-        Ok((sent, used_ss, _wire_mid)) => {
-          remove_ui_pending_outbox_entry(world, cfg.home_dir, channel_id, req_id)
-          let ch_now = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
-            Ok(Some(cj)) => cj
-            _ => ch
-          }
-          let cur_ep = ch_now.get_i64("epoch_id").unwrap_or(ep_id)
-          let cur_k = match b64url_decode(ch_now.get_str("k_epoch").unwrap_or("")) {
-            Ok(b) => if b.length() == 32 { b } else { k_ep }
-            Err(_) => k_ep
-          }
-          let cur_r_seq = ch_now.get_i64("roster_seq").unwrap_or(r_seq)
-          let cur_rh_raw = b64_decode_or_empty(ch_now.get_str("roster_head").unwrap_or(""))
-          let cur_rh = if cur_rh_raw.length() == 32 { cur_rh_raw } else { rh_32 }
-          let cur_ls = ch_now.get_i64("last_seq").unwrap_or(0L)
-          let cur_tail = ch_now.get_i64("chain_tail_seq").unwrap_or(cur_ls)
-          let cur_tail_h_str = ch_now.get_str("chain_tail_hash").unwrap_or("")
-          let cur_tail_h_raw = if cur_tail_h_str.length() > 0 {
-            b64_decode_or_empty(cur_tail_h_str)
-          } else {
-            b64_decode_or_empty(ch_now.get_str("last_msg_hash").unwrap_or(""))
-          }
-          let cur_tail_h = if cur_tail_h_raw.length() == 32 { cur_tail_h_raw } else { lh_32 }
-          let cur_ss = ch_now.get_i64("sender_seq").unwrap_or(0L)
-          let next_ss = if used_ss > cur_ss { used_ss } else { cur_ss }
-          let (save_ep, save_k, save_rseq, save_rh) = if sent.epoch_id >= cur_ep {
-            (sent.epoch_id, sent.k_epoch, sent.roster_seq, sent.roster_head)
-          } else {
-            (cur_ep, cur_k, cur_r_seq, cur_rh)
-          }
-          let (save_tail, save_tail_h) = if sent.seq >= cur_tail && sent.msg_hash.length() == 32 {
-            (sent.seq, sent.msg_hash)
-          } else {
-            (cur_tail, cur_tail_h)
-          }
-          // Advance chain_tail only so verified display watermark `last_seq` never skips earlier peer messages.
-          let _ = advance_channel_chain_tail_native(
-            world, cfg.home_dir, channel_id, save_ep, save_k, save_rseq, save_rh,
-            save_tail, save_tail_h, next_ss,
-          )
-          let mine = link_ui::ChatMessage::{
-            channel_id: channel_id,
-            seq: sent.seq,
-            epoch_id: sent.epoch_id,
-            sender_kind: link_ui::SenderKind::HumanDevice,
-            who: link_ui::Who::myself(),
-            ai: "",
-            note: link_ui::ChatNote::Said,
-            body: text,
-            sent_at_ms: clock_now_ms(world),
-            row: 0L,
-            speaker_role: link_ui::SpeakerRole::MyHuman,
-            agent_status_tag: "",
-          }
-          emit(link_ui::Ev::HydrateMessage(mine))
-          keep_messages_native(world, cfg.home_dir, channel_id, [mine], false)
-          if sent.seq > cur_ls + 1L {
-            let _ = catch_up_channel_from_last_seq_native(world, cfg, channel_id, emit)
-          }
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, true, false, link_ui::Notice::Nothing))
-        }
-        Err((st, e)) => {
-          let uncertain = st == 0 || st >= 500
-          if !uncertain {
-            remove_ui_pending_outbox_entry(world, cfg.home_dir, channel_id, req_id)
-          }
-          log_fault_native(world, "a message is not sent", e)
-          emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, uncertain, not_sent_native(e)))
-          emit(link_ui::Ev::StatusNotice(not_sent_native(e)))
-        }
-      }
+      send_message_native(world, cfg, channel_id, req_id, text, emit)
       cfg
     }
     link_ui::Cmd::DiscardPendingSend(channel_id, req_id) => {
-      remove_ui_pending_outbox_entry(world, cfg.home_dir, channel_id, req_id)
+      drop_unsent_native(world, cfg.home_dir, channel_id, req_id)
+      say_unsent_native(world, cfg.home_dir, emit)
       cfg
     }
   }

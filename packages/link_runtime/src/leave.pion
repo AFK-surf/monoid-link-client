@@ -168,6 +168,45 @@ fn log_fault_native(world : World, what : String, why : String) -> Unit {
   io_println(world, "monoid-link warning: " + what + ": " + why)
 }
 
+/// How often a change with no answer is looked for and sent again.
+let CHANGE_TRIES : Int = 3
+
+/// Sends one entry of the list, `head` at `seq`. With no answer it may be in the list, and the relay refuses it a second
+/// time either way: the signed list, read again and checked whole, says which. Only the very entry sent counts there, and
+/// where the list went on without it, that is what a change made first looks like (409). `post` signs each request anew.
+fn post_change_native(world : World, cfg : RelayConfig, channel_id : String, seq : Int64, head : Bytes, post : () -> (Int, String)) -> Result[Unit, FetchOpError] {
+  let mut last = FetchOpError::Transient(0, SAID_OFFLINE)
+  for n in 0..<CHANGE_TRIES {
+    if n > 0 {
+      sleep_ms(world, 300 * n)
+    }
+    let (st, answer) = post()
+    if should_commit_http_status(st) {
+      return Ok(())
+    }
+    last = classify_http_fetch_error(st, answer)
+    if n == 0 && !(last is FetchOpError::Transient(_, _)) {
+      return Err(last)
+    }
+    match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
+      Ok((_, roster)) => {
+        match roster.entry_hash_at(seq) {
+          Some(h) => return if bytes_eq(h, head) { Ok(()) } else { Err(FetchOpError::Other(409, "the list went on with another change")) }
+          None => ()
+        }
+        // (refused, and surely not there)
+        if !(last is FetchOpError::Transient(_, _)) {
+          return Err(last)
+        }
+      }
+      // (as after leaving: whoever asked reads it for themselves)
+      Err(FetchOpError::NotFound(_)) => return Err(FetchOpError::Other(409, "the chat is not there after a change with no answer"))
+      Err(e) => if is_integrity_native(e) { return Err(e) }
+    }
+  }
+  Err(last)
+}
+
 /// Makes one change of the list as `roster` has it.
 fn change_list_native(world : World, cfg : RelayConfig, channel_id : String, change : ListChange, info_j : json::Json, roster : VerifiedRoster) -> Result[ListChanged, FetchOpError] {
   let made = sign_change_native(world, cfg, channel_id, change, info_j, roster)?
@@ -193,7 +232,7 @@ fn change_list_native(world : World, cfg : RelayConfig, channel_id : String, cha
       ("epoch_boxes", json::Json::arr(made.boxes)),
     ]))
   }
-  let (st, answer) = match change {
+  let send = fn() -> (Int, String) { match change {
     ListChange::RemoveAi(lid) => {
       let (st, answer) = disconnect(lid)
       // An AI of the list whose link the relay has already withdrawn, or never had: the list alone is changed.
@@ -201,10 +240,13 @@ fn change_list_native(world : World, cfg : RelayConfig, channel_id : String, cha
     }
     ListChange::WithdrawInvite(lid) => disconnect(lid)
     ListChange::RemovePerson(_, _) => append()
-  }
-  if !should_commit_http_status(st) {
-    wipe_bytes(made.after.key)
-    return Err(classify_http_fetch_error(st, answer))
+  } }
+  match post_change_native(world, cfg, channel_id, made.after.roster_seq, made.after.head, send) {
+    Ok(_) => ()
+    Err(e) => {
+      wipe_bytes(made.after.key)
+      return Err(e)
+    }
   }
   let _ = advance_channel_chain_tail_native(
     world, cfg.home_dir, channel_id, made.after.epoch, made.after.key, made.after.roster_seq, made.after.head,
@@ -225,19 +267,19 @@ fn kick_agents_native(
   info_j : json::Json,
   roster : VerifiedRoster,
   emit : (link_ui::Ev) -> Unit,
-) -> Result[Option[ListChanged], String] {
+) -> Result[Option[ListChanged], FetchOpError] {
   let mut now = Some((info_j, roster))
   let mut last : Option[ListChanged] = None
-  let mut failed = ""
+  let mut failed : Option[FetchOpError] = None
   for lid in link_ids {
     let mut beaten = 0
     while true {
       let (info, list) = match now {
         Some(p) => p
-        None => match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
+        None => match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
           Ok(p) => p
           Err(e) => {
-            failed = e
+            failed = Some(e)
             break
           }
         }
@@ -265,18 +307,20 @@ fn kick_agents_native(
         Err(e) => {
           beaten = beaten + 1
           if !beaten_native(e) || beaten > MAX_BEATEN {
-            failed = fetch_op_error_msg(e)
+            failed = Some(e)
             break
           }
         }
       }
     }
   }
-  if failed.length() > 0 {
-    wipe_change_native(last)
-    return Err(failed)
+  match failed {
+    Some(e) => {
+      wipe_change_native(last)
+      Err(e)
+    }
+    None => Ok(last)
   }
-  Ok(last)
 }
 
 fn wipe_change_native(c : Option[ListChanged]) -> Unit {
@@ -307,9 +351,10 @@ fn kick_and_rotate_agents_native(
   roster : VerifiedRoster,
   emit : (link_ui::Ev) -> Unit,
 ) -> Result[(Int64, Bytes, Int64, Bytes, Int64, Bytes), String] {
-  match kick_agents_native(world, cfg, channel_id, kick_link_ids, info_j, roster, emit)? {
-    Some(d) => Ok((d.epoch, d.key, d.roster_seq, d.head, d.anchor_seq, d.anchor_hash))
-    None => Err("another device did the last of it")
+  match kick_agents_native(world, cfg, channel_id, kick_link_ids, info_j, roster, emit) {
+    Ok(Some(d)) => Ok((d.epoch, d.key, d.roster_seq, d.head, d.anchor_seq, d.anchor_hash))
+    Ok(None) => Err("another device did the last of it")
+    Err(e) => Err(fetch_op_error_msg(e))
   }
 }
 
@@ -377,8 +422,8 @@ fn next_step_native(roster : VerifiedRoster, going : Going, my_root : Bytes) -> 
         return NextStep::Stop(GoneOn::NotMine)
       }
       match member_root_native(roster, who.user_id) {
-        Some(root) => return if bytes_eq(root, my_root) { NextStep::Stop(GoneOn::NotMine) } else { NextStep::Do(ListChange::RemovePerson(who.user_id, root)) }
-        None => ()
+        Some(root) if !who.out => return if bytes_eq(root, my_root) { NextStep::Stop(GoneOn::NotMine) } else { NextStep::Do(ListChange::RemovePerson(who.user_id, root)) }
+        _ => ()
       }
       match ai_let_in_by_native(roster, who.root) {
         Some(c) => NextStep::Do(c)
@@ -421,7 +466,12 @@ fn go_on_native(world : World, cfg : RelayConfig, channel_id : String, going : G
     match now {
       Going::Remove(who) => {
         let root = member_root_native(roster, who.user_id)
-        let read = Leaver::{ ..who, root: root.unwrap_or(who.root), out: root is None }
+        // (somebody let in anew under another key is not the one who was to go)
+        let read = if who.root.length() == 32 {
+          Leaver::{ ..who, out: match root { Some(now_root) => !bytes_eq(now_root, who.root); None => true } }
+        } else {
+          Leaver::{ ..who, root: root.unwrap_or(who.root), out: root is None }
+        }
         if read.out != who.out || !bytes_eq(read.root, who.root) {
           now = Going::Remove(read)
           match keep_going_native(world, cfg.home_dir, channel_id, Some(now)) {
@@ -628,7 +678,22 @@ fn stop_ais_when_over_native(world : World, cfg : RelayConfig, channel_id : Stri
   }
   match kick_agents_native(world, cfg, channel_id, left, info, roster, emit) {
     Ok(done) => wipe_change_native(done)
-    Err(e) => log_fault_native(world, "an AI is left in a chat that is over", e)
+    Err(e) => log_fault_native(world, "an AI is left in a chat that is over", fetch_op_error_msg(e))
   }
   true
+}
+
+/// An AI the person removed is not out, or nobody knows: the change had no answer, and the list can't be read.
+fn say_not_removed_native(world : World, cfg : RelayConfig, channel_id : String, e : FetchOpError, emit : (link_ui::Ev) -> Unit) -> Unit {
+  log_fault_native(world, "an AI is not removed", fetch_op_error_msg(e))
+  if is_integrity_native(e) {
+    // (this read says what is wrong with the chat)
+    let _ = catch_up_channel_from_last_seq_native(world, cfg, channel_id, emit)
+  }
+  let why = why_of_said_native(fetch_op_error_msg(e))
+  emit(link_ui::Ev::StatusNotice(if e is FetchOpError::Transient(_, _) && why != link_ui::Why::Again {
+    link_ui::Notice::Failed(why)
+  } else {
+    link_ui::Notice::NotRemoved
+  }))
 }
