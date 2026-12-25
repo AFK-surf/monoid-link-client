@@ -1,0 +1,97 @@
+// Asynchronous HTTP client over Invar's browser `hostapi::http_open` / `ui::on_message("http")`.
+// Enforces:
+// - Ed25519 PoP signing via `link_core::sign_pop_headers`
+// - `clock_skew` + `server_time_ms` single offset update and single re-sign (offset is strictly for
+//   PoP request signing and is NEVER used for chat/link/AI expiry checks)
+// - `401` single automatic `POST /api/v1/auth/guest/refresh` + single replay of original request
+//   (stops immediately on refresh failure or a second 401; zero retry loops)
+
+import "hostapi"
+import "json"
+import "link_core"
+
+pub let http_timeout_ms : Int = 15000
+
+pub struct HttpReq {
+  pub req_id : Int
+  pub method : String
+  pub path : String
+  pub body_str : String
+  pub body_bytes : Bytes
+  pub sign_pop : Bool
+  pub attach_auth : Bool
+  pub is_refresh : Bool
+  pub is_guest_auth : Bool
+  pub refreshed_once : Bool
+  pub skew_retried : Bool
+  pub chunks : Array[Bytes]
+  pub mut status : Int
+  pub mut total_bytes : Int
+  pub state_gen : Int
+  pub req_device_id : String
+  pub on_done : (Int, String) -> Unit
+}
+
+pub fn concat_chunks(chunks : Array[Bytes], total : Int) -> String {
+  if total <= 0 {
+    return ""
+  }
+  let out = Bytes::new(total)
+  let mut off = 0
+  for c in chunks {
+    c.blit_to(out, 0, off, c.length())
+    off = off + c.length()
+  }
+  out.to_string()
+}
+
+pub fn build_pop_headers(
+  st : WebState,
+  sign_clock_offset_ms : Int64,
+  method : String,
+  path : String,
+  body : Bytes,
+) -> Result[Array[(String, String)], String] {
+  let sk = b64u_dec(st.sk_device_sign_b64)?
+  if sk.length() != 32 || st.device_id == "" {
+    return Err("device signing key unavailable")
+  }
+  let nonce = web_random_bytes(16)?
+  let ts = web_wall_ms() + sign_clock_offset_ms
+  let pop = core_err(link_core::sign_pop_headers(
+    link_core::ActorKind::Device,
+    st.device_id,
+    sk,
+    method,
+    path,
+    body,
+    ts,
+    nonce,
+  ))?
+  Ok([
+    ("X-Monoid-Actor-Kind", pop.actor_kind.as_str()),
+    ("X-Monoid-Actor-Id", pop.actor_id),
+    ("X-Monoid-Timestamp-Ms", pop.timestamp_ms.to_string()),
+    ("X-Monoid-Nonce", b64u(pop.nonce)),
+    ("X-Monoid-Sig", b64u(pop.sig)),
+  ])
+}
+
+pub fn encode_headers_json(pairs : Array[(String, String)]) -> String {
+  let fields : Array[(String, json::Json)] = []
+  for p in pairs {
+    fields.push((p.0, json::Json::str(p.1)))
+  }
+  json_str(json::Json::obj(fields))
+}
+
+pub fn open_raw_http(
+  req_id : Int,
+  method : String,
+  url : String,
+  headers : Array[(String, String)],
+  body : Bytes,
+) -> Int {
+  let hdr_json = encode_headers_json(headers)
+  hostapi::http_open(req_id, method, url, hdr_json, body)
+}

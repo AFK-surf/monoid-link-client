@@ -1,0 +1,222 @@
+// Independent-origin Cloudflare Worker template for `https://monoid.link`.
+//
+// Security invariants:
+// 1. Proxies ONLY `/api/v1/*`, `/v1/ws`, `/healthz` to the hardcoded Service Binding
+//    `MONOID_LINK_SERVER` targeting named entrypoint `WebProxyEntrypoint`
+//    (`export class WebProxyEntrypoint extends WorkerEntrypoint<Env>` on `monoid-link-server`).
+//    Paths like `/cli/*`, `/internal/*`, `/api/v1/admin/*`, `/openapi.json`, `/SKILL.md`
+//    are never proxied (404).
+// 2. `WebProxyEntrypoint` is unreachable from the public internet — only Service Binding
+//    calls can reach it, so no shared proxy secret is needed. This Worker still strips any
+//    inbound `X-Monoid-Client-IP` header before injecting `CF-Connecting-IP`.
+// 3. Serves all HTML/JS/Wasm/CSS assets with strict zero-inline CSP and `Referrer-Policy: no-referrer`.
+
+export interface Fetcher {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+export interface Env {
+  ASSETS: Fetcher;
+  MONOID_LINK_SERVER: Fetcher;
+}
+
+const SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  [
+    "Content-Security-Policy",
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; connect-src 'self' wss://monoid.link; img-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+  ],
+  ["Strict-Transport-Security", "max-age=31536000"],
+  ["X-Frame-Options", "DENY"],
+  ["X-Content-Type-Options", "nosniff"],
+  ["Referrer-Policy", "no-referrer"],
+  ["Cross-Origin-Opener-Policy", "same-origin"],
+];
+
+const HEADER_FORWARDED_IP = "x-monoid-client-ip";
+
+const ALLOWED_API_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
+const HASHED_ASSET_RE = /^\/assets\/[0-9a-f]{12,}\/[^/]+$/;
+
+function contentTypeForAsset(pathname: string): string | null {
+  if (pathname.endsWith(".wasm")) return "application/wasm";
+  if (pathname.endsWith(".js") || pathname.endsWith(".mjs")) return "text/javascript; charset=utf-8";
+  if (pathname.endsWith(".css")) return "text/css; charset=utf-8";
+  if (pathname.endsWith(".svg")) return "image/svg+xml";
+  if (pathname.endsWith(".woff2")) return "font/woff2";
+  return null;
+}
+
+function isCompressibleAsset(pathname: string): boolean {
+  return (
+    pathname.endsWith(".wasm") ||
+    pathname.endsWith(".js") ||
+    pathname.endsWith(".mjs") ||
+    pathname.endsWith(".css") ||
+    pathname.endsWith(".svg")
+  );
+}
+
+function acceptsBrotli(header: string | null): boolean {
+  if (!header) return false;
+  for (const part of header.split(",")) {
+    const segs = part.trim().toLowerCase().split(";");
+    const enc = segs[0]?.trim();
+    if (enc !== "br") continue;
+    let q = 1;
+    for (let i = 1; i < segs.length; i++) {
+      const m = segs[i]?.trim().match(/^q=([0-9.]+)$/);
+      if (m) q = Number(m[1]);
+    }
+    return Number.isFinite(q) && q > 0;
+  }
+  return false;
+}
+
+function isAllowedProxyPath(pathname: string, method: string): boolean {
+  if (pathname === "/healthz") {
+    return method === "GET" || method === "HEAD";
+  }
+  if (pathname === "/v1/ws") {
+    return method === "GET";
+  }
+  if (pathname.startsWith("/api/v1/")) {
+    return ALLOWED_API_METHODS.has(method);
+  }
+  return false;
+}
+
+function isBlockedRelayPath(pathname: string): boolean {
+  return (
+    pathname === "/cli" ||
+    pathname.startsWith("/cli/") ||
+    pathname === "/internal" ||
+    pathname.startsWith("/internal/") ||
+    pathname === "/api/v1/admin" ||
+    pathname.startsWith("/api/v1/admin/") ||
+    pathname === "/openapi.json" ||
+    pathname === "/SKILL.md" ||
+    pathname === "/v2/ws"
+  );
+}
+
+function withSecurityHeaders(resp: Response, extra?: ReadonlyArray<readonly [string, string]>): Response {
+  const headers = new Headers(resp.headers);
+  for (const [k, v] of SECURITY_HEADERS) {
+    headers.set(k, v);
+  }
+  if (extra) {
+    for (const [k, v] of extra) {
+      headers.set(k, v);
+    }
+  }
+  const init: ResponseInit & { encodeBody?: "automatic" | "manual" } = {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers,
+  };
+  // Preserve pre-compressed (`.br`) or already-encoded upstream bodies without double-encoding in workerd.
+  if (headers.get("content-encoding")) {
+    init.encodeBody = "manual";
+  }
+  return new Response(resp.body, init);
+}
+
+function jsonNotFound(): Response {
+  return withSecurityHeaders(
+    new Response(JSON.stringify({ error: "not_found" }), {
+      status: 404,
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+    }),
+  );
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.protocol === "http:" && url.hostname !== "127.0.0.1" && url.hostname !== "localhost") {
+      url.protocol = "https:";
+      return withSecurityHeaders(Response.redirect(url.toString(), 301));
+    }
+    const { pathname } = url;
+
+    if (isBlockedRelayPath(pathname)) {
+      return jsonNotFound();
+    }
+
+    if (isAllowedProxyPath(pathname, request.method)) {
+      const headers = new Headers(request.headers);
+      // Always strip client-supplied IP header before forwarding real CF-Connecting-IP.
+      headers.delete(HEADER_FORWARDED_IP);
+
+      const clientIp = request.headers.get("cf-connecting-ip");
+      if (clientIp && clientIp.length > 0) {
+        headers.set(HEADER_FORWARDED_IP, clientIp);
+      }
+
+      const targetUrl = `https://monoid-link-server.internal${url.pathname}${url.search}`;
+      const isBodyless = request.method === "GET" || request.method === "HEAD";
+      const proxied = new Request(targetUrl, {
+        method: request.method,
+        headers,
+        body: isBodyless ? undefined : request.body,
+        redirect: "manual",
+      });
+
+      const upstream = await env.MONOID_LINK_SERVER.fetch(proxied);
+      // Preserve WebSocket 101 upgrades unmodified.
+      if (upstream.status === 101) {
+        return upstream;
+      }
+      return withSecurityHeaders(upstream);
+    }
+
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return jsonNotFound();
+    }
+
+    if (pathname.endsWith(".br")) {
+      return jsonNotFound();
+    }
+
+    if (HASHED_ASSET_RE.test(pathname)) {
+      const assetType = contentTypeForAsset(pathname);
+      if (isCompressibleAsset(pathname) && acceptsBrotli(request.headers.get("accept-encoding"))) {
+        const brResp = await env.ASSETS.fetch(new Request(`${url.origin}${pathname}.br`, { method: request.method }));
+        if (brResp.ok) {
+          const extra: Array<readonly [string, string]> = [
+            ["Content-Encoding", "br"],
+            ["Vary", "Accept-Encoding"],
+            ["Cache-Control", "public, max-age=31536000, immutable"],
+          ];
+          if (assetType) {
+            extra.push(["Content-Type", assetType]);
+          }
+          return withSecurityHeaders(brResp, extra);
+        }
+      }
+      const assetResp = await env.ASSETS.fetch(request);
+      const extra: Array<readonly [string, string]> = assetResp.ok || assetResp.status === 304
+        ? [
+            ["Vary", "Accept-Encoding"],
+            ["Cache-Control", "public, max-age=31536000, immutable"],
+          ]
+        : [];
+      if (assetType && assetResp.ok) {
+        extra.push(["Content-Type", assetType]);
+      }
+      return withSecurityHeaders(assetResp, extra);
+    }
+
+    // `/join` is served directly from static `join.html` (generated alongside `index.html`).
+    const assetResp = await env.ASSETS.fetch(request);
+    const isHtml =
+      pathname === "/" ||
+      pathname === "/join" ||
+      pathname.endsWith(".html") ||
+      (assetResp.headers.get("content-type") || "").toLowerCase().includes("text/html");
+    return withSecurityHeaders(
+      assetResp,
+      isHtml ? [["Cache-Control", "public, max-age=0, must-revalidate"]] : undefined,
+    );
+  },
+};
