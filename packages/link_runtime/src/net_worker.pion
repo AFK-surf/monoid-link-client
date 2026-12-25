@@ -3557,44 +3557,75 @@ fn collect_all_channel_ids_for_reseal_native(
   Ok(out)
 }
 
+fn is_roster_conflict_http_native(st : Int, body : String) -> Bool {
+  if st != 409 {
+    return false
+  }
+  match json::parse(body) {
+    Ok(j) => j.get_str("code").unwrap_or("") == "conflict"
+    Err(_) => false
+  }
+}
+
 /// Re-seal backup epoch boxes for `channel_id` after rotating the user's recovery code.
-/// Distinguishes explicit 404/non-member from transient/integrity errors and kicks locally expired agents first.
+/// Distinguishes explicit 404/non-member from transient/integrity errors, kicks locally expired agents first,
+/// and retries up to 3 attempts on HTTP 409 `conflict` with a freshly fetched roster.
 pub fn reseal_channel_backup_boxes_typed_native(
   world : World,
   cfg : RelayConfig,
   user_id : String,
   channel_id : String,
 ) -> Result[Int64, FetchOpError] {
+  let mut attempt = 0
+  while true {
+    match reseal_channel_backup_boxes_once_native(world, cfg, user_id, channel_id) {
+      Ok(ep) => return Ok(ep)
+      Err((true, _)) if attempt < 2 => {
+        attempt = attempt + 1
+        sleep_ms(world, 100)
+      }
+      Err((_, e)) => return Err(e)
+    }
+  }
+  Err(FetchOpError::Transient(409, "conflict"))
+}
+
+fn reseal_channel_backup_boxes_once_native(
+  world : World,
+  cfg : RelayConfig,
+  user_id : String,
+  channel_id : String,
+) -> Result[Int64, (Bool, FetchOpError)] {
   let id_opt = match load_json_state_checked(world, cfg.home_dir, "identity") {
     Ok(v) => v
-    Err(e) => return Err(FetchOpError::Integrity("读取本地身份失败：" + e))
+    Err(e) => return Err((false, FetchOpError::Integrity("读取本地身份失败：" + e)))
   }
   let id = match id_opt {
     Some(j) => j
-    None => return Err(FetchOpError::Other(0, "缺少本地身份 identity.json，无法更新房间备份盒"))
+    None => return Err((false, FetchOpError::Other(0, "缺少本地身份 identity.json，无法更新房间备份盒")))
   }
   let dev = id.get("device").unwrap_or(json::Json::null())
   let dev_id = dev.get_str("device_id").unwrap_or("")
   let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
     Ok(b) => b
-    Err(e) => return Err(FetchOpError::Integrity(e))
+    Err(e) => return Err((false, FetchOpError::Integrity(e)))
   }
   let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
   let root_id = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err((false, FetchOpError::Integrity(e))) }
   }
   let ch_opt_init = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
     Ok(v) => v
     Err(e) => {
       wipe_bytes(sk_sign)
       if sk_box.length() > 0 { wipe_bytes(sk_box) }
-      return Err(FetchOpError::Integrity("读取本地协作缓存失败：" + e))
+      return Err((false, FetchOpError::Integrity("读取本地协作缓存失败：" + e)))
     }
   }
   let (info_j0, roster0) = match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
     Ok(pair) => pair
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(e) }
+    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err((false, e)) }
   }
   let mut ch_opt = ch_opt_init
   let mut info_j = info_j0
@@ -3602,7 +3633,7 @@ pub fn reseal_channel_backup_boxes_typed_native(
   if !was_user_member_in_epoch_native(roster, user_id, roster.current_epoch) {
     wipe_bytes(sk_sign)
     if sk_box.length() > 0 { wipe_bytes(sk_box) }
-    return Err(FetchOpError::Forbidden("已不再是该协作的成员"))
+    return Err((false, FetchOpError::Forbidden("已不再是该协作的成员")))
   }
   // Kick locally expired agents BEFORE sealing a new epoch key so expired agents never receive it.
   let now_ms = clock_now_ms(world)
@@ -3613,7 +3644,7 @@ pub fn reseal_channel_backup_boxes_typed_native(
       Err(e) => {
         wipe_bytes(sk_sign)
         if sk_box.length() > 0 { wipe_bytes(sk_box) }
-        return Err(FetchOpError::Transient(0, "踢出已到期 AI 失败：" + fetch_op_error_msg(e)))
+        return Err((false, FetchOpError::Transient(0, "踢出已到期 AI 失败：" + fetch_op_error_msg(e))))
       }
     }
     match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
@@ -3621,7 +3652,7 @@ pub fn reseal_channel_backup_boxes_typed_native(
       Err(e) => {
         wipe_bytes(sk_sign)
         if sk_box.length() > 0 { wipe_bytes(sk_box) }
-        return Err(e)
+        return Err((false, e))
       }
     }
     match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
@@ -3629,13 +3660,13 @@ pub fn reseal_channel_backup_boxes_typed_native(
       Err(e) => {
         wipe_bytes(sk_sign)
         if sk_box.length() > 0 { wipe_bytes(sk_box) }
-        return Err(FetchOpError::Integrity("读取本地协作缓存失败：" + e))
+        return Err((false, FetchOpError::Integrity("读取本地协作缓存失败：" + e)))
       }
     }
     if !was_user_member_in_epoch_native(roster, user_id, roster.current_epoch) {
       wipe_bytes(sk_sign)
       if sk_box.length() > 0 { wipe_bytes(sk_box) }
-      return Err(FetchOpError::Forbidden("已不再是该协作的成员"))
+      return Err((false, FetchOpError::Forbidden("已不再是该协作的成员")))
     }
   }
   let cur_epoch = roster.current_epoch
@@ -3643,23 +3674,23 @@ pub fn reseal_channel_backup_boxes_typed_native(
   let rot_now_ms = clock_now_ms(world)
   let (anchor_seq, anchor_hash, prev_sender_seq) = match resolve_channel_tail_anchor_native(world, cfg, channel_id, info_j) {
     Ok(t) => t
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Transient(0, e)) }
+    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err((false, FetchOpError::Transient(0, e))) }
   }
   let user_kcs = match collect_channel_member_keychains_native(roster) {
     Ok(u) => u
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err((false, FetchOpError::Integrity(e))) }
   }
   let actor_kc_seq = match find_keychain_head_seq_native(user_kcs, user_id) {
     Ok(s) => s
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err((false, FetchOpError::Integrity(e))) }
   }
   let new_k_epoch = match random_bytes_or_err(world, 32) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Other(0, e)) }
+    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err((false, FetchOpError::Other(0, e))) }
   }
   let commit = match compute_epoch_key_commit_str(channel_id, new_epoch, new_k_epoch) {
     Ok(c) => c
-    Err(e) => { wipe_bytes(new_k_epoch); wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(new_k_epoch); wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err((false, FetchOpError::Integrity(e))) }
   }
   let payload = RosterPayload::{
     ..roster_payload_empty(),
@@ -3671,12 +3702,12 @@ pub fn reseal_channel_backup_boxes_typed_native(
     dev_id, "device", root_id, actor_kc_seq, sk_sign, channel_id, rot_now_ms, new_epoch, "epoch.rotate", payload, roster.head_hash, roster.roster_seq + 1L,
   ) {
     Ok(p) => p
-    Err(e) => { wipe_bytes(new_k_epoch); wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(new_k_epoch); wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err((false, FetchOpError::Integrity(e))) }
   }
   wipe_bytes(sk_sign)
   match dry_run_apply_roster_entry(roster, entry_json, []) {
     Ok(_) => ()
-    Err(e) => { wipe_bytes(new_k_epoch); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(new_k_epoch); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err((false, FetchOpError::Integrity(e))) }
   }
   let raw_from_epoch = info_j.get_i64("recoverable_from_epoch").unwrap_or(1L)
   let from_epoch = if raw_from_epoch > 0L { raw_from_epoch } else { 1L }
@@ -3712,13 +3743,13 @@ pub fn reseal_channel_backup_boxes_typed_native(
           Err(e) => {
             wipe_bytes(new_k_epoch)
             wipe_bytes(sk_box)
-            return Err(e)
+            return Err((false, e))
           }
         }
       } else {
         wipe_bytes(new_k_epoch)
         if sk_box.length() > 0 { wipe_bytes(sk_box) }
-        return Err(FetchOpError::Other(0, "缺少本机解密密钥，无法获取历史密钥"))
+        return Err((false, FetchOpError::Other(0, "缺少本机解密密钥，无法获取历史密钥")))
       }
     }
     match k_opt {
@@ -3730,7 +3761,7 @@ pub fn reseal_channel_backup_boxes_typed_native(
               wipe_bytes(k_ep)
               wipe_bytes(new_k_epoch)
               if sk_box.length() > 0 { wipe_bytes(sk_box) }
-              return Err(FetchOpError::Other(0, e))
+              return Err((false, FetchOpError::Other(0, e)))
             }
           }
           let eb = match seal_epoch_box_native(channel_id, ep, "backup:" + user_id, my_pk_backup_box, k_ep, eph) {
@@ -3740,7 +3771,7 @@ pub fn reseal_channel_backup_boxes_typed_native(
               wipe_bytes(k_ep)
               wipe_bytes(new_k_epoch)
               if sk_box.length() > 0 { wipe_bytes(sk_box) }
-              return Err(FetchOpError::Integrity(e))
+              return Err((false, FetchOpError::Integrity(e)))
             }
           }
           resealed_boxes.push(json::Json::obj([
@@ -3775,14 +3806,14 @@ pub fn reseal_channel_backup_boxes_typed_native(
       let ag = roster.active_agents[i]
       if ag.expires_at_ms > 0L && check_now_ms >= ag.expires_at_ms {
         wipe_bytes(new_k_epoch)
-        return Err(FetchOpError::Transient(0, "存在已到期 AI 尚未完成移除，稍后重试"))
+        return Err((false, FetchOpError::Transient(0, "存在已到期 AI 尚未完成移除，稍后重试")))
       }
     }
   }
   let include_apps = roster_include_apps_native(roster)
   let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, user_kcs, "", keep_agents, include_apps) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(new_k_epoch); return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(new_k_epoch); return Err((false, FetchOpError::Integrity(e))) }
   }
   let body = json_stringify_or_empty(json::Json::obj([
     ("expected_roster_seq", json::Json::int(roster.roster_seq)),
@@ -3802,7 +3833,7 @@ pub fn reseal_channel_backup_boxes_typed_native(
   )
   if !should_commit_http_status(st) {
     wipe_bytes(new_k_epoch)
-    return Err(classify_http_fetch_error(st, resp_body))
+    return Err((is_roster_conflict_http_native(st, resp_body), classify_http_fetch_error(st, resp_body)))
   }
   let _ = advance_channel_chain_tail_native(
     world, cfg.home_dir, channel_id, new_epoch, new_k_epoch, roster.roster_seq + 1L, entry_hash, anchor_seq, anchor_hash, prev_sender_seq,
