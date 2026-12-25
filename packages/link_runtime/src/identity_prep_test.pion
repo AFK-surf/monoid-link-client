@@ -1014,3 +1014,57 @@ test "queued SwitchAccount logout still runs after notify_host_account_changed w
   debug_assert(!new_acct_ev, "queued stale SwitchAccount must NOT emit events to the new account")
   let _ = fs::remove_all(w, root)
 }
+
+test "SwitchAccount restores ws_cfg_box on cleanup error so repeated logout still emits NotSignedOut" (w : World) {
+  let root = "/tmp/mlk-idprep-logout-fail-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(25)
+  let kc_mode = AtomicInt::new(0)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  let mut not_signed_out_count = 0
+  let mut saw_signed_out = false
+  let mut dir = ""
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    dir = ip_seed_signed_in_account(w, root, url, uid, "sub_sw_fail", true)
+    let host = ip_host("sub_sw_fail")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    sleep_ms(w, 80)
+    // Corrupt auth.json so clear_auth_session_only_native fails on logout.
+    let auth_path = state_file_path(dir, "auth")
+    let _ = write_secret_file_0600(w, auth_path, "{corrupt".to_bytes())
+    let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+    for attempt in 0..<2 {
+      let _ = worker.send(link_ui::Cmd::SwitchAccount(""))
+      let mut waited = 0
+      let mut got_this = false
+      while waited < 1500 && !got_this {
+        let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+          match ev {
+            link_ui::Ev::StatusNotice(link_ui::Notice::NotSignedOut) => {
+              not_signed_out_count = not_signed_out_count + 1
+              got_this = true
+            }
+            link_ui::Ev::StatusNotice(link_ui::Notice::SignedOut) => {
+              saw_signed_out = true
+              got_this = true
+            }
+            _ => ()
+          }
+        })
+        if !got_this { sleep_ms(w, 15); waited = waited + 15 }
+      }
+      debug_assert(got_this, "attempt " + attempt.to_string() + " must emit a sign-out notice")
+    }
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(not_signed_out_count == 2, "expected 2 NotSignedOut notices, got " + not_signed_out_count.to_string())
+  debug_assert(!saw_signed_out, "corrupt auth.json must NEVER emit SignedOut on repeated logout")
+  debug_assert(fs_read_bytes(w, state_file_path(dir, "auth")).unwrap_or(Bytes::new(0)).to_string() == "{corrupt", "corrupt auth.json must remain untouched")
+  let _ = fs::remove_all(w, root)
+}
