@@ -95,6 +95,9 @@ struct WebRuntime {
   card_channels : Array[(String, String)]
   card_unlinked_channels : Array[CardUnlinkedChannel]
   card_waiters : Array[(String, Array[(String, String) -> Unit], Array[(link_ui::Notice) -> Unit])]
+  /// Chats made for an AI of mine, of which the page was given nothing but the words for it: it is told of one as that AI
+  /// comes in (`ai_came_in`), or as its link is asked for.
+  mut chats_for_ai : Array[String]
 }
 
 let rt_slot : Array[WebRuntime] = []
@@ -111,11 +114,12 @@ fn new_req_id(r : WebRuntime) -> Int {
   id
 }
 
-fn save_state(r : WebRuntime) -> Unit {
+/// `named`: it is their name that changed, which is kept from before they have anything else here.
+fn save_state(r : WebRuntime, named~ : Bool = false) -> Unit {
   if !can_save_state(r.store_corrupt, r.tab_locked, r.boot_store_done) {
     return ()
   }
-  if r.state.user_id == "" && r.state.channels.length() == 0 {
+  if !named && r.state.user_id == "" && r.state.channels.length() == 0 {
     return ()
   }
   web_op("store_put", r.state.to_json_str())
@@ -196,6 +200,7 @@ fn clear_state_and_reset(r : WebRuntime, notify_ui_on_ok : Bool) -> Unit {
   r.card_channels.clear()
   r.card_unlinked_channels.clear()
   r.card_waiters.clear()
+  r.chats_for_ai.clear()
   r.pending_boot_cmds.clear()
   web_op("store_clear", "")
 }
@@ -1137,6 +1142,39 @@ fn emit_channel(r : WebRuntime, ch : StoredChannel) -> Unit {
     None => people_fallback
   }
   emit_channel_with(r, ch, people, over)
+}
+
+/// `cid` was made for an AI of mine (`true`), or the page has its link (`false`).
+fn set_chat_for_ai(r : WebRuntime, cid : String, for_ai : Bool) -> Unit {
+  let kept : Array[String] = []
+  for id in r.chats_for_ai {
+    if id != cid {
+      kept.push(id)
+    }
+  }
+  if for_ai {
+    kept.push(cid)
+  }
+  r.chats_for_ai = kept
+}
+
+/// An AI of mine is in, by the invite `lid`. A chat made for it is told of only now, with its link: the page of the new
+/// chat it was asked for on becomes that chat's.
+fn ai_came_in(r : WebRuntime, cid : String, lid : String, epoch : Int64) -> Unit {
+  match r.state.find_channel(cid) {
+    Some(ch) if has_str(r.chats_for_ai, cid) => {
+      set_chat_for_ai(r, cid, false)
+      emit_channel(r, ch)
+      let link = link_url_for_channel(r.origin, ch)
+      if link != "" {
+        (r.emit)(link_ui::Ev::LinkReady(cid, link))
+      }
+    }
+    _ => ()
+  }
+  (r.emit)(link_ui::Ev::LinkAdmitted(cid, lid, epoch))
+  (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::ElsewhereIn(cid)))
+  (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::AiIn))
 }
 
 fn emit_stored_msg(r : WebRuntime, m : StoredMsg) -> Unit {
@@ -2135,9 +2173,7 @@ fn admit_pending_link(r : WebRuntime, cid : String, lid : String, link_json : js
           for lnk in active_links_from_roster(cid, ch_name, rs, ais, raw_now) {
             (r.emit)(link_ui::Ev::HydrateLink(lnk))
           }
-          (r.emit)(link_ui::Ev::LinkAdmitted(cid, lid, ag.admitted_epoch))
-          (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::ElsewhereIn(cid)))
-          (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::AiIn))
+          ai_came_in(r, cid, lid, ag.admitted_epoch)
         } else {
           r.state.mark_pending_invite_stopped(lid)
           save_state(r)
@@ -2233,9 +2269,7 @@ fn admit_pending_link(r : WebRuntime, cid : String, lid : String, link_json : js
           for lnk in active_links_from_roster(cid, ch_name, next_rs, ais, now_ms) {
             (r.emit)(link_ui::Ev::HydrateLink(lnk))
           }
-          (r.emit)(link_ui::Ev::LinkAdmitted(cid, lid, next_rs.current_epoch))
-          (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::ElsewhereIn(cid)))
-          (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::AiIn))
+          ai_came_in(r, cid, lid, next_rs.current_epoch)
           remove_admitting_link(r, lid)
           return ()
         }
@@ -5305,14 +5339,18 @@ fn maybe_finish_boot(r : WebRuntime) -> Unit {
       save_state(r)
     }
     hydrate_all_from_state(r)
+    match r.state.being_made() { Some(ch) => (r.emit)(link_ui::Ev::GoOnWith(ch.channel_id)); None => () }
     connect_ws(r)
     for ch in r.state.channels {
       sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
     }
     withdraw_expired_pending_invites(r, "")
   } else {
-    // Fresh visitor: stay on lone_card with ZERO guest account created!
+    // Fresh visitor: stay on lone_card with ZERO guest account created! (Their name may be kept from an earlier visit.)
     (r.emit)(link_ui::Ev::HydrateAccount("", "", 0L, true, true))
+    if r.state.display_name != "" {
+      (r.emit)(link_ui::Ev::HydrateProfile("", r.state.display_name))
+    }
   }
   if r.boot_hash_raw != "" {
     let h = r.boot_hash_raw
@@ -5513,9 +5551,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
         Err(err) => emit(link_ui::Ev::DisplayNameSaveDone(false, err))
         Ok(clean) => {
           r.state.display_name = clean
-          if r.state.user_id != "" {
-            save_state(r)
-          }
+          save_state(r, named=true)
           emit(link_ui::Ev::HydrateProfile("", clean))
           if r.state.session_token != "" {
             let body = json_str(json::Json::obj([("display_name", json::Json::str(clean))]))
@@ -5535,6 +5571,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
     link_ui::Cmd::StartChat(task, elsewhere) => {
       web_op("copy_arm", "")
       ensure_card_channel_then(r, "", task, fn(ch_id : String, link_url : String) -> Unit {
+        set_chat_for_ai(r, ch_id, elsewhere)
         if elsewhere {
           issue_ai_invite(r, ch_id, task, fn(ok : Bool) -> Unit {
             if !ok {
@@ -5558,6 +5595,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
     link_ui::Cmd::StartChatFor(task, elsewhere, card_id) => {
       web_op("copy_arm", "")
       ensure_card_channel_then(r, card_id, task, fn(ch_id : String, link_url : String) -> Unit {
+        set_chat_for_ai(r, ch_id, elsewhere)
         if elsewhere {
           issue_ai_invite(r, ch_id, task, fn(ok : Bool) -> Unit {
             if !ok {
@@ -5586,6 +5624,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
           emit(link_ui::Ev::LinkAgainFailed(req_id, link_ui::Notice::Failed(link_ui::Why::Again)))
           return ()
         }
+        set_chat_for_ai(r, ch_id, false)
         match r.state.find_channel(ch_id) { Some(ch) => emit_channel(r, ch); None => () }
         emit(link_ui::Ev::LinkReadyFor(req_id, ch_id, link_url))
       }, fn(notice : link_ui::Notice) -> Unit {
@@ -5931,6 +5970,7 @@ pub fn create_web_worker_and_start() -> ui::Worker[link_ui::Cmd, link_ui::Ev] {
         card_channels: [],
         card_unlinked_channels: [],
         card_waiters: [],
+        chats_for_ai: [],
       })
     }
     handle_cmd(cmd, emit)
