@@ -7,9 +7,14 @@ import "view"
 /// The wait before the first try, and the longest: each is twice the one before.
 let SIGN_IN_WAIT_MS : Double = 5000.0
 let SIGN_IN_WAIT_MOST_MS : Double = 300000.0
+/// The least it waits once it was tried too often: Monoid counts by the minute, and a try before its end counts too.
+let SIGN_IN_WAIT_TOO_OFTEN_MS : Double = 60000.0
+/// How long an account Monoid names and says is signed out has to come round, before its person is told so.
+let SIGNED_OUT_WAIT_MS : Double = 2000.0
 
 struct SignInRetry {
   root : view::View
+  host : Option[LinkPluginHost]
   again : () -> Unit
   mut wait_ms : Double
   /// The wait that counts: one from before a press, or an answer, does nothing.
@@ -18,17 +23,23 @@ struct SignInRetry {
   mut quiet : Bool
 }
 
-fn SignInRetry::new(root : view::View, again : () -> Unit) -> SignInRetry {
-  SignInRetry::{ root, again, wait_ms: SIGN_IN_WAIT_MS, wait_no: 0, quiet: false }
+fn SignInRetry::new(root : view::View, host : Option[LinkPluginHost], again : () -> Unit) -> SignInRetry {
+  SignInRetry::{ root, host, again, wait_ms: SIGN_IN_WAIT_MS, wait_no: 0, quiet: false }
 }
 
 /// Whether what stopped signing in may be gone a while later.
 fn Notice::may_pass(self : Notice) -> Bool {
   match self {
     Notice::SignInFailed(Why::Offline) | Notice::SignInFailed(Why::Slow) | Notice::SignInFailed(Why::ServiceDown) => true
+    Notice::SignInTooOften | Notice::SignInRefused => true
     _ => false
   }
 }
+
+/// The account the host names now (`""`: none).
+fn LinkPluginHost::named(self : LinkPluginHost) -> String { (self.monoid_account_sub)().trim().to_string() }
+
+fn SignInRetry::named(self : SignInRetry) -> String { match self.host { Some(h) => h.named(), None => "" } }
 
 /// The person signs in themselves, or is in.
 fn SignInRetry::afresh(self : SignInRetry) -> Unit {
@@ -37,16 +48,20 @@ fn SignInRetry::afresh(self : SignInRetry) -> Unit {
   self.quiet = false
 }
 
-/// Signing in is under way, or came to its end as `err` says.
+/// Signing in is under way, or came to its end as `err` says. A host that has nobody signed in tells when somebody is;
+/// one that says so and names an account all the same is asked again.
 fn SignInRetry::heard(self : SignInRetry, busy : Bool, err : Notice) -> Unit {
   self.wait_no = self.wait_no + 1
   self.quiet = false
-  if busy || !err.may_pass() {
+  let who = self.named()
+  if busy || !(err.may_pass() || (err == Notice::SignInFirst && who != "")) {
     return ()
   }
+  if err == Notice::SignInTooOften && self.wait_ms < SIGN_IN_WAIT_TOO_OFTEN_MS { self.wait_ms = SIGN_IN_WAIT_TOO_OFTEN_MS }
   let mine = self.wait_no
   let _ = ui::after(self.root, self.wait_ms, fn() -> Unit {
-    if self.wait_no == mine {
+    // (never for an account that is left meanwhile: the one that takes its place asks for itself)
+    if self.wait_no == mine && self.named() == who {
       self.quiet = true
       (self.again)()
     }
@@ -59,4 +74,37 @@ fn SignInRetry::takes_quiet(self : SignInRetry) -> Bool {
   let quiet = self.quiet
   self.quiet = false
   quiet
+}
+
+/// The person goes to sign in to Monoid: an account it names all the same is asked for at once, not at the end of a wait.
+fn SignInRetry::at_once(self : SignInRetry) -> Unit {
+  self.afresh()
+  if self.named() != "" {
+    self.quiet = true
+    (self.again)()
+  }
+}
+
+/// Asks the host who they are, `done` told once, after a while too where no answer comes. `patient`: an account the host
+/// names and says is signed out is asked for once more before that is told, as it may only be on its way in. `still`:
+/// whether the answer is waited for.
+fn LinkPluginHost::ask_who(self : LinkPluginHost, root : view::View, nonce : String, patient : Bool, still : () -> Bool, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
+  let settled = AtomicInt::new(0)
+  let who = self.named()
+  let told = fn(res : MonoidIdentityTokenResult) -> Unit {
+    if settled.fetch_add(1) != 0 || !still() {
+      return ()
+    }
+    if !patient || !(res is MonoidIdentityTokenResult::SignedOut) || who == "" || self.named() != who {
+      done(res)
+      return ()
+    }
+    let _ = ui::after(root, SIGNED_OUT_WAIT_MS, fn() -> Unit {
+      if still() {
+        if self.named() == who { self.ask_who(root, nonce, false, still, done) } else { done(res) }
+      }
+    })
+  }
+  let _ = ui::after(root, monoid_identity_token_timeout_ms(), fn() -> Unit { told(MonoidIdentityTokenResult::NetworkError("timeout")) })
+  (self.request_monoid_identity_token)(nonce, told)
 }
