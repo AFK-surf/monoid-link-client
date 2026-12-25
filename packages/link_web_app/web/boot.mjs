@@ -215,7 +215,7 @@ const I18N = {
     loadErrTitle: "페이지를 열 수 없습니다",
     loadErrBody: "네트워크를 확인한 뒤 다시 시도해 주세요.",
     stoppedTitle: "페이지에 문제가 생겼습니다",
-    stoppedBody: "다시 시도해 주세요。",
+    stoppedBody: "다시 시도해 주세요.",
     storeErrTitle: "이 브라우저의 대화를 열 수 없습니다",
     storeErrBody: "먼저 다시 시도해 주세요. 그래도 안 되면 지우고 다시 시작할 수 있지만, 원래 대화는 사라집니다.",
     clearConfirmTitle: "이 브라우저의 모든 대화를 지울까요?",

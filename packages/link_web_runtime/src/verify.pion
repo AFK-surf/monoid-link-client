@@ -558,6 +558,9 @@ pub fn verify_pinned_redeem_delegation(
     if relay_expires_ms != 0L {
       return Err("relay tampered persistent invite expiry")
     }
+    if pin.local_deadline_ms > 0L && now_ms >= pin.local_deadline_ms {
+      return Err("DELEGATION_EXPIRED: invite expired")
+    }
   } else {
     if relay_expires_ms > 0L && relay_expires_ms != pinned_end_ms {
       return Err("relay tampered temporary invite expiry")
@@ -1243,6 +1246,7 @@ pub enum SendHttpFailAction {
   NotSentPeerGone
   SyncAndCheckDuplicate
   RetryAfterSync
+  RotateExpiredAgents
   WaitForNet
   UnsureMayBeThere
   NotSentHard
@@ -1259,6 +1263,9 @@ pub fn classify_send_http_failure(st : Int, body : String) -> SendHttpFailAction
     }
     if code == "idempotency_conflict" {
       return SendHttpFailAction::SyncAndCheckDuplicate
+    }
+    if code == "epoch_rotation_required" {
+      return SendHttpFailAction::RotateExpiredAgents
     }
     return SendHttpFailAction::RetryAfterSync
   }
@@ -1367,4 +1374,94 @@ pub fn matches_http_req_identity(
   cur_device_id : String,
 ) -> Bool {
   req_gen == cur_gen && (req_device_id == "" || req_device_id == cur_device_id)
+}
+
+#derive(Eq)
+pub enum RosterChangeRespAction {
+  CommitOk
+  AlreadyGoneNoCommit
+  FallbackAppend
+  RetryConflict
+  Fail
+}
+
+/// Classifies an HTTP response for `commit_roster_change`.
+/// For `WithdrawInvite`, HTTP 410 means the server rejected the request as already revoked
+/// BEFORE persisting our signed entry, so local roster/epoch/key state must NOT advance.
+pub fn classify_roster_change_resp(
+  st : Int,
+  is_withdraw : Bool,
+  fallback_append : Bool,
+) -> RosterChangeRespAction {
+  if st >= 200 && st < 300 {
+    return RosterChangeRespAction::CommitOk
+  }
+  if is_withdraw && st == 410 {
+    return RosterChangeRespAction::AlreadyGoneNoCommit
+  }
+  if fallback_append && (st == 404 || st == 410) {
+    return RosterChangeRespAction::FallbackAppend
+  }
+  if st == 409 {
+    return RosterChangeRespAction::RetryConflict
+  }
+  RosterChangeRespAction::Fail
+}
+
+/// Collects unused invite `(channel_id, link_id)` pairs whose local deadline has passed.
+pub fn collect_expired_pending_invite_ids(
+  pending : Array[PendingInvite],
+  cid : String,
+  now_ms : Int64,
+) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for p in pending {
+    if (cid == "" || p.channel_id == cid) && !p.wait_stopped && p.local_deadline_ms > 0L && now_ms >= p.local_deadline_ms {
+      out.push((p.channel_id, p.link_id))
+    }
+  }
+  out
+}
+
+/// Returns link IDs of active (non-kicked) agents whose signed `expires_at_ms` has passed.
+pub fn find_expired_agent_link_ids(rs : link_core::RosterState, now_ms : Int64) -> Array[String] {
+  let out : Array[String] = []
+  for ag in rs.agents {
+    if !ag.kicked && ag.expires_at_ms > 0L && now_ms >= ag.expires_at_ms {
+      out.push(ag.link_id)
+    }
+  }
+  out
+}
+
+/// Finds the epoch ID of our own `MemberJoin` entry in raw signed roster JSON.
+pub fn find_member_join_epoch(
+  entries_json : Array[json::Json],
+  my_root : Bytes,
+  fallback_epoch : Int64,
+) -> Int64 {
+  if my_root.length() != 32 {
+    return fallback_epoch
+  }
+  for ej in entries_json {
+    let raw = match base64::url_decode_no_pad(ej.get_str("entry_b64").unwrap_or("")) {
+      Ok(b) => b
+      Err(_) => continue
+    }
+    let e = match link_core::roster_entry_from_cbor_bytes(raw) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    if e.kind is link_core::RosterEntryKind::MemberJoin {
+      match e.payload.member_root_id {
+        Some(m_root) if m_root.length() == 32 && link_core::ct_bytes_eq(m_root, my_root) => {
+          if e.epoch_id > 0L {
+            return e.epoch_id
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  fallback_epoch
 }
