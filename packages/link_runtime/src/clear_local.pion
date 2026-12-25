@@ -132,24 +132,31 @@ fn clear_active_if_matches_unlocked(w : World, root_home_dir : String, settled :
   }
 }
 
-/// Finishes any interrupted local wipe using the provided keystore forget function.
+struct WipeStatus {
+  dir_gone : Bool
+  remaining_slots : Int
+  err : String
+}
+
+/// Finishes any interrupted local wipe using the provided remove/forget callbacks.
 /// Keeps `pending_wipe.json` until both the account directory (including `.again`) is gone AND every recorded slot returns `Ok`.
-fn settle_pending_wipe_with_native(
+fn settle_pending_wipe_using_native(
   w : World,
   root_home_dir : String,
+  remove_all_fn : (World, String) -> Result[Unit, String],
   forget_secret_fn : (String) -> Result[Unit, link_keystore::KeystoreErr],
-) -> Result[Unit, String] {
+) -> WipeStatus {
   if root_home_dir.length() == 0 {
-    return Ok(())
+    return WipeStatus::{ dir_gone: true, remaining_slots: 0, err: "" }
   }
-  let mut res : Result[Unit, String] = Ok(())
+  let mut out = WipeStatus::{ dir_gone: true, remaining_slots: 0, err: "" }
   LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
     let wipe_j = match load_json_state_checked_unlocked(w, root_home_dir, PENDING_WIPE) {
       Ok(Some(j)) => j
       Ok(None) => return ()
       Err(e) => {
         log_fault_native(w, "pending wipe file could not be read", e)
-        res = Err(e)
+        out = WipeStatus::{ dir_gone: false, remaining_slots: 0, err: e }
         return ()
       }
     }
@@ -157,7 +164,7 @@ fn settle_pending_wipe_with_native(
     if !is_safe_account_dir_under(settled, root_home_dir) {
       let msg = "pending_wipe.json account_dir failed boundary check"
       log_fault_native(w, msg, settled)
-      res = Err(msg)
+      out = WipeStatus::{ dir_gone: false, remaining_slots: 0, err: msg }
       return ()
     }
     let service_id = wipe_j.get_str("service_id").unwrap_or("")
@@ -176,11 +183,11 @@ fn settle_pending_wipe_with_native(
     let mut dir_err = ""
     for target in [settled, again] {
       if fs_exists(w, target) {
-        match fs::remove_all(w, target) {
+        match remove_all_fn(w, target) {
           Ok(_) => ()
           Err(e) => {
             if dir_err.length() == 0 {
-              dir_err = "remove_all failed (" + target + "): " + e.message
+              dir_err = "remove_all failed (" + target + "): " + e
             }
           }
         }
@@ -210,7 +217,7 @@ fn settle_pending_wipe_with_native(
     }
     if dir_gone && remaining.length() == 0 {
       delete_state_file_unlocked(w, root_home_dir, PENDING_WIPE)
-      res = Ok(())
+      out = WipeStatus::{ dir_gone: true, remaining_slots: 0, err: "" }
     } else {
       let rem_json : Array[json::Json] = []
       for s in remaining { rem_json.push(json::Json::str(s)) }
@@ -226,10 +233,32 @@ fn settle_pending_wipe_with_native(
         slot_err
       }
       log_fault_native(w, "pending wipe deferred until next start", why)
-      res = Err(why)
+      out = WipeStatus::{ dir_gone: dir_gone, remaining_slots: remaining.length(), err: why }
     }
   })
-  res
+  out
+}
+
+fn default_remove_all(w : World, target : String) -> Result[Unit, String] {
+  match fs::remove_all(w, target) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Finishes any interrupted local wipe using the provided keystore forget function.
+/// Keeps `pending_wipe.json` until both the account directory (including `.again`) is gone AND every recorded slot returns `Ok`.
+fn settle_pending_wipe_with_native(
+  w : World,
+  root_home_dir : String,
+  forget_secret_fn : (String) -> Result[Unit, link_keystore::KeystoreErr],
+) -> Result[Unit, String] {
+  let st = settle_pending_wipe_using_native(w, root_home_dir, default_remove_all, forget_secret_fn)
+  if st.dir_gone && st.remaining_slots == 0 && st.err.length() == 0 {
+    Ok(())
+  } else {
+    Err(st.err)
+  }
 }
 
 fn default_forget_secret_for(settled : String) -> (String) -> Result[Unit, link_keystore::KeystoreErr] {
@@ -417,17 +446,24 @@ fn leave_all_chats_before_wipe_native(
 
 /// Leaves every chat (and disconnects my AIs) when `!force`, then persists `pending_wipe.json` and deletes the account
 /// directory plus OS keystore entries. On failure before the local wipe starts, nothing on disk or in the keystore is touched.
-fn clear_local_chats_with_native(
+/// Returns `Ok(())` when the account directory is gone (even if keystore forgetting is deferred while locked),
+/// and `Err(Notice::ClearChatsNotDeleted)` when the local directory itself could not be removed yet.
+fn clear_local_chats_using_native(
   w : World,
   cfg_in : RelayConfig,
   force : Bool,
   emit : (link_ui::Ev) -> Unit,
+  remove_all_fn : (World, String) -> Result[Unit, String],
   forget_secret_fn : (String) -> Result[Unit, link_keystore::KeystoreErr],
 ) -> Result[Unit, link_ui::Notice] {
   let cfg = effective_cfg(w, cfg_in)
   let eff_root = effective_root_dir(cfg)
   if cfg.home_dir.length() == 0 {
     keep_opened_native(eff_root, None)
+    let st = settle_pending_wipe_using_native(w, eff_root, remove_all_fn, forget_secret_fn)
+    if !st.dir_gone {
+      return Err(link_ui::Notice::ClearChatsNotDeleted)
+    }
     return Ok(())
   }
   if !force && cfg.session_token.length() > 0 {
@@ -459,10 +495,24 @@ fn clear_local_chats_with_native(
     }
   }
   keep_opened_native(eff_root, None)
-  // Once `pending_wipe.json` is durably written, if keystore forgetting fails (e.g. locked device),
-  // keep `pending_wipe.json` so the next startup finishes the wipe and still return Ok so the UI resets.
-  let _ = settle_pending_wipe_with_native(w, eff_root, forget_secret_fn)
+  // Once `pending_wipe.json` is durably written:
+  // - If `dir_gone == true` (even if keystore forgetting is deferred while locked), return `Ok(())`.
+  // - If `dir_gone == false`, return `Err(ClearChatsNotDeleted)` so UI never claims cleared.
+  let st = settle_pending_wipe_using_native(w, eff_root, remove_all_fn, forget_secret_fn)
+  if !st.dir_gone {
+    return Err(link_ui::Notice::ClearChatsNotDeleted)
+  }
   Ok(())
+}
+
+fn clear_local_chats_with_native(
+  w : World,
+  cfg_in : RelayConfig,
+  force : Bool,
+  emit : (link_ui::Ev) -> Unit,
+  forget_secret_fn : (String) -> Result[Unit, link_keystore::KeystoreErr],
+) -> Result[Unit, link_ui::Notice] {
+  clear_local_chats_using_native(w, cfg_in, force, emit, default_remove_all, forget_secret_fn)
 }
 
 fn clear_local_chats_native(
