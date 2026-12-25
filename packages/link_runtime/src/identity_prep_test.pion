@@ -654,3 +654,111 @@ test "cmd_queue preserves strict FIFO order and identity.json writes atomically"
   )
   let _ = fs::remove_all(w, root)
 }
+
+test "RetryIdentityPrep under boot_held rereads local file without issuing a challenge" (w : World) {
+  let root = "/tmp/mlk-idprep-bootheld-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(19)
+  let url = "http://127.0.0.1:9"
+  let dir = match ensure_account_dir_native(w, root, url, uid) { Ok(d) => d; Err(e) => panic(e) }
+  let _ = save_active_account_native(w, root, url, uid, dir)
+  let auth_path = state_file_path(dir, "auth")
+  let _ = write_secret_file_0600(w, auth_path, "{broken-json".to_bytes())
+  let challenge_count = AtomicInt::new(0)
+  let saw_failed_still = AtomicInt::new(0)
+  let saw_challenge_after_fix = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let host = ip_host("sub_ip_bootheld")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let (st0, _) = handle.current_identity_prep()
+    debug_assert(st0 is link_ui::IdentityPrepState::Failed(_), "broken auth.json must start Failed")
+    let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+    // Retry while file is still broken: must NOT emit MonoidIdentityChallenge.
+    let _ = worker.send(link_ui::Cmd::RetryIdentityPrep)
+    sleep_ms(w, 120)
+    let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::MonoidIdentityChallenge(_, _, _) => { let _ = challenge_count.fetch_add(1) }
+        link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Failed(_), _) => saw_failed_still.store(1)
+        _ => ()
+      }
+    })
+    debug_assert(challenge_count.load() == 0, "boot_held RetryIdentityPrep must not issue challenge")
+    debug_assert(saw_failed_still.load() == 1, "boot_held RetryIdentityPrep must keep Failed when file stays broken")
+    // Remove corrupt file so boot_held clears; next RetryIdentityPrep in embedded mode proceeds to issue_challenge.
+    let _ = fs::remove_file(w, auth_path)
+    let _ = worker.send(link_ui::Cmd::RetryIdentityPrep)
+    let mut waited = 0
+    while waited < 1000 && saw_challenge_after_fix.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::MonoidIdentityChallenge(_, _, _) => saw_challenge_after_fix.store(1)
+          _ => ()
+        }
+      })
+      if saw_challenge_after_fix.load() == 0 { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    handle.shutdown()
+  })
+  debug_assert(saw_challenge_after_fix.load() == 1, "clearing boot_held must allow embedded RetryIdentityPrep to issue challenge")
+  let _ = fs::remove_all(w, root)
+}
+
+test "standalone signed-out RetryIdentityPrep fails with SignInFirst instead of sticking in Preparing" (w : World) {
+  let root = "/tmp/mlk-idprep-standalone-out-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let saw_sign_in_first = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let host = ip_host("")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, "http://127.0.0.1:9", "", default_server_url="http://127.0.0.1:9", keys=KeyStore::InFiles,
+    )
+    let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+    let _ = worker.send(link_ui::Cmd::RetryIdentityPrep)
+    let mut waited = 0
+    while waited < 1000 && saw_sign_in_first.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Failed(link_ui::Notice::SignInFirst), _) => {
+            saw_sign_in_first.store(1)
+          }
+          _ => ()
+        }
+      })
+      if saw_sign_in_first.load() == 0 { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    let (st, _) = handle.current_identity_prep()
+    debug_assert(st == link_ui::IdentityPrepState::Failed(link_ui::Notice::SignInFirst), "standalone signed-out retry must land on Failed(SignInFirst)")
+    handle.shutdown()
+  })
+  debug_assert(saw_sign_in_first.load() == 1, "expected Failed(SignInFirst) event")
+  let _ = fs::remove_all(w, root)
+}
+
+test "auto RetryIdentityPrep behind queued PrepareMonoidIdentityNonce does not double-issue challenge" (w : World) {
+  let root = "/tmp/mlk-idprep-dedup-chal-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let challenge_count = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let host = ip_host("sub_ip_dedup_chal")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, "http://127.0.0.1:9", "", default_server_url="http://127.0.0.1:9", keys=KeyStore::InFiles,
+    )
+    let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+    // Queue PrepareMonoidIdentityNonce immediately followed by StartChat before Spawn 1b drains the nonce command.
+    let _ = worker.send(link_ui::Cmd::PrepareMonoidIdentityNonce)
+    let _ = worker.send(link_ui::Cmd::StartChat("wait-single-challenge", true))
+    sleep_ms(w, 200)
+    let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::MonoidIdentityChallenge(_, _, _) => { let _ = challenge_count.fetch_add(1) }
+        _ => ()
+      }
+    })
+    debug_assert(handle.pending_by_link_count() == 1, "StartChat must stay parked while waiting on challenge")
+    handle.shutdown()
+  })
+  debug_assert(challenge_count.load() == 1, "expected exactly 1 MonoidIdentityChallenge, got " + challenge_count.load().to_string())
+  let _ = fs::remove_all(w, root)
+}

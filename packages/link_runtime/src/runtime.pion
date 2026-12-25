@@ -135,6 +135,7 @@ struct CmdTask {
   gen : Int
   cmd : link_ui::Cmd
   switch_cfg : Option[RelayConfig]
+  auto_prep : Bool
 }
 
 fn has_valid_local_identity_native(w : World, home_dir : String) -> Bool {
@@ -1574,7 +1575,7 @@ pub fn start_link_plugin_runtime(
           } else if start_prep {
             if cur_tok.length() > 0 || (embedded && active_challenge_req_id.load() == 0) {
               cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-                q.push(CmdTask::{ gen: cur_gen, cmd: link_ui::Cmd::RetryIdentityPrep, switch_cfg: None })
+                q.push(CmdTask::{ gen: cur_gen, cmd: link_ui::Cmd::RetryIdentityPrep, switch_cfg: None, auto_prep: true })
                 q
               })
               let _ = cmd_wake.try_send(1)
@@ -1600,7 +1601,7 @@ pub fn start_link_plugin_runtime(
             emit(link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Preparing, has_pend))
           })
           cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-            q.push(CmdTask::{ gen: cur_gen, cmd: link_ui::Cmd::RetryIdentityPrep, switch_cfg: None })
+            q.push(CmdTask::{ gen: cur_gen, cmd: link_ui::Cmd::RetryIdentityPrep, switch_cfg: None, auto_prep: false })
             q
           })
           let _ = cmd_wake.try_send(1)
@@ -1673,7 +1674,7 @@ pub fn start_link_plugin_runtime(
           let _ = identity_prep_set_and_drain(world, gate, prep_box, next_gen, -1, link_ui::IdentityPrepState::Idle, false, emit)
           let old_cfg = RelayConfig::{ base_url: old_url, session_token: old_tok, home_dir: old_home, root_home_dir: root_home_dir }
           cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-            q.push(CmdTask::{ gen: next_gen, cmd: cmd, switch_cfg: Some(old_cfg) })
+            q.push(CmdTask::{ gen: next_gen, cmd: cmd, switch_cfg: Some(old_cfg), auto_prep: false })
             q
           })
           let _ = cmd_wake.try_send(1)
@@ -1703,7 +1704,7 @@ pub fn start_link_plugin_runtime(
             })
           }
           cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None })
+            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None, auto_prep: false })
             q
           })
           let _ = cmd_wake.try_send(1)
@@ -1712,7 +1713,7 @@ pub fn start_link_plugin_runtime(
         _ => {
           let cur_gen = account_gen.load()
           cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None })
+            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None, auto_prep: false })
             q
           })
           let _ = cmd_wake.try_send(1)
@@ -1759,6 +1760,37 @@ pub fn start_link_plugin_runtime(
         }
       }
     }
+    let try_clear_boot_held = fn(cur_gen : Int, cur_home : String, cur_tok : String, reset_prep : Bool) -> Bool {
+      let mut sub = ""
+      host_sub_box.with_lock(fn(v : String) -> Unit { sub = v })
+      let (_, fault) = load_boot_config_internal_native(
+        world, root_home_dir, server_override, "", default_server_url, embedded, sub,
+      )
+      if fault.holds_retry_page() {
+        let kind = local_file_fault_kind(fault.detail())
+        let notice = link_ui::Notice::AccountUnconfirmed(kind)
+        let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::IdentityGateError(notice), emit)
+        let _ = identity_prep_set_and_drain(world, gate, prep_box, cur_gen, -1, link_ui::IdentityPrepState::Failed(notice), true, emit)
+        return false
+      }
+      boot_held.store(0)
+      let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::HydrateAccount("", "", 0L, false, false), emit)
+      match fault {
+        BootFault::LastSignIn(_) => {
+          let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::SignInUnreadable), emit)
+        }
+        _ => ()
+      }
+      if reset_prep {
+        if cur_tok.length() > 0 && has_valid_local_identity_native(world, cur_home) {
+          let drained = identity_prep_set_and_drain(world, gate, prep_box, cur_gen, -1, link_ui::IdentityPrepState::Ready, false, emit)
+          enqueue_by_link_tasks(by_link_queue, by_link_wake, drained)
+        } else {
+          let _ = identity_prep_set_and_drain(world, gate, prep_box, cur_gen, -1, link_ui::IdentityPrepState::Idle, false, emit)
+        }
+      }
+      true
+    }
     while ws_stop.load() == 0 {
       let mut next_task : Option[CmdTask] = None
       cmd_queue.with_lock(fn(q : Array[CmdTask]) -> Unit {
@@ -1802,13 +1834,20 @@ pub fn start_link_plugin_runtime(
         }
         link_ui::Cmd::RetryIdentityPrep => {
           let mut cur_tok = ""
+          let mut cur_home = ""
           let mut cur_gen = 0
           ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
             cur_tok = quad.1
+            cur_home = quad.2
             cur_gen = quad.3
           })
           if cur_gen != task_gen {
             continue
+          }
+          if cur_tok.length() == 0 && boot_held.load() != 0 {
+            if !try_clear_boot_held(cur_gen, cur_home, cur_tok, !embedded) {
+              continue
+            }
           }
           if cur_tok.length() > 0 {
             let mut already_ready = false
@@ -1819,7 +1858,21 @@ pub fn start_link_plugin_runtime(
               exec_refresh_all_native(world, rctx, true, emit)
             }
           } else if embedded {
-            issue_challenge(cur_gen)
+            // Avoid double-issuing a challenge when an earlier `PrepareMonoidIdentityNonce` already ran in FIFO order.
+            let mut already_challenged = false
+            host_sub_box.with_lock(fn(_s : String) -> Unit {
+              already_challenged = active_challenge_req_id.load() > 0 && active_challenge_gen.load() == cur_gen
+            })
+            if !(task.auto_prep && already_challenged) {
+              issue_challenge(cur_gen)
+            }
+          } else {
+            let _ = identity_prep_set_and_drain(
+              world, gate, prep_box, cur_gen, -1,
+              link_ui::IdentityPrepState::Failed(link_ui::Notice::SignInFirst),
+              true,
+              emit,
+            )
           }
           continue
         }
@@ -1894,8 +1947,19 @@ pub fn start_link_plugin_runtime(
               let _ = ws_wake.try_send(1)
             } else if new_gen == my_gen && saw_recovery.load() == 0 {
               let fail_n = if gn != link_ui::Notice::Nothing { gn } else { ln }
+              let mut is_prep = false
+              prep_box.with_lock(fn(b : IdentityPrepBox) -> Unit {
+                is_prep = b.gen == my_gen && b.state == link_ui::IdentityPrepState::Preparing
+              })
               if fail_n != link_ui::Notice::Nothing {
                 let _ = identity_prep_set_and_drain(world, gate, prep_box, my_gen, -1, link_ui::IdentityPrepState::Failed(fail_n), true, emit)
+              } else if is_prep {
+                let _ = identity_prep_set_and_drain(
+                  world, gate, prep_box, my_gen, -1,
+                  link_ui::IdentityPrepState::Failed(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::Offline)),
+                  true,
+                  emit,
+                )
               }
             }
           })
@@ -1974,8 +2038,19 @@ pub fn start_link_plugin_runtime(
               forget_asked_again_unused_native(root_home_dir)
               if new_gen == my_gen && saw_recovery.load() == 0 {
                 let fail_n = if gn != link_ui::Notice::Nothing { gn } else { ln }
+                let mut is_prep = false
+                prep_box.with_lock(fn(b : IdentityPrepBox) -> Unit {
+                  is_prep = b.gen == my_gen && b.state == link_ui::IdentityPrepState::Preparing
+                })
                 if fail_n != link_ui::Notice::Nothing {
                   let _ = identity_prep_set_and_drain(world, gate, prep_box, my_gen, -1, link_ui::IdentityPrepState::Failed(fail_n), true, emit)
+                } else if is_prep {
+                  let _ = identity_prep_set_and_drain(
+                    world, gate, prep_box, my_gen, -1,
+                    link_ui::IdentityPrepState::Failed(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::Offline)),
+                    true,
+                    emit,
+                  )
                 }
               }
             }
@@ -1984,8 +2059,12 @@ pub fn start_link_plugin_runtime(
         }
         link_ui::Cmd::RefreshAll => {
           let mut signed_out = true
+          let mut cur_tok = ""
+          let mut cur_home = ""
           let mut cur_gen = 0
           ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+            cur_tok = quad.1
+            cur_home = quad.2
             signed_out = quad.1.length() == 0
             cur_gen = quad.3
           })
@@ -1994,26 +2073,7 @@ pub fn start_link_plugin_runtime(
           }
           // Retrying after a local file would not load means reading it again, not asking the service.
           if signed_out && boot_held.load() != 0 {
-            let mut sub = ""
-            host_sub_box.with_lock(fn(v : String) -> Unit { sub = v })
-            let (_, fault) = load_boot_config_internal_native(
-              world, root_home_dir, server_override, "", default_server_url, embedded, sub,
-            )
-            if fault.holds_retry_page() {
-              let kind = local_file_fault_kind(fault.detail())
-              let notice = link_ui::Notice::AccountUnconfirmed(kind)
-              let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::IdentityGateError(notice), emit)
-              let _ = identity_prep_set_and_drain(world, gate, prep_box, cur_gen, -1, link_ui::IdentityPrepState::Failed(notice), true, emit)
-              continue
-            }
-            boot_held.store(0)
-            let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::HydrateAccount("", "", 0L, false, false), emit)
-            match fault {
-              BootFault::LastSignIn(_) => {
-                let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::SignInUnreadable), emit)
-              }
-              _ => ()
-            }
+            let _ = try_clear_boot_held(cur_gen, cur_home, cur_tok, true)
             continue
           }
           exec_refresh_all_native(world, rctx, false, emit)
