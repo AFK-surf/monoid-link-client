@@ -1,5 +1,6 @@
 // What stopped signing in stays on the page, and is tried again by itself for as long as that may help.
 
+import "signals"
 import "ui"
 import "view"
 
@@ -11,7 +12,8 @@ struct RtPage {
   fails : Array[Notice]
 }
 
-fn rt_page(phone : Bool, host_in : Bool, fails : Array[Notice]) -> RtPage {
+/// `gives`: what Monoid says each time it is asked who they are, else a token where somebody is in (`host_in`).
+fn rt_page(phone : Bool, host_in : Bool, fails : Array[Notice], gives~ : Array[MonoidIdentityTokenResult] = [], named~ : Bool = true) -> RtPage {
   let asked : Array[Int] = []
   let logins : Array[Int] = []
   let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
@@ -33,8 +35,9 @@ fn rt_page(phone : Bool, host_in : Bool, fails : Array[Notice]) -> RtPage {
   let host = LinkPluginHost::{
     ..auth_test_host(true, None),
     request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit {
-      done(if host_in { MonoidIdentityTokenResult::Ok("token") } else { MonoidIdentityTokenResult::SignedOut })
+      done(if gives.length() > 0 { gives.remove(0) } else if host_in { MonoidIdentityTokenResult::Ok("token") } else { MonoidIdentityTokenResult::SignedOut })
     },
+    monoid_account_sub: fn() { if named { "sub_lin_1" } else { "" } },
     on_request_monoid_login: fn() { logins.push(1) },
   }
   let (w, h) = if phone { (390.0, 844.0) } else { (1280.0, 800.0) }
@@ -100,13 +103,161 @@ test "what no wait puts right is not tried again" {
 
 test "with Monoid signed out the page says so, and its button leads to signing in there" {
   for phone in [false, true] {
-    let p = rt_page(phone, false, [])
+    let p = rt_page(phone, false, [], named=false)
     debug_assert(p.t.find(say_go_sign_in()).is_some(), "why, phone \{phone}")
     p.t.click(view::Role::Button, label=say_go_sign_in())
     p.t.frame(ms=16.0)
     debug_assert(p.logins.length() == 1 && p.asked.length() == 0 && p.t.find(say_go_sign_in()).is_some(), "asked of the host, and still said")
     p.later(60000.0)
     debug_assert(p.logins.length() == 1, "not by itself")
+    p.t.dispose()
+  }
+}
+
+test "what Monoid refused with is said as it is: only the network is the network's" {
+  for phone in [false, true] {
+    for c in [
+      (MonoidIdentityTokenResult::NetworkError("timeout"), "连不上，请检查网络"),
+      (MonoidIdentityTokenResult::TooOften, "试得太频繁了，请过一会儿再试"),
+      (MonoidIdentityTokenResult::Refused, "没能登录，请再试一次"),
+    ] {
+      let p = rt_page(phone, true, [], gives=[c.0])
+      for said in ["连不上，请检查网络", "试得太频繁了，请过一会儿再试", "没能登录，请再试一次"] {
+        debug_assert(p.t.find(said).is_some() == (said == c.1), "\{c.1}: \{said}, phone \{phone}")
+      }
+      debug_assert(p.t.all(view::Role::Button, label=say_sign_in_again()).length() == 1 && p.asked.length() == 0, c.1)
+      p.t.dispose()
+    }
+  }
+}
+
+test "tried too often, it is left alone for a minute, and for longer the next time" {
+  let p = rt_page(false, true, [], gives=[MonoidIdentityTokenResult::TooOften, MonoidIdentityTokenResult::TooOften])
+  let shown = fn() -> Bool { p.t.find(Notice::SignInTooOften.words()).is_some() }
+  p.later(59000.0)
+  debug_assert(p.asked.length() == 0 && shown(), "not within the minute")
+  p.later(119000.0)
+  debug_assert(p.asked.length() == 0 && shown(), "the second is refused too: not within two")
+  p.later(4000.0)
+  debug_assert(p.asked.length() == 1 && !shown(), "in, by itself")
+  p.t.dispose()
+}
+
+/// The page in Monoid, which names whoever `who` holds and is asked for them: each ask waits in `asks` for its answer, and
+/// each exchange that is let through is in `let_in`.
+struct WhoPage {
+  t : ui::Tester
+  who : signals::Ref[String]
+  asks : Array[(MonoidIdentityTokenResult) -> Unit]
+  let_in : Array[String]
+  logins : Array[Int]
+}
+
+fn who_page(phone : Bool) -> WhoPage {
+  let who = signals::ref_new("sub_lin_1")
+  let asks : Array[(MonoidIdentityTokenResult) -> Unit] = []
+  let let_in : Array[String] = []
+  let logins : Array[Int] = []
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::PrepareMonoidIdentityNonce => emit(Ev::MonoidIdentityChallenge(1, "n", "v"))
+      Cmd::ExchangeMonoidIdentityFor(_, _, sub) => {
+        let_in.push(sub)
+        emit(Ev::HydrateAccount("lin@example.com", "r123", 0L, true, true))
+      }
+      Cmd::FailMonoidIdentityChallenge(_, err) => emit(Ev::MonoidLoginState(false, err))
+      _ => handle_cmd_pure(cmd, emit)
+    }
+  })
+  let host = LinkPluginHost::{
+    ..auth_test_host(true, None),
+    request_monoid_identity_token: fn(_n : String, done : (MonoidIdentityTokenResult) -> Unit) -> Unit { asks.push(done) },
+    monoid_account_sub: fn() { who.v },
+    on_request_monoid_login: fn() { logins.push(1) },
+  }
+  let (w, h) = if phone { (390.0, 844.0) } else { (1280.0, 800.0) }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { mount_link_plugin(root, host, worker, is_mobile=phone) }, w=w, h=h, theme=ui::Theme::light)
+  t.frame(ms=16.0)
+  WhoPage::{ t, who, asks, let_in, logins }
+}
+
+/// The last ask answered, and `ms` gone since.
+fn WhoPage::says(self : WhoPage, res : MonoidIdentityTokenResult, ms : Double) -> Unit {
+  (self.asks[self.asks.length() - 1])(res)
+  self.later(ms)
+}
+
+fn WhoPage::later(self : WhoPage, ms : Double) -> Unit {
+  self.t.frame(ms=16.0)
+  let mut left = ms
+  while left > 0.0 {
+    self.t.frame(ms=if left < 100.0 { left } else { 100.0 })
+    left = left - 100.0
+  }
+}
+
+fn WhoPage::to_sign_in(self : WhoPage) -> Bool { self.t.find(say_go_sign_in()).is_some() }
+
+test "an account Monoid says is signed out is asked for once more before the card is another" {
+  for phone in [false, true] {
+    let p = who_page(phone)
+    let going = fn() -> Bool { p.t.find(say_signing_in_monoid()).is_some() && !p.to_sign_in() }
+    debug_assert(p.asks.length() == 1 && going(), "asked, phone \{phone}")
+    p.says(MonoidIdentityTokenResult::SignedOut, 1800.0)
+    debug_assert(p.asks.length() == 1 && going(), "the card as it was")
+    p.later(300.0)
+    debug_assert(p.asks.length() == 2 && going(), "asked once more after 2 s")
+    p.says(MonoidIdentityTokenResult::Ok("token"), 100.0)
+    debug_assert(p.let_in.length() == 1 && !p.to_sign_in(), "in, with no other card between")
+    p.t.dispose()
+    let p = who_page(phone)
+    p.says(MonoidIdentityTokenResult::SignedOut, 2100.0)
+    p.says(MonoidIdentityTokenResult::SignedOut, 0.0)
+    debug_assert(p.to_sign_in() && p.t.find(say_sign_in_again()).is_none(), "said twice: to sign in, and no failure")
+    p.t.dispose()
+  }
+}
+
+test "signed out for good it is asked for later and later, and at once with a press" {
+  let p = who_page(false)
+  p.says(MonoidIdentityTokenResult::SignedOut, 2100.0)
+  let mut asked = 2
+  for wait in [5000.0, 10000.0, 20000.0, 40000.0, 80000.0, 160000.0, 300000.0, 300000.0] {
+    p.says(MonoidIdentityTokenResult::SignedOut, wait - 400.0)
+    debug_assert(p.asks.length() == asked && p.to_sign_in(), "not before \{wait}")
+    p.later(800.0)
+    asked = asked + 1
+    debug_assert(p.asks.length() == asked && p.to_sign_in(), "once after \{wait}")
+  }
+  p.says(MonoidIdentityTokenResult::SignedOut, 1000.0)
+  p.t.click(view::Role::Button, label=say_go_sign_in())
+  p.t.frame(ms=16.0)
+  debug_assert(p.logins.length() == 1 && p.asks.length() == asked + 1, "the press signs in to Monoid, and asks at once")
+  p.says(MonoidIdentityTokenResult::SignedOut, 5400.0)
+  debug_assert(p.asks.length() == asked + 2, "and the waits begin anew")
+  p.t.dispose()
+}
+
+test "an account that is left is asked for no more, and what comes late of it lets nobody in" {
+  for next in ["", "sub_maya_2"] {
+    // (left while it waits to be asked once more, while it is asked, and between two tries)
+    let p = who_page(false)
+    p.says(MonoidIdentityTokenResult::SignedOut, 1000.0)
+    p.who.v = next
+    p.later(400000.0)
+    debug_assert(p.asks.length() == 1 && p.let_in.length() == 0, "before the second ask, then '\{next}'")
+    p.t.dispose()
+    let p = who_page(false)
+    p.who.v = next
+    p.says(MonoidIdentityTokenResult::Ok("token"), 400000.0)
+    debug_assert(p.asks.length() == 1 && p.let_in.length() == 0, "a late token, then '\{next}'")
+    p.t.dispose()
+    let p = who_page(false)
+    p.says(MonoidIdentityTokenResult::SignedOut, 2100.0)
+    p.says(MonoidIdentityTokenResult::SignedOut, 1000.0)
+    p.who.v = next
+    p.later(400000.0)
+    debug_assert(p.asks.length() == 2 && p.let_in.length() == 0, "between tries, then '\{next}'")
     p.t.dispose()
   }
 }
