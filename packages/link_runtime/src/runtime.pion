@@ -164,6 +164,30 @@ fn clear_non_switch_cmd_queue(cmd_queue : Mutex[Array[CmdTask]]) -> Unit {
   })
 }
 
+fn pending_intent_kind(cmd : link_ui::Cmd) -> Int {
+  match cmd {
+    link_ui::Cmd::StartChat(_, _) => 1
+    link_ui::Cmd::StartChatLinkOnly(_, _) => 2
+    _ => 0
+  }
+}
+
+fn merge_pending_by_link(cur : Array[(Int, link_ui::Cmd)], target_gen : Int, cmd : link_ui::Cmd) -> Array[(Int, link_ui::Cmd)] {
+  let kind = pending_intent_kind(cmd)
+  if kind == 0 {
+    return [(target_gen, cmd)]
+  }
+  let out : Array[(Int, link_ui::Cmd)] = []
+  for i in 0..<cur.length() {
+    let k = pending_intent_kind(cur[i].1)
+    if k != 0 && k != kind {
+      out.push((target_gen, cur[i].1))
+    }
+  }
+  out.push((target_gen, cmd))
+  out
+}
+
 fn clone_pending_for_gen(src : Array[(Int, link_ui::Cmd)], target_gen : Int) -> Array[(Int, link_ui::Cmd)] {
   let out : Array[(Int, link_ui::Cmd)] = []
   for i in 0..<src.length() {
@@ -1174,6 +1198,7 @@ pub fn start_link_plugin_runtime(
 ) -> (ui::Worker[link_ui::Cmd, link_ui::Ev], LinkRuntimeHandle) {
   let conn_log_sink = ConnLogSink::new(conn_log)
   keep_keys_in_native(root_home_dir, keys)
+  settle_pending_wipe_native(world, root_home_dir)
   settle_registered_again_native(world, root_home_dir)
   let eff_conn_cfg = conn_cfg.normalized()
   let embedded = host.embedded_in_monoid
@@ -1551,7 +1576,7 @@ pub fn start_link_plugin_runtime(
           })
           return ()
         }
-        link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatLinkOnly(_) | link_ui::Cmd::EnterByLink(_) | link_ui::Cmd::BringMyAi(_, _) => {
+        link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatLinkOnly(_, _) | link_ui::Cmd::EnterByLink(_) | link_ui::Cmd::BringMyAi(_, _) => {
           let cur_gen = account_gen.load()
           let mut cur_tok = ""
           ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
@@ -1580,8 +1605,12 @@ pub fn start_link_plugin_runtime(
               } else {
                 next_st = cur.state
               }
-              // Coalesce rapid clicks: keep only the latest intent the user still wants.
-              IdentityPrepBox::{ gen: cur_gen, state: next_st, pending: [(cur_gen, cmd)] }
+              // Coalesce rapid same-kind clicks while preserving complementary StartChat + StartChatLinkOnly intents.
+              IdentityPrepBox::{
+                gen: cur_gen,
+                state: next_st,
+                pending: if cur.gen == cur_gen { merge_pending_by_link(cur.pending, cur_gen, cmd) } else { [(cur_gen, cmd)] },
+              }
             })
             if !ready_now {
               emit(link_ui::Ev::IdentityPrepChanged(next_st, true))
@@ -2132,6 +2161,61 @@ pub fn start_link_plugin_runtime(
         })
         if cur_gen != task_gen {
           return ()
+        }
+        match cmd {
+          link_ui::Cmd::ClearLocalChats(force) => {
+            let wipe_emit = fn(ev : link_ui::Ev) -> Unit {
+              let _ = emit_if_current_gen(world, gate, cur_gen, ev, emit)
+            }
+            match clear_local_chats_native(
+              world,
+              RelayConfig::{ base_url: cur_url, session_token: cur_tok, home_dir: cur_home, root_home_dir: root_home_dir },
+              force,
+              wipe_emit,
+            ) {
+              Err(notice) => {
+                let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::ClearChatsFailed(notice), emit)
+              }
+              Ok(()) => {
+                let mut next_gen = cur_gen
+                host_sub_box.with_lock(fn(_s : String) -> Unit {
+                  if account_gen.load() != cur_gen {
+                    return ()
+                  }
+                  next_gen = advance_account_gen_locked(
+                    account_gen,
+                    Some(conn_sync),
+                    Some(ws_cfg_box),
+                    Some(pair_cancel_gen),
+                    cur_url,
+                    "",
+                    "",
+                    true,
+                    true,
+                  )
+                  clear_non_switch_cmd_queue(cmd_queue)
+                  by_link_queue.update(fn(_q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] { [] })
+                })
+                if next_gen == cur_gen {
+                  return ()
+                }
+                forget_asked_again_native(root_home_dir)
+                boot_held.store(0)
+                let _ = identity_prep_set_and_drain(world, gate, prep_box, next_gen, -1, link_ui::IdentityPrepState::Idle, false, emit)
+                let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::OneTimeRecoveryCode(""), emit)
+                let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::HydrateRecoveryReminder(false), emit)
+                let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::HydrateHistoryRecoveryPending(false), emit)
+                let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::ChatsNotWhole(ImmArray::new()), emit)
+                let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""), emit)
+                let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::IdentityGateError(link_ui::Notice::Nothing), emit)
+                let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::LocalChatsCleared, emit)
+                let _ = ws_wake.try_send(1)
+                let _ = channels_ver.fetch_add(1)
+              }
+            }
+            return ()
+          }
+          _ => ()
         }
         let handle_refused = AtomicInt::new(0)
         let step_emit = if is_auth_cmd && !embedded {

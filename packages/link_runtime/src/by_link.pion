@@ -486,14 +486,25 @@ fn post_signed_native(world : World, cfg : RelayConfig, path : String, body_j : 
 // ---- The link ----
 
 /// Makes the link of a chat whose AI is in, and gives it to the person. `false`: it could not be made now.
-fn give_link_native(world : World, cfg : RelayConfig, channel_id : String, emit : (link_ui::Ev) -> Unit, clear_ai_step~ : Bool = true, fallback_task~ : String = "") -> Bool {
+fn give_link_native(world : World, cfg : RelayConfig, channel_id : String, emit : (link_ui::Ev) -> Unit, clear_ai_step~ : Bool = true, fallback_task~ : String = "", req_id~ : String = "") -> Bool {
   match make_link_native(world, cfg, channel_id, fallback_task=fallback_task) {
     Ok(link) => {
       let kept = by_link_of_native(world, cfg.home_dir, channel_id)
-      let next_want = if kept.get_str("want").unwrap_or("") == "link" && kept.get_str("link_id").unwrap_or("").length() > 0 && !kept.get_bool("in").unwrap_or(false) { "in" } else { "" }
+      let cur_want = kept.get_str("want").unwrap_or("")
+      let next_want = if cur_want == "ai" {
+        "ai"
+      } else if cur_want == "link" && kept.get_str("link_id").unwrap_or("").length() > 0 && !kept.get_bool("in").unwrap_or(false) {
+        "in"
+      } else {
+        ""
+      }
       let _ = keep_by_link_native(world, cfg.home_dir, channel_id, [("want", json::Json::str(next_want))])
       say_chat_native(world, cfg, channel_id, emit)
-      emit(link_ui::Ev::LinkReady(channel_id, link))
+      if req_id.length() > 0 {
+        emit(link_ui::Ev::LinkReadyFor(req_id, channel_id, link))
+      } else {
+        emit(link_ui::Ev::LinkReady(channel_id, link))
+      }
       if clear_ai_step {
         emit(link_ui::Ev::AiStepChanged(link_ui::AiStep::Idle))
       }
@@ -1016,14 +1027,14 @@ fn by_link_cmd_native(
   elsewhere_ttl_ms~ : Int64 = 0L,
 ) -> Unit {
   let c = ByLink::{ world, cfg, station, elsewhere_ttl_ms, alive, emit }
-  if cmd is link_ui::Cmd::StartChatLinkOnly(task) {
+  if cmd is link_ui::Cmd::StartChatLinkOnly(task, req_id) {
     if cfg.session_token.length() == 0 {
-      emit(link_ui::Ev::LinkAgainFailed("__new__", link_ui::Notice::Failed(link_ui::Why::SignInAgain)))
+      emit(link_ui::Ev::LinkAgainFailed(req_id, link_ui::Notice::Failed(link_ui::Why::SignInAgain)))
       return ()
     }
-    match start_chat_link_only_native(c, link_core::clean_join_text(task)) {
+    match start_chat_link_only_native(c, link_core::clean_join_text(task), req_id) {
       Ok(_) => ()
-      Err(why) => emit(link_ui::Ev::LinkAgainFailed("__new__", link_ui::Notice::Failed(why)))
+      Err(why) => emit(link_ui::Ev::LinkAgainFailed(req_id, link_ui::Notice::Failed(why)))
     }
     return ()
   }
@@ -1118,12 +1129,13 @@ fn say_elsewhere_native(c : ByLink, channel_id : String, task : String) -> Resul
   Ok(())
 }
 
-/// The chat made for `task` that has no link yet, one being enough however often the button was pressed.
+/// The chat made for `task` that still needs either its join link (`"link"`) or its AI (`"ai"`), one being enough however often the buttons were pressed.
 fn unfinished_chat_native(c : ByLink, task : String) -> Option[String] {
   match by_link_kept_native(c.world, c.cfg.home_dir).as_obj() {
     Some(obj) => {
       for f in obj.entries() {
-        if f.1.get_str("want").unwrap_or("") == "link" && f.1.get_str("task").unwrap_or("") == task { return Some(f.0) }
+        let want = f.1.get_str("want").unwrap_or("")
+        if (want == "link" || want == "ai") && f.1.get_str("task").unwrap_or("") == task { return Some(f.0) }
       }
       None
     }
@@ -1131,7 +1143,13 @@ fn unfinished_chat_native(c : ByLink, task : String) -> Option[String] {
   }
 }
 
-fn start_chat_link_only_native(c : ByLink, task : String) -> Result[Unit, link_ui::Why] {
+fn can_reuse_unfinished_chat_native(roster : VerifiedRoster, my_root : Bytes) -> Bool {
+  made_and_here_native(roster, my_root) &&
+    roster.core_roster.members.length() == 1 &&
+    over_move_native(roster) is None
+}
+
+fn start_chat_link_only_native(c : ByLink, task : String, req_id : String) -> Result[Unit, link_ui::Why] {
   if task.length() == 0 {
     return Err(link_ui::Why::Again)
   }
@@ -1146,7 +1164,7 @@ fn start_chat_link_only_native(c : ByLink, task : String) -> Result[Unit, link_u
   match had {
     Some(channel_id) => {
       match fetch_channel_info_and_roster_typed_native(c.world, c.cfg, channel_id) {
-        Ok((_, roster)) => if !made_and_here_native(roster, me.root) { had = None }
+        Ok((_, roster)) => if !can_reuse_unfinished_chat_native(roster, me.root) { had = None }
         Err(FetchOpError::Transient(st, e)) => {
           log_fault_native(c.world, "no link-only chat is made", e)
           return Err(link_ui::why_of_status(st, e))
@@ -1166,13 +1184,13 @@ fn start_chat_link_only_native(c : ByLink, task : String) -> Result[Unit, link_u
           return Err(link_ui::Why::Again)
         }
       }
-      if want_ai_native(c, id, "", task, "", true) is Err(_) {
+      if want_ai_native(c, id, "ai", task, "", true) is Err(_) {
         return Err(link_ui::Why::Again)
       }
       id
     }
   }
-  if give_link_native(c.world, c.cfg, channel_id, c.emit, clear_ai_step=false) {
+  if give_link_native(c.world, c.cfg, channel_id, c.emit, clear_ai_step=false, req_id=req_id) {
     Ok(())
   } else {
     Err(link_ui::Why::Again)
@@ -1185,11 +1203,18 @@ fn start_chat_native(c : ByLink, task : String, elsewhere : Bool) -> Result[Unit
   }
   let me = me_or_trouble_native(c)?
   let mut had = unfinished_chat_native(c, task)
+  let mut had_link = false
   match had {
     Some(channel_id) => {
       if is_on_its_way_native(c, channel_id) { return Ok(()) }
       match fetch_channel_info_and_roster_typed_native(c.world, c.cfg, channel_id) {
-        Ok((_, roster)) => if !made_and_here_native(roster, me.root) { had = None }
+        Ok((_, roster)) => {
+          if !can_reuse_unfinished_chat_native(roster, me.root) {
+            had = None
+          } else {
+            had_link = roster.core_roster.join_link is Some(_)
+          }
+        }
         Err(FetchOpError::Transient(_, e)) => {
           log_fault_native(c.world, "a chat is not made", e)
           return Err(link_ui::AiTrouble::Other)
@@ -1214,7 +1239,7 @@ fn start_chat_native(c : ByLink, task : String, elsewhere : Bool) -> Result[Unit
         }
       }
     }
-    want_ai_native(c, channel_id, "link", task, ai, elsewhere)?
+    want_ai_native(c, channel_id, if had_link { "in" } else { "link" }, task, ai, elsewhere)?
     if elsewhere { say_elsewhere_native(c, channel_id, task) } else { send_ai_in_native(c, channel_id, request, ai) }
   }
   let out = done()
