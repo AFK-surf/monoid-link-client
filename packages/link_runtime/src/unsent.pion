@@ -9,6 +9,10 @@
 //   those of its chat that were written before it.
 // - No answer, or a refusal from before that look (a sign-in run out, a limit), proves nothing: it stays unsure.
 // Each request is signed anew, as the relay takes none twice.
+//
+// One written before anybody came in by the chat's link is only kept (`FOR_PEER`): the relay is asked nothing, not even
+// whether they are in. This device knows that by the signed list it read last. Once that list says they are in, those of
+// the chat go out as any other, in the order they were written.
 
 import "crypto"
 import "json"
@@ -26,6 +30,9 @@ let SEND_TRIES_MS : Int64 = 20000L
 /// One that surely did not arrive is sealed anew by itself only for so long after the person pressed send. Later the
 /// chat has gone on without it, and they are asked.
 let SEND_LATE_MS : Int64 = 600000L
+
+/// The `why` of one that waits till somebody comes in by the chat's link.
+let FOR_PEER : String = "peer"
 
 /// Only one message is on its way at a time: a sync, a push and a command come from different threads.
 let SENDING : Mutex[Int] = Mutex::new(0)
@@ -75,13 +82,14 @@ fn change_all_unsent_native(world : World, home_dir : String, f : (Array[json::J
   })
 }
 
-/// Keeps a message the person pressed send for, once more or for the first time, and gives it as it is kept.
-fn keep_unsent_native(world : World, home_dir : String, channel_id : String, req_id : String, text : String) -> Result[json::Json, String] {
+/// Keeps a message the person pressed send for, once more or for the first time, and gives it as it is kept. `why`: what
+/// it waits for from the start.
+fn keep_unsent_native(world : World, home_dir : String, channel_id : String, req_id : String, text : String, why~ : String = "") -> Result[json::Json, String] {
   let wire_id = if uuid_to_bytes(req_id) is Ok(_) { req_id } else { new_uuid_v4(world)? }
   let now = json::Json::int(clock_now_ms(world))
   let mut kept = json::Json::obj([
     ("channel_id", json::Json::str(channel_id)), ("req_id", json::Json::str(req_id)), ("wire_msg_id", json::Json::str(wire_id)),
-    ("text", json::Json::str(text)), ("at_ms", now), ("may_be_there", json::Json::bool(false)),
+    ("text", json::Json::str(text)), ("at_ms", now), ("may_be_there", json::Json::bool(false)), ("why", json::Json::str(why)),
   ])
   change_all_unsent_native(world, home_dir, fn(items : Array[json::Json]) -> Result[Array[json::Json], String] {
     let out : Array[json::Json] = []
@@ -183,6 +191,39 @@ fn why_of_code(code : String) -> link_ui::Why {
   }
 }
 
+/// Whether it was written before somebody came in, and nothing was sent of it yet.
+fn waits_for_peer_native(item : json::Json) -> Bool {
+  !item.get_bool("may_be_there").unwrap_or(false) && item.get_str("why").unwrap_or("") == FOR_PEER
+}
+
+/// Whether anybody came in by the link of a chat of mine.
+#derive(Eq)
+enum PeerIs {
+  NotYet
+  In
+  /// It is over: nobody comes any more, or they are gone.
+  Never
+  /// This device cannot tell.
+  Unknown
+}
+
+/// By what this device read last, with nothing asked.
+fn peer_is_native(world : World, home_dir : String, channel_id : String) -> PeerIs {
+  for item in kept_chats_native(world, home_dir) {
+    if item.get_str("channel_id").unwrap_or("") != channel_id { continue }
+    let over = over_of_json_native(item.get("over").unwrap_or(json::Json::null()))
+    if over.is_final() { return PeerIs::Never }
+    let people = people_kept_native(item)
+    for p in people { if !p.me && p.here { return PeerIs::In } }
+    if people.length() == 0 && item.get_str("peer_user_id").unwrap_or("").length() > 0 { return PeerIs::In }
+    if over == link_ui::ChatEnd::GoesOn && item.get_bool("made_by_me").unwrap_or(false) && item.get_bool("by_link").unwrap_or(false) { return PeerIs::NotYet }
+    break
+  }
+  // (one just made is in no list yet: its link's key is kept for as long as somebody can come in by it)
+  let made = by_link_of_native(world, home_dir, channel_id)
+  if made.get_str("secret").unwrap_or("").length() > 0 || made.get_str("want").unwrap_or("") == "link" { PeerIs::NotYet } else { PeerIs::Unknown }
+}
+
 /// Whether one surely did not arrive for want of a network: it goes by itself once there is one.
 fn waits_for_net_native(item : json::Json) -> Bool {
   !item.get_bool("may_be_there").unwrap_or(false) && for_want_of_net(why_of_code(item.get_str("why").unwrap_or("")))
@@ -213,6 +254,8 @@ fn say_unsent_native(world : World, home_dir : String, emit : (link_ui::Ev) -> U
             link_ui::SendState::Unsure
           } else if waits_for_net_native(it) {
             link_ui::SendState::WaitsForNet
+          } else if waits_for_peer_native(it) {
+            link_ui::SendState::WaitsForPeer
           } else {
             link_ui::SendState::NotSent(why_of_code(it.get_str("why").unwrap_or("")))
           },
@@ -546,7 +589,7 @@ fn send_kept_native(world : World, cfg : RelayConfig, item : json::Json, by_itse
   }
   let end = match asked {
     Some(e) => e
-    None => if by_itself && item.get_bool("may_be_there").unwrap_or(false) && clock_now_ms(world) - item.get_i64("at_ms").unwrap_or(0L) > SEND_LATE_MS {
+    None => if by_itself && item.get_bool("may_be_there").unwrap_or(false) && clock_now_ms(world) - item.get_i64("let_go_ms").unwrap_or(item.get_i64("at_ms").unwrap_or(0L)) > SEND_LATE_MS {
       SendEnd::NotSent("it did not arrive, and is too old to go by itself")
     } else {
       seal_and_send_native(world, cfg, auth_uid, channel_id, item, emit)
@@ -643,20 +686,28 @@ fn show_sent_native(world : World, cfg : RelayConfig, channel_id : String, text 
   }
 }
 
-/// Sends one the person just pressed for, after those of its chat that wait for a network: they were written before it.
+/// They are in: one that waited for them goes out as if send were pressed now.
+fn let_go_native(world : World, home_dir : String, item : json::Json) -> json::Json {
+  if !waits_for_peer_native(item) { return item }
+  let fields = [("why", json::Json::str("")), ("let_go_ms", json::Json::int(clock_now_ms(world)))]
+  let _ = note_unsent_native(world, home_dir, item.get_str("channel_id").unwrap_or(""), item.get_str("req_id").unwrap_or(""), fields)
+  json_with(item, fields)
+}
+
+/// Sends one the person just pressed for, after those of its chat that wait for a network or for the other person: they were written before it.
 /// Where one of them still finds none, neither does this one.
 fn send_in_turn_native(world : World, cfg : RelayConfig, item : json::Json, emit : (link_ui::Ev) -> Unit) -> Unit {
   let (channel_id, req_id) = (item.get_str("channel_id").unwrap_or(""), item.get_str("req_id").unwrap_or(""))
   for it in all_unsent_native(world, cfg.home_dir).unwrap_or([]) {
     if is_unsent_native(it, channel_id, req_id) { break }
-    if it.get_str("channel_id").unwrap_or("") == channel_id && waits_for_net_native(it) && !send_kept_native(world, cfg, it, true, emit) {
+    if it.get_str("channel_id").unwrap_or("") == channel_id && (waits_for_net_native(it) || waits_for_peer_native(it)) && !send_kept_native(world, cfg, let_go_native(world, cfg.home_dir, it), true, emit) {
       let _ = note_unsent_native(world, cfg.home_dir, channel_id, req_id, [("why", json::Json::str(why_code(link_ui::Why::Offline)))])
       say_unsent_native(world, cfg.home_dir, emit)
       emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, link_ui::Notice::NotSent(link_ui::Why::Offline)))
       return ()
     }
   }
-  let _ = send_kept_native(world, cfg, item, false, emit)
+  let _ = send_kept_native(world, cfg, let_go_native(world, cfg.home_dir, item), false, emit)
 }
 
 /// The person pressed send for one of `Ev::UnsentMessages` once more. Only what is still kept goes out: commands wait in
@@ -675,6 +726,7 @@ fn send_again_native(world : World, cfg : RelayConfig, channel_id : String, req_
     }
     for it in items {
       if is_unsent_native(it, channel_id, req_id) {
+        if waits_for_peer_native(it) && peer_is_native(world, cfg.home_dir, channel_id) == PeerIs::NotYet { break }
         match keep_unsent_native(world, cfg.home_dir, channel_id, req_id, it.get_str("text").unwrap_or("")) {
           Ok(item) => send_in_turn_native(world, cfg, item, emit)
           Err(e) => not_sent(link_ui::IdentityFaultKind::LocalSave, e)
@@ -702,7 +754,9 @@ fn send_message_native(world : World, cfg : RelayConfig, channel_id : String, re
       Ok(_) => ()
       Err(e) => return not_kept(link_ui::Notice::AccountUnconfirmed(local_file_fault_kind(e)), e)
     }
-    match keep_unsent_native(world, cfg.home_dir, channel_id, req_id, text) {
+    let not_yet = peer_is_native(world, cfg.home_dir, channel_id) == PeerIs::NotYet
+    match keep_unsent_native(world, cfg.home_dir, channel_id, req_id, text, why=if not_yet { FOR_PEER } else { "" }) {
+      Ok(_) if not_yet => say_unsent_native(world, cfg.home_dir, emit)
       Ok(item) => send_in_turn_native(world, cfg, item, emit)
       Err(e) => not_kept(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalSave), e)
     }
@@ -721,6 +775,49 @@ fn go_on_sending_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -
         break
       }
     }
+  })
+}
+
+/// After this device read the list of a chat anew: what was written before somebody came in goes out if they are in now,
+/// and is forgotten if the chat is over, as it can never be sent. `shown`: all chats there are, where they were all read.
+fn go_on_with_peer_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -> Unit, shown~ : Option[Array[String]] = None) -> Unit {
+  let waiting = fn() -> Array[json::Json] {
+    let out : Array[json::Json] = []
+    if cfg.home_dir.length() > 0 { for it in all_unsent_native(world, cfg.home_dir).unwrap_or([]) { if waits_for_peer_native(it) { out.push(it) } } }
+    out
+  }
+  if waiting().length() == 0 {
+    return ()
+  }
+  SENDING.with_lock(fn(_u : Int) -> Unit {
+    let mut changed = false
+    let mut reached = true
+    for it in waiting() {
+      let channel_id = it.get_str("channel_id").unwrap_or("")
+      let gone = match shown { Some(all) => !str_in_array(all, channel_id) && by_link_of_native(world, cfg.home_dir, channel_id).get_str("secret").unwrap_or("").length() == 0; None => false }
+      match peer_is_native(world, cfg.home_dir, channel_id) {
+        // (with no answer for one, the others wait for a network behind it)
+        PeerIs::In => {
+          let item = let_go_native(world, cfg.home_dir, it)
+          if reached {
+            reached = send_kept_native(world, cfg, item, true, emit)
+          } else {
+            let _ = note_unsent_native(world, cfg.home_dir, channel_id, it.get_str("req_id").unwrap_or(""), [("why", json::Json::str(why_code(link_ui::Why::Offline)))])
+            changed = true
+          }
+        }
+        PeerIs::Never => {
+          drop_unsent_native(world, cfg.home_dir, channel_id, it.get_str("req_id").unwrap_or(""))
+          changed = true
+        }
+        PeerIs::Unknown if gone => {
+          drop_unsent_native(world, cfg.home_dir, channel_id, it.get_str("req_id").unwrap_or(""))
+          changed = true
+        }
+        _ => ()
+      }
+    }
+    if changed { say_unsent_native(world, cfg.home_dir, emit) }
   })
 }
 
