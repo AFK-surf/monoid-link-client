@@ -55,11 +55,51 @@ test "conn_state: WsAuthed alone stays Connecting until SyncSucceeded; repeated 
   debug_assert(m7.emitted == link_ui::ConnectionState::Offline && e7.length() == 1, "second drop fires Offline cleanly")
 }
 
-test "conn_state: SyncNetworkFailed enters Offline + retry; stale gen ignored; AccountChanged and SignedOut reset" {
-  let m0 = ConnMachine::new(3, 2000L)
-  let (m1, e1) = m0.step(ConnInput::SyncNetworkFailed(3))
-  debug_assert(m1.emitted == link_ui::ConnectionState::Offline && !m1.sync_ok, "network fail enters Offline")
-  debug_assert(e1.length() == 2 && e1[0] == ConnEffect::EmitState(3, link_ui::ConnectionState::Offline) && e1[1] == ConnEffect::ScheduleSyncRetry(3), "schedules retry")
+test "conn_state: a sync that gets no answer while the WS is up is not Offline" {
+  let (m0, _) = ConnMachine::new(3, 15000L).step(ConnInput::WsAuthed(3))
+  let (m1, _) = m0.step(ConnInput::SyncSucceeded(3))
+  let (m2, e2) = m1.step(ConnInput::SyncNetworkFailed(3, 1000L))
+  debug_assert(m2.emitted == link_ui::ConnectionState::Online && m2.down_since_ms == 0L, "nothing is out of reach")
+  debug_assert(e2.length() == 1 && e2[0] == ConnEffect::ScheduleSyncRetry(3), "it is tried again, and nothing is said")
+  let (m3, e3) = m2.step(ConnInput::GraceTimerFired(3, 99000L))
+  debug_assert(m3.emitted == link_ui::ConnectionState::Online && e3.length() == 0, "nor later")
+}
+
+test "conn_state: dropped again and again, and back each time within the grace, says nothing" {
+  let (m0, _) = ConnMachine::new(3, ConnConfig::default().offline_grace_ms).step(ConnInput::WsAuthed(3))
+  let (first, _) = m0.step(ConnInput::SyncSucceeded(3))
+  let mut m = first
+  for i in 0..<20 {
+    let t = 1000L + i.to_int64() * 15000L
+    for input in [
+      ConnInput::WsDropped(3, t), ConnInput::SyncNetworkFailed(3, t + 5000L), ConnInput::WsDropped(3, t + 9000L), ConnInput::GraceTimerFired(3, t + 14999L),
+      ConnInput::WsAuthed(3), ConnInput::SyncSucceeded(3),
+    ] {
+      let (next, effects) = m.step(input)
+      m = next
+      for e in effects { debug_assert(!(e is ConnEffect::EmitState(_, _)), "round \{i}: told of it") }
+    }
+  }
+  debug_assert(m.emitted == link_ui::ConnectionState::Online, "as ever")
+}
+
+test "conn_state: a failed sync and a drop count one grace, from the first of them" {
+  let m0 = ConnMachine::new(3, 15000L)
+  let (m1, e1) = m0.step(ConnInput::SyncNetworkFailed(3, 1000L))
+  debug_assert(!m1.has_emitted && m1.down_since_ms == 1000L && e1.length() == 1, "not Offline at once")
+  let (m2, _) = m1.step(ConnInput::WsDropped(3, 9000L))
+  let (m3, e3) = m2.step(ConnInput::GraceTimerFired(3, 15999L))
+  debug_assert(e3.length() == 0 && !m3.has_emitted, "not before")
+  let (m4, e4) = m3.step(ConnInput::GraceTimerFired(3, 16000L))
+  debug_assert(m4.emitted == link_ui::ConnectionState::Offline && e4.length() == 1, "15 s after the first")
+  // (within the grace too, the network back wakes the WS)
+  let (_, e5) = m2.step(ConnInput::SyncSucceeded(3))
+  debug_assert(e5.length() == 2 && e5[1] == ConnEffect::WakeWsReconnect, "no waiting out its backoff")
+}
+
+test "conn_state: stale gen ignored; AccountChanged and SignedOut reset" {
+  let (m_down, _) = ConnMachine::new(3, 2000L).step(ConnInput::SyncNetworkFailed(3, 1000L))
+  let (m1, _) = m_down.step(ConnInput::GraceTimerFired(3, 3000L))
 
   // Stale gen events are strict no-ops.
   let (m_s1, es1) = m1.step(ConnInput::SyncSucceeded(2))
