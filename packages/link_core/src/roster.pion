@@ -715,7 +715,10 @@ pub fn apply_roster_entry(
         None => return Err(CoreError::InvalidInput("agent.admit requires pk_agent_sign"))
       }
       let pk_box = match entry.payload.pk_agent_box {
-        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_agent_box must be 32 bytes")) }
+        Some(b) => {
+          let _ = box_suite_of(b)?
+          b
+        }
         None => return Err(CoreError::InvalidInput("agent.admit requires pk_agent_box"))
       }
       let inviter = match entry.payload.inviter_root_id {
@@ -986,24 +989,43 @@ fn hpke_suite_v1() -> Result[hpke::Suite, CoreError] {
   }
 }
 
-///| Wrap 32-byte `k_epoch` for a single recipient using HPKE X25519 (`suite_id = 1`, `aad = b""`).
+///| HPKE Base suite `suite_id = 2`: X-Wing (`0x647a`) + HKDF-SHA256 + ChaCha20Poly1305.
+fn hpke_suite_v2() -> Result[hpke::Suite, CoreError] {
+  match hpke::Suite::new(hpke::kem_mlkem768_x25519, hpke::kdf_hkdf_sha256, hpke::aead_chacha20_poly1305) {
+    Ok(s) => Ok(s)
+    Err(e) => Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+}
+
+///| Wrap 32-byte `k_epoch` for a single recipient using the suite implied by `recipient_pk_box`
+///| (32B -> suite 1 X25519, 1216B -> suite 2 X-Wing `0x647a`; `aad = b""`). `random_64` is fresh for each box and the
+///| caller's to wipe; suite 1 takes the first 32 bytes of it.
 pub fn seal_epoch_box(
   channel_id : String,
   epoch_id : Int64,
   recipient_id : String,
   recipient_pk_box : Bytes,
   k_epoch : Bytes,
-  ephemeral_sk : Bytes,
+  random_64 : Bytes,
 ) -> Result[EpochBox, CoreError] {
   if k_epoch.length() != 32 {
     return Err(CoreError::InvalidLength("k_epoch must be 32 bytes"))
   }
-  if recipient_pk_box.length() != 32 || ephemeral_sk.length() != 32 {
-    return Err(CoreError::InvalidLength("x25519 keys must be 32 bytes"))
+  if random_64.length() != hpke::xwing_encap_seed_len {
+    return Err(CoreError::InvalidLength("an epoch box takes 64 random bytes"))
   }
-  let suite = hpke_suite_v1()?
+  let suite_id = box_suite_of(recipient_pk_box)?
   let info = epoch_box_info(channel_id, epoch_id, recipient_id)?
-  let (enc, sender) = match hpke::setup_sender(suite, recipient_pk_box, info, ephemeral_sk) {
+  let made = if suite_id == suite_id_v2 {
+    hpke::setup_sender(hpke_suite_v2()?, recipient_pk_box, info, random_64)
+  } else {
+    let suite = hpke_suite_v1()?
+    let mut ephemeral_sk = random_64.slice(0, 32)
+    let r = hpke::setup_sender(suite, recipient_pk_box, info, ephemeral_sk)
+    wipe_bytes(mut ephemeral_sk)
+    r
+  }
+  let (enc, sender) = match made {
     Ok(v) => v
     Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
   }
@@ -1021,26 +1043,36 @@ pub fn seal_epoch_box(
     channel_id: channel_id,
     epoch_id: epoch_id,
     recipient_id: recipient_id,
-    suite_id: suite_id_v1,
+    suite_id: suite_id,
     enc: enc,
     ct: ct,
   })
 }
 
-///| Open an HPKE X25519 (`suite_id = 1`, `aad = b""`) Epoch Box and recover 32-byte `k_epoch`.
+///| Open a suite 1 or suite 2 Epoch Box (`aad = b""`) and recover 32-byte `k_epoch`.
+///| Refuses unless `epoch_box.suite_id` matches `box_suite_of(own_pk_box)` and `enc`/`ct` have exact lengths.
 pub fn open_epoch_box(
   epoch_box : EpochBox,
-  recipient_sk_box : Bytes,
+  own_sk_box : Bytes,
+  own_pk_box : Bytes,
 ) -> Result[Bytes, CoreError] {
-  if epoch_box.suite_id != suite_id_v1 {
-    return Err(CoreError::InvalidInput("unsupported epoch box suite_id"))
+  let own_suite = box_suite_of(own_pk_box)?
+  if epoch_box.suite_id != own_suite {
+    return Err(CoreError::InvalidInput("epoch box suite_id does not match own_pk_box suite"))
   }
-  if recipient_sk_box.length() != 32 {
-    return Err(CoreError::InvalidLength("recipient_sk_box must be 32 bytes"))
+  if own_sk_box.length() != 32 {
+    return Err(CoreError::InvalidLength("own_sk_box must be 32 bytes"))
   }
-  let suite = hpke_suite_v1()?
+  let expected_enc_len = if own_suite == suite_id_v2 { hpke::xwing_enc_len } else { 32 }
+  if epoch_box.enc.length() != expected_enc_len {
+    return Err(CoreError::InvalidLength("epoch box enc length mismatch"))
+  }
+  if epoch_box.ct.length() != 48 {
+    return Err(CoreError::InvalidLength("epoch box ct must be 48 bytes"))
+  }
+  let suite = if own_suite == suite_id_v2 { hpke_suite_v2()? } else { hpke_suite_v1()? }
   let info = epoch_box_info(epoch_box.channel_id, epoch_box.epoch_id, epoch_box.recipient_id)?
-  let rx = match hpke::setup_recipient(suite, epoch_box.enc, recipient_sk_box, info) {
+  let rx = match hpke::setup_recipient(suite, epoch_box.enc, own_sk_box, info) {
     Ok(v) => v
     Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
   }
@@ -1059,16 +1091,28 @@ pub fn open_epoch_box(
   }
 }
 
-///| Seal `k_epoch` to every recipient in `recipients`, using one 32-byte ephemeral key per box.
+///| Seal `k_epoch` to every recipient in `recipients`, using one 64-byte random seed per box.
+///| When `min_suite == 2`, refuses immediately with `CoreError::BoxKeyTooOld(recipient_id)` if any
+///| recipient has a 32-byte suite 1 public key (no fallback).
 pub fn seal_epoch_boxes_for_recipients(
   channel_id : String,
   epoch_id : Int64,
   recipients : Array[EpochRecipient],
   k_epoch : Bytes,
-  ephemeral_sks : Array[Bytes],
+  randoms_64 : Array[Bytes],
+  min_suite : Int,
 ) -> Result[Array[EpochBox], CoreError] {
-  if recipients.length() != ephemeral_sks.length() {
-    return Err(CoreError::InvalidLength("ephemeral_sks count must match recipients count"))
+  if min_suite != suite_id_v1 && min_suite != suite_id_v2 {
+    return Err(CoreError::InvalidInput("min_suite must be 1 or 2"))
+  }
+  if recipients.length() != randoms_64.length() {
+    return Err(CoreError::InvalidLength("randoms_64 count must match recipients count"))
+  }
+  for i in 0..<recipients.length() {
+    let suite_id = box_suite_of(recipients[i].pk_box)?
+    if min_suite == suite_id_v2 && suite_id < suite_id_v2 {
+      return Err(CoreError::BoxKeyTooOld(recipients[i].recipient_id))
+    }
   }
   let mut out : Array[EpochBox] = []
   for i in 0..<recipients.length() {
@@ -1078,7 +1122,7 @@ pub fn seal_epoch_boxes_for_recipients(
       recipients[i].recipient_id,
       recipients[i].pk_box,
       k_epoch,
-      ephemeral_sks[i],
+      randoms_64[i],
     )?)
   }
   Ok(out)

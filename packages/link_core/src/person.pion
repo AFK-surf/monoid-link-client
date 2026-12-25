@@ -6,10 +6,37 @@
 import "crypto"
 import "hpke"
 
-///| Derive `(sk_recovery_seed, pk_recovery, sk_backup_box, pk_backup_box)` from
-///| a machine-generated `>= 128`-bit (`>= 16` byte) recovery secret `r_backup`.
+///| Derive the X-Wing public key (1216 bytes) from a 32-byte seed.
+pub fn box_public_key(sk_box : Bytes) -> Result[Bytes, CoreError] {
+  if sk_box.length() != hpke::xwing_secret_key_len {
+    return Err(CoreError::InvalidLength("sk_box must be 32 bytes"))
+  }
+  match hpke::xwing_public_key(sk_box) {
+    Ok(pk) => Ok(pk)
+    Err(e) => Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+}
+
+///| The suite of a box key, by its length: 32 bytes are of suite 1, 1216 of suite 2 (with the modulus check of FIPS 203
+///| section 7.2). Another length is of a suite this version does not know: `UnknownKind`, so that people are told to
+///| update.
+pub fn box_suite_of(pk_box : Bytes) -> Result[Int, CoreError] {
+  let n = pk_box.length()
+  if n == 32 {
+    return Ok(suite_id_v1)
+  }
+  if n == hpke::xwing_public_key_len {
+    return match hpke::xwing_check_public_key(pk_box) {
+      Ok(_) => Ok(suite_id_v2)
+      Err(e) => Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+    }
+  }
+  Err(CoreError::UnknownKind("a box key of " + n.to_string() + " bytes"))
+}
+
+///| Derive suite 1 backup keys (only to restore old chains).
 ///| Uses RFC 9180 §7.1.3 `hpke::derive_private_key` for `sk_backup_box`.
-pub fn derive_backup_keys(r_backup : Bytes) -> Result[BackupKeys, CoreError] {
+pub fn derive_backup_keys_v1(r_backup : Bytes) -> Result[BackupKeys, CoreError] {
   if r_backup.length() < min_backup_entropy_bytes {
     return Err(CoreError::InvalidLength("R_backup must be at least 16 bytes (128 bits)"))
   }
@@ -49,6 +76,49 @@ pub fn derive_backup_keys(r_backup : Bytes) -> Result[BackupKeys, CoreError] {
       wipe_bytes(mut rec_seed)
       wipe_bytes(mut box_sk)
       return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+    }
+  }
+  Ok(BackupKeys::{
+    sk_recovery_seed: rec_seed,
+    pk_recovery: pk_rec,
+    sk_backup_box: box_sk,
+    pk_backup_box: pk_box,
+  })
+}
+
+///| Derive suite 2 `(sk_recovery_seed, pk_recovery, sk_backup_box, pk_backup_box)` from
+///| a machine-generated `>= 128`-bit (`>= 16` byte) recovery secret `r_backup`.
+///| `sk_backup_box` is the direct 32-byte HKDF output under `monoid.link/backup-kdf/v2/box`
+///| used directly as the X-Wing seed (no `DeriveKeyPair`, never reusing an X25519 private key).
+pub fn derive_backup_keys(r_backup : Bytes) -> Result[BackupKeys, CoreError] {
+  if r_backup.length() < min_backup_entropy_bytes {
+    return Err(CoreError::InvalidLength("R_backup must be at least 16 bytes (128 bits)"))
+  }
+  let salt = Bytes::new(0)
+  let mut rec_seed = match crypto::hkdf_sha256(salt, r_backup, tag_backup_kdf_recovery.to_bytes(), 32) {
+    Ok(b) => b
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  let pk_rec = match crypto::ed25519_public_key(rec_seed) {
+    Ok(b) => b
+    Err(e) => {
+      wipe_bytes(mut rec_seed)
+      return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+    }
+  }
+  let mut box_sk = match crypto::hkdf_sha256(salt, r_backup, tag_backup_kdf_box_v2.to_bytes(), 32) {
+    Ok(b) => b
+    Err(e) => {
+      wipe_bytes(mut rec_seed)
+      return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+    }
+  }
+  let pk_box = match box_public_key(box_sk) {
+    Ok(b) => b
+    Err(e) => {
+      wipe_bytes(mut rec_seed)
+      wipe_bytes(mut box_sk)
+      return Err(e)
     }
   }
   Ok(BackupKeys::{
@@ -124,9 +194,7 @@ pub fn validate_person_device(d : PersonDevice) -> Result[Unit, CoreError] {
   if d.pk_device_sign.length() != 32 {
     return Err(CoreError::InvalidLength("pk_device_sign must be 32 bytes"))
   }
-  if d.pk_device_box.length() != 32 {
-    return Err(CoreError::InvalidLength("pk_device_box must be 32 bytes"))
-  }
+  let _ = box_suite_of(d.pk_device_box)?
   if d.pk_approval_p256.length() != 65 {
     return Err(CoreError::InvalidLength("pk_approval_p256 must be 65 bytes uncompressed SEC1"))
   }
@@ -222,7 +290,10 @@ pub fn init_person_chain(genesis : PersonKeyChainEntry) -> Result[PersonChainSta
     None => return Err(CoreError::InvalidInput("genesis requires pk_recovery"))
   }
   let pk_box = match genesis.pk_backup_box {
-    Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_backup_box must be 32 bytes")) }
+    Some(b) => {
+      let _ = box_suite_of(b)?
+      b
+    }
     None => return Err(CoreError::InvalidInput("genesis requires pk_backup_box"))
   }
   match genesis.signer_kind {
@@ -337,7 +408,10 @@ pub fn apply_person_entry(
         None => return Err(CoreError::MissingRotationKeys)
       }
       let new_box = match entry.pk_backup_box {
-        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_backup_box must be 32 bytes")) }
+        Some(b) => {
+          let _ = box_suite_of(b)?
+          b
+        }
         None => return Err(CoreError::MissingRotationKeys)
       }
       if ct_bytes_eq(new_rec, state.pk_recovery) || ct_bytes_eq(new_box, state.pk_backup_box) {
@@ -379,7 +453,10 @@ pub fn apply_person_entry(
         None => return Err(CoreError::MissingRotationKeys)
       }
       let new_box = match entry.pk_backup_box {
-        Some(b) => if b.length() == 32 { b } else { return Err(CoreError::InvalidLength("pk_backup_box must be 32 bytes")) }
+        Some(b) => {
+          let _ = box_suite_of(b)?
+          b
+        }
         None => return Err(CoreError::MissingRotationKeys)
       }
       if ct_bytes_eq(new_rec, state.pk_recovery) || ct_bytes_eq(new_box, state.pk_backup_box) {
