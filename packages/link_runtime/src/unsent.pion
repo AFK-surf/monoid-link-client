@@ -5,6 +5,8 @@
 // - One that had no answer may have arrived. It is asked about by sending the very same bytes again, whatever key the
 //   chat has by now: the relay says that it has it, or refuses it by a check that comes after that look.
 // - Only such a refusal is a proof that it is not there. Then it is sealed anew, under the key of now, by the same id.
+// - One that got no further than looking for the network surely is not there, and goes by itself once there is one, after
+//   those of its chat that were written before it.
 // - No answer, or a refusal from before that look (a sign-in run out, a limit), proves nothing: it stays unsure.
 // Each request is signed anew, as the relay takes none twice.
 
@@ -181,6 +183,16 @@ fn why_of_code(code : String) -> link_ui::Why {
   }
 }
 
+/// Whether one surely did not arrive for want of a network: it goes by itself once there is one.
+fn waits_for_net_native(item : json::Json) -> Bool {
+  !item.get_bool("may_be_there").unwrap_or(false) && for_want_of_net(why_of_code(item.get_str("why").unwrap_or("")))
+}
+
+/// (a network that is there and leads nowhere gives no answer in time)
+fn for_want_of_net(why : link_ui::Why) -> Bool {
+  why == link_ui::Why::Offline || why == link_ui::Why::Slow
+}
+
 /// Tells the page all of them. Of a file that can't be read nothing is said, as "none" would not be true.
 fn say_unsent_native(world : World, home_dir : String, emit : (link_ui::Ev) -> Unit, sending~ : (String, String) = ("", "")) -> Unit {
   if home_dir.length() == 0 {
@@ -199,6 +211,8 @@ fn say_unsent_native(world : World, home_dir : String, emit : (link_ui::Ev) -> U
             link_ui::SendState::Sending
           } else if it.get_bool("may_be_there").unwrap_or(false) {
             link_ui::SendState::Unsure
+          } else if waits_for_net_native(it) {
+            link_ui::SendState::WaitsForNet
           } else {
             link_ui::SendState::NotSent(why_of_code(it.get_str("why").unwrap_or("")))
           },
@@ -532,7 +546,7 @@ fn send_kept_native(world : World, cfg : RelayConfig, item : json::Json, by_itse
   }
   let end = match asked {
     Some(e) => e
-    None => if by_itself && clock_now_ms(world) - item.get_i64("at_ms").unwrap_or(0L) > SEND_LATE_MS {
+    None => if by_itself && item.get_bool("may_be_there").unwrap_or(false) && clock_now_ms(world) - item.get_i64("at_ms").unwrap_or(0L) > SEND_LATE_MS {
       SendEnd::NotSent("it did not arrive, and is too old to go by itself")
     } else {
       seal_and_send_native(world, cfg, auth_uid, channel_id, item, emit)
@@ -541,21 +555,23 @@ fn send_kept_native(world : World, cfg : RelayConfig, item : json::Json, by_itse
   let failed = fn(e : String, unsure : Bool) -> Unit {
     log_fault_native(world, if unsure { "whether a message is sent is not known" } else { "a message is not sent" }, e)
     let why = why_of_said_native(e)
+    // (said by the message itself, which goes on by itself)
+    let waits = !unsure && for_want_of_net(why)
     let _ = note_unsent_native(world, cfg.home_dir, channel_id, req_id, [("may_be_there", json::Json::bool(unsure)), ("why", json::Json::str(why_code(why)))])
     say_unsent_native(world, cfg.home_dir, emit)
     // (never "not sent" of one that may be there)
-    let notice = if unsure { link_ui::Notice::Failed(why) } else { link_ui::Notice::NotSent(why) }
-    if !(by_itself && unsure) {
+    let notice = if unsure { link_ui::Notice::Failed(why) } else { link_ui::Notice::NotSent(if waits { link_ui::Why::Offline } else { why }) }
+    if !(by_itself && (unsure || waits)) {
       emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, unsure, notice))
     }
-    if !by_itself {
+    if !by_itself && !waits {
       emit(link_ui::Ev::StatusNotice(notice))
     }
   }
   match end {
     SendEnd::NotSent(e) => {
       failed(e, false)
-      return true
+      return !for_want_of_net(why_of_said_native(e))
     }
     SendEnd::Unsure(e, answered) => {
       failed(e, true)
@@ -627,6 +643,22 @@ fn show_sent_native(world : World, cfg : RelayConfig, channel_id : String, text 
   }
 }
 
+/// Sends one the person just pressed for, after those of its chat that wait for a network: they were written before it.
+/// Where one of them still finds none, neither does this one.
+fn send_in_turn_native(world : World, cfg : RelayConfig, item : json::Json, emit : (link_ui::Ev) -> Unit) -> Unit {
+  let (channel_id, req_id) = (item.get_str("channel_id").unwrap_or(""), item.get_str("req_id").unwrap_or(""))
+  for it in all_unsent_native(world, cfg.home_dir).unwrap_or([]) {
+    if is_unsent_native(it, channel_id, req_id) { break }
+    if it.get_str("channel_id").unwrap_or("") == channel_id && waits_for_net_native(it) && !send_kept_native(world, cfg, it, true, emit) {
+      let _ = note_unsent_native(world, cfg.home_dir, channel_id, req_id, [("why", json::Json::str(why_code(link_ui::Why::Offline)))])
+      say_unsent_native(world, cfg.home_dir, emit)
+      emit(link_ui::Ev::MessageSendResult(req_id, channel_id, false, false, link_ui::Notice::NotSent(link_ui::Why::Offline)))
+      return ()
+    }
+  }
+  let _ = send_kept_native(world, cfg, item, false, emit)
+}
+
 /// The person pressed send for one of `Ev::UnsentMessages` once more. Only what is still kept goes out: commands wait in
 /// line, and by its turn the message may have arrived or been forgotten.
 fn send_again_native(world : World, cfg : RelayConfig, channel_id : String, req_id : String, emit : (link_ui::Ev) -> Unit) -> Unit {
@@ -644,7 +676,7 @@ fn send_again_native(world : World, cfg : RelayConfig, channel_id : String, req_
     for it in items {
       if is_unsent_native(it, channel_id, req_id) {
         match keep_unsent_native(world, cfg.home_dir, channel_id, req_id, it.get_str("text").unwrap_or("")) {
-          Ok(item) => { let _ = send_kept_native(world, cfg, item, false, emit) }
+          Ok(item) => send_in_turn_native(world, cfg, item, emit)
           Err(e) => not_sent(link_ui::IdentityFaultKind::LocalSave, e)
         }
         return ()
@@ -671,25 +703,29 @@ fn send_message_native(world : World, cfg : RelayConfig, channel_id : String, re
       Err(e) => return not_kept(link_ui::Notice::AccountUnconfirmed(local_file_fault_kind(e)), e)
     }
     match keep_unsent_native(world, cfg.home_dir, channel_id, req_id, text) {
-      Ok(item) => { let _ = send_kept_native(world, cfg, item, false, emit) }
+      Ok(item) => send_in_turn_native(world, cfg, item, emit)
       Err(e) => not_kept(link_ui::Notice::AccountUnconfirmed(link_ui::IdentityFaultKind::LocalSave), e)
     }
   })
 }
 
-/// Finds out about those that had no answer, in every chat. Those that surely did not arrive wait for the person.
+/// Goes on with those that had no answer and those that wait for a network, in every chat. The others wait for the person.
 fn go_on_sending_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit {
   if unsure_names_native(world, cfg.home_dir).length() == 0 {
     return ()
   }
   SENDING.with_lock(fn(_u : Int) -> Unit {
     for it in all_unsent_native(world, cfg.home_dir).unwrap_or([]) {
-      if it.get_bool("may_be_there").unwrap_or(false) && !send_kept_native(world, cfg, it, true, emit) {
+      if goes_by_itself_native(it) && !send_kept_native(world, cfg, it, true, emit) {
         // (no use in asking for the others now)
         break
       }
     }
   })
+}
+
+fn goes_by_itself_native(item : json::Json) -> Bool {
+  item.get_bool("may_be_there").unwrap_or(false) || waits_for_net_native(item)
 }
 
 fn unsure_names_native(world : World, home_dir : String) -> Array[String] {
@@ -698,7 +734,7 @@ fn unsure_names_native(world : World, home_dir : String) -> Array[String] {
     return out
   }
   for it in all_unsent_native(world, home_dir).unwrap_or([]) {
-    if it.get_bool("may_be_there").unwrap_or(false) {
+    if goes_by_itself_native(it) {
       out.push("message " + it.get_str("channel_id").unwrap_or("") + " " + it.get_str("req_id").unwrap_or("") + " " + it.get_i64("at_ms").unwrap_or(0L).to_string())
     }
   }

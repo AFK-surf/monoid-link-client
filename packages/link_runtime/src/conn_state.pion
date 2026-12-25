@@ -14,7 +14,7 @@ pub struct ConnConfig {
 
 pub fn ConnConfig::default() -> ConnConfig {
   ConnConfig::{
-    offline_grace_ms: 2000L,
+    offline_grace_ms: 15000L,
     connect_timeout_ms: 5000,
     ping_interval_ms: 25000L,
     pong_timeout_ms: 10000L,
@@ -24,7 +24,7 @@ pub fn ConnConfig::default() -> ConnConfig {
 
 pub fn ConnConfig::normalized(self : ConnConfig) -> ConnConfig {
   ConnConfig::{
-    offline_grace_ms: if self.offline_grace_ms > 0L { self.offline_grace_ms } else { 2000L },
+    offline_grace_ms: if self.offline_grace_ms > 0L { self.offline_grace_ms } else { 15000L },
     connect_timeout_ms: if self.connect_timeout_ms > 0 { self.connect_timeout_ms } else { 5000 },
     ping_interval_ms: if self.ping_interval_ms > 0L { self.ping_interval_ms } else { 25000L },
     pong_timeout_ms: if self.pong_timeout_ms > 0L { self.pong_timeout_ms } else { 10000L },
@@ -35,7 +35,8 @@ pub fn ConnConfig::normalized(self : ConnConfig) -> ConnConfig {
 #derive(Eq)
 pub enum ConnInput {
   SyncSucceeded(Int)
-  SyncNetworkFailed(Int)
+  /// A sync got no answer. It proves nothing while `/v1/ws` is up, and else counts the same grace as a drop does.
+  SyncNetworkFailed(Int, Int64)
   /// Delivered ONLY after `/v1/ws` receives `type == "auth_ok"`.
   WsAuthed(Int)
   /// Delivered when `/v1/ws` receives `type == "auth_error"` with `code == "unauthorized"`.
@@ -63,6 +64,8 @@ pub enum ConnEffect {
 pub struct ConnMachine {
   pub gen : Int
   pub sync_ok : Bool
+  /// The last sync got no answer.
+  pub sync_failed : Bool
   pub ws_authed : Bool
   pub auth_rejected_synced : Bool
   pub down_since_ms : Int64
@@ -76,13 +79,14 @@ pub fn ConnMachine::new(gen : Int, offline_grace_ms : Int64) -> ConnMachine {
   ConnMachine::{
     gen: gen,
     sync_ok: false,
+    sync_failed: false,
     ws_authed: false,
     auth_rejected_synced: false,
     down_since_ms: 0L,
     grace_fired: false,
     emitted: link_ui::ConnectionState::Connecting,
     has_emitted: false,
-    offline_grace_ms: if offline_grace_ms > 0L { offline_grace_ms } else { 2000L },
+    offline_grace_ms: if offline_grace_ms > 0L { offline_grace_ms } else { 15000L },
   }
 }
 
@@ -97,6 +101,12 @@ fn push_state_if_changed(
   } else {
     m
   }
+}
+
+/// Out of reach since `now_ms`, or since before that: there is one grace for all that says so.
+fn ConnMachine::down_from(self : ConnMachine, now_ms : Int64) -> ConnMachine {
+  if self.down_since_ms > 0L { return self }
+  ConnMachine::{ ..self, down_since_ms: if now_ms > 0L { now_ms } else { 1L }, grace_fired: false }
 }
 
 pub fn ConnMachine::step(self : ConnMachine, input : ConnInput) -> (ConnMachine, Array[ConnEffect]) {
@@ -115,25 +125,24 @@ pub fn ConnMachine::step(self : ConnMachine, input : ConnInput) -> (ConnMachine,
         return (self, effects)
       }
       effects.push(ConnEffect::CancelSyncRetry)
-      let mut m = ConnMachine::{ ..self, sync_ok: true }
+      let mut m = ConnMachine::{ ..self, sync_ok: true, sync_failed: false }
       if m.ws_authed {
         m = ConnMachine::{ ..m, down_since_ms: 0L, grace_fired: false }
         m = push_state_if_changed(m, link_ui::ConnectionState::Online, effects)
-      } else if self.emitted == link_ui::ConnectionState::Offline && !self.auth_rejected_synced {
-        // HTTP is back while we are Offline (WS disconnected): wake WS immediately instead of waiting out 15s backoff.
+      } else if (self.sync_failed || self.emitted == link_ui::ConnectionState::Offline) && !self.auth_rejected_synced {
+        // HTTP is back while the WS is not: wake WS immediately instead of waiting out 15s backoff.
         // Never wake WS when `auth_rejected_synced` is latched, otherwise HTTP 200 + WS unauthorized would spin forever.
         effects.push(ConnEffect::WakeWsReconnect)
       }
       (m, effects)
     }
-    ConnInput::SyncNetworkFailed(g) => {
+    ConnInput::SyncNetworkFailed(g, now_ms) => {
       if g != self.gen {
         return (self, effects)
       }
-      let mut m = ConnMachine::{ ..self, sync_ok: false, grace_fired: true }
-      m = push_state_if_changed(m, link_ui::ConnectionState::Offline, effects)
+      let failed = ConnMachine::{ ..self, sync_ok: false, sync_failed: true }
       effects.push(ConnEffect::ScheduleSyncRetry(g))
-      (m, effects)
+      (if self.ws_authed { failed } else { failed.down_from(now_ms) }, effects)
     }
     ConnInput::WsAuthed(g) => {
       if g != self.gen {
@@ -163,10 +172,7 @@ pub fn ConnMachine::step(self : ConnMachine, input : ConnInput) -> (ConnMachine,
       if g != self.gen {
         return (self, effects)
       }
-      let safe_now = if now_ms > 0L { now_ms } else { 1L }
-      let next_down = if self.down_since_ms > 0L { self.down_since_ms } else { safe_now }
-      let next_fired = if self.down_since_ms > 0L { self.grace_fired } else { false }
-      (ConnMachine::{ ..self, ws_authed: false, down_since_ms: next_down, grace_fired: next_fired }, effects)
+      (ConnMachine::{ ..self.down_from(now_ms), ws_authed: false }, effects)
     }
     ConnInput::GraceTimerFired(g, now_ms) => {
       if g != self.gen || self.ws_authed || self.down_since_ms <= 0L || self.grace_fired {
