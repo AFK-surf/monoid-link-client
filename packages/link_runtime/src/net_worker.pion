@@ -4340,8 +4340,31 @@ pub fn reconcile_pending_identity_native_opts(
       })
       return Ok((2, ""))
     }
-    if pst == 0 || pst >= 500 {
+    // (no word on the entry itself: it may still come in, so its keys are kept)
+    if pst == 0 || pst >= 500 || pst == 401 || pst == 408 || pst == 429 {
       return Err(identity_fault_from_http(pst, pbody))
+    }
+    // (the first sending may have come in between the look at the keychain and this one)
+    if is_keychain_conflict_error(pst, pbody) {
+      match inspect_keychain_after_conflict_native(world, cfg, user_id, root_b64, pending.get_str("head_hash").unwrap_or("")) {
+        KeychainConflictCheck::OwnEntryCommitted(now) => {
+          promote_pending_or_fault_native(
+            world, cfg.home_dir, pending,
+            now.head_seq,
+            b64url_encode(now.head_hash),
+            b64url_encode(now.pk_recovery),
+            b64url_encode(now.pk_backup_box),
+            now.recovered_since_seq,
+            now_ms,
+          )?
+          let _ = update_account_flags_native(world, cfg.home_dir, fn(f : AccountFlags) -> AccountFlags {
+            AccountFlags::{ ..f, history_recovery_pending: true }
+          })
+          return Ok((2, ""))
+        }
+        KeychainConflictCheck::Indeterminate(e) => return Err(e)
+        KeychainConflictCheck::OtherVerifiedRoot(_) => ()
+      }
     }
   }
 
@@ -8094,6 +8117,24 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::CodeWrong(link_ui::CodeFault::NotTheOne)))
         return cfg
       }
+      // A device sent before may be in the keychain with its answer lost: it is gone on with, never followed by a second.
+      let kc = if load_identity_pending_native(world, cfg.home_dir) is Ok(None) {
+        kc
+      } else {
+        let went_on = match reconcile_pending_identity_native_opts(world, cfg, user_id, true, emit) {
+          Ok(_) => fetch_verified_keychain_native(world, cfg, user_id, kc.root_id_b64)
+          Err(fault) => Err(fault.detail)
+        }
+        match went_on {
+          Ok(now) => now
+          Err(e) => {
+            wipe_backup_keys_native(km)
+            log_fault_native(world, "restoring the account", "上次的设备还没登记完：" + e)
+            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
+            return cfg
+          }
+        }
+      }
       // Enroll this fresh device via `device.add` signed by recovery key when local identity does not match.
       let need_enroll = match load_json_state_checked(world, cfg.home_dir, "identity") {
         Ok(Some(idj)) => !(identity_matches_account_service_native(idj, user_id, cfg.base_url) &&
@@ -8228,7 +8269,7 @@ pub fn handle_cmd_native_step_opts(
           body_json: json_stringify_or_empty(entry_json),
         })
         if !should_commit_http_status(st) {
-          if st >= 400 && st < 500 && st != 409 {
+          if (st >= 400 && st < 500 && st != 409) || is_device_id_taken_error(st, resp_body) {
             remove_identity_pending_native(world, cfg.home_dir)
           }
           wipe_backup_keys_native(km)
