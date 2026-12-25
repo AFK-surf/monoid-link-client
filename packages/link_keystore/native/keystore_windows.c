@@ -1,8 +1,14 @@
 // Windows CNG / TPM (ncrypt.h) P-256 user-presence bridge.
-// Target tier: tpm_hello when MS_PLATFORM_CRYPTO_PROVIDER is present; refuses software KSP
-// fallback (returns MLK_KS_ERR_UNAVAILABLE) so no orphaned software keys are left behind.
+// Currently Windows does not create TPM approval keys: `mlk_ks_capabilities` reports
+// `hw_backed = 0` / `biometric = 0`, `mlk_ks_hw_presence` reports `MLK_HW_OS_KEYRING`,
+// and `mlk_ks_generate_p256` returns `MLK_KS_ERR_UNAVAILABLE` so new identities use
+// software P-256 sealed with Windows DPAPI (`os_keyring`) without legacy CNG password dialogs.
+// Legacy `mlk_ks_sign_p256_es256` stays unchanged so any previously created TPM key keeps
+// its original verification policy and presence prompt at approval time.
+// Future user-presence signing on Windows should use WinRT Windows Hello
+// (`KeyCredentialManager` / `UserConsentVerifier`) and prompt only at approval time.
 // Avoids MSVC macro collisions (no small/hyper/near/far/interface/min/max/ERROR/IN/OUT/OPTIONAL).
-// NOTE: Syntax-checked via `zig cc -target x86_64-windows-gnu -fsyntax-only`;
+// NOTE: Syntax-checked via `zig cc -target x86_64-windows-gnu -c`;
 // MUST be verified with real MSVC / Windows SDK headers before Windows release.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -61,19 +67,12 @@ int32_t mlk_ks_platform_id(void) {
 }
 
 int32_t mlk_ks_hw_presence(void) {
-  NCRYPT_PROV_HANDLE prov = 0;
-  if (mlk_open_tpm_ksp(&prov)) {
-    NCryptFreeObject(prov);
-    return MLK_HW_TPM_HELLO;
-  }
   return MLK_HW_OS_KEYRING;
 }
 
 int32_t mlk_ks_capabilities(int32_t *out_hw_backed, int32_t *out_biometric) {
-  NCRYPT_PROV_HANDLE prov = 0;
-  int32_t has_tpm = mlk_open_tpm_ksp(&prov);
-  if (has_tpm) NCryptFreeObject(prov);
-  if (out_hw_backed) *out_hw_backed = has_tpm;
+  /* Do not create TPM approval keys via legacy CNG UI policies; honestly report os_keyring. */
+  if (out_hw_backed) *out_hw_backed = 0;
   /* Windows Hello UserConsentVerifier requires WinRT; report 0 from pure C core probe. */
   if (out_biometric) *out_biometric = 0;
   return MLK_KS_OK;
@@ -109,58 +108,9 @@ int32_t mlk_ks_generate_p256(
   if (!key_id || key_id_len <= 0 || !out_pub || out_pub_cap < MLK_P256_PUB_LEN) {
     return MLK_KS_ERR_BAD_ARG;
   }
-  wchar_t *wname = mlk_to_wide("monoid.link.approval.", key_id, key_id_len);
-  if (!wname) return MLK_KS_ERR_INTERNAL;
-
-  NCRYPT_PROV_HANDLE prov = 0;
-  int32_t hw_used = mlk_open_tpm_ksp(&prov);
-  if (!hw_used) {
-    free(wname);
-    return MLK_KS_ERR_UNAVAILABLE;
-  }
-
-  NCRYPT_KEY_HANDLE key = 0;
-  SECURITY_STATUS st = NCryptOpenKey(prov, &key, wname, 0, 0);
-  if (st != ERROR_SUCCESS) {
-    st = NCryptCreatePersistedKey(prov, &key, NCRYPT_ECDSA_P256_ALGORITHM, wname, 0, 0);
-    if (st == ERROR_SUCCESS) {
-      mlk_apply_ui_policy(key, L"Hardware-protected P-256 approval key");
-      st = NCryptFinalizeKey(key, 0);
-    }
-  }
-  free(wname);
-  if (st != ERROR_SUCCESS) {
-    if (key) NCryptFreeObject(key);
-    NCryptFreeObject(prov);
-    return MLK_KS_ERR_INTERNAL;
-  }
-
-  DWORD blob_len = 0;
-  st = NCryptExportKey(key, 0, NCRYPT_ECCPUBLIC_BLOB, NULL, NULL, 0, &blob_len, 0);
-  if (st != ERROR_SUCCESS || blob_len < sizeof(BCRYPT_ECCKEY_BLOB) + 64) {
-    NCryptFreeObject(key);
-    NCryptFreeObject(prov);
-    return MLK_KS_ERR_INTERNAL;
-  }
-  uint8_t *blob = (uint8_t *)malloc(blob_len);
-  if (!blob) {
-    NCryptFreeObject(key);
-    NCryptFreeObject(prov);
-    return MLK_KS_ERR_INTERNAL;
-  }
-  st = NCryptExportKey(key, 0, NCRYPT_ECCPUBLIC_BLOB, NULL, blob, blob_len, &blob_len, 0);
-  NCryptFreeObject(key);
-  NCryptFreeObject(prov);
-  if (st != ERROR_SUCCESS) {
-    free(blob);
-    return MLK_KS_ERR_INTERNAL;
-  }
-  /* BCRYPT_ECCKEY_BLOB is followed by X (32B) || Y (32B) big-endian. */
-  out_pub[0] = 0x04;
-  memcpy(out_pub + 1, blob + sizeof(BCRYPT_ECCKEY_BLOB), 64);
-  free(blob);
-  if (out_hw_used) *out_hw_used = hw_used;
-  return MLK_KS_OK;
+  if (out_hw_used) *out_hw_used = 0;
+  /* Skip TPM key creation until WinRT Windows Hello is wired; caller uses DPAPI os_keyring. */
+  return MLK_KS_ERR_UNAVAILABLE;
 }
 
 int32_t mlk_ks_sign_p256_es256(
