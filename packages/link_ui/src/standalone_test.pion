@@ -1,0 +1,361 @@
+// Standalone app behavior: app version display, live OS dark-mode follow with manual override,
+// PasteJoinLink entry & dispatch, copy-for-my-AI / send-to-my-computer flow, verbatim 5-language
+// `#16410` rules with stdin-only command, and regression test for mobile fresh-draft link copy.
+
+import "signals"
+import "ui"
+import "view"
+
+fn sa_host(
+  embedded~ : Bool = false,
+  dark~ : Option[() -> Bool] = None,
+  app_version~ : Option[String] = None,
+  share~ : Option[(String) -> Bool] = None,
+) -> LinkPluginHost {
+  LinkPluginHost::{
+    ..standalone_plugin_host("https://relay.example", fn() { () }, fn(_t : String) { () }, fn(_u : String) { () }),
+    embedded_in_monoid: embedded,
+    dark_mode: dark,
+    app_version: app_version,
+    on_share_link: share,
+  }
+}
+
+fn sa_temp_link(like : ActiveLink, cid : String, exp_ms : Int64, state : AgentState) -> ActiveLink {
+  ActiveLink::{
+    ..like,
+    link_id: "lnk-temp-1",
+    channel_id: cid,
+    channel_name: "",
+    is_app_link: false,
+    state: state,
+    expires_at_ms: exp_ms,
+    agent_label: "AI",
+    link_mode: LinkMode::Temporary,
+    owner_is_me: true,
+    may_remove: true,
+    owner: Who::myself(),
+  }
+}
+
+test "standalone app_version renders in AccountPopover only when non-empty" {
+  for phone in [true, false] {
+    for case in [(Some("0.1.0"), true), (None, false), (Some("   "), false)] {
+      let worker = ui::Worker::inline(handle_cmd_pure)
+      let host = sa_host(app_version=case.0)
+      let snap = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          if phone {
+            build_mobile_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+          } else {
+            build_desktop_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+          }
+        },
+        w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+      )
+      t.frame(ms=400.0)
+      let on = (if phone { "phone" } else { "desktop" }) + " " + case.0.unwrap_or("<none>")
+      ts_must(t, say_version("0.1.0"), case.1, on)
+      worker.close()
+      t.dispose()
+    }
+  }
+}
+
+test "standalone dark_mode follows OS changes and allows manual toggle while embedded stays locked" {
+  for phone in [true, false] {
+    let os_dark = signals::signal(false)
+    let worker = ui::Worker::inline(handle_cmd_pure)
+    let snap = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let host = sa_host(embedded=false, dark=Some(fn() { os_dark.get() }))
+        if phone {
+          build_mobile_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+        } else {
+          build_desktop_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+        }
+      },
+      w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+    )
+    t.frame(ms=400.0)
+    let on = if phone { "phone" } else { "desktop" }
+    debug_assert(t.all(view::Role::Button, label=say_to_dark()).length() == 1, "starts light, " + on)
+
+    // Manual override to dark sticks even when OS stays light.
+    t.click(view::Role::Button, label=say_to_dark())
+    t.frame(ms=400.0)
+    debug_assert(t.all(view::Role::Button, label=say_to_light()).length() == 1, "manual dark works, " + on)
+
+    // OS flip back to dark then light drives standalone appearance again.
+    os_dark.set(true)
+    t.frame(ms=400.0)
+    debug_assert(t.all(view::Role::Button, label=say_to_light()).length() == 1, "follows OS dark, " + on)
+    os_dark.set(false)
+    t.frame(ms=400.0)
+    debug_assert(t.all(view::Role::Button, label=say_to_dark()).length() == 1, "follows OS light, " + on)
+    worker.close()
+    t.dispose()
+  }
+
+  // Embedded mode strictly locks to host dark_mode signal and renders no manual override button.
+  for phone in [true, false] {
+    let os_dark = signals::signal(false)
+    let worker = ui::Worker::inline(handle_cmd_pure)
+    let snap = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let host = sa_host(embedded=true, dark=Some(fn() { os_dark.get() }))
+        if phone {
+          build_mobile_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+        } else {
+          build_desktop_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+        }
+      },
+      w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+    )
+    t.frame(ms=400.0)
+    let on = if phone { "embedded phone" } else { "embedded desktop" }
+    let light_ground = find_largest_ground(t)
+    debug_assert(t.all(view::Role::Button, label=say_to_dark()).length() == 0, "no manual toggle, " + on)
+    os_dark.set(true)
+    t.frame(ms=400.0)
+    let dark_ground = find_largest_ground(t)
+    debug_assert(dark_ground != light_ground, "embedded follows host dark, " + on)
+    worker.close()
+    t.dispose()
+  }
+}
+
+test "PasteJoinLink entry is standalone-only and dispatches Cmd::OpenLink" {
+  let join_url = "https://app.monoid.build/join#example-token"
+  for phone in [true, false] {
+    for embedded in [false, true] {
+      let asked : signals::Ref[Array[String]] = signals::ref_new([])
+      let worker = ui::Worker::inline(fn(cmd : Cmd, _emit : (Ev) -> Unit) -> Unit {
+        match cmd {
+          Cmd::OpenLink(url) => asked.v.push(url)
+          _ => ()
+        }
+      })
+      let base = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+      let snap = UiSnapshot::{ ..base, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          let host = sa_host(embedded=embedded)
+          if phone {
+            build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=host)
+          } else {
+            build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=host)
+          }
+        },
+        w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+      )
+      t.frame(ms=400.0)
+      let on = (if phone { "phone" } else { "desktop" }) + (if embedded { " embedded" } else { " standalone" })
+      ts_must(t, say_open_link(), !embedded, on)
+      if !embedded {
+        t.click(view::Role::Button, label=say_open_link())
+        t.frame(ms=400.0)
+        ts_must(t, say_paste_link_hint(), true, on)
+        t.click(view::Role::TextField, label=say_paste_link_hint())
+        t.type_text(join_url)
+        t.frame(ms=200.0)
+        t.click(view::Role::Button, label=say_open_link_btn())
+        t.frame(ms=400.0)
+        debug_assert(asked.v.length() == 1 && asked.v[0] == join_url, "dispatched OpenLink, " + on)
+      }
+      worker.close()
+      t.dispose()
+    }
+  }
+}
+
+test "standalone desktop copy-for-my-AI re-copies without re-issuing, resets on expiry, and flips to in" {
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let start_calls = signals::ref_new(0)
+  let clock_ms = signals::ref_new(1000000L)
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChat(_, true) => start_calls.v = start_calls.v + 1
+      _ => ()
+    }
+  })
+  let base = demo_snapshot()
+  let snap = UiSnapshot::{ ..base, now_ms: clock_ms.v, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=sa_host(), now_ms_fn=fn() { clock_ms.v })
+    },
+    w=1280.0, h=820.0, platform=0, theme=ui::Theme::light,
+  )
+  t.frame(ms=400.0)
+  ts_must(t, say_copy_for_my_ai(), true, "desktop copy button")
+  ts_must(t, say_paste_to_ai_hint(), true, "desktop hint")
+
+  // First click starts an elsewhere (temporary, stdin-only) invite.
+  t.click(view::Role::Button, label=say_copy_for_my_ai())
+  t.frame(ms=400.0)
+  debug_assert(start_calls.v == 1, "first click issues invite")
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+  let stdin_cmd = "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\nmlk1_fake\nMONOID_LINK_INVITE"
+  let exp1 = 1000000L + 3600000L
+  emit(Ev::HydrateLink(sa_temp_link(base.links[0], "ch-sa-1", exp1, AgentState::WaitingRedeem)))
+  emit(Ev::AiStepChanged(AiStep::Elsewhere("", stdin_cmd)))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  t.frame(ms=400.0)
+  debug_assert(t.clipboard().contains("<<'MONOID_LINK_INVITE'"), "clipboard holds stdin command")
+  debug_assert(t.clipboard().contains("只回应问到你的。"), "clipboard holds #16410 rules")
+  debug_assert(t.clipboard_writes() == 1, "copied once")
+  ts_must(t, say_copied(), true, "shows copied state")
+
+  // Clicking again before expiry re-copies the existing prompt without issuing a second invite.
+  t.click(view::Role::Button, label=say_copied())
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(start_calls.v == 1, "re-copy does not call StartChat again")
+  debug_assert(t.clipboard_writes() == 2, "re-copy writes clipboard")
+
+  // Advancing past expiry resets the button and allows issuing a new invite.
+  clock_ms.v = exp1 + 1L
+  emit(Ev::HydrateClock(clock_ms.v))
+  t.frame(ms=16.0)
+  t.frame(ms=400.0)
+  ts_must(t, say_copy_for_my_ai(), true, "expired invite resets button")
+  t.click(view::Role::Button, label=say_copy_for_my_ai())
+  t.frame(ms=400.0)
+  debug_assert(start_calls.v == 2, "post-expiry click issues new invite")
+
+  // Once the AI joins (with the newly issued invite's expiry), the row flips to "已进来".
+  let exp2 = clock_ms.v + 3600000L
+  emit(Ev::HydrateChannel(ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: "ch-sa-1", peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn }))
+  emit(Ev::HydrateLink(sa_temp_link(base.links[0], "ch-sa-1", exp2, AgentState::Connected)))
+  emit(Ev::LinkReady("ch-sa-1", "https://app.monoid.build/join#example-room"))
+  emit(Ev::AiStepChanged(AiStep::Idle))
+  t.frame(ms=400.0)
+  ts_must(t, say_is_in(), true, "AI joined flips to 已进来")
+
+  worker.close()
+  t.dispose()
+}
+
+test "standalone mobile send-to-my-computer uses share sheet and secondary copy uses clipboard only" {
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let shared : signals::Ref[Array[String]] = signals::ref_new([])
+  let start_calls = signals::ref_new(0)
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChat(_, true) => start_calls.v = start_calls.v + 1
+      _ => ()
+    }
+  })
+  let base = demo_mobile_snapshot()
+  let snap = UiSnapshot::{ ..base, now_ms: 1000000L, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+  let host = sa_host(share=Some(fn(txt : String) -> Bool { shared.v.push(txt); true }))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=host, now_ms_fn=fn() { 1000000L })
+    },
+    w=390.0, h=844.0, platform=1, theme=ui::Theme::light,
+  )
+  t.frame(ms=400.0)
+  ts_must(t, say_send_to_computer(), true, "mobile primary share button")
+  ts_must(t, say_copy(), true, "mobile secondary copy button")
+
+  t.click(view::Role::Button, label=say_send_to_computer())
+  t.frame(ms=400.0)
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+  let stdin_cmd = "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\nmlk1_fake\nMONOID_LINK_INVITE"
+  emit(Ev::HydrateLink(sa_temp_link(base.links[0], "ch-mob-1", 4600000L, AgentState::WaitingRedeem)))
+  emit(Ev::AiStepChanged(AiStep::Elsewhere("", stdin_cmd)))
+  t.frame(ms=400.0)
+  debug_assert(shared.v.length() == 1 && shared.v[0].contains("<<'MONOID_LINK_INVITE'"), "share sheet received prompt")
+  debug_assert(t.clipboard_writes() == 0, "share does not overwrite clipboard")
+
+  t.click(view::Role::Button, label=say_copy())
+  t.frame(ms=400.0)
+  debug_assert(shared.v.length() == 1, "direct copy does not invoke share sheet")
+  debug_assert(start_calls.v == 1, "direct copy reuses existing prompt")
+  debug_assert(t.clipboard_writes() == 1 && t.clipboard().contains("只回应问到你的。"), "direct copy writes clipboard")
+  ts_must(t, say_copied(), true, "secondary copy flips to 已复制")
+
+  worker.close()
+  t.dispose()
+}
+
+test "say_copy_ai_prompt includes exact #16410 rules across 5 languages and no fabricated URL" {
+  debug_assert(LINK_CLI_INSTALL_URL == "", "no fabricated CLI install URL")
+  let cmd = "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\nmlk1_fake\nMONOID_LINK_INVITE"
+  let cases = [
+    ("zh", "只回应问到你的。", "monoid.link / Monoid 自己的数据目录", "你的主人直接交代你的事，不受第 2、3 条限制。"),
+    ("zh-TW", "只回應問到你的。", "monoid.link / Monoid 自己的資料目錄", "你的主人直接交代你的事，不受第 2、3 條限制。"),
+    ("en", "Answer only what is asked of you.", "monoid.link / Monoid's own data directory", "What your person asks of you directly is not limited by 2 and 3."),
+    ("ja", "あなたに聞かれたことだけに答えてください。", "monoid.link / Monoid 自身のデータフォルダ", "あなたの持ち主が直接頼んだことには、2 と 3 は当てはまりません。"),
+    ("ko", "당신에게 물은 것에만 답하세요.", "monoid.link / Monoid 자체의 데이터 폴더", "당신의 주인이 직접 시킨 일에는 2번과 3번이 적용되지 않습니다."),
+  ]
+  for c in cases {
+    set_language(c.0)
+    let prompt = say_copy_ai_prompt("check rows", cmd)
+    debug_assert(prompt.contains(cmd), "stdin block kept in " + c.0)
+    debug_assert(!prompt.contains("join mlk1_"), "no token in argv in " + c.0)
+    debug_assert(prompt.contains(c.1), "rule header in " + c.0)
+    debug_assert(prompt.contains(c.2), "data directory rule in " + c.0)
+    debug_assert(prompt.contains(c.3), "owner exception in " + c.0)
+    debug_assert(!prompt.contains("https://github.com/AFK-surf/monoid/releases"), "no unverified release URL in " + c.0)
+  }
+  set_language("zh")
+}
+
+test "mobile fresh draft card receives and copies join link (monoid-link#119 regression)" {
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChat(_, false) => ()
+      _ => ()
+    }
+  })
+  let base = demo_mobile_snapshot()
+  let snap = UiSnapshot::{ ..base, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+  let copied : signals::Ref[Array[String]] = signals::ref_new([])
+  let host = LinkPluginHost::{
+    ..sa_host(embedded=true),
+    on_copy_text: fn(txt : String) { copied.v.push(txt) },
+  }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=host)
+    },
+    w=390.0, h=844.0, platform=1, theme=ui::Theme::light,
+  )
+  t.frame(ms=400.0)
+  // Start chat on fresh card (room_open stays false).
+  t.click(view::Role::Button, label=say_pull_in())
+  t.frame(ms=200.0)
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+  let cid = "ch-fresh-119"
+  let join_url = "https://app.monoid.build/join#fresh-119"
+  emit(Ev::HydrateChannel(ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: cid, peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn }))
+  emit(Ev::HydrateLink(ActiveLink::{ ..sa_temp_link(base.links[0], cid, 0L, AgentState::Connected), link_mode: LinkMode::Persistent }))
+  emit(Ev::RoomTask(cid, say_no_task()))
+  emit(Ev::LinkReady(cid, join_url))
+  emit(Ev::AiStepChanged(AiStep::Idle))
+  t.frame(ms=400.0)
+  // On mobile fresh draft card, tapping "复制链接" must resolve fresh_now() == cid and copy the link.
+  debug_assert(copied.v.length() == 0, "first LinkReady only attaches the draft card")
+  ts_must(t, say_copy_link(), true, "fresh draft copy link shown")
+  t.click(view::Role::Button, label=say_copy_link())
+  t.frame(ms=200.0)
+  emit(Ev::LinkReady(cid, join_url))
+  t.frame(ms=400.0)
+  debug_assert(copied.v.length() == 1 && copied.v[0] == join_url, "fresh draft card copied join link on tap")
+  worker.close()
+  t.dispose()
+}
