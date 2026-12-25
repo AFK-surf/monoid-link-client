@@ -264,3 +264,175 @@ test "suite2_all_zero_x25519_pk_part_does_not_block_rotation" {
     _ => debug_assert(false, "suite 1 refuses an all-zero key")
   }
 }
+
+fn s2_ed(sk : Bytes) -> Bytes {
+  match crypto::ed25519_public_key(sk) { Ok(b) => b, Err(e) => panic(crypto::crypto_error_message(e)) }
+}
+
+fn s2_x25519(sk : Bytes) -> Bytes {
+  match crypto::x25519_public_key(sk) { Ok(b) => b, Err(e) => panic(crypto::crypto_error_message(e)) }
+}
+
+fn s2_p256(sk : Bytes) -> Bytes {
+  match crypto::p256_public_key(sk) { Ok(b) => b, Err(e) => panic(crypto::crypto_error_message(e)) }
+}
+
+/// The next entry of a chain, not signed yet, with `device` and nothing else in it.
+fn s2_next(s : PersonChainState, kind : PersonEntryKind, device : Option[PersonDevice], signer_kind : SignerKind, signer_id : String) -> PersonKeyChainEntry {
+  PersonKeyChainEntry::{
+    seq: s.head_seq + 1L, prev_hash: s.head_hash, kind, device, revoked_device_id: None, pk_recovery: None, pk_backup_box: None,
+    signer_kind, signer_id, created_at_ms: 1797866000000L + s.head_seq + 1L, sig: Bytes::new(0),
+  }
+}
+
+test "device_rekey_puts_a_new_box_key_and_nothing_else" {
+  let t0 = 1797866000000L
+  let a_id = "33333333-3333-4333-8333-3333333333a1"
+  let b_id = "33333333-3333-4333-8333-3333333333b2"
+  let (sk_a, sk_b, sk_a_box1, sk_a_box2) = (s2_seed(201), s2_seed(202), s2_seed(203), s2_seed(204))
+  let bk = s2_ok(derive_backup_keys_v1(s2_seed(205)), "bk")
+  let dev_a = PersonDevice::{
+    device_id: a_id, label: "Laptop", platform: Platform::NativeMacos, hw_presence: HwPresence::SecureEnclave, pk_device_sign: s2_ed(sk_a),
+    pk_device_box: s2_x25519(sk_a_box1), pk_approval_p256: s2_p256(s2_seed(206)), added_at_ms: t0,
+  }
+  let dev_b = PersonDevice::{
+    device_id: b_id, label: "Phone", platform: Platform::NativeAndroid, hw_presence: HwPresence::StrongboxTee, pk_device_sign: s2_ed(sk_b),
+    pk_device_box: s2_x25519(s2_seed(207)), pk_approval_p256: s2_p256(s2_seed(208)), added_at_ms: t0 + 1L,
+  }
+  let e0 = s2_ok(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(dev_a), revoked_device_id: None, pk_recovery: Some(bk.pk_recovery),
+    pk_backup_box: Some(bk.pk_backup_box), signer_kind: SignerKind::Device, signer_id: a_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, sk_a), "e0")
+  let s0 = s2_ok(init_person_chain(e0), "s0")
+  let e1 = s2_ok(sign_person_entry(s2_next(s0, PersonEntryKind::DeviceAdd, Some(dev_b), SignerKind::Device, a_id), sk_a), "e1")
+  let s1 = s2_ok(apply_person_entry(s0, e1), "s1")
+  let pk_a2 = s2_ok(box_public_key(sk_a_box2), "pk_a2")
+  let dev_a2 = PersonDevice::{ ..dev_a, pk_device_box: pk_a2 }
+  let e2 = s2_ok(sign_person_entry(s2_next(s1, PersonEntryKind::DeviceRekey, Some(dev_a2), SignerKind::Device, a_id), sk_a), "e2")
+
+  // It goes over the wire and is replayed from there like any other.
+  let raw = s2_ok(person_entry_to_cbor_bytes(e2, true), "enc e2")
+  let back = s2_ok(person_entry_from_cbor_bytes(raw), "dec e2")
+  debug_assert(back.kind.as_str() == "device.rekey", back.kind.as_str())
+  let s2 = s2_ok(replay_person_chain([e0, e1, back]), "s2")
+  debug_assert(s2.head_seq == 2L && ct_bytes_eq(s2.root_id, s0.root_id), "the same person")
+  debug_assert(ct_bytes_eq(s2.pk_recovery, bk.pk_recovery) && ct_bytes_eq(s2.pk_backup_box, bk.pk_backup_box) && s2.recovered_since_seq is None, "the recovery keys stay")
+  debug_assert(s2.devices.length() == 2, "no device more")
+  let now_a = match s2.find_device(a_id) { Some(d) => d, None => panic("device a is gone") }
+  debug_assert(ct_bytes_eq(now_a.device.pk_device_box, pk_a2), "its new key")
+  debug_assert(now_a.added_seq == 0L && !now_a.revoked && now_a.revoked_seq is None, "it is in since the beginning")
+  debug_assert(ct_bytes_eq(now_a.device.pk_device_sign, dev_a.pk_device_sign) && now_a.device.label == "Laptop", "the rest of it stays")
+  let now_b = match s2.find_device(b_id) { Some(d) => d, None => panic("device b is gone") }
+  debug_assert(ct_bytes_eq(now_b.device.pk_device_box, dev_b.pk_device_box), "the other device is left alone")
+  debug_assert(ct_bytes_eq(s1.devices[0].device.pk_device_box, dev_a.pk_device_box), "the state before is left alone")
+
+  // What it signed in a chat before still stands, it signs on, and the next key is sealed to its new one.
+  let ch = "55555555-5555-4555-8555-555555555555"
+  let lin = "11111111-1111-4111-8111-111111111111"
+  let commit = fn(epoch : Int64) -> Option[Bytes] { Some(s2_ok(compute_epoch_key_commit(ch, epoch, s2_seed(210 + epoch.to_int())), "commit")) }
+  let create = s2_ok(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate, epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: s0.root_id,
+    actor_id: a_id, actor_keychain_seq: 1L, payload: RosterPayload::{ ..RosterPayload::empty(), channel_kind: Some(ChannelKind::Chat), epoch_key_commit: commit(1L), member_user_id: Some(lin) },
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, sk_a), "create")
+  let chains = [VerifiedMemberChain::{ user_id: lin, chain: s2 }]
+  let r0 = s2_ok(init_roster(ch, create, chains), "signed before the new key")
+  let admit = s2_ok(sign_roster_entry(RosterEntry::{
+    channel_id: ch, roster_seq: 1L, prev_hash: r0.head_hash, kind: RosterEntryKind::AgentAdmit, epoch_id: 2L, actor_kind: RosterActorKind::Device, actor_root_id: s0.root_id,
+    actor_id: a_id, actor_keychain_seq: 2L, payload: RosterPayload::{
+      ..RosterPayload::empty(), epoch_key_commit: commit(2L), link_id: Some("66666666-6666-4666-8666-666666666661"), pk_agent_sign: Some(s2_ed(s2_seed(211))),
+      pk_agent_box: Some(s2_ok(box_public_key(s2_seed(212)), "agent pk")), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), expires_at_ms: Some(0L),
+    },
+    created_at_ms: t0 + 3L, sig: Bytes::new(0),
+  }, sk_a), "admit")
+  let r1 = s2_ok(apply_roster_entry(r0, admit, chains), "signed after it")
+  let k = s2_seed(213)
+  let recipients = s2_ok(derive_epoch_recipients(r1, chains, t0), "recipients")
+  let rands : Array[Bytes] = []
+  for i in 0..<recipients.length() { rands.push(s2_rand64(220 + i)) }
+  let mut sealed_to_a = 0
+  for b in s2_ok(seal_epoch_boxes_for_recipients(ch, 2L, recipients, k, rands, 1), "boxes") {
+    if b.recipient_id == "dev:" + a_id {
+      sealed_to_a = sealed_to_a + 1
+      debug_assert(b.suite_id == 2 && ct_bytes_eq(s2_ok(open_epoch_box(b, sk_a_box2, pk_a2), "open with the new key"), k), "opened with the new key")
+      debug_assert(open_epoch_box(b, sk_a_box1, dev_a.pk_device_box) is Err(_), "the old one opens nothing new")
+    }
+  }
+  debug_assert(sealed_to_a == 1, "one box for the device")
+
+  // Once more, within the same suite.
+  let dev_a3 = PersonDevice::{ ..dev_a, pk_device_box: s2_ok(box_public_key(s2_seed(214)), "pk_a3") }
+  let e3 = s2_ok(sign_person_entry(s2_next(s2, PersonEntryKind::DeviceRekey, Some(dev_a3), SignerKind::Device, a_id), sk_a), "e3")
+  let s3 = s2_ok(apply_person_entry(s2, e3), "a new key of the same suite")
+  debug_assert(ct_bytes_eq(s3.devices[0].device.pk_device_box, dev_a3.pk_device_box), "the third key")
+}
+
+test "device_rekey_refuses_every_other_change" {
+  let t0 = 1797866000000L
+  let a_id = "33333333-3333-4333-8333-3333333333a1"
+  let b_id = "33333333-3333-4333-8333-3333333333b2"
+  let (sk_a, sk_b) = (s2_seed(231), s2_seed(232))
+  let bk = s2_ok(derive_backup_keys(s2_seed(233)), "bk")
+  let pk_a = s2_ok(box_public_key(s2_seed(234)), "pk_a")
+  let dev_a = PersonDevice::{
+    device_id: a_id, label: "Laptop", platform: Platform::NativeMacos, hw_presence: HwPresence::SecureEnclave, pk_device_sign: s2_ed(sk_a), pk_device_box: pk_a,
+    pk_approval_p256: s2_p256(s2_seed(235)), added_at_ms: t0,
+  }
+  let dev_b = PersonDevice::{ ..dev_a, device_id: b_id, label: "Phone", pk_device_sign: s2_ed(sk_b), pk_device_box: s2_x25519(s2_seed(236)) }
+  let e0 = s2_ok(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(dev_a), revoked_device_id: None, pk_recovery: Some(bk.pk_recovery),
+    pk_backup_box: Some(bk.pk_backup_box), signer_kind: SignerKind::Device, signer_id: a_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, sk_a), "e0")
+  let s0 = s2_ok(init_person_chain(e0), "s0")
+  let s1 = s2_ok(apply_person_entry(s0, s2_ok(sign_person_entry(s2_next(s0, PersonEntryKind::DeviceAdd, Some(dev_b), SignerKind::Device, a_id), sk_a), "e1")), "s1")
+  let pk_new = s2_ok(box_public_key(s2_seed(237)), "pk_new")
+  let good = s2_next(s1, PersonEntryKind::DeviceRekey, Some(PersonDevice::{ ..dev_a, pk_device_box: pk_new }), SignerKind::Device, a_id)
+  let said = fn(entry : PersonKeyChainEntry, sk : Bytes) -> CoreError {
+    match apply_person_entry(s1, s2_ok(sign_person_entry(entry, sk), "sign")) { Err(e) => e, Ok(_) => panic("a key replacement that has to be refused was taken") }
+  }
+  debug_assert(apply_person_entry(s1, s2_ok(sign_person_entry(good, sk_a), "good")) is Ok(_), "what is refused below is refused for the one thing changed in it")
+
+  // By nobody but the device itself.
+  debug_assert(said(PersonKeyChainEntry::{ ..good, signer_id: b_id }, sk_b) is CoreError::UnauthorizedSigner(_), "by another device")
+  debug_assert(said(PersonKeyChainEntry::{ ..good, signer_kind: SignerKind::Recovery, signer_id: "recovery" }, bk.sk_recovery_seed) is CoreError::UnauthorizedSigner(_), "by the recovery key")
+  debug_assert(said(good, sk_b) is CoreError::InvalidSignature(_), "in the name of the device")
+  let unknown = PersonDevice::{ ..dev_a, device_id: "33333333-3333-4333-8333-3333333333c3", pk_device_box: pk_new }
+  debug_assert(said(PersonKeyChainEntry::{ ..good, device: Some(unknown) }, sk_a) is CoreError::UnauthorizedSigner(_), "for a device that is not there")
+  let bk2 = s2_ok(derive_backup_keys(s2_seed(238)), "bk2")
+  let revoke = PersonKeyChainEntry::{
+    ..s2_next(s1, PersonEntryKind::DeviceRevoke, None, SignerKind::Device, a_id), revoked_device_id: Some(b_id), pk_recovery: Some(bk2.pk_recovery), pk_backup_box: Some(bk2.pk_backup_box),
+  }
+  let s2 = s2_ok(apply_person_entry(s1, s2_ok(sign_person_entry(revoke, sk_a), "revoke")), "b is out")
+  let too_late = s2_next(s2, PersonEntryKind::DeviceRekey, Some(PersonDevice::{ ..dev_b, pk_device_box: pk_new }), SignerKind::Device, b_id)
+  debug_assert(apply_person_entry(s2, s2_ok(sign_person_entry(too_late, sk_b), "too late")) is Err(CoreError::DeviceRevoked(_)), "a device that is out stays out")
+
+  // Nothing else of the device, and nothing beside it.
+  for wrong in [
+    PersonDevice::{ ..dev_a, pk_device_box: pk_new, label: "Desk" },
+    PersonDevice::{ ..dev_a, pk_device_box: pk_new, platform: Platform::Web },
+    PersonDevice::{ ..dev_a, pk_device_box: pk_new, hw_presence: HwPresence::None },
+    PersonDevice::{ ..dev_a, pk_device_box: pk_new, pk_device_sign: dev_b.pk_device_sign },
+    PersonDevice::{ ..dev_a, pk_device_box: pk_new, pk_approval_p256: s2_p256(s2_seed(239)) },
+    PersonDevice::{ ..dev_a, pk_device_box: pk_new, added_at_ms: t0 + 1L },
+    // (the key it has, and one of the suite before)
+    dev_a,
+    PersonDevice::{ ..dev_a, pk_device_box: s2_x25519(s2_seed(240)) },
+  ] {
+    debug_assert(said(PersonKeyChainEntry::{ ..good, device: Some(wrong) }, sk_a) is CoreError::InvalidInput(_), "a device changed in more, or in nothing, or back")
+  }
+  for wrong in [
+    PersonKeyChainEntry::{ ..good, device: None },
+    PersonKeyChainEntry::{ ..good, revoked_device_id: Some(b_id) },
+    PersonKeyChainEntry::{ ..good, pk_recovery: Some(bk2.pk_recovery) },
+    PersonKeyChainEntry::{ ..good, pk_backup_box: Some(bk2.pk_backup_box) },
+  ] {
+    debug_assert(said(wrong, sk_a) is CoreError::InvalidInput(_), "a field too many, or none")
+  }
+
+  // A key that cannot be used, and one only a newer version knows.
+  let mut broken = pk_new.slice(0, pk_new.length())
+  broken[0] = 0x01.to_byte()
+  broken[1] = ((broken[1].to_int() & 0xf0) | 0x0d).to_byte()
+  debug_assert(said(PersonKeyChainEntry::{ ..good, device: Some(PersonDevice::{ ..dev_a, pk_device_box: broken }) }, sk_a) is CoreError::HpkeFailure(_), "a broken key")
+  debug_assert(said(PersonKeyChainEntry::{ ..good, device: Some(PersonDevice::{ ..dev_a, pk_device_box: Bytes::new(1600) }) }, sk_a) is CoreError::UnknownKind(_), "a key of a later suite asks for an update")
+}
