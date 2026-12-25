@@ -1,0 +1,1266 @@
+// Pure unit tests covering all 4 P1 review fixes and P2 helpers in `link_web_runtime`.
+
+import "base64"
+import "crypto"
+import "json"
+import "link_core"
+import "link_ui"
+
+fn must_crypto[T](r : Result[T, crypto::CryptoError], msg : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(msg + ": " + crypto::crypto_error_message(e))
+  }
+}
+
+fn must_core[T](r : Result[T, link_core::CoreError], msg : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(msg + ": " + link_core::core_error_message(e))
+  }
+}
+
+fn must_str[T](r : Result[T, String], msg : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(msg + ": " + e)
+  }
+}
+
+fn must_some[T](o : Option[T], msg : String) -> T {
+  match o {
+    Some(v) => v
+    None => panic(msg)
+  }
+}
+
+fn mk_seed(tag : Int) -> Bytes {
+  let b = Bytes::new(32)
+  for i in 0..<32 {
+    b[i] = ((tag * 37 + i * 13 + 7) & 0xff).to_byte()
+  }
+  b
+}
+
+fn mk_chain(user_id : String, device_id : String, tag : Int, now_ms : Int64) -> (link_core::PersonChainState, Bytes, Bytes) {
+  let _ = user_id
+  let ed_sk = mk_seed(tag)
+  let ed_pk = must_crypto(crypto::ed25519_public_key(ed_sk), "ed25519 pk")
+  let box_sk = mk_seed(tag + 10)
+  let box_pk = must_core(link_core::box_public_key(box_sk), "xwing pk")
+  let p256_sk = mk_seed(tag + 20)
+  let p256_pk = must_crypto(crypto::p256_public_key(p256_sk), "p256 pk")
+  let backup = must_core(link_core::derive_backup_keys(mk_seed(tag + 30)), "backup keys")
+  let dev = link_core::PersonDevice::{
+    device_id,
+    label: "Web browser",
+    platform: link_core::Platform::Web,
+    hw_presence: link_core::HwPresence::None,
+    pk_device_sign: ed_pk,
+    pk_device_box: box_pk,
+    pk_approval_p256: p256_pk,
+    added_at_ms: now_ms,
+  }
+  let unsigned = link_core::PersonKeyChainEntry::{
+    seq: 0L,
+    prev_hash: Bytes::new(32),
+    kind: link_core::PersonEntryKind::Genesis,
+    device: Some(dev),
+    revoked_device_id: None,
+    pk_recovery: Some(backup.pk_recovery),
+    pk_backup_box: Some(backup.pk_backup_box),
+    signer_kind: link_core::SignerKind::Device,
+    signer_id: device_id,
+    created_at_ms: now_ms,
+    sig: Bytes::new(64),
+  }
+  let signed = must_core(link_core::sign_person_entry(unsigned, ed_sk), "sign person entry")
+  let chain = must_core(link_core::init_person_chain(signed), "init person chain")
+  (chain, ed_sk, ed_pk)
+}
+
+fn build_two_member_roster_with_agents() -> (
+  String,
+  link_core::RosterState,
+  Array[Bytes],
+  Array[link_core::VerifiedMemberChain],
+  link_core::PersonChainState,
+  link_core::PersonChainState,
+  Bytes,
+  Bytes,
+  Bytes,
+  String,
+  String,
+  String,
+  Array[json::Json],
+) {
+  let cid = "11111111-2222-4333-8444-555555555555"
+  let now = 1700000000000L
+  let my_uid = "00000000-0000-4000-8000-000000000001"
+  let peer_uid = "00000000-0000-4000-8000-000000000002"
+  let my_dev = "00000000-0000-4000-8000-000000000101"
+  let peer_dev = "00000000-0000-4000-8000-000000000102"
+  let (my_chain, my_sk, _) = mk_chain(my_uid, my_dev, 1, now)
+  let (peer_chain, peer_sk, _) = mk_chain(peer_uid, peer_dev, 2, now)
+  let chains = [
+    link_core::VerifiedMemberChain::{ user_id: my_uid, chain: my_chain },
+    link_core::VerifiedMemberChain::{ user_id: peer_uid, chain: peer_chain },
+  ]
+  let k1 = mk_seed(101)
+  let c1 = must_core(link_core::compute_epoch_key_commit(cid, 1L, k1), "c1")
+  let e0 = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 0L,
+    prev_hash: Bytes::new(32),
+    kind: link_core::RosterEntryKind::ChannelCreate,
+    epoch_id: 1L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: my_chain.root_id,
+    actor_id: my_dev,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      channel_kind: Some(link_core::ChannelKind::Chat),
+      epoch_key_commit: Some(c1),
+      member_user_id: Some(my_uid),
+      member_root_id: Some(my_chain.root_id),
+    },
+    created_at_ms: now,
+    sig: Bytes::new(64),
+  }, my_sk), "sign e0")
+  let mut rs = must_core(link_core::init_roster(cid, e0, chains), "init roster")
+  let h0 = must_core(link_core::roster_entry_hash(e0), "h0")
+
+  let k2 = mk_seed(102)
+  let c2 = must_core(link_core::compute_epoch_key_commit(cid, 2L, k2), "c2")
+  let e1 = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 1L,
+    prev_hash: rs.head_hash,
+    kind: link_core::RosterEntryKind::MemberAdd,
+    epoch_id: 2L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: my_chain.root_id,
+    actor_id: my_dev,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      epoch_key_commit: Some(c2),
+      member_user_id: Some(peer_uid),
+      member_root_id: Some(peer_chain.root_id),
+      anchor_seq: Some(0L),
+      anchor_msg_hash: Some(Bytes::new(32)),
+    },
+    created_at_ms: now + 10L,
+    sig: Bytes::new(64),
+  }, my_sk), "sign e1")
+  rs = must_core(link_core::apply_roster_entry(rs, e1, chains), "apply e1")
+  let h1 = must_core(link_core::roster_entry_hash(e1), "h1")
+
+  let ag_my_sk = mk_seed(201)
+  let ag_my_pk = must_crypto(crypto::ed25519_public_key(ag_my_sk), "ag_my pk")
+  let ag_my_box = must_core(link_core::box_public_key(mk_seed(202)), "ag_my box")
+  let ag_peer_pk = must_crypto(crypto::ed25519_public_key(mk_seed(203)), "ag_peer pk")
+  let ag_peer_box = must_core(link_core::box_public_key(mk_seed(204)), "ag_peer box")
+  let ag_spoof_pk = must_crypto(crypto::ed25519_public_key(mk_seed(205)), "ag_spoof pk")
+  let ag_spoof_box = must_core(link_core::box_public_key(mk_seed(206)), "ag_spoof box")
+
+  let lid_my = "00000000-0000-4000-8000-000000000201"
+  let lid_peer = "00000000-0000-4000-8000-000000000202"
+  let lid_spoof = "00000000-0000-4000-8000-000000000203"
+
+  // My AI admitted by me claiming inviter = me.
+  let e2 = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 2L,
+    prev_hash: rs.head_hash,
+    kind: link_core::RosterEntryKind::AgentAdmit,
+    epoch_id: 3L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: my_chain.root_id,
+    actor_id: my_dev,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid, 3L, mk_seed(103)), "c3")),
+      link_id: Some(lid_my),
+      pk_agent_sign: Some(ag_my_pk),
+      pk_agent_box: Some(ag_my_box),
+      inviter_root_id: Some(my_chain.root_id),
+      anchor_seq: Some(0L),
+      anchor_msg_hash: Some(Bytes::new(32)),
+      expires_at_ms: Some(now + 86400000L),
+    },
+    created_at_ms: now + 20L,
+    sig: Bytes::new(64),
+  }, my_sk), "sign e2")
+  rs = must_core(link_core::apply_roster_entry(rs, e2, chains), "apply e2")
+  let h2 = must_core(link_core::roster_entry_hash(e2), "h2")
+
+  // Peer AI admitted by peer claiming inviter = peer.
+  let e3 = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 3L,
+    prev_hash: rs.head_hash,
+    kind: link_core::RosterEntryKind::AgentAdmit,
+    epoch_id: 4L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: peer_chain.root_id,
+    actor_id: peer_dev,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid, 4L, mk_seed(104)), "c4")),
+      link_id: Some(lid_peer),
+      pk_agent_sign: Some(ag_peer_pk),
+      pk_agent_box: Some(ag_peer_box),
+      inviter_root_id: Some(peer_chain.root_id),
+      anchor_seq: Some(0L),
+      anchor_msg_hash: Some(Bytes::new(32)),
+      expires_at_ms: Some(now + 86400000L),
+    },
+    created_at_ms: now + 30L,
+    sig: Bytes::new(64),
+  }, peer_sk), "sign e3")
+  rs = must_core(link_core::apply_roster_entry(rs, e3, chains), "apply e3")
+  let h3 = must_core(link_core::roster_entry_hash(e3), "h3")
+
+  // Spoofed AI: admitted by peer, falsely claiming inviter = my_root!
+  let e4 = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 4L,
+    prev_hash: rs.head_hash,
+    kind: link_core::RosterEntryKind::AgentAdmit,
+    epoch_id: 5L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: peer_chain.root_id,
+    actor_id: peer_dev,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid, 5L, mk_seed(105)), "c5")),
+      link_id: Some(lid_spoof),
+      pk_agent_sign: Some(ag_spoof_pk),
+      pk_agent_box: Some(ag_spoof_box),
+      inviter_root_id: Some(my_chain.root_id),
+      anchor_seq: Some(0L),
+      anchor_msg_hash: Some(Bytes::new(32)),
+      expires_at_ms: Some(now + 86400000L),
+    },
+    created_at_ms: now + 40L,
+    sig: Bytes::new(64),
+  }, peer_sk), "sign e4")
+  rs = must_core(link_core::apply_roster_entry(rs, e4, chains), "apply e4")
+  let h4 = must_core(link_core::roster_entry_hash(e4), "h4")
+
+  let to_json = fn(e : link_core::RosterEntry) -> json::Json {
+    let raw = must_core(link_core::roster_entry_to_cbor_bytes(e, true), "entry cbor")
+    json::Json::obj([("entry_b64", json::Json::str(base64::url_encode_no_pad(raw)))])
+  }
+  (
+    cid,
+    rs,
+    [h0, h1, h2, h3, h4],
+    chains,
+    my_chain,
+    peer_chain,
+    my_sk,
+    peer_sk,
+    k1,
+    lid_my,
+    lid_peer,
+    lid_spoof,
+    [to_json(e0), to_json(e1), to_json(e2), to_json(e3), to_json(e4)],
+  )
+}
+
+test "p1_1_agent_attribution_and_chain_checks" {
+  let (cid, rs, hashes, _chains, my_chain, peer_chain, _my_sk, _peer_sk, _k1, lid_my, lid_peer, lid_spoof, _entries_json) =
+    build_two_member_roster_with_agents()
+  let people = build_room_people(rs, my_chain.root_id, "Lin", "00000000-0000-4000-8000-000000000002", "Maya")
+  let ais = build_room_ais(rs, people, my_chain.root_id)
+
+  // My AI -> MyAgent, from_me = true
+  let inner_my = link_core::EnvelopeInner::{
+    proto_v: link_core::proto_version,
+    channel_id: cid,
+    epoch_id: 3L,
+    roster_head_hash: hashes[2],
+    prev_channel_msg_hash: Bytes::new(32),
+    sender_kind: link_core::SenderKind::Agent,
+    sender_root_id: my_chain.root_id,
+    sender_id: lid_my,
+    via_link_id: Some(lid_my),
+    sender_seq: 1L,
+    client_msg_id: "m1",
+    msg_type: link_core::MsgType::Text,
+    body_json: "{\"kind\":\"message\",\"text\":\"hi\"}",
+    created_at_ms: 1700000000100L,
+    sig: Bytes::new(64),
+  }
+  let attr_my = resolve_msg_attribution(inner_my, ais, people, my_chain.root_id, "我的 Claude")
+  debug_assert(attr_my.speaker_role == link_ui::SpeakerRole::MyAgent, "my ai must be MyAgent")
+  debug_assert(attr_my.from_me, "my ai must have from_me=true")
+  debug_assert(attr_my.who.is_me(), "my ai owner must be me")
+  debug_assert(attr_my.ai_label == "Claude", "my ai label must strip owner claim")
+
+  // Peer AI -> PeerAgent, from_me = false, owner = Maya
+  let inner_peer = link_core::EnvelopeInner::{ ..inner_my, sender_id: lid_peer, via_link_id: Some(lid_peer), sender_root_id: peer_chain.root_id }
+  let attr_peer = resolve_msg_attribution(inner_peer, ais, people, my_chain.root_id, "Codex")
+  debug_assert(attr_peer.speaker_role == link_ui::SpeakerRole::PeerAgent, "peer ai must be PeerAgent")
+  debug_assert(!attr_peer.from_me, "peer ai must have from_me=false")
+  debug_assert(attr_peer.owner_known, "peer ai owner must be known")
+  debug_assert(attr_peer.owner_name == "Maya", "peer ai owner must be Maya")
+
+  // Spoofed AI (admitted_by != inviter): MUST NOT claim MyAgent or any owner, and anyone may remove it.
+  let inner_spoof = link_core::EnvelopeInner::{ ..inner_my, sender_id: lid_spoof, via_link_id: Some(lid_spoof) }
+  let attr_spoof = resolve_msg_attribution(inner_spoof, ais, people, my_chain.root_id, "Claude")
+  debug_assert(attr_spoof.speaker_role == link_ui::SpeakerRole::PeerAgent, "spoofed ai must not be MyAgent")
+  debug_assert(!attr_spoof.from_me, "spoofed ai must have from_me=false")
+  debug_assert(!attr_spoof.owner_known, "spoofed ai must have unknown owner")
+  let spoof_ai = must_some(find_room_ai(ais, lid_spoof), "spoof ai present")
+  debug_assert(spoof_ai.may_remove, "anyone may remove spoofed ai")
+  debug_assert(!spoof_ai.owned, "spoofed ai must be unowned")
+
+  // Chain checks: valid head/prev pass; forged roster_head_hash, prev_channel_msg_hash, and seq gap (even without baseline) fail!
+  let prev1 = sha256_bytes("msg1".to_bytes())
+  debug_assert(check_msg_chain_link(1L, 1L, false, Bytes::new(32), Bytes::new(32), hashes, hashes[2]) is Ok(_), "seq 1 valid")
+  debug_assert(check_msg_chain_link(2L, 2L, true, prev1, prev1, hashes, hashes[3]) is Ok(_), "seq 2 valid")
+  debug_assert(check_msg_chain_link(3L, 2L, true, prev1, prev1, hashes, hashes[3]) is Err(_), "seq gap (1->3) must fail")
+  debug_assert(check_msg_chain_link(3L, 2L, false, Bytes::new(0), Bytes::new(32), hashes, hashes[3]) is Err(_), "seq gap without baseline must fail")
+  debug_assert(check_msg_chain_link(2L, 2L, true, prev1, mk_seed(99), hashes, hashes[3]) is Err(_), "bad prev_channel_msg_hash rejected")
+  debug_assert(check_msg_chain_link(2L, 2L, true, prev1, prev1, hashes, mk_seed(98)) is Err(_), "unknown roster_head_hash rejected")
+  debug_assert(check_msg_chain_link(1L, 1L, false, Bytes::new(32), mk_seed(97), hashes, hashes[2]) is Err(_), "nonzero seq1 prev rejected")
+}
+
+test "p1_2_epoch_key_commit_and_chat_end_from_roster" {
+  let (cid, rs, _hashes, chains, my_chain, peer_chain, _my_sk, peer_sk, k1, _lid_my, _lid_peer, _lid_spoof, entries_json) =
+    build_two_member_roster_with_agents()
+  let people = build_room_people(rs, my_chain.root_id, "Lin", "00000000-0000-4000-8000-000000000002", "Maya")
+
+  // Valid key matches epoch 1 commit; forged key and missing commit fail.
+  debug_assert(verify_and_check_epoch_key(cid, 1L, k1, rs) is Ok(_), "valid epoch key accepted")
+  debug_assert(verify_and_check_epoch_key(cid, 1L, mk_seed(250), rs) is Err(_), "forged epoch key rejected")
+  debug_assert(verify_and_check_epoch_key(cid, 99L, k1, rs) is Err(_), "missing commit rejected")
+
+  // Active chat -> GoesOn
+  debug_assert(derive_chat_end(rs, entries_json, people, my_chain.root_id, 1700000000500L) == link_ui::ChatEnd::GoesOn, "active chat goes on")
+
+  // Peer leaves via signed MemberRemove -> PersonLeft
+  let leave_k = mk_seed(106)
+  let leave_entry = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: rs.roster_seq + 1L,
+    prev_hash: rs.head_hash,
+    kind: link_core::RosterEntryKind::MemberRemove,
+    epoch_id: rs.current_epoch + 1L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: peer_chain.root_id,
+    actor_id: "00000000-0000-4000-8000-000000000102",
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid, rs.current_epoch + 1L, leave_k), "leave commit")),
+      member_user_id: Some("00000000-0000-4000-8000-000000000002"),
+      member_root_id: Some(peer_chain.root_id),
+      anchor_seq: Some(0L),
+      anchor_msg_hash: Some(Bytes::new(32)),
+    },
+    created_at_ms: 1700000000600L,
+    sig: Bytes::new(64),
+  }, peer_sk), "sign leave")
+  let rs_after_leave = must_core(link_core::apply_roster_entry(rs, leave_entry, chains), "apply leave")
+  let leave_raw = must_core(link_core::roster_entry_to_cbor_bytes(leave_entry, true), "leave cbor")
+  entries_json.push(json::Json::obj([("entry_b64", json::Json::str(base64::url_encode_no_pad(leave_raw)))]))
+  let people_after = build_room_people(rs_after_leave, my_chain.root_id, "Lin", "00000000-0000-4000-8000-000000000002", "Maya")
+  match derive_chat_end(rs_after_leave, entries_json, people_after, my_chain.root_id, 1700000000700L) {
+    link_ui::ChatEnd::PersonLeft(_) => ()
+    _ => panic("expected PersonLeft")
+  }
+  // From peer's perspective, self-remove -> ILeft
+  debug_assert(derive_chat_end(rs_after_leave, entries_json, people_after, peer_chain.root_id, 1700000000700L) == link_ui::ChatEnd::ILeft, "self leave must be ILeft")
+
+  // Departed peer is missing from `members_meta` and roster JSON rows omit top-level `member_user_id`;
+  // `collect_roster_member_uids` must still extract the peer's uid from signed `entry_b64` (and `extra_uid`).
+  let info_after_leave = json::Json::obj([
+    ("members_meta", json::Json::arr([
+      json::Json::obj([("user_id", json::Json::str("00000000-0000-4000-8000-000000000001"))]),
+    ])),
+  ])
+  let uids_from_cbor = collect_roster_member_uids("00000000-0000-4000-8000-000000000001", "", info_after_leave, entries_json)
+  debug_assert(uids_from_cbor.length() == 2, "must recover departed peer uid from entry_b64")
+  debug_assert(uids_from_cbor[0] == "00000000-0000-4000-8000-000000000001", "my uid first")
+  debug_assert(uids_from_cbor[1] == "00000000-0000-4000-8000-000000000002", "departed peer uid from entry_b64")
+  let uids_with_extra = collect_roster_member_uids("00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000001", json::Json::null(), [])
+  debug_assert(uids_with_extra.length() == 2 && uids_with_extra[1] == "00000000-0000-4000-8000-000000000001", "extra_uid kept when creator left")
+}
+
+test "p1_3_signed_agent_kick_epoch_rotate_and_self_leave" {
+  let (cid, rs, _hashes, chains, my_chain, _peer_chain, my_sk, _peer_sk, _k1, lid_my, lid_peer, _lid_spoof, _entries_json) =
+    build_two_member_roster_with_agents()
+  let now = 1700000001000L
+
+  // 1. AgentKick excludes kicked agent from rotated epoch recipients.
+  let (kick_entry, _kh, rs_kicked, kick_recips) = must_str(build_signed_roster_change(
+    cid,
+    rs,
+    chains,
+    RosterChangeKind::RemoveAi(lid_my),
+    "00000000-0000-4000-8000-000000000101",
+    my_chain.root_id,
+    0L,
+    my_sk,
+    mk_seed(111),
+    0L,
+    Bytes::new(32),
+    now,
+  ), "agent kick")
+  debug_assert(kick_entry.kind == link_core::RosterEntryKind::AgentKick, "expected AgentKick")
+  for rec in kick_recips {
+    debug_assert(rec.recipient_id != "agent:" + lid_my, "kicked agent must not get epoch key")
+  }
+
+  // 2. EpochRotate (withdraw unredeemed invite) advances epoch cleanly.
+  let (rot_entry, _rh, rs_rot, _rot_recips) = must_str(build_signed_roster_change(
+    cid,
+    rs_kicked,
+    chains,
+    RosterChangeKind::WithdrawInvite("00000000-0000-4000-8000-000000000299"),
+    "00000000-0000-4000-8000-000000000101",
+    my_chain.root_id,
+    0L,
+    my_sk,
+    mk_seed(112),
+    0L,
+    Bytes::new(32),
+    now + 10L,
+  ), "withdraw invite")
+  debug_assert(rot_entry.kind == link_core::RosterEntryKind::EpochRotate, "expected EpochRotate")
+  debug_assert(rs_rot.current_epoch == rs_kicked.current_epoch + 1L, "epoch must advance")
+
+  // 3. MemberRemove (self-leave) drops leaver AND drops remaining agent when chat ends.
+  let (rm_entry, _rmh, rs_left, leave_recips) = must_str(build_signed_roster_change(
+    cid,
+    rs_rot,
+    chains,
+    RosterChangeKind::RemovePerson("00000000-0000-4000-8000-000000000001", my_chain.root_id),
+    "00000000-0000-4000-8000-000000000101",
+    my_chain.root_id,
+    0L,
+    my_sk,
+    mk_seed(113),
+    0L,
+    Bytes::new(32),
+    now + 20L,
+  ), "self leave")
+  debug_assert(rm_entry.kind == link_core::RosterEntryKind::MemberRemove, "expected MemberRemove")
+  debug_assert(!is_root_member_here(rs_left, my_chain.root_id), "leaver must be out")
+  let mut saw_peer_ai = false
+  for rec in leave_recips {
+    debug_assert(rec.recipient_id != "dev:00000000-0000-4000-8000-000000000101", "leaver device excluded")
+    debug_assert(rec.recipient_id != "backup:00000000-0000-4000-8000-000000000001", "leaver backup excluded")
+    debug_assert(rec.recipient_id != "agent:" + lid_my, "leaver agent excluded")
+    if rec.recipient_id == "agent:" + lid_peer {
+      saw_peer_ai = true
+    }
+  }
+  debug_assert(!saw_peer_ai, "remaining agent excluded when chat ends")
+}
+
+test "p1_4_state_corrupt_json_fails_closed" {
+  debug_assert(WebState::from_json_str("") is Ok(_), "empty string is fresh store")
+  debug_assert(WebState::from_json_str("{not-valid-json") is Err(_), "corrupt json rejected")
+  debug_assert(WebState::from_json_str("[]") is Err(_), "non-object json rejected")
+  debug_assert(WebState::from_json_str("{\"v\":99}") is Err(_), "unknown version rejected")
+}
+
+test "p2_join_prefix_pagination_and_ws_backoff" {
+  let h = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  debug_assert(extract_join_hash("https://app.monoid.build/join#" + h) == Some(h), "app join prefix")
+  debug_assert(extract_join_hash("https://monoid.link/join#" + h) == Some(h), "web join prefix")
+  debug_assert(extract_join_hash("https://evil.example/join#" + h) is None, "foreign prefix rejected")
+  debug_assert(extract_join_hash("https://monoid.link/join#") is None, "empty hash rejected")
+
+  debug_assert(next_page_cursor(true, 100, 0L, 100L) == Some(100L), "next page advances")
+  debug_assert(next_page_cursor(false, 100, 0L, 100L) is None, "has_more=false stops")
+  debug_assert(next_page_cursor(true, 0, 100L, 100L) is None, "empty page stops")
+  debug_assert(next_page_cursor(true, 10, 100L, 100L) is None, "non-advancing cursor stops")
+
+  debug_assert(build_ws_backoff_ms(0) == 1000, "backoff 0")
+  debug_assert(build_ws_backoff_ms(1) == 2000, "backoff 1")
+  debug_assert(build_ws_backoff_ms(4) == 16000, "backoff 4")
+  debug_assert(build_ws_backoff_ms(5) == 30000, "backoff 5")
+  debug_assert(build_ws_backoff_ms(12) == 30000, "backoff cap")
+}
+
+test "p0_1_agent_admit_and_pin_verification" {
+  let (cid, rs, _hashes, chains, my_chain, _peer_chain, my_sk, _peer_sk, _k1, _lid_my, _lid_peer, _lid_spoof, _entries_json) =
+    build_two_member_roster_with_agents()
+  let now = 1700000002000L
+  let lid_new = "00000000-0000-4000-8000-000000000301"
+  let invite_secret = mk_seed(77)
+  let invite_seed = must_core(link_core::derive_invite_seed(invite_secret), "invite seed")
+  let pk_invite = must_crypto(crypto::ed25519_public_key(invite_seed), "pk_invite")
+  let ag_sk = mk_seed(78)
+  let ag_pk_sign = must_crypto(crypto::ed25519_public_key(ag_sk), "ag_pk_sign")
+  let ag_pk_box = must_core(link_core::box_public_key(mk_seed(79)), "ag_pk_box")
+  let ag_old_pk_box = must_crypto(crypto::x25519_public_key(mk_seed(79)), "ag_old_pk_box")
+
+  let del = must_core(link_core::sign_agent_delegation(link_core::AgentDelegation::{
+    channel_id: cid,
+    link_id: lid_new,
+    agent_id: "00000000-0000-4000-8000-000000000399",
+    pk_agent_sign: ag_pk_sign,
+    pk_agent_box: ag_pk_box,
+    created_at_ms: now,
+    sig: Bytes::new(64),
+  }, invite_seed), "sign delegation")
+  let del_cbor = must_core(link_core::agent_delegation_to_cbor_bytes(del, true), "delegation cbor")
+  let del_b64 = base64::url_encode_no_pad(del_cbor)
+  let del_sig_b64 = base64::url_encode_no_pad(del.sig)
+
+  // Persistent invite pin verifies cleanly and rejects relay tampering.
+  let pin_perm = PendingInvite::{
+    link_id: lid_new,
+    channel_id: cid,
+    pk_invite_b64: base64::url_encode_no_pad(pk_invite),
+    link_mode: "persistent",
+    agent_label: "AI",
+    expires_at_ms: 0L,
+    wait_stopped: false,
+  }
+  let end_perm = must_str(verify_pinned_redeem_delegation(
+    pin_perm, cid, lid_new, "persistent", 0L, ag_pk_sign, ag_pk_box, del_b64, del_sig_b64, now,
+  ), "valid persistent pin")
+  debug_assert(end_perm == 0L, "persistent end must be 0")
+  debug_assert(verify_pinned_redeem_delegation(
+    pin_perm, cid, lid_new, "temporary", 0L, ag_pk_sign, ag_pk_box, del_b64, del_sig_b64, now,
+  ) is Err(_), "tampered link_mode rejected")
+  debug_assert(verify_pinned_redeem_delegation(
+    pin_perm, cid, lid_new, "persistent", now + 1000L, ag_pk_sign, ag_pk_box, del_b64, del_sig_b64, now,
+  ) is Err(_), "tampered persistent expiry rejected")
+  debug_assert(verify_pinned_redeem_delegation(
+    pin_perm, cid, lid_new, "persistent", 0L, mk_seed(91), ag_pk_box, del_b64, del_sig_b64, now,
+  ) is Err(_), "swapped agent key rejected")
+
+  // Expired temporary invite pin must be refused.
+  let pin_exp = PendingInvite::{ ..pin_perm, link_mode: "temporary", expires_at_ms: now - 1L }
+  debug_assert(verify_pinned_redeem_delegation(
+    pin_exp, cid, lid_new, "temporary", now - 1L, ag_pk_sign, ag_pk_box, del_b64, del_sig_b64, now,
+  ) is Err(_), "expired invite refused")
+
+  // Suite 1 (32-byte X25519) AI box key must be rejected with AI_KEY_TOO_OLD.
+  let del_old = must_core(link_core::sign_agent_delegation(link_core::AgentDelegation::{
+    channel_id: cid,
+    link_id: lid_new,
+    agent_id: "00000000-0000-4000-8000-000000000398",
+    pk_agent_sign: ag_pk_sign,
+    pk_agent_box: ag_old_pk_box,
+    created_at_ms: now,
+    sig: Bytes::new(64),
+  }, invite_seed), "sign old delegation")
+  let del_old_b64 = base64::url_encode_no_pad(must_core(link_core::agent_delegation_to_cbor_bytes(del_old, true), "old del cbor"))
+  let del_old_sig_b64 = base64::url_encode_no_pad(del_old.sig)
+  debug_assert(verify_pinned_redeem_delegation(
+    pin_perm, cid, lid_new, "persistent", 0L, ag_pk_sign, ag_old_pk_box, del_old_b64, del_old_sig_b64, now,
+  ) == Err("AI_KEY_TOO_OLD"), "suite 1 AI refused at pin verify")
+  debug_assert(build_signed_agent_admit(
+    cid, rs, chains, "00000000-0000-4000-8000-000000000303",
+    ag_pk_sign, ag_old_pk_box, my_chain.root_id, 0L,
+    "00000000-0000-4000-8000-000000000101", my_chain.root_id, 0L, my_sk, mk_seed(142), 0L, Bytes::new(32), now,
+  ) is Err(_), "suite 1 AI refused at admit build")
+
+  // Valid admit entry sets inviter_root_id == actor_root_id and seals new epoch box to the new AI.
+  let (admit_entry, _ah, next_rs, recips) = must_str(build_signed_agent_admit(
+    cid,
+    rs,
+    chains,
+    lid_new,
+    ag_pk_sign,
+    ag_pk_box,
+    my_chain.root_id,
+    end_perm,
+    "00000000-0000-4000-8000-000000000101",
+    my_chain.root_id,
+    0L,
+    my_sk,
+    mk_seed(140),
+    0L,
+    Bytes::new(32),
+    now,
+  ), "build_signed_agent_admit")
+  debug_assert(admit_entry.kind == link_core::RosterEntryKind::AgentAdmit, "expected AgentAdmit")
+  debug_assert(next_rs.current_epoch == rs.current_epoch + 1L, "epoch advances")
+  let inv_root = must_some(admit_entry.payload.inviter_root_id, "inviter_root_id set")
+  debug_assert(link_core::ct_bytes_eq(inv_root, admit_entry.actor_root_id), "inviter_root_id == actor_root_id")
+  let mut saw_new_ai = false
+  for rec in recips {
+    if rec.recipient_id == "agent:" + lid_new {
+      saw_new_ai = true
+    }
+  }
+  debug_assert(saw_new_ai, "new AI must receive epoch box")
+
+  // Expired temp admit refused inside build_signed_agent_admit too.
+  debug_assert(build_signed_agent_admit(
+    cid,
+    rs,
+    chains,
+    "00000000-0000-4000-8000-000000000302",
+    ag_pk_sign,
+    ag_pk_box,
+    my_chain.root_id,
+    now - 10L,
+    "00000000-0000-4000-8000-000000000101",
+    my_chain.root_id,
+    0L,
+    my_sk,
+    mk_seed(141),
+    0L,
+    Bytes::new(32),
+    now,
+  ) is Err(_), "expired admit refused")
+
+  // PendingInvite round-trips in WebState JSON (v2 only; v1 rejected).
+  let st = WebState::empty()
+  st.upsert_pending_invite(pin_perm)
+  let decoded = must_str(WebState::from_json_str(st.to_json_str()), "state roundtrip")
+  debug_assert(decoded.find_pending_invite(lid_new) is Some(_), "pending invite persisted")
+  debug_assert(WebState::from_json_str("{\"v\":1}") is Err(_), "v1 state rejected")
+  let empty_v2 = must_str(WebState::from_json_str("{\"v\":2}"), "v2 empty defaults")
+  debug_assert(empty_v2.pending_invites.length() == 0, "v2 defaults pending_invites to []")
+}
+
+test "p0_2_web_join_link_prefix_and_roundtrip" {
+  let sec = mk_seed(88)
+  let prod_url = must_str(encode_web_join_link("https://monoid.link", sec), "prod web join link")
+  let pfx = "https://monoid.link/join#"
+  debug_assert(prod_url.length() > pfx.length() && prod_url.slice(0, pfx.length()) == pfx, "prod link uses monoid.link")
+  let h_prod = must_some(extract_join_hash(prod_url), "extract prod hash")
+  let dec_prod = match base64::url_decode_no_pad(h_prod) {
+    Ok(b) => b
+    Err(_) => panic("dec prod")
+  }
+  debug_assert(link_core::ct_bytes_eq(dec_prod, sec), "prod hash roundtrips")
+
+  // Unknown/foreign origin falls back to https://monoid.link/join#
+  let fallback_url = must_str(encode_web_join_link("https://evil.example", sec), "fallback link")
+  debug_assert(fallback_url == prod_url, "foreign origin falls back to prod prefix")
+
+  // Local loopback origin stays usable for dual-browser E2E
+  let local_origin = "http://127.0.0.1:54321"
+  let local_url = must_str(encode_web_join_link(local_origin, sec), "local web join link")
+  debug_assert(local_url == local_origin + "/join#" + h_prod, "local link uses loopback origin")
+  debug_assert(extract_join_hash_with_origin(local_url, local_origin) == Some(h_prod), "extract accepts loopback origin")
+  debug_assert(extract_join_hash_with_origin(local_url, "https://monoid.link") is None, "loopback rejected under prod origin")
+}
+
+test "p0_3_guest_auth_body_schema_matches_server_125" {
+  let pk = base64::url_encode_no_pad(mk_seed(77))
+  let lk = base64::url_encode_no_pad(mk_seed(99))
+
+  let full = match json::parse(build_guest_auth_body(pk, "Lin", lk)) {
+    Ok(v) => v
+    Err(_) => panic("parse full")
+  }
+  debug_assert(full.get_str("pk_device_sign") == Some(pk), "pk_device_sign required")
+  debug_assert(full.get_str("display_name") == Some("Lin"), "display_name included when set")
+  debug_assert(full.get_str("lookup_key_b64") == Some(lk), "lookup_key_b64 field name required")
+  debug_assert(full.get_str("lookup_key") is None, "legacy lookup_key must not be sent")
+
+  let minimal = match json::parse(build_guest_auth_body(pk, "", "")) {
+    Ok(v) => v
+    Err(_) => panic("parse minimal")
+  }
+  debug_assert(minimal.get_str("pk_device_sign") == Some(pk), "pk_device_sign always present")
+  debug_assert(minimal.get_str("display_name") is None, "empty display_name omitted")
+  debug_assert(minimal.get_str("lookup_key_b64") is None, "empty lookup_key_b64 omitted")
+  debug_assert(minimal.get_str("lookup_key") is None, "legacy lookup_key omitted")
+}
+
+test "clear_local_chats_withdraws_local_pin_without_owner_user_id" {
+  let my_uid = "00000000-0000-4000-8000-000000000001"
+  let other_uid = "00000000-0000-4000-8000-000000000002"
+  // Real server LinkView omits owner_user_id; local pending invite pin proves ownership.
+  debug_assert(should_withdraw_link_on_clear(true, "", my_uid, true), "withdraw pinned invite when owner_user_id omitted")
+  debug_assert(!should_withdraw_link_on_clear(true, "", my_uid, false), "do not withdraw unowned invite without pin")
+  debug_assert(should_withdraw_link_on_clear(true, my_uid, my_uid, false), "withdraw when owner_user_id matches")
+  debug_assert(!should_withdraw_link_on_clear(true, other_uid, my_uid, false), "do not withdraw peer invite")
+  debug_assert(!should_withdraw_link_on_clear(false, my_uid, my_uid, true), "never withdraw already closed/active roster link")
+  debug_assert(!should_withdraw_link_on_clear(true, "", "", false), "empty ids must not match")
+}
+
+test "suite2_box_too_old_human_messages_never_leak_legacy_labels" {
+  let me_uid = "00000000-0000-4000-8000-000000000001"
+  let peer_uid = "00000000-0000-4000-8000-000000000002"
+  let anon_uid = "00000000-0000-4000-8000-000000000003"
+  let me_dev = "10000000-0000-4000-8000-000000000001"
+  let peer_dev = "10000000-0000-4000-8000-000000000002"
+  let anon_dev = "10000000-0000-4000-8000-000000000003"
+  let (me_chain, _me_sk, _me_pk) = mk_chain(me_uid, me_dev, 1, 1700000000000L)
+  let (peer_chain, _peer_sk, _peer_pk) = mk_chain(peer_uid, peer_dev, 2, 1700000000000L)
+  let (anon_chain, _anon_sk, _anon_pk) = mk_chain(anon_uid, anon_dev, 3, 1700000000000L)
+  let rs = link_core::RosterState::{
+    channel_id: "33333333-3333-4333-8333-333333333333",
+    channel_kind: link_core::ChannelKind::Chat,
+    roster_seq: 0L,
+    head_hash: Bytes::new(32),
+    creator_root_id: me_chain.root_id,
+    current_epoch: 1L,
+    epoch_commits: [],
+    members: [],
+    member_history: [
+      link_core::RosterMemberHistory::{ user_id: me_uid, root_id: me_chain.root_id, added_epoch: 1L, removed_epoch: None },
+      link_core::RosterMemberHistory::{ user_id: peer_uid, root_id: peer_chain.root_id, added_epoch: 1L, removed_epoch: None },
+      link_core::RosterMemberHistory::{ user_id: anon_uid, root_id: anon_chain.root_id, added_epoch: 1L, removed_epoch: None },
+    ],
+    app_binding: None,
+    agents: [
+      link_core::RosterAgent::{
+        link_id: "l-peer-ai",
+        pk_agent_sign: mk_seed(41),
+        pk_agent_box: mk_seed(42),
+        inviter_root_id: peer_chain.root_id,
+        admitted_by_root_id: peer_chain.root_id,
+        anchor_seq: 0L,
+        anchor_msg_hash: Bytes::new(32),
+        admitted_epoch: 1L,
+        kicked_epoch: None,
+        expires_at_ms: 0L,
+        kicked: false,
+      },
+      link_core::RosterAgent::{
+        link_id: "l-spoof-ai",
+        pk_agent_sign: mk_seed(45),
+        pk_agent_box: mk_seed(46),
+        inviter_root_id: peer_chain.root_id,
+        admitted_by_root_id: anon_chain.root_id,
+        anchor_seq: 0L,
+        anchor_msg_hash: Bytes::new(32),
+        admitted_epoch: 1L,
+        kicked_epoch: None,
+        expires_at_ms: 0L,
+        kicked: false,
+      },
+      link_core::RosterAgent::{
+        link_id: "l-anon-ai",
+        pk_agent_sign: mk_seed(43),
+        pk_agent_box: mk_seed(44),
+        inviter_root_id: anon_chain.root_id,
+        admitted_by_root_id: anon_chain.root_id,
+        anchor_seq: 0L,
+        anchor_msg_hash: Bytes::new(32),
+        admitted_epoch: 1L,
+        kicked_epoch: None,
+        expires_at_ms: 0L,
+        kicked: false,
+      },
+    ],
+    member_keychain_seqs: [],
+    join_link: None,
+  }
+  let chains = [
+    link_core::VerifiedMemberChain::{ user_id: me_uid, chain: me_chain },
+    link_core::VerifiedMemberChain::{ user_id: peer_uid, chain: peer_chain },
+    link_core::VerifiedMemberChain::{ user_id: anon_uid, chain: anon_chain },
+  ]
+  let people = [
+    RoomPersonWeb::{ user_id: me_uid, root_id: me_chain.root_id, said: "Lin", here: true, me: true },
+    RoomPersonWeb::{ user_id: peer_uid, root_id: peer_chain.root_id, said: "Maya", here: true, me: false },
+    RoomPersonWeb::{ user_id: anon_uid, root_id: anon_chain.root_id, said: "", here: true, me: false },
+  ]
+  debug_assert(describe_old_box_recipient("dev:" + me_dev, rs, chains, people) == "你的这台设备版本太旧，不支持后量子加密，请升级后再试。", "my dev")
+  debug_assert(describe_old_box_recipient("dev:" + peer_dev, rs, chains, people) == "Maya 的设备版本太旧，不支持后量子加密，请对方升级后再试。", "named peer dev")
+  debug_assert(describe_old_box_recipient("dev:" + anon_dev, rs, chains, people) == "对方的设备版本太旧，不支持后量子加密，请对方升级后再试。", "unnamed peer dev")
+  debug_assert(describe_old_box_recipient("agent:l-peer-ai", rs, chains, people) == "Maya 的 AI 版本太旧，不支持后量子加密，请升级后再试。", "named peer ai")
+  debug_assert(describe_old_box_recipient("agent:l-spoof-ai", rs, chains, people) == "对方的 AI 版本太旧，不支持后量子加密，请升级后再试。", "spoofed inviter must not blame Maya")
+  debug_assert(describe_old_box_recipient("agent:l-anon-ai", rs, chains, people) == "对方的 AI 版本太旧，不支持后量子加密，请升级后再试。", "unnamed peer ai")
+  debug_assert(describe_old_box_recipient("backup:11111111-1111-4111-8111-111111111111", rs, chains, people) == "恢复密钥版本太旧，不支持后量子加密，请升级后重新生成。", "backup")
+  let wrapped = BOX_KEY_TOO_OLD_PREFIX + "Maya 的设备版本太旧"
+  debug_assert(strip_box_too_old_prefix(wrapped) == Some("Maya 的设备版本太旧"), "strip prefix")
+  debug_assert(strip_box_too_old_prefix("plain error") is None, "non-prefixed unchanged")
+}
+
+test "p0_2_anchored_replay_rejects_all_4_forged_rosters" {
+  let (cid, _rs, hashes, chains, my_chain, peer_chain, _my_sk, peer_sk, _k1, _lid_my, _lid_peer, _lid_spoof, entries_json) =
+    build_two_member_roster_with_agents()
+
+  // 1. Honest extension passes when anchored at seq 1.
+  let ok_bundle = must_str(replay_roster_json_anchored(
+    cid, entries_json, chains, my_chain.root_id, 1L, hashes[1],
+  ), "honest extension must pass")
+  debug_assert(ok_bundle.roster.roster_seq == 4L, "expected seq 4")
+
+  // 2. Replaced creator root rejected (even without local head).
+  debug_assert(replay_roster_json_anchored(
+    cid, entries_json, chains, peer_chain.root_id, 0L, Bytes::new(0),
+  ) is Err(_), "replaced creator root must fail")
+
+  // 3. Truncated roster rejected.
+  let short_entries = [entries_json[0], entries_json[1]]
+  debug_assert(replay_roster_json_anchored(
+    cid, short_entries, chains, my_chain.root_id, 3L, hashes[3],
+  ) is Err(_), "truncated roster must fail")
+
+  // 4. Same-length fork rejected (hash mismatch at local_seq).
+  debug_assert(replay_roster_json_anchored(
+    cid, entries_json, chains, my_chain.root_id, 2L, mk_seed(222),
+  ) is Err(_), "same-length fork must fail")
+
+  // 5. Longer unchained history signed by peer genesis rejected.
+  let now = 1700000005000L
+  let alt_e0 = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 0L,
+    prev_hash: Bytes::new(32),
+    kind: link_core::RosterEntryKind::ChannelCreate,
+    epoch_id: 1L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: peer_chain.root_id,
+    actor_id: "00000000-0000-4000-8000-000000000102",
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      channel_kind: Some(link_core::ChannelKind::Chat),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid, 1L, mk_seed(230)), "alt c1")),
+      member_user_id: Some("00000000-0000-4000-8000-000000000002"),
+      member_root_id: Some(peer_chain.root_id),
+    },
+    created_at_ms: now,
+    sig: Bytes::new(64),
+  }, peer_sk), "sign alt e0")
+  let mut alt_rs = must_core(link_core::init_roster(cid, alt_e0, chains), "init alt roster")
+  let alt_entries : Array[json::Json] = [
+    json::Json::obj([("entry_b64", json::Json::str(base64::url_encode_no_pad(must_core(link_core::roster_entry_to_cbor_bytes(alt_e0, true), "alt e0 cbor"))))]),
+  ]
+  for step in 1..<6 {
+    let seq_i = step.to_int64()
+    let ep_i = seq_i + 1L
+    let rot = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+      channel_id: cid,
+      roster_seq: seq_i,
+      prev_hash: alt_rs.head_hash,
+      kind: link_core::RosterEntryKind::EpochRotate,
+      epoch_id: ep_i,
+      actor_kind: link_core::RosterActorKind::Device,
+      actor_root_id: peer_chain.root_id,
+      actor_id: "00000000-0000-4000-8000-000000000102",
+      actor_keychain_seq: 0L,
+      payload: link_core::RosterPayload::{
+        ..link_core::RosterPayload::empty(),
+        epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid, ep_i, mk_seed(230 + step)), "alt rot commit")),
+        anchor_seq: Some(0L),
+        anchor_msg_hash: Some(Bytes::new(32)),
+      },
+      created_at_ms: now + seq_i * 10L,
+      sig: Bytes::new(64),
+    }, peer_sk), "sign alt rot")
+    alt_rs = must_core(link_core::apply_roster_entry(alt_rs, rot, chains), "apply alt rot")
+    alt_entries.push(json::Json::obj([("entry_b64", json::Json::str(base64::url_encode_no_pad(must_core(link_core::roster_entry_to_cbor_bytes(rot, true), "alt rot cbor"))))]))
+  }
+  debug_assert(replay_roster_json_anchored(
+    cid, alt_entries, chains, my_chain.root_id, 2L, hashes[2],
+  ) is Err(_), "longer unchained history must fail")
+  // Even with empty creator root, anchored local_head catches the unchained longer history.
+  debug_assert(replay_roster_json_anchored(
+    cid, alt_entries, chains, Bytes::new(0), 2L, hashes[2],
+  ) is Err(_), "longer unchained history must fail by local head")
+}
+
+test "p0_3_classify_envelope_step_all_outcomes" {
+  let h0 = mk_seed(11)
+  let h1 = mk_seed(12)
+  let rhead = mk_seed(21)
+  let unknown_head = mk_seed(22)
+  let heads = [rhead]
+
+  debug_assert(classify_envelope_step(
+    2L, 2L, true, h0, true, false, true, true, true, heads, rhead, false, h0, true, "",
+  ) == EnvelopeStepAction::SkipAlreadyRead, "skip already read")
+
+  debug_assert(classify_envelope_step(
+    2L, 1L, true, h0, false, true, false, false, false, heads, rhead, false, Bytes::new(0), false, "",
+  ) == EnvelopeStepAction::NeedKeyRetry, "transient missing key stops")
+
+  match classify_envelope_step(
+    2L, 1L, true, h0, false, false, false, false, false, heads, rhead, false, Bytes::new(0), false, "",
+  ) {
+    EnvelopeStepAction::UnreadAdvance(false, _) => ()
+    _ => panic("permanent missing key must UnreadAdvance without doubt")
+  }
+
+  // Next message after UnreadAdvance (have_baseline=false) must be accepted cleanly when seq matches expected,
+  // and MUST still flag seq gap when seq > expected!
+  debug_assert(classify_envelope_step(
+    3L, 2L, false, Bytes::new(0), true, false, true, true, true, heads, rhead, false, h1, true, "",
+  ) == EnvelopeStepAction::Accept(true, false, ""), "seq 3 after unread advance accepted cleanly")
+  match classify_envelope_step(
+    5L, 2L, false, Bytes::new(0), true, false, true, true, true, heads, rhead, false, h1, true, "",
+  ) {
+    EnvelopeStepAction::Accept(true, true, _) => ()
+    _ => panic("seq gap without baseline must flag doubt_order")
+  }
+  match classify_envelope_step(
+    2L, 0L, false, Bytes::new(0), true, false, true, true, true, heads, rhead, false, h1, true, "",
+  ) {
+    EnvelopeStepAction::Accept(true, true, _) => ()
+    _ => panic("missing seq 1 at start must flag doubt_order")
+  }
+
+  match classify_envelope_step(
+    2L, 1L, true, h0, true, false, false, false, false, heads, rhead, false, Bytes::new(0), false, "",
+  ) {
+    EnvelopeStepAction::UnreadAdvance(false, _) => ()
+    _ => panic("decrypt failure must UnreadAdvance")
+  }
+
+  debug_assert(classify_envelope_step(
+    2L, 1L, true, h0, true, false, true, true, true, heads, unknown_head, false, h0, true, "",
+  ) == EnvelopeStepAction::NeedRosterRefetch, "unknown roster head triggers single refetch")
+
+  match classify_envelope_step(
+    2L, 1L, true, h0, true, false, true, true, true, heads, unknown_head, true, h0, true, "",
+  ) {
+    EnvelopeStepAction::UnreadAdvance(false, _) => ()
+    _ => panic("unknown roster head after refetch must UnreadAdvance")
+  }
+
+  match classify_envelope_step(
+    4L, 2L, true, h0, true, false, true, true, true, heads, rhead, false, h0, true, "",
+  ) {
+    EnvelopeStepAction::Accept(true, true, _) => ()
+    _ => panic("seq gap must flag doubt_order")
+  }
+
+  match classify_envelope_step(
+    2L, 1L, true, h0, true, false, true, true, true, heads, rhead, false, h1, true, "",
+  ) {
+    EnvelopeStepAction::Accept(true, true, _) => ()
+    _ => panic("prev hash mismatch must flag doubt_order")
+  }
+
+  match classify_envelope_step(
+    1L, 0L, false, Bytes::new(0), true, false, true, true, true, heads, rhead, false, h0, true, "",
+  ) {
+    EnvelopeStepAction::Accept(true, true, _) => ()
+    _ => panic("seq 1 nonzero prev hash must flag doubt_order")
+  }
+
+  match classify_envelope_step(
+    2L, 1L, true, h0, true, false, true, true, true, heads, rhead, false, h0, false, "bad sig",
+  ) {
+    EnvelopeStepAction::Accept(false, true, _) => ()
+    _ => panic("bad sig must downgrade sig_ok and flag doubt")
+  }
+}
+
+test "p1_signed_peer_name_and_join_secret_gate" {
+  let cid = "44444444-2222-4333-8444-555555555555"
+  let now = 1700000003000L
+  let my_uid = "00000000-0000-4000-8000-000000000011"
+  let peer_uid = "00000000-0000-4000-8000-000000000012"
+  let my_dev = "00000000-0000-4000-8000-000000000111"
+  let peer_dev = "00000000-0000-4000-8000-000000000112"
+  let (my_chain, my_sk, _) = mk_chain(my_uid, my_dev, 31, now)
+  let (peer_chain, peer_sk, _) = mk_chain(peer_uid, peer_dev, 32, now)
+  let chains = [
+    link_core::VerifiedMemberChain::{ user_id: my_uid, chain: my_chain },
+    link_core::VerifiedMemberChain::{ user_id: peer_uid, chain: peer_chain },
+  ]
+  let e0 = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 0L,
+    prev_hash: Bytes::new(32),
+    kind: link_core::RosterEntryKind::ChannelCreate,
+    epoch_id: 1L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: my_chain.root_id,
+    actor_id: my_dev,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      channel_kind: Some(link_core::ChannelKind::Chat),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid, 1L, mk_seed(151)), "jc1")),
+      member_user_id: Some(my_uid),
+      member_root_id: Some(my_chain.root_id),
+    },
+    created_at_ms: now,
+    sig: Bytes::new(64),
+  }, my_sk), "sign jc e0")
+  let rs0 = must_core(link_core::init_roster(cid, e0, chains), "init jc")
+  debug_assert(!signed_peer_joined(rs0, my_chain.root_id), "no peer before join")
+
+  let join_id = "00000000-0000-4000-8000-000000000401"
+  let join_seed = mk_seed(152)
+  let jc1_key = mk_seed(151)
+  let jc2_key = mk_seed(153)
+  let wrap_nonce = Bytes::new(24)
+  for i in 0..<24 { wrap_nonce[i] = (i + 3).to_byte() }
+  let wrap_nonce2 = Bytes::new(24)
+  for i in 0..<24 { wrap_nonce2[i] = (i + 7).to_byte() }
+  let card_key_seed = mk_seed(156)
+  let e1 = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 1L,
+    prev_hash: rs0.head_hash,
+    kind: link_core::RosterEntryKind::JoinOpen,
+    epoch_id: 1L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: my_chain.root_id,
+    actor_id: my_dev,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      join_id: Some(join_id),
+      pk_join: Some(must_crypto(crypto::ed25519_public_key(join_seed), "pk_join")),
+      card_hash: Some(mk_seed(154)),
+      card_key_box: Some(must_core(link_core::seal_join_card_key(jc1_key, cid, 1L, join_id, wrap_nonce, card_key_seed), "wrap card key")),
+      expires_at_ms: Some(now + 86400000L),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid, 1L, jc1_key), "open c1")),
+    },
+    created_at_ms: now + 5L,
+    sig: Bytes::new(64),
+  }, my_sk), "sign open")
+  let rs1 = must_core(link_core::apply_roster_entry(rs0, e1, chains), "apply open")
+  let join_sig = must_core(link_core::sign_member_join(join_seed, cid, join_id, peer_uid, peer_chain.root_id), "sign member join proof")
+  let e2 = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 2L,
+    prev_hash: rs1.head_hash,
+    kind: link_core::RosterEntryKind::MemberJoin,
+    epoch_id: 2L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: peer_chain.root_id,
+    actor_id: peer_dev,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      join_id: Some(join_id),
+      member_user_id: Some(peer_uid),
+      member_root_id: Some(peer_chain.root_id),
+      member_name: Some("Maya"),
+      join_sig: Some(join_sig),
+      card_key_box: Some(must_core(link_core::seal_join_card_key(jc2_key, cid, 2L, join_id, wrap_nonce2, card_key_seed), "wrap card key 2")),
+      anchor_seq: Some(0L),
+      anchor_msg_hash: Some(Bytes::new(32)),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid, 2L, jc2_key), "jc2")),
+    },
+    created_at_ms: now + 10L,
+    sig: Bytes::new(64),
+  }, peer_sk), "sign member join")
+  let rs2 = must_core(link_core::apply_roster_entry(rs1, e2, chains), "apply member join")
+  let to_json = fn(e : link_core::RosterEntry) -> json::Json {
+    json::Json::obj([("entry_b64", json::Json::str(base64::url_encode_no_pad(must_core(link_core::roster_entry_to_cbor_bytes(e, true), "cbor"))))])
+  }
+  debug_assert(signed_peer_joined(rs2, my_chain.root_id), "peer joined after MemberJoin")
+  let (puid, proot, pname, joined) = signed_peer_info_from_roster(rs2, [to_json(e0), to_json(e1), to_json(e2)], my_chain.root_id)
+  debug_assert(joined, "joined true")
+  debug_assert(puid == peer_uid, "peer uid from roster")
+  debug_assert(link_core::ct_bytes_eq(proot, peer_chain.root_id), "peer root from roster")
+  debug_assert(pname == "Maya", "signed peer name from MemberJoin")
+}
+
+test "p1_go_on_preserves_remove_vs_leave" {
+  debug_assert(choose_go_on_op("") == PendingRoomOp::None, "empty -> none")
+  debug_assert(choose_go_on_op("leave") == PendingRoomOp::Leave, "leave")
+  debug_assert(choose_go_on_op("remove:u-2") == PendingRoomOp::Remove("u-2"), "remove preserves uid")
+  debug_assert(choose_go_on_op("remove:") == PendingRoomOp::None, "empty remove uid rejected")
+  debug_assert(choose_go_on_op("other") == PendingRoomOp::None, "unknown op ignored")
+}
+
+test "p1_ws_auth_expired_close_detection" {
+  debug_assert(is_ws_auth_expired_close(4401, ""), "4401")
+  debug_assert(is_ws_auth_expired_close(4001, ""), "4001")
+  debug_assert(is_ws_auth_expired_close(4003, ""), "4003")
+  debug_assert(is_ws_auth_expired_close(1000, "AUTH_EXPIRED"), "auth_expired")
+  debug_assert(is_ws_auth_expired_close(1000, "token_expired"), "token_expired")
+  debug_assert(is_ws_auth_expired_close(1000, "unauthorized"), "unauthorized")
+  debug_assert(is_ws_auth_expired_close(1000, "Invalid_Token"), "invalid_token")
+  debug_assert(!is_ws_auth_expired_close(1000, ""), "normal close")
+  debug_assert(!is_ws_auth_expired_close(1006, "network reset"), "network reset")
+  debug_assert(!is_ws_auth_expired_close(1013, "try again later"), "try again later")
+}
+
+test "p1_state_unsent_unread_and_lookup_hash_roundtrip" {
+  let st = WebState::empty()
+  st.channels.push(StoredChannel::{
+    channel_id: "c-1",
+    title: "",
+    task: "t",
+    for_join_link: true,
+    join_secret_b64: "",
+    join_lookup_hash_b64: "LOOKUPHASH123",
+    made_by_me: true,
+    creator_root_id_b64: "ROOT123",
+    peer_user_id: "",
+    peer_name: "",
+    peer_root_id_b64: "",
+    peer_account_type: "",
+    roster_seq: 1L,
+    roster_head_b64: "HEAD",
+    verified_roster_heads_b64: ["HEAD"],
+    current_epoch: 1L,
+    join_epoch: 1L,
+    epoch_keys: [],
+    last_seq: 2L,
+    last_msg_hash_b64: "",
+    sender_seq: 1L,
+    over: false,
+    over_reason: "",
+    over_by_name: "",
+    over_who_name: "",
+    pending_op: "remove:u-2",
+  })
+  st.messages.push(StoredMsg::{
+    channel_id: "c-1",
+    seq: 2L,
+    epoch_id: 1L,
+    sender_kind: "human",
+    sender_id: "",
+    sender_name: "",
+    from_me: false,
+    speaker_role: "system",
+    owner_known: false,
+    owner_name: "",
+    agent_label: "",
+    body: "",
+    sent_at_ms: 0L,
+    client_msg_id: "cmid-unread",
+    msg_hash_b64: "",
+    is_unread: true,
+  })
+  st.upsert_unsent(StoredUnsent::new("c-1", "r-1", "hello", "cmid-1", 1700000000000L, "waits_for_peer", "peer"))
+  st.upsert_unsent(StoredUnsent::new("c-1", "r-2", "world", "cmid-2", 1700000000001L, "waits_for_net", "offline"))
+  let dec = must_str(WebState::from_json_str(st.to_json_str()), "roundtrip")
+  let ch = must_some(dec.find_channel("c-1"), "channel present")
+  debug_assert(ch.join_lookup_hash_b64 == "LOOKUPHASH123", "lookup hash roundtrip")
+  debug_assert(ch.creator_root_id_b64 == "ROOT123", "creator root roundtrip")
+  debug_assert(ch.pending_op == "remove:u-2", "pending_op roundtrip")
+  debug_assert(dec.messages.length() == 1 && dec.messages[0].is_unread, "is_unread roundtrip")
+  let u = must_some(dec.find_unsent("c-1", "r-1"), "unsent roundtrip")
+  debug_assert(u.client_msg_id == "cmid-1" && u.state_wire == "waits_for_peer" && u.why_code == "peer", "unsent fields roundtrip")
+  debug_assert(dec.unsent.length() == 2 && dec.unsent[0].req_id == "r-1" && dec.unsent[1].req_id == "r-2", "unsent FIFO order roundtrip")
+  debug_assert(WebState::from_json_str("{\"v\":1,\"channels\":[{\"channel_id\":\"c-old\"}]}") is Err(_), "v1 state rejected")
+  let v2_min = must_str(WebState::from_json_str("{\"v\":2,\"channels\":[{\"channel_id\":\"c-old\"}],\"messages\":[{\"channel_id\":\"c-old\",\"seq\":1}]}"), "v2 minimal defaults")
+  let old_ch = must_some(v2_min.find_channel("c-old"), "v2 ch")
+  debug_assert(old_ch.join_lookup_hash_b64 == "" && old_ch.pending_op == "" && !v2_min.messages[0].is_unread && v2_min.unsent.length() == 0, "v2 defaults clean")
+}
+
+test "build_ws_ping_frame matches native protocol shape" {
+  let frame = build_ws_ping_frame(1700000123456L)
+  let j = must_str(json_parse(frame), "parse ping frame")
+  debug_assert(j.get_i64("v").unwrap_or(0L) == 1L, "ping v == 1")
+  debug_assert(j.get_str("type").unwrap_or("") == "ping", "ping type == ping")
+  debug_assert(j.get_i64("ts_ms").unwrap_or(0L) == 1700000123456L, "ping ts_ms roundtrip")
+  debug_assert(STORE_CORRUPT_NOTICE.contains("打不开这个浏览器里的聊天"), "store corrupt wording")
+  debug_assert(!STORE_CORRUPT_NOTICE.contains("浏览器站点设置"), "no browser site settings guidance")
+}
+
+test "item1_outbox_classify_boot_waiters_and_fifo" {
+  debug_assert(classify_send_http_failure(409, "{\"error\":\"waiting_for_peer\"}") == SendHttpFailAction::WaitForPeer, "409 waiting_for_peer")
+  debug_assert(classify_send_http_failure(409, "{\"error\":\"peer_gone\"}") == SendHttpFailAction::NotSentPeerGone, "409 peer_gone")
+  debug_assert(classify_send_http_failure(409, "{\"error\":\"idempotency_conflict\"}") == SendHttpFailAction::SyncAndCheckDuplicate, "409 idempotency_conflict")
+  debug_assert(classify_send_http_failure(409, "{\"error\":\"epoch_mismatch\"}") == SendHttpFailAction::RetryAfterSync, "409 other")
+  debug_assert(classify_send_http_failure(0, "{\"error\":\"http_open_failed\"}") == SendHttpFailAction::WaitForNet, "0 http_open_failed")
+  debug_assert(classify_send_http_failure(0, "{\"error\":\"pop_sign_failed\"}") == SendHttpFailAction::NotSentHard, "0 pop_sign_failed")
+  debug_assert(classify_send_http_failure(0, "timeout") == SendHttpFailAction::UnsureMayBeThere, "0 timeout")
+  debug_assert(classify_send_http_failure(401, "") == SendHttpFailAction::UnsureMayBeThere, "401 unsure")
+  debug_assert(classify_send_http_failure(429, "") == SendHttpFailAction::UnsureMayBeThere, "429 unsure")
+  debug_assert(classify_send_http_failure(503, "") == SendHttpFailAction::UnsureMayBeThere, "503 unsure")
+  debug_assert(classify_send_http_failure(400, "{\"error\":\"bad_request\"}") == SendHttpFailAction::NotSentHard, "400 hard")
+
+  let st = WebState::empty()
+  let u1 = StoredUnsent::new("c1", "r1", "first", "m1", 10L, "sending", "")
+  u1.may_be_there = true
+  let u2 = StoredUnsent::new("c1", "r2", "second", "m2", 20L, "sending", "")
+  let u3 = StoredUnsent::new("c2", "r3", "third", "m3", 30L, "waits_for_peer", "peer")
+  st.upsert_unsent(u1)
+  st.upsert_unsent(u2)
+  st.upsert_unsent(u3)
+  debug_assert(normalize_unsent_for_boot(st.unsent), "boot normalize changed")
+  debug_assert(st.unsent[0].state_wire == "unsure", "sending+may_be_there -> unsure")
+  debug_assert(st.unsent[1].state_wire == "waits_for_net", "sending+!may_be_there -> waits_for_net")
+  debug_assert(st.unsent[2].state_wire == "waits_for_peer", "waits_for_peer kept")
+
+  debug_assert(release_peer_waiters(st.unsent, "c2", 999L), "release c2 peer waiters")
+  debug_assert(st.unsent[2].state_wire == "waits_for_net" && st.unsent[2].let_go_ms == 999L, "c2 released with timestamp")
+
+  // Order-preserving remove_unsent and remove_unsent_by_client_msg_id
+  st.remove_unsent("c1", "r1")
+  debug_assert(st.unsent.length() == 2 && st.unsent[0].req_id == "r2" && st.unsent[1].req_id == "r3", "FIFO remove_unsent")
+  let rem = must_some(st.remove_unsent_by_client_msg_id("c1", "m2"), "remove by client_msg_id")
+  debug_assert(rem.req_id == "r2" && st.unsent.length() == 1 && st.unsent[0].req_id == "r3", "FIFO remove by cmid")
+
+  // next_unsent_drain_index: peer-waiter blocks only its own channel; not_sent skipped unless manual
+  let q : Array[StoredUnsent] = [
+    StoredUnsent::new("cA", "a1", "hi", "ma1", 1L, "waits_for_peer", "peer"),
+    StoredUnsent::new("cA", "a2", "after", "ma2", 2L, "waits_for_net", ""),
+    StoredUnsent::new("cB", "b1", "hard", "mb1", 3L, "not_sent", "again"),
+    StoredUnsent::new("cB", "b2", "go", "mb2", 4L, "waits_for_net", ""),
+  ]
+  debug_assert(next_unsent_drain_index(q, fn(_c) { false }, fn(_c, _r) { false }) == 3, "skip blocked cA and auto not_sent cB:b1")
+  debug_assert(next_unsent_drain_index(q, fn(_c) { false }, fn(c, r) { c == "cB" && r == "b1" }) == 2, "manual not_sent allowed")
+  debug_assert(next_unsent_drain_index(q, fn(c) { c == "cA" }, fn(_c, _r) { false }) == 0, "cA unblocked once peer joined")
+}
+
+test "early_boot_guards_and_identity_matching" {
+  // Commands queue until BOTH boot_store_done and boot_hash_done are true.
+  debug_assert(should_queue_boot_cmd(false, false), "queue when neither done")
+  debug_assert(should_queue_boot_cmd(true, false), "queue when hash pending")
+  debug_assert(should_queue_boot_cmd(false, true), "queue when store pending")
+  debug_assert(!should_queue_boot_cmd(true, true), "run once both done")
+
+  // store_put refuses to write until boot_store_done is true (and never when corrupt/locked).
+  debug_assert(!can_save_state(false, false, false), "block save before store load")
+  debug_assert(!can_save_state(true, false, true), "block save when corrupt")
+  debug_assert(!can_save_state(false, true, true), "block save when tab locked")
+  debug_assert(can_save_state(false, false, true), "allow save after store load")
+
+  // Identity-mutating responses require exact matching gen AND non-empty device_id.
+  debug_assert(matches_req_identity(1, 1, "dev-a", "dev-a"), "matching identity ok")
+  debug_assert(!matches_req_identity(1, 1, "", ""), "empty device_id rejected")
+  debug_assert(!matches_req_identity(1, 1, "dev-temp", "dev-saved"), "device_id swap rejected")
+  debug_assert(!matches_req_identity(1, 2, "dev-a", "dev-a"), "gen bump rejected")
+
+  // General HTTP requests allow empty req_device_id (pre-signup lookup), but reject any mismatch when set.
+  debug_assert(matches_http_req_identity(1, 1, "", "dev-saved"), "unauth lookup allowed")
+  debug_assert(matches_http_req_identity(1, 1, "dev-a", "dev-a"), "auth matching device ok")
+  debug_assert(!matches_http_req_identity(1, 1, "dev-temp", "dev-saved"), "auth stale device rejected")
+  debug_assert(!matches_http_req_identity(1, 2, "", ""), "gen bump rejects unauth too")
+}
+
+test "once its words are given, the page of a link goes on: new words, or into the chat as I am" {
+  // Before joining, both buttons must join first.
+  debug_assert(decide_opened_join_action("", "", "u1", false, true) == OpenedJoinAction::NeedJoin, "first true joins")
+  debug_assert(decide_opened_join_action("", "", "u1", false, false) == OpenedJoinAction::NeedJoin, "first false joins")
+
+  // Once joined via EnterByLink(true), the same account re-uses the joined chat instead of re-joining.
+  debug_assert(decide_opened_join_action("u1", "c1", "u1", true, true) == OpenedJoinAction::IssueNewWords("c1"), "second true issues new words")
+  debug_assert(decide_opened_join_action("u1", "c1", "u1", true, false) == OpenedJoinAction::EnterChat("c1"), "false enters chat keeping words")
+  debug_assert(decide_opened_join_action("u1", "c1", "u1", false, false) == OpenedJoinAction::MissingChannel, "missing channel reported cleanly")
+
+  // After account reset / switch, the link is treated as not joined by the new account.
+  debug_assert(decide_opened_join_action("u1", "c1", "u2", true, true) == OpenedJoinAction::NeedJoin, "different user must not reuse")
+  debug_assert(decide_opened_join_action("u1", "c1", "", true, false) == OpenedJoinAction::NeedJoin, "empty user must not reuse")
+
+  // Issuing new words supersedes prior unused invites in the same chat, leaving stopped invites and other chats alone.
+  let pins = [
+    PendingInvite::{ link_id: "lid-old", channel_id: "c1", pk_invite_b64: "pk1", link_mode: "temporary", agent_label: "AI", expires_at_ms: 100L, wait_stopped: false },
+    PendingInvite::{ link_id: "lid-stopped", channel_id: "c1", pk_invite_b64: "pk2", link_mode: "temporary", agent_label: "AI", expires_at_ms: 100L, wait_stopped: true },
+    PendingInvite::{ link_id: "lid-other", channel_id: "c2", pk_invite_b64: "pk3", link_mode: "temporary", agent_label: "AI", expires_at_ms: 100L, wait_stopped: false },
+    PendingInvite::{ link_id: "lid-new", channel_id: "c1", pk_invite_b64: "pk4", link_mode: "temporary", agent_label: "AI", expires_at_ms: 200L, wait_stopped: false },
+  ]
+  let sup = collect_superseded_invite_ids(pins, "c1", "lid-new")
+  debug_assert(sup.length() == 1 && sup[0] == "lid-old", "only prior unused invite in same chat is withdrawn")
+
+  // AI_KEY_TOO_OLD emits AiStop::Older without a duplicate StatusNotice.
+  let (stop_old, notice_old) = ai_stop_for_admit_err("AI_KEY_TOO_OLD")
+  debug_assert(match stop_old { link_ui::AiStop::Older => true; _ => false }, "too old maps to AiStop::Older")
+  debug_assert(!notice_old, "no extra StatusNotice for AiStop::Older")
+  let (stop_new, notice_new) = ai_stop_for_admit_err("AI_KEY_TOO_NEW")
+  debug_assert(match stop_new { link_ui::AiStop::Newer => true; _ => false } && notice_new, "too new maps to AiStop::Newer")
+  let (stop_exp, notice_exp) = ai_stop_for_admit_err("DELEGATION_EXPIRED: past")
+  debug_assert(match stop_exp { link_ui::AiStop::Expired => true; _ => false } && notice_exp, "expired maps to AiStop::Expired")
+  let (stop_other, notice_other) = ai_stop_for_admit_err("bad_sig")
+  debug_assert(match stop_other { link_ui::AiStop::NotItself => true; _ => false } && notice_other, "other maps to NotItself")
+}

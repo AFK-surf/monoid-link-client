@@ -1,0 +1,235 @@
+// Pure IndexedDB + WebCrypto AES-GCM-256 single-writer state store core.
+// Zero module-level browser globals required so Node unit tests exercise the exact code path.
+
+export const IDB_NAME = "monoid_link_web_v2";
+export const IDB_VERSION = 1;
+export const STORE_KEYS = "keys";
+export const STORE_STATE = "state";
+export const STORE_META = "meta";
+export const KEY_ID = "dek_v1";
+export const STATE_ID = "blob_v1";
+export const OWNER_ID = "owner";
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function idbReq(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("indexedDB request failed"));
+  });
+}
+
+export function openStoreDb(idb) {
+  return new Promise((resolve, reject) => {
+    const req = idb.open(IDB_NAME, IDB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_KEYS)) {
+        db.createObjectStore(STORE_KEYS);
+      }
+      if (!db.objectStoreNames.contains(STORE_STATE)) {
+        db.createObjectStore(STORE_STATE);
+      }
+      if (!db.objectStoreNames.contains(STORE_META)) {
+        db.createObjectStore(STORE_META);
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {}
+      };
+      resolve(db);
+    };
+    req.onerror = () => reject(req.error || new Error("indexedDB open failed"));
+  });
+}
+
+export function claimOwner(db, ownerId) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_META, "readwrite");
+    let settled = false;
+    tx.oncomplete = () => {
+      if (!settled) {
+        settled = true;
+        resolve({ ok: true });
+      }
+    };
+    tx.onerror = () => {
+      if (!settled) {
+        settled = true;
+        reject(tx.error || new Error("claimOwner failed"));
+      }
+    };
+    tx.onabort = () => {
+      if (!settled) {
+        settled = true;
+        reject(tx.error || new Error("claimOwner aborted"));
+      }
+    };
+    tx.objectStore(STORE_META).put(ownerId, OWNER_ID);
+  });
+}
+
+// Atomic single-DEK creation:
+// Never `await` inside an IndexedDB transaction (browsers auto-commit and throw TransactionInactiveError).
+// 1. Fast readonly probe outside any write lock.
+// 2. If missing, generate candidate non-extractable AES-GCM-256 key outside any tx.
+// 3. In ONE readwrite tx on `keys`, check again and `put(candidate)` only if still absent.
+export async function getOrCreateKey(db, subtle) {
+  const rtx = db.transaction(STORE_KEYS, "readonly");
+  const fast = await idbReq(rtx.objectStore(STORE_KEYS).get(KEY_ID));
+  if (fast) return fast;
+
+  const candidate = await subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+
+  return new Promise((resolve, reject) => {
+    const wtx = db.transaction(STORE_KEYS, "readwrite");
+    let chosen = candidate;
+    let settled = false;
+    wtx.oncomplete = () => {
+      if (!settled) {
+        settled = true;
+        resolve(chosen);
+      }
+    };
+    wtx.onerror = () => {
+      if (!settled) {
+        settled = true;
+        reject(wtx.error || new Error("getOrCreateKey failed"));
+      }
+    };
+    wtx.onabort = () => {
+      if (!settled) {
+        settled = true;
+        reject(wtx.error || new Error("getOrCreateKey aborted"));
+      }
+    };
+    const store = wtx.objectStore(STORE_KEYS);
+    const getReq = store.get(KEY_ID);
+    getReq.onsuccess = () => {
+      if (getReq.result) {
+        chosen = getReq.result;
+      } else {
+        store.put(candidate, KEY_ID);
+      }
+    };
+  });
+}
+
+export async function loadEncryptedState(db, subtle) {
+  const tx = db.transaction([STORE_KEYS, STORE_STATE], "readonly");
+  const keyP = idbReq(tx.objectStore(STORE_KEYS).get(KEY_ID));
+  const blobP = idbReq(tx.objectStore(STORE_STATE).get(STATE_ID));
+  const [key, blob] = await Promise.all([keyP, blobP]);
+  if (!key && !blob) return "";
+  if (!blob) return "";
+  if (!key || !blob.iv || !blob.ct) {
+    throw new Error("Encrypted local store is incomplete or missing decryption key");
+  }
+  const pt = await subtle.decrypt(
+    { name: "AES-GCM", iv: blob.iv },
+    key,
+    blob.ct,
+  );
+  return dec.decode(pt);
+}
+
+// Encrypt outside any transaction, then verify `owner === ownerId` AND write state in ONE readwrite tx.
+export async function saveEncryptedState(db, ownerId, subtle, cryptoObj, jsonText) {
+  const key = await getOrCreateKey(db, subtle);
+  const iv = new Uint8Array(12);
+  cryptoObj.getRandomValues(iv);
+  const ct = await subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    enc.encode(jsonText),
+  );
+
+  return new Promise((resolve) => {
+    let ownerLost = false;
+    let settled = false;
+    const finish = (res) => {
+      if (!settled) {
+        settled = true;
+        resolve(res);
+      }
+    };
+    let tx;
+    try {
+      tx = db.transaction([STORE_META, STORE_STATE], "readwrite");
+    } catch (err) {
+      finish({ ok: false, reason: "write_error", error: String(err?.message || err || "transaction failed") });
+      return;
+    }
+    tx.oncomplete = () => finish({ ok: true });
+    tx.onabort = () => {
+      if (ownerLost) {
+        finish({ ok: false, reason: "owner_lost", error: "tab lost ownership" });
+      } else {
+        finish({ ok: false, reason: "write_error", error: String(tx.error?.message || tx.error || "transaction aborted") });
+      }
+    };
+    tx.onerror = () => {
+      if (!ownerLost) {
+        finish({ ok: false, reason: "write_error", error: String(tx.error?.message || tx.error || "write failed") });
+      }
+    };
+    const metaStore = tx.objectStore(STORE_META);
+    const stateStore = tx.objectStore(STORE_STATE);
+    const ownerReq = metaStore.get(OWNER_ID);
+    ownerReq.onsuccess = () => {
+      if (ownerReq.result !== ownerId) {
+        ownerLost = true;
+        try {
+          tx.abort();
+        } catch {}
+        return;
+      }
+      try {
+        const putReq = stateStore.put({ v: 1, iv, ct }, STATE_ID);
+        putReq.onerror = () => {
+          finish({ ok: false, reason: "write_error", error: String(putReq.error?.message || putReq.error || "put failed") });
+        };
+      } catch (err) {
+        finish({ ok: false, reason: "write_error", error: String(err?.message || err || "put threw") });
+      }
+    };
+    ownerReq.onerror = () => {
+      finish({ ok: false, reason: "write_error", error: String(ownerReq.error?.message || ownerReq.error || "owner read failed") });
+    };
+  });
+}
+
+// Honestly reports whether IndexedDB deletion succeeded, was blocked, or errored.
+export function clearEncryptedStore(idb, openDb) {
+  if (openDb) {
+    try {
+      openDb.close();
+    } catch {}
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res) => {
+      if (!settled) {
+        settled = true;
+        resolve(res);
+      }
+    };
+    try {
+      const req = idb.deleteDatabase(IDB_NAME);
+      req.onsuccess = () => finish({ ok: true });
+      req.onerror = () => finish({ ok: false, reason: "error", error: String(req.error?.message || req.error || "delete failed") });
+      req.onblocked = () => finish({ ok: false, reason: "blocked", error: "blocked by another open tab" });
+    } catch (err) {
+      finish({ ok: false, reason: "error", error: String(err?.message || err || "delete threw") });
+    }
+  });
+}
