@@ -229,6 +229,146 @@ pub fn missing_subscribed_channel_ids(
   missing
 }
 
+fn ws_all_ascii_digits(s : String) -> Bool {
+  if s.length() == 0 || s.length() > 5 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+fn ws_digits_after(raw : String, marker : String) -> String {
+  let idx = raw.index_of(marker)
+  if idx < 0 {
+    return ""
+  }
+  let mut i = idx + marker.length()
+  let mut out = ""
+  while i < raw.length() && out.length() < 5 {
+    let c = raw.code_unit_at(i)
+    if c >= 48 && c <= 57 {
+      out = out + raw.slice(i, i + 1)
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  if ws_all_ascii_digits(out) { out } else { "" }
+}
+
+/// Strict allowlist sanitizer for WebSocket failure/close logs.
+/// Emits only fixed reason labels and validated numeric codes, never URLs,
+/// fragments, links, keys, credentials, or arbitrary server text.
+pub fn sanitize_ws_reason(raw : String) -> String {
+  if raw == "ws_closed" {
+    return "ws_closed"
+  }
+  if raw.starts_with("ws_closed:code=") {
+    let code = raw.slice("ws_closed:code=".length(), raw.length())
+    if ws_all_ascii_digits(code) {
+      return "ws_closed:code=" + code
+    }
+    return "ws_closed"
+  }
+  if raw == "ws auth_error:unauthorized" {
+    return "auth_error:unauthorized"
+  }
+  if raw == "ws auth_error:unavailable" {
+    return "auth_error:unavailable"
+  }
+  if raw == "ws auth_ok timeout" {
+    return "auth_timeout"
+  }
+  if raw.starts_with("ws auth rejected: ") {
+    let code = raw.slice("ws auth rejected: ".length(), raw.length())
+    if code == "unauthorized" || code == "unavailable" || code == "auth_timeout" ||
+       code == "invalid_args" || code == "expired" || code == "revoked" ||
+       code == "not_found" || code == "rate_limited" {
+      return "auth_rejected:" + code
+    }
+    return "auth_rejected"
+  }
+  if raw == "pong_timeout" {
+    return "pong_timeout"
+  }
+  if raw == "cancelled" {
+    return "cancelled"
+  }
+  if str_contains(raw, "handshake response timeout") {
+    return "handshake_timeout"
+  }
+  if str_contains(raw, "handshake rejected") {
+    return "handshake_rejected"
+  }
+  if str_contains(raw, "handshake build failed") {
+    return "handshake_build_error"
+  }
+  if str_contains(raw, "handshake write timeout") {
+    return "handshake_write_timeout"
+  }
+  if str_contains(raw, "handshake response too large") {
+    return "handshake_too_large"
+  }
+  if str_contains(raw, "proxy resolve failed") {
+    return "proxy_resolve_error"
+  }
+  if str_contains(raw, "proxy") {
+    let st = ws_digits_after(raw, "status=")
+    if st.length() > 0 {
+      return "proxy_refused:status=" + st
+    }
+    let cd = ws_digits_after(raw, "code=")
+    if cd.length() > 0 {
+      return "proxy_refused:code=" + cd
+    }
+    return "proxy_error"
+  }
+  if str_contains(raw, "timed out") || str_contains(raw, "timeout") {
+    return "timeout"
+  }
+  if str_contains(raw, "tls") || str_contains(raw, "TLS") {
+    return "tls_error"
+  }
+  if str_contains(raw, "decode error") {
+    return "decode_error"
+  }
+  if str_contains(raw, "poller") {
+    return "poller_error"
+  }
+  if str_contains(raw, "write") {
+    return "write_error"
+  }
+  if str_contains(raw, "read") {
+    return "read_error"
+  }
+  if str_contains(raw, "connect") {
+    return "connect_error"
+  }
+  "other_error"
+}
+
+fn log_ws_fault_native(world : World, phase : String, raw_reason : String) -> Unit {
+  io_println(world, "monoid-link warning: ws " + phase + ": " + sanitize_ws_reason(raw_reason))
+}
+
+/// Exclude blocking HTTP sync time from `pong_timeout_ms` and `wake_jump_ms`
+/// so slow catch-up/hydration never falsely drops a healthy WebSocket.
+pub fn ws_shift_timers_for_http(
+  awaiting_pong : Bool,
+  ping_sent_ms : Int64,
+  last_tick_ms : Int64,
+  http_elapsed_ms : Int64,
+) -> (Int64, Int64) {
+  let dt = if http_elapsed_ms > 0L { http_elapsed_ms } else { 0L }
+  let next_ping = if awaiting_pong { ping_sent_ms + dt } else { ping_sent_ms }
+  (next_ping, last_tick_ms + dt)
+}
+
 fn sync_ws_subscriptions_native(
   world : World,
   conn : link_transport::WsConn,
@@ -238,10 +378,10 @@ fn sync_ws_subscriptions_native(
   channels_ver : AtomicInt,
   last_ver_box : Array[Int],
   emit : (link_ui::Ev) -> Unit,
-) -> Bool {
+) -> (Bool, Bool) {
   let cur_ver = channels_ver.load()
   if cur_ver == last_ver_box[0] {
-    return true
+    return (true, false)
   }
   last_ver_box[0] = cur_ver
   let mut known : Array[String] = []
@@ -250,7 +390,7 @@ fn sync_ws_subscriptions_native(
   })
   let missing = missing_subscribed_channel_ids(subscribed_ids, known)
   if missing.length() == 0 {
-    return true
+    return (true, false)
   }
   let sub_frame = link_ui::build_ws_subscribe_frame(missing)
   match link_transport::ws_send_text(world, conn, sub_frame) {
@@ -262,9 +402,12 @@ fn sync_ws_subscriptions_native(
       for i in 0..<missing.length() {
         let _ = catch_up_channel_from_last_seq_native(world, cfg, missing[i], emit)
       }
-      true
+      (true, true)
     }
-    Err(_) => false
+    Err(e) => {
+      log_ws_fault_native(world, "subscribe_send", e)
+      (false, false)
+    }
   }
 }
 
@@ -497,7 +640,8 @@ pub fn run_v1_ws_loop_managed_native(
     on_ws_drop(my_gen)
     let conn = match link_transport::ws_connect(world, base_url, eff.connect_timeout_ms) {
       Ok(c) => c
-      Err(_) => {
+      Err(e) => {
+        log_ws_fault_native(world, "connect", e)
         emit_ws_changed(false)
         on_ws_drop(my_gen)
         let wait = ws_backoff_ms(attempt)
@@ -522,7 +666,8 @@ pub fn run_v1_ws_loop_managed_native(
     let auth_frame = link_ui::build_ws_auth_frame(token, ch_ids)
     match link_transport::ws_send_text(world, conn, auth_frame) {
       Ok(_) => ()
-      Err(_) => {
+      Err(e) => {
+        log_ws_fault_native(world, "auth_send", e)
         link_transport::ws_close(world, conn)
         emit_ws_changed(false)
         on_ws_drop(my_gen)
@@ -540,6 +685,7 @@ pub fn run_v1_ws_loop_managed_native(
           attempt = 0
           continue
         }
+        log_ws_fault_native(world, "auth", e)
         emit_ws_changed(false)
         on_ws_drop(my_gen)
         if e == "ws auth_error:unauthorized" {
@@ -587,8 +733,15 @@ pub fn run_v1_ws_loop_managed_native(
       if cur_url != base_url || cur_tok != token || cur_home != home_dir || cur_gen != my_gen || account_gen.load() != my_gen {
         break
       }
-      if !sync_ws_subscriptions_native(world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit) {
+      let sync_t0 = clock_now_ms(world)
+      let (sync_ok, did_http) = sync_ws_subscriptions_native(world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit)
+      if !sync_ok {
         break
+      }
+      if did_http {
+        let (np, nt) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, clock_now_ms(world) - sync_t0)
+        ping_sent_ms = np
+        last_tick_ms = nt
       }
       // Drain already-buffered frames (e.g. a `pong` received while `sync_ws_subscriptions_native`
       // blocked on HTTP) BEFORE checking `pong_timeout_ms` or `wake_jump_ms`.
@@ -609,13 +762,18 @@ pub fn run_v1_ws_loop_managed_native(
               Err(_) => false
             }
             if !is_pong {
+              let ev_t0 = clock_now_ms(world)
               if handle_ws_event_frame_native(world, cfg, msg, gen_emit) {
                 let _ = channels_ver.fetch_add(1)
               }
+              let (np, nt) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, clock_now_ms(world) - ev_t0)
+              ping_sent_ms = np
+              last_tick_ms = nt
             }
           }
           Ok(None) => break
-          Err(_) => {
+          Err(e) => {
+            log_ws_fault_native(world, "drain_read", e)
             drain_err = true
             break
           }
@@ -642,9 +800,13 @@ pub fn run_v1_ws_loop_managed_native(
         awaiting_pong = true
         match ws_send_ping_frame(world, conn, now_pre) {
           Ok(_) => ()
-          Err(_) => break
+          Err(e) => {
+            log_ws_fault_native(world, "wake_ping_send", e)
+            break
+          }
         }
       } else if awaiting_pong && now_pre - ping_sent_ms >= eff.pong_timeout_ms {
+        log_ws_fault_native(world, "ping_timeout", "pong_timeout")
         break
       } else if !awaiting_pong && now_pre - last_ping_ms >= eff.ping_interval_ms {
         last_ping_ms = now_pre
@@ -652,7 +814,10 @@ pub fn run_v1_ws_loop_managed_native(
         awaiting_pong = true
         match ws_send_ping_frame(world, conn, now_pre) {
           Ok(_) => ()
-          Err(_) => break
+          Err(e) => {
+            log_ws_fault_native(world, "ping_send", e)
+            break
+          }
         }
       }
       match link_transport::ws_recv_text(world, conn, recv_slice) {
@@ -667,26 +832,47 @@ pub fn run_v1_ws_loop_managed_native(
             Err(_) => false
           }
           if !is_pong {
+            let ev_t0 = clock_now_ms(world)
             if handle_ws_event_frame_native(world, cfg, msg, gen_emit) {
               let _ = channels_ver.fetch_add(1)
             }
+            let (np, nt) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, clock_now_ms(world) - ev_t0)
+            ping_sent_ms = np
+            last_tick_ms = nt
           }
           if account_gen.load() != my_gen {
             break
           }
-          if !sync_ws_subscriptions_native(world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit) {
+          let sync2_t0 = clock_now_ms(world)
+          let (sync2_ok, did_http2) = sync_ws_subscriptions_native(world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit)
+          if !sync2_ok {
             break
+          }
+          if did_http2 {
+            let (np, nt) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, clock_now_ms(world) - sync2_t0)
+            ping_sent_ms = np
+            last_tick_ms = nt
           }
         }
         Ok(None) => {
           if account_gen.load() != my_gen {
             break
           }
-          if !sync_ws_subscriptions_native(world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit) {
+          let sync3_t0 = clock_now_ms(world)
+          let (sync3_ok, did_http3) = sync_ws_subscriptions_native(world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit)
+          if !sync3_ok {
             break
+          }
+          if did_http3 {
+            let (np, nt) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, clock_now_ms(world) - sync3_t0)
+            ping_sent_ms = np
+            last_tick_ms = nt
+            // Drain any pong/events buffered during blocking HTTP before checking pong_timeout_ms.
+            continue
           }
           let now = clock_now_ms(world)
           if awaiting_pong && now - ping_sent_ms >= eff.pong_timeout_ms {
+            log_ws_fault_native(world, "ping_timeout", "pong_timeout")
             break
           }
           if !awaiting_pong && now - last_ping_ms >= eff.ping_interval_ms {
@@ -695,11 +881,17 @@ pub fn run_v1_ws_loop_managed_native(
             awaiting_pong = true
             match ws_send_ping_frame(world, conn, now) {
               Ok(_) => ()
-              Err(_) => break
+              Err(e) => {
+                log_ws_fault_native(world, "ping_send", e)
+                break
+              }
             }
           }
         }
-        Err(_) => break
+        Err(e) => {
+          log_ws_fault_native(world, "read", e)
+          break
+        }
       }
     }
     link_transport::ws_close(world, conn)
