@@ -166,9 +166,17 @@ fn clear_non_switch_cmd_queue(cmd_queue : Mutex[Array[CmdTask]]) -> Unit {
 
 fn pending_intent_kind(cmd : link_ui::Cmd) -> Int {
   match cmd {
-    link_ui::Cmd::StartChat(_, _) => 1
-    link_ui::Cmd::StartChatLinkOnly(_, _) => 2
+    link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) => 1
+    link_ui::Cmd::StartChatLinkOnly(_, _, _) => 2
     _ => 0
+  }
+}
+
+fn pending_card_id(cmd : link_ui::Cmd) -> String {
+  match cmd {
+    link_ui::Cmd::StartChatFor(_, _, card_id) => card_id
+    link_ui::Cmd::StartChatLinkOnly(_, _, card_id) => card_id
+    _ => ""
   }
 }
 
@@ -177,10 +185,11 @@ fn merge_pending_by_link(cur : Array[(Int, link_ui::Cmd)], target_gen : Int, cmd
   if kind == 0 {
     return [(target_gen, cmd)]
   }
+  let card = pending_card_id(cmd)
   let out : Array[(Int, link_ui::Cmd)] = []
   for i in 0..<cur.length() {
     let k = pending_intent_kind(cur[i].1)
-    if k != 0 && k != kind {
+    if k != 0 && k != kind && pending_card_id(cur[i].1) == card {
       out.push((target_gen, cur[i].1))
     }
   }
@@ -1576,7 +1585,7 @@ pub fn start_link_plugin_runtime(
           })
           return ()
         }
-        link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatLinkOnly(_, _) | link_ui::Cmd::EnterByLink(_) | link_ui::Cmd::BringMyAi(_, _) => {
+        link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) | link_ui::Cmd::StartChatLinkOnly(_, _, _) | link_ui::Cmd::EnterByLink(_) | link_ui::Cmd::BringMyAi(_, _) => {
           let cur_gen = account_gen.load()
           let mut cur_tok = ""
           ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
@@ -2167,16 +2176,18 @@ pub fn start_link_plugin_runtime(
             let wipe_emit = fn(ev : link_ui::Ev) -> Unit {
               let _ = emit_if_current_gen(world, gate, cur_gen, ev, emit)
             }
-            match clear_local_chats_native(
+            let wipe_res = clear_local_chats_native(
               world,
               RelayConfig::{ base_url: cur_url, session_token: cur_tok, home_dir: cur_home, root_home_dir: root_home_dir },
               force,
               wipe_emit,
-            ) {
-              Err(notice) => {
+            )
+            match wipe_res {
+              Err(notice) if notice != link_ui::Notice::ClearChatsNotDeleted => {
                 let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::ClearChatsFailed(notice), emit)
               }
-              Ok(()) => {
+              _ => {
+                let partial = wipe_res is Err(link_ui::Notice::ClearChatsNotDeleted)
                 let mut next_gen = cur_gen
                 host_sub_box.with_lock(fn(_s : String) -> Unit {
                   if account_gen.load() != cur_gen {
@@ -2208,7 +2219,12 @@ pub fn start_link_plugin_runtime(
                 let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::ChatsNotWhole(ImmArray::new()), emit)
                 let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""), emit)
                 let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::IdentityGateError(link_ui::Notice::Nothing), emit)
-                let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::LocalChatsCleared, emit)
+                let done_ev = if partial {
+                  link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsNotDeleted)
+                } else {
+                  link_ui::Ev::LocalChatsCleared
+                }
+                let _ = emit_if_current_gen(world, gate, next_gen, done_ev, emit)
                 let _ = ws_wake.try_send(1)
                 let _ = channels_ver.fetch_add(1)
               }
@@ -2334,6 +2350,10 @@ pub fn start_link_plugin_runtime(
   // 2b. AIs opened on a station, and the chats they are for. A station takes its time, so nothing else waits for it.
   let link_station = host.link_station
   let elsewhere_ttl_ms = if !embedded && link_station is None { link_ui::STANDALONE_AI_INVITE_TTL_MS } else { 0L }
+  let card_boot_nonce = match new_uuid_v4(world) {
+    Ok(id) => id
+    Err(_) => clock_now_ms(world).to_string()
+  }
   spawn(s, fn() -> Unit {
     while ws_stop.load() == 0 {
       let mut next : Option[(Int, link_ui::Cmd)] = None
@@ -2352,6 +2372,7 @@ pub fn start_link_plugin_runtime(
               world, RelayConfig::{ base_url: now.0, session_token: now.1, home_dir: now.2, root_home_dir: root_home_dir }, cmd, link_station, alive,
               fn(ev : link_ui::Ev) -> Unit { let _ = emit_if_current_gen(world, gate, gen, ev, fn(e : link_ui::Ev) -> Unit { ctx.emit(e) }) },
               elsewhere_ttl_ms=elsewhere_ttl_ms,
+              card_scope=card_boot_nonce,
             )
             let _ = channels_ver.fetch_add(1)
           }
