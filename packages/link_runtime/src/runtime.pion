@@ -295,6 +295,80 @@ fn enqueue_by_link_tasks(
   let _ = by_link_wake.try_send(1)
 }
 
+/// Thread-safe shutdown and I/O drain handle for detached runtimes (`start_link_plugin_runtime_with_ctx`).
+/// Holds no `ui::Worker` or closures, so it can be stored across threads (e.g. Android Activity recreate).
+pub struct LinkRuntimeStop {
+  ws_stop : AtomicInt
+  account_gen : AtomicInt
+  pair_cancel_gen : AtomicInt
+  login_cancel_gen : AtomicInt
+  sync_retry_gen : AtomicInt
+  ws_reconnect_now : AtomicInt
+  wake_probe_flag : AtomicInt
+  gate_waiting : Channel[Int]
+  ws_cfg_box : Mutex[(String, String, String, Int)]
+  cmd_queue : Mutex[Array[CmdTask]]
+  cmd_wake : Channel[Int]
+  prep_box : Mutex[IdentityPrepBox]
+  pair_queue : Mutex[Array[(Int, Int, link_ui::PairMode, String)]]
+  login_queue : Mutex[Array[Int]]
+  by_link_queue : Mutex[Array[(Int, link_ui::Cmd)]]
+  cleanup_queue : Mutex[Array[Int]]
+  cleanup_wake : Channel[Int]
+  pair_wake : Channel[Int]
+  login_wake : Channel[Int]
+  by_link_wake : Channel[Int]
+  ws_wake : Channel[Int]
+  sync_retry_wake : Channel[Int]
+  grace_wake : Channel[Int]
+  io_done : Channel[Int]
+}
+
+/// Signal all runtime loops to exit and wake every blocked channel without closing `ui::Worker`.
+pub fn LinkRuntimeStop::shutdown(self : LinkRuntimeStop) -> Unit {
+  self.ws_stop.store(1)
+  let _ = self.account_gen.fetch_add(1)
+  let _ = self.pair_cancel_gen.fetch_add(1)
+  let _ = self.login_cancel_gen.fetch_add(1)
+  self.pair_queue.update(fn(_q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] { [] })
+  self.login_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
+  self.cmd_queue.update(fn(_q : Array[CmdTask]) -> Array[CmdTask] { [] })
+  self.by_link_queue.update(fn(_q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] { [] })
+  self.prep_box.update(fn(_b : IdentityPrepBox) -> IdentityPrepBox {
+    IdentityPrepBox::{ gen: self.account_gen.load(), state: link_ui::IdentityPrepState::Idle, pending: [] }
+  })
+  self.cleanup_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
+  self.sync_retry_gen.store(-1)
+  self.ws_reconnect_now.store(0)
+  self.wake_probe_flag.store(0)
+  self.cleanup_wake.close()
+  self.pair_wake.close()
+  self.login_wake.close()
+  self.cmd_wake.close()
+  self.by_link_wake.close()
+  self.ws_wake.close()
+  self.sync_retry_wake.close()
+  self.grace_wake.close()
+  self.gate_waiting.close()
+  self.ws_cfg_box.update(fn(old : (String, String, String, Int)) -> (String, String, String, Int) {
+    (old.0, "", "", self.account_gen.load())
+  })
+}
+
+/// Block until all I/O loops (excluding `ctx.run_loop`) have exited.
+/// Call `shutdown()` first so idle loops wake and observe `ws_stop == 1`.
+pub fn LinkRuntimeStop::wait_io_done(self : LinkRuntimeStop) -> Unit {
+  while self.io_done.recv() is Some(_) {
+    ()
+  }
+}
+
+fn io_task_done(remaining : AtomicInt, io_done : Channel[Int]) -> Unit {
+  if remaining.fetch_add(-1) == 1 {
+    io_done.close()
+  }
+}
+
 pub struct LinkRuntimeHandle {
   pub worker : ui::Worker[link_ui::Cmd, link_ui::Ev]
   ws_stop : AtomicInt
@@ -336,6 +410,7 @@ pub struct LinkRuntimeHandle {
   channels_ver : AtomicInt
   emit_ev_fn : (link_ui::Ev) -> Unit
   make_challenge_fn : () -> Option[(String, String)]
+  stop : LinkRuntimeStop
   pub embedded_in_monoid : Bool
 }
 
@@ -654,33 +729,7 @@ pub fn LinkRuntimeHandle::current_host_sub(self : LinkRuntimeHandle) -> String {
 
 /// Stop background WebSocket, pairing, login, and command worker loops cleanly.
 pub fn LinkRuntimeHandle::shutdown(self : LinkRuntimeHandle) -> Unit {
-  self.ws_stop.store(1)
-  let _ = self.account_gen.fetch_add(1)
-  let _ = self.pair_cancel_gen.fetch_add(1)
-  let _ = self.login_cancel_gen.fetch_add(1)
-  self.pair_queue.update(fn(_q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] { [] })
-  self.login_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
-  self.cmd_queue.update(fn(_q : Array[CmdTask]) -> Array[CmdTask] { [] })
-  self.by_link_queue.update(fn(_q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] { [] })
-  self.prep_box.update(fn(_b : IdentityPrepBox) -> IdentityPrepBox {
-    IdentityPrepBox::{ gen: self.account_gen.load(), state: link_ui::IdentityPrepState::Idle, pending: [] }
-  })
-  self.cleanup_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
-  self.sync_retry_gen.store(-1)
-  self.ws_reconnect_now.store(0)
-  self.wake_probe_flag.store(0)
-  self.cleanup_wake.close()
-  self.pair_wake.close()
-  self.login_wake.close()
-  self.cmd_wake.close()
-  self.by_link_wake.close()
-  self.ws_wake.close()
-  self.sync_retry_wake.close()
-  self.grace_wake.close()
-  self.gate.waiting.close()
-  self.ws_cfg_box.update(fn(old : (String, String, String, Int)) -> (String, String, String, Int) {
-    (old.0, "", "", self.account_gen.load())
-  })
+  self.stop.shutdown()
   self.worker.close()
 }
 
@@ -1216,6 +1265,80 @@ pub fn start_link_plugin_runtime(
   keys~ : KeyStore = KeyStore::System,
   conn_log~ : Option[Channel[LinkConnEvent]] = None,
 ) -> (ui::Worker[link_ui::Cmd, link_ui::Ev], LinkRuntimeHandle) {
+  let (worker, ctx) : (ui::Worker[link_ui::Cmd, link_ui::Ev], ui::WorkerCtx[link_ui::Cmd, link_ui::Ev]) =
+    ui::Worker::pair()
+  let (handle_opt, _stop) = start_link_plugin_runtime_inner(
+    world,
+    s,
+    Some(worker),
+    ctx,
+    host,
+    root_home_dir,
+    initial_server_url,
+    initial_session_token,
+    default_server_url=default_server_url,
+    conn_cfg=conn_cfg,
+    monoid_cloud_origin=monoid_cloud_origin,
+    keys=keys,
+    conn_log=conn_log,
+  )
+  match handle_opt {
+    Some(handle) => (worker, handle)
+    None => panic("start_link_plugin_runtime missing handle")
+  }
+}
+
+/// Start the reusable monoid.link client runtime bound to a caller-created `ui::WorkerCtx`.
+/// Returns a `Send`-safe `LinkRuntimeStop` containing no `ui::Worker` or closures, so a host
+/// (such as Android Activity recreate) can keep `worker` on the UI thread and drain I/O loops
+/// safely from a detached coordinator thread via `stop.shutdown(); stop.wait_io_done()`.
+pub fn start_link_plugin_runtime_with_ctx(
+  world : World,
+  s : Scope,
+  ctx : ui::WorkerCtx[link_ui::Cmd, link_ui::Ev],
+  host : link_ui::LinkPluginHost,
+  root_home_dir : String,
+  initial_server_url : String,
+  initial_session_token : String,
+  default_server_url~ : String = link_ui::DEFAULT_SERVER_URL,
+  conn_cfg~ : ConnConfig = ConnConfig::default(),
+  monoid_cloud_origin~ : String = "",
+  keys~ : KeyStore = KeyStore::System,
+  conn_log~ : Option[Channel[LinkConnEvent]] = None,
+) -> LinkRuntimeStop {
+  let (_handle_opt, stop) = start_link_plugin_runtime_inner(
+    world,
+    s,
+    None,
+    ctx,
+    host,
+    root_home_dir,
+    initial_server_url,
+    initial_session_token,
+    default_server_url=default_server_url,
+    conn_cfg=conn_cfg,
+    monoid_cloud_origin=monoid_cloud_origin,
+    keys=keys,
+    conn_log=conn_log,
+  )
+  stop
+}
+
+fn start_link_plugin_runtime_inner(
+  world : World,
+  s : Scope,
+  worker_opt : Option[ui::Worker[link_ui::Cmd, link_ui::Ev]],
+  ctx : ui::WorkerCtx[link_ui::Cmd, link_ui::Ev],
+  host : link_ui::LinkPluginHost,
+  root_home_dir : String,
+  initial_server_url : String,
+  initial_session_token : String,
+  default_server_url~ : String = link_ui::DEFAULT_SERVER_URL,
+  conn_cfg~ : ConnConfig = ConnConfig::default(),
+  monoid_cloud_origin~ : String = "",
+  keys~ : KeyStore = KeyStore::System,
+  conn_log~ : Option[Channel[LinkConnEvent]] = None,
+) -> (Option[LinkRuntimeHandle], LinkRuntimeStop) {
   let conn_log_sink = ConnLogSink::new(conn_log)
   keep_keys_in_native(root_home_dir, keys)
   settle_pending_wipe_native(world, root_home_dir)
@@ -1230,8 +1353,6 @@ pub fn start_link_plugin_runtime(
   )
   // 1 while a local account file that would not load holds the retry page.
   let boot_held = AtomicInt::new(if boot_fault.holds_retry_page() { 1 } else { 0 })
-  let (worker, ctx) : (ui::Worker[link_ui::Cmd, link_ui::Ev], ui::WorkerCtx[link_ui::Cmd, link_ui::Ev]) =
-    ui::Worker::pair()
   let init_prep_state = if cfg.session_token.length() > 0 && !boot_fault.holds_retry_page() && has_valid_local_identity_native(world, cfg.home_dir) {
     link_ui::IdentityPrepState::Ready
   } else {
@@ -1335,32 +1456,21 @@ pub fn start_link_plugin_runtime(
     make_identity_challenge_native(world)
   }
 
-  let handle = LinkRuntimeHandle::{
-    worker: worker,
+  let io_remaining = AtomicInt::new(1)
+  let io_done : Channel[Int] = Channel::new(1)
+  let stop = LinkRuntimeStop::{
     ws_stop: ws_stop,
     account_gen: account_gen,
     pair_cancel_gen: pair_cancel_gen,
     login_cancel_gen: login_cancel_gen,
-    reauth_attempted: reauth_attempted,
-    active_challenge_gen: active_challenge_gen,
-    challenge_req_seq: challenge_req_seq,
-    active_challenge_req_id: active_challenge_req_id,
-    committed_login_gen: committed_login_gen,
-    last_emitted_conn_code: last_emitted_conn_code,
+    sync_retry_gen: sync_retry_gen,
     ws_reconnect_now: ws_reconnect_now,
     wake_probe_flag: wake_probe_flag,
-    sync_retry_gen: sync_retry_gen,
-    sync_retry_attempt: sync_retry_attempt,
-    gate: gate,
-    conn_sync: conn_sync,
-    conn_box: conn_box,
-    host_sub_box: host_sub_box,
+    gate_waiting: gate.waiting,
     ws_cfg_box: ws_cfg_box,
-    cmd_exec_mu: cmd_exec_mu,
     cmd_queue: cmd_queue,
     cmd_wake: cmd_wake,
     prep_box: prep_box,
-    root_home_dir: root_home_dir,
     pair_queue: pair_queue,
     login_queue: login_queue,
     by_link_queue: by_link_queue,
@@ -1372,15 +1482,60 @@ pub fn start_link_plugin_runtime(
     ws_wake: ws_wake,
     sync_retry_wake: sync_retry_wake,
     grace_wake: grace_wake,
-    recent_ws_waits: recent_ws_waits,
-    channels_ver: channels_ver,
-    emit_ev_fn: emit_ev_fn,
-    make_challenge_fn: make_challenge_fn,
-    embedded_in_monoid: embedded,
+    io_done: io_done,
+  }
+  let handle_opt = match worker_opt {
+    Some(worker) => Some(LinkRuntimeHandle::{
+      worker: worker,
+      ws_stop: ws_stop,
+      account_gen: account_gen,
+      pair_cancel_gen: pair_cancel_gen,
+      login_cancel_gen: login_cancel_gen,
+      reauth_attempted: reauth_attempted,
+      active_challenge_gen: active_challenge_gen,
+      challenge_req_seq: challenge_req_seq,
+      active_challenge_req_id: active_challenge_req_id,
+      committed_login_gen: committed_login_gen,
+      last_emitted_conn_code: last_emitted_conn_code,
+      ws_reconnect_now: ws_reconnect_now,
+      wake_probe_flag: wake_probe_flag,
+      sync_retry_gen: sync_retry_gen,
+      sync_retry_attempt: sync_retry_attempt,
+      gate: gate,
+      conn_sync: conn_sync,
+      conn_box: conn_box,
+      host_sub_box: host_sub_box,
+      ws_cfg_box: ws_cfg_box,
+      cmd_exec_mu: cmd_exec_mu,
+      cmd_queue: cmd_queue,
+      cmd_wake: cmd_wake,
+      prep_box: prep_box,
+      root_home_dir: root_home_dir,
+      pair_queue: pair_queue,
+      login_queue: login_queue,
+      by_link_queue: by_link_queue,
+      cleanup_queue: cleanup_queue,
+      cleanup_wake: cleanup_wake,
+      pair_wake: pair_wake,
+      login_wake: login_wake,
+      by_link_wake: by_link_wake,
+      ws_wake: ws_wake,
+      sync_retry_wake: sync_retry_wake,
+      grace_wake: grace_wake,
+      recent_ws_waits: recent_ws_waits,
+      channels_ver: channels_ver,
+      emit_ev_fn: emit_ev_fn,
+      make_challenge_fn: make_challenge_fn,
+      stop: stop,
+      embedded_in_monoid: embedded,
+    })
+    None => None
   }
 
   // 0b. Backoff retry & boot / WS-reconnect auto-refresh worker (zero idle polling and zero StatusNotice).
+  let _ = io_remaining.fetch_add(1)
   spawn(s, fn() -> Unit {
+    let io_body = fn() -> Unit {
     while ws_stop.load() == 0 {
       match sync_retry_wake.recv() {
         Some(_) => ()
@@ -1438,11 +1593,16 @@ pub fn start_link_plugin_runtime(
         break
       }
     }
+      }
+    io_body()
+    io_task_done(io_remaining, io_done)
   })
 
   // 0c. Goes on with what had no answer while the connection stays up (a sync does it whenever that comes back). Blocks
   // while nothing waits.
+  let _ = io_remaining.fetch_add(1)
   spawn(s, fn() -> Unit {
+    let io_body = fn() -> Unit {
     while ws_stop.load() == 0 {
       match gate.waiting.recv() {
         Some(_) => ()
@@ -1483,10 +1643,15 @@ pub fn start_link_plugin_runtime(
         },
       )
     }
+      }
+    io_body()
+    io_task_done(io_remaining, io_done)
   })
 
   // 0. Asynchronous account-switch disk cleanup worker (blocks on wake channel, zero idle polling).
+  let _ = io_remaining.fetch_add(1)
   spawn(s, fn() -> Unit {
+    let io_body = fn() -> Unit {
     while ws_stop.load() == 0 {
       let mut latest_cg = -1
       cleanup_queue.update(fn(q : Array[Int]) -> Array[Int] {
@@ -1508,6 +1673,9 @@ pub fn start_link_plugin_runtime(
         }
       }
     }
+      }
+    io_body()
+    io_task_done(io_remaining, io_done)
   })
 
   // 1. O(1) non-blocking command router (NEVER acquires `cmd_exec_mu`, NEVER performs disk/network I/O).
@@ -1798,7 +1966,9 @@ pub fn start_link_plugin_runtime(
   })
 
   // 1b. Strict-FIFO command worker holding `cmd_exec_mu` (never blocks `ctx.run_loop` routing).
+  let _ = io_remaining.fetch_add(1)
   spawn(s, fn() -> Unit {
+    let io_body = fn() -> Unit {
     let emit = fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) }
     let issue_challenge = fn(cur_gen : Int) -> Unit {
       if embedded {
@@ -2332,10 +2502,15 @@ pub fn start_link_plugin_runtime(
         let _ = channels_ver.fetch_add(1)
       })
     }
+      }
+    io_body()
+    io_task_done(io_remaining, io_done)
   })
 
   // 2. Face-to-face pairing worker loop
+  let _ = io_remaining.fetch_add(1)
   spawn(s, fn() -> Unit {
+    let io_body = fn() -> Unit {
     while ws_stop.load() == 0 {
       let mut next_task : Option[(Int, Int, link_ui::PairMode, String)] = None
       pair_queue.update(fn(q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] {
@@ -2386,6 +2561,9 @@ pub fn start_link_plugin_runtime(
         }
       }
     }
+      }
+    io_body()
+    io_task_done(io_remaining, io_done)
   })
 
   // 2b. AIs opened on a station, and the chats they are for. A station takes its time, so nothing else waits for it.
@@ -2395,7 +2573,9 @@ pub fn start_link_plugin_runtime(
     Ok(id) => id
     Err(_) => clock_now_ms(world).to_string()
   }
+  let _ = io_remaining.fetch_add(1)
   spawn(s, fn() -> Unit {
+    let io_body = fn() -> Unit {
     while ws_stop.load() == 0 {
       let mut next : Option[(Int, link_ui::Cmd)] = None
       by_link_queue.with_lock(fn(q : Array[(Int, link_ui::Cmd)]) -> Unit {
@@ -2424,11 +2604,16 @@ pub fn start_link_plugin_runtime(
         }
       }
     }
+      }
+    io_body()
+    io_task_done(io_remaining, io_done)
   })
 
   // 3. Standalone browser PKCE login loop (skipped when embedded in Monoid)
   if !embedded {
+    let _ = io_remaining.fetch_add(1)
     spawn(s, fn() -> Unit {
+      let io_body = fn() -> Unit {
       while ws_stop.load() == 0 {
         let mut next_gen : Option[Int] = None
         login_queue.update(fn(q : Array[Int]) -> Array[Int] {
@@ -2506,11 +2691,16 @@ pub fn start_link_plugin_runtime(
           }
         }
       }
+          }
+      io_body()
+      io_task_done(io_remaining, io_done)
     })
   }
 
   // 4. `/v1/ws` push loop (strict `auth_ok`, ping/pong liveness, independent grace watchdog).
+  let _ = io_remaining.fetch_add(1)
   spawn(s, fn() -> Unit {
+    let io_body = fn() -> Unit {
     run_v1_ws_loop_managed_native(
       world,
       ws_cfg_box,
@@ -2559,11 +2749,16 @@ pub fn start_link_plugin_runtime(
       },
       conn_log=conn_log_sink,
     )
+      }
+    io_body()
+    io_task_done(io_remaining, io_done)
   })
 
   // 4b. Independent offline-grace watchdog thread (blocks on `grace_wake` when healthy or signed out;
   // fires `GraceTimerFired` promptly even when `ws_connect`/TLS handshake hangs past `offline_grace_ms`).
+  let _ = io_remaining.fetch_add(1)
   spawn(s, fn() -> Unit {
+    let io_body = fn() -> Unit {
     while ws_stop.load() == 0 {
       let mut pending_gen = -1
       let mut down_since = 0L
@@ -2596,6 +2791,9 @@ pub fn start_link_plugin_runtime(
       let slice = if rem > 50L { 50 } else if rem > 0L { rem.to_int() } else { 1 }
       sleep_ms(world, slice)
     }
+      }
+    io_body()
+    io_task_done(io_remaining, io_done)
   })
 
   let boot_gen = account_gen.load()
@@ -2631,5 +2829,6 @@ pub fn start_link_plugin_runtime(
     }
   }
 
-  (worker, handle)
+  io_task_done(io_remaining, io_done)
+  (handle_opt, stop)
 }
