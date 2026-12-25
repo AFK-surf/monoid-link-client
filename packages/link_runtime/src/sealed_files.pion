@@ -12,8 +12,9 @@
 // gave back for it:
 //   mark[8] || format version[1] || which key[1] || slot[16] || the store's bytes
 //
-// Three things are told apart (`local_file_fault_kind`) and nothing is ever written over for any of them:
-//   the system store can't be opened now; a newer app wrote the file; the file is damaged.
+// Four things are told apart (`local_file_fault_kind`) and nothing is ever written over for any of them:
+//   the system store can't be opened now; it works and has no such key (the files came here in a backup, the key did
+//   not); a newer app wrote the file; the file is damaged.
 // A key is made only where no sealed file needs one that is gone.
 
 import "crypto"
@@ -36,6 +37,7 @@ let TAG_LEN : Int = 16
 // What an error of this file's begins with, wherever it is passed on: `local_file_fault_kind` reads it back.
 let KEYS_LOCKED : String = "KEYS_LOCKED"
 let NEWER_FORMAT : String = "NEWER_FORMAT"
+let KEY_GONE : String = "KEY_GONE"
 
 /// Who keeps the keys of the accounts under a data directory.
 pub enum KeyStore {
@@ -45,7 +47,8 @@ pub enum KeyStore {
   InFiles
   /// A system store that can't be opened. For tests.
   Locked
-  /// A system store without the key: the files came to another device in a backup, the key did not. For tests.
+  /// The system store of another device, the files came to in a backup: it has the keys made there, and none of those
+  /// kept `InFiles`. For tests.
   Elsewhere
 }
 
@@ -111,6 +114,7 @@ pub fn keep_keys_in_native(root_home_dir : String, store : KeyStore) -> Unit {
     stores.push((root_home_dir, store))
     LocalKeys::{ stores, open }
   })
+  forget_asked_again_native(root_home_dir)
 }
 
 fn is_under(dir : String, root : String) -> Bool {
@@ -136,6 +140,8 @@ fn store_of(dir : String) -> Option[KeyStore] {
 pub fn local_file_fault_kind(err : String) -> link_ui::IdentityFaultKind {
   if str_contains(err, KEYS_LOCKED) {
     link_ui::IdentityFaultKind::KeysLocked
+  } else if str_contains(err, KEY_GONE) {
+    link_ui::IdentityFaultKind::KeyGone
   } else if str_contains(err, NEWER_FORMAT) {
     link_ui::IdentityFaultKind::NeedsUpdate
   } else {
@@ -223,7 +229,7 @@ fn open_bytes(name : String, kind : KeyKind, k : OpenKey, raw : Bytes) -> Result
 
 fn store_fault(e : link_keystore::KeystoreErr) -> String {
   match e {
-    link_keystore::KeystoreErr::NotFound => "the key is gone from the system's store"
+    link_keystore::KeystoreErr::NotFound => KEY_GONE + ": the system's store does not have the key"
     link_keystore::KeystoreErr::AuthFailed => "the key's file is damaged"
     link_keystore::KeystoreErr::BadArg => "the key's file is damaged"
     _ => KEYS_LOCKED + ": the system's store can't be opened now"
@@ -240,17 +246,46 @@ fn from_store(r : Result[Bytes, link_keystore::KeystoreErr]) -> Result[Bytes, St
 fn KeyStore::wrap(self : KeyStore, slot : Bytes, key : Bytes) -> Result[Bytes, String] {
   match self {
     KeyStore::System => from_store(link_keystore::wrap_secret(hex_of(slot), key))
-    KeyStore::InFiles | KeyStore::Elsewhere => Ok(key)
+    KeyStore::InFiles => Ok(key)
+    KeyStore::Elsewhere => Ok(bytes_cat("e".to_bytes(), key))
     KeyStore::Locked => Err(store_fault(link_keystore::KeystoreErr::Unavailable))
   }
 }
 
-fn KeyStore::unwrap(self : KeyStore, slot : Bytes, blob : Bytes) -> Result[Bytes, String] {
+fn KeyStore::unwrap(self : KeyStore, w : World, slot : Bytes, blob : Bytes) -> Result[Bytes, String] {
   match self {
-    KeyStore::System => from_store(link_keystore::unwrap_secret(hex_of(slot), blob))
+    KeyStore::System => match link_keystore::unwrap_secret(hex_of(slot), blob) {
+      // (a store that is not all right may say so too, and the key be there tomorrow)
+      Err(link_keystore::KeystoreErr::NotFound) if !store_keeps_native(
+        w, link_keystore::wrap_secret, link_keystore::unwrap_secret, link_keystore::forget_secret,
+      ) => Err(store_fault(link_keystore::KeystoreErr::Unavailable))
+      r => from_store(r)
+    }
     KeyStore::InFiles => if blob.length() == 32 { Ok(blob) } else { Err(store_fault(link_keystore::KeystoreErr::AuthFailed)) }
-    KeyStore::Elsewhere => Err(store_fault(link_keystore::KeystoreErr::NotFound))
+    KeyStore::Elsewhere => if blob.length() == 33 { Ok(part(blob, 1, 33)) } else { Err(store_fault(link_keystore::KeystoreErr::NotFound)) }
     KeyStore::Locked => Err(store_fault(link_keystore::KeystoreErr::Unavailable))
+  }
+}
+
+/// Whether a store takes a key, gives the same one back, and forgets it: only then is its "no such key" believed.
+fn store_keeps_native(
+  w : World,
+  wrap : (String, Bytes) -> Result[Bytes, link_keystore::KeystoreErr],
+  unwrap : (String, Bytes) -> Result[Bytes, link_keystore::KeystoreErr],
+  forget : (String) -> Result[Unit, link_keystore::KeystoreErr],
+) -> Bool {
+  match (random_bytes_or_err(w, SLOT_LEN), random_bytes_or_err(w, 32)) {
+    (Ok(slot), Ok(key)) => {
+      let name = hex_of(slot)
+      let kept = match wrap(name, key) {
+        Ok(blob) => unwrap(name, blob) is Ok(back) && same_bytes(back, key)
+        Err(_) => false
+      }
+      // (asked for even when it did not come back: it may have been kept)
+      let gone = forget(name).is_ok()
+      kept && gone
+    }
+    _ => false
   }
 }
 
@@ -276,7 +311,7 @@ fn read_key_file(w : World, dir : String, kind : KeyKind, store : KeyStore) -> R
     return Err(kind.file() + " is damaged")
   }
   let slot = slot_in(kind.file(), raw, kind)?
-  let key = store.unwrap(slot, part(raw, HEAD_LEN, raw.length()))?
+  let key = store.unwrap(w, slot, part(raw, HEAD_LEN, raw.length()))?
   Ok(OpenKey::{ dir: dir, kind: kind.byte(), slot: slot, key: key })
 }
 

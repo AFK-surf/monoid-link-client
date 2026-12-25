@@ -1,0 +1,163 @@
+// Registering this device again, when what the account keeps here can't be read any more: the key did not come along
+// with a backup (`KeyGone`), or a file is damaged.
+//
+// The account's directory is not touched. A new one grows beside it, `<dir>.again`, with keys of its own, and there the
+// device is registered as any new one, with the recovery code. Until it is, the old directory is the account's; from the
+// moment the new one holds an identity, that one is (`live_account_dir`). At the next start of the app the old one steps
+// aside as `<dir>.kept-<time>`, for good, and the new one takes its name. A stop at any point leaves both whole.
+
+import "fs"
+
+let AGAIN : String = ".again"
+let KEPT : String = ".kept-"
+
+/// The data directories whose person asked for it, each with the account's directory it was used for (empty: none yet).
+/// Asked once, it holds for that account alone, for as long as the app runs.
+let ASKED_AGAIN : Mutex[Array[(String, String)]] = Mutex::new([])
+
+pub fn ask_to_register_again_native(root_home_dir : String) -> Unit {
+  forget_asked_again_native(root_home_dir)
+  ASKED_AGAIN.update(fn(old : Array[(String, String)]) -> Array[(String, String)] {
+    old.push((root_home_dir, ""))
+    old
+  })
+}
+
+fn forget_asked_again_native(root_home_dir : String) -> Unit {
+  ASKED_AGAIN.update(fn(old : Array[(String, String)]) -> Array[(String, String)] {
+    let left : Array[(String, String)] = []
+    for a in old { if a.0 != root_home_dir { left.push(a) } }
+    left
+  })
+}
+
+/// Whether the person asked for it, for the account in `dir`.
+fn asked_again_for(root_home_dir : String, dir : String) -> Bool {
+  let mut asked = false
+  ASKED_AGAIN.update(fn(old : Array[(String, String)]) -> Array[(String, String)] {
+    let out : Array[(String, String)] = []
+    for a in old {
+      if a.0 == root_home_dir && (a.1 == "" || a.1 == dir) {
+        asked = true
+        out.push((a.0, dir))
+      } else {
+        out.push(a)
+      }
+    }
+    out
+  })
+  asked
+}
+
+/// The account's directory by now: the one beside it as soon as that holds an identity.
+fn live_account_dir(w : World, dir : String) -> String {
+  if fs_exists(w, state_file_path(dir + AGAIN, "identity")) { dir + AGAIN } else { dir }
+}
+
+/// The name an account's directory has once all is settled.
+fn settled_account_dir(dir : String) -> String {
+  let n = dir.length() - AGAIN.length()
+  if n > 0 && dir.slice(n, dir.length()) == AGAIN { dir.slice(0, n) } else { dir }
+}
+
+/// Where a sign-in keeps the account: its own directory, or the new one beside it when the person asked to register again
+/// and the old one still can't be read. A directory that opens after all is used, whatever was asked.
+fn dir_to_sign_in_native(w : World, root_home_dir : String, server : String, user_id : String) -> Result[String, String] {
+  let dir = ensure_account_dir_native(w, root_home_dir, server, user_id)?
+  if settled_account_dir(dir) != dir {
+    return Ok(dir)
+  }
+  let fault = match account_files_fault(w, dir) {
+    Some(e) => e
+    None => return Ok(dir)
+  }
+  if !local_file_fault_kind(fault).needs_registering() || !asked_again_for(root_home_dir, dir) {
+    // (whoever signs in reads it again, and says why it won't do)
+    return Ok(dir)
+  }
+  let next = dir + AGAIN
+  // One begun before is gone on with: the device it sent may be registered already.
+  match if fs_exists(w, next) { account_files_fault(w, next) } else { None } {
+    Some(e) if local_file_fault_kind(e).needs_registering() => rename_dir_native(w, next, free_name(w, next + KEPT))?
+    Some(e) => return Err(e)
+    None => ()
+  }
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit { res = ensure_private_dir(w, next) })
+  res?
+  Ok(next)
+}
+
+fn account_files_fault(w : World, dir : String) -> Option[String] {
+  match load_json_state_checked(w, dir, "auth") {
+    Ok(_) => ()
+    Err(e) => return Some(e)
+  }
+  match open_account_files_native(w, dir) {
+    Ok(_) => None
+    Err(e) => Some(e)
+  }
+}
+
+/// Gives every directory registered anew its name, and the one it follows a name to be kept under. For the start of the
+/// app alone, before anything is read: a running one goes on where it is. What can't be renamed now stays as good as it
+/// was, for the next start.
+pub fn settle_registered_again_native(w : World, root_home_dir : String) -> Unit {
+  if root_home_dir.length() == 0 {
+    return ()
+  }
+  let accounts = join_path(root_home_dir, "accounts")
+  for svc in dir_names_native(w, accounts) {
+    let in_svc = join_path(accounts, svc)
+    for name in dir_names_native(w, in_svc) {
+      let next = join_path(in_svc, name)
+      let dir = settled_account_dir(next)
+      if dir == next || !fs_exists(w, state_file_path(next, "identity")) {
+        continue
+      }
+      let done = match if fs_exists(w, dir) { rename_dir_native(w, dir, free_name(w, dir + KEPT)) } else { Ok(()) } {
+        Ok(_) => rename_dir_native(w, next, dir)
+        Err(e) => Err(e)
+      }
+      match done {
+        Ok(_) => ()
+        Err(e) => log_fault_native(w, "putting the account registered again in its place", e)
+      }
+    }
+  }
+}
+
+fn dir_names_native(w : World, dir : String) -> Array[String] {
+  if !fs_exists(w, dir) {
+    return []
+  }
+  match fs::read_dir_names_unsorted(w, dir) {
+    Ok(names) => names
+    Err(_) => []
+  }
+}
+
+fn free_name(w : World, stem : String) -> String {
+  let at = stem + clock_now_ms(w).to_string()
+  let mut name = at
+  let mut n = 1
+  while fs_exists(w, name) {
+    n = n + 1
+    name = at + "-" + n.to_string()
+  }
+  name
+}
+
+fn rename_dir_native(w : World, from : String, to : String) -> Result[Unit, String] {
+  let mut res : Result[Unit, String] = Ok(())
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    res = match fs::rename(w, from, to) {
+      Ok(_) => {
+        if !fs::is_windows() { let _ = fs::sync_dir(w, fs_dir_of(to)) }
+        Ok(())
+      }
+      Err(e) => Err("rename failed (" + from + "): " + e.message)
+    }
+  })
+  res
+}

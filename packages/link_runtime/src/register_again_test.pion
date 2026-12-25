@@ -1,0 +1,253 @@
+// The account's files are here and can't be read: this device is registered again beside them, with the recovery code,
+// and they stay as they were.
+
+import "fs"
+import "json"
+import "link_keystore"
+import "link_ui"
+
+/// The app inside Monoid, signed in as Lin.
+fn ra_host(url : String) -> link_ui::LinkPluginHost {
+  link_ui::LinkPluginHost::{ ..sf_host(), embedded_in_monoid: true, monoid_account_sub: fn() -> String { "sub-lin" }, relay_origin: url }
+}
+
+/// Lin's account on this device as the app left it, sealed, in a data directory of its own.
+fn ra_home(w : World, n : Int, url : String) -> SfHome {
+  let root = "/tmp/mlk-again-" + clock_now_ms(w).to_string() + "-" + n.to_string()
+  let dir = sf_ok(ensure_account_dir_native(w, root, url, ao_uuid(1)))
+  sf_ok(save_json_state(w, dir, "auth", json::Json::obj([
+    ("server", json::Json::str(url)), ("user_id", json::Json::str(ao_uuid(1))), ("session_token", json::Json::str("tok-old")),
+    ("monoid_sub", json::Json::str("sub-lin")),
+  ])))
+  for name in sf_names() { sf_ok(save_json_state(w, dir, name, sf_said(name))) }
+  sf_ok(save_active_account_native(w, root, url, ao_uuid(1), dir))
+  let h = SfHome::{ root, dir }
+  sf_restart(h, KeyStore::InFiles)
+  sf_ok(open_account_files_native(w, dir))
+  sf_all_sealed(w, h, "as it was")
+  h
+}
+
+/// One run of the app: `presses` are sent one after another, each once the page has said what stands before it. Gives what
+/// was said, in order.
+fn ra_run(w : World, h : SfHome, url : String, store : KeyStore, presses : Array[(String, link_ui::Cmd)], until : String) -> Array[String] {
+  let said : Array[String] = []
+  scope(w, fn(s : Scope) -> Unit {
+    let (worker, handle) = start_link_plugin_runtime(w, s, ra_host(url), h.root, url, "", default_server_url=url, keys=store)
+    let mut at = 0
+    let mut seen = 0
+    let mut left = 400
+    while left > 0 {
+      left = left - 1
+      let ask : Array[String] = []
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::IdentityGateError(link_ui::Notice::AccountUnconfirmed(k)) => said.push(match k {
+            link_ui::IdentityFaultKind::KeyGone => "key gone"
+            link_ui::IdentityFaultKind::LocalFile => "damaged"
+            link_ui::IdentityFaultKind::KeysLocked => "locked"
+            _ => "gate: " + k.words()
+          })
+          link_ui::Ev::HydrateDeviceRecoveryRequired(true, _) => said.push("the code, please")
+          link_ui::Ev::OneTimeRecoveryCode(c) => if c != "" { said.push("a new account") }
+          link_ui::Ev::RecoveryDrillDone(ok, _) => said.push(if ok { "back" } else { "not back" })
+          link_ui::Ev::ServerSyncDone(true, _) => said.push("synced")
+          link_ui::Ev::MonoidIdentityChallenge(_, _, verifier) => ask.push(verifier)
+          _ => ()
+        }
+      })
+      for v in ask { let _ = worker.send(link_ui::Cmd::ExchangeMonoidIdentityFor("id-token", v, "sub-lin")) }
+      // (only what was said since the last press counts)
+      let want = if at < presses.length() { presses[at].0 } else { until }
+      let mut came = false
+      while seen < said.length() && !came {
+        came = said[seen] == want
+        seen = seen + 1
+      }
+      if came {
+        if at >= presses.length() { left = 0 } else { let _ = worker.send(presses[at].1) }
+        at = at + 1
+      }
+      if left > 0 { sleep_ms(w, 10) }
+    }
+    handle.shutdown()
+    if at <= presses.length() { panic("waited for \"" + (if at < presses.length() { presses[at].0 } else { until }) + "\", and was told: " + said.join(", ")) }
+  })
+  said
+}
+
+fn ra_beside(w : World, h : SfHome, mark : String) -> Array[String] {
+  let up = fs_dir_of(h.dir)
+  let out : Array[String] = []
+  for nm in dir_names_native(w, up) { if str_contains(nm, mark) { out.push(join_path(up, nm)) } }
+  out
+}
+
+fn ra_device(w : World, dir : String) -> String {
+  match load_json_state_checked(w, dir, "identity") {
+    Ok(Some(j)) => j.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+    Ok(None) => ""
+    Err(e) => panic(e)
+  }
+}
+
+/// The new directory is in place, and the old one is beside it under another name, byte for byte what it was.
+fn ra_settled(w : World, h : SfHome, before : String, device : String, how : String) -> Unit {
+  let kept = ra_beside(w, h, KEPT)
+  ur_must(kept.length() == 1, how + ": the old files are kept, once")
+  ur_must(sf_all_raw(w, SfHome::{ root: h.root, dir: kept[0] }) == before, how + ": and not a byte of them changed")
+  ur_must(ra_beside(w, h, AGAIN).length() == 0, how + ": nothing is left half way")
+  ur_must(ra_device(w, h.dir) == device, how + ": the account has the new device")
+}
+
+test "files here and no key for them: with the recovery code this device is registered again, and the old files are kept as they were" (w : World) {
+  let (lin, code) = dt_lin_with_code()
+  for damaged in [false, true] {
+    let how = if damaged { "damaged" } else { "key gone" }
+    let scratch = dt_dir(w, if damaged { 41 } else { 40 })
+    let homes : Array[(SfHome, String)] = []
+    let seen = dt_answering(w, scratch, [lin.entry], [], fn(cfg : RelayConfig, _emit : (link_ui::Ev) -> Unit) -> Unit {
+      let url = cfg.base_url
+      let h = ra_home(w, if damaged { 2 } else { 1 }, url)
+      if damaged { sf_ok(write_secret_file_0600(w, state_file_path(h.dir, "identity"), "?".to_bytes())) }
+      let store = if damaged { KeyStore::InFiles } else { KeyStore::Elsewhere }
+      let before = sf_all_raw(w, h)
+      let said = ra_run(w, h, url, store, [
+        (how, link_ui::Cmd::RegisterDeviceAgain),
+        ("the code, please", link_ui::Cmd::RecoverIdentityAndHistory(code)),
+      ], "back")
+      for t in said { if t == "a new account" { panic(how + ": no other account is made") } }
+      ur_must(sf_all_raw(w, h) == before, how + ": the old files are where they were, as they were")
+      homes.push((h, before))
+      // the app starts again: it is in, asks nobody anything, and the directories have their names
+      let device = ra_device(w, h.dir + AGAIN)
+      ur_must(device != "", how + ": a device was made")
+      let again = ra_run(w, h, url, store, [], "synced")
+      for t in again { if t != "synced" { panic(how + ", started again: " + t) } }
+      ra_settled(w, h, before, device, how)
+      // and once more, with nothing to do
+      let _ = ra_run(w, h, url, store, [], "synced")
+      ra_settled(w, h, before, device, how + ", twice")
+    })
+    ur_must(seen.ids.length() == 1, how + ": one device was registered: " + seen.ids.length().to_string())
+    sf_away(w, homes[0].0)
+    let _ = fs::remove_all(w, scratch)
+  }
+}
+
+test "an answer lost, and the app closed, while registering again: it asks anew and goes on with the same device" (w : World) {
+  let (lin, code) = dt_lin_with_code()
+  let scratch = dt_dir(w, 42)
+  let seen = dt_answering(w, scratch, [lin.entry], [DtAnswer::{ takes: true, status: 500, body: "{\"code\":\"internal\"}" }], fn(cfg : RelayConfig, _emit : (link_ui::Ev) -> Unit) -> Unit {
+    let url = cfg.base_url
+    let h = ra_home(w, 3, url)
+    let before = sf_all_raw(w, h)
+    let presses = [
+      ("key gone", link_ui::Cmd::RegisterDeviceAgain),
+      ("the code, please", link_ui::Cmd::RecoverIdentityAndHistory(code)),
+    ]
+    let _ = ra_run(w, h, url, KeyStore::Elsewhere, presses, "not back")
+    ur_must(sf_all_raw(w, h) == before && ra_device(w, h.dir + AGAIN) == "", "not registered as far as anybody knows")
+    // (it is not taken for done: the old files are still the account's)
+    let _ = ra_run(w, h, url, KeyStore::Elsewhere, presses, "back")
+    let device = ra_device(w, h.dir + AGAIN)
+    let _ = ra_run(w, h, url, KeyStore::Elsewhere, [], "synced")
+    ra_settled(w, h, before, device, "in the end")
+    sf_away(w, h)
+  })
+  ur_must(seen.ids.length() == 1, "one device was registered: " + seen.ids.length().to_string())
+  let _ = fs::remove_all(w, scratch)
+}
+
+test "a store that can't be opened, or files that open after all, lead to no new device" (w : World) {
+  let url = "http://127.0.0.1:9"
+  let h = ra_home(w, 4, url)
+  let before = sf_all_raw(w, h)
+  let to = fn() -> String { sf_ok(dir_to_sign_in_native(w, h.root, url, ao_uuid(1))) }
+  // (the store, whether it was asked for, whether a new directory is begun)
+  let rows = [
+    (KeyStore::Locked, true, false), (KeyStore::InFiles, true, false), (KeyStore::Elsewhere, false, false), (KeyStore::Elsewhere, true, true),
+    // (one begun already is no reason: the key is back)
+    (KeyStore::InFiles, true, false), (KeyStore::Locked, true, false),
+  ]
+  for i in 0..<rows.length() {
+    sf_restart(h, rows[i].0)
+    if rows[i].1 { ask_to_register_again_native(h.root) }
+    ur_must((to() != h.dir) == rows[i].2, "row " + i.to_string())
+    ur_must(sf_all_raw(w, h) == before, "row " + i.to_string() + " wrote nothing")
+  }
+  // asked for one account, it does not hold for another one
+  sf_restart(h, KeyStore::Elsewhere)
+  ask_to_register_again_native(h.root)
+  let _ = to()
+  ur_must(!asked_again_for(h.root, h.dir + "x") && asked_again_for(h.root, h.dir), "for the account it was used for alone")
+  sf_away(w, h)
+}
+
+test "a new directory that can't be read either is put aside too, never thrown away" (w : World) {
+  let url = "http://127.0.0.1:9"
+  let h = ra_home(w, 5, url)
+  sf_restart(h, KeyStore::Elsewhere)
+  ask_to_register_again_native(h.root)
+  let next = sf_ok(dir_to_sign_in_native(w, h.root, url, ao_uuid(1)))
+  sf_ok(save_json_state(w, next, "auth", sf_said("auth")))
+  sf_ok(save_json_state(w, next, "identity_pending", sf_said("identity_pending")))
+  sf_ok(write_secret_file_0600(w, join_path(next, KeyKind::Identity.file()), "?".to_bytes()))
+  let spoilt = sf_all_raw(w, SfHome::{ root: h.root, dir: next })
+  sf_restart(h, KeyStore::Elsewhere)
+  ask_to_register_again_native(h.root)
+  ur_must(sf_ok(dir_to_sign_in_native(w, h.root, url, ao_uuid(1))) == next && dir_names_native(w, next).length() == 0, "it begins anew")
+  let kept = ra_beside(w, h, KEPT)
+  ur_must(kept.length() == 1 && sf_all_raw(w, SfHome::{ root: h.root, dir: kept[0] }) == spoilt, "the spoilt one is kept")
+  // (nothing of it is taken for a registered device at the next start)
+  settle_registered_again_native(w, h.root)
+  ur_must(fs_exists(w, h.dir) && ra_beside(w, h, KEPT).length() == 1, "and the account's files are where they were")
+  sf_away(w, h)
+}
+
+test "stopped between the two renames, the next start ends it, and until then the new files are the account's" (w : World) {
+  let url = "http://127.0.0.1:9"
+  let h = ra_home(w, 6, url)
+  let before = sf_all_raw(w, h)
+  sf_restart(h, KeyStore::Elsewhere)
+  ask_to_register_again_native(h.root)
+  let next = sf_ok(dir_to_sign_in_native(w, h.root, url, ao_uuid(1)))
+  sf_ok(save_json_state(w, next, "identity", json::Json::obj([("device", json::Json::obj([("device_id", json::Json::str("d-new"))]))])))
+  sf_ok(save_active_account_native(w, h.root, url, ao_uuid(1), next))
+  sf_ok(rename_dir_native(w, h.dir, h.dir + KEPT + "1"))
+  let live = fn() -> String { match sf_ok(load_active_account_native(w, h.root)) { Some((_, _, d)) => d; None => "(none)" } }
+  ur_must(live() == next && sf_ok(ensure_account_dir_native(w, h.root, url, ao_uuid(1))) == next, "the new files are the account's")
+  sf_restart(h, KeyStore::Elsewhere)
+  settle_registered_again_native(w, h.root)
+  ur_must(live() == h.dir, "and have its name after a start")
+  ra_settled(w, h, before, "d-new", "ended")
+  sf_away(w, h)
+}
+
+test "a store's word that it has no such key is believed only when it keeps another one" (w : World) {
+  let bad = link_keystore::KeystoreErr::NotFound
+  let some = Bytes::new(32)
+  // (does it take it, does it give it back, the same one, does it forget it)
+  let rows = [(true, true, true, true), (false, true, true, true), (true, false, true, true), (true, true, false, true), (true, true, true, false)]
+  for i in 0..<rows.length() {
+    let r = rows[i]
+    let kept : Mutex[Bytes] = Mutex::new(Bytes::new(0))
+    let forgot = AtomicInt::new(0)
+    let works = store_keeps_native(
+      w,
+      fn(_slot : String, key : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] {
+        if !r.0 { return Err(bad) }
+        kept.update(fn(_o : Bytes) -> Bytes { key })
+        Ok(Bytes::new(0))
+      },
+      fn(_slot : String, _blob : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] {
+        if !r.1 { return Err(bad) }
+        let mut k = some
+        if r.2 { kept.with_lock(fn(v : Bytes) -> Unit { k = v }) }
+        Ok(k)
+      },
+      fn(_slot : String) -> Result[Unit, link_keystore::KeystoreErr] { forgot.store(1); if r.3 { Ok(()) } else { Err(bad) } },
+    )
+    ur_must(works == (i == 0) && forgot.load() == 1, "row " + i.to_string())
+  }
+}
