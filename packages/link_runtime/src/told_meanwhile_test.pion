@@ -1,0 +1,157 @@
+// A sync tells the page all anew by what it read, and other threads go on in the meantime. Here they do so between what a
+// sync read and its first word, and right after that word: the page must show the same as with no sync at all.
+
+import "json"
+import "link_ui"
+
+/// What a page has of what it is told, put together as the pages do.
+struct TmPage {
+  mut has : link_ui::UiSnapshot
+}
+
+fn tm_page() -> TmPage { TmPage::{ has: link_ui::empty_live_snapshot("", "", "") } }
+
+fn TmPage::hears(self : TmPage, ev : link_ui::Ev) -> Unit {
+  let has = self.has
+  match ev {
+    link_ui::Ev::HydrateAccount(email, root, since, signed_in, online) => self.has = link_ui::apply_hydrate_account(has, email, root, since, signed_in, online).snapshot
+    link_ui::Ev::HydrateChannel(ch) => {
+      let all : Array[link_ui::ChannelRecoverability] = []
+      for c in has.onboarding.channels { if c.channel_id != ch.channel_id { all.push(c) } }
+      all.push(ch)
+      self.has = link_ui::UiSnapshot::{ ..has, onboarding: link_ui::OnboardingState::{ ..has.onboarding, channels: all } }
+    }
+    link_ui::Ev::ChatOver(cid, over) => self.has = link_ui::UiSnapshot::{ ..has, onboarding: link_ui::OnboardingState::{ ..has.onboarding, channels: link_ui::set_chat_over(has.onboarding.channels, cid, over) } }
+    link_ui::Ev::HydrateLink(link) => {
+      let all : Array[link_ui::ActiveLink] = []
+      for l in has.links { if l.link_id != link.link_id || l.channel_id != link.channel_id { all.push(l) } }
+      all.push(link)
+      self.has = link_ui::UiSnapshot::{ ..has, links: all }
+    }
+    link_ui::Ev::LinkAdmitted(cid, lid, epoch) => self.has = link_ui::UiSnapshot::{ ..has, links: link_ui::update_link_admitted(has.links, cid, lid, epoch) }
+    link_ui::Ev::LinkDisconnected(cid, lid) => self.has = link_ui::UiSnapshot::{ ..has, links: link_ui::update_link_state(has.links, cid, lid, link_ui::AgentState::DisconnectedBlinded) }
+    link_ui::Ev::HydrateMessage(m) => self.has = link_ui::UiSnapshot::{ ..has, messages: link_ui::merge_messages_ordered(has.messages, [m]) }
+    _ => ()
+  }
+}
+
+/// The AIs it shows, by how far each is, the chats, and what was said.
+fn TmPage::shows(self : TmPage) -> String {
+  let out : Array[String] = []
+  for ch in self.has.onboarding.channels { out.push(if ch.over == link_ui::ChatEnd::GoesOn { "chat" } else { "ended chat" }) }
+  for l in self.has.links {
+    out.push(match l.state { link_ui::AgentState::Connected => "AI in"; link_ui::AgentState::DisconnectedBlinded => "AI out"; _ => "AI waits" })
+  }
+  for m in self.has.messages { if m.row == 0L { out.push(m.body) } }
+  out.join(", ")
+}
+
+/// Lin syncs, and the other threads do `unread` when all is read and nothing told yet, and `after` when the page has just
+/// dropped what it had.
+fn tm_sync(w : World, lin : BlSide, page : TmPage, unread : () -> Unit, after : () -> Unit) -> Unit {
+  let mut at = 0
+  let _ = hydrate_all_native(w, lin.cfg, fn(ev : link_ui::Ev) -> Unit {
+    if at == 0 && ev is link_ui::Ev::HydrateAccount(_, _, _, _, _) { at = 1; unread() }
+    page.hears(ev)
+    if at == 1 && ev is link_ui::Ev::HydrateAccount(_, _, _, _, _) { at = 2; after() }
+  })
+  debug_assert(at == 2, "the sync came through")
+}
+
+/// Lin has a chat with its link made. Maya came in by it, if she is `there`, and her AI is still to come.
+fn tm_with(w : World, there : Bool, act : (BlNet, BlSide, BlSide, String, TmPage, (link_ui::Cmd) -> Unit) -> Unit) -> Unit {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    keep_keys_in_native(lin.cfg.home_dir, KeyStore::InFiles)
+    let page = tm_page()
+    let mut made = ("", "")
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatLinkOnly(BL_TASK, "r-1", ""), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev { link_ui::Ev::LinkReadyFor(_, cid, link) => made = (cid, link); _ => () }
+    })
+    if there {
+      maya.does(w, net, link_ui::Cmd::OpenLink(made.1))
+      by_link_cmd_native(w, maya.cfg, link_ui::Cmd::EnterByLink(true), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) })
+    }
+    let does = fn(c : link_ui::Cmd) -> Unit { let _ = handle_cmd_native(w, lin.cfg, c, fn(ev : link_ui::Ev) -> Unit { page.hears(ev) }) }
+    does(link_ui::Cmd::RefreshAll)
+    act(net, lin, maya, made.0, page, does)
+  })
+}
+
+test "an AI that is asked in and comes in while a sync reads is in when the sync is done" (w : World) {
+  for split in [0, 1, 2] {
+    tm_with(w, false, fn(net : BlNet, lin : BlSide, _maya : BlSide, cid : String, page : TmPage, _does : (link_ui::Cmd) -> Unit) -> Unit {
+      let hears = fn(ev : link_ui::Ev) -> Unit { page.hears(ev); lin.hears(ev) }
+      let asked = fn() -> Unit { by_link_cmd_native(w, lin.cfg, link_ui::Cmd::BringMyAi(cid, true), None, fn() -> Bool { true }, hears) }
+      let comes = fn() -> Unit { let _ = handle_auto_admit_event_native(w, lin.cfg, cid, bl_redeem(net, lin.token(-1)), hears) }
+      let nothing = fn() -> Unit {}
+      // before the page drops all, after it, and one of them on each side
+      tm_sync(w, lin, page,
+        if split == 0 { fn() -> Unit { asked(); comes() } } else if split == 1 { asked } else { nothing },
+        if split == 0 { nothing } else if split == 1 { comes } else { fn() -> Unit { asked(); comes() } },
+      )
+      ao_says(page.shows(), "chat, AI in", "split " + split.to_string())
+      tm_sync(w, lin, page, nothing, nothing)
+      ao_says(page.shows(), "chat, AI in", "and after the next")
+    })
+  }
+}
+
+test "an AI that is taken out while a sync reads stays out" (w : World) {
+  tm_with(w, false, fn(net : BlNet, lin : BlSide, _maya : BlSide, cid : String, page : TmPage, does : (link_ui::Cmd) -> Unit) -> Unit {
+    let hears = fn(ev : link_ui::Ev) -> Unit { page.hears(ev); lin.hears(ev) }
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::BringMyAi(cid, true), None, fn() -> Bool { true }, hears)
+    let lid = bl_redeem(net, lin.token(-1))
+    let _ = handle_auto_admit_event_native(w, lin.cfg, cid, lid, hears)
+    tm_sync(w, lin, page, fn() -> Unit { does(link_ui::Cmd::DisconnectLink(cid, lid)) }, fn() -> Unit {})
+    ao_says(page.shows(), "chat, AI out", "Lin's page")
+  })
+}
+
+test "what comes, and what I send, while a sync reads is there when the sync is done, and with no network after that" (w : World) {
+  tm_with(w, true, fn(net : BlNet, lin : BlSide, maya : BlSide, cid : String, page : TmPage, does : (link_ui::Cmd) -> Unit) -> Unit {
+    does(link_ui::Cmd::SendMessage(cid, "m-1", "one"))
+    tm_sync(w, lin, page, fn() -> Unit {
+      maya.does(w, net, link_ui::Cmd::SendMessage(cid, "m-2", "two"))
+      let _ = handle_ws_event_frame_native(w, lin.cfg, bl_dirty(cid), fn(ev : link_ui::Ev) -> Unit { page.hears(ev) })
+      does(link_ui::Cmd::SendMessage(cid, "m-3", "three"))
+    }, fn() -> Unit { does(link_ui::Cmd::SendMessage(cid, "m-4", "four")) })
+    ao_says(page.shows(), "chat, AI waits, one, two, three, four", "Lin's page")
+    let kept : Array[String] = []
+    for m in kept_messages_native(w, lin.cfg.home_dir, cid) { if m.row == 0L { kept.push(m.body) } }
+    ao_says(kept.join(", "), "one, two, three, four", "what is kept here")
+  })
+}
+
+test "a chat made while a sync reads is there when the sync is done, and one that ends in that time stays over" (w : World) {
+  tm_with(w, true, fn(net : BlNet, lin : BlSide, maya : BlSide, cid : String, page : TmPage, does : (link_ui::Cmd) -> Unit) -> Unit {
+    ao_says(page.shows(), "chat, AI waits", "one chat")
+    tm_sync(w, lin, page, fn() -> Unit {
+      by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatLinkOnly("another", "r-2", ""), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit { page.hears(ev) })
+      maya.does(w, net, link_ui::Cmd::LeaveChat(cid))
+      let _ = handle_ws_event_frame_native(w, lin.cfg, bl_dirty(cid), fn(ev : link_ui::Ev) -> Unit { page.hears(ev) })
+    }, fn() -> Unit {})
+    ao_says(page.shows(), "ended chat, chat, AI waits", "Lin's page")
+    debug_assert(kept_chats_native(w, lin.cfg.home_dir).length() == 2, "both are kept here")
+  })
+}
+
+test "words are noted only while a sync reads, and those of another account are not said again" (_w : World) {
+  let heard : Array[String] = []
+  let emit = fn(ev : link_ui::Ev) -> Unit { match ev { link_ui::Ev::LinkDisconnected(_, lid) => heard.push(lid); _ => () } }
+  let out = fn(home : String, lid : String) -> Unit { tell_native(home, link_ui::Ev::LinkDisconnected("c", lid), emit) }
+  let again = fn(home : String, at : Int64) -> String { heard.clear(); tell_again_native(home, at, [], emit); heard.join(" ") }
+  out("tm-lin", "before")
+  let first = read_begins_native()
+  out("tm-lin", "a")
+  let second = read_begins_native()
+  out("tm-maya", "other")
+  out("tm-lin", "b")
+  ao_says(again("tm-lin", first), "a b", "the first sync")
+  ao_says(again("tm-lin", second), "b", "the second")
+  read_done_native(first)
+  ao_says(again("tm-lin", second), "b", "the second, when the first is done")
+  read_done_native(second)
+  let mut left = -1
+  MEANWHILE.with_lock(fn(m : Meanwhile) -> Unit { if m.reads.length() == 0 { left = m.told.length() } })
+  debug_assert(left <= 0, "nothing is kept when none reads")
+}
