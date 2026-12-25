@@ -1,0 +1,541 @@
+/// Structured, zero-`String` connection and login-exchange diagnostics.
+/// Every emitted event contains only fixed enums and integers — no URLs,
+/// links, channel IDs, keys, credentials, proxy addresses, or raw error text.
+
+import "fetch"
+import "ioerr"
+
+#derive(Eq)
+pub enum LinkFaultAt {
+  Connect
+  AuthSend
+  Auth
+  SubscribeSend
+  DrainRead
+  WakePingSend
+  PingSend
+  PingTimeout
+  Read
+  LoginExchange
+}
+
+#derive(Eq)
+pub enum LinkFaultWhy {
+  Timeout
+  PongTimeout
+  Dns
+  Tls
+  Proxy
+  Refused
+  Reset
+  Unreachable
+  Eof
+  HttpStatus
+  WsClose
+  AuthRejected
+  Protocol
+  Io
+  Unknown
+}
+
+#derive(Eq)
+pub struct LinkFault {
+  pub at_ms : Int64
+  pub up_ms : Int64
+  pub phase : LinkFaultAt
+  pub why : LinkFaultWhy
+  pub code : Int
+}
+
+#derive(Eq)
+pub enum LinkConnEvent {
+  /// `(at_ms, dropped_before)` emitted when `/v1/ws` completes `auth_ok`.
+  Up(Int64, Int)
+  /// `(fault, dropped_before)` emitted on involuntary WS drop or `/api/v1/auth/monoid` failure.
+  Down(LinkFault, Int)
+}
+
+/// Non-blocking bounded-channel sink with exact dropped-event accounting.
+/// `dropped` is a leaf `Mutex[Int]` so concurrent WS and login threads never race or block.
+pub struct ConnLogSink {
+  ch : Option[Channel[LinkConnEvent]]
+  dropped : Mutex[Int]
+}
+
+pub fn ConnLogSink::none() -> ConnLogSink {
+  ConnLogSink::{ ch: None, dropped: Mutex::new(0) }
+}
+
+pub fn ConnLogSink::new(ch : Option[Channel[LinkConnEvent]]) -> ConnLogSink {
+  ConnLogSink::{ ch: ch, dropped: Mutex::new(0) }
+}
+
+pub fn ConnLogSink::emit_up(self : ConnLogSink, at_ms : Int64) -> Unit {
+  match self.ch {
+    None => ()
+    Some(ch) => {
+      self.dropped.update(fn(d : Int) -> Int {
+        match ch.try_send(LinkConnEvent::Up(at_ms, d)) {
+          Ok(true) => 0
+          _ => d + 1
+        }
+      })
+    }
+  }
+}
+
+pub fn ConnLogSink::emit_down(self : ConnLogSink, fault : LinkFault) -> Unit {
+  match self.ch {
+    None => ()
+    Some(ch) => {
+      self.dropped.update(fn(d : Int) -> Int {
+        match ch.try_send(LinkConnEvent::Down(fault, d)) {
+          Ok(true) => 0
+          _ => d + 1
+        }
+      })
+    }
+  }
+}
+
+fn cl_ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn cl_parse_ascii_int(s : String) -> Int {
+  if s.length() == 0 || s.length() > 9 {
+    return 0
+  }
+  let mut v = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return 0
+    }
+    v = v * 10 + (c - 48)
+  }
+  v
+}
+
+fn cl_parse_signed_after(s : String, marker : String) -> Option[Int] {
+  let idx = s.index_of(marker)
+  if idx < 0 {
+    return None
+  }
+  let mut i = idx + marker.length()
+  let mut neg = false
+  if i < s.length() && s.code_unit_at(i) == 45 {
+    neg = true
+    i = i + 1
+  }
+  let start = i
+  let mut v = 0L
+  while i < s.length() && i - start < 10 {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      break
+    }
+    v = v * 10L + (c - 48).to_int64()
+    i = i + 1
+  }
+  if i == start {
+    return None
+  }
+  let signed = if neg { 0L - v } else { v }
+  if signed < -2147483648L || signed > 2147483647L {
+    return None
+  }
+  Some(signed.to_int())
+}
+
+fn cl_hex_digit(c : Int) -> Int {
+  if c >= 48 && c <= 57 {
+    c - 48
+  } else if c >= 97 && c <= 102 {
+    c - 87
+  } else if c >= 65 && c <= 70 {
+    c - 55
+  } else {
+    -1
+  }
+}
+
+/// Parse an unsigned 32-bit hex status (such as Schannel `0x80090326`) into
+/// signed 32-bit two's-complement representation so values stay identical on
+/// 32-bit and 64-bit `Int` platforms.
+fn cl_parse_hex_i32(low : String) -> Int {
+  let mut off = 0
+  while off < low.length() {
+    let idx_rel = low.slice(off, low.length()).index_of("0x")
+    if idx_rel < 0 {
+      return 0
+    }
+    let start = off + idx_rel + 2
+    let mut i = start
+    let mut v = 0L
+    while i < low.length() && i - start < 8 {
+      let d = cl_hex_digit(low.code_unit_at(i))
+      if d < 0 {
+        break
+      }
+      v = v * 16L + d.to_int64()
+      i = i + 1
+    }
+    if i > start {
+      let wrapped = if v >= 2147483648L { v - 4294967296L } else { v }
+      return wrapped.to_int()
+    }
+    off = start
+  }
+  0
+}
+
+fn cl_extract_tls_code(low : String) -> Int {
+  let hx = cl_parse_hex_i32(low)
+  if hx != 0 {
+    return hx
+  }
+  match cl_parse_signed_after(low, "osstatus ") {
+    Some(c) => return c
+    None => ()
+  }
+  0
+}
+
+/// Map explicit OS socket error codes (Windows WSA, Linux errno, macOS errno).
+/// Only call with numbers extracted from explicit OS error fields/markers.
+fn cl_classify_os_code(code : Int) -> Option[LinkFaultWhy] {
+  match code {
+    // Windows WSA errors (10000+ / 11000+, disjoint from POSIX errno)
+    10052 | 10053 | 10054 => Some(LinkFaultWhy::Reset)
+    10061 => Some(LinkFaultWhy::Refused)
+    10050 | 10051 | 10064 | 10065 => Some(LinkFaultWhy::Unreachable)
+    10060 => Some(LinkFaultWhy::Timeout)
+    11001 | 11002 | 11003 | 11004 => Some(LinkFaultWhy::Dns)
+    // POSIX errno: common (32=EPIPE), macOS (51/53/54/60/61/65), Linux (101/103/104/110/111/113)
+    32 | 53 | 54 | 103 | 104 => Some(LinkFaultWhy::Reset)
+    61 | 111 => Some(LinkFaultWhy::Refused)
+    51 | 65 | 101 | 113 => Some(LinkFaultWhy::Unreachable)
+    60 | 110 => Some(LinkFaultWhy::Timeout)
+    _ => None
+  }
+}
+
+fn cl_extract_wsa_code(low : String) -> Option[Int] {
+  match cl_parse_signed_after(low, "(wsa ") {
+    Some(c) => return Some(c)
+    None => ()
+  }
+  match cl_parse_signed_after(low, "wsa error ") {
+    Some(c) => return Some(c)
+    None => ()
+  }
+  match cl_parse_signed_after(low, "wsaerr=") {
+    Some(c) => return Some(c)
+    None => ()
+  }
+  None
+}
+
+fn cl_parse_nw_domain_code(low : String) -> Option[(LinkFaultWhy, Int)] {
+  let didx = low.index_of("domain=")
+  if didx < 0 {
+    return None
+  }
+  let dom = match cl_parse_signed_after(low.slice(didx, low.length()), "domain=") {
+    Some(d) => d
+    None => return None
+  }
+  let tail = low.slice(didx, low.length())
+  let code = match cl_parse_signed_after(tail, "code=") {
+    Some(c) => c
+    None => return None
+  }
+  if dom == 1 {
+    return match cl_classify_os_code(code) {
+      Some(w) => Some((w, code))
+      None => Some((LinkFaultWhy::Io, code))
+    }
+  }
+  if dom == 2 {
+    return Some((LinkFaultWhy::Dns, code))
+  }
+  if dom == 3 {
+    // Apple SecureTransport OSStatus: errSSLClosedNoNotify (-9816), errSSLClosedGraceful (-9805), errSSLClosedAbort (-9806)
+    if code == -9816 || code == -9805 {
+      return Some((LinkFaultWhy::Eof, code))
+    }
+    if code == -9806 {
+      return Some((LinkFaultWhy::Reset, code))
+    }
+    return Some((LinkFaultWhy::Tls, code))
+  }
+  None
+}
+
+fn cl_parse_io_tag(low : String) -> Option[(LinkFaultWhy, Int)] {
+  let idx = low.index_of("[io=")
+  if idx < 0 {
+    return None
+  }
+  let tail = low.slice(idx + 4, low.length())
+  let sep = tail.index_of(",code=")
+  if sep <= 0 {
+    return None
+  }
+  let tag = tail.slice(0, sep)
+  let code = match cl_parse_signed_after(tail.slice(sep, tail.length()), ",code=") {
+    Some(c) => c
+    None => 0
+  }
+  match tag {
+    "timeout" => Some((LinkFaultWhy::Timeout, code))
+    "broken_pipe" | "reset" | "aborted" => Some((LinkFaultWhy::Reset, code))
+    "eof" => Some((LinkFaultWhy::Eof, code))
+    "refused" => Some((LinkFaultWhy::Refused, code))
+    "net_unreachable" | "host_unreachable" => Some((LinkFaultWhy::Unreachable, code))
+    "dns" => Some((LinkFaultWhy::Dns, code))
+    _ => {
+      match cl_classify_os_code(code) {
+        Some(w) => Some((w, code))
+        None => None
+      }
+    }
+  }
+}
+
+fn cl_classify_io_error(io : ioerr::IoError) -> (LinkFaultWhy, Int) {
+  match io.kind {
+    ioerr::ErrorKind::TimedOut => (LinkFaultWhy::Timeout, io.code)
+    ioerr::ErrorKind::BrokenPipe | ioerr::ErrorKind::ConnectionReset | ioerr::ErrorKind::ConnectionAborted => {
+      (LinkFaultWhy::Reset, io.code)
+    }
+    ioerr::ErrorKind::UnexpectedEof => (LinkFaultWhy::Eof, io.code)
+    ioerr::ErrorKind::ConnectionRefused => (LinkFaultWhy::Refused, io.code)
+    ioerr::ErrorKind::NetworkUnreachable | ioerr::ErrorKind::HostUnreachable => (LinkFaultWhy::Unreachable, io.code)
+    ioerr::ErrorKind::HostNotFound | ioerr::ErrorKind::HostLookupTemporary => (LinkFaultWhy::Dns, io.code)
+    _ => {
+      match cl_classify_os_code(io.code) {
+        Some(w) => (w, io.code)
+        None => (LinkFaultWhy::Io, io.code)
+      }
+    }
+  }
+}
+
+fn cl_first_http_status(raw : String) -> Int {
+  let st = ws_digits_after(raw, "status=")
+  if st.length() > 0 {
+    return cl_parse_ascii_int(st)
+  }
+  let sp = ws_digits_after(raw, "status ")
+  if sp.length() > 0 {
+    return cl_parse_ascii_int(sp)
+  }
+  let h1 = ws_digits_after(raw, "HTTP/1.1 ")
+  if h1.length() == 3 {
+    return cl_parse_ascii_int(h1)
+  }
+  let h0 = ws_digits_after(raw, "HTTP/1.0 ")
+  if h0.length() == 3 {
+    return cl_parse_ascii_int(h0)
+  }
+  0
+}
+
+fn cl_auth_rejected_code(code : String) -> Int {
+  match code {
+    "invalid_args" => 400
+    "unauthorized" => 401
+    "not_found" => 404
+    "expired" => 410
+    "revoked" => 410
+    "rate_limited" => 429
+    "unavailable" => 503
+    _ => 0
+  }
+}
+
+/// Classify a raw WS/transport error string into a fixed `(LinkFaultWhy, code)` pair.
+/// Order: exact WS tokens -> Proxy -> structured `[io=...,code=...]` -> Timeout ->
+/// handshake/protocol -> explicit OS codes (getaddrinfo / WSA / macOS nw_error domain) ->
+/// specific transport text (Dns / Refused / Unreachable / Reset / Eof) -> Tls (with code) -> Io.
+pub fn classify_ws_fault(raw : String) -> (LinkFaultWhy, Int) {
+  if raw == "ws_closed" {
+    return (LinkFaultWhy::Eof, 0)
+  }
+  if raw.starts_with("ws_closed:code=") {
+    let code = cl_parse_ascii_int(raw.slice("ws_closed:code=".length(), raw.length()))
+    return (LinkFaultWhy::WsClose, code)
+  }
+  if raw == "ws auth_error:unauthorized" {
+    return (LinkFaultWhy::AuthRejected, 401)
+  }
+  if raw == "ws auth_error:unavailable" {
+    return (LinkFaultWhy::AuthRejected, 503)
+  }
+  if raw == "ws auth_ok timeout" {
+    return (LinkFaultWhy::Timeout, 0)
+  }
+  if raw.starts_with("ws auth rejected: ") {
+    let code = raw.slice("ws auth rejected: ".length(), raw.length())
+    return (LinkFaultWhy::AuthRejected, cl_auth_rejected_code(code))
+  }
+  if raw == "pong_timeout" {
+    return (LinkFaultWhy::PongTimeout, 0)
+  }
+  let low = cl_ascii_lower(raw)
+  if str_contains(low, "proxy") {
+    let st = ws_digits_after(raw, "status=")
+    if st.length() > 0 {
+      return (LinkFaultWhy::Proxy, cl_parse_ascii_int(st))
+    }
+    let cd = ws_digits_after(raw, "code=")
+    if cd.length() > 0 {
+      return (LinkFaultWhy::Proxy, cl_parse_ascii_int(cd))
+    }
+    return (LinkFaultWhy::Proxy, 0)
+  }
+  match cl_parse_io_tag(low) {
+    Some(pair) => return pair
+    None => ()
+  }
+  if str_contains(low, "handshake response timeout") || str_contains(low, "handshake write timeout") ||
+     str_contains(low, "timed out") || str_contains(low, "timeout") {
+    let code = match cl_extract_wsa_code(low) {
+      Some(c) => c
+      None => 0
+    }
+    return (LinkFaultWhy::Timeout, code)
+  }
+  if str_contains(low, "handshake rejected") {
+    let st = cl_first_http_status(raw)
+    if st >= 100 && st <= 599 {
+      return (LinkFaultWhy::HttpStatus, st)
+    }
+    return (LinkFaultWhy::Protocol, 0)
+  }
+  if str_contains(low, "handshake build") || str_contains(low, "handshake response too large") ||
+     str_contains(low, "handshake failed") || str_contains(low, "decode error") {
+    return (LinkFaultWhy::Protocol, 0)
+  }
+  // Extract explicit OS error codes before checking "tls" so `ws tls ...` prefixes
+  // never mask WSA / POSIX / getaddrinfo / Network.framework causes.
+  match cl_parse_signed_after(low, "getaddrinfo ") {
+    Some(c) => return (LinkFaultWhy::Dns, c)
+    None => ()
+  }
+  match cl_extract_wsa_code(low) {
+    Some(c) => {
+      return match cl_classify_os_code(c) {
+        Some(w) => (w, c)
+        None => (LinkFaultWhy::Io, c)
+      }
+    }
+    None => ()
+  }
+  match cl_parse_nw_domain_code(low) {
+    Some(pair) => return pair
+    None => ()
+  }
+  // Specific transport text before generic `tls` / `ssl`.
+  if str_contains(low, "dns") || str_contains(low, "getaddrinfo") || str_contains(low, "no such host") ||
+     str_contains(low, "name or service") || str_contains(low, "nodename") ||
+     str_contains(low, "host not found") || str_contains(low, "temporary failure in name resolution") ||
+     str_contains(low, "resolve") {
+    return (LinkFaultWhy::Dns, 0)
+  }
+  if str_contains(low, "connection refused") || str_contains(low, "refused") || str_contains(low, "econnrefused") {
+    return (LinkFaultWhy::Refused, 0)
+  }
+  if str_contains(low, "network is unreachable") || str_contains(low, "no route to host") ||
+     str_contains(low, "host is unreachable") || str_contains(low, "network unreachable") ||
+     str_contains(low, "host unreachable") || str_contains(low, "enetunreach") ||
+     str_contains(low, "ehostunreach") || str_contains(low, "unreachable") {
+    return (LinkFaultWhy::Unreachable, 0)
+  }
+  if str_contains(low, "reset by peer") || str_contains(low, "connection reset") ||
+     str_contains(low, "connection aborted") || str_contains(low, "econnreset") ||
+     str_contains(low, "econnaborted") || str_contains(low, "broken pipe") ||
+     str_contains(low, "epipe") {
+    return (LinkFaultWhy::Reset, 0)
+  }
+  if str_contains(low, "unexpected eof") || str_contains(low, "close_notify") ||
+     str_contains(low, "peer closed") || str_contains(low, "eof") || str_contains(low, "closed") {
+    return (LinkFaultWhy::Eof, 0)
+  }
+  if str_contains(low, "tls") || str_contains(low, "ssl") || str_contains(low, "certificate") ||
+     str_contains(low, "x509") || str_contains(low, "schannel") ||
+     str_contains(low, "decryptmessage") || str_contains(low, "encryptmessage") ||
+     str_contains(low, "acquirecredentialshandle") {
+    return (LinkFaultWhy::Tls, cl_extract_tls_code(low))
+  }
+  if str_contains(low, "poller") || str_contains(low, "write") || str_contains(low, "read") ||
+     str_contains(low, "connect") || str_contains(low, "stalled") {
+    return (LinkFaultWhy::Io, 0)
+  }
+  (LinkFaultWhy::Unknown, 0)
+}
+
+/// Classify a `std/fetch` error using `cause` (`ioerr::IoError`), `kind`, and `message`
+/// so login exchange transport failures retain their real reason and OS error code.
+pub fn classify_fetch_error(e : fetch::FetchError) -> (LinkFaultWhy, Int) {
+  match e.cause {
+    Some(io) => {
+      let (w, c) = cl_classify_io_error(io)
+      if w != LinkFaultWhy::Io {
+        return (w, c)
+      }
+      let (mw, mc) = classify_ws_fault(e.message)
+      if mw != LinkFaultWhy::Unknown && mw != LinkFaultWhy::Io {
+        return (mw, if mc != 0 { mc } else { io.code })
+      }
+      return (LinkFaultWhy::Io, io.code)
+    }
+    None => ()
+  }
+  match e.kind {
+    fetch::ErrorKind::ConnectTimeout | fetch::ErrorKind::Timeout | fetch::ErrorKind::ReadTimeout => {
+      (LinkFaultWhy::Timeout, 0)
+    }
+    fetch::ErrorKind::Proxy => {
+      let (w, c) = classify_ws_fault("proxy " + e.message)
+      if w == LinkFaultWhy::Proxy { (w, c) } else { (LinkFaultWhy::Proxy, 0) }
+    }
+    fetch::ErrorKind::Tls => {
+      let (w, c) = classify_ws_fault(e.message)
+      if w == LinkFaultWhy::Unknown || w == LinkFaultWhy::Io {
+        (LinkFaultWhy::Tls, c)
+      } else {
+        (w, c)
+      }
+    }
+    fetch::ErrorKind::Connect | fetch::ErrorKind::Io => {
+      let (w, c) = classify_ws_fault(e.message)
+      if w == LinkFaultWhy::Unknown {
+        (LinkFaultWhy::Io, 0)
+      } else {
+        (w, c)
+      }
+    }
+    fetch::ErrorKind::Aborted => (LinkFaultWhy::Io, 0)
+    _ => (LinkFaultWhy::Protocol, 0)
+  }
+}
+
+/// Classify a `/api/v1/auth/monoid` HTTP status and raw error string into `(LinkFaultWhy, code)`.
+pub fn classify_http_fault(status : Int, raw : String) -> (LinkFaultWhy, Int) {
+  if status >= 100 && status <= 599 {
+    return (LinkFaultWhy::HttpStatus, status)
+  }
+  classify_ws_fault(raw)
+}
