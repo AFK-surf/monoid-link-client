@@ -150,10 +150,12 @@ pub struct LinkRuntimeHandle {
   root_home_dir : String
   pair_queue : Mutex[Array[(Int, Int, link_ui::PairMode, String)]]
   login_queue : Mutex[Array[Int]]
+  by_link_queue : Mutex[Array[(Int, link_ui::Cmd)]]
   cleanup_queue : Mutex[Array[Int]]
   cleanup_wake : Channel[Int]
   pair_wake : Channel[Int]
   login_wake : Channel[Int]
+  by_link_wake : Channel[Int]
   ws_wake : Channel[Int]
   sync_retry_wake : Channel[Int]
   grace_wake : Channel[Int]
@@ -454,6 +456,7 @@ pub fn LinkRuntimeHandle::shutdown(self : LinkRuntimeHandle) -> Unit {
   let _ = self.login_cancel_gen.fetch_add(1)
   self.pair_queue.update(fn(_q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] { [] })
   self.login_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
+  self.by_link_queue.update(fn(_q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] { [] })
   self.cleanup_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
   self.sync_retry_gen.store(-1)
   self.ws_reconnect_now.store(0)
@@ -461,6 +464,7 @@ pub fn LinkRuntimeHandle::shutdown(self : LinkRuntimeHandle) -> Unit {
   self.cleanup_wake.close()
   self.pair_wake.close()
   self.login_wake.close()
+  self.by_link_wake.close()
   self.ws_wake.close()
   self.sync_retry_wake.close()
   self.grace_wake.close()
@@ -974,6 +978,9 @@ pub fn start_link_plugin_runtime(
   let cleanup_wake : Channel[Int] = Channel::new(1)
   let pair_wake : Channel[Int] = Channel::new(1)
   let login_wake : Channel[Int] = Channel::new(1)
+  // What a station is asked for, each with the account it is for.
+  let by_link_queue : Mutex[Array[(Int, link_ui::Cmd)]] = Mutex::new([])
+  let by_link_wake : Channel[Int] = Channel::new(1)
   let ws_wake : Channel[Int] = Channel::new(1)
   let sync_retry_wake : Channel[Int] = Channel::new(1)
   let grace_wake : Channel[Int] = Channel::new(1)
@@ -1045,10 +1052,12 @@ pub fn start_link_plugin_runtime(
     root_home_dir: root_home_dir,
     pair_queue: pair_queue,
     login_queue: login_queue,
+    by_link_queue: by_link_queue,
     cleanup_queue: cleanup_queue,
     cleanup_wake: cleanup_wake,
     pair_wake: pair_wake,
     login_wake: login_wake,
+    by_link_wake: by_link_wake,
     ws_wake: ws_wake,
     sync_retry_wake: sync_retry_wake,
     grace_wake: grace_wake,
@@ -1255,6 +1264,15 @@ pub fn start_link_plugin_runtime(
           let _ = pair_cancel_gen.fetch_add(1)
           pair_queue.update(fn(_q : Array[(Int, Int, link_ui::PairMode, String)]) -> Array[(Int, Int, link_ui::PairMode, String)] { [] })
           let _ = emit_if_current_gen(world, gate, account_gen.load(), link_ui::Ev::HydratePairSession(link_ui::empty_pair_session()), emit)
+          return ()
+        }
+        link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::EnterByLink(_) | link_ui::Cmd::BringMyAi(_, _) => {
+          let gen = account_gen.load()
+          by_link_queue.update(fn(q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] {
+            q.push((gen, cmd))
+            q
+          })
+          let _ = by_link_wake.try_send(1)
           return ()
         }
         link_ui::Cmd::StartMonoidLogin => {
@@ -1587,6 +1605,37 @@ pub fn start_link_plugin_runtime(
             Some(_) => ()
             None => break
           }
+        }
+      }
+    }
+  })
+
+  // 2b. AIs opened on a station, and the chats they are for. A station takes its time, so nothing else waits for it.
+  let link_station = host.link_station
+  spawn(s, fn() -> Unit {
+    while ws_stop.load() == 0 {
+      let mut next : Option[(Int, link_ui::Cmd)] = None
+      by_link_queue.update(fn(q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] {
+        let left : Array[(Int, link_ui::Cmd)] = []
+        for i in 0..<q.length() { if i == 0 { next = Some(q[0]) } else { left.push(q[i]) } }
+        left
+      })
+      match next {
+        Some((gen, cmd)) => {
+          let mut now = ("", "", "", -1)
+          ws_cfg_box.with_lock(fn(v : (String, String, String, Int)) -> Unit { now = v })
+          let alive = fn() -> Bool { ws_stop.load() == 0 && account_gen.load() == gen }
+          if now.3 == gen && alive() {
+            by_link_cmd_native(
+              world, RelayConfig::{ base_url: now.0, session_token: now.1, home_dir: now.2, root_home_dir: root_home_dir }, cmd, link_station, alive,
+              fn(ev : link_ui::Ev) -> Unit { let _ = emit_if_current_gen(world, gate, gen, ev, fn(e : link_ui::Ev) -> Unit { ctx.emit(e) }) },
+            )
+            let _ = channels_ver.fetch_add(1)
+          }
+        }
+        None => match by_link_wake.recv() {
+          Some(_) => ()
+          None => break
         }
       }
     }
