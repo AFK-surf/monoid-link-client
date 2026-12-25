@@ -285,7 +285,7 @@ try {
     if (esbuild && MINIFY_JS_FILES.has(name)) {
       execFileSync(
         esbuild,
-        [srcPath, "--minify", "--target=es2020", `--outfile=${dstPath}`],
+        [srcPath, "--minify", "--target=es2020", "--tsconfig-raw={}", `--outfile=${dstPath}`],
         { stdio: "inherit" },
       );
     } else {
