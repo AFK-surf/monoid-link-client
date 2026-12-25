@@ -30,6 +30,13 @@ struct LinkFlow {
   /// The chat whose link was copied, not shared, and the one whose link is on its way.
   copied : signals::Signal[String]
   fetching : signals::Signal[String]
+  /// Standalone copy-for-my-AI prompt, its target key (`""` new chat, `"__link__"` join card, or room id), expiry ms, and copied flag.
+  ai_prompt : signals::Signal[String]
+  ai_prompt_room : signals::Signal[String]
+  ai_prompt_exp_ms : signals::Signal[Int64]
+  ai_copied : signals::Signal[Bool]
+  /// Whether the next standalone `AiStep::Elsewhere` opens the OS share sheet (`true`) or copies directly (`false`).
+  ai_share_next : signals::Ref[Bool]
   /// Whether a chat's AIs are folded away, as the reader last left it, by its id.
   folds : signals::Ref[Array[(String, Bool)]]
   /// A new chat was made as my AI came: it takes the place of the page it was asked for on.
@@ -132,24 +139,151 @@ fn LinkFlow::step_for(self : LinkFlow, who : AiAsker) -> AiStep {
   if asked { cur.ai_step } else { AiStep::Idle }
 }
 
+fn ai_asker_key(who : AiAsker) -> String {
+  match who {
+    AiAsker::Room(id) => id
+    AiAsker::Link => "__link__"
+    _ => ""
+  }
+}
+
+fn ai_asker_from_key(key : String) -> AiAsker {
+  if key == "" {
+    AiAsker::NewChat
+  } else if key == "__link__" {
+    AiAsker::Link
+  } else {
+    AiAsker::Room(key)
+  }
+}
+
+/// Standalone v1 copy-for-my-AI mode: enabled only when not embedded in Monoid and no station bridge is wired.
+fn LinkFlow::copy_ai_mode(self : LinkFlow) -> Bool {
+  match self.host {
+    Some(h) => !h.embedded_in_monoid && h.link_station is None
+    None => false
+  }
+}
+
+fn LinkFlow::clear_ai_prompt(self : LinkFlow) -> Unit {
+  self.ai_prompt.set("")
+  self.ai_prompt_room.set("")
+  self.ai_prompt_exp_ms.set(0L)
+  self.ai_copied.set(false)
+}
+
+fn LinkFlow::ai_prompt_valid(self : LinkFlow, room_key : String) -> Bool {
+  let prompt = self.ai_prompt.get()
+  if prompt == "" || self.ai_prompt_room.get() != room_key { return false }
+  let exp = self.ai_prompt_exp_ms.get()
+  let now = self.page.now().now_ms
+  if exp > 0L && now > 0L && now >= exp { return false }
+  true
+}
+
+fn LinkFlow::ai_copied_active(self : LinkFlow, room_key : String) -> Bool {
+  self.ai_copied.get() && self.ai_prompt_valid(room_key)
+}
+
+fn LinkFlow::latest_temp_invite_exp_ms(self : LinkFlow, who : AiAsker) -> Int64 {
+  let cur = self.page.told.v
+  let mut found = 0L
+  for l in cur.links {
+    if !l.owner_is_me || l.is_app_link || l.link_mode != LinkMode::Temporary { continue }
+    if l.state != AgentState::WaitingRedeem || l.expires_at_ms <= 0L { continue }
+    let matches_room = match who {
+      AiAsker::Room(id) => l.channel_id == id
+      _ => true
+    }
+    if matches_room {
+      found = l.expires_at_ms
+    }
+  }
+  found
+}
+
+/// Share the standalone AI prompt via the phone's share sheet (when `prefer_share`), or copy it to the clipboard.
+fn LinkFlow::give_ai_prompt(self : LinkFlow, prompt : String, prefer_share~ : Bool = true) -> Unit {
+  let shared = if prefer_share {
+    match self.host {
+      Some(h) => match h.on_share_link { Some(share) => share(prompt); None => false }
+      None => false
+    }
+  } else {
+    false
+  }
+  if shared {
+    self.ai_copied.set(false)
+  } else {
+    (self.copy)(prompt, fn(ok : Bool) -> Unit {
+      if ok {
+        self.ai_copied.set(true)
+      } else {
+        self.ai_copied.set(false)
+        (self.say)(say_not_copied())
+      }
+    })
+  }
+}
+
+fn LinkFlow::start_ai(self : LinkFlow, who : AiAsker, cmd : Cmd) -> Unit {
+  // (asked alone, it would only wait on: an identity that could not be made ready is tried again when told to)
+  let again = self.page.told.v.identity_prep is IdentityPrepState::Failed(_)
+  self.asker.set(who)
+  if again { self.page.told.v = UiSnapshot::{ ..self.page.told.v, identity_prep: IdentityPrepState::Preparing, identity_prep_pending: true } }
+  self.set_step(AiStep::Opening)
+  self.worker.send(cmd)
+  if again { self.worker.send(Cmd::RetryIdentityPrep) }
+}
+
+fn LinkFlow::trigger_copy_ai(self : LinkFlow, who : AiAsker) -> Unit {
+  let key = ai_asker_key(who)
+  let cmd = match who {
+    AiAsker::NewChat => Cmd::StartChat(say_no_task(), true)
+    AiAsker::Link => Cmd::EnterByLink(true)
+    AiAsker::Room(id) => Cmd::BringMyAi(id, true)
+    AiAsker::Nobody => return ()
+  }
+  if signals::untracked(fn() { self.ai_prompt_valid(key) }) {
+    self.give_ai_prompt(self.ai_prompt.untracked(), prefer_share=false)
+  } else {
+    if ai_goes(self.page.told.v) { return () }
+    self.ai_share_next.v = false
+    self.clear_ai_prompt()
+    self.start_ai(who, cmd)
+  }
+}
+
 fn LinkFlow::ask(self : LinkFlow, who : AiAsker, words : () -> String, icon : Option[String], told : () -> Array[String], enough : () -> Bool, cmd : (Bool) -> Cmd) -> AiAsk {
+  let copy_mode = self.copy_ai_mode()
+  let key = ai_asker_key(who)
   let start = fn(elsewhere : Bool) -> Unit {
-    // (asked alone, it would only wait on: an identity that could not be made ready is tried again when told to)
-    let again = self.page.told.v.identity_prep is IdentityPrepState::Failed(_)
-    self.asker.set(who)
-    if again { self.page.told.v = UiSnapshot::{ ..self.page.told.v, identity_prep: IdentityPrepState::Preparing, identity_prep_pending: true } }
-    self.set_step(AiStep::Opening)
-    self.worker.send(cmd(elsewhere))
-    if again { self.worker.send(Cmd::RetryIdentityPrep) }
+    self.start_ai(who, cmd(elsewhere))
   }
   AiAsk::{
-    words: words,
+    words: if copy_mode {
+      if self.shares() { fn() { say_send_to_computer() } } else { fn() { if self.ai_copied_active(key) { say_copied() } else { say_copy_for_my_ai() } } }
+    } else {
+      words
+    },
     icon: icon,
     told: told,
     step: fn() { self.step_for(who) },
     ready: fn() { !ai_goes(self.page.now()) && enough() },
-    go: fn() { start(false) },
-    elsewhere: if self.page.shown.v.ai_elsewhere { Some(fn() { start(true) }) } else { None },
+    go: fn() {
+      if copy_mode {
+        if signals::untracked(fn() { self.ai_prompt_valid(key) }) {
+          self.give_ai_prompt(self.ai_prompt.untracked(), prefer_share=true)
+        } else {
+          self.ai_share_next.v = true
+          self.clear_ai_prompt()
+          start(true)
+        }
+      } else {
+        start(false)
+      }
+    },
+    elsewhere: if copy_mode { None } else if self.page.shown.v.ai_elsewhere { Some(fn() { start(true) }) } else { None },
     mend: fn(why : AiTrouble) {
       match self.host {
         Some(h) => match h.on_mend_ai { Some(way) => way(why); None => None }
@@ -232,6 +366,7 @@ fn LinkFlow::on_link(self : LinkFlow, channel_id : String, link : String) -> Uni
   if !wanted {
     // (the new chat is made all the same, and nobody asks for it any more)
     if !again && self.asker.untracked() == AiAsker::NewChat {
+      self.clear_ai_prompt()
       self.asker.set(AiAsker::Nobody)
     }
     return ()
@@ -242,6 +377,7 @@ fn LinkFlow::on_link(self : LinkFlow, channel_id : String, link : String) -> Uni
   }
   // (its link is given once it is asked for)
   if !again && self.asker.untracked() == AiAsker::NewChat {
+    self.clear_ai_prompt()
     self.asker.set(AiAsker::Nobody)
     (self.made)(channel_id)
     return ()
@@ -260,7 +396,7 @@ fn LinkFlow::on_step(self : LinkFlow, step : AiStep) -> Unit {
   let who = self.asker.untracked()
   self.set_step(step)
   match step {
-    AiStep::Elsewhere(_, _) => {
+    AiStep::Elsewhere(task, command) => {
       let asks = match who {
         AiAsker::NewChat => at == ActiveSheet::None && signals::untracked(self.room_now) == ""
         AiAsker::Link => at == ActiveSheet::JoinByLink
@@ -268,17 +404,31 @@ fn LinkFlow::on_step(self : LinkFlow, step : AiStep) -> Unit {
         AiAsker::Nobody => false
       }
       if asks {
-        (self.open)(ActiveSheet::AiElsewhere)
+        if self.copy_ai_mode() {
+          let prefer_share = self.ai_share_next.v
+          self.ai_share_next.v = true
+          let prompt = say_copy_ai_prompt(task, command)
+          self.ai_prompt.set(prompt)
+          self.ai_prompt_room.set(ai_asker_key(who))
+          self.ai_prompt_exp_ms.set(self.latest_temp_invite_exp_ms(who))
+          self.give_ai_prompt(prompt, prefer_share=prefer_share)
+        } else {
+          (self.open)(ActiveSheet::AiElsewhere)
+        }
       }
     }
     AiStep::ElsewhereIn(channel_id) => {
+      self.clear_ai_prompt()
       // (a new chat has a link still to be sent)
-      if at == ActiveSheet::AiElsewhere && who != AiAsker::NewChat {
+      if at == ActiveSheet::JoinByLink || (at == ActiveSheet::AiElsewhere && who != AiAsker::NewChat) {
         (self.close)()
         (self.enter)(channel_id)
       }
     }
     AiStep::Idle => {
+      if who == AiAsker::NewChat {
+        self.clear_ai_prompt()
+      }
       if at == ActiveSheet::JoinByLink {
         (self.close)()
       }
@@ -332,5 +482,7 @@ fn LinkFlow::reset(self : LinkFlow) -> Unit {
   self.asker.set(AiAsker::Nobody)
   self.copied.set("")
   self.fetching.set("")
+  self.clear_ai_prompt()
+  self.ai_share_next.v = true
   self.folds.v = []
 }
