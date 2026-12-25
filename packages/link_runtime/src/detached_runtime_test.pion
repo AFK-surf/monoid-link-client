@@ -1,0 +1,107 @@
+// Verifies `start_link_plugin_runtime_with_ctx` returns a `Send`-safe `LinkRuntimeStop`
+// whose `shutdown()` + `wait_io_done()` complete even while the caller's `ui::Worker` is still open
+// (preventing deadlock if an Activity is destroyed before its first frame or `root.owns`).
+
+import "fs"
+import "link_ui"
+import "ui"
+import "view"
+
+test "detached runtime hydrates local room and drains I/O before worker.close()" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let url = "http://127.0.0.1:" + tcp_local_port(w, lfd).to_string()
+  tcp_close(w, lfd)
+  let root = "/tmp/mlk-detached-" + clock_now_ms(w).to_string()
+  reentry_account(w, root, url)
+  let host = link_ui::LinkPluginHost::{
+    embedded_in_monoid: true,
+    request_monoid_identity_token: fn(_n : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(link_ui::MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { "sub_lin_1" },
+    monoid_account_label: fn() -> String { "Lin" },
+    monoid_user_name: fn() -> String { "Lin" },
+    relay_origin: url,
+    sign_in_code: None,
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+    send_button: None,
+    on_share_link: None,
+    on_mend_ai: None,
+    link_station: None,
+    room_statuses: None,
+    ai_sessions: None,
+    window_keys: None,
+    own_window: None,
+    language: fn() -> String { "zh" },
+    app_version: None,
+  }
+  let (worker, ctx) : (ui::Worker[link_ui::Cmd, link_ui::Ev], ui::WorkerCtx[link_ui::Cmd, link_ui::Ev]) =
+    ui::Worker::pair()
+  let stop_box : Mutex[Option[LinkRuntimeStop]] = Mutex::new(None)
+  let worker_closed = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let stop = start_link_plugin_runtime_with_ctx(
+      w,
+      s,
+      ctx,
+      host,
+      root,
+      url,
+      "",
+      default_server_url=url,
+      keys=KeyStore::InFiles,
+    )
+    stop_box.update(fn(_old : Option[LinkRuntimeStop]) -> Option[LinkRuntimeStop] { Some(stop) })
+    let t = ui::Tester::tree(
+      fn(root_view : view::View) -> Unit {
+        link_ui::mount_link_plugin(
+          root_view,
+          host,
+          worker,
+          is_mobile=true,
+          initial_snapshot=link_ui::empty_live_snapshot(url, "native_android", "keystore_tee"),
+        )
+      },
+      w=390.0,
+      h=844.0,
+      platform=1,
+    )
+    let mut left = 100
+    while left > 0 && t.find("Maya") is None {
+      sleep_ms(w, 20)
+      t.frame(ms=16.0)
+      left = left - 1
+    }
+    reentry_must(t.find("Maya") is Some(_), "detached runtime hydrates Maya on mobile")
+    let drained = AtomicInt::new(0)
+    let drain_done : Channel[Int] = Channel::new(1)
+    spawn(s, fn() -> Unit {
+      let mut got : Option[LinkRuntimeStop] = None
+      stop_box.with_lock(fn(v : Option[LinkRuntimeStop]) -> Unit { got = v })
+      match got {
+        Some(st) => {
+          st.shutdown()
+          st.wait_io_done()
+          st.wait_io_done()
+          reentry_must(worker_closed.load() == 0, "I/O drained before worker.close()")
+          drained.store(1)
+        }
+        None => panic("stop missing")
+      }
+      drain_done.close()
+    })
+    while drain_done.recv() is Some(_) {
+      ()
+    }
+    reentry_must(drained.load() == 1, "drain thread finished before worker.close()")
+    t.dispose()
+    worker_closed.store(1)
+    worker.close()
+  })
+  let _ = fs::remove_dir(w, root)
+}
