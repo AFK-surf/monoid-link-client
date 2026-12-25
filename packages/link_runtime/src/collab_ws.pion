@@ -378,6 +378,7 @@ fn sync_ws_subscriptions_native(
   channels_ver : AtomicInt,
   last_ver_box : Array[Int],
   emit : (link_ui::Ev) -> Unit,
+  on_fault~ : (String) -> Unit = fn(_e : String) -> Unit {},
 ) -> (Bool, Bool) {
   let cur_ver = channels_ver.load()
   if cur_ver == last_ver_box[0] {
@@ -406,6 +407,7 @@ fn sync_ws_subscriptions_native(
     }
     Err(e) => {
       log_ws_fault_native(world, "subscribe_send", e)
+      on_fault(e)
       (false, false)
     }
   }
@@ -534,6 +536,7 @@ pub fn run_v1_ws_loop_managed_native(
   on_ws_drop : (Int) -> Unit,
   on_ws_auth_rejected : (Int) -> Unit,
   emit : (link_ui::Ev) -> Unit,
+  conn_log~ : ConnLogSink = ConnLogSink::none(),
 ) -> Unit {
   let eff = conn_cfg.normalized()
   let mut recv_slice = 150
@@ -636,12 +639,29 @@ pub fn run_v1_ws_loop_managed_native(
       continue
     }
     let cfg = RelayConfig::{ base_url: base_url, session_token: token, home_dir: home_dir, root_home_dir: "" }
-    // Anchor disconnect grace BEFORE connect so even a stalled 5s handshake trips the 2s watchdog.
+    let report_down = fn(auth_ok_at : Int64, phase : LinkFaultAt, raw_reason : String) -> Unit {
+      if raw_reason == "cancelled" || stop_flag.load() != 0 || account_gen.load() != my_gen {
+        return ()
+      }
+      let mut same_cfg = false
+      cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
+        same_cfg = quad.0 == base_url && quad.1 == token && quad.2 == home_dir && quad.3 == my_gen
+      })
+      if !same_cfg {
+        return ()
+      }
+      let now_ms = clock_now_ms(world)
+      let up_ms = if auth_ok_at > 0L && now_ms > auth_ok_at { now_ms - auth_ok_at } else { 0L }
+      let (why, code) = classify_ws_fault(raw_reason)
+      conn_log.emit_down(LinkFault::{ at_ms: now_ms, up_ms: up_ms, phase: phase, why: why, code: code })
+    }
+    // Anchor disconnect grace BEFORE connect so even a stalled handshake trips the watchdog.
     on_ws_drop(my_gen)
     let conn = match link_transport::ws_connect(world, base_url, eff.connect_timeout_ms) {
       Ok(c) => c
       Err(e) => {
         log_ws_fault_native(world, "connect", e)
+        report_down(0L, LinkFaultAt::Connect, e)
         emit_ws_changed(false)
         on_ws_drop(my_gen)
         let wait = ws_backoff_ms(attempt)
@@ -668,6 +688,7 @@ pub fn run_v1_ws_loop_managed_native(
       Ok(_) => ()
       Err(e) => {
         log_ws_fault_native(world, "auth_send", e)
+        report_down(0L, LinkFaultAt::AuthSend, e)
         link_transport::ws_close(world, conn)
         emit_ws_changed(false)
         on_ws_drop(my_gen)
@@ -686,6 +707,7 @@ pub fn run_v1_ws_loop_managed_native(
           continue
         }
         log_ws_fault_native(world, "auth", e)
+        report_down(0L, LinkFaultAt::Auth, e)
         emit_ws_changed(false)
         on_ws_drop(my_gen)
         if e == "ws auth_error:unauthorized" {
@@ -701,6 +723,10 @@ pub fn run_v1_ws_loop_managed_native(
         continue
       }
     }
+    if stop_flag.load() != 0 || account_gen.load() != my_gen {
+      link_transport::ws_close(world, conn)
+      continue
+    }
     attempt = 0
     match reconnect_now_opt {
       Some(flag) => flag.store(0)
@@ -710,6 +736,8 @@ pub fn run_v1_ws_loop_managed_native(
       Some(flag) => flag.store(0)
       None => ()
     }
+    let auth_ok_ms = clock_now_ms(world)
+    conn_log.emit_up(auth_ok_ms)
     emit_ws_changed(true)
     on_ws_auth(my_gen)
     let last_ver_box : Array[Int] = [snap_ver]
@@ -734,7 +762,10 @@ pub fn run_v1_ws_loop_managed_native(
         break
       }
       let sync_t0 = clock_now_ms(world)
-      let (sync_ok, did_http) = sync_ws_subscriptions_native(world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit)
+      let (sync_ok, did_http) = sync_ws_subscriptions_native(
+        world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit,
+        on_fault=fn(e : String) -> Unit { report_down(auth_ok_ms, LinkFaultAt::SubscribeSend, e) },
+      )
       if !sync_ok {
         break
       }
@@ -774,6 +805,7 @@ pub fn run_v1_ws_loop_managed_native(
           Ok(None) => break
           Err(e) => {
             log_ws_fault_native(world, "drain_read", e)
+            report_down(auth_ok_ms, LinkFaultAt::DrainRead, e)
             drain_err = true
             break
           }
@@ -802,11 +834,13 @@ pub fn run_v1_ws_loop_managed_native(
           Ok(_) => ()
           Err(e) => {
             log_ws_fault_native(world, "wake_ping_send", e)
+            report_down(auth_ok_ms, LinkFaultAt::WakePingSend, e)
             break
           }
         }
       } else if awaiting_pong && now_pre - ping_sent_ms >= eff.pong_timeout_ms {
         log_ws_fault_native(world, "ping_timeout", "pong_timeout")
+        report_down(auth_ok_ms, LinkFaultAt::PingTimeout, "pong_timeout")
         break
       } else if !awaiting_pong && now_pre - last_ping_ms >= eff.ping_interval_ms {
         last_ping_ms = now_pre
@@ -816,6 +850,7 @@ pub fn run_v1_ws_loop_managed_native(
           Ok(_) => ()
           Err(e) => {
             log_ws_fault_native(world, "ping_send", e)
+            report_down(auth_ok_ms, LinkFaultAt::PingSend, e)
             break
           }
         }
@@ -844,7 +879,10 @@ pub fn run_v1_ws_loop_managed_native(
             break
           }
           let sync2_t0 = clock_now_ms(world)
-          let (sync2_ok, did_http2) = sync_ws_subscriptions_native(world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit)
+          let (sync2_ok, did_http2) = sync_ws_subscriptions_native(
+            world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit,
+            on_fault=fn(e : String) -> Unit { report_down(auth_ok_ms, LinkFaultAt::SubscribeSend, e) },
+          )
           if !sync2_ok {
             break
           }
@@ -859,7 +897,10 @@ pub fn run_v1_ws_loop_managed_native(
             break
           }
           let sync3_t0 = clock_now_ms(world)
-          let (sync3_ok, did_http3) = sync_ws_subscriptions_native(world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit)
+          let (sync3_ok, did_http3) = sync_ws_subscriptions_native(
+            world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit,
+            on_fault=fn(e : String) -> Unit { report_down(auth_ok_ms, LinkFaultAt::SubscribeSend, e) },
+          )
           if !sync3_ok {
             break
           }
@@ -873,6 +914,7 @@ pub fn run_v1_ws_loop_managed_native(
           let now = clock_now_ms(world)
           if awaiting_pong && now - ping_sent_ms >= eff.pong_timeout_ms {
             log_ws_fault_native(world, "ping_timeout", "pong_timeout")
+            report_down(auth_ok_ms, LinkFaultAt::PingTimeout, "pong_timeout")
             break
           }
           if !awaiting_pong && now - last_ping_ms >= eff.ping_interval_ms {
@@ -883,6 +925,7 @@ pub fn run_v1_ws_loop_managed_native(
               Ok(_) => ()
               Err(e) => {
                 log_ws_fault_native(world, "ping_send", e)
+                report_down(auth_ok_ms, LinkFaultAt::PingSend, e)
                 break
               }
             }
@@ -890,6 +933,7 @@ pub fn run_v1_ws_loop_managed_native(
         }
         Err(e) => {
           log_ws_fault_native(world, "read", e)
+          report_down(auth_ok_ms, LinkFaultAt::Read, e)
           break
         }
       }
