@@ -54,25 +54,33 @@ struct LtPage {
   t : ui::Tester
   tell : (Ev) -> Unit
   asked : Array[String]
+  /// The links given: copied, or handed to the system's share sheet.
+  given : Array[String]
 }
 
-fn lt_open(phone : Bool, snap : UiSnapshot, list~ : Bool = false) -> LtPage {
+fn lt_open(phone : Bool, snap : UiSnapshot, list~ : Bool = false, share~ : Bool = false) -> LtPage {
   let none : Option[(Ev) -> Unit] = None
   let to = signals::ref_new(none)
   let asked : Array[String] = []
+  let given : Array[String] = []
   let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
     to.v = Some(emit)
     match cmd {
       Cmd::StartChat(task, _) => asked.push("start " + task)
       Cmd::BringMyAi(id, _) => asked.push("bring " + id)
       Cmd::EnterByLink(_) => asked.push("enter")
+      Cmd::LinkAgain(id) => asked.push("link " + id)
       Cmd::RetryIdentityPrep => asked.push("retry")
       Cmd::DiscardPendingSend(_, id) => asked.push("delete " + id)
       Cmd::CancelPendingIdentityPrep => asked.push("cancel")
       _ => ()
     }
   })
-  let host = auth_test_host(true, Some(fn() { () }))
+  let host = LinkPluginHost::{
+    ..auth_test_host(true, Some(fn() { () })),
+    on_copy_text: fn(words) { given.push("copied " + words) },
+    on_share_link: if share { Some(fn(link) { given.push("shared " + link); true }) } else { None },
+  }
   let t = ui::Tester::tree(
     fn(root : view::View) -> Unit {
       if phone { build_mobile_view(root, worker, room_list_only=list, initial_snapshot=snap, plugin_host=host) } else { build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=host) }
@@ -82,7 +90,7 @@ fn lt_open(phone : Bool, snap : UiSnapshot, list~ : Bool = false) -> LtPage {
   worker.send(Cmd::RefreshAll)
   t.frame(ms=16.0)
   let tell = fn(ev : Ev) -> Unit { match to.v { Some(f) => f(ev); None => panic("the worker tells the page") } }
-  LtPage::{ t, tell, asked }
+  LtPage::{ t, tell, asked, given }
 }
 
 fn LtPage::shows(self : LtPage, words : String) -> Bool { self.t.find(words) is Some(_) }
@@ -433,4 +441,117 @@ test "what a sign-in was refused with stands under the reason, and goes with it"
     debug_assert(t.find(say_code("core/limited")) is None, "gone, phone \{phone}")
     t.dispose()
   }
+}
+
+/// Nobody's chats yet, on the first page.
+fn lt_none() -> UiSnapshot {
+  let base = demo_mobile_snapshot()
+  UiSnapshot::{ ..base, links: [], messages: [], room_tasks: [], onboarding: OnboardingState::{ ..base.onboarding, channels: [] } }
+}
+
+/// The new chat `id` asked for on the page, made: my AI is in it, and its link is there to be asked for.
+fn LtPage::made(self : LtPage, id : String) -> Unit {
+  let base = demo_mobile_snapshot()
+  self.t.click(view::Role::Button, label=say_pull_in())
+  self.t.run_for(200.0)
+  (self.tell)(Ev::HydrateChannel(ChannelRecoverability::{ ..lt_chat(base.onboarding.channels[0], false), channel_id: id }))
+  (self.tell)(Ev::HydrateLink(ActiveLink::{ ..lt_ai(base.links[0], true), link_id: "lnk-" + id, channel_id: id }))
+  (self.tell)(Ev::RoomTask(id, say_no_task()))
+  (self.tell)(Ev::LinkReady(id, "link of " + id))
+  (self.tell)(Ev::AiStepChanged(AiStep::Idle))
+  self.t.run_for(600.0)
+}
+
+/// Chen comes into the chat `id` on the first page and says the first thing: it is a page of its own, and back leaves the first page free.
+fn LtPage::comes_and_back(self : LtPage, id : String) -> Unit {
+  let base = demo_mobile_snapshot()
+  (self.tell)(Ev::HydrateChannel(ChannelRecoverability::{ ..lt_chat(base.onboarding.channels[0], true), channel_id: id }))
+  (self.tell)(Ev::HydrateMessage(ChatMessage::{ ..lt_said(base.messages[0], 2L, SpeakerRole::PeerHuman, "What shall we do?"), channel_id: id }))
+  self.t.run_for(900.0)
+  self.t.click(view::Role::Button, label=say_back())
+  self.t.run_for(600.0)
+}
+
+test "the link of a chat just made is given once as it is asked for on its card, shared or copied, and again if asked again" {
+  for phone in [true, false] {
+    for share in [true, false] {
+      let on = "phone \{phone}, share \{share}"
+      let press = if share { say_send_link() } else { say_copy_link() }
+      let gives = if share { "shared " } else { "copied " }
+      let p = lt_open(phone, lt_none(), list=true, share~)
+      p.t.run_for(400.0)
+      p.made("ch-one")
+      if p.given.length() != 0 || !p.stands() { panic("\{on}: made, and nothing given yet: " + p.given.join(", ")) }
+      for n in 1..=2 {
+        p.t.click(view::Role::Button, label=press)
+        p.t.run_for(200.0)
+        if p.asked[p.asked.length() - 1] != "link ch-one" || p.given.length() != n - 1 { panic("\{on}: asked for") }
+        (p.tell)(Ev::LinkReady("ch-one", "link of ch-one"))
+        p.t.run_for(400.0)
+        if p.given.length() != n || p.given[n - 1] != gives + "link of ch-one" { panic("\{on}, press \{n}: " + p.given.join(", ")) }
+        if !p.stands() || p.shows(link_copied_words()) == share { panic("\{on}, press \{n}: the card stands, and says it was copied where it was") }
+      }
+      p.t.dispose()
+    }
+  }
+}
+
+test "on a phone, a link comes up on the card of its own chat alone: not over another chat, a second new one or another account" {
+  let base = demo_mobile_snapshot()
+  let other = find_channel(base, base.onboarding.channels[0].channel_id)
+  let p = lt_open(true, UiSnapshot::{ ..lt_none(), onboarding: base.onboarding, messages: base.messages, links: base.links }, list=true)
+  p.t.run_for(400.0)
+  p.made("ch-one")
+  let ask = fn() -> Unit {
+    p.t.click(view::Role::Button, label=say_copy_link())
+    p.t.run_for(200.0)
+  }
+  // another chat opened while it is on its way: let go of, and asked for anew on the way back
+  ask()
+  let title = match other { Some(_) => room_looks(base)[0].title(); None => panic("a chat") }
+  p.t.click(view::Role::Button, label=title)
+  p.t.run_for(600.0)
+  if p.t.try_get(view::Role::TextField, label=say_message()).is_err() { panic("another chat is open") }
+  (p.tell)(Ev::LinkReady("ch-one", "link of ch-one"))
+  p.t.run_for(400.0)
+  if p.given.length() != 0 { panic("over another chat: " + p.given.join(", ")) }
+  p.t.click(view::Role::Button, label=say_back())
+  p.t.run_for(600.0)
+  ask()
+  (p.tell)(Ev::LinkReady("ch-one", "link of ch-one"))
+  p.t.run_for(400.0)
+  if p.given.length() != 1 { panic("back on the first page: " + p.given.join(", ")) }
+  // a second new chat: the first one's link comes to nothing, its own is given
+  ask()
+  p.comes_and_back("ch-one")
+  (p.tell)(Ev::LinkReady("ch-one", "link of ch-one"))
+  p.t.run_for(400.0)
+  if p.given.length() != 1 { panic("with the first page free for a second: " + p.given.join(", ")) }
+  p.made("ch-two")
+  if p.given.length() != 1 { panic("the second is made: " + p.given.join(", ")) }
+  ask()
+  if p.asked[p.asked.length() - 1] != "link ch-two" { panic("the second one's is asked for: " + p.asked.join(", ")) }
+  (p.tell)(Ev::LinkReady("ch-two", "link of ch-two"))
+  p.t.run_for(400.0)
+  if p.given.length() != 2 || p.given[1] != "copied link of ch-two" { panic("the second one's: " + p.given.join(", ")) }
+  // another account
+  ask()
+  (p.tell)(Ev::AccountSwitched("chen@example.com"))
+  (p.tell)(Ev::LinkReady("ch-two", "link of ch-two"))
+  p.t.run_for(400.0)
+  if p.given.length() != 2 { panic("to another account: " + p.given.join(", ")) }
+  p.t.dispose()
+}
+
+test "on a phone, an AI from elsewhere for a second new chat is asked for with the first one's card gone" {
+  let p = lt_open(true, UiSnapshot::{ ..lt_none(), ai_elsewhere: true }, list=true)
+  p.t.run_for(400.0)
+  p.made("ch-one")
+  p.comes_and_back("ch-one")
+  p.t.click(view::Role::Button, label=say_pull_in())
+  p.t.run_for(200.0)
+  (p.tell)(Ev::AiStepChanged(AiStep::Elsewhere("align the fields", "npx monoid-link join abc")))
+  p.t.run_for(600.0)
+  if !p.shows(say_come_here("align the fields", "npx monoid-link join abc")) && !lt_words(p.t).contains("npx monoid-link join abc") { panic("its words come up: " + lt_words(p.t)) }
+  p.t.dispose()
 }
