@@ -1,0 +1,473 @@
+import "fs"
+import "websocket"
+
+fn cl_test_uuid(n : Int) -> String {
+  let s = n.to_string()
+  let mut pad = ""
+  for _ in 0..<(12 - s.length()) { pad = pad + "0" }
+  "d0000000-0000-4000-8000-" + pad + s
+}
+
+fn cl_test_host(sub : String) -> link_ui::LinkPluginHost {
+  link_ui::LinkPluginHost::{
+    embedded_in_monoid: sub.length() > 0,
+    request_monoid_identity_token: fn(_n : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(link_ui::MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { sub },
+    monoid_account_label: fn() -> String { "Lin" },
+    monoid_user_name: fn() -> String { "Lin" },
+    relay_origin: "http://127.0.0.1:9",
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+    send_button: None,
+    on_share_link: None,
+    on_mend_ai: None,
+    link_station: None,
+    room_statuses: None,
+    ai_sessions: None,
+    window_keys: None,
+    language: fn() -> String { "zh" },
+  }
+}
+
+fn cl_drain_events(ch : Channel[LinkConnEvent]) -> Array[LinkConnEvent] {
+  let out : Array[LinkConnEvent] = []
+  while true {
+    match ch.try_recv() {
+      Ok(Some(ev)) => out.push(ev)
+      _ => break
+    }
+  }
+  out
+}
+
+fn cl_count_downs(evs : Array[LinkConnEvent]) -> Int {
+  let mut n = 0
+  for i in 0..<evs.length() {
+    match evs[i] {
+      LinkConnEvent::Down(_, _) => n = n + 1
+      _ => ()
+    }
+  }
+  n
+}
+
+fn cl_start_ws_server(
+  w : World,
+  s : Scope,
+  stop : AtomicInt,
+  close_code : Int,
+  hold_ms : Int,
+) -> (Int, String) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let _ = spawn(s, fn() -> Unit {
+    let _ = tcp_set_nonblock(w, lfd, true)
+    while stop.load() == 0 {
+      let cfd = tcp_accept(w, lfd)
+      if cfd < 0 { sleep_ms(w, 10); continue }
+      let raw = mock_http_read_full(w, cfd)
+      let (method, target, _body) = mock_http_req_target(raw)
+      if target == "/v1/ws" {
+        let ws_cfd = cfd
+        let ws_raw = raw
+        let _ = spawn(s, fn() -> Unit {
+          match websocket::parse_client_handshake(ws_raw) {
+            Ok(req) => {
+              let _ = tcp_write(w, ws_cfd, websocket::build_server_handshake(req.key, None))
+              let _ = tcp_set_nonblock(w, ws_cfd, true)
+              let dec = websocket::Decoder::new(websocket::Role::Server, 4194304)
+              let mut authed = false
+              let mut wait_auth = 0
+              while !authed && wait_auth < 1000 && stop.load() == 0 {
+                let sb = StringBuilder::new()
+                match net::tcp_read_nb_result(w, ws_cfd, sb, 16384) {
+                  net::IoResult::Bytes(_) => {
+                    dec.feed(sb.to_string().to_bytes())
+                    while true {
+                      match dec.next_message() {
+                        Ok(Some(websocket::Message::Text(txt))) => {
+                          if str_contains(txt, "\"auth\"") {
+                            let ok_w = websocket::encode_message(websocket::Message::Text("{\"v\":1,\"type\":\"auth_ok\"}"), None)
+                            cw_write_all_bytes(w, ws_cfd, ok_w)
+                            authed = true
+                          }
+                        }
+                        Ok(Some(_)) => ()
+                        _ => break
+                      }
+                    }
+                  }
+                  _ => {
+                    sleep_ms(w, 10)
+                    wait_auth = wait_auth + 10
+                  }
+                }
+              }
+              let mut slept = 0
+              while slept < hold_ms && stop.load() == 0 {
+                sleep_ms(w, 20)
+                slept = slept + 20
+              }
+              if stop.load() == 0 && close_code > 0 {
+                let mut p = Bytes::new(2)
+                p[0] = ((close_code >> 8) & 255).to_byte()
+                p[1] = (close_code & 255).to_byte()
+                let mut frame = Bytes::new(4)
+                frame[0] = 0x88.to_byte()
+                frame[1] = 2.to_byte()
+                frame[2] = p[0]
+                frame[3] = p[1]
+                cw_write_all_bytes(w, ws_cfd, frame)
+                sleep_ms(w, 30)
+              }
+            }
+            Err(_) => ()
+          }
+          tcp_close(w, ws_cfd)
+        })
+        continue
+      }
+      if target == "/api/v1/auth/logout" && method == "POST" {
+        mock_http_reply(w, cfd, 200, "{}")
+      } else if target == "/api/v1/auth/monoid" && method == "POST" {
+        mock_http_reply(w, cfd, 503, "{\"error\":\"unavailable\"}")
+      } else {
+        mock_http_reply(w, cfd, 503, "{\"error\":\"unavailable\"}")
+      }
+      tcp_close(w, cfd)
+    }
+    tcp_close(w, lfd)
+  })
+  (port, url)
+}
+
+test "classify_ws_fault and classify_http_fault map fixed reasons and numeric codes" (_w : World) {
+  debug_assert(classify_ws_fault("ws_closed") == (LinkFaultWhy::Eof, 0), "eof")
+  debug_assert(classify_ws_fault("ws_closed:code=1013") == (LinkFaultWhy::WsClose, 1013), "ws close 1013")
+  debug_assert(classify_ws_fault("ws_closed:code=1006") == (LinkFaultWhy::WsClose, 1006), "ws close 1006")
+  debug_assert(classify_ws_fault("pong_timeout") == (LinkFaultWhy::PongTimeout, 0), "pong_timeout")
+  debug_assert(classify_ws_fault("ws auth_ok timeout") == (LinkFaultWhy::Timeout, 0), "auth_ok timeout")
+  debug_assert(classify_ws_fault("ws handshake response timeout") == (LinkFaultWhy::Timeout, 0), "handshake timeout")
+  debug_assert(classify_ws_fault("ws auth_error:unauthorized") == (LinkFaultWhy::AuthRejected, 401), "auth 401")
+  debug_assert(classify_ws_fault("ws auth_error:unavailable") == (LinkFaultWhy::AuthRejected, 503), "auth 503")
+  debug_assert(classify_ws_fault("ws auth rejected: rate_limited") == (LinkFaultWhy::AuthRejected, 429), "auth 429")
+  debug_assert(classify_ws_fault("ws auth rejected: revoked") == (LinkFaultWhy::AuthRejected, 410), "auth 410")
+  debug_assert(classify_ws_fault("ws proxy error: CONNECT refused status=407") == (LinkFaultWhy::Proxy, 407), "proxy 407")
+  debug_assert(classify_ws_fault("ws proxy error: SOCKS5 refused code=5") == (LinkFaultWhy::Proxy, 5), "socks5 5")
+  debug_assert(classify_ws_fault("ws handshake rejected: HTTP/1.1 502 Bad Gateway") == (LinkFaultWhy::HttpStatus, 502), "handshake 502")
+  debug_assert(classify_ws_fault("ws decode error: bad frame") == (LinkFaultWhy::Protocol, 0), "decode")
+  debug_assert(classify_ws_fault("connect failed: getaddrinfo ENOTFOUND secret.example") == (LinkFaultWhy::Dns, 0), "dns")
+  debug_assert(classify_ws_fault("ws tls connect failed: certificate verify failed") == (LinkFaultWhy::Tls, 0), "tls")
+  // Real Windows `std/tls/csrc/tls_win.c` strings carrying `ws tls ...` prefixes.
+  debug_assert(classify_ws_fault("ws tls read error: TLS read recv failed (WSA 10054)") == (LinkFaultWhy::Reset, 10054), "win wsa 10054")
+  debug_assert(classify_ws_fault("ws tls write failed: TLS write send failed (WSA 10053)") == (LinkFaultWhy::Reset, 10053), "win wsa 10053")
+  debug_assert(classify_ws_fault("ws tls connect failed: connect to example.invalid:443 failed: WSA error 10061") == (LinkFaultWhy::Refused, 10061), "win wsa 10061")
+  debug_assert(classify_ws_fault("ws tls connect failed: connect to example.invalid:443 failed: WSA error 10051") == (LinkFaultWhy::Unreachable, 10051), "win wsa 10051")
+  debug_assert(classify_ws_fault("ws tls connect failed: connect to example.invalid:443 failed: WSA error 10065") == (LinkFaultWhy::Unreachable, 10065), "win wsa 10065")
+  debug_assert(classify_ws_fault("ws tls read error: TLS read: unexpected EOF (connection closed without close_notify)") == (LinkFaultWhy::Eof, 0), "win unexpected eof")
+  debug_assert(classify_ws_fault("ws tls connect failed: connect to example.invalid:443 failed: getaddrinfo 11001") == (LinkFaultWhy::Dns, 11001), "win getaddrinfo 11001")
+  debug_assert(classify_ws_fault("ws tls connect failed: connect to example.invalid:443 failed: wsaerr=10060 timed out") == (LinkFaultWhy::Timeout, 10060), "win wsa 10060 timeout")
+  debug_assert(classify_ws_fault("ws tls connect failed: TLS handshake with example.invalid:443 failed (0x80090326)") == (LinkFaultWhy::Tls, -2146893018), "win schannel hex code")
+  // Structured tag emitted by `link_transport` from `tls::tls_last_io_error`.
+  debug_assert(classify_ws_fault("ws tls read error: TLS read recv failed (WSA 10054) [io=reset,code=10054]") == (LinkFaultWhy::Reset, 10054), "io tag reset 10054")
+  debug_assert(classify_ws_fault("ws tls read error: nw_connection failed (domain=1, code=54) [io=reset,code=54]") == (LinkFaultWhy::Reset, 54), "io tag macos reset 54")
+  debug_assert(classify_ws_fault("ws tls read error: SSL_read failed: unexpected EOF [io=eof,code=0]") == (LinkFaultWhy::Eof, 0), "io tag eof 0")
+  // Real Linux (`tls_openssl.c`) and macOS (`tls_macos.c`) strings carrying `ws tls ...` prefixes.
+  debug_assert(classify_ws_fault("ws tls connect failed: connect to example.invalid:443 failed: Name or service not known") == (LinkFaultWhy::Dns, 0), "linux dns")
+  debug_assert(classify_ws_fault("ws tls connect failed: connect to example.invalid:443 failed: Network is unreachable") == (LinkFaultWhy::Unreachable, 0), "linux net unreachable")
+  debug_assert(classify_ws_fault("ws tls connect failed: connect to example.invalid:443 failed: No route to host") == (LinkFaultWhy::Unreachable, 0), "linux host unreachable")
+  debug_assert(classify_ws_fault("ws tls connect failed: connect to example.invalid:443 failed: Connection refused") == (LinkFaultWhy::Refused, 0), "linux refused")
+  debug_assert(classify_ws_fault("ws tls read error: SSL_read failed: Connection reset by peer") == (LinkFaultWhy::Reset, 0), "linux reset")
+  debug_assert(classify_ws_fault("ws tls write failed: SSL_write failed: Broken pipe") == (LinkFaultWhy::Reset, 0), "linux broken pipe")
+  debug_assert(classify_ws_fault("ws tls read error: SSL_read failed: unexpected EOF (connection closed without close_notify)") == (LinkFaultWhy::Eof, 0), "linux unexpected eof")
+  debug_assert(classify_ws_fault("ws tls connect failed: connect to example.invalid:443 failed: nodename nor servname provided, or not known") == (LinkFaultWhy::Dns, 0), "macos dns")
+  debug_assert(classify_ws_fault("ws tls connect failed: TLS handshake with example.invalid:443 failed: domain=1 code=61") == (LinkFaultWhy::Refused, 61), "macos nw refused 61")
+  debug_assert(classify_ws_fault("ws tls connect failed: TLS handshake with example.invalid:443 failed: domain=1 code=51") == (LinkFaultWhy::Unreachable, 51), "macos nw net unreachable 51")
+  debug_assert(classify_ws_fault("ws tls connect failed: TLS handshake with example.invalid:443 failed: domain=1 code=65") == (LinkFaultWhy::Unreachable, 65), "macos nw host unreachable 65")
+  debug_assert(classify_ws_fault("ws tls connect failed: TLS handshake with example.invalid:443 failed: domain=2 code=-65554") == (LinkFaultWhy::Dns, -65554), "macos nw dns")
+  debug_assert(classify_ws_fault("ws tls read error: nw_connection failed (domain=3, code=-9806)") == (LinkFaultWhy::Reset, -9806), "macos nw errSSLClosedAbort")
+  debug_assert(classify_ws_fault("ws tls connect failed: TLS handshake with example.invalid:443 failed: OSStatus -9813") == (LinkFaultWhy::Tls, -9813), "macos osstatus tls")
+  debug_assert(classify_ws_fault("connect failed: connection refused") == (LinkFaultWhy::Refused, 0), "refused")
+  debug_assert(classify_ws_fault("read failed: connection reset by peer") == (LinkFaultWhy::Reset, 0), "reset")
+  debug_assert(classify_ws_fault("ws tcp write stalled") == (LinkFaultWhy::Io, 0), "io")
+  debug_assert(classify_ws_fault("something completely unexpected https://secret") == (LinkFaultWhy::Unknown, 0), "unknown")
+  debug_assert(classify_http_fault(503, "{\"error\":\"boom\"}") == (LinkFaultWhy::HttpStatus, 503), "http 503")
+  debug_assert(classify_http_fault(0, "ws tls connect failed") == (LinkFaultWhy::Tls, 0), "http transport tls")
+}
+
+test "ConnLogSink never blocks when full and reports exact dropped_before count" (_w : World) {
+  let ch : Channel[LinkConnEvent] = Channel::new(1)
+  let sink = ConnLogSink::new(Some(ch))
+  let f1 = LinkFault::{ at_ms: 10L, up_ms: 0L, phase: LinkFaultAt::Connect, why: LinkFaultWhy::Timeout, code: 0 }
+  let f2 = LinkFault::{ at_ms: 20L, up_ms: 5L, phase: LinkFaultAt::Read, why: LinkFaultWhy::Reset, code: 0 }
+  sink.emit_down(f1)   // fills capacity 1 (dropped_before=0)
+  sink.emit_down(f2)   // dropped #1
+  sink.emit_down(f2)   // dropped #2
+  sink.emit_up(30L)    // dropped #3
+  let first = match ch.try_recv() {
+    Ok(Some(ev)) => ev
+    _ => panic("expected first buffered event")
+  }
+  debug_assert(first == LinkConnEvent::Down(f1, 0), "first event carries dropped_before=0")
+  sink.emit_up(40L)    // succeeds now and reports dropped_before=3
+  let second = match ch.try_recv() {
+    Ok(Some(ev)) => ev
+    _ => panic("expected second event after drain")
+  }
+  debug_assert(second == LinkConnEvent::Up(40L, 3), "next send reports dropped_before=3 and clears counter")
+  sink.emit_up(50L)
+  let third = match ch.try_recv() {
+    Ok(Some(ev)) => ev
+    _ => panic("expected third event")
+  }
+  debug_assert(third == LinkConnEvent::Up(50L, 0), "dropped counter resets to 0 after success")
+}
+
+fn cl_wait_up(w : World, conn_log : Channel[LinkConnEvent], timeout_ms : Int) -> (Bool, Int) {
+  let mut waited = 0
+  let mut saw_up = false
+  let mut downs = 0
+  while waited < timeout_ms && !saw_up {
+    let evs = cl_drain_events(conn_log)
+    for e in evs {
+      match e {
+        LinkConnEvent::Up(_, _) => saw_up = true
+        LinkConnEvent::Down(_, _) => downs = downs + 1
+      }
+    }
+    if !saw_up {
+      sleep_ms(w, 20)
+      waited = waited + 20
+    }
+  }
+  (saw_up, downs)
+}
+
+test "voluntary SwitchAccount emits zero Down events" (w : World) {
+  let root = "/tmp/mlk-connlog-vol-switch-" + clock_now_ms(w).to_string()
+  let uid = cl_test_uuid(1)
+  let stop = AtomicInt::new(0)
+  let conn_log : Channel[LinkConnEvent] = Channel::new(32)
+  let mut auth_removed = false
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = cl_start_ws_server(w, s, stop, 0, 5000)
+    let dir = match ensure_account_dir_native(w, root, url, uid) { Ok(d) => d; Err(e) => panic(e) }
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = save_json_state(w, dir, "auth", build_auth_json_obj_native(
+      svc, url, uid, "lin@example.com", "lin", "Lin", "tok-cl-1a", "sub_cl_1a",
+    ))
+    let _ = save_active_account_native(w, root, url, uid, dir)
+    let host = cl_test_host("sub_cl_1a")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles, conn_log=Some(conn_log),
+    )
+    let (saw_up, init_downs) = cl_wait_up(w, conn_log, 2000)
+    debug_assert(saw_up && init_downs == 0, "expected initial WS Up event with zero Down events")
+    let _ = worker.send(link_ui::Cmd::SwitchAccount(""))
+    let mut waited = 0
+    while waited < 1500 && !auth_removed {
+      match load_json_state_checked(w, dir, "auth") {
+        Ok(None) => auth_removed = true
+        _ => {
+          sleep_ms(w, 20)
+          waited = waited + 20
+        }
+      }
+    }
+    sleep_ms(w, 80)
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(auth_removed, "expected SwitchAccount to remove auth.json")
+  let rest = cl_drain_events(conn_log)
+  debug_assert(cl_count_downs(rest) == 0, "voluntary SwitchAccount must emit zero Down events, got " + cl_count_downs(rest).to_string())
+  let _ = fs::remove_all(w, root)
+}
+
+test "voluntary notify_host_account_changed emits zero Down events" (w : World) {
+  let root = "/tmp/mlk-connlog-vol-host-" + clock_now_ms(w).to_string()
+  let uid = cl_test_uuid(3)
+  let stop = AtomicInt::new(0)
+  let conn_log : Channel[LinkConnEvent] = Channel::new(32)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = cl_start_ws_server(w, s, stop, 0, 5000)
+    let dir = match ensure_account_dir_native(w, root, url, uid) { Ok(d) => d; Err(e) => panic(e) }
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = save_json_state(w, dir, "auth", build_auth_json_obj_native(
+      svc, url, uid, "lin@example.com", "lin", "Lin", "tok-cl-1b", "sub_cl_1b",
+    ))
+    let _ = save_active_account_native(w, root, url, uid, dir)
+    let host = cl_test_host("sub_cl_1b")
+    let (_worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles, conn_log=Some(conn_log),
+    )
+    let (saw_up, init_downs) = cl_wait_up(w, conn_log, 2000)
+    debug_assert(saw_up && init_downs == 0, "expected initial WS Up event with zero Down events")
+    handle.notify_host_account_changed("sub_cl_1b_next")
+    sleep_ms(w, 160)
+    stop.store(1)
+    handle.shutdown()
+  })
+  let rest = cl_drain_events(conn_log)
+  debug_assert(cl_count_downs(rest) == 0, "voluntary notify_host_account_changed must emit zero Down events, got " + cl_count_downs(rest).to_string())
+  let _ = fs::remove_all(w, root)
+}
+
+test "voluntary shutdown emits zero Down events" (w : World) {
+  let root = "/tmp/mlk-connlog-vol-stop-" + clock_now_ms(w).to_string()
+  let uid = cl_test_uuid(4)
+  let stop = AtomicInt::new(0)
+  let conn_log : Channel[LinkConnEvent] = Channel::new(32)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = cl_start_ws_server(w, s, stop, 0, 5000)
+    let dir = match ensure_account_dir_native(w, root, url, uid) { Ok(d) => d; Err(e) => panic(e) }
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = save_json_state(w, dir, "auth", build_auth_json_obj_native(
+      svc, url, uid, "lin@example.com", "lin", "Lin", "tok-cl-1c", "sub_cl_1c",
+    ))
+    let _ = save_active_account_native(w, root, url, uid, dir)
+    let host = cl_test_host("sub_cl_1c")
+    let (_worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles, conn_log=Some(conn_log),
+    )
+    let (saw_up, init_downs) = cl_wait_up(w, conn_log, 2000)
+    debug_assert(saw_up && init_downs == 0, "expected initial WS Up event with zero Down events")
+    handle.shutdown()
+    stop.store(1)
+  })
+  let rest = cl_drain_events(conn_log)
+  debug_assert(cl_count_downs(rest) == 0, "voluntary shutdown must emit zero Down events, got " + cl_count_downs(rest).to_string())
+  let _ = fs::remove_all(w, root)
+}
+
+test "involuntary WS close emits Up then Down with WsClose code and positive up_ms" (w : World) {
+  let root = "/tmp/mlk-connlog-drop-" + clock_now_ms(w).to_string()
+  let uid = cl_test_uuid(2)
+  let stop = AtomicInt::new(0)
+  let conn_log : Channel[LinkConnEvent] = Channel::new(32)
+  let mut saw_up = false
+  let mut saw_close_down = false
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = cl_start_ws_server(w, s, stop, 1013, 80)
+    let dir = match ensure_account_dir_native(w, root, url, uid) { Ok(d) => d; Err(e) => panic(e) }
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = save_json_state(w, dir, "auth", build_auth_json_obj_native(
+      svc, url, uid, "lin@example.com", "lin", "Lin", "tok-cl-2", "sub_cl_2",
+    ))
+    let _ = save_active_account_native(w, root, url, uid, dir)
+    let host = cl_test_host("sub_cl_2")
+    let (_worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles, conn_log=Some(conn_log),
+    )
+    let mut waited = 0
+    while waited < 2500 && !(saw_up && saw_close_down) {
+      let evs = cl_drain_events(conn_log)
+      for e in evs {
+        match e {
+          LinkConnEvent::Up(_, d) => {
+            debug_assert(d == 0, "no dropped events expected")
+            saw_up = true
+          }
+          LinkConnEvent::Down(fault, d) => {
+            if fault.phase == LinkFaultAt::Read && fault.why == LinkFaultWhy::WsClose && fault.code == 1013 && fault.up_ms >= 40L && d == 0 {
+              saw_close_down = true
+            }
+          }
+        }
+      }
+      if !(saw_up && saw_close_down) { sleep_ms(w, 20); waited = waited + 20 }
+    }
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(saw_up, "expected Up event")
+  debug_assert(saw_close_down, "expected involuntary Down(Read, WsClose, 1013) with up_ms >= 40ms")
+  let _ = fs::remove_all(w, root)
+}
+
+test "LoginExchange failure emits Down(LoginExchange, HttpStatus, 503) with up_ms 0" (w : World) {
+  let root = "/tmp/mlk-connlog-login-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let stop = AtomicInt::new(0)
+  let conn_log : Channel[LinkConnEvent] = Channel::new(16)
+  let mut saw_login_down = false
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = cl_start_ws_server(w, s, stop, 0, 1000)
+    let host = cl_test_host("sub_cl_login")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles, conn_log=Some(conn_log),
+    )
+    let _ = worker.send(link_ui::Cmd::ExchangeMonoidIdentity(
+      "fake-id-jwt",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ))
+    let mut waited = 0
+    while waited < 2000 && !saw_login_down {
+      let evs = cl_drain_events(conn_log)
+      for e in evs {
+        match e {
+          LinkConnEvent::Down(fault, d) => {
+            if fault.phase == LinkFaultAt::LoginExchange && fault.why == LinkFaultWhy::HttpStatus && fault.code == 503 && fault.up_ms == 0L && d == 0 {
+              saw_login_down = true
+            }
+          }
+          _ => ()
+        }
+      }
+      if !saw_login_down { sleep_ms(w, 20); waited = waited + 20 }
+    }
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(saw_login_down, "expected LoginExchange Down(HttpStatus, 503, up_ms=0)")
+  let _ = fs::remove_all(w, root)
+}
+
+test "LoginExchange to a closed local port emits Down(LoginExchange, Refused, code!=0) with up_ms 0" (w : World) {
+  let root = "/tmp/mlk-connlog-refused-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let closed_port = tcp_local_port(w, lfd)
+  tcp_close(w, lfd)
+  let url = "http://127.0.0.1:" + closed_port.to_string()
+  let conn_log : Channel[LinkConnEvent] = Channel::new(16)
+  let mut saw_refused = false
+  let mut saw_wrong = false
+  scope(w, fn(s : Scope) -> Unit {
+    let host = cl_test_host("sub_cl_refused")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles, conn_log=Some(conn_log),
+    )
+    let _ = worker.send(link_ui::Cmd::ExchangeMonoidIdentity(
+      "fake-id-jwt",
+      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ))
+    let mut waited = 0
+    while waited < 3000 && !saw_refused && !saw_wrong {
+      let evs = cl_drain_events(conn_log)
+      for e in evs {
+        match e {
+          LinkConnEvent::Down(fault, d) => {
+            if fault.phase == LinkFaultAt::LoginExchange && fault.why == LinkFaultWhy::Refused && fault.code != 0 && fault.up_ms == 0L && d == 0 {
+              saw_refused = true
+            } else if fault.phase == LinkFaultAt::LoginExchange {
+              saw_wrong = true
+            }
+          }
+          _ => ()
+        }
+      }
+      if !saw_refused && !saw_wrong { sleep_ms(w, 20); waited = waited + 20 }
+    }
+    handle.shutdown()
+  })
+  debug_assert(saw_refused && !saw_wrong, "expected LoginExchange Down(Refused, code!=0, up_ms=0), never Unknown")
+  let _ = fs::remove_all(w, root)
+}

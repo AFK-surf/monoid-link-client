@@ -292,7 +292,7 @@ fn http_timeouts_ms(world : World) -> (Int, Int, Int) {
   }
 }
 
-pub fn execute_relay_request_timeout_native(
+fn execute_relay_request_raw_native(
   world : World,
   cfg : RelayConfig,
   spec : link_ui::HttpRequestSpec,
@@ -300,10 +300,10 @@ pub fn execute_relay_request_timeout_native(
   conn_ms : Int,
   read_ms : Int,
   total_ms : Int,
-) -> (Int, String) {
+) -> (Int, String, Option[(LinkFaultWhy, Int)]) {
   let full_url = build_full_url(cfg.base_url, spec.path)
   if full_url.length() == 0 {
-    return (0, "")
+    return (0, "", Some((LinkFaultWhy::Protocol, 0)))
   }
   let req = fetch::request(spec.method, full_url)
   fetch::use_system_proxy(req)
@@ -322,7 +322,7 @@ pub fn execute_relay_request_timeout_native(
   if cfg.session_token.length() > 0 {
     match fetch::set_bearer(req, cfg.session_token) {
       Ok(_) => ()
-      Err(_) => return (0, "")
+      Err(_) => return (0, "", Some((LinkFaultWhy::Protocol, 0)))
     }
   }
   match pop {
@@ -338,12 +338,28 @@ pub fn execute_relay_request_timeout_native(
   match fetch::send(world, req) {
     Ok(resp) => {
       if resp.status >= 300 && resp.status < 400 {
-        return (resp.status, "redirect_blocked")
+        return (resp.status, "redirect_blocked", None)
       }
-      (resp.status, fetch::text(resp))
+      (resp.status, fetch::text(resp), None)
     }
-    Err(e) => if fetch::is_timeout(e) { (0, "timeout") } else { (0, "") }
+    Err(e) => {
+      let body = if fetch::is_timeout(e) { "timeout" } else { "" }
+      (0, body, Some(classify_fetch_error(e)))
+    }
   }
+}
+
+pub fn execute_relay_request_timeout_native(
+  world : World,
+  cfg : RelayConfig,
+  spec : link_ui::HttpRequestSpec,
+  pop : Option[PopHeaders],
+  conn_ms : Int,
+  read_ms : Int,
+  total_ms : Int,
+) -> (Int, String) {
+  let (st, body, _) = execute_relay_request_raw_native(world, cfg, spec, pop, conn_ms, read_ms, total_ms)
+  (st, body)
 }
 
 /// Execute a real HTTP/1.1 or HTTPS request against `cfg.base_url` via Pion `std/fetch`,
@@ -5396,31 +5412,52 @@ fn finish_register_session_native(
 }
 
 /// Pure HTTP `/api/v1/auth/monoid` exchange with ZERO disk writes or mutex locking.
-pub fn exchange_monoid_identity_http_native(
+pub fn exchange_monoid_identity_http_with_fault_native(
   world : World,
   base_url : String,
   identity_token_in : String,
   verifier_in : String,
-) -> Result[String, String] {
+) -> Result[String, (String, LinkFaultWhy, Int)] {
   let it = str_trim(identity_token_in)
   let v = str_trim(verifier_in)
   if it.length() == 0 || v.length() != 43 {
-    return Err("缺少 Monoid 登录凭证，请重试")
+    return Err(("缺少 Monoid 登录凭证，请重试", LinkFaultWhy::Protocol, 0))
   }
   let body = json_stringify_or_empty(json::Json::obj([
     ("identity_token", json::Json::str(it)),
     ("verifier", json::Json::str(v)),
   ]))
   let tmp_cfg = RelayConfig::{ base_url: base_url, session_token: "", home_dir: "", root_home_dir: "" }
-  let (status, resp_body) = execute_relay_request(world, tmp_cfg, link_ui::HttpRequestSpec::{
+  let (conn_ms, read_ms, total_ms) = http_timeouts_ms(world)
+  let (status, resp_body, fetch_fault) = execute_relay_request_raw_native(world, tmp_cfg, link_ui::HttpRequestSpec::{
     method: "POST",
     path: "/api/v1/auth/monoid",
     body_json: body,
-  })
+  }, None, conn_ms, read_ms, total_ms)
   if !should_commit_http_status(status) {
-    return Err(format_http_error_short(status, resp_body))
+    let (why, code) = if status >= 100 && status <= 599 {
+      (LinkFaultWhy::HttpStatus, status)
+    } else {
+      match fetch_fault {
+        Some(f) => f
+        None => classify_http_fault(status, resp_body)
+      }
+    }
+    return Err((format_http_error_short(status, resp_body), why, code))
   }
   Ok(resp_body)
+}
+
+pub fn exchange_monoid_identity_http_native(
+  world : World,
+  base_url : String,
+  identity_token_in : String,
+  verifier_in : String,
+) -> Result[String, String] {
+  match exchange_monoid_identity_http_with_fault_native(world, base_url, identity_token_in, verifier_in) {
+    Ok(b) => Ok(b)
+    Err((e, _, _)) => Err(e)
+  }
 }
 
 /// Best-effort revocation of a freshly exchanged session token when login was cancelled in flight.
@@ -5468,6 +5505,8 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
   gate_opt : Option[GenEmitGate],
   conn_sync_opt : Option[ConnGenSync],
   emit : (link_ui::Ev) -> Unit,
+  conn_log~ : ConnLogSink = ConnLogSink::none(),
+  stop_flag_opt~ : Option[AtomicInt] = None,
 ) -> (RelayConfig, Bool) {
   let emit_for_gen = fn(want_gen : Int, ev : link_ui::Ev) -> Unit {
     match gate_opt {
@@ -5491,17 +5530,30 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
   if account_gen.load() != my_gen || box_sub != init_sub {
     return (cfg, false)
   }
-  let resp_body = match exchange_monoid_identity_http_native(world, cfg.base_url, identity_token_in, verifier_in) {
+  let resp_body = match exchange_monoid_identity_http_with_fault_native(world, cfg.base_url, identity_token_in, verifier_in) {
     Ok(b) => b
-    Err(e) => {
+    Err((e, why, code)) => {
       let mut err_discarded = false
       host_sub_box.with_lock(fn(s : String) -> Unit {
         if account_gen.load() != my_gen || str_trim(s) != init_sub {
           err_discarded = true
         }
       })
+      let stopped = match stop_flag_opt {
+        Some(f) => f.load() != 0
+        None => false
+      }
       if err_discarded {
         return (cfg, false)
+      }
+      if !stopped {
+        conn_log.emit_down(LinkFault::{
+          at_ms: clock_now_ms(world),
+          up_ms: 0L,
+          phase: LinkFaultAt::LoginExchange,
+          why: why,
+          code: code,
+        })
       }
       emit_for_gen(my_gen, link_ui::Ev::HydrateAccount("", "", 0L, false, false))
       log_fault_native(world, "signing in", "用 Monoid 登录失败：" + e)
@@ -5519,7 +5571,20 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
           err_discarded = true
         }
       })
+      let stopped = match stop_flag_opt {
+        Some(f) => f.load() != 0
+        None => false
+      }
       if !err_discarded {
+        if !stopped {
+          conn_log.emit_down(LinkFault::{
+            at_ms: clock_now_ms(world),
+            up_ms: 0L,
+            phase: LinkFaultAt::LoginExchange,
+            why: LinkFaultWhy::Protocol,
+            code: 200,
+          })
+        }
         emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::SignInFailed(link_ui::Why::ServiceDown)))
       }
       return (cfg, false)
