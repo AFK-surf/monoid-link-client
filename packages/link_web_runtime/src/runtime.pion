@@ -79,6 +79,7 @@ struct WebRuntime {
   guest_waiters : Array[(() -> Unit, (link_ui::Notice) -> Unit)]
   mut guest_lookup_key : String
   mut admitting_links : Array[String]
+  mut withdrawing_links : Array[String]
   mut pending_join_elsewhere : Bool
   mut sending_in_flight : Bool
   mut send_drain_needed : Bool
@@ -179,6 +180,7 @@ fn clear_state_and_reset(r : WebRuntime, notify_ui_on_ok : Bool) -> Unit {
   r.guest_waiters.clear()
   r.guest_lookup_key = ""
   r.admitting_links = []
+  r.withdrawing_links = []
   r.active_syncs = []
   r.sync_waiters.clear()
   r.dirty_syncs.clear()
@@ -1779,6 +1781,24 @@ fn remove_admitting_link(r : WebRuntime, lid : String) -> Unit {
   let _ = r.admitting_links.pop()
 }
 
+fn remove_withdrawing_link(r : WebRuntime, lid : String) -> Unit {
+  let mut idx = -1
+  for i in 0..<r.withdrawing_links.length() {
+    if r.withdrawing_links[i] == lid {
+      idx = i
+      break
+    }
+  }
+  if idx < 0 {
+    return ()
+  }
+  let last = r.withdrawing_links.length() - 1
+  if idx != last {
+    r.withdrawing_links[idx] = r.withdrawing_links[last]
+  }
+  let _ = r.withdrawing_links.pop()
+}
+
 fn has_active_pending_invite(r : WebRuntime, cid : String) -> Bool {
   for p in r.state.pending_invites {
     if p.channel_id == cid && !p.wait_stopped {
@@ -1847,13 +1867,10 @@ fn issue_ai_invite(r : WebRuntime, cid : String, task : String, on_done : (Bool)
       }
     }
     let now_ms = web_wall_ms()
-    let link_mode = "temporary"
+    let link_mode = "persistent"
     let label = "AI"
-    let requested_exp_ms = now_ms + link_ui::STANDALONE_AI_INVITE_TTL_MS
-    let expires_at_ms = match core_err(link_core::invite_end_ms(link_mode, requested_exp_ms)) {
-      Ok(v) => v
-      Err(_) => { on_done(false); return () }
-    }
+    let expires_at_ms = 0L
+    let local_deadline_ms = now_ms + link_ui::STANDALONE_AI_INVITE_TTL_MS
     let signed_cert = match core_err(link_core::sign_admission_cert(link_core::AgentAdmissionCert::{
       channel_id: cid,
       link_id,
@@ -1880,6 +1897,7 @@ fn issue_ai_invite(r : WebRuntime, cid : String, task : String, on_done : (Bool)
       link_mode,
       agent_label: label,
       expires_at_ms,
+      local_deadline_ms,
       wait_stopped: false,
     })
     save_state(r)
@@ -1891,7 +1909,7 @@ fn issue_ai_invite(r : WebRuntime, cid : String, task : String, on_done : (Bool)
       ("pk_invite", json::Json::str(b64u(pk_invite))),
       ("redeem_hash_b64", json::Json::str(b64u(redeem_hash))),
       ("admission_cert_b64", json::Json::str(b64u(cert_cbor))),
-      ("expires_at_ms", json::Json::int(expires_at_ms)),
+      ("expires_at_ms", json::Json::null()),
     ]))
     api_request(r, "POST", "/api/v1/channels/" + cid + "/links", body, true, true, fn(st : Int, _resp : String) -> Unit {
       if !parse_http_status_ok(st) {
@@ -1916,19 +1934,19 @@ fn issue_ai_invite(r : WebRuntime, cid : String, task : String, on_done : (Bool)
         app_domain: "",
         domain_verified: false,
         token_preview: "",
-        expires_at_ms,
+        expires_at_ms: 0L,
         agent_label: label,
-        link_mode: link_ui::LinkMode::Temporary,
+        link_mode: link_ui::LinkMode::Persistent,
         owner_is_me: true,
         may_remove: true,
         owner: link_ui::Who::myself(),
       }))
       let cmd_str = link_core::format_room_join_stdin_block(link_core::DEFAULT_SERVER_URL, token_str)
-      (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(task, cmd_str, link_id, expires_at_ms)))
+      (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(task, cmd_str, link_id, local_deadline_ms)))
       on_done(true)
       // Give the new words first, then withdraw any prior unused invites for this chat.
       for old_lid in superseded {
-        withdraw_superseded_invite(r, cid, old_lid)
+        withdraw_invite_once(r, cid, old_lid, false, fn() {})
       }
     })
   }, fn(_st : Int, _resp : String) -> Unit {
@@ -1936,12 +1954,26 @@ fn issue_ai_invite(r : WebRuntime, cid : String, task : String, on_done : (Bool)
   })
 }
 
-fn withdraw_superseded_invite(r : WebRuntime, cid : String, old_lid : String) -> Unit {
+fn withdraw_invite_once(
+  r : WebRuntime,
+  cid : String,
+  old_lid : String,
+  force_withdraw_pending : Bool,
+  on_done : () -> Unit,
+) -> Unit {
   if r.store_corrupt || r.state.session_token == "" || cid == "" || old_lid == "" {
+    on_done()
     return ()
   }
+  if has_str(r.withdrawing_links, old_lid) {
+    on_done()
+    return ()
+  }
+  r.withdrawing_links.push(old_lid)
   api_request(r, "GET", "/api/v1/links?channel_id=" + cid, "", true, true, fn(st : Int, body : String) -> Unit {
     if !parse_http_status_ok(st) {
+      remove_withdrawing_link(r, old_lid)
+      on_done()
       return ()
     }
     let links = json::parse(body).unwrap_or(json::Json::null()).get_array("links").unwrap_or([])
@@ -1955,19 +1987,37 @@ fn withdraw_superseded_invite(r : WebRuntime, cid : String, old_lid : String) ->
       r.state.remove_pending_invite(old_lid)
       save_state(r)
       (r.emit)(link_ui::Ev::LinkDisconnected(cid, old_lid))
+      remove_withdrawing_link(r, old_lid)
+      on_done()
       return ()
     }
-    if found_state == "active" || found_state == "pending_redeem" {
+    if found_state == "active" || (found_state == "pending_redeem" && !force_withdraw_pending) {
+      remove_withdrawing_link(r, old_lid)
+      on_done()
       return ()
     }
     commit_roster_change(r, cid, RosterChangeKind::WithdrawInvite(old_lid), 0, fn(_next : link_core::RosterState) -> Unit {
       r.state.remove_pending_invite(old_lid)
       save_state(r)
       (r.emit)(link_ui::Ev::LinkDisconnected(cid, old_lid))
+      remove_withdrawing_link(r, old_lid)
+      on_done()
     }, fn(dst : Int, dresp : String) -> Unit {
-      eprintln("monoid.link withdraw superseded invite failed: status=" + dst.to_string() + " " + dresp)
+      eprintln("monoid.link withdraw invite failed: status=" + dst.to_string() + " " + dresp)
+      remove_withdrawing_link(r, old_lid)
+      on_done()
     })
   })
+}
+
+fn withdraw_expired_pending_invites(r : WebRuntime, cid : String) -> Unit {
+  if r.store_corrupt || r.tab_locked || r.state.session_token == "" {
+    return ()
+  }
+  let due = collect_expired_pending_invite_ids(r.state.pending_invites, cid, web_wall_ms())
+  for pair in due {
+    withdraw_invite_once(r, pair.0, pair.1, false, fn() {})
+  }
 }
 
 fn check_pending_redeems(r : WebRuntime, cid : String) -> Unit {
@@ -2053,6 +2103,9 @@ fn admit_pending_link(r : WebRuntime, cid : String, lid : String, link_json : js
       if emit_notice {
         let is_new_ai = err_msg == "AI_KEY_TOO_NEW"
         (r.emit)(link_ui::Ev::StatusNotice(if is_new_ai { link_ui::Notice::UpdateFirst } else { link_ui::Notice::AiNotIn }))
+      }
+      if err_msg.length() >= 18 && err_msg.slice(0, 18) == "DELEGATION_EXPIRED" {
+        withdraw_invite_once(r, cid, lid, true, fn() {})
       }
       remove_admitting_link(r, lid)
       return ()
@@ -2413,6 +2466,7 @@ fn preview_join_hash(r : WebRuntime, hash_secret_str : String, is_boot_open : Bo
 fn adopt_already_joined_channel(
   r : WebRuntime,
   opened : OpenedJoin,
+  elsewhere : Bool,
   on_not_joined : () -> Unit,
 ) -> Unit {
   let cid = opened.card.channel_id
@@ -2440,6 +2494,7 @@ fn adopt_already_joined_channel(
         on_not_joined()
         return ()
       }
+      let my_join_ep = find_member_join_epoch(entries_json, my_root, bundle.roster.current_epoch)
       let ch = StoredChannel::{
         channel_id: cid,
         title: "",
@@ -2457,7 +2512,7 @@ fn adopt_already_joined_channel(
         roster_head_b64: b64u(bundle.roster.head_hash),
         verified_roster_heads_b64: [],
         current_epoch: bundle.roster.current_epoch,
-        join_epoch: bundle.roster.current_epoch,
+        join_epoch: my_join_ep,
         epoch_keys: [],
         last_seq: 0L,
         last_msg_hash_b64: b64u(zeros(32)),
@@ -2471,17 +2526,32 @@ fn adopt_already_joined_channel(
       put_verified_roster(r, cid, bundle.roster)
       put_verified_roster_hashes(r, cid, bundle.entry_hashes)
       persist_roster_heads(ch, bundle.entry_hashes)
-      r.opened_join = None
       r.last_join_attempt_cid = ""
       r.state.upsert_channel(ch)
       save_state(r)
       web_op("request_persist", "")
       emit_channel(r, ch)
       connect_ws(r)
-      (r.emit)(link_ui::Ev::SelectChannel(cid))
-      web_op("replace_root", "")
-      (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::Idle))
-      sync_channel(r, cid, fn(_ok : Bool) { () })
+      if elsewhere {
+        r.opened_join = Some(OpenedJoin::{
+          ..opened,
+          joined_by_user_id: r.state.user_id,
+          joined_channel_id: ch.channel_id,
+        })
+        issue_ai_invite(r, ch.channel_id, opened.card.task, fn(ok : Bool) -> Unit {
+          if !ok {
+            web_op("copy_cancel", "")
+            (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, false)))
+          }
+        })
+        sync_channel(r, cid, fn(_ok : Bool) { () })
+      } else {
+        r.opened_join = None
+        (r.emit)(link_ui::Ev::SelectChannel(cid))
+        web_op("replace_root", "")
+        (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::Idle))
+        sync_channel(r, cid, fn(_ok : Bool) { () })
+      }
     })
   })
 }
@@ -2549,7 +2619,7 @@ fn do_enter_by_link(r : WebRuntime, elsewhere : Bool) -> Unit {
           if !parse_http_status_ok(st) {
             if st == 409 || st == 410 {
               let err_code = parse_error_code(body)
-              adopt_already_joined_channel(r, opened, fn() {
+              adopt_already_joined_channel(r, opened, elsewhere, fn() {
                 (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, false)))
                 let trouble = if st == 410 || err_code == "expired" {
                   link_ui::LinkTrouble::Expired
@@ -2568,7 +2638,7 @@ fn do_enter_by_link(r : WebRuntime, elsewhere : Bool) -> Unit {
         })
       }
       if r.last_join_attempt_cid == opened.card.channel_id {
-        adopt_already_joined_channel(r, opened, proceed_prepare)
+        adopt_already_joined_channel(r, opened, elsewhere, proceed_prepare)
       } else {
         proceed_prepare()
       }
@@ -2797,7 +2867,7 @@ fn submit_join_offer(
   api_request(r, "POST", "/api/v1/channels/" + card.channel_id + "/join", join_body, true, true, fn(st : Int, resp : String) -> Unit {
     if !parse_http_status_ok(st) {
       if st == 409 || st == 0 || st >= 500 {
-        adopt_already_joined_channel(r, opened, fn() {
+        adopt_already_joined_channel(r, opened, elsewhere, fn() {
           (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, true)))
           (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))))
         })
@@ -3343,6 +3413,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
           }
           if has_active_pending_invite(r, cid) {
             check_pending_redeems(r, cid)
+            withdraw_expired_pending_invites(r, cid)
           }
           if !keys_ok {
             finish_sync(r, cid, false)
@@ -3491,6 +3562,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
     }
     if has_active_pending_invite(r, cid) {
       check_pending_redeems(r, cid)
+      withdraw_expired_pending_invites(r, cid)
     }
     if ch.last_seq != env_cursor {
       fetch_envelopes(r, cid, [], fn(env_ok : Bool) { finish_sync(r, cid, env_ok) })
@@ -4083,31 +4155,37 @@ fn commit_roster_change(
         save_state(r)
         on_ok(next_rs)
       }
-      let handle_resp = fn(st : Int, resp : String, allow_410_ok : Bool, fallback_append : Bool, lid_for_fallback : String) -> Unit {
+      let handle_resp = fn(st : Int, resp : String, is_withdraw : Bool, fallback_append : Bool, lid_for_fallback : String) -> Unit {
         let _ = lid_for_fallback
-        if parse_http_status_ok(st) || (allow_410_ok && st == 410) {
-          finish_ok()
-          return ()
-        }
-        if fallback_append && (st == 404 || st == 410) {
-          api_request(r, "POST", "/api/v1/channels/" + cid + "/roster", append_body, true, true, fn(st2 : Int, resp2 : String) -> Unit {
-            if parse_http_status_ok(st2) {
-              finish_ok()
-            } else if st2 == 409 {
-              wipe(new_k_epoch)
-              commit_roster_change(r, cid, change, attempt + 1, on_ok, on_err)
-            } else {
-              wipe(new_k_epoch)
-              on_err(st2, resp2)
-            }
-          })
-          return ()
-        }
-        wipe(new_k_epoch)
-        if st == 409 {
-          commit_roster_change(r, cid, change, attempt + 1, on_ok, on_err)
-        } else {
-          on_err(st, resp)
+        match classify_roster_change_resp(st, is_withdraw, fallback_append) {
+          RosterChangeRespAction::CommitOk => {
+            finish_ok()
+          }
+          RosterChangeRespAction::AlreadyGoneNoCommit => {
+            wipe(new_k_epoch)
+            on_ok(rs)
+          }
+          RosterChangeRespAction::FallbackAppend => {
+            api_request(r, "POST", "/api/v1/channels/" + cid + "/roster", append_body, true, true, fn(st2 : Int, resp2 : String) -> Unit {
+              if parse_http_status_ok(st2) {
+                finish_ok()
+              } else if st2 == 409 {
+                wipe(new_k_epoch)
+                commit_roster_change(r, cid, change, attempt + 1, on_ok, on_err)
+              } else {
+                wipe(new_k_epoch)
+                on_err(st2, resp2)
+              }
+            })
+          }
+          RosterChangeRespAction::RetryConflict => {
+            wipe(new_k_epoch)
+            commit_roster_change(r, cid, change, attempt + 1, on_ok, on_err)
+          }
+          RosterChangeRespAction::Fail => {
+            wipe(new_k_epoch)
+            on_err(st, resp)
+          }
         }
       }
       match change {
@@ -4695,6 +4773,112 @@ fn post_sealed_unsent(
           finish_send_drain_step(r, false)
         }
       }
+      SendHttpFailAction::RotateExpiredAgents => {
+        if retries_left > 0 {
+          match r.state.find_unsent(cid, req_id) {
+            Some(u) => {
+              u.may_be_there = false
+              u.clear_sealed()
+              r.state.upsert_unsent(u)
+              save_state(r)
+            }
+            None => {
+              finish_send_drain_step(r, false)
+              return ()
+            }
+          }
+          sync_channel(r, cid, fn(sync_ok : Bool) -> Unit {
+            if gen != r.state_gen {
+              return ()
+            }
+            if !sync_ok {
+              match r.state.find_unsent(cid, req_id) {
+                Some(u) => {
+                  u.state_wire = "waits_for_net"
+                  u.why_code = "offline"
+                  r.state.upsert_unsent(u)
+                  save_state(r)
+                  emit_unsent_messages(r)
+                }
+                None => ()
+              }
+              if !by_itself {
+                (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::NotSent(link_ui::Why::Offline)))
+              }
+              finish_send_drain_step(r, true)
+              return ()
+            }
+            if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
+              complete_unsent_already_present(r, cid, req_id)
+              return ()
+            }
+            let over = match find_verified_roster(r, cid) {
+              Some(rs_live) => find_expired_agent_link_ids(rs_live, web_wall_ms())
+              None => []
+            }
+            if over.length() == 0 {
+              match r.state.find_unsent(cid, req_id) {
+                Some(u) => {
+                  u.may_be_there = false
+                  u.state_wire = "not_sent"
+                  u.why_code = "again"
+                  u.clear_sealed()
+                  r.state.upsert_unsent(u)
+                  save_state(r)
+                  emit_unsent_messages(r)
+                }
+                None => ()
+              }
+              (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::NotSent(link_ui::Why::Again)))
+              finish_send_drain_step(r, false)
+              return ()
+            }
+            rotate_expired_agents_seq(r, cid, over, 0, fn() {
+              if gen != r.state_gen {
+                return ()
+              }
+              (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::AiRunOut))
+              match r.state.find_unsent(cid, req_id) {
+                Some(u) => seal_and_post_unsent(r, cid, req_id, u.body, u.client_msg_id, by_itself, retries_left - 1, true)
+                None => finish_send_drain_step(r, false)
+              }
+            }, fn(_rst : Int, _rresp : String) -> Unit {
+              if gen != r.state_gen {
+                return ()
+              }
+              match r.state.find_unsent(cid, req_id) {
+                Some(u) => {
+                  u.state_wire = "waits_for_net"
+                  u.why_code = "again"
+                  r.state.upsert_unsent(u)
+                  save_state(r)
+                  emit_unsent_messages(r)
+                }
+                None => ()
+              }
+              if !by_itself {
+                (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::NotSent(link_ui::Why::Again)))
+              }
+              finish_send_drain_step(r, true)
+            })
+          })
+        } else {
+          match r.state.find_unsent(cid, req_id) {
+            Some(u) => {
+              u.may_be_there = false
+              u.state_wire = "not_sent"
+              u.why_code = "again"
+              u.clear_sealed()
+              r.state.upsert_unsent(u)
+              save_state(r)
+              emit_unsent_messages(r)
+            }
+            None => ()
+          }
+          (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::NotSent(link_ui::Why::Again)))
+          finish_send_drain_step(r, false)
+        }
+      }
       SendHttpFailAction::WaitForNet => {
         match r.state.find_unsent(cid, req_id) {
           Some(u) => {
@@ -4750,6 +4934,25 @@ fn post_sealed_unsent(
       }
     }
   })
+}
+
+fn rotate_expired_agents_seq(
+  r : WebRuntime,
+  cid : String,
+  lids : Array[String],
+  idx : Int,
+  on_ok : () -> Unit,
+  on_err : (Int, String) -> Unit,
+) -> Unit {
+  if idx >= lids.length() {
+    on_ok()
+    return ()
+  }
+  let lid = lids[idx]
+  commit_roster_change(r, cid, RosterChangeKind::RemoveAi(lid), 0, fn(_rs : link_core::RosterState) -> Unit {
+    (r.emit)(link_ui::Ev::LinkDisconnected(cid, lid))
+    rotate_expired_agents_seq(r, cid, lids, idx + 1, on_ok, on_err)
+  }, on_err)
 }
 
 fn seal_and_post_unsent(
@@ -4891,6 +5094,27 @@ fn seal_and_post_unsent(
   let now_ms = web_wall_ms()
   // Zero-trust local expiry guard strictly against RAW local wall clock (never sign_clock_offset_ms!).
   if core_err(link_core::check_epoch_send_allowed(rs, now_ms)) is Err(_) {
+    let over = find_expired_agent_link_ids(rs, now_ms)
+    if over.length() > 0 && retries_left > 0 {
+      let gen = r.state_gen
+      rotate_expired_agents_seq(r, cid, over, 0, fn() {
+        if gen != r.state_gen {
+          return ()
+        }
+        (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::AiRunOut))
+        if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
+          complete_unsent_already_present(r, cid, req_id)
+          return ()
+        }
+        seal_and_post_unsent(r, cid, req_id, text, client_msg_id, by_itself, retries_left - 1, true)
+      }, fn(_rst : Int, _rresp : String) -> Unit {
+        if gen != r.state_gen {
+          return ()
+        }
+        mark_wait_net(link_ui::Why::Again)
+      })
+      return ()
+    }
     mark_hard_fail(link_ui::Why::Again, link_ui::Notice::NotSent(link_ui::Why::Again))
     return ()
   }
@@ -5082,6 +5306,7 @@ fn maybe_finish_boot(r : WebRuntime) -> Unit {
     for ch in r.state.channels {
       sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
     }
+    withdraw_expired_pending_invites(r, "")
   } else {
     // Fresh visitor: stay on lone_card with ZERO guest account created!
     (r.emit)(link_ui::Ev::HydrateAccount("", "", 0L, true, true))
@@ -5573,12 +5798,18 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
             })
           }
           None => {
+            if has_str(r.withdrawing_links, lid) {
+              return ()
+            }
+            r.withdrawing_links.push(lid)
             commit_roster_change(r, cid, RosterChangeKind::WithdrawInvite(lid), 0, fn(_next : link_core::RosterState) -> Unit {
               r.state.remove_pending_invite(lid)
               save_state(r)
+              remove_withdrawing_link(r, lid)
               emit(link_ui::Ev::LinkDisconnected(cid, lid))
               emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiGone))
             }, fn(_st : Int, resp : String) -> Unit {
+              remove_withdrawing_link(r, lid)
               emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(resp, link_ui::Notice::NotRemoved)))
             })
           }
@@ -5681,6 +5912,7 @@ pub fn create_web_worker_and_start() -> ui::Worker[link_ui::Cmd, link_ui::Ev] {
         guest_waiters: [],
         guest_lookup_key: "",
         admitting_links: [],
+        withdrawing_links: [],
         pending_join_elsewhere: false,
         sending_in_flight: false,
         send_drain_needed: false,
