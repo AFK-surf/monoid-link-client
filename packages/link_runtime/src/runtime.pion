@@ -7,6 +7,17 @@ import "link_keystore"
 import "link_ui"
 import "ui"
 
+/// Whether an event emitted during a standalone (`!embedded`) auth command should be buffered
+/// until `advance_account_gen_locked` commits. Browser OAuth (`StartMonoidLogin`) emits `OpenUrl`
+/// and `SignInInBrowser` before blocking up to 180s for the loopback callback, so those must pass
+/// through immediately.
+fn should_defer_standalone_auth_ev(ev : link_ui::Ev) -> Bool {
+  match ev {
+    link_ui::Ev::OpenUrl(_) | link_ui::Ev::StatusNotice(link_ui::Notice::SignInInBrowser) => false
+    _ => true
+  }
+}
+
 /// Shared TOCTOU-free generation gate used by EVERY emit source in `link_runtime`
 /// (initial offline hydrate, full sync, WebSocket push, face-to-face pairing, and login).
 pub struct GenEmitGate {
@@ -2234,7 +2245,20 @@ pub fn start_link_plugin_runtime(
           _ => ()
         }
         let handle_refused = AtomicInt::new(0)
-        let step_emit = if is_auth_cmd && !embedded {
+        // Buffer standalone auth-command events until `advance_account_gen_locked` commits so UI
+        // commands dispatched on `HydrateAccount(..., true, _)` capture the new generation instead of
+        // `cur_gen` (which `cmd_worker` would silently drop) and stale/aborted logins never flash.
+        let defer_auth_emit = is_auth_cmd && !embedded && !is_switch
+        let buffered_auth_evs : Array[link_ui::Ev] = []
+        let step_emit = if defer_auth_emit {
+          fn(ev : link_ui::Ev) -> Unit {
+            if should_defer_standalone_auth_ev(ev) {
+              buffered_auth_evs.push(ev)
+            } else {
+              let _ = emit_if_current_gen(world, gate, cur_gen, ev, emit)
+            }
+          }
+        } else if is_auth_cmd && !embedded {
           emit
         } else {
           fn(ev : link_ui::Ev) -> Unit {
@@ -2252,10 +2276,14 @@ pub fn start_link_plugin_runtime(
           step_emit,
           allow_create_link=allow_create_link,
         )
-        if is_switch || active_cfg.base_url != cur_url || active_cfg.session_token != cur_tok || active_cfg.home_dir != cur_home {
+        let cfg_changed = active_cfg.base_url != cur_url || active_cfg.session_token != cur_tok || active_cfg.home_dir != cur_home
+        let mut emit_gen = cur_gen
+        let mut auth_aborted = false
+        if is_switch || cfg_changed {
           host_sub_box.with_lock(fn(_s : String) -> Unit {
             // Abort commit if a concurrent host account change already superseded `cur_gen`.
             if account_gen.load() != cur_gen {
+              auth_aborted = true
               return ()
             }
             if is_switch {
@@ -2264,7 +2292,7 @@ pub fn start_link_plugin_runtime(
               })
               let _ = ws_wake.try_send(1)
             } else {
-              let _ = advance_account_gen_locked(
+              emit_gen = advance_account_gen_locked(
                 account_gen,
                 Some(conn_sync),
                 Some(ws_cfg_box),
@@ -2277,6 +2305,19 @@ pub fn start_link_plugin_runtime(
               )
             }
           })
+        }
+        if defer_auth_emit && !auth_aborted {
+          let signed_out_after = active_cfg.session_token.length() == 0
+          for ev in buffered_auth_evs {
+            if signed_out_after {
+              match ev {
+                link_ui::Ev::HydrateAccount(_, _, _, true, _) => ()
+                _ => { let _ = emit_if_current_gen(world, gate, emit_gen, ev, emit) }
+              }
+            } else {
+              let _ = emit_if_current_gen(world, gate, emit_gen, ev, emit)
+            }
+          }
         }
         if is_auth_cmd && !is_switch && active_cfg.session_token.length() > 0 && has_valid_local_identity_native(world, active_cfg.home_dir) {
           let final_g = account_gen.load()
