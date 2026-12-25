@@ -96,7 +96,9 @@ test "ws_proxy_origin and ws_connect_authority format endpoints" (_w : World) {
     Ok(e) => e
     Err(e) => panic(e)
   }
+  debug_assert(ep_v6.host == "::1", "ipv6 host stored bare without brackets, got: " + ep_v6.host)
   debug_assert(ws_connect_authority(ep_v6) == "[::1]:8443", "ipv6 authority bracketed")
+  debug_assert(ws_proxy_origin(ep_v6) == "https://[::1]:8443/", "ipv6 proxy origin bracketed")
 }
 
 test "ws:// via HTTP proxy uses absolute URI, sends Proxy-Authorization, and stays open while quiet" (w : World) {
@@ -219,16 +221,18 @@ test "ws:// via SOCKS5 proxy performs RFC 1928/1929 CONNECT and redacts refusal"
         debug_assert(ub.to_string() == "sockuser" && pb.to_string() == "sockpass", "socks5 auth creds")
         let mut aok = Bytes::new(2); aok[0] = b'\x01'; aok[1] = b'\x00'
         test_write_bytes(w, cfd, aok)
-        let ch = test_read_exact(w, cfd, 5)
-        let hlen = ch[4].to_int()
-        let hb = test_read_exact(w, cfd, hlen)
+        let ch = test_read_exact(w, cfd, 4)
+        debug_assert(ch.length() == 4 && ch[3].to_int() == 1, "expected IPv4 ATYP=0x01")
+        let ipb = test_read_exact(w, cfd, 4)
         let dp = test_read_exact(w, cfd, 2)
         let dport = (dp[0].to_int() << 8) | dp[1].to_int()
-        saw_target.update(fn(_old : String) -> String { hb.to_string() + ":" + dport.to_string() })
+        let ip_str = ipb[0].to_int().to_string() + "." + ipb[1].to_int().to_string() + "." + ipb[2].to_int().to_string() + "." + ipb[3].to_int().to_string()
+        saw_target.update(fn(_old : String) -> String { ip_str + ":" + dport.to_string() })
+        // Reply with high bytes (192.168.1.1:443 = C0 A8 01 01 01 BB) to verify raw binary read fidelity.
         let mut rep = Bytes::new(10)
         rep[0] = b'\x05'; rep[1] = b'\x00'; rep[2] = b'\x00'; rep[3] = b'\x01'
-        rep[4] = b'\x7f'; rep[5] = b'\x00'; rep[6] = b'\x00'; rep[7] = b'\x01'
-        rep[8] = b'\x00'; rep[9] = b'\x50'
+        rep[4] = b'\xc0'; rep[5] = b'\xa8'; rep[6] = b'\x01'; rep[7] = b'\x01'
+        rep[8] = b'\x01'; rep[9] = b'\xbb'
         test_write_bytes(w, cfd, rep)
         let head = test_read_http_head(w, cfd)
         let accept = test_ws_accept_header(head)
@@ -244,8 +248,9 @@ test "ws:// via SOCKS5 proxy performs RFC 1928/1929 CONNECT and redacts refusal"
         let _ = test_read_exact(w, cfd2, 4)
         let mut gm2 = Bytes::new(2); gm2[0] = b'\x05'; gm2[1] = b'\x00'
         test_write_bytes(w, cfd2, gm2)
-        let ch2 = test_read_exact(w, cfd2, 5)
-        let _ = test_read_exact(w, cfd2, ch2[4].to_int() + 2)
+        let ch2 = test_read_exact(w, cfd2, 4)
+        let tail2 = if ch2[3].to_int() == 1 { 6 } else if ch2[3].to_int() == 4 { 18 } else { test_read_exact(w, cfd2, 1)[0].to_int() + 2 }
+        let _ = test_read_exact(w, cfd2, tail2)
         let mut rep2 = Bytes::new(4)
         rep2[0] = b'\x05'; rep2[1] = b'\x05'; rep2[2] = b'\x00'; rep2[3] = b'\x01'
         test_write_bytes(w, cfd2, rep2)
@@ -279,4 +284,100 @@ test "ws:// via SOCKS5 proxy performs RFC 1928/1929 CONNECT and redacts refusal"
   let mut target = ""
   saw_target.with_lock(fn(v : String) -> Unit { target = v })
   debug_assert(target == "127.0.0.1:1", "unexpected socks5 target: " + target)
+}
+
+test "wss:// via HTTP CONNECT tunnel enters wrap_tls_conn and sends TLS ClientHello" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  let proxy_url = "http://proxyuser:s3cr3tpass@127.0.0.1:" + port.to_string()
+  let saw_tls_hdr = Mutex::new((0, 0))
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, lfd)
+      if cfd >= 0 {
+        let head = test_read_http_head(w, cfd)
+        debug_assert(head.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"), "expected CONNECT, got: " + head)
+        let _ = tcp_write(w, cfd, "HTTP/1.1 200 Connection Established\r\n\r\n")
+        let hello = test_read_exact(w, cfd, 2)
+        if hello.length() == 2 {
+          saw_tls_hdr.update(fn(_old : (Int, Int)) -> (Int, Int) { (hello[0].to_int(), hello[1].to_int()) })
+        }
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, lfd)
+    })
+
+    match ws_connect_path_via_proxy(w, "wss://example.com", "/v1/ws", 2000, Some(proxy_url)) {
+      Ok(c) => {
+        ws_close(w, c)
+        panic("expected TLS handshake EOF failure after proxy closed tunnel")
+      }
+      Err(e) => {
+        debug_assert(e.starts_with("ws tls connect failed:"), "expected wrap_tls_conn TLS failure, got: " + e)
+        debug_assert(!e.contains("proxyuser") && !e.contains("s3cr3tpass"), "credentials leaked: " + e)
+      }
+    }
+  })
+
+  let mut hdr = (0, 0)
+  saw_tls_hdr.with_lock(fn(v : (Int, Int)) -> Unit { hdr = v })
+  debug_assert(hdr.0 == 0x16 && hdr.1 == 0x03, "expected TLS ClientHello record header 16 03 over CONNECT tunnel, got " + hdr.0.to_string() + " " + hdr.1.to_string())
+}
+
+test "wss://[::1] via SOCKS5 sends ATYP=0x04 and enters wrap_tls_conn after high-byte reply" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  let proxy_url = "socks5://sockuser:sockpass@127.0.0.1:" + port.to_string()
+  let saw_tls_hdr = Mutex::new((0, 0))
+  let saw_atyp = AtomicInt::new(0)
+  let saw_port = AtomicInt::new(0)
+  let saw_last_byte = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, lfd)
+      if cfd >= 0 {
+        let _ = test_read_exact(w, cfd, 4)
+        let mut gm = Bytes::new(2); gm[0] = b'\x05'; gm[1] = b'\x00'
+        test_write_bytes(w, cfd, gm)
+        let ch = test_read_exact(w, cfd, 4)
+        saw_atyp.store(ch[3].to_int())
+        if ch[3].to_int() == 4 {
+          let addr = test_read_exact(w, cfd, 16)
+          let dp = test_read_exact(w, cfd, 2)
+          saw_last_byte.store(addr[15].to_int())
+          saw_port.store((dp[0].to_int() << 8) | dp[1].to_int())
+        }
+        // High-byte reply (192.168.1.1:443 = C0 A8 01 01 01 BB).
+        let mut rep = Bytes::new(10)
+        rep[0] = b'\x05'; rep[1] = b'\x00'; rep[2] = b'\x00'; rep[3] = b'\x01'
+        rep[4] = b'\xc0'; rep[5] = b'\xa8'; rep[6] = b'\x01'; rep[7] = b'\x01'
+        rep[8] = b'\x01'; rep[9] = b'\xbb'
+        test_write_bytes(w, cfd, rep)
+        let hello = test_read_exact(w, cfd, 2)
+        if hello.length() == 2 {
+          saw_tls_hdr.update(fn(_old : (Int, Int)) -> (Int, Int) { (hello[0].to_int(), hello[1].to_int()) })
+        }
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, lfd)
+    })
+
+    match ws_connect_path_via_proxy(w, "wss://[::1]:8443", "/v1/ws", 2000, Some(proxy_url)) {
+      Ok(c) => {
+        ws_close(w, c)
+        panic("expected TLS handshake EOF failure after SOCKS5 proxy closed tunnel")
+      }
+      Err(e) => {
+        debug_assert(e.starts_with("ws tls connect failed:"), "expected wrap_tls_conn TLS failure, got: " + e)
+        debug_assert(!e.contains("sockuser") && !e.contains("sockpass"), "credentials leaked: " + e)
+      }
+    }
+  })
+
+  debug_assert(saw_atyp.load() == 4, "expected SOCKS5 ATYP=0x04 for IPv6, got " + saw_atyp.load().to_string())
+  debug_assert(saw_last_byte.load() == 1, "expected ::1 last byte 1, got " + saw_last_byte.load().to_string())
+  debug_assert(saw_port.load() == 8443, "expected port 8443, got " + saw_port.load().to_string())
+  let mut hdr = (0, 0)
+  saw_tls_hdr.with_lock(fn(v : (Int, Int)) -> Unit { hdr = v })
+  debug_assert(hdr.0 == 0x16 && hdr.1 == 0x03, "expected TLS ClientHello record header 16 03 over SOCKS5 tunnel, got " + hdr.0.to_string() + " " + hdr.1.to_string())
 }
