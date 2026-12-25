@@ -15,6 +15,8 @@ struct BlNet {
   answers : Mutex[String]
   loses : Mutex[Array[(String, Int)]]
   posts : Mutex[Array[String]]
+  /// how many GETs came
+  gets : AtomicInt
 }
 
 fn bl_text(v : String) -> json::Json { json::Json::str(v) }
@@ -137,6 +139,10 @@ fn bl_take(answers : String, uid : String, path : String, body : String, now_ms 
     metas.push(bl_member(answers, uid))
     return (200, "{}", bl_set(out, room, ao_with(ao_with(bl_json(out, room), "members_meta", json::Json::arr(metas)), "join_link", ao_with(link, "state", bl_text("used")))))
   }
+  if what == "/envelopes" {
+    if info.get_array("members_meta").unwrap_or([]).length() < 2 { return no(409, "waiting_for_peer") }
+    return ao_take_message(answers, room, body)
+  }
   no(404, "not_found")
 }
 
@@ -150,7 +156,11 @@ fn bl_get(answers : String, uid : String, path : String) -> String {
     }
     return json_stringify_or_empty(json::Json::obj([("channels", json::Json::arr(mine))]))
   }
-  if path.contains("/envelopes?") { return "{\"tail\":[],\"has_more\":false}" }
+  if path.contains("/envelopes?") {
+    let at = str_index_of_byte(path, 38)
+    let kept = json::parse(answers).unwrap_or(json::Json::null()).get_str(if at < 0 { path } else { path.slice(0, at) }).unwrap_or("")
+    return if kept == "" { "{\"tail\":[],\"has_more\":false}" } else { kept }
+  }
   json::parse(answers).unwrap_or(json::Json::null()).get_str(if path.starts_with("/api/v1/links?") { "/api/v1/links" } else { path }).unwrap_or("")
 }
 
@@ -199,6 +209,7 @@ fn BlSide::hears(self : BlSide, ev : link_ui::Ev) -> Unit {
   match ev {
     link_ui::Ev::AiStepChanged(step) => match step {
       link_ui::AiStep::Idle => say("idle")
+      link_ui::AiStep::Preparing | link_ui::AiStep::NotReady(_) => panic("only the page says so")
       link_ui::AiStep::Opening => say("opening")
       link_ui::AiStep::Queued => say("queued")
       link_ui::AiStep::Failed(why, unused) => say("failed, " + (match why {
@@ -353,8 +364,10 @@ fn bl_with(w : World, act : (BlNet, BlSide, BlSide, BlSide) -> Unit) -> Unit {
   for s in [("/api/v1/links", "{\"links\":[]}"), ("/api/v1/friends", "{\"friends\":[]}"), ("/api/v1/friends/requests", "{\"incoming\":[],\"outgoing\":[]}"), ("rooms", "{\"rooms\":[]}")] {
     start = ao_put(start, s.0, s.1)
   }
-  let net = BlNet::{ port, answers: Mutex::new(start), loses: Mutex::new([]), posts: Mutex::new([]) }
-  let (answers, loses, posts, who) = (net.answers, net.loses, net.posts, Mutex::new(uids))
+  let net = BlNet::{ port, answers: Mutex::new(start), loses: Mutex::new([]), posts: Mutex::new([]), gets: AtomicInt::new(0) }
+  let who : Mutex[Array[(String, String)]] = Mutex::new([])
+  who.with_lock(fn(v : Array[(String, String)]) -> Unit { for u in uids { v.push(u) } })
+  let (answers, loses, posts, gets) = (net.answers, net.loses, net.posts, net.gets)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       while true {
@@ -385,6 +398,7 @@ fn bl_with(w : World, act : (BlNet, BlSide, BlSide, BlSide) -> Unit) -> Unit {
           }
           if fate > 1 { mock_http_reply(w, cfd, st, said) }
         } else {
+          let _ = gets.fetch_add(1)
           let mut out = ""
           answers.with_lock(fn(v : String) -> Unit { out = bl_get(v, uid, path) })
           mock_http_reply(w, cfd, if out == "" { 404 } else { 200 }, if out == "" { ao_error(404) } else { out })
@@ -757,5 +771,139 @@ test "the app asks the host's station on a thread of its own, and lets go of an 
       calls.close()
     })
     let _ = fs::remove_dir(w, root)
+  })
+}
+
+/// How many requests of any kind came to the relay, and the messages it has of the one chat, in order.
+fn BlNet::asked_in_all(self : BlNet) -> Int { self.gets.load() + self.count("") }
+
+fn bl_dirty(cid : String) -> String { "{\"type\":\"channel_dirty\",\"channel_id\":\"" + cid + "\"}" }
+
+/// What Maya reads in the chat, in order.
+fn bl_reads(w : World, side : BlSide, cid : String) -> String {
+  let sout = sync_channel_from_seq_native(w, side.cfg, cid, load_auth_user_id_native(w, side.cfg.home_dir), "os_keyring", 0L)
+  let out : Array[String] = []
+  for m in sout.messages { if m.row == 0L { out.push(m.body) } }
+  out.join(",")
+}
+
+/// Lin's chat with its link out and nobody in, and what is heard of her messages.
+fn bl_ahead(w : World, act : (BlNet, BlSide, BlSide, String, LaHeard, (link_ui::Cmd) -> Unit, () -> Unit) -> Unit) -> Unit {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    keep_keys_in_native(lin.cfg.home_dir, KeyStore::InFiles)
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    let cid = bl_cid(lin.token(0))
+    let heard = LaHeard::{ words: [] }
+    let quiet = fn(_e : link_ui::Ev) -> Unit {}
+    act(net, lin, maya, cid, heard, fn(c : link_ui::Cmd) -> Unit { handle_cmd_native(w, lin.cfg, c, la_heard(heard, quiet)) }, fn() -> Unit {
+      let _ = handle_ws_event_frame_native(w, lin.cfg, bl_dirty(cid), la_heard(heard, quiet))
+    })
+  })
+}
+
+fn bl_comes(w : World, net : BlNet, lin : BlSide, maya : BlSide) -> Unit {
+  maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+  maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+  debug_assert(maya.take().ends_with("into the chat"), "Maya is in")
+}
+
+test "what is written before they are in asks the relay for nothing, and goes out once, in order, when they are" (w : World) {
+  bl_ahead(w, fn(net : BlNet, lin : BlSide, maya : BlSide, cid : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit, dirty : () -> Unit) -> Unit {
+    let before = net.asked_in_all()
+    does(link_ui::Cmd::SendMessage(cid, "m-1", "first"))
+    ao_says(heard.take(), "1 left, first: waits for them", "told")
+    does(link_ui::Cmd::SendMessage(cid, "m-2", "second"))
+    ao_says(heard.take(), "2 left, first: waits for them, second: waits for them", "told")
+    does(link_ui::Cmd::SendAgain(cid, "m-1"))
+    ao_says(heard.take(), "2 left, first: waits for them, second: waits for them", "pressed again")
+    let emit = la_heard(heard, fn(_e : link_ui::Ev) -> Unit {})
+    debug_assert(!go_on_waiting_native(w, lin.cfg, emit), "nothing is tried again meanwhile")
+    debug_assert(net.asked_in_all() == before, "nothing was asked")
+
+    // syncs and pushes while nobody is in send none of it either
+    does(link_ui::Cmd::RefreshAll)
+    dirty()
+    debug_assert(net.count("/envelopes") == 0, "nothing sent")
+    let _ = heard.take()
+
+    bl_comes(w, net, lin, maya)
+    debug_assert(net.count("/envelopes") == 0, "not before this device read that they are in")
+    dirty()
+    let told = heard.take()
+    debug_assert(told.contains("m-1 sent") && told.ends_with("0 left; m-2 sent"), "told: " + told)
+    dirty()
+    does(link_ui::Cmd::RefreshAll)
+    does(link_ui::Cmd::RefreshAll)
+    debug_assert(net.count("/envelopes") == 2, "each once")
+    does(link_ui::Cmd::SendMessage(cid, "m-3", "third"))
+    ao_says(bl_reads(w, maya, cid), "first,second,third", "what Maya reads, by the key she came in with")
+  })
+}
+
+test "what is written ahead is sealed on this device, is there after the app is opened anew, and goes out by its first sync" (w : World) {
+  bl_ahead(w, fn(net : BlNet, lin : BlSide, maya : BlSide, cid : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit, _dirty : () -> Unit) -> Unit {
+    does(link_ui::Cmd::SendMessage(cid, "m-1", "a secret plan"))
+    does(link_ui::Cmd::SendMessage(cid, "m-2", "a slip"))
+    does(link_ui::Cmd::SendMessage(cid, "m-3", "more"))
+    does(link_ui::Cmd::DiscardPendingSend(cid, "m-2"))
+    let path = state_file_path(lin.cfg.home_dir, UNSENT)
+    let raw = ao_ok(fs_read_bytes(w, path))
+    debug_assert(raw.length() > HEAD_LEN && raw[0].to_int() == 0x89, "sealed")
+    debug_assert(assert_file_mode_0600(w, path).is_ok(), "0600")
+    // (hours later)
+    let _ = ao_ok(note_unsent_native(w, lin.cfg.home_dir, cid, "m-1", [("at_ms", json::Json::int(clock_now_ms(w) - SEND_LATE_MS - 1000L))]))
+    let _ = heard.take()
+    let emit = la_heard(heard, fn(_e : link_ui::Ev) -> Unit {})
+    let auth = ao_ok(load_json_state_checked(w, lin.cfg.home_dir, "auth")).unwrap_or(json::Json::null())
+    let _ = save_json_state(w, lin.cfg.home_dir, "auth", json_with(auth, [("monoid_sub", json::Json::str("sub_lin_1"))]))
+    debug_assert(hydrate_local_cache_native(w, lin.cfg, "sub_lin_1", emit), "opened anew")
+    ao_says(heard.take(), "2 left, a secret plan: waits for them, more: waits for them", "still there")
+    bl_comes(w, net, lin, maya)
+    // (the answer to the first is lost: it is found out about, never sent twice, and not too old to go by itself)
+    net.lose("/envelopes", 0)
+    does(link_ui::Cmd::RefreshAll)
+    does(link_ui::Cmd::RefreshAll)
+    ao_says(bl_reads(w, maya, cid), "a secret plan,more", "what Maya reads: not what was deleted")
+    debug_assert(!fs_exists(w, path), "nothing is left of it here")
+  })
+}
+
+test "with no network as they come in, what was written ahead waits for one and keeps its order" (w : World) {
+  bl_ahead(w, fn(net : BlNet, lin : BlSide, maya : BlSide, cid : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit, dirty : () -> Unit) -> Unit {
+    for m in [("m-1", "first"), ("m-2", "second")] { does(link_ui::Cmd::SendMessage(cid, m.0, m.1)) }
+    bl_comes(w, net, lin, maya)
+    // (this device read that they are in, and is cut off right after)
+    let _ = catch_up_channel_from_last_seq_native(w, lin.cfg, cid, fn(_e : link_ui::Ev) -> Unit {})
+    let cut = RelayConfig::{ ..lin.cfg, base_url: "http://127.0.0.1:1" }
+    let _ = heard.take()
+    go_on_with_peer_native(w, cut, la_heard(heard, fn(_e : link_ui::Ev) -> Unit {}))
+    let told = heard.take()
+    debug_assert(told.ends_with("2 left, first: waits, second: waits") && !told.contains("not sent"), "told: " + told)
+    // one written now goes after them
+    does(link_ui::Cmd::SendMessage(cid, "m-3", "third"))
+    dirty()
+    ao_says(bl_reads(w, maya, cid), "first,second,third", "in order")
+    debug_assert(net.count("/envelopes") == 3, "each once")
+  })
+}
+
+test "what was written ahead goes at sign-out, and with its chat" (w : World) {
+  bl_ahead(w, fn(net : BlNet, lin : BlSide, _maya : BlSide, cid : String, heard : LaHeard, does : (link_ui::Cmd) -> Unit, _dirty : () -> Unit) -> Unit {
+    let path = state_file_path(lin.cfg.home_dir, UNSENT)
+    does(link_ui::Cmd::SendMessage(cid, "m-1", "words"))
+    does(link_ui::Cmd::RefreshAll)
+    debug_assert(fs_exists(w, path), "kept as long as the chat is there")
+    let emit = la_heard(heard, fn(_e : link_ui::Ev) -> Unit {})
+    let _ = heard.take()
+    // the chat is over: I left it, or the link ran out
+    keep_over_native(w, lin.cfg.home_dir, cid, link_ui::ChatEnd::ILeft, ImmArray::new())
+    go_on_with_peer_native(w, lin.cfg, emit)
+    ao_says(heard.take(), "0 left", "gone with the chat")
+    debug_assert(!fs_exists(w, path), "nothing is left of it")
+    keep_over_native(w, lin.cfg.home_dir, cid, link_ui::ChatEnd::GoesOn, ImmArray::new())
+    does(link_ui::Cmd::SendMessage(cid, "m-2", "words"))
+    debug_assert(fs_exists(w, path), "another")
+    debug_assert(clear_auth_session_only_native(w, lin.cfg.home_dir).is_ok(), "signed out")
+    debug_assert(!fs_exists(w, path) && net.count("/envelopes") == 0, "gone, and never sent")
   })
 }
