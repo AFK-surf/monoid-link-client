@@ -1,0 +1,1370 @@
+// Pure protocol verification, attribution, roster-change, and pagination helpers
+// for `link_web_runtime`. Zero `ml_web_*`, `hostapi`, or `ui` imports so native
+// `pionc test --locked` verifies every security invariant directly.
+
+import "base64"
+import "crypto"
+import "json"
+import "link_core"
+import "link_ui"
+
+pub let WEB_JOIN_LINK_PREFIX : String = "https://monoid.link/join#"
+
+pub struct VerifiedRosterBundle {
+  pub roster : link_core::RosterState
+  pub entry_hashes : Array[Bytes]
+  pub creator_root_id : Bytes
+}
+
+pub enum RosterChangeKind {
+  RemoveAi(String)
+  WithdrawInvite(String)
+  RemovePerson(String, Bytes)
+}
+
+pub struct MsgAttribution {
+  pub speaker_role : link_ui::SpeakerRole
+  pub role_wire : String
+  pub who : link_ui::Who
+  pub ai_label : String
+  pub from_me : Bool
+  pub owner_known : Bool
+  pub owner_name : String
+}
+
+pub struct RoomPersonWeb {
+  pub user_id : String
+  pub root_id : Bytes
+  pub said : String
+  pub here : Bool
+  pub me : Bool
+}
+
+pub struct RoomAiWeb {
+  pub link_id : String
+  pub epoch : Int64
+  pub removed : Bool
+  pub expires_at_ms : Int64
+  pub mine : Bool
+  pub may_remove : Bool
+  pub owned : Bool
+  pub owner : link_ui::Who
+  pub owner_root : Bytes
+  pub owner_name : String
+}
+
+fn strip_trailing_slash(s : String) -> String {
+  if s.length() > 0 && s.slice(s.length() - 1, s.length()) == "/" {
+    s.slice(0, s.length() - 1)
+  } else {
+    s
+  }
+}
+
+fn is_allowed_web_join_origin(origin : String) -> Bool {
+  let clean = strip_trailing_slash(origin)
+  clean == "https://monoid.link" ||
+    (clean.length() >= 16 && clean.slice(0, 16) == "http://127.0.0.1") ||
+    (clean.length() >= 16 && clean.slice(0, 16) == "http://localhost")
+}
+
+/// Returns the Web join-link prefix (`<origin>/join#` for `https://monoid.link` or local
+/// loopback E2E origins; otherwise defaults to `WEB_JOIN_LINK_PREFIX`).
+pub fn web_join_base(origin : String) -> String {
+  let clean = strip_trailing_slash(origin)
+  if is_allowed_web_join_origin(clean) {
+    clean + "/join#"
+  } else {
+    WEB_JOIN_LINK_PREFIX
+  }
+}
+
+/// Encodes a 32-byte join secret via `link_core::encode_join_link` and swaps the URL
+/// prefix to `web_join_base(origin)` so Web links open in the standalone browser client.
+pub fn encode_web_join_link(origin : String, secret : Bytes) -> Result[String, String] {
+  let canonical = match link_core::encode_join_link(secret) {
+    Ok(u) => u
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let pfx_len = link_core::join_link_prefix.length()
+  let fragment = canonical.slice(pfx_len, canonical.length())
+  Ok(web_join_base(origin) + fragment)
+}
+
+pub fn extract_join_hash_with_origin(url : String, extra_origin : String) -> Option[String] {
+  let app_pfx = link_core::join_link_prefix
+  if url.length() > app_pfx.length() && url.slice(0, app_pfx.length()) == app_pfx {
+    return Some(url.slice(app_pfx.length(), url.length()))
+  }
+  if url.length() > WEB_JOIN_LINK_PREFIX.length() && url.slice(0, WEB_JOIN_LINK_PREFIX.length()) == WEB_JOIN_LINK_PREFIX {
+    return Some(url.slice(WEB_JOIN_LINK_PREFIX.length(), url.length()))
+  }
+  if extra_origin != "" && is_allowed_web_join_origin(extra_origin) {
+    let custom_pfx = strip_trailing_slash(extra_origin) + "/join#"
+    if url.length() > custom_pfx.length() && url.slice(0, custom_pfx.length()) == custom_pfx {
+      return Some(url.slice(custom_pfx.length(), url.length()))
+    }
+  }
+  None
+}
+
+pub fn extract_join_hash(url : String) -> Option[String] {
+  extract_join_hash_with_origin(url, "")
+}
+
+pub fn verify_and_check_epoch_key(
+  channel_id : String,
+  epoch_id : Int64,
+  k_epoch : Bytes,
+  rs : link_core::RosterState,
+) -> Result[Bytes, String] {
+  if k_epoch.length() != 32 {
+    return Err("epoch key must be 32 bytes")
+  }
+  let expected = match rs.epoch_commit(epoch_id) {
+    Some(c) => c
+    None => return Err("missing signed epoch_key_commit for epoch " + epoch_id.to_string())
+  }
+  match link_core::verify_epoch_key_commit(channel_id, epoch_id, k_epoch, expected) {
+    Ok(_) => Ok(k_epoch)
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
+pub fn replay_roster_json_verified(
+  channel_id : String,
+  arr : Array[json::Json],
+  chains : Array[link_core::VerifiedMemberChain],
+) -> Result[VerifiedRosterBundle, String] {
+  if arr.length() == 0 {
+    return Err("empty roster")
+  }
+  let first_raw = match base64::url_decode_no_pad(arr[0].get_str("entry_b64").unwrap_or("")) {
+    Ok(b) => b
+    Err(_) => return Err("invalid base64url in roster[0]")
+  }
+  let first = match link_core::roster_entry_from_cbor_bytes(first_raw) {
+    Ok(e) => e
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let first_hash = match link_core::roster_entry_hash(first) {
+    Ok(h) => h
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let mut rs = match link_core::init_roster(channel_id, first, chains) {
+    Ok(r) => r
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let hashes : Array[Bytes] = [first_hash]
+  for i in 1..<arr.length() {
+    let raw = match base64::url_decode_no_pad(arr[i].get_str("entry_b64").unwrap_or("")) {
+      Ok(b) => b
+      Err(_) => return Err("invalid base64url in roster[" + i.to_string() + "]")
+    }
+    let entry = match link_core::roster_entry_from_cbor_bytes(raw) {
+      Ok(e) => e
+      Err(e) => return Err(link_core::core_error_message(e))
+    }
+    let h = match link_core::roster_entry_hash(entry) {
+      Ok(v) => v
+      Err(e) => return Err(link_core::core_error_message(e))
+    }
+    rs = match link_core::apply_roster_entry(rs, entry, chains) {
+      Ok(r) => r
+      Err(e) => return Err(link_core::core_error_message(e))
+    }
+    hashes.push(h)
+  }
+  Ok(VerifiedRosterBundle::{
+    roster: rs,
+    entry_hashes: hashes,
+    creator_root_id: rs.creator_root_id,
+  })
+}
+
+pub fn knows_roster_head(hashes : Array[Bytes], head : Bytes) -> Bool {
+  if head.length() != 32 {
+    return false
+  }
+  for h in hashes {
+    if link_core::ct_bytes_eq(h, head) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn check_msg_chain_link(
+  seq : Int64,
+  expected_seq : Int64,
+  have_baseline : Bool,
+  last_msg_hash : Bytes,
+  inner_prev_hash : Bytes,
+  known_roster_heads : Array[Bytes],
+  inner_roster_head : Bytes,
+) -> Result[Unit, String] {
+  if !knows_roster_head(known_roster_heads, inner_roster_head) {
+    return Err("envelope references unknown roster_head_hash at seq " + seq.to_string())
+  }
+  if seq > expected_seq {
+    return Err("message sequence gap at seq " + seq.to_string() + " (expected " + expected_seq.to_string() + ")")
+  }
+  if have_baseline && seq == expected_seq && seq > 1L {
+    if last_msg_hash.length() != 32 || !link_core::ct_bytes_eq(inner_prev_hash, last_msg_hash) {
+      return Err("prev_channel_msg_hash mismatch at seq " + seq.to_string())
+    }
+  } else if seq == 1L && inner_prev_hash.length() == 32 {
+    let mut nonzero = false
+    for i in 0..<inner_prev_hash.length() {
+      if inner_prev_hash[i] != 0.to_byte() {
+        nonzero = true
+      }
+    }
+    if nonzero {
+      return Err("prev_channel_msg_hash must be zero at seq 1")
+    }
+  }
+  Ok(())
+}
+
+fn find_person_by_root(people : Array[RoomPersonWeb], root_id : Bytes) -> Option[RoomPersonWeb] {
+  if root_id.length() != 32 {
+    return None
+  }
+  for p in people {
+    if link_core::ct_bytes_eq(p.root_id, root_id) {
+      return Some(p)
+    }
+  }
+  None
+}
+
+pub fn is_root_member_here(rs : link_core::RosterState, root_id : Bytes) -> Bool {
+  if root_id.length() != 32 {
+    return false
+  }
+  for m in rs.members {
+    if link_core::ct_bytes_eq(m.root_id, root_id) {
+      return true
+    }
+  }
+  false
+}
+
+pub fn build_room_people(
+  rs : link_core::RosterState,
+  my_root : Bytes,
+  my_name : String,
+  peer_uid : String,
+  peer_name : String,
+) -> Array[RoomPersonWeb] {
+  let out : Array[RoomPersonWeb] = []
+  for h in rs.member_history {
+    if find_person_by_root(out, h.root_id) is Some(_) {
+      continue
+    }
+    let me = my_root.length() == 32 && link_core::ct_bytes_eq(h.root_id, my_root)
+    let here = is_root_member_here(rs, h.root_id)
+    let said = if me {
+      link_ui::own_name(my_name)
+    } else if peer_uid != "" && h.user_id == peer_uid {
+      link_ui::own_name(peer_name)
+    } else {
+      ""
+    }
+    out.push(RoomPersonWeb::{ user_id: h.user_id, root_id: h.root_id, said, here, me })
+  }
+  out
+}
+
+pub fn chat_people_imm(people : Array[RoomPersonWeb]) -> ImmArray[link_ui::ChatPerson] {
+  let out : Array[link_ui::ChatPerson] = []
+  for p in people {
+    out.push(link_ui::ChatPerson::{ user_id: p.user_id, name: p.said, here: p.here, me: p.me })
+  }
+  out.to_imm()
+}
+
+pub fn who_for_root(people : Array[RoomPersonWeb], root : Bytes) -> link_ui::Who {
+  if root.length() != 32 {
+    return link_ui::Who::nobody()
+  }
+  for i in 0..<people.length() {
+    if link_core::ct_bytes_eq(people[i].root_id, root) {
+      return link_ui::Who::{ people: chat_people_imm(people), at: i }
+    }
+  }
+  link_ui::Who::nobody()
+}
+
+/// Strictly mirrors `packages/link_runtime/src/who.pion:257-281`:
+/// An AI belongs to someone ONLY when `admitted_by_root_id == inviter_root_id`
+/// AND that root exists in the verified roster history.
+/// Otherwise `owner = Who::nobody()` (renders `"AI"` with no owner claim) and anyone may remove it.
+pub fn build_room_ais(
+  rs : link_core::RosterState,
+  people : Array[RoomPersonWeb],
+  my_root : Bytes,
+) -> Array[RoomAiWeb] {
+  let out : Array[RoomAiWeb] = []
+  let made_and_here = my_root.length() == 32 &&
+    link_core::ct_bytes_eq(rs.creator_root_id, my_root) &&
+    is_root_member_here(rs, my_root)
+  for ag in rs.agents {
+    let whose = if ag.admitted_by_root_id.length() == 32 &&
+      link_core::ct_bytes_eq(ag.admitted_by_root_id, ag.inviter_root_id) {
+      find_person_by_root(people, ag.inviter_root_id)
+    } else {
+      None
+    }
+    let owned = match whose {
+      Some(p) => p.here
+      None => false
+    }
+    let mine = owned && my_root.length() == 32 && link_core::ct_bytes_eq(ag.inviter_root_id, my_root)
+    let (owner, owner_root, owner_name) = match whose {
+      Some(p) => (who_for_root(people, p.root_id), p.root_id, p.said)
+      None => (link_ui::Who::nobody(), Bytes::new(0), "")
+    }
+    out.push(RoomAiWeb::{
+      link_id: ag.link_id,
+      epoch: ag.admitted_epoch,
+      removed: ag.kicked,
+      expires_at_ms: ag.expires_at_ms,
+      mine,
+      may_remove: mine || !owned || made_and_here,
+      owned,
+      owner,
+      owner_root,
+      owner_name,
+    })
+  }
+  out
+}
+
+pub fn find_room_ai(ais : Array[RoomAiWeb], link_id : String) -> Option[RoomAiWeb] {
+  for a in ais {
+    if a.link_id == link_id {
+      return Some(a)
+    }
+  }
+  None
+}
+
+pub fn resolve_msg_attribution(
+  inner : link_core::EnvelopeInner,
+  ais : Array[RoomAiWeb],
+  people : Array[RoomPersonWeb],
+  my_root : Bytes,
+  decoded_label : String,
+) -> MsgAttribution {
+  match inner.sender_kind {
+    link_core::SenderKind::Agent => {
+      match find_room_ai(ais, inner.sender_id) {
+        Some(a) => {
+          let role = if a.mine { link_ui::SpeakerRole::MyAgent } else { link_ui::SpeakerRole::PeerAgent }
+          let role_wire = if a.mine { "my_agent" } else { "peer_agent" }
+          let owner_known = a.owner.is_known()
+          let ai_clean = link_ui::ai_name(decoded_label, chat_people_imm(people))
+          MsgAttribution::{
+            speaker_role: role,
+            role_wire,
+            who: a.owner,
+            ai_label: ai_clean,
+            from_me: a.mine,
+            owner_known,
+            owner_name: if owner_known { a.owner_name } else { "" },
+          }
+        }
+        None => MsgAttribution::{
+          speaker_role: link_ui::SpeakerRole::PeerAgent,
+          role_wire: "peer_agent",
+          who: link_ui::Who::nobody(),
+          ai_label: "",
+          from_me: false,
+          owner_known: false,
+          owner_name: "",
+        }
+      }
+    }
+    link_core::SenderKind::App => MsgAttribution::{
+      speaker_role: link_ui::SpeakerRole::SystemNote,
+      role_wire: "system",
+      who: link_ui::Who::nobody(),
+      ai_label: "",
+      from_me: false,
+      owner_known: false,
+      owner_name: "",
+    }
+    link_core::SenderKind::Human => {
+      let is_me = my_root.length() == 32 && link_core::ct_bytes_eq(inner.sender_root_id, my_root)
+      let who = who_for_root(people, inner.sender_root_id)
+      let owner_known = who.is_known()
+      let owner_name = match find_person_by_root(people, inner.sender_root_id) {
+        Some(p) => p.said
+        None => ""
+      }
+      MsgAttribution::{
+        speaker_role: if is_me { link_ui::SpeakerRole::MyHuman } else { link_ui::SpeakerRole::PeerHuman },
+        role_wire: if is_me { "my_human" } else { "peer_human" },
+        who,
+        ai_label: "",
+        from_me: is_me,
+        owner_known,
+        owner_name,
+      }
+    }
+  }
+}
+
+/// Derive ended state strictly from verified signed roster entries (`MemberRemove` + `join_link`).
+pub fn derive_chat_end(
+  rs : link_core::RosterState,
+  entries_json : Array[json::Json],
+  people : Array[RoomPersonWeb],
+  my_root : Bytes,
+  now_ms : Int64,
+) -> link_ui::ChatEnd {
+  let mut last_remove_target = Bytes::new(0)
+  let mut last_remove_by = Bytes::new(0)
+  let mut saw_remove = false
+  let mut my_removed_by = Bytes::new(0)
+  let mut saw_my_remove = false
+  for ej in entries_json {
+    let raw = match base64::url_decode_no_pad(ej.get_str("entry_b64").unwrap_or("")) {
+      Ok(b) => b
+      Err(_) => continue
+    }
+    let e = match link_core::roster_entry_from_cbor_bytes(raw) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    if e.kind is link_core::RosterEntryKind::MemberRemove {
+      match e.payload.member_root_id {
+        Some(m_root) => {
+          last_remove_target = m_root
+          last_remove_by = e.actor_root_id
+          saw_remove = true
+          if my_root.length() == 32 && link_core::ct_bytes_eq(m_root, my_root) {
+            my_removed_by = e.actor_root_id
+            saw_my_remove = true
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  if my_root.length() == 32 && !is_root_member_here(rs, my_root) {
+    if saw_my_remove {
+      if link_core::ct_bytes_eq(my_removed_by, my_root) {
+        return link_ui::ChatEnd::ILeft
+      }
+      return link_ui::ChatEnd::EndedBy(who_for_root(people, my_removed_by))
+    }
+    return link_ui::ChatEnd::Over
+  }
+  if rs.members.length() == 1 {
+    if saw_remove {
+      if link_core::ct_bytes_eq(last_remove_by, last_remove_target) {
+        return link_ui::ChatEnd::PersonLeft(who_for_root(people, last_remove_target))
+      }
+      return link_ui::ChatEnd::PersonRemoved(
+        who_for_root(people, last_remove_by),
+        who_for_root(people, last_remove_target),
+      )
+    }
+    match rs.join_link {
+      Some(l) if l.joined is None && l.expires_at_ms > 0L && l.expires_at_ms <= now_ms => {
+        return link_ui::ChatEnd::LinkRanOut
+      }
+      _ => ()
+    }
+  }
+  link_ui::ChatEnd::GoesOn
+}
+
+/// Filter epoch recipients strictly matching `packages/link_runtime/src/leave.pion:65-80`:
+/// - Excludes removed member devices & backup
+/// - Excludes kicked agent `kick_link_id`
+/// - Excludes any agent admitted by `gone_root`
+/// - When `stay <= 1` and a member is being removed, includes NO agents (chat is over).
+pub fn derive_rotated_recipients(
+  next_roster : link_core::RosterState,
+  chains : Array[link_core::VerifiedMemberChain],
+  gone_root : Bytes,
+  kick_link_id : String,
+  now_ms : Int64,
+) -> Result[Array[link_core::EpochRecipient], String] {
+  let base = match link_core::derive_epoch_recipients(next_roster, chains, now_ms) {
+    Ok(r) => r
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let drop_all_agents = gone_root.length() == 32 && next_roster.members.length() <= 1
+  let out : Array[link_core::EpochRecipient] = []
+  for rec in base {
+    if rec.recipient_id.length() > 6 && rec.recipient_id.slice(0, 6) == "agent:" {
+      if drop_all_agents {
+        continue
+      }
+      let lid = rec.recipient_id.slice(6, rec.recipient_id.length())
+      if kick_link_id != "" && lid == kick_link_id {
+        continue
+      }
+      if gone_root.length() == 32 {
+        let mut owned_by_gone = false
+        for ag in next_roster.agents {
+          if ag.link_id == lid && link_core::ct_bytes_eq(ag.admitted_by_root_id, gone_root) {
+            owned_by_gone = true
+          }
+        }
+        if owned_by_gone {
+          continue
+        }
+      }
+    }
+    out.push(rec)
+  }
+  Ok(out)
+}
+
+/// Strictly verifies a redeemed agent link against this device's local `PendingInvite` pin.
+/// Never trusts relay-supplied `link_mode` or `expires_at_ms` over the local pin.
+pub fn verify_pinned_redeem_delegation(
+  pin : PendingInvite,
+  channel_id : String,
+  link_id : String,
+  relay_mode : String,
+  relay_expires_ms : Int64,
+  pk_agent_sign : Bytes,
+  pk_agent_box : Bytes,
+  delegation_b64 : String,
+  delegation_sig_b64 : String,
+  now_ms : Int64,
+) -> Result[Int64, String] {
+  if pin.wait_stopped {
+    return Err("invite auto-admit stopped")
+  }
+  if pin.channel_id != channel_id || pin.link_id != link_id {
+    return Err("local invite pin channel/link mismatch")
+  }
+  if relay_mode != "" && relay_mode != pin.link_mode {
+    return Err("relay tampered link_mode")
+  }
+  let pinned_end_ms = match link_core::invite_end_ms(pin.link_mode, pin.expires_at_ms) {
+    Ok(v) => v
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  if pinned_end_ms == 0L {
+    if relay_expires_ms != 0L {
+      return Err("relay tampered persistent invite expiry")
+    }
+  } else {
+    if relay_expires_ms > 0L && relay_expires_ms != pinned_end_ms {
+      return Err("relay tampered temporary invite expiry")
+    }
+    if now_ms >= pinned_end_ms {
+      return Err("DELEGATION_EXPIRED: invite expired")
+    }
+  }
+  let pk_invite = match base64::url_decode_no_pad(pin.pk_invite_b64) {
+    Ok(b) if b.length() == 32 => b
+    _ => return Err("invalid local pin pk_invite")
+  }
+  if pk_agent_sign.length() != 32 {
+    return Err("invalid agent signing key length")
+  }
+  match link_core::box_suite_of(pk_agent_box) {
+    Ok(suite) if suite == link_core::suite_id_v2 => ()
+    Ok(_) => return Err("AI_KEY_TOO_OLD")
+    Err(link_core::CoreError::UnknownKind(_)) => return Err("AI_KEY_TOO_NEW")
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let del_cbor = match base64::url_decode_no_pad(delegation_b64) {
+    Ok(b) if b.length() > 0 => b
+    _ => return Err("missing or invalid delegation_b64")
+  }
+  let del_sig_opt : Option[Bytes] = if delegation_sig_b64 != "" {
+    match base64::url_decode_no_pad(delegation_sig_b64) {
+      Ok(s) => Some(s)
+      Err(_) => return Err("invalid delegation_sig_b64")
+    }
+  } else {
+    None
+  }
+  match link_core::verify_redeemed_agent_delegation(
+    del_cbor,
+    del_sig_opt,
+    channel_id,
+    link_id,
+    pk_agent_sign,
+    pk_agent_box,
+    pk_invite,
+  ) {
+    Ok(_) => Ok(pinned_end_ms)
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
+/// Signs `RosterEntryKind::AgentAdmit` advancing the epoch, commits `new_k_epoch`,
+/// applies the entry to `rs`, and derives recipients including the newly admitted AI.
+pub fn build_signed_agent_admit(
+  channel_id : String,
+  rs : link_core::RosterState,
+  chains : Array[link_core::VerifiedMemberChain],
+  link_id : String,
+  pk_agent_sign : Bytes,
+  pk_agent_box : Bytes,
+  inviter_root_id : Bytes,
+  expires_at_ms : Int64,
+  my_device_id : String,
+  my_root : Bytes,
+  my_kc_seq : Int64,
+  sk_sign : Bytes,
+  new_k_epoch : Bytes,
+  anchor_seq : Int64,
+  anchor_hash : Bytes,
+  now_ms : Int64,
+) -> Result[(link_core::RosterEntry, Bytes, link_core::RosterState, Array[link_core::EpochRecipient]), String] {
+  if expires_at_ms < 0L {
+    return Err("invalid negative expires_at_ms")
+  }
+  if expires_at_ms > 0L && now_ms >= expires_at_ms {
+    return Err("DELEGATION_EXPIRED: invite expired")
+  }
+  match link_core::box_suite_of(pk_agent_box) {
+    Ok(suite) if suite == link_core::suite_id_v2 => ()
+    Ok(_) => return Err("AI_KEY_TOO_OLD")
+    Err(link_core::CoreError::UnknownKind(_)) => return Err("AI_KEY_TOO_NEW")
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let next_epoch = rs.current_epoch + 1L
+  let commit = match link_core::compute_epoch_key_commit(channel_id, next_epoch, new_k_epoch) {
+    Ok(c) => c
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let payload = link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(),
+    link_id: Some(link_id),
+    pk_agent_sign: Some(pk_agent_sign),
+    pk_agent_box: Some(pk_agent_box),
+    inviter_root_id: Some(inviter_root_id),
+    expires_at_ms: if expires_at_ms > 0L { Some(expires_at_ms) } else { None },
+    epoch_key_commit: Some(commit),
+    anchor_seq: Some(anchor_seq),
+    anchor_msg_hash: Some(anchor_hash),
+  }
+  let unsigned = link_core::RosterEntry::{
+    channel_id,
+    roster_seq: rs.roster_seq + 1L,
+    prev_hash: rs.head_hash,
+    kind: link_core::RosterEntryKind::AgentAdmit,
+    epoch_id: next_epoch,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: my_root,
+    actor_id: my_device_id,
+    actor_keychain_seq: my_kc_seq,
+    payload,
+    created_at_ms: now_ms,
+    sig: Bytes::new(64),
+  }
+  let signed = match link_core::sign_roster_entry(unsigned, sk_sign) {
+    Ok(e) => e
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let entry_hash = match link_core::roster_entry_hash(signed) {
+    Ok(h) => h
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let next_roster = match link_core::apply_roster_entry(rs, signed, chains) {
+    Ok(r) => r
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let recips = match link_core::derive_epoch_recipients(next_roster, chains, now_ms) {
+    Ok(r) => r
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  Ok((signed, entry_hash, next_roster, recips))
+}
+
+pub fn build_signed_roster_change(
+  channel_id : String,
+  rs : link_core::RosterState,
+  chains : Array[link_core::VerifiedMemberChain],
+  change : RosterChangeKind,
+  my_device_id : String,
+  my_root : Bytes,
+  my_kc_seq : Int64,
+  sk_sign : Bytes,
+  new_k_epoch : Bytes,
+  anchor_seq : Int64,
+  anchor_hash : Bytes,
+  now_ms : Int64,
+) -> Result[(link_core::RosterEntry, Bytes, link_core::RosterState, Array[link_core::EpochRecipient]), String] {
+  let next_epoch = rs.current_epoch + 1L
+  let commit = match link_core::compute_epoch_key_commit(channel_id, next_epoch, new_k_epoch) {
+    Ok(c) => c
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let base = link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(),
+    epoch_key_commit: Some(commit),
+    anchor_seq: Some(anchor_seq),
+    anchor_msg_hash: Some(anchor_hash),
+  }
+  let (kind, payload, gone_root, kick_lid) = match change {
+    RosterChangeKind::RemoveAi(lid) => (
+      link_core::RosterEntryKind::AgentKick,
+      link_core::RosterPayload::{ ..base, link_id: Some(lid) },
+      Bytes::new(0),
+      lid,
+    )
+    RosterChangeKind::WithdrawInvite(_) => (
+      link_core::RosterEntryKind::EpochRotate,
+      base,
+      Bytes::new(0),
+      "",
+    )
+    RosterChangeKind::RemovePerson(uid, root) => (
+      link_core::RosterEntryKind::MemberRemove,
+      link_core::RosterPayload::{ ..base, member_user_id: Some(uid), member_root_id: Some(root) },
+      root,
+      "",
+    )
+  }
+  let unsigned = link_core::RosterEntry::{
+    channel_id,
+    roster_seq: rs.roster_seq + 1L,
+    prev_hash: rs.head_hash,
+    kind,
+    epoch_id: next_epoch,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: my_root,
+    actor_id: my_device_id,
+    actor_keychain_seq: my_kc_seq,
+    payload,
+    created_at_ms: now_ms,
+    sig: Bytes::new(64),
+  }
+  let signed = match link_core::sign_roster_entry(unsigned, sk_sign) {
+    Ok(e) => e
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let entry_hash = match link_core::roster_entry_hash(signed) {
+    Ok(h) => h
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let next_roster = match link_core::apply_roster_entry(rs, signed, chains) {
+    Ok(r) => r
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let recips = derive_rotated_recipients(next_roster, chains, gone_root, kick_lid, now_ms)?
+  Ok((signed, entry_hash, next_roster, recips))
+}
+
+pub fn next_page_cursor(has_more : Bool, page_len : Int, cursor : Int64, next_after : Int64) -> Option[Int64] {
+  if !has_more || page_len <= 0 || next_after <= cursor {
+    None
+  } else {
+    Some(next_after)
+  }
+}
+
+pub fn build_ws_backoff_ms(attempt : Int) -> Int {
+  let clamped = if attempt < 0 { 0 } else if attempt > 5 { 5 } else { attempt }
+  let ms = 1000 << clamped
+  if ms > 30000 { 30000 } else { ms }
+}
+
+pub fn active_links_from_roster(
+  channel_id : String,
+  channel_name : String,
+  rs : link_core::RosterState,
+  ais : Array[RoomAiWeb],
+  now_ms : Int64,
+) -> Array[link_ui::ActiveLink] {
+  let out : Array[link_ui::ActiveLink] = []
+  for ag in rs.agents {
+    let ai = match find_room_ai(ais, ag.link_id) {
+      Some(v) => v
+      None => continue
+    }
+    let state = if ag.kicked {
+      link_ui::AgentState::DisconnectedBlinded
+    } else if ag.expires_at_ms > 0L && now_ms >= ag.expires_at_ms {
+      link_ui::AgentState::Expired
+    } else {
+      link_ui::AgentState::Connected
+    }
+    out.push(link_ui::ActiveLink::{
+      link_id: ag.link_id,
+      channel_id,
+      channel_name,
+      is_app_link: false,
+      inviter_label: ai.owner_name,
+      state,
+      epoch_id: ag.admitted_epoch,
+      ttl_label: "",
+      app_domain: "",
+      domain_verified: false,
+      token_preview: "",
+      expires_at_ms: ag.expires_at_ms,
+      agent_label: "",
+      link_mode: link_ui::LinkMode::Persistent,
+      owner_is_me: ai.mine,
+      may_remove: ai.may_remove,
+      owner: ai.owner,
+    })
+  }
+  out
+}
+
+pub fn build_guest_auth_body(pk_device_sign_b64 : String, display_name : String, lookup_key_b64 : String) -> String {
+  let fields : Array[(String, json::Json)] = [
+    ("pk_device_sign", json::Json::str(pk_device_sign_b64)),
+  ]
+  if display_name != "" {
+    fields.push(("display_name", json::Json::str(display_name)))
+  }
+  if lookup_key_b64 != "" {
+    fields.push(("lookup_key_b64", json::Json::str(lookup_key_b64)))
+  }
+  json_str(json::Json::obj(fields))
+}
+
+pub fn should_withdraw_link_on_clear(needs_withdraw : Bool, owner_uid : String, my_uid : String, local_pin_mine : Bool) -> Bool {
+  if !needs_withdraw {
+    return false
+  }
+  (my_uid != "" && owner_uid == my_uid) || local_pin_mine
+}
+
+pub fn sha256_bytes(pt : Bytes) -> Bytes {
+  crypto::sha256(pt)
+}
+
+/// Anchored roster continuity check matching `packages/link_runtime/src/net_worker.pion:823-840`.
+/// Rejects replaced creator roots, truncated rosters, same-length forks, and longer unchained histories.
+pub fn check_roster_continuity(
+  expected_creator_root : Bytes,
+  local_seq : Int64,
+  local_head : Bytes,
+  bundle : VerifiedRosterBundle,
+) -> Result[Unit, String] {
+  if expected_creator_root.length() == 32 &&
+    !link_core::ct_bytes_eq(bundle.creator_root_id, expected_creator_root) {
+    return Err("ROSTER_ALERT: creator root mismatch")
+  }
+  if local_head.length() == 32 {
+    if bundle.roster.roster_seq < local_seq {
+      return Err("ROSTER_ALERT: roster rollback detected (fetched seq=" +
+        bundle.roster.roster_seq.to_string() + " < local seq=" + local_seq.to_string() + ")")
+    }
+    let idx = local_seq.to_int()
+    if idx < 0 || idx >= bundle.entry_hashes.length() {
+      return Err("ROSTER_ALERT: missing local roster entry at seq " + local_seq.to_string())
+    }
+    if !link_core::ct_bytes_eq(bundle.entry_hashes[idx], local_head) {
+      return Err("ROSTER_ALERT: roster fork/rollback detected at seq " + local_seq.to_string())
+    }
+  }
+  Ok(())
+}
+
+/// Replays a relay roster JSON array and enforces anchoring against local state.
+pub fn replay_roster_json_anchored(
+  channel_id : String,
+  arr : Array[json::Json],
+  chains : Array[link_core::VerifiedMemberChain],
+  expected_creator_root : Bytes,
+  local_seq : Int64,
+  local_head : Bytes,
+) -> Result[VerifiedRosterBundle, String] {
+  let bundle = replay_roster_json_verified(channel_id, arr, chains)?
+  check_roster_continuity(expected_creator_root, local_seq, local_head, bundle)?
+  Ok(bundle)
+}
+
+fn push_unique_uid(uids : Array[String], uid : String) -> Unit {
+  if uid == "" {
+    return ()
+  }
+  for existing in uids {
+    if existing == uid {
+      return ()
+    }
+  }
+  uids.push(uid)
+}
+
+/// Collects every member `user_id` needed to replay a signed roster, including peers
+/// who already left (`members_meta` only lists active members and roster JSON rows carry
+/// signed `entry_b64`, not top-level `member_user_id`). Matches `link_runtime` `net_worker.pion`.
+pub fn collect_roster_member_uids(
+  my_uid : String,
+  extra_uid : String,
+  info : json::Json,
+  entries_json : Array[json::Json],
+) -> Array[String] {
+  let uids : Array[String] = []
+  push_unique_uid(uids, my_uid)
+  push_unique_uid(uids, extra_uid)
+  for m in info.get_array("members_meta").unwrap_or([]) {
+    push_unique_uid(uids, m.get_str("user_id").unwrap_or(""))
+  }
+  for e in entries_json {
+    push_unique_uid(uids, e.get_str("member_user_id").unwrap_or(""))
+    let entry_b64 = e.get_str("entry_b64").unwrap_or("")
+    if entry_b64 != "" {
+      match base64::url_decode_no_pad(entry_b64) {
+        Ok(raw) => {
+          match link_core::roster_entry_from_cbor_bytes(raw) {
+            Ok(ce) => {
+              match ce.payload.member_user_id {
+                Some(uid) => push_unique_uid(uids, uid)
+                None => ()
+              }
+            }
+            Err(_) => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  uids
+}
+
+#derive(Eq)
+pub enum OpenedJoinAction {
+  NeedJoin
+  IssueNewWords(String)
+  EnterChat(String)
+  MissingChannel
+}
+
+/// Decides what `Cmd::EnterByLink(elsewhere)` does on an opened link page.
+/// Once this account joined via the link, the page keeps it alive so re-pressing
+/// `EnterByLink(true)` issues new words without re-joining, and `EnterByLink(false)`
+/// enters the chat with those issued words kept valid.
+pub fn decide_opened_join_action(
+  joined_by_user_id : String,
+  joined_channel_id : String,
+  current_user_id : String,
+  has_channel : Bool,
+  elsewhere : Bool,
+) -> OpenedJoinAction {
+  if joined_by_user_id != "" &&
+    current_user_id != "" &&
+    joined_by_user_id == current_user_id &&
+    joined_channel_id != "" {
+    if !has_channel {
+      OpenedJoinAction::MissingChannel
+    } else if elsewhere {
+      OpenedJoinAction::IssueNewWords(joined_channel_id)
+    } else {
+      OpenedJoinAction::EnterChat(joined_channel_id)
+    }
+  } else {
+    OpenedJoinAction::NeedJoin
+  }
+}
+
+/// Collects prior unused invite IDs for `cid` to withdraw after `keep_link_id` is issued.
+pub fn collect_superseded_invite_ids(
+  pending : Array[PendingInvite],
+  cid : String,
+  keep_link_id : String,
+) -> Array[String] {
+  let out : Array[String] = []
+  for p in pending {
+    if p.channel_id == cid && !p.wait_stopped && p.link_id != "" && p.link_id != keep_link_id {
+      out.push(p.link_id)
+    }
+  }
+  out
+}
+
+/// Maps an admit verification error to `(AiStop, should_emit_notice)`.
+/// `AI_KEY_TOO_OLD` maps to `AiStop::Older` with no extra `StatusNotice` because the card explains it itself.
+pub fn ai_stop_for_admit_err(err_msg : String) -> (link_ui::AiStop, Bool) {
+  if err_msg.length() >= 18 && err_msg.slice(0, 18) == "DELEGATION_EXPIRED" {
+    (link_ui::AiStop::Expired, true)
+  } else if err_msg == "AI_KEY_TOO_OLD" {
+    (link_ui::AiStop::Older, false)
+  } else if err_msg == "AI_KEY_TOO_NEW" {
+    (link_ui::AiStop::Newer, true)
+  } else {
+    (link_ui::AiStop::NotItself, true)
+  }
+}
+
+/// Returns true once a root other than `my_root` exists in the verified signed roster history.
+pub fn signed_peer_joined(rs : link_core::RosterState, my_root : Bytes) -> Bool {
+  if my_root.length() != 32 {
+    return false
+  }
+  for h in rs.member_history {
+    if h.root_id.length() == 32 && !link_core::ct_bytes_eq(h.root_id, my_root) {
+      return true
+    }
+  }
+  false
+}
+
+/// Extracts `(peer_user_id, peer_root, signed_member_name, peer_joined)` strictly from verified
+/// roster history and signed `MemberJoin` entries (never trusts `members_meta.display_name`).
+pub fn signed_peer_info_from_roster(
+  rs : link_core::RosterState,
+  entries_json : Array[json::Json],
+  my_root : Bytes,
+) -> (String, Bytes, String, Bool) {
+  let mut peer_uid = ""
+  let mut peer_root = Bytes::new(0)
+  let mut peer_joined = false
+  if my_root.length() == 32 {
+    for h in rs.member_history {
+      if h.root_id.length() == 32 && !link_core::ct_bytes_eq(h.root_id, my_root) {
+        peer_uid = h.user_id
+        peer_root = h.root_id
+        peer_joined = true
+      }
+    }
+  }
+  let mut peer_name = ""
+  for ej in entries_json {
+    let raw = match base64::url_decode_no_pad(ej.get_str("entry_b64").unwrap_or("")) {
+      Ok(b) => b
+      Err(_) => continue
+    }
+    let entry = match link_core::roster_entry_from_cbor_bytes(raw) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    if entry.kind is link_core::RosterEntryKind::MemberJoin {
+      let m_root = match entry.payload.member_root_id {
+        Some(r) => r
+        None => continue
+      }
+      if my_root.length() == 32 && !link_core::ct_bytes_eq(m_root, my_root) {
+        match entry.payload.member_name {
+          Some(n) => {
+            let clean = link_core::clean_join_text(n)
+            if clean != "" {
+              peer_name = clean
+            }
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  (peer_uid, peer_root, peer_name, peer_joined)
+}
+
+/// Classification for processing one envelope item during sync, matching `net_worker.pion:2066-2352`.
+#derive(Eq)
+pub enum EnvelopeStepAction {
+  SkipAlreadyRead
+  NeedKeyRetry
+  NeedRosterRefetch
+  UnreadAdvance(Bool, String)
+  Accept(Bool, Bool, String)
+}
+
+pub fn classify_envelope_step(
+  seq : Int64,
+  last_seq_seen : Int64,
+  have_baseline : Bool,
+  last_msg_hash : Bytes,
+  key_available : Bool,
+  key_fetch_failed : Bool,
+  decrypt_ok : Bool,
+  decode_ok : Bool,
+  header_match : Bool,
+  known_roster_heads : Array[Bytes],
+  inner_roster_head : Bytes,
+  roster_refetched_once : Bool,
+  inner_prev_hash : Bytes,
+  sig_verified : Bool,
+  sig_err : String,
+) -> EnvelopeStepAction {
+  if seq <= 0L || seq <= last_seq_seen {
+    return EnvelopeStepAction::SkipAlreadyRead
+  }
+  let expected_seq = last_seq_seen + 1L
+  let mut doubt = false
+  let mut detail = ""
+  if seq > expected_seq {
+    doubt = true
+    detail = "SEQ_GAP_ALERT: expected seq " + expected_seq.to_string() + ", got " + seq.to_string()
+  }
+  if !key_available {
+    if key_fetch_failed {
+      return EnvelopeStepAction::NeedKeyRetry
+    }
+    return EnvelopeStepAction::UnreadAdvance(doubt, detail)
+  }
+  if !decrypt_ok || !decode_ok || !header_match {
+    return EnvelopeStepAction::UnreadAdvance(doubt, detail)
+  }
+  if !knows_roster_head(known_roster_heads, inner_roster_head) {
+    if !roster_refetched_once {
+      return EnvelopeStepAction::NeedRosterRefetch
+    }
+    return EnvelopeStepAction::UnreadAdvance(doubt, detail)
+  }
+  if have_baseline && seq == expected_seq && seq > 1L {
+    if last_msg_hash.length() != 32 || !link_core::ct_bytes_eq(inner_prev_hash, last_msg_hash) {
+      doubt = true
+      detail = "FORK_ALERT: prev_channel_msg_hash mismatch at seq " + seq.to_string()
+    }
+  } else if seq == 1L && inner_prev_hash.length() == 32 {
+    let mut nonzero = false
+    for i in 0..<inner_prev_hash.length() {
+      if inner_prev_hash[i] != 0.to_byte() {
+        nonzero = true
+      }
+    }
+    if nonzero {
+      doubt = true
+      detail = "FORK_ALERT: prev_channel_msg_hash must be zero at seq 1"
+    }
+  }
+  if !sig_verified {
+    doubt = true
+    detail = "INVALID_SIGNATURE at seq " + seq.to_string() +
+      (if sig_err != "" { ": " + sig_err } else { "" })
+  }
+  EnvelopeStepAction::Accept(sig_verified, doubt, detail)
+}
+
+#derive(Eq)
+pub enum PendingRoomOp {
+  None
+  Leave
+  Remove(String)
+}
+
+pub fn choose_go_on_op(pending_op : String) -> PendingRoomOp {
+  if pending_op == "leave" {
+    return PendingRoomOp::Leave
+  }
+  if pending_op.length() > 7 && pending_op.slice(0, 7) == "remove:" {
+    let uid = pending_op.slice(7, pending_op.length())
+    if uid != "" {
+      return PendingRoomOp::Remove(uid)
+    }
+  }
+  PendingRoomOp::None
+}
+
+fn ascii_lower(s : String) -> String {
+  let b = s.to_bytes()
+  let out = Bytes::new(b.length())
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 0xff
+    out[i] = (if c >= 65 && c <= 90 { c + 32 } else { c }).to_byte()
+  }
+  out.to_string()
+}
+
+pub fn is_ws_auth_expired_close(code : Int, reason : String) -> Bool {
+  if code == 4401 || code == 4001 || code == 4003 {
+    return true
+  }
+  let low = ascii_lower(reason)
+  low.contains("auth_expired") || low.contains("token_expired") || low.contains("unauthorized") || low.contains("invalid_token")
+}
+
+pub let BOX_KEY_TOO_OLD_PREFIX : String = "BOX_KEY_TOO_OLD:"
+
+pub fn strip_box_too_old_prefix(msg : String) -> Option[String] {
+  let pfx_len = BOX_KEY_TOO_OLD_PREFIX.length()
+  if msg.length() >= pfx_len && msg.slice(0, pfx_len) == BOX_KEY_TOO_OLD_PREFIX {
+    Some(msg.slice(pfx_len, msg.length()))
+  } else {
+    None
+  }
+}
+
+pub fn describe_old_box_recipient(
+  recipient_id : String,
+  rs : link_core::RosterState,
+  chains : Array[link_core::VerifiedMemberChain],
+  people : Array[RoomPersonWeb],
+) -> String {
+  if recipient_id.length() > 4 && recipient_id.slice(0, 4) == "dev:" {
+    let did = recipient_id.slice(4, recipient_id.length())
+    for mc in chains {
+      if mc.chain.find_device(did) is Some(_) {
+        match find_person_by_root(people, mc.chain.root_id) {
+          Some(p) if p.me => {
+            return "你的这台设备版本太旧，不支持后量子加密，请升级后再试。"
+          }
+          Some(p) if link_ui::own_name(p.said) != "" => {
+            return link_ui::own_name(p.said) + " 的设备版本太旧，不支持后量子加密，请对方升级后再试。"
+          }
+          _ => return "对方的设备版本太旧，不支持后量子加密，请对方升级后再试。"
+        }
+      }
+    }
+    return "对方的设备版本太旧，不支持后量子加密，请对方升级后再试。"
+  }
+  if recipient_id.length() > 6 && recipient_id.slice(0, 6) == "agent:" {
+    let lid = recipient_id.slice(6, recipient_id.length())
+    for ag in rs.agents {
+      if ag.link_id == lid {
+        if ag.admitted_by_root_id.length() == 32 &&
+          link_core::ct_bytes_eq(ag.admitted_by_root_id, ag.inviter_root_id) {
+          match find_person_by_root(people, ag.inviter_root_id) {
+            Some(p) if p.me => {
+              return "你的 AI 版本太旧，不支持后量子加密，请升级后再试。"
+            }
+            Some(p) if link_ui::own_name(p.said) != "" => {
+              return link_ui::own_name(p.said) + " 的 AI 版本太旧，不支持后量子加密，请升级后再试。"
+            }
+            _ => ()
+          }
+        }
+        return "对方的 AI 版本太旧，不支持后量子加密，请升级后再试。"
+      }
+    }
+    return "AI 版本太旧，不支持后量子加密，请升级后再试。"
+  }
+  if recipient_id.length() > 7 && recipient_id.slice(0, 7) == "backup:" {
+    return "恢复密钥版本太旧，不支持后量子加密，请升级后重新生成。"
+  }
+  "对方版本太旧，不支持后量子加密，请升级后再试。"
+}
+
+#derive(Eq)
+pub enum SendHttpFailAction {
+  WaitForPeer
+  NotSentPeerGone
+  SyncAndCheckDuplicate
+  RetryAfterSync
+  WaitForNet
+  UnsureMayBeThere
+  NotSentHard
+}
+
+pub fn classify_send_http_failure(st : Int, body : String) -> SendHttpFailAction {
+  let code = parse_error_code(body)
+  if st == 409 {
+    if code == "waiting_for_peer" {
+      return SendHttpFailAction::WaitForPeer
+    }
+    if code == "peer_gone" {
+      return SendHttpFailAction::NotSentPeerGone
+    }
+    if code == "idempotency_conflict" {
+      return SendHttpFailAction::SyncAndCheckDuplicate
+    }
+    return SendHttpFailAction::RetryAfterSync
+  }
+  if st == 0 {
+    if code == "http_open_failed" || body == "http_open_failed" {
+      return SendHttpFailAction::WaitForNet
+    }
+    if code == "pop_sign_failed" || body == "pop_sign_failed" {
+      return SendHttpFailAction::NotSentHard
+    }
+    return SendHttpFailAction::UnsureMayBeThere
+  }
+  if st == 401 || st == 429 || st >= 500 {
+    return SendHttpFailAction::UnsureMayBeThere
+  }
+  SendHttpFailAction::NotSentHard
+}
+
+pub fn normalize_unsent_for_boot(unsent : Array[StoredUnsent]) -> Bool {
+  let mut changed = false
+  for u in unsent {
+    if u.state_wire == "sending" {
+      u.state_wire = if u.may_be_there { "unsure" } else { "waits_for_net" }
+      changed = true
+    }
+  }
+  changed
+}
+
+pub fn release_peer_waiters(unsent : Array[StoredUnsent], cid : String, now_ms : Int64) -> Bool {
+  let mut changed = false
+  for u in unsent {
+    if u.channel_id == cid && u.state_wire == "waits_for_peer" {
+      u.state_wire = "waits_for_net"
+      u.why_code = ""
+      u.let_go_ms = now_ms
+      changed = true
+    }
+  }
+  changed
+}
+
+pub fn next_unsent_drain_index(
+  unsent : Array[StoredUnsent],
+  peer_joined_fn : (String) -> Bool,
+  is_manual_fn : (String, String) -> Bool,
+) -> Int {
+  let blocked_cids : Array[String] = []
+  let has_cid = fn(arr : Array[String], cid : String) -> Bool {
+    for x in arr {
+      if x == cid {
+        return true
+      }
+    }
+    false
+  }
+  for i in 0..<unsent.length() {
+    let u = unsent[i]
+    let manual = is_manual_fn(u.channel_id, u.req_id)
+    if u.state_wire == "waits_for_peer" {
+      if !peer_joined_fn(u.channel_id) {
+        if !has_cid(blocked_cids, u.channel_id) {
+          blocked_cids.push(u.channel_id)
+        }
+        continue
+      }
+      if !has_cid(blocked_cids, u.channel_id) {
+        return i
+      }
+      continue
+    }
+    if u.state_wire == "not_sent" {
+      if manual && !has_cid(blocked_cids, u.channel_id) {
+        return i
+      }
+      continue
+    }
+    if !has_cid(blocked_cids, u.channel_id) {
+      return i
+    }
+  }
+  -1
+}
+
+pub fn should_queue_boot_cmd(boot_store_done : Bool, boot_hash_done : Bool) -> Bool {
+  !boot_store_done || !boot_hash_done
+}
+
+pub fn can_save_state(store_corrupt : Bool, tab_locked : Bool, boot_store_done : Bool) -> Bool {
+  !store_corrupt && !tab_locked && boot_store_done
+}
+
+pub fn matches_req_identity(
+  req_gen : Int,
+  cur_gen : Int,
+  req_device_id : String,
+  cur_device_id : String,
+) -> Bool {
+  req_gen == cur_gen && req_device_id != "" && req_device_id == cur_device_id
+}
+
+pub fn matches_http_req_identity(
+  req_gen : Int,
+  cur_gen : Int,
+  req_device_id : String,
+  cur_device_id : String,
+) -> Bool {
+  req_gen == cur_gen && (req_device_id == "" || req_device_id == cur_device_id)
+}
