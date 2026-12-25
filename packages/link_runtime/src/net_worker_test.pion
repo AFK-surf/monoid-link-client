@@ -5059,6 +5059,137 @@ test "reseal_channel_backup_boxes_native writes resealed_backup_boxes & preserve
   let _ = fs::remove_dir(w, home)
 }
 
+test "reseal_channel_backup_boxes_typed_native retries 409 conflict on fresh roster and stops on peer_gone" (w : World) {
+  debug_assert(is_roster_conflict_http_native(409, "{\"code\":\"conflict\"}"), "409 conflict retries")
+  debug_assert(!is_roster_conflict_http_native(409, "{\"code\":\"peer_gone\"}"), "409 peer_gone does not retry")
+  debug_assert(!is_roster_conflict_http_native(409, "{\"code\":\"stale_tail\"}"), "409 stale_tail does not retry")
+  debug_assert(!is_roster_conflict_http_native(400, "{\"code\":\"conflict\"}"), "400 never retries")
+
+  let uid = "77777777-7777-4777-8777-777777777711"
+  let did = "77777777-7777-4777-8777-777777777712"
+  let cid = "77777777-7777-4777-8777-777777777713"
+  let t0 = clock_now_ms(w)
+
+  let sk_dev = crypto::sha256("r67-dev-s".to_bytes())
+  let pk_dev = match crypto::ed25519_public_key(sk_dev) { Ok(p) => p; Err(_) => panic("pk_dev") }
+  let sk_box = crypto::sha256("r67-dev-b".to_bytes())
+  let pk_box = match crypto::x25519_public_key(sk_box) { Ok(p) => p; Err(_) => panic("pk_box") }
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("r67-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("pk_p256") }
+  let (dev, root_id, kc_head, kc_entry_j) = make_signed_test_genesis_entry(uid, did, sk_dev, pk_dev, pk_box, pk_p256, pk_dev, pk_box, t0)
+
+  let k1 = crypto::sha256("r67-ep1-key".to_bytes())
+  let k2 = crypto::sha256("r67-ep2-key".to_bytes())
+  let c1 = match compute_epoch_key_commit_str(cid, 1L, k1) { Ok(c) => c; Err(e) => panic(e) }
+  let c2 = match compute_epoch_key_commit_str(cid, 2L, k2) { Ok(c) => c; Err(e) => panic(e) }
+  let r0_payload = RosterPayload::{
+    ..roster_payload_empty(),
+    channel_kind: "chat",
+    member_user_id: uid,
+    member_root_id: Some(root_id),
+    epoch_key_commit: Some(c1),
+  }
+  let (r0_json, r0_hash) = match build_signed_roster_entry_native(
+    did, "device", root_id, 0L, sk_dev, cid, t0, 1L, "channel.create", r0_payload, zeros(32), 0L,
+  ) { Ok(p) => p; Err(e) => panic(e) }
+  let r1_payload = RosterPayload::{
+    ..roster_payload_empty(),
+    epoch_key_commit: Some(c2),
+    anchor_seq: Some(0L),
+    anchor_msg_hash: Some(zeros(32)),
+  }
+  let (r1_json, r1_hash) = match build_signed_roster_entry_native(
+    did, "device", root_id, 0L, sk_dev, cid, t0 + 10L, 2L, "epoch.rotate", r1_payload, r0_hash, 1L,
+  ) { Ok(p) => p; Err(e) => panic(e) }
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-r67-retry-" + t0.to_string()
+  seed_local_test_account(w, home, url, uid, dev, root_id, kc_head, sk_dev, sk_box, pk_dev, pk_box, t0)
+  let _ = record_channel_index(w, home, cid)
+  let _ = store_channel_epoch_key_native(w, home, cid, 1L, k1, 0L, r0_hash, 0L, zeros(32), 0L)
+  let cfg = RelayConfig::{ base_url: url, session_token: "tok-r67", home_dir: home, root_home_dir: "" }
+
+  let kc_body = json_stringify_or_empty(json::Json::obj([("entries", json::Json::arr([kc_entry_j]))]))
+  let roster_v0 = json_stringify_or_empty(json::Json::obj([("roster_entries", json::Json::arr([r0_json]))]))
+  let roster_v1 = json_stringify_or_empty(json::Json::obj([("roster_entries", json::Json::arr([r0_json, r1_json]))]))
+  let ch_v0 = json_stringify_or_empty(json::Json::obj([
+    ("channel_id", json::Json::str(cid)), ("kind", json::Json::str("chat")), ("mode", json::Json::str("persistent")),
+    ("current_epoch", json::Json::int(1L)), ("recoverable_from_epoch", json::Json::int(1L)),
+  ]))
+  let ch_v1 = json_stringify_or_empty(json::Json::obj([
+    ("channel_id", json::Json::str(cid)), ("kind", json::Json::str("chat")), ("mode", json::Json::str("persistent")),
+    ("current_epoch", json::Json::int(2L)), ("recoverable_from_epoch", json::Json::int(1L)),
+  ]))
+  let posts : Mutex[Int] = Mutex::new(0)
+  let second_body : Mutex[String] = Mutex::new("")
+  let mode : Mutex[Int] = Mutex::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        let mut cur_posts = 0
+        posts.with_lock(fn(v : Int) -> Unit { cur_posts = v })
+        let mut cur_mode = 0
+        mode.with_lock(fn(v : Int) -> Unit { cur_mode = v })
+        if method == "POST" && str_ends_with_ascii(target, "/roster") {
+          posts.update(fn(v : Int) -> Int { v + 1 })
+          if cur_mode == 1 {
+            mock_http_reply(w, cfd, 409, "{\"code\":\"peer_gone\"}")
+          } else if cur_posts == 0 {
+            mock_http_reply(w, cfd, 409, "{\"code\":\"conflict\"}")
+          } else {
+            second_body.update(fn(_o : String) -> String { body })
+            mock_http_reply(w, cfd, 200, "{\"ok\":true}")
+          }
+        } else if target == "/api/v1/users/" + uid + "/keychain" {
+          mock_http_reply(w, cfd, 200, kc_body)
+        } else if target == "/api/v1/channels/" + cid + "/roster" {
+          mock_http_reply(w, cfd, 200, if cur_posts == 0 { roster_v0 } else { roster_v1 })
+        } else if target == "/api/v1/channels/" + cid {
+          mock_http_reply(w, cfd, 200, if cur_posts == 0 { ch_v0 } else { ch_v1 })
+        } else {
+          mock_http_reply(w, cfd, 404, "{\"code\":\"not_found\"}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    // Verify 409 peer_gone is NOT retried (run first while local state is at epoch 1).
+    mode.update(fn(_v : Int) -> Int { 1 })
+    match reseal_channel_backup_boxes_typed_native(w, cfg, uid, cid) {
+      Ok(_) => panic("peer_gone must fail")
+      Err(_) => ()
+    }
+    let mut pg_posts = 0
+    posts.with_lock(fn(v : Int) -> Unit { pg_posts = v })
+    debug_assert(pg_posts == 1, "peer_gone must not retry, got " + pg_posts.to_string())
+
+    // Verify 409 conflict refreshes roster and retries cleanly onto epoch 3.
+    posts.update(fn(_v : Int) -> Int { 0 })
+    mode.update(fn(_v : Int) -> Int { 0 })
+    match reseal_channel_backup_boxes_typed_native(w, cfg, uid, cid) {
+      Ok(ep) => debug_assert(ep == 3L, "retried onto epoch 3, got " + ep.to_string())
+      Err(e) => panic("expected retry success, got: " + fetch_op_error_msg(e))
+    }
+    let mut sb = ""
+    second_body.with_lock(fn(v : String) -> Unit { sb = v })
+    debug_assert(str_contains(sb, "\"expected_roster_seq\":1"), "second POST used refreshed roster_seq=1")
+    debug_assert(str_contains(sb, "\"expected_epoch_id\":2"), "second POST used refreshed epoch_id=2")
+
+    let qfd = tcp_connect(w, "127.0.0.1", port)
+    let _ = tcp_write(w, qfd, "GET /quit HTTP/1.1\r\nHost: x\r\n\r\n")
+    let _ = tcp_read(w, qfd, 1024)
+    tcp_close(w, qfd)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_dir(w, home)
+}
+
 test "channel_<cid>.json monotonic merge prevents stale WS writeback regression" (w : World) {
   let tmp = "/tmp/mlk-r4-i5-" + (clock_now_ms(w)).to_string()
   let cid = "ch-mono-1"
