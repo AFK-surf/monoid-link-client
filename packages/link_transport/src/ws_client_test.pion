@@ -1,0 +1,282 @@
+import "websocket"
+
+fn test_listen_loopback(w : World) -> (Int, Int) {
+  let fd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(fd >= 0, "tcp_listen failed")
+  let port = tcp_local_port(w, fd)
+  debug_assert(port > 0, "tcp_local_port failed")
+  (fd, port)
+}
+
+fn test_ws_accept_header(raw : String) -> String {
+  let lines = raw.split("\r\n")
+  let mut sec_key = ""
+  for line in lines {
+    if line.starts_with("Sec-WebSocket-Key:") || line.starts_with("sec-websocket-key:") {
+      let idx = line.index_of(":")
+      if idx >= 0 {
+        sec_key = line.slice(idx + 1, line.length()).trim()
+      }
+    }
+  }
+  websocket::compute_accept_key(sec_key)
+}
+
+fn test_write_bytes(w : World, fd : Int, data : Bytes) -> Unit {
+  let mut off = 0
+  while off < data.length() {
+    match net::tcp_write_bytes_nb_result(w, fd, data, off) {
+      net::IoResult::Bytes(n) => {
+        if n <= 0 { break }
+        off = off + n
+      }
+      net::IoResult::WouldBlock => sleep_ms(w, 5)
+      _ => break
+    }
+  }
+}
+
+fn test_read_http_head(w : World, fd : Int) -> String {
+  let mut out = ""
+  let mut tries = 0
+  while tries < 20 && !out.contains("\r\n\r\n") {
+    let chunk = tcp_read(w, fd, 4096)
+    if chunk.length() == 0 {
+      break
+    }
+    out = out + chunk
+    tries = tries + 1
+  }
+  out
+}
+
+fn test_read_exact(w : World, fd : Int, want : Int) -> Bytes {
+  let mut out = Bytes::new(0)
+  let mut tries = 0
+  while out.length() < want && tries < 20 {
+    let chunk = tcp_read(w, fd, want - out.length())
+    if chunk.length() == 0 {
+      break
+    }
+    out = lt_bytes_cat(out, chunk.to_bytes())
+    tries = tries + 1
+  }
+  out
+}
+
+test "ws_tls_config bounds connect and write while keeping read_timeout 0" (_w : World) {
+  let cfg = ws_tls_config(3500, 4200)
+  debug_assert(cfg.verify_cert, "verify_cert stays true")
+  debug_assert(cfg.connect_timeout_ms == 3500, "connect timeout preserved")
+  debug_assert(cfg.write_timeout_ms == 4200, "write timeout preserved")
+  debug_assert(cfg.read_timeout_ms == 0, "read timeout stays 0 so quiet sockets never drop")
+
+  let fallback = ws_tls_config(0, -1)
+  debug_assert(fallback.connect_timeout_ms == 5000, "zero connect timeout falls back to 5000")
+  debug_assert(fallback.write_timeout_ms == 5000, "negative write timeout falls back to 5000")
+  debug_assert(fallback.read_timeout_ms == 0, "fallback read timeout stays 0")
+}
+
+test "ws_proxy_origin and ws_connect_authority format endpoints" (_w : World) {
+  let ep_wss = match ws_endpoint_from_base("wss://example.com", "/v1/ws") {
+    Ok(e) => e
+    Err(e) => panic(e)
+  }
+  debug_assert(ws_proxy_origin(ep_wss) == "https://example.com/", "wss origin")
+  debug_assert(ws_connect_authority(ep_wss) == "example.com:443", "wss connect authority")
+
+  let ep_ws = match ws_endpoint_from_base("ws://example.com:8080", "/v1/ws") {
+    Ok(e) => e
+    Err(e) => panic(e)
+  }
+  debug_assert(ws_proxy_origin(ep_ws) == "http://example.com:8080/", "ws origin")
+  debug_assert(ws_connect_authority(ep_ws) == "example.com:8080", "ws connect authority")
+
+  let ep_v6 = match ws_endpoint_from_base("wss://[::1]:8443", "/v1/ws") {
+    Ok(e) => e
+    Err(e) => panic(e)
+  }
+  debug_assert(ws_connect_authority(ep_v6) == "[::1]:8443", "ipv6 authority bracketed")
+}
+
+test "ws:// via HTTP proxy uses absolute URI, sends Proxy-Authorization, and stays open while quiet" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  let seen_head = Mutex::new("")
+  let proxy_url = "http://proxyuser:s3cr3tpass@127.0.0.1:" + port.to_string()
+  let want_auth = "Proxy-Authorization: Basic " + websocket::base64_encode("proxyuser:s3cr3tpass".to_bytes())
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, lfd)
+      if cfd >= 0 {
+        let head = test_read_http_head(w, cfd)
+        seen_head.update(fn(_old : String) -> String { head })
+        let accept = test_ws_accept_header(head)
+        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+        let _ = tcp_write(w, cfd, resp)
+        let frame = websocket::encode_message(websocket::Message::Text("quiet-ok"), None)
+        test_write_bytes(w, cfd, frame)
+        sleep_ms(w, 400)
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, lfd)
+    })
+
+    // Closed port 1 proves traffic actually went through the HTTP proxy.
+    let conn = match ws_connect_path_via_proxy(w, "ws://127.0.0.1:1", "/v1/ws", 2000, Some(proxy_url)) {
+      Ok(c) => c
+      Err(e) => panic("expected ws via HTTP proxy to succeed, got: " + e)
+    }
+    match ws_recv_text(w, conn, 1000) {
+      Ok(Some(msg)) => debug_assert(msg == "quiet-ok", "unexpected message: " + msg)
+      Ok(None) => panic("timed out waiting for message over HTTP proxy")
+      Err(e) => panic("recv error: " + e)
+    }
+    // Two idle read polls must return Ok(None), never drop a quiet healthy socket.
+    match ws_recv_text(w, conn, 80) {
+      Ok(None) => ()
+      other => panic("expected quiet poll Ok(None), got unexpected state")
+    }
+    match ws_recv_text(w, conn, 80) {
+      Ok(None) => ()
+      other => panic("expected second quiet poll Ok(None), got unexpected state")
+    }
+    ws_close(w, conn)
+  })
+
+  let mut head = ""
+  seen_head.with_lock(fn(v : String) -> Unit { head = v })
+  debug_assert(head.starts_with("GET http://127.0.0.1:1/v1/ws HTTP/1.1\r\n"), "expected absolute-URI target, got: " + head)
+  debug_assert(head.contains(want_auth), "expected Proxy-Authorization header")
+}
+
+test "wss:// via HTTP CONNECT proxy sends CONNECT auth and redacts credentials on 407" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  let seen_req = Mutex::new("")
+  let proxy_url = "http://proxyuser:s3cr3tpass@127.0.0.1:" + port.to_string()
+  let want_auth = "Proxy-Authorization: Basic " + websocket::base64_encode("proxyuser:s3cr3tpass".to_bytes())
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, lfd)
+      if cfd >= 0 {
+        let head = test_read_http_head(w, cfd)
+        seen_req.update(fn(_old : String) -> String { head })
+        let _ = tcp_write(w, cfd, "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, lfd)
+    })
+
+    match ws_connect_path_via_proxy(w, "wss://example.com", "/v1/ws", 2000, Some(proxy_url)) {
+      Ok(c) => {
+        ws_close(w, c)
+        panic("expected 407 failure")
+      }
+      Err(e) => {
+        debug_assert(e.contains("status=407"), "expected status=407, got: " + e)
+        debug_assert(!e.contains("proxyuser") && !e.contains("s3cr3tpass"), "credentials leaked in error: " + e)
+      }
+    }
+  })
+
+  let mut req = ""
+  seen_req.with_lock(fn(v : String) -> Unit { req = v })
+  debug_assert(req.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"), "expected CONNECT line, got: " + req)
+  debug_assert(req.contains(want_auth), "expected CONNECT Proxy-Authorization")
+
+  match ws_connect_path_via_proxy(w, "wss://example.com", "/v1/ws", 1000, Some("https://proxyuser:s3cr3tpass@127.0.0.1:443")) {
+    Ok(c) => {
+      ws_close(w, c)
+      panic("expected HTTPS proxy for wss to be refused")
+    }
+    Err(e) => {
+      debug_assert(e.contains("nested TLS"), "expected nested TLS error, got: " + e)
+      debug_assert(!e.contains("proxyuser") && !e.contains("s3cr3tpass"), "credentials leaked: " + e)
+    }
+  }
+}
+
+test "ws:// via SOCKS5 proxy performs RFC 1928/1929 CONNECT and redacts refusal" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  let proxy_url = "socks5://sockuser:sockpass@127.0.0.1:" + port.to_string()
+  let saw_target = Mutex::new("")
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      // First connection: allow and complete WS handshake.
+      let cfd = tcp_accept(w, lfd)
+      if cfd >= 0 {
+        let g = test_read_exact(w, cfd, 4)
+        debug_assert(g.length() == 4 && g[0].to_int() == 5 && g[1].to_int() == 2, "socks5 greet")
+        let mut gm = Bytes::new(2); gm[0] = b'\x05'; gm[1] = b'\x02'
+        test_write_bytes(w, cfd, gm)
+        let ah = test_read_exact(w, cfd, 2)
+        let ulen = ah[1].to_int()
+        let ub = test_read_exact(w, cfd, ulen)
+        let pl = test_read_exact(w, cfd, 1)[0].to_int()
+        let pb = test_read_exact(w, cfd, pl)
+        debug_assert(ub.to_string() == "sockuser" && pb.to_string() == "sockpass", "socks5 auth creds")
+        let mut aok = Bytes::new(2); aok[0] = b'\x01'; aok[1] = b'\x00'
+        test_write_bytes(w, cfd, aok)
+        let ch = test_read_exact(w, cfd, 5)
+        let hlen = ch[4].to_int()
+        let hb = test_read_exact(w, cfd, hlen)
+        let dp = test_read_exact(w, cfd, 2)
+        let dport = (dp[0].to_int() << 8) | dp[1].to_int()
+        saw_target.update(fn(_old : String) -> String { hb.to_string() + ":" + dport.to_string() })
+        let mut rep = Bytes::new(10)
+        rep[0] = b'\x05'; rep[1] = b'\x00'; rep[2] = b'\x00'; rep[3] = b'\x01'
+        rep[4] = b'\x7f'; rep[5] = b'\x00'; rep[6] = b'\x00'; rep[7] = b'\x01'
+        rep[8] = b'\x00'; rep[9] = b'\x50'
+        test_write_bytes(w, cfd, rep)
+        let head = test_read_http_head(w, cfd)
+        let accept = test_ws_accept_header(head)
+        let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+        let _ = tcp_write(w, cfd, resp)
+        let frame = websocket::encode_message(websocket::Message::Text("socks-ok"), None)
+        test_write_bytes(w, cfd, frame)
+        tcp_close(w, cfd)
+      }
+      // Second connection: refuse CONNECT with code 5.
+      let cfd2 = tcp_accept(w, lfd)
+      if cfd2 >= 0 {
+        let _ = test_read_exact(w, cfd2, 4)
+        let mut gm2 = Bytes::new(2); gm2[0] = b'\x05'; gm2[1] = b'\x00'
+        test_write_bytes(w, cfd2, gm2)
+        let ch2 = test_read_exact(w, cfd2, 5)
+        let _ = test_read_exact(w, cfd2, ch2[4].to_int() + 2)
+        let mut rep2 = Bytes::new(4)
+        rep2[0] = b'\x05'; rep2[1] = b'\x05'; rep2[2] = b'\x00'; rep2[3] = b'\x01'
+        test_write_bytes(w, cfd2, rep2)
+        tcp_close(w, cfd2)
+      }
+      tcp_close(w, lfd)
+    })
+
+    let conn = match ws_connect_path_via_proxy(w, "ws://127.0.0.1:1", "/v1/ws", 2000, Some(proxy_url)) {
+      Ok(c) => c
+      Err(e) => panic("expected ws via SOCKS5 to succeed, got: " + e)
+    }
+    match ws_recv_text(w, conn, 1000) {
+      Ok(Some(msg)) => debug_assert(msg == "socks-ok", "unexpected socks msg: " + msg)
+      _ => panic("missing socks-ok message")
+    }
+    ws_close(w, conn)
+
+    match ws_connect_path_via_proxy(w, "ws://127.0.0.1:1", "/v1/ws", 2000, Some(proxy_url)) {
+      Ok(c) => {
+        ws_close(w, c)
+        panic("expected SOCKS5 refusal")
+      }
+      Err(e) => {
+        debug_assert(e.contains("code=5"), "expected code=5, got: " + e)
+        debug_assert(!e.contains("sockuser") && !e.contains("sockpass"), "creds leaked: " + e)
+      }
+    }
+  })
+
+  let mut target = ""
+  saw_target.with_lock(fn(v : String) -> Unit { target = v })
+  debug_assert(target == "127.0.0.1:1", "unexpected socks5 target: " + target)
+}
