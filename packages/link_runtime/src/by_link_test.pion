@@ -260,6 +260,8 @@ fn BlSide::hears(self : BlSide, ev : link_ui::Ev) -> Unit {
         link_ui::AiTrouble::NotInstalled(name) => "not installed: " + name
         link_ui::AiTrouble::StationAway => "station away"
         link_ui::AiTrouble::NoModel => "no model"
+        link_ui::AiTrouble::KeptOut(link_ui::AiStop::Newer) => "kept out, newer"
+        link_ui::AiTrouble::KeptOut(_) => "kept out"
         link_ui::AiTrouble::Other => "other"
       }) + (if unused { ", link unused" } else { "" }))
       link_ui::AiStep::Elsewhere(task, command, _lid, _exp_ms) => {
@@ -304,11 +306,13 @@ fn bl_cid(token : String) -> String {
   match link_core::decode_chat_token(token) { Ok(t) => ao_ok(bytes_to_uuid(t.channel_id)); Err(_) => panic("token") }
 }
 
-/// An AI takes up an invite by its token, as the station's or any other does. Gives the invite's id.
-fn bl_redeem(net : BlNet, token : String) -> String {
+/// An AI takes up an invite by its token, as the station's or any other does. Gives the invite's id. `newer`: its box key
+/// is of a kind this app does not know.
+fn bl_redeem(net : BlNet, token : String, newer~ : Bool = false) -> String {
   let t = match link_core::decode_chat_token(token) { Ok(t) => t; Err(_) => panic("token") }
   let (cid, lid) = (ao_ok(bytes_to_uuid(t.channel_id)), ao_ok(bytes_to_uuid(t.link_id)))
-  let (pks, pkb) = ao_ai_keys(lid)
+  let (pks, pkb_known) = ao_ai_keys(lid)
+  let pkb = if newer { br_later_key(lid) } else { pkb_known }
   let bare = link_core::AgentDelegation::{ channel_id: cid, link_id: lid, agent_id: lid, pk_agent_sign: pks, pk_agent_box: pkb, created_at_ms: ao_t0, sig: Bytes::new(0) }
   let un = match link_core::agent_delegation_to_cbor_bytes(bare, false) { Ok(v) => v; Err(_) => panic("delegation") }
   let sig = match link_core::sign_agent_delegation(bare, ao_ok(derive_invite_seed_native(t.secret))) { Ok(v) => v.sig; Err(_) => panic("delegation") }
@@ -326,7 +330,7 @@ fn bl_redeem(net : BlNet, token : String) -> String {
   lid
 }
 
-/// Their station: it does what is asked, or answers as it is told to.
+/// Their station: it does what is asked, or answers as it is told to (`201`: as well as `200`, with an AI newer than the app).
 fn bl_station(net : BlNet, calls : Channel[link_ui::StationCall], asked : Mutex[Array[String]], answers : Mutex[Array[(Int, String)]], tokens : Mutex[Array[String]]) -> Unit {
   while calls.recv() is Some(call) {
     let mut how = (200, "{\"queued\":false}")
@@ -343,11 +347,11 @@ fn bl_station(net : BlNet, calls : Channel[link_ui::StationCall], asked : Mutex[
       link_ui::StationAsk::Enter(_, token) => {
         bl_note(asked, "enter")
         bl_note(tokens, token)
-        if how.0 == 200 || how.0 == 1 { let _ = bl_redeem(net, token) }
+        if how.0 == 200 || how.0 == 201 || how.0 == 1 { let _ = bl_redeem(net, token, newer=how.0 == 201) }
       }
       link_ui::StationAsk::Cancel(_) => bl_note(asked, "cancel")
     }
-    if how.0 != 2 { call.answer(link_ui::StationAnswer::{ status: if how.0 == 1 { 0 } else { how.0 }, body: how.1, ai: "Claude" }) }
+    if how.0 != 2 { call.answer(link_ui::StationAnswer::{ status: if how.0 == 1 { 0 } else if how.0 == 201 { 200 } else { how.0 }, body: how.1, ai: "Claude" }) }
   }
 }
 
@@ -584,6 +588,54 @@ test "a station that opens no AI is told as it is, and leaves neither a chat nor
     maya.does(w, net, link_ui::Cmd::EnterByLink(false))
     ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; idle; into the chat", "again")
     ao_says(net.list(), "channel.create agent.admit join.open member.join agent.admit", "once in")
+  })
+}
+
+test "an AI the station opened that is newer than the app is told as that, and the next press asks for another" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    let newer = fn(s : BlSide) -> Unit { s.answers_so(200, "{}"); s.answers_so(201, "{}") }
+    newer(lin)
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    ao_says(lin.take(), "opening; notice: update; failed, kept out, newer", "a new chat")
+    ao_says(lin.asks(), "prepare for the inviter 林小满: 旧账单要不要重导; enter; cancel", "it is let go")
+    ao_says(net.list(), "channel.create", "and not in the list")
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    ao_says(lin.take(), "opening; notice: update; chat with nobody; task 旧账单要不要重导; link; idle", "again")
+    ao_says(net.list(), "channel.create agent.admit join.open", "the same chat")
+    // the same on the page of a link: in, and the AI is not
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    let _ = maya.take()
+    newer(maya)
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; notice: update; failed, kept out, newer", "by a link")
+  })
+}
+
+test "an app with no station goes in by a link with no AI, and one is brought from there" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    let does = fn(s : BlSide, cmd : link_ui::Cmd, own : Bool) -> Unit {
+      by_link_cmd_native(w, s.cfg, cmd, None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit { s.hears(ev) }, elsewhere_ttl_ms=if own { link_ui::STANDALONE_AI_INVITE_TTL_MS } else { 0L })
+    }
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    let invites = net.count("/links")
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    let _ = maya.take()
+    // (inside Monoid it is the station that is too old, and nothing is done)
+    does(maya, link_ui::Cmd::EnterByLink(false), false)
+    ao_says(maya.take(), "opening; failed, station old, link unused", "inside Monoid")
+    does(maya, link_ui::Cmd::EnterByLink(false), true)
+    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; into the chat; idle", "in")
+    ao_says(net.list(), "channel.create agent.admit join.open member.join", "with no AI")
+    debug_assert(net.count("/links") == invites, "none is invited")
+    does(maya, link_ui::Cmd::EnterByLink(false), true)
+    ao_says(maya.take(), "opening; failed, other, link unused", "the link is done with")
+
+    does(maya, link_ui::Cmd::BringMyAi(bl_cid(lin.token(0)), true), true)
+    ao_says(maya.take(), "opening; elsewhere 旧账单要不要重导", "the words for one")
+    let lid = bl_redeem(net, maya.token(-1))
+    let _ = handle_auto_admit_event_native(w, maya.cfg, bl_cid(maya.token(-1)), lid, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) })
+    ao_says(maya.take(), "elsewhere in", "it is in")
+    ao_says(net.list(), "channel.create agent.admit join.open member.join agent.admit", "the list")
   })
 }
 
