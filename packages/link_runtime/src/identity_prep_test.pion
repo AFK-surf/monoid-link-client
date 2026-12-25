@@ -762,3 +762,255 @@ test "auto RetryIdentityPrep behind queued PrepareMonoidIdentityNonce does not d
   debug_assert(challenge_count.load() == 1, "expected exactly 1 MonoidIdentityChallenge, got " + challenge_count.load().to_string())
   let _ = fs::remove_all(w, root)
 }
+
+test "CancelMonoidLogin resets Preparing to Idle and clears pending so later StartChat and login behave cleanly" (w : World) {
+  let root = "/tmp/mlk-idprep-cancel-login-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = ip_uuid(20)
+  let kc_mode = AtomicInt::new(0)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  let chal_count = AtomicInt::new(0)
+  let saw_idle = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    let host = ip_host("sub_ip_cxl_login")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let _ = worker.send(link_ui::Cmd::StartChat("should-be-cancelled", true))
+    let mut waited = 0
+    while waited < 1000 {
+      let (st, pend) = handle.current_identity_prep()
+      if st == link_ui::IdentityPrepState::Preparing && pend { break }
+      sleep_ms(w, 15); waited = waited + 15
+    }
+    let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+    let _ = worker.send(link_ui::Cmd::CancelMonoidLogin)
+    waited = 0
+    while waited < 1000 && saw_idle.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Idle, false) => saw_idle.store(1)
+          link_ui::Ev::MonoidIdentityChallenge(_, _, _) => { let _ = chal_count.fetch_add(1) }
+          _ => ()
+        }
+      })
+      if saw_idle.load() == 0 { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    let (st_c, pend_c) = handle.current_identity_prep()
+    debug_assert(st_c == link_ui::IdentityPrepState::Idle && !pend_c, "CancelMonoidLogin must reset Preparing to Idle with empty pending")
+    debug_assert(saw_idle.load() == 1, "CancelMonoidLogin must emit IdentityPrepChanged(Idle, false)")
+    // After cancel, a new StartChat must re-enter Preparing and trigger a fresh challenge.
+    let before_chal = chal_count.load()
+    let _ = worker.send(link_ui::Cmd::StartChat("second-after-cancel", true))
+    waited = 0
+    while waited < 1000 && chal_count.load() == before_chal {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::MonoidIdentityChallenge(_, _, _) => { let _ = chal_count.fetch_add(1) }
+          _ => ()
+        }
+      })
+      if chal_count.load() == before_chal { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    debug_assert(chal_count.load() > before_chal, "StartChat after CancelMonoidLogin must re-trigger challenge")
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(created.load() == 0, "cancelled StartChat must not create a chat")
+  let _ = fs::remove_all(w, root)
+}
+
+test "stale active_challenge_req_id from prior account_gen does not block StartChat from issuing challenge" (w : World) {
+  let root = "/tmp/mlk-idprep-stale-chal-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = ip_uuid(21)
+  let kc_mode = AtomicInt::new(0)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  let chal_count = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    let host = ip_host("sub_ip_stale_chal")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    // Issue a challenge on generation 0 so active_challenge_req_id > 0.
+    let _ = worker.send(link_ui::Cmd::PrepareMonoidIdentityNonce)
+    let mut waited = 0
+    while waited < 1000 && chal_count.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::MonoidIdentityChallenge(_, _, _) => { let _ = chal_count.fetch_add(1) }
+          _ => ()
+        }
+      })
+      if chal_count.load() == 0 { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    debug_assert(chal_count.load() == 1, "expected gen-0 challenge")
+    // SwitchAccount bumps account_gen without clearing active_challenge_req_id.
+    let _ = worker.send(link_ui::Cmd::SwitchAccount(""))
+    sleep_ms(w, 100)
+    let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+    // New generation clicking StartChat must still emit a fresh challenge!
+    let _ = worker.send(link_ui::Cmd::StartChat("new-gen-task", true))
+    waited = 0
+    while waited < 1000 && chal_count.load() < 2 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::MonoidIdentityChallenge(_, _, _) => { let _ = chal_count.fetch_add(1) }
+          _ => ()
+        }
+      })
+      if chal_count.load() < 2 { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(chal_count.load() >= 2, "stale challenge id from old gen must not block new gen StartChat, got " + chal_count.load().to_string())
+  let _ = fs::remove_all(w, root)
+}
+
+test "ordinary command like LookupHandle does not flip Failed identity_prep to Ready" (w : World) {
+  let root = "/tmp/mlk-idprep-lookup-no-ready-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(22)
+  let kc_mode = AtomicInt::new(1) // 503 forces Failed
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    // Seed valid local identity.json AND signed-in auth, then make boot sync hit 503 -> Failed?
+    // Start WITHOUT identity so boot hits 503 -> Failed, then write identity.json onto disk (simulating a
+    // stale/unverified file while prep_box is still Failed) and run LookupHandle.
+    let dir = ip_seed_signed_in_account(w, root, url, uid, "sub_ip_no_flip", false)
+    let host = ip_host("sub_ip_no_flip")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let mut waited = 0
+    while waited < 2000 {
+      let (st, _) = handle.current_identity_prep()
+      if st is link_ui::IdentityPrepState::Failed(_) { break }
+      sleep_ms(w, 20); waited = waited + 20
+    }
+    let _ = worker.send(link_ui::Cmd::StartChat("must-not-auto-run", true))
+    sleep_ms(w, 60)
+    // Put a valid identity.json on disk while prep_box is STILL Failed.
+    let t0 = clock_now_ms(w)
+    let (root_id, kc_head, _entry, dev, sk_dev, sk_box, pk_dev, pk_box) = ip_make_keychain_entry_json(w, uid, ip_uuid(922))
+    let _ = save_json_state(w, dir, "identity", json::Json::obj([
+      ("user_id", json::Json::str(uid)),
+      ("server", json::Json::str(url)),
+      ("root_id", json::Json::str(b64url_encode(root_id))),
+      ("head_seq", json::Json::int(0L)),
+      ("head_hash", json::Json::str(b64url_encode(kc_head))),
+      ("recovered_since_seq", json::Json::null()),
+      ("device", device_to_json_native(dev)),
+      ("sk_device_sign", json::Json::str(b64url_encode(sk_dev))),
+      ("sk_device_box", json::Json::str(b64url_encode(sk_box))),
+      ("pk_recovery_verify", json::Json::str(b64url_encode(pk_dev))),
+      ("pk_backup_box", json::Json::str(b64url_encode(pk_box))),
+      ("keychain_updated_at_ms", json::Json::int(t0)),
+    ]))
+    let _ = worker.send(link_ui::Cmd::LookupHandle("bob"))
+    waited = 0
+    while waited < 1500 {
+      let mut done = false
+      order.with_lock(fn(o : String) -> Unit { if o.contains("LOOKUP:bob") { done = true } })
+      if done { break }
+      sleep_ms(w, 20); waited = waited + 20
+    }
+    sleep_ms(w, 120)
+    let (st_after, pend_after) = handle.current_identity_prep()
+    debug_assert(st_after is link_ui::IdentityPrepState::Failed(_), "LookupHandle must not flip Failed to Ready")
+    debug_assert(pend_after && handle.pending_by_link_count() == 1, "LookupHandle must leave pending intent parked")
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(created.load() == 0, "LookupHandle must not auto-resume StartChat")
+  let _ = fs::remove_all(w, root)
+}
+
+test "queued SwitchAccount logout still runs after notify_host_account_changed without touching new account" (w : World) {
+  let root = "/tmp/mlk-idprep-sw-race-" + clock_now_ms(w).to_string()
+  let uid_a = ip_uuid(23)
+  let uid_b = ip_uuid(24)
+  let kc_mode = AtomicInt::new(0)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  let mut dir_a = ""
+  let mut url_saved = ""
+  let mut saw_logout = false
+  let mut new_acct_ev = false
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid_a, kc_mode, created, last_task, order, stop)
+    url_saved = url
+    dir_a = ip_seed_signed_in_account(w, root, url, uid_a, "sub_sw_a", true)
+    let host = ip_host("sub_sw_a")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    sleep_ms(w, 100)
+    let probe = handle.pkce_commit_probe()
+    let locked = AtomicInt::new(0)
+    let release = AtomicInt::new(0)
+    let _ = spawn(s, fn() -> Unit {
+      probe.with_cmd_exec_lock(fn() -> Unit {
+        locked.store(1)
+        while release.load() == 0 { sleep_ms(w, 10) }
+      })
+    })
+    let mut waited = 0
+    while locked.load() == 0 && waited < 1000 { sleep_ms(w, 5); waited = waited + 5 }
+    // Queue SwitchAccount behind locked cmd_exec_mu, then immediately trigger notify_host_account_changed.
+    let _ = worker.send(link_ui::Cmd::SwitchAccount(""))
+    sleep_ms(w, 50)
+    handle.notify_host_account_changed("sub_sw_b")
+    // Wait for `cleanup_queue` from notify_host_account_changed to finish clearing old A's active_account.json.
+    waited = 0
+    while waited < 500 {
+      let cur_act = fs_read_bytes(w, state_file_path(root, "active_account")).unwrap_or(Bytes::new(0))
+      if cur_act.length() == 0 { break }
+      sleep_ms(w, 10); waited = waited + 10
+    }
+    let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+    // Simulate new account B having written active_account.json before old SwitchAccount drains.
+    let dir_b = match ensure_account_dir_native(w, root, url, uid_b) { Ok(d) => d; Err(e) => panic(e) }
+    let _ = save_active_account_native(w, root, url, uid_b, dir_b)
+    release.store(1)
+    waited = 0
+    while waited < 1500 && !saw_logout {
+      order.with_lock(fn(o : String) -> Unit { if o.contains("LOGOUT") { saw_logout = true } })
+      if !saw_logout { sleep_ms(w, 20); waited = waited + 20 }
+    }
+    sleep_ms(w, 150)
+    let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::AccountSwitched(_) => new_acct_ev = true
+        link_ui::Ev::StatusNotice(_) => new_acct_ev = true
+        _ => ()
+      }
+    })
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(saw_logout, "queued SwitchAccount must still POST /api/v1/auth/logout for old account")
+  let old_auth = match load_json_state_checked(w, dir_a, "auth") {
+    Ok(v) => v
+    Err(_) => None
+  }
+  debug_assert(old_auth is None, "old account auth.json must be cleared by queued SwitchAccount")
+  let active_after = fs_read_bytes(w, root + "/active_account.json").unwrap_or(Bytes::new(0)).to_string()
+  debug_assert(active_after.contains(uid_b), "queued stale SwitchAccount must NOT delete new account active_account.json, got: " + active_after)
+  debug_assert(!new_acct_ev, "queued stale SwitchAccount must NOT emit events to the new account")
+  let _ = fs::remove_all(w, root)
+}
