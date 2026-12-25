@@ -1,0 +1,1521 @@
+// End-to-end runtime tests for Commit-then-Reveal 6-digit SAS second-device approval.
+// Covers:
+// 1. Auto-challenge triggered by WS `device_approval_requested` push (no manual UI challenge step).
+// 2. Phone `ShowingSas` carries the verified old device's label (desktop keeps new phone's label).
+// 3. `expires_at_ms` present on `WaitingOldDevice`, `ShowingSas`, and `AwaitingNewConfirm`.
+// 4. Zero localized strings emitted from `link_runtime` (typed `DeviceApprovalFailReason`).
+// 5. Transient `Offline` keeps the active flow alive; next poll/reconnect re-emits the current phase.
+// 6. Unapproved device without `identity.json` never auto-challenges or emits `PendingOldReview`.
+// 7. Two desktops racing to challenge: losing desktop stands down quietly without emitting `Failed`.
+// 8. Phone `cancel_device_approval_native` signs `cancel_sig`, server sets `cancelled`, old device
+//    receives `device_approval_cancelled` push, emits `Idle`, and releases local 1-active guard slot.
+// 9. Interrupted >512 KiB chunked transfer resumed from `uploaded_chunks[]`, explicit confirm gate
+//    (0 chunk downloads and no `identity.json` before click), and verified pin preservation.
+// 10. Tampered commitment emits `Failed(CommitmentMismatch)` without SAS, and `not_me` persists 24h block.
+
+fn da_rt_uuid(n : Int) -> String {
+  let hx = hex_encode_bytes_small(n)
+  "aaaaaaaa-aaaa-4aaa-8aaa-00000000" + hx
+}
+
+fn hex_encode_bytes_small(n : Int) -> String {
+  let digits = "0123456789abcdef"
+  let mut out = ""
+  let shifts = [12, 8, 4, 0]
+  for i in 0..<4 {
+    let v = (n >> shifts[i]) & 0xf
+    out = out + digits.slice(v, v + 1)
+  }
+  out
+}
+
+fn da_rt_seed_old_device(
+  w : World,
+  root : String,
+  url : String,
+  uid : String,
+  dev_id : String,
+) -> (String, json::Json, String, String, String) {
+  let home = join_path(root, "old-" + dev_id)
+  let _ = ensure_private_dir(w, home)
+  let (root_id_b64, head_hash_b64, entry_j, dev, sk_sign, sk_box, _pk_sign, _pk_box) =
+    ip_make_keychain_entry_json(w, uid, dev_id)
+  let pk_rec_b64 = entry_j.get_str("pk_recovery").unwrap_or("")
+  let pk_box_b64 = entry_j.get_str("pk_backup_box").unwrap_or("")
+  let svc = match service_id_for_server_native(url) { Ok(s) => s; Err(e) => panic(e) }
+  let id_j = json::Json::obj([
+    ("user_id", json::Json::str(uid)),
+    ("service_id", json::Json::str(svc)),
+    ("server", json::Json::str(url)),
+    ("root_id", json::Json::str(b64url_encode(root_id_b64))),
+    ("head_seq", json::Json::int(0L)),
+    ("head_hash", json::Json::str(b64url_encode(head_hash_b64))),
+    ("recovered_since_seq", json::Json::null()),
+    ("device", device_to_json_native(dev)),
+    ("approval_key_id", json::Json::str("k-old")),
+    ("sk_device_sign", json::Json::str(b64url_encode(sk_sign))),
+    ("sk_device_box", json::Json::str(b64url_encode(sk_box))),
+    ("sk_approval_p256", json::Json::str("")),
+    ("pk_recovery", json::Json::str(pk_rec_b64)),
+    ("pk_backup_box", json::Json::str(pk_box_b64)),
+    ("synced", json::Json::bool(true)),
+    ("last_synced_at_ms", json::Json::int(clock_now_ms(w))),
+  ])
+  let _ = save_json_state(w, home, "identity", id_j)
+  let _ = save_json_state(w, home, "auth", json::Json::obj([
+    ("user_id", json::Json::str(uid)),
+    ("service_id", json::Json::str(svc)),
+    ("server", json::Json::str(url)),
+    ("session_token", json::Json::str("tok-old")),
+  ]))
+  (home, entry_j, b64url_encode(root_id_b64), b64url_encode(dev.pk_device_sign), dev.label)
+}
+
+fn da_rt_patch_url(w : World, home : String, new_url : String) -> Unit {
+  let svc = match service_id_for_server_native(new_url) { Ok(v) => v; Err(e) => panic(e) }
+  match load_json_state_checked(w, home, "identity") {
+    Ok(Some(idj)) => {
+      let flds = match idj.as_obj() { Some(o) => o.entries(); None => [] }
+      let nf : Array[(String, json::Json)] = []
+      for i in 0..<flds.length() {
+        if flds[i].0 == "server" { nf.push(("server", json::Json::str(new_url))) }
+        else if flds[i].0 == "service_id" { nf.push(("service_id", json::Json::str(svc))) }
+        else { nf.push(flds[i]) }
+      }
+      let _ = save_json_state(w, home, "identity", json::Json::obj(nf))
+    }
+    _ => panic("missing seeded identity")
+  }
+  match load_json_state_checked(w, home, "auth") {
+    Ok(Some(aj)) => {
+      let flds = match aj.as_obj() { Some(o) => o.entries(); None => [] }
+      let nf : Array[(String, json::Json)] = []
+      for i in 0..<flds.length() {
+        if flds[i].0 == "server" { nf.push(("server", json::Json::str(new_url))) }
+        else if flds[i].0 == "service_id" { nf.push(("service_id", json::Json::str(svc))) }
+        else { nf.push(flds[i]) }
+      }
+      let _ = save_json_state(w, home, "auth", json::Json::obj(nf))
+    }
+    _ => panic("missing seeded auth")
+  }
+}
+
+fn da_rt_seed_large_history_and_pins(w : World, home : String) -> Unit {
+  let k_bytes = Bytes::new(32)
+  for i in 0..<32 { k_bytes[i] = (i * 5 + 3).to_byte() }
+  for ci in 0..<34 {
+    let cid = "ch-" + ci.to_string()
+    let mut ek_fields : Array[(String, json::Json)] = []
+    for ei in 1..<251 {
+      let kb = Bytes::new(32)
+      for b in 0..<32 { kb[b] = ((ci + ei + b) & 0xff).to_byte() }
+      ek_fields.push((ei.to_string(), json::Json::str(b64url_encode(kb))))
+    }
+    let ch_j = json::Json::obj([
+      ("channel_id", json::Json::str(cid)),
+      ("epoch_id", json::Json::int(250L)),
+      ("k_epoch", json::Json::str(b64url_encode(k_bytes))),
+      ("epoch_keys", json::Json::obj(ek_fields)),
+    ])
+    let _ = save_json_state(w, home, "channel_" + cid, ch_j)
+    let _ = record_channel_index(w, home, cid)
+  }
+  let _ = save_friends_state_native(w, home, [
+    json::Json::obj([
+      ("peer_user_id", json::Json::str("u-maya")),
+      ("peer_email", json::Json::str("maya@example.com")),
+      ("peer_handle", json::Json::str("maya")),
+      ("peer_display_name", json::Json::str("Maya")),
+      ("verified", json::Json::bool(true)),
+      ("verified_face_to_face", json::Json::bool(true)),
+      ("pinned_root_id", json::Json::str("maya-root-pin-b64")),
+      ("safety_number", json::Json::str("123456")),
+      ("pinned_at_ms", json::Json::int(1000L)),
+    ]),
+  ], [])
+}
+
+fn da_rt_auth_session_id(raw_req : String) -> String {
+  let lines = raw_req.split("\r\n")
+  for i in 1..<lines.length() {
+    let ln = lines[i]
+    if ln.length() == 0 { break }
+    if str_starts_with_ascii(ln, "authorization: bearer ") ||
+       str_starts_with_ascii(ln, "Authorization: Bearer ") ||
+       str_starts_with_ascii(ln, "authorization: Bearer ") ||
+       str_starts_with_ascii(ln, "Authorization: bearer ") {
+      let tok = ln.slice(22, ln.length()).trim()
+      return b64url_encode(crypto::sha256(("monoid.link/da-session/v1\u{0}" + tok).to_bytes())).slice(0, 32)
+    }
+  }
+  ""
+}
+
+fn da_rt_start_mock_relay(
+  w : World,
+  s : Scope,
+  uid : String,
+  root_id_b64 : String,
+  genesis_entry : json::Json,
+  stop : AtomicInt,
+  fail_chunk_once_flag : AtomicInt,
+  tamper_reveal_flag : AtomicInt,
+  chunk_dl_count : AtomicInt,
+  offline_get_once_flag : AtomicInt,
+  race_conflict_flag : AtomicInt,
+  swap_approver_on_approved~ : AtomicInt = AtomicInt::new(0),
+  fail_device_add~ : AtomicInt = AtomicInt::new(0),
+  force_cancel_before_approve~ : AtomicInt = AtomicInt::new(0),
+  kc_add_count~ : AtomicInt = AtomicInt::new(0),
+  mock_old_dev_id~ : String = "",
+  drop_reveal_resp_once~ : AtomicInt = AtomicInt::new(0),
+  swap_challenge_r_old~ : AtomicInt = AtomicInt::new(0),
+  complete_count~ : AtomicInt = AtomicInt::new(0),
+  serve_sync_chat~ : String = "",
+) -> (Int, String) {
+  let effective_mock_old_dev = if mock_old_dev_id.length() > 0 { mock_old_dev_id } else { da_rt_uuid(1) }
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let reqs_str : Mutex[String] = Mutex::new("[]")
+  let chunks_str : Mutex[String] = Mutex::new("[]")
+  let g_json_str = json_stringify_or_empty(genesis_entry)
+  let g_pk_str = genesis_entry.get_str("pk_device_sign").unwrap_or("")
+  let kc_str : Mutex[String] = Mutex::new("[" + g_json_str + "]")
+  let _ = spawn(s, fn() -> Unit {
+    let _ = tcp_set_nonblock(w, lfd, true)
+    while stop.load() == 0 {
+      let cfd = tcp_accept(w, lfd)
+      if cfd < 0 { sleep_ms(w, 5); continue }
+      let raw_req = mock_http_read_full(w, cfd)
+      let req_sess_id = da_rt_auth_session_id(raw_req)
+      let (method, target, body) = mock_http_req_target(raw_req)
+      if target == "/quit" {
+        mock_http_reply(w, cfd, 200, "{}")
+        tcp_close(w, cfd)
+        break
+      }
+      if target == "/api/v1/me" && method == "GET" && serve_sync_chat.length() > 0 {
+        mock_http_reply(w, cfd, 200, "{\"user_id\":\"" + uid + "\",\"handle\":\"lin\",\"display_name\":\"Lin\",\"email\":\"lin@example.com\"}")
+      } else if target == "/api/v1/channels" && method == "GET" && serve_sync_chat.length() > 0 {
+        mock_http_reply(w, cfd, 200, "{\"channels\":[{\"channel_id\":\"" + serve_sync_chat + "\",\"title\":\"Sync Chat\",\"kind\":\"chat\",\"mode\":\"persistent\",\"current_epoch\":1,\"recoverable_from_epoch\":1,\"members_meta\":[{\"user_id\":\"" + uid + "\",\"handle\":\"lin\",\"display_name\":\"Lin\"}]}]}")
+      } else if target == "/api/v1/links" && method == "GET" && serve_sync_chat.length() > 0 {
+        mock_http_reply(w, cfd, 200, "{\"links\":[]}")
+      } else if target == "/api/v1/friends" && method == "GET" && serve_sync_chat.length() > 0 {
+        mock_http_reply(w, cfd, 200, "{\"friends\":[]}")
+      } else if target == "/api/v1/friends/requests" && method == "GET" && serve_sync_chat.length() > 0 {
+        mock_http_reply(w, cfd, 200, "{\"incoming\":[],\"outgoing\":[]}")
+      } else if str_ends_with_ascii(target, "/keychain") && method == "GET" {
+        let mut s_kc = "[]"
+        kc_str.with_lock(fn(v : String) -> Unit { s_kc = v })
+        mock_http_reply(w, cfd, 200, "{\"entries\":" + s_kc + "}")
+      } else if target == "/api/v1/me/keychain/entries" && method == "POST" {
+        if fail_device_add.load() == 1 {
+          fail_device_add.store(0)
+          mock_http_reply(w, cfd, 400, "{\"code\":\"invalid_args\"}")
+        } else {
+          let _ = kc_add_count.fetch_add(1)
+          let ej = match json::parse(body) { Ok(j) => j; Err(_) => json::Json::null() }
+          kc_str.update(fn(old : String) -> String {
+            let arr = match json::parse(old) { Ok(j) => j.as_array().unwrap_or([]); Err(_) => [] }
+            arr.push(ej)
+            json_stringify_or_empty(json::Json::arr(arr))
+          })
+          mock_http_reply(w, cfd, 201, "{\"ok\":true}")
+        }
+      } else if target == "/api/v1/me/device-approvals" && method == "POST" {
+        let b = match json::parse(body) { Ok(j) => j; Err(_) => json::Json::obj([]) }
+        let rid = b.get_str("request_id").unwrap_or("")
+        let mut dup = false
+        let exp = clock_now_ms(w) + 300000L
+        reqs_str.update(fn(old : String) -> String {
+          let arr = match json::parse(old) { Ok(j) => j.as_array().unwrap_or([]); Err(_) => [] }
+          for i in 0..<arr.length() {
+            if arr[i].get_str("request_id").unwrap_or("") == rid { dup = true }
+          }
+          if dup { return old }
+          let fields = match b.as_obj() { Some(o) => o.entries(); None => [] }
+          let next : Array[(String, json::Json)] = []
+          for i in 0..<fields.length() { next.push(fields[i]) }
+          next.push(("state", json::Json::str("pending")))
+          next.push(("cancel_reason", json::Json::null()))
+          next.push(("requester_session_id", json::Json::str(req_sess_id)))
+          next.push(("expires_at_ms", json::Json::int(exp)))
+          next.push(("uploaded_chunks", json::Json::arr([])))
+          arr.push(json::Json::obj(next))
+          json_stringify_or_empty(json::Json::arr(arr))
+        })
+        if dup {
+          mock_http_reply(w, cfd, 409, "{\"code\":\"conflict\"}")
+        } else {
+          mock_http_reply(w, cfd, 201, json_stringify_or_empty(json::Json::obj([
+            ("request_id", json::Json::str(rid)),
+            ("state", json::Json::str("pending")),
+            ("expires_at_ms", json::Json::int(exp)),
+          ])))
+        }
+      } else if str_starts_with_ascii(target, "/api/v1/me/device-approvals/") && str_contains(target, "/chunks/") && method == "PUT" {
+        let rest = target.slice(28, target.length())
+        let slash = str_index_of_byte(rest, 47)
+        let rid = rest.slice(0, slash)
+        let idx_s = rest.slice(slash + 8, rest.length())
+        let idx = match parse_i64(idx_s) { Ok(n) => n.to_int(); Err(_) => -1 }
+        if fail_chunk_once_flag.load() == idx + 1 {
+          fail_chunk_once_flag.store(0)
+          mock_http_reply(w, cfd, 503, "{\"code\":\"unavailable\"}")
+        } else {
+          let b = match json::parse(body) { Ok(j) => j; Err(_) => json::Json::obj([]) }
+          chunks_str.update(fn(old : String) -> String {
+            let arr = match json::parse(old) { Ok(j) => j.as_array().unwrap_or([]); Err(_) => [] }
+            let next : Array[json::Json] = []
+            for i in 0..<arr.length() {
+              if !(arr[i].get_str("request_id").unwrap_or("") == rid && arr[i].get_i64("chunk_index").unwrap_or(-1L).to_int() == idx) {
+                next.push(arr[i])
+              }
+            }
+            next.push(json::Json::obj([
+              ("request_id", json::Json::str(rid)),
+              ("chunk_index", json::Json::int(idx.to_int64())),
+              ("total_chunks", b.get("total_chunks").unwrap_or(json::Json::int(1L))),
+              ("chunk_sha256", b.get("chunk_sha256").unwrap_or(json::Json::str(""))),
+              ("hpke_enc_b64", b.get("hpke_enc_b64").unwrap_or(json::Json::str(""))),
+              ("ct_b64", b.get("ct_b64").unwrap_or(json::Json::str(""))),
+            ]))
+            json_stringify_or_empty(json::Json::arr(next))
+          })
+          mock_http_reply(w, cfd, 200, "{\"stored\":true}")
+        }
+      } else if str_starts_with_ascii(target, "/api/v1/me/device-approvals/") && str_ends_with_ascii(target, "/step") && method == "POST" {
+        let rest = target.slice(28, target.length())
+        let rid = rest.slice(0, rest.length() - 5)
+        let b = match json::parse(body) { Ok(j) => j; Err(_) => json::Json::obj([]) }
+        let act = b.get_str("action").unwrap_or("")
+        if act == "challenge" && race_conflict_flag.load() == 1 {
+          race_conflict_flag.store(0)
+          mock_http_reply(w, cfd, 409, "{\"code\":\"approval_in_progress\"}")
+          tcp_close(w, cfd)
+          continue
+        }
+        let mut resp_s = ""
+        let mut resp_code = 200
+        let mut drop_chunks = false
+        reqs_str.update(fn(old : String) -> String {
+          let arr = match json::parse(old) { Ok(j) => j.as_array().unwrap_or([]); Err(_) => [] }
+          let next : Array[json::Json] = []
+          for i in 0..<arr.length() {
+            let cur = arr[i]
+            if cur.get_str("request_id").unwrap_or("") != rid {
+              next.push(cur)
+              continue
+            }
+            let cur_state = cur.get_str("state").unwrap_or("")
+            if act == "cancel" {
+              let reason = b.get_str("reason").unwrap_or("cancelled")
+              if reason != "cancelled" && reason != "differs" {
+                resp_code = 400
+                resp_s = "{\"code\":\"invalid_args\"}"
+                next.push(cur)
+                continue
+              }
+              let pk_new_b64 = cur.get_str("pk_new_sign").unwrap_or("")
+              let new_dev_id = cur.get_str("new_device_id").unwrap_or("")
+              let cancel_sig_b64 = b.get_str("cancel_sig").unwrap_or("")
+              let msg = link_core::device_approve_cancel_sig_input(rid, uid, root_id_b64, new_dev_id, reason)
+              let ok_sig = match (b64url_decode(pk_new_b64), b64url_decode(cancel_sig_b64)) {
+                (Ok(pk), Ok(sg)) => crypto::ed25519_verify(pk, msg, sg)
+                _ => false
+              }
+              if !ok_sig {
+                resp_code = 401
+                resp_s = "{\"code\":\"invalid_signature\"}"
+                next.push(cur)
+                continue
+              }
+              if cur_state == "approved" && reason != "differs" {
+                resp_code = 409
+                resp_s = "{\"code\":\"invalid_state\"}"
+                next.push(cur)
+                continue
+              }
+              drop_chunks = true
+            }
+            if act == "approve" && cur_state == "cancelled" {
+              resp_code = 409
+              resp_s = "{\"code\":\"invalid_state\"}"
+              next.push(cur)
+              continue
+            }
+            let flds = match cur.as_obj() { Some(o) => o.entries(); None => [] }
+            let nf : Array[(String, json::Json)] = []
+            for k in 0..<flds.length() {
+              let fk = flds[k].0
+              if fk == "state" || (act == "cancel" && fk == "cancel_reason") { continue }
+              if act == "approve" && force_cancel_before_approve.load() == 1 && fk == "cancel_reason" { continue }
+              if act == "challenge" && (fk == "old_device_id" || fk == "pk_old_sign" || fk == "r_old_b64" || fk == "challenge_sig") { continue }
+              if act == "reveal" && (fk == "r_new_b64" || fk == "reveal_sig") { continue }
+              if act == "approve" && (fk == "total_chunks" || fk == "bundle_bytes" || fk == "bundle_sha256" || fk == "approve_sig") { continue }
+              nf.push(flds[k])
+            }
+            if act == "challenge" {
+              nf.push(("state", json::Json::str("challenged")))
+              nf.push(("old_device_id", json::Json::str(effective_mock_old_dev)))
+              nf.push(("pk_old_sign", json::Json::str(g_pk_str)))
+              nf.push(("r_old_b64", b.get("r_old_b64").unwrap_or(json::Json::str(""))))
+              nf.push(("challenge_sig", b.get("challenge_sig").unwrap_or(json::Json::str(""))))
+            } else if act == "reveal" {
+              nf.push(("state", json::Json::str("revealed")))
+              let r_val = if tamper_reveal_flag.load() == 1 {
+                b64url_encode(Bytes::new(32))
+              } else {
+                b.get_str("r_new_b64").unwrap_or("")
+              }
+              nf.push(("r_new_b64", json::Json::str(r_val)))
+              nf.push(("reveal_sig", b.get("reveal_sig").unwrap_or(json::Json::str(""))))
+            } else if act == "complete" {
+              let pk_new_b64 = cur.get_str("pk_new_sign").unwrap_or("")
+              let new_dev_id = cur.get_str("new_device_id").unwrap_or("")
+              let comp_sig_b64 = b.get_str("complete_sig").unwrap_or("")
+              let msg = link_core::device_approve_complete_sig_input(rid, uid, root_id_b64, new_dev_id)
+              let ok_sig = match (b64url_decode(pk_new_b64), b64url_decode(comp_sig_b64)) {
+                (Ok(pk), Ok(sg)) => crypto::ed25519_verify(pk, msg, sg)
+                _ => false
+              }
+              if !ok_sig {
+                resp_code = 401
+                resp_s = "{\"code\":\"invalid_signature\"}"
+                next.push(cur)
+                continue
+              }
+              let _ = complete_count.fetch_add(1)
+              drop_chunks = true
+              nf.push(("state", json::Json::str(cur_state)))
+              resp_s = "{\"chunks_deleted\":true}"
+              next.push(json::Json::obj(nf))
+              continue
+            } else if act == "approve" {
+              if force_cancel_before_approve.load() == 1 {
+                force_cancel_before_approve.store(0)
+                nf.push(("state", json::Json::str("cancelled")))
+                nf.push(("cancel_reason", json::Json::str("differs")))
+                resp_code = 409
+                resp_s = "{\"code\":\"invalid_state\"}"
+                drop_chunks = true
+                next.push(json::Json::obj(nf))
+                continue
+              }
+              nf.push(("state", json::Json::str("approved")))
+              nf.push(("total_chunks", b.get("total_chunks").unwrap_or(json::Json::int(0L))))
+              nf.push(("bundle_bytes", b.get("bundle_bytes").unwrap_or(json::Json::int(0L))))
+              nf.push(("bundle_sha256", b.get("bundle_sha256").unwrap_or(json::Json::str(""))))
+              nf.push(("approve_sig", b.get("approve_sig").unwrap_or(json::Json::str(""))))
+            } else if act == "cancel" {
+              let reason = b.get_str("reason").unwrap_or("cancelled")
+              nf.push(("state", json::Json::str("cancelled")))
+              nf.push(("cancel_reason", json::Json::str(reason)))
+            } else {
+              nf.push(("state", json::Json::str(if act == "not_me" { "not_me" } else { "rejected" })))
+            }
+            let updated = json::Json::obj(nf)
+            resp_s = json_stringify_or_empty(updated)
+            next.push(updated)
+          }
+          json_stringify_or_empty(json::Json::arr(next))
+        })
+        if drop_chunks {
+          chunks_str.update(fn(old : String) -> String {
+            let arr = match json::parse(old) { Ok(j) => j.as_array().unwrap_or([]); Err(_) => [] }
+            let next : Array[json::Json] = []
+            for i in 0..<arr.length() {
+              if arr[i].get_str("request_id").unwrap_or("") != rid { next.push(arr[i]) }
+            }
+            json_stringify_or_empty(json::Json::arr(next))
+          })
+        }
+        if act == "reveal" && resp_code == 200 && drop_reveal_resp_once.load() == 1 {
+          drop_reveal_resp_once.store(0)
+          mock_http_reply(w, cfd, 503, "{\"code\":\"unavailable\"}")
+        } else {
+          mock_http_reply(w, cfd, resp_code, if resp_s.length() > 0 { resp_s } else { "{}" })
+        }
+      } else if str_starts_with_ascii(target, "/debug/chunks/") && method == "GET" {
+        let rid = target.slice(14, target.length())
+        let mut cnt = 0
+        chunks_str.with_lock(fn(old : String) -> Unit {
+          let arr = match json::parse(old) { Ok(j) => j.as_array().unwrap_or([]); Err(_) => [] }
+          for i in 0..<arr.length() {
+            if arr[i].get_str("request_id").unwrap_or("") == rid { cnt = cnt + 1 }
+          }
+        })
+        mock_http_reply(w, cfd, 200, "{\"count\":" + cnt.to_string() + "}")
+      } else if str_starts_with_ascii(target, "/api/v1/me/device-approvals/") && method == "GET" {
+        if offline_get_once_flag.load() == 1 {
+          offline_get_once_flag.store(0)
+          mock_http_reply(w, cfd, 503, "{\"code\":\"unavailable\"}")
+          tcp_close(w, cfd)
+          continue
+        }
+        let rest = target.slice(28, target.length())
+        let qpos = str_index_of_byte(rest, 63)
+        let rid = if qpos >= 0 { rest.slice(0, qpos) } else { rest }
+        let chunk_q = if qpos >= 0 {
+          let qs = rest.slice(qpos + 1, rest.length())
+          let qp = http::query_params(qs)
+          qp.get("chunk").unwrap_or("")
+        } else {
+          ""
+        }
+        if chunk_q.length() > 0 {
+          let _ = chunk_dl_count.fetch_add(1)
+          let idx = match parse_i64(chunk_q) { Ok(n) => n.to_int(); Err(_) => -1 }
+          let mut found_s = ""
+          chunks_str.with_lock(fn(old : String) -> Unit {
+            let arr = match json::parse(old) { Ok(j) => j.as_array().unwrap_or([]); Err(_) => [] }
+            for i in 0..<arr.length() {
+              if arr[i].get_str("request_id").unwrap_or("") == rid && arr[i].get_i64("chunk_index").unwrap_or(-1L).to_int() == idx {
+                found_s = json_stringify_or_empty(arr[i])
+              }
+            }
+          })
+          if found_s.length() > 0 {
+            mock_http_reply(w, cfd, 200, found_s)
+          } else {
+            mock_http_reply(w, cfd, 404, "{\"code\":\"not_found\"}")
+          }
+        } else {
+          let mut up_arr : Array[json::Json] = []
+          chunks_str.with_lock(fn(old : String) -> Unit {
+            let arr = match json::parse(old) { Ok(j) => j.as_array().unwrap_or([]); Err(_) => [] }
+            for i in 0..<arr.length() {
+              if arr[i].get_str("request_id").unwrap_or("") == rid {
+                up_arr.push(arr[i].get("chunk_index").unwrap_or(json::Json::int(0L)))
+              }
+            }
+          })
+          let mut chosen_s = "null"
+          let mut queued = 0
+          reqs_str.with_lock(fn(old : String) -> Unit {
+            let arr = match json::parse(old) { Ok(j) => j.as_array().unwrap_or([]); Err(_) => [] }
+            if rid == "current" {
+              let mut active_cnt = 0
+              for i in 0..<arr.length() {
+                let rs = arr[i].get_str("state").unwrap_or("")
+                if rs == "pending" || rs == "challenged" || rs == "revealed" {
+                  if active_cnt == 0 {
+                    let flds = match arr[i].as_obj() { Some(o) => o.entries(); None => [] }
+                    let nf : Array[(String, json::Json)] = []
+                    for k in 0..<flds.length() {
+                      if flds[k].0 != "uploaded_chunks" { nf.push(flds[k]) }
+                    }
+                    nf.push(("uploaded_chunks", json::Json::arr(up_arr)))
+                    chosen_s = json_stringify_or_empty(json::Json::obj(nf))
+                  }
+                  active_cnt = active_cnt + 1
+                }
+              }
+              if active_cnt > 1 { queued = active_cnt - 1 }
+            } else {
+              for i in 0..<arr.length() {
+                if arr[i].get_str("request_id").unwrap_or("") == rid {
+                  let flds = match arr[i].as_obj() { Some(o) => o.entries(); None => [] }
+                  let nf : Array[(String, json::Json)] = []
+                  let is_app = arr[i].get_str("state").unwrap_or("") == "approved"
+                  let swap_now = is_app && swap_approver_on_approved.load() == 1
+                  let swap_ch_now = swap_challenge_r_old.load() == 1
+                  for k in 0..<flds.length() {
+                    if flds[k].0 == "uploaded_chunks" { continue }
+                    if swap_now && flds[k].0 == "old_device_id" { continue }
+                    if swap_ch_now && (flds[k].0 == "state" || flds[k].0 == "r_old_b64") { continue }
+                    nf.push(flds[k])
+                  }
+                  if swap_now {
+                    swap_approver_on_approved.store(0)
+                    nf.push(("old_device_id", json::Json::str(da_rt_uuid(99))))
+                  }
+                  if swap_ch_now {
+                    swap_challenge_r_old.store(0)
+                    nf.push(("state", json::Json::str("challenged")))
+                    let fake_r = Bytes::new(32)
+                    fake_r[0] = 0xaa.to_byte()
+                    nf.push(("r_old_b64", json::Json::str(b64url_encode(fake_r))))
+                  }
+                  nf.push(("uploaded_chunks", json::Json::arr(up_arr)))
+                  chosen_s = json_stringify_or_empty(json::Json::obj(nf))
+                }
+              }
+            }
+          })
+          mock_http_reply(w, cfd, 200, "{\"request\":" + chosen_s + ",\"queued_count\":" + queued.to_string() + "}")
+        }
+      } else {
+        mock_http_reply(w, cfd, 200, "{}")
+      }
+      tcp_close(w, cfd)
+    }
+    tcp_close(w, lfd)
+  })
+  (port, url)
+}
+
+test "device approval auto-challenges via WS push, keeps old label on phone, survives offline, and transfers >512 KiB" (w : World) {
+  let root = "/tmp/mlk-da-full-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = da_rt_uuid(100)
+  let old_dev_id = da_rt_uuid(1)
+  let stop = AtomicInt::new(0)
+  let fail_chunk_once = AtomicInt::new(2) // fail chunk index 1 on first attempt to prove resume
+  let tamper_reveal = AtomicInt::new(0)
+  let chunk_dls = AtomicInt::new(0)
+  let offline_once = AtomicInt::new(0)
+  let race_conflict = AtomicInt::new(0)
+  let comp_cnt = AtomicInt::new(0)
+  let (old_home, genesis_entry, root_b64, _pk_old, old_label) = da_rt_seed_old_device(w, root, "http://127.0.0.1:1", uid, old_dev_id)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = da_rt_start_mock_relay(w, s, uid, root_b64, genesis_entry, stop, fail_chunk_once, tamper_reveal, chunk_dls, offline_once, race_conflict, complete_count=comp_cnt)
+    da_rt_patch_url(w, old_home, url)
+    da_rt_seed_large_history_and_pins(w, old_home)
+    let new_home = join_path(root, "new-phone")
+    let _ = ensure_private_dir(w, new_home)
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = save_json_state(w, new_home, "auth", json::Json::obj([
+      ("user_id", json::Json::str(uid)),
+      ("service_id", json::Json::str(svc)),
+      ("server", json::Json::str(url)),
+      ("session_token", json::Json::str("tok-new")),
+    ]))
+    let unapproved_home = join_path(root, "other-new-phone")
+    let _ = ensure_private_dir(w, unapproved_home)
+    let _ = save_json_state(w, unapproved_home, "auth", json::Json::obj([
+      ("user_id", json::Json::str(uid)),
+      ("service_id", json::Json::str(svc)),
+      ("server", json::Json::str(url)),
+      ("session_token", json::Json::str("tok-other")),
+    ]))
+
+    let old_cfg = RelayConfig::{ base_url: url, session_token: "tok-old", home_dir: old_home, root_home_dir: root }
+    let new_cfg = RelayConfig::{ base_url: url, session_token: "tok-new", home_dir: new_home, root_home_dir: root }
+    let unapp_cfg = RelayConfig::{ base_url: url, session_token: "tok-other", home_dir: unapproved_home, root_home_dir: root }
+    let old_ctx = DeviceApprovalCtx::new()
+    let new_ctx = DeviceApprovalCtx::new()
+    let unapp_ctx = DeviceApprovalCtx::new()
+
+    let old_evs : Mutex[Array[link_ui::Ev]] = Mutex::new([])
+    let new_evs : Mutex[Array[link_ui::Ev]] = Mutex::new([])
+    let unapp_evs : Mutex[Array[link_ui::Ev]] = Mutex::new([])
+    let emit_old = fn(ev : link_ui::Ev) -> Unit { old_evs.update(fn(a : Array[link_ui::Ev]) -> Array[link_ui::Ev] { a.push(ev); a }) }
+    let emit_new = fn(ev : link_ui::Ev) -> Unit { new_evs.update(fn(a : Array[link_ui::Ev]) -> Array[link_ui::Ev] { a.push(ev); a }) }
+    let emit_unapp = fn(ev : link_ui::Ev) -> Unit { unapp_evs.update(fn(a : Array[link_ui::Ev]) -> Array[link_ui::Ev] { a.push(ev); a }) }
+
+    let rid = match start_new_device_approval_native(w, new_cfg, new_ctx, "My Phone", emit_new) {
+      Ok(id) => id
+      Err(e) => panic("start_new_device_approval_native failed: " + e)
+    }
+    let mut wait_exp = 0L
+    new_evs.with_lock(fn(a : Array[link_ui::Ev]) -> Unit {
+      for i in 0..<a.length() {
+        match a[i] {
+          link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::WaitingOldDevice(_, exp)) => wait_exp = exp
+          _ => ()
+        }
+      }
+    })
+    debug_assert(wait_exp > 0L, "WaitingOldDevice carries expires_at_ms")
+
+    // Unapproved device without identity.json must ignore WS push.
+    let _ = handle_ws_event_frame_native(w, unapp_cfg, "{\"v\":1,\"type\":\"device_approval_requested\",\"request_id\":\"" + rid + "\"}", emit_unapp, da_ctx_opt=Some(unapp_ctx))
+    let mut unapp_count = 0
+    unapp_evs.with_lock(fn(a : Array[link_ui::Ev]) -> Unit { unapp_count = a.length() })
+    debug_assert(unapp_count == 0, "unapproved device without identity.json must ignore pending approval")
+
+    // Old device receives WS push and AUTO-CHALLENGES (no manual ChallengeDeviceApproval call).
+    let _ = handle_ws_event_frame_native(w, old_cfg, "{\"v\":1,\"type\":\"device_approval_requested\",\"request_id\":\"" + rid + "\"}", emit_old, da_ctx_opt=Some(old_ctx))
+
+    // Phone receives challenged push -> reveals -> emits ShowingSas with OLD device label.
+    let _ = handle_ws_event_frame_native(w, new_cfg, "{\"v\":1,\"type\":\"device_approval_challenged\",\"request_id\":\"" + rid + "\"}", emit_new, da_ctx_opt=Some(new_ctx))
+
+    // Old device receives revealed push -> verifies C_new -> emits ShowingSas with NEW phone label.
+    let _ = handle_ws_event_frame_native(w, old_cfg, "{\"v\":1,\"type\":\"device_approval_revealed\",\"request_id\":\"" + rid + "\"}", emit_old, da_ctx_opt=Some(old_ctx))
+
+    let mut old_sas = ""
+    let mut old_shown_label = ""
+    let mut old_exp = 0L
+    let mut new_sas = ""
+    let mut new_shown_label = ""
+    let mut new_exp = 0L
+    old_evs.with_lock(fn(a : Array[link_ui::Ev]) -> Unit {
+      for i in 0..<a.length() {
+        match a[i] {
+          link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::ShowingSas(_, lbl, v, exp)) => {
+            old_shown_label = lbl; old_sas = v; old_exp = exp
+          }
+          _ => ()
+        }
+      }
+    })
+    new_evs.with_lock(fn(a : Array[link_ui::Ev]) -> Unit {
+      for i in 0..<a.length() {
+        match a[i] {
+          link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::ShowingSas(_, lbl, v, exp)) => {
+            new_shown_label = lbl; new_sas = v; new_exp = exp
+          }
+          _ => ()
+        }
+      }
+    })
+    debug_assert(old_sas.length() == 6 && old_sas == new_sas, "both devices show identical 6-digit SAS")
+    debug_assert(old_exp > 0L && new_exp > 0L, "ShowingSas carries expires_at_ms on both sides")
+    debug_assert(old_shown_label == "My Phone", "desktop sees new phone label: " + old_shown_label)
+    debug_assert(new_shown_label == old_label, "phone sees verified old device label: " + new_shown_label + " vs " + old_label)
+
+    // Transient Offline during poll MUST preserve flow and next poll re-emits ShowingSas.
+    offline_once.store(1)
+    debug_assert(poll_device_approval_native(w, new_cfg, new_ctx, emit_new).is_err(), "transient offline returns err")
+    debug_assert(new_ctx.has_active_new(), "Offline must NOT clear active new device flow")
+    let mut saw_offline = false
+    let mut reemitted_sas = 0
+    new_evs.with_lock(fn(a : Array[link_ui::Ev]) -> Unit {
+      for i in 0..<a.length() {
+        match a[i] {
+          link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline)) => saw_offline = true
+          _ => ()
+        }
+      }
+    })
+    debug_assert(saw_offline, "emits typed Failed(Offline)")
+    debug_assert(poll_device_approval_native(w, new_cfg, new_ctx, emit_new).is_ok(), "reconnect poll succeeds")
+    new_evs.with_lock(fn(a : Array[link_ui::Ev]) -> Unit {
+      for i in 0..<a.length() {
+        match a[i] {
+          link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::ShowingSas(_, _, v, _)) if v == new_sas => reemitted_sas = reemitted_sas + 1
+          _ => ()
+        }
+      }
+    })
+    debug_assert(reemitted_sas >= 2, "reconnect re-emits ShowingSas")
+
+    // First approve attempt fails on chunk 1 -> re-emit and poll MUST report Transferring (never ShowingSas).
+    debug_assert(approve_device_approval_native(w, old_cfg, old_ctx, rid, emit_old).is_err(), "chunk 1 transient failure stops approve")
+    let mut saw_transfer_reemit = 0
+    let mut saw_sas_during_transfer = 0
+    old_evs.update(fn(_a : Array[link_ui::Ev]) -> Array[link_ui::Ev] { [] })
+    debug_assert(reemit_device_approval_phase_native(w, old_home, old_ctx, emit_old), "reemit while transferring")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "poll while transferring")
+    old_evs.with_lock(fn(a : Array[link_ui::Ev]) -> Unit {
+      for i in 0..<a.length() {
+        match a[i] {
+          link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::Transferring(_, done_c, tot_c)) => {
+            if done_c >= 1 && tot_c >= 3 { saw_transfer_reemit = saw_transfer_reemit + 1 }
+          }
+          link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::ShowingSas(_, _, _, _)) => {
+            saw_sas_during_transfer = saw_sas_during_transfer + 1
+          }
+          _ => ()
+        }
+      }
+    })
+    debug_assert(saw_transfer_reemit >= 2 && saw_sas_during_transfer == 0, "transferring re-emits Transferring, never ShowingSas")
+
+    // Second approve attempt resumes from uploaded_chunks=[0].
+    match approve_device_approval_native(w, old_cfg, old_ctx, rid, emit_old) {
+      Ok(_) => ()
+      Err(e) => panic("resumed approve failed: " + e)
+    }
+
+    // New device sees AwaitingNewConfirm(rid, sas, exp) and downloads ZERO chunks before click.
+    match poll_device_approval_native(w, new_cfg, new_ctx, emit_new) {
+      Ok(_) => ()
+      Err(e) => panic("new poll approved failed: " + e)
+    }
+    let mut confirm_sas = ""
+    let mut confirm_exp = 0L
+    new_evs.with_lock(fn(a : Array[link_ui::Ev]) -> Unit {
+      for i in 0..<a.length() {
+        match a[i] {
+          link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::AwaitingNewConfirm(_, s, exp)) => {
+            confirm_sas = s; confirm_exp = exp
+          }
+          _ => ()
+        }
+      }
+    })
+    debug_assert(confirm_sas == new_sas && confirm_exp > 0L, "AwaitingNewConfirm carries sas and expires_at_ms without hardcoded text")
+    debug_assert(chunk_dls.load() == 0, "must NOT download chunks before explicit ConfirmNewDeviceEnterChat")
+    debug_assert(!fs_exists(w, state_file_path(new_home, "identity")), "must NOT write identity.json before human confirm")
+
+    // Now human clicks enter chat.
+    match confirm_new_device_enter_chat_native(w, new_cfg, new_ctx, rid, emit_new) {
+      Ok(_) => ()
+      Err(e) => panic("confirm enter chat failed: " + e)
+    }
+    debug_assert(comp_cnt.load() == 1, "complete action sent after promote_pending_to_identity_native")
+    let (cst, cbody) = execute_relay_request(w, old_cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/debug/chunks/" + rid, body_json: "" })
+    debug_assert(cst == 200 && str_contains(cbody, "\"count\":0"), "complete deleted chunks immediately on server: " + cbody)
+    debug_assert(chunk_dls.load() >= 3, ">512 KiB bundle transferred in >= 3 chunks")
+    debug_assert(fs_exists(w, state_file_path(new_home, "identity")), "identity.json promoted after confirm")
+    debug_assert(fs_exists(w, state_file_path(new_home, "channel_ch-33")), "all 34 channels restored on new device")
+    let (peers, _) = match load_friends_state_native(w, new_home) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(
+      peers.length() == 1 && peers[0].get_bool("verified").unwrap_or(false) &&
+      peers[0].get_bool("verified_face_to_face").unwrap_or(false) &&
+      peers[0].get_str("pinned_root_id").unwrap_or("") == "maya-root-pin-b64",
+      "verified contact pin preserved on new device",
+    )
+
+    stop.store(1)
+    let _ = execute_relay_request(w, old_cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/quit", body_json: "" })
+  })
+  let _ = fs::remove_all(w, root)
+}
+
+test "device approval ConfirmNewDeviceEnterChat triggers immediate sync emitting profile and chat" (w : World) {
+  let root = "/tmp/mlk-da-sync-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = da_rt_uuid(700)
+  let old_dev_id = da_rt_uuid(1)
+  let stop = AtomicInt::new(0)
+  let (old_home, genesis_entry, root_b64, _pko, _ol) = da_rt_seed_old_device(w, root, "http://127.0.0.1:1", uid, old_dev_id)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = da_rt_start_mock_relay(
+      w, s, uid, root_b64, genesis_entry, stop,
+      AtomicInt::new(0), AtomicInt::new(0), AtomicInt::new(0), AtomicInt::new(0), AtomicInt::new(0),
+      serve_sync_chat="ch-sync-1",
+    )
+    da_rt_patch_url(w, old_home, url)
+    let new_root = join_path(root, "new-rt")
+    let _ = ensure_private_dir(w, new_root)
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let acct_dir = match ensure_account_dir_native(w, new_root, url, uid) { Ok(d) => d; Err(e) => panic(e) }
+    let _ = save_json_state(w, acct_dir, "auth", json::Json::obj([
+      ("user_id", json::Json::str(uid)),
+      ("service_id", json::Json::str(svc)),
+      ("server", json::Json::str(url)),
+      ("session_token", json::Json::str("tok-new")),
+      ("email", json::Json::str("lin@example.com")),
+      ("handle", json::Json::str("lin")),
+      ("display_name", json::Json::str("Lin")),
+    ]))
+    let _ = save_active_account_native(w, new_root, url, uid, acct_dir)
+    let old_cfg = RelayConfig::{ base_url: url, session_token: "tok-old", home_dir: old_home, root_home_dir: root }
+    let old_ctx = DeviceApprovalCtx::new()
+    let noop = fn(_ev : link_ui::Ev) -> Unit {}
+    let host = link_ui::LinkPluginHost::{
+      ..sf_host(),
+      embedded_in_monoid: false,
+      relay_origin: url,
+    }
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, new_root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let rid_box : Mutex[String] = Mutex::new("")
+    let new_sas_seen = AtomicInt::new(0)
+    let awaiting_seen = AtomicInt::new(0)
+    let done_seen = AtomicInt::new(0)
+    let profile_seen = AtomicInt::new(0)
+    let channel_seen = AtomicInt::new(0)
+    let drain_new = fn() -> Unit {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::WaitingOldDevice(id, _)) => {
+            rid_box.update(fn(_ : String) -> String { id })
+          }
+          link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::ShowingSas(id, _, _, _)) => {
+            rid_box.update(fn(_ : String) -> String { id })
+            new_sas_seen.store(1)
+          }
+          link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::AwaitingNewConfirm(id, _, _)) => {
+            rid_box.update(fn(_ : String) -> String { id })
+            awaiting_seen.store(1)
+          }
+          link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Done(_)) => {
+            done_seen.store(1)
+          }
+          link_ui::Ev::HydrateProfile(h, dn) => {
+            if h == "lin" && dn == "Lin" { profile_seen.store(1) }
+          }
+          link_ui::Ev::HydrateChannel(ch) => {
+            if ch.channel_id == "ch-sync-1" { channel_seen.store(1) }
+          }
+          _ => ()
+        }
+      })
+    }
+    let wait_new = fn(max_ms : Int, pred : () -> Bool) -> Bool {
+      let mut left = max_ms / 20
+      while left > 0 {
+        drain_new()
+        if pred() { return true }
+        sleep_ms(w, 20)
+        left = left - 1
+      }
+      drain_new()
+      pred()
+    }
+    worker.send(link_ui::Cmd::StartNewDeviceApproval("Sync Phone"))
+    debug_assert(wait_new(10000, fn() -> Bool {
+      let mut r = ""
+      rid_box.with_lock(fn(v : String) -> Unit { r = v })
+      r.length() > 0
+    }), "runtime emitted WaitingOldDevice")
+    let mut rid = ""
+    rid_box.with_lock(fn(v : String) -> Unit { rid = v })
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, noop).is_ok(), "old auto-challenge")
+    worker.send(link_ui::Cmd::PollDeviceApproval)
+    debug_assert(wait_new(10000, fn() -> Bool { new_sas_seen.load() == 1 }), "runtime phone revealed and emitted ShowingSas")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, noop).is_ok(), "old verifies C_new")
+    debug_assert(approve_device_approval_native(w, old_cfg, old_ctx, rid, noop).is_ok(), "old approves")
+    worker.send(link_ui::Cmd::PollDeviceApproval)
+    debug_assert(wait_new(10000, fn() -> Bool { awaiting_seen.load() == 1 }), "runtime phone emitted AwaitingNewConfirm")
+    // Clear profile/channel flags right before ConfirmNewDeviceEnterChat to prove confirm triggers sync.
+    profile_seen.store(0)
+    channel_seen.store(0)
+    worker.send(link_ui::Cmd::ConfirmNewDeviceEnterChat(rid))
+    debug_assert(wait_new(15000, fn() -> Bool {
+      done_seen.load() == 1 && profile_seen.load() == 1 && channel_seen.load() == 1
+    }), "ConfirmNewDeviceEnterChat must trigger sync emitting HydrateProfile and HydrateChannel")
+    handle.shutdown()
+    stop.store(1)
+    let _ = execute_relay_request(w, old_cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/quit", body_json: "" })
+  })
+  let _ = fs::remove_all(w, root)
+}
+
+test "device approval rejects second challenge after reveal and recovers lost reveal response" (w : World) {
+  let root = "/tmp/mlk-da-p0lock-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = da_rt_uuid(600)
+  let old_dev_id = da_rt_uuid(1)
+  let stop = AtomicInt::new(0)
+  let drop_rev = AtomicInt::new(0)
+  let swap_ch = AtomicInt::new(0)
+  let (old_home, genesis_entry, root_b64, _pko, _ol) = da_rt_seed_old_device(w, root, "http://127.0.0.1:1", uid, old_dev_id)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = da_rt_start_mock_relay(
+      w, s, uid, root_b64, genesis_entry, stop,
+      AtomicInt::new(0), AtomicInt::new(0), AtomicInt::new(0), AtomicInt::new(0), AtomicInt::new(0),
+      drop_reveal_resp_once=drop_rev,
+      swap_challenge_r_old=swap_ch,
+    )
+    da_rt_patch_url(w, old_home, url)
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let mk_phone = fn(tag : String, tok : String) -> (RelayConfig, DeviceApprovalCtx) {
+      let ph = join_path(root, tag)
+      let _ = ensure_private_dir(w, ph)
+      let _ = save_json_state(w, ph, "auth", json::Json::obj([
+        ("user_id", json::Json::str(uid)),
+        ("service_id", json::Json::str(svc)),
+        ("server", json::Json::str(url)),
+        ("session_token", json::Json::str(tok)),
+      ]))
+      (RelayConfig::{ base_url: url, session_token: tok, home_dir: ph, root_home_dir: root }, DeviceApprovalCtx::new())
+    }
+    let old_cfg = RelayConfig::{ base_url: url, session_token: "tok-old", home_dir: old_home, root_home_dir: root }
+    let old_ctx = DeviceApprovalCtx::new()
+    let noop = fn(_ev : link_ui::Ev) -> Unit {}
+    let old_sas_box : Mutex[String] = Mutex::new("")
+    let emit_old = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::ShowingSas(_, _, v, _)) => {
+          old_sas_box.update(fn(_ : String) -> String { v })
+        }
+        _ => ()
+      }
+    }
+
+    // 1. After `reveal` returns 200, a second `challenged` with altered r_old MUST fail with CommitmentMismatch.
+    let (c1, x1) = mk_phone("phone-lock1", "tok-l1")
+    let _rid1 = match start_new_device_approval_native(w, c1, x1, "Lock1", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "l1 challenge")
+    debug_assert(poll_device_approval_native(w, c1, x1, noop).is_ok(), "l1 reveal 200")
+    swap_ch.store(1)
+    let mismatch1 = AtomicInt::new(0)
+    let emit_m1 = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch)) => mismatch1.store(1)
+        _ => ()
+      }
+    }
+    debug_assert(poll_device_approval_native(w, c1, x1, emit_m1).is_err(), "second challenge after reveal must fail")
+    debug_assert(mismatch1.load() == 1 && !x1.has_active_new(), "emits CommitmentMismatch and clears state")
+    let _ = reject_device_approval_native(w, old_cfg, old_ctx, _rid1, false, noop)
+
+    // 2. After `reveal` returns 503 (response lost after server learned r_new), altered challenge MUST fail with CommitmentMismatch.
+    let (c2, x2) = mk_phone("phone-lock2", "tok-l2")
+    let _rid2 = match start_new_device_approval_native(w, c2, x2, "Lock2", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "l2 challenge")
+    drop_rev.store(1)
+    debug_assert(poll_device_approval_native(w, c2, x2, noop).is_err(), "l2 reveal 503 errs")
+    debug_assert(x2.has_active_new(), "l2 keeps locked challenge on 503")
+    swap_ch.store(1)
+    let mismatch2 = AtomicInt::new(0)
+    let emit_m2 = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch)) => mismatch2.store(1)
+        _ => ()
+      }
+    }
+    debug_assert(poll_device_approval_native(w, c2, x2, emit_m2).is_err(), "altered challenge after 503 reveal must fail")
+    debug_assert(mismatch2.load() == 1 && !x2.has_active_new(), "emits CommitmentMismatch and clears after 503 reveal")
+    let _ = reject_device_approval_native(w, old_cfg, old_ctx, _rid2, false, noop)
+
+    // 3. After `reveal` is stored on server and responds 503, next poll seeing matching `revealed` recovers SAS cleanly.
+    let (c3, x3) = mk_phone("phone-lock3", "tok-l3")
+    let _rid3 = match start_new_device_approval_native(w, c3, x3, "Lock3", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "l3 challenge")
+    drop_rev.store(1)
+    debug_assert(poll_device_approval_native(w, c3, x3, noop).is_err(), "l3 reveal 503 lost response")
+    let rec_sas_box : Mutex[String] = Mutex::new("")
+    let emit_rec = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::ShowingSas(_, _, v, _)) => {
+          rec_sas_box.update(fn(_ : String) -> String { v })
+        }
+        _ => ()
+      }
+    }
+    debug_assert(poll_device_approval_native(w, c3, x3, emit_rec).is_ok(), "l3 recovers revealed state")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "l3 old shows SAS")
+    let mut rec_sas = ""
+    let mut old_sas = ""
+    rec_sas_box.with_lock(fn(v : String) -> Unit { rec_sas = v })
+    old_sas_box.with_lock(fn(v : String) -> Unit { old_sas = v })
+    debug_assert(rec_sas.length() == 6 && rec_sas == old_sas, "recovered phone SAS matches old device SAS")
+    let _ = reject_device_approval_native(w, old_cfg, old_ctx, _rid3, false, noop)
+
+    stop.store(1)
+    let _ = execute_relay_request(w, old_cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/quit", body_json: "" })
+  })
+  let _ = fs::remove_all(w, root)
+}
+
+test "device approval cancels cleanly, handles 2-desktop race, rejects tampered commitment, and blocks not_me 24h" (w : World) {
+  let root = "/tmp/mlk-da-sec-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = da_rt_uuid(200)
+  let old_dev_id = da_rt_uuid(1)
+  let stop = AtomicInt::new(0)
+  let fail_chunk_once = AtomicInt::new(0)
+  let tamper_reveal = AtomicInt::new(1)
+  let chunk_dls = AtomicInt::new(0)
+  let offline_once = AtomicInt::new(0)
+  let race_conflict = AtomicInt::new(0)
+  let (old_home, genesis_entry, root_b64, _pko, _ol) = da_rt_seed_old_device(w, root, "http://127.0.0.1:1", uid, old_dev_id)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = da_rt_start_mock_relay(w, s, uid, root_b64, genesis_entry, stop, fail_chunk_once, tamper_reveal, chunk_dls, offline_once, race_conflict)
+    da_rt_patch_url(w, old_home, url)
+    let new_home = join_path(root, "new-phone")
+    let _ = ensure_private_dir(w, new_home)
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = save_json_state(w, new_home, "auth", json::Json::obj([
+      ("user_id", json::Json::str(uid)),
+      ("service_id", json::Json::str(svc)),
+      ("server", json::Json::str(url)),
+      ("session_token", json::Json::str("tok-new")),
+    ]))
+
+    let old_cfg = RelayConfig::{ base_url: url, session_token: "tok-old", home_dir: old_home, root_home_dir: root }
+    let new_cfg = RelayConfig::{ base_url: url, session_token: "tok-new", home_dir: new_home, root_home_dir: root }
+    let old_ctx = DeviceApprovalCtx::new()
+    let new_ctx = DeviceApprovalCtx::new()
+
+    let saw_sas = AtomicInt::new(0)
+    let saw_mismatch = AtomicInt::new(0)
+    let saw_idle = AtomicInt::new(0)
+    let saw_failed = AtomicInt::new(0)
+    let emit_old = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::ShowingSas(_, _, _, _)) => saw_sas.store(1)
+        link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch)) => {
+          saw_mismatch.store(1); saw_failed.store(1)
+        }
+        link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::Failed(_)) => saw_failed.store(1)
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Idle) => saw_idle.store(1)
+        _ => ()
+      }
+    }
+    let noop = fn(_ev : link_ui::Ev) -> Unit {}
+
+    // 1. Tampered commitment fails with typed CommitmentMismatch and never shows SAS.
+    let rid = match start_new_device_approval_native(w, new_cfg, new_ctx, "Attacker Phone", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(challenge_device_approval_native(w, old_cfg, old_ctx, rid, emit_old).is_ok(), "challenge ok")
+    debug_assert(poll_device_approval_native(w, new_cfg, new_ctx, noop).is_ok(), "new reveal ok")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_err(), "tampered commitment MUST fail on old device")
+    debug_assert(saw_sas.load() == 0 && saw_mismatch.load() == 1, "must NOT show SAS on commitment mismatch")
+    // Phone hears the rejection push/poll and clears its pending request before starting the next scenario.
+    debug_assert(poll_device_approval_native(w, new_cfg, new_ctx, noop).is_ok(), "new device observes rejected state")
+    debug_assert(!new_ctx.has_active_new(), "new device clears pending request after rejection")
+
+    // 2. Idle device background WS poll while offline emits nothing.
+    offline_once.store(1)
+    saw_failed.store(0)
+    let _ = poll_device_approval_native(w, old_cfg, old_ctx, emit_old, emit_idle_err=false)
+    debug_assert(saw_failed.load() == 0, "background offline poll on idle device emits no error")
+
+    // 3. Phone cancel withdraws on server and clears old device popup + releases 1-active guard slot.
+    tamper_reveal.store(0)
+    let rid_c = match start_new_device_approval_native(w, new_cfg, new_ctx, "Cancel Phone", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "old auto-challenge ok")
+    saw_idle.store(0)
+    debug_assert(cancel_device_approval_native(w, new_cfg, new_ctx, false, noop).is_ok(), "phone cancel ok")
+    let _ = handle_ws_event_frame_native(w, old_cfg, "{\"v\":1,\"type\":\"device_approval_cancelled\",\"request_id\":\"" + rid_c + "\"}", emit_old, da_ctx_opt=Some(old_ctx))
+    debug_assert(saw_idle.load() == 1, "old device emits Idle on device_approval_cancelled")
+    let g_after_cancel = match load_device_approval_guard_native(w, old_home) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(g_after_cancel.active_request_id.is_none(), "cancel releases local 1-active guard slot")
+
+    // 4. Two-desktop challenge race (409 approval_in_progress) stands down silently without emitting Failed.
+    let rid_r = match start_new_device_approval_native(w, new_cfg, new_ctx, "Race Phone", noop) { Ok(v) => v; Err(e) => panic(e) }
+    race_conflict.store(1)
+    saw_failed.store(0)
+    debug_assert(challenge_device_approval_native(w, old_cfg, old_ctx, rid_r, emit_old).is_ok(), "losing race returns Ok quietly")
+    debug_assert(saw_failed.load() == 0, "losing race must NOT emit Failed")
+    let _ = cancel_device_approval_native(w, new_cfg, new_ctx, false, noop)
+
+    // 5. `not_me` 24h block persists across reload using requester_session_id (blocks fresh device_id on same session).
+    let rid2 = match start_new_device_approval_native(w, new_cfg, new_ctx, "Phone B", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(reject_device_approval_native(w, old_cfg, old_ctx, rid2, true, emit_old).is_ok(), "not_me ok")
+    let mut new_saw_blocked = false
+    let emit_new_chk = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Blocked)) => new_saw_blocked = true
+        _ => ()
+      }
+    }
+    debug_assert(poll_device_approval_native(w, new_cfg, new_ctx, emit_new_chk).is_ok(), "new sees not_me")
+    debug_assert(new_saw_blocked, "not_me emits Failed(Blocked) on new device")
+    let g_reloaded = match load_device_approval_guard_native(w, old_home) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(g_reloaded.blocked_devices.length() == 1, "24h block persisted in 0600 device_approval_guard.json")
+    // Restarting Phone B with a brand-new device_id on the SAME session MUST still be blocked by old guard.
+    let rid2_retry = match start_new_device_approval_native(w, new_cfg, new_ctx, "Phone B Restarted", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(rid2_retry != rid2, "restarted phone created new request")
+    debug_assert(challenge_device_approval_native(w, old_cfg, old_ctx, rid2_retry, emit_old).is_err(), "same session retry blocked by old guard")
+    let _ = cancel_device_approval_native(w, new_cfg, new_ctx, false, noop)
+
+    // 6. Regular reject emits Failed(Rejected) (distinct from Blocked).
+    let other_new_home = join_path(root, "other-session-phone")
+    let _ = ensure_private_dir(w, other_new_home)
+    let _ = save_json_state(w, other_new_home, "auth", json::Json::obj([
+      ("user_id", json::Json::str(uid)),
+      ("service_id", json::Json::str(svc)),
+      ("server", json::Json::str(url)),
+      ("session_token", json::Json::str("tok-other-sess")),
+    ]))
+    let other_cfg = RelayConfig::{ base_url: url, session_token: "tok-other-sess", home_dir: other_new_home, root_home_dir: root }
+    let other_ctx = DeviceApprovalCtx::new()
+    let rid3 = match start_new_device_approval_native(w, other_cfg, other_ctx, "Phone C", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(reject_device_approval_native(w, old_cfg, old_ctx, rid3, false, emit_old).is_ok(), "regular reject ok")
+    let mut new_saw_rejected = false
+    let emit_other_chk = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Rejected)) => new_saw_rejected = true
+        _ => ()
+      }
+    }
+    debug_assert(poll_device_approval_native(w, other_cfg, other_ctx, emit_other_chk).is_ok(), "new sees reject")
+    debug_assert(new_saw_rejected, "regular reject emits Failed(Rejected)")
+
+    stop.store(1)
+    let _ = execute_relay_request(w, old_cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/quit", body_json: "" })
+  })
+  let _ = fs::remove_all(w, root)
+}
+
+test "device approval start is idempotent, RefreshAll re-emits, expiry fires locally, and error paths emit Failed" (w : World) {
+  let root = "/tmp/mlk-da-ux-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = da_rt_uuid(300)
+  let old_dev_id = da_rt_uuid(1)
+  let stop = AtomicInt::new(0)
+  let fail_chunk_once = AtomicInt::new(0)
+  let tamper_reveal = AtomicInt::new(0)
+  let chunk_dls = AtomicInt::new(0)
+  let offline_once = AtomicInt::new(0)
+  let race_conflict = AtomicInt::new(0)
+  let (old_home, genesis_entry, root_b64, _pko, _ol) = da_rt_seed_old_device(w, root, "http://127.0.0.1:1", uid, old_dev_id)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = da_rt_start_mock_relay(w, s, uid, root_b64, genesis_entry, stop, fail_chunk_once, tamper_reveal, chunk_dls, offline_once, race_conflict)
+    da_rt_patch_url(w, old_home, url)
+    let new_home = join_path(root, "new-phone")
+    let _ = ensure_private_dir(w, new_home)
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let _ = save_json_state(w, new_home, "auth", json::Json::obj([
+      ("user_id", json::Json::str(uid)),
+      ("service_id", json::Json::str(svc)),
+      ("server", json::Json::str(url)),
+      ("session_token", json::Json::str("tok-new")),
+    ]))
+    let old_cfg = RelayConfig::{ base_url: url, session_token: "tok-old", home_dir: old_home, root_home_dir: root }
+    let new_cfg = RelayConfig::{ base_url: url, session_token: "tok-new", home_dir: new_home, root_home_dir: root }
+    let old_ctx = DeviceApprovalCtx::new()
+    let new_ctx = DeviceApprovalCtx::new()
+
+    let events_new = AtomicInt::new(0)
+    let expired_new = AtomicInt::new(0)
+    let failed_other_new = AtomicInt::new(0)
+    let emit_new = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::WaitingOldDevice(_, _)) => {
+          let _ = events_new.fetch_add(1)
+        }
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Expired)) => {
+          expired_new.store(1)
+        }
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other)) => {
+          failed_other_new.store(1)
+        }
+        _ => ()
+      }
+    }
+
+    let events_old = AtomicInt::new(0)
+    let expired_old = AtomicInt::new(0)
+    let failed_other_old = AtomicInt::new(0)
+    let emit_old = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::ShowingSas(_, _, _, _)) => {
+          let _ = events_old.fetch_add(1)
+        }
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Expired)) => {
+          expired_old.store(1)
+        }
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other)) => {
+          failed_other_old.store(1)
+        }
+        _ => ()
+      }
+    }
+
+    // Idle reemit emits nothing.
+    debug_assert(!reemit_device_approval_phase_native(w, old_home, old_ctx, emit_old), "idle old reemit false")
+    debug_assert(!reemit_device_approval_phase_native(w, new_home, new_ctx, emit_new), "idle new reemit false")
+
+    // Calling approve/confirm when not ready emits Failed(Other) rather than hanging.
+    debug_assert(approve_device_approval_native(w, old_cfg, old_ctx, "missing", emit_old).is_err(), "approve not ready errors")
+    debug_assert(failed_other_old.load() == 1, "approve not ready emits Failed(Other)")
+    debug_assert(confirm_new_device_enter_chat_native(w, new_cfg, new_ctx, "missing", emit_new).is_err(), "confirm not ready errors")
+    debug_assert(failed_other_new.load() == 1, "confirm not ready emits Failed(Other)")
+
+    // StartNewDeviceApproval is idempotent while active and non-expired.
+    let rid1 = match start_new_device_approval_native(w, new_cfg, new_ctx, "Phone 1", emit_new) { Ok(v) => v; Err(e) => panic(e) }
+    let rid2 = match start_new_device_approval_native(w, new_cfg, new_ctx, "Phone 1", emit_new) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(rid1 == rid2, "repeated StartNewDeviceApproval must reuse active request_id")
+    debug_assert(events_new.load() == 2, "repeated start re-emits WaitingOldDevice")
+
+    // RefreshAll re-emits active new-device state from memory.
+    debug_assert(reemit_device_approval_phase_native(w, new_home, new_ctx, emit_new), "active new reemit true")
+    debug_assert(events_new.load() == 3, "reemit emits WaitingOldDevice")
+
+    // Drive old device to ShowingSas, then verify RefreshAll re-emits ShowingSas from memory.
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "old auto-challenge")
+    debug_assert(poll_device_approval_native(w, new_cfg, new_ctx, emit_new).is_ok(), "new reveal")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "old shows sas")
+    debug_assert(events_old.load() == 1, "old showed sas once")
+    debug_assert(reemit_device_approval_phase_native(w, old_home, old_ctx, emit_old), "active old reemit true")
+    debug_assert(events_old.load() == 2, "old RefreshAll re-emits ShowingSas")
+
+    // Local expiry emits Failed(Expired) on both sides without network calls and frees old guard slot.
+    let past_ms = clock_now_ms(w) - 1000L
+    new_ctx.mu.with_lock(fn(st : DeviceApprovalStateMem) -> Unit {
+      match st.new_pending { Some(m) => st.new_pending = Some(NewDeviceApprovalMem::{ ..m, expires_at_ms: past_ms }); None => () }
+    })
+    old_ctx.mu.with_lock(fn(st : DeviceApprovalStateMem) -> Unit {
+      match st.old_active { Some(m) => st.old_active = Some(OldDeviceApprovalMem::{ ..m, expires_at_ms: past_ms }); None => () }
+    })
+    debug_assert(check_device_approval_expiry_native(w, new_home, new_ctx, emit_new), "new expiry fires")
+    debug_assert(expired_new.load() == 1 && !new_ctx.has_active_new(), "new emits Failed(Expired) and clears")
+    debug_assert(check_device_approval_expiry_native(w, old_home, old_ctx, emit_old), "old expiry fires")
+    debug_assert(expired_old.load() == 1 && !old_ctx.has_active_any(), "old emits Failed(Expired) and clears")
+    let g_exp = match load_device_approval_guard_native(w, old_home) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(g_exp.active_request_id.is_none(), "expiry frees old local 1-active guard slot")
+
+    // After expiry, StartNewDeviceApproval creates a fresh request_id.
+    let rid3 = match start_new_device_approval_native(w, new_cfg, new_ctx, "Phone 1", emit_new) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(rid3 != rid1, "post-expiry start creates fresh request_id")
+    let _ = cancel_device_approval_native(w, new_cfg, new_ctx, false, emit_new)
+
+    stop.store(1)
+    let _ = execute_relay_request(w, old_cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/quit", body_json: "" })
+  })
+  let _ = fs::remove_all(w, root)
+}
+
+test "device approval handles digits differ mid-transfer, after approve, fake server, races, and P1 checks" (w : World) {
+  let root = "/tmp/mlk-da-differs-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = da_rt_uuid(400)
+  let old_dev_id = da_rt_uuid(1)
+  let stop = AtomicInt::new(0)
+  let fail_chunk_once = AtomicInt::new(0)
+  let tamper_reveal = AtomicInt::new(0)
+  let chunk_dls = AtomicInt::new(0)
+  let offline_once = AtomicInt::new(0)
+  let race_conflict = AtomicInt::new(0)
+  let swap_approver = AtomicInt::new(0)
+  let fail_dev_add = AtomicInt::new(0)
+  let force_cancel_approve = AtomicInt::new(0)
+  let kc_adds = AtomicInt::new(0)
+  let (old_home, genesis_entry, root_b64, _pko, _ol) = da_rt_seed_old_device(w, root, "http://127.0.0.1:1", uid, old_dev_id)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = da_rt_start_mock_relay(
+      w, s, uid, root_b64, genesis_entry, stop, fail_chunk_once, tamper_reveal, chunk_dls, offline_once, race_conflict,
+      swap_approver_on_approved=swap_approver,
+      fail_device_add=fail_dev_add,
+      force_cancel_before_approve=force_cancel_approve,
+      kc_add_count=kc_adds,
+    )
+    da_rt_patch_url(w, old_home, url)
+    da_rt_seed_large_history_and_pins(w, old_home)
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let mk_phone = fn(tag : String, tok : String) -> (String, RelayConfig, DeviceApprovalCtx) {
+      let ph = join_path(root, tag)
+      let _ = ensure_private_dir(w, ph)
+      let _ = save_json_state(w, ph, "auth", json::Json::obj([
+        ("user_id", json::Json::str(uid)),
+        ("service_id", json::Json::str(svc)),
+        ("server", json::Json::str(url)),
+        ("session_token", json::Json::str(tok)),
+      ]))
+      (ph, RelayConfig::{ base_url: url, session_token: tok, home_dir: ph, root_home_dir: root }, DeviceApprovalCtx::new())
+    }
+    let old_cfg = RelayConfig::{ base_url: url, session_token: "tok-old", home_dir: old_home, root_home_dir: root }
+    let old_ctx = DeviceApprovalCtx::new()
+    let old_digits_differ = AtomicInt::new(0)
+    let old_digits_differ_after = AtomicInt::new(0)
+    let old_done = AtomicInt::new(0)
+    let old_sas_box : Mutex[String] = Mutex::new("")
+    let emit_old = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::ShowingSas(_, _, v, _)) => {
+          old_sas_box.update(fn(_ : String) -> String { v })
+        }
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::DigitsDiffer)) => {
+          let _ = old_digits_differ.fetch_add(1)
+        }
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::DigitsDifferAfterApprove)) => {
+          let _ = old_digits_differ_after.fetch_add(1)
+        }
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Done(_)) => {
+          let _ = old_done.fetch_add(1)
+        }
+        _ => ()
+      }
+    }
+    let noop = fn(_ev : link_ui::Ev) -> Unit {}
+
+    // Case A: `differs=true` mid-transfer stops before `device.add` / `approve` and emits DigitsDiffer.
+    let (_p1, c1, x1) = mk_phone("phone-mid", "tok-p1")
+    fail_chunk_once.store(2)
+    let rid_mid = match start_new_device_approval_native(w, c1, x1, "Mid Phone", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "mid auto-challenge")
+    debug_assert(poll_device_approval_native(w, c1, x1, noop).is_ok(), "mid reveal")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "mid old sas")
+    debug_assert(approve_device_approval_native(w, old_cfg, old_ctx, rid_mid, emit_old).is_err(), "mid chunk 1 pauses")
+    let adds_before = kc_adds.load()
+    debug_assert(cancel_device_approval_native(w, c1, x1, true, noop).is_ok(), "mid differs cancel ok")
+    let _ = handle_ws_event_frame_native(w, old_cfg, "{\"v\":1,\"type\":\"device_approval_cancelled\",\"request_id\":\"" + rid_mid + "\",\"reason\":\"differs\"}", emit_old, da_ctx_opt=Some(old_ctx))
+    debug_assert(old_digits_differ.load() == 1 && old_digits_differ_after.load() == 0, "old emits DigitsDiffer (not AfterApprove) on mid-transfer differs")
+    debug_assert(kc_adds.load() == adds_before && !old_ctx.has_active_any(), "stopped before device.add and cleared")
+
+    // Case B: Simultaneous `differs` arriving after `device.add` sent and before `approve` commits emits DigitsDifferAfterApprove.
+    let (_p2, c2, x2) = mk_phone("phone-race", "tok-p2")
+    let rid_race = match start_new_device_approval_native(w, c2, x2, "Race Approve", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "race challenge")
+    debug_assert(poll_device_approval_native(w, c2, x2, noop).is_ok(), "race reveal")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "race sas")
+    force_cancel_approve.store(1)
+    let adds_race = kc_adds.load()
+    let _ = approve_device_approval_native(w, old_cfg, old_ctx, rid_race, emit_old)
+    debug_assert(old_digits_differ.load() == 1 && old_digits_differ_after.load() == 1 && old_done.load() == 0, "approve after device.add loses race to differs and emits DigitsDifferAfterApprove")
+    debug_assert(kc_adds.load() >= adds_race, "race handled without hanging")
+
+    // Case C: Normal cancel after `approve` emits AlreadyApproved; `differs=true` in `AwaitingNewConfirm`
+    // leaves zero identity/channel files and triggers DigitsDiffer on real old device holding `old_last_done_id`,
+    // AND does not starve a subsequent pending phone.
+    let (p3, c3, x3) = mk_phone("phone-after", "tok-p3")
+    let rid_after = match start_new_device_approval_native(w, c3, x3, "After Approve", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "after challenge")
+    debug_assert(poll_device_approval_native(w, c3, x3, noop).is_ok(), "after reveal")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "after sas")
+    debug_assert(approve_device_approval_native(w, old_cfg, old_ctx, rid_after, emit_old).is_ok(), "after approve ok")
+    debug_assert(old_done.load() == 1, "old reached Done and holds old_last_done_id")
+    // Verify a pending phone is NOT starved while `old_last_done_id` is still approved.
+    let (_p4, c4, x4) = mk_phone("phone-next", "tok-p4")
+    let rid_next = match start_new_device_approval_native(w, c4, x4, "Next Phone", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "old polls done_id and still picks up /current")
+    debug_assert(old_ctx.has_active_any(), "next pending phone not starved by old_last_done_id")
+    let _ = cancel_device_approval_native(w, c4, x4, false, noop)
+    let _ = handle_ws_event_frame_native(w, old_cfg, "{\"v\":1,\"type\":\"device_approval_cancelled\",\"request_id\":\"" + rid_next + "\",\"reason\":\"cancelled\"}", emit_old, da_ctx_opt=Some(old_ctx))
+
+    // Re-run approved flow for normal cancel -> AlreadyApproved.
+    let (p5, c5, x5) = mk_phone("phone-already", "tok-p5")
+    let rid_already = match start_new_device_approval_native(w, c5, x5, "Already Approved", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "already challenge")
+    debug_assert(poll_device_approval_native(w, c5, x5, noop).is_ok(), "already reveal")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "already sas")
+    debug_assert(approve_device_approval_native(w, old_cfg, old_ctx, rid_already, emit_old).is_ok(), "already approve")
+    debug_assert(poll_device_approval_native(w, c5, x5, noop).is_ok(), "already new sees AwaitingNewConfirm")
+    let saw_already = AtomicInt::new(0)
+    let emit_already = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::AlreadyApproved)) => saw_already.store(1)
+        _ => ()
+      }
+    }
+    debug_assert(cancel_device_approval_native(w, c5, x5, false, emit_already).is_ok(), "normal cancel on approved returns Ok")
+    debug_assert(saw_already.load() == 1 && !fs_exists(w, state_file_path(p5, "identity")), "emits AlreadyApproved without writing identity")
+    let _ = p3
+    let _ = rid_after
+    stop.store(1)
+    let _ = execute_relay_request(w, old_cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/quit", body_json: "" })
+  })
+  let _ = fs::remove_all(w, root)
+}
+
+test "device approval rejects differs after approve, swapped approver, device.add failure, and fake server SAS" (w : World) {
+  let root = "/tmp/mlk-da-p1-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = da_rt_uuid(500)
+  let old_dev_id = da_rt_uuid(1)
+  let stop = AtomicInt::new(0)
+  let fail_chunk_once = AtomicInt::new(0)
+  let tamper_reveal = AtomicInt::new(0)
+  let chunk_dls = AtomicInt::new(0)
+  let offline_once = AtomicInt::new(0)
+  let race_conflict = AtomicInt::new(0)
+  let swap_approver = AtomicInt::new(0)
+  let fail_dev_add = AtomicInt::new(0)
+  let force_cancel_approve = AtomicInt::new(0)
+  let kc_adds = AtomicInt::new(0)
+  let (old_home, genesis_entry, root_b64, _pko, _ol) = da_rt_seed_old_device(w, root, "http://127.0.0.1:1", uid, old_dev_id)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = da_rt_start_mock_relay(
+      w, s, uid, root_b64, genesis_entry, stop, fail_chunk_once, tamper_reveal, chunk_dls, offline_once, race_conflict,
+      swap_approver_on_approved=swap_approver,
+      fail_device_add=fail_dev_add,
+      force_cancel_before_approve=force_cancel_approve,
+      kc_add_count=kc_adds,
+    )
+    da_rt_patch_url(w, old_home, url)
+    da_rt_seed_large_history_and_pins(w, old_home)
+    let svc = match service_id_for_server_native(url) { Ok(v) => v; Err(e) => panic(e) }
+    let mk_phone = fn(tag : String, tok : String) -> (String, RelayConfig, DeviceApprovalCtx) {
+      let ph = join_path(root, tag)
+      let _ = ensure_private_dir(w, ph)
+      let _ = save_json_state(w, ph, "auth", json::Json::obj([
+        ("user_id", json::Json::str(uid)),
+        ("service_id", json::Json::str(svc)),
+        ("server", json::Json::str(url)),
+        ("session_token", json::Json::str(tok)),
+      ]))
+      (ph, RelayConfig::{ base_url: url, session_token: tok, home_dir: ph, root_home_dir: root }, DeviceApprovalCtx::new())
+    }
+    let old_cfg = RelayConfig::{ base_url: url, session_token: "tok-old", home_dir: old_home, root_home_dir: root }
+    let old_ctx = DeviceApprovalCtx::new()
+    let old_digits_differ_after = AtomicInt::new(0)
+    let old_sas_box : Mutex[String] = Mutex::new("")
+    let emit_old = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::ShowingSas(_, _, v, _)) => {
+          old_sas_box.update(fn(_ : String) -> String { v })
+        }
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::DigitsDifferAfterApprove)) => {
+          let _ = old_digits_differ_after.fetch_add(1)
+        }
+        _ => ()
+      }
+    }
+    let noop = fn(_ev : link_ui::Ev) -> Unit {}
+    let (_p3, c3, x3) = mk_phone("phone-real-side", "tok-p3b")
+
+    // Case C2: `differs=true` in `AwaitingNewConfirm` leaves zero identity/channel files and triggers DigitsDifferAfterApprove on real old device holding `old_last_done_id`.
+    let (_p6, c6, x6) = mk_phone("phone-final-diff", "tok-p6")
+    let rid_fd = match start_new_device_approval_native(w, c6, x6, "Final Diff", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "fd challenge")
+    debug_assert(poll_device_approval_native(w, c6, x6, noop).is_ok(), "fd reveal")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "fd sas")
+    debug_assert(approve_device_approval_native(w, old_cfg, old_ctx, rid_fd, emit_old).is_ok(), "fd approve")
+    debug_assert(poll_device_approval_native(w, c6, x6, noop).is_ok(), "fd new AwaitingNewConfirm")
+    let before_fd = old_digits_differ_after.load()
+    debug_assert(cancel_device_approval_native(w, c6, x6, true, noop).is_ok(), "fd differs ok")
+    debug_assert(!fs_exists(w, state_file_path(_p6, "identity")) && !fs_exists(w, state_file_path(_p6, "channel_ch-0")), "differs leaves zero identity or channel keys")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "old polls done_id and sees differs")
+    debug_assert(old_digits_differ_after.load() == before_fd + 1, "old holding old_last_done_id emits DigitsDifferAfterApprove")
+
+    // Case D: P1 #5 swapped old_device_id at `approved` rejected with CommitmentMismatch.
+    let (p7, c7, x7) = mk_phone("phone-swap", "tok-p7")
+    let _rid_sw = match start_new_device_approval_native(w, c7, x7, "Swap Phone", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "sw challenge")
+    debug_assert(poll_device_approval_native(w, c7, x7, noop).is_ok(), "sw reveal")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "sw sas")
+    debug_assert(approve_device_approval_native(w, old_cfg, old_ctx, _rid_sw, emit_old).is_ok(), "sw approve")
+    swap_approver.store(1)
+    let saw_swap_mismatch = AtomicInt::new(0)
+    let emit_sw = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(_, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch)) => saw_swap_mismatch.store(1)
+        _ => ()
+      }
+    }
+    debug_assert(poll_device_approval_native(w, c7, x7, emit_sw).is_err(), "swapped approver MUST fail")
+    debug_assert(saw_swap_mismatch.load() == 1 && !fs_exists(w, state_file_path(p7, "identity")), "swapped approver emits CommitmentMismatch")
+
+    // Case E: P1 #6 non-transient `device.add` failure releases old local 1-active guard slot.
+    let (_p8, c8, x8) = mk_phone("phone-addfail", "tok-p8")
+    let rid_af = match start_new_device_approval_native(w, c8, x8, "AddFail Phone", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "af challenge")
+    debug_assert(poll_device_approval_native(w, c8, x8, noop).is_ok(), "af reveal")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "af sas")
+    fail_dev_add.store(1)
+    debug_assert(approve_device_approval_native(w, old_cfg, old_ctx, rid_af, emit_old).is_err(), "device.add failure errs")
+    let g_af = match load_device_approval_guard_native(w, old_home) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(g_af.active_request_id.is_none() && !old_ctx.has_active_any(), "non-transient device.add failure frees guard slot")
+
+    // Case F: Fake server hands phone a fake keychain & fake desktop signature -> different 6-digit SAS,
+    // and cancelling with `differs=true` leaves zero identity/channel files on phone.
+    let fake_stop = AtomicInt::new(0)
+    let fake_dev_id = da_rt_uuid(77)
+    let (fake_home, fake_genesis, fake_root_b64, _fpk, _flbl) = da_rt_seed_old_device(w, root, "http://127.0.0.1:1", uid, fake_dev_id)
+    let (_fp, fake_url) = da_rt_start_mock_relay(
+      w, s, uid, fake_root_b64, fake_genesis, fake_stop,
+      AtomicInt::new(0), AtomicInt::new(0), AtomicInt::new(0), AtomicInt::new(0), AtomicInt::new(0),
+      mock_old_dev_id=fake_dev_id,
+    )
+    da_rt_patch_url(w, fake_home, fake_url)
+    let fake_old_cfg = RelayConfig::{ base_url: fake_url, session_token: "tok-fake-old", home_dir: fake_home, root_home_dir: root }
+    let fake_old_ctx = DeviceApprovalCtx::new()
+    let (pf, cf, xf) = mk_phone("phone-mitm", "tok-mitm")
+    let fake_phone_cfg = RelayConfig::{ base_url: fake_url, session_token: "tok-mitm", home_dir: pf, root_home_dir: root }
+    let real_sas_seen = AtomicInt::new(0)
+    let mut fake_phone_sas = ""
+    let emit_mitm_phone = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::DeviceApprovalUpdated(link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::ShowingSas(_, _, v, _)) => fake_phone_sas = v
+        _ => ()
+      }
+    }
+    let _ = cf
+    let rid_real = match start_new_device_approval_native(w, c3, x3, "Real Side", noop) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "real challenge")
+    debug_assert(poll_device_approval_native(w, c3, x3, noop).is_ok(), "real reveal")
+    debug_assert(poll_device_approval_native(w, old_cfg, old_ctx, emit_old).is_ok(), "real sas")
+    let mut real_sas = ""
+    old_sas_box.with_lock(fn(v : String) -> Unit { real_sas = v })
+    if real_sas.length() == 6 { real_sas_seen.store(1) }
+    let rid_fake = match start_new_device_approval_native(w, fake_phone_cfg, xf, "MITM Phone", emit_mitm_phone) { Ok(v) => v; Err(e) => panic(e) }
+    debug_assert(poll_device_approval_native(w, fake_old_cfg, fake_old_ctx, noop).is_ok(), "fake challenge")
+    debug_assert(poll_device_approval_native(w, fake_phone_cfg, xf, emit_mitm_phone).is_ok(), "fake reveal")
+    debug_assert(poll_device_approval_native(w, fake_old_cfg, fake_old_ctx, noop).is_ok(), "fake sas")
+    debug_assert(approve_device_approval_native(w, fake_old_cfg, fake_old_ctx, rid_fake, noop).is_ok(), "fake approve")
+    debug_assert(poll_device_approval_native(w, fake_phone_cfg, xf, emit_mitm_phone).is_ok(), "fake phone enters AwaitingNewConfirm")
+    debug_assert(real_sas_seen.load() == 1 && fake_phone_sas.length() == 6 && fake_phone_sas != real_sas, "fake server produces different 6-digit SAS")
+    debug_assert(cancel_device_approval_native(w, fake_phone_cfg, xf, true, emit_mitm_phone).is_ok(), "fake phone cancels with differs=true")
+    debug_assert(!fs_exists(w, state_file_path(pf, "identity")) && !fs_exists(w, state_file_path(pf, "channel_ch-0")), "fake phone retains zero identity or channel keys")
+    let _ = cancel_device_approval_native(w, c3, x3, false, noop)
+    let _ = rid_real
+
+    fake_stop.store(1)
+    let _ = execute_relay_request(w, fake_old_cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/quit", body_json: "" })
+    stop.store(1)
+    let _ = execute_relay_request(w, old_cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/quit", body_json: "" })
+  })
+  let _ = fs::remove_all(w, root)
+}
+

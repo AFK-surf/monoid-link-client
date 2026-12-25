@@ -323,6 +323,7 @@ pub struct LinkRuntimeHandle {
   grace_wake : Channel[Int]
   recent_ws_waits : Mutex[Array[Int]]
   channels_ver : AtomicInt
+  da_ctx : DeviceApprovalCtx
   emit_ev_fn : (link_ui::Ev) -> Unit
   make_challenge_fn : () -> Option[(String, String)]
   pub embedded_in_monoid : Bool
@@ -574,6 +575,7 @@ pub fn LinkRuntimeHandle::notify_host_account_changed(
     changed = true
     // (asked by whoever was here before, not by who is now)
     forget_asked_again_native(self.root_home_dir)
+    self.da_ctx.clear()
     next_gen = advance_account_gen_locked(
       self.account_gen,
       Some(self.conn_sync),
@@ -809,6 +811,11 @@ fn load_boot_config_internal_native(
         fault = BootFault::AccountFile(e)
         token = ""
       }
+    }
+  } else if active_home_dir.length() > 0 {
+    match settle_device_approval_import_native(world, active_home_dir) {
+      Ok(_) => ()
+      Err(e) => fault = BootFault::AccountFile(e)
     }
   }
   let cfg = RelayConfig::{
@@ -1233,6 +1240,7 @@ pub fn start_link_plugin_runtime(
   })
   let cmd_queue : Mutex[Array[CmdTask]] = Mutex::new([])
   let cmd_wake : Channel[Int] = Channel::new(1)
+  let da_ctx = DeviceApprovalCtx::new()
   let ws_stop = AtomicInt::new(0)
   let state_mu : Mutex[Int] = Mutex::new(0)
   let cmd_exec_mu : Mutex[Int] = Mutex::new(0)
@@ -1363,6 +1371,7 @@ pub fn start_link_plugin_runtime(
     grace_wake: grace_wake,
     recent_ws_waits: recent_ws_waits,
     channels_ver: channels_ver,
+    da_ctx: da_ctx,
     emit_ev_fn: emit_ev_fn,
     make_challenge_fn: make_challenge_fn,
     embedded_in_monoid: embedded,
@@ -1731,6 +1740,7 @@ pub fn start_link_plugin_runtime(
               true,
             )
             // Invalidate every queued command and pending by-link action immediately, keeping prior SwitchAccount logouts.
+            da_ctx.clear()
             clear_non_switch_cmd_queue(cmd_queue)
             by_link_queue.update(fn(_q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] { [] })
           })
@@ -2062,6 +2072,7 @@ pub fn start_link_plugin_runtime(
             continue
           }
           exec_refresh_all_native(world, rctx, false, emit)
+          let _ = reemit_device_approval_phase_native(world, cur_home, da_ctx, emit)
           continue
         }
         _ => ()
@@ -2211,6 +2222,7 @@ pub fn start_link_plugin_runtime(
                   return ()
                 }
                 forget_asked_again_native(root_home_dir)
+                da_ctx.clear()
                 boot_held.store(0)
                 let _ = identity_prep_set_and_drain(world, gate, prep_box, next_gen, -1, link_ui::IdentityPrepState::Idle, false, emit)
                 let _ = emit_if_current_gen(world, gate, next_gen, link_ui::Ev::OneTimeRecoveryCode(""), emit)
@@ -2243,6 +2255,44 @@ pub fn start_link_plugin_runtime(
             }
             let _ = emit_if_current_gen(world, gate, cur_gen, ev, emit)
           }
+        }
+        let cur_da_cfg = RelayConfig::{ base_url: cur_url, session_token: cur_tok, home_dir: cur_home, root_home_dir: root_home_dir }
+        da_ctx.bind_owner(load_auth_user_id_native(world, cur_home), cur_home, cur_gen)
+        match cmd {
+          link_ui::Cmd::StartNewDeviceApproval(label) => {
+            let _ = start_new_device_approval_native(world, cur_da_cfg, da_ctx, label, step_emit)
+            return ()
+          }
+          link_ui::Cmd::PollDeviceApproval => {
+            let _ = poll_device_approval_native(world, cur_da_cfg, da_ctx, step_emit)
+            return ()
+          }
+          link_ui::Cmd::ChallengeDeviceApproval(rid) => {
+            let _ = challenge_device_approval_native(world, cur_da_cfg, da_ctx, rid, step_emit)
+            return ()
+          }
+          link_ui::Cmd::ApproveDeviceApproval(rid, flow_id) => {
+            let _ = approve_device_approval_native(world, cur_da_cfg, da_ctx, rid, flow_id, step_emit)
+            return ()
+          }
+          link_ui::Cmd::RejectDeviceApproval(rid, not_me) => {
+            let _ = reject_device_approval_native(world, cur_da_cfg, da_ctx, rid, not_me, step_emit)
+            return ()
+          }
+          link_ui::Cmd::ConfirmNewDeviceEnterChat(rid) => {
+            if confirm_new_device_enter_chat_native(world, cur_da_cfg, da_ctx, rid, step_emit).is_ok() {
+              let _ = channels_ver.fetch_add(1)
+              let _ = ws_wake.try_send(1)
+              sync_request.ask(cur_gen)
+              let _ = sync_retry_wake.try_send(1)
+            }
+            return ()
+          }
+          link_ui::Cmd::CancelDeviceApproval(differs) => {
+            let _ = cancel_device_approval_native(world, cur_da_cfg, da_ctx, differs, step_emit)
+            return ()
+          }
+          _ => ()
         }
         let active_cfg = handle_cmd_native_step_opts(
           world,
@@ -2517,6 +2567,7 @@ pub fn start_link_plugin_runtime(
         ctx.emit(ev)
       },
       conn_log=conn_log_sink,
+      da_ctx_opt=Some(da_ctx),
     )
   })
 

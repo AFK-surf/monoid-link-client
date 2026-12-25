@@ -541,6 +541,10 @@ pub fn open_account_files_native(w : World, dir : String) -> Result[Unit, String
 fn open_account_files_stepping_native(w : World, dir : String, goes_on : (String, MoveStep) -> Bool) -> Result[Unit, String] {
   let mut res : Result[Unit, String] = Ok(())
   LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    if let Err(e) = settle_device_approval_import_unlocked(w, dir) {
+      res = Err(e)
+      return ()
+    }
     res = match seal_account_files_unlocked(w, dir, goes_on) {
       Ok(_) => match load_json_state_checked_unlocked(w, dir, "identity") {
         Ok(_) => Ok(())
@@ -646,21 +650,64 @@ fn forget_said_unlocked(w : World, dir : String) -> Unit {
   }
 }
 
-/// Forgets a key, and with it whatever is still sealed under it.
-fn forget_key_unlocked(w : World, dir : String, kind : KeyKind) -> Unit {
+/// Forgets a key, checking removal errors when rollback must confirm cleanup completed.
+fn forget_key_checked_unlocked(w : World, dir : String, kind : KeyKind) -> Result[Unit, String] {
   let path = join_path(dir, kind.file())
-  match (store_of(dir), fs_read_bytes(w, path)) {
-    (Some(KeyStore::System), Ok(raw)) => match slot_in(kind.file(), raw, kind) {
-      Ok(slot) => { let _ = link_keystore::forget_secret(store_slot_name(dir, kind, slot)) }
-      Err(_) => ()
+  if fs_exists(w, path) {
+    match (store_of(dir), fs_read_bytes(w, path)) {
+      (Some(KeyStore::System), Ok(raw)) => match slot_in(kind.file(), raw, kind) {
+        Ok(slot) => { let _ = link_keystore::forget_secret(store_slot_name(dir, kind, slot)) }
+        Err(_) => ()
+      }
+      _ => ()
     }
-    _ => ()
+    match fs::remove_file(w, path) {
+      Ok(_) => ()
+      Err(e) => if fs_exists(w, path) {
+        return Err("failed to remove " + kind.file() + ": " + e.message)
+      }
+    }
   }
-  let _ = fs::remove_file(w, path)
+  let tmp_new = path + ".new"
+  if fs_exists(w, tmp_new) {
+    match fs::remove_file(w, tmp_new) {
+      Ok(_) => ()
+      Err(e) => if fs_exists(w, tmp_new) {
+        return Err("failed to remove " + kind.file() + ".new: " + e.message)
+      }
+    }
+  }
   LOCAL_KEYS.with_lock(fn(old : LocalKeys) -> Unit {
     let mut i = 0
     while i < old.open.length() {
       if old.open[i].dir == dir && old.open[i].kind == kind.byte() { let _ = old.open.remove(i) } else { i += 1 }
     }
   })
+  Ok(())
+}
+
+/// Returns true if any `KeyKind::Identity` state file currently on disk is sealed.
+fn has_any_sealed_identity_file_unlocked(w : World, dir : String) -> Bool {
+  match state_names_unlocked(w, dir) {
+    Ok(names) => {
+      for nm in names {
+        match key_kind_of(nm) {
+          Some(KeyKind::Identity) => {
+            match fs_read_bytes(w, state_file_path(dir, nm)) {
+              Ok(raw) => if is_sealed(raw) { return true }
+              Err(_) => return true
+            }
+          }
+          _ => ()
+        }
+      }
+      false
+    }
+    Err(_) => true
+  }
+}
+
+/// Forgets a key, and with it whatever is still sealed under it.
+fn forget_key_unlocked(w : World, dir : String, kind : KeyKind) -> Unit {
+  let _ = forget_key_checked_unlocked(w, dir, kind)
 }
