@@ -1103,7 +1103,7 @@ fn ip_start_login_race_mock_server(
         tcp_close(w, cfd)
         break
       }
-      if method == "POST" && target == "/api/v1/auth/monoid" {
+      if method == "POST" && (target == "/api/v1/auth/monoid" || target == "/api/v1/auth/login") {
         mock_http_reply(w, cfd, 200, "{\"user_id\":\"" + uid + "\",\"email\":\"lin@example.com\",\"handle\":\"lin\",\"display_name\":\"Lin\",\"monoid_sub\":\"" + expected_sub + "\",\"session_token\":\"tok-race-" + uid + "\"}")
       } else if target == "/api/v1/me" {
         mock_http_reply(w, cfd, 200, "{\"user_id\":\"" + uid + "\",\"email\":\"lin@example.com\",\"handle\":\"lin\",\"display_name\":\"Lin\"}")
@@ -1258,5 +1258,103 @@ test "embedded login final_discarded on mid-sync host switch never emits signed-
   })
   debug_assert(logout_hits.load() >= 1, "final_discarded must revoke temp token via /api/v1/auth/logout")
   debug_assert(!saw_signed_in, "final_discarded must never emit Ev::HydrateAccount(_, _, _, true, _)")
+  let _ = fs::remove_all(w, root)
+}
+
+test "standalone LoginAccount does not drop OpenLink sent immediately on HydrateAccount" (w : World) {
+  let root = "/tmp/mlk-idprep-standalone-openlink-race-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = ip_uuid(33)
+  let join_link = match link_core::encode_join_link(crypto::sha256("ip-standalone-openlink-race".to_bytes())) {
+    Ok(l) => l
+    Err(_) => panic("encode_join_link failed")
+  }
+  let join_lookup_hits = AtomicInt::new(0)
+  let logout_hits = AtomicInt::new(0)
+  let logout_done : Channel[Int] = Channel::new(1)
+  let sentinel_done : Channel[Int] = Channel::new(1)
+  let stop = AtomicInt::new(0)
+  let mut sent_open_link = false
+  let mut login_done = false
+  scope(w, fn(s : Scope) -> Unit {
+    let (port, url) = ip_start_login_race_mock_server(
+      w, s, uid, "", None, None, join_lookup_hits, logout_hits, logout_done, sentinel_done, stop,
+    )
+    let host = ip_host("")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let _ = worker.send(link_ui::Cmd::LoginAccount("lin@example.com", "pw-standalone-test"))
+    let deadline = clock_now_ms(w) + 5000L
+    while !login_done && clock_now_ms(w) < deadline {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::HydrateAccount(_, _, _, true, _) => {
+            if !sent_open_link {
+              sent_open_link = true
+              let _ = worker.send(link_ui::Cmd::OpenLink(join_link))
+            }
+          }
+          link_ui::Ev::StatusNotice(link_ui::Notice::SignedIn) => {
+            if sent_open_link {
+              login_done = true
+            }
+          }
+          _ => ()
+        }
+      })
+    }
+    debug_assert(sent_open_link && login_done, "expected HydrateAccount(signed_in=true) and SignedIn notice")
+    // FIFO barrier: once LookupHandle reaches the mock server, OpenLink has either executed or been dropped.
+    let _ = worker.send(link_ui::Cmd::LookupHandle("sentinel"))
+    let _ = sentinel_done.recv()
+    stop.store(1)
+    wake_mock_http_quit(w, port)
+    handle.shutdown()
+  })
+  debug_assert(join_lookup_hits.load() == 1, "OpenLink sent on standalone HydrateAccount(signed_in=true) must hit POST /api/v1/join-links/lookup, got " + join_lookup_hits.load().to_string())
+  let _ = fs::remove_all(w, root)
+}
+
+test "standalone StartMonoidLogin passes through OpenUrl and SignInInBrowser immediately without buffering" (w : World) {
+  debug_assert(!should_defer_standalone_auth_ev(link_ui::Ev::OpenUrl("https://app.monoid.build/v1/auth/google/start")), "OpenUrl must never be buffered")
+  debug_assert(!should_defer_standalone_auth_ev(link_ui::Ev::StatusNotice(link_ui::Notice::SignInInBrowser)), "SignInInBrowser must never be buffered")
+  debug_assert(should_defer_standalone_auth_ev(link_ui::Ev::HydrateAccount("lin@example.com", "r1", 0L, true, true)), "HydrateAccount(signed_in=true) must be buffered until commit")
+
+  let root = "/tmp/mlk-idprep-start-monoid-passthrough-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let mut saw_open_url = false
+  let mut saw_in_browser = false
+  let mut saw_cancelled = false
+  scope(w, fn(s : Scope) -> Unit {
+    let host = ip_host("")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, "http://127.0.0.1:9", "", default_server_url="http://127.0.0.1:9", keys=KeyStore::InFiles,
+    )
+    let _ = worker.send(link_ui::Cmd::StartMonoidLogin)
+    let deadline = clock_now_ms(w) + 5000L
+    while !(saw_open_url && saw_in_browser) && clock_now_ms(w) < deadline {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::OpenUrl(u) if u.contains("/v1/auth/google/start") => { saw_open_url = true }
+          link_ui::Ev::StatusNotice(link_ui::Notice::SignInInBrowser) => { saw_in_browser = true }
+          _ => ()
+        }
+      })
+    }
+    let _ = worker.send(link_ui::Cmd::CancelMonoidLogin)
+    let cancel_deadline = clock_now_ms(w) + 5000L
+    while !saw_cancelled && clock_now_ms(w) < cancel_deadline {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::StatusNotice(link_ui::Notice::SignInCancelled) => { saw_cancelled = true }
+          _ => ()
+        }
+      })
+    }
+    handle.shutdown()
+  })
+  debug_assert(saw_open_url && saw_in_browser, "StartMonoidLogin must emit OpenUrl and SignInInBrowser immediately")
+  debug_assert(saw_cancelled, "CancelMonoidLogin must cancel pending StartMonoidLogin cleanly")
   let _ = fs::remove_all(w, root)
 }
