@@ -2623,6 +2623,7 @@ pub fn hydrate_all_native_opts(
 
   let ch_recs : Array[link_ui::ChannelRecoverability] = []
   let ch_statuses : Array[String] = []
+  let with_link : Array[String] = []
   let all_msgs : Array[link_ui::ChatMessage] = []
   // The chats read whole, with nothing wrong in them.
   let read_whole : Array[(String, Array[link_ui::ChatMessage])] = []
@@ -2674,6 +2675,7 @@ pub fn hydrate_all_native_opts(
           continue
         }
         forget_used_link_native(world, cfg.home_dir, item)
+        if has_link_native(item) { with_link.push(cid) }
         let kind = item.get_str("kind").unwrap_or("chat")
         let mode = link_ui::parse_channel_mode(item.get_str("mode").unwrap_or("persistent"))
         let title_srv = item.get_str("title").unwrap_or("")
@@ -3217,8 +3219,9 @@ pub fn hydrate_all_native_opts(
     emit(link_ui::Ev::HydrateFriendRequest(fr))
   }
   let hydrated_ch_recs : Array[link_ui::ChannelRecoverability] = []
+  let kept_by_now = kept_chats_native(world, cfg.home_dir)
   for ci in 0..<ch_recs.length() {
-    let ch = ch_recs[ci]
+    let ch = came_in_meanwhile_native(kept_by_now, ch_recs[ci])
     let mut is_fr = false
     if ch.peer_user_id.length() > 0 {
       for fi in 0..<hydrated_friends.length() {
@@ -3242,7 +3245,7 @@ pub fn hydrate_all_native_opts(
   say_kept_tasks_native(world, cfg.home_dir, emit)
   if cfg.home_dir.length() > 0 && user_id.length() > 0 {
     forget_by_link_native(world, cfg.home_dir, by_link_known, listed, out_of)
-    let _ = save_channels_summary_native(world, cfg.home_dir, hydrated_ch_recs, ch_statuses, emit_now_ms)
+    let _ = save_channels_summary_native(world, cfg.home_dir, hydrated_ch_recs, ch_statuses, emit_now_ms, by_link=with_link)
     let shown : Array[String] = []
     for ch in hydrated_ch_recs { shown.push(ch.channel_id) }
     drop_messages_but_native(world, cfg.home_dir, shown)
@@ -3283,6 +3286,11 @@ pub fn hydrate_all_native_opts(
   emit(link_ui::Ev::PeopleDoubted(people_doubted.to_imm()))
   if !silent_genesis && pending_recovery_mrk1.length() > 0 {
     emit(link_ui::Ev::OneTimeRecoveryCode(pending_recovery_mrk1))
+  }
+  if cfg.home_dir.length() > 0 && user_id.length() > 0 {
+    let shown : Array[String] = []
+    for ch in hydrated_ch_recs { shown.push(ch.channel_id) }
+    go_on_with_peer_native(world, cfg, emit, shown=Some(shown))
   }
   say_ai_waits_native(world, cfg.home_dir, emit)
   for k in knocking {
@@ -4894,6 +4902,43 @@ fn channel_mode_wire(mode : link_ui::ChannelMode) -> String {
   }
 }
 
+/// `by_link`: somebody comes in by its link, and till then the relay takes no message.
+fn channel_summary_json(ch : link_ui::ChannelRecoverability, st : String, by_link : Bool) -> json::Json {
+  json::Json::obj([
+    ("channel_id", json::Json::str(ch.channel_id)),
+    ("channel_name", json::Json::str(ch.channel_name)),
+    ("mode", json::Json::str(channel_mode_wire(ch.mode))),
+    ("expires_at_ms", json::Json::int(ch.expires_at_ms)),
+    ("status", json::Json::str(st)),
+    ("current_epoch", json::Json::int(ch.current_epoch)),
+    ("recoverable_from_epoch", json::Json::int(ch.recoverable_from_epoch)),
+    ("recoverable", json::Json::bool(ch.recoverable)),
+    ("promote_state", json::Json::str(promote_state_wire(ch.promote_state))),
+    ("peer_user_id", json::Json::str(ch.peer_user_id)),
+    ("peer_handle", json::Json::str(ch.peer_handle)),
+    ("peer_display_name", json::Json::str(ch.peer_display_name)),
+    ("peer_is_friend", json::Json::bool(ch.peer_is_friend)),
+    ("made_by_me", json::Json::bool(ch.made_by_me)),
+    ("by_link", json::Json::bool(by_link)),
+    ("over", over_json_native(ch.over)),
+    ("people", people_json_native(ch.people)),
+  ])
+}
+
+/// Keeps one chat beside the others, as the next sync of all will: what is read of it before that has a place here.
+fn keep_chat_native(world : World, home_dir : String, ch : link_ui::ChannelRecoverability, by_link : Bool) -> Unit {
+  if home_dir.length() == 0 { return () }
+  let _ = rmw_json_state_locked_native(world, home_dir, "channels_summary", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let was = match cur? { Some(j) => j; None => json::Json::obj([]) }
+    let items : Array[json::Json] = []
+    for it in was.get_array("channels").unwrap_or([]) { if it.get_str("channel_id").unwrap_or("") != ch.channel_id { items.push(it) } }
+    items.push(channel_summary_json(ch, "active", by_link))
+    Ok(JsonRmwOp::Write(json::Json::obj([
+      ("version", json::Json::int(1L)), ("synced_at_ms", json::Json::int(was.get_i64("synced_at_ms").unwrap_or(0L))), ("channels", json::Json::arr(items)),
+    ])))
+  })
+}
+
 /// Persist the verified online room summary list so offline embedded startup faithfully
 /// distinguishes temporary unexpired, temporary expired, disconnected, and persistent rooms.
 pub fn save_channels_summary_native(
@@ -4902,6 +4947,7 @@ pub fn save_channels_summary_native(
   channels : Array[link_ui::ChannelRecoverability],
   statuses : Array[String],
   synced_at_ms : Int64,
+  by_link~ : Array[String] = [],
 ) -> Result[Unit, String] {
   if home_dir.length() == 0 {
     return Ok(())
@@ -4915,24 +4961,7 @@ pub fn save_channels_summary_native(
     } else {
       "active"
     }
-    items.push(json::Json::obj([
-      ("channel_id", json::Json::str(ch.channel_id)),
-      ("channel_name", json::Json::str(ch.channel_name)),
-      ("mode", json::Json::str(channel_mode_wire(ch.mode))),
-      ("expires_at_ms", json::Json::int(ch.expires_at_ms)),
-      ("status", json::Json::str(st)),
-      ("current_epoch", json::Json::int(ch.current_epoch)),
-      ("recoverable_from_epoch", json::Json::int(ch.recoverable_from_epoch)),
-      ("recoverable", json::Json::bool(ch.recoverable)),
-      ("promote_state", json::Json::str(promote_state_wire(ch.promote_state))),
-      ("peer_user_id", json::Json::str(ch.peer_user_id)),
-      ("peer_handle", json::Json::str(ch.peer_handle)),
-      ("peer_display_name", json::Json::str(ch.peer_display_name)),
-      ("peer_is_friend", json::Json::bool(ch.peer_is_friend)),
-      ("made_by_me", json::Json::bool(ch.made_by_me)),
-      ("over", over_json_native(ch.over)),
-      ("people", people_json_native(ch.people)),
-    ]))
+    items.push(channel_summary_json(ch, st, str_in_array(by_link, ch.channel_id)))
   }
   save_json_state(world, home_dir, "channels_summary", json::Json::obj([
     ("version", json::Json::int(1L)),
