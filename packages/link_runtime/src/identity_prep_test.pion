@@ -1,0 +1,656 @@
+import "fs"
+import "http"
+
+fn ip_uuid(n : Int) -> String {
+  let s = n.to_string()
+  let mut pad = ""
+  for _ in 0..<(12 - s.length()) { pad = pad + "0" }
+  "c0000000-0000-4000-8000-" + pad + s
+}
+
+fn ip_host(sub : String) -> link_ui::LinkPluginHost {
+  link_ui::LinkPluginHost::{
+    embedded_in_monoid: sub.length() > 0,
+    request_monoid_identity_token: fn(_n : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit {
+      done(link_ui::MonoidIdentityTokenResult::SignedOut)
+    },
+    monoid_account_sub: fn() -> String { sub },
+    monoid_account_label: fn() -> String { "Lin" },
+    monoid_user_name: fn() -> String { "Lin" },
+    relay_origin: "http://127.0.0.1:9",
+    on_request_monoid_login: fn() { () },
+    on_copy_text: fn(_s : String) { () },
+    on_open_url: fn(_u : String) { () },
+    on_exit_plugin: None,
+    back_hook: None,
+    dark_mode: None,
+    send_button: None,
+    on_share_link: None,
+    on_mend_ai: None,
+    link_station: None,
+    room_statuses: None,
+    ai_sessions: None,
+    window_keys: None,
+    language: fn() -> String { "zh" },
+  }
+}
+
+fn ip_make_keychain_entry_json(w : World, uid : String, dev_id : String) -> (Bytes, Bytes, json::Json, PersonDevice, Bytes, Bytes, Bytes, Bytes) {
+  let t0 = clock_now_ms(w)
+  let sk_dev = crypto::sha256(("ip-dev-s-" + uid).to_bytes())
+  let pk_dev = match crypto::ed25519_public_key(sk_dev) { Ok(p) => p; Err(_) => panic("pk_dev") }
+  let sk_box = crypto::sha256(("ip-dev-b-" + uid).to_bytes())
+  let pk_box = match crypto::x25519_public_key(sk_box) { Ok(p) => p; Err(_) => panic("pk_box") }
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256(("ip-p256-" + uid).to_bytes())) { Ok(p) => p; Err(_) => panic("pk_p256") }
+  let (dev, root_id, kc_head, entry) = make_signed_test_genesis_entry(
+    uid, dev_id, sk_dev, pk_dev, pk_box, pk_p256, pk_dev, pk_box, t0,
+  )
+  (root_id, kc_head, entry, dev, sk_dev, sk_box, pk_dev, pk_box)
+}
+
+fn ip_seed_signed_in_account(w : World, root : String, url : String, uid : String, sub : String, with_identity : Bool) -> String {
+  let _ = ensure_private_dir(w, root)
+  let dir = match ensure_account_dir_native(w, root, url, uid) { Ok(d) => d; Err(e) => panic(e) }
+  if with_identity {
+    let t0 = clock_now_ms(w)
+    let (root_id, kc_head, _entry, dev, sk_dev, sk_box, pk_dev, pk_box) = ip_make_keychain_entry_json(w, uid, ip_uuid(900))
+    seed_local_test_account(w, dir, url, uid, dev, root_id, kc_head, sk_dev, sk_box, pk_dev, pk_box, t0)
+  }
+  let svc = match service_id_for_server_native(url) { Ok(s) => s; Err(e) => panic(e) }
+  let _ = save_json_state(w, dir, "auth", build_auth_json_obj_native(
+    svc, url, uid, "lin@example.com", "lin", "Lin", "tok-ip-" + uid, sub,
+  ))
+  let _ = save_active_account_native(w, root, url, uid, dir)
+  dir
+}
+
+fn ip_start_mock_server(
+  w : World,
+  s : Scope,
+  uid : String,
+  keychain_mode : AtomicInt,
+  channels_created : AtomicInt,
+  last_task : Mutex[String],
+  order_log : Mutex[String],
+  stop : AtomicInt,
+) -> (Int, String) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let (_root_id, _kc_head, entry, _dev, _sk_d, _sk_b, _pk_d, _pk_b) = ip_make_keychain_entry_json(w, uid, ip_uuid(901))
+  let kc_entries_json = "{\"entries\":" + json_stringify_or_empty(json::Json::arr([entry])) + "}"
+  let posted_kc : Mutex[Array[String]] = Mutex::new([])
+  let _ = spawn(s, fn() -> Unit {
+    let _ = tcp_set_nonblock(w, lfd, true)
+    while stop.load() == 0 {
+      let cfd = tcp_accept(w, lfd)
+      if cfd < 0 { sleep_ms(w, 10); continue }
+      let (method, target, body) = mock_http_req_target(mock_http_read_full(w, cfd))
+      if target == "/quit" {
+        mock_http_reply(w, cfd, 200, "{}")
+        tcp_close(w, cfd)
+        break
+      }
+      if target == "/api/v1/me" {
+        mock_http_reply(w, cfd, 200, "{\"user_id\":\"" + uid + "\",\"email\":\"lin@example.com\",\"handle\":\"lin\",\"display_name\":\"Lin\"}")
+      } else if target == "/api/v1/me/keychain/entries" && method == "POST" {
+        posted_kc.update(fn(arr : Array[String]) -> Array[String] {
+          arr.push(body)
+          arr
+        })
+        mock_http_reply(w, cfd, 201, "{\"seq\":0,\"entry_hash\":\"ok\"}")
+      } else if str_ends_with_ascii(target, "/keychain") {
+        let mode = keychain_mode.load()
+        if mode == 1 {
+          mock_http_reply(w, cfd, 503, "{\"error\":\"unavailable\"}")
+        } else if mode == 2 {
+          // Existing remote keychain with a different device -> triggers needs_device_recovery (rc=2 / hydrate rc=3).
+          mock_http_reply(w, cfd, 200, kc_entries_json)
+        } else {
+          let mut buf = "["
+          posted_kc.with_lock(fn(arr : Array[String]) -> Unit {
+            for i in 0..<arr.length() {
+              if i > 0 { buf = buf + "," }
+              buf = buf + arr[i]
+            }
+          })
+          buf = buf + "]"
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + buf + "}")
+        }
+      } else if target == "/api/v1/channels" && method == "POST" {
+        let _ = channels_created.fetch_add(1)
+        last_task.update(fn(_o : String) -> String { body })
+        mock_http_reply(w, cfd, 201, "{\"channel_id\":\"" + ip_uuid(700 + channels_created.load()) + "\"}")
+      } else if str_ends_with_ascii(target, "/envelopes") && method == "POST" {
+        order_log.update(fn(s : String) -> String { s + "ENV:" + body + "\n" })
+        mock_http_reply(w, cfd, 201, "{\"seq\":1}")
+      } else if target == "/api/v1/channels" {
+        mock_http_reply(w, cfd, 200, "{\"channels\":[]}")
+      } else if target == "/api/v1/friends" {
+        mock_http_reply(w, cfd, 200, "{\"friends\":[]}")
+      } else if target == "/api/v1/friends/requests" {
+        mock_http_reply(w, cfd, 200, "{\"incoming\":[],\"outgoing\":[]}")
+      } else if target == "/api/v1/links" {
+        mock_http_reply(w, cfd, 200, "{\"links\":[]}")
+      } else if target == "/api/v1/auth/logout" {
+        order_log.update(fn(s : String) -> String { s + "LOGOUT\n" })
+        mock_http_reply(w, cfd, 200, "{}")
+      } else if str_starts_with_ascii(target, "/api/v1/users/lookup") {
+        let qpos = str_index_of_byte(target, 63)
+        let h = if qpos >= 0 {
+          let q = http::query_params(target.slice(qpos + 1, target.length()))
+          q.get("handle").unwrap_or("")
+        } else {
+          ""
+        }
+        order_log.update(fn(s : String) -> String { s + "LOOKUP:" + h + "\n" })
+        mock_http_reply(w, cfd, 200, "{\"user_id\":\"" + ip_uuid(500) + "\",\"handle\":\"" + h + "\",\"display_name\":\"" + h + "\"}")
+      } else {
+        mock_http_reply(w, cfd, 200, "{}")
+      }
+      tcp_close(w, cfd)
+    }
+    tcp_close(w, lfd)
+  })
+  (port, url)
+}
+
+test "StartChat and BringMyAi emit Preparing immediately while cmd_exec_mu is locked" (w : World) {
+  let root = "/tmp/mlk-idprep-lock-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let uid = ip_uuid(10)
+  let host = ip_host("sub_ip_1")
+  let saw_preparing = AtomicInt::new(0)
+  let saw_pending = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, "http://127.0.0.1:9", "", default_server_url="http://127.0.0.1:9", keys=KeyStore::InFiles,
+    )
+    let probe = handle.pkce_commit_probe()
+    let locked = AtomicInt::new(0)
+    let release = AtomicInt::new(0)
+    let _ = spawn(s, fn() -> Unit {
+      probe.with_cmd_exec_lock(fn() -> Unit {
+        locked.store(1)
+        while release.load() == 0 {
+          sleep_ms(w, 10)
+        }
+      })
+    })
+    let mut waited = 0
+    while locked.load() == 0 && waited < 1000 { sleep_ms(w, 5); waited = waited + 5 }
+    debug_assert(locked.load() == 1, "expected cmd_exec_mu to be held by probe")
+
+    let _ = worker.send(link_ui::Cmd::StartChat("first", false))
+    let _ = worker.send(link_ui::Cmd::BringMyAi(ip_uuid(99), false))
+    waited = 0
+    while waited < 1000 && saw_preparing.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Preparing, pend) => {
+            saw_preparing.store(1)
+            if pend { saw_pending.store(1) }
+          }
+          _ => ()
+        }
+      })
+      if saw_preparing.load() == 0 { sleep_ms(w, 10); waited = waited + 10 }
+    }
+    // Check lightweight read-only handle accessors while `cmd_exec_mu` is STILL held.
+    let (st, pend) = handle.current_identity_prep()
+    debug_assert(st == link_ui::IdentityPrepState::Preparing && pend, "handle state must be Preparing+pending while cmd_exec_mu is held")
+    debug_assert(handle.pending_by_link_count() == 1, "rapid clicks must coalesce to 1 pending intent")
+    release.store(1)
+    sleep_ms(w, 40)
+    handle.shutdown()
+  })
+  debug_assert(saw_preparing.load() == 1 && saw_pending.load() == 1, "must emit Preparing+pending without waiting on cmd_exec_mu")
+  let _ = fs::remove_all(w, root)
+}
+
+test "rapid double StartChat during Preparing coalesces and resumes only latest once" (w : World) {
+  let root = "/tmp/mlk-idprep-dup-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(11)
+  let kc_mode = AtomicInt::new(1) // Start failing with 503 so we stay unready cleanly.
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  let mut home_dir = ""
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    home_dir = ip_seed_signed_in_account(w, root, url, uid, "sub_ip_dup", false)
+    let host = ip_host("sub_ip_dup")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    // Wait for boot sync to hit 503 -> Failed.
+    let mut waited = 0
+    while waited < 2000 {
+      let (st, _) = handle.current_identity_prep()
+      if st is link_ui::IdentityPrepState::Failed(_) { break }
+      sleep_ms(w, 20); waited = waited + 20
+    }
+    let (st_fail, _) = handle.current_identity_prep()
+    debug_assert(st_fail is link_ui::IdentityPrepState::Failed(_), "boot 503 must enter Failed")
+    let _ = worker.send(link_ui::Cmd::StartChat("first-task", true))
+    let _ = worker.send(link_ui::Cmd::StartChat("latest-task", true))
+    sleep_ms(w, 80)
+    debug_assert(handle.pending_by_link_count() == 1, "two StartChats must coalesce to 1")
+    // Now allow keychain genesis to succeed and retry.
+    kc_mode.store(0)
+    let _ = worker.send(link_ui::Cmd::RetryIdentityPrep)
+    waited = 0
+    while waited < 3000 && created.load() == 0 {
+      let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+      sleep_ms(w, 25); waited = waited + 25
+    }
+    sleep_ms(w, 150)
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(created.load() == 1, "expected exactly 1 StartChat execution after Ready, got " + created.load().to_string())
+  let kept = json_stringify_or_empty(by_link_kept_native(w, home_dir))
+  debug_assert(kept.contains("latest-task") && !kept.contains("first-task"), "expected latest task to win, got " + kept)
+  let _ = fs::remove_all(w, root)
+}
+
+test "Failed retains intent until RetryIdentityPrep, and CancelPendingIdentityPrep prevents auto-resume" (w : World) {
+  let root = "/tmp/mlk-idprep-cancel-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(12)
+  let kc_mode = AtomicInt::new(1)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  let saw_failed_with_pend = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    let _ = ip_seed_signed_in_account(w, root, url, uid, "sub_ip_cxl", false)
+    let host = ip_host("sub_ip_cxl")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let mut waited = 0
+    while waited < 2000 {
+      let (st, _) = handle.current_identity_prep()
+      if st is link_ui::IdentityPrepState::Failed(_) { break }
+      sleep_ms(w, 20); waited = waited + 20
+    }
+    let _ = worker.send(link_ui::Cmd::StartChat("cancel-me", false))
+    waited = 0
+    while waited < 1000 && saw_failed_with_pend.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Failed(_), true) => saw_failed_with_pend.store(1)
+          _ => ()
+        }
+      })
+      if saw_failed_with_pend.load() == 0 { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    debug_assert(saw_failed_with_pend.load() == 1, "Failed must retain pending intent")
+    // Cancel before retrying: Ready must NOT auto-create a chat.
+    let _ = worker.send(link_ui::Cmd::CancelPendingIdentityPrep)
+    sleep_ms(w, 60)
+    debug_assert(handle.pending_by_link_count() == 0, "CancelPendingIdentityPrep must clear pending intent")
+    kc_mode.store(0)
+    let _ = worker.send(link_ui::Cmd::RetryIdentityPrep)
+    waited = 0
+    while waited < 3000 {
+      let (st, _) = handle.current_identity_prep()
+      if st == link_ui::IdentityPrepState::Ready { break }
+      sleep_ms(w, 25); waited = waited + 25
+    }
+    sleep_ms(w, 180)
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(created.load() == 0, "cancelled intent must never auto-resume on Ready, got " + created.load().to_string())
+  let _ = fs::remove_all(w, root)
+}
+
+test "account switch and logout discard stale queued commands and pending intents" (w : World) {
+  let root = "/tmp/mlk-idprep-switch-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(13)
+  let kc_mode = AtomicInt::new(1)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    let _ = ip_seed_signed_in_account(w, root, url, uid, "sub_ip_a", false)
+    let host = ip_host("sub_ip_a")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    sleep_ms(w, 150)
+    let probe = handle.pkce_commit_probe()
+    let locked = AtomicInt::new(0)
+    let release = AtomicInt::new(0)
+    let _ = spawn(s, fn() -> Unit {
+      probe.with_cmd_exec_lock(fn() -> Unit {
+        locked.store(1)
+        while release.load() == 0 { sleep_ms(w, 10) }
+      })
+    })
+    let mut waited = 0
+    while locked.load() == 0 && waited < 1000 { sleep_ms(w, 5); waited = waited + 5 }
+    let _ = worker.send(link_ui::Cmd::StartChat("stale-account-a", false))
+    let _ = worker.send(link_ui::Cmd::LookupHandle("inflight-blocker"))
+    let _ = worker.send(link_ui::Cmd::LookupHandle("staleuser"))
+    sleep_ms(w, 60)
+    debug_assert(handle.pending_by_link_count() == 1, "expected parked intent before account switch")
+    debug_assert(handle.cmd_queue_len() >= 1, "expected queued command before account switch")
+    handle.notify_host_account_changed("sub_ip_b")
+    debug_assert(handle.pending_by_link_count() == 0, "account change must clear pending intents")
+    debug_assert(handle.cmd_queue_len() == 0, "account change must clear queued commands")
+    release.store(1)
+    sleep_ms(w, 150)
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(created.load() == 0, "stale StartChat must not run after account switch")
+  let mut saw_stale = false
+  order.with_lock(fn(s : String) -> Unit {
+    if s.contains("staleuser") || s.contains("inflight-blocker") { saw_stale = true }
+  })
+  debug_assert(!saw_stale, "stale LookupHandle from previous account_gen must not run")
+  let _ = fs::remove_all(w, root)
+}
+
+test "SwitchAccount logout discards stale queued commands and pending intents" (w : World) {
+  let root = "/tmp/mlk-idprep-logout-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(17)
+  let kc_mode = AtomicInt::new(1)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    let _ = ip_seed_signed_in_account(w, root, url, uid, "", false)
+    let host = ip_host("")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    sleep_ms(w, 120)
+    let probe = handle.pkce_commit_probe()
+    let locked = AtomicInt::new(0)
+    let release = AtomicInt::new(0)
+    let _ = spawn(s, fn() -> Unit {
+      probe.with_cmd_exec_lock(fn() -> Unit {
+        locked.store(1)
+        while release.load() == 0 { sleep_ms(w, 10) }
+      })
+    })
+    let mut waited = 0
+    while locked.load() == 0 && waited < 1000 { sleep_ms(w, 5); waited = waited + 5 }
+    // Seed a pending intent (embedded=false standalone signed-in) and a queued lookup behind `cmd_exec_mu`.
+    let _ = worker.send(link_ui::Cmd::StartChat("logout-stale", true))
+    let _ = worker.send(link_ui::Cmd::LookupHandle("logout-blocker"))
+    let _ = worker.send(link_ui::Cmd::LookupHandle("logoutstale"))
+    sleep_ms(w, 60)
+    debug_assert(handle.pending_by_link_count() == 1, "expected parked intent before SwitchAccount")
+    debug_assert(handle.cmd_queue_len() >= 1, "expected queued command before SwitchAccount")
+    let _ = worker.send(link_ui::Cmd::SwitchAccount(""))
+    waited = 0
+    while waited < 1000 && handle.pending_by_link_count() != 0 {
+      sleep_ms(w, 10); waited = waited + 10
+    }
+    debug_assert(handle.pending_by_link_count() == 0, "SwitchAccount must clear pending intents immediately")
+    let (st, pend) = handle.current_identity_prep()
+    debug_assert(st == link_ui::IdentityPrepState::Idle && !pend, "SwitchAccount must reset identity_prep to Idle")
+    release.store(1)
+    sleep_ms(w, 180)
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(created.load() == 0, "stale StartChat must not run after SwitchAccount")
+  let mut saw_stale = false
+  let mut saw_logout = false
+  order.with_lock(fn(s : String) -> Unit {
+    if s.contains("LOGOUT") { saw_logout = true }
+    if s.contains("logoutstale") || s.contains("logout-blocker") { saw_stale = true }
+  })
+  debug_assert(saw_logout, "SwitchAccount logout must still run using saved old_cfg")
+  debug_assert(!saw_stale, "stale LookupHandle must not run after SwitchAccount")
+  let _ = fs::remove_all(w, root)
+}
+
+test "reopened page replays Preparing and Failed identity_prep states" (w : World) {
+  let root = "/tmp/mlk-idprep-reopen-states-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(18)
+  let kc_mode = AtomicInt::new(1)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  let saw_prep_replay = AtomicInt::new(0)
+  let saw_fail_replay = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    let _ = ip_seed_signed_in_account(w, root, url, uid, "sub_ip_rstate", false)
+    let host = ip_host("sub_ip_rstate")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    // First open consumes initial page flag; wait until boot 503 lands on Failed.
+    let _ = worker.send(link_ui::Cmd::PrepareMonoidIdentityNonce)
+    let mut waited = 0
+    while waited < 2000 {
+      let (st, _) = handle.current_identity_prep()
+      if st is link_ui::IdentityPrepState::Failed(_) { break }
+      sleep_ms(w, 20); waited = waited + 20
+    }
+    let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+    let _ = worker.send(link_ui::Cmd::PrepareMonoidIdentityNonce)
+    waited = 0
+    while waited < 1000 && saw_fail_replay.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Failed(_), false) => saw_fail_replay.store(1)
+          _ => ()
+        }
+      })
+      if saw_fail_replay.load() == 0 { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    // Hold cmd_exec_mu so StartChat keeps state in Preparing while reopened page replays Preparing+pending.
+    let probe = handle.pkce_commit_probe()
+    let locked = AtomicInt::new(0)
+    let release = AtomicInt::new(0)
+    let _ = spawn(s, fn() -> Unit {
+      probe.with_cmd_exec_lock(fn() -> Unit {
+        locked.store(1)
+        while release.load() == 0 { sleep_ms(w, 10) }
+      })
+    })
+    waited = 0
+    while locked.load() == 0 && waited < 1000 { sleep_ms(w, 5); waited = waited + 5 }
+    let _ = worker.send(link_ui::Cmd::RetryIdentityPrep)
+    let _ = worker.send(link_ui::Cmd::StartChat("replay-prep", true))
+    sleep_ms(w, 40)
+    let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+    // Assert replay happens while `cmd_exec_mu` is STILL locked (before release).
+    let _ = worker.send(link_ui::Cmd::PrepareMonoidIdentityNonce)
+    waited = 0
+    while waited < 1000 && saw_prep_replay.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Preparing, true) => saw_prep_replay.store(1)
+          _ => ()
+        }
+      })
+      if saw_prep_replay.load() == 0 { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    release.store(1)
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(saw_fail_replay.load() == 1, "reopened page must replay Failed state")
+  debug_assert(saw_prep_replay.load() == 1, "reopened page must replay Preparing+pending state")
+  let _ = fs::remove_all(w, root)
+}
+
+test "startup with valid identity starts Ready and reopened page replays identity_prep" (w : World) {
+  let root = "/tmp/mlk-idprep-reopen-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(14)
+  let kc_mode = AtomicInt::new(0)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  let boot_ready = AtomicInt::new(0)
+  let replay_ready = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    let _ = ip_seed_signed_in_account(w, root, url, uid, "sub_ip_rdy", true)
+    let host = ip_host("sub_ip_rdy")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let (st0, p0) = handle.current_identity_prep()
+    debug_assert(st0 == link_ui::IdentityPrepState::Ready && !p0, "startup with valid identity must be Ready")
+    let mut waited = 0
+    while waited < 1000 && boot_ready.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Ready, false) => boot_ready.store(1)
+          _ => ()
+        }
+      })
+      if boot_ready.load() == 0 { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    // First PrepareMonoidIdentityNonce marks initial page; second triggers tell_reopened_page_native replay.
+    let _ = worker.send(link_ui::Cmd::PrepareMonoidIdentityNonce)
+    sleep_ms(w, 80)
+    let _ = worker.drain(fn(_ev : link_ui::Ev) -> Unit { () })
+    let _ = worker.send(link_ui::Cmd::PrepareMonoidIdentityNonce)
+    waited = 0
+    while waited < 1000 && replay_ready.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Ready, false) => replay_ready.store(1)
+          _ => ()
+        }
+      })
+      if replay_ready.load() == 0 { sleep_ms(w, 15); waited = waited + 15 }
+    }
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(boot_ready.load() == 1, "expected boot IdentityPrepChanged(Ready, false)")
+  debug_assert(replay_ready.load() == 1, "expected reopened page to replay IdentityPrepChanged(Ready, false)")
+  let _ = fs::remove_all(w, root)
+}
+
+test "needs_device_recovery does not emit IdentityPrepState::Failed" (w : World) {
+  let root = "/tmp/mlk-idprep-rec-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(15)
+  let kc_mode = AtomicInt::new(2) // Remote keychain exists with another device -> recovery required.
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  let saw_recovery = AtomicInt::new(0)
+  let saw_failed = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    let _ = ip_seed_signed_in_account(w, root, url, uid, "sub_ip_rec", false)
+    let host = ip_host("sub_ip_rec")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let mut waited = 0
+    while waited < 2500 && saw_recovery.load() == 0 {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::HydrateDeviceRecoveryRequired(true, _) => saw_recovery.store(1)
+          link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Failed(_), _) => saw_failed.store(1)
+          _ => ()
+        }
+      })
+      if saw_recovery.load() == 0 { sleep_ms(w, 20); waited = waited + 20 }
+    }
+    sleep_ms(w, 120)
+    let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Failed(_), _) => saw_failed.store(1)
+        _ => ()
+      }
+    })
+    let (st, pend) = handle.current_identity_prep()
+    debug_assert(st == link_ui::IdentityPrepState::Idle && !pend, "recovery path must stay Idle without pending")
+    stop.store(1)
+    handle.shutdown()
+  })
+  debug_assert(saw_recovery.load() == 1, "expected device recovery screen")
+  debug_assert(saw_failed.load() == 0, "needs_device_recovery must NEVER emit IdentityPrepState::Failed")
+  let _ = fs::remove_all(w, root)
+}
+
+test "cmd_queue preserves strict FIFO order and identity.json writes atomically" (w : World) {
+  let root = "/tmp/mlk-idprep-fifo-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(16)
+  let kc_mode = AtomicInt::new(0)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    let dir = ip_seed_signed_in_account(w, root, url, uid, "sub_ip_fifo", true)
+    // Truncated sibling temp file simulating interrupted write must never corrupt identity.json.
+    let id_path = state_file_path(dir, "identity")
+    let before = fs_read_bytes(w, id_path).unwrap_or(Bytes::new(0)).to_string()
+    let _ = write_new_file_0600_unlocked(w, id_path + ".tmp.999.0", "{half-written".to_bytes(), false)
+    let after_check = match load_json_state_checked(w, dir, "identity") {
+      Ok(Some(v)) => v.get_str("root_id").unwrap_or("")
+      _ => ""
+    }
+    debug_assert(after_check.length() > 0 && fs_read_bytes(w, id_path).unwrap_or(Bytes::new(0)).to_string() == before, "identity.json must remain intact beside stale tmp file")
+    let parsed_before = match json_parse_or_err(before) {
+      Ok(v) => v
+      Err(e) => panic("expected valid identity.json: " + e)
+    }
+    let save_res = save_json_state(w, dir, "identity", parsed_before)
+    debug_assert(save_res is Ok(_), "durable save_json_state(identity) must succeed")
+    let entries = match fs::read_dir(w, dir) { Ok(es) => es; Err(_) => [] }
+    let mut left_new_tmp = 0
+    for e in entries {
+      if str_starts_with_ascii(e.name, "identity.json.tmp.") && e.name != "identity.json.tmp.999.0" {
+        left_new_tmp = left_new_tmp + 1
+      }
+    }
+    debug_assert(left_new_tmp == 0, "durable atomic write must not leave sibling temp files")
+    debug_assert(is_durable_identity_state("identity") && is_durable_identity_state("auth"), "identity/auth must use durable sync+rename")
+
+    let host = ip_host("sub_ip_fifo")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let _ = worker.send(link_ui::Cmd::LookupHandle("first"))
+    let _ = worker.send(link_ui::Cmd::LookupHandle("second"))
+    let _ = worker.send(link_ui::Cmd::LookupHandle("third"))
+    let mut waited = 0
+    while waited < 2500 {
+      let mut all_seen = false
+      order.with_lock(fn(s : String) -> Unit {
+        all_seen = s.contains("LOOKUP:first") && s.contains("LOOKUP:second") && s.contains("LOOKUP:third")
+      })
+      if all_seen { break }
+      sleep_ms(w, 20); waited = waited + 20
+    }
+    stop.store(1)
+    handle.shutdown()
+  })
+  let mut seq = ""
+  order.with_lock(fn(s : String) -> Unit {
+    seq = s
+  })
+  debug_assert(
+    seq.contains("LOOKUP:first\nLOOKUP:second\nLOOKUP:third\n"),
+    "expected strict FIFO lookup order, got " + seq,
+  )
+  let _ = fs::remove_all(w, root)
+}
