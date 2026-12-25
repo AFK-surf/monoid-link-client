@@ -1706,6 +1706,8 @@ struct ChannelSyncOutput {
   over : link_ui::ChatEnd
   /// Whether I made it, and may remove people from it.
   made_by_me : Bool
+  /// What its AIs are to do, as the signed card of its link says (`""`: it says nothing, or was not read).
+  task : String
   trust_alert : Bool
   trust_detail : String
   fork_alert : Bool
@@ -1904,6 +1906,7 @@ fn sync_channel_from_seq_native(
         roster_read: false,
         over: over,
         made_by_me: false,
+        task: "",
         trust_alert: fault is FetchOpError::OtherKey(_),
         trust_detail: if fault is FetchOpError::OtherKey(_) { e } else { "" },
         // (no answer says nothing of the chat)
@@ -2008,6 +2011,7 @@ fn sync_channel_from_seq_native(
         roster_read: !known_only,
         over: over,
         made_by_me: made_and_here_native(roster, my_root_cached),
+        task: "",
         trust_alert: trust_alert,
         trust_detail: trust_detail,
         fork_alert: fork_alert,
@@ -2333,7 +2337,7 @@ fn sync_channel_from_seq_native(
     }
     return ChannelSyncOutput::{
       messages: msgs, approvals: [], receipt_updates: [], seen_client_msg_ids: seen_client_msg_ids, current_epoch: cur_epoch,
-      ais: [], people: [], roster_read: false, over: over, made_by_me: false,
+      ais: [], people: [], roster_read: false, over: over, made_by_me: false, task: "",
       trust_alert: false, trust_detail: "", fork_alert: false, gap_alert: false, integrity_detail: "",
     }
   }
@@ -2395,6 +2399,10 @@ fn sync_channel_from_seq_native(
     roster_read: true,
     over: over,
     made_by_me: made_and_here_native(roster, my_root_cached),
+    task: match card_of_chat_native(roster, info_j, fn(epoch : Int64) -> Option[Bytes] {
+      for k in epoch_keys { if k.0 == epoch { return Some(k.1) } }
+      None
+    }) { Some(card) => card.task; None => "" },
     trust_alert: trust_alert,
     trust_detail: trust_detail,
     fork_alert: fork_alert,
@@ -2611,7 +2619,13 @@ pub fn hydrate_all_native_opts(
   let doubts : Array[(String, link_ui::RoomDoubt, String)] = []
   let not_read : Array[String] = []
 
+  // The chats the relay lists, those of them still without the link they are made for, and what the AIs do in the others.
+  let listed : Array[String] = []
+  let unmade : Array[String] = []
+  let tasks : Array[(String, String)] = []
+
   let kept_chats = kept_chats_native(world, cfg.home_dir)
+  let by_link_known = by_link_kept_native(world, cfg.home_dir)
   let (ch_status, ch_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
     method: "GET",
     path: "/api/v1/channels",
@@ -2634,6 +2648,13 @@ pub fn hydrate_all_native_opts(
       let arr = cj.get_array("channels").unwrap_or([])
       for item in arr {
         let cid = item.get_str("channel_id").unwrap_or("")
+        listed.push(cid)
+        // (nothing is there to be seen until its link is made)
+        if is_unmade_native(item) {
+          unmade.push(cid)
+          continue
+        }
+        forget_used_link_native(world, cfg.home_dir, item)
         let kind = item.get_str("kind").unwrap_or("chat")
         let mode = link_ui::parse_channel_mode(item.get_str("mode").unwrap_or("persistent"))
         let title_srv = item.get_str("title").unwrap_or("")
@@ -2694,6 +2715,7 @@ pub fn hydrate_all_native_opts(
             over = sout.over
             people = chat_people_native(sout.people)
             made_by_me = sout.made_by_me
+            tasks.push((cid, sout.task))
           } else if sout.over != link_ui::ChatEnd::GoesOn {
             over = sout.over
           }
@@ -2829,6 +2851,9 @@ pub fn hydrate_all_native_opts(
         }
         if st_str == "pending_redeem" && ai_to_let_in_native(world, cfg.home_dir, cid, lid) {
           knocking.push((cid, lid))
+        }
+        if str_in_array(unmade, cid) {
+          continue
         }
         active_links.push(link_ui::ActiveLink::{
           link_id: lid,
@@ -3188,7 +3213,12 @@ pub fn hydrate_all_native_opts(
     emit(link_ui::Ev::HydrateChannel(ch_full))
   }
   say_undone_native(world, cfg.home_dir, emit)
+  for t in tasks {
+    keep_task_native(world, cfg.home_dir, t.0, t.1)
+  }
+  say_kept_tasks_native(world, cfg.home_dir, emit)
   if cfg.home_dir.length() > 0 && user_id.length() > 0 {
+    forget_by_link_native(world, cfg.home_dir, by_link_known, listed)
     let _ = save_channels_summary_native(world, cfg.home_dir, hydrated_ch_recs, ch_statuses, emit_now_ms)
     let shown : Array[String] = []
     for ch in hydrated_ch_recs { shown.push(ch.channel_id) }
@@ -3235,6 +3265,7 @@ pub fn hydrate_all_native_opts(
   for k in knocking {
     let _ = let_ai_in_native(world, cfg, k.0, k.1, false, emit)
   }
+  go_on_by_link_native(world, cfg, emit)
   emit(link_ui::Ev::ServerSyncDone(true, link_ui::Notice::Nothing))
   0
 }
@@ -4989,6 +5020,7 @@ pub fn hydrate_local_cache_native(
       None => delete_state_file(world, cfg.home_dir, messages_name(item.get_str("channel_id").unwrap_or("")))
     }
   }
+  say_kept_tasks_native(world, cfg.home_dir, emit)
   say_undone_native(world, cfg.home_dir, emit)
   say_unsent_native(world, cfg.home_dir, emit)
   say_ai_waits_native(world, cfg.home_dir, emit)
@@ -6123,15 +6155,14 @@ fn add_channel_member_tx_native(
   Ok((new_epoch, roster.roster_seq + 1L, entry_hash))
 }
 
-fn create_channel_v3_native(
+/// Makes a chat with nobody but me in it, and gives its id. `for_join_link`: its other person comes in by a link alone.
+fn make_chat_native(
   world : World,
   cfg : RelayConfig,
   title : String,
   mode_str : String,
-  peer_uid : String,
-  expected_peer_root_b64 : String,
   expires_at_ms : Int64,
-  emit : (link_ui::Ev) -> Unit,
+  for_join_link~ : Bool = false,
 ) -> Result[String, String] {
   let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
     Ok(Some(j)) => j
@@ -6182,6 +6213,9 @@ fn create_channel_v3_native(
     ("roster_entry", roster_entry_json),
     ("epoch_boxes", json::Json::arr(boxes)),
   ]
+  if for_join_link {
+    fields.push(("for_join_link", json::Json::bool(true)))
+  }
   if expires_at_ms > 0L {
     fields.push(("expires_at_ms", json::Json::int(expires_at_ms)))
   }
@@ -6201,6 +6235,21 @@ fn create_channel_v3_native(
     let _ = save_channel_name_native(world, cfg.home_dir, channel_id, title)
   }
   wipe_bytes(k_epoch)
+  Ok(channel_id)
+}
+
+fn create_channel_v3_native(
+  world : World,
+  cfg : RelayConfig,
+  title : String,
+  mode_str : String,
+  peer_uid : String,
+  expected_peer_root_b64 : String,
+  expires_at_ms : Int64,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[String, String] {
+  let channel_id = make_chat_native(world, cfg, title, mode_str, expires_at_ms)?
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
   let mut final_ep = 1L
   if peer_uid.length() > 0 && peer_uid != my_uid {
     match add_channel_member_tx_native(world, cfg, channel_id, peer_uid, expected_peer_root_b64) {
@@ -6230,82 +6279,74 @@ fn create_channel_v3_native(
   Ok(channel_id)
 }
 
-fn create_agent_link_native(
+/// An invite for an AI, as the service has it.
+struct AiInvite {
+  link_id : String
+  /// It lets an AI in: for that AI alone.
+  token : String
+  label : String
+  made_at_ms : Int64
+  expires_at_ms : Int64
+}
+
+/// How the AI an invite is for is shown until it takes it up.
+fn AiInvite::row(self : AiInvite, world : World, home_dir : String, channel_id : String, link_mode : link_ui::LinkMode) -> link_ui::ActiveLink {
+  let saved_name = load_channel_name_native(world, home_dir, channel_id)
+  link_ui::ActiveLink::{
+    link_id: self.link_id,
+    channel_id: channel_id,
+    channel_name: if saved_name.length() > 0 { saved_name } else { short_id(channel_id) },
+    is_app_link: false,
+    inviter_label: self.label,
+    state: link_ui::AgentState::WaitingRedeem,
+    epoch_id: 0L,
+    ttl_label: map_link_ttl_label("created", self.expires_at_ms, self.made_at_ms),
+    app_domain: "",
+    domain_verified: false,
+    token_preview: "chat_agent",
+    expires_at_ms: self.expires_at_ms,
+    agent_label: self.label,
+    link_mode: link_mode,
+    owner_is_me: true,
+    may_remove: true,
+    owner: link_ui::Who::myself(),
+  }
+}
+
+/// Makes an invite for an AI of mine, and keeps on this device what it is let in by.
+fn make_ai_invite_native(
   world : World,
   cfg : RelayConfig,
   channel_id : String,
   link_mode : link_ui::LinkMode,
   agent_label : String,
   ttl_ms_in : Int64,
-  emit : (link_ui::Ev) -> Unit,
-) -> Unit {
-  if channel_id.length() == 0 {
-    let err = "请先选择一个协作"
-    emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-    return ()
-  }
-  if cfg.session_token.length() == 0 {
-    let err = "请先用 Monoid 登录"
-    emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-    return ()
-  }
+) -> Result[AiInvite, String] {
   let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
     Ok(Some(j)) => j
-    _ => {
-      let err = "本地身份尚未准备好"
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
-    }
+    _ => return Err("本地身份尚未准备好")
   }
   let dev = id.get("device").unwrap_or(json::Json::null())
   let dev_id = dev.get_str("device_id").unwrap_or("")
   let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
     Ok(b) => b
-    Err(e) => {
-      let err = "设备签名私钥无效：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
-    }
+    Err(e) => return Err("设备签名私钥无效：" + e)
   }
   let root_id = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
     Ok(b) => b
-    Err(e) => {
-      let err = "身份公钥无效：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
-    }
+    Err(e) => return Err("身份公钥无效：" + e)
   }
   let (_, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
     Ok(p) => p
-    Err(e) => {
-      let err = "校验房间成员失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
-    }
+    Err(e) => return Err("校验房间成员失败：" + e)
   }
   let link_id = match new_uuid_v4(world) {
     Ok(u) => u
-    Err(e) => {
-      let err = "生成接入 ID 失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
-    }
+    Err(e) => return Err("生成接入 ID 失败：" + e)
   }
   let secret = match random_bytes_or_err(world, 32) {
     Ok(b) => b
-    Err(e) => {
-      let err = "生成接入密钥失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
-    }
+    Err(e) => return Err("生成接入密钥失败：" + e)
   }
   let token_str = match encode_chat_token_native(
     channel_id, link_id, secret, roster.creator_root_id, roster.roster_seq, roster.head_hash, 0,
@@ -6313,30 +6354,21 @@ fn create_agent_link_native(
     Ok(t) => t
     Err(e) => {
       wipe_bytes(secret)
-      let err = "生成接入码失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
+      return Err("生成接入码失败：" + e)
     }
   }
   let redeem_hash_b64 = match derive_redeem_hash_b64_native(secret) {
     Ok(h) => h
     Err(e) => {
       wipe_bytes(secret)
-      let err = "派生接入摘要失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
+      return Err("派生接入摘要失败：" + e)
     }
   }
   let invite_seed = match derive_invite_seed_native(secret) {
     Ok(s) => s
     Err(e) => {
       wipe_bytes(secret)
-      let err = "派生邀请密钥失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
+      return Err("派生邀请密钥失败：" + e)
     }
   }
   wipe_bytes(secret)
@@ -6344,10 +6376,7 @@ fn create_agent_link_native(
     Ok(pk) => { wipe_bytes(invite_seed); pk }
     Err(_) => {
       wipe_bytes(invite_seed)
-      let err = "生成邀请公钥失败"
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
+      return Err("生成邀请公钥失败")
     }
   }
   let now_ms = clock_now_ms(world)
@@ -6360,34 +6389,19 @@ fn create_agent_link_native(
   }
   let expires_at_ms = match link_core::invite_end_ms(link_mode.wire_name(), if eff_ttl > 0L { now_ms + eff_ttl } else { 0L }) {
     Ok(end) => end
-    Err(e) => {
-      let err = link_core::core_error_message(e)
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
-    }
+    Err(e) => return Err(link_core::core_error_message(e))
   }
   let cert_sig = match sign_admission_cert_native(
     sk_sign, channel_id, link_id, link_mode.wire_name(), pk_invite, root_id, dev_id, now_ms, expires_at_ms,
   ) {
     Ok(s) => s
-    Err(e) => {
-      let err = "签名准入证书失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
-    }
+    Err(e) => return Err("签名准入证书失败：" + e)
   }
   let cert_cbor = match admission_cert_signed_cbor_native(
     channel_id, now_ms, expires_at_ms, dev_id, root_id, link_id, link_mode.wire_name(), pk_invite, cert_sig,
   ) {
     Ok(b) => b
-    Err(e) => {
-      let err = "编码准入证书失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
-    }
+    Err(e) => return Err("编码准入证书失败：" + e)
   }
   let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
   let label = if str_trim(agent_label).length() > 0 { str_trim(agent_label) } else { "AI" }
@@ -6407,12 +6421,7 @@ fn create_agent_link_native(
     world, cfg.home_dir, link_id, channel_id, b64url_encode(pk_invite), label, link_mode.wire_name(), expires_at_ms,
   ) {
     Ok(_) => ()
-    Err(e) => {
-      let err = "保存本地安全锚点失败：" + e
-      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-      return ()
-    }
+    Err(e) => return Err("保存本地安全锚点失败：" + e)
   }
   let pop = make_device_pop_if_ready_native(world, cfg.home_dir, auth_uid, "POST", path, body)
   let (st, resp_body) = execute_relay_request_pop(
@@ -6422,36 +6431,39 @@ fn create_agent_link_native(
     if st >= 400 && st < 500 {
       let _ = remove_link_invite_pin_native(world, cfg.home_dir, link_id)
     }
-    let err = "生成接入命令失败：" + format_http_error_short(st, resp_body)
-    emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
-    emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-    return ()
+    return Err("生成接入命令失败：" + format_http_error_short(st, resp_body))
   }
-  let join_cmd = link_core::format_agent_join_command(cfg.base_url, token_str)
-  let saved_name = load_channel_name_native(world, cfg.home_dir, channel_id)
-  let ch_label = if saved_name.length() > 0 { saved_name } else { short_id(channel_id) }
-  emit(link_ui::Ev::HydrateClock(now_ms))
-  emit(link_ui::Ev::HydrateInviteCmd(channel_id, link_id, join_cmd, expires_at_ms))
-  emit(link_ui::Ev::HydrateLink(link_ui::ActiveLink::{
-    link_id: link_id,
-    channel_id: channel_id,
-    channel_name: ch_label,
-    is_app_link: false,
-    inviter_label: label,
-    state: link_ui::AgentState::WaitingRedeem,
-    epoch_id: 0L,
-    ttl_label: map_link_ttl_label("created", expires_at_ms, now_ms),
-    app_domain: "",
-    domain_verified: false,
-    token_preview: "chat_agent",
-    expires_at_ms: expires_at_ms,
-    agent_label: label,
-    link_mode: link_mode,
-    owner_is_me: true,
-    may_remove: true,
-    owner: link_ui::Who::myself(),
-  }))
-  emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已生成接入命令，复制给你的 AI 即可")))
+  Ok(AiInvite::{ link_id: link_id, token: token_str, label: label, made_at_ms: now_ms, expires_at_ms: expires_at_ms })
+}
+
+fn create_agent_link_native(
+  world : World,
+  cfg : RelayConfig,
+  channel_id : String,
+  link_mode : link_ui::LinkMode,
+  agent_label : String,
+  ttl_ms_in : Int64,
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  let made = if channel_id.length() == 0 {
+    Err("请先选择一个协作")
+  } else if cfg.session_token.length() == 0 {
+    Err("请先用 Monoid 登录")
+  } else {
+    make_ai_invite_native(world, cfg, channel_id, link_mode, agent_label, ttl_ms_in)
+  }
+  match made {
+    Ok(invite) => {
+      emit(link_ui::Ev::HydrateClock(invite.made_at_ms))
+      emit(link_ui::Ev::HydrateInviteCmd(channel_id, invite.link_id, link_core::format_agent_join_command(cfg.base_url, invite.token), invite.expires_at_ms))
+      emit(link_ui::Ev::HydrateLink(invite.row(world, cfg.home_dir, channel_id, link_mode)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已生成接入命令，复制给你的 AI 即可")))
+    }
+    Err(err) => {
+      emit(link_ui::Ev::InviteCmdFailed(channel_id, link_ui::Notice::Unlisted(err)))
+      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
+    }
+  }
 }
 
 // ============================================================
@@ -6484,17 +6496,17 @@ pub fn handle_cmd_native_step_opts(
       }
       cfg
     }
-    // (no station has a way in for an AI yet, nor the relay one for a link)
-    link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::BringMyAi(_, _) => {
-      emit(link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::StationOld, false)))
+    // (with no station to ask here: the runtime runs them itself, with the host's `link_station`)
+    link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::BringMyAi(_, _) | link_ui::Cmd::EnterByLink(_) => {
+      by_link_cmd_native(world, cfg, cmd, None, fn() -> Bool { true }, emit)
       cfg
     }
-    link_ui::Cmd::EnterByLink(_) => {
-      emit(link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::StationOld, true)))
+    link_ui::Cmd::OpenLink(link) => {
+      open_link_native(world, cfg, link, emit)
       cfg
     }
     link_ui::Cmd::LinkAgain(channel_id) => {
-      emit(link_ui::Ev::LinkAgainFailed(channel_id, link_ui::Notice::Failed(link_ui::Why::Offline)))
+      link_again_native(world, cfg, channel_id, emit)
       cfg
     }
     link_ui::Cmd::CopyInviteToken(tok) => {
