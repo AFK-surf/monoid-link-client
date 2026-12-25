@@ -31,6 +31,8 @@ struct ByLink {
   world : World
   cfg : RelayConfig
   station : Option[Channel[link_ui::StationCall]]
+  /// Auto-withdraw TTL (ms) for unused invites issued via `say_elsewhere_native` (`0L`: never expires, e.g. Monoid).
+  elsewhere_ttl_ms : Int64
   /// Whether it is still wanted: the same account, and the runtime goes on.
   alive : () -> Bool
   emit : (link_ui::Ev) -> Unit
@@ -178,11 +180,9 @@ fn say_step_native(c : ByLink, step : link_ui::AiStep) -> Unit {
 
 // ---- An AI into a chat ----
 
-/// An invite to a chat, kept as the one its AI is to come by.
-fn invite_by_link_native(c : ByLink, channel_id : String, ai : String, temporary~ : Bool = false) -> Result[AiInvite, link_ui::AiTrouble] {
-  let mode = if temporary { link_ui::LinkMode::Temporary } else { link_ui::LinkMode::Persistent }
-  let ttl = if temporary { DEFAULT_LINK_TTL_MS } else { 0L }
-  let made = match make_ai_invite_native(c.world, c.cfg, channel_id, mode, ai, ttl) {
+/// An invite to a chat, kept as the one its AI is to come by. Always `Persistent` (`0L`) so once admitted the AI stays in.
+fn invite_by_link_native(c : ByLink, channel_id : String, ai : String) -> Result[AiInvite, link_ui::AiTrouble] {
+  let made = match make_ai_invite_native(c.world, c.cfg, channel_id, link_ui::LinkMode::Persistent, ai, 0L) {
     Ok(invite) => match keep_by_link_native(c.world, c.cfg.home_dir, channel_id, [("link_id", json::Json::str(invite.link_id)), ("in", json::Json::bool(false))]) {
       Ok(_) => Ok(invite)
       Err(e) => Err(e)
@@ -254,21 +254,147 @@ fn ai_is_in_native(world : World, cfg : RelayConfig, channel_id : String, link_i
     }
     match kept.get_str("want").unwrap_or("") {
       "link" => {
-        let _ = keep_by_link_native(world, cfg.home_dir, channel_id, [("in", json::Json::bool(true))])
+        let _ = keep_by_link_native(world, cfg.home_dir, channel_id, [("in", json::Json::bool(true)), ("elsewhere_exp_ms", json::Json::int(0L))])
         if !give_link_native(world, cfg, channel_id, emit) {
           emit(link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, false)))
         }
       }
       "in" => {
-        let _ = keep_by_link_native(world, cfg.home_dir, channel_id, [("in", json::Json::bool(true)), ("want", json::Json::str(""))])
+        let _ = keep_by_link_native(world, cfg.home_dir, channel_id, [("in", json::Json::bool(true)), ("want", json::Json::str("")), ("elsewhere_exp_ms", json::Json::int(0L))])
         emit(link_ui::Ev::AiStepChanged(if kept.get_bool("elsewhere").unwrap_or(false) { link_ui::AiStep::ElsewhereIn(channel_id) } else { link_ui::AiStep::Idle }))
       }
-      _ => ()
+      _ => {
+        if kept.get_i64("elsewhere_exp_ms").unwrap_or(0L) > 0L {
+          let _ = keep_by_link_native(world, cfg.home_dir, channel_id, [("in", json::Json::bool(true)), ("elsewhere_exp_ms", json::Json::int(0L))])
+        }
+      }
     }
   })
 }
 
+/// Withdraws unredeemed standalone invites whose local 24h window passed (or that were superseded by a reissue).
+/// Never withdraws or kicks an AI that already redeemed or joined the roster.
+fn withdraw_expired_elsewhere_invites_native(
+  world : World,
+  cfg : RelayConfig,
+  emit : (link_ui::Ev) -> Unit,
+  now_ms~ : Int64 = -1L,
+) -> Unit {
+  if cfg.session_token.length() == 0 {
+    return ()
+  }
+  let now = if now_ms >= 0L { now_ms } else { clock_now_ms(world) }
+  let entries = match by_link_kept_native(world, cfg.home_dir).as_obj() {
+    Some(o) => o.entries()
+    None => return ()
+  }
+  let clear_pending = fn(channel_id : String, lid : String, is_current : Bool) -> Unit {
+    let _ = rmw_json_state_locked_native(world, cfg.home_dir, BY_LINK, fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+      let whole = match cur? { Some(j) => j; None => return Ok(JsonRmwOp::Keep) }
+      let row = match whole.get(channel_id) { Some(j) => j; None => return Ok(JsonRmwOp::Keep) }
+      let fields : Array[(String, json::Json)] = []
+      if is_current && row.get_str("link_id").unwrap_or("") == lid {
+        fields.push(("elsewhere_exp_ms", json::Json::int(0L)))
+      }
+      let next_pending : Array[json::Json] = []
+      let mut removed = false
+      for p in row.get_array("pending_withdraw").unwrap_or([]) {
+        let s = p.as_str().unwrap_or("")
+        if s == lid { removed = true } else if s.length() > 0 { next_pending.push(json::Json::str(s)) }
+      }
+      if removed {
+        fields.push(("pending_withdraw", json::Json::arr(next_pending)))
+      }
+      if fields.length() == 0 {
+        return Ok(JsonRmwOp::Keep)
+      }
+      Ok(JsonRmwOp::Write(json_with(whole, [(channel_id, json_with(row, fields))])))
+    })
+  }
+  for f in entries {
+    let channel_id = f.0
+    let row = f.1
+    let due : Array[(String, Bool)] = []
+    for p in row.get_array("pending_withdraw").unwrap_or([]) {
+      let lid = p.as_str().unwrap_or("")
+      if lid.length() > 0 { due.push((lid, false)) }
+    }
+    let cur_lid = row.get_str("link_id").unwrap_or("")
+    let cur_exp = row.get_i64("elsewhere_exp_ms").unwrap_or(0L)
+    if cur_lid.length() > 0 && !row.get_bool("in").unwrap_or(false) && cur_exp > 0L && now >= cur_exp {
+      due.push((cur_lid, true))
+    }
+    for item in due {
+      let (lid, is_current) = item
+      let mut beaten = 0
+      while true {
+        let (info, roster) = match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
+          Ok(p) => p
+          Err(FetchOpError::NotFound(_)) => {
+            clear_pending(channel_id, lid, is_current)
+            break
+          }
+          Err(_) => break
+        }
+        if is_in_list_native(roster, lid) || is_out_of_list_native(roster, lid) {
+          clear_pending(channel_id, lid, is_current)
+          break
+        }
+        let (st, body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/api/v1/links?channel_id=" + channel_id, body_json: "" })
+        if !should_commit_http_status(st) {
+          break
+        }
+        let links = match json::parse(body).unwrap_or(json::Json::null()).get_array("links") {
+          Some(v) => v
+          None => break
+        }
+        let mut found : Option[json::Json] = None
+        for l in links {
+          if l.get_str("link_id").unwrap_or("") == lid { found = Some(l) }
+        }
+        match found {
+          None => {
+            clear_pending(channel_id, lid, is_current)
+            break
+          }
+          Some(l) => {
+            let state = l.get_str("state").unwrap_or("")
+            if state == "revoked" || state == "expired" {
+              clear_pending(channel_id, lid, is_current)
+              break
+            }
+            if state == "pending_redeem" || state == "active" {
+              break
+            }
+          }
+        }
+        match change_list_native(world, cfg, channel_id, ListChange::WithdrawInvite(lid), info, roster) {
+          Ok(done) => {
+            wipe_change_native(Some(done))
+            clear_pending(channel_id, lid, is_current)
+            emit(link_ui::Ev::LinkDisconnected(channel_id, lid))
+            break
+          }
+          Err(FetchOpError::Other(410, _)) | Err(FetchOpError::NotFound(_)) => {
+            clear_pending(channel_id, lid, is_current)
+            emit(link_ui::Ev::LinkDisconnected(channel_id, lid))
+            break
+          }
+          Err(e) => {
+            beaten = beaten + 1
+            if !beaten_native(e) || beaten > MAX_BEATEN {
+              log_fault_native(world, "expired unused AI invite was not withdrawn", fetch_op_error_msg(e))
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 /// Makes the links that were not made for want of an answer: their AI is in.
+/// Also withdraws any unredeemed standalone AI invites past their 24h window.
 fn go_on_by_link_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -> Unit) -> Unit {
   let waits = fn(kept : json::Json) -> Bool { kept.get_str("want").unwrap_or("") == "link" && kept.get_bool("in").unwrap_or(false) }
   match by_link_kept_native(world, cfg.home_dir).as_obj() {
@@ -284,6 +410,7 @@ fn go_on_by_link_native(world : World, cfg : RelayConfig, emit : (link_ui::Ev) -
     }
     None => ()
   }
+  withdraw_expired_elsewhere_invites_native(world, cfg, emit)
 }
 
 // ---- Who signs ----
@@ -854,8 +981,16 @@ fn keep_joined_native(world : World, cfg : RelayConfig, offer : JoinOffer, mine 
 
 /// `StartChat`, `EnterByLink` and `BringMyAi`, from the press to the AI in the chat. It takes as long as the station does,
 /// so the runtime has a thread for it.
-fn by_link_cmd_native(world : World, cfg : RelayConfig, cmd : link_ui::Cmd, station : Option[Channel[link_ui::StationCall]], alive : () -> Bool, emit : (link_ui::Ev) -> Unit) -> Unit {
-  let c = ByLink::{ world, cfg, station, alive, emit }
+fn by_link_cmd_native(
+  world : World,
+  cfg : RelayConfig,
+  cmd : link_ui::Cmd,
+  station : Option[Channel[link_ui::StationCall]],
+  alive : () -> Bool,
+  emit : (link_ui::Ev) -> Unit,
+  elsewhere_ttl_ms~ : Int64 = 0L,
+) -> Unit {
+  let c = ByLink::{ world, cfg, station, elsewhere_ttl_ms, alive, emit }
   let fresh = cmd is link_ui::Cmd::EnterByLink(_)
   if cfg.session_token.length() == 0 {
     return say_step_native(c, link_ui::AiStep::Failed(link_ui::AiTrouble::SignedOut, fresh))
@@ -910,11 +1045,40 @@ fn is_on_its_way_native(c : ByLink, channel_id : String) -> Bool {
   link_id.length() > 0 && kept.get_str("want").unwrap_or("").length() > 0 && let_ai_in_native(c.world, c.cfg, channel_id, link_id, false, c.emit) is Ok(_)
 }
 
-/// Tells the stdin-only words that bring an AI from elsewhere into a chat. It comes whenever it does, before the invite expires.
+/// Tells the stdin-only words that bring an AI from elsewhere into a chat.
+/// The invite itself is `Persistent` (`expires_at_ms = 0L`) so once admitted the AI stays until disconnected or chat ends.
+/// When `c.elsewhere_ttl_ms > 0L` (standalone copy-for-my-AI), records a local deadline to withdraw the unused invite after 24 h.
 fn say_elsewhere_native(c : ByLink, channel_id : String, task : String) -> Result[Unit, link_ui::AiTrouble] {
-  let invite = invite_by_link_native(c, channel_id, "", temporary=true)?
-  (c.emit)(link_ui::Ev::HydrateLink(invite.row(c.world, c.cfg.home_dir, channel_id, link_ui::LinkMode::Temporary)))
-  say_step_native(c, link_ui::AiStep::Elsewhere(task, link_core::format_room_join_stdin_block(c.cfg.base_url, invite.token)))
+  let prev = by_link_of_native(c.world, c.cfg.home_dir, channel_id)
+  let old_lid = prev.get_str("link_id").unwrap_or("")
+  let old_in = prev.get_bool("in").unwrap_or(false)
+  let old_exp = prev.get_i64("elsewhere_exp_ms").unwrap_or(0L)
+  let pending : Array[json::Json] = []
+  let mut has_old = false
+  for p in prev.get_array("pending_withdraw").unwrap_or([]) {
+    let s = p.as_str().unwrap_or("")
+    if s.length() > 0 {
+      if s == old_lid { has_old = true }
+      pending.push(json::Json::str(s))
+    }
+  }
+  if c.elsewhere_ttl_ms > 0L && old_lid.length() > 0 && !old_in && old_exp > 0L && !has_old {
+    pending.push(json::Json::str(old_lid))
+  }
+  let invite = invite_by_link_native(c, channel_id, "")?
+  let exp_ms = if c.elsewhere_ttl_ms > 0L { clock_now_ms(c.world) + c.elsewhere_ttl_ms } else { 0L }
+  let fields : Array[(String, json::Json)] = [("elsewhere_exp_ms", json::Json::int(exp_ms))]
+  if pending.length() > 0 {
+    fields.push(("pending_withdraw", json::Json::arr(pending)))
+  }
+  if keep_by_link_native(c.world, c.cfg.home_dir, channel_id, fields) is Err(e) {
+    log_fault_native(c.world, "unused AI invite deadline was not kept", e)
+  }
+  if pending.length() > 0 {
+    withdraw_expired_elsewhere_invites_native(c.world, c.cfg, c.emit)
+  }
+  (c.emit)(link_ui::Ev::HydrateLink(invite.row(c.world, c.cfg.home_dir, channel_id, link_ui::LinkMode::Persistent)))
+  say_step_native(c, link_ui::AiStep::Elsewhere(task, link_core::format_room_join_stdin_block(c.cfg.base_url, invite.token), invite.link_id, exp_ms))
   Ok(())
 }
 

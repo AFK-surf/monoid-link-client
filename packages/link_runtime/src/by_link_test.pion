@@ -144,6 +144,18 @@ fn bl_take(answers : String, uid : String, path : String, body : String, now_ms 
     if info.get_array("members_meta").unwrap_or([]).length() < 2 { return no(409, "waiting_for_peer") }
     return ao_take_message(answers, room, body)
   }
+  if what.ends_with("/disconnect") {
+    let lid = what.slice("/links/".length(), what.length() - "/disconnect".length())
+    let links : Array[json::Json] = []
+    for l in bl_json(answers, "/api/v1/links").get_array("links").unwrap_or([]) {
+      links.push(if l.get_str("link_id").unwrap_or("") == lid { ao_with(l, "state", bl_text("revoked")) } else { l })
+    }
+    let mut out = bl_set(answers, "/api/v1/links", json::Json::obj([("links", json::Json::arr(links))]))
+    for e in said.get_array("roster_entries").unwrap_or([]) {
+      out = match bl_append(out, room, e, said.get_array("epoch_boxes").unwrap_or([])) { Some(o) => o; None => return no(409, "conflict") }
+    }
+    return (200, "{}", out)
+  }
   no(404, "not_found")
 }
 
@@ -224,7 +236,7 @@ fn BlSide::hears(self : BlSide, ev : link_ui::Ev) -> Unit {
         link_ui::AiTrouble::NoModel => "no model"
         link_ui::AiTrouble::Other => "other"
       }) + (if unused { ", link unused" } else { "" }))
-      link_ui::AiStep::Elsewhere(task, command) => {
+      link_ui::AiStep::Elsewhere(task, command, _lid, _exp_ms) => {
         say("elsewhere " + task)
         debug_assert(command.contains("room join") && command.contains("<<'MONOID_LINK_INVITE'"), "elsewhere invite uses stdin-only room join: " + command)
         debug_assert(!command.contains("join mlk1_"), "invite token must not appear in argv: " + command)
@@ -276,7 +288,7 @@ fn bl_redeem(net : BlNet, token : String) -> String {
   net.answers.update(fn(old : String) -> String {
     let links : Array[json::Json] = []
     for l in bl_json(old, "/api/v1/links").get_array("links").unwrap_or([]) {
-      links.push(if l.get_str("link_id").unwrap_or("") != lid { l } else {
+      links.push(if l.get_str("link_id").unwrap_or("") != lid || l.get_str("state").unwrap_or("") == "revoked" { l } else {
         let mut n = ao_with(l, "state", bl_text("pending_redeem"))
         n = ao_with(ao_with(n, "pk_agent_sign", bl_text(b64url_encode(pks))), "pk_agent_box", bl_text(b64url_encode(pkb)))
         ao_with(ao_with(n, "delegation_b64", bl_text(b64url_encode(un))), "delegation_sig_b64", bl_text(b64url_encode(sig)))
@@ -978,5 +990,99 @@ test "a chat that was withdrawn is shown for as long as words written ahead are 
     debug_assert(shown() == Some(link_ui::ChatEnd::Over), "shown as over")
     does(link_ui::Cmd::DiscardPendingSend(cid, "m-1"))
     debug_assert(shown() is None, "until they are deleted")
+  })
+}
+
+test "standalone elsewhere AI stays active past 24h; unused invite withdraws at 24h; Monoid elsewhere never expires" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, chen : BlSide) -> Unit {
+    let run_standalone = fn(side : BlSide, task : String) -> (String, Int64) {
+      let mut got_lid = ""
+      let mut got_exp = -1L
+      by_link_cmd_native(
+        w,
+        side.cfg,
+        link_ui::Cmd::StartChat(task, true),
+        None,
+        fn() -> Bool { true },
+        fn(ev : link_ui::Ev) -> Unit {
+          match ev {
+            link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(_, _, lid, exp)) => {
+              got_lid = lid
+              got_exp = exp
+            }
+            _ => ()
+          }
+          side.hears(ev)
+        },
+        elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS,
+      )
+      (got_lid, got_exp)
+    }
+
+    // 1. Standalone AI that joins: invite is Persistent (0L), stays alive past 1h and 24h, and withdraw skips it.
+    let before1 = clock_now_ms(w)
+    let (lid1, exp1) = run_standalone(lin, "persist after join")
+    let cid1 = bl_cid(lin.token(-1))
+    debug_assert(lid1.length() > 0 && exp1 >= before1 + link_ui::STANDALONE_AI_INVITE_TTL_MS, "standalone carries link_id and 24h deadline")
+    let links1 = bl_json(net.answers.with_lock(fn(s : String) -> String { s }), "/api/v1/links").get_array("links").unwrap_or([])
+    let mut found1 = json::Json::null()
+    for l in links1 { if l.get_str("link_id").unwrap_or("") == lid1 { found1 = l } }
+    debug_assert(found1.get_str("link_mode").unwrap_or("") == "persistent", "invite mode is persistent")
+    debug_assert(json_stringify_or_empty(found1.get("expires_at_ms").unwrap_or(json::Json::str("missing"))) == "null", "persistent invite has null expires_at_ms")
+    let _ = bl_redeem(net, lin.token(-1))
+    debug_assert(handle_auto_admit_event_native(w, lin.cfg, cid1, lid1, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }) is Ok(_), "admit succeeds")
+    let (_, roster1) = match fetch_channel_info_and_roster_typed_native(w, lin.cfg, cid1) {
+      Ok(p) => p
+      Err(e) => panic(fetch_op_error_msg(e))
+    }
+    debug_assert(roster1.active_agents.length() == 1 && roster1.active_agents[0].expires_at_ms == 0L, "roster agent never expires")
+    let plus_1h = before1 + 3600000L + 1000L
+    let plus_24h = exp1 + 3600000L
+    debug_assert(find_expired_roster_agent_ids(roster1.active_agents, plus_1h).length() == 0, "not expired after 1h")
+    debug_assert(find_expired_roster_agent_ids(roster1.active_agents, plus_24h).length() == 0, "not expired after 24h")
+    debug_assert(link_core::check_epoch_send_allowed(roster1.core_roster, plus_1h) is Ok(_), "can send after 1h")
+    debug_assert(link_core::check_epoch_send_allowed(roster1.core_roster, plus_24h) is Ok(_), "can send after 24h")
+    debug_assert(by_link_of_native(w, lin.cfg.home_dir, cid1).get_i64("elsewhere_exp_ms").unwrap_or(-1L) == 0L, "deadline cleared on join")
+    let dc_before = net.count("/disconnect")
+    withdraw_expired_elsewhere_invites_native(w, lin.cfg, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, now_ms=plus_24h)
+    debug_assert(net.count("/disconnect") == dc_before, "joined AI is never withdrawn")
+
+    // 2. Unused standalone invite: kept before 24h, withdrawn via WithdrawInvite after 24h, then rejected.
+    let (lid2, exp2) = run_standalone(maya, "unused expires")
+    let cid2 = bl_cid(maya.token(-1))
+    withdraw_expired_elsewhere_invites_native(w, maya.cfg, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) }, now_ms=exp2 - 1000L)
+    debug_assert(net.count("/disconnect") == dc_before, "not withdrawn before 24h")
+    withdraw_expired_elsewhere_invites_native(w, maya.cfg, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) }, now_ms=exp2 + 1000L)
+    debug_assert(net.count("/disconnect") == dc_before + 1, "withdrawn after 24h")
+    let _ = bl_redeem(net, maya.token(-1))
+    let admitted2 = let_ai_in_native(w, maya.cfg, cid2, lid2, false, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) })
+    debug_assert(admitted2 is Err(AdmitFault::Stop(link_ui::AiStop::Withdrawn, _)), "revoked unused invite cannot be admitted")
+
+    // 3. Monoid 'use an AI from elsewhere' (elsewhere_ttl_ms = 0L): never expires and never auto-withdrawn.
+    let mut lid3 = ""
+    let mut exp3 = -1L
+    by_link_cmd_native(
+      w,
+      chen.cfg,
+      link_ui::Cmd::StartChat("monoid elsewhere", true),
+      None,
+      fn() -> Bool { true },
+      fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(_, _, lid, exp)) => {
+            lid3 = lid
+            exp3 = exp
+          }
+          _ => ()
+        }
+        chen.hears(ev)
+      },
+    )
+    let cid3 = bl_cid(chen.token(-1))
+    debug_assert(lid3.length() > 0 && exp3 == 0L, "Monoid elsewhere has no expiry")
+    withdraw_expired_elsewhere_invites_native(w, chen.cfg, fn(ev : link_ui::Ev) -> Unit { chen.hears(ev) }, now_ms=clock_now_ms(w) + 7L * 86400000L)
+    debug_assert(net.count("/disconnect") == dc_before + 1, "Monoid elsewhere is never auto-withdrawn")
+    let _ = bl_redeem(net, chen.token(-1))
+    debug_assert(handle_auto_admit_event_native(w, chen.cfg, cid3, lid3, fn(ev : link_ui::Ev) -> Unit { chen.hears(ev) }) is Ok(_), "Monoid elsewhere still joins after 7d")
   })
 }
