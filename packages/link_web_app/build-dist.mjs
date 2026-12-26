@@ -20,7 +20,6 @@
 //   --esbuild PATH     Override `esbuild` binary (env: `ESBUILD` or `INVAR_ESBUILD`,
 //                      else `<pkg>/node_modules/.bin/esbuild`, `<repo>/node_modules/.bin/esbuild`,
 //                      `~/.cache/invar-component-tools/esbuild/node_modules/.bin/esbuild`, PATH).
-//   --invar-dir DIR    Accepted for compatibility with the release workflow. No Invar checkout is used.
 //   --skip-wasm-opt    Dev only: skip `wasm-opt`.
 //   --skip-minify-js   Dev only: skip `esbuild --minify`.
 //   --skip-precompress Dev only: skip brotli-11 `.br` sidecar generation.
@@ -83,7 +82,6 @@ const { values: args } = parseArgs({
     pionc: { type: "string" },
     "wasm-opt": { type: "string" },
     esbuild: { type: "string" },
-    "invar-dir": { type: "string" },
     "skip-wasm-opt": { type: "boolean", default: false },
     "skip-minify-js": { type: "boolean", default: false },
     "skip-precompress": { type: "boolean", default: false },
