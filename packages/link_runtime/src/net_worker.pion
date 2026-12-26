@@ -3871,10 +3871,10 @@ fn reseal_channel_backup_boxes_once_native(
     }
   }
   let include_apps = roster_include_apps_native(roster)
-  let min_suite = if recipients_have_legacy_key_native(user_kcs, keep_agents, include_apps) { link_core::suite_id_v1 } else { link_core::suite_id_v2 }
-  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, user_kcs, "", keep_agents, include_apps, min_suite) {
+  // Recipients are already in this chat: seal each recipient by its own key length.
+  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, user_kcs, "", keep_agents, include_apps, link_core::suite_id_v1) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(new_k_epoch); return Err((false, FetchOpError::Integrity(e))) }
+    Err(e) => { wipe_bytes(new_k_epoch); return Err((false, FetchOpError::Integrity(e.log_message()))) }
   }
   let body = json_stringify_or_empty(json::Json::obj([
     ("expected_roster_seq", json::Json::int(roster.roster_seq)),
@@ -6391,10 +6391,10 @@ fn add_channel_member_tx_native(
   }
   all_kcs.push((member_uid, member_kc))
   let new_k_epoch = random_bytes_or_err(world, 32)?
-  let min_suite = if roster_has_legacy_key_native(roster) { link_core::suite_id_v1 } else { link_core::suite_id_v2 }
+  let min_suite = chat_min_suite_native(roster)
   let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, all_kcs, "", [], [], min_suite) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
+    Err(e) => { wipe_bytes(new_k_epoch); return Err(e.log_message()) }
   }
   let commit = match compute_epoch_key_commit_str(channel_id, new_epoch, new_k_epoch) {
     Ok(c) => c
@@ -6465,7 +6465,7 @@ fn make_chat_native(
   }
   let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, 1L, k_epoch, [(my_uid, my_kc)], "", [], [], link_core::suite_id_v2) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(k_epoch); return Err(e) }
+    Err(e) => { wipe_bytes(k_epoch); return Err(e.log_message()) }
   }
   let r0_commit = match compute_epoch_key_commit_str(channel_id, 1L, k_epoch) {
     Ok(c) => c
@@ -6537,7 +6537,10 @@ fn create_channel_v3_native(
     let peer_pin = lookup_pinned_peer_root_native(world, cfg.home_dir, peer_uid)?
     let eff_pin = if expected_peer_root_b64.length() > 0 { expected_peer_root_b64 } else { peer_pin }
     let peer_kc = fetch_verified_keychain_native(world, cfg, peer_uid, eff_pin)?
-    require_suite2_keychain_native(peer_uid, peer_kc)?
+    match require_suite2_keychain_native(peer_uid, peer_kc) {
+      Ok(_) => ()
+      Err(f) => return Err(f.log_message())
+    }
   }
   let channel_id = make_chat_native(world, cfg, title, mode_str, expires_at_ms)?
   let mut final_ep = 1L
@@ -6870,24 +6873,13 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("恢复码熵不足（至少 16 字节 / 128 位）")))
         return cfg
       }
-      let km = match derive_backup_keys_native(r_backup) {
-        Ok(k) => {
-          wipe_bytes(r_backup)
-          k
-        }
-        Err(e) => {
-          wipe_bytes(r_backup)
-          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份密钥派生失败：" + e)))
-          return cfg
-        }
-      }
       let (me_status, me_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
         method: "GET",
         path: "/api/v1/me",
         body_json: "",
       })
       if !should_commit_http_status(me_status) {
-        wipe_backup_keys_native(km)
+        wipe_bytes(r_backup)
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("无法获取账号信息（" + format_http_error_short(me_status, me_body) + "）")))
         return cfg
       }
@@ -6896,15 +6888,26 @@ pub fn handle_cmd_native_step_opts(
         Err(_) => ""
       }
       if user_id.length() == 0 {
-        wipe_backup_keys_native(km)
+        wipe_bytes(r_backup)
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("响应缺少 user_id，恢复演练未通过")))
         return cfg
       }
       let kc = match fetch_verified_keychain_native(world, cfg, user_id, "") {
         Ok(k) => k
         Err(e) => {
-          wipe_backup_keys_native(km)
+          wipe_bytes(r_backup)
           emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("云端密钥链校验失败：" + e)))
+          return cfg
+        }
+      }
+      let km = match derive_backup_keys_for_suite_native(r_backup, kc.pk_backup_box) {
+        Ok(k) => {
+          wipe_bytes(r_backup)
+          k
+        }
+        Err(e) => {
+          wipe_bytes(r_backup)
+          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份密钥派生失败：" + e)))
           return cfg
         }
       }
@@ -8292,11 +8295,10 @@ pub fn handle_cmd_native_step_opts(
         }
         match require_suite2_keychain_native(member_uids[1], peer_kc) {
           Ok(_) => ()
-          Err(e) => {
+          Err(f) => {
             wipe_bytes(k_epoch)
-            log_fault_native(world, "peer keys need update", e)
-            let peer_label = match uuid_to_bytes(member_raw) { Ok(_) => ""; Err(_) => member_raw }
-            let msg = box_key_too_old_ui_native(e, my_uid, peer_label)
+            let msg = f.log_message()
+            log_fault_native(world, "peer keys need update", msg)
             emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(msg)))
             emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(msg)))
             return cfg
@@ -8309,12 +8311,7 @@ pub fn handle_cmd_native_step_opts(
         Ok(b) => b
         Err(e) => {
           wipe_bytes(k_epoch)
-          let err = if e.starts_with("box_key_too_old:") {
-            log_fault_native(world, "my own keys need update", e)
-            box_key_too_old_ui_native(e, my_uid, "")
-          } else {
-            "生成加密密钥失败：" + e
-          }
+          let err = "生成加密密钥失败：" + e.log_message()
           emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
           emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
           return cfg
@@ -8450,22 +8447,13 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::CodeWrong(link_ui::CodeFault::Length)))
         return cfg
       }
-      let km = match derive_backup_keys_native(r_backup) {
-        Ok(k) => { wipe_bytes(r_backup); k }
-        Err(e) => {
-          wipe_bytes(r_backup)
-          log_fault_native(world, "restoring the account", "备份密钥派生失败：" + e)
-          emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
-          return cfg
-        }
-      }
       let (me_status, me_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
         method: "GET",
         path: "/api/v1/me",
         body_json: "",
       })
       if !should_commit_http_status(me_status) {
-        wipe_backup_keys_native(km)
+        wipe_bytes(r_backup)
         log_fault_native(world, "restoring the account", "无法获取账号信息（" + format_http_error_short(me_status, me_body) + "）")
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::NotRestored(link_ui::why_of_status(me_status, me_body))))
         return cfg
@@ -8475,7 +8463,7 @@ pub fn handle_cmd_native_step_opts(
         Err(_) => ""
       }
       if user_id.length() == 0 {
-        wipe_backup_keys_native(km)
+        wipe_bytes(r_backup)
         log_fault_native(world, "restoring the account", "响应缺少 user_id，恢复中止")
         emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native("")))
         return cfg
@@ -8483,8 +8471,17 @@ pub fn handle_cmd_native_step_opts(
       let kc = match fetch_verified_keychain_native(world, cfg, user_id, "") {
         Ok(k) => k
         Err(e) => {
-          wipe_backup_keys_native(km)
+          wipe_bytes(r_backup)
           log_fault_native(world, "restoring the account", "云端密钥链校验失败：" + e)
+          emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
+          return cfg
+        }
+      }
+      let km = match derive_backup_keys_for_suite_native(r_backup, kc.pk_backup_box) {
+        Ok(k) => { wipe_bytes(r_backup); k }
+        Err(e) => {
+          wipe_bytes(r_backup)
+          log_fault_native(world, "restoring the account", "备份密钥派生失败：" + e)
           emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
           return cfg
         }
