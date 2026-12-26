@@ -162,6 +162,14 @@ test("native chat", { timeout: 60000 }, async t => {
     assert.deepEqual(await read("[editor.value, sent, copied]"), ["你好", [], []]);
   });
 
+  async function speech(selector, role = "button") {
+    const { root } = await cdp("DOM.getDocument");
+    const { nodeId } = await cdp("DOM.querySelector", { nodeId: root.nodeId, selector });
+    const { nodes } = await cdp("Accessibility.getPartialAXTree", { nodeId, fetchRelatives: false });
+    const node = nodes.find(n => n.role.value === role && !n.ignored);
+    return node && [node.name.value, node.description?.value];
+  }
+
   await t.test("copy AI instructions, never the waiting message", async () => {
     await mount();
     await tap("#copy-ai");
@@ -173,6 +181,7 @@ test("native chat", { timeout: 60000 }, async t => {
     await emit("AiStepChanged", { t: "Elsewhere", a: ["", "instructions", "L", "20000"], text: "waiting" });
     await tap("#copy-ai");
     assert.deepEqual(await read("copied"), ["instructions", "instructions"]);
+    assert.deepEqual(await speech("#copy-ai"), ["再复制一次", "复制指令给我的 AI"]);
     assert(await visible("#intro"));
     assert(!await visible("#more"));
     assert(!await visible("#new-chat"));
@@ -223,6 +232,8 @@ test("native chat", { timeout: 60000 }, async t => {
       const initial = await rect();
       assert.equal(await read("invitation.querySelector('svg').getBoundingClientRect().width > 0"), width >= 768);
       assert.equal(await read("caption.data"), width < 768 ? "邀请对方" : "先邀请对方");
+      assert.deepEqual(await speech("#invite"), [await read("caption.data"), "复制链接给 TA"]);
+      assert.deepEqual(await speech("#copy-ai"), ["复制指令给我的 AI", undefined]);
       await type("one");
       await enter();
       assert.deepEqual(await rect(), initial);
@@ -239,6 +250,10 @@ test("native chat", { timeout: 60000 }, async t => {
       assert.deepEqual(await commands("LinkAgain"), [["a"]]);
       await emit("LinkReady", "a", "link");
       assert.deepEqual(await read("copied"), ["link"]);
+      assert.deepEqual(await speech("#invite"), width < 768
+        ? ["再复制一次", "复制链接给 TA"] : ["再复制一次链接", undefined]);
+      assert.deepEqual(await speech("#copy-ai"), width < 768
+        ? ["复制指令给我的 AI", undefined] : ["接入我的 AI", "复制指令给我的 AI"]);
     });
   }
 
@@ -309,9 +324,12 @@ test("native chat", { timeout: 60000 }, async t => {
       assert.equal((await status()).trim(), "我的 AI");
       assert.match(await read("document.getElementById('chat-note').innerText"), /我的 AI 已加入/);
       assert(!await visible("#chat-agents .online:not([hidden])"));
+      const activity = () => speech("#chat-agents .online", "image");
+      assert.equal(await activity(), undefined);
       await emit("ChatHere", "old", [], [["L", "Listens"]]);
       assert.equal(await status(), "我的 AI");
       assert.deepEqual(await dots(), ["我的 AI"]);
+      assert.deepEqual(await activity(), ["最近有活动", undefined]);
       await type("next");
       await enter();
       assert(!await visible(".msg-working"), "sending isn't proof that an AI has picked it up");
