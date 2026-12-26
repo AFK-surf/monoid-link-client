@@ -1789,6 +1789,25 @@ pub fn derive_backup_keys_native(r_backup : Bytes) -> Result[BackupKeyMaterial, 
   }
 }
 
+/// Derives backup keys matching the suite of `kc_pk_backup_box` on the verified keychain (32B v1 or 1216B v2).
+pub fn derive_backup_keys_for_suite_native(r_backup : Bytes, kc_pk_backup_box : Bytes) -> Result[BackupKeyMaterial, String] {
+  let res = match link_core::box_suite_of(kc_pk_backup_box) {
+    Ok(s) if s == link_core::suite_id_v1 => link_core::derive_backup_keys_v1(r_backup)
+    Ok(s) if s == link_core::suite_id_v2 => link_core::derive_backup_keys(r_backup)
+    Ok(s) => return Err("unsupported backup box key suite: " + s.to_string())
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  match res {
+    Ok(k) => Ok(BackupKeyMaterial::{
+      sk_recovery: k.sk_recovery_seed,
+      pk_recovery: k.pk_recovery,
+      sk_backup_box: k.sk_backup_box,
+      pk_backup_box: k.pk_backup_box,
+    })
+    Err(e) => Err(link_core::core_error_message(e))
+  }
+}
+
 pub fn wipe_backup_keys_native(km : BackupKeyMaterial) -> Unit {
   wipe_bytes(km.sk_recovery)
   wipe_bytes(km.sk_backup_box)
@@ -2262,45 +2281,22 @@ fn keychain_has_legacy_key_native(kc : VerifiedKeychain) -> Bool {
   false
 }
 
-/// True when any recipient in the given lists still uses a 32-byte suite 1 box key.
-pub fn recipients_have_legacy_key_native(
-  user_keychains : Array[(String, VerifiedKeychain)],
-  agents : Array[(String, Bytes)],
-  apps : Array[(String, Bytes)],
-) -> Bool {
-  for pair in user_keychains {
-    if keychain_has_legacy_key_native(pair.1) {
-      return true
-    }
-  }
-  for ag in agents {
-    if ag.1.length() == 32 {
-      return true
-    }
-  }
-  for app in apps {
-    if app.0.length() > 0 && app.1.length() == 32 {
-      return true
-    }
-  }
-  false
-}
-
-/// True when an existing chat already holds any 32-byte suite 1 member, AI, or app box key.
-pub fn roster_has_legacy_key_native(roster : VerifiedRoster) -> Bool {
+/// Minimum epoch box suite allowed for a chat: `1` when any current member, active AI, or app
+/// still holds a 32-byte suite 1 box key; `2` otherwise.
+pub fn chat_min_suite_native(roster : VerifiedRoster) -> Int {
   for pair in roster.member_keychains {
     if keychain_has_legacy_key_native(pair.1) {
-      return true
+      return link_core::suite_id_v1
     }
   }
   for ag in roster.core_roster.agents {
     if !ag.kicked && ag.pk_agent_box.length() == 32 {
-      return true
+      return link_core::suite_id_v1
     }
   }
   match roster.app_pk_box {
-    Some(b) if b.length() == 32 => true
-    _ => false
+    Some(b) if b.length() == 32 => link_core::suite_id_v1
+    _ => link_core::suite_id_v2
   }
 }
 
@@ -2311,77 +2307,101 @@ fn is_suite2_box_key_native(pk_box : Bytes) -> Bool {
   }
 }
 
+/// Typed owner of a box key that is too old for a post-quantum (`suite_id = 2`) chat.
+pub enum OldKeyOwner {
+  /// `(user_id, device_id, device_label)`
+  Device(String, String, String)
+  /// `(user_id)`
+  Backup(String)
+  /// `(link_id)`
+  Ai(String)
+  /// `(app_binding_id)`
+  App(String)
+  /// `(recipient_id)`
+  Other(String)
+}
+
+pub struct OldKeyFault {
+  pub owner : OldKeyOwner
+}
+
+pub fn OldKeyFault::log_message(self : OldKeyFault) -> String {
+  match self.owner {
+    OldKeyOwner::Device(uid, did, label) => {
+      let shown = if label.length() > 0 { label } else { short_id(did) }
+      if uid.length() > 0 {
+        "device " + shown + " (" + short_id(did) + ") of user " + uid + " uses a 32-byte suite 1 box key and must update"
+      } else {
+        "device (" + short_id(did) + ") uses a 32-byte suite 1 box key and must update"
+      }
+    }
+    OldKeyOwner::Backup(uid) => "recovery backup key of user " + uid + " uses a 32-byte suite 1 box key and must update"
+    OldKeyOwner::Ai(lid) => "AI/station (" + short_id(lid) + ") uses a 32-byte suite 1 box key and must update"
+    OldKeyOwner::App(bid) => "app (" + short_id(bid) + ") uses a 32-byte suite 1 box key and must update"
+    OldKeyOwner::Other(rid) => rid + " uses a 32-byte suite 1 box key and must update"
+  }
+}
+
+pub fn OldKeyFault::to_ui(self : OldKeyFault, my_uid : String, peer_name : String) -> link_ui::OldKeyWho {
+  match self.owner {
+    OldKeyOwner::Device(uid, _, _) => if my_uid.length() > 0 && uid == my_uid { link_ui::OldKeyWho::MyDevice } else { link_ui::OldKeyWho::PeerDevice(peer_name) }
+    OldKeyOwner::Backup(uid) => if my_uid.length() > 0 && uid == my_uid { link_ui::OldKeyWho::MyBackup } else { link_ui::OldKeyWho::PeerBackup(peer_name) }
+    OldKeyOwner::Ai(_) => link_ui::OldKeyWho::Ai
+    OldKeyOwner::App(_) => link_ui::OldKeyWho::App
+    OldKeyOwner::Other(_) => link_ui::OldKeyWho::PeerDevice(peer_name)
+  }
+}
+
+pub enum SealError {
+  TooOld(OldKeyFault)
+  Other(String)
+}
+
+pub fn SealError::log_message(self : SealError) -> String {
+  match self {
+    SealError::TooOld(f) => f.log_message()
+    SealError::Other(e) => e
+  }
+}
+
 /// Rejects any member keychain that still carries a legacy suite 1 device or backup box key.
-pub fn require_suite2_keychain_native(user_id : String, kc : VerifiedKeychain) -> Result[Unit, String] {
+pub fn require_suite2_keychain_native(user_id : String, kc : VerifiedKeychain) -> Result[Unit, OldKeyFault] {
   for dev in kc.active_devices {
     if !is_suite2_box_key_native(dev.pk_device_box) {
-      let label = if dev.label.length() > 0 { dev.label } else { short_id(dev.device_id) }
-      return Err("box_key_too_old: device " + label + " (" + short_id(dev.device_id) + ") of user " + user_id + " uses a 32-byte suite 1 box key and must update")
+      return Err(OldKeyFault::{ owner: OldKeyOwner::Device(user_id, dev.device_id, dev.label) })
     }
   }
   if !is_suite2_box_key_native(kc.pk_backup_box) {
-    return Err("box_key_too_old: recovery backup key of user " + user_id + " uses a 32-byte suite 1 box key and must update")
+    return Err(OldKeyFault::{ owner: OldKeyOwner::Backup(user_id) })
   }
   Ok(())
 }
 
-/// Converts an internal `box_key_too_old:` fault string into user-facing copy that names who must update
-/// without leaking internal prefixes, UUIDs, or protocol suite numbers.
-pub fn box_key_too_old_ui_native(raw : String, my_uid : String, peer_name : String) -> String {
-  let is_mine = my_uid.length() > 0 && str_contains(raw, "of user " + my_uid + " ")
-  let peer_prefix = if peer_name.length() > 0 { peer_name + " 的" } else { "对方的" }
-  if raw.starts_with("box_key_too_old: AI/station") {
-    return "对方的 AI 版本太旧，不支持后量子加密，请对方升级后再试。"
-  }
-  if raw.starts_with("box_key_too_old: app") {
-    return "这个应用版本太旧，不支持后量子加密，请升级后再试。"
-  }
-  if raw.starts_with("box_key_too_old: recovery backup key") {
-    return if is_mine {
-      "你的恢复密钥版本太旧，不支持后量子加密，请升级后再试。"
-    } else {
-      peer_prefix + "恢复密钥版本太旧，不支持后量子加密，请对方升级后再试。"
-    }
-  }
-  if raw.starts_with("box_key_too_old: device ") {
-    return if is_mine {
-      "你的这台设备版本太旧，不支持后量子加密，请升级后再试。"
-    } else {
-      peer_prefix + "设备版本太旧，不支持后量子加密，请对方升级后再试。"
-    }
-  }
-  "对方或你的设备版本太旧，不支持后量子加密，请升级后再试。"
-}
-
-fn describe_box_key_too_old_native(
+fn old_key_fault_for_recipient_native(
   rid : String,
   user_keychains : Array[(String, VerifiedKeychain)],
-) -> String {
+) -> OldKeyFault {
   if rid.length() > 4 && rid.slice(0, 4) == "dev:" {
     let did = rid.slice(4, rid.length())
     for pair in user_keychains {
       for dev in pair.1.active_devices {
         if dev.device_id == did {
-          let label = if dev.label.length() > 0 { dev.label } else { short_id(did) }
-          return "box_key_too_old: device " + label + " (" + short_id(did) + ") of user " + pair.0 + " uses a 32-byte suite 1 box key and must update"
+          return OldKeyFault::{ owner: OldKeyOwner::Device(pair.0, did, dev.label) }
         }
       }
     }
-    return "box_key_too_old: device (" + short_id(did) + ") uses a 32-byte suite 1 box key and must update"
+    return OldKeyFault::{ owner: OldKeyOwner::Device("", did, "") }
   }
   if rid.length() > 7 && rid.slice(0, 7) == "backup:" {
-    let uid = rid.slice(7, rid.length())
-    return "box_key_too_old: recovery backup key of user " + uid + " uses a 32-byte suite 1 box key and must update"
+    return OldKeyFault::{ owner: OldKeyOwner::Backup(rid.slice(7, rid.length())) }
   }
   if rid.length() > 6 && rid.slice(0, 6) == "agent:" {
-    let lid = rid.slice(6, rid.length())
-    return "box_key_too_old: AI/station (" + short_id(lid) + ") uses a 32-byte suite 1 box key and must update"
+    return OldKeyFault::{ owner: OldKeyOwner::Ai(rid.slice(6, rid.length())) }
   }
   if rid.length() > 4 && rid.slice(0, 4) == "app:" {
-    let bid = rid.slice(4, rid.length())
-    return "box_key_too_old: app (" + short_id(bid) + ") uses a 32-byte suite 1 box key and must update"
+    return OldKeyFault::{ owner: OldKeyOwner::App(rid.slice(4, rid.length())) }
   }
-  "box_key_too_old: " + rid + " uses a 32-byte suite 1 box key and must update"
+  OldKeyFault::{ owner: OldKeyOwner::Other(rid) }
 }
 
 pub fn seal_epoch_boxes_for_users_native(
@@ -2394,7 +2414,7 @@ pub fn seal_epoch_boxes_for_users_native(
   include_agents : Array[(String, Bytes)],
   include_apps : Array[(String, Bytes)],
   min_suite : Int,
-) -> Result[Array[json::Json], String] {
+) -> Result[Array[json::Json], SealError] {
   let recipients : Array[link_core::EpochRecipient] = []
   for ui in 0..<user_keychains.length() {
     let uid = user_keychains[ui].0
@@ -2438,7 +2458,7 @@ pub fn seal_epoch_boxes_for_users_native(
         for prev in randoms {
           wipe_bytes(prev)
         }
-        return Err(e)
+        return Err(SealError::Other(e))
       }
     }
   }
@@ -2455,8 +2475,8 @@ pub fn seal_epoch_boxes_for_users_native(
   }
   let sealed = match res {
     Ok(bs) => bs
-    Err(link_core::CoreError::BoxKeyTooOld(rid)) => return Err(describe_box_key_too_old_native(rid, user_keychains))
-    Err(e) => return Err(link_core::core_error_message(e))
+    Err(link_core::CoreError::BoxKeyTooOld(rid)) => return Err(SealError::TooOld(old_key_fault_for_recipient_native(rid, user_keychains)))
+    Err(e) => return Err(SealError::Other(link_core::core_error_message(e)))
   }
   let boxes : Array[json::Json] = []
   for eb in sealed {
@@ -3029,7 +3049,10 @@ pub fn was_user_member_in_epoch_native(roster : VerifiedRoster, user_id : String
 pub fn roster_include_apps_native(roster : VerifiedRoster) -> Array[(String, Bytes)] {
   if roster.channel_kind == "app_audit" && roster.app_binding_id.length() > 0 {
     match roster.app_pk_box {
-      Some(pk) => if pk.length() == 32 { [(roster.app_binding_id, pk)] } else { [] }
+      Some(pk) => match link_core::box_suite_of(pk) {
+        Ok(_) => [(roster.app_binding_id, pk)]
+        Err(_) => []
+      }
       None => []
     }
   } else {
