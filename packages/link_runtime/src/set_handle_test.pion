@@ -173,6 +173,7 @@ test "a username saved as the Monoid account changes is told to nobody and writt
         back_hook: None,
         dark_mode: None,
         send_button: None, on_share_link: None, on_mend_ai: None, link_station: None, room_statuses: None, ai_sessions: None, window_keys: None, own_window: None, language: fn() -> String { "zh" },
+        app_version: None,
       }
       stage.store(0)
       refuse.store(if case == "refused" { 1 } else { 0 })
@@ -229,5 +230,84 @@ test "a username saved as the Monoid account changes is told to nobody and writt
     }
     wake_mock_http_quit(w, port)
   })
+  tcp_close(w, lfd)
+}
+
+test "guest display name saves via PATCH /api/v1/me with JSON escaping, empty handle, and clear" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let root = "/tmp/mlk-set-display-name-" + clock_now_ms(w).to_string()
+  let asked = AtomicInt::new(0)
+  let last_body = Mutex::new("")
+  let reply_name = Mutex::new("")
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let (method, target, body) = mock_http_req_target(mock_http_read_full(w, cfd))
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "PATCH" && target == "/api/v1/me" {
+          let _ = asked.fetch_add(1)
+          last_body.update(fn(_old : String) -> String { body })
+          let mut rn = ""
+          reply_name.with_lock(fn(cur : String) -> Unit { rn = cur })
+          let resp = json_stringify_or_empty(json::Json::obj([
+            ("handle", json::Json::str("")),
+            ("display_name", json::Json::str(rn)),
+          ]))
+          mock_http_reply(w, cfd, 200, resp)
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let dir = sh_account(w, root, url)
+    let cfg = RelayConfig::{ base_url: url, session_token: "tok-lin", home_dir: dir, root_home_dir: root }
+    let save_dn = fn(typed : String) -> (String, Bool, link_ui::Notice) {
+      let mut got_name = "<none>"
+      let mut ok = false
+      let mut err = link_ui::Notice::Nothing
+      let _ = handle_cmd_native_step(w, cfg, link_ui::Cmd::SetDisplayName(typed), fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::HydrateProfile(_, dn) => got_name = dn
+          link_ui::Ev::DisplayNameSaveDone(s, e) => { ok = s; err = e }
+          _ => ()
+        }
+      })
+      (got_name, ok, err)
+    }
+
+    // 1. Invalid inputs rejected locally with zero network requests.
+    let (_, ok_ctrl, err_ctrl) = save_dn("a\nb")
+    sh_must(!ok_ctrl && err_ctrl == link_ui::Notice::NameInvalid, "control char rejected")
+    let mut over = ""
+    for _i in 0..<81 { over = over + "a" }
+    let (_, ok_len, err_len) = save_dn(over)
+    sh_must(!ok_len && err_len == link_ui::Notice::NameInvalid, "81 chars rejected")
+    sh_must(asked.load() == 0, "invalid display names never hit network")
+
+    // 2. JSON-escaped special chars work even when server returns empty handle.
+    let tricky = "小满 \"A\" \\ B"
+    reply_name.update(fn(_old : String) -> String { tricky })
+    let (dn1, ok1, _) = save_dn("  " + tricky + "  ")
+    sh_must(ok1 && dn1 == tricky, "tricky name saved with empty handle")
+    let mut sent1 = ""
+    last_body.with_lock(fn(s : String) -> Unit { sent1 = s })
+    let parsed1 = match json::parse(sent1) { Ok(j) => j; Err(_) => panic("request body is valid JSON: " + sent1) }
+    sh_must(parsed1.get_str("display_name").unwrap_or("") == tricky, "escaped JSON round-trips")
+    sh_must(sh_auth(w, dir).get_str("display_name").unwrap_or("") == tricky, "auth.json persisted display name")
+
+    // 3. Clearing display name with empty string is allowed.
+    reply_name.update(fn(_old : String) -> String { "" })
+    let (dn2, ok2, _) = save_dn("   ")
+    sh_must(ok2 && dn2 == "", "empty display name clears name")
+    sh_must(sh_auth(w, dir).get_str("display_name").unwrap_or("x") == "", "auth.json cleared display name")
+
+    wake_mock_http_quit(w, port)
+  })
+  let _ = fs::remove_dir(w, root)
   tcp_close(w, lfd)
 }

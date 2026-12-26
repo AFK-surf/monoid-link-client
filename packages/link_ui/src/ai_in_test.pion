@@ -1,0 +1,853 @@
+// An AI that takes up the words given out on the page of a new chat: how the page hears of it from a runtime that tells of
+// the chat only then, and that the AI of another chat leaves the page as it is.
+
+import "signals"
+import "ui"
+import "view"
+
+fn ai_in_words(token : String) -> String {
+  "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\n\{token}\nMONOID_LINK_INVITE"
+}
+
+/// What calls my AI on the page of a chat: on a phone from the line to write in, on a desktop in my seat. `own`: by words I
+/// paste to it.
+fn calls_mine(phone : Bool, own : Bool) -> String { if phone { say_bring_ai() } else if own { say_copy_for_my_ai() } else { say_pull_in() } }
+
+/// What brings them, till it was pressed: on a phone in the middle of the page, on a desktop in their seat.
+fn calls_them(phone : Bool) -> String { if phone { say_copy_link_for_them() } else { say_copy_link() } }
+
+/// Whether the page has my AI in: a desktop says so, and on a phone there is nothing to press for it any more.
+fn mine_is_in(t : ui::Tester, phone : Bool) -> Bool {
+  if !phone { return ts_shows(t, say_is_in()) }
+  for words in [say_bring_ai(), say_copied(), say_try_again()] { if t.all(view::Role::Button, label=words).length() > 0 { return false } }
+  true
+}
+
+/// To the page of another new chat: on a phone through the list of chats.
+fn to_new_chat(t : ui::Tester, phone : Bool) -> Unit {
+  if phone && t.try_get(view::Role::Button, label=say_back()) is Ok(_) { t.click(view::Role::Button, label=say_back()); t.run_for(700.0) }
+  // (a chat nobody is in yet is called the same, under it)
+  let mut at = (0.0, 10000.0)
+  for b in t.all(view::Role::Button, label=say_new_chat()) { if b.rect.1 < at.1 { at = (b.rect.0 + b.rect.2 / 2.0, b.rect.1 + b.rect.3 / 2.0) } }
+  if at.1 > 9000.0 { panic("no way to a new chat") }
+  t.tap(at.0, at.1)
+  t.run_for(700.0)
+}
+
+/// (what was copied is told a frame after)
+fn ai_in_settles(t : ui::Tester) -> Unit {
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  t.frame(ms=400.0)
+}
+
+/// A chat of mine nobody else is in yet.
+fn ai_in_chat(like : UiSnapshot, cid : String) -> Ev {
+  Ev::HydrateChannel(ChannelRecoverability::{ ..like.onboarding.channels[0], channel_id: cid, channel_name: say_new_chat(), peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn })
+}
+
+/// The invite `lid` for an AI to come into the chat `cid` by.
+fn ai_in_invite(like : UiSnapshot, cid : String, lid : String, state : AgentState) -> Ev {
+  Ev::HydrateLink(ActiveLink::{ ..sa_temp_link(like.links[0], cid, 0L, state), link_id: lid, link_mode: LinkMode::Persistent })
+}
+
+/// An AI is in the chat `cid`, which nobody was told of before, by its invite `lid`: as a browser says it, or an app of its
+/// own (`app`), which makes the link only then.
+fn ai_in_comes(emit : (Ev) -> Unit, like : UiSnapshot, cid : String, lid : String, app~ : Bool = false) -> Unit {
+  emit(ai_in_invite(like, cid, lid, AgentState::Connected))
+  emit(ai_in_chat(like, cid))
+  if app {
+    emit(Ev::LinkReady(cid, "https://monoid.link/join#" + cid))
+    emit(Ev::AiStepChanged(AiStep::Idle))
+  } else {
+    emit(Ev::LinkAdmitted(cid, lid, 2L))
+    emit(Ev::AiStepChanged(AiStep::ElsewhereIn(cid)))
+  }
+  emit(Ev::StatusNotice(Notice::AiIn))
+}
+
+/// The page of a browser with no chat in it yet. `asked`: what it asked for, in order.
+struct AiInPage {
+  t : ui::Tester
+  on : String
+  like : UiSnapshot
+  emit : (Ev) -> Unit
+  asked : signals::Ref[Array[String]]
+  /// What it said is out of it.
+  out : signals::Ref[Array[GivenOut]]
+  /// The clock itself, which the page is told of only now and then.
+  now : signals::Ref[Int64]
+  close : () -> Unit
+}
+
+/// `own`: in an app of its own, or a browser; else inside Monoid. `elsewhere`: an AI from elsewhere may be asked for there.
+fn ai_in_page(phone : Bool, own~ : Bool = true, elsewhere~ : Bool = false) -> AiInPage {
+  let on = if phone { "phone" } else { "desktop" }
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let asked : signals::Ref[Array[String]] = signals::ref_new([])
+  let out : signals::Ref[Array[GivenOut]] = signals::ref_new([])
+  let now = signals::ref_new(1000000L)
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChatFor(_, _, card) => asked.v.push("ai " + card)
+      Cmd::StartChatLinkOnly(_, req, card) => asked.v.push("link " + card + " " + req)
+      Cmd::LinkAgain(cid) => asked.v.push("again " + cid)
+      Cmd::EnterByLink(elsewhere) => asked.v.push(if elsewhere { "in with an AI" } else { "in alone" })
+      Cmd::BringMyAi(cid, _) => asked.v.push("ai for " + cid)
+      Cmd::GaveOut(what) => out.v.push(what)
+      Cmd::SendMessage(cid, _, _) => asked.v.push("said in " + cid)
+      _ => ()
+    }
+  })
+  let like = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+  let snap = UiSnapshot::{ ..like, is_guest: true, ai_elsewhere: elsewhere, now_ms: now.v, onboarding: OnboardingState::{ ..like.onboarding, channels: [] }, messages: [], links: [] }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      if phone {
+        build_mobile_view(root, worker, initial_snapshot=snap, plugin_host=sa_host(embedded=!own), now_ms_fn=fn() { now.v })
+      } else {
+        build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=sa_host(embedded=!own), now_ms_fn=fn() { now.v })
+      }
+    },
+    w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+  )
+  worker.send(Cmd::RefreshAll)
+  t.frame(ms=400.0)
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit, " + on) }
+  AiInPage::{ t: t, on: on, like: like, emit: emit, asked: asked, out: out, now: now, close: fn() { worker.close(); t.dispose() } }
+}
+
+/// (the first of that name: a chat nobody is in yet is called what begins one is, under it)
+fn AiInPage::press(self : AiInPage, label : String) -> Unit {
+  let all = self.t.all(view::Role::Button, label=label)
+  if all.length() == 0 { panic("nothing to press: " + label + ", " + self.on) }
+  let r = all[0].rect
+  self.t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  ai_in_settles(self.t)
+}
+
+/// (the last of that name: a chat in the list nobody is in yet, or what closes a sheet, which the page under it does too)
+fn AiInPage::press_last(self : AiInPage, label : String) -> Unit {
+  let all = self.t.all(view::Role::Button, label=label)
+  let r = all[all.length() - 1].rect
+  self.t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  ai_in_settles(self.t)
+}
+
+/// (the lowest of that name: the chat nobody is in yet, and not the bar's press for a new one)
+fn AiInPage::press_row(self : AiInPage, label : String) -> Unit {
+  let all = self.t.all(view::Role::Button, label=label)
+  if all.length() == 0 { panic("no chat to press: " + label + ", " + self.on) }
+  let mut r = all[0].rect
+  for one in all { if one.rect.1 > r.1 { r = one.rect } }
+  self.t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  self.t.run_for(700.0)
+}
+
+/// The chat on show: the one what is written now goes into.
+fn AiInPage::writes_in(self : AiInPage) -> String {
+  let fields = self.t.all(view::Role::TextField)
+  if fields.length() != 1 { return "\{fields.length()} fields" }
+  let r = fields[0].rect
+  self.t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  self.t.type_text("hello")
+  ai_in_settles(self.t)
+  self.press(say_send())
+  self.asked.v[self.asked.v.length() - 1]
+}
+
+/// The chat `cid` with `who` in it, in which something was said.
+fn AiInPage::has_chat(self : AiInPage, cid : String, who : String) -> Unit {
+  (self.emit)(Ev::HydrateChannel(ChannelRecoverability::{ ..self.like.onboarding.channels[0], channel_id: cid, channel_name: who, peer_user_id: "u-" + cid, peer_handle: "", peer_display_name: who, made_by_me: false, over: ChatEnd::GoesOn }))
+  (self.emit)(Ev::HydrateMessage(ChatMessage::{ ..ts_message(self.like.messages[0], 1L, SpeakerRole::PeerHuman, "from before"), channel_id: cid }))
+}
+
+/// The link of a new chat, asked for as `asked`, is there: that of `cid`.
+fn AiInPage::link_comes(self : AiInPage, asked : String, cid : String) -> Unit {
+  (self.emit)(ai_in_chat(self.like, cid))
+  (self.emit)(Ev::RoomTask(cid, say_no_task()))
+  (self.emit)(Ev::LinkReadyFor(asked.split(" ")[2], cid, "https://monoid.link/join#" + cid))
+  ai_in_settles(self.t)
+}
+
+fn AiInPage::shows(self : AiInPage, words : String, there : Bool, why : String) -> Unit {
+  ts_must(self.t, words, there, why + ", " + self.on)
+}
+
+fn AiInPage::phone(self : AiInPage) -> Bool { self.on == "phone" }
+
+fn AiInPage::mine_in(self : AiInPage, there : Bool, why : String) -> Unit {
+  if mine_is_in(self.t, self.phone()) != there { panic((if there { "my AI is not in: " } else { "my AI is in: " }) + why + ", " + self.on) }
+}
+
+/// The page of the link of `who` is up, or none is: who asks, and the one press into it. (The chat it leads to goes on under
+/// the same words on a phone, till something is said.)
+fn AiInPage::at_link(self : AiInPage, who : String, there : Bool, why : String) -> Unit {
+  if there { self.shows(say_wants_chat(who), true, why) }
+  let mut ways = 0
+  for words in [say_go_in(), say_go_in_again()] { ways += self.t.all(view::Role::Button, label=words).length() }
+  if (ways == 1) != there { panic("\{ways} ways into the chat of \{who}: " + why + ", " + self.on) }
+}
+
+/// What was asked for last, which is the `n`th thing asked for.
+fn AiInPage::asked_last(self : AiInPage, n : Int, why : String) -> String {
+  if self.asked.v.length() != n { panic("asked for \{self.asked.v.length()} things, not \{n}: " + why + ", " + self.on) }
+  self.asked.v[n - 1]
+}
+
+/// The words for an AI to come into `cid` by the invite `lid`, as the runtime gives them.
+fn AiInPage::gives(self : AiInPage, cid : String, lid : String) -> Unit {
+  (self.emit)(ai_in_invite(self.like, cid, lid, AgentState::WaitingRedeem))
+  (self.emit)(Ev::AiStepChanged(AiStep::Elsewhere("", ai_in_words("mlk1_" + lid), lid, self.now.v + STANDALONE_AI_INVITE_TTL_MS)))
+  ai_in_settles(self.t)
+}
+
+fn AiInPage::comes(self : AiInPage, cid : String, lid : String, app~ : Bool = false) -> Unit {
+  ai_in_comes(self.emit, self.like, cid, lid, app=app)
+  ai_in_settles(self.t)
+}
+
+/// I am let into `cid`, a chat with `who`, by its link. `there`: I am taken there too, as it is still the one opened last.
+fn AiInPage::in_by_link(self : AiInPage, cid : String, who : String, there~ : Bool = true) -> Unit {
+  (self.emit)(Ev::HydrateChannel(ChannelRecoverability::{ ..self.like.onboarding.channels[0], channel_id: cid, peer_user_id: "u-" + cid, peer_display_name: who, made_by_me: false, over: ChatEnd::GoesOn }))
+  if there { (self.emit)(Ev::SelectChannel(cid)) }
+  (self.emit)(Ev::AiStepChanged(AiStep::Idle))
+  ai_in_settles(self.t)
+}
+
+/// The link of `name`, to the chat `cid`, is opened.
+fn AiInPage::link_opens(self : AiInPage, name : String, cid : String) -> Unit {
+  (self.emit)(Ev::LinkOpened(LinkFrom::{ channel_id: cid, name: name, ai: "", task: "" }))
+  ai_in_settles(self.t)
+}
+
+test "an AI that takes up the words of a new chat makes the page that chat's, one of another chat leaves the words" {
+  for how in [(true, false), (false, false), (true, true), (false, true)] {
+    let (phone, app) = how
+    let on = (if phone { "phone" } else { "desktop" }) + (if app { ", an app of its own" } else { "" })
+    let none : Option[(Ev) -> Unit] = None
+    let tell = signals::ref_new(none)
+    let started = signals::ref_new(0)
+    let linked : signals::Ref[Array[String]] = signals::ref_new([])
+    let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+      tell.v = Some(emit)
+      match cmd {
+        Cmd::StartChatFor(_, true, _) => started.v = started.v + 1
+        Cmd::LinkAgain(cid) => linked.v.push(cid)
+        _ => ()
+      }
+    })
+    let base = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+    let snap = UiSnapshot::{ ..base, is_guest: true, now_ms: 1000000L, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        if phone {
+          build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=sa_host(), now_ms_fn=fn() { 1000000L })
+        } else {
+          build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=sa_host(), now_ms_fn=fn() { 1000000L })
+        }
+      },
+      w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+    )
+    t.frame(ms=400.0)
+    if !phone { t.click(view::Role::Button, label=say_new_chat()); t.frame(ms=400.0) }
+    t.click(view::Role::Button, label=calls_mine(phone, true))
+    t.frame(ms=200.0)
+    let emit = match tell.v { Some(f) => f; None => panic("missing emit, " + on) }
+    emit(Ev::HydrateLink(ActiveLink::{ ..sa_temp_link(base.links[0], "ch-new", 0L, AgentState::WaitingRedeem), link_id: "lnk-new", link_mode: LinkMode::Persistent }))
+    emit(Ev::AiStepChanged(AiStep::Elsewhere("", ai_in_words("mlk1_new"), "lnk-new", 1000000L + STANDALONE_AI_INVITE_TTL_MS)))
+    ai_in_settles(t)
+    ts_must(t, say_copied(), true, "the words are out, " + on)
+
+    // The AI of a chat from before a reload comes in: the words of this page are still out, and stay the same.
+    ai_in_comes(emit, base, "ch-old", "lnk-old", app=app)
+    ai_in_settles(t)
+    ts_must(t, say_copied(), true, "the words of this page are still out, " + on)
+    ts_must(t, say_is_in(), false, "nobody is in the chat of this page, " + on)
+    t.click(view::Role::Button, label=say_copied())
+    ai_in_settles(t)
+    debug_assert(started.v == 1 && t.clipboard().contains("mlk1_new"), "the same words once more, " + on)
+
+    // Its own comes in: the page is that chat's, and only its link is still to be sent.
+    let copies = t.clipboard_writes()
+    ai_in_comes(emit, base, "ch-new", "lnk-new", app=app)
+    ai_in_settles(t)
+    debug_assert(mine_is_in(t, phone), "in, " + on)
+    ts_must(t, say_copied(), false, "no words are out any more, " + on)
+    ts_must(t, calls_mine(phone, true), false, "no other AI is asked for, " + on)
+    debug_assert(t.clipboard_writes() == copies, "nothing is copied by itself, " + on)
+    t.click(view::Role::Button, label=calls_them(phone))
+    t.frame(ms=200.0)
+    debug_assert(linked.v.length() == 1 && linked.v[0] == "ch-new" && started.v == 1, "the link of that chat, " + on)
+    worker.close()
+    t.dispose()
+  }
+}
+
+test "loaded again, the first page goes on with the chat that was being made" {
+  for phone in [true, false] {
+    let on = if phone { "phone" } else { "desktop" }
+    let none : Option[(Ev) -> Unit] = None
+    let tell = signals::ref_new(none)
+    let asked : signals::Ref[Array[String]] = signals::ref_new([])
+    let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+      tell.v = Some(emit)
+      match cmd {
+        Cmd::LinkAgain(cid) => asked.v.push(cid)
+        Cmd::StartChatLinkOnly(_, _, _) => asked.v.push("another")
+        _ => ()
+      }
+    })
+    let base = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+    let snap = UiSnapshot::{ ..base, is_guest: true, now_ms: 1000000L, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        if phone {
+          build_mobile_view(root, worker, initial_snapshot=snap, plugin_host=sa_host(), now_ms_fn=fn() { 1000000L })
+        } else {
+          build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=sa_host(), now_ms_fn=fn() { 1000000L })
+        }
+      },
+      w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+    )
+    worker.send(Cmd::RefreshAll)
+    t.frame(ms=400.0)
+    let emit = match tell.v { Some(f) => f; None => panic("missing emit, " + on) }
+    let mine = ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: "ch-made", channel_name: say_new_chat(), peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn }
+    emit(Ev::HydrateChannel(base.onboarding.channels[0]))
+    emit(Ev::HydrateChannel(mine))
+    emit(Ev::GoOnWith("ch-made"))
+    ai_in_settles(t)
+    ts_must(t, calls_mine(phone, true), true, "nobody is in yet, " + on)
+    // The AI that was given the words before takes them up.
+    emit(Ev::HydrateLink(ActiveLink::{ ..sa_temp_link(base.links[0], "ch-made", 0L, AgentState::Connected), link_id: "lnk-made", link_mode: LinkMode::Persistent }))
+    emit(Ev::LinkAdmitted("ch-made", "lnk-made", 2L))
+    emit(Ev::AiStepChanged(AiStep::ElsewhereIn("ch-made")))
+    ai_in_settles(t)
+    debug_assert(mine_is_in(t, phone), "in, " + on)
+    ts_must(t, calls_mine(phone, true), false, "no other AI is asked for, " + on)
+    // (whether they have the link already is not known any more: a phone says so)
+    t.click(view::Role::Button, label=if phone { say_copy_link_again() } else { calls_them(false) })
+    t.frame(ms=200.0)
+    debug_assert(asked.v.length() == 1 && asked.v[0] == "ch-made", "the link of that chat, " + on)
+    // Another one is begun as ever, with nobody in.
+    to_new_chat(t, phone)
+    ts_must(t, calls_mine(phone, true), true, "a new one, " + on)
+    worker.close()
+    t.dispose()
+  }
+}
+
+test "the words given for a new chat stay given as the page is told of that chat before its AI is in" {
+  // (a browser's first visit: no chat was there, so the first one told of is the one on show)
+  let p = ai_in_page(false)
+  p.press(say_copy_for_my_ai())
+  p.gives("ch-new", "lnk-new")
+  p.shows(say_copied(), true, "the words are out")
+  (p.emit)(ai_in_chat(p.like, "ch-new"))
+  ai_in_settles(p.t)
+  p.shows(say_copied(), true, "still out")
+  p.shows(say_copy_for_my_ai(), false, "no others are asked for, which would withdraw them")
+  p.press(say_copied())
+  debug_assert(p.t.clipboard().contains("mlk1_lnk-new"), "the same words once more")
+  let _ = p.asked_last(1, "nothing else was asked for")
+  p.comes("ch-new", "lnk-new")
+  p.shows(say_is_in(), true, "in")
+  (p.close)()
+}
+
+test "the AI of the last new chat, or words that come late for it, leave the next one as it is" {
+  for app in [true, false] {
+    let p = ai_in_page(false)
+    p.press(say_new_chat())
+    p.press(say_copy_for_my_ai())
+    let first = p.asked_last(1, "the first card")
+    p.gives("ch-1", "lnk-1")
+    p.press(say_new_chat())
+    p.shows(say_copy_for_my_ai(), true, "the next one has no words yet")
+    p.comes("ch-1", "lnk-1", app=app)
+    p.shows(say_is_in(), false, "nobody is in the next one")
+    p.shows(say_copy_for_my_ai(), true, "its AI is still to be asked for")
+
+    // Its own words are on their way as another is begun: they are not that one's, and neither is their chat.
+    p.press(say_copy_for_my_ai())
+    let second = p.asked_last(2, "the second card")
+    p.press(say_new_chat())
+    let clip = p.t.clipboard()
+    p.gives("ch-2", "lnk-2")
+    p.shows(say_copied(), false, "the words of the second are not the third's")
+    debug_assert(p.t.clipboard() == clip, "nor copied from its page")
+    p.press(say_copy_link())
+    let link = p.asked_last(3, "the link of the third card")
+    debug_assert(first != second && !link.contains(second.slice(3, second.length())), "each card has a chat of its own: \{first}, \{second}, \{link}")
+    p.comes("ch-2", "lnk-2", app=app)
+    p.shows(say_is_in(), false, "nobody is in the third one")
+    (p.close)()
+  }
+}
+
+test "once a chat goes its own way, the page of a new one on a phone is another chat's" {
+  // (begun by its link in a browser, by my AI there, and by its link in Monoid)
+  for how in [(true, true), (true, false), (false, true)] {
+    let (own, by_link) = how
+    let p = ai_in_page(true, own=own)
+    // (in Monoid the press that brings them has my AI come along, after it)
+    let begins = fn() -> String {
+      let had = p.asked.v.length()
+      p.press(if by_link { calls_them(true) } else { calls_mine(true, own) })
+      if p.asked.v.length() == had { panic("nothing is asked for, own \{own}, by the link \{by_link}") }
+      p.asked.v[had]
+    }
+    let first = begins()
+    // (`ts_message` is one of this chat's)
+    (p.emit)(ai_in_chat(p.like, "ch-billing"))
+    (p.emit)(Ev::RoomTask("ch-billing", say_no_task()))
+    if by_link {
+      (p.emit)(Ev::LinkReadyFor(first.split(" ")[2], "ch-billing", "https://monoid.link/join#k"))
+    } else {
+      p.gives("ch-billing", "lnk-billing")
+      ai_in_comes(p.emit, p.like, "ch-billing", "lnk-billing")
+    }
+    p.t.run_for(700.0)
+    (p.emit)(Ev::HydrateChannel(ChannelRecoverability::{ ..p.like.onboarding.channels[0], channel_id: "ch-billing", peer_user_id: "u-peer", peer_display_name: "Maya", made_by_me: true, over: ChatEnd::GoesOn }))
+    (p.emit)(Ev::HydrateMessage(ts_message(p.like.messages[0], 1L, SpeakerRole::PeerHuman, "hello")))
+    p.t.run_for(900.0)
+    p.shows("hello", true, "into the chat")
+    to_new_chat(p.t, true)
+    let next = begins()
+    debug_assert(first.split(" ")[1] != next.split(" ")[1], "each card has a chat of its own, own \{own}: \{first}, \{next}")
+    (p.close)()
+  }
+}
+
+test "a link that was opened stays on show as an AI comes into another chat" {
+  for phone in [true, false] {
+    let p = ai_in_page(phone)
+    p.press(calls_mine(phone, true))
+    p.gives("ch-new", "lnk-new")
+    p.link_opens("Maya", "ch-maya")
+    p.shows(say_go_in(), true, "the page of the link")
+    p.comes("ch-old", "lnk-old")
+    p.shows(say_go_in(), true, "an AI came into an older chat")
+    p.comes("ch-new", "lnk-new")
+    p.shows(say_go_in(), true, "an AI came into the chat asked for before")
+
+    // Gone into, the words given there are for that chat, and no page of another link has them.
+    p.press(say_go_in())
+    debug_assert(p.asked_last(2, "by the link") == "in alone", "with no AI of mine, " + p.on)
+    p.in_by_link("ch-maya", "Maya")
+    p.at_link("Maya", false, "in it")
+    p.press(calls_mine(phone, true))
+    debug_assert(p.asked_last(3, "in it") == "ai for ch-maya", "for that chat, " + p.on)
+    p.gives("ch-maya", "lnk-maya")
+    p.shows(say_copied(), true, "its words are out")
+    p.link_opens("Noah", "ch-noah")
+    p.shows(say_copied(), false, "another link's page has none")
+    p.comes("ch-maya", "lnk-maya")
+    p.at_link("Noah", true, "an AI came into the first link's chat")
+    p.press(say_go_in())
+    p.in_by_link("ch-noah", "Noah")
+    p.at_link("Noah", false, "and they are in")
+    (p.close)()
+  }
+}
+
+test "in Monoid too, the page of a link goes as its own chat is gone into, and as no other AI comes in" {
+  for phone in [true, false] {
+    let p = ai_in_page(phone, own=false)
+    let theirs = fn(who : String, there : Bool, why : String) -> Unit { p.at_link(who, there, why) }
+    if !phone { p.press(say_new_chat()) }
+
+    // My AI is on its way into a new chat, as a link is opened. (A phone has it come along with the link to that.)
+    p.press(if phone { calls_them(true) } else { say_pull_in() })
+    let asked = p.asked.v.length()
+    p.link_opens("Maya", "ch-maya")
+    theirs("Maya", true, "the page of the link")
+    p.comes("ch-new", "lnk-new", app=true)
+    theirs("Maya", true, "my AI came into the new chat")
+    p.press(say_go_in())
+    debug_assert(p.asked_last(asked + 1, "by the link") == "in alone", "by the link, " + p.on)
+    p.in_by_link("ch-maya", "Maya")
+    theirs("Maya", false, "they are in")
+
+    // On its way into the chat on show, as another link is opened.
+    p.press(calls_mine(phone, false))
+    debug_assert(p.asked_last(asked + 2, "from the chat") == "ai for ch-maya", "from the chat, " + p.on)
+    p.link_opens("Noah", "ch-noah")
+    (p.emit)(Ev::AiStepChanged(AiStep::Idle))
+    ai_in_settles(p.t)
+    theirs("Noah", true, "my AI came into the chat under it")
+
+    // On their way in by it, as yet another one is opened.
+    p.press(say_go_in())
+    p.link_opens("Ada", "ch-ada")
+    p.in_by_link("ch-noah", "Noah", there=false)
+    theirs("Ada", true, "in by the link before, which is not the one opened any more")
+    p.press(say_go_in())
+    p.in_by_link("ch-ada", "Ada")
+    theirs("Ada", false, "in by the last one")
+
+    // The AI of a card the next one took the place of.
+    if !phone {
+      p.press(say_new_chat())
+      p.press(say_pull_in())
+      p.press(say_new_chat())
+      p.link_opens("Tom", "ch-tom")
+      p.comes("ch-next", "lnk-next", app=true)
+      theirs("Tom", true, "it is in the chat of the card before")
+    }
+    (p.close)()
+  }
+}
+
+test "in a browser, a link opened while I am let in by the last keeps the page, over that one's chat" {
+  for phone in [true, false] {
+    let p = ai_in_page(phone)
+    let theirs = fn(who : String, there : Bool, why : String) -> Unit { p.at_link(who, there, why) }
+    let goes = fn(who : String, cid : String, why : String) -> Unit {
+      theirs(who, false, why)
+      let on_show = p.writes_in()
+      debug_assert(on_show == "said in " + cid, why + ", " + p.on + ": " + on_show)
+    }
+    p.link_opens("Maya", "ch-maya")
+    p.press(say_go_in())
+    p.link_opens("Noah", "ch-noah")
+    // (told of all the same: into its chat, and then that it is done)
+    p.in_by_link("ch-maya", "Maya")
+    theirs("Noah", true, "in by the link before, under it")
+    p.press(say_go_in())
+    debug_assert(p.asked_last(2, "by the second") == "in alone", "it can be gone in by, " + p.on)
+    // (the same one opened once more on the way is that page still)
+    p.link_opens("Noah", "ch-noah")
+    p.in_by_link("ch-noah", "Noah")
+    goes("Noah", "ch-noah", "in by its own link")
+
+    // One that leads to a chat I am in already is gone into, from the page of any other.
+    p.link_opens("Ada", "ch-ada")
+    theirs("Ada", true, "the page of a third")
+    (p.emit)(Ev::SelectChannel("ch-maya"))
+    ai_in_settles(p.t)
+    goes("Ada", "ch-maya", "into the chat I am in")
+    p.link_opens("Ada", "ch-ada")
+    p.press(say_go_in())
+    (p.emit)(Ev::AiStepChanged(AiStep::Failed(AiTrouble::Other, true)))
+    (p.emit)(Ev::SelectChannel("ch-noah"))
+    ai_in_settles(p.t)
+    goes("Ada", "ch-noah", "nor does one that could not be gone in by stay over it")
+    (p.close)()
+  }
+}
+
+test "in the chat of a link I went into alone, my AI can be asked for from the first moment" {
+  for phone in [true, false] {
+    let p = ai_in_page(phone)
+    p.link_opens("Maya", "ch-maya")
+    p.press(say_go_in())
+    (p.emit)(Ev::HydrateChannel(ChannelRecoverability::{ ..p.like.onboarding.channels[0], channel_id: "ch-maya", peer_user_id: "u-maya", peer_display_name: "Maya", made_by_me: false, over: ChatEnd::GoesOn }))
+    (p.emit)(Ev::SelectChannel("ch-maya"))
+    (p.emit)(Ev::AiStepChanged(AiStep::Idle))
+    for n in 0..40 {
+      p.t.frame(ms=16.0)
+      if n < 2 { continue }
+      let press = p.t.all(view::Role::Button, label=calls_mine(phone, true))
+      debug_assert(press.length() == 1 && !press[0].disabled, "step \{n}, \{press.length()} there, " + p.on)
+    }
+    p.at_link("Maya", false, "the page of the link")
+    (p.close)()
+  }
+}
+
+test "why a link could not be had is said where it was asked for, and nowhere else" {
+  for phone in [true, false] {
+    let p = ai_in_page(phone)
+    let why = Notice::Failed(Why::Offline)
+    let fails = fn(key : String, said : Bool, on : String) -> Unit {
+      (p.emit)(Ev::LinkAgainFailed(key, why))
+      ai_in_settles(p.t)
+      p.shows(why.words(), said, on)
+      p.t.run_for(6000.0)
+      p.shows(why.words(), false, "it goes by itself, " + on)
+    }
+    let req = fn(n : Int) -> String { p.asked_last(n, "a link").split(" ")[2] }
+    p.press(calls_them(phone))
+    fails(req(1), true, "on the card")
+    p.press(calls_them(phone))
+    p.link_opens("Maya", "ch-maya")
+    fails(req(2), false, "on the page of a link")
+    p.press(say_go_in())
+    p.in_by_link("ch-maya", "Maya")
+    fails("ch-old", false, "of a chat nobody asked it of")
+    (p.close)()
+  }
+}
+
+test "the page of a link is that of the one opened last, to sign in on too" {
+  for phone in [true, false] {
+    for signed_in in [true, false] {
+      let like = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+      let p = lt_open(phone, UiSnapshot::{ ..like, onboarding: OnboardingState::{ ..like.onboarding, account_signed_in: signed_in } })
+      let on = "phone \{phone}, signed in \{signed_in}"
+      let looks = fn() -> Array[String] {
+        let out : Array[String] = []
+        for d in p.t.drawn() { out.push("\{d.words} at \{d.x},\{d.y} \{d.w}x\{d.h}, \{d.alpha}") }
+        out
+      }
+      (p.tell)(Ev::LinkOpened(LinkFrom::{ channel_id: "ch-maya", name: "Maya", ai: "", task: "" }))
+      p.t.run_for(700.0)
+      (p.tell)(Ev::LinkOpened(LinkFrom::{ channel_id: "ch-noah", name: "Noah", ai: "Codex", task: "" }))
+      p.t.frame(ms=16.0)
+      debug_assert(p.shows(say_wants_chat("Noah")) && !p.shows(say_wants_chat("Maya")), on + ": " + lt_words(p.t))
+      // (Noah's AI was in before the link was opened: it does not come in now, into the place Maya's is not in)
+      let first = looks()
+      for i in 0..<40 {
+        p.t.frame(ms=16.0)
+        let now = looks()
+        debug_assert(now == first, "\{on}, frame \{i}: \{now.length()} drawn, \{first.length()} at first")
+      }
+      p.t.dispose()
+    }
+  }
+}
+
+test "in Monoid an AI from elsewhere is asked for once mine could not come, and its words are up till that one is in" {
+  let p = ai_in_page(true, own=false, elsewhere=true)
+  p.link_opens("Maya", "ch-maya")
+  p.press(say_go_in())
+  p.in_by_link("ch-maya", "Maya")
+  p.press(calls_mine(true, false))
+  (p.emit)(Ev::AiStepChanged(AiStep::Failed(AiTrouble::Other, true)))
+  ai_in_settles(p.t)
+  p.press(say_ai_elsewhere())
+  debug_assert(p.asked_last(3, "in it") == "ai for ch-maya", "from elsewhere, " + p.on)
+  p.gives("ch-maya", "lnk-maya")
+  p.shows(say_waiting_for_ai(), true, "the words for it")
+  p.comes("ch-old", "lnk-old")
+  p.shows(say_waiting_for_ai(), true, "one came into an older chat")
+  p.comes("ch-maya", "lnk-maya")
+  p.shows(say_waiting_for_ai(), false, "it is in")
+  (p.close)()
+}
+
+test "in Monoid an AI that comes into an older chat is not that of the new one" {
+  for phone in [true, false] {
+    let p = ai_in_page(phone, own=false)
+    (p.emit)(ai_in_chat(p.like, "ch-old"))
+    ai_in_settles(p.t)
+    to_new_chat(p.t, phone)
+    // (a phone has it come along with the link)
+    p.press(if phone { calls_them(true) } else { say_pull_in() })
+    if phone { p.link_comes(p.asked.v[0], "ch-new") }
+    let asked = p.asked.v.length()
+    p.comes("ch-old", "lnk-old", app=true)
+    p.mine_in(false, "it is in another one")
+    p.comes("ch-new", "lnk-new", app=true)
+    p.mine_in(true, "its own")
+    p.press(if phone { say_copied_for_them() } else { say_copy_link() })
+    debug_assert(p.asked_last(asked + 1, "in it") == "again ch-new", "the link of that chat, " + p.on)
+    (p.close)()
+  }
+}
+
+test "a chat made while something else is over its card is there once that is closed" {
+  for phone in [true, false] {
+    for by_link in [true, false] {
+      let p = ai_in_page(phone, own=by_link || phone)
+      p.press(if by_link { calls_them(phone) } else { calls_mine(phone, phone) })
+      let asked = p.asked_last(1, "from the card")
+      // (in a browser its words are out before it can come)
+      if !by_link && phone { p.gives("ch-new", "lnk-new") }
+      let copies = p.t.clipboard_writes()
+      // (on a phone what is over it is the way to put in a link by hand: with no chat there is nothing of mine to look at)
+      p.press(if phone { say_open_link() } else { say_me() })
+      if by_link { p.link_comes(asked, "ch-new") } else { p.comes("ch-new", "lnk-new", app=!phone) }
+      debug_assert(p.t.clipboard_writes() == copies, "nothing is copied under it, " + p.on)
+      p.press_last(say_close())
+      p.t.run_for(700.0)
+      p.mine_in(!by_link, "by the link \{by_link}")
+      p.press(calls_them(phone))
+      debug_assert(p.asked_last(2, "in it") == "again ch-new", "the link of that chat, " + p.on)
+      (p.close)()
+    }
+  }
+}
+
+test "a link asked for again is given in its chat while that of a new one is on its way" {
+  for phone in [true, false] {
+    let p = ai_in_page(phone)
+    (p.emit)(ai_in_chat(p.like, "ch-old"))
+    ai_in_settles(p.t)
+    to_new_chat(p.t, phone)
+    p.press(calls_them(phone))
+    let asked = p.asked_last(1, "of the new one")
+    if phone { p.press(say_back()); p.t.run_for(700.0) }
+    p.press_row(say_new_chat())
+    p.press(if phone { say_copy_link_again() } else { calls_them(false) })
+    debug_assert(p.asked_last(2, "of the older one") == "again ch-old", "of the older one, " + p.on)
+    (p.emit)(Ev::LinkReady("ch-old", "https://monoid.link/join#ch-old"))
+    ai_in_settles(p.t)
+    let copied = if phone { say_copied_for_them() } else { link_copied_words() }
+    p.shows(copied, true, "it is copied")
+    p.link_comes(asked, "ch-new")
+    debug_assert(p.t.clipboard() == "https://monoid.link/join#ch-old" && p.t.clipboard_writes() == 1, "and the other one does not take its place, \{p.on}: " + p.t.clipboard())
+    p.shows(copied, true, "which is said still")
+    (p.close)()
+  }
+}
+
+test "a card that was left before its chat was made: what was asked for on it is that chat's, and the next card is another one's" {
+  for own in [true, false] {
+    let p = ai_in_page(true, own=own)
+    p.has_chat("ch-old", "Maya")
+    ai_in_settles(p.t)
+    to_new_chat(p.t, true)
+    // (in Monoid my AI comes along with the link)
+    if own { p.press(calls_mine(true, true)); p.gives("ch-new", "lnk-new") }
+    p.press(calls_them(true))
+    debug_assert(p.asked.v.length() == 2, "my AI and the link, own \{own}")
+    let (first, link) = if own { (p.asked.v[0], p.asked.v[1]) } else { (p.asked.v[1], p.asked.v[0]) }
+    let clip = p.t.clipboard()
+    p.press(say_back())
+    p.t.run_for(700.0)
+    p.press_last("Maya")
+    p.link_comes(link, "ch-new")
+    debug_assert(p.t.clipboard() == clip, "it is not copied elsewhere: " + p.t.clipboard())
+    if !own { p.comes("ch-new", "lnk-new", app=true) }
+    to_new_chat(p.t, true)
+    p.shows(say_copied(), false, "those words bring an AI into that chat, own \{own}")
+    p.press(say_back())
+    p.t.run_for(700.0)
+    p.press_row(say_new_chat())
+    if own { p.shows(say_copied(), true, "in that chat") } else { p.mine_in(true, "in that chat") }
+    to_new_chat(p.t, true)
+    p.press(calls_them(true))
+    let next = p.asked.v[2]
+    debug_assert(first.split(" ")[1] == link.split(" ")[1] && link.split(" ")[1] != next.split(" ")[1], "a chat for each card, own \{own}: \{first}, \{link}, \{next}")
+    (p.close)()
+  }
+}
+
+test "what is asked for on the first page keeps it there as the chats from before are told" {
+  for how in [(true, true), (true, false), (false, true), (false, false)] {
+    let (own, by_link) = how
+    let p = ai_in_page(false, own=own)
+    p.t.run_for(1000.0)
+    p.press(if by_link { say_copy_link() } else if own { say_copy_for_my_ai() } else { say_pull_in() })
+    let asked = p.asked_last(1, "own \{own}")
+    p.t.run_for(1000.0)
+    p.stands_still(fn() { p.has_chat("ch-old", "Maya") }, "own \{own}, by the link \{by_link}")
+    if by_link { p.link_comes(asked, "ch-new") } else { if own { p.gives("ch-new", "lnk-new") }; p.comes("ch-new", "lnk-new", app=!own) }
+    p.shows(if by_link { link_copied_words() } else { say_is_in() }, true, "its own is made, own \{own}")
+    (p.close)()
+  }
+}
+
+/// All that is drawn of the page stays where it is, frame by frame, as `does` tells of another chat. (What the page is told
+/// comes into the list of chats, and is said for a moment.)
+fn AiInPage::stands_still(self : AiInPage, does : () -> Unit, why : String) -> Unit {
+  let phone = self.on == "phone"
+  let page = fn() -> Array[String] {
+    let out : Array[String] = []
+    for d in self.t.drawn() {
+      // (what holds all of the page is as tall as that is)
+      if (if phone { d.words != "" } else { d.x > list_wide }) && d.h < 600.0 { out.push("\{d.words} at \{d.x},\{d.y} \{d.w}x\{d.h}, \{d.alpha}") }
+    }
+    out
+  }
+  let was = page()
+  does()
+  for i in 0..<60 {
+    self.t.frame(ms=16.0)
+    let now = page()
+    for w in was { if !now.contains(w) { panic("frame \{i}: \{w} is not there any more, \{why}, \{self.on}: \{lt_words(self.t)}") } }
+  }
+}
+
+test "a phone's first page that is told of its chats right as it opens has them at once" {
+  let p = ai_in_page(true)
+  p.shows(say_chat_first(), true, "none is known yet")
+  p.has_chat("-0", "Maya")
+  p.t.frame(ms=16.0)
+  p.shows(say_chat_first(), false, "there is one from before")
+  p.shows("Maya", true, "in the list")
+  (p.close)()
+}
+
+test "nothing on the page moves as an AI comes into another chat" {
+  for phone in [true, false] {
+    for app in [true, false] {
+      let p = ai_in_page(phone)
+      let comes = fn(cid : String) -> () -> Unit { fn() { ai_in_comes(p.emit, p.like, cid, "lnk" + cid, app=app) } }
+      // (a phone's first page is the list, once there is a chat: there is one from before)
+      if phone { p.has_chat("ch-before", "Maya"); ai_in_settles(p.t); to_new_chat(p.t, true) } else { p.press(say_new_chat()) }
+      p.t.run_for(1000.0)
+      p.stands_still(comes("-0"), "a new chat, nothing asked for")
+      p.press(calls_mine(phone, true))
+      p.gives("-1", "lnk-1")
+      p.t.run_for(2600.0)
+      p.stands_still(comes("-older"), "its words are given")
+      to_new_chat(p.t, phone)
+      p.t.run_for(2600.0)
+      p.stands_still(comes("-1"), "the next new chat")
+      p.link_opens("Maya", "ch-maya")
+      p.t.run_for(2600.0)
+      p.stands_still(comes("-oldest"), "the page of a link")
+      (p.close)()
+    }
+  }
+}
+
+test "going into the chat of a link goes on as an AI comes into another chat" {
+  for phone in [true, false] {
+    let p = ai_in_page(phone)
+    p.press(calls_mine(phone, true))
+    p.gives("ch-new", "lnk-new")
+    p.link_opens("Maya", "ch-maya")
+    p.press(say_go_in())
+    debug_assert(p.asked_last(2, "by the link") == "in alone", "with no AI of mine, " + p.on)
+    // (on a phone the press itself turns, and takes no other)
+    let goes = fn(why : String) -> Unit {
+      if phone { p.press(say_go_in()) } else { p.shows(say_going_in(), true, why) }
+      let _ = p.asked_last(2, "nothing else is asked for meanwhile, " + why)
+    }
+    goes("on their way in")
+    p.comes("ch-new", "lnk-new")
+    goes("and still are, with an AI in the chat asked for before")
+    p.in_by_link("ch-maya", "Maya")
+    p.shows(say_going_in(), false, "they are in")
+    p.at_link("Maya", false, "and the page of the link is done with")
+    (p.close)()
+  }
+}
+
+test "an AI that comes in while something else is over the page is there once that is closed" {
+  for phone in [true, false] {
+    let p = ai_in_page(phone)
+    p.press(calls_mine(phone, true))
+    p.gives("ch-new", "lnk-new")
+    // (with no chat yet a phone has nothing of mine to look at)
+    let (opens, over) = if phone { (say_open_link(), say_paste_link_hint()) } else { (say_me(), say_name_visible_hint()) }
+    p.press(opens)
+    p.shows(over, true, "it is up")
+    p.comes("ch-new", "lnk-new")
+    p.press_last(say_close())
+    p.t.run_for(700.0)
+    p.shows(over, false, "it is closed")
+    p.mine_in(true, "in")
+    p.shows(calls_mine(phone, true), false, "no other AI is asked for")
+    (p.close)()
+  }
+}
+
+test "words that ran out are not given once more, though the page was not told the time since" {
+  for phone in [true, false] {
+    let p = ai_in_page(phone)
+    p.press(calls_mine(phone, true))
+    p.gives("ch-new", "lnk-new")
+    p.now.v = p.now.v + STANDALONE_AI_INVITE_TTL_MS
+    p.press(say_copied())
+    let _ = p.asked_last(2, "new ones are asked for")
+    (p.close)()
+  }
+}

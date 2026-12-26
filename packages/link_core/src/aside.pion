@@ -1,0 +1,229 @@
+///| What is said beside a chat. It goes with a message (`StructuredMessage::aside`), sealed to some of those in the chat
+///| alone: an AI tells the person who let it in where things are, a person tells their own AI what the others are not to
+///| read. The server and the others have it in hand and cannot read it. Who says it is told by the message's signature.
+
+import "crypto"
+import "hpke"
+import "json"
+
+pub struct Aside {
+  ///| Words, as those of a message.
+  pub text : String
+  ///| From an AI: what waits for its person to decide, what is settled, and what is not yet. Each time all of it.
+  pub waiting : Array[String]
+  pub done : Array[String]
+  pub open : Array[String]
+  ///| The last message these three take into account; 0: every one before the message this goes with.
+  pub up_to : Int64
+}
+
+pub let aside_lines_most : Int = 8
+///| In characters, not bytes.
+pub let aside_line_most : Int = 120
+///| How many devices and AIs one is sealed to at most.
+pub let aside_to_most : Int = 16
+
+// It is as long as a multiple of this: how long tells the others little of how much is said.
+let aside_step : Int = 512
+let aside_form : Int = 1
+let aside_box_len : Int = 16 + hpke::xwing_enc_len + 48
+
+pub fn Aside::nothing() -> Aside {
+  Aside::{ text: "", waiting: [], done: [], open: [], up_to: 0L }
+}
+
+///| A line of the three lists as it is written and shown: one line, and nothing in it that is not seen.
+pub fn aside_line(s : String) -> String {
+  clean_message_text(s).replace("\r", " ").replace("\n", " ").replace("\t", " ").trim().to_string()
+}
+
+///| Whether it is said as it can be read. Whoever writes one is told what is wrong with it: nothing is cut unsaid.
+pub fn check_aside(aside : Aside) -> Result[Unit, CoreError] {
+  if aside.text != clean_message_text(aside.text) {
+    return Err(CoreError::InvalidEncoding("words with something in them that is not seen"))
+  }
+  for lines in [aside.waiting, aside.done, aside.open] {
+    if lines.length() > aside_lines_most {
+      return Err(CoreError::InvalidLength("a list has at most 8 lines"))
+    }
+    for line in lines {
+      if line == "" || line != aside_line(line) {
+        return Err(CoreError::InvalidEncoding("a line of a list is one line of what is seen"))
+      }
+      if text_cps(line).length() > aside_line_most {
+        return Err(CoreError::InvalidLength("a line of a list has at most 120 characters"))
+      }
+    }
+  }
+  if aside.up_to < 0L { Err(CoreError::InvalidInput("up_to must be >= 0")) } else { Ok(()) }
+}
+
+///| The devices of a person that can read one: those in use, with a key of suite 2.
+pub fn devices_for_aside(person : PersonChainState) -> Array[(String, Bytes)] {
+  let out : Array[(String, Bytes)] = []
+  for d in person.active_devices() {
+    if box_suite_of(d.pk_device_box) is Ok(s) && s == suite_id_v2 { out.push((d.device_id, d.pk_device_box)) }
+  }
+  out
+}
+
+fn aside_info(channel_id : String, sender_id : String) -> Result[Bytes, CoreError] {
+  match (uuid_to_bytes(channel_id), uuid_to_bytes(sender_id)) {
+    (Ok(ch), Ok(by)) => Ok(concat_all([tag_aside.to_bytes(), ch, by]))
+    _ => Err(CoreError::InvalidEncoding("an aside is of one chat and one sender"))
+  }
+}
+
+///| How many random bytes one to so many devices and AIs takes.
+pub fn aside_random_len(to : Int) -> Int {
+  56 + to * hpke::xwing_encap_seed_len
+}
+
+///| `aside` sealed to each of `to`: the id a device or an AI sends by, and its box key, all of suite 2. `sender_id` is
+///| that of the message it goes with. `random` is fresh each time, and the caller's to wipe.
+pub fn seal_aside(
+  aside : Aside,
+  channel_id : String,
+  sender_id : String,
+  to : Array[(String, Bytes)],
+  random : Bytes,
+) -> Result[Bytes, CoreError] {
+  check_aside(aside)?
+  let n = to.length()
+  if n == 0 || n > aside_to_most {
+    return Err(CoreError::InvalidLength("an aside is sealed to 1 to 16"))
+  }
+  if random.length() != aside_random_len(n) {
+    return Err(CoreError::InvalidLength("an aside takes 56 random bytes, and 64 for each it is sealed to"))
+  }
+  let info = aside_info(channel_id, sender_id)?
+  let words = json_of_aside(aside)?.to_bytes()
+  let mut pt = Bytes::new((words.length() + aside_step - 1) / aside_step * aside_step)
+  for i in copy_into(mut pt, 0, words)..<pt.length() {
+    pt[i] = 0x20.to_byte()
+  }
+  let mut key = random.slice(0, 32)
+  let made = seal_aside_key(key, info, to, random)
+  let ct = crypto::xchacha20_poly1305_seal(key, random.slice(32, 56), info, pt)
+  wipe_bytes(mut key)
+  wipe_bytes(mut pt)
+  match ct {
+    Ok(ct) => Ok(concat_all([made?, random.slice(32, 56), ct]))
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+// The form, to how many, and `key` sealed to each.
+fn seal_aside_key(key : Bytes, info : Bytes, to : Array[(String, Bytes)], random : Bytes) -> Result[Bytes, CoreError] {
+  let mut head = Bytes::new(2)
+  head[0] = aside_form.to_byte()
+  head[1] = to.length().to_byte()
+  let parts : Array[Bytes] = [head]
+  let ids : Array[Bytes] = []
+  for i, one in to {
+    if box_suite_of(one.1)? != suite_id_v2 {
+      return Err(CoreError::BoxKeyTooOld(one.0))
+    }
+    let id = match uuid_to_bytes(one.0) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+    for other in ids {
+      if other == id { return Err(CoreError::InvalidInput("an aside is sealed to each once")) }
+    }
+    ids.push(id)
+    let at = 56 + i * hpke::xwing_encap_seed_len
+    let mut seed = random.slice(at, at + hpke::xwing_encap_seed_len)
+    let made = hpke::setup_sender(hpke_suite_v2()?, one.1, concat2(info, id), seed)
+    wipe_bytes(mut seed)
+    let (enc, sender) = match made { Ok(v) => v; Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) }
+    let ct = sender.seal(Bytes::new(0), key)
+    sender.wipe()
+    parts.push(id)
+    parts.push(enc)
+    parts.push(match ct { Ok(v) => v; Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) })
+  }
+  Ok(concat_all(parts))
+}
+
+///| What `sealed` says to `own_id`, a device or an AI with this box key. `None`: it is said to others, or in a form this
+///| version does not know.
+pub fn open_aside(
+  sealed : Bytes,
+  channel_id : String,
+  sender_id : String,
+  own_id : String,
+  own_sk_box : Bytes,
+) -> Result[Option[Aside], CoreError] {
+  if sealed.length() < 2 {
+    return Err(CoreError::InvalidLength("no aside"))
+  }
+  if sealed[0].to_int() != aside_form {
+    return Ok(None)
+  }
+  let n = sealed[1].to_int()
+  let body = 2 + n * aside_box_len
+  if n == 0 || n > aside_to_most || sealed.length() < body + 24 + 16 {
+    return Err(CoreError::InvalidLength("an aside cut short"))
+  }
+  let info = aside_info(channel_id, sender_id)?
+  let id = match uuid_to_bytes(own_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  for i in 0..<n {
+    let at = 2 + i * aside_box_len
+    if sealed.slice(at, at + 16) == id {
+      let enc = sealed.slice(at + 16, at + 16 + hpke::xwing_enc_len)
+      let rx = match hpke::setup_recipient(hpke_suite_v2()?, enc, own_sk_box, concat2(info, id)) {
+        Ok(v) => v
+        Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+      }
+      let opened = rx.open(Bytes::new(0), sealed.slice(at + aside_box_len - 48, at + aside_box_len))
+      rx.wipe()
+      let mut key = match opened { Ok(k) => k; Err(_) => return Err(CoreError::DecryptFailed) }
+      let pt = crypto::xchacha20_poly1305_open(key, sealed.slice(body, body + 24), info, sealed.slice(body + 24, sealed.length()))
+      wipe_bytes(mut key)
+      return match pt {
+        Ok(words) => Ok(Some(aside_of_json(words.to_string())?))
+        Err(_) => Err(CoreError::DecryptFailed)
+      }
+    }
+  }
+  Ok(None)
+}
+
+fn json_of_aside(aside : Aside) -> Result[String, CoreError] {
+  let fields : Array[(String, json::Json)] = []
+  if aside.text != "" {
+    fields.push(("text", json::Json::str(aside.text)))
+  }
+  for part in [("waiting", aside.waiting), ("done", aside.done), ("open", aside.open)] {
+    let lines : Array[json::Json] = []
+    for line in part.1 { lines.push(json::Json::str(line)) }
+    fields.push((part.0, json::Json::arr(lines)))
+  }
+  fields.push(("up_to", json::Json::int(aside.up_to)))
+  match json::stringify(json::Json::obj(fields)) {
+    Ok(s) => Ok(s)
+    Err(_) => Err(CoreError::InvalidEncoding("an aside that is no JSON"))
+  }
+}
+
+// (a later version may say more in it, or more of it: what is known is taken, and nothing that is not seen)
+fn aside_of_json(s : String) -> Result[Aside, CoreError] {
+  let j = match json::parse(s) {
+    Ok(j) if j.as_obj() is Some(_) => j
+    _ => return Err(CoreError::InvalidEncoding("an aside that is no JSON object"))
+  }
+  let lines = fn(part : String) -> Array[String] {
+    let out : Array[String] = []
+    for line in j.get_array(part).unwrap_or([]) {
+      let seen = aside_line(line.as_str().unwrap_or(""))
+      if seen != "" { out.push(seen) }
+    }
+    out
+  }
+  let up_to = j.get_i64("up_to").unwrap_or(0L)
+  Ok(Aside::{
+    text: clean_message_text(j.get_str("text").unwrap_or("")),
+    waiting: lines("waiting"),
+    done: lines("done"),
+    open: lines("open"),
+    up_to: if up_to > 0L { up_to } else { 0L },
+  })
+}

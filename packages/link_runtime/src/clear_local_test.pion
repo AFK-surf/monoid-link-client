@@ -1,0 +1,590 @@
+// Tests for guest local chat wipe (remote leave + AI/invite disconnect + real disk/keystore removal + crash recovery)
+// and rapid button-order races between `StartChat` (AI) and `StartChatLinkOnly` (join link).
+
+import "fs"
+import "json"
+import "link_core"
+import "link_keystore"
+import "link_ui"
+
+fn cl_write_key_file(w : World, dir : String, kind : KeyKind, seed : String) -> String {
+  let slot = crypto::sha256((seed + "-" + kind.file()).to_bytes()).slice(0, SLOT_LEN)
+  let raw = bytes_cat(head_of(key_mark(), kind, slot), "opaque-blob".to_bytes())
+  let path = join_path(dir, kind.file())
+  sf_ok(write_new_file_0600_unlocked(w, path, raw, true))
+  store_slot_name(dir, kind, slot)
+}
+
+fn cl_seed_guest_account(
+  w : World,
+  root : String,
+  url : String,
+  person : AoPerson,
+  tok : String,
+) -> (RelayConfig, String, String, String) {
+  let _ = ensure_private_dir(w, root)
+  let dir = match ensure_account_dir_native(w, root, url, person.uid) {
+    Ok(d) => d
+    Err(e) => panic(e)
+  }
+  seed_local_test_account(
+    w, dir, url, person.uid, person.dev, person.root, person.head,
+    person.sk_sign, person.sk_box, person.pk_sign, person.pk_box, ao_t0,
+  )
+  let svc = match service_id_for_server_native(url) {
+    Ok(s) => s
+    Err(e) => panic(e)
+  }
+  let _ = save_json_state(w, dir, "auth", build_auth_json_obj_native(
+    svc, url, person.uid, "", person.handle, person.name, tok, "",
+  ))
+  let _ = save_active_account_native(w, root, url, person.uid, dir)
+  let slot_id = cl_write_key_file(w, dir, KeyKind::Identity, person.uid)
+  let slot_msg = cl_write_key_file(w, dir, KeyKind::Messages, person.uid)
+  (RelayConfig::{ base_url: url, session_token: tok, home_dir: dir, root_home_dir: root }, dir, slot_id, slot_msg)
+}
+
+fn cl_bl_room_count(net : BlNet) -> Int {
+  let mut now = ""
+  net.answers.with_lock(fn(v : String) -> Unit { now = v })
+  bl_json(now, "rooms").get_array("rooms").unwrap_or([]).length()
+}
+
+fn cl_bl_link_state(net : BlNet, lid : String) -> String {
+  let mut now = ""
+  net.answers.with_lock(fn(v : String) -> Unit { now = v })
+  for l in bl_json(now, "/api/v1/links").get_array("links").unwrap_or([]) {
+    if l.get_str("link_id").unwrap_or("") == lid {
+      return l.get_str("state").unwrap_or("")
+    }
+  }
+  ""
+}
+
+test "ClearLocalChats leaves chats, disconnects active AI and unredeemed invite, deletes dir and keystore slots, keeps other account" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    let root = "/tmp/mlk-clear-full-" + clock_now_ms(w).to_string() + "-" + net.port.to_string()
+    let url = "http://127.0.0.1:" + net.port.to_string()
+    let (lin_cfg, lin_dir, lin_slot_id, lin_slot_msg) = cl_seed_guest_account(w, root, url, lin.who, "tok-" + lin.who.handle)
+    let (_maya_cfg, maya_dir, _maya_id, _maya_msg) = cl_seed_guest_account(w, root, url, maya.who, "tok-" + maya.who.handle)
+    // Restore active_account pointing to lin (cl_seed_guest_account for maya overwrote it).
+    let _ = save_active_account_native(w, root, lin_cfg.base_url, lin.who.uid, lin_dir)
+    // Also place a leftover `.again` directory for lin to prove it is deleted too.
+    let again_dir = lin_dir + AGAIN
+    let _ = ensure_private_dir(w, again_dir)
+    let again_slot = cl_write_key_file(w, again_dir, KeyKind::Identity, lin.who.uid + "-again")
+
+    // Chat 1: has an active AI admitted by lin.
+    let mut lid_active = ""
+    by_link_cmd_native(w, lin_cfg, link_ui::Cmd::StartChat("chat with active ai", true), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(_, _, lid, _)) => lid_active = lid
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS)
+    let cid1 = bl_cid(lin.token(-1))
+    let _ = bl_redeem(net, lin.token(-1))
+    debug_assert(handle_auto_admit_event_native(w, lin_cfg, cid1, lid_active, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }) is Ok(_), "admit active ai")
+
+    // Chat 2: has an unredeemed AI invite created by lin.
+    let mut lid_unused = ""
+    by_link_cmd_native(w, lin_cfg, link_ui::Cmd::StartChat("chat with unused invite", true), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(_, _, lid, _)) => lid_unused = lid
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS)
+    let cid2 = bl_cid(lin.token(-1))
+
+    // Run ClearLocalChats(false) with a recording keystore forget callback.
+    let forgot : Array[String] = []
+    let res = clear_local_chats_with_native(w, lin_cfg, false, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, fn(slot : String) -> Result[Unit, link_keystore::KeystoreErr] {
+      forgot.push(slot)
+      Ok(())
+    })
+    debug_assert(res is Ok(()), "clear_local_chats_with_native succeeded")
+
+    // Remote state: active AI revoked, unredeemed invite revoked, lin left both chats.
+    debug_assert(cl_bl_link_state(net, lid_active) == "revoked", "active AI was disconnected")
+    debug_assert(cl_bl_link_state(net, lid_unused) == "revoked", "unredeemed invite was withdrawn")
+    let mut snap = ""
+    net.answers.with_lock(fn(s : String) -> Unit { snap = s })
+    for cid in [cid1, cid2] {
+      let metas = bl_json(snap, "/api/v1/channels/" + cid).get_array("members_meta").unwrap_or([])
+      for m in metas {
+        debug_assert(m.get_str("user_id").unwrap_or("") != lin.who.uid, "lin must have left " + cid)
+      }
+    }
+
+    // Local disk & keystore: lin dir, .again dir, active_account.json, pending_wipe.json ALL gone.
+    debug_assert(!fs_exists(w, lin_dir), "lin account dir must be deleted from disk")
+    debug_assert(!fs_exists(w, again_dir), "lin .again dir must be deleted from disk")
+    debug_assert(!fs_exists(w, state_file_path(root, "active_account")), "active_account.json must be deleted")
+    debug_assert(!fs_exists(w, state_file_path(root, PENDING_WIPE)), "pending_wipe.json must be deleted once finished")
+    debug_assert(str_in_array(forgot, lin_slot_id), "identity keystore slot forgotten")
+    debug_assert(str_in_array(forgot, lin_slot_msg), "messages keystore slot forgotten")
+    debug_assert(str_in_array(forgot, again_slot), ".again identity keystore slot forgotten")
+
+    // Second account must remain completely untouched.
+    debug_assert(fs_exists(w, maya_dir), "second account dir untouched")
+    debug_assert(fs_exists(w, state_file_path(maya_dir, "identity")), "second account identity untouched")
+    let _ = fs::remove_all(w, root)
+  })
+}
+
+test "ClearLocalChats failure keeps disk and keystore untouched; retry succeeds; force wipes offline" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, _maya : BlSide, _chen : BlSide) -> Unit {
+    let url = "http://127.0.0.1:" + net.port.to_string()
+    let root = "/tmp/mlk-clear-fail-" + clock_now_ms(w).to_string() + "-" + net.port.to_string()
+    let (lin_cfg, lin_dir, lin_slot_id, lin_slot_msg) = cl_seed_guest_account(w, root, url, lin.who, "tok-" + lin.who.handle)
+
+    // Create 1 chat with an AI invite.
+    by_link_cmd_native(w, lin_cfg, link_ui::Cmd::StartChat("fail then retry", true), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS)
+
+    // 1. Offline / unreachable relay: returns ClearChatsNotListed, leaves EVERYTHING untouched.
+    let offline_cfg = RelayConfig::{ ..lin_cfg, base_url: "http://127.0.0.1:9" }
+    let forgot_offline : Array[String] = []
+    let r_off = clear_local_chats_with_native(w, offline_cfg, false, fn(_ev : link_ui::Ev) -> Unit { () }, fn(slot : String) -> Result[Unit, link_keystore::KeystoreErr] {
+      forgot_offline.push(slot)
+      Ok(())
+    })
+    debug_assert(r_off is Err(link_ui::Notice::ClearChatsNotListed(_)), "offline returns ClearChatsNotListed")
+    debug_assert(fs_exists(w, lin_dir) && fs_exists(w, state_file_path(root, "active_account")), "offline keeps disk intact")
+    debug_assert(!fs_exists(w, state_file_path(root, PENDING_WIPE)), "offline writes no pending_wipe")
+    debug_assert(forgot_offline.length() == 0, "offline touches no keystore slot")
+
+    // 2. Server returns 500 on withdrawing the unredeemed invite: must NOT leave chat yet, keeps disk & keystore intact.
+    for _ in 0..<CHANGE_TRIES {
+      net.lose("/disconnect", 500)
+    }
+    let forgot_disc : Array[String] = []
+    let r_disc_500 = clear_local_chats_with_native(w, lin_cfg, false, fn(_ev : link_ui::Ev) -> Unit { () }, fn(slot : String) -> Result[Unit, link_keystore::KeystoreErr] {
+      forgot_disc.push(slot)
+      Ok(())
+    })
+    debug_assert(r_disc_500 is Err(link_ui::Notice::ClearChatsNotLeft(1, _)), "withdraw 500 returns ClearChatsNotLeft(1)")
+    debug_assert(net.count("/roster") == 0, "must not leave chat when withdrawing unredeemed invite failed")
+    debug_assert(fs_exists(w, lin_dir) && fs_exists(w, state_file_path(root, "active_account")), "withdraw failure keeps disk intact")
+    debug_assert(!fs_exists(w, state_file_path(root, PENDING_WIPE)), "withdraw failure writes no pending_wipe")
+    debug_assert(forgot_disc.length() == 0, "withdraw failure touches no keystore slot")
+
+    // 3. Server returns 500 when leaving chat (exhausting CHANGE_TRIES): returns ClearChatsNotLeft, leaves EVERYTHING untouched.
+    for _ in 0..<CHANGE_TRIES {
+      net.lose("/roster", 500)
+    }
+    let forgot_fail : Array[String] = []
+    let r_500 = clear_local_chats_with_native(w, lin_cfg, false, fn(_ev : link_ui::Ev) -> Unit { () }, fn(slot : String) -> Result[Unit, link_keystore::KeystoreErr] {
+      forgot_fail.push(slot)
+      Ok(())
+    })
+    debug_assert(r_500 is Err(link_ui::Notice::ClearChatsNotLeft(1, _)), "leave 500 returns ClearChatsNotLeft(1)")
+    debug_assert(fs_exists(w, lin_dir) && fs_exists(w, state_file_path(root, "active_account")), "leave failure keeps disk intact")
+    debug_assert(!fs_exists(w, state_file_path(root, PENDING_WIPE)), "leave failure writes no pending_wipe")
+    debug_assert(forgot_fail.length() == 0, "leave failure touches no keystore slot")
+
+    // 4. Retry with working server succeeds and deletes everything.
+    let forgot_ok : Array[String] = []
+    let r_ok = clear_local_chats_with_native(w, lin_cfg, false, fn(_ev : link_ui::Ev) -> Unit { () }, fn(slot : String) -> Result[Unit, link_keystore::KeystoreErr] {
+      forgot_ok.push(slot)
+      Ok(())
+    })
+    debug_assert(r_ok is Ok(()), "retry succeeds")
+    debug_assert(!fs_exists(w, lin_dir) && !fs_exists(w, state_file_path(root, "active_account")), "retry deletes disk")
+    debug_assert(str_in_array(forgot_ok, lin_slot_id) && str_in_array(forgot_ok, lin_slot_msg), "retry forgets both slots")
+
+    // 4. Offline with force=true wipes locally without waiting on network.
+    let root2 = "/tmp/mlk-clear-force-" + clock_now_ms(w).to_string() + "-" + net.port.to_string()
+    let (lin_cfg2, lin_dir2, slot2_id, slot2_msg) = cl_seed_guest_account(w, root2, "http://127.0.0.1:9", lin.who, "tok-off")
+    let forgot_force : Array[String] = []
+    let r_force = clear_local_chats_with_native(w, lin_cfg2, true, fn(_ev : link_ui::Ev) -> Unit { () }, fn(slot : String) -> Result[Unit, link_keystore::KeystoreErr] {
+      forgot_force.push(slot)
+      Ok(())
+    })
+    debug_assert(r_force is Ok(()), "force wipes offline")
+    debug_assert(!fs_exists(w, lin_dir2) && !fs_exists(w, state_file_path(root2, "active_account")), "force deletes disk")
+    debug_assert(str_in_array(forgot_force, slot2_id) && str_in_array(forgot_force, slot2_msg), "force forgets both slots")
+
+    let _ = fs::remove_all(w, root)
+    let _ = fs::remove_all(w, root2)
+  })
+}
+
+test "settle_pending_wipe resumes interrupted wipe across restart and enforces path boundary" (w : World) {
+  let (lin, _maya, _chen) = ao_people()
+  let root = "/tmp/mlk-clear-crash-" + clock_now_ms(w).to_string()
+  let url = "http://127.0.0.1:9"
+  let (_cfg, dir, slot_id, slot_msg) = cl_seed_guest_account(w, root, url, lin, "tok-crash")
+
+  // 1. Simulate crash right after writing pending_wipe.json while keystore is locked/unavailable.
+  sf_ok(persist_pending_wipe_native(w, root, dir, "svc-crash", lin.uid, [slot_id, slot_msg]))
+  let locked_calls : Array[String] = []
+  let r1 = settle_pending_wipe_with_native(w, root, fn(slot : String) -> Result[Unit, link_keystore::KeystoreErr] {
+    locked_calls.push(slot)
+    Err(link_keystore::KeystoreErr::Unavailable)
+  })
+  debug_assert(r1 is Err(_), "deferred when keystore unavailable")
+  debug_assert(!fs_exists(w, dir), "account dir removed even when keystore unavailable")
+  debug_assert(!fs_exists(w, state_file_path(root, "active_account")), "active_account cleared")
+  debug_assert(fs_exists(w, state_file_path(root, PENDING_WIPE)), "pending_wipe.json stays until slots forgotten")
+  debug_assert(str_in_array(locked_calls, slot_id) && str_in_array(locked_calls, slot_msg), "both slots attempted")
+
+  // 2. Next start with keystore unlocked finishes forgetting both slots and deletes pending_wipe.json.
+  let unlocked_calls : Array[String] = []
+  let r2 = settle_pending_wipe_with_native(w, root, fn(slot : String) -> Result[Unit, link_keystore::KeystoreErr] {
+    unlocked_calls.push(slot)
+    Ok(())
+  })
+  debug_assert(r2 is Ok(()), "resume finishes cleanly")
+  debug_assert(!fs_exists(w, state_file_path(root, PENDING_WIPE)), "pending_wipe.json deleted after slots forgotten")
+  debug_assert(str_in_array(unlocked_calls, slot_id) && str_in_array(unlocked_calls, slot_msg), "both remaining slots forgotten")
+
+  // 3. Path boundary guard: refuses to delete root_home_dir or paths escaping accounts/.
+  let sentinel = join_path(root, "keep.txt")
+  sf_ok(write_new_file_0600_unlocked(w, sentinel, "safe".to_bytes(), true))
+  sf_ok(persist_pending_wipe_native(w, root, root, "", "", []))
+  let r_bad1 = settle_pending_wipe_with_native(w, root, fn(_s : String) -> Result[Unit, link_keystore::KeystoreErr] { Ok(()) })
+  debug_assert(r_bad1 is Err(_), "refuses root_home_dir")
+  debug_assert(fs_exists(w, sentinel), "root_home_dir untouched")
+  sf_ok(persist_pending_wipe_native(w, root, join_path(root, "accounts/svc/../outside"), "", "", []))
+  let r_bad2 = settle_pending_wipe_with_native(w, root, fn(_s : String) -> Result[Unit, link_keystore::KeystoreErr] { Ok(()) })
+  debug_assert(r_bad2 is Err(_), "refuses path traversal")
+  debug_assert(fs_exists(w, sentinel), "root still untouched")
+
+  let _ = fs::remove_all(w, root)
+}
+
+test "clear_local_chats reports ClearChatsNotDeleted when dir_gone is false, returns Ok when only keystore is locked" (w : World) {
+  let (lin, maya, _chen) = ao_people()
+  let url = "http://127.0.0.1:9"
+  let root = "/tmp/mlk-clear-dirfail-" + clock_now_ms(w).to_string()
+  let (lin_cfg, lin_dir, slot_id, slot_msg) = cl_seed_guest_account(w, root, url, lin, "tok-dirfail")
+
+  // 1. Simulate remove_all failing while directory still exists -> Err(ClearChatsNotDeleted), pending_wipe kept, active_account cleared.
+  let r_dir_fail = clear_local_chats_using_native(
+    w, lin_cfg, true, fn(_ev : link_ui::Ev) -> Unit { () },
+    fn(_w : World, _target : String) -> Result[Unit, String] { Err("simulated EBUSY") },
+    fn(_s : String) -> Result[Unit, link_keystore::KeystoreErr] { Ok(()) },
+  )
+  debug_assert(r_dir_fail is Err(link_ui::Notice::ClearChatsNotDeleted), "dir_gone=false must return ClearChatsNotDeleted")
+  debug_assert(fs_exists(w, lin_dir), "account dir still present")
+  debug_assert(fs_exists(w, state_file_path(root, PENDING_WIPE)), "pending_wipe.json kept when dir remains")
+  debug_assert(!fs_exists(w, state_file_path(root, "active_account")), "active_account cleared once wipe started")
+
+  // 2. Retrying with empty home_dir while directory removal still fails keeps returning ClearChatsNotDeleted.
+  let empty_cfg = RelayConfig::{ ..lin_cfg, session_token: "", home_dir: "" }
+  let r_retry_fail = clear_local_chats_using_native(
+    w, empty_cfg, true, fn(_ev : link_ui::Ev) -> Unit { () },
+    fn(_w : World, _target : String) -> Result[Unit, String] { Err("still busy") },
+    fn(_s : String) -> Result[Unit, link_keystore::KeystoreErr] { Ok(()) },
+  )
+  debug_assert(r_retry_fail is Err(link_ui::Notice::ClearChatsNotDeleted), "retry with home_dir empty still checks pending_wipe")
+
+  // 3. Once directory removal succeeds, retry finishes and returns Ok(()).
+  let r_retry_ok = clear_local_chats_using_native(
+    w, empty_cfg, true, fn(_ev : link_ui::Ev) -> Unit { () },
+    default_remove_all,
+    fn(_s : String) -> Result[Unit, link_keystore::KeystoreErr] { Ok(()) },
+  )
+  debug_assert(r_retry_ok is Ok(()), "retry succeeds once dir is removed")
+  debug_assert(!fs_exists(w, lin_dir) && !fs_exists(w, state_file_path(root, PENDING_WIPE)), "dir and pending_wipe both gone")
+  let _ = (slot_id, slot_msg)
+
+  // 4. Directory deleted while keystore is temporarily locked -> returns Ok(()) and retains pending_wipe.json for next start.
+  let root2 = "/tmp/mlk-clear-locked-ok-" + clock_now_ms(w).to_string()
+  let (maya_cfg, maya_dir, _mid, _mmsg) = cl_seed_guest_account(w, root2, url, maya, "tok-locked-ok")
+  let r_locked_ok = clear_local_chats_using_native(
+    w, maya_cfg, true, fn(_ev : link_ui::Ev) -> Unit { () },
+    default_remove_all,
+    fn(_s : String) -> Result[Unit, link_keystore::KeystoreErr] { Err(link_keystore::KeystoreErr::Unavailable) },
+  )
+  debug_assert(r_locked_ok is Ok(()), "dir_gone=true with locked keystore returns Ok so UI can go home")
+  debug_assert(!fs_exists(w, maya_dir), "account dir is gone")
+  debug_assert(fs_exists(w, state_file_path(root2, PENDING_WIPE)), "pending_wipe.json stays until keystore unlocks")
+
+  let _ = fs::remove_all(w, root)
+  let _ = fs::remove_all(w, root2)
+}
+
+test "same new-chat card creates one chat in both orders with say_no_task" (w : World) {
+  let task = link_ui::say_no_task()
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    // Order 1: StartChatFor (AI) first, then StartChatLinkOnly (link) on the same card.
+    let mut ai_lid1 = ""
+    let mut link_cid1 = ""
+    let mut link_req1 = ""
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatFor(task, true, "card-1"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(_, _, lid, _)) => ai_lid1 = lid
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-a")
+    let ai_cid1 = bl_cid(lin.token(-1))
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatLinkOnly(task, "req-r1", "card-1"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::LinkReadyFor(req_id, cid, _) => {
+          link_req1 = req_id
+          link_cid1 = cid
+        }
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-a")
+    debug_assert(cl_bl_room_count(net) == 1, "order 1 must create exactly 1 chat")
+    debug_assert(link_req1 == "req-r1" && link_cid1 == ai_cid1, "order 1 AI and link share the same chat")
+    let mut dup_links1 = 0
+    let _ = bl_redeem(net, lin.token(-1))
+    debug_assert(handle_auto_admit_event_native(w, lin.cfg, ai_cid1, ai_lid1, fn(ev : link_ui::Ev) -> Unit {
+      if ev is link_ui::Ev::LinkReady(_, _) || ev is link_ui::Ev::LinkReadyFor(_, _, _) { dup_links1 = dup_links1 + 1 }
+    }) is Ok(_), "order 1 admit succeeds")
+    debug_assert(dup_links1 == 0, "order 1 AI join emits no duplicate link")
+
+    // Order 2: StartChatLinkOnly (link) first, then StartChatFor (AI) on the same card.
+    let mut link_cid2 = ""
+    let mut link_req2 = ""
+    by_link_cmd_native(w, maya.cfg, link_ui::Cmd::StartChatLinkOnly(task, "req-r2", "card-1"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::LinkReadyFor(req_id, cid, _) => {
+          link_req2 = req_id
+          link_cid2 = cid
+        }
+        _ => ()
+      }
+      maya.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-b")
+    let mut ai_lid2 = ""
+    by_link_cmd_native(w, maya.cfg, link_ui::Cmd::StartChatFor(task, true, "card-1"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(_, _, lid, _)) => ai_lid2 = lid
+        _ => ()
+      }
+      maya.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-b")
+    let ai_cid2 = bl_cid(maya.token(-1))
+    debug_assert(cl_bl_room_count(net) == 2, "order 2 must create only 1 additional chat (2 total)")
+    debug_assert(link_req2 == "req-r2" && link_cid2 == ai_cid2, "order 2 link and AI share the same chat")
+    let mut dup_links2 = 0
+    let mut saw_elsewhere_in2 = false
+    let _ = bl_redeem(net, maya.token(-1))
+    debug_assert(handle_auto_admit_event_native(w, maya.cfg, ai_cid2, ai_lid2, fn(ev : link_ui::Ev) -> Unit {
+      if ev is link_ui::Ev::LinkReady(_, _) || ev is link_ui::Ev::LinkReadyFor(_, _, _) { dup_links2 = dup_links2 + 1 }
+      if ev is link_ui::Ev::AiStepChanged(link_ui::AiStep::ElsewhereIn(cid)) && cid == ai_cid2 { saw_elsewhere_in2 = true }
+    }) is Ok(_), "order 2 admit succeeds")
+    debug_assert(dup_links2 == 0 && saw_elsewhere_in2, "order 2 AI join marks ElsewhereIn with no duplicate link")
+  })
+}
+
+test "second new chat card with say_no_task gets a distinct chat and link" (w : World) {
+  let task = link_ui::say_no_task()
+  bl_with(w, fn(net : BlNet, lin : BlSide, _maya : BlSide, _chen : BlSide) -> Unit {
+    let mut cid1 = ""
+    let mut url1 = ""
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatLinkOnly(task, "req-1", "card-1"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::LinkReadyFor(_, cid, url) => { cid1 = cid; url1 = url }
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-1")
+    // Peer has NOT joined cid1; user taps New chat (card-2) and sends link.
+    let mut cid2 = ""
+    let mut url2 = ""
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatLinkOnly(task, "req-2", "card-2"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::LinkReadyFor(_, cid, url) => { cid2 = cid; url2 = url }
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-1")
+    debug_assert(cl_bl_room_count(net) == 2, "must create 2 distinct chats")
+    debug_assert(cid1.length() > 0 && cid2.length() > 0 && cid1 != cid2, "chat IDs must differ")
+    debug_assert(url1.length() > 0 && url2.length() > 0 && url1 != url2, "join links must differ")
+  })
+}
+
+test "first join link still enters the first chat after starting a second waiting chat" (w : World) {
+  let task = link_ui::say_no_task()
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    let mut cid1 = ""
+    let mut url1 = ""
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatLinkOnly(task, "req-1", "card-1"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::LinkReadyFor(_, cid, url) => { cid1 = cid; url1 = url }
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-1")
+    // Peer has NOT joined cid1; user starts a second chat from "再开一个聊天" (card-2).
+    let mut cid2 = ""
+    let mut url2 = ""
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatLinkOnly(task, "req-2", "card-2"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::LinkReadyFor(_, cid, url) => { cid2 = cid; url2 = url }
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-1")
+    debug_assert(cl_bl_room_count(net) == 2 && cid1 != cid2 && url1 != url2, "two distinct waiting chats and links")
+    maya.does(w, net, link_ui::Cmd::OpenLink(url1))
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    let mut now = ""
+    net.answers.with_lock(fn(v : String) -> Unit { now = v })
+    let rooms = bl_json(now, "rooms").get_array("rooms").unwrap_or([])
+    debug_assert(rooms.length() == 2, "expected 2 mock rooms, got \{rooms.length()}")
+    let mut m1_len = -1
+    let mut m2_len = -1
+    for r in rooms {
+      let info = bl_json(now, r.as_str().unwrap_or(""))
+      let cid = info.get_str("channel_id").unwrap_or("")
+      let n = info.get_array("members_meta").unwrap_or([]).length()
+      if cid == cid1 { m1_len = n }
+      if cid == cid2 { m2_len = n }
+    }
+    debug_assert(m1_len == 2, "Maya joined the first chat via url1, got \{m1_len}")
+    debug_assert(m2_len == 1, "second chat stays waiting with only Lin, got \{m2_len}")
+  })
+}
+
+test "embedded StartChatFor reuses chat on retry and splits when starting another chat while AI is on its way" (w : World) {
+  let task = link_ui::say_no_task()
+  bl_with(w, fn(net : BlNet, lin : BlSide, _maya : BlSide, _chen : BlSide) -> Unit {
+    let run_with_station = fn(cmd : link_ui::Cmd) -> Unit {
+      let calls : Channel[link_ui::StationCall] = Channel::new(0)
+      let (asked, answers, tokens) = (lin.asked, lin.answers, lin.tokens)
+      scope(w, fn(s : Scope) -> Unit {
+        spawn(s, fn() -> Unit { bl_station(net, calls, asked, answers, tokens) })
+        by_link_cmd_native(w, lin.cfg, cmd, Some(calls), fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, card_scope="boot-emb")
+        calls.close()
+      })
+    }
+    // Keep cid1 at want="link" with link_id set (station Enter fails before AI redeems).
+    lin.answers_so(200, "{}")
+    lin.answers_so(409, "{\"errorCode\":{\"key\":\"station.refused.link.over\"}}")
+    run_with_station(link_ui::Cmd::StartChatFor(task, false, "card-1"))
+    debug_assert(cl_bl_room_count(net) == 1, "first embedded chat created")
+    let mut now = ""
+    net.answers.with_lock(fn(v : String) -> Unit { now = v })
+    let cid1 = bl_json(now, bl_json(now, "rooms").get_array("rooms").unwrap_or([])[0].as_str().unwrap_or("")).get_str("channel_id").unwrap_or("")
+    let kept1 = by_link_of_native(w, lin.cfg.home_dir, cid1)
+    debug_assert(kept1.get_str("want").unwrap_or("") == "link", "first chat still waits for AI (want=link)")
+    debug_assert(kept1.get_str("link_id").unwrap_or("").length() > 0, "first chat keeps pending AI invite")
+    // Retry on the SAME card reuses cid1.
+    lin.answers_so(200, "{}")
+    lin.answers_so(409, "{\"errorCode\":{\"key\":\"station.refused.link.over\"}}")
+    run_with_station(link_ui::Cmd::StartChatFor(task, false, "card-1"))
+    debug_assert(cl_bl_room_count(net) == 1, "same-card retry must reuse the first chat")
+    // Simulate cid1's AI redeeming (now truly on its way), then click start another chat (card-2).
+    let _ = bl_redeem(net, lin.token(-1))
+    run_with_station(link_ui::Cmd::StartChatFor(task, false, "card-2"))
+    debug_assert(cl_bl_room_count(net) == 2, "second card while first AI is on its way must create a new chat")
+    net.answers.with_lock(fn(v : String) -> Unit { now = v })
+    let rooms = bl_json(now, "rooms").get_array("rooms").unwrap_or([])
+    let c1 = bl_json(now, rooms[0].as_str().unwrap_or("")).get_str("channel_id").unwrap_or("")
+    let c2 = bl_json(now, rooms[1].as_str().unwrap_or("")).get_str("channel_id").unwrap_or("")
+    debug_assert(c1.length() > 0 && c2.length() > 0 && c1 != c2, "two distinct chats created")
+  })
+}
+
+test "second new chat card tapping send-to-computer puts AI in the new chat" (w : World) {
+  let task = link_ui::say_no_task()
+  bl_with(w, fn(net : BlNet, lin : BlSide, _maya : BlSide, _chen : BlSide) -> Unit {
+    let mut cid1 = ""
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatLinkOnly(task, "req-1", "card-1"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::LinkReadyFor(_, cid, _) => cid1 = cid
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-1")
+    // Peer has NOT joined cid1; user taps New chat (card-2) and sends AI prompt.
+    let mut ai_lid = ""
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatFor(task, true, "card-2"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(_, _, lid, _)) => ai_lid = lid
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-1")
+    let ai_cid = bl_cid(lin.token(-1))
+    debug_assert(cl_bl_room_count(net) == 2, "must create a new chat for the AI")
+    debug_assert(cid1.length() > 0 && ai_cid.length() > 0 && ai_cid != cid1 && ai_lid.length() > 0, "AI must join the new chat, not the first")
+    // Also verify Monoid's unscoped StartChat does not steal card-1's link-only chat.
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChat(task, true), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      lin.hears(ev)
+    })
+    let monoid_cid = bl_cid(lin.token(-1))
+    debug_assert(cl_bl_room_count(net) == 3 && monoid_cid != cid1 && monoid_cid != ai_cid, "unscoped StartChat ignores card-scoped chats")
+  })
+}
+
+test "restarting runtime with identical card_id and say_no_task creates a new chat" (w : World) {
+  let task = link_ui::say_no_task()
+  bl_with(w, fn(net : BlNet, lin : BlSide, _maya : BlSide, _chen : BlSide) -> Unit {
+    let mut cid1 = ""
+    let mut url1 = ""
+    // Before restart: boot-before + UI card-1.
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatLinkOnly(task, "req-1", "card-1"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::LinkReadyFor(_, cid, url) => { cid1 = cid; url1 = url }
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-before")
+    // After restart: new runtime boot nonce (boot-after), same UI card-1 and same say_no_task().
+    let mut cid2 = ""
+    let mut url2 = ""
+    by_link_cmd_native(w, lin.cfg, link_ui::Cmd::StartChatLinkOnly(task, "req-1", "card-1"), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::LinkReadyFor(_, cid, url) => { cid2 = cid; url2 = url }
+        _ => ()
+      }
+      lin.hears(ev)
+    }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="boot-after")
+    debug_assert(cl_bl_room_count(net) == 2, "restart must create a new chat")
+    debug_assert(cid1 != cid2 && url1 != url2, "restart must yield a new chat and join link")
+  })
+}
+
+test "identity_prep keeps complementary StartChatFor and StartChatLinkOnly only for the same card" (w : World) {
+  let root = "/tmp/mlk-idprep-race-" + clock_now_ms(w).to_string()
+  let uid = ip_uuid(19)
+  let kc_mode = AtomicInt::new(1)
+  let created = AtomicInt::new(0)
+  let last_task = Mutex::new("")
+  let order = Mutex::new("")
+  let stop = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let (_port, url) = ip_start_mock_server(w, s, uid, kc_mode, created, last_task, order, stop)
+    let _ = ip_seed_signed_in_account(w, root, url, uid, "sub_ip_race", false)
+    let host = ip_host("sub_ip_race")
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let mut waited = 0
+    while waited < 2000 {
+      let (st, _) = handle.current_identity_prep()
+      if st is link_ui::IdentityPrepState::Failed(_) { break }
+      sleep_ms(w, 20); waited = waited + 20
+    }
+    let _ = worker.send(link_ui::Cmd::StartChatFor("t1", true, "card-1"))
+    let _ = worker.send(link_ui::Cmd::StartChatLinkOnly("t1", "req-p1", "card-1"))
+    sleep_ms(w, 60)
+    debug_assert(handle.pending_by_link_count() == 2, "same card keeps StartChatFor + StartChatLinkOnly")
+    let _ = worker.send(link_ui::Cmd::StartChatFor("t2", true, "card-1"))
+    sleep_ms(w, 60)
+    debug_assert(handle.pending_by_link_count() == 2, "second StartChatFor on same card replaces only StartChatFor")
+    let _ = worker.send(link_ui::Cmd::StartChatLinkOnly("t2", "req-p2", "card-1"))
+    sleep_ms(w, 60)
+    debug_assert(handle.pending_by_link_count() == 2, "second StartChatLinkOnly on same card replaces only StartChatLinkOnly")
+    let _ = worker.send(link_ui::Cmd::StartChatLinkOnly("t3", "req-p3", "card-2"))
+    sleep_ms(w, 60)
+    debug_assert(handle.pending_by_link_count() == 1, "different card drops stale card intents")
+    stop.store(1)
+    handle.shutdown()
+  })
+  let _ = fs::remove_all(w, root)
+}

@@ -52,6 +52,39 @@ fn br_last(entries : Array[json::Json], change : (Bytes) -> Bytes) -> Array[json
   out
 }
 
+/// A box key of an unknown future suite (64 bytes, neither suite 1 nor suite 2).
+fn br_later_key(of : String) -> Bytes {
+  bytes_cat(crypto::sha256(of.to_bytes()), crypto::sha256((of + "-later").to_bytes()))
+}
+
+/// The list with its last entry made anew, signed as it was: the AI let in has a box key of an unknown newer suite.
+fn br_later_ai(r : AoRoom, by : AoPerson) -> Array[json::Json] {
+  let entries = r.entries.copy()
+  let last = match entries.pop() { Some(e) => e; None => panic("no entry") }
+  let was = match link_core::roster_entry_from_cbor_bytes(ao_ok(b64url_decode(last.get_str("entry_b64").unwrap_or("")))) { Ok(e) => e; Err(e) => panic(link_core::core_error_message(e)) }
+  ur_must(was.payload.pk_agent_box is Some(_), "it lets an AI in")
+  let (e, _) = ao_ok(build_signed_roster_entry_native(
+    by.did, "device", by.root, 0L, by.sk_sign, r.cid, was.created_at_ms, was.epoch_id, "agent.admit",
+    RosterPayload::{
+      ..roster_payload_empty(), epoch_key_commit: was.payload.epoch_key_commit, anchor_seq: was.payload.anchor_seq, anchor_msg_hash: was.payload.anchor_msg_hash,
+      link_id: was.payload.link_id.unwrap_or(""), pk_agent_sign: was.payload.pk_agent_sign, pk_agent_box: Some(br_later_key("br-ai")),
+    },
+    was.prev_hash, was.roster_seq,
+  ))
+  entries.push(e)
+  entries
+}
+
+/// Somebody's second device, with a box key of an unknown newer suite.
+fn br_later_device(p : AoPerson) -> json::Json {
+  let pk2 = match crypto::ed25519_public_key(p.sk_sign2) { Ok(k) => k; Err(_) => panic("pk2") }
+  let dev = PersonDevice::{ ..p.dev, device_id: p.did2, pk_device_sign: pk2, pk_device_box: br_later_key("br-device") }
+  let none = Bytes::new(0)
+  let sig = ao_ok(sign_person_entry_native(p.sk_sign, ao_ok(person_entry_unsigned_cbor_native(1L, p.head, "device.add", Some(dev), "", none, none, "device", p.did, ao_t0 + 1L))))
+  let raw = ao_ok(person_entry_signed_cbor_native(1L, p.head, "device.add", Some(dev), "", none, none, "device", p.did, ao_t0 + 1L, sig))
+  ao_with(ao_with(p.entry2, "entry_b64", json::Json::str(b64url_encode(raw))), "entry_hash", json::Json::str(b64url_encode(crypto::sha256(raw))))
+}
+
 fn br_list(r : AoRoom, entries : Array[json::Json]) -> (String, String) {
   ("/api/v1/channels/" + r.cid + "/roster", json_stringify_or_empty(json::Json::obj([("roster_entries", json::Json::arr(entries))])))
 }
@@ -107,19 +140,21 @@ fn br_other_goes_on(seen : AoSeen, t : BrTwo, what : String) -> Unit {
 
 test "a chat whose list or somebody's keychain does not hold stops alone, shows what was read before, and goes on once it holds" (w : World) {
   let mut n = 401
-  for c in [("list", false), ("keychain", false), ("list", true), ("keychain", true)] {
+  for c in [("list", ""), ("keychain", ""), ("list", " of a newer kind"), ("keychain", " of a newer kind"), ("list", " with a box key of a newer suite"), ("keychain", " with a box key of a newer suite")] {
     let t = br_two(w, n)
     n = n + 10
-    let what = c.0 + (if c.1 { " of a newer kind" } else { "" })
+    let what = c.0 + c.1
     let bad = match c {
-      ("list", false) => br_list(t.a, br_forged(t.a.entries))
-      ("list", _) => br_list(t.a, br_newer(t.a.entries, "agent.admit", "agent.later"))
-      (_, false) => br_keys(t.maya, br_forged([t.maya.entry, t.maya.entry2]))
-      _ => br_keys(t.maya, br_newer([t.maya.entry, t.maya.entry2], "device.add", "device.new"))
+      ("list", "") => br_list(t.a, br_forged(t.a.entries))
+      ("list", " of a newer kind") => br_list(t.a, br_newer(t.a.entries, "agent.admit", "agent.later"))
+      ("list", _) => br_list(t.a, br_later_ai(t.a, t.maya))
+      (_, "") => br_keys(t.maya, br_forged([t.maya.entry, t.maya.entry2]))
+      (_, " of a newer kind") => br_keys(t.maya, br_newer([t.maya.entry, t.maya.entry2], "device.add", "device.new"))
+      _ => br_keys(t.maya, [t.maya.entry, br_later_device(t.maya)])
     }
     for again in ["", " (once more)"] {
       let seen = br_look(w, t, [bad])
-      ao_says(seen.over(t.a), if c.1 { br_update } else { br_gone }, what + again)
+      ao_says(seen.over(t.a), if c.1 == "" { br_gone } else { br_update }, what + again)
       ur_must(br_has(seen, "maya before"), what + again + ": what was read is still there")
       ur_must(!br_has(seen, "maya after") && !br_has(seen, "maya between"), what + again + ": nothing newer is shown")
       ur_must(!br_doubts(seen, t.a).any(), what + again + ": it says one thing alone")
@@ -260,9 +295,8 @@ test "with my own keys not matching, signing in, a new chat and getting the acco
     // what comes while the app is open is not read either
     let seen = ao_look(w, lin, [lin, maya, chen], [r], [], only_new=true, more=[own.1])
     ur_must(seen.msgs.length() == 0 && seen.doubts.length() == 0 && seen.over(r) == "", own.0 + ": no chat is blamed while the app is open: " + seen.told())
-    // the other two, each asked for by itself
+    // recovering the account, asked for by itself
     for c in [
-      ("a new chat", link_ui::Cmd::CreateChannel("", "chat", maya.uid), "no chat: "),
       ("getting the account back", link_ui::Cmd::RecoverIdentityAndHistory(code), "recovered: 没能恢复。"),
     ] {
       let seen = ao_look(w, lin, [lin, maya, chen], [r], [], more=[own.1], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
@@ -274,4 +308,51 @@ test "with my own keys not matching, signing in, a new chat and getting the acco
       ur_must(seen.doubts.length() == 0 && seen.doubted.length() == 0, own.0 + ", " + c.0 + ": no chat is blamed")
     }
   }
+}
+
+test "with a box key of a newer suite in my own keychain, signing in asks to update and not for the code, on every device" (w : World) {
+  let t = br_two(w, 521)
+  let own = br_keys(t.lin, [t.lin.entry, br_later_device(t.lin)])
+  let seen = ao_look(w, t.lin, [t.lin, t.maya, t.chen], [t.a, t.b], [], home=t.home, more=[own], doing=Some(fn(cfg : RelayConfig, _take : (link_ui::Ev) -> Unit) -> Unit {
+    match fetch_verified_keychain_typed_native(w, cfg, t.lin.uid, "") {
+      Err(FetchOpError::NewerRecord(_)) => ()
+      _ => panic("own keychain with unknown box suite must return NewerRecord")
+    }
+  }))
+  ur_must(seen.posts.length() == 0, "nothing is sent")
+  let seen = br_look(w, t, [])
+  seen.sound()
+  ur_must(br_has(seen, "maya after") && br_has(seen, "chen after"), "it holds again")
+  for device in ["a device that is in it", "a device whose answer was lost as it came in", "a new device"] {
+    br_asks_to_update(w, t, own, device)
+  }
+}
+
+test "with a record of an unknown kind in my own keychain, signing in asks to update and not for the code, on every device" (w : World) {
+  let t = br_two(w, 531)
+  let own = br_keys(t.lin, br_newer([t.lin.entry, t.lin.entry2], "device.add", "device.new"))
+  for device in ["a device that is in it", "a device whose answer was lost as it came in", "a new device"] {
+    br_asks_to_update(w, t, own, device)
+  }
+}
+
+/// Lin signs in on `device` while the relay says `own` for the account's keychain.
+fn br_asks_to_update(w : World, t : BrTwo, own : (String, String), device : String) -> Unit {
+  let _ = ao_look(w, t.lin, [t.lin, t.maya, t.chen], [t.a], [], more=[own], doing=Some(fn(cfg : RelayConfig, _take : (link_ui::Ev) -> Unit) -> Unit {
+    if device == "a device whose answer was lost as it came in" {
+      let me = match load_json_state_checked(w, cfg.home_dir, "identity") { Ok(Some(j)) => j; _ => panic("no identity") }
+      let _ = ao_ok(save_identity_pending_native(w, cfg.home_dir, ao_with(me, "kind", json::Json::str("device.add"))))
+    }
+    if device != "a device that is in it" { let _ = fs::remove_file(w, state_file_path(cfg.home_dir, "identity")) }
+    let said : Array[String] = []
+    let _ = ensure_local_identity_ready_native(w, cfg, t.lin.uid, "lin@example.com", fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::IdentityGateError(e) => said.push(e.words())
+        link_ui::Ev::HydrateDeviceRecoveryRequired(true, _) => said.push("the code is needed")
+        _ => ()
+      }
+    })
+    ur_must(said.length() == 1, device + ": one thing alone")
+    ao_says(said[0], "更新 App 后才能打开这个账号", device)
+  }))
 }

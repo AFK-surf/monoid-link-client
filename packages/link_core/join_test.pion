@@ -2,6 +2,7 @@
 
 import "crypto"
 import "cbor"
+import "hpke"
 
 let jt_ch : String = "77777777-7777-4777-8777-777777777777"
 let jt_join : String = "88888888-8888-4888-8888-888888888888"
@@ -116,7 +117,7 @@ fn jt_entry(s : RosterState, by : JtPerson, kind : RosterEntryKind, epoch : Int6
 
 fn jt_card_of(s : RosterState, by : JtPerson) -> JoinCard {
   JoinCard::{
-    join_id: jt_join, channel_id: jt_ch, inviter_user_id: by.uid, inviter_root_id: by.chain.root_id,
+    v: join_card_v1, join_id: jt_join, channel_id: jt_ch, inviter_user_id: by.uid, inviter_root_id: by.chain.root_id,
     inviter_name: "Lin", inviter_agent_name: "Claude", task: "Agree on the API of the billing page",
     keychain_seq: by.chain.head_seq, keychain_head: by.chain.head_hash, prev_roster_seq: s.roster_seq, prev_roster_head: s.head_hash,
     created_at_ms: jt_t0 + 10L, expires_at_ms: jt_t0 + 10L + jt_day,
@@ -155,6 +156,30 @@ fn jt_open_payload(r : JtRoom, epoch : Int64) -> RosterPayload {
   }
 }
 
+///| The same with a place for the room's keys from before.
+fn jt_open_for_keys(r : JtRoom, epoch : Int64) -> RosterPayload {
+  RosterPayload::{ ..jt_open_payload(r, epoch), pk_join_box: Some(jt_box_keys(jt_seed(1)).pk_box) }
+}
+
+fn jt_box_keys(secret : Bytes) -> JoinBoxKeys {
+  jt_ok(derive_join_box_keys(secret), "box keys")
+}
+
+///| `k_epoch` for the link `id` of the chat `ch`, put together by hand: the written form, and the wrong ones.
+fn jt_box_for(pk_box : Bytes, ch : String, id : String, epoch : Int64, k_epoch : Bytes) -> Bytes {
+  let mut info = "monoid.link/join-epoch-key/v1\u{0000}".to_bytes()
+  for part in [uuid_to_bytes(ch), uuid_to_bytes(id)] {
+    info = concat2(info, match part { Ok(b) => b; Err(_) => panic("a uuid") })
+  }
+  info = concat2(info, u64_be_bytes(epoch.to_uint64()))
+  let suite = match hpke::Suite::new(0x647a, 0x0001, 0x0003) { Ok(v) => v; Err(_) => panic("suite") }
+  let (enc, sender) = match hpke::setup_sender(suite, pk_box, info, concat2(jt_seed(70 + epoch.to_int()), jt_seed(80 + epoch.to_int()))) {
+    Ok(v) => v
+    Err(_) => panic("sender")
+  }
+  match sender.seal(Bytes::new(0), k_epoch) { Ok(ct) => concat2(enc, ct); Err(_) => panic("seal") }
+}
+
 fn jt_opened(r : JtRoom) -> RosterState {
   let e = jt_entry(r.s0, r.lin, RosterEntryKind::JoinOpen, 1L, r.card.created_at_ms, jt_open_payload(r, 1L))
   jt_ok(apply_roster_entry(r.s0, e, r.chains), "join.open")
@@ -191,19 +216,27 @@ fn jt_repeat(s : String, n : Int) -> String {
 test "a join link has one spelling, and its derived values are fixed" {
   let s = jt_seed(1)
   let url = jt_ok(encode_join_link(s), "encode")
-  debug_assert(url == "https://app.monoid.build/join#" + b64url_encode(s), url)
-  debug_assert(ct_bytes_eq(jt_ok(decode_join_link(url), "decode"), s), "roundtrip")
   let body = b64url_encode(s)
+  let legacy_url = "https://app.monoid.build/join#" + body
+  debug_assert(url == "https://monoid.link/join#" + body, url)
+  debug_assert(ct_bytes_eq(jt_ok(decode_join_link(url), "decode"), s), "roundtrip")
+  debug_assert(ct_bytes_eq(jt_ok(decode_join_link(legacy_url), "decode legacy"), s), "legacy roundtrip")
   for bad in [
-    "", body, "http://app.monoid.build/join#" + body, "https://app.monoid.build/join?" + body, "https://app.monoid.build.example/join#" + body,
-    url + "=", url + "A", url.slice(0, url.length() - 1), " " + url, "https://app.monoid.build/join#" + jt_repeat("+", 43),
+    "", body,
+    "http://monoid.link/join#" + body, "https://monoid.link/join?" + body, "https://monoid.link.example/join#" + body,
+    "http://app.monoid.build/join#" + body, "https://app.monoid.build/join?" + body, "https://app.monoid.build.example/join#" + body,
+    url + "=", url + "A", url.slice(0, url.length() - 1), " " + url,
+    "https://monoid.link/join#" + jt_repeat("+", 43), "https://app.monoid.build/join#" + jt_repeat("+", 43),
   ] {
     debug_assert(decode_join_link(bad).is_err(), "not a link: " + bad)
   }
   // 43 characters carry two bits too many: another last character that means the same bytes is refused.
-  let zeros = "https://app.monoid.build/join#" + jt_repeat("A", 42)
+  let zeros = "https://monoid.link/join#" + jt_repeat("A", 42)
+  let legacy_zeros = "https://app.monoid.build/join#" + jt_repeat("A", 42)
   debug_assert(decode_join_link(zeros + "A").is_ok(), "all zero is a spelling")
   debug_assert(decode_join_link(zeros + "B").is_err(), "a second spelling of the same bytes")
+  debug_assert(decode_join_link(legacy_zeros + "A").is_ok(), "legacy all zero is a spelling")
+  debug_assert(decode_join_link(legacy_zeros + "B").is_err(), "legacy second spelling of the same bytes")
   jt_no(encode_join_link(Bytes::new(31)), "32 bytes")
   // (computed by another program)
   let k = jt_ok(derive_join_link_keys(Bytes::new(32)), "keys of zeros")
@@ -268,10 +301,20 @@ test "a card of a later version or another kind is told apart, and one with more
     JoinCardContent::Unsupported(v, k) => debug_assert(v == 1L && k == "app", "says which")
     JoinCardContent::Chat(_) => panic("not a chat")
   }
-  match jt_ok(open_join_card(r.keys.card_key, sealed_of([kv("v", cbor_i64(2L)), kv("kind", cbor::CborValue::Text("chat"))])), "later card") {
-    JoinCardContent::Unsupported(v, _) => debug_assert(v == 2L, "says which")
+  match jt_ok(open_join_card(r.keys.card_key, sealed_of([kv("v", cbor_i64(3L)), kv("kind", cbor::CborValue::Text("chat"))])), "later card") {
+    JoinCardContent::Unsupported(v, _) => debug_assert(v == 3L, "says which")
     JoinCardContent::Chat(_) => panic("a later version")
   }
+  // The second version says of itself that it is, and is a card like the first in all else.
+  let second = JoinCard::{ ..r.card, v: join_card_v2 }
+  let one = jt_ok(join_card_to_cbor_bytes(r.card), "cbor")
+  let two = jt_ok(join_card_to_cbor_bytes(second), "cbor of the second")
+  debug_assert(one.length() == two.length() && !ct_bytes_eq(one, two), "one number is another")
+  match jt_ok(open_join_card(r.keys.card_key, jt_ok(seal_join_card(r.keys.card_key, nonce, second), "seal the second")), "open the second") {
+    JoinCardContent::Chat(c) => debug_assert(c.v == join_card_v2 && ct_bytes_eq(jt_ok(join_card_to_cbor_bytes(JoinCard::{ ..c, v: join_card_v1 }), "cbor"), one), "all of it is there")
+    JoinCardContent::Unsupported(_, _) => panic("known version")
+  }
+  jt_no(seal_join_card(r.keys.card_key, nonce, JoinCard::{ ..r.card, v: 3L }), "version must be 1 or 2")
   let mut pairs = jt_ok(decode_cbor_map_det(jt_ok(join_card_to_cbor_bytes(r.card), "cbor")), "pairs")
   pairs.push(kv("extra", cbor_i64(1L)))
   jt_no(open_join_card(r.keys.card_key, sealed_of(pairs)), "key count")
@@ -372,7 +415,7 @@ test "the person who opens the link refuses a device list older than the card, a
   jt_no(offer(two, []), "empty person key chain")
 }
 
-test "join.open is for the creator, alone since the start, once, and for a day" {
+test "join.open is for the creator, alone since the start, and for a day" {
   let r = jt_room()
   let p = jt_open_payload(r, 1L)
   let at = r.card.created_at_ms
@@ -380,7 +423,6 @@ test "join.open is for the creator, alone since the start, once, and for a day" 
     apply_roster_entry(s, jt_entry(s, by, RosterEntryKind::JoinOpen, epoch, when, q), r.chains)
   }
   jt_no(on(r.s0, r.maya, 1L, at, p), "not an active channel member")
-  jt_no(on(jt_opened(r), r.lin, 1L, at + 1L, RosterPayload::{ ..p, join_id: Some(jt_noor) }), "has a join link already")
   jt_no(on(r.s0, r.lin, 2L, at, p), "keep the epoch")
   jt_no(on(r.s0, r.lin, 1L, r.card.expires_at_ms - jt_day - 1L, p), "at most 24 hours")
   jt_no(on(r.s0, r.lin, 1L, r.card.expires_at_ms, p), "at most 24 hours")
@@ -399,6 +441,99 @@ test "join.open is for the creator, alone since the start, once, and for a day" 
   let rm = jt_entry(with_maya, r.lin, RosterEntryKind::MemberRemove, 3L, jt_t0 + 2L, RosterPayload::{ ..RosterPayload::empty(), member_user_id: Some(jt_maya), member_root_id: Some(r.maya.chain.root_id) })
   let alone_again = jt_ok(apply_roster_entry(with_maya, rm, r.chains), "remove")
   jt_no(on(alone_again, r.lin, 3L, at, p), "nobody else was ever in")
+}
+
+test "another link can be opened while nobody has come in, and only the last one lets a person in" {
+  let r = jt_room()
+  let s1 = jt_ok(apply_roster_entry(r.s0, jt_entry(r.s0, r.lin, RosterEntryKind::JoinOpen, 1L, r.card.created_at_ms, jt_open_for_keys(r, 1L)), r.chains), "the first")
+  // The first one has run out. The next has a secret, a card and a name of its own.
+  let id = "88888888-8888-4888-8888-888888888889"
+  let at = r.card.expires_at_ms + 1000L
+  let keys = jt_ok(derive_join_link_keys(jt_seed(8)), "keys")
+  let card = JoinCard::{ ..jt_card_of(s1, r.lin), join_id: id, created_at_ms: at, expires_at_ms: at + jt_day }
+  let sealed = jt_ok(seal_join_card(keys.card_key, jt_seed(5).slice(0, 24), card), "seal")
+  let key_box = fn(epoch : Int64) -> Option[Bytes] { Some(jt_ok(seal_join_card_key(jt_epoch_key(epoch), jt_ch, epoch, id, jt_seed(4).slice(0, 24), keys.card_key), "key box")) }
+  let open = RosterPayload::{
+    ..RosterPayload::empty(), join_id: Some(id), pk_join: Some(keys.pk_join), expires_at_ms: Some(card.expires_at_ms),
+    card_hash: Some(jt_ok(join_card_hash(sealed), "hash")), card_key_box: key_box(1L), pk_join_box: Some(jt_box_keys(jt_seed(8)).pk_box),
+  }
+  let opens = fn(s : RosterState, epoch : Int64, when : Int64) -> Result[RosterState, CoreError] {
+    apply_roster_entry(s, jt_entry(s, r.lin, RosterEntryKind::JoinOpen, epoch, when, open), r.chains)
+  }
+  let s2 = jt_ok(opens(s1, 1L, at), "another link")
+  debug_assert(opens(s1, 1L, r.card.created_at_ms + 1L).is_err(), "a link of more than a day is none, also as the second")
+  let offer = fn(sealed : Bytes, card : JoinCard, pk_join : Bytes) -> Result[Unit, CoreError] {
+    check_join_offer(s2, r.lin.chain, r.lin.entries, sealed, card, pk_join, at + 100L)
+  }
+  jt_ok(offer(sealed, card, keys.pk_join), "the new one's offer")
+  jt_no(offer(r.sealed, r.card, r.keys.pk_join), "not the one the inviter signed")
+  // The room's keys go to the new link, and what was sealed for the first one is of no use here.
+  let random = concat2(jt_seed(91), jt_seed(92))
+  let before = jt_ok(seal_join_epoch_key(s2, 1L, jt_epoch_key(1L), random), "seal")
+  debug_assert(ct_bytes_eq(jt_ok(open_join_epoch_keys(s2, jt_seed(8), [(1L, before)]), "the new one")[0].1, jt_epoch_key(1L)), "the room's key")
+  jt_no(open_join_epoch_keys(s2, jt_seed(1), [(1L, before)]), "opened for another link")
+  jt_no(open_join_epoch_keys(s2, jt_seed(8), [(1L, jt_ok(seal_join_epoch_key(s1, 1L, jt_epoch_key(1L), random), "the first one's"))]), "decrypt_failed")
+  let join = fn(seed : Bytes) -> Result[RosterState, CoreError] {
+    let p = RosterPayload::{
+      ..jt_join_payload(r, r.maya, 2L), join_id: Some(id), card_key_box: key_box(2L),
+      join_sig: Some(jt_ok(sign_member_join(seed, jt_ch, id, jt_maya, r.maya.chain.root_id), "join_sig")),
+    }
+    apply_roster_entry(s2, jt_entry(s2, r.maya, RosterEntryKind::MemberJoin, 2L, at + 500L, p), r.chains)
+  }
+  jt_no(apply_roster_entry(s2, jt_entry(s2, r.maya, RosterEntryKind::MemberJoin, 2L, at + 500L, jt_join_payload(r, r.maya, 2L)), r.chains), "another link")
+  jt_no(join(r.keys.sign_seed), "not made with the link")
+  let s3 = jt_ok(join(keys.sign_seed), "in by the new one")
+  debug_assert(jt_ok(read_join_card_as_member(s3, 2L, jt_epoch_key(2L), sealed), "as Maya").task == card.task, "Maya reads the card")
+  jt_no(opens(s3, 2L, at + 600L), "nobody else was ever in")
+  // Somebody came in: the link is given no more keys, and gives none.
+  jt_no(seal_join_epoch_key(s3, 2L, jt_epoch_key(2L), random), "used already")
+  jt_no(open_join_epoch_keys(s3, jt_seed(8), [(1L, before), (2L, before)]), "used already")
+}
+
+test "the link opens the room's keys from before, each the one the roster names" {
+  let r = jt_room()
+  let agent = fn(s : RosterState, id : String) -> RosterState { jt_ok(apply_roster_entry(s, jt_agent(s, r.lin, id, jt_t0 + 5L), r.chains), "agent") }
+  let early = agent(r.s0, "66666666-6666-4666-8666-666666666661")
+  let opened = jt_ok(apply_roster_entry(early, jt_entry(early, r.lin, RosterEntryKind::JoinOpen, 2L, r.card.created_at_ms, jt_open_for_keys(r, 2L)), r.chains), "open")
+  let now = agent(opened, "66666666-6666-4666-8666-666666666662")
+  let secret = jt_seed(1)
+  let pk = jt_box_keys(secret).pk_box
+  let random = concat2(jt_seed(91), jt_seed(92))
+  let read = fn(boxes : Array[(Int64, Bytes)]) -> Result[Array[(Int64, Bytes)], CoreError] { open_join_epoch_keys(now, secret, boxes) }
+  let b1 = (1L, jt_ok(seal_join_epoch_key(now, 1L, jt_epoch_key(1L), random), "1"))
+  let b2 = (2L, jt_ok(seal_join_epoch_key(now, 2L, jt_epoch_key(2L), random), "2"))
+  let b3 = (3L, jt_ok(seal_join_epoch_key(now, 3L, jt_epoch_key(3L), random), "3"))
+  let keys = jt_ok(read([b1, b2, b3]), "the keys")
+  debug_assert(keys.length() == 3 && b1.1.length() == 1168, "one for each epoch")
+  for k in keys { debug_assert(ct_bytes_eq(k.1, jt_epoch_key(k.0)), "the key of " + k.0.to_string()) }
+  let by_hand = fn(id : String, epoch : Int64, k_epoch : Bytes) -> (Int64, Bytes) { (2L, jt_box_for(pk, jt_ch, id, epoch, k_epoch)) }
+  debug_assert(read([b1, by_hand(jt_join, 2L, jt_epoch_key(2L)), b3]).is_ok(), "the written form")
+
+  // One left out, one twice, two in each other's place, one too many
+  for some in [[b1, b2], [b2, b3], [b1, b1, b3], [b1, b3, b2], [b1, b2, b3, b3], []] {
+    jt_no(read(some), "one for each epoch")
+  }
+  // Sealed for another epoch, another link, another chat, or for whoever has another secret
+  for bad in [
+    (2L, b3.1), by_hand(jt_join, 1L, jt_epoch_key(2L)), by_hand(jt_noor, 2L, jt_epoch_key(2L)),
+    (2L, jt_box_for(pk, jt_noor, jt_join, 2L, jt_epoch_key(2L))), (2L, jt_box_for(jt_box_keys(jt_seed(9)).pk_box, jt_ch, jt_join, 2L, jt_epoch_key(2L))),
+  ] {
+    jt_no(read([b1, bad, b3]), "decrypt_failed")
+  }
+  jt_no(read([b1, (2L, b2.1.slice(0, 1167)), b3]), "wrong length")
+  // Sealed as it should be, but not the room's key
+  jt_no(read([b1, by_hand(jt_join, 2L, jt_epoch_key(3L)), b3]), "epoch_key_commit mismatch")
+  jt_no(open_join_epoch_keys(now, jt_seed(9), [b1, b2, b3]), "opened for another link")
+  jt_no(open_join_epoch_keys(now, Bytes::new(31), [b1, b2, b3]), "join secret must be 32 bytes")
+  // Whoever seals gives the room's own keys, of the epochs it had
+  jt_no(seal_join_epoch_key(now, 2L, jt_epoch_key(3L), random), "epoch_key_commit mismatch")
+  jt_no(seal_join_epoch_key(now, 4L, jt_epoch_key(4L), random), "names no key for epoch 4")
+  jt_no(seal_join_epoch_key(now, 1L, jt_epoch_key(1L), jt_seed(4)), "64 random bytes")
+  jt_no(seal_join_epoch_key(r.s0, 1L, jt_epoch_key(1L), random), "no join link")
+  jt_no(open_join_epoch_keys(r.s0, secret, [b1]), "no join link")
+  // A link of before, without a place for keys
+  jt_no(seal_join_epoch_key(jt_opened(r), 1L, jt_epoch_key(1L), random), "takes no room keys")
+  jt_no(open_join_epoch_keys(jt_opened(r), secret, [b1]), "takes no room keys")
 }
 
 test "member.join is for one holder of the link, for themselves, in its time" {
@@ -496,6 +631,10 @@ test "in a link chat only the creator removes others, anybody can leave, and the
   }
 }
 
+fn jt_box_x25519() -> Bytes {
+  match crypto::x25519_public_key(jt_seed(9)) { Ok(b) => b; Err(_) => panic("public key") }
+}
+
 test "the new entries survive the wire, and their fields are refused elsewhere" {
   let r = jt_room()
   let s1 = jt_opened(r)
@@ -508,9 +647,28 @@ test "the new entries survive the wire, and their fields are refused elsewhere" 
   let there = jt_ok(apply_roster_entry(jt_ok(apply_roster_entry(r.s0, open2, r.chains), "open"), join2, r.chains), "join")
   debug_assert(ct_bytes_eq(there.head_hash, jt_joined(r, s1).head_hash), "the same roster")
   jt_no(wire(jt_entry(r.s0, r.lin, RosterEntryKind::JoinOpen, 1L, jt_t0, RosterPayload::{ ..jt_open_payload(r, 1L), link_id: Some(jt_noor) })), "CBOR map key")
+  // With a place for the room's keys: one of suite 2, in `join.open` alone
+  let with_keys = fn(pk : Bytes) -> RosterEntry { jt_entry(r.s0, r.lin, RosterEntryKind::JoinOpen, 1L, r.card.created_at_ms, RosterPayload::{ ..jt_open_payload(r, 1L), pk_join_box: Some(pk) }) }
+  let pk_box = jt_box_keys(jt_seed(1)).pk_box
+  let open3 = jt_ok(wire(with_keys(pk_box)), "join.open with keys")
+  match jt_ok(apply_roster_entry(r.s0, open3, r.chains), "with keys").join_link {
+    Some(l) => debug_assert(match l.pk_box { Some(b) => ct_bytes_eq(b, pk_box); None => false }, "the link's own key")
+    None => panic("a link")
+  }
+  jt_no(apply_roster_entry(r.s0, with_keys(jt_box_x25519()), r.chains), "must be of suite 2")
+  jt_no(apply_roster_entry(r.s0, with_keys(pk_box.slice(0, 1215)), r.chains), "a box key of 1215 bytes")
+  // (its first number is 3329, which no key has)
+  let mut broken = pk_box.slice(0, 1216)
+  broken[0] = 0x01.to_byte()
+  broken[1] = ((broken[1].to_int() & 0xf0) | 0x0d).to_byte()
+  debug_assert(apply_roster_entry(r.s0, with_keys(broken), r.chains).is_err(), "not a key")
+  jt_no(wire(jt_entry(s1, r.maya, RosterEntryKind::MemberJoin, 2L, jt_t0, RosterPayload::{ ..jt_join_payload(r, r.maya, 2L), pk_join_box: Some(pk_box) })), "CBOR map key")
+  jt_no(apply_roster_entry(s1, jt_entry(s1, r.maya, RosterEntryKind::MemberJoin, 2L, jt_t0 + 500L, RosterPayload::{ ..jt_join_payload(r, r.maya, 2L), pk_join_box: Some(pk_box) }), r.chains), "does not belong")
   jt_no(wire(jt_entry(s1, r.maya, RosterEntryKind::MemberJoin, 2L, jt_t0, RosterPayload::{ ..jt_join_payload(r, r.maya, 2L), member_name: None })), "CBOR map key")
-  let rotate = jt_entry(s1, r.lin, RosterEntryKind::EpochRotate, 2L, jt_t0, RosterPayload::{ ..RosterPayload::empty(), join_id: Some(jt_join) })
-  jt_no(wire(rotate), "CBOR map key")
-  jt_no(apply_roster_entry(s1, rotate, r.chains), "a field of a join entry only")
+  for field in [RosterPayload::{ ..RosterPayload::empty(), join_id: Some(jt_join) }, RosterPayload::{ ..RosterPayload::empty(), pk_join_box: Some(pk_box) }] {
+    let rotate = jt_entry(s1, r.lin, RosterEntryKind::EpochRotate, 2L, jt_t0, field)
+    jt_no(wire(rotate), "CBOR map key")
+    jt_no(apply_roster_entry(s1, rotate, r.chains), "a field of a join entry only")
+  }
   jt_no(apply_roster_entry(r.s0, jt_entry(r.s0, r.lin, RosterEntryKind::JoinOpen, 1L, r.card.created_at_ms, RosterPayload::{ ..jt_open_payload(r, 1L), link_id: Some(jt_noor) }), r.chains), "does not belong")
 }

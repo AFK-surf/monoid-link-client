@@ -65,7 +65,7 @@ fn ao_person(n : Int, handle : String, name : String, did : String, backup~ : Op
   let sk2 = crypto::sha256(("ao-sign2-" + handle).to_bytes())
   let pk = match crypto::ed25519_public_key(sk) { Ok(p) => p; Err(_) => panic("pk") }
   let pk2 = match crypto::ed25519_public_key(sk2) { Ok(p) => p; Err(_) => panic("pk2") }
-  let pkb = match crypto::x25519_public_key(skb) { Ok(p) => p; Err(_) => panic("pkb") }
+  let pkb = match link_core::box_public_key(skb) { Ok(p) => p; Err(_) => panic("pkb") }
   let p256 = match crypto::p256_public_key(crypto::sha256(("ao-p256-" + handle).to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
   let (pk_rec, pk_kept) = match backup { Some(b) => (b.pk_recovery, b.pk_backup_box); None => (pk, pkb) }
   let (dev, root, head, entry) = make_signed_test_genesis_entry(ao_uuid(n), did, sk, pk, pkb, p256, pk_rec, pk_kept, ao_t0)
@@ -151,7 +151,7 @@ fn ao_admit(room : AoRoom, by : AoPerson, lid : String, says_inviter : Option[By
 
 fn ao_ai_keys(lid : String) -> (Bytes, Bytes) {
   let pks = match crypto::ed25519_public_key(crypto::sha256(("ao-ai-s-" + lid).to_bytes())) { Ok(p) => p; Err(_) => panic("ai s") }
-  let pkb = match crypto::x25519_public_key(crypto::sha256(("ao-ai-b-" + lid).to_bytes())) { Ok(p) => p; Err(_) => panic("ai b") }
+  let pkb = match link_core::box_public_key(crypto::sha256(("ao-ai-b-" + lid).to_bytes())) { Ok(p) => p; Err(_) => panic("ai b") }
   (pks, pkb)
 }
 
@@ -557,8 +557,11 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
   let posted : Mutex[String] = Mutex::new("")
   let changes = AtomicInt::new(0)
   let net_off = AtomicInt::new(0)
-  let (my_uid, how_posts) = (me.uid, Mutex::new(posts))
-  let to_lose : Mutex[Array[(String, Int)]] = Mutex::new(loses)
+  let my_uid = me.uid
+  let how_posts : Mutex[Array[Int]] = Mutex::new([])
+  how_posts.with_lock(fn(v : Array[Int]) -> Unit { for x in posts { v.push(x) } })
+  let to_lose : Mutex[Array[(String, Int)]] = Mutex::new([])
+  to_lose.with_lock(fn(v : Array[(String, Int)]) -> Unit { for x in loses { v.push(x) } })
   let take = fn(ev : link_ui::Ev) -> Unit {
     match ev {
       link_ui::Ev::HydrateMessage(m) => seen.msgs.push(m)
@@ -582,7 +585,6 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
       link_ui::Ev::PersonDoubted(uid, _) => seen.doubted.push(uid)
       link_ui::Ev::PeopleDoubted(uids) => { for uid in uids { seen.doubted.push(uid) } }
       link_ui::Ev::ChatNotRead(c) => seen.not_read.push(c)
-      link_ui::Ev::CreateChannelFailed(_, e) => seen.notices.push("no chat: " + e.words())
       link_ui::Ev::HydrateDeviceRecoveryRequired(true, _) => seen.notices.push("the code is needed")
       _ => ()
     }
@@ -620,15 +622,24 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
           let mut st = 200
           let mut said = ""
           let mut fate = -1
-          to_lose.update(fn(old : Array[(String, Int)]) -> Array[(String, Int)] {
-            let left : Array[(String, Int)] = []
-            for l in old { if fate < 0 && str_ends_with_ascii(path, l.0) { fate = l.1 } else { left.push(l) } }
-            left
+          to_lose.with_lock(fn(old : Array[(String, Int)]) -> Unit {
+            let mut i = 0
+            while i < old.length() {
+              if fate < 0 && str_ends_with_ascii(path, old[i].0) {
+                fate = old[i].1
+                let _ = old.remove(i)
+              } else {
+                i += 1
+              }
+            }
           })
           if fate == 0 || fate > 1 {
             if fate > 1 { mock_http_reply(w, cfd, fate, ao_error(fate)) }
             tcp_close(w, cfd)
             continue
+          }
+          if str_ends_with_ascii(path, "/me/keychain/entries") {
+            st = 404
           }
           if str_ends_with_ascii(path, "/admit") {
             answers.update(fn(old : String) -> String {
@@ -820,8 +831,8 @@ test "an AI whose person left still says so, and the rest can remove it" (w : Wo
   let seen = ao_look(w, chen, [lin, maya, chen], [r], [], remove=Some((r, lid)))
   seen.sound()
   // this device never read her name
-  ao_says(seen.said("still here"), "Monoid 用户（已离开）的 Codex", "her AI after she left")
-  ao_says(seen.said("goodbye"), "Monoid 用户（已离开）", "her own words after she left")
+  ao_says(seen.said("still here"), "对方（已离开）的 Codex", "her AI after she left")
+  ao_says(seen.said("goodbye"), "对方（已离开）", "her own words after she left")
   debug_assert(seen.removals.length() == 1, "removed by one who stayed")
 }
 
@@ -892,6 +903,19 @@ test "an AI's own name says nothing of whose it is" (w : World) {
   ao_says(seen.said("e"), "苏明的 一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二", "a long name")
 }
 
+test "what was sent for its aside alone is not shown, and what comes after it is" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(260, lin, [maya])
+  ao_say(r, maya, "one")
+  ao_send(r, "human", maya.did, maya.root, maya.sk_sign, "", "{\"v\":1,\"kind\":\"message\",\"text\":\"\",\"aside\":\"AQEB\"}")
+  ao_say(r, maya, "two")
+  let seen = ao_look(w, lin, [lin, maya], [r], [])
+  seen.sound()
+  let mut said = 0
+  for m in seen.msgs { if m.note is link_ui::ChatNote::Said { said = said + 1 } }
+  debug_assert(said == 2 && seen.message("one").seq == 1L && seen.message("two").seq == 3L, "the two with words")
+}
+
 test "a name that would read as me is not shown, nor the user name in its place" (w : World) {
   let lin = ao_person(1, "lin", "林小满", ao_uuid(101))
   let maya = ao_person(2, "maya", "我", ao_uuid(102))
@@ -904,9 +928,9 @@ test "a name that would read as me is not shown, nor the user name in its place"
   ao_ai_says(r, lid, "Codex", "three")
   let seen = ao_look(w, lin, [lin, maya, nameless], [r], [])
   seen.sound()
-  ao_says(seen.said("one"), "Monoid 用户", "one who calls themselves me")
-  ao_says(seen.said("two"), "Monoid 用户（2）", "one with no name at all")
-  ao_says(seen.said("three"), "Monoid 用户的 Codex", "her AI")
+  ao_says(seen.said("one"), "对方", "one who calls themselves me")
+  ao_says(seen.said("two"), "对方（2）", "one with no name at all")
+  ao_says(seen.said("three"), "对方的 Codex", "her AI")
 }
 
 test "a friend with no name is not called by their email or user name" (w : World) {
@@ -1018,7 +1042,7 @@ test "who left is told from who stayed by one name, also after the app is opened
   debug_assert(clear_auth_session_only_native(w, home).is_ok(), "signed out")
   let after = ao_look(w, lin, all, [r], [], home=home, remove=Some((r, gone_ai)))
   after.sound()
-  ao_says(after.said("one"), "Monoid 用户（已离开）", "who left, after signing out")
+  ao_says(after.said("one"), "对方（已离开）", "who left, after signing out")
   debug_assert(after.removals.length() == 1, "their AI is removed")
   let _ = fs::remove_dir(w, home)
 }
@@ -1066,7 +1090,7 @@ test "a name that reads as mine, or hides behind empty characters, is not shown"
     ao_ai_says(r, lid, "Codex", "two")
     let seen = ao_look(w, lin, [lin, maya], [r], [])
     seen.sound()
-    ao_says(seen.said("one"), "Monoid 用户", "[" + name + "]")
-    ao_says(seen.said("two"), "Monoid 用户的 Codex", "the AI of [" + name + "]")
+    ao_says(seen.said("one"), "对方", "[" + name + "]")
+    ao_says(seen.said("two"), "对方的 Codex", "the AI of [" + name + "]")
   }
 }

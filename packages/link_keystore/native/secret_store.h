@@ -7,7 +7,8 @@
  *   macOS, iOS: nothing; the key is a Keychain item, readable once the device was unlocked, never leaving it
  *   Android:    the key sealed by a Keystore key (AES-GCM)
  *   Windows:    the key sealed by DPAPI for this Windows user
- *   Linux:      the key itself: there is no store every system has, so the file's 0600 mode alone guards it
+ *   Linux:      4-byte `"ss1\0"` marker when kept by Secret Service via runtime `dlopen("libsecret-1.so.0")`,
+ *               or the 32-byte key itself in a `0600` file when no keyring service is present (headless/container)
  *
  * Nothing here ever shows a dialog, and nothing makes a second key where one could not be read:
  *   MLK_KS_ERR_UNAVAILABLE  the system store can't be opened now (locked, or it refuses); the key may well be there

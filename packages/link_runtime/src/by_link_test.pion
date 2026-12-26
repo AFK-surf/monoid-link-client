@@ -101,6 +101,10 @@ fn bl_take(answers : String, uid : String, path : String, body : String, now_ms 
       ("roster_entries", json::Json::arr(bl_json(answers, room + "/roster").get_array("roster_entries").unwrap_or([]))), ("keychains", json::Json::arr(chains)),
     ])), answers)
   }
+  if path == "/api/v1/auth/logout" { return (200, "{}", answers) }
+  if !path.starts_with("/api/v1/channels/") || path.length() < "/api/v1/channels/".length() + 36 {
+    return no(404, "not_found")
+  }
   let room = path.slice(0, "/api/v1/channels/".length() + 36)
   let info = bl_json(answers, room)
   let what = path.slice(room.length(), path.length())
@@ -110,6 +114,8 @@ fn bl_take(answers : String, uid : String, path : String, body : String, now_ms 
     links.push(json::Json::obj([
       ("link_id", bl_text(text("link_id"))), ("channel_id", info.get("channel_id").unwrap_or(json::Json::null())), ("kind", bl_text("chat_agent")),
       ("state", bl_text("created")), ("agent_label", bl_text(text("agent_label"))), ("link_mode", bl_text(text("link_mode"))),
+      ("owner_user_id", bl_text(uid)),
+      ("expires_at_ms", said.get("expires_at_ms").unwrap_or(json::Json::null())),
     ]))
     return (200, "{}", bl_set(answers, "/api/v1/links", json::Json::obj([("links", json::Json::arr(links))])))
   }
@@ -142,6 +148,39 @@ fn bl_take(answers : String, uid : String, path : String, body : String, now_ms 
   if what == "/envelopes" {
     if info.get_array("members_meta").unwrap_or([]).length() < 2 { return no(409, "waiting_for_peer") }
     return ao_take_message(answers, room, body)
+  }
+  if what.ends_with("/disconnect") {
+    let lid = what.slice("/links/".length(), what.length() - "/disconnect".length())
+    let links : Array[json::Json] = []
+    for l in bl_json(answers, "/api/v1/links").get_array("links").unwrap_or([]) {
+      links.push(if l.get_str("link_id").unwrap_or("") == lid { ao_with(l, "state", bl_text("revoked")) } else { l })
+    }
+    let mut out = bl_set(answers, "/api/v1/links", json::Json::obj([("links", json::Json::arr(links))]))
+    for e in said.get_array("roster_entries").unwrap_or([]) {
+      out = match bl_append(out, room, e, said.get_array("epoch_boxes").unwrap_or([])) { Some(o) => o; None => return no(409, "conflict") }
+    }
+    return (200, "{}", out)
+  }
+  if what == "/roster" {
+    let mut out = match bl_append(answers, room, entry, said.get_array("epoch_boxes").unwrap_or([])) { Some(o) => o; None => return no(409, "conflict") }
+    let parsed = bl_entry(entry)
+    if parsed.kind == link_core::RosterEntryKind::MemberRemove {
+      let gone_uid = parsed.payload.member_user_id.unwrap_or("")
+      let kept_m : Array[json::Json] = []
+      for m in bl_json(out, room).get_array("members_meta").unwrap_or([]) {
+        if m.get_str("user_id").unwrap_or("") != gone_uid { kept_m.push(m) }
+      }
+      out = bl_set(out, room, ao_with(bl_json(out, room), "members_meta", json::Json::arr(kept_m)))
+    }
+    if parsed.kind == link_core::RosterEntryKind::AgentKick {
+      let lid = parsed.payload.link_id.unwrap_or("")
+      let links : Array[json::Json] = []
+      for l in bl_json(out, "/api/v1/links").get_array("links").unwrap_or([]) {
+        links.push(if l.get_str("link_id").unwrap_or("") == lid { ao_with(l, "state", bl_text("revoked")) } else { l })
+      }
+      out = bl_set(out, "/api/v1/links", json::Json::obj([("links", json::Json::arr(links))]))
+    }
+    return (200, "{}", out)
   }
   no(404, "not_found")
 }
@@ -221,19 +260,32 @@ fn BlSide::hears(self : BlSide, ev : link_ui::Ev) -> Unit {
         link_ui::AiTrouble::NotInstalled(name) => "not installed: " + name
         link_ui::AiTrouble::StationAway => "station away"
         link_ui::AiTrouble::NoModel => "no model"
+        link_ui::AiTrouble::KeptOut(link_ui::AiStop::Newer) => "kept out, newer"
+        link_ui::AiTrouble::KeptOut(_) => "kept out"
         link_ui::AiTrouble::Other => "other"
       }) + (if unused { ", link unused" } else { "" }))
-      link_ui::AiStep::Elsewhere(task, command) => {
+      link_ui::AiStep::Elsewhere(task, command, _lid, _exp_ms) => {
         say("elsewhere " + task)
-        bl_note(self.tokens, command.slice(str_index_of(command, "mlk1_"), command.length()))
+        debug_assert(command.contains("room join") && command.contains("<<'MONOID_LINK_INVITE'"), "elsewhere invite uses stdin-only room join: " + command)
+        debug_assert(!command.contains("join mlk1_"), "invite token must not appear in argv: " + command)
+        let start = str_index_of(command, "mlk1_")
+        let mut end = start
+        while end < command.length() {
+          let ch = command.slice(end, end + 1)
+          if ch == "\n" || ch == "\r" || ch == " " || ch == "\t" || ch == "'" { break }
+          end = end + 1
+        }
+        bl_note(self.tokens, command.slice(start, end))
       }
       link_ui::AiStep::ElsewhereIn(_) => say("elsewhere in")
     }
-    link_ui::Ev::LinkReady(_, link) => { say("link"); self.links.push(link) }
+    link_ui::Ev::LinkReady(_, link) | link_ui::Ev::LinkReadyFor(_, _, link) => { say("link"); self.links.push(link) }
     link_ui::Ev::LinkAgainFailed(_, _) => say("no link again")
     link_ui::Ev::LinkOpened(from) => say("opened " + from.name + ", " + from.ai + ", " + from.task)
     link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Used) => say("link used")
     link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Expired) => say("link expired")
+    link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty) => say("link faulty")
+    link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::TooOld) => say("link too old")
     link_ui::Ev::HydrateChannel(c) => say("chat with " + (if c.peer_display_name == "" { "nobody" } else { c.peer_display_name }))
     link_ui::Ev::RoomTask(_, task) => say("task " + task)
     link_ui::Ev::SelectChannel(_) => say("into the chat")
@@ -255,18 +307,20 @@ fn bl_cid(token : String) -> String {
   match link_core::decode_chat_token(token) { Ok(t) => ao_ok(bytes_to_uuid(t.channel_id)); Err(_) => panic("token") }
 }
 
-/// An AI takes up an invite by its token, as the station's or any other does. Gives the invite's id.
-fn bl_redeem(net : BlNet, token : String) -> String {
+/// An AI takes up an invite by its token, as the station's or any other does. Gives the invite's id. `newer`: its box key
+/// is of a kind this app does not know.
+fn bl_redeem(net : BlNet, token : String, newer~ : Bool = false) -> String {
   let t = match link_core::decode_chat_token(token) { Ok(t) => t; Err(_) => panic("token") }
   let (cid, lid) = (ao_ok(bytes_to_uuid(t.channel_id)), ao_ok(bytes_to_uuid(t.link_id)))
-  let (pks, pkb) = ao_ai_keys(lid)
+  let (pks, pkb_known) = ao_ai_keys(lid)
+  let pkb = if newer { br_later_key(lid) } else { pkb_known }
   let bare = link_core::AgentDelegation::{ channel_id: cid, link_id: lid, agent_id: lid, pk_agent_sign: pks, pk_agent_box: pkb, created_at_ms: ao_t0, sig: Bytes::new(0) }
   let un = match link_core::agent_delegation_to_cbor_bytes(bare, false) { Ok(v) => v; Err(_) => panic("delegation") }
   let sig = match link_core::sign_agent_delegation(bare, ao_ok(derive_invite_seed_native(t.secret))) { Ok(v) => v.sig; Err(_) => panic("delegation") }
   net.answers.update(fn(old : String) -> String {
     let links : Array[json::Json] = []
     for l in bl_json(old, "/api/v1/links").get_array("links").unwrap_or([]) {
-      links.push(if l.get_str("link_id").unwrap_or("") != lid { l } else {
+      links.push(if l.get_str("link_id").unwrap_or("") != lid || l.get_str("state").unwrap_or("") == "revoked" { l } else {
         let mut n = ao_with(l, "state", bl_text("pending_redeem"))
         n = ao_with(ao_with(n, "pk_agent_sign", bl_text(b64url_encode(pks))), "pk_agent_box", bl_text(b64url_encode(pkb)))
         ao_with(ao_with(n, "delegation_b64", bl_text(b64url_encode(un))), "delegation_sig_b64", bl_text(b64url_encode(sig)))
@@ -277,15 +331,13 @@ fn bl_redeem(net : BlNet, token : String) -> String {
   lid
 }
 
-/// Their station: it does what is asked, or answers as it is told to.
+/// Their station: it does what is asked, or answers as it is told to (`201`: as well as `200`, with an AI newer than the app).
 fn bl_station(net : BlNet, calls : Channel[link_ui::StationCall], asked : Mutex[Array[String]], answers : Mutex[Array[(Int, String)]], tokens : Mutex[Array[String]]) -> Unit {
   while calls.recv() is Some(call) {
     let mut how = (200, "{\"queued\":false}")
     if !(call.ask is link_ui::StationAsk::Cancel(_)) {
-      answers.update(fn(v : Array[(Int, String)]) -> Array[(Int, String)] {
-        let left : Array[(Int, String)] = []
-        for i in 0..<v.length() { if i == 0 { how = v[0] } else { left.push(v[i]) } }
-        left
+      answers.with_lock(fn(v : Array[(Int, String)]) -> Unit {
+        if v.length() > 0 { how = v.remove(0) }
       })
     }
     match call.ask {
@@ -296,23 +348,24 @@ fn bl_station(net : BlNet, calls : Channel[link_ui::StationCall], asked : Mutex[
       link_ui::StationAsk::Enter(_, token) => {
         bl_note(asked, "enter")
         bl_note(tokens, token)
-        if how.0 == 200 || how.0 == 1 { let _ = bl_redeem(net, token) }
+        if how.0 == 200 || how.0 == 201 || how.0 == 1 { let _ = bl_redeem(net, token, newer=how.0 == 201) }
       }
       link_ui::StationAsk::Cancel(_) => bl_note(asked, "cancel")
     }
-    if how.0 != 2 { call.answer(link_ui::StationAnswer::{ status: if how.0 == 1 { 0 } else { how.0 }, body: how.1, ai: "Claude" }) }
+    if how.0 != 2 { call.answer(link_ui::StationAnswer::{ status: if how.0 == 1 { 0 } else if how.0 == 201 { 200 } else { how.0 }, body: how.1, ai: "Claude" }) }
   }
 }
 
-fn BlSide::does(self : BlSide, w : World, net : BlNet, cmd : link_ui::Cmd) -> Unit {
-  let emit = fn(ev : link_ui::Ev) -> Unit { self.hears(ev) }
+/// `meanwhile`: done as it is told something. `alive`: whether it is still wanted.
+fn BlSide::does(self : BlSide, w : World, net : BlNet, cmd : link_ui::Cmd, meanwhile~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {}, alive~ : () -> Bool = fn() -> Bool { true }) -> Unit {
+  let emit = fn(ev : link_ui::Ev) -> Unit { self.hears(ev); meanwhile(ev) }
   match cmd {
-    link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::EnterByLink(_) | link_ui::Cmd::BringMyAi(_, _) => {
+    link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) | link_ui::Cmd::StartChatLinkOnly(_, _, _) | link_ui::Cmd::EnterByLink(_) | link_ui::Cmd::BringMyAi(_, _) => {
       let calls : Channel[link_ui::StationCall] = Channel::new(0)
       let (asked, answers, tokens) = (self.asked, self.answers, self.tokens)
       scope(w, fn(s : Scope) -> Unit {
         spawn(s, fn() -> Unit { bl_station(net, calls, asked, answers, tokens) })
-        by_link_cmd_native(w, self.cfg, cmd, Some(calls), fn() -> Bool { true }, emit)
+        by_link_cmd_native(w, self.cfg, cmd, Some(calls), alive, emit)
         calls.close()
       })
     }
@@ -381,10 +434,16 @@ fn bl_with(w : World, act : (BlNet, BlSide, BlSide, BlSide) -> Unit) -> Unit {
         let mut fate = 200
         if method == "POST" {
           posts.update(fn(old : Array[String]) -> Array[String] { old.push(path); old })
-          loses.update(fn(old : Array[(String, Int)]) -> Array[(String, Int)] {
-            let left : Array[(String, Int)] = []
-            for l in old { if fate == 200 && path.ends_with(l.0) { fate = l.1 } else { left.push(l) } }
-            left
+          loses.with_lock(fn(old : Array[(String, Int)]) -> Unit {
+            let mut i = 0
+            while i < old.length() {
+              if fate == 200 && path.ends_with(old[i].0) {
+                fate = old[i].1
+                let _ = old.remove(i)
+              } else {
+                i += 1
+              }
+            }
           })
           let mut st = fate
           let mut said = ao_error(fate)
@@ -427,7 +486,7 @@ test "a link leads two people and their AIs into one chat" (w : World) {
     ao_says(maya.take(), "opened 林小满, Claude, 旧账单要不要重导", "Maya reads it")
     ao_says(maya.asks(), "", "and nothing is done yet")
     maya.does(w, net, link_ui::Cmd::EnterByLink(false))
-    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; idle; into the chat", "Maya's page")
+    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; into the chat; idle", "Maya's page")
     ao_says(maya.asks(), "prepare for a guest of 林小满: 旧账单要不要重导; enter", "Maya's station")
     ao_says(net.list(), "channel.create agent.admit join.open member.join agent.admit", "the list")
 
@@ -529,8 +588,174 @@ test "a station that opens no AI is told as it is, and leaves neither a chat nor
     ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; failed, other", "in, without an AI")
     ao_says(maya.asks(), "prepare for a guest of 林小满: 旧账单要不要重导; prepare for a guest of 林小满: 旧账单要不要重导; enter; cancel", "let go")
     maya.does(w, net, link_ui::Cmd::EnterByLink(false))
-    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; idle; into the chat", "again")
+    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; into the chat; idle", "again")
     ao_says(net.list(), "channel.create agent.admit join.open member.join agent.admit", "once in")
+  })
+}
+
+test "an AI the station opened that is newer than the app is told as that, and the next press asks for another" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    let newer = fn(s : BlSide) -> Unit { s.answers_so(200, "{}"); s.answers_so(201, "{}") }
+    newer(lin)
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    ao_says(lin.take(), "opening; notice: update; failed, kept out, newer", "a new chat")
+    ao_says(lin.asks(), "prepare for the inviter 林小满: 旧账单要不要重导; enter; cancel", "it is let go")
+    ao_says(net.list(), "channel.create", "and not in the list")
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    ao_says(lin.take(), "opening; notice: update; chat with nobody; task 旧账单要不要重导; link; idle", "again")
+    ao_says(net.list(), "channel.create agent.admit join.open", "the same chat")
+    // the same on the page of a link: in, and the AI is not
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    let _ = maya.take()
+    newer(maya)
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; notice: update; failed, kept out, newer", "by a link")
+  })
+}
+
+test "an app with no station goes in by a link with no AI, and one is brought from there" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    let does = fn(s : BlSide, cmd : link_ui::Cmd, own : Bool) -> Unit {
+      by_link_cmd_native(w, s.cfg, cmd, None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit { s.hears(ev) }, elsewhere_ttl_ms=if own { link_ui::STANDALONE_AI_INVITE_TTL_MS } else { 0L })
+    }
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    let invites = net.count("/links")
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    let _ = maya.take()
+    // (inside Monoid it is the station that is too old, and nothing is done)
+    does(maya, link_ui::Cmd::EnterByLink(false), false)
+    ao_says(maya.take(), "opening; failed, station old, link unused", "inside Monoid")
+    does(maya, link_ui::Cmd::EnterByLink(false), true)
+    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; into the chat; idle", "in")
+    ao_says(net.list(), "channel.create agent.admit join.open member.join", "with no AI")
+    debug_assert(net.count("/links") == invites, "none is invited")
+    does(maya, link_ui::Cmd::EnterByLink(false), true)
+    ao_says(maya.take(), "opening; failed, other, link unused", "the link is done with")
+
+    does(maya, link_ui::Cmd::BringMyAi(bl_cid(lin.token(0)), true), true)
+    ao_says(maya.take(), "opening; elsewhere 旧账单要不要重导", "the words for one")
+    let lid = bl_redeem(net, maya.token(-1))
+    let _ = handle_auto_admit_event_native(w, maya.cfg, bl_cid(maya.token(-1)), lid, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) })
+    ao_says(maya.take(), "elsewhere in", "it is in")
+    ao_says(net.list(), "channel.create agent.admit join.open member.join agent.admit", "the list")
+  })
+}
+
+test "once its words are given, the page of a link goes on: new words, or into the chat as I am" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    let does = fn(cmd : link_ui::Cmd) -> Unit {
+      by_link_cmd_native(w, maya.cfg, cmd, None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS)
+    }
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    let _ = maya.take()
+    for turn in ["the first words", "new ones"] {
+      does(link_ui::Cmd::EnterByLink(true))
+      ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; elsewhere 旧账单要不要重导", turn)
+    }
+    debug_assert(net.count("/join") == 1 && net.count("/join-links/prepare") == 1, "in once: what comes next is of the chat, not of the link")
+    // (the last words count: the invite of those before is withdrawn, and the chat has a new key)
+    let last = maya.token(-1)
+    debug_assert(last != maya.token(0) && net.count("/disconnect") == 1, "one AI at a time")
+    ao_says(net.list(), "channel.create agent.admit join.open member.join epoch.rotate", "and none is in yet")
+
+    does(link_ui::Cmd::EnterByLink(false))
+    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; into the chat; idle", "in, with the words still out")
+    let lid = bl_redeem(net, last)
+    let _ = handle_auto_admit_event_native(w, maya.cfg, bl_cid(last), lid, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) })
+    ao_says(maya.take(), "elsewhere in", "the AI comes by them")
+    ao_says(net.list(), "channel.create agent.admit join.open member.join epoch.rotate agent.admit", "the list")
+    debug_assert(net.count("/disconnect") == 1, "and nothing else is withdrawn")
+
+    does(link_ui::Cmd::EnterByLink(true))
+    ao_says(maya.take(), "opening; failed, other, link unused", "the page of the link is done with")
+  })
+}
+
+test "a link opened while the one before it is still gone into is the one the page goes on with" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    let other = "发票抬头改成哪个"
+    for task in [BL_TASK, other] { lin.does(w, net, link_ui::Cmd::StartChat(task, false)) }
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    let first = match opened_native(maya.cfg.root_home_dir) { Some(o) => o; None => panic("none is open") }
+    let _ = maya.take()
+    let goes_in = fn(meanwhile : () -> Unit) -> Unit {
+      by_link_cmd_native(w, maya.cfg, link_ui::Cmd::EnterByLink(false), None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+        maya.hears(ev)
+        if ev is link_ui::Ev::HydrateChannel(_) { meanwhile() }
+      }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS)
+    }
+    goes_in(fn() { maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[1])) })
+    // (its chat is there, and the page is the second's)
+    ao_says(maya.take(), "opening; chat with 林小满; opened 林小满, Claude, " + other + "; task 旧账单要不要重导; idle", "in by the first")
+    // (nor does that I am in by it now put the first back)
+    debug_assert(!keep_opened_native(maya.cfg.root_home_dir, Some(Opened::{ ..first, joined_by: maya.who.uid }), of=Some(first)), "it is not the one any more")
+    goes_in(fn() { () })
+    ao_says(maya.take(), "opening; chat with 林小满; task " + other + "; into the chat; idle", "and then by the second")
+    debug_assert(opened_native(maya.cfg.root_home_dir) is None, "both are done with")
+  })
+}
+
+test "what becomes of a link is told only while it is the one opened last" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, chen : BlSide) -> Unit {
+    for task in ["one", "two", "three"] { lin.does(w, net, link_ui::Cmd::StartChat(task, false)) }
+    let opens = fn(s : BlSide, i : Int, says : String) -> Unit {
+      s.does(w, net, link_ui::Cmd::OpenLink(lin.links[i]))
+      ao_says(s.take(), says, "the link \{i}, by " + s.who.handle)
+    }
+    // Somebody else was first by it: said only on its own page.
+    opens(maya, 0, "opened 林小满, Claude, one")
+    opens(chen, 0, "opened 林小满, Claude, one")
+    chen.does(w, net, link_ui::Cmd::EnterByLink(false))
+    maya.answers_so(200, "{\"queued\":true}")
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false), meanwhile=fn(ev : link_ui::Ev) -> Unit {
+      if ev is link_ui::Ev::AiStepChanged(link_ui::AiStep::Queued) { maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[1])) }
+    })
+    ao_says(maya.take(), "opening; queued; opened 林小满, Claude, two; idle", "the page is the second's")
+    // One that is not to be read now leaves it as good as it was.
+    net.lose("/lookup", 503)
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[2]))
+    debug_assert(maya.take().starts_with("notice: "), "not now")
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    ao_says(maya.take(), "opening; chat with 林小满; task two; into the chat; idle", "in by the second")
+    // One that leads to a chat she is in already takes the place of the one before, and so does one that leads nowhere.
+    for last in [(1, "into the chat"), (0, "link used")] {
+      opens(maya, 2, "opened 林小满, Claude, three")
+      opens(maya, last.0, last.1)
+      maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+      ao_says(maya.take(), "opening; failed, other, link unused", "none is open")
+    }
+  })
+}
+
+test "an AI that came after all is gone in to, and no other is brought" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    let before = net.count("/admit")
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    let _ = maya.take()
+    // (it is not waited for, as this is not wanted any more once it was tried)
+    for _ in 0..<CHANGE_TRIES { net.lose("/admit", 503) }
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false), alive=fn() -> Bool { net.count("/admit") == before })
+    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; failed, other", "she is in, and it is not")
+    maya.syncs(w)
+    ao_says(maya.take(), "chat with 林小满; task 旧账单要不要重导; idle", "it is, by a sync")
+    let _ = maya.asks()
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    ao_says(maya.take(), "opening; chat with 林小满; task 旧账单要不要重导; into the chat; idle", "into the chat it is in")
+    ao_says(maya.asks(), "", "no other is asked for")
+    ao_says(net.list(), "channel.create agent.admit join.open member.join agent.admit", "one of each")
+  })
+}
+
+test "what a press needs of a chat is asked of the service once" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    let asked = fn(what : () -> Unit) -> Int { let before = net.asked_in_all(); what(); net.asked_in_all() - before }
+    let made = asked(fn() { lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false)) })
+    let opened = asked(fn() { maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0])) })
+    let came = asked(fn() { maya.does(w, net, link_ui::Cmd::EnterByLink(false)) })
+    // (each is a way there and back that the person waits for, one after another)
+    ao_says("made \{made}, opened \{opened}, came \{came}", "made 15, opened 1, came 15", "how often")
   })
 }
 
@@ -553,7 +778,7 @@ test "an answer that is lost makes no second chat, link, AI or person" (w : Worl
     maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
     net.lose("/join", 1)
     maya.does(w, net, link_ui::Cmd::EnterByLink(false))
-    ao_says(maya.take(), "opened 林小满, Claude, 旧账单要不要重导; opening; chat with 林小满; task 旧账单要不要重导; idle; into the chat", "Maya")
+    ao_says(maya.take(), "opened 林小满, Claude, 旧账单要不要重导; opening; chat with 林小满; task 旧账单要不要重导; into the chat; idle", "Maya")
     ao_says(net.list(), "channel.create agent.admit join.open member.join agent.admit", "in once")
 
     // the relay takes no link for a while: the next sync makes it, without another AI
@@ -594,10 +819,9 @@ test "a link that leads nowhere says so, and does nothing" (w : World) {
   bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, chen : BlSide) -> Unit {
     lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
     let link = lin.links[0]
-    let again = "notice: " + link_ui::Why::Again.words()
-    for bad in ["", "https://app.monoid.build/join", link.slice(0, link.length() - 1), "https://example.com/join#" + link.slice(link.length() - 43, link.length())] {
+    for bad in ["", "https://monoid.link/join", "https://app.monoid.build/join", link.slice(0, link.length() - 1), "https://example.com/join#" + link.slice(link.length() - 43, link.length())] {
       maya.does(w, net, link_ui::Cmd::OpenLink(bad))
-      ao_says(maya.take(), again, "no link: " + bad)
+      ao_says(maya.take(), "link faulty", "no link: " + bad)
     }
     debug_assert(net.count("/lookup") == 0, "nothing is asked of the relay")
     let other = match link_core::encode_join_link(crypto::sha256("bl-other".to_bytes())) { Ok(l) => l; Err(_) => panic("link") }
@@ -612,7 +836,7 @@ test "a link that leads nowhere says so, and does nothing" (w : World) {
     chen.does(w, net, link_ui::Cmd::EnterByLink(false))
     let _ = maya.take()
     maya.does(w, net, link_ui::Cmd::EnterByLink(false))
-    ao_says(maya.take(), "opening; idle; link used", "too late")
+    ao_says(maya.take(), "opening; link used; idle", "too late")
     ao_says(maya.asks(), "prepare for a guest of 林小满: 旧账单要不要重导; cancel", "her AI is let go")
 
     // its time is over between reading it and coming in
@@ -626,7 +850,44 @@ test "a link that leads nowhere says so, and does nothing" (w : World) {
     })
     let _ = maya.take()
     maya.does(w, net, link_ui::Cmd::EnterByLink(false))
-    ao_says(maya.take(), "opening; idle; link expired", "too late")
+    ao_says(maya.take(), "opening; link expired; idle", "too late")
+  })
+}
+
+test "a link to a chat with box keys of suite 1 asks to update, and does nothing" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    let link = lin.links[0]
+    let card_key = match link_core::decode_join_link(link) {
+      Ok(s) => match link_core::derive_join_link_keys(s) { Ok(k) => k.card_key; Err(_) => panic("keys") }
+      Err(_) => panic("link")
+    }
+    let sealed_as = fn(v : Int64) -> Unit {
+      net.answers.update(fn(old : String) -> String {
+        let room = bl_json(old, "rooms").get_array("rooms").unwrap_or([])[0].as_str().unwrap_or("")
+        let info = bl_json(old, room)
+        let l = info.get("join_link").unwrap_or(json::Json::null())
+        let card = match link_core::open_join_card(card_key, b64_decode_or_empty(l.get_str("card_b64").unwrap_or(""))) {
+          Ok(link_core::JoinCardContent::Chat(c)) => c
+          _ => panic("the card")
+        }
+        let next = match link_core::seal_join_card(card_key, crypto::sha256("bl-later".to_bytes()).slice(0, 24), link_core::JoinCard::{ ..card, v }) { Ok(b) => b; Err(_) => panic("seal") }
+        bl_set(old, room, ao_with(info, "join_link", ao_with(l, "card_b64", bl_text(b64url_encode(next)))))
+      })
+    }
+    sealed_as(link_core::join_card_v1)
+    maya.does(w, net, link_ui::Cmd::OpenLink(link))
+    ao_says(maya.take(), "link too old", "read")
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    ao_says(maya.take(), "opening; failed, other, link unused", "none is open")
+    // it downgrades between reading the link and coming in
+    sealed_as(link_core::join_card_v2)
+    maya.does(w, net, link_ui::Cmd::OpenLink(link))
+    sealed_as(link_core::join_card_v1)
+    let _ = maya.take()
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    ao_says(maya.take(), "opening; link too old; idle", "coming in")
+    debug_assert(net.count("/join") == 0, "nothing is signed for it")
   })
 }
 
@@ -804,7 +1065,7 @@ fn bl_ahead(w : World, act : (BlNet, BlSide, BlSide, String, LaHeard, (link_ui::
 fn bl_comes(w : World, net : BlNet, lin : BlSide, maya : BlSide) -> Unit {
   maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
   maya.does(w, net, link_ui::Cmd::EnterByLink(false))
-  debug_assert(maya.take().ends_with("into the chat"), "Maya is in")
+  debug_assert(maya.take().ends_with("into the chat; idle"), "Maya is in")
 }
 
 test "what is written before they are in asks the relay for nothing, and goes out once, in order, when they are" (w : World) {
@@ -964,5 +1225,223 @@ test "a chat that was withdrawn is shown for as long as words written ahead are 
     debug_assert(shown() == Some(link_ui::ChatEnd::Over), "shown as over")
     does(link_ui::Cmd::DiscardPendingSend(cid, "m-1"))
     debug_assert(shown() is None, "until they are deleted")
+  })
+}
+
+test "standalone elsewhere AI stays active past 24h; unused invite withdraws at 24h; Monoid elsewhere never expires" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, chen : BlSide) -> Unit {
+    let run_standalone = fn(side : BlSide, task : String) -> (String, Int64) {
+      let mut got_lid = ""
+      let mut got_exp = -1L
+      by_link_cmd_native(
+        w,
+        side.cfg,
+        link_ui::Cmd::StartChat(task, true),
+        None,
+        fn() -> Bool { true },
+        fn(ev : link_ui::Ev) -> Unit {
+          match ev {
+            link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(_, _, lid, exp)) => {
+              got_lid = lid
+              got_exp = exp
+            }
+            _ => ()
+          }
+          side.hears(ev)
+        },
+        elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS,
+      )
+      (got_lid, got_exp)
+    }
+
+    // 1. Standalone AI that joins: invite is Persistent (0L), stays alive past 1h and 24h, and withdraw skips it.
+    let before1 = clock_now_ms(w)
+    let (lid1, exp1) = run_standalone(lin, "persist after join")
+    let cid1 = bl_cid(lin.token(-1))
+    debug_assert(lid1.length() > 0 && exp1 >= before1 + link_ui::STANDALONE_AI_INVITE_TTL_MS, "standalone carries link_id and 24h deadline")
+    let links1 = bl_json(net.answers.with_lock(fn(s : String) -> String { s }), "/api/v1/links").get_array("links").unwrap_or([])
+    let mut found1 = json::Json::null()
+    for l in links1 { if l.get_str("link_id").unwrap_or("") == lid1 { found1 = l } }
+    debug_assert(found1.get_str("link_mode").unwrap_or("") == "persistent", "invite mode is persistent")
+    debug_assert(json_stringify_or_empty(found1.get("expires_at_ms").unwrap_or(json::Json::str("missing"))) == "null", "persistent invite has null expires_at_ms")
+    let _ = bl_redeem(net, lin.token(-1))
+    debug_assert(handle_auto_admit_event_native(w, lin.cfg, cid1, lid1, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }) is Ok(_), "admit succeeds")
+    let (_, roster1) = match fetch_channel_info_and_roster_typed_native(w, lin.cfg, cid1) {
+      Ok(p) => p
+      Err(e) => panic(fetch_op_error_msg(e))
+    }
+    debug_assert(roster1.active_agents.length() == 1 && roster1.active_agents[0].expires_at_ms == 0L, "roster agent never expires")
+    let plus_1h = before1 + 3600000L + 1000L
+    let plus_24h = exp1 + 3600000L
+    debug_assert(find_expired_roster_agent_ids(roster1.active_agents, plus_1h).length() == 0, "not expired after 1h")
+    debug_assert(find_expired_roster_agent_ids(roster1.active_agents, plus_24h).length() == 0, "not expired after 24h")
+    debug_assert(link_core::check_epoch_send_allowed(roster1.core_roster, plus_1h) is Ok(_), "can send after 1h")
+    debug_assert(link_core::check_epoch_send_allowed(roster1.core_roster, plus_24h) is Ok(_), "can send after 24h")
+    debug_assert(by_link_of_native(w, lin.cfg.home_dir, cid1).get_i64("elsewhere_exp_ms").unwrap_or(-1L) == 0L, "deadline cleared on join")
+    let dc_before = net.count("/disconnect")
+    withdraw_expired_elsewhere_invites_native(w, lin.cfg, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, now_ms=plus_24h)
+    debug_assert(net.count("/disconnect") == dc_before, "joined AI is never withdrawn")
+
+    // 2. Unused standalone invite: kept before 24h, withdrawn via WithdrawInvite after 24h, then rejected.
+    let (lid2, exp2) = run_standalone(maya, "unused expires")
+    let cid2 = bl_cid(maya.token(-1))
+    withdraw_expired_elsewhere_invites_native(w, maya.cfg, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) }, now_ms=exp2 - 1000L)
+    debug_assert(net.count("/disconnect") == dc_before, "not withdrawn before 24h")
+    withdraw_expired_elsewhere_invites_native(w, maya.cfg, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) }, now_ms=exp2 + 1000L)
+    debug_assert(net.count("/disconnect") == dc_before + 1, "withdrawn after 24h")
+    let _ = bl_redeem(net, maya.token(-1))
+    let admitted2 = let_ai_in_native(w, maya.cfg, cid2, lid2, false, fn(ev : link_ui::Ev) -> Unit { maya.hears(ev) })
+    debug_assert(admitted2 is Err(AdmitFault::Stop(link_ui::AiStop::Withdrawn, _)), "revoked unused invite cannot be admitted")
+
+    // 3. Monoid 'use an AI from elsewhere' (elsewhere_ttl_ms = 0L): never expires and never auto-withdrawn.
+    let mut lid3 = ""
+    let mut exp3 = -1L
+    by_link_cmd_native(
+      w,
+      chen.cfg,
+      link_ui::Cmd::StartChat("monoid elsewhere", true),
+      None,
+      fn() -> Bool { true },
+      fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(_, _, lid, exp)) => {
+            lid3 = lid
+            exp3 = exp
+          }
+          _ => ()
+        }
+        chen.hears(ev)
+      },
+    )
+    let cid3 = bl_cid(chen.token(-1))
+    debug_assert(lid3.length() > 0 && exp3 == 0L, "Monoid elsewhere has no expiry")
+    withdraw_expired_elsewhere_invites_native(w, chen.cfg, fn(ev : link_ui::Ev) -> Unit { chen.hears(ev) }, now_ms=clock_now_ms(w) + 7L * 86400000L)
+    debug_assert(net.count("/disconnect") == dc_before + 1, "Monoid elsewhere is never auto-withdrawn")
+    let _ = bl_redeem(net, chen.token(-1))
+    debug_assert(handle_auto_admit_event_native(w, chen.cfg, cid3, lid3, fn(ev : link_ui::Ev) -> Unit { chen.hears(ev) }) is Ok(_), "Monoid elsewhere still joins after 7d")
+  })
+}
+
+test "StartChatLinkOnly and LinkAgain make a chat's join link without opening an AI" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    // 1. StartChatLinkOnly creates a room + join link without emitting AiStep::Opening or issuing an AI invite.
+    let links_before = net.count("/links")
+    let mut got_link = ""
+    let mut got_cid = ""
+    let mut saw_opening = false
+    by_link_cmd_native(
+      w,
+      lin.cfg,
+      link_ui::Cmd::StartChatLinkOnly("link first", "req-link-first", "card-link-first"),
+      None,
+      fn() -> Bool { true },
+      fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::AiStepChanged(link_ui::AiStep::Opening) => saw_opening = true
+          link_ui::Ev::LinkReadyFor(req_id, cid, url) => {
+            debug_assert(req_id == "req-link-first", "LinkReadyFor echoes req_id")
+            got_cid = cid
+            got_link = url
+          }
+          link_ui::Ev::LinkReady(_, _) => panic("StartChatLinkOnly must emit LinkReadyFor, not LinkReady")
+          _ => ()
+        }
+        lin.hears(ev)
+      },
+      elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS,
+    )
+    debug_assert(!saw_opening, "StartChatLinkOnly does not emit AiStep::Opening")
+    debug_assert(got_cid.length() > 0 && got_link.starts_with("https://"), "StartChatLinkOnly emits LinkReadyFor")
+    debug_assert(net.count("/links") == links_before, "StartChatLinkOnly issues no AI invite")
+
+    // 2. A chat of mine that has no link yet is given one as it is asked for, and the same one after that.
+    let cid2 = match make_chat_native(w, maya.cfg, "", "persistent", 0L, for_join_link=true) {
+      Ok(id) => id
+      Err(e) => panic(e)
+    }
+    let made = net.count("/join-links")
+    // (somebody who did not make the chat has none to give)
+    lin.told.clear()
+    lin.does(w, net, link_ui::Cmd::LinkAgain(cid2))
+    ao_says(lin.take(), "no link again", "a chat of somebody else's")
+    for _ in 0..<2 { maya.does(w, net, link_ui::Cmd::LinkAgain(cid2)) }
+    debug_assert(maya.links.length() == 2 && maya.links[0].starts_with("https://") && maya.links[0] == maya.links[1], "one link, had twice")
+    debug_assert(net.count("/join-links") == made + 1, "made once")
+  })
+}
+
+test "a link that was not made once its key was kept is made as it is asked for again, by that key" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, _maya : BlSide, _chen : BlSide) -> Unit {
+    let cid = match make_chat_native(w, lin.cfg, "", "persistent", 0L, for_join_link=true) { Ok(id) => id; Err(e) => panic(e) }
+    let key = fn() -> String { by_link_of_native(w, lin.cfg.home_dir, cid).get_str("secret").unwrap_or("") }
+    for _ in 0..<3 { net.lose("/join-links", 503) }
+    lin.does(w, net, link_ui::Cmd::LinkAgain(cid))
+    ao_says(lin.take(), "no link again", "the relay takes none for a while")
+    ao_says(net.list(), "channel.create", "and there is none")
+    let kept = key()
+    debug_assert(kept.length() > 0, "its key is kept")
+    for _ in 0..<2 { lin.does(w, net, link_ui::Cmd::LinkAgain(cid)) }
+    debug_assert(lin.links.length() == 2 && lin.links[0] == lin.links[1] && key() == kept, "one link, had twice, by the key that was kept: \{lin.take()}")
+    ao_says(net.list(), "channel.create join.open", "made once")
+    // (one whose day is over is not given any more)
+    let _ = lin.take()
+    let room = "/api/v1/channels/" + cid
+    net.answers.update(fn(old : String) -> String {
+      let info = bl_json(old, room)
+      bl_set(old, room, ao_with(info, "join_link", ao_with(info.get("join_link").unwrap_or(json::Json::null()), "state", bl_text("expired"))))
+    })
+    lin.does(w, net, link_ui::Cmd::LinkAgain(cid))
+    ao_says(lin.take(), "no link again", "its day is over")
+  })
+}
+
+test "with a station too the link is had before any AI: they come in by it, and my AI after them" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    lin.does(w, net, link_ui::Cmd::StartChatLinkOnly(BL_TASK, "req-1", "card-1"))
+    ao_says(lin.take(), "chat with nobody; task 旧账单要不要重导; link", "Lin's page")
+    ao_says(lin.asks(), "", "her station is not asked")
+    ao_says(net.list(), "channel.create join.open", "the list")
+
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    ao_says(maya.take(), "opened 林小满, , 旧账单要不要重导; opening; chat with 林小满; task 旧账单要不要重导; into the chat; idle", "Maya's page")
+    ao_says(net.list(), "channel.create join.open member.join agent.admit", "Maya and her AI are in")
+    lin.syncs(w)
+    ao_says(lin.take(), "chat with 苏明; task 旧账单要不要重导", "Lin syncs")
+
+    let cid = bl_cid(maya.token(0))
+    lin.does(w, net, link_ui::Cmd::BringMyAi(cid, false))
+    ao_says(lin.take(), "opening; idle", "her AI comes now")
+    ao_says(lin.asks(), "prepare for the inviter 林小满: 旧账单要不要重导; enter", "her station")
+    ao_says(net.list(), "channel.create join.open member.join agent.admit agent.admit", "all four are in")
+    debug_assert(net.count("/channels") == 1 && net.count("/join-links") == 1, "one chat, and one link to it")
+  })
+}
+
+test "the link of a card is one, however often and in whatever order it and my AI are asked for" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, chen : BlSide) -> Unit {
+    // my AI is in already, and its link was given with it
+    lin.does(w, net, link_ui::Cmd::StartChatFor(BL_TASK, false, "card-1"))
+    ao_says(lin.take(), BL_STARTED, "the AI and the link")
+    for _ in 0..<2 { lin.does(w, net, link_ui::Cmd::StartChatLinkOnly(BL_TASK, "req-1", "card-1")) }
+    debug_assert(lin.links.length() == 3 && lin.links[0] == lin.links[1] && lin.links[1] == lin.links[2], "the same link")
+    ao_says(net.list(), "channel.create agent.admit join.open", "one of each")
+
+    // the link first, and my AI as they are not in yet
+    maya.does(w, net, link_ui::Cmd::StartChatLinkOnly(BL_TASK, "req-2", "card-1"))
+    let _ = maya.take()
+    maya.does(w, net, link_ui::Cmd::StartChatFor(BL_TASK, false, "card-1"))
+    ao_says(maya.take(), "opening; idle", "her AI comes into the chat that is there")
+    ao_says(net.list(), "channel.create join.open agent.admit", "one of each")
+    maya.does(w, net, link_ui::Cmd::StartChatLinkOnly(BL_TASK, "req-3", "card-1"))
+    debug_assert(maya.links.length() == 2 && maya.links[0] == maya.links[1], "the same link")
+
+    // the link while my AI is on its way: it is told of as it comes in, and brings no other link
+    chen.does(w, net, link_ui::Cmd::StartChatFor(BL_TASK, true, "card-1"))
+    chen.does(w, net, link_ui::Cmd::StartChatLinkOnly(BL_TASK, "req-4", "card-1"))
+    ao_says(chen.take(), "opening; elsewhere 旧账单要不要重导; chat with nobody; task 旧账单要不要重导; link", "on its way")
+    let _ = handle_auto_admit_event_native(w, chen.cfg, bl_cid(chen.token(0)), bl_redeem(net, chen.token(0)), fn(ev : link_ui::Ev) -> Unit { chen.hears(ev) })
+    ao_says(chen.take(), "elsewhere in", "it is in")
+    debug_assert(net.count("/channels") == 3 && net.count("/join-links") == 3, "a chat and a link for each of them")
   })
 }

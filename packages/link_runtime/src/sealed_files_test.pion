@@ -3,6 +3,7 @@
 
 import "fs"
 import "json"
+import "link_keystore"
 import "link_ui"
 
 fn sf_names() -> Array[String] { ["channel_c1", "channel_c2", "channels_summary", "friends", "identity", "identity_pending", "link_invites", "room_names"] }
@@ -228,10 +229,15 @@ fn sf_host() -> link_ui::LinkPluginHost {
     back_hook: None,
     dark_mode: None,
     send_button: None, on_share_link: None, on_mend_ai: None, link_station: None, room_statuses: None, ai_sessions: None, window_keys: None, own_window: None, language: fn() -> String { "zh" },
+    app_version: None,
   }
 }
 
 let sf_locked : String = "请先解锁这台设备，再试一次"
+let sf_locked_linux : String = "请先解锁系统的钥匙环，再试一次"
+fn sf_expected_locked() -> String {
+  if link_keystore::current_platform() == link_keystore::NativePlatform::NativeLinux { sf_locked_linux } else { sf_locked }
+}
 let sf_newer : String = "更新 App 后才能打开这个账号"
 let sf_key_gone : String = "账号文件搬到了这台设备，打开它的钥匙没有跟过来"
 let sf_damaged : String = "本机账号文件损坏或无法读取，原文件没有改动"
@@ -246,7 +252,7 @@ test "a system store that can't be opened: it says to unlock, makes no new ident
     let before = sf_all_raw(w, h)
     let how = if moved { "sealed files: " } else { "old plain files: " }
     let said = sf_start(w, h, KeyStore::Locked)
-    if said != "|" + sf_locked + "|" + sf_locked { panic(how + said) }
+    if said != "|" + sf_expected_locked() + "|" + sf_expected_locked() { panic(how + said) }
     if sf_all_raw(w, h) != before { panic(how + "something was written") }
     // nothing can be written over them meanwhile either
     if save_json_state(w, h.dir, "identity", sf_said("another")).is_ok() { panic(how + "the identity was written over") }
@@ -354,5 +360,87 @@ test "wiping an account forgets its key" (w : World) {
   if fs_exists(w, key) { panic("the key's file is still there") }
   sf_ok(save_json_state(w, h.dir, "identity", sf_said("identity")))
   if same_bytes(first, sf_bytes(w, key)) { panic("the same key came back") }
+  sf_away(w, h)
+}
+
+test "linux secret service slot name isolates dir, kind, and slot" {
+  let slot = Bytes::new(SLOT_LEN)
+  slot[0] = 0xab.to_byte()
+  let s_id = store_slot_name("/tmp/acct-a", KeyKind::Identity, slot)
+  let s_msg = store_slot_name("/tmp/acct-a", KeyKind::Messages, slot)
+  let s_other = store_slot_name("/tmp/acct-b", KeyKind::Identity, slot)
+  let slot2 = Bytes::new(SLOT_LEN)
+  slot2[0] = 0xac.to_byte()
+  let s_slot2 = store_slot_name("/tmp/acct-a", KeyKind::Identity, slot2)
+  if link_keystore::current_platform() == link_keystore::NativePlatform::NativeLinux {
+    debug_assert(s_id.length() == 64, "linux slot name is 64-char sha256 hex")
+    debug_assert(s_id != s_msg, "kind isolated")
+    debug_assert(s_id != s_other, "dir isolated")
+    debug_assert(s_id != s_slot2, "slot isolated")
+  }
+}
+
+test "linux secret service migration writes ss1 marker atomically and preserves 0600 file on fault" (w : World) {
+  let h = sf_old(w, 80)
+  let path = join_path(h.dir, KeyKind::Identity.file())
+  let slot = Bytes::new(SLOT_LEN)
+  let key = Bytes::new(32)
+  for i in 0..<32 {
+    key[i] = (0x33 ^ i).to_byte()
+  }
+  let marker = Bytes::new(4)
+  marker[0] = 115.to_byte()
+  marker[1] = 115.to_byte()
+  marker[2] = 49.to_byte()
+  marker[3] = 0.to_byte()
+  let legacy_raw = bytes_cat(head_of(key_mark(), KeyKind::Identity, slot), key)
+  sf_ok(write_secret_file_0600(w, path, legacy_raw))
+
+  // Locked: leaves legacy 0600 file byte-for-byte untouched.
+  migrate_linux_key_file_with(
+    w, path, KeyKind::Identity, slot, key, key,
+    fn(_k : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] { Err(link_keystore::KeystoreErr::Unavailable) },
+    fn(_b : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] { Err(link_keystore::KeystoreErr::Unavailable) },
+  )
+  debug_assert(same_bytes(sf_bytes(w, path), legacy_raw), "locked leaves legacy file intact")
+
+  // Corrupt read-back: leaves legacy 0600 file byte-for-byte untouched.
+  migrate_linux_key_file_with(
+    w, path, KeyKind::Identity, slot, key, key,
+    fn(_k : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] { Ok(marker) },
+    fn(_b : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] {
+      let bad = Bytes::new(32)
+      bad[0] = 0xff.to_byte()
+      Ok(bad)
+    },
+  )
+  debug_assert(same_bytes(sf_bytes(w, path), legacy_raw), "corrupt read-back leaves legacy file intact")
+
+  // No keyring service (returns 32B): leaves legacy file intact.
+  migrate_linux_key_file_with(
+    w, path, KeyKind::Identity, slot, key, key,
+    fn(k : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] { Ok(k) },
+    fn(b : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] { Ok(b) },
+  )
+  debug_assert(same_bytes(sf_bytes(w, path), legacy_raw), "32B fallback leaves legacy file intact")
+
+  // Ok: replaces file atomically with head || ss1\0 and 0600 mode, no leftover .new file.
+  migrate_linux_key_file_with(
+    w, path, KeyKind::Identity, slot, key, key,
+    fn(_k : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] { Ok(marker) },
+    fn(b : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] {
+      if same_bytes(b, marker) { Ok(key) } else { Err(link_keystore::KeystoreErr::AuthFailed) }
+    },
+  )
+  let expected = bytes_cat(head_of(key_mark(), KeyKind::Identity, slot), marker)
+  debug_assert(same_bytes(sf_bytes(w, path), expected), "migrated file carries ss1 marker")
+  debug_assert(assert_file_mode_0600(w, path).is_ok(), "migrated file stays 0600")
+  debug_assert(!fs_exists(w, path + ".new"), "no leftover .new file")
+  let expected_locked = if link_keystore::current_platform() == link_keystore::NativePlatform::NativeLinux {
+    link_ui::IdentityFaultKind::KeyringLocked
+  } else {
+    link_ui::IdentityFaultKind::KeysLocked
+  }
+  debug_assert(local_file_fault_kind(store_fault(link_keystore::KeystoreErr::Unavailable)) == expected_locked, "Unavailable maps to locked fault")
   sf_away(w, h)
 }

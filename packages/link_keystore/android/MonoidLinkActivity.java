@@ -2,22 +2,37 @@ package dev.monoid.link;
 
 import android.content.Intent;
 import android.os.Bundle;
+import android.system.ErrnoException;
+import android.system.Os;
 import dev.invar.MainActivity;
+import java.io.File;
 
 /**
  * Invar MainActivity subclass for monoid.link native Android UI.
- * Attaches KeystoreBridge to the active Context/Activity and forwards QR scan results.
+ * Sets private storage env defaults before super.onCreate, attaches KeystoreBridge early
+ * so Native.start() sees an attached bridge immediately, and forwards QR scan results.
  */
 public final class MonoidLinkActivity extends MainActivity {
   @Override
   protected void onCreate(Bundle saved) {
-    super.onCreate(saved);
+    File filesDir = getFilesDir();
+    if (filesDir != null) {
+      // Do not mkdirs() here so native ensure_private_dir creates the directory with 0700.
+      // overwrite=false keeps dev.invar.env / test-intent env overrides authoritative.
+      try {
+        Os.setenv("MONOID_LINK_HOME", new File(filesDir, "monoid-link").getAbsolutePath(), false);
+      } catch (ErrnoException ignored) {}
+      try {
+        Os.setenv("HOME", filesDir.getAbsolutePath(), false);
+      } catch (ErrnoException ignored) {}
+    }
     try {
       // Ensure libinvar_android.so (which embeds link_keystore + quirc) is loaded before nativeAttach.
       Class.forName("dev.invar.Native");
     } catch (ClassNotFoundException ignored) {}
     KeystoreBridge.nativeAttach(getApplicationContext());
     KeystoreBridge.setActivity(this);
+    super.onCreate(saved);
   }
 
   @Override

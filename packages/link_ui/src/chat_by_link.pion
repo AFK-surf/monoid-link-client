@@ -12,6 +12,8 @@ import "view"
 /// Whose link was opened, which AI of theirs waits, and what the AIs are to do (the other person's words).
 #derive(Eq)
 pub struct LinkFrom {
+  /// The chat it leads to.
+  pub channel_id : String
   pub name : String
   pub ai : String
   pub task : String
@@ -22,6 +24,23 @@ pub struct LinkFrom {
 pub enum LinkTrouble {
   Used
   Expired
+  /// Cut short, or what the service has for it is not what it stands for.
+  Faulty
+  /// Made by a version whose keys this page takes no more.
+  TooOld
+}
+
+/// Whose box key is too old to join a post-quantum chat.
+#derive(Eq)
+pub enum OldKeyWho {
+  MyDevice
+  MyBackup
+  /// Carries the peer's display name (`""` if unknown).
+  PeerDevice(String)
+  /// Carries the peer's display name (`""` if unknown).
+  PeerBackup(String)
+  Ai
+  App
 }
 
 /// Why an AI could not be opened.
@@ -41,6 +60,8 @@ pub enum AiTrouble {
   StationAway
   /// No account of the station has a model to run.
   NoModel
+  /// It was opened, and is not let into the chat.
+  KeptOut(AiStop)
   Other
 }
 
@@ -58,19 +79,24 @@ pub enum AiStep {
   /// Why not, and whether the link it was for can still be used.
   Failed(AiTrouble, Bool)
   /// One from elsewhere: the words that bring it in, to be given to it.
-  /// `(task, command)`
-  Elsewhere(String, String)
+  /// `(task, command, link_id, expires_at_ms)` (`expires_at_ms == 0L`: never expires).
+  Elsewhere(String, String, String, Int64)
   /// The one from elsewhere came into the chat of this id.
   ElsewhereIn(String)
 }
+
+/// How long an unused standalone copy-for-my-AI invite stays active before its device withdraws it (24 h).
+/// The admitted AI itself is always `LinkMode::Persistent` with `expires_at_ms == 0L`.
+pub let STANDALONE_AI_INVITE_TTL_MS : Int64 = 86400000L
 
 /// How long what the AIs are to do may be, in characters.
 let task_most : Int = 80
 
 /// What is said while an AI is opened, or of why it was not (`""`: nothing), and whether that is a failure.
-fn AiStep::said(self : AiStep) -> (String, Bool) {
+fn AiStep::said(self : AiStep, undone~ : Option[() -> String] = None) -> (String, Bool) {
   match self {
     AiStep::Queued => (say_ai_queued(), false)
+    AiStep::Failed(AiTrouble::Other, _) if undone is Some(words) => (words(), true)
     AiStep::Failed(why, link_unused) => (why.words(link_unused), true)
     AiStep::NotReady(why) => (why.page_words().1, true)
     _ => ("", false)
@@ -85,13 +111,18 @@ fn AiStep::busy(self : AiStep) -> Bool {
 /// Whether it did not come, and is asked for once more by the same button.
 fn AiStep::wrong(self : AiStep) -> Bool { self is AiStep::Failed(_, _) || self is AiStep::NotReady(_) }
 
+/// Whether that button says to try again. (One whose program is too old is given its words anew: the button says that, as
+/// it did at first, and so does the reason)
+fn AiStep::again(self : AiStep) -> Bool { self.wrong() && !(self is AiStep::Failed(AiTrouble::KeptOut(AiStop::Older), _)) }
+
 /// What the AIs are to do as it is shown: on one line, nothing in it that cannot be seen.
 fn shown_task(task : String) -> String {
   sanitize_preview_text(task, task_most).trim().to_string()
 }
 
 /// What a page that opens an AI does: `ready` whether there is enough to go on, `go` with one opened anew, `elsewhere`
-/// with one from elsewhere (`None`: there are none), `mend` the way to where a failure is mended (`None`: it is only said).
+/// with one from elsewhere (`None`: there are none), `mend` the way to where a failure is mended (`None`: it is only said),
+/// `undone` what did not work where no AI is opened here (`None`: the AI).
 struct AiAsk {
   words : () -> String
   icon : Option[String]
@@ -101,6 +132,7 @@ struct AiAsk {
   go : () -> Unit
   elsewhere : Option[() -> Unit]
   mend : (AiTrouble) -> Option[() -> Unit]
+  undone : Option[() -> String]
 }
 
 /// The words on the main button.
@@ -136,15 +168,22 @@ fn by_sentence(words : String) -> String {
   words
 }
 
+/// What a phone says of what went wrong (`wrong`), and right under it, as quiet as all else there, what to do about it.
+fn mobile_why(row : view::View, words : String, wrong : Bool) -> Unit {
+  let _ = row.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+  let (why, way) = first_line(by_sentence(words))
+  let _ = mobile_told(row, fn() { why }, ink=if wrong { mobile_ui::Ink::Danger } else { mobile_ui::Ink::Secondary })
+  if way != "" { let _ = mobile_told(row, fn() { way }) }
+}
+
 fn mobile_ai_said(parent : view::View, ask : AiAsk, min_hit : Double) -> Unit {
   parent.switch_by(ask.step, fn(parent : view::View, step : AiStep) -> Unit {
-    let (words, wrong) = step.said()
+    let (words, wrong) = step.said(undone=ask.undone)
     if words == "" {
       return ()
     }
     let _ = parent.box(fn(row : view::View) -> Unit {
-      let _ = row.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
-      let _ = mobile_ui::Footnote(row, text=fn() { by_sentence(words) }, ink=if wrong { mobile_ui::Ink::Danger } else { mobile_ui::Ink::Secondary })
+      mobile_why(row, words, wrong)
       match ask.way_to_mend(step) {
         Some((words, go)) => {
           // (its words, not its touch box, stand in line with those above)
@@ -168,7 +207,7 @@ fn mobile_ai_said(parent : view::View, ask : AiAsk, min_hit : Double) -> Unit {
 /// What came of asking for the AI, with the way to put it right beside it.
 fn desktop_ai_said(parent : view::View, ask : AiAsk) -> Unit {
   parent.switch_by(ask.step, fn(parent : view::View, step : AiStep) -> Unit {
-    let (words, wrong) = step.said()
+    let (words, wrong) = step.said(undone=ask.undone)
     if words == "" {
       return ()
     }
@@ -183,7 +222,7 @@ fn desktop_ai_said(parent : view::View, ask : AiAsk) -> Unit {
         .lines_up(view::Live::Is(Some(view::Along::Middle)))
       let _ = row.box(fn(txt : view::View) -> Unit {
         let _ = txt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = side_words(txt, true, fn() { by_sentence(words) }, 12.5, 400, 18.0, fn(t) { t.ink2 }, wrap=true, even=true)
+        let _ = side_words(txt, true, fn() { by_sentence(words) }, 12.5, 400, 18.0, fn(t) { t.ink2 }, wrap=true)
           .ink(view::Live::By(fn() { if wrong { desktop_tokens::theme(txt).danger } else { desktop_tokens::theme(txt).ink2 } }))
       })
       match ask.way_to_mend(step) {
@@ -205,7 +244,7 @@ fn mobile_ai_foot(parent : view::View, ask : AiAsk, min_hit : Double) -> Unit {
     // (in a card, clear of its round corner)
     let _ = told.padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
     for line in (ask.told)() {
-      let _ = mobile_ui::Footnote(told, text=fn() { line }, ink=mobile_ui::Ink::Secondary)
+      let _ = mobile_told(told, fn() { line })
     }
   })
   mobile_ai_said(parent, ask, min_hit)
@@ -240,13 +279,13 @@ fn mobile_ai_foot(parent : view::View, ask : AiAsk, min_hit : Double) -> Unit {
 
 /// An AI from elsewhere: the words to bring it in by, and whether it came.
 fn elsewhere_words(step : AiStep) -> String {
-  match step { AiStep::Elsewhere(task, command) => say_come_here(task, command); _ => "" }
+  match step { AiStep::Elsewhere(_, command, _, _) => say_come_here(command); _ => "" }
 }
 
 fn mobile_ai_elsewhere(parent : view::View, flow : LinkFlow, step : AiStep, min_hit : Double, on_copy : (String) -> Unit) -> Unit {
   let words = elsewhere_words(step)
   if words != "" {
-    let _ = mobile_ui::Footnote(parent, text=fn() { say_give_to_ai() }, ink=mobile_ui::Ink::Secondary)
+    let _ = mobile_told(parent, say_give_to_ai)
     let _ = mobile_ui::Surface(
       parent,
       kind=mobile_ui::SurfaceKind::Well,
@@ -266,12 +305,12 @@ fn mobile_ai_elsewhere(parent : view::View, flow : LinkFlow, step : AiStep, min_
       on_press=fn() { on_copy(words) },
     )
       .min_height(view::Live::Is(Some(min_hit)))
-    let _ = mobile_ui::Footnote(parent, text=fn() { say_waiting_for_ai() }, ink=mobile_ui::Ink::Secondary, centered=true)
+    let _ = mobile_told(parent, say_waiting_for_ai, centered=true)
     return ()
   }
   match step {
     AiStep::ElsewhereIn(channel_id) => {
-      let _ = mobile_ui::Body(parent, text=fn() { say_ai_is_in() })
+      let _ = mobile_told(parent, say_ai_is_in, style=mobile_tokens::TextStyle::Body, ink=mobile_ui::Ink::Primary)
       let _ = mobile_ui::Button(
         parent,
         label=fn() { if flow.fetching.get() == channel_id { say_getting_ready() } else { say_send_link() } },
@@ -285,7 +324,7 @@ fn mobile_ai_elsewhere(parent : view::View, flow : LinkFlow, step : AiStep, min_
         .min_height(view::Live::Is(Some(min_hit)))
     }
     _ => {
-      let _ = mobile_ui::Footnote(parent, text=fn() { step.said().0 }, ink=mobile_ui::Ink::Danger)
+      let _ = mobile_told(parent, fn() { step.said().0 }, ink=mobile_ui::Ink::Danger)
     }
   }
 }
@@ -295,14 +334,13 @@ fn desktop_ai_elsewhere(parent : view::View, flow : LinkFlow, step : AiStep, on_
   if words != "" {
     let _ = desktop_label(parent, fn() { say_give_to_ai() }, 12.5, 400, 18.0, fn() { desktop_tokens::theme(parent).ink2 }, wrap=true)
     let _ = parent.box(fn(card : view::View) -> Unit {
-      let _ = card
-        .fills_across(view::Live::Is(true))
-        .corners(view::Live::Is(Some((14.0, 14.0, 14.0, 14.0))))
-        .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
+      let _ = as_wide_as_may_be(card)
+        .corners(all_round(16.0))
+        .padding(view::Live::Is((8.0, 12.0, 8.0, 12.0)))
         .ground(view::Live::By(fn() { desktop_tokens::theme(card).well }))
-      let _ = desktop_label(card, fn() { words }, 13.0, 400, 20.0, fn() { desktop_tokens::theme(card).ink }, wrap=true)
+      let _ = desktop_label(card, fn() { words }, 13.0, 400, 20.0, fn() { desktop_tokens::theme(card).ink }, wrap=true, even=false)
     })
-    let _ = desktop_ui::Button(parent, label=fn() { say_copy() }, kind=desktop_ui::ButtonKind::Ink, fill=true, icon="copy", on_press=fn() { on_copy(words) })
+    let _ = as_wide_as_may_be(desktop_ui::Button(parent, label=fn() { say_copy() }, kind=desktop_ui::ButtonKind::Ink, fill=true, icon="copy", on_press=fn() { on_copy(words) }))
     let _ = parent.box(fn(told : view::View) -> Unit {
       let _ = told.fills_across(view::Live::Is(true)).center()
       let _ = desktop_label(told, fn() { say_waiting_for_ai() }, 12.5, 400, 18.0, fn() { desktop_tokens::theme(told).ink2 })
@@ -312,7 +350,7 @@ fn desktop_ai_elsewhere(parent : view::View, flow : LinkFlow, step : AiStep, on_
   match step {
     AiStep::ElsewhereIn(channel_id) => {
       let _ = desktop_label(parent, fn() { say_ai_is_in() }, 14.5, 400, 21.0, fn() { desktop_tokens::theme(parent).ink })
-      let _ = desktop_ui::Button(
+      let _ = as_wide_as_may_be(desktop_ui::Button(
         parent,
         label=fn() { if flow.fetching.get() == channel_id { say_getting_ready() } else { say_send_link() } },
         kind=desktop_ui::ButtonKind::Ink,
@@ -320,7 +358,7 @@ fn desktop_ai_elsewhere(parent : view::View, flow : LinkFlow, step : AiStep, on_
         icon="link",
         disabled=fn() { flow.fetching.get() == channel_id },
         on_press=fn() { flow.link_again(channel_id) },
-      )
+      ))
     }
     _ => {
       let _ = desktop_label(parent, fn() { step.said().0 }, 12.5, 400, 18.0, fn() { desktop_tokens::theme(parent).danger }, wrap=true)
@@ -333,8 +371,8 @@ fn mobile_my_ai_card(parent : view::View, ask : AiAsk, min_hit : Double) -> Unit
   let _ = mobile_ui::Surface(
     parent,
     kind=mobile_ui::SurfaceKind::Floating,
-    // (round about one point with the button in it, 25 round and 10 in)
-    radius=mobile_ui::SurfaceRadius::R(35.0),
+    // (round about one point with the button in it, 22 round and 10 in)
+    radius=mobile_ui::SurfaceRadius::R(32.0),
     children=fn(card : view::View) -> Unit {
       let _ = card
         .fills_across(view::Live::Is(true))
@@ -367,7 +405,7 @@ fn desktop_my_ai_card(parent : view::View, ask : AiAsk) -> Unit {
         .lies_along(view::Live::Is(view::Lies::End))
         .wraps(view::Live::Is(Some(8.0)))
       let _ = row.box(fn(told : view::View) -> Unit {
-        let _ = told.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(140.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(1.0))
+        let _ = told.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(170.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(1.0))
         for line in (ask.told)() {
           let _ = desktop_label(told, fn() { line }, 13.0, 400, 19.0, fn() { desktop_tokens::theme(told).ink2 }, wrap=true)
         }
