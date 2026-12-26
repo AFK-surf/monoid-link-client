@@ -600,19 +600,28 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     const away = mine.length && !reconnecting && mine.every(l => r.aiNow.get(l.link_id) === "Away") && mine[0];
     const warning = r.doubt?.peer || state.doubts.has(r.channel?.peer_user_id)
       ? w.peerWarning.replace("{}", () => peerName(r, w)) : r.doubt?.order ? w.orderWarning : "";
+    // The invitation is made before the first send. Dropping a failed send does not change its preview.
+    const preview = waiting(r) ? r.task : "";
     const guide = !hasAgents && waiting(r) && (r.unsent.length || r.visibleCount)
-      ? r.words?.copied ? w.pasteShort : r.words ? "" : w.later : "";
+      ? r.words?.copied ? w.pasteShort : r.words || preview ? "" : w.later : "";
     const text = ended(r) ? r.channel.over.text || w.ended : r.undone?.text || (r.out && w.outOfReach) || warning
       || (waiting(r) && r.linkError) || (reconnecting && w.reconnecting) || (away && w.away)
       || guide;
-    const action = ended(r) ? null : r.undone ? button(w.retry, () => command("GoOn", r.id))
+    const action = ended(r) ? button(w.newChat, newChat) : r.undone ? button(w.retry, () => command("GoOn", r.id))
       : away && canRecall(r, away) ? button(w.recall, () => recall(r, away.link_id)) : null;
-    area.hidden = !text && !action;
-    const key = [r.id, text, action?.textContent, away?.link_id].join("\n");
+    area.hidden = !text && !action && !preview;
+    const key = [r.id, text, action?.textContent, away?.link_id, preview].join("\n");
     if (state.help !== key) {
       state.help = key;
       area.replaceChildren(text);
       if (action) area.append(action);
+      if (preview) {
+        const details = element("details");
+        const task = element("p", preview);
+        task.dir = "auto";
+        details.append(element("summary", w.preview), task);
+        area.append(details);
+      }
     }
   }
 
@@ -1166,6 +1175,9 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     if (from.ai) {
       offer.append(element("small", name ? w.theirAI.replace("{}", () => name) : w.peerAI));
     }
+    const note = element("p", w.joinNote);
+    note.id = "join-note";
+    offer.append(note);
     const enter = button("", () => {
       if (from !== state.from || state.enter || !from.channel_id) return;
       // Borrow only the editor. Neither the open room nor the new-chat
@@ -1179,6 +1191,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       pane.classList.add("joining");
       join();
     }, "primary");
+    enter.setAttribute("aria-describedby", note.id);
     enter.append(submit.firstElementChild.cloneNode(true), w.joinAction);
     panel(name ? w.invitedBy.replace("{}", () => name) : w.invited, offer, enter);
     dialog.className = "join";
@@ -1562,7 +1575,8 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   };
   byId("history").onclick = showList;
   byId("rooms").onpointerup = byId("rooms").onpointercancel = schedule;
-  byId("new-chat").onclick = byId("list-new").onclick = () => select(state.fresh);
+  function newChat() { select(state.fresh); }
+  byId("new-chat").onclick = byId("list-new").onclick = newChat;
   byId("brand").onclick = byId("profile").onclick = profile;
   byId("more").onclick = () => menu();
   byId("list-close").onclick = () => { list.close(); draw(); };
