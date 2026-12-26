@@ -88,6 +88,30 @@ pub fn seal_aside(
   to : Array[(String, Bytes)],
   random : Bytes,
 ) -> Result[Bytes, CoreError] {
+  let s = begin_aside(aside, channel_id, sender_id, to, random)?
+  s.go_on(to.length())?
+  s.sealed()
+}
+
+///| An aside as it is sealed, one device or AI after another: for who cannot do many at once.
+pub struct AsideSealing {
+  info : Bytes
+  to : Array[(String, Bytes)]
+  random : Bytes
+  words : Bytes
+  ids : Array[Bytes]
+  // The form, to how many, and the key sealed to each so far.
+  parts : Array[Bytes]
+}
+
+///| `seal_aside`, with none sealed to yet. Everything that is refused for what is asked is refused here.
+pub fn begin_aside(
+  aside : Aside,
+  channel_id : String,
+  sender_id : String,
+  to : Array[(String, Bytes)],
+  random : Bytes,
+) -> Result[AsideSealing, CoreError] {
   check_aside(aside)?
   let n = to.length()
   if n == 0 || n > aside_to_most {
@@ -96,31 +120,8 @@ pub fn seal_aside(
   if random.length() != aside_random_len(n) {
     return Err(CoreError::InvalidLength("an aside takes 56 random bytes, and 64 for each it is sealed to"))
   }
-  let info = aside_info(channel_id, sender_id)?
-  let words = json_of_aside(aside)?.to_bytes()
-  let mut pt = Bytes::new((words.length() + aside_step - 1) / aside_step * aside_step)
-  for i in copy_into(mut pt, 0, words)..<pt.length() {
-    pt[i] = 0x20.to_byte()
-  }
-  let mut key = random.slice(0, 32)
-  let made = seal_aside_key(key, info, to, random)
-  let ct = crypto::xchacha20_poly1305_seal(key, random.slice(32, 56), info, pt)
-  wipe_bytes(mut key)
-  wipe_bytes(mut pt)
-  match ct {
-    Ok(ct) => Ok(concat_all([made?, random.slice(32, 56), ct]))
-    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
-  }
-}
-
-// The form, to how many, and `key` sealed to each.
-fn seal_aside_key(key : Bytes, info : Bytes, to : Array[(String, Bytes)], random : Bytes) -> Result[Bytes, CoreError] {
-  let mut head = Bytes::new(2)
-  head[0] = aside_form.to_byte()
-  head[1] = to.length().to_byte()
-  let parts : Array[Bytes] = [head]
   let ids : Array[Bytes] = []
-  for i, one in to {
+  for one in to {
     if box_suite_of(one.1)? != suite_id_v2 {
       return Err(CoreError::BoxKeyTooOld(one.0))
     }
@@ -129,18 +130,52 @@ fn seal_aside_key(key : Bytes, info : Bytes, to : Array[(String, Bytes)], random
       if other == id { return Err(CoreError::InvalidInput("an aside is sealed to each once")) }
     }
     ids.push(id)
+  }
+  let mut head = Bytes::new(2)
+  head[0] = aside_form.to_byte()
+  head[1] = n.to_byte()
+  Ok(AsideSealing::{ info: aside_info(channel_id, sender_id)?, to, random, words: json_of_aside(aside)?.to_bytes(), ids, parts: [head] })
+}
+
+///| To how many it is not sealed yet.
+pub fn AsideSealing::left(self : AsideSealing) -> Int { self.to.length() - (self.parts.length() - 1) }
+
+///| Seals it to the next `most`.
+pub fn AsideSealing::go_on(self : AsideSealing, most : Int) -> Result[Unit, CoreError] {
+  for _ in 0..<(if most < self.left() { most } else { self.left() }) {
+    let i = self.parts.length() - 1
     let at = 56 + i * hpke::xwing_encap_seed_len
-    let mut seed = random.slice(at, at + hpke::xwing_encap_seed_len)
-    let made = hpke::setup_sender(hpke_suite_v2()?, one.1, concat2(info, id), seed)
+    let mut seed = self.random.slice(at, at + hpke::xwing_encap_seed_len)
+    let made = hpke::setup_sender(hpke_suite_v2()?, self.to[i].1, concat2(self.info, self.ids[i]), seed)
     wipe_bytes(mut seed)
     let (enc, sender) = match made { Ok(v) => v; Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) }
+    let mut key = self.random.slice(0, 32)
     let ct = sender.seal(Bytes::new(0), key)
+    wipe_bytes(mut key)
     sender.wipe()
-    parts.push(id)
-    parts.push(enc)
-    parts.push(match ct { Ok(v) => v; Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) })
+    match ct {
+      Ok(v) => self.parts.push(concat_all([self.ids[i], enc, v]))
+      Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+    }
   }
-  Ok(concat_all(parts))
+  Ok(())
+}
+
+///| The sealed bytes, once it is sealed to all.
+pub fn AsideSealing::sealed(self : AsideSealing) -> Result[Bytes, CoreError] {
+  if self.left() > 0 { return Err(CoreError::InvalidInput("an aside not sealed to all it is for")) }
+  let mut pt = Bytes::new((self.words.length() + aside_step - 1) / aside_step * aside_step)
+  for i in copy_into(mut pt, 0, self.words)..<pt.length() {
+    pt[i] = 0x20.to_byte()
+  }
+  let mut key = self.random.slice(0, 32)
+  let ct = crypto::xchacha20_poly1305_seal(key, self.random.slice(32, 56), self.info, pt)
+  wipe_bytes(mut key)
+  wipe_bytes(mut pt)
+  match ct {
+    Ok(ct) => Ok(concat_all([concat_all(self.parts), self.random.slice(32, 56), ct]))
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
 }
 
 ///| What `sealed` says to `own_id`, a device or an AI with this box key. `None`: it is said to others, or in a form this

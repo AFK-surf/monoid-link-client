@@ -71,32 +71,69 @@ pub fn people_named(entries : Array[link_core::RosterEntry]) -> Array[String] {
   out
 }
 
-///| Reads the room's whole log. It must begin with the person the invite names and pass through the entry it was made
-///| at; `known` is the last (number, head) this agent accepted, which a later answer may add to and never change.
+///| A room's log as it is checked, entry by entry: for who cannot do a long one at once.
+pub struct RoomCheck {
+  invite : Invite
+  entries : Array[link_core::RosterEntry]
+  people : Array[link_core::VerifiedMemberChain]
+  mut state : link_core::RosterState
+  heads : Array[Bytes]
+  unreadable_at : Array[Int64]
+}
+
+///| Checks the log's first entry: it must be of the person the invite names.
+pub fn check_room(
+  invite : Invite,
+  entries : Array[link_core::RosterEntry],
+  people : Array[link_core::VerifiedMemberChain],
+) -> Result[RoomCheck, AgentError] {
+  if entries.length() == 0 { return Err(AgentError::Refused("empty room log")) }
+  let state = match link_core::init_roster(invite.channel_id, entries[0], people) { Ok(s) => s; Err(e) => return Err(refused(e)) }
+  if !link_core::ct_bytes_eq(state.creator_root_id, invite.creator_root_id) {
+    return Err(AgentError::Refused("the room was made by another person than the invite says"))
+  }
+  Ok(RoomCheck::{ invite, entries, people, state, heads: [state.head_hash], unreadable_at: [] })
+}
+
+///| How many entries are not checked yet.
+pub fn RoomCheck::left(self : RoomCheck) -> Int { self.entries.length() - self.heads.length() }
+
+///| How many are. (An entry costs a little more the more there were before it.)
+pub fn RoomCheck::done(self : RoomCheck) -> Int { self.heads.length() }
+
+///| Checks the next `most` entries.
+pub fn RoomCheck::go_on(self : RoomCheck, most : Int) -> Result[Unit, AgentError] {
+  for _ in 0..<(if most < self.left() { most } else { self.left() }) {
+    let e = self.entries[self.heads.length()]
+    self.state = match link_core::apply_roster_entry(self.state, e, self.people) { Ok(s) => s; Err(e) => return Err(refused(e)) }
+    self.heads.push(self.state.head_hash)
+    match (e.payload.anchor_seq, e.payload.anchor_msg_hash) {
+      (Some(n), Some(h)) => if n > 0L && link_core::ct_bytes_eq(h, link_core::zero_32()) { self.unreadable_at.push(n) }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+///| The room, once every entry is checked. The log must pass through the entry the invite was made at; `known` is the
+///| last (number, head) this agent accepted, which a later answer may add to and never change.
+pub fn RoomCheck::room(self : RoomCheck, known : Option[(Int64, Bytes)]) -> Result[Room, AgentError] {
+  if self.left() > 0 { return Err(AgentError::Again("the room's log is not checked to its end yet")) }
+  passes_through(self.heads, self.invite.roster_seq, self.invite.roster_head)?
+  match known { Some((seq, head)) => passes_through(self.heads, seq, head)?; None => () }
+  Ok(Room::{ state: self.state, heads: self.heads, unreadable_at: self.unreadable_at })
+}
+
+///| Reads the room's whole log at once: `check_room` to its end.
 pub fn verify_room(
   invite : Invite,
   entries : Array[link_core::RosterEntry],
   people : Array[link_core::VerifiedMemberChain],
   known : Option[(Int64, Bytes)],
 ) -> Result[Room, AgentError] {
-  if entries.length() == 0 { return Err(AgentError::Refused("empty room log")) }
-  let mut state = match link_core::init_roster(invite.channel_id, entries[0], people) { Ok(s) => s; Err(e) => return Err(refused(e)) }
-  if !link_core::ct_bytes_eq(state.creator_root_id, invite.creator_root_id) {
-    return Err(AgentError::Refused("the room was made by another person than the invite says"))
-  }
-  let heads = [state.head_hash]
-  let unreadable_at : Array[Int64] = []
-  for i in 1..<entries.length() {
-    state = match link_core::apply_roster_entry(state, entries[i], people) { Ok(s) => s; Err(e) => return Err(refused(e)) }
-    heads.push(state.head_hash)
-    match (entries[i].payload.anchor_seq, entries[i].payload.anchor_msg_hash) {
-      (Some(n), Some(h)) => if n > 0L && link_core::ct_bytes_eq(h, link_core::zero_32()) { unreadable_at.push(n) }
-      _ => ()
-    }
-  }
-  passes_through(heads, invite.roster_seq, invite.roster_head)?
-  match known { Some((seq, head)) => passes_through(heads, seq, head)?; None => () }
-  Ok(Room::{ state, heads, unreadable_at })
+  let c = check_room(invite, entries, people)?
+  c.go_on(entries.length())?
+  c.room(known)
 }
 
 fn passes_through(heads : Array[Bytes], seq : Int64, head : Bytes) -> Result[Unit, AgentError] {
