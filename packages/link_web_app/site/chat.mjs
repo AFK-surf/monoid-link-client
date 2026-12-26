@@ -57,7 +57,6 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   };
   state.current = state.fresh;
   for (const node of root.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
-  invite.dataset.caption = w.copyAgain;
   ai.dataset.caption = w.copyAI;
   const aside = intro.querySelector("aside");
   aside.setAttribute("aria-label", w.me);
@@ -495,6 +494,9 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     // and the same rightmost button until we actually finish copying.
     setText(invite.querySelector("span"), mobile.matches ? w.inviteShort : w.inviteFirst);
     const again = mobile.matches ? w.linkAgain : receipt && mine.length ? w.sent : w.linkOut;
+    // Reserve room for the third caption too, regardless of which is widest.
+    const reserve = mobile.matches ? w.copyAgain : again === w.sent ? w.linkOut : w.sent;
+    if (invite.dataset.caption !== reserve) invite.dataset.caption = reserve;
     setText(invite.lastElementChild, again);
     invite.classList.toggle("given", !!r.given);
     // Let the visible caption name each button.
