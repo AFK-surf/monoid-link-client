@@ -94,6 +94,8 @@ const I18N = {
     clearConfirmBtn: "确认清掉",
     loadErrTitle: "打不开页面",
     loadErrBody: "请检查网络后再试一次。",
+    cannotOpenTitle: "这个浏览器打不开 monoid.link",
+    cannotOpenBody: "请换最新版的 Chrome、Edge 或 Safari。已经是最新版的话，在浏览器设置里打开「图形加速」，再重开浏览器。",
     stoppedTitle: "页面出了点问题",
     stoppedBody: "再试一次。",
     storeErrTitle: "打不开这个浏览器里的聊天",
@@ -124,6 +126,8 @@ const I18N = {
     clearConfirmBtn: "確認清掉",
     loadErrTitle: "打不開頁面",
     loadErrBody: "請檢查網路後再試一次。",
+    cannotOpenTitle: "這個瀏覽器打不開 monoid.link",
+    cannotOpenBody: "請換最新版的 Chrome、Edge 或 Safari。已經是最新版的話，在瀏覽器設定裡開啟「圖形加速」，再重開瀏覽器。",
     stoppedTitle: "頁面出了點問題",
     stoppedBody: "再試一次。",
     storeErrTitle: "打不開這個瀏覽器裡的聊天",
@@ -154,6 +158,8 @@ const I18N = {
     clearConfirmBtn: "Clear chats",
     loadErrTitle: "Couldn't open this page",
     loadErrBody: "Check your connection and try again.",
+    cannotOpenTitle: "This browser can't open monoid.link",
+    cannotOpenBody: "Use the latest Chrome, Edge or Safari. If you already do, turn on graphics acceleration in its settings and restart it.",
     stoppedTitle: "Something went wrong",
     stoppedBody: "Try again.",
     storeErrTitle: "Couldn't open chats in this browser",
@@ -184,6 +190,8 @@ const I18N = {
     clearConfirmBtn: "消去する",
     loadErrTitle: "ページを開けませんでした",
     loadErrBody: "ネットワークを確認して、もう一度試してください。",
+    cannotOpenTitle: "このブラウザでは monoid.link を開けません",
+    cannotOpenBody: "最新の Chrome、Edge、Safari で開いてください。すでに最新なら、ブラウザの設定で「グラフィック アクセラレーション」をオンにして、開き直してください。",
     stoppedTitle: "ページで問題が起きました",
     stoppedBody: "もう一度試してください。",
     storeErrTitle: "このブラウザのチャットを開けません",
@@ -214,6 +222,8 @@ const I18N = {
     clearConfirmBtn: "지우기",
     loadErrTitle: "페이지를 열 수 없습니다",
     loadErrBody: "네트워크를 확인한 뒤 다시 시도해 주세요.",
+    cannotOpenTitle: "이 브라우저에서는 monoid.link를 열 수 없습니다",
+    cannotOpenBody: "최신 Chrome, Edge 또는 Safari로 열어 주세요. 이미 최신이라면 브라우저 설정에서 그래픽 가속을 켠 뒤 다시 실행해 주세요.",
     stoppedTitle: "페이지에 문제가 생겼습니다",
     stoppedBody: "다시 시도해 주세요.",
     storeErrTitle: "이 브라우저의 대화를 열 수 없습니다",
@@ -578,12 +588,24 @@ function resetStoreCorruptView(msg) {
   showBootError(i18n.storeErrTitle, bootStoreErrorMsg);
 }
 
-function handleBootError(err) {
+// A few bytes of program with SIMD in it, as the page's own has (build-dist.mjs): a browser that cannot read this one
+// is too old for that one.
+const LIKE_OURS = new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+]);
+
+// `cannotDraw`: the host found nothing to draw with. Trying again helps neither that nor a browser that is too old.
+function handleBootError(err, cannotDraw = false) {
   if (Y.__invarReady) return;
   barStopped = true;
   console.error("monoid.link boot failed", err);
   Y.__bootError = String(err?.stack || err?.message || err || "Unknown error");
-  showBootError(i18n.loadErrTitle, i18n.loadErrBody);
+  if (cannotDraw || !W.validate(LIKE_OURS)) {
+    bootEl?.classList.add("cannot");
+    showBootError(i18n.cannotOpenTitle, i18n.cannotOpenBody);
+  } else if (!bootEl?.classList.contains("cannot")) {
+    showBootError(i18n.loadErrTitle, i18n.loadErrBody);
+  }
 }
 
 function handleFatal(err) {
@@ -620,7 +642,7 @@ Y.addEventListener("invar:fatal", (e) => {
       if (!e.defaultPrevented) handleFatal(e.detail?.error);
     });
   } else {
-    handleBootError(e.detail?.error);
+    handleBootError(e.detail?.error, e.detail?.backend === "none");
   }
 });
 bootReload?.addEventListener("click", () => {
