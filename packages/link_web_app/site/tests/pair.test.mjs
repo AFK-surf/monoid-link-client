@@ -196,6 +196,40 @@ test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
   });
 });
 
+test("tapping Close while connecting never answers the next pairing question", async t => {
+  const { open, read, tap, key, cdp, frame } = await browser(t);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await open(390);
+  await read(`(${mount})()`);
+  for (const [width, height] of [[320, 568], [390, 844], [568, 320]]) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
+    await read('sent.length = 0; paint("Joining")');
+    await frame();
+    const [left, x, y] = await read(`(() => {
+      const r = document.getElementById("dialog-close").getBoundingClientRect();
+      return [r.left, r.left + r.width / 2, r.top + r.height / 2];
+    })()`);
+    await tap("#dialog-close", async () => {
+      await read('paint("Ask", ["003 456", false])');
+      await frame();
+    }, undefined, true);
+    assert.deepEqual(await read("sent"), [], "the question appeared during a press");
+
+    // A fresh tap can also arrive just after the question appears.
+    await cdp("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await cdp("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await frame();
+    assert.deepEqual(await read("sent"), [], "a single tap at the old close position");
+    assert(await read(`[...body.querySelectorAll("button")].every(b =>
+      b.getBoundingClientRect().right < ${left} && b.offsetWidth >= 44 && b.offsetHeight >= 44)`));
+    await tap(".pair-answers button:last-child", undefined, undefined, true);
+    assert.deepEqual(await read("sent"), ["PairYes"]);
+    await read('paint("Ask", ["003 456", false])');
+    await key("Enter", 13);
+    assert.deepEqual(await read("sent"), ["PairYes", "PairNo"]);
+  }
+});
+
 async function chatPage(phone, assets) {
   const { mountChat } = await import("/chat.mjs");
   const media = window.matchMedia.bind(window);
