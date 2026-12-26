@@ -1,4 +1,4 @@
-///| Non-clickable opaque CLI tokens (`mlk1_`), authentication-only `S` derivations,
+///| Non-clickable opaque CLI tokens (`mlk1_` / `mlk2_`), authentication-only `S` derivations,
 ///| `AdmissionCert`, `Delegation`, `AppLinkMetadata`, and HTTP Proof-of-Possession (v1.1) canonical signing helpers.
 
 import "crypto"
@@ -61,6 +61,89 @@ pub fn decode_chat_token(s : String) -> Result[ChatToken, CoreError] {
     roster_head: raw.slice(106, 138),
     flags: 0,
   })
+}
+
+///| Encode a V2 Chat Agent token (171 raw bytes → `mlk2_<base64url>`).
+///| Binds `inviter_root_id` (32B, nonzero); `flags` MUST be `0x00`.
+pub fn encode_chat_token_v2(tok : ChatTokenV2) -> Result[String, CoreError] {
+  if tok.channel_id.length() != 16 || tok.link_id.length() != 16 || tok.secret.length() != 32 || tok.creator_root_id.length() != 32 || tok.inviter_root_id.length() != 32 || tok.roster_head.length() != 32 {
+    return Err(CoreError::InvalidLength("chat token v2 requires channel_id(16), link_id(16), secret(32), creator_root_id(32), inviter_root_id(32), roster_head(32)"))
+  }
+  if is_all_zero(tok.inviter_root_id) {
+    return Err(CoreError::InvalidInput("chat token v2 inviter_root_id must be nonzero"))
+  }
+  if tok.roster_seq < 0L {
+    return Err(CoreError::InvalidInput("chat token v2 roster_seq must be >= 0"))
+  }
+  if tok.flags != 0 {
+    return Err(CoreError::InvalidInput("v2 token flags must be 0x00"))
+  }
+  let mut raw = Bytes::new(chat_token_v2_raw_len)
+  raw[0] = proto_v2.to_byte()
+  raw[1] = token_kind_chat.to_byte()
+  let off1 = copy_into(mut raw, 2, tok.channel_id)
+  let off2 = copy_into(mut raw, off1, tok.link_id)
+  let off3 = copy_into(mut raw, off2, tok.secret)
+  let off4 = copy_into(mut raw, off3, tok.creator_root_id)
+  let off5 = copy_into(mut raw, off4, tok.inviter_root_id)
+  let off6 = copy_into(mut raw, off5, u64_be_bytes(tok.roster_seq.to_uint64()))
+  let off7 = copy_into(mut raw, off6, tok.roster_head)
+  raw[off7] = 0.to_byte()
+  let out = token_prefix_v2 + b64url_encode(raw)
+  wipe_bytes(mut raw)
+  Ok(out)
+}
+
+///| Decode a V2 Chat Agent token (`mlk2_...`, strictly 171 raw bytes, nonzero `inviter_root_id`, `flags == 0x00`).
+pub fn decode_chat_token_v2(s : String) -> Result[ChatTokenV2, CoreError] {
+  if s.length() < token_prefix_v2.length() || s.slice(0, token_prefix_v2.length()) != token_prefix_v2 {
+    return Err(CoreError::InvalidEncoding("token must start with mlk2_"))
+  }
+  let raw = match b64url_decode(s.slice(token_prefix_v2.length(), s.length())) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  if raw.length() != chat_token_v2_raw_len {
+    return Err(CoreError::InvalidLength("chat token v2 must decode to 171 bytes"))
+  }
+  if raw[0].to_int() != proto_v2 || raw[1].to_int() != token_kind_chat {
+    return Err(CoreError::InvalidEncoding("unexpected chat token v2 version or kind"))
+  }
+  if raw[170].to_int() != 0 {
+    return Err(CoreError::InvalidEncoding("nonzero chat token v2 flags rejected"))
+  }
+  if raw[130].to_int() >= 0x80 {
+    return Err(CoreError::InvalidEncoding("chat token v2 roster_seq overflows Int64"))
+  }
+  let inviter_root_id = raw.slice(98, 130)
+  if is_all_zero(inviter_root_id) {
+    return Err(CoreError::InvalidInput("chat token v2 inviter_root_id must be nonzero"))
+  }
+  let mut seq_u : UInt64 = 0UL
+  for i in 130..<138 {
+    seq_u = (seq_u << 8) | raw[i].to_int().to_int64().to_uint64()
+  }
+  Ok(ChatTokenV2::{
+    channel_id: raw.slice(2, 18),
+    link_id: raw.slice(18, 34),
+    secret: raw.slice(34, 66),
+    creator_root_id: raw.slice(66, 98),
+    inviter_root_id: inviter_root_id,
+    roster_seq: seq_u.to_int64(),
+    roster_head: raw.slice(138, 170),
+    flags: 0,
+  })
+}
+
+///| Decode a chat agent token of either supported prefix (`mlk2_` or legacy `mlk1_`).
+pub fn decode_chat_token_any(s : String) -> Result[DecodedChatToken, CoreError] {
+  if s.length() >= token_prefix_v2.length() && s.slice(0, token_prefix_v2.length()) == token_prefix_v2 {
+    return Ok(DecodedChatToken::V2(decode_chat_token_v2(s)?))
+  }
+  if s.length() >= token_prefix.length() && s.slice(0, token_prefix.length()) == token_prefix {
+    return Ok(DecodedChatToken::V1(decode_chat_token(s)?))
+  }
+  Err(CoreError::InvalidEncoding("token must start with mlk2_ or mlk1_"))
 }
 
 ///| Encode an App Agent token (99 raw bytes → `mlk1_<base64url>`). `flags` MUST be `0x00`.
@@ -150,6 +233,74 @@ pub fn derive_invite_pubkey(secret : Bytes) -> Result[Bytes, CoreError] {
       Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
     }
   }
+}
+
+fn check_v2_invite_inputs(secret : Bytes, inviter_root_id : Bytes) -> Result[Unit, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("token secret S must be 32 bytes"))
+  }
+  if inviter_root_id.length() != 32 {
+    return Err(CoreError::InvalidLength("inviter_root_id must be 32 bytes"))
+  }
+  if is_all_zero(inviter_root_id) {
+    return Err(CoreError::InvalidInput("inviter_root_id must be nonzero"))
+  }
+  Ok(())
+}
+
+///| Derive v2 `K_redeem = HKDF-SHA256(salt=b"", ikm=S, info="monoid.link/redeem-auth/v2\0" || inviter_root_id_32B, len=32)`.
+pub fn derive_redeem_key_v2(secret : Bytes, inviter_root_id : Bytes) -> Result[Bytes, CoreError] {
+  check_v2_invite_inputs(secret, inviter_root_id)?
+  let info = concat2(tag_redeem_auth_v2.to_bytes(), inviter_root_id)
+  match crypto::hkdf_sha256(Bytes::new(0), secret, info, 32) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| Compute server-stored v2 `redeem_hash = SHA256(K_redeem_v2)`.
+pub fn derive_redeem_hash_v2(secret : Bytes, inviter_root_id : Bytes) -> Result[Bytes, CoreError] {
+  let mut k = derive_redeem_key_v2(secret, inviter_root_id)?
+  let h = crypto::sha256(k)
+  wipe_bytes(mut k)
+  Ok(h)
+}
+
+///| Derive v2 Ed25519 seed `HKDF-SHA256(salt=b"", ikm=S, info="monoid.link/invite-sign/v2\0" || inviter_root_id_32B, len=32)`.
+pub fn derive_invite_seed_v2(secret : Bytes, inviter_root_id : Bytes) -> Result[Bytes, CoreError] {
+  check_v2_invite_inputs(secret, inviter_root_id)?
+  let info = concat2(tag_invite_sign_v2.to_bytes(), inviter_root_id)
+  match crypto::hkdf_sha256(Bytes::new(0), secret, info, 32) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| Derive v2 `pk_invite` (32B Ed25519 public key) from `(S, inviter_root_id)`.
+pub fn derive_invite_pubkey_v2(secret : Bytes, inviter_root_id : Bytes) -> Result[Bytes, CoreError] {
+  let mut seed = derive_invite_seed_v2(secret, inviter_root_id)?
+  match crypto::ed25519_public_key(seed) {
+    Ok(pk) => {
+      wipe_bytes(mut seed)
+      Ok(pk)
+    }
+    Err(e) => {
+      wipe_bytes(mut seed)
+      Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+    }
+  }
+}
+
+///| Verify that an agent's verified admission signer (`admitted_by_root_id`, never the self-reported `inviter_root_id`)
+///| matches the `inviter_root_id` pinned by an `mlk2_` invite.
+pub fn verify_admitted_by_root(agent : RosterAgent, expected_inviter_root_id : Bytes) -> Result[Unit, CoreError] {
+  if expected_inviter_root_id.length() != 32 || is_all_zero(expected_inviter_root_id) {
+    return Err(CoreError::TrustBreak("invalid expected inviter_root_id"))
+  }
+  if !ct_bytes_eq(agent.admitted_by_root_id, expected_inviter_root_id) {
+    return Err(CoreError::TrustBreak("agent admitted_by_root_id mismatch against invite inviter_root_id"))
+  }
+  Ok(())
 }
 
 ///| Derive App Lane A Noise PSK = `HKDF-SHA256(salt=b"", ikm=S, info="monoid.link/app-psk/v1", len=32)`.

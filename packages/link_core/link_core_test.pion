@@ -1999,3 +1999,220 @@ test "service_id_for_server maps only exact official origins to OFFICIAL_SERVICE
     }
   }
 }
+
+test "mlk2_ chat token validation, HKDF v2 binding, and anti-downgrade" {
+  let ch_id = "55555555-5555-4555-8555-555555555555"
+  let lk_id = "66666666-6666-4666-8666-666666666661"
+  let ch_bytes = must_s(uuid_to_bytes(ch_id), "ch")
+  let lk_bytes = must_s(uuid_to_bytes(lk_id), "lk")
+  let secret = tseed(60)
+  let creator_root = tseed(59)
+  let inviter_root = tseed(57)
+  let r_head = tseed(58)
+  let tok = ChatTokenV2::{
+    channel_id: ch_bytes,
+    link_id: lk_bytes,
+    secret: secret,
+    creator_root_id: creator_root,
+    inviter_root_id: inviter_root,
+    roster_seq: 7L,
+    roster_head: r_head,
+    flags: 0,
+  }
+  let encoded = must_core(encode_chat_token_v2(tok), "encode v2")
+  debug_assert(encoded.starts_with("mlk2_"), "mlk2_ prefix")
+  let raw = must_s(b64url_decode(encoded.slice(5, encoded.length())), "raw v2")
+  debug_assert(raw.length() == 171, "171 raw bytes")
+  debug_assert(raw[0].to_int() == 2 && raw[1].to_int() == 1 && raw[170].to_int() == 0, "header and flags")
+
+  let dec = must_core(decode_chat_token_v2(encoded), "decode v2")
+  debug_assert(ct_bytes_eq(dec.channel_id, ch_bytes) && ct_bytes_eq(dec.link_id, lk_bytes), "ids")
+  debug_assert(ct_bytes_eq(dec.secret, secret) && ct_bytes_eq(dec.creator_root_id, creator_root), "secret and creator")
+  debug_assert(ct_bytes_eq(dec.inviter_root_id, inviter_root) && dec.roster_seq == 7L && ct_bytes_eq(dec.roster_head, r_head), "inviter and pin")
+  debug_assert(dec.flags == 0, "flags zero")
+
+  match decode_chat_token_any(encoded) {
+    Ok(DecodedChatToken::V2(d)) => debug_assert(ct_bytes_eq(d.inviter_root_id, inviter_root), "any decodes v2")
+    _ => debug_assert(false, "decode_chat_token_any must yield V2 for mlk2_")
+  }
+
+  // Hard anti-downgrade: v1 decoder rejects mlk2_, v2 decoder rejects mlk1_.
+  debug_assert(decode_chat_token(encoded) is Err(_), "v1 decoder rejects mlk2_")
+  let v1 = must_core(encode_chat_token(ChatToken::{
+    channel_id: ch_bytes, link_id: lk_bytes, secret: secret,
+    creator_root_id: creator_root, roster_seq: 7L, roster_head: r_head, flags: 0,
+  }), "encode v1")
+  debug_assert(decode_chat_token_v2(v1) is Err(_), "v2 decoder rejects mlk1_")
+  match decode_chat_token_any(v1) {
+    Ok(DecodedChatToken::V1(_)) => ()
+    _ => debug_assert(false, "decode_chat_token_any must yield V1 for mlk1_")
+  }
+  debug_assert(decode_chat_token_any("mlk3_abc") is Err(_), "unknown prefix rejected")
+
+  // Strict encoder/decoder rejections: nonzero flags, zero inviter_root_id, wrong ver/kind/len, seq overflow.
+  debug_assert(encode_chat_token_v2(ChatTokenV2::{ ..tok, flags: 1 }) is Err(_), "encode nonzero flags")
+  debug_assert(encode_chat_token_v2(ChatTokenV2::{ ..tok, inviter_root_id: zero_32() }) is Err(_), "encode zero inviter")
+  debug_assert(encode_chat_token_v2(ChatTokenV2::{ ..tok, roster_seq: -1L }) is Err(_), "encode negative seq")
+  debug_assert(encode_chat_token_v2(ChatTokenV2::{ ..tok, inviter_root_id: Bytes::new(31) }) is Err(_), "encode short inviter")
+
+  for bad_flag in [1, 0x80, 0xff] {
+    let mut b = raw.slice(0, raw.length())
+    b[170] = bad_flag.to_byte()
+    debug_assert(decode_chat_token_v2("mlk2_" + b64url_encode(b)) is Err(_), "decode nonzero flags")
+  }
+  let mut b_zero_inv = raw.slice(0, raw.length())
+  for i in 98..<130 { b_zero_inv[i] = 0.to_byte() }
+  debug_assert(decode_chat_token_v2("mlk2_" + b64url_encode(b_zero_inv)) is Err(_), "decode zero inviter")
+  let mut b_ver1 = raw.slice(0, raw.length())
+  b_ver1[0] = 1.to_byte()
+  debug_assert(decode_chat_token_v2("mlk2_" + b64url_encode(b_ver1)) is Err(_), "decode ver 1")
+  let mut b_ver3 = raw.slice(0, raw.length())
+  b_ver3[0] = 3.to_byte()
+  debug_assert(decode_chat_token_v2("mlk2_" + b64url_encode(b_ver3)) is Err(_), "decode ver 3")
+  let mut b_kind2 = raw.slice(0, raw.length())
+  b_kind2[1] = 2.to_byte()
+  debug_assert(decode_chat_token_v2("mlk2_" + b64url_encode(b_kind2)) is Err(_), "decode kind 2")
+  let mut b_msb = raw.slice(0, raw.length())
+  b_msb[130] = 0x80.to_byte()
+  debug_assert(decode_chat_token_v2("mlk2_" + b64url_encode(b_msb)) is Err(_), "decode seq overflow")
+  debug_assert(decode_chat_token_v2("mlk2_" + b64url_encode(raw.slice(0, 170))) is Err(_), "decode 170B")
+  debug_assert(decode_chat_token_v2("mlk2_" + b64url_encode(concat2(raw, Bytes::new(1)))) is Err(_), "decode 172B")
+  debug_assert(decode_chat_token_v2("mlk2_" + b64url_encode(raw.slice(0, 139))) is Err(_), "decode 139B")
+
+  // HKDF v2 domain separation and 1-bit inviter_root_id sensitivity.
+  let k1 = must_core(derive_redeem_key(secret), "k1")
+  let pk1 = must_core(derive_invite_pubkey(secret), "pk1")
+  let k2 = must_core(derive_redeem_key_v2(secret, inviter_root), "k2")
+  let rh2 = must_core(derive_redeem_hash_v2(secret, inviter_root), "rh2")
+  let pk2 = must_core(derive_invite_pubkey_v2(secret, inviter_root), "pk2")
+  debug_assert(!ct_bytes_eq(k1, k2) && !ct_bytes_eq(pk1, pk2), "v2 domain separated from v1")
+  debug_assert(ct_bytes_eq(rh2, crypto::sha256(k2)), "rh2 == sha256(k2)")
+
+  let mut flipped = inviter_root.slice(0, 32)
+  flipped[0] = (flipped[0].to_int() ^ 1).to_byte()
+  let k2_flip = must_core(derive_redeem_key_v2(secret, flipped), "k2 flip")
+  let rh2_flip = must_core(derive_redeem_hash_v2(secret, flipped), "rh2 flip")
+  let pk2_flip = must_core(derive_invite_pubkey_v2(secret, flipped), "pk2 flip")
+  debug_assert(!ct_bytes_eq(k2, k2_flip) && !ct_bytes_eq(rh2, rh2_flip) && !ct_bytes_eq(pk2, pk2_flip), "1-bit tamper changes both redeem and pk_invite")
+  let rh2_swap = must_core(derive_redeem_hash_v2(secret, creator_root), "rh2 swap")
+  let pk2_swap = must_core(derive_invite_pubkey_v2(secret, creator_root), "pk2 swap")
+  debug_assert(!ct_bytes_eq(rh2, rh2_swap) && !ct_bytes_eq(pk2, pk2_swap), "creator != inviter changes derivations")
+  debug_assert(derive_redeem_key_v2(secret, zero_32()) is Err(_), "k2 zero inviter rejected")
+  debug_assert(derive_invite_seed_v2(secret, zero_32()) is Err(_), "seed2 zero inviter rejected")
+  debug_assert(derive_redeem_key_v2(Bytes::new(31), inviter_root) is Err(_), "k2 short secret rejected")
+  debug_assert(derive_invite_pubkey_v2(secret, Bytes::new(31)) is Err(_), "pk2 short inviter rejected")
+  debug_assert(
+    legacy_invite_rejected_text == "这个邀请是旧格式，认不出是谁拉的。请回聊天里重新复制一次。",
+    "plain Chinese legacy reject message",
+  )
+}
+
+test "mlk2_ adversarial roster checks block colluding admitter, replay, and post-admit replacement" {
+  let t0 = 1797866000000L
+  let ch_id = "55555555-5555-4555-8555-555555555555"
+  let lk_id = "66666666-6666-4666-8666-666666666661"
+  let a_uid = "11111111-1111-4111-8111-111111111111"
+  let b_uid = "22222222-2222-4222-8222-222222222222"
+  let bk_a = must_core(derive_backup_keys(tseed(10)), "bk_a")
+  let bk_b = must_core(derive_backup_keys(tseed(20)), "bk_b")
+  let (da, da_sk, _, _) = make_device("33333333-3333-4333-8333-333333333331", "A1", Platform::Web, HwPresence::None, 11, t0)
+  let (db, db_sk, _, _) = make_device("44444444-4444-4444-8444-444444444441", "B1", Platform::Web, HwPresence::None, 21, t0)
+  let ga = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(da),
+    revoked_device_id: None, pk_recovery: Some(bk_a.pk_recovery), pk_backup_box: Some(bk_a.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: da.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, da_sk), "ga")
+  let gb = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(db),
+    revoked_device_id: None, pk_recovery: Some(bk_b.pk_recovery), pk_backup_box: Some(bk_b.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: db.device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, db_sk), "gb")
+  let ca = must_core(init_person_chain(ga), "ca")
+  let cb = must_core(init_person_chain(gb), "cb")
+  let people = [
+    VerifiedMemberChain::{ user_id: a_uid, chain: ca },
+    VerifiedMemberChain::{ user_id: b_uid, chain: cb },
+  ]
+  let commit = fn(ep : Int64) -> Bytes { must_core(compute_epoch_key_commit(ch_id, ep, tseed(100 + ep.to_int())), "commit") }
+  let e0 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch_id, roster_seq: 0L, prev_hash: zero_32(), kind: RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: ca.root_id, actor_id: da.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), channel_kind: Some(ChannelKind::Chat), epoch_key_commit: Some(commit(1L)), member_user_id: Some(a_uid) },
+    created_at_ms: t0, sig: Bytes::new(0),
+  }, da_sk), "e0")
+  let s0 = must_core(init_roster(ch_id, e0, people), "s0")
+  let e1 = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch_id, roster_seq: 1L, prev_hash: s0.head_hash, kind: RosterEntryKind::MemberAdd,
+    epoch_id: 1L, actor_kind: RosterActorKind::Device, actor_root_id: ca.root_id, actor_id: da.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{
+      ..RosterPayload::empty(), epoch_key_commit: Some(commit(1L)),
+      member_root_id: Some(cb.root_id), member_user_id: Some(b_uid),
+      anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()),
+    },
+    created_at_ms: t0 + 1L, sig: Bytes::new(0),
+  }, da_sk), "e1")
+  let base = must_core(apply_roster_entry(s0, e1, people), "base")
+
+  let ag_pk_sign = must_c(crypto::ed25519_public_key(tseed(30)), "ag pk sign")
+  let ag_pk_box = must_core(box_public_key(tseed(31)), "ag pk box")
+  let admit_by = fn(st : RosterState, actor_root : Bytes, dev_id : String, sk : Bytes, claimed_inviter : Bytes, ep : Int64) -> RosterEntry {
+    must_core(sign_roster_entry(RosterEntry::{
+      channel_id: ch_id, roster_seq: st.roster_seq + 1L, prev_hash: st.head_hash, kind: RosterEntryKind::AgentAdmit,
+      epoch_id: ep, actor_kind: RosterActorKind::Device, actor_root_id: actor_root, actor_id: dev_id,
+      actor_keychain_seq: 0L,
+      payload: RosterPayload::{
+        ..RosterPayload::empty(), epoch_key_commit: Some(commit(ep)), link_id: Some(lk_id),
+        pk_agent_sign: Some(ag_pk_sign), pk_agent_box: Some(ag_pk_box),
+        inviter_root_id: Some(claimed_inviter), anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), expires_at_ms: Some(0L),
+      },
+      created_at_ms: t0 + ep, sig: Bytes::new(0),
+    }, sk), "admit")
+  }
+
+  // Attack 1: Colluding member B signs agent.admit (even claiming inviter_root_id = A).
+  let s_b = must_core(apply_roster_entry(base, admit_by(base, cb.root_id, db.device_id, db_sk, ca.root_id, 2L), people), "b admit")
+  let ag_b = match s_b.find_agent(lk_id) { Some(a) => a; None => panic("missing agent") }
+  debug_assert(ct_bytes_eq(ag_b.inviter_root_id, ca.root_id), "payload claimed A")
+  match verify_admitted_by_root(ag_b, ca.root_id) {
+    Err(CoreError::TrustBreak(_)) => ()
+    _ => debug_assert(false, "colluding B admitter must trigger TrustBreak")
+  }
+  match verify_admitted_by_root(ag_b, zero_32()) {
+    Err(CoreError::TrustBreak(_)) => ()
+    _ => debug_assert(false, "zero expected inviter must trigger TrustBreak")
+  }
+
+  // Attack 2: Server hands the same AI link to A and B sequentially (replay/reorder).
+  let s_a = must_core(apply_roster_entry(base, admit_by(base, ca.root_id, da.device_id, da_sk, ca.root_id, 2L), people), "a admit")
+  let ag_a = match s_a.find_agent(lk_id) { Some(a) => a; None => panic("missing agent a") }
+  let _ = must_core(verify_admitted_by_root(ag_a, ca.root_id), "legit A admit passes")
+  match apply_roster_entry(s_a, admit_by(s_a, cb.root_id, db.device_id, db_sk, ca.root_id, 3L), people) {
+    Err(CoreError::InvalidChainState(_)) => ()
+    _ => debug_assert(false, "replay A then B on same link_id must be rejected")
+  }
+  match apply_roster_entry(s_b, admit_by(s_b, ca.root_id, da.device_id, da_sk, ca.root_id, 3L), people) {
+    Err(CoreError::InvalidChainState(_)) => ()
+    _ => debug_assert(false, "replay B then A on same link_id must be rejected")
+  }
+
+  // Attack 3: After A admitted and then kicked, server tries to re-admit under B; and if server serves replaced roster, re-check catches TrustBreak.
+  let kick_e = must_core(sign_roster_entry(RosterEntry::{
+    channel_id: ch_id, roster_seq: s_a.roster_seq + 1L, prev_hash: s_a.head_hash, kind: RosterEntryKind::AgentKick,
+    epoch_id: 3L, actor_kind: RosterActorKind::Device, actor_root_id: ca.root_id, actor_id: da.device_id,
+    actor_keychain_seq: 0L,
+    payload: RosterPayload::{ ..RosterPayload::empty(), epoch_key_commit: Some(commit(3L)), link_id: Some(lk_id) },
+    created_at_ms: t0 + 3L, sig: Bytes::new(0),
+  }, da_sk), "kick")
+  let s_kicked = must_core(apply_roster_entry(s_a, kick_e, people), "kicked")
+  match apply_roster_entry(s_kicked, admit_by(s_kicked, cb.root_id, db.device_id, db_sk, ca.root_id, 4L), people) {
+    Err(CoreError::InvalidChainState(_)) => ()
+    _ => debug_assert(false, "post-kick re-admit by B must be rejected")
+  }
+  // Replaced roster branch where B signed agent.admit instead of A.
+  match verify_admitted_by_root(ag_b, ca.root_id) {
+    Err(CoreError::TrustBreak(_)) => ()
+    _ => debug_assert(false, "post-admit swap to B-signed roster must trigger TrustBreak")
+  }
+}

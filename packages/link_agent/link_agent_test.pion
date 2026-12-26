@@ -856,9 +856,9 @@ test "an agent tells its own person alone: their devices open it, and the room i
   let maya_inv = good(read_invite(token_for(w1, maya_link)), "maya's")
   let w = agent_in(w1, w1.maya, maya_link, km, start(), 0L)
   let rl = room_of(w, lin_inv)
-  let to = person_devices(lin_inv, rl, people(w))
+  let to = good(person_devices(lin_inv, rl, people(w)), "devices")
   debug_assert(to.length() == 1 && to[0].0 == w.lin.device_id, "Lin's device alone")
-  debug_assert(person_devices(maya_inv, room_of(w, maya_inv), people(w)).length() == 0, "Maya's cannot read one: none, never another's")
+  debug_assert(good(person_devices(maya_inv, room_of(w, maya_inv), people(w)), "maya devices").length() == 0, "Maya's cannot read one: none, never another's")
   let words = aside_words("They want Thursday. Shall I agree?")
   let random = some_random(8, link_core::aside_random_len(1))
   let sealed = good(seal_for_person(lin_inv, to, words, random), "sealed")
@@ -897,4 +897,98 @@ test "a room is read from its start only where its signed log says so" {
   debug_assert(!room_of(w, inv).from_start() && !open(None).from_start(), "no link, and a link that gives no earlier keys")
   debug_assert(open(Some(must(link_core::derive_join_box_keys(tseed(91)), "box").pk_box)).from_start(), "one that does")
   debug_assert(room_start().seq == 0L && room_start().hash_known(), "its first message names it")
+}
+
+fn token_v2_for(w : Made, inviter : Someone, link : String) -> String {
+  must(link_core::encode_chat_token_v2(link_core::ChatTokenV2::{
+    channel_id: uuid(room_id),
+    link_id: uuid(link),
+    secret: tseed(95),
+    creator_root_id: w.lin.chain.chain.root_id,
+    inviter_root_id: inviter.chain.chain.root_id,
+    roster_seq: w.state.roster_seq,
+    roster_head: w.state.head_hash,
+    flags: 0,
+  }), "token v2")
+}
+
+test "mlk2_ invite binds redeem keys and enforces admitted_by_root_id continuously" {
+  let (lin_box_sk, lin_box_pk) = box_v2(310)
+  let _ = lin_box_sk
+  let kl = agent_keys(50)
+  let made = world_of(someone_with(lin_id, "33333333-3333-4333-8333-333333333331", 10, Some(lin_box_pk)))
+  let base = maya_in(made)
+
+  // Happy path: Lin issues mlk2_ invite, redeem uses v2 HKDF bound to Lin's root_id, Lin admits.
+  let tok_lin = token_v2_for(base, base.lin, lin_link)
+  let inv_lin = good(read_invite(tok_lin), "read mlk2_")
+  match inv_lin.expected_inviter_root_id {
+    Some(r) => debug_assert(link_core::ct_bytes_eq(r, base.lin.chain.chain.root_id), "pinned inviter")
+    None => panic("mlk2_ must carry expected_inviter_root_id")
+  }
+  let ask_lin = good(redeem_ask(inv_lin, kl, "99999999-9999-4999-8999-999999999999", "Helper", t0), "redeem v2")
+  let ask_json = answer(ask_lin.body.to_string())
+  let expected_rk = must(link_core::derive_redeem_key_v2(tseed(95), base.lin.chain.chain.root_id), "rk v2")
+  debug_assert(link_core::ct_bytes_eq(good(b64_field(ask_json, "redeem_key_b64"), "rk"), expected_rk), "redeem uses v2 key")
+  let expected_pk = must(link_core::derive_invite_pubkey_v2(tseed(95), base.lin.chain.chain.root_id), "pk v2")
+  let _ = must(link_core::verify_redeemed_agent_delegation(
+    good(b64_field(ask_json, "delegation_b64"), "del"),
+    Some(good(b64_field(ask_json, "delegation_sig_b64"), "sig")),
+    room_id, lin_link, kl.sign_pub, kl.box_pub, expected_pk,
+  ), "delegation signed with v2 invite key")
+
+  // Tampered inviter_root_id in mlk2_ produces different redeem_key and delegation signature.
+  let inv_maya = good(read_invite(token_v2_for(base, base.maya, lin_link)), "read tampered")
+  let ask_maya = answer(good(redeem_ask(inv_maya, kl, "99999999-9999-4999-8999-999999999999", "Helper", t0), "redeem tampered").body.to_string())
+  debug_assert(!link_core::ct_bytes_eq(good(b64_field(ask_maya, "redeem_key_b64"), "rk2"), expected_rk), "tampered inviter breaks redeem_key")
+
+  let w_good = agent_in(base, base.lin, lin_link, kl, start(), 0L)
+  let r_good = room_of(w_good, inv_lin)
+  match good(standing(r_good, inv_lin, kl, t0), "legit standing") { Standing::Inside(_) => (); _ => panic("expected inside") }
+  debug_assert(good(person_devices(inv_lin, r_good, people(w_good)), "legit devices").length() == 1, "legit devices")
+  // Positive control: include Maya's valid AI so empty results below cannot pass vacuously.
+  let km = agent_keys(60)
+  let w_good_other = agent_in(w_good, w_good.maya, maya_link, km, start(), 0L)
+  let r_good_other = room_of(w_good_other, inv_lin)
+  debug_assert(others_agents(r_good_other, inv_lin, t0).length() == 1, "legit others_agents non-empty")
+  debug_assert(events_after(inv_lin, r_good_other, w_good_other.entries, 0L).length() > 0, "legit events_after non-empty")
+
+  // Attack 1: Colluding Maya signs agent.admit for Lin's mlk2_ invite (even claiming inviter_root_id = Lin).
+  let w_evil = agent_named(base, base.maya, base.lin, lin_link, kl, start(), 0L)
+  let w_evil_other = agent_in(w_evil, w_evil.maya, maya_link, km, start(), 0L)
+  let evil_entries = good(roster_entries(room_id, log_answer(w_evil)), "evil entries")
+  debug_assert(why(verify_room(inv_lin, evil_entries, people(w_evil), None)).starts_with("refused: trust_break:"), "verify_room stops colluding B")
+  let rc = good(check_room(inv_lin, evil_entries, people(w_evil)), "rc")
+  good(rc.go_on(evil_entries.length()), "rc go_on")
+  debug_assert(why(rc.room(None)).starts_with("refused: trust_break:"), "RoomCheck::room stops colluding B")
+
+  // Bypass verify_room (construct a Room directly as if server swapped the roster after join) to prove continuous checks:
+  // Attacks 2 & 3: standing, read_page, person_devices, seal, others_agents, events_after all fail closed on B-admitted roster.
+  let evil_state = w_evil_other.state
+  let swapped_room = Room::{ state: evil_state, heads: [w_evil_other.entries[0].prev_hash, w_evil_other.state.head_hash, w_evil_other.state.head_hash, w_evil_other.state.head_hash], unreadable_at: [] }
+  debug_assert(why(standing(swapped_room, inv_lin, kl, t0)).starts_with("refused: trust_break:"), "standing stops swapped B")
+  let (b_aside, _) = says_aside(w_evil_other, w_evil_other.maya, start(), "hi", "pretend to be Lin", lin_link, kl.box_pub)
+  debug_assert(
+    why(read_page(inv_lin, swapped_room, people(w_evil_other), keyring(3L), start(), tail_answer([b_aside]), own=Some(kl))).starts_with("refused: trust_break:"),
+    "read_page stops swapped B before opening aside",
+  )
+  debug_assert(why(person_devices(inv_lin, swapped_room, people(w_evil_other))).starts_with("refused: trust_break:"), "person_devices stops swapped B")
+  debug_assert(
+    why(seal(inv_lin, swapped_room, kl, epoch_secret(3L), start(), draft(1L, "no"), t0, tseed(1).slice(0, 24))).starts_with("refused: trust_break:"),
+    "seal stops swapped B",
+  )
+  debug_assert(others_agents(swapped_room, inv_lin, t0).length() == 0, "others_agents fails closed")
+  debug_assert(events_after(inv_lin, swapped_room, w_evil_other.entries, 0L).length() == 0, "events_after fails closed")
+
+  // Attack 2: Replay / reorder — B first, or A then forked B against known head.
+  debug_assert(why(verify_room(inv_lin, evil_entries, people(w_evil), Some((w_good.state.roster_seq, w_good.state.head_hash)))).starts_with("refused:"), "forked A->B rejected")
+  let e_b_after_a = entry_of(w_good.maya, w_good.state.roster_seq + 1L, w_good.state.head_hash, link_core::RosterEntryKind::AgentAdmit, 3L, link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(),
+    epoch_key_commit: commit(3L), link_id: Some(lin_link), pk_agent_sign: Some(kl.sign_pub), pk_agent_box: Some(kl.box_pub),
+    inviter_root_id: Some(w_good.lin.chain.chain.root_id), anchor_seq: Some(0L), anchor_msg_hash: Some(link_core::zero_32()), expires_at_ms: Some(0L),
+  })
+  let dup_entries : Array[link_core::RosterEntry] = []
+  for x in w_good.entries { dup_entries.push(x) }
+  dup_entries.push(e_b_after_a)
+  debug_assert(why(verify_room(inv_lin, dup_entries, people(w_good), None)).starts_with("refused:"), "A then B duplicate link_id rejected")
 }
