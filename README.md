@@ -4,13 +4,13 @@ Client libraries, native keystore bridge, UI packages, and deterministic protoco
 
 ## Packages
 
-- `packages/link_core` — Pure cryptographic protocol core (personal key chain, signed roster chains, HPKE epoch boxes, envelopes, tokens, HTTP PoP, approval hashes, CPace pairing, and grant validation).
+- `packages/link_core` — Pure cryptographic protocol core (personal key chain, signed roster chains, HPKE epoch boxes of suite 1 (X25519) and suite 2 (X-Wing: ML-KEM-768 with X25519, against an attacker with a quantum computer), envelopes, tokens, HTTP PoP, approval hashes, CPace pairing, and grant validation).
 - `packages/link_agent` — An agent's side of a room as pure logic: using an invite, signed requests, the checked room log, reading and sending. The caller brings the network, clock, randomness and storage.
 - `packages/link_transport` — Pure-Pion RFC 6455 WebSocket transport client for `/v1/ws` and `/v2/ws`.
 - `packages/link_keystore` — Native hardware P-256 user-presence bridge for macOS, iOS, Android, Windows, and Linux, plus Android QR decoding via vendored `quirc`. Also the system store for the keys that seal local files; on Linux such a key is only a `0600` file.
 - `packages/link_runtime` — Client runtime loops, local state (`0600`; identity, chat keys, invites, friends, the list of chats, messages and names are sealed), WebSocket synchronization, and pairing orchestration.
 - `packages/link_ui` — Desktop and mobile UI components, worker command/event wire descriptors, QR rendering, and snapshot models.
-- `vectors/protocol_vectors.json` — Deterministic fictional test vectors for protocol version 1.1 (`suite_id = 1`). `link_runtime` tests its `join_link`, `join_text`, `join_name`, `shown_names` and `message_text`.
+- `vectors/protocol_vectors.json` — Deterministic fictional test vectors for protocol version 1.1 (`suite_id = 1`; those of suite 2 are in `packages/link_core/suite2_test.pion`). `link_runtime` tests its `join_link`, `join_text`, `join_name`, `shown_names` and `message_text`.
 
 ## Build and Test
 

@@ -1,0 +1,900 @@
+// Standalone app behavior: app version display, live OS dark-mode follow with manual override,
+// PasteJoinLink entry & dispatch, how my AI is called and their link sent, verbatim 5-language
+// `#16410` rules with stdin-only command, and regression test for mobile fresh-draft link copy.
+
+import "signals"
+import "ui"
+import "view"
+
+fn sa_host(
+  embedded~ : Bool = false,
+  dark~ : Option[() -> Bool] = None,
+  app_version~ : Option[String] = None,
+  share~ : Option[(String) -> Bool] = None,
+) -> LinkPluginHost {
+  LinkPluginHost::{
+    ..standalone_plugin_host("https://relay.example", fn() { () }, fn(_t : String) { () }, fn(_u : String) { () }),
+    embedded_in_monoid: embedded,
+    dark_mode: dark,
+    app_version: app_version,
+    on_share_link: share,
+  }
+}
+
+fn sa_temp_link(like : ActiveLink, cid : String, exp_ms : Int64, state : AgentState) -> ActiveLink {
+  ActiveLink::{
+    ..like,
+    link_id: "lnk-temp-1",
+    channel_id: cid,
+    channel_name: "",
+    is_app_link: false,
+    state: state,
+    expires_at_ms: exp_ms,
+    agent_label: "AI",
+    link_mode: LinkMode::Temporary,
+    owner_is_me: true,
+    may_remove: true,
+    owner: Who::myself(),
+  }
+}
+
+test "standalone app_version renders in AccountPopover only when non-empty" {
+  for phone in [true, false] {
+    for case in [(Some("0.1.0"), true), (None, false), (Some("   "), false)] {
+      let worker = ui::Worker::inline(handle_cmd_pure)
+      let host = sa_host(app_version=case.0)
+      let snap = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          if phone {
+            build_mobile_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+          } else {
+            build_desktop_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+          }
+        },
+        w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+      )
+      t.frame(ms=400.0)
+      let on = (if phone { "phone" } else { "desktop" }) + " " + case.0.unwrap_or("<none>")
+      ts_must(t, say_version("0.1.0"), case.1, on)
+      worker.close()
+      t.dispose()
+    }
+  }
+}
+
+test "standalone dark_mode follows OS changes and allows manual toggle while embedded stays locked" {
+  for phone in [true, false] {
+    let os_dark = signals::signal(false)
+    let worker = ui::Worker::inline(handle_cmd_pure)
+    let snap = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let host = sa_host(embedded=false, dark=Some(fn() { os_dark.get() }))
+        if phone {
+          build_mobile_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+        } else {
+          build_desktop_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+        }
+      },
+      w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+    )
+    t.frame(ms=400.0)
+    let on = if phone { "phone" } else { "desktop" }
+    debug_assert(t.all(view::Role::Button, label=say_to_dark()).length() == 1, "starts light, " + on)
+
+    // Manual override to dark sticks even when OS stays light.
+    t.click(view::Role::Button, label=say_to_dark())
+    t.frame(ms=400.0)
+    debug_assert(t.all(view::Role::Button, label=say_to_light()).length() == 1, "manual dark works, " + on)
+
+    // OS flip back to dark then light drives standalone appearance again.
+    os_dark.set(true)
+    t.frame(ms=400.0)
+    debug_assert(t.all(view::Role::Button, label=say_to_light()).length() == 1, "follows OS dark, " + on)
+    os_dark.set(false)
+    t.frame(ms=400.0)
+    debug_assert(t.all(view::Role::Button, label=say_to_dark()).length() == 1, "follows OS light, " + on)
+    worker.close()
+    t.dispose()
+  }
+
+  // Embedded mode strictly locks to host dark_mode signal and renders no manual override button.
+  for phone in [true, false] {
+    let os_dark = signals::signal(false)
+    let worker = ui::Worker::inline(handle_cmd_pure)
+    let snap = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        let host = sa_host(embedded=true, dark=Some(fn() { os_dark.get() }))
+        if phone {
+          build_mobile_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+        } else {
+          build_desktop_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+        }
+      },
+      w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+    )
+    t.frame(ms=400.0)
+    let on = if phone { "embedded phone" } else { "embedded desktop" }
+    let light_ground = find_largest_ground(t)
+    debug_assert(t.all(view::Role::Button, label=say_to_dark()).length() == 0, "no manual toggle, " + on)
+    os_dark.set(true)
+    t.frame(ms=400.0)
+    let dark_ground = find_largest_ground(t)
+    debug_assert(dark_ground != light_ground, "embedded follows host dark, " + on)
+    worker.close()
+    t.dispose()
+  }
+}
+
+test "PasteJoinLink entry is standalone-only and dispatches Cmd::OpenLink" {
+  let join_url = "https://app.monoid.build/join#example-token"
+  for phone in [true, false] {
+    for embedded in [false, true] {
+      let asked : signals::Ref[Array[String]] = signals::ref_new([])
+      let worker = ui::Worker::inline(fn(cmd : Cmd, _emit : (Ev) -> Unit) -> Unit {
+        match cmd {
+          Cmd::OpenLink(url) => asked.v.push(url)
+          _ => ()
+        }
+      })
+      let base = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+      let snap = UiSnapshot::{ ..base, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+      let t = ui::Tester::tree(
+        fn(root : view::View) -> Unit {
+          let host = sa_host(embedded=embedded)
+          if phone {
+            build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=host)
+          } else {
+            build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=host)
+          }
+        },
+        w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+      )
+      t.frame(ms=400.0)
+      let on = (if phone { "phone" } else { "desktop" }) + (if embedded { " embedded" } else { " standalone" })
+      // (a phone's app has it in Monoid too: a link that was sent there is opened by it)
+      let has = phone || !embedded
+      ts_must(t, say_open_link(), has, on)
+      if has {
+        t.click(view::Role::Button, label=say_open_link())
+        t.frame(ms=400.0)
+        ts_must(t, say_paste_link_hint(), true, on)
+        t.click(view::Role::TextField, label=say_paste_link_hint())
+        t.type_text(join_url)
+        t.frame(ms=200.0)
+        t.click(view::Role::Button, label=say_open_link_btn())
+        t.frame(ms=400.0)
+        debug_assert(asked.v.length() == 1 && asked.v[0] == join_url, "dispatched OpenLink, " + on)
+      }
+      worker.close()
+      t.dispose()
+    }
+  }
+}
+
+test "standalone desktop copy-for-my-AI re-copies without re-issuing, resets on expiry, and flips to in" {
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let start_calls = signals::ref_new(0)
+  let clock_ms = signals::ref_new(1000000L)
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChatFor(_, true, _) => start_calls.v = start_calls.v + 1
+      _ => ()
+    }
+  })
+  let base = demo_snapshot()
+  let snap = UiSnapshot::{ ..base, now_ms: clock_ms.v, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=sa_host(), now_ms_fn=fn() { clock_ms.v })
+    },
+    w=1280.0, h=820.0, platform=0, theme=ui::Theme::light,
+  )
+  t.frame(ms=400.0)
+  ts_must(t, say_copy_for_my_ai(), true, "desktop copy button")
+  ts_must(t, say_paste_to_ai_hint(), true, "desktop hint")
+
+  // First click starts an elsewhere (persistent AI, 24h unused-invite withdrawal, stdin-only) invite.
+  t.click(view::Role::Button, label=say_copy_for_my_ai())
+  t.frame(ms=400.0)
+  debug_assert(start_calls.v == 1, "first click issues invite")
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+  let stdin_cmd = "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\nmlk1_fake\nMONOID_LINK_INVITE"
+  let exp1 = 1000000L + STANDALONE_AI_INVITE_TTL_MS
+  // Seed an unrelated expiring invite from another chat to prove AiStep::Elsewhere carries its own expiry.
+  emit(Ev::HydrateLink(sa_temp_link(base.links[0], "ch-other", 1000000L + 60000L, AgentState::WaitingRedeem)))
+  emit(Ev::AiStepChanged(AiStep::Elsewhere("", stdin_cmd, "lnk-sa-1", exp1)))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  t.frame(ms=400.0)
+  debug_assert(t.clipboard().contains("<<'MONOID_LINK_INVITE'"), "clipboard holds stdin command")
+  debug_assert(t.clipboard().contains("只回应问到你的。"), "clipboard holds #16410 rules")
+  debug_assert(t.clipboard_writes() == 1, "copied once")
+  ts_must(t, say_copied(), true, "shows copied state")
+
+  // Past 1 hour (and past the unrelated chat's expiry), this invite is still valid and re-copies without re-issuing.
+  clock_ms.v = 1000000L + 3600000L + 1000L
+  emit(Ev::HydrateClock(clock_ms.v))
+  t.frame(ms=16.0)
+  t.frame(ms=400.0)
+  ts_must(t, say_copied(), true, "still copied past 1h and unaffected by other room link")
+  t.click(view::Role::Button, label=say_copied())
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(start_calls.v == 1, "re-copy does not call StartChat again")
+  debug_assert(t.clipboard_writes() == 2, "re-copy writes clipboard")
+
+  // Advancing past 24h expiry resets the button and allows issuing a new invite.
+  clock_ms.v = exp1 + 1L
+  emit(Ev::HydrateClock(clock_ms.v))
+  t.frame(ms=16.0)
+  t.frame(ms=400.0)
+  ts_must(t, say_copy_for_my_ai(), true, "expired invite resets button")
+  t.click(view::Role::Button, label=say_copy_for_my_ai())
+  t.frame(ms=400.0)
+  debug_assert(start_calls.v == 2, "post-expiry click issues new invite")
+  emit(Ev::AiStepChanged(AiStep::Elsewhere("", stdin_cmd, "lnk-sa-2", clock_ms.v + STANDALONE_AI_INVITE_TTL_MS)))
+  t.frame(ms=16.0)
+  t.frame(ms=400.0)
+
+  // Once the AI joins (persistent, expires_at_ms = 0L), it stays "已进来" past 1h and 24h.
+  emit(Ev::HydrateChannel(ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: "ch-sa-1", peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn }))
+  emit(Ev::HydrateLink(ActiveLink::{ ..sa_temp_link(base.links[0], "ch-sa-1", 0L, AgentState::Connected), link_mode: LinkMode::Persistent }))
+  emit(Ev::LinkReady("ch-sa-1", "https://app.monoid.build/join#example-room"))
+  emit(Ev::AiStepChanged(AiStep::Idle))
+  t.frame(ms=400.0)
+  ts_must(t, say_is_in(), true, "AI joined flips to 已进来")
+  clock_ms.v = clock_ms.v + STANDALONE_AI_INVITE_TTL_MS + 3600000L
+  emit(Ev::HydrateClock(clock_ms.v))
+  t.frame(ms=400.0)
+  ts_must(t, say_is_in(), true, "joined persistent AI stays 已进来 past 24h")
+
+  worker.close()
+  t.dispose()
+}
+
+test "where a phone can share, the words for my AI are sent and not copied, and the same words once more" {
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let shared : signals::Ref[Array[String]] = signals::ref_new([])
+  let start_calls = signals::ref_new(0)
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChatFor(_, true, _) => start_calls.v = start_calls.v + 1
+      _ => ()
+    }
+  })
+  let base = demo_mobile_snapshot()
+  let snap = UiSnapshot::{ ..base, now_ms: 1000000L, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+  let host = sa_host(share=Some(fn(txt : String) -> Bool { shared.v.push(txt); true }))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=host, now_ms_fn=fn() { 1000000L })
+    },
+    w=390.0, h=844.0, platform=1, theme=ui::Theme::light,
+  )
+  t.run_for(400.0)
+  debug_assert(t.all(view::Role::Button, label=say_bring_ai()).length() == 1 && t.all(view::Role::Button, label=say_send_link()).length() == 1, "one press for each of the two: " + lt_words(t))
+  t.click(view::Role::Button, label=say_bring_ai())
+  t.run_for(400.0)
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+  let stdin_cmd = "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\nmlk1_fake\nMONOID_LINK_INVITE"
+  emit(Ev::HydrateLink(sa_temp_link(base.links[0], "ch-mob-1", 4600000L, AgentState::WaitingRedeem)))
+  emit(Ev::AiStepChanged(AiStep::Elsewhere("", stdin_cmd, "lnk-mob-1", 1000000L + STANDALONE_AI_INVITE_TTL_MS)))
+  t.run_for(400.0)
+  debug_assert(shared.v.length() == 1 && shared.v[0].contains("<<'MONOID_LINK_INVITE'") && shared.v[0].contains("只回应问到你的。"), "the words are sent, with the rules in them")
+  debug_assert(t.clipboard_writes() == 0, "and what was on the clipboard is on it still")
+  t.click(view::Role::Button, label=say_bring_ai())
+  t.run_for(400.0)
+  debug_assert(shared.v.length() == 2 && shared.v[1] == shared.v[0] && start_calls.v == 1 && t.clipboard_writes() == 0, "once more, and none is asked for anew: \{shared.v.length()}, \{start_calls.v}")
+  worker.close()
+  t.dispose()
+}
+
+test "the clipboard holds one thing: once another is copied nothing says that the one before is on it" {
+  for phone in [true, false] {
+    let none : Option[(Ev) -> Unit] = None
+    let tell = signals::ref_new(none)
+    let links : Array[String] = []
+    let starts = signals::ref_new(0)
+    let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+      tell.v = Some(emit)
+      match cmd {
+        Cmd::StartChatFor(_, true, _) => starts.v = starts.v + 1
+        Cmd::StartChatLinkOnly(_, id, _) => links.push(id)
+        Cmd::LinkAgain(id) => emit(Ev::LinkReady(id, "https://link.example.com/join#k"))
+        _ => ()
+      }
+    })
+    let base = demo_mobile_snapshot()
+    let snap = UiSnapshot::{ ..base, now_ms: 1000000L, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        if phone { build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=sa_host(), now_ms_fn=fn() { 1000000L }) } else { build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=sa_host(), now_ms_fn=fn() { 1000000L }) }
+      },
+      w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+    )
+    t.run_for(400.0)
+    let press = fn(words : String) -> Unit { t.click(view::Role::Button, label=words); t.run_for(400.0) }
+    let say = fn(ev : Ev) -> Unit { match tell.v { Some(f) => f(ev); None => panic("the page has no worker") }; t.run_for(400.0) }
+    let links_press = fn() -> String { if !phone { say_copy_link() } else if links.length() == 0 { say_copy_link_for_them() } else { say_copy_link_again() } }
+    // (what is on the clipboard, and what the page says is)
+    let must = fn(ai : Bool, link : Bool, what : String) -> Unit {
+      let on = "\{what}, phone \{phone}"
+      // (what is said for a moment is the same word)
+      debug_assert(t.all(view::Role::Button, label=say_copied()).length() == (if ai { 1 } else { 0 }) && t.all(view::Role::Button, label=calls_mine(phone, true)).length() == (if ai { 0 } else { 1 }), "my AI's press, \{on}")
+      if phone {
+        // (the press for the link says itself what became of it)
+        debug_assert(t.all(view::Role::Button, label=say_copied_for_them()).length() == (if link { 1 } else { 0 }) && t.all(view::Role::Button, label=links_press()).length() == (if link { 0 } else { 1 }), "their link's press, \{on}: \{lt_words(t)}")
+      } else {
+        ts_must(t, link_copied_words(), link, on)
+        ts_must(t, say_comes_by_link(), !link, on)
+      }
+      if ai { debug_assert(t.clipboard().contains("MONOID_LINK_INVITE"), on) }
+      if link { debug_assert(t.clipboard() == "https://link.example.com/join#k", on) }
+    }
+    press(calls_mine(phone, true))
+    say(Ev::AiStepChanged(AiStep::Elsewhere("", "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\nmlk1_fake\nMONOID_LINK_INVITE", "lnk-1", 1000000L + STANDALONE_AI_INVITE_TTL_MS)))
+    must(true, false, "the words for my AI")
+    press(links_press())
+    say(Ev::HydrateChannel(ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: "ch-one", peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn }))
+    say(Ev::RoomTask("ch-one", say_no_task()))
+    say(Ev::LinkReadyFor(links[0], "ch-one", "https://link.example.com/join#k"))
+    must(false, true, "then the link")
+    press(calls_mine(phone, true))
+    must(true, false, "then the words again")
+    press(links_press())
+    must(false, true, "then the link again")
+    say(Ev::CopyToClipboard("something else"))
+    must(false, false, "then something else")
+    debug_assert(starts.v == 1 && links.length() == 1 && t.clipboard() == "something else" && t.clipboard_writes() == 5, "one chat, and each press copies, phone \{phone}: \{t.clipboard_writes()}")
+    worker.close()
+    t.dispose()
+  }
+}
+
+test "say_copy_ai_prompt says where to install from, how to join and to stay, with the #16410 rules, in 5 languages" {
+  debug_assert(LINK_CLI_INSTALL_URL == "https://github.com/AFK-surf/monoid/releases/tag/monoid-link-cli-v" + LINK_CLI_LEAST, "the page of the release")
+  let cmd = "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\nmlk1_fake\nMONOID_LINK_INVITE"
+  let cases = [
+    ("zh", "只回应问到你的。", "monoid.link / Monoid 自己的数据目录", "我直接交代你的事，不受第 2、3 条限制。"),
+    ("zh-TW", "只回應問到你的。", "monoid.link / Monoid 自己的資料目錄", "我直接交代你的事，不受第 2、3 條限制。"),
+    ("en", "Answer only what is asked of you.", "monoid.link / Monoid's own data directory", "What I ask of you directly is not limited by 2 and 3."),
+    ("ja", "あなたに聞かれたことだけに答えてください。", "monoid.link / Monoid 自身のデータフォルダ", "私が直接頼んだことには、2 と 3 は当てはまりません。"),
+    ("ko", "당신에게 물은 것에만 답하세요.", "monoid.link / Monoid 자체의 데이터 폴더", "내가 직접 시킨 일에는 2번과 3번이 적용되지 않습니다."),
+  ]
+  for c in cases {
+    set_language(c.0)
+    let prompt = say_copy_ai_prompt(cmd)
+    debug_assert(prompt.contains(cmd), "stdin block kept in " + c.0)
+    debug_assert(!prompt.contains("join mlk1_"), "no token in argv in " + c.0)
+    debug_assert(prompt.contains(c.1), "rule header in " + c.0)
+    debug_assert(prompt.contains(c.2), "data directory rule in " + c.0)
+    debug_assert(prompt.contains(c.3), "owner exception in " + c.0)
+    debug_assert(prompt.contains("「你的主人」"), "how to know its person, as the tool puts it, in " + c.0)
+    debug_assert(prompt.contains("monoid-link --version") && prompt.contains(LINK_CLI_LEAST), "an old one is replaced, in " + c.0)
+    debug_assert(!prompt.contains("Windows"), "the page of the release has it for Windows too, in " + c.0)
+    let lines = prompt.split("\n")
+    let first = fn(words : String) -> Int { for i in 0..<lines.length() { if lines[i].contains(words) { return i } }; -1 }
+    // (in the order they are done, each once)
+    let order = [first("monoid.link"), first(LINK_CLI_INSTALL_URL), first("<<'MONOID_LINK_INVITE'"), first("monoid-link skill"), first(c.1)]
+    for i in 0..<order.length() { debug_assert(order[i] == [0, 1, 3, 6, 8][i], "line \{i} of what is to be done, in \{c.0}: \{order[i]}") }
+    for open in ["待补", "待補", "TBD", "未定", "추후"] { debug_assert(!prompt.contains(open), "nothing left open in " + c.0) }
+  }
+  set_language("zh")
+}
+
+test "a link made before anything was said says nothing, in whichever language it was made" {
+  for lang in ["zh", "zh-TW", "en", "ja", "ko"] {
+    set_language(lang)
+    for task in nothing_said { debug_assert(said_task(task) == "", "\{lang}: \{task}") }
+    debug_assert(said_task(say_no_task()) == "" && said_task("check rows") == "check rows", lang)
+  }
+  set_language("zh")
+}
+
+test "mobile fresh draft card receives and copies join link (monoid-link#119 regression)" {
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let asked : signals::Ref[Array[String]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChatLinkOnly(_, id, _) => asked.v.push(id)
+      Cmd::LinkAgain(id) => asked.v.push("again " + id)
+      _ => ()
+    }
+  })
+  let base = demo_mobile_snapshot()
+  let snap = UiSnapshot::{ ..base, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+  let copied : signals::Ref[Array[String]] = signals::ref_new([])
+  let host = LinkPluginHost::{
+    ..sa_host(embedded=true),
+    on_copy_text: fn(txt : String) { copied.v.push(txt) },
+  }
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=host)
+    },
+    w=390.0, h=844.0, platform=1, theme=ui::Theme::light,
+  )
+  t.frame(ms=400.0)
+  // One press makes the chat and has its link, with my AI on its way in.
+  t.click(view::Role::Button, label=say_copy_link_for_them())
+  t.run_for(200.0)
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+  let cid = "ch-fresh-119"
+  let join_url = "https://app.monoid.build/join#fresh-119"
+  emit(Ev::HydrateChannel(ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: cid, peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn }))
+  emit(Ev::HydrateLink(ActiveLink::{ ..sa_temp_link(base.links[0], cid, 0L, AgentState::Connected), link_mode: LinkMode::Persistent }))
+  emit(Ev::RoomTask(cid, say_no_task()))
+  // (a link that comes with my AI is not the one they pressed for)
+  emit(Ev::LinkReady(cid, join_url + "-ai"))
+  emit(Ev::AiStepChanged(AiStep::Idle))
+  t.run_for(400.0)
+  debug_assert(copied.v.length() == 0 && asked.v.length() == 1, "nothing is copied but what was asked for: \{copied.v.length()}, \{asked.v.length()}")
+  emit(Ev::LinkReadyFor(asked.v[0], cid, join_url))
+  t.run_for(400.0)
+  debug_assert(copied.v.length() == 1 && copied.v[0] == join_url, "it is copied as it comes: \{copied.v.length()}")
+  // Once more, on the page of the chat that was made: it is asked for by that chat.
+  t.click(view::Role::Button, label=say_copied_for_them())
+  t.run_for(200.0)
+  debug_assert(asked.v.length() == 2 && asked.v[1] == "again " + cid, "asked for anew, of that chat")
+  emit(Ev::LinkReady(cid, join_url + "-2"))
+  t.run_for(400.0)
+  debug_assert(copied.v.length() == 2 && copied.v[1] == join_url + "-2", "and copied")
+  worker.close()
+  t.dispose()
+}
+
+test "the link may be sent before my AI is in, on a page of its own and in Monoid" {
+  // 1. A phone of its own: either may be pressed first, and the words given for my AI outlive the chat being made.
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let link_reqs : signals::Ref[Array[String]] = signals::ref_new([])
+  let link_cards : signals::Ref[Array[String]] = signals::ref_new([])
+  let ai_cards : signals::Ref[Array[String]] = signals::ref_new([])
+  let shared : signals::Ref[Array[String]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChatFor(_, true, card_id) => ai_cards.v.push(card_id)
+      Cmd::StartChatLinkOnly(_, req_id, card_id) => {
+        link_reqs.v.push(req_id)
+        link_cards.v.push(card_id)
+      }
+      _ => ()
+    }
+  })
+  let base = demo_mobile_snapshot()
+  let snap = UiSnapshot::{ ..base, is_guest: true, now_ms: 1000000L, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+  let host = sa_host(share=Some(fn(txt : String) -> Bool { shared.v.push(txt); true }))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=host, now_ms_fn=fn() { 1000000L })
+    },
+    w=390.0, h=844.0, platform=1, theme=ui::Theme::light,
+  )
+  t.frame(ms=400.0)
+  ts_must(t, say_bring_ai(), true, "my AI may be called")
+  ts_must(t, say_send_link(), true, "and the link sent, before it is in")
+  // (where it is all kept is told with my own things, not on the way)
+  for words in [say_local_only_phone(), say_both_keep(), say_guest_both_keep()] { ts_must(t, words, false, "a phone's first page") }
+
+  // First the words for my AI, then the link before it is in.
+  t.click(view::Role::Button, label=say_bring_ai())
+  t.frame(ms=200.0)
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+  let stdin_cmd = "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\nmlk1_fake\nMONOID_LINK_INVITE"
+  let cid = "ch-link-first"
+  // (the chat they bring it into is known before the words are)
+  emit(Ev::HydrateLink(ActiveLink::{ ..sa_temp_link(base.links[0], cid, 0L, AgentState::WaitingRedeem), link_id: "lnk-pre-1" }))
+  emit(Ev::AiStepChanged(AiStep::Elsewhere("", stdin_cmd, "lnk-pre-1", 1000000L + STANDALONE_AI_INVITE_TTL_MS)))
+  t.frame(ms=200.0)
+  debug_assert(shared.v.length() == 1, "AI prompt shared first")
+
+  t.click(view::Role::Button, label=say_send_link())
+  t.frame(ms=200.0)
+  debug_assert(link_reqs.v.length() == 1 && link_reqs.v[0] != "", "StartChatLinkOnly dispatched with req_id")
+  debug_assert(ai_cards.v.length() == 1 && link_cards.v.length() == 1 && ai_cards.v[0] != "" && ai_cards.v[0] == link_cards.v[0], "same card shares card_id between StartChatFor and StartChatLinkOnly")
+  let req_id = link_reqs.v[0]
+  // Uncorrelated LinkReady from another chat's sync and a mismatched req_id must NOT be shared.
+  emit(Ev::LinkReady("ch-other-sync", "https://app.monoid.build/join#other-room"))
+  emit(Ev::LinkReadyFor("wrong-req", "ch-wrong", "https://app.monoid.build/join#wrong-room"))
+  t.frame(ms=200.0)
+  debug_assert(shared.v.length() == 1, "unrelated LinkReady and wrong req_id are ignored")
+  let join_url = "https://app.monoid.build/join#link-first"
+  emit(Ev::HydrateChannel(ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: cid, peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn }))
+  emit(Ev::RoomTask(cid, say_no_task()))
+  emit(Ev::LinkReadyFor(req_id, cid, join_url))
+  t.frame(ms=400.0)
+  debug_assert(shared.v.length() == 2 && shared.v[1] == join_url, "matching LinkReadyFor immediately shared")
+  // (the words given for my AI are good still, on the page of the chat that was made: their invite is of that)
+  t.click(view::Role::Button, label=say_bring_ai())
+  t.frame(ms=400.0)
+  debug_assert(shared.v.length() == 3 && shared.v[2] == shared.v[0] && ai_cards.v.length() == 1, "the same words once more: \{shared.v.length()}, \{ai_cards.v.length()}")
+  worker.close()
+  t.dispose()
+
+  // 2. Desktop standalone: home shows desktop local-only line, enabled "复制链接", and rotates card_id on New chat.
+  let d_cards : signals::Ref[Array[String]] = signals::ref_new([])
+  let d_worker = ui::Worker::inline(fn(cmd : Cmd, _emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::StartChatLinkOnly(_, _, card_id) => d_cards.v.push(card_id)
+      _ => ()
+    }
+  })
+  let d_base = demo_snapshot()
+  let d_snap = UiSnapshot::{ ..d_base, is_guest: true, onboarding: OnboardingState::{ ..d_base.onboarding, channels: [] }, messages: [], links: [] }
+  let dt = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, d_worker, initial_snapshot=d_snap, plugin_host=sa_host())
+    },
+    w=1280.0, h=820.0, platform=0, theme=ui::Theme::light,
+  )
+  dt.frame(ms=400.0)
+  ts_must(dt, say_local_only_device(), true, "guest desktop home shows local-only line")
+  ts_must(dt, say_both_keep(), false, "guest desktop home does not stack both-keep")
+  dt.click(view::Role::Button, label=say_copy_link())
+  dt.frame(ms=200.0)
+  debug_assert(d_cards.v.length() == 1 && d_cards.v[0] != "", "desktop standalone dispatches StartChatLinkOnly with card_id")
+  // Clicking New chat rotates card_id so a second chat never reuses the first one.
+  dt.click(view::Role::Button, label=say_new_chat())
+  dt.frame(ms=200.0)
+  dt.click(view::Role::Button, label=say_copy_link())
+  dt.frame(ms=200.0)
+  debug_assert(d_cards.v.length() == 2 && d_cards.v[1] != "" && d_cards.v[1] != d_cards.v[0], "desktop New chat rotates card_id")
+  d_worker.close()
+  dt.dispose()
+
+  // 3. Monoid (embedded): the same, and home still shows both-keep.
+  let m_calls = signals::ref_new(0)
+  let m_worker = ui::Worker::inline(fn(cmd : Cmd, _emit : (Ev) -> Unit) -> Unit {
+    match cmd {
+      Cmd::StartChatLinkOnly(_, _, _) => m_calls.v = m_calls.v + 1
+      _ => ()
+    }
+  })
+  let m_snap = UiSnapshot::{ ..d_base, is_guest: false, onboarding: OnboardingState::{ ..d_base.onboarding, channels: [] }, messages: [], links: [] }
+  let mt = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_desktop_view(root, m_worker, initial_snapshot=m_snap, plugin_host=sa_host(embedded=true))
+    },
+    w=1280.0, h=820.0, platform=0, theme=ui::Theme::light,
+  )
+  mt.frame(ms=400.0)
+  ts_must(mt, say_both_keep(), true, "Monoid home keeps both-keep")
+  ts_must(mt, say_local_only_device(), false, "Monoid home hides local-only line")
+  mt.click(view::Role::Button, label=say_copy_link())
+  mt.frame(ms=200.0)
+  debug_assert(m_calls.v == 1, "in Monoid the link comes before my AI too")
+  m_worker.close()
+  mt.dispose()
+}
+
+test "standalone mobile reverse order: link first then AI delivers both for the same chat" {
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let link_reqs : signals::Ref[Array[String]] = signals::ref_new([])
+  let link_cards : signals::Ref[Array[String]] = signals::ref_new([])
+  let ai_cards : signals::Ref[Array[String]] = signals::ref_new([])
+  let shared : signals::Ref[Array[String]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChatLinkOnly(_, req_id, card_id) => {
+        link_reqs.v.push(req_id)
+        link_cards.v.push(card_id)
+      }
+      Cmd::StartChatFor(_, true, card_id) => ai_cards.v.push(card_id)
+      _ => ()
+    }
+  })
+  let base = demo_mobile_snapshot()
+  let snap = UiSnapshot::{ ..base, is_guest: true, now_ms: 1000000L, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+  let host = sa_host(share=Some(fn(txt : String) -> Bool { shared.v.push(txt); true }))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=host, now_ms_fn=fn() { 1000000L })
+    },
+    w=390.0, h=844.0, platform=1, theme=ui::Theme::light,
+  )
+  t.frame(ms=400.0)
+  // The link first, and my AI before that is there.
+  t.click(view::Role::Button, label=say_send_link())
+  t.click(view::Role::Button, label=say_bring_ai())
+  t.frame(ms=100.0)
+  debug_assert(link_reqs.v.length() == 1 && ai_cards.v.length() == 1, "both commands dispatched")
+  debug_assert(link_cards.v[0] != "" && link_cards.v[0] == ai_cards.v[0], "reverse order shares card_id")
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+  let cid = "ch-reverse-1"
+  let join_url = "https://app.monoid.build/join#reverse-1"
+  emit(Ev::HydrateChannel(ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: cid, peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn }))
+  emit(Ev::RoomTask(cid, say_no_task()))
+  // Link returns BEFORE AiStep::Elsewhere.
+  emit(Ev::LinkReadyFor(link_reqs.v[0], cid, join_url))
+  t.frame(ms=100.0)
+  debug_assert(shared.v.length() == 1 && shared.v[0] == join_url, "join link shared first")
+  let stdin_cmd = "monoid-link room join --server https://relay.example <<'MONOID_LINK_INVITE'\nmlk1_fake\nMONOID_LINK_INVITE"
+  emit(Ev::AiStepChanged(AiStep::Elsewhere("", stdin_cmd, "lnk-rev-1", 1000000L + STANDALONE_AI_INVITE_TTL_MS)))
+  t.frame(ms=200.0)
+  debug_assert(shared.v.length() == 2 && shared.v[1].contains("<<'MONOID_LINK_INVITE'"), "AI prompt still delivered for the same chat")
+  worker.close()
+  t.dispose()
+}
+
+test "guest Me sheet hides recovery and sign-out, edits display name, and clears local chats" {
+  for phone in [true, false] {
+    let saved_names : signals::Ref[Array[String]] = signals::ref_new([])
+    let clear_calls : signals::Ref[Array[Bool]] = signals::ref_new([])
+    let switched : signals::Ref[Array[String]] = signals::ref_new([])
+    let none : Option[(Ev) -> Unit] = None
+    let tell = signals::ref_new(none)
+    let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+      tell.v = Some(emit)
+      match cmd {
+        Cmd::SetDisplayName(raw) => {
+          saved_names.v.push(raw)
+          handle_cmd_pure(cmd, emit)
+        }
+        Cmd::ClearLocalChats(force) => {
+          clear_calls.v.push(force)
+        }
+        Cmd::SwitchAccount(next) => {
+          switched.v.push(next)
+          handle_cmd_pure(cmd, emit)
+        }
+        _ => handle_cmd_pure(cmd, emit)
+      }
+    })
+    let base = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+    let snap = UiSnapshot::{ ..base, is_guest: true, onboarding: OnboardingState::{ ..base.onboarding, display_name: "小满" } }
+    let on = if phone { "phone" } else { "desktop" }
+    let t = ui::Tester::tree(
+      fn(root : view::View) -> Unit {
+        if phone {
+          build_mobile_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=sa_host())
+        } else {
+          build_desktop_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=sa_host())
+        }
+      },
+      w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+    )
+    t.frame(ms=400.0)
+    ts_must(t, say_me(), true, "guest sheet title is 我, " + on)
+    ts_must(t, say_my_account(), false, "no 我的账号 in guest sheet, " + on)
+    ts_must(t, say_recovery_code(), false, "no recovery code in guest sheet, " + on)
+    ts_must(t, say_sign_out(), false, "no sign out in guest sheet, " + on)
+    ts_must(t, say_clear_local_chats(), true, "clear local chats visible, " + on)
+    ts_must(t, say_to_dark(), true, "theme toggle stays visible, " + on)
+    ts_must(t, say_name_visible_hint(), true, "name visible hint shown, " + on)
+    debug_assert(t.all(view::Role::Button, label=say_save()).length() == 0, "Save hidden when name unchanged, " + on)
+
+    // Edit display name -> Save appears -> click saves and hides Save again.
+    t.click(view::Role::TextField, label=say_display_name())
+    t.clear()
+    t.type_text("苏明")
+    t.frame(ms=100.0)
+    debug_assert(t.all(view::Role::Button, label=say_save()).length() == 1, "Save shown after modifying name, " + on)
+    t.click(view::Role::Button, label=say_save())
+    t.frame(ms=400.0)
+    debug_assert(saved_names.v.length() == 1 && saved_names.v[0] == "苏明", "dispatched SetDisplayName, " + on)
+    ts_must(t, say_name_saved(), true, "shows saved toast, " + on)
+    debug_assert(t.all(view::Role::Button, label=say_save()).length() == 0, "Save hidden again after saving, " + on)
+
+    // Clear chats opens confirmation explaining unrecoverable local data and peer keeps copy, then dispatches ClearLocalChats(false).
+    t.click(view::Role::Button, label=say_clear_local_chats())
+    t.frame(ms=400.0)
+    ts_must(t, say_ask_clear_local_chats(), true, "confirm title shown, " + on)
+    ts_must(t, say_clear_local_chats_detail(0), true, "confirm detail shown, " + on)
+    debug_assert(say_clear_local_chats_detail(0).contains("对方那边的聊天还在"), "detail mentions peer copy stays")
+    t.click(view::Role::Button, label=say_clear())
+    t.frame(ms=400.0)
+    debug_assert(clear_calls.v.length() == 1 && !clear_calls.v[0], "confirm triggers ClearLocalChats(false), " + on)
+    debug_assert(switched.v.length() == 0, "confirm must NOT dispatch SwitchAccount, " + on)
+
+    // Failure while leaving opens blocked sheet with Retry and Clear anyway (no duplicated prefix in body).
+    debug_assert(!Notice::ClearChatsNotListed(Why::Offline).words().contains("还没清除："), "not-listed body has no repeated title prefix")
+    debug_assert(!Notice::ClearChatsNotLeft(1, Why::Offline).words().contains("还没清除："), "not-left body has no repeated title prefix")
+    let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+    emit(Ev::ClearChatsFailed(Notice::ClearChatsNotLeft(1, Why::Offline)))
+    t.frame(ms=400.0)
+    ts_must(t, say_clear_blocked_title(), true, "blocked title shown, " + on)
+    ts_must(t, say_retry(), true, "retry shown, " + on)
+    ts_must(t, say_clear_anyway(), true, "clear anyway shown, " + on)
+    t.click(view::Role::Button, label=say_retry())
+    t.frame(ms=200.0)
+    debug_assert(clear_calls.v.length() == 2 && !clear_calls.v[1], "retry triggers ClearLocalChats(false), " + on)
+    emit(Ev::ClearChatsFailed(Notice::ClearChatsNotLeft(1, Why::Offline)))
+    t.frame(ms=200.0)
+    t.click(view::Role::Button, label=say_clear_anyway())
+    t.frame(ms=200.0)
+    debug_assert(clear_calls.v.length() == 3 && clear_calls.v[2], "clear anyway triggers ClearLocalChats(true), " + on)
+
+    // Partial local deletion (dir_gone == false, or a browser that did not let go) must NOT show the cleared toast and offers Retry + Close.
+    for why in [Notice::ClearChatsNotDeleted, Notice::NotWiped] {
+      let asked = clear_calls.v.length()
+      emit(Ev::ClearChatsFailed(why))
+      t.frame(ms=400.0)
+      ts_must(t, say_clear_blocked_title(), true, "partial delete title shown, " + on)
+      ts_must(t, why.words(), true, "partial delete body shown, " + on)
+      ts_must(t, say_local_chats_cleared(), false, "partial delete must not claim cleared, " + on)
+      ts_must(t, say_clear_anyway(), false, "partial delete hides clear anyway, " + on)
+      ts_must(t, say_close(), true, "partial delete shows close, " + on)
+      t.click(view::Role::Button, label=say_retry())
+      t.frame(ms=200.0)
+      debug_assert(clear_calls.v.length() == asked + 1 && clear_calls.v[asked], "partial delete retry triggers local wipe retry, " + on)
+    }
+
+    // LocalChatsCleared returns to fresh guest home with zero chats.
+    emit(Ev::LocalChatsCleared)
+    t.frame(ms=400.0)
+    ts_must(t, say_local_chats_cleared(), true, "cleared notice shown, " + on)
+    if phone {
+      debug_assert(t.try_get(view::Role::Button, label=say_copy_link_for_them()).is_ok() && ts_shows(t, say_chat_first()), "back on the page of a new chat, " + on)
+    } else {
+      ts_must(t, say_local_only_device(), true, "returned to guest desktop home, " + on)
+    }
+
+    worker.close()
+    t.dispose()
+  }
+}
+
+test "clearing local chats forgets unsent drafts across all chats on desktop and mobile" {
+  let demo = demo_snapshot()
+  let guest_demo = UiSnapshot::{ ..demo, is_guest: true }
+  let (a, b) = draft_rooms(guest_demo)
+  for phone in [false, true] {
+    for partial in [false, true] {
+      let kept = PageKept::new()
+      let p = draft_page(phone, snap=guest_demo, kept=kept)
+      p.open(a.1)
+      p.write("half for a")
+      p.open(b.1)
+      p.write("half for b")
+      if partial {
+        (p.tell)(Ev::ClearChatsFailed(Notice::ClearChatsNotDeleted))
+      } else {
+        (p.tell)(Ev::LocalChatsCleared)
+      }
+      p.t.run_for(300.0)
+      debug_assert(kept.drafts.v.length() == 0, "phone \{phone} partial \{partial}: all kept drafts cleared")
+      if partial {
+        p.t.key(ui::key_escape)
+        p.t.run_for(300.0)
+      }
+      (p.tell)(Ev::HydrateGuestMode(true))
+      for ch in demo.onboarding.channels { (p.tell)(Ev::HydrateChannel(ch)) }
+      p.t.run_for(900.0)
+      for id in [a, b] {
+        p.t.click(view::Role::Button, label=id.1)
+        p.t.run_for(600.0)
+        debug_assert(p.field() == Some(""), "phone \{phone} partial \{partial}: no leftover draft in \{id.1}")
+        if phone {
+          p.t.click(view::Role::Button, label=say_back())
+          p.t.run_for(600.0)
+        }
+      }
+      p.t.dispose()
+    }
+  }
+}
+
+test "on a phone another chat is begun by the list while the first still waits, and has a link of its own" {
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let link_reqs : signals::Ref[Array[String]] = signals::ref_new([])
+  let link_cards : signals::Ref[Array[String]] = signals::ref_new([])
+  let shared : signals::Ref[Array[String]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChatLinkOnly(_, req_id, card_id) => {
+        link_reqs.v.push(req_id)
+        link_cards.v.push(card_id)
+      }
+      _ => ()
+    }
+  })
+  let base = demo_mobile_snapshot()
+  let snap = UiSnapshot::{ ..base, is_guest: true, now_ms: 1000000L, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+  let host = sa_host(share=Some(fn(txt : String) -> Bool { shared.v.push(txt); true }))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=host, now_ms_fn=fn() { 1000000L })
+    },
+    w=390.0, h=844.0, platform=1, theme=ui::Theme::light,
+  )
+  t.frame(ms=400.0)
+  debug_assert(t.all(view::Role::Button, label=say_back()).length() == 0, "nothing to go back to while there is no chat")
+
+  // First waiting chat.
+  t.click(view::Role::Button, label=say_send_link())
+  t.frame(ms=200.0)
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+  let ch1 = ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: "ch-wait-1", channel_name: say_new_chat(), peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn }
+  emit(Ev::HydrateChannel(ch1))
+  emit(Ev::RoomTask("ch-wait-1", say_no_task()))
+  emit(Ev::LinkReadyFor(link_reqs.v[0], "ch-wait-1", "https://app.monoid.build/join#wait-1"))
+  t.frame(ms=400.0)
+  // Another one while the first still waits: by the list, which has that one in it.
+  let rows = fn() -> Int { let mut n = 0; for b in t.all(view::Role::Button, label=say_new_chat()) { if b.rect.2 > 200.0 { n += 1 } }; n }
+  t.click(view::Role::Button, label=say_back())
+  t.run_for(700.0)
+  debug_assert(rows() == 1, "the first is in the list: \{rows()}")
+  to_new_chat(t, true)
+  debug_assert(ts_shows(t, say_chat_first()) && t.try_get(view::Role::Button, label=say_send_link()).is_ok(), "and the page is a new one's: " + lt_words(t))
+
+  // Second waiting chat gets a distinct card_id and keeps the first in list.
+  t.click(view::Role::Button, label=say_send_link())
+  t.frame(ms=200.0)
+  debug_assert(link_cards.v.length() == 2 && link_cards.v[1] != "" && link_cards.v[1] != link_cards.v[0], "second chat rotates card_id")
+  let ch2 = ChannelRecoverability::{ ..ch1, channel_id: "ch-wait-2" }
+  emit(Ev::HydrateChannel(ch2))
+  emit(Ev::RoomTask("ch-wait-2", say_no_task()))
+  emit(Ev::LinkReadyFor(link_reqs.v[1], "ch-wait-2", "https://app.monoid.build/join#wait-2"))
+  t.frame(ms=400.0)
+  debug_assert(shared.v.length() == 2 && shared.v[0] != shared.v[1], "a link of its own for each")
+  t.click(view::Role::Button, label=say_back())
+  t.run_for(700.0)
+  debug_assert(rows() == 2, "both are in the list: \{rows()}")
+
+  worker.close()
+  t.dispose()
+}
+
+test "in Monoid on a phone my AI is tried again for the same chat, and the next chat is another one" {
+  let none : Option[(Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let cards : signals::Ref[Array[String]] = signals::ref_new([])
+  let links : signals::Ref[Array[String]] = signals::ref_new([])
+  let link_cards : signals::Ref[Array[String]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      Cmd::StartChatLinkOnly(_, id, card_id) => { links.v.push(id); link_cards.v.push(card_id) }
+      Cmd::StartChatFor(_, false, card_id) => cards.v.push(card_id)
+      Cmd::StartChat(_, _) => panic("embedded UI should pass card_id via StartChatFor")
+      _ => ()
+    }
+  })
+  let base = demo_mobile_snapshot()
+  let snap = UiSnapshot::{ ..base, onboarding: OnboardingState::{ ..base.onboarding, channels: [] }, messages: [], links: [] }
+  let host = sa_host(embedded=true)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      build_mobile_view(root, worker, room_list_only=true, initial_snapshot=snap, plugin_host=host)
+    },
+    w=390.0, h=844.0, platform=1, theme=ui::Theme::light,
+  )
+  t.frame(ms=400.0)
+  t.click(view::Role::Button, label=say_copy_link_for_them())
+  t.frame(ms=200.0)
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit") }
+  debug_assert(cards.v.length() == 1 && cards.v[0] != "" && link_cards.v.length() == 1 && link_cards.v[0] == cards.v[0], "the link and my AI are of one chat")
+  // Failed start retry on the same card keeps the exact same card_id so runtime reuses the chat.
+  emit(Ev::AiStepChanged(AiStep::Failed(AiTrouble::Other, false)))
+  t.frame(ms=300.0)
+  t.click(view::Role::Button, label=say_try_again())
+  t.frame(ms=200.0)
+  debug_assert(cards.v.length() == 2 && cards.v[1] == cards.v[0], "retry reuses same card_id")
+  // Another chat, by the list, is another one's.
+  let ch1 = ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: "ch-emb-1", channel_name: say_new_chat(), peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true, people: ImmArray::new(), over: ChatEnd::GoesOn }
+  emit(Ev::HydrateChannel(ch1))
+  emit(Ev::RoomTask("ch-emb-1", say_no_task()))
+  emit(Ev::LinkReadyFor(links.v[0], "ch-emb-1", "https://app.monoid.build/join#emb-1"))
+  emit(Ev::AiStepChanged(AiStep::Idle))
+  t.run_for(400.0)
+  to_new_chat(t, true)
+  t.click(view::Role::Button, label=say_copy_link_for_them())
+  t.frame(ms=200.0)
+  debug_assert(cards.v.length() == 3 && cards.v[2] != "" && cards.v[2] != cards.v[0], "second chat gets a new card_id")
+  worker.close()
+  t.dispose()
+}

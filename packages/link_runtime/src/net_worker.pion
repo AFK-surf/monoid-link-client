@@ -501,15 +501,43 @@ fn over_of_fault_native(e : FetchOpError) -> link_ui::ChatEnd {
   }
 }
 
+/// Accept both suite 1 (32-byte X25519) and suite 2 (1216-byte X-Wing) box keys;
+/// any other length is from a suite this app does not know.
+fn check_box_key_native(pk_box : Option[Bytes]) -> Result[Unit, link_core::CoreError] {
+  match pk_box {
+    Some(k) => {
+      let _ = link_core::box_suite_of(k)?
+      Ok(())
+    }
+    None => Ok(())
+  }
+}
+
+fn identity_pk_device_box_native(id : json::Json) -> Bytes {
+  b64_decode_or_empty(id.get("device").unwrap_or(json::Json::null()).get_str("pk_device_box").unwrap_or(""))
+}
+
 fn unread_person_native(entries : Array[json::Json]) -> Option[FetchOpError] {
   unread_record_native(entries, "INVALID_KEYCHAIN", fn(raw : Bytes) -> Result[Unit, link_core::CoreError] {
-    match link_core::person_entry_from_cbor_bytes(raw) { Ok(_) => Ok(()); Err(e) => Err(e) }
+    let e = link_core::person_entry_from_cbor_bytes(raw)?
+    check_box_key_native(e.pk_backup_box)?
+    check_box_key_native(match e.device { Some(d) => Some(d.pk_device_box); None => None })
   })
+}
+
+/// Set when a newer version of the app wrote in the account's own keychain what this one cannot read or use. A recovery code
+/// would get nothing back here, and the record is no fault of the service's.
+fn own_keys_need_update_native(entries : Array[json::Json]) -> Option[IdentityFault] {
+  match unread_person_native(entries) {
+    Some(FetchOpError::NewerRecord(e)) => Some(identity_fault(.NeedsUpdate, e))
+    _ => None
+  }
 }
 
 fn unread_list_native(entries : Array[json::Json]) -> Option[FetchOpError] {
   unread_record_native(entries, "ROSTER_ALERT", fn(raw : Bytes) -> Result[Unit, link_core::CoreError] {
-    match link_core::roster_entry_from_cbor_bytes(raw) { Ok(_) => Ok(()); Err(e) => Err(e) }
+    let e = link_core::roster_entry_from_cbor_bytes(raw)?
+    check_box_key_native(e.payload.pk_agent_box)
   })
 }
 
@@ -571,6 +599,10 @@ fn fetch_verified_keychain_typed_native(
       }
     }
   }
+  match check_and_record_keychain_head_native(world, cfg.home_dir, target_user_id, entries, kc) {
+    Ok(_) => ()
+    Err(e) => return Err(FetchOpError::Integrity(e))
+  }
   Ok(kc)
 }
 
@@ -593,6 +625,58 @@ fn find_extra_pin_native(pins : Array[(String, String)], uid : String) -> String
     }
   }
   ""
+}
+
+fn replace_user_keychain_native(user_kcs : Array[(String, VerifiedKeychain)], uid : String, kc : VerifiedKeychain) -> Unit {
+  for i in 0..<user_kcs.length() {
+    if user_kcs[i].0 == uid {
+      user_kcs[i] = (uid, kc)
+      return ()
+    }
+  }
+}
+
+/// Update both `member_keychains` and `member_chains` inside a `VerifiedRoster` after our own
+/// keychain advances in-place so `dry_run_apply_roster_entry` accepts the new `actor_keychain_seq`.
+fn replace_roster_member_chain_native(roster : VerifiedRoster, uid : String, kc : VerifiedKeychain) -> VerifiedRoster {
+  let kcs = roster.member_keychains.copy()
+  replace_user_keychain_native(kcs, uid, kc)
+  let chains = roster.member_chains.copy()
+  for i in 0..<chains.length() {
+    if chains[i].user_id == uid && bytes_eq(chains[i].chain.root_id, kc.root_id) {
+      chains[i] = link_core::VerifiedMemberChain::{ user_id: uid, chain: kc.core_chain }
+      break
+    }
+  }
+  VerifiedRoster::{ ..roster, member_keychains: kcs, member_chains: chains }
+}
+
+fn find_own_keychain_native(roster : VerifiedRoster, uid : String) -> Option[VerifiedKeychain] {
+  for pair in roster.member_keychains {
+    if pair.0 == uid {
+      return Some(pair.1)
+    }
+  }
+  None
+}
+
+fn record_own_head_checked_native(
+  world : World,
+  home_dir : String,
+  user_id : String,
+  root_id_b64 : String,
+  head_seq : Int64,
+  head_hash_b64 : String,
+) -> Result[Unit, String] {
+  match record_own_keychain_head_native(world, home_dir, user_id, root_id_b64, head_seq, head_hash_b64) {
+    Ok(_) => Ok(())
+    Err(e) => if str_contains(e, "TRUST_BREAK") {
+      Err(e)
+    } else {
+      log_fault_native(world, "recording own keychain head", e)
+      Ok(())
+    }
+  }
 }
 
 fn find_keychain_head_seq_native(user_kcs : Array[(String, VerifiedKeychain)], uid : String) -> Result[Int64, String] {
@@ -685,6 +769,7 @@ fn fetch_channel_info_and_roster_once_native(
     let named : Array[String] = []
     let named_roots : Array[(String, Bytes)] = []
     let member_uids : Array[String] = []
+    let mut creator_entry_0 : Option[link_core::RosterEntry] = None
     let metas = info_j.get_array("members_meta").unwrap_or([])
     for mi in 0..<metas.length() {
       push_unique_str(member_uids, metas[mi].get_str("user_id").unwrap_or(""))
@@ -703,6 +788,7 @@ fn fetch_channel_info_and_roster_once_native(
         Err(e) => return Err(FetchOpError::BadRecord("ROSTER_ALERT: " + link_core::core_error_message(e)))
       }
       if i == 0 {
+        creator_entry_0 = Some(ce)
         match eff_creator_root {
           Some(er) => {
             if er.length() == 32 && !is_all_zero(er) && !bytes_eq(ce.actor_root_id, er) {
@@ -740,6 +826,7 @@ fn fetch_channel_info_and_roster_once_native(
           let pin_b64 = find_extra_pin_native(extra_user_pins, uid)
           let fetched = match fetch_verified_keychain_typed_native(world, cfg, uid, pin_b64) {
             Ok(k) => k
+            Err(FetchOpError::NewerRecord(e)) if uid == my_uid => return Err(FetchOpError::NewerRecord(e))
             Err(e) if uid == my_uid && is_integrity_native(e) => return Err(FetchOpError::OwnKeys(fetch_op_error_msg(e)))
             Err(FetchOpError::BadRecord(e)) | Err(FetchOpError::NewerRecord(e)) if !str_in_array(named, uid) => return Err(FetchOpError::Integrity(e))
             Err(FetchOpError::Integrity(e)) if str_contains(e, "TRUST_BREAK_ALERT") => return Err(FetchOpError::OtherKey(e))
@@ -778,7 +865,8 @@ fn fetch_channel_info_and_roster_once_native(
         active_kcs.push(pair)
       }
     }
-    let verified = VerifiedRoster::{ ..verified_raw, member_keychains: active_kcs }
+    let min_suite = compute_roster_min_suite_native(verified_raw, kc_cache, creator_entry_0)
+    let verified = VerifiedRoster::{ ..verified_raw, member_keychains: active_kcs, min_suite: min_suite }
     match eff_creator_root {
       Some(er) => {
         if er.length() == 32 && !is_all_zero(er) && !bytes_eq(verified.creator_root_id, er) {
@@ -869,13 +957,13 @@ fn fetch_channel_info_and_roster_native(
   fetch_channel_info_and_roster_anchored_native(world, cfg, channel_id, [], None, 0L, None)
 }
 
-fn fetch_missing_device_epoch_key_typed_native(
+fn fetch_missing_device_epoch_key_with_candidates_typed_native(
   world : World,
   cfg : RelayConfig,
   channel_id : String,
   epoch_id : Int64,
   device_id : String,
-  sk_device_box : Bytes,
+  candidates : Array[(Int, Bytes, Bytes)],
   expected_commit : Option[Bytes],
 ) -> Result[Bytes, FetchOpError] {
   let recipient_id = "dev:" + device_id
@@ -896,14 +984,44 @@ fn fetch_missing_device_epoch_key_typed_native(
     Ok(j) => j
     Err(e) => return Err(FetchOpError::Integrity(e))
   }
-  match (bj.get_str("enc_b64"), bj.get_str("ct_b64")) {
-    (Some(enc), Some(ct)) => match open_my_box_native(channel_id, epoch_id, recipient_id, sk_device_box, enc, ct, expected_commit) {
-      Ok(k) => Ok(k)
-      // (what the relay holds for me is no key of this chat, and asking again changes nothing)
-      Err(e) => Err(if expected_commit is Some(_) { FetchOpError::BadBox(e) } else { FetchOpError::Integrity(e) })
-    }
-    _ => Err(FetchOpError::Integrity("epoch box response is not one"))
+  let suite_id = match epoch_box_suite_from_json_native(bj) {
+    Ok(s) => s
+    Err(e) => return Err(if expected_commit is Some(_) { FetchOpError::BadBox(e) } else { FetchOpError::Integrity(e) })
   }
+  let (enc, ct) = match (bj.get_str("enc_b64"), bj.get_str("ct_b64")) {
+    (Some(e), Some(c)) => (e, c)
+    _ => return Err(FetchOpError::Integrity("epoch box response is not one"))
+  }
+  let mut last_err = "no local device box key matches suite " + suite_id.to_string()
+  for c in candidates {
+    if c.0 != suite_id {
+      continue
+    }
+    match open_my_box_native(channel_id, epoch_id, recipient_id, suite_id, c.2, c.1, enc, ct, expected_commit) {
+      Ok(k) => return Ok(k)
+      Err(e) => last_err = e
+    }
+  }
+  Err(if expected_commit is Some(_) { FetchOpError::BadBox(last_err) } else { FetchOpError::Integrity(last_err) })
+}
+
+fn fetch_missing_device_epoch_key_typed_native(
+  world : World,
+  cfg : RelayConfig,
+  channel_id : String,
+  epoch_id : Int64,
+  device_id : String,
+  sk_device_box : Bytes,
+  own_pk_device_box : Bytes,
+  expected_commit : Option[Bytes],
+) -> Result[Bytes, FetchOpError] {
+  let suite = match link_core::box_suite_of(own_pk_device_box) {
+    Ok(s) => s
+    Err(e) => return Err(if expected_commit is Some(_) { FetchOpError::BadBox(link_core::core_error_message(e)) } else { FetchOpError::Integrity(link_core::core_error_message(e)) })
+  }
+  fetch_missing_device_epoch_key_with_candidates_typed_native(
+    world, cfg, channel_id, epoch_id, device_id, [(suite, own_pk_device_box, sk_device_box)], expected_commit,
+  )
 }
 
 /// The key in a box made for this device, if it is the one the signed list commits to.
@@ -911,12 +1029,14 @@ fn open_my_box_native(
   channel_id : String,
   epoch_id : Int64,
   recipient_id : String,
+  suite_id : Int,
   sk_device_box : Bytes,
+  own_pk_device_box : Bytes,
   enc_b64 : String,
   ct_b64 : String,
   expected_commit : Option[Bytes],
 ) -> Result[Bytes, String] {
-  let k_ep = open_epoch_box_native(channel_id, epoch_id, recipient_id, sk_device_box, b64url_decode(enc_b64)?, b64url_decode(ct_b64)?)?
+  let k_ep = open_epoch_box_native(channel_id, epoch_id, recipient_id, suite_id, sk_device_box, own_pk_device_box, b64url_decode(enc_b64)?, b64url_decode(ct_b64)?)?
   match verify_epoch_key_commit_str(channel_id, epoch_id, k_ep, expected_commit) {
     Ok(_) => Ok(k_ep)
     Err(e) => {
@@ -933,9 +1053,10 @@ fn fetch_missing_device_epoch_key_native(
   epoch_id : Int64,
   device_id : String,
   sk_device_box : Bytes,
+  own_pk_device_box : Bytes,
   expected_commit : Option[Bytes],
 ) -> Result[Bytes, String] {
-  match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, epoch_id, device_id, sk_device_box, expected_commit) {
+  match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, epoch_id, device_id, sk_device_box, own_pk_device_box, expected_commit) {
     Ok(k) => Ok(k)
     Err(e) => Err(fetch_op_error_msg(e))
   }
@@ -1074,12 +1195,15 @@ fn fetch_tail_envelope_hash_typed_native(
     _ => return Err(unknown)
   }
   let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
-  let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
-  if dev_id.length() == 0 || sk_box.length() != 32 {
+  let box_cands = identity_box_key_candidates_native(id)
+  if dev_id.length() == 0 || box_cands.length() == 0 {
+    wipe_box_key_candidates_native(box_cands)
     return Err(unknown)
   }
   // (what this gives is the key the list commits to, or nothing)
-  match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, commit) {
+  let fetched_k = fetch_missing_device_epoch_key_with_candidates_typed_native(world, cfg, channel_id, ep, dev_id, box_cands, commit)
+  wipe_box_key_candidates_native(box_cands)
+  match fetched_k {
     Ok(k) => {
       let _ = save_channel_epoch_key_only_native(world, cfg.home_dir, channel_id, ep, k)
       match tail_message_hash_native(item, channel_id, k) {
@@ -1303,11 +1427,13 @@ fn send_channel_envelope_with_id_native(
           Some(ij) => ij
           None => return Err("conflict: identity not initialized")
         }
-        let sk_box = b64_decode_or_empty(id_j.get_str("sk_device_box").unwrap_or(""))
-        if sk_box.length() != 32 {
+        let box_cands = identity_box_key_candidates_native(id_j)
+        if box_cands.length() == 0 {
           return Err("conflict: missing device box key for epoch refresh")
         }
-        let new_k = fetch_missing_device_epoch_key_native(world, cfg, channel_id, srv_epoch, sender_id, sk_box, roster.epoch_commit(srv_epoch))?
+        let new_k_res = fetch_missing_device_epoch_key_with_candidates_typed_native(world, cfg, channel_id, srv_epoch, sender_id, box_cands, roster.epoch_commit(srv_epoch))
+        wipe_box_key_candidates_native(box_cands)
+        let new_k = match new_k_res { Ok(k) => k; Err(e) => return Err(fetch_op_error_msg(e)) }
         cur_k_epoch = new_k
         cur_epoch_id = srv_epoch
         cur_roster_seq = roster.roster_seq
@@ -1715,6 +1841,17 @@ fn upsert_i64_map(m : Array[(String, Int64)], key : String, value : Int64) -> Un
 // Channel Sync & Hydration Helper
 // ============================================================
 
+struct DeferredBackfill {
+  channel_id : String
+  my_uid : String
+  my_root : Bytes
+  id_opt : Option[json::Json]
+  roster : VerifiedRoster
+  cur_epoch : Int64
+  epoch_keys : Array[(Int64, Bytes)]
+  ch_opt : Option[json::Json]
+}
+
 struct ChannelSyncOutput {
   messages : Array[link_ui::ChatMessage]
   approvals : Array[json::Json]
@@ -1736,6 +1873,8 @@ struct ChannelSyncOutput {
   fork_alert : Bool
   gap_alert : Bool
   integrity_detail : String
+  backfill : Option[DeferredBackfill]
+  waiting_device : Bool
 }
 
 /// The signed list up to where this device last read it whole, and the last message it read then. What came after does not
@@ -1820,6 +1959,24 @@ fn unreadable_message_native(channel_id : String, seq : Int64, epoch_id : Int64)
   }
 }
 
+/// Ephemeral single-line hint while waiting for another upgraded device to backfill a suite 2 epoch box.
+fn waiting_device_message_native(channel_id : String, seq : Int64, epoch_id : Int64) -> link_ui::ChatMessage {
+  link_ui::ChatMessage::{
+    channel_id: channel_id,
+    seq: seq,
+    epoch_id: epoch_id,
+    sender_kind: link_ui::SenderKind::AppSystem,
+    who: link_ui::Who::nobody(),
+    ai: "",
+    note: link_ui::ChatNote::WaitingOtherDevice,
+    body: "",
+    sent_at_ms: 0L,
+    row: 0L,
+    speaker_role: link_ui::SpeakerRole::SystemNote,
+    agent_status_tag: "",
+  }
+}
+
 /// The local file of the epochs whose key was kept from this device, by chat.
 let UNREAD_EPOCHS : String = "unread_epochs"
 
@@ -1886,6 +2043,7 @@ fn sync_channel_from_seq_native(
   my_uid : String,
   local_hw_tag : String,
   after_seq : Int64,
+  defer_backfill~ : Bool = false,
 ) -> ChannelSyncOutput {
   let msgs : Array[link_ui::ChatMessage] = []
   let approvals : Array[json::Json] = []
@@ -1936,6 +2094,8 @@ fn sync_channel_from_seq_native(
         fork_alert: fault is FetchOpError::Integrity(_),
         gap_alert: false,
         integrity_detail: if over == link_ui::ChatEnd::GoesOn { e } else { "" },
+        backfill: None,
+        waiting_device: false,
       }
       }
     }
@@ -1962,6 +2122,9 @@ fn sync_channel_from_seq_native(
   // Epochs whose key was kept from this device: it was in the chat then, and got no box, or one that holds no such key.
   // Their messages are ones nobody here can read, and nobody is blamed for that.
   let kept_from_me : Array[Int64] = []
+  // Subset of `kept_from_me` where the server returned 404 (no box yet for this device; may be backfilled by a sibling).
+  let missing_box_epochs : Array[Int64] = []
+  let is_suite2_chat = chat_min_suite_native(roster) == link_core::suite_id_v2
   // Those of them whose key was not there when their messages were read before, and is now.
   let mut key_came = false
   let without_key = unread_epochs_native(world, cfg.home_dir, channel_id)
@@ -1992,15 +2155,22 @@ fn sync_channel_from_seq_native(
         Some(id) => {
           let dev = id.get("device").unwrap_or(json::Json::null())
           let dev_id = dev.get_str("device_id").unwrap_or("")
-          let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
-          if dev_id.length() > 0 && sk_box.length() == 32 {
-            match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, expected_commit) {
+          let box_cands = identity_box_key_candidates_native(id)
+          if dev_id.length() > 0 && box_cands.length() > 0 {
+            let fetch_res = fetch_missing_device_epoch_key_with_candidates_typed_native(world, cfg, channel_id, ep, dev_id, box_cands, expected_commit)
+            wipe_box_key_candidates_native(box_cands)
+            match fetch_res {
               Ok(k) => got = Some(k)
               Err(FetchOpError::BadBox(_)) => kept_from_me.push(ep)
-              Err(FetchOpError::NotFound(_)) => if was_user_member_in_epoch_native(roster, my_uid, ep) { kept_from_me.push(ep) }
+              Err(FetchOpError::NotFound(_)) => if was_user_member_in_epoch_native(roster, my_uid, ep) {
+                kept_from_me.push(ep)
+                missing_box_epochs.push(ep)
+              }
               Err(FetchOpError::Transient(_, _)) => not_answered.push(ep)
               Err(_) => ()
             }
+          } else {
+            wipe_box_key_candidates_native(box_cands)
           }
         }
         None => ()
@@ -2040,6 +2210,8 @@ fn sync_channel_from_seq_native(
         fork_alert: fork_alert,
         gap_alert: gap_alert,
         integrity_detail: if integrity_detail.length() > 0 { integrity_detail } else { e },
+        backfill: None,
+        waiting_device: false,
       }
     }
   }
@@ -2072,6 +2244,33 @@ fn sync_channel_from_seq_native(
   let mut list = roster
   let mut list_read_again = false
 
+  let mut waiting_on_sibling = false
+  if is_suite2_chat && my_uid.length() > 0 && my_root_cached.length() == 32 {
+    match id_opt {
+      Some(id_j) => {
+        let my_dev_id = id_j.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+        if my_dev_id.length() > 0 {
+          let my_dev_lower = ascii_lower_for_match(my_dev_id)
+          for pair in roster.member_keychains {
+            if pair.0 == my_uid && bytes_eq(pair.1.root_id, my_root_cached) {
+              let mut has_other_suite2 = false
+              for d in pair.1.active_devices {
+                if ascii_lower_for_match(d.device_id) != my_dev_lower && is_suite2_box_key_native(d.pk_device_box) {
+                  has_other_suite2 = true
+                  break
+                }
+              }
+              if has_other_suite2 && pair.1.device_rekeyed_to_suite2(my_dev_id) {
+                waiting_on_sibling = true
+              }
+              break
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
   for i in 0..<tail.length() {
     let env = tail[i]
     let seq = env.get_i64("seq").unwrap_or(0L)
@@ -2303,20 +2502,24 @@ fn sync_channel_from_seq_native(
                         }
                       }
                     }
-                    msgs.push(link_ui::ChatMessage::{
-                      channel_id: channel_id,
-                      seq: seq,
-                      epoch_id: e_id,
-                      sender_kind: s_kind,
-                      who: sp_who,
-                      ai: sp_ai,
-                      note: link_ui::ChatNote::Said,
-                      body: display_body,
-                      sent_at_ms: if sig_verified { said_at_native(inner.created_at_ms, read_at_ms) } else { 0L },
-                      row: 0L,
-                      speaker_role: sp_role,
-                      agent_status_tag: agent_status_tag,
-                    })
+                    // (sent for its aside alone: it says nothing to all of the chat)
+                    let unsaid = sig_verified && inner.msg_type.as_str() == "text" && link_core::decode_structured_message(inner.body_json).is_aside_alone()
+                    if !unsaid {
+                      msgs.push(link_ui::ChatMessage::{
+                        channel_id: channel_id,
+                        seq: seq,
+                        epoch_id: e_id,
+                        sender_kind: s_kind,
+                        who: sp_who,
+                        ai: sp_ai,
+                        note: link_ui::ChatNote::Said,
+                        body: display_body,
+                        sent_at_ms: if sig_verified { said_at_native(inner.created_at_ms, read_at_ms) } else { 0L },
+                        row: 0L,
+                        speaker_role: sp_role,
+                        agent_status_tag: agent_status_tag,
+                      })
+                    }
                   }
                   Err(_) => unreadable = true
                 }
@@ -2346,12 +2549,18 @@ fn sync_channel_from_seq_native(
     if unreadable {
       // Said in its place, and the next message is not held to it.
       have_baseline = false
-      msgs.push(unreadable_message_native(channel_id, seq, e_id))
+      if waiting_on_sibling && has_epoch_native(missing_box_epochs, e_id) {
+        msgs.push(waiting_device_message_native(channel_id, seq, e_id))
+      } else {
+        msgs.push(unreadable_message_native(channel_id, seq, e_id))
+      }
     }
     at_unreadable = unreadable
     last_seq_seen = seq
     expected_seq = seq + 1L
   }
+
+  let waiting_empty_chat = !known_only && after_seq == 0L && tail.length() == 0 && waiting_on_sibling && missing_box_epochs.length() > 0
 
   if known_only {
     let ai_names = ai_names_native(world, cfg.home_dir, channel_id, ais, ai_labels)
@@ -2362,6 +2571,8 @@ fn sync_channel_from_seq_native(
       messages: msgs, approvals: [], receipt_updates: [], seen_client_msg_ids: seen_client_msg_ids, current_epoch: cur_epoch,
       ais: [], people: [], roster_read: false, over: over, made_by_me: false, task: "",
       trust_alert: false, trust_detail: "", fork_alert: false, gap_alert: false, integrity_detail: "",
+      backfill: None,
+      waiting_device: false,
     }
   }
 
@@ -2410,6 +2621,26 @@ fn sync_channel_from_seq_native(
       let _ = save_channel_epoch_key_only_native(world, cfg.home_dir, channel_id, epoch_keys[ki].0, epoch_keys[ki].1)
     }
   }
+  let mut deferred_bf : Option[DeferredBackfill] = None
+  if alert_count == 0 && is_suite2_chat && cfg.session_token.length() > 0 && cfg.home_dir.length() > 0 {
+    let bf = DeferredBackfill::{
+      channel_id: channel_id,
+      my_uid: my_uid,
+      my_root: my_root_cached,
+      id_opt: id_opt,
+      roster: roster,
+      cur_epoch: cur_epoch,
+      epoch_keys: epoch_keys,
+      ch_opt: ch_opt,
+    }
+    if defer_backfill {
+      deferred_bf = Some(bf)
+    } else {
+      backfill_sibling_devices_for_channel_native(
+        world, cfg, bf.channel_id, bf.my_uid, bf.my_root, bf.id_opt, bf.roster, bf.cur_epoch, bf.epoch_keys, bf.ch_opt,
+      )
+    }
+  }
 
   ChannelSyncOutput::{
     messages: msgs,
@@ -2431,6 +2662,8 @@ fn sync_channel_from_seq_native(
     fork_alert: fork_alert,
     gap_alert: gap_alert,
     integrity_detail: integrity_detail,
+    backfill: deferred_bf,
+    waiting_device: waiting_empty_chat,
   }
 }
 
@@ -2440,8 +2673,9 @@ fn sync_channel_native(
   channel_id : String,
   my_uid : String,
   local_hw_tag : String,
+  defer_backfill~ : Bool = false,
 ) -> ChannelSyncOutput {
-  sync_channel_from_seq_native(world, cfg, channel_id, my_uid, local_hw_tag, 0L)
+  sync_channel_from_seq_native(world, cfg, channel_id, my_uid, local_hw_tag, 0L, defer_backfill=defer_backfill)
 }
 
 fn emit_cached_approval(
@@ -2537,6 +2771,19 @@ pub fn hydrate_all_native_opts(
   silent_genesis : Bool,
   emit : (link_ui::Ev) -> Unit,
 ) -> Int {
+  let read_at = read_begins_native()
+  let rc = read_and_tell_all_native(world, cfg, silent_genesis, read_at, emit)
+  read_done_native(read_at)
+  rc
+}
+
+fn read_and_tell_all_native(
+  world : World,
+  cfg : RelayConfig,
+  silent_genesis : Bool,
+  read_at : Int64,
+  emit : (link_ui::Ev) -> Unit,
+) -> Int {
   if cfg.session_token.length() == 0 {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
     emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
@@ -2607,6 +2854,21 @@ pub fn hydrate_all_native_opts(
       }
       None => ()
     }
+    match my_kc_opt {
+      Some(kc) => {
+        match ensure_local_suite2_keys_native(world, cfg, user_id, Some(kc), emit) {
+          Ok(Some(up_kc)) => {
+            root_id = up_kc.root_id_b64
+            rec_since = up_kc.recovered_since_seq.unwrap_or(0L)
+            my_kc_opt = Some(up_kc)
+          }
+          Ok(None) => ()
+          Err(e) => log_fault_native(world, "upgrading own keys to suite 2", e)
+        }
+      }
+      None => ()
+    }
+    AUTO_ROTATE_SYNC_NEEDED.update(fn(_v : Int) -> Int { 0 })
     reseal_pending_channels_native(world, cfg, user_id, emit)
     go_on_leaving_native(world, cfg, emit)
     go_on_sending_native(world, cfg, emit)
@@ -2631,6 +2893,8 @@ pub fn hydrate_all_native_opts(
   let ch_statuses : Array[String] = []
   let with_link : Array[String] = []
   let all_msgs : Array[link_ui::ChatMessage] = []
+  let deferred_backfills : Array[DeferredBackfill] = []
+  let waiting_device_cids : Array[String] = []
   // The chats read whole, with nothing wrong in them.
   let read_whole : Array[(String, Array[link_ui::ChatMessage])] = []
   let ch_name_map : Array[(String, String)] = []
@@ -2720,9 +2984,16 @@ pub fn hydrate_all_native_opts(
         let mut people = kept_people_native(kept_chats, cid)
         let mut made_by_me = made_by_me_native(kept_chats, cid)
         if cid.length() > 0 && id_opt is Some(_) {
-          let mut sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag)
+          let mut sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag, defer_backfill=true)
           if stop_ais_when_over_native(world, cfg, cid, sout, emit) {
-            sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag)
+            sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag, defer_backfill=true)
+          }
+          if sout.waiting_device {
+            push_unique_str(waiting_device_cids, cid)
+          }
+          match sout.backfill {
+            Some(bf) => deferred_backfills.push(bf)
+            None => ()
           }
           synced_seen_mids.push((cid, sout.seen_client_msg_ids))
           for m in sout.messages {
@@ -3210,7 +3481,7 @@ pub fn hydrate_all_native_opts(
   if cfg.home_dir.length() > 0 && user_id.length() > 0 {
     match load_account_flags_native(world, cfg.home_dir) {
       Ok(f) => {
-        emit(link_ui::Ev::HydrateRecoveryReminder(f.recovery_code_unconfirmed))
+        emit(link_ui::Ev::HydrateRecoveryReminder(f.reminds()))
         emit(link_ui::Ev::HydrateHistoryRecoveryPending(f.history_recovery_pending))
         emit(link_ui::Ev::ChatsNotWhole(f.chats_not_whole.to_imm()))
       }
@@ -3226,8 +3497,13 @@ pub fn hydrate_all_native_opts(
   }
   let hydrated_ch_recs : Array[link_ui::ChannelRecoverability] = []
   let kept_by_now = kept_chats_native(world, cfg.home_dir)
+  for made in made_meanwhile_native(kept_chats, kept_by_now, ch_recs, emit_now_ms) {
+    ch_recs.push(made.0)
+    ch_statuses.push("active")
+    if made.1 { with_link.push(made.0.channel_id) }
+  }
   for ci in 0..<ch_recs.length() {
-    let ch = came_in_meanwhile_native(kept_by_now, ch_recs[ci])
+    let ch = went_on_meanwhile_native(kept_chats, kept_by_now, ch_recs[ci])
     let mut is_fr = false
     if ch.peer_user_id.length() > 0 {
       for fi in 0..<hydrated_friends.length() {
@@ -3278,6 +3554,7 @@ pub fn hydrate_all_native_opts(
   for msg in all_msgs {
     emit(link_ui::Ev::HydrateMessage(msg))
   }
+  tell_again_native(cfg.home_dir, read_at, active_links, emit)
   say_arrived_native(world, cfg.home_dir, arrived, emit)
   say_unsent_native(world, cfg.home_dir, emit)
   for app_item in cached_approvals {
@@ -3286,6 +3563,7 @@ pub fn hydrate_all_native_opts(
   for cid in not_read {
     emit(link_ui::Ev::ChatNotRead(cid))
   }
+  emit(link_ui::Ev::ChatsWaitingDevice(waiting_device_cids.to_imm()))
   for d in doubts {
     emit(link_ui::Ev::RoomDoubted(d.0, d.1, true, d.2))
   }
@@ -3302,6 +3580,11 @@ pub fn hydrate_all_native_opts(
   }
   go_on_by_link_native(world, cfg, emit)
   emit(link_ui::Ev::ServerSyncDone(true, link_ui::Notice::Nothing))
+  for bf in deferred_backfills {
+    backfill_sibling_devices_for_channel_native(
+      world, cfg, bf.channel_id, bf.my_uid, bf.my_root, bf.id_opt, bf.roster, bf.cur_epoch, bf.epoch_keys, bf.ch_opt,
+    )
+  }
   0
 }
 
@@ -3351,12 +3634,12 @@ fn generate_local_device_keys_native(
     }
   }
   let sk_box = random_bytes_or_err(world, 32)?
-  let pk_box = match crypto::x25519_public_key(sk_box) {
+  let pk_box = match link_core::box_public_key(sk_box) {
     Ok(p) => p
-    Err(_) => {
+    Err(e) => {
       wipe_bytes(sk_sign)
       wipe_bytes(sk_box)
-      return Err("x25519 keygen failed")
+      return Err("xwing keygen failed: " + link_core::core_error_message(e))
     }
   }
   let mut hw_presence = "os_keyring"
@@ -3439,6 +3722,7 @@ fn promote_pending_to_identity_native(
     Some(s) => json::Json::int(s)
     None => json::Json::null()
   }
+  let kind = pending.get_str("kind").unwrap_or("genesis")
   let p_srv = trim_trailing_slashes(pending.get_str("server").unwrap_or(""))
   let p_svc = pending.get_str("service_id").unwrap_or("")
   let eff_svc = if p_svc.length() > 0 && is_valid_service_id_native(p_svc) {
@@ -3446,7 +3730,38 @@ fn promote_pending_to_identity_native(
   } else {
     service_id_for_server_native(p_srv)?
   }
-  let id_state = json::Json::obj([
+  let existing_id_opt = match load_json_state_checked(w, home_dir, "identity") {
+    Ok(v) => v
+    Err(e) => if kind == "device.rekey" {
+      return Err("reading identity.json before device.rekey promote failed: " + e)
+    } else {
+      None
+    }
+  }
+  let pending_retired = retired_sk_device_boxes_json_native(pending)
+  let existing_retired = match existing_id_opt {
+    Some(old_id) => retired_sk_device_boxes_json_native(old_id)
+    None => []
+  }
+  let merged_retired = merge_retired_sk_device_boxes_native(existing_retired, pending_retired)
+  let pending_dev = pending.get("device").unwrap_or(json::Json::null())
+  if kind == "device.rekey" {
+    match existing_id_opt {
+      Some(old_id) => {
+        let old_dev = old_id.get("device").unwrap_or(json::Json::null())
+        let old_did = old_dev.get_str("device_id").unwrap_or("")
+        let new_did = pending_dev.get_str("device_id").unwrap_or("")
+        let old_pk_b64 = old_dev.get_str("pk_device_box").unwrap_or("")
+        let new_pk_b64 = pending_dev.get_str("pk_device_box").unwrap_or("")
+        let old_sk_b64 = old_id.get_str("sk_device_box").unwrap_or("")
+        if old_did == new_did && old_pk_b64.length() > 0 && old_pk_b64 != new_pk_b64 && old_sk_b64.length() > 0 {
+          append_retired_sk_device_box_unique_native(merged_retired, old_pk_b64, old_sk_b64)
+        }
+      }
+      None => ()
+    }
+  }
+  let fields : Array[(String, json::Json)] = [
     ("user_id", json::Json::str(pending.get_str("user_id").unwrap_or(""))),
     ("service_id", json::Json::str(eff_svc)),
     ("server", json::Json::str(p_srv)),
@@ -3454,7 +3769,7 @@ fn promote_pending_to_identity_native(
     ("head_seq", json::Json::int(head_seq)),
     ("head_hash", json::Json::str(head_hash_b64)),
     ("recovered_since_seq", rec_since_j),
-    ("device", pending.get("device").unwrap_or(json::Json::null())),
+    ("device", pending_dev),
     ("approval_key_id", json::Json::str(pending.get_str("approval_key_id").unwrap_or(""))),
     ("sk_device_sign", json::Json::str(pending.get_str("sk_device_sign").unwrap_or(""))),
     ("sk_device_box", json::Json::str(pending.get_str("sk_device_box").unwrap_or(""))),
@@ -3463,15 +3778,18 @@ fn promote_pending_to_identity_native(
     ("pk_backup_box", json::Json::str(pk_backup_box_b64)),
     ("synced", json::Json::bool(true)),
     ("last_synced_at_ms", json::Json::int(now_ms)),
-  ])
-  save_json_state(w, home_dir, "identity", id_state)?
+  ]
+  if merged_retired.length() > 0 {
+    fields.push(("retired_sk_device_boxes", json::Json::arr(merged_retired)))
+  }
+  save_json_state(w, home_dir, "identity", json::Json::obj(fields))?
   // For `genesis`, persist `recovery_code_unconfirmed = true` BEFORE deleting `identity_pending.json`.
   if pending.get_str("kind").unwrap_or("genesis") == "genesis" {
     let _ = update_account_flags_native(w, home_dir, fn(f : AccountFlags) -> AccountFlags {
-      AccountFlags::{ ..f, recovery_code_unconfirmed: true }
+      AccountFlags::{ ..f, recovery_code_unconfirmed: true, recovery_reminder_hushed: false }
     })?
   }
-  remove_identity_pending_native(w, home_dir)
+  remove_identity_pending_if_hash_native(w, home_dir, pending.get_str("head_hash").unwrap_or(""))
   Ok(())
 }
 
@@ -3519,6 +3837,7 @@ fn keychain_contains_verified_entry_hash_native(
     return Ok(None)
   }
   let kc = verify_person_keychain_native(entries, expected_root_b64)?
+  check_and_record_keychain_head_native(world, cfg.home_dir, user_id, entries, kc)?
   for i in 0..<entries.length() {
     if entries[i].get_str("entry_hash").unwrap_or("") == target_entry_hash_b64 {
       return Ok(Some(kc))
@@ -3557,52 +3876,85 @@ fn collect_all_channel_ids_for_reseal_native(
   Ok(out)
 }
 
+fn is_roster_conflict_http_native(st : Int, body : String) -> Bool {
+  if st != 409 {
+    return false
+  }
+  match json::parse(body) {
+    Ok(j) => j.get_str("code").unwrap_or("") == "conflict"
+    Err(_) => false
+  }
+}
+
 /// Re-seal backup epoch boxes for `channel_id` after rotating the user's recovery code.
-/// Distinguishes explicit 404/non-member from transient/integrity errors and kicks locally expired agents first.
+/// Distinguishes explicit 404/non-member from transient/integrity errors, kicks locally expired agents first,
+/// and retries up to 3 attempts on HTTP 409 `conflict` with a freshly fetched roster.
 pub fn reseal_channel_backup_boxes_typed_native(
   world : World,
   cfg : RelayConfig,
   user_id : String,
   channel_id : String,
+  emit~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {},
 ) -> Result[Int64, FetchOpError] {
+  let mut attempt = 0
+  while true {
+    match reseal_channel_backup_boxes_once_native(world, cfg, user_id, channel_id, emit=emit) {
+      Ok(ep) => return Ok(ep)
+      Err((true, _)) if attempt < 2 => {
+        attempt = attempt + 1
+        sleep_ms(world, 100)
+      }
+      Err((_, e)) => return Err(e)
+    }
+  }
+  Err(FetchOpError::Transient(409, "conflict"))
+}
+
+fn reseal_channel_backup_boxes_once_native(
+  world : World,
+  cfg : RelayConfig,
+  user_id : String,
+  channel_id : String,
+  emit~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {},
+) -> Result[Int64, (Bool, FetchOpError)] {
   let id_opt = match load_json_state_checked(world, cfg.home_dir, "identity") {
     Ok(v) => v
-    Err(e) => return Err(FetchOpError::Integrity("读取本地身份失败：" + e))
+    Err(e) => return Err((false, FetchOpError::Integrity("读取本地身份失败：" + e)))
   }
   let id = match id_opt {
     Some(j) => j
-    None => return Err(FetchOpError::Other(0, "缺少本地身份 identity.json，无法更新房间备份盒"))
+    None => return Err((false, FetchOpError::Other(0, "缺少本地身份 identity.json，无法更新房间备份盒")))
   }
   let dev = id.get("device").unwrap_or(json::Json::null())
   let dev_id = dev.get_str("device_id").unwrap_or("")
   let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
     Ok(b) => b
-    Err(e) => return Err(FetchOpError::Integrity(e))
+    Err(e) => return Err((false, FetchOpError::Integrity(e)))
   }
-  let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
+  let box_cands = identity_box_key_candidates_native(id)
   let root_id = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(sk_sign); wipe_box_key_candidates_native(box_cands); return Err((false, FetchOpError::Integrity(e))) }
   }
   let ch_opt_init = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
     Ok(v) => v
     Err(e) => {
       wipe_bytes(sk_sign)
-      if sk_box.length() > 0 { wipe_bytes(sk_box) }
-      return Err(FetchOpError::Integrity("读取本地协作缓存失败：" + e))
+      wipe_box_key_candidates_native(box_cands)
+      return Err((false, FetchOpError::Integrity("读取本地协作缓存失败：" + e)))
     }
   }
   let (info_j0, roster0) = match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
     Ok(pair) => pair
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(e) }
+    Err(e) => { wipe_bytes(sk_sign); wipe_box_key_candidates_native(box_cands); return Err((false, e)) }
   }
   let mut ch_opt = ch_opt_init
   let mut info_j = info_j0
   let mut roster = roster0
   if !was_user_member_in_epoch_native(roster, user_id, roster.current_epoch) {
     wipe_bytes(sk_sign)
-    if sk_box.length() > 0 { wipe_bytes(sk_box) }
-    return Err(FetchOpError::Forbidden("已不再是该协作的成员"))
+    wipe_box_key_candidates_native(box_cands)
+    return Err((false, FetchOpError::Forbidden("已不再是该协作的成员")))
   }
   // Kick locally expired agents BEFORE sealing a new epoch key so expired agents never receive it.
   let now_ms = clock_now_ms(world)
@@ -3612,30 +3964,30 @@ pub fn reseal_channel_backup_boxes_typed_native(
       Ok(done) => wipe_change_native(done)
       Err(e) => {
         wipe_bytes(sk_sign)
-        if sk_box.length() > 0 { wipe_bytes(sk_box) }
-        return Err(FetchOpError::Transient(0, "踢出已到期 AI 失败：" + fetch_op_error_msg(e)))
+        wipe_box_key_candidates_native(box_cands)
+        return Err((false, FetchOpError::Transient(0, "踢出已到期 AI 失败：" + fetch_op_error_msg(e))))
       }
     }
     match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
       Ok((ni, nr)) => { info_j = ni; roster = nr }
       Err(e) => {
         wipe_bytes(sk_sign)
-        if sk_box.length() > 0 { wipe_bytes(sk_box) }
-        return Err(e)
+        wipe_box_key_candidates_native(box_cands)
+        return Err((false, e))
       }
     }
     match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
       Ok(v) => ch_opt = v
       Err(e) => {
         wipe_bytes(sk_sign)
-        if sk_box.length() > 0 { wipe_bytes(sk_box) }
-        return Err(FetchOpError::Integrity("读取本地协作缓存失败：" + e))
+        wipe_box_key_candidates_native(box_cands)
+        return Err((false, FetchOpError::Integrity("读取本地协作缓存失败：" + e)))
       }
     }
     if !was_user_member_in_epoch_native(roster, user_id, roster.current_epoch) {
       wipe_bytes(sk_sign)
-      if sk_box.length() > 0 { wipe_bytes(sk_box) }
-      return Err(FetchOpError::Forbidden("已不再是该协作的成员"))
+      wipe_box_key_candidates_native(box_cands)
+      return Err((false, FetchOpError::Forbidden("已不再是该协作的成员")))
     }
   }
   let cur_epoch = roster.current_epoch
@@ -3643,23 +3995,55 @@ pub fn reseal_channel_backup_boxes_typed_native(
   let rot_now_ms = clock_now_ms(world)
   let (anchor_seq, anchor_hash, prev_sender_seq) = match resolve_channel_tail_anchor_native(world, cfg, channel_id, info_j) {
     Ok(t) => t
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Transient(0, e)) }
+    Err(e) => { wipe_bytes(sk_sign); wipe_box_key_candidates_native(box_cands); return Err((false, FetchOpError::Transient(0, e))) }
+  }
+  let mut eff_dev_id = dev_id
+  let mut eff_sk_sign = sk_sign
+  let mut eff_box_cands = box_cands
+  let mut eff_root_id = root_id
+  if chat_min_suite_native(roster) >= link_core::suite_id_v2 {
+    match ensure_local_suite2_keys_native(world, cfg, user_id, find_own_keychain_native(roster, user_id), emit) {
+      Ok(Some(up_kc)) => roster = replace_roster_member_chain_native(roster, user_id, up_kc)
+      Ok(None) => ()
+      Err(e) => { wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Transient(0, e))) }
+    }
+    match load_json_state_checked(world, cfg.home_dir, "identity") {
+      Ok(Some(fresh_id)) => {
+        let fresh_dev = fresh_id.get("device").unwrap_or(json::Json::null())
+        let fresh_sk = match b64url_decode(fresh_id.get_str("sk_device_sign").unwrap_or("")) {
+          Ok(b) => b
+          Err(e) => { wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Integrity(e))) }
+        }
+        let fresh_root = match b64url_decode(fresh_id.get_str("root_id").unwrap_or("")) {
+          Ok(b) => b
+          Err(e) => { wipe_bytes(fresh_sk); wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Integrity(e))) }
+        }
+        wipe_bytes(eff_sk_sign)
+        wipe_box_key_candidates_native(eff_box_cands)
+        eff_dev_id = fresh_dev.get_str("device_id").unwrap_or("")
+        eff_sk_sign = fresh_sk
+        eff_box_cands = identity_box_key_candidates_native(fresh_id)
+        eff_root_id = fresh_root
+      }
+      Ok(None) => { wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Other(0, "缺少本地身份 identity.json，无法更新房间备份盒"))) }
+      Err(e) => { wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Integrity("读取本地身份失败：" + e))) }
+    }
   }
   let user_kcs = match collect_channel_member_keychains_native(roster) {
     Ok(u) => u
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Integrity(e))) }
   }
   let actor_kc_seq = match find_keychain_head_seq_native(user_kcs, user_id) {
     Ok(s) => s
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Integrity(e))) }
   }
   let new_k_epoch = match random_bytes_or_err(world, 32) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Other(0, e)) }
+    Err(e) => { wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Other(0, e))) }
   }
   let commit = match compute_epoch_key_commit_str(channel_id, new_epoch, new_k_epoch) {
     Ok(c) => c
-    Err(e) => { wipe_bytes(new_k_epoch); wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(new_k_epoch); wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Integrity(e))) }
   }
   let payload = RosterPayload::{
     ..roster_payload_empty(),
@@ -3668,15 +4052,15 @@ pub fn reseal_channel_backup_boxes_typed_native(
     anchor_msg_hash: Some(anchor_hash),
   }
   let (entry_json, entry_hash) = match build_signed_roster_entry_native(
-    dev_id, "device", root_id, actor_kc_seq, sk_sign, channel_id, rot_now_ms, new_epoch, "epoch.rotate", payload, roster.head_hash, roster.roster_seq + 1L,
+    eff_dev_id, "device", eff_root_id, actor_kc_seq, eff_sk_sign, channel_id, rot_now_ms, new_epoch, "epoch.rotate", payload, roster.head_hash, roster.roster_seq + 1L,
   ) {
     Ok(p) => p
-    Err(e) => { wipe_bytes(new_k_epoch); wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(new_k_epoch); wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Integrity(e))) }
   }
-  wipe_bytes(sk_sign)
+  wipe_bytes(eff_sk_sign)
   match dry_run_apply_roster_entry(roster, entry_json, []) {
     Ok(_) => ()
-    Err(e) => { wipe_bytes(new_k_epoch); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(new_k_epoch); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Integrity(e))) }
   }
   let raw_from_epoch = info_j.get_i64("recoverable_from_epoch").unwrap_or(1L)
   let from_epoch = if raw_from_epoch > 0L { raw_from_epoch } else { 1L }
@@ -3705,32 +4089,32 @@ pub fn reseal_channel_backup_boxes_typed_native(
         ep = ep + 1L
         continue
       }
-      if sk_box.length() == 32 && cfg.session_token.length() > 0 {
-        match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, roster.epoch_commit(ep)) {
+      if eff_box_cands.length() > 0 && cfg.session_token.length() > 0 {
+        match fetch_missing_device_epoch_key_with_candidates_typed_native(world, cfg, channel_id, ep, eff_dev_id, eff_box_cands, roster.epoch_commit(ep)) {
           Ok(k) => k_opt = Some(k)
           Err(FetchOpError::NotFound(_)) => ()
           Err(e) => {
             wipe_bytes(new_k_epoch)
-            wipe_bytes(sk_box)
-            return Err(e)
+            wipe_box_key_candidates_native(eff_box_cands)
+            return Err((false, e))
           }
         }
       } else {
         wipe_bytes(new_k_epoch)
-        if sk_box.length() > 0 { wipe_bytes(sk_box) }
-        return Err(FetchOpError::Other(0, "缺少本机解密密钥，无法获取历史密钥"))
+        wipe_box_key_candidates_native(eff_box_cands)
+        return Err((false, FetchOpError::Other(0, "缺少本机解密密钥，无法获取历史密钥")))
       }
     }
     match k_opt {
       Some(k_ep) => {
-        if my_pk_backup_box.length() == 32 {
-          let eph = match random_bytes_or_err(world, 32) {
+        if link_core::box_suite_of(my_pk_backup_box).is_ok() {
+          let eph = match random_bytes_or_err(world, 64) {
             Ok(b) => b
             Err(e) => {
               wipe_bytes(k_ep)
               wipe_bytes(new_k_epoch)
-              if sk_box.length() > 0 { wipe_bytes(sk_box) }
-              return Err(FetchOpError::Other(0, e))
+              wipe_box_key_candidates_native(eff_box_cands)
+              return Err((false, FetchOpError::Other(0, e)))
             }
           }
           let eb = match seal_epoch_box_native(channel_id, ep, "backup:" + user_id, my_pk_backup_box, k_ep, eph) {
@@ -3739,8 +4123,8 @@ pub fn reseal_channel_backup_boxes_typed_native(
               wipe_bytes(eph)
               wipe_bytes(k_ep)
               wipe_bytes(new_k_epoch)
-              if sk_box.length() > 0 { wipe_bytes(sk_box) }
-              return Err(FetchOpError::Integrity(e))
+              wipe_box_key_candidates_native(eff_box_cands)
+              return Err((false, FetchOpError::Integrity(e)))
             }
           }
           resealed_boxes.push(json::Json::obj([
@@ -3767,7 +4151,7 @@ pub fn reseal_channel_backup_boxes_typed_native(
     }
     ep = ep + 1L
   }
-  if sk_box.length() > 0 { wipe_bytes(sk_box) }
+  wipe_box_key_candidates_native(eff_box_cands)
   let keep_agents = ais_to_key_native(roster, Bytes::new(0))
   let check_now_ms = clock_now_ms(world)
   if roster.channel_kind != "app_audit" {
@@ -3775,14 +4159,15 @@ pub fn reseal_channel_backup_boxes_typed_native(
       let ag = roster.active_agents[i]
       if ag.expires_at_ms > 0L && check_now_ms >= ag.expires_at_ms {
         wipe_bytes(new_k_epoch)
-        return Err(FetchOpError::Transient(0, "存在已到期 AI 尚未完成移除，稍后重试"))
+        return Err((false, FetchOpError::Transient(0, "存在已到期 AI 尚未完成移除，稍后重试")))
       }
     }
   }
   let include_apps = roster_include_apps_native(roster)
-  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, user_kcs, "", keep_agents, include_apps) {
+  // Enforce the chat's creation-time minimum suite; legacy sibling devices are skipped under suite 2.
+  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, user_kcs, "", keep_agents, include_apps, chat_min_suite_native(roster)) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(new_k_epoch); return Err(FetchOpError::Integrity(e)) }
+    Err(e) => { wipe_bytes(new_k_epoch); return Err((false, FetchOpError::Integrity(e.log_message()))) }
   }
   let body = json_stringify_or_empty(json::Json::obj([
     ("expected_roster_seq", json::Json::int(roster.roster_seq)),
@@ -3802,11 +4187,13 @@ pub fn reseal_channel_backup_boxes_typed_native(
   )
   if !should_commit_http_status(st) {
     wipe_bytes(new_k_epoch)
-    return Err(classify_http_fetch_error(st, resp_body))
+    return Err((is_roster_conflict_http_native(st, resp_body), classify_http_fetch_error(st, resp_body)))
   }
   let _ = advance_channel_chain_tail_native(
     world, cfg.home_dir, channel_id, new_epoch, new_k_epoch, roster.roster_seq + 1L, entry_hash, anchor_seq, anchor_hash, prev_sender_seq,
   )
+  let self_done_keys = own_sealed_sibling_done_keys_for_uid_native(channel_id, user_id, eff_root_id, eff_dev_id, user_kcs, boxes)
+  mark_backfill_done_keys_for_epoch_native(world, cfg.home_dir, self_done_keys, new_epoch)
   wipe_bytes(new_k_epoch)
   Ok(new_epoch)
 }
@@ -3858,7 +4245,7 @@ fn reseal_pending_channels_native(
     if cid.length() == 0 {
       continue
     }
-    match reseal_channel_backup_boxes_typed_native(world, cfg, user_id, cid) {
+    match reseal_channel_backup_boxes_typed_native(world, cfg, user_id, cid, emit=emit) {
       Ok(_) => remove_pending_reseal_channel_native(world, cfg.home_dir, cid)
       Err(FetchOpError::NotFound(_)) => remove_pending_reseal_channel_native(world, cfg.home_dir, cid)
       Err(FetchOpError::Forbidden(_)) => remove_pending_reseal_channel_native(world, cfg.home_dir, cid)
@@ -3878,6 +4265,27 @@ fn reseal_pending_channels_native(
 /// Rotate recovery code via `recovery.rotate` signed by the active local device key.
 /// Returns a fresh formatted `MRK1-...` recovery code (never persisted on disk).
 pub fn rotate_recovery_code_native(
+  world : World,
+  cfg : RelayConfig,
+  user_id : String,
+) -> Result[String, String] {
+  let mut out : Result[String, String] = Err("另一个进程正在更新本机身份，请稍后重试")
+  let mut lock_err = ""
+  IDENTITY_STATE_LOCK.with_lock(fn(_u : Int) -> Unit {
+    match with_identity_file_lock_native(world, cfg.home_dir, fn() -> Unit {
+      out = rotate_recovery_code_locked_native(world, cfg, user_id)
+    }) {
+      Ok(_) => ()
+      Err(e) => lock_err = e
+    }
+  })
+  if lock_err.length() > 0 {
+    return Err(lock_err)
+  }
+  out
+}
+
+fn rotate_recovery_code_locked_native(
   world : World,
   cfg : RelayConfig,
   user_id : String,
@@ -3981,6 +4389,7 @@ pub fn rotate_recovery_code_native(
     AccountFlags::{
       ..f,
       recovery_code_unconfirmed: true,
+      recovery_reminder_hushed: false,
       pending_reseal_channels: merged,
     }
   })?
@@ -3989,8 +4398,8 @@ pub fn rotate_recovery_code_native(
     path: "/api/v1/me/keychain/entries",
     body_json: json_stringify_or_empty(entry_json),
   })
-  let mut confirmed_on_chain = should_commit_http_status(st)
-  if !confirmed_on_chain && (st == 0 || st >= 500 || st == 409) {
+  let mut confirmed_on_chain = keychain_append_ack_matches(st, resp_body, next_seq, new_head_hash_b64)
+  if !confirmed_on_chain && (should_commit_http_status(st) || st == 0 || st >= 500 || st == 409) {
     // Lost-response / conflict check: re-read verified keychain to see if our signed entry landed.
     match keychain_contains_verified_entry_hash_native(world, cfg, user_id, root_b64, new_head_hash_b64) {
       Ok(Some(_)) => confirmed_on_chain = true
@@ -4005,24 +4414,48 @@ pub fn rotate_recovery_code_native(
     }
     return Err("更新恢复码失败：" + format_http_error_short(st, resp_body))
   }
-  let updated_id = json::Json::obj([
-    ("user_id", json::Json::str(user_id)),
-    ("server", json::Json::str(trim_trailing_slashes(cfg.base_url))),
-    ("root_id", json::Json::str(root_b64)),
-    ("head_seq", json::Json::int(next_seq)),
-    ("head_hash", json::Json::str(new_head_hash_b64)),
-    ("recovered_since_seq", id.get("recovered_since_seq").unwrap_or(json::Json::null())),
-    ("device", dev),
-    ("approval_key_id", id.get("approval_key_id").unwrap_or(json::Json::str(""))),
-    ("sk_device_sign", id.get("sk_device_sign").unwrap_or(json::Json::str(""))),
-    ("sk_device_box", id.get("sk_device_box").unwrap_or(json::Json::str(""))),
-    ("sk_approval_p256", id.get("sk_approval_p256").unwrap_or(json::Json::str(""))),
-    ("pk_recovery", json::Json::str(pk_rec_b64)),
-    ("pk_backup_box", json::Json::str(pk_box_b64)),
-    ("synced", json::Json::bool(true)),
-    ("last_synced_at_ms", json::Json::int(now_ms)),
-  ])
-  save_json_state(world, cfg.home_dir, "identity", updated_id)?
+  record_own_head_checked_native(world, cfg.home_dir, user_id, root_b64, next_seq, new_head_hash_b64)?
+  let prev_svc = id.get_str("service_id").unwrap_or("")
+  let eff_svc = if prev_svc.length() > 0 && is_valid_service_id_native(prev_svc) {
+    prev_svc
+  } else {
+    service_id_for_server_native(cfg.base_url)?
+  }
+  let norm_srv = trim_trailing_slashes(cfg.base_url)
+  rmw_json_state_locked_native(world, cfg.home_dir, "identity", fn(cur_res : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let cur_id = match cur_res? {
+      Some(j) => j
+      None => return Err("缺少本地身份 identity.json，无法更新恢复码记录")
+    }
+    let next_fields : Array[(String, json::Json)] = []
+    match cur_id.as_obj() {
+      Some(obj) => {
+        for pair in obj.entries() {
+          if pair.0 != "head_seq" && pair.0 != "head_hash" && pair.0 != "pk_recovery" && pair.0 != "pk_backup_box" && pair.0 != "synced" && pair.0 != "last_synced_at_ms" && pair.0 != "service_id" && pair.0 != "server" {
+            next_fields.push(pair)
+          }
+        }
+      }
+      None => return Err("identity.json is not a JSON object")
+    }
+    let cur_seq = cur_id.get_i64("head_seq").unwrap_or(-1L)
+    if next_seq >= cur_seq {
+      next_fields.push(("head_seq", json::Json::int(next_seq)))
+      next_fields.push(("head_hash", json::Json::str(new_head_hash_b64)))
+    } else {
+      next_fields.push(("head_seq", json::Json::int(cur_seq)))
+      next_fields.push(("head_hash", cur_id.get("head_hash").unwrap_or(json::Json::str(new_head_hash_b64))))
+    }
+    let cur_svc = cur_id.get_str("service_id").unwrap_or("")
+    let cur_srv = cur_id.get_str("server").unwrap_or("")
+    next_fields.push(("pk_recovery", json::Json::str(pk_rec_b64)))
+    next_fields.push(("pk_backup_box", json::Json::str(pk_box_b64)))
+    next_fields.push(("synced", json::Json::bool(true)))
+    next_fields.push(("last_synced_at_ms", json::Json::int(now_ms)))
+    next_fields.push(("service_id", json::Json::str(if cur_svc.length() > 0 { cur_svc } else { eff_svc })))
+    next_fields.push(("server", json::Json::str(if cur_srv.length() > 0 { cur_srv } else { norm_srv })))
+    Ok(JsonRmwOp::Write(json::Json::obj(next_fields)))
+  })?
   Ok(mrk1)
 }
 
@@ -4034,6 +4467,20 @@ fn ascii_lower_for_match(s : String) -> String {
     out[i] = (if v >= 65 && v <= 90 { v + 32 } else { v }).to_byte()
   }
   out.to_string()
+}
+
+fn keychain_append_ack_matches(status : Int, body : String, expected_seq : Int64, expected_hash : String) -> Bool {
+  if !should_commit_http_status(status) {
+    return false
+  }
+  match json::parse(body) {
+    Ok(j) => {
+      let hs = j.get_i64("head_seq").unwrap_or(-1L)
+      let hh = j.get_str("head_hash").unwrap_or("")
+      hs == expected_seq && hh == expected_hash
+    }
+    Err(_) => false
+  }
 }
 
 pub fn is_keychain_conflict_error(status : Int, body : String) -> Bool {
@@ -4118,6 +4565,10 @@ fn inspect_keychain_after_conflict_with_timeouts_native(
     Ok(k) => k
     Err(e) => return KeychainConflictCheck::Indeterminate(identity_fault(.CloudRecord, "云端身份校验失败（" + e + "），本机待确认密钥已保留")),
   }
+  match check_and_record_keychain_head_native(world, cfg.home_dir, user_id, entries, kc) {
+    Ok(_) => ()
+    Err(e) => return KeychainConflictCheck::Indeterminate(identity_fault(.CloudRecord, e)),
+  }
   if kc.root_id_b64 == pending_root_b64 {
     for i in 0..<entries.length() {
       if entries[i].get_str("entry_hash").unwrap_or("") == target_entry_hash_b64 {
@@ -4167,7 +4618,788 @@ enum GenesisInitOutcome {
   Failed(IdentityFault)
 }
 
-/// Reconcile `identity_pending.json` written prior to POSTing `genesis` or `device.add`.
+fn find_active_device_in_kc_native(kc : VerifiedKeychain, device_id : String, pk_sign_b64 : String) -> Option[PersonDevice] {
+  let pk_sign = match b64url_decode(pk_sign_b64) { Ok(b) => b; Err(_) => return None }
+  for d in kc.active_devices {
+    if d.device_id == device_id && bytes_eq(d.pk_device_sign, pk_sign) {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn build_device_rekey_entry_native(
+  kc : VerifiedKeychain,
+  cur_dev : PersonDevice,
+  new_pk_box : Bytes,
+  sk_sign : Bytes,
+  now_ms : Int64,
+) -> Result[(PersonDevice, Int64, Bytes, String, json::Json), String] {
+  // Copy EVERY field except pk_device_box so `same_device_but_box` passes strictly.
+  let new_dev = PersonDevice::{
+    device_id: cur_dev.device_id,
+    label: cur_dev.label,
+    platform: cur_dev.platform,
+    hw_presence: cur_dev.hw_presence,
+    pk_device_sign: cur_dev.pk_device_sign,
+    pk_device_box: new_pk_box,
+    pk_approval_p256: cur_dev.pk_approval_p256,
+    added_at_ms: cur_dev.added_at_ms,
+  }
+  let next_seq = kc.head_seq + 1L
+  let unsigned_cbor = person_entry_unsigned_cbor_native(
+    next_seq, kc.head_hash, "device.rekey", Some(new_dev), "", Bytes::new(0), Bytes::new(0), "device", cur_dev.device_id, now_ms,
+  )?
+  let sig = sign_person_entry_native(sk_sign, unsigned_cbor)?
+  let signed_cbor = person_entry_signed_cbor_native(
+    next_seq, kc.head_hash, "device.rekey", Some(new_dev), "", Bytes::new(0), Bytes::new(0), "device", cur_dev.device_id, now_ms, sig,
+  )?
+  let ce = match link_core::person_entry_from_cbor_bytes(signed_cbor) {
+    Ok(v) => v
+    Err(e) => return Err("device.rekey self-check parse failed: " + link_core::core_error_message(e))
+  }
+  match link_core::apply_person_entry(kc.core_chain, ce) {
+    Ok(_) => ()
+    Err(e) => return Err("device.rekey self-check failed: " + link_core::core_error_message(e))
+  }
+  let new_head_hash = crypto::sha256(signed_cbor)
+  let new_head_hash_b64 = b64url_encode(new_head_hash)
+  let entry_json = json::Json::obj([
+    ("expected_head_seq", json::Json::int(kc.head_seq)),
+    ("root_id", json::Json::str(kc.root_id_b64)),
+    ("seq", json::Json::int(next_seq)),
+    ("prev_hash", json::Json::str(b64url_encode(kc.head_hash))),
+    ("entry_hash", json::Json::str(new_head_hash_b64)),
+    ("kind", json::Json::str("device.rekey")),
+    ("signer_kind", json::Json::str("device")),
+    ("signer_id", json::Json::str(cur_dev.device_id)),
+    ("device_id", json::Json::str(cur_dev.device_id)),
+    ("pk_device_sign", json::Json::str(b64url_encode(cur_dev.pk_device_sign))),
+    ("entry_b64", json::Json::str(b64url_encode(signed_cbor))),
+    ("created_at_ms", json::Json::int(now_ms)),
+  ])
+  Ok((new_dev, next_seq, new_head_hash, new_head_hash_b64, entry_json))
+}
+
+fn build_rekey_pending_json_native(
+  user_id : String,
+  service_id : String,
+  server_url : String,
+  root_b64 : String,
+  prev_hash_b64 : String,
+  head_seq : Int64,
+  head_hash_b64 : String,
+  new_dev : PersonDevice,
+  approval_key_id : String,
+  sk_sign_b64 : String,
+  new_sk_box_b64 : String,
+  sk_p256_b64 : String,
+  pk_recovery_b64 : String,
+  pk_backup_box_b64 : String,
+  retired : Array[json::Json],
+  entry_json : json::Json,
+) -> json::Json {
+  let fields : Array[(String, json::Json)] = [
+    ("kind", json::Json::str("device.rekey")),
+    ("user_id", json::Json::str(user_id)),
+    ("service_id", json::Json::str(service_id)),
+    ("server", json::Json::str(trim_trailing_slashes(server_url))),
+    ("root_id", json::Json::str(root_b64)),
+    ("prev_hash", json::Json::str(prev_hash_b64)),
+    ("head_seq", json::Json::int(head_seq)),
+    ("head_hash", json::Json::str(head_hash_b64)),
+    ("device", device_to_json_native(new_dev)),
+    ("approval_key_id", json::Json::str(approval_key_id)),
+    ("sk_device_sign", json::Json::str(sk_sign_b64)),
+    ("sk_device_box", json::Json::str(new_sk_box_b64)),
+    ("sk_approval_p256", json::Json::str(sk_p256_b64)),
+    ("pk_recovery", json::Json::str(pk_recovery_b64)),
+    ("pk_backup_box", json::Json::str(pk_backup_box_b64)),
+    ("entry_json", entry_json),
+  ]
+  if retired.length() > 0 {
+    fields.push(("retired_sk_device_boxes", json::Json::arr(retired)))
+  }
+  json::Json::obj(fields)
+}
+
+fn fetch_verified_keychain_with_head_check_native(
+  world : World,
+  cfg : RelayConfig,
+  user_id : String,
+  expected_root_b64 : String,
+) -> Result[Option[VerifiedKeychain], IdentityFault] {
+  let (kst, kbody) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+    method: "GET",
+    path: "/api/v1/users/" + user_id + "/keychain",
+    body_json: "",
+  })
+  if !should_commit_http_status(kst) {
+    if kst == 404 {
+      return Ok(None)
+    }
+    return Err(identity_fault_from_http(kst, kbody))
+  }
+  let kj = match json::parse(kbody) {
+    Ok(v) => v
+    Err(_) => return Err(identity_fault(.ServiceReply, "云端身份响应解析失败，本机待确认密钥已保留"))
+  }
+  let ents = kj.get_array("entries").unwrap_or([])
+  if ents.length() == 0 {
+    return Ok(None)
+  }
+  match own_keys_need_update_native(ents) {
+    Some(f) => return Err(f)
+    None => ()
+  }
+  let kc = match verify_person_keychain_native(ents, expected_root_b64) {
+    Ok(k) => k
+    Err(e) => return Err(identity_fault(.CloudRecord, "校验云端身份失败：" + e))
+  }
+  match check_and_record_keychain_head_native(world, cfg.home_dir, user_id, ents, kc) {
+    Ok(_) => Ok(Some(kc))
+    Err(e) => Err(identity_fault(.CloudRecord, e))
+  }
+}
+
+/// Upgrade this device's 32-byte X25519 box key to a 1216-byte X-Wing key via `device.rekey`.
+/// Persists `identity_pending.json` (including the old keypair in `retired_sk_device_boxes`)
+/// BEFORE POSTing so crashes or 409 conflicts safely reconcile with the same new keypair.
+pub fn rekey_local_device_native(
+  world : World,
+  cfg : RelayConfig,
+  user_id : String,
+  known_kc_opt : Option[VerifiedKeychain],
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[VerifiedKeychain, String] {
+  let mut out : Result[VerifiedKeychain, String] = Err("另一个进程正在更新本机身份，请稍后重试")
+  let mut lock_err = ""
+  IDENTITY_STATE_LOCK.with_lock(fn(_u : Int) -> Unit {
+    match with_identity_file_lock_native(world, cfg.home_dir, fn() -> Unit {
+      out = rekey_local_device_locked_native(world, cfg, user_id, known_kc_opt, emit)
+    }) {
+      Ok(_) => ()
+      Err(e) => lock_err = e
+    }
+  })
+  if lock_err.length() > 0 {
+    return Err(lock_err)
+  }
+  out
+}
+
+fn rekey_local_device_locked_native(
+  world : World,
+  cfg : RelayConfig,
+  user_id : String,
+  known_kc_opt : Option[VerifiedKeychain],
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[VerifiedKeychain, String] {
+  let id = match load_json_state_checked(world, cfg.home_dir, "identity")? {
+    Some(j) => j
+    None => return Err("缺少本地身份 identity.json，无法升级设备密钥")
+  }
+  if !identity_matches_account_service_native(id, user_id, cfg.base_url) {
+    return Err("本机身份与当前账号不匹配")
+  }
+  let root_b64 = id.get_str("root_id").unwrap_or("")
+  let dev = id.get("device").unwrap_or(json::Json::null())
+  let dev_id = dev.get_str("device_id").unwrap_or("")
+  let pk_sign_b64 = dev.get_str("pk_device_sign").unwrap_or("")
+  let sk_sign_b64 = id.get_str("sk_device_sign").unwrap_or("")
+  let old_pk_box_b64 = dev.get_str("pk_device_box").unwrap_or("")
+  let old_sk_box_b64 = id.get_str("sk_device_box").unwrap_or("")
+  let sk_p256_b64 = id.get_str("sk_approval_p256").unwrap_or("")
+  let approval_key_id = id.get_str("approval_key_id").unwrap_or("")
+  let kc = match known_kc_opt {
+    Some(k) => k
+    None => fetch_verified_keychain_native(world, cfg, user_id, root_b64)?
+  }
+  let cur_dev = match find_active_device_in_kc_native(kc, dev_id, pk_sign_b64) {
+    Some(d) => d
+    None => return Err("当前设备不在有效设备列表中，无法升级设备密钥")
+  }
+  let local_pk_box = identity_pk_device_box_native(id)
+  if is_suite2_box_key_native(cur_dev.pk_device_box) && bytes_eq(cur_dev.pk_device_box, local_pk_box) {
+    return Ok(kc)
+  }
+  if cur_dev.pk_device_box.length() != 32 && !is_suite2_box_key_native(cur_dev.pk_device_box) {
+    return Err("当前设备密钥长度不支持自动升级")
+  }
+  let prev_svc = id.get_str("service_id").unwrap_or("")
+  let eff_svc = if prev_svc.length() > 0 && is_valid_service_id_native(prev_svc) {
+    prev_svc
+  } else {
+    service_id_for_server_native(cfg.base_url)?
+  }
+  let sk_sign = b64url_decode(sk_sign_b64)?
+  let new_sk_box = match random_bytes_or_err(world, 32) {
+    Ok(b) => b
+    Err(e) => { wipe_bytes(sk_sign); return Err(e) }
+  }
+  let new_pk_box = match link_core::box_public_key(new_sk_box) {
+    Ok(p) => p
+    Err(e) => {
+      wipe_bytes(sk_sign)
+      wipe_bytes(new_sk_box)
+      return Err("xwing keygen failed: " + link_core::core_error_message(e))
+    }
+  }
+  let now_ms = clock_now_ms(world)
+  let built = build_device_rekey_entry_native(kc, cur_dev, new_pk_box, sk_sign, now_ms)
+  wipe_bytes(sk_sign)
+  let (new_dev, next_seq, new_head_hash, new_head_hash_b64, entry_json) = match built {
+    Ok(t) => t
+    Err(e) => { wipe_bytes(new_sk_box); return Err(e) }
+  }
+  let new_sk_box_b64 = b64url_encode(new_sk_box)
+  wipe_bytes(new_sk_box)
+  let retired = retired_sk_device_boxes_json_native(id)
+  if old_pk_box_b64.length() > 0 && old_sk_box_b64.length() > 0 {
+    append_retired_sk_device_box_unique_native(retired, old_pk_box_b64, old_sk_box_b64)
+  }
+  let pending = build_rekey_pending_json_native(
+    user_id, eff_svc, cfg.base_url, root_b64, b64url_encode(kc.head_hash),
+    next_seq, new_head_hash_b64, new_dev, approval_key_id, sk_sign_b64, new_sk_box_b64, sk_p256_b64,
+    b64url_encode(kc.pk_recovery), b64url_encode(kc.pk_backup_box), retired, entry_json,
+  )
+  save_identity_pending_native(world, cfg.home_dir, pending)?
+  let (pst, pbody) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+    method: "POST",
+    path: "/api/v1/me/keychain/entries",
+    body_json: json_stringify_or_empty(entry_json),
+  })
+  if keychain_append_ack_matches(pst, pbody, next_seq, new_head_hash_b64) {
+    record_own_head_checked_native(world, cfg.home_dir, user_id, root_b64, next_seq, new_head_hash_b64)?
+    promote_pending_to_identity_native(
+      world, cfg.home_dir, pending, next_seq, new_head_hash_b64,
+      b64url_encode(kc.pk_recovery), b64url_encode(kc.pk_backup_box), kc.recovered_since_seq, now_ms,
+    )?
+    // Return updated keychain immediately (and refresh via server on conflict/reconcile).
+    let fresh = match fetch_verified_keychain_native(world, cfg, user_id, root_b64) {
+      Ok(k) => k
+      Err(_) => {
+        let pe_cbor = b64url_decode(entry_json.get_str("entry_b64").unwrap_or(""))?
+        let pe = match link_core::person_entry_from_cbor_bytes(pe_cbor) {
+          Ok(e) => e
+          Err(ce) => return Err("设备密钥已升级，但解析本地条目失败: " + link_core::core_error_message(ce))
+        }
+        let next_core = match link_core::apply_person_entry(kc.core_chain, pe) {
+          Ok(st) => st
+          Err(ce) => return Err("设备密钥已升级，但更新本地钥匙链失败: " + link_core::core_error_message(ce))
+        }
+        let next_kc = keychain_of_state_native(next_core)
+        let next_dh = kc.device_box_history.copy()
+        next_dh.push((next_seq, new_dev.device_id, link_core::suite_id_v2))
+        VerifiedKeychain::{
+          ..next_kc,
+          device_box_history: next_dh,
+          backup_box_history: kc.backup_box_history.copy(),
+        }
+      }
+    }
+    return Ok(fresh)
+  }
+  if should_commit_http_status(pst) || pst == 0 || pst >= 500 || pst == 401 || pst == 408 || pst == 429 || is_keychain_conflict_error(pst, pbody) {
+    match reconcile_pending_identity_locked_native_opts(world, cfg, user_id, true, emit) {
+      Ok((0, _)) => return fetch_verified_keychain_native(world, cfg, user_id, root_b64)
+      Ok((2, _)) => return Err("设备已失效，请用恢复码恢复")
+      Ok((_, _)) => return Err("设备密钥升级尚未确认")
+      Err(fault) => return Err(fault.detail)
+    }
+  }
+  remove_identity_pending_if_hash_native(world, cfg.home_dir, new_head_hash_b64)
+  Err("升级设备密钥失败：" + format_http_error_short(pst, pbody))
+}
+
+/// Serialize all identity mutations (`ensure`, `rekey`, `rotate`, `reconcile`, `genesis`, recovery enroll)
+/// across sync, command, and link threads in this process.
+let IDENTITY_STATE_LOCK : Mutex[Int] = Mutex::new(0)
+
+/// Set when automatic `recovery.rotate` succeeds outside a sync pass so the runtime wakes sync to reseal chats promptly.
+let AUTO_ROTATE_SYNC_NEEDED : Mutex[Int] = Mutex::new(0)
+
+pub fn take_auto_rotate_sync_needed_native() -> Bool {
+  let mut needed = false
+  AUTO_ROTATE_SYNC_NEEDED.update(fn(v : Int) -> Int {
+    needed = v != 0
+    0
+  })
+  needed
+}
+
+/// Ensure this account's local device box key and backup box key are both suite 2 (1216B X-Wing).
+/// Fast path performs zero HTTP calls when there is no pending `device.rekey` and both keys are suite 2.
+/// If another process currently holds `identity.lock`, skips upgrading this round rather than clobbering keys.
+pub fn ensure_local_suite2_keys_native(
+  world : World,
+  cfg : RelayConfig,
+  user_id : String,
+  known_kc_opt : Option[VerifiedKeychain],
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Option[VerifiedKeychain], String] {
+  if cfg.home_dir.length() == 0 || cfg.session_token.length() == 0 || user_id.length() == 0 {
+    return Ok(known_kc_opt)
+  }
+  let mut out : Result[Option[VerifiedKeychain], String] = Ok(known_kc_opt)
+  let mut lock_err = ""
+  IDENTITY_STATE_LOCK.with_lock(fn(_u : Int) -> Unit {
+    match with_identity_file_lock_native(world, cfg.home_dir, fn() -> Unit {
+      out = ensure_local_suite2_keys_locked_native(world, cfg, user_id, known_kc_opt, emit)
+    }) {
+      Ok(_) => ()
+      Err(e) => lock_err = e
+    }
+  })
+  if lock_err.length() > 0 {
+    return Err(lock_err)
+  }
+  out
+}
+
+fn ensure_local_suite2_keys_locked_native(
+  world : World,
+  cfg : RelayConfig,
+  user_id : String,
+  known_kc_opt : Option[VerifiedKeychain],
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Option[VerifiedKeychain], String] {
+  let mut kc_opt = known_kc_opt
+  let pending_opt = load_identity_pending_native(world, cfg.home_dir)?
+  match pending_opt {
+    Some(p) => {
+      if identity_matches_account_service_native(p, user_id, cfg.base_url) && p.get_str("kind").unwrap_or("") == "device.rekey" {
+        match reconcile_pending_identity_locked_native_opts(world, cfg, user_id, true, emit) {
+          Ok((0, _)) => kc_opt = None
+          Ok((2, _)) => return Err("设备已失效，请用恢复码恢复")
+          Ok((_, _)) => ()
+          Err(f) => return Err(f.detail)
+        }
+      }
+    }
+    None => ()
+  }
+  let id_opt = load_json_state_checked(world, cfg.home_dir, "identity")?
+  let id = match id_opt {
+    Some(j) => j
+    None => return Ok(kc_opt)
+  }
+  if !identity_matches_account_service_native(id, user_id, cfg.base_url) {
+    return Ok(kc_opt)
+  }
+  let root_b64 = id.get_str("root_id").unwrap_or("")
+  let dev_j = id.get("device").unwrap_or(json::Json::null())
+  let dev_id = dev_j.get_str("device_id").unwrap_or("")
+  let pk_sign_b64 = dev_j.get_str("pk_device_sign").unwrap_or("")
+  let local_pk_dev = identity_pk_device_box_native(id)
+  let local_pk_bk = b64_decode_or_empty(id.get_str("pk_backup_box").unwrap_or(""))
+  let mut dev_needs = !is_suite2_box_key_native(local_pk_dev)
+  let mut bk_needs = !is_suite2_box_key_native(local_pk_bk)
+  match kc_opt {
+    Some(k) => {
+      if !is_suite2_box_key_native(k.pk_backup_box) {
+        bk_needs = true
+      }
+      match find_active_device_in_kc_native(k, dev_id, pk_sign_b64) {
+        Some(cur_dev) => if !bytes_eq(cur_dev.pk_device_box, local_pk_dev) { dev_needs = true }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  if !dev_needs && !bk_needs {
+    return Ok(kc_opt)
+  }
+  // Always re-fetch inside the lock before mutating so a stale `known_kc_opt` cannot cause a double rekey or rotation.
+  let mut kc = fetch_verified_keychain_native(world, cfg, user_id, root_b64)?
+  let cur_dev_mismatch = match find_active_device_in_kc_native(kc, dev_id, pk_sign_b64) {
+    Some(cur_dev) => !bytes_eq(cur_dev.pk_device_box, local_pk_dev)
+    None => false
+  }
+  if !is_suite2_box_key_native(local_pk_dev) || cur_dev_mismatch {
+    kc = rekey_local_device_locked_native(world, cfg, user_id, Some(kc), emit)?
+  }
+  if !is_suite2_box_key_native(kc.pk_backup_box) {
+    let mrk1 = rotate_recovery_code_locked_native(world, cfg, user_id)?
+    AUTO_ROTATE_SYNC_NEEDED.update(fn(_v : Int) -> Int { 1 })
+    emit(link_ui::Ev::HydrateRecoveryReminder(true))
+    emit(link_ui::Ev::OneTimeRecoveryCode(mrk1))
+    emit(link_ui::Ev::StatusNotice(link_ui::Notice::CodeMade))
+    let fresh = fetch_verified_keychain_native(world, cfg, user_id, root_b64)?
+    return Ok(Some(fresh))
+  }
+  Ok(Some(kc))
+}
+
+/// In-process record of backfilled `(home_dir|channel_id|dev_lower|pk_hash|epoch)` keys
+/// so a disk-write failure cannot cause a `channel_dirty` backfill loop within the same process.
+let BACKFILL_DONE_MEM : Mutex[Array[String]] = Mutex::new([])
+
+fn backfill_done_key_native(channel_id : String, device_id : String, pk_device_box : Bytes) -> String {
+  channel_id + "|" + ascii_lower_for_match(device_id) + "|" + b64url_encode(crypto::sha256(pk_device_box))
+}
+
+fn backfill_done_epoch_key_native(base_key : String, epoch : Int64) -> String {
+  base_key + "|" + epoch.to_string()
+}
+
+fn clear_backfill_done_mem_for_home_native(home_dir : String) -> Unit {
+  let prefix = home_dir + "|"
+  BACKFILL_DONE_MEM.with_lock(fn(v : Array[String]) -> Unit {
+    let keep : Array[String] = []
+    for k in v {
+      if !str_starts_with_ascii(k, prefix) {
+        keep.push(k)
+      }
+    }
+    v.clear()
+    for k in keep {
+      v.push(k)
+    }
+  })
+}
+
+fn backfill_done_json_has_epoch(done_json : Option[json::Json], base_key : String, ep_key : String) -> Bool {
+  match done_json {
+    Some(j) => j.get_bool(base_key).unwrap_or(false) || j.get_bool(ep_key).unwrap_or(false)
+    None => false
+  }
+}
+
+fn backfill_epoch_is_done_native(world : World, home_dir : String, base_key : String, epoch : Int64) -> Bool {
+  let ep_key = backfill_done_epoch_key_native(base_key, epoch)
+  let mem_key = home_dir + "|" + ep_key
+  let mut in_mem = false
+  BACKFILL_DONE_MEM.with_lock(fn(v : Array[String]) -> Unit {
+    if str_in_array(v, mem_key) {
+      in_mem = true
+    }
+  })
+  if in_mem {
+    return true
+  }
+  let done_json = match load_json_state_checked(world, home_dir, "backfill_done") {
+    Ok(v) => v
+    Err(_) => None
+  }
+  backfill_done_json_has_epoch(done_json, base_key, ep_key)
+}
+
+fn mark_backfill_epochs_done_native(world : World, home_dir : String, base_key : String, epochs : Array[Int64]) -> Unit {
+  if epochs.length() == 0 {
+    return ()
+  }
+  let ep_keys : Array[String] = []
+  for ep in epochs {
+    ep_keys.push(backfill_done_epoch_key_native(base_key, ep))
+  }
+  BACKFILL_DONE_MEM.with_lock(fn(v : Array[String]) -> Unit {
+    for ek in ep_keys {
+      let mk = home_dir + "|" + ek
+      if !str_in_array(v, mk) {
+        v.push(mk)
+      }
+    }
+  })
+  let _ = rmw_json_state_locked_native(world, home_dir, "backfill_done", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let entries : Array[(String, json::Json)] = []
+    match cur? {
+      Some(j) => match j.as_obj() {
+        Some(obj) => {
+          for pair in obj.entries() {
+            if !str_in_array(ep_keys, pair.0) {
+              entries.push(pair)
+            }
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+    for ek in ep_keys {
+      entries.push((ek, json::Json::bool(true)))
+    }
+    Ok(JsonRmwOp::Write(json::Json::obj(entries)))
+  })
+}
+
+/// Returns `backfill_done` base keys for every rekeyed suite-2 sibling device in `my_kc`
+/// whose box actually appears (with suite 2) in `boxes`.
+fn own_sealed_sibling_done_keys_native(
+  channel_id : String,
+  my_dev_id : String,
+  my_kc : VerifiedKeychain,
+  boxes : Array[json::Json],
+) -> Array[String] {
+  let out : Array[String] = []
+  if boxes.length() == 0 {
+    return out
+  }
+  let my_dev_lower = ascii_lower_for_match(my_dev_id)
+  for dev in my_kc.active_devices {
+    let did_lower = ascii_lower_for_match(dev.device_id)
+    if did_lower == my_dev_lower || !my_kc.device_rekeyed_to_suite2(dev.device_id) || dev.pk_device_box.length() != 1216 {
+      continue
+    }
+    let want_rid = "dev:" + did_lower
+    let mut found = false
+    for b in boxes {
+      if b.get_i64("suite_id").unwrap_or(0L) == link_core::suite_id_v2.to_int64()
+        && ascii_lower_for_match(b.get_str("recipient_id").unwrap_or("")) == want_rid {
+        found = true
+        break
+      }
+    }
+    if found {
+      out.push(backfill_done_key_native(channel_id, dev.device_id, dev.pk_device_box))
+    }
+  }
+  out
+}
+
+fn own_sealed_sibling_done_keys_for_uid_native(
+  channel_id : String,
+  my_uid : String,
+  my_root : Bytes,
+  my_dev_id : String,
+  people : Array[(String, VerifiedKeychain)],
+  boxes : Array[json::Json],
+) -> Array[String] {
+  for pair in people {
+    if pair.0 == my_uid && bytes_eq(pair.1.root_id, my_root) {
+      return own_sealed_sibling_done_keys_native(channel_id, my_dev_id, pair.1, boxes)
+    }
+  }
+  []
+}
+
+fn mark_backfill_done_keys_for_epoch_native(
+  world : World,
+  home_dir : String,
+  done_keys : Array[String],
+  epoch : Int64,
+) -> Unit {
+  if home_dir.length() == 0 || done_keys.length() == 0 {
+    return ()
+  }
+  for dk in done_keys {
+    mark_backfill_epochs_done_native(world, home_dir, dk, [epoch])
+  }
+}
+
+fn find_active_dev_matching_pk_native(kc : VerifiedKeychain, device_id : String, pk_box : Bytes) -> Bool {
+  let want = ascii_lower_for_match(device_id)
+  for d in kc.active_devices {
+    if ascii_lower_for_match(d.device_id) == want && bytes_eq(d.pk_device_box, pk_box) {
+      return true
+    }
+  }
+  false
+}
+
+/// Symmetric sibling-device suite 2 backfill via `POST /api/v1/channels/{id}/epochs/boxes`.
+/// Non-blocking: logs and retries unfinished targets on the next sync.
+fn backfill_ack_matches(status : Int, body : String, expected_channel_id : String, expected_written : Int64) -> Bool {
+  if !should_commit_http_status(status) {
+    return false
+  }
+  match json::parse(body) {
+    Ok(j) => {
+      let ch = j.get_str("channel_id").unwrap_or("")
+      let wr = j.get_i64("written").unwrap_or(-1L)
+      ch == expected_channel_id && wr == expected_written
+    }
+    Err(_) => false
+  }
+}
+
+fn backfill_sibling_devices_for_channel_native(
+  world : World,
+  cfg : RelayConfig,
+  channel_id : String,
+  my_uid : String,
+  my_root : Bytes,
+  id_opt : Option[json::Json],
+  roster : VerifiedRoster,
+  cur_epoch : Int64,
+  epoch_keys : Array[(Int64, Bytes)],
+  ch_opt : Option[json::Json],
+) -> Unit {
+  let my_id = match id_opt { Some(j) => j; None => return () }
+  let my_dev_id = ascii_lower_for_match(my_id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or(""))
+  if my_dev_id.length() == 0 || my_uid.length() == 0 || my_root.length() != 32 {
+    return ()
+  }
+  let mut my_kc_opt : Option[VerifiedKeychain] = None
+  for pair in roster.member_keychains {
+    if pair.0 == my_uid && bytes_eq(pair.1.root_id, my_root) {
+      my_kc_opt = Some(pair.1)
+      break
+    }
+  }
+  let mut cur_kc = match my_kc_opt { Some(k) => k; None => return () }
+  let path = "/api/v1/channels/" + channel_id + "/epochs/boxes"
+  let targets : Array[PersonDevice] = []
+  for dev in cur_kc.active_devices {
+    if ascii_lower_for_match(dev.device_id) == my_dev_id {
+      continue
+    }
+    if !cur_kc.device_rekeyed_to_suite2(dev.device_id) {
+      continue
+    }
+    targets.push(dev)
+  }
+  if targets.length() == 0 {
+    return ()
+  }
+  let done_json = match load_json_state_checked(world, cfg.home_dir, "backfill_done") {
+    Ok(v) => v
+    Err(_) => None
+  }
+  let mem_prefix = cfg.home_dir + "|"
+  let mem_keys : Array[String] = []
+  BACKFILL_DONE_MEM.with_lock(fn(v : Array[String]) -> Unit {
+    for k in v {
+      if str_starts_with_ascii(k, mem_prefix) {
+        mem_keys.push(k)
+      }
+    }
+  })
+  for dev in targets {
+    let dev_lower = ascii_lower_for_match(dev.device_id)
+    let done_key = backfill_done_key_native(channel_id, dev.device_id, dev.pk_device_box)
+    match done_json {
+      Some(j) => if j.get_bool(done_key).unwrap_or(false) { continue }
+      None => ()
+    }
+    let boxes : Array[json::Json] = []
+    let box_epochs : Array[Int64] = []
+    let mut ep = 1L
+    while ep <= cur_epoch {
+      if !was_user_member_in_epoch_native(roster, my_uid, ep) {
+        ep = ep + 1L
+        continue
+      }
+      let ep_key = backfill_done_epoch_key_native(done_key, ep)
+      if str_in_array(mem_keys, mem_prefix + ep_key) || backfill_done_json_has_epoch(done_json, done_key, ep_key) {
+        ep = ep + 1L
+        continue
+      }
+      let mut k_opt : Option[Bytes] = None
+      let mut owns_k = false
+      for pair in epoch_keys {
+        if pair.0 == ep {
+          k_opt = Some(pair.1)
+          break
+        }
+      }
+      if k_opt is None {
+        match ch_opt {
+          Some(ch) => match lookup_cached_epoch_key_native(ch, ep) {
+            Some(ck) => match verify_epoch_key_commit_str(channel_id, ep, ck, roster.epoch_commit(ep)) {
+              Ok(_) => {
+                k_opt = Some(ck)
+                owns_k = true
+              }
+              Err(_) => wipe_bytes(ck)
+            }
+            None => ()
+          }
+          None => ()
+        }
+      }
+      match k_opt {
+        Some(k_ep) => {
+          let eph = match random_bytes_or_err(world, 64) {
+            Ok(b) => b
+            Err(_) => {
+              if owns_k { wipe_bytes(k_ep) }
+              ep = ep + 1L
+              continue
+            }
+          }
+          let sealed_res = seal_epoch_box_native(channel_id, ep, "dev:" + dev.device_id, dev.pk_device_box, k_ep, eph)
+          wipe_bytes(eph)
+          if owns_k { wipe_bytes(k_ep) }
+          match sealed_res {
+            Ok(eb) => {
+              boxes.push(json::Json::obj([
+                ("epoch_id", json::Json::int(ep)),
+                ("recipient_id", json::Json::str(eb.recipient_id)),
+                ("suite_id", json::Json::int(eb.suite_id.to_int64())),
+                ("enc_b64", json::Json::str(b64url_encode(eb.enc))),
+                ("ct_b64", json::Json::str(b64url_encode(eb.ct))),
+              ]))
+              box_epochs.push(ep)
+            }
+            Err(e) => log_fault_native(world, "backfilling sibling device box", e)
+          }
+        }
+        None => ()
+      }
+      ep = ep + 1L
+    }
+    if boxes.length() == 0 {
+      continue
+    }
+    let mut offset = 0
+    while offset < boxes.length() {
+      let mut end = offset + 500
+      if end > boxes.length() {
+        end = boxes.length()
+      }
+      let batch : Array[json::Json] = []
+      let batch_epochs : Array[Int64] = []
+      for bi in offset..<end {
+        batch.push(boxes[bi])
+        batch_epochs.push(box_epochs[bi])
+      }
+      let mut sent_ok = false
+      let mut attempt = 0
+      while attempt < 2 && !sent_ok {
+        let body = json_stringify_or_empty(json::Json::obj([
+          ("expected_keychain_seq", json::Json::int(cur_kc.head_seq)),
+          ("boxes", json::Json::arr(batch)),
+        ]))
+        let (st, resp_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+          method: "POST",
+          path: path,
+          body_json: body,
+        })
+        if backfill_ack_matches(st, resp_body, channel_id, batch.length().to_int64()) {
+          sent_ok = true
+        } else if st == 409 && attempt == 0 {
+          match fetch_verified_keychain_native(world, cfg, my_uid, cur_kc.root_id_b64) {
+            Ok(fresh) => {
+              cur_kc = fresh
+              if !find_active_dev_matching_pk_native(cur_kc, dev.device_id, dev.pk_device_box) {
+                break
+              }
+            }
+            Err(e) => {
+              log_fault_native(world, "refreshing keychain after backfill 409", e)
+              break
+            }
+          }
+        } else {
+          log_fault_native(world, "backfilling sibling epoch boxes", format_http_error_short(st, resp_body))
+          break
+        }
+        attempt = attempt + 1
+      }
+      if !sent_ok {
+        break
+      }
+      mark_backfill_epochs_done_native(world, cfg.home_dir, done_key, batch_epochs)
+      for be in batch_epochs {
+        mem_keys.push(mem_prefix + backfill_done_epoch_key_native(done_key, be))
+      }
+      offset = end
+    }
+  }
+}
+
+/// Reconcile `identity_pending.json` written prior to POSTing `genesis`, `device.add`, or `device.rekey`.
 /// Returns `Ok((0, mrk1_or_empty))` when reconciled/ready, `Ok((2, ""))` when device recovery is required,
 /// or `Err(fault)` when pending must be retained and the caller must stay on the retry gate.
 pub fn reconcile_pending_identity_native(
@@ -4180,6 +5412,53 @@ pub fn reconcile_pending_identity_native(
 }
 
 pub fn reconcile_pending_identity_native_opts(
+  world : World,
+  cfg : RelayConfig,
+  user_id : String,
+  silent_genesis : Bool,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[(Int, String), IdentityFault] {
+  match load_identity_pending_native(world, cfg.home_dir) {
+    Ok(None) => return Ok((0, ""))
+    Ok(Some(p)) => if !identity_matches_account_service_native(p, user_id, cfg.base_url) {
+      return Ok((0, ""))
+    }
+    Err(e) => return Err(identity_fault(.LocalFile, "identity_pending.json 损坏或权限异常：" + e))
+  }
+  let mut out : Result[(Int, String), IdentityFault] = Err(identity_fault(.LocalSave, "另一个进程正在更新本机身份，请稍后重试"))
+  let mut acquired = false
+  let mut lock_err = ""
+  IDENTITY_STATE_LOCK.with_lock(fn(_u : Int) -> Unit {
+    match with_identity_file_lock_native(world, cfg.home_dir, fn() -> Unit {
+      out = reconcile_pending_identity_locked_native_opts(world, cfg, user_id, silent_genesis, emit)
+    }) {
+      Ok(did_run) => acquired = did_run
+      Err(e) => lock_err = e
+    }
+  })
+  if lock_err.length() > 0 {
+    return Err(identity_fault(.LocalSave, lock_err))
+  }
+  if !acquired {
+    let has_local_id = match load_json_state_checked(world, cfg.home_dir, "identity") {
+      Ok(Some(idj)) => identity_matches_account_service_native(idj, user_id, cfg.base_url)
+      _ => false
+    }
+    if has_local_id {
+      log_fault_native(world, "reconciling pending identity while another process holds the lock", "另一个进程正在更新本机身份，继续使用本机身份")
+      emit(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
+      return Ok((0, ""))
+    }
+    return Err(identity_fault(.LocalSave, "另一个进程正在更新本机身份，请稍后重试"))
+  }
+  match out {
+    Ok((0, _)) => reseal_pending_channels_native(world, cfg, user_id, emit)
+    _ => ()
+  }
+  out
+}
+
+fn reconcile_pending_identity_locked_native_opts(
   world : World,
   cfg : RelayConfig,
   user_id : String,
@@ -4205,6 +5484,7 @@ pub fn reconcile_pending_identity_native_opts(
   let entry_json = pending.get("entry_json").unwrap_or(json::Json::null())
   let entry_body = json_stringify_or_empty(entry_json)
   let prev_hash_b64 = pending.get_str("prev_hash").unwrap_or("")
+  let pending_head_hash_b64 = pending.get_str("head_hash").unwrap_or("")
   let now_ms = clock_now_ms(world)
 
   let (kc_st, kc_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
@@ -4228,7 +5508,7 @@ pub fn reconcile_pending_identity_native_opts(
 
   if kc_entries.length() == 0 {
     if kind != "genesis" {
-      remove_identity_pending_native(world, cfg.home_dir)
+      remove_identity_pending_if_hash_native(world, cfg.home_dir, pending_head_hash_b64)
       return Ok((2, ""))
     }
     let (pst, pbody) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
@@ -4237,10 +5517,16 @@ pub fn reconcile_pending_identity_native_opts(
       body_json: entry_body,
     })
     if should_commit_http_status(pst) {
+      let g_seq = pending.get_i64("head_seq").unwrap_or(0L)
+      let g_hash = pending.get_str("head_hash").unwrap_or("")
+      match record_own_head_checked_native(world, cfg.home_dir, user_id, root_b64, g_seq, g_hash) {
+        Ok(_) => ()
+        Err(e) => return Err(identity_fault(.CloudRecord, e))
+      }
       promote_pending_or_fault_native(
         world, cfg.home_dir, pending,
-        pending.get_i64("head_seq").unwrap_or(0L),
-        pending.get_str("head_hash").unwrap_or(""),
+        g_seq,
+        g_hash,
         pending.get_str("pk_recovery").unwrap_or(""),
         pending.get_str("pk_backup_box").unwrap_or(""),
         None,
@@ -4248,14 +5534,12 @@ pub fn reconcile_pending_identity_native_opts(
       )?
       if silent_genesis {
         emit(link_ui::Ev::HydrateRecoveryReminder(true))
-        reseal_pending_channels_native(world, cfg, user_id, emit)
         return Ok((0, ""))
       }
-      match rotate_recovery_code_native(world, cfg, user_id) {
+      match rotate_recovery_code_locked_native(world, cfg, user_id) {
         Ok(mrk1) => {
           emit(link_ui::Ev::HydrateRecoveryReminder(true))
           emit(link_ui::Ev::OneTimeRecoveryCode(mrk1))
-          reseal_pending_channels_native(world, cfg, user_id, emit)
           return Ok((0, mrk1))
         }
         Err(e) => {
@@ -4268,14 +5552,13 @@ pub fn reconcile_pending_identity_native_opts(
     }
     if is_device_id_taken_error(pst, pbody) {
       clear_unconfirmed_partial_identity_native(world, cfg.home_dir, root_b64)
-      remove_identity_pending_native(world, cfg.home_dir)
-      return match initialize_personal_keychain_genesis_checked_native(world, cfg, user_id, new_id_if_taken=false) {
+      remove_identity_pending_if_hash_native(world, cfg.home_dir, pending_head_hash_b64)
+      return match initialize_personal_keychain_genesis_checked_locked_native(world, cfg, user_id, new_id_if_taken=false) {
         GenesisInitOutcome::Created(mrk1) => {
           emit(link_ui::Ev::HydrateRecoveryReminder(true))
           if !silent_genesis {
             emit(link_ui::Ev::OneTimeRecoveryCode(mrk1))
           }
-          reseal_pending_channels_native(world, cfg, user_id, emit)
           Ok((0, if silent_genesis { "" } else { mrk1 }))
         }
         GenesisInitOutcome::ConflictRecoveryRequired(_) => Ok((2, ""))
@@ -4297,13 +5580,11 @@ pub fn reconcile_pending_identity_native_opts(
           )?
           emit(link_ui::Ev::HydrateRecoveryReminder(true))
           if silent_genesis {
-            reseal_pending_channels_native(world, cfg, user_id, emit)
             return Ok((0, ""))
           }
-          match rotate_recovery_code_native(world, cfg, user_id) {
+          match rotate_recovery_code_locked_native(world, cfg, user_id) {
             Ok(mrk1) => {
               emit(link_ui::Ev::OneTimeRecoveryCode(mrk1))
-              reseal_pending_channels_native(world, cfg, user_id, emit)
               return Ok((0, mrk1))
             }
             Err(e) => {
@@ -4315,7 +5596,7 @@ pub fn reconcile_pending_identity_native_opts(
         }
         KeychainConflictCheck::OtherVerifiedRoot(_kc) => {
           clear_unconfirmed_partial_identity_native(world, cfg.home_dir, root_b64)
-          remove_identity_pending_native(world, cfg.home_dir)
+          remove_identity_pending_if_hash_native(world, cfg.home_dir, pending_head_hash_b64)
           return Ok((2, ""))
         }
         KeychainConflictCheck::Indeterminate(e) => {
@@ -4329,6 +5610,10 @@ pub fn reconcile_pending_identity_native_opts(
   let kc = match verify_person_keychain_native(kc_entries, root_b64) {
     Ok(k) => k
     Err(e) => {
+      match own_keys_need_update_native(kc_entries) {
+        Some(f) => return Err(f)
+        None => ()
+      }
       if kind == "genesis" {
         // ONLY clear pending when the server keychain itself verifies cleanly AND has a different root.
         // Corrupt/tampered responses MUST retain `identity_pending.json`.
@@ -4336,7 +5621,7 @@ pub fn reconcile_pending_identity_native_opts(
           Ok(other_kc) => {
             if other_kc.root_id_b64 != root_b64 {
               clear_unconfirmed_partial_identity_native(world, cfg.home_dir, root_b64)
-              remove_identity_pending_native(world, cfg.home_dir)
+              remove_identity_pending_if_hash_native(world, cfg.home_dir, pending_head_hash_b64)
               return Ok((2, ""))
             }
           }
@@ -4346,6 +5631,164 @@ pub fn reconcile_pending_identity_native_opts(
       }
       return Err(identity_fault(.CloudRecord, "校验云端身份失败：" + e))
     }
+  }
+
+  match check_and_record_keychain_head_native(world, cfg.home_dir, user_id, kc_entries, kc) {
+    Ok(_) => ()
+    Err(e) => return Err(identity_fault(.CloudRecord, e))
+  }
+
+  if kind == "device.rekey" {
+    let cur_dev = match find_active_device_in_kc_native(kc, dev_id, pk_sign_b64) {
+      Some(d) => d
+      None => {
+        remove_identity_pending_if_hash_native(world, cfg.home_dir, pending_head_hash_b64)
+        return Ok((2, ""))
+      }
+    }
+    let want_pk_box = b64_decode_or_empty(dev.get_str("pk_device_box").unwrap_or(""))
+    if want_pk_box.length() > 0 && bytes_eq(cur_dev.pk_device_box, want_pk_box) {
+      promote_pending_or_fault_native(
+        world, cfg.home_dir, pending,
+        kc.head_seq,
+        b64url_encode(kc.head_hash),
+        b64url_encode(kc.pk_recovery),
+        b64url_encode(kc.pk_backup_box),
+        kc.recovered_since_seq,
+        now_ms,
+      )?
+      return Ok((0, ""))
+    }
+    let sk_sign_b64 = pending.get_str("sk_device_sign").unwrap_or("")
+    let new_sk_box_b64 = pending.get_str("sk_device_box").unwrap_or("")
+    let sk_p256_b64 = pending.get_str("sk_approval_p256").unwrap_or("")
+    let approval_key_id = pending.get_str("approval_key_id").unwrap_or("")
+    let p_srv = pending.get_str("server").unwrap_or(cfg.base_url)
+    let p_svc = pending.get_str("service_id").unwrap_or("")
+    let eff_svc = if p_svc.length() > 0 && is_valid_service_id_native(p_svc) {
+      p_svc
+    } else {
+      match service_id_for_server_native(p_srv) { Ok(s) => s; Err(e) => return Err(identity_fault(.LocalSave, e)) }
+    }
+    let retired = retired_sk_device_boxes_json_native(pending)
+    let mut cur_kc = kc
+    let mut cur_pending = pending
+    let mut cur_entry_body = entry_body
+    let mut cur_prev_hash = prev_hash_b64
+    let mut cur_next_seq = pending.get_i64("head_seq").unwrap_or(kc.head_seq + 1L)
+    let mut cur_new_head_hash = pending.get_str("head_hash").unwrap_or("")
+    let mut attempt = 0
+    while attempt < 2 {
+      let cur_active = match find_active_device_in_kc_native(cur_kc, dev_id, pk_sign_b64) {
+        Some(d) => d
+        None => {
+          remove_identity_pending_if_hash_native(world, cfg.home_dir, cur_new_head_hash)
+          return Ok((2, ""))
+        }
+      }
+      if want_pk_box.length() > 0 && bytes_eq(cur_active.pk_device_box, want_pk_box) {
+        promote_pending_or_fault_native(
+          world, cfg.home_dir, cur_pending,
+          cur_kc.head_seq,
+          b64url_encode(cur_kc.head_hash),
+          b64url_encode(cur_kc.pk_recovery),
+          b64url_encode(cur_kc.pk_backup_box),
+          cur_kc.recovered_since_seq,
+          now_ms,
+        )?
+        return Ok((0, ""))
+      }
+      let head_matches = cur_prev_hash.length() > 0 && b64url_encode(cur_kc.head_hash) == cur_prev_hash && cur_entry_body.length() > 0 && cur_entry_body != "null"
+      if !head_matches {
+        let sk_sign = match b64url_decode(sk_sign_b64) {
+          Ok(b) => b
+          Err(e) => return Err(identity_fault(.LocalFile, e))
+        }
+        let built = build_device_rekey_entry_native(cur_kc, cur_active, want_pk_box, sk_sign, now_ms)
+        wipe_bytes(sk_sign)
+        let (new_dev, nseq, _nh, nh_b64, nentry) = match built {
+          Ok(t) => t
+          Err(e) => return Err(identity_fault(.LocalSave, e))
+        }
+        let np = build_rekey_pending_json_native(
+          user_id, eff_svc, p_srv, cur_kc.root_id_b64, b64url_encode(cur_kc.head_hash),
+          nseq, nh_b64, new_dev, approval_key_id, sk_sign_b64, new_sk_box_b64, sk_p256_b64,
+          b64url_encode(cur_kc.pk_recovery), b64url_encode(cur_kc.pk_backup_box), retired, nentry,
+        )
+        match save_identity_pending_native(world, cfg.home_dir, np) {
+          Ok(_) => ()
+          Err(e) => return Err(identity_fault(.LocalSave, e))
+        }
+        cur_pending = np
+        cur_entry_body = json_stringify_or_empty(nentry)
+        cur_prev_hash = b64url_encode(cur_kc.head_hash)
+        cur_next_seq = nseq
+        cur_new_head_hash = nh_b64
+      }
+      let (pst, pbody) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+        method: "POST",
+        path: "/api/v1/me/keychain/entries",
+        body_json: cur_entry_body,
+      })
+      if keychain_append_ack_matches(pst, pbody, cur_next_seq, cur_new_head_hash) {
+        match record_own_head_checked_native(world, cfg.home_dir, user_id, cur_kc.root_id_b64, cur_next_seq, cur_new_head_hash) {
+          Ok(_) => ()
+          Err(e) => return Err(identity_fault(.CloudRecord, e))
+        }
+        promote_pending_or_fault_native(
+          world, cfg.home_dir, cur_pending,
+          cur_next_seq,
+          cur_new_head_hash,
+          b64url_encode(cur_kc.pk_recovery),
+          b64url_encode(cur_kc.pk_backup_box),
+          cur_kc.recovered_since_seq,
+          now_ms,
+        )?
+        return Ok((0, ""))
+      }
+      if should_commit_http_status(pst) {
+        return Err(identity_fault(.ServiceReply, "云端返回的设备密钥确认无效，本机待确认密钥已保留"))
+      }
+      if pst == 0 || pst >= 500 || pst == 401 || pst == 408 || pst == 429 {
+        return Err(identity_fault_from_http(pst, pbody))
+      }
+      if is_keychain_conflict_error(pst, pbody) {
+        let refreshed = match fetch_verified_keychain_with_head_check_native(world, cfg, user_id, root_b64) {
+          Ok(Some(rk)) => rk
+          Ok(None) => return Err(identity_fault(.CloudRecord, "云端身份列表为空，本机待确认密钥已保留"))
+          Err(f) => return Err(f)
+        }
+        cur_kc = refreshed
+        cur_prev_hash = ""
+        if attempt == 1 {
+          let after_active = match find_active_device_in_kc_native(cur_kc, dev_id, pk_sign_b64) {
+            Some(d) => d
+            None => {
+              remove_identity_pending_if_hash_native(world, cfg.home_dir, cur_new_head_hash)
+              return Ok((2, ""))
+            }
+          }
+          if want_pk_box.length() > 0 && bytes_eq(after_active.pk_device_box, want_pk_box) {
+            promote_pending_or_fault_native(
+              world, cfg.home_dir, cur_pending,
+              cur_kc.head_seq,
+              b64url_encode(cur_kc.head_hash),
+              b64url_encode(cur_kc.pk_recovery),
+              b64url_encode(cur_kc.pk_backup_box),
+              cur_kc.recovered_since_seq,
+              now_ms,
+            )?
+            return Ok((0, ""))
+          }
+          return Err(identity_fault_from_http(pst, pbody))
+        }
+        attempt = attempt + 1
+        continue
+      }
+      remove_identity_pending_if_hash_native(world, cfg.home_dir, cur_new_head_hash)
+      return Err(identity_fault_from_http(pst, pbody))
+    }
+    return Err(identity_fault(.ServiceReply, "设备密钥升级冲突，稍后重试"))
   }
 
   if device_active_in_keychain_native(kc, dev_id, pk_sign_b64) {
@@ -4361,14 +5804,12 @@ pub fn reconcile_pending_identity_native_opts(
     if kind == "genesis" {
       if silent_genesis {
         emit(link_ui::Ev::HydrateRecoveryReminder(true))
-        reseal_pending_channels_native(world, cfg, user_id, emit)
         return Ok((0, ""))
       }
-      match rotate_recovery_code_native(world, cfg, user_id) {
+      match rotate_recovery_code_locked_native(world, cfg, user_id) {
         Ok(mrk1) => {
           emit(link_ui::Ev::HydrateRecoveryReminder(true))
           emit(link_ui::Ev::OneTimeRecoveryCode(mrk1))
-          reseal_pending_channels_native(world, cfg, user_id, emit)
           return Ok((0, mrk1))
         }
         Err(e) => {
@@ -4393,13 +5834,19 @@ pub fn reconcile_pending_identity_native_opts(
       body_json: entry_body,
     })
     if should_commit_http_status(pst) {
+      let a_seq = pending.get_i64("head_seq").unwrap_or(kc.head_seq + 1L)
+      let a_hash = pending.get_str("head_hash").unwrap_or("")
+      match record_own_head_checked_native(world, cfg.home_dir, user_id, kc.root_id_b64, a_seq, a_hash) {
+        Ok(_) => ()
+        Err(e) => return Err(identity_fault(.CloudRecord, e))
+      }
       promote_pending_or_fault_native(
         world, cfg.home_dir, pending,
-        pending.get_i64("head_seq").unwrap_or(kc.head_seq + 1L),
-        pending.get_str("head_hash").unwrap_or(""),
+        a_seq,
+        a_hash,
         b64url_encode(kc.pk_recovery),
         b64url_encode(kc.pk_backup_box),
-        Some(pending.get_i64("head_seq").unwrap_or(kc.head_seq + 1L)),
+        Some(a_seq),
         now_ms,
       )?
       let _ = update_account_flags_native(world, cfg.home_dir, fn(f : AccountFlags) -> AccountFlags {
@@ -4435,7 +5882,7 @@ pub fn reconcile_pending_identity_native_opts(
     }
   }
 
-  remove_identity_pending_native(world, cfg.home_dir)
+  remove_identity_pending_if_hash_native(world, cfg.home_dir, pending_head_hash_b64)
   Ok((2, ""))
 }
 
@@ -4454,6 +5901,28 @@ fn initialize_personal_keychain_genesis_native(
 
 /// `new_id_if_taken`: tries once more, with a new id and new keys, when the id is somebody else's.
 fn initialize_personal_keychain_genesis_checked_native(
+  world : World,
+  cfg : RelayConfig,
+  user_id : String,
+  new_id_if_taken~ : Bool = true,
+) -> GenesisInitOutcome {
+  let mut out = GenesisInitOutcome::Failed(identity_fault(.LocalSave, "另一个进程正在更新本机身份，请稍后重试"))
+  let mut lock_err = ""
+  IDENTITY_STATE_LOCK.with_lock(fn(_u : Int) -> Unit {
+    match with_identity_file_lock_native(world, cfg.home_dir, fn() -> Unit {
+      out = initialize_personal_keychain_genesis_checked_locked_native(world, cfg, user_id, new_id_if_taken=new_id_if_taken)
+    }) {
+      Ok(_) => ()
+      Err(e) => lock_err = e
+    }
+  })
+  if lock_err.length() > 0 {
+    return GenesisInitOutcome::Failed(identity_fault(.LocalSave, lock_err))
+  }
+  out
+}
+
+fn initialize_personal_keychain_genesis_checked_locked_native(
   world : World,
   cfg : RelayConfig,
   user_id : String,
@@ -4601,9 +6070,9 @@ fn initialize_personal_keychain_genesis_checked_native(
   })
   if !should_commit_http_status(st) {
     if is_device_id_taken_error(st, resp_body) {
-      remove_identity_pending_native(world, cfg.home_dir)
+      remove_identity_pending_if_hash_native(world, cfg.home_dir, head_hash_b64)
       if new_id_if_taken {
-        return initialize_personal_keychain_genesis_checked_native(world, cfg, user_id, new_id_if_taken=false)
+        return initialize_personal_keychain_genesis_checked_locked_native(world, cfg, user_id, new_id_if_taken=false)
       }
       return GenesisInitOutcome::Failed(identity_fault_from_http(st, resp_body))
     }
@@ -4623,7 +6092,7 @@ fn initialize_personal_keychain_genesis_checked_native(
         }
         KeychainConflictCheck::OtherVerifiedRoot(kc) => {
           clear_unconfirmed_partial_identity_native(world, cfg.home_dir, root_b64)
-          remove_identity_pending_native(world, cfg.home_dir)
+          remove_identity_pending_if_hash_native(world, cfg.home_dir, head_hash_b64)
           return GenesisInitOutcome::ConflictRecoveryRequired(short_id(kc.root_id_b64))
         }
         KeychainConflictCheck::Indeterminate(e) => {
@@ -4633,6 +6102,10 @@ fn initialize_personal_keychain_genesis_checked_native(
     }
     // Transient/non-conflict error: keep `identity_pending.json` on disk so retry reconciles safely.
     return GenesisInitOutcome::Failed(identity_fault_from_http(st, resp_body))
+  }
+  match record_own_head_checked_native(world, cfg.home_dir, user_id, root_b64, 0L, head_hash_b64) {
+    Ok(_) => ()
+    Err(e) => return GenesisInitOutcome::Failed(identity_fault(.CloudRecord, e))
   }
   match promote_pending_or_fault_native(
     world, cfg.home_dir, pending_state, 0L, head_hash_b64, pk_rec_b64, pk_box_b64, None, now_ms,
@@ -4692,6 +6165,10 @@ fn ensure_local_identity_ready_native_opts(
         match json::parse(kbody) {
           Ok(kj) => {
             let ents = kj.get_array("entries").unwrap_or([])
+            match own_keys_need_update_native(ents) {
+              Some(f) => return emit_identity_gate(world, email, f, emit)
+              None => ()
+            }
             match verify_person_keychain_native(ents, "") {
               Ok(kc) => rec_root_short = short_id(kc.root_id_b64)
               Err(_) => ()
@@ -4717,6 +6194,21 @@ fn ensure_local_identity_ready_native_opts(
     }
     Ok((_, _)) => ()
     Err(e) => {
+      if e.kind != link_ui::IdentityFaultKind::LocalFile && e.kind != link_ui::IdentityFaultKind::NeedsUpdate {
+        let is_rekey_pend = match load_identity_pending_native(world, cfg.home_dir) {
+          Ok(Some(p)) => p.get_str("kind").unwrap_or("") == "device.rekey" && identity_matches_account_service_native(p, user_id, cfg.base_url)
+          _ => false
+        }
+        let has_local_id = match load_json_state_checked(world, cfg.home_dir, "identity") {
+          Ok(Some(idj)) => identity_matches_account_service_native(idj, user_id, cfg.base_url)
+          _ => false
+        }
+        if is_rekey_pend && has_local_id {
+          log_fault_native(world, "reconciling pending device.rekey while offline", e.detail)
+          emit(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
+          return (0, "", None)
+        }
+      }
       return emit_identity_gate(world, email, e, emit)
     }
   }
@@ -4727,7 +6219,7 @@ fn ensure_local_identity_ready_native_opts(
       return emit_identity_gate(world, email, identity_fault(.LocalFile, e), emit)
     }
   }
-  emit(link_ui::Ev::HydrateRecoveryReminder(acct_flags.recovery_code_unconfirmed))
+  emit(link_ui::Ev::HydrateRecoveryReminder(acct_flags.reminds()))
   emit(link_ui::Ev::HydrateHistoryRecoveryPending(acct_flags.history_recovery_pending))
   emit(link_ui::Ev::ChatsNotWhole(acct_flags.chats_not_whole.to_imm()))
 
@@ -4820,6 +6312,13 @@ fn ensure_local_identity_ready_native_opts(
 
   match verify_person_keychain_native(kc_entries, local_root_b64) {
     Ok(kc) => {
+      match check_and_record_keychain_head_native(world, cfg.home_dir, user_id, kc_entries, kc) {
+        Ok(_) => ()
+        Err(e) => {
+          log_fault_native(world, "my own keys head check", e)
+          return emit_identity_gate(world, email, identity_fault(.CloudRecord, e), emit)
+        }
+      }
       match local_id_opt {
         Some(idj) => {
           let dev = idj.get("device").unwrap_or(json::Json::null())
@@ -4840,6 +6339,10 @@ fn ensure_local_identity_ready_native_opts(
         }
         None => ()
       }
+      match own_keys_need_update_native(kc_entries) {
+        Some(f) => return emit_identity_gate(world, email, f, emit)
+        None => ()
+      }
       emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, true))
       emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
       emit(link_ui::Ev::HydrateDeviceRecoveryRequired(true, short_id(kc.root_id_b64)))
@@ -4848,6 +6351,10 @@ fn ensure_local_identity_ready_native_opts(
     }
     Err(e) => {
       log_fault_native(world, "my own keys", e)
+      match own_keys_need_update_native(kc_entries) {
+        Some(f) => return emit_identity_gate(world, email, f, emit)
+        None => ()
+      }
       emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, true))
       emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
       emit(link_ui::Ev::HydrateDeviceRecoveryRequired(true, ""))
@@ -5026,7 +6533,7 @@ pub fn hydrate_local_cache_native(
   }
   match load_account_flags_native(world, cfg.home_dir) {
     Ok(f) => {
-      emit(link_ui::Ev::HydrateRecoveryReminder(f.recovery_code_unconfirmed))
+      emit(link_ui::Ev::HydrateRecoveryReminder(f.reminds()))
       emit(link_ui::Ev::HydrateHistoryRecoveryPending(f.history_recovery_pending))
       emit(link_ui::Ev::ChatsNotWhole(f.chats_not_whole.to_imm()))
     }
@@ -5186,6 +6693,60 @@ fn set_handle_native(
   }
   emit(link_ui::Ev::HydrateProfile(handle, display_name))
   emit(link_ui::Ev::HandleSaveDone(Ok(handle)))
+}
+
+/// Saves the optional display name (`PATCH /api/v1/me`) and persists it in `auth.json`.
+/// Empty string clears the display name; empty `handle` is allowed (guest accounts).
+fn set_display_name_native(
+  world : World,
+  cfg : RelayConfig,
+  raw : String,
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  let clean = match link_ui::check_display_name(raw) {
+    Ok(s) => s
+    Err(err) => return emit(link_ui::Ev::DisplayNameSaveDone(false, err))
+  }
+  if cfg.session_token.length() == 0 {
+    return emit(link_ui::Ev::DisplayNameSaveDone(false, link_ui::Notice::Failed(link_ui::Why::SignInAgain)))
+  }
+  let spec = match link_ui::cmd_http_spec(link_ui::Cmd::SetDisplayName(clean)) {
+    Some(s) => s
+    None => return emit(link_ui::Ev::DisplayNameSaveDone(false, link_ui::Notice::NameInvalid))
+  }
+  let (st, body) = execute_relay_request(world, cfg, spec)
+  if !should_commit_http_status(st) {
+    return emit(link_ui::Ev::DisplayNameSaveDone(false, link_ui::Notice::Failed(link_ui::why_of_status(st, body))))
+  }
+  let (handle, display_name) = match json::parse(body) {
+    Ok(j) => (j.get_str("handle").unwrap_or(""), j.get_str("display_name").unwrap_or(clean))
+    Err(_) => return emit(link_ui::Ev::DisplayNameSaveDone(false, link_ui::Notice::Failed(link_ui::Why::Again)))
+  }
+  if cfg.home_dir.length() > 0 {
+    let _ = rmw_json_state_locked_native(world, cfg.home_dir, "auth", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+      match cur {
+        Ok(Some(j)) => {
+          if j.get_str("session_token").unwrap_or("") != cfg.session_token {
+            return Ok(JsonRmwOp::Keep)
+          }
+          let kept_handle = if handle.length() > 0 { handle } else { j.get_str("handle").unwrap_or("") }
+          Ok(JsonRmwOp::Write(build_auth_json_obj_native(
+            j.get_str("service_id").unwrap_or(""),
+            j.get_str("server").unwrap_or(""),
+            j.get_str("user_id").unwrap_or(""),
+            j.get_str("email").unwrap_or(""),
+            kept_handle,
+            display_name,
+            cfg.session_token,
+            j.get_str("monoid_sub").unwrap_or(""),
+          )))
+        }
+        _ => Ok(JsonRmwOp::Keep)
+      }
+    })
+  }
+  emit(link_ui::Ev::HydrateProfile(handle, display_name))
+  emit(link_ui::Ev::DisplayNameSaveDone(true, link_ui::Notice::Nothing))
 }
 
 fn restore_or_clear_auth_if_token_matches_native(
@@ -5733,18 +7294,23 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
     return (cfg, false)
   }
 
-  let gen_emit = fn(ev : link_ui::Ev) -> Unit {
-    emit_for_gen(my_gen, ev)
+  // Buffer pre-commit sync events until Stage 2 advances `account_gen` and `post-write` succeeds.
+  // Emitting `HydrateAccount(..., true, _)` before `advance_account_gen_locked` lets UI commands
+  // capture `my_gen` and get silently dropped once `account_gen` advances, and leaks signed-in state
+  // if `final_discarded`, `sync_rc == 2`, or the `post-write` guard rolls back.
+  let buffered_evs : Array[link_ui::Ev] = []
+  let buf_emit = fn(ev : link_ui::Ev) -> Unit {
+    buffered_evs.push(ev)
   }
   if switched_prior {
-    tell_another_account_native(if em_out.length() > 0 { em_out } else { "@" + h_out }, gen_emit)
+    tell_another_account_native(if em_out.length() > 0 { em_out } else { "@" + h_out }, buf_emit)
   }
   if h_out.length() > 0 || d_out.length() > 0 {
-    gen_emit(link_ui::Ev::HydrateProfile(h_out, d_out))
+    buf_emit(link_ui::Ev::HydrateProfile(h_out, d_out))
   }
   let next_cfg = RelayConfig::{ base_url: cfg.base_url, session_token: tok, home_dir: acct_dir, root_home_dir: root_dir }
   let label = if d_out.length() > 0 { d_out } else if h_out.length() > 0 { "@" + h_out } else { em_out }
-  let sync_rc = hydrate_all_native_opts(world, next_cfg, embedded_silent_genesis, gen_emit)
+  let sync_rc = hydrate_all_native_opts(world, next_cfg, embedded_silent_genesis, buf_emit)
 
   // Stage 2 final commit check (memory-only under `host_sub_box`).
   let mut final_discarded = false
@@ -5795,6 +7361,15 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
     if auth_written {
       restore_or_clear_auth_if_token_matches_native(world, acct_dir, tok, prev_auth_opt)
     }
+    for ev in buffered_evs {
+      match ev {
+        link_ui::Ev::HydrateAccount(_, _, _, true, _) => ()
+        link_ui::Ev::HydrateProfile(_, _) => ()
+        link_ui::Ev::AccountSwitched(_) => ()
+        link_ui::Ev::MonoidLoginState(true, _) => ()
+        _ => emit_for_gen(my_gen, ev)
+      }
+    }
     emit_for_gen(my_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
     return (cfg, false)
   }
@@ -5816,6 +7391,9 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
         io_println(world, "monoid-link warning: failed to save active_account.json: " + e)
       }
     }
+  }
+  for ev in buffered_evs {
+    emit_for_gen(committed_gen, ev)
   }
   if sync_rc == 1 {
     emit_for_gen(committed_gen, link_ui::Ev::HydrateAccount(em_out, "", 0L, true, false))
@@ -6181,7 +7759,18 @@ fn add_channel_member_tx_native(
   channel_id : String,
   member_uid : String,
   expected_member_root_b64 : String,
+  emit~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {},
 ) -> Result[(Int64, Int64, Bytes), String] {
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let (info_j, roster0) = fetch_channel_info_and_roster_native(world, cfg, channel_id)?
+  let min_suite = chat_min_suite_native(roster0)
+  let mut roster = roster0
+  if min_suite >= link_core::suite_id_v2 {
+    match ensure_local_suite2_keys_native(world, cfg, my_uid, find_own_keychain_native(roster, my_uid), emit)? {
+      Some(up_kc) => roster = replace_roster_member_chain_native(roster, my_uid, up_kc)
+      None => ()
+    }
+  }
   let id = match load_json_state_checked(world, cfg.home_dir, "identity")? {
     Some(j) => j
     None => return Err("缺少本地身份")
@@ -6190,8 +7779,6 @@ fn add_channel_member_tx_native(
   let dev_id = dev.get_str("device_id").unwrap_or("")
   let sk_sign = b64url_decode(id.get_str("sk_device_sign").unwrap_or(""))?
   let root_id = b64url_decode(id.get_str("root_id").unwrap_or(""))?
-  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
-  let (info_j, roster) = fetch_channel_info_and_roster_native(world, cfg, channel_id)?
   let local_pin = lookup_pinned_peer_root_native(world, cfg.home_dir, member_uid)?
   if expected_member_root_b64.length() > 0 && local_pin.length() > 0 && local_pin != expected_member_root_b64 {
     return Err("TRUST_BREAK: peer root_id conflicts with locally pinned anchor")
@@ -6212,9 +7799,15 @@ fn add_channel_member_tx_native(
   }
   all_kcs.push((member_uid, member_kc))
   let new_k_epoch = random_bytes_or_err(world, 32)?
-  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, all_kcs, "", [], []) {
+  if min_suite >= link_core::suite_id_v2 {
+    match require_suite2_keychain_native(member_uid, member_kc) {
+      Ok(_) => ()
+      Err(f) => { wipe_bytes(new_k_epoch); return Err(f.log_message()) }
+    }
+  }
+  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, all_kcs, "", [], [], min_suite) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
+    Err(e) => { wipe_bytes(new_k_epoch); return Err(e.log_message()) }
   }
   let commit = match compute_epoch_key_commit_str(channel_id, new_epoch, new_k_epoch) {
     Ok(c) => c
@@ -6255,6 +7848,8 @@ fn add_channel_member_tx_native(
   }
   let _ = advance_channel_chain_tail_native(world, cfg.home_dir, channel_id, new_epoch, new_k_epoch, roster.roster_seq + 1L, entry_hash, anchor_seq, anchor_hash, prev_ss)
   let _ = save_channel_creator_root_native(world, cfg.home_dir, channel_id, roster.creator_root_id)
+  let self_done_keys = own_sealed_sibling_done_keys_for_uid_native(channel_id, my_uid, root_id, dev_id, user_kcs, boxes)
+  mark_backfill_done_keys_for_epoch_native(world, cfg.home_dir, self_done_keys, new_epoch)
   wipe_bytes(new_k_epoch)
   Ok((new_epoch, roster.roster_seq + 1L, entry_hash))
 }
@@ -6267,12 +7862,16 @@ fn make_chat_native(
   mode_str : String,
   expires_at_ms : Int64,
   for_join_link~ : Bool = false,
+  emit~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {},
 ) -> Result[String, String] {
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  if my_uid.length() > 0 {
+    let _ = ensure_local_suite2_keys_native(world, cfg, my_uid, None, emit)?
+  }
   let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
     Ok(Some(j)) => j
     _ => return Err("缺少本地身份")
   }
-  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
   let dev = id.get("device").unwrap_or(json::Json::null())
   let dev_id = dev.get_str("device_id").unwrap_or("")
   let sk_sign = b64url_decode(id.get_str("sk_device_sign").unwrap_or(""))?
@@ -6283,9 +7882,13 @@ fn make_chat_native(
     Ok(kc) => kc
     Err(e) => { wipe_bytes(k_epoch); return Err(e) }
   }
-  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, 1L, k_epoch, [(my_uid, my_kc)], "", [], []) {
+  match require_suite2_keychain_native(my_uid, my_kc) {
+    Ok(_) => ()
+    Err(f) => { wipe_bytes(k_epoch); return Err(f.log_message()) }
+  }
+  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, 1L, k_epoch, [(my_uid, my_kc)], "", [], [], link_core::suite_id_v2) {
     Ok(b) => b
-    Err(e) => { wipe_bytes(k_epoch); return Err(e) }
+    Err(e) => { wipe_bytes(k_epoch); return Err(e.log_message()) }
   }
   let r0_commit = match compute_epoch_key_commit_str(channel_id, 1L, k_epoch) {
     Ok(c) => c
@@ -6335,6 +7938,8 @@ fn make_chat_native(
   }
   let _ = store_channel_epoch_key_native(world, cfg.home_dir, channel_id, 1L, k_epoch, 0L, roster_head_hash, 0L, zeros(32), 0L)
   let _ = save_channel_creator_root_native(world, cfg.home_dir, channel_id, root_id)
+  let self_done_keys = own_sealed_sibling_done_keys_native(channel_id, dev_id, my_kc, boxes)
+  mark_backfill_done_keys_for_epoch_native(world, cfg.home_dir, self_done_keys, 1L)
   if title.length() > 0 {
     let _ = save_channel_name_native(world, cfg.home_dir, channel_id, title)
   }
@@ -6352,11 +7957,20 @@ fn create_channel_v3_native(
   expires_at_ms : Int64,
   emit : (link_ui::Ev) -> Unit,
 ) -> Result[String, String] {
-  let channel_id = make_chat_native(world, cfg, title, mode_str, expires_at_ms)?
   let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  if peer_uid.length() > 0 && peer_uid != my_uid {
+    let peer_pin = lookup_pinned_peer_root_native(world, cfg.home_dir, peer_uid)?
+    let eff_pin = if expected_peer_root_b64.length() > 0 { expected_peer_root_b64 } else { peer_pin }
+    let peer_kc = fetch_verified_keychain_native(world, cfg, peer_uid, eff_pin)?
+    match require_suite2_keychain_native(peer_uid, peer_kc) {
+      Ok(_) => ()
+      Err(f) => return Err(f.log_message())
+    }
+  }
+  let channel_id = make_chat_native(world, cfg, title, mode_str, expires_at_ms, emit=emit)?
   let mut final_ep = 1L
   if peer_uid.length() > 0 && peer_uid != my_uid {
-    match add_channel_member_tx_native(world, cfg, channel_id, peer_uid, expected_peer_root_b64) {
+    match add_channel_member_tx_native(world, cfg, channel_id, peer_uid, expected_peer_root_b64, emit=emit) {
       Ok((new_ep, _, _)) => final_ep = new_ep
       Err(e) => return Err("创建房间成功，但邀请对方加入失败：" + e)
     }
@@ -6417,7 +8031,28 @@ fn AiInvite::row(self : AiInvite, world : World, home_dir : String, channel_id :
   }
 }
 
-/// Makes an invite for an AI of mine, and keeps on this device what it is let in by.
+/// The end of a chat's signed list as this device has it: an invite names it, and whoever takes that up is shown no list
+/// without it.
+struct ListEnd {
+  creator_root : Bytes
+  seq : Int64
+  head : Bytes
+}
+
+fn list_end_native(roster : VerifiedRoster) -> ListEnd {
+  ListEnd::{ creator_root: roster.creator_root_id, seq: roster.roster_seq, head: roster.head_hash }
+}
+
+/// The end of the list of a chat this device has just made, as it wrote it. (Of any other the relay may know more)
+fn just_made_end_native(world : World, home_dir : String, channel_id : String) -> Option[ListEnd] {
+  match load_channel_roster_anchor_native(world, home_dir, channel_id) {
+    (Some(creator_root), seq, Some(head)) => Some(ListEnd::{ creator_root, seq, head })
+    _ => None
+  }
+}
+
+/// Makes an invite for an AI of mine, and keeps on this device what it is let in by. `end`: the chat's list was read for
+/// the same press, and is not asked for again.
 fn make_ai_invite_native(
   world : World,
   cfg : RelayConfig,
@@ -6425,6 +8060,7 @@ fn make_ai_invite_native(
   link_mode : link_ui::LinkMode,
   agent_label : String,
   ttl_ms_in : Int64,
+  end~ : Option[ListEnd] = None,
 ) -> Result[AiInvite, String] {
   let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
     Ok(Some(j)) => j
@@ -6440,9 +8076,12 @@ fn make_ai_invite_native(
     Ok(b) => b
     Err(e) => return Err("身份公钥无效：" + e)
   }
-  let (_, roster) = match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
-    Ok(p) => p
-    Err(e) => return Err("校验房间成员失败：" + e)
+  let at = match end {
+    Some(e) => e
+    None => match fetch_channel_info_and_roster_native(world, cfg, channel_id) {
+      Ok((_, roster)) => list_end_native(roster)
+      Err(e) => return Err("校验房间成员失败：" + e)
+    }
   }
   let link_id = match new_uuid_v4(world) {
     Ok(u) => u
@@ -6452,9 +8091,7 @@ fn make_ai_invite_native(
     Ok(b) => b
     Err(e) => return Err("生成接入密钥失败：" + e)
   }
-  let token_str = match encode_chat_token_native(
-    channel_id, link_id, secret, roster.creator_root_id, roster.roster_seq, roster.head_hash, 0,
-  ) {
+  let token_str = match encode_chat_token_native(channel_id, link_id, secret, at.creator_root, at.seq, at.head, 0) {
     Ok(t) => t
     Err(e) => {
       wipe_bytes(secret)
@@ -6560,7 +8197,7 @@ fn create_agent_link_native(
     Ok(invite) => {
       emit(link_ui::Ev::HydrateClock(invite.made_at_ms))
       emit(link_ui::Ev::HydrateInviteCmd(channel_id, invite.link_id, link_core::format_agent_join_command(cfg.base_url, invite.token), invite.expires_at_ms))
-      emit(link_ui::Ev::HydrateLink(invite.row(world, cfg.home_dir, channel_id, link_mode)))
+      tell_native(cfg.home_dir, link_ui::Ev::HydrateLink(invite.row(world, cfg.home_dir, channel_id, link_mode)), emit)
       emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已生成接入命令，复制给你的 AI 即可")))
     }
     Err(err) => {
@@ -6594,7 +8231,7 @@ pub fn handle_cmd_native_step_opts(
 ) -> RelayConfig {
   let cfg = effective_cfg(world, cfg_in)
   match cmd {
-    link_ui::Cmd::RetryIdentityPrep | link_ui::Cmd::CancelPendingIdentityPrep => cfg
+    link_ui::Cmd::RetryIdentityPrep | link_ui::Cmd::CancelPendingIdentityPrep | link_ui::Cmd::GaveOut(_) => cfg
     link_ui::Cmd::FailMonoidIdentityChallenge(req_id, err) => {
       if req_id > 0 {
         emit(link_ui::Ev::MonoidLoginState(false, err))
@@ -6602,9 +8239,25 @@ pub fn handle_cmd_native_step_opts(
       cfg
     }
     // (with no station to ask here: the runtime runs them itself, with the host's `link_station`)
-    link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::BringMyAi(_, _) | link_ui::Cmd::EnterByLink(_) => {
+    link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) | link_ui::Cmd::StartChatLinkOnly(_, _, _) | link_ui::Cmd::BringMyAi(_, _) | link_ui::Cmd::EnterByLink(_) => {
       by_link_cmd_native(world, cfg, cmd, None, fn() -> Bool { true }, emit)
       cfg
+    }
+    link_ui::Cmd::ClearLocalChats(force) => {
+      match clear_local_chats_native(world, cfg, force, emit) {
+        Ok(()) => {
+          emit(link_ui::Ev::LocalChatsCleared)
+          RelayConfig::{ ..cfg, session_token: "", home_dir: "" }
+        }
+        Err(link_ui::Notice::ClearChatsNotDeleted) => {
+          emit(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsNotDeleted))
+          RelayConfig::{ ..cfg, session_token: "", home_dir: "" }
+        }
+        Err(notice) => {
+          emit(link_ui::Ev::ClearChatsFailed(notice))
+          cfg
+        }
+      }
     }
     link_ui::Cmd::OpenLink(link) => {
       open_link_native(world, cfg, link, emit)
@@ -6644,24 +8297,13 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("恢复码熵不足（至少 16 字节 / 128 位）")))
         return cfg
       }
-      let km = match derive_backup_keys_native(r_backup) {
-        Ok(k) => {
-          wipe_bytes(r_backup)
-          k
-        }
-        Err(e) => {
-          wipe_bytes(r_backup)
-          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份密钥派生失败：" + e)))
-          return cfg
-        }
-      }
       let (me_status, me_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
         method: "GET",
         path: "/api/v1/me",
         body_json: "",
       })
       if !should_commit_http_status(me_status) {
-        wipe_backup_keys_native(km)
+        wipe_bytes(r_backup)
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("无法获取账号信息（" + format_http_error_short(me_status, me_body) + "）")))
         return cfg
       }
@@ -6670,15 +8312,26 @@ pub fn handle_cmd_native_step_opts(
         Err(_) => ""
       }
       if user_id.length() == 0 {
-        wipe_backup_keys_native(km)
+        wipe_bytes(r_backup)
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("响应缺少 user_id，恢复演练未通过")))
         return cfg
       }
       let kc = match fetch_verified_keychain_native(world, cfg, user_id, "") {
         Ok(k) => k
         Err(e) => {
-          wipe_backup_keys_native(km)
+          wipe_bytes(r_backup)
           emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("云端密钥链校验失败：" + e)))
+          return cfg
+        }
+      }
+      let km = match derive_backup_keys_for_suite_native(r_backup, kc.pk_backup_box) {
+        Ok(k) => {
+          wipe_bytes(r_backup)
+          k
+        }
+        Err(e) => {
+          wipe_bytes(r_backup)
+          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份密钥派生失败：" + e)))
           return cfg
         }
       }
@@ -6723,9 +8376,17 @@ pub fn handle_cmd_native_step_opts(
                     return cfg
                   }
                 }
+                let box_suite = match epoch_box_suite_from_json_native(bj) {
+                  Ok(s) => s
+                  Err(e) => {
+                    wipe_backup_keys_native(km)
+                    emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份 epoch box 套件无效：" + e)))
+                    return cfg
+                  }
+                }
                 match (b64url_decode(bj.get_str("enc_b64").unwrap_or("")), b64url_decode(bj.get_str("ct_b64").unwrap_or(""))) {
                   (Ok(enc), Ok(ct)) => {
-                    match open_epoch_box_native(cid, cur_ep, rec_id, km.sk_backup_box, enc, ct) {
+                    match open_epoch_box_native(cid, cur_ep, rec_id, box_suite, km.sk_backup_box, km.pk_backup_box, enc, ct) {
                       Ok(k_ep) => {
                         wipe_bytes(k_ep)
                         hpke_verified = true
@@ -6752,12 +8413,12 @@ pub fn handle_cmd_native_step_opts(
       }
       if !hpke_verified {
         let probe_cid = match new_uuid_v4(world) { Ok(u) => u; Err(_) => "00000000-0000-4000-8000-000000000001" }
-        match (random_bytes_or_err(world, 32), random_bytes_or_err(world, 32)) {
+        match (random_bytes_or_err(world, 32), random_bytes_or_err(world, 64)) {
           (Ok(probe_k), Ok(eph)) => {
             match seal_epoch_box_native(probe_cid, 1L, "backup:" + user_id, km.pk_backup_box, probe_k, eph) {
               Ok(eb) => {
                 wipe_bytes(eph)
-                match open_epoch_box_native(probe_cid, 1L, "backup:" + user_id, km.sk_backup_box, eb.enc, eb.ct) {
+                match open_epoch_box_native(probe_cid, 1L, "backup:" + user_id, eb.suite_id, km.sk_backup_box, km.pk_backup_box, eb.enc, eb.ct) {
                   Ok(opened) => {
                     let match_ok = bytes_eq(probe_k, opened)
                     wipe_bytes(probe_k)
@@ -6896,7 +8557,7 @@ pub fn handle_cmd_native_step_opts(
         }
         Err(e) => {
           let rem = match load_account_flags_native(world, cfg.home_dir) {
-            Ok(f) => f.recovery_code_unconfirmed
+            Ok(f) => f.reminds()
             Err(_) => false
           }
           if rem {
@@ -6925,6 +8586,19 @@ pub fn handle_cmd_native_step_opts(
       } else {
         emit(link_ui::Ev::HydrateRecoveryReminder(false))
       }
+      cfg
+    }
+    link_ui::Cmd::HushRecoveryReminder => {
+      if cfg.home_dir.length() > 0 {
+        match update_account_flags_native(world, cfg.home_dir, fn(f : AccountFlags) -> AccountFlags {
+          AccountFlags::{ ..f, recovery_reminder_hushed: true }
+        }) {
+          Ok(_) => ()
+          Err(e) => log_fault_native(world, "the account flags", e)
+        }
+      }
+      // (not kept, it is said again the next time: no reason to have it stay now)
+      emit(link_ui::Ev::HydrateRecoveryReminder(false))
       cfg
     }
     link_ui::Cmd::CancelMonoidLogin => {
@@ -7031,6 +8705,10 @@ pub fn handle_cmd_native_step_opts(
     }
     link_ui::Cmd::SetHandle(handle_in) => {
       set_handle_native(world, cfg, handle_in, emit)
+      cfg
+    }
+    link_ui::Cmd::SetDisplayName(raw) => {
+      set_display_name_native(world, cfg, raw, emit)
       cfg
     }
     link_ui::Cmd::LookupHandle(handle_in) => {
@@ -7188,25 +8866,6 @@ pub fn handle_cmd_native_step_opts(
     }
     link_ui::Cmd::CreateAgentLinkV3(channel_id, link_mode, agent_label, ttl_ms) => {
       create_agent_link_native(world, cfg, channel_id, link_mode, agent_label, ttl_ms, emit)
-      cfg
-    }
-    link_ui::Cmd::StartFaceToFacePair(mode) => {
-      start_face_to_face_pair_native(world, cfg, mode, emit)
-      cfg
-    }
-    link_ui::Cmd::JoinFaceToFacePair(raw_code, mode) => {
-      join_face_to_face_pair_native(world, cfg, raw_code, mode, emit)
-      cfg
-    }
-    link_ui::Cmd::ScanQrCode(mode) => {
-      let scan_res = link_keystore::scan_qr_code()
-      let mu : Mutex[Int] = Mutex::new(0)
-      let cg = AtomicInt::new(0)
-      handle_scanned_qr_result_cancellable_native(world, cfg, scan_res, mode, mu, cg, 0, emit)
-      cfg
-    }
-    link_ui::Cmd::CancelFaceToFacePair => {
-      emit(link_ui::Ev::HydratePairSession(link_ui::empty_pair_session()))
       cfg
     }
     link_ui::Cmd::RegisterAccount(email_in, password) => {
@@ -7917,254 +9576,6 @@ pub fn handle_cmd_native_step_opts(
       emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已生成好友邀请链接（24h 有效，已复制）")))
       cfg
     }
-    link_ui::Cmd::CreateChannel(name, kind_in, member_in) => {
-      let kind = if kind_in.length() > 0 { kind_in } else { "chat" }
-      let member_raw = str_trim(member_in)
-      let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
-        Ok(Some(j)) => j
-        _ => {
-          let err = "缺少本地身份 identity.json，无法创建频道"
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-          return cfg
-        }
-      }
-      let my_uid = load_auth_user_id_native(world, cfg.home_dir)
-      let dev = id.get("device").unwrap_or(json::Json::null())
-      let dev_id = dev.get_str("device_id").unwrap_or("")
-      let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) {
-        Ok(b) => b
-        Err(e) => {
-          let err = "设备签名私钥无效：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-          return cfg
-        }
-      }
-      let root_id = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
-        Ok(b) => b
-        Err(e) => {
-          let err = "root_id 无效：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-          return cfg
-        }
-      }
-      let mut peer_uid = ""
-      if member_raw.length() > 0 {
-        let (local_peers, _) = match load_friends_state_native(world, cfg.home_dir) {
-          Ok(pair) => pair
-          Err(e) => {
-            emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(e)))
-            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e)))
-            return cfg
-          }
-        }
-        for i in 0..<local_peers.length() {
-          let puid = local_peers[i].get_str("peer_user_id").unwrap_or("")
-          let pemail = local_peers[i].get_str("peer_email").unwrap_or("")
-          if puid == member_raw || (pemail.length() > 0 && pemail == member_raw) {
-            peer_uid = puid
-            break
-          }
-        }
-        if peer_uid.length() == 0 {
-          let (fl_st, fl_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
-            method: "GET",
-            path: "/api/v1/friends",
-            body_json: "",
-          })
-          if should_commit_http_status(fl_st) {
-            match json::parse(fl_body) {
-              Ok(fj) => {
-                let arr = fj.get_array("friends").unwrap_or([])
-                for i in 0..<arr.length() {
-                  let puid = arr[i].get_str("peer_user_id").unwrap_or("")
-                  let pemail = arr[i].get_str("peer_email").unwrap_or("")
-                  if puid == member_raw || (pemail.length() > 0 && pemail == member_raw) {
-                    peer_uid = puid
-                    break
-                  }
-                }
-              }
-              Err(_) => ()
-            }
-          }
-        }
-        if peer_uid.length() == 0 {
-          match uuid_to_bytes(member_raw) {
-            Ok(_) => peer_uid = member_raw
-            Err(_) => {
-              let err = "未找到该好友：" + member_raw + "（请先建立好友关系或填写有效的 user_id UUID）"
-              emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-              emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-              return cfg
-            }
-          }
-        }
-      }
-      let member_uids : Array[String] = [my_uid]
-      if peer_uid.length() > 0 && peer_uid != my_uid {
-        member_uids.push(peer_uid)
-      }
-      let channel_id = match new_uuid_v4(world) {
-        Ok(u) => u
-        Err(e) => {
-          let err = "生成 channel_id 失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-          return cfg
-        }
-      }
-      let k_epoch = match random_bytes_or_err(world, 32) {
-        Ok(b) => b
-        Err(e) => {
-          let err = "生成加密密钥失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-          return cfg
-        }
-      }
-      let my_kc = match fetch_verified_keychain_native(world, cfg, my_uid, id.get_str("root_id").unwrap_or("")) {
-        Ok(kc) => kc
-        Err(e) => {
-          wipe_bytes(k_epoch)
-          log_fault_native(world, "my own keys", e)
-          let err = "校验本机密钥链失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-          return cfg
-        }
-      }
-      let user_kcs : Array[(String, VerifiedKeychain)] = [(my_uid, my_kc)]
-      let mut expected_peer_root = ""
-      if member_uids.length() > 1 {
-        let peer_kc = match (fn() -> Result[VerifiedKeychain, String] {
-          fetch_verified_keychain_native(world, cfg, member_uids[1], lookup_pinned_peer_root_native(world, cfg.home_dir, member_uids[1])?)
-        })() {
-          Ok(kc) => kc
-          Err(e) => {
-            wipe_bytes(k_epoch)
-            if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::PersonDoubted(member_uids[1], e)) }
-            let err = "校验好友密钥链失败：" + e
-            emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-            return cfg
-          }
-        }
-        expected_peer_root = peer_kc.root_id_b64
-        user_kcs.push((member_uids[1], peer_kc))
-      }
-      let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, 1L, k_epoch, [(my_uid, my_kc)], "", [], []) {
-        Ok(b) => b
-        Err(e) => {
-          wipe_bytes(k_epoch)
-          let err = "生成加密密钥失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-          return cfg
-        }
-      }
-      let r0_commit = match compute_epoch_key_commit_str(channel_id, 1L, k_epoch) {
-        Ok(c) => c
-        Err(e) => {
-          wipe_bytes(k_epoch)
-          let err = "生成密钥校验失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-          return cfg
-        }
-      }
-      let r_payload = RosterPayload::{
-        ..roster_payload_empty(),
-        channel_kind: kind,
-        member_user_id: my_uid,
-        member_root_id: Some(root_id),
-        epoch_key_commit: Some(r0_commit),
-      }
-      let (roster_entry_json, roster_head_hash) = match build_signed_roster_entry_native(
-        dev_id, "device", root_id, my_kc.head_seq, sk_sign, channel_id, clock_now_ms(world), 1L, "channel.create", r_payload, zeros(32), 0L,
-      ) {
-        Ok(p) => p
-        Err(e) => {
-          wipe_bytes(k_epoch)
-          let err = "签名成员记录失败：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-          return cfg
-        }
-      }
-      match dry_run_init_roster(channel_id, roster_entry_json, [link_core::VerifiedMemberChain::{ user_id: my_uid, chain: my_kc.core_chain }]) {
-        Ok(_) => ()
-        Err(e) => {
-          wipe_bytes(k_epoch)
-          let err = "成员记录自检未通过：" + e
-          emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-          return cfg
-        }
-      }
-      let path = "/api/v1/channels"
-      let body = json_stringify_or_empty(json::Json::obj([
-        ("channel_id", json::Json::str(channel_id)),
-        ("kind", json::Json::str(kind)),
-        ("member_user_ids", json_str_array([my_uid])),
-        ("roster_entry", roster_entry_json),
-        ("epoch_boxes", json::Json::arr(boxes)),
-      ]))
-      let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "POST", path, body)
-      let (st, resp_body) = execute_relay_request_pop(
-        world,
-        cfg,
-        link_ui::HttpRequestSpec::{ method: "POST", path: path, body_json: body },
-        pop,
-      )
-      if !should_commit_http_status(st) {
-        wipe_bytes(k_epoch)
-        let err = "创建协作失败：" + format_http_error_short(st, resp_body)
-        emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(err)))
-        emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(err)))
-        return cfg
-      }
-      let _ = store_channel_epoch_key_native(world, cfg.home_dir, channel_id, 1L, k_epoch, 0L, roster_head_hash, 0L, zeros(32), 0L)
-      let _ = save_channel_creator_root_native(world, cfg.home_dir, channel_id, root_id)
-      if name.length() > 0 {
-        let _ = save_channel_name_native(world, cfg.home_dir, channel_id, name)
-      }
-      wipe_bytes(k_epoch)
-      let mut final_ep = 1L
-      if member_uids.length() > 1 {
-        match add_channel_member_tx_native(world, cfg, channel_id, member_uids[1], expected_peer_root) {
-          Ok((new_ep, _, _)) => final_ep = new_ep
-          Err(e) => {
-            if str_contains(e, "TRUST_BREAK") { emit(link_ui::Ev::RoomDoubted(channel_id, link_ui::RoomDoubt::{ peer: true, order: false }, false, e)) }
-            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已建好协作，但邀请好友失败：" + e)))
-          }
-        }
-      }
-      let label = if name.length() > 0 { name } else { short_id(channel_id) }
-      emit(link_ui::Ev::HydrateChannel(link_ui::ChannelRecoverability::{
-        channel_id: channel_id,
-        channel_name: label,
-        current_epoch: final_ep,
-        recoverable_from_epoch: 1L,
-        recoverable: true,
-        status_note: "等待 AI 加入",
-        mode: link_ui::ChannelMode::Persistent,
-        expires_at_ms: 0L,
-        promote_state: link_ui::PromoteState::None,
-        peer_user_id: peer_uid,
-        peer_handle: "",
-        peer_display_name: "",
-        peer_is_friend: peer_uid.length() > 0,
-        made_by_me: true,
-        people: ImmArray::new(),
-        over: link_ui::ChatEnd::GoesOn,
-      }))
-      emit(link_ui::Ev::SelectChannel(channel_id))
-      emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已创建协作")))
-      cfg
-    }
     link_ui::Cmd::CreateAgentLink(channel_id) => {
       create_agent_link_native(world, cfg, channel_id, link_ui::LinkMode::Temporary, "Agent", DEFAULT_LINK_TTL_MS, emit)
       cfg
@@ -8195,22 +9606,13 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::CodeWrong(link_ui::CodeFault::Length)))
         return cfg
       }
-      let km = match derive_backup_keys_native(r_backup) {
-        Ok(k) => { wipe_bytes(r_backup); k }
-        Err(e) => {
-          wipe_bytes(r_backup)
-          log_fault_native(world, "restoring the account", "备份密钥派生失败：" + e)
-          emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
-          return cfg
-        }
-      }
       let (me_status, me_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
         method: "GET",
         path: "/api/v1/me",
         body_json: "",
       })
       if !should_commit_http_status(me_status) {
-        wipe_backup_keys_native(km)
+        wipe_bytes(r_backup)
         log_fault_native(world, "restoring the account", "无法获取账号信息（" + format_http_error_short(me_status, me_body) + "）")
         emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::NotRestored(link_ui::why_of_status(me_status, me_body))))
         return cfg
@@ -8220,7 +9622,7 @@ pub fn handle_cmd_native_step_opts(
         Err(_) => ""
       }
       if user_id.length() == 0 {
-        wipe_backup_keys_native(km)
+        wipe_bytes(r_backup)
         log_fault_native(world, "restoring the account", "响应缺少 user_id，恢复中止")
         emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native("")))
         return cfg
@@ -8228,8 +9630,17 @@ pub fn handle_cmd_native_step_opts(
       let kc = match fetch_verified_keychain_native(world, cfg, user_id, "") {
         Ok(k) => k
         Err(e) => {
-          wipe_backup_keys_native(km)
+          wipe_bytes(r_backup)
           log_fault_native(world, "restoring the account", "云端密钥链校验失败：" + e)
+          emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
+          return cfg
+        }
+      }
+      let km = match derive_backup_keys_for_suite_native(r_backup, kc.pk_backup_box) {
+        Ok(k) => { wipe_bytes(r_backup); k }
+        Err(e) => {
+          wipe_bytes(r_backup)
+          log_fault_native(world, "restoring the account", "备份密钥派生失败：" + e)
           emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
           return cfg
         }
@@ -8240,12 +9651,32 @@ pub fn handle_cmd_native_step_opts(
         return cfg
       }
       // A device sent before may be in the keychain with its answer lost: it is gone on with, never followed by a second.
+      // A pending `device.rekey` (when a matching local identity already exists) must not block recovery on transient/malformed replies.
       let kc = if load_identity_pending_native(world, cfg.home_dir) is Ok(None) {
         kc
       } else {
         let went_on = match reconcile_pending_identity_native_opts(world, cfg, user_id, true, emit) {
           Ok(_) => fetch_verified_keychain_native(world, cfg, user_id, kc.root_id_b64)
-          Err(fault) => Err(fault.detail)
+          Err(fault) => {
+            if fault.kind != link_ui::IdentityFaultKind::LocalFile && fault.kind != link_ui::IdentityFaultKind::NeedsUpdate {
+              let is_rekey_pend = match load_identity_pending_native(world, cfg.home_dir) {
+                Ok(Some(p)) => p.get_str("kind").unwrap_or("") == "device.rekey" && identity_matches_account_service_native(p, user_id, cfg.base_url)
+                _ => false
+              }
+              let has_local_id = match load_json_state_checked(world, cfg.home_dir, "identity") {
+                Ok(Some(idj)) => identity_matches_account_service_native(idj, user_id, cfg.base_url)
+                _ => false
+              }
+              if is_rekey_pend && has_local_id {
+                log_fault_native(world, "reconciling pending device.rekey during recovery", fault.detail)
+                Ok(kc)
+              } else {
+                Err(fault.detail)
+              }
+            } else {
+              Err(fault.detail)
+            }
+          }
         }
         match went_on {
           Ok(now) => now
@@ -8375,40 +9806,69 @@ pub fn handle_cmd_native_step_opts(
         wipe_bytes(sk_sign)
         wipe_bytes(sk_box)
         if sk_p256.length() > 0 { wipe_bytes(sk_p256) }
-        // Persist `identity_pending.json` (0600, ZERO r_backup/sk_recovery/sk_backup_box) BEFORE POST.
-        match save_identity_pending_native(world, cfg.home_dir, pending_state) {
-          Ok(_) => ()
-          Err(e) => {
-            wipe_backup_keys_native(km)
-            log_fault_native(world, "restoring the account", "保存待确认设备身份失败：" + e)
-            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
-            return cfg
+        let mut enroll_err_kind = 0
+        let mut enroll_err_msg = ""
+        let mut enroll_st = 0
+        let mut enroll_resp = ""
+        let mut lock_err = ""
+        IDENTITY_STATE_LOCK.with_lock(fn(_u : Int) -> Unit {
+          match with_identity_file_lock_native(world, cfg.home_dir, fn() -> Unit {
+            // Persist `identity_pending.json` (0600, ZERO r_backup/sk_recovery/sk_backup_box) BEFORE POST.
+            match save_identity_pending_native(world, cfg.home_dir, pending_state) {
+              Ok(_) => ()
+              Err(e) => { enroll_err_kind = 1; enroll_err_msg = e; return () }
+            }
+            let (st, resp_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+              method: "POST",
+              path: "/api/v1/me/keychain/entries",
+              body_json: json_stringify_or_empty(entry_json),
+            })
+            if !should_commit_http_status(st) {
+              if (st >= 400 && st < 500 && st != 409) || is_device_id_taken_error(st, resp_body) {
+                remove_identity_pending_if_hash_native(world, cfg.home_dir, new_head_hash_b64)
+              }
+              enroll_err_kind = 2
+              enroll_st = st
+              enroll_resp = resp_body
+              return ()
+            }
+            match record_own_head_checked_native(world, cfg.home_dir, user_id, kc.root_id_b64, next_seq, new_head_hash_b64) {
+              Ok(_) => ()
+              Err(e) => { enroll_err_kind = 3; enroll_err_msg = e; return () }
+            }
+            match promote_pending_to_identity_native(
+              world, cfg.home_dir, pending_state, next_seq, new_head_hash_b64, pk_rec_b64, pk_box_b64, Some(next_seq), dev.added_at_ms,
+            ) {
+              Ok(_) => enrolled_dev_id = dev.device_id
+              Err(e) => { enroll_err_kind = 3; enroll_err_msg = e }
+            }
+          }) {
+            Ok(true) => ()
+            Ok(false) => { enroll_err_kind = 3; enroll_err_msg = "另一个进程正在更新本机身份，请稍后重试" }
+            Err(e) => lock_err = e
           }
-        }
-        let (st, resp_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
-          method: "POST",
-          path: "/api/v1/me/keychain/entries",
-          body_json: json_stringify_or_empty(entry_json),
         })
-        if !should_commit_http_status(st) {
-          if (st >= 400 && st < 500 && st != 409) || is_device_id_taken_error(st, resp_body) {
-            remove_identity_pending_native(world, cfg.home_dir)
-          }
+        if lock_err.length() > 0 {
+          enroll_err_kind = 3
+          enroll_err_msg = lock_err
+        }
+        if enroll_err_kind == 1 {
           wipe_backup_keys_native(km)
-          log_fault_native(world, "restoring the account", "注册恢复设备失败：" + format_http_error_short(st, resp_body))
-          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::NotRestored(link_ui::why_of_status(st, resp_body))))
+          log_fault_native(world, "restoring the account", "保存待确认设备身份失败：" + enroll_err_msg)
+          emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(enroll_err_msg)))
           return cfg
         }
-        match promote_pending_to_identity_native(
-          world, cfg.home_dir, pending_state, next_seq, new_head_hash_b64, pk_rec_b64, pk_box_b64, Some(next_seq), dev.added_at_ms,
-        ) {
-          Ok(_) => enrolled_dev_id = dev.device_id
-          Err(e) => {
-            wipe_backup_keys_native(km)
-            log_fault_native(world, "restoring the account", "保存恢复设备身份失败：" + e)
-            emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(e)))
-            return cfg
-          }
+        if enroll_err_kind == 2 {
+          wipe_backup_keys_native(km)
+          log_fault_native(world, "restoring the account", "注册恢复设备失败：" + format_http_error_short(enroll_st, enroll_resp))
+          emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::NotRestored(link_ui::why_of_status(enroll_st, enroll_resp))))
+          return cfg
+        }
+        if enroll_err_kind == 3 {
+          wipe_backup_keys_native(km)
+          log_fault_native(world, "restoring the account", "保存恢复设备身份失败：" + enroll_err_msg)
+          emit(link_ui::Ev::RecoveryDrillDone(false, not_restored_native(enroll_err_msg)))
+          return cfg
         }
       }
       // Recover backup epoch keys & verify all accessible history across channels.
@@ -8465,9 +9925,9 @@ pub fn handle_cmd_native_step_opts(
                 if should_commit_http_status(b_st) {
                   match json::parse(b_body) {
                     Ok(bj) => {
-                      match (b64url_decode(bj.get_str("enc_b64").unwrap_or("")), b64url_decode(bj.get_str("ct_b64").unwrap_or(""))) {
-                        (Ok(enc), Ok(ct)) => {
-                          match open_epoch_box_native(cid, ep, recipient_id, km.sk_backup_box, enc, ct) {
+                      match (epoch_box_suite_from_json_native(bj), b64url_decode(bj.get_str("enc_b64").unwrap_or("")), b64url_decode(bj.get_str("ct_b64").unwrap_or(""))) {
+                        (Ok(box_suite), Ok(enc), Ok(ct)) => {
+                          match open_epoch_box_native(cid, ep, recipient_id, box_suite, km.sk_backup_box, km.pk_backup_box, enc, ct) {
                             Ok(k_ep) => {
                               match verify_epoch_key_commit_str(cid, ep, k_ep, roster.epoch_commit(ep)) {
                                 Ok(_) => {

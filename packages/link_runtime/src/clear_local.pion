@@ -1,0 +1,526 @@
+// Explicit guest wipe of this device's chats, account directory, and OS keystore entries.
+//
+// - Never used by Monoid or by signed-in 「退出登录」 (`SwitchAccount` keeps identity, `channel_*`, `link_invites`).
+// - When `force == false` and a session exists: lists chats, withdraws my unredeemed AI invites, and leaves every chat
+//   (which removes active AIs I admitted before removing myself). Any offline / failure aborts BEFORE touching disk,
+//   keystore, or `active_account.json`.
+// - Before removing anything locally, records the exact `account_dir` and OS keystore slot names in `pending_wipe.json`
+//   (`0600`) under `root_home_dir`. If the process is killed mid-wipe (or the keystore is locked/unavailable), startup
+//   calls `settle_pending_wipe_native` before reading accounts and finishes removing the directory and every recorded slot.
+
+import "fs"
+import "json"
+import "link_keystore"
+import "link_ui"
+
+let PENDING_WIPE : String = "pending_wipe"
+
+fn is_safe_path_segment(seg : String) -> Bool {
+  seg.length() > 0 && seg != "." && seg != ".." && !str_contains(seg, "/") && !str_contains(seg, "\\")
+}
+
+/// Strict boundary check: only `<root>/accounts/<service_dir>/acct-<id>` (never `root` itself or outside `accounts/`).
+fn is_safe_account_dir_under(dir : String, root_home_dir : String) -> Bool {
+  if root_home_dir.length() == 0 || dir.length() == 0 {
+    return false
+  }
+  if str_contains(dir, "/../") || dir.ends_with("/..") || str_contains(dir, "\\..\\") || str_contains(dir, "\u{0}") {
+    return false
+  }
+  let accounts = join_path(root_home_dir, "accounts")
+  let prefix = join_path(accounts, "")
+  if !str_starts_with(dir, prefix) {
+    return false
+  }
+  let rel = dir.slice(prefix.length(), dir.length())
+  let sep = str_index_of_byte(rel, 47)
+  if sep <= 0 || sep + 1 >= rel.length() {
+    return false
+  }
+  let svc = rel.slice(0, sep)
+  let acct = rel.slice(sep + 1, rel.length())
+  is_safe_path_segment(svc) && is_safe_path_segment(acct) && str_starts_with(acct, "acct-")
+}
+
+fn collect_key_slots_from_dir_unlocked(w : World, dir : String, out : Array[String]) -> Unit {
+  if dir.length() == 0 || !fs_exists(w, dir) {
+    return ()
+  }
+  for kind in [KeyKind::Identity, KeyKind::Messages] {
+    let path = join_path(dir, kind.file())
+    if !fs_exists(w, path) {
+      continue
+    }
+    match fs_read_bytes(w, path) {
+      Ok(raw) => match slot_in(kind.file(), raw, kind) {
+        Ok(slot) => push_unique_str(out, store_slot_name(dir, kind, slot))
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+  }
+}
+
+fn persist_pending_wipe_native(
+  w : World,
+  root_home_dir : String,
+  account_dir : String,
+  service_id : String,
+  user_id : String,
+  slots : Array[String],
+) -> Result[Unit, String] {
+  let slot_json : Array[json::Json] = []
+  for s in slots {
+    if s.length() > 0 {
+      slot_json.push(json::Json::str(s))
+    }
+  }
+  save_json_state(w, root_home_dir, PENDING_WIPE, json::Json::obj([
+    ("account_dir", json::Json::str(account_dir)),
+    ("service_id", json::Json::str(service_id)),
+    ("user_id", json::Json::str(user_id)),
+    ("slots", json::Json::arr(slot_json)),
+  ]))
+}
+
+fn evict_open_keys_for_dir(settled : String) -> Unit {
+  let again = settled + AGAIN
+  LOCAL_KEYS.with_lock(fn(old : LocalKeys) -> Unit {
+    let mut i = 0
+    while i < old.open.length() {
+      let d = old.open[i].dir
+      if d == settled || d == again {
+        let _ = old.open.remove(i)
+      } else {
+        i += 1
+      }
+    }
+  })
+}
+
+fn clear_active_if_matches_unlocked(w : World, root_home_dir : String, settled : String, service_id : String, user_id : String) -> Unit {
+  let path = state_file_path(root_home_dir, "active_account")
+  if !fs_exists(w, path) {
+    return ()
+  }
+  let mut should_clear = false
+  match load_json_state_checked_unlocked(w, root_home_dir, "active_account") {
+    Ok(Some(j)) => {
+      let saved_dir = settled_account_dir(j.get_str("account_dir").unwrap_or(""))
+      let saved_svc = j.get_str("service_id").unwrap_or("")
+      let saved_uid = j.get_str("user_id").unwrap_or("")
+      if saved_dir.length() > 0 && saved_dir == settled {
+        should_clear = true
+      } else if service_id.length() > 0 && user_id.length() > 0 && saved_svc == service_id && saved_uid == user_id {
+        should_clear = true
+      } else if user_id.length() > 0 && saved_uid == user_id && saved_dir.length() == 0 {
+        let srv = normalize_server_key_native(j.get_str("server").unwrap_or(""))
+        match service_id_for_server_native(srv) {
+          Ok(derived_svc) => {
+            if account_dir_for_service_native(root_home_dir, derived_svc, saved_uid) == settled {
+              should_clear = true
+            }
+          }
+          Err(_) => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  if should_clear {
+    delete_state_file_unlocked(w, root_home_dir, "active_account")
+  }
+}
+
+struct WipeStatus {
+  dir_gone : Bool
+  remaining_slots : Int
+  err : String
+}
+
+/// Finishes any interrupted local wipe using the provided remove/forget callbacks.
+/// Keeps `pending_wipe.json` until both the account directory (including `.again`) is gone AND every recorded slot returns `Ok`.
+fn settle_pending_wipe_using_native(
+  w : World,
+  root_home_dir : String,
+  remove_all_fn : (World, String) -> Result[Unit, String],
+  forget_secret_fn : (String) -> Result[Unit, link_keystore::KeystoreErr],
+) -> WipeStatus {
+  if root_home_dir.length() == 0 {
+    return WipeStatus::{ dir_gone: true, remaining_slots: 0, err: "" }
+  }
+  let mut out = WipeStatus::{ dir_gone: true, remaining_slots: 0, err: "" }
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    let wipe_j = match load_json_state_checked_unlocked(w, root_home_dir, PENDING_WIPE) {
+      Ok(Some(j)) => j
+      Ok(None) => return ()
+      Err(e) => {
+        log_fault_native(w, "pending wipe file could not be read", e)
+        out = WipeStatus::{ dir_gone: false, remaining_slots: 0, err: e }
+        return ()
+      }
+    }
+    let settled = settled_account_dir(wipe_j.get_str("account_dir").unwrap_or(""))
+    if !is_safe_account_dir_under(settled, root_home_dir) {
+      let msg = "pending_wipe.json account_dir failed boundary check"
+      log_fault_native(w, msg, settled)
+      out = WipeStatus::{ dir_gone: false, remaining_slots: 0, err: msg }
+      return ()
+    }
+    let service_id = wipe_j.get_str("service_id").unwrap_or("")
+    let user_id = wipe_j.get_str("user_id").unwrap_or("")
+    let slots : Array[String] = []
+    for s in wipe_j.get_array("slots").unwrap_or([]) {
+      let v = s.as_str().unwrap_or("")
+      if v.length() > 0 { push_unique_str(slots, v) }
+    }
+    // Capture any slots still present on disk (e.g. if a crash happened right after writing the intent file).
+    let again = settled + AGAIN
+    collect_key_slots_from_dir_unlocked(w, settled, slots)
+    collect_key_slots_from_dir_unlocked(w, again, slots)
+    clear_active_if_matches_unlocked(w, root_home_dir, settled, service_id, user_id)
+
+    let mut dir_err = ""
+    for target in [settled, again] {
+      if fs_exists(w, target) {
+        match remove_all_fn(w, target) {
+          Ok(_) => ()
+          Err(e) => {
+            if dir_err.length() == 0 {
+              dir_err = "remove_all failed (" + target + "): " + e
+            }
+          }
+        }
+      }
+    }
+    let dir_gone = !fs_exists(w, settled) && !fs_exists(w, again)
+    if !fs::is_windows() {
+      let parent = fs_dir_of(settled)
+      if parent.length() > 0 && fs_exists(w, parent) {
+        let _ = fs::sync_dir(w, parent)
+      }
+    }
+    evict_open_keys_for_dir(settled)
+
+    let remaining : Array[String] = []
+    let mut slot_err = ""
+    for slot in slots {
+      match forget_secret_fn(slot) {
+        Ok(_) => ()
+        Err(e) => {
+          remaining.push(slot)
+          if slot_err.length() == 0 {
+            slot_err = store_fault(e)
+          }
+        }
+      }
+    }
+    if dir_gone && remaining.length() == 0 {
+      delete_state_file_unlocked(w, root_home_dir, PENDING_WIPE)
+      out = WipeStatus::{ dir_gone: true, remaining_slots: 0, err: "" }
+    } else {
+      let rem_json : Array[json::Json] = []
+      for s in remaining { rem_json.push(json::Json::str(s)) }
+      let _ = save_json_state_unlocked(w, root_home_dir, PENDING_WIPE, json::Json::obj([
+        ("account_dir", json::Json::str(settled)),
+        ("service_id", json::Json::str(service_id)),
+        ("user_id", json::Json::str(user_id)),
+        ("slots", json::Json::arr(rem_json)),
+      ]))
+      let why = if !dir_gone {
+        if dir_err.length() > 0 { dir_err } else { "account directory still exists after remove_all" }
+      } else {
+        slot_err
+      }
+      log_fault_native(w, "pending wipe deferred until next start", why)
+      out = WipeStatus::{ dir_gone: dir_gone, remaining_slots: remaining.length(), err: why }
+    }
+  })
+  out
+}
+
+fn default_remove_all(w : World, target : String) -> Result[Unit, String] {
+  match fs::remove_all(w, target) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e.message)
+  }
+}
+
+/// Finishes any interrupted local wipe using the provided keystore forget function.
+/// Keeps `pending_wipe.json` until both the account directory (including `.again`) is gone AND every recorded slot returns `Ok`.
+fn settle_pending_wipe_with_native(
+  w : World,
+  root_home_dir : String,
+  forget_secret_fn : (String) -> Result[Unit, link_keystore::KeystoreErr],
+) -> Result[Unit, String] {
+  let st = settle_pending_wipe_using_native(w, root_home_dir, default_remove_all, forget_secret_fn)
+  if st.dir_gone && st.remaining_slots == 0 && st.err.length() == 0 {
+    Ok(())
+  } else {
+    Err(st.err)
+  }
+}
+
+fn default_forget_secret_for(settled : String) -> (String) -> Result[Unit, link_keystore::KeystoreErr] {
+  fn(slot : String) -> Result[Unit, link_keystore::KeystoreErr] {
+    match store_of(settled) {
+      Some(KeyStore::System) | None => link_keystore::forget_secret(slot)
+      Some(KeyStore::Locked) => Err(link_keystore::KeystoreErr::Unavailable)
+      Some(KeyStore::InFiles) | Some(KeyStore::Elsewhere) => Ok(())
+    }
+  }
+}
+
+/// Startup recovery: call after `keep_keys_in_native` and BEFORE `settle_registered_again_native` or loading boot config.
+pub fn settle_pending_wipe_native(w : World, root_home_dir : String) -> Unit {
+  if root_home_dir.length() == 0 {
+    return ()
+  }
+  let settled = match load_json_state_checked(w, root_home_dir, PENDING_WIPE) {
+    Ok(Some(j)) => settled_account_dir(j.get_str("account_dir").unwrap_or(""))
+    _ => return ()
+  }
+  let _ = settle_pending_wipe_with_native(w, root_home_dir, default_forget_secret_for(settled))
+}
+
+fn collect_unredeemed_my_links_for_chat(
+  w : World,
+  cfg : RelayConfig,
+  channel_id : String,
+  my_uid : String,
+  roster : VerifiedRoster,
+) -> Result[Array[String], (Bool, link_ui::Why)] {
+  let ids : Array[String] = []
+  let kept = by_link_of_native(w, cfg.home_dir, channel_id)
+  let cur_lid = kept.get_str("link_id").unwrap_or("")
+  if cur_lid.length() > 0 && !kept.get_bool("in").unwrap_or(false) {
+    push_unique_str(ids, cur_lid)
+  }
+  for p in kept.get_array("pending_withdraw").unwrap_or([]) {
+    let s = p.as_str().unwrap_or("")
+    if s.length() > 0 { push_unique_str(ids, s) }
+  }
+  let (st, body) = execute_relay_request(w, cfg, link_ui::HttpRequestSpec::{
+    method: "GET",
+    path: "/api/v1/links?channel_id=" + channel_id,
+    body_json: "",
+  })
+  if !should_commit_http_status(st) {
+    if st == 0 {
+      return Err((true, link_ui::Why::Offline))
+    }
+    return Err((false, link_ui::why_of_status(st, body)))
+  }
+  let links = json::parse(body).unwrap_or(json::Json::null()).get_array("links").unwrap_or([])
+  for item in links {
+    if item.get_str("channel_id").unwrap_or(channel_id) != channel_id {
+      continue
+    }
+    let lid = item.get_str("link_id").unwrap_or("")
+    if lid.length() == 0 {
+      continue
+    }
+    let state = item.get_str("state").unwrap_or("")
+    let needs_withdraw = state == "created" || state == "pending_redeem" || (state == "active" && !is_in_list_native(roster, lid))
+    if !needs_withdraw {
+      continue
+    }
+    let owner_uid = item.get_str("owner_user_id").unwrap_or("")
+    let mine = (my_uid.length() > 0 && owner_uid == my_uid) ||
+      my_invite_native(w, cfg.home_dir, channel_id, lid) is Some(_) ||
+      str_in_array(ids, lid)
+    if mine {
+      push_unique_str(ids, lid)
+    }
+  }
+  Ok(ids)
+}
+
+fn leave_all_chats_before_wipe_native(
+  w : World,
+  cfg : RelayConfig,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Unit, link_ui::Notice] {
+  let (ch_status, ch_body) = execute_relay_request(w, cfg, link_ui::HttpRequestSpec::{
+    method: "GET",
+    path: "/api/v1/channels",
+    body_json: "",
+  })
+  if !should_commit_http_status(ch_status) {
+    return Err(link_ui::Notice::ClearChatsNotListed(link_ui::why_of_status(ch_status, ch_body)))
+  }
+  let cids : Array[String] = []
+  let arr = json::parse(ch_body).unwrap_or(json::Json::null()).get_array("channels").unwrap_or([])
+  for item in arr {
+    let cid = item.get_str("channel_id").unwrap_or("")
+    if cid.length() > 0 { push_unique_str(cids, cid) }
+  }
+  if cfg.home_dir.length() > 0 && fs_exists(w, cfg.home_dir) {
+    LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+      for cid in collect_channel_ids_from_dir_unlocked(w, cfg.home_dir) {
+        push_unique_str(cids, cid)
+      }
+    })
+  }
+  match by_link_kept_native(w, cfg.home_dir).as_obj() {
+    Some(obj) => {
+      for f in obj.entries() {
+        if f.0.length() > 0 { push_unique_str(cids, f.0) }
+      }
+    }
+    None => ()
+  }
+  let my_root = my_root_native(w, cfg.home_dir)
+  let my_uid = load_auth_user_id_native(w, cfg.home_dir)
+  let mut failed_count = 0
+  let mut first_why = link_ui::Why::Again
+  for i in 0..<cids.length() {
+    let cid = cids[i]
+    let left_to_go = cids.length() - i
+    let (info, roster) = match fetch_channel_info_and_roster_typed_native(w, cfg, cid) {
+      Ok(p) => p
+      Err(FetchOpError::NotFound(_)) => continue
+      Err(e) => {
+        log_fault_native(w, "could not read chat before clearing local data", fetch_op_error_msg(e))
+        let why = if no_answer_native(e) { link_ui::Why::Offline } else { why_of_said_native(fetch_op_error_msg(e)) }
+        if no_answer_native(e) {
+          return Err(link_ui::Notice::ClearChatsNotLeft(left_to_go, link_ui::Why::Offline))
+        }
+        if failed_count == 0 { first_why = why }
+        failed_count = failed_count + 1
+        continue
+      }
+    }
+    if !is_here_native(roster, my_root) {
+      continue
+    }
+    let mut chat_failed = false
+    match collect_unredeemed_my_links_for_chat(w, cfg, cid, my_uid, roster) {
+      Ok(lids) => {
+        if lids.length() > 0 {
+          match kick_agents_native(w, cfg, cid, lids, info, roster, emit) {
+            Ok(done) => wipe_change_native(done)
+            Err(e) => {
+              log_fault_native(w, "could not withdraw invite before clearing local data", fetch_op_error_msg(e))
+              if no_answer_native(e) {
+                return Err(link_ui::Notice::ClearChatsNotLeft(left_to_go, link_ui::Why::Offline))
+              }
+              if failed_count == 0 { first_why = why_of_said_native(fetch_op_error_msg(e)) }
+              chat_failed = true
+            }
+          }
+        }
+      }
+      Err((offline, why)) => {
+        if offline {
+          return Err(link_ui::Notice::ClearChatsNotLeft(left_to_go, link_ui::Why::Offline))
+        }
+        if failed_count == 0 { first_why = why }
+        chat_failed = true
+      }
+    }
+    if chat_failed {
+      // Stay in the chat so Retry can still withdraw the unredeemed invite before leaving.
+      failed_count = failed_count + 1
+      continue
+    }
+    match go_on_native(w, cfg, cid, Going::Leave, emit) {
+      Ok(_) => {
+        let _ = keep_going_native(w, cfg.home_dir, cid, None)
+      }
+      Err(e) => {
+        log_fault_native(w, "could not leave chat before clearing local data", fetch_op_error_msg(e))
+        if no_answer_native(e) {
+          return Err(link_ui::Notice::ClearChatsNotLeft(left_to_go, link_ui::Why::Offline))
+        }
+        if failed_count == 0 { first_why = why_of_said_native(fetch_op_error_msg(e)) }
+        failed_count = failed_count + 1
+      }
+    }
+  }
+  if failed_count > 0 {
+    return Err(link_ui::Notice::ClearChatsNotLeft(failed_count, first_why))
+  }
+  Ok(())
+}
+
+/// Leaves every chat (and disconnects my AIs) when `!force`, then persists `pending_wipe.json` and deletes the account
+/// directory plus OS keystore entries. On failure before the local wipe starts, nothing on disk or in the keystore is touched.
+/// Returns `Ok(())` when the account directory is gone (even if keystore forgetting is deferred while locked),
+/// and `Err(Notice::ClearChatsNotDeleted)` when the local directory itself could not be removed yet.
+fn clear_local_chats_using_native(
+  w : World,
+  cfg_in : RelayConfig,
+  force : Bool,
+  emit : (link_ui::Ev) -> Unit,
+  remove_all_fn : (World, String) -> Result[Unit, String],
+  forget_secret_fn : (String) -> Result[Unit, link_keystore::KeystoreErr],
+) -> Result[Unit, link_ui::Notice] {
+  let cfg = effective_cfg(w, cfg_in)
+  let eff_root = effective_root_dir(cfg)
+  if cfg.home_dir.length() == 0 {
+    keep_opened_native(eff_root, None)
+    let st = settle_pending_wipe_using_native(w, eff_root, remove_all_fn, forget_secret_fn)
+    if !st.dir_gone {
+      return Err(link_ui::Notice::ClearChatsNotDeleted)
+    }
+    return Ok(())
+  }
+  if !force && cfg.session_token.length() > 0 {
+    leave_all_chats_before_wipe_native(w, cfg, emit)?
+    // All chats left and AIs disconnected cleanly: revoke session token best-effort.
+    let _ = execute_relay_request(w, cfg, link_ui::HttpRequestSpec::{
+      method: "POST",
+      path: "/api/v1/auth/logout",
+      body_json: "{}",
+    })
+  }
+  let settled = settled_account_dir(cfg.home_dir)
+  if !is_safe_account_dir_under(settled, eff_root) {
+    log_fault_native(w, "refusing to clear unsafe account directory", settled)
+    return Err(link_ui::Notice::Failed(link_ui::Why::Again))
+  }
+  let service_id = service_id_for_server_native(cfg.base_url).unwrap_or("")
+  let user_id = load_auth_user_id_native(w, cfg.home_dir)
+  let slots : Array[String] = []
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    collect_key_slots_from_dir_unlocked(w, settled, slots)
+    collect_key_slots_from_dir_unlocked(w, settled + AGAIN, slots)
+  })
+  match persist_pending_wipe_native(w, eff_root, settled, service_id, user_id, slots) {
+    Ok(_) => ()
+    Err(e) => {
+      log_fault_native(w, "could not record pending wipe", e)
+      return Err(link_ui::Notice::Failed(link_ui::Why::Again))
+    }
+  }
+  keep_opened_native(eff_root, None)
+  // Once `pending_wipe.json` is durably written:
+  // - If `dir_gone == true` (even if keystore forgetting is deferred while locked), return `Ok(())`.
+  // - If `dir_gone == false`, return `Err(ClearChatsNotDeleted)` so UI never claims cleared.
+  let st = settle_pending_wipe_using_native(w, eff_root, remove_all_fn, forget_secret_fn)
+  if !st.dir_gone {
+    return Err(link_ui::Notice::ClearChatsNotDeleted)
+  }
+  Ok(())
+}
+
+fn clear_local_chats_with_native(
+  w : World,
+  cfg_in : RelayConfig,
+  force : Bool,
+  emit : (link_ui::Ev) -> Unit,
+  forget_secret_fn : (String) -> Result[Unit, link_keystore::KeystoreErr],
+) -> Result[Unit, link_ui::Notice] {
+  clear_local_chats_using_native(w, cfg_in, force, emit, default_remove_all, forget_secret_fn)
+}
+
+fn clear_local_chats_native(
+  w : World,
+  cfg_in : RelayConfig,
+  force : Bool,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Unit, link_ui::Notice] {
+  let settled = settled_account_dir(effective_cfg(w, cfg_in).home_dir)
+  clear_local_chats_with_native(w, cfg_in, force, emit, default_forget_secret_for(settled))
+}

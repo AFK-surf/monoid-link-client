@@ -1,20 +1,28 @@
-///| Join links (`https://app.monoid.build/join#<S>`): what is derived from the link's secret `S`, the encrypted card
+///| Join links (`https://monoid.link/join#<S>`, accepting legacy `https://app.monoid.build/join#<S>`): what is derived from the link's secret `S`, the encrypted card
 ///| the person who opens it sees first, and the card key kept for the members' other devices.
 ///|
-///| The server stores `SHA256(lookup_key)`, `pk_join` and the sealed card. It never sees `S`, `card_key` or `sign_seed`.
+///| The server stores `SHA256(lookup_key)`, `pk_join`, `pk_join_box` and the sealed card. It never sees `S`, `card_key`,
+///| `sign_seed` or the seed of `pk_join_box`.
 
 import "crypto"
 import "cbor"
+import "hpke"
 
-pub let join_link_prefix : String = "https://app.monoid.build/join#"
+pub let join_link_prefix : String = "https://monoid.link/join#"
+pub let legacy_join_link_prefix : String = "https://app.monoid.build/join#"
 pub let tag_join_lookup : String = "monoid.link/join-lookup/v1"
 pub let tag_join_card_key : String = "monoid.link/join-card/v1"
 pub let tag_join_sign : String = "monoid.link/join-sign/v1"
+pub let tag_join_box : String = "monoid.link/join-box/v1"
 pub let tag_join_card : String = "monoid.link/join-card/v1\u{0000}"
 pub let tag_join_card_wrap : String = "monoid.link/join-card-key/v1\u{0000}"
 pub let tag_member_join : String = "monoid.link/member-join/v1\u{0000}"
+pub let tag_join_epoch_key : String = "monoid.link/join-epoch-key/v1\u{0000}"
 
-pub let join_card_version : Int64 = 1L
+///| The versions of a card. They have the same fields, and say of which suite the box keys in the chat are: 1 for X25519,
+///| 2 for X-Wing. Whoever knows only the first is told so by the card, before they come in.
+pub let join_card_v1 : Int64 = 1L
+pub let join_card_v2 : Int64 = 2L
 pub let join_card_kind_chat : String = "chat"
 ///| Length of a card before it is sealed: `u16_be(CBOR length) || CBOR || zeros`.
 pub let join_card_padded_len : Int = 2048
@@ -22,6 +30,8 @@ pub let join_card_padded_len : Int = 2048
 pub let join_card_sealed_len : Int = 2088
 ///| `nonce(24) || ciphertext(32) || tag(16)`.
 pub let join_card_key_box_len : Int = 72
+///| `enc(1120) || ct(48)`: a room key sealed for whoever holds the link.
+pub let join_epoch_key_box_len : Int = 1168
 pub let join_text_max_cp : Int = 80
 pub let join_text_max_bytes : Int = 320
 pub let join_link_max_ttl_ms : Int64 = 86400000L
@@ -34,8 +44,17 @@ pub struct JoinLinkKeys {
   pub pk_join : Bytes
 }
 
+///| What the holder of the link gets the room's keys with: an X-Wing seed and its public key, `pk_join_box` of
+///| `join.open`. Apart from `JoinLinkKeys`, because the public key takes a while and is needed once.
+pub struct JoinBoxKeys {
+  pub mut sk_box : Bytes
+  pub pk_box : Bytes
+}
+
 ///| What the inviter says about the chat, readable only with the link (or, for members, through the card key box).
 pub struct JoinCard {
+  ///| `join_card_v1` or `join_card_v2`: by the box keys of whoever made the link.
+  pub v : Int64
   pub join_id : String
   pub channel_id : String
   pub inviter_user_id : String
@@ -61,12 +80,14 @@ pub enum JoinCardContent {
   Unsupported(Int64, String)
 }
 
-///| The one `join.open` of a chat, and who used it.
+///| The last `join.open` of a chat, and who used it. The ones before it let nobody in any more.
 pub struct RosterJoinLink {
   pub join_id : String
   pub pk_join : Bytes
   pub card_hash : Bytes
   pub open_key_box : Bytes
+  ///| Where the room's keys from before go for whoever comes in. `None`: they read only from then on.
+  pub pk_box : Option[Bytes]
   pub open_epoch : Int64
   pub opened_at_ms : Int64
   pub expires_at_ms : Int64
@@ -92,13 +113,18 @@ pub fn encode_join_link(secret : Bytes) -> Result[String, CoreError] {
   Ok(join_link_prefix + b64url_encode(secret))
 }
 
-///| The secret of a join link. Only the exact address and exactly 43 characters after `#` are accepted.
+///| The secret of a join link. Accepts both current (`https://monoid.link/join#`) and legacy
+///| (`https://app.monoid.build/join#`) prefixes with exactly 43 canonical base64url characters after `#`.
 pub fn decode_join_link(url : String) -> Result[Bytes, CoreError] {
   let n = join_link_prefix.length()
-  if url.length() != n + 43 || url.slice(0, n) != join_link_prefix {
+  let ln = legacy_join_link_prefix.length()
+  let said = if url.length() == n + 43 && url.slice(0, n) == join_link_prefix {
+    url.slice(n, url.length())
+  } else if url.length() == ln + 43 && url.slice(0, ln) == legacy_join_link_prefix {
+    url.slice(ln, url.length())
+  } else {
     return Err(CoreError::InvalidEncoding("not a join link"))
   }
-  let said = url.slice(n, url.length())
   // (one more spelling of the same bytes is refused)
   match b64url_decode(said) {
     Ok(b) => if b.length() == 32 && b64url_encode(b) == said { Ok(b) } else { Err(CoreError::InvalidEncoding("not a join link")) }
@@ -130,6 +156,14 @@ pub fn derive_join_link_keys(secret : Bytes) -> Result[JoinLinkKeys, CoreError] 
   })
 }
 
+pub fn derive_join_box_keys(secret : Bytes) -> Result[JoinBoxKeys, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("join secret must be 32 bytes"))
+  }
+  let seed = join_hkdf(secret, tag_join_box.to_bytes())?
+  Ok(JoinBoxKeys::{ sk_box: seed, pk_box: box_public_key(seed)? })
+}
+
 ///| What the server stores of `lookup_key`.
 pub fn join_lookup_hash(lookup_key : Bytes) -> Result[Bytes, CoreError] {
   if lookup_key.length() != 32 {
@@ -147,6 +181,9 @@ fn check_join_times(from_ms : Int64, until_ms : Int64) -> Result[Unit, CoreError
 }
 
 fn check_join_card(c : JoinCard) -> Result[Unit, CoreError] {
+  if c.v != join_card_v1 && c.v != join_card_v2 {
+    return Err(CoreError::InvalidInput("join card version must be 1 or 2"))
+  }
   if c.inviter_root_id.length() != 32 || c.keychain_head.length() != 32 || c.prev_roster_head.length() != 32 {
     return Err(CoreError::InvalidLength("join card hash or root must be 32 bytes"))
   }
@@ -163,7 +200,7 @@ fn check_join_card(c : JoinCard) -> Result[Unit, CoreError] {
 pub fn join_card_to_cbor_bytes(c : JoinCard) -> Result[Bytes, CoreError] {
   check_join_card(c)?
   encode_cbor_det(cbor::CborValue::Map([
-    kv("v", cbor_i64(join_card_version)),
+    kv("v", cbor_i64(c.v)),
     kv("kind", cbor::CborValue::Text(join_card_kind_chat)),
     kv_uuid("join_id", c.join_id)?,
     kv_uuid("channel_id", c.channel_id)?,
@@ -229,7 +266,7 @@ pub fn open_join_card(card_key : Bytes, sealed : Bytes) -> Result[JoinCardConten
   let pairs = decode_cbor_map_det(pt.slice(2, 2 + n))?
   let v = cbor_req_i64(pairs, "v")?
   let kind = cbor_req_text(pairs, "kind")?
-  if v != join_card_version || kind != join_card_kind_chat {
+  if (v != join_card_v1 && v != join_card_v2) || kind != join_card_kind_chat {
     return Ok(JoinCardContent::Unsupported(v, kind))
   }
   cbor_require_exact_keys(pairs, [
@@ -237,6 +274,7 @@ pub fn open_join_card(card_key : Bytes, sealed : Bytes) -> Result[JoinCardConten
     "task", "keychain_seq", "keychain_head", "prev_roster_seq", "prev_roster_head", "created_at_ms", "expires_at_ms",
   ])?
   let card = JoinCard::{
+    v,
     join_id: cbor_req_uuid(pairs, "join_id")?,
     channel_id: cbor_req_uuid(pairs, "channel_id")?,
     inviter_user_id: cbor_req_uuid(pairs, "inviter_user_id")?,
@@ -313,6 +351,116 @@ pub fn open_join_card_key(
   let out = join_open(key, join_uuid(join_id)?, key_box, join_card_key_box_len)
   wipe_bytes(mut key)
   out
+}
+
+fn join_epoch_key_info(channel_id : String, join_id : String, epoch_id : Int64) -> Result[Bytes, CoreError] {
+  Ok(concat_all([tag_join_epoch_key.to_bytes(), join_uuid(channel_id)?, join_uuid(join_id)?, u64_be_bytes(epoch_id.to_uint64())]))
+}
+
+///| The room's key of `epoch_id` for whoever comes in by the chat's link, so that they can read what was said before.
+///| Everybody in the chat can seal it, and nobody in it can open it: an AI taken out before anybody came in reads nothing
+///| more, whatever the server gives it. What is said until somebody comes in is as secret as the link; from then on
+///| nothing is sealed for it. `roster` has the entry of that epoch. `random_64` is fresh for each and the caller's to wipe.
+pub fn seal_join_epoch_key(roster : RosterState, epoch_id : Int64, k_epoch : Bytes, random_64 : Bytes) -> Result[Bytes, CoreError] {
+  let (link, pk_box) = unused_link_for_keys(roster)?
+  if random_64.length() != hpke::xwing_encap_seed_len {
+    return Err(CoreError::InvalidLength("a room key for the link takes 64 random bytes"))
+  }
+  let commit = match roster.epoch_commit(epoch_id) {
+    Some(c) => c
+    None => return Err(CoreError::InvalidInput("the roster names no key for epoch " + epoch_id.to_string()))
+  }
+  verify_epoch_key_commit(roster.channel_id, epoch_id, k_epoch, commit)?
+  let info = join_epoch_key_info(roster.channel_id, link.join_id, epoch_id)?
+  let (enc, ct) = seal_room_key(hpke::setup_sender(hpke_suite_v2()?, pk_box, info, random_64), k_epoch)?
+  Ok(concat2(enc, ct))
+}
+
+///| All the room's keys up to now, for a person about to come in by the link with this `secret`. `boxes` has one for each
+///| epoch, in order, and each must hold the key the signed roster names: the server can neither leave one out nor change one.
+pub fn open_join_epoch_keys(
+  roster : RosterState,
+  secret : Bytes,
+  boxes : Array[(Int64, Bytes)],
+) -> Result[Array[(Int64, Bytes)], CoreError] {
+  let (link, pk_box) = unused_link_for_keys(roster)?
+  if boxes.length() != roster.epoch_commits.length() {
+    return Err(CoreError::TrustBreak("the room's keys are not one for each epoch"))
+  }
+  let mut own = derive_join_box_keys(secret)?
+  let out = if ct_bytes_eq(own.pk_box, pk_box) {
+    open_each_join_epoch_key(roster, link.join_id, own.sk_box, boxes)
+  } else {
+    Err(CoreError::TrustBreak("the chat was opened for another link"))
+  }
+  wipe_bytes(mut own.sk_box)
+  out
+}
+
+///| The link, and where the room's keys go for it, while nobody has come in by it.
+fn unused_link_for_keys(roster : RosterState) -> Result[(RosterJoinLink, Bytes), CoreError] {
+  match roster.join_link {
+    None => Err(CoreError::InvalidInput("the chat has no join link"))
+    Some(link) => if link.joined is Some(_) {
+      Err(CoreError::InvalidChainState("the join link was used already"))
+    } else {
+      match link.pk_box {
+        Some(pk) => Ok((link, pk))
+        None => Err(CoreError::InvalidInput("the join link takes no room keys"))
+      }
+    }
+  }
+}
+
+fn open_each_join_epoch_key(
+  roster : RosterState,
+  join_id : String,
+  sk_box : Bytes,
+  boxes : Array[(Int64, Bytes)],
+) -> Result[Array[(Int64, Bytes)], CoreError] {
+  let suite = hpke_suite_v2()?
+  let out : Array[(Int64, Bytes)] = []
+  for i in 0..<boxes.length() {
+    match open_join_epoch_key(suite, roster, join_id, sk_box, i, boxes[i]) {
+      Ok(k) => out.push(k)
+      Err(e) => {
+        for k in out {
+          let mut opened = k.1
+          wipe_bytes(mut opened)
+        }
+        return Err(e)
+      }
+    }
+  }
+  Ok(out)
+}
+
+///| The key of the roster's `i`-th epoch, from its box.
+fn open_join_epoch_key(
+  suite : hpke::Suite,
+  roster : RosterState,
+  join_id : String,
+  sk_box : Bytes,
+  i : Int,
+  box : (Int64, Bytes),
+) -> Result[(Int64, Bytes), CoreError] {
+  let (epoch, commit) = roster.epoch_commits[i]
+  let (named, sealed) = box
+  if named != epoch {
+    return Err(CoreError::TrustBreak("the room's keys are not one for each epoch"))
+  }
+  if sealed.length() != join_epoch_key_box_len {
+    return Err(CoreError::InvalidLength("a room key for the link has the wrong length"))
+  }
+  let info = join_epoch_key_info(roster.channel_id, join_id, epoch)?
+  let mut k_epoch = open_room_key(suite, sealed.slice(0, hpke::xwing_enc_len), sealed.slice(hpke::xwing_enc_len, sealed.length()), sk_box, info)?
+  match verify_epoch_key_commit(roster.channel_id, epoch, k_epoch, commit) {
+    Ok(_) => Ok((epoch, k_epoch))
+    Err(e) => {
+      wipe_bytes(mut k_epoch)
+      Err(e)
+    }
+  }
 }
 
 fn member_join_input(channel_id : String, join_id : String, user_id : String, root_id : Bytes) -> Result[Bytes, CoreError] {
@@ -484,13 +632,13 @@ fn check_join_fields(entry : RosterEntry) -> Result[Unit, CoreError] {
       }
     }
     RosterEntryKind::MemberJoin => {
-      if !join_common_only(p) || p.pk_join is Some(_) || p.card_hash is Some(_) || p.expires_at_ms is Some(_) {
+      if !join_common_only(p) || p.pk_join is Some(_) || p.pk_join_box is Some(_) || p.card_hash is Some(_) || p.expires_at_ms is Some(_) {
         return Err(CoreError::InvalidInput("member.join has a field that does not belong to it"))
       }
     }
     _ => {
-      if p.join_id is Some(_) || p.pk_join is Some(_) || p.card_hash is Some(_) || p.card_key_box is Some(_) ||
-        p.join_sig is Some(_) || p.member_name is Some(_) {
+      if p.join_id is Some(_) || p.pk_join is Some(_) || p.pk_join_box is Some(_) || p.card_hash is Some(_) ||
+        p.card_key_box is Some(_) || p.join_sig is Some(_) || p.member_name is Some(_) {
         return Err(CoreError::InvalidInput("a field of a join entry only"))
       }
     }
@@ -509,7 +657,8 @@ fn creator_alone_since_start(state : RosterState) -> Bool {
     state.member_history.length() == 1 && state.member_history[0].removed_epoch is None
 }
 
-///| `join.open`: the creator, alone since the start, opens the chat's one link. The room's key stays.
+///| `join.open`: the creator, alone since the start, opens a link into the chat. The room's key stays. While nobody has
+///| come in they can open another one, as when the first ran out: only the last one counts.
 fn apply_join_open(state : RosterState, entry : RosterEntry) -> Result[RosterJoinLink, CoreError] {
   match (state.channel_kind, entry.actor_kind) {
     (ChannelKind::Chat, RosterActorKind::Device) => ()
@@ -517,9 +666,6 @@ fn apply_join_open(state : RosterState, entry : RosterEntry) -> Result[RosterJoi
   }
   if !ct_bytes_eq(entry.actor_root_id, state.creator_root_id) {
     return Err(CoreError::UnauthorizedSigner("only the creator can open a join link"))
-  }
-  if state.join_link is Some(_) {
-    return Err(CoreError::InvalidChainState("the chat has a join link already"))
   }
   if !creator_alone_since_start(state) {
     return Err(CoreError::InvalidChainState("a join link is only for a chat nobody else was ever in"))
@@ -537,6 +683,10 @@ fn apply_join_open(state : RosterState, entry : RosterEntry) -> Result[RosterJoi
     pk_join: join_len(entry.payload.pk_join, 32, "pk_join")?,
     card_hash: join_len(entry.payload.card_hash, 32, "card_hash")?,
     open_key_box: join_len(entry.payload.card_key_box, join_card_key_box_len, "card_key_box")?,
+    pk_box: match entry.payload.pk_join_box {
+      None => None
+      Some(pk) => if box_suite_of(pk)? == suite_id_v2 { Some(pk) } else { return Err(CoreError::InvalidInput("pk_join_box must be of suite 2")) }
+    },
     open_epoch: entry.epoch_id,
     opened_at_ms: entry.created_at_ms,
     expires_at_ms: until,

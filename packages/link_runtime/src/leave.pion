@@ -43,6 +43,7 @@ struct ListEntry {
   boxes : Array[json::Json]
   sender_seq : Int64
   after : ListChanged
+  self_done_keys : Array[String]
 }
 
 /// Whether I made the chat and am still in it.
@@ -80,10 +81,10 @@ fn ais_to_key_native(roster : VerifiedRoster, gone : Bytes) -> Array[(String, By
   out
 }
 
-fn sign_change_native(world : World, cfg : RelayConfig, channel_id : String, change : ListChange, info_j : json::Json, roster : VerifiedRoster) -> Result[ListEntry, FetchOpError] {
+fn sign_change_native(world : World, cfg : RelayConfig, channel_id : String, change : ListChange, info_j : json::Json, roster : VerifiedRoster, emit~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {}) -> Result[ListEntry, FetchOpError] {
   // (asked first: only this needs the relay)
   let (anchor_seq, anchor_hash, sender_seq) = resolve_channel_tail_anchor_typed_native(world, cfg, channel_id, info_j, past_bad_box=true)?
-  match sign_change_after_native(world, cfg, channel_id, change, roster, anchor_seq, anchor_hash, sender_seq) {
+  match sign_change_after_native(world, cfg, channel_id, change, roster, anchor_seq, anchor_hash, sender_seq, emit=emit) {
     Ok(e) => Ok(e)
     Err(e) => Err(FetchOpError::Integrity(e))
   }
@@ -94,11 +95,20 @@ fn sign_change_after_native(
   cfg : RelayConfig,
   channel_id : String,
   change : ListChange,
-  roster : VerifiedRoster,
+  roster0 : VerifiedRoster,
   anchor_seq : Int64,
   anchor_hash : Bytes,
   sender_seq : Int64,
+  emit~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {},
 ) -> Result[ListEntry, String] {
+  let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let mut roster = roster0
+  if chat_min_suite_native(roster) >= link_core::suite_id_v2 {
+    match ensure_local_suite2_keys_native(world, cfg, my_uid, find_own_keychain_native(roster, my_uid), emit)? {
+      Some(up_kc) => roster = replace_roster_member_chain_native(roster, my_uid, up_kc)
+      None => ()
+    }
+  }
   let id = match load_json_state_checked(world, cfg.home_dir, "identity")? {
     Some(j) => j
     None => return Err("no identity on this device")
@@ -107,7 +117,7 @@ fn sign_change_after_native(
   let sk_sign = b64url_decode(id.get_str("sk_device_sign").unwrap_or(""))?
   let root_id = b64url_decode(id.get_str("root_id").unwrap_or(""))?
   let here = collect_channel_member_keychains_native(roster)?
-  let my_seq = find_keychain_head_seq_native(here, load_auth_user_id_native(world, cfg.home_dir))?
+  let my_seq = find_keychain_head_seq_native(here, my_uid)?
   let stay : Array[(String, VerifiedKeychain)] = []
   for p in here {
     match change {
@@ -139,10 +149,17 @@ fn sign_change_after_native(
       dev_id, "device", root_id, my_seq, sk_sign, channel_id, clock_now_ms(world), epoch, kind, payload, roster.head_hash, roster.roster_seq + 1L,
     )?
     let _ = dry_run_apply_roster_entry(roster, entry, [])?
-    let boxes = seal_epoch_boxes_for_users_native(world, channel_id, epoch, key, stay, "", ais, roster_include_apps_native(roster))?
+    let include_apps = roster_include_apps_native(roster)
+    // Enforce the chat's creation-time minimum suite; legacy sibling devices are skipped under suite 2.
+    let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, epoch, key, stay, "", ais, include_apps, chat_min_suite_native(roster)) {
+      Ok(b) => b
+      Err(e) => return Err(e.log_message())
+    }
+    let self_done_keys = own_sealed_sibling_done_keys_for_uid_native(channel_id, my_uid, root_id, dev_id, stay, boxes)
     Ok(ListEntry::{
       entry: entry, boxes: boxes, sender_seq: sender_seq,
       after: ListChanged::{ epoch: epoch, key: key, roster_seq: roster.roster_seq + 1L, head: head, anchor_seq: anchor_seq, anchor_hash: anchor_hash },
+      self_done_keys: self_done_keys,
     })
   }
   let out = made()
@@ -208,8 +225,8 @@ fn post_change_native(world : World, cfg : RelayConfig, channel_id : String, seq
 }
 
 /// Makes one change of the list as `roster` has it.
-fn change_list_native(world : World, cfg : RelayConfig, channel_id : String, change : ListChange, info_j : json::Json, roster : VerifiedRoster) -> Result[ListChanged, FetchOpError] {
-  let made = sign_change_native(world, cfg, channel_id, change, info_j, roster)?
+fn change_list_native(world : World, cfg : RelayConfig, channel_id : String, change : ListChange, info_j : json::Json, roster : VerifiedRoster, emit~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {}) -> Result[ListChanged, FetchOpError] {
+  let made = sign_change_native(world, cfg, channel_id, change, info_j, roster, emit=emit)?
   let my_uid = load_auth_user_id_native(world, cfg.home_dir)
   let post = fn(path : String, body_j : json::Json) -> (Int, String) {
     let body = json_stringify_or_empty(body_j)
@@ -253,6 +270,7 @@ fn change_list_native(world : World, cfg : RelayConfig, channel_id : String, cha
     made.after.anchor_seq, made.after.anchor_hash, made.sender_seq,
   )
   let _ = save_channel_creator_root_native(world, cfg.home_dir, channel_id, roster.creator_root_id)
+  mark_backfill_done_keys_for_epoch_native(world, cfg.home_dir, made.self_done_keys, made.after.epoch)
   Ok(made.after)
 }
 
@@ -288,20 +306,20 @@ fn kick_agents_native(
       if is_out_of_list_native(list, lid) {
         wipe_change_native(last)
         last = None
-        emit(link_ui::Ev::LinkDisconnected(channel_id, lid))
+        tell_native(cfg.home_dir, link_ui::Ev::LinkDisconnected(channel_id, lid), emit)
         break
       }
       let change = if is_in_list_native(list, lid) { ListChange::RemoveAi(lid) } else { ListChange::WithdrawInvite(lid) }
-      match change_list_native(world, cfg, channel_id, change, info, list) {
+      match change_list_native(world, cfg, channel_id, change, info, list, emit=emit) {
         Ok(done) => {
           wipe_change_native(last)
           last = Some(done)
-          emit(link_ui::Ev::LinkDisconnected(channel_id, lid))
+          tell_native(cfg.home_dir, link_ui::Ev::LinkDisconnected(channel_id, lid), emit)
           break
         }
         // (an invite withdrawn already)
         Err(FetchOpError::Other(410, _)) if change is ListChange::WithdrawInvite(_) => {
-          emit(link_ui::Ev::LinkDisconnected(channel_id, lid))
+          tell_native(cfg.home_dir, link_ui::Ev::LinkDisconnected(channel_id, lid), emit)
           break
         }
         Err(e) => {
@@ -484,11 +502,11 @@ fn go_on_native(world : World, cfg : RelayConfig, channel_id : String, going : G
     }
     match next_step_native(roster, now, my_root) {
       NextStep::Stop(how) => return Ok(how)
-      NextStep::Do(change) => match change_list_native(world, cfg, channel_id, change, info, roster) {
+      NextStep::Do(change) => match change_list_native(world, cfg, channel_id, change, info, roster, emit=emit) {
         Ok(done) => {
           wipe_bytes(done.key)
           match change {
-            ListChange::RemoveAi(lid) => emit(link_ui::Ev::LinkDisconnected(channel_id, lid))
+            ListChange::RemoveAi(lid) => tell_native(cfg.home_dir, link_ui::Ev::LinkDisconnected(channel_id, lid), emit)
             ListChange::RemovePerson(_, root) if bytes_eq(root, my_root) => return Ok(GoneOn::Out)
             _ => ()
           }

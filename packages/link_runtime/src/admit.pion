@@ -39,6 +39,8 @@ fn ai_wait_code(how : link_ui::AiWait) -> String {
       link_ui::AiStop::Withdrawn => "withdrawn"
       link_ui::AiStop::Refused => "refused"
       link_ui::AiStop::NotItself => "not_itself"
+      link_ui::AiStop::Newer => "newer"
+      link_ui::AiStop::Older => "older"
       link_ui::AiStop::ChatOver => "chat_over"
       link_ui::AiStop::Past => "past"
     }
@@ -49,7 +51,7 @@ fn ai_wait_of_code(code : String) -> link_ui::AiWait {
   if str_starts_with_ascii(code, "trying ") {
     return link_ui::AiWait::Trying(why_of_code(code.slice(7, code.length())))
   }
-  for why in [link_ui::AiStop::Expired, link_ui::AiStop::Withdrawn, link_ui::AiStop::Refused, link_ui::AiStop::NotItself, link_ui::AiStop::ChatOver, link_ui::AiStop::Past] {
+  for why in [link_ui::AiStop::Expired, link_ui::AiStop::Withdrawn, link_ui::AiStop::Refused, link_ui::AiStop::NotItself, link_ui::AiStop::Newer, link_ui::AiStop::Older, link_ui::AiStop::ChatOver, link_ui::AiStop::Past] {
     if ai_wait_code(link_ui::AiWait::Stopped(why)) == code { return link_ui::AiWait::Stopped(why) }
   }
   link_ui::AiWait::Nothing
@@ -132,7 +134,7 @@ fn let_ai_in_native(world : World, cfg : RelayConfig, channel_id : String, link_
           say_ai_wait_native(world, cfg.home_dir, channel_id, a.1, link_ui::AiWait::Stopped(link_ui::AiStop::Past), emit)
         }
       }
-      emit(link_ui::Ev::LinkAdmitted(channel_id, link_id, epoch))
+      tell_native(cfg.home_dir, link_ui::Ev::LinkAdmitted(channel_id, link_id, epoch), emit)
       emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiIn))
       ai_is_in_native(world, cfg, channel_id, link_id, emit)
     }
@@ -150,7 +152,7 @@ fn let_ai_in_native(world : World, cfg : RelayConfig, channel_id : String, link_
         }
         AdmitFault::Stop(why, _) => {
           say_ai_wait_native(world, cfg.home_dir, channel_id, link_id, link_ui::AiWait::Stopped(why), emit)
-          emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiNotIn))
+          emit(link_ui::Ev::StatusNotice(if why == link_ui::AiStop::Newer { link_ui::Notice::UpdateFirst } else { link_ui::Notice::AiNotIn }))
         }
         AdmitFault::NotMine(_) => if pressed { emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiNotIn)) }
       }
@@ -225,12 +227,35 @@ fn admit_ai_native(world : World, cfg : RelayConfig, channel_id : String, link_i
   let pkb = b64_decode_or_empty(link.get_str("pk_agent_box").unwrap_or(""))
   let ends_ms = link.get_i64("expires_at_ms").unwrap_or(0L)
   let state = link.get_str("state").unwrap_or("")
-  if pks.length() != 32 || pkb.length() != 32 {
+  // (an AI that another device invited is that one's to speak of)
+  let mine = pressed || lookup_link_invite_pin_full_native(world, cfg.home_dir, link_id) is Some(_)
+  if pks.length() != 32 || pkb.length() == 0 {
     return Err(if state == "revoked" {
       AdmitFault::Stop(link_ui::AiStop::Withdrawn, "the invite was withdrawn")
     } else {
       AdmitFault::NotMine("no AI took the invite up")
     })
+  }
+  let ai_suite = match link_core::box_suite_of(pkb) {
+    Ok(s) => s
+    Err(link_core::CoreError::UnknownKind(_)) => {
+      return Err(if state == "revoked" {
+        AdmitFault::Stop(link_ui::AiStop::Withdrawn, "the invite was withdrawn")
+      } else if mine {
+        AdmitFault::Stop(link_ui::AiStop::Newer, "the AI's box key is of a suite this app does not know")
+      } else {
+        AdmitFault::NotMine("no AI took the invite up")
+      })
+    }
+    Err(e) => {
+      return Err(if state == "revoked" {
+        AdmitFault::Stop(link_ui::AiStop::Withdrawn, "the invite was withdrawn")
+      } else if mine {
+        AdmitFault::Stop(link_ui::AiStop::NotItself, "the AI's box key is invalid: " + link_core::core_error_message(e))
+      } else {
+        AdmitFault::NotMine("no AI took the invite up")
+      })
+    }
   }
   let my_root = my_root_native(world, cfg.home_dir)
   let mut beaten = 0
@@ -251,7 +276,13 @@ fn admit_ai_native(world : World, cfg : RelayConfig, channel_id : String, link_i
       return Err(AdmitFault::Stop(link_ui::AiStop::Withdrawn, "the invite was withdrawn"))
     }
     let signed_end_ms = check_ai_native(world, cfg.home_dir, channel_id, link_id, link, pks, pkb, ends_ms, roster, pressed)?
-    match admit_once_native(world, cfg, channel_id, link_id, pks, pkb, signed_end_ms, info, roster) {
+    if ai_suite < chat_min_suite_native(roster) {
+      return Err(AdmitFault::Stop(
+        link_ui::AiStop::Older,
+        OldKeyFault::{ owner: OldKeyOwner::Ai(link_id) }.log_message(),
+      ))
+    }
+    match admit_once_native(world, cfg, channel_id, link_id, pks, pkb, signed_end_ms, info, roster, emit=emit) {
       Ok(epoch) => return Ok(epoch)
       Err(e) => {
         beaten = beaten + 1
@@ -265,47 +296,62 @@ fn admit_ai_native(world : World, cfg : RelayConfig, channel_id : String, link_i
 }
 
 /// Signs the entry that lets the AI in on top of `roster`, and has the relay take it.
-fn admit_once_native(world : World, cfg : RelayConfig, channel_id : String, link_id : String, pks : Bytes, pkb : Bytes, ends_ms : Int64, info : json::Json, roster : VerifiedRoster) -> Result[Int64, AdmitFault] {
+fn admit_once_native(world : World, cfg : RelayConfig, channel_id : String, link_id : String, pks : Bytes, pkb : Bytes, ends_ms : Int64, info : json::Json, roster : VerifiedRoster, emit~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {}) -> Result[Int64, AdmitFault] {
   let key = match random_bytes_or_err(world, 32) {
     Ok(k) => k
     Err(e) => return Err(AdmitFault::Later(FetchOpError::Other(0, e)))
   }
-  let out = admit_with_key_native(world, cfg, channel_id, link_id, pks, pkb, ends_ms, info, roster, key)
+  let out = admit_with_key_native(world, cfg, channel_id, link_id, pks, pkb, ends_ms, info, roster, key, emit=emit)
   wipe_bytes(key)
   out
 }
 
-fn admit_with_key_native(world : World, cfg : RelayConfig, channel_id : String, link_id : String, pks : Bytes, pkb : Bytes, ends_ms : Int64, info : json::Json, roster : VerifiedRoster, key : Bytes) -> Result[Int64, AdmitFault] {
+fn admit_with_key_native(world : World, cfg : RelayConfig, channel_id : String, link_id : String, pks : Bytes, pkb : Bytes, ends_ms : Int64, info : json::Json, roster0 : VerifiedRoster, key : Bytes, emit~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {}) -> Result[Int64, AdmitFault] {
   let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  let mut roster = roster0
+  if chat_min_suite_native(roster) >= link_core::suite_id_v2 {
+    match ensure_local_suite2_keys_native(world, cfg, my_uid, find_own_keychain_native(roster, my_uid), emit) {
+      Ok(Some(up_kc)) => roster = replace_roster_member_chain_native(roster, my_uid, up_kc)
+      Ok(None) => ()
+      Err(e) => return Err(AdmitFault::Later(FetchOpError::Other(0, e)))
+    }
+  }
   let epoch = roster.current_epoch + 1L
-  let made = fn() -> Result[(json::Json, Bytes, Array[json::Json], Int64, Bytes, Int64), String] {
-    let id = match load_json_state_checked(world, cfg.home_dir, "identity")? {
-      Some(j) => j
-      None => return Err("no identity on this device")
+  let made = fn() -> Result[(json::Json, Bytes, Array[json::Json], Int64, Bytes, Int64, Array[String]), SealError] {
+    let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
+      Ok(Some(j)) => j
+      Ok(None) => return Err(SealError::Other("no identity on this device"))
+      Err(e) => return Err(SealError::Other(e))
     }
     let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
-    let people = collect_channel_member_keychains_native(roster)?
-    let (anchor_seq, anchor_hash, sender_seq) = resolve_channel_tail_anchor_native(world, cfg, channel_id, info)?
-    let (entry, head) = build_signed_roster_entry_native(
-      dev_id, "device", b64url_decode(id.get_str("root_id").unwrap_or(""))?, find_keychain_head_seq_native(people, my_uid)?,
-      b64url_decode(id.get_str("sk_device_sign").unwrap_or(""))?, channel_id, clock_now_ms(world), epoch, "agent.admit",
+    let people = match collect_channel_member_keychains_native(roster) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
+    let (anchor_seq, anchor_hash, sender_seq) = match resolve_channel_tail_anchor_native(world, cfg, channel_id, info) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
+    let root_id = match b64url_decode(id.get_str("root_id").unwrap_or("")) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
+    let my_seq = match find_keychain_head_seq_native(people, my_uid) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
+    let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
+    let commit = match compute_epoch_key_commit_str(channel_id, epoch, key) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
+    let (entry, head) = match build_signed_roster_entry_native(
+      dev_id, "device", root_id, my_seq, sk_sign, channel_id, clock_now_ms(world), epoch, "agent.admit",
       RosterPayload::{
         ..roster_payload_empty(),
         link_id: link_id, pk_agent_sign: Some(pks), pk_agent_box: Some(pkb), expires_at_ms: if ends_ms > 0L { Some(ends_ms) } else { None },
-        anchor_seq: Some(anchor_seq), anchor_msg_hash: Some(anchor_hash), epoch_key_commit: Some(compute_epoch_key_commit_str(channel_id, epoch, key)?),
+        anchor_seq: Some(anchor_seq), anchor_msg_hash: Some(anchor_hash), epoch_key_commit: Some(commit),
       },
       roster.head_hash, roster.roster_seq + 1L,
-    )?
-    let _ = dry_run_apply_roster_entry(roster, entry, [])?
+    ) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
+    match dry_run_apply_roster_entry(roster, entry, []) { Ok(_) => (); Err(e) => return Err(SealError::Other(e)) }
     let ais = ais_to_key_native(roster, Bytes::new(0))
     ais.push((link_id, pkb))
-    let boxes = seal_epoch_boxes_for_users_native(world, channel_id, epoch, key, people, "", ais, roster_include_apps_native(roster))?
-    Ok((entry, head, boxes, anchor_seq, anchor_hash, sender_seq))
+    let min_suite = chat_min_suite_native(roster)
+    let boxes = seal_epoch_boxes_for_users_native(world, channel_id, epoch, key, people, "", ais, roster_include_apps_native(roster), min_suite)?
+    let self_done_keys = own_sealed_sibling_done_keys_for_uid_native(channel_id, my_uid, root_id, dev_id, people, boxes)
+    Ok((entry, head, boxes, anchor_seq, anchor_hash, sender_seq, self_done_keys))
   }
-  let (entry, head, boxes, anchor_seq, anchor_hash, sender_seq) = match made() {
+  let (entry, head, boxes, anchor_seq, anchor_hash, sender_seq, self_done_keys) = match made() {
     Ok(m) => m
+    Err(SealError::TooOld(f)) => return Err(AdmitFault::Stop(link_ui::AiStop::Older, f.log_message()))
     // (what it takes may not have been had from the relay)
-    Err(e) => return Err(AdmitFault::Later(FetchOpError::Other(0, e)))
+    Err(SealError::Other(e)) => return Err(AdmitFault::Later(FetchOpError::Other(0, e)))
   }
   let path = "/api/v1/channels/" + channel_id + "/links/" + link_id + "/admit"
   let body = json_stringify_or_empty(json::Json::obj([
@@ -337,5 +383,6 @@ fn admit_with_key_native(world : World, cfg : RelayConfig, channel_id : String, 
   }
   let _ = advance_channel_chain_tail_native(world, cfg.home_dir, channel_id, epoch, key, roster.roster_seq + 1L, head, anchor_seq, anchor_hash, sender_seq)
   let _ = save_channel_creator_root_native(world, cfg.home_dir, channel_id, roster.creator_root_id)
+  mark_backfill_done_keys_for_epoch_native(world, cfg.home_dir, self_done_keys, epoch)
   Ok(epoch)
 }

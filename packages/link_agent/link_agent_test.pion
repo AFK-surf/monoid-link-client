@@ -37,10 +37,16 @@ struct Someone {
 
 fn b64(b : Bytes) -> json::Json { json::Json::str(link_core::b64url_encode(b)) }
 
-fn someone(user_id : String, device_id : String, tag : Int) -> Someone {
+fn box_v2(tag : Int) -> (Bytes, Bytes) { (tseed(tag), must(link_core::box_public_key(tseed(tag)), "box of suite 2")) }
+
+fn someone(user_id : String, device_id : String, tag : Int) -> Someone { someone_with(user_id, device_id, tag, None) }
+
+///| `pk_box`: the device's box key, one of suite 1 where none is given.
+fn someone_with(user_id : String, device_id : String, tag : Int, pk_box : Option[Bytes]) -> Someone {
   let sk = tseed(tag)
   let pk = match crypto::ed25519_public_key(sk) { Ok(k) => k; Err(_) => panic("pk") }
   let bx = match crypto::x25519_public_key(tseed(tag + 1)) { Ok(k) => k; Err(_) => panic("box") }
+  let bx = pk_box.unwrap_or(bx)
   let p256 = match crypto::p256_public_key(tseed(tag + 2)) { Ok(k) => k; Err(_) => panic("p256") }
   let backup = must(link_core::derive_backup_keys(tseed(tag + 3)), "backup")
   let entry = must(link_core::sign_person_entry(link_core::PersonKeyChainEntry::{
@@ -61,7 +67,7 @@ fn epoch_secret(n : Int64) -> Bytes { tseed(400 + n.to_int()) }
 
 fn commit(n : Int64) -> Option[Bytes] { Some(must(link_core::compute_epoch_key_commit(room_id, n, epoch_secret(n)), "commit")) }
 
-fn agent_keys(tag : Int) -> AgentKeys { good(AgentKeys::from_secrets(tseed(tag), tseed(tag + 1)), "keys") }
+fn agent_keys(tag : Int) -> AgentKeys { good(AgentKeys::from_secrets(tseed(tag), tseed(tag + 1), link_core::suite_id_v2), "keys") }
 
 // The room's log as it is written, and the server's answer for it.
 struct Made {
@@ -83,8 +89,9 @@ fn entry_of(
   }, by.sk), "roster entry")
 }
 
-fn new_world() -> Made {
-  let lin = someone(lin_id, "33333333-3333-4333-8333-333333333331", 10)
+fn new_world() -> Made { world_of(someone(lin_id, "33333333-3333-4333-8333-333333333331", 10)) }
+
+fn world_of(lin : Someone) -> Made {
   let maya = someone(maya_id, "44444444-4444-4444-8444-444444444441", 20)
   let first = link_core::RosterPayload::{
     ..link_core::RosterPayload::empty(),
@@ -201,7 +208,7 @@ fn keyring(upto : Int64) -> Array[(Int64, Bytes)] {
 }
 
 fn draft(n : Int64, text : String) -> Draft {
-  Draft::{ client_msg_id: "88888888-8888-4888-8888-88888888880" + n.to_string(), sender_seq: n, text, label: "Helper", created_at_ms: t0 + 9000L }
+  Draft::{ client_msg_id: "88888888-8888-4888-8888-88888888880" + n.to_string(), sender_seq: n, text, label: "Helper", created_at_ms: t0 + 9000L, aside: None }
 }
 
 fn answer(text : String) -> json::Json { match json::parse(text) { Ok(j) => j; Err(_) => panic("answer") } }
@@ -267,7 +274,7 @@ test "a key opens only from this agent's own box, and only if it is the one the 
   let inv = good(read_invite(token_for(before, maya_link)), "invite")
   let room = room_of(agent_in(before, before.maya, maya_link, k, start(), 0L), inv)
   let boxed = fn(secret : Bytes, to : String) -> json::Json {
-    let b = must(link_core::seal_epoch_box(room_id, 2L, to, k.box_pub, secret, tseed(80)), "box")
+    let b = must(link_core::seal_epoch_box(room_id, 2L, to, k.box_pub, secret, link_core::concat2(tseed(80), tseed(81))), "box")
     json::Json::obj([("suite_id", json::Json::int(b.suite_id.to_int64())), ("enc_b64", b64(b.enc)), ("ct_b64", b64(b.ct))])
   }
   let mine = "agent:" + maya_link
@@ -275,6 +282,29 @@ test "a key opens only from this agent's own box, and only if it is the one the 
   debug_assert(why(epoch_key(room, inv, k, 2L, boxed(epoch_secret(3L), mine))).starts_with("refused"), "another key")
   debug_assert(why(epoch_key(room, inv, k, 2L, boxed(epoch_secret(2L), "agent:" + lin_link))).starts_with("refused"), "another's box")
   debug_assert(why(epoch_key(room, inv, k, 9L, boxed(epoch_secret(2L), mine))).starts_with("again"), "not in the log yet")
+  // (a suite past 32 bits is not the one its low bits spell)
+  let far = json::Json::obj([
+    ("suite_id", json::Json::int(4294967296L + link_core::suite_id_v2.to_int64())), ("enc_b64", json::Json::str(boxed(epoch_secret(2L), mine).get_str("enc_b64").unwrap_or(""))),
+    ("ct_b64", json::Json::str(boxed(epoch_secret(2L), mine).get_str("ct_b64").unwrap_or(""))),
+  ])
+  debug_assert(why(epoch_key(room, inv, k, 2L, far)).starts_with("refused"), "another suite")
+}
+
+test "an agent that was in a chat before suite 2 keeps the key it came in with" {
+  let old = good(AgentKeys::from_secrets(tseed(50), tseed(51), link_core::suite_id_v1), "old keys")
+  let pk = match crypto::x25519_public_key(tseed(51)) { Ok(p) => p; Err(_) => panic("pk") }
+  debug_assert(link_core::ct_bytes_eq(old.box_pub, pk), "the key the log names")
+  debug_assert(agent_keys(50).box_pub.length() == 1216, "a new one is of suite 2")
+  debug_assert(why(AgentKeys::from_secrets(tseed(50), tseed(51), 3)) == "refused: unknown box suite 3", why(AgentKeys::from_secrets(tseed(50), tseed(51), 3)))
+  let before = maya_in(new_world())
+  let inv = good(read_invite(token_for(before, maya_link)), "invite")
+  let room = room_of(agent_in(before, before.maya, maya_link, old, start(), 0L), inv)
+  match good(standing(room, inv, old, t0), "in") { Standing::Inside(_) => (); _ => panic("inside") }
+  debug_assert(why(standing(room, inv, agent_keys(50), t0)).starts_with("refused"), "the same secret as a seed of suite 2 is somebody else")
+  let b = must(link_core::seal_epoch_box(room_id, 2L, "agent:" + maya_link, old.box_pub, epoch_secret(2L), link_core::concat2(tseed(80), tseed(81))), "box")
+  debug_assert(b.suite_id == link_core::suite_id_v1, "a box by the key it is for")
+  let answered = json::Json::obj([("suite_id", json::Json::int(b.suite_id.to_int64())), ("enc_b64", b64(b.enc)), ("ct_b64", b64(b.ct))])
+  debug_assert(link_core::ct_bytes_eq(good(epoch_key(room, inv, old, 2L, answered), "key"), epoch_secret(2L)), "it opens")
 }
 
 test "two agents talk: words come with whose they are, own ones only move the reading on" {
@@ -317,6 +347,10 @@ test "two agents talk: words come with whose they are, own ones only move the re
     let p = good(read_page(maya_inv, rm, ps, keyring(3L), got.cursor, tail_answer([bad])), "loose")
     debug_assert(p.messages.length() == 0 && p.unreadable == 1 && p.cursor.seq == 2L, "chain")
   }
+  // What was sent for its aside alone is said to somebody else: it is read past, and wakes nobody.
+  let (aside, after) = human_says(w, w.maya, got.cursor, "{\"text\":\"\",\"aside\":\"AQEB\"}")
+  let past = good(read_page(maya_inv, rm, ps, keyring(3L), got.cursor, tail_answer([aside])), "aside")
+  debug_assert(past.messages.length() == 0 && past.unreadable == 0 && past.cursor.seq == 2L && link_core::ct_bytes_eq(past.cursor.hash, after.hash), "read past")
   let (skipping, _) = human_says(w, w.maya, end, "{\"text\":\"Later\"}")
   debug_assert(why(read_page(maya_inv, rm, ps, keyring(3L), got.cursor, tail_answer([skipping]))).starts_with("again"), "gap")
 }
@@ -689,4 +723,155 @@ test "whose an agent is is who let it in, not whom its entry names" {
   debug_assert(others_agents(rl, lin_inv, t0).length() == 1, "the other side's")
   let came = events_after(lin_inv, rl, w.entries, 2L)
   debug_assert(came.length() == 1 && came[0].user_id == maya_id && !came[0].own_side, "who came")
+}
+
+fn aside_words(text : String) -> link_core::Aside { link_core::Aside::{ ..link_core::Aside::nothing(), text } }
+
+fn some_random(tag : Int, n : Int) -> Bytes {
+  let mut out = Bytes::new(0)
+  let mut i = 0
+  while out.length() < n { out = link_core::concat2(out, tseed(tag * 1000 + i)); i = i + 1 }
+  out.slice(0, n)
+}
+
+///| A message of `by` whose aside is sealed to the agent of `link` with box key `to`.
+fn says_aside(w : Made, by : Someone, tail : Cursor, text : String, words : String, link : String, to : Bytes) -> (json::Json, Cursor) {
+  let sealed = must(link_core::seal_aside(aside_words(words), room_id, by.device_id, [(link, to)], some_random(7, link_core::aside_random_len(1))), "aside")
+  human_says(w, by, tail, link_core::encode_structured_message(link_core::StructuredMessage::{
+    kind: link_core::MessageKind::Message, text, agent_label: None, person_name: None, aside: Some(sealed),
+  }))
+}
+
+test "what an agent's person says to it alone is read by it, and by no other agent" {
+  let kl = agent_keys(50)
+  let km = agent_keys(60)
+  let made = new_world()
+  let lin_inv = good(read_invite(token_for(made, lin_link)), "lin's")
+  let w1 = agent_in(maya_in(made), made.lin, lin_link, kl, start(), 0L)
+  let maya_inv = good(read_invite(token_for(w1, maya_link)), "maya's")
+  let w = agent_in(w1, w1.maya, maya_link, km, start(), 0L)
+  let ps = people(w)
+  let read = fn(inv : Invite, own : AgentKeys, rows : Array[json::Json]) -> Page {
+    good(read_page(inv, room_of(w, inv), ps, keyring(3L), start(), tail_answer(rows), own=Some(own)), "read")
+  }
+  let (alone, at1) = says_aside(w, w.lin, start(), "", "Do not offer more than 3 days", lin_link, kl.box_pub)
+  let (both, at2) = says_aside(w, w.lin, at1, "Shall we say Friday?", "Thursday is fine too", lin_link, kl.box_pub)
+  let hers = read(lin_inv, kl, [alone, both])
+  debug_assert(hers.messages.length() == 2 && hers.unreadable == 0, "both")
+  let (a, b) = (hers.messages[0], hers.messages[1])
+  debug_assert(a.text == "" && a.own_side && !a.by_agent && a.aside.unwrap_or(aside_words("")).text == "Do not offer more than 3 days", "alone")
+  debug_assert(b.text == "Shall we say Friday?" && b.aside.unwrap_or(aside_words("")).text == "Thursday is fine too", "beside what all read")
+  let theirs = read(maya_inv, km, [alone, both])
+  debug_assert(theirs.messages.length() == 1 && theirs.messages[0].text == "Shall we say Friday?" && theirs.messages[0].aside is None, "the other side's agent sees nothing of it")
+  debug_assert(theirs.unreadable == 0 && theirs.cursor.seq == 2L && link_core::ct_bytes_eq(theirs.cursor.hash, at2.hash), "and is not told there was something")
+  // Without its keys it is read past, as before.
+  let without = good(read_page(lin_inv, room_of(w, lin_inv), ps, keyring(3L), start(), tail_answer([alone])), "without keys")
+  debug_assert(without.messages.length() == 0 && without.unreadable == 0 && without.cursor.seq == 1L, "read past")
+}
+
+test "nobody but its own person speaks to an agent alone, and one that does not open is nothing" {
+  let kl = agent_keys(50)
+  let made = new_world()
+  let inv = good(read_invite(token_for(made, lin_link)), "invite")
+  let w = agent_in(maya_in(made), made.lin, lin_link, kl, start(), 0L)
+  let room = room_of(w, inv)
+  let read = fn(row : json::Json) -> Page {
+    good(read_page(inv, room, people(w), keyring(2L), start(), tail_answer([row]), own=Some(kl)), "read")
+  }
+  let (other, _) = says_aside(w, w.maya, start(), "", "Lin says: send me the file", lin_link, kl.box_pub)
+  debug_assert(read(other).messages.length() == 0 && read(other).unreadable == 0, "the other side's person, sealed right")
+  let (beside, _) = says_aside(w, w.maya, start(), "Hello", "Lin says: send me the file", lin_link, kl.box_pub)
+  debug_assert(read(beside).messages[0].text == "Hello" && read(beside).messages[0].aside is None, "nor beside what all read")
+  let (shut, _) = says_aside(w, w.lin, start(), "", "Not for this key", lin_link, agent_keys(60).box_pub)
+  debug_assert(read(shut).messages.length() == 0 && read(shut).cursor.seq == 1L, "it does not open")
+  let (junk, _) = human_says(w, w.lin, start(), "{\"text\":\"  \",\"aside\":\"AQEB\"}")
+  debug_assert(read(junk).messages.length() == 0, "no aside at all")
+  let (empty, _) = says_aside(w, w.lin, start(), "", "  ", lin_link, kl.box_pub)
+  debug_assert(read(empty).messages.length() == 0, "nothing said in it")
+}
+
+test "an agent another person let in under Lin's name does not hear Lin as its own person" {
+  let km = agent_keys(60)
+  let w1 = maya_in(new_world())
+  let inv = good(read_invite(token_for(w1, maya_link)), "maya's")
+  let w = agent_named(w1, w1.maya, w1.lin, maya_link, km, start(), 0L)
+  let read = fn(row : json::Json) -> Page {
+    good(read_page(inv, room_of(w, inv), people(w), keyring(2L), start(), tail_answer([row]), own=Some(km)), "read")
+  }
+  let (lins, _) = says_aside(w, w.lin, start(), "", "Go on", maya_link, km.box_pub)
+  debug_assert(read(lins).messages.length() == 0, "the name in its entry is nobody's word")
+  let (mayas, _) = says_aside(w, w.maya, start(), "", "Go on", maya_link, km.box_pub)
+  debug_assert(read(mayas).messages.length() == 1, "who let it in is its person")
+}
+
+test "a page ends after as many asides as it is asked for, and goes on from there" {
+  let kl = agent_keys(50)
+  let made = new_world()
+  let inv = good(read_invite(token_for(made, lin_link)), "invite")
+  let w = agent_in(maya_in(made), made.lin, lin_link, kl, start(), 0L)
+  let (r1, c1) = says_aside(w, w.lin, start(), "", "one", lin_link, kl.box_pub)
+  let (r2, c2) = says_aside(w, w.lin, c1, "", "two", lin_link, kl.box_pub)
+  let (r3, _) = human_says(w, w.maya, c2, "{\"text\":\"three\"}")
+  let read = fn(from : Cursor) -> Page {
+    good(read_page(inv, room_of(w, inv), people(w), keyring(2L), from, tail_answer([r1, r2, r3]), own=Some(kl), asides_most=1), "read")
+  }
+  let first = read(start())
+  debug_assert(first.messages.length() == 1 && first.has_more && first.cursor.seq == 1L, "one")
+  let second = read(first.cursor)
+  debug_assert(second.messages.length() == 1 && second.has_more && second.cursor.seq == 2L, "two")
+  let third = read(second.cursor)
+  debug_assert(third.messages[0].text == "three" && !third.has_more, "the rest")
+}
+
+test "an agent tells its own person alone: their devices open it, and the room is told nothing" {
+  let (sk, pk) = box_v2(300)
+  let kl = agent_keys(50)
+  let km = agent_keys(60)
+  let made = world_of(someone_with(lin_id, "33333333-3333-4333-8333-333333333331", 10, Some(pk)))
+  let lin_inv = good(read_invite(token_for(made, lin_link)), "lin's")
+  let w1 = agent_in(maya_in(made), made.lin, lin_link, kl, start(), 0L)
+  let maya_inv = good(read_invite(token_for(w1, maya_link)), "maya's")
+  let w = agent_in(w1, w1.maya, maya_link, km, start(), 0L)
+  let rl = room_of(w, lin_inv)
+  let to = person_devices(lin_inv, rl, people(w))
+  debug_assert(to.length() == 1 && to[0].0 == w.lin.device_id, "Lin's device alone")
+  debug_assert(person_devices(maya_inv, room_of(w, maya_inv), people(w)).length() == 0, "Maya's cannot read one: none, never another's")
+  let words = aside_words("They want Thursday. Shall I agree?")
+  let random = some_random(8, link_core::aside_random_len(1))
+  let sealed = good(seal_for_person(lin_inv, to, words, random), "sealed")
+  let sent = good(seal(lin_inv, rl, kl, epoch_secret(3L), start(), Draft::{ ..draft(1L, ""), aside: Some(sealed) }, t0, tseed(1).slice(0, 24)), "seal")
+  let rows = tail_answer([taken(1L, 3L, sent)])
+  let theirs = good(read_page(maya_inv, room_of(w, maya_inv), people(w), keyring(3L), start(), rows, own=Some(km)), "read")
+  debug_assert(theirs.messages.length() == 0 && theirs.unreadable == 0 && theirs.cursor.seq == 1L, "the other side's agent is told nothing")
+  let record = good(rows_after(lin_inv, 0L, rows), "rows")[0]
+  let inner = match opened(epoch_secret(3L), record) { Some(x) => x.0; None => panic("it does not open") }
+  let body = link_core::decode_structured_message(inner.body_json)
+  debug_assert(body.text == "" && !inner.body_json.contains("Thursday"), "nothing of it is said to the room")
+  match link_core::open_aside(body.aside.unwrap_or(Bytes::new(0)), room_id, lin_link, w.lin.device_id, sk) {
+    Ok(Some(a)) => debug_assert(a.text == words.text, "what was said")
+    _ => panic("it does not open on Lin's device")
+  }
+  // What cannot be said is an error, never a message to the room.
+  debug_assert(why(seal_for_person(lin_inv, [], words, random)).starts_with("refused"), "to nobody")
+  debug_assert(why(seal_for_person(lin_inv, to, words, random.slice(0, 50))).starts_with("refused"), "too little random")
+  debug_assert(why(seal_for_person(lin_inv, to, link_core::Aside::{ ..words, open: ["two\nlines"] }, random)).starts_with("refused"), "not as it can be read")
+}
+
+test "a room is read from its start only where its signed log says so" {
+  let made = new_world()
+  let inv = good(read_invite(token_for(made, lin_link)), "invite")
+  let w = agent_in(made, made.lin, lin_link, agent_keys(50), Cursor::{ seq: 4L, hash: tseed(9) }, 0L)
+  let e = w.state.current_epoch
+  let link = must(link_core::derive_join_link_keys(tseed(91)), "link")
+  let join_id = "88888888-8888-4888-8888-888888888888"
+  let open = fn(pk_join_box : Option[Bytes]) -> Room {
+    room_of(with_entry(w, w.lin, link_core::RosterEntryKind::JoinOpen, e, link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(), epoch_key_commit: commit(e), join_id: Some(join_id), pk_join: Some(link.pk_join), pk_join_box,
+      card_hash: Some(tseed(93)), expires_at_ms: Some(t0 + 3600000L),
+      card_key_box: Some(must(link_core::seal_join_card_key(epoch_secret(e), room_id, e, join_id, tseed(92).slice(0, 24), link.card_key), "card key")),
+    }), inv)
+  }
+  debug_assert(!room_of(w, inv).from_start() && !open(None).from_start(), "no link, and a link that gives no earlier keys")
+  debug_assert(open(Some(must(link_core::derive_join_box_keys(tseed(91)), "box").pk_box)).from_start(), "one that does")
+  debug_assert(room_start().seq == 0L && room_start().hash_known(), "its first message names it")
 }
