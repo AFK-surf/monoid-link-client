@@ -247,9 +247,12 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert.deepEqual(await read("history.state"), { mlChat: 1 });
   });
 
-  for (const width of [320, 390, 1280]) {
+  for (const width of [320, 390, 568, 1280]) {
     await t.test("the invitation stays under a press across room creation at " + width, async () => {
       await mount({ width });
+      if (width === 568) {
+        await cdp("Emulation.setDeviceMetricsOverride", { width, height: 320, mobile: true, deviceScaleFactor: 3 });
+      }
       await run("chat.ready()");
       await read(`window.invitation = document.getElementById("invite");
         window.caption = invitation.querySelector("span").firstChild; true`);
@@ -263,7 +266,8 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert.equal(await read("invitation.querySelector('svg').getBoundingClientRect().width > 0"), width >= 768);
       assert.equal(await read("caption.data"), width < 768 ? "邀请对方" : "先邀请对方");
       assert.deepEqual(await speech("#invite"), [await read("caption.data"), "复制链接给 TA"]);
-      assert.deepEqual(await speech("#copy-ai"), ["复制指令给我的 AI", undefined]);
+      assert.deepEqual(await speech("#copy-ai"), width < 768
+        ? ["复制给我的 AI", "复制指令给我的 AI"] : ["复制指令给我的 AI", undefined]);
       await type("one");
       await enter();
       assert.equal(await read("editor.placeholder"), "发消息");
@@ -282,9 +286,34 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       await emit("LinkReady", "a", "link");
       assert.deepEqual(await read("copied"), ["link"]);
       assert.deepEqual(await speech("#invite"), width < 768
-        ? ["再复制一次", "复制链接给 TA"] : ["再复制一次链接", undefined]);
+        ? ["再复制链接", "复制链接给 TA"] : ["再复制一次链接", undefined]);
       assert.deepEqual(await speech("#copy-ai"), width < 768
-        ? ["复制指令给我的 AI", undefined] : ["接入我的 AI", "复制指令给我的 AI"]);
+        ? ["复制给我的 AI", "复制指令给我的 AI"] : ["接入我的 AI", "复制指令给我的 AI"]);
+      if (width < 768) {
+        const bounds = async () => {
+          const [link, button, icon, text] = await read(`["#invite", "#copy-ai", "#copy-ai svg", "#copy-ai span"].map(s => {
+            const r = document.querySelector(s).getBoundingClientRect();
+            return [r.x, r.y, r.width, r.height];
+          })`);
+          assert.equal(text[0] - icon[0] - icon[2], 6);
+          assert(Math.abs(icon[0] + text[0] + text[2] - 2 * button[0] - button[2]) < 1);
+          return [link, button];
+        };
+        const buttons = await bounds();
+        await tap("#copy-ai", null, 8, true);
+        await emit("HydrateLink", { channel_id: "a", link_id: "L", owner_is_me: true, state: "WaitingRedeem" });
+        await emit("AiStepChanged", { t: "Elsewhere", a: ["", "instructions", "L", "20000"] });
+        assert.deepEqual(await speech("#invite"), ["再复制链接", "复制链接给 TA"]);
+        assert.deepEqual(await speech("#copy-ai"), ["再复制给 AI", "复制指令给我的 AI"]);
+        assert.deepEqual(await bounds(), buttons);
+        await tap("#copy-ai", null, 8, true);
+        assert.deepEqual(await read("copied"), ["link", "instructions", "instructions"]);
+        await tap("#invite", null, 8, true);
+        assert.deepEqual(await commands("LinkAgain"), [["a"], ["a"]]);
+        await emit("LinkReady", "a", "new link");
+        assert.deepEqual(await read("copied"), ["link", "instructions", "instructions", "new link"]);
+        assert.deepEqual(await bounds(), buttons);
+      }
     });
   }
 

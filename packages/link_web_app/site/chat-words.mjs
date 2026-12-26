@@ -63,6 +63,8 @@ export function chatWords(lang) {
     ai: tr("复制给我的 AI", "複製給我的 AI", "Copy for my AI", "自分の AI 用にコピー", "내 AI용으로 복사"),
     copied: tr("已复制", "已複製", "Copied", "コピー済み", "복사됨"),
     copyAgain: tr("再复制一次", "再複製一次", "Copy again", "もう一度コピー", "다시 복사"),
+    linkAgain: tr("再复制链接", "再複製連結", "Recopy link", "URLを再コピー", "링크 재복사"),
+    aiAgain: tr("再复制给 AI", "再複製給 AI", "Copy for AI again", "自分の AI 用に再コピー", "내 AI용으로 다시 복사"),
     copyFailed: tr("没复制成，再点一次", "沒複製成功，再點一次", "Couldn't copy. Try again.", "コピーできませんでした。もう一度押してください", "복사하지 못했습니다. 다시 눌러 주세요"),
     preparing: tr("正在准备…", "正在準備…", "Getting ready…", "準備しています…", "준비 중…"),
     pending: tr("等你的 AI 进来…", "等你的 AI 進來…", "Waiting for your AI…", "AI の参加待ち…", "내 AI 참여 대기 중…"),
