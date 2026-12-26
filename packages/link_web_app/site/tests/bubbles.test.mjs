@@ -62,3 +62,41 @@ test("the fill, tail and selection follow the longest line after wrapping and re
   await read("getSelection().removeAllRanges(); historyView.people()");
   await check(".msg-dialog", 320);
 });
+
+test("a taller viewport can clamp the end before the bubbles rewrap", async t => {
+  const { open, read, frame } = await browser(t);
+  await open(932);
+  await read(`(async () => {
+    const { mountMessages } = await import("/messages.mjs");
+    const root = document.querySelector("#messages");
+    root.hidden = false;
+    root.style.cssText = "position:fixed;inset:0 auto auto 0;width:932px;height:332px";
+    const page = mountMessages({ root, lang: "zh", send: () => true, copy: async () => true });
+    const messages = Array.from({ length: 100 }, (_, i) => ({
+      seq: String(i + 1), row: "0", author: "Lin", sent_at_ms: "10", mine: false, agent: false,
+      shown_body: "先跑上个月的账单。把对不上的行单列出来", note: { t: "Said" },
+    }));
+    page.show({ id: "room", messages, me: "Maya", peer: "Lin" });
+    window.list = root.querySelector(".msg-center .msg-scroll");
+    window.gap = () => list.scrollHeight - list.clientHeight - list.scrollTop;
+    window.rotate = delta => {
+      root.style.height = "800px";
+      const clamped = gap();
+      root.style.width = "430px";
+      if (delta) list.scrollTop -= delta;
+      return clamped;
+    };
+  })()`);
+  const settle = async () => { await frame(); await frame(); };
+  await settle();
+  assert(Math.abs(await read("gap()")) <= 1);
+  assert(Math.abs(await read("rotate(0)")) <= 1);
+  await settle();
+  assert(Math.abs(await read("gap()")) <= 1, "keep following the last message across reflow");
+
+  await read('document.querySelector("#messages").style.cssText += ";width:932px;height:332px"');
+  await settle();
+  assert(Math.abs(await read("rotate(180)")) <= 1);
+  await settle();
+  assert(await read("gap()") > 100, "a manual move in the same frame takes precedence");
+});
