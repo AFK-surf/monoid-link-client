@@ -76,10 +76,8 @@ class Lane {
       schedule();
     };
     this.view.onscroll = () => {
-      if (this.view.scrollTop !== this.top && this.view.clientHeight) {
+      if (this.readScroll()) {
         this.scrolling = "onscrollend" in this.view;
-        this.spring = null;
-        this.remember();
         schedule();
       }
     };
@@ -135,6 +133,15 @@ class Lane {
       offset -= h;
     }
     this.reading = null;
+  }
+
+  // A wheel or scrollbar move can precede its scroll event. Read it
+  // against the layout the reader saw, before changing the columns.
+  readScroll() {
+    if (this.view.scrollTop === this.top || !this.view.clientHeight) return false;
+    this.spring = null;
+    this.remember();
+    return true;
   }
 
   remember() {
@@ -227,12 +234,6 @@ class Lane {
     if (!h) {
       this.spring = null;
       return;
-    }
-    // A wheel/scrollbar move can precede its scroll event. Don't let a
-    // queued resize or data frame put the reader back in that interval.
-    if (this.view.scrollTop !== this.top) {
-      this.spring = null;
-      this.remember();
     }
     const seek = this.index.get(target ?? this.spring?.key);
     const anchor = this.reading;
@@ -538,7 +539,11 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const current = visible.some(m => m.size) ? null : precedingRemark();
       for (const [i, side] of sides.entries()) {
         const marks = visible[i];
-        if (paintSides) side.lane.paint({ follow: followMarks(side, marks, !main.reading, picked, current) });
+        if (paintSides) {
+          const follow = followMarks(side, marks, !main.reading, picked, current);
+          side.lane.readScroll();
+          side.lane.paint({ follow });
+        }
         d += connect(marks, side, bounds, current);
       }
       if (accent.getAttribute("d") !== d) accent.setAttribute("d", d);
@@ -879,6 +884,10 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       frame = null;
       const width = board.clientWidth;
       const phone = !!root.closest("[data-phone]") || width < 768;
+      // Widening can clamp the scroller to a shorter end. The desktop
+      // margins can then wrap the same text onto more lines again.
+      main.readScroll();
+      if (dialog?.open) both.readScroll();
       board.classList.toggle("msg-phone", phone);
       const nextWide = !!state.split && width >= 1000 && !phone;
       if (dirty || nextWide !== wide) project(nextWide);

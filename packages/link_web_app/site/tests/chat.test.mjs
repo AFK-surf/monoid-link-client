@@ -1251,6 +1251,47 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
   });
 });
 
+test("unfolding a phone keeps following wrapped replies until the reader scrolls up", async t => {
+  const { mount, run, emit, read, frame, cdp } = await chat(t);
+  const resize = async (width, height) => {
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 2 });
+    await frame();
+    await frame();
+  };
+  await mount({ width: 412 });
+  await resize(412, 915);
+  await emit("HydrateChannel", channel("old", "peer"));
+  await emit("HydrateLink", myAI);
+  await emit("HydrateLink", theirAI);
+  await run(`
+    window.appendReply = i => chat.receive({
+      t: "HydrateMessage", previous: -1, position: i, a: [{
+        channel_id: "old", seq: String(i + 1), row: "0", author: i % 2 ? "Lin" : "Maya",
+        sent_at_ms: "10", mine: !!(i % 2), agent: true, note: { t: "Said" },
+        shown_body: "I checked all 3,218 entries. Both refunds appear on the next monthly statement.",
+      }],
+    });
+    for (let i = 0; i < 85; i++) appendReply(i);
+    chat.receive({ t: "GoOnWith", a: ["old"] });
+    chat.ready();
+  `);
+  await emit("ChatHere", "old", ["peer"], [["L", "Listens"], ["R", "Listens"]]);
+  await run(`window.list = document.querySelector(".msg-center .msg-scroll");
+    // Fit one line at 884px in the wider mobile layout and two in the desktop column.
+    list.style.fontFamily = "monospace";
+    window.gap = () => list.scrollHeight - list.clientHeight - list.scrollTop;`);
+  await frame();
+  assert(Math.abs(await read("gap()")) <= 1);
+  await resize(884, 1104);
+  assert(Math.abs(await read("gap()")) <= 1, "unfolded");
+  await resize(412, 915);
+  await run("appendReply(85)");
+  assert(Math.abs(await read("gap()")) <= 1, "folded and still following");
+  await run("list.scrollTop -= 1800");
+  await resize(884, 1104);
+  assert(await read("gap()") > 100, "reading older replies");
+});
+
 test("live arrivals follow the bottom through editor and viewport changes until the reader scrolls up", { timeout: 60000 }, async t => {
   const { mount, run, type, cdp, read, frame, emit, visible, tap } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", {
