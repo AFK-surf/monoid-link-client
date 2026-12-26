@@ -654,7 +654,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       setText(r.row.firstElementChild, name);
       r.row.children[1].hidden = !online(r);
       r.row.children[2].hidden = !state.activity.has(r.id);
-      setText(r.row.lastElementChild, hint || (waiting(r) ? w.waiting : peerName(r, w)));
+      setText(r.row.lastElementChild, hint || (waiting(r) ? w.waitPeer : peerName(r, w)));
       if (rows.children[i] !== r.row) rows.insertBefore(r.row, rows.children[i] || null);
     }
   }

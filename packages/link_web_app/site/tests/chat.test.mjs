@@ -536,12 +536,12 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
 
   await t.test("the invitation reads as shown and Enter joins just once", async () => {
     for (const [width, lang, name, title, action, owner] of [
-      [320, "zh", "Lin", "Lin 邀请你一起协作", "加入协作", "Lin 的 AI"],
-      [390, "zh", "林悦", "林悦邀请你一起协作", "加入协作", "林悦的 AI"],
-      [1280, "zh-TW", "Lin2", "Lin2 邀請你一起協作", "加入協作", "Lin2 的 AI"],
-      [1280, "en", "Lin", "Lin invited you to collaborate", "Join"],
-      [390, "ja", "", "共同作業への招待です", "参加する"],
-      [390, "ko", "Lin", "Lin님이 협업에 초대했어요", "협업 참여"],
+      [320, "zh", "Lin", "Lin 邀请你加入聊天", "加入聊天", "Lin 的 AI"],
+      [390, "zh", "林悦", "林悦邀请你加入聊天", "加入聊天", "林悦的 AI"],
+      [1280, "zh-TW", "Lin2", "Lin2 邀請你加入聊天", "加入聊天", "Lin2 的 AI"],
+      [1280, "en", "Lin", "Lin invited you to chat", "Join"],
+      [390, "ja", "", "チャットへの招待です", "参加する"],
+      [390, "ko", "Lin", "Lin님이 대화에 초대했어요", "대화 참여"],
     ]) {
       await mount({ width, lang, joining: true });
       await emit("LinkOpened", { channel_id: "b", name, task: "Friday?", ai: "Codex" });
@@ -616,6 +616,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert(!await visible("#chat-list"));
     await back();
     assert(await visible("#chat-list"));
+    assert.equal(await read("document.getElementById('list-title').innerText"), "聊天记录");
     assert.deepEqual(await commands("ChatUp"), [["old"], [""]]);
     await tap("#rooms button");
     assert.equal(await read("editor.value"), "draft");
@@ -640,7 +641,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert.equal(await read("editor.placeholder"), "也可以先说说要做什么");
       assert.equal(await read("invitation.querySelector('svg').getBoundingClientRect().width > 0"), width >= 768);
       assert.equal(await read("caption.data"), width < 768 ? "邀请对方" : "先邀请对方");
-      assert.deepEqual(await speech("#invite"), [await read("caption.data"), "复制链接给 TA"]);
+      assert.deepEqual(await speech("#invite"), [await read("caption.data"), "复制链接给对方"]);
       assert.deepEqual(await speech("#copy-ai"), width < 768
         ? ["复制给我的 AI", "复制指令给我的 AI"] : ["复制指令给我的 AI", undefined]);
       await type("one");
@@ -661,7 +662,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       await emit("LinkReady", "a", "link");
       assert.deepEqual(await read("copied"), ["link"]);
       assert.deepEqual(await speech("#invite"), width < 768
-        ? ["再复制链接", "复制链接给 TA"] : ["再复制一次链接", undefined]);
+        ? ["再复制链接", "复制链接给对方"] : ["再复制一次链接", undefined]);
       assert.deepEqual(await speech("#copy-ai"), width < 768
         ? ["复制给我的 AI", "复制指令给我的 AI"] : ["接入我的 AI", "复制指令给我的 AI"]);
       if (width < 768) {
@@ -678,7 +679,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
         await tap("#copy-ai", null, 8, true);
         await emit("HydrateLink", { channel_id: "a", link_id: "L", owner_is_me: true, state: "WaitingRedeem" });
         await emit("AiStepChanged", { t: "Elsewhere", a: ["", "instructions", "L", "20000"] });
-        assert.deepEqual(await speech("#invite"), ["再复制链接", "复制链接给 TA"]);
+        assert.deepEqual(await speech("#invite"), ["再复制链接", "复制链接给对方"]);
         assert.deepEqual(await speech("#copy-ai"), ["再复制给 AI", "复制指令给我的 AI"]);
         assert.deepEqual(await bounds(), buttons);
         await tap("#copy-ai", null, 8, true);
@@ -781,13 +782,14 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
   await t.test("show the AI joining, not a claim about what the model is doing", async () => {
     for (const width of [390, 1280]) {
       await firstMessage(width, "zh");
+      assert.match(await read("document.getElementById('chat-foot').innerText"), /对方加入后就能看到/);
       const top = () => read("document.querySelector('.msg-center .msg-words').getBoundingClientRect().top");
       const first = await top();
       await tap("#copy-ai");
       await emit("HydrateLink", { ...myAI, state: "WaitingRedeem" });
       await emit("AiStepChanged", { t: "Elsewhere", a: ["", "instructions", "L", "20000"] });
       assert.match(await read("document.querySelector('#ai-hint').innerText"), /等你的 AI 进来/);
-      assert.doesNotMatch(await read("document.getElementById('chat-foot').innerText"), /TA 进来/);
+      assert.doesNotMatch(await read("document.getElementById('chat-foot').innerText"), /对方加入后就能看到/);
       await emit("HydrateLink", { ...myAI, state: "PendingAdmit" });
       assert(!await visible("#copy-ai"));
       assert(!await visible("#chat-agents"));
