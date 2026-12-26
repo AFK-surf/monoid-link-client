@@ -40,12 +40,14 @@ struct LinkFlow {
   pending_link_req : signals::Signal[String]
   /// Per-new-chat-card ID so complementary AI/link taps on the same card share one chat while new cards or remounts never reuse an old one.
   new_chat_card : signals::Ref[String]
-  /// Standalone copy-for-my-AI prompt, its target key (`""` new chat, `"__link__"` join card, or room id), invite id, expiry ms, and copied flag.
+  /// Standalone copy-for-my-AI prompt, the page it was given on (`""` new chat, `"__link__"` join card, or room id), invite id, expiry ms, and copied flag.
   ai_prompt : signals::Signal[String]
   ai_prompt_room : signals::Signal[String]
   ai_prompt_link_id : signals::Signal[String]
   ai_prompt_exp_ms : signals::Signal[Int64]
   ai_copied : signals::Signal[Bool]
+  /// The time as it is, not as the page was told it last.
+  clock : Option[() -> Int64]
   /// Whether the next standalone `AiStep::Elsewhere` opens the OS share sheet (`true`) or copies directly (`false`).
   ai_share_next : signals::Ref[Bool]
   /// Whether a chat's AIs are folded away, as the reader last left it, by its id.
@@ -130,12 +132,18 @@ fn LinkFlow::start_new_chat_cmd(self : LinkFlow, elsewhere : Bool) -> Cmd {
 
 fn LinkFlow::new_chat(self : LinkFlow) -> Unit {
   self.pending_link_req.set("")
-  if self.asker.untracked() == AiAsker::NewChat {
-    self.clear_ai_prompt()
-  }
+  // (words still on their way to the card before are not this one's)
+  self.let_go_of(AiAsker::NewChat)
   self.rotate_card()
   self.afresh()
   (self.begin)()
+}
+
+/// The page `who` asks on is another's from now on: neither the words given on it nor those still on their way are its own.
+fn LinkFlow::let_go_of(self : LinkFlow, who : AiAsker) -> Unit {
+  let asked = self.asker.untracked()
+  if asked == who || (who == AiAsker::Link && asked == AiAsker::Alone) { self.asker.set(AiAsker::Nobody) }
+  if self.ai_prompt_room.untracked() == ai_asker_key(who) { self.clear_ai_prompt() }
 }
 
 /// Whether a chat opens with its AIs folded away: as it was left, else where there is a status to stand for them.
@@ -210,13 +218,33 @@ fn LinkFlow::clear_ai_prompt(self : LinkFlow) -> Unit {
   self.ai_copied.set(false)
 }
 
+/// The chat an AI comes into by the invite `link_id`, as far as `cur` has it (`""`: it does not).
+fn chat_of_invite(cur : UiSnapshot, link_id : String) -> String {
+  if link_id != "" {
+    for l in cur.links {
+      if l.link_id == link_id { return l.channel_id }
+    }
+  }
+  ""
+}
+
+/// Whether the words given out last are good on the page `room_key`: the one they were given on, or that of the chat they
+/// bring an AI into, whichever page that was.
 fn LinkFlow::ai_prompt_valid(self : LinkFlow, room_key : String) -> Bool {
-  let prompt = self.ai_prompt.get()
-  if prompt == "" || self.ai_prompt_room.get() != room_key { return false }
+  if self.ai_prompt.get() == "" { return false }
+  let cur = self.page.now()
+  if self.ai_prompt_room.get() != room_key {
+    if !(ai_asker_from_key(room_key) is AiAsker::Room(_)) || chat_of_invite(cur, self.ai_prompt_link_id.get()) != room_key { return false }
+  }
   let exp = self.ai_prompt_exp_ms.get()
-  let now = self.page.now().now_ms
-  if exp > 0L && now > 0L && now >= exp { return false }
-  true
+  exp <= 0L || cur.now_ms <= 0L || cur.now_ms < exp
+}
+
+/// Whether they are good to be given once more, as it is pressed: the page is told the time only now and then.
+fn LinkFlow::ai_prompt_good_now(self : LinkFlow, room_key : String) -> Bool {
+  let exp = self.ai_prompt_exp_ms.untracked()
+  let now = match self.clock { Some(clock) => clock(); None => 0L }
+  signals::untracked(fn() { self.ai_prompt_valid(room_key) }) && (exp <= 0L || now < exp)
 }
 
 fn LinkFlow::ai_copied_active(self : LinkFlow, room_key : String) -> Bool {
@@ -265,7 +293,7 @@ fn LinkFlow::trigger_copy_ai(self : LinkFlow, who : AiAsker) -> Unit {
     AiAsker::Room(id) => Cmd::BringMyAi(id, true)
     AiAsker::Alone | AiAsker::Nobody => return ()
   }
-  if signals::untracked(fn() { self.ai_prompt_valid(key) }) {
+  if self.ai_prompt_good_now(key) {
     self.give_ai_prompt(self.ai_prompt.untracked(), prefer_share=false)
   } else {
     if ai_goes(self.page.told.v) { return () }
@@ -293,7 +321,7 @@ fn LinkFlow::ask(self : LinkFlow, who : AiAsker, words : () -> String, icon : Op
     ready: fn() { !ai_goes(self.page.now()) && enough() },
     go: fn() {
       if copy_mode {
-        if signals::untracked(fn() { self.ai_prompt_valid(key) }) {
+        if self.ai_prompt_good_now(key) {
           self.give_ai_prompt(self.ai_prompt.untracked(), prefer_share=true)
         } else {
           self.ai_share_next.v = true
@@ -311,6 +339,7 @@ fn LinkFlow::ask(self : LinkFlow, who : AiAsker, words : () -> String, icon : Op
         None => None
       }
     },
+    undone: if copy_mode { Some(if self.shares() { fn() { say_not_sent(Why::Again) } } else { say_no_copy }) } else { None },
   }
 }
 
@@ -377,15 +406,22 @@ fn LinkFlow::give(self : LinkFlow, channel_id : String, link : String) -> Unit {
   }
 }
 
-/// Whether the words given out last bring an AI into another chat than `channel_id`: what becomes of that one is not what
-/// the page they were given on waits for.
-fn LinkFlow::waits_for_another(self : LinkFlow, channel_id : String) -> Bool {
-  let given = self.ai_prompt_link_id.untracked()
-  if given == "" { return false }
-  for l in self.page.told.v.links {
-    if l.link_id == given { return l.channel_id != channel_id }
-  }
-  false
+/// Whether an AI in `channel_id` is the one a page waits for. Where words are given out for it to come by, it is only that of
+/// the words given out last: any other, asked for before, moves no page.
+fn LinkFlow::waits_for(self : LinkFlow, channel_id : String) -> Bool {
+  if !self.copy_ai_mode() { return true }
+  if self.ai_prompt.untracked() == "" { return false }
+  let chat = chat_of_invite(self.page.told.v, self.ai_prompt_link_id.untracked())
+  chat == "" || chat == channel_id
+}
+
+/// The AI of the words given out on the page of a new chat is in `channel_id`. The page is that chat's, if it is still the
+/// one there; else the next new chat is another one all the same.
+fn LinkFlow::card_is_made(self : LinkFlow, channel_id : String) -> Unit {
+  self.let_go_of(AiAsker::NewChat)
+  self.rotate_card()
+  let room = signals::untracked(self.room_now)
+  if room == "" || room == channel_id { (self.made)(channel_id) }
 }
 
 /// Whether the page that wants the link of `channel_id` is still open: a link comes up over no other.
@@ -450,8 +486,12 @@ fn LinkFlow::on_link(self : LinkFlow, channel_id : String, link : String) -> Uni
   if again {
     self.fetching.set("")
   }
-  // (an AI of an older chat came in while the words of a newer one are out: that chat is only told of)
-  if !again && self.waits_for_another(channel_id) {
+  // (an AI of another chat came in: that chat is only told of)
+  if !again && !self.waits_for(channel_id) {
+    return ()
+  }
+  if !again && self.copy_ai_mode() && self.ai_prompt_room.untracked() == ai_asker_key(AiAsker::NewChat) {
+    self.card_is_made(channel_id)
     return ()
   }
   if !wanted {
@@ -483,7 +523,7 @@ fn LinkFlow::on_link(self : LinkFlow, channel_id : String, link : String) -> Uni
 }
 
 fn LinkFlow::on_step(self : LinkFlow, step : AiStep) -> Unit {
-  if step is AiStep::ElsewhereIn(id) && self.waits_for_another(id) {
+  if step is AiStep::ElsewhereIn(id) && !self.waits_for(id) {
     return ()
   }
   let at = self.sheet.untracked()
@@ -513,24 +553,36 @@ fn LinkFlow::on_step(self : LinkFlow, step : AiStep) -> Unit {
       }
     }
     AiStep::ElsewhereIn(channel_id) => {
-      self.clear_ai_prompt()
-      // (a new chat has a link still to be sent)
-      if at == ActiveSheet::JoinByLink || (at == ActiveSheet::AiElsewhere && who != AiAsker::NewChat) {
-        (self.close)()
-        (self.enter)(channel_id)
+      if self.copy_ai_mode() {
+        // (into the chat from the page its words were given on, if that is still the one there, and from no other)
+        let given_on = ai_asker_from_key(self.ai_prompt_room.untracked())
+        self.clear_ai_prompt()
+        match given_on {
+          AiAsker::NewChat => self.card_is_made(channel_id)
+          AiAsker::Link if at == ActiveSheet::JoinByLink => {
+            (self.close)()
+            (self.enter)(channel_id)
+          }
+          _ => ()
+        }
+      } else {
+        self.clear_ai_prompt()
+        // (a new chat has a link still to be sent)
+        if at == ActiveSheet::JoinByLink || (at == ActiveSheet::AiElsewhere && who != AiAsker::NewChat) {
+          (self.close)()
+          (self.enter)(channel_id)
+        }
       }
     }
     AiStep::Idle => {
-      if who == AiAsker::NewChat {
-        self.clear_ai_prompt()
-      }
       // (in, and the words given on the page of the link are still out: the chat goes on from them)
       if who == AiAsker::Alone && self.ai_prompt.untracked() != "" && self.ai_prompt_room.untracked() == ai_asker_key(AiAsker::Link) {
         let id = signals::untracked(self.room_now)
         self.ai_prompt_room.set(id)
         self.asker.set(AiAsker::Room(id))
       }
-      if at == ActiveSheet::JoinByLink {
+      // (gone into by the link on show, and by no other)
+      if at == ActiveSheet::JoinByLink && (who == AiAsker::Alone || !self.copy_ai_mode()) {
         (self.close)()
       }
     }
@@ -562,6 +614,7 @@ fn LinkFlow::hears(self : LinkFlow, ev : Ev) -> Bool {
       (self.say)(why.words())
     }
     Ev::LinkOpened(from) => {
+      self.let_go_of(AiAsker::Link)
       self.page.told.v = UiSnapshot::{ ..self.page.told.v, link_from: Some(from), link_account_type: AccountType::Unknown }
       self.afresh()
       self.page.say()

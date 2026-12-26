@@ -143,6 +143,7 @@ export async function loadEncryptedState(db, subtle) {
 }
 
 // Encrypt outside any transaction, then verify `owner === ownerId` AND write state in ONE readwrite tx.
+// A store with no owner at all is the one opened anew after the chats were cleared: whoever writes to it first owns it.
 export async function saveEncryptedState(db, ownerId, subtle, cryptoObj, jsonText) {
   const key = await getOrCreateKey(db, subtle);
   const iv = new Uint8Array(12);
@@ -186,7 +187,9 @@ export async function saveEncryptedState(db, ownerId, subtle, cryptoObj, jsonTex
     const stateStore = tx.objectStore(STORE_STATE);
     const ownerReq = metaStore.get(OWNER_ID);
     ownerReq.onsuccess = () => {
-      if (ownerReq.result !== ownerId) {
+      if (ownerReq.result === undefined) {
+        metaStore.put(ownerId, OWNER_ID);
+      } else if (ownerReq.result !== ownerId) {
         ownerLost = true;
         try {
           tx.abort();
