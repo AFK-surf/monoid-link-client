@@ -20,7 +20,7 @@ function numbered(value) {
   return [Number(value.slice(0, at)), value.slice(at + 1)];
 }
 
-export function openSession({ post, onTaken, onFailure }) {
+export function openSession({ post, onTaken, onFailure, onEmpty }) {
   const owner = newOwner();
   let db, channel, initial;
   let claimed = false;
@@ -75,7 +75,9 @@ export function openSession({ post, onTaken, onFailure }) {
     if (closed) return;
     claimed = true;
     channel?.postMessage({ type: "takeover", owner });
-    return loadEncryptedState(db, crypto.subtle);
+    const state = await loadEncryptedState(db, crypto.subtle);
+    if (!closed && !state.value) onEmpty?.();
+    return state;
   }
 
   try {
