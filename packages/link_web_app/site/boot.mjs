@@ -1,4 +1,5 @@
 import { clipboard } from "./clipboard.mjs";
+import { trackClicks } from "./confirmation.mjs";
 import { deviceName } from "./device.mjs";
 import { detectOpenedInSafari } from "./language.mjs";
 import { mountChat } from "./chat.mjs";
@@ -15,6 +16,7 @@ export function mount(pendingHash, request, assets) {
   const get = id => document.getElementById(id);
   const app = get("app");
   const boot = get("boot");
+  const clicks = trackClicks(boot);
   const retry = get("boot-r");
   const clear = get("boot-clear");
   const cancel = get("boot-clear-cancel");
@@ -74,6 +76,7 @@ export function mount(pendingHash, request, assets) {
     retry.hidden = !["retry", "reload", "store-err", "link-error"].includes(mode);
     clear.hidden = mode !== "store-err";
     cancel.hidden = confirm.hidden = mode !== "confirm-clear";
+    clicks.shown();
     if (block && !locked) {
       if (!retry.hidden) retry.focus();
       if (!cancel.hidden) cancel.focus();
@@ -135,8 +138,9 @@ export function mount(pendingHash, request, assets) {
   take.addEventListener("click", () => location.reload());
   clear.addEventListener("click", () => panel("confirm-clear", i18n.clearConfirmTitle, i18n.clearConfirmBody));
   cancel.addEventListener("click", () => panel("store-err", i18n.storeErrTitle, i18n.storeErrBody));
-  confirm.addEventListener("click", async () => {
-    if (locked || !stopped || confirm.disabled) return;
+  confirm.addEventListener("click", async e => {
+    if (locked || !stopped || boot.hidden || confirm.hidden || confirm.disabled) return;
+    if (clicks.repeated(e)) return cancel.focus();
     confirm.disabled = cancel.disabled = true;
     if (await session?.clear()) return location.reload();
     confirm.disabled = cancel.disabled = false;

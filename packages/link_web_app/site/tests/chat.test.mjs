@@ -1064,6 +1064,57 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       assert.deepEqual(await commands("DisconnectLink"), [["old", "L"]]);
     }
   });
+});
+
+test("native chat: confirmations", { timeout: 60000 }, async t => {
+  const { read, frame, tap, type, cdp, enter, key, commands, visible, run, event, emit, say, mount, resume } = await chat(t);
+
+  await t.test("a repeated tap cannot answer the confirmation it just opened", async () => {
+    await mount({ width: 320 });
+    await resume();
+    await tap("#more");
+    assert(await visible(".exit"));
+    // At large text sizes the new button can be under the same finger.
+    // Replay both native click counts, including a touch adjusted to the
+    // edge of the replacement button. Keep this independent of font metrics.
+    await run(`
+      window.clickAt = (selector, y, detail = 1) => {
+        const button = document.querySelector(selector);
+        button.focus();
+        button.dispatchEvent(new PointerEvent("click", {
+          bubbles: true, clientX: 160, clientY: y, pointerType: "touch", detail,
+        }));
+      };
+      clickAt(".exit", 523);
+      clickAt(".choices .danger", 516);
+      if (document.querySelector(".choices .danger")) clickAt(".choices .danger", 523, 3);
+    `);
+    assert.deepEqual(await commands("RemovePerson"), []);
+    assert.equal(await read("document.activeElement.textContent"), "取消");
+    await enter();
+    assert(!await visible("#chat-dialog"));
+    await tap("#more");
+    await run('clickAt(".exit", 523); clickAt(".choices .danger", 340)');
+    assert.deepEqual(await commands("RemovePerson"), [["old", "peer"]]);
+  });
+
+  await t.test("a dismissed answer cannot act on a later confirmation", async () => {
+    await mount();
+    await resume();
+    await emit("HydrateLink", { ...theirAI, may_remove: true });
+    await tap("#more");
+    await tap(".member");
+    await tap(".managing .danger");
+    await run('window.previous = document.querySelector(".choices .danger")');
+    await enter();
+    await tap("#more");
+    await tap(".exit");
+    await run("previous.click()");
+    assert.deepEqual(await commands("DisconnectLink"), []);
+    assert(await visible(".choices .danger"));
+    await run('document.querySelector(".choices .danger").click()');
+    assert.deepEqual(await commands("RemovePerson"), [["old", "peer"]]);
+  });
 
   await t.test("a late absence or loss of permission cannot retarget a press", async () => {
     await mount({ width: 390 });
@@ -1152,6 +1203,36 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     assert(!await visible("#more"), "no empty menu");
   });
 
+  await t.test("a repeated click cannot retry or force clearing after a failure", async () => {
+    for (const force of [false, true]) {
+      await mount({ width: 390 });
+      await resume();
+      await type("keep this");
+      await tap("#history");
+      await tap("#profile");
+      await tap("#dialog-body .danger");
+      await run(`
+        const click = b => {
+          b.focus();
+          b.dispatchEvent(new MouseEvent("click", {
+            bubbles: true, clientX: 44, clientY: 802, detail: 1,
+          }));
+        };
+        click(document.querySelector(".choices .danger"));
+        chat.receive({ t: "ClearChatsFailed", a: ["Offline"], retry_force: false, can_force: ${force} });
+        window.retry = document.querySelector("#dialog-body .${force ? "danger" : "primary"}");
+        click(retry);
+      `);
+      assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+      assert.equal(await read("document.activeElement.id"), "dialog-close");
+      await enter();
+      assert(!await visible("#chat-dialog"));
+      await run("retry.click()");
+      assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+      assert.equal(await read("editor.value"), "keep this");
+    }
+  });
+
   await t.test("only Pion authorizes clearing after a failure", async () => {
     await mount();
     await resume();
@@ -1168,7 +1249,9 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     assert(!await visible("#dialog-body .danger"));
     await tap("#dialog-body .primary");
     await event({ ...failure, can_force: true });
-    await tap("#dialog-body .danger");
+    // Its center can replace Retry under the pointer. Choose a different
+    // spot on Clear anyway, then go back to the center for the last retry.
+    await tap("#dialog-body .danger", null, 56);
     await event({ ...failure, retry_force: true });
     await tap("#dialog-body .primary");
     assert.deepEqual(await commands("ClearLocalChats"), [[false], [false], [true], [true]]);
@@ -1215,6 +1298,13 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       document.querySelector(".choices .danger").click()`);
     assert.deepEqual(await commands("ClearLocalChats"), [], "check again before the next paint");
     assert.match(await detail(), /别的设备上的聊天不动/);
+    // Queue the second click now so even a slow test runner delivers a
+    // double click's timestamps after the last-copy warning is redrawn.
+    await run(`document.addEventListener("click", e => {
+      window.again = new MouseEvent("click", {
+        bubbles: true, clientX: e.clientX, clientY: e.clientY, detail: 1,
+      });
+    }, { once: true })`);
     await tap(".choices .danger");
     await emit("KeptElsewhere", false);
     const lastCopy = { t: "ClearChatsFailed", a: ["Only here"], ask_again: true,
@@ -1228,7 +1318,42 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     assert.match(await detail(), /别的设备上的聊天不动/);
     await emit("KeptElsewhere", false);
     assert.match(await detail(), /找不回来/);
-    await tap(".choices .danger");
+    await run(`document.querySelector(".choices .danger").dispatchEvent(again)`);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    assert.equal(await read("document.activeElement.textContent"), "取消");
+    await key("Tab", 9, 8);
+    assert.equal(await read("document.activeElement.textContent"), "清除");
+    await enter();
+    assert.deepEqual(await commands("ClearLocalChats"), [[false], [false]]);
+  });
+
+  await t.test("a late warning about the last copy needs a fresh click", async () => {
+    await mount({ width: 390, lang: "en" });
+    await resume();
+    await emit("KeptElsewhere", true);
+    await tap("#history");
+    await tap("#profile");
+    await tap("#dialog-body .danger");
+    await run(`
+      window.press = () => {
+        const b = document.querySelector(".choices .danger");
+        b.focus();
+        b.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: 44, clientY: 802, detail: 1 }));
+      };
+      press();
+    `);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    // The reply is late, but the next click lands as the warning changes.
+    await read("new Promise(resolve => setTimeout(resolve, 1500))");
+    await run(`
+      chat.receive({ t: "KeptElsewhere", a: [false] });
+      chat.receive({ t: "ClearChatsFailed", a: ["Only here"], ask_again: true });
+      press();
+    `);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    assert.equal(await read("document.activeElement.textContent"), "Cancel");
+    await read("new Promise(resolve => setTimeout(resolve, 550))");
+    await run("press()");
     assert.deepEqual(await commands("ClearLocalChats"), [[false], [false]]);
   });
 
