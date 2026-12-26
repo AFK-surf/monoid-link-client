@@ -5,7 +5,7 @@
 //    `MONOID_LINK_SERVER` targeting named entrypoint `WebProxyEntrypoint`
 //    (`export class WebProxyEntrypoint extends WorkerEntrypoint<Env>` on `monoid-link-server`).
 //    Paths like `/cli/*`, `/internal/*`, `/api/v1/admin/*`, `/openapi.json`, `/SKILL.md`
-//    are never proxied (404).
+//    are never proxied (404). `/cli/v<version>/<file>` is the site's own: the command line it was built with.
 // 2. `WebProxyEntrypoint` is unreachable from the public internet — only Service Binding
 //    calls can reach it, so no shared proxy secret is needed. This Worker still strips any
 //    inbound `X-Monoid-Client-IP` header before injecting `CF-Connecting-IP`.
@@ -36,6 +36,8 @@ const HEADER_FORWARDED_IP = "x-monoid-client-ip";
 
 const ALLOWED_API_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
 const HASHED_ASSET_RE = /^\/assets\/[0-9a-f]{12,}\/[^/]+$/;
+const CLI_FILE_RE = /^\/cli\/v\d+\.\d+\.\d+\/(?:monoid-link-[a-z0-9-]+(?:\.exe)?|SHA256SUMS)$/;
+const INSTALL_FILE_RE = /^\/install\.(?:sh|ps1)$/;
 
 function contentTypeForAsset(pathname: string): string | null {
   if (pathname.endsWith(".wasm")) return "application/wasm";
@@ -88,7 +90,7 @@ function isAllowedProxyPath(pathname: string, method: string): boolean {
 function isBlockedRelayPath(pathname: string): boolean {
   return (
     pathname === "/cli" ||
-    pathname.startsWith("/cli/") ||
+    (pathname.startsWith("/cli/") && !CLI_FILE_RE.test(pathname)) ||
     pathname === "/internal" ||
     pathname.startsWith("/internal/") ||
     pathname === "/api/v1/admin" ||
@@ -205,6 +207,18 @@ export default {
         extra.push(["Content-Type", assetType]);
       }
       return withSecurityHeaders(assetResp, extra);
+    }
+
+    // The command line for a person's AI, and what installs it. A file of a version never changes. The installer is always
+    // asked for again, and is shown as text to whoever wants to read it first.
+    const isCliFile = CLI_FILE_RE.test(pathname);
+    if (isCliFile || INSTALL_FILE_RE.test(pathname)) {
+      const fileResp = await env.ASSETS.fetch(request);
+      if (!fileResp.ok && fileResp.status !== 304) return jsonNotFound();
+      return withSecurityHeaders(fileResp, [
+        ["Content-Type", isCliFile ? "application/octet-stream" : "text/plain; charset=utf-8"],
+        ["Cache-Control", isCliFile ? "public, max-age=31536000, immutable" : "public, max-age=0, must-revalidate, no-transform"],
+      ]);
     }
 
     // `/join` is served directly from static `join.html` (generated alongside `index.html`).
