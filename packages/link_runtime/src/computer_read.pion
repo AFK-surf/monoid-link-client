@@ -8,9 +8,18 @@ import "link_ui"
 struct ComputerProof {
   pin : ComputerPin
   point : ComputerPoint
+  backfill : Bool
   issued : Int64
   expires : Int64
   until_us : Int64
+}
+
+#derive(Eq)
+enum TerminalRead {
+  Passive
+  Live
+  DuringSend
+  AfterReceipt
 }
 
 struct ComputerWatch {
@@ -18,13 +27,26 @@ struct ComputerWatch {
   target : ComputerTarget
   session : Option[ComputerSession]
   closing : Bool
+  terminal_read : TerminalRead
   resume : Option[ComputerPoint]
   mut proof : Option[ComputerProof]
 }
 
-fn ComputerFeed::watch(self : ComputerFeed, command~ : Option[link_ui::ComputerCmd] = None) -> Option[ComputerWatch] {
+// Check under the slot lock both when starting the receipt read and
+// when it returns. A newer notice must not inherit this one's authority.
+fn ComputerSlot::awaiting_notice(self : ComputerSlot, s : ComputerSession) -> Bool {
+  self.terminal_dirty && self.pending is None && self.target == Some(s.target) &&
+    self.session is Some(live) && live.id == s.id && live.cancelled.load() == 0 &&
+    live.point.seq == s.point.seq && live.point.hash == s.point.hash
+}
+
+fn ComputerFeed::watch(
+  self : ComputerFeed, command~ : Option[link_ui::ComputerCmd] = None, live~ : Bool = false, notification~ : String = "",
+  receipt~ : Option[ComputerSession] = None,
+) -> Option[ComputerWatch] {
   if !self.desk.enabled { return None }
   let mut found : Option[(ComputerTarget, Option[ComputerSession], Bool)] = None
+  let mut terminal_read = TerminalRead::Passive
   self.change(fn() -> Unit {
     self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
       if command is Some(link_ui::ComputerCmd::Stop(g)) {
@@ -34,17 +56,39 @@ fn ComputerFeed::watch(self : ComputerFeed, command~ : Option[link_ui::ComputerC
         return ()
       }
       if slot.target is Some(t) && t.account == self.account {
+        // An old queued action must not read on behalf of a different operation.
         match command {
           Some(c) if c.generation() != t.generation => return ()
+          Some(.Allow(_, id)) => {
+            guard slot.pending is Some(p) && p.id == id && p.step == .Checking else { return () }
+          }
+          Some(.Finish(_, id, _)) => {
+            guard slot.pending is Some(p) && p.id == id && p.step == .Sending && p.sealed != "" else { return () }
+          }
+          Some(c) if slot.session is Some(_) || computer_target(self.account, c) != Some(t) => return ()
           None if slot.session is None => return ()
           _ => ()
+        }
+        if notification != "" && notification != t.channel { return () }
+        if receipt is Some(s) {
+          if !slot.awaiting_notice(s) { return () }
+          terminal_read = .AfterReceipt
+        } else if t.shell is Some(_) && command is None {
+          if slot.pending is None && (live || notification != "") {
+            terminal_read = .Live
+          } else if notification != "" && slot.pending is Some(p) && p.step == .Sending {
+            // Serialize the notice with confirm. If confirm won, the live
+            // branch above already starts at the new signed boundary.
+            terminal_read = .DuringSend
+            slot.terminal_dirty = true
+          }
         }
         found = Some((t, slot.session, false))
       }
     })
   })
   match found {
-    Some((target, session, closing)) => Some(ComputerWatch::{ feed: self, target, session, closing, resume: None, proof: None })
+    Some((target, session, closing)) => Some(ComputerWatch::{ feed: self, target, session, closing, terminal_read, resume: None, proof: None })
     None => None
   }
 }
@@ -150,6 +194,7 @@ struct ComputerBatch {
   start : ComputerPoint
   mut point : ComputerPoint
   mut valid : Bool
+  backfill : Bool
   rows : Array[(Int64, link_core::EnvelopeInner)]
 }
 
@@ -175,10 +220,11 @@ fn ComputerWatch::start(self : ComputerWatch, kept : Option[json::Json], roster 
   point
 }
 
-fn ComputerWatch::batch(self : ComputerWatch, pin : ComputerPin, start : ComputerPoint, after : Int64, previous : Bytes) -> ComputerBatch {
+fn ComputerWatch::batch(self : ComputerWatch, pin : ComputerPin, start : ComputerPoint, after : Int64, previous : Bytes, backfill : Bool) -> ComputerBatch {
   ComputerBatch::{
     watch: self, pin, start, point: start,
-    valid: after <= start.seq && (after < start.seq || bytes_eq(previous, start.hash.to_bytes())), rows: [],
+    valid: after <= start.seq && (after < start.seq || bytes_eq(previous, start.hash.to_bytes())),
+    backfill, rows: [],
   }
 }
 
@@ -213,6 +259,19 @@ fn computer_kind(action : link_core::ComputerAction) -> link_core::ComputerActio
     link_core::ComputerAction::ReadText => action
     link_core::ComputerAction::SaveText(_, _) => link_core::ComputerAction::SaveText("", "")
     link_core::ComputerAction::CopyText(_) => link_core::ComputerAction::CopyText("")
+    // Only for reply matching. Asked carries the original input, never this placeholder.
+    .Terminal(.Line(_)) => .Terminal(.Line(""))
+    .Terminal(_) => action
+  }
+}
+
+fn ComputerSlot::accepts(self : ComputerSlot, action : link_core::ComputerAction, t : ComputerTarget, terminal_requests : Bool) -> Bool {
+  if t.shell is None { return !(action is .Terminal(_)) }
+  if !terminal_requests { return false }
+  match action {
+    .Terminal(.Line(_)) => true
+    .Terminal(.Screen) | .Terminal(.Interrupt) => self.terminal_live
+    _ => false
   }
 }
 
@@ -248,10 +307,23 @@ fn ComputerBatch::deliver(self : ComputerBatch, world : World, session : Compute
           return ()
         }
       }
-      slot.session = Some(ComputerSession::{ ..live, point: self.point })
+      let terminal_requests = (w.terminal_read == .Live || w.terminal_read == .AfterReceipt) &&
+        !self.backfill && self.start.seq == live.point.seq
+      // A fast peer can see our reply before the local POST completes.
+      // Do not spend its next request id or advance past it. The POST's
+      // own recheck (resume) still consumes everything before the reply.
+      // Passive reads and backfills cannot consume the pending notice.
+      let deferred = w.terminal_read == .DuringSend ||
+        (w.terminal_read == .AfterReceipt && !slot.awaiting_notice(session)) ||
+        (slot.terminal_dirty && w.resume is None && !terminal_requests)
+      if !deferred {
+        if terminal_requests { slot.terminal_dirty = false }
+        slot.session = Some(ComputerSession::{ ..live, point: self.point })
+      }
       let mut asked : Option[link_ui::ComputerEv] = None
       for row in rows {
         if row.0 <= live.point.seq || str_in_array(slot.messages, row.1) { continue }
+        if deferred && !(row.2.item is .Closed) { continue }
         slot.messages.push(row.1)
         match row.2.item {
           link_core::ComputerItem::Closed => {
@@ -261,7 +333,7 @@ fn ComputerBatch::deliver(self : ComputerBatch, world : World, session : Compute
           link_core::ComputerItem::Request(id, action) => {
             if str_in_array(slot.requests, id) { continue }
             slot.requests.push(id)
-            if slot.pending is None {
+            if slot.pending is None && slot.accepts(action, t, terminal_requests) {
               slot.pending = Some(ComputerPending::{ id, action: computer_kind(action), step: ComputerStep::Asked, permit: None, sealed: "" })
               asked = Some(link_ui::ComputerEv::Asked(t.generation, id, action))
             }
@@ -322,5 +394,5 @@ fn ComputerBatch::complete(
     if pin != s.pin || end < s.expires { return () }
     if !w.closing { self.deliver(world, s, identity, hashes) }
   }
-  w.proof = Some(ComputerProof::{ pin, point: self.point, issued: now, expires: end, until_us: tick + (end - now) * 1000L })
+  w.proof = Some(ComputerProof::{ pin, point: self.point, backfill: self.backfill, issued: now, expires: end, until_us: tick + (end - now) * 1000L })
 }

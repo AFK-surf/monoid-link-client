@@ -105,6 +105,7 @@ enum ComputerReview {
 
 #derive(Eq)
 enum ComputerReceipt {
+  Terminal(Bool, Bool)
   Sent
   Saved
   Copied
@@ -114,6 +115,7 @@ enum ComputerReceipt {
 
 fn computer_receipt(reply : link_core::ComputerReply) -> ComputerReceipt {
   match reply {
+    .Terminal(_, ended, cut) => .Terminal(ended, cut)
     .Text(_) => .Sent
     .Saved => .Saved
     .Copied => .Copied
@@ -158,6 +160,7 @@ struct ComputerSession {
   expires : Int64
   connected : Bool
   seen : Map[String, Bool]
+  terminal : Option[TerminalSession]
   request : Option[ComputerRequest]
   saved : Option[(String, String)]
 }
@@ -220,6 +223,10 @@ fn Computer::now(self : Computer) -> Int64 {
 fn Computer::stop(self : Computer, reason~ : model::ComputerStop = model::ComputerStop::ByMe, tell~ : Bool = true, unmount~ : Bool = false, disconnect~ : Bool = false) -> Unit {
   let active = self.session.untracked()
   if active is Some(s) && s.request is Some(r) && r.permit is Some(p) { p.cancelled.store(1) }
+  if active is Some(s) && s.terminal is Some(t) && t.life is Some(life) {
+    life.cancelled.store(1)
+    if t.phase != .Failed { self.files.send(.TerminalStop(s.generation)) }
+  }
   self.last_write.v = None
   self.session.set(None)
   (self.cancel_expiry.v)()
@@ -256,7 +263,7 @@ fn Computer::schedule(self : Computer, s : ComputerSession) -> Unit {
   })
 }
 
-fn Computer::connect(self : Computer, room : String, target : ComputerTarget) -> Unit {
+fn Computer::connect(self : Computer, room : String, target : ComputerTarget, terminal~ : Bool = false) -> Unit {
   if !self.root.alive() || self.session.untracked() is Some(_) || (self.room)() != room { return () }
   let cur = self.flow.page.told.v
   let now = self.now()
@@ -271,13 +278,16 @@ fn Computer::connect(self : Computer, room : String, target : ComputerTarget) ->
     generation, room, target, expires,
     suffix: computer_suffix(target, computer_targets(cur, room, now).to_imm()),
     account: (cur.onboarding.account_email, cur.onboarding.root_id_short),
+    terminal: if terminal { Some(TerminalSession::new()) } else { None },
     connected: false, seen: Map::new(), request: None, saved: None,
   }
   self.session.set(Some(s))
   self.schedule(s)
   // An immediately restored room may never have changed since mount.
-  if !self.flow.worker.send(model::Cmd::ChatUp(room)) ||
-     !self.flow.worker.send(model::Cmd::Computer(model::ComputerCmd::Connect(generation, room, target.link))) {
+  let offer : model::ComputerCmd = if terminal {
+    .ConnectTerminal(generation, room, target.link, terminal_shell())
+  } else { .Connect(generation, room, target.link) }
+  if !self.flow.worker.send(model::Cmd::ChatUp(room)) || !self.flow.worker.send(model::Cmd::Computer(offer)) {
     self.stop(reason=model::ComputerStop::Failed)
   }
 }
@@ -294,6 +304,10 @@ fn Computer::live(self : Computer, generation : Int) -> Option[ComputerSession] 
   let end = computer_expiry(cur, s.room, s.target, now, s.expires)
   if end <= now {
     self.stop(reason=if now >= s.expires { model::ComputerStop::Expired } else { computer_loss(cur, s.room, s.target, now) })
+    return None
+  }
+  if s.terminal is Some(t) && t.life is Some(life) && !life.active(now, clock_monotonic_us()) {
+    self.stop(reason=if now >= life.expires_at_ms || clock_monotonic_us() >= life.until_us { .Expired } else { .RosterChanged })
     return None
   }
   // A queued read, a clipboard callback and the final review all share the
@@ -324,8 +338,12 @@ fn Computer::advance(self : Computer, s : ComputerSession, r : ComputerRequest) 
 }
 
 fn Computer::finish(self : Computer, s : ComputerSession, r : ComputerRequest, result : link_core::ComputerReply) -> Unit {
-  // Do not retain local bytes or a path while waiting for the acknowledgement.
-  self.advance(s, ComputerRequest::{ ..r, step: .Finishing(computer_receipt(result)), path: "", preview: "" })
+  // Retain the kind, not a terminal input or local file data, while waiting.
+  let action = match r.action {
+    .Terminal(.Line(_)) => link_core::ComputerAction::Terminal(.Line(""))
+    _ => r.action
+  }
+  self.advance(s, ComputerRequest::{ ..r, action, step: .Finishing(computer_receipt(result)), path: "", preview: "" })
   if !self.flow.worker.send(model::Cmd::Computer(model::ComputerCmd::Finish(s.generation, r.id, result))) {
     self.stop(reason=model::ComputerStop::Failed)
   }
@@ -345,6 +363,7 @@ fn Computer::allow(self : Computer, s : ComputerSession, r : ComputerRequest, pa
 
 fn computer_valid(action : link_core::ComputerAction) -> Bool {
   match action {
+    .Terminal(_) => false
     .ReadText => true
     .SaveText(name, text) => link_core::valid_computer_name(name) && computer_reviewable(text)
     .CopyText(text) => computer_reviewable(text)
@@ -367,18 +386,30 @@ fn Computer::hear(self : Computer, ev : model::ComputerEv) -> Unit {
       guard self.live(gen) is Some(s) && s.connected && s.request is None && id != "" && s.seen.get(id) is None else { return () }
       s.seen.set(id, true)
       let r = ComputerRequest::{ id, action, step: .Review(.Action), permit: None, attempt: 0, path: "", preview: "" }
+      if s.terminal is Some(t) { self.ask_terminal(s, t, r); return () }
       if !computer_valid(action) { self.fail(s, r, computer_invalid()); return () }
       self.advance(s, r)
     }
+    .TerminalReady(gen, id, permit, life) => self.terminal_ready(gen, id, permit, life)
     .Ready(gen, id, permit) => {
-      guard self.pending(gen, id, .Checking) is Some((session, req)) else { return () }
+      guard self.pending(gen, id, .Checking) is Some((session, req)) && session.terminal is None else { return () }
       self.begin(session, req, permit)
     }
     .Finished(gen, id, reply) => {
-      guard self.pending(gen, id, .Finishing(computer_receipt(reply))) is Some((s, r)) && link_core::computer_reply_matches(r.action, reply) else { return () }
+      guard self.session.untracked() is Some(last) && last.generation == gen && last.request is Some(req) &&
+        req.id == id && req.step == .Finishing(computer_receipt(reply)) && link_core::computer_reply_matches(req.action, reply) else { return () }
+      if reply is .Terminal(text, _, _) && text != "" { return () }
+      // The runtime can retire both permits immediately after emitting the
+      // last receipt. Only tear down here, never start or send anything else.
+      if last.terminal is Some(t) && (t.phase == .Ended || t.phase == .Failed) {
+        self.stop()
+        if t.phase == .Ended { (self.flow.say)(terminal_ended()) }
+        return ()
+      }
+      guard self.live(gen) is Some(s) else { return () }
       self.session.set(Some(ComputerSession::{ ..s, request: None }))
       match reply {
-        .Failed => () // The local failure already explained how to proceed.
+        .Terminal(_, _, _) | .Failed => () // The terminal shows its own status.
         _ => (self.flow.say)(computer_result(reply))
       }
     }

@@ -1,0 +1,501 @@
+// All input and screens here are fixtures. The two inline workers only
+// record messages. No shell, real terminal or user directory is opened.
+import "link_core"
+import "link_model" as model
+import "ui"
+import "view"
+
+fn ComputerTest::share(self : ComputerTest, mine~ : Bool = false) -> Int {
+  let n = self.sent.length()
+  let local = self.local.length()
+  self.press(computer_connect())
+  let target = self.snap.links[if mine { 0 } else { 1 }]
+  let who = if mine { computer_mine() } else { say_their_ai() }
+  debug_assert(self.button(terminal_to_text()) && self.sent.length() == n, "an explicit choice")
+  ts_must(self.t, terminal_explain(), true, "explain before sharing")
+  self.t.click(view::Role::Button, has=who + "  #")
+  self.t.run_for(500.0)
+  debug_assert(self.sent.length() == n + 1 && self.button(terminal_stop()), "can stop the offer")
+  guard self.sent[n] is .ConnectTerminal(g, room, link, shell) else { panic("no terminal offer") }
+  debug_assert(target.link_id == link && target.channel_id == room && shell == terminal_shell(), "the selected identity and shell")
+  debug_assert(self.chat[self.chat.length() - 2] is .ChatUp(up) && up == room, "restored room announced")
+  self.ev(.Asked(g, "early", .Terminal(.Line("unavailable"))))
+  debug_assert(!self.button(terminal_run()), "no proposals until connected")
+  self.ev(.Connected(g, self.now.v + 900000L))
+  debug_assert(self.local.length() == local && self.sent.length() == n + 1, "the offer starts no terminal")
+  debug_assert(self.t.get(view::Role::Button, label=terminal_interrupt()).disabled, "no terminal to interrupt yet")
+  g
+}
+
+fn ComputerTest::propose(self : ComputerTest, gen : Int, id : String, line : String) -> Unit {
+  let count = self.sent.length()
+  self.ev(.Asked(gen, id, .Terminal(.Line(line))))
+  ts_must(self.t, if line == "" { terminal_enter() } else { line }, true, "exact proposed input")
+  debug_assert(self.sent.length() == count && self.button(terminal_run()) && self.button(computer_decline()) &&
+    self.button(terminal_stop()) && !self.button(computer_view()), "approve directly, never by default")
+}
+
+test "terminal input requires Run and both permits, progress is local and a single final screen precedes stop" {
+  for win in [false, true] {
+    let p = computer_test_page(platform=if win { 3 } else { 0 }, snap=computer_sample(made=win))
+    let g = p.share(mine=win)
+    debug_assert(p.sent[0] is .ConnectTerminal(_, _, _, choice) && choice == (if win { "powershell" } else { "zsh" }), "desktop supplies shell")
+    let input = "示例 👩‍💻\nsecond line"
+    p.propose(g, "one", input)
+    ts_must(p.t, if win { terminal_consent() } else { terminal_consent() + " " + terminal_peer() }, true, "output recipients")
+    let once = p.permit()
+    let life = p.permit()
+    p.ev(.TerminalReady(g, "one", once, life))
+    p.ev(.Asked(g, "two", .Terminal(.Line("not shown"))))
+    debug_assert(p.local.length() == 0 && p.sent.length() == 1, "no effect on arrival")
+    p.press(terminal_run())
+    debug_assert(p.sent.length() == 2 && p.sent[1] is .Allow(_, "one"), "allow only what was seen")
+    p.ev(.Ready(g, "one", once))
+    p.ev(.TerminalReady(g, "wrong", once, life))
+    p.ev(.TerminalReady(g + 1, "one", once, life))
+    debug_assert(p.local.length() == 0, "only a matching terminal authorization")
+    p.ev(.TerminalReady(g, "one", once, life))
+    p.ev(.TerminalReady(g, "one", once, life))
+    debug_assert(p.local.length() == 1 && p.local[0] is .Terminal(n, "one", .Line(text), _, _) &&
+      g == n && text == input, "unmodified input once")
+    (p.answer)(.TerminalView(g, "progress 🔎", false, false))
+    (p.answer)(.Terminal(g, "other", "wrong", false, false))
+    p.t.run_for(250.0)
+    ts_must(p.t, "progress 🔎", true, "local progress")
+    debug_assert(p.sent.length() == 2, "no screen was sent")
+    p.press(terminal_interrupt())
+    debug_assert(p.local.length() == 2 && p.local[1] is .TerminalInterrupt(n) && n == g && p.sent.length() == 2, "local interrupt")
+    (p.answer)(.Terminal(g, "one", "last screen", true, true))
+    (p.answer)(.TerminalView(g, "no second reply", true, true))
+    (p.answer)(.Terminal(g, "one", "duplicate", false, false))
+    p.t.run_for(320.0)
+    debug_assert(p.sent.length() == 3 && p.sent[2] is .Finish(_, "one", .Terminal("last screen", true, true)) &&
+      p.button(terminal_stop()) && life.cancelled.load() == 0, "wait for the last receipt")
+    p.ev(.Finished(g, "one", .Terminal("", true, true)))
+    debug_assert(p.sent.length() == 4 && p.sent[3] is .Stop(n) && n == g && p.local[2] is .TerminalStop(_) &&
+      life.cancelled.load() == 1 && once.cancelled.load() == 1 && !p.button(terminal_stop()), "end after receipt")
+    p.end()
+  }
+}
+
+fn ComputerTest::launched(self : ComputerTest, gen : Int, life : model::ComputerPermit) -> Unit {
+  self.propose(gen, "first", "测试 🌿")
+  self.press(terminal_run())
+  let once = self.permit()
+  self.ev(.TerminalReady(gen, "first", once, life))
+  (self.answer)(.Terminal(gen, "first", "screen 1", false, false))
+  self.t.run_for(200.0)
+  once.cancelled.store(1)
+  self.ev(.Finished(gen, "first", .Terminal("", false, false)))
+  ts_must(self.t, "screen 1", true, "same terminal outlives the request")
+}
+
+test "terminal auto shares one requested screen or interrupt only after a live approved line, never more input" {
+  let p = computer_test_page()
+  for action in [link_core::ComputerTerminal::Screen, .Interrupt] {
+    let g = p.share()
+    let id = if action is .Screen { "read" } else { "break" }
+    let n = p.sent.length()
+    p.ev(.Asked(g, id, .Terminal(action)))
+    p.ev(.TerminalReady(g, id, p.permit(), p.permit()))
+    debug_assert(p.sent.length() == n + 1 && p.sent[n] is .Finish(_, _, .Failed) && p.local.length() == 0, "no implicit launch")
+    p.ev(.Finished(g, id, .Failed))
+    debug_assert(p.sent[n + 1] is .Stop(stopped) && stopped == g, "failed generation ends")
+  }
+  let g = p.share()
+  let life = p.permit()
+  p.launched(g, life)
+  for action in [link_core::ComputerTerminal::Screen, .Interrupt] {
+    let id = if action is .Screen { "show" } else { "pause" }
+    let n = p.sent.length()
+    let at = p.local.length()
+    p.ev(.Asked(g, id, .Terminal(action)))
+    debug_assert(p.sent.length() == n + 1 && p.sent[n] is .Allow(_, op) && op == id && p.local.length() == at, "recheck each request")
+    let one = p.permit()
+    p.ev(.TerminalReady(g, id, one, life))
+    guard p.local.length() == at + 1 && p.local[at] is .Terminal(_, op, sent, _, _) && op == id else { panic("wrong request") }
+    debug_assert((action is .Screen && sent is .Screen) || (action is .Interrupt && sent is .Interrupt), "can never turn into input")
+    (p.answer)(.Terminal(g, id, "screen 2", false, true))
+    p.t.run_for(200.0)
+    debug_assert(p.sent.length() == n + 2 && p.sent[n + 1] is .Finish(_, _, .Terminal("screen 2", false, true)), "one screen only")
+    p.ev(.Finished(g, id, .Terminal("", false, true)))
+  }
+  let n = p.sent.length()
+  p.propose(g, "more", "")
+  p.press(computer_decline())
+  p.ev(.Finished(g, "more", .Declined))
+  p.ev(.Asked(g, "first", .Terminal(.Line("replay"))))
+  debug_assert(!p.button(terminal_run()) && p.sent[n] is .Finish(_, "more", .Declined) && p.local.length() == 3, "new input needs a new approval")
+  p.propose(g, "later", "disabled when ended")
+  (p.answer)(.TerminalView(g, "end", true, false))
+  p.t.run_for(250.0)
+  debug_assert(p.button(computer_connect()) && !p.button(terminal_run()) && life.cancelled.load() == 1 &&
+    p.local[3] is .TerminalStop(_) && p.sent[n + 1] is .Stop(_), "an unapproved line cannot start a replacement")
+  p.end()
+}
+
+test "terminal and file grants cannot cross, receive chat input or accept invisible or oversized input" {
+  let p = computer_test_page()
+  let g = p.start()
+  p.ev(.Asked(g, "line", .Terminal(.Line("unreviewed"))))
+  p.ev(.TerminalReady(g, "line", p.permit(), p.permit()))
+  debug_assert(p.sent[1] is .Finish(_, "line", .Failed) && p.local.length() == 0 && !p.button(terminal_run()), "text-only")
+  p.press(computer_disconnect())
+  let b = Bytes::new(4097)
+  for i in 0..<b.length() { b[i] = 65 as Byte }
+  let invalid : Array[link_core::ComputerAction] = [
+    .ReadText, .SaveText("note.txt", "unused"), .CopyText("unused"),
+    .Terminal(.Line("\u{1b}[1m")), .Terminal(.Line("a\rb")), .Terminal(.Line("a\tb")),
+    .Terminal(.Line("a\u{0000}b")), .Terminal(.Line("a\u{202e}b")), .Terminal(.Line(" \n ")),
+    .Terminal(.Line(b.to_string())),
+  ]
+  for i, action in invalid {
+    let n = p.share()
+    let k = p.sent.length()
+    let id = "bad-\{i}"
+    p.ev(.Asked(n, id, action))
+    p.ev(.Ready(n, id, p.permit()))
+    p.ev(.TerminalReady(n, id, p.permit(), p.permit()))
+    debug_assert(p.sent.length() == k + 1 && p.sent[k] is .Finish(_, _, .Failed) &&
+      !p.button(computer_view()) && !p.button(terminal_run()) && p.local.length() == 0, "no effect for item \{i}")
+    p.ev(.Finished(n, id, .Failed))
+    debug_assert(p.sent[k + 1] is .Stop(stopped) && stopped == n && !p.button(terminal_stop()), "no reuse after failure")
+  }
+  debug_assert(p.t.clipboard_reads() == 0 && p.t.clipboard_writes() == 0 && p.t.pick_asks().length() == 0, "never touch files or clipboard")
+  p.end()
+}
+
+test "terminal checks both clocks on both permits, including revocation before a queued operation and its reply" {
+  for i in 0..<9 {
+    let p = computer_test_page()
+    let gen = p.share()
+    p.propose(gen, "id", "绿茶")
+    p.press(terminal_run())
+    let base = p.permit()
+    let invalid = match i % 3 {
+      0 => model::ComputerPermit::{ ..base, expires_at_ms: p.now.v }
+      1 => model::ComputerPermit::{ ..base, until_us: clock_monotonic_us() }
+      _ => base
+    }
+    if i < 6 && i % 3 == 2 { invalid.cancelled.store(1) }
+    let once = if i < 3 { invalid } else { p.permit() }
+    let life = if i >= 3 && i < 6 { invalid } else { p.permit() }
+    (p.tell)(.Computer(.TerminalReady(gen, "id", once, life)))
+    if i == 6 { (p.tell)(.Computer(.Stopped(gen, .Offline))) }
+    p.t.run_for(350.0)
+    if i < 7 {
+      for op in p.local { debug_assert(op is .TerminalStop(_), "no operation after revocation") }
+    } else {
+      debug_assert(p.local[0] is .Terminal(_, _, .Line(_), _, _), "authorized")
+      if i == 7 { once.cancelled.store(1) } else { life.cancelled.store(1) }
+      (p.answer)(.Terminal(gen, "id", "private result", false, false))
+      p.t.run_for(220.0)
+    }
+    debug_assert(!p.button(terminal_stop()) && p.sent.length() == (if i == 6 { 2 } else { 3 }), "no late send \{i}")
+    debug_assert(once.cancelled.load() == 1 && life.cancelled.load() == 1, "both permits retired \{i}")
+    for cmd in p.sent { debug_assert(!(cmd is .Finish(_, _, _)), "no result on revocation") }
+    p.end()
+  }
+}
+
+test "terminal local stop, Escape, window close, unmount, expiry and chat changes revoke in-flight work without an ack" {
+  for i in 0..<9 {
+    let p = computer_test_page()
+    let gen = p.share()
+    p.propose(gen, "cmd", "示例")
+    p.press(terminal_run())
+    let once = p.permit()
+    let life = p.permit()
+    p.ev(.TerminalReady(gen, "cmd", once, life))
+    (p.answer)(.TerminalView(gen, "only here", false, false))
+    p.t.run_for(240.0)
+    match i {
+      0 => p.press(terminal_stop())
+      1 => p.t.key(ui::key_escape)
+      2 => debug_assert(p.t.close_first_window(), "hide")
+      3 => p.t.dispose()
+      4 => (p.tell)(.HydrateClock(p.now.v + 900000L))
+      5 => (p.tell)(.SelectChannel(p.snap.onboarding.channels[1].channel_id))
+      6 => (p.tell)(.WsConnectionState(false))
+      7 => (p.tell)(.LinkDisconnected(p.snap.links[1].channel_id, p.snap.links[1].link_id))
+      _ => (p.tell)(.HydrateAccount("other@example.com", "other", 0L, true, true))
+    }
+    if i >= 4 { p.t.run_for(220.0) }
+    debug_assert(life.cancelled.load() == 1 && once.cancelled.load() == 1, "synchronous revoke \{i}")
+    debug_assert(p.local.length() == 2 && p.local[1] is .TerminalStop(n) && n == gen &&
+      p.sent.length() == 3 && p.sent[2] is .Stop(_), "local and remote stop once \{i}")
+    if i != 3 {
+      (p.answer)(.Terminal(gen, "cmd", "not for this chat", false, false))
+      (p.answer)(.TerminalView(gen, "late view", false, false))
+      p.t.run_for(440.0)
+      debug_assert(!p.button(terminal_stop()) && !ts_shows(p.t, "only here") && !ts_shows(p.t, "late view") && p.sent.length() == 3, "clear panel")
+      p.t.dispose()
+    }
+    p.worker.close()
+    p.files.close()
+    set_language("zh")
+  }
+}
+
+fn terminal_fixture(bytes : Int, every : Int, tail : String) -> String {
+  let b = Bytes::new(bytes - tail.length())
+  for i in 0..<b.length() { b[i] = (if every > 0 && i % every == every - 1 { 10 } else { 97 + i % 26 }) as Byte }
+  b.to_string() + tail
+}
+
+test "terminal fits all five languages at desktop minimum and gates Run on the displayed end of a full 4096 byte proposal" {
+  for language in ["zh", "zh-TW", "en", "ja", "ko"] {
+    let p = computer_test_page(platform=3, language~, width=720.0, height=520.0, dark=true)
+    let gen = p.share()
+    let tail = "END-41 中文 👩‍💻"
+    let line = terminal_fixture(4096, if language == "zh" || language == "ja" { 0 } else { 32 }, tail)
+    p.propose(gen, "long", line)
+    let run = p.t.get(view::Role::Button, label=terminal_run())
+    let decline = p.t.get(view::Role::Button, label=computer_decline()).rect
+    let stop = p.t.get(view::Role::Button, label=terminal_stop()).rect
+    let review = p.t.get(view::Role::Group, label=terminal_input()).rect
+    debug_assert(run.disabled && review.3 >= 34.0 && review.1 > stop.1 && review.1 + review.3 < decline.1, "preview with controls in \{language}")
+    p.t.tap(run.rect.0 + run.rect.2 / 2.0, run.rect.1 + run.rect.3 / 2.0)
+    p.t.run_for(200.0)
+    debug_assert(p.sent.length() == 1, "unseen input cannot be run")
+    p.t.wheel(review.0 + review.2 / 2.0, review.1 + review.3 / 2.0, 500000.0)
+    p.t.run_for(700.0)
+    let end = computer_text_edges(p.t, line)
+    debug_assert(end.0 < 0.0 && end.1 <= decline.1 && end.1 > review.1, "end above the buttons")
+    debug_assert(decline == p.t.get(view::Role::Button, label=computer_decline()).rect &&
+      stop == p.t.get(view::Role::Button, label=terminal_stop()).rect, "refusal never scrolls away")
+    debug_assert(!p.t.get(view::Role::Button, label=terminal_run()).disabled, "run after review")
+    p.press(terminal_run())
+    p.ev(.TerminalReady(gen, "long", p.permit(), p.permit()))
+    debug_assert(p.local.length() == 1 && p.local[0] is .Terminal(_, _, .Line(exact), _, _) && exact == line, "no rewriting")
+    let screen = terminal_fixture(16384, if language == "zh" { 0 } else { 27 }, "END-86 最后一行 🎉")
+    (p.answer)(.TerminalView(gen, screen, false, true))
+    p.t.run_for(300.0)
+    let area = p.t.get(view::Role::Group, label=terminal_picture()).rect
+    p.t.wheel(area.0 + area.2 / 2.0, area.1 + area.3 / 2.0, 500000.0)
+    p.t.run_for(700.0)
+    let mut visible = false
+    for run in p.t.text_runs() {
+      if run.text.ends_with("🎉") && run.top >= area.1 && run.bottom <= area.1 + area.3 + 1.0 { visible = true }
+    }
+    debug_assert(visible && p.sent.length() == 2, "the 16 KiB screen actually draws its last glyph in \{language}")
+    p.press(terminal_stop())
+    p.end()
+  }
+}
+
+test "terminal lets a menu or a confirmation take Escape first and leaves modified keys and the composer alone" {
+  let p = computer_test_page()
+  let g = p.share()
+  let life = p.permit()
+  p.launched(g, life)
+  p.propose(g, "reply", "私密回复")
+  let n = p.sent.length()
+  p.t.key(ui::key_escape, mods=ui::mod_ctrl)
+  p.t.run_for(200.0)
+  debug_assert(p.button(terminal_run()) && life.cancelled.load() == 0, "modified Escape")
+  p.press(say_more())
+  debug_assert(p.t.get(view::Role::Menu, label=say_more()).focused, "menu is on top")
+  p.t.key(ui::key_escape)
+  p.t.run_for(400.0)
+  debug_assert(p.button(terminal_run()) && p.t.all(view::Role::Menu, label=say_more()).length() == 0, "only the menu closes")
+  p.press(say_more())
+  p.t.click(view::Role::MenuItem, label=model::say_remove_who(lang(), link_pill_label(p.snap.links[0])))
+  p.t.run_for(420.0)
+  debug_assert(p.t.find(say_cancel()) is Some(_), "confirmation is on top")
+  p.t.key(ui::key_escape)
+  p.t.run_for(400.0)
+  debug_assert(p.t.find(say_cancel()) is None && p.button(terminal_run()) && life.cancelled.load() == 0, "only the dialog closes")
+  let public = "聊天里的文字"
+  p.t.type_text(public)
+  p.t.run_for(200.0)
+  debug_assert(p.t.field_words() == public, "chat keeps the keys")
+  p.t.key_named("enter")
+  p.t.run_for(400.0)
+  let mut sent = 0
+  for c in p.chat {
+    if c is .SendMessage(_, _, words) {
+      debug_assert(words == public, "no input or screen in the chat")
+      sent = sent + 1
+    }
+  }
+  debug_assert(sent == 1 && p.sent.length() == n && p.local.length() == 1 && p.button(terminal_run()), "chat cannot approve")
+  p.t.key(ui::key_escape)
+  debug_assert(life.cancelled.load() == 1 && p.sent[n] is .Stop(_), "the panel takes the next Escape")
+  p.end()
+}
+
+test "terminal rechecking locks this review and a second click cannot run the following input" {
+  let p = computer_test_page()
+  let g = p.share()
+  p.propose(g, "first", "第一行")
+  let button = fn() { p.t.get(view::Role::Button, label=terminal_run()) }
+  let rect = button().rect
+  let tap = fn() { p.t.tap(rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0) }
+  tap()
+  p.t.run_for(35.0)
+  debug_assert(button().disabled && p.t.get(view::Role::Button, label=computer_decline()).disabled, "rechecking")
+  tap()
+  let life = p.permit()
+  (p.tell)(.Computer(.TerminalReady(g, "first", p.permit(), life)))
+  p.t.run_for(45.0)
+  debug_assert(button().rect == rect && button().disabled && p.sent.length() == 2 && p.local.length() == 1, "stable during launch")
+  (p.answer)(.Terminal(g, "first", "first screen", false, false))
+  p.t.run_for(35.0)
+  (p.tell)(.Computer(.Finished(g, "first", .Terminal("", false, false))))
+  (p.tell)(.Computer(.Asked(g, "second", .Terminal(.Line("第二行")))))
+  p.t.run_for(55.0)
+  debug_assert(button().disabled && ts_shows(p.t, "第二行"), "fresh input shown but not armed by a double click")
+  tap()
+  p.t.run_for(ui::double_click_ms)
+  debug_assert(!button().disabled && p.sent.length() == 3 && p.local.length() == 1, "still awaiting another decision")
+  p.press(terminal_run())
+  debug_assert(p.sent.length() == 4 && p.sent[3] is .Allow(_, "second"), "a separate press")
+  p.end()
+}
+
+test "terminal worker failure or an invalid screen clears locally once and never retries or reports success" {
+  for i in 0..<4 {
+    let p = computer_test_page()
+    let g = p.share()
+    let life = p.permit()
+    let once = p.permit()
+    p.propose(g, "cmd", "操作")
+    p.press(terminal_run())
+    p.ev(.TerminalReady(g, "cmd", once, life))
+    (p.answer)(.TerminalView(g, "local only", false, false))
+    p.t.run_for(200.0)
+    match i {
+      0 => (p.answer)(.Failed(g, "cmd"))
+      1 => (p.answer)(.Terminal(g, "cmd", "unsafe\u{1b}[m", false, false))
+      2 => (p.answer)(.Terminal(g, "cmd", terminal_fixture(16385, 0, "oversize"), false, true))
+      _ => (p.answer)(.Terminal(g, "cmd", "hidden\u{0000}text", true, false))
+    }
+    p.t.run_for(230.0)
+    debug_assert(p.local.length() == 2 && p.local[1] is .TerminalStop(_) && p.sent.length() == 3 &&
+      p.sent[2] is .Finish(_, "cmd", .Failed) && !ts_shows(p.t, "local only"), "no private data or retry")
+    ts_must(p.t, terminal_failed_notice(), true, "explain the uncertain outcome")
+    (p.answer)(.Failed(g, "cmd"))
+    (p.answer)(.Terminal(g, "cmd", "discard", false, false))
+    (p.answer)(.TerminalView(g, "discard", true, false))
+    p.ev(.Asked(g, "again", .Terminal(.Line("repeat"))))
+    debug_assert(p.sent.length() == 3 && !p.button(terminal_run()) && !ts_shows(p.t, "discard"), "no stale output")
+    life.cancelled.store(1)
+    p.ev(.Finished(g, "cmd", .Failed))
+    p.ev(.Stopped(g, .Failed))
+    debug_assert(p.local.length() == 2 && p.sent.length() == 4 && p.sent[3] is .Stop(_) &&
+      !p.button(terminal_stop()) && !ts_shows(p.t, terminal_ended()), "no second stop or misleading success")
+    p.end()
+  }
+}
+
+test "terminal exit waits for the exact receipt even when a local final view follows a live screen" {
+  for i in 0..<3 {
+    let p = computer_test_page()
+    let g = p.share()
+    let life = p.permit()
+    let once = p.permit()
+    p.propose(g, "closing", "结束")
+    p.press(terminal_run())
+    p.ev(.TerminalReady(g, "closing", once, life))
+    let ended = i == 0
+    (p.answer)(.Terminal(g, "closing", "one screen", ended, true))
+    (p.answer)(.TerminalView(g, "local final", true, false))
+    p.t.run_for(240.0)
+    debug_assert(p.sent.length() == 3 && p.sent[2] is .Finish(_, "closing", .Terminal("one screen", flag, true)) &&
+      flag == ended && p.t.get(view::Role::Button, label=terminal_interrupt()).disabled, "one exact result, no more effects")
+    p.ev(.Finished(g, "other", .Terminal("", ended, true)))
+    p.ev(.Finished(g, "closing", .Terminal("", !ended, true)))
+    p.ev(.Finished(g, "closing", .Terminal("", ended, false)))
+    p.ev(.Finished(g, "closing", .Terminal("not an ack", ended, true)))
+    p.ev(.Asked(g, "new", .Terminal(.Line("new input"))))
+    debug_assert(p.sent.length() == 3 && p.local.length() == 1 && !p.button(terminal_run()) && p.button(terminal_stop()), "no replacement")
+    if i == 2 { p.press(terminal_stop()) }
+    once.cancelled.store(1)
+    if ended { life.cancelled.store(1) }
+    (p.answer)(.TerminalView(g, "late", true, false))
+    p.ev(.Finished(g, "closing", .Terminal("", ended, true)))
+    p.ev(.Stopped(g, .ByMe))
+    debug_assert(p.sent.length() == 4 && p.sent[3] is .Stop(_) && p.local.length() == 2 &&
+      p.local[1] is .TerminalStop(_) && life.cancelled.load() == 1 && p.button(computer_connect()), "one stop after the receipt or local cancellation")
+    p.end()
+  }
+}
+
+test "terminal exit while idle revokes before a new connection and ignores previous input and screens" {
+  let p = computer_test_page()
+  let old = p.share()
+  let life = p.permit()
+  p.launched(old, life)
+  (p.answer)(.TerminalView(old, "ended", true, false))
+  p.t.run_for(380.0)
+  debug_assert(life.cancelled.load() == 1 && p.local.length() == 2 && p.sent.length() == 4 && p.sent[3] is .Stop(_), "no outstanding receipt")
+  let gen = p.share(mine=true)
+  debug_assert(gen > old, "new offer")
+  let n = p.sent.length()
+  (p.tell)(.HydrateMessage(model::ChatMessage::{ ..p.snap.messages[0], seq: 185L, body: "terminal request: example" }))
+  p.ev(.Asked(old, "previous", .Terminal(.Line("stale input"))))
+  p.ev(.TerminalReady(old, "first", p.permit(), life))
+  (p.answer)(.TerminalView(old, "old terminal", false, false))
+  (p.answer)(.Terminal(old, "first", "old reply", false, false))
+  p.ev(.Stopped(old, .Failed))
+  debug_assert(p.sent.length() == n && p.local.length() == 2 && !p.button(terminal_run()) &&
+    !ts_shows(p.t, "old terminal") && !ts_shows(p.t, "stale input"), "unrelated chat and old callbacks have no authority")
+  p.propose(gen, "first", "新输入")
+  p.press(computer_decline())
+  p.ev(.Finished(gen, "first", .Declined))
+  p.propose(gen, "another", "另一次")
+  debug_assert(p.local.length() == 2 && p.sent[n] is .Finish(_, "first", .Declined), "decline leaves a fresh review possible")
+  p.end()
+}
+
+fn terminal_rows(last : Int) -> String {
+  let lines : Array[String] = []
+  for i in (last - 23).max(1)..<(last + 1) { lines.push("row \{i}  检查进度") }
+  lines.join("\n")
+}
+
+test "terminal follows 24 rows through append and scroll, pauses for reading and resumes only back at the foot" {
+  for win in [true, false] {
+    let p = computer_test_page(platform=if win { 3 } else { 0 }, width=if win { 720.0 } else { 1080.0 },
+      height=if win { 520.0 } else { 720.0 }, dark=win)
+    let g = p.share()
+    p.launched(g, p.permit())
+    let area = fn() { p.t.get(view::Role::Group, label=terminal_picture()).rect }
+    let frame = fn(last : Int, bottom : Bool) {
+      (p.answer)(.TerminalView(g, terminal_rows(last), false, last > 24))
+      p.t.run_for(130.0)
+      let rect = area()
+      let mut seen = false
+      for r in p.t.text_runs() {
+        if r.text.ends_with("row \{last}  检查进度") && r.top >= rect.1 - 0.5 && r.bottom <= rect.1 + rect.3 + 0.5 {
+          seen = true
+        }
+      }
+      debug_assert(seen == bottom, "last row \{last}, following \{bottom}, Windows \{win}")
+    }
+    let wheel = fn(by : Double) {
+      let rect = area()
+      p.t.wheel(rect.0 + rect.2 / 2.0, rect.1 + rect.3 / 2.0, by)
+      p.t.run_for(700.0)
+    }
+    frame(6, true)
+    frame(22, true)
+    frame(24, true)
+    frame(25, true)
+    wheel(-2000.0)
+    frame(26, false)
+    frame(27, false)
+    p.propose(g, "response", "y")
+    frame(28, false)
+    wheel(2000.0)
+    frame(29, true)
+    p.press(computer_decline())
+    p.ev(.Finished(g, "response", .Declined))
+    frame(30, true)
+    frame(8, true)
+    frame(24, true)
+    debug_assert(p.sent.length() == 4 && p.local.length() == 1, "following never shares a screen")
+    p.end()
+  }
+}
