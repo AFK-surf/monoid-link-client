@@ -214,9 +214,11 @@ export default {
       pathname === "/join" ||
       pathname.endsWith(".html") ||
       (assetResp.headers.get("content-type") || "").toLowerCase().includes("text/html");
+    // `no-transform`: Cloudflare puts its analytics script into the pages of a zone otherwise. The policy above keeps it
+    // from running, but the page is to have nothing in it that was not built.
     return withSecurityHeaders(
       assetResp,
-      isHtml ? [["Cache-Control", "public, max-age=0, must-revalidate"]] : undefined,
+      isHtml ? [["Cache-Control", "public, max-age=0, must-revalidate, no-transform"]] : undefined,
     );
   },
 };
