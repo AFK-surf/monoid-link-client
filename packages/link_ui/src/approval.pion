@@ -1,0 +1,509 @@
+// A device new to the account is let in by one that is in it already. Both show the same six digits; the person compares
+// them, says yes on the old device, and then says so on the new one too: nothing goes on by itself.
+//
+// The runtime does the asking and tells each phase (`Ev::DeviceApprovalUpdated`); nothing here asks how it stands.
+
+import "desktop_tokens"
+import "desktop_ui"
+import "link_core"
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// How long what is asked stands before a press on it counts: it comes up by itself, maybe under a pointer on its way
+/// to something else.
+let asked_ms : Double = 600.0
+
+struct ApprovalFlow {
+  /// This device asks to be let in.
+  mine : signals::Signal[DeviceApprovalPhase]
+  /// Another device asks this one.
+  theirs : signals::Signal[DeviceApprovalPhase]
+  /// A yes was pressed, and nothing was heard of it yet.
+  going : signals::Signal[Bool]
+  /// The person said on the new device that the digits are not the same.
+  differs : signals::Signal[Bool]
+  /// It was after the other device had said yes.
+  late : signals::Signal[Bool]
+  /// The network is gone in the middle of it: it goes on once it is back.
+  off : signals::Signal[Bool]
+  /// The recovery code is written instead. Once it is not any more, the asking begins by itself (`follow_approval`).
+  by_code : signals::Signal[Bool]
+  /// Another device waits to be shown, for when no other sheet is up.
+  waits : signals::Signal[Bool]
+  /// What came of another device while a warning was still up: shown once that is answered.
+  after : signals::Signal[DeviceApprovalPhase]
+  /// What the sheet said as the warning came: a phone's goes down with it, under the warning's own.
+  before : signals::Ref[DeviceApprovalPhase]
+}
+
+fn ApprovalFlow::new() -> ApprovalFlow {
+  ApprovalFlow::{
+    mine: signals::signal(DeviceApprovalPhase::Idle),
+    theirs: signals::signal(DeviceApprovalPhase::Idle),
+    going: signals::signal(false),
+    differs: signals::signal(false),
+    late: signals::signal(false),
+    off: signals::signal(false),
+    by_code: signals::signal(false),
+    waits: signals::signal(false),
+    after: signals::signal(DeviceApprovalPhase::Idle),
+    before: signals::ref_new(DeviceApprovalPhase::Idle),
+  }
+}
+
+fn ApprovalFlow::reset(self : ApprovalFlow) -> Unit {
+  self.mine.set(DeviceApprovalPhase::Idle)
+  self.theirs.set(DeviceApprovalPhase::Idle)
+  self.going.set(false)
+  self.differs.set(false)
+  self.late.set(false)
+  self.off.set(false)
+  self.by_code.set(false)
+  self.waits.set(false)
+  self.after.set(DeviceApprovalPhase::Idle)
+}
+
+/// Whether what the sheet says must not go before the person pressed that they know: a device that may not be theirs can
+/// read the chats already, or it is not known whether it can.
+fn DeviceApprovalPhase::warns(self : DeviceApprovalPhase) -> Bool {
+  match self {
+    DeviceApprovalPhase::Failed(DeviceApprovalFailReason::DigitsDifferAfterApprove) | DeviceApprovalPhase::Failed(DeviceApprovalFailReason::MaybeAdded) | DeviceApprovalPhase::Failed(DeviceApprovalFailReason::Added) => true
+    _ => false
+  }
+}
+
+fn ApprovalFlow::warns(self : ApprovalFlow) -> Bool { self.theirs.get().warns() }
+
+/// What the sheet everything else of it is said in is about, where the warning has one of its own.
+fn ApprovalFlow::beside_warning(self : ApprovalFlow) -> DeviceApprovalPhase { if self.warns() { self.before.v } else { self.theirs.get() } }
+
+/// Whether the sheet up is that warning.
+fn LinkFlow::warning_up(self : LinkFlow) -> Bool {
+  self.sheet.get() == ActiveSheet::DeviceApproval && self.approval.warns()
+}
+
+/// The person pressed that they know: what came meanwhile is next.
+fn LinkFlow::warning_known(self : LinkFlow) -> Unit {
+  let a = self.approval
+  let after = a.after.untracked()
+  a.after.set(DeviceApprovalPhase::Idle)
+  a.theirs.set(DeviceApprovalPhase::Idle)
+  (self.close)()
+  if after != DeviceApprovalPhase::Idle { self.on_approval(DeviceApprovalRole::OldDevice, after) }
+}
+
+/// Whether a request of this device is under way.
+fn DeviceApprovalPhase::runs(self : DeviceApprovalPhase) -> Bool {
+  match self {
+    DeviceApprovalPhase::Idle | DeviceApprovalPhase::Done(_) | DeviceApprovalPhase::Failed(_) => false
+    _ => true
+  }
+}
+
+/// What this device goes by on the other one.
+fn this_device(desk : Bool, android : Bool, platform : String) -> String {
+  if !desk {
+    if android { "Android" } else { "iPhone" }
+  } else if platform.contains("win") {
+    "Windows"
+  } else if platform.contains("linux") {
+    "Linux"
+  } else {
+    "Mac"
+  }
+}
+
+/// A device's name as it is shown (`""`: it has none worth saying).
+fn device_called(label : String) -> String {
+  let name = label.trim().to_string()
+  match name {
+    "" | "New device" | "monoid.link native app" | "monoid.link recovered device" => ""
+    "Android" => say_android_phone()
+    "Windows" | "Linux" => say_os_computer(name)
+    _ => name
+  }
+}
+
+/// Asks to be let in.
+fn LinkFlow::ask_in(self : LinkFlow) -> Unit {
+  let a = self.approval
+  a.reset()
+  self.worker.send(Cmd::StartNewDeviceApproval(self.device))
+}
+
+/// The person says so of the digits: this device keeps nothing of it.
+fn LinkFlow::digits_differ(self : LinkFlow, late : Bool) -> Unit {
+  self.approval.late.set(late)
+  self.approval.differs.set(true)
+  self.worker.send(Cmd::CancelDeviceApproval(true))
+}
+
+/// The code is written instead: what was asked for is withdrawn.
+fn LinkFlow::ask_by_code(self : LinkFlow) -> Unit {
+  let was = self.approval.mine.untracked()
+  self.approval.reset()
+  self.approval.by_code.set(true)
+  if was.runs() { self.worker.send(Cmd::CancelDeviceApproval(false)) }
+}
+
+/// The person signed in again after their sign-in ran out here.
+fn LinkFlow::signed_in_again(self : LinkFlow) -> Unit {
+  if self.approval.mine.untracked() == DeviceApprovalPhase::Failed(DeviceApprovalFailReason::SignedOut) { self.ask_in() }
+}
+
+fn LinkFlow::on_approval(self : LinkFlow, role : DeviceApprovalRole, phase : DeviceApprovalPhase) -> Unit {
+  let a = self.approval
+  match role {
+    DeviceApprovalRole::NewDevice => {
+      if a.by_code.untracked() { return () }
+      a.going.set(false)
+      match phase {
+        DeviceApprovalPhase::Failed(DeviceApprovalFailReason::Offline) if a.mine.untracked().runs() => a.off.set(true)
+        _ => {
+          a.off.set(false)
+          a.mine.set(phase)
+        }
+      }
+    }
+    DeviceApprovalRole::OldDevice => {
+      let up = self.sheet.untracked() == ActiveSheet::DeviceApproval
+      let now = a.theirs.untracked()
+      if now == DeviceApprovalPhase::Failed(DeviceApprovalFailReason::MaybeAdded) && phase is DeviceApprovalPhase::Failed(_) && a.after.untracked() == DeviceApprovalPhase::Idle {
+        // (now it is known: said in the same place)
+        a.theirs.set(phase)
+        return ()
+      }
+      if now.warns() {
+        a.after.set(if phase == a.theirs.untracked() { DeviceApprovalPhase::Idle } else { phase })
+        return ()
+      }
+      a.going.set(false)
+      match phase {
+        DeviceApprovalPhase::ShowingSas(_, _, _, _) => {
+          a.theirs.set(phase)
+          if !up { a.waits.set(true) }
+        }
+        DeviceApprovalPhase::Idle => {
+          a.waits.set(false)
+          a.theirs.set(phase)
+          if up {
+            (self.close)()
+            (self.say)(say_ap_withdrawn())
+          }
+        }
+        _ => {
+          // (put away as the chats went over, which went on: how that ended is told; and that the digits were not the
+          // same is told whatever is up, for a yes was said to them)
+          a.before.v = a.theirs.untracked()
+          let went = a.theirs.untracked() is DeviceApprovalPhase::Transferring(_, _, _)
+          let sent = !up && (went || phase == DeviceApprovalPhase::Failed(DeviceApprovalFailReason::DigitsDiffer) || phase.warns())
+          if !phase.runs() { a.waits.set(false) }
+          a.theirs.set(if up || sent || phase.runs() { phase } else { DeviceApprovalPhase::Idle })
+          match phase {
+            DeviceApprovalPhase::Done(_) if sent => (self.say)(say_ap_let_in())
+            DeviceApprovalPhase::Failed(_) if sent => a.waits.set(true)
+            // (else nobody saw it asked: there is nothing to say of how it ended)
+            _ => ()
+          }
+        }
+      }
+    }
+    DeviceApprovalRole::None => ()
+  }
+}
+
+/// The app this page is in, as people call it.
+fn LinkFlow::app_called(self : LinkFlow) -> String {
+  match self.host { Some(h) if h.embedded_in_monoid => "Monoid"; _ => "monoid.link" }
+}
+
+/// Lives as long as `root`.
+fn LinkFlow::follow_approval(self : LinkFlow, root : view::View) -> Unit {
+  let a = self.approval
+  root.reacts(fn() {
+    let ob = self.page.now().onboarding
+    ob.account_signed_in && ob.needs_device_recovery && !ob.history_recovery_pending && !a.by_code.get()
+  }, fn(needs : Bool) { if needs { self.ask_in() } })
+  root.reacts(fn() { a.waits.get() && self.sheet.get() == ActiveSheet::None }, fn(now : Bool) {
+    if now {
+      a.waits.set(false)
+      (self.open)(ActiveSheet::DeviceApproval)
+    }
+  })
+  root.reacts(fn() { is_offline(self.page.now()) }, fn(off : Bool) { if !off { a.off.set(false) } }, at_start=false)
+  // (closed with nothing said is a no, for this once)
+  root.reacts(fn() { self.sheet.get() == ActiveSheet::DeviceApproval }, fn(up : Bool) {
+    if up { return () }
+    match a.theirs.untracked() {
+      DeviceApprovalPhase::ShowingSas(id, _, _, _) if !a.waits.untracked() && !a.going.untracked() => {
+        a.theirs.set(DeviceApprovalPhase::Idle)
+        self.worker.send(Cmd::RejectDeviceApproval(id, false))
+      }
+      _ if signals::untracked(fn() { a.warns() }) => a.waits.set(true)
+      _ => ()
+    }
+  }, at_start=false)
+}
+
+/// What the page of a device not let in yet is about.
+#derive(Eq)
+enum WayIn {
+  Code
+  /// The digits (`""`: not known yet), and the name of the device that has them too.
+  Compare(String, String)
+  /// The old device said yes: the person says so here too.
+  Enter(String, String)
+  /// The chats come over: how far.
+  Coming(String)
+  /// The person said the digits are not the same. `true`: only after the other device had said yes.
+  Differs(Bool)
+  Failed(DeviceApprovalFailReason)
+}
+
+/// `again`: the account is back and its chats are not, which the code alone puts right.
+fn ApprovalFlow::way_in(self : ApprovalFlow, again : Bool) -> WayIn {
+  if again || self.by_code.get() { return WayIn::Code }
+  if self.differs.get() { return WayIn::Differs(self.late.get()) }
+  match self.mine.get() {
+    DeviceApprovalPhase::ShowingSas(_, name, sas, _) => WayIn::Compare(sas, device_called(name))
+    DeviceApprovalPhase::AwaitingNewConfirm(id, sas, _) => WayIn::Enter(id, sas)
+    DeviceApprovalPhase::Transferring(id, _, _) => WayIn::Coming(id)
+    DeviceApprovalPhase::Done(id) => WayIn::Coming(id)
+    DeviceApprovalPhase::Failed(why) => WayIn::Failed(why)
+    _ => WayIn::Compare("", "")
+  }
+}
+
+fn WayIn::title(self : WayIn, again : Bool) -> String {
+  match self {
+    WayIn::Code => recovery_title(again)
+    WayIn::Compare(_, _) => say_ap_title()
+    WayIn::Enter(_, _) | WayIn::Coming(_) => say_ap_same()
+    WayIn::Differs(_) => say_ap_differ()
+    WayIn::Failed(why) => why.title()
+  }
+}
+
+/// The six digits, large, in two threes. `""`: their places, empty.
+fn sas_digits(parent : view::View, desk : Bool, sas : String) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let between = if desk { 6.0 } else { 5.0 }
+    let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(2.0 * between + 8.0))
+      .says(view::Live::Is(Some(view::said(view::Role::Text, label=if sas == "" { say_ap_no_digits() } else { say_ap_digits(sas) }))))
+    // (three over three in a window too narrow for six: a digit cut short cannot be compared)
+    if desk { let _ = row.wraps(view::Live::Is(Some(between))) }
+    let cps = link_core::text_cps(sas)
+    for half in 0..<2 {
+      let _ = row.box(fn(three : view::View) -> Unit {
+        let _ = three.row(view::Live::Is(true)).shrink(view::Live::Is(if desk { 0.0 } else { 1.0 })).gap(view::Live::Is(between))
+        for at in 0..<3 {
+          let i = half * 3 + at
+          let _ = three.box(fn(cell : view::View) -> Unit {
+            let _ = cell.width(view::Live::Is(Some(if desk { 44.0 } else { 46.0 }))).height(view::Live::Is(Some(58.0))).shrink(view::Live::Is(1.0)).center()
+              .corners(view::Live::Is(Some((12.0, 12.0, 12.0, 12.0))))
+              // (a wash of the ink: on a computer it stands on a card and in a dialog, which are not one colour)
+              .ground(view::Live::By(fn() { if desk { (desktop_tokens::theme(cell).ink & 0xFFFFFF00L) | 0x16L } else { mobile_tokens::theme(cell).pill } }))
+            if i < cps.length() {
+              let one = sas.slice(i, i + 1).to_string()
+              let _ = side_words(cell, desk, fn() { one }, 30.0, 600, 36.0, fn(t) { t.ink }, tabular=true).says(view::Live::Is(None))
+            }
+          })
+        }
+      })
+    }
+  })
+}
+
+/// The card of a device not let in yet, but for the one the code is written in. `on_login`: signs in again.
+fn approval_card(parent : view::View, desk : Bool, flow : LinkFlow, way : WayIn, on_login : () -> Unit, on_logout : Option[() -> Unit], min_hit~ : Double = 0.0) -> Unit {
+  let a = flow.approval
+  let by_code = fn() { flow.ask_by_code() }
+  let _ = lone_box(parent, desk, fn(card : view::View) -> Unit {
+    let digits = fn(sas : String) -> Unit {
+      let _ = card.box(fn(at : view::View) -> Unit {
+        let _ = at.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((lone_in, 6.0, lone_in, 14.0)))
+        sas_digits(at, desk, sas)
+      })
+    }
+    let off = fn() -> Bool { a.off.get() || is_offline(flow.page.now()) }
+    match way {
+      WayIn::Compare(sas, name) => {
+        way_words(card, desk, say_ap_where(name), false)
+        digits(sas)
+        card.switch_by(off, fn(card : view::View, off : Bool) -> Unit {
+          let _ = side_words(card, desk, fn() { if off { say_ap_off() } else if sas == "" { say_ap_waits() } else { say_ap_waits_yes() } }, if desk { 13.0 } else { 15.0 }, 400, if desk { 20.0 } else { 21.0 }, fn(t) { t.ink3 }, wrap=true, even=true)
+            .margin(view::Live::Is((lone_in + 4.0, 0.0, lone_in + 4.0, if sas == "" { lone_in + 2.0 } else { 10.0 })))
+        }, contents=true)
+        // (no key went over yet: that waits for the yes on the other device)
+        if sas != "" {
+          way_acts(card, desk, fn(act : view::View) -> Unit {
+            way_button(act, desk, say_ap_differ, false, false, fn() { flow.digits_differ(false) }, min_hit)
+          })
+        }
+      }
+      WayIn::Enter(id, sas) => {
+        way_words(card, desk, say_ap_both_same(), false)
+        digits(sas)
+        card.switch_by(off, fn(card : view::View, off : Bool) -> Unit {
+          if off {
+            let _ = side_words(card, desk, say_ap_press_again, if desk { 13.0 } else { 15.0 }, 400, if desk { 20.0 } else { 21.0 }, fn(t) { t.ink3 }, wrap=true, even=true)
+              .margin(view::Live::Is((lone_in + 4.0, 0.0, lone_in + 4.0, 10.0)))
+          }
+        }, contents=true)
+        // (it comes by itself, where the finger may be on its way to what stood here)
+        let ready = signals::ref_new(false)
+        let _ = ui::after(card, asked_ms, fn() { ready.v = true })
+        way_acts(card, desk, fn(act : view::View) -> Unit {
+          act.switch_by(fn() { a.going.get() }, fn(act : view::View, going : Bool) -> Unit {
+            way_button(act, desk, fn() { if going { say_ap_entering() } else { say_ap_enter() } }, true, going, fn() {
+              if !ready.v { return () }
+              a.off.set(false)
+              a.going.set(true)
+              flow.worker.send(Cmd::ConfirmNewDeviceEnterChat(id))
+            }, min_hit)
+            if !going { way_button(act, desk, say_ap_differ, false, false, fn() { flow.digits_differ(true) }, min_hit) }
+          }, contents=true)
+        })
+      }
+      WayIn::Coming(_) => {
+        way_words(card, desk, say_ap_coming(), false)
+        way_acts(card, desk, fn(act : view::View) -> Unit { way_button(act, desk, say_ap_entering, true, true, fn() { () }, min_hit) })
+      }
+      WayIn::Differs(late) => {
+        way_words(card, desk, if late { say_ap_not_entered() } else { say_ap_differ_stop() }, false)
+        way_acts(card, desk, fn(act : view::View) -> Unit {
+          way_button(act, desk, say_ap_again, true, false, fn() { flow.ask_in() }, min_hit)
+          way_button(act, desk, say_use_code, false, false, by_code, min_hit)
+        })
+      }
+      WayIn::Failed(why) => {
+        way_words(card, desk, why.words(true), false)
+        // (asking again would be refused again, where it was asked too often or by one they said no to)
+        let code_only = why == DeviceApprovalFailReason::Blocked || why == DeviceApprovalFailReason::RateLimited
+        way_acts(card, desk, fn(act : view::View) -> Unit {
+          if code_only {
+            way_button(act, desk, say_use_code, true, false, by_code, min_hit)
+            return ()
+          }
+          if why == DeviceApprovalFailReason::SignedOut {
+            way_button(act, desk, say_sign_in_again, true, false, on_login, min_hit)
+          } else {
+            way_button(act, desk, say_ap_again, true, false, fn() { flow.ask_in() }, min_hit)
+          }
+          way_button(act, desk, say_use_code, false, false, by_code, min_hit)
+        })
+      }
+      WayIn::Code => ()
+    }
+  })
+  match way {
+    WayIn::Compare(_, _) => under_way(parent, desk, say_ap_no_device(), by_code, min_hit)
+    _ => ()
+  }
+  match way { WayIn::Coming(_) => (); _ => way_out(parent, desk, on_logout, min_hit) }
+}
+
+/// Small under a card: another way to the same.
+fn under_way(parent : view::View, desk : Bool, words : String, on_press : () -> Unit, min_hit : Double) -> Unit {
+  if desk {
+    let _ = desktop_ui::Button(parent, label=fn() { words }, kind=desktop_ui::ButtonKind::Ghost, size=desktop_ui::ButtonSize::S, on_press=on_press).margin(view::Live::Is((0.0, 12.0, 0.0, 0.0)))
+  } else {
+    let _ = mobile_ui::Button(parent, label=fn() { words }, kind=mobile_ui::ButtonKind::Text, style=beside_look(), size=mobile_ui::ButtonSize::S, fill=true, on_press=on_press)
+      .min_height(view::Live::Is(Some(min_hit)))
+      .margin(view::Live::Is((0.0, 8.0, 0.0, 0.0)))
+  }
+}
+
+/// What stands over the sheet another device's asking comes up in.
+fn DeviceApprovalPhase::sheet_title(self : DeviceApprovalPhase) -> String {
+  match self {
+    DeviceApprovalPhase::ShowingSas(_, name, _, _) => say_ap_ask(device_called(name))
+    DeviceApprovalPhase::Transferring(_, _, _) => say_ap_sending()
+    DeviceApprovalPhase::Done(_) => say_ap_let_in()
+    DeviceApprovalPhase::Failed(DeviceApprovalFailReason::Expired) => DeviceApprovalFailReason::Expired.title()
+    DeviceApprovalPhase::Failed(DeviceApprovalFailReason::DigitsDiffer) => say_ap_differ_both()
+    DeviceApprovalPhase::Failed(why) if self.warns() => why.warning().0
+    DeviceApprovalPhase::Failed(_) => say_ap_not_let()
+    _ => ""
+  }
+}
+
+/// Another device asks to be let in: the same digits as there, and whether it is the person's own.
+fn approval_sheet(parent : view::View, desk : Bool, flow : LinkFlow, on_close : () -> Unit, min_hit~ : Double = 0.0) -> Unit {
+  let a = flow.approval
+  let phase = a.theirs.untracked()
+  let says = fn(words : String) -> Unit {
+    let _ = side_words(parent, desk, fn() { by_sentence(words) }, if desk { 13.5 } else { 15.0 }, 400, if desk { 20.0 } else { 22.0 }, fn(t) { t.ink2 }, wrap=true)
+  }
+  match phase {
+    DeviceApprovalPhase::ShowingSas(id, _, sas, _) => {
+      says(say_ap_compare())
+      let _ = parent.box(fn(at : view::View) -> Unit {
+        let _ = at.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 6.0, 0.0, 6.0)))
+        sas_digits(at, desk, sas)
+      })
+      let ready = signals::ref_new(false)
+      let _ = ui::after(parent, asked_ms, fn() { ready.v = true })
+      let yes = fn() -> Unit {
+        if !ready.v || a.going.untracked() { return () }
+        a.going.set(true)
+        flow.worker.send(Cmd::ApproveDeviceApproval(id))
+      }
+      let no = fn() -> Unit {
+        if !ready.v || a.going.untracked() { return () }
+        a.theirs.set(DeviceApprovalPhase::Idle)
+        flow.worker.send(Cmd::RejectDeviceApproval(id, true))
+        on_close()
+        (flow.say)(say_ap_refused())
+      }
+      parent.switch_by(fn() { a.going.get() }, fn(parent : view::View, going : Bool) -> Unit { approval_acts(parent, desk, if going { say_ap_letting } else { say_ap_yes }, going, yes, Some((say_ap_not_me, no)), min_hit) }, contents=true)
+    }
+    DeviceApprovalPhase::Transferring(_, done, all) => {
+      says(say_ap_keep_open(flow.app_called()))
+      if all > 1 {
+        let _ = side_words(parent, desk, fn() { say_ap_sent(done, all) }, if desk { 13.0 } else { 15.0 }, 400, if desk { 20.0 } else { 21.0 }, fn(t) { t.ink3 }, tabular=true)
+      }
+    }
+    DeviceApprovalPhase::Done(_) => {
+      says(say_ap_go_enter())
+      approval_acts(parent, desk, say_ap_fine, false, on_close, None, min_hit)
+    }
+    DeviceApprovalPhase::Failed(why) if phase.warns() => {
+      // (a phone has a sheet of its own for it)
+      if desk { warning_body(parent, desk, flow, why.warning().1) }
+    }
+    DeviceApprovalPhase::Failed(why) => {
+      says(why.words(false))
+      approval_acts(parent, desk, say_ap_fine, false, on_close, None, min_hit)
+    }
+    _ => ()
+  }
+}
+
+/// What the warning says under its title, and its one press.
+fn warning_body(parent : view::View, desk : Bool, flow : LinkFlow, words : String, min_hit~ : Double = 0.0) -> Unit {
+  let _ = side_words(parent, desk, fn() { by_sentence(words) }, if desk { 13.5 } else { 15.0 }, 400, if desk { 20.0 } else { 22.0 }, fn(t) { t.ink2 }, wrap=true)
+  approval_acts(parent, desk, say_ap_know, false, fn() { flow.warning_known() }, None, min_hit)
+}
+
+/// The presses of a sheet: `yes` last on a computer and first on a phone, as in every sheet that asks.
+fn approval_acts(parent : view::View, desk : Bool, words : () -> String, busy : Bool, yes : () -> Unit, no : Option[(() -> String, () -> Unit)], min_hit : Double) -> Unit {
+  if desk {
+    let _ = parent.box(fn(ft : view::View) -> Unit {
+      let _ = ft.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 4.0, 0.0, 0.0))).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = ft.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+      if no is Some(n) && !busy { let _ = desktop_ui::Button(ft, label=n.0, kind=desktop_ui::ButtonKind::Outline, on_press=n.1) }
+      let _ = desktop_ui::Button(ft, label=words, kind=if busy { desktop_ui::ButtonKind::Secondary } else { desktop_ui::ButtonKind::Ink }, disabled=fn() { busy }, on_press=yes)
+    })
+    return ()
+  }
+  let _ = mobile_ui::Button(parent, label=words, kind=if busy { mobile_ui::ButtonKind::Secondary } else { mobile_ui::ButtonKind::Ink }, size=mobile_ui::ButtonSize::L, fill=true, disabled=fn() { busy }, on_press=yes)
+    .min_height(view::Live::Is(Some(min_hit)))
+  if no is Some(n) && !busy {
+    let _ = mobile_ui::Button(parent, label=n.0, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::L, fill=true, on_press=n.1)
+      .min_height(view::Live::Is(Some(min_hit)))
+  }
+}

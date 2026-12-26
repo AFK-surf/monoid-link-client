@@ -343,7 +343,7 @@ fn desktop_dialog_overlay(
   if active_sheet == ActiveSheet::None || active_sheet == ActiveSheet::JoinByLink {
     return ()
   }
-  let title = sheet_title(cur, active_sheet, selected_channel_id)
+  let title = if active_sheet == ActiveSheet::DeviceApproval { signals::untracked(fn() { flow.approval.theirs.get() }).sheet_title() } else { sheet_title(cur, active_sheet, selected_channel_id) }
   let _ = parent.box(fn(scrim : view::View) -> Unit {
     let _ = scrim
       .over(view::Live::Is(true))
@@ -354,8 +354,9 @@ fn desktop_dialog_overlay(
       // (a press beside the card does nothing: let through, it would act on the page under it, whose own dialogs would
       // take the place of a recovery code not saved yet)
       .on_press(fn() { () })
-      // (the keys are the dialog's while it is up, and go back to where they were)
-      .focus_opens_first()
+    // (the keys are the dialog's while it is up, and go back to where they were)
+    // (one that comes up by itself is not answered by a key meant for what was under it)
+    let _ = if active_sheet == ActiveSheet::DeviceApproval { scrim.focus_opens_first(takes=fn(_s : view::Said) -> Bool { false }) } else { scrim.focus_opens_first() }
     moves_window_strip(scrim)
     let _ = scrim.box(fn(card : view::View) -> Unit {
       round_buttons(card, true)
@@ -378,7 +379,7 @@ fn desktop_dialog_overlay(
           let _ = tl.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
           let _ = desktop_label(tl, fn() { title }, 17.0, 600, 22.0, fn() { desktop_tokens::theme(tl).ink })
         })
-        if active_sheet != ActiveSheet::RecoveryCode {
+        if active_sheet != ActiveSheet::RecoveryCode && !(active_sheet == ActiveSheet::DeviceApproval && signals::untracked(fn() { flow.approval.warns() })) {
           let _ = desktop_ui::IconButton(
             hdr,
             icon="close",
@@ -474,6 +475,7 @@ fn desktop_dialog_overlay(
             let _ = desktop_label(card, fn() { line }, 13.5, 400, 20.0, fn() { desktop_tokens::theme(card).ink }, wrap=true)
           }
         }
+        ActiveSheet::DeviceApproval => approval_sheet(card, true, flow, on_close)
         ActiveSheet::AiElsewhere => desktop_ai_elsewhere(card, flow, cur.ai_step, on_copy)
         ActiveSheet::PasteJoinLink => {
           let submit = fn() -> Unit {
@@ -756,6 +758,8 @@ pub fn build_desktop_view(
     ai_prompt_out: signals::signal(false),
     clock: now_ms_fn,
     ai_share_next: signals::ref_new(true),
+    approval: ApprovalFlow::new(),
+    device: this_device(true, false, page.told.v.onboarding.device_platform),
     folds: signals::ref_new(no_folds),
     made: fn(cid : String, takes : Bool) {
       drafts.made(cid)
@@ -921,6 +925,7 @@ pub fn build_desktop_view(
         signing_in.set(busy)
         monoid_login_err.set(err)
         if embedded { sign_in_retry.heard(busy, err) }
+        if !busy && err == Notice::Nothing { flow.signed_in_again() }
         page.say()
       }
       Ev::RecoveryDrillDone(ok, msg) => {
@@ -1239,6 +1244,8 @@ pub fn build_desktop_view(
   }
 
   worker.bind(flow.with_preview(on_handle_ev))
+  // (what another device asked while no page was up)
+  worker.send(Cmd::PollDeviceApproval)
   if embedded && !page.told.v.onboarding.account_signed_in && initial_login_err == Notice::Nothing {
     worker.send(Cmd::PrepareMonoidIdentityNonce)
   }
@@ -1273,9 +1280,9 @@ pub fn build_desktop_view(
         // (the page to sign in on is that of the link opened last)
         let from = if shown.starts_with("login") && joining() { page.now().link_from } else { None }
         // (another language makes all of it again)
-        (shown, from, lang_seen())
+        (shown, from, if shown.starts_with("recovery") { flow.approval.way_in(ob.history_recovery_pending) } else { WayIn::Code }, lang_seen())
       },
-      fn(frame : view::View, key : (String, Option[LinkFrom], Lang)) -> Unit {
+      fn(frame : view::View, key : (String, Option[LinkFrom], WayIn, Lang)) -> Unit {
         // (under a dialog it takes no key either: Tab would reach a button nobody can see, and Enter press it)
         let _ = frame.presses(view::Live::By(fn() { !covered.get() }))
         let cur = page.shown.v
@@ -1294,6 +1301,7 @@ pub fn build_desktop_view(
               fn() {
                 identity_gate_err.set(Notice::Nothing)
                 monoid_login_err.set(Notice::Nothing)
+                flow.approval.by_code.set(true)
                 worker.send(Cmd::RegisterDeviceAgain)
                 page.say()
               },
@@ -1321,7 +1329,12 @@ pub fn build_desktop_view(
         }
         if cur.onboarding.needs_device_recovery {
           let again = cur.onboarding.history_recovery_pending
-          desktop_card_page(frame, dark, embedded, page.window_keys.v, ("", recovery_title(again)), fn(col : view::View) -> Unit {
+          let on_logout : Option[() -> Unit] = if embedded { None } else { Some(fn() { page.sign_out(open_sheet, fn() { () }) }) }
+          desktop_card_page(frame, dark, embedded, page.window_keys.v, ("", key.2.title(again)), fn(col : view::View) -> Unit {
+            if key.2 != WayIn::Code {
+              approval_card(col, true, flow, key.2, on_login, on_logout)
+              return ()
+            }
             recovery_card(
               col,
               true,
@@ -1336,7 +1349,8 @@ pub fn build_desktop_view(
                 worker.send(Cmd::RecoverIdentityAndHistory(code))
                 page.say()
               },
-              if embedded { None } else { Some(fn() { page.sign_out(open_sheet, fn() { () }) }) },
+              if again { None } else { Some(fn() { flow.approval.by_code.set(false) }) },
+              on_logout,
             )
           })
           return ()
@@ -1459,7 +1473,7 @@ pub fn build_desktop_view(
     // Modal overlay layer
     let _ = shell.switch_by(
       fn() {
-        sheet_sees(page.now(), sheet_kind.get(), room_now(), recovery_code_to_save.get())
+        sheet_sees(page.now(), sheet_kind.get(), room_now(), recovery_code_to_save.get(), fn() { flow.approval.theirs.get() })
       },
       fn(ov : view::View, _key : SheetSees) -> Unit {
         let cur_ch = resolve_active_channel_id(page.shown.v, selected_channel_id.untracked())
