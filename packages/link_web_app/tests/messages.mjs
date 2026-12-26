@@ -413,7 +413,7 @@ async function run() {
   page.show({ ...room, messages: [], unsent: [draft, { ...draft, req_id: "q" }] });
   await settle();
   expect(!list().querySelector("button") && list().querySelectorAll(".msg-status").length === 1 &&
-    list().textContent.includes("TA 进来就能看到"), "waiting for peer under the last message");
+    list().textContent.includes("对方加入后就能看到"), "waiting for peer under the last message");
   page.show({ ...room, messages: [], unsent: [draft], ended: true });
   await settle();
   list().querySelector("button").click();
