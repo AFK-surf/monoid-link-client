@@ -7777,6 +7777,7 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
   // ws_mode: 0=normal(auth_ok+pong), 1=reject /v1/ws, 2=close after auth(no auth_ok),
   //          3=auth_ok then silent blackhole(no pong), 4=stall handshake 900ms
   let ws_mode = AtomicInt::new(0)
+  let handshake_held = AtomicInt::new(0)
   let auth_closed = AtomicInt::new(0)
 
   let setup_root = fn(tag : String) -> String {
@@ -7855,6 +7856,7 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
             tcp_close(w, cfd)
             continue
           }
+          if mode == 4 { handshake_held.store(1) }
           spawn(s, fn() -> Unit {
             if mode == 4 {
               let mut held = 0
@@ -7862,6 +7864,7 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
                 sleep_ms(w, 30)
                 held = held + 30
               }
+              handshake_held.store(0)
               tcp_close(w, cfd)
               return ()
             }
@@ -8082,26 +8085,32 @@ test "ConnMachine auth_ok, ping/pong silent drop, wake probe, HTTP-only offline,
 
     // Case E: stalled handshake (900ms) with full 5000ms connect_timeout_ms -> independent watchdog fires Offline at ~200ms.
     ws_mode.store(4)
-    let wd_start = clock_now_ms(w)
     let (wwd, hwd) = start_link_plugin_runtime(w, s, host, r_watchdog, url, "", default_server_url=url, conn_cfg=short_cfg, keys=KeyStore::InFiles)
-    let mut wd_elapsed = -1L
+    let mut offline_at = 0L
     waited = 0
     while waited < 1500 {
       let _ = wwd.drain(fn(ev : link_ui::Ev) -> Unit {
         match ev {
           link_ui::Ev::ConnectionStateChanged(st) => {
-            if st == link_ui::ConnectionState::Offline && wd_elapsed < 0L {
-              wd_elapsed = clock_now_ms(w) - wd_start
+            if st == link_ui::ConnectionState::Offline && offline_at == 0L {
+              offline_at = clock_now_ms(w)
+              debug_assert(handshake_held.load() == 1, "case E: Offline must arrive during the stalled handshake")
             }
           }
           _ => ()
         }
       })
-      if wd_elapsed >= 0L { break }
+      if offline_at > 0L { break }
       sleep_ms(w, 20)
       waited = waited + 20
     }
-    debug_assert(wd_elapsed >= 0L && wd_elapsed < 700L, "case E: watchdog must fire Offline promptly while connect hangs (connect_timeout=5000ms), got " + wd_elapsed.to_string() + "ms")
+    // Use the same start as the watchdog. Account loading and thread startup
+    // happen before the WS loop arms the grace period.
+    hwd.conn_box.with_lock(fn(m : ConnMachine) -> Unit {
+      debug_assert(offline_at > 0L && m.down_since_ms > 0L && m.grace_fired, "case E: expected watchdog Offline")
+      let elapsed = offline_at - m.down_since_ms
+      debug_assert(elapsed >= short_cfg.offline_grace_ms && elapsed < 700L, "case E: expected Offline 200..699ms after grace started, got " + elapsed.to_string() + "ms")
+    })
     ws_mode.store(0)
     hwd.shutdown()
 
