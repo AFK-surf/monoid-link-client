@@ -6,6 +6,7 @@ const deadlines = {
   ws_pong_wait: ["ws_pong_timeout", 100, 60000, 10000],
   admit_retry_after: ["admit_retry", 500, 30000, 3000],
   send_retry_after: ["send_retry", 500, 30000, 2000],
+  gives_retry_after: ["gives_retry", 250, 10000, 1000],
 };
 const longestPairWait = 600000;
 const stops = {

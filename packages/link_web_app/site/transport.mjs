@@ -30,7 +30,7 @@ export function makeTransport(onOp, allowed, { lang, safari, onError }) {
   }
 
   // Drain operations after returning from Wasm and before the next input.
-  // In particular, copy_arm stays in the task that handled the user's click.
+  // In particular, what a click asks to copy arrives in the task of that click.
   function drain() {
     if (busy || !wasm) return;
     busy = true;

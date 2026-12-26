@@ -77,22 +77,22 @@ test("startup and background posts run in order without a frame, even after an u
   ]);
 });
 
-test("copy_arm runs in the gesture; posts from onOp wait until the Wasm call and its operations finish", t => {
+test("what a command brings about is handled in its gesture; posts from onOp wait until the Wasm call and its operations finish", t => {
   const f = fixture(t);
   const sample = "\uFEFF字🦉e\u0301\u0000".repeat(12000);
   f.wasm.ml_web_command = () => {
-    f.op("copy_arm");
+    f.op("news");
     f.memory.grow(4);
     f.op("ui", sample);
     f.calls.push("left Wasm");
   };
   f.onOp = kind => {
-    if (kind === "copy_arm") f.transport.post({ t: "here", on: true });
+    if (kind === "news") f.transport.post({ t: "here", on: true });
   };
   f.bind();
-  f.transport.command({ t: "LinkAgain", a: ["room"] });
+  f.transport.command({ t: "LinkFor", a: ["room"] });
   assert.deepEqual(f.calls, [
-    "left Wasm", ["op", "copy_arm", ""], ["op", "ui", sample], ["post", { t: "here", on: true }],
+    "left Wasm", ["op", "news", ""], ["op", "ui", sample], ["post", { t: "here", on: true }],
   ]);
 });
 
