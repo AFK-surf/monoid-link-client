@@ -23,19 +23,29 @@ test("the invitation preview changes just the page title", () => {
   assert.equal(invite, home.replace("<title>monoid.link</title>", "<title>有人邀你聊天</title>"));
 });
 
-for (const [page, route, width] of [["index.html", "/", 390], ["join.html", "/join", 1280]]) {
-  test(route + " keeps input during startup and stays within the download budget", { timeout: 30000 }, async t => {
+// A change to one file must leave every other immutable URL reusable.
+function asset(html, name) {
+  const url = html.match(/\/assets\/[a-f0-9]{16}\/[\w.-]+/g)?.find(path => path.endsWith("/" + name));
+  assert(url, "Missing asset in the page: " + name);
+  const hash = createHash("sha256").update(file(url)).digest("hex").slice(0, 16);
+  assert.equal(url, "/assets/" + hash + "/" + name);
+  return url;
+}
+
+for (const [page, route, width, retry] of [
+  ["index.html", "/", 390], ["join.html", "/join", 1280], ["index.html", "/", 390, true],
+]) {
+  const title = retry ? "a manual retry requests the same core and keeps the first character" :
+    route + " keeps input during startup and stays within the download budget";
+  test(title, { timeout: 30000 }, async t => {
     const html = file(page).toString();
-    const prefix = html.match(/<script src="(\/assets\/[a-f0-9]{16}\/)wipe-hash\.js"/)[1];
-    const early = prefix + "wipe-hash.js";
-    const core = file(early).toString().match(/\/assets\/[a-f0-9]{16}\/link_web_app\.wasm/)[0];
-    const hash = createHash("sha256").update(file(core)).digest("hex").slice(0, 16);
-    assert.equal(core, "/assets/" + hash + "/link_web_app.wasm");
+    const early = asset(html, "wipe-hash.js");
+    const core = asset(html, "link_web_app.wasm");
 
     // An opening loads one language, even though the release includes every translation.
-    const common = ["/" + page, early, prefix + "boot.css", core];
-    const icon = prefix + "favicon.svg";
-    const modules = locales.map(lang => prefix + "boot-" + lang + ".mjs");
+    const common = ["/" + page, early, asset(html, "boot.css"), core];
+    const icon = asset(html, "favicon.svg");
+    const modules = locales.map(lang => asset(html, "boot-" + lang + ".mjs"));
     const sizes = new Map();
     for (const url of [...common, icon, ...modules]) {
       const encoded = file(url + ".br");
@@ -44,13 +54,14 @@ for (const [page, route, width] of [["index.html", "/", 390], ["join.html", "/jo
     }
     const shared = [...common, icon].reduce((sum, url) => sum + sizes.get(url), 0);
     for (const script of modules) {
-      assert(file(script).includes(core), "Retry must use the same core URL in " + script);
+      assert(!file(script).includes(core), "Core updates must not invalidate " + script);
       const bytes = shared + sizes.get(script);
       t.diagnostic(script + " with page, styles, icon and core: " + bytes + " bytes (Brotli)");
       assert(bytes <= limit, page + " and " + script + " need " + bytes + " bytes, limit " + limit);
     }
 
     const requests = [];
+    let firstCore = true;
     const hold = Promise.withResolvers();
     // Let the page Worker negotiate the actual files. Only its static asset
     // binding is local. No request in this test needs an account or a relay.
@@ -65,7 +76,11 @@ for (const [page, route, width] of [["index.html", "/", 390], ["join.html", "/jo
       const path = url === route ? "/" + page : url;
       requests.push(path);
       if (!sizes.has(path)) return res.writeHead(404).end();
-      if (path === core) await hold.promise;
+      if (path === core && firstCore) {
+        firstCore = false;
+        await hold.promise;
+        if (retry) return res.writeHead(503).end();
+      }
       const req = new Request("http://127.0.0.1" + url, { headers });
       const reply = await worker.fetch(req, { ASSETS });
       const out = Object.fromEntries(reply.headers);
@@ -84,6 +99,13 @@ for (const [page, route, width] of [["index.html", "/", 390], ["join.html", "/jo
     } finally {
       hold.resolve();
     }
+    if (retry) {
+      await read(`new Promise(resolve => {
+        const check = () => document.getElementById("boot-r").hidden ? requestAnimationFrame(check) : resolve();
+        check();
+      })`);
+      await tap("#boot-r");
+    }
     await read(`new Promise(resolve => {
       const observer = new PerformanceObserver(() => {
         if (performance.getEntriesByName("chat-ready").length) {
@@ -100,7 +122,9 @@ for (const [page, route, width] of [["index.html", "/", 390], ["join.html", "/jo
     assert.equal(loaded.length, 1);
     assert(requests.filter(url => url === icon).length <= 1);
     // Headless Chrome may omit the tab icon. Always count it in the budget above.
-    assert.deepEqual(requests.filter(url => url !== icon).sort(), [...common, ...loaded].sort());
+    const expected = [...common, ...loaded];
+    if (retry) expected.push(core);
+    assert.deepEqual(requests.filter(url => url !== icon).sort(), expected.sort());
   });
 }
 

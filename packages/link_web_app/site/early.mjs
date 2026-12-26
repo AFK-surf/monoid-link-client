@@ -12,13 +12,15 @@ if (location.hash || location.search) {
 
 // Share one fetch with the module. A preload can still cause WebKit to
 // request the core twice. The network error is handled when boot awaits it.
-let request = fetch(__LINK_WASM__, { credentials: "same-origin" });
+const script = document.currentScript;
+const core = script.dataset.core;
+let request = fetch(core, { credentials: "same-origin" });
 request.catch(() => {});
 
 const lang = pickShellLang(navigator);
 const [htmlLang, opening, title, again] = __LINK_EARLY__[lang];
 document.documentElement.lang = htmlLang;
-const url = new URL("boot-" + lang + ".mjs", document.currentScript.src);
+const url = new URL(script.getAttribute("data-boot-" + lang), script.src);
 const parsed = new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
 let attempts = 0;
 
@@ -52,7 +54,7 @@ async function load() {
     return;
   }
   await parsed;
-  page.mount(pendingHash, request);
+  page.mount(pendingHash, request, core);
   pendingHash = "";
   request = null;
 }
