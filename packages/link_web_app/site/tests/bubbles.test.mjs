@@ -100,3 +100,38 @@ test("a taller viewport can clamp the end before the bubbles rewrap", async t =>
   await settle();
   assert(await read("gap()") > 100, "a manual move in the same frame takes precedence");
 });
+
+test("hold or slide off a remark without leaving the phone list", async t => {
+  const { open, read, frame, tap, cdp, key } = await browser(t);
+  await open(390);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await read(`(async () => {
+    const { mountMessages } = await import("/messages.mjs");
+    const root = document.querySelector("#messages");
+    document.querySelector("#sample").hidden = true;
+    root.hidden = false;
+    const page = mountMessages({ root, lang: "en", send: () => true, copy: async () => true });
+    const messages = [{ seq: "1", mine: false, agent: false, author: "Maya", shown_body: "Check Tuesday" }];
+    page.show({ id: "room", messages, me: "Lin", peer: "Maya" });
+    window.view = page;
+    page.people();
+  })()`);
+  await frame();
+  const bubble = ".msg-dialog[open] .msg-bubble";
+  const untouched = () => read("!!document.querySelector('.msg-dialog[open]') && !document.querySelector('.msg-picked')");
+  await tap(bubble, () => new Promise(resolve => setTimeout(resolve, 650)), undefined, true);
+  assert(await untouched(), "a long press can synthesize a click");
+  const point = await read(`(() => {
+    const r = document.querySelector("${bubble}").getBoundingClientRect();
+    return { x: r.right + 4, y: r.top + r.height / 2 };
+  })()`);
+  await tap(bubble, () => cdp("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [point] }), 3, true);
+  assert(await untouched(), "pointer capture can report a release outside as a click inside");
+  await read("document.querySelector('.msg-dialog .msg-jump').focus()");
+  await key("Enter", 13);
+  assert(!await read("document.querySelector('.msg-dialog').open"), "a canceled gesture does not block the keyboard");
+  await read("view.people()");
+  await tap(bubble, null, undefined, true);
+  assert.equal(await read("document.querySelector('.msg-center .msg-picked')?.dataset.seq"), "1");
+  assert(!await read("document.querySelector('.msg-dialog').open"));
+});
