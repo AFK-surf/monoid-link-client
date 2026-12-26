@@ -1,0 +1,122 @@
+import "json"
+import "link_model"
+
+fn dots(events : Array[json::Json]) -> Array[(String, Bool)] {
+  let out : Array[(String, Bool)] = []
+  for e in events {
+    if e.get_str("t") == Some("DesktopActivity") {
+      debug_assert(envelope(e) is Some(_) && e.get_array("a").unwrap_or([]).length() == 2, "only the change")
+      match (arg(e, 0).as_str(), arg(e, 1).as_bool()) {
+        (Some(id), Some(active)) => out.push((id, active))
+        _ => panic("expected room and boolean")
+      }
+    }
+  }
+  out
+}
+
+fn activity_for(page : BrowserPage, ev : link_model::Ev) -> Array[(String, Bool)] {
+  dots(capture(page, ev))
+}
+
+fn chat_up(page : BrowserPage, id : String) -> Array[(String, Bool)] {
+  let events : Array[json::Json] = []
+  let send = fn(s : String) -> Unit {
+    match json::parse(s) { Ok(e) => events.push(e); Err(_) => panic("invalid read event") }
+  }
+  let cmd = page.command("{\"t\":\"ChatUp\",\"a\":[\"" + id + "\"]}", send=send)
+  debug_assert(cmd is Some(link_model::Cmd::ChatUp(up)) && up == id, "forward to runtime, even when unchanged")
+  dots(events)
+}
+
+fn reply(id : String, seq : Int64) -> link_model::ChatMessage {
+  link_model::ChatMessage::{ ..sample_message(seq, "hello"), channel_id: id, speaker_role: link_model::SpeakerRole::PeerHuman }
+}
+
+fn restored_page() -> BrowserPage {
+  let page = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  let _ = one(page, link_model::Ev::HydrateAccount("", "private-value", 0L, true, true))
+  for id in ["c", "d"] {
+    let _ = one(page, link_model::Ev::HydrateChannel(link_model::ChannelRecoverability::{ ..sample_room(), channel_id: id }))
+  }
+  page
+}
+
+test "history until the first successful sync, older rows and non-speech do not light a dot" {
+  let p = restored_page()
+  let heard = fn(m : link_model::ChatMessage) { activity_for(p, link_model::Ev::HydrateMessage(m)) }
+  let _ = one(p, link_model::Ev::ServerSyncDone(false, link_model::Notice::Nothing))
+  let high = 9007199254740993L
+  debug_assert(heard(reply("c", high)).is_empty(), "still restoring")
+  let _ = one(p, link_model::Ev::ServerSyncDone(true, link_model::Notice::Nothing))
+  for m in [
+    reply("c", high - 1L), reply("c", high),
+    link_model::ChatMessage::{ ..reply("c", high + 1L), speaker_role: link_model::SpeakerRole::MyHuman },
+    link_model::ChatMessage::{ ..reply("c", high + 2L), speaker_role: link_model::SpeakerRole::SystemNote },
+    reply("c", high + 2L),
+    link_model::ChatMessage::{ ..reply("c", high + 4L), row: 1L },
+    link_model::ChatMessage::{ ..reply("c", high + 5L), note: link_model::ChatNote::Unread(1) },
+  ] { debug_assert(heard(m).is_empty(), "no new speech") }
+  let mine = link_model::ChatMessage::{ ..reply("c", high + 3L), speaker_role: link_model::SpeakerRole::MyAgent }
+  debug_assert(heard(mine) == [("c", true)], "my AI spoke after the last real message")
+  debug_assert(heard(mine).is_empty() && heard(reply("c", high + 6L)).is_empty(), "one change while unread")
+  debug_assert(chat_up(p, "c") == [("c", false)], "one read")
+  debug_assert(chat_up(p, "").is_empty() && heard(reply("c", high + 6L)).is_empty(), "quiet after opening and leaving")
+}
+
+test "ChatUp sees exactly the room on screen and replay after switching is quiet" {
+  let p = restored_page()
+  let heard = fn(id : String, seq : Int64) { activity_for(p, link_model::Ev::HydrateMessage(reply(id, seq))) }
+  let _ = one(p, link_model::Ev::ServerSyncDone(true, link_model::Notice::Nothing))
+  debug_assert(chat_up(p, "c").is_empty() && heard("c", 10L).is_empty(), "visible")
+  debug_assert(heard("d", 1L) == [("d", true)], "other room")
+  debug_assert(p.command("{\"t\":\"ChatUp\",\"a\":[\"d\",true]}") is None, "invalid commands cannot mark seen")
+  debug_assert(chat_up(p, "d") == [("d", false)] && chat_up(p, "d").is_empty(), "read once")
+  debug_assert(heard("c", 10L).is_empty() && heard("d", 2L).is_empty(), "old or visible")
+  debug_assert(heard("c", 11L) == [("c", true)], "room changed")
+  debug_assert(chat_up(p, "").is_empty(), "hiding the pane reads nothing")
+  let ai = link_model::ChatMessage::{ ..reply("d", 3L), speaker_role: link_model::SpeakerRole::PeerAgent }
+  debug_assert(activity_for(p, link_model::Ev::HydrateMessage(ai)) == [("d", true)], "peer AI in hidden room")
+  debug_assert(chat_up(p, "c") == [("c", false)] && chat_up(p, "d") == [("d", false)], "independent dots")
+}
+
+test "same-account refresh keeps activity and prunes missing rooms only on successful sync" {
+  let p = restored_page()
+  let done = link_model::Ev::ServerSyncDone(true, link_model::Notice::Nothing)
+  let _ = one(p, done)
+  let c = link_model::Ev::HydrateMessage(reply("c", 8L))
+  let d = link_model::Ev::HydrateMessage(reply("d", 3L))
+  let _ = capture(p, c)
+  let _ = capture(p, d)
+  let _ = one(p, link_model::Ev::HydrateAccount("", "private-value", 0L, true, true))
+  let _ = one(p, link_model::Ev::HydrateChannel(sample_room()))
+  debug_assert(activity_for(p, c).is_empty(), "no duplicate while restoring")
+  let _ = one(p, link_model::Ev::ServerSyncDone(false, link_model::Notice::Nothing))
+  debug_assert(activity_for(p, done) == [("d", false)], "only the missing room")
+  debug_assert(activity_for(p, done).is_empty() && activity_for(p, d).is_empty(), "no duplicate or replay")
+  debug_assert(chat_up(p, "c") == [("c", false)], "kept through refresh")
+  let _ = chat_up(p, "")
+  debug_assert(activity_for(p, c).is_empty(), "read stays read")
+}
+
+test "clearing and changing account drop dots, the open room and all sequence numbers" {
+  let done = link_model::Ev::ServerSyncDone(true, link_model::Notice::Nothing)
+  for reset in [
+    link_model::Ev::LocalChatsCleared, link_model::Ev::ClearChatsFailed(link_model::Notice::NotWiped),
+    link_model::Ev::AccountSwitched("private-value"), link_model::Ev::HydrateAccount("", "", 0L, false, false),
+    link_model::Ev::HydrateAccount("private-value", "", 0L, true, true),
+  ] {
+    let p = restored_page()
+    let _ = one(p, done)
+    let _ = chat_up(p, "open")
+    for id in ["c", "d"] { let _ = capture(p, link_model::Ev::HydrateMessage(reply(id, 22L))) }
+    let _ = one(p, link_model::Ev::ClearChatsFailed(link_model::Notice::ClearChatsNotListed(link_model::Why::Offline)))
+    let cleared = activity_for(p, reset)
+    debug_assert(cleared.length() == 2 && cleared.contains(("c", false)) && cleared.contains(("d", false)), "drop every dot once")
+    let _ = one(p, link_model::Ev::HydrateMessage(reply("c", 1L)))
+    let _ = one(p, done)
+    for id in ["c", "open"] {
+      debug_assert(activity_for(p, link_model::Ev::HydrateMessage(reply(id, 2L))) == [(id, true)], "new window state")
+    }
+  }
+}

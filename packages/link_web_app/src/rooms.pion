@@ -1,0 +1,244 @@
+import "json"
+import "link_core"
+import "link_model"
+
+fn Room::can_send(self : Room) -> Bool {
+  self.over == link_model::ChatEnd::GoesOn && self.undone == link_model::Undone::Nothing
+}
+
+fn Room::has_menu(self : Room) -> Bool {
+  (self.over == link_model::ChatEnd::GoesOn || self.over == link_model::ChatEnd::LinkRanOut) &&
+    self.undone == link_model::Undone::Nothing
+}
+
+fn Room::usable(self : Room) -> Bool {
+  self.over != link_model::ChatEnd::Unusable && self.over != link_model::ChatEnd::NeedsUpdate
+}
+
+fn Room::channel_event(self : Room, ch : link_model::ChannelRecoverability) -> json::Json {
+  let names = link_model::people_names(ch.people, self.words.lang)
+  let people : Array[json::Json] = []
+  let nobody_came = link_model::nobody_came(ch)
+  for i, person in ch.people {
+    people.push(json::Json::obj([
+      ("user_id", string(person.user_id)), ("name", string(link_core::clean_message_text(names[i]))),
+      ("here", flag(person.here)), ("me", flag(person.me)),
+    ]))
+  }
+  let waits = link_model::room_waits(link_model::ChannelRecoverability::{ ..ch, over: self.over })
+  let remove = self.has_menu() && ch.made_by_me && !waits && !nobody_came && ch.peer_user_id != ""
+  let peer = link_model::peer_of(ch)
+  let name = if waits || nobody_came { link_model::say_new_chat(self.words.lang) } else { peer.called_in(self.words.lang) }
+  event("HydrateChannel", [json::Json::obj([
+    ("channel_id", string(ch.channel_id)), ("channel_name", string(link_core::clean_message_text(name))),
+    ("peer_user_id", string(ch.peer_user_id)),
+    ("peer_display_name", string(if peer.is_unnamed() { "" } else { link_core::clean_message_text(peer.called_in(self.words.lang)) })),
+    ("made_by_me", flag(ch.made_by_me)), ("people", json::Json::arr(people)), ("over", self.words.end_view(self.over)),
+    ("waits", flag(waits)), ("may_remove", flag(remove)), ("may_leave", flag(self.has_menu() && !remove)),
+    ("can_send", flag(self.can_send())),
+  ])])
+}
+
+// The runtime makes a lowercase room number. Even when restored from an
+// older store, only a single number may go into the copyable command.
+fn room_number(number : String) -> String {
+  for cp in link_core::text_cps(number) {
+    if !(cp >= 48 && cp <= 57 || cp >= 97 && cp <= 122) { return "" }
+  }
+  number
+}
+
+fn Room::can_recall(self : Room, link : link_model::ActiveLink, state : link_model::AgentState) -> Bool {
+  self.can_send() && link.owner_is_me && !link.is_app_link && link.number != "" && state == link_model::AgentState::Connected
+}
+
+fn Room::link_event(self : Room, link : link_model::ActiveLink, now : Int64) -> json::Json {
+  let state = link_model::effective_link_state(link, now)
+  let visible = self.usable() && !link.is_app_link && state != link_model::AgentState::DisconnectedBlinded
+  let call_back = if self.can_recall(link, state) && self.away.contains(link.link_id) {
+    link_model::say_call_ai_back(self.words.lang, link.number)
+  } else { "" }
+  let owner = link.whose().among(self.people)
+  let label = link_model::whose_ai(self.words.lang, owner, link.agent_label)
+  event("HydrateLink", [json::Json::obj([
+    ("channel_id", string(link.channel_id)), ("link_id", string(link.link_id)),
+    ("state", agent_state(state)), ("state_text", string(link_model::agent_state_note(self.words.lang, state))),
+    ("is_app_link", flag(link.is_app_link)),
+    ("owner_is_me", flag(link.owner_is_me)), ("owner", self.words.who(owner)), ("visible", flag(visible)),
+    ("may_remove", flag(visible && self.has_menu() && link.may_remove)),
+    ("agent_label", string(link_core::clean_join_text(link.agent_label))),
+    ("label", string(link_core::clean_message_text(label))),
+    ("expires_at_ms", decimal(link.expires_at_ms)),
+    ("number", string(if visible { link.number } else { "" })), ("call_back", string(call_back)),
+  ])])
+}
+
+// Keep the link controls current across roster, room, and clock changes.
+// There is no reason to keep any part of an invitation in this cache.
+fn BrowserPage::remember_link(self : BrowserPage, l : link_model::ActiveLink) -> json::Json {
+  let room = self.room(l.channel_id)
+  self.watch_expiry(l.expires_at_ms)
+  let number = if l.owner_is_me && !l.is_app_link { room_number(l.number) } else { "" }
+  let link = link_model::ActiveLink::{ ..l, number, token_preview: "", inviter_label: "", app_domain: "", channel_name: "" }
+  if l.state == link_model::AgentState::DisconnectedBlinded { room.forget_away(l.link_id) }
+  for i, old in room.links {
+    if old.link_id == l.link_id {
+      room.links[i] = link
+      return room.link_event(link, self.now)
+    }
+  }
+  room.links.push(link)
+  room.link_event(link, self.now)
+}
+
+fn Room::forget_away(self : Room, id : String) -> Unit {
+  for at, lid in self.away {
+    if lid == id {
+      let _ = self.away.remove(at)
+      return ()
+    }
+  }
+}
+
+fn Room::set_link(
+  self : Room, id : String, state : link_model::AgentState, now : Int64, send : (String) -> Unit,
+) -> Unit {
+  if state == link_model::AgentState::DisconnectedBlinded { self.forget_away(id) }
+  for i, link in self.links {
+    if link.link_id == id {
+      let updated = link_model::ActiveLink::{ ..link, state }
+      if link.state != state { post(self.link_event(updated, now), send) }
+      if state == link_model::AgentState::DisconnectedBlinded {
+        let _ = self.links.remove(i)
+      } else {
+        self.links[i] = updated
+      }
+      return ()
+    }
+  }
+}
+
+fn BrowserPage::watch_expiry(self : BrowserPage, at : Int64) -> Unit {
+  if at > self.now && (self.next_expiry == 0L || at < self.next_expiry) { self.next_expiry = at }
+}
+
+fn BrowserPage::clock(self : BrowserPage, now : Int64, send : (String) -> Unit) -> Unit {
+  let before = self.now
+  self.now = now
+  // Most pings change no controls. A backwards clock may undo an expiry.
+  if now >= before && (self.next_expiry == 0L || now < self.next_expiry) { return () }
+  self.next_expiry = 0L
+  for id in self.rooms.keys() {
+    let room = self.room(id)
+    for link in room.links {
+      self.watch_expiry(link.expires_at_ms)
+      if link_model::effective_link_state(link, before) != link_model::effective_link_state(link, now) {
+        post(room.link_event(link, now), send)
+      }
+    }
+  }
+}
+
+fn BrowserPage::refresh_controls(self : BrowserPage, id : String, send : (String) -> Unit) -> Unit {
+  let room = self.room(id)
+  for link in room.links { post(room.link_event(link, self.now), send) }
+  for u in self.pending {
+    if u.channel_id == id {
+      post(self.unsent(), send)
+      return ()
+    }
+  }
+}
+
+// A room that cannot be verified shows only its own explanation. If the
+// list becomes usable again, restore the earlier warning and pending action.
+fn Room::change_end(self : Room, id : String, over : link_model::ChatEnd, send : (String) -> Unit) -> Unit {
+  let usable = self.usable()
+  self.over = over
+  if over != link_model::ChatEnd::GoesOn && self.has_presence {
+    post(self.here_event(id, [], []), send)
+  }
+  if usable != self.usable() {
+    if self.warning.any() { post(self.doubt_event(id, self.warning, true), send) }
+    if self.undone != link_model::Undone::Nothing { post(self.undone_event(id), send) }
+  }
+}
+
+fn Room::undone_event(self : Room, id : String) -> json::Json {
+  let what = if self.usable() { self.undone } else { link_model::Undone::Nothing }
+  event("ChatUndone", [string(id), self.words.undone_view(what)])
+}
+
+fn Room::doubt_event(self : Room, id : String, what : link_model::RoomDoubt, anew : Bool) -> json::Json {
+  self.warning = link_model::RoomDoubt::{
+    peer: what.peer || (!anew && self.warning.peer),
+    order: what.order || (!anew && self.warning.order),
+  }
+  let peer = match self.channel {
+    Some(ch) => link_model::peer_of(ch).called_in(self.words.lang)
+    None => link_model::Who::nobody().name_in(self.words.lang)
+  }
+  let warning = if self.warning.peer { link_model::trust_break_words(self.words.lang, peer) } else { "" }
+  let full = if self.warning.order {
+    (if self.warning.peer { warning + "\n" } else { "" }) + link_model::integrity_words(self.words.lang)
+  } else { warning }
+  event("RoomDoubted", [
+    string(id), json::Json::obj([("peer", flag(self.usable() && self.warning.peer)), ("order", flag(self.usable() && self.warning.order))]),
+    flag(anew), string(if self.usable() { link_core::clean_message_text(full) } else { "" }),
+  ])
+}
+
+fn Room::activity(self : Room, now : link_model::AiNow) -> String {
+  let (listens, works) = match self.words.lang {
+    link_model::Lang::Zh => ("在等消息", "正在处理")
+    link_model::Lang::Tw => ("在等訊息", "正在處理")
+    link_model::Lang::En => ("Waiting for messages", "Working")
+    link_model::Lang::Ja => ("メッセージ待ち", "作業中")
+    link_model::Lang::Ko => ("메시지 기다리는 중", "작업 중")
+  }
+  match now {
+    link_model::AiNow::Listens => listens
+    link_model::AiNow::Works => works
+    link_model::AiNow::Away => link_model::say_not_reading(self.words.lang)
+  }
+}
+
+// Presence and links may arrive in either order. Resend only the links
+// whose copy action changed, including an empty call_back when an AI returns.
+fn BrowserPage::presence(
+  self : BrowserPage, id : String, people : ImmArray[String], ais : ImmArray[(String, link_model::AiNow)],
+  send : (String) -> Unit,
+) -> json::Json {
+  let room = self.room(id)
+  let before = room.away
+  let here = room.here_event(id, people, ais)
+  if before != room.away {
+    for link in room.links {
+      if room.can_recall(link, link_model::effective_link_state(link, self.now)) &&
+         before.contains(link.link_id) != room.away.contains(link.link_id) {
+        post(room.link_event(link, self.now), send)
+      }
+    }
+  }
+  here
+}
+
+fn Room::here_event(self : Room, id : String, people : ImmArray[String], ais : ImmArray[(String, link_model::AiNow)]) -> json::Json {
+  let ids : Array[json::Json] = []
+  let states : Array[json::Json] = []
+  let text : Array[json::Json] = []
+  self.away = []
+  if self.over == link_model::ChatEnd::GoesOn {
+    for user in people { ids.push(string(user)) }
+    for ai in ais {
+      if ai.1 == link_model::AiNow::Away { self.away.push(ai.0) }
+      states.push(json::Json::arr([string(ai.0), ai_now(ai.1)]))
+      text.push(json::Json::arr([string(ai.0), string(self.activity(ai.1))]))
+    }
+  }
+  self.has_presence = !ids.is_empty() || !states.is_empty()
+  json::Json::obj([
+    ("t", string("ChatHere")), ("a", json::Json::arr([string(id), json::Json::arr(ids), json::Json::arr(states)])),
+    ("activity", json::Json::arr(text)),
+  ])
+}

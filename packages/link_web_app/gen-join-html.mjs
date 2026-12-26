@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const outDir = process.argv[2] ? path.resolve(process.argv[2]) : path.join(here, "web");
-const srcPath = path.join(here, "web", "index.html");
+const srcPath = path.join(process.argv[3] || path.join(here, "web"), "index.html");
 const src = fs.readFileSync(srcPath, "utf8");
 
 const titleRe = /<title>[^<]*<\/title>/;

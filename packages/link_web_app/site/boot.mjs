@@ -1,0 +1,302 @@
+import { clipboard } from "./clipboard.mjs";
+import { detectOpenedInSafari } from "./language.mjs";
+import { mountChat } from "./chat.mjs";
+import { openSession } from "./session.mjs";
+import { timers } from "./timers.mjs";
+import { makeTransport } from "./transport.mjs";
+
+// These constants are supplied by build-dist for the selected language only.
+export function mount() {
+  const shellLang = __LINK_LANG__;
+  const i18n = __LINK_SHELL__;
+  document.documentElement.lang = i18n.htmlLang;
+  const { armClipboardPromise, cancelArmedCopy, cancelCopies, copy } = clipboard(i18n);
+  const get = id => document.getElementById(id);
+  const app = get("app");
+  const boot = get("boot");
+  const retry = get("boot-r");
+  const clear = get("boot-clear");
+  const cancel = get("boot-clear-cancel");
+  const confirm = get("boot-clear-confirm");
+  const take = get("tab-take");
+
+  function consumeLink() {
+    const hash = window.__mlPendingHash || location.hash.slice(1);
+    delete window.__mlPendingHash;
+    if (location.search || location.hash) history.replaceState(null, "", location.pathname);
+    return hash;
+  }
+
+  let pendingHash = consumeLink();
+  let askedForHash = false;
+  let ready = false;
+  let stopped = false;
+  let locked = false;
+  let linkTimeout;
+  let wire, chat, session;
+  let persisted = false;
+  const safari = detectOpenedInSafari();
+  const allowed = () => !locked && !stopped;
+  const post = obj => { if (allowed()) wire?.post(obj); };
+  const clock = timers(post);
+
+  get("tab-lock-t").textContent = i18n.tabLockTitle;
+  take.textContent = i18n.tabTake;
+  retry.textContent = i18n.reload;
+  clear.textContent = i18n.clearBtn;
+  cancel.textContent = i18n.cancel;
+  confirm.textContent = i18n.clearConfirmBtn;
+
+  // A network error should leave a draft editable. While opening an invitation
+  // or handling an unreadable store, never expose a different room underneath.
+  function panel(mode, title = "", body = "") {
+    const block = mode !== "" && mode !== "retry";
+    app.toggleAttribute("inert", block || locked);
+    document.documentElement.classList.remove("joining");
+    boot.hidden = !mode || locked;
+    boot.className = mode === "opening" ? mode : mode ? "err " + mode : "";
+    boot.setAttribute("role", mode === "opening" ? "status" : "alert");
+    get("boot-et").textContent = title;
+    get("boot-body").textContent = body;
+    retry.hidden = !["retry", "reload", "store-err", "link-error"].includes(mode);
+    clear.hidden = mode !== "store-err";
+    cancel.hidden = confirm.hidden = mode !== "confirm-clear";
+    if (block && !locked) {
+      if (!retry.hidden) retry.focus();
+      if (!cancel.hidden) cancel.focus();
+    }
+  }
+
+  function stop() {
+    ready = false;
+    stopped = true;
+    pendingHash = "";
+    clearTimeout(linkTimeout);
+    clearTimeout(idleTimer);
+    clock.stop();
+    cancelCopies(true);
+    wire?.close();
+    wire = null;
+    sayNews(0);
+  }
+
+  function onTaken() {
+    if (locked) return;
+    locked = true;
+    wire?.post({ t: "tab_taken_over" });
+    stop();
+    session?.stop();
+    chat?.lock();
+    panel("");
+    get("tab-lock").hidden = false;
+    take.focus();
+  }
+
+  function onFailure() {
+    if (!allowed()) return;
+    stop();
+    chat?.fail();
+    panel("store-err", i18n.storeErrTitle, i18n.storeErrBody);
+  }
+
+  function fatal() {
+    if (!allowed()) return;
+    stop();
+    chat?.fail();
+    panel("reload", i18n.stoppedTitle, i18n.stoppedBody);
+  }
+
+  function linkSlow() {
+    clearTimeout(linkTimeout);
+    if (allowed() && !ready) panel("link-error", i18n.linkSlowTitle, i18n.linkSlowBody);
+  }
+
+  function opening() {
+    clearTimeout(linkTimeout);
+    panel("opening", i18n.openingLink);
+    linkTimeout = setTimeout(linkSlow, 15000);
+  }
+
+  take.addEventListener("click", () => location.reload());
+  clear.addEventListener("click", () => panel("confirm-clear", i18n.clearConfirmTitle, i18n.clearConfirmBody));
+  cancel.addEventListener("click", () => panel("store-err", i18n.storeErrTitle, i18n.storeErrBody));
+  confirm.addEventListener("click", async () => {
+    if (locked || !stopped || confirm.disabled) return;
+    confirm.disabled = cancel.disabled = true;
+    if (await session?.clear()) return location.reload();
+    confirm.disabled = cancel.disabled = false;
+    panel("store-err", i18n.storeErrTitle, i18n.clearFailBody);
+  });
+  retry.addEventListener("click", () => {
+    if (!allowed()) return location.reload();
+    if (boot.classList.contains("link-error")) {
+      opening();
+      post({ t: "retry_boot_link" });
+    } else {
+      start();
+    }
+  });
+
+  // Keep titles free of names and messages, including in browser history.
+  let news = 0;
+  function sayNews(n) {
+    news = n;
+    document.title = n > 0 ? "(" + n + ") monoid.link" : "monoid.link";
+  }
+
+  const idleMs = 300000;
+  let touchedAt = Date.now();
+  let looking = null;
+  let idleTimer;
+  function sayLooking() {
+    if (!ready) return;
+    clearTimeout(idleTimer);
+    const remaining = touchedAt + idleMs - Date.now();
+    const on = !document.hidden && remaining > 0;
+    if (on) idleTimer = setTimeout(sayLooking, remaining);
+    if (looking === on) return;
+    looking = on;
+    post({ t: "here", on });
+  }
+  function touch() {
+    touchedAt = Date.now();
+    if (!looking) sayLooking();
+  }
+  for (const kind of ["pointerdown", "pointermove", "keydown", "wheel", "touchstart", "focus"]) {
+    window.addEventListener(kind, touch, { capture: true, passive: true });
+  }
+
+  function wake() {
+    if (ready) post({ t: "ws_wake" });
+  }
+  async function resume() {
+    await session?.checkOwner();
+    if (news) sayNews(0);
+    touch();
+    wake();
+  }
+  document.addEventListener("visibilitychange", () => document.hidden ? sayLooking() : resume());
+  window.addEventListener("pageshow", e => { if (e.persisted) resume(); });
+  window.addEventListener("online", wake);
+  window.addEventListener("hashchange", () => {
+    const hash = consumeLink();
+    if (!hash || !allowed()) return;
+    if (!askedForHash) {
+      pendingHash = hash;
+      if (boot.hidden) panel("opening", i18n.openingLink);
+    } else {
+      post({ t: "open_hash", hash });
+    }
+  });
+
+  function handle(kind, arg) {
+    if (!allowed()) return;
+    switch (kind) {
+      case "ui": return chat.receive(JSON.parse(arg));
+      case "store_get": return session.read();
+      case "store_part": return session.part(arg);
+      case "store_put": return session.write(arg);
+      case "store_corrupt": return onFailure();
+      case "store_clear":
+        clock.stop();
+        cancelCopies();
+        session.clear().then(ok => post(ok
+          ? { t: "store_clear_ok" }
+          : { t: "store_clear_err", error: "clear failed" }));
+        return;
+      case "request_persist":
+        if (!persisted) {
+          persisted = true;
+          try { navigator.storage?.persist?.().catch(() => {}); } catch {}
+        }
+        return;
+      case "news":
+        if (document.hidden) sayNews(news + 1);
+        return;
+      case "boot_take_hash":
+        askedForHash = true;
+        post({ t: "boot_hash", hash: pendingHash });
+        pendingHash = "";
+        return;
+      case "link_open_pending": chat.opening(); return opening();
+      case "link_open_error": return linkSlow();
+      case "replace_root":
+        if (location.pathname !== "/") history.replaceState(history.state, "", "/");
+        return;
+      case "copy_arm": return armClipboardPromise();
+      case "copy_cancel": return cancelArmedCopy();
+      case "ready":
+        if (ready) return;
+        clearTimeout(linkTimeout);
+        panel("");
+        ready = true;
+        sayNews(news);
+        chat.ready();
+        sayLooking();
+        performance.mark("chat-ready");
+        return;
+      default: clock.handle(kind, arg);
+    }
+  }
+
+  // Reuse the one request started by the scrubber. Do not clone the response
+  // or read the stream twice. A retry gets a fresh request and the same textarea.
+  let request = window.__mlWasmRequest;
+  delete window.__mlWasmRequest;
+  let loading = false;
+  async function start() {
+    if (loading || wire || !allowed()) return;
+    loading = true;
+    if (pendingHash) panel("opening", i18n.openingLink);
+    else panel("");
+    let module;
+    try {
+      const response = await (request ?? fetch(new URL("link_web_app.wasm", import.meta.url), { credentials: "same-origin" }));
+      if (!response.ok) throw new Error("download failed");
+      module = await (WebAssembly.compileStreaming && response.headers.get("Content-Type") === "application/wasm"
+        ? WebAssembly.compileStreaming(response)
+        : WebAssembly.compile(await response.arrayBuffer()));
+    } catch (error) {
+      if (!allowed()) return;
+      if (!globalThis.WebAssembly || error instanceof WebAssembly.CompileError) {
+        stop();
+        chat.fail();
+        panel("cannot", i18n.cannotOpenTitle, i18n.cannotOpenBody);
+      } else {
+        panel("retry", i18n.loadErrTitle, i18n.loadErrBody);
+        if (pendingHash) app.setAttribute("inert", "");
+      }
+      return;
+    } finally {
+      loading = false;
+      request = null;
+    }
+    if (!allowed()) return;
+    try {
+      wire = makeTransport(handle, allowed, {
+        lang: shellLang, safari, onError: fatal,
+      });
+      const instance = await WebAssembly.instantiate(module, { web: wire.web });
+      if (!allowed()) return;
+      wire.bind(instance.exports);
+    } catch {
+      fatal();
+    }
+  }
+
+  function send(cmd) {
+    if (!allowed() || !ready) return false;
+    wire.command(cmd);
+    return true;
+  }
+
+  try {
+    if (pendingHash) panel("opening", i18n.openingLink);
+    chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, copy, joining: !!pendingHash });
+    performance.mark("composer-mounted");
+    session = openSession({ post, onTaken, onFailure });
+    start();
+  } catch {
+    fatal();
+  }
+}

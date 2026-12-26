@@ -4,7 +4,6 @@
 //   - Node.js major: 24  (zlib.brotliCompressSync output can vary across Node/Brotli versions)
 //   - binaryen (`wasm-opt`): 134.0.0  (`wasm-opt --version` must match `^wasm-opt version 134\b`)
 //   - esbuild: 0.25.12  (`esbuild --version` must equal `0.25.12`)
-//   - invar: 40-hex commit read from `pion.toml` and cross-checked against `pion.lock`
 //   - pionc: built from the repo's pinned toolchain commit
 //
 // Usage:
@@ -21,8 +20,7 @@
 //   --esbuild PATH     Override `esbuild` binary (env: `ESBUILD` or `INVAR_ESBUILD`,
 //                      else `<pkg>/node_modules/.bin/esbuild`, `<repo>/node_modules/.bin/esbuild`,
 //                      `~/.cache/invar-component-tools/esbuild/node_modules/.bin/esbuild`, PATH).
-//   --invar-dir DIR    Override `AFK-surf/invar` checkout dir (env: `INVAR_DIR`,
-//                      else `$PION_HOME/git/checkouts/<invarRev>` defaulting to `~/.cache/pion`).
+//   --invar-dir DIR    Accepted for compatibility with the release workflow. No Invar checkout is used.
 //   --skip-wasm-opt    Dev only: skip `wasm-opt`.
 //   --skip-minify-js   Dev only: skip `esbuild --minify`.
 //   --skip-precompress Dev only: skip brotli-11 `.br` sidecar generation.
@@ -46,40 +44,25 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import zlib from "node:zlib";
+import { locales } from "./site/locale.mjs";
+import { shellWords } from "./site/shell-words.mjs";
+import { chatWords } from "./site/chat-words.mjs";
 
 const PINNED_NODE_MAJOR = 24;
 const PINNED_BINARYEN_VERSION = "134.0.0";
 const PINNED_BINARYEN_MAJOR = "134";
 const PINNED_ESBUILD_VERSION = "0.25.12";
-const INVAR_WEB_FILES = [
-  "host.js",
-  "host_webgpu.js",
-  "inter.woff2",
-  "pion_host_bridge.mjs",
-  "pion_wasm_rt_web.min.mjs",
-];
-const APP_HASHED_FILES = [
-  "boot.css",
-  "boot.mjs",
-  "favicon.svg",
-  "store_core.mjs",
-  "wipe-hash.js",
-];
-const MINIFY_JS_FILES = new Set([
-  "boot.mjs",
-  "host.js",
-  "host_webgpu.js",
-  "pion_host_bridge.mjs",
-  "store_core.mjs",
-  "wipe-hash.js",
-]);
+const HASHED_FILES = [
+  "boot.css", "favicon.svg", "link_web_app.wasm", "wipe-hash.js",
+  ...locales.map(lang => `boot-${lang}.mjs`),
+].sort();
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
-const HASHED_FILES = [...INVAR_WEB_FILES, ...APP_HASHED_FILES, "link_web_app.wasm"].sort();
 // Served under their own names. An `install.*` puts the command line of `cli.json` on a computer: it must name the same one.
 const SITE_FILES = ["_headers", "install.ps1", "install.sh"];
 const CLI_RELEASES = "https://github.com/AFK-surf/monoid/releases/download/monoid-link-cli-v";
 const WASM_OPT_FLAGS = [
   "-Oz",
+  "--converge",
   "--enable-bulk-memory",
   "--enable-sign-ext",
   "--enable-nontrapping-float-to-int",
@@ -129,21 +112,6 @@ function findInPath(binName) {
   return null;
 }
 
-function readPinnedInvarRev() {
-  const toml = fs.readFileSync(path.join(repoRoot, "pion.toml"), "utf8");
-  const m = toml.match(/host_web\s*=\s*\{[^}]*git\s*=\s*"https:\/\/github\.com\/AFK-surf\/invar\.git"[^}]*rev\s*=\s*"([0-9a-f]{40})"/);
-  if (!m) {
-    throw new Error("Could not find pinned host_web invar rev in pion.toml");
-  }
-  const rev = m[1];
-  const lock = fs.readFileSync(path.join(repoRoot, "pion.lock"), "utf8");
-  const lockRe = new RegExp(`git\\s*=\\s*"https://github\\.com/AFK-surf/invar\\.git"[\\s\\S]{0,160}?rev\\s*=\\s*"${rev}"`);
-  if (!lockRe.test(lock)) {
-    throw new Error(`pion.lock does not match pion.toml invar rev ${rev}`);
-  }
-  return rev;
-}
-
 function resolvePionc() {
   if (args.pionc) return path.resolve(args.pionc);
   if (process.env.PIONC) return path.resolve(process.env.PIONC);
@@ -183,23 +151,7 @@ function resolveEsbuild() {
     if (c && fs.existsSync(c)) return c;
   }
   throw new Error(
-    `esbuild not found (requires esbuild@${PINNED_ESBUILD_VERSION}). Pass --esbuild PATH, set ESBUILD/INVAR_ESBUILD, or pass --skip-minify-js.`,
-  );
-}
-
-function resolveInvarWebDir(invarRev) {
-  const candidates = [];
-  if (args["invar-dir"]) candidates.push(path.join(path.resolve(args["invar-dir"]), "web"));
-  if (process.env.INVAR_DIR) candidates.push(path.join(path.resolve(process.env.INVAR_DIR), "web"));
-  const pionHome = process.env.PION_HOME || path.join(os.homedir(), ".cache/pion");
-  candidates.push(path.join(pionHome, "git/checkouts", invarRev, "web"));
-  for (const dir of candidates) {
-    if (INVAR_WEB_FILES.every((f) => fs.existsSync(path.join(dir, f)))) {
-      return dir;
-    }
-  }
-  throw new Error(
-    `Could not locate invar/web for pinned rev ${invarRev}. Checked:\n  ${candidates.join("\n  ")}\nPass --invar-dir PATH pointing to a checkout of AFK-surf/invar at ${invarRev}.`,
+    `esbuild not found (requires esbuild@${PINNED_ESBUILD_VERSION}). Pass --esbuild PATH, set ESBUILD/INVAR_ESBUILD, or add esbuild to PATH.`,
   );
 }
 
@@ -207,6 +159,9 @@ function assertStrictHtml(htmlPath, assetPrefix) {
   const html = fs.readFileSync(htmlPath, "utf8");
   if (/<style\b/i.test(html)) {
     throw new Error(`Inline <style> is forbidden in ${path.basename(htmlPath)}`);
+  }
+  if (!/<textarea\b[^>]*\bid="ime"/i.test(html) || /<canvas\b|\s(?:style|on\w+)\s*=|\.woff2?\b/i.test(html)) {
+    throw new Error(`Expected a native, externally styled composer in ${path.basename(htmlPath)}`);
   }
   const scripts = [...html.matchAll(/<script\b([^>]*)>/gi)];
   for (const m of scripts) {
@@ -281,10 +236,8 @@ const cli = readCli();
 for (const name of SITE_FILES) {
   if (name.startsWith("install.")) assertInstallsCli(name, cli);
 }
-const invarRev = readPinnedInvarRev();
 const pionc = resolvePionc();
 const pioncVersion = execFileSync(pionc, ["--version"], { encoding: "utf8" }).trim();
-console.log(`invar_rev=${invarRev}`);
 console.log(`pionc=${pionc}`);
 console.log(`pionc_version=${pioncVersion}`);
 
@@ -293,13 +246,9 @@ try {
   const unoptWasm = path.join(tmpDir, "link_web_app.unopt.wasm");
   execFileSync(
     pionc,
-    ["build", "--release", "--locked", "--target", "wasm32", "--no-wasm-opt", "-p", "link_web_app", "-o", unoptWasm],
+    ["build", "--release", "--locked", "--target", "wasm32", "--no-wasm-opt", "--wasm-plugin", "-p", "link_web_app", "-o", unoptWasm],
     { cwd: repoRoot, stdio: "inherit" },
   );
-
-  // Resolve invar/web after `pionc build --locked` so Pion's git checkout cache is warm.
-  const invarWebDir = resolveInvarWebDir(invarRev);
-  console.log(`invar_web_dir=${invarWebDir}`);
 
   let finalWasm = unoptWasm;
   let wasmOptVersion = "skipped";
@@ -322,46 +271,37 @@ try {
   const stageDir = path.join(tmpDir, "assets");
   fs.mkdirSync(stageDir, { recursive: true });
 
-  let esbuild = null;
-  let esbuildVersion = "skipped";
-  if (!args["skip-minify-js"]) {
-    esbuild = resolveEsbuild();
-    esbuildVersion = execFileSync(esbuild, ["--version"], { encoding: "utf8" }).trim();
-    if (esbuildVersion !== PINNED_ESBUILD_VERSION) {
-      throw new Error(
-        `Unexpected esbuild version "${esbuildVersion}"; expected esbuild@${PINNED_ESBUILD_VERSION}.`,
-      );
-    }
-  }
-  console.log(`esbuild_version=${esbuildVersion}`);
+  const esbuild = resolveEsbuild();
+  const version = execFileSync(esbuild, ["--version"], { encoding: "utf8" }).trim();
+  if (version !== PINNED_ESBUILD_VERSION) throw new Error(`Expected esbuild ${PINNED_ESBUILD_VERSION}, saw ${version}`);
+  console.log(`esbuild_version=${version}`);
 
-  const copyMaybeMinify = (srcPath, name) => {
-    const dstPath = path.join(stageDir, name);
-    if (esbuild && MINIFY_JS_FILES.has(name)) {
-      execFileSync(
-        esbuild,
-        [srcPath, "--minify", "--target=es2020", "--tsconfig-raw={}", `--outfile=${dstPath}`],
-        { stdio: "inherit" },
-      );
-    } else {
-      fs.copyFileSync(srcPath, dstPath);
-    }
-  };
+  // Send exactly one module, including the selected language. No second
+  // request for a dictionary and no other languages in that module.
+  function bundle(source, name, format, defines = {}) {
+    const flags = ["--bundle", "--target=es2020", "--tsconfig-raw={}", "--log-level=warning", "--charset=utf8"];
+    if (format) flags.push("--format=" + format);
+    if (!args["skip-minify-js"]) flags.push("--minify");
+    for (const [key, value] of Object.entries(defines)) flags.push(`--define:${key}=${JSON.stringify(value)}`);
+    execFileSync(esbuild, [path.join(here, "site", source), ...flags, `--outfile=${path.join(stageDir, name)}`],
+      { stdio: "inherit" });
+  }
+  bundle("boot.css", "boot.css");
+  const retry = {};
+  for (const lang of locales) {
+    const shell = shellWords[lang];
+    retry[lang] = [shell.loadErrTitle, shell.reload];
+    bundle("boot.mjs", `boot-${lang}.mjs`, "esm", {
+      __LINK_LANG__: lang, __LINK_SHELL__: shell, __LINK_CHAT__: chatWords(lang),
+    });
+  }
+  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_RETRY__: retry });
 
-  for (const f of INVAR_WEB_FILES) {
-    copyMaybeMinify(path.join(invarWebDir, f), f);
-  }
-  // The bar of the loading page goes with the bytes of the program: `boot.mjs` is told how many there are.
-  const sizeLine = "const WASM_SIZE = 0;";
-  const bootParts = fs.readFileSync(path.join(here, "web", "boot.mjs"), "utf8").split(sizeLine);
-  if (bootParts.length !== 2) {
-    throw new Error(`web/boot.mjs must have \`${sizeLine}\` once`);
-  }
-  const sizedBoot = path.join(tmpDir, "boot.mjs");
-  fs.writeFileSync(sizedBoot, bootParts.join(`const WASM_SIZE = ${fs.statSync(finalWasm).size};`), "utf8");
-  for (const f of APP_HASHED_FILES) {
-    copyMaybeMinify(f === "boot.mjs" ? sizedBoot : path.join(here, "web", f), f);
-  }
+  const module = new WebAssembly.Module(fs.readFileSync(finalWasm));
+  const dependencies = WebAssembly.Module.imports(module);
+  const unexpected = dependencies.filter(i => i.module !== "web" || i.kind !== "function" || !i.name.startsWith("ml_web_"));
+  if (unexpected.length) throw new Error(`Unexpected application imports: ${unexpected.map(i => i.name).join(", ")}`);
+  fs.copyFileSync(path.join(here, "web", "favicon.svg"), path.join(stageDir, "favicon.svg"));
   fs.copyFileSync(finalWasm, path.join(stageDir, "link_web_app.wasm"));
 
   const buildHashObj = crypto.createHash("sha256");
@@ -406,17 +346,12 @@ try {
   for (const name of SITE_FILES) {
     fs.copyFileSync(path.join(here, "web", name), path.join(outDir, name));
   }
-  const indexHtmlRaw = fs.readFileSync(path.join(here, "web", "index.html"), "utf8");
-  fs.writeFileSync(path.join(outDir, "index.html"), rewriteHtmlAssetRefs(indexHtmlRaw, assetPrefix), "utf8");
-
-  const tmpJoinDir = path.join(tmpDir, "join");
-  fs.mkdirSync(tmpJoinDir, { recursive: true });
-  execFileSync(process.execPath, [path.join(here, "gen-join-html.mjs"), tmpJoinDir], { stdio: "inherit" });
-  const joinHtmlRaw = fs.readFileSync(path.join(tmpJoinDir, "join.html"), "utf8");
-  fs.writeFileSync(path.join(outDir, "join.html"), rewriteHtmlAssetRefs(joinHtmlRaw, assetPrefix), "utf8");
-
-  assertStrictHtml(path.join(outDir, "index.html"), assetPrefix);
-  assertStrictHtml(path.join(outDir, "join.html"), assetPrefix);
+  const layout = fs.readFileSync(path.join(here, "site", "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(here, "site", "app.html"), "utf8");
+  const html = rewriteHtmlAssetRefs(layout.replace("<!-- composer -->", () => app), assetPrefix);
+  fs.writeFileSync(path.join(outDir, "index.html"), html);
+  execFileSync(process.execPath, [path.join(here, "gen-join-html.mjs"), outDir, outDir], { stdio: "inherit" });
+  for (const page of ["index.html", "join.html"]) assertStrictHtml(path.join(outDir, page), assetPrefix);
 
   const reportEntries = [
     ...["index.html", "join.html", ...SITE_FILES].map((rel) => ({ rel, path: path.join(outDir, rel) })),

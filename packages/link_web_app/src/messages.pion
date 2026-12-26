@@ -1,0 +1,197 @@
+import "json"
+import "link_core"
+import "link_model"
+
+// Delivered rows and pending sends are separate. A roster row can move to a
+// different sequence when older messages arrive. Give the page one splice
+// (remove previous if present, then insert at position) in that room only.
+struct Room {
+  words : PageWords
+  mut people : ImmArray[link_model::ChatPerson]
+  mut channel : Option[link_model::ChannelRecoverability]
+  mut undone : link_model::Undone
+  mut warning : link_model::RoomDoubt
+  mut has_presence : Bool
+  mut away : Array[String]
+  links : Array[link_model::ActiveLink]
+  mut over : link_model::ChatEnd
+  mut messages : Array[link_model::ChatMessage]
+  mut last_ms : Int64
+  mut cursor : link_model::SaidCursor
+  // Each unread run keeps its first row and its count. Suppressed rows
+  // still have a position, so a late readable message can split a run.
+  mut counts : Array[Int]
+  mut run_start : Int
+}
+
+fn Room::new(words : PageWords) -> Room {
+  Room::{
+    words, people: [], channel: None, over: link_model::ChatEnd::GoesOn, undone: link_model::Undone::Nothing,
+    warning: link_model::RoomDoubt::{ peer: false, order: false }, has_presence: false, away: [], links: [],
+    messages: [], last_ms: 0L, cursor: link_model::SaidCursor::new(), counts: [], run_start: 0,
+  }
+}
+
+fn on_my_side(m : link_model::ChatMessage) -> Bool {
+  match m.note {
+    link_model::ChatNote::PersonIn(w) | link_model::ChatNote::PersonLeft(w) |
+    link_model::ChatNote::PersonRemoved(_, w) | link_model::ChatNote::AiIn(w, _) |
+    link_model::ChatNote::AiLeft(w, _) | link_model::ChatNote::AiRemoved(_, w, _) => w.is_me()
+    link_model::ChatNote::EarlierLost | link_model::ChatNote::WaitingOtherDevice => true
+    link_model::ChatNote::Said | link_model::ChatNote::Unread(_) => match m.speaker_role {
+      link_model::SpeakerRole::MyHuman | link_model::SpeakerRole::MyAgent => true
+      link_model::SpeakerRole::PeerHuman | link_model::SpeakerRole::PeerAgent => false
+      link_model::SpeakerRole::SystemNote => m.who.is_me()
+    }
+  }
+}
+
+fn Room::message_event(self : Room, previous : Int, position : Int) -> json::Json {
+  let row = self.messages[position]
+  let count = self.counts[position]
+  let m = if count > 1 { link_model::ChatMessage::{ ..row, note: link_model::ChatNote::Unread(count) } } else { row }
+  let agent = m.row == 0L && (m.speaker_role == link_model::SpeakerRole::MyAgent || m.speaker_role == link_model::SpeakerRole::PeerAgent)
+  let author = if m.note == link_model::ChatNote::Said && m.speaker_role != link_model::SpeakerRole::SystemNote {
+    link_core::clean_message_text(m.speaker_in(self.words.lang))
+  } else {
+    ""
+  }
+  let body = if m.note == link_model::ChatNote::Said { m.shown_in(self.words.lang) } else { link_core::clean_message_text(m.shown_in(self.words.lang)) }
+  event("HydrateMessage", [json::Json::obj([
+    ("channel_id", string(m.channel_id)), ("seq", decimal(m.seq)), ("row", decimal(m.row)),
+    ("sent_at_ms", decimal(m.sent_at_ms)), ("speaker_role", speaker_role(m.speaker_role)),
+    ("shown_body", string(body)), ("author", string(author)),
+    ("mine", flag(on_my_side(m))), ("agent", flag(agent)), ("note", self.words.note_view(m.note)),
+    ("previous", integer(previous)), ("position", integer(position)), ("visible", flag(count > 0)),
+  ])])
+}
+
+fn same_row(a : link_model::ChatMessage, b : link_model::ChatMessage) -> Bool {
+  a.row == b.row && (a.row > 0L || a.seq == b.seq)
+}
+
+fn Room::count_row(self : Room, i : Int) -> Unit {
+  let m = self.messages[i]
+  if i > 0 && m.row == 0L && self.messages[i - 1].row == 0L {
+    let before = self.messages[i - 1].note
+    if m.note is link_model::ChatNote::Unread(_) && before is link_model::ChatNote::Unread(_) {
+      self.counts[self.run_start] += 1
+      self.counts.push(0)
+      return ()
+    }
+    if m.note == link_model::ChatNote::WaitingOtherDevice && m.note == before {
+      self.counts.push(0)
+      return ()
+    }
+  }
+  // As in the app, arrivals before anybody spoke are already represented
+  // by the people in the room. No date formatting is needed for this test.
+  let shown = link_model::said_rows([m], 0L, 0, 0L, cursor=self.cursor)
+  self.counts.push(if shown.is_empty() { 0 } else { 1 })
+  self.run_start = i
+}
+
+// A real message never changes sequence. A roster row may change which
+// message it follows, so only its row number is stable.
+fn previous_row(rows : Array[link_model::ChatMessage], m : link_model::ChatMessage) -> Int {
+  if m.row > 0L {
+    for i, row in rows { if same_row(row, m) { return i } }
+    return -1
+  }
+  let mut first = 0
+  let mut last = rows.length()
+  while first < last {
+    let mid = first + (last - first) / 2
+    if link_model::stands_before(rows[mid], m) { first = mid + 1 } else { last = mid }
+  }
+  if first < rows.length() && same_row(rows[first], m) { first } else { -1 }
+}
+
+fn Room::receive(self : Room, said : link_model::ChatMessage, send : (String) -> Unit) -> Unit {
+  let msg = link_model::ChatMessage::{ ..said, who: said.who.among(self.people) }
+  let n = self.messages.length()
+  // The usual case, including history restored in order, needs neither a
+  // scan nor a fresh copy of the conversation for each message.
+  if n == 0 || (msg.row == 0L && link_model::stands_before(self.messages[n - 1], msg)) {
+    let now = if msg.sent_at_ms > 0L && msg.sent_at_ms < self.last_ms { self.last_ms } else { msg.sent_at_ms }
+    if now > 0L { self.last_ms = now }
+    let row = link_model::ChatMessage::{ ..msg, sent_at_ms: now }
+    self.messages.push(row)
+    self.count_row(n)
+    post(self.message_event(-1, n), send)
+    if self.counts[n] == 0 && row.note is link_model::ChatNote::Unread(_) {
+      post(self.message_event(self.run_start, self.run_start), send)
+    }
+    return ()
+  }
+  let old = self.messages
+  let previous = previous_row(old, msg)
+  // Replayed history already on screen needs neither a merge nor a DOM update.
+  if previous >= 0 {
+    let shown = old[previous]
+    if shown == msg { return () }
+    // The model may already have raised this time to the one above it.
+    if previous > 0 && msg.sent_at_ms > 0L && msg.sent_at_ms < shown.sent_at_ms &&
+       old[previous - 1].sent_at_ms == shown.sent_at_ms &&
+       shown == link_model::ChatMessage::{ ..msg, sent_at_ms: shown.sent_at_ms } { return () }
+  }
+  let rows = link_model::merge_messages_ordered(old, [msg])
+  let old_counts = self.counts
+  self.messages = rows
+  self.counts = []
+  self.last_ms = 0L
+  self.cursor = link_model::SaidCursor::new()
+  let mut position = -1
+  for i, m in rows {
+    self.count_row(i)
+    if m.sent_at_ms > 0L { self.last_ms = m.sent_at_ms }
+    if same_row(m, msg) { position = i }
+  }
+  if position < 0 { return () }
+  post(self.message_event(previous, position), send)
+  // Undo this splice when comparing old and new row presentation. An
+  // insertion can affect the clock below it or break a run on either side.
+  for i in 0..<rows.length() {
+    if i == position { continue }
+    let at = if i < position { i } else { i - 1 }
+    let before = if previous >= 0 && at >= previous { at + 1 } else { at }
+    if self.counts[i] != old_counts[before] || rows[i].sent_at_ms != old[before].sent_at_ms {
+      post(self.message_event(i, i), send)
+    }
+  }
+}
+
+fn Room::rename(self : Room, people : ImmArray[link_model::ChatPerson], send : (String) -> Unit) -> Unit {
+  if self.people == people { return () }
+  self.people = people
+  for i, row in self.messages {
+    let author = row.who.among(people)
+    if author != row.who {
+      let updated = link_model::ChatMessage::{ ..row, who: author }
+      self.messages[i] = updated
+      post(self.message_event(i, i), send)
+    }
+  }
+}
+
+fn BrowserPage::unsent(self : BrowserPage) -> json::Json {
+  let out : Array[json::Json] = []
+  for u in self.pending {
+    let room = self.room(u.channel_id)
+    let over = room.over
+    let never_sent = u.state == link_model::SendState::WaitsForPeer && over != link_model::ChatEnd::GoesOn
+    if never_sent && over == link_model::ChatEnd::ILeft { continue }
+    let retry = u.state is link_model::SendState::NotSent(_)
+    let discard = retry || never_sent || u.state == link_model::SendState::Unsure || u.state == link_model::SendState::WaitsForNet
+    out.push(json::Json::obj([
+      ("channel_id", string(u.channel_id)), ("req_id", string(u.req_id)),
+      ("shown_body", string(link_core::clean_message_text(u.body))), ("at_ms", decimal(u.at_ms)),
+      ("state", self.words.send_state(u.state, never_sent)),
+      ("can_retry", flag(retry && room.can_send())), ("can_discard", flag(discard)),
+    ]))
+  }
+  json::Json::obj([
+    ("t", string("UnsentMessages")), ("a", json::Json::arr([json::Json::arr(out)])),
+    ("clear_text", string(link_model::say_clear_local_chats_detail(self.words.lang, self.pending.length()))),
+  ])
+}

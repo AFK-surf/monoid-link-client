@@ -4,6 +4,7 @@
   var raw = location.hash || "";
   if (raw.charAt(0) === "#" && raw.length > 1) {
     window.__mlPendingHash = raw.slice(1);
+    document.documentElement.classList.add("joining");
   }
   if (raw.length > 0 || (location.search && location.search.length > 0)) {
     try {

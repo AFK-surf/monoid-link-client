@@ -1,0 +1,564 @@
+// Node 24 and Chrome. Set CHROME to the browser executable if needed.
+// node --test packages/link_web_app/site/tests/chat.test.mjs
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { browser } from "./chrome.mjs";
+
+function channel(channel_id, peer_user_id = "") {
+  return {
+    channel_id, peer_user_id, peer_display_name: peer_user_id ? "Maya" : "", people: [],
+    over: { t: "GoesOn", a: [], text: "" }, can_send: true, waits: !peer_user_id,
+    may_remove: !!peer_user_id, may_leave: !peer_user_id,
+  };
+}
+
+test("native chat", { timeout: 60000 }, async t => {
+  const { open, back, read, frame, tap, key, type, cdp } = await browser(t);
+  const enter = () => key("Enter", 13);
+  const commands = async name => (await read("sent")).filter(c => c.t === name).map(c => c.a);
+  const visible = selector => read(`!!document.querySelector(${JSON.stringify(selector)})?.offsetWidth`);
+  async function run(expression) {
+    await read(expression);
+    await frame();
+  }
+  const event = e => run("chat.receive(" + JSON.stringify(e) + ")");
+  const emit = (t, ...a) => event({ t, a });
+  const say = (seq, position, agent = false) => event({
+    t: "HydrateMessage", previous: -1, position,
+    a: [{ channel_id: "old", seq, row: "0", note: { t: "Said", a: [] },
+      shown_body: agent ? "reply" : "same", author: agent ? "Codex" : "Maya",
+      mine: false, agent, sent_at_ms: "500" }],
+  });
+  async function mount({ width = 1280, joining = false, before = "", lang = "zh" } = {}) {
+    await open(width);
+    if (before) await type(before);
+    // Only the Pion and clipboard ports are replaced. Load the real HTML,
+    // controllers and message list, including their event handlers.
+    await run(`(async () => {
+      const { mountChat } = await import("/chat.mjs");
+      window.sent = [];
+      window.copied = [];
+      window.editor = document.querySelector("#ime");
+      window.chat = mountChat({
+        root: document.querySelector("#app"), composer: editor, lang: ${JSON.stringify(lang)}, joining: ${joining},
+        send: cmd => { sent.push(cmd); return true; },
+        copy: async text => { window.activeCopy = navigator.userActivation.isActive; copied.push(text); return true; },
+      });
+    })()`);
+  }
+  await t.test("a first join confirmed after startup resumes only on an empty page", async () => {
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      await run("chat.ready()");
+      await emit("HydrateChannel", channel("old", "peer"));
+      await emit("GoOnWith", "old");
+      assert.equal(await visible("#more"), true);
+      assert.deepEqual((await commands("ChatUp")).at(-1), ["old"]);
+
+      await mount({ width });
+      await run("chat.ready()");
+      await tap("#ime");
+      await type("kept here");
+      await emit("HydrateChannel", channel("old", "peer"));
+      await emit("GoOnWith", "old");
+      assert.equal(await visible("#more"), false);
+      assert.equal(await read("editor.value"), "kept here");
+      assert.deepEqual((await commands("ChatUp")).at(-1), [""]);
+    }
+  });
+
+  async function resume() {
+    await emit("HydrateChannel", channel("old", "peer"));
+    await emit("GoOnWith", "old");
+    await run("chat.ready()");
+  }
+  async function made(id, request) {
+    await emit("HydrateChannel", channel(id));
+    await emit("LinkReadyFor", request, id, "link");
+  }
+  async function deliverFirst(request, expected) {
+    await made("old", request);
+    const [[channel_id, id, body]] = await commands("SendMessage");
+    assert.deepEqual([channel_id, body], ["old", expected]);
+    await event({ t: "HydrateMessage", previous: -1, position: 0, a: [{
+      channel_id, seq: "1", row: "0", note: { t: "Said", a: [] },
+      shown_body: body, author: "Lin", mine: true, agent: false, sent_at_ms: "500",
+    }] });
+    await emit("MessageSendResult", id, channel_id, true, false, "");
+  }
+
+  await t.test("typing before mount, Shift+Enter, a second send and a live caret", async () => {
+    await mount({ before: "first" });
+    assert.equal(await read("document.activeElement === editor && editor.value"), "first");
+    await key("Enter", 13, 8);
+    await type("line");
+    await enter();
+    await type("second");
+    await enter();
+    await type("half");
+    await key("ArrowLeft", 37);
+    assert.deepEqual(await read("sent"), []);
+    await run("chat.ready()");
+    const starts = await commands("StartChatLinkOnly");
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0][0], "first\nline");
+    await made("a", "late");
+    assert.deepEqual(await commands("SendMessage"), []);
+    await made("a", starts[0][1]);
+    const contents = (await commands("SendMessage")).map(([id, , text]) => [id, text]);
+    assert.deepEqual(contents, [["a", "first\nline"], ["a", "second"]]);
+    assert.deepEqual(await read("[editor === document.activeElement, editor.value, editor.selectionStart, copied]"),
+      [true, "half", 3, []]);
+  });
+
+  await t.test("no blind entries in restored chats or invitations created later", async () => {
+    await mount();
+    await type("private");
+    await enter();
+    await type("draft");
+    await resume();
+    assert.deepEqual(await commands("StartChatLinkOnly"), []);
+    await tap("#history");
+    await tap("#rooms button");
+    assert.equal(await read("editor.value"), "");
+    await tap("#new-chat");
+    assert.equal(await read("editor.value"), "draft");
+    await tap("#invite");
+    const [[task, request]] = await commands("StartChatLinkOnly");
+    assert.equal(task, "");
+    await made("new", request);
+    assert.deepEqual(await commands("SendMessage"), []);
+    await tap("#new-chat");
+    assert.match(await read("document.querySelector('#messages').innerText"), /private/);
+  });
+
+  await t.test("an invitation never takes the first editor's text", async () => {
+    await mount({ width: 390, joining: true });
+    await type("mine");
+    await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "<b>work</b>", ai: "Codex" });
+    await run("chat.ready()");
+    assert.equal(await read("document.querySelector('#offer summary').innerText"), "<b>work</b>");
+    await tap("#dialog-body button.primary");
+    await emit("HydrateChannel", channel("b", "peer"));
+    await emit("SelectChannel", "b");
+    assert.deepEqual(await commands("EnterByLink"), [[]]);
+    assert.deepEqual(await commands("SendMessage"), []);
+    assert.equal(await read("editor.value"), "");
+    await tap("#new-chat");
+    assert.equal(await read("editor.value"), "mine");
+  });
+
+  await t.test("candidate confirmation and a lock leave the composer alone", async () => {
+    await mount();
+    await cdp("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+    await enter();
+    await type("你");
+    await type("好");
+    await run("chat.fail(); chat.ready()");
+    assert.equal(await read("editor.value"), "你好");
+    assert.deepEqual(await commands("StartChatLinkOnly"), []);
+    await run("chat.lock(); chat.ready()");
+    await enter();
+    assert.deepEqual(await read("[editor.value, sent, copied]"), ["你好", [], []]);
+  });
+
+  await t.test("copy AI instructions, never the waiting message", async () => {
+    await mount();
+    await tap("#copy-ai");
+    await run("chat.ready()");
+    const [[, request]] = await commands("StartChatLinkOnly");
+    await made("a", request);
+    assert.deepEqual(await commands("BringMyAi"), [["a", true]]);
+    await emit("HydrateLink", { channel_id: "a", link_id: "L", owner_is_me: true, state: "WaitingRedeem" });
+    await emit("AiStepChanged", { t: "Elsewhere", a: ["", "instructions", "L", "20000"], text: "waiting" });
+    await tap("#copy-ai");
+    assert.deepEqual(await read("copied"), ["instructions", "instructions"]);
+    assert(await visible("#intro"));
+    assert(!await visible("#more"));
+    assert(!await visible("#new-chat"));
+  });
+
+  await t.test("late AI instructions after leaving a restored room stay off the clipboard", async () => {
+    await mount();
+    await emit("HydrateChannel", channel("old"));
+    await emit("GoOnWith", "old");
+    await run("chat.ready()");
+    await tap("#copy-ai");
+    await tap("#new-chat");
+    await emit("HydrateLink", { channel_id: "old", link_id: "L", owner_is_me: true, state: "WaitingRedeem" });
+    await emit("AiStepChanged", { t: "Elsewhere", a: ["", "late", "L", "20000"], text: "waiting" });
+    assert.deepEqual(await read("copied"), []);
+    assert.deepEqual(await commands("GaveOut"), []);
+  });
+
+  await t.test("mobile back dismisses the dialog, then returns to the list", async () => {
+    await mount({ width: 390 });
+    await resume();
+    await tap("#ime");
+    await type("draft");
+    await tap("#more");
+    await back();
+    assert(!await visible("#chat-dialog"));
+    assert(!await visible("#chat-list"));
+    await back();
+    assert(await visible("#chat-list"));
+    assert.deepEqual(await commands("ChatUp"), [["old"], [""]]);
+    await tap("#rooms button");
+    assert.equal(await read("editor.value"), "draft");
+    assert.deepEqual(await read("history.state"), { mlChat: 1 });
+  });
+
+  for (const width of [320, 390, 1280]) {
+    await t.test("the invitation stays under a press across room creation at " + width, async () => {
+      await mount({ width });
+      await run("chat.ready()");
+      await read(`window.invitation = document.getElementById("invite");
+        window.caption = invitation.querySelector("span").firstChild; true`);
+      const rect = () => read(`(() => {
+        const button = document.getElementById("invite");
+        const { x, y, width, height } = button.getBoundingClientRect();
+        return [x, y, width, height, invitation === button, caption === button.querySelector("span").firstChild];
+      })()`);
+      const initial = await rect();
+      await type("one");
+      await enter();
+      assert.deepEqual(await rect(), initial);
+      const [[, request]] = await commands("StartChatLinkOnly");
+      await tap("#invite", async () => {
+        await made("a", request);
+        await event({ t: "HydrateMessage", previous: -1, position: 0, a: [{
+          channel_id: "a", seq: "1", row: "0", note: { t: "Said", a: [] },
+          shown_body: "one", author: "Lin", mine: true, agent: false, sent_at_ms: "500",
+        }] });
+        assert.deepEqual(await rect(), initial);
+      }, 8, width === 390);
+      assert.deepEqual(await commands("LinkAgain"), [["a"]]);
+      await emit("LinkReady", "a", "link");
+      assert.deepEqual(await read("copied"), ["link"]);
+    });
+  }
+
+  await t.test("a desktop press on the first AI caption survives room creation", async () => {
+    await mount();
+    await run("chat.ready()");
+    await read(`window.aiButton = document.getElementById("copy-ai");
+      window.aiCaption = aiButton.querySelector("span").firstChild; true`);
+    const target = () => read(`(() => {
+      const node = document.getElementById("copy-ai");
+      const { x, y, width, height } = node.getBoundingClientRect();
+      const caption = node.querySelector("span").firstChild;
+      return [x, y, width, height, node === aiButton, caption === aiCaption, caption.data];
+    })()`);
+    const initial = await target();
+    assert.deepEqual(initial.slice(3), [36, true, true, "复制指令给我的 AI"]);
+    await type("one");
+    await enter();
+    await type("draft");
+    assert.deepEqual(await target(), initial);
+    const [[, request]] = await commands("StartChatLinkOnly");
+    await tap("#copy-ai span", async () => {
+      await deliverFirst(request, "one");
+      assert.deepEqual(await target(), initial);
+      assert.deepEqual(await commands("BringMyAi"), []);
+    });
+    assert.deepEqual(await commands("BringMyAi"), [["old", true]]);
+    await emit("HydrateLink", { channel_id: "old", link_id: "L", owner_is_me: true, state: "WaitingRedeem" });
+    await emit("AiStepChanged", { t: "Elsewhere", a: ["", "instructions", "L", "20000"], text: "waiting" });
+    assert.deepEqual(await read("[copied, activeCopy, document.activeElement === editor, editor.value]"),
+      [["instructions"], true, true, "draft"]);
+  });
+
+  await t.test("a click released before the new room arrives copies just once", async () => {
+    await mount();
+    await run("chat.ready()");
+    await type("hello");
+    await enter();
+    await tap("#invite");
+    const [[, request]] = await commands("StartChatLinkOnly");
+    await made("b", request);
+    assert.deepEqual(await commands("LinkAgain"), []);
+    assert.deepEqual(await read("copied"), ["link"]);
+  });
+
+  await t.test("reconnection and revoked permission while confirming an AI change", async () => {
+    await mount();
+    await resume();
+    const link = { channel_id: "old", link_id: "L", owner_is_me: true,
+      state: "Connected", agent_label: "Codex", may_remove: true, number: "testroom", call_back: "return" };
+    await emit("HydrateLink", link);
+    await emit("ChatHere", "old", ["peer"], [["L", "Away"]]);
+    const online = () => read("getComputedStyle(document.querySelector('#chat-title i')).visibility");
+    assert.equal(await online(), "visible");
+    await emit("WsConnectionState", false);
+    assert.equal(await online(), "hidden");
+    assert(!await visible("#chat-help button"));
+    await emit("WsConnectionState", true);
+    await emit("HydrateLink", { ...link, call_back: "updated" });
+    await tap("#chat-help button");
+    assert.deepEqual(await read("copied"), ["updated"]);
+    await tap("#more");
+    await tap("#dialog-body button:nth-of-type(2)");
+    await emit("HydrateLink", { ...link, may_remove: false });
+    await tap(".choices .danger");
+    assert.deepEqual(await commands("DisconnectLink"), []);
+    assert(!await visible("#chat-dialog"));
+  });
+
+  await t.test("only Pion authorizes clearing after a failure", async () => {
+    await mount();
+    await resume();
+    await type("kept until cleared");
+    await tap("#history");
+    await tap("#profile");
+    await tap("#dialog-body .danger");
+    await tap(".choices .danger");
+    const failure = { t: "ClearChatsFailed", a: ["short"], clear_text: "detail",
+      retry_force: false, can_force: false };
+    await event(failure);
+    assert.equal(await read("document.querySelector('#dialog-body p').textContent"), "detail");
+    assert.equal(await read("editor.value"), "kept until cleared");
+    assert(!await visible("#dialog-body .danger"));
+    await tap("#dialog-body .primary");
+    await event({ ...failure, can_force: true });
+    await tap("#dialog-body .danger");
+    await event({ ...failure, retry_force: true });
+    await tap("#dialog-body .primary");
+    assert.deepEqual(await commands("ClearLocalChats"), [[false], [false], [true], [true]]);
+    await emit("LocalChatsCleared");
+    assert.equal(await read("editor.value"), "");
+    assert(!await visible("#history"));
+    assert(await visible("#brand"));
+  });
+
+  for (const width of [390, 999]) {
+    await t.test("pick one of two identical remarks by sequence at " + width, async () => {
+      await mount({ width });
+      await resume();
+      await say("9007199254740993", 0);
+      assert.equal(await visible("#split"), width === 390);
+      await say("9007199254740994", 1, true);
+      await say("9007199254740995", 2);
+      await tap("#split");
+      const sheet = "#messages dialog[open]";
+      assert.deepEqual(await read(`(() => {
+        const box = document.querySelector('${sheet}').getBoundingClientRect();
+        return [box.width, box.height];
+      })()`), width === 390 ? [390, 422] : [360, 264]);
+      await tap(sheet + ' [data-seq="9007199254740995"] button');
+      assert(!await visible(sheet));
+      assert(await visible('.msg-center [data-seq="9007199254740995"].msg-picked'));
+      if (width === 390) {
+        await tap("#split");
+        assert.equal(await read("history.state.mlChat"), 2);
+        await back();
+        assert(!await visible(sheet));
+        assert(!await visible("#chat-list"));
+        assert.equal(await read("history.state.mlChat"), 1);
+        await back();
+        assert(await visible("#chat-list"));
+        assert.deepEqual(await commands("ChatUp"), [["old"], [""]]);
+      }
+    });
+  }
+
+  await t.test("two chats keep independent reading positions across switches and a new draft", async () => {
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      for (const id of ["Lin", "Maya"]) {
+        await emit("HydrateChannel", { ...channel(id, "peer"), peer_display_name: id });
+        await run(`(() => {
+          for (let seq = 1; seq <= 100; ++seq) {
+            chat.receive({ t: "HydrateMessage", previous: -1, position: seq - 1,
+              a: [{ channel_id: "${id}", seq: String(seq), row: "0", note: { t: "Said", a: [] },
+                shown_body: "${id} " + seq, author: "${id}", mine: false, agent: false, sent_at_ms: "500" }] });
+          }
+        })()`);
+      }
+      await emit("GoOnWith", "Maya");
+      await run("chat.ready()");
+      const choose = async name => {
+        await tap("#history");
+        await tap('#rooms button[aria-label="' + name + '"]');
+        await frame();
+      };
+      const at = label => read(`(() => {
+        const view = document.querySelector(".msg-center .msg-scroll");
+        const item = [...view.querySelectorAll(".msg-words")].find(node => node.textContent === "${label}");
+        return item ? item.getBoundingClientRect().top - view.getBoundingClientRect().top : null;
+      })()`);
+      async function park(label, n) {
+        await run(`document.querySelector(".msg-center .msg-scroll").scrollTop = 68 * (${n} - 1)`);
+        await frame();
+        const delta = await at(label);
+        assert.notEqual(delta, null);
+        await run(`document.querySelector(".msg-center .msg-scroll").scrollTop += ${delta - 40}`);
+        await frame();
+        assert(Math.abs(await at(label) - 40) <= 1, label);
+      }
+      await park("Maya 31", 31);
+      await choose("Lin");
+      await park("Lin 18", 18);
+      for (const [name, label, fresh] of [
+        ["Maya", "Maya 31", false], ["Lin", "Lin 18", false],
+        ["Maya", "Maya 31", true], ["Lin", "Lin 18", true],
+      ]) {
+        if (fresh) await tap("#new-chat");
+        await choose(name);
+        const y = await at(label);
+        assert(Math.abs(y - 40) <= 1, label + " at " + y + " on " + width + " via draft " + fresh);
+      }
+    }
+  });
+
+  await t.test("desktop activity is projected from Pion without moving the history button", async () => {
+    await mount();
+    const other = { ...channel("other", "peer2"), peer_display_name: "Lin" };
+    await emit("HydrateChannel", other);
+    await resume();
+    const badge = "#history .activity";
+    const row = '#rooms button[aria-label="Lin"]';
+    const rect = selector => read(`(() => {
+      const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return [r.x, r.y, r.width, r.height];
+    })()`);
+    const history = await rect("#history");
+    await say("1", 0);
+    assert(!await visible(badge));
+    await emit("DesktopActivity", "other", true);
+    await emit("DesktopActivity", "other", true);
+    await emit("HydrateChannel", other);
+    assert.deepEqual(await rect("#history"), history);
+    const [x, y, width] = history;
+    assert.deepEqual(await rect(badge), [x + width - 9, y + 2, 7, 7]);
+    assert.equal(await read(`document.elementFromPoint(${x + width - 5}, ${y + 5}).id`), "history");
+    await tap("#history");
+    const [left, top, w, h] = await rect(row);
+    const [dx, dy, dw, dh] = await rect(row + " .activity");
+    assert.deepEqual([dx, dw, dh], [left + w - 17, 7, 7]);
+    assert(Math.abs(dy + dh / 2 - top - h / 2) < .02);
+    assert(!await visible("#rooms [aria-current] .activity"));
+    await tap(row);
+    assert(await visible(badge));
+    await emit("DesktopActivity", "old", true);
+    await emit("DesktopActivity", "other", false);
+    assert(await visible(badge));
+    await emit("DesktopActivity", "old", false);
+    assert(!await visible(badge));
+    await emit("DesktopActivity", "old", true);
+    await emit("LocalChatsCleared");
+    await resume();
+    assert(!await visible(badge));
+  });
+
+  async function firstMessage(width, lang) {
+    await mount({ width, lang });
+    await run("chat.ready()");
+    await type("first");
+    await enter();
+    const [[, request]] = await commands("StartChatLinkOnly");
+    await deliverFirst(request, "first");
+  }
+
+  // Record the rendered surface, native text line and hit areas on each frame.
+  async function track(event, duration = 0) {
+    return read(`new Promise(resolve => {
+      const field = document.getElementById("compose");
+      const box = id => document.querySelector(id).getBoundingClientRect();
+      const samples = [];
+      const until = performance.now() + ${duration};
+      const measure = () => {
+        const { top, bottom, width, height } = field.getBoundingClientRect();
+        const line = box("#ime").top + parseFloat(getComputedStyle(editor).paddingTop);
+        const first = box(".msg-center .msg-words");
+        samples.push({ bottom, width, height, inset: line - top, radius: getComputedStyle(field).borderRadius,
+          x: first.left, y: first.top, pane: box("#messages").height,
+          ai: box("#copy-ai").height, invite: box("#invite").height });
+      };
+      measure();
+      chat.receive(${JSON.stringify(event)});
+      function frame() {
+        measure();
+        if (samples.length > 4 && performance.now() >= until &&
+            !field.getAnimations().length && !field.parentNode.getAnimations().length) resolve(samples);
+        else requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    })`);
+  }
+
+  const join = () => track({ t: "HydrateChannel", a: [channel("old", "peer")] });
+  await t.test("copying the AI instructions twice keeps the first message in place in all five languages", async () => {
+    for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
+      await firstMessage(1060, lang);
+      const positions = () => read(`(() => {
+        const box = s => document.querySelector(s).getBoundingClientRect();
+        return [box(".msg-center .msg-words").top, box("#messages").height,
+          box("#copy-ai").top, box("#copy-ai").height, box("#compose").top - box("#ai-actions").top];
+      })()`);
+      const initial = await positions();
+      await tap("#copy-ai");
+      assert.deepEqual(await positions(), initial);
+      await emit("HydrateLink", { channel_id: "old", link_id: "L", owner_is_me: true, state: "WaitingRedeem" });
+      const samples = await track({ t: "AiStepChanged", a: [{
+        t: "Elsewhere", a: ["", "instructions", "L", "20000"], text: "waiting",
+      }] }, 200);
+      assert(samples.every(r => r.y === initial[0] && r.pane === initial[1] && r.ai === 36), lang);
+      assert.deepEqual(await positions(), initial);
+      await tap("#copy-ai");
+      assert.deepEqual(await positions(), initial);
+      assert.deepEqual(await read("copied"), ["instructions", "instructions"]);
+      assert.deepEqual(await commands("BringMyAi"), [["old", true]]);
+      assert.deepEqual(initial.slice(-2), [36, 84]);
+    }
+  });
+
+  await t.test("copying keeps the first message still and joining grows the editor upwards", async () => {
+    await firstMessage(1280);
+    await type("draft");
+    await key("ArrowLeft", 37, 8);
+    const selection = () => read("[document.activeElement === editor, editor.value, editor.selectionStart, editor.selectionEnd]");
+    const before = await selection();
+    assert.deepEqual(before, [true, "draft", 4, 5]);
+    await tap("#invite");
+    const copy = await track({ t: "LinkReady", a: ["old", "link"] }, 900);
+    assert.deepEqual(await read("[copied, activeCopy]"), [["link"], true]);
+    assert.equal(await read("document.querySelector('#ai-hint').innerText"), "邀请链接已复制，发给对方");
+    assert.equal(await read("document.querySelector('#copy-ai span').innerText"), "接入我的 AI");
+    assert(copy.every(r => r.height === 40 && r.invite === 36 && r.ai === 36));
+    assert(copy.every(r => r.x === copy[0].x && r.y === copy[0].y && r.pane === copy[0].pane));
+    assert.deepEqual(await selection(), before);
+    const frames = await join();
+    assert(frames.every(r => r.bottom === 792 && r.radius === "20px" && r.inset === 10));
+    assert(frames.every((r, i) => !i || r.height >= frames[i - 1].height));
+    assert(frames.some(r => r.height > 40 && r.height < 74));
+    assert.deepEqual([frames.at(-1).height, frames.at(-1).width], [74, 620]);
+    assert.deepEqual(await selection(), before);
+    const close = await track({ t: "HydrateLink", a: [{ channel_id: "old", link_id: "L", owner_is_me: true,
+      state: "Connected", agent_label: "Codex" }] });
+    assert(close.every(r => r.bottom === 792 && r.radius === "20px" && r.inset === 10));
+    assert(close.every((r, i) => !i || r.height <= close[i - 1].height));
+    assert(close.some(r => r.height > 40 && r.height < 74));
+    assert.equal(close.at(-1).height, 40);
+    assert.deepEqual(await selection(), before);
+    await type("!");
+    assert.equal(await read("editor.value"), "draf!");
+    assert.equal((await commands("SendMessage")).length, 1);
+  });
+
+  await t.test("reduced motion, the six-line draft and the phone keep their own sizes", async () => {
+    await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await firstMessage(1280);
+    const frames = await join();
+    assert(frames.slice(1).every(r => r.height === 74 && r.width === 620));
+    await type("one\ntwo\nthree\nfour\nfive\nsix\nseven");
+    assert.deepEqual(await read("[document.querySelector('#compose').getBoundingClientRect().height, " +
+      "getComputedStyle(document.querySelector('#compose')).borderRadius]"), [174, "20px"]);
+    await firstMessage(1000);
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 1000, height: 540, mobile: false, deviceScaleFactor: 3 });
+    await frame();
+    const short = await join();
+    assert(short.every(r => r.bottom === 536 && r.x === short[0].x && r.y === short[0].y));
+    await firstMessage(390);
+    assert((await join()).every(r => r.height === 48 && r.width === 358 && r.radius === "24px"));
+  });
+});

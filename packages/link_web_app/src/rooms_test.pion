@@ -1,0 +1,243 @@
+import "json"
+import "link_model"
+
+fn sample_room() -> link_model::ChannelRecoverability {
+  link_model::ChannelRecoverability::{
+    channel_id: "c", channel_name: "private-value", current_epoch: 1L, recoverable_from_epoch: 1L,
+    recoverable: true, status_note: "private-value", mode: link_model::ChannelMode::Persistent, expires_at_ms: 0L,
+    promote_state: link_model::PromoteState::None, peer_user_id: "u2", peer_handle: "private-value",
+    peer_display_name: "Maya", peer_is_friend: false, made_by_me: true, over: link_model::ChatEnd::GoesOn,
+    people: [
+      link_model::ChatPerson::{ user_id: "u1", name: "Lin", here: true, me: true },
+      link_model::ChatPerson::{ user_id: "u2", name: "Maya", here: true, me: false },
+    ],
+  }
+}
+
+fn sample_link() -> link_model::ActiveLink {
+  link_model::ActiveLink::{
+    link_id: "l", channel_id: "c", channel_name: "private-value", is_app_link: false,
+    inviter_label: "private-value", state: link_model::AgentState::Connected, epoch_id: 1L,
+    ttl_label: "", app_domain: "private-value", domain_verified: false, token_preview: "private-value",
+    expires_at_ms: 1000L, agent_label: "Helper", link_mode: link_model::LinkMode::Temporary, owner_is_me: false,
+    may_remove: true, owner: link_model::Who::named("Maya"), number: "private-value",
+  }
+}
+
+fn event_named(events : Array[json::Json], tag : String) -> json::Json {
+  for e in events { if e.get_str("t") == Some(tag) { return e } }
+  panic("missing " + tag)
+}
+
+fn first_of(events : Array[json::Json], tag : String) -> json::Json { arg(event_named(events, tag), 0) }
+
+test "room actions reflect the maker, unfinished changes, time and unusable rosters" {
+  let page = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  let room = sample_room()
+  let ch = arg(one(page, link_model::Ev::HydrateChannel(room)), 0)
+  debug_assert(ch.get_str("channel_name") == Some("Maya") && ch.get_bool("may_remove") == Some(true), "maker")
+  debug_assert(ch.get_bool("may_leave") == Some(false) && ch.get_bool("can_send") == Some(true), "open")
+  let l = arg(one(page, link_model::Ev::HydrateLink(sample_link())), 0)
+  debug_assert(l.get_bool("visible") == Some(true) && l.get_bool("may_remove") == Some(true), "visible")
+  debug_assert(l.get("token_preview") is None && l.get_str("number") == Some(""), "no invitation details")
+  let _ = one(page, link_model::Ev::HydrateClock(999L))
+  let expired = first_of(capture(page, link_model::Ev::HydrateClock(1000L)), "HydrateLink")
+  debug_assert(expired.get_str("state") == Some("Expired") && expired.get_str("state_text").unwrap_or("") != "", "expiry")
+  let back = first_of(capture(page, link_model::Ev::HydrateClock(800L)), "HydrateLink")
+  debug_assert(back.get_str("state") == Some("Connected"), "corrected clock")
+  let busy = capture(page, link_model::Ev::ChatUndone("c", link_model::Undone::Leave(true)))
+  let locked = first_of(busy, "HydrateChannel")
+  debug_assert(locked.get_bool("may_remove") == Some(false) && locked.get_bool("can_send") == Some(false), "pending leave")
+  debug_assert(first_of(busy, "HydrateLink").get_bool("may_remove") == Some(false), "no removal during leave")
+  let _ = capture(page, link_model::Ev::ChatUndone("c", link_model::Undone::Nothing))
+  let ended = capture(page, link_model::Ev::ChatOver("c", link_model::ChatEnd::NeedsUpdate))
+  debug_assert(first_of(ended, "HydrateLink").get_bool("visible") == Some(false), "unverified roster")
+  debug_assert(first_of(ended, "HydrateChannel").get_bool("can_send") == Some(false), "update first")
+  debug_assert(arg(ended[ended.length() - 1], 1).get_str("text").unwrap_or("").contains("Reload"), "web remedy")
+  let guest = link_model::ChannelRecoverability::{ ..room, made_by_me: false }
+  let other = first_of(capture(page, link_model::Ev::HydrateChannel(guest)), "HydrateChannel")
+  debug_assert(other.get_bool("may_leave") == Some(true) && other.get_bool("may_remove") == Some(false), "guest")
+  let gone = capture(page, link_model::Ev::LinkDisconnected("c", "l"))
+  debug_assert(first_of(gone, "HydrateLink").get_bool("visible") == Some(false), "disconnected")
+}
+
+test "localization follows each page independently, including nested failure reasons and activity" {
+  for lang in ["zh", "zh-TW", "en", "ja", "ko"] {
+    let l = link_model::lang_of(lang)
+    let page = BrowserPage::new(l, link_model::OpenedIn::Safari)
+    let now = link_model::AiNow::Works
+    let here = one(page, link_model::Ev::ChatHere("c", ["u2"], [("l", now)]))
+    let states = arg(here, 2).as_array().unwrap_or([])
+    let words = here.get_array("activity").unwrap_or([])
+    debug_assert(states[0].as_array().unwrap_or([])[1].as_str() == Some("Works"), "plain control tag")
+    let text = words[0].as_array().unwrap_or([])[1].as_str().unwrap_or("")
+    debug_assert(text != "" && text != "Works", "human activity")
+    let trouble = link_model::AiTrouble::Other
+    let step = arg(one(page, link_model::Ev::AiStepChanged(link_model::AiStep::Failed(trouble, true))), 0)
+    debug_assert(step.get_str("text") == Some(trouble.words_in(l, link_model::OpenedIn::Safari, true)), "same app wording")
+    debug_assert(arg(step, 0).get_str("text") == step.get_str("text") && arg(step, 1).as_bool() == Some(true), "nested AI reason")
+    let fail = link_model::LinkTrouble::Expired
+    let link = arg(one(page, link_model::Ev::LinkOpenFailed(fail)), 0)
+    debug_assert(link.get_str("text").unwrap_or("").contains(fail.title_in(l)), "link reason")
+    let trying = link_model::AiWait::Trying(link_model::Why::Offline)
+    let wait = arg(one(page, link_model::Ev::AiWaits("c", "l", trying)), 2)
+    debug_assert(arg(wait, 0).as_str() == Some(link_model::Why::Offline.words_in(l)), "localized why")
+    let blocked = link_model::Undone::Remove(link_model::Who::named("Maya"), true)
+    let undone = arg(one(page, link_model::Ev::ChatUndone("c", blocked)), 1)
+    debug_assert(undone.get_str("text") == Some(blocked.words_in(l)), "localized unfinished action")
+    for stop in [link_model::AiStop::Older, link_model::AiStop::ChatOver, link_model::AiStop::Past] {
+      let no = link_model::AiStep::Failed(link_model::AiTrouble::KeptOut(stop), false)
+      let reply = arg(one(page, link_model::Ev::AiStepChanged(no)), 0)
+      debug_assert(reply.get_str("text").unwrap_or("") != "" && reply.get_str("text") == arg(reply, 0).get_str("text"), "kept out")
+    }
+    let ended = capture(page, link_model::Ev::ChatOver("c", link_model::ChatEnd::Over))
+    debug_assert(first_of(ended, "ChatHere").as_str() == Some("c"), "clear old presence immediately")
+    let closed = one(page, link_model::Ev::ChatHere("c", ["u2"], [("l", now)]))
+    debug_assert(arg(closed, 2).as_array().unwrap_or([]).is_empty(), "no presence in ended room")
+  }
+}
+
+test "pending actions, count before clearing, and messages that never left the room" {
+  let page = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  let draft = fn(id : String, state : link_model::SendState) -> link_model::UnsentMessage {
+    link_model::UnsentMessage::{ channel_id: "c", req_id: id, body: "a\u{202e}b", at_ms: 9007199254740993L, state }
+  }
+  let pending = one(page, link_model::Ev::UnsentMessages([
+    draft("a", link_model::SendState::Sending), draft("b", link_model::SendState::Unsure),
+    draft("c", link_model::SendState::WaitsForNet), draft("d", link_model::SendState::WaitsForPeer),
+    draft("e", link_model::SendState::NotSent(link_model::Why::Slow)),
+  ]))
+  debug_assert(pending.get_str("clear_text") == Some(link_model::say_clear_local_chats_detail(page.words.lang, 5)), "count")
+  for i, row in arg(pending, 0).as_array().unwrap_or([]) {
+    debug_assert(row.get_bool("can_retry") == Some(i == 4), "only failed")
+    debug_assert(row.get_bool("can_discard") == Some(i == 1 || i == 2 || i == 4), "only cancellable")
+    debug_assert(row.get_str("shown_body") == Some("ab") && row.get("body") is None, "clean")
+  }
+  let closed = first_of(capture(page, link_model::Ev::ChatOver("c", link_model::ChatEnd::Over)), "UnsentMessages")
+  let rest = closed.as_array().unwrap_or([])
+  debug_assert(rest[3].get_bool("can_discard") == Some(true) && rest[4].get_bool("can_retry") == Some(false), "ended")
+  let left = first_of(capture(page, link_model::Ev::ChatOver("c", link_model::ChatEnd::ILeft)), "UnsentMessages")
+  debug_assert(left.as_array().unwrap_or([]).length() == 4, "nothing still awaiting their arrival")
+  let _ = one(page, link_model::Ev::ClearChatsFailed(link_model::Notice::NotWiped))
+  debug_assert(page.rooms.is_empty() && page.pending.is_empty(), "already removed from this page")
+}
+
+test "a changed roster refreshes authors and warnings without adding another message" {
+  let page = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  let ch = sample_room()
+  let _ = one(page, link_model::Ev::HydrateChannel(ch))
+  let m = link_model::ChatMessage::{
+    ..sample_message(4L, "hi"), speaker_role: link_model::SpeakerRole::PeerHuman, who: link_model::peer_of(ch),
+  }
+  let row = arg(one(page, link_model::Ev::HydrateMessage(m)), 0)
+  debug_assert(row.get_str("author") == Some("Maya") && row.get_bool("mine") == Some(false), "original author")
+  let updated = link_model::ChannelRecoverability::{
+    ..ch, people: [ch.people[0], link_model::ChatPerson::{ ..ch.people[1], here: false }],
+  }
+  let renamed = first_of(capture(page, link_model::Ev::HydrateChannel(updated)), "HydrateMessage")
+  debug_assert(renamed.get_str("author") == Some(link_model::peer_of(updated).name_in(page.words.lang)), "mark left")
+  debug_assert(renamed.get_i64("previous") == Some(0L) && renamed.get_i64("position") == Some(0L), "replace only")
+  let peer = link_model::RoomDoubt::{ peer: true, order: false }
+  let order = link_model::RoomDoubt::{ peer: false, order: true }
+  let _ = one(page, link_model::Ev::RoomDoubted("c", peer, true, "private-value"))
+  let both = one(page, link_model::Ev::RoomDoubted("c", order, false, "private-value"))
+  debug_assert(arg(both, 1).get_bool("peer") == Some(true) && arg(both, 1).get_bool("order") == Some(true), "combined warning")
+  let _ = capture(page, link_model::Ev::ChatUndone("c", link_model::Undone::Leave(true)))
+  let unusable = capture(page, link_model::Ev::ChatOver("c", link_model::ChatEnd::Unusable))
+  let resumed = capture(page, link_model::Ev::ChatOver("c", link_model::ChatEnd::GoesOn))
+  for i, events in [unusable, resumed] {
+    let warning = arg(event_named(events, "RoomDoubted"), 1)
+    let action = arg(event_named(events, "ChatUndone"), 1)
+    debug_assert(warning.get_bool("order") == Some(i == 1), "warning hidden until verified")
+    debug_assert(action.get_str("t") == Some(if i == 1 { "Leave" } else { "Nothing" }), "action hidden until verified")
+  }
+  let next = one(page, link_model::Ev::RoomDoubted("c", order, true, "private-value"))
+  debug_assert(arg(next, 1).get_bool("peer") == Some(false) && arg(next, 3).as_str() == Some(link_model::integrity_words(page.words.lang)), "replaced warning")
+}
+
+test "call back copies the localized words for my absent AI and expires as soon as it returns" {
+  let mine = link_model::ActiveLink::{ ..sample_link(), owner_is_me: true, number: "k3f9ab" }
+  let gone = link_model::Ev::ChatHere("c", [], [("l", link_model::AiNow::Away)])
+  for lang in ["zh", "zh-TW", "en", "ja", "ko"] {
+    let l = link_model::lang_of(lang)
+    let page = BrowserPage::new(l, link_model::OpenedIn::Browser)
+    let _ = one(page, link_model::Ev::HydrateChannel(sample_room()))
+    let first = arg(one(page, link_model::Ev::HydrateLink(mine)), 0)
+    debug_assert(first.get_str("call_back") == Some(""), "unknown status is not away")
+    let prompt = link_model::say_call_ai_back(l, mine.number)
+    let recall = first_of(capture(page, gone), "HydrateLink")
+    debug_assert(recall.get_str("call_back") == Some(prompt), "copy exactly the page model's localized prompt")
+    debug_assert(prompt.contains("room history k3f9ab") && prompt.contains("room wait k3f9ab") && !prompt.contains("room join"), "already joined")
+    let _ = one(page, gone)
+    let back = first_of(capture(page, link_model::Ev::ChatHere("c", [], [("l", link_model::AiNow::Works)])), "HydrateLink")
+    debug_assert(back.get_str("call_back") == Some(""), "clear stale action")
+    let _ = capture(page, gone)
+    let paused = first_of(capture(page, link_model::Ev::ChatUndone("c", link_model::Undone::Leave(true))), "HydrateLink")
+    debug_assert(paused.get_str("call_back") == Some(""), "no recall during leave")
+    let again = first_of(capture(page, link_model::Ev::ChatUndone("c", link_model::Undone::Nothing)), "HydrateLink")
+    debug_assert(again.get_str("call_back") == Some(prompt), "only restore while still away")
+    let ended = first_of(capture(page, link_model::Ev::ChatOver("c", link_model::ChatEnd::Over)), "HydrateLink")
+    debug_assert(ended.get_str("call_back") == Some(""), "no recall in closed room")
+    let step = link_model::AiStep::Elsewhere("", "example join", "l", 42L)
+    let invite = arg(one(page, link_model::Ev::AiStepChanged(step)), 0)
+    debug_assert(arg(invite, 1).as_str() == Some(link_model::say_copy_ai_prompt(l, "example join")), "new invite stays in slot one")
+    debug_assert(!invite.get_str("text").unwrap_or("").contains("example join"), "command never becomes a status")
+  }
+}
+
+test "recall follows each link and room, including presence before links, expiry, disconnect and offline" {
+  let page = BrowserPage::new(link_model::Lang::Zh, link_model::OpenedIn::Browser)
+  let mine = link_model::ActiveLink::{ ..sample_link(), owner_is_me: true, number: "k3f9ab" }
+  let gone = link_model::Ev::ChatHere("c", [], [("l", link_model::AiNow::Away), ("another", link_model::AiNow::Listens)])
+  let _ = one(page, gone)
+  for link in [
+    sample_link(), link_model::ActiveLink::{ ..mine, is_app_link: true }, link_model::ActiveLink::{ ..mine, number: "" },
+    link_model::ActiveLink::{ ..mine, number: "bad\nprivate-value" }, link_model::ActiveLink::{ ..mine, channel_id: "other" },
+    link_model::ActiveLink::{ ..mine, state: link_model::AgentState::WaitingRedeem },
+    link_model::ActiveLink::{ ..mine, link_id: "another" },
+  ] {
+    let row = arg(one(page, link_model::Ev::HydrateLink(link)), 0)
+    debug_assert(row.get_str("call_back") == Some(""), "only mine, connected, numbered and away in this room")
+  }
+  let prompt = link_model::say_call_ai_back(page.words.lang, mine.number)
+  let copy = fn(ev : link_model::Ev) -> Option[String] {
+    first_of(capture(page, ev), "HydrateLink").get_str("call_back")
+  }
+  debug_assert(copy(link_model::Ev::HydrateLink(mine)) == Some(prompt), "remember earlier presence")
+  debug_assert(copy(link_model::Ev::WsConnectionState(false)) == Some(""), "disconnect clears presence")
+  let _ = one(page, link_model::Ev::WsConnectionState(true))
+  debug_assert(copy(gone) == Some(prompt), "new report")
+  debug_assert(copy(link_model::Ev::LinkDisconnected("c", "l")) == Some(""), "removed")
+  debug_assert(copy(link_model::Ev::HydrateLink(mine)) == Some(""), "stale away report is gone")
+  debug_assert(copy(gone) == Some(prompt), "new absence")
+  debug_assert(copy(link_model::Ev::ChatHere("c", [], [])) == Some(""), "empty report replaces the old one")
+  debug_assert(copy(gone) == Some(prompt), "visible before deadline")
+  for ev in capture(page, link_model::Ev::HydrateClock(1000L)) {
+    if ev.get_str("t") == Some("HydrateLink") { debug_assert(arg(ev, 0).get_str("call_back") == Some(""), "expired") }
+  }
+  debug_assert(copy(link_model::Ev::HydrateLink(mine)) == Some(""), "still expired")
+}
+
+test "room changes publish send, leave and recall controls together" {
+  let p = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  let guest = link_model::ChannelRecoverability::{ ..sample_room(), made_by_me: false }
+  let mine = link_model::ActiveLink::{ ..sample_link(), owner_is_me: true, number: "k3f9ab" }
+  let _ = one(p, link_model::Ev::HydrateChannel(guest))
+  let _ = one(p, link_model::Ev::HydrateLink(mine))
+  let away = link_model::Ev::ChatHere("c", [], [("l", link_model::AiNow::Away)])
+  let _ = capture(p, away)
+  let check = fn(ev : link_model::Ev, send : Bool, leave : Bool, recall : Bool) -> Unit {
+    let changes = capture(p, ev)
+    let ch = first_of(changes, "HydrateChannel")
+    debug_assert(ch.get_bool("can_send") == Some(send) && ch.get_bool("may_leave") == Some(leave), "channel controls")
+    let words = if recall { link_model::say_call_ai_back(p.words.lang, mine.number) } else { "" }
+    debug_assert(first_of(changes, "HydrateLink").get_str("call_back") == Some(words), "recall")
+  }
+  check(link_model::Ev::ChatUndone("c", link_model::Undone::Leave(true)), false, false, false)
+  check(link_model::Ev::ChatUndone("c", link_model::Undone::Nothing), true, true, true)
+  check(link_model::Ev::ChatOver("c", link_model::ChatEnd::Over), false, false, false)
+  check(link_model::Ev::ChatOver("c", link_model::ChatEnd::GoesOn), true, true, false)
+  let fresh = first_of(capture(p, away), "HydrateLink")
+  debug_assert(fresh.get_str("call_back") == Some(link_model::say_call_ai_back(p.words.lang, mine.number)), "fresh report")
+  check(link_model::Ev::ChatOver("c", link_model::ChatEnd::LinkRanOut), false, true, false)
+}

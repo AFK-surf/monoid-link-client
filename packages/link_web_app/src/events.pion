@@ -1,0 +1,185 @@
+import "json"
+import "link_core"
+import "link_model"
+
+struct BrowserPage {
+  words : PageWords
+  rooms : Map[String, Room]
+  activity : DesktopActivity
+  mut pending : ImmArray[link_model::UnsentMessage]
+  mut now : Int64
+  mut next_expiry : Int64
+  mut clear_failed : Bool
+}
+
+fn BrowserPage::new(lang : link_model::Lang, opened : link_model::OpenedIn) -> BrowserPage {
+  BrowserPage::{
+    words: PageWords::{ lang, opened }, rooms: Map::new(), activity: DesktopActivity::new(),
+    pending: [], now: 0L, next_expiry: 0L, clear_failed: false,
+  }
+}
+
+fn BrowserPage::room(self : BrowserPage, id : String) -> Room {
+  if self.rooms.get(id) is Some(room) { return room }
+  let room = Room::new(self.words)
+  self.rooms.set(id, room)
+  room
+}
+
+fn BrowserPage::forget_chats(self : BrowserPage, send : (String) -> Unit) -> Unit {
+  self.activity.reset(send)
+  self.rooms.clear()
+  self.pending = []
+  self.next_expiry = 0L
+  self.clear_failed = false
+}
+
+fn post(value : json::Json, send : (String) -> Unit) -> Unit {
+  if json::stringify(value) is Ok(text) { send(text) }
+}
+
+// These four results alone can be nested in a preview. Do not let a nested
+// event forward clipboard data, mutate the timeline or reset this page.
+fn BrowserPage::preview_result(self : BrowserPage, ev : link_model::Ev) -> Option[json::Json] {
+  let result = match ev {
+    link_model::Ev::SelectChannel(id) => event("SelectChannel", [string(id)])
+    link_model::Ev::StatusNotice(n) => event("StatusNotice", [self.words.notice(n)])
+    link_model::Ev::LinkOpenFailed(why) => event("LinkOpenFailed", [self.words.link_trouble(why)])
+    link_model::Ev::LinkOpened(card) => event("LinkOpened", [json::Json::obj([
+      ("channel_id", string(card.channel_id)),
+      ("name", string(link_model::own_name(link_core::clean_join_text(card.name)))),
+      ("ai", string(link_model::ai_name(link_core::clean_join_text(card.ai), []))),
+      ("task", string(link_model::said_task(link_core::clean_join_text(card.task)))),
+    ])])
+    _ => return None
+  }
+  Some(result)
+}
+
+// Deliberate allowlist. For example, the native account and recovery flows
+// have events with credentials. No fallback to serializing an entire Ev.
+fn BrowserPage::tell(self : BrowserPage, ev : link_model::Ev, send : (String) -> Unit) -> Unit {
+  let value = match ev {
+    link_model::Ev::HydrateClock(now) => {
+      self.clock(now, send)
+      event("HydrateClock", [decimal(now)])
+    }
+    link_model::Ev::HydrateAccount(label, _, _, signed_in, online) => {
+      // A refresh rebuilds the channel list, but keeps this account's dots
+      // and sequence numbers until the list has been told successfully.
+      if !signed_in || self.activity.account != Some(label) { self.forget_chats(send) }
+      if signed_in { self.activity.account = Some(label) }
+      self.activity.listed.clear()
+      json::Json::obj([
+        ("t", string("HydrateAccount")), ("a", json::Json::arr([string(""), string(""), decimal(0L), flag(signed_in), flag(online)])),
+        ("clear_text", string(link_model::say_clear_local_chats_detail(self.words.lang, self.pending.length()))),
+      ])
+    }
+    link_model::Ev::AccountSwitched(_) => return self.forget_chats(send)
+    link_model::Ev::HydrateProfile(_, name) =>
+    event("HydrateProfile", [string(""), string(link_core::clean_join_text(name))])
+    link_model::Ev::DisplayNameSaveDone(ok, n) => event("DisplayNameSaveDone", [flag(ok), self.words.notice(n)])
+    link_model::Ev::WsConnectionState(up) => {
+      // A new socket tells presence afresh. No stale recall action while offline.
+      if !up {
+        for id in self.rooms.keys() {
+          if self.room(id).has_presence { post(self.presence(id, [], [], send), send) }
+        }
+      }
+      event("WsConnectionState", [flag(up)])
+    }
+    link_model::Ev::ServerSyncDone(ok, n) => {
+      if ok { self.activity.synced(send) }
+      event("ServerSyncDone", [flag(ok), self.words.notice(n)])
+    }
+    link_model::Ev::HydrateChannel(ch) => {
+      self.activity.listed.set(ch.channel_id, true)
+      let room = self.room(ch.channel_id)
+      let changed = room.over != ch.over || room.people != ch.people
+      room.channel = Some(ch)
+      room.change_end(ch.channel_id, ch.over, send)
+      room.rename(ch.people, send)
+      if changed { self.refresh_controls(ch.channel_id, send) }
+      room.channel_event(ch)
+    }
+    link_model::Ev::HydrateLink(l) => self.remember_link(l)
+    link_model::Ev::HydrateMessage(m) => {
+      self.activity.received(m, send)
+      return self.room(m.channel_id).receive(m, send)
+    }
+    link_model::Ev::UnsentMessages(all) => {
+      self.pending = all
+      self.unsent()
+    }
+    link_model::Ev::MessageSendResult(req, id, sent, unsure, n) =>
+    event("MessageSendResult", [string(req), string(id), flag(sent), flag(unsure), self.words.notice(n)])
+    link_model::Ev::RoomTask(id, task) => event("RoomTask", [string(id), string(link_model::said_task(link_core::clean_join_text(task)))])
+    link_model::Ev::RoomDoubted(id, what, anew, _) => self.room(id).doubt_event(id, what, anew)
+    link_model::Ev::ChatHere(id, people, ais) => self.presence(id, people, ais, send)
+    link_model::Ev::ChatOver(id, over) => {
+      let room = self.room(id)
+      if room.over != over {
+        room.change_end(id, over, send)
+        if room.channel is Some(ch) { post(room.channel_event(ch), send) }
+        self.refresh_controls(id, send)
+      }
+      event("ChatOver", [string(id), self.words.end_view(over)])
+    }
+    link_model::Ev::ChatUndone(id, what) => {
+      let room = self.room(id)
+      if room.undone != what {
+        room.undone = what
+        if room.channel is Some(ch) { post(room.channel_event(ch), send) }
+        self.refresh_controls(id, send)
+      }
+      room.undone_event(id)
+    }
+    link_model::Ev::GivenBefore(id, link, words, until_ms) =>
+    event("GivenBefore", [string(id), flag(link), string(words), decimal(until_ms)])
+    link_model::Ev::GoOnWith(id) => event("GoOnWith", [string(id)])
+    link_model::Ev::PeerAccountTypes(pairs) => {
+      let types : Array[json::Json] = []
+      for p in pairs { types.push(json::Json::arr([string(p.0), account_type(p.1)])) }
+      event("PeerAccountTypes", [json::Json::arr(types)])
+    }
+    link_model::Ev::LinkAccountType(t) => event("LinkAccountType", [account_type(t)])
+    link_model::Ev::LinkAdmitted(id, lid, epoch) => {
+      self.room(id).set_link(lid, link_model::AgentState::Connected, self.now, send)
+      event("LinkAdmitted", [string(id), string(lid), decimal(epoch)])
+    }
+    link_model::Ev::LinkDisconnected(id, lid) => {
+      self.room(id).set_link(lid, link_model::AgentState::DisconnectedBlinded, self.now, send)
+      event("LinkDisconnected", [string(id), string(lid)])
+    }
+    link_model::Ev::LinkPreview(request, result) => match self.preview_result(result) {
+      Some(inner) => event("LinkPreview", [integer(request), inner])
+      None => return ()
+    }
+    link_model::Ev::LinkAgainFailed(id, n) => event("LinkAgainFailed", [string(id), self.words.notice(n)])
+    // Only these dedicated copy/share paths carry invitation material.
+    link_model::Ev::LinkReady(id, url) => event("LinkReady", [string(id), string(url)])
+    link_model::Ev::LinkReadyFor(req, id, url) => event("LinkReadyFor", [string(req), string(id), string(url)])
+    link_model::Ev::CopyToClipboard(text) => event("CopyToClipboard", [string(text)])
+    link_model::Ev::AiStepChanged(step) => event("AiStepChanged", [self.words.ai_step(step)])
+    link_model::Ev::AiWaits(id, lid, how) => event("AiWaits", [string(id), string(lid), self.words.ai_wait(how)])
+    link_model::Ev::ClearChatsFailed(n) => {
+      let partial = n.still_kept()
+      let leave_failed = n is link_model::Notice::ClearChatsNotListed(_) || n is link_model::Notice::ClearChatsNotLeft(_, _)
+      if partial { self.forget_chats(send) }
+      self.clear_failed = partial || leave_failed
+      json::Json::obj([
+        ("t", string("ClearChatsFailed")), ("a", json::Json::arr([self.words.notice(n)])),
+        ("retry_force", flag(partial)), ("can_force", flag(leave_failed)),
+      ])
+    }
+    link_model::Ev::LocalChatsCleared => {
+      self.forget_chats(send)
+      event("LocalChatsCleared", [])
+    }
+    _ => match self.preview_result(ev) {
+      Some(v) => v
+      None => return ()
+    }
+  }
+  post(value, send)
+}
