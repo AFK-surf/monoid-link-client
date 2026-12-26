@@ -1,0 +1,278 @@
+import "crypto"
+import "hpke"
+
+fn da_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn da_bytes(fill : Int, n : Int) -> Bytes {
+  let mut out = Bytes::new(n)
+  for i in 0..<n {
+    out[i] = ((fill + i * 7) & 0xff).to_byte()
+  }
+  out
+}
+
+test "device approval SAS commits, detects swapped pubkey/commitment, and binds full context" {
+  let req_id = "11111111-1111-4111-8111-111111111111"
+  let user_id = "22222222-2222-4222-8222-222222222222"
+  let dev_new = "33333333-3333-4333-8333-333333333333"
+  let root_id = da_bytes(1, 32)
+  let pk_old_sign = da_bytes(2, 32)
+  let pk_new_sign = da_bytes(3, 32)
+  let pk_new_box = match box_public_key(da_bytes(4, 32)) { Ok(k) => k; Err(e) => panic(core_error_message(e)) }
+  let pk_new_box_alt = match box_public_key(da_bytes(11, 32)) { Ok(k) => k; Err(e) => panic(core_error_message(e)) }
+  let r_old = da_bytes(5, 32)
+  let r_new = da_bytes(6, 32)
+
+  let c_new = match device_approve_commit(req_id, user_id, root_id, dev_new, pk_new_sign, pk_new_box, r_new) {
+    Ok(c) => c
+    Err(e) => panic(core_error_message(e))
+  }
+  da_must(
+    verify_device_approve_commit(req_id, user_id, root_id, dev_new, pk_new_sign, pk_new_box, r_new, c_new).is_ok(),
+    "valid commit must verify",
+  )
+
+  match verify_device_approve_commit(req_id, user_id, root_id, dev_new, pk_new_sign, pk_new_box, da_bytes(9, 32), c_new) {
+    Err(CoreError::InvalidSignature(m)) => da_must(m == "没有连上，请重新开始", "fixed mismatch copy")
+    _ => panic("tampered r_new must fail")
+  }
+
+  da_must(
+    verify_device_approve_commit(req_id, user_id, root_id, dev_new, da_bytes(10, 32), pk_new_box, r_new, c_new).is_err(),
+    "swapped pk_new_sign must fail",
+  )
+  da_must(
+    verify_device_approve_commit(req_id, user_id, root_id, dev_new, pk_new_sign, pk_new_box_alt, r_new, c_new).is_err(),
+    "swapped pk_new_box must fail",
+  )
+
+  let sas = match device_approve_sas(req_id, user_id, root_id, pk_old_sign, pk_new_sign, pk_new_box, r_old, r_new) {
+    Ok(s) => s
+    Err(e) => panic(core_error_message(e))
+  }
+  da_must(sas.length() == 6, "SAS must be 6 digits")
+  let sas_other_old = match device_approve_sas(req_id, user_id, root_id, da_bytes(99, 32), pk_new_sign, pk_new_box, r_old, r_new) {
+    Ok(s) => s
+    Err(e) => panic(core_error_message(e))
+  }
+  da_must(sas != sas_other_old, "SAS must bind pk_old_sign")
+}
+
+test "device approval seals and opens >512 KiB bundle with pins and rejects incomplete/tampered chunks" {
+  let req_id = "11111111-1111-4111-8111-111111111111"
+  let root_id = da_bytes(1, 32)
+  let pk_new_sign = da_bytes(3, 32)
+  let r_old = da_bytes(5, 32)
+  let r_new = da_bytes(6, 32)
+  let sk_new_box = da_bytes(20, 32)
+  let pk_new_box = match box_public_key(sk_new_box) { Ok(k) => k; Err(e) => panic(core_error_message(e)) }
+
+  let payload = da_bytes(42, 573440)
+  let (chunks, bundle_sha) = match seal_device_approval_bundle(
+    req_id, root_id, pk_new_sign, pk_new_box, r_old, r_new, payload,
+    fn(idx : Int) -> Bytes { da_bytes(100 + idx, hpke::xwing_encap_seed_len) },
+  ) {
+    Ok(v) => v
+    Err(e) => panic(core_error_message(e))
+  }
+  da_must(chunks.length() == 3, "560 KiB must split into 3 chunks")
+  da_must(chunks[0].hpke_enc.length() == hpke::xwing_enc_len, "hpke_enc must be 1120 bytes (X-Wing suite 2)")
+
+  let reordered : Array[DeviceApprovalChunk] = [chunks[2], chunks[0], chunks[1]]
+  let opened = match open_device_approval_bundle(
+    req_id, root_id, pk_new_sign, sk_new_box, r_old, r_new, reordered, 3, payload.length(), bundle_sha,
+  ) {
+    Ok(b) => b
+    Err(e) => panic(core_error_message(e))
+  }
+  da_must(bytes_eq(opened, payload), "decrypted bundle must match exactly")
+
+  da_must(
+    open_device_approval_bundle(
+      req_id, root_id, pk_new_sign, sk_new_box, r_old, r_new, [chunks[0], chunks[1]], 3, payload.length(), bundle_sha,
+    ).is_err(),
+    "incomplete chunks must fail",
+  )
+
+  da_must(
+    open_device_approval_bundle(
+      req_id, root_id, pk_new_sign, sk_new_box, da_bytes(77, 32), r_new, chunks, 3, payload.length(), bundle_sha,
+    ).is_err(),
+    "wrong AAD must fail",
+  )
+}
+
+test "device approval old device local guard enforces 1 pending, 5/h, 15/d, expiry, and 24h not_me block" {
+  let mut g = DeviceApprovalGuard::new()
+  let t0 = 1700000000000L
+
+  da_must(g.admit("r0", "d0", t0 - 1L, t0).is_err(), "expired request rejected")
+
+  g = match g.admit("r1", "d1", t0 + 300000L, t0) { Ok(v) => v; Err(_) => panic("admit r1") }
+  da_must(g.admit("r2", "d2", t0 + 300000L, t0 + 1000L).is_err(), "only 1 active request allowed")
+
+  g = g.finish("r1", "d1", true, t0 + 2000L)
+  da_must(g.admit("r1b", "d1", t0 + 300000L, t0 + 3000L).is_err(), "d1 blocked for 24h")
+  da_must(g.admit("r1c", "d1", t0 + 86500000L, t0 + 86403000L).is_ok(), "d1 unblocked after 24h")
+
+  let mut gh = DeviceApprovalGuard::new()
+  for i in 0..<5 {
+    gh = match gh.admit("rh" + i.to_string(), "dh" + i.to_string(), t0 + 300000L, t0 + i.to_int64() * 1000L) {
+      Ok(v) => v.finish("rh" + i.to_string(), "dh" + i.to_string(), false, t0 + i.to_int64() * 1000L)
+      Err(_) => panic("hour admit")
+    }
+  }
+  da_must(gh.admit("rh5", "dh5", t0 + 300000L, t0 + 6000L).is_err(), "6th in hour rejected")
+
+  let mut gd = DeviceApprovalGuard::new()
+  for h in 0..<3 {
+    let base = t0 + h.to_int64() * 3700000L
+    for i in 0..<5 {
+      let id = "rd" + h.to_string() + "_" + i.to_string()
+      gd = match gd.admit(id, "dd", base + 300000L, base + i.to_int64() * 1000L) {
+        Ok(v) => v.finish(id, "dd", false, base + i.to_int64() * 1000L)
+        Err(_) => panic("day admit")
+      }
+    }
+  }
+  da_must(gd.admit("rd15", "dd", t0 + 12000000L, t0 + 11500000L).is_err(), "16th in day rejected")
+
+  let g_round = device_approval_guard_from_json(g.to_json())
+  da_must(g_round.is_blocked("d1", t0 + 3000L), "guard json roundtrip preserves 24h block")
+  da_must(g_round.recent_timestamps_ms.length() == 1, "guard json roundtrip preserves recent timestamps")
+
+  // Re-admitting the same request_id (e.g. after restart) must still count toward the 5/h quota.
+  let mut gsame = DeviceApprovalGuard::new()
+  for i in 0..<5 {
+    gsame = match gsame.admit("r-same", "d-same", t0 + 300000L, t0 + i.to_int64() * 1000L) {
+      Ok(v) => v
+      Err(_) => panic("same-id admit " + i.to_string())
+    }
+  }
+  da_must(gsame.recent_timestamps_ms.length() == 5, "re-admitting same request_id records 5 attempts")
+  da_must(gsame.admit("r-same", "d-same", t0 + 300000L, t0 + 6000L).is_err(), "6th same-id admit in hour rejected")
+}
+
+test "device approval bundle encodes >512 KiB epoch keys and verified contact pins losslessly" {
+  let mut channels : Array[ApprovalChannelBundle] = []
+  for ci in 0..<32 {
+    let mut epochs : Array[ApprovalEpochEntry] = []
+    for ei in 1..<251 {
+      epochs.push(ApprovalEpochEntry::{
+        epoch_id: ei.to_int64(),
+        k_epoch_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      })
+    }
+    channels.push(ApprovalChannelBundle::{
+      channel_id: "ch-" + ci.to_string(),
+      epochs: epochs,
+    })
+  }
+  let pins : Array[ApprovalPinEntry] = [
+    ApprovalPinEntry::{
+      peer_user_id: "u-maya",
+      pinned_root_id: "root-maya-b64",
+      verified: true,
+      verified_face_to_face: true,
+      display_name: "Maya",
+      handle: "maya",
+    },
+  ]
+  let encoded = encode_device_approval_bundle(DeviceApprovalTransferBundle::{
+    r_backup_b64: "",
+    channels: channels,
+    pins: pins,
+  })
+  da_must(encoded.length() > 524288, "bundle must exceed 512 KiB")
+
+  let req_id = "11111111-1111-4111-8111-111111111111"
+  let root_id = da_bytes(1, 32)
+  let pk_new_sign = da_bytes(3, 32)
+  let r_old = da_bytes(5, 32)
+  let r_new = da_bytes(6, 32)
+  let sk_new_box = da_bytes(20, 32)
+  let pk_new_box = match box_public_key(sk_new_box) { Ok(k) => k; Err(e) => panic(core_error_message(e)) }
+  let (chunks, bundle_sha) = match seal_device_approval_bundle(
+    req_id, root_id, pk_new_sign, pk_new_box, r_old, r_new, encoded,
+    fn(idx : Int) -> Bytes { da_bytes(120 + idx, hpke::xwing_encap_seed_len) },
+  ) {
+    Ok(v) => v
+    Err(e) => panic(core_error_message(e))
+  }
+  da_must(chunks.length() >= 3, ">512 KiB bundle splits into multiple chunks")
+  let opened = match open_device_approval_bundle(
+    req_id, root_id, pk_new_sign, sk_new_box, r_old, r_new, chunks, chunks.length(), encoded.length(), bundle_sha,
+  ) {
+    Ok(b) => b
+    Err(e) => panic(core_error_message(e))
+  }
+  let decoded = match decode_device_approval_bundle(opened) {
+    Ok(d) => d
+    Err(e) => panic(core_error_message(e))
+  }
+  da_must(decoded.channels.length() == 32, "all 32 channels preserved")
+  da_must(decoded.channels[31].epochs.length() == 250, "all 250 epochs preserved")
+  da_must(decoded.pins.length() == 1 && decoded.pins[0].verified && decoded.pins[0].verified_face_to_face, "verified pin preserved")
+  da_must(decoded.pins[0].pinned_root_id == "root-maya-b64", "pinned_root_id preserved")
+}
+
+test "device approval rejects 32-byte suite-1 keys, 32-byte hpke_enc, 32-byte eph seed, and bad modulus" {
+  let req_id = "11111111-1111-4111-8111-111111111111"
+  let user_id = "22222222-2222-4222-8222-222222222222"
+  let dev_new = "33333333-3333-4333-8333-333333333333"
+  let root_id = da_bytes(1, 32)
+  let pk_old_sign = da_bytes(2, 32)
+  let pk_new_sign = da_bytes(3, 32)
+  let r_old = da_bytes(5, 32)
+  let r_new = da_bytes(6, 32)
+  let sk_new_box = da_bytes(20, 32)
+  let pk_new_box = match box_public_key(sk_new_box) { Ok(k) => k; Err(e) => panic(core_error_message(e)) }
+  let pk_legacy_32 = da_bytes(9, 32)
+  let mut bad_mod = Bytes::new(hpke::xwing_public_key_len)
+  for i in 0..<hpke::xwing_public_key_len { bad_mod[i] = 0xff.to_byte() }
+  let payload = da_bytes(7, 128)
+
+  da_must(device_approve_commit(req_id, user_id, root_id, dev_new, pk_new_sign, pk_legacy_32, r_new).is_err(), "commit rejects 32B pk_new_box")
+  da_must(device_approve_commit(req_id, user_id, root_id, dev_new, pk_new_sign, bad_mod, r_new).is_err(), "commit rejects bad-modulus 1216B pk_new_box")
+  da_must(device_approve_sas(req_id, user_id, root_id, pk_old_sign, pk_new_sign, pk_legacy_32, r_old, r_new).is_err(), "sas rejects 32B pk_new_box")
+  da_must(
+    seal_device_approval_bundle(
+      req_id, root_id, pk_new_sign, pk_legacy_32, r_old, r_new, payload,
+      fn(_idx : Int) -> Bytes { da_bytes(30, hpke::xwing_encap_seed_len) },
+    ).is_err(),
+    "seal rejects 32B pk_new_box",
+  )
+  da_must(
+    seal_device_approval_bundle(
+      req_id, root_id, pk_new_sign, bad_mod, r_old, r_new, payload,
+      fn(_idx : Int) -> Bytes { da_bytes(30, hpke::xwing_encap_seed_len) },
+    ).is_err(),
+    "seal rejects bad-modulus 1216B pk_new_box",
+  )
+  da_must(
+    seal_device_approval_bundle(
+      req_id, root_id, pk_new_sign, pk_new_box, r_old, r_new, payload,
+      fn(_idx : Int) -> Bytes { da_bytes(30, 32) },
+    ).is_err(),
+    "seal rejects 32B ephemeral seed",
+  )
+
+  let (chunks, bundle_sha) = match seal_device_approval_bundle(
+    req_id, root_id, pk_new_sign, pk_new_box, r_old, r_new, payload,
+    fn(_idx : Int) -> Bytes { da_bytes(40, hpke::xwing_encap_seed_len) },
+  ) {
+    Ok(v) => v
+    Err(e) => panic(core_error_message(e))
+  }
+  let bad_chunk = DeviceApprovalChunk::{ ..chunks[0], hpke_enc: da_bytes(55, 32) }
+  da_must(
+    open_device_approval_bundle(
+      req_id, root_id, pk_new_sign, sk_new_box, r_old, r_new, [bad_chunk], 1, payload.length(), bundle_sha,
+    ).is_err(),
+    "open rejects 32B hpke_enc",
+  )
+}
