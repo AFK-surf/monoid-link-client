@@ -57,6 +57,7 @@ class Lane {
   body = el("div", "msg-window");
   reading = null; // null follows the end. Otherwise pin a key and its offset.
   top = 0;
+  extent = 0;
 
   constructor(label, draw, schedule) {
     this.draw = draw;
@@ -138,7 +139,13 @@ class Lane {
 
   remember() {
     const { scrollTop, clientHeight, scrollHeight } = this.view;
+    // Rotation can clamp scrollTop to the old content's end before narrower
+    // bubbles wrap. Only that exact clamp should keep following the end.
+    const clamped = !this.reading && scrollTop < this.top &&
+      Math.abs(scrollTop - Math.max(0, this.extent - clientHeight)) <= 1;
+    this.extent = scrollHeight;
     this.top = scrollTop;
+    if (clamped) return;
     const i = this.first(scrollTop);
     this.reading = i < this.rows.length && scrollHeight - clientHeight - scrollTop > 2
       ? { key: this.rows[i].key, offset: scrollTop - this.height(i), i } : null;
