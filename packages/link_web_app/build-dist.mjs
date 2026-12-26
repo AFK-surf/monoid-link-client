@@ -191,12 +191,19 @@ function shortHash(bytes) {
 function precompress(file) {
   if (args["skip-precompress"]) return;
   const raw = fs.readFileSync(file);
-  const br = zlib.brotliCompressSync(raw, {
-    params: {
-      [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
-      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
-    },
-  });
+  const params = {
+    [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+    [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+  };
+  let br = zlib.brotliCompressSync(raw, { params });
+  // A 256 KiB window often helps the chat core. Keep the default on
+  // builds where longer matches save more. Only the sidecar changes.
+  if (path.basename(file) === CORE) {
+    const small = zlib.brotliCompressSync(raw, {
+      params: { ...params, [zlib.constants.BROTLI_PARAM_LGWIN]: 18 },
+    });
+    if (small.length < br.length) br = small;
+  }
   if (br.length < raw.length) fs.writeFileSync(file + ".br", br);
 }
 

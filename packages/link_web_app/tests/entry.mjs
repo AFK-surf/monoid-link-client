@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { brotliDecompressSync } from "node:zlib";
+import { brotliCompressSync, brotliDecompressSync, constants } from "node:zlib";
 import { browser } from "../site/tests/chrome.mjs";
 import worker from "../worker/src/index.ts";
 import { locales } from "../site/locale.mjs";
@@ -21,6 +21,20 @@ test("the invitation preview changes just the page title", () => {
   const invite = file("join.html").toString();
   assert.match(home, /<title>monoid\.link<\/title>/);
   assert.equal(invite, home.replace("<title>monoid.link</title>", "<title>有人邀你聊天</title>"));
+});
+
+test("the published chat core uses the smaller Brotli encoding", () => {
+  const url = asset(file("index.html").toString(), "link_web_app.wasm");
+  const core = file(url);
+  const encoded = file(url + ".br");
+  assert(brotliDecompressSync(encoded).equals(core));
+  const params = {
+    [constants.BROTLI_PARAM_QUALITY]: 11,
+    [constants.BROTLI_PARAM_SIZE_HINT]: core.length,
+  };
+  const standard = brotliCompressSync(core, { params });
+  const small = brotliCompressSync(core, { params: { ...params, [constants.BROTLI_PARAM_LGWIN]: 18 } });
+  assert.equal(encoded.length, Math.min(standard.length, small.length));
 });
 
 // A change to one file must leave every other immutable URL reusable.
