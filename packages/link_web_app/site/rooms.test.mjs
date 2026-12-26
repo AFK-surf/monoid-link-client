@@ -1,10 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { putMessage, room, roomName } from "./rooms.mjs";
+import { canFold, putMessage, room, roomName } from "./rooms.mjs";
 
 const words = { peer: "Peer", newChat: "New chat" };
 const line = (seq, shown_body, changes) => ({
   seq: String(seq), row: "0", note: { t: "Said" }, shown_body, ...changes,
+});
+
+test("the fold action follows visible replies on both sides, including corrections", () => {
+  const r = room("fold");
+  putMessage(r, line(1, "first", { agent: true }), -1, 0);
+  putMessage(r, line(2, "notice", { speaker_role: "SystemNote" }), -1, 1);
+  putMessage(r, line(3, "one more thing"), -1, 2);
+  putMessage(r, line(4, "next", { agent: true, mine: true }), -1, 3);
+  assert(!canFold(r));
+  putMessage(r, line(3, "hidden", { visible: false }), 2, 2);
+  assert(canFold(r));
+  r.folded = true;
+  putMessage(r, line(4, "edited", { agent: true, mine: true }), 3, 3);
+  assert(r.folded);
+  putMessage(r, line(3, "restored"), 2, 2);
+  assert(!canFold(r) && !r.folded);
 });
 
 test("suppressed rows keep their positions but never name or count towards a chat", () => {

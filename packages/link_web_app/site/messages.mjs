@@ -428,7 +428,7 @@ function slot(row, style, cls) {
   return node;
 }
 
-export function mountMessages({ root, lang, send, copy, words: w = chatWords(lang) }) {
+export function mountMessages({ root, lang, send, copy, unfold, words: w = chatWords(lang) }) {
   const { history: historyLabel, people: peopleLabel, latest: latestLabel, online: onlineLabel,
     copy: copyLabel, notSent, discard, resend: retry } = w;
   const saved = new Map();
@@ -572,6 +572,7 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
       main.spring = null;
       picked = target = key;
       dialog?.close();
+      if (state.folded) unfold?.(id);
       schedule();
     }
 
@@ -742,7 +743,7 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
         side(true);
         for (const m of received) if (spoken(m)) sides[m.mine ? 1 : 0].lane.push(keyOf(m), m);
       }
-      let from = previous.length ? 0 : received.length;
+      const from = previous.length ? 0 : received.length;
       for (let i = reset ? 0 : consumed; i < messages.length; i++) {
         const m = messages[i];
         if (m.visible === false) continue;
@@ -761,27 +762,23 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
       source = messages;
       revision = state.revision;
       main.truncate(sent);
-      // With the AI replies folded, a new one replaces the previous last
-      // reply. Replay only the human remarks and events following that row.
-      let latestAI = -1;
-      if (folded) {
-        for (let i = received.length - 1; i >= from; i--) {
-          if (received[i].agent && !event(received[i])) { latestAI = i; break; }
-        }
-        if (latestAI >= 0 && newest) {
-          main.truncate(newest.index);
-          from = newest.source + 1;
-          last = newest.last;
-          told = newest.told;
-        }
-      }
+      // Only a person's remark ends a run. Keep its final reply in full,
+      // even when the two AIs alternate or the next reply arrives later.
       for (let i = from; i < received.length; i++) {
         const m = received[i];
-        if (m.agent && !event(m)) {
-          if (folded && i !== latestAI) continue;
-          if (folded) newest = { source: i, index: main.rows.length, last, told };
+        if (event(m)) {
+          if (folded && (m.note?.t === "AiIn" || m.note?.t === "AiLeft")) continue;
+        } else if (m.agent) {
+          if (folded && newest) {
+            const notices = main.rows.slice(newest.index + 1);
+            main.truncate(newest.index);
+            last = newest.last;
+            told = newest.told;
+            for (const row of notices) append(row.message);
+          }
+          if (folded) newest = { index: main.rows.length, last, told };
           hasAI = true;
-        } else if (folded && (m.note?.t === "AiIn" || m.note?.t === "AiLeft")) continue;
+        } else newest = null;
         append(m);
       }
       sent = main.rows.length;
@@ -813,7 +810,7 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
       const width = board.clientWidth;
       const phone = !!root.closest("[data-phone]") || width < 768;
       board.classList.toggle("msg-phone", phone);
-      const nextWide = !!state.split && !state.folded && width >= 1000 && !phone;
+      const nextWide = !!state.split && width >= 1000 && !phone;
       if (dirty || nextWide !== wide) project(nextWide);
       dirty = false;
       main.paint({ target, clear: phone ? 16 : 28 });

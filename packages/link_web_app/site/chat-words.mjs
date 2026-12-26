@@ -32,6 +32,8 @@ export function chatWords(lang) {
     hideSides: tr("收起双方发言", "收起雙方發言", "Hide side messages", "二人の発言を閉じる", "양쪽 메시지 접기"),
     showSides: tr("展开双方发言", "展開雙方發言", "Show side messages", "二人の発言を開く", "양쪽 메시지 펼치기"),
     showBoth: tr("查看双方发言", "查看雙方發言", "Show notes from both sides", "双方の発言を表示", "양쪽의 메시지 보기"),
+    foldAI: tr("收起 AI 过程", "收起 AI 過程", "Collapse AI replies", "AI のやり取りを折りたたむ", "AI 대화 접기"),
+    unfoldAI: tr("展开 AI 过程", "展開 AI 過程", "Expand AI replies", "AI のやり取りを展開", "AI 대화 펼치기"),
     both: tr("双方发言", "雙方發言", "Notes from both sides", "双方の発言", "양쪽의 메시지"),
     outOfReach: tr("和 TA 连不上，这个聊天用不了。请移出 TA，再发一个新链接。", "和對方連不上，這個聊天無法使用。請移出對方，再傳一個新連結。", "You can't connect with them, so this chat won't work. Remove them and send a new link.", "相手とつながらないため、このチャットは使えません。相手を外して、新しいリンクを送ってください。", "상대방과 연결할 수 없어 이 대화를 사용할 수 없습니다. 상대방을 내보내고 새 링크를 보내세요."),
     peerWarning: tr("{}可能换了设备，也可能有人冒充。先确认是本人再聊。", "{}可能換了裝置，也可能有人冒充。先確認是本人再聊。", "{} may have changed devices, or someone may be posing as them. Make sure it's really them before you go on.", "{}さんがデバイスを変えたか、誰かがなりすましている可能性があります。本人か確かめてから続けてください。", "{}님이 기기를 바꿨거나 누군가 사칭하고 있을 수 있습니다. 본인인지 확인한 뒤 계속하세요."),

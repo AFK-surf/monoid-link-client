@@ -657,6 +657,59 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
     });
   }
 
+  await t.test("folding keeps each run's final reply and finding a remark opens the conversation", async () => {
+    const seqs = () => read('[...document.querySelectorAll(".msg-center [data-seq]")].map(n => n.dataset.seq)');
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      await resume();
+      await say("1", 0, true);
+      await say("2", 1);
+      await say("3", 2, true);
+      await tap("#more");
+      assert(!await visible("#fold-ai"), "two separate replies have nothing to fold");
+      await tap("#dialog-close");
+      await say("4", 3, true);
+      await say("5", 4);
+      await tap("#more");
+      assert(await visible("#fold-ai"), "two replies in a row can be folded");
+      assert.equal(await read("document.querySelector('#fold-ai').textContent"), "收起 AI 过程");
+      await tap("#fold-ai");
+      assert.deepEqual(await seqs(), ["1", "2", "4", "5"]);
+      await say("6", 5, true);
+      await say("7", 6, true);
+      assert.deepEqual(await seqs(), ["1", "2", "4", "5", "7"]);
+      await tap("#new-chat");
+      await tap("#history");
+      await tap("#rooms button");
+      assert.deepEqual(await seqs(), ["1", "2", "4", "5", "7"]);
+      await tap("#more");
+      assert.equal(await read("document.querySelector('#fold-ai').textContent"), "展开 AI 过程");
+      if (width === 390) {
+        await tap("#dialog-body button:first-child");
+        await tap('#messages dialog[open] [data-seq="5"] button');
+      } else {
+        await tap("#dialog-close");
+        await tap('.msg-left [data-seq="5"] button');
+      }
+      assert(await visible('.msg-center [data-seq="5"].msg-picked'));
+      assert.deepEqual(await seqs(), ["1", "2", "3", "4", "5", "6", "7"]);
+    }
+  });
+
+  await t.test("a correction while the menu is open can remove the last foldable run", async () => {
+    await mount({});
+    await resume();
+    await say("1", 0, true);
+    await say("3", 1, true);
+    await tap("#more");
+    assert(await visible("#fold-ai"));
+    // History arrives out of order. The missing remark separates the replies.
+    await say("2", 1);
+    await tap("#fold-ai");
+    await tap("#more");
+    assert(!await visible("#fold-ai"), "there is no longer anything to expand");
+  });
+
   await t.test("two chats keep independent reading positions across switches and a new draft", async () => {
     for (const width of [390, 1280]) {
       await mount({ width });

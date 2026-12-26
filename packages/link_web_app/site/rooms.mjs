@@ -3,7 +3,7 @@ export function room(id = "") {
   return {
     id, messages: [], unsent: [], links: new Map(),
     revision: 0, visibleCount: 0, lastVisible: null, firstSaid: null,
-    here: [], aiNow: new Map(), sides: true, agents: 0, humans: 0,
+    here: [], aiNow: new Map(), sides: true, folded: false, agents: 0, humans: 0,
   };
 }
 
@@ -25,6 +25,18 @@ function visible(m) {
 
 export function said(m) {
   return visible(m) && m.row === "0" && m.note.t === "Said" && m.speaker_role !== "SystemNote";
+}
+
+// Check on opening the menu, not on every new message or keystroke.
+export function canFold(r) {
+  if (r.agents < 2) return false;
+  let agent = false;
+  for (const m of r.messages) {
+    if (!said(m)) continue;
+    if (agent && m.agent) return true;
+    agent = m.agent;
+  }
+  return false;
 }
 
 function count(r, m, delta) {
@@ -57,6 +69,9 @@ export function putMessage(r, m, previous = m.previous, position = m.position) {
   if (position === previous) rows[position] = m;
   else rows.splice(position, 0, m);
   count(r, m, 1);
+  // A correction can split the last remaining run or hide one of its replies.
+  if (r.folded && (!old || previous !== position || said(old) !== said(m) ||
+      old.agent !== m.agent) && !canFold(r)) r.folded = false;
   // A rename or an unread count update can replace a row in place.
   if (old && previous === position && visible(old) === visible(m) && said(old) === said(m)) {
     if (r.lastVisible === old) r.lastVisible = m;
