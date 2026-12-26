@@ -38,6 +38,25 @@ async function mount() {
   Object.assign(window, { paint, dialog, body, sent, codes, accept: true });
 }
 
+test("all six pairing digits fit the sheet with enlarged text", async t => {
+  const { open, read, cdp } = await browser(t);
+  await cdp("Page.setFontSizes", { fontSizes: { standard: 32 } });
+  for (const width of [320, 1280]) {
+    await open(width);
+    await read(`(${mount})()`);
+    for (const step of ["Ask", "Digits"]) {
+      await read(`paint("${step}", ["003 456", ${width >= 768}])`);
+      const fits = await read(`(() => {
+        const digits = body.querySelector("strong");
+        const r = digits.getBoundingClientRect(), p = digits.parentElement.getBoundingClientRect();
+        return digits.textContent === "003 456" && r.left >= p.left && r.right <= p.right &&
+          dialog.scrollWidth === dialog.clientWidth && r.height < 2 * parseFloat(getComputedStyle(digits).lineHeight);
+      })()`);
+      assert(fits, `${step} at ${width}px`);
+    }
+  }
+});
+
 test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
   const { open, read, tap, key, cdp, frame } = await browser(t);
   await open(1280);
