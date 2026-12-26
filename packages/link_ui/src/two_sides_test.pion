@@ -125,22 +125,16 @@ test "one button folds every AI's message away and brings them back, people's st
   })
 }
 
-test "a chat whose AIs told where they are opens on that, and says what came since" {
-  for since in [(4L, ""), (3L, "这之后 AI 又说了 1 条")] {
-    ts_pages(Some(ts_status(since.0)), fn(t : ui::Tester, on : String) -> Unit {
-      for words in ["等你定", "keep the old rows?", "fields agree", "human-mine", "human-theirs"] { ts_must(t, words, true, on) }
-      // (a phone has a mark for it)
-      ts_must(t, "做好了", on == "desktop", on)
-      // (a part with nothing in it is not named)
-      ts_must(t, "还没做完", false, on)
-      ts_must(t, "ai-mine", false, on)
-      ts_must(t, "ai-theirs", false, on)
-      // (a phone's button says how many there are, and that alone)
-      ts_must(t, "这之后 AI 又说了 1 条", since.1 != "" && on == "desktop", on)
-      t.click(view::Role::Button, label="展开 2 条 AI 消息")
-      t.frame(ms=400.0)
+test "folding shows progress with marks, opening leaves only the question" {
+  for at in [4L, 3L] {
+    ts_pages(Some(ts_status(at)), fn(t : ui::Tester, on : String) -> Unit {
+      for words in [say_waits_for_you(), "keep the old rows?", "fields agree", "human-mine", "human-theirs"] { ts_must(t, words, true, on) }
+      for words in [say_is_done(), say_not_done(), "ai-mine", "ai-theirs", "这之后 AI 又说了 1 条"] { ts_must(t, words, false, on) }
+      t.click(view::Role::Button, label=say_unfold(2))
+      t.run_for(600.0)
       ts_must(t, "ai-mine", true, on)
-      ts_must(t, "keep the old rows?", false, on)
+      ts_must(t, "keep the old rows?", true, on)
+      ts_must(t, "fields agree", false, on)
     })
   }
 }
@@ -228,7 +222,7 @@ test "the page follows where the host says its chats are, as it changes" {
     told.set([("ch-billing", ts_status(3L)), ("ch-elsewhere", ts_status(1L))].to_imm())
     t.frame(ms=400.0)
     for words in ["keep the old rows?", "fields agree"] { ts_must(t, words, true, on) }
-    ts_must(t, "这之后 AI 又说了 1 条", !phone, on)
+    ts_must(t, "这之后 AI 又说了 1 条", false, on)
     ts_must(t, "ai-theirs", false, on)
     // A status taken back leaves the newest message again.
     told.set(ImmArray::new())
@@ -310,5 +304,92 @@ test "a chat that is over has nobody to remove in its menu, though its links are
       t.dispose()
     }
     worker.close()
+  }
+}
+
+test "a live question follows even newer messages, without the rest of the status" {
+  for phone in [false, true] {
+    let snap = ts_snapshot(phone, None)
+    let p = lt_open(phone, snap)
+    let status = ChatStatus::{ ..ts_status(2L), waiting: ["keep the old rows?", "which day?"].to_imm(), open: ["not yet"].to_imm() }
+    let tell = fn(s : ChatStatus) { (p.tell)(Ev::StatusSaid("ch-billing", s)); p.t.run_for(600.0) }
+    let pos = fn(text : String) { p.drawn_at(phone, text) }
+    tell(status)
+    let ask = pos("keep the old rows?")
+    debug_assert(ask.2 == 1.0 && (phone || ask.0 >= 760.0), "question missing or outside my half: " + lt_words(p.t))
+    debug_assert(pos("which day?").1 - ask.1 == 38.0, "two questions have a 12 point gap")
+    debug_assert(pos(say_waits_for_you()).1 < ask.1 && pos(say_waits_for_you()).2 == 1.0)
+    for text in ["fields agree", "not yet"] { ts_must(p.t, text, false, "open chat") }
+    for seq in 5L..=7L {
+      let body = "after-\{seq}"
+      (p.tell)(Ev::HydrateMessage(ts_message(snap.messages[0], seq, SpeakerRole::MyHuman, body)))
+      p.t.run_for(600.0)
+      debug_assert(pos(body).2 == 1.0 && pos(body).1 < pos(say_waits_for_you()).1, "question stays last: " + lt_words(p.t))
+    }
+    tell(ChatStatus::{ ..status, waiting: ImmArray::new() })
+    for text in [say_waits_for_you(), "keep the old rows?", "which day?", "fields agree", "not yet"] { ts_must(p.t, text, false, "answered") }
+    p.t.dispose()
+  }
+}
+
+test "a folded status belongs to me at its original place with both kinds of progress" {
+  for phone in [false, true] {
+    let snap = ts_snapshot(phone, Some(ChatStatus::{ ..ts_status(2L), open: ["not yet"].to_imm() }))
+    let p = lt_open(phone, snap)
+    p.t.run_for(600.0)
+    let pos = fn(text : String) { p.drawn_at(phone, text) }
+    let q = pos("keep the old rows?")
+    debug_assert(q.2 == 1.0 && (phone || q.0 >= 760.0), "question in my half at \{q.0}")
+    debug_assert(pos("human-mine").1 < q.1 && q.1 < pos("human-theirs").1, "at the last message covered by the status")
+    debug_assert(pos("fields agree").1 > q.1 && pos("not yet").1 > pos("fields agree").1)
+    debug_assert(row_line(snap, "ch-billing") == say_label(say_waits_for_you(), "keep the old rows?"))
+    p.t.dispose()
+  }
+}
+
+test "questions make room and leave smoothly at the foot and never pull a reader down" {
+  for phone in [false, true] {
+    let snap = snapshot_with_many_messages()
+    let p = lt_open(phone, snap)
+    let t = p.t
+    let id = snap.onboarding.channels[0].channel_id
+    let ask = ChatStatus::{ ..ts_status(24L), waiting: ["Which day?", "Which rows?"].to_imm() }
+    let tell = fn(waiting : Bool) { (p.tell)(Ev::StatusSaid(id, if waiting { ask } else { ChatStatus::nothing() })) }
+    let top = fn(text : String) -> Double {
+      for d in t.drawn() { if d.words == text && (phone || d.x > list_wide) { return d.y } }
+      panic("missing " + text + ": " + lt_words(t))
+    }
+    let line = snap.messages[23].body
+    t.run_for(600.0)
+    let start = top(line)
+    for waiting in [true, false] {
+      let mut y = top(line)
+      let mut steps = 0
+      for i in 0..<45 {
+        if i == 0 { tell(waiting) }
+        t.frame(ms=16.0)
+        let next = top(line)
+        debug_assert((y - next).abs() < 26.0, "phone \{phone}, waiting \{waiting}, frame \{i} from \{y} to \{next}")
+        if (y - next).abs() > 0.5 { steps += 1 }
+        y = next
+      }
+      debug_assert(steps > 4 && (if waiting { y < start - 90.0 } else { (y - start).abs() < 1.0 }), "foot at \{start} to \{y} in \{steps} frames")
+    }
+    t.wheel(if phone { 190.0 } else { 900.0 }, 400.0, -360.0)
+    t.run_for(650.0)
+    let mut seen = ""
+    for d in t.drawn() {
+      if d.y > 200.0 && d.y < 500.0 && d.words.starts_with("第 ") && (phone || d.x > list_wide) { seen = d.words }
+    }
+    debug_assert(seen != "")
+    let reading = top(seen)
+    for waiting in [true, false] {
+      tell(waiting)
+      for _ in 0..<45 {
+        t.frame(ms=16.0)
+        debug_assert((top(seen) - reading).abs() < 0.5, "pulled away from \{seen}")
+      }
+    }
+    t.dispose()
   }
 }
