@@ -33,6 +33,12 @@ timed() {
   limit=$1
   shift
   began=$(date +%s)
+  remaining=$((deadline - began))
+  if [ "$remaining" -le 0 ]; then
+    echo "CJK font setup timed out" >&2
+    exit 124
+  fi
+  if [ "$limit" -gt "$remaining" ]; then limit=$remaining; fi
   rc=0
   sudo env DEBIAN_FRONTEND=noninteractive timeout --foreground -k 2 "$limit" "$@" || rc=$?
   echo "$(basename "$1") $2: $(($(date +%s) - began)) s, exit $rc"
@@ -97,6 +103,8 @@ install_packages() {
     echo "missing: nothing"
     return 0
   fi
+  # Cache recovery, both mirrors and unpacking share a single budget.
+  deadline=$(($(date +%s) + 90))
   mkdir -p "$debs/partial"
   trap 'rm -f "$debs.conf"' EXIT
   # Clear runner image hooks that can hang or run slow post-install checks.
