@@ -1,0 +1,2657 @@
+// Commit-then-Reveal 6-digit SAS second-device approval runtime (`link_runtime`).
+// All user-facing strings are localized by `link_ui/src/words.pion`; this module emits only typed
+// `DeviceApprovalPhase` and `DeviceApprovalFailReason` values.
+// Enforces all 5 client-side security guarantees independently of the server:
+// 1. Old device enforces a persisted 0600 local `DeviceApprovalGuard` (1 active, <=5/h, <=15/d, 24h `not_me` block).
+// 2. Old device independently verifies `C_new` and `reveal_sig` BEFORE displaying the 6-digit SAS.
+// 3. New device NEVER downloads chunks or imports keys/pins until the human explicitly confirms
+//    via `Cmd::ConfirmNewDeviceEnterChat`.
+// 4. Transfer bundles (>512 KiB supported) are chunked and HPKE-sealed with resume from `uploaded_chunks[]`,
+//    carrying all historical/current channel `k_epoch` keys and verified contact pins (without persisting `r_backup`).
+// 5. All `old_device_id`/`pk_old_sign`, `old_device_label`, and `root_id` checks pin against the verified personal keychain.
+
+import "hpke"
+//
+// Transient `Offline` failures keep the in-memory flow alive so the next WS reconnect / push re-emits
+// the current phase (`WaitingOldDevice` / `ShowingSas` / `AwaitingNewConfirm`). Only terminal states
+// (`expired` / `rejected` / `not_me` / `cancelled`) end the flow.
+
+struct NewDeviceApprovalMem {
+  request_id : String
+  user_id : String
+  root_id_b64 : String
+  device_id : String
+  device_label : String
+  device_platform : String
+  device_hw_presence : String
+  device_added_at_ms : Int64
+  pk_new_sign_b64 : String
+  pk_new_box_b64 : String
+  pk_new_p256_b64 : String
+  sk_sign_b64 : String
+  sk_box_b64 : String
+  sk_p256_b64 : String
+  approval_key_id : String
+  r_new_b64 : String
+  commit_new_b64 : String
+  r_old_b64 : String
+  old_device_id : String
+  old_device_label : String
+  pk_old_sign_b64 : String
+  sas : String
+  total_chunks : Int
+  bundle_bytes : Int
+  bundle_sha256 : String
+  revealed : Bool
+  awaiting_human_confirm : Bool
+  expires_at_ms : Int64
+}
+
+struct OldDeviceApprovalMem {
+  request_id : String
+  user_id : String
+  root_id_b64 : String
+  old_device_id : String
+  pk_old_sign_b64 : String
+  requester_session_id : String
+  new_device_id : String
+  new_device_label : String
+  new_platform : String
+  pk_new_sign_b64 : String
+  pk_new_box_b64 : String
+  pk_new_approval_p256_b64 : String
+  commit_new_b64 : String
+  r_old_b64 : String
+  r_new_b64 : String
+  sas : String
+  sas_verified : Bool
+  approving : Bool
+  device_add_sent : Bool
+  done_chunks : Int
+  total_chunks : Int
+  peer_cancel_reason : String
+  expires_at_ms : Int64
+  // JSON-encoded array of `{i, t, s, e, c}` chunk tuples (Send-safe String).
+  cached_chunks_json : String
+  cached_bundle_bytes : Int
+  cached_bundle_sha : String
+}
+
+struct DeviceApprovalStateMem {
+  mut new_pending : Option[NewDeviceApprovalMem]
+  mut old_active : Option[OldDeviceApprovalMem]
+  mut old_notified_id : String
+  mut old_last_done_id : String
+  mut old_last_done_until_ms : Int64
+  mut old_last_done_differs : Bool
+}
+
+///| Per-runtime state for second-device approval (zero global mutable state).
+pub struct DeviceApprovalCtx {
+  mu : Mutex[DeviceApprovalStateMem]
+}
+
+pub fn DeviceApprovalCtx::new() -> DeviceApprovalCtx {
+  DeviceApprovalCtx::{
+    mu: Mutex::new(DeviceApprovalStateMem::{
+      new_pending: None,
+      old_active: None,
+      old_notified_id: "",
+      old_last_done_id: "",
+      old_last_done_until_ms: 0L,
+      old_last_done_differs: false,
+    }),
+  }
+}
+
+pub fn DeviceApprovalCtx::clear(self : DeviceApprovalCtx) -> Unit {
+  self.mu.with_lock(fn(st : DeviceApprovalStateMem) -> Unit {
+    st.new_pending = None
+    st.old_active = None
+    st.old_notified_id = ""
+    st.old_last_done_id = ""
+    st.old_last_done_until_ms = 0L
+    st.old_last_done_differs = false
+  })
+}
+
+pub fn DeviceApprovalCtx::clear_active_keep_done(self : DeviceApprovalCtx, done_id : String, now_ms : Int64) -> Unit {
+  self.mu.with_lock(fn(st : DeviceApprovalStateMem) -> Unit {
+    st.new_pending = None
+    st.old_active = None
+    st.old_notified_id = ""
+    st.old_last_done_id = done_id
+    st.old_last_done_until_ms = now_ms + link_core::device_approval_ttl_ms
+    st.old_last_done_differs = false
+  })
+}
+
+pub fn DeviceApprovalCtx::mark_old_cancelled(self : DeviceApprovalCtx, request_id : String, differs : Bool, now_ms : Int64) -> Unit {
+  let reason = if differs { "differs" } else { "cancelled" }
+  self.mu.with_lock(fn(st : DeviceApprovalStateMem) -> Unit {
+    match st.old_active {
+      Some(m) if request_id.length() == 0 || m.request_id == request_id => {
+        st.old_active = Some(OldDeviceApprovalMem::{ ..m, peer_cancel_reason: reason })
+      }
+      _ => ()
+    }
+    if differs && st.old_last_done_id.length() > 0 && now_ms < st.old_last_done_until_ms &&
+       (request_id.length() == 0 || st.old_last_done_id == request_id) {
+      st.old_last_done_differs = true
+    }
+  })
+}
+
+fn DeviceApprovalCtx::old_cancel_reason(self : DeviceApprovalCtx, request_id : String) -> String {
+  let mut out = ""
+  self.mu.with_lock(fn(st : DeviceApprovalStateMem) -> Unit {
+    match st.old_active {
+      Some(m) if request_id.length() == 0 || m.request_id == request_id => out = m.peer_cancel_reason
+      _ => ()
+    }
+  })
+  out
+}
+
+fn DeviceApprovalCtx::old_device_add_sent(self : DeviceApprovalCtx, request_id : String) -> Bool {
+  let mut out = false
+  self.mu.with_lock(fn(st : DeviceApprovalStateMem) -> Unit {
+    match st.old_active {
+      Some(m) if request_id.length() == 0 || m.request_id == request_id => out = m.device_add_sent
+      _ => ()
+    }
+  })
+  out
+}
+
+fn da_differs_fault(after_device_add : Bool) -> link_ui::DeviceApprovalFailReason {
+  if after_device_add {
+    link_ui::DeviceApprovalFailReason::DigitsDifferAfterApprove
+  } else {
+    link_ui::DeviceApprovalFailReason::DigitsDiffer
+  }
+}
+
+fn da_block_key_of(req_j : json::Json, fallback_dev_id : String) -> String {
+  let sid = req_j.get_str("requester_session_id").unwrap_or("")
+  if sid.length() > 0 { sid } else { fallback_dev_id }
+}
+
+pub fn DeviceApprovalCtx::has_active_new(self : DeviceApprovalCtx) -> Bool {
+  let mut yes = false
+  self.mu.with_lock(fn(st : DeviceApprovalStateMem) -> Unit {
+    yes = match st.new_pending { Some(_) => true; None => false }
+  })
+  yes
+}
+
+pub fn DeviceApprovalCtx::has_active_any(self : DeviceApprovalCtx) -> Bool {
+  let mut yes = false
+  self.mu.with_lock(fn(st : DeviceApprovalStateMem) -> Unit {
+    yes = st.old_notified_id.length() > 0 ||
+      (match st.new_pending { Some(_) => true; None => false }) ||
+      (match st.old_active { Some(_) => true; None => false })
+  })
+  yes
+}
+
+fn da_emit(
+  emit : (link_ui::Ev) -> Unit,
+  role : link_ui::DeviceApprovalRole,
+  phase : link_ui::DeviceApprovalPhase,
+) -> Unit {
+  emit(link_ui::Ev::DeviceApprovalUpdated(role, phase))
+}
+
+fn da_error_code(body : String) -> String {
+  match json::parse(body) {
+    Ok(j) => j.get_str("code").unwrap_or("")
+    Err(_) => ""
+  }
+}
+
+fn da_fault_from_http(status : Int, body : String) -> link_ui::DeviceApprovalFailReason {
+  let code = da_error_code(body)
+  if status == 0 || status >= 500 {
+    return link_ui::DeviceApprovalFailReason::Offline
+  }
+  if status == 401 {
+    return link_ui::DeviceApprovalFailReason::SignedOut
+  }
+  if status == 410 || code == "device_approval_expired" || code == "expired" {
+    return link_ui::DeviceApprovalFailReason::Expired
+  }
+  if status == 429 || code == "rate_limited" {
+    return link_ui::DeviceApprovalFailReason::RateLimited
+  }
+  if status == 403 && code == "device_blocked" {
+    return link_ui::DeviceApprovalFailReason::Blocked
+  }
+  if code == "commitment_mismatch" {
+    return link_ui::DeviceApprovalFailReason::CommitmentMismatch
+  }
+  link_ui::DeviceApprovalFailReason::Other
+}
+
+fn da_fault_from_err(e : String) -> link_ui::DeviceApprovalFailReason {
+  if str_contains(e, "401") || str_contains(e, "unauthorized") {
+    link_ui::DeviceApprovalFailReason::SignedOut
+  } else if str_contains(e, "HTTP ") {
+    link_ui::DeviceApprovalFailReason::Other
+  } else {
+    link_ui::DeviceApprovalFailReason::Offline
+  }
+}
+
+///| Pure-memory phase re-emitter and expiry watchdog (zero network calls).
+///| When `only_if_expired` is true, emits only if the active flow reached `expires_at_ms`.
+fn reemit_or_expire_da_phase_native(
+  world : World,
+  home_dir : String,
+  ctx : DeviceApprovalCtx,
+  emit : (link_ui::Ev) -> Unit,
+  only_if_expired~ : Bool = false,
+) -> Bool {
+  let now_ms = clock_now_ms(world)
+  let mut action = 0
+  // 0=none, 1=reemit, 2=expire_new, 3=expire_old, 4=cancel_differs, 5=cancel_idle, 6=cancel_differs_after_add
+  let mut role = link_ui::DeviceApprovalRole::None
+  let mut phase = link_ui::DeviceApprovalPhase::Idle
+  let mut exp_req_id = ""
+  let mut exp_block_key = ""
+  ctx.mu.with_lock(fn(st : DeviceApprovalStateMem) -> Unit {
+    if st.old_last_done_differs {
+      st.old_last_done_id = ""
+      st.old_last_done_until_ms = 0L
+      st.old_last_done_differs = false
+      action = 6
+      return ()
+    }
+    if st.old_last_done_id.length() > 0 && now_ms >= st.old_last_done_until_ms {
+      st.old_last_done_id = ""
+      st.old_last_done_until_ms = 0L
+    }
+    match st.new_pending {
+      Some(m) => {
+        if m.expires_at_ms > 0L && now_ms >= m.expires_at_ms {
+          exp_req_id = m.request_id
+          st.new_pending = None
+          action = 2
+        } else if !only_if_expired {
+          role = link_ui::DeviceApprovalRole::NewDevice
+          phase = if m.awaiting_human_confirm {
+            link_ui::DeviceApprovalPhase::AwaitingNewConfirm(m.request_id, m.sas, m.expires_at_ms)
+          } else if m.revealed {
+            link_ui::DeviceApprovalPhase::ShowingSas(m.request_id, m.old_device_label, m.sas, m.expires_at_ms)
+          } else {
+            link_ui::DeviceApprovalPhase::WaitingOldDevice(m.request_id, m.expires_at_ms)
+          }
+          action = 1
+        }
+        return ()
+      }
+      None => ()
+    }
+    match st.old_active {
+      Some(m) => {
+        if m.peer_cancel_reason.length() > 0 {
+          exp_req_id = m.request_id
+          exp_block_key = if m.requester_session_id.length() > 0 { m.requester_session_id } else { m.new_device_id }
+          st.old_active = None
+          if st.old_notified_id == exp_req_id {
+            st.old_notified_id = ""
+          }
+          action = if m.peer_cancel_reason == "differs" {
+            if m.device_add_sent { 6 } else { 4 }
+          } else {
+            5
+          }
+        } else if m.expires_at_ms > 0L && now_ms >= m.expires_at_ms {
+          exp_req_id = m.request_id
+          exp_block_key = if m.requester_session_id.length() > 0 { m.requester_session_id } else { m.new_device_id }
+          st.old_active = None
+          if st.old_notified_id == exp_req_id {
+            st.old_notified_id = ""
+          }
+          action = 3
+        } else if !only_if_expired {
+          role = link_ui::DeviceApprovalRole::OldDevice
+          phase = if m.approving {
+            link_ui::DeviceApprovalPhase::Transferring(m.request_id, m.done_chunks, m.total_chunks)
+          } else if m.sas_verified {
+            link_ui::DeviceApprovalPhase::ShowingSas(m.request_id, m.new_device_label, m.sas, m.expires_at_ms)
+          } else {
+            link_ui::DeviceApprovalPhase::PendingOldReview(m.request_id, m.new_device_label, m.new_platform, 1, m.expires_at_ms)
+          }
+          action = 1
+        }
+      }
+      None => ()
+    }
+  })
+  if action == 1 {
+    da_emit(emit, role, phase)
+    return true
+  }
+  if action == 2 {
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Expired))
+    return true
+  }
+  if action == 3 {
+    da_release_guard_slot_native(world, home_dir, exp_req_id, exp_block_key, now_ms)
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Expired))
+    return true
+  }
+  if action == 4 {
+    if exp_req_id.length() > 0 {
+      da_release_guard_slot_native(world, home_dir, exp_req_id, exp_block_key, now_ms)
+    }
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::DigitsDiffer))
+    return true
+  }
+  if action == 6 {
+    if exp_req_id.length() > 0 {
+      da_release_guard_slot_native(world, home_dir, exp_req_id, exp_block_key, now_ms)
+    }
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::DigitsDifferAfterApprove))
+    return true
+  }
+  if action == 5 {
+    da_release_guard_slot_native(world, home_dir, exp_req_id, exp_block_key, now_ms)
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Idle)
+    return true
+  }
+  false
+}
+
+///| Re-emit active approval state from memory (used on `Cmd::RefreshAll` when a window reopens).
+pub fn reemit_device_approval_phase_native(
+  world : World,
+  home_dir : String,
+  ctx : DeviceApprovalCtx,
+  emit : (link_ui::Ev) -> Unit,
+) -> Bool {
+  reemit_or_expire_da_phase_native(world, home_dir, ctx, emit, only_if_expired=false)
+}
+
+///| Emit `Failed(Expired)` and release local slots once `expires_at_ms` elapses (zero network calls).
+pub fn check_device_approval_expiry_native(
+  world : World,
+  home_dir : String,
+  ctx : DeviceApprovalCtx,
+  emit : (link_ui::Ev) -> Unit,
+) -> Bool {
+  reemit_or_expire_da_phase_native(world, home_dir, ctx, emit, only_if_expired=true)
+}
+
+fn da_fault_from_guard(e : link_core::CoreError) -> link_ui::DeviceApprovalFailReason {
+  match e {
+    link_core::CoreError::InvalidInput(_) => link_ui::DeviceApprovalFailReason::Expired
+    link_core::CoreError::UnauthorizedSigner(_) => link_ui::DeviceApprovalFailReason::Blocked
+    link_core::CoreError::QuotaExceeded(_) => link_ui::DeviceApprovalFailReason::RateLimited
+    _ => link_ui::DeviceApprovalFailReason::Other
+  }
+}
+
+fn device_label_in_keychain_native(
+  kc : VerifiedKeychain,
+  device_id : String,
+  pk_device_sign_b64 : String,
+) -> String {
+  if device_id.length() == 0 || pk_device_sign_b64.length() == 0 {
+    return ""
+  }
+  let pk_sign = match b64url_decode(pk_device_sign_b64) {
+    Ok(b) => b
+    Err(_) => return ""
+  }
+  for i in 0..<kc.active_devices.length() {
+    let d = kc.active_devices[i]
+    if d.device_id == device_id && bytes_eq(d.pk_device_sign, pk_sign) {
+      return d.label
+    }
+  }
+  ""
+}
+
+fn load_device_approval_guard_native(w : World, home_dir : String) -> Result[link_core::DeviceApprovalGuard, String] {
+  if home_dir.length() == 0 {
+    return Ok(link_core::DeviceApprovalGuard::new())
+  }
+  match load_json_state_checked(w, home_dir, "device_approval_guard") {
+    Ok(Some(j)) => Ok(link_core::device_approval_guard_from_json(j))
+    Ok(None) => Ok(link_core::DeviceApprovalGuard::new())
+    Err(e) => Err("device_approval_guard.json corrupt or bad permissions: " + e)
+  }
+}
+
+fn save_device_approval_guard_native(w : World, home_dir : String, g : link_core::DeviceApprovalGuard) -> Result[Unit, String] {
+  if home_dir.length() == 0 {
+    return Ok(())
+  }
+  save_json_state(w, home_dir, "device_approval_guard", g.to_json())
+}
+
+fn da_release_guard_slot_native(w : World, home_dir : String, request_id : String, new_dev_id : String, now_ms : Int64) -> Unit {
+  if request_id.length() == 0 {
+    return ()
+  }
+  match load_device_approval_guard_native(w, home_dir) {
+    Ok(g) => {
+      let _ = save_device_approval_guard_native(w, home_dir, g.finish(request_id, new_dev_id, false, now_ms))
+    }
+    Err(_) => ()
+  }
+}
+
+fn da_int_array_contains(arr : Array[Int], target : Int) -> Bool {
+  for i in 0..<arr.length() {
+    if arr[i] == target { return true }
+  }
+  false
+}
+
+fn da_parse_uploaded_chunks(req_j : json::Json) -> Array[Int] {
+  let out : Array[Int] = []
+  let arr = req_j.get_array("uploaded_chunks").unwrap_or([])
+  for i in 0..<arr.length() {
+    match arr[i].as_i64() {
+      Some(v) => out.push(v.to_int())
+      None => ()
+    }
+  }
+  out
+}
+
+fn collect_transfer_bundle_native(w : World, home_dir : String) -> Result[link_core::DeviceApprovalTransferBundle, String] {
+  let mut channels : Array[link_core::ApprovalChannelBundle] = []
+  let mut read_err = ""
+  LOCAL_STATE_IO_MU.with_lock(fn(_u : Int) -> Unit {
+    let cids = collect_channel_ids_from_dir_unlocked(w, home_dir)
+    for ci in 0..<cids.length() {
+      let cid = cids[ci]
+      let ch = match load_json_state_checked_unlocked(w, home_dir, "channel_" + cid) {
+        Ok(Some(j)) => j
+        Ok(None) => continue
+        Err(e) => { read_err = e; return () }
+      }
+      let mut epochs : Array[link_core::ApprovalEpochEntry] = []
+      let mut seen : Array[Int64] = []
+      let ek_map = ch.get("epoch_keys").unwrap_or(json::Json::obj([]))
+      match ek_map.as_obj() {
+        Some(obj) => {
+          let kvs = obj.entries()
+          for ki in 0..<kvs.length() {
+            let (k_str, k_val) = kvs[ki]
+            match parse_i64(k_str) {
+              Ok(eid) => {
+                let kb = k_val.as_str().unwrap_or("")
+                if eid >= 1L && kb.length() > 0 {
+                  epochs.push(link_core::ApprovalEpochEntry::{ epoch_id: eid, k_epoch_b64: kb })
+                  seen.push(eid)
+                }
+              }
+              Err(_) => ()
+            }
+          }
+        }
+        None => ()
+      }
+      let top_ep = ch.get_i64("epoch_id").unwrap_or(0L)
+      let top_k = ch.get_str("k_epoch").unwrap_or("")
+      if top_ep >= 1L && top_k.length() > 0 {
+        let mut has = false
+        for si in 0..<seen.length() {
+          if seen[si] == top_ep { has = true; break }
+        }
+        if !has {
+          epochs.push(link_core::ApprovalEpochEntry::{ epoch_id: top_ep, k_epoch_b64: top_k })
+        }
+      }
+      if epochs.length() > 0 {
+        channels.push(link_core::ApprovalChannelBundle::{ channel_id: cid, epochs: epochs })
+      }
+    }
+  })
+  if read_err.length() > 0 {
+    return Err(read_err)
+  }
+  let (peers, _inv) = load_friends_state_native(w, home_dir)?
+  let mut pins : Array[link_core::ApprovalPinEntry] = []
+  for i in 0..<peers.length() {
+    let p = peers[i]
+    let uid = p.get_str("peer_user_id").unwrap_or("")
+    let root = p.get_str("pinned_root_id").unwrap_or("")
+    if uid.length() > 0 && root.length() > 0 {
+      pins.push(link_core::ApprovalPinEntry::{
+        peer_user_id: uid,
+        pinned_root_id: root,
+        verified: p.get_bool("verified").unwrap_or(false),
+        verified_face_to_face: p.get_bool("verified_face_to_face").unwrap_or(false),
+        display_name: p.get_str("peer_display_name").unwrap_or(""),
+        handle: p.get_str("peer_handle").unwrap_or(""),
+      })
+    }
+  }
+  // Never store or transfer `r_backup` (the old device wipes `r_backup` immediately after genesis/rotation).
+  Ok(link_core::DeviceApprovalTransferBundle::{
+    r_backup_b64: "",
+    channels: channels,
+    pins: pins,
+  })
+}
+
+fn import_transfer_bundle_native(
+  w : World,
+  home_dir : String,
+  bundle : link_core::DeviceApprovalTransferBundle,
+) -> Result[Unit, String] {
+  for ci in 0..<bundle.channels.length() {
+    let ch = bundle.channels[ci]
+    for ei in 0..<ch.epochs.length() {
+      let ep = ch.epochs[ei]
+      let k = b64url_decode(ep.k_epoch_b64)?
+      let r = save_channel_epoch_key_only_native(w, home_dir, ch.channel_id, ep.epoch_id, k)
+      wipe_bytes(k)
+      r?
+    }
+  }
+  if bundle.pins.length() > 0 {
+    let (existing_peers, issued) = load_friends_state_native(w, home_dir)?
+    let mut next_peers = existing_peers
+    for i in 0..<bundle.pins.length() {
+      let p = bundle.pins[i]
+      let entry = json::Json::obj([
+        ("peer_user_id", json::Json::str(p.peer_user_id)),
+        ("peer_email", json::Json::str("")),
+        ("peer_handle", json::Json::str(p.handle)),
+        ("peer_display_name", json::Json::str(p.display_name)),
+        ("verified", json::Json::bool(p.verified || p.verified_face_to_face)),
+        ("verified_face_to_face", json::Json::bool(p.verified_face_to_face)),
+        ("pinned_root_id", json::Json::str(p.pinned_root_id)),
+        ("safety_number", json::Json::str("")),
+        ("pinned_at_ms", json::Json::int(clock_now_ms(w))),
+      ])
+      next_peers = upsert_friend_peer_in_array(next_peers, entry)
+    }
+    save_friends_state_native(w, home_dir, next_peers, issued)?
+  }
+  Ok(())
+}
+
+///| New device: create a commit-then-reveal approval request and keep secrets in memory only until approved.
+pub fn start_new_device_approval_native(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  device_label : String,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[String, String] {
+  let user_id = load_auth_user_id_native(world, cfg.home_dir)
+  if cfg.session_token.length() == 0 || user_id.length() == 0 {
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::SignedOut))
+    return Err("not signed in")
+  }
+  // Idempotent: if a non-expired request for this user is already in memory, re-emit it instead of rotating keys.
+  let now_start = clock_now_ms(world)
+  let mut existing_id = ""
+  let mut existing_phase = link_ui::DeviceApprovalPhase::Idle
+  ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+    match s.new_pending {
+      Some(m) if m.user_id == user_id => {
+        if m.expires_at_ms > 0L && now_start >= m.expires_at_ms {
+          s.new_pending = None
+        } else {
+          existing_id = m.request_id
+          existing_phase = if m.awaiting_human_confirm {
+            link_ui::DeviceApprovalPhase::AwaitingNewConfirm(m.request_id, m.sas, m.expires_at_ms)
+          } else if m.revealed {
+            link_ui::DeviceApprovalPhase::ShowingSas(m.request_id, m.old_device_label, m.sas, m.expires_at_ms)
+          } else {
+            link_ui::DeviceApprovalPhase::WaitingOldDevice(m.request_id, m.expires_at_ms)
+          }
+        }
+      }
+      _ => ()
+    }
+  })
+  if existing_id.length() > 0 {
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, existing_phase)
+    return Ok(existing_id)
+  }
+  let kc = match fetch_verified_keychain_native(world, cfg, user_id, "") {
+    Ok(v) => v
+    Err(e) => {
+      let fault = if str_contains(e, "401") || str_contains(e, "unauthorized") {
+        link_ui::DeviceApprovalFailReason::SignedOut
+      } else if str_contains(e, "HTTP ") {
+        link_ui::DeviceApprovalFailReason::Other
+      } else {
+        link_ui::DeviceApprovalFailReason::Offline
+      }
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+      return Err(e)
+    }
+  }
+  let (dev, sk_sign, sk_box, sk_p256, approval_key_id) = match generate_local_device_keys_native(
+    world,
+    if device_label.length() > 0 { device_label } else { "New device" },
+    cfg.base_url,
+    user_id,
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let request_id = match new_uuid_v4(world) {
+    Ok(id) => id
+    Err(e) => {
+      wipe_bytes(sk_sign); wipe_bytes(sk_box); if sk_p256.length() > 0 { wipe_bytes(sk_p256) }
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let r_new = match random_bytes_or_err(world, 32) {
+    Ok(b) => b
+    Err(e) => {
+      wipe_bytes(sk_sign); wipe_bytes(sk_box); if sk_p256.length() > 0 { wipe_bytes(sk_p256) }
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let r_new_b64 = b64url_encode(r_new)
+  let pk_new_sign_b64 = b64url_encode(dev.pk_device_sign)
+  let pk_new_box_b64 = b64url_encode(dev.pk_device_box)
+  let pk_approval_b64 = b64url_encode(dev.pk_approval_p256)
+  let sk_sign_b64 = b64url_encode(sk_sign)
+  let sk_box_b64 = b64url_encode(sk_box)
+  let sk_p256_b64 = if sk_p256.length() > 0 { b64url_encode(sk_p256) } else { "" }
+  let commit_new = match link_core::device_approve_commit(
+    request_id, user_id, kc.root_id, dev.device_id, dev.pk_device_sign, dev.pk_device_box, r_new,
+  ) {
+    Ok(c) => c
+    Err(e) => {
+      wipe_bytes(r_new); wipe_bytes(sk_sign); wipe_bytes(sk_box); if sk_p256.length() > 0 { wipe_bytes(sk_p256) }
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(link_core::core_error_message(e))
+    }
+  }
+  wipe_bytes(r_new)
+  let commit_new_b64 = b64url_encode(commit_new)
+  let req_input = link_core::device_approve_req_sig_input(
+    request_id, user_id, kc.root_id_b64, dev.device_id, dev.platform,
+    pk_new_sign_b64, pk_new_box_b64, pk_approval_b64, commit_new_b64,
+  )
+  let sig = match crypto::ed25519_sign(sk_sign, req_input) {
+    Ok(s) => s
+    Err(_) => {
+      wipe_bytes(sk_sign); wipe_bytes(sk_box); if sk_p256.length() > 0 { wipe_bytes(sk_p256) }
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err("failed to sign approval request")
+    }
+  }
+  wipe_bytes(sk_sign)
+  wipe_bytes(sk_box)
+  if sk_p256.length() > 0 { wipe_bytes(sk_p256) }
+  let body = json_stringify_or_empty(json::Json::obj([
+    ("request_id", json::Json::str(request_id)),
+    ("new_device_id", json::Json::str(dev.device_id)),
+    ("new_device_label", json::Json::str(dev.label)),
+    ("new_platform", json::Json::str(dev.platform)),
+    ("pk_new_sign", json::Json::str(pk_new_sign_b64)),
+    ("pk_new_box", json::Json::str(pk_new_box_b64)),
+    ("pk_new_approval_p256", json::Json::str(pk_approval_b64)),
+    ("commit_new", json::Json::str(commit_new_b64)),
+    ("new_sig", json::Json::str(b64url_encode(sig))),
+  ]))
+  let (st, resp_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+    method: "POST",
+    path: "/api/v1/me/device-approvals",
+    body_json: body,
+  })
+  if !should_commit_http_status(st) {
+    // Nothing exists on the server yet, so creation failures end cleanly with the typed fault.
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(da_fault_from_http(st, resp_body)))
+    return Err("device approval create failed: " + format_http_error_short(st, resp_body))
+  }
+  let exp_ms = match json::parse(resp_body) {
+    Ok(j) => j.get_i64("expires_at_ms").unwrap_or(clock_now_ms(world) + link_core::device_approval_ttl_ms)
+    Err(_) => clock_now_ms(world) + link_core::device_approval_ttl_ms
+  }
+  let root_id_b64 = kc.root_id_b64
+  let dev_id = dev.device_id
+  let dev_label = dev.label
+  let dev_platform = dev.platform
+  let dev_hw = dev.hw_presence
+  let dev_added_ms = dev.added_at_ms
+  ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+    s.new_pending = Some(NewDeviceApprovalMem::{
+      request_id: request_id,
+      user_id: user_id,
+      root_id_b64: root_id_b64,
+      device_id: dev_id,
+      device_label: dev_label,
+      device_platform: dev_platform,
+      device_hw_presence: dev_hw,
+      device_added_at_ms: dev_added_ms,
+      pk_new_sign_b64: pk_new_sign_b64,
+      pk_new_box_b64: pk_new_box_b64,
+      pk_new_p256_b64: pk_approval_b64,
+      sk_sign_b64: sk_sign_b64,
+      sk_box_b64: sk_box_b64,
+      sk_p256_b64: sk_p256_b64,
+      approval_key_id: approval_key_id,
+      r_new_b64: r_new_b64,
+      commit_new_b64: commit_new_b64,
+      r_old_b64: "",
+      old_device_id: "",
+      old_device_label: "",
+      pk_old_sign_b64: "",
+      sas: "",
+      total_chunks: 0,
+      bundle_bytes: 0,
+      bundle_sha256: "",
+      revealed: false,
+      awaiting_human_confirm: false,
+      expires_at_ms: exp_ms,
+    })
+  })
+  da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::WaitingOldDevice(request_id, exp_ms))
+  Ok(request_id)
+}
+
+///| Cancels the active device approval flow (`differs = true` when the human saw different SAS digits).
+///| Normal cancel refuses already-approved requests with `Failed(AlreadyApproved)`.
+///| `differs = true` is sent even in `AwaitingNewConfirm`, always drops ephemeral keys without writing identity/keys,
+///| and makes the server push `device_approval_cancelled` (`reason: "differs"`) to the old device.
+pub fn cancel_device_approval_native(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  differs : Bool,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Unit, String] {
+  let mut has_new = false
+  let mut req_id = ""
+  let mut user_id = ""
+  let mut root_id_b64 = ""
+  let mut new_dev_id = ""
+  let mut sk_sign_b64 = ""
+  let mut awaiting = false
+  let mut old_id = ""
+  let mut old_block_key = ""
+  ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+    match s.new_pending {
+      Some(m) => {
+        has_new = true
+        req_id = m.request_id
+        user_id = m.user_id
+        root_id_b64 = m.root_id_b64
+        new_dev_id = m.device_id
+        sk_sign_b64 = m.sk_sign_b64
+        awaiting = m.awaiting_human_confirm
+      }
+      None => ()
+    }
+    match s.old_active {
+      Some(m) => {
+        old_id = m.request_id
+        old_block_key = if m.requester_session_id.length() > 0 { m.requester_session_id } else { m.new_device_id }
+      }
+      None => ()
+    }
+  })
+  if has_new {
+    if awaiting && !differs {
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::AlreadyApproved))
+      return Ok(())
+    }
+    let reason = if differs { "differs" } else { "cancelled" }
+    let mut already_approved = false
+    if cfg.session_token.length() > 0 && req_id.length() > 0 && sk_sign_b64.length() > 0 {
+      match b64url_decode(sk_sign_b64) {
+        Ok(sk_sign) => {
+          let cancel_input = link_core::device_approve_cancel_sig_input(req_id, user_id, root_id_b64, new_dev_id, reason)
+          match crypto::ed25519_sign(sk_sign, cancel_input) {
+            Ok(sig) => {
+              wipe_bytes(sk_sign)
+              let body = json_stringify_or_empty(json::Json::obj([
+                ("action", json::Json::str("cancel")),
+                ("reason", json::Json::str(reason)),
+                ("cancel_sig", json::Json::str(b64url_encode(sig))),
+              ]))
+              let (cst, _cb) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+                method: "POST",
+                path: "/api/v1/me/device-approvals/" + req_id + "/step",
+                body_json: body,
+              })
+              if cst == 409 && !differs {
+                already_approved = true
+              }
+            }
+            Err(_) => wipe_bytes(sk_sign)
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    ctx.clear()
+    if already_approved {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::AlreadyApproved))
+    } else {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Idle)
+    }
+    return Ok(())
+  }
+  if old_id.length() > 0 {
+    da_release_guard_slot_native(world, cfg.home_dir, old_id, old_block_key, clock_now_ms(world))
+    ctx.clear()
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Idle)
+    return Ok(())
+  }
+  ctx.clear()
+  da_emit(emit, link_ui::DeviceApprovalRole::None, link_ui::DeviceApprovalPhase::Idle)
+  Ok(())
+}
+
+///| Old device: admit oldest pending request through local guard (1 active, 5/h, 15/d, 24h block) and send `r_old`.
+pub fn challenge_device_approval_native(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  request_id : String,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Unit, String] {
+  let user_id = load_auth_user_id_native(world, cfg.home_dir)
+  let id_j = match load_json_state_checked(world, cfg.home_dir, "identity")? {
+    Some(j) => j
+    None => return Err("missing identity.json")
+  }
+  let old_dev_id = id_j.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+  let pk_old_sign_b64 = id_j.get("device").unwrap_or(json::Json::null()).get_str("pk_device_sign").unwrap_or("")
+  let sk_old_sign = b64url_decode(id_j.get_str("sk_device_sign").unwrap_or(""))?
+  let root_id_b64 = id_j.get_str("root_id").unwrap_or("")
+
+  let (st_g, body_g) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+    method: "GET",
+    path: "/api/v1/me/device-approvals/" + request_id,
+    body_json: "",
+  })
+  if !should_commit_http_status(st_g) {
+    wipe_bytes(sk_old_sign)
+    let fault = da_fault_from_http(st_g, body_g)
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+    return Err("fetch approval failed: " + format_http_error_short(st_g, body_g))
+  }
+  let req_j = match json::parse(body_g) {
+    Ok(j) => j.get("request").unwrap_or(json::Json::null())
+    Err(_) => { wipe_bytes(sk_old_sign); return Err("invalid approval json") }
+  }
+  let new_dev_id = req_j.get_str("new_device_id").unwrap_or("")
+  let req_block_key = da_block_key_of(req_j, new_dev_id)
+  let new_label = req_j.get_str("new_device_label").unwrap_or("")
+  let new_platform = req_j.get_str("new_platform").unwrap_or("")
+  let pk_new_sign_b64 = req_j.get_str("pk_new_sign").unwrap_or("")
+  let pk_new_box_b64 = req_j.get_str("pk_new_box").unwrap_or("")
+  let pk_new_p256_b64 = req_j.get_str("pk_new_approval_p256").unwrap_or("")
+  let commit_new_b64 = req_j.get_str("commit_new").unwrap_or("")
+  let new_sig_b64 = req_j.get_str("new_sig").unwrap_or("")
+  let exp_ms = req_j.get_i64("expires_at_ms").unwrap_or(0L)
+  let pk_new_sign = b64url_decode(pk_new_sign_b64)?
+  let pk_new_box = b64url_decode(pk_new_box_b64)?
+  let new_sig = b64url_decode(new_sig_b64)?
+
+  if !is_suite2_box_key_native(pk_new_box) {
+    wipe_bytes(sk_old_sign)
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+    return Err("new device box key must be 1216-byte X-Wing (suite 2)")
+  }
+
+  // Verify the new device's own request signature before admitting locally.
+  let req_input = link_core::device_approve_req_sig_input(
+    request_id, user_id, root_id_b64, new_dev_id, new_platform,
+    pk_new_sign_b64, pk_new_box_b64, pk_new_p256_b64, commit_new_b64,
+  )
+  if !crypto::ed25519_verify(pk_new_sign, req_input, new_sig) {
+    wipe_bytes(sk_old_sign)
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+    return Err("invalid new device request signature")
+  }
+
+  let now_ms = clock_now_ms(world)
+  let local_g = load_device_approval_guard_native(world, cfg.home_dir)?
+  let next_g = match local_g.admit(request_id, req_block_key, exp_ms, now_ms) {
+    Ok(g) => g
+    Err(e) => {
+      wipe_bytes(sk_old_sign)
+      let fault = da_fault_from_guard(e)
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+      return Err(link_core::core_error_message(e))
+    }
+  }
+  save_device_approval_guard_native(world, cfg.home_dir, next_g)?
+
+  let r_old = random_bytes_or_err(world, 32)?
+  let r_old_b64 = b64url_encode(r_old)
+  wipe_bytes(r_old)
+  let ch_input = link_core::device_approve_challenge_sig_input(
+    request_id, user_id, root_id_b64, old_dev_id, pk_old_sign_b64,
+    pk_new_sign_b64, pk_new_box_b64, commit_new_b64, r_old_b64,
+  )
+  let ch_sig = match crypto::ed25519_sign(sk_old_sign, ch_input) {
+    Ok(s) => { wipe_bytes(sk_old_sign); s }
+    Err(_) => { wipe_bytes(sk_old_sign); return Err("failed to sign challenge") }
+  }
+  let path = "/api/v1/me/device-approvals/" + request_id + "/step"
+  let body = json_stringify_or_empty(json::Json::obj([
+    ("action", json::Json::str("challenge")),
+    ("r_old_b64", json::Json::str(r_old_b64)),
+    ("challenge_sig", json::Json::str(b64url_encode(ch_sig))),
+  ]))
+  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, user_id, "POST", path, body)
+  let (st, resp_body) = execute_relay_request_pop(world, cfg, link_ui::HttpRequestSpec::{
+    method: "POST",
+    path: path,
+    body_json: body,
+  }, pop)
+  if !should_commit_http_status(st) {
+    let released = next_g.finish(request_id, req_block_key, false, now_ms)
+    let _ = save_device_approval_guard_native(world, cfg.home_dir, released)
+    let code = da_error_code(resp_body)
+    // Another trusted desktop won the race (or request was cancelled before we got there): stand down quietly.
+    if st == 409 && (code == "invalid_state" || code == "approval_in_progress") {
+      ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+        if s.old_notified_id == request_id {
+          s.old_notified_id = ""
+        }
+      })
+      return Ok(())
+    }
+    let fault = da_fault_from_http(st, resp_body)
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+    return Err("challenge failed: " + format_http_error_short(st, resp_body))
+  }
+  ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+    s.old_active = Some(OldDeviceApprovalMem::{
+      request_id: request_id,
+      user_id: user_id,
+      root_id_b64: root_id_b64,
+      old_device_id: old_dev_id,
+      pk_old_sign_b64: pk_old_sign_b64,
+      requester_session_id: req_j.get_str("requester_session_id").unwrap_or(""),
+      new_device_id: new_dev_id,
+      new_device_label: new_label,
+      new_platform: new_platform,
+      pk_new_sign_b64: pk_new_sign_b64,
+      pk_new_box_b64: pk_new_box_b64,
+      pk_new_approval_p256_b64: pk_new_p256_b64,
+      commit_new_b64: commit_new_b64,
+      r_old_b64: r_old_b64,
+      r_new_b64: "",
+      sas: "",
+      sas_verified: false,
+      approving: false,
+      device_add_sent: false,
+      done_chunks: 0,
+      total_chunks: 0,
+      peer_cancel_reason: "",
+      expires_at_ms: exp_ms,
+      cached_chunks_json: "",
+      cached_bundle_bytes: 0,
+      cached_bundle_sha: "",
+    })
+    s.old_notified_id = request_id
+  })
+  Ok(())
+}
+
+///| Poll active approval flow for whichever role is active (new device if waiting, else old device `current`).
+///| When `emit_idle_err` is false (background WS reconnect/push), transient offline errors on an idle device stay silent.
+pub fn poll_device_approval_native(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  emit : (link_ui::Ev) -> Unit,
+  emit_idle_err~ : Bool = true,
+) -> Result[Unit, String] {
+  if ctx.has_active_new() {
+    return poll_new_device_approval_native(world, cfg, ctx, emit)
+  }
+  poll_old_device_approval_native(world, cfg, ctx, emit, emit_idle_err=emit_idle_err)
+}
+
+fn poll_new_device_approval_native(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Unit, String] {
+  let mut req_id = ""
+  let mut awaiting = false
+  let mut revealed = false
+  let mut user_id = ""
+  let mut root_id_b64 = ""
+  let mut new_dev_id = ""
+  let mut pk_new_sign_b64 = ""
+  let mut pk_new_box_b64 = ""
+  let mut commit_new_b64 = ""
+  let mut sk_sign_b64 = ""
+  let mut r_new_b64 = ""
+  let mut r_old_b64_saved = ""
+  let mut old_dev_id_saved = ""
+  let mut pk_old_b64_saved = ""
+  let mut old_label_saved = ""
+  let mut sas_saved = ""
+  let mut exp_saved = 0L
+  ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+    match s.new_pending {
+      Some(m) => {
+        req_id = m.request_id
+        awaiting = m.awaiting_human_confirm
+        revealed = m.revealed
+        user_id = m.user_id
+        root_id_b64 = m.root_id_b64
+        new_dev_id = m.device_id
+        pk_new_sign_b64 = m.pk_new_sign_b64
+        pk_new_box_b64 = m.pk_new_box_b64
+        commit_new_b64 = m.commit_new_b64
+        sk_sign_b64 = m.sk_sign_b64
+        r_new_b64 = m.r_new_b64
+        r_old_b64_saved = m.r_old_b64
+        old_dev_id_saved = m.old_device_id
+        pk_old_b64_saved = m.pk_old_sign_b64
+        old_label_saved = m.old_device_label
+        sas_saved = m.sas
+        exp_saved = m.expires_at_ms
+      }
+      None => ()
+    }
+  })
+  if req_id.length() == 0 {
+    return Ok(())
+  }
+  let (st, resp_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+    method: "GET",
+    path: "/api/v1/me/device-approvals/" + req_id,
+    body_json: "",
+  })
+  if !should_commit_http_status(st) {
+    let fault = da_fault_from_http(st, resp_body)
+    // Keep `new_pending` alive on transient `Offline` so reconnect resumes the current step.
+    if fault != link_ui::DeviceApprovalFailReason::Offline &&
+       fault != link_ui::DeviceApprovalFailReason::SignedOut {
+      ctx.clear()
+    }
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+    return Err("poll failed: " + format_http_error_short(st, resp_body))
+  }
+  let req_j = match json::parse(resp_body) {
+    Ok(j) => j.get("request").unwrap_or(json::Json::null())
+    Err(_) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+      return Err("invalid poll json")
+    }
+  }
+  let state = req_j.get_str("state").unwrap_or("")
+  let exp_ms = req_j.get_i64("expires_at_ms").unwrap_or(exp_saved)
+  if state == "cancelled" {
+    ctx.clear()
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Idle)
+    return Ok(())
+  }
+  if state == "expired" {
+    ctx.clear()
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Expired))
+    return Ok(())
+  }
+  if state == "not_me" {
+    ctx.clear()
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Blocked))
+    return Ok(())
+  }
+  if state == "rejected" {
+    ctx.clear()
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Rejected))
+    return Ok(())
+  }
+  if state == "pending" {
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::WaitingOldDevice(req_id, exp_ms))
+    return Ok(())
+  }
+  if state == "revealed" {
+    let old_dev_id = req_j.get_str("old_device_id").unwrap_or("")
+    let pk_old_b64 = req_j.get_str("pk_old_sign").unwrap_or("")
+    let r_old_b64 = req_j.get_str("r_old_b64").unwrap_or("")
+    let r_new_srv_b64 = req_j.get_str("r_new_b64").unwrap_or("")
+    if revealed {
+      if (old_dev_id.length() > 0 && old_dev_id != old_dev_id_saved) ||
+         (pk_old_b64.length() > 0 && pk_old_b64 != pk_old_b64_saved) ||
+         (r_old_b64.length() > 0 && r_old_b64 != r_old_b64_saved) {
+        ctx.clear()
+        da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+        return Err("approver challenge changed after reveal")
+      }
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::ShowingSas(req_id, old_label_saved, sas_saved, exp_ms))
+      return Ok(())
+    }
+    // Lost response to `reveal`: recover ONLY if the exact challenge was locked prior to sending `reveal`
+    // and server echoes the identical `(old_device_id, pk_old_sign, r_old_b64, r_new_b64)`.
+    if r_old_b64_saved.length() == 0 ||
+       old_dev_id != old_dev_id_saved ||
+       pk_old_b64 != pk_old_b64_saved ||
+       r_old_b64 != r_old_b64_saved ||
+       r_new_srv_b64 != r_new_b64 {
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err("revealed challenge does not match locked challenge")
+    }
+    let root_id = b64url_decode(root_id_b64)?
+    let pk_old_sign = b64url_decode(pk_old_b64_saved)?
+    let pk_new_sign = b64url_decode(pk_new_sign_b64)?
+    let pk_new_box = b64url_decode(pk_new_box_b64)?
+    let r_old = b64url_decode(r_old_b64_saved)?
+    let r_new = b64url_decode(r_new_b64)?
+    let sas = match link_core::device_approve_sas(req_id, user_id, root_id, pk_old_sign, pk_new_sign, pk_new_box, r_old, r_new) {
+      Ok(v) => { wipe_bytes(r_new); v }
+      Err(e) => { wipe_bytes(r_new); return Err(link_core::core_error_message(e)) }
+    }
+    ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+      match s.new_pending {
+        Some(m) => s.new_pending = Some(NewDeviceApprovalMem::{ ..m, sas: sas, revealed: true, expires_at_ms: exp_ms })
+        None => ()
+      }
+    })
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::ShowingSas(req_id, old_label_saved, sas, exp_ms))
+    return Ok(())
+  }
+  if state == "challenged" {
+    let old_dev_id = req_j.get_str("old_device_id").unwrap_or("")
+    let pk_old_b64 = req_j.get_str("pk_old_sign").unwrap_or("")
+    let r_old_b64 = req_j.get_str("r_old_b64").unwrap_or("")
+    let ch_sig_b64 = req_j.get_str("challenge_sig").unwrap_or("")
+    let challenge_locked = r_old_b64_saved.length() > 0
+    // Reject any second/swapped challenge after the first verified challenge is locked (commit-then-reveal invariant).
+    if challenge_locked {
+      if revealed ||
+         old_dev_id != old_dev_id_saved ||
+         pk_old_b64 != pk_old_b64_saved ||
+         r_old_b64 != r_old_b64_saved {
+        ctx.clear()
+        da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+        return Err("second or altered challenge rejected after commit lock")
+      }
+    }
+    // Pin `old_device_id`, `pk_old_sign`, and `old_device_label` from the verified keychain.
+    let kc = match fetch_verified_keychain_native(world, cfg, user_id, root_id_b64) {
+      Ok(v) => v
+      Err(e) => {
+        da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+        return Err(e)
+      }
+    }
+    if !device_active_in_keychain_native(kc, old_dev_id, pk_old_b64) {
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err("approver device not active in verified keychain")
+    }
+    let old_dev_label = if challenge_locked { old_label_saved } else { device_label_in_keychain_native(kc, old_dev_id, pk_old_b64) }
+    let pk_old_sign = b64url_decode(pk_old_b64)?
+    let ch_sig = b64url_decode(ch_sig_b64)?
+    let r_old = b64url_decode(r_old_b64)?
+    let r_new = b64url_decode(r_new_b64)?
+    let pk_new_sign = b64url_decode(pk_new_sign_b64)?
+    let pk_new_box = b64url_decode(pk_new_box_b64)?
+    let root_id = b64url_decode(root_id_b64)?
+    let sk_sign = b64url_decode(sk_sign_b64)?
+    let ch_input = link_core::device_approve_challenge_sig_input(
+      req_id, user_id, root_id_b64, old_dev_id, pk_old_b64,
+      pk_new_sign_b64, pk_new_box_b64, commit_new_b64, r_old_b64,
+    )
+    if !crypto::ed25519_verify(pk_old_sign, ch_input, ch_sig) {
+      wipe_bytes(sk_sign); wipe_bytes(r_new)
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err("challenge signature invalid")
+    }
+    // LOCK `(r_old_b64, old_device_id, pk_old_sign, old_device_label)` BEFORE sending `reveal`!
+    // Even if `reveal` gets 503/offline after reaching the server, no altered challenge is ever accepted.
+    if !challenge_locked {
+      ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+        match s.new_pending {
+          Some(m) => {
+            s.new_pending = Some(NewDeviceApprovalMem::{
+              ..m,
+              r_old_b64: r_old_b64,
+              old_device_id: old_dev_id,
+              old_device_label: old_dev_label,
+              pk_old_sign_b64: pk_old_b64,
+              expires_at_ms: exp_ms,
+            })
+          }
+          None => ()
+        }
+      })
+    }
+    let rev_input = link_core::device_approve_reveal_sig_input(
+      req_id, user_id, root_id_b64, new_dev_id, pk_old_b64, r_old_b64, r_new_b64,
+    )
+    let rev_sig = match crypto::ed25519_sign(sk_sign, rev_input) {
+      Ok(sg) => { wipe_bytes(sk_sign); sg }
+      Err(_) => { wipe_bytes(sk_sign); wipe_bytes(r_new); return Err("reveal sign failed") }
+    }
+    let rev_body = json_stringify_or_empty(json::Json::obj([
+      ("action", json::Json::str("reveal")),
+      ("r_new_b64", json::Json::str(r_new_b64)),
+      ("reveal_sig", json::Json::str(b64url_encode(rev_sig))),
+    ]))
+    let (rst, rbody) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+      method: "POST",
+      path: "/api/v1/me/device-approvals/" + req_id + "/step",
+      body_json: rev_body,
+    })
+    if !should_commit_http_status(rst) {
+      wipe_bytes(r_new)
+      let fault = da_fault_from_http(rst, rbody)
+      if fault != link_ui::DeviceApprovalFailReason::Offline {
+        ctx.clear()
+      }
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+      return Err("reveal failed: " + format_http_error_short(rst, rbody))
+    }
+    let sas = match link_core::device_approve_sas(req_id, user_id, root_id, pk_old_sign, pk_new_sign, pk_new_box, r_old, r_new) {
+      Ok(v) => { wipe_bytes(r_new); v }
+      Err(e) => { wipe_bytes(r_new); return Err(link_core::core_error_message(e)) }
+    }
+    ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+      match s.new_pending {
+        Some(m) => {
+          s.new_pending = Some(NewDeviceApprovalMem::{
+            ..m,
+            sas: sas,
+            revealed: true,
+            expires_at_ms: exp_ms,
+          })
+        }
+        None => ()
+      }
+    })
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::ShowingSas(req_id, old_dev_label, sas, exp_ms))
+    return Ok(())
+  }
+  if state == "approved" {
+    if awaiting {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::AwaitingNewConfirm(req_id, sas_saved, exp_ms))
+      return Ok(())
+    }
+    let total_chunks = req_j.get_i64("total_chunks").unwrap_or(0L).to_int()
+    let bundle_bytes = req_j.get_i64("bundle_bytes").unwrap_or(0L).to_int()
+    let bundle_sha = req_j.get_str("bundle_sha256").unwrap_or("")
+    let approve_head_seq = req_j.get_i64("approve_head_seq").unwrap_or(-1L)
+    let approve_head_hash = req_j.get_str("approve_head_hash").unwrap_or("")
+    let app_sig_b64 = req_j.get_str("approve_sig").unwrap_or("")
+    let old_dev_id = req_j.get_str("old_device_id").unwrap_or("")
+    let pk_old_b64 = req_j.get_str("pk_old_sign").unwrap_or("")
+    let r_old_app_b64 = req_j.get_str("r_old_b64").unwrap_or("")
+    // Bind `approved` strictly to the exact old device and nonce that computed the 6-digit SAS.
+    if !revealed || old_dev_id != old_dev_id_saved || pk_old_b64 != pk_old_b64_saved ||
+       (r_old_app_b64.length() > 0 && r_old_app_b64 != r_old_b64_saved) {
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err("approver mismatch between SAS reveal and approval")
+    }
+    let approve_head_hash_valid = match b64url_decode(approve_head_hash) {
+      Ok(b) => b.length() == 32
+      Err(_) => false
+    }
+    if approve_head_seq < 1L || !approve_head_hash_valid {
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err("missing or invalid approve keychain head")
+    }
+    let (kc_st, kc_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+      method: "GET",
+      path: "/api/v1/users/" + user_id + "/keychain",
+      body_json: "",
+    })
+    if !should_commit_http_status(kc_st) {
+      let e = format_http_error_short(kc_st, kc_body)
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+      return Err(e)
+    }
+    let kc_parsed = match json_parse_or_err(kc_body) {
+      Ok(j) => j
+      Err(e) => {
+        da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+        return Err(e)
+      }
+    }
+    let kc_entries = kc_parsed.get_array("entries").unwrap_or([])
+    match unread_person_native(kc_entries) {
+      Some(e) => {
+        da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+        return Err(fetch_op_error_msg(e))
+      }
+      None => ()
+    }
+    let kc = match verify_person_keychain_native(kc_entries, root_id_b64) {
+      Ok(v) => v
+      Err(e) => {
+        da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+        return Err(e)
+      }
+    }
+    match check_and_record_keychain_head_native(world, cfg.home_dir, user_id, kc_entries, kc) {
+      Ok(_) => ()
+      Err(e) => {
+        da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+        return Err(e)
+      }
+    }
+    let mut head_matched = false
+    let head_idx = approve_head_seq.to_int()
+    if approve_head_seq <= kc.head_seq && head_idx >= 0 && head_idx < kc_entries.length() {
+      match b64url_decode(kc_entries[head_idx].get_str("entry_b64").unwrap_or("")) {
+        Ok(raw) => head_matched = b64url_encode(crypto::sha256(raw)) == approve_head_hash
+        Err(_) => ()
+      }
+    }
+    if !head_matched {
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err("approve keychain head not found in verified keychain")
+    }
+    if !device_active_in_keychain_native(kc, old_dev_id, pk_old_b64) {
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err("approver device revoked or unknown")
+    }
+    let pk_old_sign = b64url_decode(pk_old_b64)?
+    let app_sig = b64url_decode(app_sig_b64)?
+    let done_input = link_core::device_approve_done_sig_input(
+      req_id, user_id, root_id_b64, old_dev_id, new_dev_id,
+      pk_new_sign_b64, pk_new_box_b64, r_old_b64_saved, r_new_b64,
+      total_chunks, bundle_bytes, bundle_sha,
+      approve_head_seq, approve_head_hash,
+    )
+    if !crypto::ed25519_verify(pk_old_sign, done_input, app_sig) {
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err("approve signature invalid")
+    }
+    // STOP here: never download chunks or enter chat until user clicks enter chat.
+    ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+      match s.new_pending {
+        Some(m) => {
+          s.new_pending = Some(NewDeviceApprovalMem::{
+            ..m,
+            old_device_id: old_dev_id,
+            pk_old_sign_b64: pk_old_b64,
+            total_chunks: total_chunks,
+            bundle_bytes: bundle_bytes,
+            bundle_sha256: bundle_sha,
+            awaiting_human_confirm: true,
+            expires_at_ms: exp_ms,
+          })
+        }
+        None => ()
+      }
+    })
+    da_emit(
+      emit,
+      link_ui::DeviceApprovalRole::NewDevice,
+      link_ui::DeviceApprovalPhase::AwaitingNewConfirm(req_id, sas_saved, exp_ms),
+    )
+  }
+  Ok(())
+}
+
+fn poll_old_device_approval_native(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  emit : (link_ui::Ev) -> Unit,
+  emit_idle_err~ : Bool = true,
+) -> Result[Unit, String] {
+  // Only an already-trusted device with `identity.json` may accept/challenge approval requests.
+  if cfg.home_dir.length() == 0 || !fs_exists(world, state_file_path(cfg.home_dir, "identity")) {
+    return Ok(())
+  }
+  let mut active_id = ""
+  let mut notified_id = ""
+  let mut done_id = ""
+  let mut done_until = 0L
+  let mut done_differs = false
+  let mut cancel_reason_flag = ""
+  let mut user_id = ""
+  let mut root_id_b64 = ""
+  let mut pk_old_b64 = ""
+  let mut pk_new_b64 = ""
+  let mut pk_box_b64 = ""
+  let mut req_sess_saved = ""
+  let mut new_dev_saved = ""
+  let mut commit_new_b64 = ""
+  let mut r_old_b64 = ""
+  let mut already_verified = false
+  let mut is_approving = false
+  let mut dev_add_sent = false
+  let mut done_chunks_saved = 0
+  let mut total_chunks_saved = 0
+  let mut cur_sas = ""
+  let mut exp_saved = 0L
+  ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+    notified_id = s.old_notified_id
+    done_id = s.old_last_done_id
+    done_until = s.old_last_done_until_ms
+    done_differs = s.old_last_done_differs
+    match s.old_active {
+      Some(m) => {
+        active_id = m.request_id
+        already_verified = m.sas_verified
+        is_approving = m.approving
+        dev_add_sent = m.device_add_sent
+        done_chunks_saved = m.done_chunks
+        total_chunks_saved = m.total_chunks
+        cancel_reason_flag = m.peer_cancel_reason
+        cur_sas = m.sas
+        user_id = m.user_id
+        root_id_b64 = m.root_id_b64
+        pk_old_b64 = m.pk_old_sign_b64
+        pk_new_b64 = m.pk_new_sign_b64
+        pk_box_b64 = m.pk_new_box_b64
+        req_sess_saved = m.requester_session_id
+        new_dev_saved = m.new_device_id
+        commit_new_b64 = m.commit_new_b64
+        r_old_b64 = m.r_old_b64
+        exp_saved = m.expires_at_ms
+      }
+      None => ()
+    }
+  })
+  let now_pre = clock_now_ms(world)
+  if done_differs {
+    ctx.clear()
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::DigitsDifferAfterApprove))
+    return Ok(())
+  }
+  if cancel_reason_flag.length() > 0 {
+    let bk = if req_sess_saved.length() > 0 { req_sess_saved } else { new_dev_saved }
+    da_release_guard_slot_native(world, cfg.home_dir, active_id, bk, now_pre)
+    ctx.clear()
+    if cancel_reason_flag == "differs" {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(da_differs_fault(dev_add_sent)))
+    } else {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Idle)
+    }
+    return Ok(())
+  }
+  let check_done_id = active_id.length() == 0 && done_id.length() > 0 && now_pre < done_until
+  if check_done_id {
+    let (dst, dbody) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+      method: "GET",
+      path: "/api/v1/me/device-approvals/" + done_id,
+      body_json: "",
+    })
+    if should_commit_http_status(dst) {
+      match json::parse(dbody) {
+        Ok(dj) => {
+          let dr = dj.get("request").unwrap_or(json::Json::null())
+          if dr.get_str("state").unwrap_or("") == "cancelled" &&
+             dr.get_str("cancel_reason").unwrap_or("") == "differs" {
+            ctx.clear()
+            da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::DigitsDifferAfterApprove))
+            return Ok(())
+          }
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  let path = if active_id.length() > 0 {
+    "/api/v1/me/device-approvals/" + active_id
+  } else {
+    "/api/v1/me/device-approvals/current"
+  }
+  let (st, resp_body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+    method: "GET",
+    path: path,
+    body_json: "",
+  })
+  if !should_commit_http_status(st) {
+    let fault = da_fault_from_http(st, resp_body)
+    if emit_idle_err || active_id.length() > 0 || notified_id.length() > 0 {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+    }
+    return Err("old poll failed: " + format_http_error_short(st, resp_body))
+  }
+  let parsed = match json::parse(resp_body) {
+    Ok(j) => j
+    Err(_) => {
+      if emit_idle_err || active_id.length() > 0 || notified_id.length() > 0 {
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+      }
+      return Err("invalid json")
+    }
+  }
+  let now_ms = clock_now_ms(world)
+  let req_j = parsed.get("request").unwrap_or(json::Json::null())
+  match req_j {
+    json::Json::Null => {
+      if active_id.length() > 0 || notified_id.length() > 0 {
+        let bk = if req_sess_saved.length() > 0 { req_sess_saved } else { new_dev_saved }
+        da_release_guard_slot_native(world, cfg.home_dir, if active_id.length() > 0 { active_id } else { notified_id }, bk, now_ms)
+        ctx.clear()
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Idle)
+      }
+      return Ok(())
+    }
+    _ => ()
+  }
+  let req_id = req_j.get_str("request_id").unwrap_or("")
+  let state = req_j.get_str("state").unwrap_or("")
+  let cancel_reason = req_j.get_str("cancel_reason").unwrap_or("cancelled")
+  let new_dev_id = req_j.get_str("new_device_id").unwrap_or("")
+  let block_key = da_block_key_of(req_j, new_dev_id)
+  let new_label = req_j.get_str("new_device_label").unwrap_or("")
+  let exp_ms = req_j.get_i64("expires_at_ms").unwrap_or(exp_saved)
+
+  if state == "cancelled" {
+    if active_id.length() > 0 || notified_id.length() > 0 {
+      da_release_guard_slot_native(world, cfg.home_dir, if active_id.length() > 0 { active_id } else { notified_id }, block_key, now_ms)
+      ctx.clear()
+      if cancel_reason == "differs" {
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(da_differs_fault(dev_add_sent)))
+      } else {
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Idle)
+      }
+    }
+    return Ok(())
+  }
+  if state == "pending" && active_id.length() == 0 {
+    let local_g = load_device_approval_guard_native(world, cfg.home_dir)?
+    if local_g.is_blocked(block_key, now_ms) {
+      return Ok(())
+    }
+    // Auto-challenge through the local guard so the old device jumps straight to ShowingSas once revealed.
+    ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+      s.old_notified_id = req_id
+    })
+    return challenge_device_approval_native(world, cfg, ctx, req_id, emit)
+  }
+  if state == "rejected" || state == "not_me" || state == "expired" {
+    if active_id.length() > 0 || notified_id.length() > 0 {
+      da_release_guard_slot_native(world, cfg.home_dir, if active_id.length() > 0 { active_id } else { notified_id }, block_key, now_ms)
+      ctx.clear()
+      let fault = if state == "expired" {
+        link_ui::DeviceApprovalFailReason::Expired
+      } else {
+        link_ui::DeviceApprovalFailReason::Rejected
+      }
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+    }
+    return Ok(())
+  }
+  if state == "revealed" && active_id == req_id {
+    if exp_ms > 0L && now_ms >= exp_ms {
+      da_release_guard_slot_native(world, cfg.home_dir, active_id, block_key, now_ms)
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Expired))
+      return Ok(())
+    }
+    if is_approving {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Transferring(req_id, done_chunks_saved, total_chunks_saved))
+      return Ok(())
+    }
+    if already_verified {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::ShowingSas(req_id, new_label, cur_sas, exp_ms))
+      return Ok(())
+    }
+    let r_new_b64 = req_j.get_str("r_new_b64").unwrap_or("")
+    let rev_sig_b64 = req_j.get_str("reveal_sig").unwrap_or("")
+    let r_new = b64url_decode(r_new_b64)?
+    let rev_sig = b64url_decode(rev_sig_b64)?
+    let root_id = b64url_decode(root_id_b64)?
+    let pk_old = b64url_decode(pk_old_b64)?
+    let pk_new = b64url_decode(pk_new_b64)?
+    let pk_box = b64url_decode(pk_box_b64)?
+    let commit_new = b64url_decode(commit_new_b64)?
+    let r_old = b64url_decode(r_old_b64)?
+    let rev_input = link_core::device_approve_reveal_sig_input(
+      req_id, user_id, root_id_b64, new_dev_id, pk_old_b64, r_old_b64, r_new_b64,
+    )
+    let sig_ok = crypto::ed25519_verify(pk_new, rev_input, rev_sig)
+    let commit_ok = link_core::verify_device_approve_commit(
+      req_id, user_id, root_id, new_dev_id, pk_new, pk_box, r_new, commit_new,
+    ).is_ok()
+    if !sig_ok || !commit_ok {
+      wipe_bytes(r_old); wipe_bytes(r_new)
+      let _ = reject_device_approval_impl_native(world, cfg, ctx, req_id, false, emit, emit_idle=false)
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err("commitment mismatch")
+    }
+    let sas = match link_core::device_approve_sas(req_id, user_id, root_id, pk_old, pk_new, pk_box, r_old, r_new) {
+      Ok(v) => { wipe_bytes(r_old); wipe_bytes(r_new); v }
+      Err(e) => { wipe_bytes(r_old); wipe_bytes(r_new); return Err(link_core::core_error_message(e)) }
+    }
+    ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+      match s.old_active {
+        Some(m) => {
+          s.old_active = Some(OldDeviceApprovalMem::{
+            ..m,
+            r_new_b64: r_new_b64,
+            sas: sas,
+            sas_verified: true,
+            expires_at_ms: exp_ms,
+          })
+        }
+        None => ()
+      }
+    })
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::ShowingSas(req_id, new_label, sas, exp_ms))
+  }
+  Ok(())
+}
+
+fn da_handle_peer_cancel_in_approve(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  request_id : String,
+  block_key : String,
+  now_ms : Int64,
+  emit : (link_ui::Ev) -> Unit,
+) -> Bool {
+  let flag = ctx.old_cancel_reason(request_id)
+  if flag.length() > 0 {
+    let after_add = ctx.old_device_add_sent(request_id)
+    da_release_guard_slot_native(world, cfg.home_dir, request_id, block_key, now_ms)
+    ctx.clear()
+    if flag == "differs" {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(da_differs_fault(after_add)))
+    } else {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Idle)
+    }
+    return true
+  }
+  let (st, body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+    method: "GET",
+    path: "/api/v1/me/device-approvals/" + request_id,
+    body_json: "",
+  })
+  if should_commit_http_status(st) {
+    match json::parse(body) {
+      Ok(j) => {
+        let rc = j.get("request").unwrap_or(json::Json::null())
+        let sn = rc.get_str("state").unwrap_or("")
+        if sn == "cancelled" {
+          let rsn = rc.get_str("cancel_reason").unwrap_or("cancelled")
+          let after_add = ctx.old_device_add_sent(request_id)
+          da_release_guard_slot_native(world, cfg.home_dir, request_id, block_key, now_ms)
+          ctx.clear()
+          if rsn == "differs" {
+            da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(da_differs_fault(after_add)))
+          } else {
+            da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Idle)
+          }
+          return true
+        }
+        if sn == "expired" {
+          da_release_guard_slot_native(world, cfg.home_dir, request_id, block_key, now_ms)
+          ctx.clear()
+          da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Expired))
+          return true
+        }
+        if sn == "rejected" || sn == "not_me" {
+          da_release_guard_slot_native(world, cfg.home_dir, request_id, block_key, now_ms)
+          ctx.clear()
+          da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Rejected))
+          return true
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  false
+}
+
+///| Old device: seal & resumable-upload bundle (>512 KiB supported), append `device.add` to keychain, and approve.
+pub fn approve_device_approval_native(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  request_id : String,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Unit, String] {
+  let id_j = match load_json_state_checked(world, cfg.home_dir, "identity") {
+    Ok(Some(j)) => j
+    Ok(None) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err("missing identity.json")
+    }
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let mut ready = false
+  let mut user_id = ""
+  let mut root_id_b64 = ""
+  let mut old_dev_id = ""
+  let mut req_block_key = ""
+  let mut new_dev_id = ""
+  let mut new_label = ""
+  let mut new_platform = ""
+  let mut pk_new_sign_b64 = ""
+  let mut pk_new_box_b64 = ""
+  let mut pk_new_p256_b64 = ""
+  let mut r_old_b64 = ""
+  let mut r_new_b64 = ""
+  let mut exp_ms = 0L
+  let mut cached_json = ""
+  let mut bundle_bytes = 0
+  let mut bundle_sha = ""
+  ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+    match s.old_active {
+      Some(m) if m.request_id == request_id && m.sas_verified => {
+        ready = true
+        user_id = m.user_id
+        root_id_b64 = m.root_id_b64
+        old_dev_id = m.old_device_id
+        req_block_key = if m.requester_session_id.length() > 0 { m.requester_session_id } else { m.new_device_id }
+        new_dev_id = m.new_device_id
+        new_label = m.new_device_label
+        new_platform = m.new_platform
+        pk_new_sign_b64 = m.pk_new_sign_b64
+        pk_new_box_b64 = m.pk_new_box_b64
+        pk_new_p256_b64 = m.pk_new_approval_p256_b64
+        r_old_b64 = m.r_old_b64
+        r_new_b64 = m.r_new_b64
+        exp_ms = m.expires_at_ms
+        cached_json = m.cached_chunks_json
+        bundle_bytes = m.cached_bundle_bytes
+        bundle_sha = m.cached_bundle_sha
+      }
+      _ => ()
+    }
+  })
+  if !ready {
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+    return Err("approval request not ready or SAS not verified")
+  }
+  let now_ms = clock_now_ms(world)
+  if exp_ms > 0L && now_ms >= exp_ms {
+    let _ = reject_device_approval_impl_native(world, cfg, ctx, request_id, false, emit, emit_idle=false)
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Expired))
+    return Err("approval request expired")
+  }
+  let pk_new_sign = match b64url_decode(pk_new_sign_b64) {
+    Ok(v) => v
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let pk_new_box = match b64url_decode(pk_new_box_b64) {
+    Ok(v) => v
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  if !is_suite2_box_key_native(pk_new_box) {
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+    return Err("new device box key must be 1216-byte X-Wing (suite 2)")
+  }
+  let mut cached_tuples : Array[(Int, Int, String, String, String)] = []
+  if cached_json.length() > 0 {
+    match json::parse(cached_json) {
+      Ok(arr_j) => {
+        let items = arr_j.as_array().unwrap_or([])
+        for i in 0..<items.length() {
+          let it = items[i]
+          cached_tuples.push((
+            it.get_i64("i").unwrap_or(0L).to_int(),
+            it.get_i64("t").unwrap_or(0L).to_int(),
+            it.get_str("s").unwrap_or(""),
+            it.get_str("e").unwrap_or(""),
+            it.get_str("c").unwrap_or(""),
+          ))
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  if cached_tuples.length() == 0 {
+    let root_id = match b64url_decode(root_id_b64) {
+      Ok(v) => v
+      Err(e) => {
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+        return Err(e)
+      }
+    }
+    let r_old = match b64url_decode(r_old_b64) {
+      Ok(v) => v
+      Err(e) => {
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+        return Err(e)
+      }
+    }
+    let r_new = match b64url_decode(r_new_b64) {
+      Ok(v) => v
+      Err(e) => {
+        wipe_bytes(r_old)
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+        return Err(e)
+      }
+    }
+    let bundle_obj = match collect_transfer_bundle_native(world, cfg.home_dir) {
+      Ok(v) => v
+      Err(e) => {
+        wipe_bytes(r_old); wipe_bytes(r_new)
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+        return Err(e)
+      }
+    }
+    let raw_bundle = link_core::encode_device_approval_bundle(bundle_obj)
+    let mut eph_err = ""
+    let sealed = link_core::seal_device_approval_bundle(
+      request_id, root_id, pk_new_sign, pk_new_box, r_old, r_new, raw_bundle,
+      fn(_idx : Int) -> Bytes {
+        match random_bytes_or_err(world, hpke::xwing_encap_seed_len) {
+          Ok(b) => b
+          Err(e) => { eph_err = e; Bytes::new(0) }
+        }
+      },
+    )
+    wipe_bytes(r_old)
+    wipe_bytes(r_new)
+    match sealed {
+      Ok((cs, sha)) if eph_err.length() == 0 => {
+        bundle_bytes = raw_bundle.length()
+        bundle_sha = sha
+        let arr_j : Array[json::Json] = []
+        for i in 0..<cs.length() {
+          let c = cs[i]
+          let enc_s = b64url_encode(c.hpke_enc)
+          let ct_s = b64url_encode(c.ct)
+          cached_tuples.push((c.chunk_index, c.total_chunks, c.chunk_sha256, enc_s, ct_s))
+          arr_j.push(json::Json::obj([
+            ("i", json::Json::int(c.chunk_index.to_int64())),
+            ("t", json::Json::int(c.total_chunks.to_int64())),
+            ("s", json::Json::str(c.chunk_sha256)),
+            ("e", json::Json::str(enc_s)),
+            ("c", json::Json::str(ct_s)),
+          ]))
+        }
+        let encoded_cache = json_stringify_or_empty(json::Json::arr(arr_j))
+        ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+          match s.old_active {
+            Some(m) => s.old_active = Some(OldDeviceApprovalMem::{
+              ..m,
+              cached_chunks_json: encoded_cache,
+              cached_bundle_bytes: bundle_bytes,
+              cached_bundle_sha: sha,
+            })
+            None => ()
+          }
+        })
+      }
+      Ok(_) => {
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+        return Err(eph_err)
+      }
+      Err(e) => {
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+        return Err(link_core::core_error_message(e))
+      }
+    }
+  }
+
+  // Resume from server-reported `uploaded_chunks[]` so interrupted uploads never restart from zero.
+  let (st_cur, body_cur) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+    method: "GET",
+    path: "/api/v1/me/device-approvals/" + request_id,
+    body_json: "",
+  })
+  if !should_commit_http_status(st_cur) {
+    let fault = da_fault_from_http(st_cur, body_cur)
+    if fault != link_ui::DeviceApprovalFailReason::Offline &&
+       fault != link_ui::DeviceApprovalFailReason::SignedOut {
+      da_release_guard_slot_native(world, cfg.home_dir, request_id, req_block_key, now_ms)
+      ctx.clear()
+    }
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+    return Err("approval status check failed: " + format_http_error_short(st_cur, body_cur))
+  }
+  let uploaded = match json::parse(body_cur) {
+    Ok(j) => {
+      let req_cur = j.get("request").unwrap_or(json::Json::null())
+      let st_name = req_cur.get_str("state").unwrap_or("")
+      if st_name == "cancelled" {
+        let rsn = req_cur.get_str("cancel_reason").unwrap_or("cancelled")
+        da_release_guard_slot_native(world, cfg.home_dir, request_id, req_block_key, now_ms)
+        ctx.clear()
+        if rsn == "differs" {
+          da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::DigitsDiffer))
+        } else {
+          da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Idle)
+        }
+        return Ok(())
+      }
+      if st_name == "expired" {
+        da_release_guard_slot_native(world, cfg.home_dir, request_id, req_block_key, now_ms)
+        ctx.clear()
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Expired))
+        return Err("approval request expired")
+      }
+      if st_name == "rejected" || st_name == "not_me" {
+        da_release_guard_slot_native(world, cfg.home_dir, request_id, req_block_key, now_ms)
+        ctx.clear()
+        da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Rejected))
+        return Err("approval request rejected")
+      }
+      da_parse_uploaded_chunks(req_cur)
+    }
+    Err(_) => []
+  }
+  let total = cached_tuples.length()
+  let mut done = uploaded.length()
+  ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+    match s.old_active {
+      Some(m) if m.request_id == request_id => {
+        s.old_active = Some(OldDeviceApprovalMem::{
+          ..m,
+          approving: true,
+          done_chunks: done,
+          total_chunks: total,
+        })
+      }
+      _ => ()
+    }
+  })
+  for i in 0..<total {
+    let (c_idx, _c_tot, c_sha, c_enc, c_ct) = cached_tuples[i]
+    if da_int_array_contains(uploaded, c_idx) {
+      continue
+    }
+    if da_handle_peer_cancel_in_approve(world, cfg, ctx, request_id, req_block_key, now_ms, emit) {
+      return Ok(())
+    }
+    let cpath = "/api/v1/me/device-approvals/" + request_id + "/chunks/" + c_idx.to_string()
+    let cbody = json_stringify_or_empty(json::Json::obj([
+      ("total_chunks", json::Json::int(total.to_int64())),
+      ("chunk_sha256", json::Json::str(c_sha)),
+      ("hpke_enc_b64", json::Json::str(c_enc)),
+      ("ct_b64", json::Json::str(c_ct)),
+    ]))
+    let cpop = make_device_pop_if_ready_native(world, cfg.home_dir, user_id, "PUT", cpath, cbody)
+    let (cst, cb) = execute_relay_request_pop(world, cfg, link_ui::HttpRequestSpec::{
+      method: "PUT",
+      path: cpath,
+      body_json: cbody,
+    }, cpop)
+    if !should_commit_http_status(cst) {
+      if cst == 409 && da_handle_peer_cancel_in_approve(world, cfg, ctx, request_id, req_block_key, now_ms, emit) {
+        return Ok(())
+      }
+      let fault = da_fault_from_http(cst, cb)
+      if fault != link_ui::DeviceApprovalFailReason::Offline &&
+         fault != link_ui::DeviceApprovalFailReason::SignedOut {
+        da_release_guard_slot_native(world, cfg.home_dir, request_id, req_block_key, now_ms)
+        ctx.clear()
+      }
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+      return Err("chunk upload failed: " + format_http_error_short(cst, cb))
+    }
+    done = done + 1
+    ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+      match s.old_active {
+        Some(m) if m.request_id == request_id => {
+          s.old_active = Some(OldDeviceApprovalMem::{ ..m, done_chunks: done, total_chunks: total })
+        }
+        _ => ()
+      }
+    })
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Transferring(request_id, done, total))
+  }
+
+  // Stop before mutating the personal keychain if the new device cancelled during the final chunk.
+  if da_handle_peer_cancel_in_approve(world, cfg, ctx, request_id, req_block_key, now_ms, emit) {
+    return Ok(())
+  }
+
+  // Append `device.add` signed by the approving device under the shared identity lock
+  // (idempotent if already active in verified keychain; never modifies `pk_recovery` / `pk_backup_box`).
+  let sk_old_sign = match b64url_decode(id_j.get_str("sk_device_sign").unwrap_or("")) {
+    Ok(v) => v
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let mut add_err = ""
+  let mut add_fault = link_ui::DeviceApprovalFailReason::Other
+  let mut add_release_guard = false
+  let mut add_lock_err = ""
+  let mut add_lock_acquired = false
+  let mut approve_head_seq = -1L
+  let mut approve_head_hash_b64 = ""
+  IDENTITY_STATE_LOCK.with_lock(fn(_u : Int) -> Unit {
+    match with_identity_file_lock_native(world, cfg.home_dir, fn() -> Unit {
+      add_lock_acquired = true
+      let kc = match fetch_verified_keychain_native(world, cfg, user_id, root_id_b64) {
+        Ok(v) => v
+        Err(e) => {
+          add_fault = da_fault_from_err(e)
+          add_err = e
+          return ()
+        }
+      }
+      match find_active_device_in_kc_native(kc, new_dev_id, pk_new_sign_b64) {
+        Some(existing_dev) => {
+          if !bytes_eq(existing_dev.pk_device_box, pk_new_box) {
+            add_fault = link_ui::DeviceApprovalFailReason::CommitmentMismatch
+            add_err = "new device box key in keychain does not match approved request"
+            return ()
+          }
+          let h_b64 = b64url_encode(kc.head_hash)
+          match record_own_head_checked_native(world, cfg.home_dir, user_id, kc.root_id_b64, kc.head_seq, h_b64) {
+            Ok(_) => {
+              approve_head_seq = kc.head_seq
+              approve_head_hash_b64 = h_b64
+            }
+            Err(e) => {
+              add_fault = link_ui::DeviceApprovalFailReason::Other
+              add_err = e
+            }
+          }
+          return ()
+        }
+        None => ()
+      }
+      let pk_p256 = match b64url_decode(pk_new_p256_b64) {
+        Ok(v) => v
+        Err(e) => {
+          add_fault = link_ui::DeviceApprovalFailReason::Other
+          add_err = e
+          return ()
+        }
+      }
+      let new_dev = PersonDevice::{
+        device_id: new_dev_id,
+        label: new_label,
+        platform: new_platform,
+        hw_presence: "os_keyring",
+        pk_device_sign: pk_new_sign,
+        pk_device_box: pk_new_box,
+        pk_approval_p256: pk_p256,
+        added_at_ms: now_ms,
+      }
+      let next_seq = kc.head_seq + 1L
+      let un_cbor = match person_entry_unsigned_cbor_native(
+        next_seq, kc.head_hash, "device.add", Some(new_dev), "", Bytes::new(0), Bytes::new(0), "device", old_dev_id, now_ms,
+      ) {
+        Ok(v) => v
+        Err(e) => {
+          add_fault = link_ui::DeviceApprovalFailReason::Other
+          add_err = e
+          return ()
+        }
+      }
+      let esig = match sign_person_entry_native(sk_old_sign, un_cbor) {
+        Ok(s) => s
+        Err(e) => {
+          add_fault = link_ui::DeviceApprovalFailReason::Other
+          add_err = e
+          return ()
+        }
+      }
+      let signed_cbor = match person_entry_signed_cbor_native(
+        next_seq, kc.head_hash, "device.add", Some(new_dev), "", Bytes::new(0), Bytes::new(0), "device", old_dev_id, now_ms, esig,
+      ) {
+        Ok(v) => v
+        Err(e) => {
+          add_fault = link_ui::DeviceApprovalFailReason::Other
+          add_err = e
+          return ()
+        }
+      }
+      let new_head_hash_b64 = b64url_encode(crypto::sha256(signed_cbor))
+      let entry_json = json_stringify_or_empty(json::Json::obj([
+        ("expected_head_seq", json::Json::int(kc.head_seq)),
+        ("root_id", json::Json::str(kc.root_id_b64)),
+        ("seq", json::Json::int(next_seq)),
+        ("prev_hash", json::Json::str(b64url_encode(kc.head_hash))),
+        ("entry_hash", json::Json::str(new_head_hash_b64)),
+        ("kind", json::Json::str("device.add")),
+        ("signer_kind", json::Json::str("device")),
+        ("signer_id", json::Json::str(old_dev_id)),
+        ("device_id", json::Json::str(new_dev_id)),
+        ("pk_device_sign", json::Json::str(pk_new_sign_b64)),
+        ("entry_b64", json::Json::str(b64url_encode(signed_cbor))),
+        ("created_at_ms", json::Json::int(now_ms)),
+      ]))
+      // Mark `device_add_sent = true` BEFORE posting `device.add` so any subsequent `differs`
+      // reports `DigitsDifferAfterApprove` (never claiming the addition was stopped).
+      ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+        match s.old_active {
+          Some(m) if m.request_id == request_id => {
+            s.old_active = Some(OldDeviceApprovalMem::{ ..m, device_add_sent: true })
+          }
+          _ => ()
+        }
+      })
+      let kpath = "/api/v1/me/keychain/entries"
+      let kpop = make_device_pop_if_ready_native(world, cfg.home_dir, user_id, "POST", kpath, entry_json)
+      let (kst, kb) = execute_relay_request_pop(world, cfg, link_ui::HttpRequestSpec::{
+        method: "POST",
+        path: kpath,
+        body_json: entry_json,
+      }, kpop)
+      let mut confirmed_add = keychain_append_ack_matches(kst, kb, next_seq, new_head_hash_b64)
+      if !confirmed_add && (should_commit_http_status(kst) || kst == 0 || kst >= 500 || kst == 409) {
+        match keychain_contains_verified_entry_hash_native(world, cfg, user_id, kc.root_id_b64, new_head_hash_b64) {
+          Ok(Some(_)) => confirmed_add = true
+          _ => ()
+        }
+      }
+      if !confirmed_add {
+        let fault = da_fault_from_http(kst, kb)
+        if fault != link_ui::DeviceApprovalFailReason::Offline &&
+           fault != link_ui::DeviceApprovalFailReason::SignedOut {
+          add_release_guard = true
+        }
+        add_fault = fault
+        add_err = "device.add failed: " + format_http_error_short(kst, kb)
+        return ()
+      }
+      match record_own_head_checked_native(world, cfg.home_dir, user_id, kc.root_id_b64, next_seq, new_head_hash_b64) {
+        Ok(_) => {
+          approve_head_seq = next_seq
+          approve_head_hash_b64 = new_head_hash_b64
+        }
+        Err(e) => {
+          add_fault = link_ui::DeviceApprovalFailReason::Other
+          add_err = e
+        }
+      }
+    }) {
+      Ok(_) => ()
+      Err(e) => add_lock_err = e
+    }
+  })
+  if add_lock_err.length() > 0 {
+    wipe_bytes(sk_old_sign)
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+    return Err(add_lock_err)
+  }
+  if !add_lock_acquired {
+    wipe_bytes(sk_old_sign)
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+    return Err("another process is updating local identity")
+  }
+  if add_err.length() > 0 {
+    wipe_bytes(sk_old_sign)
+    if add_release_guard {
+      da_release_guard_slot_native(world, cfg.home_dir, request_id, req_block_key, now_ms)
+      ctx.clear()
+    }
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(add_fault))
+    return Err(add_err)
+  }
+  if approve_head_seq < 1L || approve_head_hash_b64.length() == 0 {
+    wipe_bytes(sk_old_sign)
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+    return Err("missing verified keychain head for approve")
+  }
+
+  // Final check before signing/posting `approve`.
+  if da_handle_peer_cancel_in_approve(world, cfg, ctx, request_id, req_block_key, now_ms, emit) {
+    wipe_bytes(sk_old_sign)
+    return Ok(())
+  }
+
+  let done_input = link_core::device_approve_done_sig_input(
+    request_id, user_id, root_id_b64, old_dev_id, new_dev_id,
+    pk_new_sign_b64, pk_new_box_b64, r_old_b64, r_new_b64,
+    total, bundle_bytes, bundle_sha,
+    approve_head_seq, approve_head_hash_b64,
+  )
+  let app_sig = match crypto::ed25519_sign(sk_old_sign, done_input) {
+    Ok(s) => { wipe_bytes(sk_old_sign); s }
+    Err(_) => {
+      wipe_bytes(sk_old_sign)
+      da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err("approve sign failed")
+    }
+  }
+  let apath = "/api/v1/me/device-approvals/" + request_id + "/step"
+  let abody = json_stringify_or_empty(json::Json::obj([
+    ("action", json::Json::str("approve")),
+    ("total_chunks", json::Json::int(total.to_int64())),
+    ("bundle_bytes", json::Json::int(bundle_bytes.to_int64())),
+    ("bundle_sha256", json::Json::str(bundle_sha)),
+    ("approve_head_seq", json::Json::int(approve_head_seq)),
+    ("approve_head_hash", json::Json::str(approve_head_hash_b64)),
+    ("approve_sig", json::Json::str(b64url_encode(app_sig))),
+  ]))
+  let apop = make_device_pop_if_ready_native(world, cfg.home_dir, user_id, "POST", apath, abody)
+  let (ast, ab) = execute_relay_request_pop(world, cfg, link_ui::HttpRequestSpec::{
+    method: "POST",
+    path: apath,
+    body_json: abody,
+  }, apop)
+  if !should_commit_http_status(ast) {
+    if ast == 409 && da_handle_peer_cancel_in_approve(world, cfg, ctx, request_id, req_block_key, now_ms, emit) {
+      return Ok(())
+    }
+    let fault = da_fault_from_http(ast, ab)
+    if fault != link_ui::DeviceApprovalFailReason::Offline &&
+       fault != link_ui::DeviceApprovalFailReason::SignedOut {
+      da_release_guard_slot_native(world, cfg.home_dir, request_id, req_block_key, now_ms)
+      ctx.clear()
+    }
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+    return Err("approve step failed: " + format_http_error_short(ast, ab))
+  }
+  da_release_guard_slot_native(world, cfg.home_dir, request_id, req_block_key, now_ms)
+  ctx.clear_active_keep_done(request_id, now_ms)
+  da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Done(request_id))
+  Ok(())
+}
+
+///| Old device: reject or mark `not_me` (blocks `new_device_id` for 24 h locally and on server).
+pub fn reject_device_approval_native(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  request_id : String,
+  not_me : Bool,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Unit, String] {
+  reject_device_approval_impl_native(world, cfg, ctx, request_id, not_me, emit, emit_idle=true)
+}
+
+fn reject_device_approval_impl_native(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  request_id : String,
+  not_me : Bool,
+  emit : (link_ui::Ev) -> Unit,
+  emit_idle~ : Bool = true,
+) -> Result[Unit, String] {
+  let user_id = load_auth_user_id_native(world, cfg.home_dir)
+  let mut block_key = ""
+  ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+    match s.old_active {
+      Some(m) if m.request_id == request_id => {
+        block_key = if m.requester_session_id.length() > 0 { m.requester_session_id } else { m.new_device_id }
+      }
+      _ => ()
+    }
+  })
+  if block_key.length() == 0 {
+    let (gst, gb) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+      method: "GET",
+      path: "/api/v1/me/device-approvals/" + request_id,
+      body_json: "",
+    })
+    if should_commit_http_status(gst) {
+      match json::parse(gb) {
+        Ok(j) => {
+          let rj = j.get("request").unwrap_or(json::Json::null())
+          block_key = da_block_key_of(rj, rj.get_str("new_device_id").unwrap_or(""))
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  let now_ms = clock_now_ms(world)
+  if block_key.length() > 0 {
+    let g = load_device_approval_guard_native(world, cfg.home_dir)?
+    let _ = save_device_approval_guard_native(world, cfg.home_dir, g.finish(request_id, block_key, not_me, now_ms))
+  }
+  let path = "/api/v1/me/device-approvals/" + request_id + "/step"
+  let body = json_stringify_or_empty(json::Json::obj([
+    ("action", json::Json::str(if not_me { "not_me" } else { "reject" })),
+  ]))
+  let pop = make_device_pop_if_ready_native(world, cfg.home_dir, user_id, "POST", path, body)
+  let _ = execute_relay_request_pop(world, cfg, link_ui::HttpRequestSpec::{
+    method: "POST",
+    path: path,
+    body_json: body,
+  }, pop)
+  ctx.clear()
+  if emit_idle {
+    da_emit(emit, link_ui::DeviceApprovalRole::OldDevice, link_ui::DeviceApprovalPhase::Idle)
+  }
+  Ok(())
+}
+
+///| New device: explicit human confirmation before downloading, decrypting, and importing keys & pins.
+pub fn confirm_new_device_enter_chat_native(
+  world : World,
+  cfg : RelayConfig,
+  ctx : DeviceApprovalCtx,
+  request_id : String,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[Unit, String] {
+  let mut ready = false
+  let mut user_id = ""
+  let mut root_id_b64 = ""
+  let mut dev_id = ""
+  let mut dev_label = ""
+  let mut dev_platform = ""
+  let mut dev_hw = ""
+  let mut dev_added_ms = 0L
+  let mut pk_new_sign_b64 = ""
+  let mut pk_new_box_b64 = ""
+  let mut pk_new_p256_b64 = ""
+  let mut sk_sign_b64 = ""
+  let mut sk_box_b64 = ""
+  let mut sk_p256_b64 = ""
+  let mut approval_key_id = ""
+  let mut r_old_b64 = ""
+  let mut r_new_b64 = ""
+  let mut total_chunks = 0
+  let mut bundle_bytes = 0
+  let mut bundle_sha = ""
+  ctx.mu.with_lock(fn(s : DeviceApprovalStateMem) -> Unit {
+    match s.new_pending {
+      Some(m) if m.request_id == request_id && m.awaiting_human_confirm => {
+        ready = true
+        user_id = m.user_id
+        root_id_b64 = m.root_id_b64
+        dev_id = m.device_id
+        dev_label = m.device_label
+        dev_platform = m.device_platform
+        dev_hw = m.device_hw_presence
+        dev_added_ms = m.device_added_at_ms
+        pk_new_sign_b64 = m.pk_new_sign_b64
+        pk_new_box_b64 = m.pk_new_box_b64
+        pk_new_p256_b64 = m.pk_new_p256_b64
+        sk_sign_b64 = m.sk_sign_b64
+        sk_box_b64 = m.sk_box_b64
+        sk_p256_b64 = m.sk_p256_b64
+        approval_key_id = m.approval_key_id
+        r_old_b64 = m.r_old_b64
+        r_new_b64 = m.r_new_b64
+        total_chunks = m.total_chunks
+        bundle_bytes = m.bundle_bytes
+        bundle_sha = m.bundle_sha256
+      }
+      _ => ()
+    }
+  })
+  if !ready {
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+    return Err("approval not ready for human confirmation")
+  }
+  let root_id = match b64url_decode(root_id_b64) {
+    Ok(v) => v
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let pk_new_sign = match b64url_decode(pk_new_sign_b64) {
+    Ok(v) => v
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let pk_new_box = match b64url_decode(pk_new_box_b64) {
+    Ok(v) => v
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  if !is_suite2_box_key_native(pk_new_box) {
+    ctx.clear()
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+    return Err("new device box key must be 1216-byte X-Wing (suite 2)")
+  }
+  let pk_new_p256 = match b64url_decode(pk_new_p256_b64) {
+    Ok(v) => v
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let sk_box = match b64url_decode(sk_box_b64) {
+    Ok(v) => v
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let r_old = match b64url_decode(r_old_b64) {
+    Ok(v) => v
+    Err(e) => {
+      wipe_bytes(sk_box)
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let r_new = match b64url_decode(r_new_b64) {
+    Ok(v) => v
+    Err(e) => {
+      wipe_bytes(sk_box); wipe_bytes(r_old)
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let mut chunks : Array[link_core::DeviceApprovalChunk] = []
+  for idx in 0..<total_chunks {
+    let (cst, cbody) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+      method: "GET",
+      path: "/api/v1/me/device-approvals/" + request_id + "?chunk=" + idx.to_string(),
+      body_json: "",
+    })
+    if !should_commit_http_status(cst) {
+      wipe_bytes(sk_box); wipe_bytes(r_old); wipe_bytes(r_new)
+      let fault = da_fault_from_http(cst, cbody)
+      if fault != link_ui::DeviceApprovalFailReason::Offline {
+        ctx.clear()
+      }
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(fault))
+      return Err("chunk download failed: " + format_http_error_short(cst, cbody))
+    }
+    let cj = match json::parse(cbody) {
+      Ok(j) => j
+      Err(_) => {
+        wipe_bytes(sk_box); wipe_bytes(r_old); wipe_bytes(r_new)
+        da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+        return Err("invalid chunk json")
+      }
+    }
+    let enc = match b64url_decode(cj.get_str("hpke_enc_b64").unwrap_or("")) {
+      Ok(v) => v
+      Err(e) => {
+        wipe_bytes(sk_box); wipe_bytes(r_old); wipe_bytes(r_new)
+        ctx.clear()
+        da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+        return Err(e)
+      }
+    }
+    let ct = match b64url_decode(cj.get_str("ct_b64").unwrap_or("")) {
+      Ok(v) => v
+      Err(e) => {
+        wipe_bytes(sk_box); wipe_bytes(r_old); wipe_bytes(r_new)
+        ctx.clear()
+        da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+        return Err(e)
+      }
+    }
+    chunks.push(link_core::DeviceApprovalChunk::{
+      chunk_index: cj.get_i64("chunk_index").unwrap_or(-1L).to_int(),
+      total_chunks: cj.get_i64("total_chunks").unwrap_or(0L).to_int(),
+      chunk_sha256: cj.get_str("chunk_sha256").unwrap_or(""),
+      hpke_enc: enc,
+      ct: ct,
+    })
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Transferring(request_id, idx + 1, total_chunks))
+  }
+  let opened = match link_core::open_device_approval_bundle(
+    request_id, root_id, pk_new_sign, sk_box, r_old, r_new,
+    chunks, total_chunks, bundle_bytes, bundle_sha,
+  ) {
+    Ok(b) => { wipe_bytes(sk_box); wipe_bytes(r_old); wipe_bytes(r_new); b }
+    Err(e) => {
+      wipe_bytes(sk_box); wipe_bytes(r_old); wipe_bytes(r_new)
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err(link_core::core_error_message(e))
+    }
+  }
+  let decoded = match link_core::decode_device_approval_bundle(opened) {
+    Ok(b) => b
+    Err(e) => {
+      ctx.clear()
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::CommitmentMismatch))
+      return Err(link_core::core_error_message(e))
+    }
+  }
+  let dev = PersonDevice::{
+    device_id: dev_id,
+    label: dev_label,
+    platform: dev_platform,
+    hw_presence: dev_hw,
+    pk_device_sign: pk_new_sign,
+    pk_device_box: pk_new_box,
+    pk_approval_p256: pk_new_p256,
+    added_at_ms: dev_added_ms,
+  }
+  let svc_id = match service_id_for_server_native(cfg.base_url) {
+    Ok(v) => v
+    Err(e) => {
+      da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+      return Err(e)
+    }
+  }
+  let mut prom_err = ""
+  let mut prom_fault = link_ui::DeviceApprovalFailReason::Other
+  let mut prom_clear = false
+  let mut prom_lock_err = ""
+  let mut prom_lock_acquired = false
+  IDENTITY_STATE_LOCK.with_lock(fn(_u : Int) -> Unit {
+    match with_identity_file_lock_native(world, cfg.home_dir, fn() -> Unit {
+      prom_lock_acquired = true
+      let kc = match fetch_verified_keychain_native(world, cfg, user_id, root_id_b64) {
+        Ok(v) => v
+        Err(e) => {
+          prom_fault = da_fault_from_err(e)
+          prom_err = e
+          return ()
+        }
+      }
+      match find_active_device_in_kc_native(kc, dev_id, pk_new_sign_b64) {
+        Some(active_dev) => {
+          if !bytes_eq(active_dev.pk_device_box, pk_new_box) {
+            prom_clear = true
+            prom_fault = link_ui::DeviceApprovalFailReason::CommitmentMismatch
+            prom_err = "new device box key mismatch in verified keychain"
+            return ()
+          }
+        }
+        None => {
+          prom_clear = true
+          prom_fault = link_ui::DeviceApprovalFailReason::CommitmentMismatch
+          prom_err = "new device missing from verified keychain"
+          return ()
+        }
+      }
+      match import_transfer_bundle_native(world, cfg.home_dir, decoded) {
+        Ok(_) => ()
+        Err(e) => {
+          prom_fault = link_ui::DeviceApprovalFailReason::Other
+          prom_err = e
+          return ()
+        }
+      }
+      let head_hash_b64 = b64url_encode(kc.head_hash)
+      match record_own_head_checked_native(world, cfg.home_dir, user_id, root_id_b64, kc.head_seq, head_hash_b64) {
+        Ok(_) => ()
+        Err(e) => {
+          prom_fault = link_ui::DeviceApprovalFailReason::Other
+          prom_err = e
+          return ()
+        }
+      }
+      let pending_j = json::Json::obj([
+        ("kind", json::Json::str("device.add")),
+        ("user_id", json::Json::str(user_id)),
+        ("service_id", json::Json::str(svc_id)),
+        ("server", json::Json::str(trim_trailing_slashes(cfg.base_url))),
+        ("root_id", json::Json::str(root_id_b64)),
+        ("device", device_to_json_native(dev)),
+        ("approval_key_id", json::Json::str(approval_key_id)),
+        ("sk_device_sign", json::Json::str(sk_sign_b64)),
+        ("sk_device_box", json::Json::str(sk_box_b64)),
+        ("sk_approval_p256", json::Json::str(sk_p256_b64)),
+      ])
+      match promote_pending_to_identity_native(
+        world, cfg.home_dir, pending_j,
+        kc.head_seq, head_hash_b64,
+        b64url_encode(kc.pk_recovery), b64url_encode(kc.pk_backup_box),
+        kc.recovered_since_seq, clock_now_ms(world),
+      ) {
+        Ok(_) => ()
+        Err(e) => {
+          prom_fault = link_ui::DeviceApprovalFailReason::Other
+          prom_err = e
+        }
+      }
+    }) {
+      Ok(_) => ()
+      Err(e) => prom_lock_err = e
+    }
+  })
+  if prom_lock_err.length() > 0 {
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Other))
+    return Err(prom_lock_err)
+  }
+  if !prom_lock_acquired {
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(link_ui::DeviceApprovalFailReason::Offline))
+    return Err("another process is updating local identity")
+  }
+  if prom_err.length() > 0 {
+    if prom_clear {
+      ctx.clear()
+    }
+    da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Failed(prom_fault))
+    return Err(prom_err)
+  }
+  // Best-effort `complete` so encrypted chunks are purged from server storage immediately after import.
+  match b64url_decode(sk_sign_b64) {
+    Ok(sk_sign) => {
+      let comp_input = link_core::device_approve_complete_sig_input(request_id, user_id, root_id_b64, dev_id)
+      match crypto::ed25519_sign(sk_sign, comp_input) {
+        Ok(csig) => {
+          wipe_bytes(sk_sign)
+          let cbody = json_stringify_or_empty(json::Json::obj([
+            ("action", json::Json::str("complete")),
+            ("complete_sig", json::Json::str(b64url_encode(csig))),
+          ]))
+          let _ = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{
+            method: "POST",
+            path: "/api/v1/me/device-approvals/" + request_id + "/step",
+            body_json: cbody,
+          })
+        }
+        Err(_) => wipe_bytes(sk_sign)
+      }
+    }
+    Err(_) => ()
+  }
+  ctx.clear()
+  emit(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
+  emit(link_ui::Ev::HydrateHistoryRecoveryPending(false))
+  da_emit(emit, link_ui::DeviceApprovalRole::NewDevice, link_ui::DeviceApprovalPhase::Done(request_id))
+  Ok(())
+}

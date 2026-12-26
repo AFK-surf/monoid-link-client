@@ -489,6 +489,7 @@ fn mobile_sheet_body(
         let _ = mobile_told(parent, fn() { by_sentence(line) }, style=mobile_tokens::TextStyle::Body, ink=mobile_ui::Ink::Primary)
       }
     }
+    ActiveSheet::DeviceApproval => approval_sheet(parent, false, flow, on_close, min_hit=min_hit)
     ActiveSheet::AiElsewhere => mobile_ai_elsewhere(parent, flow, cur.ai_step, min_hit, on_copy)
     ActiveSheet::PasteJoinLink => {
       let submit = fn() -> Unit {
@@ -656,7 +657,7 @@ fn mobile_sheet_body(
 enum MobileBack {
   /// Nothing in the plugin: the host leaves it.
   Leave
-  /// An unsaved recovery code stays open.
+  /// An unsaved recovery code stays open, and a warning not answered yet.
   KeepSheet
   CloseSheet
   /// From a room, or the card of a new chat, to the list.
@@ -669,7 +670,8 @@ enum MobilePage {
   /// They are not signed in: whether that is under way, the link that was opened, and what went wrong.
   SignIn(Bool, Option[LinkFrom], String)
   Gate(String)
-  Recovery(Bool)
+  /// A device not let in yet: whether the account is back and only its chats are not, and the way in it is about.
+  Recovery(Bool, WayIn)
   /// A chat, from before it is made on: which one, counted.
   Chat(Int)
   List
@@ -875,6 +877,8 @@ pub fn build_mobile_view(
     ai_prompt_out: signals::signal(false),
     clock: now_ms_fn,
     ai_share_next: signals::ref_new(true),
+    approval: ApprovalFlow::new(),
+    device: this_device(false, android, ""),
     folds: signals::ref_new(no_folds),
     made: fn(cid : String, takes : Bool) {
       drafts.made(cid)
@@ -1019,6 +1023,7 @@ pub fn build_mobile_view(
         signing_in.set(busy)
         monoid_login_err.set(err)
         if embedded { sign_in_retry.heard(busy, err) }
+        if !busy && err == Notice::Nothing { flow.signed_in_again() }
         page.say()
       }
       Ev::RecoveryDrillDone(ok, msg) => {
@@ -1359,6 +1364,7 @@ pub fn build_mobile_view(
       if cur_sheet == ActiveSheet::RecoveryCode && recovery_code_to_save.get() != "" {
         return MobileBack::KeepSheet
       }
+      if flow.warning_up() { return MobileBack::KeepSheet }
       return MobileBack::CloseSheet
     }
     let cur = page.now()
@@ -1404,6 +1410,8 @@ pub fn build_mobile_view(
   }
 
   worker.bind(flow.with_preview(on_handle_ev))
+  // (what another device asked while no page was up)
+  worker.send(Cmd::PollDeviceApproval)
   if embedded && !page.told.v.onboarding.account_signed_in && initial_login_err == Notice::Nothing {
     worker.send(Cmd::PrepareMonoidIdentityNonce)
   }
@@ -1425,7 +1433,7 @@ pub fn build_mobile_view(
     if !cur.onboarding.account_signed_in {
       return MobilePage::SignIn(signing_in.get() || monoid_login_busy.get(), if flow.joining() { cur.link_from } else { None }, monoid_login_err.get().words())
     }
-    if cur.onboarding.needs_device_recovery { return MobilePage::Recovery(cur.onboarding.history_recovery_pending) }
+    if cur.onboarding.needs_device_recovery { return MobilePage::Recovery(cur.onboarding.history_recovery_pending, flow.approval.way_in(cur.onboarding.history_recovery_pending)) }
     if card_of() == CardOf::New && !adding.get() && cur.onboarding.channels.length() > 0 { MobilePage::List } else { MobilePage::Chat(card_no.get()) }
   }
   let page_up = signals::signal(signals::untracked(page_of))
@@ -1473,6 +1481,7 @@ pub fn build_mobile_view(
               fn() {
                 identity_gate_err.set(Notice::Nothing)
                 monoid_login_err.set(Notice::Nothing)
+                flow.approval.by_code.set(true)
                 worker.send(Cmd::RegisterDeviceAgain)
                 page.say()
               },
@@ -1481,7 +1490,12 @@ pub fn build_mobile_view(
             )
           })
         }
-        MobilePage::Recovery(again) => mobile_card_page(slot, on_exit_plugin, recovery_title(again), fn(col : view::View) -> Unit {
+        MobilePage::Recovery(again, way) => mobile_card_page(slot, on_exit_plugin, way.title(again), fn(col : view::View) -> Unit {
+          let on_logout : Option[() -> Unit] = if embedded { None } else { Some(fn() { page.sign_out(open_sheet, fn() { () }) }) }
+          if way != WayIn::Code {
+            approval_card(col, false, flow, way, on_login, on_logout, min_hit=min_hit)
+            return ()
+          }
           recovery_card(
             col,
             false,
@@ -1496,7 +1510,8 @@ pub fn build_mobile_view(
               worker.send(Cmd::RecoverIdentityAndHistory(code))
               page.say()
             },
-            if embedded { None } else { Some(fn() { page.sign_out(open_sheet, fn() { () }) }) },
+            if again { None } else { Some(fn() { flow.approval.by_code.set(false) }) },
+            on_logout,
             min_hit=min_hit,
           )
         }, fills=true)
@@ -1558,14 +1573,14 @@ pub fn build_mobile_view(
       }
     },
     on_closed=fn() {
-      if code_unsaved(sheet_kind, recovery_code_to_save) || sheet_kind.untracked() == ActiveSheet::JoinByLink {
+      if code_unsaved(sheet_kind, recovery_code_to_save) || sheet_kind.untracked() == ActiveSheet::JoinByLink || signals::untracked(fn() { flow.warning_up() }) {
         return ()
       }
       sheet_kind.set(ActiveSheet::None)
     },
     head=fn(hd : view::View) -> Unit {
       let title_fn = fn() -> String {
-        sheet_title(page.shown.v, sheet_kind.get(), room_now())
+        if sheet_kind.get() == ActiveSheet::DeviceApproval { flow.approval.beside_warning().sheet_title() } else { sheet_title(page.shown.v, sheet_kind.get(), room_now()) }
       }
       let _ = hd
         .row(view::Live::Is(true))
@@ -1598,7 +1613,7 @@ pub fn build_mobile_view(
     content=fn(body : view::View) -> Unit {
       body.switch_by(
         fn() {
-          let seen = sheet_sees(page.now(), sheet_kind.get(), room_now(), recovery_code_to_save.get())
+          let seen = sheet_sees(page.now(), sheet_kind.get(), room_now(), recovery_code_to_save.get(), fn() { flow.approval.beside_warning() })
           (seen, if seen.sheet == ActiveSheet::RoomMenu { chat_ai_rows(page.now(), room_now()) } else { [] })
         },
         fn(inner : view::View, _sees : (SheetSees, Array[(ActiveLink, Bool)])) -> Unit {
@@ -1636,6 +1651,52 @@ pub fn build_mobile_view(
       )
     },
   )
+  // The warning has a sheet of its own, with no grabber: it is not to be pulled away, and whether a sheet has one is
+  // settled as it is made.
+  let warning_host = mobile_ui::SheetHost::new()
+  // (kept as it goes down)
+  let warned = signals::signal(DeviceApprovalFailReason::DigitsDifferAfterApprove)
+  root.reacts(fn() { flow.approval.theirs.get() }, fn(now : DeviceApprovalPhase) { match now { DeviceApprovalPhase::Failed(why) if now.warns() => warned.set(why); _ => () } })
+  let warned_title = fn() -> String {
+    let _ = lang_seen()
+    warned.get().warning().0
+  }
+  let _ = mobile_ui::Sheet(
+    root,
+    host=warning_host,
+    detents=[mobile_ui::Detent::Large],
+    fit=fn() { true },
+    grabber=false,
+    // (pulled down all the same, it is up again before it has moved, as a recovery code is)
+    on_presence=fn(p : Double) {
+      if p == 0.0 && signals::untracked(fn() { flow.warning_up() }) {
+        let _ = root.at_moment(root.cause_at(), fn() {
+          if signals::untracked(fn() { flow.warning_up() }) { warning_host.open(detent=mobile_ui::Detent::Large) }
+        }, later=true)
+      }
+    },
+    head=fn(hd : view::View) -> Unit {
+      let _ = hd.fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 18.0, 16.0, 2.0)))
+      let _ = mobile_ui::Label(hd, text=warned_title, style=mobile_tokens::TextStyle::Title3, weight=600)
+    },
+    foot=fn(_ft : view::View) -> Unit { () },
+    content=fn(body : view::View) -> Unit {
+      body.switch_by(fn() { (warned.get(), lang_seen()) }, fn(inner : view::View, at : (DeviceApprovalFailReason, Lang)) -> Unit {
+        let _ = inner.padding(view::Live::Is((16.0, 2.0, 16.0, 4.0))).gap(view::Live::Is(14.0))
+        warning_body(inner, false, flow, at.0.warning().1, min_hit=min_hit)
+      })
+    },
+  )
+  root.reacts(fn() { flow.warning_up() }, fn(up : Bool) {
+    if up {
+      sheet_host.close()
+      warning_host.open(detent=mobile_ui::Detent::Large)
+    } else {
+      warning_host.close()
+      // (it came out that the device is not in: an end like any other)
+      if sheet_kind.untracked() == ActiveSheet::DeviceApproval && flow.approval.theirs.untracked() != DeviceApprovalPhase::Idle { sheet_host.open(detent=mobile_ui::Detent::Large) }
+    }
+  }, at_start=false)
   said_briefly(root, false, fn() { notice.get() }, fn(wide : Double) {
     // (8 clear of the button at each end of a page's first line)
     let end = mobile_tokens::chrome_x + mobile_tokens::bar_h + 8.0 - brief_clear
