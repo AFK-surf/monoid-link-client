@@ -725,6 +725,101 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
   });
 });
 
+test("live arrivals follow the bottom through editor and viewport changes until the reader scrolls up", { timeout: 60000 }, async t => {
+  const { mount, run, type, cdp, read, frame, emit, visible, tap } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", {
+    features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+  });
+  for (const width of [1280, 390]) {
+    const mobile = width === 390;
+    const resize = height => cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile, deviceScaleFactor: 3 });
+    await mount({ width });
+    await emit("HydrateChannel", channel("old"));
+    await run(`
+      window.appendRow = (n, notice = false) => chat.receive({
+        t: "HydrateMessage", previous: -1, position: n - 1, a: [{
+          channel_id: "old", seq: String(n), row: "0", mine: !!(n % 2), agent: !notice,
+          sent_at_ms: String(Date.now()), author: n % 2 ? "Lin" : "Maya",
+          note: notice ? { t: "PersonIn", text: "Maya joined" } : { t: "Said" },
+          shown_body: "Check Tuesday " + n,
+        }],
+      });
+      for (let n = 1; n <= 80; n++) appendRow(n);
+      chat.receive({ t: "GoOnWith", a: ["old"] });
+      chat.ready();
+    `);
+    await frame();
+    await run('window.list = document.querySelector(".msg-center .msg-scroll")');
+    const atEnd = async label => {
+      await frame();
+      await read(`Promise.all(document.getAnimations().filter(a =>
+        a.effect.target.matches(".msg-new, #chat-foot, #compose")).map(a => a.finished)).then(() => true)`);
+      await frame();
+      assert(await read(`(() => {
+        const row = list.querySelector(".msg-last").getBoundingClientRect();
+        const view = list.getBoundingClientRect();
+        return Math.abs(list.scrollHeight - list.scrollTop - list.clientHeight) <= 1 &&
+          row.bottom <= view.bottom + 1 && row.top >= view.top &&
+          view.bottom <= document.querySelector("#compose").getBoundingClientRect().top + 1;
+      })()`), width + " " + label);
+    };
+    await atEnd("history");
+    assert(await visible("#invite"));
+    await run("appendRow(81)");
+    await atEnd("first arrival");
+    assert(await visible(".msg-last.msg-new"));
+    await run("appendRow(82)");
+    await atEnd("reply after the animation finishes");
+    await tap("#invite");
+    await emit("LinkReady", "old", "link");
+    assert(await visible(mobile ? "#chat-note" : "#ai-actions.invited"));
+    await atEnd("invitation feedback appears");
+    await tap("#invite");
+    assert(!await visible(mobile ? "#chat-note" : "#ai-actions.invited"));
+    await atEnd("invitation feedback leaves");
+    await emit("LinkReady", "old", "new link");
+    await run("appendRow(83, true)");
+    assert(await visible(".msg-last.msg-note"));
+    await atEnd("join notice");
+    await emit("HydrateChannel", channel("old", "peer"));
+    assert(!await visible("#invite"));
+    await atEnd("invitation leaves");
+    await emit("HydrateLink", myAI);
+    await emit("HydrateLink", theirAI);
+    await emit("ChatHere", "old", ["peer"], [["L", "Listens"], ["R", "Listens"]]);
+    await atEnd("AI controls leave");
+    for (let n = 84; n < 90; n++) await run("appendRow(" + n + ")");
+    await atEnd("consecutive replies");
+    await emit("ChatHere", "old", ["peer"], [["L", "Works"], ["R", "Works"]]);
+    await atEnd("activity appears");
+    assert.equal(await read('list.querySelectorAll(".msg-working").length'), 2);
+    await emit("ChatHere", "old", ["peer"], [["L", "Listens"], ["R", "Listens"]]);
+    await atEnd("activity leaves");
+    assert(!await visible(".msg-working"));
+    const height = await read("editor.offsetHeight");
+    await run("editor.focus()");
+    await type("one\ntwo\nthree\nfour");
+    await atEnd("multiline draft");
+    assert(await read("editor.offsetHeight") > height);
+    // Model the available height when the phone keyboard opens and closes.
+    await resize(mobile ? 440 : 540);
+    await atEnd("shorter viewport");
+    await resize(mobile ? 844 : 820);
+    await atEnd("taller viewport");
+    await run('editor.value = ""; editor.dispatchEvent(new Event("input"))');
+    await atEnd("editor shrinks");
+    await run("list.scrollTop -= 180");
+    const top = await read("list.scrollTop");
+    await run("appendRow(90)");
+    await run("appendRow(91)");
+    await frame();
+    assert.equal(await read("list.scrollTop"), top, "do not pull a reader back to the end");
+    assert(await visible(".msg-center .msg-icon"));
+    await tap(".msg-center .msg-icon");
+    await atEnd("requested latest");
+  }
+});
+
 test("native chat: navigation and reading position", { timeout: 60000 }, async t => {
   const { back, read, frame, tap, commands, visible, run, emit, say, mount, resume } = await chat(t);
 

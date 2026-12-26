@@ -57,7 +57,7 @@ class Lane {
   body = el("div", "msg-window");
   reading = null; // null follows the end. Otherwise pin a key and its offset.
   top = 0;
-  extent = 0;
+  extent = 0; // Height of the last rendered rows and spacers, excluding animation.
 
   constructor(label, draw, schedule) {
     this.draw = draw;
@@ -139,15 +139,12 @@ class Lane {
 
   remember() {
     const { scrollTop, clientHeight, scrollHeight } = this.view;
-    // Rotation can clamp scrollTop to the old content's end before narrower
-    // bubbles wrap. Only that exact clamp should keep following the end.
-    const clamped = !this.reading && scrollTop < this.top &&
-      Math.abs(scrollTop - Math.max(0, this.extent - clientHeight)) <= 1;
-    this.extent = scrollHeight;
+    // A translated arrival can extend scrollHeight past the laid-out rows.
+    // Before repaint a resize can also clamp the view to a shorter end.
+    const bottom = Math.min(this.extent, scrollHeight);
     this.top = scrollTop;
-    if (clamped) return;
     const i = this.first(scrollTop);
-    this.reading = i < this.rows.length && scrollHeight - clientHeight - scrollTop > 2
+    this.reading = i < this.rows.length && bottom - clientHeight - scrollTop > 2
       ? { key: this.rows[i].key, offset: scrollTop - this.height(i), i } : null;
   }
 
@@ -159,14 +156,14 @@ class Lane {
   }
 
   get away() {
-    return this.view.scrollHeight - this.view.clientHeight - this.view.scrollTop > 64;
+    return this.extent - this.view.clientHeight - this.view.scrollTop > 64;
   }
 
   hide() {
     // Keep the logical position. Hiding the side can clamp its scrollTop.
     this.window(0, 0);
     this.before.style.height = this.after.style.height = "0px";
-    this.top = 0;
+    this.extent = this.top = 0;
   }
 
   // Reuse nodes in place. In particular, an unrelated arrival must not
@@ -275,7 +272,8 @@ class Lane {
     } while (this.height(start) > position() ||
       (end < this.rows.length && this.height(end) < position() + h));
     this.before.style.height = this.height(start) + "px";
-    this.after.style.height = this.height() - this.height(end) + "px";
+    this.extent = this.height();
+    this.after.style.height = this.extent - this.height(end) + "px";
     let top = position();
     // Browser scroll positions can round past the fractional last row.
     // Only animate inside the mounted buffer, never through a spacer.
@@ -296,7 +294,7 @@ class Lane {
       this.top = 0;
       return;
     }
-    const limit = this.view.scrollHeight - h;
+    const limit = this.extent - h;
     if (follow || seek !== undefined || !anchor || !this.index.has(anchor.key) || top <= 0 || limit - top <= 2) this.remember();
     else {
       this.top = this.view.scrollTop;
