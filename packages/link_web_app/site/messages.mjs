@@ -313,9 +313,13 @@ class Lane {
 }
 
 function bubble(body) {
-  const b = el("span", "msg-bubble");
   const words = el("span", "msg-words");
   inline(words, body);
+  return speechBubble(words);
+}
+
+export function speechBubble(words, tag = "span") {
+  const b = el(tag, "msg-bubble");
   const tail = glyph("tail");
   tail.classList.add("msg-tail");
   b.append(el("span", "msg-surface"), tail, words);

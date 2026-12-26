@@ -45,6 +45,34 @@ test("the editor is ready before the example, and a returning chat skips it", as
   assert.equal(await read('commands.find(c => c.t === "SendMessage").a[2]'), "first 🏡�last");
 });
 
+test("the first example shows two AIs and one aside without starting a chat", async t => {
+  const { open, read, frame, cdp } = await browser(t);
+  for (const [width, height] of [[320, 568], [568, 320], [844, 390], [1280, 820]]) {
+    await open(width);
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 3 });
+    await read(`(async () => {
+      const { mountChat } = await import("/chat.mjs");
+      window.sent = [];
+      window.chat = mountChat({ root: document.getElementById("app"), composer: document.getElementById("ime"),
+        lang: "zh", copy: async () => true, send: c => sent.push(c) });
+      chat.ready();
+    })()`);
+    await frame();
+    assert.deepEqual(await read(`[...document.querySelectorAll("#intro > *")].filter(n => n.offsetWidth)
+      .map(n => n.getAttribute("aria-label") || n.dataset.word)`),
+      ["example", "myAI", "question", "peerAI", "answer", "我", "myAI", "result"]);
+    assert(await read(`(() => {
+      const sample = document.getElementById("sample");
+      const last = document.querySelector("#intro p:last-child").getBoundingClientRect();
+      const button = document.querySelector("#copy-ai").getBoundingClientRect();
+      return document.querySelector("#intro .msg-bubble").innerText.length > 0 &&
+        sample.scrollHeight <= sample.clientHeight && sample.scrollWidth <= sample.clientWidth &&
+        button.top - last.bottom >= 8 && button.top - last.bottom <= 120;
+    })()`));
+    assert.deepEqual(await read('sent.filter(c => c.t === "SendMessage" || c.t === "StartChatLinkOnly")'), []);
+  }
+});
+
 test("a first visit can show the example before the chat core asks for storage", { timeout: 30000 }, async t => {
   const { open, read } = await browser(t);
   await open(390);

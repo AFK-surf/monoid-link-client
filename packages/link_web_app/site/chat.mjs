@@ -1,4 +1,4 @@
-import { mountMessages, showAgentName } from "./messages.mjs";
+import { mountMessages, showAgentName, speechBubble } from "./messages.mjs";
 import { chatWords } from "./chat-words.mjs";
 import { canFold, ended, liveLinks, peerName, putMessage, room, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
 
@@ -38,7 +38,6 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   const byId = id => root.querySelector("#" + id);
   const mobile = matchMedia("(max-width: 767px)");
   const wide = matchMedia("(min-width: 1000px)");
-  const compact = matchMedia("(max-width: 767px) and (max-height: 629px)");
   const sizesItself = CSS.supports("field-sizing", "content");
   const dialog = byId("chat-dialog"), body = byId("dialog-body"), list = byId("chat-list");
   const pane = byId("messages"), title = byId("chat-title"), sample = byId("sample");
@@ -56,13 +55,9 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   for (const node of root.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
   invite.dataset.caption = w.copyAgain;
   ai.dataset.caption = w.copyAI;
-  function exampleWords() {
-    for (const node of intro.querySelectorAll("p")) {
-      setText(node, w[node.dataset.word + (compact.matches ? "Short" : "")]);
-    }
-  }
-  compact.onchange = exampleWords;
-  exampleWords();
+  const aside = intro.querySelector("aside");
+  aside.setAttribute("aria-label", w.me);
+  aside.append(speechBubble(w.aside));
   composer.setAttribute("aria-label", w.message);
   label(submit, w.send);
   label(byId("new-chat"), w.newChat);
@@ -317,7 +312,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     intro.hidden = !first;
     setup.hidden = !!first;
     if (first) return;
-    setText(setup.firstElementChild, r.given ? w.waitPeer : agent ? w.inviteNext : r.id ? w.connect : w.headline);
+    setText(setup, r.given ? w.waitPeer : agent ? w.inviteNext : r.id ? w.connect : w.headline);
   }
 
   function agentName(link) {
@@ -887,11 +882,9 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     const offer = element("section");
     offer.id = "offer";
     if (from.task) {
-      const bubble = element("details");
-      const summary = element("summary", from.task);
-      summary.append(element("span", null, "msg-surface"));
-      bubble.append(summary);
-      offer.append(bubble);
+      const details = element("details");
+      details.append(element("summary", from.task));
+      offer.append(speechBubble(details, "div"));
     }
     if (from.ai) {
       offer.append(element("small", from.name ? w.theirAI.replace("{}", () => from.name) : w.peerAI));
