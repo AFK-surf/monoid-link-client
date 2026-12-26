@@ -1,0 +1,341 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { chatWords } from "../chat-words.mjs";
+import { browser } from "./chrome.mjs";
+
+// Run in the existing chat shell. Only the command and QR callbacks are fakes.
+async function mount() {
+  const { showPair } = await import("/pair.mjs");
+  const css = document.createElement("link");
+  css.rel = "stylesheet";
+  css.href = "/pair.css";
+  await new Promise((resolve, reject) => {
+    css.onload = resolve;
+    css.onerror = reject;
+    document.head.append(css);
+  });
+  const dialog = document.getElementById("chat-dialog");
+  const title = document.getElementById("dialog-title");
+  const body = document.getElementById("dialog-body");
+  dialog.className = "pair";
+  const sent = [], codes = [];
+  function qr(node, link) {
+    if (node.childNodes.length || !body.contains(node)) throw new Error("expected a fresh QR slot");
+    codes.push(link);
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 225;
+    node.append(canvas);
+  }
+  function paint(t, a = [], lang = "zh", hasChats = true) {
+    const send = command => {
+      sent.push(command);
+      return window.accept;
+    };
+    title.textContent = showPair({ body, now: { t, a }, lang, hasChats, send, qr });
+    if (!dialog.open) dialog.showModal();
+    return [title.textContent, body.textContent];
+  }
+  Object.assign(window, { paint, dialog, body, sent, codes, accept: true });
+}
+
+test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
+  const { open, read, tap, key, cdp, frame } = await browser(t);
+  await open(1280);
+  await read(`(${mount})()`);
+  const paint = (...args) => read(`paint(...${JSON.stringify(args)})`);
+
+  await t.test("only the current prompt can answer, and No is the safe default", async () => {
+    const [title, text] = await paint("Ask", ["03", true]);
+    assert.equal(title, "把这里的聊天带到那台手机上？");
+    assert.equal(text, "它上面显示的是 03 吗？那边会看到你的全部聊天。不是你自己打开的，就点「不是」。不是是，带过去");
+    assert.equal(await read("document.activeElement.textContent"), "不是");
+    const answers = await read(`[...body.querySelectorAll(".pair-answers button")].map(b => {
+      const style = getComputedStyle(b);
+      return [style.backgroundColor, style.color, style.fontWeight];
+    })`);
+    assert.equal(answers.length, 2);
+    assert.deepEqual(answers[0], answers[1], "the two choices carry equal weight");
+    await key("Enter", 13);
+    await read("body.querySelectorAll('button').forEach(b => b.click())");
+    assert.deepEqual(await read("sent"), ["PairNo"]);
+    assert.equal(await read("body.querySelectorAll('button:disabled').length"), 2);
+
+    assert.equal((await paint("Ask", ["00", false]))[0], "把这里的聊天带到那台电脑上？");
+    await read("window.old = [...body.querySelectorAll('button')]");
+    await paint("Failed", ["lost"]);
+    await paint("Ask", ["00", false]);
+    await read("old.forEach(b => b.click())");
+    assert.deepEqual(await read("sent"), ["PairNo"]);
+    await read("window.accept = false");
+    await tap("#dialog-body button:last-child");
+    assert.equal(await read("body.querySelectorAll('button:enabled').length"), 2);
+    await read("window.accept = true");
+    await tap("#dialog-body button:last-child");
+    await read("body.querySelectorAll('button').forEach(b => b.click())");
+    assert.deepEqual(await read("sent"), ["PairNo", "PairYes", "PairYes"]);
+    await paint("Ask", ["3", true]);
+    assert.equal(await read("body.querySelector('button')"), null);
+  });
+
+  await t.test("QR replacement, both directions and phone instructions", async () => {
+    assert.deepEqual(await paint("Code", ["sample A"]), [
+      "用手机自带的相机扫一下", "扫完先核对数字。两边都有聊天时，两边都要确认。",
+    ]);
+    assert.deepEqual(await read(`(() => {
+      const slot = body.querySelector(".pair-code");
+      const box = slot.getBoundingClientRect();
+      const style = getComputedStyle(slot);
+      window.oldCode = slot;
+      return [box.width, box.height, style.backgroundColor, style.borderRadius];
+    })()`), [225, 225, "rgb(255, 255, 255)", "0px"]);
+    assert.equal((await paint("Code", ["sample B"], "zh", false))[1], "扫完在手机上点「是」，手机上的聊天就到这里。");
+    assert.equal(await read("oldCode.isConnected"), false);
+    assert.deepEqual(await paint("Joining"), ["正在连上…", ""]);
+    assert.equal(await read("body.childElementCount"), 0);
+    assert.deepEqual(await paint("Digits", ["03", false]), ["在电脑上核对数字，一样再点「是」", "03"]);
+    assert.deepEqual(await paint("Digits", ["09", true]), ["在手机上核对数字，一样再点「是」", "09"]);
+    assert.equal(await read("body.querySelectorAll('button').length"), 0);
+    assert.deepEqual(await paint("Moving", [true, 0, 0]), ["正在搬过去…", ""]);
+    assert.deepEqual(await paint("Moving", [false, 2, 5]), ["正在搬过来…", ""]);
+    assert.equal(await read("body.childElementCount"), 0);
+    assert.match((await paint("Phone"))[1], /电脑上打开 monoid\.link，.*用手机自带的相机扫那个码/);
+    assert.deepEqual(await read("codes"), ["sample A", "sample B"]);
+  });
+
+  await t.test("every reason replaces the code, and a later code replaces the failure", async () => {
+    const reasons = {
+      same_person: "这两台已经是一起的，聊天都在。", both_have: "合起来超过了 8 个人，没法放在一起。两边的聊天都还在。",
+      none_has: "两边都还没有聊天。先聊起来，再扫一次。", said_no: "没有带过去，聊天还在原来那台上。",
+      taken: "这个码不能用了，扫一下屏幕上新的那个。", lost: "断开了，再扫一次就好。",
+      unfinished: "那边没有收完，再扫一次。", too_old: "有一边的页面是旧的。两边都刷新一下，再扫一次。",
+      offline: "没连上网，连上再试。",
+    };
+    for (const [reason, explanation] of Object.entries(reasons)) {
+      await paint("Code", ["example"]);
+      assert.deepEqual(await paint("Failed", [reason]), [explanation, ""]);
+      assert.equal(await read("body.childElementCount"), 0);
+    }
+    await paint("Code", ["renewed"]);
+    assert.equal(await read("body.querySelectorAll('canvas').length"), 1);
+    assert.deepEqual(await paint("Off"), ["", ""]);
+    assert.equal(await read("body.childElementCount"), 0);
+  });
+
+  await t.test("five languages fit the narrow sheet in both themes", async () => {
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 3 });
+    for (const value of ["light", "dark"]) {
+      await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
+      await frame();
+      for (const [lang, no, yes] of [
+        ["zh", "不是", "是，带过去"], ["zh-TW", "不是", "是，帶過去"], ["en", "No", "Yes, bring them"],
+        ["ja", "いいえ", "はい"], ["ko", "아니요", "예"],
+      ]) {
+        await paint("Ask", ["03", false], lang);
+        assert.deepEqual(await read("[...body.querySelectorAll('button')].map(b => b.textContent)"), [no, yes]);
+        assert.equal(await read(`(() => {
+          const digits = body.querySelector("strong");
+          return digits.textContent === "03" && parseFloat(getComputedStyle(digits).fontSize) >= 48 &&
+            dialog.scrollWidth <= dialog.clientWidth && dialog.offsetWidth <= innerWidth &&
+            [...body.querySelectorAll("button")].every(b => b.offsetHeight >= 44 && b.scrollWidth <= b.clientWidth);
+        })()`), true, lang + " " + value);
+        const [, how] = await paint("Phone", [], lang);
+        const w = chatWords(lang);
+        for (const label of ["monoid.link", w.me, w.pairToPhone]) {
+          assert(how.includes(label), lang + " " + label);
+        }
+        assert(!how.includes(w.fromPhone), "one path works with or without chats");
+        assert.equal(await read("!body.querySelector('button, canvas')"), true);
+      }
+    }
+    assert.equal(await read("codes.at(-1)"), "renewed");
+  });
+
+  await t.test("the code, answers and phone instructions fit a short landscape screen", async () => {
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 568, height: 320, mobile: true, deviceScaleFactor: 3 });
+    await frame();
+    for (const [lang, both] of [
+      ["zh", "两边都要确认"], ["zh-TW", "兩邊都要確認"], ["en", "confirm on both"],
+      ["ja", "両方で確認"], ["ko", "양쪽에서 확인"],
+    ]) {
+      const [, note] = await paint("Code", ["example"], lang);
+      assert(note.includes(both), lang);
+      assert.deepEqual(await read(`(() => {
+        const c = body.querySelector("canvas").getBoundingClientRect();
+        return [c.width, c.height, dialog.scrollHeight <= dialog.clientHeight, dialog.scrollWidth <= dialog.clientWidth];
+      })()`), [225, 225, true, true], lang);
+      assert(await read(`document.getElementById("dialog-close").getBoundingClientRect().left >
+        document.getElementById("dialog-title").getBoundingClientRect().right`), lang);
+      await paint("Ask", ["03", false], lang);
+      assert.equal(await read("dialog.scrollHeight <= dialog.clientHeight"), true, lang);
+      assert.equal(await read("document.activeElement === body.querySelector('button')"), true, lang);
+      await paint("Phone", [], lang);
+      await read(`document.getElementById("dialog-title").textContent = ${JSON.stringify(chatWords(lang).pairToComputer)}`);
+      assert.equal(await read("dialog.scrollHeight <= dialog.clientHeight"), true, lang);
+    }
+  });
+});
+
+async function chatPage(phone) {
+  const { mountChat } = await import("/chat.mjs");
+  const media = window.matchMedia.bind(window);
+  window.matchMedia = q => q === "(pointer: coarse)" ? { matches: phone } : media(q);
+  const sent = [];
+  const chat = mountChat({
+    root: document.getElementById("app"), composer: document.getElementById("ime"), lang: "zh",
+    send: cmd => { sent.push(cmd); return true; }, copy() { throw Error("unexpected copy"); },
+  });
+  const say = (t, ...a) => chat.receive({ t, a });
+  const addChat = id => say("HydrateChannel", {
+    channel_id: id, peer_user_id: "peer", peer_display_name: "Maya", people: [],
+    over: { t: "GoesOn", a: [] }, can_send: true, waits: false,
+  });
+  Object.assign(window, { chat, say, sent, addChat, sheet: document.getElementById("chat-dialog") });
+}
+
+test("chat controls and device pairing events share one modal", { timeout: 30000 }, async t => {
+  const { open, read, tap, key, frame, back, cdp } = await browser(t);
+  const run = async script => { await read(script); await frame(); };
+  const emit = (...a) => run('say("Pair", ...' + JSON.stringify(a) + ')');
+  const sent = () => read('sent.filter(c => c.t.startsWith("Pair")).map(c => c.t)');
+  const active = () => read('sheet.open');
+  const wait = condition => read(`new Promise((resolve, reject) => {
+    let count = 0;
+    function check() {
+      if (${condition}) return resolve(true);
+      if (++count > 120) return reject(Error("pair sheet did not update"));
+      requestAnimationFrame(check);
+    }
+    check();
+  })`);
+  await open(1280);
+  await run(`(${chatPage})(false)`);
+  await run("chat.ready()");
+  assert(await read('document.getElementById("pair-start").disabled'));
+  const bottom = await read('document.getElementById("ime").getBoundingClientRect().bottom');
+  await emit("Off");
+  assert.equal(await read('document.getElementById("ime").getBoundingClientRect().bottom'), bottom);
+  assert(!await read('performance.getEntriesByType("resource").some(r => /pair|qr/.test(r.name))'));
+  assert.equal(await read('document.getElementById("pair-start").textContent'), "在手机上聊过？");
+  await tap("#brand");
+  assert.equal(await read('sheet.querySelector("#dialog-body button:last-child").textContent'), "在手机上接着聊");
+  await key("Escape", 27);
+  assert(!await active());
+  await tap("#pair-start");
+  assert.deepEqual(await sent(), ["PairShow"]);
+  await emit("Joining");
+  await wait('sheet.querySelector("h2").textContent === "正在连上…"');
+  await emit("Ask", "03", true);
+  assert.equal(await read("document.activeElement.textContent"), "不是");
+  await tap(".pair-answers button:last-child");
+  await emit("Digits", "03", true);
+  assert.deepEqual(await sent(), ["PairShow", "PairYes"]);
+  assert.deepEqual(await read('[sheet.querySelector("strong").textContent, !!sheet.querySelector(".pair-answers")]'), ["03", false]);
+  // Hold just the one-second timer. Intermediate progress cannot reset it.
+  await run(`window.delays = [];
+    const timeout = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) =>
+      ms === 1000 ? delays.push(fn) : timeout(fn, ms, ...args)`);
+  await emit("Moving", false, 2, 4);
+  await emit("Moving", false, 3, 4);
+  assert.equal(await read("delays.length"), 1);
+  assert.equal(await read("getComputedStyle(sheet).visibility"), "hidden");
+  assert(!await read('sheet.querySelector("#pair-check, button:not([disabled]), canvas")'));
+  assert.equal(await read("history.state?.mlChat"), undefined, "desktop keeps its own history");
+  await key("Escape", 27);
+  await run('document.getElementById("dialog-close").click()');
+  assert(await active());
+  await run("delays.shift()()");
+  assert.equal(await read("getComputedStyle(sheet).visibility"), "visible");
+  assert.equal(await read('sheet.querySelector("h2").textContent'), "正在搬过来…");
+  assert(!await read('sheet.querySelector("progress")'));
+  // Repeated native close requests can fire a non-cancelable cancel event.
+  for (let i = 0; i < 2; i++) {
+    await key("Escape", 27);
+    await frame();
+    assert(await active(), "Escape must not dismiss a transfer");
+  }
+  await emit("Done", false, false);
+  assert(!await active());
+  assert(!await read('document.getElementById("chat-note").textContent'));
+  await run('addChat("home"); say("GoOnWith","home")');
+  assert.equal(await read('sent.filter(c => c.t === "ChatUp").at(-1).a[0]'), "home");
+  assert(await read('document.getElementById("pair-start").hidden'));
+  await tap("#history");
+  await tap("#profile");
+  assert.equal(await read('sheet.querySelector("#dialog-body button:nth-last-of-type(2)").textContent'), "在手机上接着聊");
+  await tap("#dialog-body button:nth-last-of-type(2)");
+  assert.deepEqual(await sent(), ["PairShow", "PairYes", "PairShow"]);
+  await emit("Failed", "TooOld");
+  assert.match(await read("sheet.innerText"), /旧的/);
+  await key("Escape", 27);
+  assert(!await active());
+  assert.deepEqual(await sent(), ["PairShow", "PairYes", "PairShow", "PairStop"]);
+
+  await emit("Moving", true, 0, 0);
+  await emit("Done", true, true);
+  assert.equal(await read('document.getElementById("chat-note").innerText'), "手机上也有了");
+  await run("delays.shift()()");
+  assert(!await active(), "short transfers never reopen the sheet");
+  assert(!await read('document.getElementById("chat-list").open'), "both devices return to chat");
+
+  await tap("#history");
+  await tap("#profile");
+  await key("Escape", 27);
+  await frame();
+  assert(!await active(), "the next dialog accepts Escape again");
+
+  await open(390);
+  const initial = await read('document.getElementById("ime").getBoundingClientRect().bottom');
+  await run(`(${chatPage})(true)`);
+  await emit("Off");
+  await run('chat.ready()');
+  assert.equal(await read('document.getElementById("ime").getBoundingClientRect().bottom'), initial);
+  assert.equal(await read('document.getElementById("pair-start").textContent'), "在电脑上聊过？");
+  await tap("#pair-start");
+  await wait('sheet.innerText.includes("monoid.link")');
+  assert.equal(await read('sheet.querySelector("#dialog-body p").textContent'),
+    "电脑上打开 monoid.link，点「我」里的「在手机上接着聊」，再用手机自带的相机扫那个码。");
+  await back();
+  assert(!await active());
+  assert.deepEqual(await sent(), []);
+  await run('addChat("here"); say("GoOnWith","here")');
+  assert(await read('document.getElementById("pair-start").hidden'));
+  await tap("#history");
+  await tap("#profile");
+  assert.equal(await read('sheet.querySelector("#dialog-body button:nth-last-of-type(2)").textContent'), "在电脑上接着聊");
+  await tap("#dialog-body button:nth-last-of-type(2)");
+  await wait('sheet.innerText.includes("monoid.link")');
+  assert(!await read('sheet.querySelector("canvas, .pair-code, .pair-answers")'));
+  await back();
+  assert(!await active());
+  assert.deepEqual(await sent(), []);
+  await emit("Ask", "09", false);
+  await key("Enter", 13);
+  assert.deepEqual(await sent(), ["PairNo"]);
+  await emit("Off");
+  assert(!await active());
+  await emit("Moving", true, 0, 0);
+  await back();
+  assert(await active());
+  assert(!await read('sheet.querySelector("progress")'));
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 844, height: 390, mobile: true, deviceScaleFactor: 3 });
+  await frame();
+  await back();
+  assert(await active());
+  assert.equal(await read("history.state?.mlChat"), 1, "Back still belongs to the transfer in landscape");
+  await back();
+  assert(await active());
+  await emit("Done", true, false);
+  assert.equal(await read('document.getElementById("chat-note").innerText'), "电脑上也有了");
+  await wait("!history.state?.mlChat");
+  assert(!await active());
+  assert.deepEqual(await sent(), ["PairNo"]);
+
+  await emit("Moving", false, 1, 2);
+  assert.equal(await read("history.state?.mlChat"), 1, "a transfer can begin in landscape too");
+  await back();
+  assert(await active());
+  await emit("Off");
+  await wait("!history.state?.mlChat");
+  assert(!await active());
+});
