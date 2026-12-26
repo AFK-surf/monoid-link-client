@@ -8,7 +8,6 @@ import "base64"
 import "cbor"
 import "crypto"
 import "fs"
-import "hpke"
 import "json"
 import "link_core"
 import "rand"
@@ -18,7 +17,6 @@ import "uuid"
 pub let TAG_PERSON_GENESIS : String = "monoid.link/person-genesis/v1\u{0}"
 pub let TAG_PERSON_ENTRY : String = "monoid.link/person-entry/v1\u{0}"
 pub let TAG_BACKUP_RECOVERY : String = "monoid.link/backup-kdf/v1/recovery"
-pub let TAG_BACKUP_BOX : String = "monoid.link/backup-kdf/v1/box"
 pub let TAG_ROSTER_ENTRY : String = "monoid.link/roster-entry/v1\u{0}"
 pub let TAG_EPOCH_BOX : String = "monoid.link/epoch-box/v1\u{0}"
 pub let TAG_ENVELOPE_SIG : String = "monoid.link/envelope-sig/v1\u{0}"
@@ -36,7 +34,6 @@ pub let TOKEN_PREFIX : String = "mlk1_"
 pub let TOKEN_KIND_CHAT : Int = 1
 pub let CHAT_TOKEN_BYTES : Int = 139
 pub let DEFAULT_LINK_TTL_MS : Int64 = 3600000L
-pub let EPOCH_SUITE_X25519 : Int = 1
 pub let MODE_DIR_PRIVATE : Int = 448   // 0o700
 pub let MODE_FILE_PRIVATE : Int = 384  // 0o600
 pub let PERM_MASK_9BIT : Int = 511     // 0o777
@@ -1781,43 +1778,15 @@ pub struct BackupKeyMaterial {
 }
 
 pub fn derive_backup_keys_native(r_backup : Bytes) -> Result[BackupKeyMaterial, String] {
-  if r_backup.length() < 16 {
-    return Err("R_backup must contain at least 128 bits (16 bytes) of entropy")
+  match link_core::derive_backup_keys(r_backup) {
+    Ok(k) => Ok(BackupKeyMaterial::{
+      sk_recovery: k.sk_recovery_seed,
+      pk_recovery: k.pk_recovery,
+      sk_backup_box: k.sk_backup_box,
+      pk_backup_box: k.pk_backup_box,
+    })
+    Err(e) => Err(link_core::core_error_message(e))
   }
-  let sk_rec = hkdf_derive_32(r_backup, TAG_BACKUP_RECOVERY)?
-  let pk_rec = match crypto::ed25519_public_key(sk_rec) {
-    Ok(pk) => pk
-    Err(_) => {
-      wipe_bytes(sk_rec)
-      return Err("failed to derive pk_recovery")
-    }
-  }
-  let box_ikm = hkdf_derive_32(r_backup, TAG_BACKUP_BOX)?
-  let sk_box = match hpke::derive_private_key(box_ikm) {
-    Ok(k) => {
-      wipe_bytes(box_ikm)
-      k
-    }
-    Err(_) => {
-      wipe_bytes(box_ikm)
-      wipe_bytes(sk_rec)
-      return Err("hpke derive_private_key failed for backup box")
-    }
-  }
-  let pk_box = match hpke::public_key(sk_box) {
-    Ok(pk) => pk
-    Err(_) => {
-      wipe_bytes(sk_rec)
-      wipe_bytes(sk_box)
-      return Err("failed to derive pk_backup_box")
-    }
-  }
-  Ok(BackupKeyMaterial::{
-    sk_recovery: sk_rec,
-    pk_recovery: pk_rec,
-    sk_backup_box: sk_box,
-    pk_backup_box: pk_box,
-  })
 }
 
 pub fn wipe_backup_keys_native(km : BackupKeyMaterial) -> Unit {
@@ -2035,8 +2004,8 @@ fn validate_revoke_rotation(
   new_pk_recovery : Bytes,
   new_pk_backup_box : Bytes,
 ) -> Result[Unit, String] {
-  if new_pk_recovery.length() != 32 || new_pk_backup_box.length() != 32 {
-    return Err("device.revoke requires new 32-byte pk_recovery and pk_backup_box")
+  if new_pk_recovery.length() != 32 || link_core::box_suite_of(new_pk_backup_box).is_err() {
+    return Err("device.revoke requires new 32-byte pk_recovery and valid pk_backup_box")
   }
   if bytes_eq(prev_pk_recovery, new_pk_recovery) {
     return Err("device.revoke must rotate pk_recovery (cannot reuse old key)")
@@ -2211,13 +2180,10 @@ fn keychain_of_state_native(final_st : link_core::PersonChainState) -> VerifiedK
 // ============================================================
 
 pub fn epoch_box_info_native(channel_id : String, epoch_id : UInt64, recipient_id : String) -> Result[Bytes, String] {
-  let cid = uuid_to_bytes(channel_id)?
-  Ok(bytes_cat_many([
-    TAG_EPOCH_BOX.to_bytes(),
-    cid,
-    u64_be(epoch_id),
-    recipient_id.to_bytes(),
-  ]))
+  match link_core::epoch_box_info(channel_id, epoch_id.to_int64(), recipient_id) {
+    Ok(b) => Ok(b)
+    Err(e) => Err(link_core::core_error_message(e))
+  }
 }
 
 pub struct EpochBox {
@@ -2229,76 +2195,158 @@ pub struct EpochBox {
   pub ct : Bytes
 }
 
+/// Reads an epoch box `suite_id` from relay JSON (defaults to suite 1 when omitted by legacy responses).
+pub fn epoch_box_suite_from_json_native(bj : json::Json) -> Result[Int, String] {
+  match (bj.get("suite_id"), bj.get_i64("suite_id")) {
+    (None, _) => Ok(link_core::suite_id_v1)
+    (Some(_), Some(s)) if s == link_core::suite_id_v1.to_int64() || s == link_core::suite_id_v2.to_int64() => Ok(s.to_int())
+    (Some(_), Some(s)) => Err("unsupported epoch box suite_id: " + s.to_string())
+    (Some(_), None) => Err("epoch box suite_id is not an integer")
+  }
+}
+
 pub fn seal_epoch_box_native(
   channel_id : String,
   epoch_id : Int64,
   recipient_id : String,
-  recipient_pk_x25519 : Bytes,
+  recipient_pk_box : Bytes,
   k_epoch : Bytes,
-  ephemeral_sk : Bytes,
+  random_64 : Bytes,
 ) -> Result[EpochBox, String] {
-  if k_epoch.length() != 32 {
-    return Err("K_epoch must be 32 bytes")
+  match link_core::seal_epoch_box(channel_id, epoch_id, recipient_id, recipient_pk_box, k_epoch, random_64) {
+    Ok(eb) => Ok(EpochBox::{
+      channel_id: eb.channel_id,
+      epoch_id: eb.epoch_id,
+      recipient_id: eb.recipient_id,
+      suite_id: eb.suite_id,
+      enc: eb.enc,
+      ct: eb.ct,
+    })
+    Err(e) => Err(link_core::core_error_message(e))
   }
-  let suite = match hpke::Suite::new(hpke::kem_x25519_hkdf_sha256, hpke::kdf_hkdf_sha256, hpke::aead_chacha20_poly1305) {
-    Ok(s) => s
-    Err(e) => return Err(hpke::hpke_error_message(e))
-  }
-  let info = epoch_box_info_native(channel_id, epoch_id.to_uint64(), recipient_id)?
-  let (enc, ctx) = match hpke::setup_sender(suite, recipient_pk_x25519, info, ephemeral_sk) {
-    Ok(pair) => pair
-    Err(e) => return Err(hpke::hpke_error_message(e))
-  }
-  let ct = match ctx.seal(Bytes::new(0), k_epoch) {
-    Ok(c) => {
-      ctx.wipe()
-      c
-    }
-    Err(e) => {
-      ctx.wipe()
-      return Err(hpke::hpke_error_message(e))
-    }
-  }
-  Ok(EpochBox::{
-    channel_id: channel_id,
-    epoch_id: epoch_id,
-    recipient_id: recipient_id,
-    suite_id: EPOCH_SUITE_X25519,
-    enc: enc,
-    ct: ct,
-  })
 }
 
 pub fn open_epoch_box_native(
   channel_id : String,
   epoch_id : Int64,
   recipient_id : String,
-  recipient_sk_x25519 : Bytes,
+  suite_id : Int,
+  own_sk_box : Bytes,
+  own_pk_box : Bytes,
   enc : Bytes,
   ct : Bytes,
 ) -> Result[Bytes, String] {
-  let suite = match hpke::Suite::new(hpke::kem_x25519_hkdf_sha256, hpke::kdf_hkdf_sha256, hpke::aead_chacha20_poly1305) {
-    Ok(s) => s
-    Err(e) => return Err(hpke::hpke_error_message(e))
+  let eb = link_core::EpochBox::{
+    channel_id: channel_id,
+    epoch_id: epoch_id,
+    recipient_id: recipient_id,
+    suite_id: suite_id,
+    enc: enc,
+    ct: ct,
   }
-  let info = epoch_box_info_native(channel_id, epoch_id.to_uint64(), recipient_id)?
-  let ctx = match hpke::setup_recipient(suite, enc, recipient_sk_x25519, info) {
-    Ok(c) => c
-    Err(e) => return Err(hpke::hpke_error_message(e))
+  match link_core::open_epoch_box(eb, own_sk_box, own_pk_box) {
+    Ok(pt) => Ok(pt)
+    Err(e) => Err("epoch box decrypt failed: " + link_core::core_error_message(e))
   }
-  match ctx.open(Bytes::new(0), ct) {
-    Ok(pt) => {
-      ctx.wipe()
-      if pt.length() != 32 {
-        return Err("decrypted K_epoch is not 32 bytes")
+}
+
+fn keychain_has_legacy_key_native(kc : VerifiedKeychain) -> Bool {
+  if kc.pk_backup_box.length() == 32 {
+    return true
+  }
+  for dev in kc.active_devices {
+    if dev.pk_device_box.length() == 32 {
+      return true
+    }
+  }
+  false
+}
+
+/// True when any recipient in the given lists still uses a 32-byte suite 1 box key.
+pub fn recipients_have_legacy_key_native(
+  user_keychains : Array[(String, VerifiedKeychain)],
+  agents : Array[(String, Bytes)],
+  apps : Array[(String, Bytes)],
+) -> Bool {
+  for pair in user_keychains {
+    if keychain_has_legacy_key_native(pair.1) {
+      return true
+    }
+  }
+  for ag in agents {
+    if ag.1.length() == 32 {
+      return true
+    }
+  }
+  for app in apps {
+    if app.0.length() > 0 && app.1.length() == 32 {
+      return true
+    }
+  }
+  false
+}
+
+/// True when an existing chat already holds any 32-byte suite 1 member, AI, or app box key.
+pub fn roster_has_legacy_key_native(roster : VerifiedRoster) -> Bool {
+  for pair in roster.member_keychains {
+    if keychain_has_legacy_key_native(pair.1) {
+      return true
+    }
+  }
+  for ag in roster.core_roster.agents {
+    if !ag.kicked && ag.pk_agent_box.length() == 32 {
+      return true
+    }
+  }
+  match roster.app_pk_box {
+    Some(b) if b.length() == 32 => true
+    _ => false
+  }
+}
+
+/// Rejects any member keychain that still carries a 32-byte suite 1 device or backup box key.
+pub fn require_suite2_keychain_native(user_id : String, kc : VerifiedKeychain) -> Result[Unit, String] {
+  for dev in kc.active_devices {
+    if dev.pk_device_box.length() < 1216 {
+      let label = if dev.label.length() > 0 { dev.label } else { short_id(dev.device_id) }
+      return Err("box_key_too_old: device " + label + " (" + short_id(dev.device_id) + ") of user " + user_id + " uses a 32-byte suite 1 box key and must update")
+    }
+  }
+  if kc.pk_backup_box.length() < 1216 {
+    return Err("box_key_too_old: recovery backup key of user " + user_id + " uses a 32-byte suite 1 box key and must update")
+  }
+  Ok(())
+}
+
+fn describe_box_key_too_old_native(
+  rid : String,
+  user_keychains : Array[(String, VerifiedKeychain)],
+) -> String {
+  if rid.length() > 4 && rid.slice(0, 4) == "dev:" {
+    let did = rid.slice(4, rid.length())
+    for pair in user_keychains {
+      for dev in pair.1.active_devices {
+        if dev.device_id == did {
+          let label = if dev.label.length() > 0 { dev.label } else { short_id(did) }
+          return "box_key_too_old: device " + label + " (" + short_id(did) + ") of user " + pair.0 + " uses a 32-byte suite 1 box key and must update"
+        }
       }
-      Ok(pt)
     }
-    Err(e) => {
-      ctx.wipe()
-      Err("epoch box decrypt failed: " + hpke::hpke_error_message(e))
-    }
+    return "box_key_too_old: device (" + short_id(did) + ") uses a 32-byte suite 1 box key and must update"
   }
+  if rid.length() > 7 && rid.slice(0, 7) == "backup:" {
+    let uid = rid.slice(7, rid.length())
+    return "box_key_too_old: recovery backup key of user " + uid + " uses a 32-byte suite 1 box key and must update"
+  }
+  if rid.length() > 6 && rid.slice(0, 6) == "agent:" {
+    let lid = rid.slice(6, rid.length())
+    return "box_key_too_old: AI/station (" + short_id(lid) + ") uses a 32-byte suite 1 box key and must update"
+  }
+  if rid.length() > 4 && rid.slice(0, 4) == "app:" {
+    let bid = rid.slice(4, rid.length())
+    return "box_key_too_old: app (" + short_id(bid) + ") uses a 32-byte suite 1 box key and must update"
+  }
+  "box_key_too_old: " + rid + " uses a 32-byte suite 1 box key and must update"
 }
 
 pub fn seal_epoch_boxes_for_users_native(
@@ -2310,8 +2358,9 @@ pub fn seal_epoch_boxes_for_users_native(
   exclude_device_id : String,
   include_agents : Array[(String, Bytes)],
   include_apps : Array[(String, Bytes)],
+  min_suite : Int,
 ) -> Result[Array[json::Json], String] {
-  let boxes : Array[json::Json] = []
+  let recipients : Array[link_core::EpochRecipient] = []
   for ui in 0..<user_keychains.length() {
     let uid = user_keychains[ui].0
     let kc = user_keychains[ui].1
@@ -2320,53 +2369,68 @@ pub fn seal_epoch_boxes_for_users_native(
       if exclude_device_id.length() > 0 && dev.device_id == exclude_device_id {
         continue
       }
-      let eph = random_bytes_or_err(w, 32)?
-      let eb = seal_epoch_box_native(channel_id, epoch_id, "dev:" + dev.device_id, dev.pk_device_box, k_epoch, eph)?
-      wipe_bytes(eph)
-      boxes.push(json::Json::obj([
-        ("recipient_id", json::Json::str(eb.recipient_id)),
-        ("suite_id", json::Json::int(eb.suite_id.to_int64())),
-        ("enc_b64", json::Json::str(b64url_encode(eb.enc))),
-        ("ct_b64", json::Json::str(b64url_encode(eb.ct))),
-      ]))
+      recipients.push(link_core::EpochRecipient::{
+        recipient_id: "dev:" + dev.device_id,
+        pk_box: dev.pk_device_box,
+      })
     }
-    let eph_b = random_bytes_or_err(w, 32)?
-    let eb_b = seal_epoch_box_native(channel_id, epoch_id, "backup:" + uid, kc.pk_backup_box, k_epoch, eph_b)?
-    wipe_bytes(eph_b)
-    boxes.push(json::Json::obj([
-      ("recipient_id", json::Json::str(eb_b.recipient_id)),
-      ("suite_id", json::Json::int(eb_b.suite_id.to_int64())),
-      ("enc_b64", json::Json::str(b64url_encode(eb_b.enc))),
-      ("ct_b64", json::Json::str(b64url_encode(eb_b.ct))),
-    ]))
+    recipients.push(link_core::EpochRecipient::{
+      recipient_id: "backup:" + uid,
+      pk_box: kc.pk_backup_box,
+    })
   }
   for ai in 0..<include_agents.length() {
-    let lid = include_agents[ai].0
-    let pk_box = include_agents[ai].1
-    let eph_a = random_bytes_or_err(w, 32)?
-    let eb_a = seal_epoch_box_native(channel_id, epoch_id, "agent:" + lid, pk_box, k_epoch, eph_a)?
-    wipe_bytes(eph_a)
-    boxes.push(json::Json::obj([
-      ("recipient_id", json::Json::str(eb_a.recipient_id)),
-      ("suite_id", json::Json::int(eb_a.suite_id.to_int64())),
-      ("enc_b64", json::Json::str(b64url_encode(eb_a.enc))),
-      ("ct_b64", json::Json::str(b64url_encode(eb_a.ct))),
-    ]))
+    recipients.push(link_core::EpochRecipient::{
+      recipient_id: "agent:" + include_agents[ai].0,
+      pk_box: include_agents[ai].1,
+    })
   }
   for pi in 0..<include_apps.length() {
     let bid = include_apps[pi].0
     let pk_box = include_apps[pi].1
-    if bid.length() > 0 && pk_box.length() == 32 {
-      let eph_p = random_bytes_or_err(w, 32)?
-      let eb_p = seal_epoch_box_native(channel_id, epoch_id, "app:" + bid, pk_box, k_epoch, eph_p)?
-      wipe_bytes(eph_p)
-      boxes.push(json::Json::obj([
-        ("recipient_id", json::Json::str(eb_p.recipient_id)),
-        ("suite_id", json::Json::int(eb_p.suite_id.to_int64())),
-        ("enc_b64", json::Json::str(b64url_encode(eb_p.enc))),
-        ("ct_b64", json::Json::str(b64url_encode(eb_p.ct))),
-      ]))
+    if bid.length() > 0 && pk_box.length() > 0 {
+      recipients.push(link_core::EpochRecipient::{
+        recipient_id: "app:" + bid,
+        pk_box: pk_box,
+      })
     }
+  }
+  let randoms : Array[Bytes] = []
+  for _ in 0..<recipients.length() {
+    match random_bytes_or_err(w, 64) {
+      Ok(r64) => randoms.push(r64)
+      Err(e) => {
+        for prev in randoms {
+          wipe_bytes(prev)
+        }
+        return Err(e)
+      }
+    }
+  }
+  let res = link_core::seal_epoch_boxes_for_recipients(
+    channel_id,
+    epoch_id,
+    recipients,
+    k_epoch,
+    randoms,
+    min_suite,
+  )
+  for r64 in randoms {
+    wipe_bytes(r64)
+  }
+  let sealed = match res {
+    Ok(bs) => bs
+    Err(link_core::CoreError::BoxKeyTooOld(rid)) => return Err(describe_box_key_too_old_native(rid, user_keychains))
+    Err(e) => return Err(link_core::core_error_message(e))
+  }
+  let boxes : Array[json::Json] = []
+  for eb in sealed {
+    boxes.push(json::Json::obj([
+      ("recipient_id", json::Json::str(eb.recipient_id)),
+      ("suite_id", json::Json::int(eb.suite_id.to_int64())),
+      ("enc_b64", json::Json::str(b64url_encode(eb.enc))),
+      ("ct_b64", json::Json::str(b64url_encode(eb.ct))),
+    ]))
   }
   Ok(boxes)
 }

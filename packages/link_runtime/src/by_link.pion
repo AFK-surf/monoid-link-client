@@ -595,7 +595,7 @@ fn sign_link_native(world : World, cfg : RelayConfig, me : LinkMe, roster : Veri
   let ends = now + link_core::join_link_max_ttl_ms
   let join_id = new_uuid_v4(world)?
   let card = of_core_native(link_core::seal_join_card(keys.card_key, random_bytes_or_err(world, 24)?, link_core::JoinCard::{
-    v: link_core::join_card_v1, join_id, channel_id, inviter_user_id: me.uid, inviter_root_id: me.root, inviter_name: me.name, inviter_agent_name: link_core::clean_join_text(ai), task,
+    v: if roster_has_legacy_key_native(roster) { link_core::join_card_v1 } else { link_core::join_card_v2 }, join_id, channel_id, inviter_user_id: me.uid, inviter_root_id: me.root, inviter_name: me.name, inviter_agent_name: link_core::clean_join_text(ai), task,
     keychain_seq: me.kc.head_seq, keychain_head: me.kc.head_hash, prev_roster_seq: roster.roster_seq, prev_roster_head: roster.head_hash,
     created_at_ms: now, expires_at_ms: ends,
   }))?
@@ -842,12 +842,9 @@ fn opened_native(root_home_dir : String) -> Option[Opened] {
   }
 }
 
-/// The card of a link. This app makes boxes of suite 1 only, so a chat whose keys are of suite 2 is one it does not know.
+/// Opens a join card of any suite version supported by `link_core` (v1 or v2).
 fn open_card_native(keys : link_core::JoinLinkKeys, sealed : Bytes) -> Result[link_core::JoinCardContent, link_core::CoreError] {
-  match link_core::open_join_card(keys.card_key, sealed) {
-    Ok(link_core::JoinCardContent::Chat(card)) if card.v != link_core::join_card_v1 => Ok(link_core::JoinCardContent::Unsupported(card.v, link_core::join_card_kind_chat))
-    other => other
-  }
+  link_core::open_join_card(keys.card_key, sealed)
 }
 
 /// Reads a link the person opened, and tells what it is for. Nothing is done by it yet.
@@ -889,6 +886,10 @@ fn open_link_native(world : World, cfg : RelayConfig, link : String, emit : (lin
         if cfg.session_token.length() > 0 && card.inviter_user_id == load_auth_user_id_native(world, cfg.home_dir) {
           return emit(link_ui::Ev::SelectChannel(card.channel_id))
         }
+        if card.v == link_core::join_card_v1 {
+          log_fault_native(world, "chat link uses suite 1", "box_key_too_old: inviter chat link uses suite 1 and must start a new chat")
+          return emit(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::TooOld))
+        }
         keep_opened_native(cfg.root_home_dir, Some(Opened::{ root_home_dir: cfg.root_home_dir, secret, card, joined_by: "" }))
         emit(link_ui::Ev::LinkOpened(link_ui::LinkFrom::{ name: card.inviter_name, ai: card.inviter_agent_name, task: card.task }))
       }
@@ -926,7 +927,7 @@ struct JoinOffer {
 /// Whether the card, the list or the inviter's keychain has what only a newer version of this app knows.
 fn is_newer_offer_native(keys : link_core::JoinLinkKeys, offer : json::Json) -> Bool {
   let inviter = match open_card_native(keys, b64_decode_or_empty(offer.get_str("card_b64").unwrap_or(""))) {
-    Ok(link_core::JoinCardContent::Chat(card)) => card.inviter_user_id
+    Ok(link_core::JoinCardContent::Chat(card)) => if card.v == link_core::join_card_v1 { return false } else { card.inviter_user_id }
     Ok(link_core::JoinCardContent::Unsupported(_, _)) => return true
     Err(_) => return false
   }
@@ -963,6 +964,9 @@ fn read_offer_native(world : World, home_dir : String, me : LinkMe, keys : link_
   if joined {
     of_core_native(link_core::check_join_card_of_roster(roster.core_roster, sealed, card))?
   } else {
+    if card.v == link_core::join_card_v1 {
+      return Err("box_key_too_old: inviter chat link uses suite 1 and must start a new chat")
+    }
     let entries : Array[link_core::PersonKeyChainEntry] = []
     for e in said { entries.push(of_core_native(link_core::person_entry_from_cbor_bytes(b64url_decode(e.get_str("entry_b64").unwrap_or(""))?))?) }
     of_core_native(link_core::check_join_offer(roster.core_roster, inviter.core_chain, entries, sealed, card, keys.pk_join, clock_now_ms(world)))?
@@ -989,9 +993,9 @@ fn sign_joining_native(world : World, me : LinkMe, keys : link_core::JoinLinkKey
     card_key_box: Some(of_core_native(link_core::seal_join_card_key(key, card.channel_id, epoch, card.join_id, random_bytes_or_err(world, 24)?, keys.card_key))?),
     epoch_key_commit: Some(compute_epoch_key_commit_str(card.channel_id, epoch, key)?), anchor_seq: Some(0L), anchor_msg_hash: Some(zeros(32)),
   }, clock_now_ms(world))?
-  // (also for the AI that waits there: it is to read what is said from now on)
+  // (also for the AI that waits there: it is to read what is said from now on; join links require suite 2)
   let boxes = seal_epoch_boxes_for_users_native(
-    world, card.channel_id, epoch, key, [(card.inviter_user_id, offer.inviter), (me.uid, me.kc)], "", ais_to_key_native(roster, Bytes::new(0)), [],
+    world, card.channel_id, epoch, key, [(card.inviter_user_id, offer.inviter), (me.uid, me.kc)], "", ais_to_key_native(roster, Bytes::new(0)), [], link_core::suite_id_v2,
   )?
   Ok(Joining::{
     seq: roster.roster_seq + 1L, head, epoch, key,
@@ -1029,6 +1033,10 @@ fn join_by_link_native(c : ByLink, opened : Opened, me : LinkMe) -> Result[Strin
     if is_newer_offer_native(keys, said_offer) { return Err(NotJoined::Newer) }
     let offer = match read_offer_native(world, cfg.home_dir, me, keys, said_offer) {
       Ok(o) => o
+      Err(e) if e.starts_with("box_key_too_old:") => {
+        log_fault_native(world, "chat link uses suite 1", e)
+        return Err(NotJoined::Gone(link_ui::LinkTrouble::TooOld))
+      }
       Err(e) => return Err(NotJoined::NotNow(e, unused))
     }
     let channel_id = offer.card.channel_id
@@ -1039,7 +1047,14 @@ fn join_by_link_native(c : ByLink, opened : Opened, me : LinkMe) -> Result[Strin
       }
       return Ok(channel_id)
     }
-    let mine = match sign_joining_native(world, me, keys, offer) { Ok(s) => s; Err(e) => return Err(NotJoined::NotNow(e, unused)) }
+    let mine = match sign_joining_native(world, me, keys, offer) {
+      Ok(s) => s
+      Err(e) if e.starts_with("box_key_too_old:") => {
+        log_fault_native(world, "chat uses suite 1", e)
+        return Err(NotJoined::Gone(link_ui::LinkTrouble::TooOld))
+      }
+      Err(e) => return Err(NotJoined::NotNow(e, unused))
+    }
     let (st, body) = post_signed_native(world, cfg, "/api/v1/channels/" + channel_id + "/join", mine.body)
     if should_commit_http_status(st) {
       keep_joined_native(world, cfg, offer, mine)

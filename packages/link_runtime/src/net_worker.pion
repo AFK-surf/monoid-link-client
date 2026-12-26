@@ -501,15 +501,20 @@ fn over_of_fault_native(e : FetchOpError) -> link_ui::ChatEnd {
   }
 }
 
-/// This app makes boxes of suite 1 only: a key of a later suite is as new to it as a kind of record it does not know.
+/// Accept both suite 1 (32-byte X25519) and suite 2 (1216-byte X-Wing) box keys;
+/// any other length is from a suite this app does not know.
 fn check_box_key_native(pk_box : Option[Bytes]) -> Result[Unit, link_core::CoreError] {
   match pk_box {
-    Some(k) => match link_core::box_suite_of(k)? {
-      s if s == link_core::suite_id_v1 => Ok(())
-      s => Err(link_core::CoreError::UnknownKind("a box key of suite " + s.to_string()))
+    Some(k) => {
+      let _ = link_core::box_suite_of(k)?
+      Ok(())
     }
     None => Ok(())
   }
+}
+
+fn identity_pk_device_box_native(id : json::Json) -> Bytes {
+  b64_decode_or_empty(id.get("device").unwrap_or(json::Json::null()).get_str("pk_device_box").unwrap_or(""))
 }
 
 fn unread_person_native(entries : Array[json::Json]) -> Option[FetchOpError] {
@@ -900,6 +905,7 @@ fn fetch_missing_device_epoch_key_typed_native(
   epoch_id : Int64,
   device_id : String,
   sk_device_box : Bytes,
+  own_pk_device_box : Bytes,
   expected_commit : Option[Bytes],
 ) -> Result[Bytes, FetchOpError] {
   let recipient_id = "dev:" + device_id
@@ -920,8 +926,12 @@ fn fetch_missing_device_epoch_key_typed_native(
     Ok(j) => j
     Err(e) => return Err(FetchOpError::Integrity(e))
   }
+  let suite_id = match epoch_box_suite_from_json_native(bj) {
+    Ok(s) => s
+    Err(e) => return Err(if expected_commit is Some(_) { FetchOpError::BadBox(e) } else { FetchOpError::Integrity(e) })
+  }
   match (bj.get_str("enc_b64"), bj.get_str("ct_b64")) {
-    (Some(enc), Some(ct)) => match open_my_box_native(channel_id, epoch_id, recipient_id, sk_device_box, enc, ct, expected_commit) {
+    (Some(enc), Some(ct)) => match open_my_box_native(channel_id, epoch_id, recipient_id, suite_id, sk_device_box, own_pk_device_box, enc, ct, expected_commit) {
       Ok(k) => Ok(k)
       // (what the relay holds for me is no key of this chat, and asking again changes nothing)
       Err(e) => Err(if expected_commit is Some(_) { FetchOpError::BadBox(e) } else { FetchOpError::Integrity(e) })
@@ -935,12 +945,14 @@ fn open_my_box_native(
   channel_id : String,
   epoch_id : Int64,
   recipient_id : String,
+  suite_id : Int,
   sk_device_box : Bytes,
+  own_pk_device_box : Bytes,
   enc_b64 : String,
   ct_b64 : String,
   expected_commit : Option[Bytes],
 ) -> Result[Bytes, String] {
-  let k_ep = open_epoch_box_native(channel_id, epoch_id, recipient_id, sk_device_box, b64url_decode(enc_b64)?, b64url_decode(ct_b64)?)?
+  let k_ep = open_epoch_box_native(channel_id, epoch_id, recipient_id, suite_id, sk_device_box, own_pk_device_box, b64url_decode(enc_b64)?, b64url_decode(ct_b64)?)?
   match verify_epoch_key_commit_str(channel_id, epoch_id, k_ep, expected_commit) {
     Ok(_) => Ok(k_ep)
     Err(e) => {
@@ -957,9 +969,10 @@ fn fetch_missing_device_epoch_key_native(
   epoch_id : Int64,
   device_id : String,
   sk_device_box : Bytes,
+  own_pk_device_box : Bytes,
   expected_commit : Option[Bytes],
 ) -> Result[Bytes, String] {
-  match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, epoch_id, device_id, sk_device_box, expected_commit) {
+  match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, epoch_id, device_id, sk_device_box, own_pk_device_box, expected_commit) {
     Ok(k) => Ok(k)
     Err(e) => Err(fetch_op_error_msg(e))
   }
@@ -1099,11 +1112,12 @@ fn fetch_tail_envelope_hash_typed_native(
   }
   let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
   let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
-  if dev_id.length() == 0 || sk_box.length() != 32 {
+  let own_pk_box = identity_pk_device_box_native(id)
+  if dev_id.length() == 0 || sk_box.length() != 32 || link_core::box_suite_of(own_pk_box).is_err() {
     return Err(unknown)
   }
   // (what this gives is the key the list commits to, or nothing)
-  match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, commit) {
+  match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, own_pk_box, commit) {
     Ok(k) => {
       let _ = save_channel_epoch_key_only_native(world, cfg.home_dir, channel_id, ep, k)
       match tail_message_hash_native(item, channel_id, k) {
@@ -1328,10 +1342,11 @@ fn send_channel_envelope_with_id_native(
           None => return Err("conflict: identity not initialized")
         }
         let sk_box = b64_decode_or_empty(id_j.get_str("sk_device_box").unwrap_or(""))
-        if sk_box.length() != 32 {
+        let own_pk_box = identity_pk_device_box_native(id_j)
+        if sk_box.length() != 32 || link_core::box_suite_of(own_pk_box).is_err() {
           return Err("conflict: missing device box key for epoch refresh")
         }
-        let new_k = fetch_missing_device_epoch_key_native(world, cfg, channel_id, srv_epoch, sender_id, sk_box, roster.epoch_commit(srv_epoch))?
+        let new_k = fetch_missing_device_epoch_key_native(world, cfg, channel_id, srv_epoch, sender_id, sk_box, own_pk_box, roster.epoch_commit(srv_epoch))?
         cur_k_epoch = new_k
         cur_epoch_id = srv_epoch
         cur_roster_seq = roster.roster_seq
@@ -2017,8 +2032,9 @@ fn sync_channel_from_seq_native(
           let dev = id.get("device").unwrap_or(json::Json::null())
           let dev_id = dev.get_str("device_id").unwrap_or("")
           let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
-          if dev_id.length() > 0 && sk_box.length() == 32 {
-            match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, expected_commit) {
+          let own_pk_box = identity_pk_device_box_native(id)
+          if dev_id.length() > 0 && sk_box.length() == 32 && link_core::box_suite_of(own_pk_box).is_ok() {
+            match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, own_pk_box, expected_commit) {
               Ok(k) => got = Some(k)
               Err(FetchOpError::BadBox(_)) => kept_from_me.push(ep)
               Err(FetchOpError::NotFound(_)) => if was_user_member_in_epoch_native(roster, my_uid, ep) { kept_from_me.push(ep) }
@@ -3394,12 +3410,12 @@ fn generate_local_device_keys_native(
     }
   }
   let sk_box = random_bytes_or_err(world, 32)?
-  let pk_box = match crypto::x25519_public_key(sk_box) {
+  let pk_box = match link_core::box_public_key(sk_box) {
     Ok(p) => p
-    Err(_) => {
+    Err(e) => {
       wipe_bytes(sk_sign)
       wipe_bytes(sk_box)
-      return Err("x25519 keygen failed")
+      return Err("xwing keygen failed: " + link_core::core_error_message(e))
     }
   }
   let mut hw_presence = "os_keyring"
@@ -3654,6 +3670,7 @@ fn reseal_channel_backup_boxes_once_native(
     Err(e) => return Err((false, FetchOpError::Integrity(e)))
   }
   let sk_box = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
+  let own_pk_box = identity_pk_device_box_native(id)
   let root_id = match b64url_decode(id.get_str("root_id").unwrap_or("")) {
     Ok(b) => b
     Err(e) => { wipe_bytes(sk_sign); if sk_box.length() > 0 { wipe_bytes(sk_box) }; return Err((false, FetchOpError::Integrity(e))) }
@@ -3779,8 +3796,8 @@ fn reseal_channel_backup_boxes_once_native(
         ep = ep + 1L
         continue
       }
-      if sk_box.length() == 32 && cfg.session_token.length() > 0 {
-        match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, roster.epoch_commit(ep)) {
+      if sk_box.length() == 32 && link_core::box_suite_of(own_pk_box).is_ok() && cfg.session_token.length() > 0 {
+        match fetch_missing_device_epoch_key_typed_native(world, cfg, channel_id, ep, dev_id, sk_box, own_pk_box, roster.epoch_commit(ep)) {
           Ok(k) => k_opt = Some(k)
           Err(FetchOpError::NotFound(_)) => ()
           Err(e) => {
@@ -3797,8 +3814,8 @@ fn reseal_channel_backup_boxes_once_native(
     }
     match k_opt {
       Some(k_ep) => {
-        if my_pk_backup_box.length() == 32 {
-          let eph = match random_bytes_or_err(world, 32) {
+        if link_core::box_suite_of(my_pk_backup_box).is_ok() {
+          let eph = match random_bytes_or_err(world, 64) {
             Ok(b) => b
             Err(e) => {
               wipe_bytes(k_ep)
@@ -3854,7 +3871,8 @@ fn reseal_channel_backup_boxes_once_native(
     }
   }
   let include_apps = roster_include_apps_native(roster)
-  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, user_kcs, "", keep_agents, include_apps) {
+  let min_suite = if recipients_have_legacy_key_native(user_kcs, keep_agents, include_apps) { link_core::suite_id_v1 } else { link_core::suite_id_v2 }
+  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, user_kcs, "", keep_agents, include_apps, min_suite) {
     Ok(b) => b
     Err(e) => { wipe_bytes(new_k_epoch); return Err((false, FetchOpError::Integrity(e))) }
   }
@@ -6373,7 +6391,8 @@ fn add_channel_member_tx_native(
   }
   all_kcs.push((member_uid, member_kc))
   let new_k_epoch = random_bytes_or_err(world, 32)?
-  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, all_kcs, "", [], []) {
+  let min_suite = if roster_has_legacy_key_native(roster) { link_core::suite_id_v1 } else { link_core::suite_id_v2 }
+  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, new_epoch, new_k_epoch, all_kcs, "", [], [], min_suite) {
     Ok(b) => b
     Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
   }
@@ -6444,7 +6463,7 @@ fn make_chat_native(
     Ok(kc) => kc
     Err(e) => { wipe_bytes(k_epoch); return Err(e) }
   }
-  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, 1L, k_epoch, [(my_uid, my_kc)], "", [], []) {
+  let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, 1L, k_epoch, [(my_uid, my_kc)], "", [], [], link_core::suite_id_v2) {
     Ok(b) => b
     Err(e) => { wipe_bytes(k_epoch); return Err(e) }
   }
@@ -6513,8 +6532,14 @@ fn create_channel_v3_native(
   expires_at_ms : Int64,
   emit : (link_ui::Ev) -> Unit,
 ) -> Result[String, String] {
-  let channel_id = make_chat_native(world, cfg, title, mode_str, expires_at_ms)?
   let my_uid = load_auth_user_id_native(world, cfg.home_dir)
+  if peer_uid.length() > 0 && peer_uid != my_uid {
+    let peer_pin = lookup_pinned_peer_root_native(world, cfg.home_dir, peer_uid)?
+    let eff_pin = if expected_peer_root_b64.length() > 0 { expected_peer_root_b64 } else { peer_pin }
+    let peer_kc = fetch_verified_keychain_native(world, cfg, peer_uid, eff_pin)?
+    require_suite2_keychain_native(peer_uid, peer_kc)?
+  }
+  let channel_id = make_chat_native(world, cfg, title, mode_str, expires_at_ms)?
   let mut final_ep = 1L
   if peer_uid.length() > 0 && peer_uid != my_uid {
     match add_channel_member_tx_native(world, cfg, channel_id, peer_uid, expected_peer_root_b64) {
@@ -6924,9 +6949,17 @@ pub fn handle_cmd_native_step_opts(
                     return cfg
                   }
                 }
+                let box_suite = match epoch_box_suite_from_json_native(bj) {
+                  Ok(s) => s
+                  Err(e) => {
+                    wipe_backup_keys_native(km)
+                    emit(link_ui::Ev::RecoveryDrillDone(false, link_ui::Notice::Unlisted("备份 epoch box 套件无效：" + e)))
+                    return cfg
+                  }
+                }
                 match (b64url_decode(bj.get_str("enc_b64").unwrap_or("")), b64url_decode(bj.get_str("ct_b64").unwrap_or(""))) {
                   (Ok(enc), Ok(ct)) => {
-                    match open_epoch_box_native(cid, cur_ep, rec_id, km.sk_backup_box, enc, ct) {
+                    match open_epoch_box_native(cid, cur_ep, rec_id, box_suite, km.sk_backup_box, km.pk_backup_box, enc, ct) {
                       Ok(k_ep) => {
                         wipe_bytes(k_ep)
                         hpke_verified = true
@@ -6953,12 +6986,12 @@ pub fn handle_cmd_native_step_opts(
       }
       if !hpke_verified {
         let probe_cid = match new_uuid_v4(world) { Ok(u) => u; Err(_) => "00000000-0000-4000-8000-000000000001" }
-        match (random_bytes_or_err(world, 32), random_bytes_or_err(world, 32)) {
+        match (random_bytes_or_err(world, 32), random_bytes_or_err(world, 64)) {
           (Ok(probe_k), Ok(eph)) => {
             match seal_epoch_box_native(probe_cid, 1L, "backup:" + user_id, km.pk_backup_box, probe_k, eph) {
               Ok(eb) => {
                 wipe_bytes(eph)
-                match open_epoch_box_native(probe_cid, 1L, "backup:" + user_id, km.sk_backup_box, eb.enc, eb.ct) {
+                match open_epoch_box_native(probe_cid, 1L, "backup:" + user_id, eb.suite_id, km.sk_backup_box, km.pk_backup_box, eb.enc, eb.ct) {
                   Ok(opened) => {
                     let match_ok = bytes_eq(probe_k, opened)
                     wipe_bytes(probe_k)
@@ -8257,10 +8290,19 @@ pub fn handle_cmd_native_step_opts(
             return cfg
           }
         }
+        match require_suite2_keychain_native(member_uids[1], peer_kc) {
+          Ok(_) => ()
+          Err(e) => {
+            wipe_bytes(k_epoch)
+            emit(link_ui::Ev::CreateChannelFailed(member_raw, link_ui::Notice::Unlisted(e)))
+            emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(e)))
+            return cfg
+          }
+        }
         expected_peer_root = peer_kc.root_id_b64
         user_kcs.push((member_uids[1], peer_kc))
       }
-      let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, 1L, k_epoch, [(my_uid, my_kc)], "", [], []) {
+      let boxes = match seal_epoch_boxes_for_users_native(world, channel_id, 1L, k_epoch, [(my_uid, my_kc)], "", [], [], link_core::suite_id_v2) {
         Ok(b) => b
         Err(e) => {
           wipe_bytes(k_epoch)
@@ -8670,9 +8712,9 @@ pub fn handle_cmd_native_step_opts(
                 if should_commit_http_status(b_st) {
                   match json::parse(b_body) {
                     Ok(bj) => {
-                      match (b64url_decode(bj.get_str("enc_b64").unwrap_or("")), b64url_decode(bj.get_str("ct_b64").unwrap_or(""))) {
-                        (Ok(enc), Ok(ct)) => {
-                          match open_epoch_box_native(cid, ep, recipient_id, km.sk_backup_box, enc, ct) {
+                      match (epoch_box_suite_from_json_native(bj), b64url_decode(bj.get_str("enc_b64").unwrap_or("")), b64url_decode(bj.get_str("ct_b64").unwrap_or(""))) {
+                        (Ok(box_suite), Ok(enc), Ok(ct)) => {
+                          match open_epoch_box_native(cid, ep, recipient_id, box_suite, km.sk_backup_box, km.pk_backup_box, enc, ct) {
                             Ok(k_ep) => {
                               match verify_epoch_key_commit_str(cid, ep, k_ep, roster.epoch_commit(ep)) {
                                 Ok(_) => {

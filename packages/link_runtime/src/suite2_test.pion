@@ -1,0 +1,191 @@
+///| PR A unit tests for post-quantum suite 2 in native `link_runtime`:
+///| - new device and backup box keys are 1216-byte X-Wing (suite 2)
+///| - epoch box seal/open delegates to `link_core` and enforces suite_id matching
+///| - `epoch_box_suite_from_json_native` defaults omitted suite_id to 1 and rejects bad values
+///| - new chats, join links, and AI admits refuse 32-byte suite 1 keys with explicit actor messages
+///| - existing legacy chats continue sealing by recipient key length until legacy peers leave
+///| - join links emit `https://monoid.link/join#...` and accept legacy `https://app.monoid.build/join#...`
+
+fn s2_rand64(tag : String) -> Bytes {
+  bytes_cat(crypto::sha256((tag + "-a").to_bytes()), crypto::sha256((tag + "-b").to_bytes()))
+}
+
+fn s2_legacy_person(n : Int, handle : String, name : String, did : String) -> AoPerson {
+  let sk = crypto::sha256(("s2-leg-sign-" + handle).to_bytes())
+  let skb = crypto::sha256(("s2-leg-box-" + handle).to_bytes())
+  let sk2 = crypto::sha256(("s2-leg-sign2-" + handle).to_bytes())
+  let pk = match crypto::ed25519_public_key(sk) { Ok(p) => p; Err(_) => panic("pk") }
+  let pk2 = match crypto::ed25519_public_key(sk2) { Ok(p) => p; Err(_) => panic("pk2") }
+  let pkb = match crypto::x25519_public_key(skb) { Ok(p) => p; Err(_) => panic("pkb") }
+  let p256 = match crypto::p256_public_key(crypto::sha256(("s2-leg-p256-" + handle).to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let (dev, root, head, entry) = make_signed_test_genesis_entry(ao_uuid(n), did, sk, pk, pkb, p256, pk, pkb, ao_t0)
+  let did2 = ao_uuid(n + 500)
+  let dev2 = PersonDevice::{ ..dev, device_id: did2, pk_device_sign: pk2 }
+  let un = ao_ok(person_entry_unsigned_cbor_native(1L, head, "device.add", Some(dev2), "", Bytes::new(0), Bytes::new(0), "device", did, ao_t0 + 1L))
+  let sig = ao_ok(sign_person_entry_native(sk, un))
+  let signed = ao_ok(person_entry_signed_cbor_native(1L, head, "device.add", Some(dev2), "", Bytes::new(0), Bytes::new(0), "device", did, ao_t0 + 1L, sig))
+  let entry2 = json::Json::obj([
+    ("root_id", json::Json::str(b64url_encode(root))),
+    ("seq", json::Json::int(1L)),
+    ("prev_hash", json::Json::str(b64url_encode(head))),
+    ("entry_hash", json::Json::str(b64url_encode(crypto::sha256(signed)))),
+    ("kind", json::Json::str("device.add")),
+    ("signer_kind", json::Json::str("device")),
+    ("signer_id", json::Json::str(did)),
+    ("device_id", json::Json::str(did2)),
+    ("pk_device_sign", json::Json::str(b64url_encode(pk2))),
+    ("entry_b64", json::Json::str(b64url_encode(signed))),
+    ("created_at_ms", json::Json::int(ao_t0 + 1L)),
+  ])
+  AoPerson::{
+    uid: ao_uuid(n), handle: handle, name: name, did: did, sk_sign: sk, sk_box: skb, pk_sign: pk, pk_box: pkb,
+    dev: dev, root: root, head: head, entry: entry, sk_sign2: sk2, did2: did2, entry2: entry2,
+  }
+}
+
+test "suite2: new device keys and backup keys are 1216-byte X-Wing and roundtrip epoch boxes" (w : World) {
+  let (dev, _, _, _, _) = ao_ok(generate_local_device_keys_native(w, "MacBook", "https://link.monoid.build", ao_uuid(1)))
+  debug_assert(dev.pk_device_box.length() == 1216, "new device key must be 1216B X-Wing")
+
+  let ent = crypto::sha256("s2-backup-ent".to_bytes()).slice(0, 20)
+  let bk = ao_ok(derive_backup_keys_native(ent))
+  debug_assert(bk.pk_backup_box.length() == 1216, "new backup box key must be 1216B X-Wing")
+
+  let cid = ao_uuid(901)
+  let k_epoch = crypto::sha256("s2-k-epoch".to_bytes())
+  let eb2 = ao_ok(seal_epoch_box_native(cid, 1L, "backup:u1", bk.pk_backup_box, k_epoch, s2_rand64("s2-eb2")))
+  debug_assert(eb2.suite_id == link_core::suite_id_v2, "suite 2 box")
+  let got2 = ao_ok(open_epoch_box_native(cid, 1L, "backup:u1", eb2.suite_id, bk.sk_backup_box, bk.pk_backup_box, eb2.enc, eb2.ct))
+  debug_assert(bytes_eq(got2, k_epoch), "suite 2 roundtrip")
+  debug_assert(open_epoch_box_native(cid, 1L, "backup:u1", link_core::suite_id_v1, bk.sk_backup_box, bk.pk_backup_box, eb2.enc, eb2.ct).is_err(), "suite mismatch rejected")
+
+  // Legacy suite 1 box roundtrip still works and rejects suite mismatch
+  let leg_sk = crypto::sha256("s2-leg-sk".to_bytes())
+  let leg_pk = match crypto::x25519_public_key(leg_sk) { Ok(p) => p; Err(_) => panic("leg_pk") }
+  let eb1 = ao_ok(seal_epoch_box_native(cid, 1L, "dev:d1", leg_pk, k_epoch, s2_rand64("s2-eb1")))
+  debug_assert(eb1.suite_id == link_core::suite_id_v1, "suite 1 box")
+  let got1 = ao_ok(open_epoch_box_native(cid, 1L, "dev:d1", eb1.suite_id, leg_sk, leg_pk, eb1.enc, eb1.ct))
+  debug_assert(bytes_eq(got1, k_epoch), "suite 1 roundtrip")
+  debug_assert(open_epoch_box_native(cid, 1L, "dev:d1", link_core::suite_id_v2, leg_sk, leg_pk, eb1.enc, eb1.ct).is_err(), "suite 1 mismatch rejected")
+}
+
+test "suite2: epoch_box_suite_from_json_native defaults omitted suite_id to 1 and rejects bad values" {
+  debug_assert(ao_ok(epoch_box_suite_from_json_native(json::Json::obj([]))) == link_core::suite_id_v1, "omitted -> 1")
+  debug_assert(ao_ok(epoch_box_suite_from_json_native(json::Json::obj([("suite_id", json::Json::int(1L))]))) == link_core::suite_id_v1, "1 -> 1")
+  debug_assert(ao_ok(epoch_box_suite_from_json_native(json::Json::obj([("suite_id", json::Json::int(2L))]))) == link_core::suite_id_v2, "2 -> 2")
+  debug_assert(epoch_box_suite_from_json_native(json::Json::obj([("suite_id", json::Json::int(3L))])).is_err(), "3 rejected")
+  debug_assert(epoch_box_suite_from_json_native(json::Json::obj([("suite_id", json::Json::str("2"))])).is_err(), "string rejected")
+  debug_assert(epoch_box_suite_from_json_native(json::Json::obj([("suite_id", json::Json::null())])).is_err(), "null rejected")
+}
+
+test "suite2: seal_epoch_boxes_for_users_native refuses suite 1 actors under min_suite=2 and mixes only in legacy chats" (w : World) {
+  let lin = ao_person(1, "lin", "Lin", ao_uuid(101))
+  let leg = s2_legacy_person(2, "maya", "Maya", ao_uuid(102))
+  let lin_kc = ao_ok(verify_person_keychain_native([lin.entry, lin.entry2], b64url_encode(lin.root)))
+  let leg_kc = ao_ok(verify_person_keychain_native([leg.entry, leg.entry2], b64url_encode(leg.root)))
+  let leg_ai_pk = match crypto::x25519_public_key(crypto::sha256("s2-leg-ai".to_bytes())) { Ok(p) => p; Err(_) => panic("leg_ai_pk") }
+  let leg_app_pk = match crypto::x25519_public_key(crypto::sha256("s2-leg-app".to_bytes())) { Ok(p) => p; Err(_) => panic("leg_app_pk") }
+  let cid = ao_uuid(902)
+  let k_epoch = crypto::sha256("s2-mix-epoch".to_bytes())
+
+  // require_suite2_keychain_native names user and device
+  debug_assert(require_suite2_keychain_native(lin.uid, lin_kc).is_ok(), "lin is suite 2")
+  match require_suite2_keychain_native(leg.uid, leg_kc) {
+    Ok(_) => panic("expected legacy keychain refusal")
+    Err(e) => debug_assert(e.starts_with("box_key_too_old:") && str_contains(e, leg.uid), "names legacy user: " + e)
+  }
+
+  // min_suite=2 refuses legacy device, AI, and app explicitly
+  match seal_epoch_boxes_for_users_native(w, cid, 1L, k_epoch, [(lin.uid, lin_kc), (leg.uid, leg_kc)], "", [], [], link_core::suite_id_v2) {
+    Ok(_) => panic("expected legacy device refusal")
+    Err(e) => debug_assert(e.starts_with("box_key_too_old:") && str_contains(e, leg.uid), "device too old: " + e)
+  }
+  match seal_epoch_boxes_for_users_native(w, cid, 1L, k_epoch, [(lin.uid, lin_kc)], "", [("ai-old-1234", leg_ai_pk)], [], link_core::suite_id_v2) {
+    Ok(_) => panic("expected legacy AI refusal")
+    Err(e) => debug_assert(e.starts_with("box_key_too_old:") && str_contains(e, "AI/station"), "AI too old: " + e)
+  }
+  match seal_epoch_boxes_for_users_native(w, cid, 1L, k_epoch, [(lin.uid, lin_kc)], "", [], [("app-old-1234", leg_app_pk)], link_core::suite_id_v2) {
+    Ok(_) => panic("expected legacy app refusal")
+    Err(e) => debug_assert(e.starts_with("box_key_too_old:") && str_contains(e, "app"), "app too old: " + e)
+  }
+
+  // Legacy chat (min_suite=1) seals mixed peers by key length
+  debug_assert(recipients_have_legacy_key_native([(lin.uid, lin_kc), (leg.uid, leg_kc)], [], []), "has legacy peer")
+  let mixed = ao_ok(seal_epoch_boxes_for_users_native(w, cid, 1L, k_epoch, [(lin.uid, lin_kc), (leg.uid, leg_kc)], "", [], [], link_core::suite_id_v1))
+  let mut saw_v1 = false
+  let mut saw_v2 = false
+  for bj in mixed {
+    let rid = bj.get_str("recipient_id").unwrap_or("")
+    let s = bj.get_i64("suite_id").unwrap_or(0L)
+    if str_contains(rid, leg.uid) || str_contains(rid, leg.did) {
+      debug_assert(s == 1L, "legacy peer gets suite 1: " + rid)
+      saw_v1 = true
+    } else if str_contains(rid, lin.uid) || str_contains(rid, lin.did) {
+      debug_assert(s == 2L, "suite 2 peer gets suite 2: " + rid)
+      saw_v2 = true
+    }
+  }
+  debug_assert(saw_v1 && saw_v2, "mixed chat produced both suite 1 and suite 2 boxes")
+
+  // Once legacy peer leaves, recipients_have_legacy_key_native becomes false and all boxes are suite 2
+  debug_assert(!recipients_have_legacy_key_native([(lin.uid, lin_kc)], [], []), "no legacy peer remains")
+  let upgraded = ao_ok(seal_epoch_boxes_for_users_native(w, cid, 2L, k_epoch, [(lin.uid, lin_kc)], "", [], [], link_core::suite_id_v2))
+  for bj in upgraded {
+    debug_assert(bj.get_i64("suite_id").unwrap_or(0L) == 2L, "upgraded chat seals suite 2 only")
+  }
+}
+
+test "suite2: join link emits monoid.link prefix and accepts legacy app.monoid.build prefix" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    let link = lin.links[0]
+    debug_assert(link.starts_with("https://monoid.link/join#"), "emits monoid.link prefix: " + link)
+    let tail = link.slice(link_core::join_link_prefix.length(), link.length())
+    let legacy = "https://app.monoid.build/join#" + tail
+    maya.does(w, net, link_ui::Cmd::OpenLink(legacy))
+    ao_says(maya.take(), "opened 林小满, Claude, 旧账单要不要重导", "legacy prefix opens suite 2 card")
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    debug_assert(net.count("/join") == 1, "joined via legacy prefix")
+  })
+}
+
+test "suite2: suite 1 AI is refused from a suite 2 chat with AiStop::Older and zero admit POSTs" (w : World) {
+  let old_ai = fn(r : AoRoom, lid : String) -> Unit {
+    let link = match r.links.pop() { Some(l) => l; None => panic("no invite") }
+    let sk_invite = crypto::sha256(("la-invite-" + lid).to_bytes())
+    let (pks, _) = ao_ai_keys(lid)
+    let pk_old = match crypto::x25519_public_key(crypto::sha256(("s2-old-ai-" + lid).to_bytes())) { Ok(p) => p; Err(_) => panic("pk_old") }
+    let bare = link_core::AgentDelegation::{
+      channel_id: r.cid, link_id: lid, agent_id: lid, pk_agent_sign: pks, pk_agent_box: pk_old, created_at_ms: ao_t0, sig: Bytes::new(0),
+    }
+    let un = match link_core::agent_delegation_to_cbor_bytes(bare, false) { Ok(v) => v; Err(_) => panic("delegation") }
+    let sig = match link_core::sign_agent_delegation(bare, sk_invite) { Ok(v) => v.sig; Err(_) => panic("delegation sig") }
+    let patched = ao_with(ao_with(ao_with(link, "pk_agent_box", json::Json::str(b64url_encode(pk_old))), "delegation_b64", json::Json::str(b64url_encode(un))), "delegation_sig_b64", json::Json::str(b64url_encode(sig)))
+    r.links.push(patched)
+  }
+  let seen = la_knock(w, 991, [], mine=true, more=old_ai, fn(cfg : RelayConfig, r : AoRoom, lid : String, heard : LaHeard, take : (link_ui::Ev) -> Unit) -> Unit {
+    match handle_auto_admit_event_native(w, cfg, r.cid, lid, take) {
+      Ok(_) => panic("suite 1 AI must be refused from suite 2 chat")
+      Err(e) => debug_assert(str_contains(e, "box_key_too_old:") && str_contains(e, "AI/station"), "names AI/station: " + e)
+    }
+    let got = heard.take()
+    debug_assert(str_contains(got, "stopped, older"), "emits AiStop::Older: " + got)
+  })
+  debug_assert(la_posts(seen, "/admit") == 0, "no admit POST for refused suite 1 AI")
+}
+
+test "suite2: CreateChannel refuses a suite 1 peer before creating a channel" (w : World) {
+  let lin = ao_person(1, "lin", "Lin", ao_uuid(101))
+  let leg = s2_legacy_person(2, "maya", "Maya", ao_uuid(102))
+  let seen = ao_look(w, lin, [lin, leg], [], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    handle_cmd_native(w, cfg, link_ui::Cmd::CreateChannel("New", "chat", leg.uid), take)
+  }))
+  let mut saw_fail = false
+  for msg in seen.notices {
+    if msg.starts_with("no chat: ") && str_contains(msg, "box_key_too_old:") && str_contains(msg, leg.uid) {
+      saw_fail = true
+    }
+  }
+  debug_assert(saw_fail, "CreateChannel must fail explicitly for suite 1 peer: " + seen.told())
+  debug_assert(la_posts(seen, "/api/v1/channels") == 0, "must not create orphan channel")
+}
