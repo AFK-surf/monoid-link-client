@@ -217,7 +217,7 @@ export default {
       if (!fileResp.ok && fileResp.status !== 304) return jsonNotFound();
       return withSecurityHeaders(fileResp, [
         ["Content-Type", isCliFile ? "application/octet-stream" : "text/plain; charset=utf-8"],
-        ["Cache-Control", isCliFile ? "public, max-age=31536000, immutable" : "public, max-age=0, must-revalidate, no-transform"],
+        ["Cache-Control", isCliFile ? "public, max-age=31536000, immutable, no-transform" : "public, max-age=0, must-revalidate, no-transform"],
       ]);
     }
 
