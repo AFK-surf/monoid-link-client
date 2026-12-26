@@ -184,6 +184,31 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert.equal(await read("editor.value"), "mine");
   });
 
+  await t.test("the invitation reads as shown and Enter joins just once", async () => {
+    for (const [width, lang, name, title, action, owner] of [
+      [320, "zh", "Lin", "Lin 邀请你一起协作", "加入协作", "Lin 的 AI"],
+      [390, "zh", "林悦", "林悦邀请你一起协作", "加入协作", "林悦的 AI"],
+      [1280, "zh-TW", "Lin2", "Lin2 邀請你一起協作", "加入協作", "Lin2 的 AI"],
+      [1280, "en", "Lin", "Lin invited you to collaborate", "Join"],
+      [390, "ja", "", "共同作業への招待です", "参加する"],
+      [390, "ko", "Lin", "Lin님이 협업에 초대했어요", "협업 참여"],
+    ]) {
+      await mount({ width, lang, joining: true });
+      await emit("LinkOpened", { channel_id: "b", name, task: "Friday?", ai: "Codex" });
+      await run("chat.ready()");
+      assert.equal(await read("document.getElementById('dialog-title').innerText"), title);
+      if (owner) assert.equal(await read("document.querySelector('#offer small').textContent"), owner);
+      assert.equal((await speech("#chat-dialog", "dialog"))[0], title);
+      assert.equal((await speech("#dialog-title", "heading"))[0], title);
+      assert.equal(await read("document.activeElement.innerText"), action);
+      assert.equal((await speech("#dialog-body button.primary"))[0], action);
+      await enter();
+      await enter();
+      assert.deepEqual(await commands("EnterByLink"), [[]]);
+      assert.deepEqual(await commands("SendMessage"), []);
+    }
+  });
+
   await t.test("candidate confirmation and a lock leave the composer alone", async () => {
     await mount();
     await cdp("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });

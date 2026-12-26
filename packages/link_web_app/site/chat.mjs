@@ -607,7 +607,6 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     state.updateOptions = null;
     byId("menu-back")?.remove();
     dialog.className = "";
-    byId("dialog-title").removeAttribute("aria-label");
     setText(byId("dialog-title"), title);
     body.replaceChildren(...children);
     if (!dialog.open) dialog.showModal();
@@ -884,6 +883,8 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   function invitationPage(from) {
     state.joining = true;
     state.from = from;
+    // Keep a Latin name or number distinct from the Chinese words that follow.
+    const name = lang?.startsWith("zh") ? from.name?.replace(/[\p{Script=Latin}0-9]$/u, "$& ") : from.name;
     const offer = element("section");
     offer.id = "offer";
     if (from.task) {
@@ -894,22 +895,18 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
       offer.append(bubble);
     }
     if (from.ai) {
-      offer.append(element("small", from.name ? w.theirAI.replace("{}", () => from.name) : w.peerAI));
+      offer.append(element("small", name ? w.theirAI.replace("{}", () => name) : w.peerAI));
     }
     const enter = button("", () => {
       if (from !== state.from || enter.disabled) return;
       enter.disabled = true;
       enter.textContent = w.joining;
-      enter.removeAttribute("aria-label");
       if (!command("EnterByLink")) enter.disabled = false;
     }, "primary");
-    enter.setAttribute("aria-label", w.join);
     enter.append(submit.firstElementChild.cloneNode(true), w.joinAction);
     state.enter = enter;
-    const title = from.name ? w.invitedBy.replace("{}", () => from.name) : w.invited;
-    panel(title, offer, enter);
+    panel(name ? w.invitedBy.replace("{}", () => name) : w.invited, offer, enter);
     dialog.className = "join";
-    byId("dialog-title").setAttribute("aria-label", w.ask + " · " + title);
     if (state.guest) offer.setAttribute("aria-description", w.guest);
     enter.focus({ preventScroll: true });
     reportChat();
