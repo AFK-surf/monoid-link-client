@@ -1,5 +1,6 @@
 // node --test packages/link_web_app/worker/src/index.test.mjs (Node 24 reads the TypeScript as it is)
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
 import worker from "./index.ts";
@@ -40,6 +41,23 @@ function ask(pathname, init, cf) {
   return worker.fetch(request, env).then((resp) => ({ resp, asked }));
 }
 
+test("both entry pages use the standalone policy in the Worker and the static host", async () => {
+  const headers = readFileSync(new URL("../../web/_headers", import.meta.url), "utf8");
+  const policies = [...headers.matchAll(/^ +Content-Security-Policy: (.+)$/gm)].map(match => match[1]);
+  assert.equal(policies.length, 1);
+  const [policy] = policies;
+  assert.deepEqual(policy.split("; ").sort(), [
+    "default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "style-src 'self'", "object-src 'none'",
+    "connect-src 'self' wss://monoid.link", "worker-src 'none'", "font-src 'none'", "base-uri 'none'",
+    "form-action 'none'", "frame-ancestors 'none'",
+    "img-src 'self' data:", "require-trusted-types-for 'script'", "trusted-types 'none'",
+  ].sort());
+  for (const path of ["/", "/join"]) {
+    const { resp } = await ask(path);
+    assert.equal(resp.headers.get("content-security-policy"), policy);
+  }
+});
+
 test("the two entry pages can be compressed and still revalidate their own copies", async () => {
   for (const [path, file] of [["/", "/index.html.br"], ["/join", "/join.html.br"]]) {
     const raw = site.get(path)[1];
@@ -65,6 +83,7 @@ test("the two entry pages can be compressed and still revalidate their own copie
       const tag = resp.headers.get("etag");
       const cached = await ask(path, { headers: { ...headers, "If-None-Match": tag } });
       assert.equal(cached.resp.status, 304);
+      assert.equal(cached.resp.headers.get("content-security-policy"), resp.headers.get("content-security-policy"));
       assert.equal(cached.resp.headers.get("etag"), tag);
       assert.equal(cached.resp.headers.get("vary"), "Accept-Encoding");
       assert.equal(cached.resp.body, null);
