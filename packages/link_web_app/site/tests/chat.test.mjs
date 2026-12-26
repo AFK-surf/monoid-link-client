@@ -1136,6 +1136,20 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     assert(!await visible("#history"));
     assert(await visible("#brand"));
   });
+
+  await t.test("what another device of theirs has as well is not said to be gone", async () => {
+    for (const elsewhere of [false, true]) {
+      await mount();
+      await resume();
+      if (elsewhere) await emit("KeptElsewhere", true);
+      await tap("#history");
+      await tap("#profile");
+      await tap("#dialog-body .danger");
+      const said = await read("document.querySelector('#dialog-body p').textContent");
+      assert.equal(said.includes("找不回来"), !elsewhere);
+      assert.equal(said.includes("别的设备上的聊天不动"), elsewhere);
+    }
+  });
 });
 
 test("live arrivals follow the bottom through editor and viewport changes until the reader scrolls up", { timeout: 60000 }, async t => {

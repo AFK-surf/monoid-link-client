@@ -15,9 +15,11 @@ function newOwner() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 }
 
+// `12@1:…` is of the second person this device is: their part 12, or their state, which has 12 parts beside it.
 function numbered(value) {
-  const at = value.indexOf(":");
-  return [Number(value.slice(0, at)), value.slice(at + 1)];
+  const colon = value.indexOf(":");
+  const [n, at] = value.slice(0, colon).split("@");
+  return [Number(at) || 0, Number(n), value.slice(colon + 1)];
 }
 
 export function openSession({ post, onTaken, onFailure, onEmpty }) {
@@ -27,16 +29,20 @@ export function openSession({ post, onTaken, onFailure, onEmpty }) {
   let closed = false;
   let loaded = false;
   let chain = Promise.resolve();
-  let next = null;
   let generation = 0;
-  let changed = new Map();
+  // What the next write takes, by person: `{ text, count, parts }`, or `null` for one nothing is to be kept of any more.
+  let next = new Map();
+  let due = false;
+  // How many states were to be kept, and the last of them that is, for good.
+  let asked = 0;
+  let kept = 0;
 
   function stop() {
     closed = true;
     channel?.close();
     db?.close();
-    next = initial = db = null;
-    changed.clear();
+    initial = db = null;
+    next.clear();
   }
 
   function taken() {
@@ -102,47 +108,63 @@ export function openSession({ post, onTaken, onFailure, onEmpty }) {
     initial.then(state => {
       if (closed || !state) return;
       loaded = true;
-      post({ t: "store_get_ok", value: state.value, parts: state.parts });
+      post({ t: "store_get_ok", value: state.value, parts: state.parts, others: state.others });
     });
     initial = null;
   }
 
-  // While one write is in flight, fold later snapshots together. Retry lost
-  // parts with the next snapshot unless superseded or the chats were cleared.
-  function write(value) {
-    if (closed || !loaded) return;
-    if (next) {
-      next.value = value;
-      return;
-    }
-    const job = next = { value, generation, parts: changed };
+  function person(at) {
+    if (!next.get(at)) next.set(at, { parts: new Map() });
+    return next.get(at);
+  }
+
+  // While one write is in flight, fold later snapshots together. What is told in one go is written in one transaction, of
+  // however many persons it is. What could not be written goes with the next write, unless it was superseded or cleared.
+  function write() {
+    asked++;
+    if (closed || !loaded || due) return;
+    due = true;
+    const from = generation;
     chain = chain.then(async () => {
-      if (closed || job.generation !== generation) return;
-      next = null;
-      changed = new Map();
+      if (closed || from !== generation) return;
+      due = false;
+      const upTo = asked;
+      const job = next;
+      next = new Map();
       try {
         if (!db) db = await openStoreDb(indexedDB);
-        if (closed || job.generation !== generation) return;
-        const [count, text] = numbered(job.value);
-        const result = await saveEncryptedState(db, owner, crypto.subtle, crypto, text, count, job.parts);
+        if (closed || from !== generation) return;
+        const result = await saveEncryptedState(db, owner, crypto.subtle, crypto, job);
         if (result.ok) {
           claimed = true;
+          kept = upTo;
           return;
         }
         if (result.reason === "owner_lost") return taken();
       } catch {
-        // Keep any parts needed by the next snapshot.
+        // Keep all of it for the next write.
       }
-      if (closed || job.generation !== generation) return;
-      for (const [n, part] of job.parts) if (!changed.has(n)) changed.set(n, part);
+      if (closed || from !== generation) return;
+      for (const [at, was] of job) {
+        const now = next.get(at);
+        if (now === undefined) next.set(at, was);
+        else if (now && was) for (const [n, part] of was.parts) if (!now.parts.has(n)) now.parts.set(n, part);
+      }
       post({ t: "store_put_err", error: "write failed" });
     });
   }
 
+  // Whether the last state that was to be kept is, once all writes before now are over. Another device is told that this one
+  // has the chats only after that: what it gave is then here for good.
+  function told() {
+    const last = asked;
+    return chain.then(() => !closed && kept >= last);
+  }
+
   function clear() {
     generation++;
-    next = null;
-    changed = new Map();
+    due = false;
+    next = new Map();
     chain = chain.then(async () => {
       if (closed) return false;
       if (claimed) await checkOwner();
@@ -157,7 +179,19 @@ export function openSession({ post, onTaken, onFailure, onEmpty }) {
   }
 
   return {
-    read, clear, write, stop, checkOwner,
-    part: arg => { if (!closed && loaded) changed.set(...numbered(arg)); },
+    read, clear, told, stop, checkOwner,
+    part(arg) {
+      const [at, n, text] = numbered(arg);
+      if (!closed && loaded) person(at).parts.set(n, text);
+    },
+    put(arg) {
+      const [at, count, text] = numbered(arg);
+      if (!closed && loaded) Object.assign(person(at), { count, text });
+      write();
+    },
+    drop(at) {
+      if (!closed && loaded) next.set(Number(at), null);
+      write();
+    },
   };
 }
