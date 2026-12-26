@@ -1,111 +1,107 @@
-// Each column is ordered and disjoint. Replies in different columns can overlap
-// for the length of a conversation, without tying their lifetimes together.
+// A single chronological column. A Fenwick tree of measured or estimated
+// heights lets a row near the start change without moving every later row.
 struct MessageSlot {
   key : Int64
   index : Int
-  previous : Int
-  step : Double
   inset : Double
-  mut top : Double
   mut tall : Double
+  // At position i (one-based), the combined height of the last i & -i rows.
+  mut span : Double
 }
 
 struct MessageRows {
   order : Array[MessageSlot]
-  columns : Array[Array[MessageSlot]]
-  gap : Double
   keys : Map[Int64, MessageSlot]
 }
 
-fn MessageRows::new(count : Int, gap~ : Double = 0.0) -> MessageRows {
-  let columns : Array[Array[MessageSlot]] = []
-  for _i in 0..<count { columns.push([]) }
-  MessageRows::{ order: [], columns, gap, keys: Map::new() }
+fn MessageRows::new() -> MessageRows {
+  MessageRows::{ order: [], keys: Map::new() }
 }
 
-/// The top of the content, excluding a gap which may change as its neighbours fold.
-fn MessageSlot::read_top(self : MessageSlot) -> Double { self.top + self.inset }
-
-fn MessageSlot::end_y(self : MessageSlot) -> Double { self.top + self.tall }
-
-fn MessageRows::place(self : MessageRows, slot : MessageSlot) -> Unit {
-  let here = if slot.previous < 0 { 0.0 } else { self.order[slot.previous].end_y() + self.gap }
-  let after = if slot.index == 0 { 0.0 } else {
-    let last = self.order[slot.index - 1]
-    last.top + last.step
+/// The height before row index, or the full height at the end of the column.
+fn MessageRows::top(self : MessageRows, index : Int) -> Double {
+  let mut i = index
+  let mut y = 0.0
+  while i > 0 {
+    y += self.order[i - 1].span
+    i -= i & -i
   }
-  slot.top = if here > after { here } else { after }
+  y
 }
 
-fn MessageRows::add(self : MessageRows, key : Int64, column : Int, tall : Double, step~ : Double = 0.0, inset~ : Double = 0.0) -> Unit {
-  let lane = self.columns[column]
-  let previous = if lane.length() == 0 { -1 } else { lane[lane.length() - 1].index }
-  let slot = MessageSlot::{ key, index: self.order.length(), previous, step, inset, top: 0.0, tall }
-  self.place(slot)
-  lane.push(slot)
+fn MessageRows::height(self : MessageRows) -> Double { self.top(self.order.length()) }
+
+/// Exclude the gap, which may change when neighbouring replies fold.
+fn MessageRows::read_top(self : MessageRows, s : MessageSlot) -> Double { self.top(s.index) + s.inset }
+
+fn MessageRows::add(self : MessageRows, key : Int64, tall : Double, inset~ : Double = 0.0) -> Unit {
+  let index = self.order.length()
+  let i = index + 1
+  let start = i - (i & -i)
+  let mut span = tall
+  let mut j = index
+  while j > start {
+    span += self.order[j - 1].span
+    j -= j & -j
+  }
+  let slot = MessageSlot::{ key, index, inset, tall, span }
   self.order.push(slot)
   self.keys.set(key, slot)
 }
 
-fn MessageRows::height(self : MessageRows) -> Double {
-  let mut height = 0.0
-  for lane in self.columns {
-    if lane.length() == 0 { continue }
-    let foot = lane[lane.length() - 1].end_y()
-    if foot > height { height = foot }
+/// The first row whose foot extends past y. Skip complete blocks, largest
+/// first, so a long reply that starts above the viewport still gets mounted.
+fn MessageRows::first_past(self : MessageRows, y : Double) -> Int {
+  let n = self.order.length()
+  let mut step = 1
+  while step <= n / 2 { step *= 2 }
+  let mut i = 0
+  let mut top = 0.0
+  while step > 0 {
+    let next = i + step
+    if next <= n {
+      let foot = top + self.order[next - 1].span
+      if foot <= y { i = next; top = foot }
+    }
+    step /= 2
   }
-  height
+  i
 }
 
-/// The first row whose foot extends past y. A tall row may start far above y.
-fn first_past(lane : Array[MessageSlot], y : Double) -> Int {
-  let mut lo = 0
-  let mut hi = lane.length()
-  while lo < hi {
-    let i = (lo + hi) / 2
-    if lane[i].end_y() <= y { lo = i + 1 } else { hi = i }
-  }
-  lo
-}
-
-fn row_window(lane : Array[MessageSlot], y : Double, h : Double) -> (Int, Int) {
-  let first = first_past(lane, y - h)
-  let mut lo = first
-  let mut hi = lane.length()
-  while lo < hi {
-    let i = (lo + hi) / 2
-    if lane[i].top < y + 2.0 * h { lo = i + 1 } else { hi = i }
-  }
-  (first, lo)
+/// One screen of overscan on each side, with both endpoints clipped.
+fn MessageRows::window(self : MessageRows, y : Double, h : Double) -> (Int, Int) {
+  let first = self.first_past(y - h)
+  let bottom = y + 2.0 * h
+  let last = self.first_past(bottom)
+  let partial = last < self.order.length() && self.top(last) < bottom
+  (first, if partial { last + 1 } else { last })
 }
 
 fn MessageRows::anchor(self : MessageRows, y : Double) -> Option[(Int64, Double)] {
-  let mut first : Option[(Int64, Double)] = None
-  for lane in self.columns {
-    let i = first_past(lane, y)
-    if i == lane.length() { continue }
-    let slot = lane[i]
-    if first is Some((_, top)) && top <= slot.read_top() { continue }
-    first = Some((slot.key, slot.read_top()))
-  }
-  first
+  let i = self.first_past(y)
+  if i == self.order.length() { return None }
+  let s = self.order[i]
+  Some((s.key, self.read_top(s)))
 }
 
 fn MessageRows::shift(self : MessageRows, anchor : Option[(Int64, Double)]) -> Double {
-  if anchor is Some((key, top)) && self.keys.get(key) is Some(s) { s.read_top() - top } else { 0.0 }
+  if anchor is Some((key, top)) && self.keys.get(key) is Some(s) { self.read_top(s) - top } else { 0.0 }
 }
 
-/// Apply a layout pass together. Only the suffix after its first changed height moves.
 fn MessageRows::measure(self : MessageRows, sizes : Array[(Int64, Double)]) -> Bool {
-  let n = self.order.length()
-  let mut first = n
+  let mut changed = false
   for size in sizes {
-    if self.keys.get(size.0) is Some(s) && size.1 > 0.0 && s.tall != size.1 {
-      s.tall = size.1
-      if s.index < first { first = s.index }
+    let (key, height) = size
+    if self.keys.get(key) is Some(s) && height > 0.0 && s.tall != height {
+      let delta = height - s.tall
+      s.tall = height
+      changed = true
+      let mut i = s.index + 1
+      while i <= self.order.length() {
+        self.order[i - 1].span += delta
+        i += i & -i
+      }
     }
   }
-  if first == n { return false }
-  for i in (first + 1)..<n { self.place(self.order[i]) }
-  true
+  changed
 }

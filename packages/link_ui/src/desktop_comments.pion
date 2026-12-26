@@ -1,0 +1,322 @@
+// The two margins and the narrow window's popover are views into the same
+// history. Only delivered remarks have a place here.
+import "desktop_tokens"
+import "desktop_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn desk_history() -> String { tr("协作记录", "協作記錄", "Chat history", "コラボ履歴", "협업 기록") }
+fn desk_people() -> String { tr("双方发言", "雙方發言", "Your messages and theirs", "二人の発言", "두 사람의 메시지") }
+fn desk_hide_people() -> String { tr("收起双方发言", "收起雙方發言", "Hide side messages", "二人の発言を閉じる", "양쪽 메시지 접기") }
+fn desk_show_people() -> String { tr("展开双方发言", "展開雙方發言", "Show side messages", "二人の発言を開く", "양쪽 메시지 펼치기") }
+fn desk_find(m : ChatMessage) -> String {
+  m.speaker() + "  " + m.shown() + "  " + tr("定位到这次发言", "定位到這次發言", "Jump to this message", "この発言に移動", "이 메시지로 이동")
+}
+
+fn desk_wide(w : Double) -> Bool { w >= 1000.0 }
+
+/// Same reading width with or without the margins. Revealing a margin never
+/// rewraps the agents' text.
+fn desk_inset(w : Double) -> Double {
+  let width = if !desk_wide(w) { (w - board_in * 2.0).min(760.0) } else if w < 1180.0 { w * 0.52 } else { (w - 600.0).max(600.0).min(760.0) }
+  (w - width) / 2.0
+}
+
+struct DesktopComments {
+  links : DesktopConnectors
+  flow : LinkFlow
+  items : signals::KeyedList[Int64, ChatMessage]
+  mine : signals::Signal[Array[Int64]]
+  theirs : signals::Signal[Array[Int64]]
+  agents : signals::Signal[Bool]
+  alone : signals::Signal[Bool]
+  picked : signals::Signal[Option[Int64]]
+  over : signals::Signal[Option[Int64]]
+  chosen : (Int64) -> Bool
+  related : (Int64) -> Bool
+  spread : () -> Bool
+  expanded : signals::Signal[Bool]
+  seek : (Int64) -> Unit
+}
+
+fn desktop_comments(parent : view::View, page : Page, room : String, entry : RoomScrollEntry, folded : signals::Signal[Bool], flow : LinkFlow) -> DesktopComments {
+  let expanded = signals::signal(true)
+  let agents = signals::signal(false)
+  let alone = signals::signal(room_stands(page.shown.v, room))
+  let mine : signals::Signal[Array[Int64]] = signals::signal([])
+  let theirs : signals::Signal[Array[Int64]] = signals::signal([])
+  let messages : signals::Signal[Array[ChatMessage]] = signals::signal([])
+  let any = signals::signal(false)
+  let revision = signals::ref_new(-1)
+  // One subscription to the page. Agent deliveries change neither list,
+  // while edits, a changed roster and a landed draft refresh the keyed rows.
+  parent.reacts(fn() { page.rev.get() }, fn(rev : Int) {
+    let cur = page.shown.v
+    alone.set(room_stands(cur, room))
+    let append = page.appended.v == rev && revision.v + 1 == rev && cur.messages.length() > 0
+    revision.v = rev
+    if append {
+      let m = cur.messages[cur.messages.length() - 1]
+      if m.channel_id != room { return () }
+      if is_ai_message(m) { agents.set(true); return () }
+      if !is_human_comment(m) { return () }
+    } else {
+      let mut active = false
+      for m in cur.messages {
+        if m.channel_id == room && is_ai_message(m) { active = true; break }
+      }
+      agents.set(active)
+    }
+    let all = human_comments(cur, room)
+    let left : Array[Int64] = []
+    let right : Array[Int64] = []
+    for m in all {
+      if m.speaker_role == SpeakerRole::MyHuman { right.push(page.key_of(m)) } else { left.push(page.key_of(m)) }
+    }
+    any.set(all.length() > 0)
+    messages.set(all)
+    mine.set(right)
+    theirs.set(left)
+  })
+  let items = parent.keyed_by(fn() { messages.get() }, fn(m : ChatMessage) { page.key_of(m) })
+  let spread = parent.memo(fn() { desk_wide(parent.window_w()) && expanded.get() && !alone.get() && agents.get() && any.get() })
+  let over : signals::Signal[Option[Int64]] = signals::signal(None)
+  let chosen = parent.selected(fn() { entry.picked.get() })
+  let related = parent.selected(fn() { over.get() })
+  let seek = fn(key : Int64) {
+    if folded.untracked() { flow.fold(room, folded) }
+    entry.seek_message(key)
+  }
+  DesktopComments::{ links: DesktopConnectors::new(), flow, items, mine, theirs, agents, alone, picked: entry.picked, over, chosen, related, expanded, spread, seek }
+}
+
+fn DesktopComments::relate(self : DesktopComments, row : view::View, key : Int64) -> Unit {
+  let clear = fn() { if self.over.untracked() == Some(key) { self.over.set(None) } }
+  row.reacts(fn() { row.pointer_within() || row.focused() }, fn(on : Bool) { if on { self.over.set(Some(key)) } else { clear() } })
+  let _ = row.owns(clear)
+}
+
+fn desktop_person_words(b : view::View, page : Page, words : String, mine : Bool, large : Bool, open : (String) -> Unit) -> Unit {
+  let style = if large { desktop_tokens::msg_style } else { desktop_tokens::TextStyle::Body }
+  let look = side_look(true, style.size(), style.weight(), style.line(), true, false, 0, false)
+  desktop_message(b, page, words, false, fn(at) {
+    let _ = message_text(at, words, open, mine, true, look)
+  })
+}
+
+/// Both the transcript and the margins use the same spoken message.
+fn desktop_human_text(parent : view::View, flow : LinkFlow, m : ChatMessage, large : Bool, max_w : () -> Double, picked? : () -> Bool) -> view::View {
+  let mine = m.speaker_role == SpeakerRole::MyHuman
+  let bubble = person_bubble(parent, mine, max_w, desk=true, fn(b : view::View) {
+    desktop_person_words(b, flow.page, m.shown(), mine, large, fn(url) { flow.open_message_link(url) })
+  })
+  if picked is Some(on) {
+    let _ = desktop_glyph(bubble, if mine { "chevron-right" } else { "chevron-left" }, desktop_tokens::g_16, fn() { desktop_tokens::theme(bubble).accent })
+      .over(.Is(true), edges=(if mine { Some(-24.0) } else { None }, Some(12.0), if mine { None } else { Some(-24.0) }, None))
+      .points(.Is(false)).alpha(.By(fn() { if on() { 1.0 } else { 0.0 } }))
+  }
+  bubble
+}
+
+fn margin_inset(w : Double) -> Double { if w < 1180.0 { desktop_tokens::sp_12 } else { desktop_tokens::sp_20 } }
+
+/// An Invar pressable owns pointer-down, which would steal drags from
+/// words_picked. Leave the text to the selection and link handlers. Only
+/// act on a plain tap after the double-click interval has elapsed.
+fn desktop_comment_click(row : view::View, bubble : view::View, jump : () -> Unit) -> Unit {
+  let _ = row.takes(fn(w, h, _) {
+    if bubble.alive() && ui::pointing() is ui::Pointing::Mouse {
+      let (x, y, _, _) = row.placed_window_now()
+      let (l, t, bw, bh) = bubble.placed_window_now()
+      let (a, b, c, d) = (l - x + 13.0, t - y + 10.0, l - x + bw - 13.0, t - y + bh - 10.0)
+      return [(0.0, 0.0, w, b), (0.0, b, a, d), (c, b, w, d), (0.0, d, w, h)]
+    }
+    [(0.0, 0.0, w, h)]
+  })
+  bubble.reacts(fn() { bubble.window_taps() }, fn(_) {
+    guard ui::pointing() is ui::Pointing::Mouse && bubble.pointer_within() && ui::picked_now() is None else { return }
+    let (x, y) = bubble.window_down_point()
+    guard bubble.finger_target_id(x, y) is None && bubble.seen_place() is Some(p) && p.seen is Some((l, t, w, h))
+      && x >= l && x < l + w && y >= t && y < t + h else { return }
+    let press = bubble.window_downs()
+    let _ = ui::after(bubble, ui::double_click_ms, fn() {
+      if press == bubble.window_downs() && ui::picked_now() is None { jump() }
+    })
+  }, at_start=false)
+}
+
+fn desktop_comment_link(parent : view::View, notes : DesktopComments, key : Int64, m : ChatMessage, combined : Bool, close : () -> Unit) -> Unit {
+  let mine = m.speaker_role == SpeakerRole::MyHuman
+  let _ = parent.box(fn(row : view::View) {
+    let chosen = fn() { (notes.chosen)(key) }
+    let bright = fn() { chosen() || (notes.related)(key) }
+    let _ = row.fills_across(view::Live::Is(true))
+      .padding(view::Live::Is((if mine { 28.0 } else { 8.0 }, 4.0, if mine { 8.0 } else { 28.0 }, 4.0)))
+      .gap(view::Live::Is(desktop_tokens::sp_4))
+    let jump = fn() { close(); (notes.seek)(key) }
+    let _ = desktop_ui::pressable(row, label=fn() { desk_find(m) }, selected=chosen, feel=desktop_ui::PressFeel::Face, hit=44.0,
+      on_press=jump)
+    notes.relate(row, key)
+    if combined {
+      let _ = row.box(fn(name : view::View) {
+        let _ = name.row(.Is(true)).fills_across(.Is(true)).lies_along(.Is(if mine { view::Lies::End } else { view::Lies::Start }))
+        let _ = desktop_ui::Label(name, text=fn() { m.speaker() }, style=desktop_tokens::msg_name_style, weight=desktop_tokens::msg_name_weight,
+          ink=desktop_ui::Ink::Secondary, lines=desktop_ui::Lines::One, shrinks=true)
+      })
+    }
+    let bubble = desktop_human_text(row, notes.flow, m, false, fn() {
+      if combined { return 300.0 }
+      let w = row.window_w()
+      desk_inset(w) - 2.0 * margin_inset(w) - 36.0
+    })
+    if !combined {
+      notes.links.watch(bubble, key, mine, true)
+      desktop_comment_click(row, bubble, jump)
+    }
+    let _ = desktop_glyph(row, if mine { "chevron-left" } else { "chevron-right" }, desktop_tokens::g_16, fn() {
+      let t = desktop_tokens::theme(row)
+      if bright() { t.accent } else { t.ink2 }
+    }).over(.Is(true), edges=(if mine { Some(6.0) } else { None }, Some(if combined { 36.0 } else { 15.0 }), if mine { None } else { Some(6.0) }, None))
+      .points(.Is(false)).alpha(.By(fn() { if combined || (bright() && !notes.links.has_end(key, false)) { 1.0 } else { 0.0 } }))
+  })
+}
+
+/// The list measures multiline messages as they enter the viewport.
+fn desktop_comment_list(parent : view::View, notes : DesktopComments, mine : Option[Bool], close : () -> Unit) -> Unit {
+  let place : view::ListPlace[Int64] = view::ListPlace::new()
+  let keys = fn() {
+    match mine { Some(true) => notes.mine.get(); Some(false) => notes.theirs.get(); None => notes.items.keys() }
+  }
+  let _ = parent.box(fn(list : view::View) {
+    let _ = list.fill().fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(0.0)))
+    let _ = list.scrolls_window(view::Scroll::new(), keys, fn(row : view::View, key : Int64) {
+      row.switch_by(fn() { notes.items.get(key) }, fn(slot : view::View, item : Option[ChatMessage]) {
+        if item is Some(m) { desktop_comment_link(slot, notes, key, m, mine is None, close) }
+      }, contents=true)
+    }, est=72.0, gap=desktop_tokens::sp_8, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), bar_by_hand=true, at_once=true, place~, follows=fn() { true })
+    place.to_end(glide=false)
+  })
+}
+
+fn desktop_margins(parent : view::View, page : Page, room : String, notes : DesktopComments) -> Unit {
+  for mine in [false, true] {
+    parent.show(fn() {
+      (notes.spread)() && (if mine { notes.mine.get().length() } else { notes.theirs.get().length() }) > 0
+    }, fn(v : view::View) {
+      let _ = v.box(fn(side : view::View) {
+        let edge = if mine { (None, Some(board_in), Some(0.0), Some(board_in)) } else { (Some(0.0), Some(board_in), None, Some(board_in)) }
+        let _ = side.over(view::Live::Is(true), edges=edge)
+          .width(view::Live::By(fn() { Some(desk_inset(side.window_w())) }))
+          .padding(view::Live::By(fn() { let x = margin_inset(side.window_w()); (x, 0.0, x, desktop_tokens::sp_16) }))
+        let _ = side.box(fn(head : view::View) {
+          let _ = head.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+            .lies_along(.Is(if mine { view::Lies::End } else { view::Lies::Start }))
+            .gap(view::Live::Is(desktop_tokens::sp_8)).height(view::Live::Is(Some(56.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .padding(view::Live::By(fn() {
+              let normal = desktop_tokens::sp_8
+              let left = match page.window_keys.v { Some(keys) => keys().left; None => 0.0 }
+              (if mine { 0.0 } else { normal.max(left) }, 0.0, if mine { page.heads_end().max(normal) } else { 0.0 }, 0.0)
+            })).moves_window(view::Live::By(ui::window_inset_now))
+          let _ = desktop_ui::Label(head, text=fn() { if mine { say_me() } else { room_name(page.now(), room) } },
+            style=desktop_tokens::msg_name_style, weight=desktop_tokens::msg_name_weight, ink=desktop_ui::Ink::Secondary, lines=desktop_ui::Lines::One, shrinks=true)
+          if !mine { peer_dot(head, desktop_tokens::sp_6, fn() { peer_here(page.now(), room) }) }
+        })
+        desktop_comment_list(side, notes, Some(mine), fn() { () })
+      })
+    }, contents=true)
+  }
+}
+
+fn desktop_people_button(parent : view::View, notes : DesktopComments) -> Unit {
+  parent.show(fn() { notes.agents.get() && notes.items.keys().length() > 0 }, fn(slot : view::View) {
+    slot.switch_by(fn() { desk_wide(parent.window_w()) }, fn(at : view::View, wide : Bool) {
+      if wide {
+        let _ = desktop_ui::IconButton(at, icon="users", label=fn() { if notes.expanded.get() { desk_hide_people() } else { desk_show_people() } },
+          size=desktop_ui::IconButtonSize::Regular, on_press=fn() { notes.expanded.set(!notes.expanded.untracked()) })
+          .ground(view::Live::By(fn() { if notes.expanded.get() { desktop_tokens::theme(at).well } else { 0L } }))
+        return ()
+      }
+      let open = signals::signal(false)
+      let _ = desktop_ui::Popover(at, open~, label=desk_people, width=360.0, pad=desktop_tokens::sp_8, along=view::Along::End,
+        trigger=fn(v : view::View) { let _ = desktop_ui::IconButton(v, icon="users", label=desk_people, on_press=fn() { open.set(!open.untracked()) }) },
+        content=fn(card : view::View) {
+          desktop_popup_height(card, open, fn() {
+            let rows = notes.items.keys().length().to_double()
+            (64.0 + 100.0 * rows).max(212.0).min(500.0)
+          })
+          desktop_popup_title(card, desk_people, open)
+          desktop_comment_list(card, notes, None, fn() { open.set(false) })
+        })
+    }, contents=true)
+  }, contents=true)
+}
+
+/// Size for the rows on opening. Incoming messages must not move an
+/// already open list or a button the reader is about to press.
+fn desktop_popup_height(card : view::View, open : signals::Signal[Bool], wanted : () -> Double) -> Unit {
+  let cap = signals::signal(signals::untracked(wanted))
+  card.reacts(fn() { open.get() }, fn(up : Bool) { if up { cap.set(signals::untracked(wanted)) } }, at_start=false)
+  let _ = card.height(.By(fn() { Some((card.window_h() - 112.0).min(cap.get())) }))
+}
+
+fn desktop_popup_title(parent : view::View, title : () -> String, open : signals::Signal[Bool]) -> Unit {
+  let _ = parent.box(fn(head : view::View) {
+    let _ = head.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((desktop_tokens::sp_12, desktop_tokens::sp_4, 0.0, desktop_tokens::sp_4)))
+    let style = desktop_tokens::TextStyle::Headline
+    let _ = side_words(head, true, title, style.size(), style.weight(), style.line(), fn(t) { t.ink }).fill()
+    let _ = desktop_ui::IconButton(head, icon="close", label=say_close, on_press=fn() { open.set(false) })
+  })
+}
+
+/// One line and the bubble's two insets and tail. The first agent reply
+/// replaces short remarks with markers without moving the reader's anchor.
+let comment_height : Double = desktop_tokens::msg_style.line() + 27.0
+
+fn desktop_interjection(parent : view::View, page : Page, notes : DesktopComments, m : ChatMessage) -> Unit {
+  let key = page.key_of(m)
+  let mine = m.speaker_role == SpeakerRole::MyHuman
+  let selected = fn() { (notes.chosen)(key) }
+  let compact = fn() { (notes.spread)() && notes.items.get(key) is Some(_) }
+  parent.switch_by(fn() { (compact(), notes.agents.get()) }, fn(slot : view::View, state : (Bool, Bool)) {
+    let (mark, agents) = state
+    let _ = slot.box(fn(line : view::View) {
+      let _ = line.fills_across(.Is(true)).min_height(.Is(Some(comment_height))).lies_along(.Is(view::Lies::Middle))
+      if mark {
+        let _ = desktop_ui::pressable(line, label=fn() { m.speaker() + "  " + m.shown() }, selected~, feel=desktop_ui::PressFeel::Face, hit=comment_height,
+          on_press=fn() { if notes.picked.untracked() == Some(key) { notes.picked.set(None) } else { (notes.seek)(key) } })
+        notes.relate(line, key)
+      }
+      line.switch_by(fn() { mark && !selected() }, fn(v : view::View, short : Bool) {
+        if !short {
+          let bubble = desktop_human_text(v, notes.flow, m, !agents, fn() {
+            let w = v.window_w()
+            (w - desk_inset(w) * 2.0 - 2.0 * board_text_in).min(board_text_max) * desktop_tokens::msg_bubble_share
+          }, picked=fn() { selected() && (!mark || !notes.links.has_end(key, true)) })
+          if mark {
+            notes.links.watch(bubble, key, mine, false)
+            desktop_comment_click(line, bubble, fn() { notes.picked.set(None) })
+          }
+          return ()
+        }
+        let _ = v.box(fn(row : view::View) {
+          let _ = row.row(.Is(true)).fills_across(.Is(true)).gap(.Is(desktop_tokens::sp_8)).lines_up(.Is(Some(view::Along::Middle)))
+            .lies_along(.Is(if mine { view::Lies::End } else { view::Lies::Start }))
+          let ink = fn() { let t = desktop_tokens::theme(row); if (notes.related)(key) { t.accent } else { t.ink2 } }
+          let rule = fn() {
+            let tick = desktop_glyph(row, "minus", desktop_tokens::g_20, fn() {
+              if (notes.related)(key) { ink() } else { desktop_tokens::theme(row).rim }
+            }).shrink(.Is(0.0))
+            notes.links.watch(tick, key, mine, false)
+          }
+          if !mine { rule() }
+          let _ = desktop_ui::Label(row, text=fn() { m.speaker() }, style=desktop_tokens::msg_name_style, weight=desktop_tokens::msg_name_weight,
+            ink_by=ink, lines=desktop_ui::Lines::One, shrinks=true).max_width(.Is(Some(132.0)))
+          if mine { rule() }
+        })
+      }, contents=true)
+    })
+  }, contents=true)
+  if mine { unsent_foot(parent, true, page, m) }
+}

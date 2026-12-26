@@ -24,12 +24,14 @@ fn scroll_pos_inf() -> Double {
 struct RoomScrollEntry {
   mut channel_id : String
   scroll : view::Scroll
+  picked : signals::Signal[Option[Int64]]
+  pending : signals::Signal[Option[Int64]]
   // A message key and its content top relative to the viewport, independent of estimates.
   mut reading : Option[(Int64, Double)]
 }
 
 fn RoomScrollEntry::new(channel_id : String) -> RoomScrollEntry {
-  RoomScrollEntry::{ channel_id, scroll: scroll_at_foot(), reading: None }
+  RoomScrollEntry::{ channel_id, scroll: scroll_at_foot(), picked: signals::signal(None), pending: signals::signal(None), reading: None }
 }
 
 /// The room's own scroll, at the newest message the first time it is opened.
@@ -61,9 +63,16 @@ fn keeps_scroll(entries : signals::Ref[Array[RoomScrollEntry]], channel_id : Str
   entries.v = all
 }
 
+struct BackToLatest {
+  shown : () -> Bool
+  follow : () -> Unit
+}
+
+fn say_back_to_latest() -> String { tr("回到最新", "回到最新", "Jump to latest", "最新に戻る", "최신 메시지로") }
+
 /// Follows the newest message once the reader comes to rest at the foot. Resting there is stored as "the foot, however
 /// far that is", so new messages, the keyboard and leaving the room all keep it there; anywhere else is left as it is.
-fn Page::scroll_follows_newest(self : Page, host : view::View, s : view::Scroll, room : () -> String) -> Unit {
+fn Page::scroll_follows_newest(self : Page, host : view::View, s : view::Scroll, room : () -> String) -> BackToLatest {
   let till : signals::Ref[Option[Double]] = signals::ref_new(None)
   let target = signals::ref_new(0.0)
   let follow = fn() -> Unit {
@@ -107,13 +116,23 @@ fn Page::scroll_follows_newest(self : Page, host : view::View, s : view::Scroll,
           Some(t) => {
             let _ = host.at_moment(t + 1.0, pin)
           }
-          // A growing history can momentarily put the adjusted reading position
-          // past the old bottom. Only pin it against the newly laid out content.
+          // Measuring the last rows may clip our glide at a temporary foot.
+          // Keep the intended destination through the rest of this layout.
+          None if till.v is Some(end) && host.logic_at() <= end => {
+            till.v = None
+            pin()
+          }
+          // Passive corrections can also cross the old foot. Check again
+          // against the final layout before pinning a manual scroll.
           None => { let _ = host.after_layout(pin) }
         }
       }
     },
   )
+  // A reader revisiting an earlier exchange needs a way back even if
+  // nobody has said anything since. Ignore small shifts near the bottom.
+  let shown = host.memo(fn() { s.reach() - s.drawn_now() > 64.0 })
+  BackToLatest::{ shown, follow }
 }
 
 /// How far under the safe area's top the middle of a page's back button stands: where the app that holds the plugin has
@@ -362,6 +381,7 @@ fn mobile_sheet_body(
   parent : view::View,
   page : Page,
   active_sheet : ActiveSheet,
+  fold : Option[signals::Signal[Bool]],
   flow : LinkFlow,
   embedded : Bool,
   min_hit : Double,
@@ -530,8 +550,15 @@ fn mobile_sheet_body(
       match find_channel(cur, selected_channel_id) {
         Some(ch) => {
           let rows = chat_ai_rows(cur, ch.channel_id)
-          mobile_chat_ais(parent, flow, rows, min_hit, open_sheet, on_close)
+          if ch.over == ChatEnd::GoesOn { mobile_chat_ais(parent, flow, rows, min_hit, open_sheet, on_close) }
           let _ = mobile_ui::WellGroup(parent, label=fn() { say_more() }, children=fn(well : view::View) -> Unit {
+            if fold is Some(folded) {
+              let words = if folded.untracked() { say_unfold(folds_away(cur, ch.channel_id)) } else { say_fold_ais() }
+              let _ = mobile_ui::Row(well, title=fn() { words }, density=mobile_ui::RowDensity::Well, on_press=fn() {
+                on_close()
+                flow.fold(ch.channel_id, folded)
+              })
+            }
             if has_ai_session(cur, ch.channel_id) {
               let _ = mobile_ui::Row(well, title=fn() { say_open_my_ai() }, density=mobile_ui::RowDensity::Well, on_press=fn() {
                 on_close()
@@ -667,6 +694,7 @@ enum MobileBack {
   Leave
   /// An unsaved recovery code stays open.
   KeepSheet
+  CloseComments
   CloseSheet
   /// From a room, or the card of a new chat, to the list.
   CloseRoom
@@ -782,6 +810,8 @@ pub fn build_mobile_view(
   }
   let sheet_kind = signals::signal(initial_sheet)
   let sheet_host = mobile_ui::SheetHost::new()
+  let comments = MobileComments::new()
+  let menu_fold : signals::Ref[Option[signals::Signal[Bool]]] = signals::ref_new(None)
   let signing_in = signals::signal(initial_login_busy || (embedded && !page.told.v.onboarding.account_signed_in && initial_login_err == Notice::Nothing))
   let monoid_login_busy = signals::signal(initial_login_busy)
   let monoid_login_err = signals::signal(initial_login_err)
@@ -812,6 +842,7 @@ pub fn build_mobile_view(
   // (what would have opened over a recovery code not saved yet)
   let waiting = signals::ref_new(ActiveSheet::None)
   let open_sheet = fn(k : ActiveSheet) -> Unit {
+    if signals::untracked(fn() { comments.host.is_open() }) { comments.host.close() }
     if code_unsaved(sheet_kind, recovery_code_to_save) && k != ActiveSheet::RecoveryCode {
       waiting.v = k
       return ()
@@ -1365,6 +1396,7 @@ pub fn build_mobile_view(
     if alive.load() == 0 {
       return MobileBack::Leave
     }
+    if comments.host.is_open() { return MobileBack::CloseComments }
     let cur_sheet = sheet_kind.get()
     if cur_sheet != ActiveSheet::None {
       if cur_sheet == ActiveSheet::RecoveryCode && recovery_code_to_save.get() != "" {
@@ -1387,6 +1419,7 @@ pub fn build_mobile_view(
       let step = signals::untracked(next_back)
       match step {
         MobileBack::CloseSheet => close_sheet()
+        MobileBack::CloseComments => comments.host.close()
         MobileBack::CloseRoom => signals::batch(fn() {
           room_open.set(false)
           adding.set(false)
@@ -1418,10 +1451,6 @@ pub fn build_mobile_view(
   if embedded && !page.told.v.onboarding.account_signed_in && initial_login_err == Notice::Nothing {
     worker.send(Cmd::PrepareMonoidIdentityNonce)
   }
-  mobile_tokens::provide_preset(root, fn() {
-    mobile_tokens::MobilePreset::default().with_dark(is_dark_now()).with_canvas(mobile_tokens::CanvasTone::Tinted)
-  })
-
   flow.follow(root)
   let card_was = signals::ref_new(signals::untracked(card_of))
   let card_no = signals::signal(0)
@@ -1440,7 +1469,14 @@ pub fn build_mobile_view(
     if card_of() == CardOf::New && !adding.get() && cur.onboarding.channels.length() > 0 { MobilePage::List } else { MobilePage::Chat(card_no.get()) }
   }
   let page_up = signals::signal(signals::untracked(page_of))
-  root.reacts(page_of, fn(next : MobilePage) -> Unit { page_up.set(next) }, at_start=false)
+  mobile_tokens::provide_preset(root, fn() {
+    let preset = mobile_tokens::MobilePreset::default().with_dark(is_dark_now())
+    if page_up.get() is MobilePage::Chat(_) { preset } else { preset.with_canvas(mobile_tokens::CanvasTone::Tinted) }
+  })
+  root.reacts(page_of, fn(next : MobilePage) -> Unit {
+    if signals::untracked(fn() { comments.host.is_open() }) { comments.host.close() }
+    page_up.set(next)
+  }, at_start=false)
   drafts.follow(root, fn() { if page_of() is MobilePage::Chat(_) { card_of().writes_in() } else { "" } })
   // (what somebody opens by a link stands before the chat: that one is not looked at)
   root.reacts(fn() { if room_open.get() && !flow.joining() { room_now() } else { "" } }, fn(up : String) -> Unit { worker.send(Cmd::ChatUp(up)) }, at_start=false)
@@ -1516,6 +1552,8 @@ pub fn build_mobile_view(
           send: on_send_message,
           send_button: match plugin_host { Some(h) => h.send_button; None => None },
           scrolls: room_scrolls,
+          comments,
+          menu: fn(choice) { menu_fold.v = choice; open_sheet(ActiveSheet::RoomMenu) },
           sheet: open_sheet,
           go_on: fn(c : String) { worker.send(Cmd::GoOn(c)) },
           open_link: fn(url : String) { flow.open_message_link(url) },
@@ -1550,6 +1588,7 @@ pub fn build_mobile_view(
     })
   })
 
+  comments.sheet(root, page)
   let _ = mobile_ui::Sheet(
     root,
     host=sheet_host,
@@ -1618,6 +1657,7 @@ pub fn build_mobile_view(
             inner,
             page,
             sheet_kind.untracked(),
+            menu_fold.v,
             flow,
             embedded,
             min_hit,

@@ -1,12 +1,39 @@
 // A single scroll position, measured row heights and reading anchor for a
-// conversation. The phone stacks one column in flow; the board staggers two.
+// conversation, shared by the phone and the centre of the desktop board.
+import "desktop_tokens"
 import "mobile_tokens"
 import "signals"
+import "ui"
 import "view"
 
 enum MessageLayout {
   Phone(Goes, () -> Option[Double])
   Board(() -> Bool)
+}
+
+/// Keep selection separate from the one-shot scroll request. A second press
+/// on the same comment can bring it back into view after the reader moved.
+fn RoomScrollEntry::seek_message(self : RoomScrollEntry, key : Int64) -> Unit {
+  signals::batch(fn() {
+    self.picked.set(Some(key))
+    self.pending.set(Some(key))
+  })
+}
+
+fn is_human_comment(m : ChatMessage) -> Bool {
+  m.seq > 0L && !is_unsent(m) && m.row == 0L && m.note == ChatNote::Said &&
+    m.sender_kind == SenderKind::HumanDevice &&
+    (m.speaker_role == SpeakerRole::MyHuman || m.speaker_role == SpeakerRole::PeerHuman)
+}
+
+/// Only shared remarks belong in the per-room index. A preview from an
+/// invitation and a local send still awaiting delivery stay in the transcript.
+fn human_comments(cur : UiSnapshot, room_id : String) -> Array[ChatMessage] {
+  let out : Array[ChatMessage] = []
+  for m in room_messages(cur, room_id) {
+    if is_human_comment(m) { out.push(m) }
+  }
+  out
 }
 
 /// Approximate wrapped lines and whether the label may use a fallback font.
@@ -45,20 +72,40 @@ struct MessageHistory {
   mut data : Array[SaidRow]
 }
 
-fn message_columns(phone : Bool) -> MessageRows {
-  if phone { MessageRows::new(1) } else { MessageRows::new(2, gap=24.0) }
+let board_text_in : Double = 28.0
+let board_text_max : Double = 620.0
+
+fn board_space_before(r : SaidRow) -> Double {
+  if r.at_top { 0.0 } else { desktop_tokens::sp_24 }
 }
 
-fn MessageRows::add_message(self : MessageRows, key : Int64, r : SaidRow, h : Double) -> Unit {
-  if self.columns.length() == 1 {
-    self.add(key, 0, h, inset=mobile_space_before(r))
-  } else {
-    self.add_half(key, is_on_my_half(r.m), is_ai_message(r.m), h)
+fn MessageHistory::inset(self : MessageHistory, r : SaidRow) -> Double {
+  if self.phone { mobile_space_before(r) } else { board_space_before(r) }
+}
+
+/// A link preview and the actual first message have a shared view on the
+/// phone. The side list still refers to the message by its real key.
+fn MessageHistory::find(self : MessageHistory, page : Page, key : Int64) -> Option[MessageSlot] {
+  if self.rows.keys.get(key) is Some(s) { return Some(s) }
+  if self.rows.keys.get(by_link_key) is Some(s) && page.key_of(self.data[s.index].m) == key { return Some(s) }
+  None
+}
+
+/// Leave room above for the exchange that prompted a remark and below for
+/// its reply. Start a long remark near the top, clear of the edge fade.
+fn MessageHistory::seek_y(self : MessageHistory, s : MessageSlot, h : Double) -> Double {
+  let clear = if self.phone { mobile_tokens::sp_16 } else { board_text_in }
+  let room = h - (s.tall - s.inset)
+  let mut offset = room * 0.41
+  if s.index + 1 < self.rows.order.length() {
+    let after = self.rows.order[s.index + 1].tall
+    if room >= after + 2.0 * clear { offset = offset.min(room - after - clear) }
   }
+  self.rows.read_top(s) - offset.max(clear)
 }
 
-/// In-place edits keep their identity and column. Recompute only the affected
-/// suffix, letting the visible views replace estimates once laid out.
+/// In-place edits keep their identity and spacing. Re-estimate only the
+/// changed messages and let their views measure them when in sight.
 fn MessageHistory::edit(self : MessageHistory, page : Page, all : Array[SaidRow], estimate : (SaidRow) -> Double) -> Bool {
   if self.data.length() != all.length() { return false }
   let changed : Array[(Int64, Double)] = []
@@ -66,10 +113,7 @@ fn MessageHistory::edit(self : MessageHistory, page : Page, all : Array[SaidRow]
     let prev = self.data[i]
     if prev == r { continue }
     let key = page.row_key(r)
-    let moved = if self.phone { mobile_space_before(prev) != mobile_space_before(r) } else {
-      is_on_my_half(prev.m) != is_on_my_half(r.m) || is_ai_message(prev.m) != is_ai_message(r.m)
-    }
-    if self.rows.order[i].key != key || moved { return false }
+    if self.rows.order[i].key != key || self.inset(prev) != self.inset(r) { return false }
     changed.push((key, estimate(r)))
   }
   self.data = all
@@ -85,7 +129,7 @@ fn MessageHistory::update(self : MessageHistory, page : Page, now : MessageInput
   let cur = page.shown.v
   let first = if self.phone { words_of_link(cur, now.room) } else { "" }
   let height = if self.phone { mobile_estimator(now.date) } else { board_estimate }
-  let estimate = fn(r : SaidRow) { height(r, now.width) }
+  let estimate = fn(r : SaidRow) { height(r, now.width) + (if self.phone { 0.0 } else { board_space_before(r) }) }
   if page.appended.v == now.revision && !now.alone && !now.folded && first == "" && self.cursor.last_ms > 0L &&
     previous is Some(before) && MessageInputs::{ ..before, revision: before.revision + 1 } == now {
     let m = cur.messages[cur.messages.length() - 1]
@@ -94,7 +138,7 @@ fn MessageHistory::update(self : MessageHistory, page : Page, now : MessageInput
     let one = ChatMessage::{ ..m, who: m.who.among(people) }
     let r = said_rows([one], now.date.0, now.date.1, self.opened_ms, cursor=self.cursor)[0]
     self.data.push(r)
-    self.rows.add_message(page.row_key(r), r, estimate(r))
+    self.rows.add(page.row_key(r), estimate(r), inset=self.inset(r))
     return true
   }
   self.cursor = SaidCursor::new()
@@ -105,14 +149,14 @@ fn MessageHistory::update(self : MessageHistory, page : Page, now : MessageInput
   let reuse = previous is Some(last) && last.width == now.width && last.room == now.room
   if reuse && self.data == all { return false }
   if reuse && self.edit(page, all, estimate) { return true }
-  let next = message_columns(self.phone)
+  let next = MessageRows::new()
   for r in all {
     let key = page.row_key(r)
     let h = match self.rows.keys.get(key) {
       Some(s) if reuse && self.data[s.index] == r => s.tall
       _ => estimate(r)
     }
-    next.add_message(key, r, h)
+    next.add(key, h, inset=self.inset(r))
   }
   self.rows = next
   self.data = all
@@ -124,20 +168,22 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
   let phone = how is MessageLayout::Phone(_, _)
   let stands = match how { MessageLayout::Board(f) => f; _ => fn() { false } }
   let above = match how { MessageLayout::Phone(_, f) => f; _ => fn() { Some(board_history_inset) } }
-  let history = MessageHistory::{ phone, opened_ms: page.shown.v.now_ms, previous: None, cursor: SaidCursor::new(), rows: message_columns(phone), data: [] }
+  let history = MessageHistory::{ phone, opened_ms: page.shown.v.now_ms, previous: None, cursor: SaidCursor::new(), rows: MessageRows::new(), data: [] }
   let scroll = entry.scroll
   let layout = signals::signal(0)
   let y = fn() { scroll.drawn_now() - above().unwrap_or(0.0) }
-  // A phone fades its top edge. Ignore a sliver still disappearing there
-  // when choosing the first message the reader can see.
-  let anchor = fn() { if scroll.at_foot_now() { None } else { history.rows.anchor(y() + (if phone { mobile_tokens::sp_16 } else { 0.0 })) } }
+  // Ignore the faded edge on the phone. On desktop a bubble can still show
+  // its bottom inset and tail after the last line has gone out of sight.
+  let edge = if phone { mobile_tokens::sp_16 + mobile_tokens::sp_4 } else { 10.0 + 7.0 }
+  let anchor = fn() { if scroll.at_foot_now() { None } else { history.rows.anchor(y() + edge) } }
   let place = fn(was : Option[(Int64, Double)]) -> Unit {
     scroll.grew_above(history.rows.shift(was))
     layout.set(layout.untracked() + 1)
   }
   parent.reacts(fn() {
     let wide = match mid.laid_size_told() { Some(size) => size.0; None => mid.window_w() }
-    let w = if phone { wide - 2.0 * mobile_tokens::sp_16 } else { if wide / 2.0 - 56.0 > 620.0 { 620.0 } else { wide / 2.0 - 56.0 } }
+    let inner = wide - 2.0 * (if phone { mobile_tokens::sp_16 } else { board_text_in })
+    let w = if !phone && inner > board_text_max { board_text_max } else { inner }
     let alone = stands()
     MessageInputs::{ revision: page.rev.get(), date: page.day.get(), folded: folded.get(), alone, width: w, room: chat() }
   }, fn(now : MessageInputs) -> Unit {
@@ -149,7 +195,7 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
     if was is Some((key, _)) && next.keys.get(key) is None && old.keys.get(key) is Some(start) {
       for i in start.index..<old.order.length() {
         let s = old.order[i]
-        if next.keys.get(s.key) is Some(_) { return place(Some((s.key, s.read_top()))) }
+        if next.keys.get(s.key) is Some(_) { return place(Some((s.key, old.read_top(s)))) }
       }
     }
     place(was)
@@ -164,7 +210,7 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
   }, fn(inset : Option[Double]) -> Unit {
     if inset is Some(h) && saved.v is Some((key, offset)) {
       saved.v = None
-      if history.rows.keys.get(key) is Some(s) { scroll.put(s.read_top() + h - offset) }
+      if history.rows.keys.get(key) is Some(s) { scroll.put(history.rows.read_top(s) + h - offset) }
     }
   })
   parent.reacts(fn() {
@@ -187,68 +233,78 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
     if history.rows.measure(sizes.v) { place(was) }
     sizes.v = []
   }, at_start=false)
-  let mount = fn(col : view::View, index : Int) -> Unit {
+  // Mount the destination directly, even if it is thousands of messages
+  // away. Only after layout are the selected remark and its neighbours
+  // measured. Consume this request once, leaving subsequent scrolling alone.
+  parent.reacts(fn() { entry.pending.get() }, fn(request : Option[Int64]) -> Unit {
+    guard request is Some(key) else { return () }
+    let _ = parent.after_layout(fn() -> Unit {
+      if entry.pending.untracked() != request { return () }
+      entry.pending.set(None)
+      if entry.picked.untracked() != request { return () }
+      guard history.find(page, key) is Some(s) else { entry.picked.set(None); return () }
+      saved.v = None
+      let h = mid.laid_size().1
+      let to = history.seek_y(s, h) + above().unwrap_or(0.0)
+      // New measurements at the end can still change the scroll extent.
+      if to >= scroll.most() { scroll.put(scroll_pos_inf()) }
+      else if (scroll.drawn_now() - to).abs() < h && !ui::reduced_motion() { scroll.spring_to(to) }
+      else { scroll.put(to) }
+    })
+  })
+  let mount = fn(col : view::View) -> Unit {
     let range = col.memo(fn() -> (Int, Int, Int) {
       let rev = layout.get()
       let h = match mid.laid_size_told() { Some(size) => size.1; None => mid.window_h() }
-      let at = if scroll.at_foot_now() { history.rows.height() - h } else { y() }
-      let (start, end) = row_window(history.rows.columns[index], at, h)
+      let at = if entry.pending.get() is Some(key) && history.find(page, key) is Some(s) {
+        let want = history.seek_y(s, h)
+        let end = history.rows.height() - h
+        if want > end { end } else { want }
+      } else if scroll.at_foot_now() { history.rows.height() - h } else { y() }
+      let (start, end) = history.rows.window(at, h)
       (start, end, rev)
     })
-    if phone {
-      // A fast wheel can cross the entire buffer in one frame. Hold the
-      // overlapping edge of the old window while measuring the rows crossed,
-      // including those between the old edge and the new top of the screen.
-      let last = signals::ref_new((0, -1))
-      col.reacts(range, fn(now : (Int, Int, Int)) -> Unit {
-        let (start, end, rev) = now
-        let (i, previous_rev) = last.v
-        last.v = (start, rev)
-        crossing.v = None
-        if previous_rev == rev && start < i && i < end {
-          let edge = history.rows.columns[index][i]
-          if y() > 0.0 && y() < edge.top {
-            crossing.v = Some((edge.key, edge.read_top()))
-          }
+    // A fast wheel can cross the entire buffer in one frame. Hold the
+    // overlapping edge of the old window while measuring the rows crossed.
+    let last = signals::ref_new((0, -1))
+    col.reacts(range, fn(now : (Int, Int, Int)) -> Unit {
+      let (start, end, rev) = now
+      let (i, previous_rev) = last.v
+      last.v = (start, rev)
+      crossing.v = None
+      if previous_rev == rev && start < i && i < end && entry.pending.untracked() is None {
+        let edge = history.rows.order[i]
+        if y() > 0.0 && y() < history.rows.top(i) {
+          crossing.v = Some((edge.key, history.rows.read_top(edge)))
         }
-      })
-    }
-    // On the phone, leave rows in normal flow: the visible tail and the
-    // controls below it have their true positions even before measurement.
+      }
+    })
+    // Rows in normal flow keep the visible tail and the controls below it
+    // at their true positions even before the first measurement.
     let spacer = fn(before : Bool) -> Unit {
       let _ = col.box(fn(space : view::View) -> Unit {
         let _ = space.shrink(view::Live::Is(0.0)).height(view::Live::By(fn() {
           let (start, end, _) = range()
-          let lane = history.rows.columns[index]
-          let i = if before { start } else { end }
-          let at = if i < lane.length() { lane[i].top } else { history.rows.height() }
-          Some(if before { at } else { history.rows.height() - at })
+          Some(if before { history.rows.top(start) } else { history.rows.height() - history.rows.top(end) })
         }))
       })
     }
-    if phone { spacer(true) } else {
-      let _ = col.height(view::Live::By(fn() { layout.get(); Some(history.rows.height()) }))
-    }
+    spacer(true)
     col.each(
       fn() {
         let (start, end, _) = range()
-        let lane = history.rows.columns[index]
-        let out : Array[(Int64, SaidRow, Double)] = []
-        for i in start..<end {
-          let s = lane[i]
-          out.push((s.key, history.data[s.index], if phone { 0.0 } else { s.top }))
-        }
+        let out : Array[(Int64, SaidRow)] = []
+        for i in start..<end { out.push((history.rows.order[i].key, history.data[i])) }
         out
       },
-      fn(item : (Int64, SaidRow, Double)) { item.0 },
-      fn(v : view::View, item : signals::Signal[(Int64, SaidRow, Double)]) -> Unit {
+      fn(item : (Int64, SaidRow)) { item.0 },
+      fn(v : view::View, item : signals::Signal[(Int64, SaidRow)]) -> Unit {
         let _ = v.box(fn(slot : view::View) -> Unit {
+          let _ = slot.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
           if how is MessageLayout::Phone(goes, _) {
-            let _ = slot.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
             goes.moves(slot, GoesAs::Row)
           } else {
-            let _ = slot.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
-              .offset(view::Live::By(fn() { (0.0, item.get().2) }))
+            let _ = slot.padding(view::Live::By(fn() { (0.0, board_space_before(item.get().1), 0.0, 0.0) }))
           }
           slot.reacts(fn() { (slot.laid_size_told(), item.get().1) }, fn(now : (Option[(Double, Double)], SaidRow)) -> Unit {
             if now.0 is Some(s) {
@@ -262,16 +318,19 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
         })
       }, contents=true, at_once=true,
     )
-    if phone { spacer(false) }
+    spacer(false)
   }
-  if phone { return mount(parent, 0) }
-  let _ = both_halves(parent, fn(half : view::View, mine : Bool) -> Unit {
-    let _ = half.padding(view::Live::Is((28.0, 0.0, 28.0, 0.0)))
-    centred(half, 620.0, fn(col : view::View) { mount(col, if mine { 1 } else { 0 }) })
-    if mine {
-      centred(half, 620.0, fn(col : view::View) {
-        live_questions(col, true, page, fn() { if folded.get() || stands() { "" } else { chat() } })
-      })
-    }
+  if phone {
+    // Folding replaces the transcript. Do not animate the previous human
+    // positions through the replies that have just become visible.
+    return parent.switch_by(fn() { folded.get() }, fn(col : view::View, _fold : Bool) { mount(col) }, contents=true)
+  }
+  let _ = parent.box(fn(board : view::View) -> Unit {
+    let _ = board.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      .padding(view::Live::Is((board_text_in, 0.0, board_text_in, 0.0)))
+    centred(board, board_text_max, mount)
+    centred(board, board_text_max, fn(col : view::View) {
+      live_questions(col, true, page, fn() { if folded.get() || stands() { "" } else { chat() } })
+    })
   })
 }
