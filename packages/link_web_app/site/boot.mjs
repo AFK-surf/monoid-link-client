@@ -6,7 +6,7 @@ import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
 // These constants are supplied by build-dist for the selected language only.
-export function mount() {
+export function mount(pendingHash, request) {
   const shellLang = __LINK_LANG__;
   const i18n = __LINK_SHELL__;
   document.documentElement.lang = i18n.htmlLang;
@@ -21,13 +21,15 @@ export function mount() {
   const take = get("tab-take");
 
   function consumeLink() {
-    const hash = window.__mlPendingHash || location.hash.slice(1);
-    delete window.__mlPendingHash;
-    if (location.search || location.hash) history.replaceState(null, "", location.pathname);
+    const hash = location.hash.slice(1);
+    if (location.search || location.hash) {
+      try { history.replaceState(null, "", location.pathname); } catch {}
+    }
     return hash;
   }
 
-  let pendingHash = consumeLink();
+  // A new invitation pasted while loading takes precedence over the first.
+  pendingHash = consumeLink() || pendingHash;
   let askedForHash = false;
   let ready = false;
   let stopped = false;
@@ -101,6 +103,7 @@ export function mount() {
 
   function fatal() {
     if (!allowed()) return;
+    console.error("monoid.link: chat stopped");
     stop();
     chat?.fail();
     panel("reload", i18n.stoppedTitle, i18n.stoppedBody);
@@ -185,6 +188,7 @@ export function mount() {
       pendingHash = hash;
       if (boot.hidden) panel("opening", i18n.openingLink);
     } else {
+      chat.opening();
       post({ t: "open_hash", hash });
     }
   });
@@ -193,6 +197,8 @@ export function mount() {
     if (!allowed()) return;
     switch (kind) {
       case "ui": return chat.receive(JSON.parse(arg));
+      // Never forward runtime text. It can contain private data.
+      case "log_error": return console.warn("monoid.link: chat operation failed");
       case "store_get": return session.read();
       case "store_part": return session.part(arg);
       case "store_put": return session.write(arg);
@@ -221,7 +227,9 @@ export function mount() {
       case "link_open_pending": chat.opening(); return opening();
       case "link_open_error": return linkSlow();
       case "replace_root":
-        if (location.pathname !== "/") history.replaceState(history.state, "", "/");
+        if (location.pathname !== "/" || location.search || location.hash) {
+          try { history.replaceState(history.state, "", "/"); } catch {}
+        }
         return;
       case "copy_arm": return armClipboardPromise();
       case "copy_cancel": return cancelArmedCopy();
@@ -241,9 +249,8 @@ export function mount() {
 
   // Reuse the one request started by the scrubber. Do not clone the response
   // or read the stream twice. A retry gets a fresh request and the same textarea.
-  let request = window.__mlWasmRequest;
-  delete window.__mlWasmRequest;
   let loading = false;
+  let badModule = false;
   async function start() {
     if (loading || wire || !allowed()) return;
     loading = true;
@@ -251,18 +258,21 @@ export function mount() {
     else panel("");
     let module;
     try {
-      const response = await (request ?? fetch(new URL("link_web_app.wasm", import.meta.url), { credentials: "same-origin" }));
+      const response = await (request ?? fetch(new URL("link_web_app.wasm", import.meta.url), { credentials: "same-origin", cache: "reload" }));
       if (!response.ok) throw new Error("download failed");
       module = await (WebAssembly.compileStreaming && response.headers.get("Content-Type") === "application/wasm"
         ? WebAssembly.compileStreaming(response)
         : WebAssembly.compile(await response.arrayBuffer()));
     } catch (error) {
       if (!allowed()) return;
-      if (!globalThis.WebAssembly || error instanceof WebAssembly.CompileError) {
+      // A truncated or invalid cached response can also fail compilation.
+      // Let a supported browser try a fresh download before giving up.
+      if (!globalThis.WebAssembly || (badModule && error instanceof WebAssembly.CompileError)) {
         stop();
         chat.fail();
         panel("cannot", i18n.cannotOpenTitle, i18n.cannotOpenBody);
       } else {
+        if (error instanceof WebAssembly.CompileError) badModule = true;
         panel("retry", i18n.loadErrTitle, i18n.loadErrBody);
         if (pendingHash) app.setAttribute("inert", "");
       }
@@ -294,7 +304,10 @@ export function mount() {
     if (pendingHash) panel("opening", i18n.openingLink);
     chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, copy, joining: !!pendingHash });
     performance.mark("composer-mounted");
-    session = openSession({ post, onTaken, onFailure });
+    session = openSession({
+      post, onTaken, onFailure,
+      onEmpty: () => document.documentElement.classList.remove("starting"),
+    });
     start();
   } catch {
     fatal();

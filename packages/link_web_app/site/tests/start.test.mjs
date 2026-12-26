@@ -1,0 +1,59 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { browser } from "./chrome.mjs";
+
+test("the editor is ready before the example, and a returning chat skips it", async t => {
+  const { open, read, type, frame } = await browser(t);
+  await open(390);
+  await read(`(async () => {
+    const style = document.createElement("link");
+    style.rel = "stylesheet";
+    style.href = "/boot.css";
+    const done = new Promise(resolve => style.onload = resolve);
+    document.head.append(style);
+    await done;
+    window.shown = id => {
+      const el = document.getElementById(id);
+      return !!el.offsetWidth && getComputedStyle(el).visibility === "visible";
+    };
+    document.documentElement.classList.add("starting");
+  })()`);
+  assert.deepEqual(await read('["ime", "invite", "intro", "copy-ai"].map(shown)'), [true, false, false, false]);
+  await read('document.getElementById("ime").focus()');
+  await type("K");
+  await read('document.documentElement.classList.add("joining")');
+  assert.deepEqual(await read('["ime", "send"].map(shown)'), [false, false]);
+  await read(`(async () => {
+    document.documentElement.classList.remove("joining");
+    const { mountChat } = await import("/chat.mjs");
+    window.commands = [];
+    window.editor = document.getElementById("ime");
+    window.chat = mountChat({ root: document.getElementById("app"), composer: editor, lang: "zh",
+      copy: async () => true, send: cmd => commands.push(cmd) });
+  })()`);
+  assert.deepEqual(await read('[editor.value, shown("intro")]'), ["K", false]);
+  await read(`editor.value = "";
+    chat.receive({t:"HydrateChannel",a:[{channel_id:"a", peer_user_id:"other", peer_display_name:"Lin",
+      waits:false, people:[], can_send:true, over:{t:"GoesOn"}}]});
+    chat.receive({t:"GoOnWith",a:["a"]});
+    chat.ready()`);
+  await frame();
+  assert.deepEqual(await read('[shown("intro"), shown("more"), shown("ime")]'), [false, true, true]);
+  await read(`editor.value = "first 🏡" + String.fromCharCode(0xd83d) + "last";
+    editor.dispatchEvent(new Event("input"));
+    document.getElementById("send").click()`);
+  assert.equal(await read('commands.find(c => c.t === "SendMessage").a[2]'), "first 🏡�last");
+});
+
+test("a first visit can show the example before the chat core asks for storage", async t => {
+  const { open, read } = await browser(t);
+  await open(390);
+  assert.equal(await read(`(async () => {
+    const { openSession } = await import("/session.mjs");
+    const { promise, resolve, reject } = Promise.withResolvers();
+    const session = openSession({ onEmpty: () => resolve(true), post: reject, onFailure: reject, onTaken: reject });
+    const timer = setTimeout(() => resolve(false), 3000);
+    try { return await promise; }
+    finally { clearTimeout(timer); session.stop(); }
+  })()`), true);
+});

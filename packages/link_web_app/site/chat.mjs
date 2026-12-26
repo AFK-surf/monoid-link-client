@@ -159,9 +159,15 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     }
   }
 
+  // A browser selection can split a UTF-16 pair. Encode the remaining
+  // character as the same replacement the browser shows in the editor.
+  function userText(value) {
+    return value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+  }
+
   function compose() {
     const r = state.current;
-    const text = composer.value.trim();
+    const text = userText(composer.value.trim());
     if (!text || !writable(r) || state.composing || state.clearing || dialog.open || list.open || state.mode === "blocked") return;
     if (invitation(text)) {
       composer.value = "";
@@ -508,11 +514,16 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
 
   function historyLevel() {
     if (!mobile.matches || state.mode !== "ready" || state.traversing || location.hash) return;
-    const at = history.state?.mlChat || 0, next = depth();
-    for (let n = at + 1; n <= next; n++) history.pushState({ mlChat: n }, "");
-    if (next < at) {
-      state.traversing = true;
-      history.go(next - at);
+    try {
+      const at = history.state?.mlChat || 0, next = depth();
+      for (let n = at + 1; n <= next; n++) history.pushState({ mlChat: n }, "");
+      if (next < at) {
+        history.go(next - at);
+        state.traversing = true;
+      }
+    } catch {
+      // The visible back and close buttons still work without history access.
+      state.traversing = false;
     }
   }
 
@@ -668,7 +679,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
       if (save.disabled) return;
       save.disabled = true;
       state.save = save;
-      if (!command("SetDisplayName", field.value)) save.disabled = false;
+      if (!command("SetDisplayName", userText(field.value))) save.disabled = false;
     }, "primary");
     field.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) save.click(); };
     panel(w.name, field, element("p", w.visible, "hint"), save,
@@ -734,6 +745,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   function preview(text) {
     opening();
     state.preview = ++state.seq;
+    text = userText(text);
     if (state.mode === "ready") command("PreviewLink", state.preview, text);
     else state.paste = text;
   }
@@ -984,6 +996,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     const retry = state.mode === "blocked";
     state.mode = "ready";
     root.hidden = root.inert = false;
+    document.documentElement.classList.remove("starting");
     const fresh = state.fresh;
     const { hasRooms } = state;
     const busy = occupied();
@@ -1015,8 +1028,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     state.save = null;
     byId("dialog-close").disabled = false;
     state.people?.close();
-    dialog.close();
-    body.replaceChildren();
+    closePanel();
     list.close();
     root.hidden = root.inert = true;
     for (const r of state.rooms.values()) r.words = null;

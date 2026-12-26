@@ -1,7 +1,19 @@
 // Bundle as a synchronous, external head script. Start both requests in the
 // same turn, after removing the invitation, without waiting for the DOM.
-import "../web/wipe-hash.js";
 import { pickShellLang } from "./locale.mjs";
+
+// Only this closure retains the fragment and the in-flight response while
+// a module is loading or being retried. Never put either on window.
+let pendingHash = location.hash.slice(1);
+if (pendingHash) document.documentElement.classList.add("joining");
+if (location.hash || location.search) {
+  try { history.replaceState(null, "", location.pathname); } catch {}
+}
+
+// Share one fetch with the module. A preload can still cause WebKit to
+// request the core twice. The network error is handled when boot awaits it.
+let request = fetch(new URL("link_web_app.wasm", document.currentScript.src), { credentials: "same-origin" });
+request.catch(() => {});
 
 const lang = pickShellLang(navigator);
 const url = new URL("boot-" + lang + ".mjs", document.currentScript.src);
@@ -32,7 +44,9 @@ async function load() {
     return;
   }
   await parsed;
-  page.mount();
+  page.mount(pendingHash, request);
+  pendingHash = "";
+  request = null;
 }
 
 load();
