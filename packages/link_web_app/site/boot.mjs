@@ -6,7 +6,7 @@ import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
 // These constants are supplied by build-dist for the selected language only.
-export function mount(pendingHash, request) {
+export function mount(pendingHash, request, core) {
   const shellLang = __LINK_LANG__;
   const i18n = __LINK_SHELL__;
   document.documentElement.lang = i18n.htmlLang;
@@ -259,7 +259,7 @@ export function mount(pendingHash, request) {
     else panel("");
     let module;
     try {
-      const response = await (request ?? fetch(__LINK_WASM__, { credentials: "same-origin", cache: "reload" }));
+      const response = await (request ?? fetch(core, { credentials: "same-origin", cache: "reload" }));
       if (!response.ok) throw new Error("download failed");
       module = await (WebAssembly.compileStreaming && response.headers.get("Content-Type") === "application/wasm"
         ? WebAssembly.compileStreaming(response)

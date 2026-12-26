@@ -26,8 +26,8 @@
 //   --skip-cli         Dev only: leave the command line out (it is downloaded).
 //
 // Builds `link_web_app` for `wasm32`, runs pinned `wasm-opt` (`-Oz --enable-simd`),
-// minifies JS/MJS assets with pinned `esbuild --minify`, places the core and the UI under
-// their respective content hashes with brotli-11 `.br` sidecars, rewrites `index.html`
+// minifies JS/MJS assets with pinned `esbuild --minify`, places each immutable asset under
+// its own content hash with brotli-11 `.br` sidecars, rewrites `index.html`
 // and `join.html` to reference the UI, validates strict CSP hygiene, prints deterministic
 // sha256 digests, and optionally writes `--manifest`.
 //
@@ -154,7 +154,7 @@ function resolveEsbuild() {
   );
 }
 
-function assertStrictHtml(htmlPath, assetPrefix) {
+function assertStrictHtml(htmlPath, first, styleUrl) {
   const html = fs.readFileSync(htmlPath, "utf8");
   if (/<style\b/i.test(html)) {
     throw new Error(`Inline <style> is forbidden in ${path.basename(htmlPath)}`);
@@ -169,27 +169,21 @@ function assertStrictHtml(htmlPath, assetPrefix) {
     }
   }
   // The scrubber starts the request after removing the invitation from the address bar.
-  const first = `<script src="${assetPrefix}/wipe-hash.js">`;
   if (scripts[0]?.[0] !== first || scripts.filter(([tag]) => tag.includes("wipe-hash.js")).length !== 1 ||
       /<link\b[^>]*\bhref="[^"]+\.wasm"/i.test(html)) {
     throw new Error(`Expected one synchronous wipe-hash.js first and no Wasm preload in ${path.basename(htmlPath)}`);
   }
   // Start the editor stylesheet in parallel without making it block the
   // scrubber. Both tags must name the same immutable file on both routes.
-  const preload = html.indexOf(`<link rel="preload" href="${assetPrefix}/boot.css" as="style">`);
-  const style = html.indexOf(`<link rel="stylesheet" href="${assetPrefix}/boot.css">`);
+  const preload = html.indexOf(`<link rel="preload" href="${styleUrl}" as="style">`);
+  const style = html.indexOf(`<link rel="stylesheet" href="${styleUrl}">`);
   if (preload < 0 || preload >= html.indexOf(first) || style <= html.indexOf(first)) {
     throw new Error(`Expected boot.css preloaded before the scrubber and applied after it in ${path.basename(htmlPath)}`);
   }
 }
 
-function rewriteHtmlAssetRefs(html, assetPrefix) {
-  let out = html;
-  for (const name of UI_FILES) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    out = out.replace(new RegExp(`(href|src)="/${escaped}"`, "g"), `$1="${assetPrefix}/${name}"`);
-  }
-  return out;
+function shortHash(bytes) {
+  return crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 16);
 }
 
 function precompress(file) {
@@ -288,11 +282,7 @@ try {
   }
   console.log(`wasm_opt_version=${wasmOptVersion}`);
 
-  // Both the first request and a retry must use the exact bytes paired
-  // with this UI. The URL in the scripts also participates in buildHash.
   const core = fs.readFileSync(finalWasm);
-  const coreHash = crypto.createHash("sha256").update(core).digest("hex").slice(0, 16);
-  const coreUrl = `/assets/${coreHash}/${CORE}`;
   const module = new WebAssembly.Module(core);
   const dependencies = WebAssembly.Module.imports(module);
   const unexpected = dependencies.filter(i => i.module !== "web" || i.kind !== "function" || !i.name.startsWith("ml_web_"));
@@ -322,33 +312,24 @@ try {
     const shell = shellWords[lang];
     early[lang] = [shell.htmlLang, shell.openingLink, shell.loadErrTitle, shell.reload];
     bundle("boot.mjs", `boot-${lang}.mjs`, "esm", {
-      __LINK_WASM__: coreUrl, __LINK_LANG__: lang, __LINK_SHELL__: shell, __LINK_CHAT__: chatWords(lang),
+      __LINK_LANG__: lang, __LINK_SHELL__: shell, __LINK_CHAT__: chatWords(lang),
     });
   }
-  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_WASM__: coreUrl, __LINK_EARLY__: early });
+  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_EARLY__: early });
 
   fs.copyFileSync(path.join(here, "web", "favicon.svg"), path.join(stageDir, "favicon.svg"));
 
-  const buildHashObj = crypto.createHash("sha256");
-  for (const name of UI_FILES) {
-    const buf = fs.readFileSync(path.join(stageDir, name));
-    if ((name === "wipe-hash.js" || name.startsWith("boot-")) && !buf.includes(coreUrl)) {
-      throw new Error(`Missing core URL in ${name}`);
-    }
-    buildHashObj.update(name);
-    buildHashObj.update("\0");
-    buildHashObj.update(buf);
-    buildHashObj.update("\0");
-  }
-  const buildHash = buildHashObj.digest("hex").slice(0, 16);
-  const assetPrefix = `/assets/${buildHash}`;
-  console.log(`build_hash=${buildHash}`);
-
+  // The page pins one consistent set of assets. A new core, stylesheet
+  // or translation must not evict unchanged modules from the browser cache.
+  const urls = {};
+  const assets = [CORE, ...UI_FILES].map(name => {
+    const src = name === CORE ? finalWasm : path.join(stageDir, name);
+    const hash = shortHash(name === CORE ? core : fs.readFileSync(src));
+    const rel = `assets/${hash}/${name}`;
+    urls[name] = "/" + rel;
+    return { src, rel };
+  });
   fs.rmSync(outDir, { recursive: true, force: true });
-  const assets = [
-    { src: finalWasm, rel: coreUrl.slice(1) },
-    ...UI_FILES.map(name => ({ src: path.join(stageDir, name), rel: `assets/${buildHash}/${name}` })),
-  ];
   for (const { src, rel } of assets) {
     const dst = path.join(outDir, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -366,7 +347,16 @@ try {
   }
   const layout = fs.readFileSync(path.join(here, "site", "index.html"), "utf8");
   const app = fs.readFileSync(path.join(here, "site", "app.html"), "utf8");
-  const html = rewriteHtmlAssetRefs(layout.replace("<!-- composer -->", () => app), assetPrefix);
+  // Data attributes carry URLs without starting speculative downloads.
+  const modules = locales.map(lang => `data-boot-${lang.toLowerCase()}="${urls["boot-" + lang + ".mjs"]}"`);
+  const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${modules.join(" ")}>`;
+  const html = layout
+    .replace('<script src="/wipe-hash.js">', first)
+    .replaceAll('href="/boot.css"', `href="${urls["boot.css"]}"`)
+    .replace('href="/favicon.svg"', `href="${urls["favicon.svg"]}"`)
+    .replace("<!-- composer -->", () => app);
+  const buildHash = shortHash(html);
+  console.log(`build_hash=${buildHash}`);
   // The invitation preview has its own title, with the same description and assets.
   const title = /<title>[^<]*<\/title>/;
   if (!title.test(html) || !/<meta name="description" content="[^"]+">/.test(html)) {
@@ -376,7 +366,7 @@ try {
   for (const [page, contents] of [["index.html", html], ["join.html", invitation]]) {
     const file = path.join(outDir, page);
     fs.writeFileSync(file, contents);
-    assertStrictHtml(file, assetPrefix);
+    assertStrictHtml(file, first, urls["boot.css"]);
     precompress(file);
   }
 
