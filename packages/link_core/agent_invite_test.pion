@@ -1,0 +1,171 @@
+///| An AI's short invite: every slip in writing it down is found, its keys are its own, and the card opens for its holder
+///| alone and says nothing that an invite must not say. (`vectors/agent_invite_vectors.json` holds the bytes.)
+
+import "crypto"
+import "cbor"
+
+let ai_lin : String = "11111111-1111-4111-8111-111111111111"
+let ai_maya : String = "22222222-2222-4222-8222-222222222222"
+let ai_letters : String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+fn ai_ok[T](r : Result[T, CoreError], what : String) -> T {
+  match r { Ok(v) => v; Err(e) => panic(what + ": " + core_error_message(e)) }
+}
+
+///| `r` is refused, and for the reason meant.
+fn ai_no[T](r : Result[T, CoreError], why : String) -> Unit {
+  match r {
+    Ok(_) => panic("accepted, but should be refused: " + why)
+    Err(e) => assert(core_error_message(e).contains(why), "refused for another reason: " + core_error_message(e) + " / wanted: " + why)
+  }
+}
+
+fn ai_bytes(tag : Int) -> Bytes {
+  let mut b = Bytes::new(2)
+  b[0] = 0x33.to_byte()
+  b[1] = tag.to_byte()
+  crypto::sha256(b)
+}
+
+fn ai_keys(tag : Int) -> AgentInviteKeys {
+  ai_ok(derive_agent_invite_keys(ai_bytes(tag)), "keys")
+}
+
+fn ai_card() -> AgentCard {
+  AgentCard::{
+    channel_id: "55555555-5555-4555-8555-555555555555", link_id: "66666666-6666-4666-8666-666666666661",
+    creator_user_id: ai_lin, creator_root_id: ai_bytes(10), inviter_user_id: ai_maya, inviter_root_id: ai_bytes(11),
+    roster_seq: 7L, roster_head: ai_bytes(12), link_mode: LinkMode::Temporary, expires_at_ms: 1797869600000L,
+  }
+}
+
+let ai_nonce_len : Int = 24
+
+test "every slip in writing an invite down is found" {
+  let said = ai_ok(encode_agent_invite(ai_bytes(1)), "invite")
+  assert(said.length() == agent_invite_len && said.starts_with(token_prefix_v3), "53 characters")
+  assert(ai_ok(decode_agent_invite(said), "read back") == ai_bytes(1), "the secret")
+  let n = token_prefix_v3.length()
+  for at in n..<said.length() {
+    let (before, here, after) = (said.slice(0, at), said.slice(at, at + 1), said.slice(at + 1, said.length()))
+    for i in 0..<ai_letters.length() {
+      let other = ai_letters.slice(i, i + 1)
+      if other != here {
+        ai_no(decode_agent_invite(before + other + after), "checksum mismatch")
+      }
+    }
+    ai_no(decode_agent_invite(before + after), "must have 53 characters")
+    ai_no(decode_agent_invite(before + here + here + after), "must have 53 characters")
+    if at + 1 < said.length() && said.slice(at + 1, at + 2) != here {
+      ai_no(decode_agent_invite(before + said.slice(at + 1, at + 2) + here + said.slice(at + 2, said.length())), "checksum mismatch")
+    }
+  }
+  ai_no(decode_agent_invite(said + "\n"), "must have 53 characters")
+  ai_no(decode_agent_invite(said.slice(0, 52) + "="), "")
+  ai_no(decode_agent_invite("mlk2_" + said.slice(n, said.length())), "must start with mlk3_")
+  ai_no(decode_agent_invite(""), "must start with mlk3_")
+  ai_no(encode_agent_invite(Bytes::new(31)), "32 bytes")
+  // (nor does the older reader take it for one of its own)
+  assert(decode_chat_token_any(said) is Err(_), "mlk1_ and mlk2_ are something else")
+}
+
+test "each key of an invite is for one thing" {
+  let (k, other) = (ai_keys(1), ai_keys(2))
+  let all = [
+    ai_bytes(1), k.lookup_key, k.lookup_hash, k.card_key, k.sign_seed, k.pk_invite, k.redeem_key,
+    other.lookup_key, other.lookup_hash, other.card_key, other.sign_seed, other.pk_invite, other.redeem_key,
+    // The same secret in an older invite.
+    ai_ok(derive_redeem_key(ai_bytes(1)), "mlk1_"), ai_ok(derive_invite_seed(ai_bytes(1)), "mlk1_"),
+    ai_ok(derive_redeem_key_v2(ai_bytes(1), ai_bytes(11)), "mlk2_"), ai_ok(derive_invite_seed_v2(ai_bytes(1), ai_bytes(11)), "mlk2_"),
+  ]
+  for i in 0..<all.length() {
+    assert(all[i].length() == 32, "32 bytes")
+    for j in (i + 1)..<all.length() {
+      assert(all[i] != all[j], "keys " + i.to_string() + " and " + j.to_string() + " are the same")
+    }
+  }
+  assert(k.lookup_hash == crypto::sha256(k.lookup_key), "what the server stores of it")
+  ai_no(derive_agent_invite_keys(Bytes::new(33)), "32 bytes")
+}
+
+test "a card opens for the holder of its invite, whole and unchanged" {
+  let (k, card, nonce) = (ai_keys(1), ai_card(), ai_bytes(20).slice(0, ai_nonce_len))
+  let sealed = ai_ok(seal_agent_card(k, nonce, card), "seal")
+  assert(sealed.length() <= agent_card_sealed_max, "the server takes it")
+  match ai_ok(open_agent_card(k, sealed), "open") {
+    AgentCardContent::Invite(c) => {
+      assert(c.channel_id == card.channel_id && c.link_id == card.link_id, "which chat and link")
+      assert(c.creator_user_id == ai_lin && c.creator_root_id == card.creator_root_id, "who made the chat")
+      assert(c.inviter_user_id == ai_maya && c.inviter_root_id == card.inviter_root_id, "who let the AI in")
+      assert(c.roster_seq == 7L && c.roster_head == card.roster_head, "where its records stood")
+      assert(c.link_mode is LinkMode::Temporary && c.expires_at_ms == card.expires_at_ms, "until when")
+    }
+    AgentCardContent::Unsupported(_) => panic("this version")
+  }
+  for i in 0..<sealed.length() {
+    let mut bad = sealed.slice(0, sealed.length())
+    bad[i] = (bad[i].to_int() ^ 1).to_byte()
+    assert(open_agent_card(k, bad) is Err(CoreError::DecryptFailed), "byte " + i.to_string() + " changed")
+  }
+  assert(open_agent_card(ai_keys(2), sealed) is Err(CoreError::DecryptFailed), "another invite")
+  // Put under another invite's name.
+  assert(open_agent_card(AgentInviteKeys::{ ..k, lookup_hash: ai_keys(2).lookup_hash }, sealed) is Err(CoreError::DecryptFailed), "another place")
+  assert(open_agent_card(k, sealed.slice(0, sealed.length() - 1)) is Err(CoreError::DecryptFailed), "cut short")
+  ai_no(open_agent_card(k, Bytes::new(0)), "wrong length")
+  ai_no(open_agent_card(k, Bytes::new(39)), "wrong length")
+  ai_no(open_agent_card(k, Bytes::new(agent_card_sealed_max + 1)), "wrong length")
+  ai_no(seal_agent_card(k, Bytes::new(12), card), "24-byte nonce")
+}
+
+///| Whatever `pairs` say, sealed as a card.
+fn ai_sealed(k : AgentInviteKeys, pairs : Array[(cbor::CborValue, cbor::CborValue)]) -> Bytes {
+  let pt = ai_ok(encode_cbor_det(cbor::CborValue::Map(pairs)), "cbor")
+  ai_ok(join_seal(k.card_key, ai_bytes(21).slice(0, ai_nonce_len), ai_ok(agent_card_aad(k.lookup_hash), "aad"), pt), "seal")
+}
+
+///| The fields of `card`, with `value` for `key`; without one, `key` is left out.
+fn ai_fields(card : AgentCard, key : String, value : Option[cbor::CborValue]) -> Array[(cbor::CborValue, cbor::CborValue)] {
+  let out : Array[(cbor::CborValue, cbor::CborValue)] = []
+  for p in ai_ok(decode_cbor_map_det(ai_ok(agent_card_to_cbor_bytes(card), "cbor")), "fields") {
+    match p.0 {
+      cbor::CborValue::Text(k) if k == key => ()
+      _ => out.push(p)
+    }
+  }
+  match value { Some(v) => out.push(kv(key, v)); None => () }
+  out
+}
+
+test "what an invite must not say is refused when it is sealed and when it is opened" {
+  let (k, card, nonce) = (ai_keys(1), ai_card(), ai_bytes(22).slice(0, ai_nonce_len))
+  let seal = fn(c : AgentCard) -> Result[Bytes, CoreError] { seal_agent_card(k, nonce, c) }
+  let forever = AgentCard::{ ..card, link_mode: LinkMode::Persistent, expires_at_ms: 0L }
+  assert(seal(forever) is Ok(_), "for good, without an end")
+  let until = AgentCard::{ ..forever, expires_at_ms: 1797869600000L }
+  assert(open_agent_card(k, ai_ok(seal(until), "for good, until a day")) is Ok(AgentCardContent::Invite(c)) && c.link_mode is LinkMode::Persistent && c.expires_at_ms == 1797869600000L, "for good, until a day")
+  ai_no(seal(AgentCard::{ ..card, expires_at_ms: 0L }), "does not fit its link_mode")
+  ai_no(seal(AgentCard::{ ..card, expires_at_ms: -1L }), "does not fit its link_mode")
+  ai_no(seal(AgentCard::{ ..forever, expires_at_ms: -1L }), "does not fit its link_mode")
+  ai_no(seal(AgentCard::{ ..card, roster_seq: -1L }), "roster_seq")
+  ai_no(seal(AgentCard::{ ..card, creator_root_id: zero_32() }), "nonzero")
+  ai_no(seal(AgentCard::{ ..card, inviter_root_id: zero_32() }), "nonzero")
+  ai_no(seal(AgentCard::{ ..card, roster_head: Bytes::new(31) }), "32 bytes")
+  ai_no(seal(AgentCard::{ ..card, link_id: "a link" }), "")
+
+  let open = fn(key : String, value : Option[cbor::CborValue]) -> Result[AgentCardContent, CoreError] { open_agent_card(k, ai_sealed(k, ai_fields(card, key, value))) }
+  assert(open("roster_seq", Some(cbor_i64(8L))) is Ok(AgentCardContent::Invite(c)) && c.roster_seq == 8L, "(the way the others are made)")
+  ai_no(open("expires_at_ms", Some(cbor_i64(0L))), "does not fit its link_mode")
+  ai_no(open("expires_at_ms", Some(cbor_i64(-1L))), "does not fit its link_mode")
+  ai_no(open("link_mode", Some(cbor::CborValue::Text("for a while"))), "")
+  ai_no(open("roster_seq", Some(cbor_i64(-1L))), "roster_seq")
+  ai_no(open("creator_root_id", Some(cbor::CborValue::Bytes(zero_32()))), "nonzero")
+  ai_no(open("inviter_root_id", Some(cbor::CborValue::Bytes(Bytes::new(16)))), "32 bytes")
+  ai_no(open("channel_id", Some(cbor::CborValue::Bytes(Bytes::new(15)))), "channel_id")
+  ai_no(open("roster_head", None), "key count")
+  ai_no(open("budget", Some(cbor_i64(3L))), "key count")
+  assert(open("v", Some(cbor_i64(4L))) is Ok(AgentCardContent::Unsupported(4L)), "a later version says which")
+  assert(open_agent_card(k, ai_sealed(k, [kv("v", cbor_i64(4L)), kv("anything", cbor_i64(1L))])) is Ok(AgentCardContent::Unsupported(4L)), "whatever else it says")
+  for v in [2L, 0L, -1L] {
+    ai_no(open("v", Some(cbor_i64(v))), "unsupported agent card version")
+  }
+}

@@ -1,0 +1,189 @@
+///| Short invites for an AI (`mlk3_` and 48 characters): a secret `S` and a checksum of it. An AI writes its invite down
+///| character by character, and of the 191 or 233 of `mlk1_` and `mlk2_` it now and then gets one wrong. Here the checksum
+///| finds that before anything is asked of the server, and everything else an invite pins stands in a sealed card.
+///|
+///| The server stores `SHA256(lookup_key)`, `SHA256(redeem_key)`, `pk_invite` and the sealed card. It never sees `S`,
+///| `card_key` or `sign_seed`. It can withhold the card or give an old one, and cannot make or change one.
+
+import "crypto"
+import "cbor"
+
+pub let token_prefix_v3 : String = "mlk3_"
+///| `mlk3_` and the 48 characters of `S(32) || checksum(4)`.
+pub let agent_invite_len : Int = 53
+pub let tag_agent_invite_check : String = "monoid.link/mlk3/chk/v1\u{0000}"
+pub let tag_agent_invite_lookup : String = "monoid.link/mlk3/lookup/v1"
+pub let tag_agent_invite_card_key : String = "monoid.link/mlk3/card-key/v1"
+pub let tag_agent_invite_card : String = "monoid.link/mlk3/card-aad/v1\u{0000}"
+pub let tag_agent_invite_sign : String = "monoid.link/mlk3/invite-sign/v1"
+pub let tag_agent_invite_redeem : String = "monoid.link/mlk3/redeem/v1"
+pub let agent_card_v3 : Int64 = 3L
+///| What the server takes of a card: `nonce(24) || ciphertext || tag(16)`.
+pub let agent_card_sealed_max : Int = 4096
+
+///| Everything a holder of the invite derives from `S`.
+pub struct AgentInviteKeys {
+  pub lookup_key : Bytes
+  ///| What the server stores of `lookup_key`, and what binds the card to it.
+  pub lookup_hash : Bytes
+  pub mut card_key : Bytes
+  pub mut sign_seed : Bytes
+  pub pk_invite : Bytes
+  pub mut redeem_key : Bytes
+}
+
+///| What an invite pins, readable only with it: which chat and link, who made the chat, who let the AI in, and where the
+///| chat's signed records stood. It is what `mlk2_` carries itself.
+pub struct AgentCard {
+  pub channel_id : String
+  pub link_id : String
+  pub creator_user_id : String
+  pub creator_root_id : Bytes
+  pub inviter_user_id : String
+  pub inviter_root_id : Bytes
+  pub roster_seq : Int64
+  pub roster_head : Bytes
+  pub link_mode : LinkMode
+  ///| When the AI has to leave; `0` for never, which only `Persistent` may say.
+  pub expires_at_ms : Int64
+}
+
+pub enum AgentCardContent {
+  Invite(AgentCard)
+  ///| Sealed correctly, but of a later version than this client knows: ask for an update.
+  Unsupported(Int64)
+}
+
+fn agent_invite_checksum(secret : Bytes) -> Bytes {
+  crypto::sha256(concat2(tag_agent_invite_check.to_bytes(), secret)).slice(0, 4)
+}
+
+pub fn encode_agent_invite(secret : Bytes) -> Result[String, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("invite secret must be 32 bytes"))
+  }
+  let mut raw = concat2(secret, agent_invite_checksum(secret))
+  let said = token_prefix_v3 + b64url_encode(raw)
+  wipe_bytes(mut raw)
+  Ok(said)
+}
+
+///| The secret of an invite. Any slip in writing it down is an error here: a wrong length or character, and, but for one in
+///| four billion, a wrong checksum.
+pub fn decode_agent_invite(said : String) -> Result[Bytes, CoreError] {
+  let n = token_prefix_v3.length()
+  if said.length() < n || said.slice(0, n) != token_prefix_v3 {
+    return Err(CoreError::InvalidEncoding("token must start with mlk3_"))
+  }
+  if said.length() != agent_invite_len {
+    return Err(CoreError::InvalidLength("invite must have 53 characters"))
+  }
+  let mut raw = match b64url_decode(said.slice(n, said.length())) {
+    Ok(b) => b
+    Err(m) => return Err(CoreError::InvalidEncoding(m))
+  }
+  let secret = raw.slice(0, 32)
+  let right = ct_bytes_eq(raw.slice(32, 36), agent_invite_checksum(secret))
+  wipe_bytes(mut raw)
+  if right { Ok(secret) } else { Err(CoreError::InvalidEncoding("invite checksum mismatch")) }
+}
+
+pub fn derive_agent_invite_keys(secret : Bytes) -> Result[AgentInviteKeys, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("invite secret must be 32 bytes"))
+  }
+  let seed = join_hkdf(secret, tag_agent_invite_sign.to_bytes())?
+  let pk = match crypto::ed25519_public_key(seed) {
+    Ok(p) => p
+    Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+  let lookup_key = join_hkdf(secret, tag_agent_invite_lookup.to_bytes())?
+  Ok(AgentInviteKeys::{
+    lookup_key,
+    lookup_hash: crypto::sha256(lookup_key),
+    card_key: join_hkdf(secret, tag_agent_invite_card_key.to_bytes())?,
+    sign_seed: seed,
+    pk_invite: pk,
+    redeem_key: join_hkdf(secret, tag_agent_invite_redeem.to_bytes())?,
+  })
+}
+
+fn check_agent_card(c : AgentCard) -> Result[Unit, CoreError] {
+  if c.creator_root_id.length() != 32 || c.inviter_root_id.length() != 32 || c.roster_head.length() != 32 {
+    return Err(CoreError::InvalidLength("agent card hash or root must be 32 bytes"))
+  }
+  if is_all_zero(c.creator_root_id) || is_all_zero(c.inviter_root_id) {
+    return Err(CoreError::InvalidInput("agent card root must be nonzero"))
+  }
+  if c.roster_seq < 0L {
+    return Err(CoreError::InvalidInput("agent card roster_seq must be >= 0"))
+  }
+  match c.link_mode {
+    LinkMode::Temporary if c.expires_at_ms > 0L => Ok(())
+    LinkMode::Persistent if c.expires_at_ms >= 0L => Ok(())
+    _ => Err(CoreError::InvalidInput("agent card expires_at_ms does not fit its link_mode"))
+  }
+}
+
+///| Deterministic CBOR of a card.
+pub fn agent_card_to_cbor_bytes(c : AgentCard) -> Result[Bytes, CoreError] {
+  check_agent_card(c)?
+  encode_cbor_det(cbor::CborValue::Map([
+    kv("v", cbor_i64(agent_card_v3)),
+    kv_uuid("channel_id", c.channel_id)?,
+    kv_uuid("link_id", c.link_id)?,
+    kv_uuid("creator_user_id", c.creator_user_id)?,
+    kv("creator_root_id", cbor::CborValue::Bytes(c.creator_root_id)),
+    kv_uuid("inviter_user_id", c.inviter_user_id)?,
+    kv("inviter_root_id", cbor::CborValue::Bytes(c.inviter_root_id)),
+    kv("roster_seq", cbor_i64(c.roster_seq)),
+    kv("roster_head", cbor::CborValue::Bytes(c.roster_head)),
+    kv("link_mode", cbor::CborValue::Text(c.link_mode.as_str())),
+    kv("expires_at_ms", cbor_i64(c.expires_at_ms)),
+  ]))
+}
+
+fn agent_card_aad(lookup_hash : Bytes) -> Result[Bytes, CoreError] {
+  if lookup_hash.length() != 32 {
+    return Err(CoreError::InvalidLength("lookup_hash must be 32 bytes"))
+  }
+  Ok(concat2(tag_agent_invite_card.to_bytes(), lookup_hash))
+}
+
+///| Seal a card. `nonce_24b` is fresh for each.
+pub fn seal_agent_card(keys : AgentInviteKeys, nonce_24b : Bytes, card : AgentCard) -> Result[Bytes, CoreError] {
+  join_seal(keys.card_key, nonce_24b, agent_card_aad(keys.lookup_hash)?, agent_card_to_cbor_bytes(card)?)
+}
+
+pub fn open_agent_card(keys : AgentInviteKeys, sealed : Bytes) -> Result[AgentCardContent, CoreError] {
+  if sealed.length() < 24 + 16 || sealed.length() > agent_card_sealed_max {
+    return Err(CoreError::InvalidLength("sealed agent card has the wrong length"))
+  }
+  let pt = join_open(keys.card_key, agent_card_aad(keys.lookup_hash)?, sealed, sealed.length())?
+  let pairs = decode_cbor_map_det(pt)?
+  let v = cbor_req_i64(pairs, "v")?
+  if v > agent_card_v3 {
+    return Ok(AgentCardContent::Unsupported(v))
+  }
+  if v < agent_card_v3 {
+    return Err(CoreError::InvalidInput("unsupported agent card version"))
+  }
+  cbor_require_exact_keys(pairs, [
+    "v", "channel_id", "link_id", "creator_user_id", "creator_root_id", "inviter_user_id", "inviter_root_id", "roster_seq",
+    "roster_head", "link_mode", "expires_at_ms",
+  ])?
+  let card = AgentCard::{
+    channel_id: cbor_req_uuid(pairs, "channel_id")?,
+    link_id: cbor_req_uuid(pairs, "link_id")?,
+    creator_user_id: cbor_req_uuid(pairs, "creator_user_id")?,
+    creator_root_id: cbor_req_bytes(pairs, "creator_root_id")?,
+    inviter_user_id: cbor_req_uuid(pairs, "inviter_user_id")?,
+    inviter_root_id: cbor_req_bytes(pairs, "inviter_root_id")?,
+    roster_seq: cbor_req_i64(pairs, "roster_seq")?,
+    roster_head: cbor_req_bytes(pairs, "roster_head")?,
+    link_mode: LinkMode::parse(cbor_req_text(pairs, "link_mode")?)?,
+    expires_at_ms: cbor_req_i64(pairs, "expires_at_ms")?,
+  }
+  check_agent_card(card)?
+  Ok(AgentCardContent::Invite(card))
+}
