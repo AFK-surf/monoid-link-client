@@ -1968,3 +1968,161 @@ test "suite2b reconcile fast path skips lock when no pending and tolerates conte
   let _ = fs::close(w, lf)
   let _ = fs::remove_all(w, home)
 }
+
+
+test "suite2b self-sealed sibling boxes skip redundant backfill until sibling rekeys again" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(340)
+  let cid = ao_uuid(341)
+  let d_a = ao_uuid(342)
+  let d_b = ao_uuid(343)
+  let d_c = ao_uuid(344)
+
+  let sk_a = crypto::sha256("s2b-ss-a-s".to_bytes())
+  let pk_a = match crypto::ed25519_public_key(sk_a) { Ok(p) => p; Err(_) => panic("pk_a") }
+  let (sk_ab, pk_ab) = s2b_xwing_pk("s2b-ss-a-b")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-ss-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-ss-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (_, pk_bk) = s2b_xwing_pk("s2b-ss-bk")
+  let (dev_a, root_id, h0, e0) = make_signed_test_genesis_entry(uid, d_a, sk_a, pk_a, pk_ab, pk_p256, pk_rec, pk_bk, t0)
+
+  let sk_b = crypto::sha256("s2b-ss-b-s".to_bytes())
+  let pk_b = match crypto::ed25519_public_key(sk_b) { Ok(p) => p; Err(_) => panic("pk_b") }
+  let (_, pk_b_old) = s2b_x25519_pk("s2b-ss-b-old")
+  let (_, pk_b_new1) = s2b_xwing_pk("s2b-ss-b-new1")
+  let (_, pk_b_new2) = s2b_xwing_pk("s2b-ss-b-new2")
+  let sk_c = crypto::sha256("s2b-ss-c-s".to_bytes())
+  let pk_c = match crypto::ed25519_public_key(sk_c) { Ok(p) => p; Err(_) => panic("pk_c") }
+  let (_, pk_c_box) = s2b_xwing_pk("s2b-ss-c-b")
+
+  let dev_b_old = PersonDevice::{ ..dev_a, device_id: d_b, label: "Phone", pk_device_sign: pk_b, pk_device_box: pk_b_old }
+  let dev_b_new1 = PersonDevice::{ ..dev_b_old, pk_device_box: pk_b_new1 }
+  let dev_b_new2 = PersonDevice::{ ..dev_b_old, pk_device_box: pk_b_new2 }
+  let dev_c = PersonDevice::{ ..dev_a, device_id: d_c, label: "Tablet", pk_device_sign: pk_c, pk_device_box: pk_c_box }
+
+  let (h1, e1) = s2b_make_entry(root_id, 1L, h0, "device.add", Some(dev_b_old), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 1L)
+  let (h2, e2) = s2b_make_entry(root_id, 2L, h1, "device.rekey", Some(dev_b_new1), "", Bytes::new(0), Bytes::new(0), "device", d_b, sk_b, t0 + 2L)
+  let (h3, e3) = s2b_make_entry(root_id, 3L, h2, "device.add", Some(dev_c), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 3L)
+  let (_, e4) = s2b_make_entry(root_id, 4L, h3, "device.rekey", Some(dev_b_new2), "", Bytes::new(0), Bytes::new(0), "device", d_b, sk_b, t0 + 4L)
+  let kc1 = ao_ok(verify_person_keychain_native([e0, e1, e2, e3], b64url_encode(root_id)))
+  let kc2 = ao_ok(verify_person_keychain_native([e0, e1, e2, e3, e4], b64url_encode(root_id)))
+
+  let dummy_core = link_core::RosterState::{
+    channel_id: cid, channel_kind: link_core::ChannelKind::Chat, roster_seq: 0L, head_hash: zeros(32),
+    current_epoch: 2L, creator_root_id: root_id,
+    members: [link_core::RosterMember::{ user_id: uid, root_id: root_id }],
+    member_history: [link_core::RosterMemberHistory::{ user_id: uid, root_id: root_id, added_epoch: 1L, removed_epoch: None }],
+    app_binding: None, agents: [], epoch_commits: [], member_keychain_seqs: [], join_link: None,
+  }
+  let vr1 = VerifiedRoster::{
+    core_roster: dummy_core, member_keychains: [(uid, kc1)], roster_seq: 0L, head_hash: zeros(32),
+    current_epoch: 2L, creator_root_id: root_id, channel_kind: "chat", member_user_ids: [uid],
+    member_epochs: [(uid, 1L, 0L)], member_add_anchors: [], member_chains: [], entry_hashes: [], moves: [],
+    epoch_commits: [], member_keychain_seqs: [], active_agents: [], known_agents: [],
+    app_binding_id: "", app_pk_sign: None, app_pk_box: None, min_suite: 2,
+  }
+  let vr2 = VerifiedRoster::{ ..vr1, member_keychains: [(uid, kc2)] }
+
+  // Case A: helper selects only rekeyed suite-2 sibling B sealed with suite 2 (not self A, not fresh C, not suite-1).
+  let k1 = crypto::sha256("s2b-ss-k1".to_bytes())
+  let k2 = crypto::sha256("s2b-ss-k2".to_bytes())
+  let ep1_boxes = match seal_epoch_boxes_for_users_native(w, cid, 1L, k1, [(uid, kc1)], "", [], [], link_core::suite_id_v2) {
+    Ok(b) => b
+    Err(e) => panic(e.log_message())
+  }
+  let stale_boxes : Array[json::Json] = [json::Json::obj([("recipient_id", json::Json::str("dev:" + d_a)), ("suite_id", json::Json::int(2L))])]
+  let v1_only_boxes : Array[json::Json] = [json::Json::obj([("recipient_id", json::Json::str("dev:" + d_b)), ("suite_id", json::Json::int(1L))])]
+  debug_assert(own_sealed_sibling_done_keys_native(cid, d_a, kc1, stale_boxes).length() == 0, "stale boxes without sibling must return empty")
+  debug_assert(own_sealed_sibling_done_keys_native(cid, d_a, kc1, v1_only_boxes).length() == 0, "suite-1 box must not mark suite-2 backfill done")
+  let done_keys_ep1 = own_sealed_sibling_done_keys_native(cid, d_a, kc1, ep1_boxes)
+  let dk_b1 = backfill_done_key_native(cid, d_b, pk_b_new1)
+  debug_assert(done_keys_ep1.length() == 1 && done_keys_ep1[0] == dk_b1, "only rekeyed sibling B selected")
+
+  let home = "/tmp/mlk-s2b-ss-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: "" }
+  seed_local_test_account(w, home, url, uid, dev_a, root_id, h3, sk_a, sk_ab, pk_rec, pk_bk, t0)
+  let id_a = match load_json_state_checked(w, home, "identity") { Ok(Some(j)) => j; _ => panic("id_a") }
+  let post_events : Mutex[Array[String]] = Mutex::new([])
+  let failed_cids : Mutex[Array[String]] = Mutex::new([])
+  let ch_mode = AtomicInt::new(0)
+  let kc_json_str = json_stringify_or_empty(json::Json::obj([
+    ("root_id", json::Json::str(b64url_encode(root_id))),
+    ("entries", json::Json::arr([e0, e1, e2, e3])),
+  ]))
+  let cid_path = "/api/v1/channels/" + cid + "/epochs/boxes"
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "GET" && target.contains("/keychain") {
+          mock_http_reply(w, cfd, 200, kc_json_str)
+        } else if method == "POST" && target == "/api/v1/channels" {
+          if ch_mode.load() == 0 {
+            let req_j = json::parse(body).unwrap_or(json::Json::null())
+            let fcid = req_j.get_str("channel_id").unwrap_or("")
+            failed_cids.with_lock(fn(v : Array[String]) -> Unit { v.push(fcid) })
+            mock_http_reply(w, cfd, 500, "{\"error\":\"boom\"}")
+          } else {
+            mock_http_reply(w, cfd, 200, "{\"ok\":true}")
+          }
+        } else if method == "POST" && target.ends_with("/epochs/boxes") {
+          let req_j = json::parse(body).unwrap_or(json::Json::null())
+          let boxes = req_j.get_array("boxes").unwrap_or([])
+          let mut tag = target + ":"
+          for bi in 0..<boxes.length() {
+            if bi > 0 { tag = tag + "," }
+            tag = tag + boxes[bi].get_i64("epoch_id").unwrap_or(0L).to_string()
+          }
+          post_events.with_lock(fn(v : Array[String]) -> Unit { v.push(tag) })
+          let resp_cid = if target == cid_path { cid } else { "unexpected" }
+          mock_http_reply(w, cfd, 200, "{\"channel_id\":\"" + resp_cid + "\",\"written\":" + boxes.length().to_string() + ",\"current_epoch\":2}")
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    // Case B: ep1 marked self-sealed -> backfill POSTs only ep2 (skips ep1).
+    mark_backfill_done_keys_for_epoch_native(w, home, done_keys_ep1, 1L)
+    backfill_sibling_devices_for_channel_native(w, cfg, cid, uid, root_id, Some(id_a), vr1, 2L, [(1L, k1), (2L, k2)], None)
+    let mut evs : Array[String] = []
+    post_events.with_lock(fn(v : Array[String]) -> Unit { for x in v { evs.push(x) } })
+    debug_assert(evs == [cid_path + ":2"], "self-sealed ep1 skipped, unsealed ep2 backfilled")
+
+    // Case C: sibling B rekeys to pk_b_new2 -> backfill POSTs BOTH ep1 and ep2 to the new key.
+    backfill_sibling_devices_for_channel_native(w, cfg, cid, uid, root_id, Some(id_a), vr2, 2L, [(1L, k1), (2L, k2)], None)
+    evs = []
+    post_events.with_lock(fn(v : Array[String]) -> Unit { for x in v { evs.push(x) } })
+    debug_assert(evs == [cid_path + ":2", cid_path + ":1,2"], "rekeyed sibling key receives both ep1 and ep2")
+
+    // Case D: make_chat_native 500 does NOT mark ep1 done; 200 DOES mark ep1 done so backfill sends 0 POSTs.
+    ch_mode.store(0)
+    debug_assert(make_chat_native(w, cfg, "fail-chat", "persistent", 0L).is_err(), "500 make_chat fails")
+    let mut fail_cid = ""
+    failed_cids.with_lock(fn(v : Array[String]) -> Unit { if v.length() > 0 { fail_cid = v[0] } })
+    debug_assert(fail_cid.length() > 0 && !backfill_epoch_is_done_native(w, home, backfill_done_key_native(fail_cid, d_b, pk_b_new1), 1L), "failed make_chat must not mark ep1 done")
+    ch_mode.store(1)
+    let made_cid = ao_ok(make_chat_native(w, cfg, "ok-chat", "persistent", 0L))
+    let made_dk = backfill_done_key_native(made_cid, d_b, pk_b_new1)
+    debug_assert(backfill_epoch_is_done_native(w, home, made_dk, 1L), "accepted make_chat marks ep1 done for sibling B")
+    let vr_made = VerifiedRoster::{ ..vr1, core_roster: link_core::RosterState::{ ..vr1.core_roster, channel_id: made_cid, current_epoch: 1L }, current_epoch: 1L }
+    backfill_sibling_devices_for_channel_native(w, cfg, made_cid, uid, root_id, Some(id_a), vr_made, 1L, [(1L, k1)], None)
+    evs = []
+    post_events.with_lock(fn(v : Array[String]) -> Unit { for x in v { evs.push(x) } })
+    debug_assert(evs == [cid_path + ":2", cid_path + ":1,2"], "make_chat channel_dirty triggers 0 backfill POSTs for ep1")
+
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
