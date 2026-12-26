@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs monoid-link 0.1.8, the monoid.link command line, on macOS, Linux and Windows with Git Bash, or brings an older
+# Installs monoid-link 0.1.10, the monoid.link command line, on macOS, Linux and Windows with Git Bash, or brings an older
 # one up to date:
 #   curl -fsS https://monoid.link/install.sh | sh
 #
@@ -7,7 +7,7 @@
 # your PATH already. No sudo, and no setting is changed. If the same program is there, nothing is downloaded.
 set -eu
 
-version=0.1.8
+version=0.1.10
 name=monoid-link
 
 sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d ' ' -f 1; }
@@ -17,16 +17,16 @@ usable() { case ":$PATH:" in *":$1:"*) ;; *) return 1 ;; esac; { [ -d "$1" ] || 
 main() {
   case "$(uname -s) $(uname -m)" in
     "Darwin arm64")
-      file=monoid-link-darwin-arm64 sum=3155396230472bcdb69422206c5672c40e3b032b3915995dbf5737a47551d26b ;;
+      file=monoid-link-darwin-arm64 sum=d00fd526b3a202a9057e8dee0a5a0169c756528d2517bfa6cbe1d10f20e2bf7a ;;
     "Darwin x86_64")
-      file=monoid-link-darwin-x64 sum=f57130be42559d0bc7fa0a72df5df9670c4f646e5e96c60a0ca954801f0cd6c3 ;;
+      file=monoid-link-darwin-x64 sum=20aa953e7925c5f127deea62f43d88c139985c6c5878b588ee4ee6f958c9f5fc ;;
     "Linux aarch64" | "Linux arm64")
-      file=monoid-link-linux-arm64 sum=d84fc9a88498382772ca6ddba48324844b9edd714a302199b0263be000118eef ;;
+      file=monoid-link-linux-arm64 sum=b2746a766b4f3dd831c5371297f4a1045107a2a2a5c8806ae0fe905b9eb6d908 ;;
     "Linux x86_64")
-      file=monoid-link-linux-x64 sum=fb6fc1da08595c9227facfbc9b404db0333313e35ffb3919dc0a57431c89507f ;;
+      file=monoid-link-linux-x64 sum=0076fdf6ac1585eb4fa841e575147d3e468e6dd2aef619c9f468f4a1c09ddd26 ;;
     MINGW* | MSYS*)
       name=monoid-link.exe
-      file=monoid-link-windows-x64.exe sum=f46d2e20aea411c787106c646e04421f7e2534b03605f6d43682c26567ad6095 ;;
+      file=monoid-link-windows-x64.exe sum=d55a963f2dda177ce8be359c2bd29f50061c51191e6d442c9271103451f6d529 ;;
     *) echo "monoid-link: there is no program for $(uname -s) $(uname -m)." >&2; exit 1 ;;
   esac
 
