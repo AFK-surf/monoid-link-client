@@ -27,9 +27,9 @@
 //   --skip-cli         Dev only: leave the command line out (it is downloaded).
 //
 // Builds `link_web_app` for `wasm32`, runs pinned `wasm-opt` (`-Oz --enable-simd`),
-// minifies JS/MJS assets with pinned `esbuild --minify`, places all immutable assets under
-// `assets/<buildHash>/` with brotli-11 `.br` sidecars, rewrites `index.html` and `join.html`
-// to reference `/assets/<buildHash>/...`, validates strict CSP hygiene, prints deterministic
+// minifies JS/MJS assets with pinned `esbuild --minify`, places the core and the UI under
+// their respective content hashes with brotli-11 `.br` sidecars, rewrites `index.html`
+// and `join.html` to reference the UI, validates strict CSP hygiene, prints deterministic
 // sha256 digests, and optionally writes `--manifest`.
 //
 // The command line that a person's AI runs goes out with the page, under `cli/v<version>/`: the files of the public
@@ -52,8 +52,9 @@ const PINNED_NODE_MAJOR = 24;
 const PINNED_BINARYEN_VERSION = "134.0.0";
 const PINNED_BINARYEN_MAJOR = "134";
 const PINNED_ESBUILD_VERSION = "0.25.12";
-const HASHED_FILES = [
-  "boot.css", "favicon.svg", "link_web_app.wasm", "wipe-hash.js",
+const CORE = "link_web_app.wasm";
+const UI_FILES = [
+  "boot.css", "favicon.svg", "wipe-hash.js",
   ...locales.map(lang => `boot-${lang}.mjs`),
 ].sort();
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
@@ -186,7 +187,7 @@ function assertStrictHtml(htmlPath, assetPrefix) {
 
 function rewriteHtmlAssetRefs(html, assetPrefix) {
   let out = html;
-  for (const name of HASHED_FILES) {
+  for (const name of UI_FILES) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     out = out.replace(new RegExp(`(href|src)="/${escaped}"`, "g"), `$1="${assetPrefix}/${name}"`);
   }
@@ -263,9 +264,11 @@ console.log(`pionc_version=${pioncVersion}`);
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "monoid-link-web-build-"));
 try {
   const unoptWasm = path.join(tmpDir, "link_web_app.unopt.wasm");
+  // The release manifest records the commit. Embedding it in the module
+  // would invalidate the browser's copy on every change to the UI.
   execFileSync(
     pionc,
-    ["build", "--release", "--locked", "--target", "wasm32", "--no-wasm-opt", "--wasm-plugin", "-p", "link_web_app", "-o", unoptWasm],
+    ["build", "--release", "--locked", "--target", "wasm32", "--no-provenance", "--no-wasm-opt", "--wasm-plugin", "-p", "link_web_app", "-o", unoptWasm],
     { cwd: repoRoot, stdio: "inherit" },
   );
 
@@ -286,6 +289,16 @@ try {
     console.warn("WARNING: --skip-wasm-opt set; output wasm is unoptimized (dev only)");
   }
   console.log(`wasm_opt_version=${wasmOptVersion}`);
+
+  // Both the first request and a retry must use the exact bytes paired
+  // with this UI. The URL in the scripts also participates in buildHash.
+  const core = fs.readFileSync(finalWasm);
+  const coreHash = crypto.createHash("sha256").update(core).digest("hex").slice(0, 16);
+  const coreUrl = `/assets/${coreHash}/${CORE}`;
+  const module = new WebAssembly.Module(core);
+  const dependencies = WebAssembly.Module.imports(module);
+  const unexpected = dependencies.filter(i => i.module !== "web" || i.kind !== "function" || !i.name.startsWith("ml_web_"));
+  if (unexpected.length) throw new Error(`Unexpected application imports: ${unexpected.map(i => i.name).join(", ")}`);
 
   const stageDir = path.join(tmpDir, "assets");
   fs.mkdirSync(stageDir, { recursive: true });
@@ -311,21 +324,19 @@ try {
     const shell = shellWords[lang];
     retry[lang] = [shell.loadErrTitle, shell.reload];
     bundle("boot.mjs", `boot-${lang}.mjs`, "esm", {
-      __LINK_LANG__: lang, __LINK_SHELL__: shell, __LINK_CHAT__: chatWords(lang),
+      __LINK_WASM__: coreUrl, __LINK_LANG__: lang, __LINK_SHELL__: shell, __LINK_CHAT__: chatWords(lang),
     });
   }
-  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_RETRY__: retry });
+  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_WASM__: coreUrl, __LINK_RETRY__: retry });
 
-  const module = new WebAssembly.Module(fs.readFileSync(finalWasm));
-  const dependencies = WebAssembly.Module.imports(module);
-  const unexpected = dependencies.filter(i => i.module !== "web" || i.kind !== "function" || !i.name.startsWith("ml_web_"));
-  if (unexpected.length) throw new Error(`Unexpected application imports: ${unexpected.map(i => i.name).join(", ")}`);
   fs.copyFileSync(path.join(here, "web", "favicon.svg"), path.join(stageDir, "favicon.svg"));
-  fs.copyFileSync(finalWasm, path.join(stageDir, "link_web_app.wasm"));
 
   const buildHashObj = crypto.createHash("sha256");
-  for (const name of HASHED_FILES) {
+  for (const name of UI_FILES) {
     const buf = fs.readFileSync(path.join(stageDir, name));
+    if ((name === "wipe-hash.js" || name.startsWith("boot-")) && !buf.includes(coreUrl)) {
+      throw new Error(`Missing core URL in ${name}`);
+    }
     buildHashObj.update(name);
     buildHashObj.update("\0");
     buildHashObj.update(buf);
@@ -336,14 +347,15 @@ try {
   console.log(`build_hash=${buildHash}`);
 
   fs.rmSync(outDir, { recursive: true, force: true });
-  const assetOutDir = path.join(outDir, "assets", buildHash);
-  fs.mkdirSync(assetOutDir, { recursive: true });
-
-  for (const name of HASHED_FILES) {
-    const src = path.join(stageDir, name);
-    const dst = path.join(assetOutDir, name);
+  const assets = [
+    { src: finalWasm, rel: coreUrl.slice(1) },
+    ...UI_FILES.map(name => ({ src: path.join(stageDir, name), rel: `assets/${buildHash}/${name}` })),
+  ];
+  for (const { src, rel } of assets) {
+    const dst = path.join(outDir, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(src, dst);
-    if (PRECOMPRESS_EXTS.has(path.extname(name).toLowerCase())) precompress(dst);
+    if (PRECOMPRESS_EXTS.has(path.extname(rel).toLowerCase())) precompress(dst);
   }
 
   if (!args["skip-cli"]) {
@@ -367,7 +379,7 @@ try {
 
   const reportEntries = [
     ...["index.html", "join.html", ...SITE_FILES].map((rel) => ({ rel, path: path.join(outDir, rel) })),
-    ...HASHED_FILES.map((name) => ({ rel: `assets/${buildHash}/${name}`, path: path.join(assetOutDir, name) })),
+    ...assets.map(({ rel }) => ({ rel, path: path.join(outDir, rel) })),
   ];
   let totalRaw = 0;
   let totalWireBr = 0;
