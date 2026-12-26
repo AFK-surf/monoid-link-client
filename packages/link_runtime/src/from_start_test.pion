@@ -37,7 +37,7 @@ test "from_start sends immediately before peer joins, does not end past 1 day, a
 
     // Peer opens link and joins: receives link_keys (epochs 1..2), seals earlier_boxes, syncs from epoch 1.
     maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
-    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    maya.does(w, net, link_ui::Cmd::EnterByLink)
     debug_assert(maya.take().ends_with("into the chat; idle"), "Maya joined")
     let _ = maya.take()
     let maya_sout = sync_channel_from_seq_native(w, maya.cfg, cid, load_auth_user_id_native(w, maya.cfg.home_dir), "os_keyring", 0L)
@@ -120,7 +120,7 @@ test "from_start Pitfall 3: replacing unused link racing with join treats 400 jo
     // Verify bl_take returns 400 join_proof_invalid directly on a used link.
     let room = "/api/v1/channels/" + cid
     maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
-    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    maya.does(w, net, link_ui::Cmd::EnterByLink)
     let (used_st, used_body, _) = bl_take(
       net.answers.with_lock(fn(s : String) -> String { s }),
       lin.who.uid,
@@ -170,7 +170,7 @@ test "from_start Pitfall 4: lost POST /join reply persists encrypted pending_joi
     let raw = ao_ok(fs_read_bytes(w, pj_path))
     debug_assert(raw.length() > HEAD_LEN && raw[0].to_int() == 0x89, "pending_joins sealed on disk")
     debug_assert(assert_file_mode_0600(w, pj_path).is_ok(), "pending_joins 0600")
-    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    maya.does(w, net, link_ui::Cmd::EnterByLink)
     let _ = maya.take()
     // Re-insert pending_joins and wipe local channel cache to emulate lost reply + restart.
     let _ = ao_ok(keep_pending_join_native(w, maya.cfg.home_dir, PendingJoin::{
@@ -272,7 +272,7 @@ test "from_start Pitfall 6: link_key_box_b64 sent on admit/kick/reseal, omitted 
     debug_assert(!link_is_good_native(unsent_old, link_obj, clock_now_ms(w)), "unsent link older than 1h replaced on sender side")
     // Verify server-accepted join still succeeds for Maya and Maya reads all epochs.
     maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
-    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    maya.does(w, net, link_ui::Cmd::EnterByLink)
     debug_assert(maya.take().ends_with("into the chat; idle"), "Maya joined using all 3 link_keys")
 
     // RemovePerson must NOT include link_key_box_b64 (and link is used anyway).
@@ -291,5 +291,207 @@ test "legacy expired link still returns no link again" (w : World) {
     })
     lin.does(w, net, link_ui::Cmd::LinkAgain(cid))
     ao_says(lin.take(), "no link again", "legacy expired link refuses replacement")
+  })
+}
+
+
+test "from_start v2 P1-1: link_again_native skips fast path after failed replacement, backfills lost-reply expiry, and honors unsent TTL" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    keep_keys_in_native(lin.cfg.home_dir, KeyStore::InFiles)
+    keep_keys_in_native(maya.cfg.home_dir, KeyStore::InFiles)
+    let cid = match make_chat_native(w, lin.cfg, "", "persistent", 0L, for_join_link=true) { Ok(id) => id; Err(e) => panic(e) }
+    debug_assert(give_link_native(w, lin.cfg, cid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, fallback_task=BL_TASK), "initial link made")
+    let link1 = lin.links[0]
+    let room = "/api/v1/channels/" + cid
+    let jid1 = bl_json(net.answers.with_lock(fn(a : String) -> String { a }), room).get("join_link").unwrap_or(json::Json::null()).get_str("join_id").unwrap_or("")
+    debug_assert(jid1.length() > 0, "server recorded join_id1")
+    let _ = lin.take()
+
+    // Case A: simulate failed replacement POST (local has secret2/join_id2/link_until_ms=0 while server still has join_id1 open).
+    let secret2 = ao_ok(random_bytes_or_err(w, 32))
+    let bad_link2 = ao_ok(of_core_native(link_core::encode_join_link(secret2)))
+    let _ = ao_ok(keep_by_link_native(w, lin.cfg.home_dir, cid, [
+      ("secret", json::Json::str(b64url_encode(secret2))),
+      ("join_id", json::Json::str("jid-uncommitted-2")),
+      ("link_until_ms", json::Json::int(0L)),
+      ("link_out", json::Json::bool(false)),
+      ("from_start", json::Json::bool(true)),
+    ]))
+    lin.does(w, net, link_ui::Cmd::LinkAgain(cid))
+    let link3 = lin.links[lin.links.length() - 1]
+    debug_assert(link3 != bad_link2, "LinkAgain must never hand out uncommitted secret2")
+    debug_assert(link3 != link1, "LinkAgain must replace stale link1 via roster")
+    let kept_after_a = by_link_of_native(w, lin.cfg.home_dir, cid)
+    debug_assert(kept_after_a.get_i64("link_until_ms").unwrap_or(0L) > 0L, "replacement stored link_until_ms")
+    debug_assert(kept_after_a.get_bool("link_out").unwrap_or(false), "replacement stored link_out=true")
+    let jid3 = bl_json(net.answers.with_lock(fn(a : String) -> String { a }), room).get("join_link").unwrap_or(json::Json::null()).get_str("join_id").unwrap_or("")
+    debug_assert(jid3 != jid1 && jid3.length() > 0, "server now has join_id3 open")
+
+    // Case B: simulate lost reply where server HAS link3/join_id3 open but local link_until_ms == 0.
+    let _ = ao_ok(keep_by_link_native(w, lin.cfg.home_dir, cid, [
+      ("link_until_ms", json::Json::int(0L)),
+      ("link_out", json::Json::bool(false)),
+    ]))
+    lin.does(w, net, link_ui::Cmd::LinkAgain(cid))
+    let link3_again = lin.links[lin.links.length() - 1]
+    debug_assert(link3_again == link3, "same_pk lost-reply returns committed link3")
+    let kept_after_b = by_link_of_native(w, lin.cfg.home_dir, cid)
+    debug_assert(kept_after_b.get_i64("link_until_ms").unwrap_or(0L) > 0L, "same_pk backfilled link_until_ms from roster")
+
+    // Case C: link_out=false with left <= 23h skips fast path and replaces link.
+    let _ = ao_ok(keep_by_link_native(w, lin.cfg.home_dir, cid, [
+      ("link_until_ms", json::Json::int(clock_now_ms(w) + link_core::join_link_max_ttl_ms - 2L * LINK_HOUR_MS)),
+      ("link_out", json::Json::bool(false)),
+    ]))
+    lin.does(w, net, link_ui::Cmd::LinkAgain(cid))
+    let link4 = lin.links[lin.links.length() - 1]
+    debug_assert(link4 != link3, "unsent link older than 1h replaced instead of fast-pathed")
+    maya.does(w, net, link_ui::Cmd::OpenLink(link4))
+    maya.does(w, net, link_ui::Cmd::EnterByLink)
+    debug_assert(maya.take().ends_with("into the chat; idle"), "Maya joins with replaced link4")
+  })
+}
+
+test "from_start v2 P1-2a: earlier_boxes_multi_json_native keeps total <= 400 with dev priority over backup" (w : World) {
+  let pk_dev = ao_ok(of_core_native(link_core::derive_join_box_keys(crypto::sha256("cap-dev".to_bytes())))).pk_box
+  let pk_bk = ao_ok(of_core_native(link_core::derive_join_box_keys(crypto::sha256("cap-bk".to_bytes())))).pk_box
+  let count_for = fn(arr : Array[json::Json], rid : String) -> (Int, Int64, Int64) {
+    let mut n = 0
+    let mut first = 0L
+    let mut last = 0L
+    for b in arr {
+      if b.get_str("recipient_id").unwrap_or("") == rid {
+        let ep = b.get_i64("epoch_id").unwrap_or(0L)
+        if n == 0 { first = ep }
+        last = ep
+        n = n + 1
+      }
+    }
+    (n, first, last)
+  }
+  let make_keys = fn(total : Int64) -> Array[(Int64, Bytes)] {
+    let ks : Array[(Int64, Bytes)] = []
+    let mut ep = 1L
+    while ep <= total {
+      ks.push((ep, crypto::sha256(("mep-" + ep.to_string()).to_bytes())))
+      ep = ep + 1L
+    }
+    ks
+  }
+  let r200 = ao_ok(earlier_boxes_multi_json_native(w, ao_uuid(502), make_keys(200L), [("dev:d1", pk_dev), ("backup:u1", pk_bk)])).as_array().unwrap_or([])
+  debug_assert(r200.length() == EARLIER_KEYS_MOST, "200 epochs => 400 boxes total")
+  debug_assert(count_for(r200, "dev:d1") == (200, 1L, 200L), "200 epochs: full dev")
+  debug_assert(count_for(r200, "backup:u1") == (200, 1L, 200L), "200 epochs: full backup")
+
+  let r250 = ao_ok(earlier_boxes_multi_json_native(w, ao_uuid(503), make_keys(250L), [("dev:d1", pk_dev), ("backup:u1", pk_bk)])).as_array().unwrap_or([])
+  debug_assert(r250.length() == EARLIER_KEYS_MOST, "250 epochs => capped at 400 boxes total")
+  debug_assert(count_for(r250, "dev:d1") == (250, 1L, 250L), "250 epochs: full dev prioritized")
+  debug_assert(count_for(r250, "backup:u1") == (150, 101L, 250L), "250 epochs: backup gets latest 150")
+
+  let r405 = ao_ok(earlier_boxes_multi_json_native(w, ao_uuid(504), make_keys(405L), [("dev:d1", pk_dev), ("backup:u1", pk_bk)])).as_array().unwrap_or([])
+  debug_assert(r405.length() == EARLIER_KEYS_MOST, "405 epochs => capped at 400 boxes total")
+  debug_assert(count_for(r405, "dev:d1") == (400, 6L, 405L), "405 epochs: latest 400 dev")
+  debug_assert(count_for(r405, "backup:u1") == (0, 0L, 0L), "405 epochs: 0 backup left in budget")
+}
+
+test "from_start v2 P1-2b: joining at epoch 3 seals dev+backup earlier_boxes and backfills sibling suite-2 device for epochs 1-2" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    keep_keys_in_native(lin.cfg.home_dir, KeyStore::InFiles)
+    keep_keys_in_native(maya.cfg.home_dir, KeyStore::InFiles)
+    let cid = match make_chat_native(w, lin.cfg, "", "persistent", 0L, for_join_link=true) { Ok(id) => id; Err(e) => panic(e) }
+    debug_assert(give_link_native(w, lin.cfg, cid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, fallback_task=BL_TASK), "link made")
+    let room = "/api/v1/channels/" + cid
+    let _ = lin.take()
+
+    // Admit AI (epoch 2) and kick AI (epoch 3) so Maya joins at epoch 4 (earlier epochs = 1, 2, 3).
+    lin.does(w, net, link_ui::Cmd::BringMyAi(cid, true))
+    let lid = bl_redeem(net, lin.token(0))
+    debug_assert(handle_auto_admit_event_native(w, lin.cfg, cid, lid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }) is Ok(_), "admit ok")
+    lin.does(w, net, link_ui::Cmd::DisconnectLink(cid, lid))
+
+    // Maya joins via link.
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    maya.does(w, net, link_ui::Cmd::EnterByLink)
+    debug_assert(maya.take().ends_with("into the chat; idle"), "Maya joined from_start chat")
+
+    // Verify earlier_boxes on server include BOTH dev:<maya.dev> AND backup:<maya.uid> for epochs 1, 2, 3.
+    let ans = net.answers.with_lock(fn(a : String) -> String { a })
+    for ep in [1L, 2L, 3L] {
+      let dev_box = bl_json(ans, room + "/epochs/" + ep.to_string() + "/box?recipient_id=dev:" + maya.who.dev.device_id)
+      debug_assert(dev_box.get_i64("suite_id").unwrap_or(0L) == 2L, "earlier dev box suite 2 at epoch " + ep.to_string())
+      let bk_box = bl_json(ans, room + "/epochs/" + ep.to_string() + "/box?recipient_id=backup:" + maya.who.uid)
+      debug_assert(bk_box.get_i64("suite_id").unwrap_or(0L) == 2L, "earlier backup box suite 2 at epoch " + ep.to_string())
+    }
+
+    // Fetch verified roster after join: Maya was NOT a member in epochs 1-2-3, yet reads_epoch_native is true.
+    let (_, roster) = match fetch_channel_info_and_roster_native(w, maya.cfg, cid) { Ok(p) => p; Err(e) => panic(e) }
+    debug_assert(!was_user_member_in_epoch_native(roster, maya.who.uid, 1L), "Maya not member in epoch 1")
+    debug_assert(!was_user_member_in_epoch_native(roster, maya.who.uid, 2L), "Maya not member in epoch 2")
+    debug_assert(reads_epoch_native(roster, maya.who.uid, maya.who.root, 1L), "Maya reads epoch 1 via from_start")
+    debug_assert(reads_epoch_native(roster, maya.who.uid, maya.who.root, 2L), "Maya reads epoch 2 via from_start")
+
+    // Construct a roster view where Maya has a rekeyed suite-2 sibling device B.
+    let mut maya_kc_opt : Option[VerifiedKeychain] = None
+    for pair in roster.member_keychains {
+      if pair.0 == maya.who.uid { maya_kc_opt = Some(pair.1); break }
+    }
+    let maya_kc = match maya_kc_opt { Some(k) => k; None => panic("missing Maya keychain") }
+    let pk_b = ao_ok(of_core_native(link_core::derive_join_box_keys(crypto::sha256("maya-sib-b".to_bytes())))).pk_box
+    let dev_b_id = "dev-maya-sib-b"
+    let dev_b = PersonDevice::{ ..maya_kc.active_devices[0], device_id: dev_b_id, pk_device_box: pk_b }
+    let next_active = maya_kc.active_devices.copy()
+    next_active.push(dev_b)
+    let next_hist = maya_kc.device_box_history.copy()
+    next_hist.push((2L, dev_b_id, 1))
+    next_hist.push((3L, dev_b_id, 2))
+    let kc_with_b = VerifiedKeychain::{ ..maya_kc, active_devices: next_active, device_box_history: next_hist }
+    let next_mks : Array[(String, VerifiedKeychain)] = []
+    for pair in roster.member_keychains {
+      if pair.0 == maya.who.uid { next_mks.push((pair.0, kc_with_b)) } else { next_mks.push(pair) }
+    }
+    let vr_with_b = VerifiedRoster::{ ..roster, member_keychains: next_mks }
+
+    let id_maya = match load_json_state_checked(w, maya.cfg.home_dir, "identity") { Ok(Some(j)) => j; _ => panic("id_maya") }
+    let ch_maya = match load_json_state_checked(w, maya.cfg.home_dir, "channel_" + cid) { Ok(Some(j)) => j; _ => panic("ch_maya") }
+    let bf_path = room + "/epochs/boxes"
+    let bf_events : Mutex[Array[String]] = Mutex::new([])
+    let lfd = tcp_listen(w, "127.0.0.1", 0)
+    let port = tcp_local_port(w, lfd)
+    let bf_cfg = RelayConfig::{ ..maya.cfg, base_url: "http://127.0.0.1:" + port.to_string() }
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        while true {
+          let cfd = tcp_accept(w, lfd)
+          if cfd < 0 { break }
+          let raw = mock_http_read_full(w, cfd)
+          let (method, target, body) = mock_http_req_target(raw)
+          if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+          if method == "POST" && target == bf_path {
+            let req_j = json::parse(body).unwrap_or(json::Json::null())
+            let boxes = req_j.get_array("boxes").unwrap_or([])
+            let mut tag = ""
+            for bi in 0..<boxes.length() {
+              if bi > 0 { tag = tag + "," }
+              tag = tag + boxes[bi].get_str("recipient_id").unwrap_or("") + "@" + boxes[bi].get_i64("epoch_id").unwrap_or(0L).to_string()
+            }
+            bf_events.with_lock(fn(v : Array[String]) -> Unit { v.push(tag) })
+            mock_http_reply(w, cfd, 200, json_stringify_or_empty(json::Json::obj([
+              ("channel_id", json::Json::str(cid)),
+              ("written", json::Json::int(boxes.length().to_int64())),
+              ("current_epoch", json::Json::int(4L)),
+            ])))
+          } else {
+            mock_http_reply(w, cfd, 404, "{}")
+          }
+          tcp_close(w, cfd)
+        }
+      })
+      backfill_sibling_devices_for_channel_native(w, bf_cfg, cid, maya.who.uid, maya.who.root, Some(id_maya), vr_with_b, 4L, [], Some(ch_maya))
+      wake_mock_http_quit(w, port)
+    })
+    let mut got_tags : Array[String] = []
+    bf_events.with_lock(fn(v : Array[String]) -> Unit { for x in v { got_tags.push(x) } })
+    let want_tag = "dev:" + dev_b_id + "@1,dev:" + dev_b_id + "@2,dev:" + dev_b_id + "@3,dev:" + dev_b_id + "@4"
+    debug_assert(got_tags == [want_tag], "expected sibling backfill for epochs 1-4, got " + got_tags.join("|"))
   })
 }
