@@ -101,7 +101,7 @@ test("a taller viewport can clamp the end before the bubbles rewrap", async t =>
   assert(await read("gap()") > 100, "a manual move in the same frame takes precedence");
 });
 
-test("hold or slide off a remark without leaving the phone list", async t => {
+test("holding a remark keeps the list open for touch selection but still accepts a slow mouse click", async t => {
   const { open, read, frame, tap, cdp, key } = await browser(t);
   await open(390);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
@@ -119,7 +119,8 @@ test("hold or slide off a remark without leaving the phone list", async t => {
   await frame();
   const bubble = ".msg-dialog[open] .msg-bubble";
   const untouched = () => read("!!document.querySelector('.msg-dialog[open]') && !document.querySelector('.msg-picked')");
-  await tap(bubble, () => new Promise(resolve => setTimeout(resolve, 650)), undefined, true);
+  const hold = () => new Promise(resolve => setTimeout(resolve, 650));
+  await tap(bubble, hold, undefined, true);
   assert(await untouched(), "a long press can synthesize a click");
   const point = await read(`(() => {
     const r = document.querySelector("${bubble}").getBoundingClientRect();
@@ -131,6 +132,11 @@ test("hold or slide off a remark without leaving the phone list", async t => {
   await key("Enter", 13);
   assert(!await read("document.querySelector('.msg-dialog').open"), "a canceled gesture does not block the keyboard");
   await read("view.people()");
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+  await tap(".msg-dialog[open] .msg-jump", hold, 4);
+  assert(!await read("document.querySelector('.msg-dialog').open"), "a slow mouse click still locates the remark");
+  await read("view.people()");
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await tap(bubble, null, undefined, true);
   assert.equal(await read("document.querySelector('.msg-center .msg-picked')?.dataset.seq"), "1");
   assert(!await read("document.querySelector('.msg-dialog').open"));

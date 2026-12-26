@@ -541,7 +541,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     }
     board.addEventListener("pointerup", e => {
       if (!press) return;
-      canceled = press.id !== e.pointerId || e.timeStamp - press.time >= 500 ||
+      canceled = press.id !== e.pointerId || (e.pointerType !== "mouse" && e.timeStamp - press.time >= 500) ||
         !press.start.contains(document.elementFromPoint(e.clientX, e.clientY));
       press = null;
     });
