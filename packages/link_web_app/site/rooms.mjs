@@ -2,6 +2,7 @@
 export function room(id = "") {
   return {
     id, messages: [], unsent: [], links: new Map(),
+    revision: 0, visibleCount: 0, lastVisible: null, firstSaid: null,
     here: [], aiNow: new Map(), sides: true, agents: 0, humans: 0,
   };
 }
@@ -18,11 +19,17 @@ export function waiting(r) {
   return !r.id || !!r.channel?.waits;
 }
 
+function visible(m) {
+  return m.visible !== false;
+}
+
 export function said(m) {
-  return m.row === "0" && m.note.t === "Said" && m.speaker_role !== "SystemNote";
+  return visible(m) && m.row === "0" && m.note.t === "Said" && m.speaker_role !== "SystemNote";
 }
 
 function count(r, m, delta) {
+  if (!visible(m)) return;
+  r.visibleCount += delta;
   if (!said(m)) return;
   if (m.agent) r.agents += delta;
   else if (m.seq !== "0") r.humans += delta;
@@ -30,17 +37,34 @@ function count(r, m, delta) {
 
 // Pion has already ordered and deduplicated the rows within this chat.
 // A moved row's new position counts from the start after removing the old one.
-export function putMessage(r, m, previous, position) {
+export function putMessage(r, m, previous = m.previous, position = m.position) {
   const rows = r.messages;
-  if (previous >= 0 && rows[previous]) {
-    const old = rows[previous];
+  // Suppressed rows still occupy a position. Only a pure append leaves the
+  // already rendered prefix intact, even if more rows arrive in this frame.
+  if (previous < 0 && position === rows.length) {
+    rows.push(m);
+    count(r, m, 1);
+    if (visible(m)) r.lastVisible = m;
+    if (!r.firstSaid && said(m)) r.firstSaid = m;
+    return;
+  }
+  r.revision++;
+  const old = previous < 0 ? null : rows[previous];
+  if (old) {
     count(r, old, -1);
     if (previous !== position) rows.splice(previous, 1);
   }
   if (position === previous) rows[position] = m;
-  else if (position === rows.length) rows.push(m);
   else rows.splice(position, 0, m);
   count(r, m, 1);
+  // A rename or an unread count update can replace a row in place.
+  if (old && previous === position && visible(old) === visible(m) && said(old) === said(m)) {
+    if (r.lastVisible === old) r.lastVisible = m;
+    if (r.firstSaid === old) r.firstSaid = m;
+  } else {
+    r.lastVisible = rows.findLast(visible) ?? null;
+    r.firstSaid = rows.find(said) ?? null;
+  }
 }
 
 // Requests stay local until the device acknowledges having them. A snapshot
@@ -66,7 +90,7 @@ export function peerName(r, w) {
 export function roomName(r, w) {
   const peer = peerName(r, w);
   if (peer !== w.peer) return peer;
-  return r.task || r.messages.find(said)?.shown_body || r.unsent[0]?.shown_body || (waiting(r) ? w.newChat : peer);
+  return r.task || r.firstSaid?.shown_body || r.unsent[0]?.shown_body || (waiting(r) ? w.newChat : peer);
 }
 
 export function liveLinks(r) {

@@ -27,6 +27,7 @@ export function chatWords(lang) {
     draft: tr("也可以先说说要做什么", "也可以先說說要做什麼", "Or describe the task", "まずはやりたいことを伝える", "할 일을 먼저 알려줘도 돼요"),
     note: tr("补充一句，双方都能看到", "補充一句，雙方都能看到", "Add a note for both sides", "両方に見えるメッセージを追加", "양쪽이 볼 수 있는 말 남기기"),
     history: tr("协作记录", "協作記錄", "Chat history", "コラボ履歴", "협업 기록"),
+    recentlyActive: tr("最近有活动", "最近有活動", "Recently active", "最近アクティブ", "최근 활동함"),
     activity: tr("有新消息", "有新訊息", "New messages", "新着メッセージ", "새 메시지"),
     hideSides: tr("收起双方发言", "收起雙方發言", "Hide side messages", "二人の発言を閉じる", "양쪽 메시지 접기"),
     showSides: tr("展开双方发言", "展開雙方發言", "Show side messages", "二人の発言を開く", "양쪽 메시지 펼치기"),

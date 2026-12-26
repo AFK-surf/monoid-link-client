@@ -1,0 +1,64 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { browser } from "./chrome.mjs";
+
+test("the fill, tail and selection follow the longest line after wrapping and resizing", async t => {
+  const { open, read, frame, cdp } = await browser(t);
+  await open(390);
+  await read(`(async () => {
+    const { mountMessages } = await import("/messages.mjs");
+    const root = document.querySelector("#messages");
+    document.querySelector("#sample").hidden = true;
+    root.hidden = false;
+    document.documentElement.lang = "zh";
+    window.historyView = mountMessages({ root, lang: "zh", send: () => true, copy: async () => true });
+    const text = "先跑上个月的账单。把对不上的行单列出来";
+    window.rows = [text, text, "This reply should expand to use the available width on a wider screen."].map((body, i) => ({
+      seq: String(i + 1), row: "0", author: i === 1 ? "Lin" : "Maya", sent_at_ms: "10",
+      shown_body: body, mine: i === 1, agent: false, note: { t: "Said", text: "" },
+    }));
+    window.draw = () => historyView.show({ id: "room", messages: rows, me: "Lin", peer: "Maya" });
+    draw();
+  })()`);
+  const check = async (container, width) => {
+    await frame();
+    await frame();
+    const boxes = await read(`[...document.querySelectorAll("${container} .msg-bubble")].map(b => {
+      const r = b.getBoundingClientRect();
+      const tail = b.querySelector("svg").getBoundingClientRect();
+      const text = b.querySelector(".msg-words").getBoundingClientRect();
+      const mine = !!b.closest(".msg-mine");
+      return { w: r.width, left: text.left - r.left, right: r.right - text.right, h: r.height,
+        edge: mine ? r.right - tail.right : tail.left - r.left, point: tail.bottom - r.bottom };
+    })`);
+    assert.equal(boxes.length, 3);
+    for (const box of boxes) {
+      assert(Math.abs(box.left - 13) <= 1, JSON.stringify(box));
+      assert(Math.abs(box.right - 13) <= 1, JSON.stringify(box));
+      assert.equal(box.edge, 8);
+      assert.equal(box.point, 7);
+      assert(box.w <= width - 40);
+    }
+    assert.equal(boxes[0].w, boxes[1].w);
+    return boxes;
+  };
+  const narrow = await check(".msg-center", 390);
+  await read(`(() => {
+    const range = document.createRange();
+    range.selectNodeContents(document.querySelector(".msg-mine .msg-words"));
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    draw();
+  })()`);
+  await frame();
+  assert.equal(await read("getSelection().toString()"), await read("rows[1].shown_body"));
+  const resize = width => cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: true, deviceScaleFactor: 3 });
+  await resize(700);
+  const expanded = await check(".msg-center", 700);
+  assert(expanded[0].w > narrow[0].w);
+  assert(expanded[0].h < narrow[0].h);
+  await resize(320);
+  await check(".msg-center", 320);
+  await read("getSelection().removeAllRanges(); historyView.people()");
+  await check(".msg-dialog", 320);
+});

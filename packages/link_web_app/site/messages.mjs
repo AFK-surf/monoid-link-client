@@ -118,7 +118,7 @@ class Lane {
     while (this.rows.length > n) this.index.delete(this.rows.pop().key);
   }
 
-  // Folding can hide the row crossing the top edge. Keep the following
+  // Folding or a correction can hide the top row. Keep the following
   // surviving turn at its old screen position, unless it was out of view.
   restore(previous) {
     const at = this.reading;
@@ -166,6 +166,10 @@ class Lane {
   // disturb a native text selection or a focused button.
   window(start, end) {
     const keep = new Map();
+    const fit = [];
+    // Reflow at the normal cap when changing columns, font size or orientation.
+    const board = this.view.closest(".msg-board");
+    const shape = this.view.clientWidth + board.className + getComputedStyle(board).fontSize;
     for (let i = start; i < end; i++) {
       const row = this.rows[i];
       const old = this.mounted.get(row.key);
@@ -173,16 +177,34 @@ class Lane {
       node.classList.toggle("msg-first", i === 0);
       node.classList.toggle("msg-last", i === this.rows.length - 1);
       node.classList.toggle("msg-continued", row.continued);
+      if (node !== old || this.shape !== shape) {
+        const bubble = node.querySelector(".msg-bubble");
+        if (bubble) {
+          bubble.style.width = "";
+          fit.push(bubble);
+        }
+      }
       keep.set(row.key, node);
     }
     for (const [key, node] of this.mounted) {
       if (keep.get(key) !== node) node.remove();
     }
+    this.shape = shape;
     this.mounted = keep;
     let next = this.body.firstChild;
     for (const node of keep.values()) {
       if (next !== node) this.body.insertBefore(node, next);
       else next = next.nextSibling;
+    }
+    // Balanced wrapping shortens lines without shrinking their container.
+    // The inline span bounds all lines, including embedded links. Batch the
+    // geometry reads, then shrink only new or resized multiline bubbles.
+    const widths = fit.map(b => {
+      const words = b.lastElementChild;
+      return words.getClientRects().length > 1 ? Math.ceil(words.getBoundingClientRect().width) : 0;
+    });
+    for (let j = 0; j < fit.length; j++) {
+      if (widths[j]) fit[j].style.width = `calc(${widths[j]}px + 2 * var(--msg-inset))`;
     }
     let i = start;
     for (const node of keep.values()) {
@@ -679,32 +701,32 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
       main.push(keyOf(m), m, time, continued);
     }
 
-    // Keep the dispatched order, including events sharing a message's seq.
-    // The active room can push onto its array. A fresh snapshot can also
-    // replace history, so check its prefix before using existing offsets.
-    let newest;
+    // Positions and the input cursor count every row, including suppressed
+    // ones. Everything downstream (including folding) uses visible rows only.
+    let consumed = 0, revision, newest;
     function project(nextWide) {
       const { messages, unsent = [] } = state;
       const collapse = !!state.folded;
-      const start = received.length;
-      const appending = messages === source && messages.length > start &&
-        (!start || (messages[0] === received[0] && messages[start - 1] === received[start - 1]));
-      const reset = messages.length < start ||
-        (dirty && !appending && received.some((m, i) => messages[i] !== m));
-      source = messages;
-      let previous;
+      // A replacement can share both the array and a frame with an append.
+      const snapshot = messages !== source;
+      const reset = snapshot || state.revision !== revision || messages.length < consumed;
+      const known = main.index;
+      const previous = [];
+      function rebuild(lane) {
+        previous.push([lane, lane.rows]);
+        lane.rows = [];
+        lane.index = new Map();
+      }
       if (reset || folded !== collapse) {
-        previous = main.rows;
-        main.rows = [];
-        main.index.clear();
+        rebuild(main);
         sent = last = told = 0;
         hasAI = false;
         newest = null;
       }
       if (reset) {
         received.length = 0;
-        both?.truncate(0);
-        for (const side of sides) side.lane.truncate(0);
+        if (both) rebuild(both);
+        for (const side of sides) rebuild(side.lane);
       }
       folded = collapse;
       wide = nextWide;
@@ -713,14 +735,31 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
         side(true);
         for (const m of received) if (spoken(m)) sides[m.mine ? 1 : 0].lane.push(keyOf(m), m);
       }
+      let from = previous.length ? 0 : received.length;
+      for (let i = reset ? 0 : consumed; i < messages.length; i++) {
+        const m = messages[i];
+        if (m.visible === false) continue;
+        received.push(m);
+        // Even a hidden insertion can push a known row past the old cursor.
+        if (!snapshot && i >= consumed && Number(m.sent_at_ms) >= opened) {
+          const key = keyOf(m);
+          if (!known.has(key)) arrivals.add(key);
+        }
+        if (spoken(m)) {
+          sides[m.mine ? 1 : 0]?.lane.push(keyOf(m), m);
+          both?.push(keyOf(m), m);
+        }
+      }
+      consumed = messages.length;
+      source = messages;
+      revision = state.revision;
       main.truncate(sent);
-      let from = previous ? 0 : received.length;
       // With the AI replies folded, a new one replaces the previous last
       // reply. Replay only the human remarks and events following that row.
       let latestAI = -1;
       if (folded) {
-        for (let i = messages.length - 1; i >= from; i--) {
-          if (messages[i].agent && !event(messages[i])) { latestAI = i; break; }
+        for (let i = received.length - 1; i >= from; i--) {
+          if (received[i].agent && !event(received[i])) { latestAI = i; break; }
         }
         if (latestAI >= 0 && newest) {
           main.truncate(newest.index);
@@ -729,16 +768,8 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
           told = newest.told;
         }
       }
-      for (let i = from; i < messages.length; i++) {
-        const m = messages[i];
-        if (i >= received.length) {
-          received.push(m);
-          if (!previous && Number(m.sent_at_ms) >= opened) arrivals.add(keyOf(m));
-          if (spoken(m)) {
-            sides[m.mine ? 1 : 0]?.lane.push(keyOf(m), m);
-            both?.push(keyOf(m), m);
-          }
-        }
+      for (let i = from; i < received.length; i++) {
+        const m = received[i];
         if (m.agent && !event(m)) {
           if (folded && i !== latestAI) continue;
           if (folded) newest = { source: i, index: main.rows.length, last, told };
@@ -750,7 +781,11 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
       for (const u of unsent) main.push(keyOf(u), u);
       // Only a live part of the window, never a message, history entry or jump target.
       if (state.working) main.push("working", { working: true });
-      if (previous) main.restore(previous);
+      for (const [lane, rows] of previous) lane.restore(rows);
+      if (picked && !main.index.has(picked)) {
+        picked = null;
+        cancelSeek();
+      }
       split = wide && hasAI;
       board.classList.toggle("msg-solo", !hasAI);
       for (const { title, lane, mine, panel } of sides) {
@@ -763,6 +798,7 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
         lane.view.setAttribute("aria-label", online ? name + "  " + onlineLabel : name);
       }
       if (dialog?.open && !both.rows.length) dialog.close();
+      if (reset && both && !dialog.open) both.hide();
     }
 
     function paint() {

@@ -1,0 +1,65 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { putMessage, room, roomName } from "./rooms.mjs";
+
+const words = { peer: "Peer", newChat: "New chat" };
+const line = (seq, shown_body, changes) => ({
+  seq: String(seq), row: "0", note: { t: "Said" }, shown_body, ...changes,
+});
+
+test("suppressed rows keep their positions but never name or count towards a chat", () => {
+  const r = room("a");
+  const put = (m, previous = -1, position = r.messages.length) =>
+    putMessage(r, { ...m, previous, position }, previous, position);
+  const join = line(0, "Joined", { row: "1", note: { t: "PersonIn" }, visible: false });
+  put(join);
+  put(line(1, "Hidden", { visible: false }));
+  put(line(3, "Silent", { agent: true, visible: false }));
+  assert.equal(r.messages.length, 3);
+  assert.equal(roomName(r, words), words.peer);
+  assert.deepEqual([r.visibleCount, r.agents, r.humans, r.lastVisible, r.revision], [0, 0, 0, null, 0]);
+  put(line(2, "First"), -1, 2);
+  put(line(3, "Reply", { agent: true, visible: true }), 3, 3);
+  put({ ...join, seq: "3", visible: true }, 0, 3);
+  assert.deepEqual(r.messages.map(m => m.shown_body), ["Hidden", "First", "Reply", "Joined"]);
+  assert.deepEqual([r.visibleCount, r.agents, r.humans, r.revision], [3, 1, 1, 3]);
+  assert.equal(r.lastVisible, r.messages[3]);
+  assert.equal(roomName(r, words), "First");
+  put(join, 3, 0);
+  put(line(2, "Hidden too", { visible: false }), 2, 2);
+  assert.equal(r.lastVisible, r.messages[3]);
+  assert.equal(roomName(r, words), "Reply");
+  put(line(3, "Silent", { agent: true, visible: false }), 3, 3);
+  assert.deepEqual([r.visibleCount, r.agents, r.humans, r.lastVisible], [0, 0, 0, null]);
+  r.unsent.push({ shown_body: "Pending" });
+  assert.equal(roomName(r, words), "Pending");
+});
+
+test("the message itself carries the full-list indexes", () => {
+  const r = room("a");
+  putMessage(r, line(2, "Later", { previous: -1, position: 0 }));
+  putMessage(r, line(1, "Before", { previous: -1, position: 0, visible: false }));
+  putMessage(r, line(2, "Corrected", { previous: 1, position: 1 }));
+  assert.deepEqual(r.messages.map(m => m.shown_body), ["Before", "Corrected"]);
+  assert.equal(r.lastVisible, r.messages[1]);
+  assert.equal(roomName(r, words), "Corrected");
+});
+
+test("a corrected unread count precedes a hidden tail and can split around an insertion", () => {
+  const r = room("a");
+  const unread = (seq, count) => line(seq, String(count), {
+    speaker_role: "SystemNote", note: { t: "Unread", a: [count] }, visible: count > 0,
+  });
+  putMessage(r, unread(1, 1), -1, 0);
+  putMessage(r, unread(3, 0), -1, 1);
+  putMessage(r, unread(1, 2), 0, 0);
+  assert.equal(r.visibleCount, 1);
+  assert.equal(r.lastVisible.shown_body, "2");
+  putMessage(r, line(2, "Middle"), -1, 1);
+  putMessage(r, unread(1, 1), 0, 0);
+  putMessage(r, unread(3, 1), 2, 2);
+  assert.deepEqual(r.messages.map(m => m.seq), ["1", "2", "3"]);
+  assert.deepEqual([r.visibleCount, r.humans, r.agents], [3, 1, 0]);
+  assert.equal(r.lastVisible, r.messages[2]);
+  assert.equal(roomName(r, words), "Middle");
+});

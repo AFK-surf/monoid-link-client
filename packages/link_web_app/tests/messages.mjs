@@ -1,5 +1,6 @@
 // Open messages.html on a local static server. No app, network or fixtures.
 import { mountMessages } from "../site/messages.mjs";
+import { putMessage, room as createRoom, roomName } from "../site/rooms.mjs";
 
 const root = document.querySelector("main");
 const report = document.querySelector("output");
@@ -12,6 +13,122 @@ const visible = (view, row) => rect(row).bottom > top(view) && top(row) < rect(v
 
 function expect(value, what) {
   if (!value) throw new Error(what);
+}
+
+async function visibility(page, say) {
+  const chat = { ...createRoom("visible"), me: "Lin", peer: "Maya", split: true };
+  const put = (m, previous = -1, position = previous < 0 ? chat.messages.length : previous) =>
+    putMessage(chat, { ...m, previous, position });
+  const show = () => page.show({ ...chat });
+  const seqs = view => [...view.querySelectorAll(".msg-row")].map(n => n.dataset.seq).join();
+  const note = (seq, t, visible, row = "0") => ({
+    ...say(seq, t), row, speaker_role: "SystemNote", note: { t, text: t }, visible,
+  });
+  put(say(1, "same"));
+  put(say(2, "before"));
+  put(say(3, "same", false, true));
+  show();
+  await settle();
+  put(say(2, "corrected"), 1);
+  show();
+  put(note(4, "Unread", true));
+  show();
+  await settle();
+  expect(list().querySelector('[data-seq="2"]').textContent === "corrected" && seqs(list()) === "1,2,3,4",
+    "a middle replacement and an append in the same frame both render");
+
+  put({ ...say(2, "hidden"), visible: false }, 1);
+  put(note(0, "AiIn", false, "1"), -1, 0);
+  put(note(0, "PersonIn", false, "2"), -1, 1);
+  put(note(5, "Unread", false));
+  put(note(6, "WaitingOtherDevice", true));
+  put(note(7, "WaitingOtherDevice", false));
+  put({ ...say(8, "hidden AI", true), visible: false });
+  show();
+  await settle();
+  expect(seqs(list()) === "1,3,4,6" && !root.querySelector(".msg-links"), "hidden rows cannot start split");
+  put(say(9, "answer", true));
+  put({ ...say(10, "hidden", false, true), visible: false, sent_at_ms: String(Date.now()) });
+  show();
+  await settle();
+  const left = root.querySelector(".msg-left"), right = root.querySelector(".msg-right");
+  expect(seqs(left) === "1" && seqs(right) === "3" && seqs(list()) === "1,3,4,6,9", "only visible originals");
+  page.people();
+  await settle();
+  const dialog = root.querySelector("dialog");
+  expect(seqs(dialog) === "1,3", "visible speakers in the picker");
+  put({ ...say(2, "same"), visible: true }, 3);
+  put({ ...say(3, "same", false, true), visible: false }, 4);
+  show();
+  await settle();
+  expect(seqs(dialog) === "1,2" && seqs(left) === "1,2" && !seqs(right), "live corrections retain raw positions");
+  dialog.querySelector('[data-seq="2"] button').click();
+  await settle();
+  expect(list().querySelector(".msg-picked")?.dataset.seq === "2", "jump to the restored row");
+  chat.folded = true;
+  show();
+  await settle();
+  put({ ...say(11, "hidden AI", true), visible: false, sent_at_ms: String(Date.now()) });
+  put({ ...say(12, "new"), sent_at_ms: String(Date.now()) });
+  show();
+  await settle();
+  expect(seqs(list()) === "1,2,4,6,9,12" && list().querySelector(".msg-new")?.dataset.seq === "12",
+    "a hidden AI cannot displace the latest visible answer or animate");
+  put({ ...say(2, "same"), visible: false }, 3);
+  show();
+  await settle();
+  expect(!root.querySelector('[data-seq="2"], .msg-picked'), "clear a hidden selection and its closed picker row");
+  put(note(0, "AiIn", false, "3"), -1, 2);
+  const last = chat.messages.length - 1;
+  put({ ...chat.messages[last], author: "Lin" }, last);
+  put({ ...say(13, "latest"), sent_at_ms: String(Date.now()) });
+  show();
+  await settle();
+  expect(!list().querySelector('[data-seq="12"].msg-new') && list().querySelector('[data-seq="13"].msg-new'),
+    "a suppressed insertion and rename do not replay a previous arrival");
+}
+
+async function visibleHistory(page, messages) {
+  const chat = createRoom("history");
+  for (const [position, m] of messages.entries()) {
+    putMessage(chat, { ...m, previous: -1, position, visible: position % 5 !== 0 });
+  }
+  // Count source reads instead of timing the browser on a particular machine.
+  let reads = 0;
+  chat.messages = new Proxy(chat.messages, {
+    get(rows, key) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+      return rows[key];
+    },
+  });
+  const show = working => page.show({ ...chat, working, me: "Lin", peer: "Maya", split: true });
+  show();
+  await settle();
+  list().scrollTop = 306000;
+  await settle();
+  const [first, next] = [...list().querySelectorAll(".msg-row")].filter(row => visible(list(), row));
+  const y = top(next);
+  reads = 0;
+  show(true);
+  roomName(chat, { peer: "Peer" });
+  await settle();
+  expect(reads === 0, "a status change and title lookup do not scan history");
+  const append = (seq, visible) => putMessage(chat, {
+    ...messages[0], seq, visible, previous: -1, position: chat.messages.length,
+  });
+  append("10001", false);
+  append("10002", true);
+  show();
+  await settle();
+  expect(reads === 2 && next.isConnected && Math.abs(top(next) - y) < 2, "read just the appended rows");
+  const position = Number(first.dataset.seq) - 1;
+  putMessage(chat, { ...chat.messages[position], previous: position, visible: false });
+  show();
+  append("10003", true);
+  show();
+  await settle();
+  expect(!first.isConnected && next.isConnected && Math.abs(top(next) - y) < 2,
+    "keep the next visible row pinned when the row at the top disappears");
 }
 
 async function run() {
@@ -29,6 +146,8 @@ async function run() {
   const room = { id: "a", me: "Lin", peer: "Maya", messages, split: true };
   root.style.width = "1280px";
   root.style.height = "630px";
+  await visibility(page, say);
+  await visibleHistory(page, messages);
   const small = { ...room, id: "pairs", messages: [say(1, "same"), say(2, "same", false, true)] };
   const links = () => root.querySelector(".msg-links");
   page.show(small);

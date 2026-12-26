@@ -297,7 +297,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   function showStart(r, mine) {
     const alone = waiting(r);
     byId("chat-foot").classList.toggle("solo", alone);
-    const start = alone && !r.unsent.length && !r.messages.length;
+    const start = alone && !r.unsent.length && !r.visibleCount;
     sample.hidden = !start;
     pane.hidden = start;
     if (!start) return;
@@ -364,7 +364,10 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
         let line = node.children[index];
         if (!line) {
           line = element("span", "", "agent");
-          line.append(element("i", "", "online"), element("bdi"));
+          const dot = element("i", "", "online");
+          dot.setAttribute("role", "img");
+          dot.setAttribute("aria-label", w.recentlyActive);
+          line.append(dot, element("bdi"));
           node.append(line);
         }
         const now = disconnected() ? null : r.aiNow.get(link.link_id);
@@ -423,7 +426,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     composer.placeholder = !r.id && !r.unsent.length ? w.draft : w.note;
     showHelp(r, mine, links.length || coming);
     input();
-    if (!pane.hidden) messages.show({ id: r.id || "new-chat", messages: r.messages, unsent: r.unsent,
+    if (!pane.hidden) messages.show({ id: r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
       me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides,
       working: !disconnected() && links.some(l => signals.has(l.link_id)), hasAgents: !!links.length });
     if (list.open) fillList();
@@ -442,9 +445,12 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     // A room can arrive between pointerdown and click. Keep the same text
     // and the same rightmost button until we actually finish copying.
     setText(invite.querySelector("span"), mobile.matches ? w.inviteShort : w.inviteFirst);
-    setText(invite.lastElementChild, mobile.matches ? w.copyAgain : receipt && mine.length ? w.sent : w.linkOut);
+    const again = mobile.matches ? w.copyAgain : receipt && mine.length ? w.sent : w.linkOut;
+    setText(invite.lastElementChild, again);
     invite.classList.toggle("given", !!r.given);
-    invite.setAttribute("aria-label", r.given ? w.linkOut : w.invite);
+    // Let the visible caption name each button. Both can say "Copy again".
+    if (r.given && again === w.linkOut) invite.removeAttribute("aria-description");
+    else invite.setAttribute("aria-description", w.invite);
     const busy = state.clip?.room === r;
     invite.disabled = !!busy;
     actions.hidden = !open || !!mine.length;
@@ -454,7 +460,9 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     const action = busy && state.clip.ai ? w.preparing : r.words?.copied ? w.copyAgain : r.aiError ? w.tryAgain : w.ai;
     const prompt = receipt ? w.connectMine : inline ? w.ai : w.copyAI;
     setText(ai.lastElementChild, action === w.ai ? prompt : action);
-    ai.setAttribute("aria-label", action);
+    if (action === w.copyAgain || action === w.tryAgain || (receipt && action === w.ai)) {
+      ai.setAttribute("aria-description", w.copyAI);
+    } else ai.removeAttribute("aria-description");
     const hint = coming || r.words && !r.words.prompt ? w.pending : r.words?.copied ? w.copiedWaiting : inline ? w.pasteShort : w.paste;
     actions.classList.toggle("pending", !!r.words?.copied);
     setText(byId("ai-hint"), receipt ? w.linkCopied : r.aiError || r.aiWait?.text || hint);
@@ -466,7 +474,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     const away = mine.length && !reconnecting && mine.every(l => r.aiNow.get(l.link_id) === "Away") && mine[0];
     const warning = r.doubt?.peer || state.doubts.has(r.channel?.peer_user_id)
       ? w.peerWarning.replace("{}", () => peerName(r, w)) : r.doubt?.order ? w.orderWarning : "";
-    const guide = !hasAgents && waiting(r) && (r.unsent.length || r.messages.length)
+    const guide = !hasAgents && waiting(r) && (r.unsent.length || r.visibleCount)
       ? r.words?.copied ? w.pasteShort : r.words ? "" : w.later : "";
     const text = ended(r) ? r.channel.over.text || w.ended : r.undone?.text || (r.out && w.outOfReach) || warning
       || (reconnecting && w.reconnecting) || (away && w.away)
@@ -549,7 +557,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     // Keep the row under a finger still until the native click finishes.
     if (rows.matches(":active")) return;
     const all = [...state.rooms.values()].filter(r => r.channel);
-    const when = r => Number(r.unsent.at(-1)?.at_ms || r.messages.at(-1)?.sent_at_ms || 0) || Infinity;
+    const when = r => Number(r.unsent.at(-1)?.at_ms || r.lastVisible?.sent_at_ms || 0) || Infinity;
     all.sort((a, b) => Number(ended(a)) - Number(ended(b)) || when(b) - when(a));
     for (const [i, r] of all.entries()) {
       if (!r.row) {
@@ -559,7 +567,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
         r.row.append(element("span"), dot, activityDot(), element("small"));
       }
       const name = roomName(r, w);
-      const last = r.unsent.at(-1)?.shown_body || r.messages.at(-1)?.shown_body || "";
+      const last = r.unsent.at(-1)?.shown_body || r.lastVisible?.shown_body || "";
       const hint = ended(r) ? r.channel.over.text || w.ended : last !== name ? last : "";
       r.row.toggleAttribute("aria-current", state.current === r);
       r.row.setAttribute("aria-label", name);
@@ -821,7 +829,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
       case "HydrateMessage": {
         const r = get(x.channel_id);
         const prev = previous ?? x.previous;
-        if (r === state.current && x.agent && x.note.t === "Said" && prev < 0) {
+        if (r === state.current && x.visible !== false && x.agent && x.note.t === "Said" && prev < 0) {
           for (const id of signals.keys()) if (r.links.get(id)?.owner_is_me === x.mine) stopSignal(id);
         }
         putMessage(r, x, prev, position ?? x.position);
