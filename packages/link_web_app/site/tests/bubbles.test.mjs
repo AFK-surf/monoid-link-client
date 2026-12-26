@@ -120,6 +120,37 @@ test("a wide AI table keeps dates and amounts together and scrolls inside the me
   }
 });
 
+test("AI tables align each column as marked in both the heading and the values", async t => {
+  const { open, read } = await browser(t);
+  await open(390);
+  const body = [
+    "| Period | State | Total | Note |",
+    "| :--- | :---: | ---: | --- |",
+    "| Oct | OK | 0 | Done |",
+    "| Nov | OK | **1,600.00** | Pending |",
+  ].join("\n");
+  const result = await read(`(async () => {
+    const { markdown } = await import("/markdown.mjs");
+    const box = document.createElement("div");
+    box.className = "msg-body";
+    document.body.append(box);
+    markdown(box, ${JSON.stringify(body)});
+    const rows = [...box.querySelectorAll("tr")];
+    const edge = cell => {
+      const range = new Range();
+      range.selectNodeContents(cell);
+      return range.getBoundingClientRect().right;
+    };
+    return {
+      align: rows.map(row => [...row.cells].map(cell => getComputedStyle(cell).textAlign)),
+      right: rows.map(row => edge(row.cells[2])),
+    };
+  })()`);
+  assert.equal(result.align.length, 3);
+  for (const row of result.align) assert.deepEqual(row, ["left", "center", "right", "start"]);
+  assert(Math.max(...result.right) - Math.min(...result.right) <= 1);
+});
+
 test("a side remark points to its place even when only AI replies are in view", async t => {
   const { open, read, frame, tap, cdp } = await browser(t);
   await open(1280);
