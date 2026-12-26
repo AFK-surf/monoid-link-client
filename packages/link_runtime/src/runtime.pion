@@ -178,6 +178,7 @@ fn clear_non_switch_cmd_queue(cmd_queue : Mutex[Array[CmdTask]]) -> Unit {
 
 fn pending_intent_kind(cmd : link_ui::Cmd) -> Int {
   match cmd {
+    link_ui::Cmd::RegisterAi(link_ui::DesktopAiTarget::Card(_, _), _) |
     link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) => 1
     link_ui::Cmd::StartChatLinkOnly(_, _, _) => 2
     _ => 0
@@ -186,6 +187,7 @@ fn pending_intent_kind(cmd : link_ui::Cmd) -> Int {
 
 fn pending_card_id(cmd : link_ui::Cmd) -> String {
   match cmd {
+    link_ui::Cmd::RegisterAi(link_ui::DesktopAiTarget::Card(card_id, _), _) => card_id
     link_ui::Cmd::StartChatFor(_, _, card_id) => card_id
     link_ui::Cmd::StartChatLinkOnly(_, _, card_id) => card_id
     _ => ""
@@ -193,25 +195,33 @@ fn pending_card_id(cmd : link_ui::Cmd) -> String {
 }
 
 fn merge_pending_by_link(cur : Array[(Int, link_ui::Cmd)], target_gen : Int, cmd : link_ui::Cmd) -> Array[(Int, link_ui::Cmd)] {
+  if cmd is link_ui::Cmd::CancelPendingIdentityPrep { return [] }
   let kind = pending_intent_kind(cmd)
-  if kind == 0 {
-    return [(target_gen, cmd)]
-  }
   let card = pending_card_id(cmd)
   let out : Array[(Int, link_ui::Cmd)] = []
-  for i in 0..<cur.length() {
-    let k = pending_intent_kind(cur[i].1)
-    if k != 0 && k != kind && pending_card_id(cur[i].1) == card {
-      out.push((target_gen, cur[i].1))
+  let mut repeated = false
+  for item in cur {
+    // A copied command, unlike a page action, can be pasted after switching rooms.
+    // Recheck lifetime and the window's live ids before running the drained work.
+    if item.1 is link_ui::Cmd::RegisterAi(_, i) {
+      if item.0 != target_gen || i.account_gen != target_gen { continue }
+      if cmd is link_ui::Cmd::RegisterAi(_, next) && next.link_id == i.link_id { repeated = true }
+      out.push(item)
+      continue
+    }
+    let k = pending_intent_kind(item.1)
+    if kind != 0 && k != 0 && k != kind && pending_card_id(item.1) == card {
+      out.push((target_gen, item.1))
     }
   }
-  out.push((target_gen, cmd))
+  if !repeated && !(cmd is link_ui::Cmd::LeavePendingPage) { out.push((target_gen, cmd)) }
   out
 }
 
 fn clone_pending_for_gen(src : Array[(Int, link_ui::Cmd)], target_gen : Int) -> Array[(Int, link_ui::Cmd)] {
   let out : Array[(Int, link_ui::Cmd)] = []
   for i in 0..<src.length() {
+    if src[i].1 is link_ui::Cmd::RegisterAi(_, invite) && (src[i].0 != target_gen || invite.account_gen != target_gen) { continue }
     out.push((target_gen, src[i].1))
   }
   out
@@ -279,21 +289,21 @@ fn identity_prep_set_and_drain(
   drained
 }
 
-fn enqueue_by_link_tasks(
-  by_link_queue : Mutex[Array[(Int, link_ui::Cmd)]],
-  by_link_wake : Channel[Int],
-  tasks : Array[(Int, link_ui::Cmd)],
-) -> Unit {
-  if tasks.length() == 0 {
-    return ()
-  }
-  by_link_queue.update(fn(q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] {
-    for i in 0..<tasks.length() {
-      q.push(tasks[i])
+fn live_desktop_invite(i : link_ui::DesktopAiInvite, gen : Int, now : Int64, live : Mutex[Array[String]]) -> Bool {
+  i.account_gen == gen && i.open_for_registration(now) && live.with_lock(fn(ids) { ids.contains(i.link_id) })
+}
+
+fn RefreshCtx::enqueue_by_link_tasks(self : RefreshCtx, w : World, tasks : Array[(Int, link_ui::Cmd)]) -> Unit {
+  if tasks.length() == 0 { return () }
+  self.by_link_queue.update(fn(q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] {
+    for task in tasks {
+      if task.1 is link_ui::Cmd::RegisterAi(_, i) && (self.ws_stop.load() != 0 || task.0 != self.account_gen.load() ||
+        !live_desktop_invite(i, task.0, clock_now_ms(w), self.desktop_invites)) { continue }
+      q.push(task)
     }
     q
   })
-  let _ = by_link_wake.try_send(1)
+  let _ = self.by_link_wake.try_send(1)
 }
 
 /// Thread-safe shutdown and I/O drain handle for detached runtimes (`start_link_plugin_runtime_with_ctx`).
@@ -409,6 +419,7 @@ pub struct LinkRuntimeHandle {
   channels_ver : AtomicInt
   emit_ev_fn : (link_ui::Ev) -> Unit
   make_challenge_fn : () -> Option[(String, String)]
+  desktop_source : Option[link_ui::DesktopAi]
   stop : LinkRuntimeStop
   pub embedded_in_monoid : Bool
 }
@@ -938,6 +949,7 @@ fn make_identity_challenge_native(world : World) -> Option[(String, String)] {
 }
 
 struct RefreshCtx {
+  desktop_invites : Mutex[Array[String]]
   computer : ComputerDesk
   root_home_dir : String
   embedded : Bool
@@ -1115,7 +1127,7 @@ fn exec_refresh_all_native(
       let drained = identity_prep_set_and_drain(
         world, rctx.gate, rctx.prep_box, cur_gen, -1, link_ui::IdentityPrepState::Ready, false, emit,
       )
-      enqueue_by_link_tasks(rctx.by_link_queue, rctx.by_link_wake, drained)
+      rctx.enqueue_by_link_tasks(world, drained)
     } else if rc == 3 && cur_tok.length() > 0 {
       // Device recovery screen takes over; never report IdentityPrepState::Failed here.
       let _ = identity_prep_set_and_drain(
@@ -1137,7 +1149,7 @@ fn exec_refresh_all_native(
         let drained = identity_prep_set_and_drain(
           world, rctx.gate, rctx.prep_box, cur_gen, -1, link_ui::IdentityPrepState::Ready, false, emit,
         )
-        enqueue_by_link_tasks(rctx.by_link_queue, rctx.by_link_wake, drained)
+        rctx.enqueue_by_link_tasks(world, drained)
       } else {
         let _ = identity_prep_set_and_drain(
           world, rctx.gate, rctx.prep_box, cur_gen, -1,
@@ -1383,6 +1395,8 @@ fn start_link_plugin_runtime_inner(
   settle_registered_again_native(world, root_home_dir)
   let eff_conn_cfg = conn_cfg.normalized()
   let embedded = host.embedded_in_monoid
+  let standalone = !embedded && host.link_station is None
+  let desktop_invites : Mutex[Array[String]] = Mutex::new([])
   let init_sub = str_trim((host.monoid_account_sub)())
   let server_override = if str_trim(initial_server_url).length() > 0 { initial_server_url } else { host.relay_origin }
   let (cfg, boot_fault) = load_boot_config_internal_native(
@@ -1463,6 +1477,7 @@ fn start_link_plugin_runtime_inner(
     host_sub_box, gate, ws_stop, conn_box, here_state, grace_wake,
   )
   let rctx = RefreshCtx::{
+    desktop_invites,
     computer,
     root_home_dir: root_home_dir,
     embedded: embedded,
@@ -1568,6 +1583,7 @@ fn start_link_plugin_runtime_inner(
       channels_ver: channels_ver,
       emit_ev_fn: emit_ev_fn,
       make_challenge_fn: make_challenge_fn,
+      desktop_source: if standalone { Some(desktop_source_native(world, ws_cfg_box, account_gen, ws_stop, desktop_invites)) } else { None },
       stop: stop,
       embedded_in_monoid: embedded,
     })
@@ -1748,6 +1764,8 @@ fn start_link_plugin_runtime_inner(
         }
         return ()
       }
+      if cmd is link_ui::Cmd::RegisterAi(_, i) &&
+        (!standalone || !live_desktop_invite(i, feed.account, clock_now_ms(world), desktop_invites)) { return () }
       feed.leaving(cmd)
       let cmd = match cmd {
         // A new sign-in, whose files go beside those that can't be read here; from there on it is any new device.
@@ -1784,7 +1802,7 @@ fn start_link_plugin_runtime_inner(
         _ => cmd
       }
       match cmd {
-        link_ui::Cmd::CancelPendingIdentityPrep => {
+        link_ui::Cmd::CancelPendingIdentityPrep | link_ui::Cmd::LeavePendingPage => {
           let cur_gen = account_gen.load()
           gate.emit_mu.with_lock(fn(_u : Int) -> Unit {
             if gate.account_gen.load() != cur_gen {
@@ -1793,7 +1811,12 @@ fn start_link_plugin_runtime_inner(
             let mut st = link_ui::IdentityPrepState::Idle
             prep_box.update(fn(cur : IdentityPrepBox) -> IdentityPrepBox {
               st = if cur.gen == cur_gen { cur.state } else { link_ui::IdentityPrepState::Idle }
-              IdentityPrepBox::{ gen: cur_gen, state: st, pending: [] }
+              IdentityPrepBox::{
+                gen: cur_gen, state: st,
+                pending: if cur.gen == cur_gen {
+                  merge_pending_by_link(cur.pending, cur_gen, cmd)
+                } else { [] },
+              }
             })
             emit(link_ui::Ev::IdentityPrepChanged(st, false))
           })
@@ -1827,9 +1850,11 @@ fn start_link_plugin_runtime_inner(
           let _ = cmd_wake.try_send(1)
           return ()
         }
+        link_ui::Cmd::RegisterAi(_, _) |
         link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) | link_ui::Cmd::StartChatLinkOnly(_, _, _) | link_ui::Cmd::EnterByLink | link_ui::Cmd::BringMyAi(_, _) => {
-          let cur_gen = account_gen.load()
+          let cur_gen = feed.account
           match cmd {
+            link_ui::Cmd::RegisterAi(link_ui::DesktopAiTarget::Card(_, _), _) |
             link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) | link_ui::Cmd::StartChatLinkOnly(_, _, _) => {
               here_state.clear_chat_up(cur_gen)
             }
@@ -1841,7 +1866,7 @@ fn start_link_plugin_runtime_inner(
           })
           // Standalone signed-out clicks keep immediate `AiTrouble::SignedOut` feedback instead of spinning forever.
           if !embedded && cur_tok.length() == 0 {
-            enqueue_by_link_tasks(by_link_queue, by_link_wake, [(cur_gen, cmd)])
+            rctx.enqueue_by_link_tasks(world, [(cur_gen, cmd)])
             return ()
           }
           let mut ready_now = false
@@ -1874,7 +1899,7 @@ fn start_link_plugin_runtime_inner(
             }
           })
           if ready_now {
-            enqueue_by_link_tasks(by_link_queue, by_link_wake, [(cur_gen, cmd)])
+            rctx.enqueue_by_link_tasks(world, [(cur_gen, cmd)])
           } else if start_prep {
             if cur_tok.length() > 0 || embedded {
               cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
@@ -2100,7 +2125,7 @@ fn start_link_plugin_runtime_inner(
       if reset_prep {
         if cur_tok.length() > 0 && has_valid_local_identity_native(world, cur_home) {
           let drained = identity_prep_set_and_drain(world, gate, prep_box, cur_gen, -1, link_ui::IdentityPrepState::Ready, false, emit)
-          enqueue_by_link_tasks(by_link_queue, by_link_wake, drained)
+          rctx.enqueue_by_link_tasks(world, drained)
         } else {
           let _ = identity_prep_set_and_drain(world, gate, prep_box, cur_gen, -1, link_ui::IdentityPrepState::Idle, false, emit)
         }
@@ -2188,7 +2213,7 @@ fn start_link_plugin_runtime_inner(
               let _ = identity_prep_set_and_drain(world, gate, prep_box, new_gen, my_gen, link_ui::IdentityPrepState::Failed(gn), true, emit)
             } else if has_valid_local_identity_native(world, next_cfg.home_dir) {
               let drained = identity_prep_set_and_drain(world, gate, prep_box, new_gen, my_gen, link_ui::IdentityPrepState::Ready, false, emit)
-              enqueue_by_link_tasks(by_link_queue, by_link_wake, drained)
+              rctx.enqueue_by_link_tasks(world, drained)
             } else {
               let _ = identity_prep_set_and_drain(
                 world, gate, prep_box, new_gen, my_gen,
@@ -2613,7 +2638,7 @@ fn start_link_plugin_runtime_inner(
         if is_auth_cmd && !is_switch && active_cfg.session_token.length() > 0 && has_valid_local_identity_native(world, active_cfg.home_dir) {
           let final_g = account_gen.load()
           let drained = identity_prep_set_and_drain(world, gate, prep_box, final_g, cur_gen, link_ui::IdentityPrepState::Ready, false, emit)
-          enqueue_by_link_tasks(by_link_queue, by_link_wake, drained)
+          rctx.enqueue_by_link_tasks(world, drained)
         }
         // (the session was refused: sync as the connection does, which signs in again by itself in Monoid)
         if handle_refused.load() != 0 || take_auto_rotate_sync_needed_native() {
@@ -2630,7 +2655,7 @@ fn start_link_plugin_runtime_inner(
 
   // 2b. AIs opened on a station, and the chats they are for. A station takes its time, so nothing else waits for it.
   let link_station = host.link_station
-  let elsewhere_ttl_ms = if !embedded && link_station is None { link_ui::STANDALONE_AI_INVITE_TTL_MS } else { 0L }
+  let elsewhere_ttl_ms = if standalone { link_ui::STANDALONE_AI_INVITE_TTL_MS } else { 0L }
   let card_boot_nonce = match new_uuid_v4(world) {
     Ok(id) => id
     Err(_) => clock_now_ms(world).to_string()
@@ -2649,9 +2674,16 @@ fn start_link_plugin_runtime_inner(
         Some((gen, cmd)) => {
           let mut now = ("", "", "", -1)
           ws_cfg_box.with_lock(fn(v : (String, String, String, Int)) -> Unit { now = v })
-          let alive = fn() -> Bool { ws_stop.load() == 0 && account_gen.load() == gen }
+          let alive = fn() -> Bool {
+            if ws_stop.load() != 0 || account_gen.load() != gen { return false }
+            match cmd {
+              link_ui::Cmd::RegisterAi(_, i) => live_desktop_invite(i, gen, clock_now_ms(world), desktop_invites)
+              _ => true
+            }
+          }
           if now.3 == gen && alive() {
             match cmd {
+              link_ui::Cmd::RegisterAi(link_ui::DesktopAiTarget::Card(_, _), _) |
               link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) | link_ui::Cmd::StartChatLinkOnly(_, _, _) => {
                 clear_chat_up_native(world, now.2)
               }

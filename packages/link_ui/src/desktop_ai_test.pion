@@ -1,0 +1,319 @@
+import "hostapi"
+import "link_core"
+import "link_model" as model
+import "signals"
+import "ui"
+import "view"
+
+/// No system clipboard, no account, no real invite or network.
+fn desktop_copy_page(generation? : AtomicInt, live? : Mutex[Array[String]]) -> AiInPage {
+  let account = generation.unwrap_or(AtomicInt::new(0))
+  let mut clock = signals::ref_new(1000000L)
+  let seq = signals::ref_new(0)
+  let ai = DesktopAi::{
+    issued: live.unwrap_or(Mutex::new([])), generation: fn() { account.load() },
+    issue: fn() -> Option[model::DesktopAiInvite] {
+      seq.v = seq.v + 1
+      let secret = Bytes::new(32)
+      secret[0] = seq.v.to_byte()
+      let token = match link_core::encode_agent_invite(secret) { Ok(t) => t; Err(_) => panic("fixture") }
+      Some(model::DesktopAiInvite::{ account_gen: account.load(), server_url: "https://relay.example", link_id: "lnk-\{seq.v}", token, number: "", made_at_ms: clock.v })
+    },
+  }
+  let p = ai_in_page(false, desktop_ai=ai)
+  clock = p.now
+  p
+}
+
+/// Tester.click draws once. Release a real button without drawing so that even
+/// the clipboard's receipt has not been delivered yet.
+fn desktop_press_before_frame(t : ui::Tester) -> Unit {
+  let (x, y, w, h) = t.get(view::Role::Button, label=intro_copy_ai()).rect
+  t.touch(0, x + w / 2.0, y + h / 2.0)
+  t.touch(2, x + w / 2.0, y + h / 2.0)
+}
+
+test "standalone desktop accepts a clipboard receipt before sending one registration for repeated taps" {
+  let p = desktop_copy_page()
+  desktop_press_before_frame(p.t)
+  let first = p.t.clipboard()
+  debug_assert(first.contains("echo mlk3_") && first.contains("--server https://relay.example room join"))
+  debug_assert(p.asked.v.length() == 0, "not registered until the clipboard accepts it")
+  ai_in_settles(p.t)
+  for _ in 0..<3 { p.press(say_copied()) }
+  debug_assert(p.t.clipboard() == first && p.t.clipboard_writes() == 4 && p.asked.v.length() == 1)
+  ui::clipboard_set("my notes") // private FakeHost installed by this Tester
+  debug_assert(p.t.clipboard() == "my notes")
+  p.gives("room", "lnk-1")
+  debug_assert(p.t.clipboard() == "my notes" && p.t.clipboard_reads() == 0, "no read or late rewrite")
+  p.press(say_copied())
+  debug_assert(p.t.clipboard() == first && p.asked.v.length() == 1, "registered words stay reusable")
+  p.now.v += model::STANDALONE_AI_INVITE_TTL_MS
+  p.press(say_copied())
+  debug_assert(p.t.clipboard() != first && p.asked.v.length() == 2, "the wall clock wins over the last snapshot")
+  (p.close)()
+}
+
+test "standalone desktop never reports a refused write as a copy" {
+  let p = desktop_copy_page()
+  ui::clipboard_set("my notes") // private FakeHost installed by this Tester
+  debug_assert(p.t.clipboard() == "my notes")
+  p.t.clipboard_refuses(true)
+  p.press(intro_copy_ai())
+  p.shows(desk_ai_copied(), false, "refused")
+  p.shows(model::say_not_copied(lang()), true, "the failure is visible")
+  debug_assert(p.t.clipboard() == "my notes" && p.asked.v.length() == 0)
+  debug_assert(p.t.clipboard_writes() == 1 && p.t.clipboard_reads() == 0)
+  p.shows(desktop_ai_unconfirmed(), false, "a refusal is not a registration timeout")
+  p.shows(intro_paste_ai(), false, "no paste hint after a refusal")
+  p.t.clipboard_refuses(false)
+  p.press(intro_copy_ai())
+  debug_assert(p.t.clipboard().contains("mlk3_") && p.asked.v.length() == 1)
+  p.shows(model::say_not_copied(lang()), false, "receipt replaces the refusal")
+  (p.close)()
+}
+
+test "standalone desktop drops failures and timeouts without letting old replies take the next invitation" {
+  for timeout in [false, true] {
+    let p = desktop_copy_page()
+    p.press(intro_copy_ai())
+    let first = p.t.clipboard()
+    let place = p.asked_last(1, "press").split(" ")[1]
+    let failure = model::Ev::GivesNot(place, model::GivenOut::WordsOf("lnk-1"), model::Notice::Failed(model::Why::Offline))
+    if timeout {
+      p.now.v += model::DESKTOP_AI_WAIT_MS
+      p.t.frame(ms=model::DESKTOP_AI_WAIT_MS.to_double())
+    } else {
+      (p.emit)(failure)
+    }
+    ai_in_settles(p.t)
+    p.shows(desktop_ai_unconfirmed(), true, "not confirmed")
+    p.shows(desk_ai_copied(), false, "do not paste the first one")
+    p.shows(intro_paste_ai(), false, "only the retry hint")
+    p.press(intro_copy_ai())
+    let second = p.t.clipboard()
+    debug_assert(second != first && p.asked_last(2, "retry") == "ai " + place)
+    p.gives("ch-first", "lnk-1")
+    (p.emit)(failure)
+    p.comes("ch-first", "lnk-1", app=true)
+    p.shows(desk_ai_copied(), true, "the second invite is current")
+    p.shows(desktop_ai_unconfirmed(), false, "no outdated retry hint")
+    debug_assert(p.t.clipboard() == second && p.t.clipboard_writes() == 2)
+    (p.close)()
+  }
+}
+
+test "standalone desktop binds identical room names to ids and can return to the first outstanding copy" {
+  let p = desktop_copy_page()
+  for cid in ["one", "two"] { (p.emit)(ai_in_chat(p.like, cid)) }
+  let choose = fn(cid : String) {
+    (p.emit)(model::Ev::SelectChannel(cid))
+    ai_in_settles(p.t)
+    p.press(intro_copy_ai())
+  }
+  choose("one")
+  let first = p.t.clipboard()
+  debug_assert(p.asked_last(1, "first room") == "ai one")
+  choose("two")
+  let second = p.t.clipboard()
+  debug_assert(second != first && p.asked_last(2, "second room") == "ai two")
+  choose("one")
+  debug_assert(p.t.clipboard() == first && p.asked.v.length() == 2)
+  p.gives("two", "lnk-2")
+  debug_assert(p.t.clipboard() == first && p.t.clipboard_writes() == 3)
+  (p.close)()
+}
+
+test "standalone desktop stops a queued write at sign-in change and retires invites on disposal" {
+  let gen = AtomicInt::new(0)
+  let live : Mutex[Array[String]] = Mutex::new([])
+  let p = desktop_copy_page(generation=gen, live=live)
+  desktop_press_before_frame(p.t)
+  let first = p.t.clipboard()
+  debug_assert(first.contains("mlk3_") && p.asked.v.length() == 0)
+  gen.store(1)
+  (p.emit)(model::Ev::HydrateAccount("lin@example.com", "local", 0L, true, true))
+  ai_in_settles(p.t)
+  debug_assert(p.asked.v.length() == 0 && live.with_lock(fn(ids) { ids.length() }) == 0)
+  p.press(intro_copy_ai())
+  debug_assert(p.t.clipboard() != first && p.asked.v.length() == 1)
+  p.gives("old", "lnk-1")
+  debug_assert(p.t.clipboard_writes() == 2 && live.with_lock(fn(ids) { ids.length() }) == 1)
+  (p.close)()
+  debug_assert(live.with_lock(fn(ids) { ids.length() }) == 0, "worker can no longer register this window's invites")
+}
+
+/// The admit loop tells the window of the exact invite first. Only after that
+/// does it make the chat link or say the AI is now in an existing chat.
+fn desktop_admitted_first(p : AiInPage, ready : Bool) -> Unit {
+  p.press(intro_copy_ai())
+  (p.emit)(model::Ev::LinkAdmitted("other", "lnk-old", 2L))
+  (p.emit)(ai_in_chat(p.like, "other"))
+  (p.emit)(model::Ev::LinkReady("other", "link"))
+  ai_in_settles(p.t)
+  p.shows(desk_ai_copied(), true, "unrelated admission leaves this card alone")
+  (p.emit)(model::Ev::LinkAdmitted("here", "lnk-1", 3L))
+  (p.emit)(ai_in_chat(p.like, "here"))
+  if ready {
+    (p.emit)(model::Ev::LinkReady("here", "link"))
+    (p.emit)(model::Ev::AiStepChanged(model::AiStep::Idle))
+  } else {
+    (p.emit)(model::Ev::AiStepChanged(model::AiStep::ElsewhereIn("here")))
+  }
+  ai_in_settles(p.t)
+}
+
+test "standalone desktop interleaved admission and LinkReady before the registration response enter the right new chat" {
+  let p = desktop_copy_page()
+  desktop_admitted_first(p, true)
+  p.shows(desk_ai_copied(), false, "already in before the registration response")
+  debug_assert(p.writes_in() == "said in here")
+  (p.close)()
+}
+
+test "standalone desktop interleaved admission and ElsewhereIn survive a late waiting row" {
+  let p = desktop_copy_page()
+  desktop_admitted_first(p, false)
+  p.gives("here", "lnk-1")
+  p.mine_in(true, "admitted before the registration response")
+  debug_assert(p.writes_in() == "said in here")
+  p.press(say_new_chat())
+  p.press(intro_copy_ai())
+  let second = p.t.clipboard()
+  (p.emit)(model::Ev::LinkReady("here", "link"))
+  (p.emit)(model::Ev::AiStepChanged(model::AiStep::ElsewhereIn("here")))
+  p.gives("here", "lnk-1")
+  p.shows(desk_ai_copied(), true, "only the card of that invitation is taken")
+  debug_assert(p.t.clipboard() == second && p.t.clipboard_writes() == 2)
+  (p.close)()
+}
+
+test "standalone desktop interleaved repeat receipt cannot block or confirm a later card" {
+  for admitted in [false, true] {
+    let p = desktop_copy_page()
+    p.press(intro_copy_ai())
+    p.gives("one", "lnk-1")
+    let a = p.t.clipboard()
+    // Hold just the receipt of the Tester's private write. The text is there already.
+    let fake = hostapi::host()
+    let saved = fake.clipboard_set_then
+    let write = match saved { Some(f) => f; None => panic("no fake clipboard") }
+    let receipts : Array[(Bool) -> Unit] = []
+    fake.clipboard_set_then = Some(fn(text, done) {
+      write(text, fn(ok) { debug_assert(ok); receipts.push(done) })
+    })
+    p.press(say_copied())
+    debug_assert(receipts.length() == 1 && p.t.clipboard() == a && p.asked.v.length() == 1)
+    if admitted {
+      (p.emit)(model::Ev::LinkAdmitted("one", "lnk-1", 2L))
+    } else {
+      (p.emit)(model::Ev::LinkDisconnected("one", "lnk-1"))
+    }
+    ai_in_settles(p.t)
+    p.press(say_new_chat())
+    p.press(intro_copy_ai())
+    let b = p.t.clipboard()
+    debug_assert(receipts.length() == 2 && a != b && p.asked.v.length() == 1)
+    (receipts[0])(true)
+    ai_in_settles(p.t)
+    p.shows(desk_ai_copied(), false, "B still waiting for its own receipt")
+    debug_assert(p.asked.v.length() == 1)
+    (receipts[1])(true)
+    ai_in_settles(p.t)
+    p.shows(desk_ai_copied(), true, "the receipt belongs to B")
+    debug_assert(p.asked.v.length() == 2 && p.t.clipboard_writes() == 3 && p.t.clipboard() == b)
+    fake.clipboard_set_then = saved
+    (p.close)()
+  }
+}
+
+test "standalone desktop interleaved first receipt in a different room cannot leave an unregistered copy" {
+  for answer_first in [true, false] {
+    let live : Mutex[Array[String]] = Mutex::new([])
+    let p = desktop_copy_page(live=live)
+    for cid in ["one", "two"] { (p.emit)(ai_in_chat(p.like, cid)) }
+    let select = fn(cid : String) {
+      (p.emit)(model::Ev::SelectChannel(cid))
+      ai_in_settles(p.t)
+    }
+    select("one")
+    let fake = hostapi::host()
+    let saved = fake.clipboard_set_then
+    let put = match saved { Some(f) => f; None => panic("no private clipboard") }
+    let held : Array[(Bool) -> Unit] = []
+    fake.clipboard_set_then = Some(fn(text, done) { put(text, fn(ok) { debug_assert(ok); held.push(done) }) })
+    p.press(intro_copy_ai())
+    let first = p.t.clipboard()
+    fake.clipboard_set_then = saved
+    select("two")
+    debug_assert(held.length() == 1 && p.asked.v.length() == 0)
+    if answer_first { (held[0])(true); ai_in_settles(p.t) }
+    debug_assert(p.asked.v.length() == 0 && live.with_lock(fn(ids) { ids.length() }) == 0, "no outstanding registration")
+    p.press(intro_copy_ai())
+    let second = p.t.clipboard()
+    debug_assert(p.asked_last(1, "B") == "ai two" && second != first)
+    if !answer_first { (held[0])(true); ai_in_settles(p.t) }
+    select("one")
+    p.press(intro_copy_ai())
+    debug_assert(p.asked_last(2, "A after B") == "ai one")
+    debug_assert(p.t.clipboard() != first && p.t.clipboard() != second && p.t.clipboard_writes() == 3)
+    (p.close)()
+  }
+}
+
+test "standalone desktop keeps copy errors on the page and account of that press" {
+  let gen = AtomicInt::new(0)
+  let p = desktop_copy_page(generation=gen)
+  p.t.clipboard_refuses(true)
+  let failed = model::say_not_copied(lang())
+  p.press(intro_copy_ai())
+  p.shows(failed, true, "new card")
+  p.press(say_new_chat())
+  p.shows(failed, false, "another card")
+  for cid in ["one", "two", "one"] {
+    (p.emit)(ai_in_chat(p.like, cid))
+    (p.emit)(model::Ev::SelectChannel(cid))
+    ai_in_settles(p.t)
+    p.shows(failed, false, "no previous error even on return")
+    p.press(intro_copy_ai())
+    p.shows(failed, true, "this room")
+  }
+  gen.store(1)
+  (p.emit)(model::Ev::HydrateAccount("lin@example.com", "local", 0L, true, true))
+  ai_in_settles(p.t)
+  p.shows(failed, false, "another account")
+  (p.close)()
+}
+
+test "standalone desktop invites the other person on the same card before registration returns" {
+  for order in [0, 1, 2] {
+    let p = desktop_copy_page()
+    let them = model::say_copy_link_for_them(lang())
+    desktop_press_before_frame(p.t)
+    let ai = p.t.clipboard()
+    let (x, y, w, h) = p.t.get(view::Role::Button, label=them).rect
+    p.t.touch(0, x + w / 2.0, y + h / 2.0)
+    p.t.touch(2, x + w / 2.0, y + h / 2.0)
+    ai_in_settles(p.t)
+    let card = p.asked_last(1, "no link while awaiting clipboard receipt").split(" ")[1]
+    p.press(them)
+    let request = p.asked_last(2, "invite while registering")
+    debug_assert(request.starts_with("link " + card + " ") && p.t.clipboard() == ai)
+    if order == 2 {
+      p.press(say_new_chat())
+      p.press(intro_copy_ai())
+      let next = p.t.clipboard()
+      p.link_comes(request, "first")
+      p.comes("first", "lnk-1", app=true)
+      debug_assert(next != ai && p.t.clipboard() == next && p.t.clipboard_writes() == 2)
+      p.shows(desk_ai_copied(), true, "an old link cannot take the second card")
+    } else {
+      if order == 0 { p.comes("first", "lnk-1", app=true) }
+      p.link_comes(request, "first")
+      if order == 1 { p.comes("first", "lnk-1", app=true) }
+      debug_assert(p.t.clipboard() == "https://monoid.link/join#first" && p.t.clipboard_writes() == 2)
+      debug_assert(p.writes_in() == "said in first", "both are in the chat of that card")
+    }
+    (p.close)()
+  }
+}
