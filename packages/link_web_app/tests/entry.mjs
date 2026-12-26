@@ -197,6 +197,51 @@ for (const [page, route, width, retry] of [
   });
 }
 
+test("a second click cannot clear an unreadable store under the new warning", { timeout: 30000 }, async t => {
+  const { open, read, key, frame, cdp } = await browser(t, ({ url }, res) => {
+    const type = url === "/" ? "text/html" : url.endsWith(".css") ? "text/css" :
+      url.endsWith(".wasm") ? "application/wasm" : url.endsWith("js") ? "text/javascript" : null;
+    if (!type || (url !== "/" && !/^\/assets\/[a-f0-9]{16}\/[\w.-]+$/.test(url))) return res.writeHead(404).end();
+    res.writeHead(200, {
+      "Content-Type": type,
+      "Content-Security-Policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'",
+    });
+    res.end(file(url === "/" ? "index.html" : url));
+  });
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.deletes = 0;
+    Object.defineProperty(window, "indexedDB", { value: {
+      open() { throw new Error("unreadable store"); },
+      deleteDatabase() { deletes++; throw new Error("keep the test page open"); },
+    } });
+  ` });
+  await open(390);
+  await read(`new Promise(resolve => {
+    const check = () => document.querySelector("#boot-clear").hidden ? requestAnimationFrame(check) : resolve();
+    check();
+  })`);
+  // The replacement can receive a new click count at the very same point.
+  await read(`{
+    for (const id of ["boot-clear", "boot-clear-confirm"]) {
+      const b = document.getElementById(id);
+      b.focus();
+      b.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: 247, clientY: 473, detail: 1 }));
+    }
+  }`);
+  await frame();
+  assert.deepEqual(await read("[deletes, document.activeElement.id]"), [0, "boot-clear-cancel"]);
+  await key("Enter", 13);
+  await read('document.querySelector("#boot-clear-confirm").click()');
+  await frame();
+  assert.deepEqual(await read("[deletes, document.activeElement.id]"), [0, "boot-r"]);
+  await read('document.querySelector("#boot-clear").click()');
+  await key("Tab", 9);
+  assert.equal(await read("document.activeElement.id"), "boot-clear-confirm");
+  await key("Enter", 13);
+  await frame();
+  assert.equal(await read("deletes"), 1);
+});
+
 test("an invitation gives feedback before either chat download finishes", { timeout: 30000 }, async t => {
   const language = "ja";
   const words = shellWords[language];

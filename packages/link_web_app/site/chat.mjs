@@ -1,5 +1,6 @@
 import { mountMessages, showAgentName, speechBubble } from "./messages.mjs";
 import { chatWords } from "./chat-words.mjs";
+import { trackClicks } from "./confirmation.mjs";
 import { canFold, ended, liveLinks, peerName, putMessage, room, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
 
 function element(tag, text, cls) {
@@ -42,6 +43,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   const wide = matchMedia("(min-width: 1000px)");
   const sizesItself = CSS.supports("field-sizing", "content");
   const dialog = byId("chat-dialog"), body = byId("dialog-body"), list = byId("chat-list");
+  const clicks = trackClicks(dialog);
   const pane = byId("messages"), title = byId("chat-title"), sample = byId("sample");
   const agents = byId("chat-agents");
   const intro = byId("intro"), setup = byId("setup");
@@ -668,6 +670,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     setText(byId("dialog-title"), title);
     body.replaceChildren(...children);
     if (!dialog.open) dialog.showModal();
+    clicks.shown();
     historyLevel();
   }
 
@@ -790,13 +793,22 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     }
   }
 
+  function answer(text, action, cls, cancel = byId("dialog-close")) {
+    return button(text, e => {
+      if (!dialog.open || !body.contains(e.currentTarget)) return;
+      if (clicks.repeated(e)) return cancel.focus();
+      action();
+    }, cls);
+  }
+
   function confirm(title, name, detail, yes, action) {
     const options = dialog.classList.contains("options");
     const choices = element("div", "", "choices");
-    choices.append(button(yes, action, "danger"), button(w.cancel, dismiss));
+    const cancel = button(w.cancel, dismiss);
+    choices.append(answer(yes, action, "danger", cancel), cancel);
     panel(title, element("strong", name), element("p", detail), choices);
     if (options) dialog.className = "confirm";
-    choices.lastChild.focus();
+    cancel.focus();
   }
 
   // Reuse the header's Invar chevron and the icon next to the AI invitation.
@@ -1317,8 +1329,8 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         state.clearing = false;
         byId("dialog-close").disabled = false;
         if (ask_again) return confirmClear();
-        panel(w.clearFailed, element("p", clear_text || x), button(w.retry, () => clear(retry_force), "primary"));
-        if (can_force) body.append(button(w.force, () => clear(true), "danger"));
+        panel(w.clearFailed, element("p", clear_text || x), answer(w.retry, () => clear(retry_force), "primary"));
+        if (can_force) body.append(answer(w.force, () => clear(true), "danger"));
         break;
       case "LocalChatsCleared": cleared(); break;
       case "KeptElsewhere": state.elsewhere = x; break;
