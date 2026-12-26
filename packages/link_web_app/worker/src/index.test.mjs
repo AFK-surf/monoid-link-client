@@ -1,17 +1,19 @@
 // node --test packages/link_web_app/worker/src/index.test.mjs (Node 24 reads the TypeScript as it is)
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
 import worker from "./index.ts";
 
 const FILE = "/cli/v0.1.3/monoid-link-linux-x64";
 const site = new Map([
   ["/", ["text/html; charset=utf-8", "<!doctype html>"]],
+  ["/join", ["text/html; charset=utf-8", "<!doctype html><title>Join</title>"]],
   [FILE, [null, "\x7fELF"]],
   ["/install.sh", ["application/x-sh", "#!/bin/sh\n"]],
   ["/install.ps1", [null, "$version = ''\n"]],
 ]);
 
-function ask(pathname, init) {
+function ask(pathname, init, cf) {
   const asked = { assets: [], server: [] };
   const env = {
     ASSETS: {
@@ -21,6 +23,8 @@ function ask(pathname, init) {
         const found = site.get(p);
         if (!found) return new Response("", { status: 404 });
         const headers = found[0] ? { "Content-Type": found[0] } : {};
+        headers.ETag = '"' + p + '"';
+        if (req.headers.get("If-None-Match") === headers.ETag) return new Response(null, { status: 304, headers });
         return new Response(req.method === "HEAD" ? null : found[1], { headers });
       },
     },
@@ -31,8 +35,58 @@ function ask(pathname, init) {
       },
     },
   };
-  return worker.fetch(new Request(`https://monoid.link${pathname}`, init), env).then((resp) => ({ resp, asked }));
+  const request = new Request(`https://monoid.link${pathname}`, init);
+  if (cf) Object.defineProperty(request, "cf", { value: cf });
+  return worker.fetch(request, env).then((resp) => ({ resp, asked }));
 }
+
+test("the two entry pages can be compressed and still revalidate their own copies", async () => {
+  for (const [path, file] of [["/", "/index.html.br"], ["/join", "/join.html.br"]]) {
+    const raw = site.get(path)[1];
+    const headers = { "Accept-Encoding": "gzip, br" };
+    const fallback = await ask(path, { headers });
+    assert.equal(await fallback.resp.text(), raw);
+    assert(!fallback.resp.headers.has("content-encoding"));
+    site.set(file, ["application/octet-stream", brotliCompressSync(raw)]);
+    try {
+      const { resp, asked } = await ask(path + "?source=test", { headers });
+      assert.deepEqual(asked, { assets: [file], server: [] });
+      assert.equal(resp.headers.get("content-encoding"), "br");
+      assert.equal(resp.headers.get("content-type"), "text/html; charset=utf-8");
+      assert.equal(resp.headers.get("vary"), "Accept-Encoding");
+      for (const h of ["cache-control", "content-security-policy", "referrer-policy", "x-content-type-options"]) {
+        assert(resp.headers.has(h));
+        assert.equal(resp.headers.get(h), fallback.resp.headers.get(h));
+      }
+      assert.equal(brotliDecompressSync(await resp.arrayBuffer()).toString(), raw);
+      const head = await ask(path, { method: "HEAD", headers });
+      assert.equal(head.resp.headers.get("content-encoding"), "br");
+      assert.equal(head.resp.body, null);
+      const tag = resp.headers.get("etag");
+      const cached = await ask(path, { headers: { ...headers, "If-None-Match": tag } });
+      assert.equal(cached.resp.status, 304);
+      assert.equal(cached.resp.headers.get("etag"), tag);
+      assert.equal(cached.resp.headers.get("vary"), "Accept-Encoding");
+      assert.equal(cached.resp.body, null);
+      const partial = await ask(path, { headers: { ...headers, Range: "bytes=0-9" } });
+      assert.deepEqual(partial.asked.assets, [path]);
+      assert(!partial.resp.headers.has("content-encoding"));
+      const switched = await ask(path, { headers: { "Accept-Encoding": "br;q=0", "If-None-Match": tag } });
+      assert.equal(switched.resp.status, 200);
+      assert.notEqual(switched.resp.headers.get("etag"), tag);
+      assert.equal(await switched.resp.text(), raw);
+      for (const encoding of ["gzip", "identity", "br;q=0", ""]) {
+        const plain = await ask(path, { headers }, { clientAcceptEncoding: encoding });
+        assert.deepEqual(plain.asked.assets, [path]);
+        assert.equal(plain.resp.headers.get("vary"), "Accept-Encoding");
+        assert.equal(await plain.resp.text(), raw);
+      }
+      assert.equal((await ask(file, { headers })).resp.status, 404);
+    } finally {
+      site.delete(file);
+    }
+  }
+});
 
 test("a file of the command line comes from the site as it is, and stays for good", async () => {
   const { resp, asked } = await ask(FILE);

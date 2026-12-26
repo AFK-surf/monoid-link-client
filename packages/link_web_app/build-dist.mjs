@@ -193,6 +193,18 @@ function rewriteHtmlAssetRefs(html, assetPrefix) {
   return out;
 }
 
+function precompress(file) {
+  if (args["skip-precompress"]) return;
+  const raw = fs.readFileSync(file);
+  const br = zlib.brotliCompressSync(raw, {
+    params: {
+      [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+    },
+  });
+  if (br.length < raw.length) fs.writeFileSync(file + ".br", br);
+}
+
 function readCli() {
   const cli = JSON.parse(fs.readFileSync(path.join(here, "cli.json"), "utf8"));
   const names = Object.keys(cli.files);
@@ -331,18 +343,7 @@ try {
     const src = path.join(stageDir, name);
     const dst = path.join(assetOutDir, name);
     fs.copyFileSync(src, dst);
-    if (!args["skip-precompress"] && PRECOMPRESS_EXTS.has(path.extname(name).toLowerCase())) {
-      const raw = fs.readFileSync(src);
-      const br = zlib.brotliCompressSync(raw, {
-        params: {
-          [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
-          [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
-        },
-      });
-      if (br.length < raw.length) {
-        fs.writeFileSync(dst + ".br", br);
-      }
-    }
+    if (PRECOMPRESS_EXTS.has(path.extname(name).toLowerCase())) precompress(dst);
   }
 
   if (!args["skip-cli"]) {
@@ -358,7 +359,11 @@ try {
   const html = rewriteHtmlAssetRefs(layout.replace("<!-- composer -->", () => app), assetPrefix);
   fs.writeFileSync(path.join(outDir, "index.html"), html);
   execFileSync(process.execPath, [path.join(here, "gen-join-html.mjs"), outDir, outDir], { stdio: "inherit" });
-  for (const page of ["index.html", "join.html"]) assertStrictHtml(path.join(outDir, page), assetPrefix);
+  for (const page of ["index.html", "join.html"]) {
+    const file = path.join(outDir, page);
+    assertStrictHtml(file, assetPrefix);
+    precompress(file);
+  }
 
   const reportEntries = [
     ...["index.html", "join.html", ...SITE_FILES].map((rel) => ({ rel, path: path.join(outDir, rel) })),
