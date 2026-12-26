@@ -94,6 +94,8 @@ struct WebRuntime {
   verified_chains : Array[link_core::VerifiedMemberChain]
   card_channels : Array[(String, String)]
   card_waiters : Array[(String, Array[(String) -> Unit], Array[(link_ui::Notice) -> Unit])]
+  in_flight_creates : Array[String]
+  pending_claims : Array[String]
   /// Chats made here of which the page was given no more than the words for an AI: it is told of one as that AI comes in
   /// (`ai_came_in`), as its link is given, or as anybody else is in it (`stays_untold`).
   mut untold : Array[String]
@@ -213,6 +215,8 @@ fn clear_state_and_reset(r : WebRuntime, notify_ui_on_ok : Bool) -> Unit {
   r.manual_send_keys.clear()
   r.card_channels.clear()
   r.card_waiters.clear()
+  r.in_flight_creates.clear()
+  r.pending_claims.clear()
   r.untold.clear()
   r.told_changes.clear()
   r.changes_by.clear()
@@ -558,6 +562,7 @@ fn generate_local_device_and_genesis(st : WebState, now_ms : Int64) -> Result[li
   st.keychain_head_seq = 0L
   st.keychain_head_hash_b64 = b64u(verified.head_hash)
   st.keychain_uploaded = false
+  let _ = st.record_known_chain(st.root_id_b64, 0L, st.keychain_head_hash_b64)
   wipe(ed_seed)
   Ok(signed)
 }
@@ -1058,6 +1063,15 @@ fn handle_ws_message(json_msg : String, bytes : Option[Bytes]) -> Unit {
             check_pending_redeems(r, ch.channel_id)
           }
         }
+        let retry_claims : Array[String] = []
+        for cid in r.pending_claims {
+          retry_claims.push(cid)
+        }
+        r.pending_claims.clear()
+        for cid in retry_claims {
+          claim_unseen_channel(r, cid, fn(_ok : Bool) { () })
+        }
+        backfill_unseen_channels_if_multi_device(r)
       } else if kind == "pong" {
         r.ws_ping_awaiting_pong = false
         web_op("ws_pong_cancel", "")
@@ -1083,10 +1097,16 @@ fn handle_ws_message(json_msg : String, bytes : Option[Bytes]) -> Unit {
       } else if kind == "channel_here" {
         let cid = j.get_str("channel_id").unwrap_or("")
         if cid != "" { take_here(r, cid, j) }
+      } else if kind == "keychain_updated" {
+        refresh_my_keychain_on_ws_event(r)
       } else if kind == "channel_dirty" || kind == "channel_added" || kind == "link_admitted" || kind == "link_revoked" {
         let cid = j.get_str("channel_id").unwrap_or("")
         if cid != "" {
-          sync_channel(r, cid, fn(_ok : Bool) { () })
+          if kind == "channel_added" && r.state.find_channel(cid) is None {
+            claim_unseen_channel(r, cid, fn(_ok : Bool) { () })
+          } else {
+            sync_channel(r, cid, fn(_ok : Bool) { () })
+          }
         } else {
           for ch in r.state.channels {
             sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
@@ -1534,16 +1554,6 @@ fn epoch_boxes_json_arr(
   Ok(out)
 }
 
-fn parse_person_entries_json(arr : Array[json::Json]) -> Result[Array[link_core::PersonKeyChainEntry], String] {
-  let out : Array[link_core::PersonKeyChainEntry] = []
-  for ej in arr {
-    let b64 = ej.get_str("entry_b64").unwrap_or("")
-    let raw = b64u_dec(b64)?
-    out.push(core_err(link_core::person_entry_from_cbor_bytes(raw))?)
-  }
-  Ok(out)
-}
-
 // ---- Create new chat + open join link (card-scoped reuse for link-first & AI-first flows) ----
 
 fn find_card_channel(r : WebRuntime, card_id : String) -> String {
@@ -1654,107 +1664,145 @@ fn ensure_card_channel_then(
     r,
     "",
     fn() {
-      let my_chain = match my_person_chain(r.state) {
-        Ok(c) => c
-        Err(e) => {
-          fail_tech(e)
-          return ()
-        }
-      }
-      let sk_sign = match b64u_dec(r.state.sk_device_sign_b64) { Ok(b) => b; Err(_) => { fail_tech("missing key"); return () } }
-      let ch_id = match new_uuid_v4() { Ok(u) => u; Err(_) => { fail_tech("uuid failed"); return () } }
-      let k_epoch = match web_random_bytes(32) { Ok(b) => b; Err(_) => { fail_tech("rng failed"); return () } }
-      let give_up = fn(notice : link_ui::Notice) -> Unit {
-        wipe(k_epoch)
-        fail(notice)
-      }
-      let give_up_tech = fn(tech : String) -> Unit {
-        wipe(k_epoch)
-        fail_tech(tech)
-      }
-      let now_ms = web_wall_ms()
-      let commit = match core_err(link_core::compute_epoch_key_commit(ch_id, 1L, k_epoch)) {
-        Ok(c) => c
-        Err(_) => { give_up_tech("commit failed"); return () }
-      }
-      let unsigned_create = link_core::RosterEntry::{
-        channel_id: ch_id,
-        roster_seq: 0L,
-        prev_hash: zeros(32),
-        kind: link_core::RosterEntryKind::ChannelCreate,
-        epoch_id: 1L,
-        actor_kind: link_core::RosterActorKind::Device,
-        actor_root_id: my_chain.root_id,
-        actor_id: r.state.device_id,
-        actor_keychain_seq: my_chain.head_seq,
-        payload: link_core::RosterPayload::{
-          ..link_core::RosterPayload::empty(),
-          channel_kind: Some(link_core::ChannelKind::Chat),
-          epoch_key_commit: Some(commit),
-          member_user_id: Some(r.state.user_id),
-          member_root_id: Some(my_chain.root_id),
+      let gen = r.state_gen
+      let req_device_id = r.state.device_id
+      let my_root = b64u_or_empty(r.state.root_id_b64)
+      let my_uid = r.state.user_id
+      ensure_fresh_member_chains_for_write(
+        r,
+        "",
+        [my_uid],
+        [(my_uid, my_root)],
+        [],
+        fn(chains : Array[link_core::VerifiedMemberChain], _entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+          if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
+            return ()
+          }
+          let my_chain = match find_verified_chain_in(chains, my_uid, my_root) {
+            Some(c) => c
+            None => {
+              fail_tech("missing fresh own keychain")
+              return ()
+            }
+          }
+          match verify_chains_still_fresh_before_seal(r.state, r.state.device_id, my_chain, chains) {
+            Ok(_) => ()
+            Err(e) => {
+              if is_keychain_alert(e) {
+                emit_keychain_alert(r, "", e)
+                fail(link_ui::Notice::DeviceUnknown)
+              } else {
+                fail(link_ui::Notice::Failed(link_ui::Why::Again))
+              }
+              return ()
+            }
+          }
+          let sk_sign = match b64u_dec(r.state.sk_device_sign_b64) { Ok(b) => b; Err(_) => { fail_tech("missing key"); return () } }
+          let ch_id = match new_uuid_v4() { Ok(u) => u; Err(_) => { fail_tech("uuid failed"); return () } }
+          let k_epoch = match web_random_bytes(32) { Ok(b) => b; Err(_) => { fail_tech("rng failed"); return () } }
+          let give_up = fn(notice : link_ui::Notice) -> Unit {
+            remove_str(r.in_flight_creates, ch_id)
+            wipe(k_epoch)
+            fail(notice)
+          }
+          let give_up_tech = fn(tech : String) -> Unit {
+            remove_str(r.in_flight_creates, ch_id)
+            wipe(k_epoch)
+            fail_tech(tech)
+          }
+          let now_ms = web_wall_ms()
+          let commit = match core_err(link_core::compute_epoch_key_commit(ch_id, 1L, k_epoch)) {
+            Ok(c) => c
+            Err(_) => { give_up_tech("commit failed"); return () }
+          }
+          let unsigned_create = link_core::RosterEntry::{
+            channel_id: ch_id,
+            roster_seq: 0L,
+            prev_hash: zeros(32),
+            kind: link_core::RosterEntryKind::ChannelCreate,
+            epoch_id: 1L,
+            actor_kind: link_core::RosterActorKind::Device,
+            actor_root_id: my_chain.root_id,
+            actor_id: r.state.device_id,
+            actor_keychain_seq: my_chain.head_seq,
+            payload: link_core::RosterPayload::{
+              ..link_core::RosterPayload::empty(),
+              channel_kind: Some(link_core::ChannelKind::Chat),
+              epoch_key_commit: Some(commit),
+              member_user_id: Some(r.state.user_id),
+              member_root_id: Some(my_chain.root_id),
+            },
+            created_at_ms: now_ms,
+            sig: zeros(64),
+          }
+          let create_entry = match core_err(link_core::sign_roster_entry(unsigned_create, sk_sign)) {
+            Ok(e) => e
+            Err(_) => { give_up_tech("sign failed"); return () }
+          }
+          let create_hash = match core_err(link_core::roster_entry_hash(create_entry)) {
+            Ok(h) => h
+            Err(_) => { give_up_tech("hash failed"); return () }
+          }
+          let create_chains = [link_core::VerifiedMemberChain::{ user_id: r.state.user_id, chain: my_chain }]
+          let roster0 = match core_err(link_core::init_roster(ch_id, create_entry, create_chains)) {
+            Ok(rs) => rs
+            Err(_) => { give_up_tech("roster failed"); return () }
+          }
+          let recips = match core_err(link_core::derive_epoch_recipients(roster0, create_chains, now_ms, min_suite=link_core::suite_id_v2)) {
+            Ok(rs) => rs
+            Err(_) => { give_up_tech("recipients failed"); return () }
+          }
+          let my_people = [RoomPersonWeb::{
+            user_id: r.state.user_id,
+            root_id: my_chain.root_id,
+            said: r.state.display_name,
+            here: true,
+            me: true,
+          }]
+          let boxes_json = match epoch_boxes_json_arr(ch_id, 1L, k_epoch, recips, roster0, create_chains, my_people) {
+            Ok(bs) => bs
+            Err(e) => {
+              eprintln("monoid.link epoch boxes failed: " + e)
+              give_up(notice_for_box_too_old(e, link_ui::Notice::Failed(link_ui::Why::Again)))
+              return ()
+            }
+          }
+          put_verified_chain(r, r.state.user_id, my_chain)
+          put_verified_roster(r, ch_id, roster0)
+          put_verified_roster_hashes(r, ch_id, [create_hash])
+          let entry_j = match roster_entry_json_obj(create_entry, create_hash) {
+            Ok(j) => j
+            Err(_) => { give_up_tech("entry failed"); return () }
+          }
+          let ch_body = json_str(json::Json::obj([
+            ("channel_id", json::Json::str(ch_id)),
+            ("kind", json::Json::str("chat")),
+            ("mode", json::Json::str("persistent")),
+            ("title", json::Json::str("")),
+            ("member_user_ids", json::Json::arr([json::Json::str(r.state.user_id)])),
+            ("for_join_link", json::Json::bool(true)),
+            ("from_start", json::Json::bool(true)),
+            ("roster_entry", entry_j),
+            ("epoch_boxes", json::Json::arr(boxes_json)),
+          ]))
+          r.in_flight_creates.push(ch_id)
+          api_request(r, "POST", "/api/v1/channels", ch_body, true, true, fn(st : Int, resp : String) -> Unit {
+            if !parse_http_status_ok(st) {
+              give_up(link_ui::Notice::Failed(link_ui::why_of_status(st, resp)))
+              return ()
+            }
+            // (kept once its link is there: nobody could ever come into it without one, and after a failure another is made)
+            open_join_link_for_new_channel(r, card_id, ch_id, eff_task, k_epoch, roster0, on_ok, give_up)
+          })
         },
-        created_at_ms: now_ms,
-        sig: zeros(64),
-      }
-      let create_entry = match core_err(link_core::sign_roster_entry(unsigned_create, sk_sign)) {
-        Ok(e) => e
-        Err(_) => { give_up_tech("sign failed"); return () }
-      }
-      let create_hash = match core_err(link_core::roster_entry_hash(create_entry)) {
-        Ok(h) => h
-        Err(_) => { give_up_tech("hash failed"); return () }
-      }
-      let chains = [link_core::VerifiedMemberChain::{ user_id: r.state.user_id, chain: my_chain }]
-      let roster0 = match core_err(link_core::init_roster(ch_id, create_entry, chains)) {
-        Ok(rs) => rs
-        Err(_) => { give_up_tech("roster failed"); return () }
-      }
-      let recips = match core_err(link_core::derive_epoch_recipients(roster0, chains, now_ms, min_suite=link_core::suite_id_v2)) {
-        Ok(rs) => rs
-        Err(_) => { give_up_tech("recipients failed"); return () }
-      }
-      let my_people = [RoomPersonWeb::{
-        user_id: r.state.user_id,
-        root_id: my_chain.root_id,
-        said: r.state.display_name,
-        here: true,
-        me: true,
-      }]
-      let boxes_json = match epoch_boxes_json_arr(ch_id, 1L, k_epoch, recips, roster0, chains, my_people) {
-        Ok(bs) => bs
-        Err(e) => {
-          eprintln("monoid.link epoch boxes failed: " + e)
-          give_up(notice_for_box_too_old(e, link_ui::Notice::Failed(link_ui::Why::Again)))
-          return ()
-        }
-      }
-      put_verified_chain(r, r.state.user_id, my_chain)
-      put_verified_roster(r, ch_id, roster0)
-      put_verified_roster_hashes(r, ch_id, [create_hash])
-      let entry_j = match roster_entry_json_obj(create_entry, create_hash) {
-        Ok(j) => j
-        Err(_) => { give_up_tech("entry failed"); return () }
-      }
-      let ch_body = json_str(json::Json::obj([
-        ("channel_id", json::Json::str(ch_id)),
-        ("kind", json::Json::str("chat")),
-        ("mode", json::Json::str("persistent")),
-        ("title", json::Json::str("")),
-        ("member_user_ids", json::Json::arr([json::Json::str(r.state.user_id)])),
-        ("for_join_link", json::Json::bool(true)),
-        ("from_start", json::Json::bool(true)),
-        ("roster_entry", entry_j),
-        ("epoch_boxes", json::Json::arr(boxes_json)),
-      ]))
-      api_request(r, "POST", "/api/v1/channels", ch_body, true, true, fn(st : Int, resp : String) -> Unit {
-        if !parse_http_status_ok(st) {
-          give_up(link_ui::Notice::Failed(link_ui::why_of_status(st, resp)))
-          return ()
-        }
-        // (kept once its link is there: nobody could ever come into it without one, and after a failure another is made)
-        open_join_link_for_new_channel(r, card_id, ch_id, eff_task, k_epoch, roster0, on_ok, give_up)
-      })
+        fn(err_msg : String) -> Unit {
+          if is_keychain_alert(err_msg) {
+            fail(link_ui::Notice::DeviceUnknown)
+          } else {
+            fail(link_ui::Notice::Failed(link_ui::Why::Again))
+          }
+        },
+      )
     },
     fn(notice : link_ui::Notice, _link : Option[link_ui::LinkTrouble]) { fail(notice) },
   )
@@ -1770,6 +1818,10 @@ fn open_join_link_for_new_channel(
   on_ok : (String) -> Unit,
   give_up : (link_ui::Notice) -> Unit,
 ) -> Unit {
+  if is_local_device_revoked(r.state) {
+    give_up(link_ui::Notice::DeviceUnknown)
+    return ()
+  }
   let link = match make_link(r.state, r.origin, roster0, task, [(1L, k_epoch)], web_wall_ms(), web_random_bytes) {
     Ok(l) => l
     Err(e) => {
@@ -1790,6 +1842,7 @@ fn open_join_link_for_new_channel(
       creator_root_id_b64: b64u(roster0.creator_root_id),
       epoch_keys: [EpochKeyEntry::{ epoch_id: 1L, key_b64: b64u(k_epoch) }],
     }, link)
+    remove_str(r.in_flight_creates, ch_id)
     wipe(k_epoch)
     r.untold.push(ch_id)
     save_state(r)
@@ -1824,6 +1877,10 @@ fn keep_link(r : WebRuntime, ch : StoredChannel, link : NewLink) -> Unit {
 /// The link into my chat `cid` that is to be given now: the one there is, or, where whoever gets that would have little of its
 /// day left or nothing, another one in its place.
 fn link_to_give(r : WebRuntime, cid : String, on_ok : (String) -> Unit, on_err : (link_ui::Notice) -> Unit) -> Unit {
+  if is_local_device_revoked(r.state) {
+    on_err(link_ui::Notice::DeviceUnknown)
+    return ()
+  }
   match r.state.find_channel(cid) {
     // (a chat from before one could be replaced has the one it was made with)
     Some(ch) if !ch.from_start || link_is_good(ch, web_wall_ms()) => {
@@ -1837,6 +1894,10 @@ fn link_to_give(r : WebRuntime, cid : String, on_ok : (String) -> Unit, on_err :
 
 /// A new link into my chat `cid`, which nobody came into yet. The one it had lets nobody in from then on.
 fn another_link(r : WebRuntime, cid : String, attempt : Int, on_ok : (String) -> Unit, on_err : (link_ui::Notice) -> Unit) -> Unit {
+  if is_local_device_revoked(r.state) {
+    on_err(link_ui::Notice::DeviceUnknown)
+    return ()
+  }
   sync_channel(r, cid, fn(ok : Bool) -> Unit {
     let (rs, ch) = match (find_verified_roster(r, cid), r.state.find_channel(cid)) {
       (Some(rs), Some(ch)) if ok => (rs, ch)
@@ -1855,36 +1916,77 @@ fn another_link(r : WebRuntime, cid : String, attempt : Int, on_ok : (String) ->
       on_ok(link_url_for_channel(r.origin, ch))
       return ()
     }
-    let keys = keys_held(ch, rs.current_epoch)
-    let made = make_link(r.state, r.origin, rs, ch.task, keys, web_wall_ms(), web_random_bytes)
-    wipe_keys(keys)
-    let link = match made {
-      Ok(l) => l
-      Err(e) => {
-        eprintln("monoid.link another link failed: " + e)
-        on_err(link_ui::Notice::Failed(link_ui::Why::Again))
-        return ()
-      }
-    }
-    // Should the answer get lost, the one kept here may be no good any more: the next time another one is made.
-    ch.link_until_ms = 0L
-    r.state.upsert_channel(ch)
-    save_state(r)
-    api_request(r, "POST", "/api/v1/channels/" + cid + "/join-links", link.body, true, true, fn(st : Int, resp : String) -> Unit {
-      // (the chat moved on in between: with somebody in it by now, the server says that no link of it is good any more)
-      if (st == 409 || (st == 400 && parse_error_code(resp) == "join_proof_invalid")) && attempt < 3 {
-        another_link(r, cid, attempt + 1, on_ok, on_err)
-        return ()
-      }
-      match r.state.find_channel(cid) {
-        Some(now) if parse_http_status_ok(st) => {
-          keep_link(r, now, link)
-          save_state(r)
-          on_ok(link.url)
+    let gen = r.state_gen
+    let req_device_id = r.state.device_id
+    let my_root = b64u_or_empty(r.state.root_id_b64)
+    let member_uids = collect_roster_member_uids(r.state.user_id, ch.peer_user_id, json::Json::null(), [])
+    let expected_roots = collect_expected_member_roots(r.state, ch.peer_user_id, ch.peer_root_id_b64, Some(rs))
+    let obs_kc_seqs = observed_roster_kc_seqs_from_json([], Some(rs))
+    ensure_fresh_member_chains_for_write(
+      r,
+      cid,
+      member_uids,
+      expected_roots,
+      obs_kc_seqs,
+      fn(chains : Array[link_core::VerifiedMemberChain], _entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+        if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
+          return ()
         }
-        _ => on_err(link_ui::Notice::Failed(link_ui::why_of_status(st, resp)))
-      }
-    })
+        let my_chain = match find_verified_chain_in(chains, r.state.user_id, my_root) {
+          Some(c) => c
+          None => { on_err(link_ui::Notice::DeviceUnknown); return () }
+        }
+        match verify_chains_still_fresh_before_seal(r.state, r.state.device_id, my_chain, chains) {
+          Ok(_) => ()
+          Err(e) => {
+            if is_keychain_alert(e) {
+              emit_keychain_alert(r, cid, e)
+              on_err(link_ui::Notice::DeviceUnknown)
+            } else {
+              on_err(link_ui::Notice::Failed(link_ui::Why::Again))
+            }
+            return ()
+          }
+        }
+        let cur_ch = match r.state.find_channel(cid) {
+          Some(c) => c
+          None => { on_err(link_ui::Notice::Failed(link_ui::Why::Again)); return () }
+        }
+        let keys = keys_held(cur_ch, rs.current_epoch)
+        let made = make_link(r.state, r.origin, rs, cur_ch.task, keys, web_wall_ms(), web_random_bytes)
+        wipe_keys(keys)
+        let link = match made {
+          Ok(l) => l
+          Err(e) => {
+            eprintln("monoid.link another link failed: " + e)
+            on_err(if is_keychain_alert(e) { link_ui::Notice::DeviceUnknown } else { link_ui::Notice::Failed(link_ui::Why::Again) })
+            return ()
+          }
+        }
+        // Should the answer get lost, the one kept here may be no good any more: the next time another one is made.
+        cur_ch.link_until_ms = 0L
+        r.state.upsert_channel(cur_ch)
+        save_state(r)
+        api_request(r, "POST", "/api/v1/channels/" + cid + "/join-links", link.body, true, true, fn(st : Int, resp : String) -> Unit {
+          // (the chat moved on in between: with somebody in it by now, the server says that no link of it is good any more)
+          if (st == 409 || (st == 400 && parse_error_code(resp) == "join_proof_invalid")) && attempt < 3 {
+            another_link(r, cid, attempt + 1, on_ok, on_err)
+            return ()
+          }
+          match r.state.find_channel(cid) {
+            Some(now) if parse_http_status_ok(st) => {
+              keep_link(r, now, link)
+              save_state(r)
+              on_ok(link.url)
+            }
+            _ => on_err(link_ui::Notice::Failed(link_ui::why_of_status(st, resp)))
+          }
+        })
+      },
+      fn(err_msg : String) -> Unit {
+        on_err(if is_keychain_alert(err_msg) { link_ui::Notice::DeviceUnknown } else { link_ui::Notice::Failed(link_ui::Why::Again) })
+      },
+    )
   })
 }
 
@@ -2370,7 +2472,22 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
           return ()
         }
       }
-      let my_chain = match my_person_chain(r.state) { Ok(c) => c; Err(_) => { remove_admitting_link(r, lid); return () } }
+      let my_chain = match find_verified_chain_in(chains, r.state.user_id, my_root) {
+        Some(c) => c
+        None => { remove_admitting_link(r, lid); return () }
+      }
+      match verify_chains_still_fresh_before_seal(r.state, r.state.device_id, my_chain, chains) {
+        Ok(_) => ()
+        Err(e) => {
+          remove_admitting_link(r, lid)
+          if is_keychain_alert(e) {
+            emit_keychain_alert(r, cid, e)
+          } else {
+            schedule_admit_retry(r, cid, lid, link_ui::Why::Again)
+          }
+          return ()
+        }
+      }
       let sk_sign = match b64u_dec(r.state.sk_device_sign_b64) { Ok(b) if b.length() == 32 => b; _ => { remove_admitting_link(r, lid); return () } }
       let new_k_epoch = match web_random_bytes(32) { Ok(b) => b; Err(_) => { remove_admitting_link(r, lid); return () } }
       let now_ms = web_wall_ms()
@@ -2785,51 +2902,61 @@ fn look_for_join(r : WebRuntime, j : StoredJoin, on_known : (WentIn) -> Unit) ->
     }
     let entries_json = json::parse(body).unwrap_or(json::Json::null()).get_array("roster_entries").unwrap_or([])
     let member_uids = collect_roster_member_uids(r.state.user_id, j.peer_user_id, json::Json::null(), entries_json)
-    ensure_member_chains_for_roster(r, member_uids, fn(chains : Array[link_core::VerifiedMemberChain]) -> Unit {
-      if entries_json.length() == 0 || chains.length() == 0 {
-        on_known(WentIn::NotKnown)
-        return ()
-      }
-      let bundle = match replay_roster_json_anchored(cid, entries_json, chains, inviter_root, 0L, Bytes::new(0)) {
-        Ok(b) => b
-        Err(e) => {
-          eprintln("monoid.link roster of a chat gone into: " + e)
+    let expected_roots = collect_expected_member_roots(r.state, j.peer_user_id, j.peer_root_id_b64, None)
+    let obs_kc_seqs = observed_roster_kc_seqs_from_json(entries_json, None)
+    ensure_member_chains_for_roster(
+      r,
+      member_uids,
+      fn(chains : Array[link_core::VerifiedMemberChain]) -> Unit {
+        if entries_json.length() == 0 || chains.length() == 0 {
           on_known(WentIn::NotKnown)
           return ()
         }
-      }
-      let my_root = b64u_or_empty(r.state.root_id_b64)
-      if !is_root_member_here(bundle.roster, my_root) {
-        not_in()
-        return ()
-      }
-      if r.state.find_channel(cid) is Some(_) {
-        // (asked twice at once)
+        let bundle = match replay_roster_json_anchored(cid, entries_json, chains, inviter_root, 0L, Bytes::new(0)) {
+          Ok(b) => b
+          Err(e) => {
+            eprintln("monoid.link roster of a chat gone into: " + e)
+            on_known(WentIn::NotKnown)
+            return ()
+          }
+        }
+        let my_root = b64u_or_empty(r.state.root_id_b64)
+        if !is_root_member_here(bundle.roster, my_root) {
+          not_in()
+          return ()
+        }
+        if r.state.find_channel(cid) is Some(_) {
+          // (asked twice at once)
+          r.state.drop_join(cid)
+          save_state(r)
+          on_known(WentIn::In(cid))
+          return ()
+        }
+        let from_start = reads_from_start(bundle.roster)
+        let ch = StoredChannel::{
+          ..chat_come_into(j, bundle.creator_root_id),
+          roster_seq: bundle.roster.roster_seq,
+          roster_head_b64: b64u(bundle.roster.head_hash),
+          current_epoch: bundle.roster.current_epoch,
+          join_epoch: if from_start { 1L } else { find_member_join_epoch(entries_json, my_root, bundle.roster.current_epoch) },
+          from_start,
+        }
+        put_verified_roster(r, cid, bundle.roster)
+        put_verified_roster_hashes(r, cid, bundle.entry_hashes)
+        persist_roster_heads(ch, bundle.entry_hashes)
         r.state.drop_join(cid)
+        r.state.upsert_channel(ch)
         save_state(r)
+        web_op("request_persist", "")
+        emit_channel(r, ch)
+        connect_ws(r)
         on_known(WentIn::In(cid))
-        return ()
-      }
-      let from_start = reads_from_start(bundle.roster)
-      let ch = StoredChannel::{
-        ..chat_come_into(j, bundle.creator_root_id),
-        roster_seq: bundle.roster.roster_seq,
-        roster_head_b64: b64u(bundle.roster.head_hash),
-        current_epoch: bundle.roster.current_epoch,
-        join_epoch: if from_start { 1L } else { find_member_join_epoch(entries_json, my_root, bundle.roster.current_epoch) },
-        from_start,
-      }
-      put_verified_roster(r, cid, bundle.roster)
-      put_verified_roster_hashes(r, cid, bundle.entry_hashes)
-      persist_roster_heads(ch, bundle.entry_hashes)
-      r.state.drop_join(cid)
-      r.state.upsert_channel(ch)
-      save_state(r)
-      web_op("request_persist", "")
-      emit_channel(r, ch)
-      connect_ws(r)
-      on_known(WentIn::In(cid))
-    })
+      },
+      cid=cid,
+      expected_roots=expected_roots,
+      observed_kc_seqs=obs_kc_seqs,
+      on_err=fn(_e : String) -> Unit { on_known(WentIn::NotKnown) },
+    )
   })
 }
 
@@ -3017,201 +3144,265 @@ fn submit_join_offer(
       return ()
     }
   }
-  let chains = [
+  let offer_entries_json = offer.get_array("roster_entries").unwrap_or([])
+  let offer_chains = [
     link_core::VerifiedMemberChain::{ user_id: card.inviter_user_id, chain: inv_chain },
     link_core::VerifiedMemberChain::{ user_id: r.state.user_id, chain: my_chain },
   ]
-  let bundle = match replay_roster_json_anchored(card.channel_id, offer.get_array("roster_entries").unwrap_or([]), chains, card.inviter_root_id, 0L, Bytes::new(0)) {
+  let offer_bundle = match replay_roster_json_anchored(card.channel_id, offer_entries_json, offer_chains, card.inviter_root_id, 0L, Bytes::new(0)) {
     Ok(b) => b
     Err(e) => {
       fail_join(r, opened, "join roster verify failed: " + e, false)
       return ()
     }
   }
-  let roster = bundle.roster
-  // Use RAW local clock for join offer expiry verification (never sign_clock_offset_ms!).
-  let raw_now = web_wall_ms()
-  match core_err(link_core::check_join_offer(roster, inv_chain, inv_entries, sealed, card, keys.pk_join, raw_now)) {
+  let raw_now_pre = web_wall_ms()
+  match core_err(link_core::check_join_offer(offer_bundle.roster, inv_chain, inv_entries, sealed, card, keys.pk_join, raw_now_pre)) {
     Ok(_) => ()
     Err(e) => {
       fail_join(r, opened, "check_join_offer failed: " + e, false)
       return ()
     }
   }
-  let new_epoch = roster.current_epoch + 1L
-  let k_epoch = match web_random_bytes(32) {
-    Ok(b) => b
-    Err(e) => { fail_join(r, opened, "rng failed: " + e, true); return () }
-  }
-  let sk_sign = match b64u_dec(r.state.sk_device_sign_b64) {
-    Ok(b) if b.length() == 32 => b
-    _ => { wipe(k_epoch); fail_join(r, opened, "missing local sign key", false); return () }
-  }
-  let join_sig = match core_err(link_core::sign_member_join(keys.sign_seed, card.channel_id, card.join_id, r.state.user_id, my_chain.root_id)) {
-    Ok(s) => s
-    Err(e) => { wipe(k_epoch); fail_join(r, opened, "sign_member_join failed: " + e, true); return () }
-  }
-  let wrap_nonce = match web_random_bytes(24) {
-    Ok(b) => b
-    Err(e) => { wipe(k_epoch); fail_join(r, opened, "rng failed: " + e, true); return () }
-  }
-  let card_key_box = match core_err(link_core::seal_join_card_key(k_epoch, card.channel_id, new_epoch, card.join_id, wrap_nonce, keys.card_key)) {
-    Ok(b) => b
-    Err(e) => { wipe(k_epoch); fail_join(r, opened, "seal_join_card_key failed: " + e, true); return () }
-  }
-  let commit = match core_err(link_core::compute_epoch_key_commit(card.channel_id, new_epoch, k_epoch)) {
-    Ok(c) => c
-    Err(e) => { wipe(k_epoch); fail_join(r, opened, "compute_epoch_key_commit failed: " + e, true); return () }
-  }
-  let unsigned_join = link_core::RosterEntry::{
-    channel_id: card.channel_id,
-    roster_seq: roster.roster_seq + 1L,
-    prev_hash: roster.head_hash,
-    kind: link_core::RosterEntryKind::MemberJoin,
-    epoch_id: new_epoch,
-    actor_kind: link_core::RosterActorKind::Device,
-    actor_root_id: my_chain.root_id,
-    actor_id: r.state.device_id,
-    actor_keychain_seq: my_chain.head_seq,
-    payload: link_core::RosterPayload::{
-      ..link_core::RosterPayload::empty(),
-      join_id: Some(card.join_id),
-      member_user_id: Some(r.state.user_id),
-      member_root_id: Some(my_chain.root_id),
-      member_name: Some(link_core::clean_join_text(r.state.display_name)),
-      join_sig: Some(join_sig),
-      card_key_box: Some(card_key_box),
-      epoch_key_commit: Some(commit),
-      anchor_seq: Some(0L),
-      anchor_msg_hash: Some(zeros(32)),
-    },
-    created_at_ms: raw_now,
-    sig: zeros(64),
-  }
-  let join_entry = match core_err(link_core::sign_roster_entry(unsigned_join, sk_sign)) {
-    Ok(e) => e
-    Err(e) => { wipe(k_epoch); fail_join(r, opened, "名册签名失败: " + e, false); return () }
-  }
-  let join_hash = match core_err(link_core::roster_entry_hash(join_entry)) {
-    Ok(h) => h
-    Err(e) => { wipe(k_epoch); fail_join(r, opened, "名册哈希计算失败: " + e, false); return () }
-  }
-  let next_roster = match core_err(link_core::apply_roster_entry(roster, join_entry, chains)) {
-    Ok(rs) => rs
-    Err(e) => { wipe(k_epoch); fail_join(r, opened, "加入名册更新失败: " + e, false); return () }
-  }
-  let recips = match core_err(link_core::derive_epoch_recipients(next_roster, chains, raw_now, min_suite=link_core::suite_id_v2)) {
-    Ok(rs) => rs
-    Err(e) => { wipe(k_epoch); fail_join(r, opened, "生成加密收件人失败: " + e, false); return () }
-  }
-  let join_people = build_room_people(next_roster, my_chain.root_id, r.state.display_name, card.inviter_user_id, "")
-  let boxes_json = match epoch_boxes_json_arr(card.channel_id, new_epoch, k_epoch, recips, next_roster, chains, join_people) {
-    Ok(bs) => bs
-    Err(e) => {
-      wipe(k_epoch)
-      eprintln("monoid.link join epoch boxes failed: " + e)
-      match strip_box_too_old_prefix(e) {
-        Some(_) => link_no_good(r, opened, link_ui::LinkTrouble::TooOld)
-        None => fail_join(r, opened, e, false)
-      }
-      return ()
-    }
-  }
-  let entry_j = match roster_entry_json_obj(join_entry, join_hash) {
-    Ok(j) => j
-    Err(e) => {
-      wipe(k_epoch)
-      fail_join(r, opened, e, false)
-      return ()
-    }
-  }
-  let join_fields : Array[(String, json::Json)] = [
-    ("lookup_key_b64", json::Json::str(opened.lookup_key_b64)),
-    ("expected_roster_seq", json::Json::int(roster.roster_seq)),
-    ("expected_epoch_id", json::Json::int(roster.current_epoch)),
-    ("entry", entry_j),
-    ("epoch_boxes", json::Json::arr(boxes_json)),
-  ]
-  let keys_before = match keys_by_link(roster, opened.secret, offer) {
-    Ok(ks) => ks
-    Err(e) => {
-      wipe(k_epoch)
-      fail_join(r, opened, "keys from before failed: " + e, false)
-      return ()
-    }
-  }
-  if keys_before.length() > 0 {
-    // (should the answer get lost, they are read from the server like the others: the link opens nothing any more by then)
-    match earlier_boxes(card.channel_id, keys_before, "dev:" + r.state.device_id, b64u_or_empty(r.state.pk_device_box_b64), web_random_bytes) {
-      Ok(bs) => join_fields.push(("earlier_boxes", bs))
-      Err(e) => {
-        wipe(k_epoch)
-        wipe_keys(keys_before)
-        fail_join(r, opened, "keys from before not sealed: " + e, true)
+  let obs_kc_seqs = observed_roster_kc_seqs_from_json(offer_entries_json, Some(offer_bundle.roster))
+  merge_observed_kc_seq(obs_kc_seqs, card.inviter_root_id, inv_chain.head_seq)
+  let my_uid = r.state.user_id
+  let my_root = my_chain.root_id
+  let gen = r.state_gen
+  let req_device_id = r.state.device_id
+  ensure_fresh_member_chains_for_write(
+    r,
+    card.channel_id,
+    [my_uid, card.inviter_user_id],
+    [(my_uid, my_root), (card.inviter_user_id, card.inviter_root_id)],
+    obs_kc_seqs,
+    fn(fresh_chains : Array[link_core::VerifiedMemberChain], fresh_entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+      if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
         return ()
       }
-    }
-  }
-  put_verified_chain(r, card.inviter_user_id, inv_chain)
-  put_verified_chain(r, r.state.user_id, my_chain)
-  put_verified_roster(r, card.channel_id, next_roster)
-  let next_hashes : Array[Bytes] = []
-  for h in bundle.entry_hashes {
-    next_hashes.push(h)
-  }
-  next_hashes.push(join_hash)
-  put_verified_roster_hashes(r, card.channel_id, next_hashes)
-  r.state.keep_join(join_of(opened, card))
-  save_state(r)
-  api_request(r, "POST", "/api/v1/channels/" + card.channel_id + "/join", json_str(json::Json::obj(join_fields)), true, true, fn(st : Int, resp : String) -> Unit {
-    if !parse_http_status_ok(st) {
-      wipe(k_epoch)
-      wipe_keys(keys_before)
-      if st == 409 || st == 0 || st >= 500 {
-        let go_on = fn() -> Unit {
-          if st == 409 && attempt < 3 {
-            join_by_link(r, opened, attempt + 1)
+      let fresh_inv_chain = match find_verified_chain_in(fresh_chains, card.inviter_user_id, card.inviter_root_id) {
+        Some(c) => c
+        None => { fail_join(r, opened, "KEYCHAIN_ALERT: missing fresh inviter keychain", false); return () }
+      }
+      let fresh_my_chain = match find_verified_chain_in(fresh_chains, my_uid, my_root) {
+        Some(c) => c
+        None => { fail_join(r, opened, "KEYCHAIN_ALERT: missing fresh own keychain", false); return () }
+      }
+      let fresh_inv_entries = match find_entries_for_uid(fresh_entries, card.inviter_user_id) {
+        Some(es) => es
+        None => { fail_join(r, opened, "KEYCHAIN_ALERT: missing fresh inviter keychain entries", false); return () }
+      }
+      let chains = [
+        link_core::VerifiedMemberChain::{ user_id: card.inviter_user_id, chain: fresh_inv_chain },
+        link_core::VerifiedMemberChain::{ user_id: r.state.user_id, chain: fresh_my_chain },
+      ]
+      match verify_chains_still_fresh_before_seal(r.state, r.state.device_id, fresh_my_chain, chains) {
+        Ok(_) => ()
+        Err(e) => {
+          if is_keychain_alert(e) {
+            emit_keychain_alert(r, card.channel_id, e)
+          }
+          fail_join(r, opened, e, false)
+          return ()
+        }
+      }
+      let bundle = match replay_roster_json_anchored(card.channel_id, offer_entries_json, chains, card.inviter_root_id, 0L, Bytes::new(0)) {
+        Ok(b) => b
+        Err(e) => {
+          fail_join(r, opened, "join roster verify failed: " + e, false)
+          return ()
+        }
+      }
+      let roster = bundle.roster
+      // Use RAW local clock for join offer expiry verification (never sign_clock_offset_ms!).
+      let raw_now = web_wall_ms()
+      match core_err(link_core::check_join_offer(roster, fresh_inv_chain, fresh_inv_entries, sealed, card, keys.pk_join, raw_now)) {
+        Ok(_) => ()
+        Err(e) => {
+          fail_join(r, opened, "check_join_offer failed: " + e, false)
+          return ()
+        }
+      }
+      let new_epoch = roster.current_epoch + 1L
+      let k_epoch = match web_random_bytes(32) {
+        Ok(b) => b
+        Err(e) => { fail_join(r, opened, "rng failed: " + e, true); return () }
+      }
+      let sk_sign = match b64u_dec(r.state.sk_device_sign_b64) {
+        Ok(b) if b.length() == 32 => b
+        _ => { wipe(k_epoch); fail_join(r, opened, "missing local sign key", false); return () }
+      }
+      let join_sig = match core_err(link_core::sign_member_join(keys.sign_seed, card.channel_id, card.join_id, r.state.user_id, fresh_my_chain.root_id)) {
+        Ok(s) => s
+        Err(e) => { wipe(k_epoch); fail_join(r, opened, "sign_member_join failed: " + e, true); return () }
+      }
+      let wrap_nonce = match web_random_bytes(24) {
+        Ok(b) => b
+        Err(e) => { wipe(k_epoch); fail_join(r, opened, "rng failed: " + e, true); return () }
+      }
+      let card_key_box = match core_err(link_core::seal_join_card_key(k_epoch, card.channel_id, new_epoch, card.join_id, wrap_nonce, keys.card_key)) {
+        Ok(b) => b
+        Err(e) => { wipe(k_epoch); fail_join(r, opened, "seal_join_card_key failed: " + e, true); return () }
+      }
+      let commit = match core_err(link_core::compute_epoch_key_commit(card.channel_id, new_epoch, k_epoch)) {
+        Ok(c) => c
+        Err(e) => { wipe(k_epoch); fail_join(r, opened, "compute_epoch_key_commit failed: " + e, true); return () }
+      }
+      let unsigned_join = link_core::RosterEntry::{
+        channel_id: card.channel_id,
+        roster_seq: roster.roster_seq + 1L,
+        prev_hash: roster.head_hash,
+        kind: link_core::RosterEntryKind::MemberJoin,
+        epoch_id: new_epoch,
+        actor_kind: link_core::RosterActorKind::Device,
+        actor_root_id: fresh_my_chain.root_id,
+        actor_id: r.state.device_id,
+        actor_keychain_seq: fresh_my_chain.head_seq,
+        payload: link_core::RosterPayload::{
+          ..link_core::RosterPayload::empty(),
+          join_id: Some(card.join_id),
+          member_user_id: Some(r.state.user_id),
+          member_root_id: Some(fresh_my_chain.root_id),
+          member_name: Some(link_core::clean_join_text(r.state.display_name)),
+          join_sig: Some(join_sig),
+          card_key_box: Some(card_key_box),
+          epoch_key_commit: Some(commit),
+          anchor_seq: Some(0L),
+          anchor_msg_hash: Some(zeros(32)),
+        },
+        created_at_ms: raw_now,
+        sig: zeros(64),
+      }
+      let join_entry = match core_err(link_core::sign_roster_entry(unsigned_join, sk_sign)) {
+        Ok(e) => e
+        Err(e) => { wipe(k_epoch); fail_join(r, opened, "名册签名失败: " + e, false); return () }
+      }
+      let join_hash = match core_err(link_core::roster_entry_hash(join_entry)) {
+        Ok(h) => h
+        Err(e) => { wipe(k_epoch); fail_join(r, opened, "名册哈希计算失败: " + e, false); return () }
+      }
+      let next_roster = match core_err(link_core::apply_roster_entry(roster, join_entry, chains)) {
+        Ok(rs) => rs
+        Err(e) => { wipe(k_epoch); fail_join(r, opened, "加入名册更新失败: " + e, false); return () }
+      }
+      let recips = match core_err(link_core::derive_epoch_recipients(next_roster, chains, raw_now, min_suite=link_core::suite_id_v2)) {
+        Ok(rs) => rs
+        Err(e) => { wipe(k_epoch); fail_join(r, opened, "生成加密收件人失败: " + e, false); return () }
+      }
+      let join_people = build_room_people(next_roster, fresh_my_chain.root_id, r.state.display_name, card.inviter_user_id, "")
+      let boxes_json = match epoch_boxes_json_arr(card.channel_id, new_epoch, k_epoch, recips, next_roster, chains, join_people) {
+        Ok(bs) => bs
+        Err(e) => {
+          wipe(k_epoch)
+          eprintln("monoid.link join epoch boxes failed: " + e)
+          match strip_box_too_old_prefix(e) {
+            Some(_) => link_no_good(r, opened, link_ui::LinkTrouble::TooOld)
+            None => fail_join(r, opened, e, false)
+          }
+          return ()
+        }
+      }
+      let entry_j = match roster_entry_json_obj(join_entry, join_hash) {
+        Ok(j) => j
+        Err(e) => {
+          wipe(k_epoch)
+          fail_join(r, opened, e, false)
+          return ()
+        }
+      }
+      let join_fields : Array[(String, json::Json)] = [
+        ("lookup_key_b64", json::Json::str(opened.lookup_key_b64)),
+        ("expected_roster_seq", json::Json::int(roster.roster_seq)),
+        ("expected_epoch_id", json::Json::int(roster.current_epoch)),
+        ("entry", entry_j),
+        ("epoch_boxes", json::Json::arr(boxes_json)),
+      ]
+      let keys_before = match keys_by_link(roster, opened.secret, offer) {
+        Ok(ks) => ks
+        Err(e) => {
+          wipe(k_epoch)
+          fail_join(r, opened, "keys from before failed: " + e, false)
+          return ()
+        }
+      }
+      if keys_before.length() > 0 {
+        // (should the answer get lost, they are read from the server like the others: the link opens nothing any more by then)
+        match earlier_boxes(card.channel_id, keys_before, "dev:" + r.state.device_id, b64u_or_empty(r.state.pk_device_box_b64), web_random_bytes) {
+          Ok(bs) => join_fields.push(("earlier_boxes", bs))
+          Err(e) => {
+            wipe(k_epoch)
+            wipe_keys(keys_before)
+            fail_join(r, opened, "keys from before not sealed: " + e, true)
             return ()
           }
-          say_of_link(r, opened, [
-            link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, true)),
-            link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))),
-          ])
         }
-        adopt_already_joined_channel(r, opened, go_on, go_on)
-        return ()
       }
-      r.state.drop_join(card.channel_id)
+      put_verified_chain(r, card.inviter_user_id, fresh_inv_chain)
+      put_verified_chain(r, r.state.user_id, fresh_my_chain)
+      put_verified_roster(r, card.channel_id, next_roster)
+      let next_hashes : Array[Bytes] = []
+      for h in bundle.entry_hashes {
+        next_hashes.push(h)
+      }
+      next_hashes.push(join_hash)
+      put_verified_roster_hashes(r, card.channel_id, next_hashes)
+      r.state.keep_join(join_of(opened, card))
       save_state(r)
-      match link_refused(st, parse_error_code(resp)) {
-        Some(why) => link_no_good(r, opened, why)
-        None => say_of_link(r, opened, [failed, link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp)))])
-      }
-      return ()
-    }
-    let ch = StoredChannel::{
-      ..chat_come_into(join_of(opened, card), bundle.creator_root_id),
-      roster_seq: next_roster.roster_seq,
-      roster_head_b64: b64u(join_hash),
-      current_epoch: new_epoch,
-      join_epoch: if keys_before.length() > 0 { 1L } else { new_epoch },
-      from_start: reads_from_start(next_roster),
-    }
-    for k in keys_before {
-      ch.set_epoch_key(k.0, b64u(k.1))
-    }
-    ch.set_epoch_key(new_epoch, b64u(k_epoch))
-    wipe(k_epoch)
-    wipe_keys(keys_before)
-    persist_roster_heads(ch, next_hashes)
-    r.state.drop_join(ch.channel_id)
-    r.state.upsert_channel(ch)
-    save_state(r)
-    web_op("request_persist", "")
-    emit_channel(r, ch)
-    connect_ws(r)
-    came_in_by_link(r, opened, ch.channel_id)
-  })
+      api_request(r, "POST", "/api/v1/channels/" + card.channel_id + "/join", json_str(json::Json::obj(join_fields)), true, true, fn(st : Int, resp : String) -> Unit {
+        if !parse_http_status_ok(st) {
+          wipe(k_epoch)
+          wipe_keys(keys_before)
+          if st == 409 || st == 0 || st >= 500 {
+            let go_on = fn() -> Unit {
+              if st == 409 && attempt < 3 {
+                join_by_link(r, opened, attempt + 1)
+                return ()
+              }
+              say_of_link(r, opened, [
+                link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, true)),
+                link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))),
+              ])
+            }
+            adopt_already_joined_channel(r, opened, go_on, go_on)
+            return ()
+          }
+          r.state.drop_join(card.channel_id)
+          save_state(r)
+          match link_refused(st, parse_error_code(resp)) {
+            Some(why) => link_no_good(r, opened, why)
+            None => say_of_link(r, opened, [failed, link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp)))])
+          }
+          return ()
+        }
+        let ch = StoredChannel::{
+          ..chat_come_into(join_of(opened, card), bundle.creator_root_id),
+          roster_seq: next_roster.roster_seq,
+          roster_head_b64: b64u(join_hash),
+          current_epoch: new_epoch,
+          join_epoch: if keys_before.length() > 0 { 1L } else { new_epoch },
+          from_start: reads_from_start(next_roster),
+        }
+        for k in keys_before {
+          ch.set_epoch_key(k.0, b64u(k.1))
+        }
+        ch.set_epoch_key(new_epoch, b64u(k_epoch))
+        wipe(k_epoch)
+        wipe_keys(keys_before)
+        persist_roster_heads(ch, next_hashes)
+        r.state.drop_join(ch.channel_id)
+        r.state.upsert_channel(ch)
+        save_state(r)
+        web_op("request_persist", "")
+        emit_channel(r, ch)
+        connect_ws(r)
+        came_in_by_link(r, opened, ch.channel_id)
+      })
+    },
+    fn(err_msg : String) -> Unit {
+      fail_join(r, opened, err_msg, false)
+    },
+    extra_expected_snapshots=[(card.inviter_user_id, inv_chain.head_seq, b64u(inv_chain.head_hash))],
+  )
 }
 
 // ---- Verified roster & chain cache (trustless client-side verification) ----
@@ -3245,13 +3436,7 @@ fn find_verified_chain(r : WebRuntime, uid : String) -> Option[link_core::Person
 }
 
 fn put_verified_chain(r : WebRuntime, uid : String, chain : link_core::PersonChainState) -> Unit {
-  for i in 0..<r.verified_chains.length() {
-    if r.verified_chains[i].user_id == uid {
-      r.verified_chains[i] = link_core::VerifiedMemberChain::{ user_id: uid, chain }
-      return ()
-    }
-  }
-  r.verified_chains.push(link_core::VerifiedMemberChain::{ user_id: uid, chain })
+  let _ = upsert_verified_chain_monotonic(r.verified_chains, uid, chain)
 }
 
 /// The devices of the person `root` are read anew the next time they are needed.
@@ -3290,13 +3475,23 @@ fn remove_str(arr : Array[String], s : String) -> Unit {
   }
 }
 
+/// Records or clears a failed sync entry. Only transient errors (`!ok && !wrong`)
+/// enter `failed_syncs` so the next ping retries them; permanent verification failures
+/// (`wrong == true`) do not.
+fn record_failed_sync(failed_syncs : Array[String], cid : String, ok : Bool, wrong : Bool) -> Bool {
+  remove_str(failed_syncs, cid)
+  if !ok && !wrong {
+    failed_syncs.push(cid)
+    return true
+  }
+  false
+}
+
 /// `wrong`: what came does not hold, and would not a second time. What failed on the way is read again by itself.
 fn finish_sync(r : WebRuntime, cid : String, ok : Bool, wrong~ : Bool = false) -> Unit {
   remove_str(r.active_syncs, cid)
-  remove_str(r.failed_syncs, cid)
   match r.state.find_channel(cid) { Some(ch) => tell_changes(r, ch); None => () }
-  if !ok && !wrong {
-    r.failed_syncs.push(cid)
+  if record_failed_sync(r.failed_syncs, cid, ok, wrong) {
     // (with a ping on its way, its pong does this)
     if r.ws_authed && !r.ws_ping_awaiting_pong {
       web_op("ws_ping_arm_next", next_ping_ms(r).to_string())
@@ -3422,71 +3617,428 @@ fn remove_epoch_key(ch : StoredChannel, epoch_id : Int64) -> Unit {
   }
 }
 
-/// `on_ready([])`: they could not be read now, which is held against nobody.
-fn fetch_member_chains_step(
-  r : WebRuntime,
-  uids : Array[String],
-  idx : Int,
-  acc : Array[link_core::VerifiedMemberChain],
-  on_ready : (Array[link_core::VerifiedMemberChain]) -> Unit,
-) -> Unit {
-  if idx >= uids.length() {
-    on_ready(acc)
-    return ()
-  }
-  let uid = uids[idx]
-  if uid == r.state.user_id {
-    fetch_member_chains_step(r, uids, idx + 1, acc, on_ready)
-    return ()
-  }
-  match find_verified_chain(r, uid) {
-    Some(pc) => {
-      acc.push(link_core::VerifiedMemberChain::{ user_id: uid, chain: pc })
-      fetch_member_chains_step(r, uids, idx + 1, acc, on_ready)
+fn find_verified_chain_in(
+  chains : Array[link_core::VerifiedMemberChain],
+  uid : String,
+  root_id : Bytes,
+) -> Option[link_core::PersonChainState] {
+  for c in chains {
+    if c.user_id == uid && (root_id.length() != 32 || link_core::ct_bytes_eq(c.chain.root_id, root_id)) {
+      return Some(c.chain)
     }
-    None => {
-      api_request(r, "GET", "/api/v1/users/" + uid + "/keychain", "", true, true, fn(st : Int, body : String) -> Unit {
-        if parse_http_status_ok(st) {
-          let kj = json::parse(body).unwrap_or(json::Json::null())
-          match parse_person_entries_json(kj.get_array("entries").unwrap_or([])) {
-            Ok(es) if es.length() > 0 => {
-              match core_err(link_core::replay_person_chain(es)) {
-                Ok(pc) => {
-                  put_verified_chain(r, uid, pc)
-                  acc.push(link_core::VerifiedMemberChain::{ user_id: uid, chain: pc })
-                }
-                Err(_) => ()
+  }
+  None
+}
+
+fn find_entries_for_uid(
+  entries : Array[(String, Array[link_core::PersonKeyChainEntry])],
+  uid : String,
+) -> Option[Array[link_core::PersonKeyChainEntry]] {
+  for p in entries {
+    if p.0 == uid {
+      return Some(p.1)
+    }
+  }
+  None
+}
+
+fn emit_keychain_alert(r : WebRuntime, cid : String, err_msg : String) -> Unit {
+  eprintln("monoid.link keychain alert: " + err_msg)
+  if cid != "" {
+    (r.emit)(link_ui::Ev::RoomDoubted(cid, link_ui::RoomDoubt::{ peer: true, order: false }, false, err_msg))
+  } else {
+    (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::DeviceUnknown))
+  }
+}
+
+fn fetch_member_chains_parallel(
+  r : WebRuntime,
+  cid : String,
+  to_fetch : Array[String],
+  expected_roots : Array[(String, Bytes)],
+  observed_kc_seqs : Array[(Bytes, Int64)],
+  fresh : Bool,
+  initial_chains : Array[link_core::VerifiedMemberChain],
+  initial_entries : Array[(String, Array[link_core::PersonKeyChainEntry])],
+  on_ready : (Array[link_core::VerifiedMemberChain], Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit,
+  on_err : (String) -> Unit,
+  extra_expected_snapshots~ : Array[(String, Int64, String)] = [],
+) -> Unit {
+  if to_fetch.length() == 0 {
+    on_ready(initial_chains, initial_entries)
+    return ()
+  }
+  let gen = r.state_gen
+  let req_device_id = r.state.device_id
+  let slots : Array[Option[(Int, String)]] = []
+  for _ in to_fetch {
+    slots.push(None)
+  }
+  let remaining = [to_fetch.length()]
+  let done = [false]
+  for i in 0..<to_fetch.length() {
+    let uid = to_fetch[i]
+    api_request(r, "GET", "/api/v1/users/" + uid + "/keychain", "", true, true, fn(st : Int, body : String) -> Unit {
+      if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
+        return ()
+      }
+      if done[0] || slots[i] is Some(_) {
+        return ()
+      }
+      slots[i] = Some((st, body))
+      remaining[0] = remaining[0] - 1
+      if remaining[0] > 0 {
+        return ()
+      }
+      done[0] = true
+      let results : Array[(Int, String)] = []
+      for slot in slots {
+        match slot {
+          Some(p) => results.push(p)
+          None => results.push((0, ""))
+        }
+      }
+      match finalize_fetched_member_chains(
+        r.state,
+        to_fetch,
+        results,
+        expected_roots,
+        observed_kc_seqs,
+        r.state.user_id,
+        r.state.device_id,
+        fresh,
+        initial_chains,
+        initial_entries,
+        extra_expected_snapshots=extra_expected_snapshots,
+      ) {
+        Ok((chains, entries, state_dirty)) => {
+          for vc in chains {
+            put_verified_chain(r, vc.user_id, vc.chain)
+          }
+          if state_dirty {
+            save_state(r)
+          }
+          on_ready(chains, entries)
+        }
+        Err((err_msg, save_now, is_alert)) => {
+          for vc in initial_chains {
+            put_verified_chain(r, vc.user_id, vc.chain)
+          }
+          if save_now {
+            save_state(r)
+          }
+          if is_alert {
+            emit_keychain_alert(r, cid, err_msg)
+          } else if fresh {
+            eprintln("monoid.link " + err_msg)
+          }
+          on_err(err_msg)
+        }
+      }
+    })
+  }
+}
+
+/// Freshness-enforcing chain fetch for every epoch-sealing write, WS claim, and post-revoke rotation.
+/// Re-fetches all members in parallel (skipping own GET only when this device is the sole active
+/// device and passes local freshness guards, unless `force_fetch_self` is true), enforces
+/// `known_chains` anti-rollback/anti-fork and `observed_kc_seqs`, and fails closed on 404/errors.
+fn ensure_fresh_member_chains_for_write(
+  r : WebRuntime,
+  cid : String,
+  member_uids : Array[String],
+  expected_roots : Array[(String, Bytes)],
+  observed_kc_seqs : Array[(Bytes, Int64)],
+  on_ready : (Array[link_core::VerifiedMemberChain], Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit,
+  on_err : (String) -> Unit,
+  force_fetch_self~ : Bool = false,
+  extra_expected_snapshots~ : Array[(String, Int64, String)] = [],
+) -> Unit {
+  let initial_chains : Array[link_core::VerifiedMemberChain] = []
+  let initial_entries : Array[(String, Array[link_core::PersonKeyChainEntry])] = []
+  let to_fetch : Array[String] = []
+  if r.state.user_id != "" {
+    let mut skipped_self = false
+    if !force_fetch_self {
+      match parse_person_entries_b64(r.state.keychain_entries_b64) {
+        Ok(local_es) => {
+          match core_err(link_core::replay_person_chain(local_es)) {
+            Ok(local_mc) => {
+              if can_skip_own_keychain_fetch(r.state, local_mc, local_es, r.state.device_id, observed_kc_seqs) {
+                put_verified_chain(r, r.state.user_id, local_mc)
+                initial_chains.push(link_core::VerifiedMemberChain::{ user_id: r.state.user_id, chain: local_mc })
+                initial_entries.push((r.state.user_id, local_es))
+                skipped_self = true
               }
             }
-            _ => ()
+            Err(_) => ()
           }
-        } else if st != 404 {
-          on_ready([])
-          return ()
         }
-        fetch_member_chains_step(r, uids, idx + 1, acc, on_ready)
-      })
+        Err(_) => ()
+      }
+    }
+    if !skipped_self {
+      to_fetch.push(r.state.user_id)
     }
   }
+  for uid in member_uids {
+    if uid != "" && uid != r.state.user_id && !has_str(to_fetch, uid) {
+      to_fetch.push(uid)
+    }
+  }
+  if initial_chains.length() == 0 && to_fetch.length() == 0 {
+    on_err(KEYCHAIN_ALERT_PREFIX + " empty member list")
+    return ()
+  }
+  fetch_member_chains_parallel(
+    r, cid, to_fetch, expected_roots, observed_kc_seqs, true, initial_chains, initial_entries, on_ready, on_err,
+    extra_expected_snapshots=extra_expected_snapshots,
+  )
 }
 
 fn ensure_member_chains_for_roster(
   r : WebRuntime,
   member_uids : Array[String],
   on_ready : (Array[link_core::VerifiedMemberChain]) -> Unit,
+  cid~ : String = "",
+  expected_roots~ : Array[(String, Bytes)] = [],
+  observed_kc_seqs~ : Array[(Bytes, Int64)] = [],
+  on_err~ : (String) -> Unit = fn(_e : String) -> Unit { () },
 ) -> Unit {
   let my_chain = match my_person_chain(r.state) {
     Ok(c) => c
-    Err(_) => {
-      on_ready([])
+    Err(e) => {
+      on_err(e)
       return ()
     }
   }
   put_verified_chain(r, r.state.user_id, my_chain)
-  let chains : Array[link_core::VerifiedMemberChain] = [
-    link_core::VerifiedMemberChain::{ user_id: r.state.user_id, chain: my_chain },
-  ]
-  fetch_member_chains_step(r, member_uids, 0, chains, on_ready)
+  let initial_chains : Array[link_core::VerifiedMemberChain] = []
+  let to_fetch : Array[String] = []
+  if chain_needs_refresh(r.state, my_chain, observed_kc_seqs) {
+    if r.state.user_id != "" {
+      to_fetch.push(r.state.user_id)
+    }
+  } else {
+    initial_chains.push(link_core::VerifiedMemberChain::{ user_id: r.state.user_id, chain: my_chain })
+  }
+  for uid in member_uids {
+    if uid == "" || uid == r.state.user_id || has_str(to_fetch, uid) {
+      continue
+    }
+    match find_verified_chain(r, uid) {
+      Some(pc) if !chain_needs_refresh(r.state, pc, observed_kc_seqs) => {
+        initial_chains.push(link_core::VerifiedMemberChain::{ user_id: uid, chain: pc })
+      }
+      _ => to_fetch.push(uid)
+    }
+  }
+  fetch_member_chains_parallel(
+    r,
+    cid,
+    to_fetch,
+    expected_roots,
+    observed_kc_seqs,
+    false,
+    initial_chains,
+    [],
+    fn(out : Array[link_core::VerifiedMemberChain], _es : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+      on_ready(out)
+    },
+    fn(err_msg : String) -> Unit {
+      on_err(err_msg)
+    },
+  )
+}
+
+fn refresh_my_keychain_on_ws_event(r : WebRuntime) -> Unit {
+  if r.tab_locked || r.store_corrupt || r.state.session_token == "" || r.state.user_id == "" {
+    return ()
+  }
+  let gen = r.state_gen
+  let req_device_id = r.state.device_id
+  let uid = r.state.user_id
+  api_request(r, "GET", "/api/v1/users/" + uid + "/keychain", "", true, true, fn(st : Int, body : String) -> Unit {
+    if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
+      return ()
+    }
+    if !parse_http_status_ok(st) {
+      if is_transient_keychain_http_status(st) {
+        eprintln("monoid.link " + keychain_fetch_failed_msg(uid, st))
+      } else {
+        emit_keychain_alert(r, "", KEYCHAIN_ALERT_PREFIX + " keychain_updated fetch failed (HTTP " + st.to_string() + ")")
+      }
+      return ()
+    }
+    match handle_keychain_updated_payload(r.state, body) {
+      Ok((pc, changed, active)) => {
+        put_verified_chain(r, uid, pc)
+        if changed {
+          save_state(r)
+        }
+        if !active {
+          emit_keychain_alert(r, "", KEYCHAIN_ALERT_PREFIX + " local device revoked on keychain")
+        }
+      }
+      Err(err_msg) => {
+        emit_keychain_alert(r, "", err_msg)
+      }
+    }
+  })
+}
+
+/// After `auth_ok`, backfills chats created on another device while this device was offline.
+/// Only fetches `GET /api/v1/channels` when `my_chain` has at least two active devices so
+/// single-device sessions do not spend an extra request on every connect.
+fn backfill_unseen_channels_if_multi_device(r : WebRuntime) -> Unit {
+  if r.tab_locked || r.store_corrupt || r.state.session_token == "" {
+    return ()
+  }
+  match my_person_chain(r.state) {
+    Ok(mc) if has_multiple_active_devices(mc) => ()
+    _ => return ()
+  }
+  let gen = r.state_gen
+  let req_device_id = r.state.device_id
+  api_request(r, "GET", "/api/v1/channels", "", true, true, fn(st : Int, body : String) -> Unit {
+    if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
+      return ()
+    }
+    if !parse_http_status_ok(st) {
+      eprintln("monoid.link backfill channels fetch failed (HTTP " + st.to_string() + ")")
+      return ()
+    }
+    for cid in unseen_channel_ids_to_claim(r.state, r.in_flight_creates, body) {
+      claim_unseen_channel(r, cid, fn(_ok : Bool) { () })
+    }
+  })
+}
+
+/// Verifies and claims a channel not yet present in `r.state.channels`.
+/// Refuses chats lacking `ChannelCreate`/`MemberJoin` signed by `my_chain`, chats where
+/// every `my_chain` signature comes from revoked devices, and `MemberRemove`d chats.
+fn claim_unseen_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit {
+  if r.tab_locked || r.store_corrupt || r.state.session_token == "" || cid == "" {
+    on_done(false)
+    return ()
+  }
+  if r.state.find_channel(cid) is Some(_) || has_str(r.in_flight_creates, cid) || has_join_for_channel(r.state, cid) {
+    remove_str(r.pending_claims, cid)
+    on_done(true)
+    return ()
+  }
+  let note_retry = fn() -> Unit {
+    if !has_str(r.pending_claims, cid) {
+      r.pending_claims.push(cid)
+    }
+  }
+  let gen = r.state_gen
+  let req_device_id = r.state.device_id
+  api_request(r, "GET", "/api/v1/channels/" + cid, "", true, true, fn(st : Int, info_body : String) -> Unit {
+    if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
+      return ()
+    }
+    if !parse_http_status_ok(st) {
+      if is_transient_keychain_http_status(st) {
+        note_retry()
+      } else {
+        remove_str(r.pending_claims, cid)
+      }
+      on_done(false)
+      return ()
+    }
+    let info = json::parse(info_body).unwrap_or(json::Json::null())
+    api_request(r, "GET", "/api/v1/channels/" + cid + "/roster", "", true, true, fn(st2 : Int, roster_body : String) -> Unit {
+      if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
+        return ()
+      }
+      if !parse_http_status_ok(st2) {
+        if is_transient_keychain_http_status(st2) {
+          note_retry()
+        } else {
+          remove_str(r.pending_claims, cid)
+        }
+        on_done(false)
+        return ()
+      }
+      let entries_json = json::parse(roster_body).unwrap_or(json::Json::null()).get_array("roster_entries").unwrap_or([])
+      if entries_json.length() == 0 {
+        remove_str(r.pending_claims, cid)
+        on_done(false)
+        return ()
+      }
+      let member_uids = collect_roster_member_uids(r.state.user_id, "", info, entries_json)
+      let my_root = b64u_or_empty(r.state.root_id_b64)
+      let expected_roots = collect_expected_member_roots(r.state, "", "", None)
+      let obs_kc_seqs = observed_roster_kc_seqs_from_json(entries_json, None)
+      ensure_fresh_member_chains_for_write(
+        r,
+        cid,
+        member_uids,
+        expected_roots,
+        obs_kc_seqs,
+        fn(chains : Array[link_core::VerifiedMemberChain], _entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+          if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
+            return ()
+          }
+          if r.state.find_channel(cid) is Some(_) || has_str(r.in_flight_creates, cid) || has_join_for_channel(r.state, cid) {
+            remove_str(r.pending_claims, cid)
+            on_done(true)
+            return ()
+          }
+          let my_chain = match find_verified_chain_in(chains, r.state.user_id, my_root) {
+            Some(c) => c
+            None => { remove_str(r.pending_claims, cid); on_done(false); return () }
+          }
+          let bundle = match verify_new_chat_for_claim(cid, entries_json, chains, my_chain) {
+            Ok(b) => b
+            Err(err_msg) => {
+              remove_str(r.pending_claims, cid)
+              eprintln("monoid.link claim refused for " + cid + ": " + err_msg)
+              if !err_msg.contains("self is not an active member") {
+                (r.emit)(link_ui::Ev::RoomDoubted(cid, link_ui::RoomDoubt::{ peer: true, order: false }, false, err_msg))
+              }
+              on_done(false)
+              return ()
+            }
+          }
+          let rs = bundle.roster
+          let from_start = reads_from_start(rs)
+          let (signed_uid, signed_root, signed_name, _) = signed_peer_info_from_roster(rs, entries_json, my_root)
+          let ch = StoredChannel::{
+            ..StoredChannel::bare(cid),
+            made_by_me: link_core::ct_bytes_eq(bundle.creator_root_id, my_root),
+            creator_root_id_b64: b64u(bundle.creator_root_id),
+            peer_user_id: signed_uid,
+            peer_name: signed_name,
+            peer_root_id_b64: if signed_root.length() == 32 { b64u(signed_root) } else { "" },
+            roster_seq: rs.roster_seq,
+            roster_head_b64: b64u(rs.head_hash),
+            current_epoch: rs.current_epoch,
+            join_epoch: if from_start { 1L } else { find_member_join_epoch(entries_json, my_root, rs.current_epoch) },
+            from_start,
+          }
+          remove_str(r.pending_claims, cid)
+          put_verified_roster(r, cid, rs)
+          put_verified_roster_hashes(r, cid, bundle.entry_hashes)
+          persist_roster_heads(ch, bundle.entry_hashes)
+          r.state.upsert_channel(ch)
+          save_state(r)
+          emit_channel(r, ch)
+          connect_ws(r)
+          sync_channel(r, cid, on_done)
+        },
+        fn(err_msg : String) -> Unit {
+          if is_keychain_alert(err_msg) {
+            remove_str(r.pending_claims, cid)
+          } else {
+            note_retry()
+          }
+          on_done(false)
+        },
+      )
+    })
+  })
 }
 
 fn channel_expected_creator_root(r : WebRuntime, ch : StoredChannel) -> Bytes {
@@ -3607,6 +4159,8 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
         }
       }
       let member_uids = collect_roster_member_uids(r.state.user_id, ch.peer_user_id, info, entries_json)
+      let expected_roots = collect_expected_member_roots(r.state, ch.peer_user_id, ch.peer_root_id_b64, find_verified_roster(r, cid))
+      let obs_kc_seqs = observed_roster_kc_seqs_from_json(entries_json, find_verified_roster(r, cid))
       ensure_member_chains_for_roster(r, member_uids, fn(chains : Array[link_core::VerifiedMemberChain]) -> Unit {
         if gen != r.state_gen {
           return ()
@@ -3719,6 +4273,11 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
         } else {
           emit_and_fetch(true, [])
         }
+      }, cid=cid, expected_roots=expected_roots, observed_kc_seqs=obs_kc_seqs, on_err=fn(err_msg : String) -> Unit {
+        if gen != r.state_gen {
+          return ()
+        }
+        finish_sync(r, cid, false, wrong=is_keychain_alert(err_msg))
       })
     })
   }
@@ -4344,29 +4903,42 @@ fn fetch_live_roster_for_write(
       }
       let entries_json = json::parse(roster_body).unwrap_or(json::Json::null()).get_array("roster_entries").unwrap_or([])
       let member_uids = collect_roster_member_uids(r.state.user_id, ch.peer_user_id, info, entries_json)
-      ensure_member_chains_for_roster(r, member_uids, fn(chains : Array[link_core::VerifiedMemberChain]) -> Unit {
-        if entries_json.length() == 0 || chains.length() == 0 {
-          on_err(0, "empty roster or chains")
-          return ()
-        }
-        let exp_creator = channel_expected_creator_root(r, ch)
-        let anchor_head = b64u_or_empty(ch.roster_head_b64)
-        let bundle = match replay_roster_json_anchored(cid, entries_json, chains, exp_creator, ch.roster_seq, anchor_head) {
-          Ok(b) => b
-          Err(e) => {
-            (r.emit)(link_ui::Ev::RoomDoubted(cid, link_ui::RoomDoubt::{ peer: true, order: false }, false, e))
-            on_err(0, e)
+      let prior_rs = find_verified_roster(r, cid)
+      let expected_roots = collect_expected_member_roots(r.state, ch.peer_user_id, ch.peer_root_id_b64, prior_rs)
+      let obs_kc_seqs = observed_roster_kc_seqs_from_json(entries_json, prior_rs)
+      ensure_fresh_member_chains_for_write(
+        r,
+        cid,
+        member_uids,
+        expected_roots,
+        obs_kc_seqs,
+        fn(chains : Array[link_core::VerifiedMemberChain], _entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+          if entries_json.length() == 0 || chains.length() == 0 {
+            on_err(0, "empty roster or chains")
             return ()
           }
-        }
-        put_verified_roster(r, cid, bundle.roster)
-        put_verified_roster_hashes(r, cid, bundle.entry_hashes)
-        persist_roster_heads(ch, bundle.entry_hashes)
-        if ch.creator_root_id_b64 == "" {
-          ch.creator_root_id_b64 = b64u(bundle.creator_root_id)
-        }
-        on_ok(info, bundle, chains, ch)
-      })
+          let exp_creator = channel_expected_creator_root(r, ch)
+          let anchor_head = b64u_or_empty(ch.roster_head_b64)
+          let bundle = match replay_roster_json_anchored(cid, entries_json, chains, exp_creator, ch.roster_seq, anchor_head) {
+            Ok(b) => b
+            Err(e) => {
+              (r.emit)(link_ui::Ev::RoomDoubted(cid, link_ui::RoomDoubt::{ peer: true, order: false }, false, e))
+              on_err(0, e)
+              return ()
+            }
+          }
+          put_verified_roster(r, cid, bundle.roster)
+          put_verified_roster_hashes(r, cid, bundle.entry_hashes)
+          persist_roster_heads(ch, bundle.entry_hashes)
+          if ch.creator_root_id_b64 == "" {
+            ch.creator_root_id_b64 = b64u(bundle.creator_root_id)
+          }
+          on_ok(info, bundle, chains, ch)
+        },
+        fn(err_msg : String) -> Unit {
+          on_err(0, err_msg)
+        },
+      )
     })
   })
 }
@@ -4413,6 +4985,7 @@ fn commit_roster_change(
           }
         }
       }
+      RosterChangeKind::EpochRotate => ()
     }
     resolve_tail_anchor(r, cid, ch, info, rs, fn(anc_res : Result[(Int64, Bytes), (Int, String)]) -> Unit {
       let (anchor_seq, anchor_hash) = match anc_res {
@@ -4422,7 +4995,20 @@ fn commit_roster_change(
           return ()
         }
       }
-      let my_chain = match my_person_chain(r.state) { Ok(c) => c; Err(e) => { on_err(0, e); return () } }
+      let my_chain = match find_verified_chain_in(chains, r.state.user_id, my_root) {
+        Some(c) => c
+        None => { on_err(0, KEYCHAIN_ALERT_PREFIX + " missing fresh own keychain"); return () }
+      }
+      match verify_chains_still_fresh_before_seal(r.state, r.state.device_id, my_chain, chains) {
+        Ok(_) => ()
+        Err(e) => {
+          if is_keychain_alert(e) {
+            emit_keychain_alert(r, cid, e)
+          }
+          on_err(0, e)
+          return ()
+        }
+      }
       let sk_sign = match b64u_dec(r.state.sk_device_sign_b64) { Ok(b) => b; Err(e) => { on_err(0, e); return () } }
       let new_k_epoch = match web_random_bytes(32) { Ok(b) => b; Err(e) => { on_err(0, e); return () } }
       let now_ms = web_wall_ms()
@@ -4544,7 +5130,7 @@ fn commit_roster_change(
         }
       }
       match change {
-        RosterChangeKind::RemovePerson(_, _) => {
+        RosterChangeKind::RemovePerson(_, _) | RosterChangeKind::EpochRotate => {
           api_request(r, "POST", "/api/v1/channels/" + cid + "/roster", append_body, true, true, fn(st : Int, resp : String) -> Unit {
             handle_resp(st, resp, false, false, "")
           })
@@ -4562,6 +5148,62 @@ fn commit_roster_change(
       }
     })
   }, on_err)
+}
+
+fn rotate_channels_seq(
+  r : WebRuntime,
+  cids : Array[String],
+  idx : Int,
+  rotated : Int,
+  first_err : String,
+  on_done : (Result[Int, String]) -> Unit,
+) -> Unit {
+  if idx >= cids.length() {
+    if first_err != "" {
+      on_done(Err(first_err))
+    } else {
+      on_done(Ok(rotated))
+    }
+    return ()
+  }
+  let cid = cids[idx]
+  commit_roster_change(r, cid, RosterChangeKind::EpochRotate, 0, fn(_next_rs : link_core::RosterState) -> Unit {
+    rotate_channels_seq(r, cids, idx + 1, rotated + 1, first_err, on_done)
+  }, fn(st : Int, resp : String) -> Unit {
+    let err_here = if first_err != "" {
+      first_err
+    } else {
+      cid + ": HTTP " + st.to_string() + " " + resp
+    }
+    rotate_channels_seq(r, cids, idx + 1, rotated, err_here, on_done)
+  })
+}
+
+/// Closes the `device.revoke` loop across all active channels: re-fetches and verifies
+/// our updated `my_chain` first (enforcing anti-rollback watermarks), then posts an
+/// `EpochRotate` signed with the new `actor_keychain_seq` to every active channel roster
+/// so peers and AIs see the revocation immediately.
+fn rotate_all_active_channels_after_revoke(
+  r : WebRuntime,
+  on_done : (Result[Int, String]) -> Unit,
+) -> Unit {
+  let my_uid = r.state.user_id
+  let my_root = b64u_or_empty(r.state.root_id_b64)
+  ensure_fresh_member_chains_for_write(
+    r,
+    "",
+    [my_uid],
+    [(my_uid, my_root)],
+    [],
+    fn(_chains : Array[link_core::VerifiedMemberChain], _entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+      let cids = active_channel_ids_for_rotation(r.state.channels)
+      rotate_channels_seq(r, cids, 0, 0, "", on_done)
+    },
+    fn(err_msg : String) -> Unit {
+      on_done(Err(err_msg))
+    },
+    force_fetch_self=true,
+  )
 }
 
 fn leave_channel_full(
@@ -4850,7 +5492,7 @@ fn finish_send_drain_step(r : WebRuntime, stop_for_net : Bool) -> Unit {
 }
 
 fn kick_send_drain(r : WebRuntime) -> Unit {
-  if r.tab_locked || r.store_corrupt || r.state.session_token == "" {
+  if r.tab_locked || r.store_corrupt || r.state.session_token == "" || is_local_device_revoked(r.state) {
     return ()
   }
   if r.sending_in_flight {
@@ -5346,6 +5988,10 @@ fn seal_and_post_unsent(
     }
     finish_send_drain_step(r, true)
   }
+  if is_local_device_revoked(r.state) {
+    mark_hard_fail(link_ui::Why::Again, link_ui::Notice::DeviceUnknown)
+    return ()
+  }
   let ch = match r.state.find_channel(cid) {
     Some(c) => c
     None => {
@@ -5590,6 +6236,10 @@ fn process_one_unsent(
 fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String) -> Unit {
   if text.trim().to_string() == "" || cid == "" || req_id == "" {
     (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::NotSent(link_ui::Why::Again)))
+    return ()
+  }
+  if is_local_device_revoked(r.state) {
+    (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::DeviceUnknown))
     return ()
   }
   match r.state.find_unsent(cid, req_id) {
@@ -6362,6 +7012,8 @@ pub fn create_web_worker_and_start() -> ui::Worker[link_ui::Cmd, link_ui::Ev] {
         verified_chains: [],
         card_channels: [],
         card_waiters: [],
+        in_flight_creates: [],
+        pending_claims: [],
         untold: [],
         told_changes: Map::new(),
         changes_by: Map::new(),

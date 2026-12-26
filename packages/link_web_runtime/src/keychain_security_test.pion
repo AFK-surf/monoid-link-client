@@ -1,0 +1,856 @@
+// Regression tests for keychain freshness, persistent anti-rollback watermarks,
+// WS `keychain_updated`, post-revoke `EpochRotate` across active channels, and
+// unseen-chat auto-claim security checks.
+
+import "base64"
+import "crypto"
+import "json"
+import "link_core"
+
+fn kc_test_device(device_id : String, label : String, tag : Int, now_ms : Int64) -> (link_core::PersonDevice, Bytes) {
+  let ed_sk = mk_seed(tag)
+  let ed_pk = must_crypto(crypto::ed25519_public_key(ed_sk), "ed25519 pk")
+  let box_sk = mk_seed(tag + 10)
+  let box_pk = must_core(link_core::box_public_key(box_sk), "xwing pk")
+  let p256_sk = mk_seed(tag + 20)
+  let p256_pk = must_crypto(crypto::p256_public_key(p256_sk), "p256 pk")
+  let dev = link_core::PersonDevice::{
+    device_id,
+    label,
+    platform: link_core::Platform::Web,
+    hw_presence: link_core::HwPresence::None,
+    pk_device_sign: ed_pk,
+    pk_device_box: box_pk,
+    pk_approval_p256: p256_pk,
+    added_at_ms: now_ms,
+  }
+  (dev, ed_sk)
+}
+
+fn kc_test_add_device(
+  prev : link_core::PersonChainState,
+  signer_id : String,
+  signer_sk : Bytes,
+  new_dev : link_core::PersonDevice,
+  now_ms : Int64,
+) -> (link_core::PersonKeyChainEntry, link_core::PersonChainState) {
+  let unsigned = link_core::PersonKeyChainEntry::{
+    seq: prev.head_seq + 1L,
+    prev_hash: prev.head_hash,
+    kind: link_core::PersonEntryKind::DeviceAdd,
+    device: Some(new_dev),
+    revoked_device_id: None,
+    pk_recovery: None,
+    pk_backup_box: None,
+    signer_kind: link_core::SignerKind::Device,
+    signer_id,
+    created_at_ms: now_ms,
+    sig: Bytes::new(64),
+  }
+  let signed = must_core(link_core::sign_person_entry(unsigned, signer_sk), "sign device.add")
+  let next = must_core(link_core::apply_person_entry(prev, signed), "apply device.add")
+  (signed, next)
+}
+
+fn kc_test_revoke_device(
+  prev : link_core::PersonChainState,
+  signer_id : String,
+  signer_sk : Bytes,
+  revoked_id : String,
+  backup_tag : Int,
+  now_ms : Int64,
+) -> (link_core::PersonKeyChainEntry, link_core::PersonChainState) {
+  let backup = must_core(link_core::derive_backup_keys(mk_seed(backup_tag)), "rotated backup keys")
+  let unsigned = link_core::PersonKeyChainEntry::{
+    seq: prev.head_seq + 1L,
+    prev_hash: prev.head_hash,
+    kind: link_core::PersonEntryKind::DeviceRevoke,
+    device: None,
+    revoked_device_id: Some(revoked_id),
+    pk_recovery: Some(backup.pk_recovery),
+    pk_backup_box: Some(backup.pk_backup_box),
+    signer_kind: link_core::SignerKind::Device,
+    signer_id,
+    created_at_ms: now_ms,
+    sig: Bytes::new(64),
+  }
+  let signed = must_core(link_core::sign_person_entry(unsigned, signer_sk), "sign device.revoke")
+  let next = must_core(link_core::apply_person_entry(prev, signed), "apply device.revoke")
+  (signed, next)
+}
+
+fn kc_entries_json_body(entries : Array[link_core::PersonKeyChainEntry]) -> String {
+  let arr : Array[json::Json] = []
+  for e in entries {
+    let raw = must_core(link_core::person_entry_to_cbor_bytes(e, true), "person entry cbor")
+    arr.push(json::Json::obj([("entry_b64", json::Json::str(base64::url_encode_no_pad(raw)))]))
+  }
+  json_str(json::Json::obj([("entries", json::Json::arr(arr))]))
+}
+
+fn kc_entries_b64(entries : Array[link_core::PersonKeyChainEntry]) -> Array[String] {
+  let out : Array[String] = []
+  for e in entries {
+    let raw = must_core(link_core::person_entry_to_cbor_bytes(e, true), "person entry cbor")
+    out.push(base64::url_encode_no_pad(raw))
+  }
+  out
+}
+
+fn kc_roster_entry_json(entry : link_core::RosterEntry) -> json::Json {
+  let raw = must_core(link_core::roster_entry_to_cbor_bytes(entry, true), "roster entry cbor")
+  json::Json::obj([("entry_b64", json::Json::str(base64::url_encode_no_pad(raw)))])
+}
+
+fn kc_mk_state_for_chain(
+  uid : String,
+  device_id : String,
+  chain : link_core::PersonChainState,
+  entries : Array[link_core::PersonKeyChainEntry],
+) -> WebState {
+  let st = WebState::empty()
+  st.user_id = uid
+  st.device_id = device_id
+  st.root_id_b64 = b64u(chain.root_id)
+  st.keychain_entries_b64 = kc_entries_b64(entries)
+  st.keychain_head_seq = chain.head_seq
+  st.keychain_head_hash_b64 = b64u(chain.head_hash)
+  st.keychain_uploaded = true
+  let _ = st.record_known_chain(st.root_id_b64, chain.head_seq, st.keychain_head_hash_b64)
+  st
+}
+
+fn kc_create_entry(
+  cid : String,
+  actor_uid : String,
+  actor_dev : String,
+  actor_root : Bytes,
+  actor_kc_seq : Int64,
+  actor_sk : Bytes,
+  epoch_tag : Int,
+  now_ms : Int64,
+) -> link_core::RosterEntry {
+  let k = mk_seed(epoch_tag)
+  let c = must_core(link_core::compute_epoch_key_commit(cid, 1L, k), "create commit")
+  must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 0L,
+    prev_hash: Bytes::new(32),
+    kind: link_core::RosterEntryKind::ChannelCreate,
+    epoch_id: 1L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: actor_root,
+    actor_id: actor_dev,
+    actor_keychain_seq: actor_kc_seq,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      channel_kind: Some(link_core::ChannelKind::Chat),
+      epoch_key_commit: Some(c),
+      member_user_id: Some(actor_uid),
+      member_root_id: Some(actor_root),
+    },
+    created_at_ms: now_ms,
+    sig: Bytes::new(64),
+  }, actor_sk), "sign create")
+}
+
+fn kc_open_and_join(
+  cid : String,
+  rs0 : link_core::RosterState,
+  chains : Array[link_core::VerifiedMemberChain],
+  inviter_dev : String,
+  inviter_root : Bytes,
+  inviter_kc_seq : Int64,
+  inviter_sk : Bytes,
+  open_k_epoch : Bytes,
+  joiner_uid : String,
+  joiner_dev : String,
+  joiner_root : Bytes,
+  joiner_kc_seq : Int64,
+  joiner_sk : Bytes,
+  tag : Int,
+  now_ms : Int64,
+) -> (link_core::RosterEntry, link_core::RosterEntry, link_core::RosterState) {
+  let join_secret = mk_seed(tag)
+  let jkeys = must_core(link_core::derive_join_link_keys(join_secret), "join keys")
+  let join_id = "00000000-0000-4000-8000-0000000007" + (if tag % 90 + 10 < 10 { "0" } else { "" }) + (tag % 90 + 10).to_string()
+  let wrap_nonce1 = Bytes::new(24)
+  for i in 0..<24 { wrap_nonce1[i] = ((tag + i + 3) & 0xff).to_byte() }
+  let wrap_nonce2 = Bytes::new(24)
+  for i in 0..<24 { wrap_nonce2[i] = ((tag + i + 7) & 0xff).to_byte() }
+  let e_open = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: rs0.roster_seq + 1L,
+    prev_hash: rs0.head_hash,
+    kind: link_core::RosterEntryKind::JoinOpen,
+    epoch_id: rs0.current_epoch,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: inviter_root,
+    actor_id: inviter_dev,
+    actor_keychain_seq: inviter_kc_seq,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      join_id: Some(join_id),
+      pk_join: Some(jkeys.pk_join),
+      card_hash: Some(mk_seed(tag + 4)),
+      card_key_box: Some(must_core(link_core::seal_join_card_key(open_k_epoch, cid, rs0.current_epoch, join_id, wrap_nonce1, jkeys.card_key), "open card key box")),
+      expires_at_ms: Some(now_ms + 86400000L),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid, rs0.current_epoch, open_k_epoch), "open commit")),
+    },
+    created_at_ms: now_ms,
+    sig: Bytes::new(64),
+  }, inviter_sk), "sign join.open")
+  let rs1 = must_core(link_core::apply_roster_entry(rs0, e_open, chains), "apply join.open")
+  let next_ep = rs1.current_epoch + 1L
+  let k_ep = mk_seed(tag + 2)
+  let c_ep = must_core(link_core::compute_epoch_key_commit(cid, next_ep, k_ep), "join commit")
+  let j_sig = must_core(link_core::sign_member_join(jkeys.sign_seed, cid, join_id, joiner_uid, joiner_root), "join sig")
+  let ck_box = must_core(link_core::seal_join_card_key(k_ep, cid, next_ep, join_id, wrap_nonce2, jkeys.card_key), "card key box")
+  let e_join = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: rs1.roster_seq + 1L,
+    prev_hash: rs1.head_hash,
+    kind: link_core::RosterEntryKind::MemberJoin,
+    epoch_id: next_ep,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: joiner_root,
+    actor_id: joiner_dev,
+    actor_keychain_seq: joiner_kc_seq,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      join_id: Some(join_id),
+      member_user_id: Some(joiner_uid),
+      member_root_id: Some(joiner_root),
+      member_name: Some("Maya"),
+      join_sig: Some(j_sig),
+      card_key_box: Some(ck_box),
+      epoch_key_commit: Some(c_ep),
+      anchor_seq: Some(0L),
+      anchor_msg_hash: Some(Bytes::new(32)),
+    },
+    created_at_ms: now_ms + 1000L,
+    sig: Bytes::new(64),
+  }, joiner_sk), "sign member.join")
+  let rs2 = must_core(link_core::apply_roster_entry(rs1, e_join, chains), "apply member.join")
+  (e_open, e_join, rs2)
+}
+
+test "WebState v3 persists known_chains across restart and rejects rollback and forks" {
+  let now = 1790000000000L
+  let my_uid = "00000000-0000-4000-8000-000000000011"
+  let peer_uid = "00000000-0000-4000-8000-000000000012"
+  let my_d0_id = "00000000-0000-4000-8000-000000000111"
+  let my_d1_id = "00000000-0000-4000-8000-000000000112"
+  let peer_d0_id = "00000000-0000-4000-8000-000000000121"
+  let peer_d1_id = "00000000-0000-4000-8000-000000000122"
+  let peer_d1_fork_id = "00000000-0000-4000-8000-000000000123"
+  let peer_d2_fork_id = "00000000-0000-4000-8000-000000000124"
+
+  let (my_g, my_sk0, _) = mk_genesis(my_d0_id, 1, now)
+  let my_c0 = must_core(link_core::init_person_chain(my_g), "my c0")
+  let (my_d1, _) = kc_test_device(my_d1_id, "Laptop", 3, now + 1000L)
+  let (my_e1, my_c1) = kc_test_add_device(my_c0, my_d0_id, my_sk0, my_d1, now + 1000L)
+
+  let (peer_g, peer_sk0, _) = mk_genesis(peer_d0_id, 5, now)
+  let peer_c0 = must_core(link_core::init_person_chain(peer_g), "peer c0")
+  let (peer_d1, _) = kc_test_device(peer_d1_id, "Phone", 7, now + 1000L)
+  let (peer_e1, peer_c1) = kc_test_add_device(peer_c0, peer_d0_id, peer_sk0, peer_d1, now + 1000L)
+
+  // Forked peer chain at same seq=1 (different head_hash).
+  let (peer_d1_fork, peer_sk1_fork) = kc_test_device(peer_d1_fork_id, "Forked", 9, now + 1000L)
+  let (peer_e1_fork, peer_c1_fork) = kc_test_add_device(peer_c0, peer_d0_id, peer_sk0, peer_d1_fork, now + 1000L)
+  // Longer forked peer chain at seq=2 branching from seq=0 (missing known seq=1 hash).
+  let (peer_d2_fork, _) = kc_test_device(peer_d2_fork_id, "Forked2", 11, now + 2000L)
+  let (peer_e2_fork, _) = kc_test_add_device(peer_c1_fork, peer_d1_fork_id, peer_sk1_fork, peer_d2_fork, now + 2000L)
+
+  // Build state, record peer watermark at seq=1, serialize (must stay v3), and restore (simulated restart).
+  let st0 = kc_mk_state_for_chain(my_uid, my_d0_id, my_c1, [my_g, my_e1])
+  debug_assert(st0.record_known_chain(b64u(peer_c1.root_id), peer_c1.head_seq, b64u(peer_c1.head_hash)), "record peer wm")
+  let saved = st0.to_json_str()
+  let parsed = must_str(json_parse(saved), "parse saved json")
+  debug_assert(json_get_i64_any(parsed, "v") == 3L, "WebState version must remain v3")
+  let st = must_str(WebState::from_json_str(saved), "restore state after restart")
+
+  // Legacy v3 state without `known_chains` loads cleanly without wiping data.
+  let legacy_json = json_str(json::Json::obj([
+    ("v", json::Json::int(3L)),
+    ("user_id", json::Json::str(my_uid)),
+    ("device_id", json::Json::str(my_d0_id)),
+    ("root_id_b64", json::Json::str(b64u(my_c1.root_id))),
+    ("keychain_head_seq", json::Json::int(1L)),
+    ("keychain_head_hash_b64", json::Json::str(b64u(my_c1.head_hash))),
+    ("messages_kept", json::Json::int(0L)),
+  ]))
+  let legacy_st = must_str(WebState::from_json_str(legacy_json), "legacy v3 without known_chains loads")
+  debug_assert(legacy_st.known_chains.length() == 0, "defaults known_chains to empty")
+  match verify_and_commit_fetched_chain(legacy_st, my_uid, my_c1.root_id, [], kc_entries_json_body([my_g]), true, my_d0_id) {
+    Ok(_) => panic("upgraded v3 state must still reject own chain rollback via keychain_head_* floor")
+    Err(e) => debug_assert(is_keychain_alert(e), "expected KEYCHAIN_ALERT: " + e)
+  }
+
+  // Peer rollback by 1 seq -> rejected with KEYCHAIN_ALERT; watermark stays at seq=1.
+  match verify_and_commit_fetched_chain(st, peer_uid, peer_c1.root_id, [], kc_entries_json_body([peer_g]), false, my_d0_id) {
+    Ok(_) => panic("peer rollback by 1 seq must be rejected")
+    Err(e) => debug_assert(is_keychain_alert(e) && e.contains("rollback"), "expected rollback alert: " + e)
+  }
+  debug_assert(st.known_chain(b64u(peer_c1.root_id)) == Some((1L, b64u(peer_c1.head_hash))), "peer watermark unchanged")
+
+  // Own rollback by 1 seq -> rejected with KEYCHAIN_ALERT; watermark stays at seq=1.
+  match verify_and_commit_fetched_chain(st, my_uid, my_c1.root_id, [], kc_entries_json_body([my_g]), true, my_d0_id) {
+    Ok(_) => panic("own rollback by 1 seq must be rejected")
+    Err(e) => debug_assert(is_keychain_alert(e) && e.contains("rollback"), "expected own rollback alert: " + e)
+  }
+
+  // Peer same-seq head_hash swap (fork) -> rejected with KEYCHAIN_ALERT.
+  match verify_and_commit_fetched_chain(st, peer_uid, peer_c1.root_id, [], kc_entries_json_body([peer_g, peer_e1_fork]), false, my_d0_id) {
+    Ok(_) => panic("same-seq swapped head_hash must be rejected")
+    Err(e) => debug_assert(is_keychain_alert(e) && e.contains("fork"), "expected fork alert: " + e)
+  }
+
+  // Peer longer forked chain -> rejected with KEYCHAIN_ALERT (history diverged at seq=1).
+  match verify_and_commit_fetched_chain(st, peer_uid, peer_c1.root_id, [], kc_entries_json_body([peer_g, peer_e1_fork, peer_e2_fork]), false, my_d0_id) {
+    Ok(_) => panic("longer forked chain must be rejected")
+    Err(e) => debug_assert(is_keychain_alert(e) && e.contains("fork"), "expected longer fork alert: " + e)
+  }
+
+  // Swapped root_id for known peer user_id -> rejected with KEYCHAIN_ALERT.
+  match verify_and_commit_fetched_chain(st, peer_uid, peer_c1.root_id, [], kc_entries_json_body([my_g, my_e1]), false, my_d0_id) {
+    Ok(_) => panic("root_id swap must be rejected")
+    Err(e) => debug_assert(is_keychain_alert(e) && e.contains("root_id mismatch"), "expected root mismatch: " + e)
+  }
+}
+
+test "frozen keychain lagging roster-observed actor_keychain_seq is rejected" {
+  let now = 1790000000000L
+  let cid = "22222222-2222-4333-8444-555555555555"
+  let peer_uid = "00000000-0000-4000-8000-000000000022"
+  let peer_d0_id = "00000000-0000-4000-8000-000000000221"
+  let peer_d1_id = "00000000-0000-4000-8000-000000000222"
+
+  let (peer_g, peer_sk0, _) = mk_genesis(peer_d0_id, 21, now)
+  let peer_c0 = must_core(link_core::init_person_chain(peer_g), "peer c0")
+  let (peer_d1, _) = kc_test_device(peer_d1_id, "Phone", 23, now + 1000L)
+  let (_, peer_c1) = kc_test_add_device(peer_c0, peer_d0_id, peer_sk0, peer_d1, now + 1000L)
+
+  // Roster carries actor_keychain_seq=1 signed by peer.
+  let e0 = kc_create_entry(cid, peer_uid, peer_d0_id, peer_c1.root_id, 1L, peer_sk0, 120, now + 2000L)
+  let raw_entries = [kc_roster_entry_json(e0)]
+  let obs = observed_roster_kc_seqs_from_json(raw_entries, None)
+  debug_assert(lookup_observed_kc_seq(obs, peer_c1.root_id) == Some(1L), "observed seq must be 1")
+
+  // Even on a brand-new WebState with empty known_chains, server freezing peer keychain at seq=0 fails closed.
+  let fresh_st = WebState::empty()
+  match verify_and_commit_fetched_chain(fresh_st, peer_uid, peer_c1.root_id, obs, kc_entries_json_body([peer_g]), false, "") {
+    Ok(_) => panic("frozen keychain lagging roster observed actor_keychain_seq must be rejected")
+    Err(e) => debug_assert(is_keychain_alert(e) && e.contains("frozen"), "expected frozen alert: " + e)
+  }
+}
+
+test "keychain_updated advances my_chain watermark and alerts on rollback or revocation" {
+  let now = 1790000000000L
+  let my_uid = "00000000-0000-4000-8000-000000000031"
+  let d0_id = "00000000-0000-4000-8000-000000000311"
+  let d1_id = "00000000-0000-4000-8000-000000000312"
+
+  let (g, sk0, _) = mk_genesis(d0_id, 31, now)
+  let c0 = must_core(link_core::init_person_chain(g), "c0")
+  let (d1, sk1) = kc_test_device(d1_id, "Second device", 33, now + 1000L)
+  let (e1, c1) = kc_test_add_device(c0, d0_id, sk0, d1, now + 1000L)
+  let (e2, c2) = kc_test_revoke_device(c1, d1_id, sk1, d0_id, 39, now + 2000L)
+
+  let st = kc_mk_state_for_chain(my_uid, d0_id, c0, [g])
+
+  // Normal forward advance via `keychain_updated`.
+  let (pc1, changed1, active1) = must_str(handle_keychain_updated_payload(st, kc_entries_json_body([g, e1])), "advance to seq=1")
+  debug_assert(pc1.head_seq == 1L && changed1 && active1, "expected seq=1 active advance")
+  debug_assert(st.keychain_head_seq == 1L, "local keychain_head_seq updated")
+  debug_assert(st.known_chain(b64u(c0.root_id)) == Some((1L, b64u(c1.head_hash))), "known_chains advanced")
+
+  // Re-reading same seq=1 is idempotent (changed=false).
+  let (_, changed_same, _) = must_str(handle_keychain_updated_payload(st, kc_entries_json_body([g, e1])), "idempotent seq=1")
+  debug_assert(!changed_same, "same head should not report change")
+
+  // Rollback back to seq=0 triggers KEYCHAIN_ALERT and keeps watermark at seq=1.
+  match handle_keychain_updated_payload(st, kc_entries_json_body([g])) {
+    Ok(_) => panic("keychain_updated rollback must alert")
+    Err(e) => debug_assert(is_keychain_alert(e) && e.contains("rollback"), "expected rollback alert: " + e)
+  }
+  debug_assert(st.known_chain(b64u(c0.root_id)) == Some((1L, b64u(c1.head_hash))), "watermark not regressed")
+
+  // Valid advance revoking our own device advances watermark and reports active=false.
+  let (pc2, changed2, active2) = must_str(handle_keychain_updated_payload(st, kc_entries_json_body([g, e1, e2])), "revoke self seq=2")
+  debug_assert(pc2.head_seq == 2L && changed2 && !active2, "expected seq=2 with active=false")
+  debug_assert(st.known_chain(b64u(c0.root_id)) == Some((2L, b64u(c2.head_hash))), "watermark advanced to revoke seq=2")
+
+  // Subsequent write check refuses sealing from the revoked local device.
+  match verify_and_commit_fetched_chain(st, my_uid, c0.root_id, [], kc_entries_json_body([g, e1, e2]), true, d0_id, for_write=true) {
+    Ok(_) => panic("revoked local device must not be allowed to seal epochs")
+    Err(e) => debug_assert(is_keychain_alert(e) && e.contains("revoked"), "expected revoked local alert: " + e)
+  }
+}
+
+test "unseen new chat claim rejects revoked-only signatures and MemberRemove, allows active device" {
+  let now = 1790000000000L
+  let my_uid = "00000000-0000-4000-8000-000000000041"
+  let peer_uid = "00000000-0000-4000-8000-000000000042"
+  let d_old_id = "00000000-0000-4000-8000-000000000411"
+  let d_new_id = "00000000-0000-4000-8000-000000000412"
+  let peer_dev_id = "00000000-0000-4000-8000-000000000421"
+
+  let (g, sk_old, _) = mk_genesis(d_old_id, 41, now)
+  let c0 = must_core(link_core::init_person_chain(g), "c0")
+  let (d_new, sk_new) = kc_test_device(d_new_id, "New laptop", 43, now + 1000L)
+  let (_, c1) = kc_test_add_device(c0, d_old_id, sk_old, d_new, now + 1000L)
+  let (_, my_chain) = kc_test_revoke_device(c1, d_new_id, sk_new, d_old_id, 49, now + 2000L)
+
+  let (peer_chain, peer_sk, _) = mk_chain(peer_uid, peer_dev_id, 51, now)
+  let chains = [
+    link_core::VerifiedMemberChain::{ user_id: my_uid, chain: my_chain },
+    link_core::VerifiedMemberChain::{ user_id: peer_uid, chain: peer_chain },
+  ]
+
+  // 1. Stolen revoked device backfills actor_keychain_seq=0 (< revoked_seq=2), solo chat -> REFUSED.
+  let cid_fake = "33333333-2222-4333-8444-555555555501"
+  let fake_e0 = kc_create_entry(cid_fake, my_uid, d_old_id, my_chain.root_id, 0L, sk_old, 141, now + 3000L)
+  match verify_new_chat_for_claim(cid_fake, [kc_roster_entry_json(fake_e0)], chains, my_chain) {
+    Ok(_) => panic("revoked-only unseen chat must be rejected")
+    Err(e) => debug_assert(e.contains("revoked devices"), "expected revoked-devices reject: " + e)
+  }
+
+  // 2. Stolen revoked device + peer MemberJoin, zero active device sigs from my_chain -> REFUSED.
+  let cid_fake_peer = "33333333-2222-4333-8444-555555555502"
+  let fp_e0 = kc_create_entry(cid_fake_peer, my_uid, d_old_id, my_chain.root_id, 0L, sk_old, 142, now + 3000L)
+  let fp_rs0 = must_core(link_core::init_roster(cid_fake_peer, fp_e0, chains), "fp rs0")
+  let (fp_open, fp_join, _) = kc_open_and_join(
+    cid_fake_peer, fp_rs0, chains, d_old_id, my_chain.root_id, 0L, sk_old, mk_seed(142),
+    peer_uid, peer_dev_id, peer_chain.root_id, 0L, peer_sk, 40, now + 4000L,
+  )
+  match verify_new_chat_for_claim(
+    cid_fake_peer,
+    [kc_roster_entry_json(fp_e0), kc_roster_entry_json(fp_open), kc_roster_entry_json(fp_join)],
+    chains,
+    my_chain,
+  ) {
+    Ok(_) => panic("revoked-only my_chain signatures with peer join must still be rejected")
+    Err(e) => debug_assert(e.contains("revoked devices"), "expected revoked-devices reject: " + e)
+  }
+
+  // 3. Active device signed ChannelCreate -> CLAIMED.
+  let cid_good = "33333333-2222-4333-8444-555555555503"
+  let good_e0 = kc_create_entry(cid_good, my_uid, d_new_id, my_chain.root_id, my_chain.head_seq, sk_new, 143, now + 3000L)
+  let good_bundle = must_str(verify_new_chat_for_claim(cid_good, [kc_roster_entry_json(good_e0)], chains, my_chain), "active device chat claimed")
+  debug_assert(good_bundle.roster.channel_id == cid_good, "claimed right channel")
+
+  // 4. Legit older chat created by D_old before revoke, then rotated by active D_new -> CLAIMED.
+  let cid_rotated = "33333333-2222-4333-8444-555555555504"
+  let rot_e0 = kc_create_entry(cid_rotated, my_uid, d_old_id, my_chain.root_id, 0L, sk_old, 144, now + 3000L)
+  let rot_rs0 = must_core(link_core::init_roster(cid_rotated, rot_e0, chains), "rot rs0")
+  let (rot_e1, _, _, _) = must_str(build_signed_roster_change(
+    cid_rotated, rot_rs0, chains, RosterChangeKind::EpochRotate, d_new_id, my_chain.root_id, my_chain.head_seq, sk_new, mk_seed(145), 0L, Bytes::new(32), now + 4000L,
+  ), "rotate old chat with active device")
+  let _ = must_str(verify_new_chat_for_claim(cid_rotated, [kc_roster_entry_json(rot_e0), kc_roster_entry_json(rot_e1)], chains, my_chain), "active EpochRotate vouches for chat")
+
+  // 5. Left chat (`MemberRemove`) -> NOT resurrected.
+  let cid_left = "33333333-2222-4333-8444-555555555505"
+  let left_e0 = kc_create_entry(cid_left, my_uid, d_new_id, my_chain.root_id, my_chain.head_seq, sk_new, 146, now + 3000L)
+  let left_rs0 = must_core(link_core::init_roster(cid_left, left_e0, chains), "left rs0")
+  let (left_e1, _, _, _) = must_str(build_signed_roster_change(
+    cid_left, left_rs0, chains, RosterChangeKind::RemovePerson(my_uid, my_chain.root_id), d_new_id, my_chain.root_id, my_chain.head_seq, sk_new, mk_seed(147), 0L, Bytes::new(32), now + 4000L,
+  ), "self leave")
+  match verify_new_chat_for_claim(cid_left, [kc_roster_entry_json(left_e0), kc_roster_entry_json(left_e1)], chains, my_chain) {
+    Ok(_) => panic("MemberRemove'd chat must never be resurrected")
+    Err(e) => debug_assert(e.contains("not an active member"), "expected not-active reject: " + e)
+  }
+
+  // 6. Active device signed MemberJoin on peer-created chat -> CLAIMED.
+  let cid_join = "33333333-2222-4333-8444-555555555506"
+  let j_e0 = kc_create_entry(cid_join, peer_uid, peer_dev_id, peer_chain.root_id, 0L, peer_sk, 148, now + 3000L)
+  let j_rs0 = must_core(link_core::init_roster(cid_join, j_e0, [link_core::VerifiedMemberChain::{ user_id: peer_uid, chain: peer_chain }, link_core::VerifiedMemberChain::{ user_id: my_uid, chain: my_chain }]), "j rs0")
+  let (j_open, j_join, _) = kc_open_and_join(
+    cid_join, j_rs0, [link_core::VerifiedMemberChain::{ user_id: peer_uid, chain: peer_chain }, link_core::VerifiedMemberChain::{ user_id: my_uid, chain: my_chain }],
+    peer_dev_id, peer_chain.root_id, 0L, peer_sk, mk_seed(148),
+    my_uid, d_new_id, my_chain.root_id, my_chain.head_seq, sk_new, 60, now + 4000L,
+  )
+  let _ = must_str(verify_new_chat_for_claim(
+    cid_join,
+    [kc_roster_entry_json(j_e0), kc_roster_entry_json(j_open), kc_roster_entry_json(j_join)],
+    [link_core::VerifiedMemberChain::{ user_id: peer_uid, chain: peer_chain }, link_core::VerifiedMemberChain::{ user_id: my_uid, chain: my_chain }],
+    my_chain,
+  ), "active MemberJoin claimed")
+
+  // 7. Peer-only chat where peer added us via MemberAdd without my_chain signing ChannelCreate/MemberJoin -> REFUSED.
+  let cid_unsigned = "33333333-2222-4333-8444-555555555507"
+  let u_e0 = kc_create_entry(cid_unsigned, peer_uid, peer_dev_id, peer_chain.root_id, 0L, peer_sk, 149, now + 3000L)
+  let u_rs0 = must_core(link_core::init_roster(cid_unsigned, u_e0, chains), "u rs0")
+  let u_e1 = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid_unsigned,
+    roster_seq: 1L,
+    prev_hash: u_rs0.head_hash,
+    kind: link_core::RosterEntryKind::MemberAdd,
+    epoch_id: 2L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: peer_chain.root_id,
+    actor_id: peer_dev_id,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      member_user_id: Some(my_uid),
+      member_root_id: Some(my_chain.root_id),
+      anchor_seq: Some(0L),
+      anchor_msg_hash: Some(Bytes::new(32)),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(cid_unsigned, 2L, mk_seed(150)), "u c2")),
+    },
+    created_at_ms: now + 3500L,
+    sig: Bytes::new(64),
+  }, peer_sk), "sign member.add")
+  match verify_new_chat_for_claim(cid_unsigned, [kc_roster_entry_json(u_e0), kc_roster_entry_json(u_e1)], chains, my_chain) {
+    Ok(_) => panic("chat lacking ChannelCreate or MemberJoin signed by my_chain must be rejected")
+    Err(e) => debug_assert(e.contains("lacks ChannelCreate or MemberJoin"), "expected missing my_chain create/join reject: " + e)
+  }
+}
+
+test "post-revoke EpochRotate covers all active channels, excludes revoked device, and pins new actor_keychain_seq" {
+  let now = 1790000000000L
+  let my_uid = "00000000-0000-4000-8000-000000000051"
+  let d_keep_id = "00000000-0000-4000-8000-000000000511"
+  let d_stolen_id = "00000000-0000-4000-8000-000000000512"
+
+  let (g, sk_keep, _) = mk_genesis(d_keep_id, 61, now)
+  let c0 = must_core(link_core::init_person_chain(g), "c0")
+  let (d_stolen, _) = kc_test_device(d_stolen_id, "Stolen phone", 63, now + 1000L)
+  let (e1, c1) = kc_test_add_device(c0, d_keep_id, sk_keep, d_stolen, now + 1000L)
+  let (e2, revoked_chain) = kc_test_revoke_device(c1, d_keep_id, sk_keep, d_stolen_id, 69, now + 2000L)
+  debug_assert(revoked_chain.head_seq == 2L, "post-revoke head_seq must be 2")
+
+  let ch_a = StoredChannel::bare("44444444-2222-4333-8444-555555555501")
+  let ch_b = StoredChannel::bare("44444444-2222-4333-8444-555555555502")
+  let ch_over = StoredChannel::{ ..StoredChannel::bare("44444444-2222-4333-8444-555555555503"), over: true }
+  let targets = active_channel_ids_for_rotation([ch_a, ch_b, ch_over])
+  debug_assert(targets == [ch_a.channel_id, ch_b.channel_id], "only active channels rotate")
+
+  let chains = [link_core::VerifiedMemberChain::{ user_id: my_uid, chain: revoked_chain }]
+  for i in 0..<targets.length() {
+    let cid = targets[i]
+    let e0 = kc_create_entry(cid, my_uid, d_keep_id, revoked_chain.root_id, 1L, sk_keep, 160 + i, now + 1500L)
+    let rs0 = must_core(link_core::init_roster(cid, e0, chains), "init active channel")
+    let (rot_entry, _, next_rs, recips) = must_str(build_signed_roster_change(
+      cid, rs0, chains, RosterChangeKind::EpochRotate, d_keep_id, revoked_chain.root_id, revoked_chain.head_seq, sk_keep, mk_seed(170 + i), 0L, Bytes::new(32), now + 3000L,
+    ), "post-revoke EpochRotate")
+    debug_assert(rot_entry.kind == link_core::RosterEntryKind::EpochRotate, "entry kind EpochRotate")
+    debug_assert(rot_entry.actor_keychain_seq == 2L, "new actor_keychain_seq written")
+    debug_assert(next_rs.last_keychain_seq(revoked_chain.root_id) == Some(2L), "roster records new keychain seq")
+
+    let mut saw_keep = false
+    let mut saw_stolen = false
+    for rec in recips {
+      if rec.recipient_id == "dev:" + d_keep_id {
+        saw_keep = true
+      }
+      if rec.recipient_id == "dev:" + d_stolen_id {
+        saw_stolen = true
+      }
+    }
+    debug_assert(saw_keep && !saw_stolen, "revoked device must not receive rotated epoch box")
+
+    // If the server subsequently tries to hide the revocation by freezing my_chain at seq=1, reject!
+    let obs = observed_roster_kc_seqs_from_json([kc_roster_entry_json(e0), kc_roster_entry_json(rot_entry)], None)
+    match verify_and_commit_fetched_chain(WebState::empty(), my_uid, revoked_chain.root_id, obs, kc_entries_json_body([g, e1]), true, d_keep_id) {
+      Ok(_) => panic("server hiding revocation at seq=1 after EpochRotate must be rejected")
+      Err(e) => debug_assert(is_keychain_alert(e) && e.contains("frozen"), "expected frozen alert: " + e)
+    }
+  }
+  let _ = e2
+}
+
+test "transient keychain fetch errors retry via failed_syncs while rollback alerts do not" {
+  let now = 1790000000000L
+  let cid = "55555555-2222-4333-8444-555555555501"
+  let my_uid = "00000000-0000-4000-8000-000000000061"
+  let peer_uid = "00000000-0000-4000-8000-000000000062"
+  let my_d0 = "00000000-0000-4000-8000-000000000611"
+  let peer_d0 = "00000000-0000-4000-8000-000000000621"
+  let peer_d1 = "00000000-0000-4000-8000-000000000622"
+
+  let (my_g, _, _) = mk_genesis(my_d0, 71, now)
+  let my_c0 = must_core(link_core::init_person_chain(my_g), "my c0")
+  let (peer_g, peer_sk0, _) = mk_genesis(peer_d0, 73, now)
+  let peer_c0 = must_core(link_core::init_person_chain(peer_g), "peer c0")
+  let (peer_dev1, _) = kc_test_device(peer_d1, "Phone", 75, now + 1000L)
+  let (_, peer_c1) = kc_test_add_device(peer_c0, peer_d0, peer_sk0, peer_dev1, now + 1000L)
+
+  let st = kc_mk_state_for_chain(my_uid, my_d0, my_c0, [my_g])
+  debug_assert(st.record_known_chain(b64u(peer_c1.root_id), peer_c1.head_seq, b64u(peer_c1.head_hash)), "pin peer seq=1")
+
+  // Transient HTTP failures (0, 429, 503) must NOT carry KEYCHAIN_ALERT and MUST enter failed_syncs.
+  for http_st in [0, 429, 503] {
+    let failed_syncs : Array[String] = []
+    match finalize_fetched_member_chains(
+      st, [peer_uid], [(http_st, "")], [(peer_uid, peer_c1.root_id)], [], my_uid, my_d0, false, [], [],
+    ) {
+      Ok(_) => panic("HTTP failure must not succeed")
+      Err((err_msg, _save_now, is_alert)) => {
+        debug_assert(!is_alert && !is_keychain_alert(err_msg), "HTTP " + http_st.to_string() + " must not be alert: " + err_msg)
+        let queued = record_failed_sync(failed_syncs, cid, false, is_keychain_alert(err_msg))
+        debug_assert(queued && has_str(failed_syncs, cid), "HTTP " + http_st.to_string() + " must enter failed_syncs")
+      }
+    }
+  }
+
+  // Read-only sync skips 404 (member has not uploaded chain yet); write path fails closed (non-alert).
+  match finalize_fetched_member_chains(
+    st, [peer_uid], [(404, "")], [], [], my_uid, my_d0, false, [], [],
+  ) {
+    Ok((chains, _, _)) => debug_assert(chains.length() == 0, "fresh=false skips 404")
+    Err(e) => panic("fresh=false 404 should skip, got: " + e.0)
+  }
+  match finalize_fetched_member_chains(
+    st, [peer_uid], [(404, "")], [], [], my_uid, my_d0, true, [], [],
+  ) {
+    Ok(_) => panic("fresh=true 404 must fail closed")
+    Err((err_msg, _, is_alert)) => {
+      debug_assert(is_alert && is_keychain_alert(err_msg), "write-path 404 must raise KEYCHAIN_ALERT")
+    }
+  }
+
+  // Rolled-back keychain (HTTP 200) MUST raise KEYCHAIN_ALERT and MUST NOT stay in failed_syncs.
+  let failed_syncs : Array[String] = [cid]
+  match finalize_fetched_member_chains(
+    st, [peer_uid], [(200, kc_entries_json_body([peer_g]))], [(peer_uid, peer_c1.root_id)], [], my_uid, my_d0, false, [], [],
+  ) {
+    Ok(_) => panic("rolled-back chain must fail")
+    Err((err_msg, _save_now, is_alert)) => {
+      debug_assert(is_alert && is_keychain_alert(err_msg), "rollback must be alert: " + err_msg)
+      let queued = record_failed_sync(failed_syncs, cid, false, is_keychain_alert(err_msg))
+      debug_assert(!queued && !has_str(failed_syncs, cid), "rollback alert must not enter failed_syncs")
+    }
+  }
+}
+
+test "sole active device skips own fetch, multi-device fetches in parallel order and backfills unseen channels" {
+  let now = 1790000000000L
+  let my_uid = "00000000-0000-4000-8000-000000000071"
+  let peer_uid = "00000000-0000-4000-8000-000000000072"
+  let d0 = "00000000-0000-4000-8000-000000000711"
+  let d1 = "00000000-0000-4000-8000-000000000712"
+  let peer_d0 = "00000000-0000-4000-8000-000000000721"
+
+  let (g, sk0, _) = mk_genesis(d0, 81, now)
+  let c0 = must_core(link_core::init_person_chain(g), "c0")
+  let (dev1, _) = kc_test_device(d1, "Laptop", 83, now + 1000L)
+  let (e1, c1) = kc_test_add_device(c0, d0, sk0, dev1, now + 1000L)
+  let (e2, c2) = kc_test_revoke_device(c1, d0, sk0, d1, 89, now + 2000L)
+  let (peer_g, _, _) = mk_genesis(peer_d0, 91, now)
+  let peer_c0 = must_core(link_core::init_person_chain(peer_g), "peer c0")
+
+  // 1 active device == self -> skip allowed, backfill off.
+  let st_single = kc_mk_state_for_chain(my_uid, d0, c0, [g])
+  debug_assert(is_sole_active_device(c0, d0), "single device is sole active")
+  debug_assert(!has_multiple_active_devices(c0), "single device does not backfill")
+  debug_assert(can_skip_own_keychain_fetch(st_single, c0, [g], d0, []), "sole active fresh local chain skips fetch")
+  // Lagging roster-observed seq forces a remote fetch even with one active device.
+  debug_assert(!can_skip_own_keychain_fetch(st_single, c0, [g], d0, [(c0.root_id, 1L)]), "lagging observed seq must fetch")
+  // Mismatched root forces a remote fetch.
+  let st_bad_root = kc_mk_state_for_chain(my_uid, d0, c0, [g])
+  st_bad_root.root_id_b64 = b64u(peer_c0.root_id)
+  debug_assert(!can_skip_own_keychain_fetch(st_bad_root, c0, [g], d0, []), "mismatched root must fetch")
+
+  // 2 active devices -> must fetch self AND backfill unseen channels on auth_ok.
+  let st_multi = kc_mk_state_for_chain(my_uid, d0, c1, [g, e1])
+  debug_assert(!is_sole_active_device(c1, d0), "two active devices not sole")
+  debug_assert(has_multiple_active_devices(c1), "two active devices trigger backfill")
+  debug_assert(!can_skip_own_keychain_fetch(st_multi, c1, [g, e1], d0, []), "two active devices must fetch own chain")
+
+  // 1 active + 1 revoked -> sole active again, backfill off.
+  debug_assert(is_sole_active_device(c2, d0), "after revoking second device, sole active again")
+  debug_assert(!has_multiple_active_devices(c2), "after revoking second device, backfill off")
+
+  // Parallel finalize keeps deterministic uids order and persists earlier valid advance when later uid returns HTTP 0.
+  let st_adv = kc_mk_state_for_chain(my_uid, d0, c0, [g])
+  match finalize_fetched_member_chains(
+    st_adv,
+    [my_uid, peer_uid],
+    [(200, kc_entries_json_body([g, e1])), (0, "")],
+    [(my_uid, c0.root_id), (peer_uid, peer_c0.root_id)],
+    [],
+    my_uid,
+    d0,
+    true,
+    [],
+    [],
+  ) {
+    Ok(_) => panic("peer HTTP 0 must fail write fetch")
+    Err((err_msg, save_now, is_alert)) => {
+      debug_assert(!is_alert && save_now, "must save my_chain advance even when peer fetch fails with HTTP 0")
+      debug_assert(!is_keychain_alert(err_msg), "HTTP 0 must not alert")
+      debug_assert(st_adv.known_chain(b64u(c0.root_id)) == Some((1L, b64u(c1.head_hash))), "my_chain watermark persisted")
+    }
+  }
+  match finalize_fetched_member_chains(
+    st_adv,
+    [my_uid, peer_uid],
+    [(200, kc_entries_json_body([g, e1, e2])), (200, kc_entries_json_body([peer_g]))],
+    [(my_uid, c0.root_id), (peer_uid, peer_c0.root_id)],
+    [],
+    my_uid,
+    d0,
+    true,
+    [],
+    [],
+  ) {
+    Ok((chains, entries, dirty)) => {
+      debug_assert(dirty && chains.length() == 2 && entries.length() == 2, "both verified in order")
+      debug_assert(chains[0].user_id == my_uid && chains[1].user_id == peer_uid, "deterministic uids order")
+    }
+    Err(e) => panic("expected parallel finalize ok, got: " + e.0)
+  }
+
+  // Unseen-channel backfill filter deduplicates and excludes existing + in-flight creates.
+  st_multi.upsert_channel(StoredChannel::bare("66666666-2222-4333-8444-555555555501"))
+  let channels_body = json_str(json::Json::obj([
+    ("channels", json::Json::arr([
+      json::Json::obj([("channel_id", json::Json::str("66666666-2222-4333-8444-555555555501"))]),
+      json::Json::obj([("channel_id", json::Json::str("66666666-2222-4333-8444-555555555502"))]),
+      json::Json::obj([("channel_id", json::Json::str("66666666-2222-4333-8444-555555555503"))]),
+      json::Json::obj([("channel_id", json::Json::str("66666666-2222-4333-8444-555555555503"))]),
+      json::Json::obj([("channel_id", json::Json::str(""))]),
+    ])),
+  ]))
+  let to_claim = unseen_channel_ids_to_claim(st_multi, ["66666666-2222-4333-8444-555555555502"], channels_body)
+  debug_assert(to_claim == ["66666666-2222-4333-8444-555555555503"], "only unseen non-in-flight unique id claimed")
+}
+
+test "R3 review guards: cache refresh, write 404 alert, monotonic cache, snapshot fork, pre-seal check, revocation, joins skip" {
+  let now = 1790000000000L
+  let my_uid = "00000000-0000-4000-8000-000000000081"
+  let peer_uid = "00000000-0000-4000-8000-000000000082"
+  let d0 = "00000000-0000-4000-8000-000000000811"
+  let d1 = "00000000-0000-4000-8000-000000000812"
+  let peer_d0 = "00000000-0000-4000-8000-000000000821"
+  let peer_d1 = "00000000-0000-4000-8000-000000000822"
+  let peer_d1_fork = "00000000-0000-4000-8000-000000000823"
+
+  let (g, sk0, _) = mk_genesis(d0, 101, now)
+  let c0 = must_core(link_core::init_person_chain(g), "c0")
+  let (dev1, sk1) = kc_test_device(d1, "Phone", 103, now + 1000L)
+  let (e1, c1) = kc_test_add_device(c0, d0, sk0, dev1, now + 1000L)
+  let (e2, c2) = kc_test_revoke_device(c1, d1, sk1, d0, 109, now + 2000L)
+
+  let (peer_g, peer_sk0, _) = mk_genesis(peer_d0, 111, now)
+  let peer_c0 = must_core(link_core::init_person_chain(peer_g), "peer c0")
+  let (peer_dev1, _) = kc_test_device(peer_d1, "Laptop", 113, now + 1000L)
+  let (peer_e1, peer_c1) = kc_test_add_device(peer_c0, peer_d0, peer_sk0, peer_dev1, now + 1000L)
+  let (peer_dev1_f, _) = kc_test_device(peer_d1_fork, "Fork", 115, now + 1000L)
+  let (peer_e1_f, peer_c1_f) = kc_test_add_device(peer_c0, peer_d0, peer_sk0, peer_dev1_f, now + 1000L)
+
+  // 1. Lagging cache triggers refresh when observed_kc_seqs or known_chains moves ahead.
+  let st = kc_mk_state_for_chain(my_uid, d0, c0, [g])
+  debug_assert(!chain_needs_refresh(st, peer_c0, []), "fresh peer cache does not refresh")
+  debug_assert(chain_needs_refresh(st, peer_c0, [(peer_c0.root_id, 1L)]), "cache lagging observed_kc_seq must refresh")
+  debug_assert(st.record_known_chain(b64u(peer_c1.root_id), peer_c1.head_seq, b64u(peer_c1.head_hash)), "advance peer wm")
+  debug_assert(chain_needs_refresh(st, peer_c0, []), "cache lagging known_chains must refresh")
+  debug_assert(!chain_needs_refresh(st, peer_c1, [(peer_c0.root_id, 1L)]), "up-to-date peer cache skips refresh")
+  debug_assert(chain_needs_refresh(st, peer_c1_f, []), "same-seq hash mismatch forces refresh")
+
+  // 2. Write-path 404 and non-retryable 403 raise KEYCHAIN_ALERT; 0/401/429/503 stay transient.
+  for st_code in [0, 401, 408, 429, 503] {
+    debug_assert(is_transient_keychain_http_status(st_code), "transient status expected: " + st_code.to_string())
+  }
+  for alert_code in [403, 404, 410] {
+    match finalize_fetched_member_chains(
+      st, [peer_uid], [(alert_code, "")], [], [], my_uid, d0, true, [], [],
+    ) {
+      Ok(_) => panic("write-path HTTP " + alert_code.to_string() + " must fail closed")
+      Err((err_msg, _, is_alert)) => {
+        debug_assert(is_alert && is_keychain_alert(err_msg), "write-path HTTP " + alert_code.to_string() + " must alert: " + err_msg)
+      }
+    }
+  }
+
+  // 3. Monotonic put_verified_chain cache never regresses head_seq, swaps root_id, or replaces same-seq hash.
+  let cache : Array[link_core::VerifiedMemberChain] = []
+  debug_assert(upsert_verified_chain_monotonic(cache, peer_uid, peer_c1), "insert seq=1")
+  debug_assert(!upsert_verified_chain_monotonic(cache, peer_uid, peer_c0), "reject regression to seq=0")
+  debug_assert(cache[0].chain.head_seq == 1L, "cache stayed at seq=1")
+  debug_assert(!upsert_verified_chain_monotonic(cache, peer_uid, peer_c1_f), "reject same-seq fork")
+  debug_assert(!upsert_verified_chain_monotonic(cache, peer_uid, c1), "reject root_id swap")
+  debug_assert(upsert_verified_chain_monotonic(cache, my_uid, c0), "insert self seq=0")
+  debug_assert(upsert_verified_chain_monotonic(cache, my_uid, c1), "advance self to seq=1")
+  debug_assert(cache[1].chain.head_seq == 1L, "self cache advanced")
+
+  // 4. Offer snapshot fork is rejected BEFORE polluting known_chains.
+  let st_snap = kc_mk_state_for_chain(my_uid, d0, c0, [g])
+  match finalize_fetched_member_chains(
+    st_snap,
+    [peer_uid],
+    [(200, kc_entries_json_body([peer_g, peer_e1_f]))],
+    [(peer_uid, peer_c0.root_id)],
+    [],
+    my_uid,
+    d0,
+    true,
+    [],
+    [],
+    extra_expected_snapshots=[(peer_uid, peer_c1.head_seq, b64u(peer_c1.head_hash))],
+  ) {
+    Ok(_) => panic("forked offer snapshot must be rejected")
+    Err((err_msg, save_now, is_alert)) => {
+      debug_assert(is_alert && is_keychain_alert(err_msg) && !save_now, "snapshot fork must alert without saving")
+      debug_assert(st_snap.known_chain(b64u(peer_c0.root_id)) is None, "known_chains must NOT be polluted on snapshot fork")
+    }
+  }
+  // Matching snapshot commits normally.
+  match finalize_fetched_member_chains(
+    st_snap,
+    [peer_uid],
+    [(200, kc_entries_json_body([peer_g, peer_e1]))],
+    [(peer_uid, peer_c0.root_id)],
+    [],
+    my_uid,
+    d0,
+    true,
+    [],
+    [],
+    extra_expected_snapshots=[(peer_uid, peer_c1.head_seq, b64u(peer_c1.head_hash))],
+  ) {
+    Ok((_, _, dirty)) => debug_assert(dirty && st_snap.known_chain(b64u(peer_c0.root_id)) == Some((1L, b64u(peer_c1.head_hash))), "matching snapshot commits")
+    Err(e) => panic("expected matching snapshot ok, got: " + e.0)
+  }
+
+  // 5. Pre-seal freshness guard detects WS advance (STALE_KEYCHAIN) and revocation (KEYCHAIN_ALERT).
+  let st_ws = kc_mk_state_for_chain(my_uid, d0, c1, [g, e1])
+  match verify_chains_still_fresh_before_seal(
+    st_ws, d0, c0, [link_core::VerifiedMemberChain::{ user_id: my_uid, chain: c0 }],
+  ) {
+    Ok(_) => panic("stale my_chain behind WS advance must be rejected before sealing")
+    Err(e) => debug_assert(is_stale_keychain_err(e) && !is_keychain_alert(e), "expected STALE_KEYCHAIN: " + e)
+  }
+  debug_assert(!is_local_device_revoked(st_ws), "d0 still active at seq=1")
+  let st_rev = kc_mk_state_for_chain(my_uid, d0, c2, [g, e1, e2])
+  debug_assert(is_local_device_revoked(st_rev), "d0 must report revoked at seq=2")
+  match verify_chains_still_fresh_before_seal(
+    st_rev, d0, c1, [link_core::VerifiedMemberChain::{ user_id: my_uid, chain: c1 }],
+  ) {
+    Ok(_) => panic("revoked local device must be blocked before sealing")
+    Err(e) => debug_assert(is_keychain_alert(e) && e.contains("revoked"), "expected revoked alert: " + e)
+  }
+
+  // 6. In-flight link joins skip auto-claim in unseen_channel_ids_to_claim.
+  st_ws.joins.push(StoredJoin::{
+    channel_id: "77777777-2222-4333-8444-555555555501",
+    lookup_hash_b64: "",
+    task: "",
+    peer_user_id: peer_uid,
+    peer_name: "Maya",
+    peer_root_id_b64: b64u(peer_c0.root_id),
+    peer_account_type: "guest",
+    at_ms: now,
+  })
+  debug_assert(has_join_for_channel(st_ws, "77777777-2222-4333-8444-555555555501"), "join detected")
+  let chs_json = json_str(json::Json::obj([
+    ("channels", json::Json::arr([
+      json::Json::obj([("channel_id", json::Json::str("77777777-2222-4333-8444-555555555501"))]),
+      json::Json::obj([("channel_id", json::Json::str("77777777-2222-4333-8444-555555555502"))]),
+    ])),
+  ]))
+  debug_assert(unseen_channel_ids_to_claim(st_ws, [], chs_json) == ["77777777-2222-4333-8444-555555555502"], "in-flight join skipped")
+}
