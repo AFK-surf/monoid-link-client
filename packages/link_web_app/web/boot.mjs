@@ -497,16 +497,30 @@ async function clipboardSetThen(text) {
 
 // ---- Boot UI state helpers ----
 
-const bootCfg = {
-  loading: initBootText,
-  starting: initBootText,
-  errorTitle: i18n.loadErrTitle,
-  stoppedTitle: i18n.stoppedTitle,
-};
-
 let bootHideTimer = 0;
-let bootTracker = null;
-const setStep = (k) => bootTracker?.step(k);
+
+// The bar. On a slow line the program is nearly all there is to wait for: the bar goes with its bytes as they come in, up to
+// `LOADED_PCT`, and has the rest for what comes after. It never goes back. Till anything is known it only moves (`ind`).
+const LOADED_PCT = 80;
+const STAGE_PCT = { compile: 82, font: 84, start: 86, graphics: 88, firstFrame: 90, shaders: 92, draw: 98, ready: 100 };
+let barPct = 0;
+let barStopped = false;
+
+function setBar(pct) {
+  if (!bootBar || barStopped || pct <= barPct) return;
+  barPct = Math.min(100, pct);
+  bootBar.className = "";
+  bootBar.style.transform = `translateX(${barPct - 100}%)`;
+  bootTrack?.setAttribute("aria-valuenow", String(Math.floor(barPct)));
+}
+
+// Told by this page, and by the host once it is there (`shaders`: `ready` of `total`).
+function setStage(stage, ready = 0, total = 0) {
+  const at = STAGE_PCT[stage];
+  if (at === undefined) return;
+  const part = stage === "shaders" && total > 0 ? Math.max(0, Math.min(1, ready / total)) : 0;
+  setBar(at + (STAGE_PCT.draw - at) * part);
+}
 
 function cancelBootLinkTimer() {
   if (bootLinkTimer) {
@@ -516,8 +530,6 @@ function cancelBootLinkTimer() {
 }
 
 function setBootOpeningText(text) {
-  bootCfg.loading = text;
-  bootCfg.starting = text;
   if (bootTitle) bootTitle.textContent = text;
   if (bootTrack) bootTrack.setAttribute("aria-valuetext", text);
 }
@@ -567,7 +579,7 @@ function resetStoreCorruptView(msg) {
 
 function handleBootError(err) {
   if (Y.__invarReady) return;
-  bootTracker?.stop();
+  barStopped = true;
   console.error("monoid.link boot failed", err);
   Y.__bootError = String(err?.stack || err?.message || err || "Unknown error");
   showBootError(i18n.loadErrTitle, i18n.loadErrBody);
@@ -667,10 +679,30 @@ let wasmBytes = 0;
 let wasmFetchMs = 0;
 let wasmCompileMs = 0;
 
+// Its size as it is unpacked: `build-dist.mjs` writes it in.
+const WASM_SIZE = 0;
+
+// Reads a copy of the program along as it comes in: what is compiled stays the browser's own answer, which it keeps the
+// compiled program with for the next time.
+async function followLoad(copy) {
+  const reader = copy.body.getReader();
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    got += value.byteLength;
+    // (in steps of 2 %: each has the page work a little)
+    setBar(2 * Math.floor((LOADED_PCT * got) / WASM_SIZE / 2));
+  }
+}
+
 const wasmRespPromise = fetch(WASM_URL, { credentials: "same-origin" }).then((resp) => {
   if (!resp.ok) throw new Error("HTTP " + resp.status);
   wasmFetchMs = now() - t0;
   wasmBytes = +resp.headers.get("content-length") || 0;
+  // (it is there at once where the browser has this build from before, as it has the page's own script)
+  const before = performance.getEntriesByName(import.meta.url, "resource")[0]?.transferSize === 0;
+  if (WASM_SIZE > 0 && !before && resp.body) followLoad(resp.clone()).catch(() => {});
   return resp;
 });
 
@@ -901,6 +933,11 @@ function handleWebOp(kind, arg) {
     settlePendingManualCopy(false);
     writeChain = writeChain
       .then(async () => {
+        // (the chats are another tab's by now)
+        if (!tabOwned) {
+          postBridge({ t: "store_clear_err", reason: "owner_lost", error: "lost tab ownership" });
+          return;
+        }
         const openDb = idbPromise ? await idbPromise.catch(() => null) : null;
         idbPromise = null;
         const res = await clearEncryptedStore(indexedDB, openDb);
@@ -1150,7 +1187,7 @@ const hb = (Y.__hostBridge = attachHostBridge(rt, {
     delete Y.__bootError;
     Y.removeEventListener("error", onErr);
     Y.removeEventListener("unhandledrejection", onRej);
-    setStep("ready");
+    setStage("ready");
     maybeHideBoot();
   },
   onFrame() {
@@ -1178,28 +1215,26 @@ const waitForHost = (timeoutMs = 10_000) => {
 (async () => {
   await waitForHost();
   Y.__mbhost.clipboardSetThen = clipboardSetThen;
-  bootTracker = Y.__mbhost?.bootTracker?.({ bp: bootBar, bs: null, bt: bootTrack, cfg: bootCfg }) || null;
-  setStep("fetch");
+  Y.__mbhost.setBootStage?.(setStage);
   let fontDone = false;
   const fontPromise = Promise.resolve()
     .then(() => Y.__mbhost?.faceAddAsync?.(1, FONT_URL, 0))
     .then(() => { fontDone = true; }, () => { fontDone = true; });
-  await wasmRespPromise;
-  perf.wasmFetchMs = round2(wasmFetchMs);
-  setStep("compile");
   const mod = await wasmModPromise;
+  setStage("compile");
+  perf.wasmFetchMs = round2(wasmFetchMs);
   perf.wasmBytes = wasmBytes;
   const ti = now();
   const inst = await W.instantiate(mod, rt.imports);
   perf.compileInstantiateMs = round2(wasmCompileMs + (now() - ti));
   if (!fontDone) {
-    setStep("font");
+    setStage("font");
     let timer = 0;
     await Promise.race([fontPromise, new Promise((r) => { timer = setTimeout(r, 180); })]);
     clearTimeout(timer);
   }
   if (!Y.__mbhost) throw new Error("Failed to initialize host.js");
-  setStep("start");
+  setStage("start");
   const exports = inst.exports;
   rt.bindExports(exports);
   perf.memoryMB = getMemMB();
