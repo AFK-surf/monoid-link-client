@@ -367,10 +367,15 @@ try {
   const layout = fs.readFileSync(path.join(here, "site", "index.html"), "utf8");
   const app = fs.readFileSync(path.join(here, "site", "app.html"), "utf8");
   const html = rewriteHtmlAssetRefs(layout.replace("<!-- composer -->", () => app), assetPrefix);
-  fs.writeFileSync(path.join(outDir, "index.html"), html);
-  execFileSync(process.execPath, [path.join(here, "gen-join-html.mjs"), outDir, outDir], { stdio: "inherit" });
-  for (const page of ["index.html", "join.html"]) {
+  // The invitation preview has its own title, with the same description and assets.
+  const title = /<title>[^<]*<\/title>/;
+  if (!title.test(html) || !/<meta name="description" content="[^"]+">/.test(html)) {
+    throw new Error("Missing page title or description in site/index.html");
+  }
+  const invitation = html.replace(title, "<title>有人邀你聊天</title>");
+  for (const [page, contents] of [["index.html", html], ["join.html", invitation]]) {
     const file = path.join(outDir, page);
+    fs.writeFileSync(file, contents);
     assertStrictHtml(file, assetPrefix);
     precompress(file);
   }

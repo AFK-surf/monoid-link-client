@@ -16,6 +16,13 @@ const dist = process.env.LINK_WEB_DIST || fileURLToPath(new URL("../dist/", impo
 const file = path => readFileSync(join(dist, path));
 const limit = 300_000;
 
+test("the invitation preview changes just the page title", () => {
+  const home = file("index.html").toString();
+  const invite = file("join.html").toString();
+  assert.match(home, /<title>monoid\.link<\/title>/);
+  assert.equal(invite, home.replace("<title>monoid.link</title>", "<title>有人邀你聊天</title>"));
+});
+
 for (const [page, route, width] of [["index.html", "/", 390], ["join.html", "/join", 1280]]) {
   test(route + " keeps input during startup and stays within the download budget", { timeout: 30000 }, async t => {
     const html = file(page).toString();
