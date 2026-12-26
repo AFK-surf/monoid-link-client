@@ -5,6 +5,7 @@ const deadlines = {
   ws_ping_arm_next: ["ws_ping_tick", 100, 120000, 25000],
   ws_pong_wait: ["ws_pong_timeout", 100, 60000, 10000],
   admit_retry_after: ["admit_retry", 500, 30000, 3000],
+  send_retry_after: ["send_retry", 500, 30000, 2000],
 };
 const stops = {
   ws_retry_cancel: "ws_retry",
