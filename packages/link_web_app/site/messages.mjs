@@ -548,11 +548,18 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
 
     function message(row, old) {
       const { key, message: m } = row;
+      if (m.working) {
+        if (unchanged(old, row, "working")) return old;
+        const node = slot(row, "working", "msg-working");
+        node.append(el("bdi", "msg-author", m.author), el("i", "online"), el("span", "", w.thinking));
+        return node;
+      }
       const selected = picked === key;
       const pending = m.req_id != null;
       const mark = split && !pending && !m.agent && !event(m) && m.seq !== "0";
       // The waiting hint belongs only under the last outgoing message.
-      const waiting = pending && !state.ended && m.state.t === "WaitsForPeer" && m !== state.unsent.at(-1);
+      const waiting = pending && !state.ended && m.state.t === "WaitsForPeer" &&
+        (state.hasAgents || m !== state.unsent.at(-1));
       const style = pending ? (waiting ? "waiting" : state.ended) :
         mark ? (selected ? "open" : "mark") : selected ? "picked" : "";
       if (unchanged(old, row, style)) return old;
@@ -741,6 +748,10 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
       }
       sent = main.rows.length;
       for (const u of unsent) main.push(keyOf(u), u);
+      // Only a live part of the window, never a message, history entry or jump target.
+      for (const ai of state.working ?? []) {
+        main.push("working:" + ai.id, { working: true, author: ai.author });
+      }
       if (previous) main.restore(previous);
       split = wide && hasAI;
       board.classList.toggle("msg-solo", !hasAI);

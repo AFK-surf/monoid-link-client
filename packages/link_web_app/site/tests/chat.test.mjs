@@ -280,6 +280,84 @@ test("native chat", { timeout: 60000 }, async t => {
     assert.deepEqual(await read("copied"), ["link"]);
   });
 
+  const myAI = { channel_id: "old", link_id: "L", owner_is_me: true,
+    state: "Connected", agent_label: "Claude", label: "我的 Claude" };
+  const theirAI = { ...myAI, link_id: "R", owner_is_me: false, agent_label: "Codex", label: "Maya 的 Codex" };
+  const status = () => read("document.querySelector('#chat-agents')?.innerText || ''");
+  await t.test("the invitation, arrival and first answer have distinct, persistent feedback", async () => {
+    for (const width of [390, 1280]) {
+      await firstMessage(width, "zh");
+      await tap("#copy-ai");
+      await emit("HydrateLink", { ...myAI, state: "WaitingRedeem" });
+      await emit("AiStepChanged", { t: "Elsewhere", a: ["", "instructions", "L", "20000"] });
+      assert.match(await read("document.querySelector('#ai-hint').innerText"), /等你的 AI 进来/);
+      assert.doesNotMatch(await read("document.getElementById('chat-foot').innerText"), /TA 进来/);
+      await emit("HydrateLink", { ...myAI, state: "PendingAdmit" });
+      assert(!await visible("#copy-ai"));
+      assert(!await visible("#chat-agents"));
+      await emit("LinkAdmitted", "old", "L");
+      assert(!await visible("#chat-help"));
+      assert.equal((await status()).trim(), "我的 Claude");
+      assert.match(await read("document.getElementById('chat-note').innerText"), /Claude 已加入/);
+      assert(!await visible("#chat-agents .online:not([hidden])"));
+      await emit("ChatHere", "old", [], [["L", "Listens"]]);
+      assert.match(await status(), /在听/);
+      await type("next");
+      await enter();
+      assert.match(await status(), /在听/);
+      assert(!await visible(".msg-working"), "sending isn't proof that an AI has picked it up");
+      await emit("ChatHere", "old", [], [["L", "Works"]]);
+      assert.match(await status(), /在想/);
+      assert(await visible("#chat-agents .thinking .online:not([hidden])"));
+      await frame();
+      assert.match(await read("document.querySelector('.msg-window .msg-working:last-child')?.innerText || ''"),
+        /我的 Claude[\s\S]*在想/);
+      await emit("ChatHere", "old", [], [["L", "Listens"]]);
+      await frame();
+      assert(!await visible(".msg-working"));
+      assert.match(await status(), /在听/);
+      await emit("ChatHere", "old", [], [["L", "Away"]]);
+      assert(!await visible("#chat-note"), "the arrival does not outlive the connection");
+      assert(await visible("#chat-help button"));
+      await emit("LinkDisconnected", "old", "L");
+      assert(!await visible("#chat-agents"));
+      assert(await visible("#copy-ai"));
+    }
+  });
+
+  await t.test("the two AIs report separately even when presence precedes the roster", async () => {
+    for (const width of [320, 1280]) {
+      await mount({ width });
+      await resume();
+      await emit("ChatHere", "old", ["peer"], [["R", "Works"], ["L", "Listens"]]);
+      assert(!await visible("#chat-agents"));
+      await emit("HydrateLink", theirAI);
+      await emit("HydrateLink", myAI);
+      assert.match(await status(), /Codex[\s\S]*在想[\s\S]*Claude[\s\S]*在听/);
+      if (width === 320) assert.doesNotMatch(await status(), /Maya|我的/);
+      else assert.match(await status(), /Maya 的 Codex[\s\S]*我的 Claude/);
+      assert(!await visible("#chat-note"), "loading an existing room isn't a new arrival");
+      await emit("HydrateLink", { ...myAI, link_id: "app", is_app_link: true, label: "hidden" });
+      await emit("HydrateLink", { ...myAI, link_id: "hidden", visible: false, label: "hidden" });
+      assert.doesNotMatch(await status(), /hidden/);
+      await emit("ChatHere", "another-room", [], [["L", "Away"]]);
+      assert.match(await status(), /Claude[\s\S]*在听/);
+      await emit("WsConnectionState", false);
+      assert.doesNotMatch(await status(), /在听|在想|离开/);
+      await emit("WsConnectionState", true);
+      await emit("ChatHere", "old", [], [["R", "Away"]]);
+      assert.match(await status(), /Codex[\s\S]*离开[\s\S]*Claude/);
+      assert.doesNotMatch(await status(), /已加入/);
+      await emit("HydrateLink", { ...theirAI, agent_label: "Claude", label: "Maya 的 Claude" });
+      assert.match(await status(), /Maya 的 Claude[\s\S]*离开[\s\S]*我的 Claude/);
+      assert(!await visible("#chat-help button"), "only the owner can recall an AI");
+      await emit("ChatHere", "old", [], []);
+      assert.doesNotMatch(await status(), /在听|在想|离开/);
+      await emit("HydrateChannel", { ...channel("old", "peer"), can_send: false, over: { t: "ILeft" } });
+      assert(!await visible("#chat-agents"));
+    }
+  });
+
   await t.test("reconnection and revoked permission while confirming an AI change", async () => {
     await mount();
     await resume();
@@ -396,6 +474,13 @@ test("native chat", { timeout: 60000 }, async t => {
         assert(Math.abs(await at(label) - 40) <= 1, label);
       }
       await park("Maya 31", 31);
+      await emit("HydrateLink", { ...myAI, channel_id: "Maya" });
+      for (const now of ["Works", "Listens"]) {
+        await emit("ChatHere", "Maya", [], [["L", now]]);
+        await frame();
+        assert(Math.abs(await at("Maya 31") - 40) <= 1, "AI activity does not pull the reader to the end");
+        assert(!await visible(".msg-working"));
+      }
       await choose("Lin");
       await park("Lin 18", 18);
       for (const [name, label, fresh] of [
