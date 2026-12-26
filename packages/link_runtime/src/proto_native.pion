@@ -621,6 +621,8 @@ pub fn assert_file_mode_0600(w : World, path : String) -> Result[Unit, String] {
 let LOCAL_TMP_SEQ : AtomicInt = AtomicInt::new(0)
 // Narrow lock serializing ALL pure local state file I/O and RMW (NEVER held across HTTP/WS!).
 let LOCAL_STATE_IO_MU : Mutex[Int] = Mutex::new(0)
+// Log at most once per process when `fs::try_lock` fails (e.g. filesystem without flock support).
+let IDENTITY_FLOCK_ERR_LOGGED : Mutex[Int] = Mutex::new(0)
 
 pub enum JsonRmwOp {
   Keep
@@ -700,7 +702,7 @@ fn fs_dir_of(path : String) -> String {
 }
 
 fn is_durable_identity_state(name : String) -> Bool {
-  name == "identity" || name == "identity_pending" || name == "auth" || name == "account_flags"
+  name == "identity" || name == "identity_pending" || name == "auth" || name == "account_flags" || name == "keychain_heads"
 }
 
 fn write_secret_file_0600_durable_unlocked(w : World, path : String, data : Bytes, durable : Bool) -> Result[Unit, String] {
@@ -1216,6 +1218,80 @@ pub fn remove_identity_pending_native(w : World, home_dir : String) -> Unit {
   delete_state_file(w, home_dir, "identity_pending")
 }
 
+/// Delete `identity_pending.json` only if its persisted `head_hash` matches `expected_head_hash_b64`.
+pub fn remove_identity_pending_if_hash_native(w : World, home_dir : String, expected_head_hash_b64 : String) -> Unit {
+  if expected_head_hash_b64.length() == 0 {
+    return ()
+  }
+  let _ = rmw_json_state_locked_native(w, home_dir, "identity_pending", fn(cur_res : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    match cur_res {
+      Ok(Some(j)) => {
+        if j.get_str("head_hash").unwrap_or("") == expected_head_hash_b64 {
+          Ok(JsonRmwOp::Delete)
+        } else {
+          Ok(JsonRmwOp::Keep)
+        }
+      }
+      _ => Ok(JsonRmwOp::Keep)
+    }
+  })
+}
+
+/// Acquire a non-blocking cross-process advisory `flock` on `home_dir/identity.lock`.
+/// Returns `Ok(true)` when acquired (or when `try_lock` errors on an unsupported filesystem, logging once and
+/// falling back to the caller's in-process lock) and `f` ran, `Ok(false)` when another handle/process holds it.
+/// The lock file is never unlinked so concurrent processes always contend on the same inode.
+pub fn with_identity_file_lock_native(w : World, home_dir : String, f : () -> Unit) -> Result[Bool, String] {
+  if home_dir.length() == 0 {
+    f()
+    return Ok(true)
+  }
+  ensure_private_dir(w, home_dir)?
+  let lock_path = home_dir + "/identity.lock"
+  let opts = fs::OpenOptions::{
+    read: true,
+    write: true,
+    append: false,
+    truncate: false,
+    create: true,
+    create_new: false,
+    mode: MODE_FILE_PRIVATE,
+    nofollow: true,
+    nonblock: false,
+  }
+  let lf = match fs::open(w, lock_path, opts) {
+    Ok(file) => file
+    Err(e) => return Err("open identity lock failed: " + e.message)
+  }
+  if !fs::is_windows() {
+    let _ = fs::file_set_permissions(w, lf, MODE_FILE_PRIVATE)
+  }
+  let acquired = match fs::try_lock(w, lf) {
+    Ok(v) => v
+    Err(e) => {
+      let _ = fs::close(w, lf)
+      let mut should_log = false
+      IDENTITY_FLOCK_ERR_LOGGED.update(fn(v : Int) -> Int {
+        should_log = v == 0
+        1
+      })
+      if should_log {
+        log_fault_native(w, "identity lock", "flock unavailable on this filesystem, continuing with in-process lock only: " + e.message)
+      }
+      f()
+      return Ok(true)
+    }
+  }
+  if !acquired {
+    let _ = fs::close(w, lf)
+    return Ok(false)
+  }
+  f()
+  let _ = fs::unlock(w, lf)
+  let _ = fs::close(w, lf)
+  Ok(true)
+}
+
 /// Logout-only clear: removes ONLY `auth.json`, `app_session.json`, `agent_session.json`, and the copies of what the service has
 /// (`messages_*.json`, `room_names.json`, `channels_summary.json`) and the messages not sent yet, with their key, inside the account directory after verifying `auth.json` is not corrupt/bad-mode.
 /// Preserves `identity.json`, `identity_pending.json`, `account_flags.json`, `friends.json`,
@@ -1270,6 +1346,9 @@ pub fn clear_account_state_checked_native(w : World, home_dir : String) -> Resul
     delete_state_file_unlocked(w, home_dir, "auth")
     delete_state_file_unlocked(w, home_dir, "identity")
     delete_state_file_unlocked(w, home_dir, "identity_pending")
+    delete_state_file_unlocked(w, home_dir, "keychain_heads")
+    delete_state_file_unlocked(w, home_dir, "backfill_done")
+    clear_backfill_done_mem_for_home_native(home_dir)
     delete_state_file_unlocked(w, home_dir, "account_flags")
     delete_state_file_unlocked(w, home_dir, "friends")
     delete_state_file_unlocked(w, home_dir, "approvals_cache")
@@ -1633,6 +1712,271 @@ pub fn contains_forbidden_resident_secret(obj : json::Json) -> Bool {
     None => ()
   }
   false
+}
+
+/// Retired device box keypairs retained strictly to decrypt existing epoch boxes after `device.rekey`.
+pub fn retired_sk_device_boxes_json_native(obj : json::Json) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  match obj.get_array("retired_sk_device_boxes") {
+    Some(arr) => {
+      for item in arr {
+        let pk_b64 = item.get_str("pk_device_box").unwrap_or("")
+        let sk_b64 = item.get_str("sk_device_box").unwrap_or("")
+        if pk_b64.length() > 0 && sk_b64.length() > 0 {
+          out.push(json::Json::obj([
+            ("pk_device_box", json::Json::str(pk_b64)),
+            ("sk_device_box", json::Json::str(sk_b64)),
+          ]))
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+pub fn append_retired_sk_device_box_unique_native(
+  arr : Array[json::Json],
+  pk_b64 : String,
+  sk_b64 : String,
+) -> Unit {
+  if pk_b64.length() == 0 || sk_b64.length() == 0 {
+    return ()
+  }
+  for item in arr {
+    if item.get_str("pk_device_box").unwrap_or("") == pk_b64 {
+      return ()
+    }
+  }
+  arr.push(json::Json::obj([
+    ("pk_device_box", json::Json::str(pk_b64)),
+    ("sk_device_box", json::Json::str(sk_b64)),
+  ]))
+}
+
+pub fn merge_retired_sk_device_boxes_native(
+  base : Array[json::Json],
+  extra : Array[json::Json],
+) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for item in base {
+    append_retired_sk_device_box_unique_native(
+      out,
+      item.get_str("pk_device_box").unwrap_or(""),
+      item.get_str("sk_device_box").unwrap_or(""),
+    )
+  }
+  for item in extra {
+    append_retired_sk_device_box_unique_native(
+      out,
+      item.get_str("pk_device_box").unwrap_or(""),
+      item.get_str("sk_device_box").unwrap_or(""),
+    )
+  }
+  out
+}
+
+/// Candidate `(suite_id, pk_box, sk_box)` tuples: current key first, followed by retired keys.
+pub fn identity_box_key_candidates_native(id : json::Json) -> Array[(Int, Bytes, Bytes)] {
+  let out : Array[(Int, Bytes, Bytes)] = []
+  let cur_pk = identity_pk_device_box_native(id)
+  let cur_sk = b64_decode_or_empty(id.get_str("sk_device_box").unwrap_or(""))
+  if cur_sk.length() == 32 {
+    match link_core::box_suite_of(cur_pk) {
+      Ok(s) => out.push((s, cur_pk, cur_sk))
+      Err(_) => wipe_bytes(cur_sk)
+    }
+  } else if cur_sk.length() > 0 {
+    wipe_bytes(cur_sk)
+  }
+  let retired = retired_sk_device_boxes_json_native(id)
+  for item in retired {
+    let pk = b64_decode_or_empty(item.get_str("pk_device_box").unwrap_or(""))
+    let sk = b64_decode_or_empty(item.get_str("sk_device_box").unwrap_or(""))
+    if sk.length() == 32 {
+      match link_core::box_suite_of(pk) {
+        Ok(s) => out.push((s, pk, sk))
+        Err(_) => wipe_bytes(sk)
+      }
+    } else if sk.length() > 0 {
+      wipe_bytes(sk)
+    }
+  }
+  out
+}
+
+pub fn wipe_box_key_candidates_native(candidates : Array[(Int, Bytes, Bytes)]) -> Unit {
+  for c in candidates {
+    if c.2.length() > 0 {
+      wipe_bytes(c.2)
+    }
+  }
+}
+
+/// Strictly monotonic per-person keychain head check and persistence (`keychain_heads.json`).
+/// Rejects root changes, lower seq, missing entry at prior seq, or SHA-256 mismatch at prior seq.
+pub fn check_and_record_keychain_head_native(
+  w : World,
+  home_dir : String,
+  target_user_id : String,
+  entries : Array[json::Json],
+  kc : VerifiedKeychain,
+) -> Result[Unit, String] {
+  if home_dir.length() == 0 || target_user_id.length() == 0 {
+    return Ok(())
+  }
+  if kc.head_seq < 0L || entries.length().to_int64() <= kc.head_seq {
+    return Err("TRUST_BREAK_ALERT: keychain entries missing head seq for " + target_user_id)
+  }
+  let head_hash_b64 = b64url_encode(kc.head_hash)
+  let mut err_out = ""
+  let rmw_res = rmw_json_state_locked_native(w, home_dir, "keychain_heads", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let root_j = match cur? {
+      Some(j) => match j.as_obj() {
+        Some(_) => j
+        None => return Err("keychain_heads.json is not a JSON object")
+      }
+      None => json::Json::obj([])
+    }
+    let existing_entries : Array[(String, json::Json)] = []
+    match root_j.as_obj() {
+      Some(obj) => {
+        for pair in obj.entries() {
+          if pair.0 != target_user_id {
+            existing_entries.push(pair)
+          }
+        }
+      }
+      None => return Err("keychain_heads.json is not a JSON object")
+    }
+    match root_j.get(target_user_id) {
+      Some(prev) => {
+        let prev_root = prev.get_str("root_id").unwrap_or("")
+        let prev_seq = prev.get_i64("seq").unwrap_or(-1L)
+        let prev_hash = prev.get_str("head_hash").unwrap_or("")
+        if prev_root.length() == 0 || prev_seq < 0L || prev_hash.length() == 0 {
+          return Err("keychain_heads.json has malformed record for " + target_user_id)
+        }
+        if prev_root != kc.root_id_b64 {
+          err_out = "TRUST_BREAK_ALERT: keychain root_id changed for " + target_user_id
+          return Ok(JsonRmwOp::Keep)
+        }
+        if kc.head_seq < prev_seq {
+          err_out = "TRUST_BREAK_ALERT: keychain head rollback for " + target_user_id + " (" + kc.head_seq.to_string() + " < " + prev_seq.to_string() + ")"
+          return Ok(JsonRmwOp::Keep)
+        }
+        let idx = prev_seq.to_int()
+        if idx < 0 || idx >= entries.length() {
+          err_out = "TRUST_BREAK_ALERT: keychain missing prior entry seq " + prev_seq.to_string() + " for " + target_user_id
+          return Ok(JsonRmwOp::Keep)
+        }
+        let raw_at_prev = match b64url_decode(entries[idx].get_str("entry_b64").unwrap_or("")) {
+          Ok(b) => b
+          Err(_) => {
+            err_out = "TRUST_BREAK_ALERT: keychain invalid entry_b64 at seq " + prev_seq.to_string() + " for " + target_user_id
+            return Ok(JsonRmwOp::Keep)
+          }
+        }
+        let hash_at_prev = b64url_encode(crypto::sha256(raw_at_prev))
+        if hash_at_prev != prev_hash {
+          err_out = "TRUST_BREAK_ALERT: keychain equivocation at seq " + prev_seq.to_string() + " for " + target_user_id
+          return Ok(JsonRmwOp::Keep)
+        }
+        if kc.head_seq == prev_seq {
+          return Ok(JsonRmwOp::Keep)
+        }
+      }
+      None => ()
+    }
+    existing_entries.push((
+      target_user_id,
+      json::Json::obj([
+        ("root_id", json::Json::str(kc.root_id_b64)),
+        ("seq", json::Json::int(kc.head_seq)),
+        ("head_hash", json::Json::str(head_hash_b64)),
+      ]),
+    ))
+    Ok(JsonRmwOp::Write(json::Json::obj(existing_entries)))
+  })
+  rmw_res?
+  if err_out.length() > 0 {
+    return Err(err_out)
+  }
+  Ok(())
+}
+
+/// Immediately persist our own newly confirmed keychain write into `keychain_heads.json`.
+/// Rejects root changes or equivocation at the same seq; keeps an existing higher seq (e.g. sibling appended after a lost reply).
+pub fn record_own_keychain_head_native(
+  w : World,
+  home_dir : String,
+  target_user_id : String,
+  root_id_b64 : String,
+  head_seq : Int64,
+  head_hash_b64 : String,
+) -> Result[Unit, String] {
+  if home_dir.length() == 0 || target_user_id.length() == 0 || root_id_b64.length() == 0 || head_seq < 0L || head_hash_b64.length() == 0 {
+    return Ok(())
+  }
+  let mut err_out = ""
+  let rmw_res = rmw_json_state_locked_native(w, home_dir, "keychain_heads", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
+    let root_j = match cur? {
+      Some(j) => match j.as_obj() {
+        Some(_) => j
+        None => return Err("keychain_heads.json is not a JSON object")
+      }
+      None => json::Json::obj([])
+    }
+    let existing_entries : Array[(String, json::Json)] = []
+    match root_j.as_obj() {
+      Some(obj) => {
+        for pair in obj.entries() {
+          if pair.0 != target_user_id {
+            existing_entries.push(pair)
+          }
+        }
+      }
+      None => return Err("keychain_heads.json is not a JSON object")
+    }
+    match root_j.get(target_user_id) {
+      Some(prev) => {
+        let prev_root = prev.get_str("root_id").unwrap_or("")
+        let prev_seq = prev.get_i64("seq").unwrap_or(-1L)
+        let prev_hash = prev.get_str("head_hash").unwrap_or("")
+        if prev_root.length() == 0 || prev_seq < 0L || prev_hash.length() == 0 {
+          return Err("keychain_heads.json has malformed record for " + target_user_id)
+        }
+        if prev_root != root_id_b64 {
+          err_out = "TRUST_BREAK_ALERT: keychain root_id changed for " + target_user_id
+          return Ok(JsonRmwOp::Keep)
+        }
+        if head_seq < prev_seq {
+          return Ok(JsonRmwOp::Keep)
+        }
+        if head_seq == prev_seq {
+          if prev_hash != head_hash_b64 {
+            err_out = "TRUST_BREAK_ALERT: keychain equivocation at seq " + prev_seq.to_string() + " for " + target_user_id
+          }
+          return Ok(JsonRmwOp::Keep)
+        }
+      }
+      None => ()
+    }
+    existing_entries.push((
+      target_user_id,
+      json::Json::obj([
+        ("root_id", json::Json::str(root_id_b64)),
+        ("seq", json::Json::int(head_seq)),
+        ("head_hash", json::Json::str(head_hash_b64)),
+      ]),
+    ))
+    Ok(JsonRmwOp::Write(json::Json::obj(existing_entries)))
+  })
+  rmw_res?
+  if err_out.length() > 0 {
+    return Err(err_out)
+  }
+  Ok(())
 }
 
 /// The identity a person was first met with on this device; empty for one never met. A friends file that can't be read is
@@ -2053,7 +2397,71 @@ pub struct VerifiedKeychain {
   pub active_devices : Array[PersonDevice]
   pub all_devices : Array[PersonDevice]
   pub recovered_since_seq : Option[Int64]
+  pub device_box_history : Array[(Int64, String, Int)]
+  pub backup_box_history : Array[(Int64, Int)]
   pub core_chain : link_core::PersonChainState
+}
+
+pub fn VerifiedKeychain::device_suite_at(self : VerifiedKeychain, device_id : String, at_seq : Int64) -> Option[Int] {
+  if self.device_box_history.length() == 0 {
+    for d in self.all_devices {
+      if d.device_id == device_id {
+        return match link_core::box_suite_of(d.pk_device_box) { Ok(s) => Some(s); Err(_) => None }
+      }
+    }
+    for d in self.active_devices {
+      if d.device_id == device_id {
+        return match link_core::box_suite_of(d.pk_device_box) { Ok(s) => Some(s); Err(_) => None }
+      }
+    }
+    return None
+  }
+  let mut best_seq = -1L
+  let mut best_suite : Option[Int] = None
+  for h in self.device_box_history {
+    if h.1 == device_id && h.0 <= at_seq && h.0 >= best_seq {
+      best_seq = h.0
+      best_suite = Some(h.2)
+    }
+  }
+  best_suite
+}
+
+pub fn VerifiedKeychain::backup_suite_at(self : VerifiedKeychain, at_seq : Int64) -> Option[Int] {
+  if self.backup_box_history.length() == 0 {
+    return match link_core::box_suite_of(self.pk_backup_box) { Ok(s) => Some(s); Err(_) => None }
+  }
+  let mut best_seq = -1L
+  let mut best_suite : Option[Int] = None
+  for h in self.backup_box_history {
+    if h.0 <= at_seq && h.0 >= best_seq {
+      best_seq = h.0
+      best_suite = Some(h.1)
+    }
+  }
+  best_suite
+}
+
+/// True when an active device currently uses a suite 2 (1216B) box key and has >= 2 box-key entries
+/// in the verified keychain history (i.e. replaced an earlier key via `device.rekey`).
+pub fn VerifiedKeychain::device_rekeyed_to_suite2(self : VerifiedKeychain, device_id : String) -> Bool {
+  let mut cur_s2 = false
+  for d in self.active_devices {
+    if d.device_id == device_id && is_suite2_box_key_native(d.pk_device_box) {
+      cur_s2 = true
+      break
+    }
+  }
+  if !cur_s2 {
+    return false
+  }
+  let mut count = 0
+  for h in self.device_box_history {
+    if h.1 == device_id {
+      count = count + 1
+    }
+  }
+  count >= 2
 }
 
 pub fn make_synthetic_core_chain_native(
@@ -2111,43 +2519,68 @@ fn core_device_to_native_device(d : link_core::PersonDevice) -> PersonDevice {
 /// Reads a person's keychain from its start: how far it holds, and why no further. Each record is checked once at the
 /// most, by `check`, and none after the first that does not hold: whoever writes the records does not say how much work
 /// they make.
+fn read_person_chain_with_history_native(
+  entries_json : Array[json::Json],
+  expected_root_id_b64 : String,
+  check : (Option[link_core::PersonChainState], link_core::PersonKeyChainEntry) -> Result[link_core::PersonChainState, link_core::CoreError],
+) -> (Option[link_core::PersonChainState], Array[(Int64, String, Int)], Array[(Int64, Int)], Option[String]) {
+  let mut state_opt : Option[link_core::PersonChainState] = None
+  let dev_hist : Array[(Int64, String, Int)] = []
+  let bk_hist : Array[(Int64, Int)] = []
+  for i in 0..<entries_json.length() {
+    let ej = entries_json[i]
+    let raw = match b64url_decode(ej.get_str("entry_b64").unwrap_or("")) {
+      Ok(b) => b
+      Err(e) => return (state_opt, dev_hist, bk_hist, Some("INVALID_KEYCHAIN: entry " + i.to_string() + " bad entry_b64: " + e))
+    }
+    let ehash = crypto::sha256(raw)
+    let claimed_hash = ej.get_str("entry_hash").unwrap_or("")
+    if claimed_hash.length() > 0 && b64url_encode(ehash) != claimed_hash {
+      return (state_opt, dev_hist, bk_hist, Some("INVALID_KEYCHAIN: entry_hash mismatch at seq " + i.to_string()))
+    }
+    let core_entry = match link_core::person_entry_from_cbor_bytes(raw) {
+      Ok(ce) => ce
+      Err(e) => return (state_opt, dev_hist, bk_hist, Some("INVALID_KEYCHAIN: " + link_core::core_error_message(e)))
+    }
+    if core_entry.seq != i.to_int64() {
+      return (state_opt, dev_hist, bk_hist, Some("INVALID_KEYCHAIN: non-dense seq expected " + i.to_string() + ", got " + core_entry.seq.to_string()))
+    }
+    let next = match check(state_opt, core_entry) {
+      Ok(s) => s
+      Err(e) => return (state_opt, dev_hist, bk_hist, Some("INVALID_KEYCHAIN_SIGNATURE: " + link_core::core_error_message(e)))
+    }
+    if i == 0 {
+      match check_trust_break(expected_root_id_b64, b64url_encode(next.root_id)) {
+        Ok(_) => ()
+        Err(e) => return (None, [], [], Some(e))
+      }
+    }
+    match core_entry.device {
+      Some(dev) => match link_core::box_suite_of(dev.pk_device_box) {
+        Ok(s) => dev_hist.push((core_entry.seq, dev.device_id, s))
+        Err(_) => ()
+      }
+      None => ()
+    }
+    match core_entry.pk_backup_box {
+      Some(pk) => match link_core::box_suite_of(pk) {
+        Ok(s) => bk_hist.push((core_entry.seq, s))
+        Err(_) => ()
+      }
+      None => ()
+    }
+    state_opt = Some(next)
+  }
+  (state_opt, dev_hist, bk_hist, None)
+}
+
 fn read_person_chain_native(
   entries_json : Array[json::Json],
   expected_root_id_b64 : String,
   check : (Option[link_core::PersonChainState], link_core::PersonKeyChainEntry) -> Result[link_core::PersonChainState, link_core::CoreError],
 ) -> (Option[link_core::PersonChainState], Option[String]) {
-  let mut state_opt : Option[link_core::PersonChainState] = None
-  for i in 0..<entries_json.length() {
-    let ej = entries_json[i]
-    let raw = match b64url_decode(ej.get_str("entry_b64").unwrap_or("")) {
-      Ok(b) => b
-      Err(e) => return (state_opt, Some("INVALID_KEYCHAIN: entry " + i.to_string() + " bad entry_b64: " + e))
-    }
-    let ehash = crypto::sha256(raw)
-    let claimed_hash = ej.get_str("entry_hash").unwrap_or("")
-    if claimed_hash.length() > 0 && b64url_encode(ehash) != claimed_hash {
-      return (state_opt, Some("INVALID_KEYCHAIN: entry_hash mismatch at seq " + i.to_string()))
-    }
-    let core_entry = match link_core::person_entry_from_cbor_bytes(raw) {
-      Ok(ce) => ce
-      Err(e) => return (state_opt, Some("INVALID_KEYCHAIN: " + link_core::core_error_message(e)))
-    }
-    if core_entry.seq != i.to_int64() {
-      return (state_opt, Some("INVALID_KEYCHAIN: non-dense seq expected " + i.to_string() + ", got " + core_entry.seq.to_string()))
-    }
-    let next = match check(state_opt, core_entry) {
-      Ok(s) => s
-      Err(e) => return (state_opt, Some("INVALID_KEYCHAIN_SIGNATURE: " + link_core::core_error_message(e)))
-    }
-    if i == 0 {
-      match check_trust_break(expected_root_id_b64, b64url_encode(next.root_id)) {
-        Ok(_) => ()
-        Err(e) => return (None, Some(e))
-      }
-    }
-    state_opt = Some(next)
-  }
-  (state_opt, None)
+  let (st, _, _, err) = read_person_chain_with_history_native(entries_json, expected_root_id_b64, check)
+  (st, err)
 }
 
 fn check_person_entry_native(before : Option[link_core::PersonChainState], entry : link_core::PersonKeyChainEntry) -> Result[link_core::PersonChainState, link_core::CoreError] {
@@ -2162,10 +2595,13 @@ pub fn verify_person_keychain_native(
   entries_json : Array[json::Json],
   expected_root_id_b64 : String,
 ) -> Result[VerifiedKeychain, String] {
-  match read_person_chain_native(entries_json, expected_root_id_b64, check_person_entry_native) {
-    (_, Some(e)) => Err(e)
-    (Some(st), None) => Ok(keychain_of_state_native(st))
-    (None, None) => Err("INVALID_KEYCHAIN: empty keychain entries")
+  match read_person_chain_with_history_native(entries_json, expected_root_id_b64, check_person_entry_native) {
+    (_, _, _, Some(e)) => Err(e)
+    (Some(st), dev_hist, bk_hist, None) => {
+      let kc = keychain_of_state_native(st)
+      Ok(VerifiedKeychain::{ ..kc, device_box_history: dev_hist, backup_box_history: bk_hist })
+    }
+    (None, _, _, None) => Err("INVALID_KEYCHAIN: empty keychain entries")
   }
 }
 
@@ -2190,6 +2626,8 @@ fn keychain_of_state_native(final_st : link_core::PersonChainState) -> VerifiedK
     active_devices: active,
     all_devices: all_devs,
     recovered_since_seq: final_st.recovered_since_seq,
+    device_box_history: [],
+    backup_box_history: [],
     core_chain: final_st,
   }
 }
@@ -2281,17 +2719,76 @@ fn keychain_has_legacy_key_native(kc : VerifiedKeychain) -> Bool {
   false
 }
 
-/// Minimum epoch box suite allowed for a chat: `1` when any current member, active AI, or app
-/// still holds a 32-byte suite 1 box key; `2` otherwise.
-pub fn chat_min_suite_native(roster : VerifiedRoster) -> Int {
-  for pair in roster.member_keychains {
-    if keychain_has_legacy_key_native(pair.1) {
-      return link_core::suite_id_v1
+/// Compute the immutable creation-time minimum epoch box suite from `channel.create` (`ce0`)
+/// and the creator's keychain history at `ce0.actor_keychain_seq` (plus `pk_app_box` for `app_audit`).
+pub fn compute_roster_min_suite_native(
+  roster : VerifiedRoster,
+  kc_cache : Array[(String, VerifiedKeychain)],
+  creator_entry_0 : Option[link_core::RosterEntry],
+) -> Int {
+  let ce0 = match creator_entry_0 {
+    Some(e) => e
+    None => return link_core::suite_id_v1
+  }
+  let mut creator_kc : Option[VerifiedKeychain] = None
+  for pair in kc_cache {
+    if bytes_eq(pair.1.root_id, ce0.actor_root_id) {
+      creator_kc = Some(pair.1)
+      break
     }
   }
-  for ag in roster.core_roster.agents {
-    if !ag.kicked && ag.pk_agent_box.length() == 32 {
-      return link_core::suite_id_v1
+  if roster.channel_kind == "app_audit" {
+    let app_s = match roster.app_pk_box {
+      Some(b) => match link_core::box_suite_of(b) { Ok(s) => s; Err(_) => link_core::suite_id_v1 }
+      None => link_core::suite_id_v1
+    }
+    if ce0.actor_kind is link_core::RosterActorKind::App {
+      return app_s
+    }
+    let kc = match creator_kc { Some(k) => k; None => return link_core::suite_id_v1 }
+    let dev_s = kc.device_suite_at(ce0.actor_id, ce0.actor_keychain_seq).unwrap_or(link_core::suite_id_v1)
+    let bk_s = kc.backup_suite_at(ce0.actor_keychain_seq).unwrap_or(link_core::suite_id_v1)
+    let mut m = app_s
+    if dev_s < m { m = dev_s }
+    if bk_s < m { m = bk_s }
+    return m
+  }
+  let kc = match creator_kc { Some(k) => k; None => return link_core::suite_id_v1 }
+  let dev_s = kc.device_suite_at(ce0.actor_id, ce0.actor_keychain_seq).unwrap_or(link_core::suite_id_v1)
+  let bk_s = kc.backup_suite_at(ce0.actor_keychain_seq).unwrap_or(link_core::suite_id_v1)
+  if dev_s < bk_s { dev_s } else { bk_s }
+}
+
+/// Minimum epoch box suite fixed at chat creation (`roster.min_suite == 1 || 2`).
+/// Falls back to creator keychain + `app_pk_box` only when `min_suite == 0` (synthetic test rosters).
+pub fn chat_min_suite_native(roster : VerifiedRoster) -> Int {
+  if roster.min_suite == link_core::suite_id_v1 || roster.min_suite == link_core::suite_id_v2 {
+    return roster.min_suite
+  }
+  for pair in roster.member_keychains {
+    if bytes_eq(pair.1.root_id, roster.creator_root_id) {
+      if keychain_has_legacy_key_native(pair.1) {
+        return link_core::suite_id_v1
+      }
+      break
+    }
+  }
+  for mc in roster.member_chains {
+    if bytes_eq(mc.chain.root_id, roster.creator_root_id) {
+      if mc.chain.pk_backup_box.length() == 32 {
+        return link_core::suite_id_v1
+      }
+      let mut has_s2 = false
+      for ds in mc.chain.devices {
+        if !ds.revoked && is_suite2_box_key_native(ds.device.pk_device_box) {
+          has_s2 = true
+          break
+        }
+      }
+      if !has_s2 && mc.chain.devices.length() > 0 {
+        return link_core::suite_id_v1
+      }
+      break
     }
   }
   match roster.app_pk_box {
@@ -2364,12 +2861,22 @@ pub fn SealError::log_message(self : SealError) -> String {
   }
 }
 
-/// Rejects any member keychain that still carries a legacy suite 1 device or backup box key.
+/// Per-person suite 2 rule: requires a suite 2 `pk_backup_box` and at least one active suite 2 device.
+/// Legacy 32-byte sibling devices do NOT block joining or starting suite 2 chats once the user has a suite 2 device.
 pub fn require_suite2_keychain_native(user_id : String, kc : VerifiedKeychain) -> Result[Unit, OldKeyFault] {
+  let mut has_s2_dev = false
   for dev in kc.active_devices {
-    if !is_suite2_box_key_native(dev.pk_device_box) {
+    if is_suite2_box_key_native(dev.pk_device_box) {
+      has_s2_dev = true
+      break
+    }
+  }
+  if !has_s2_dev {
+    if kc.active_devices.length() > 0 {
+      let dev = kc.active_devices[0]
       return Err(OldKeyFault::{ owner: OldKeyOwner::Device(user_id, dev.device_id, dev.label) })
     }
+    return Err(OldKeyFault::{ owner: OldKeyOwner::Other(user_id) })
   }
   if !is_suite2_box_key_native(kc.pk_backup_box) {
     return Err(OldKeyFault::{ owner: OldKeyOwner::Backup(user_id) })
@@ -2419,8 +2926,9 @@ pub fn seal_epoch_boxes_for_users_native(
   for ui in 0..<user_keychains.length() {
     let uid = user_keychains[ui].0
     let kc = user_keychains[ui].1
-    for di in 0..<kc.active_devices.length() {
-      let dev = kc.active_devices[di]
+    let devs = link_core::devices_for_epoch(kc.core_chain, min_suite)
+    for di in 0..<devs.length() {
+      let dev = devs[di]
       if exclude_device_id.length() > 0 && dev.device_id == exclude_device_id {
         continue
       }
@@ -2867,6 +3375,8 @@ pub struct VerifiedRoster {
   pub app_binding_id : String
   pub app_pk_sign : Option[Bytes]
   pub app_pk_box : Option[Bytes]
+  /// Immutable creation-time minimum epoch box suite (`1` or `2`; `0` = unset in synthetic tests).
+  pub min_suite : Int
 }
 
 pub fn core_roster_has_member_pair(
@@ -3259,6 +3769,7 @@ pub fn verify_roster_chain_with_chains(
     app_binding_id: app_bid,
     app_pk_sign: app_pks,
     app_pk_box: app_pkb,
+    min_suite: 0,
   })
 }
 

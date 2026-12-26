@@ -427,7 +427,8 @@ struct LinkMe {
 }
 
 /// `read`: a chat of mine that was read just now, which came with my keychain.
-fn link_me_native(world : World, cfg : RelayConfig, read~ : Option[VerifiedRoster] = None) -> Result[LinkMe, String] {
+/// `known_kc`: an already-verified keychain of mine (e.g. from `ensure_local_suite2_keys_native`).
+fn link_me_native(world : World, cfg : RelayConfig, read~ : Option[VerifiedRoster] = None, known_kc~ : Option[VerifiedKeychain] = None) -> Result[LinkMe, String] {
   let uid = load_auth_user_id_native(world, cfg.home_dir)
   let id = match load_json_state_checked(world, cfg.home_dir, "identity")? {
     Some(j) => j
@@ -435,9 +436,12 @@ fn link_me_native(world : World, cfg : RelayConfig, read~ : Option[VerifiedRoste
   }
   let root_b64 = id.get_str("root_id").unwrap_or("")
   let root = b64url_decode(root_b64)?
-  let kc = match (match read { Some(roster) => my_keychain_native(roster, uid, root); None => None }) {
+  let kc = match known_kc {
     Some(kc) => kc
-    None => fetch_verified_keychain_native(world, cfg, uid, root_b64)?
+    None => match (match read { Some(roster) => my_keychain_native(roster, uid, root); None => None }) {
+      Some(kc) => kc
+      None => fetch_verified_keychain_native(world, cfg, uid, root_b64)?
+    }
   }
   // (what is kept is the name as it was at sign-in)
   let (st, body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/api/v1/me", body_json: "" })
@@ -501,7 +505,7 @@ fn post_signed_native(world : World, cfg : RelayConfig, path : String, body_j : 
 
 /// Makes the link of a chat whose AI is in, and gives it to the person. `false`: it could not be made now.
 fn give_link_native(world : World, cfg : RelayConfig, channel_id : String, emit : (link_ui::Ev) -> Unit, clear_ai_step~ : Bool = true, fallback_task~ : String = "", req_id~ : String = "") -> Bool {
-  match make_link_native(world, cfg, channel_id, fallback_task=fallback_task) {
+  match make_link_native(world, cfg, channel_id, fallback_task=fallback_task, emit=emit) {
     Ok((link, info, roster)) => {
       let kept = by_link_of_native(world, cfg.home_dir, channel_id)
       let cur_want = kept.get_str("want").unwrap_or("")
@@ -538,7 +542,7 @@ fn link_of_secret_native(secret : Bytes) -> Result[(link_core::JoinLinkKeys, Str
 }
 
 /// The address, and the chat as it was read to make it.
-fn make_link_native(world : World, cfg : RelayConfig, channel_id : String, fallback_task~ : String = "") -> Result[(String, json::Json, VerifiedRoster), String] {
+fn make_link_native(world : World, cfg : RelayConfig, channel_id : String, fallback_task~ : String = "", emit~ : (link_ui::Ev) -> Unit = fn(_ev : link_ui::Ev) -> Unit {}) -> Result[(String, json::Json, VerifiedRoster), String] {
   let kept = by_link_of_native(world, cfg.home_dir, channel_id)
   let secret = match kept.get_str("secret") {
     Some(s) if s.length() > 0 => b64url_decode(s)?
@@ -561,9 +565,25 @@ fn make_link_native(world : World, cfg : RelayConfig, channel_id : String, fallb
       Some(l) => return if bytes_eq(l.pk_join, keys.pk_join) { Ok((link, info, roster)) } else { Err("the chat has another link") }
       None => ()
     }
+    let upgraded_kc = if chat_min_suite_native(roster) >= link_core::suite_id_v2 {
+      let uid = load_auth_user_id_native(world, cfg.home_dir)
+      if uid.length() > 0 {
+        ensure_local_suite2_keys_native(world, cfg, uid, find_own_keychain_native(roster, uid), emit)?
+      } else {
+        None
+      }
+    } else {
+      None
+    }
     let me = match known {
-      Some(m) => LinkMe::{ ..m, kc: my_keychain_native(roster, m.uid, m.root).unwrap_or(m.kc) }
-      None => link_me_native(world, cfg, read=Some(roster))?
+      Some(m) => match upgraded_kc {
+        Some(uk) => link_me_native(world, cfg, known_kc=Some(uk))?
+        None => LinkMe::{ ..m, kc: my_keychain_native(roster, m.uid, m.root).unwrap_or(m.kc) }
+      }
+      None => match upgraded_kc {
+        Some(uk) => link_me_native(world, cfg, known_kc=Some(uk))?
+        None => link_me_native(world, cfg, read=Some(roster))?
+      }
     }
     known = Some(me)
     let kept_task = kept.get_str("task").unwrap_or("")
@@ -964,10 +984,29 @@ fn read_offer_native(world : World, home_dir : String, me : LinkMe, keys : link_
     }
   }
   let inviter = match verify_person_keychain_native(said, b64url_encode(card.inviter_root_id)) { Ok(v) => v; Err(e) => return Err(OfferErr::Other(e)) }
-  let roster = match verify_roster_chain_with_chains(offer.get_array("roster_entries").unwrap_or([]), card.channel_id, [
+  match check_and_record_keychain_head_native(world, home_dir, card.inviter_user_id, said, inviter) {
+    Ok(_) => ()
+    Err(e) => return Err(OfferErr::Other(e))
+  }
+  let offer_entries = offer.get_array("roster_entries").unwrap_or([])
+  let mut offer_ce0 : Option[link_core::RosterEntry] = None
+  if offer_entries.length() > 0 {
+    match b64url_decode(offer_entries[0].get_str("entry_b64").unwrap_or("")) {
+      Ok(raw0) => match link_core::roster_entry_from_cbor_bytes(raw0) {
+        Ok(ce0) => offer_ce0 = Some(ce0)
+        Err(_) => ()
+      }
+      Err(_) => ()
+    }
+  }
+  let roster_raw = match verify_roster_chain_with_chains(offer_entries, card.channel_id, [
     link_core::VerifiedMemberChain::{ user_id: card.inviter_user_id, chain: inviter.core_chain },
     link_core::VerifiedMemberChain::{ user_id: me.uid, chain: me.kc.core_chain },
   ]) { Ok(v) => v; Err(e) => return Err(OfferErr::Other(e)) }
+  let roster = VerifiedRoster::{
+    ..roster_raw,
+    min_suite: compute_roster_min_suite_native(roster_raw, [(card.inviter_user_id, inviter), (me.uid, me.kc)], offer_ce0),
+  }
   let joined = is_here_native(roster, me.root)
   if joined {
     match of_core_native(link_core::check_join_card_of_roster(roster.core_roster, sealed, card)) { Ok(_) => (); Err(e) => return Err(OfferErr::Other(e)) }
@@ -1009,6 +1048,10 @@ fn sign_joining_native(world : World, me : LinkMe, keys : link_core::JoinLinkKey
     epoch_key_commit: Some(commit), anchor_seq: Some(0L), anchor_msg_hash: Some(zeros(32)),
   }, clock_now_ms(world)) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
   // (also for the AI that waits there: it is to read what is said from now on; join links require suite 2)
+  match require_suite2_keychain_native(me.uid, me.kc) {
+    Ok(_) => ()
+    Err(f) => { wipe_bytes(key); return Err(SealError::TooOld(f)) }
+  }
   let boxes = seal_epoch_boxes_for_users_native(
     world, card.channel_id, epoch, key, [(card.inviter_user_id, offer.inviter), (me.uid, me.kc)], "", ais_to_key_native(roster, Bytes::new(0)), [], link_core::suite_id_v2,
   )?
@@ -1165,7 +1208,19 @@ fn by_link_cmd_native(
 }
 
 fn me_or_trouble_native(c : ByLink) -> Result[LinkMe, link_ui::AiTrouble] {
-  match link_me_native(c.world, c.cfg) {
+  let uid = load_auth_user_id_native(c.world, c.cfg.home_dir)
+  let upgraded_kc = if uid.length() > 0 {
+    match ensure_local_suite2_keys_native(c.world, c.cfg, uid, None, c.emit) {
+      Ok(k) => k
+      Err(e) => {
+        log_fault_native(c.world, "upgrading own keys before chat", e)
+        return Err(link_ui::AiTrouble::Other)
+      }
+    }
+  } else {
+    None
+  }
+  match link_me_native(c.world, c.cfg, known_kc=upgraded_kc) {
     Ok(me) => Ok(me)
     Err(e) => {
       log_fault_native(c.world, "no AI is asked for", e)
@@ -1260,7 +1315,19 @@ fn start_chat_link_only_native(c : ByLink, task : String, req_id : String, card_
   if task.length() == 0 {
     return Err(link_ui::Why::Again)
   }
-  let me = match link_me_native(c.world, c.cfg) {
+  let uid = load_auth_user_id_native(c.world, c.cfg.home_dir)
+  let upgraded_kc = if uid.length() > 0 {
+    match ensure_local_suite2_keys_native(c.world, c.cfg, uid, None, c.emit) {
+      Ok(k) => k
+      Err(e) => {
+        log_fault_native(c.world, "upgrading own keys before link-only chat", e)
+        return Err(link_ui::Why::Again)
+      }
+    }
+  } else {
+    None
+  }
+  let me = match link_me_native(c.world, c.cfg, known_kc=upgraded_kc) {
     Ok(m) => m
     Err(e) => {
       log_fault_native(c.world, "no link-only chat is made", e)
@@ -1284,7 +1351,7 @@ fn start_chat_link_only_native(c : ByLink, task : String, req_id : String, card_
   let channel_id = match had {
     Some(id) => id
     None => {
-      let id = match make_chat_native(c.world, c.cfg, "", "persistent", 0L, for_join_link=true) {
+      let id = match make_chat_native(c.world, c.cfg, "", "persistent", 0L, for_join_link=true, emit=c.emit) {
         Ok(cid) => cid
         Err(e) => {
           log_fault_native(c.world, "no link-only chat is made", e)
@@ -1342,7 +1409,7 @@ fn start_chat_native(c : ByLink, task : String, elsewhere : Bool, card_id~ : Str
   let done = fn() -> Result[Unit, link_ui::AiTrouble] {
     let (channel_id, at) = match had {
       Some(id) => (id, end)
-      None => match make_chat_native(c.world, c.cfg, "", "persistent", 0L, for_join_link=true) {
+      None => match make_chat_native(c.world, c.cfg, "", "persistent", 0L, for_join_link=true, emit=c.emit) {
         Ok(id) => (id, just_made_end_native(c.world, c.cfg.home_dir, id))
         Err(e) => {
           log_fault_native(c.world, "a chat is not made", e)
@@ -1440,7 +1507,6 @@ fn enter_by_link_native(c : ByLink, elsewhere : Bool) -> Unit {
       }
       Err(NotJoined::OldKey(who)) => {
         not_needed()
-        keep_opened_native(c.cfg.root_home_dir, None)
         say_step_native(c, link_ui::AiStep::Idle)
         return (c.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::KeyTooOld(who)))
       }
