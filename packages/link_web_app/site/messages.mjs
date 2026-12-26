@@ -713,7 +713,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
 
     function side(mine) {
       const panel = el("div", mine ? "msg-right" : "msg-left");
-      const title = el("div", "msg-title");
+      const title = el("h2", "msg-title");
       const lane = new Lane(peopleLabel, comment, schedule);
       lane.reading = places[mine ? "right" : "left"] ?? null;
       panel.append(title, lane.view);
@@ -860,11 +860,16 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       for (const { title, lane, mine, panel } of sides) {
         const name = mine ? state.me : state.peer;
         const online = !mine && state.online && !state.ended;
-        panel.hidden = !split || !lane.rows.length;
-        if (panel.hidden && lane.mounted.size) lane.hide();
+        // The middle header gives way to the AIs. Keep the person's name
+        // visible even before they speak, without an empty tab stop.
+        lane.view.hidden = !lane.rows.length;
+        panel.hidden = !split || (lane.view.hidden && (mine || !state.hasAgents));
+        if ((panel.hidden || lane.view.hidden) && lane.mounted.size) lane.hide();
         if (title.textContent !== name) title.textContent = name;
         title.classList.toggle("msg-online", !!online);
-        lane.view.setAttribute("aria-label", online ? name + "  " + onlineLabel : name);
+        const label = online ? name + " " + onlineLabel : name;
+        title.setAttribute("aria-label", label);
+        lane.view.setAttribute("aria-label", label);
       }
       if (dialog?.open && !both.rows.length) dialog.close();
       if (reset && both && !dialog.open) both.hide();

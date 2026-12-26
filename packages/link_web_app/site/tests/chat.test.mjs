@@ -799,6 +799,44 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     }
   });
 
+  await t.test("the other person has a name and a live indicator before their first remark", async () => {
+    await mount();
+    await resume();
+    await emit("HydrateLink", myAI);
+    await event({ t: "HydrateMessage", previous: -1, position: 0, a: [{
+      channel_id: "old", seq: "1", row: "0", note: { t: "Said", a: [] },
+      author: "Lin", shown_body: "check this", mine: true, agent: false, sent_at_ms: "100",
+    }] });
+    await say("2", 1, true);
+    await emit("ChatHere", "old", ["peer"], [["L", "Listens"]]);
+    const heading = ".msg-left .msg-title";
+    assert(!await visible("#chat-title"));
+    assert(await visible(heading + ".msg-online"));
+    assert.deepEqual(await speech(heading, "heading"), ["Maya 在线", undefined]);
+    assert(!await visible(".msg-left .msg-scroll"), "no empty focusable list");
+    const side = () => read('document.querySelector(".msg-left .msg-title").getBoundingClientRect().x');
+    const x = await side();
+    await emit("ChatHere", "old", [], [["L", "Listens"]]);
+    assert(await visible(heading));
+    assert(!await visible(heading + ".msg-online"));
+    assert.deepEqual(await speech(heading, "heading"), ["Maya", undefined]);
+    await tap("#split");
+    assert(!await visible(heading));
+    assert(await visible("#chat-title"));
+    await tap("#split");
+    await emit("ChatHere", "old", ["peer"], [["L", "Listens"]]);
+    await say("3", 2);
+    assert(await visible(".msg-left .msg-human"));
+    assert.equal(await side(), x);
+    assert(await visible(heading + ".msg-online"));
+    await event({ t: "HydrateMessage", previous: 2, position: 2, a: [{
+      channel_id: "old", seq: "3", row: "0", visible: false, note: { t: "Said", a: [] },
+    }] });
+    assert(await visible(heading + ".msg-online"));
+    assert(!await read('document.querySelector(".msg-left .msg-human")'));
+    assert(!await visible(".msg-icon"), "a withdrawn remark leaves no scroll gap");
+  });
+
   await t.test("an offline browser hides presence before the socket reports a loss", async () => {
     await mount({ width: 390 });
     await resume();
