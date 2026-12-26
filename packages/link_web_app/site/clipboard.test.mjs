@@ -20,9 +20,9 @@ function fixture(t) {
     },
   };
   const field = { setAttribute() {}, focus() {}, select() { this.selected = true; }, value: "" };
-  const bar = { setAttribute() {}, hidden: true }, status = {};
+  const bar = { setAttribute() {}, contains: () => false, hidden: true }, status = {};
   const events = {};
-  const button = id => ({ addEventListener(_, fn) { events[id] = fn; } });
+  const button = id => ({ focus() {}, addEventListener(_, fn) { events[id] = fn; } });
   const elements = { "copy-bar": bar, "copy-input": field, "copy-status": status,
     "copy-btn": button("retry"), "copy-close": button("close") };
   let selected;

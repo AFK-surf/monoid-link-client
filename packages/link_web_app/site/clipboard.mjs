@@ -6,11 +6,10 @@ export function clipboard(i18n) {
   const copyCloseEl = G("copy-close");
   const copyStatusEl = G("copy-status");
 
-  if (copyBarEl) copyBarEl.setAttribute("aria-label", i18n.copyRegionLabel);
-  if (copyInputEl) copyInputEl.setAttribute("aria-label", i18n.copyInputLabel);
-  if (copyStatusEl) copyStatusEl.textContent = i18n.copyReady;
-  if (copyBtnEl) copyBtnEl.textContent = i18n.copyBtn;
-  if (copyCloseEl) copyCloseEl.textContent = i18n.closeBtn;
+  copyBarEl.setAttribute("aria-label", i18n.copyRegionLabel);
+  copyInputEl.setAttribute("aria-label", i18n.copyInputLabel);
+  copyBtnEl.textContent = i18n.copyBtn;
+  copyCloseEl.textContent = i18n.closeBtn;
 
   // ---- Manual-copy fallback bar + Safari-safe ClipboardItem promise ----
 
@@ -19,12 +18,19 @@ export function clipboard(i18n) {
   // write already submitted to the browser cannot be recalled.
   let current = null;
 
-  function settlePendingManualCopy(ok) {
+  function settlePendingManualCopy(ok, restore = true) {
     if (!current?.manual) return;
-    const done = current.manual;
+    const { manual, origin } = current;
     current = null;
-    hideManualCopyBar();
-    done(ok);
+    const active = document.activeElement;
+    copyBarEl.hidden = true;
+    copyInputEl.value = "";
+    manual(ok);
+    if (restore && origin && copyBarEl.contains(active)) requestAnimationFrame(() => {
+      if (!current && (document.activeElement === active || document.activeElement === document.body)) {
+        origin.focus({ preventScroll: true });
+      }
+    });
   }
 
   function cancelArmedCopy() {
@@ -37,7 +43,7 @@ export function clipboard(i18n) {
   function cancelCopies(lock = false) {
     disabled ||= lock;
     cancelArmedCopy();
-    settlePendingManualCopy(false);
+    settlePendingManualCopy(false, false);
     current = null;
   }
 
@@ -82,20 +88,6 @@ export function clipboard(i18n) {
     }
   }
 
-  function showManualCopyBar(text) {
-    if (!copyBarEl || !copyInputEl) return false;
-    copyInputEl.value = text;
-    if (copyStatusEl) copyStatusEl.textContent = i18n.copyReady;
-    copyBarEl.hidden = false;
-    return true;
-  }
-
-  function hideManualCopyBar() {
-    if (!copyBarEl) return;
-    copyBarEl.hidden = true;
-    copyInputEl.value = "";
-  }
-
   async function writeText(slot, text) {
     try {
       if (navigator.clipboard?.writeText) {
@@ -106,28 +98,32 @@ export function clipboard(i18n) {
     return current === slot && execCommandCopyFallback(slot, text);
   }
 
-  copyBtnEl?.addEventListener("click", async () => {
+  copyBtnEl.addEventListener("click", async () => {
     const slot = current;
     if (!slot?.manual || slot.retrying) return;
-    const val = copyInputEl.value;
-    if (!val) return settlePendingManualCopy(false);
     slot.retrying = true;
-    const ok = await writeText(slot, val);
+    const pressed = document.activeElement;
+    // Retry the original text, even if the field normalized its line endings.
+    const ok = await writeText(slot, slot.text);
     if (current !== slot) return;
     slot.retrying = false;
     if (ok) return settlePendingManualCopy(true);
-    if (copyStatusEl) copyStatusEl.textContent = i18n.copyFallback;
+    copyStatusEl.textContent = i18n.copyFallback;
+    if (document.activeElement !== pressed) return;
     try {
       copyInputEl.focus();
-      if (current === slot) copyInputEl.select();
+      if (current !== slot) return;
+      copyInputEl.select();
+      copyInputEl.scrollTop = 0;
     } catch {}
   });
 
-  copyCloseEl?.addEventListener("click", () => {
-    settlePendingManualCopy(false);
-  });
+  copyCloseEl.addEventListener("click", () => settlePendingManualCopy(false));
+  copyBarEl.onkeydown = e => {
+    if (e.key === "Escape") settlePendingManualCopy(false);
+  };
 
-  async function copy(text, owner) {
+  async function copy(text, owner, onManual) {
     if (!text || disabled) return false;
     if (!current || current.owner !== owner || current.started) {
       // A late invitation may never borrow a newer gesture. Direct copies
@@ -138,6 +134,7 @@ export function clipboard(i18n) {
     }
     const slot = current;
     slot.started = true;
+    const origin = document.activeElement, value = origin?.value;
     if (slot.resolve) {
       clearTimeout(slot.timer);
       slot.resolve(text);
@@ -151,8 +148,19 @@ export function clipboard(i18n) {
     const ok = await writeText(slot, text);
     if (current !== slot) return false;
     if (ok) return true;
-    if (!showManualCopyBar(text)) return false;
-    return new Promise(resolve => { slot.manual = resolve; });
+    return new Promise(resolve => {
+      copyInputEl.value = text;
+      copyStatusEl.textContent = i18n.copyReady;
+      copyBarEl.hidden = false;
+      slot.text = text;
+      slot.manual = resolve;
+      // Enter should retry the copy, never send a draft. Leave a new edit alone.
+      if (document.activeElement === document.body || (origin === document.activeElement && origin?.value === value)) {
+        slot.origin = origin;
+        copyBtnEl.focus();
+      }
+      if (current === slot) onManual?.();
+    });
   }
 
   return { armClipboardPromise, cancelArmedCopy, cancelCopies, copy };

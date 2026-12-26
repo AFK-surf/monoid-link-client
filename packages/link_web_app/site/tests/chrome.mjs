@@ -18,6 +18,11 @@ export async function browser(t, serve) {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">' +
         '<link rel="stylesheet" href="/chat.css"><link rel="stylesheet" href="/messages.css">' + html);
+    } else if (url === "/index.html") {
+      // Include the real clipboard controls without starting the worker.
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.end((await source("index.html")).replace('<script src="/wipe-hash.js"></script>', "")
+        .replace("<!-- composer -->", () => html));
     } else if (url === "/web/store_core.mjs") {
       res.setHeader("Content-Type", "text/javascript");
       res.end(await source("../web/store_core.mjs"));
