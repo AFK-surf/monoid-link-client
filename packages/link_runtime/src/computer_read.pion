@@ -1,0 +1,326 @@
+// A watch lasts for a single sync. Only the verified-envelope branch feeds it.
+// The public chat still renders the ordinary summary through its usual path.
+import "crypto"
+import "json"
+import "link_core"
+import "link_ui"
+
+struct ComputerProof {
+  pin : ComputerPin
+  point : ComputerPoint
+  issued : Int64
+  expires : Int64
+  until_us : Int64
+}
+
+struct ComputerWatch {
+  feed : ComputerFeed
+  target : ComputerTarget
+  session : Option[ComputerSession]
+  closing : Bool
+  resume : Option[ComputerPoint]
+  mut proof : Option[ComputerProof]
+}
+
+fn ComputerFeed::watch(self : ComputerFeed, command~ : Option[link_ui::ComputerCmd] = None) -> Option[ComputerWatch] {
+  if !self.desk.enabled { return None }
+  let mut found : Option[(ComputerTarget, Option[ComputerSession], Bool)] = None
+  self.change(fn() -> Unit {
+    self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+      if command is Some(link_ui::ComputerCmd::Stop(g)) {
+        if slot.closing is Some(s) && s.target.account == self.account && s.target.generation == g {
+          found = Some((s.target, Some(s), true))
+        }
+        return ()
+      }
+      if slot.target is Some(t) && t.account == self.account {
+        match command {
+          Some(c) if c.generation() != t.generation => return ()
+          None if slot.session is None => return ()
+          _ => ()
+        }
+        found = Some((t, slot.session, false))
+      }
+    })
+  })
+  match found {
+    Some((target, session, closing)) => Some(ComputerWatch::{ feed: self, target, session, closing, resume: None, proof: None })
+    None => None
+  }
+}
+
+fn computer_watch(feed : Option[ComputerFeed]) -> Option[ComputerWatch] {
+  match feed { Some(f) => f.watch(); None => None }
+}
+
+fn computer_fetch_stop(fault : FetchOpError) -> link_ui::ComputerStop {
+  match fault {
+    FetchOpError::Transient(_, _) => link_ui::ComputerStop::Offline
+    FetchOpError::NotFound(_) | FetchOpError::Forbidden(_) => link_ui::ComputerStop::Unavailable
+    _ => link_ui::ComputerStop::Failed
+  }
+}
+
+fn ComputerWatch::finish(self : ComputerWatch, why~ : link_ui::ComputerStop = link_ui::ComputerStop::Failed) -> Unit {
+  // Includes known-only history, an absent channel, and every early network/error return.
+  if !self.closing && self.proof is None { self.feed.stop(self.target, why) }
+}
+
+fn computer_pin(t : ComputerTarget, user : String, identity : json::Json, roster : VerifiedRoster, ais : Array[RoomAi]) -> Option[ComputerPin] {
+  let rs = roster.core_roster
+  if rs.channel_id != t.channel || !(rs.channel_kind is link_core::ChannelKind::Chat) ||
+    identity.get_str("user_id").unwrap_or("") != user || !identity.get_bool("synced").unwrap_or(true) { return None }
+  let root = b64_decode_or_empty(identity.get_str("root_id").unwrap_or(""))
+  if !core_roster_has_member_pair(rs, user, root) { return None }
+  let chain = match link_core::find_chain_by_user_and_root(roster.member_chains, user, root) { Some(c) => c.chain; None => return None }
+  let dev = identity.get("device").unwrap_or(json::Json::null())
+  let did = dev.get_str("device_id").unwrap_or("")
+  let device = match chain.find_device(did) { Some(d) if !d.revoked => d.device; _ => return None }
+  if !computer_uuid(did) || did == t.agent ||
+    !bytes_eq(device.pk_device_sign, b64_decode_or_empty(dev.get_str("pk_device_sign").unwrap_or(""))) ||
+    !bytes_eq(device.pk_device_box, identity_pk_device_box_native(identity)) || !is_suite2_box_key_native(device.pk_device_box) { return None }
+  let sk_sign = b64_decode_or_empty(identity.get_str("sk_device_sign").unwrap_or(""))
+  let sk_box = b64_decode_or_empty(identity.get_str("sk_device_box").unwrap_or(""))
+  let mine = crypto::ed25519_public_key(sk_sign) is Ok(pk) && bytes_eq(pk, device.pk_device_sign) &&
+    link_core::box_public_key(sk_box) is Ok(box) && bytes_eq(box, device.pk_device_box)
+  wipe_bytes(sk_sign)
+  wipe_bytes(sk_box)
+  if !mine { return None }
+  let agent = match rs.find_agent(t.agent) { Some(a) if !a.kicked => a; _ => return None }
+  let ai = match find_room_ai_native(ais, t.channel, t.agent) { Some(a) if !a.removed => a; _ => return None }
+  if !is_here_native(roster, ai.owner_root) || !bytes_eq(ai.owner_root, agent.admitted_by_root_id) ||
+    !is_suite2_box_key_native(agent.pk_agent_box) || agent.pk_agent_sign.length() != 32 { return None }
+  let commit = match roster.epoch_commit(roster.current_epoch) { Some(c) => c; None => return None }
+  Some(ComputerPin::{
+    user, root: root.to_imm(), device: did, device_sign: device.pk_device_sign.to_imm(), device_box: device.pk_device_box.to_imm(),
+    owner: ai.owner_root.to_imm(), agent_sign: agent.pk_agent_sign.to_imm(), agent_box: agent.pk_agent_box.to_imm(),
+    head: roster.head_hash.to_imm(), key_commit: commit.to_imm(), roster_seq: roster.roster_seq, epoch: roster.current_epoch,
+  })
+}
+
+fn computer_deadline(info : json::Json, roster : VerifiedRoster, t : ComputerTarget, now : Int64) -> Int64 {
+  if info.get_str("channel_id") != Some(t.channel) || info.get_str("kind") != Some("chat") ||
+    (info.get("active") is Some(_) && info.get_bool("active") != Some(true)) ||
+    (info.get("status") is Some(_) && info.get_str("status") != Some("active")) ||
+    info.get_i64("current_epoch") != Some(roster.current_epoch) || now <= 0L { return 0L }
+  let mode = info.get_str("mode").unwrap_or("")
+  if info.get("expires_at_ms") is Some(v) && info.get_i64("expires_at_ms") is None && json_stringify_or_empty(v) != "null" { return 0L }
+  let until = info.get_i64("expires_at_ms").unwrap_or(0L)
+  if (mode != "persistent" && mode != "ephemeral") || (mode == "ephemeral" && until <= 0L) || until < 0L { return 0L }
+  let mut end = now + 1800000L
+  if until > 0L && until < end { end = until }
+  let agent = match roster.core_roster.find_agent(t.agent) { Some(a) => a; None => return 0L }
+  if agent.expires_at_ms < 0L { return 0L }
+  if agent.expires_at_ms > 0L && agent.expires_at_ms < end { end = agent.expires_at_ms }
+  end
+}
+
+// Do this as soon as the signed roster arrives. In particular a queued Ready
+// cannot stay valid through missing-key downloads, history or another room.
+fn ComputerWatch::check_roster(
+  self : ComputerWatch, info : json::Json, user : String, identity : Option[json::Json],
+  roster : VerifiedRoster, ais : Array[RoomAi], now : Int64,
+) -> Option[ComputerPin] {
+  let end = computer_deadline(info, roster, self.target, now)
+  if (end > 0L && end <= now) || (self.session is Some(s) && s.expired(now)) {
+    self.finish(why=link_ui::ComputerStop::Expired)
+  } else if check_verified_roster_expiry_native(roster, now) is Err(_) ||
+    (self.session is Some(s) && (s.pin.epoch != roster.current_epoch || s.pin.roster_seq != roster.roster_seq || s.pin.head != roster.head_hash.to_imm())) {
+    // Even an unrelated expiring AI requires a new epoch. A computer session
+    // must not rotate keys or silently follow other changes in membership.
+    self.finish(why=link_ui::ComputerStop::RosterChanged)
+  } else if end > now && identity is Some(id) && computer_pin(self.target, user, id, roster, ais) is Some(pin) {
+    match self.session {
+      None => return Some(pin)
+      Some(s) if s.pin == pin && end >= s.expires => return Some(pin)
+      _ => self.finish(why=link_ui::ComputerStop::RosterChanged)
+    }
+  } else {
+    self.finish(why=link_ui::ComputerStop::Unavailable)
+  }
+  None
+}
+
+// A full hydrate can start before the offer. An incremental catch-up can start later
+// than the offer if another chat reader has already advanced its display watermark.
+// Always prove the overlap and every hash after it, including rows after a request.
+struct ComputerBatch {
+  watch : ComputerWatch
+  pin : ComputerPin
+  start : ComputerPoint
+  mut point : ComputerPoint
+  mut valid : Bool
+  rows : Array[(Int64, link_core::EnvelopeInner)]
+}
+
+// A display watermark can pass unreadable rows. Trust a positive sequence only
+// with its verified hash, or the signed boundary for this person's admission.
+fn ComputerWatch::start(self : ComputerWatch, kept : Option[json::Json], roster : VerifiedRoster, root : Bytes) -> ComputerPoint {
+  if self.resume is Some(point) { return point }
+  if self.session is Some(s) { return s.point }
+  if kept is Some(ch) {
+    let seq = ch.get_i64("last_seq").unwrap_or(0L)
+    if seq > 0L && lookup_cached_seq_hash_native(ch, seq) is Some(hash) &&
+      ch.get_str("last_msg_hash") == Some(b64url_encode(hash)) {
+      return ComputerPoint::{ seq, hash: hash.to_imm() }
+    }
+  }
+  let mut point = ComputerPoint::{ seq: 0L, hash: zeros(32).to_imm() }
+  for m in roster.moves {
+    if (m.kind is link_core::RosterEntryKind::MemberAdd || m.kind is link_core::RosterEntryKind::MemberJoin) &&
+      bytes_eq(m.member_root, root) && m.anchor > point.seq && m.anchor_hash.length() == 32 && !is_all_zero(m.anchor_hash) {
+      point = ComputerPoint::{ seq: m.anchor, hash: m.anchor_hash.to_imm() }
+    }
+  }
+  point
+}
+
+fn ComputerWatch::batch(self : ComputerWatch, pin : ComputerPin, start : ComputerPoint, after : Int64, previous : Bytes) -> ComputerBatch {
+  ComputerBatch::{
+    watch: self, pin, start, point: start,
+    valid: after <= start.seq && (after < start.seq || bytes_eq(previous, start.hash.to_bytes())), rows: [],
+  }
+}
+
+fn ComputerBatch::verified(self : ComputerBatch, seq : Int64, inner : link_core::EnvelopeInner, hash : Bytes, roster : VerifiedRoster, now : Int64) -> Unit {
+  if !self.valid || seq < self.start.seq { return () }
+  if seq == self.start.seq {
+    self.valid = bytes_eq(hash, self.start.hash.to_bytes())
+    return ()
+  }
+  if seq != self.point.seq + 1L || !bytes_eq(inner.prev_channel_msg_hash, self.point.hash.to_bytes()) {
+    self.valid = false
+    return ()
+  }
+  self.point = ComputerPoint::{ seq, hash: hash.to_imm() }
+  let t = self.watch.target
+  if self.watch.closing || self.watch.session is None ||
+    !(inner.msg_type is link_core::MsgType::Text) || inner.sender_kind != link_core::SenderKind::Agent ||
+    inner.sender_id != t.agent || inner.via_link_id != Some(t.agent) ||
+    inner.epoch_id != roster.current_epoch || !bytes_eq(inner.roster_head_hash, roster.head_hash) ||
+    !computer_uuid(inner.client_msg_id) { return () }
+  if self.watch.session is Some(s) && !s.signed_during(inner.created_at_ms, now) { return () }
+  let agent = match roster.core_roster.find_agent(t.agent) { Some(a) => a; None => return () }
+  if inner.sender_root_id.length() != 32 || (!is_all_zero(inner.sender_root_id) && !bytes_eq(inner.sender_root_id, agent.admitted_by_root_id)) { return () }
+  if link_core::verify_envelope_sender(inner, roster.core_roster, roster.member_chains, now) is Ok(_) &&
+    link_core::has_computer_message(inner.body_json) {
+    self.rows.push((seq, inner))
+  }
+}
+
+fn computer_kind(action : link_core::ComputerAction) -> link_core::ComputerAction {
+  match action {
+    link_core::ComputerAction::ReadText => action
+    link_core::ComputerAction::SaveText(_, _) => link_core::ComputerAction::SaveText("", "")
+    link_core::ComputerAction::CopyText(_) => link_core::ComputerAction::CopyText("")
+  }
+}
+
+fn ComputerBatch::deliver(self : ComputerBatch, world : World, session : ComputerSession, identity : json::Json, hashes : Array[(Int64, Bytes)]) -> Unit {
+  let w = self.watch
+  let t = w.target
+  let rows : Array[(Int64, String, link_core::ComputerFrame)] = []
+  if self.rows.length() > 0 {
+    let sk = b64_decode_or_empty(identity.get_str("sk_device_box").unwrap_or(""))
+    for pair in self.rows {
+      let m = pair.1
+      if link_core::open_computer_message(t.channel, t.agent, session.pin.device, sk, m.body_json) is Ok(frame) &&
+        frame.session_id == session.id && frame.expires_at_ms == session.expires {
+        rows.push((pair.0, m.client_msg_id, frame))
+      }
+    }
+    wipe_bytes(sk)
+  }
+  w.feed.change(fn() -> Unit {
+    w.feed.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+      if slot.target != Some(t) { return () }
+      if w.feed.invalid(t, slot.session, clock_now_ms(world)) is Some(why) {
+        (w.feed.emit)(slot.stop(why))
+        return ()
+      }
+      let live = match slot.session { Some(s) if s.id == session.id => s; _ => return () }
+      if self.point.seq < live.point.seq { return () }
+      if live.point.seq > self.start.seq {
+        let mut overlaps = false
+        for h in hashes { if h.0 == live.point.seq && bytes_eq(h.1, live.point.hash.to_bytes()) { overlaps = true } }
+        if !overlaps {
+          (w.feed.emit)(slot.stop(link_ui::ComputerStop::Failed))
+          return ()
+        }
+      }
+      slot.session = Some(ComputerSession::{ ..live, point: self.point })
+      let mut asked : Option[link_ui::ComputerEv] = None
+      for row in rows {
+        if row.0 <= live.point.seq || str_in_array(slot.messages, row.1) { continue }
+        slot.messages.push(row.1)
+        match row.2.item {
+          link_core::ComputerItem::Closed => {
+            (w.feed.emit)(slot.stop(link_ui::ComputerStop::Unavailable))
+            return ()
+          }
+          link_core::ComputerItem::Request(id, action) => {
+            if str_in_array(slot.requests, id) { continue }
+            slot.requests.push(id)
+            if slot.pending is None {
+              slot.pending = Some(ComputerPending::{ id, action: computer_kind(action), step: ComputerStep::Asked, permit: None, sealed: "" })
+              asked = Some(link_ui::ComputerEv::Asked(t.generation, id, action))
+            }
+          }
+          _ => ()
+        }
+      }
+      if asked is Some(ev) { (w.feed.emit)(link_ui::Ev::Computer(ev)) }
+    })
+  })
+}
+
+// Sending can advance the chain before display catches up. A read that disagrees
+// with either remembered hash must not authorize an operation.
+fn ComputerBatch::agrees(self : ComputerBatch, kept : Option[json::Json], hashes : Array[(Int64, Bytes)]) -> Bool {
+  let ch = match kept { Some(c) => c; None => return true }
+  for pair in [("last_seq", "last_msg_hash"), ("chain_tail_seq", "chain_tail_hash")] {
+    let seq = ch.get_i64(pair.0).unwrap_or(0L)
+    if seq < 0L || seq > self.point.seq { return false }
+    if seq == 0L || seq < self.start.seq { continue }
+    let hash = b64_decode_or_empty(ch.get_str(pair.1).unwrap_or(""))
+    if hash.length() != 32 { return false }
+    if is_all_zero(hash) { continue }
+    if seq == self.start.seq {
+      if hash.to_imm() != self.start.hash { return false }
+    } else {
+      let mut found = false
+      for h in hashes { if h.0 == seq && bytes_eq(h.1, hash) { found = true } }
+      if !found { return false }
+    }
+  }
+  true
+}
+
+fn ComputerBatch::complete(
+  self : ComputerBatch, world : World, info : json::Json, identity : json::Json,
+  roster : VerifiedRoster, key : Bytes, last : Int64, hashes : Array[(Int64, Bytes)],
+) -> Unit {
+  let w = self.watch
+  let t = w.target
+  let tick = clock_monotonic_us()
+  let now = clock_now_ms(world)
+  let next = info.get_i64("next_seq").unwrap_or(0L)
+  if !self.valid || self.point.seq != last || last < self.start.seq || next < 1L || last < next - 1L ||
+    verify_epoch_key_commit_str(t.channel, roster.current_epoch, key, roster.epoch_commit(roster.current_epoch)) is Err(_) { return () }
+  let end = computer_deadline(info, roster, t, now)
+  if end > 0L && end <= now {
+    w.feed.stop(t, link_ui::ComputerStop::Expired)
+    return ()
+  }
+  if end <= now { return () }
+  if check_verified_roster_expiry_native(roster, now) is Err(_) {
+    w.finish(why=link_ui::ComputerStop::RosterChanged)
+    return ()
+  }
+  let pin = self.pin
+  if w.session is Some(s) {
+    if pin != s.pin || end < s.expires { return () }
+    if !w.closing { self.deliver(world, s, identity, hashes) }
+  }
+  w.proof = Some(ComputerProof::{ pin, point: self.point, issued: now, expires: end, until_us: tick + (end - now) * 1000L })
+}

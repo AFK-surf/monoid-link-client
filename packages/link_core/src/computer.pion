@@ -1,0 +1,341 @@
+///| One person's computer and one agent in the chat. The signed text envelope tells who sent the
+///| message. Only the selected device or agent can open the extra field. No words in the chat,
+///| including the public summary of a request, count as an instruction or as consent.
+
+import "cbor"
+import "hpke"
+import "json"
+
+pub enum ComputerAction {
+  ReadText
+  ///| Suggested leaf name and contents. The person chooses where to put it.
+  SaveText(String, String)
+  CopyText(String)
+}
+
+pub enum ComputerReply {
+  Text(String)
+  Saved
+  Copied
+  Declined
+  Failed
+}
+
+pub enum ComputerItem {
+  Offer
+  Request(String, ComputerAction)
+  Reply(String, ComputerReply)
+  Closed
+}
+
+pub struct ComputerFrame {
+  pub session_id : String
+  pub expires_at_ms : Int64
+  pub item : ComputerItem
+}
+
+pub let computer_text_max_bytes : Int = 16384
+let computer_form : Int = 1
+let tag_computer : String = "monoid.link/computer/v1\u{0000}"
+// Space for a full text, the name and the CBOR fields. Even a refusal has the same sealed size.
+let computer_plain_len : Int = computer_text_max_bytes + 512
+let computer_box_len : Int = 1 + hpke::xwing_enc_len + computer_plain_len + 16
+let computer_b64_len : Int = (computer_box_len * 4 + 2) / 3
+
+///| Exactly what the person sees, byte for byte. Never strip a control or cut off a long file.
+pub fn valid_computer_text(text : String) -> Bool {
+  text.length() <= computer_text_max_bytes && clean_message_text(text) == text
+}
+
+///| A suggestion, never a path. Check the stem too, including spaces just before the extension.
+pub fn valid_computer_name(name : String) -> Bool {
+  if name.length() > 255 || !name.ends_with(".txt") { return false }
+  let stem = name.slice(0, name.length() - 4)
+  if validate_join_text(stem, "name") is Err(_) { return false }
+  for cp in text_cps(stem) {
+    // Include common lookalikes of a dot and of either path separator.
+    if is_hidden_cp(cp) || ".<>:\"/\\|?*．。｡․﹒／＼⁄∕∖⧵﹨".contains(cp_text(cp)) { return false }
+  }
+  let low = collab_ascii_lower(stem)
+  match low {
+    "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" | "clock$" => false
+    _ => {
+      if low.starts_with("com") || low.starts_with("lpt") {
+        let tail = low.slice(3, low.length())
+        if text_cps(tail).length() == 1 && "0123456789¹²³".contains(tail) { return false }
+      }
+      true
+    }
+  }
+}
+
+///| Use only after matching the active session and outstanding request ID.
+pub fn computer_reply_matches(action : ComputerAction, reply : ComputerReply) -> Bool {
+  match (action, reply) {
+    (ComputerAction::ReadText, ComputerReply::Text(text)) => valid_computer_text(text)
+    (ComputerAction::SaveText(_, _), ComputerReply::Saved) => true
+    (ComputerAction::CopyText(_), ComputerReply::Copied) => true
+    (_, ComputerReply::Declined) | (_, ComputerReply::Failed) => true
+    _ => false
+  }
+}
+
+fn computer_id(id : String) -> Result[Bytes, CoreError] {
+  if id.length() == 36 && uuid_to_bytes(id) is Ok(b) && !is_all_zero(b) {
+    if bytes_to_uuid(b) is Ok(s) && id == s { return Ok(b) }
+  }
+  Err(CoreError::InvalidEncoding("expected a canonical computer message UUID"))
+}
+
+fn computer_random_id(id : String) -> Result[cbor::CborValue, CoreError] {
+  let b = computer_id(id)?
+  if (b[6].to_int() & 0xf0) != 0x40 || (b[8].to_int() & 0xc0) != 0x80 {
+    return Err(CoreError::InvalidEncoding("session and request IDs must be UUIDv4"))
+  }
+  Ok(cbor::CborValue::Bytes(b))
+}
+
+fn computer_text(text : String) -> Result[cbor::CborValue, CoreError] {
+  if text.length() > computer_text_max_bytes {
+    return Err(CoreError::InvalidLength("choose a smaller text of at most 16 KiB"))
+  }
+  if !valid_computer_text(text) {
+    return Err(CoreError::InvalidEncoding("choose UTF-8 text that can be shown unchanged"))
+  }
+  Ok(cbor::CborValue::Text(text))
+}
+
+fn computer_frame_bytes(frame : ComputerFrame) -> Result[Bytes, CoreError] {
+  if frame.expires_at_ms <= 0L {
+    return Err(CoreError::InvalidInput("a computer session must expire"))
+  }
+  let fields = [
+    kv("session_id", computer_random_id(frame.session_id)?),
+    kv("expires_at_ms", cbor_i64(frame.expires_at_ms)),
+  ]
+  let kind = match frame.item {
+    ComputerItem::Offer => "offer"
+    ComputerItem::Closed => "closed"
+    ComputerItem::Request(id, action) => {
+      fields.push(kv("request_id", computer_random_id(id)?))
+      let what = match action {
+        ComputerAction::ReadText => "read_text"
+        ComputerAction::SaveText(name, text) => {
+          if !valid_computer_name(name) {
+            return Err(CoreError::InvalidInput("suggest a plain .txt name without a path"))
+          }
+          fields.push(kv("name", cbor::CborValue::Text(name)))
+          fields.push(kv("text", computer_text(text)?))
+          "save_text"
+        }
+        ComputerAction::CopyText(text) => {
+          fields.push(kv("text", computer_text(text)?))
+          "copy_text"
+        }
+      }
+      fields.push(kv("action", cbor::CborValue::Text(what)))
+      "request"
+    }
+    ComputerItem::Reply(id, reply) => {
+      fields.push(kv("request_id", computer_random_id(id)?))
+      let what = match reply {
+        ComputerReply::Text(text) => {
+          fields.push(kv("text", computer_text(text)?))
+          "text"
+        }
+        ComputerReply::Saved => "saved"
+        ComputerReply::Copied => "copied"
+        ComputerReply::Declined => "declined"
+        ComputerReply::Failed => "failed"
+      }
+      fields.push(kv("result", cbor::CborValue::Text(what)))
+      "reply"
+    }
+  }
+  fields.push(kv("kind", cbor::CborValue::Text(kind)))
+  encode_cbor_det(cbor::CborValue::Map(fields))
+}
+
+fn computer_of_bytes(data : Bytes) -> Result[ComputerFrame, CoreError] {
+  let fields = decode_cbor_map_det(data)?
+  let item = match cbor_req_text(fields, "kind")? {
+    "offer" => ComputerItem::Offer
+    "closed" => ComputerItem::Closed
+    "request" => {
+      let action = match cbor_req_text(fields, "action")? {
+        "read_text" => ComputerAction::ReadText
+        "save_text" => ComputerAction::SaveText(cbor_req_text(fields, "name")?, cbor_req_text(fields, "text")?)
+        "copy_text" => ComputerAction::CopyText(cbor_req_text(fields, "text")?)
+        _ => return Err(CoreError::UnknownKind("unknown computer action"))
+      }
+      ComputerItem::Request(cbor_req_uuid(fields, "request_id")?, action)
+    }
+    "reply" => {
+      let reply = match cbor_req_text(fields, "result")? {
+        "text" => ComputerReply::Text(cbor_req_text(fields, "text")?)
+        "saved" => ComputerReply::Saved
+        "copied" => ComputerReply::Copied
+        "declined" => ComputerReply::Declined
+        "failed" => ComputerReply::Failed
+        _ => return Err(CoreError::UnknownKind("unknown computer reply"))
+      }
+      ComputerItem::Reply(cbor_req_uuid(fields, "request_id")?, reply)
+    }
+    _ => return Err(CoreError::UnknownKind("unknown computer item"))
+  }
+  let frame = ComputerFrame::{
+    session_id: cbor_req_uuid(fields, "session_id")?,
+    expires_at_ms: cbor_req_i64(fields, "expires_at_ms")?,
+    item,
+  }
+  // One definition of every field combination and value check, including the absence of any
+  // content on failure, and of a suggested path on read. No ignored or alternative encoding.
+  let mut checked = computer_frame_bytes(frame)?
+  let exact = checked == data
+  wipe_bytes(mut checked)
+  if !exact { return Err(CoreError::InvalidEncoding("unexpected computer fields")) }
+  Ok(frame)
+}
+
+fn computer_info(channel_id : String, sender_id : String, recipient_id : String) -> Result[Bytes, CoreError] {
+  if sender_id == recipient_id { return Err(CoreError::InvalidInput("computer endpoints must differ")) }
+  Ok(concat_all([tag_computer.to_bytes(), computer_id(channel_id)?, computer_id(sender_id)?, computer_id(recipient_id)?]))
+}
+
+// The public summary and optional display names are also authenticated by the box.
+// The caller supplies a fixed, localized summary with no names of files or private data.
+fn computer_preview(message : StructuredMessage) -> Result[Bytes, CoreError] {
+  if !(message.kind is MessageKind::Message) || message.aside is Some(_) {
+    return Err(CoreError::InvalidPreview("a computer message needs an ordinary summary without an aside"))
+  }
+  validate_join_text(message.text, "summary")?
+  if !valid_computer_text(message.text) { return Err(CoreError::InvalidPreview("summary cannot be shown unchanged")) }
+  if message.agent_label is Some(label) { validate_join_name(label, "agent_label")? }
+  if message.person_name is Some(name) { validate_join_name(name, "person_name")? }
+  match json::stringify(json::Json::obj(structured_message_fields(message))) {
+    Ok(s) => Ok(s.to_bytes())
+    Err(_) => Err(CoreError::InvalidPreview("invalid computer summary"))
+  }
+}
+
+pub fn computer_random_len() -> Int { hpke::xwing_encap_seed_len }
+
+///| A complete body for a signed MsgType::Text envelope. Supply the recipient's current verified
+///| suite 2 box key. Fresh random bytes for each sealing are the caller's to wipe.
+pub fn seal_computer_message(
+  channel_id : String,
+  sender_id : String,
+  recipient_id : String,
+  recipient_pk : Bytes,
+  frame : ComputerFrame,
+  random : Bytes,
+  message : StructuredMessage,
+) -> Result[String, CoreError] {
+  let info = computer_info(channel_id, sender_id, recipient_id)?
+  let aad = computer_preview(message)?
+  if random.length() != computer_random_len() {
+    return Err(CoreError::InvalidLength("a computer message takes 64 fresh random bytes"))
+  }
+  if box_suite_of(recipient_pk)? != suite_id_v2 { return Err(CoreError::BoxKeyTooOld(recipient_id)) }
+  let suite = hpke_suite_v2()?
+  let mut data = computer_frame_bytes(frame)?
+  if data.length() > computer_plain_len - 4 {
+    wipe_bytes(mut data)
+    return Err(CoreError::InvalidLength("computer frame does not fit"))
+  }
+  let mut pt = Bytes::new(computer_plain_len)
+  put_u32_be(mut pt, 0, data.length())
+  let _ = copy_into(mut pt, 4, data)
+  wipe_bytes(mut data)
+  let made = hpke::setup_sender(suite, recipient_pk, info, random)
+  let (enc, sender) = match made {
+    Ok(pair) => pair
+    Err(e) => {
+      wipe_bytes(mut pt)
+      return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+    }
+  }
+  let sealed = sender.seal(aad, pt)
+  sender.wipe()
+  wipe_bytes(mut pt)
+  let ct = match sealed { Ok(b) => b; Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) }
+  let mut head = Bytes::new(1)
+  head[0] = computer_form.to_byte()
+  let fields = structured_message_fields(message)
+  fields.push(("computer", json::Json::str(b64url_encode(concat_all([head, enc, ct])))))
+  match json::stringify(json::Json::obj(fields)) {
+    Ok(s) => Ok(s)
+    Err(_) => Err(CoreError::InvalidEncoding("cannot encode computer message"))
+  }
+}
+
+///| Cheap candidate check only. The ordinary words of an envelope cannot authorize anything.
+pub fn has_computer_message(body : String) -> Bool {
+  body.length() >= computer_b64_len && body.length() <= computer_b64_len + 2048 && body.contains("\"computer\"")
+}
+
+fn computer_parts(body : String) -> Result[(Bytes, Bytes), CoreError] {
+  let invalid = CoreError::InvalidEncoding("invalid computer message")
+  if !has_computer_message(body) { return Err(invalid) }
+  // The JSON parser counts the root object as well as each of its four to six values.
+  let limits = json::JsonLimits::{
+    max_depth: 1, max_bytes: computer_b64_len + 2048, max_elements: 7, max_string_bytes: computer_b64_len,
+    duplicate_keys: json::DuplicateKeyPolicy::Reject,
+  }
+  let j = match json::parse_with_limits(body, limits) { Ok(j) => j; Err(_) => return Err(invalid) }
+  if j.get_i64("v").unwrap_or(0L) != 1L || j.get_str("kind").unwrap_or("") != "message" { return Err(invalid) }
+  let text = match j.get_str("text") { Some(s) => s; None => return Err(invalid) }
+  let box = match j.get_str("computer") { Some(s) => s; None => return Err(invalid) }
+  if box.length() != computer_b64_len { return Err(invalid) }
+  let msg = StructuredMessage::{
+    kind: MessageKind::Message, text, agent_label: j.get_str("agent_label"), person_name: j.get_str("person_name"), aside: None,
+  }
+  // Reject extra fields (in particular an aside), and optional fields of the wrong type.
+  let obj = match j.as_obj() { Some(o) => o; None => return Err(invalid) }
+  if obj.len() != structured_message_fields(msg).length() + 1 { return Err(invalid) }
+  let aad = computer_preview(msg)?
+  let sealed = match b64url_decode(box) { Ok(b) => b; Err(_) => return Err(invalid) }
+  if sealed.length() != computer_box_len || b64url_encode(sealed) != box { return Err(invalid) }
+  if sealed[0].to_int() != computer_form { return Err(CoreError::UnknownKind("unknown computer version")) }
+  Ok((aad, sealed))
+}
+
+fn open_computer_frame(pt : Bytes) -> Result[ComputerFrame, CoreError] {
+  if pt.length() != computer_plain_len { return Err(CoreError::InvalidLength("invalid computer frame length")) }
+  let n = read_u32_be(pt, 0)
+  if n > (computer_plain_len - 4).to_int64().to_uint64() {
+    return Err(CoreError::InvalidLength("invalid computer frame size"))
+  }
+  let end = 4 + n.to_int()
+  for i in end..<pt.length() {
+    if pt[i].to_int() != 0 { return Err(CoreError::InvalidEncoding("invalid computer padding")) }
+  }
+  let mut data = pt.slice(4, end)
+  let frame = computer_of_bytes(data)
+  wipe_bytes(mut data)
+  frame
+}
+
+///| Only for a verified signed text envelope from the expected sender. The caller checks the
+///| current chains, role, session, expiry, request ID and local consent before acting.
+pub fn open_computer_message(
+  channel_id : String,
+  sender_id : String,
+  recipient_id : String,
+  recipient_sk : Bytes,
+  body : String,
+) -> Result[ComputerFrame, CoreError] {
+  let info = computer_info(channel_id, sender_id, recipient_id)?
+  let (aad, sealed) = computer_parts(body)?
+  let cut = 1 + hpke::xwing_enc_len
+  let rx = match hpke::setup_recipient(hpke_suite_v2()?, sealed.slice(1, cut), recipient_sk, info) {
+    Ok(ctx) => ctx
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  let opened = rx.open(aad, sealed.slice(cut, sealed.length()))
+  rx.wipe()
+  let mut pt = match opened { Ok(b) => b; Err(_) => return Err(CoreError::DecryptFailed) }
+  let frame = open_computer_frame(pt)
+  wipe_bytes(mut pt)
+  frame
+}

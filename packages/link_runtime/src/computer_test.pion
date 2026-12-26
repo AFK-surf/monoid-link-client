@@ -1,0 +1,352 @@
+// Signed rooms, real device/agent keys and the loopback relay from agent_owner_test.
+// All activity, including the agent requests, crosses the real envelope endpoint.
+import "crypto"
+import "json"
+import "link_core"
+import "link_keystore"
+import "link_ui"
+
+fn pc_feed(cid : String, events : Array[link_ui::ComputerEv], take : (link_ui::Ev) -> Unit, enabled~ : Bool = true) -> ComputerFeed {
+  let gate = GenEmitGate::{
+    emit_mu: Mutex::new(0), account_gen: AtomicInt::new(0),
+    hook_active: AtomicInt::new(0), hook_entered: AtomicInt::new(0), hook_release: AtomicInt::new(0), waiting: Channel::new(1),
+  }
+  let here = HereState::new()
+  here.set_chat_up(0, cid)
+  let conn = ConnMachine::{ ..ConnMachine::new(0, 15000L), ws_authed: true, sync_ok: true }
+  let desk = ComputerDesk::new(enabled, Mutex::new(""), gate, AtomicInt::new(0), Mutex::new(conn), here, Channel::new(1))
+  desk.feed(0, fn(ev : link_ui::Ev) -> Unit {
+    match ev {
+      link_ui::Ev::Computer(e) => events.push(e)
+      _ => take(ev)
+    }
+  })
+}
+
+fn pc_command(w : World, cfg : RelayConfig, f : ComputerFeed, c : link_ui::ComputerCmd) -> Unit {
+  if f.route(w, c) is Some(link_ui::Cmd::Computer(task)) { f.execute(w, cfg, task) }
+}
+
+fn pc_session(f : ComputerFeed) -> ComputerSession {
+  match f.watch() {
+    Some(w) => match w.session { Some(s) => s; None => panic("offer missing") }
+    None => panic("no live connection")
+  }
+}
+
+fn pc_body(
+  w : World, s : ComputerSession, to : AoPerson, item : link_core::ComputerItem,
+  link~ : String = "", label~ : Option[String] = None,
+) -> String {
+  let from = if link == "" { s.target.agent } else { link }
+  ao_ok(of_core_native(link_core::seal_computer_message(
+    s.target.channel, from, to.did, to.pk_box, link_core::ComputerFrame::{ session_id: s.id, expires_at_ms: s.expires, item },
+    ao_ok(random_bytes_or_err(w, link_core::computer_random_len())),
+    link_core::StructuredMessage::{ kind: link_core::MessageKind::Message, text: "想读取你选择的文本文件", aside: None, person_name: None, agent_label: label },
+  )))
+}
+
+fn pc_append(
+  w : World, cfg : RelayConfig, r : AoRoom, s : ComputerSession, body : String, sender_root : Bytes,
+  link~ : String = "", fork~ : Bool = false, mid~ : String = "", head~ : Option[Bytes] = None, created~ : Int64 = 0L,
+  tag_as~ : String = "",
+) -> ComputerSession {
+  let lid = if link == "" { s.target.agent } else { link }
+  let sk = crypto::sha256(("ao-ai-s-" + lid).to_bytes())
+  let id = if mid == "" { ao_ok(new_uuid_v4(w)) } else { mid }
+  let seq = s.point.seq + 1L
+  let ep = r.epoch[0]
+  let key = r.keys[r.keys.length() - 1].1
+  let prev = if fork { zeros(32) } else { s.point.hash.to_bytes() }
+  let at = if created == 0L { clock_now_ms(w) } else { created }
+  let inner = fn(sig : Option[Bytes]) -> Bytes {
+    ao_ok(envelope_inner_cbor_native(body, r.cid, id, at, ep, "text", prev, head.unwrap_or(r.head[0]), lid, "agent", sender_root, seq, lid, sig))
+  }
+  let raw = inner(Some(ao_ok(sign_envelope_inner_native(sk, inner(None)))))
+  let nonce = ao_ok(random_bytes_or_err(w, 24))
+  let ct = ao_ok(seal_envelope_native(key, nonce, r.cid, ep, id, raw))
+  let outgoing = envelope_body_native(json::Json::obj([
+    ("tail_seq", json::Json::int(s.point.seq)), ("epoch_id", json::Json::int(ep)), ("roster_seq", json::Json::int(s.pin.roster_seq)),
+    ("wire_msg_id", json::Json::str(id)), ("sender_tag", json::Json::str(compute_sender_tag_native(key, if tag_as == "" { lid } else { tag_as }))),
+    ("nonce_b64", json::Json::str(b64url_encode(nonce))), ("ct_b64", json::Json::str(b64url_encode(ct))),
+  ]))
+  let (status, _) = execute_relay_request(w, cfg, link_ui::HttpRequestSpec::{
+    method: "POST", path: "/api/v1/channels/" + r.cid + "/envelopes", body_json: outgoing,
+  })
+  debug_assert(status == 200, "agent posted")
+  ComputerSession::{ ..s, point: ComputerPoint::{ seq, hash: crypto::sha256(raw).to_imm() } }
+}
+
+fn pc_dirty(w : World, cfg : RelayConfig, f : ComputerFeed, cid : String, take : (link_ui::Ev) -> Unit) -> Unit {
+  let frame = "{\"type\":\"channel_dirty\",\"channel_id\":\"" + cid + "\"}"
+  let _ = handle_ws_event_frame_native(w, cfg, frame, take, computer=Some(f))
+}
+
+fn pc_sent(seen : AoSeen, r : AoRoom, me : AoPerson, lid : String, other : String) -> link_core::ComputerFrame {
+  let m = match seen.sent(r) { Some((_, m)) => m; None => panic("expected an outgoing message") }
+  debug_assert(m.sender_kind == link_core::SenderKind::Human && m.sender_id == me.did && bytes_eq(m.sender_root_id, me.root), "human device")
+  let raw = ao_ok(of_core_native(link_core::envelope_sig_input(m)))
+  debug_assert(crypto::ed25519_verify(me.pk_sign, raw, m.sig), "device signature")
+  let body = m.body_json
+  debug_assert(!body.contains("LOCAL_SECRET") && !body.contains("\"aside\""), "public summary and ciphertext only")
+  debug_assert(link_core::open_computer_message(r.cid, me.did, lid, crypto::sha256(("ao-ai-b-" + other).to_bytes()), body) is Err(_), "other AI is excluded")
+  ao_ok(of_core_native(link_core::open_computer_message(r.cid, me.did, lid, crypto::sha256(("ao-ai-b-" + lid).to_bytes()), body)))
+}
+
+test "computer: invited person connects to creator AI, only verified directed requests reach consent" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(810, lin, [maya])
+  let (lid, other) = (ao_uuid(813), ao_uuid(814))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  ao_admit(r, maya, other, Some(maya.root), "Agent")
+  let id = ao_uuid(815)
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, maya, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    let started = clock_now_ms(w)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+    debug_assert(events.length() == 1 && events[0] is link_ui::ComputerEv::Connected(1, _), "offer confirmed")
+    let s = pc_session(f)
+    debug_assert(s.pin.owner == lin.root.to_imm() && s.expires >= started + 1800000L && s.expires <= clock_now_ms(w) + 1800000L, "signed owner and thirty minutes")
+    let request = link_core::ComputerItem::Request(id, link_core::ComputerAction::ReadText)
+    let text = encode_human_structured_message("想读取你选择的文本文件")
+    let a = pc_append(w, cfg, r, s, text, zeros(32))
+    let b = pc_append(w, cfg, r, a, pc_body(w, s, maya, request, link=other), maya.root, link=other)
+    let c = pc_append(w, cfg, r, b, pc_body(w, s, lin, request), lin.root)
+    let d = pc_append(w, cfg, r, c, pc_body(w, s, maya, request), maya.root)
+    let e = pc_append(w, cfg, r, d, pc_body(w, ComputerSession::{ ..s, id: ao_uuid(819) }, maya, request), zeros(32))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 1, "words, other AI, other device, false owner and wrong session ignored")
+    let _ = pc_append(w, cfg, r, e, pc_body(w, s, maya, request), lin.root)
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 2 && events[1] is link_ui::ComputerEv::Asked(1, rid, link_core::ComputerAction::ReadText) && rid == id, "one signed request")
+    let _ = hydrate_all_native_opts(w, cfg, false, take, computer=Some(f))
+    debug_assert(events.length() == 2, "full hydrate never replays the WS prompt")
+    let result = link_core::ComputerReply::Text("LOCAL_SECRET 读到的内容")
+    debug_assert(f.route(w, link_ui::ComputerCmd::Finish(1, id, result)) is None, "no success before consent")
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Allow(1, ao_uuid(816)))
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Allow(0, id))
+    debug_assert(events.length() == 2, "wrong request or generation never releases the action")
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Allow(1, id))
+    debug_assert(events.length() == 3 && events[2] is link_ui::ComputerEv::Ready(1, rid, permit) && rid == id &&
+      permit.active(clock_now_ms(w), clock_monotonic_us()), "live recheck before action")
+    let task = match f.route(w, link_ui::ComputerCmd::Finish(1, id, result)) {
+      Some(link_ui::Cmd::Computer(c)) => c
+      _ => panic("finish expected")
+    }
+    debug_assert(task is link_ui::ComputerCmd::Finish(1, _, link_core::ComputerReply::Text("")), "ordinary queue has no local content")
+    f.execute(w, cfg, task)
+    debug_assert(events.length() == 4 && events[3] is link_ui::ComputerEv::Finished(1, _, link_core::ComputerReply::Text("")), "empty acknowledgement")
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Finish(1, id, result))
+    debug_assert(events.length() == 4 && ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "no duplicate or outbox")
+    for row in kept_messages_native(w, cfg.home_dir, r.cid) {
+      debug_assert(!row.body.contains("LOCAL_SECRET") && !row.body.contains(s.id) && !row.body.contains(id), "no local content or ids kept")
+    }
+  }))
+  seen.sound()
+  debug_assert(!seen.read().contains("LOCAL_SECRET"), "no local contents in chat")
+  let got = pc_sent(seen, r, maya, lid, other)
+  debug_assert(got.item is link_core::ComputerItem::Reply(rid, link_core::ComputerReply::Text("LOCAL_SECRET 读到的内容")) && rid == id, "only selected agent opens the reply")
+}
+
+test "computer: creator uses own AI from a full sync, declines once and ignores replays and overlapping actions" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(820, lin, [maya])
+  let (lid, other) = (ao_uuid(821), ao_uuid(822))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let old_head = r.head[0]
+  ao_admit(r, maya, other, Some(maya.root), "Agent")
+  ao_say(r, maya, "hello")
+  let id = ao_uuid(823)
+  let busy = ao_uuid(824)
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(3, r.cid, lid))
+    let s = pc_session(f)
+    debug_assert(s.pin.owner == lin.root.to_imm(), "my AI")
+    let save = link_core::ComputerItem::Request(id, link_core::ComputerAction::SaveText("draft.txt", "AGENT_SECRET"))
+    let copy = link_core::ComputerItem::Request(busy, link_core::ComputerAction::CopyText("other"))
+    let wrong_time = ComputerSession::{ ..s, expires: s.expires + 1L }
+    let a = pc_append(w, cfg, r, s, pc_body(w, s, lin, copy), zeros(32), head=Some(old_head))
+    let b = pc_append(w, cfg, r, a, pc_body(w, s, lin, copy), zeros(32), created=s.issued - CLOCK_AHEAD_MS - 1L)
+    let c = pc_append(w, cfg, r, b, pc_body(w, s, lin, copy), zeros(32), created=s.issued + CLOCK_AHEAD_MS + 60000L)
+    let d = pc_append(w, cfg, r, c, pc_body(w, wrong_time, lin, copy), zeros(32))
+    let e = pc_append(w, cfg, r, d, pc_body(w, s, lin, save), zeros(32), created=s.issued - 20000L)
+    let _ = pc_append(w, cfg, r, e, pc_body(w, s, lin, copy), zeros(32))
+    let _ = hydrate_all_native_opts(w, cfg, false, take, computer=Some(f))
+    debug_assert(events.length() == 2 && events[1] is link_ui::ComputerEv::Asked(3, rid, link_core::ComputerAction::SaveText("draft.txt", "AGENT_SECRET")) && rid == id, "full sync and a slightly slow signed clock")
+    debug_assert(f.route(w, link_ui::ComputerCmd::Allow(3, busy)) is None, "other request never replaces the original")
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Finish(3, id, link_core::ComputerReply::Declined))
+    debug_assert(events.length() == 3 && events[2] is link_ui::ComputerEv::Finished(3, _, link_core::ComputerReply::Declined), "decline needs no action")
+    let live = pc_session(f)
+    let g = pc_append(w, cfg, r, live, pc_body(w, s, lin, save), zeros(32))
+    let _ = pc_append(w, cfg, r, g, pc_body(w, s, lin, copy), zeros(32))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 3, "new signed message ids cannot replay either old request")
+    for row in kept_messages_native(w, cfg.home_dir, r.cid) {
+      debug_assert(!row.body.contains("AGENT_SECRET") && !row.body.contains("draft.txt"), "the suggestion stays private")
+    }
+  }))
+  seen.sound()
+  debug_assert(!seen.read().contains("AGENT_SECRET") && seen.read().contains("hello"), "chat remains available")
+}
+
+test "computer: queued result cannot cross Stop and only a directed Closed leaves after revocation" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(830, lin, [maya])
+  let lid = ao_uuid(831)
+  let id = ao_uuid(832)
+  ao_admit(r, maya, lid, Some(maya.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(8, r.cid, lid))
+    let s = pc_session(f)
+    let body = pc_body(w, s, lin, link_core::ComputerItem::Request(id, link_core::ComputerAction::ReadText))
+    let _ = pc_append(w, cfg, r, s, body, zeros(32))
+    pc_dirty(w, cfg, f, r.cid, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Allow(8, id))
+    let queued = match f.route(w, link_ui::ComputerCmd::Finish(8, id, link_core::ComputerReply::Text("LOCAL_SECRET"))) {
+      Some(link_ui::Cmd::Computer(task)) => task
+      _ => panic("queued result")
+    }
+    let stale = pc_session(f)
+    let close = match f.route(w, link_ui::ComputerCmd::Stop(8)) {
+      Some(link_ui::Cmd::Computer(task)) => task
+      _ => panic("close")
+    }
+    debug_assert(f.watch() is None && events.length() == 4 && events[3] is link_ui::ComputerEv::Stopped(8, link_ui::ComputerStop::ByMe), "revoked synchronously")
+    debug_assert(f.admit(w, stale, queued) is Err(ComputerBlock::Withdrawn), "withdrawn at final POST guard")
+    f.execute(w, cfg, queued)
+    f.execute(w, cfg, close)
+    f.execute(w, cfg, close)
+    debug_assert(f.route(w, link_ui::ComputerCmd::Connect(8, r.cid, lid)) is None, "old generation cannot reopen")
+    debug_assert(events.length() == 4 && ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "never acknowledged or retried the result")
+  }))
+  seen.sound()
+  let frame = pc_sent(seen, r, lin, lid, ao_uuid(833))
+  debug_assert(frame.item is link_core::ComputerItem::Closed, "closed rather than a read")
+  debug_assert(pc_posts(seen) == 3, "one offer, one agent request, one close")
+}
+
+fn pc_posts(seen : AoSeen) -> Int {
+  let mut count = 0
+  for p in seen.posts { if p.0.ends_with("/envelopes") { count += 1 } }
+  count
+}
+
+test "computer: later fork withholds the entire batch including an otherwise good request" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(840, lin, [maya])
+  let lid = ao_uuid(841)
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(9, r.cid, lid))
+    let s = pc_session(f)
+    let body = pc_body(w, s, lin, link_core::ComputerItem::Request(ao_uuid(842), link_core::ComputerAction::ReadText))
+    let a = pc_append(w, cfg, r, s, body, zeros(32))
+    let _ = pc_append(w, cfg, r, a, encode_human_structured_message("wrong previous hash"), zeros(32), fork=true)
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 2 && events[1] is link_ui::ComputerEv::Stopped(9, link_ui::ComputerStop::Failed), "no action before validation of the entire tail")
+  }))
+  debug_assert(seen.doubts.length() > 0 && pc_posts(seen) == 3, "ordinary chat still reports the fork")
+}
+
+test "computer: only opted in standalone macOS and Windows support the command" (w : World) {
+  for platform in [link_keystore::NativePlatform::NativeWindows, link_keystore::NativePlatform::NativeMacos] {
+    debug_assert(computer_available(true, false, platform) && !computer_available(false, false, platform) && !computer_available(true, true, platform), "explicit standalone opt in")
+  }
+  for platform in [link_keystore::NativePlatform::NativeLinux, link_keystore::NativePlatform::NativeIos, link_keystore::NativePlatform::NativeAndroid] {
+    debug_assert(!computer_available(true, false, platform), "no accidental mobile or unsupported host")
+  }
+  let events : Array[link_ui::ComputerEv] = []
+  let f = pc_feed(ao_uuid(844), events, fn(_ : link_ui::Ev) -> Unit {}, enabled=false)
+  let c = link_ui::ComputerCmd::Connect(10, ao_uuid(844), ao_uuid(845))
+  debug_assert(f.route(w, c) is None && events.length() == 1 && events[0] is link_ui::ComputerEv::Stopped(10, link_ui::ComputerStop::Unsupported), "disabled without a task")
+  let mut said = false
+  link_ui::handle_cmd_pure(link_ui::Cmd::Computer(c), fn(ev : link_ui::Ev) -> Unit {
+    said = ev is link_ui::Ev::Computer(link_ui::ComputerEv::Stopped(10, link_ui::ComputerStop::Unsupported))
+  })
+  debug_assert(said && link_ui::cmd_http_spec(link_ui::Cmd::Computer(c)) is None, "no stateless HTTP fallback")
+}
+
+test "computer: late member uses signed entry boundary or previous verified message without reopening older history" (w : World) {
+  let (lin, maya, _) = ao_people()
+  for newer in [false, true] {
+    let r = ao_room(if newer { 850 } else { 851 }, lin, [])
+    let lid = ao_uuid(852)
+    ao_say(r, lin, "before entry")
+    ao_write(r, lin, lin.did, lin.sk_sign, 0L, "member.add", fn(p : RosterPayload) -> RosterPayload {
+      RosterPayload::{ ..p, member_user_id: maya.uid, member_root_id: Some(maya.root) }
+    })
+    r.active.push(maya)
+    ao_admit(r, lin, lid, Some(lin.root), "Agent")
+    if newer { ao_say(r, lin, "visible later") }
+    let events : Array[link_ui::ComputerEv] = []
+    let no_rescan = if newer { ["/api/v1/channels/" + r.cid + "/envelopes?after_seq=0"] } else { [] }
+    let seen = ao_look(w, maya, [lin, maya], [r], [], keys=Some([r.keys[1], r.keys[2]]), failing=no_rescan, doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(r.cid, events, take)
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(11, r.cid, lid))
+      let s = pc_session(f)
+      debug_assert(s.point.seq == r.tail.length().to_int64() + 1L, "offered from signed boundary")
+      let id = ao_uuid(853)
+      let body = pc_body(w, s, maya, link_core::ComputerItem::Request(id, link_core::ComputerAction::SaveText("x.txt", "private")))
+      let _ = pc_append(w, cfg, r, s, body, lin.root)
+      pc_dirty(w, cfg, f, r.cid, take)
+      debug_assert(events.length() == 2 && events[1] is link_ui::ComputerEv::Asked(11, _, _), "no missing key after offer")
+      debug_assert(f.route(w, link_ui::ComputerCmd::Finish(11, id, link_core::ComputerReply::Saved)) is None, "no success before approval")
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Finish(11, id, link_core::ComputerReply::Failed))
+      debug_assert(events.length() == 3 && events[2] is link_ui::ComputerEv::Finished(11, _, link_core::ComputerReply::Failed), "picker failed before Allow")
+    }))
+    seen.sound()
+    let frame = pc_sent(seen, r, maya, lid, ao_uuid(854))
+    debug_assert(frame.item is link_core::ComputerItem::Reply(_, link_core::ComputerReply::Failed) && !seen.read().contains("before entry"), "no private data")
+  }
+}
+
+test "computer: shorter signed agent or room deadline wins and a slow clock cannot extend access" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(860, lin, [maya])
+  let lid = ao_uuid(861)
+  let end = clock_now_ms(w) + 240000L
+  let keys = ao_ai_keys(lid)
+  ao_write(r, lin, lin.did, lin.sk_sign, 0L, "agent.admit", fn(p : RosterPayload) -> RosterPayload {
+    RosterPayload::{ ..p, link_id: lid, pk_agent_sign: Some(keys.0), pk_agent_box: Some(keys.1), inviter_root_id: Some(lin.root), expires_at_ms: Some(end) }
+  })
+  ao_link(r, lid, "active", "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(12, r.cid, lid))
+    let s = pc_session(f)
+    debug_assert(s.expires == end && s.signed_during(s.issued + CLOCK_AHEAD_MS, s.issued) && s.signed_during(s.issued - CLOCK_AHEAD_MS, s.issued), "fixed deadline and clock tolerance")
+    let (info, roster) = ao_ok(fetch_channel_info_and_roster_native(w, cfg, r.cid))
+    let short = ao_with(ao_with(info, "mode", json::Json::str("ephemeral")), "expires_at_ms", json::Json::int(end - 30000L))
+    debug_assert(computer_deadline(short, roster, s.target, s.issued) == end - 30000L, "room expires earlier")
+    for key in ["active", "status", "expires_at_ms"] {
+      let malformed = ao_with(info, key, json::Json::str("bad value"))
+      debug_assert(computer_deadline(malformed, roster, s.target, s.issued) == 0L, "bad room metadata fails closed")
+    }
+    debug_assert(f.remaining(end) == 0L && f.watch() is None && events[1] is link_ui::ComputerEv::Stopped(12, link_ui::ComputerStop::Expired), "inclusive expiration")
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(13, r.cid, lid))
+    let next = pc_session(f)
+    debug_assert(next.id != s.id && f.remaining(s.issued - 1800000L) <= end - s.issued + 1L, "clock rollback never extends the timer")
+    // Drain Connected. The next wake comes from the deadline itself.
+    let _ = f.desk.wake.recv_timeout(10L)
+    f.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+      slot.session = Some(ComputerSession::{ ..next, until_us: clock_monotonic_us() + 20000L })
+    })
+    let _ = f.wait_for_expiry(s.issued - 1L)
+    debug_assert(f.remaining(s.issued - 1L) == 0L && f.watch() is None && events[3] is link_ui::ComputerEv::Stopped(13, link_ui::ComputerStop::Expired), "elapsed time also expires")
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(14, r.cid, lid))
+    let _ = f.desk.wake.recv_timeout(10L)
+    f.desk.wake.close()
+    let started = clock_monotonic_us()
+    debug_assert(f.wait_for_expiry(clock_now_ms(w)) && clock_monotonic_us() - started < 2000000L, "shutdown interrupts the long wait")
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 3, "only offers")
+}

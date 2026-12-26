@@ -1,0 +1,275 @@
+// Only a definite refusal for a newer tail (or learning of one before POST)
+// permits another attempt. The directed body never enters the chat outbox.
+import "crypto"
+import "json"
+import "link_core"
+import "link_ui"
+
+fn ComputerFeed::chat(self : ComputerFeed, world : World, ev : link_ui::Ev) -> Unit {
+  let _ = emit_if_current_gen(world, self.desk.gate, self.account, ev, self.emit)
+}
+
+enum ComputerBlock {
+  // A lower bound for the next fully verified read, never a trusted cursor.
+  Ahead(Int64)
+  Stop(link_ui::ComputerStop)
+  Withdrawn
+}
+
+// The chat can move between the verified read and acquiring the send lock.
+// An admission anchor may be newer than the visible chat history.
+fn computer_channel(world : World, cfg : RelayConfig, s : ComputerSession) -> Result[json::Json, ComputerBlock] {
+  let bad = ComputerBlock::Stop(link_ui::ComputerStop::Failed)
+  let ch = match load_json_state_checked(world, cfg.home_dir, "channel_" + s.target.channel) {
+    Ok(Some(c)) => c
+    _ => return Err(bad)
+  }
+  if ch.get_i64("epoch_id") != Some(s.pin.epoch) || ch.get_i64("roster_seq") != Some(s.pin.roster_seq) ||
+    ch.get_str("roster_head") != Some(b64url_encode(s.pin.head.to_bytes())) {
+    return Err(ComputerBlock::Stop(link_ui::ComputerStop::RosterChanged))
+  }
+  let mut latest = s.point.seq
+  for pair in [("last_seq", "last_msg_hash"), ("chain_tail_seq", "chain_tail_hash")] {
+    let seq = ch.get_i64(pair.0).unwrap_or(-1L)
+    if seq < 0L { return Err(bad) }
+    if seq < s.point.seq { continue }
+    let hash = b64_decode_or_empty(ch.get_str(pair.1).unwrap_or(""))
+    if hash.length() != 32 || (seq > 0L && is_all_zero(hash)) ||
+      (seq == s.point.seq && hash.to_imm() != s.point.hash) { return Err(bad) }
+    if seq > latest { latest = seq }
+  }
+  if latest > s.point.seq { return Err(ComputerBlock::Ahead(latest)) }
+  Ok(ch)
+}
+
+fn computer_sign(
+  world : World, cfg : RelayConfig, s : ComputerSession, ch : json::Json, mid : String, body : String, path : String,
+) -> Result[(json::Json, Bytes, String, PopHeaders), String] {
+  let pin = s.pin
+  let cid = s.target.channel
+  let bad = "computer identity or chat changed"
+  if load_auth_user_id_native(world, cfg.home_dir) != pin.user { return Err(bad) }
+  let identity = match load_json_state_checked(world, cfg.home_dir, "identity")? { Some(i) => i; None => return Err(bad) }
+  let dev = identity.get("device").unwrap_or(json::Json::null())
+  if !identity.get_bool("synced").unwrap_or(true) || identity.get_str("user_id") != Some(pin.user) ||
+    dev.get_str("device_id") != Some(pin.device) || identity_pk_device_box_native(identity).to_imm() != pin.device_box ||
+    b64_decode_or_empty(identity.get_str("root_id").unwrap_or("")).to_imm() != pin.root { return Err(bad) }
+  let key = b64url_decode(ch.get_str("k_epoch").unwrap_or(""))?
+  verify_epoch_key_commit_str(cid, pin.epoch, key, Some(pin.key_commit.to_bytes()))?
+  let sk = b64_decode_or_empty(identity.get_str("sk_device_sign").unwrap_or(""))
+  let signed = fn() -> Result[(json::Json, Bytes, String, PopHeaders), String] {
+    if !(crypto::ed25519_public_key(sk) is Ok(pk) && pk.to_imm() == pin.device_sign) { return Err(bad) }
+    let fields = seal_message_native(world, cid, mid, body, SendWith::{
+      dev_id: pin.device, root_id: pin.root.to_bytes(), sk_sign: sk,
+      sender_seq: ch.get_i64("sender_seq").unwrap_or(0L) + 1L,
+      epoch: pin.epoch, key, roster_seq: pin.roster_seq, roster_head: pin.head.to_bytes(),
+      tail_seq: s.point.seq, tail_hash: s.point.hash.to_bytes(),
+    })?
+    fields.push(("wire_msg_id", json::Json::str(mid)))
+    let sealed = json::Json::obj(fields)
+    let outgoing = envelope_body_native(sealed)
+    let pop = make_pop_native(world, sk, "device", pin.device, "POST", path, outgoing)?
+    Ok((sealed, key, outgoing, pop))
+  }()
+  wipe_bytes(sk)
+  signed
+}
+
+// The same final check gates Ready and POST. Sending is already reserved by
+// route(). Keep its ciphertext and permit until a definitive result or Stop.
+fn ComputerFeed::admit(self : ComputerFeed, world : World, s : ComputerSession, cmd : link_ui::ComputerCmd) -> Result[Unit, ComputerBlock] {
+  let mut result : Result[Unit, ComputerBlock] = Err(ComputerBlock::Withdrawn)
+  self.change(fn() -> Unit {
+    self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+      if s.target.account != self.account || s.target.generation != cmd.generation() { return () }
+      let now = clock_now_ms(world)
+      if cmd is link_ui::ComputerCmd::Stop(_) {
+        if slot.closing is Some(old) && old.id == s.id && old.target == s.target && !s.expired(now) && self.online() {
+          result = Ok(())
+        }
+        return ()
+      }
+      if slot.target != Some(s.target) { return () }
+      if self.invalid(s.target, Some(s), now) is Some(why) { result = Err(ComputerBlock::Stop(why)); return () }
+      if cmd is link_ui::ComputerCmd::Connect(_, _, _) {
+        if slot.session is None { result = Ok(()) }
+        return ()
+      }
+      let live = match slot.session { Some(live) if live.id == s.id => live; _ => return () }
+      let p = match slot.pending { Some(p) => p; None => return () }
+      if live.pin != s.pin { result = Err(ComputerBlock::Stop(link_ui::ComputerStop::RosterChanged)); return () }
+      if live.point.seq > s.point.seq { result = Err(ComputerBlock::Ahead(live.point.seq)); return () }
+      if live.point.seq != s.point.seq || live.point.hash != s.point.hash {
+        result = Err(ComputerBlock::Stop(link_ui::ComputerStop::Failed))
+        return ()
+      }
+      match cmd {
+        link_ui::ComputerCmd::Allow(g, id) if id == p.id && p.step == ComputerStep::Checking => {
+          let permit = link_ui::ComputerPermit::{ cancelled: AtomicInt::new(0), expires_at_ms: live.expires, until_us: live.until_us }
+          slot.pending = Some(ComputerPending::{ ..p, step: ComputerStep::Ready, permit: Some(permit) })
+          (self.emit)(link_ui::Ev::Computer(link_ui::ComputerEv::Ready(g, id, permit)))
+          result = Ok(())
+        }
+        link_ui::ComputerCmd::Finish(_, id, _) if id == p.id && p.step == ComputerStep::Sending && p.sealed != "" => {
+          result = if p.may_reply(now) { Ok(()) } else { Err(ComputerBlock::Stop(link_ui::ComputerStop::ByMe)) }
+        }
+        _ => ()
+      }
+    })
+  })
+  result
+}
+
+fn ComputerFeed::post(
+  self : ComputerFeed, world : World, cfg : RelayConfig, s : ComputerSession, cmd : link_ui::ComputerCmd, mid : String, body : String,
+) -> Result[ComputerPoint, ComputerBlock] {
+  let bad = ComputerBlock::Stop(link_ui::ComputerStop::Failed)
+  let cid = s.target.channel
+  let path = "/api/v1/channels/" + cid + "/envelopes"
+  let ch = computer_channel(world, cfg, s)?
+  let (sealed, key, outgoing, pop) = match computer_sign(world, cfg, s, ch, mid, body, path) {
+    Ok(v) => v
+    Err(_) => return Err(bad)
+  }
+  let spec = link_ui::HttpRequestSpec::{ method: "POST", path, body_json: outgoing }
+  self.admit(world, s, cmd)?
+  let (status, raw) = execute_relay_request_pop(world, cfg, spec, Some(pop))
+  if self.desk.gate.account_gen.load() != self.account { return Err(ComputerBlock::Withdrawn) }
+  if !should_commit_http_status(status) {
+    if status == 409 && json::parse(raw) is Ok(answer) && answer.get_str("code") == Some("stale_tail") &&
+      answer.get_i64("current_tail_seq") is Some(seq) && seq > s.point.seq {
+      return Err(ComputerBlock::Ahead(seq))
+    }
+    return Err(ComputerBlock::Stop(computer_fetch_stop(classify_http_fetch_error(status, raw))))
+  }
+  let answer = match json::parse(raw) { Ok(j) => j; Err(_) => return Err(bad) }
+  if answer.get_i64("seq") != Some(s.point.seq + 1L) ||
+    answer.get_i64("epoch_id").unwrap_or(s.pin.epoch) != s.pin.epoch { return Err(bad) }
+  if sent_native(cid, sealed, key, answer) is SendEnd::Sent(sent, sender_seq, at) {
+    let (summary, _, _) = decode_structured_text_message(body)
+    show_sent_native(world, cfg, cid, summary, sent, sender_seq, at, fn(ev : link_ui::Ev) -> Unit { self.chat(world, ev) })
+    return Ok(ComputerPoint::{ seq: sent.seq, hash: sent.msg_hash.to_imm() })
+  }
+  Err(bad)
+}
+
+fn ComputerFeed::execute(self : ComputerFeed, world : World, cfg : RelayConfig, cmd : link_ui::ComputerCmd) -> Unit {
+  let w = match self.watch(command=Some(cmd)) { Some(w) => w; None => return () }
+  let t = w.target
+  let result = self.submit(world, cfg, w, cmd)
+  if w.closing {
+    // Local cancellation already won. Never clear a newer connection's close.
+    self.change(fn() -> Unit {
+      self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+        if slot.closing is Some(old) && old.target == t { slot.closing = None }
+      })
+    })
+  } else if result is Err(ComputerBlock::Stop(why)) {
+    self.stop(t, why)
+  }
+}
+
+fn ComputerFeed::submit(
+  self : ComputerFeed, world : World, cfg : RelayConfig, w : ComputerWatch, cmd : link_ui::ComputerCmd,
+) -> Result[Unit, ComputerBlock] {
+  let t = w.target
+  let chat = fn(ev : link_ui::Ev) -> Unit { self.chat(world, ev) }
+  let bad = ComputerBlock::Stop(link_ui::ComputerStop::Failed)
+  let mut session = w.session
+  let mut minimum = 0L
+  let mut body = ""
+  let mut mid = ""
+  for round in 0..<5 {
+    if cfg.session_token == "" || !self.online() { return Err(ComputerBlock::Stop(link_ui::ComputerStop::Offline)) }
+    if round > 0 && self.watch(command=Some(cmd)) is None { return Err(ComputerBlock::Withdrawn) }
+    // Hold no account, slot or sender lock across the live read. Prove the
+    // extension from our last verified hash, including any concurrent Closed.
+    let resume = match session { Some(s) => Some(s.point); None => None }
+    let read = ComputerWatch::{ ..w, resume, proof: None }
+    let _ = catch_up_channel_from_last_seq_native(world, cfg, t.channel, chat, command_watch=Some(read))
+    let proof = match read.proof { Some(p) => p; None => return Err(ComputerBlock::Withdrawn) }
+    if proof.point.seq < minimum { return Err(bad) }
+    let s = match session {
+      Some(old) => {
+        if old.pin != proof.pin { return Err(ComputerBlock::Stop(link_ui::ComputerStop::RosterChanged)) }
+        if proof.expires < old.expires || old.expired(clock_now_ms(world)) { return Err(ComputerBlock::Stop(link_ui::ComputerStop::Expired)) }
+        ComputerSession::{ ..old, point: proof.point }
+      }
+      None => {
+        if !(cmd is link_ui::ComputerCmd::Connect(_, _, _)) { return Err(ComputerBlock::Withdrawn) }
+        let id = match new_uuid_v4(world) { Ok(id) => id; Err(_) => return Err(bad) }
+        ComputerSession::{ target: t, pin: proof.pin, id, issued: proof.issued, expires: proof.expires, until_us: proof.until_us, point: proof.point }
+      }
+    }
+    let mut block = ComputerBlock::Withdrawn
+    if cmd is link_ui::ComputerCmd::Allow(_, _) {
+      match computer_channel(world, cfg, s) {
+        Ok(_) => match self.admit(world, s, cmd) { Ok(_) => return Ok(()); Err(e) => block = e }
+        Err(e) => block = e
+      }
+    } else {
+      if round == 0 {
+        mid = match new_uuid_v4(world) { Ok(id) => id; Err(_) => return Err(bad) }
+        if cmd is link_ui::ComputerCmd::Finish(_, id, _) {
+          self.change(fn() -> Unit {
+            self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+              if slot.target == Some(t) && slot.pending is Some(p) && p.id == id && p.step == ComputerStep::Sending { body = p.sealed }
+            })
+          })
+          if body == "" { return Err(ComputerBlock::Withdrawn) }
+        } else {
+          let item = if w.closing { link_core::ComputerItem::Closed } else { link_core::ComputerItem::Offer }
+          body = match computer_box(world, s, item) { Ok(b) => b; Err(_) => return Err(bad) }
+        }
+      }
+      let mut posted : Result[ComputerPoint, ComputerBlock] = Err(bad)
+      SENDING.with_lock(fn(_u : Int) -> Unit { posted = self.post(world, cfg, s, cmd, mid, body) })
+      match posted {
+        Ok(point) => {
+          if !w.closing { self.confirm(world, cfg, s, cmd, point) }
+          return Ok(())
+        }
+        Err(e) => block = e
+      }
+    }
+    match block {
+      ComputerBlock::Ahead(seq) => { minimum = seq; session = Some(s) }
+      _ => return Err(block)
+    }
+  }
+  Err(bad)
+}
+
+fn ComputerFeed::confirm(self : ComputerFeed, world : World, cfg : RelayConfig, s : ComputerSession, cmd : link_ui::ComputerCmd, point : ComputerPoint) -> Unit {
+  let t = s.target
+  let mut opened = false
+  self.change(fn() -> Unit {
+    self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+      if slot.target != Some(t) { return () }
+      if self.invalid(t, Some(s), clock_now_ms(world)) is Some(why) {
+        (self.emit)(slot.stop(why))
+        return ()
+      }
+      match cmd {
+        link_ui::ComputerCmd::Connect(g, _, _) => {
+          slot.session = Some(ComputerSession::{ ..s, point })
+          opened = true
+          (self.emit)(link_ui::Ev::Computer(link_ui::ComputerEv::Connected(g, s.expires)))
+        }
+        link_ui::ComputerCmd::Finish(g, id, ack) => {
+          if slot.session is Some(live) && live.point.seq < point.seq {
+            slot.session = Some(ComputerSession::{ ..s, point })
+          }
+          slot.end_request()
+          (self.emit)(link_ui::Ev::Computer(link_ui::ComputerEv::Finished(g, id, ack)))
+        }
+        _ => ()
+      }
+    })
+  })
+  if opened {
+    let _ = self.desk.wake.try_send(1)
+    // A fast agent may have answered before the POST response reached this thread.
+    let _ = catch_up_channel_from_last_seq_native(world, cfg, t.channel, fn(ev : link_ui::Ev) -> Unit { self.chat(world, ev) }, computer=Some(self))
+  }
+}

@@ -1,0 +1,184 @@
+/// Local desktop file I/O only. Paths come from the system panels here and
+/// never cross the chat worker. The first two arguments identify one
+/// connection and a local operation. Echo the second argument unchanged:
+/// a second attempt to save can carry a local suffix on the request ID.
+import "hostapi"
+import "link_core"
+import "link_model" as model
+import "ui"
+
+pub enum ComputerFileCmd {
+  Read(Int, String, String, model::ComputerPermit)
+  Save(Int, String, String, String, model::ComputerPermit)
+}
+
+/// A read returns the exact bytes for review. Neither operation echoes a path.
+pub enum ComputerFileEv {
+  Read(Int, String, ImmBytes)
+  Saved(Int, String)
+  /// No target file was published. The person can choose a new location.
+  NotSaved(Int, String)
+  /// For a write the outcome may be unknown. Do not repeat it.
+  Failed(Int, String)
+}
+
+fn computer_leaf(path : String) -> String {
+  let pieces = path.split("/")
+  let last = pieces[pieces.length() - 1].to_string()
+  if ui::platform() != 3 { return last }
+  let parts = last.split("\\")
+  parts[parts.length() - 1].to_string()
+}
+
+/// A decision refers to the step the person actually saw. Choosing a path
+/// grants no access to the file yet. Only Ready can do that.
+fn Computer::decide(self : Computer, gen : Int, id : String, what : ComputerReview, yes : Bool) -> Unit {
+  guard self.pending(gen, id, .Review(what)) is Some((s, r)) else { return () }
+  if !yes { self.finish(s, r, .Declined); return () }
+  if what == .Preview {
+    if r.action is .ReadText && link_core::valid_computer_text(r.preview) {
+      self.finish(s, r, .Text(r.preview))
+    }
+    return ()
+  }
+  match r.action {
+    .CopyText(_) => self.allow(s, r, "")
+    .ReadText => {
+      self.advance(s, ComputerRequest::{ ..r, step: .Choosing(0) })
+      if ui::pick(hostapi::PickKind::Files, by_path=true, on_got=fn(files) { self.picked(gen, id, files) }) is None {
+        self.fail(s, r, computer_read_failed())
+      }
+    }
+    .SaveText(name, _) => {
+      self.advance(s, ComputerRequest::{ ..r, step: .Choosing(r.attempt) })
+      match hostapi::pick_save_path(name) {
+        Some(panel) => self.watch_save(gen, id, r.attempt, panel)
+        None => self.reselect(s, r)
+      }
+    }
+  }
+}
+
+fn Computer::picked(self : Computer, gen : Int, id : String, files : Array[hostapi::Picked]) -> Unit {
+  for f in files { if f.held > 0 { ui::picked_release(f.held) } }
+  guard self.pending(gen, id, .Choosing(0)) is Some((s, r)) && r.action is .ReadText else { return () }
+  if files.length() == 0 { self.finish(s, r, .Declined); return () }
+  if files.length() != 1 { self.fail(s, r, computer_one_file()); return () }
+  let file = files[0]
+  if file.size > link_core::computer_text_max_bytes.to_double() { self.fail(s, r, computer_too_large()); return () }
+  if file.src == "" || file.size < 0.0 || file.bytes.length() != 0 { self.fail(s, r, computer_read_failed()); return () }
+  self.allow(s, r, file.src)
+}
+
+/// Only a known non-write can offer another choice. This drops the path
+/// and opens the review, never another system panel or another Allow.
+fn Computer::reselect(self : Computer, s : ComputerSession, r : ComputerRequest, bad_name~ : Bool = false) -> Unit {
+  let attempt = r.attempt + 1
+  let what : ComputerReview = if bad_name { .BadName(attempt) } else { .NewLocation(attempt) }
+  self.advance(s, ComputerRequest::{ ..r, step: .Opening(what), attempt, path: "" })
+}
+
+/// The host asks for a frame when the panel has an answer. Release it on
+/// every terminal path, including disconnect while the panel is still up.
+fn Computer::watch_save(self : Computer, gen : Int, id : String, attempt : Int, panel : hostapi::SavePath) -> Unit {
+  let hook = ui::on_before_frame(fn() {
+    guard self.session.untracked() is Some(current) && current.generation == gen &&
+      current.request is Some(request) && request.id == id && request.step == .Choosing(attempt) else { return () }
+    let result = panel.result()
+    if result is .Picking { return () }
+    (self.cancel_save.v)()
+    self.cancel_save.v = fn() { () }
+    guard self.pending(gen, id, .Choosing(attempt)) is Some((s, r)) && r.action is .SaveText(_, _) else { return () }
+    match result {
+      .Picked(path) => {
+        if !link_core::valid_computer_name(computer_leaf(path)) { self.reselect(s, r, bad_name=true) }
+        else if r.permit is Some(permit) { self.begin(s, ComputerRequest::{ ..r, path }, permit) }
+        else { self.allow(s, r, path) }
+      }
+      .CalledOff => self.finish(s, r, .Declined)
+      .Failed => self.reselect(s, r)
+      .Picking => ()
+    }
+  })
+  self.cancel_save.v = fn() { ui::remove_before_frame(hook); panel.end() }
+}
+
+/// Drain the rest of the frame before touching the computer. A stop or a
+/// roster change may already be queued. A retry keeps the original permit.
+fn Computer::begin(self : Computer, session : ComputerSession, req : ComputerRequest, permit : model::ComputerPermit) -> Unit {
+  let gen = session.generation
+  let id = req.id
+  let operation = req.operation()
+  self.advance(session, ComputerRequest::{ ..req, step: .Starting, permit: Some(permit) })
+  ui::after_frame(fn() {
+    guard self.pending(gen, id, .Starting) is Some((s, r)) && r.operation() == operation else { return () }
+    self.advance(s, ComputerRequest::{ ..r, step: .Working })
+    self.execute(gen, operation, r.action, r.path, permit)
+  })
+}
+
+fn Computer::execute(self : Computer, gen : Int, id : String, action : link_core::ComputerAction, path : String, permit : model::ComputerPermit) -> Unit {
+  match action {
+    .CopyText(text) => ui::clipboard_set_then(text, fn(ok : Bool) {
+      guard self.pending(gen, id, .Working) is Some((s, r)) else { return () }
+      if ok {
+        self.flow.copied.set(Copied::Nothing)
+        self.finish(s, r, .Copied)
+      } else { self.fail(s, r, computer_copy_failed()) }
+    })
+    .ReadText => if path == "" || !self.files.send(.Read(gen, id, path, permit)) { self.file_event(.Failed(gen, id)) }
+    .SaveText(_, text) => if !link_core::valid_computer_name(computer_leaf(path)) || !self.files.send(.Save(gen, id, path, text, permit)) {
+      self.file_event(.NotSaved(gen, id))
+    }
+  }
+}
+
+fn Computer::writing(self : Computer, gen : Int, operation : String) -> Option[(ComputerSession, ComputerRequest)] {
+  guard self.live(gen) is Some(s) && s.connected && s.request is Some(r) && r.step == .Working &&
+    r.action is .SaveText(_, _) && operation == r.operation() else { return None }
+  Some((s, r))
+}
+
+/// Publication might have won the race with revocation. Say only that
+/// there is a local file, once, in the original account and chat.
+fn Computer::saved_after_stop(self : Computer, gen : Int, operation : String) -> Unit {
+  guard self.last_write.v is Some((g, op, room, account)) && g == gen && op == operation else { return () }
+  self.last_write.v = None
+  let cur = self.flow.page.told.v
+  if self.root.alive() && self.session.untracked() is None && (self.room)() == room &&
+     cur.onboarding.account_signed_in && (cur.onboarding.account_email, cur.onboarding.root_id_short) == account {
+    (self.flow.say)(computer_saved_here())
+  }
+}
+
+fn Computer::file_event(self : Computer, ev : ComputerFileEv) -> Unit {
+  match ev {
+    .Read(gen, id, data) => {
+      guard self.pending(gen, id, .Working) is Some((s, r)) && r.action is .ReadText else { return () }
+      if data.length() > link_core::computer_text_max_bytes { self.fail(s, r, computer_too_large()); return () }
+      let bytes = data.to_bytes()
+      let text = bytes.to_string()
+      if !link_core::bytes_eq(text.to_bytes(), bytes) || !computer_reviewable(text) {
+        self.fail(s, r, computer_invalid())
+        return ()
+      }
+      // No path, filename or content goes back to the AI without the
+      // second, independent press. The file is never re-read on send.
+      self.advance(s, ComputerRequest::{ ..r, step: .Opening(.Preview), path: "", preview: text })
+    }
+    .Saved(gen, op) => {
+      if self.writing(gen, op) is Some((s, r)) && r.action is .SaveText(_, text) {
+        self.finish(ComputerSession::{ ..s, saved: Some((r.path, text)) }, r, .Saved)
+      } else { self.saved_after_stop(gen, op) }
+    }
+    .NotSaved(gen, op) => {
+      if self.writing(gen, op) is Some((s, r)) { self.reselect(s, r) }
+    }
+    .Failed(gen, op) => {
+      if self.writing(gen, op) is Some((s, r)) { self.fail(s, r, computer_save_unknown()) }
+      else if self.pending(gen, op, .Working) is Some((s, r)) && r.action is .ReadText {
+        self.fail(s, r, computer_read_failed())
+      }
+    }
+  }
+}

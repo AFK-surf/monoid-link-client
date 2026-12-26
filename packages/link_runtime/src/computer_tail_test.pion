@@ -1,0 +1,214 @@
+// Race an ordinary signed chat message against the next envelope POST. The
+// loopback relay checks both tails, and the normal reader verifies the winner.
+import "json"
+import "link_core"
+import "link_ui"
+
+fn pc_ahead(w : World, q : Channel[AoAhead], r : AoRoom, by : AoPerson, at : ComputerPoint, pause~ : Option[(Channel[Int], Channel[Int])] = None) -> ComputerPoint {
+  let mid = ao_ok(new_uuid_v4(w))
+  let fields = ao_ok(seal_message_native(w, r.cid, mid, encode_human_structured_message("Hello"), SendWith::{
+    dev_id: by.did, root_id: by.root, sk_sign: by.sk_sign, sender_seq: at.seq + 1L,
+    epoch: r.epoch[0], key: r.keys[r.keys.length() - 1].1, roster_seq: r.entries.length().to_int64(),
+    roster_head: r.head[0], tail_seq: at.seq, tail_hash: at.hash.to_bytes(),
+  }))
+  fields.push(("wire_msg_id", json::Json::str(mid)))
+  let sealed = json::Json::obj(fields)
+  let _ = q.try_send(AoAhead::{ message: envelope_body_native(sealed), pause })
+  ComputerPoint::{ seq: at.seq + 1L, hash: ao_ok(b64url_decode(sealed.get_str("msg_hash_b64").unwrap_or(""))).to_imm() }
+}
+
+// Open both attempts. Only the outer signature and encryption should change.
+fn pc_retried(seen : AoSeen, r : AoRoom, by : AoPerson, lid : String, at : Int) -> link_core::ComputerFrame {
+  let posts : Array[(String, json::Json)] = []
+  for p in seen.posts { if p.0.ends_with("/envelopes") { posts.push(p) } }
+  let a = AoSeen::{ ..seen, posts: [posts[at]] }
+  let b = AoSeen::{ ..seen, posts: [posts[at + 1]] }
+  let (before, old) = match a.sent(r) { Some(m) => m; None => panic("missing first attempt") }
+  let (after, next) = match b.sent(r) { Some(m) => m; None => panic("missing second attempt") }
+  debug_assert(after == before + 1L && old.client_msg_id == next.client_msg_id && old.body_json == next.body_json, "same directed ciphertext and wire id")
+  debug_assert(old.epoch_id == next.epoch_id && old.sender_seq == next.sender_seq &&
+    posts[at].1.get_str("nonce_b64") != posts[at + 1].1.get_str("nonce_b64"), "fresh outer nonce on the same epoch")
+  let _ = pc_sent(a, r, by, lid, ao_uuid(989))
+  pc_sent(b, r, by, lid, ao_uuid(989))
+}
+
+test "computer: stale tail rechecks Offer, Saved and Closed without repeating Ready or changing the session" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(980, lin, [maya])
+  let (lid, id) = (ao_uuid(981), ao_uuid(982))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let q : Channel[AoAhead] = Channel::new(1)
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], ahead=Some(q), doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    let _ = pc_ahead(w, q, r, maya, ComputerPoint::{ seq: 0L, hash: zeros(32).to_imm() })
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+    let s = pc_session(f)
+    debug_assert(s.point.seq == 2L && events.length() == 1 && events[0] is link_ui::ComputerEv::Connected(1, end) && end == s.expires, "one accepted offer")
+    let action = link_core::ComputerAction::SaveText("hello.txt", "Hello")
+    let _ = pc_append(w, cfg, r, s, pc_body(w, s, lin, link_core::ComputerItem::Request(id, action)), zeros(32))
+    pc_dirty(w, cfg, f, r.cid, f.emit)
+    let p = pc_ready(w, cfg, f, events, id)
+    let _ = pc_ahead(w, q, r, maya, pc_session(f).point)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Finish(1, id, link_core::ComputerReply::Saved))
+    let live = pc_session(f)
+    debug_assert(live.point.seq == 5L && live.id == s.id && live.issued == s.issued && live.expires == s.expires &&
+      live.until_us == s.until_us && !p.active(0L, 0L), "unchanged clocks and only one receipt")
+    debug_assert(events.length() == 4 && events[3] is link_ui::ComputerEv::Finished(1, rid, link_core::ComputerReply::Saved) && rid == id, "Finished once")
+    let _ = pc_ahead(w, q, r, maya, live.point)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Stop(1))
+    f.execute(w, cfg, link_ui::ComputerCmd::Stop(1))
+    debug_assert(events.length() == 5 && events[4] is link_ui::ComputerEv::Stopped(1, link_ui::ComputerStop::ByMe) && f.watch() is None, "one local Stop")
+    let (info, _) = ao_ok(fetch_channel_info_and_roster_native(w, cfg, r.cid))
+    debug_assert(info.get_i64("next_seq") == Some(8L) && ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "exactly seven accepted messages, no outbox")
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 7, "two attempts for each of the three messages and one agent request")
+  let offer = pc_retried(seen, r, lin, lid, 0)
+  let reply = pc_retried(seen, r, lin, lid, 3)
+  let closed = pc_retried(seen, r, lin, lid, 5)
+  debug_assert(offer.item is link_core::ComputerItem::Offer && closed.item is link_core::ComputerItem::Closed &&
+    reply.item is link_core::ComputerItem::Reply(rid, link_core::ComputerReply::Saved) && rid == id, "the original actions")
+  debug_assert(offer.session_id == reply.session_id && reply.session_id == closed.session_id &&
+    offer.expires_at_ms == reply.expires_at_ms && reply.expires_at_ms == closed.expires_at_ms, "same session throughout")
+}
+
+test "computer: stale tail stops after five uncommitted attempts and never queues a reply" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(983, lin, [maya])
+  let (lid, id) = (ao_uuid(984), ao_uuid(985))
+  ao_admit(r, maya, lid, Some(maya.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let q : Channel[AoAhead] = Channel::new(5)
+  let seen = ao_look(w, lin, [lin, maya], [r], [], ahead=Some(q), doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+    pc_read_request(w, cfg, f, r, lin, id)
+    let p = pc_ready(w, cfg, f, events, id)
+    let mut point = pc_session(f).point
+    for _ in 0..<5 { point = pc_ahead(w, q, r, maya, point) }
+    let queued = pc_queued(w, f, 1, id)
+    f.execute(w, cfg, queued)
+    f.execute(w, cfg, queued)
+    debug_assert(events.length() == 4 && events[3] is link_ui::ComputerEv::Stopped(1, link_ui::ComputerStop::Failed) &&
+      !p.active(0L, 0L) && f.watch() is None, "bounded failure")
+    debug_assert(ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "no ordinary outbox")
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 7 && !seen.read().contains("LOCAL_SECRET"), "five attempts and no public fallback")
+}
+
+test "computer: stale tail cannot retry a reply after Stop or close a replacement session" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(986, lin, [maya])
+  let (lid, id) = (ao_uuid(987), ao_uuid(988))
+  ao_admit(r, maya, lid, Some(maya.root), "Agent")
+  for closing in [false, true] {
+    let events : Array[link_ui::ComputerEv] = []
+    let q : Channel[AoAhead] = Channel::new(1)
+    let seen = ao_look(w, lin, [lin, maya], [r], [], ahead=Some(q), doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(r.cid, events, take)
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+      pc_read_request(w, cfg, f, r, lin, id)
+      let p = pc_ready(w, cfg, f, events, id)
+      let s = pc_session(f)
+      let waiting : Channel[Int] = Channel::new(1)
+      let resume : Channel[Int] = Channel::new(1)
+      let _ = pc_ahead(w, q, r, maya, s.point, pause=Some((waiting, resume)))
+      let desk = f.desk
+      let cid = r.cid
+      scope(w, fn(pool : Scope) -> Unit {
+        spawn(pool, fn() -> Unit {
+          debug_assert(waiting.recv_timeout(3000L) is Ok(Some(1)), "POST reached the relay")
+          let router = desk.feed(0, fn(_ev : link_ui::Ev) -> Unit {})
+          if !closing { let _ = router.route(w, link_ui::ComputerCmd::Stop(1)) }
+          let _ = router.route(w, link_ui::ComputerCmd::Connect(2, cid, lid))
+          debug_assert(!p.active(0L, 0L), "withdrawn before receiving the 409")
+          let _ = resume.try_send(1)
+        })
+        if closing {
+          pc_command(w, cfg, f, link_ui::ComputerCmd::Stop(1))
+        } else {
+          f.execute(w, cfg, pc_queued(w, f, 1, id))
+        }
+      })
+      f.execute(w, cfg, link_ui::ComputerCmd::Connect(2, cid, lid))
+      f.execute(w, cfg, link_ui::ComputerCmd::Stop(1))
+      let current = pc_session(f)
+      debug_assert(current.target.generation == 2 && current.id != s.id && current.point.seq == 4L, "new session still live")
+      debug_assert(!p.active(0L, 0L) && ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "withdrawal is final")
+    }))
+    seen.sound()
+    debug_assert(pc_posts(seen) == 4 && pc_sent(seen, r, lin, lid, ao_uuid(989)).item is link_core::ComputerItem::Offer, "no stale retry after a switch")
+  }
+}
+
+test "computer: uncertain reply and generic conflict never resubmit a result" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(990, lin, [maya])
+  let (lid, id) = (ao_uuid(991), ao_uuid(992))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  for status in [0, 1, 409, 503] {
+    let events : Array[link_ui::ComputerEv] = []
+    let loses = [("/envelopes", -1), ("/envelopes", -1), ("/envelopes", status)]
+    let seen = ao_look(w, lin, [lin, maya], [r], [], loses=loses, doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(r.cid, events, take)
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+      pc_read_request(w, cfg, f, r, lin, id)
+      let p = pc_ready(w, cfg, f, events, id)
+      let queued = pc_queued(w, f, 1, id)
+      f.execute(w, cfg, queued)
+      f.execute(w, cfg, queued)
+      let why = if status == 409 { link_ui::ComputerStop::Failed } else { link_ui::ComputerStop::Offline }
+      debug_assert(events.length() == 4 && events[3] is link_ui::ComputerEv::Stopped(1, reason) && reason == why, "distinguish conflict and network loss")
+      debug_assert(!p.active(0L, 0L) && ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "no replay")
+      let (info, _) = ao_ok(fetch_channel_info_and_roster_native(w, cfg, r.cid))
+      debug_assert(info.get_i64("next_seq") == Some(if status == 1 { 4L } else { 3L }), "a lost answer may follow a successful write")
+    }))
+    seen.sound()
+    debug_assert(pc_posts(seen) == 3, "one attempt even when no answer came")
+  }
+}
+
+// Run a second, ordinary reader when the command has proved its tail but
+// before it reaches Ready or signing. There is no CAS refusal in this case.
+fn pc_local_advance(w : World, cfg : RelayConfig, r : AoRoom, f : ComputerFeed, take : (link_ui::Ev) -> Unit, cmd : link_ui::ComputerCmd) -> Unit {
+  let old = pc_session(f)
+  let mut reads = 0
+  let other = f.desk.feed(0, fn(ev : link_ui::Ev) -> Unit {
+    if ev is link_ui::Ev::ChatPeople(cid, _) && cid == r.cid {
+      reads += 1
+      if reads == 1 {
+        let _ = pc_append(w, cfg, r, old, encode_human_structured_message("hello"), zeros(32))
+        let _ = catch_up_channel_from_last_seq_native(w, cfg, cid, take)
+      }
+    }
+    (f.emit)(ev)
+  })
+  pc_command(w, cfg, other, cmd)
+  debug_assert(reads == 2, "a local advance requires another complete read")
+}
+
+test "computer: local progress before Ready and signing rechecks the same action without a rejected POST" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(993, lin, [maya])
+  let (lid, id) = (ao_uuid(994), ao_uuid(995))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+    pc_read_request(w, cfg, f, r, lin, id)
+    let first = pc_session(f)
+    pc_local_advance(w, cfg, r, f, take, link_ui::ComputerCmd::Allow(1, id))
+    debug_assert(events.length() == 3 && events[2] is link_ui::ComputerEv::Ready(1, rid, p) && rid == id &&
+      p.expires_at_ms == first.expires && p.until_us == first.until_us && p.active(clock_now_ms(w), clock_monotonic_us()), "one Ready, unchanged deadlines")
+    pc_local_advance(w, cfg, r, f, take, link_ui::ComputerCmd::Finish(1, id, link_core::ComputerReply::Text("LOCAL_SECRET")))
+    debug_assert(events.length() == 4 && events[3] is link_ui::ComputerEv::Finished(1, rid, link_core::ComputerReply::Text("")) && rid == id, "ack once")
+    debug_assert(pc_session(f).point.seq == 5L, "both other messages verified")
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 5 && !seen.read().contains("LOCAL_SECRET"), "no failed POST")
+  let frame = pc_sent(seen, r, lin, lid, ao_uuid(989))
+  debug_assert(frame.item is link_core::ComputerItem::Reply(rid, link_core::ComputerReply::Text("LOCAL_SECRET")) && rid == id, "only the selected AI can open the result")
+}

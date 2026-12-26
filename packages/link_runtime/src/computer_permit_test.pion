@@ -1,0 +1,355 @@
+// Keep Ready in an event queue while the runtime changes underneath it. A
+// delayed file worker must observe cancellation even before it sees Stopped.
+import "fs"
+import "link_core"
+import "link_transport"
+import "link_ui"
+
+fn pc_read_request(w : World, cfg : RelayConfig, f : ComputerFeed, r : AoRoom, me : AoPerson, id : String) -> Unit {
+  let s = pc_session(f)
+  let read = link_core::ComputerItem::Request(id, link_core::ComputerAction::ReadText)
+  let _ = pc_append(w, cfg, r, s, pc_body(w, s, me, read), zeros(32))
+  pc_dirty(w, cfg, f, r.cid, f.emit)
+}
+
+fn pc_ready(w : World, cfg : RelayConfig, f : ComputerFeed, events : Array[link_ui::ComputerEv], id : String) -> link_ui::ComputerPermit {
+  let s = pc_session(f)
+  pc_command(w, cfg, f, link_ui::ComputerCmd::Allow(s.target.generation, id))
+  match events[events.length() - 1] {
+    link_ui::ComputerEv::Ready(g, rid, p) if g == s.target.generation && rid == id => {
+      debug_assert(p.active(clock_now_ms(w), clock_monotonic_us()) && p.expires_at_ms == s.expires && p.until_us == s.until_us, "one live permit")
+      debug_assert(!p.active(s.expires, 0L) && !p.active(s.issued, s.until_us), "neither deadline is inclusive")
+      p
+    }
+    _ => panic("expected Ready")
+  }
+}
+
+fn pc_queued(w : World, f : ComputerFeed, g : Int, id : String) -> link_ui::ComputerCmd {
+  match f.route(w, link_ui::ComputerCmd::Finish(g, id, link_core::ComputerReply::Text("LOCAL_SECRET"))) {
+    Some(link_ui::Cmd::Computer(task)) => task
+    _ => panic("expected queued result")
+  }
+}
+
+test "computer: Stop, loss, changing the AI and leaving invalidate Ready before the UI drains it" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(880, lin, [maya])
+  let (lid, other, id) = (ao_uuid(881), ao_uuid(882), ao_uuid(883))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  ao_admit(r, maya, other, Some(maya.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    let old : Array[link_ui::ComputerPermit] = []
+    for g in 1..<7 {
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(g, r.cid, if g == 4 { other } else { lid }))
+      pc_read_request(w, cfg, f, r, lin, id)
+      let permit = pc_ready(w, cfg, f, events, id)
+      for earlier in old { debug_assert(!earlier.active(0L, 0L), "a fresh connection cannot revive any earlier permit") }
+      old.push(permit)
+      let live = pc_session(f)
+      let queued = pc_queued(w, f, g, id)
+      if g == 1 {
+        let _ = f.route(w, link_ui::ComputerCmd::Stop(g))
+      } else if g == 2 {
+        let _ = f.desk.wake.recv_timeout(1L)
+        let drop = ConnInput::WsDropped(0, clock_now_ms(w))
+        f.desk.conn.update(fn(m : ConnMachine) -> ConnMachine { m.step(drop).0 })
+        f.desk.connection_input(drop, f.emit)
+        debug_assert(f.desk.wake.recv_timeout(500L) is Ok(_) && !permit.active(0L, 0L), "loss wakes the expiry wait and cancels without grace")
+        f.desk.conn.update(fn(m : ConnMachine) -> ConnMachine { m.step(ConnInput::WsAuthed(0)).0 })
+        pc_dirty(w, cfg, f, r.cid, take)
+        debug_assert(f.watch() is None, "reconnect leaves the computer disconnected")
+      } else if g == 3 {
+        // Hold the new Connect in the command queue. Invalidation precedes I/O.
+        let _ = f.route(w, link_ui::ComputerCmd::Connect(g + 1, r.cid, other))
+        debug_assert(f.route(w, link_ui::ComputerCmd::Stop(g)) is None, "the old Stop cannot affect the replacement")
+        f.execute(w, cfg, link_ui::ComputerCmd::Connect(g + 1, r.cid, other))
+      } else if g == 4 {
+        f.leaving(link_ui::Cmd::ChatUp(ao_uuid(884)))
+      } else if g == 5 {
+        permit.cancelled.store(1)
+      } else {
+        let _ = f.remaining(live.expires)
+      }
+      debug_assert(!permit.active(0L, 0L), "revoked before delivery")
+      let check = f.admit(w, live, queued)
+      if g == 5 {
+        // The worker cancelled just the permit. The connection itself still needs to stop.
+        debug_assert(check is Err(ComputerBlock::Stop(link_ui::ComputerStop::ByMe)), "cancelled permit prevents POST")
+      } else {
+        debug_assert(check is Err(ComputerBlock::Withdrawn), "withdrawn session prevents POST")
+      }
+      f.execute(w, cfg, queued)
+      if g != 3 { debug_assert(f.watch() is None, "not connected") }
+    }
+    debug_assert(ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "nothing held for later")
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 12 && !seen.read().contains("LOCAL_SECRET"), "only six offers and six requests")
+}
+
+test "computer: revoke Ready and block reconnect before closing an authenticated socket" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(950, lin, [maya])
+  let (lid, id) = (ao_uuid(951), ao_uuid(952))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let events : Array[link_ui::ComputerEv] = []
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+    pc_read_request(w, cfg, f, r, lin, id)
+    let permit = pc_ready(w, cfg, f, events, id)
+    scope(w, fn(sc : Scope) -> Unit {
+      let stop = AtomicInt::new(0)
+      let (_, url) = cl_start_ws_server(w, sc, stop, 0, 2000)
+      let conn = ao_ok(link_transport::ws_connect(w, url, 2000))
+      let _ = ao_ok(link_transport::ws_send_text(w, conn, link_ui::build_ws_auth_frame("test", [r.cid])))
+      let _ = ao_ok(ws_await_auth_ok(w, conn, clock_now_ms(w) + 2000L, stop, f.desk.gate.account_gen, f.account, None, 0))
+      close_authenticated_ws_native(w, conn, Some(f), fn(g : Int) -> Unit {
+        let drop = ConnInput::WsDropped(g, clock_now_ms(w))
+        f.desk.conn.update(fn(m : ConnMachine) -> ConnMachine { m.step(drop).0 })
+        f.desk.connection_input(drop, f.emit)
+        debug_assert(!conn.closed && !permit.active(0L, 0L), "permit cancelled while the socket is still open")
+        debug_assert(f.route(w, link_ui::ComputerCmd::Connect(2, r.cid, lid)) is None, "no new offer during close")
+      })
+      stop.store(1)
+      debug_assert(conn.closed && f.watch() is None && !permit.active(0L, 0L), "socket closed after revocation")
+    })
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 2, "only one offer and one request")
+}
+
+test "computer: handle account change and shutdown synchronously revoke a permit still in a queue" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(890, lin, [maya])
+  let (lid, id) = (ao_uuid(891), ao_uuid(892))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let root = ao_home(w, 890) + "-" + ao_ok(new_uuid_v4(w))
+    let _ = ensure_private_dir(w, root)
+    scope(w, fn(sc : Scope) -> Unit {
+      let (_, h) = start_link_plugin_runtime(w, sc, rm_host(), root, cfg.base_url, "", keys=KeyStore::InFiles)
+      for g in 1..<3 {
+        let events : Array[link_ui::ComputerEv] = []
+        // On Linux drive the desktop producer directly with the real handle's
+        // account, cancellation slot, connection state and shutdown flag.
+        let d = ComputerDesk::{ ..h.stop.computer, enabled: true }
+        let account = h.current_account_gen()
+        d.here.set_chat_up(account, r.cid)
+        d.conn.update(fn(_m : ConnMachine) -> ConnMachine {
+          ConnMachine::{ ..ConnMachine::new(account, 15000L), ws_authed: true, sync_ok: true }
+        })
+        let f = d.feed(account, fn(ev : link_ui::Ev) -> Unit {
+          if ev is link_ui::Ev::Computer(e) { events.push(e) } else { take(ev) }
+        })
+        pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(g, r.cid, lid))
+        pc_read_request(w, cfg, f, r, lin, id)
+        let p = pc_ready(w, cfg, f, events, id)
+        let live = pc_session(f)
+        let queued = pc_queued(w, f, g, id)
+        if g == 1 { h.notify_host_account_changed("") } else { h.shutdown() }
+        debug_assert(!p.active(0L, 0L) && f.admit(w, live, queued) is Err(ComputerBlock::Withdrawn) && f.watch() is None, "cancel before the handle returns")
+        f.execute(w, cfg, queued)
+        debug_assert(events.length() == 3, "no late result enters another account")
+      }
+      h.stop.wait_io_done()
+    })
+    let _ = fs::remove_dir(w, root)
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 4, "no reply after account change or shutdown")
+}
+
+test "computer: live roster revocation wins both before Ready and after Ready before sending" (w : World) {
+  let (lin, maya, _) = ao_people()
+  for allowed in [false, true] {
+    let r = ao_room(900, lin, [maya])
+    let (lid, id) = (ao_uuid(901), ao_uuid(902))
+    ao_admit(r, lin, lid, Some(lin.root), "Agent")
+    let events : Array[link_ui::ComputerEv] = []
+    let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(r.cid, events, take)
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+      pc_read_request(w, cfg, f, r, lin, id)
+      let ready = if allowed { Some(pc_ready(w, cfg, f, events, id)) } else { None }
+      // No local Stop or WS hint. The next verification must find the signed kick on the relay.
+      handle_cmd_native(w, cfg, link_ui::Cmd::DisconnectLink(r.cid, lid), take)
+      let (_, roster) = ao_ok(fetch_channel_info_and_roster_native(w, cfg, r.cid))
+      debug_assert(roster.core_roster.find_agent(lid) is Some(a) && a.kicked, "signed revocation")
+      if ready is Some(p) {
+        pc_command(w, cfg, f, link_ui::ComputerCmd::Finish(1, id, link_core::ComputerReply::Text("LOCAL_SECRET")))
+        debug_assert(!p.active(0L, 0L) && events.length() == 4, "queued permission revoked")
+      } else {
+        pc_command(w, cfg, f, link_ui::ComputerCmd::Allow(1, id))
+        debug_assert(events.length() == 3, "no Ready")
+      }
+      debug_assert(f.watch() is None && events[events.length() - 1] is link_ui::ComputerEv::Stopped(1, link_ui::ComputerStop::RosterChanged), "stopped on the live roster")
+    }))
+    seen.sound()
+    debug_assert(pc_posts(seen) == 2, "no result after a kick")
+  }
+}
+
+test "computer: unverifiable ownership and a rejected offer never connect or enter the outbox" (w : World) {
+  let (lin, maya, _) = ao_people()
+  for mismatch in [true, false] {
+    let r = ao_room(910, lin, [maya])
+    let lid = ao_uuid(911)
+    ao_admit(r, lin, lid, Some(if mismatch { maya.root } else { lin.root }), "Agent")
+    let events : Array[link_ui::ComputerEv] = []
+    let seen = ao_look(w, lin, [lin, maya], [r], [], loses=[("/envelopes", 503)], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(r.cid, events, take)
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+      debug_assert(f.watch() is None && events.length() == 1 && events[0] is link_ui::ComputerEv::Stopped(1, why) &&
+        why == (if mismatch { link_ui::ComputerStop::Unavailable } else { link_ui::ComputerStop::Offline }), "no Connected")
+      debug_assert(ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "no retry")
+    }))
+    seen.sound()
+    debug_assert(pc_posts(seen) == (if mismatch { 0 } else { 1 }), "no fallback or repeat")
+  }
+}
+
+test "computer: early picker failure, duplicate signed message id and a close superseding a prompt" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(920, lin, [maya])
+  let (lid, id, mid) = (ao_uuid(921), ao_uuid(922), ao_uuid(923))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+    let s = pc_session(f)
+    let first = pc_body(w, s, lin, link_core::ComputerItem::Request(id, link_core::ComputerAction::ReadText))
+    let _ = pc_append(w, cfg, r, s, first, zeros(32), mid=mid)
+    pc_dirty(w, cfg, f, r.cid, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Finish(1, id, link_core::ComputerReply::Failed))
+    debug_assert(events.length() == 3 && events[2] is link_ui::ComputerEv::Finished(1, _, link_core::ComputerReply::Failed), "no Allow needed for failure")
+    // Use another transport tag to exercise the receiver independently of relay deduplication.
+    let again = pc_body(w, s, lin, link_core::ComputerItem::Request(ao_uuid(924), link_core::ComputerAction::CopyText("different")))
+    let a = pc_append(w, cfg, r, pc_session(f), again, lin.root, mid=mid, tag_as=ao_uuid(925))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 3, "a new request cannot reuse a signed client_msg_id")
+    let b = pc_append(w, cfg, r, a, again, lin.root)
+    let _ = pc_append(w, cfg, r, b, pc_body(w, s, lin, link_core::ComputerItem::Closed), lin.root)
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 4 && events[3] is link_ui::ComputerEv::Stopped(1, _) && f.watch() is None, "no superseded prompt")
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 6, "one failure and no automated public busy message")
+}
+
+test "computer: only an intact 16 KiB read crosses the relay, no retry after loss during Finish" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(930, lin, [maya])
+  let (lid, id) = (ao_uuid(931), ao_uuid(932))
+  ao_admit(r, maya, lid, Some(maya.root), "Agent")
+  let mut full = "🖋"
+  for _ in 0..<12 { full = full + full }
+  debug_assert(full.length() == link_core::computer_text_max_bytes, "exact UTF-8 byte limit")
+  let replies = [
+    link_core::ComputerReply::Text(full + "a"), link_core::ComputerReply::Text("a\u{0}b"), link_core::ComputerReply::Copied,
+    link_core::ComputerReply::Text("LOCAL_SECRET"), link_core::ComputerReply::Text(full),
+  ]
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    for i in 0..<replies.length() {
+      let g = i + 1
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(g, r.cid, lid))
+      pc_read_request(w, cfg, f, r, lin, id)
+      let p = pc_ready(w, cfg, f, events, id)
+      if i == 3 { ao_ask(w, la_port(cfg), "/net-off") }
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Finish(g, id, replies[i]))
+      if i == 3 {
+        ao_ask(w, la_port(cfg), "/net-on")
+        pc_dirty(w, cfg, f, r.cid, take)
+      }
+      debug_assert(!p.active(0L, 0L) && ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "terminal permit and no outbox")
+      let last = events[events.length() - 1]
+      if i == 4 {
+        debug_assert(last is link_ui::ComputerEv::Finished(5, _, link_core::ComputerReply::Text("")), "no content in the receipt")
+      } else {
+        debug_assert(last is link_ui::ComputerEv::Stopped(_, _) && f.watch() is None, "nothing truncated or deferred")
+      }
+    }
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 11 && !seen.read().contains("LOCAL_SECRET") && !seen.read().contains("🖋"), "only the five offers and requests and one sealed reply")
+  let frame = pc_sent(seen, r, lin, lid, ao_uuid(933))
+  debug_assert(frame.item is link_core::ComputerItem::Reply(rid, link_core::ComputerReply::Text(got)) && rid == id && got == full, "byte-exact reply")
+}
+
+test "computer: roster hints for another room leave Ready intact, a local change cancels before admission" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(940, lin, [maya])
+  let (lid, id) = (ao_uuid(941), ao_uuid(942))
+  ao_admit(r, maya, lid, Some(maya.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    let hint = fn(cid : String, kind : String) -> Unit {
+      let msg = "{\"type\":\"" + kind + "\",\"channel_id\":\"" + cid + "\",\"link_id\":\"" + ao_uuid(943) + "\"}"
+      let _ = handle_ws_event_frame_native(w, cfg, msg, take, computer=Some(f))
+    }
+    for g in 1..<4 {
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(g, r.cid, lid))
+      pc_read_request(w, cfg, f, r, lin, id)
+      let p = pc_ready(w, cfg, f, events, id)
+      hint(ao_uuid(944), "link_revoked")
+      f.leaving(link_ui::Cmd::BringMyAi(ao_uuid(944), false))
+      debug_assert(p.active(clock_now_ms(w), clock_monotonic_us()), "unrelated room")
+      if g == 1 { hint(r.cid, "link_pending_redeem") }
+      if g == 2 { hint(r.cid, "link_revoked") }
+      if g == 3 { f.leaving(link_ui::Cmd::BringMyAi(r.cid, true)) }
+      debug_assert(events[events.length() - 1] is link_ui::ComputerEv::Stopped(_, link_ui::ComputerStop::RosterChanged), "explain the membership change")
+      debug_assert(!p.active(0L, 0L) && f.watch() is None, "cancel on this room's roster change")
+    }
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 6, "no result for a cancelled prompt")
+}
+
+test "computer: an expired unrelated AI requires a roster refresh, not a silent rotation" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(996, lin, [maya])
+  let (lid, other) = (ao_uuid(997), ao_uuid(998))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let keys = ao_ai_keys(other)
+  let before = clock_now_ms(w) - 5000L
+  ao_write(r, maya, maya.did, maya.sk_sign, 0L, "agent.admit", fn(p : RosterPayload) -> RosterPayload {
+    RosterPayload::{ ..p, link_id: other, pk_agent_sign: Some(keys.0), pk_agent_box: Some(keys.1), inviter_root_id: Some(maya.root), expires_at_ms: Some(before) }
+  })
+  ao_link(r, other, "active", "Temporary")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+    pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(2, r.cid, other))
+    debug_assert(events.length() == 2 && events[0] is link_ui::ComputerEv::Stopped(1, link_ui::ComputerStop::RosterChanged) &&
+      events[1] is link_ui::ComputerEv::Stopped(2, link_ui::ComputerStop::Expired), "explain whose deadline was reached")
+    let (_, roster) = ao_ok(fetch_channel_info_and_roster_native(w, cfg, r.cid))
+    debug_assert(roster.current_epoch == r.epoch[0] && roster.core_roster.find_agent(other) is Some(a) && !a.kicked, "no removal or epoch change")
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 0, "no offer")
+}
+
+test "computer: a transient read failure while confirming the room or its tail is reported as offline" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(999, lin, [maya])
+  let lid = ao_uuid(1000)
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let path = "/api/v1/channels/" + r.cid
+  for failed in [path, path + "/envelopes?after_seq=0"] {
+    let events : Array[link_ui::ComputerEv] = []
+    let seen = ao_look(w, lin, [lin, maya], [r], [], failing=[failed], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(r.cid, events, take)
+      pc_command(w, cfg, f, link_ui::ComputerCmd::Connect(1, r.cid, lid))
+      debug_assert(events.length() == 1 && events[0] is link_ui::ComputerEv::Stopped(1, link_ui::ComputerStop::Offline), "read failure")
+    }))
+    debug_assert(pc_posts(seen) == 0, "no attempt")
+  }
+}

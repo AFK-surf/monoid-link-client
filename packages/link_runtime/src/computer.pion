@@ -1,0 +1,378 @@
+// One volatile connection per standalone desktop runtime. No session, request, file or
+// reply belongs to the ordinary chat outbox, message cache or deferred event stream.
+import "link_core"
+import "link_ui"
+import "link_keystore"
+
+#derive(Eq)
+struct ComputerTarget {
+  account : Int
+  generation : Int
+  channel : String
+  agent : String
+}
+
+// All of these must still agree at consent and at send. In particular, neither the
+// display name nor sender_root_id on an agent envelope says whose AI it is.
+#derive(Eq)
+struct ComputerPin {
+  user : String
+  root : ImmBytes
+  device : String
+  device_sign : ImmBytes
+  device_box : ImmBytes
+  owner : ImmBytes
+  agent_sign : ImmBytes
+  agent_box : ImmBytes
+  head : ImmBytes
+  key_commit : ImmBytes
+  roster_seq : Int64
+  epoch : Int64
+}
+
+struct ComputerPoint {
+  seq : Int64
+  hash : ImmBytes
+}
+
+struct ComputerSession {
+  target : ComputerTarget
+  pin : ComputerPin
+  id : String
+  issued : Int64
+  expires : Int64
+  until_us : Int64
+  point : ComputerPoint
+}
+
+// Give the signed sender clock the same leeway as chat. Neither that leeway nor a
+// backwards clock adjustment buys the connection another millisecond on this device.
+fn ComputerSession::expired(self : ComputerSession, now : Int64) -> Bool {
+  now >= self.expires || clock_monotonic_us() >= self.until_us
+}
+
+fn ComputerSession::signed_during(self : ComputerSession, at : Int64, now : Int64) -> Bool {
+  !self.expired(now) && at >= self.issued - CLOCK_AHEAD_MS && said_at_native(at, now) > 0L
+}
+
+#derive(Eq)
+enum ComputerStep {
+  Asked
+  Checking
+  Ready
+  Sending
+}
+
+struct ComputerPending {
+  id : String
+  // Retain only the variant. The desktop holds the original, immutable action for this id.
+  action : link_core::ComputerAction
+  step : ComputerStep
+  permit : Option[link_ui::ComputerPermit]
+  sealed : String
+}
+
+fn ComputerPending::may_reply(self : ComputerPending, now : Int64) -> Bool {
+  // Before Ready the only possible responses are Failed and Declined.
+  match self.permit {
+    Some(p) => p.active(now, clock_monotonic_us())
+    None => true
+  }
+}
+
+struct ComputerSlot {
+  mut last : Int
+  mut target : Option[ComputerTarget]
+  mut session : Option[ComputerSession]
+  mut pending : Option[ComputerPending]
+  mut closing : Option[ComputerSession]
+  mut messages : Array[String]
+  mut requests : Array[String]
+}
+
+fn ComputerSlot::end_request(self : ComputerSlot) -> Unit {
+  // Cancel even when Ready or the file command already crossed a worker queue.
+  if self.pending is Some(p) && p.permit is Some(permit) { permit.cancelled.store(1) }
+  self.pending = None
+}
+
+fn ComputerSlot::clear(self : ComputerSlot) -> Unit {
+  self.end_request()
+  self.target = None
+  self.session = None
+  self.messages = []
+  self.requests = []
+}
+
+// A lock never covers a network or disk operation. Order for transitions and delivery
+// is the host account lock, the emit gate, this runtime's slot, then leaf locks.
+pub struct ComputerDesk {
+  enabled : Bool
+  host_account : Mutex[String]
+  gate : GenEmitGate
+  stopped : AtomicInt
+  conn : Mutex[ConnMachine]
+  here : HereState
+  wake : Channel[Int]
+  slot : Mutex[ComputerSlot]
+}
+
+fn computer_available(requested : Bool, embedded : Bool, platform : link_keystore::NativePlatform) -> Bool {
+  requested && !embedded && (platform == link_keystore::NativePlatform::NativeMacos || platform == link_keystore::NativePlatform::NativeWindows)
+}
+
+fn ComputerDesk::new(enabled : Bool, host_account : Mutex[String], gate : GenEmitGate, stopped : AtomicInt, conn : Mutex[ConnMachine], here : HereState, wake : Channel[Int]) -> ComputerDesk {
+  ComputerDesk::{
+    enabled, host_account, gate, stopped, conn, here, wake,
+    slot: Mutex::new(ComputerSlot::{ last: -1, target: None, session: None, pending: None, closing: None, messages: [], requests: [] }),
+  }
+}
+
+// Created inside each producer, with the account it actually read and its unwrapped emitter.
+pub struct ComputerFeed {
+  desk : ComputerDesk
+  account : Int
+  emit : (link_ui::Ev) -> Unit
+}
+
+fn ComputerDesk::feed(self : ComputerDesk, account : Int, emit : (link_ui::Ev) -> Unit) -> ComputerFeed {
+  ComputerFeed::{ desk: self, account, emit }
+}
+
+fn ComputerFeed::change(self : ComputerFeed, update : () -> Unit) -> Unit {
+  let d = self.desk
+  d.host_account.with_lock(fn(_sub : String) -> Unit {
+    d.gate.emit_mu.with_lock(fn(_u : Int) -> Unit {
+      if d.stopped.load() == 0 && d.gate.account_gen.load() == self.account { update() }
+    })
+  })
+}
+
+fn ComputerFeed::online(self : ComputerFeed) -> Bool {
+  let mut live = false
+  self.desk.conn.with_lock(fn(c : ConnMachine) -> Unit {
+    live = c.gen == self.account && c.ws_authed && c.sync_ok && !c.auth_rejected_synced
+  })
+  live
+}
+
+fn ComputerFeed::visible(self : ComputerFeed, channel : String) -> Bool {
+  let mut up = false
+  self.desk.here.mu.with_lock(fn(h : HereInner) -> Unit {
+    up = h.gen == self.account && h.chat_up == Some(channel) && !str_in_array(h.over_cids, channel)
+  })
+  up
+}
+
+fn ComputerSlot::stop(self : ComputerSlot, why : link_ui::ComputerStop) -> link_ui::Ev {
+  let g = self.last
+  self.clear()
+  link_ui::Ev::Computer(link_ui::ComputerEv::Stopped(g, why))
+}
+
+fn ComputerFeed::stop(self : ComputerFeed, target : ComputerTarget, why : link_ui::ComputerStop) -> Unit {
+  self.change(fn() -> Unit {
+    self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+      if slot.target == Some(target) { (self.emit)(slot.stop(why)) }
+    })
+  })
+}
+
+fn ComputerFeed::lost(self : ComputerFeed, channel : String, why : link_ui::ComputerStop) -> Unit {
+  if !self.desk.enabled { return () }
+  self.change(fn() -> Unit {
+    self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+      if slot.target is Some(t) && (channel == "" || channel == t.channel) {
+        (self.emit)(slot.stop(why))
+      }
+      if slot.closing is Some(s) && (channel == "" || channel == s.target.channel) { slot.closing = None }
+    })
+  })
+}
+
+fn ComputerFeed::invalid(self : ComputerFeed, t : ComputerTarget, session : Option[ComputerSession], now : Int64) -> Option[link_ui::ComputerStop] {
+  if session is Some(s) && s.expired(now) { return Some(link_ui::ComputerStop::Expired) }
+  if !self.online() { return Some(link_ui::ComputerStop::Offline) }
+  if !self.visible(t.channel) { return Some(link_ui::ComputerStop::ByMe) }
+  None
+}
+
+fn computer_uuid(id : String) -> Bool {
+  id.length() == 36 && link_core::uuid_to_bytes(id) is Ok(b) && !is_all_zero(b) && link_core::bytes_to_uuid(b) is Ok(s) && s == id
+}
+
+fn computer_box(world : World, session : ComputerSession, item : link_core::ComputerItem) -> Result[String, String] {
+  let text = match item {
+    link_core::ComputerItem::Offer => "已连接电脑，每次操作都需要本人同意。"
+    link_core::ComputerItem::Closed => "已断开电脑。"
+    _ => "已答复电脑操作请求。"
+  }
+  let seed = random_bytes_or_err(world, link_core::computer_random_len())?
+  let body = link_core::seal_computer_message(
+    session.target.channel, session.pin.device, session.target.agent, session.pin.agent_box.to_bytes(),
+    link_core::ComputerFrame::{ session_id: session.id, expires_at_ms: session.expires, item }, seed,
+    link_core::StructuredMessage::{ kind: link_core::MessageKind::Message, text, aside: None, person_name: None, agent_label: None },
+  )
+  wipe_bytes(seed)
+  of_core_native(body)
+}
+
+// Called on the router before anything can wait behind a sync or the ordinary send queue.
+// Stop revokes first. Only a ciphertext and the empty acknowledgement may survive dispatch.
+fn ComputerFeed::route(self : ComputerFeed, world : World, cmd : link_ui::ComputerCmd) -> Option[link_ui::Cmd] {
+  let mut next : Option[link_ui::Cmd] = None
+  let mut seal : Option[ComputerSession] = None
+  self.change(fn() -> Unit {
+    self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+      if !self.desk.enabled {
+        (self.emit)(cmd.unsupported())
+        return ()
+      }
+      if cmd is link_ui::ComputerCmd::Connect(g, cid, lid) {
+        if g <= slot.last { return () }
+        if slot.target is Some(_) { (self.emit)(slot.stop(link_ui::ComputerStop::ByMe)) }
+        slot.last = g
+        slot.closing = None
+        let t = ComputerTarget::{ account: self.account, generation: g, channel: cid, agent: lid }
+        slot.target = Some(t)
+        if !computer_uuid(cid) || !computer_uuid(lid) {
+          (self.emit)(slot.stop(link_ui::ComputerStop::Unavailable))
+        } else if self.invalid(t, slot.session, clock_now_ms(world)) is Some(why) {
+          (self.emit)(slot.stop(why))
+        } else {
+          next = Some(link_ui::Cmd::Computer(cmd))
+        }
+        return ()
+      }
+      let t = match slot.target { Some(t) => t; None => return () }
+      if t.generation != cmd.generation() || t.account != self.account { return () }
+      if cmd is link_ui::ComputerCmd::Stop(_) {
+        slot.closing = slot.session
+        (self.emit)(slot.stop(link_ui::ComputerStop::ByMe))
+        if slot.closing is Some(_) { next = Some(link_ui::Cmd::Computer(cmd)) }
+        return ()
+      }
+      if self.invalid(t, slot.session, clock_now_ms(world)) is Some(why) {
+        (self.emit)(slot.stop(why))
+        return ()
+      }
+      let session = match slot.session { Some(s) => s; None => return () }
+      let p = match slot.pending { Some(p) => p; None => return () }
+      match cmd {
+        link_ui::ComputerCmd::Allow(_, id) if id == p.id && p.step == ComputerStep::Asked => {
+          slot.pending = Some(ComputerPending::{ ..p, step: ComputerStep::Checking })
+          next = Some(link_ui::Cmd::Computer(cmd))
+        }
+        link_ui::ComputerCmd::Finish(_, id, reply) if id == p.id => {
+          // A picker can fail or be cancelled before any local action is authorized.
+          let no_data = reply is link_core::ComputerReply::Declined || reply is link_core::ComputerReply::Failed
+          if p.step != ComputerStep::Ready && !(p.step == ComputerStep::Asked && no_data) { return () }
+          if !p.may_reply(clock_now_ms(world)) {
+            (self.emit)(slot.stop(link_ui::ComputerStop::ByMe))
+            return ()
+          }
+          if !link_core::computer_reply_matches(p.action, reply) {
+            (self.emit)(slot.stop(link_ui::ComputerStop::Failed))
+            return ()
+          }
+          slot.pending = Some(ComputerPending::{ ..p, step: ComputerStep::Sending })
+          seal = Some(session)
+        }
+        _ => ()
+      }
+    })
+  })
+  // The router seals before enqueueing, without holding any lock through HPKE.
+  if seal is Some(s) && cmd is link_ui::ComputerCmd::Finish(g, id, reply) {
+    let boxed = computer_box(world, s, link_core::ComputerItem::Reply(id, reply))
+    self.change(fn() -> Unit {
+      self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+        if slot.target != Some(s.target) { return () }
+        if self.invalid(s.target, slot.session, clock_now_ms(world)) is Some(why) {
+          (self.emit)(slot.stop(why))
+          return ()
+        }
+        if slot.pending is Some(p) && p.id == id && p.step == ComputerStep::Sending {
+          match boxed {
+            Err(_) => (self.emit)(slot.stop(link_ui::ComputerStop::Failed))
+            Ok(sealed) => {
+              slot.pending = Some(ComputerPending::{ ..p, sealed })
+              let ack = match reply { link_core::ComputerReply::Text(_) => link_core::ComputerReply::Text(""); _ => reply }
+              next = Some(link_ui::Cmd::Computer(link_ui::ComputerCmd::Finish(g, id, ack)))
+            }
+          }
+        }
+      })
+    })
+  }
+  next
+}
+
+fn ComputerFeed::leaving(self : ComputerFeed, cmd : link_ui::Cmd) -> Unit {
+  if !self.desk.enabled { return () }
+  match cmd {
+    link_ui::Cmd::ChatUp(cid) => self.change(fn() -> Unit {
+      self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+        if slot.target is Some(t) && t.channel != cid { (self.emit)(slot.stop(link_ui::ComputerStop::ByMe)) }
+      })
+    })
+    link_ui::Cmd::DisconnectLink(cid, _) | link_ui::Cmd::RemovePerson(cid, _) | link_ui::Cmd::LeaveChat(cid) |
+    link_ui::Cmd::AdmitAgentLink(cid, _) | link_ui::Cmd::BringMyAi(cid, _) |
+    link_ui::Cmd::GoOn(cid) => self.lost(cid, link_ui::ComputerStop::RosterChanged)
+    link_ui::Cmd::SwitchAccount(_) | link_ui::Cmd::ClearLocalChats(_) | link_ui::Cmd::RegisterDeviceAgain |
+    link_ui::Cmd::RecoverIdentityAndHistory(_) | link_ui::Cmd::StartMonoidLogin | link_ui::Cmd::ExchangeMonoidIdentity(_, _) |
+    link_ui::Cmd::ExchangeMonoidIdentityFor(_, _, _) | link_ui::Cmd::RegisterAccount(_, _) | link_ui::Cmd::LoginAccount(_, _) |
+    link_ui::Cmd::RegisterWithHandle(_, _, _, _) | link_ui::Cmd::LoginWithHandle(_, _) |
+    link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) | link_ui::Cmd::StartChatLinkOnly(_, _, _) |
+    link_ui::Cmd::PreviewLink(_, _) | link_ui::Cmd::OpenLink(_) | link_ui::Cmd::EnterByLink => self.lost("", link_ui::ComputerStop::ByMe)
+    _ => ()
+  }
+}
+
+fn ComputerSlot::discard(self : ComputerSlot) -> Unit {
+  self.clear()
+  self.closing = None
+}
+
+// Unlike the chat's connection indicator a permit has no offline grace period.
+fn ComputerDesk::connection_input(self : ComputerDesk, input : ConnInput, emit : (link_ui::Ev) -> Unit) -> Unit {
+  if !self.enabled { return () }
+  match input {
+    ConnInput::WsDropped(g, _) | ConnInput::WsAuthRejected(g) | ConnInput::SyncNetworkFailed(g, _) => {
+      self.feed(g, emit).lost("", link_ui::ComputerStop::Offline)
+      let _ = self.wake.try_send(1)
+    }
+    _ => ()
+  }
+}
+
+// The normal connection grace timer is idle while online. Wake it on Connected
+// and arm it only until the session expires, including when chat traffic is silent.
+fn ComputerFeed::remaining(self : ComputerFeed, now : Int64) -> Int64 {
+  if !self.desk.enabled { return 0L }
+  let mut delay = 0L
+  self.change(fn() -> Unit {
+    self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+      if slot.session is Some(s) {
+        if s.target.account != self.account {
+          slot.clear()
+        } else if self.invalid(s.target, Some(s), now) is Some(why) {
+          (self.emit)(slot.stop(why))
+        } else {
+          let remaining = (s.until_us - clock_monotonic_us() + 999L) / 1000L
+          delay = if remaining < 1L { 1L } else if remaining < s.expires - now { remaining } else { s.expires - now }
+        }
+      }
+    })
+  })
+  delay
+}
+
+// A disconnect or a new offer wakes this wait. Closing the channel on
+// shutdown also interrupts it, even just after a thirty-minute offer.
+fn ComputerFeed::wait_for_expiry(self : ComputerFeed, now : Int64) -> Bool {
+  let remaining = self.remaining(now)
+  if remaining <= 0L { return false }
+  let _ = self.desk.wake.recv_timeout(remaining)
+  true
+}

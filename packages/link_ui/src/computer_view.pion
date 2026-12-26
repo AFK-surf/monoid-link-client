@@ -1,0 +1,257 @@
+// Only the dedicated controls here can act on a request. In particular, no
+// message renderer or chat composer is used to preview a file.
+import "desktop_tokens"
+import "desktop_ui"
+import "hostapi"
+import "link_core"
+import "link_model" as model
+import "signals"
+import "text"
+import "view"
+
+/// Keep the signed identity apart from the untrusted label. Disambiguate
+/// matching suffixes too, without assigning numbers by position in the list.
+fn computer_suffix(target : ComputerTarget, others : ImmArray[ComputerTarget]) -> String {
+  let id = target.link
+  let mut from = (id.length() - 8).max(0)
+  for other in others {
+    if other.link == id { continue }
+    while from > 0 && other.link.ends_with(id.slice(from, id.length())) { from = from - 1 }
+  }
+  id.slice(from, id.length()).to_string()
+}
+
+fn computer_who(mine : Bool, suffix : String) -> String {
+  let role = if mine { computer_mine() } else { say_their_ai() }
+  "\{role}  #\{suffix}"
+}
+
+fn computer_person(at : view::View, who : String, name : String) -> Unit {
+  desktop_ui::Label(at, text=fn() { who }, weight=desktop_tokens::w_semibold, lines=.Wrap)
+  if name != "" { desktop_ui::Label(at, text=fn() { name }, ink=.Secondary, lines=.Wrap) }
+}
+
+/// Invar's native shaper takes at most 8192 clusters per call. One plain
+/// paragraph can contain several separately shaped runs. Bound each by
+/// bytes, never cut a grapheme (including CRLF), and insert no line breaks.
+fn computer_runs(raw : String) -> Option[Array[text::Run]] {
+  let limit = 8192
+  if raw.length() <= limit { return Some([text::span(raw)]) }
+  let runs : Array[text::Run] = []
+  let mut start = 0
+  let mut prev = 0
+  for end in text::graphemes_utf8(raw) {
+    if end - prev > limit { return None }
+    if end - start > limit {
+      runs.push(text::span(raw.slice(start, prev).to_string()))
+      start = prev
+    }
+    prev = end
+  }
+  if prev != raw.length() { return None }
+  runs.push(text::span(raw.slice(start, prev).to_string()))
+  Some(runs)
+}
+
+fn computer_reviewable(raw : String) -> Bool {
+  link_core::valid_computer_text(raw) && computer_runs(raw) is Some(_)
+}
+
+fn computer_plain(at : view::View, raw : String, runs : Array[text::Run]) -> Unit {
+  desktop_ui::Surface(at, kind=.Well, children=fn(well : view::View) {
+    let pad = desktop_tokens::sp_12
+    well.fills_across(true).padding((pad, pad, pad, pad)).shrink(0.0)
+    if raw == "" {
+      desktop_ui::Label(well, text=computer_empty_file, ink=.Secondary, lines=.Wrap)
+      return ()
+    }
+    desktop_ui::reads_as_written(well, fn() { desktop_ui::direction_of_words(raw) })
+    if runs.length() == 1 {
+      desktop_ui::Label(well, text=fn() { raw }, lines=.Wrap, cut=false, balance=false).fills_across(true).shrink(0.0)
+      return ()
+    }
+    // As with the chat's words_runs, all runs share one layout. No link
+    // detection, copy menu or Markdown interpretation in this review.
+    well.box(fn(v : view::View) {
+      let body = desktop_tokens::TextStyle::Body
+      let look = fn() {
+        let th = desktop_tokens::theme(v)
+        view::WordsLook::of(body.size(), line=th.preset.leading.line_of(body.line(), body.size()),
+          weight=th.words_weight(body), tracking=view::Spacing::Ems(body.tracking_in(th.face_of(body))), wrap=true)
+      }
+      v.fills_across(true).min_width(0.0).shrink(0.0)
+        .words_runs(view::Live::Is(runs), look=signals::untracked(look))
+        .words_look(view::Live::By(look)).ink(fn() { desktop_ui::ink_on(v, .Primary) })
+        .says(view::Live::Is(Some(view::said(view::Role::Text, label=raw))))
+    })
+  })
+}
+
+fn Computer::choose(self : Computer, room : String) -> Unit {
+  if (self.room)() != room || self.session.untracked() is Some(_) { return () }
+  if !computer_online(self.flow.page.told.v) { (self.flow.say)(computer_stopped(.Offline)); return () }
+  self.dialog.show(title=computer_choose, message=computer_explain, actions=[], body=fn(at : view::View) {
+    at.shrink(0.0)
+    at.switch_by(fn() {
+      let cur = self.flow.page.now()
+      (computer_targets(cur, room, self.now()).to_imm(), model::room_link_waits(cur, room))
+    }, fn(list : view::View, key : (ImmArray[ComputerTarget], Bool)) {
+      list.fills_across(true).gap(desktop_tokens::sp_12)
+      if key.0.length() == 0 {
+        desktop_ui::Label(list, text=computer_empty, weight=desktop_tokens::w_semibold, lines=.Wrap)
+        desktop_ui::Button(list, label=if self.flow.copy_ai_mode() { intro_copy_ai } else { say_bring_ai }, icon="plus", fill=true,
+          on_press=fn() {
+            self.dialog.close()
+            if (self.room)() == room { self.flow.press_on_line(CardOf::Chat(room)) }
+          })
+        if key.1 {
+          desktop_ui::Button(list, label=intro_invite_next, kind=.Outline, fill=true,
+            on_press=fn() {
+              self.dialog.close()
+              if (self.room)() == room && model::room_link_waits(self.flow.page.told.v, room) { self.flow.bring_them(CardOf::Chat(room)) }
+            })
+        }
+        return ()
+      }
+      for target in key.0 {
+        let who = computer_who(target.mine, computer_suffix(target, key.0))
+        list.box(fn(row : view::View) {
+          row.row(true).gap(desktop_tokens::sp_12).fills_across(true).lines_up(view::Along::Middle)
+          row.box(fn(info : view::View) {
+            info.grow(1.0).shrink(1.0).min_width(0.0).gap(desktop_tokens::sp_2)
+            computer_person(info, who, target.name)
+          })
+          desktop_ui::Button(row, label=computer_join, kind=.Outline,
+            said_by=fn() { said_beside(computer_join(), said_beside(who, target.name)) },
+            on_press=fn() {
+              self.dialog.close()
+              self.connect(room, target)
+            }).shrink(0.0)
+        })
+      }
+    })
+  })
+}
+
+/// Captured by the review buttons, not looked up by which row happens to be
+/// visible on a later press. Closing or pressing Escape never grants access.
+fn Computer::review(self : Computer, gen : Int, id : String, what : ComputerReview) -> Unit {
+  guard self.pending(gen, id, .Review(what)) is Some((s, r)) else { return () }
+  let mine = s.target.mine
+  let (title, message, yes) = match r.action {
+    .ReadText if what == .Preview => (computer_preview, fn() { computer_private(mine) }, fn() { computer_send(mine) })
+    .ReadText => (computer_read, computer_read_info, computer_pick)
+    .SaveText(_, _) if what is .BadName(_) => (computer_save, computer_bad_name, computer_choose_again)
+    .SaveText(_, _) if what is .NewLocation(_) => (computer_save, computer_save_failed, computer_choose_again)
+    .SaveText(_, _) => (computer_save, computer_save_info, computer_save_as)
+    .CopyText(_) => (computer_copy, computer_copy_info, computer_copy_once)
+  }
+  let raw = match r.action {
+    .ReadText => r.preview
+    .SaveText(_, value) | .CopyText(value) => value
+  }
+  guard computer_runs(raw) is Some(runs) else { self.fail(s, r, computer_invalid()); return () }
+  let name = s.target.name
+  let who = computer_who(s.target.mine, s.suffix)
+  self.dialog.show(title~, message~, body=fn(at : view::View) {
+    at.fills_across(true).gap(desktop_tokens::sp_8).shrink(0.0)
+    computer_person(at, who, name)
+    if r.action is .SaveText(filename, _) {
+      desktop_ui::Label(at, text=fn() { filename }, lines=.Wrap)
+    }
+    if !(r.action is .ReadText) || what == .Preview { computer_plain(at, raw, runs) }
+  }, actions=[
+    desktop_ui::DialogAction::new(computer_decline, on_press=fn() { self.decide(gen, id, what, false) }),
+    desktop_ui::DialogAction::new(yes, on_press=fn() { self.decide(gen, id, what, true) }, kind=.Primary),
+  ])
+}
+
+/// Show the exact text that was saved here. Revealing a file does not read
+/// it again or open it in any external application.
+fn Computer::document(self : Computer, gen : Int) -> Unit {
+  guard self.live(gen) is Some(s) && s.saved is Some((path, text)) else { return () }
+  guard computer_runs(text) is Some(runs) else { (self.flow.say)(computer_invalid()); return () }
+  self.dialog.show(title=computer_open, body=fn(at : view::View) {
+    at.fills_across(true).gap(desktop_tokens::sp_8).shrink(0.0)
+    desktop_ui::Label(at, text=fn() { computer_leaf(path) }, weight=desktop_tokens::w_semibold, lines=.Wrap)
+    computer_plain(at, text, runs)
+  }, actions=[
+    desktop_ui::DialogAction::new(say_close, on_press=fn() { () }),
+    desktop_ui::DialogAction::new(computer_reveal, kind=.Primary, on_press=fn() {
+      if self.live(gen) is Some(cur) && cur.saved == Some((path, text)) && !hostapi::reveal_file(path) {
+        (self.flow.say)(computer_reveal_failed())
+      }
+    }),
+  ])
+}
+
+#derive(Eq)
+struct ComputerBar {
+  generation : Int
+  who : String
+  name : String
+  expires : Int64
+  connected : Bool
+  request : Option[(String, ComputerStep)]
+  saved : Bool
+}
+
+fn Computer::bar(self : Computer, board : view::View, room : () -> String) -> Unit {
+  board.switch_by(fn() -> (String, Option[ComputerBar]) {
+    let id = room()
+    if self.session.get() is Some(s) && s.room == id {
+      return (id, Some(ComputerBar::{
+        generation: s.generation, who: computer_who(s.target.mine, s.suffix), name: s.target.name,
+        expires: s.expires, connected: s.connected,
+        request: match s.request { Some(r) => Some((r.id, r.step)); None => None },
+        saved: s.saved is Some(_),
+      }))
+    }
+    if computer_room(self.flow.page.now(), id, self.now()) is None { return ("", None) }
+    (id, None)
+  }, fn(at : view::View, key : (String, Option[ComputerBar])) {
+    if key.0 == "" { return () }
+    round_buttons(at, true)
+    centred(at, board_text_max, fn(row : view::View) {
+      let gap = desktop_tokens::sp_8
+      row.row(true).wraps(gap).lines_up(view::Along::Middle).gap(gap).padding((gap, 0.0, gap, gap))
+      guard key.1 is Some(bar) else {
+        row.lies_along(view::Lies::Middle)
+        desktop_ui::Button(row, label=computer_connect, kind=.Ghost, size=.S, icon="monitor",
+          on_press=fn() { self.choose(key.0) })
+        return ()
+      }
+      let gen = bar.generation
+      row.box(fn(info : view::View) {
+        info.row(true).lines_up(view::Along::Middle).gap(gap).grow(1.0).shrink(1.0).min_width(0.0)
+        desktop_ui::Glyph(info, name="monitor", size=desktop_tokens::g_20, style=.Invar,
+          ink=if bar.connected { .Positive } else { .Secondary }).shrink(0.0)
+        info.box(fn(status : view::View) {
+          status.grow(1.0).shrink(1.0).min_width(0.0).gap(desktop_tokens::sp_2)
+          desktop_ui::Label(status, text=fn() {
+            if bar.connected { computer_until(self.flow.page.time_of(bar.expires)) } else { computer_connecting() }
+          }, weight=desktop_tokens::w_semibold, lines=.Wrap)
+          desktop_ui::Label(status, text=fn() { said_beside(bar.who, bar.name) }, ink=.Secondary, lines=.Wrap)
+        })
+      })
+      if bar.saved {
+        desktop_ui::Button(row, label=computer_open, kind=.Ghost, size=.S, on_press=fn() { self.document(gen) })
+      }
+      if bar.request is Some((id, step)) {
+        if step is .Review(what) {
+          let label = match what {
+            .Action => computer_view
+            .Preview => computer_preview
+            .BadName(_) | .NewLocation(_) => computer_save
+          }
+          desktop_ui::Button(row, label~, size=.S, on_press=fn() { self.review(gen, id, what) })
+        } else {
+          desktop_ui::Label(row, text=computer_busy, ink=.Secondary)
+        }
+      }
+      desktop_ui::Button(row, label=computer_disconnect, kind=.Outline, size=.S, on_press=fn() {
+        if self.session.untracked() is Some(current) && current.generation == gen { self.stop(disconnect=true) }
+      })
+    })
+  }, contents=true)
+}

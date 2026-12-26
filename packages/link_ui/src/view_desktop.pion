@@ -6,6 +6,7 @@
 
 import "desktop_tokens"
 import "desktop_ui"
+import "hostapi"
 import "link_model" as model
 import "motion"
 import "signals"
@@ -411,7 +412,7 @@ fn desktop_dialog_overlay(
               on_press=fn() {
                 if clear_busy.untracked() { return () }
                 clear_busy.set(true)
-                worker.send(model::Cmd::ClearLocalChats(false))
+                (page.does.v)(model::Cmd::ClearLocalChats(false))
               },
             )
           }, contents=true)
@@ -431,7 +432,7 @@ fn desktop_dialog_overlay(
                 let done = sheet_ask_done(page.shown.v, active_sheet)
                 on_close()
                 match done {
-                  Some(cmd) => worker.send(cmd)
+                  Some(cmd) => (page.does.v)(cmd)
                   None => ()
                 }
               },
@@ -456,7 +457,7 @@ fn desktop_dialog_overlay(
                 on_press=fn() {
                   if clear_busy.untracked() { return () }
                   clear_busy.set(true)
-                  worker.send(model::Cmd::ClearLocalChats(true))
+                  (page.does.v)(model::Cmd::ClearLocalChats(true))
                 },
               )
             }
@@ -468,7 +469,7 @@ fn desktop_dialog_overlay(
               on_press=fn() {
                 if clear_busy.untracked() { return () }
                 clear_busy.set(true)
-                worker.send(model::Cmd::ClearLocalChats(partial))
+                (page.does.v)(model::Cmd::ClearLocalChats(partial))
               },
             )
           })
@@ -611,6 +612,8 @@ pub fn build_desktop_view(
   initial_recovery_code~ : String = "",
   initial_login_busy~ : Bool = false,
   initial_login_err~ : model::Notice = model::Notice::Nothing,
+  computer_enabled~ : Bool = false,
+  computer_files? : ui::Worker[ComputerFileCmd, ComputerFileEv],
 ) -> Unit {
   let _ = font_scale
   let embedded = match plugin_host {
@@ -655,11 +658,16 @@ pub fn build_desktop_view(
     Some(f) => f()
     None => init_snap0.now_ms
   }
-  let page = Page::new(if init_now > 0L { model::UiSnapshot::{ ..init_snap0, now_ms: init_now } } else { init_snap0 })
+  let local_files = match computer_files {
+    Some(files) if computer_enabled && !embedded && plugin_host is Some(h) && h.link_station is None &&
+      computer_desktop(init_snap0) => Some(files)
+    _ => None
+  }
+  let page = Page::new(if init_now > 0L { model::UiSnapshot::{ ..init_snap0, now_ms: init_now } } else { init_snap0 },
+    computer_enabled=local_files is Some(_))
   page.root.v = Some(root)
   page.keep_day(root)
   page.follow_host(root, plugin_host)
-  page.does.v = fn(cmd : model::Cmd) -> Unit { worker.send(cmd) }
   let clock_ms = signals::signal(init_now)
   let own_window = match plugin_host { Some(h) => h.own_window; None => None }
   // (the window was closed and is open again: where it was left)
@@ -807,6 +815,30 @@ pub fn build_desktop_view(
   drafts.follow(root, writes_in)
   // (what somebody opens by a link stands before the chat: that one is not looked at)
   let visible_room = fn() -> String { if flow.joining() { "" } else { room_now() } }
+  let computer = match local_files {
+    Some(files) => Some(Computer::new(root, flow, visible_room, files))
+    None => None
+  }
+  if computer is Some(c) {
+    // A connection lets the AI ask. Its owner still needs to give it a task.
+    // Withdraw just this hint if the first request arrives before it fades.
+    let hint = signals::ref_new(-1)
+    root.reacts(fn() -> Option[(Int, Bool)] {
+      guard c.session.get() is Some(s) && s.connected && s.seen.length() == 0 else { return None }
+      Some((s.generation, s.target.mine))
+    }, fn(target) {
+      if target is Some((_, mine)) {
+        show_notice(computer_next(mine))
+        hint.v = notice_seq.untracked()
+      } else if notice_seq.untracked() == hint.v {
+        show_notice("")
+      }
+    })
+  }
+  page.does.v = fn(cmd : model::Cmd) -> Unit {
+    if computer is Some(c) { c.before(cmd) }
+    worker.send(cmd)
+  }
   root.reacts(visible_room, fn(up : String) {
     activity.seen(up)
     worker.send(model::Cmd::ChatUp(up))
@@ -879,6 +911,7 @@ pub fn build_desktop_view(
 
   let on_handle_ev = fn(ev : model::Ev) -> Unit {
     match ev {
+      model::Ev::Computer(event) => if computer is Some(c) { c.hear(event) }
       model::Ev::StatusNotice(what) => if !page.is_said_there(what) { show_notice(what.words()) }
       model::Ev::CopyToClipboard(txt) => on_copy(txt)
       model::Ev::OpenUrl(url) => {
@@ -1264,7 +1297,16 @@ pub fn build_desktop_view(
     }
   }
 
-  worker.bind(flow.with_preview(on_handle_ev))
+  match computer {
+    Some(c) => {
+      worker.bind_in(root, flow.with_preview(fn(ev : model::Ev) {
+        on_handle_ev(ev)
+        c.changed(ev)
+      }))
+      c.files.bind_in(root, fn(ev : ComputerFileEv) { c.file_event(ev) })
+    }
+    None => worker.bind(flow.with_preview(on_handle_ev))
+  }
   if embedded && !page.told.v.onboarding.account_signed_in && initial_login_err == model::Notice::Nothing {
     worker.send(model::Cmd::PrepareMonoidIdentityNonce)
   }
@@ -1375,7 +1417,8 @@ pub fn build_desktop_view(
           split.reacts(fn() { page.now().onboarding.channels.length() > 0 }, fn(any : Bool) { rooms.set(any) })
           let has_rooms = fn() { rooms.get() }
           let reveal = desktop_list_reveal(split, flow, has_rooms)
-          let standalone = !embedded && own_window is None && plugin_host is Some(_) && !model::is_web_client(cur)
+          // Window chrome and saved drafts are independent of who handles invitations.
+          let standalone = !embedded && plugin_host is Some(_) && !model::is_web_client(cur) && (own_window is None || flow.copy_ai_mode())
           desktop_main_pane(split, page.wide, fn(main_pane : view::View) -> Unit {
             let _ = main_pane.lends(has_list, fn() { true })
             let _ = main_pane.box(fn(content_pane : view::View) -> Unit {
@@ -1405,6 +1448,7 @@ pub fn build_desktop_view(
                     },
                     fn(cid : String) { worker.send(model::Cmd::GoOn(cid)) },
                     fn(url : String) { flow.open_message_link(url) },
+                    computer,
                   )
                   desk_invite(pane, flow, of)
                 },
@@ -1525,6 +1569,7 @@ pub fn build_desktop_view(
         )
       },
     )
+    if computer is Some(c) { desktop_ui::Dialog(shell, host=c.dialog) }
     said_briefly(shell, true, fn() { notice.get() }, fn(wide : Double) {
       let inset = desk_inset(shell.window_w())
       let host = match page.window_keys.v { Some(keys) => keys().left; None => 0.0 }
@@ -1533,4 +1578,10 @@ pub fn build_desktop_view(
       page.brief_place(shell, wide, (inset, inset), TOP_MIDDLE, (host.max(inset) - inset + left, right))
     })
   })
+  // On macOS closing a standalone window can hide it without unmounting.
+  // Losing focus to the system's file panel, on the other hand, is normal.
+  if computer is Some(c) {
+    hostapi::set_window_close(fn() { c.stop(); true })
+    root.owns(fn() { hostapi::set_window_close(fn() { true }) })
+  }
 }
