@@ -18,6 +18,7 @@ pub enum RosterChangeKind {
   RemoveAi(String)
   WithdrawInvite(String)
   RemovePerson(String, Bytes)
+  EpochRotate
 }
 
 pub struct MsgAttribution {
@@ -884,6 +885,12 @@ pub fn build_signed_roster_change(
       root,
       "",
     )
+    RosterChangeKind::EpochRotate => (
+      link_core::RosterEntryKind::EpochRotate,
+      base,
+      Bytes::new(0),
+      "",
+    )
   }
   let unsigned = link_core::RosterEntry::{
     channel_id,
@@ -1601,4 +1608,684 @@ pub fn find_member_join_epoch(
     }
   }
   latest
+}
+
+// ---- Keychain freshness, persistent anti-rollback, post-revoke rotation, and claim guard ----
+
+pub let KEYCHAIN_ALERT_PREFIX : String = "KEYCHAIN_ALERT:"
+pub let KEYCHAIN_FETCH_FAILED_PREFIX : String = "KEYCHAIN_FETCH_FAILED:"
+pub let STALE_KEYCHAIN_PREFIX : String = "STALE_KEYCHAIN:"
+
+pub fn is_keychain_alert(msg : String) -> Bool {
+  let n = KEYCHAIN_ALERT_PREFIX.length()
+  msg.length() >= n && msg.slice(0, n) == KEYCHAIN_ALERT_PREFIX
+}
+
+pub fn is_stale_keychain_err(msg : String) -> Bool {
+  let n = STALE_KEYCHAIN_PREFIX.length()
+  msg.length() >= n && msg.slice(0, n) == STALE_KEYCHAIN_PREFIX
+}
+
+pub fn is_transient_keychain_http_status(status : Int) -> Bool {
+  status == 0 || status == 401 || status == 408 || status == 429 || status >= 500
+}
+
+pub fn keychain_fetch_failed_msg(uid : String, status : Int) -> String {
+  KEYCHAIN_FETCH_FAILED_PREFIX + " failed to fetch keychain for " + uid + " (HTTP " + status.to_string() + ")"
+}
+
+pub fn parse_person_entries_b64(arr : Array[String]) -> Result[Array[link_core::PersonKeyChainEntry], String] {
+  let out : Array[link_core::PersonKeyChainEntry] = []
+  for b64 in arr {
+    if b64 == "" {
+      return Err(KEYCHAIN_ALERT_PREFIX + " missing keychain entry_b64")
+    }
+    let raw = b64u_dec(b64)?
+    out.push(core_err(link_core::person_entry_from_cbor_bytes(raw))?)
+  }
+  Ok(out)
+}
+
+pub fn parse_person_entries_json(arr : Array[json::Json]) -> Result[Array[link_core::PersonKeyChainEntry], String] {
+  let out : Array[link_core::PersonKeyChainEntry] = []
+  for ej in arr {
+    let b64 = ej.get_str("entry_b64").unwrap_or("")
+    let raw = b64u_dec(b64)?
+    out.push(core_err(link_core::person_entry_from_cbor_bytes(raw))?)
+  }
+  Ok(out)
+}
+
+fn find_person_entry_by_seq(entries : Array[link_core::PersonKeyChainEntry], seq : Int64) -> Option[link_core::PersonKeyChainEntry] {
+  for e in entries {
+    if e.seq == seq {
+      return Some(e)
+    }
+  }
+  None
+}
+
+pub fn lookup_observed_kc_seq(seqs : Array[(Bytes, Int64)], root_id : Bytes) -> Option[Int64] {
+  if root_id.length() != 32 {
+    return None
+  }
+  for p in seqs {
+    if p.0.length() == 32 && link_core::ct_bytes_eq(p.0, root_id) {
+      return Some(p.1)
+    }
+  }
+  None
+}
+
+pub fn merge_observed_kc_seq(seqs : Array[(Bytes, Int64)], root_id : Bytes, kc_seq : Int64) -> Unit {
+  if root_id.length() != 32 || kc_seq < 0L {
+    return ()
+  }
+  for i in 0..<seqs.length() {
+    if seqs[i].0.length() == 32 && link_core::ct_bytes_eq(seqs[i].0, root_id) {
+      if kc_seq > seqs[i].1 {
+        seqs[i] = (seqs[i].0, kc_seq)
+      }
+      return ()
+    }
+  }
+  seqs.push((root_id, kc_seq))
+}
+
+/// Collects the highest `actor_keychain_seq` observed per `actor_root_id` across
+/// an optional previously verified roster and raw server-supplied roster entries.
+pub fn observed_roster_kc_seqs_from_json(
+  entries_json : Array[json::Json],
+  prior : Option[link_core::RosterState],
+) -> Array[(Bytes, Int64)] {
+  let out : Array[(Bytes, Int64)] = []
+  match prior {
+    Some(rs) => {
+      for p in rs.member_keychain_seqs {
+        merge_observed_kc_seq(out, p.0, p.1)
+      }
+    }
+    None => ()
+  }
+  for ej in entries_json {
+    let raw = match base64::url_decode_no_pad(ej.get_str("entry_b64").unwrap_or("")) {
+      Ok(b) => b
+      Err(_) => continue
+    }
+    let e = match link_core::roster_entry_from_cbor_bytes(raw) {
+      Ok(v) => v
+      Err(_) => continue
+    }
+    if e.actor_kind is link_core::RosterActorKind::Device {
+      merge_observed_kc_seq(out, e.actor_root_id, e.actor_keychain_seq)
+    }
+  }
+  out
+}
+
+pub fn lookup_expected_root(roots : Array[(String, Bytes)], uid : String) -> Bytes {
+  if uid == "" {
+    return Bytes::new(0)
+  }
+  for p in roots {
+    if p.0 == uid && p.1.length() == 32 {
+      return p.1
+    }
+  }
+  Bytes::new(0)
+}
+
+fn push_expected_root(out : Array[(String, Bytes)], uid : String, root : Bytes) -> Unit {
+  if uid == "" || root.length() != 32 {
+    return ()
+  }
+  for p in out {
+    if p.0 == uid {
+      return ()
+    }
+  }
+  out.push((uid, root))
+}
+
+pub fn collect_expected_member_roots(
+  st : WebState,
+  peer_uid : String,
+  peer_root_b64 : String,
+  prior : Option[link_core::RosterState],
+) -> Array[(String, Bytes)] {
+  let out : Array[(String, Bytes)] = []
+  push_expected_root(out, st.user_id, b64u_or_empty(st.root_id_b64))
+  push_expected_root(out, peer_uid, b64u_or_empty(peer_root_b64))
+  match prior {
+    Some(rs) => {
+      for h in rs.member_history {
+        push_expected_root(out, h.user_id, h.root_id)
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+/// Returns the effective persisted `(seq, head_hash_b64)` floor for `root_id`,
+/// falling back to `WebState.keychain_head_*` for upgraded `v3` states that lack
+/// a `known_chains` entry for our own identity root.
+pub fn effective_known_chain(st : WebState, root_id : Bytes) -> Option[(Int64, String)] {
+  if root_id.length() != 32 {
+    return None
+  }
+  let root_b64 = b64u(root_id)
+  let mut best = st.known_chain(root_b64)
+  if st.root_id_b64 != "" && st.root_id_b64 == root_b64 && st.keychain_head_seq >= 0L && st.keychain_head_hash_b64 != "" {
+    match best {
+      None => best = Some((st.keychain_head_seq, st.keychain_head_hash_b64))
+      Some((known_seq, _)) => {
+        if st.keychain_head_seq > known_seq {
+          best = Some((st.keychain_head_seq, st.keychain_head_hash_b64))
+        }
+      }
+    }
+  }
+  best
+}
+
+fn check_single_chain_floor(
+  label : String,
+  known_seq : Int64,
+  known_hash_b64 : String,
+  fetched : link_core::PersonChainState,
+  fetched_entries : Array[link_core::PersonKeyChainEntry],
+) -> Result[Unit, String] {
+  if fetched.head_seq < known_seq {
+    return Err(KEYCHAIN_ALERT_PREFIX + " " + label + " rollback: fetched seq " +
+      fetched.head_seq.to_string() + " < known seq " + known_seq.to_string())
+  }
+  let fetched_head_b64 = b64u(fetched.head_hash)
+  if fetched.head_seq == known_seq {
+    if known_hash_b64 != "" && fetched_head_b64 != known_hash_b64 {
+      return Err(KEYCHAIN_ALERT_PREFIX + " " + label + " fork: head_hash mismatch at seq " + known_seq.to_string())
+    }
+    return Ok(())
+  }
+  if known_seq >= 0L && known_hash_b64 != "" && fetched_entries.length() > 0 {
+    match find_person_entry_by_seq(fetched_entries, known_seq) {
+      Some(e) => {
+        let h = core_err(link_core::person_entry_hash(e))?
+        if b64u(h) != known_hash_b64 {
+          return Err(KEYCHAIN_ALERT_PREFIX + " " + label + " fork: history diverged at seq " + known_seq.to_string())
+        }
+      }
+      None => {
+        return Err(KEYCHAIN_ALERT_PREFIX + " " + label + " fork: missing entry at known seq " + known_seq.to_string())
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Pure freshness & anti-rollback gate for a freshly verified Personal Key Chain.
+/// Enforces:
+/// - `fetched.head_seq >= known_seq` (same `seq` must match `head_hash`, longer chain must match entry hash at `known_seq`), and
+/// - `fetched.head_seq >= observed_roster_kc_seq` (must not freeze behind roster-observed `actor_keychain_seq`).
+pub fn check_keychain_freshness(
+  known : Option[(Int64, String)],
+  observed_roster_kc_seq : Option[Int64],
+  fetched : link_core::PersonChainState,
+  fetched_entries : Array[link_core::PersonKeyChainEntry],
+) -> Result[KnownChainWatermark, String] {
+  if fetched.root_id.length() != 32 || fetched.head_hash.length() != 32 || fetched.head_seq < 0L {
+    return Err(KEYCHAIN_ALERT_PREFIX + " invalid fetched keychain head")
+  }
+  match known {
+    Some((known_seq, known_hash_b64)) => {
+      check_single_chain_floor("keychain", known_seq, known_hash_b64, fetched, fetched_entries)?
+    }
+    None => ()
+  }
+  match observed_roster_kc_seq {
+    Some(obs_seq) => {
+      if fetched.head_seq < obs_seq {
+        return Err(KEYCHAIN_ALERT_PREFIX + " frozen keychain: fetched seq " +
+          fetched.head_seq.to_string() + " < roster observed seq " + obs_seq.to_string())
+      }
+    }
+    None => ()
+  }
+  Ok(KnownChainWatermark::{
+    root_id_b64: b64u(fetched.root_id),
+    head_seq: fetched.head_seq,
+    head_hash_b64: b64u(fetched.head_hash),
+  })
+}
+
+pub fn is_device_active_on_chain(chain : link_core::PersonChainState, device_id : String) -> Bool {
+  if device_id == "" {
+    return false
+  }
+  match chain.find_device(device_id) {
+    Some(ds) => !ds.revoked
+    None => false
+  }
+}
+
+/// Returns true when `device_id` is the sole active (non-revoked) device on `chain`.
+///
+/// NOTE: Today web discards recovery keys immediately after genesis, so only an active
+/// device can extend the Personal Key Chain. Once passkeys or user-held recovery keys
+/// are supported, this check must also require that no recovery key / passkey can
+/// advance the chain before skipping a remote fetch of `my_chain`.
+pub fn is_sole_active_device(chain : link_core::PersonChainState, device_id : String) -> Bool {
+  if device_id == "" {
+    return false
+  }
+  let active = chain.active_devices()
+  active.length() == 1 && active[0].device_id == device_id
+}
+
+pub fn has_multiple_active_devices(chain : link_core::PersonChainState) -> Bool {
+  chain.active_devices().length() >= 2
+}
+
+/// Returns true when a write path can safely reuse local `my_chain` without a remote GET:
+/// this device is the sole active device on `local_chain`, `local_chain` matches `st.root_id_b64`,
+/// and `local_chain` already satisfies persisted `known_chains` and roster-observed `actor_keychain_seq`.
+///
+/// NOTE: See `is_sole_active_device` — once passkeys or user-held recovery keys exist,
+/// add that condition here as well.
+pub fn can_skip_own_keychain_fetch(
+  st : WebState,
+  local_chain : link_core::PersonChainState,
+  local_entries : Array[link_core::PersonKeyChainEntry],
+  my_device_id : String,
+  observed_kc_seqs : Array[(Bytes, Int64)],
+) -> Bool {
+  if local_chain.root_id.length() != 32 || st.root_id_b64 == "" || b64u(local_chain.root_id) != st.root_id_b64 {
+    return false
+  }
+  if !is_sole_active_device(local_chain, my_device_id) {
+    return false
+  }
+  let known = effective_known_chain(st, local_chain.root_id)
+  let obs_seq = lookup_observed_kc_seq(observed_kc_seqs, local_chain.root_id)
+  match check_keychain_freshness(known, obs_seq, local_chain, local_entries) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+pub fn is_local_device_revoked(st : WebState) -> Bool {
+  if st.keychain_entries_b64.length() == 0 {
+    return false
+  }
+  match parse_person_entries_b64(st.keychain_entries_b64) {
+    Ok(es) => {
+      match core_err(link_core::replay_person_chain(es)) {
+        Ok(pc) => !is_device_active_on_chain(pc, st.device_id)
+        Err(_) => false
+      }
+    }
+    Err(_) => false
+  }
+}
+
+/// Monotonically inserts or advances a verified chain in an in-memory cache array.
+/// Never regresses `head_seq`, never swaps `root_id`, and never replaces `head_hash` at equal `seq`.
+pub fn upsert_verified_chain_monotonic(
+  arr : Array[link_core::VerifiedMemberChain],
+  uid : String,
+  chain : link_core::PersonChainState,
+) -> Bool {
+  for i in 0..<arr.length() {
+    if arr[i].user_id == uid {
+      let existing = arr[i].chain
+      if chain.head_seq < existing.head_seq {
+        return false
+      }
+      if chain.root_id.length() == 32 && existing.root_id.length() == 32 &&
+        !link_core::ct_bytes_eq(chain.root_id, existing.root_id) {
+        return false
+      }
+      if chain.head_seq == existing.head_seq &&
+        !link_core::ct_bytes_eq(chain.head_hash, existing.head_hash) {
+        return false
+      }
+      arr[i] = link_core::VerifiedMemberChain::{ user_id: uid, chain }
+      return true
+    }
+  }
+  arr.push(link_core::VerifiedMemberChain::{ user_id: uid, chain })
+  true
+}
+
+/// Returns true when a cached chain (local `my_chain` or in-memory peer cache) lags behind
+/// `observed_kc_seqs` or persisted `known_chains`, or disagrees on `head_hash` at equal `seq`.
+pub fn chain_needs_refresh(
+  st : WebState,
+  chain : link_core::PersonChainState,
+  observed_kc_seqs : Array[(Bytes, Int64)],
+) -> Bool {
+  if chain.root_id.length() != 32 {
+    return true
+  }
+  match lookup_observed_kc_seq(observed_kc_seqs, chain.root_id) {
+    Some(obs_seq) if chain.head_seq < obs_seq => return true
+    _ => ()
+  }
+  match effective_known_chain(st, chain.root_id) {
+    Some((known_seq, known_hash_b64)) => {
+      if chain.head_seq < known_seq {
+        return true
+      }
+      if chain.head_seq == known_seq && known_hash_b64 != "" && b64u(chain.head_hash) != known_hash_b64 {
+        return true
+      }
+    }
+    None => ()
+  }
+  false
+}
+
+/// Final pre-seal guard run after all async fetches complete and immediately before signing
+/// or sealing epoch boxes. Rejects revoked local devices or forked heads with `KEYCHAIN_ALERT:`,
+/// and rejects chains superseded by a concurrent WS advance with `STALE_KEYCHAIN:`.
+pub fn verify_chains_still_fresh_before_seal(
+  st : WebState,
+  device_id : String,
+  my_chain : link_core::PersonChainState,
+  all_chains : Array[link_core::VerifiedMemberChain],
+) -> Result[Unit, String] {
+  if is_local_device_revoked(st) || !is_device_active_on_chain(my_chain, device_id) {
+    return Err(KEYCHAIN_ALERT_PREFIX + " local device is revoked or missing on keychain")
+  }
+  if st.keychain_head_seq >= 0L {
+    if my_chain.head_seq < st.keychain_head_seq {
+      return Err(STALE_KEYCHAIN_PREFIX + " own keychain advanced during async write")
+    }
+    if my_chain.head_seq == st.keychain_head_seq && st.keychain_head_hash_b64 != "" &&
+      b64u(my_chain.head_hash) != st.keychain_head_hash_b64 {
+      return Err(KEYCHAIN_ALERT_PREFIX + " own keychain fork detected before sealing")
+    }
+  }
+  for vc in all_chains {
+    match effective_known_chain(st, vc.chain.root_id) {
+      Some((known_seq, known_hash_b64)) => {
+        if vc.chain.head_seq < known_seq {
+          return Err(STALE_KEYCHAIN_PREFIX + " member keychain advanced during async write for " + vc.user_id)
+        }
+        if vc.chain.head_seq == known_seq && known_hash_b64 != "" &&
+          b64u(vc.chain.head_hash) != known_hash_b64 {
+          return Err(KEYCHAIN_ALERT_PREFIX + " member keychain fork detected before sealing for " + vc.user_id)
+        }
+      }
+      None => ()
+    }
+  }
+  Ok(())
+}
+
+pub fn has_join_for_channel(st : WebState, cid : String) -> Bool {
+  if cid == "" {
+    return false
+  }
+  for j in st.joins {
+    if j.channel_id == cid {
+      return true
+    }
+  }
+  false
+}
+
+fn lookup_extra_snapshot(snaps : Array[(String, Int64, String)], uid : String) -> Option[(Int64, String)] {
+  for s in snaps {
+    if s.0 == uid {
+      return Some((s.1, s.2))
+    }
+  }
+  None
+}
+
+/// Verifies and commits parallel member keychain fetch results strictly in `uids` order.
+/// Separates transient fetch errors (`KEYCHAIN_FETCH_FAILED:`, `is_alert = false`, retryable)
+/// from verification failures and non-retryable HTTP errors such as write-path 404
+/// (`KEYCHAIN_ALERT:`, `is_alert = true`, non-retryable).
+pub fn finalize_fetched_member_chains(
+  st : WebState,
+  uids : Array[String],
+  results : Array[(Int, String)],
+  expected_roots : Array[(String, Bytes)],
+  observed_kc_seqs : Array[(Bytes, Int64)],
+  my_uid : String,
+  my_device_id : String,
+  fresh : Bool,
+  initial_chains : Array[link_core::VerifiedMemberChain],
+  initial_entries : Array[(String, Array[link_core::PersonKeyChainEntry])],
+  extra_expected_snapshots~ : Array[(String, Int64, String)] = [],
+) -> Result[(Array[link_core::VerifiedMemberChain], Array[(String, Array[link_core::PersonKeyChainEntry])], Bool), (String, Bool, Bool)] {
+  let mut state_dirty = false
+  for i in 0..<uids.length() {
+    let uid = uids[i]
+    let (status, body) = if i < results.length() { results[i] } else { (0, "") }
+    let is_me = uid == my_uid
+    if parse_http_status_ok(status) {
+      let exp_root = lookup_expected_root(expected_roots, uid)
+      let extra_snap = lookup_extra_snapshot(extra_expected_snapshots, uid)
+      match verify_and_commit_fetched_chain(st, uid, exp_root, observed_kc_seqs, body, is_me, my_device_id, for_write=fresh, extra_expected_snapshot=extra_snap) {
+        Ok((vc, changed)) => {
+          state_dirty = state_dirty || changed
+          initial_chains.push(vc)
+          match json::parse(body) {
+            Ok(kj) => {
+              match parse_person_entries_json(kj.get_array("entries").unwrap_or([])) {
+                Ok(es) => initial_entries.push((uid, es))
+                Err(_) => ()
+              }
+            }
+            Err(_) => ()
+          }
+        }
+        Err(err_msg) => {
+          let save_now = state_dirty || (is_me && err_msg.contains("local device is revoked"))
+          return Err((err_msg, save_now, is_keychain_alert(err_msg)))
+        }
+      }
+    } else if !fresh && status == 404 {
+      ()
+    } else if is_transient_keychain_http_status(status) {
+      return Err((keychain_fetch_failed_msg(uid, status), state_dirty, false))
+    } else {
+      let err_msg = KEYCHAIN_ALERT_PREFIX + " failed to fetch keychain for " + uid + " (HTTP " + status.to_string() + ")"
+      return Err((err_msg, state_dirty, true))
+    }
+  }
+  Ok((initial_chains, initial_entries, state_dirty))
+}
+
+/// Extracts unique channel IDs from a `GET /api/v1/channels` response that are neither
+/// already present in `st.channels`, nor in `st.joins`, nor currently being created locally.
+pub fn unseen_channel_ids_to_claim(
+  st : WebState,
+  in_flight_creates : Array[String],
+  body : String,
+) -> Array[String] {
+  let out : Array[String] = []
+  let arr = json::parse(body).unwrap_or(json::Json::null()).get_array("channels").unwrap_or([])
+  for item in arr {
+    let cid = item.get_str("channel_id").unwrap_or("")
+    if cid != "" && !has_str(out, cid) && st.find_channel(cid) is None && !has_join_for_channel(st, cid) && !has_str(in_flight_creates, cid) {
+      out.push(cid)
+    }
+  }
+  out
+}
+
+/// Verifies a freshly fetched `/api/v1/users/<uid>/keychain` JSON payload against `WebState`'s
+/// persisted `known_chains` watermark, optional `expected_root`, and roster-observed
+/// `actor_keychain_seq` floors. On success, monotonically advances `known_chains` (and
+/// `keychain_entries_b64`/`keychain_head_*` when `is_me` strictly advances).
+/// Returns `(VerifiedMemberChain, state_changed)`.
+pub fn verify_and_commit_fetched_chain(
+  st : WebState,
+  uid : String,
+  expected_root : Bytes,
+  observed_kc_seqs : Array[(Bytes, Int64)],
+  body : String,
+  is_me : Bool,
+  my_device_id : String,
+  for_write~ : Bool = true,
+  extra_expected_snapshot~ : Option[(Int64, String)] = None,
+) -> Result[(link_core::VerifiedMemberChain, Bool), String] {
+  if uid == "" {
+    return Err(KEYCHAIN_ALERT_PREFIX + " empty member user_id")
+  }
+  let kj = match json::parse(body) {
+    Ok(v) => v
+    Err(_) => return Err(KEYCHAIN_ALERT_PREFIX + " invalid keychain JSON for " + uid)
+  }
+  let entries_json = kj.get_array("entries").unwrap_or([])
+  if entries_json.length() == 0 {
+    return Err(KEYCHAIN_ALERT_PREFIX + " empty keychain entries for " + uid)
+  }
+  let entries_b64 : Array[String] = []
+  for ej in entries_json {
+    let b64 = ej.get_str("entry_b64").unwrap_or("")
+    if b64 == "" {
+      return Err(KEYCHAIN_ALERT_PREFIX + " missing entry_b64 for " + uid)
+    }
+    entries_b64.push(b64)
+  }
+  let entries = parse_person_entries_json(entries_json)?
+  let fetched = core_err(link_core::replay_person_chain(entries))?
+  if expected_root.length() == 32 && !link_core::ct_bytes_eq(fetched.root_id, expected_root) {
+    return Err(KEYCHAIN_ALERT_PREFIX + " root_id mismatch for " + uid)
+  }
+  let known = effective_known_chain(st, fetched.root_id)
+  let obs_seq = lookup_observed_kc_seq(observed_kc_seqs, fetched.root_id)
+  let wm = check_keychain_freshness(known, obs_seq, fetched, entries)?
+  match extra_expected_snapshot {
+    Some((snap_seq, snap_hash_b64)) => {
+      check_single_chain_floor("snapshot keychain", snap_seq, snap_hash_b64, fetched, entries)?
+    }
+    None => ()
+  }
+  if is_me && st.keychain_head_seq >= 0L && st.keychain_head_hash_b64 != "" {
+    check_single_chain_floor("local keychain", st.keychain_head_seq, st.keychain_head_hash_b64, fetched, entries)?
+  }
+  let mut changed = st.record_known_chain(wm.root_id_b64, wm.head_seq, wm.head_hash_b64)
+  if is_me && wm.head_seq > st.keychain_head_seq {
+    st.keychain_entries_b64 = entries_b64
+    st.keychain_head_seq = wm.head_seq
+    st.keychain_head_hash_b64 = wm.head_hash_b64
+    changed = true
+  }
+  if is_me && for_write && !is_device_active_on_chain(fetched, my_device_id) {
+    return Err(KEYCHAIN_ALERT_PREFIX + " local device is revoked or missing on keychain")
+  }
+  Ok((link_core::VerifiedMemberChain::{ user_id: uid, chain: fetched }, changed))
+}
+
+/// Handles a WS `keychain_updated` refresh for our own keychain.
+/// Advances `known_chains` (and local `keychain_*`) on valid forward advance;
+/// refuses rollback/fork/mismatch without modifying persisted state.
+/// Returns `(verified_chain, state_changed, local_device_active)`.
+pub fn handle_keychain_updated_payload(
+  st : WebState,
+  body : String,
+) -> Result[(link_core::PersonChainState, Bool, Bool), String] {
+  let my_root = b64u_or_empty(st.root_id_b64)
+  if my_root.length() != 32 {
+    return Err(KEYCHAIN_ALERT_PREFIX + " missing local root_id")
+  }
+  let (vc, changed) = verify_and_commit_fetched_chain(
+    st,
+    st.user_id,
+    my_root,
+    [],
+    body,
+    true,
+    st.device_id,
+    for_write=false,
+  )?
+  Ok((vc.chain, changed, is_device_active_on_chain(vc.chain, st.device_id)))
+}
+
+/// Returns active (non-`over`) channel IDs that must undergo `EpochRotate` after `device.revoke`.
+pub fn active_channel_ids_for_rotation(channels : Array[StoredChannel]) -> Array[String] {
+  let out : Array[String] = []
+  for ch in channels {
+    if ch.channel_id != "" && !ch.over {
+      out.push(ch.channel_id)
+    }
+  }
+  out
+}
+
+/// Validates a channel that is not yet recorded in local `WebState` before auto-claiming it.
+/// Enforces:
+/// 1. Full roster replay via `link_core` against verified `chains` (including fresh `my_chain`).
+/// 2. Current membership (`MemberRemove`d / left chats are never resurrected).
+/// 3. At least one `ChannelCreate` or `MemberJoin` entry signed by `my_chain`.
+///    (Note: `link_core::RosterEntryKind` represents invite/join redemption as `MemberJoin`.)
+/// 4. At least one `my_chain`-authored roster entry signed by a currently active
+///    (non-revoked) device on `my_chain`, blocking stolen revoked devices combined with
+///    backfilled `actor_keychain_seq < revoked_seq`.
+pub fn verify_new_chat_for_claim(
+  channel_id : String,
+  entries_json : Array[json::Json],
+  chains : Array[link_core::VerifiedMemberChain],
+  my_chain : link_core::PersonChainState,
+) -> Result[VerifiedRosterBundle, String] {
+  if my_chain.root_id.length() != 32 {
+    return Err("CLAIM_REJECTED: invalid my_chain root_id")
+  }
+  let bundle = replay_roster_json_verified(channel_id, entries_json, chains)?
+  if !is_root_member_here(bundle.roster, my_chain.root_id) {
+    return Err("CLAIM_REJECTED: self is not an active member of this channel")
+  }
+  let mut saw_my_join_or_create = false
+  let mut saw_active_device_sig = false
+  for ej in entries_json {
+    let raw = match base64::url_decode_no_pad(ej.get_str("entry_b64").unwrap_or("")) {
+      Ok(b) => b
+      Err(_) => return Err("CLAIM_REJECTED: invalid base64url in roster entry")
+    }
+    let e = match link_core::roster_entry_from_cbor_bytes(raw) {
+      Ok(v) => v
+      Err(err) => return Err("CLAIM_REJECTED: " + link_core::core_error_message(err))
+    }
+    if !(e.actor_kind is link_core::RosterActorKind::Device) ||
+      e.actor_root_id.length() != 32 ||
+      !link_core::ct_bytes_eq(e.actor_root_id, my_chain.root_id) {
+      continue
+    }
+    match e.kind {
+      link_core::RosterEntryKind::ChannelCreate => {
+        let root_ok = match e.payload.member_root_id {
+          Some(mr) => mr.length() == 32 && link_core::ct_bytes_eq(mr, my_chain.root_id)
+          None => true
+        }
+        if root_ok {
+          saw_my_join_or_create = true
+        }
+      }
+      link_core::RosterEntryKind::MemberJoin => {
+        match e.payload.member_root_id {
+          Some(mr) if mr.length() == 32 && link_core::ct_bytes_eq(mr, my_chain.root_id) => {
+            saw_my_join_or_create = true
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+    if is_device_active_on_chain(my_chain, e.actor_id) {
+      saw_active_device_sig = true
+    }
+  }
+  if !saw_my_join_or_create {
+    return Err("CLAIM_REJECTED: roster lacks ChannelCreate or MemberJoin signed by my_chain")
+  }
+  if !saw_active_device_sig {
+    return Err("CLAIM_REJECTED: all my_chain signatures come from revoked devices")
+  }
+  Ok(bundle)
 }
