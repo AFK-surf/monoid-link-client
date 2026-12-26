@@ -363,6 +363,30 @@ pub fn ws_shift_timers_for_http(
   (next_ping, last_tick_ms + dt)
 }
 
+let WS_OPEN_TIMEOUT_MS : Int64 = 15000L
+let WS_WAKE_PONG_TIMEOUT_MS : Int64 = 3000L
+
+fn wake_seq_now(wake_seq_opt : Option[AtomicInt]) -> Int {
+  match wake_seq_opt {
+    Some(s) => s.load()
+    None => 0
+  }
+}
+
+fn clear_wake_flags(reconnect_now_opt : Option[AtomicInt], wake_probe_opt : Option[AtomicInt]) -> Unit {
+  match reconnect_now_opt { Some(f) => f.store(0); None => () }
+  match wake_probe_opt { Some(f) => f.store(0); None => () }
+}
+
+fn emit_here_events(
+  events : Array[(String, ImmArray[String], ImmArray[(String, link_ui::AiNow)])],
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  for ev in events {
+    emit(link_ui::Ev::ChatHere(ev.0, ev.1, ev.2))
+  }
+}
+
 fn sync_ws_subscriptions_native(
   world : World,
   conn : link_transport::WsConn,
@@ -373,6 +397,8 @@ fn sync_ws_subscriptions_native(
   last_ver_box : Array[Int],
   emit : (link_ui::Ev) -> Unit,
   on_fault~ : (String) -> Unit = fn(_e : String) -> Unit {},
+  here_opt~ : Option[HereState] = None,
+  my_gen~ : Int = 0,
 ) -> (Bool, Bool) {
   let cur_ver = channels_ver.load()
   if cur_ver == last_ver_box[0] {
@@ -392,6 +418,10 @@ fn sync_ws_subscriptions_native(
     Ok(_) => {
       for i in 0..<missing.length() {
         subscribed_ids.push(missing[i])
+      }
+      match here_opt {
+        Some(h) => h.add_subscribed(my_gen, missing)
+        None => ()
       }
       // Catch up newly subscribed channels immediately (without holding state_mu over HTTP).
       for i in 0..<missing.length() {
@@ -457,15 +487,19 @@ pub fn run_v1_ws_loop_gated_native(
 fn ws_await_auth_ok(
   world : World,
   conn : link_transport::WsConn,
-  timeout_ms : Int,
+  deadline : Int64,
   stop_flag : AtomicInt,
   account_gen : AtomicInt,
   my_gen : Int,
-) -> Result[Unit, String] {
-  let deadline = clock_now_ms(world) + timeout_ms.to_int64()
-  while clock_now_ms(world) <= deadline {
+  wake_seq_opt : Option[AtomicInt],
+  seen_wake_seq : Int,
+) -> Result[json::Json, String] {
+  while clock_now_ms(world) < deadline {
     if stop_flag.load() != 0 || account_gen.load() != my_gen {
       return Err("cancelled")
+    }
+    if wake_seq_now(wake_seq_opt) != seen_wake_seq {
+      return Err("ws woke")
     }
     let rem = deadline - clock_now_ms(world)
     let wait_ms = if rem > 150L { 150 } else if rem > 0L { rem.to_int() } else { 1 }
@@ -475,7 +509,7 @@ fn ws_await_auth_ok(
           Ok(j) => {
             let t = j.get_str("type").unwrap_or("")
             if t == "auth_ok" {
-              return Ok(())
+              return Ok(j)
             }
             if t == "auth_error" {
               let code = j.get_str("code").unwrap_or("")
@@ -499,11 +533,12 @@ fn ws_await_auth_ok(
   Err("ws auth_ok timeout")
 }
 
-fn ws_send_ping_frame(world : World, conn : link_transport::WsConn, now : Int64) -> Result[Unit, String] {
+fn ws_send_ping_frame(world : World, conn : link_transport::WsConn, now : Int64, here~ : String = "") -> Result[Unit, String] {
   let ping = json_stringify_or_empty(json::Json::obj([
     ("v", json::Json::int(1L)),
     ("type", json::Json::str("ping")),
     ("ts_ms", json::Json::int(now)),
+    ("here", if here.length() == 0 { json::Json::null() } else { json::Json::str(here) }),
   ]))
   link_transport::ws_send_text(world, conn, ping)
 }
@@ -532,8 +567,15 @@ pub fn run_v1_ws_loop_managed_native(
   on_ws_auth_rejected : (Int) -> Unit,
   emit : (link_ui::Ev) -> Unit,
   conn_log~ : ConnLogSink = ConnLogSink::none(),
+  here_opt~ : Option[HereState] = None,
+  wake_seq_opt~ : Option[AtomicInt] = None,
+  open_timeout_ms~ : Int64 = WS_OPEN_TIMEOUT_MS,
+  wake_pong_timeout_ms~ : Int64 = WS_WAKE_PONG_TIMEOUT_MS,
 ) -> Unit {
   let eff = conn_cfg.normalized()
+  let eff_open_timeout_ms = if open_timeout_ms > 0L { open_timeout_ms } else { WS_OPEN_TIMEOUT_MS }
+  let eff_wake_pong_base = if wake_pong_timeout_ms > 0L { wake_pong_timeout_ms } else { WS_WAKE_PONG_TIMEOUT_MS }
+  let eff_wake_pong_ms = if eff.pong_timeout_ms < eff_wake_pong_base { eff.pong_timeout_ms } else { eff_wake_pong_base }
   let mut recv_slice = 150
   let p3 = (eff.ping_interval_ms / 3L).to_int()
   let t3 = (eff.pong_timeout_ms / 3L).to_int()
@@ -580,6 +622,7 @@ pub fn run_v1_ws_loop_managed_native(
         gen_emit(link_ui::Ev::WsConnectionState(ok))
       }
     }
+    let mut attempt_wake_seq = wake_seq_now(wake_seq_opt)
     let wait_backoff = fn(wait_ms : Int) -> Unit {
       recent_waits.update(fn(old : Array[Int]) -> Array[Int] {
         if old.length() >= 8 {
@@ -597,6 +640,12 @@ pub fn run_v1_ws_loop_managed_native(
           }
         })
         if changed || account_gen.load() != my_gen {
+          break
+        }
+        let woke_by_seq = wake_seq_now(wake_seq_opt) != attempt_wake_seq
+        if woke_by_seq {
+          clear_wake_flags(reconnect_now_opt, wake_probe_opt)
+          attempt = 0
           break
         }
         match reconnect_now_opt {
@@ -650,15 +699,33 @@ pub fn run_v1_ws_loop_managed_native(
       let (why, code) = classify_ws_fault(raw_reason)
       conn_log.emit_down(LinkFault::{ at_ms: now_ms, up_ms: up_ms, phase: phase, why: why, code: code })
     }
+    let forget_on_attempt = fn(att : Int) -> Unit {
+      if att == 3 {
+        match here_opt {
+          Some(h) => emit_here_events(h.forget_all(my_gen), gen_emit)
+          None => ()
+        }
+      }
+    }
+    attempt_wake_seq = wake_seq_now(wake_seq_opt)
+    let open_deadline = clock_now_ms(world) + eff_open_timeout_ms
+    let connect_cap_i64 = if eff.connect_timeout_ms.to_int64() < eff_open_timeout_ms { eff.connect_timeout_ms.to_int64() } else { eff_open_timeout_ms }
+    let connect_cap = if connect_cap_i64 > 0L { connect_cap_i64.to_int() } else { 1 }
     // Anchor disconnect grace BEFORE connect so even a stalled handshake trips the watchdog.
     on_ws_drop(my_gen)
-    let conn = match link_transport::ws_connect(world, base_url, eff.connect_timeout_ms) {
+    let conn = match link_transport::ws_connect(world, base_url, connect_cap) {
       Ok(c) => c
       Err(e) => {
+        if wake_seq_now(wake_seq_opt) != attempt_wake_seq {
+          clear_wake_flags(reconnect_now_opt, wake_probe_opt)
+          attempt = 0
+          continue
+        }
         log_ws_fault_native(world, "connect", e)
         report_down(0L, LinkFaultAt::Connect, e)
         emit_ws_changed(false)
         on_ws_drop(my_gen)
+        forget_on_attempt(attempt)
         let wait = ws_backoff_ms(attempt)
         attempt = attempt + 1
         wait_backoff(wait)
@@ -667,6 +734,12 @@ pub fn run_v1_ws_loop_managed_native(
     }
     if account_gen.load() != my_gen || stop_flag.load() != 0 {
       link_transport::ws_close(world, conn)
+      continue
+    }
+    if wake_seq_now(wake_seq_opt) != attempt_wake_seq {
+      link_transport::ws_close(world, conn)
+      clear_wake_flags(reconnect_now_opt, wake_probe_opt)
+      attempt = 0
       continue
     }
     let snap_ver = channels_ver.load()
@@ -682,22 +755,33 @@ pub fn run_v1_ws_loop_managed_native(
     match link_transport::ws_send_text(world, conn, auth_frame) {
       Ok(_) => ()
       Err(e) => {
+        link_transport::ws_close(world, conn)
+        if wake_seq_now(wake_seq_opt) != attempt_wake_seq {
+          clear_wake_flags(reconnect_now_opt, wake_probe_opt)
+          attempt = 0
+          continue
+        }
         log_ws_fault_native(world, "auth_send", e)
         report_down(0L, LinkFaultAt::AuthSend, e)
-        link_transport::ws_close(world, conn)
         emit_ws_changed(false)
         on_ws_drop(my_gen)
+        forget_on_attempt(attempt)
         let wait = ws_backoff_ms(attempt)
         attempt = attempt + 1
         wait_backoff(wait)
         continue
       }
     }
-    match ws_await_auth_ok(world, conn, eff.connect_timeout_ms, stop_flag, account_gen, my_gen) {
-      Ok(_) => ()
+    let auth_ok_json = match ws_await_auth_ok(world, conn, open_deadline, stop_flag, account_gen, my_gen, wake_seq_opt, attempt_wake_seq) {
+      Ok(j) => j
       Err(e) => {
         link_transport::ws_close(world, conn)
         if e == "cancelled" || stop_flag.load() != 0 || account_gen.load() != my_gen {
+          attempt = 0
+          continue
+        }
+        if e == "ws woke" || wake_seq_now(wake_seq_opt) != attempt_wake_seq {
+          clear_wake_flags(reconnect_now_opt, wake_probe_opt)
           attempt = 0
           continue
         }
@@ -712,6 +796,7 @@ pub fn run_v1_ws_loop_managed_native(
           }
           on_ws_auth_rejected(my_gen)
         }
+        forget_on_attempt(attempt)
         let wait = ws_backoff_ms(attempt)
         attempt = attempt + 1
         wait_backoff(wait)
@@ -723,25 +808,65 @@ pub fn run_v1_ws_loop_managed_native(
       continue
     }
     attempt = 0
-    match reconnect_now_opt {
-      Some(flag) => flag.store(0)
-      None => ()
-    }
-    match wake_probe_opt {
-      Some(flag) => flag.store(0)
-      None => ()
-    }
+    clear_wake_flags(reconnect_now_opt, wake_probe_opt)
+    let mut conn_wake_seq = wake_seq_now(wake_seq_opt)
     let auth_ok_ms = clock_now_ms(world)
     conn_log.emit_up(auth_ok_ms)
     emit_ws_changed(true)
     on_ws_auth(my_gen)
+    let mut last_ping_ms = auth_ok_ms
+    let mut last_tick_ms = auth_ok_ms
+    let mut awaiting_pong = false
+    let mut wake_pong_active = false
+    let mut ping_sent_ms = 0L
+    match here_opt {
+      Some(h) => {
+        let my_uid = load_auth_user_id_native(world, home_dir)
+        h.set_user(my_gen, my_uid)
+        h.set_subscribed(my_gen, subscribed_ids)
+        emit_here_events(h.apply_auth_ok(my_gen, auth_ok_json, my_uid), gen_emit)
+        match h.due_to_send(my_gen, auth_ok_ms) {
+          Some((here_val, is_looked)) => {
+            match ws_send_ping_frame(world, conn, auth_ok_ms, here=here_val) {
+              Ok(_) => {
+                h.note_ping_sent(my_gen, here_val, auth_ok_ms)
+                last_ping_ms = auth_ok_ms
+                if is_looked {
+                  ping_sent_ms = auth_ok_ms
+                  awaiting_pong = true
+                }
+              }
+              Err(e) => {
+                log_ws_fault_native(world, "ping_send", e)
+                report_down(auth_ok_ms, LinkFaultAt::PingSend, e)
+                link_transport::ws_close(world, conn)
+                emit_ws_changed(false)
+                on_ws_drop(my_gen)
+                forget_on_attempt(attempt)
+                let wait = ws_backoff_ms(attempt)
+                attempt = attempt + 1
+                wait_backoff(wait)
+                continue
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      None => ()
+    }
     let last_ver_box : Array[Int] = [snap_ver]
     // Catch up ALL known channels on EVERY verified `auth_ok` to close any gap before subscription activation.
+    let cu_t0 = clock_now_ms(world)
     catch_up_all_channels_native(world, cfg, gen_emit)
-    let mut last_ping_ms = clock_now_ms(world)
-    let mut last_tick_ms = last_ping_ms
-    let mut awaiting_pong = false
-    let mut ping_sent_ms = 0L
+    let cu_now = clock_now_ms(world)
+    let (np_cu, nt_cu) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, cu_now - cu_t0)
+    ping_sent_ms = np_cu
+    last_tick_ms = nt_cu
+    if !awaiting_pong {
+      last_ping_ms = cu_now
+      last_tick_ms = cu_now
+    }
     while stop_flag.load() == 0 {
       let mut cur_tok = ""
       let mut cur_url = ""
@@ -760,6 +885,8 @@ pub fn run_v1_ws_loop_managed_native(
       let (sync_ok, did_http) = sync_ws_subscriptions_native(
         world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit,
         on_fault=fn(e : String) -> Unit { report_down(auth_ok_ms, LinkFaultAt::SubscribeSend, e) },
+        here_opt=here_opt,
+        my_gen=my_gen,
       )
       if !sync_ok {
         break
@@ -782,12 +909,35 @@ pub fn run_v1_ws_loop_managed_native(
           Ok(Some(msg)) => {
             drained = drained + 1
             awaiting_pong = false
+            wake_pong_active = false
             last_tick_ms = clock_now_ms(world)
-            let is_pong = match json::parse(msg) {
-              Ok(j) => j.get_str("type").unwrap_or("") == "pong"
-              Err(_) => false
+            let mut handled = false
+            match json::parse(msg) {
+              Ok(j) => {
+                let mt = j.get_str("type").unwrap_or("")
+                if mt == "pong" {
+                  handled = true
+                } else if mt == "channel_here" {
+                  handled = true
+                  match here_opt {
+                    Some(h) => {
+                      let mut uid = h.get_user(my_gen)
+                      if uid.length() == 0 {
+                        uid = load_auth_user_id_native(world, home_dir)
+                        h.set_user(my_gen, uid)
+                      }
+                      match h.apply_channel_here(my_gen, j, uid) {
+                        Some(ev) => gen_emit(link_ui::Ev::ChatHere(ev.0, ev.1, ev.2))
+                        None => ()
+                      }
+                    }
+                    None => ()
+                  }
+                }
+              }
+              Err(_) => ()
             }
-            if !is_pong {
+            if !handled {
               let ev_t0 = clock_now_ms(world)
               if handle_ws_event_frame_native(world, cfg, msg, gen_emit) {
                 let _ = channels_ver.fetch_add(1)
@@ -811,6 +961,13 @@ pub fn run_v1_ws_loop_managed_native(
       }
       let now_pre = clock_now_ms(world)
       let mut wake_now = now_pre - last_tick_ms > eff.wake_jump_ms
+      let cur_wake_seq = wake_seq_now(wake_seq_opt)
+      if cur_wake_seq != conn_wake_seq {
+        conn_wake_seq = cur_wake_seq
+        attempt_wake_seq = cur_wake_seq
+        wake_now = true
+        clear_wake_flags(reconnect_now_opt, wake_probe_opt)
+      }
       match wake_probe_opt {
         Some(flag) => {
           if flag.load() == 1 {
@@ -821,27 +978,70 @@ pub fn run_v1_ws_loop_managed_native(
         None => ()
       }
       last_tick_ms = now_pre
+      let pre_pong_to = if wake_pong_active { eff_wake_pong_ms } else { eff.pong_timeout_ms }
+      let pre_here_due = match here_opt { Some(h) => h.due_to_send(my_gen, now_pre); None => None }
       if wake_now {
+        let wake_here = match here_opt {
+          Some(h) => match h.due_to_send(my_gen, now_pre) {
+            Some((hv, _)) => (hv, true)
+            None => (h.last_said_here(my_gen), false)
+          }
+          None => ("", false)
+        }
         last_ping_ms = now_pre
         ping_sent_ms = now_pre
         awaiting_pong = true
-        match ws_send_ping_frame(world, conn, now_pre) {
-          Ok(_) => ()
+        wake_pong_active = true
+        match ws_send_ping_frame(world, conn, now_pre, here=wake_here.0) {
+          Ok(_) => {
+            if wake_here.1 {
+              match here_opt { Some(h) => h.note_ping_sent(my_gen, wake_here.0, now_pre); None => () }
+            }
+          }
           Err(e) => {
             log_ws_fault_native(world, "wake_ping_send", e)
             report_down(auth_ok_ms, LinkFaultAt::WakePingSend, e)
             break
           }
         }
-      } else if awaiting_pong && now_pre - ping_sent_ms >= eff.pong_timeout_ms {
+      } else if awaiting_pong && now_pre - ping_sent_ms >= pre_pong_to {
         log_ws_fault_native(world, "ping_timeout", "pong_timeout")
         report_down(auth_ok_ms, LinkFaultAt::PingTimeout, "pong_timeout")
         break
+      } else if pre_here_due is Some(_) {
+        match pre_here_due {
+          Some((here_val, is_looked)) => {
+            match ws_send_ping_frame(world, conn, now_pre, here=here_val) {
+              Ok(_) => {
+                match here_opt { Some(h) => h.note_ping_sent(my_gen, here_val, now_pre); None => () }
+                last_ping_ms = now_pre
+                // Pitfall 2: hidden/leave `here: null` ping keeps periodic ping armed without dropping if OS suspends us.
+                if is_looked {
+                  ping_sent_ms = now_pre
+                  awaiting_pong = true
+                  wake_pong_active = false
+                } else {
+                  awaiting_pong = false
+                  wake_pong_active = false
+                }
+              }
+              Err(e) => {
+                log_ws_fault_native(world, "ping_send", e)
+                report_down(auth_ok_ms, LinkFaultAt::PingSend, e)
+                break
+              }
+            }
+          }
+          None => ()
+        }
       } else if !awaiting_pong && now_pre - last_ping_ms >= eff.ping_interval_ms {
+        // Periodic heartbeat repeats the last announced `here` without bypassing the 1500ms cooldown.
+        let keep_here = match here_opt { Some(h) => h.last_said_here(my_gen); None => "" }
         last_ping_ms = now_pre
         ping_sent_ms = now_pre
         awaiting_pong = true
-        match ws_send_ping_frame(world, conn, now_pre) {
+        wake_pong_active = false
+        match ws_send_ping_frame(world, conn, now_pre, here=keep_here) {
           Ok(_) => ()
           Err(e) => {
             log_ws_fault_native(world, "ping_send", e)
@@ -853,15 +1053,38 @@ pub fn run_v1_ws_loop_managed_native(
       match link_transport::ws_recv_text(world, conn, recv_slice) {
         Ok(Some(msg)) => {
           awaiting_pong = false
+          wake_pong_active = false
           last_tick_ms = clock_now_ms(world)
           if account_gen.load() != my_gen {
             break
           }
-          let is_pong = match json::parse(msg) {
-            Ok(j) => j.get_str("type").unwrap_or("") == "pong"
-            Err(_) => false
+          let mut handled = false
+          match json::parse(msg) {
+            Ok(j) => {
+              let mt = j.get_str("type").unwrap_or("")
+              if mt == "pong" {
+                handled = true
+              } else if mt == "channel_here" {
+                handled = true
+                match here_opt {
+                  Some(h) => {
+                    let mut uid = h.get_user(my_gen)
+                    if uid.length() == 0 {
+                      uid = load_auth_user_id_native(world, home_dir)
+                      h.set_user(my_gen, uid)
+                    }
+                    match h.apply_channel_here(my_gen, j, uid) {
+                      Some(ev) => gen_emit(link_ui::Ev::ChatHere(ev.0, ev.1, ev.2))
+                      None => ()
+                    }
+                  }
+                  None => ()
+                }
+              }
+            }
+            Err(_) => ()
           }
-          if !is_pong {
+          if !handled {
             let ev_t0 = clock_now_ms(world)
             if handle_ws_event_frame_native(world, cfg, msg, gen_emit) {
               let _ = channels_ver.fetch_add(1)
@@ -877,6 +1100,8 @@ pub fn run_v1_ws_loop_managed_native(
           let (sync2_ok, did_http2) = sync_ws_subscriptions_native(
             world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit,
             on_fault=fn(e : String) -> Unit { report_down(auth_ok_ms, LinkFaultAt::SubscribeSend, e) },
+            here_opt=here_opt,
+            my_gen=my_gen,
           )
           if !sync2_ok {
             break
@@ -895,6 +1120,8 @@ pub fn run_v1_ws_loop_managed_native(
           let (sync3_ok, did_http3) = sync_ws_subscriptions_native(
             world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit,
             on_fault=fn(e : String) -> Unit { report_down(auth_ok_ms, LinkFaultAt::SubscribeSend, e) },
+            here_opt=here_opt,
+            my_gen=my_gen,
           )
           if !sync3_ok {
             break
@@ -907,16 +1134,46 @@ pub fn run_v1_ws_loop_managed_native(
             continue
           }
           let now = clock_now_ms(world)
-          if awaiting_pong && now - ping_sent_ms >= eff.pong_timeout_ms {
+          let post_pong_to = if wake_pong_active { eff_wake_pong_ms } else { eff.pong_timeout_ms }
+          if awaiting_pong && now - ping_sent_ms >= post_pong_to {
             log_ws_fault_native(world, "ping_timeout", "pong_timeout")
             report_down(auth_ok_ms, LinkFaultAt::PingTimeout, "pong_timeout")
             break
           }
-          if !awaiting_pong && now - last_ping_ms >= eff.ping_interval_ms {
+          let post_here_due = match here_opt { Some(h) => h.due_to_send(my_gen, now); None => None }
+          if post_here_due is Some(_) {
+            match post_here_due {
+              Some((here_val, is_looked)) => {
+                match ws_send_ping_frame(world, conn, now, here=here_val) {
+                  Ok(_) => {
+                    match here_opt { Some(h) => h.note_ping_sent(my_gen, here_val, now); None => () }
+                    last_ping_ms = now
+                    if is_looked {
+                      ping_sent_ms = now
+                      awaiting_pong = true
+                      wake_pong_active = false
+                    } else {
+                      awaiting_pong = false
+                      wake_pong_active = false
+                    }
+                  }
+                  Err(e) => {
+                    log_ws_fault_native(world, "ping_send", e)
+                    report_down(auth_ok_ms, LinkFaultAt::PingSend, e)
+                    break
+                  }
+                }
+              }
+              None => ()
+            }
+          } else if !awaiting_pong && now - last_ping_ms >= eff.ping_interval_ms {
+            // Periodic heartbeat repeats the last announced `here` without bypassing the 1500ms cooldown.
+            let keep_here = match here_opt { Some(h) => h.last_said_here(my_gen); None => "" }
             last_ping_ms = now
             ping_sent_ms = now
             awaiting_pong = true
-            match ws_send_ping_frame(world, conn, now) {
+            wake_pong_active = false
+            match ws_send_ping_frame(world, conn, now, here=keep_here) {
               Ok(_) => ()
               Err(e) => {
                 log_ws_fault_native(world, "ping_send", e)
