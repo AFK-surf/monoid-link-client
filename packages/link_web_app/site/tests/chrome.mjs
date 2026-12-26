@@ -18,6 +18,9 @@ export async function browser(t) {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">' +
         '<link rel="stylesheet" href="/chat.css"><link rel="stylesheet" href="/messages.css">' + html);
+    } else if (url === "/web/store_core.mjs") {
+      res.setHeader("Content-Type", "text/javascript");
+      res.end(await source("../web/store_core.mjs"));
     } else if (/^\/[a-z\d-]+\.(css|mjs)$/.test(url)) {
       res.setHeader("Content-Type", url.endsWith("css") ? "text/css" : "text/javascript");
       res.end(await source(url.slice(1)).catch(() => { res.statusCode = 404; }));

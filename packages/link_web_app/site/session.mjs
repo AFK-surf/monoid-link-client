@@ -51,9 +51,12 @@ export function openSession({ post, onTaken, onFailure }) {
     if (closed || !claimed || !db) return;
     try {
       const current = await new Promise((resolve, reject) => {
-        const get = db.transaction(STORE_META).objectStore(STORE_META).get(OWNER_ID);
-        get.onsuccess = () => resolve(get.result);
-        get.onerror = () => reject(get.error);
+        const tx = db.transaction(STORE_META);
+        const get = tx.objectStore(STORE_META).get(OWNER_ID);
+        // A successful read can still have an open transaction. Closing
+        // and deleting the database then can block on our own connection.
+        tx.oncomplete = () => resolve(get.result);
+        tx.onabort = () => reject(tx.error);
       });
       if (current !== owner) taken();
     } catch {
