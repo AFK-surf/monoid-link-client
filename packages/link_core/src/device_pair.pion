@@ -1,0 +1,668 @@
+///| The chats of a person on a second device of theirs. One of the two shows a code, the other scans it
+///| (`https://monoid.link/pair#<S>`), and whichever of them has chats gives them to the one that has none, once its person
+///| said there that both devices show the same two digits.
+///|
+///| The two talk through a room of the relay, which has neither `S` nor anything derived from it but the room's name. What
+///| they say to each other, in this order:
+///|
+///|     shows -> scans   commit    SHA256 of the hello of who shows the code
+///|     scans -> shows   hello
+///|     shows -> scans   hello     (the one committed to)
+///|     without -> with  proof     the new device signs both hellos
+///|                                (here the person with the chats is asked, and nothing is given before they say yes)
+///|     with -> without  part ...  the chats, signed by the device that gives them, and sealed to the new device's X-Wing
+///|                                key and `S`
+///|     without -> with  done      signed by the new device as well
+///|
+///| `S` is no proof of anything: it was on a screen, where others may have read it. They could try nonces of their own until
+///| the two digits come out the same: the commitment makes them give theirs before they see the other's. And they could seal
+///| something of theirs to the new device: it is taken only with the signature of a device of the person's.
+///|
+///| No `World` here: the caller has the relay, the randomness, the clock and the person.
+
+import "crypto"
+import "hpke"
+
+pub let pair_link_prefix : String = "https://monoid.link/pair#"
+pub let tag_device_pair_room : String = "monoid.link/device-pair/v1/room"
+pub let tag_device_pair_who : String = "monoid.link/device-pair/v1/who\u{0000}"
+pub let tag_device_pair_key_shows : String = "monoid.link/device-pair/v1/frame-key/shows"
+pub let tag_device_pair_key_scans : String = "monoid.link/device-pair/v1/frame-key/scans"
+pub let tag_device_pair_frame : String = "monoid.link/device-pair/v1/frame\u{0000}"
+pub let tag_device_pair_commit : String = "monoid.link/device-pair/v1/commit\u{0000}"
+pub let tag_device_pair_transcript : String = "monoid.link/device-pair/v1/transcript\u{0000}"
+pub let tag_device_pair_digits : String = "monoid.link/device-pair/v1/digits"
+pub let tag_device_pair_self : String = "monoid.link/device-pair/v1/self\u{0000}"
+pub let tag_device_pair_done : String = "monoid.link/device-pair/v1/done\u{0000}"
+pub let tag_device_pair_give : String = "monoid.link/device-pair/v1/give\u{0000}"
+pub let tag_device_pair_bundle : String = "monoid.link/device-pair/v1/bundle\u{0000}"
+pub let tag_device_pair_bundle_psk : String = "monoid.link/device-pair/v1/bundle-psk"
+pub let tag_device_pair_bundle_key : String = "monoid.link/device-pair/v1/bundle-key\u{0000}"
+
+///| The only version there is, of a frame, of a hello and of what is given.
+let pair_version : Int = 1
+let pair_who_len : Int = 32
+let pair_hello_short : Int = 3 + 32 + pair_who_len
+let pair_box_len : Int = 1216
+let pair_hello_long : Int = pair_hello_short + 16 + 32 + 65 + pair_box_len
+///| How much of what is given goes into one frame, and in how many it goes at most. (The relay takes 96 KiB at a time.)
+pub let pair_part_len : Int = 65536
+pub let pair_parts_most : Int = 64
+///| Random bytes a frame, and what is given, take.
+pub let pair_frame_random_len : Int = 24
+pub let pair_bundle_random_len : Int = 24 + hpke::xwing_encap_seed_len
+
+pub enum PairSide {
+  ///| This device shows the code.
+  Shows
+  ///| This one scanned it.
+  Scans
+}
+
+///| The keys of a device that is to become one of the person's.
+pub struct PairDevice {
+  pub device_id : String
+  pub pk_sign : Bytes
+  pub pk_approval_p256 : Bytes
+  pub pk_box : Bytes
+}
+
+///| What each says of itself first.
+pub struct PairHello {
+  pub phone : Bool
+  pub nonce : Bytes
+  ///| `pair_who` of who has chats, 32 random bytes of who has none.
+  pub who : Bytes
+  ///| Of who has no chats: what is to go on the other's chain, made for this meeting. (The server knows a device by its id for
+  ///| good: one that was somebody's before, even of nobody with a chat, is refused.) `None`: this one has chats.
+  pub device : Option[PairDevice]
+}
+
+///| Why the two have nothing to do together.
+pub enum PairEnd {
+  ///| They are one person's already.
+  SamePerson
+  BothHave
+  NoneHas
+  ///| The person did not say yes.
+  SaidNo
+  ///| The other one speaks another version.
+  OtherVersion
+}
+
+///| What came of what the other one said.
+pub enum PairNow {
+  ///| Nothing yet.
+  Waits
+  ///| This device has the chats: the one that wants them, whether it is a phone, and the digits it shows. The person is asked;
+  ///| `PairTalk::yes` when they say so.
+  Asks(PairDevice, Bool, String)
+  ///| This device has none: the digits to show, and whether the other one is a phone.
+  Digits(String, Bool)
+  ///| Some of what is given is here: so many parts, of so many.
+  Getting(Int, Int)
+  ///| All of it: for `PairTalk::open`.
+  Got(Bytes)
+  ///| The other one has it all.
+  Done
+  Ends(PairEnd)
+}
+
+///| What was given, as it was opened: nothing of it holds before `PairTalk::check_given`.
+pub struct PairGiven {
+  pub payload : Bytes
+  ///| The device it says it is from, and that one's signature.
+  pub by : String
+  pub sig : Bytes
+}
+
+///| What to say now, in frames (`PairTalk::frame`), and what came of it.
+pub struct PairStep {
+  pub say : Array[Bytes]
+  pub now : PairNow
+}
+
+pub fn encode_pair_link(secret : Bytes) -> Result[String, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("pair secret must be 32 bytes"))
+  }
+  Ok(pair_link_prefix + b64url_encode(secret))
+}
+
+pub fn decode_pair_link(url : String) -> Result[Bytes, CoreError] {
+  let n = pair_link_prefix.length()
+  if url.length() != n + 43 || url.slice(0, n) != pair_link_prefix {
+    return Err(CoreError::InvalidEncoding("not a pair link"))
+  }
+  let said = url.slice(n, n + 43)
+  // (one more spelling of the same bytes is refused)
+  match b64url_decode(said) {
+    Ok(b) => if b.length() == 32 && b64url_encode(b) == said { Ok(b) } else { Err(CoreError::InvalidEncoding("not a pair link")) }
+    Err(_) => Err(CoreError::InvalidEncoding("not a pair link"))
+  }
+}
+
+fn pair_hkdf(salt : Bytes, ikm : Bytes, info : Bytes, len : Int) -> Result[Bytes, CoreError] {
+  match crypto::hkdf_sha256(salt, ikm, info, len) {
+    Ok(k) => Ok(k)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| The room of the relay the two meet in.
+pub fn pair_room(secret : Bytes) -> Result[String, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("pair secret must be 32 bytes"))
+  }
+  Ok(hex_encode(pair_hkdf(Bytes::new(0), secret, tag_device_pair_room.to_bytes(), 16)?))
+}
+
+///| Whose device it is, for another device of theirs to know: nobody else learns who from it, even with `S`.
+pub fn pair_who(secret : Bytes, root_id : Bytes) -> Result[Bytes, CoreError] {
+  if secret.length() != 32 || root_id.length() != 32 {
+    return Err(CoreError::InvalidLength("pair secret and root_id must be 32 bytes"))
+  }
+  pair_hkdf(Bytes::new(0), secret, concat2(tag_device_pair_who.to_bytes(), root_id), pair_who_len)
+}
+
+fn hello_bytes(h : PairHello) -> Result[Bytes, CoreError] {
+  if h.nonce.length() != 32 || h.who.length() != pair_who_len {
+    return Err(CoreError::InvalidLength("a hello has a nonce and a tag of 32 bytes"))
+  }
+  let mut head = Bytes::new(3)
+  head[0] = pair_version.to_byte()
+  head[1] = (if h.device is None { 1 } else { 0 }).to_byte()
+  head[2] = (if h.phone { 1 } else { 0 }).to_byte()
+  let said = [head, h.nonce, h.who]
+  if h.device is Some(d) {
+    let id = match uuid_to_bytes(d.device_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+    check_pair_device(d)?
+    said.push(id)
+    said.push(d.pk_sign)
+    said.push(d.pk_approval_p256)
+    said.push(d.pk_box)
+  }
+  Ok(concat_all(said))
+}
+
+fn check_pair_device(d : PairDevice) -> Result[Unit, CoreError] {
+  if d.pk_sign.length() != 32 || d.pk_approval_p256.length() != 65 {
+    return Err(CoreError::InvalidLength("a device has an Ed25519 and a P-256 key"))
+  }
+  if box_suite_of(d.pk_box)? != suite_id_v2 {
+    return Err(CoreError::BoxKeyTooOld(d.device_id))
+  }
+  if d.device_id == "00000000-0000-0000-0000-000000000000" {
+    return Err(CoreError::InvalidInput("a device with no id"))
+  }
+  match crypto::p256_validate_pubkey_strict(d.pk_approval_p256) {
+    Ok(_) => Ok(())
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+// (its length and each of its first three bytes are one of those there are: one hello has one spelling)
+fn hello_from_bytes(b : Bytes) -> Result[PairHello, CoreError] {
+  if b.length() < pair_hello_short || b[1].to_int() > 1 || b[2].to_int() > 1 {
+    return Err(CoreError::InvalidEncoding("no hello"))
+  }
+  let has = b[1].to_int() == 1
+  if b.length() != (if has { pair_hello_short } else { pair_hello_long }) {
+    return Err(CoreError::InvalidLength("a hello of another length"))
+  }
+  let device = if has {
+    None
+  } else {
+    let at = pair_hello_short
+    let id = match bytes_to_uuid(b.slice(at, at + 16)) { Ok(s) => s; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+    let d = PairDevice::{
+      device_id: id,
+      pk_sign: b.slice(at + 16, at + 48),
+      pk_approval_p256: b.slice(at + 48, at + 113),
+      pk_box: b.slice(at + 113, b.length()),
+    }
+    check_pair_device(d)?
+    Some(d)
+  }
+  Ok(PairHello::{ phone: b[2].to_int() == 1, nonce: b.slice(3, 35), who: b.slice(35, 35 + pair_who_len), device })
+}
+
+let said_commit : Int = 1
+let said_hello : Int = 2
+let said_proof : Int = 3
+let said_part : Int = 4
+let said_done : Int = 5
+let said_stop : Int = 6
+
+fn pair_said(kind : Int, body : Bytes) -> Bytes {
+  let mut k = Bytes::new(1)
+  k[0] = kind.to_byte()
+  concat2(k, body)
+}
+
+///| One meeting of two devices, as one of them sees it. It is good for one other device: whatever is out of order ends it, and
+///| the next try has a new `S`.
+pub struct PairTalk {
+  side : PairSide
+  mut secret : Bytes
+  room : Bytes
+  mut key_shows : Bytes
+  mut key_scans : Bytes
+  mine : PairHello
+  mine_raw : Bytes
+  // Of who has no chats: the key its device signs with.
+  mut sk_sign : Bytes
+  // The commitment of who shows the code: as it was heard (`Scans`), or said (`Shows`), before which no hello is one.
+  mut commit : Option[Bytes]
+  mut theirs : Option[PairHello]
+  mut transcript : Bytes
+  mut proved : Bool
+  mut agreed : Bool
+  // What is given, as it goes out; and as it comes in, by number.
+  mut gives : Array[Bytes]
+  mut parts : Array[Option[Bytes]]
+  // The two have nothing to do together, or the person said no. What was to be said of it can still be framed.
+  mut ended : Bool
+  mut over : Bool
+}
+
+///| `sk_sign`: the seed its device signs with, of who has no chats; empty bytes of who has.
+pub fn PairTalk::new(side : PairSide, secret : Bytes, mine : PairHello, sk_sign : Bytes) -> Result[PairTalk, CoreError] {
+  if secret.length() != 32 {
+    return Err(CoreError::InvalidLength("pair secret must be 32 bytes"))
+  }
+  if mine.device is Some(d) {
+    match crypto::ed25519_public_key(sk_sign) {
+      Ok(pk) if pk == d.pk_sign => ()
+      _ => return Err(CoreError::InvalidInput("the new device signs with its own key"))
+    }
+  }
+  let mine = match mine.device {
+    Some(d) => match uuid_to_bytes(d.device_id) {
+      // (as the other one reads it, and as it will be on the chain)
+      Ok(b) => PairHello::{ ..mine, device: Some(PairDevice::{ ..d, device_id: match bytes_to_uuid(b) { Ok(id) => id; Err(m) => return Err(CoreError::InvalidEncoding(m)) } }) }
+      Err(m) => return Err(CoreError::InvalidEncoding(m))
+    }
+    None => mine
+  }
+  Ok(PairTalk::{
+    side,
+    secret: secret.slice(0, 32),
+    room: pair_hkdf(Bytes::new(0), secret, tag_device_pair_room.to_bytes(), 16)?,
+    key_shows: pair_hkdf(Bytes::new(0), secret, tag_device_pair_key_shows.to_bytes(), 32)?,
+    key_scans: pair_hkdf(Bytes::new(0), secret, tag_device_pair_key_scans.to_bytes(), 32)?,
+    mine,
+    mine_raw: hello_bytes(mine)?,
+    sk_sign: sk_sign.slice(0, sk_sign.length()),
+    commit: None,
+    theirs: None,
+    transcript: Bytes::new(0),
+    proved: false,
+    agreed: false,
+    gives: [],
+    parts: [],
+    ended: false,
+    over: false,
+  })
+}
+
+///| Lets go of every secret it holds. Nothing can be said or heard in it any more.
+pub fn PairTalk::wipe(mut self : PairTalk) -> Unit {
+  self.over = true
+  wipe_bytes(mut self.secret)
+  wipe_bytes(mut self.key_shows)
+  wipe_bytes(mut self.key_scans)
+  wipe_bytes(mut self.sk_sign)
+  self.gives = []
+  self.parts = []
+}
+
+fn PairTalk::frame_aad(self : PairTalk, by : PairSide) -> Bytes {
+  let mut who = Bytes::new(1)
+  who[0] = (if by is PairSide::Shows { 1 } else { 2 }).to_byte()
+  concat_all([tag_device_pair_frame.to_bytes(), self.room, who])
+}
+
+///| What is said, as the relay carries it: `1 || nonce(24) || ciphertext`. `random`: 24 fresh bytes, for each frame.
+pub fn PairTalk::frame(self : PairTalk, say : Bytes, random : Bytes) -> Result[Bytes, CoreError] {
+  if self.over {
+    return Err(CoreError::InvalidInput("the meeting is over"))
+  }
+  if random.length() != pair_frame_random_len {
+    return Err(CoreError::InvalidLength("a frame takes 24 random bytes"))
+  }
+  let key = if self.side is PairSide::Shows { self.key_shows } else { self.key_scans }
+  match crypto::xchacha20_poly1305_seal(key, random, self.frame_aad(self.side), say) {
+    Ok(ct) => Ok(pair_said(pair_version, concat2(random, ct)))
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+fn PairTalk::unframe(self : PairTalk, frame : Bytes) -> Result[Bytes, CoreError] {
+  if frame.length() < 1 + 24 + 16 + 1 {
+    return Err(CoreError::InvalidLength("a frame cut short"))
+  }
+  if frame[0].to_int() != pair_version {
+    return Err(CoreError::UnknownKind("a frame of version " + frame[0].to_int().to_string()))
+  }
+  let (by, key) = if self.side is PairSide::Shows { (PairSide::Scans, self.key_scans) } else { (PairSide::Shows, self.key_shows) }
+  match crypto::xchacha20_poly1305_open(key, frame.slice(1, 25), self.frame_aad(by), frame.slice(25, frame.length())) {
+    Ok(said) => Ok(said)
+    Err(_) => Err(CoreError::DecryptFailed)
+  }
+}
+
+///| The other one is in the room, for the first time or again: what to say to it.
+pub fn PairTalk::came(self : PairTalk) -> Array[Bytes] {
+  if self.over || self.ended { return [] }
+  if self.agreed { return self.gives.copy() }
+  if self.side is PairSide::Shows && self.theirs is None {
+    let commit = crypto::sha256(concat2(tag_device_pair_commit.to_bytes(), self.mine_raw))
+    self.commit = Some(commit)
+    return [pair_said(said_commit, commit)]
+  }
+  []
+}
+
+///| The other one is gone from the room. Whether this meeting can still come to something: before it said who it is, and
+///| after the person said yes. In between whoever comes next may be somebody else, who has seen what was said.
+pub fn PairTalk::left(self : PairTalk) -> Bool {
+  if self.over || self.ended { return false }
+  if self.agreed || self.theirs is None { return true }
+  // (who has no chats cannot know whether the person said yes, and only waits: nothing is asked of it any more)
+  self.mine.device is Some(_) && self.transcript.length() > 0
+}
+
+///| A frame of the other one's. An error is the end of this meeting: somebody else is in it, or the relay changed something.
+pub fn PairTalk::take(self : PairTalk, frame : Bytes) -> Result[PairStep, CoreError] {
+  if self.over || self.ended {
+    return Err(CoreError::InvalidInput("the meeting is over"))
+  }
+  // After the yes nothing is waited for but the new device's own word that it has it all. Nothing else ends it then: who
+  // knows the code can say anything but that.
+  if self.agreed {
+    return match self.unframe(frame) {
+      Ok(said) if said[0].to_int() == said_done && self.take_done(said.slice(1, said.length())) is Ok(_) => Ok(PairStep::{ say: [], now: PairNow::Done })
+      _ => Ok(PairStep::{ say: [], now: PairNow::Waits })
+    }
+  }
+  let step = match self.unframe(frame) { Ok(said) => self.hear(said); Err(e) => Err(e) }
+  if match step { Ok(s) => s.now is PairNow::Ends(_); Err(_) => true } { self.ended = true }
+  step
+}
+
+fn PairTalk::hear(self : PairTalk, said : Bytes) -> Result[PairStep, CoreError] {
+  let body = said.slice(1, said.length())
+  match said[0].to_int() {
+    1 => self.take_commit(body)
+    2 => self.take_hello(body)
+    3 => self.take_proof(body)
+    4 => self.take_part(body)
+    5 => Err(CoreError::InvalidInput("nothing was given yet"))
+    6 if body.length() == 0 => Ok(PairStep::{ say: [], now: PairNow::Ends(PairEnd::SaidNo) })
+    k => Err(CoreError::UnknownKind("said " + k.to_string()))
+  }
+}
+
+fn PairTalk::take_commit(self : PairTalk, body : Bytes) -> Result[PairStep, CoreError] {
+  if !(self.side is PairSide::Scans) || self.theirs is Some(_) || body.length() != 32 {
+    return Err(CoreError::InvalidInput("a commitment out of order"))
+  }
+  // (who shows the code gives it again when this device comes back into the room: the same one, or it is somebody else)
+  if self.commit is Some(before) && !ct_bytes_eq(before, body) {
+    return Err(CoreError::InvalidInput("another commitment"))
+  }
+  self.commit = Some(body)
+  Ok(PairStep::{ say: [pair_said(said_hello, self.mine_raw)], now: PairNow::Waits })
+}
+
+fn PairTalk::take_hello(self : PairTalk, body : Bytes) -> Result[PairStep, CoreError] {
+  if self.theirs is Some(_) {
+    return Err(CoreError::InvalidInput("a second hello"))
+  }
+  let shows = self.side is PairSide::Shows
+  let commit = match self.commit { Some(c) => c; None => return Err(CoreError::InvalidInput("a hello with no commitment")) }
+  if !shows && !ct_bytes_eq(commit, crypto::sha256(concat2(tag_device_pair_commit.to_bytes(), body))) {
+    return Err(CoreError::TrustBreak("another hello than the one committed to"))
+  }
+  if body.length() > 0 && body[0].to_int() != pair_version {
+    return Ok(PairStep::{ say: [], now: PairNow::Ends(PairEnd::OtherVersion) })
+  }
+  let theirs = hello_from_bytes(body)?
+  self.theirs = Some(theirs)
+  self.transcript = crypto::sha256(concat_all([
+    tag_device_pair_transcript.to_bytes(),
+    len_prefixed(if shows { self.mine_raw } else { body }),
+    len_prefixed(if shows { body } else { self.mine_raw }),
+  ]))
+  let say : Array[Bytes] = if shows { [pair_said(said_hello, self.mine_raw)] } else { [] }
+  let end = match (self.mine.device, theirs.device) {
+    (Some(_), Some(_)) => Some(PairEnd::NoneHas)
+    (None, None) => Some(if ct_bytes_eq(self.mine.who, theirs.who) { PairEnd::SamePerson } else { PairEnd::BothHave })
+    _ => None
+  }
+  if end is Some(why) { return Ok(PairStep::{ say, now: PairNow::Ends(why) }) }
+  if self.mine.device is None { return Ok(PairStep::{ say, now: PairNow::Waits }) }
+  say.push(pair_said(said_proof, self.signed(tag_device_pair_self)?))
+  Ok(PairStep::{ say, now: PairNow::Digits(self.digits()?, theirs.phone) })
+}
+
+fn PairTalk::signed(self : PairTalk, tag : String) -> Result[Bytes, CoreError] {
+  match crypto::ed25519_sign(self.sk_sign, concat2(tag.to_bytes(), self.transcript)) {
+    Ok(sig) => Ok(sig)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+// The device that is to get the chats of this one.
+fn PairTalk::new_device(self : PairTalk) -> Result[PairDevice, CoreError] {
+  match self.theirs {
+    Some(h) => match h.device {
+      Some(d) if self.mine.device is None => Ok(d)
+      _ => Err(CoreError::InvalidInput("nothing is given here"))
+    }
+    None => Err(CoreError::InvalidInput("nobody is here yet"))
+  }
+}
+
+fn PairTalk::check_signed(self : PairTalk, tag : String, sig : Bytes) -> Result[Unit, CoreError] {
+  match crypto::ed25519_verify_strict(self.new_device()?.pk_sign, concat2(tag.to_bytes(), self.transcript), sig) {
+    Ok(_) => Ok(())
+    Err(_) => Err(CoreError::InvalidSignature("not said by the new device"))
+  }
+}
+
+fn PairTalk::take_proof(self : PairTalk, body : Bytes) -> Result[PairStep, CoreError] {
+  let device = self.new_device()?
+  if self.proved {
+    return Err(CoreError::InvalidInput("a second proof"))
+  }
+  self.check_signed(tag_device_pair_self, body)?
+  self.proved = true
+  let phone = match self.theirs { Some(h) => h.phone; None => false }
+  Ok(PairStep::{ say: [], now: PairNow::Asks(device, phone, self.digits()?) })
+}
+
+fn PairTalk::take_done(self : PairTalk, sig : Bytes) -> Result[Unit, CoreError] {
+  if self.gives.length() == 0 {
+    return Err(CoreError::InvalidInput("nothing was given yet"))
+  }
+  self.check_signed(tag_device_pair_done, sig)
+}
+
+// Two digits, of both hellos and `S`.
+fn PairTalk::digits(self : PairTalk) -> Result[String, CoreError] {
+  let n = (read_u32_be(pair_hkdf(self.transcript, self.secret, tag_device_pair_digits.to_bytes(), 4)?, 0) % 100UL).to_int()
+  Ok((if n < 10 { "0" } else { "" }) + n.to_string())
+}
+
+///| The person said yes, here, where the chats are.
+pub fn PairTalk::yes(self : PairTalk) -> Result[Unit, CoreError] {
+  if self.over || self.ended || !self.proved {
+    return Err(CoreError::InvalidInput("nobody is asked about"))
+  }
+  self.agreed = true
+  Ok(())
+}
+
+///| The person said no, or stopped it: nothing comes of this meeting any more. (After a yes the other one does not hear it.)
+pub fn PairTalk::no(self : PairTalk) -> Bytes {
+  self.ended = true
+  pair_said(said_stop, Bytes::new(0))
+}
+
+///| Said by who got all of it, once it is kept.
+pub fn PairTalk::done(self : PairTalk) -> Result[Bytes, CoreError] {
+  if self.over || self.ended || self.mine.device is None || self.transcript.length() == 0 {
+    return Err(CoreError::InvalidInput("nothing was given here"))
+  }
+  Ok(pair_said(said_done, self.signed(tag_device_pair_done)?))
+}
+
+// What the device that gives signs: this meeting, and what it gives in it.
+fn PairTalk::give_input(self : PairTalk, payload : Bytes) -> Bytes {
+  concat_all([tag_device_pair_give.to_bytes(), self.transcript, crypto::sha256(payload)])
+}
+
+///| Whether what was given is to be taken. `chain`: the one that came in it, replayed. It is of the person who said hello
+///| (the digits are of that hello), a device they use now gave it, and this device is one of theirs by now, with the keys it
+///| made here. `S` alone, and all that anybody can read on the server, does not get there.
+pub fn PairTalk::check_given(self : PairTalk, given : PairGiven, chain : PersonChainState) -> Result[Unit, CoreError] {
+  let theirs = match self.theirs { Some(h) if h.device is None && !self.over && !self.ended => h; _ => return Err(CoreError::InvalidInput("nothing is given here")) }
+  if !ct_bytes_eq(theirs.who, pair_who(self.secret, chain.root_id)?) {
+    return Err(CoreError::TrustBreak("given by somebody else than who said hello"))
+  }
+  let by = match chain.find_device(given.by) {
+    Some(d) if !d.revoked => d.device
+    _ => return Err(CoreError::TrustBreak("given by no device of theirs"))
+  }
+  match crypto::ed25519_verify_strict(by.pk_device_sign, self.give_input(given.payload), given.sig) {
+    Ok(_) => ()
+    Err(_) => return Err(CoreError::InvalidSignature("not given by the device it says"))
+  }
+  match (self.mine.device, chain.find_device(match self.mine.device { Some(m) => m.device_id; None => "" })) {
+    (Some(m), Some(d)) if !d.revoked && given.by != m.device_id && d.device.pk_device_sign == m.pk_sign &&
+      d.device.pk_device_box == m.pk_box && d.device.pk_approval_p256 == m.pk_approval_p256 => Ok(())
+    _ => Err(CoreError::TrustBreak("this device is not one of theirs"))
+  }
+}
+
+fn PairTalk::bundle_info(self : PairTalk) -> Bytes { concat2(tag_device_pair_bundle.to_bytes(), self.transcript) }
+
+fn PairTalk::bundle_key(self : PairTalk, shared : Bytes) -> Result[Bytes, CoreError] {
+  let mut psk = pair_hkdf(Bytes::new(0), self.secret, tag_device_pair_bundle_psk.to_bytes(), 32)?
+  let key = pair_hkdf(psk, shared, concat2(tag_device_pair_bundle_key.to_bytes(), self.transcript), 32)
+  wipe_bytes(mut psk)
+  key
+}
+
+///| What is given (`payload`), signed by this device (`by`, `sk_sign`), sealed to the new one, and as it is said: one frame
+///| each. It takes both the new device's X-Wing secret and `S` to read it. `random`: `pair_bundle_random_len` fresh bytes, the
+///| caller's to wipe, as `sk_sign` is.
+pub fn PairTalk::give(self : PairTalk, payload : Bytes, by : String, sk_sign : Bytes, random : Bytes) -> Result[Array[Bytes], CoreError] {
+  if self.over || self.ended || !self.agreed {
+    return Err(CoreError::InvalidInput("the person did not say yes"))
+  }
+  // (it goes out again as it is, by `came`)
+  if self.gives.length() > 0 {
+    return Err(CoreError::InvalidInput("it was given before"))
+  }
+  let device = self.new_device()?
+  if random.length() != pair_bundle_random_len {
+    return Err(CoreError::InvalidLength("what is given takes 88 random bytes"))
+  }
+  let id = match uuid_to_bytes(by) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  let sig = match crypto::ed25519_sign(sk_sign, self.give_input(payload)) { Ok(b) => b; Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e))) }
+  let mut seed = random.slice(24, random.length())
+  let made = hpke::setup_sender(hpke_suite_v2()?, device.pk_box, self.bundle_info(), seed)
+  wipe_bytes(mut seed)
+  let (enc, sender) = match made { Ok(v) => v; Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) }
+  let out = sender.export(tag_device_pair_bundle_key.to_bytes(), 32)
+  sender.wipe()
+  let mut shared = match out { Ok(b) => b; Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) }
+  let made_key = self.bundle_key(shared)
+  wipe_bytes(mut shared)
+  let mut key = made_key?
+  let nonce = random.slice(0, 24)
+  let mut all = concat_all([id, sig, payload])
+  let ct = crypto::xchacha20_poly1305_seal(key, nonce, self.bundle_info(), all)
+  wipe_bytes(mut all)
+  wipe_bytes(mut key)
+  let sealed = match ct { Ok(ct) => pair_said(pair_version, concat_all([enc, nonce, ct])); Err(e) => return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e))) }
+  let n = (sealed.length() + pair_part_len - 1) / pair_part_len
+  if n > pair_parts_most {
+    return Err(CoreError::InvalidLength("more than fits: " + sealed.length().to_string() + " bytes"))
+  }
+  let parts : Array[Bytes] = []
+  for i in 0..<n {
+    let mut at = Bytes::new(2)
+    at[0] = i.to_byte()
+    at[1] = n.to_byte()
+    let to = (i + 1) * pair_part_len
+    parts.push(pair_said(said_part, concat2(at, sealed.slice(i * pair_part_len, if to < sealed.length() { to } else { sealed.length() }))))
+  }
+  self.gives = parts
+  Ok(parts.copy())
+}
+
+fn PairTalk::take_part(self : PairTalk, body : Bytes) -> Result[PairStep, CoreError] {
+  if self.mine.device is None || self.transcript.length() == 0 {
+    return Err(CoreError::InvalidInput("nothing is to be given here"))
+  }
+  if body.length() < 3 || body.length() > 2 + pair_part_len {
+    return Err(CoreError::InvalidLength("a part of what is given"))
+  }
+  let i = body[0].to_int()
+  let n = body[1].to_int()
+  if n == 0 || n > pair_parts_most || i >= n || (i < n - 1 && body.length() != 2 + pair_part_len) {
+    return Err(CoreError::InvalidInput("a part that is none"))
+  }
+  if self.parts.length() == 0 {
+    for _ in 0..<n { self.parts.push(None) }
+  }
+  if self.parts.length() != n {
+    return Err(CoreError::InvalidInput("another number of parts"))
+  }
+  // (all of it may come a second time, after one of the two was gone: the same)
+  let part = body.slice(2, body.length())
+  if self.parts[i] is Some(before) && before != part {
+    return Err(CoreError::InvalidInput("another part in the place of one"))
+  }
+  self.parts[i] = Some(part)
+  let all : Array[Bytes] = []
+  for p in self.parts {
+    if p is Some(b) { all.push(b) }
+  }
+  if all.length() < n {
+    return Ok(PairStep::{ say: [], now: PairNow::Getting(all.length(), n) })
+  }
+  Ok(PairStep::{ say: [], now: PairNow::Got(concat_all(all)) })
+}
+
+///| What was given, by the secret of this device's X-Wing key: for `PairTalk::check_given`, with the chain that is in it. (The
+///| caller's to wipe.)
+pub fn PairTalk::open(self : PairTalk, sealed : Bytes, sk_box : Bytes) -> Result[PairGiven, CoreError] {
+  let head = 1 + hpke::xwing_enc_len + 24
+  if self.over || self.ended || self.transcript.length() == 0 || sealed.length() < head + 16 + 64 + 16 {
+    return Err(CoreError::InvalidLength("nothing was given"))
+  }
+  if sealed[0].to_int() != pair_version {
+    return Err(CoreError::UnknownKind("given in version " + sealed[0].to_int().to_string()))
+  }
+  let rx = match hpke::setup_recipient(hpke_suite_v2()?, sealed.slice(1, 1 + hpke::xwing_enc_len), sk_box, self.bundle_info()) {
+    Ok(v) => v
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  let out = rx.export(tag_device_pair_bundle_key.to_bytes(), 32)
+  rx.wipe()
+  let mut shared = match out { Ok(b) => b; Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) }
+  let made_key = self.bundle_key(shared)
+  wipe_bytes(mut shared)
+  let mut key = made_key?
+  let pt = crypto::xchacha20_poly1305_open(key, sealed.slice(1 + hpke::xwing_enc_len, head), self.bundle_info(), sealed.slice(head, sealed.length()))
+  wipe_bytes(mut key)
+  let mut all = match pt { Ok(b) => b; Err(_) => return Err(CoreError::DecryptFailed) }
+  let (by, sig, payload) = (bytes_to_uuid(all.slice(0, 16)), all.slice(16, 80), all.slice(80, all.length()))
+  wipe_bytes(mut all)
+  match by { Ok(id) => Ok(PairGiven::{ by: id, sig, payload }); Err(m) => Err(CoreError::InvalidEncoding(m)) }
+}
