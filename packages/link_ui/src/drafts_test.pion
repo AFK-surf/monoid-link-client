@@ -9,11 +9,13 @@ struct DraftPage {
   phone : Bool
   /// (chat, text)
   sent : Array[(String, String)]
+  private_sent : Array[(String, String, String)]
   tell : (Ev) -> Unit
 }
 
 fn draft_page(phone : Bool, snap~ : UiSnapshot = demo_snapshot(), kept~ : PageKept = PageKept::new(), who~ : String = "sub_lin_1") -> DraftPage {
   let sent : Array[(String, String)] = []
+  let private_sent : Array[(String, String, String)] = []
   let tells : Array[(Ev) -> Unit] = []
   let host = LinkPluginHost::{
     ..standalone_plugin_host("https://relay.example.com", fn() { () }, fn(_s) { () }, fn(_u) { () }),
@@ -24,6 +26,7 @@ fn draft_page(phone : Bool, snap~ : UiSnapshot = demo_snapshot(), kept~ : PageKe
     if tells.length() == 0 { tells.push(emit) }
     match cmd {
       Cmd::SendMessage(id, _, text) => sent.push((id, text))
+      Cmd::TellMyAi(id, req, text) => private_sent.push((id, req, text))
       _ => handle_cmd_pure(cmd, emit)
     }
   })
@@ -32,7 +35,7 @@ fn draft_page(phone : Bool, snap~ : UiSnapshot = demo_snapshot(), kept~ : PageKe
   }, w=if phone { 390.0 } else { 1060.0 }, h=if phone { 844.0 } else { 740.0 }, platform=if phone { 1 } else { 0 })
   worker.send(Cmd::RefreshAll)
   t.run_for(1200.0)
-  DraftPage::{ t, phone, sent, tell: fn(ev : Ev) -> Unit { if tells.length() > 0 { (tells[0])(ev) } } }
+  DraftPage::{ t, phone, sent, private_sent, tell: fn(ev : Ev) -> Unit { if tells.length() > 0 { (tells[0])(ev) } } }
 }
 
 fn DraftPage::open(self : DraftPage, title : String) -> Unit {
@@ -209,4 +212,188 @@ test "another account finds nothing of what was written, in no chat" {
   p.open(a.1)
   if p.field() != Some("") { panic("a window for another account") }
   p.t.dispose()
+}
+
+fn private_page(phone : Bool) -> DraftPage {
+  let base = demo_snapshot()
+  let snap = ht_with("ch-billing", [], [("lnk-lin-claude", AiNow::Listens)], UiSnapshot::{ ..base, takes_asides: ["ch-billing"], ai_elsewhere: true })
+  let p = draft_page(phone, snap~)
+  p.open(room_name(snap, "ch-billing"))
+  p
+}
+
+fn DraftPage::to_ai(self : DraftPage) -> Unit {
+  self.t.click(view::Role::Button, label="只跟 Claude 说")
+  self.t.run_for(400.0)
+}
+
+fn DraftPage::leave_ai(self : DraftPage) -> Unit {
+  self.t.click(view::Role::Button, label=say_back_to_all())
+  self.t.run_for(400.0)
+}
+
+test "private drafts never enter the public field and the recipient survives a switch and a send" {
+  for phone in [false, true] {
+    let p = private_page(phone)
+    p.write("for everyone")
+    p.to_ai()
+    debug_assert(p.field() == Some(""), "new audience, empty field")
+    p.write("just for Claude")
+    p.leave_ai()
+    debug_assert(p.field() == Some("for everyone"), "public draft")
+    p.to_ai()
+    debug_assert(p.field() == Some("just for Claude"), "private draft")
+    p.send()
+    debug_assert(p.sent.length() == 0 && p.field() == Some(""), "no public send")
+    p.write("still private")
+    p.send()
+    debug_assert(p.private_sent.length() == 2 && p.private_sent[0].2 == "just for Claude" && p.private_sent[1].2 == "still private")
+    p.leave_ai()
+    p.send()
+    debug_assert(p.sent == [("ch-billing", "for everyone")], "only the public words")
+    p.t.dispose()
+  }
+}
+
+test "private drafts stay in their chat and their tab and survive the AI leaving" {
+  for phone in [false, true] {
+    let p = private_page(phone)
+    p.to_ai()
+    p.write("only here")
+    let (_, b) = draft_rooms(demo_snapshot())
+    p.open(b.1)
+    debug_assert(p.field() == Some(""), "another chat")
+    p.open(room_name(demo_snapshot(), "ch-billing"))
+    debug_assert(p.field() == Some("only here"), "private on return")
+    (p.tell)(ht_state(AiNow::Away))
+    p.t.run_for(500.0)
+    debug_assert(p.field() == Some(""), "the AI is away")
+    p.send()
+    (p.tell)(ht_state(AiNow::Listens))
+    p.t.run_for(500.0)
+    debug_assert(p.field() == Some("") && p.sent.length() == 0, "public until explicitly chosen")
+    p.to_ai()
+    debug_assert(p.field() == Some("only here"), "the private draft survived")
+    p.t.dispose()
+    let other = private_page(phone)
+    debug_assert(other.field() == Some(""), "a reload starts public")
+    other.to_ai()
+    debug_assert(other.field() == Some(""), "a reload has its own private draft")
+    other.t.dispose()
+  }
+}
+
+test "private and public submit callbacks are bound to their editors, even before the next frame" {
+  let kept = PageKept::new()
+  let account = signals::signal("lin")
+  let drafts = Drafts::new(kept.drafts, fn() { account.get() })
+  drafts.to("chat")
+  drafts.field.set("public")
+  drafts.note()
+  drafts.address("chat", true, question="which one?")
+  let d = match drafts.reply("chat") { Some(d) => d; None => panic("no reply") }
+  d.field.set("the first")
+  debug_assert(drafts.take("chat") is None && drafts.take_reply("chat", "elsewhere") is None, "stale presses")
+  drafts.address("chat", false)
+  debug_assert(drafts.take_reply("chat", "chat") is None, "stale private press")
+  debug_assert(kept.drafts.v.length() == 1 && kept.drafts.v[0].text == "public", "host only knows public words")
+  drafts.address("chat", true)
+  debug_assert(drafts.take_reply("chat", "chat") == Some("「which one?」\nthe first"), "question travels in the private draft")
+  d.field.set("no quote now")
+  debug_assert(drafts.take_reply("chat", "chat") == Some("no quote now"), "sent question cleared")
+  d.field.set("still private")
+  account.set("maya")
+  debug_assert(drafts.take_reply("chat", "chat") is None && drafts.take("chat") is None, "account switched")
+  drafts.forget()
+  account.set("lin")
+  debug_assert(drafts.reply("chat") is None, "a cleared account leaves no private text")
+}
+
+test "one private reply button per set of questions and only a chosen question is quoted" {
+  for phone in [false, true] {
+    let p = private_page(phone)
+    let ask = fn(list : ImmArray[String]) {
+      (p.tell)(Ev::StatusSaid("ch-billing", ChatStatus::{ ..ts_status(2L), waiting: list }))
+      p.t.run_for(600.0)
+      debug_assert(p.t.all(view::Role::Button, label=say_just_reply("Claude")).length() == 1, "one reply button")
+    }
+    let tap = fn(label : String) { p.t.click(view::Role::Button, label~); p.t.run_for(500.0) }
+    ask(["first?"])
+    tap(say_just_reply("Claude"))
+    debug_assert(ts_shows(p.t, say_hidden_from_them()) && p.t.all(view::Role::Button, label=say_drop_question()).length() == 0, "no quote for one")
+    tap(say_back_to_all())
+    ask(["first?", "second?"])
+    tap("second?")
+    debug_assert(ts_shows(p.t, say_hidden_from_them()) && p.t.all(view::Role::Button, label=say_drop_question()).length() == 1, "selected question")
+    tap(say_drop_question())
+    debug_assert(p.t.all(view::Role::Button, label=say_drop_question()).length() == 0, "cleared quote")
+    p.t.dispose()
+  }
+}
+
+test "two tabs of one account have independent audiences and private editors" {
+  let tab = fn() {
+    let d = Drafts::new(signals::ref_new([]), fn() { "lin" })
+    d.to("same")
+    d
+  }
+  let a = tab()
+  let b = tab()
+  a.address("same", true)
+  if a.reply("same") is Some(d) { d.field.set("private in a") }
+  b.field.set("public in b")
+  debug_assert(!b.alone("same") && b.take("same") == Some(("same", "public in b")))
+  b.address("same", true)
+  debug_assert(b.take_reply("same", "same") is None, "private in a never reaches b")
+  if b.reply("same") is Some(d) { d.field.set("private in b") }
+  a.address("same", false)
+  debug_assert(b.take_reply("same", "same") == Some("private in b"), "a cannot change b")
+  a.address("same", true)
+  debug_assert(a.take_reply("same", "same") == Some("private in a"), "b cannot change a")
+}
+
+test "the private hint and audience fit together with the fold control in five languages" {
+  for lang in ["zh", "zh-TW", "en", "ja", "ko"] {
+    set_language(lang)
+    for width in [320.0, 768.0] {
+      let (t, tell, _) = ht_page(width~, long=true)
+      tell(Ev::TakesAsides("ch-billing"))
+      tell(ht_state(AiNow::Listens))
+      let hint = say_only_to("Claude")
+      t.click(view::Role::Button, label=hint)
+      t.run_for(500.0)
+      let f = t.get(view::Role::TextField, label=hint).rect
+      let face = t.get(view::Role::Button, label=say_back_to_all()).rect
+      let close = t.get(view::Role::Button, label=say_close()).rect
+      let need = ui::measure_text_width(hint, if width == 320.0 { 17.0 } else { 14.0 })
+      debug_assert(t.lines_of(say_hidden_from_them()).length() == 1 && f.2 >= need && f.0 >= face.0 + face.2 - 2.0 && f.0 + f.2 <= close.0 + 2.0, "\{lang} at \{width}: need \{need} for \{hint}, face \{place_words(face)}, field \{place_words(f)}, close \{place_words(close)}")
+      if width == 768.0 && t.try_get(view::Role::Button, label=say_fold_ais()) is Ok(fold) {
+        debug_assert(fold.rect.0 + fold.rect.2 <= face.0, "fold and AI do not overlap")
+      }
+      t.dispose()
+    }
+  }
+  set_language("zh")
+}
+
+test "a private message retried after a network failure stays private even after leaving that mode" {
+  for phone in [false, true] {
+    let p = private_page(phone)
+    p.to_ai()
+    p.write("unshared")
+    (p.tell)(Ev::ConnectionStateChanged(ConnectionState::Offline))
+    p.t.run_for(400.0)
+    p.send()
+    debug_assert(p.sent.length() == 0 && p.private_sent.length() == 1, "offline send to AI only")
+    let (id, req, words) = p.private_sent[0]
+    debug_assert(id == "ch-billing" && words == "unshared")
+    p.leave_ai()
+    (p.tell)(Ev::ConnectionStateChanged(ConnectionState::Online))
+    (p.tell)(Ev::MessageSendResult(req, id, false, false, Notice::NotSent(Why::Slow)))
+    p.t.run_for(800.0)
+    p.t.click(view::Role::Button, label=say_send_again())
+    p.t.run_for(600.0)
+    debug_assert(p.private_sent.length() == 2 && p.private_sent[1] == (id, req, words) && p.sent.length() == 0, "same private request")
+    p.t.dispose()
+  }
 }
