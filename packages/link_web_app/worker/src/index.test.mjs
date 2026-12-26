@@ -107,6 +107,51 @@ test("the two entry pages can be compressed and still revalidate their own copie
   }
 });
 
+test("a missing asset is not cached and the same URL works after a rollback", async () => {
+  const url = "https://monoid.link/assets/0123456789abcdef/boot-en.mjs";
+  const immutable = "public, max-age=31536000, immutable";
+  // The static host applies the /assets/* rule even to a missing file.
+  let failure;
+  const env = {
+    ASSETS: {
+      async fetch(req) {
+        if (failure) return new Response(null, { status: failure, headers: { "Cache-Control": immutable } });
+        const headers = { ETag: '"restored"' };
+        if (req.headers.get("If-None-Match") === headers.ETag) return new Response(null, { status: 304, headers });
+        return new Response("export {}", { headers });
+      },
+    },
+  };
+  for (const status of [404, 503]) {
+    failure = status;
+    for (const method of ["GET", "HEAD"]) {
+      const request = new Request(url, { method, headers: { "Accept-Encoding": "br" } });
+      const error = await worker.fetch(request, env);
+      assert.equal(error.status, status);
+      assert.equal(error.headers.get("cache-control"), "no-store");
+      assert.equal(error.headers.get("x-content-type-options"), "nosniff");
+      assert(!error.headers.has("content-encoding"));
+    }
+  }
+  failure = null;
+  const restored = await worker.fetch(new Request(url), env);
+  assert.equal(restored.status, 200);
+  assert.equal(await restored.text(), "export {}");
+  assert.equal(restored.headers.get("cache-control"), immutable);
+  const headers = { "If-None-Match": restored.headers.get("etag") };
+  const unchanged = await worker.fetch(new Request(url, { headers }), env);
+  assert.equal(unchanged.status, 304);
+  assert.equal(unchanged.headers.get("cache-control"), immutable);
+});
+
+test("other missing static files cannot be cached either", async () => {
+  for (const path of ["/assets/old/boot.css", "/cli/v0.0.1/monoid-link-linux-x64", "/missing.html"]) {
+    const { resp } = await ask(path);
+    assert.equal(resp.status, 404, path);
+    assert.equal(resp.headers.get("cache-control"), "no-store", path);
+  }
+});
+
 test("a file of the command line comes from the site as it is, and stays for good", async () => {
   const { resp, asked } = await ask(FILE);
   assert.equal(resp.status, 200);

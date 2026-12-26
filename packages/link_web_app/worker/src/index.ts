@@ -131,7 +131,7 @@ function jsonNotFound(): Response {
   return withSecurityHeaders(
     new Response(JSON.stringify({ error: "not_found" }), {
       status: 404,
-      headers: { "Content-Type": "application/json; charset=utf-8" },
+      headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
     }),
   );
 }
@@ -201,12 +201,11 @@ export default {
         }
       }
       const assetResp = await env.ASSETS.fetch(request);
-      const extra: Array<readonly [string, string]> = assetResp.ok || assetResp.status === 304
-        ? [
-            ["Vary", "Accept-Encoding"],
-            ["Cache-Control", "public, max-age=31536000, immutable"],
-          ]
-        : [];
+      // The /assets/* rule also matches a miss. A rollback can restore this exact URL.
+      const extra: Array<readonly [string, string]> = [
+        ["Vary", "Accept-Encoding"],
+        ["Cache-Control", assetResp.ok || assetResp.status === 304 ? "public, max-age=31536000, immutable" : "no-store"],
+      ];
       if (assetType && assetResp.ok) {
         extra.push(["Content-Type", assetType]);
       }
@@ -243,6 +242,7 @@ export default {
 
     // `/join` is served directly from static `join.html` (generated alongside `index.html`).
     const assetResp = await env.ASSETS.fetch(request);
+    if (assetResp.status >= 400) return withSecurityHeaders(assetResp, [["Cache-Control", "no-store"]]);
     const isHtml =
       pathname === "/" ||
       pathname === "/join" ||
