@@ -316,8 +316,21 @@ fn admit_with_key_native(world : World, cfg : RelayConfig, channel_id : String, 
       Err(e) => return Err(AdmitFault::Later(FetchOpError::Other(0, e)))
     }
   }
+  let from_start = reads_from_start_native(roster)
+  let earlier_keys : Array[(Int64, Bytes)] = []
+  if from_start {
+    let id_pre = match load_json_state_checked(world, cfg.home_dir, "identity") {
+      Ok(Some(j)) => j
+      Ok(None) => return Err(AdmitFault::Later(FetchOpError::Other(0, "no identity on this device")))
+      Err(e) => return Err(AdmitFault::Later(FetchOpError::Other(0, e)))
+    }
+    match ensure_channel_epoch_keys_native(world, cfg, channel_id, my_uid, id_pre, roster) {
+      Ok(ks) => { for k in ks { earlier_keys.push(k) } }
+      Err(e) => return Err(AdmitFault::Later(e))
+    }
+  }
   let epoch = roster.current_epoch + 1L
-  let made = fn() -> Result[(json::Json, Bytes, Array[json::Json], Int64, Bytes, Int64, Array[String]), SealError] {
+  let made = fn() -> Result[(json::Json, Bytes, Array[json::Json], Int64, Bytes, Int64, Array[String], Array[(String, json::Json)]), SealError] {
     let id = match load_json_state_checked(world, cfg.home_dir, "identity") {
       Ok(Some(j)) => j
       Ok(None) => return Err(SealError::Other("no identity on this device"))
@@ -325,7 +338,16 @@ fn admit_with_key_native(world : World, cfg : RelayConfig, channel_id : String, 
     }
     let dev_id = id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
     let people = match collect_channel_member_keychains_native(roster) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
-    let (anchor_seq, anchor_hash, sender_seq) = match resolve_channel_tail_anchor_native(world, cfg, channel_id, info) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
+    let (anchor_seq, anchor_hash, sender_seq) = if from_start {
+      let local_ch = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
+        Ok(v) => v
+        Err(e) => return Err(SealError::Other(e))
+      }
+      let prev_ss = match local_ch { Some(cj) => cj.get_i64("sender_seq").unwrap_or(0L); None => 0L }
+      (0L, zeros(32), prev_ss)
+    } else {
+      match resolve_channel_tail_anchor_native(world, cfg, channel_id, info) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
+    }
     let root_id = match b64url_decode(id.get_str("root_id").unwrap_or("")) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
     let my_seq = match find_keychain_head_seq_native(people, my_uid) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
     let sk_sign = match b64url_decode(id.get_str("sk_device_sign").unwrap_or("")) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
@@ -339,24 +361,33 @@ fn admit_with_key_native(world : World, cfg : RelayConfig, channel_id : String, 
       },
       roster.head_hash, roster.roster_seq + 1L,
     ) { Ok(v) => v; Err(e) => return Err(SealError::Other(e)) }
-    match dry_run_apply_roster_entry(roster, entry, []) { Ok(_) => (); Err(e) => return Err(SealError::Other(e)) }
+    let next_core = match dry_run_apply_roster_entry(roster, entry, []) { Ok(st) => st; Err(e) => return Err(SealError::Other(e)) }
     let ais = ais_to_key_native(roster, Bytes::new(0))
     ais.push((link_id, pkb))
     let min_suite = chat_min_suite_native(roster)
     let boxes = seal_epoch_boxes_for_users_native(world, channel_id, epoch, key, people, "", ais, roster_include_apps_native(roster), min_suite)?
+    let extra_fields = match new_key_for_link_fields_native(world, next_core, key) { Ok(fs) => fs; Err(e) => return Err(SealError::Other(e)) }
+    if from_start {
+      let earlier = match earlier_boxes_json_native(world, channel_id, earlier_keys, "agent:" + link_id, pkb) { Ok(bs) => bs; Err(e) => return Err(SealError::Other(e)) }
+      extra_fields.push(("earlier_boxes", earlier))
+    }
     let self_done_keys = own_sealed_sibling_done_keys_for_uid_native(channel_id, my_uid, root_id, dev_id, people, boxes)
-    Ok((entry, head, boxes, anchor_seq, anchor_hash, sender_seq, self_done_keys))
+    Ok((entry, head, boxes, anchor_seq, anchor_hash, sender_seq, self_done_keys, extra_fields))
   }
-  let (entry, head, boxes, anchor_seq, anchor_hash, sender_seq, self_done_keys) = match made() {
+  let made_res = made()
+  wipe_epoch_keys_native(earlier_keys)
+  let (entry, head, boxes, anchor_seq, anchor_hash, sender_seq, self_done_keys, extra_fields) = match made_res {
     Ok(m) => m
     Err(SealError::TooOld(f)) => return Err(AdmitFault::Stop(link_ui::AiStop::Older, f.log_message()))
     // (what it takes may not have been had from the relay)
     Err(SealError::Other(e)) => return Err(AdmitFault::Later(FetchOpError::Other(0, e)))
   }
   let path = "/api/v1/channels/" + channel_id + "/links/" + link_id + "/admit"
-  let body = json_stringify_or_empty(json::Json::obj([
+  let body_fields : Array[(String, json::Json)] = [
     ("expected_epoch_id", json::Json::int(roster.current_epoch)), ("roster_entry", entry), ("epoch_boxes", json::Json::arr(boxes)),
-  ]))
+  ]
+  for f in extra_fields { body_fields.push(f) }
+  let body = json_stringify_or_empty(json::Json::obj(body_fields))
   let mut code = ""
   let sent = post_change_native(world, cfg, channel_id, roster.roster_seq + 1L, head, fn() -> (Int, String) {
     let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "POST", path, body)
