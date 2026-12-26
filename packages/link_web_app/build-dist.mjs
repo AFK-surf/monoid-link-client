@@ -280,7 +280,7 @@ try {
 
   // The release manifest records the commit. Embedding it in the module
   // would invalidate the browser's copy on every change to the UI.
-  function buildWasm(name, allowed) {
+  function buildWasm(name, allowed, ...extraFlags) {
     const raw = path.join(tmpDir, name + ".unopt.wasm");
     const final = path.join(stageDir, name + ".wasm");
     execFileSync(
@@ -288,14 +288,16 @@ try {
       ["build", "--release", "--locked", "--target", "wasm32", "--no-provenance", "--no-wasm-opt", "--wasm-plugin", "-p", name, "-o", raw],
       { cwd: repoRoot, stdio: "inherit" },
     );
-    if (wasmOpt) execFileSync(wasmOpt, [...WASM_OPT_FLAGS, raw, "-o", final], { stdio: "inherit" });
+    if (wasmOpt) execFileSync(wasmOpt, [...WASM_OPT_FLAGS, ...extraFlags, raw, "-o", final], { stdio: "inherit" });
     else fs.copyFileSync(raw, final);
     const module = new WebAssembly.Module(fs.readFileSync(final));
     const unexpected = WebAssembly.Module.imports(module).filter(i =>
       i.module !== "web" || i.kind !== "function" || !allowed.test(i.name));
     if (unexpected.length) throw new Error(`Unexpected ${name} imports: ${unexpected.map(i => i.name).join(", ")}`);
   }
-  buildWasm("link_web_app", /^ml_web_/);
+  // Keeping larger single-caller functions separate makes this core
+  // compress better under Brotli and gzip, even though the raw Wasm grows.
+  buildWasm("link_web_app", /^ml_web_/, "--one-caller-inline-max-function-size=24");
   buildWasm("link_web_qr", /^ml_qr_(read|draw)$/);
 
   const esbuild = resolveEsbuild();
