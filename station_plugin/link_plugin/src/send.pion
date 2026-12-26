@@ -1,0 +1,313 @@
+///| Once the room is read to its end: what the agent says goes out, and what the op leaves behind is kept.
+
+import "link_agent"
+import "link_core"
+import "plugin_proto" as proto
+import "plugin_sdk" as sdk
+
+///| The longest message, in bytes.
+let SEND_MOST : Int = 65536
+let RETRY_FIRST_MS : Int64 = 2000L
+let RETRY_MOST_MS : Int64 = 60000L
+///| What came while the agent was at work, and it was told of but did not read, wakes it after this.
+let UNREAD_AFTER_MS : Int64 = 30000L
+///| A wake the agent did not read on is said again for something new after this: it may have been lost.
+let RUNG_MOST_MS : Int64 = 600000L
+
+fn say(key : String) -> proto::Json { proto::obj([("result", proto::js(word(cell.op.s.lang, key)))]) }
+
+fn answer(key : String) -> Result[proto::InvokeResult, Fault] { cell.op.answer = say(key); finish() }
+
+fn refuse(key : String) -> Result[proto::InvokeResult, Fault] { cell.op.bad = true; answer(key) }
+
+///| The room is read to its end.
+fn read_through() -> Result[proto::InvokeResult, Fault] {
+  match cell.op.goal {
+    Look => if cell.op.s.draft is Some(_) { send_draft() } else { finish() }
+    Read => finish_read()
+    Send => send_next()
+  }
+}
+
+fn finish_read() -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let said = reading(op.s, op.q)
+  op.q.last = proto::json_text(said)
+  op.s.rung = 0L
+  op.answer = said
+  finish()
+}
+
+fn send_next() -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let s = op.s
+  if !s.inside { return refuse("send.notIn") }
+  // (one said before goes first; the same words while it waits are that message asked again)
+  if s.draft is Some(_) { op.earlier = !op.own; return send_draft() }
+  let alone = op.text == ""
+  if !alone {
+    op.first = no_task(s.task) && !s.heeded
+    if op.first && person_unread(op.q) { s.heeded = true; return refuse("send.personSpoke") }
+    op.goes = op.text
+    if quiet(s) {
+      if !asks_first(s) { return refuse("send.nobodySaid") }
+      op.goes = word(s.lang, "question")
+      op.asked_instead = true
+    }
+  }
+  if op.to_person != "" || (op.status is Obj(_) && s.from_start) {
+    let c = match op.checked { Some(c) => c; None => return Err(Fault::Later("the room is not read yet")) }
+    let devices = link_agent::person_devices(c.invite, c.room, c.people)
+    if devices.length() > 0 { return seal_aside(c, devices) }
+    if op.to_person != "" { return refuse("send.toPersonNone") }
+  }
+  if alone { status_kept(); return answer("status.told") }
+  keep_draft(None)
+}
+
+fn lines_of(j : proto::Json, part : String) -> Array[String] {
+  match proto::jget(j, part) { Some(v) => proto::str_list(v).unwrap_or([]); None => [] }
+}
+
+fn seal_aside(c : Checked, devices : Array[(String, Bytes)]) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let up_to = if op.q.items.length() == 0 { 0L } else { op.s.read_seq }
+  let aside = link_core::Aside::{
+    text: link_core::clean_message_text(op.to_person), waiting: lines_of(op.status, "waiting"), done: lines_of(op.status, "done"), open: lines_of(op.status, "open"),
+    up_to,
+  }
+  let random = random(link_core::aside_random_len(devices.length()))?
+  match link_core::begin_aside(aside, c.invite.channel_id, c.invite.link_id, devices, random) {
+    Ok(s) => op.sealing = Some(s)
+    Err(e) => return Err(Fault::Later(link_core::core_error_message(e)))
+  }
+  on_aside()
+}
+
+///| Sealed to one device after another, as many a step as go into it.
+fn on_aside() -> Result[proto::InvokeResult, Fault] {
+  let s = match cell.op.sealing { Some(s) => s; None => return Err(Fault::Later("nothing is being sealed")) }
+  while s.left() > 0 {
+    if !fits(COST_BOX) { return idle("aside") }
+    match s.go_on(1) { Ok(_) => (); Err(e) => return Err(Fault::Later(link_core::core_error_message(e))) }
+  }
+  match s.sealed() { Ok(b) => keep_draft(Some(b)); Err(e) => Err(Fault::Later(link_core::core_error_message(e))) }
+}
+
+///| Kept before it is sent: whatever becomes of the network, it is one message.
+fn keep_draft(aside : Option[Bytes]) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  op.s.sender_seq = op.s.sender_seq + 1L
+  op.s.draft = Some(link_agent::Draft::{
+    client_msg_id: new_id()?, sender_seq: op.s.sender_seq, text: op.goes, label: op.s.label, aside, created_at_ms: op.now,
+  })
+  op.own = true
+  let fx = sdk::effects()
+  let _ = fx.chat_kv_put("s", op.s.text())
+  Ok(fx.then("kept"))
+}
+
+fn on_kept(results : Array[proto::AsyncResult]) -> Result[proto::InvokeResult, Fault] {
+  if sdk::failure(results, 1L) is Some(_) { cell.op.s.draft = None; return refuse("send.notKept") }
+  send_draft()
+}
+
+///| Why nothing the agent says can go out, however often it is tried.
+fn mute(c : Checked) -> Option[String] {
+  match key_here(c.room.state.current_epoch) { Some(k) if k.length() == 32 => (); _ => return Some("send.noKey") }
+  match cell.op.s.tail { Some(t) if t.hash.length() == 32 || c.room.signed_unreadable(t.seq) => None; _ => Some("send.noLast") }
+}
+
+fn send_draft() -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let (c, draft, tail) = match (op.checked, op.s.draft, op.s.tail) { (Some(c), Some(d), Some(t)) => (c, d, t); _ => return finish() }
+  if op.s.waits_for_peer && !op.s.others_in { return settled("send.peerNotIn") }
+  match mute(c) { Some(why) => return settled(why); None => () }
+  let key = key_here(c.room.state.current_epoch).unwrap_or(Bytes::new(0))
+  let sealed = agent(link_agent::seal(c.invite, c.room, c.keys, key, tail, draft, op.now, random(24)?))?
+  let fx = sdk::effects()
+  let a = agent(link_agent::signed_ask(c.invite.link_id, c.keys, "POST", link_agent::send_target(c.invite), sealed.body.to_bytes(), op.now, random(16)?))?
+  let _ = ask(fx, a)
+  Ok(fx.then("sent"))
+}
+
+fn on_sent(results : Array[proto::AsyncResult]) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let sent = match sdk::http_result(results, 1L) {
+    Some((status, body)) => link_agent::sent_of(status, body)
+    None => link_agent::Sent::SameAgain("no answer")
+  }
+  match sent {
+    Done => settled("send.sent")
+    PeerNotIn => { op.s.waits_for_peer = true; settled("send.peerNotIn") }
+    Out(why) => Err(Fault::Over(why))
+    Failed(why) => { log("a message was refused: " + why); settled("send.refused") }
+    SameAgain(why) => { log("a message is not known to be sent: " + why); look_after(backoff()); settled("send.unsettled") }
+    // (the room moved on: it is read to its end, and the same message sealed after that)
+    SealAgain => if op.steps >= 12 { look_after(1L); settled("send.unsettled") } else { op.again = false; op.page_wanted = true; read_on() }
+  }
+}
+
+///| How long until the next try: longer each time until one passes.
+fn backoff() -> Int64 {
+  let s = cell.op.s
+  s.retry_ms = if s.retry_ms == 0L { RETRY_FIRST_MS } else if s.retry_ms * 2L > RETRY_MOST_MS { RETRY_MOST_MS } else { s.retry_ms * 2L }
+  s.retry_ms
+}
+
+fn look_after(ms : Int64) -> Unit {
+  let at = cell.op.now + ms
+  if cell.op.s.look_at == 0L || cell.op.s.look_at < cell.op.now || at < cell.op.s.look_at { cell.op.s.look_at = at }
+}
+
+///| What became of the message on its way, as the agent is told it.
+fn settled(how : String) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let s = op.s
+  let was = s.draft
+  let same = match was { Some(d) => op.goal is Send && d.text != "" && d.text == op.text && op.to_person == ""; None => false }
+  let muted = how == "send.noKey" || how == "send.noLast"
+  match how { "send.unsettled" | "send.peerNotIn" => (); "send.sent" | "send.refused" => { s.draft = None; s.waits_for_peer = false }; _ => () }
+  if how == "send.sent" {
+    match was { Some(d) if d.text != "" => { s.start_due = false; if s.others_in { s.opened = true }; if no_task(s.task) { s.heeded = true } }; _ => () }
+  }
+  match op.goal {
+    Look | Read => return finish()
+    Send => ()
+  }
+  if op.earlier {
+    op.earlier = false
+    if !same {
+      if s.draft is None { return if op.steps >= 12 { refuse("send.unsettled") } else { go_on() } }
+      s.turned_away = true
+      return refuse(if muted { how } else { "send.waits" })
+    }
+  }
+  if muted { s.draft = None; s.waits_for_peer = false; s.turned_away = true; return refuse(how) }
+  if how == "send.refused" { return refuse(how) }
+  if op.first { s.heeded = true }
+  status_kept()
+  if how != "send.sent" { return answer(how) }
+  answer(
+    if op.q.items.length() > 0 { if op.text == "" && op.to_person == "" { "status.toldNew" } else { "send.sentNew" } }
+    else if op.asked_instead { "send.asked" } else if op.text != "" { "send.sent" } else if op.to_person != "" { "send.toPerson" } else { "status.told" },
+  )
+}
+
+///| The earlier message went; the room is read once more, for this one has to name it.
+fn go_on() -> Result[proto::InvokeResult, Fault] {
+  cell.op.again = false
+  cell.op.page_wanted = true
+  read_on()
+}
+
+///| The status is told its person, by the message it came with or in this chat's own view.
+fn status_kept() -> Unit {
+  let op = cell.op
+  if !(op.status is Obj(_)) { return }
+  let up_to = if op.q.items.length() == 0 { match op.s.tail { Some(t) => t.seq; None => 0L } } else { op.s.read_seq }
+  let f : Array[(String, proto::Json)] = []
+  let mut empty = true
+  for part in ["waiting", "done", "open"] {
+    let lines = lines_of(op.status, part)
+    if lines.length() > 0 { empty = false }
+    f.push((part, proto::str_list_json(lines)))
+  }
+  f.push(("at", proto::ji(op.now)))
+  f.push(("upTo", proto::ji(up_to)))
+  op.s.status = if empty { proto::Json::Null } else { proto::obj(f) }
+}
+
+///| How the chat stands, for its member's app.
+fn view(s : Kept) -> proto::Json {
+  let (stands, why) = if s.out != "" { ("out", s.out) } else if s.stopped != "" { ("stopped", s.stopped) } else if !s.inside { ("entering", "") }
+  else if s.others_in { ("connected", "") } else { ("waiting", "") }
+  proto::obj([("v", proto::ji(1L)), ("room", proto::js(s.room)), ("stands", proto::js(stands)), ("why", proto::js(why)), ("status", s.status)])
+}
+
+///| Which sentence wakes the agent now, if one does. The other side's agent's coming in is the first word of a room its own
+///| person made, once in the room's life; one that takes an earlier agent's place never speaks first.
+fn ring() -> Option[String] {
+  let s = cell.op.s
+  if s.behind || s.stopped != "" || !s.inside { return None }
+  let unread = news(s, cell.op.q)
+  if s.others_in && !s.again && !s.opened && s.makers {
+    s.opened = true
+    s.turned_away = false
+    s.start_due = !no_task(s.task)
+    s.rung = cell.op.now
+    return Some("opening")
+  }
+  let wanted = s.turned_away && s.draft is None && (match cell.op.checked { Some(c) => mute(c).is_none(); None => false })
+  if (s.rung > 0L && cell.op.now - s.rung < RUNG_MOST_MS) || !(unread || wanted) { return None }
+  s.rung = cell.op.now
+  s.turned_away = if wanted { false } else { s.turned_away }
+  Some("news")
+}
+
+///| Keeps what the op came to, wakes the agent for what is new, and answers.
+fn finish() -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let s = op.s
+  let mut wake : Option[String] = None
+  match op.goal {
+    Look => { if s.draft is None || s.waits_for_peer { s.retry_ms = 0L }; if s.look_at <= op.now && !s.behind { s.look_at = 0L }; wake = ring() }
+    // (told in the answer; woken only if it goes on without reading)
+    _ => if s.rung == 0L && news(s, op.q) { look_after(UNREAD_AFTER_MS) }
+  }
+  keep(wake)
+}
+
+fn keep(wake : Option[String]) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let s = op.s
+  let shown = proto::json_text(view(s))
+  let told = shown != s.shown
+  s.shown = shown
+  let fx = sdk::effects()
+  let _ = fx.chat_kv_put("q", op.q.text())
+  let _ = fx.chat_kv_put("s", s.text())
+  if told { let _ = fx.chat_show(view(s)) }
+  if s.look_at > 0L && s.look_at != op.armed { let _ = fx.timer(if s.look_at > op.now + 100L { s.look_at - op.now } else { 100L }) }
+  if s.out != "" { for c in op.conns { let _ = fx.ws_close(c) } }
+  match wake { Some(key) => { let _ = fx.chat_wake(key) }; None => () }
+  Ok(fx.then("done"))
+}
+
+fn on_done(results : Array[proto::AsyncResult]) -> proto::InvokeResult {
+  let op = cell.op
+  match sdk::failure(results, 2L) {
+    Some((code, why)) => { log("the chat's store did not take it: " + code + " " + why); if op.goal is Look { return sdk::fail("not_kept", why) } }
+    None => ()
+  }
+  if op.bad { sdk::fail("not_done", proto::jstr_or(op.answer, "result", "")) } else { sdk::done(op.answer) }
+}
+
+///| An op cut short: what it means for the room, and what the agent is told.
+fn cut_short(f : Fault) -> proto::InvokeResult {
+  let op = cell.op
+  let s = op.s
+  let key = match f {
+    Over(why) => { s.leave(why); op.q = Unread::none(); "" }
+    Records(why, said) => {
+      log("the room's records do not check out, it stands still: " + said)
+      s.stopped = why
+      s.rung = 0L
+      if !(op.goal is Look) { s.turned_away = true }
+      ""
+    }
+    Later(why) => {
+      log("tried again later: " + why)
+      s.look_at = op.now + backoff()
+      if op.goal is Send { if s.draft is Some(_) { "send.unsettled" } else { "send.noConnection" } } else { "read.noConnection" }
+    }
+  }
+  op.bad = key != "send.unsettled"
+  op.answer = if key != "" { say(key) } else { proto::obj([("result", proto::js(barred(s)))]) }
+  match keep(None) { Ok(r) => r; Err(_) => sdk::fail("not_done", "") }
+}
+
+///| Why the agent can do nothing in the room now, in its words; "" where it can.
+fn barred(s : Kept) -> String {
+  if s.out != "" { out_words(s.lang, s.out) } else if s.stopped != "" { stopped_words(s.lang, s.stopped) } else { "" }
+}

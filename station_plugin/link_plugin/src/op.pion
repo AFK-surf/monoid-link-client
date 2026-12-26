@@ -1,0 +1,201 @@
+///| One op of the host's as it goes on: what it is for, and what it has in hand while the host does what it asked. An op's
+///| continuations run in its own instance, one op at a time a chat, so this lives as long as the op.
+
+import "json"
+import "link_agent"
+import "link_core"
+import "plugin_proto" as proto
+import "plugin_sdk" as sdk
+
+///| What the host gives: native tests cannot link its imports.
+pub struct Host {
+  pub random : (Int) -> Option[Bytes]
+  pub log : (String) -> Unit
+}
+
+///| What an op is for once the room is read to its end.
+enum Goal {
+  // Something may be new: read it, send what waits, wake the agent.
+  Look
+  // The rest of what is unread, for `link_read`.
+  Read
+  Send
+}
+
+enum Fault {
+  // Another try may pass.
+  Later(String)
+  // This agent is out for good.
+  Over(String)
+  // Every record came and they do not check out: "untrusted", or "newer" for a kind not known here.
+  Records(String, String)
+}
+
+struct Checked {
+  invite : link_agent::Invite
+  keys : link_agent::AgentKeys
+  entries : Array[link_core::RosterEntry]
+  people : Array[link_core::VerifiedMemberChain]
+  room : link_agent::Room
+}
+
+struct Op {
+  mut host : Host
+  mut goal : Goal
+  mut now : Int64
+  mut conns : Array[Int64]
+  mut steps : Int
+  // What this step has cost by now, by the reckoning below.
+  mut spent : Int
+  mut s : Kept
+  mut q : Unread
+  mut own_keys : Option[link_agent::AgentKeys]
+  // The room as this op read it.
+  mut asked : Array[String]
+  mut roster : Array[json::Json]
+  mut entries : Array[link_core::RosterEntry]
+  mut waiting : Array[String]
+  mut people : Array[link_core::VerifiedMemberChain]
+  mut check : Option[link_agent::RoomCheck]
+  mut logs : Map[String, String]
+  mut checked : Option[Checked]
+  mut page : String
+  mut page_failed : String
+  // The page's messages not taken in yet, once it is parsed, and whether the server has more after them.
+  mut rows : Option[Array[json::Json]]
+  mut rows_more : Bool
+  // The long message whose beginning this op wrote down.
+  mut begun : Int64
+  mut begun_look : Int64
+  mut page_from : Int64
+  mut limit : Int
+  mut epochs : Array[Int64]
+  mut page_wanted : Bool
+  mut refill : Bool
+  mut again : Bool
+  mut records_again : Bool
+  // `link_send`'s.
+  mut text : String
+  mut to_person : String
+  mut status : proto::Json
+  mut goes : String
+  mut asked_instead : Bool
+  mut first : Bool
+  // The draft on its way is one said before this call.
+  mut earlier : Bool
+  // It is this call's own.
+  mut own : Bool
+  // The last reading again.
+  mut repeat : Bool
+  // When a timer already set goes off.
+  mut armed : Int64
+  mut sealing : Option[link_core::AsideSealing]
+  // The frame of a socket's op.
+  mut frame : String
+  // What is answered, and whether as an error.
+  mut answer : proto::Json
+  mut bad : Bool
+}
+
+fn no_host() -> Host { Host::{ random: fn(_n) { None }, log: fn(_s) { () } } }
+
+fn blank_op(host : Host) -> Op {
+  Op::{
+    host, goal: Goal::Look, now: 0L, conns: [], steps: 0, spent: 0, own_keys: None, s: Kept::blank(), q: Unread::none(), asked: [], roster: [], entries: [], waiting: [], people: [], check: None, logs: Map::new(), checked: None, page: "", page_failed: "", rows: None, rows_more: false, begun: 0L, begun_look: 0L,
+    page_from: 0L, limit: PAGE_MOST, epochs: [], page_wanted: true, refill: false, again: false, records_again: false, text: "", to_person: "",
+    status: proto::Json::Null, goes: "", asked_instead: false, first: false, earlier: false, sealing: None, frame: "", answer: proto::Json::Null, bad: false, own: false, repeat: false, armed: 0L,
+  }
+}
+
+// (a holder, for a module's own value cannot be set anew)
+struct Now {
+  mut op : Op
+}
+
+let cell : Now = Now::{ op: blank_op(no_host()) }
+
+fn log(text : String) -> Unit { (cell.op.host.log)("link: " + text) }
+
+// What work costs, in thousands of the fuel a step has 100 million of (`limits` in the manifest), measured in the built
+// module and rounded up. Work that does not fit the step any more waits for the next.
+let STEP_MOST : Int = 75000
+///| A key of suite 2 made, sealed to or opened.
+let COST_BOX : Int = 12500
+///| What is said to this agent alone, opened.
+let COST_ASIDE : Int = 17000
+let COST_ENTRY_READ : Int = 420
+let COST_ENTRY_CHECKED : Int = 620
+let COST_PERSON : Int = 2500
+let COST_MESSAGE : Int = 1100
+///| For each 1000 characters of a message as it comes.
+let COST_MESSAGE_KB : Int = 520
+///| For each 1000 characters of an answer handed over and parsed.
+let COST_ANSWER_KB : Int = 90
+
+fn spend(cost : Int) -> Unit { cell.op.spent = cell.op.spent + cost }
+
+///| Whether work of this cost still goes into this step, and if so counts it. The first of a step always does.
+fn fits(cost : Int) -> Bool {
+  if cell.op.spent > 0 && cell.op.spent + cost > STEP_MOST { return false }
+  spend(cost)
+  true
+}
+
+fn random(n : Int) -> Result[Bytes, Fault] {
+  let out = Bytes::new(n)
+  let mut at = 0
+  while at < n {
+    // (the host gives 1024 at a time)
+    let want = if n - at > 1024 { 1024 } else { n - at }
+    match (cell.op.host.random)(want) {
+      Some(b) if b.length() == want => { for i in 0..<want { out[at + i] = b[i] }; at = at + want }
+      _ => return Err(Fault::Later("no randomness"))
+    }
+  }
+  Ok(out)
+}
+
+fn new_id() -> Result[String, Fault] {
+  let b = random(16)?
+  b[6] = (0x40 | (b[6].to_int() & 0x0F)).to_byte()
+  b[8] = (0x80 | (b[8].to_int() & 0x3F)).to_byte()
+  match link_core::bytes_to_uuid(b) { Ok(s) => Ok(s); Err(m) => Err(Fault::Later(m)) }
+}
+
+fn fault_of(e : link_agent::AgentError) -> Fault {
+  match e { Gone(m) => Fault::Over(m); e => Fault::Later(link_agent::agent_error_message(e)) }
+}
+
+fn agent[T](r : Result[T, link_agent::AgentError]) -> Result[T, Fault] { match r { Ok(v) => Ok(v); Err(e) => Err(fault_of(e)) } }
+
+fn invite_of(s : Kept) -> Result[link_agent::Invite, Fault] { agent(link_agent::read_invite(s.token)) }
+
+///| Made once an op: the box's public key costs as much as checking a page.
+fn keys_of(s : Kept) -> Result[link_agent::AgentKeys, Fault] {
+  match cell.op.own_keys { Some(k) => return Ok(k); None => () }
+  spend(COST_BOX)
+  let k = agent(link_agent::AgentKeys::from_secrets(s.seed, s.box, link_core::suite_id_v2))?
+  cell.op.own_keys = Some(k)
+  Ok(k)
+}
+
+fn parsed(text : String) -> Result[json::Json, Fault] { match json::parse(text) { Ok(j) => Ok(j); Err(_) => Err(Fault::Later("an answer is not JSON")) } }
+
+fn ask(fx : sdk::Effects, a : link_agent::Ask) -> Int64 {
+  let headers : Array[proto::Header] = []
+  for h in a.headers { headers.push(proto::Header::{ name: h.0, value: h.1 }) }
+  fx.http(a.verb, link_core::DEFAULT_SERVER_URL + a.target, headers, a.body.to_string(), "")
+}
+
+fn read_of(fx : sdk::Effects, invite : link_agent::Invite, keys : link_agent::AgentKeys, target : String) -> Result[Int64, Fault] {
+  Ok(ask(fx, agent(link_agent::signed_ask(invite.link_id, keys, "GET", target, Bytes::new(0), cell.op.now, random(16)?))?))
+}
+
+///| The answer to a read. What the server refuses is asked again later like a failure of the network, for something between
+///| here and there may have said it: 410 alone says this agent is out.
+fn answered(results : Array[proto::AsyncResult], id : Int64) -> Result[String, Fault] {
+  match sdk::http_result(results, id) {
+    Some((status, body)) => match link_agent::answer_of(status, body) { Ok(_) => Ok(body); Err(e) => Err(fault_of(e)) }
+    None => { let f = sdk::failure(results, id).unwrap_or(("none", "no answer")); Err(Fault::Later(f.0 + " " + f.1)) }
+  }
+}

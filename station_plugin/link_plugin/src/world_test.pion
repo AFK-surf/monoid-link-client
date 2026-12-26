@@ -1,0 +1,485 @@
+///| A room and its server made here with fixed keys, and the plugin as a station runs it under the manifest's own limits: its
+///| code here, or the module built of it where `LINK_PLUGIN_MODULE` names one.
+///| What the server says is made anew before each step, from what it has by then. No network, no clock.
+
+import "crypto"
+import "json"
+import "link_agent"
+import "link_core"
+import "plugin_harness" as harness
+import "plugin_proto" as proto
+
+///| (`debug_assert` is left out of a release build, which the tests against the module are)
+fn assert(holds : Bool, what : String) -> Unit { if !holds { panic(what) } }
+
+fn must[T](r : Result[T, link_core::CoreError], ctx : String) -> T {
+  match r { Ok(v) => v; Err(e) => panic(ctx + ": " + link_core::core_error_message(e)) }
+}
+
+fn good[T](r : Result[T, link_agent::AgentError], ctx : String) -> T {
+  match r { Ok(v) => v; Err(e) => panic(ctx + ": " + link_agent::agent_error_message(e)) }
+}
+
+fn tseed(tag : Int) -> Bytes { crypto::sha256(("link_plugin test " + tag.to_string()).to_bytes()) }
+
+fn some_random(tag : Int, n : Int) -> Bytes {
+  let mut out = Bytes::new(0)
+  let mut i = 0
+  while out.length() < n { out = link_core::concat2(out, tseed(tag * 1000 + i)); i = i + 1 }
+  out.slice(0, n)
+}
+
+let t0 : Int64 = 1797866000000L
+let room_id : String = "55555555-5555-4555-8555-555555555555"
+let lin_id : String = "11111111-1111-4111-8111-111111111111"
+let maya_id : String = "22222222-2222-4222-8222-222222222222"
+let lin_link : String = "66666666-6666-4666-8666-666666666661"
+let maya_link : String = "66666666-6666-4666-8666-666666666662"
+let join_id : String = "88888888-8888-4888-8888-888888888888"
+
+struct Someone {
+  user_id : String
+  device_id : String
+  sk : Bytes
+  box_secret : Bytes
+  chain : link_core::VerifiedMemberChain
+  log : String
+}
+
+fn b64(b : Bytes) -> json::Json { json::Json::str(link_core::b64url_encode(b)) }
+
+fn text_of(j : json::Json) -> String { match json::stringify(j) { Ok(t) => t; Err(_) => panic("stringify") } }
+
+///| `new_box`: the device's box key is of suite 2, which what is said to a person alone needs.
+fn someone(user_id : String, device_id : String, tag : Int, new_box : Bool) -> Someone {
+  let sk = tseed(tag)
+  let pk = match crypto::ed25519_public_key(sk) { Ok(k) => k; Err(_) => panic("pk") }
+  let bx = if new_box { must(link_core::box_public_key(tseed(tag + 1)), "box") } else { match crypto::x25519_public_key(tseed(tag + 1)) { Ok(k) => k; Err(_) => panic("box") } }
+  let p256 = match crypto::p256_public_key(tseed(tag + 2)) { Ok(k) => k; Err(_) => panic("p256") }
+  let backup = must(link_core::derive_backup_keys(tseed(tag + 3)), "backup")
+  let entry = must(link_core::sign_person_entry(link_core::PersonKeyChainEntry::{
+    seq: 0L, prev_hash: link_core::zero_32(), kind: link_core::PersonEntryKind::Genesis,
+    device: Some(link_core::PersonDevice::{
+      device_id, label: "Laptop", platform: link_core::Platform::NativeLinux, hw_presence: link_core::HwPresence::OsKeyring,
+      pk_device_sign: pk, pk_device_box: bx, pk_approval_p256: p256, added_at_ms: t0,
+    }),
+    revoked_device_id: None, pk_recovery: Some(backup.pk_recovery), pk_backup_box: Some(backup.pk_backup_box),
+    signer_kind: link_core::SignerKind::Device, signer_id: device_id, created_at_ms: t0, sig: Bytes::new(0),
+  }, sk), "genesis")
+  let raw = must(link_core::person_entry_to_cbor_bytes(entry, true), "genesis bytes")
+  let log = json::Json::obj([("entries", json::Json::arr([json::Json::obj([("entry_b64", b64(raw))])]))])
+  Someone::{ user_id, device_id, sk, box_secret: tseed(tag + 1), chain: good(link_agent::person_of(user_id, log), "person"), log: text_of(log) }
+}
+
+fn epoch_secret(n : Int64) -> Bytes { tseed(400 + n.to_int()) }
+
+fn commit(n : Int64) -> Option[Bytes] { Some(must(link_core::compute_epoch_key_commit(room_id, n, epoch_secret(n)), "commit")) }
+
+fn agent_keys(tag : Int) -> link_agent::AgentKeys { good(link_agent::AgentKeys::from_secrets(tseed(tag), tseed(tag + 1), link_core::suite_id_v2), "keys") }
+
+///| The keys the plugin makes itself, from the first randomness it is given.
+fn plugin_keys() -> link_agent::AgentKeys { good(link_agent::AgentKeys::from_secrets(some_random(9001, 32), some_random(9002, 32), link_core::suite_id_v2), "keys") }
+
+///| How the server takes the next message.
+enum Post { Takes; Stale; Down; LostAnswer; Refuses }
+
+struct Place {
+  module : Option[Module]
+  mut lin : Someone
+  maya : Someone
+  mut entries : Array[link_core::RosterEntry]
+  mut state : link_core::RosterState
+  mut rows : Array[json::Json]
+  mut tail : link_agent::Cursor
+  // Epochs from this on are given to the plugin's agent; the earlier ones it has no key of.
+  mut keys_from : Int64
+  // The invite in use, and whose keys come out of its box.
+  mut link : String
+  mut token : String
+  mut admitted : Bool
+  mut post : Post
+  mut posts : Array[String]
+  mut handled : Int
+  mut drawn : Int
+  mut changed : Bool
+  // Requests after which `then` is done once, before the plugin's next step: something meanwhile.
+  mut meanwhile : Option[(Place) -> Unit]
+  h : harness::Harness
+}
+
+fn Place::people(self : Place) -> Array[link_core::VerifiedMemberChain] { [self.lin.chain, self.maya.chain] }
+
+fn Place::entry(self : Place, by : Someone, kind : link_core::RosterEntryKind, epoch : Int64, payload : link_core::RosterPayload) -> Unit {
+  let e = entry_of(by, self.state.roster_seq + 1L, self.state.head_hash, kind, epoch, payload)
+  self.state = must(link_core::apply_roster_entry(self.state, e, self.people()), "apply")
+  self.entries.push(e)
+  self.changed = true
+}
+
+fn entry_of(
+  by : Someone, seq : Int64, prev : Bytes, kind : link_core::RosterEntryKind, epoch : Int64, payload : link_core::RosterPayload,
+) -> link_core::RosterEntry {
+  must(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: room_id, roster_seq: seq, prev_hash: prev, kind, epoch_id: epoch,
+    actor_kind: link_core::RosterActorKind::Device, actor_root_id: by.chain.chain.root_id, actor_id: by.device_id,
+    actor_keychain_seq: 0L, payload, created_at_ms: t0 + seq * 100L, sig: Bytes::new(0),
+  }, by.sk), "roster entry")
+}
+
+///| The plugin's own manifest: the tests run under its limits and grants, from the directory of this workspace.
+fn manifest_text(world : World) -> String {
+  match fs_read(world, "link_plugin_module/manifest.json") { Ok(t) => t; Err(e) => panic("run the tests in station_plugin: " + e) }
+}
+
+///| Lin's room, with nobody else in it.
+fn new_world(world : World, new_box~ : Bool = true) -> Place {
+  let module = module_of(world)
+  let lin = someone(lin_id, "33333333-3333-4333-8333-333333333331", 10, new_box)
+  let maya = someone(maya_id, "44444444-4444-4444-8444-444444444441", 20, false)
+  let e0 = entry_of(lin, 0L, link_core::zero_32(), link_core::RosterEntryKind::ChannelCreate, 1L, link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(),
+    channel_kind: Some(link_core::ChannelKind::Chat), epoch_key_commit: commit(1L), member_user_id: Some(lin_id),
+  })
+  let state = must(link_core::init_roster(room_id, e0, [lin.chain, maya.chain]), "create")
+  let h = harness::Harness::of_text(manifest_text(world), fn(_op, _req) { "" })
+  h.set_now(t0 + 60000L)
+  let w = Place::{
+    module, lin, maya, entries: [e0], state, rows: [], tail: link_agent::room_start(), keys_from: 1L, link: "", token: "", admitted: false, post: Post::Takes, posts: [], handled: 0,
+    drawn: 0, changed: true, meanwhile: None, h,
+  }
+  let host = Host::{ random: fn(n) { w.drawn = w.drawn + 1; Some(some_random(9000 + w.drawn, n)) }, log: fn(_t) { () } }
+  h.set_driver(fn(op : Int, req : String) -> String {
+    // (no instance is kept between ops)
+    if op != proto::OP_ASYNC_COMPLETE { cell.op = blank_op(host) }
+    w.serve()
+    let taken = as_taken(req)
+    let out = match module { Some(m) => m.step(op, taken, host.random, h.now_ms()); None => plugin(host).handle(op, taken) }
+    w.serve()
+    out
+  })
+  w
+}
+
+///| What a step is told, with an answer larger than a host takes turned into the error it gives instead.
+fn as_taken(req : String) -> String {
+  if req.length() <= proto::MAX_HTTP_BODY { return req }
+  let j = match proto::parse_json(req) { Ok(j) => j; Err(e) => panic(e) }
+  let results : Array[proto::AsyncResult] = []
+  for r in proto::jarr(j, "results") {
+    results.push(match proto::async_result_of_json(r) {
+      Ok(HttpResponse(id, _, _, body)) if body.length() > proto::MAX_HTTP_BODY => proto::AsyncResult::Failed(id, "http_body", "the answer is larger than the host takes")
+      Ok(r) => r
+      Err(e) => panic(e)
+    })
+  }
+  proto::json_text(proto::async_request_json(proto::jstr_or(j, "state", ""), results, proto::jint_or(j, "nowMs", 0L)))
+}
+
+///| `who` with one more device, a new one: as if they had moved to it.
+fn with_device(who : Someone, device_id : String, tag : Int) -> Someone {
+  let sk = tseed(tag)
+  let pk = match crypto::ed25519_public_key(sk) { Ok(k) => k; Err(_) => panic("pk") }
+  let p256 = match crypto::p256_public_key(tseed(tag + 2)) { Ok(k) => k; Err(_) => panic("p256") }
+  let seq = who.chain.chain.head_seq + 1L
+  let entry = must(link_core::sign_person_entry(link_core::PersonKeyChainEntry::{
+    seq, prev_hash: who.chain.chain.head_hash, kind: link_core::PersonEntryKind::DeviceAdd,
+    device: Some(link_core::PersonDevice::{
+      device_id, label: "Phone", platform: link_core::Platform::NativeLinux, hw_presence: link_core::HwPresence::OsKeyring,
+      pk_device_sign: pk, pk_device_box: must(link_core::box_public_key(tseed(tag + 1)), "box"), pk_approval_p256: p256, added_at_ms: t0 + seq,
+    }),
+    revoked_device_id: None, pk_recovery: None, pk_backup_box: None,
+    signer_kind: link_core::SignerKind::Device, signer_id: who.device_id, created_at_ms: t0 + seq, sig: Bytes::new(0),
+  }, who.sk), "device")
+  let raw = must(link_core::person_entry_to_cbor_bytes(entry, true), "device bytes")
+  let entries = match json::parse(who.log) { Ok(j) => j.get_array("entries").unwrap_or([]); Err(_) => panic("log") }
+  entries.push(json::Json::obj([("entry_b64", b64(raw))]))
+  let log = json::Json::obj([("entries", json::Json::arr(entries))])
+  Someone::{ ..who, device_id, sk, box_secret: tseed(tag + 1), chain: good(link_agent::person_of(who.user_id, log), "person"), log: text_of(log) }
+}
+
+///| Maya comes in: by the room's link where it has one.
+fn Place::maya_in(self : Place) -> Unit {
+  let at = link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(),
+    member_root_id: Some(self.maya.chain.chain.root_id), member_user_id: Some(maya_id), anchor_seq: Some(self.tail.seq), anchor_msg_hash: Some(self.tail.hash),
+  }
+  let e = self.state.current_epoch
+  if self.state.join_link is None { self.entry(self.lin, link_core::RosterEntryKind::MemberAdd, e, link_core::RosterPayload::{ ..at, epoch_key_commit: commit(e) }); return }
+  let link = must(link_core::derive_join_link_keys(tseed(91)), "link")
+  self.entry(self.maya, link_core::RosterEntryKind::MemberJoin, e + 1L, link_core::RosterPayload::{
+    ..at, anchor_seq: Some(0L), anchor_msg_hash: Some(link_core::zero_32()), epoch_key_commit: commit(e + 1L), join_id: Some(join_id), member_name: Some("Maya"),
+    card_key_box: Some(must(link_core::seal_join_card_key(epoch_secret(e + 1L), room_id, e + 1L, join_id, tseed(94).slice(0, 24), link.card_key), "card key")),
+    join_sig: Some(must(link_core::sign_member_join(link.sign_seed, room_id, join_id, maya_id, self.maya.chain.chain.root_id), "join")),
+  })
+}
+
+///| The room says that who comes reads it from its first word.
+fn Place::reads_from_start(self : Place) -> Unit {
+  let e = self.state.current_epoch
+  let link = must(link_core::derive_join_link_keys(tseed(91)), "link")
+  self.entry(self.lin, link_core::RosterEntryKind::JoinOpen, e, link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(), epoch_key_commit: commit(e), join_id: Some(join_id), pk_join: Some(link.pk_join),
+    pk_join_box: Some(must(link_core::derive_join_box_keys(tseed(91)), "box").pk_box), card_hash: Some(tseed(93)), expires_at_ms: Some(t0 + 3600000L),
+    card_key_box: Some(must(link_core::seal_join_card_key(epoch_secret(e), room_id, e, join_id, tseed(92).slice(0, 24), link.card_key), "card key")),
+  })
+}
+
+fn Place::agent_in(self : Place, by : Someone, link : String, k : link_agent::AgentKeys) -> Unit {
+  let epoch = self.state.current_epoch + 1L
+  // (an app that gives the earlier keys says that the agent reads from the room's start; one that does not, from here)
+  let at = if self.state.join_link is Some(_) && self.keys_from == 1L { link_agent::room_start() } else { self.tail }
+  self.entry(by, link_core::RosterEntryKind::AgentAdmit, epoch, link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(),
+    epoch_key_commit: commit(epoch), link_id: Some(link), pk_agent_sign: Some(k.sign_pub), pk_agent_box: Some(k.box_pub),
+    inviter_root_id: Some(by.chain.chain.root_id), anchor_seq: Some(at.seq), anchor_msg_hash: Some(at.hash), expires_at_ms: Some(0L),
+  })
+}
+
+fn Place::agent_out(self : Place, by : Someone, link : String) -> Unit {
+  let epoch = self.state.current_epoch + 1L
+  self.entry(by, link_core::RosterEntryKind::AgentKick, epoch, link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(), epoch_key_commit: commit(epoch), link_id: Some(link),
+  })
+}
+
+///| An invite to the room as it is now.
+fn Place::invite(self : Place, link : String) -> String {
+  let uuid = fn(s : String) -> Bytes { match link_core::uuid_to_bytes(s) { Ok(b) => b; Err(m) => panic(m) } }
+  must(link_core::encode_chat_token(link_core::ChatToken::{
+    channel_id: uuid(room_id), link_id: uuid(link), secret: tseed(90), creator_root_id: self.lin.chain.chain.root_id,
+    roster_seq: self.state.roster_seq, roster_head: self.state.head_hash, flags: 0,
+  }), "token")
+}
+
+fn Place::says(self : Place, by : Someone, text : String) -> Unit {
+  self.writes(by, link_core::encode_structured_message(link_core::StructuredMessage::{
+    kind: link_core::MessageKind::Message, text, agent_label: None, person_name: None, aside: None,
+  }))
+}
+
+///| `by` says `words` to the agent of `link` alone, whose box key is `to`; "" as `text` says nothing else.
+fn Place::says_alone(self : Place, by : Someone, text : String, words : String, link : String, to : Bytes) -> Unit {
+  let aside = must(link_core::seal_aside(
+    link_core::Aside::{ ..link_core::Aside::nothing(), text: words }, room_id, by.device_id, [(link, to)], some_random(7, link_core::aside_random_len(1)),
+  ), "aside")
+  self.writes(by, link_core::encode_structured_message(link_core::StructuredMessage::{
+    kind: link_core::MessageKind::Message, text, agent_label: None, person_name: None, aside: Some(aside),
+  }))
+}
+
+fn Place::writes(self : Place, by : Someone, body_json : String) -> Unit {
+  let seq = self.tail.seq + 1L
+  let inner = link_core::EnvelopeInner::{
+    proto_v: link_core::proto_version, channel_id: room_id, epoch_id: self.state.current_epoch, roster_head_hash: self.state.head_hash,
+    prev_channel_msg_hash: self.tail.hash, sender_kind: link_core::SenderKind::Human, sender_root_id: by.chain.chain.root_id, sender_id: by.device_id,
+    via_link_id: None, sender_seq: seq, client_msg_id: "77777777-7777-4777-8777-77777777" + (1000L + seq).to_string(), msg_type: link_core::MsgType::Text, body_json,
+    created_at_ms: t0 + 5000L + seq, sig: Bytes::new(0),
+  }
+  let (r, hash) = must(link_core::sign_and_seal_envelope(epoch_secret(self.state.current_epoch), tseed(700 + seq.to_int()).slice(0, 24), inner, by.sk), "seal")
+  self.rows.push(row(seq, r.epoch_id, r.sender_tag, r.client_msg_id, r.nonce, r.ct))
+  self.tail = link_agent::Cursor::{ seq, hash }
+  self.changed = true
+}
+
+///| The other side's agent, of keys `k` under `link`, says `text`.
+fn Place::agent_says(self : Place, link : String, k : link_agent::AgentKeys, text : String) -> Unit {
+  let inv = good(link_agent::read_invite(self.invite(link)), "invite")
+  let n = self.tail.seq + 1L
+  let draft = link_agent::Draft::{ client_msg_id: "99999999-9999-4999-8999-99999999" + (1000L + n).to_string(), sender_seq: n, text, label: "Helper", created_at_ms: t0 + 9000L, aside: None }
+  let s = good(link_agent::seal(inv, self.room(inv), k, epoch_secret(self.state.current_epoch), self.tail, draft, t0, tseed(800 + n.to_int()).slice(0, 24)), "seal")
+  self.takes(s.body)
+}
+
+fn Place::room(self : Place, inv : link_agent::Invite) -> link_agent::Room {
+  good(link_agent::verify_room(inv, self.entries, self.people(), None), "room")
+}
+
+///| Takes a sealed message as the server does.
+fn Place::takes(self : Place, body : String) -> Unit {
+  let j = match json::parse(body) { Ok(j) => j; Err(_) => panic("body") }
+  let f = fn(k : String) -> Bytes { match link_core::b64url_decode(j.get_str(k).unwrap_or("")) { Ok(b) => b; Err(_) => panic(k) } }
+  // (one of that number is in already)
+  for r in self.rows { if r.get_str("client_msg_id") == j.get_str("client_msg_id") { return } }
+  let seq = self.tail.seq + 1L
+  let epoch = j.get_i64("expected_epoch_id").unwrap_or(0L)
+  assert(epoch == self.state.current_epoch && j.get_i64("expected_tail_seq") == Some(self.tail.seq) && j.get_i64("expected_roster_seq") == Some(self.state.roster_seq), "sealed for the room as it is")
+  self.rows.push(row(seq, epoch, f("sender_tag"), j.get_str("client_msg_id").unwrap_or(""), f("nonce_b64"), f("ct_b64")))
+  self.tail = link_agent::Cursor::{ seq, hash: opened(self, seq).1 }
+  self.changed = true
+}
+
+fn open_record(r : link_core::EnvelopeRecord) -> (link_core::EnvelopeInner, Bytes) {
+  let inner = must(link_core::envelope_inner_from_cbor_bytes(must(link_core::open_envelope_bytes(epoch_secret(r.epoch_id), r), "open")), "inner")
+  (inner, must(link_core::envelope_inner_hash(inner), "hash"))
+}
+
+///| Message `seq` as who has the room's key reads it, and its hash.
+fn opened(w : Place, seq : Int64) -> (link_core::EnvelopeInner, Bytes) {
+  let j = w.rows[(seq - 1L).to_int()]
+  let f = fn(k : String) -> Bytes { match link_core::b64url_decode(j.get_str(k).unwrap_or("")) { Ok(b) => b; Err(_) => panic(k) } }
+  let epoch_id = j.get_i64("epoch_id").unwrap_or(0L)
+  let r = link_core::EnvelopeRecord::{
+    channel_id: room_id, seq, epoch_id, sender_tag: f("sender_tag"), client_msg_id: j.get_str("client_msg_id").unwrap_or(""), nonce: f("nonce_b64"), ct: f("ct_b64"),
+  }
+  open_record(r)
+}
+
+fn Place::text_at(self : Place, seq : Int64) -> String { link_core::decode_structured_message(opened(self, seq).0.body_json).text }
+
+fn row(seq : Int64, epoch : Int64, tag : Bytes, id : String, nonce : Bytes, ct : Bytes) -> json::Json {
+  json::Json::obj([
+    ("seq", json::Json::int(seq)), ("epoch_id", json::Json::int(epoch)), ("sender_tag", b64(tag)),
+    ("client_msg_id", json::Json::str(id)), ("nonce_b64", b64(nonce)), ("ct_b64", b64(ct)),
+  ])
+}
+
+let api : String = "https://link.monoid.build"
+
+///| The server: takes what was posted since, and says what it has.
+fn Place::serve(self : Place) -> Unit {
+  let inv = match self.token { "" => return; t => good(link_agent::read_invite(t), "invite") }
+  let mut asked = false
+  while self.handled < self.h.sent.length() {
+    let r = self.h.sent[self.handled]
+    self.handled = self.handled + 1
+    asked = true
+    if r.method != "POST" || !r.url.ends_with("/envelopes") { continue }
+    self.posts.push(r.body)
+    let was = self.post
+    self.post = Post::Takes
+    self.changed = true
+    match was {
+      Takes => self.takes(r.body)
+      LostAnswer => self.takes(r.body)
+      _ => ()
+    }
+  }
+  if asked { match self.meanwhile { Some(f) => { self.meanwhile = None; f(self) }; None => () } }
+  if !self.changed { return }
+  self.changed = false
+  let (status, body) = match self.post {
+    Takes => (200, "{}")
+    Stale => (409, "{\"code\":\"stale_tail\"}")
+    Down | LostAnswer => (503, "")
+    Refuses => (400, "{\"code\":\"bad_request\"}")
+  }
+  self.h.route("POST", api + link_agent::send_target(inv), status, body)
+  for r in self.rows { self.h.route_asked("POST", api + link_agent::send_target(inv), r.get_str("client_msg_id").unwrap_or("-"), 409, "{\"code\":\"idempotency_conflict\"}") }
+  self.give(inv)
+}
+
+fn Place::give(self : Place, inv : link_agent::Invite) -> Unit {
+  let get = fn(target : String, body : String) -> Unit { self.h.route("GET", api + target, 200, body) }
+  let k = plugin_keys()
+  self.h.route("POST", api + "/api/v1/links/" + self.link + "/redeem", 200, text_of(json::Json::obj([
+    ("link_id", json::Json::str(self.link)), ("channel_id", json::Json::str(room_id)), ("state", json::Json::str(if self.admitted { "active" } else { "pending_redeem" })),
+    ("pk_agent_sign", b64(k.sign_pub)), ("pk_agent_box", b64(k.box_pub)),
+  ])))
+  let items : Array[json::Json] = []
+  for i in 0..<self.entries.length() {
+    items.push(json::Json::obj([("roster_seq", json::Json::int(i.to_int64())), ("entry_b64", b64(must(link_core::roster_entry_to_cbor_bytes(self.entries[i], true), "entry")))]))
+  }
+  get(link_agent::roster_target(inv), text_of(json::Json::obj([("channel_id", json::Json::str(room_id)), ("roster_entries", json::Json::arr(items))])))
+  for who in [self.lin, self.maya] { get(good(link_agent::person_target(who.user_id), "person"), who.log) }
+  for limit in [PAGE_MOST, PAGE_SMALL, 1] {
+    for after in 0..=self.rows.length() {
+      let tail : Array[json::Json] = []
+      for i in after..<self.rows.length() { if tail.length() < limit { tail.push(self.rows[i]) } }
+      get(link_agent::messages_target(inv, after.to_int64(), limit), text_of(json::Json::obj([
+        ("tail", json::Json::arr(tail)), ("has_more", json::Json::bool(after + tail.length() < self.rows.length())),
+      ])))
+    }
+  }
+  if self.admitted {
+    let mut e = 1L
+    while e <= self.state.current_epoch {
+      if e < self.keys_from { self.h.route("GET", api + link_agent::epoch_target(inv, e), 404, "{\"code\":\"not_found\"}") }
+      else {
+        let b = must(link_core::seal_epoch_box(room_id, e, "agent:" + self.link, k.box_pub, epoch_secret(e), link_core::concat2(tseed(80), tseed(81))), "box")
+        get(link_agent::epoch_target(inv, e), text_of(json::Json::obj([("suite_id", json::Json::int(b.suite_id.to_int64())), ("enc_b64", b64(b.enc)), ("ct_b64", b64(b.ct))])))
+      }
+      e = e + 1L
+    }
+  }
+}
+
+///| Binds the chat to the invite under `link`, as its person's app does.
+fn Place::bind(self : Place, link : String, inviter : Bool, task : String) -> Unit {
+  self.link = link
+  self.token = self.invite(link)
+  let out = self.h.chat_bind(proto::obj([
+    ("token", proto::js(self.token)), ("label", proto::js("Aide")), ("task", proto::js(task)), ("inviter", proto::Json::Bool(inviter)), ("inviterName", proto::js("Lin")),
+  ]), "en")
+  assert(out.is_done(), "bound: " + out.error_code())
+}
+
+///| Its person's app lets the plugin's agent in.
+fn Place::admit(self : Place, by : Someone) -> Unit {
+  self.agent_in(by, self.link, plugin_keys())
+  self.admitted = true
+}
+
+fn Place::conn(self : Place) -> Int64 {
+  let open = self.h.open_conns()
+  assert(open.length() == 1, "one socket: " + open.length().to_string())
+  open[0]
+}
+
+fn Place::hears(self : Place, frame : String) -> harness::Outcome { self.h.chat_frame(self.conn(), frame, false) }
+
+///| The socket is let in, or told that something is new.
+fn Place::let_in(self : Place) -> Unit { let _ = self.hears("{\"type\":\"auth_ok\"}") }
+fn Place::pushed(self : Place) -> Unit { let _ = self.hears("{\"type\":\"channel_dirty\",\"channel_id\":\"" + room_id + "\"}") }
+
+fn Place::tool(self : Place, name : String, args : Array[(String, proto::Json)]) -> harness::Outcome {
+  self.h.call(proto::OP_TOOL_CALL, proto::obj([("tool", proto::js(name)), ("args", proto::obj(args))]))
+}
+
+fn Place::read(self : Place) -> proto::Json {
+  let o = self.tool("link_read", [])
+  assert(o.is_done(), "read: " + said(o))
+  o.data()
+}
+
+fn Place::send(self : Place, text : String) -> String { said(self.tool("link_send", [("text", proto::js(text))])) }
+
+fn said(o : harness::Outcome) -> String {
+  match o.result { Done(d) => proto::jstr_or(d, "result", proto::json_text(d)); Err(_, m) => m; _ => "pending" }
+}
+
+fn texts(reading : proto::Json) -> String {
+  let out : Array[String] = []
+  for m in proto::jarr(reading, "messages") { out.push(proto::jstr_or(m, "text", "-")) }
+  out.join("|")
+}
+
+fn Place::stands(self : Place) -> String {
+  let n = self.h.chat_views.length()
+  if n == 0 { "" } else { proto::jstr_or(self.h.chat_views[n - 1], "stands", "") }
+}
+
+fn Place::woken(self : Place) -> String { self.h.wakes.join(",") }
+
+fn Place::kept_text(self : Place) -> String {
+  let kv = self.h.chat_kv("chat-1")
+  let out : Array[String] = []
+  for k in kv.keys() { out.push(kv.get(k).unwrap_or("")) }
+  out.join("\n")
+}
+
+///| Nothing the plugin asked was against its manifest or a host's rules.
+fn Place::clean(self : Place) -> Unit { assert(self.h.violations.length() == 0, self.h.violations.join("; ")) }
+
+let km_tag : Int = 60
+
+///| Lin's room with Lin's agent, the plugin's, and Maya with hers: both let in, the plugin's told so.
+fn both_in(world : World, task : String, new_box~ : Bool = true) -> Place {
+  let w = new_world(world, new_box~)
+  w.bind(lin_link, true, task)
+  w.admit(w.lin)
+  w.let_in()
+  w.maya_in()
+  w.agent_in(w.maya, maya_link, agent_keys(km_tag))
+  w.pushed()
+  w
+}
