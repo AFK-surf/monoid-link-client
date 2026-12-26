@@ -13,6 +13,8 @@ struct OpenedJoin {
   lookup_key_b64 : String
   card : link_core::JoinCard
   inviter_account_type : link_ui::AccountType
+  /// Going in by it was asked for as this (`Cmd::EnterFor`). 0: it was not yet.
+  request : Int
 }
 
 struct PendingRefreshWaiter {
@@ -2686,6 +2688,7 @@ fn preview_join_hash(r : WebRuntime, hash_secret_str : String, is_boot_open : Bo
       lookup_key_b64: lookup_b64,
       card,
       inviter_account_type: inviter_type,
+      request: 0,
     })
     tell(link_ui::Ev::LinkOpened(link_ui::LinkFrom::{
       channel_id: card.channel_id,
@@ -2705,22 +2708,22 @@ fn on_show(r : WebRuntime, opened : OpenedJoin) -> Bool {
   r.opened_join is Some(now) && now.lookup_key_b64 == opened.lookup_key_b64
 }
 
-/// What became of the link `opened`, for the page that shows it: nothing where another link is on show by now.
-fn say_of_link(r : WebRuntime, opened : OpenedJoin, said : Array[link_ui::Ev]) -> Unit {
-  if on_show(r, opened) {
-    for ev in said {
-      (r.emit)(ev)
-    }
-  }
+/// What came of going in by the link `opened`. The page knows whether it still waits for that.
+fn say_of_link(r : WebRuntime, opened : OpenedJoin, said : link_ui::Ev) -> Unit {
+  (r.emit)(link_ui::Ev::LinkPreview(opened.request, said))
 }
 
-/// Enter only if this link is still open. A newer link keeps its own page.
+/// They are not in, and may try again.
+fn not_in_now(r : WebRuntime, opened : OpenedJoin, why : link_ui::Why) -> Unit {
+  say_of_link(r, opened, link_ui::Ev::StatusNotice(link_ui::Notice::Failed(why)))
+}
+
 fn came_in_by_link(r : WebRuntime, opened : OpenedJoin, cid : String) -> Unit {
+  say_of_link(r, opened, link_ui::Ev::SelectChannel(cid))
+  // (a link that was opened since keeps its address)
   if on_show(r, opened) {
     r.opened_join = None
-    (r.emit)(link_ui::Ev::SelectChannel(cid))
     web_op("replace_root", "")
-    (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::Idle))
   }
   sync_channel(r, cid, fn(_ok : Bool) { () })
 }
@@ -2874,12 +2877,11 @@ fn adopt_already_joined_channel(
   })
 }
 
-fn do_enter_by_link(r : WebRuntime) -> Unit {
+fn do_enter_by_link(r : WebRuntime, request : Int) -> Unit {
   let opened = match r.opened_join {
-    Some(o) => o
+    Some(o) => OpenedJoin::{ ..o, request }
     None => {
-      (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, false)))
-      (r.emit)(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
+      (r.emit)(link_ui::Ev::LinkPreview(request, link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty)))
       return ()
     }
   }
@@ -2898,13 +2900,8 @@ fn do_enter_by_link(r : WebRuntime) -> Unit {
     fn(notice : link_ui::Notice, link : Option[link_ui::LinkTrouble]) {
       match link {
         Some(why) => link_no_good(r, opened, why)
-        None => {
-          let said = [link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, true))]
-          if notice != link_ui::Notice::Nothing {
-            said.push(link_ui::Ev::StatusNotice(notice))
-          }
-          say_of_link(r, opened, said)
-        }
+        None if notice == link_ui::Notice::Nothing => not_in_now(r, opened, link_ui::Why::Again)
+        None => say_of_link(r, opened, link_ui::Ev::StatusNotice(notice))
       }
     },
   )
@@ -2923,21 +2920,15 @@ fn join_by_link(r : WebRuntime, opened : OpenedJoin, attempt : Int) -> Unit {
   let prep_body = json_str(json::Json::obj([("lookup_key_b64", json::Json::str(opened.lookup_key_b64))]))
   api_request(r, "POST", "/api/v1/join-links/prepare", prep_body, true, true, fn(st : Int, body : String) -> Unit {
     if !parse_http_status_ok(st) {
-      let once_more = fn(why : link_ui::Why) -> Unit {
-        say_of_link(r, opened, [
-          link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, true)),
-          link_ui::Ev::StatusNotice(link_ui::Notice::Failed(why)),
-        ])
-      }
       let say_why = fn() -> Unit {
         match link_refused(st, parse_error_code(body)) {
           Some(why) => link_no_good(r, opened, why)
-          None => once_more(link_ui::why_of_status(st, body))
+          None => not_in_now(r, opened, link_ui::why_of_status(st, body))
         }
       }
       // (used by themselves, before the answer to that got lost; or a link of their own)
       if st == 409 || st == 410 {
-        adopt_already_joined_channel(r, opened, say_why, fn() { once_more(link_ui::Why::Offline) })
+        adopt_already_joined_channel(r, opened, say_why, fn() { not_in_now(r, opened, link_ui::Why::Offline) })
       } else {
         say_why()
       }
@@ -2949,22 +2940,12 @@ fn join_by_link(r : WebRuntime, opened : OpenedJoin, attempt : Int) -> Unit {
 
 /// The link `opened` lets nobody in, now or later.
 fn link_no_good(r : WebRuntime, opened : OpenedJoin, why : link_ui::LinkTrouble) -> Unit {
-  say_of_link(r, opened, [
-    link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, false)),
-    link_ui::Ev::LinkOpenFailed(why),
-  ])
+  say_of_link(r, opened, link_ui::Ev::LinkOpenFailed(why))
 }
 
 fn fail_join(r : WebRuntime, opened : OpenedJoin, tech_msg : String, retry_local : Bool) -> Unit {
   eprintln("monoid.link join failed: " + tech_msg)
-  if retry_local {
-    say_of_link(r, opened, [
-      link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, true)),
-      link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::Why::Again)),
-    ])
-  } else {
-    link_no_good(r, opened, link_ui::LinkTrouble::Faulty)
-  }
+  if retry_local { not_in_now(r, opened, link_ui::Why::Again) } else { link_no_good(r, opened, link_ui::LinkTrouble::Faulty) }
 }
 
 fn submit_join_offer(
@@ -2974,7 +2955,6 @@ fn submit_join_offer(
   offer_body : String,
   attempt : Int,
 ) -> Unit {
-  let failed = link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, false))
   let offer = json::parse(offer_body).unwrap_or(json::Json::null())
   let sealed = match b64u_dec(offer.get_str("card_b64").unwrap_or("")) {
     Ok(b) if b.length() > 0 => b
@@ -2990,13 +2970,13 @@ fn submit_join_offer(
         return ()
       }
       if c.v != link_core::join_card_v2 {
-        say_of_link(r, opened, [failed, link_ui::Ev::StatusNotice(link_ui::Notice::UpdateFirst)])
+        say_of_link(r, opened, link_ui::Ev::StatusNotice(link_ui::Notice::UpdateFirst))
         return ()
       }
       c
     }
     Ok(link_core::JoinCardContent::Unsupported(_, _)) => {
-      say_of_link(r, opened, [failed, link_ui::Ev::StatusNotice(link_ui::Notice::UpdateFirst)])
+      say_of_link(r, opened, link_ui::Ev::StatusNotice(link_ui::Notice::UpdateFirst))
       return ()
     }
     Err(e) => {
@@ -3253,10 +3233,7 @@ fn submit_join_offer(
                 join_by_link(r, opened, attempt + 1)
                 return ()
               }
-              say_of_link(r, opened, [
-                link_ui::Ev::AiStepChanged(link_ui::AiStep::Failed(link_ui::AiTrouble::Other, true)),
-                link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))),
-              ])
+              not_in_now(r, opened, link_ui::why_of_status(st, resp))
             }
             adopt_already_joined_channel(r, opened, go_on, go_on)
             return ()
@@ -3265,7 +3242,7 @@ fn submit_join_offer(
           save_state(r)
           match link_refused(st, parse_error_code(resp)) {
             Some(why) => link_no_good(r, opened, why)
-            None => say_of_link(r, opened, [failed, link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, resp)))])
+            None => not_in_now(r, opened, link_ui::why_of_status(st, resp))
           }
           return ()
         }
@@ -6576,7 +6553,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
         None => emit(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
       }
     }
-    link_ui::Cmd::EnterByLink => do_enter_by_link(r)
+    link_ui::Cmd::EnterFor(request) => do_enter_by_link(r, request)
     link_ui::Cmd::LinkAgain(cid) => {
       web_op("copy_arm", "")
       link_to_give(r, cid, fn(url : String) -> Unit {
