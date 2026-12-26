@@ -243,10 +243,11 @@ fn send_ai_in_native(c : ByLink, channel_id : String, request : String, ai : Str
   Ok(())
 }
 
-/// An AI of mine is in the chat `channel_id` by the invite `link_id`: what it was wanted for goes on. Said more than once
-/// of the same AI, as a push, a sync and a command each find it in.
+/// Held as the link of a chat is made, which its person asks for and an AI that comes in: a chat has one.
 let ARRIVING : Mutex[Int] = Mutex::new(0)
 
+/// An AI of mine is in the chat `channel_id` by the invite `link_id`: what it was wanted for goes on. Said more than once
+/// of the same AI, as a push, a sync and a command each find it in.
 fn ai_is_in_native(world : World, cfg : RelayConfig, channel_id : String, link_id : String, emit : (link_ui::Ev) -> Unit) -> Unit {
   ARRIVING.with_lock(fn(_u : Int) -> Unit {
     let kept = by_link_of_native(world, cfg.home_dir, channel_id)
@@ -503,15 +504,16 @@ fn post_signed_native(world : World, cfg : RelayConfig, path : String, body_j : 
 
 // ---- The link ----
 
-/// Makes the link of a chat whose AI is in, and gives it to the person. `false`: it could not be made now.
+/// Makes the link of a chat, and gives it to the person. `false`: it could not be made now. (Under `ARRIVING`: its AI may come
+/// in meanwhile, and wants it too.)
 fn give_link_native(world : World, cfg : RelayConfig, channel_id : String, emit : (link_ui::Ev) -> Unit, clear_ai_step~ : Bool = true, fallback_task~ : String = "", req_id~ : String = "") -> Bool {
   match make_link_native(world, cfg, channel_id, fallback_task=fallback_task, emit=emit) {
     Ok((link, info, roster)) => {
       let kept = by_link_of_native(world, cfg.home_dir, channel_id)
       let cur_want = kept.get_str("want").unwrap_or("")
-      let next_want = if cur_want == "ai" {
-        "ai"
-      } else if cur_want == "link" && kept.get_str("link_id").unwrap_or("").length() > 0 && !kept.get_bool("in").unwrap_or(false) {
+      let next_want = if cur_want != "link" {
+        cur_want
+      } else if kept.get_str("link_id").unwrap_or("").length() > 0 && !kept.get_bool("in").unwrap_or(false) {
         "in"
       } else {
         ""
@@ -631,41 +633,50 @@ fn sign_link_native(world : World, cfg : RelayConfig, me : LinkMe, roster : Veri
   ]), hash))
 }
 
-/// The link of a chat once more: only the device that made it has it, and only for as long as it can be used.
-/// When `allow_create_link` is true (standalone mode), creates the link if the chat has none yet.
-fn link_again_native(world : World, cfg : RelayConfig, channel_id : String, emit : (link_ui::Ev) -> Unit, allow_create_link~ : Bool = false) -> Unit {
+/// The link of a chat once more: only the device that made it has it, and only for as long as it can be used. A chat of mine
+/// that has none yet is given one.
+fn link_again_native(world : World, cfg : RelayConfig, channel_id : String, emit : (link_ui::Ev) -> Unit) -> Unit {
   let not = fn(why : link_ui::Why) -> Unit { emit(link_ui::Ev::LinkAgainFailed(channel_id, link_ui::Notice::Failed(why))) }
-  let link = match b64url_decode(by_link_of_native(world, cfg.home_dir, channel_id).get_str("secret").unwrap_or("")) {
-    Ok(secret) if secret.length() == 32 => match link_of_secret_native(secret) { Ok(l) => l.1; Err(_) => return not(link_ui::Why::Again) }
-    _ => {
-      if allow_create_link {
-        let my_root = my_root_native(world, cfg.home_dir)
-        match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
-          Ok((info, roster)) => {
-            if roster.core_roster.join_link is None && made_and_here_native(roster, my_root) {
-              let cleaned_title = link_core::clean_join_text(info.get_str("title").unwrap_or(""))
-              let fallback_task = if cleaned_title.length() > 0 { cleaned_title } else { "monoid.link" }
-              if !give_link_native(world, cfg, channel_id, emit, clear_ai_step=false, fallback_task=fallback_task) {
-                not(link_ui::Why::Again)
-              }
-              return ()
-            }
-          }
-          Err(e) => return not(link_ui::why_of_status(match e { FetchOpError::Transient(st, _) | FetchOpError::Other(st, _) => st; FetchOpError::NotFound(_) => 404; FetchOpError::Forbidden(_) => 403; _ => 500 }, fetch_op_error_msg(e)))
-        }
-      }
-      return not(link_ui::Why::Again)
+  let kept_link = fn() -> Option[String] {
+    match b64url_decode(by_link_of_native(world, cfg.home_dir, channel_id).get_str("secret").unwrap_or("")) {
+      Ok(secret) if secret.length() == 32 => match link_of_secret_native(secret) { Ok(l) => Some(l.1); Err(_) => None }
+      _ => None
     }
   }
-  let (st, body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/api/v1/channels/" + channel_id, body_json: "" })
-  if !should_commit_http_status(st) {
-    return not(link_ui::why_of_status(st, body))
+  match kept_link() {
+    Some(link) => {
+      let (st, body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{ method: "GET", path: "/api/v1/channels/" + channel_id, body_json: "" })
+      if !should_commit_http_status(st) {
+        return not(link_ui::why_of_status(st, body))
+      }
+      let item = json::parse(body).unwrap_or(json::Json::null())
+      if is_link_open_native(item) {
+        return emit(link_ui::Ev::LinkReady(channel_id, link))
+      }
+      // (none at all: it was not made after its key was kept, and is now)
+      if has_had_link_native(item) { return not(link_ui::Why::Again) }
+    }
+    None => ()
   }
-  if is_link_open_native(json::parse(body).unwrap_or(json::Json::null())) {
-    emit(link_ui::Ev::LinkReady(channel_id, link))
-  } else {
-    not(link_ui::Why::Again)
-  }
+  let mut given = false
+  let mut why = link_ui::Why::Again
+  ARRIVING.with_lock(fn(_u : Int) -> Unit {
+    match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
+      Ok((info, roster)) => {
+        let may_be = match roster.core_roster.join_link {
+          // (made meanwhile, as its AI came in: that one)
+          Some(l) => l.joined is None && kept_link() is Some(_)
+          None => true
+        }
+        if may_be && made_and_here_native(roster, my_root_native(world, cfg.home_dir)) {
+          let title = link_core::clean_join_text(info.get_str("title").unwrap_or(""))
+          given = give_link_native(world, cfg, channel_id, emit, clear_ai_step=false, fallback_task=if title.length() > 0 { title } else { "monoid.link" })
+        }
+      }
+      Err(e) => why = link_ui::why_of_status(match e { FetchOpError::Transient(st, _) | FetchOpError::Other(st, _) => st; FetchOpError::NotFound(_) => 404; FetchOpError::Forbidden(_) => 403; _ => 500 }, fetch_op_error_msg(e))
+    }
+  })
+  if !given { not(why) }
 }
 
 /// Whether somebody can still come in by the link of a chat, as the service lists it.
@@ -673,10 +684,15 @@ fn is_link_open_native(item : json::Json) -> Bool {
   item.get("join_link").unwrap_or(json::Json::null()).get_str("state").unwrap_or("") == "open"
 }
 
+/// Whether a chat has a link or had one, as the service lists it.
+fn has_had_link_native(item : json::Json) -> Bool {
+  item.get("join_link").unwrap_or(json::Json::null()).get_str("state") is Some(_)
+}
+
 /// Forgets the key of a link nobody can come in by any more.
 fn forget_used_link_native(world : World, home_dir : String, item : json::Json) -> Unit {
   let channel_id = item.get_str("channel_id").unwrap_or("")
-  if item.get("join_link").unwrap_or(json::Json::null()).get_str("state") is Some(_) && !is_link_open_native(item) &&
+  if has_had_link_native(item) && !is_link_open_native(item) &&
     by_link_of_native(world, home_dir, channel_id).get_str("secret").unwrap_or("").length() > 0 {
     let _ = keep_by_link_native(world, home_dir, channel_id, [("secret", json::Json::str(""))])
   }
@@ -684,7 +700,7 @@ fn forget_used_link_native(world : World, home_dir : String, item : json::Json) 
 
 /// Whether a chat is one somebody comes into by a link, as the service lists it.
 fn has_link_native(item : json::Json) -> Bool {
-  item.get_bool("for_join_link").unwrap_or(false) || item.get("join_link").unwrap_or(json::Json::null()).get_str("state") is Some(_)
+  item.get_bool("for_join_link").unwrap_or(false) || has_had_link_native(item)
 }
 
 /// Whether a chat waits for its link, and is nothing a person has seen yet.
@@ -835,12 +851,20 @@ fn from_stored_opened(s : StoredOpened) -> Opened {
 /// The link opened last, in memory alone: whoever has it comes in.
 let OPENED : Mutex[Array[StoredOpened]] = Mutex::new([])
 
-fn keep_opened_native(root_home_dir : String, opened : Option[Opened]) -> Unit {
+/// `of`: as something becomes of that one. `false`: it is not the one any more, and nothing is changed; what becomes of it
+/// is not for the page, which is another's.
+fn keep_opened_native(root_home_dir : String, opened : Option[Opened], of~ : Option[Opened] = None) -> Bool {
   let stored = match opened {
     Some(o) => Some(to_stored_opened(o))
     None => None
   }
+  let one = match of { Some(o) => Some(to_stored_opened(o).secret); None => None }
+  let mut still = one is None
   OPENED.with_lock(fn(old : Array[StoredOpened]) -> Unit {
+    if one is Some(secret) {
+      for o in old { if o.root_home_dir == root_home_dir && o.secret == secret { still = true } }
+    }
+    if !still { return () }
     let mut i = 0
     while i < old.length() {
       if old[i].root_home_dir == root_home_dir {
@@ -851,6 +875,7 @@ fn keep_opened_native(root_home_dir : String, opened : Option[Opened]) -> Unit {
     }
     match stored { Some(o) => old.push(o); None => () }
   })
+  still
 }
 
 fn opened_native(root_home_dir : String) -> Option[Opened] {
@@ -867,10 +892,14 @@ fn open_card_native(keys : link_core::JoinLinkKeys, sealed : Bytes) -> Result[li
   link_core::open_join_card(keys.card_key, sealed)
 }
 
-/// Reads a link the person opened, and tells what it is for. Nothing is done by it yet.
+/// Reads a link the person opened, and tells what it is for. Nothing is done by it yet. (Where that is not to be had now, the
+/// page of the one before it stays, and is as good as it was.)
 fn open_link_native(world : World, cfg : RelayConfig, link : String, emit : (link_ui::Ev) -> Unit) -> Unit {
-  keep_opened_native(cfg.root_home_dir, None)
   let say = fn(n : link_ui::Notice) -> Unit { emit(link_ui::Ev::StatusNotice(n)) }
+  let leads = fn(ev : link_ui::Ev, opened : Option[Opened]) -> Unit {
+    let _ = keep_opened_native(cfg.root_home_dir, opened)
+    emit(ev)
+  }
   let read = fn() -> Result[(Bytes, link_core::JoinLinkKeys), String] {
     let secret = of_core_native(link_core::decode_join_link(str_trim(link)))?
     Ok((secret, of_core_native(link_core::derive_join_link_keys(secret))?))
@@ -880,13 +909,13 @@ fn open_link_native(world : World, cfg : RelayConfig, link : String, emit : (lin
     // (cut short on its way here: the whole of it may still be had)
     Err(e) => {
       log_fault_native(world, "a link that is none", e)
-      return emit(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
+      return leads(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty), None)
     }
   }
   let lookup = json::Json::obj([("lookup_key_b64", json::Json::str(b64url_encode(keys.lookup_key)))])
   let (st, body) = execute_relay_request(world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path: "/api/v1/join-links/lookup", body_json: json_stringify_or_empty(lookup) })
   if st == 404 {
-    return emit(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Expired))
+    return leads(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Expired), None)
   }
   if !should_commit_http_status(st) {
     return say(link_ui::Notice::Failed(link_ui::why_of_status(st, body)))
@@ -897,29 +926,28 @@ fn open_link_native(world : World, cfg : RelayConfig, link : String, emit : (lin
       // (by me, perhaps: then it leads to the chat)
       let (st, body) = if cfg.session_token.length() > 0 { post_signed_native(world, cfg, "/api/v1/join-links/prepare", lookup) } else { (0, "") }
       match json::parse(body).unwrap_or(json::Json::null()).get_str("channel_id") {
-        Some(channel_id) if should_commit_http_status(st) || parse_error_code(body) == "own_join_link" => emit(link_ui::Ev::SelectChannel(channel_id))
-        _ => emit(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Used))
+        Some(channel_id) if should_commit_http_status(st) || parse_error_code(body) == "own_join_link" => leads(link_ui::Ev::SelectChannel(channel_id), None)
+        _ => leads(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Used), None)
       }
     }
     "open" => match open_card_native(keys, b64_decode_or_empty(j.get_str("card_b64").unwrap_or(""))) {
       Ok(link_core::JoinCardContent::Chat(card)) => {
         if cfg.session_token.length() > 0 && card.inviter_user_id == load_auth_user_id_native(world, cfg.home_dir) {
-          return emit(link_ui::Ev::SelectChannel(card.channel_id))
+          return leads(link_ui::Ev::SelectChannel(card.channel_id), None)
         }
         if card.v == link_core::join_card_v1 {
           log_fault_native(world, "chat link uses suite 1", "inviter chat link uses suite 1 and must start a new chat")
-          return emit(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::TooOld))
+          return leads(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::TooOld), None)
         }
-        keep_opened_native(cfg.root_home_dir, Some(Opened::{ root_home_dir: cfg.root_home_dir, secret, card, joined_by: "" }))
-        emit(link_ui::Ev::LinkOpened(link_ui::LinkFrom::{ name: card.inviter_name, ai: card.inviter_agent_name, task: card.task }))
+        leads(link_ui::Ev::LinkOpened(link_ui::LinkFrom::{ channel_id: card.channel_id, name: card.inviter_name, ai: card.inviter_agent_name, task: card.task }), Some(Opened::{ root_home_dir: cfg.root_home_dir, secret, card, joined_by: "" }))
       }
       Ok(link_core::JoinCardContent::Unsupported(_, _)) => say(link_ui::Notice::UpdateFirst)
       Err(e) => {
         log_fault_native(world, "a link's card does not open", link_core::core_error_message(e))
-        emit(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
+        leads(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty), None)
       }
     }
-    "expired" => emit(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Expired))
+    "expired" => leads(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Expired), None)
     _ => say(link_ui::Notice::Failed(link_ui::Why::ServiceDown))
   }
 }
@@ -1308,6 +1336,18 @@ fn unfinished_chat_native(c : ByLink, task : String, card_id~ : String = "") -> 
   }
 }
 
+/// The chat made from the card `card_id`, whatever it still waits for: my AI may be in it already as its link is asked for.
+fn chat_of_card_native(c : ByLink, card_id : String) -> Option[String] {
+  if card_id.length() == 0 { return None }
+  match by_link_kept_native(c.world, c.cfg.home_dir).as_obj() {
+    Some(obj) => {
+      for f in obj.entries() { if f.1.get_str("card_id").unwrap_or("") == card_id { return Some(f.0) } }
+      None
+    }
+    None => None
+  }
+}
+
 fn can_reuse_unfinished_chat_native(roster : VerifiedRoster, my_root : Bytes) -> Bool {
   made_and_here_native(roster, my_root) &&
     roster.core_roster.members.length() == 1 &&
@@ -1337,7 +1377,7 @@ fn start_chat_link_only_native(c : ByLink, task : String, req_id : String, card_
       return Err(link_ui::Why::Again)
     }
   }
-  let mut had = if card_id.length() > 0 { unfinished_chat_native(c, task, card_id=card_id) } else { None }
+  let mut had = chat_of_card_native(c, card_id)
   match had {
     Some(channel_id) => {
       match fetch_channel_info_and_roster_typed_native(c.world, c.cfg, channel_id) {
@@ -1367,11 +1407,9 @@ fn start_chat_link_only_native(c : ByLink, task : String, req_id : String, card_
       id
     }
   }
-  if give_link_native(c.world, c.cfg, channel_id, c.emit, clear_ai_step=false, req_id=req_id) {
-    Ok(())
-  } else {
-    Err(link_ui::Why::Again)
-  }
+  let mut given = false
+  ARRIVING.with_lock(fn(_u : Int) -> Unit { given = give_link_native(c.world, c.cfg, channel_id, c.emit, clear_ai_step=false, req_id=req_id) })
+  if given { Ok(()) } else { Err(link_ui::Why::Again) }
 }
 
 fn start_chat_native(c : ByLink, task : String, elsewhere : Bool, card_id~ : String = "") -> Result[Unit, link_ui::AiTrouble] {
@@ -1479,8 +1517,10 @@ fn enter_by_link_native(c : ByLink, elsewhere : Bool) -> Unit {
   let am_in = link.joined_by != "" && link.joined_by == load_auth_user_id_native(c.world, c.cfg.home_dir)
   let me = if am_in { None } else { match me_or_trouble_native(c) { Ok(m) => Some(m); Err(why) => return failed(why, true) } }
   let request = match new_request_native(c) { Ok(r) => r; Err(why) => return failed(why, !am_in) }
+  // (my AI that was said not to be in, and came after all)
+  let is_in = fn() -> Bool { by_link_of_native(c.world, c.cfg.home_dir, link.card.channel_id).get_bool("in").unwrap_or(false) }
   // (an app of its own has no station to open an AI on: I come in alone, and can bring one from there)
-  let alone = !elsewhere && c.station is None && c.elsewhere_ttl_ms > 0L
+  let alone = am_in && is_in() || !elsewhere && c.station is None && c.elsewhere_ttl_ms > 0L
   let ai = if elsewhere || alone { "" } else {
     let box_suite = if link.card.v == link_core::join_card_v1 { link_core::suite_id_v1 } else { link_core::suite_id_v2 }
     match prepare_ai_native(c, link_ui::StationRoom::{ request, inviter: false, task: link.card.task, inviter_name: link.card.inviter_name, again: false, box_suite }) {
@@ -1489,35 +1529,33 @@ fn enter_by_link_native(c : ByLink, elsewhere : Bool) -> Unit {
     }
   }
   let not_needed = fn() -> Unit { if !elsewhere && !alone { cancel_ai_native(c, request) } }
+  // (what becomes of the link is for its page, which goes on from it as it stands: only then is nothing under way any more)
+  let leads = fn(ev : link_ui::Ev, opened : Option[Opened]) -> Unit {
+    if keep_opened_native(c.cfg.root_home_dir, opened, of=Some(link)) { (c.emit)(ev) }
+    say_step_native(c, link_ui::AiStep::Idle)
+  }
   let channel_id = match me {
     None => link.card.channel_id
     Some(me) => match join_by_link_native(c, link, me) {
       Ok(id) => {
-        keep_opened_native(c.cfg.root_home_dir, Some(Opened::{ ..link, joined_by: me.uid }))
+        let _ = keep_opened_native(c.cfg.root_home_dir, Some(Opened::{ ..link, joined_by: me.uid }), of=Some(link))
         id
       }
       Err(NotJoined::Gone(why)) => {
         not_needed()
-        keep_opened_native(c.cfg.root_home_dir, None)
-        say_step_native(c, link_ui::AiStep::Idle)
-        return (c.emit)(link_ui::Ev::LinkOpenFailed(why))
+        return leads(link_ui::Ev::LinkOpenFailed(why), None)
       }
       Err(NotJoined::Mine(id)) => {
         not_needed()
-        keep_opened_native(c.cfg.root_home_dir, None)
-        say_step_native(c, link_ui::AiStep::Idle)
-        return (c.emit)(link_ui::Ev::SelectChannel(id))
+        return leads(link_ui::Ev::SelectChannel(id), None)
       }
       Err(NotJoined::OldKey(who)) => {
         not_needed()
-        say_step_native(c, link_ui::AiStep::Idle)
-        return (c.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::KeyTooOld(who)))
+        return leads(link_ui::Ev::StatusNotice(link_ui::Notice::KeyTooOld(who)), Some(link))
       }
       Err(NotJoined::Newer) => {
         not_needed()
-        keep_opened_native(c.cfg.root_home_dir, None)
-        say_step_native(c, link_ui::AiStep::Idle)
-        return (c.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::UpdateFirst))
+        return leads(link_ui::Ev::StatusNotice(link_ui::Notice::UpdateFirst), Some(link))
       }
       Err(NotJoined::NotNow(why, unused)) => {
         not_needed()
@@ -1528,18 +1566,12 @@ fn enter_by_link_native(c : ByLink, elsewhere : Bool) -> Unit {
   }
   keep_task_native(c.world, c.cfg.home_dir, channel_id, link.card.task)
   let read = say_chat_native(c.world, c.cfg, channel_id, c.emit)
-  if alone {
-    keep_opened_native(c.cfg.root_home_dir, None)
-    (c.emit)(link_ui::Ev::SelectChannel(channel_id))
-    return say_step_native(c, link_ui::AiStep::Idle)
-  }
-  match bring_ai_native(c, channel_id, elsewhere, if elsewhere { None } else { Some((request, ai)) }, read=read) {
+  if alone { return leads(link_ui::Ev::SelectChannel(channel_id), None) }
+  let brings = ByLink::{ ..c, emit: fn(ev : link_ui::Ev) -> Unit { if !(ev is link_ui::Ev::AiStepChanged(link_ui::AiStep::Idle)) { (c.emit)(ev) } } }
+  match bring_ai_native(brings, channel_id, elsewhere, if elsewhere { None } else { Some((request, ai)) }, read=read) {
     // (words were given, and no AI is in by them yet: the page of the link stays, for new ones or to go in as I am)
-    Ok(_) if elsewhere => ()
-    Ok(_) => {
-      keep_opened_native(c.cfg.root_home_dir, None)
-      (c.emit)(link_ui::Ev::SelectChannel(channel_id))
-    }
+    Ok(_) if elsewhere && !is_in() => ()
+    Ok(_) => leads(link_ui::Ev::SelectChannel(channel_id), None)
     // (I am in, and the link is used up: another try only brings the AI)
     Err(why) => failed(why, false)
   }
