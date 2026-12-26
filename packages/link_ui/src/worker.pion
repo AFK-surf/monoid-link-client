@@ -11,6 +11,52 @@ pub fn compute_identity_nonce(verifier : String) -> String {
   base64::url_encode_no_pad(crypto::sha256(verifier.to_bytes()))
 }
 
+pub enum DeviceApprovalRole {
+  None
+  OldDevice
+  NewDevice
+}
+
+///| Typed failure reasons for second-device approval (localized in 5 languages by `link_ui`).
+pub enum DeviceApprovalFailReason {
+  CommitmentMismatch
+  DigitsDiffer
+  DigitsDifferAfterApprove
+  AlreadyApproved
+  Rejected
+  Blocked
+  Expired
+  RateLimited
+  Offline
+  SignedOut
+  Other
+}
+
+///| Phase of second-device approval (Commit-then-Reveal 6-digit SAS).
+///| All localized strings are produced by `link_ui/src/words.pion`, never by `link_runtime`.
+///| - On `OldDevice`: runtime listens to WS `device_approval_*` pushes and checks `current` on connect/reconnect,
+///|   auto-challenging through the local guard and emitting `ShowingSas` directly after `C_new` verifies.
+///| - On `NewDevice`: `WaitingOldDevice` -> `ShowingSas` -> `AwaitingNewConfirm` (waits for `Cmd::ConfirmNewDeviceEnterChat`)
+///|   -> `Transferring` -> `Done`.
+pub enum DeviceApprovalPhase {
+  Idle
+  /// `(request_id, expires_at_ms)`
+  WaitingOldDevice(String, Int64)
+  /// `(request_id, new_device_label, new_platform, queued_count, expires_at_ms)`
+  /// Emitted only as a fallback if auto-challenge cannot proceed automatically.
+  PendingOldReview(String, String, String, Int, Int64)
+  /// `(request_id, new_device_label, sas, expires_at_ms)`
+  ShowingSas(String, String, String, Int64)
+  /// `(request_id, done_chunks, total_chunks)`
+  Transferring(String, Int, Int)
+  /// `(request_id, sas, expires_at_ms)`
+  AwaitingNewConfirm(String, String, Int64)
+  /// `(request_id)`
+  Done(String)
+  /// `(reason)`
+  Failed(DeviceApprovalFailReason)
+}
+
 pub enum Cmd {
   RefreshAll
   /// Retry local identity preparation when `identity_prep` is `Failed`, keeping any pending bring-in intent.
@@ -95,6 +141,20 @@ pub enum Cmd {
   SendAgain(String, String)
   /// Forgets a message of `Ev::UnsentMessages`.
   DiscardPendingSend(String, String)
+  /// New device initiates second-device approval (`device_label`).
+  StartNewDeviceApproval(String)
+  /// Poll active approval state (`current` on old device, active `request_id` on new device).
+  PollDeviceApproval
+  /// Old device admits `request_id` locally and submits `r_old` challenge.
+  ChallengeDeviceApproval(String)
+  /// Old device adds new device to keychain, uploads chunked HPKE bundle (resumable), and signs `approve`.
+  ApproveDeviceApproval(String)
+  /// Old device rejects `request_id` (`not_me = true` blocks requester login session (falling back to `new_device_id`) for 24 h locally and on server).
+  RejectDeviceApproval(String, Bool)
+  /// New device explicit human click on "进入聊天" before downloading/importing keys and pins.
+  ConfirmNewDeviceEnterChat(String)
+  /// Cancels device approval (`differs = true` when the user saw different SAS digits).
+  CancelDeviceApproval(Bool)
 }
 
 /// What people carry out of a chat by hand.
@@ -117,6 +177,8 @@ pub enum Ev {
   IdentityGateError(Notice)
   /// `(state, has_pending_intent)` emitted atomically without holding `cmd_exec_mu`.
   IdentityPrepChanged(IdentityPrepState, Bool)
+  /// Second-device approval state update for dual-platform UI wiring.
+  DeviceApprovalUpdated(DeviceApprovalRole, DeviceApprovalPhase)
   MonoidLoginState(Bool, Notice)
   InviteCmdFailed(String, Notice)
   /// `(req_id, nonce, verifier)` for a host identity-token challenge.
@@ -455,6 +517,9 @@ pub fn cmd_http_spec(cmd : Cmd) -> Option[HttpRequestSpec] {
       })
     }
     Cmd::SendAgain(_, _) | Cmd::DiscardPendingSend(_, _) => None
+    Cmd::StartNewDeviceApproval(_) | Cmd::PollDeviceApproval | Cmd::ChallengeDeviceApproval(_) |
+    Cmd::ApproveDeviceApproval(_) | Cmd::RejectDeviceApproval(_, _) |
+    Cmd::ConfirmNewDeviceEnterChat(_) | Cmd::CancelDeviceApproval(_) => None
   }
 }
 
@@ -722,5 +787,8 @@ pub fn handle_cmd_pure(cmd : Cmd, emit : (Ev) -> Unit) -> Unit {
     }
     Cmd::SendAgain(channel_id, req_id) => emit(Ev::MessageSendResult(req_id, channel_id, true, false, Notice::Nothing))
     Cmd::DiscardPendingSend(_, _) => ()
+    Cmd::StartNewDeviceApproval(_) | Cmd::PollDeviceApproval | Cmd::ChallengeDeviceApproval(_) |
+    Cmd::ApproveDeviceApproval(_) | Cmd::RejectDeviceApproval(_, _) |
+    Cmd::ConfirmNewDeviceEnterChat(_) | Cmd::CancelDeviceApproval(_) => ()
   }
 }

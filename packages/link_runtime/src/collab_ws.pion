@@ -126,11 +126,21 @@ pub fn catch_up_all_channels_native(
 /// Dispatch one parsed `/v1/ws` event frame.
 /// Returns `true` when the event triggered `hydrate_all_native` (caller must bump `channels_ver`
 /// so `sync_ws_subscriptions_native` subscribes and catches up any newly added channel immediately).
+fn is_device_approval_ws_event(kind : String) -> Bool {
+  kind == "device_approval_requested" ||
+    kind == "device_approval_challenged" ||
+    kind == "device_approval_revealed" ||
+    kind == "device_approval_approved" ||
+    kind == "device_approval_rejected" ||
+    kind == "device_approval_cancelled"
+}
+
 pub fn handle_ws_event_frame_native(
   world : World,
   cfg : RelayConfig,
   raw_frame : String,
   emit : (link_ui::Ev) -> Unit,
+  da_ctx_opt~ : Option[DeviceApprovalCtx] = None,
 ) -> Bool {
   let ev_j = match json::parse(raw_frame) {
     Ok(j) => j
@@ -185,6 +195,19 @@ pub fn handle_ws_event_frame_native(
   } else if kind == "friend_request" || kind == "friend_accepted" || kind == "channel_added" {
     let _ = hydrate_all_native(world, cfg, emit)
     true
+  } else if is_device_approval_ws_event(kind) {
+    match da_ctx_opt {
+      Some(da_ctx) => {
+        if kind == "device_approval_cancelled" {
+          let rid = ev_j.get_str("request_id").unwrap_or("")
+          let reason = ev_j.get_str("reason").unwrap_or("cancelled")
+          da_ctx.mark_old_cancelled(rid, reason == "differs", clock_now_ms(world))
+        }
+        let _ = poll_device_approval_native(world, cfg, da_ctx, emit, emit_idle_err=false)
+      }
+      None => ()
+    }
+    false
   } else {
     false
   }
@@ -532,6 +555,7 @@ pub fn run_v1_ws_loop_managed_native(
   on_ws_auth_rejected : (Int) -> Unit,
   emit : (link_ui::Ev) -> Unit,
   conn_log~ : ConnLogSink = ConnLogSink::none(),
+  da_ctx_opt~ : Option[DeviceApprovalCtx] = None,
 ) -> Unit {
   let eff = conn_cfg.normalized()
   let mut recv_slice = 150
@@ -613,6 +637,12 @@ pub fn run_v1_ws_loop_managed_native(
         let slice = if rem > 50 { 50 } else { rem }
         sleep_ms(world, slice)
         waited = waited + slice
+        match da_ctx_opt {
+          Some(da_ctx) => {
+            let _ = check_device_approval_expiry_native(world, home_dir, da_ctx, gen_emit)
+          }
+          None => ()
+        }
       }
     }
     if base_url.length() == 0 || token.length() == 0 || home_dir.length() == 0 {
@@ -738,6 +768,12 @@ pub fn run_v1_ws_loop_managed_native(
     let last_ver_box : Array[Int] = [snap_ver]
     // Catch up ALL known channels on EVERY verified `auth_ok` to close any gap before subscription activation.
     catch_up_all_channels_native(world, cfg, gen_emit)
+    match da_ctx_opt {
+      Some(da_ctx) => {
+        let _ = poll_device_approval_native(world, cfg, da_ctx, gen_emit, emit_idle_err=false)
+      }
+      None => ()
+    }
     let mut last_ping_ms = clock_now_ms(world)
     let mut last_tick_ms = last_ping_ms
     let mut awaiting_pong = false
@@ -789,7 +825,7 @@ pub fn run_v1_ws_loop_managed_native(
             }
             if !is_pong {
               let ev_t0 = clock_now_ms(world)
-              if handle_ws_event_frame_native(world, cfg, msg, gen_emit) {
+              if handle_ws_event_frame_native(world, cfg, msg, gen_emit, da_ctx_opt=da_ctx_opt) {
                 let _ = channels_ver.fetch_add(1)
               }
               let (np, nt) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, clock_now_ms(world) - ev_t0)
@@ -808,6 +844,12 @@ pub fn run_v1_ws_loop_managed_native(
       }
       if drain_err {
         break
+      }
+      match da_ctx_opt {
+        Some(da_ctx) => {
+          let _ = check_device_approval_expiry_native(world, home_dir, da_ctx, gen_emit)
+        }
+        None => ()
       }
       let now_pre = clock_now_ms(world)
       let mut wake_now = now_pre - last_tick_ms > eff.wake_jump_ms
@@ -863,7 +905,7 @@ pub fn run_v1_ws_loop_managed_native(
           }
           if !is_pong {
             let ev_t0 = clock_now_ms(world)
-            if handle_ws_event_frame_native(world, cfg, msg, gen_emit) {
+            if handle_ws_event_frame_native(world, cfg, msg, gen_emit, da_ctx_opt=da_ctx_opt) {
               let _ = channels_ver.fetch_add(1)
             }
             let (np, nt) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, clock_now_ms(world) - ev_t0)

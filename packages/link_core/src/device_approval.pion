@@ -1,0 +1,675 @@
+///| Commit-then-Reveal 6-digit SAS second-device approval protocol (`link_core`).
+///| Binds `request_id`, account (`user_id`, `root_id`), device keys (`pk_old_sign`,
+///| `pk_new_sign`, `pk_new_box`), and both 256-bit nonces (`r_old`, `r_new`) into the
+///| commitment and SAS digest. Supports chunked HPKE X-Wing (suite 2) encrypted transfer (>512 KiB)
+///| carrying historical/current `k_epoch` keys and verified contact pins, plus strict
+///| local guard limits on the approving device (`1` active request, `<=5/h`, `<=15/d`,
+///| 24h `not_me` blocklist).
+
+import "crypto"
+import "hpke"
+import "json"
+
+pub let tag_device_approve_commit : String = "monoid.link/device-approve-commit/v1\u{0000}"
+pub let tag_device_approve_sas : String = "monoid.link/device-approve-sas/v1\u{0000}"
+pub let tag_device_approve_req : String = "monoid.link/device-approve-req/v1\u{0000}"
+pub let tag_device_approve_challenge : String = "monoid.link/device-approve-challenge/v1\u{0000}"
+pub let tag_device_approve_reveal : String = "monoid.link/device-approve-reveal/v1\u{0000}"
+pub let tag_device_approve_cancel : String = "monoid.link/device-approve-cancel/v1\u{0000}"
+pub let tag_device_approve_complete : String = "monoid.link/device-approve-complete/v1\u{0000}"
+pub let tag_device_approve_done : String = "monoid.link/device-approve-done/v1\u{0000}"
+pub let tag_device_approve_chunk_info : String = "monoid.link/device-approve-chunk/v1\u{0000}"
+
+pub let device_approval_ttl_ms : Int64 = 300000L
+pub let device_approval_block_ms : Int64 = 86400000L
+pub let device_approval_hour_ms : Int64 = 3600000L
+pub let device_approval_hour_limit : Int = 5
+pub let device_approval_day_limit : Int = 15
+pub let device_approval_chunk_raw_bytes : Int = 196608
+pub let device_approval_max_chunks : Int = 64
+
+pub let device_approval_mismatch_copy : String = "没有连上，请重新开始"
+pub let device_approval_new_confirm_copy : String = "电脑上的数字和这里一样，并且已点允许"
+
+pub struct DeviceApprovalChunk {
+  pub chunk_index : Int
+  pub total_chunks : Int
+  pub chunk_sha256 : String
+  pub hpke_enc : Bytes
+  pub ct : Bytes
+}
+
+///| Compute commitment `C_new` binding request, account, new device keys, and `r_new`.
+pub fn device_approve_commit(
+  request_id : String,
+  user_id : String,
+  root_id : Bytes,
+  new_device_id : String,
+  pk_new_sign : Bytes,
+  pk_new_box : Bytes,
+  r_new : Bytes,
+) -> Result[Bytes, CoreError] {
+  let req_b = match uuid_to_bytes(request_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  let uid_b = match uuid_to_bytes(user_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  let dev_b = match uuid_to_bytes(new_device_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  if root_id.length() != 32 || pk_new_sign.length() != 32 || r_new.length() != 32 {
+    return Err(CoreError::InvalidLength("commit inputs must be 32 bytes"))
+  }
+  if box_suite_of(pk_new_box)? != suite_id_v2 {
+    return Err(CoreError::InvalidLength("pk_new_box must be 1216 bytes (X-Wing suite 2)"))
+  }
+  Ok(crypto::sha256(concat_all([
+    tag_device_approve_commit.to_bytes(),
+    req_b,
+    uid_b,
+    root_id,
+    dev_b,
+    pk_new_sign,
+    pk_new_box,
+    r_new,
+  ])))
+}
+
+///| Verify revealed `r_new` against prior commitment `C_new` in constant time.
+///| Returns fixed user-facing mismatch copy on failure.
+pub fn verify_device_approve_commit(
+  request_id : String,
+  user_id : String,
+  root_id : Bytes,
+  new_device_id : String,
+  pk_new_sign : Bytes,
+  pk_new_box : Bytes,
+  r_new : Bytes,
+  expected_commit : Bytes,
+) -> Result[Unit, CoreError] {
+  if expected_commit.length() != 32 {
+    return Err(CoreError::InvalidSignature(device_approval_mismatch_copy))
+  }
+  let got = device_approve_commit(request_id, user_id, root_id, new_device_id, pk_new_sign, pk_new_box, r_new)?
+  if !ct_bytes_eq(got, expected_commit) {
+    return Err(CoreError::InvalidSignature(device_approval_mismatch_copy))
+  }
+  Ok(())
+}
+
+///| Derive 6-digit zero-padded SAS bound to request, account, all public keys, and both 256-bit nonces.
+pub fn device_approve_sas(
+  request_id : String,
+  user_id : String,
+  root_id : Bytes,
+  pk_old_sign : Bytes,
+  pk_new_sign : Bytes,
+  pk_new_box : Bytes,
+  r_old : Bytes,
+  r_new : Bytes,
+) -> Result[String, CoreError] {
+  let req_b = match uuid_to_bytes(request_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  let uid_b = match uuid_to_bytes(user_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  if root_id.length() != 32 || pk_old_sign.length() != 32 || pk_new_sign.length() != 32 ||
+     r_old.length() != 32 || r_new.length() != 32 {
+    return Err(CoreError::InvalidLength("sas inputs must be 32 bytes"))
+  }
+  if box_suite_of(pk_new_box)? != suite_id_v2 {
+    return Err(CoreError::InvalidLength("pk_new_box must be 1216 bytes (X-Wing suite 2)"))
+  }
+  let digest = crypto::sha256(concat_all([
+    tag_device_approve_sas.to_bytes(),
+    req_b,
+    uid_b,
+    root_id,
+    pk_old_sign,
+    pk_new_sign,
+    pk_new_box,
+    r_old,
+    r_new,
+  ]))
+  let num = (read_u32_be(digest, 0) % 1000000UL).to_int()
+  let s = num.to_string()
+  let pad = 6 - s.length()
+  let sb = StringBuilder::new()
+  for _ in 0..<pad {
+    sb.write_string("0")
+  }
+  sb.write_string(s)
+  Ok(sb.to_string())
+}
+
+pub fn device_approve_req_sig_input(
+  request_id : String,
+  user_id : String,
+  root_id_b64 : String,
+  new_device_id : String,
+  new_platform : String,
+  pk_new_sign_b64 : String,
+  pk_new_box_b64 : String,
+  pk_new_approval_p256_b64 : String,
+  commit_new_b64 : String,
+) -> Bytes {
+  (tag_device_approve_req + request_id + "\n" + user_id + "\n" + root_id_b64 + "\n" +
+   new_device_id + "\n" + new_platform + "\n" + pk_new_sign_b64 + "\n" +
+   pk_new_box_b64 + "\n" + pk_new_approval_p256_b64 + "\n" + commit_new_b64).to_bytes()
+}
+
+pub fn device_approve_challenge_sig_input(
+  request_id : String,
+  user_id : String,
+  root_id_b64 : String,
+  old_device_id : String,
+  pk_old_sign_b64 : String,
+  pk_new_sign_b64 : String,
+  pk_new_box_b64 : String,
+  commit_new_b64 : String,
+  r_old_b64 : String,
+) -> Bytes {
+  (tag_device_approve_challenge + request_id + "\n" + user_id + "\n" + root_id_b64 + "\n" +
+   old_device_id + "\n" + pk_old_sign_b64 + "\n" + pk_new_sign_b64 + "\n" +
+   pk_new_box_b64 + "\n" + commit_new_b64 + "\n" + r_old_b64).to_bytes()
+}
+
+pub fn device_approve_reveal_sig_input(
+  request_id : String,
+  user_id : String,
+  root_id_b64 : String,
+  new_device_id : String,
+  pk_old_sign_b64 : String,
+  r_old_b64 : String,
+  r_new_b64 : String,
+) -> Bytes {
+  (tag_device_approve_reveal + request_id + "\n" + user_id + "\n" + root_id_b64 + "\n" +
+   new_device_id + "\n" + pk_old_sign_b64 + "\n" + r_old_b64 + "\n" + r_new_b64).to_bytes()
+}
+
+pub fn device_approve_cancel_sig_input(
+  request_id : String,
+  user_id : String,
+  root_id_b64 : String,
+  new_device_id : String,
+  reason : String,
+) -> Bytes {
+  (tag_device_approve_cancel + request_id + "\n" + user_id + "\n" + root_id_b64 + "\n" + new_device_id + "\n" + reason).to_bytes()
+}
+
+pub fn device_approve_complete_sig_input(
+  request_id : String,
+  user_id : String,
+  root_id_b64 : String,
+  new_device_id : String,
+) -> Bytes {
+  (tag_device_approve_complete + request_id + "\n" + user_id + "\n" + root_id_b64 + "\n" + new_device_id).to_bytes()
+}
+
+pub fn device_approve_done_sig_input(
+  request_id : String,
+  user_id : String,
+  root_id_b64 : String,
+  old_device_id : String,
+  new_device_id : String,
+  pk_new_sign_b64 : String,
+  pk_new_box_b64 : String,
+  r_old_b64 : String,
+  r_new_b64 : String,
+  total_chunks : Int,
+  bundle_bytes : Int,
+  bundle_sha256_hex : String,
+  approve_head_seq : Int64,
+  approve_head_hash_b64 : String,
+) -> Bytes {
+  (tag_device_approve_done + request_id + "\n" + user_id + "\n" + root_id_b64 + "\n" +
+   old_device_id + "\n" + new_device_id + "\n" + pk_new_sign_b64 + "\n" +
+   pk_new_box_b64 + "\n" + r_old_b64 + "\n" + r_new_b64 + "\n" +
+   total_chunks.to_string() + "\n" + bundle_bytes.to_string() + "\n" + bundle_sha256_hex + "\n" +
+   approve_head_seq.to_string() + "\n" + approve_head_hash_b64).to_bytes()
+}
+
+fn device_approve_chunk_aad(
+  request_id : String,
+  root_id : Bytes,
+  pk_new_sign : Bytes,
+  r_old : Bytes,
+  r_new : Bytes,
+  chunk_index : Int,
+  total_chunks : Int,
+) -> Result[Bytes, CoreError] {
+  let req_b = match uuid_to_bytes(request_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  Ok(concat_all([
+    tag_device_approve_chunk_info.to_bytes(),
+    req_b,
+    root_id,
+    pk_new_sign,
+    r_old,
+    r_new,
+    u32_be_bytes(chunk_index),
+    u32_be_bytes(total_chunks),
+  ]))
+}
+
+///| Seal an arbitrarily large bundle (supports >512 KiB) into HPKE X-Wing (suite 2) chunks.
+///| `make_ephemeral_sk` produces a fresh 64-byte X-Wing encapsulation seed per chunk.
+pub fn seal_device_approval_bundle(
+  request_id : String,
+  root_id : Bytes,
+  pk_new_sign : Bytes,
+  pk_new_box : Bytes,
+  r_old : Bytes,
+  r_new : Bytes,
+  bundle : Bytes,
+  make_ephemeral_sk : (Int) -> Bytes,
+) -> Result[(Array[DeviceApprovalChunk], String), CoreError] {
+  if bundle.length() == 0 {
+    return Err(CoreError::InvalidInput("approval bundle cannot be empty"))
+  }
+  if root_id.length() != 32 || pk_new_sign.length() != 32 || r_old.length() != 32 || r_new.length() != 32 {
+    return Err(CoreError::InvalidLength("bundle seal inputs must be 32 bytes"))
+  }
+  if box_suite_of(pk_new_box)? != suite_id_v2 {
+    return Err(CoreError::InvalidLength("pk_new_box must be 1216 bytes (X-Wing suite 2)"))
+  }
+  let total_chunks = (bundle.length() + device_approval_chunk_raw_bytes - 1) / device_approval_chunk_raw_bytes
+  if total_chunks > device_approval_max_chunks {
+    return Err(CoreError::QuotaExceeded("approval bundle exceeds max chunks"))
+  }
+  let suite = hpke_suite_v2()?
+  let info = tag_device_approve_chunk_info.to_bytes()
+  let mut out : Array[DeviceApprovalChunk] = []
+  let mut idx = 0
+  while idx < total_chunks {
+    let start = idx * device_approval_chunk_raw_bytes
+    let end = if start + device_approval_chunk_raw_bytes < bundle.length() {
+      start + device_approval_chunk_raw_bytes
+    } else {
+      bundle.length()
+    }
+    let slice = bundle.slice(start, end)
+    let mut eph = make_ephemeral_sk(idx)
+    if eph.length() != hpke::xwing_encap_seed_len {
+      wipe_bytes(mut eph)
+      return Err(CoreError::InvalidLength("ephemeral seed must be 64 bytes (X-Wing suite 2)"))
+    }
+    let aad = device_approve_chunk_aad(request_id, root_id, pk_new_sign, r_old, r_new, idx, total_chunks)?
+    let (enc, sender) = match hpke::setup_sender(suite, pk_new_box, info, eph) {
+      Ok(v) => { wipe_bytes(mut eph); v }
+      Err(e) => { wipe_bytes(mut eph); return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) }
+    }
+    let ct = match sender.seal(aad, slice) {
+      Ok(v) => { sender.wipe(); v }
+      Err(e) => { sender.wipe(); return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) }
+    }
+    out.push(DeviceApprovalChunk::{
+      chunk_index: idx,
+      total_chunks: total_chunks,
+      chunk_sha256: hex_encode(crypto::sha256(ct)),
+      hpke_enc: enc,
+      ct: ct,
+    })
+    idx = idx + 1
+  }
+  Ok((out, hex_encode(crypto::sha256(bundle))))
+}
+
+///| Verify every chunk digest, decrypt with HPKE X-Wing (suite 2) binding session AAD, and verify full bundle SHA-256.
+pub fn open_device_approval_bundle(
+  request_id : String,
+  root_id : Bytes,
+  pk_new_sign : Bytes,
+  sk_new_box : Bytes,
+  r_old : Bytes,
+  r_new : Bytes,
+  chunks : Array[DeviceApprovalChunk],
+  expected_total_chunks : Int,
+  expected_bundle_bytes : Int,
+  expected_bundle_sha256 : String,
+) -> Result[Bytes, CoreError] {
+  if expected_total_chunks < 1 || expected_total_chunks > device_approval_max_chunks {
+    return Err(CoreError::InvalidInput("invalid total_chunks"))
+  }
+  if chunks.length() != expected_total_chunks {
+    return Err(CoreError::InvalidInput("incomplete approval chunks"))
+  }
+  if sk_new_box.length() != hpke::xwing_secret_key_len {
+    return Err(CoreError::InvalidLength("sk_new_box must be 32 bytes"))
+  }
+  let suite = hpke_suite_v2()?
+  let info = tag_device_approve_chunk_info.to_bytes()
+  let mut parts : Array[Bytes] = []
+  let mut expected_idx = 0
+  while expected_idx < expected_total_chunks {
+    let mut found : Option[DeviceApprovalChunk] = None
+    for i in 0..<chunks.length() {
+      if chunks[i].chunk_index == expected_idx {
+        found = Some(chunks[i])
+        break
+      }
+    }
+    let ch = match found {
+      Some(c) => c
+      None => return Err(CoreError::InvalidInput("missing approval chunk"))
+    }
+    if ch.total_chunks != expected_total_chunks {
+      return Err(CoreError::InvalidInput("chunk total mismatch"))
+    }
+    if ch.hpke_enc.length() != hpke::xwing_enc_len {
+      return Err(CoreError::InvalidLength("hpke_enc must be 1120 bytes (X-Wing suite 2)"))
+    }
+    if !ct_bytes_eq(hex_encode(crypto::sha256(ch.ct)).to_bytes(), ch.chunk_sha256.to_bytes()) {
+      return Err(CoreError::DecryptFailed)
+    }
+    let aad = device_approve_chunk_aad(request_id, root_id, pk_new_sign, r_old, r_new, expected_idx, expected_total_chunks)?
+    let recip = match hpke::setup_recipient(suite, ch.hpke_enc, sk_new_box, info) {
+      Ok(r) => r
+      Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+    }
+    let pt = match recip.open(aad, ch.ct) {
+      Ok(v) => { recip.wipe(); v }
+      Err(_) => { recip.wipe(); return Err(CoreError::DecryptFailed) }
+    }
+    parts.push(pt)
+    expected_idx = expected_idx + 1
+  }
+  let full = concat_all(parts)
+  if full.length() != expected_bundle_bytes {
+    return Err(CoreError::DecryptFailed)
+  }
+  if !ct_bytes_eq(hex_encode(crypto::sha256(full)).to_bytes(), expected_bundle_sha256.to_bytes()) {
+    return Err(CoreError::DecryptFailed)
+  }
+  Ok(full)
+}
+
+///| Local guard enforced on the approving (old) device independently of the server:
+///| at most 1 active pending request, <=5/hour, <=15/day, and 24h `not_me` blocklist.
+pub struct DeviceApprovalGuard {
+  pub active_request_id : Option[String]
+  pub active_expires_at_ms : Int64
+  pub recent_timestamps_ms : Array[Int64]
+  pub blocked_devices : Array[(String, Int64)]
+}
+
+pub fn DeviceApprovalGuard::new() -> DeviceApprovalGuard {
+  DeviceApprovalGuard::{
+    active_request_id: None,
+    active_expires_at_ms: 0L,
+    recent_timestamps_ms: [],
+    blocked_devices: [],
+  }
+}
+
+pub fn DeviceApprovalGuard::prune(self : DeviceApprovalGuard, now_ms : Int64) -> DeviceApprovalGuard {
+  let mut kept_ts : Array[Int64] = []
+  for i in 0..<self.recent_timestamps_ms.length() {
+    if now_ms - self.recent_timestamps_ms[i] < device_approval_block_ms {
+      kept_ts.push(self.recent_timestamps_ms[i])
+    }
+  }
+  let mut kept_blk : Array[(String, Int64)] = []
+  for i in 0..<self.blocked_devices.length() {
+    if self.blocked_devices[i].1 > now_ms {
+      kept_blk.push(self.blocked_devices[i])
+    }
+  }
+  let (act_id, act_exp) = match self.active_request_id {
+    Some(id) => if self.active_expires_at_ms > now_ms { (Some(id), self.active_expires_at_ms) } else { (None, 0L) }
+    None => (None, 0L)
+  }
+  DeviceApprovalGuard::{
+    active_request_id: act_id,
+    active_expires_at_ms: act_exp,
+    recent_timestamps_ms: kept_ts,
+    blocked_devices: kept_blk,
+  }
+}
+
+pub fn DeviceApprovalGuard::is_blocked(self : DeviceApprovalGuard, device_id : String, now_ms : Int64) -> Bool {
+  for i in 0..<self.blocked_devices.length() {
+    if self.blocked_devices[i].0 == device_id && self.blocked_devices[i].1 > now_ms {
+      return true
+    }
+  }
+  false
+}
+
+///| Attempt to admit one incoming approval request on the old device.
+pub fn DeviceApprovalGuard::admit(
+  self : DeviceApprovalGuard,
+  request_id : String,
+  new_device_id : String,
+  expires_at_ms : Int64,
+  now_ms : Int64,
+) -> Result[DeviceApprovalGuard, CoreError] {
+  let g = self.prune(now_ms)
+  if expires_at_ms <= now_ms {
+    return Err(CoreError::InvalidInput("approval request expired"))
+  }
+  if g.is_blocked(new_device_id, now_ms) {
+    return Err(CoreError::UnauthorizedSigner("device blocked after not_me"))
+  }
+  match g.active_request_id {
+    Some(cur) => {
+      if cur != request_id {
+        return Err(CoreError::QuotaExceeded("another approval request is already active"))
+      }
+      // Fall through so re-challenging the same `request_id` (e.g. after restart)
+      // still consumes hourly/daily quota and never grants free SAS attempts.
+    }
+    None => ()
+  }
+  let mut hr = 0
+  for i in 0..<g.recent_timestamps_ms.length() {
+    if now_ms - g.recent_timestamps_ms[i] < device_approval_hour_ms {
+      hr = hr + 1
+    }
+  }
+  if hr >= device_approval_hour_limit {
+    return Err(CoreError::QuotaExceeded("local hourly approval limit reached (5/h)"))
+  }
+  if g.recent_timestamps_ms.length() >= device_approval_day_limit {
+    return Err(CoreError::QuotaExceeded("local daily approval limit reached (15/d)"))
+  }
+  let mut next_ts = g.recent_timestamps_ms
+  next_ts.push(now_ms)
+  Ok(DeviceApprovalGuard::{
+    active_request_id: Some(request_id),
+    active_expires_at_ms: expires_at_ms,
+    recent_timestamps_ms: next_ts,
+    blocked_devices: g.blocked_devices,
+  })
+}
+
+///| Complete or reject the active request; `not_me = true` blocks `new_device_id` for 24 hours.
+pub fn DeviceApprovalGuard::finish(
+  self : DeviceApprovalGuard,
+  request_id : String,
+  new_device_id : String,
+  not_me : Bool,
+  now_ms : Int64,
+) -> DeviceApprovalGuard {
+  let g = self.prune(now_ms)
+  let mut next_blk = g.blocked_devices
+  if not_me {
+    next_blk.push((new_device_id, now_ms + device_approval_block_ms))
+  }
+  let (act_id, act_exp) = match g.active_request_id {
+    Some(cur) => if cur == request_id { (None, 0L) } else { (Some(cur), g.active_expires_at_ms) }
+    None => (None, 0L)
+  }
+  DeviceApprovalGuard::{
+    active_request_id: act_id,
+    active_expires_at_ms: act_exp,
+    recent_timestamps_ms: g.recent_timestamps_ms,
+    blocked_devices: next_blk,
+  }
+}
+
+pub fn DeviceApprovalGuard::to_json(self : DeviceApprovalGuard) -> json::Json {
+  let mut ts_arr : Array[json::Json] = []
+  for i in 0..<self.recent_timestamps_ms.length() {
+    ts_arr.push(json::Json::int(self.recent_timestamps_ms[i]))
+  }
+  let mut blk_arr : Array[json::Json] = []
+  for i in 0..<self.blocked_devices.length() {
+    blk_arr.push(json::Json::obj([
+      ("device_id", json::Json::str(self.blocked_devices[i].0)),
+      ("blocked_until_ms", json::Json::int(self.blocked_devices[i].1)),
+    ]))
+  }
+  let act = match self.active_request_id {
+    Some(id) => json::Json::str(id)
+    None => json::Json::null()
+  }
+  json::Json::obj([
+    ("active_request_id", act),
+    ("active_expires_at_ms", json::Json::int(self.active_expires_at_ms)),
+    ("recent_timestamps_ms", json::Json::arr(ts_arr)),
+    ("blocked_devices", json::Json::arr(blk_arr)),
+  ])
+}
+
+pub fn device_approval_guard_from_json(j : json::Json) -> DeviceApprovalGuard {
+  let active_id = match j.get_str("active_request_id") {
+    Some(s) => if s.length() > 0 { Some(s) } else { None }
+    None => None
+  }
+  let active_exp = j.get_i64("active_expires_at_ms").unwrap_or(0L)
+  let mut ts_out : Array[Int64] = []
+  let ts_arr = j.get_array("recent_timestamps_ms").unwrap_or([])
+  for i in 0..<ts_arr.length() {
+    match ts_arr[i].as_i64() {
+      Some(v) => ts_out.push(v)
+      None => ()
+    }
+  }
+  let mut blk_out : Array[(String, Int64)] = []
+  let blk_arr = j.get_array("blocked_devices").unwrap_or([])
+  for i in 0..<blk_arr.length() {
+    let dev = blk_arr[i].get_str("device_id").unwrap_or("")
+    let until = blk_arr[i].get_i64("blocked_until_ms").unwrap_or(0L)
+    if dev.length() > 0 && until > 0L {
+      blk_out.push((dev, until))
+    }
+  }
+  DeviceApprovalGuard::{
+    active_request_id: active_id,
+    active_expires_at_ms: active_exp,
+    recent_timestamps_ms: ts_out,
+    blocked_devices: blk_out,
+  }
+}
+
+pub struct ApprovalEpochEntry {
+  pub epoch_id : Int64
+  pub k_epoch_b64 : String
+}
+
+pub struct ApprovalChannelBundle {
+  pub channel_id : String
+  pub epochs : Array[ApprovalEpochEntry]
+}
+
+pub struct ApprovalPinEntry {
+  pub peer_user_id : String
+  pub pinned_root_id : String
+  pub verified : Bool
+  pub verified_face_to_face : Bool
+  pub display_name : String
+  pub handle : String
+}
+
+pub struct DeviceApprovalTransferBundle {
+  pub r_backup_b64 : String
+  pub channels : Array[ApprovalChannelBundle]
+  pub pins : Array[ApprovalPinEntry]
+}
+
+///| Encode backup secret, historical/current channel epoch keys, and verified contact pins into JSON bytes.
+pub fn encode_device_approval_bundle(bundle : DeviceApprovalTransferBundle) -> Bytes {
+  let mut ch_arr : Array[json::Json] = []
+  for i in 0..<bundle.channels.length() {
+    let ch = bundle.channels[i]
+    let mut ep_arr : Array[json::Json] = []
+    for j in 0..<ch.epochs.length() {
+      let ep = ch.epochs[j]
+      ep_arr.push(json::Json::obj([
+        ("epoch_id", json::Json::int(ep.epoch_id)),
+        ("k_epoch_b64", json::Json::str(ep.k_epoch_b64)),
+      ]))
+    }
+    ch_arr.push(json::Json::obj([
+      ("channel_id", json::Json::str(ch.channel_id)),
+      ("epochs", json::Json::arr(ep_arr)),
+    ]))
+  }
+  let mut pin_arr : Array[json::Json] = []
+  for i in 0..<bundle.pins.length() {
+    let p = bundle.pins[i]
+    pin_arr.push(json::Json::obj([
+      ("peer_user_id", json::Json::str(p.peer_user_id)),
+      ("pinned_root_id", json::Json::str(p.pinned_root_id)),
+      ("verified", json::Json::bool(p.verified)),
+      ("verified_face_to_face", json::Json::bool(p.verified_face_to_face)),
+      ("display_name", json::Json::str(p.display_name)),
+      ("handle", json::Json::str(p.handle)),
+    ]))
+  }
+  let obj = json::Json::obj([
+    ("v", json::Json::int(1L)),
+    ("r_backup_b64", json::Json::str(bundle.r_backup_b64)),
+    ("channels", json::Json::arr(ch_arr)),
+    ("pins", json::Json::arr(pin_arr)),
+  ])
+  match json::stringify(obj) {
+    Ok(s) => s.to_bytes()
+    Err(_) => Bytes::new(0)
+  }
+}
+
+///| Decode a decrypted device-approval transfer bundle (validating schema version = 1).
+pub fn decode_device_approval_bundle(raw : Bytes) -> Result[DeviceApprovalTransferBundle, CoreError] {
+  let j = match json::parse(raw.to_string()) {
+    Ok(v) => v
+    Err(_) => return Err(CoreError::InvalidEncoding("invalid transfer bundle json"))
+  }
+  if j.get_i64("v").unwrap_or(0L) != 1L {
+    return Err(CoreError::InvalidInput("unsupported transfer bundle version"))
+  }
+  let r_backup_b64 = j.get_str("r_backup_b64").unwrap_or("")
+  let mut channels : Array[ApprovalChannelBundle] = []
+  let ch_arr = j.get_array("channels").unwrap_or([])
+  for i in 0..<ch_arr.length() {
+    let cid = ch_arr[i].get_str("channel_id").unwrap_or("")
+    if cid.length() == 0 {
+      return Err(CoreError::InvalidEncoding("missing channel_id in transfer bundle"))
+    }
+    let mut epochs : Array[ApprovalEpochEntry] = []
+    let ep_arr = ch_arr[i].get_array("epochs").unwrap_or([])
+    for k in 0..<ep_arr.length() {
+      let eid = ep_arr[k].get_i64("epoch_id").unwrap_or(0L)
+      let kb = ep_arr[k].get_str("k_epoch_b64").unwrap_or("")
+      if eid < 1L || kb.length() == 0 {
+        return Err(CoreError::InvalidEncoding("invalid epoch entry in transfer bundle"))
+      }
+      epochs.push(ApprovalEpochEntry::{ epoch_id: eid, k_epoch_b64: kb })
+    }
+    channels.push(ApprovalChannelBundle::{ channel_id: cid, epochs: epochs })
+  }
+  let mut pins : Array[ApprovalPinEntry] = []
+  let pin_arr = j.get_array("pins").unwrap_or([])
+  for i in 0..<pin_arr.length() {
+    let uid = pin_arr[i].get_str("peer_user_id").unwrap_or("")
+    let root = pin_arr[i].get_str("pinned_root_id").unwrap_or("")
+    if uid.length() == 0 || root.length() == 0 {
+      continue
+    }
+    pins.push(ApprovalPinEntry::{
+      peer_user_id: uid,
+      pinned_root_id: root,
+      verified: pin_arr[i].get_bool("verified").unwrap_or(false),
+      verified_face_to_face: pin_arr[i].get_bool("verified_face_to_face").unwrap_or(false),
+      display_name: pin_arr[i].get_str("display_name").unwrap_or(""),
+      handle: pin_arr[i].get_str("handle").unwrap_or(""),
+    })
+  }
+  Ok(DeviceApprovalTransferBundle::{
+    r_backup_b64: r_backup_b64,
+    channels: channels,
+    pins: pins,
+  })
+}
