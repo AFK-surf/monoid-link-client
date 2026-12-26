@@ -1,0 +1,272 @@
+// A chat that is talked in before anybody came in by its link. Whoever comes in reads it from the first word on: with each
+// new key the chat gets, it is sealed for the link too (`pk_join_box` of the signed `join.open`), and only the link opens it.
+
+import "json"
+import "link_core"
+import "uuid"
+
+/// Whether whoever comes in by the link reads from the first word on: the signed list says so, and nobody else.
+pub fn reads_from_start(rs : link_core::RosterState) -> Bool {
+  rs.join_link is Some(link) && link.pk_box is Some(_)
+}
+
+/// Whether what I say goes out at once. In a chat from before this it waits until somebody came in.
+pub fn takes_words(rs : link_core::RosterState, my_root : Bytes) -> Bool {
+  reads_from_start(rs) || signed_peer_joined(rs, my_root)
+}
+
+/// The epochs whose key I should have and do not: each I was in, and where one reads from the first word on, those before.
+pub fn epochs_without_key(ch : StoredChannel, rs : link_core::RosterState, my_root : Bytes) -> Array[Int64] {
+  let mut came = 0L
+  for h in rs.member_history {
+    if my_root.length() == 32 && link_core::ct_bytes_eq(h.root_id, my_root) && (came == 0L || h.added_epoch < came) {
+      came = h.added_epoch
+    }
+  }
+  let from_start = reads_from_start(rs)
+  // (the list may have moved on since the chat was read)
+  let mut last = if ch.current_epoch > 0L { ch.current_epoch } else { 1L }
+  if rs.current_epoch > last {
+    last = rs.current_epoch
+  }
+  let mut ep = if !from_start && ch.join_epoch > 0L { ch.join_epoch } else { 1L }
+  let out : Array[Int64] = []
+  while ep <= last {
+    if ch.epoch_key(ep) is None && (rs.was_member_root_in_epoch(my_root, ep) || (from_start && ep < came)) {
+      out.push(ep)
+    }
+    ep = ep + 1L
+  }
+  out
+}
+
+/// The keys I hold of the chat up to the epoch `last`, in their order.
+pub fn keys_held(ch : StoredChannel, last : Int64) -> Array[(Int64, Bytes)] {
+  let out : Array[(Int64, Bytes)] = []
+  let mut ep = 1L
+  while ep <= last {
+    match ch.epoch_key(ep) {
+      Some(k) => out.push((ep, k))
+      None => ()
+    }
+    ep = ep + 1L
+  }
+  out
+}
+
+pub fn wipe_keys(keys : Array[(Int64, Bytes)]) -> Unit {
+  for k in keys {
+    wipe(k.1)
+  }
+}
+
+// ---- The link ----
+
+/// A link is one to give from its first hour to its last. It is replaced when it lay here for longer before it went out, so
+/// that whoever gets it has nearly the whole day, and when less than this is left of it.
+let link_hour_ms : Int64 = 3600000L
+
+/// Whether the link kept of my chat is the one to give now.
+pub fn link_is_good(ch : StoredChannel, now_ms : Int64) -> Bool {
+  let left = ch.link_until_ms - now_ms
+  ch.join_secret_b64 != "" && left > link_hour_ms && (ch.link_out || left > link_core::join_link_max_ttl_ms - link_hour_ms)
+}
+
+/// A link into a chat of mine: what the server is told of it, and what is kept here once it knows.
+pub struct NewLink {
+  pub url : String
+  pub secret_b64 : String
+  pub lookup_hash_b64 : String
+  pub until_ms : Int64
+  /// The chat's signed list with the link on it.
+  pub roster : link_core::RosterState
+  pub body : String
+}
+
+/// A link into the chat of `rs`, which is mine and which nobody else was ever in: its first, or one in the place of
+/// another. `keys` are all the chat had up to now.
+pub fn make_link(
+  st : WebState,
+  origin : String,
+  rs : link_core::RosterState,
+  task : String,
+  keys : Array[(Int64, Bytes)],
+  now_ms : Int64,
+  random : (Int) -> Result[Bytes, String],
+) -> Result[NewLink, String] {
+  if keys.length() == 0 || keys.length() != rs.epoch_commits.length() {
+    return Err("a key of the chat is missing")
+  }
+  let me = my_person_chain(st)?
+  let sk_sign = b64u_dec(st.sk_device_sign_b64)?
+  let secret = random(32)?
+  let own = core_err(link_core::derive_join_link_keys(secret))?
+  let for_keys = core_err(link_core::derive_join_box_keys(secret))?
+  wipe(for_keys.sk_box)
+  let join_id = match uuid::Uuid::from_random_bytes_v4(random(16)?) {
+    Ok(u) => u.to_hyphenated()
+    Err(_) => return Err("uuid v4 failed")
+  }
+  let ends_ms = now_ms + link_core::join_link_max_ttl_ms
+  let epoch = rs.current_epoch
+  let card = core_err(link_core::seal_join_card(own.card_key, random(24)?, link_core::JoinCard::{
+    v: link_core::join_card_v2,
+    join_id,
+    channel_id: rs.channel_id,
+    inviter_user_id: st.user_id,
+    inviter_root_id: me.root_id,
+    inviter_name: link_core::clean_join_text(st.display_name),
+    inviter_agent_name: "",
+    task: link_core::clean_join_text(task),
+    keychain_seq: me.head_seq,
+    keychain_head: me.head_hash,
+    prev_roster_seq: rs.roster_seq,
+    prev_roster_head: rs.head_hash,
+    created_at_ms: now_ms,
+    expires_at_ms: ends_ms,
+  }))?
+  let card_key_box = core_err(link_core::seal_join_card_key(keys[keys.length() - 1].1, rs.channel_id, epoch, join_id, random(24)?, own.card_key))?
+  let entry = core_err(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: rs.channel_id,
+    roster_seq: rs.roster_seq + 1L,
+    prev_hash: rs.head_hash,
+    kind: link_core::RosterEntryKind::JoinOpen,
+    epoch_id: epoch,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: me.root_id,
+    actor_id: st.device_id,
+    actor_keychain_seq: me.head_seq,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      join_id: Some(join_id),
+      pk_join: Some(own.pk_join),
+      pk_join_box: Some(for_keys.pk_box),
+      card_hash: Some(core_err(link_core::join_card_hash(card))?),
+      card_key_box: Some(card_key_box),
+      expires_at_ms: Some(ends_ms),
+      epoch_key_commit: rs.epoch_commit(epoch),
+    },
+    created_at_ms: now_ms,
+    sig: zeros(64),
+  }, sk_sign))?
+  let with_it = core_err(link_core::apply_roster_entry(rs, entry, [link_core::VerifiedMemberChain::{ user_id: st.user_id, chain: me }]))?
+  let link_keys : Array[json::Json] = []
+  for k in keys {
+    link_keys.push(json::Json::obj([
+      ("epoch_id", json::Json::int(k.0)),
+      ("key_box_b64", json::Json::str(seal_for_link(with_it, k.0, k.1, random)?)),
+    ]))
+  }
+  let lookup_hash = b64u(core_err(link_core::join_lookup_hash(own.lookup_key))?)
+  Ok(NewLink::{
+    url: encode_web_join_link(origin, secret)?,
+    secret_b64: b64u(secret),
+    lookup_hash_b64: lookup_hash,
+    until_ms: ends_ms,
+    roster: with_it,
+    body: json_str(json::Json::obj([
+      ("entry", roster_entry_json_obj(entry, with_it.head_hash)?),
+      ("lookup_hash_b64", json::Json::str(lookup_hash)),
+      ("card_b64", json::Json::str(b64u(card))),
+      ("link_keys", json::Json::arr(link_keys)),
+    ])),
+  })
+}
+
+fn seal_for_link(rs : link_core::RosterState, epoch : Int64, k_epoch : Bytes, random : (Int) -> Result[Bytes, String]) -> Result[String, String] {
+  let seed = random(64)?
+  let sealed = core_err(link_core::seal_join_epoch_key(rs, epoch, k_epoch, seed))
+  wipe(seed)
+  Ok(b64u(sealed?))
+}
+
+// ---- The chat's keys, for who comes in ----
+
+/// What a request that gives the chat a new key says of it for the link, `rs` being the list after it: nothing where
+/// nobody can come in by one any more, or whoever does reads only from then on.
+pub fn new_key_for_link(rs : link_core::RosterState, k_epoch : Bytes, random : (Int) -> Result[Bytes, String]) -> Result[Array[(String, json::Json)], String] {
+  if reads_from_start(rs) && rs.join_link is Some(link) && link.joined is None {
+    Ok([("link_key_box_b64", json::Json::str(seal_for_link(rs, rs.current_epoch, k_epoch, random)?))])
+  } else {
+    Ok([])
+  }
+}
+
+/// What letting the AI of the invite `link_id` in says of the chat's keys, `rs` being the list before it and `next` the one
+/// after: those up to now for the AI, which reads from the first word on like everybody else, and the new one for the link.
+pub fn keys_with_ai(
+  rs : link_core::RosterState,
+  next : link_core::RosterState,
+  ch : StoredChannel,
+  link_id : String,
+  pk_agent_box : Bytes,
+  k_epoch : Bytes,
+  random : (Int) -> Result[Bytes, String],
+) -> Result[Array[(String, json::Json)], String] {
+  let out = new_key_for_link(next, k_epoch, random)?
+  if reads_from_start(rs) {
+    let keys = keys_held(ch, rs.current_epoch)
+    let boxes = earlier_boxes(rs.channel_id, keys, "agent:" + link_id, pk_agent_box, random)
+    wipe_keys(keys)
+    out.push(("earlier_boxes", boxes?))
+  }
+  Ok(out)
+}
+
+/// The chat's keys up to now, by the link with this `secret`, as the server told of the chat before it is come into. None
+/// where one reads only from then on.
+pub fn keys_by_link(rs : link_core::RosterState, secret : Bytes, offer : json::Json) -> Result[Array[(Int64, Bytes)], String] {
+  if !reads_from_start(rs) {
+    return Ok([])
+  }
+  let boxes : Array[(Int64, Bytes)] = []
+  for k in offer.get_array("link_keys").unwrap_or([]) {
+    boxes.push((json_get_i64_any(k, "epoch_id"), b64u_or_empty(k.get_str("key_box_b64").unwrap_or(""))))
+  }
+  core_err(link_core::open_join_epoch_keys(rs, secret, boxes))
+}
+
+/// A request holds about a megabyte, and a key in it less than two kilobytes: of a chat with more keys, the latest.
+let earlier_keys_most : Int = 400
+
+/// `keys` of the chat, sealed for one who comes in after them: an AI, or this device, should it be let go of before it kept them.
+pub fn earlier_boxes(channel_id : String, keys : Array[(Int64, Bytes)], recipient_id : String, pk_box : Bytes, random : (Int) -> Result[Bytes, String]) -> Result[json::Json, String] {
+  let out : Array[json::Json] = []
+  let from = if keys.length() > earlier_keys_most { keys.length() - earlier_keys_most } else { 0 }
+  for i in from..<keys.length() {
+    let seed = random(64)?
+    let sealed = core_err(link_core::seal_epoch_box(channel_id, keys[i].0, recipient_id, pk_box, keys[i].1, seed))
+    wipe(seed)
+    let b = sealed?
+    out.push(json::Json::obj([
+      ("epoch_id", json::Json::int(b.epoch_id)),
+      ("recipient_id", json::Json::str(b.recipient_id)),
+      ("suite_id", json::Json::int(b.suite_id.to_int64())),
+      ("enc_b64", json::Json::str(b64u(b.enc))),
+      ("ct_b64", json::Json::str(b64u(b.ct))),
+    ]))
+  }
+  Ok(json::Json::arr(out))
+}
+
+// ---- What went out of here ----
+
+/// Of each chat of mine nobody came into yet: `(channel_id, link, words_of, until_ms)` as `link_ui::Ev::GivenBefore` has them.
+pub fn given_before(st : WebState, now_ms : Int64) -> Array[(String, Bool, String, Int64)] {
+  let out : Array[(String, Bool, String, Int64)] = []
+  for ch in st.channels {
+    if !ch.made_by_me || ch.peer_user_id != "" || ch.over || ch.pending_op != "" {
+      continue
+    }
+    let mut words_of = ""
+    let mut until_ms = 0L
+    for p in st.pending_invites {
+      if p.channel_id == ch.channel_id && p.words_out && !p.wait_stopped && p.local_deadline_ms > now_ms && p.local_deadline_ms > until_ms {
+        words_of = p.link_id
+        until_ms = p.local_deadline_ms
+      }
+    }
+    out.push((ch.channel_id, ch.link_out, words_of, until_ms))
+  }
+  out
+}

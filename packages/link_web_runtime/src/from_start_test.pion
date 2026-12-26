@@ -1,0 +1,355 @@
+// A chat that is talked in before anybody came in by its link: whoever comes in, a person or an AI, reads from the first word on.
+
+import "json"
+import "link_core"
+import "link_ui"
+
+let chat_id : String = "00000000-0000-4000-8000-000000000901"
+let made_ms : Int64 = 1790000000000L
+
+/// Random bytes, the same ones each time the tests run.
+fn told_random(from : Int) -> (Int) -> Result[Bytes, String] {
+  let told = [from]
+  fn(n : Int) -> Result[Bytes, String] {
+    told[0] = told[0] + 1
+    let out = Bytes::new(n)
+    for i in 0..<n {
+      out[i] = ((told[0] * 31 + i * 7 + (i / 32) * 11 + 5) & 0xff).to_byte()
+    }
+    Ok(out)
+  }
+}
+
+/// Somebody with a browser of their own, whose device box is opened by `mk_seed(tag + 10)`.
+fn somebody(name : String, tag : Int) -> WebState {
+  let st = WebState::empty()
+  st.user_id = "00000000-0000-4000-8000-0000000009" + (10 + tag).to_string()
+  st.device_id = "00000000-0000-4000-8000-0000000008" + (10 + tag).to_string()
+  st.display_name = name
+  let (signed, sk, _) = mk_genesis(st.device_id, tag, made_ms)
+  st.sk_device_sign_b64 = b64u(sk)
+  st.keychain_entries_b64 = [b64u(must_core(link_core::person_entry_to_cbor_bytes(signed, true), "entry"))]
+  let chain = must_str(my_person_chain(st), "chain")
+  st.root_id_b64 = b64u(chain.root_id)
+  st.pk_device_box_b64 = b64u(chain.active_devices()[0].pk_device_box)
+  st
+}
+
+fn key_of(epoch : Int64) -> Bytes { mk_seed(400 + epoch.to_int()) }
+
+fn as_member(st : WebState) -> link_core::VerifiedMemberChain {
+  link_core::VerifiedMemberChain::{ user_id: st.user_id, chain: must_str(my_person_chain(st), "chain") }
+}
+
+fn root_of(st : WebState) -> Bytes { b64u_or_empty(st.root_id_b64) }
+
+/// The next thing `st` signs on the list `rs`, with a new key where it brings one.
+fn signed_by(st : WebState, rs : link_core::RosterState, kind : link_core::RosterEntryKind, brings_key : Bool, payload : link_core::RosterPayload, at_ms : Int64) -> link_core::RosterEntry {
+  let epoch = if brings_key { rs.current_epoch + 1L } else { rs.current_epoch }
+  must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: chat_id,
+    roster_seq: rs.roster_seq + 1L,
+    prev_hash: rs.head_hash,
+    kind,
+    epoch_id: epoch,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: root_of(st),
+    actor_id: st.device_id,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..payload,
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(chat_id, epoch, key_of(epoch)), "commit")),
+    },
+    created_at_ms: at_ms,
+    sig: zeros(64),
+  }, b64u_or_empty(st.sk_device_sign_b64)), "sign")
+}
+
+/// The chat of `st` as it is made: nobody else in it, and no link yet.
+fn new_chat(st : WebState) -> link_core::RosterState {
+  let entry = must_core(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: chat_id,
+    roster_seq: 0L,
+    prev_hash: zeros(32),
+    kind: link_core::RosterEntryKind::ChannelCreate,
+    epoch_id: 1L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: root_of(st),
+    actor_id: st.device_id,
+    actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      channel_kind: Some(link_core::ChannelKind::Chat),
+      epoch_key_commit: Some(must_core(link_core::compute_epoch_key_commit(chat_id, 1L, key_of(1L)), "commit")),
+      member_user_id: Some(st.user_id),
+      member_root_id: Some(root_of(st)),
+    },
+    created_at_ms: made_ms,
+    sig: zeros(64),
+  }, b64u_or_empty(st.sk_device_sign_b64)), "sign")
+  must_core(link_core::init_roster(chat_id, entry, [as_member(st)]), "init")
+}
+
+/// `rs` after `who` came in by the link with this `secret`.
+fn come_in(maker : WebState, who : WebState, rs : link_core::RosterState, secret : Bytes) -> link_core::RosterState {
+  let link = must_some(rs.join_link, "a link")
+  let own = must_core(link_core::derive_join_link_keys(secret), "keys")
+  let epoch = rs.current_epoch + 1L
+  let entry = signed_by(who, rs, link_core::RosterEntryKind::MemberJoin, true, link_core::RosterPayload::{
+    ..link_core::RosterPayload::empty(),
+    join_id: Some(link.join_id),
+    member_user_id: Some(who.user_id),
+    member_root_id: Some(root_of(who)),
+    member_name: Some(who.display_name),
+    join_sig: Some(must_core(link_core::sign_member_join(own.sign_seed, chat_id, link.join_id, who.user_id, root_of(who)), "join sig")),
+    card_key_box: Some(must_core(link_core::seal_join_card_key(key_of(epoch), chat_id, epoch, link.join_id, zeros(24), own.card_key), "card key")),
+    anchor_seq: Some(0L),
+    anchor_msg_hash: Some(zeros(32)),
+  }, made_ms + 5000L)
+  must_core(link_core::apply_roster_entry(rs, entry, [as_member(maker), as_member(who)]), "comes in")
+}
+
+fn secret_of(link : NewLink) -> Bytes {
+  let secret = must_core(link_core::decode_join_link(link.url), "the address is a link's")
+  debug_assert(b64u(secret) == link.secret_b64, "and of the secret that is kept")
+  secret
+}
+
+/// The keys of the boxes in a request, as whoever comes in is told them, with those of `more` after them.
+fn told(body : String, more : Array[(Int64, String)]) -> json::Json {
+  let keys = must_some(json::parse(body).unwrap_or(json::Json::null()).get_array("link_keys"), "keys for the link")
+  for m in more {
+    keys.push(json::Json::obj([("epoch_id", json::Json::int(m.0)), ("key_box_b64", json::Json::str(m.1))]))
+  }
+  json::Json::obj([("link_keys", json::Json::arr(keys))])
+}
+
+fn are_keys(keys : Array[(Int64, Bytes)], epochs : Array[Int64]) -> Bool {
+  let mut same = keys.length() == epochs.length()
+  for i in 0..<keys.length() {
+    same = same && keys[i].0 == epochs[i] && link_core::ct_bytes_eq(keys[i].1, key_of(epochs[i]))
+  }
+  same
+}
+
+/// My chat as it is kept here, with the keys of these epochs.
+fn kept(st : WebState, rs : link_core::RosterState, epochs : Array[Int64]) -> StoredChannel {
+  let ch = StoredChannel::{ ..StoredChannel::bare(chat_id), made_by_me: true, creator_root_id_b64: st.root_id_b64, current_epoch: rs.current_epoch }
+  for ep in epochs { ch.set_epoch_key(ep, b64u(key_of(ep))) }
+  ch
+}
+
+test "whoever has the link reads what was said before they came, and nobody without it does" {
+  let me = somebody("Lin", 1)
+  let bare = new_chat(me)
+  debug_assert(!reads_from_start(bare) && !takes_words(bare, root_of(me)), "without a link nobody could come and read it")
+  let link = must_str(make_link(me, "https://monoid.link", bare, "look at the logs", [(1L, key_of(1L))], made_ms, told_random(1)), "link")
+  debug_assert(reads_from_start(link.roster) && takes_words(link.roster, root_of(me)), "with it, what I say goes out at once")
+  debug_assert(link.until_ms == made_ms + link_core::join_link_max_ttl_ms, "it is good for a day")
+
+  let secret = secret_of(link)
+  let offer = told(link.body, [])
+  debug_assert(are_keys(must_str(keys_by_link(link.roster, secret, offer), "by the link"), [1L]), "the key from before")
+  debug_assert(keys_by_link(link.roster, mk_seed(77), offer) is Err(_), "not by another secret")
+  debug_assert(keys_by_link(link.roster, secret, json::Json::null()) is Err(_), "a server that keeps it back is not believed")
+
+  // What is asked of the server is what whoever comes in checks.
+  let body = json::parse(link.body).unwrap_or(json::Json::null())
+  let own = must_core(link_core::derive_join_link_keys(secret), "keys")
+  let sealed = b64u_or_empty(body.get_str("card_b64").unwrap_or(""))
+  let card = match must_core(link_core::open_join_card(own.card_key, sealed), "card") {
+    link_core::JoinCardContent::Chat(c) => c
+    _ => panic("another card")
+  }
+  debug_assert(card.inviter_name == "Lin" && card.task == "look at the logs" && card.channel_id == chat_id, "who asks, and what for")
+  let my_entry = must_core(link_core::person_entry_from_cbor_bytes(b64u_or_empty(me.keychain_entries_b64[0])), "entry")
+  must_core(link_core::check_join_offer(link.roster, as_member(me).chain, [my_entry], sealed, card, own.pk_join, made_ms + 1000L), "the offer is good")
+  debug_assert(b64u(must_core(link_core::join_lookup_hash(own.lookup_key), "hash")) == link.lookup_hash_b64, "it is found by its own hash")
+}
+
+test "each new key of the chat is for the link and for the AI let in, till somebody came in" {
+  let (me, them) = (somebody("Lin", 1), somebody("Maya", 2))
+  let link = must_str(make_link(me, "https://monoid.link", new_chat(me), "look at the logs", [(1L, key_of(1L))], made_ms, told_random(1)), "link")
+  let lid = "00000000-0000-4000-8000-000000000950"
+  let (ai_sk, ai_pk) = (mk_seed(61), must_core(link_core::box_public_key(mk_seed(61)), "box key"))
+  let my_chain = as_member(me).chain
+  let let_in = fn(rs : link_core::RosterState, chains : Array[link_core::VerifiedMemberChain], id : String) -> link_core::RosterState {
+    let made = must_str(build_signed_agent_admit(
+      chat_id, rs, chains, id, my_chain.active_devices()[0].pk_device_sign, ai_pk, root_of(me), 0L, me.device_id, root_of(me), 0L,
+      b64u_or_empty(me.sk_device_sign_b64), key_of(rs.current_epoch + 1L), 0L, zeros(32), made_ms + 1000L,
+    ), "an AI is let in")
+    made.2
+  }
+  let field = fn(fields : Array[(String, json::Json)], name : String) -> Option[json::Json] {
+    for f in fields { if f.0 == name { return Some(f.1) } }
+    None
+  }
+
+  let with_ai = let_in(link.roster, [as_member(me)], lid)
+  let fields = must_str(keys_with_ai(link.roster, with_ai, kept(me, link.roster, [1L]), lid, ai_pk, key_of(2L), told_random(20)), "fields")
+  let boxes = must_some(must_some(field(fields, "earlier_boxes"), "keys for the AI").as_array(), "boxes")
+  debug_assert(boxes.length() == 1 && boxes[0].get_str("recipient_id") == Some("agent:" + lid), "for that AI, those from before")
+  let k1 = must_core(link_core::open_epoch_box(link_core::EpochBox::{
+    channel_id: chat_id,
+    epoch_id: json_get_i64_any(boxes[0], "epoch_id"),
+    recipient_id: "agent:" + lid,
+    suite_id: json_get_i64_any(boxes[0], "suite_id").to_int(),
+    enc: b64u_or_empty(boxes[0].get_str("enc_b64").unwrap_or("")),
+    ct: b64u_or_empty(boxes[0].get_str("ct_b64").unwrap_or("")),
+  }, ai_sk, ai_pk), "it opens it")
+  debug_assert(link_core::ct_bytes_eq(k1, key_of(1L)), "and has the first key")
+
+  let for_link = must_some(must_some(field(fields, "link_key_box_b64"), "the new one, for the link").as_str(), "box")
+  let secret = secret_of(link)
+  debug_assert(are_keys(must_str(keys_by_link(with_ai, secret, told(link.body, [(2L, for_link)])), "both"), [1L, 2L]), "whoever comes in has both")
+  debug_assert(keys_by_link(with_ai, secret, told(link.body, [])) is Err(_), "and is not told of one alone")
+
+  let with_them = come_in(me, them, with_ai, secret)
+  debug_assert(must_str(new_key_for_link(with_them, key_of(3L), told_random(30)), "nobody comes any more").length() == 0, "the link is done with")
+  debug_assert(takes_words(with_them, root_of(them)) && takes_words(with_them, root_of(me)), "both are heard at once")
+  let next_ai = let_in(with_them, [as_member(me), as_member(them)], "00000000-0000-4000-8000-000000000951")
+  let late = must_str(keys_with_ai(with_them, next_ai, kept(me, with_them, [1L, 2L, 3L]), "00000000-0000-4000-8000-000000000951", ai_pk, key_of(4L), told_random(40)), "fields")
+  debug_assert(field(late, "link_key_box_b64") is None, "nothing for the link")
+  debug_assert(must_some(must_some(field(late, "earlier_boxes"), "keys").as_array(), "boxes").length() == 3, "an AI that comes later reads from the start as well")
+}
+
+test "another link in the place of the first lets in who has it, and with it they read it all" {
+  let (me, them) = (somebody("Lin", 1), somebody("Maya", 2))
+  let first = must_str(make_link(me, "https://monoid.link", new_chat(me), "look at the logs", [(1L, key_of(1L))], made_ms, told_random(1)), "link")
+  let day_later = made_ms + link_core::join_link_max_ttl_ms + 1L
+  let second = must_str(make_link(me, "https://monoid.link", first.roster, "look at the logs", [(1L, key_of(1L))], day_later, told_random(50)), "another")
+  debug_assert(second.url != first.url && second.lookup_hash_b64 != first.lookup_hash_b64, "it is another one")
+  let offer = told(second.body, [])
+  debug_assert(are_keys(must_str(keys_by_link(second.roster, secret_of(second), offer), "by the second"), [1L]), "the key from before")
+  debug_assert(keys_by_link(second.roster, secret_of(first), offer) is Err(_), "the first opens nothing of it")
+
+  debug_assert(make_link(me, "https://monoid.link", first.roster, "look at the logs", [], day_later, told_random(60)) is Err(_), "not without the chat's keys")
+  let with_them = come_in(me, them, first.roster, secret_of(first))
+  debug_assert(make_link(me, "https://monoid.link", with_them, "look at the logs", [(1L, key_of(1L)), (2L, key_of(2L))], made_ms + 6000L, told_random(70)) is Err(_), "nor once somebody came in")
+}
+
+test "a chat goes on when the day of its link is over, and only one from before needs somebody in it by then" {
+  let me = somebody("Lin", 1)
+  let link = must_str(make_link(me, "https://monoid.link", new_chat(me), "look at the logs", [(1L, key_of(1L))], made_ms, told_random(1)), "link")
+  let (last, over) = (made_ms + link_core::join_link_max_ttl_ms - 1L, made_ms + link_core::join_link_max_ttl_ms + 1L)
+  let old = link_core::RosterState::{ ..link.roster, join_link: Some(link_core::RosterJoinLink::{ ..must_some(link.roster.join_link, "link"), pk_box: None }) }
+  let ends = fn(rs : link_core::RosterState, at_ms : Int64) -> link_ui::ChatEnd { derive_chat_end(rs, [], [], root_of(me), at_ms) }
+  debug_assert(ends(link.roster, last) == link_ui::ChatEnd::GoesOn && ends(link.roster, over) == link_ui::ChatEnd::GoesOn, "it is talked in, and gets another link")
+  debug_assert(ends(old, last) == link_ui::ChatEnd::GoesOn && ends(old, over) == link_ui::ChatEnd::LinkRanOut, "nobody can ever come into it any more")
+}
+
+test "the link given is the one there is, unless its day is nearly over or began long before it went out" {
+  let hour = 3600000L
+  let day = link_core::join_link_max_ttl_ms
+  let ch = StoredChannel::{ ..StoredChannel::bare(chat_id), made_by_me: true, from_start: true, join_secret_b64: "s", link_until_ms: made_ms + day }
+  debug_assert(link_is_good(ch, made_ms) && link_is_good(ch, made_ms + hour - 1L), "just made")
+  debug_assert(!link_is_good(ch, made_ms + 2L * hour), "it lay here: whoever gets it now is to have a whole day")
+  ch.link_out = true
+  debug_assert(link_is_good(ch, made_ms + 2L * hour) && link_is_good(ch, made_ms + day - hour - 1L), "out: somebody has it, and it stays")
+  debug_assert(!link_is_good(ch, made_ms + day - hour) && !link_is_good(ch, made_ms + day + hour), "no more than an hour, or nothing, is left of it")
+  ch.link_until_ms = 0L
+  debug_assert(!link_is_good(ch, made_ms), "it may have been replaced")
+  ch.link_until_ms = made_ms + day
+  ch.join_secret_b64 = ""
+  debug_assert(!link_is_good(ch, made_ms), "there is none")
+}
+
+test "the keys to be asked for are those of the time one is in, and from the start where one reads from there" {
+  let (me, them) = (somebody("Lin", 1), somebody("Maya", 2))
+  let link = must_str(make_link(me, "https://monoid.link", new_chat(me), "look at the logs", [(1L, key_of(1L))], made_ms, told_random(1)), "link")
+  let rs = come_in(me, them, link.roster, secret_of(link))
+  debug_assert(epochs_without_key(kept(me, rs, [1L, 2L]), rs, root_of(me)).length() == 0, "I have them all")
+  debug_assert(epochs_without_key(kept(me, rs, [1L]), rs, root_of(me)) == [2L], "all but the one they brought")
+  debug_assert(epochs_without_key(StoredChannel::{ ..kept(me, rs, [1L]), current_epoch: 1L }, rs, root_of(me)) == [2L], "also when the chat was not read since: an AI let in now would never get it")
+  let theirs = StoredChannel::{ ..StoredChannel::bare(chat_id), current_epoch: 2L }
+  debug_assert(epochs_without_key(theirs, rs, root_of(them)) == [1L, 2L], "they read from the start")
+
+  // As it is where one reads only from then on.
+  let old = link_core::RosterState::{ ..rs, join_link: Some(link_core::RosterJoinLink::{ ..must_some(rs.join_link, "link"), pk_box: None }) }
+  let later = StoredChannel::{ ..StoredChannel::bare(chat_id), current_epoch: 2L, join_epoch: 2L }
+  debug_assert(epochs_without_key(later, old, root_of(them)) == [2L], "from their coming on")
+
+  // Gone from the chat, they are not to have what comes after.
+  let gone = link_core::RosterState::{ ..rs, member_history: [
+    rs.member_history[0],
+    link_core::RosterMemberHistory::{ ..rs.member_history[1], removed_epoch: Some(3L) },
+  ] }
+  debug_assert(epochs_without_key(StoredChannel::{ ..theirs, current_epoch: 4L }, gone, root_of(them)) == [1L, 2L], "and none after they were removed")
+}
+
+test "a key is missing only where the server has none: any other answer is asked for again" {
+  let me = somebody("Lin", 1)
+  let (rs, to, pk) = (new_chat(me), "dev:" + me.device_id, b64u_or_empty(me.pk_device_box_b64))
+  let says = fn(key : Bytes, spoil : Bool) -> String {
+    let box = must_core(link_core::seal_epoch_box(chat_id, 1L, to, pk, key, must_str(told_random(5)(64), "random")), "box")
+    let ct = box.ct
+    if spoil { ct[0] = (ct[0].to_int() ^ 1).to_byte() }
+    json_str(json::Json::obj([
+      ("epoch_id", json::Json::int(1L)),
+      ("suite_id", json::Json::int(box.suite_id.to_int64())),
+      ("enc_b64", json::Json::str(b64u(box.enc))),
+      ("ct_b64", json::Json::str(b64u(ct))),
+    ]))
+  }
+  let answer = fn(st : Int, body : String) -> KeyAnswer { key_of_box_answer(st, body, chat_id, 1L, to, mk_seed(11), pk, rs) }
+  debug_assert(answer(200, says(key_of(1L), false)) is KeyAnswer::Key(k) && link_core::ct_bytes_eq(k, key_of(1L)), "it is the key")
+  debug_assert(answer(404, "") is KeyAnswer::NotThere && answer(200, says(key_of(1L), true)) is KeyAnswer::NotThere, "there is none, or none that opens")
+  for said in [(0, ""), (502, says(key_of(1L), false)), (200, "<html>Sign in to this network</html>"), (200, "{}"), (200, "")] {
+    debug_assert(answer(said.0, said.1) is KeyAnswer::NotNow, "that says nothing of the key: " + said.1)
+  }
+  debug_assert(answer(200, says(key_of(2L), false)) is KeyAnswer::Wrong(_), "not the one that was signed")
+}
+
+test "what went out of here is told of the chats nobody came into" {
+  let st = WebState::empty()
+  let mine = fn(id : String) -> StoredChannel { StoredChannel::{ ..StoredChannel::bare(id), made_by_me: true } }
+  st.channels.push(StoredChannel::{ ..mine("out"), link_out: true })
+  st.channels.push(mine("words"))
+  st.channels.push(StoredChannel::{ ..mine("met"), peer_user_id: "u" })
+  st.channels.push(StoredChannel::{ ..mine("over"), over: true })
+  st.channels.push(StoredChannel::bare("theirs"))
+  let words = fn(id : String, ends : Int64, out : Bool, stopped : Bool) -> PendingInvite {
+    PendingInvite::{ link_id: id, channel_id: "words", pk_invite_b64: "k", link_mode: "persistent", agent_label: "AI", expires_at_ms: 0L, local_deadline_ms: ends, wait_stopped: stopped, words_out: out }
+  }
+  for p in [words("last", 900L, true, false), words("not copied", 950L, false, false), words("first", 800L, true, false), words("stopped", 990L, true, true), words("past", 100L, true, false)] {
+    st.pending_invites.push(p)
+  }
+  let said = given_before(st, 500L)
+  debug_assert(said.length() == 2, "only those that wait for somebody")
+  debug_assert(said[0].0 == "out" && said[0].1 && said[0].2 == "" && said[0].3 == 0L, "its link is out")
+  debug_assert(said[1].0 == "words" && !said[1].1 && said[1].2 == "last" && said[1].3 == 900L, "the words given last that still let an AI in")
+}
+
+test "a chat gone into is kept till it is known whether they are in it" {
+  let st = WebState::empty()
+  st.user_id = "u"
+  let going = fn(id : String, hash : String, at_ms : Int64) -> StoredJoin {
+    StoredJoin::{ channel_id: id, lookup_hash_b64: hash, task: "look at the logs", peer_user_id: "them", peer_name: "Maya", peer_root_id_b64: "r", peer_account_type: "guest", at_ms }
+  }
+  st.keep_join(going("a", "ha", 1L))
+  st.keep_join(going("b", "hb", 2L))
+  st.keep_join(going("a", "ha", 3L))
+  st.channels.push(StoredChannel::{ ..StoredChannel::bare("c"), join_lookup_hash_b64: "hc" })
+  let again = must_str(WebState::from_json_str(st.to_json_str()), "read back")
+  debug_assert(again.joins.length() == 2, "once for each chat")
+  let a = must_some(again.join_by_link("ha"), "found by its link")
+  debug_assert(a.channel_id == "a" && a.at_ms == 3L && a.task == "look at the logs" && a.peer_user_id == "them" && a.peer_name == "Maya" && a.peer_root_id_b64 == "r" && a.peer_account_type == "guest", "as they went into it last")
+  debug_assert(must_some(again.chat_by_link("hc"), "in it").channel_id == "c" && again.chat_by_link("ha") is None, "nobody is in it for having gone into it")
+  debug_assert(again.join_by_link("") is None && again.chat_by_link("") is None, "no link is no link")
+  again.drop_join("a")
+  debug_assert(again.join_by_link("ha") is None && again.join_by_link("hb") is Some(_), "known: that one only")
+  debug_assert(must_str(WebState::from_json_str("{\"v\":2,\"user_id\":\"u\"}"), "from before this was kept").joins.length() == 0, "none then")
+
+  // It is not kept for good: once the chat is here, and when nothing was heard of it in a week.
+  let week = 7L * 86400000L
+  debug_assert(!again.drop_old_joins(2L + week) && again.join_by_link("hb") is Some(_), "a week")
+  again.keep_join(going("c", "hc", 2L + week))
+  debug_assert(again.drop_old_joins(2L + week) && again.join_by_link("hc") is None && again.join_by_link("hb") is Some(_), "they are in that one")
+  debug_assert(again.drop_old_joins(3L + week) && again.joins.length() == 0, "and past that week")
+}
+
+test "a link that is no good any more says which of the two it is" {
+  debug_assert(link_refused(410, "join_link_used") == Some(link_ui::LinkTrouble::Used), "somebody came in by it")
+  debug_assert(link_refused(410, "join_link_expired") == Some(link_ui::LinkTrouble::Expired) && link_refused(404, "not_found") == Some(link_ui::LinkTrouble::Expired), "its day is over")
+  debug_assert(link_refused(409, "conflict") is None && link_refused(0, "") is None && link_refused(503, "") is None, "asked again, it may do")
+}
