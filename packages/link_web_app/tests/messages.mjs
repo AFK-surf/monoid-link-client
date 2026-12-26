@@ -65,6 +65,8 @@ async function visibility(page, say) {
   dialog.querySelector('[data-seq="2"] button').click();
   await settle();
   expect(list().querySelector(".msg-picked")?.dataset.seq === "2", "jump to the restored row");
+  // Test the arrival animation on full bubbles. Wide margin marks stay still.
+  chat.split = false;
   chat.folded = true;
   show();
   await settle();
@@ -357,18 +359,40 @@ async function run() {
   expect(atEnd() && list().querySelectorAll('[data-seq^="900719925474099"]').length === 2, "latest with Int64 seq");
   page.show({ ...room, split: false, folded: true });
   await settle();
-  expect(atEnd() && !links() && list().querySelectorAll(".msg-agent").length === 1, "keep the last AI reply");
+  const replies = () => [...list().querySelectorAll(".msg-agent")].map(n => n.dataset.seq);
+  expect(atEnd() && !links() && replies().length > 1 && replies().at(-1) === "9999" &&
+    replies().every(n => Number(n) % 3 === 0),
+    "keep the last reply before each person's remark");
   messages.push(say("9007199254740994", "latest answer", true));
   page.show({ ...room, folded: true });
   await settle();
-  expect(list().querySelectorAll(".msg-agent").length === 1 &&
-    list().querySelector(".msg-agent").textContent.includes("latest answer") &&
+  expect(links() && replies().slice(-2).join() === "9999,9007199254740994" &&
+    list().querySelector('[data-seq="9007199254740994"]').textContent.includes("latest answer") &&
     list().querySelectorAll('[data-seq^="900719925474099"]').length === 3, "folded appends");
+  messages.push(say("9007199254740995", "last answer", true, true));
+  page.show({ ...room, folded: true });
+  await settle();
+  expect(atEnd() && replies().slice(-2).join() === "9999,9007199254740995" &&
+    !list().querySelector('[data-seq="9007199254740994"]'), "replace only the open run's reply");
 
   const draft = {
     channel_id: "a", req_id: "p", shown_body: "draft", at_ms: "1797866500000",
     state: { t: "NotSent", a: ["没发出去"], text: "没发出去" }, can_retry: true, can_discard: true,
   };
+  const note = (seq, t) => ({ ...say(seq, t), row: "1", note: { t, text: t } });
+  const part = [say(1, "working", true), note(2, "AiIn"), note(3, "PersonIn"),
+    note(4, "WaitingOtherDevice"), note(5, "AiLeft"), note(6, "Unread")];
+  const brief = { ...room, messages: part, unsent: [draft], folded: true, split: false };
+  page.show(brief);
+  await settle();
+  part.push(say(7, "**Done**\n\n- first\n- second", true, true), say(8, "one more thing"),
+    say(9, "first try", true), note(10, "PersonLeft"), say(11, "final", true));
+  page.show(brief);
+  await settle();
+  expect([...list().querySelectorAll("[data-seq]")].map(n => n.dataset.seq).join() === "3,4,6,7,8,10,11" &&
+    list().querySelectorAll(".msg-agent li").length === 2 && list().querySelector("strong")?.textContent === "Done" &&
+    list().querySelector(".msg-actions")?.textContent === "不发了再发一次" && list().textContent.includes("draft"),
+    "keep notices, pending messages and the complete Markdown of each run's final reply");
   page.show({ ...room, messages: [], unsent: [draft] });
   await settle();
   expect(list().querySelector(".msg-bubble")?.textContent === "draft", "pending display text");

@@ -1,6 +1,6 @@
 import { mountMessages } from "./messages.mjs";
 import { chatWords } from "./chat-words.mjs";
-import { ended, liveLinks, peerName, putMessage, room, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
+import { canFold, ended, liveLinks, peerName, putMessage, room, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
 
 function element(tag, text, cls) {
   const node = document.createElement(tag);
@@ -47,7 +47,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   const invite = byId("invite"), ai = byId("copy-ai"), split = byId("split"), submit = byId("send");
   const badge = activityDot();
   byId("history").append(badge);
-  const messages = mountMessages({ root: pane, lang, send: pendingAction, copy, words: w });
+  const messages = mountMessages({ root: pane, lang, send: pendingAction, copy, words: w, unfold });
   const state = {
     mode: "starting", rooms: new Map(), fresh: room(), hasRooms: false, joining, preview: 0,
     seq: 0, name: "", readyRoom: "", up: "", doubts: new Set(), activity: new Set(), composing: false, receipt: false,
@@ -435,7 +435,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     showHelp(r, mine, links.length || coming);
     input();
     if (!pane.hidden) messages.show({ id: r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
-      me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides,
+      me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
       working: !disconnected() && links.some(l => signals.has(l.link_id)), hasAgents: !!links.length });
     if (list.open) fillList();
     if (state.mode === "ready") {
@@ -542,6 +542,12 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     draw();
   });
 
+  function unfold(id) {
+    if (state.current.id !== id) return;
+    state.current.folded = false;
+    draw();
+  }
+
   function showPeople() {
     messages.people();
     const sheet = pane.querySelector("dialog[open]");
@@ -633,6 +639,16 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
         closePanel();
         showPeople();
       }));
+    }
+    if (r.folded || canFold(r)) {
+      const collapse = !r.folded;
+      const fold = button(collapse ? w.foldAI : w.unfoldAI, () => {
+        // A missing human remark can arrive while the menu is open.
+        if (state.current === r) r.folded = collapse && canFold(r);
+        dismiss();
+      });
+      fold.id = "fold-ai";
+      buttons.push(fold);
     }
     buttons.push(button(state.name || w.me, profile));
     if (r.channel) {
