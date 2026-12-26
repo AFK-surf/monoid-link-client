@@ -39,7 +39,7 @@ function fixture(t) {
     Object.defineProperty(globalThis, key, { configurable: true, value });
     t.after(() => prev ? Object.defineProperty(globalThis, key, prev) : delete globalThis[key]);
   }
-  const port = clipboard(shellWords.en);
+  const port = clipboard(shellWords.en.clipboard);
   t.after(() => port.cancelCopies(true));
   return { ...port, writes, text, exec, bar, field, status, api, ...events };
 }
@@ -133,7 +133,7 @@ for (const result of ["success", "failure"]) {
     else c.text[1].reject(Error("late"));
     await retry;
     assert.deepEqual(c.exec, ["first-chat", "new-chat"]);
-    assert.equal(c.status.textContent, shellWords.en.copyReady);
+    assert.equal(c.status.textContent, shellWords.en.clipboard.copyReady);
     assert.equal(c.field.value, "new-chat");
     assert(!c.bar.hidden);
     const finish = c.retry();
@@ -157,7 +157,7 @@ test("a current failure still offers manual selection and close cancels the pend
   const retry = c.retry();
   c.text[1].reject(Error("denied"));
   await retry;
-  assert.equal(c.status.textContent, shellWords.en.copyFallback);
+  assert.equal(c.status.textContent, shellWords.en.clipboard.copyFallback);
   assert(c.field.selected);
   const last = c.retry();
   c.close();

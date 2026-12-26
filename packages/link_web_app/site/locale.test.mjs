@@ -18,7 +18,11 @@ test("the first supported browser language names one of the packaged modules", (
 });
 
 test("each language has a complete set of page and message labels", () => {
-  for (const labels of [chatWords, pairWords, lang => shellWords[lang]]) {
+  function startup(lang) {
+    const { clipboard, ...labels } = shellWords[lang];
+    return labels;
+  }
+  for (const labels of [chatWords, pairWords, startup, lang => shellWords[lang].clipboard]) {
     const keys = Object.keys(labels("en")).sort();
     for (const lang of locales) {
       const row = labels(lang);

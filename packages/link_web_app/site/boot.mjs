@@ -10,9 +10,8 @@ import { makeTransport } from "./transport.mjs";
 // These constants are supplied by build-dist for the selected language only.
 export function mount(pendingHash, request, assets) {
   const shellLang = __LINK_LANG__;
-  const i18n = __LINK_SHELL__;
-  document.documentElement.lang = i18n.htmlLang;
-  const copies = clipboard(i18n);
+  document.documentElement.lang = __LINK_SHELL__.htmlLang;
+  const copies = clipboard(__LINK_SHELL__.clipboard);
   const get = id => document.getElementById(id);
   const app = get("app");
   const boot = get("boot");
@@ -54,12 +53,12 @@ export function mount(pendingHash, request, assets) {
   const post = obj => { if (allowed()) wire?.post(obj); };
   const clock = timers(post);
 
-  get("tab-lock-t").textContent = i18n.tabLockTitle;
-  take.textContent = i18n.tabTake;
-  retry.textContent = i18n.reload;
-  clear.textContent = i18n.clearBtn;
-  cancel.textContent = i18n.cancel;
-  confirm.textContent = i18n.clearConfirmBtn;
+  get("tab-lock-t").textContent = __LINK_SHELL__.tabLockTitle;
+  take.textContent = __LINK_SHELL__.tabTake;
+  retry.textContent = __LINK_SHELL__.reload;
+  clear.textContent = __LINK_SHELL__.clearBtn;
+  cancel.textContent = __LINK_SHELL__.cancel;
+  confirm.textContent = __LINK_SHELL__.clearConfirmBtn;
 
   // A network error should leave a draft editable. While opening an invitation
   // or handling an unreadable store, never expose a different room underneath.
@@ -113,7 +112,7 @@ export function mount(pendingHash, request, assets) {
     if (!allowed()) return;
     stop();
     chat?.fail();
-    panel("store-err", i18n.storeErrTitle, i18n.storeErrBody);
+    panel("store-err", __LINK_SHELL__.storeErrTitle, __LINK_SHELL__.storeErrBody);
   }
 
   function fatal() {
@@ -121,30 +120,30 @@ export function mount(pendingHash, request, assets) {
     console.error("monoid.link: chat stopped");
     stop();
     chat?.fail();
-    panel("reload", i18n.stoppedTitle, i18n.stoppedBody);
+    panel("reload", __LINK_SHELL__.stoppedTitle, __LINK_SHELL__.stoppedBody);
   }
 
   function linkSlow() {
     clearTimeout(linkTimeout);
-    if (allowed() && !ready) panel("link-error", i18n.linkSlowTitle, i18n.linkSlowBody);
+    if (allowed() && !ready) panel("link-error", __LINK_SHELL__.linkSlowTitle, __LINK_SHELL__.linkSlowBody);
   }
 
   function opening() {
     clearTimeout(linkTimeout);
-    panel("opening", i18n.openingLink);
+    panel("opening", __LINK_SHELL__.openingLink);
     linkTimeout = setTimeout(linkSlow, 15000);
   }
 
   take.addEventListener("click", () => location.reload());
-  clear.addEventListener("click", () => panel("confirm-clear", i18n.clearConfirmTitle, i18n.clearConfirmBody));
-  cancel.addEventListener("click", () => panel("store-err", i18n.storeErrTitle, i18n.storeErrBody));
+  clear.addEventListener("click", () => panel("confirm-clear", __LINK_SHELL__.clearConfirmTitle, __LINK_SHELL__.clearConfirmBody));
+  cancel.addEventListener("click", () => panel("store-err", __LINK_SHELL__.storeErrTitle, __LINK_SHELL__.storeErrBody));
   confirm.addEventListener("click", async e => {
     if (locked || !stopped || boot.hidden || confirm.hidden || confirm.disabled) return;
     if (clicks.repeated(e)) return cancel.focus();
     confirm.disabled = cancel.disabled = true;
     if (await session?.clear()) return location.reload();
     confirm.disabled = cancel.disabled = false;
-    panel("store-err", i18n.storeErrTitle, i18n.clearFailBody);
+    panel("store-err", __LINK_SHELL__.storeErrTitle, __LINK_SHELL__.clearFailBody);
   });
   retry.addEventListener("click", () => {
     if (!allowed()) return location.reload();
@@ -202,7 +201,7 @@ export function mount(pendingHash, request, assets) {
     if (!hash || !allowed()) return;
     if (!askedForHash) {
       pendingHash = hash;
-      if (boot.hidden) panel("opening", i18n.openingLink);
+      if (boot.hidden) panel("opening", __LINK_SHELL__.openingLink);
     } else {
       if (chat.opening() !== false) post({ t: "open_hash", hash });
     }
@@ -273,7 +272,7 @@ export function mount(pendingHash, request, assets) {
   async function start() {
     if (loading || wire || !allowed()) return;
     loading = true;
-    if (pendingHash || pairs) panel("opening", i18n.openingLink);
+    if (pendingHash || pairs) panel("opening", __LINK_SHELL__.openingLink);
     else panel("");
     let module;
     try {
@@ -289,10 +288,10 @@ export function mount(pendingHash, request, assets) {
       if (!globalThis.WebAssembly || (badModule && error instanceof WebAssembly.CompileError)) {
         stop();
         chat.fail();
-        panel("cannot", i18n.cannotOpenTitle, i18n.cannotOpenBody);
+        panel("cannot", __LINK_SHELL__.cannotOpenTitle, __LINK_SHELL__.cannotOpenBody);
       } else {
         if (error instanceof WebAssembly.CompileError) badModule = true;
-        panel("retry", i18n.loadErrTitle, i18n.loadErrBody);
+        panel("retry", __LINK_SHELL__.loadErrTitle, __LINK_SHELL__.loadErrBody);
         if (pendingHash) app.setAttribute("inert", "");
       }
       return;
@@ -320,7 +319,7 @@ export function mount(pendingHash, request, assets) {
   }
 
   try {
-    if (pendingHash) panel("opening", i18n.openingLink);
+    if (pendingHash) panel("opening", __LINK_SHELL__.openingLink);
     chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets, joining: !!pendingHash });
     performance.mark("composer-mounted");
     session = openSession({

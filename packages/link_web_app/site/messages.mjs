@@ -49,17 +49,16 @@ function iconButton(name, label, action) {
 // One normal-flow window between two spacers. Each row stores its measured
 // height and the Fenwick sum ending there, so an edit or seek costs O(log n).
 class Lane {
-  rows = [];
-  index = new Map();
-  mounted = new Map();
-  before = el("div");
-  after = el("div");
-  body = el("div", "msg-window");
-  reading = null; // null follows the end. Otherwise pin a key and its offset.
-  top = 0;
-  extent = 0; // Height of the last rendered rows and spacers, excluding animation.
-
   constructor(label, draw, schedule) {
+    this.rows = [];
+    this.index = new Map();
+    this.mounted = new Map();
+    this.before = el("div");
+    this.after = el("div");
+    this.body = el("div", "msg-window");
+    this.reading = null; // null follows the end. Otherwise pin a key and its offset.
+    this.top = 0;
+    this.extent = 0; // Height of the last rendered rows and spacers, excluding animation.
     this.draw = draw;
     this.view = el("div", "msg-scroll");
     this.view.setAttribute("role", "region");

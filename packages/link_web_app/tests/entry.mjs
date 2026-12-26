@@ -97,6 +97,7 @@ for (const [page, route, width, retry] of [
     }
     const shared = [...common, icon].reduce((sum, url) => sum + sizes.get(url), 0);
     for (const [i, script] of modules.entries()) {
+      assert(!file(script).includes("__LINK_SHELL__"), "Unresolved startup label in " + script);
       assert(!file(script).includes(core), "Core updates must not invalidate " + script);
       const bytes = shared + sizes.get(script);
       const idle = sizes.get(dialogs[i]) + sizes.get(pairing[0]) + sizes.get(pairing[1]);
