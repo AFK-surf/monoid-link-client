@@ -63,7 +63,7 @@ pub struct RosterState {
   pub agents : Array[RosterAgent]
   pub epoch_commits : Array[(Int64, Bytes)]
   pub member_keychain_seqs : Array[(Bytes, Int64)]
-  ///| The chat's one join link, once `join.open` is on the roster.
+  ///| The chat's join link, once a `join.open` is on the roster: the last one opened.
   pub join_link : Option[RosterJoinLink]
 }
 
@@ -997,6 +997,34 @@ fn hpke_suite_v2() -> Result[hpke::Suite, CoreError] {
   }
 }
 
+///| `(enc, ct)` of a room key, by the sender set up for it (`aad = b""`).
+fn seal_room_key(made : Result[(Bytes, hpke::SenderContext), hpke::HpkeError], k_epoch : Bytes) -> Result[(Bytes, Bytes), CoreError] {
+  let (enc, sender) = match made {
+    Ok(v) => v
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  let ct = sender.seal(Bytes::new(0), k_epoch)
+  sender.wipe()
+  match ct {
+    Ok(v) => Ok((enc, v))
+    Err(e) => Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+}
+
+///| The room key in `(enc, ct)`, or `DecryptFailed` for whoever it is not for.
+fn open_room_key(suite : hpke::Suite, enc : Bytes, ct : Bytes, sk_box : Bytes, info : Bytes) -> Result[Bytes, CoreError] {
+  let rx = match hpke::setup_recipient(suite, enc, sk_box, info) {
+    Ok(v) => v
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  let pt = rx.open(Bytes::new(0), ct)
+  rx.wipe()
+  match pt {
+    Ok(k) => if k.length() == 32 { Ok(k) } else { Err(CoreError::DecryptFailed) }
+    Err(_) => Err(CoreError::DecryptFailed)
+  }
+}
+
 ///| Wrap 32-byte `k_epoch` for a single recipient using the suite implied by `recipient_pk_box`
 ///| (32B -> suite 1 X25519, 1216B -> suite 2 X-Wing `0x647a`; `aad = b""`). `random_64` is fresh for each box and the
 ///| caller's to wipe; suite 1 takes the first 32 bytes of it.
@@ -1025,20 +1053,7 @@ pub fn seal_epoch_box(
     wipe_bytes(mut ephemeral_sk)
     r
   }
-  let (enc, sender) = match made {
-    Ok(v) => v
-    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
-  }
-  let ct = match sender.seal(Bytes::new(0), k_epoch) {
-    Ok(v) => {
-      sender.wipe()
-      v
-    }
-    Err(e) => {
-      sender.wipe()
-      return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
-    }
-  }
+  let (enc, ct) = seal_room_key(made, k_epoch)?
   Ok(EpochBox::{
     channel_id: channel_id,
     epoch_id: epoch_id,
@@ -1072,23 +1087,7 @@ pub fn open_epoch_box(
   }
   let suite = if own_suite == suite_id_v2 { hpke_suite_v2()? } else { hpke_suite_v1()? }
   let info = epoch_box_info(epoch_box.channel_id, epoch_box.epoch_id, epoch_box.recipient_id)?
-  let rx = match hpke::setup_recipient(suite, epoch_box.enc, own_sk_box, info) {
-    Ok(v) => v
-    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
-  }
-  match rx.open(Bytes::new(0), epoch_box.ct) {
-    Ok(k) => {
-      rx.wipe()
-      if k.length() != 32 {
-        return Err(CoreError::DecryptFailed)
-      }
-      Ok(k)
-    }
-    Err(_) => {
-      rx.wipe()
-      Err(CoreError::DecryptFailed)
-    }
-  }
+  open_room_key(suite, epoch_box.enc, epoch_box.ct, own_sk_box, info)
 }
 
 ///| Seal `k_epoch` to every recipient in `recipients`, using one 64-byte random seed per box.
