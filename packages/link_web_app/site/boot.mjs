@@ -1,4 +1,5 @@
 import { clipboard } from "./clipboard.mjs";
+import { deviceName } from "./device.mjs";
 import { detectOpenedInSafari } from "./language.mjs";
 import { mountChat } from "./chat.mjs";
 import { openSession } from "./session.mjs";
@@ -30,6 +31,15 @@ export function mount(pendingHash, request, core) {
 
   // A new invitation pasted while loading takes precedence over the first.
   pendingHash = consumeLink() || pendingHash;
+  // `/pair#…` is the code another device of mine shows; `/pair` alone, on a computer, is to show one. Neither is a way into
+  // a chat, nor in the address any more.
+  let pairs = null;
+  if (location.pathname === "/pair") {
+    if (pendingHash) pairs = { t: "PairScan", a: [pendingHash] };
+    else if (!matchMedia("(pointer: coarse)").matches) pairs = { t: "PairShow", a: [] };
+    pendingHash = "";
+    try { history.replaceState(null, "", "/"); } catch {}
+  }
   let askedForHash = false;
   let ready = false;
   let stopped = false;
@@ -74,6 +84,7 @@ export function mount(pendingHash, request, core) {
     ready = false;
     stopped = true;
     pendingHash = "";
+    pairs = null;
     clearTimeout(linkTimeout);
     clearTimeout(idleTimer);
     clock.stop();
@@ -202,7 +213,11 @@ export function mount(pendingHash, request, core) {
       case "log_error": return console.warn("monoid.link: chat operation failed");
       case "store_get": return session.read();
       case "store_part": return session.part(arg);
-      case "store_put": return session.write(arg);
+      case "store_put": return session.put(arg);
+      case "store_drop": return session.drop(arg);
+      case "store_told":
+        session.told().then(ok => post({ t: "stored", ok }));
+        return;
       case "store_corrupt": return onFailure();
       case "store_clear":
         clock.stop();
@@ -222,7 +237,7 @@ export function mount(pendingHash, request, core) {
         return;
       case "boot_take_hash":
         askedForHash = true;
-        post({ t: "boot_hash", hash: pendingHash });
+        post({ t: "boot_hash", hash: pendingHash, phone: matchMedia("(pointer: coarse)").matches, name: deviceName(navigator) });
         pendingHash = "";
         return;
       case "link_open_pending": chat.opening(); return opening();
@@ -243,6 +258,8 @@ export function mount(pendingHash, request, core) {
         chat.ready();
         sayLooking();
         performance.mark("chat-ready");
+        if (pairs) send(pairs);
+        pairs = null;
         return;
       default: clock.handle(kind, arg);
     }

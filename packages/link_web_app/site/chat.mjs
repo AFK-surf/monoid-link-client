@@ -813,7 +813,9 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     if (state.rooms.size || state.name) body.append(button(w.clearDevice, () => {
       let n = state.fresh.unsent.length;
       for (const r of state.rooms.values()) n += r.unsent.length;
-      confirm(w.confirmClear, "", n ? w.clearUnsent.replace("{}", n) : w.clearDetail, w.clear, () => clear(false));
+      // What another device of theirs has as well is not gone.
+      const detail = state.elsewhere ? [w.clearHere, w.clearHereUnsent] : [w.clearDetail, w.clearUnsent];
+      confirm(w.confirmClear, "", detail[n ? 1 : 0].replace("{}", n), w.clear, () => clear(false));
     }, "danger"));
     field.focus();
     field.select();
@@ -1094,6 +1096,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
         if (can_force) body.append(button(w.force, () => clear(true), "danger"));
         break;
       case "LocalChatsCleared": cleared(); break;
+      case "KeptElsewhere": state.elsewhere = x; break;
       case "StatusNotice":
         if (!x || state.mode === "blocked") return;
         if (state.joining && !state.from && !state.linkError) panel(w.bad, element("p", x));

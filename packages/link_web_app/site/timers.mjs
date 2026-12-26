@@ -7,6 +7,7 @@ const deadlines = {
   admit_retry_after: ["admit_retry", 500, 30000, 3000],
   send_retry_after: ["send_retry", 500, 30000, 2000],
 };
+const longestPairWait = 600000;
 const stops = {
   ws_retry_cancel: "ws_retry",
   ws_ping_stop: "ws_ping_tick",
@@ -36,13 +37,18 @@ export function timers(post) {
       const req_id = Number(id) | 0;
       if (req_id > 0) arm(req_id, { t: "http_timeout", req_id }, ms, 100, 120000, 15000);
     } else if (kind === "http_timeout_cancel") {
-      if (arg.trim()) cancel(Number(arg) | 0);
-      else for (const key of active.keys()) if (typeof key === "number") cancel(key);
-    } else if (stops[kind]) {
-      cancel(stops[kind]);
-    } else if (deadlines[kind]) {
+      cancel(Number(arg) | 0);
+    } else if (kind === "pair_after") {
+      if (Number(arg) > 0) arm("pair_time", { t: "pair_time" }, arg, 1, longestPairWait, 1);
+      else cancel("pair_time");
+    } else if (stops[kind] || deadlines[kind]) {
+      // `1000@2`: once two devices were put together, each of them is more
+      // than one person to the server, and each person has its own deadlines.
+      const [ms, who] = arg.split("@");
+      const at = Number(who) | 0;
+      if (stops[kind]) return cancel(stops[kind] + at);
       const [t, min, max, fallback] = deadlines[kind];
-      arm(t, { t }, arg, min, max, fallback);
+      arm(t + at, { t, at }, ms, min, max, fallback);
     }
   }
 
