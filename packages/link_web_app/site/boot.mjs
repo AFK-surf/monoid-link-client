@@ -195,8 +195,7 @@ export function mount(pendingHash, request) {
       pendingHash = hash;
       if (boot.hidden) panel("opening", i18n.openingLink);
     } else {
-      chat.opening();
-      post({ t: "open_hash", hash });
+      if (chat.opening() !== false) post({ t: "open_hash", hash });
     }
   });
 
@@ -267,7 +266,7 @@ export function mount(pendingHash, request) {
   async function start() {
     if (loading || wire || !allowed()) return;
     loading = true;
-    if (pendingHash) panel("opening", i18n.openingLink);
+    if (pendingHash || scanned) panel("opening", i18n.openingLink);
     else panel("");
     let module;
     try {

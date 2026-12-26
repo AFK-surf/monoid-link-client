@@ -37,6 +37,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   const w = chatWords(lang);
   const byId = id => root.querySelector("#" + id);
   const mobile = matchMedia("(max-width: 767px)");
+  const phone = matchMedia("(pointer: coarse)").matches;
   const wide = matchMedia("(min-width: 1000px)");
   const compact = matchMedia("(max-width: 767px) and (max-height: 629px)");
   const sizesItself = CSS.supports("field-sizing", "content");
@@ -47,12 +48,16 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   const invite = byId("invite"), ai = byId("copy-ai"), split = byId("split"), submit = byId("send");
   const badge = activityDot();
   byId("history").append(badge);
+  label(byId("brand"), "monoid.link · " + w.me);
   const messages = mountMessages({ root: pane, lang, send: pendingAction, copy, words: w, unfold });
   const state = {
     mode: "starting", rooms: new Map(), fresh: room(), hasRooms: false, joining, preview: 0,
     seq: 0, name: "", readyRoom: "", up: "", doubts: new Set(), activity: new Set(), composing: false, receipt: false,
   };
   state.current = state.fresh;
+  const pairStart = byId("pair-start");
+  pairStart.textContent = phone ? w.fromComputer : w.fromPhone;
+  pairStart.onclick = startPair;
   for (const node of root.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
   function exampleWords() {
     for (const node of intro.querySelectorAll("p")) {
@@ -410,6 +415,8 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     const open = writable(r);
     showStart(r, mine);
     const history = state.mode === "ready" && state.hasRooms && (sample.hidden || intro.hidden);
+    pairStart.hidden = state.hasRooms || sample.hidden;
+    pairStart.disabled = !state.canPair || state.mode !== "ready" || state.joining || !!state.pair;
     byId("brand").hidden = history;
     byId("history").hidden = !history;
     label(byId("history"), mobile.matches ? w.back : w.history);
@@ -511,11 +518,13 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   // Navigation state is just depth. There are no room ids, drafts or links in
   // the address, browser history or Web Storage.
   function depth() {
-    return Number(mobile.matches && !list.open && !byId("history").hidden) + Number(dialog.open || !!state.people?.open);
+    // A phone can turn wider than the chat layout breakpoint while transferring.
+    if (!mobile.matches) return Number(state.pair?.t === "Moving");
+    return Number(!list.open && !byId("history").hidden) + Number(dialog.open || !!state.people?.open);
   }
 
   function historyLevel() {
-    if (!mobile.matches || state.mode !== "ready" || state.traversing || location.hash) return;
+    if ((!mobile.matches && !phone) || state.mode !== "ready" || state.traversing || location.hash) return;
     try {
       const at = history.state?.mlChat || 0, next = depth();
       for (let n = at + 1; n <= next; n++) history.pushState({ mlChat: n }, "");
@@ -533,9 +542,9 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     if (location.hash || state.mode !== "ready") return;
     const layer = event.state?.mlChat || 0;
     if (state.traversing) state.traversing = false;
-    else if (mobile.matches && !state.clearing) {
+    else if (mobile.matches && !state.clearing && state.pair?.t !== "Moving") {
       if (state.people?.open) state.people.close();
-      else if (dialog.open) closePanel();
+      else if (dialog.open) closePanel(true);
       if (layer === 0 && !byId("history").hidden) showList();
       else if (layer === 1 && list.open) list.close();
     }
@@ -609,18 +618,82 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     historyLevel();
   }
 
-  function closePanel() {
+  function closePanel(cancel = false) {
+    const stop = cancel && state.pair && state.pair.t !== "Phone";
+    state.pair = null;
+    dialog.removeAttribute("closedby");
+    byId("dialog-close").disabled = false;
     state.joining = false;
     state.preview = 0;
     state.from = state.into = state.linkError = state.paste = state.enter = null;
     dialog.close();
     body.replaceChildren();
+    if (stop) command("PairStop");
   }
 
   function dismiss() {
-    if (state.clearing) return;
-    closePanel();
+    if (state.clearing || state.pair?.t === "Moving") return;
+    closePanel(true);
     draw();
+  }
+
+  function startPair() {
+    if (!state.canPair || state.mode !== "ready" || state.pair || state.clearing || state.joining) return;
+    if (phone) pairPanel({ t: "Phone" });
+    else command("PairShow");
+  }
+
+  // Keep the pairing sheet, translations and QR encoder off the startup path.
+  let sheet, attempt = 0;
+  function loadSheet() {
+    const url = new URL("pair.mjs", import.meta.url);
+    if (attempt) url.search = "?retry=" + attempt;
+    const css = element("link");
+    css.rel = "stylesheet";
+    css.href = new URL("pair.css", import.meta.url);
+    const styled = new Promise((resolve, reject) => {
+      css.onload = resolve;
+      css.onerror = reject;
+      document.head.append(css);
+    });
+    return Promise.all([import(url.href), styled]).catch(error => {
+      css.remove();
+      attempt++;
+      sheet = null;
+      throw error;
+    });
+  }
+
+  async function pairPanel(now) {
+    const moving = now.t === "Moving";
+    if (moving && state.pair?.t === "Moving") return;
+    state.pair = now;
+    // Revoke the old answers and pixels at once. The modal blocks interaction
+    // even for a short transfer that needs no visible progress message.
+    // Escape can dispatch a non-cancelable close request without user activation.
+    if (moving) dialog.setAttribute("closedby", "none");
+    else dialog.removeAttribute("closedby");
+    byId("dialog-close").disabled = moving;
+    panel(moving ? "" : "…");
+    if (moving) {
+      dialog.className = "pair-wait";
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (state.pair !== now) return;
+    }
+    dialog.className = "pair";
+    try {
+      const [{ showPair }] = await (sheet ??= loadSheet());
+      if (state.pair !== now) return;
+      const title = showPair({
+        body, now, lang, hasChats: state.hasRooms, retry: w.retry,
+        send: t => state.pair === now && command(t),
+      });
+      setText(byId("dialog-title"), title || w.pairToComputer);
+    } catch {
+      if (state.pair !== now) return;
+      if (moving) panel(w.opening);
+      else panel(w.bad, button(w.retry, () => pairPanel(now), "primary"));
+    }
   }
 
   function confirm(title, name, detail, yes, action) {
@@ -705,6 +778,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     panel(w.name, field, element("p", w.visible, "hint"), save,
       button(w.privacy, () => panel(w.privacy, ...[safari ? w.safari : w.local, w.guestKeep, w.e2e, w.metadata, w.server]
         .map(text => element("p", text)))));
+    if (state.canPair) body.append(button(phone ? w.pairToComputer : w.pairToPhone, startPair));
     if (state.rooms.size || state.name) body.append(button(w.clearDevice, () => {
       let n = state.fresh.unsent.length;
       for (const r of state.rooms.values()) n += r.unsent.length;
@@ -752,6 +826,8 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   }
 
   function opening() {
+    if (state.pair?.t === "Moving") return false;
+    if (state.pair) dismiss();
     if (state.fresh.making) hold();
     state.joining = true;
     state.preview = 0;
@@ -847,6 +923,20 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     if (state.locked) return;
     const [x, y, z, last] = a;
     switch (t) {
+      case "Pair":
+        if (x === "Off" || x === "Done") {
+          if (x === "Off") state.canPair = true;
+          if (state.pair) {
+            closePanel();
+            if (x === "Done") {
+              list.close();
+              if (y) tell(z ? w.alsoOnPhone : w.alsoOnComputer);
+            }
+          }
+        } else if (state.mode === "ready" && !state.clearing && !state.joining) {
+          pairPanel({ t: x, a: a.slice(1) });
+        }
+        break;
       case "HydrateProfile": state.name = y; break;
       case "DisplayNameSaveDone":
         if (body.contains(state.save)) {
@@ -1044,6 +1134,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     stopActivity();
     state.locked ||= locked;
     state.mode = "blocked";
+    state.canPair = false;
     state.activity.clear();
     state.clip = null;
     hold();

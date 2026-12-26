@@ -7,6 +7,12 @@ export function chatWords(lang) {
   const index = locales.indexOf(lang);
   const tr = (...words) => words[index] ?? words[2];
   return {
+    pairToPhone: tr("在手机上接着聊", "在手機上接著聊", "Continue on your phone", "スマホで続ける", "휴대폰에서 이어가기"),
+    pairToComputer: tr("在电脑上接着聊", "在電腦上接著聊", "Continue on your computer", "パソコンで続ける", "컴퓨터에서 이어가기"),
+    alsoOnPhone: tr("手机上也有了", "手機上也有了", "Chats are on your phone too", "スマホでも開けます", "휴대폰에서도 볼 수 있어요"),
+    alsoOnComputer: tr("电脑上也有了", "電腦上也有了", "Chats are on your computer too", "パソコンでも開けます", "컴퓨터에서도 볼 수 있어요"),
+    fromPhone: tr("在手机上聊过？", "在手機上聊過？", "Chatted on your phone?", "スマホでチャットしましたか？", "휴대폰에서 대화한 적이 있나요?"),
+    fromComputer: tr("在电脑上聊过？", "在電腦上聊過？", "Chatted on your computer?", "パソコンでチャットしましたか？", "컴퓨터에서 대화한 적이 있나요?"),
     copyAI: tr("复制指令给我的 AI", "複製指令給我的 AI", "Copy AI instructions", "自分の AI 用に指示をコピー", "내 AI에 보낼 지침 복사"),
     connectMine: tr("接入我的 AI", "接入我的 AI", "Connect my AI", "自分の AI を接続", "내 AI 연결"),
     linkCopied: tr("邀请链接已复制，发给对方", "邀請連結已複製，傳給對方", "Link copied. Send it to them.", "招待リンクをコピーしました。相手に送ってください", "초대 링크를 복사했어요. 상대방에게 보내세요."),
