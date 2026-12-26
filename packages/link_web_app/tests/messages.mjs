@@ -111,7 +111,7 @@ async function visibleHistory(page, messages) {
   const [first, next] = [...list().querySelectorAll(".msg-row")].filter(row => visible(list(), row));
   const y = top(next);
   reads = 0;
-  show(true);
+  show([{ link: { link_id: "L", owner_is_me: true }, author: "My AI" }]);
   roomName(chat, { peer: "Peer" });
   await settle();
   expect(reads === 0, "a status change and title lookup do not scan history");

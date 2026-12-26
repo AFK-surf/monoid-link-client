@@ -411,6 +411,16 @@ function keyOf(m) {
   return m.req_id != null ? "pending:" + m.req_id : m.seq + ":" + (m.row ?? "0");
 }
 
+// Shorten a long name without losing the AI suffix, in both the header and the chat.
+export function showAgentName(node, name, link) {
+  if (node.textContent === name) return;
+  node.className = "agent-name";
+  if (!link.owner_is_me && link.owner && name.startsWith(link.owner)) {
+    node.replaceChildren(el("span", "", link.owner), name.slice(link.owner.length));
+  } else node.textContent = name;
+  node.title = name;
+}
+
 function unchanged(node, row, style) {
   if (!node || node.styleKey !== style || node.time !== row.time) return false;
   const a = node.message, b = row.message;
@@ -626,6 +636,9 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         if (unchanged(old, row, "working")) return old;
         const node = slot(row, "working", "msg-working");
         node.setAttribute("aria-hidden", "true");
+        const label = el("bdi");
+        showAgentName(label, m.author, m.link);
+        node.append(label);
         return node;
       }
       const selected = picked === key;
@@ -831,7 +844,9 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       sent = main.rows.length;
       for (const u of unsent) main.push(keyOf(u), u);
       // Only a live part of the window, never a message, history entry or jump target.
-      if (state.working) main.push("working", { working: true });
+      for (const { link, author } of state.working ?? []) {
+        main.push("working:" + link.link_id, { working: true, link, author });
+      }
       for (const [lane, rows] of previous) lane.restore(rows);
       if (picked && !main.index.has(picked)) {
         picked = null;

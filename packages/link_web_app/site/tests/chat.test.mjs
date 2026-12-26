@@ -372,7 +372,7 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       assert.equal(await status(), "我的 AI");
       assert.deepEqual(await dots(), ["我的 AI"]);
       assert(await visible(".msg-working[aria-hidden=true]"));
-      assert.equal(await read("document.querySelector('.msg-working').innerText"), "");
+      assert.equal(await read("document.querySelector('.msg-working').innerText"), "我的 AI");
       // A stopped process can still have this state after a later message.
       // Neither message can be marked read or answered based on it.
       await type("one more");
@@ -482,9 +482,10 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     await emit("HydrateLink", myAI);
     await say("1", 0);
     const report = (a, b) => emit("ChatHere", "old", [], [["R", a], ["L", b]]);
-    const count = () => read("document.querySelectorAll('.msg-working').length");
+    const active = () => read(`[...document.querySelectorAll('.msg-working[aria-hidden=true]')]
+      .map(row => row.textContent)`);
     await report("Works", "Works");
-    assert.equal(await count(), 0);
+    assert.deepEqual(await active(), []);
     await run(`window.indicators = new Map();
       const later = window.setTimeout, cancel = window.clearTimeout;
       window.setTimeout = (f, ms, ...args) => {
@@ -496,25 +497,28 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     await report("Listens", "Listens");
     await report("Works", "Works");
     await frame();
-    assert.equal(await count(), 1, "one decoration for a chat even when both AIs report activity");
+    assert.deepEqual(await active(), ["Maya的 AI", "我的 AI"], "each active AI has its own label");
     assert.equal(await read("indicators.size"), 2);
+    await emit("HydrateLink", { ...theirAI, label: "Lin的 AI" });
+    await frame();
+    assert.deepEqual(await active(), ["Lin的 AI", "我的 AI"]);
     await say("2", 1, true);
     await frame();
-    assert.equal(await count(), 1, "only the AI that replied stops");
+    assert.deepEqual(await active(), ["我的 AI"], "only the AI that replied stops");
     await run("window.deadline = [...indicators.keys()][0]");
     await report("Works", "Works");
     assert(await read("indicators.size === 1 && indicators.has(deadline)"));
     await run("deadline()");
     await report("Works", "Works");
-    assert.equal(await count(), 0, "a duplicate doesn't extend a stale report");
+    assert.deepEqual(await active(), [], "a duplicate doesn't extend a stale report");
     await report("Listens", "Listens");
     await report("Works", "Works");
     await emit("LinkDisconnected", "old", "R");
     await frame();
-    assert.equal(await count(), 1);
+    assert.deepEqual(await active(), ["我的 AI"]);
     await report("Works", "Away");
     await frame();
-    assert.equal(await count(), 0);
+    assert.deepEqual(await active(), []);
   });
 
   await t.test("a long name at 320px leaves both AI labels intact", async () => {
@@ -524,8 +528,12 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       const owner = "Maya ".repeat(30).trim();
       await emit("HydrateLink", { ...theirAI, owner, label: owner + suffix });
       await emit("HydrateLink", { ...myAI, label: mine });
+      await emit("ChatHere", "old", ["peer"], [["R", "Listens"], ["L", "Listens"]]);
       await emit("ChatHere", "old", ["peer"], [["R", "Works"], ["L", "Works"]]);
+      await frame();
       assert.deepEqual(await dots(), [owner + suffix, mine]);
+      assert.deepEqual(await read(`[...document.querySelectorAll(".msg-working")].map(row =>
+        [row.textContent, row.scrollWidth <= row.clientWidth + 1])`), [[owner + suffix, true], [mine, true]]);
       const geometry = await read(`(() => {
         const [peer, me] = document.querySelectorAll("#chat-agents bdi");
         const onlyName = peer.querySelector("span");

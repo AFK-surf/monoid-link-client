@@ -1,4 +1,4 @@
-import { mountMessages } from "./messages.mjs";
+import { mountMessages, showAgentName } from "./messages.mjs";
 import { chatWords } from "./chat-words.mjs";
 import { canFold, ended, liveLinks, peerName, putMessage, room, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
 
@@ -378,15 +378,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
           node.append(line);
         }
         const now = disconnected() ? null : r.aiNow.get(link.link_id);
-        const name = agentName(link);
-        const who = line.lastElementChild;
-        if (who.textContent !== name) {
-          // A narrow header may shorten the name, never the AI suffix.
-          if (!link.owner_is_me && link.owner && name.startsWith(link.owner)) {
-            who.replaceChildren(element("span", link.owner), name.slice(link.owner.length));
-          } else who.textContent = name;
-          who.title = name;
-        }
+        showAgentName(line.lastElementChild, agentName(link), link);
         line.classList.toggle("arriving", state.arrival === link.link_id);
         line.firstElementChild.hidden = now !== "Listens" && now !== "Works";
       });
@@ -437,7 +429,9 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     input();
     if (!pane.hidden) messages.show({ id: r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
       me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
-      working: !disconnected() && links.some(l => signals.has(l.link_id)), hasAgents: !!links.length });
+      hasAgents: !!links.length,
+      working: signals.size && !disconnected() ? [...theirs, ...mine].filter(l => signals.has(l.link_id))
+        .map(link => ({ link, author: agentName(link) })) : [] });
     if (list.open) fillList();
     if (state.mode === "ready") {
       historyLevel();
