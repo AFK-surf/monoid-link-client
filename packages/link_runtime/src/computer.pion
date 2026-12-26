@@ -10,6 +10,20 @@ struct ComputerTarget {
   generation : Int
   channel : String
   agent : String
+  // None is the original text-only offer. This choice never comes from a frame.
+  shell : Option[String]
+}
+
+fn computer_target(account : Int, cmd : link_ui::ComputerCmd) -> Option[ComputerTarget] {
+  match cmd {
+    .Connect(g, cid, lid) => Some(ComputerTarget::{ account, generation: g, channel: cid, agent: lid, shell: None })
+    .ConnectTerminal(g, cid, lid, shell) => Some(ComputerTarget::{ account, generation: g, channel: cid, agent: lid, shell: Some(shell) })
+    _ => None
+  }
+}
+
+fn ComputerTarget::offer(self : ComputerTarget) -> link_core::ComputerItem {
+  match self.shell { Some(shell) => .TerminalOffer(shell); None => .Offer }
 }
 
 // All of these must still agree at consent and at send. In particular, neither the
@@ -43,6 +57,12 @@ struct ComputerSession {
   expires : Int64
   until_us : Int64
   point : ComputerPoint
+  // Shared by every copy, including a terminal between requests.
+  cancelled : AtomicInt
+}
+
+fn ComputerSession::permit(self : ComputerSession, cancelled : AtomicInt) -> link_ui::ComputerPermit {
+  link_ui::ComputerPermit::{ cancelled, expires_at_ms: self.expires, until_us: self.until_us }
 }
 
 // Give the signed sender clock the same leeway as chat. Neither that leeway nor a
@@ -85,6 +105,10 @@ struct ComputerSlot {
   mut target : Option[ComputerTarget]
   mut session : Option[ComputerSession]
   mut pending : Option[ComputerPending]
+  // Only an approved Line followed by a confirmed live result can set this.
+  mut terminal_live : Bool
+  // A notification overlaps a reply POST. Store no input from that read.
+  mut terminal_dirty : Bool
   mut closing : Option[ComputerSession]
   mut messages : Array[String]
   mut requests : Array[String]
@@ -97,7 +121,10 @@ fn ComputerSlot::end_request(self : ComputerSlot) -> Unit {
 }
 
 fn ComputerSlot::clear(self : ComputerSlot) -> Unit {
+  if self.session is Some(s) { s.cancelled.store(1) }
   self.end_request()
+  self.terminal_live = false
+  self.terminal_dirty = false
   self.target = None
   self.session = None
   self.messages = []
@@ -108,6 +135,7 @@ fn ComputerSlot::clear(self : ComputerSlot) -> Unit {
 // is the host account lock, the emit gate, this runtime's slot, then leaf locks.
 pub struct ComputerDesk {
   enabled : Bool
+  platform : link_keystore::NativePlatform
   host_account : Mutex[String]
   gate : GenEmitGate
   stopped : AtomicInt
@@ -121,11 +149,15 @@ fn computer_available(requested : Bool, embedded : Bool, platform : link_keystor
   requested && !embedded && (platform == link_keystore::NativePlatform::NativeMacos || platform == link_keystore::NativePlatform::NativeWindows)
 }
 
-fn ComputerDesk::new(enabled : Bool, host_account : Mutex[String], gate : GenEmitGate, stopped : AtomicInt, conn : Mutex[ConnMachine], here : HereState, wake : Channel[Int]) -> ComputerDesk {
+fn ComputerDesk::new(enabled : Bool, platform : link_keystore::NativePlatform, host_account : Mutex[String], gate : GenEmitGate, stopped : AtomicInt, conn : Mutex[ConnMachine], here : HereState, wake : Channel[Int]) -> ComputerDesk {
   ComputerDesk::{
-    enabled, host_account, gate, stopped, conn, here, wake,
-    slot: Mutex::new(ComputerSlot::{ last: -1, target: None, session: None, pending: None, closing: None, messages: [], requests: [] }),
+    enabled, platform, host_account, gate, stopped, conn, here, wake,
+    slot: Mutex::new(ComputerSlot::{ last: -1, target: None, session: None, pending: None, terminal_live: false, terminal_dirty: false, closing: None, messages: [], requests: [] }),
   }
+}
+
+fn ComputerDesk::supports(self : ComputerDesk, shell : String) -> Bool {
+  (self.platform == .NativeMacos && shell == "zsh") || (self.platform == .NativeWindows && shell == "powershell")
 }
 
 // Created inside each producer, with the account it actually read and its unwrapped emitter.
@@ -192,6 +224,7 @@ fn ComputerFeed::lost(self : ComputerFeed, channel : String, why : link_ui::Comp
 
 fn ComputerFeed::invalid(self : ComputerFeed, t : ComputerTarget, session : Option[ComputerSession], now : Int64) -> Option[link_ui::ComputerStop] {
   if session is Some(s) && s.expired(now) { return Some(link_ui::ComputerStop::Expired) }
+  if session is Some(s) && s.cancelled.load() != 0 { return Some(link_ui::ComputerStop::ByMe) }
   if !self.online() { return Some(link_ui::ComputerStop::Offline) }
   if !self.visible(t.channel) { return Some(link_ui::ComputerStop::ByMe) }
   None
@@ -204,6 +237,7 @@ fn computer_uuid(id : String) -> Bool {
 fn computer_box(world : World, session : ComputerSession, item : link_core::ComputerItem) -> Result[String, String] {
   let text = match item {
     link_core::ComputerItem::Offer => "已连接电脑，每次操作都需要本人同意。"
+    link_core::ComputerItem::TerminalOffer(_) => "已连接电脑，每次输入都需要本人同意。"
     link_core::ComputerItem::Closed => "已断开电脑。"
     _ => "已答复电脑操作请求。"
   }
@@ -228,14 +262,15 @@ fn ComputerFeed::route(self : ComputerFeed, world : World, cmd : link_ui::Comput
         (self.emit)(cmd.unsupported())
         return ()
       }
-      if cmd is link_ui::ComputerCmd::Connect(g, cid, lid) {
-        if g <= slot.last { return () }
+      if computer_target(self.account, cmd) is Some(t) {
+        if t.generation <= slot.last { return () }
         if slot.target is Some(_) { (self.emit)(slot.stop(link_ui::ComputerStop::ByMe)) }
-        slot.last = g
+        slot.last = t.generation
         slot.closing = None
-        let t = ComputerTarget::{ account: self.account, generation: g, channel: cid, agent: lid }
         slot.target = Some(t)
-        if !computer_uuid(cid) || !computer_uuid(lid) {
+        if t.shell is Some(shell) && !self.desk.supports(shell) {
+          (self.emit)(slot.stop(link_ui::ComputerStop::Unsupported))
+        } else if !computer_uuid(t.channel) || !computer_uuid(t.agent) {
           (self.emit)(slot.stop(link_ui::ComputerStop::Unavailable))
         } else if self.invalid(t, slot.session, clock_now_ms(world)) is Some(why) {
           (self.emit)(slot.stop(why))
@@ -297,7 +332,11 @@ fn ComputerFeed::route(self : ComputerFeed, world : World, cmd : link_ui::Comput
             Err(_) => (self.emit)(slot.stop(link_ui::ComputerStop::Failed))
             Ok(sealed) => {
               slot.pending = Some(ComputerPending::{ ..p, sealed })
-              let ack = match reply { link_core::ComputerReply::Text(_) => link_core::ComputerReply::Text(""); _ => reply }
+              let ack = match reply {
+                .Text(_) => link_core::ComputerReply::Text("")
+                .Terminal(_, ended, truncated) => link_core::ComputerReply::Terminal("", ended, truncated)
+                _ => reply
+              }
               next = Some(link_ui::Cmd::Computer(link_ui::ComputerCmd::Finish(g, id, ack)))
             }
           }

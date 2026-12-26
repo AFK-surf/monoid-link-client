@@ -1,0 +1,137 @@
+// An offer grants no input. Only a reviewed Line can create the first
+// terminal. After it ends, a new terminal needs a new connection.
+import "link_core"
+import "link_model" as model
+import "ui"
+
+#derive(Eq)
+enum TerminalPhase {
+  Waiting
+  Launching
+  Running
+  Ended
+  Failed
+}
+
+enum TerminalActivity {
+  Input
+  Screen
+  Interrupt
+  LocalInterrupt
+}
+
+struct TerminalSession {
+  phase : TerminalPhase
+  life : Option[model::ComputerPermit]
+  screen : String
+  cut : Bool
+  activity : TerminalActivity
+}
+
+fn TerminalSession::new() -> TerminalSession {
+  TerminalSession::{ phase: .Waiting, life: None, screen: "", cut: false, activity: .Input }
+}
+
+fn terminal_shell() -> String {
+  if ui::platform() == 3 { "powershell" } else { "zsh" }
+}
+
+fn Computer::ask_terminal(self : Computer, s : ComputerSession, t : TerminalSession, r : ComputerRequest) -> Unit {
+  match r.action {
+    .Terminal(.Line(line)) if (t.phase == .Waiting || t.phase == .Running) && link_core::valid_computer_line(line) =>
+      self.advance(s, r)
+    // Access to the current screen and foreground interruption is part
+    // of the first Run. Neither may launch a process or supply input.
+    .Terminal(.Screen) | .Terminal(.Interrupt) if t.phase == .Running && t.life is Some(_) =>
+      self.allow(s, r, "")
+    _ => self.terminal_failed(s, t, r, why=terminal_unavailable())
+  }
+}
+
+fn Computer::run_terminal(self : Computer, gen : Int, id : String) -> Unit {
+  guard self.pending(gen, id, .Review(.Action)) is Some((s, r)) &&
+    s.terminal is Some(t) && (t.phase == .Waiting || t.phase == .Running) &&
+    r.action is .Terminal(.Line(line)) && link_core::valid_computer_line(line) else { return () }
+  self.allow(s, r, "")
+}
+
+/// Ready for a file or a stale approval cannot enter this path. Retain
+/// the connection permit across requests, including while the user reads.
+fn Computer::terminal_ready(self : Computer, gen : Int, id : String, permit : model::ComputerPermit, life : model::ComputerPermit) -> Unit {
+  guard self.pending(gen, id, .Checking) is Some((s, r)) && s.terminal is Some(t) && r.action is .Terminal(_) else { return () }
+  let now = self.now()
+  let us = clock_monotonic_us()
+  if !life.active(now, us) || !permit.active(now, us) {
+    permit.cancelled.store(1)
+    life.cancelled.store(1)
+    self.stop(reason=if now >= life.expires_at_ms || now >= permit.expires_at_ms ||
+      us >= life.until_us || us >= permit.until_us { .Expired } else { .RosterChanged })
+    return ()
+  }
+  self.begin(ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, life: Some(life) }) }, r, permit)
+}
+
+/// Called after the rest of the frame's events have drained. Local progress
+/// uses the same generation but can never act as an answer to this request.
+fn Computer::send_terminal(self : Computer, gen : Int, id : String, input : link_core::ComputerTerminal, permit : model::ComputerPermit) -> Unit {
+  guard self.pending(gen, id, .Working) is Some((s, r)) && s.terminal is Some(t) && t.life is Some(life) else { return () }
+  let activity : TerminalActivity = match input {
+    .Line(_) if t.phase == .Waiting || t.phase == .Running => .Input
+    .Screen if t.phase == .Running => .Screen
+    .Interrupt if t.phase == .Running => .Interrupt
+    _ => { self.stop(reason=.Failed); return () }
+  }
+  let next = TerminalSession::{ ..t, activity, phase: if t.phase == .Waiting { .Launching } else { t.phase } }
+  let started = ComputerSession::{ ..s, terminal: Some(next) }
+  self.session.set(Some(started))
+  if !self.files.send(.Terminal(gen, id, input, permit, life)) { self.terminal_failed(started, next, r) }
+}
+
+fn Computer::interrupt_terminal(self : Computer, gen : Int) -> Unit {
+  guard self.live(gen) is Some(s) && s.terminal is Some(t) && (t.phase == .Launching || t.phase == .Running) else { return () }
+  self.session.set(Some(ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, activity: .LocalInterrupt }) }))
+  if !self.files.send(.TerminalInterrupt(gen)) { self.stop(reason=.Failed) }
+}
+
+fn Computer::terminal_failed(self : Computer, s : ComputerSession, t : TerminalSession, r : ComputerRequest,
+  why~ : String = terminal_failed_notice()) -> Unit {
+  // Its state is unknown. Never retry input, even if the next request
+  // would be the same. Stop locally while the failure receipt is in flight.
+  if t.life is Some(_) { self.files.send(.TerminalStop(s.generation)) }
+  self.fail(ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, phase: .Failed, screen: "" }) }, r, why)
+}
+
+fn Computer::terminal_screen(self : Computer, gen : Int, id : Option[String], screen : String, ended : Bool, cut : Bool) -> Unit {
+  // A queued final view can arrive after the runtime has retired the
+  // connection. It must not displace the matching receipt or a failure.
+  guard self.session.untracked() is Some(current_session) && current_session.generation == gen &&
+    current_session.terminal is Some(old) && old.phase != .Failed && !(old.phase == .Ended && id is None) else { return () }
+  guard self.live(gen) is Some(s) && s.connected && s.terminal is Some(t) && t.life is Some(_) &&
+    t.phase != .Waiting else { return () }
+  if id is Some(op) {
+    guard s.request is Some(r) && r.id == op && r.step == .Working && r.action is .Terminal(_) else { return () }
+  }
+  let over = ended || t.phase == .Ended
+  let reply = link_core::ComputerReply::Terminal(screen, over, cut)
+  if !link_core::computer_reply_matches(.Terminal(.Screen), reply) || computer_runs(screen) is None {
+    if id is Some(_) && s.request is Some(r) { self.terminal_failed(s, t, r) }
+    else { self.stop(reason=.Failed) }
+    return ()
+  }
+  let next = TerminalSession::{ ..t, phase: if over { .Ended } else { .Running }, screen, cut }
+  let current = ComputerSession::{ ..s, terminal: Some(next) }
+  if id is Some(_) && s.request is Some(r) {
+    self.finish(current, r, reply)
+    return ()
+  }
+  // A final view may follow the official answer before Finished, or race
+  // a pending review. A review, unlike a dispatched command, has no answer
+  // to wait for. Never let queued input follow an exited terminal.
+  if over {
+    match s.request {
+      Some(r) if r.step == .Working || r.step is .Finishing(_) => ()
+      _ => { self.stop(); (self.flow.say)(terminal_ended()); return () }
+    }
+  }
+  self.session.set(Some(current))
+}

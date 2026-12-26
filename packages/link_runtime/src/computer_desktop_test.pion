@@ -1,16 +1,23 @@
-// The desktop and the live receiver share a real worker boundary. Only the
-// platform clipboard and window are supplied by the offscreen Tester.
+// The desktop mounts its normal workers. The Tester supplies a clipboard
+// and a record-only terminal host, with no real process or file access.
 import "link_core"
 import "link_ui"
 import "ui"
 import "view"
 
-test "computer: desktop consent goes through the signed loopback before one clipboard write and a private receipt" (w : World) {
-  let (lin, maya, _) = ao_people()
-  let r = ao_room(870, lin, [maya])
-  let lid = ao_uuid(871)
-  let id = ao_uuid(872)
-  ao_admit(r, lin, lid, Some(lin.root), "Iris")
+struct PcDesktop {
+  t : ui::Tester
+  cfg : RelayConfig
+  f : ComputerFeed
+  take : (link_ui::Ev) -> Unit
+  events : Array[link_ui::ComputerEv]
+  local : Array[link_ui::ComputerFileCmd]
+  answer : (link_ui::ComputerFileEv) -> Unit
+}
+
+fn pc_desktop(
+  w : World, lin : AoPerson, maya : AoPerson, r : AoRoom, lid : String, terminal : Bool, run : (PcDesktop) -> Unit,
+) -> AoSeen {
   let base = link_ui::demo_snapshot()
   let people = [
     link_ui::ChatPerson::{ user_id: lin.uid, name: lin.name, here: true, me: true },
@@ -22,7 +29,7 @@ test "computer: desktop consent goes through the signed loopback before one clip
     owner: link_ui::Who::{ people, at: 0 }, owner_is_me: true, expires_at_ms: now + 3600000L }
   let snap = link_ui::UiSnapshot::{ ..base, now_ms: now, messages: [], links: [link], pending_invites: [],
     onboarding: link_ui::OnboardingState::{ ..base.onboarding, channels: [ch] } }
-  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+  ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
     let outs : Array[(link_ui::Ev) -> Unit] = []
     let events : Array[link_ui::ComputerEv] = []
     let tell = fn(ev : link_ui::Ev) -> Unit {
@@ -40,8 +47,12 @@ test "computer: desktop consent goes through the signed loopback before one clip
         _ => ()
       }
     })
-    let files = ui::Worker::inline(fn(_cmd : link_ui::ComputerFileCmd, _emit : (link_ui::ComputerFileEv) -> Unit) -> Unit {
-      panic("copy never accesses files")
+    let local : Array[link_ui::ComputerFileCmd] = []
+    let answers : Array[(link_ui::ComputerFileEv) -> Unit] = []
+    let files = ui::Worker::inline(fn(cmd : link_ui::ComputerFileCmd, emit : (link_ui::ComputerFileEv) -> Unit) -> Unit {
+      if !terminal { panic("copy never accesses files") }
+      if answers.length() == 0 { answers.push(emit) }
+      local.push(cmd)
     })
     let host = link_ui::LinkPluginHost::{ ..rm_host(), relay_origin: cfg.base_url,
       own_window: Some(link_ui::OwnWindow::{ on_title: fn(_) { () }, on_chat: fn(_) { () }, kept: link_ui::PageKept::new() }) }
@@ -53,23 +64,41 @@ test "computer: desktop consent goes through the signed loopback before one clip
     t.run_for(700.0)
     t.click(view::Role::Button, label="连接这台电脑")
     t.run_for(450.0)
+    if !terminal {
+      t.click(view::Role::Button, label="切换到文本操作")
+      t.run_for(450.0)
+    }
     t.click(view::Role::Button, has="Iris")
     t.run_for(450.0)
+    run(PcDesktop::{ t, cfg, f, take, events, local, answer: fn(ev) { (answers[0])(ev) } })
+    t.dispose()
+    files.close()
+    worker.close()
+  }))
+}
+
+test "computer: desktop consent goes through the signed loopback before one clipboard write and a private receipt" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(870, lin, [maya])
+  let lid = ao_uuid(871)
+  let id = ao_uuid(872)
+  ao_admit(r, lin, lid, Some(lin.root), "Iris")
+  let seen = pc_desktop(w, lin, maya, r, lid, false, fn(d : PcDesktop) -> Unit {
+    let (cfg, t, f, events) = (d.cfg, d.t, d.f, d.events)
     let s = pc_session(f)
     let text = "untrusted clipboard text"
     let body = pc_body(w, s, lin, link_core::ComputerItem::Request(id, link_core::ComputerAction::CopyText(text)), label=Some("Nova"))
     let _ = pc_append(w, cfg, r, s, body, lin.root)
-    pc_dirty(w, cfg, f, r.cid, tell)
+    pc_dirty(w, cfg, f, r.cid, f.emit)
     t.run_for(450.0)
     // The first signed message can replace the invitation label. Deliver that
     // link refresh while consent is pending and check the original session.
     let mut renamed = false
     let _ = hydrate_all_native_opts(w, cfg, false, fn(ev : link_ui::Ev) -> Unit {
-      take(ev)
       if ev is link_ui::Ev::HydrateLink(l) && l.link_id == lid && l.channel_id == r.cid {
         renamed = l.agent_label == "Nova" && l.owner_is_me && l.state == link_ui::AgentState::Connected
-        (outs[0])(ev)
-      }
+        (f.emit)(ev)
+      } else { (d.take)(ev) }
     }, computer=Some(f))
     t.run_for(450.0)
     debug_assert(renamed && pc_session(f).id == s.id, "a new name for the same signed AI preserves the connection")
@@ -85,13 +114,119 @@ test "computer: desktop consent goes through the signed loopback before one clip
     f.lost("", link_ui::ComputerStop::Offline)
     t.run_for(450.0)
     debug_assert(t.find("连接这台电脑") is Some(_) && f.watch() is None, "no automatic reconnection")
-    t.dispose()
-    files.close()
-    worker.close()
-  }))
+  })
   seen.sound()
   let answer = pc_sent(seen, r, lin, lid, ao_uuid(873))
   debug_assert(pc_posts(seen) == 3 && answer.item is link_core::ComputerItem::Reply(rid, link_core::ComputerReply::Copied) && rid == id, "one private reply")
+}
+
+test "computer terminal: desktop keeps input local until Run and only serves controls on the same live instance" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1060, lin, [maya])
+  let lid = ao_uuid(1061)
+  ao_admit(r, lin, lid, Some(lin.root), "Iris")
+  let seen = pc_desktop(w, lin, maya, r, lid, true, fn(d : PcDesktop) -> Unit {
+    let (t, f, events, local) = (d.t, d.f, d.events, d.local)
+    let s = pc_session(f)
+    let g = s.target.generation
+    debug_assert(s.target.shell == Some("zsh") && local.length() == 0 && events.length() == 1, "sharing starts no process")
+    let offer = fn(n : Int, action : link_core::ComputerTerminal) -> Unit {
+      let _ = pc_terminal(w, d.cfg, r, pc_session(f), lin, ao_uuid(n), action)
+      pc_dirty(w, d.cfg, f, r.cid, f.emit)
+      t.run_for(550.0)
+    }
+    let line = "AGENT_SECRET 中文👋"
+    offer(1062, .Line(line))
+    debug_assert(t.find(line) is Some(_) && local.length() == 0 && events.length() == 2, "exact input visible before Run")
+    t.click(view::Role::Button, label="运行")
+    t.run_for(450.0)
+    guard local.length() == 1 && local[0] is .Terminal(gen, id, .Line(input), p, c) else { panic("expected one local input") }
+    debug_assert(gen == g && id == ao_uuid(1062) && input == line && p.active(clock_now_ms(w), clock_monotonic_us()) &&
+      c.active(clock_now_ms(w), clock_monotonic_us()) && events[2] is .TerminalReady(_, _, _, _), "original request and two live permits")
+    (d.answer)(.TerminalView(g, "DISPLAY_ONLY", false, false))
+    t.run_for(450.0)
+    debug_assert(events.length() == 3 && p.active(0L, 0L), "display updates are not replies")
+    (d.answer)(.Terminal(g, id, "LOCAL_SECRET", false, false))
+    t.run_for(500.0)
+    debug_assert(!p.active(0L, 0L) && c.active(0L, 0L) && events[3] is .Finished(_, _, .Terminal("", false, false)), "one sealed receipt")
+    for i in 0..<2 {
+      offer(1063 + i, if i == 0 { .Screen } else { .Interrupt })
+      guard local.length() == i + 2 && local[i + 1] is .Terminal(epoch, rid, action, req, life) else { panic("missing control") }
+      debug_assert(epoch == g && rid == ao_uuid(1063 + i) && (if i == 0 { action is .Screen } else { action is .Interrupt }) &&
+        req.active(0L, 0L) && life.active(0L, 0L) && events[5 + 3 * i] is .TerminalReady(_, _, _, _), "each control rechecked on the same live terminal")
+      (d.answer)(.Terminal(epoch, rid, "LOCAL_SECRET", false, false))
+      t.run_for(450.0)
+      debug_assert(!req.active(0L, 0L) && c.active(0L, 0L), "control used once")
+    }
+    offer(1065, .Line("下一行"))
+    debug_assert(t.find("下一行") is Some(_) && local.length() == 3 && events.length() == 11, "further text needs a new Run")
+    t.click(view::Role::Button, label="运行")
+    t.run_for(450.0)
+    guard local.length() == 4 && local[3] is .Terminal(epoch, last, .Line("下一行"), final_request, life) else { panic("second approved input") }
+    (d.answer)(.TerminalView(epoch, "DISPLAY_ONLY", true, true))
+    t.run_for(100.0)
+    (d.answer)(.Terminal(epoch, last, "LOCAL_SECRET final", true, true))
+    t.run_for(550.0)
+    debug_assert(events.length() == 14 && events[12] is .Finished(_, _, .Terminal("", true, true)) && events[13] is .Stopped(_, _) &&
+      !c.active(0L, 0L) && !life.active(0L, 0L) && !final_request.active(0L, 0L) && f.watch() is None, "deliver the final screen before stopping")
+    (d.answer)(.Terminal(epoch, last, "duplicate", true, true))
+    t.run_for(450.0)
+    debug_assert(events.length() == 14 && t.clipboard_reads() == 0 && t.clipboard_writes() == 0, "no side effects or retries")
+  })
+  seen.sound()
+  let answer = pc_sent(seen, r, lin, lid, ao_uuid(1066))
+  debug_assert(pc_posts(seen) == 9 && answer.item is .Reply(rid, .Terminal("LOCAL_SECRET final", true, true)) &&
+    rid == ao_uuid(1065), "one result per operation, including the last")
+  debug_assert(!seen.read().contains("LOCAL_SECRET") && !seen.read().contains("AGENT_SECRET") && !seen.read().contains("DISPLAY_ONLY"), "private terminal")
+}
+
+test "computer terminal: desktop retires one instance on local failure or idle exit and ignores late replies" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1080, lin, [maya])
+  let (lid, id) = (ao_uuid(1081), ao_uuid(1082))
+  ao_admit(r, lin, lid, Some(lin.root), "Iris")
+  for failed in [false, true] {
+    let seen = pc_desktop(w, lin, maya, r, lid, true, fn(d : PcDesktop) -> Unit {
+      let (t, f, events, local) = (d.t, d.f, d.events, d.local)
+      let _ = pc_terminal(w, d.cfg, r, pc_session(f), lin, id, .Line("本次输入"))
+      pc_dirty(w, d.cfg, f, r.cid, f.emit)
+      t.run_for(500.0)
+      debug_assert(t.find("本次输入") is Some(_) && local.length() == 0, "no implicit start")
+      t.click(view::Role::Button, label="运行")
+      t.run_for(450.0)
+      guard local.length() == 1 && local[0] is .Terminal(g, rid, .Line("本次输入"), p, c) && rid == id else {
+        panic("expected one approved input")
+      }
+      if failed {
+        (d.answer)(.Failed(g, id))
+      } else {
+        (d.answer)(.Terminal(g, id, "LOCAL_SECRET", false, false))
+        t.run_for(500.0)
+        debug_assert(events.length() == 4 && events[3] is .Finished(_, _, .Terminal("", false, false)) &&
+          !p.active(0L, 0L) && c.active(0L, 0L), "idle after one live reply")
+        (d.answer)(.TerminalView(g, "DISPLAY_ONLY", true, false))
+      }
+      t.run_for(550.0)
+      debug_assert(events.length() == 5 && f.watch() is None && !p.active(0L, 0L) && !c.active(0L, 0L) &&
+        local.length() == 2 && local[1] is .TerminalStop(_), "one local stop, no remaining authority")
+      if failed {
+        debug_assert(events[3] is .Finished(_, _, .Failed) && events[4] is .Stopped(_, .Failed), "failed receipt first")
+      } else {
+        debug_assert(events[4] is .Stopped(_, .ByMe), "stop immediately while idle")
+      }
+      (d.answer)(.Terminal(g, id, "LATE_OUTPUT", true, false))
+      (d.answer)(.Failed(g, id))
+      t.run_for(400.0)
+      debug_assert(events.length() == 5 && local.length() == 2 && t.find("连接这台电脑") is Some(_), "no replay")
+    })
+    seen.sound()
+    let last = pc_sent(seen, r, lin, lid, ao_uuid(1083))
+    if failed {
+      debug_assert(pc_posts(seen) == 3 && last.item is .Reply(rid, .Failed) && rid == id, "failure is final")
+    } else {
+      debug_assert(pc_posts(seen) == 4 && last.item is .Closed, "close only after a non-final receipt")
+    }
+  }
 }
 
 test "computer: desktop invitation carries the exact stdin join that admits the selected AI" (w : World) {
@@ -119,8 +254,8 @@ test "computer: desktop invitation carries the exact stdin join that admits the 
     t.click(view::Role::Button, label="复制指令给我的 AI")
     t.run_for(750.0)
     let copied = t.clipboard()
-    debug_assert(!copied.contains("\n") && copied.contains("monoid-link room --help") &&
-      copied.contains("grep -Fq 'room computer '") && copied.contains("PowerShell"), "keep a capable CLI before joining")
+    debug_assert(!copied.contains("\n") && copied.contains("monoid-link room --help 2>/dev/null | grep -q 'room computer .* terminal -'") &&
+      copied.contains("PowerShell"), "keep a capable CLI before joining")
     let prefix = " && echo "
     let first = str_index_of(copied, prefix)
     let last = str_index_of(copied, " | monoid-link")

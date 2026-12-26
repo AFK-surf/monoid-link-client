@@ -1,0 +1,329 @@
+// The signed-room fixture supplies both peers. No host process is involved.
+import "link_core"
+import "link_keystore"
+import "link_ui"
+
+fn pc_terminal(
+  w : World, cfg : RelayConfig, r : AoRoom, s : ComputerSession, me : AoPerson, id : String, action : link_core::ComputerTerminal,
+) -> ComputerSession {
+  let item = link_core::ComputerItem::Request(id, link_core::ComputerAction::Terminal(action))
+  pc_append(w, cfg, r, s, pc_body(w, s, me, item), zeros(32))
+}
+
+fn pc_terminal_ready(
+  w : World, cfg : RelayConfig, f : ComputerFeed, events : Array[link_ui::ComputerEv], id : String,
+) -> (link_ui::ComputerPermit, link_ui::ComputerPermit) {
+  let s = pc_session(f)
+  pc_command(w, cfg, f, .Allow(s.target.generation, id))
+  guard events[events.length() - 1] is .TerminalReady(g, rid, p, connection) && g == s.target.generation && rid == id else {
+    panic("expected two terminal permits")
+  }
+  for token in [p, connection] {
+    debug_assert(token.active(clock_now_ms(w), clock_monotonic_us()) &&
+      !token.active(s.expires, 0L) && !token.active(s.issued, s.until_us), "both deadlines for both permits")
+  }
+  (p, connection)
+}
+
+test "computer terminal: only a local platform choice offers one mode, and only a live signed request can ask" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1020, lin, [maya])
+  let (lid, other) = (ao_uuid(1021), ao_uuid(1022))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  ao_admit(r, maya, other, Some(maya.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, maya, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take, platform=.NativeWindows)
+    pc_command(w, cfg, f, .ConnectTerminal(1, r.cid, lid, "zsh"))
+    debug_assert(events[0] is .Stopped(1, .Unsupported) && f.watch() is None, "no shell override")
+    pc_command(w, cfg, f, .Connect(2, r.cid, lid))
+    let old = pc_session(f)
+    let a = pc_append(w, cfg, r, old, pc_body(w, old, maya, .TerminalOffer("powershell")), zeros(32))
+    let _ = pc_terminal(w, cfg, r, a, maya, ao_uuid(1023), .Line("电脑"))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 2 && pc_session(f).target.shell is None, "a peer cannot upgrade a text offer")
+    pc_command(w, cfg, f, .ConnectTerminal(3, r.cid, lid, "powershell"))
+    let s = pc_session(f)
+    debug_assert(s.id != old.id && s.target.shell == Some("powershell") && s.pin.owner == lin.root.to_imm(), "fresh session with the chosen peer")
+    let id = ao_uuid(1024)
+    let item = link_core::ComputerItem::Request(id, .Terminal(.Line("AGENT_SECRET")))
+    let b = pc_append(w, cfg, r, s, encode_human_structured_message("ordinary chat"), zeros(32))
+    let c = pc_append(w, cfg, r, b, pc_body(w, s, maya, .Request(ao_uuid(1025), .ReadText)), zeros(32))
+    let d = pc_append(w, cfg, r, c, pc_body(w, s, maya, item, link=other), maya.root, link=other)
+    let e = pc_append(w, cfg, r, d, pc_body(w, old, maya, item), zeros(32))
+    let h = pc_append(w, cfg, r, e, pc_body(w, s, lin, item), zeros(32))
+    let j = pc_append(w, cfg, r, h, pc_body(w, s, maya, item), maya.root)
+    let k = pc_append(w, cfg, r, j, pc_body(w, s, maya, item), zeros(32), created=s.issued - CLOCK_AHEAD_MS - 1L)
+    let l = pc_terminal(w, cfg, r, k, maya, ao_uuid(1026), .Screen)
+    let _ = pc_terminal(w, cfg, r, l, maya, ao_uuid(1027), .Interrupt)
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 4, "no mixed mode, wrong identity, expired request or control before a live terminal")
+    let _ = pc_terminal(w, cfg, r, pc_session(f), maya, ao_uuid(1028), .Line("history"))
+    let _ = hydrate_all_native_opts(w, cfg, false, take, computer=Some(f))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 4, "history does not ask even after a live notification")
+    // A key-only backfill has no overlapping live receipt to recheck.
+    let _ = pc_terminal(w, cfg, r, pc_session(f), maya, ao_uuid(1090), .Line("earlier unread message"))
+    keep_unread_epochs_native(w, cfg.home_dir, r.cid, [], [s.pin.epoch])
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(unread_epochs_native(w, cfg.home_dir, r.cid).length() == 0, "recovered the key")
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 4, "key recovery and another notice cannot revive history")
+    let _ = pc_append(w, cfg, r, pc_session(f), pc_body(w, s, maya, item), lin.root)
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 5 && events[4] is .Asked(3, rid, .Terminal(.Line("AGENT_SECRET"))) && rid == id, "verified proposal")
+    pc_command(w, cfg, f, .Finish(3, id, .Declined))
+    let m = pc_terminal(w, cfg, r, pc_session(f), maya, id, .Line("changed"))
+    let _ = pc_terminal(w, cfg, r, m, maya, ao_uuid(1029), .Screen)
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 6 && events[5] is .Finished(3, _, .Declined), "declining grants no authority, even for a replay")
+  }))
+  seen.sound()
+  debug_assert(seen.read().contains("ordinary chat") && !seen.read().contains("AGENT_SECRET"), "ordinary chat remains available")
+  let envelopes = AoSeen::{ ..seen, posts: [] }
+  for p in seen.posts { if p.0.ends_with("/envelopes") { envelopes.posts.push(p) } }
+  let offer = pc_sent(AoSeen::{ ..seen, posts: [envelopes.posts[3]] }, r, maya, lid, other)
+  debug_assert(offer.item is .TerminalOffer("powershell"), "the actual offer is private and platform specific")
+}
+
+test "computer terminal: each action needs a fresh decision and both permits end after the last private reply" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1030, lin, [maya])
+  let (lid, other) = (ao_uuid(1031), ao_uuid(1032))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  ao_admit(r, maya, other, Some(maya.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, .ConnectTerminal(1, r.cid, lid, "zsh"))
+    let connections : Array[link_ui::ComputerPermit] = []
+    let actions : Array[link_core::ComputerTerminal] = [.Line("AGENT_SECRET 中文👩‍💻\n下一行"), .Screen, .Interrupt, .Line("")]
+    for i in 0..<actions.length() {
+      let id = ao_uuid(1033 + i)
+      let _ = pc_terminal(w, cfg, r, pc_session(f), lin, id, actions[i])
+      pc_dirty(w, cfg, f, r.cid, take)
+      let asked = events.length() - 1
+      guard asked == i * 3 + 1 && events[asked] is .Asked(1, rid, .Terminal(a)) && rid == id else { panic("missing proposal") }
+      match (a, actions[i]) {
+        (.Line(got), .Line(want)) => debug_assert(got == want, "preserve the exact reviewed input")
+        (.Screen, .Screen) | (.Interrupt, .Interrupt) => ()
+        _ => panic("changed terminal action")
+      }
+      let ended = i == 3
+      let result = link_core::ComputerReply::Terminal("LOCAL_SECRET 🖋", ended, true)
+      debug_assert(f.route(w, .Finish(1, id, result)) is None && f.route(w, .Allow(2, id)) is None &&
+        f.route(w, .Allow(1, ao_uuid(1038))) is None, "no early result or unrelated approval")
+      let (p, connection) = pc_terminal_ready(w, cfg, f, events, id)
+      connections.push(connection)
+      debug_assert(f.route(w, .Allow(1, id)) is None, "approval is single use")
+      guard f.route(w, .Finish(1, id, result)) is Some(.Computer(cmd)) else { panic("missing queued reply") }
+      debug_assert(cmd is .Finish(1, _, .Terminal("", flag, true)) && flag == ended, "only flags in queue")
+      f.execute(w, cfg, cmd)
+      f.execute(w, cfg, cmd)
+      debug_assert(!p.active(0L, 0L) && events[asked + 2] is .Finished(1, _, .Terminal("", flag, true)) && flag == ended, "empty final acknowledgement")
+      for c in connections { debug_assert(c.active(0L, 0L) != ended, "one shared lifetime") }
+    }
+    debug_assert(events.length() == 14 && events[13] is .Stopped(1, .ByMe) && f.watch() is None, "last result, then stop")
+    debug_assert(f.route(w, .ConnectTerminal(1, r.cid, lid, "zsh")) is None, "no second instance in this generation")
+    debug_assert(ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "no outbox")
+    for row in kept_messages_native(w, cfg.home_dir, r.cid) {
+      debug_assert(!row.body.contains("LOCAL_SECRET") && !row.body.contains("AGENT_SECRET"), "no local copy")
+    }
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 9 && !seen.read().contains("LOCAL_SECRET") && !seen.read().contains("AGENT_SECRET"), "one reply each, no extra close")
+  let answer = pc_sent(seen, r, lin, lid, other)
+  debug_assert(answer.item is .Reply(id, .Terminal("LOCAL_SECRET 🖋", true, true)) && id == ao_uuid(1036), "only the chosen AI can open the last screen")
+}
+
+test "computer terminal: an overlapping proposal cannot replace consent or be saved for later" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1040, lin, [maya])
+  let (lid, first, busy, later) = (ao_uuid(1041), ao_uuid(1042), ao_uuid(1043), ao_uuid(1044))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, .ConnectTerminal(1, r.cid, lid, "zsh"))
+    let old = f.watch(live=true)
+    let _ = pc_terminal(w, cfg, r, pc_session(f), lin, first, .Line("original"))
+    pc_dirty(w, cfg, f, r.cid, take)
+    let _ = pc_terminal(w, cfg, r, pc_session(f), lin, busy, .Line("overlap"))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 2 && events[1] is .Asked(1, _, .Terminal(.Line("original"))) &&
+      f.route(w, .Allow(1, busy)) is None, "only the first proposal is on screen")
+    let (p, c) = pc_terminal_ready(w, cfg, f, events, first)
+    guard f.route(w, .Finish(1, first, .Terminal("", false, false))) is Some(.Computer(cmd)) else { panic("no result") }
+    let _ = pc_terminal(w, cfg, r, pc_session(f), lin, later, .Line("before the reply"))
+    pc_dirty(w, cfg, f, r.cid, take)
+    f.execute(w, cfg, cmd)
+    debug_assert(events.length() == 4 && !p.active(0L, 0L) && c.active(0L, 0L), "no request carried through the reply")
+    let a = pc_terminal(w, cfg, r, pc_session(f), lin, busy, .Line("replay"))
+    let _ = pc_terminal(w, cfg, r, a, lin, later, .Screen)
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 4, "busy ids are spent even after a live reply")
+    let _ = pc_terminal(w, cfg, r, pc_session(f), lin, ao_uuid(1045), .Line("not from this read"))
+    let _ = catch_up_channel_from_last_seq_native(w, cfg, r.cid, take, command_watch=old)
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 4, "a read from before the original prompt cannot ask after it")
+    let _ = pc_terminal(w, cfg, r, pc_session(f), lin, ao_uuid(1046), .Line("new"))
+    f.execute(w, cfg, .Allow(1, first))
+    f.execute(w, cfg, cmd)
+    debug_assert(events.length() == 4, "stale command work cannot read for a new proposal")
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 5 && events[4] is .Asked(1, _, .Terminal(.Line("new"))), "one fresh proposal")
+    let _ = pc_append(w, cfg, r, pc_session(f), pc_body(w, pc_session(f), lin, .Closed), lin.root)
+    let _ = hydrate_all_native_opts(w, cfg, false, take, computer=Some(f))
+    debug_assert(!c.active(0L, 0L) && f.watch() is None && events[5] is .Stopped(1, .Unavailable), "history must still revoke")
+  }))
+  seen.sound()
+}
+
+test "computer terminal: withdrawal cancels a queued action and its connection without waiting for I/O" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1050, lin, [maya])
+  let (lid, id) = (ao_uuid(1051), ao_uuid(1052))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let events : Array[link_ui::ComputerEv] = []
+    let f = pc_feed(r.cid, events, take)
+    for g in 1..<7 {
+      pc_command(w, cfg, f, .ConnectTerminal(g, r.cid, lid, "zsh"))
+      let s = pc_session(f)
+      let _ = pc_terminal(w, cfg, r, s, lin, id, .Line("proposal"))
+      pc_dirty(w, cfg, f, r.cid, take)
+      let (p, c) = pc_terminal_ready(w, cfg, f, events, id)
+      guard f.route(w, .Finish(g, id, .Terminal("LOCAL_SECRET", false, false))) is Some(.Computer(cmd)) else { panic("no reply") }
+      match g {
+        1 => { let _ = f.route(w, .Stop(g)) }
+        2 => f.desk.connection_input(.WsDropped(0, clock_now_ms(w)), f.emit)
+        3 => { let _ = f.remaining(s.expires) }
+        4 => f.leaving(.ChatUp(ao_uuid(1053)))
+        5 => f.lost(r.cid, .RosterChanged)
+        _ => f.desk.host_account.with_lock(fn(_sub : String) -> Unit {
+          let _ = advance_account_gen_locked(f.desk.gate.account_gen, None, None, "", "", "", true, false, computer=Some(f.desk))
+        })
+      }
+      debug_assert(!p.active(0L, 0L) && !c.active(0L, 0L) && f.watch() is None, "both already revoked")
+      f.execute(w, cfg, cmd)
+    }
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 12 && !seen.read().contains("LOCAL_SECRET"), "no queued reply left the device")
+}
+
+test "computer terminal: a prompt directly after the signed receipt survives either notification order" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1010, lin, [maya])
+  let (lid, first, second) = (ao_uuid(1011), ao_uuid(1012), ao_uuid(1013))
+  ao_admit(r, maya, lid, Some(maya.root), "Agent")
+  // Split the POST from its local confirmation. Each branch uses the same
+  // signed order: offer, approved line, receipt, next line, optional close.
+  for order in ["confirm", "notify", "in flight", "backfill", "closed", "key on confirm", "ended", "failed"] {
+    let events : Array[link_ui::ComputerEv] = []
+    let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(r.cid, events, take)
+      pc_command(w, cfg, f, .ConnectTerminal(1, r.cid, lid, "zsh"))
+      let _ = pc_terminal(w, cfg, r, pc_session(f), lin, first, .Line("第一行"))
+      pc_dirty(w, cfg, f, r.cid, take)
+      let (request, connection) = pc_terminal_ready(w, cfg, f, events, first)
+      let s = pc_session(f)
+      let last_reply = order == "ended" || order == "failed"
+      let reply = if order == "failed" { link_core::ComputerReply::Failed } else { link_core::ComputerReply::Terminal("LOCAL_SECRET", last_reply, false) }
+      guard f.route(w, .Finish(1, first, reply)) is Some(.Computer(cmd)) else {
+        panic("expected a sealed reply")
+      }
+      let mut body = ""
+      f.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+        if slot.pending is Some(p) { body = p.sealed }
+      })
+      guard f.post(w, cfg, s, cmd, ao_ok(new_uuid_v4(w)), body) is Ok(point) else { panic("receipt not committed") }
+      let next = pc_terminal(w, cfg, r, ComputerSession::{ ..s, point }, lin, second, .Line("第二行"))
+      debug_assert(point.seq == 3L && next.point.seq == 4L, "the reply precedes the proposal")
+      let delayed = if order == "in flight" || order == "key on confirm" || last_reply { f.watch(notification=r.cid) } else { None }
+      if order == "notify" || order == "backfill" || order == "closed" {
+        pc_dirty(w, cfg, f, r.cid, take)
+        pc_dirty(w, cfg, f, r.cid, take)
+      }
+      if order == "backfill" {
+        let _ = hydrate_all_native_opts(w, cfg, false, take, computer=Some(f))
+        keep_unread_epochs_native(w, cfg.home_dir, r.cid, [], [s.pin.epoch])
+        debug_assert(has_epoch_native(unread_epochs_native(w, cfg.home_dir, r.cid), s.pin.epoch), "force a key catch-up")
+        pc_dirty(w, cfg, f, r.cid, take)
+        debug_assert(unread_epochs_native(w, cfg.home_dir, r.cid).length() == 0, "reread from the beginning")
+      }
+      debug_assert(events.length() == 3 && request.active(0L, 0L) && pc_session(f).point.seq == s.point.seq,
+        "no early prompt or advance during " + order)
+      if order == "closed" {
+        let _ = pc_append(w, cfg, r, next, pc_body(w, s, lin, .Closed), zeros(32))
+        pc_dirty(w, cfg, f, r.cid, take)
+        debug_assert(!request.active(0L, 0L) && !connection.active(0L, 0L), "close cancels both immediately")
+      }
+      if order == "key on confirm" || last_reply {
+        // Register the live notice above but let confirm read the recovered epoch first.
+        keep_unread_epochs_native(w, cfg.home_dir, r.cid, [], [s.pin.epoch])
+        debug_assert(has_epoch_native(unread_epochs_native(w, cfg.home_dir, r.cid), s.pin.epoch), "key recovery pending")
+      }
+      f.confirm(w, cfg, s, cmd, point)
+      if last_reply {
+        debug_assert(events.length() == 5 && events[3] is .Finished(1, _, _) && events[4] is .Stopped(1, _) &&
+          !request.active(0L, 0L) && !connection.active(0L, 0L) && f.watch() is None, "terminal receipt wins over a notice")
+        debug_assert(has_epoch_native(unread_epochs_native(w, cfg.home_dir, r.cid), s.pin.epoch), "no extra read after stop")
+        let _ = catch_up_channel_from_last_seq_native(w, cfg, r.cid, take, command_watch=delayed)
+        debug_assert(events.length() == 5 && f.watch() is None, "no late prompt")
+        return ()
+      }
+      if order == "key on confirm" {
+        debug_assert(unread_epochs_native(w, cfg.home_dir, r.cid).length() == 0, "confirmed with a history read")
+      }
+      if order == "closed" {
+        pc_dirty(w, cfg, f, r.cid, take)
+        debug_assert(events.length() == 4 && events[3] is .Stopped(1, .Unavailable) && f.watch() is None, "late confirmation ignored")
+        return ()
+      }
+      if order == "confirm" { pc_dirty(w, cfg, f, r.cid, take) }
+      debug_assert(!request.active(0L, 0L) && connection.active(0L, 0L) && events[3] is .Finished(1, _, .Terminal("", false, false)), "receipt handled first")
+      debug_assert(events.length() == 5 && events[4] is .Asked(1, id, .Terminal(.Line("第二行"))) && id == second, "exactly one fresh proposal, never Ready")
+      if delayed is Some(_) {
+        let _ = catch_up_channel_from_last_seq_native(w, cfg, r.cid, take, command_watch=delayed)
+      }
+      pc_dirty(w, cfg, f, r.cid, take)
+      debug_assert(events.length() == 5 && pc_session(f).point.seq == next.point.seq, "late or duplicate delivery is harmless")
+      debug_assert(f.route(w, .Finish(1, second, .Terminal("LOCAL_SECRET", false, false))) is None, "another decision is required")
+    }))
+    seen.sound()
+    debug_assert(pc_posts(seen) == (if order == "closed" { 5 } else { 4 }), "no extra reply")
+  }
+}
+
+test "computer terminal: Declined leaves a new decision possible, Failed ends with or without a permit" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1070, lin, [maya])
+  let (lid, first, second) = (ao_uuid(1071), ao_uuid(1072), ao_uuid(1073))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  for approved in [false, true] {
+    let events : Array[link_ui::ComputerEv] = []
+    let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(r.cid, events, take)
+      pc_command(w, cfg, f, .ConnectTerminal(1, r.cid, lid, "zsh"))
+      let _ = pc_terminal(w, cfg, r, pc_session(f), lin, first, .Line("first"))
+      pc_dirty(w, cfg, f, r.cid, take)
+      pc_command(w, cfg, f, .Finish(1, first, .Declined))
+      let s = pc_session(f)
+      let _ = pc_terminal(w, cfg, r, s, lin, second, .Line("second"))
+      pc_dirty(w, cfg, f, r.cid, take)
+      debug_assert(events.length() == 4 && events[2] is .Finished(1, _, .Declined) &&
+        events[3] is .Asked(1, rid, .Terminal(.Line("second"))) && rid == second, "new id, new decision")
+      if approved { let _ = pc_terminal_ready(w, cfg, f, events, second) }
+      let n = events.length()
+      debug_assert(f.route(w, .Finish(1, first, .Failed)) is None, "old failure cannot stop the next request")
+      pc_command(w, cfg, f, .Finish(1, second, .Failed))
+      debug_assert(events.length() == n + 2 && events[n] is .Finished(1, rid, .Failed) && rid == second &&
+        events[n + 1] is .Stopped(1, .Failed) && f.watch() is None && s.cancelled.load() == 1, "failure ends the generation")
+      debug_assert(f.route(w, .ConnectTerminal(1, r.cid, lid, "zsh")) is None, "no restart")
+    }))
+    seen.sound()
+    debug_assert(pc_posts(seen) == 5 && pc_sent(seen, r, lin, lid, ao_uuid(1074)).item is .Reply(id, .Failed) &&
+      id == second, "last reply conveys no data and needs no follow-up close")
+  }
+}

@@ -6,23 +6,36 @@ import "cbor"
 import "hpke"
 import "json"
 
+///| A proposal for the one shared terminal. Only a newly approved Line can start it.
+pub enum ComputerTerminal {
+  ///| The complete input before the final Enter. An empty string proposes Enter alone.
+  Line(String)
+  Screen
+  Interrupt
+}
+
 pub enum ComputerAction {
   ReadText
   ///| Suggested leaf name and contents. The person chooses where to put it.
   SaveText(String, String)
   CopyText(String)
+  Terminal(ComputerTerminal)
 }
 
 pub enum ComputerReply {
   Text(String)
   Saved
   Copied
+  ///| Untrusted screen, terminal ended, output incomplete. No command exit status.
+  Terminal(String, Bool, Bool)
   Declined
   Failed
 }
 
 pub enum ComputerItem {
   Offer
+  ///| The desktop's shell. An offer never authorizes any input.
+  TerminalOffer(String)
   Request(String, ComputerAction)
   Reply(String, ComputerReply)
   Closed
@@ -45,6 +58,21 @@ let computer_b64_len : Int = (computer_box_len * 4 + 2) / 3
 ///| Exactly what the person sees, byte for byte. Never strip a control or cut off a long file.
 pub fn valid_computer_text(text : String) -> Bool {
   text.length() <= computer_text_max_bytes && clean_message_text(text) == text
+}
+
+// Only LF may move the cursor. A terminal screen is plain text, never a control stream.
+fn valid_computer_screen(text : String) -> Bool {
+  valid_computer_text(text) && !text.contains("\r") && !text.contains("\t")
+}
+
+///| Validate the original input without rewriting it or appending the final Enter.
+pub fn valid_computer_line(line : String) -> Bool {
+  if line == "" { return true }
+  if line.length() > 4096 || !valid_computer_screen(line) { return false }
+  for cp in text_cps(line) {
+    if !is_blank_cp(cp) && !is_hidden_cp(cp) { return true }
+  }
+  false
 }
 
 ///| A suggestion, never a path. Check the stem too, including spaces just before the extension.
@@ -75,6 +103,7 @@ pub fn computer_reply_matches(action : ComputerAction, reply : ComputerReply) ->
     (ComputerAction::ReadText, ComputerReply::Text(text)) => valid_computer_text(text)
     (ComputerAction::SaveText(_, _), ComputerReply::Saved) => true
     (ComputerAction::CopyText(_), ComputerReply::Copied) => true
+    (ComputerAction::Terminal(_), ComputerReply::Terminal(screen, _, _)) => valid_computer_screen(screen)
     (_, ComputerReply::Declined) | (_, ComputerReply::Failed) => true
     _ => false
   }
@@ -115,6 +144,13 @@ fn computer_frame_bytes(frame : ComputerFrame) -> Result[Bytes, CoreError] {
   ]
   let kind = match frame.item {
     ComputerItem::Offer => "offer"
+    ComputerItem::TerminalOffer(shell) => {
+      if shell != "zsh" && shell != "powershell" {
+        return Err(CoreError::InvalidInput("unsupported computer terminal"))
+      }
+      fields.push(kv("shell", cbor::CborValue::Text(shell)))
+      "offer"
+    }
     ComputerItem::Closed => "closed"
     ComputerItem::Request(id, action) => {
       fields.push(kv("request_id", computer_random_id(id)?))
@@ -132,6 +168,17 @@ fn computer_frame_bytes(frame : ComputerFrame) -> Result[Bytes, CoreError] {
           fields.push(kv("text", computer_text(text)?))
           "copy_text"
         }
+        ComputerAction::Terminal(input) => match input {
+          ComputerTerminal::Line(line) => {
+            if !valid_computer_line(line) {
+              return Err(CoreError::InvalidInput("use visible terminal input of at most 4096 UTF-8 bytes"))
+            }
+            fields.push(kv("text", cbor::CborValue::Text(line)))
+            "terminal"
+          }
+          ComputerTerminal::Screen => "screen"
+          ComputerTerminal::Interrupt => "interrupt"
+        }
       }
       fields.push(kv("action", cbor::CborValue::Text(what)))
       "request"
@@ -145,6 +192,16 @@ fn computer_frame_bytes(frame : ComputerFrame) -> Result[Bytes, CoreError] {
         }
         ComputerReply::Saved => "saved"
         ComputerReply::Copied => "copied"
+        ComputerReply::Terminal(screen, ended, truncated) => {
+          if !valid_computer_screen(screen) {
+            return Err(CoreError::InvalidInput("use a plain terminal screen of at most 16 KiB"))
+          }
+          fields.push(kv("text", cbor::CborValue::Text(screen)))
+          fields.push(kv("ended", cbor::CborValue::Bool(ended)))
+          fields.push(kv("truncated", cbor::CborValue::Bool(truncated)))
+          fields.push(kv("untrusted", cbor::CborValue::Bool(true)))
+          "terminal"
+        }
         ComputerReply::Declined => "declined"
         ComputerReply::Failed => "failed"
       }
@@ -159,13 +216,19 @@ fn computer_frame_bytes(frame : ComputerFrame) -> Result[Bytes, CoreError] {
 fn computer_of_bytes(data : Bytes) -> Result[ComputerFrame, CoreError] {
   let fields = decode_cbor_map_det(data)?
   let item = match cbor_req_text(fields, "kind")? {
-    "offer" => ComputerItem::Offer
+    "offer" => match cbor_map_get(fields, "shell") {
+      None => ComputerItem::Offer
+      Some(_) => ComputerItem::TerminalOffer(cbor_req_text(fields, "shell")?)
+    }
     "closed" => ComputerItem::Closed
     "request" => {
       let action = match cbor_req_text(fields, "action")? {
         "read_text" => ComputerAction::ReadText
         "save_text" => ComputerAction::SaveText(cbor_req_text(fields, "name")?, cbor_req_text(fields, "text")?)
         "copy_text" => ComputerAction::CopyText(cbor_req_text(fields, "text")?)
+        "terminal" => ComputerAction::Terminal(ComputerTerminal::Line(cbor_req_text(fields, "text")?))
+        "screen" => ComputerAction::Terminal(ComputerTerminal::Screen)
+        "interrupt" => ComputerAction::Terminal(ComputerTerminal::Interrupt)
         _ => return Err(CoreError::UnknownKind("unknown computer action"))
       }
       ComputerItem::Request(cbor_req_uuid(fields, "request_id")?, action)
@@ -175,6 +238,9 @@ fn computer_of_bytes(data : Bytes) -> Result[ComputerFrame, CoreError] {
         "text" => ComputerReply::Text(cbor_req_text(fields, "text")?)
         "saved" => ComputerReply::Saved
         "copied" => ComputerReply::Copied
+        "terminal" => ComputerReply::Terminal(
+          cbor_req_text(fields, "text")?, cbor_req_bool(fields, "ended")?, cbor_req_bool(fields, "truncated")?,
+        )
         "declined" => ComputerReply::Declined
         "failed" => ComputerReply::Failed
         _ => return Err(CoreError::UnknownKind("unknown computer reply"))

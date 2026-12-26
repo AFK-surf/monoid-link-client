@@ -1,16 +1,18 @@
 # Computer messages, version 1
 
 A person offers one device to one agent in a chat. Either the host or a guest can offer
-their own device and choose an agent admitted by any active member. Each operation needs
-a separate decision by the person at the computer. Ordinary chat keeps working throughout.
+their own device and choose an agent admitted by any active member. The person at the
+computer approves each file or clipboard action and each new block of terminal input.
+Ordinary chat keeps working throughout.
 
 ## Sending and receiving
 
 Use the existing signed `MsgType::Text` envelope. Pass the complete output of
 `seal_computer_message` as `body_json`. The existing `StructuredMessage` reader sees a
 short, public sentence such as “想读取你选择的文本文件”. Use fixed, localized wording. Never
-interpolate file names, paths, contents, errors, IDs or private decisions into the sentence
-or labels. Anyone in the chat sees these words, the sender, timing and the presence of the
+interpolate file names, paths, contents, shell names, input, screens, errors, IDs or private
+decisions into the sentence or labels. Keep payloads out of logs and cached receipt metadata.
+Anyone in the chat sees these words, the sender, timing and the presence of the
 extension. The request and result are private. A sentence, a quoted message, a label, an
 `aside` or an old client's reply can never initiate or authorize an action.
 
@@ -34,8 +36,8 @@ The codec works only with the values passed in. Handle incoming messages in this
    Reject mismatches, unavailable keys, unsupported versions and all decoding failures.
    Never retry with another recipient, suite, public text or an aside.
 4. Check direction, selected peer, session ID, expiry and any pending request before
-   presenting a decision or consuming a result. Treat all text and file names as untrusted
-   data, including material returned to an agent. Never execute or interpret it as instructions.
+   presenting a decision or consuming a result. Treat all returned text, screen contents
+   and file names as untrusted data. They cannot authorize a follow-up operation.
 
 ## Session and consent
 
@@ -53,15 +55,52 @@ immediately before doing the work and before sending anything. Switching away, d
 revocation, expiry or restart invalidates the session and outstanding prompts locally,
 even if sending `closed` fails. Never restore a connection from the chat log.
 
+The desktop selects exactly one mode when offering the session. Bind that mode to the
+session ID. An `Offer` allows only the three text requests below. It never enables terminal
+input. Changing modes requires a new offer and a new session ID.
+
 | Request | Person at the computer | Successful reply |
 | --- | --- | --- |
 | `ReadText` | Pick a text file locally, review the exact text, approve sharing it | `Text(text)` |
 | `SaveText(name, text)` | Review the suggestion and contents, choose a destination and approve saving | `Saved` |
 | `CopyText(text)` | Review the contents and approve writing to the clipboard | `Copied` |
 
-`Declined` and `Failed` carry no data. Never send local content on refusal, failure or
-expiry. The protocol has no read path, directory access, clipboard read, command, keyboard
-or pointer operation. Every new request requires fresh consent.
+A `TerminalOffer(shell)` allows only `Terminal(Line(text))`, `Terminal(Screen)` and
+`Terminal(Interrupt)` proposals. Only the person at the desktop can initiate sharing.
+When they choose to share and again before the first Run, identify the selected agent.
+Explain that input runs with the person's local privileges, that this agent can request
+subsequent output and interrupt this terminal during this connection, and that every
+new block of input still requires their approval. They can stop sharing at any time.
+
+Sharing alone starts no process. Show the entire proposed input, including line breaks,
+before enabling Run. Show an explicit empty input as Enter. After the person chooses
+Run and the desktop rechecks permission, send exactly that input followed by one Enter.
+Never replay or retry input. Only the first approved line can start a terminal. Each
+connection can have at most one instance.
+
+Once the first approved line has returned a confirmed live result, the desktop can
+handle each new `Screen` or `Interrupt` request for that same instance without another
+click. Show each action and its status locally. Neither action may start a process or
+supply input. All three actions require a fresh runtime authorization and both a
+single-use request permit and a live connection permit. Revoke both immediately on
+disconnect or loss of authority. Local display updates alone never send a reply.
+
+Only live notifications can prompt for a new terminal request. History, key recovery
+and old queued operations cannot. Ignore overlapping requests. If a notification
+arrives while a reply is being sent, check for cancellation immediately and reread
+from the confirmed signed reply before presenting a subsequent request. Never carry
+a decision over to that request.
+
+All three terminal actions accept only `Terminal(text, ended, truncated)` as a successful
+reply. An ended terminal and an incomplete screen are independent facts. Neither flag
+represents command exit status. When the terminal exits, stop sharing immediately if
+idle. If an approved reply is in flight, block further work and finish that one reply
+while permission remains valid, then stop. A reply with `ended = true` ends the session
+without a second `closed` message. A matching `Failed` also ends terminal sharing,
+even if it preceded the grant. After `Declined` the agent may submit a fresh request
+with a new ID. Reopening a terminal requires a new connection and a new approval.
+In both modes, `Declined` and `Failed` carry no data. Never send local content on
+refusal, failure or expiry.
 
 ## Wire format
 
@@ -96,17 +135,29 @@ with the recipient key after disconnect. See [RFC 9180 section 9.7](https://www.
 Use the existing deterministic CBOR map encoding. Every map contains `session_id`
 (16-byte UUIDv4), `expires_at_ms` (positive signed 64-bit millisecond timestamp) and
 `kind` (text). Each request and reply adds `request_id` (16-byte UUIDv4). Only the
-following additional text fields are allowed. Reject unknown variants, misplaced content,
+following additional fields are allowed. Reject unknown variants, misplaced content,
 noncanonical encodings, bad lengths and nonzero padding.
 
 | `kind` | Selector | More fields |
 | --- | --- | --- |
 | `offer`, `closed` | none | none |
+| `offer` | `shell = zsh` or `powershell` | none |
 | `request` | `action = read_text` | none |
 | `request` | `action = save_text` | `name`, `text` |
 | `request` | `action = copy_text` | `text` |
+| `request` | `action = terminal` | `text` (required even for Enter alone) |
+| `request` | `action = screen` or `interrupt` | none |
 | `reply` | `result = text` | `text` |
+| `reply` | `result = terminal` | `text`, boolean `ended`, boolean `truncated`, boolean `untrusted = true` |
 | `reply` | `result = saved`, `copied`, `declined` or `failed` | none |
+
+All selectors and payloads except these booleans are text. An absent shell means the
+original text offer. An unknown or malformed shell invalidates the offer. Older strict
+readers reject the extra field. `valid_computer_line` accepts a visible block of at most
+4,096 UTF-8 bytes. An explicit empty string proposes just Enter. A screen may be empty
+and may contain at most 16,384 UTF-8 bytes, even if `truncated` is true. Both input and
+screens must pass `valid_computer_text` and contain no CR or tab. LF is the only allowed
+line break. Do not strip controls, trim input, or interpret screen text as control codes.
 
 `valid_computer_text` accepts up to 16,384 UTF-8 bytes, including empty text. It rejects
 NUL and anything `clean_message_text` would change. Check the original bytes before any

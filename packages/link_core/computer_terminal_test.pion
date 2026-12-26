@@ -1,0 +1,212 @@
+///| Synthetic data only. A line here is a proposed input, never executed.
+
+import "cbor"
+
+fn pc_terminal(input : ComputerTerminal) -> ComputerItem {
+  ComputerItem::Request(pc_request, ComputerAction::Terminal(input))
+}
+
+// Assemble fields independently of the encoder. Every item has the same session and expiry.
+fn pc_fields(extra : Array[(cbor::CborValue, cbor::CborValue)]) -> Bytes {
+  let fields = [
+    s2_ok(kv_uuid("session_id", pc_session), "session"),
+    kv("expires_at_ms", cbor_i64(1900000000000L)),
+  ]
+  for field in extra { fields.push(field) }
+  s2_ok(encode_cbor_det(cbor::CborValue::Map(fields)), "fixture")
+}
+
+fn pc_wire_item(item : ComputerItem, expected : Bytes) -> Unit {
+  assert(s2_ok(computer_frame_bytes(pc_frame(item)), "send") == expected, "exact CBOR fields")
+  let received = s2_ok(computer_of_bytes(expected), "receive")
+  assert(s2_ok(computer_frame_bytes(received), "encode again") == expected, "round trip")
+}
+
+test "computer terminal offers require a supported shell and leave old offers unchanged" {
+  let offer = kv("kind", cbor::CborValue::Text("offer"))
+  let old = pc_fields([offer])
+  pc_wire_item(ComputerItem::Offer, old)
+  assert(s2_ok(computer_of_bytes(old), "old offer").item is ComputerItem::Offer, "no terminal")
+  for shell in ["zsh", "powershell"] {
+    let data = pc_fields([offer, kv("shell", cbor::CborValue::Text(shell))])
+    pc_wire_item(ComputerItem::TerminalOffer(shell), data)
+    let got = s2_ok(computer_of_bytes(data), "offer")
+    assert(got.item is ComputerItem::TerminalOffer(s) && s == shell, "shell is preserved")
+  }
+  for bad in ["", "ZSH", "PowerShell", "powershell ", "other", "/path", "zsh\u{0}", "zsh\n"] {
+    assert(computer_frame_bytes(pc_frame(ComputerItem::TerminalOffer(bad))) is Err(_), "invalid offer")
+    assert(computer_of_bytes(pc_fields([offer, kv("shell", cbor::CborValue::Text(bad))])) is Err(_), "no downgrade")
+  }
+  assert(computer_of_bytes(pc_fields([offer, kv("shell", cbor::CborValue::Bool(false))])) is Err(_), "wrong type")
+}
+
+test "computer terminal distinguishes explicit Enter, an input block, a screen and an interrupt" {
+  let request = kv("kind", cbor::CborValue::Text("request"))
+  let id = s2_ok(kv_uuid("request_id", pc_request), "request")
+  let action = kv("action", cbor::CborValue::Text("terminal"))
+  for line in ["", "第一行\n  第二行 👩‍💻\n", " 🌤️  ", pc_repeat("文", 1365) + "a", pc_repeat("🌟", 1024)] {
+    assert(valid_computer_line(line), "unchanged input")
+    let data = pc_fields([request, id, action, kv("text", cbor::CborValue::Text(line))])
+    pc_wire_item(pc_terminal(ComputerTerminal::Line(line)), data)
+    let got = s2_ok(computer_of_bytes(data), "line")
+    assert(got.item is ComputerItem::Request(r, ComputerAction::Terminal(ComputerTerminal::Line(s))) && r == pc_request && s == line, "no implicit Enter or trimming")
+  }
+  pc_wire_item(pc_terminal(ComputerTerminal::Screen), pc_fields([request, id, kv("action", cbor::CborValue::Text("screen"))]))
+  pc_wire_item(pc_terminal(ComputerTerminal::Interrupt), pc_fields([request, id, kv("action", cbor::CborValue::Text("interrupt"))]))
+  assert(computer_of_bytes(pc_fields([request, id, action])) is Err(_), "missing text cannot mean Enter")
+}
+
+test "computer terminal declines and failures carry no screen and all other replies must match" {
+  let old_actions = [ComputerAction::ReadText, ComputerAction::SaveText("note.txt", "A"), ComputerAction::CopyText("B")]
+  let old_results = [ComputerReply::Text("text"), ComputerReply::Saved, ComputerReply::Copied]
+  let reply = kv("kind", cbor::CborValue::Text("reply"))
+  let id = s2_ok(kv_uuid("request_id", pc_request), "request")
+  for failure in [ComputerReply::Declined, ComputerReply::Failed] {
+    let value = if failure is ComputerReply::Declined { "declined" } else { "failed" }
+    pc_wire_item(ComputerItem::Reply(pc_request, failure), pc_fields([reply, id, kv("result", cbor::CborValue::Text(value))]))
+  }
+  for input in [ComputerTerminal::Line("标记"), ComputerTerminal::Screen, ComputerTerminal::Interrupt] {
+    let action = ComputerAction::Terminal(input)
+    for other in old_results { assert(!computer_reply_matches(action, other), "text success crossed modes") }
+    for failure in [ComputerReply::Declined, ComputerReply::Failed] {
+      assert(computer_reply_matches(action, failure), "refusal and failure are valid")
+    }
+    for ended in [false, true] {
+      for truncated in [false, true] {
+        let screen = if ended { "" } else { "一\n二 👩‍💻" }
+        let result = ComputerReply::Terminal(screen, ended, truncated)
+        assert(computer_reply_matches(action, result), "terminal result")
+        for old in old_actions { assert(!computer_reply_matches(old, result), "terminal success crossed modes") }
+        let data = pc_fields([
+          reply, id, kv("result", cbor::CborValue::Text("terminal")), kv("text", cbor::CborValue::Text(screen)),
+          kv("ended", cbor::CborValue::Bool(ended)), kv("truncated", cbor::CborValue::Bool(truncated)),
+          kv("untrusted", cbor::CborValue::Bool(true)),
+        ])
+        pc_wire_item(ComputerItem::Reply(pc_request, result), data)
+        let got = s2_ok(computer_of_bytes(data), "screen")
+        assert(got.item is ComputerItem::Reply(r, ComputerReply::Terminal(s, e, t)) &&
+          r == pc_request && s == screen && e == ended && t == truncated, "both flags are independent")
+      }
+    }
+  }
+}
+
+fn pc_terminal_error[T](result : Result[T, CoreError]) -> Unit {
+  match result {
+    Ok(_) => panic("accepted a malformed terminal message")
+    Err(e) => assert(!core_error_message(e).contains("PRIVATE_FIXTURE"), "error echoed private data")
+  }
+}
+
+test "computer terminal rejects controls, invisible input and overlong UTF-8 without rewriting" {
+  let action = ComputerAction::Terminal(ComputerTerminal::Screen)
+  let invalid = StringBuilder::new()
+  invalid.write_byte(0xff.to_byte())
+  let controls = [
+    invalid.to_string(), "\r\n", "\u{1b}[31m", "\u{200b}", "\u{202e}", "\u{2066}", "\u{feff}",
+    "\u{2028}", "\u{2029}", "\u{200d}", "\u{200c}", "\u{e0020}",
+  ]
+  for cp in 0..<160 {
+    if (cp < 32 && cp != 10) || cp >= 127 { controls.push(cp_text(cp)) }
+  }
+  for control in controls {
+    let bad = "PRIVATE_FIXTURE" + control + "X"
+    assert(!valid_computer_line(bad), "control in input")
+    pc_terminal_error(computer_frame_bytes(pc_frame(pc_terminal(ComputerTerminal::Line(bad)))))
+    let result = ComputerReply::Terminal(bad, false, true)
+    assert(!computer_reply_matches(action, result), "control in screen")
+    pc_terminal_error(computer_frame_bytes(pc_frame(ComputerItem::Reply(pc_request, result))))
+  }
+  for bad in [" ", "\n", "　\n ", "\u{2800}", pc_repeat("x", 4097), pc_repeat("中", 1365) + "xx", pc_repeat("🌟", 1024) + "a"] {
+    assert(!valid_computer_line(bad), "blank or overlong input")
+    pc_terminal_error(computer_frame_bytes(pc_frame(pc_terminal(ComputerTerminal::Line(bad)))))
+  }
+  let too_long = ComputerReply::Terminal(pc_repeat("🌟", 4096) + "a", true, true)
+  assert(!computer_reply_matches(action, too_long), "truncation flag never relaxes the size limit")
+  pc_terminal_error(computer_frame_bytes(pc_frame(ComputerItem::Reply(pc_request, too_long))))
+  assert(valid_computer_text("A\tB\r\n"), "existing file text is unchanged")
+}
+
+test "computer terminal rejects unknown actions and results, misplaced fields and forged flags" {
+  let offer = kv("kind", cbor::CborValue::Text("offer"))
+  let request = kv("kind", cbor::CborValue::Text("request"))
+  let reply = kv("kind", cbor::CborValue::Text("reply"))
+  let id = s2_ok(kv_uuid("request_id", pc_request), "request")
+  let shell = kv("shell", cbor::CborValue::Text("zsh"))
+  let line = kv("action", cbor::CborValue::Text("terminal"))
+  let screen = kv("action", cbor::CborValue::Text("screen"))
+  let interrupt = kv("action", cbor::CborValue::Text("interrupt"))
+  let result = kv("result", cbor::CborValue::Text("terminal"))
+  let text = kv("text", cbor::CborValue::Text("PRIVATE_FIXTURE"))
+  let bad = kv("text", cbor::CborValue::Text("PRIVATE_FIXTURE\u{1b}"))
+  let ended = kv("ended", cbor::CborValue::Bool(false))
+  let truncated = kv("truncated", cbor::CborValue::Bool(true))
+  let untrusted = kv("untrusted", cbor::CborValue::Bool(true))
+  for extra in [
+    [offer, shell, text], [offer, shell, id], [offer, shell, screen],
+    [request, id, kv("action", cbor::CborValue::Text("PRIVATE_FIXTURE"))],
+    [request, id, line, text, shell], [request, id, line, bad],
+    [request, id, line, kv("text", cbor::CborValue::Text(pc_repeat("文", 1366)))],
+    [request, id, screen, text], [request, id, interrupt, text],
+    [request, id, screen, ended], [request, id, interrupt, shell],
+    [request, id, line, text, kv("path", cbor::CborValue::Text("PRIVATE_FIXTURE"))],
+    [request, id, line, text, kv("approved", cbor::CborValue::Bool(true))],
+    [reply, id, kv("result", cbor::CborValue::Text("PRIVATE_FIXTURE"))],
+    [reply, id, kv("result", cbor::CborValue::Text("failed")), ended],
+    [reply, id, kv("result", cbor::CborValue::Text("declined")), text],
+    [reply, id, result, text, ended, truncated], [reply, id, result, ended, truncated, untrusted],
+    [reply, id, result, text, truncated, untrusted], [reply, id, result, text, ended, untrusted],
+    [reply, id, result, bad, ended, truncated, untrusted],
+    [reply, id, result, text, ended, truncated, kv("untrusted", cbor::CborValue::Bool(false))],
+    [reply, id, result, text, ended, kv("truncated", cbor_i64(1L)), untrusted],
+    [reply, id, result, text, kv("ended", cbor::CborValue::Text("false")), truncated, untrusted],
+    [reply, id, result, text, ended, truncated, untrusted, kv("exit_code", cbor_i64(0L))],
+  ] {
+    pc_terminal_error(computer_of_bytes(pc_fields(extra)))
+  }
+}
+
+test "computer terminal never converts an unknown sealed action into a failure receipt" {
+  let request = kv("kind", cbor::CborValue::Text("request"))
+  let id = s2_ok(kv_uuid("request_id", pc_request), "request")
+  let unknown = pc_fields([request, id, kv("action", cbor::CborValue::Text("PRIVATE_FIXTURE"))])
+  let info = s2_ok(computer_info(pc_chat, pc_agent, pc_device), "recipient")
+  let sk = s2_seed(14)
+  let body = pc_wire(unknown, info, s2_ok(box_public_key(sk), "peer"), s2_rand64(80))
+  let result = open_computer_message(pc_chat, pc_agent, pc_device, sk, body)
+  assert(result is Err(CoreError::UnknownKind(_)), "unknown even after opening the box")
+  pc_terminal_error(result)
+}
+
+test "computer terminal seals shell, line and full screen only to the selected peer" {
+  let line = "PRIVATE_FIXTURE 输入\n第二行 👩‍💻"
+  let screen = "PRIVATE_FIXTURE" + pc_repeat("x", 16384 - "PRIVATE_FIXTURE".length())
+  let items = [
+    ComputerItem::TerminalOffer("powershell"), pc_terminal(ComputerTerminal::Line(line)),
+    pc_terminal(ComputerTerminal::Screen), pc_terminal(ComputerTerminal::Interrupt),
+    ComputerItem::Reply(pc_request, ComputerReply::Terminal(screen, true, false)),
+    ComputerItem::Reply(pc_request, ComputerReply::Terminal("", false, true)),
+    ComputerItem::Reply(pc_request, ComputerReply::Failed),
+  ]
+  let preview = StructuredMessage::{ ..pc_message(), text: "电脑协作" }
+  for i in 0..<items.length() {
+    let item = items[i]
+    let (sender, recipient, sk) = if item is ComputerItem::Request(_, _) {
+      (pc_agent, pc_device, s2_seed(14))
+    } else {
+      (pc_device, pc_agent, s2_seed(15))
+    }
+    let pk = s2_ok(box_public_key(sk), "peer")
+    let body = s2_ok(seal_computer_message(pc_chat, sender, recipient, pk, pc_frame(item), s2_rand64(20 + i), preview), "seal")
+    let old = decode_structured_message(body)
+    assert(old.text == preview.text && old.aside is None && pc_box(body).length() == 18033, "fixed public summary and size")
+    for secret in ["PRIVATE_FIXTURE", "powershell", "第二行", pc_request, pc_session, "\"ended\"", "\"truncated\""] {
+      assert(!body.contains(secret), "private field outside the box")
+    }
+    let got = s2_ok(open_computer_message(pc_chat, sender, recipient, sk, body), "open")
+    assert(s2_ok(computer_frame_bytes(got), "received") == s2_ok(computer_frame_bytes(pc_frame(item)), "sent"), "unchanged proposal or screen")
+    pc_terminal_error(open_computer_message(pc_chat, sender, pc_request, sk, body))
+    pc_terminal_error(open_computer_message(pc_chat, sender, recipient, s2_seed(16), body))
+    pc_terminal_error(open_computer_message(pc_chat, sender, recipient, sk, body.replace(preview.text, "其他")))
+  }
+}

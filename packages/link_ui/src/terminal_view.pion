@@ -1,0 +1,178 @@
+// Keep the controls mounted independently of a changing screen. A fresh
+// review belongs to one request and never inherits the previous scroll.
+import "desktop_tokens"
+import "desktop_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn Computer::terminal_panel(self : Computer, at : view::View, gen : Int) -> Unit {
+  guard self.session.untracked() is Some(start) && start.generation == gen else { return () }
+  let mine = start.target.mine
+  let suffix = start.suffix
+  let name = start.target.name
+  let shell = if ui::platform() == 3 { "PowerShell" } else { "zsh" }
+  let active = fn() -> Bool {
+    self.session.get() is Some(s) && s.generation == gen && s.terminal is Some(t) &&
+      (t.phase == .Launching || t.phase == .Running)
+  }
+  let close = fn() {
+    if self.session.untracked() is Some(s) && s.generation == gen { self.stop(disconnect=true) }
+  }
+  let last_run = signals::ref_new(-ui::double_click_ms)
+  // One screen position per terminal, including while a fresh input takes
+  // some of its space. Every input review has its own scroll from the top.
+  let screen_scroll = view::Scroll::new()
+  screen_scroll.put(scroll_pos_inf())
+  round_buttons(at, true)
+  centred(at, board_text_max, fn(panel : view::View) {
+    panel.owns(fn() {
+      if self.session.untracked() is Some(s) && s.generation == gen { self.stop(unmount=true) }
+    })
+    panel.on_key_first(fn(key : view::Key) {
+      if key.code != ui::key_escape || key.mods != 0 { return false }
+      guard self.session.untracked() is Some(s) && s.generation == gen && s.terminal is Some(_) else { return false }
+      close()
+      true
+    })
+    let gap = desktop_tokens::sp_8
+    panel.gap(gap).padding((0.0, 0.0, 0.0, desktop_tokens::sp_12))
+    desktop_ui::Separator(panel)
+    panel.box(fn(row : view::View) {
+      row.row(true).lines_up(view::Along::Middle).gap(gap).fills_across(true).shrink(0.0)
+      desktop_ui::Glyph(row, name="terminal", size=desktop_tokens::g_20, style=.Invar).shrink(0.0)
+      row.box(fn(info : view::View) {
+        info.fill().gap(desktop_tokens::sp_2)
+        desktop_ui::Label(info, text=fn() {
+          let _ = lang_seen()
+          said_beside(shell + " · " + computer_who(mine, suffix), name)
+        }, weight=desktop_tokens::w_semibold, lines=.One)
+        desktop_ui::Label(info, text=fn() {
+          let _ = lang_seen()
+          guard self.session.get() is Some(s) && s.generation == gen && s.connected else { return computer_connecting() }
+          terminal_until(self.flow.page.time_of(s.expires))
+        }, style=.Footnote, ink=.Secondary, lines=.Wrap)
+      })
+      desktop_ui::Button(row, label=terminal_interrupt, kind=.Ghost, size=.S, disabled=fn() { !active() },
+        on_press=fn() { self.interrupt_terminal(gen) }).shrink(0.0)
+      desktop_ui::Button(row, label=terminal_stop, kind=.Outline, size=.S, on_press=close).shrink(0.0)
+    })
+    panel.switch_by(fn() -> Option[(Bool, Option[String])] {
+      guard self.session.get() is Some(s) && s.generation == gen && s.terminal is Some(t) else { return None }
+      // Retain this review while the runtime rechecks it. Until the first
+      // screen arrives, shrinking back to the idle hint would move every
+      // control and the conversation twice in consecutive frames.
+      let started = t.phase == .Running || t.phase == .Ended
+      let review = match s.request {
+        Some(r) if r.action is .Terminal(.Line(_)) && (r.step == .Review(.Action) ||
+          r.step == .Checking || r.step == .Starting || (!started && r.step == .Working)) => Some(r.id)
+        _ => None
+      }
+      Some((started, review))
+    }, fn(body : view::View, state) {
+      guard state is Some((started, review)) else { return () }
+      body.fills_across(true).gap(gap).shrink(0.0)
+      if !started && review is None {
+        desktop_ui::Label(body, text=fn() {
+          let _ = lang_seen()
+          guard self.session.get() is Some(s) && s.connected else { return "" }
+          if s.request is Some(_) { computer_busy() } else { computer_next(mine) }
+        }, ink=.Secondary, lines=.Wrap)
+        return ()
+      }
+      body.height(fn() { Some((body.window_h() * 0.47).min(392.0)) })
+      if started { self.terminal_output(body, gen, screen_scroll) }
+      if review is Some(id) && self.session.untracked() is Some(s) && s.generation == gen &&
+         s.request is Some(r) && r.id == id && r.action is .Terminal(.Line(line)) {
+        self.terminal_review(body, gen, id, line, !started, mine, last_run)
+      }
+    })
+  })
+}
+
+fn Computer::terminal_review(self : Computer, body : view::View, gen : Int, id : String, line : String,
+  first : Bool, mine : Bool, last_run : signals::Ref[Double]) -> Unit {
+  let scroll = view::Scroll::new()
+  let ready = signals::signal(false)
+  let pending = fn() { self.session.get() is Some(s) && s.generation == gen &&
+    s.request is Some(r) && r.id == id && r.step == .Review(.Action) }
+  // A second click of a double click must never accept the next proposal.
+  let delay = (last_run.v + ui::double_click_ms - body.cause_at()).max(0.0)
+  let _ = ui::after(body, delay, fn() { ready.set(true) })
+  let bottom = fn() { scroll.drawn_now() + 0.5 >= scroll.reach() }
+  let title = if line == "" { terminal_enter } else { terminal_input }
+  if first {
+    desktop_ui::Label(body, text=fn() {
+      let _ = lang_seen()
+      if mine { terminal_consent() } else { terminal_consent() + " " + terminal_peer() }
+    }, lines=.Wrap).shrink(0.0)
+  }
+  desktop_ui::Surface(body, kind=.Well, children=fn(well : view::View) {
+    let pad = desktop_tokens::sp_8
+    well.fill().fills_across(true).padding((pad, pad, pad, pad))
+    desktop_ui::ScrollArea(well, scroll~, label=title, children=fn(content : view::View) {
+      content.fills_across(true).gap(desktop_tokens::sp_4)
+      desktop_ui::Label(content, text=title, style=.Footnote, ink=.Secondary, lines=.Wrap).shrink(0.0)
+      if line != "" {
+        desktop_ui::reads_ltr(content)
+        desktop_ui::Label(content, text=fn() { line }, face=hostapi::face_code, lines=.Wrap,
+          cut=false, balance=false).fills_across(true).shrink(0.0)
+      }
+    }).fill()
+  })
+  body.box(fn(row : view::View) {
+    row.row(true).lines_up(view::Along::Middle).gap(desktop_tokens::sp_8).fills_across(true).shrink(0.0)
+    desktop_ui::Label(row, text=fn() {
+      if !pending() { computer_busy() } else if bottom() { "" } else { terminal_read_all() }
+    },
+      ink=.Secondary, style=.Footnote, lines=.Wrap).fill()
+    desktop_ui::Button(row, label=computer_decline, kind=.Outline, disabled=fn() { !pending() }, on_press=fn() {
+      self.decide(gen, id, .Action, false)
+    }).shrink(0.0)
+    desktop_ui::Button(row, label=terminal_run, disabled=fn() { !pending() || !ready.get() || !bottom() }, on_press=fn() {
+      if !body.alive() || !ready.untracked() || scroll.at(body.tree) + 0.5 < scroll.most() { return () }
+      last_run.v = body.cause_at()
+      self.run_terminal(gen, id)
+    }).shrink(0.0)
+  })
+}
+
+fn Computer::terminal_output(self : Computer, parent : view::View, gen : Int, scroll : view::Scroll) -> Unit {
+  parent.box(fn(area : view::View) {
+    area.fill().fills_across(true).gap(desktop_tokens::sp_4)
+    desktop_ui::Label(area, text=fn() {
+      let _ = lang_seen()
+      guard self.session.get() is Some(s) && s.generation == gen && s.terminal is Some(t) else { return "" }
+      if t.phase == .Ended { return terminal_ending() }
+      terminal_activity(t.activity) + " · " + terminal_brief(t.cut)
+    }, ink=.Secondary, style=.Footnote, lines=.Wrap).shrink(0.0)
+    desktop_ui::ScrollArea(area, scroll~, label=terminal_picture, children=fn(output : view::View) {
+      desktop_ui::reads_ltr(output)
+      output.fills_across(true)
+      output.switch_by(fn() -> String {
+        guard self.session.get() is Some(s) && s.generation == gen && s.terminal is Some(t) else { return "" }
+        t.screen
+      }, fn(words : view::View, screen : String) {
+        if screen != "" && computer_runs(screen, mono=true) is Some(runs) {
+          computer_paragraph(words, screen, runs)
+        }
+      }, contents=true)
+    }).fill()
+    // The scroll itself follows the foot through a resize or a new frame.
+    // Moving away releases it. Reattach only when the reader returns to
+    // the bottom and the last movement has actually come to rest.
+    let at_bottom = fn() { scroll.at_foot_now() && !scroll.in_hand() && scroll.reach() > 0.0 }
+    let follow = fn() {
+      if at_bottom() && scroll.glides_till() is None { scroll.put(scroll_pos_inf()) }
+    }
+    area.reacts(at_bottom, fn(here : Bool) {
+      if here {
+        match scroll.glides_till() {
+          Some(t) => { let _ = area.at_moment(t + 1.0, follow) }
+          None => { let _ = area.after_layout(follow) }
+        }
+      }
+    })
+  })
+}

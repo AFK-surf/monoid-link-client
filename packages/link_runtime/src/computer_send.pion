@@ -91,8 +91,8 @@ fn ComputerFeed::admit(self : ComputerFeed, world : World, s : ComputerSession, 
       }
       if slot.target != Some(s.target) { return () }
       if self.invalid(s.target, Some(s), now) is Some(why) { result = Err(ComputerBlock::Stop(why)); return () }
-      if cmd is link_ui::ComputerCmd::Connect(_, _, _) {
-        if slot.session is None { result = Ok(()) }
+      if computer_target(self.account, cmd) is Some(t) {
+        if t == s.target && slot.session is None { result = Ok(()) }
         return ()
       }
       let live = match slot.session { Some(live) if live.id == s.id => live; _ => return () }
@@ -105,9 +105,12 @@ fn ComputerFeed::admit(self : ComputerFeed, world : World, s : ComputerSession, 
       }
       match cmd {
         link_ui::ComputerCmd::Allow(g, id) if id == p.id && p.step == ComputerStep::Checking => {
-          let permit = link_ui::ComputerPermit::{ cancelled: AtomicInt::new(0), expires_at_ms: live.expires, until_us: live.until_us }
+          let permit = live.permit(AtomicInt::new(0))
           slot.pending = Some(ComputerPending::{ ..p, step: ComputerStep::Ready, permit: Some(permit) })
-          (self.emit)(link_ui::Ev::Computer(link_ui::ComputerEv::Ready(g, id, permit)))
+          let ready = if live.target.shell is Some(_) {
+            link_ui::ComputerEv::TerminalReady(g, id, permit, live.permit(live.cancelled))
+          } else { link_ui::ComputerEv::Ready(g, id, permit) }
+          (self.emit)(link_ui::Ev::Computer(ready))
           result = Ok(())
         }
         link_ui::ComputerCmd::Finish(_, id, _) if id == p.id && p.step == ComputerStep::Sending && p.sealed != "" => {
@@ -196,9 +199,10 @@ fn ComputerFeed::submit(
         ComputerSession::{ ..old, point: proof.point }
       }
       None => {
-        if !(cmd is link_ui::ComputerCmd::Connect(_, _, _)) { return Err(ComputerBlock::Withdrawn) }
+        if computer_target(self.account, cmd) != Some(t) { return Err(ComputerBlock::Withdrawn) }
         let id = match new_uuid_v4(world) { Ok(id) => id; Err(_) => return Err(bad) }
-        ComputerSession::{ target: t, pin: proof.pin, id, issued: proof.issued, expires: proof.expires, until_us: proof.until_us, point: proof.point }
+        ComputerSession::{ target: t, pin: proof.pin, id, issued: proof.issued, expires: proof.expires,
+          until_us: proof.until_us, point: proof.point, cancelled: AtomicInt::new(0) }
       }
     }
     let mut block = ComputerBlock::Withdrawn
@@ -218,7 +222,7 @@ fn ComputerFeed::submit(
           })
           if body == "" { return Err(ComputerBlock::Withdrawn) }
         } else {
-          let item = if w.closing { link_core::ComputerItem::Closed } else { link_core::ComputerItem::Offer }
+          let item = if w.closing { link_core::ComputerItem::Closed } else { t.offer() }
           body = match computer_box(world, s, item) { Ok(b) => b; Err(_) => return Err(bad) }
         }
       }
@@ -243,6 +247,7 @@ fn ComputerFeed::submit(
 fn ComputerFeed::confirm(self : ComputerFeed, world : World, cfg : RelayConfig, s : ComputerSession, cmd : link_ui::ComputerCmd, point : ComputerPoint) -> Unit {
   let t = s.target
   let mut opened = false
+  let mut refresh = false
   self.change(fn() -> Unit {
     self.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
       if slot.target != Some(t) { return () }
@@ -251,17 +256,28 @@ fn ComputerFeed::confirm(self : ComputerFeed, world : World, cfg : RelayConfig, 
         return ()
       }
       match cmd {
-        link_ui::ComputerCmd::Connect(g, _, _) => {
+        .Connect(g, _, _) | .ConnectTerminal(g, _, _, _) => {
+          if slot.session is Some(_) || computer_target(self.account, cmd) != Some(t) { return () }
           slot.session = Some(ComputerSession::{ ..s, point })
           opened = true
           (self.emit)(link_ui::Ev::Computer(link_ui::ComputerEv::Connected(g, s.expires)))
         }
         link_ui::ComputerCmd::Finish(g, id, ack) => {
+          guard slot.pending is Some(p) && p.id == id && p.step == .Sending else { return () }
           if slot.session is Some(live) && live.point.seq < point.seq {
-            slot.session = Some(ComputerSession::{ ..s, point })
+            slot.session = Some(ComputerSession::{ ..live, point })
           }
           slot.end_request()
           (self.emit)(link_ui::Ev::Computer(link_ui::ComputerEv::Finished(g, id, ack)))
+          // The last screen must be delivered before ending this generation.
+          // No further input may open another instance under its authority.
+          match ack {
+            .Terminal(_, false, _) => slot.terminal_live = true
+            .Terminal(_, true, _) => (self.emit)(slot.stop(.ByMe))
+            .Failed if t.shell is Some(_) => (self.emit)(slot.stop(.Failed))
+            _ => ()
+          }
+          refresh = slot.terminal_dirty
         }
         _ => ()
       }
@@ -269,7 +285,26 @@ fn ComputerFeed::confirm(self : ComputerFeed, world : World, cfg : RelayConfig, 
   })
   if opened {
     let _ = self.desk.wake.try_send(1)
-    // A fast agent may have answered before the POST response reached this thread.
-    let _ = catch_up_channel_from_last_seq_native(world, cfg, t.channel, fn(ev : link_ui::Ev) -> Unit { self.chat(world, ev) }, computer=Some(self))
+    if self.watch(live=true) is Some(w) && w.target == t {
+      let _ = catch_up_channel_from_last_seq_native(world, cfg, t.channel, fn(ev : link_ui::Ev) -> Unit { self.chat(world, ev) }, command_watch=Some(w))
+    }
+  } else if refresh {
+    let receipt = ComputerSession::{ ..s, point }
+    // A read that recovered keys was history only. Allow one fresh
+    // incremental read if this exact notice is still outstanding.
+    if self.read_after_receipt(world, cfg, receipt) {
+      let _ = self.read_after_receipt(world, cfg, receipt)
+    }
   }
+}
+
+fn ComputerFeed::read_after_receipt(self : ComputerFeed, world : World, cfg : RelayConfig, receipt : ComputerSession) -> Bool {
+  guard self.watch(receipt=Some(receipt)) is Some(w) else { return false }
+  if self.invalid(w.target, w.session, clock_now_ms(world)) is Some(why) {
+    self.stop(w.target, why)
+    return false
+  }
+  let chat = fn(ev : link_ui::Ev) -> Unit { self.chat(world, ev) }
+  let _ = catch_up_channel_from_last_seq_native(world, cfg, w.target.channel, chat, command_watch=Some(w))
+  w.proof is Some(proof) && proof.backfill
 }
