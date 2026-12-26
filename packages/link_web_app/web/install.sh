@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs monoid-link 0.1.12, the monoid.link command line, on macOS, Linux and Windows with Git Bash, or brings an older
+# Installs monoid-link 0.1.13, the monoid.link command line, on macOS, Linux and Windows with Git Bash, or brings an older
 # one up to date:
 #   curl -fsS https://monoid.link/install.sh | sh
 #
@@ -7,7 +7,7 @@
 # your PATH already. No sudo, and no setting is changed. If the same program is there, nothing is downloaded.
 set -eu
 
-version=0.1.12
+version=0.1.13
 name=monoid-link
 
 sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d ' ' -f 1; }
@@ -17,16 +17,16 @@ usable() { case ":$PATH:" in *":$1:"*) ;; *) return 1 ;; esac; { [ -d "$1" ] || 
 main() {
   case "$(uname -s) $(uname -m)" in
     "Darwin arm64")
-      file=monoid-link-darwin-arm64 sum=a1f7605fbff708a591f18a9e567199c87a41155b175f86424a89d7b067da3276 ;;
+      file=monoid-link-darwin-arm64 sum=124b4f2f0a64e2d7c6204f635fa307ea01205b8cd8e986b76eb8cc9d542a129a ;;
     "Darwin x86_64")
-      file=monoid-link-darwin-x64 sum=07dfd993dacc546b0bed1796db58160867af931fc405ed19febfaf7a340ee487 ;;
+      file=monoid-link-darwin-x64 sum=d0250288e85558bdc7570d221c56826652949954cf31223a45934d1a10e6d58c ;;
     "Linux aarch64" | "Linux arm64")
-      file=monoid-link-linux-arm64 sum=7a881ac35b86bbc91fb0bc97f50d3f2d2c9d5788d158054da36c771b855044fa ;;
+      file=monoid-link-linux-arm64 sum=c63da5338852f627079c8c0ba5a165767a97069e328f7d20ede03ba66075340d ;;
     "Linux x86_64")
-      file=monoid-link-linux-x64 sum=2efebdd9f016ed2ac23d2a42407268e41c961d45d2e8556058493fca2d566df7 ;;
+      file=monoid-link-linux-x64 sum=26cfac4b0b0ea7cd2cddae388afb8d28e41dd7de05b06434382395da3bf2fe52 ;;
     MINGW* | MSYS*)
       name=monoid-link.exe
-      file=monoid-link-windows-x64.exe sum=e72073740790c972e8cdbfd48535f654af553028c01b664327cfd70574af04c9 ;;
+      file=monoid-link-windows-x64.exe sum=5530aa189c3c1e31a6bc850e1edf003a8f946c98ba1a0aa57ef1a994967bdaab ;;
     *) echo "monoid-link: there is no program for $(uname -s) $(uname -m)." >&2; exit 1 ;;
   esac
 
