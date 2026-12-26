@@ -1588,14 +1588,19 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   };
   list.oncancel = e => { e.preventDefault(); select(state.current); };
   for (const node of [dialog, list]) {
-    node.onclick = e => {
+    // Check the previous click before trackClicks records this one on bubble.
+    node.addEventListener("click", e => {
       if (e.target !== node) return;
       const rect = node.getBoundingClientRect();
       if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+        if (node.className === "confirm" && clicks.repeated(e)) {
+          // A real pointer press moves focus off Cancel before click.
+          return body.querySelector(".choices").lastElementChild.focus();
+        }
         if (node === dialog) dismiss();
         else select(state.current);
       }
-    };
+    }, true);
   }
   mobile.onchange = wide.onchange = draw;
   draw();

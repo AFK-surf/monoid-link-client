@@ -1613,6 +1613,31 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     assert.deepEqual(await commands("RemovePerson"), [["old", "peer"]]);
   });
 
+  await t.test("a repeated tap on the backdrop keeps the new question open", async () => {
+    await mount({ width: 390 });
+    await resume();
+    await tap("#more");
+    // On a phone the menu sits at the bottom, but the question is centred.
+    // The second tap can now land outside it, with a new click count.
+    await run(`
+      const box = document.querySelector(".exit").getBoundingClientRect();
+      window.pressAt = (x, y) => document.elementFromPoint(x, y).dispatchEvent(
+        new PointerEvent("click", { bubbles: true, clientX: x, clientY: y, detail: 1 }));
+      const x = box.x + box.width / 2, y = box.y + box.height / 2;
+      pressAt(x, y);
+      document.activeElement.blur();
+      pressAt(x, y);
+      document.activeElement.blur();
+      pressAt(x, y);
+    `);
+    assert(await visible(".confirm .choices"));
+    assert.deepEqual(await commands("RemovePerson"), []);
+    assert.equal(await read("document.activeElement.textContent"), "取消");
+    await run("pressAt(16, 16)");
+    assert(!await visible("#chat-dialog"));
+    assert.deepEqual(await commands("RemovePerson"), []);
+  });
+
   await t.test("a dismissed answer cannot act on a later confirmation", async () => {
     await mount();
     await resume();
