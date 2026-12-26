@@ -12,7 +12,7 @@ if (location.hash || location.search) {
 
 // Share one fetch with the module. A preload can still cause WebKit to
 // request the core twice. The network error is handled when boot awaits it.
-let request = fetch(new URL("link_web_app.wasm", document.currentScript.src), { credentials: "same-origin" });
+let request = fetch(__LINK_WASM__, { credentials: "same-origin" });
 request.catch(() => {});
 
 const lang = pickShellLang(navigator);

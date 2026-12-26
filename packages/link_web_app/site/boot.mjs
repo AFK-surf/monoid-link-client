@@ -258,7 +258,7 @@ export function mount(pendingHash, request) {
     else panel("");
     let module;
     try {
-      const response = await (request ?? fetch(new URL("link_web_app.wasm", import.meta.url), { credentials: "same-origin", cache: "reload" }));
+      const response = await (request ?? fetch(__LINK_WASM__, { credentials: "same-origin", cache: "reload" }));
       if (!response.ok) throw new Error("download failed");
       module = await (WebAssembly.compileStreaming && response.headers.get("Content-Type") === "application/wasm"
         ? WebAssembly.compileStreaming(response)
