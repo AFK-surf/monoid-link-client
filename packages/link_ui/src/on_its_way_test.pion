@@ -52,11 +52,18 @@ fn iw_pages(see : (ui::Tester, (Ev) -> Unit, signals::Ref[Array[Cmd]], String) -
   }
 }
 
+/// Whether the one on its way says so: under it, or on a phone in what is said of it.
+fn iw_sending(t : ui::Tester, there : Bool, on : String) -> Unit {
+  let mut says = t.find(say_sending()) is Some(_)
+  for s in t.semantics() { if !s.hidden && s.label.contains(say_sending()) { says = true } }
+  if says != there { panic((if there { "not on its way: " } else { "still on its way: " }) + on) }
+}
+
 test "a message on its way says how far it is, and is never said to have failed when nobody knows" {
   iw_pages(fn(t, say, _done, on) -> Unit {
     say(iw_unsent(SendState::Sending))
     ts_must(t, "on-its-way", true, on)
-    ts_must(t, say_sending(), true, on)
+    iw_sending(t, true, on)
     say(iw_unsent(SendState::Unsure))
     ts_must(t, say_maybe_sent(), true, on)
     ts_must(t, say_ask_no_more(), true, on)
@@ -79,7 +86,7 @@ test "with no network one can write and send: it stands there and says that it g
     t.frame(ms=1200.0)
     ts_must(t, "written-offline", true, on)
     ts_must(t, say_sends_when_back(), true, on)
-    ts_must(t, say_sending(), false, on)
+    iw_sending(t, false, on)
     let id = if done.v.length() == 1 { match done.v[0] { Cmd::SendMessage(_, id, "written-offline") => id; _ => "" } } else { "" }
     if id == "" { panic("it did not go to the device, " + on) }
     say(Ev::MessageSendResult(id, "ch-billing", false, false, Notice::NotSent(Why::Offline)))
@@ -100,7 +107,7 @@ test "sending again keeps the first id and words, and forgetting one takes it aw
     if !again { panic("not sent again as it was, " + on) }
     say(iw_unsent(SendState::Unsure))
     // (the device was still at another one: only an end of its own ends it)
-    ts_must(t, say_sending(), true, on)
+    iw_sending(t, true, on)
     say(Ev::MessageSendResult("m-kept", "ch-billing", false, true, Notice::Failed(Why::Slow)))
     iw_tap(t, say_ask_no_more())
     t.frame(ms=1200.0)
@@ -118,6 +125,29 @@ test "one that arrives is there once" {
     let n = iw_count(t, "on-its-way")
     if n != 1 { panic("there \{n} times, " + on) }
     ts_must(t, say_sending(), false, on)
+  })
+}
+
+test "one that goes later than it was written says when it went, and stays where it is" {
+  iw_pages(fn(t, say, _done, on) -> Unit {
+    t.set_utc_offset(0)
+    let like = ts_snapshot(true, None).messages[0]
+    let when = fn(clock : String) -> Bool {
+      for d in t.drawn() { if d.words.ends_with(clock) && d.x > list_wide { return true } }
+      false
+    }
+    let at = fn() -> Array[(Double, Double, Double)] {
+      let out : Array[(Double, Double, Double)] = []
+      for d in t.drawn() { if d.words == "on-its-way" { out.push((d.x, d.y, d.alpha)) } }
+      out
+    }
+    say(iw_unsent(SendState::WaitsForNet))
+    // (on a phone what is mine has no time over it)
+    debug_assert(on == "phone" || (when("15:21") && !when("18:21")), "when it was written, \{on}")
+    let was = at()
+    say(Ev::HydrateMessage(ChatMessage::{ ..like, seq: 9L, body: "on-its-way", sent_at_ms: 1797866500000L + 3L * 3600000L }))
+    debug_assert(on == "phone" || (when("18:21") && !when("15:21")), "when it went, \{on}")
+    debug_assert(was.length() == 1 && at().length() == 1 && at()[0].0 == was[0].0 && at()[0].2 == 1.0, "the same line, \{on}")
   })
 }
 
@@ -161,6 +191,12 @@ test "an old message with the same words is not taken for the one on its way" {
   page.message_came(ChatMessage::{ ..like, seq: 9L, body: "ok", sent_at_ms: 1001L })
   debug_assert(page.told.v.unsent.length() == 0, "step 10")
   debug_assert(page.has_landed(ChatMessage::{ ..like, seq: 9L }) && !page.has_landed(ChatMessage::{ ..like, seq: 8L }), "step 11")
+  debug_assert(!page.has_landed(ChatMessage::{ ..like, channel_id: "ch-other", seq: 9L }), "nor the ninth of another chat")
+  // (and each keeps its own row, as the next one lands)
+  page.send_message("ch-billing", "ok", 1002L)
+  page.message_came(ChatMessage::{ ..like, seq: 10L, body: "ok", sent_at_ms: 1003L })
+  let key = fn(seq : Int64) -> Int64 { page.key_of(ChatMessage::{ ..like, seq }) }
+  debug_assert(key(9L) >= unsent_from && key(10L) > key(9L), "step 12")
 }
 
 test "one pressed for stays on its way till its own end, and a reason of another kind is told by its notice" {
@@ -255,20 +291,21 @@ test "a new chat made while its page was left is not made a second time" {
   let room = signals::ref_new("ch-billing")
   let given = signals::ref_new(0)
   let flow = LinkFlow::{
-    page: page, worker: worker, host: None, sheet: signals::signal(ActiveSheet::None), open: fn(_s) { () }, close: fn() { () },
-    room_now: fn() { room.v }, enter: fn(_c) { () }, copy: fn(_l, _d) { given.v = given.v + 1 }, say: fn(_w) { () }, asker: signals::signal(AiAsker::NewChat),
-    copied: signals::signal(""), fetching: signals::signal(""),
-    pending_link_req: signals::signal(""),
+    page: page, worker: worker, host: Some(LinkPluginHost::{ ..auth_test_host(true, None), on_copy_text: fn(_l) { given.v = given.v + 1 } }), sheet: signals::signal(ActiveSheet::None), open: fn(_s) { () }, close: fn() { () },
+    room_now: fn() { room.v }, enter: fn(_c, _by_link) { () }, say: fn(_w) { () }, asker: signals::signal(AiAsker::NewChat),
+    copied: signals::signal(Copied::Nothing), fetching: signals::signal(""), giving: signals::signal(Copied::Nothing), link_held: signals::ref_new(None), unlinked: signals::signal([]), words_before: signals::signal([]),
+    pending_link_req: signals::signal(""), for_words: signals::signal(false),
     new_chat_card: signals::ref_new(""),
-    ai_prompt: signals::signal(""), ai_prompt_room: signals::signal(""), ai_prompt_link_id: signals::signal(""), ai_prompt_exp_ms: signals::signal(0L), ai_copied: signals::signal(false), ai_share_next: signals::ref_new(true),
+    chats_before: signals::ref_new(None),
+    ai_prompt: signals::signal(""), ai_prompt_room: signals::signal(""), ai_prompt_link_id: signals::signal(""), ai_prompt_exp_ms: signals::signal(0L), ai_prompt_out: signals::signal(false), ai_share_next: signals::ref_new(true),
     clock: None,
-    folds: signals::ref_new([]), begin: fn() { () }, made: fn(_c) { () },
+    folds: signals::ref_new([]), begin: fn() { () }, made: fn(_c, _on_show) { () },
   }
   // (a link asked for once more in an older chat says nothing of the new one)
   flow.fetching.set("ch-old")
   flow.on_link("ch-old", "https://example.com/old")
   debug_assert(flow.asker.untracked() == AiAsker::NewChat, "step 27")
   flow.on_link("ch-new", "https://example.com/new")
-  debug_assert(flow.asker.untracked() == AiAsker::Nobody && given.v == 0, "step 28")
+  debug_assert(flow.asker.untracked() == AiAsker::Room("ch-new") && given.v == 0, "step 28")
   worker.close()
 }
