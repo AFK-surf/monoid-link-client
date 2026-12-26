@@ -8,6 +8,7 @@ const site = new Map([
   ["/", ["text/html; charset=utf-8", "<!doctype html>"]],
   [FILE, [null, "\x7fELF"]],
   ["/install.sh", ["application/x-sh", "#!/bin/sh\n"]],
+  ["/install.ps1", [null, "$version = ''\n"]],
 ]);
 
 function ask(pathname, init) {
@@ -38,18 +39,20 @@ test("a file of the command line comes from the site as it is, and stays for goo
   assert.equal(resp.status, 200);
   assert.equal(await resp.text(), "\x7fELF");
   assert.equal(resp.headers.get("content-type"), "application/octet-stream");
-  assert.match(resp.headers.get("cache-control"), /immutable/);
+  assert.equal(resp.headers.get("cache-control"), "public, max-age=31536000, immutable, no-transform");
   assert.equal(resp.headers.get("x-content-type-options"), "nosniff");
   assert.deepEqual(asked, { assets: [FILE], server: [] });
   assert.equal((await ask(FILE, { method: "HEAD" })).resp.status, 200);
 });
 
 test("the installer is text to read, and is asked for again each time", async () => {
-  const { resp } = await ask("/install.sh");
-  assert.equal(resp.status, 200);
-  assert.equal(resp.headers.get("content-type"), "text/plain; charset=utf-8");
-  assert.match(resp.headers.get("cache-control"), /must-revalidate/);
-  assert.equal((await ask("/install.ps1")).resp.status, 404, "one the site does not have");
+  for (const p of ["/install.sh", "/install.ps1"]) {
+    const { resp } = await ask(p);
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("content-type"), "text/plain; charset=utf-8");
+    assert.equal(resp.headers.get("cache-control"), "public, max-age=0, must-revalidate, no-transform");
+  }
+  assert.equal((await ask("/install.py")).resp.status, 404, "one the site does not have");
 });
 
 test("nothing else under /cli is there, and the server is never asked for it", async () => {

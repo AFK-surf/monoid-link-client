@@ -76,7 +76,7 @@ const MINIFY_JS_FILES = new Set([
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
 const HASHED_FILES = [...INVAR_WEB_FILES, ...APP_HASHED_FILES, "link_web_app.wasm"].sort();
 // Served under their own names. An `install.*` puts the command line of `cli.json` on a computer: it must name the same one.
-const SITE_FILES = ["_headers"];
+const SITE_FILES = ["_headers", "install.ps1", "install.sh"];
 const CLI_RELEASES = "https://github.com/AFK-surf/monoid/releases/download/monoid-link-cli-v";
 const WASM_OPT_FLAGS = [
   "-Oz",
@@ -241,11 +241,17 @@ function readCli() {
   return cli;
 }
 
+/** Each program under its own SHA-256, and no other. */
 function assertInstallsCli(name, cli) {
   const text = fs.readFileSync(path.join(here, "web", name), "utf8");
-  const named = text.match(/\b[0-9a-f]{64}\b/g) ?? [];
-  if (!text.includes(cli.version) || named.length === 0 || !named.every((h) => Object.values(cli.files).includes(h))) {
-    throw new Error(`web/${name} does not install the command line of cli.json (${cli.version})`);
+  const programs = Object.entries(cli.files).filter(([file]) => file !== "SHA256SUMS");
+  const says = name.endsWith(".ps1")
+    ? [`$version = '${cli.version}'`, `$sum = '${cli.files["monoid-link-windows-x64.exe"]}'`]
+    : [`version=${cli.version}`, ...programs.map(([file, sha256]) => `file=${file} sum=${sha256} ;;`)];
+  const lines = text.split("\n").map((l) => l.trim());
+  const missing = says.filter((l) => !lines.includes(l));
+  if (missing.length > 0 || text.match(/\b[0-9a-f]{64}\b/g).length !== says.length - 1) {
+    throw new Error(`web/${name} does not install the command line of cli.json (${cli.version}): ${missing[0] ?? "it names another file"}`);
   }
 }
 
