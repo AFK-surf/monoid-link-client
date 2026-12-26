@@ -1,0 +1,194 @@
+import "json"
+import "link_model"
+
+// Assertions operate on JSON read back from the UI boundary.
+fn capture(page : BrowserPage, ev : link_model::Ev) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  page.tell(ev, fn(s : String) -> Unit {
+    debug_assert(!s.contains("private-value"), "internal field escaped to the page")
+    match json::parse(s) {
+      Ok(value) => out.push(value)
+      Err(_) => panic("invalid event JSON")
+    }
+  })
+  out
+}
+
+fn one(page : BrowserPage, ev : link_model::Ev) -> json::Json {
+  let rows = capture(page, ev)
+  debug_assert(rows.length() == 1, "expected one event")
+  rows[0]
+}
+
+fn arg(e : json::Json, index : Int) -> json::Json {
+  e.get_array("a").unwrap_or([])[index]
+}
+
+fn sample_message(seq : Int64, body : String) -> link_model::ChatMessage {
+  link_model::ChatMessage::{
+    channel_id: "c", seq, epoch_id: 1L, row: 0L, sent_at_ms: 0L,
+    sender_kind: link_model::SenderKind::HumanDevice, speaker_role: link_model::SpeakerRole::MyHuman,
+    who: link_model::Who::myself(), ai: "", note: link_model::ChatNote::Said, body, agent_status_tag: "private-value",
+  }
+}
+
+test "sending through JSON preserves user text and displays only the model's public text" {
+  let page = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  let command = page.command("{\"t\":\"SendMessage\",\"a\":[\"c\",\"r\",\"a\\u202eb\\n👩‍💻\"]}")
+  let (id, req, body) = match command {
+    Some(link_model::Cmd::SendMessage(id, req, body)) => (id, req, body)
+    _ => panic("expected a typed send")
+  }
+  debug_assert(body == "a\u{202e}b\n👩‍💻", "no rewrite of what was sent")
+  let m = sample_message(9007199254740993L, body)
+  let ev = one(page, link_model::Ev::HydrateMessage(m))
+  let row = arg(ev, 0)
+  debug_assert(ev.get_str("t") == Some("HydrateMessage") && row.get_str("channel_id") == Some(id), "same room")
+  debug_assert(row.get_str("seq") == Some("9007199254740993") && row.get_str("row") == Some("0"), "exact decimal")
+  debug_assert(row.get_str("shown_body") == Some("ab\n👩‍💻") && row.get("body") is None, "no bidi control or raw body")
+  debug_assert(row.get_str("author") == Some(m.speaker_in(page.words.lang)) && row.get_bool("mine") == Some(true), "me")
+  debug_assert(row.get_bool("agent") == Some(false) && row.get_str("speaker_role") == Some("MyHuman"), "role")
+  let result = one(page, link_model::Ev::MessageSendResult(req, id, true, false, link_model::Notice::Nothing))
+  debug_assert(arg(result, 0).as_str() == Some("r") && arg(result, 4).as_str() == Some(""), "matched send, no notice")
+}
+
+test "each splice reproduces the shared room order, including moved roster rows and later clock corrections" {
+  let page = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  let display : Array[json::Json] = []
+  let mut expected : Array[link_model::ChatMessage] = []
+  let joined = link_model::ChatMessage::{
+    ..sample_message(3L, "private-value"), row: 2L, note: link_model::ChatNote::PersonIn(link_model::Who::named("Lin")),
+    speaker_role: link_model::SpeakerRole::SystemNote,
+  }
+  for m in [
+    link_model::ChatMessage::{ ..sample_message(1L, "a"), sent_at_ms: 100L },
+    link_model::ChatMessage::{ ..sample_message(3L, "c"), sent_at_ms: 60L },
+    joined,
+    sample_message(4L, "d"),
+    link_model::ChatMessage::{ ..sample_message(2L, "b"), sent_at_ms: 130L },
+    link_model::ChatMessage::{ ..joined, seq: 1L },
+    link_model::ChatMessage::{ ..sample_message(1L, "updated"), sent_at_ms: 170L },
+    link_model::ChatMessage::{ ..joined, seq: 4L },
+    link_model::ChatMessage::{ ..joined, seq: 4L, row: 3L },
+    link_model::ChatMessage::{ ..sample_message(5L, "e"), sent_at_ms: 10L },
+  ] {
+    expected = link_model::merge_messages_ordered(expected, [m])
+    for item in capture(page, link_model::Ev::HydrateMessage(m)) {
+      let row = arg(item, 0)
+      let old = row.get_i64("previous").unwrap_or(-2L).to_int()
+      debug_assert(old >= -1 && old < display.length(), "index before splice")
+      if old >= 0 { let _ = display.remove(old) }
+      display.insert(row.get_i64("position").unwrap_or(-1L).to_int(), row)
+    }
+    debug_assert(display.length() == expected.length(), "one copy of every row")
+    for i, ref_row in expected {
+      let shown = display[i]
+      debug_assert(shown.get_str("seq") == Some(ref_row.seq.to_string()) && shown.get_str("row") == Some(ref_row.row.to_string()), "order")
+      debug_assert(shown.get_str("shown_body") == Some(ref_row.shown_in(page.words.lang)), "body or roster change")
+      debug_assert(shown.get_str("sent_at_ms") == Some(ref_row.sent_at_ms.to_string()), "monotone times")
+      if ref_row.row > 0L { debug_assert(shown.get_bool("mine") == Some(false), "attributed to the person who joined") }
+    }
+  }
+  let skewed = link_model::ChatMessage::{ ..sample_message(2L, "b"), sent_at_ms: 130L }
+  debug_assert(capture(page, link_model::Ev::HydrateMessage(skewed)).is_empty(), "clamped clock replay")
+  let other = link_model::ChatMessage::{ ..sample_message(1L, "elsewhere"), channel_id: "other" }
+  debug_assert(arg(one(page, link_model::Ev::HydrateMessage(other)), 0).get_i64("position") == Some(0L), "rooms are independent")
+  let _ = one(page, link_model::Ev::LocalChatsCleared)
+  debug_assert(arg(one(page, link_model::Ev::HydrateMessage(joined)), 0).get_i64("previous") == Some(-1L), "history cleared")
+}
+
+test "only the intended clipboard and invitation paths can carry copy payloads" {
+  let page = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  for ev in [
+    link_model::Ev::OneTimeRecoveryCode("private-value"),
+    link_model::Ev::MonoidIdentityChallenge(1, "private-value", "private-value"),
+    link_model::Ev::LinkPreview(1, link_model::Ev::CopyToClipboard("private-value")),
+    link_model::Ev::LinkPreview(1, link_model::Ev::LocalChatsCleared),
+  ] { debug_assert(capture(page, ev).length() == 0, "not a browser display event") }
+  let _ = one(page, link_model::Ev::HydrateAccount("private-value", "private-value", 12L, true, true))
+  let _ = one(page, link_model::Ev::HydrateProfile("private-value", "Maya"))
+  let warning = one(page, link_model::Ev::RoomDoubted("c", link_model::RoomDoubt::{ peer: true, order: true }, false, "private-value"))
+  debug_assert(arg(warning, 3).as_str().unwrap_or("") != "", "safe, useful warning")
+  let error = link_model::Notice::Unlisted("private-value")
+  let nested = one(page, link_model::Ev::LinkPreview(7, link_model::Ev::StatusNotice(error)))
+  debug_assert(arg(nested, 0).as_i64() == Some(7L), "preview id stays an integer")
+  debug_assert(arg(arg(nested, 1), 0).as_str() == Some(link_model::Why::Again.words_in(page.words.lang)), "generic localized notice")
+  let _ = one(page, link_model::Ev::AiStepChanged(link_model::AiStep::NotReady(error)))
+  let card = link_model::LinkFrom::{ channel_id: "c", name: "Me", ai: "helper", task: "Hello" }
+  let opened = one(page, link_model::Ev::LinkPreview(8, link_model::Ev::LinkOpened(card)))
+  debug_assert(arg(arg(opened, 1), 0).get_str("name") == Some(""), "no impersonation")
+  let copy = one(page, link_model::Ev::CopyToClipboard("copy me"))
+  debug_assert(arg(copy, 0).as_str() == Some("copy me"), "dedicated clipboard")
+  let words = arg(one(page, link_model::Ev::AiStepChanged(link_model::AiStep::Elsewhere("task", "example join", "l", 9L))), 0)
+  debug_assert(arg(words, 1).as_str() == Some(link_model::say_copy_ai_prompt(page.words.lang, "example join")), "complete prompt once")
+  debug_assert(!words.get_str("text").unwrap_or("").contains("example join"), "copy text is not status text")
+}
+
+test "force clearing requires a matching failure and is consumed only once" {
+  let page = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  let force = "{\"t\":\"ClearLocalChats\",\"a\":[true]}"
+  debug_assert(page.command(force) is None, "cannot skip leaving")
+  debug_assert(page.command("{\"t\":\"ClearLocalChats\",\"a\":[false]}") is Some(link_model::Cmd::ClearLocalChats(false)), "first attempt")
+  let failed = one(page, link_model::Ev::ClearChatsFailed(link_model::Notice::ClearChatsNotLeft(2, link_model::Why::Slow)))
+  debug_assert(failed.get_bool("can_force") == Some(true) && failed.get_bool("retry_force") == Some(false), "separate local action")
+  debug_assert(page.command(force) is Some(link_model::Cmd::ClearLocalChats(true)) && page.command(force) is None, "consumed")
+  let partial = one(page, link_model::Ev::ClearChatsFailed(link_model::Notice::NotWiped))
+  debug_assert(partial.get_bool("retry_force") == Some(true) && partial.get_bool("can_force") == Some(false), "retry local only")
+  let _ = one(page, link_model::Ev::LocalChatsCleared)
+  debug_assert(page.command(force) is None, "reset")
+  let _ = one(page, link_model::Ev::ClearChatsFailed(link_model::Notice::Unlisted("private-value")))
+  debug_assert(page.command(force) is None, "unknown failure never authorizes force")
+}
+
+test "visible splices match the app across unread runs, joins before speech, late messages and replays" {
+  let page = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  let display : Array[json::Json] = []
+  let mut all : Array[link_model::ChatMessage] = []
+  let unread = link_model::ChatMessage::{
+    ..sample_message(4L, "private-value"), note: link_model::ChatNote::Unread(1), speaker_role: link_model::SpeakerRole::SystemNote,
+  }
+  let waiting = link_model::ChatMessage::{ ..unread, seq: 8L, note: link_model::ChatNote::WaitingOtherDevice }
+  let person = link_model::Who::named("Maya")
+  let joined = link_model::ChatMessage::{ ..unread, seq: 3L, row: 1L, note: link_model::ChatNote::PersonIn(person) }
+  let talking = link_model::ChatMessage::{ ..sample_message(2L, "hello"), sent_at_ms: 10L }
+  for m in [
+    joined, link_model::ChatMessage::{ ..joined, row: 2L, note: link_model::ChatNote::AiIn(person, "Helper") },
+    unread, link_model::ChatMessage::{ ..unread, seq: 5L }, link_model::ChatMessage::{ ..unread, seq: 7L },
+    waiting, link_model::ChatMessage::{ ..waiting, seq: 9L },
+    talking, sample_message(6L, "late"), sample_message(5L, "now readable"),
+    link_model::ChatMessage::{ ..joined, seq: 1L }, link_model::ChatMessage::{ ..unread, seq: 6L },
+    sample_message(8L, "recovered"), sample_message(9L, "recovered too"),
+  ] {
+    let ev = link_model::Ev::HydrateMessage(m)
+    for event in capture(page, ev) {
+      let row = arg(event, 0)
+      let at = row.get_i64("previous").unwrap_or(-2L).to_int()
+      if at >= 0 { let _ = display.remove(at) }
+      display.insert(row.get_i64("position").unwrap_or(-1L).to_int(), row)
+    }
+    debug_assert(capture(page, ev).is_empty(), "exact replay needs no splice")
+    all = link_model::merge_messages_ordered(all, [m])
+    let snapshot = link_model::UiSnapshot::{ ..link_model::empty_live_snapshot("", "web", ""), messages: all }
+    let expected = link_model::said_rows(link_model::room_messages(snapshot, "c"), 0L, 0, 0L)
+    let mut n = 0
+    for row in display {
+      if row.get_bool("visible") == Some(false) { continue }
+      debug_assert(n < expected.length(), "no extra visible rows")
+      let shown = expected[n].m
+      debug_assert(row.get_str("seq") == Some(shown.seq.to_string()) && row.get_str("row") == Some(shown.row.to_string()), "visible order")
+      debug_assert(row.get_str("shown_body") == Some(shown.shown_in(page.words.lang)), "readable or counted note")
+      n += 1
+    }
+    debug_assert(n == expected.length() && display.length() == all.length(), "visible and retained counts")
+  }
+}
+
+test "the invitation works even when the AI runs on a different platform" {
+  let page = BrowserPage::new(link_model::Lang::En, link_model::OpenedIn::Browser)
+  let step = link_model::AiStep::Elsewhere("", "example join", "l", 42L)
+  let invite = arg(one(page, link_model::Ev::AiStepChanged(step)), 0)
+  let prompt = arg(invite, 1).as_str().unwrap_or("")
+  debug_assert(prompt.split("\n").length() == 3)
+  debug_assert(prompt.contains("install.sh") && prompt.contains("install.ps1"))
+  debug_assert(prompt == link_model::say_copy_ai_prompt(page.words.lang, "example join"))
+}

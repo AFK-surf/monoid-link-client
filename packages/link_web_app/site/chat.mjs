@@ -1,0 +1,955 @@
+import { mountMessages } from "./messages.mjs";
+import { chatWords } from "./chat-words.mjs";
+import { ended, liveLinks, peerName, putMessage, room, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
+
+function element(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+
+function button(text, click, cls) {
+  const b = element("button", text, cls);
+  b.onclick = click;
+  return b;
+}
+
+function label(button, value) {
+  button.setAttribute("aria-label", value);
+  button.title = value;
+}
+
+function setText(node, value) {
+  if (node.textContent !== value) node.textContent = value;
+}
+
+function invitation(text) {
+  if (/\s/.test(text)) return false;
+  try {
+    const url = new URL(text);
+    return (url.origin === "https://monoid.link" || url.origin === location.origin)
+      && url.pathname === "/join" && !url.search && !url.username && !url.password && url.hash.length > 1;
+  } catch { return false; }
+}
+
+export function mountChat({ root, composer, lang, send, copy, joining = false, safari = false }) {
+  const w = chatWords(lang);
+  const byId = id => root.querySelector("#" + id);
+  const mobile = matchMedia("(max-width: 767px)");
+  const wide = matchMedia("(min-width: 1000px)");
+  const compact = matchMedia("(max-width: 767px) and (max-height: 629px)");
+  const sizesItself = CSS.supports("field-sizing", "content");
+  const dialog = byId("chat-dialog"), body = byId("dialog-body"), list = byId("chat-list");
+  const pane = byId("messages"), title = byId("chat-title"), sample = byId("sample");
+  const intro = byId("intro"), setup = byId("setup");
+  const invite = byId("invite"), ai = byId("copy-ai"), split = byId("split"), submit = byId("send");
+  const badge = activityDot();
+  byId("history").append(badge);
+  const messages = mountMessages({ root: pane, lang, send: pendingAction, copy, words: w });
+  const state = {
+    mode: "starting", rooms: new Map(), fresh: room(), hasRooms: false, joining, preview: 0,
+    seq: 0, name: "", readyRoom: "", up: "", doubts: new Set(), activity: new Set(), composing: false, receipt: false,
+  };
+  state.current = state.fresh;
+  for (const node of root.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
+  function exampleWords() {
+    for (const node of intro.querySelectorAll("p")) {
+      setText(node, w[node.dataset.word + (compact.matches ? "Short" : "")]);
+    }
+  }
+  compact.onchange = exampleWords;
+  exampleWords();
+  composer.setAttribute("aria-label", w.message);
+  label(submit, w.send);
+  label(byId("new-chat"), w.newChat);
+  label(byId("more"), w.more);
+  label(byId("dialog-close"), w.close);
+  label(byId("list-close"), w.close);
+  title.querySelector("i").setAttribute("aria-label", w.online);
+
+  function activityDot() {
+    const dot = element("i", "", "activity");
+    dot.setAttribute("role", "status");
+    dot.setAttribute("aria-label", w.activity);
+    dot.hidden = true;
+    return dot;
+  }
+
+  function get(id) {
+    if (!state.rooms.has(id)) state.rooms.set(id, room(id));
+    return state.rooms.get(id);
+  }
+
+  function command(t, ...a) {
+    return state.mode === "ready" && send({ t, a }) !== false;
+  }
+
+  function request() {
+    return "m-" + Date.now() + "-" + ++state.seq;
+  }
+
+  function tell(text, receipt = false) {
+    const note = byId("chat-note");
+    setText(note, text);
+    note.hidden = !text || (receipt && !mobile.matches);
+    if (receipt !== state.receipt) {
+      state.receipt = receipt;
+      schedule();
+    }
+    clearTimeout(state.timer);
+    if (text) state.timer = setTimeout(() => tell(""), 3500);
+  }
+
+  function schedule() {
+    if (state.frame || state.mode !== "ready") return;
+    state.frame = requestAnimationFrame(() => { state.frame = 0; draw(); });
+  }
+
+  function online(r) {
+    return !state.offline && state.ws !== false && !ended(r) && !!r.channel?.peer_user_id && r.here.includes(r.channel.peer_user_id);
+  }
+
+  function reportChat() {
+    const id = state.joining || (list.open && mobile.matches) ? "" : state.current.id;
+    if (id !== state.up && command("ChatUp", id)) state.up = id;
+  }
+
+  // The editor is never re-mounted, not even when the new card gets its id.
+  function select(next) {
+    const r = state.current;
+    if (r !== next) {
+      r.draft = [composer.value, composer.selectionStart, composer.selectionEnd, composer.selectionDirection];
+      const [text, start, end, direction] = next.draft || ["", 0, 0, "none"];
+      composer.value = text;
+      state.width = 0;
+      composer.setSelectionRange(start, end, direction);
+      next.draft = null;
+      state.current = next;
+      state.clip = null;
+      tell("");
+    }
+    list.close();
+    draw();
+    if (!mobile.matches && writable(next) && !dialog.open) composer.focus({ preventScroll: true });
+  }
+
+  function input(changed = false) {
+    submit.disabled = !composer.value.trim() || !writable(state.current) || state.composing || state.clearing;
+    if (!sizesItself && composer.clientWidth && (changed || state.width !== composer.clientWidth)) {
+      state.width = composer.clientWidth;
+      composer.rows = 1;
+      const css = getComputedStyle(composer);
+      const height = composer.scrollHeight - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom);
+      composer.rows = Math.max(1, Math.round(height / parseFloat(css.lineHeight)));
+    }
+  }
+
+  function compose() {
+    const r = state.current;
+    const text = composer.value.trim();
+    if (!text || !writable(r) || state.composing || state.clearing || dialog.open || list.open || state.mode === "blocked") return;
+    if (invitation(text)) {
+      composer.value = "";
+      input(true);
+      preview(text);
+      return;
+    }
+    const item = { channel_id: r.id || "new-chat", req_id: request(), shown_body: text, at_ms: String(Date.now()),
+      state: { t: "Sending", a: [], text: "" }, local: true, can_retry: false, can_discard: false };
+    r.unsent.push(item);
+    composer.value = "";
+    input(true);
+    if (state.mode === "ready") {
+      if (r.id) deliver(r, item);
+      else start();
+    }
+    draw();
+    messages.latest();
+    composer.focus({ preventScroll: true });
+  }
+
+  function failed(item, why) {
+    item.state = { t: "NotSent", text: why || w.tryAgain, a: [] };
+    item.can_retry = item.can_discard = true;
+  }
+
+  function deliver(r, item) {
+    item.channel_id = r.id;
+    if (!writable(r) || !command("SendMessage", r.id, item.req_id, item.shown_body)) failed(item, w.blocked);
+  }
+
+  function pendingAction({ t, a: [id, key] }) {
+    const r = state.current;
+    if (id !== (r.id || "new-chat") || state.mode === "blocked" || state.clearing) return;
+    const item = r.unsent.find(m => m.req_id === key);
+    if (!item || !(t === "DiscardPendingSend" && item.can_discard || t === "SendAgain" && item.can_retry)) return;
+    if (!item.local) command(t, r.id, key);
+    else if (t === "DiscardPendingSend") r.unsent.splice(r.unsent.indexOf(item), 1);
+    else if (writable(r) && state.mode === "ready") {
+      item.state = { t: "Sending", text: "", a: [] };
+      item.held = item.can_retry = item.can_discard = false;
+      if (r.id) deliver(r, item);
+      else start();
+    }
+    draw();
+  }
+
+  // A new chat has one card and one in-flight request, whether the first
+  // press was Enter, Copy link or Copy for my AI. Only its own reply can bind it.
+  function start() {
+    const r = state.fresh;
+    if (r.making || state.mode !== "ready" || state.joining) return;
+    r.firstAI = !state.hasRooms && state.clip?.ai;
+    r.card ??= request();
+    r.making = request();
+    const first = r.unsent.find(m => !m.held);
+    if (!command("StartChatLinkOnly", first?.shown_body || "", r.making, r.card)) hold();
+  }
+
+  // An explicit retry of one blind entry authorizes only that entry. Later
+  // presses, even a new invitation, must never pick these up as a task.
+  function hold() {
+    for (const m of state.fresh.unsent) m.held = true;
+    state.fresh.card = null;
+    startFailed(w.blocked);
+  }
+
+  function startFailed(why) {
+    const r = state.fresh;
+    r.making = null;
+    for (const m of r.unsent) failed(m, m.held ? w.blocked : why);
+    if (state.clip?.room === r) {
+      if (state.clip.ai) r.aiError = why || w.tryAgain;
+      state.clip = null;
+      tell(why);
+    }
+  }
+
+  function made(key, id, link) {
+    const card = state.fresh;
+    if (!key || key !== card.making || !id || state.mode !== "ready") return;
+    const r = get(id);
+    r.firstAI = card.firstAI;
+    state.fresh = room();
+    if (state.current === card) state.current = r;
+    else r.draft = card.draft;
+    for (const item of card.unsent) {
+      if (item.held) state.fresh.unsent.push(item);
+      else {
+        r.unsent.push(item);
+        deliver(r, item);
+      }
+    }
+    if (state.clip?.room !== card || state.joining) return;
+    state.clip.room = r;
+    if (state.clip.ai) requestAI(r);
+    else give(r, link, "LinkOf", id);
+  }
+
+  function want(ai) {
+    const r = state.current;
+    if (!writable(r) || state.joining || state.mode === "blocked" || state.clearing || state.clip) return;
+    if (state.receipt) tell("");
+    state.clip = { room: r, ai };
+    if (!r.id) start();
+    else if (ai) requestAI(r);
+    else if (!command("LinkAgain", r.id)) state.clip = null;
+    draw();
+  }
+
+  function requestAI(r) {
+    r.aiError = "";
+    if (r.words?.prompt) give(r, r.words.prompt, "WordsOf", r.words.id);
+    else if (!command("BringMyAi", r.id, true)) state.clip = null;
+  }
+
+  async function give(r, text, kind, id) {
+    const intent = state.clip;
+    if (intent?.room !== r || intent.ai !== (kind === "WordsOf")) return;
+    const ok = text && state.mode === "ready" && !state.joining && !dialog.open && !list.open
+      && r === state.current && writable(r) && (intent.ai || waiting(r))
+      && await copy(text).catch(() => false);
+    if (intent !== state.clip) return;
+    state.clip = null;
+    if (ok) {
+      command("GaveOut", { t: kind, a: [id] });
+      if (kind === "LinkOf") { r.given = true; tell(w.sent, true); }
+      else if (r.words) r.words.copied = true;
+    } else tell(w.copyFailed);
+    schedule();
+  }
+
+  function showStart(r, mine) {
+    const alone = waiting(r);
+    byId("chat-foot").classList.toggle("solo", alone);
+    const start = alone && !r.unsent.length && !r.messages.length;
+    sample.hidden = !start;
+    pane.hidden = start;
+    if (!start) return;
+    const agent = mine.find(l => r.aiNow.get(l.link_id) !== "Away");
+    // Only a first, silent AI invitation belongs to the intro. Copying
+    // instructions in a restored room must not take away its navigation.
+    const first = !state.hasRooms || (r.firstAI && !r.given && !agent &&
+      (r.words || state.clip?.ai) && state.rooms.size === 1);
+    intro.hidden = !first;
+    setup.hidden = !!first;
+    if (first) return;
+    setText(setup.firstElementChild, r.given ? w.waitPeer : agent ? w.inviteNext : r.id ? w.connect : w.headline);
+    setText(setup.lastElementChild, agent ? w.myAI.replace("{}", () => agent.agent_label || "AI") + " · " + w.joined : "");
+  }
+
+  function draw() {
+    if (state.mode === "blocked") return;
+    const r = state.current;
+    const links = liveLinks(r);
+    const mine = links.filter(l => l.owner_is_me), theirs = links.find(l => !l.owner_is_me);
+    const peer = peerName(r, w);
+    const dual = r.agents > 0 && r.humans > 0 && !waiting(r);
+    const canSplit = dual && wide.matches;
+    const on = online(r);
+    const open = writable(r);
+    showStart(r, mine);
+    const history = state.mode === "ready" && state.hasRooms && (sample.hidden || intro.hidden);
+    byId("brand").hidden = history;
+    byId("history").hidden = !history;
+    label(byId("history"), mobile.matches ? w.back : w.history);
+    badge.hidden = !state.activity.size;
+    byId("new-chat").hidden = !history;
+    byId("more").hidden = !r.channel || !history;
+    split.hidden = mobile.matches ? !r.humans : !dual;
+    if (canSplit) split.setAttribute("aria-pressed", String(r.sides));
+    else split.removeAttribute("aria-pressed");
+    label(split, canSplit ? (r.sides ? w.hideSides : w.showSides) : (mobile.matches ? w.showBoth : w.both));
+    if (wide.matches || split.hidden) state.people?.close();
+    title.hidden = !r.id || waiting(r);
+    title.classList.toggle("divided", canSplit && r.sides);
+    const pair = mine[0] && theirs;
+    setText(title.firstElementChild, (pair ? mine[0].agent_label : peer) || "AI");
+    setText(title.querySelector("span:last-of-type"), pair ? theirs.agent_label || "AI" : "");
+    title.querySelector("svg").toggleAttribute("hidden", !pair);
+    title.querySelector("i").hidden = !on;
+    showActions(r, open, mine);
+    byId("compose").hidden = !open;
+    composer.placeholder = !r.id && !r.unsent.length ? w.draft : w.note;
+    showHelp(r, mine);
+    input();
+    if (!pane.hidden) messages.show({ id: r.id || "new-chat", messages: r.messages, unsent: r.unsent,
+      me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides });
+    if (list.open) fillList();
+    if (state.mode === "ready") {
+      historyLevel();
+      reportChat();
+    }
+  }
+
+  function showActions(r, open, mine) {
+    const actions = byId("ai-actions");
+    const inline = !mobile.matches && !waiting(r);
+    const receipt = !mobile.matches && waiting(r) && state.receipt;
+    if (state.receipt) byId("chat-note").hidden = !mobile.matches;
+    invite.hidden = !waiting(r) || !open;
+    // A room can arrive between pointerdown and click. Keep the same text
+    // and the same rightmost button until we actually finish copying.
+    setText(invite.lastElementChild, mobile.matches ? w.copyAgain : receipt && mine.length ? w.sent : w.linkOut);
+    invite.classList.toggle("given", !!r.given);
+    invite.setAttribute("aria-label", r.given ? w.linkOut : w.invite);
+    const busy = state.clip?.room === r;
+    invite.disabled = !!busy;
+    const coming = [...r.links.values()].some(l => l.owner_is_me && l.state === "PendingAdmit");
+    actions.hidden = !open || !!mine.length;
+    actions.classList.toggle("invited", !!receipt);
+    ai.hidden = coming;
+    ai.disabled = !!busy;
+    const action = busy && state.clip.ai ? w.preparing : r.words?.copied ? w.copyAgain : r.aiError ? w.tryAgain : w.ai;
+    const prompt = receipt ? w.connectMine : inline ? w.ai : w.copyAI;
+    setText(ai.lastElementChild, action === w.ai ? prompt : action);
+    ai.setAttribute("aria-label", action);
+    const hint = coming || r.words && !r.words.prompt ? w.pending : r.words?.copied ? w.copied : inline ? w.pasteShort : w.paste;
+    setText(byId("ai-hint"), receipt ? w.linkCopied : r.aiError || r.aiWait?.text || hint);
+  }
+
+  function showHelp(r, mine) {
+    const area = byId("chat-help");
+    const reconnecting = r.id && (state.offline || state.ws === false);
+    const away = mine.length && !reconnecting && mine.every(l => r.aiNow.get(l.link_id) === "Away") && mine[0];
+    const warning = r.doubt?.peer || state.doubts.has(r.channel?.peer_user_id)
+      ? w.peerWarning.replace("{}", () => peerName(r, w)) : r.doubt?.order ? w.orderWarning : "";
+    const text = ended(r) ? r.channel.over.text || w.ended : r.undone?.text || (r.out && w.outOfReach) || warning
+      || (reconnecting && w.reconnecting) || (away && w.away.replace("{}", () => away.agent_label || "AI"))
+      || (waiting(r) && (r.unsent.length || r.messages.length) ? w.later : "");
+    const action = ended(r) ? null : r.undone ? button(w.retry, () => command("GoOn", r.id))
+      : away ? button(w.recall, () => recall(r, away.link_id)) : null;
+    area.hidden = !text && !action;
+    const key = [r.id, text, action?.textContent, away?.link_id].join("\n");
+    if (state.help !== key) {
+      state.help = key;
+      area.replaceChildren(text);
+      if (action) area.append(action);
+    }
+  }
+
+  async function recall(r, id) {
+    const current = r.links.get(id);
+    if (state.mode !== "ready" || state.offline || state.ws === false || r !== state.current || !writable(r) ||
+        !current?.owner_is_me || current.state !== "Connected" || r.aiNow.get(id) !== "Away") return;
+    if (!current.number) return want(true);
+    if (!current.call_back) return;
+    const ok = await copy(current.call_back).catch(() => false);
+    if (state.mode === "ready" && r === state.current) tell(ok ? w.copied : w.copyFailed);
+  }
+
+  // Navigation state is just depth. There are no room ids, drafts or links in
+  // the address, browser history or Web Storage.
+  function depth() {
+    return Number(mobile.matches && !list.open && !byId("history").hidden) + Number(dialog.open || !!state.people?.open);
+  }
+
+  function historyLevel() {
+    if (!mobile.matches || state.mode !== "ready" || state.traversing || location.hash) return;
+    const at = history.state?.mlChat || 0, next = depth();
+    for (let n = at + 1; n <= next; n++) history.pushState({ mlChat: n }, "");
+    if (next < at) {
+      state.traversing = true;
+      history.go(next - at);
+    }
+  }
+
+  window.addEventListener("popstate", event => {
+    if (location.hash || state.mode !== "ready") return;
+    const layer = event.state?.mlChat || 0;
+    if (state.traversing) state.traversing = false;
+    else if (mobile.matches && !state.clearing) {
+      if (state.people?.open) state.people.close();
+      else if (dialog.open) closePanel();
+      if (layer === 0 && !byId("history").hidden) showList();
+      else if (layer === 1 && list.open) list.close();
+    }
+    draw();
+  });
+
+  function showPeople() {
+    messages.people();
+    const sheet = pane.querySelector("dialog[open]");
+    if (!sheet) return;
+    state.people = sheet;
+    sheet.addEventListener("close", () => {
+      if (sheet === state.people && !sheet.open) {
+        state.people = null;
+        historyLevel();
+      }
+    }, { once: true });
+    historyLevel();
+  }
+
+  function showList() {
+    state.clip = null;
+    fillList();
+    if (!list.open) list.showModal();
+    historyLevel();
+    reportChat();
+  }
+
+  function fillList() {
+    setText(byId("profile"), state.name || w.me);
+    const rows = byId("rooms");
+    // Keep the row under a finger still until the native click finishes.
+    if (rows.matches(":active")) return;
+    const all = [...state.rooms.values()].filter(r => r.channel);
+    const when = r => Number(r.unsent.at(-1)?.at_ms || r.messages.at(-1)?.sent_at_ms || 0) || Infinity;
+    all.sort((a, b) => Number(ended(a)) - Number(ended(b)) || when(b) - when(a));
+    for (const [i, r] of all.entries()) {
+      if (!r.row) {
+        r.row = button("", () => select(r));
+        const dot = element("i", "", "online");
+        dot.setAttribute("aria-label", w.online);
+        r.row.append(element("span"), dot, activityDot(), element("small"));
+      }
+      const name = roomName(r, w);
+      const last = r.unsent.at(-1)?.shown_body || r.messages.at(-1)?.shown_body || "";
+      const hint = ended(r) ? r.channel.over.text || w.ended : last !== name ? last : "";
+      r.row.toggleAttribute("aria-current", state.current === r);
+      r.row.setAttribute("aria-label", name);
+      setText(r.row.firstElementChild, name);
+      r.row.children[1].hidden = !online(r);
+      r.row.children[2].hidden = !state.activity.has(r.id);
+      setText(r.row.lastElementChild, hint || (waiting(r) ? w.waiting : peerName(r, w)));
+      if (rows.children[i] !== r.row) rows.insertBefore(r.row, rows.children[i] || null);
+    }
+  }
+
+  function panel(title, ...children) {
+    state.clip = null;
+    state.people?.close();
+    dialog.className = "";
+    byId("dialog-title").removeAttribute("aria-label");
+    setText(byId("dialog-title"), title);
+    body.replaceChildren(...children);
+    if (!dialog.open) dialog.showModal();
+    historyLevel();
+  }
+
+  function closePanel() {
+    state.joining = false;
+    state.preview = 0;
+    state.from = state.into = state.linkError = state.paste = state.enter = null;
+    dialog.close();
+    body.replaceChildren();
+  }
+
+  function dismiss() {
+    if (state.clearing) return;
+    closePanel();
+    draw();
+  }
+
+  function confirm(title, name, detail, yes, action) {
+    const choices = element("div", "", "choices");
+    choices.append(button(yes, action, "danger"), button(w.cancel, dismiss));
+    panel(title, element("strong", name), element("p", detail), choices);
+    choices.lastChild.focus();
+  }
+
+  function menu() {
+    const r = state.current;
+    const buttons = [];
+    if (r.channel) {
+      const act = (t, ...args) => {
+        if (state.current === r && !state.clearing) command(t, r.id, ...args);
+        dismiss();
+      };
+      for (const link of r.links.values()) {
+        if (!link.may_remove) continue;
+        const name = link.agent_label || "AI";
+        const disconnect = replace => {
+          const current = r.links.get(link.link_id);
+          if (!current?.may_remove || current.state !== link.state) return dismiss();
+          if (replace) r.replacing = link.link_id;
+          act("DisconnectLink", link.link_id);
+        };
+        if (link.owner_is_me && link.state === "Connected") {
+          buttons.push(button(w.change, () => confirm(w.change, name, w.removeAI, w.change, () => disconnect(true))));
+        }
+        buttons.push(button(w.remove + " " + name, () =>
+          confirm(w.removeWhat, name, w.removeAI, w.remove, () => disconnect(false)), "danger"));
+      }
+      if (r.channel.may_remove) {
+        const id = r.channel.peer_user_id;
+        buttons.push(button(w.end, () => confirm(w.confirmEnd, peerName(r, w), w.removePerson, w.end, () => {
+          if (r.channel.may_remove && r.channel.peer_user_id === id) act("RemovePerson", id);
+          else dismiss();
+        }), "danger"));
+      }
+      if (r.channel.may_leave) buttons.push(button(w.leaveChat, () =>
+        confirm(w.confirmLeave, roomName(r, w), w.leaveDetail, w.leave, () => {
+          if (r.channel.may_leave) act("LeaveChat");
+          else dismiss();
+        }), "danger"));
+    }
+    panel(w.more, button(state.name || w.me, profile), ...buttons);
+  }
+
+  function profile() {
+    const field = element("input");
+    field.autocomplete = "off";
+    field.value = state.name;
+    field.placeholder = w.optional;
+    field.setAttribute("aria-label", w.name);
+    const save = button(w.save, () => {
+      if (save.disabled) return;
+      save.disabled = true;
+      state.save = save;
+      if (!command("SetDisplayName", field.value)) save.disabled = false;
+    }, "primary");
+    field.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) save.click(); };
+    panel(w.name, field, element("p", w.visible, "hint"), save,
+      button(w.privacy, () => panel(w.privacy, ...[safari ? w.safari : w.local, w.guestKeep, w.e2e, w.metadata, w.server]
+        .map(text => element("p", text)))));
+    if (state.rooms.size || state.name) body.append(button(w.clearDevice, () => {
+      let n = state.fresh.unsent.length;
+      for (const r of state.rooms.values()) n += r.unsent.length;
+      confirm(w.confirmClear, "", n ? w.clearUnsent.replace("{}", n) : w.clearDetail, w.clear, () => clear(false));
+    }, "danger"));
+    field.focus();
+    field.select();
+  }
+
+  function clear(force) {
+    if (state.clearing || state.mode !== "ready") return;
+    state.clearing = true;
+    panel(w.clearing);
+    byId("dialog-close").disabled = true;
+    if (!command("ClearLocalChats", force)) {
+      state.clearing = false;
+      byId("dialog-close").disabled = false;
+      dismiss();
+    }
+  }
+
+  function cleared() {
+    state.clearing = false;
+    byId("dialog-close").disabled = false;
+    closePanel();
+    list.close();
+    messages.clear();
+    state.rooms.clear();
+    state.hasRooms = false;
+    state.current = state.fresh = room();
+    state.name = state.up = state.readyRoom = "";
+    state.ws = undefined;
+    state.doubts.clear();
+    state.activity.clear();
+    state.clip = null;
+    composer.value = "";
+    state.width = 0;
+    byId("rooms").replaceChildren();
+    draw();
+    tell(w.cleared);
+    if (!mobile.matches) composer.focus();
+  }
+
+  function opening() {
+    if (state.fresh.making) hold();
+    state.joining = true;
+    state.preview = 0;
+    state.from = state.into = state.linkError = state.paste = state.enter = null;
+    state.guest = false;
+    state.clip = null;
+    if (state.mode === "ready") {
+      panel(w.opening);
+      reportChat();
+    }
+  }
+
+  function preview(text) {
+    opening();
+    state.preview = ++state.seq;
+    if (state.mode === "ready") command("PreviewLink", state.preview, text);
+    else state.paste = text;
+  }
+
+  function invitationPage(from) {
+    state.joining = true;
+    state.from = from;
+    const offer = element("section");
+    offer.id = "offer";
+    if (from.task) {
+      const bubble = element("details");
+      const summary = element("summary", from.task);
+      summary.append(element("span", null, "msg-surface"));
+      bubble.append(summary);
+      offer.append(bubble);
+    }
+    if (from.ai) {
+      const prefix = from.name ? w.theirAI.replace("{}", () => from.name) : "";
+      offer.append(element("small", prefix + from.ai));
+    }
+    const enter = button("", () => {
+      if (from !== state.from || enter.disabled) return;
+      enter.disabled = true;
+      enter.textContent = w.joining;
+      enter.removeAttribute("aria-label");
+      if (!command("EnterByLink")) enter.disabled = false;
+    }, "primary");
+    enter.setAttribute("aria-label", w.join);
+    enter.append(submit.firstElementChild.cloneNode(true), w.joinAction);
+    state.enter = enter;
+    const title = from.name ? w.invitedBy.replace("{}", () => from.name) : w.invited;
+    panel(title, offer, enter);
+    dialog.className = "join";
+    byId("dialog-title").setAttribute("aria-label", w.ask + " · " + title);
+    if (state.guest) offer.setAttribute("aria-description", w.guest);
+    enter.focus({ preventScroll: true });
+    reportChat();
+  }
+
+  function selected(id) {
+    state.preview = 0;
+    closePanel();
+    select(get(id));
+  }
+
+  function aiStep(step) {
+    if (step.t === "Elsewhere") {
+      const [, prompt, id, until] = step.a;
+      const r = state.clip?.room;
+      if (!state.clip?.ai || !r.links.has(id)) return;
+      r.words = { id, until, prompt };
+      give(r, prompt, "WordsOf", id);
+    } else if (step.t === "ElsewhereIn") {
+      const r = get(step.a[0]);
+      r.words = r.aiWait = null;
+      r.aiError = "";
+    } else if (step.t === "Failed" || step.t === "NotReady") {
+      if (state.joining && state.from) invitationPage(state.from);
+      else if (state.clip?.ai) {
+        state.clip.room.aiError = step.text || w.tryAgain;
+        state.clip = null;
+      }
+    }
+  }
+
+  function receive({ t, a, previous, position, clear_text, retry_force, can_force }) {
+    if (state.locked) return;
+    const [x, y, z, last] = a;
+    switch (t) {
+      case "HydrateProfile": state.name = y; break;
+      case "DisplayNameSaveDone":
+        if (body.contains(state.save)) {
+          if (x) { dismiss(); tell(w.saved); }
+          else { state.save.disabled = false; body.append(element("p", y)); }
+        }
+        state.save = null;
+        break;
+      case "HydrateChannel":
+        state.hasRooms = true;
+        get(x.channel_id).channel = x;
+        break;
+      case "RoomTask": get(x).task = y; break;
+      case "HydrateMessage": putMessage(get(x.channel_id), x, previous ?? x.previous, position ?? x.position); break;
+      case "GoOnWith":
+        state.readyRoom = x;
+        // Report even an empty selection if early input kept the old chat closed.
+        state.up = null;
+        // A join recovered from the server can arrive after the initial
+        // local snapshot. Leave a new draft, invitation or choice alone.
+        if (state.mode === "ready" && state.current === state.fresh && state.rooms.has(x) &&
+            !state.joining && !list.open && !dialog.open && !occupied()) select(get(x));
+        break;
+      case "SelectChannel":
+        if (state.mode !== "ready") state.into = x;
+        else if (state.joining && (!state.from || state.from.channel_id === x)) selected(x);
+        break;
+      case "ChatHere": get(x).here = y; get(x).aiNow = new Map(z); break;
+      // Pion decides which rooms have activity, including after a replay.
+      case "DesktopActivity":
+        if (!x) state.activity.clear();
+        else if (y) state.activity.add(x);
+        else state.activity.delete(x);
+        break;
+      case "AccountSwitched": state.activity.clear(); break;
+      case "ChatPeople": get(x).channel.people = y; break;
+      case "ChatOver": get(x).channel.over = y; break;
+      case "ChatUndone": get(x).undone = y.t === "Nothing" ? null : y; break;
+      case "OutOfReach": get(x).out = y; break;
+      case "RoomDoubted": {
+        const r = get(x);
+        r.doubt = z ? y : { peer: r.doubt?.peer || y.peer, order: r.doubt?.order || y.order };
+        break;
+      }
+      case "PeopleDoubted": state.doubts = new Set(x); break;
+      case "PersonDoubted": state.doubts.add(x); break;
+      case "ConnectionStateChanged": state.offline = (x.t || x) === "Offline"; break;
+      case "WsConnectionState": state.ws = x; break;
+      case "UnsentMessages": updateUnsent(state.rooms, x); break;
+      case "MessageSendResult": {
+        const r = get(y);
+        const item = r.unsent.find(m => m.req_id === x);
+        if (z) r.unsent = r.unsent.filter(m => m !== item);
+        else if (item?.local) {
+          failed(item, a[4]);
+          if (last) {
+            item.state.t = "Unsure";
+            item.can_retry = false;
+          }
+        }
+        break;
+      }
+      case "LinkReadyFor": made(x, y, z); break;
+      case "LinkReady": give(get(x), y, "LinkOf", x); break;
+      case "LinkAgainFailed":
+        if (x === state.fresh.making) startFailed(y);
+        else if (state.clip?.room.id === x) { state.clip = null; tell(y); }
+        break;
+      case "LinkPreview":
+        if (x === state.preview) { state.preview = 0; receive(y); }
+        return;
+      case "LinkOpened":
+        if (state.mode === "ready") invitationPage(x);
+        else state.from = x;
+        break;
+      case "LinkAccountType":
+        state.guest = x === "Guest";
+        if (state.from && byId("offer")) byId("offer").setAttribute("aria-description", state.guest ? w.guest : "");
+        break;
+      case "LinkOpenFailed":
+        state.from = null;
+        state.joining = true;
+        state.linkError = x.text || w.bad;
+        if (state.mode === "ready") panel(state.linkError, element("p", w.retryLink));
+        break;
+      case "GivenBefore": {
+        const r = get(x);
+        r.given = y;
+        if (z && r.words?.id !== z) r.words = { id: z, until: last };
+        break;
+      }
+      case "HydrateClock":
+        for (const r of state.rooms.values()) {
+          if (r.words?.until && r.words.until !== "0" && BigInt(r.words.until) <= BigInt(x)) r.words = null;
+        }
+        break;
+      case "HydrateLink": {
+        const r = get(x.channel_id);
+        r.links.set(x.link_id, x);
+        if (r.words?.id === x.link_id && x.state !== "WaitingRedeem") r.words = null;
+        break;
+      }
+      case "LinkAdmitted": {
+        const r = get(x);
+        const l = r.links.get(y);
+        if (l) l.state = "Connected";
+        if (r.words?.id === y) r.words = null;
+        break;
+      }
+      case "LinkDisconnected": {
+        const r = get(x);
+        r.links.delete(y);
+        if (r.words?.id === y) r.words = null;
+        if (r.replacing === y) {
+          r.replacing = null;
+          if (r === state.current && !dialog.open && !list.open && !ended(r)) want(true);
+        }
+        break;
+      }
+      case "AiStepChanged": aiStep(x); break;
+      case "AiWaits": {
+        const r = get(x);
+        if (r.words && r.words.id !== y) break;
+        r.aiWait = z.t === "Nothing" ? null : z;
+        if (z.t === "Stopped") { r.words = null; r.aiError = z.text; }
+        break;
+      }
+      case "ClearChatsFailed":
+        if (!state.clearing) return;
+        state.clearing = false;
+        byId("dialog-close").disabled = false;
+        panel(w.clearFailed, element("p", clear_text || x), button(w.retry, () => clear(retry_force), "primary"));
+        if (can_force) body.append(button(w.force, () => clear(true), "danger"));
+        break;
+      case "LocalChatsCleared": cleared(); break;
+      case "StatusNotice":
+        if (!x || state.mode === "blocked") return;
+        if (state.joining && !state.from && !state.linkError) panel(w.bad, element("p", x));
+        else if (state.joining && state.enter?.disabled) {
+          state.enter.disabled = false;
+          state.enter.textContent = w.tryAgain;
+          byId("offer").append(element("p", x, "hint"));
+        } else tell(x);
+        break;
+      default: return;
+    }
+    schedule();
+  }
+
+  function occupied() {
+    return composer.value || state.fresh.unsent.length || state.clip || state.composing || state.fresh.making;
+  }
+
+  function ready() {
+    if (state.locked || state.mode === "ready") return;
+    const retry = state.mode === "blocked";
+    state.mode = "ready";
+    root.hidden = root.inert = false;
+    const fresh = state.fresh;
+    const { hasRooms } = state;
+    const busy = occupied();
+    if (state.joining || state.into || hasRooms || retry) {
+      if (fresh.unsent.length || state.clip) hold();
+      if (state.into) selected(state.into);
+      else if (state.paste) {
+        panel(w.opening);
+        command("PreviewLink", state.preview, state.paste);
+        state.paste = null;
+      } else if (state.from) invitationPage(state.from);
+      else if (state.linkError) panel(state.linkError, element("p", w.retryLink));
+      else if (state.joining) opening();
+      else if (busy && hasRooms && state.current === fresh) tell(w.blocked);
+      else if (!retry && state.rooms.has(state.readyRoom)) select(get(state.readyRoom));
+      else if (!retry && hasRooms && mobile.matches) showList();
+    } else if (fresh.unsent.length || state.clip) start();
+    draw();
+  }
+
+  function block(locked) {
+    state.locked ||= locked;
+    state.mode = "blocked";
+    state.activity.clear();
+    state.clip = null;
+    hold();
+    state.clearing = false;
+    state.save = null;
+    byId("dialog-close").disabled = false;
+    state.people?.close();
+    dialog.close();
+    body.replaceChildren();
+    list.close();
+    root.hidden = root.inert = true;
+    for (const r of state.rooms.values()) r.words = null;
+  }
+
+  composer.oninput = input;
+  if (!sizesItself) new ResizeObserver(() => input()).observe(composer);
+  composer.oncompositionstart = () => { state.composing = true; };
+  composer.oncompositionend = () => { state.composing = false; input(); };
+  composer.onkeydown = e => {
+    if (e.key !== "Enter" || e.shiftKey || e.keyCode === 229) return;
+    e.preventDefault();
+    if (!e.repeat && !e.isComposing && !state.composing) compose();
+  };
+  composer.onbeforeinput = e => {
+    if (!e.cancelable) return;
+    if (state.composing || e.isComposing) {
+      if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") e.preventDefault();
+    } else if (e.inputType === "insertParagraph") {
+      e.preventDefault();
+      compose();
+    }
+  };
+  composer.onpaste = e => {
+    const text = e.clipboardData?.getData("text/plain").trim();
+    if (!text || !invitation(text)) return;
+    e.preventDefault();
+    preview(text);
+  };
+  submit.onpointerdown = e => e.preventDefault();
+  invite.onpointerdown = ai.onpointerdown = e => {
+    if (!mobile.matches && e.button === 0 && document.activeElement === composer) e.preventDefault();
+  };
+  submit.onclick = compose;
+  invite.onclick = () => want(false);
+  ai.onclick = () => want(true);
+  split.onclick = () => {
+    if (!wide.matches) return showPeople();
+    state.current.sides = !state.current.sides;
+    draw();
+  };
+  byId("history").onclick = showList;
+  byId("rooms").onpointerup = byId("rooms").onpointercancel = schedule;
+  byId("new-chat").onclick = byId("list-new").onclick = () => select(state.fresh);
+  byId("brand").onclick = byId("profile").onclick = profile;
+  byId("more").onclick = menu;
+  byId("list-close").onclick = () => { list.close(); draw(); };
+  byId("dialog-close").onclick = dismiss;
+  dialog.oncancel = e => { e.preventDefault(); dismiss(); };
+  list.oncancel = e => { e.preventDefault(); select(state.current); };
+  for (const node of [dialog, list]) {
+    node.onclick = e => {
+      if (e.target !== node) return;
+      const rect = node.getBoundingClientRect();
+      if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+        if (node === dialog) dismiss();
+        else select(state.current);
+      }
+    };
+  }
+  mobile.onchange = wide.onchange = draw;
+  draw();
+  if (!joining && invitation(composer.value.trim())) {
+    const text = composer.value.trim();
+    composer.value = "";
+    input(true);
+    preview(text);
+  }
+  return { receive, ready, opening, lock: () => block(true), fail: () => block(false) };
+}

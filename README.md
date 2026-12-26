@@ -11,6 +11,8 @@ Client libraries, native keystore bridge, UI packages, and deterministic protoco
 - `packages/link_runtime` — Client runtime loops, local state (`0600`; identity, chat keys, invites, friends, the list of chats, messages and names are sealed), WebSocket synchronization, and pairing orchestration.
 - `packages/link_model` — Chat snapshots, worker commands and events, and the wording shared by native and web clients. Put shared translations in `src/words.pion` and pass the language explicitly.
 - `packages/link_ui` — Desktop and mobile UI components, QR rendering, and the native entry points for the shared model.
+- `packages/link_web_runtime` — Runs the chat protocol, verification, synchronization and recovery in WebAssembly.
+- `packages/link_web_app` — Browser UI, typed commands and display events. The page uses native HTML controls, CSS and one script for the browser's language. It shares the chat model and core with the app.
 - `vectors/protocol_vectors.json` — Deterministic fictional test vectors for protocol version 1.1 (`suite_id = 1`; those of suite 2 are in `packages/link_core/suite2_test.pion`). `link_runtime` tests its `join_link`, `join_text`, `join_name`, `shown_names` and `message_text`.
 - `vectors/device_pair_vectors.json` — One whole meeting of two devices of one person (`packages/link_core/src/device_pair.pion`), byte for byte. `link_runtime` holds it again with `link_core`; `vectors/device_pair.test.mjs` works it out with Node's own primitives alone.
 
@@ -24,6 +26,17 @@ pionc test --locked
 ```
 
 Two `link_runtime` tests need a running relay. Without `MONOID_LINK_LIVE_E2E_JSON` or `MONOID_LINK_DUAL_E2E_JSON` they return at once and still count as passed, so CI does not cover them.
+
+### Standalone web page
+
+Use Node 24, esbuild 0.25.12, Binaryen 134 and the pinned Pion compiler. Run from the repository root. Set `CHROME` to a Chrome executable for the browser tests if `google-chrome` is unavailable.
+
+```sh
+node --test packages/link_web_app/site/*.test.mjs packages/link_web_app/site/tests/*.test.mjs
+node packages/link_web_app/build-dist.mjs --skip-cli
+```
+
+For a release, omit `--skip-cli` so the builder downloads and checks the installers' binaries. The Worker serves the resulting `packages/link_web_app/dist` directory. The first script removes the invitation fragment before fetching the core and the localized module. A draft can be typed before WebAssembly finishes loading. The existing encrypted store remains readable by the previous page.
 
 ## CI Platform Coverage
 
@@ -47,7 +60,11 @@ Native platform keystore code is **not** compiled or tested by this CI workflow:
 `.gitleaks.toml` extends the default ruleset and allowlists only three exact synthetic `generic-api-key` values, each only in its own file (no file is ignored as a whole):
 
 - `packages/link_runtime/src/net_worker_test.pion`: synthetic outbox canary string `ULTRA_SECRET_NEVER_ON_DISK_9981` (now in the history alone)
+- `packages/link_web_runtime` — Runs the chat protocol, verification, synchronization and recovery in WebAssembly.
+- `packages/link_web_app` — Browser UI, typed commands and display events. The page uses native HTML controls, CSS and one script for the browser's language. It shares the chat model and core with the app.
 - `vectors/protocol_vectors.json`: fictional deterministic `r0_epoch_key_commit` vector value
+- `packages/link_web_runtime` — Runs the chat protocol, verification, synchronization and recovery in WebAssembly.
+- `packages/link_web_app` — Browser UI, typed commands and display events. The page uses native HTML controls, CSS and one script for the browser's language. It shares the chat model and core with the app.
 - `vectors/protocol_vectors.json`: fictional deterministic `app_token` vector value
 
 ## License
