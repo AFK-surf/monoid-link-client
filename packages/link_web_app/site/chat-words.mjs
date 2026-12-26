@@ -77,6 +77,7 @@ export function chatWords(lang) {
     later: tr("TA 进来就能看到", "對方進來就能看到", "They'll see this once they join", "相手が参加すると読めます", "상대방이 들어오면 볼 수 있어요"),
     ended: tr("已结束", "已結束", "Ended", "終了", "종료됨"),
     recall: tr("叫它回来", "叫它回來", "Call back", "呼び戻す", "다시 부르기"),
+    recallCopied: tr("已复制，粘贴给原来的 AI", "已複製，貼給原來的 AI", "Copied. Paste into the same AI chat.", "コピーしました。元の AI に貼り付けてください", "복사했어요. 원래 쓰던 AI에 붙여넣으세요."),
     away: tr("我的 AI 没在看聊天", "我的 AI 沒在看聊天", "My AI isn’t reading", "私の AI は見ていません", "내 AI 안 보는 중"),
     online: tr("在线", "在線上", "Online", "オンライン", "온라인"),
     reconnecting: tr("正在重连", "正在重連", "Reconnecting", "再接続中", "다시 연결 중"),

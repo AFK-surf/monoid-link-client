@@ -236,7 +236,7 @@ test("native chat: copying", { timeout: 30000 }, async t => {
     await emit("InviteCmdFailed", "first-chat", "late");
     await run("old.resolve()");
     assert.deepEqual(await read("writes"), ["first-chat"]);
-    assert.equal(await read('document.querySelector("#chat-note").textContent'), "已复制");
+    assert.equal(await read('document.querySelector("#chat-note").textContent'), "已复制，粘贴给原来的 AI");
     assert.deepEqual(await commands("GaveOut"), []);
   });
 
@@ -1110,12 +1110,15 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     await emit("HydrateLink", { ...link, call_back: "updated" });
     await tap("#chat-help button");
     assert.deepEqual(await read("copied"), ["updated"]);
+    const note = () => read("document.querySelector('#chat-note').innerText");
+    assert.equal(await note(), "已复制，粘贴给原来的 AI");
     await tap("#more");
     await tap("#dialog-body .member");
     assert.equal(await read("document.querySelector('#dialog-body button').textContent"), "叫它回来");
     await emit("HydrateLink", { ...link, call_back: "latest" });
     await tap("#dialog-body button:first-child");
     assert.deepEqual(await read("copied"), ["updated", "latest"]);
+    assert.equal(await note(), "已复制，粘贴给原来的 AI");
     assert(!await visible("#chat-dialog"));
     await tap("#more");
     await tap("#dialog-body .member");

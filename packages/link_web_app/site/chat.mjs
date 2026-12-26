@@ -555,7 +555,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     if (!canRecall(r, current)) return;
     if (!current.number) return want(true);
     const ok = await copy(current.call_back);
-    if (ok !== null && state.mode === "ready" && r === state.current) tell(ok ? w.copied : w.copyFailed);
+    if (ok !== null && state.mode === "ready" && r === state.current) tell(ok ? w.recallCopied : w.copyFailed);
   }
 
   // Navigation state is just depth. There are no room ids, drafts or links in
