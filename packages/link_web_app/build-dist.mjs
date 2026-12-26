@@ -214,12 +214,11 @@ function assertStrictHtml(htmlPath, assetPrefix) {
       throw new Error(`Inline <script> is forbidden in ${path.basename(htmlPath)}`);
     }
   }
-  // boot.mjs fetches next to itself with same-origin credentials. A different URL or mode costs a second download.
-  const wasm = html.match(/<link\b[^>]*\bhref="[^"]+\.wasm"[^>]*>/gi) ?? [];
-  if (wasm.length !== 1 || !wasm[0].includes(`href="${assetPrefix}/link_web_app.wasm"`) ||
-      !/\srel="preload"/.test(wasm[0]) || !/\sas="fetch"/.test(wasm[0]) ||
-      !/\scrossorigin(?:="anonymous")?[\s>]/.test(wasm[0])) {
-    throw new Error(`Expected one matching Wasm preload in ${path.basename(htmlPath)}`);
+  // The scrubber starts the request after removing the invitation from the address bar.
+  const first = `<script src="${assetPrefix}/wipe-hash.js">`;
+  if (scripts[0]?.[0] !== first || scripts.filter(([tag]) => tag.includes("wipe-hash.js")).length !== 1 ||
+      /<link\b[^>]*\bhref="[^"]+\.wasm"/i.test(html)) {
+    throw new Error(`Expected one synchronous wipe-hash.js first and no Wasm preload in ${path.basename(htmlPath)}`);
   }
 }
 
