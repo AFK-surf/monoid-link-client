@@ -320,7 +320,10 @@ try {
     const shell = shellWords[lang];
     early[lang] = [shell.htmlLang, shell.openingLink, shell.loadErrTitle, shell.reload];
     bundle("boot.mjs", `boot-${lang}.mjs`, "esm", {
-      __LINK_LANG__: lang, __LINK_SHELL__: shell, __LINK_CHAT__: chatWords(lang),
+      __LINK_LANG__: lang, __LINK_CHAT__: chatWords(lang),
+      // Inline each startup label where it is used. Only the clipboard needs
+      // its labels as an object, as it also runs outside the boot module.
+      ...Object.fromEntries(Object.entries(shell).map(([key, text]) => ["__LINK_SHELL__." + key, text])),
     });
     bundle("pair.mjs", `pair-${lang}.mjs`, "esm", {
       __LINK_LANG__: lang, __LINK_PAIR__: pairWords(lang),
