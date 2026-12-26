@@ -10,6 +10,7 @@ Client libraries, native keystore bridge, UI packages, and deterministic protoco
 - `packages/link_keystore` — Native hardware P-256 user-presence bridge for macOS, iOS, Android, Windows, and Linux, plus Android QR decoding via vendored `quirc`. Also the system store for the keys that seal local files; on Linux such a key is only a `0600` file.
 - `packages/link_runtime` — Client runtime loops, local state (`0600`; identity, chat keys, invites, friends, the list of chats, messages and names are sealed), WebSocket synchronization, and pairing orchestration.
 - `packages/link_ui` — Desktop and mobile UI components, worker command/event wire descriptors, QR rendering, and snapshot models.
+- `station_plugin/` — The plugin that lets an agent of a Monoid station take part in a room: one Wasm module over `link_agent`. A workspace and a compiler of its own (`station_plugin/README.md`).
 - `vectors/protocol_vectors.json` — Deterministic fictional test vectors for protocol version 1.1 (`suite_id = 1`; those of suite 2 are in `packages/link_core/suite2_test.pion`). `link_runtime` tests its `join_link`, `join_text`, `join_name`, `shown_names` and `message_text`.
 
 ## Build and Test
@@ -30,6 +31,7 @@ Two `link_runtime` tests need a running relay. Without `MONOID_LINK_LIVE_E2E_JSO
 - default-server constant guard across `packages/`
 - cut supervision control guard (`approve_send`, `msg_budget`, `sent_count`)
 - `pionc check --locked` and `pionc test --locked` (Linux x64)
+- the station plugin: its module built, its tests on the code and on the module
 
 Native platform keystore code is **not** compiled or tested by this CI workflow:
 

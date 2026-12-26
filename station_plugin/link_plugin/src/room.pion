@@ -1,0 +1,417 @@
+///| Reading the room to its end, step by step: the log and everyone's key logs, the keys not had yet, the messages page by
+///| page. Each step does what one step's fuel allows; what an op's steps do not reach, a timer's op goes on with.
+
+import "json"
+import "link_agent"
+import "link_core"
+import "plugin_proto" as proto
+import "plugin_sdk" as sdk
+
+///| Messages asked for at once: what one step can check.
+let PAGE_MOST : Int = 50
+///| Many long messages are more than one answer brings.
+let PAGE_SMALL : Int = 4
+///| Keys asked for at once (the host does four things at a time).
+let BOXES_MOST : Int = 4
+///| A message longer than this as it comes, about 120 KB of words, takes more fuel to open than a step has.
+let ROW_MOST : Int = 170000
+///| One longer than this is written down before it is opened: what is in it decides what that costs, and where it is more than
+///| a step has, the op ends there. One that was begun twice and never done is read past, or nothing after it ever is.
+let ROW_LONG : Int = 60000
+///| No new page is asked for after this many steps: the rest (of 16) are for sending and keeping.
+let READ_STEPS : Int = 8
+///| What the host does nothing for: a step of its own for heavy work.
+let NOTHING_KEY : String = "none"
+
+fn redeem() -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let fx = sdk::effects()
+  let a = agent(link_agent::redeem_ask(invite_of(op.s)?, keys_of(op.s)?, op.s.agent_id, op.s.label, op.s.made_at))?
+  let _ = ask(fx, a)
+  Ok(fx.then("redeemed"))
+}
+
+///| Everything new, from the room's log on. `page`: with the messages after what was read, asked for at once.
+fn read_on(page~ : Bool = true) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  if !op.s.admitted { return redeem() }
+  let invite = invite_of(op.s)?
+  let keys = keys_of(op.s)?
+  let fx = sdk::effects()
+  let _ = read_of(fx, invite, keys, link_agent::roster_target(invite))?
+  op.asked = []
+  for u in op.logs.keys() { op.asked.push(u) }
+  for u in op.asked { let _ = read_of(fx, invite, keys, agent(link_agent::person_target(u))?)? }
+  op.page_wanted = page
+  if page { ask_page(fx, invite, keys)? }
+  Ok(fx.then("log"))
+}
+
+fn place() -> link_agent::Cursor {
+  let s = cell.op.s
+  match if cell.op.refill { s.held } else { s.tail } { Some(c) => c; None => link_agent::room_start() }
+}
+
+fn ask_page(fx : sdk::Effects, invite : link_agent::Invite, keys : link_agent::AgentKeys) -> Result[Unit, Fault] {
+  cell.op.page_from = place().seq
+  let _ = read_of(fx, invite, keys, link_agent::messages_target(invite, cell.op.page_from, cell.op.limit))?
+  Ok(())
+}
+
+fn on_log(results : Array[proto::AsyncResult]) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let body = answered(results, 1L)?
+  for i in 0..<op.asked.length() { op.logs.set(op.asked[i], answered(results, i.to_int64() + 2L)?) }
+  if op.page_wanted { take_answer(results, op.asked.length().to_int64() + 2L) }
+  let s = op.s
+  let invite = invite_of(s)?
+  let answer = parsed(body)?
+  if answer.get_str("channel_id") != Some(invite.channel_id) { return Err(Fault::Later("the answer is about another room")) }
+  let seen = match s.known { Some((seq, _)) if seq > invite.roster_seq => seq; _ => invite.roster_seq }
+  op.roster = whole_records(answer, "roster_entries", "roster_seq", seen)?
+  op.entries = []
+  op.people = []
+  op.check = None
+  read_entries()
+}
+
+fn read_entries() -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let invite = invite_of(op.s)?
+  while op.entries.length() < op.roster.length() {
+    let some : Array[json::Json] = []
+    while op.entries.length() + some.length() < op.roster.length() && fits(COST_ENTRY_READ) { some.push(op.roster[op.entries.length() + some.length()]) }
+    if some.length() == 0 { return idle("entries") }
+    let part = json::Json::obj([("channel_id", json::Json::str(invite.channel_id)), ("roster_entries", json::Json::arr(some))])
+    match judged(link_agent::roster_entries(invite.channel_id, part), some, false) { Ok(es) => { for e in es { op.entries.push(e) } }; Err(f) => return not_right(f) }
+  }
+  op.waiting = link_agent::people_named(op.entries)
+  let missing : Array[String] = []
+  for u in op.waiting { if !op.logs.contains(u) { missing.push(u) } }
+  if missing.length() == 0 { return read_people() }
+  let keys = keys_of(op.s)?
+  let fx = sdk::effects()
+  op.asked = missing
+  for u in missing { let _ = read_of(fx, invite, keys, agent(link_agent::person_target(u))?)? }
+  Ok(fx.then("people"))
+}
+
+fn on_people(results : Array[proto::AsyncResult]) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  for i in 0..<op.asked.length() { op.logs.set(op.asked[i], answered(results, i.to_int64() + 1L)?) }
+  read_people()
+}
+
+///| Everyone's key log checked, then the room's own.
+fn read_people() -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  while op.people.length() < op.waiting.length() {
+    let user = op.waiting[op.people.length()]
+    let text = op.logs.get(user).unwrap_or("")
+    // (a log's records are of about 700 characters each)
+    if !fits(COST_PERSON * (1 + text.length() / 1500)) { return idle("read_people") }
+    match person_checked(user, text) { Ok(p) => op.people.push(p); Err(f) => return not_right(f) }
+  }
+  check_entries()
+}
+
+fn check_entries() -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let invite = invite_of(op.s)?
+  let c = match op.check {
+    Some(c) => c
+    None => {
+      if !fits(COST_ENTRY_CHECKED) { return idle("check") }
+      match judged(link_agent::check_room(invite, op.entries, op.people), op.roster, false) { Ok(c) => { op.check = Some(c); c }; Err(f) => return not_right(f) }
+    }
+  }
+  while c.left() > 0 {
+    let mut n = 0
+    while n < c.left() && fits(COST_ENTRY_CHECKED + c.done() * 2) { n = n + 1 }
+    if n == 0 { return idle("check") }
+    match judged(c.go_on(n), op.roster, false) { Ok(_) => (); Err(f) => return not_right(f) }
+  }
+  let room = match judged(c.room(op.s.known), op.roster, false) { Ok(r) => r; Err(f) => return not_right(f) }
+  let done = Checked::{ invite, keys: keys_of(op.s)?, entries: op.entries, people: op.people, room }
+  take_log(done)?
+  op.checked = Some(done)
+  on_page()
+}
+
+///| Records that all came and do not check out are read a second time before they are believed to be so.
+fn not_right(f : Fault) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  match f {
+    Records(_, _) if !op.records_again && op.s.stopped == "" => { op.records_again = true; read_on(page=op.page_wanted) }
+    f => Err(f)
+  }
+}
+
+///| The page as it came; what is wrong where it did not.
+fn take_answer(results : Array[proto::AsyncResult], id : Int64) -> Unit {
+  let op = cell.op
+  op.rows = None
+  op.page = ""
+  op.page_failed = ""
+  match answered(results, id) {
+    Ok(b) => op.page = b
+    Err(Later(why)) | Err(Over(why)) | Err(Records(why, _)) => {
+      log("a page did not come: " + why)
+      op.page_failed = match sdk::failure(results, id) { Some((code, _)) => code; None => "refused" }
+    }
+  }
+}
+
+fn on_next(results : Array[proto::AsyncResult]) -> Result[proto::InvokeResult, Fault] { take_answer(results, 1L); on_page() }
+
+fn take_log(c : Checked) -> Result[Unit, Fault] {
+  let s = cell.op.s
+  let me = match link_agent::standing(c.room, c.invite, c.keys, cell.op.now) {
+    Ok(Inside(a)) => a
+    Ok(Entering) => return Err(Fault::Later("not in the room's log yet"))
+    Ok(Removed) => return Err(Fault::Over("removed"))
+    Ok(Expired) => return Err(Fault::Over("expired"))
+    Ok(Over) => return Err(Fault::Over("peer_gone"))
+    Err(e) => return Err(Fault::Records("untrusted", link_agent::agent_error_message(e)))
+  }
+  s.stopped = ""
+  s.known = Some((c.room.state.roster_seq, c.room.state.head_hash))
+  s.makers = s.inviter && link_core::ct_bytes_eq(me.admitted_by_root_id, c.room.state.creator_root_id)
+  s.others_in = link_agent::others_agents(c.room, c.invite, cell.op.now).length() > 0
+  if !s.inside {
+    s.inside = true
+    s.anchor = me.anchor_seq
+    s.since = me.admitted_epoch
+    s.from_start = c.room.from_start()
+    begin_at(if s.from_start { link_agent::room_start() } else { link_agent::first_cursor(me) })
+    // (who was there before it is in every reading: only what happens from now on is told)
+    s.events_told = c.room.state.roster_seq
+  }
+  let names = name_of(s, c)
+  for e in link_agent::events_after(c.invite, c.room, c.entries, s.events_told) {
+    let f = [
+      ("who", proto::js(who_word(e.own_side, e.link_id.is_some()))),
+      ("what", proto::js(match e.what { PersonIn | AgentIn => "event.in"; PersonOut | AgentOut => "event.out" })),
+    ]
+    match names.get(e.user_id) { Some(n) if !e.own_side => f.push(("name", proto::js(n))); _ => () }
+    cell.op.q.events.push(proto::obj(f))
+    if cell.op.q.events.length() > 100 { let _ = cell.op.q.events.remove(0) }
+  }
+  s.events_told = c.room.state.roster_seq
+  Ok(())
+}
+
+fn begin_at(c : link_agent::Cursor) -> Unit {
+  let s = cell.op.s
+  s.tail = Some(c)
+  s.held = Some(c)
+}
+
+fn key_here(epoch : Int64) -> Option[Bytes] {
+  for k in cell.op.s.keys { if k.0 == epoch { return Some(k.1) } }
+  None
+}
+
+///| Takes in what it can of the page in hand, asking for the keys it needs first.
+fn on_page() -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let c = match op.checked { Some(c) => c; None => return Err(Fault::Later("the room is not read yet")) }
+  if op.rows is None {
+    if op.page == "" { return smaller_page(c) }
+    if !fits(op.page.length() / 1000 * COST_ANSWER_KB) { return idle("page_rest") }
+    let answer = parsed(op.page)?
+    op.page = ""
+    let rows = match answer.get_array("tail") { Some(r) => r; None => return Err(Fault::Later("an answer without its messages")) }
+    // (a room that says it is read from its start, by a server that gives this agent nothing from before it)
+    match op.s.tail {
+      Some(t) if t.seq == 0L && !op.refill && op.s.anchor > 0L && rows.length() > 0 => if rows[0].get_i64("seq") == Some(op.s.anchor + 1L) { no_earlier(c)? }
+      _ => ()
+    }
+    op.rows = Some(rows)
+    op.rows_more = match answer.get("has_more") { Some(Bool(b)) => b; _ => false }
+  }
+  let rows = op.rows.unwrap_or([])
+  let need : Array[Int64] = []
+  for r in rows { match r.get_i64("epoch_id") { Some(e) if key_here(e).is_none() && !need.contains(e) => need.push(e); _ => () } }
+  let current = c.room.state.current_epoch
+  if key_here(current).is_none() && !need.contains(current) { need.push(current) }
+  if need.length() > 0 { return ask_keys(c, need) }
+  let mut at = 0
+  while at < rows.length() {
+    let some : Array[json::Json] = []
+    while at + some.length() < rows.length() {
+      let long = rows[at + some.length()].get_str("ct_b64").unwrap_or("").length()
+      // (a long one is a step's whole work)
+      if long > ROW_LONG && some.length() > 0 { break }
+      if long > ROW_MOST || !fits(COST_MESSAGE + long / 1000 * COST_MESSAGE_KB) { break }
+      some.push(rows[at + some.length()])
+    }
+    if some.length() == 0 {
+      if rows[at].get_str("ct_b64").unwrap_or("").length() > ROW_MOST { too_long(rows[at].get_i64("seq").unwrap_or(0L))?; at = at + 1; continue }
+      return rest_of(rows, at)
+    }
+    let (first, long) = (rows[at].get_i64("seq").unwrap_or(0L), rows[at].get_str("ct_b64").unwrap_or("").length() > ROW_LONG)
+    if long && op.begun != first {
+      if op.s.begun == first && op.s.begun_times >= 2L { too_long(first)?; at = at + 1; continue }
+      // (its step and the ones that end the op have to fit too)
+      if op.steps >= READ_STEPS + 4 { return cut_off() }
+      op.s.begun_times = if op.s.begun == first { op.s.begun_times + 1L } else { 1L }
+      op.s.begun = first
+      op.begun = first
+      return rest_of(rows, at, noted=true)
+    }
+    let asides = { let n = (STEP_MOST - op.spent) / COST_ASIDE; if n < 1 { 1 } else { n } }
+    let part = json::Json::obj([("tail", json::Json::arr(some)), ("has_more", json::Json::bool(false))])
+    let before = place().seq
+    let page = match link_agent::read_page(
+      c.invite, c.room, c.people, op.s.keys, place(), part, log_read_since=op.again, own=Some(c.keys), asides_most=asides,
+    ) {
+      Ok(p) => p
+      // (written after an entry of the log not read yet: the log is read once more, and what it then still does not have
+      // was made up)
+      Err(Again(_)) if !op.again => { op.again = true; let _ = rest_of(rows, at)?; return read_on(page=false) }
+      Err(e) => return Err(fault_of(e))
+    }
+    take_page(c, page)
+    if long && op.s.look_at == op.begun_look { op.s.look_at = 0L }
+    for m in page.messages { if m.aside is Some(_) { spend(COST_BOX) } }
+    if page.cursor.seq == before { return Err(Fault::Later("a page that does not go on")) }
+    while at < rows.length() && rows[at].get_i64("seq").unwrap_or(0L) <= page.cursor.seq { at = at + 1 }
+  }
+  op.rows = Some([])
+  if op.rows_more && rows.length() > 0 && !(op.refill && op.q.bytes >= HELD_MOST) { return next_page(c) }
+  op.s.behind = false
+  read_through()
+}
+
+///| What is left of the page takes another step's fuel, and nothing of the host's.
+fn rest_of(rows : Array[json::Json], at : Int, noted~ : Bool = false) -> Result[proto::InvokeResult, Fault] {
+  let left : Array[json::Json] = []
+  for i in at..<rows.length() { left.push(rows[i]) }
+  cell.op.rows = Some(left)
+  if !noted { return idle("page_rest") }
+  let fx = sdk::effects()
+  // (an op that ends there keeps nothing else: what was read before it, and when to look again)
+  cell.op.begun_look = cell.op.now + RETRY_FIRST_MS
+  look_after(RETRY_FIRST_MS)
+  let _ = fx.chat_kv_put("q", cell.op.q.text())
+  let _ = fx.chat_kv_put("s", cell.op.s.text())
+  let _ = fx.timer(RETRY_FIRST_MS)
+  Ok(fx.then("page_rest"))
+}
+
+///| Fewer messages, where all of them are more than one answer brings; one that is so by itself is read past.
+fn smaller_page(c : Checked) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  if op.page_failed != "http_body" { return Err(Fault::Later("the room's messages did not come")) }
+  if op.limit == 1 { too_long(place().seq + 1L)?; op.limit = PAGE_SMALL } else { op.limit = if op.limit > PAGE_SMALL { PAGE_SMALL } else { 1 } }
+  next_page(c)
+}
+
+///| Message `seq` is longer than can be opened here: it is counted as one that cannot be read.
+fn too_long(seq : Int64) -> Result[Unit, Fault] {
+  let op = cell.op
+  if seq != place().seq + 1L { return Err(Fault::Later("a message is missing before " + seq.to_string())) }
+  match op.checked { Some(c) => take_page(c, link_agent::Page::{ messages: [], unreadable: 1, cursor: link_agent::Cursor::{ seq, hash: Bytes::new(0) }, has_more: false }); None => () }
+  Ok(())
+}
+
+fn idle(state : String) -> Result[proto::InvokeResult, Fault] {
+  if cell.op.steps >= READ_STEPS + 4 { return cut_off() }
+  let fx = sdk::effects()
+  let _ = fx.chat_kv_get(NOTHING_KEY)
+  Ok(fx.then(state))
+}
+
+fn next_page(c : Checked) -> Result[proto::InvokeResult, Fault] {
+  if cell.op.steps >= READ_STEPS { return cut_off() }
+  let fx = sdk::effects()
+  cell.op.page_wanted = true
+  ask_page(fx, c.invite, c.keys)?
+  Ok(fx.then("page"))
+}
+
+///| More than one op reads: what was read is kept, and a timer goes on from there.
+fn cut_off() -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  if !op.refill { op.s.behind = true }
+  op.s.look_at = op.now + 1L
+  match op.goal {
+    Look => finish()
+    Read => finish_read()
+    Send => refuse("read.catchingUp")
+  }
+}
+
+fn no_earlier(c : Checked) -> Result[Unit, Fault] {
+  match c.room.state.find_agent(c.invite.link_id) {
+    Some(me) => { cell.op.s.from_start = false; begin_at(link_agent::first_cursor(me)); Ok(()) }
+    None => Err(Fault::Later("not in the room's log yet"))
+  }
+}
+
+fn ask_keys(c : Checked, need : Array[Int64]) -> Result[proto::InvokeResult, Fault] {
+  if cell.op.steps >= READ_STEPS + 4 { return cut_off() }
+  let fx = sdk::effects()
+  let op = cell.op
+  op.epochs = []
+  for e in need {
+    if op.epochs.length() == BOXES_MOST { break }
+    op.epochs.push(e)
+    let _ = read_of(fx, c.invite, c.keys, link_agent::epoch_target(c.invite, e))?
+  }
+  Ok(fx.then("keys"))
+}
+
+///| A key whose box does not open, or that none was made of for this agent, is kept as no bytes: what was written under it is
+///| counted and never holds back the rest.
+fn on_keys(results : Array[proto::AsyncResult]) -> Result[proto::InvokeResult, Fault] {
+  let op = cell.op
+  let c = match op.checked { Some(c) => c; None => return Err(Fault::Later("the room is not read yet")) }
+  for i in 0..<op.epochs.length() {
+    let id = i.to_int64() + 1L
+    let epoch = op.epochs[i]
+    let none = match sdk::http_result(results, id) {
+      Some((404, body)) => match parsed(body) { Ok(j) => j.get_str("code") == Some("not_found"); Err(_) => false }
+      _ => false
+    }
+    // (what does not fit is asked for again)
+    if !none && !fits(COST_BOX) { break }
+    let key = if none { Bytes::new(0) } else {
+      match link_agent::epoch_key(c.room, c.invite, c.keys, epoch, parsed(answered(results, id)?)?) {
+        Ok(k) => k
+        Err(Refused(why)) => { log("a key of the room does not open: " + why); Bytes::new(0) }
+        Err(e) => return Err(fault_of(e))
+      }
+    }
+    // (let in by an app that gives nothing from before)
+    if none && op.s.from_start && place().seq == 0L && epoch < c.room.state.current_epoch && op.s.anchor > 0L { no_earlier(c)?; return next_page(c) }
+    op.s.keys.push((epoch, key))
+  }
+  on_page()
+}
+
+fn take_page(c : Checked, page : link_agent::Page) -> Unit {
+  let op = cell.op
+  let s = op.s
+  let names = name_of(s, c)
+  let holding = op.refill || (same_place(s.tail, s.held) && op.q.bytes < HELD_MOST)
+  for m in page.messages {
+    if !m.mine && !(m.by_agent && is_question(m.text)) {
+      let who = if m.by_agent { AGENTS } else { A_PERSON }
+      if who > s.said { s.said = who }
+    }
+    if !m.own_side { s.waits_for_peer = false }
+    if m.mine && m.sent_at_ms >= s.made_at { s.start_due = false }
+    if holding && !m.mine {
+      let it = item_of(m, if m.own_side { "" } else { names.get(m.user_id).unwrap_or("") }, s.since)
+      op.q.items.push(it)
+      op.q.bytes = op.q.bytes + proto::json_len(it)
+    }
+  }
+  if holding {
+    if page.unreadable > 0 { op.q.items.push(proto::obj([("n", proto::ji(page.cursor.seq)), ("lost", proto::ji(page.unreadable.to_int64()))])) }
+    s.held = Some(page.cursor)
+  }
+  match s.tail { Some(t) if op.refill && t.seq >= page.cursor.seq => (); _ => s.tail = Some(page.cursor) }
+}
