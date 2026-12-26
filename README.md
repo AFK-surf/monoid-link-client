@@ -39,7 +39,7 @@ node --test packages/link_web_app/tests/entry.mjs
 
 The entry tests use the page Worker and the built files on loopback. Chrome types into the editor while the Wasm response is held back, then checks the draft once the chat is ready. Both `/` and `/join` have a 300 KB budget per language, including the Brotli-compressed HTML, styles, icon, initial script, one language module and core. Set `LINK_WEB_DIST` if you passed a custom `--out` path.
 
-For a release, omit `--skip-cli` so the builder downloads and checks the installers' binaries. The Worker serves the resulting `packages/link_web_app/dist` directory. The first script removes the invitation fragment before fetching the core and the localized module. A draft can be typed before WebAssembly finishes loading. The existing encrypted store remains readable by the previous page.
+For a release, omit `--skip-cli` so the builder downloads and checks the installers' binaries. The Worker serves the resulting `packages/link_web_app/dist` directory. The first script removes the invitation fragment before fetching the core and the localized module. A draft can be typed before WebAssembly finishes loading. The standalone page needs no separate Invar checkout or browser host. To roll back, redeploy the complete earlier build or rebuild its original commit. The previous page can read the existing encrypted store.
 
 ## CI Platform Coverage
 
@@ -64,11 +64,7 @@ Native platform keystore code is **not** compiled or tested by this CI workflow:
 `.gitleaks.toml` extends the default ruleset and allowlists only three exact synthetic `generic-api-key` values, each only in its own file (no file is ignored as a whole):
 
 - `packages/link_runtime/src/net_worker_test.pion`: synthetic outbox canary string `ULTRA_SECRET_NEVER_ON_DISK_9981` (now in the history alone)
-- `packages/link_web_runtime` — Runs the chat protocol, verification, synchronization and recovery in WebAssembly.
-- `packages/link_web_app` — Browser UI, typed commands and display events. The page uses native HTML controls, CSS and one script for the browser's language. It shares the chat model and core with the app.
 - `vectors/protocol_vectors.json`: fictional deterministic `r0_epoch_key_commit` vector value
-- `packages/link_web_runtime` — Runs the chat protocol, verification, synchronization and recovery in WebAssembly.
-- `packages/link_web_app` — Browser UI, typed commands and display events. The page uses native HTML controls, CSS and one script for the browser's language. It shares the chat model and core with the app.
 - `vectors/protocol_vectors.json`: fictional deterministic `app_token` vector value
 
 ## License
