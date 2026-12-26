@@ -26,12 +26,17 @@
 //   --skip-wasm-opt    Dev only: skip `wasm-opt`.
 //   --skip-minify-js   Dev only: skip `esbuild --minify`.
 //   --skip-precompress Dev only: skip brotli-11 `.br` sidecar generation.
+//   --skip-cli         Dev only: leave the command line out (it is downloaded).
 //
 // Builds `link_web_app` for `wasm32`, runs pinned `wasm-opt` (`-Oz --enable-simd`),
 // minifies JS/MJS assets with pinned `esbuild --minify`, places all immutable assets under
 // `assets/<buildHash>/` with brotli-11 `.br` sidecars, rewrites `index.html` and `join.html`
 // to reference `/assets/<buildHash>/...`, validates strict CSP hygiene, prints deterministic
 // sha256 digests, and optionally writes `--manifest`.
+//
+// The command line that a person's AI runs goes out with the page, under `cli/v<version>/`: the files of the public
+// release that `cli.json` names, each checked against its SHA-256 there. So whoever can open the page can install it,
+// and the two always fit each other.
 
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -70,6 +75,9 @@ const MINIFY_JS_FILES = new Set([
 ]);
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
 const HASHED_FILES = [...INVAR_WEB_FILES, ...APP_HASHED_FILES, "link_web_app.wasm"].sort();
+// Served under their own names. An `install.*` puts the command line of `cli.json` on a computer: it must name the same one.
+const SITE_FILES = ["_headers"];
+const CLI_RELEASES = "https://github.com/AFK-surf/monoid/releases/download/monoid-link-cli-v";
 const WASM_OPT_FLAGS = [
   "-Oz",
   "--enable-bulk-memory",
@@ -95,6 +103,7 @@ const { values: args } = parseArgs({
     "skip-wasm-opt": { type: "boolean", default: false },
     "skip-minify-js": { type: "boolean", default: false },
     "skip-precompress": { type: "boolean", default: false },
+    "skip-cli": { type: "boolean", default: false },
   },
 });
 
@@ -223,6 +232,50 @@ function rewriteHtmlAssetRefs(html, assetPrefix) {
   return out;
 }
 
+function readCli() {
+  const cli = JSON.parse(fs.readFileSync(path.join(here, "cli.json"), "utf8"));
+  const names = Object.keys(cli.files);
+  if (!/^\d+\.\d+\.\d+$/.test(cli.version) || names.length === 0 ||
+      !names.every((n) => /^(monoid-link-[a-z0-9-]+(\.exe)?|SHA256SUMS)$/.test(n) && /^[0-9a-f]{64}$/.test(cli.files[n]))) {
+    throw new Error("cli.json must name a version, and every file with its SHA-256");
+  }
+  return cli;
+}
+
+function assertInstallsCli(name, cli) {
+  const text = fs.readFileSync(path.join(here, "web", name), "utf8");
+  const named = text.match(/\b[0-9a-f]{64}\b/g) ?? [];
+  if (!text.includes(cli.version) || named.length === 0 || !named.every((h) => Object.values(cli.files).includes(h))) {
+    throw new Error(`web/${name} does not install the command line of cli.json (${cli.version})`);
+  }
+}
+
+async function downloadCli(cli, dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  await Promise.all(Object.entries(cli.files).map(async ([name, sha256]) => {
+    const url = `${CLI_RELEASES}${cli.version}/${name}`;
+    let bytes = null;
+    let why = "";
+    for (let i = 0; i < 3 && bytes === null; i++) {
+      try {
+        const resp = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+        if (resp.ok) bytes = Buffer.from(await resp.arrayBuffer());
+        else why = `HTTP ${resp.status}`;
+      } catch (err) {
+        why = String(err?.cause ?? err);
+      }
+    }
+    if (bytes === null) throw new Error(`${url}: ${why}`);
+    const got = crypto.createHash("sha256").update(bytes).digest("hex");
+    if (got !== sha256) throw new Error(`${url} has SHA-256 ${got}, not the ${sha256} of cli.json`);
+    fs.writeFileSync(path.join(dir, name), bytes);
+  }));
+}
+
+const cli = readCli();
+for (const name of SITE_FILES) {
+  if (name.startsWith("install.")) assertInstallsCli(name, cli);
+}
 const invarRev = readPinnedInvarRev();
 const pionc = resolvePionc();
 const pioncVersion = execFileSync(pionc, ["--version"], { encoding: "utf8" }).trim();
@@ -340,7 +393,14 @@ try {
     }
   }
 
-  fs.copyFileSync(path.join(here, "web", "_headers"), path.join(outDir, "_headers"));
+  if (!args["skip-cli"]) {
+    await downloadCli(cli, path.join(outDir, "cli", `v${cli.version}`));
+    console.log(`cli_version=${cli.version}`);
+  }
+
+  for (const name of SITE_FILES) {
+    fs.copyFileSync(path.join(here, "web", name), path.join(outDir, name));
+  }
   const indexHtmlRaw = fs.readFileSync(path.join(here, "web", "index.html"), "utf8");
   fs.writeFileSync(path.join(outDir, "index.html"), rewriteHtmlAssetRefs(indexHtmlRaw, assetPrefix), "utf8");
 
@@ -354,7 +414,7 @@ try {
   assertStrictHtml(path.join(outDir, "join.html"), assetPrefix);
 
   const reportEntries = [
-    ...["index.html", "join.html", "_headers"].map((rel) => ({ rel, path: path.join(outDir, rel) })),
+    ...["index.html", "join.html", ...SITE_FILES].map((rel) => ({ rel, path: path.join(outDir, rel) })),
     ...HASHED_FILES.map((name) => ({ rel: `assets/${buildHash}/${name}`, path: path.join(assetOutDir, name) })),
   ];
   let totalRaw = 0;
