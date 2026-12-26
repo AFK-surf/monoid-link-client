@@ -123,11 +123,14 @@ test("native chat", { timeout: 60000 }, async t => {
     assert.equal(await read("editor.value"), "");
     await tap("#new-chat");
     assert.equal(await read("editor.value"), "draft");
+    assert(await visible("#history"));
+    assert(!await visible("#new-chat"));
     await tap("#invite");
     const [[task, request]] = await commands("StartChatLinkOnly");
     assert.equal(task, "");
     await made("new", request);
     assert.deepEqual(await commands("SendMessage"), []);
+    assert(await visible("#new-chat"));
     await tap("#new-chat");
     assert.match(await read("document.querySelector('#messages').innerText"), /private/);
   });
@@ -194,6 +197,7 @@ test("native chat", { timeout: 60000 }, async t => {
     await run("chat.ready()");
     await tap("#copy-ai");
     await tap("#new-chat");
+    assert(!await visible("#new-chat"));
     await emit("HydrateLink", { channel_id: "old", link_id: "L", owner_is_me: true, state: "WaitingRedeem" });
     await emit("AiStepChanged", { t: "Elsewhere", a: ["", "late", "L", "20000"], text: "waiting" });
     assert.deepEqual(await read("copied"), []);

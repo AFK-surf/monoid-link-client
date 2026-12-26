@@ -413,7 +413,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     byId("history").hidden = !history;
     label(byId("history"), mobile.matches ? w.back : w.history);
     badge.hidden = !state.activity.size;
-    byId("new-chat").hidden = !history;
+    byId("new-chat").hidden = !history || r === state.fresh;
     byId("more").hidden = !r.channel || !history;
     split.hidden = mobile.matches || !dual;
     if (canSplit) split.setAttribute("aria-pressed", String(r.sides));
