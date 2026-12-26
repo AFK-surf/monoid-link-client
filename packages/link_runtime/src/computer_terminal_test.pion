@@ -327,3 +327,101 @@ test "computer terminal: Declined leaves a new decision possible, Failed ends wi
       id == second, "last reply conveys no data and needs no follow-up close")
   }
 }
+
+test "computer terminal: a different chat's admission cannot spend this chat's next live proposal" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let a = ao_room(1110, lin, [maya])
+  let b = ao_room(1111, lin, [maya])
+  let (agent, other, id) = (ao_uuid(1112), ao_uuid(1113), ao_uuid(1114))
+  ao_admit(a, maya, agent, Some(maya.root), "Agent")
+  ao_admit(b, lin, other, Some(lin.root), "Agent")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [a, b], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(a.cid, events, take)
+    pc_command(w, cfg, f, .ConnectTerminal(1, a.cid, agent, "zsh"))
+    let s = pc_session(f)
+    let next = pc_terminal(w, cfg, a, s, lin, id, .Line("新的申请"))
+    let admission = "{\"type\":\"link_admitted\",\"channel_id\":\"" + b.cid +
+      "\",\"link_id\":\"" + other + "\",\"epoch_id\":" + b.epoch[0].to_string() + "}"
+    debug_assert(handle_ws_event_frame_native(w, cfg, admission, take, computer=Some(f)), "B caused a full sync")
+    let displayed = load_channel_last_verified_seq_native(w, cfg.home_dir, a.cid)
+    let before = pc_session(f).point.seq
+    let mut spent = false
+    f.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit { spent = str_in_array(slot.requests, id) })
+    debug_assert(events.length() == 1 && events[0] is .Connected(1, _) && displayed == next.point.seq,
+      "ordinary sync shows the message but B cannot ask for A")
+    pc_dirty(w, cfg, f, a.cid, take)
+    pc_dirty(w, cfg, f, a.cid, take)
+    io_println(w, "offer=" + s.point.seq.to_string() + " proposal=" + next.point.seq.to_string() +
+      " after B display=" + displayed.to_string() + " terminal=" + before.to_string() +
+      " spent=" + (if spent { "yes" } else { "no" }) + " after A twice events=" + events.length().to_string())
+    debug_assert(events.length() == 2 && events[1] is .Asked(1, rid, .Terminal(.Line("新的申请"))) && rid == id,
+      "only A's notification asks exactly once")
+    debug_assert(!spent && before == s.point.seq && pc_session(f).point.seq == next.point.seq, "read from the signed point")
+    debug_assert(f.route(w, .Finish(1, id, .Terminal("", false, false))) is None, "still needs a decision")
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 2, "only the offer and proposal were sent")
+}
+
+test "computer terminal: incidental sync preserves neither authority nor a backlog of inputs" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let a = ao_room(1120, lin, [maya])
+  let b = ao_room(1121, lin, [maya])
+  let (agent, id, other) = (ao_uuid(1122), ao_uuid(1123), ao_uuid(1124))
+  ao_admit(a, maya, agent, Some(maya.root), "Agent")
+  let added = "{\"type\":\"channel_added\",\"channel_id\":\"" + b.cid + "\"}"
+  let promoted = "{\"type\":\"channel_promoted\",\"channel_id\":\"" + b.cid + "\"}"
+  for order in ["withdraw", "replace", "closed", "history", "key", "busy"] {
+    let events : Array[link_ui::ComputerEv] = []
+    let seen = ao_look(w, lin, [lin, maya], [a, b], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(a.cid, events, take)
+      pc_command(w, cfg, f, .ConnectTerminal(1, a.cid, agent, "zsh"))
+      let s = pc_session(f)
+      let next = pc_terminal(w, cfg, a, s, lin, id, .Line("one"))
+      let _ = handle_ws_event_frame_native(w, cfg, added, take, computer=Some(f))
+      debug_assert(events.length() == 1 && pc_session(f).point.seq == s.point.seq &&
+        f.route(w, .Allow(1, id)) is None, "a full refresh cannot authorize the input")
+      match order {
+        "withdraw" => {
+          let revoke = "{\"type\":\"link_revoked\",\"channel_id\":\"" + a.cid + "\",\"link_id\":\"" + agent + "\"}"
+          let _ = handle_ws_event_frame_native(w, cfg, revoke, take, computer=Some(f))
+          debug_assert(events[1] is .Stopped(1, .RosterChanged), "revocation wins before the notice")
+        }
+        "replace" => {
+          pc_command(w, cfg, f, .ConnectTerminal(2, a.cid, agent, "zsh"))
+          debug_assert(pc_session(f).id != s.id && events[2] is .Connected(2, _), "a distinct generation")
+        }
+        "closed" => {
+          let _ = pc_append(w, cfg, a, next, pc_body(w, s, lin, .Closed), zeros(32))
+          let _ = handle_ws_event_frame_native(w, cfg, promoted, take, computer=Some(f))
+          debug_assert(events[1] is .Stopped(1, .Unavailable), "the refresh sees Closed beyond the input")
+        }
+        "history" => { let _ = hydrate_all_native_opts(w, cfg, false, take, computer=Some(f)) }
+        "key" => {
+          keep_unread_epochs_native(w, cfg.home_dir, a.cid, [], [s.pin.epoch])
+          let _ = handle_ws_event_frame_native(w, cfg, promoted, take, computer=Some(f))
+          debug_assert(unread_epochs_native(w, cfg.home_dir, a.cid).length() == 0, "the refresh recovered the key")
+        }
+        _ => {
+          pc_dirty(w, cfg, f, a.cid, take)
+          debug_assert(events.length() == 2 && events[1] is .Asked(1, rid, _) && rid == id, "one pending decision")
+          let busy = pc_terminal(w, cfg, a, next, lin, other, .Line("overlap"))
+          let _ = handle_ws_event_frame_native(w, cfg, promoted, take, computer=Some(f))
+          debug_assert(pc_session(f).point.seq == busy.point.seq && f.route(w, .Allow(1, other)) is None, "busy input discarded")
+          pc_command(w, cfg, f, .Finish(1, id, .Declined))
+          let _ = pc_terminal(w, cfg, a, pc_session(f), lin, other, .Line("replay"))
+        }
+      }
+      pc_dirty(w, cfg, f, a.cid, take)
+      pc_dirty(w, cfg, f, a.cid, take)
+      match order {
+        "withdraw" | "closed" => debug_assert(events.length() == 2 && s.cancelled.load() == 1 && f.watch() is None, "stopped")
+        "replace" => debug_assert(events.length() == 3 && s.cancelled.load() == 1, "no input follows a replacement")
+        "busy" => debug_assert(events.length() == 3 && events[2] is .Finished(1, _, .Declined), "busy id cannot be reused")
+        _ => debug_assert(events.length() == 1 && pc_session(f).point.seq == next.point.seq, "history never asks")
+      }
+    }))
+    seen.sound()
+  }
+}
