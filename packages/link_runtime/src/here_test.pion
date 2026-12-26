@@ -1072,3 +1072,205 @@ test "PreviewLink drops superseded in-flight and queued replies without overwrit
   })
   let _ = fs::remove_all(w, root)
 }
+
+
+test "chat_up.json is sealed on disk with 0600 and removed by clear_auth_session_only_native" (w : World) {
+  let home = "/tmp/ml-here-chatup-seal-" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir(w, home)
+  keep_keys_in_native(home, KeyStore::InFiles)
+  debug_assert(key_kind_of(CHAT_UP_FILE) is Some(KeyKind::Messages), "CHAT_UP_FILE is KeyKind::Messages")
+  let _ = save_json_state(w, home, "auth", json::Json::obj([
+    ("user_id", json::Json::str("u-lin")),
+    ("session_token", json::Json::str("tok-seal-1")),
+  ]))
+  keep_chat_up_native(w, home, "c-secret-uuid")
+  let path = state_file_path(home, CHAT_UP_FILE)
+  let raw = match fs_read_bytes(w, path) {
+    Ok(b) => b
+    Err(e) => panic("read chat_up.json: " + e)
+  }
+  debug_assert(raw.length() > HEAD_LEN && raw[0].to_int() == 0x89, "chat_up.json sealed header 0x89")
+  debug_assert(assert_file_mode_0600(w, path).is_ok(), "chat_up.json mode 0600")
+  let needle = "c-secret-uuid".to_bytes()
+  let mut found_plain = false
+  if raw.length() >= needle.length() {
+    let mut i = 0
+    while i <= raw.length() - needle.length() {
+      let mut eq = true
+      let mut j = 0
+      while j < needle.length() {
+        if raw[i + j] != needle[j] { eq = false; break }
+        j = j + 1
+      }
+      if eq { found_plain = true; break }
+      i = i + 1
+    }
+  }
+  debug_assert(!found_plain, "chat_up.json must not contain plaintext channel id")
+  debug_assert(load_chat_up_native(w, home) == Some("c-secret-uuid"), "chat_up.json round-trips")
+  match clear_auth_session_only_native(w, home) {
+    Ok(_) => ()
+    Err(e) => panic("clear_auth_session_only_native: " + e)
+  }
+  debug_assert(!fs_exists(w, path), "chat_up.json deleted on sign-out")
+  let _ = fs::remove_dir(w, home)
+}
+
+test "hidden here:null does not clear an already in-flight pong timeout" (w : World) {
+  let home = "/tmp/ml-here-ws-inflight-" + clock_now_ms(w).to_string()
+  let _ = save_json_state(w, home, "auth", json::Json::obj([
+    ("user_id", json::Json::str("u-lin")),
+    ("session_token", json::Json::str("tok-here-inflight")),
+  ]))
+  let _ = save_json_state(w, home, "channels_index", json::Json::obj([
+    ("channels", json::Json::arr([json::Json::str("c-1")])),
+  ]))
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen")
+  let port = tcp_local_port(w, lfd)
+  let base_url = "http://127.0.0.1:" + port.to_string()
+
+  let srv_stop = AtomicInt::new(0)
+  let stop_flag = AtomicInt::new(0)
+  let account_gen = AtomicInt::new(0)
+  let channels_ver = AtomicInt::new(0)
+  let state_mu : Mutex[Int] = Mutex::new(0)
+  let cfg_box : Mutex[(String, String, String, Int)] = Mutex::new((base_url, "tok-here-inflight", home, 0))
+  let recent_waits : Mutex[Array[Int]] = Mutex::new([])
+  let ws_up = AtomicInt::new(0)
+  let ws_drops = AtomicInt::new(0)
+  let first_pong_sent = AtomicInt::new(0)
+  let keepalive_seen = AtomicInt::new(0)
+  let null_seen = AtomicInt::new(0)
+  let t_base = clock_now_ms(w)
+  let keepalive_rel = AtomicInt::new(-1)
+  let null_rel = AtomicInt::new(-1)
+  let drop_rel = AtomicInt::new(-1)
+
+  let hs = HereState::new()
+  hs.set_user(0, "u-lin")
+  hs.set_chat_active(0, "c-1", true)
+  hs.set_chat_up(0, "c-1")
+  hs.set_looked_at(0, true)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while srv_stop.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { sleep_ms(w, 10); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let raw = tcp_read(w, cfd, 8192)
+          if raw.length() == 0 { tcp_close(w, cfd); return () }
+          if str_contains(raw, "Upgrade: websocket") || str_contains(raw, "upgrade: websocket") {
+            match websocket::parse_client_handshake(raw) {
+              Ok(req) => {
+                let _ = tcp_write(w, cfd, websocket::build_server_handshake(req.key, None))
+                let _ = tcp_set_nonblock(w, cfd, true)
+                let dec = websocket::Decoder::new(websocket::Role::Server, 4194304)
+                let mut done = false
+                while srv_stop.load() == 0 && !done {
+                  let sb = StringBuilder::new()
+                  match net::tcp_read_nb_result(w, cfd, sb, 16384) {
+                    net::IoResult::Bytes(_) => {
+                      dec.feed(sb.to_string().to_bytes())
+                      while true {
+                        match dec.next_message() {
+                          Ok(Some(websocket::Message::Text(txt))) => {
+                            if str_contains(txt, "\"auth\"") {
+                              ht_write_all_bytes(w, cfd, websocket::encode_message(websocket::Message::Text("{\"v\":1,\"type\":\"auth_ok\"}"), None))
+                            } else if str_contains(txt, "\"ping\"") {
+                              let now_ms = clock_now_ms(w)
+                              if str_contains(txt, "\"here\":null") {
+                                let _ = null_seen.fetch_add(1)
+                                let rel = (now_ms - t_base).to_int()
+                                if null_rel.load() < 0 { null_rel.store(rel) }
+                                // Suppress pong on here:null as well.
+                              } else if first_pong_sent.fetch_add(1) == 0 {
+                                ht_write_all_bytes(w, cfd, websocket::encode_message(websocket::Message::Text("{\"v\":1,\"type\":\"pong\"}"), None))
+                              } else {
+                                // Second non-null ping is the periodic keepalive: withhold pong to simulate a half-open connection.
+                                let _ = keepalive_seen.fetch_add(1)
+                                let rel = (now_ms - t_base).to_int()
+                                if keepalive_rel.load() < 0 { keepalive_rel.store(rel) }
+                              }
+                            }
+                          }
+                          Ok(Some(websocket::Message::Close(_))) => { done = true; break }
+                          Ok(None) => break
+                          Err(_) => { done = true; break }
+                          _ => ()
+                        }
+                      }
+                    }
+                    net::IoResult::WouldBlock => sleep_ms(w, 10)
+                    _ => { done = true; break }
+                  }
+                }
+              }
+              Err(_) => ()
+            }
+          } else {
+            ht_reply_http(w, cfd, 200, "{\"tail\":[],\"has_more\":false,\"next_after_seq\":0}")
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let cfg = ConnConfig::{
+      offline_grace_ms: 200L,
+      connect_timeout_ms: 2000,
+      ping_interval_ms: 1350L,
+      pong_timeout_ms: 600L,
+      wake_jump_ms: 5000L,
+    }
+    let _ = spawn(s, fn() -> Unit {
+      run_v1_ws_loop_managed_native(
+        w, cfg_box, account_gen, stop_flag, state_mu, channels_ver, None,
+        None, None, None, recent_waits, cfg,
+        fn(_g : Int) -> Unit { ws_up.store(1) },
+        fn(_g : Int) -> Unit {
+          if ws_up.load() == 1 {
+            let now_ms = clock_now_ms(w)
+            let rel = (now_ms - t_base).to_int()
+            if drop_rel.load() < 0 { drop_rel.store(rel) }
+            let _ = ws_drops.fetch_add(1)
+            stop_flag.store(1)
+          }
+        },
+        fn(_g : Int) -> Unit { () },
+        fn(_ev : link_ui::Ev) -> Unit { () },
+        here_opt=Some(hs),
+      )
+    })
+
+    let mut waited = 0
+    while waited < 3500 && keepalive_seen.load() == 0 {
+      sleep_ms(w, 20)
+      waited = waited + 20
+    }
+    debug_assert(keepalive_seen.load() >= 1, "periodic keepalive ping sent")
+    // Hide the window while keepalive pong timeout is already ticking; here:null fires ~150ms later
+    // (at the 1500ms cooldown), well before the 600ms pong timeout expires.
+    hs.set_looked_at(0, false)
+    waited = 0
+    while waited < 1800 && ws_drops.load() == 0 {
+      sleep_ms(w, 20)
+      waited = waited + 20
+    }
+    stop_flag.store(1)
+    srv_stop.store(1)
+    sleep_ms(w, 80)
+  })
+  let _ = fs::remove_dir(w, home)
+  let k_ms = keepalive_rel.load()
+  let n_ms = null_rel.load()
+  let d_ms = drop_rel.load()
+  debug_assert(null_seen.load() >= 1 && n_ms >= 0, "expected hidden here:null ping while keepalive pong was in flight")
+  debug_assert(ws_drops.load() == 1, "in-flight pong timeout must still drop WS after here:null, drops=" + ws_drops.load().to_string())
+  let elapsed = d_ms - k_ms
+  debug_assert(k_ms >= 0 && d_ms >= k_ms && elapsed < 1300, "drop fired on original pong timeout, k=" + k_ms.to_string() + " n=" + n_ms.to_string() + " d=" + d_ms.to_string() + " elapsed=" + elapsed.to_string())
+}
