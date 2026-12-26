@@ -459,6 +459,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     const b = button(copyLabel, async () => {
       let ok = false;
       try { ok = await copy(text); } catch { /* The browser refused the copy. */ }
+      if (ok === null) return; // Another press or a different chat took over.
       b.textContent = ok ? w.copied : w.copyFailed;
       b.onblur = () => { b.textContent = copyLabel; };
     });

@@ -10,7 +10,7 @@ export function mount(pendingHash, request, core) {
   const shellLang = __LINK_LANG__;
   const i18n = __LINK_SHELL__;
   document.documentElement.lang = i18n.htmlLang;
-  const { armClipboardPromise, cancelArmedCopy, cancelCopies, copy } = clipboard(i18n);
+  const copies = clipboard(i18n);
   const get = id => document.getElementById(id);
   const app = get("app");
   const boot = get("boot");
@@ -77,7 +77,7 @@ export function mount(pendingHash, request, core) {
     clearTimeout(linkTimeout);
     clearTimeout(idleTimer);
     clock.stop();
-    cancelCopies(true);
+    copies.cancelCopies(true);
     wire?.close();
     wire = null;
     sayNews(0);
@@ -206,7 +206,7 @@ export function mount(pendingHash, request, core) {
       case "store_corrupt": return onFailure();
       case "store_clear":
         clock.stop();
-        cancelCopies();
+        chat.cancelCopy();
         session.clear().then(ok => post(ok
           ? { t: "store_clear_ok" }
           : { t: "store_clear_err", error: "clear failed" }));
@@ -232,8 +232,11 @@ export function mount(pendingHash, request, core) {
           try { history.replaceState(history.state, "", "/"); } catch {}
         }
         return;
-      case "copy_arm": return armClipboardPromise();
-      case "copy_cancel": return cancelArmedCopy();
+      // These untagged hints can arrive twice for one press, or after a
+      // different chat has started copying. The chat owns the gesture and
+      // cancels it on navigation or a matching failure.
+      case "copy_arm":
+      case "copy_cancel": return;
       case "ready":
         if (ready) return;
         clearTimeout(linkTimeout);
@@ -303,7 +306,7 @@ export function mount(pendingHash, request, core) {
 
   try {
     if (pendingHash) panel("opening", i18n.openingLink);
-    chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, copy, joining: !!pendingHash });
+    chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, joining: !!pendingHash });
     performance.mark("composer-mounted");
     session = openSession({
       post, onTaken, onFailure,

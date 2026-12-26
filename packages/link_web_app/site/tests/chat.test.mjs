@@ -61,6 +61,10 @@ async function chat(t) {
     await emit("HydrateChannel", channel(id));
     await emit("LinkReadyFor", request, id, "link");
   }
+  async function instructions(id, link = id) {
+    await emit("HydrateLink", { channel_id: id, link_id: link, owner_is_me: true, state: "WaitingRedeem" });
+    await emit("AiStepChanged", { t: "Elsewhere", a: ["", id, link, "20000"] });
+  }
   async function deliverFirst(request, expected) {
     await made("old", request);
     const [[channel_id, id, body]] = await commands("SendMessage");
@@ -101,10 +105,325 @@ async function chat(t) {
   }
 
   return {
-    back, read, frame, tap, key, type, cdp, enter, commands, visible, run, event, emit, newDraft,
-    say, mount, resume, made, deliverFirst, speech, firstMessage,
+    open, back, read, frame, tap, key, type, cdp, enter, commands, visible, run, event, emit, newDraft,
+    say, mount, resume, made, instructions, deliverFirst, speech, firstMessage,
   };
 }
+
+test("native chat: copying", { timeout: 30000 }, async t => {
+  const { open, run, read, tap, emit, commands, made, instructions } = await chat(t);
+
+  async function mount() {
+    await open(1280);
+    await run(`(async () => {
+      const { mountChat } = await import("/chat.mjs");
+      const { clipboard } = await import("/clipboard.mjs");
+      // The shell normally supplies the manual bar around app.html.
+      const bar = document.createElement("aside"), input = document.createElement("input");
+      bar.id = "copy-bar";
+      bar.hidden = true;
+      input.id = "copy-input";
+      const close = document.createElement("button");
+      close.id = "copy-close";
+      bar.append(input, close);
+      document.body.append(bar);
+      window.sent = [];
+      window.writes = [];
+      window.gestures = [];
+      window.old = Promise.withResolvers();
+      window.delayed = "first-chat";
+      let press;
+      document.addEventListener("click", e => { press = e; }, true);
+      const save = text => {
+        writes.push(text);
+        return text === delayed ? old.promise : Promise.resolve();
+      };
+      Object.defineProperty(navigator, "clipboard", { value: {
+        async write([item]) {
+          gestures.push(navigator.userActivation.isActive && !!press?.currentTarget);
+          return save(await (await item.getType("text/plain")).text());
+        },
+        writeText: save,
+      } });
+      document.execCommand = () => { writes.push("fallback"); return true; };
+      window.chat = mountChat({
+        root: document.querySelector("#app"), composer: document.querySelector("#ime"), lang: "zh",
+        send: cmd => sent.push(cmd), ...clipboard({}),
+      });
+    })()`);
+    await emit("HydrateChannel", channel("first-chat"));
+    await emit("GoOnWith", "first-chat");
+    await run("chat.ready()");
+  }
+
+  await t.test("one press arms a new chat once before either asynchronous reply", async () => {
+    await mount();
+    await tap("#new-chat");
+    await run('delayed = "new-chat"');
+    await tap("#copy-ai");
+    const [[, request]] = await commands("StartChatLinkOnly");
+    assert.deepEqual(await read("gestures"), [true]);
+    assert.deepEqual(await read("writes"), []);
+    // Do not depend on how long Chrome keeps transient activation alive.
+    await run('Object.defineProperty(navigator, "userActivation", { value: { isActive: false } })');
+    await made("new-chat", request);
+    assert.deepEqual(await commands("BringMyAi"), [["new-chat", true]]);
+    assert.deepEqual(await read("gestures"), [true]);
+    await instructions("new-chat");
+    assert.deepEqual(await read("gestures"), [true]);
+    assert.deepEqual(await read("writes"), ["new-chat"]);
+    assert.deepEqual(await commands("GaveOut"), []);
+    await run("old.resolve()");
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "WordsOf", a: ["new-chat"] }]]);
+  });
+
+  await t.test("only the new chat can finish copying AI instructions", async () => {
+    await mount();
+    await tap("#copy-ai");
+    const firstArm = await read("gestures.length");
+    await instructions("first-chat");
+    assert.deepEqual(await read("writes"), ["first-chat"]);
+    await tap("#new-chat");
+    await tap("#copy-ai");
+    const nextArm = await read("gestures.length");
+    const [[, request]] = await commands("StartChatLinkOnly");
+    await made("new-chat", request);
+    await emit("LinkAgainFailed", "first-chat", "late");
+    await instructions("new-chat");
+    assert.deepEqual(await commands("BringMyAi"), [["first-chat", true], ["new-chat", true]]);
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "WordsOf", a: ["new-chat"] }]]);
+    await run('old.reject(Error("superseded"))');
+    assert.deepEqual(await read("writes"), ["first-chat", "new-chat"]);
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "WordsOf", a: ["new-chat"] }]]);
+    assert.deepEqual(await read("gestures"), [true, true]);
+    assert.deepEqual([firstArm, nextArm], [1, 2], "both writes started before their replies");
+
+    // Opening the list must be enough, even if there is no subsequent copy.
+    await run(`window.retry = Promise.withResolvers();
+      navigator.clipboard.writeText = text => { writes.push(text); return retry.promise; };
+      delete navigator.clipboard.write`);
+    await tap("#copy-ai");
+    assert.deepEqual(await read("writes"), ["first-chat", "new-chat", "new-chat"]);
+    await tap("#history");
+    await run('retry.reject(Error("left the chat"))');
+    assert.deepEqual(await read("writes"), ["first-chat", "new-chat", "new-chat"]);
+    assert.equal((await commands("GaveOut")).length, 1);
+  });
+
+  await t.test("a late recall cannot replace the receipt of a newer invitation", async () => {
+    await mount();
+    await emit("HydrateLink", { ...myAI, channel_id: "first-chat", number: "1", call_back: "first-chat" });
+    await emit("ChatHere", "first-chat", [], [["L", "Away"]]);
+    await tap("#chat-help button");
+    assert.deepEqual(await read("writes"), ["first-chat"]);
+    await tap("#invite");
+    await emit("LinkReady", "first-chat", "new-chat");
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "LinkOf", a: ["first-chat"] }]]);
+    const note = () => read('document.querySelector("#chat-note").textContent');
+    const receipt = await note();
+    assert(receipt);
+    await run('old.reject(Error("late"))');
+    assert.deepEqual(await read("writes"), ["first-chat", "new-chat"]);
+    assert.equal(await note(), receipt);
+  });
+
+  await t.test("a late invitation failure leaves a newer recall in progress", async () => {
+    await mount();
+    await tap("#copy-ai");
+    await emit("HydrateLink", { ...myAI, channel_id: "first-chat", number: "1", call_back: "first-chat" });
+    await emit("ChatHere", "first-chat", [], [["L", "Away"]]);
+    await tap("#chat-help button");
+    await emit("InviteCmdFailed", "first-chat", "late");
+    await run("old.resolve()");
+    assert.deepEqual(await read("writes"), ["first-chat"]);
+    assert.equal(await read('document.querySelector("#chat-note").textContent'), "已复制");
+    assert.deepEqual(await commands("GaveOut"), []);
+  });
+
+  await t.test("a late invitation write leaves the unsent message's copy receipt alone", async () => {
+    await mount();
+    await tap("#invite");
+    await emit("LinkReady", "first-chat", "first-chat");
+    await emit("HydrateChannel", { ...channel("first-chat"), can_send: false, over: { t: "Over", text: "ended" } });
+    await emit("UnsentMessages", [{ channel_id: "first-chat", req_id: "new-chat", at_ms: "500",
+      shown_body: "new-chat", state: { t: "NotSent", text: "" } }]);
+    await tap(".msg-actions button");
+    await run('old.reject(Error("late"))');
+    assert.deepEqual(await read("writes"), ["first-chat", "new-chat"]);
+    assert.equal(await read('document.querySelector(".msg-actions button").textContent'), "已复制");
+    assert.deepEqual(await commands("GaveOut"), []);
+  });
+
+  await t.test("copying a code block replaces a pending invitation and its own earlier attempt", async () => {
+    await mount();
+    await emit("HydrateMessage", { channel_id: "first-chat", seq: "1", row: "0", note: { t: "Said" },
+      previous: -1, position: 0, agent: true, mine: true, author: "Lin", sent_at_ms: "500",
+      shown_body: "```\nfirst-chat\n```" });
+    await tap("#invite");
+    await tap(".msg-code button");
+    assert.deepEqual(await read("writes"), ["first-chat"]);
+    await run("window.earlier = old; old = Promise.withResolvers(); old.resolve()");
+    await tap(".msg-code button");
+    const label = () => read('document.querySelector(".msg-code button").textContent');
+    assert.equal(await label(), "已复制");
+    await run('earlier.reject(Error("late"))');
+    assert.equal(await label(), "已复制");
+    await emit("LinkReady", "first-chat", "new-chat");
+    assert.deepEqual(await commands("GaveOut"), []);
+    assert.deepEqual(await read("writes"), ["first-chat", "first-chat"]);
+    assert.equal(await read('document.querySelector("#chat-note").textContent'), "");
+    assert(!await read('document.querySelector("#invite").disabled'));
+  });
+
+  const hint = () => read('document.querySelector("#ai-hint").textContent');
+  async function refuseAI() {
+    await mount();
+    await run("delete navigator.clipboard.write; document.execCommand = () => false");
+    await tap("#copy-ai");
+    await instructions("first-chat", "link");
+    const writing = await hint();
+    await run('old.reject(Error("denied"))');
+    assert.deepEqual(await read('[document.querySelector("#copy-bar").hidden, document.querySelector("#copy-input").value]'),
+      [false, "first-chat"]);
+    return writing;
+  }
+
+  await t.test("a refused AI copy stays unsent after closing the bar and reopening the chat", async () => {
+    const writing = await refuseAI();
+    const manual = await hint();
+    await run('document.querySelector("#copy-close").click()');
+    const closed = await hint();
+    await tap("#history");
+    await tap("#rooms button");
+    assert.deepEqual(await commands("GaveOut"), []);
+    assert.deepEqual([closed, await hint()], ["没复制成，再点一次", "没复制成，再点一次"]);
+    assert.doesNotMatch(writing + manual, /已复制|粘贴|等你的 AI 进来/);
+  });
+
+  await t.test("retry the refused AI instructions without issuing another invitation", async () => {
+    await refuseAI();
+    await run('document.querySelector("#copy-close").click(); old = Promise.withResolvers()');
+    await tap("#history");
+    await tap("#rooms button");
+    await tap("#copy-ai");
+    assert.deepEqual(await commands("BringMyAi"), [["first-chat", true]]);
+    assert.deepEqual(await read("writes"), ["first-chat", "first-chat"]);
+    assert.deepEqual(await commands("GaveOut"), []);
+    assert.doesNotMatch(await hint(), /已复制|粘贴|等你的 AI 进来/);
+    await run("old.resolve()");
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "WordsOf", a: ["link"] }]]);
+    assert.equal(await hint(), "已复制，等你的 AI 进来…");
+  });
+
+  await t.test("changing chats and opening an invitation clear the manual copy bar", async () => {
+    await mount();
+    await run(`delete navigator.clipboard.write;
+      navigator.clipboard.writeText = async () => { throw Error("denied"); };
+      document.execCommand = () => false`);
+    const manual = () => read('[document.querySelector("#copy-bar").hidden, document.querySelector("#copy-input").value]');
+    async function offer() {
+      await tap("#invite");
+      await emit("LinkReady", "first-chat", "first-chat");
+      assert.deepEqual(await manual(), [false, "first-chat"]);
+    }
+    await offer();
+    await tap("#new-chat");
+    assert.deepEqual(await manual(), [true, ""]);
+    await tap("#history");
+    await tap("#rooms button");
+    await offer();
+    await run("chat.opening()");
+    assert.deepEqual(await manual(), [true, ""]);
+    assert.deepEqual(await commands("GaveOut"), []);
+  });
+});
+
+test("native chat: AI invitation replies", { timeout: 30000 }, async t => {
+  const { mount, emit, run, read, tap, commands, made, instructions } = await chat(t);
+  const busy = () => read('document.querySelector("#copy-ai").disabled');
+  const hint = () => read('document.querySelector("#ai-hint").textContent');
+  async function start() {
+    await mount();
+    await emit("HydrateChannel", channel("first-chat"));
+    await emit("GoOnWith", "first-chat");
+    await run("chat.ready()");
+    await tap("#copy-ai");
+  }
+  async function both() {
+    await start();
+    await tap("#new-chat");
+    await tap("#copy-ai");
+    const [[, key]] = await commands("StartChatLinkOnly");
+    await made("new-chat", key);
+    assert.deepEqual(await commands("BringMyAi"), [["first-chat", true], ["new-chat", true]]);
+  }
+  async function backToFirst() {
+    await tap("#history");
+    await tap("#rooms button");
+    assert.equal((await commands("ChatUp")).at(-1)[0], "first-chat");
+  }
+
+  await t.test("an old failure cannot cancel the new chat's instructions", async () => {
+    await both();
+    await emit("InviteCmdFailed", "first-chat", "old failure");
+    await emit("AiStepChanged", { t: "Failed", text: "join failure" });
+    assert(await busy());
+    await instructions("new-chat");
+    assert.deepEqual(await read("copied"), ["new-chat"]);
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "WordsOf", a: ["new-chat"] }]]);
+  });
+
+  await t.test("a current failure allows a retry even if the old chat succeeds late", async () => {
+    await both();
+    await emit("InviteCmdFailed", "new-chat", "try again");
+    assert.equal(await busy(), false);
+    assert.equal(await hint(), "try again");
+    await tap("#copy-ai");
+    await instructions("first-chat");
+    assert(await busy());
+    assert.deepEqual(await read("copied"), []);
+    await instructions("new-chat");
+    assert.deepEqual(await commands("BringMyAi"), [["first-chat", true], ["new-chat", true], ["new-chat", true]]);
+    assert.deepEqual(await read("copied"), ["new-chat"]);
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "WordsOf", a: ["new-chat"] }]]);
+  });
+
+  await t.test("coming back alone neither copies nor saves abandoned words", async () => {
+    await start();
+    await tap("#new-chat");
+    await backToFirst();
+    await instructions("first-chat");
+    assert.deepEqual(await read("copied"), []);
+    await tap("#copy-ai");
+    assert.deepEqual(await commands("BringMyAi"), [["first-chat", true], ["first-chat", true]]);
+    assert.deepEqual(await read("copied"), []);
+    await instructions("first-chat", "new-chat");
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "WordsOf", a: ["new-chat"] }]]);
+  });
+
+  await t.test("a new press on return reuses the one outstanding request in that room", async () => {
+    await both();
+    await backToFirst();
+    await tap("#copy-ai");
+    await emit("InviteCmdFailed", "new-chat", "other failure");
+    await instructions("first-chat");
+    assert.deepEqual(await commands("BringMyAi"), [["first-chat", true], ["new-chat", true]]);
+    assert.deepEqual(await read("copied"), ["first-chat"]);
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "WordsOf", a: ["first-chat"] }]]);
+  });
+
+  await t.test("revoking a waiting link releases the button and discards its late words", async () => {
+    await start();
+    await emit("HydrateLink", { channel_id: "first-chat", link_id: "first-chat", owner_is_me: true, state: "WaitingRedeem" });
+    await emit("LinkDisconnected", "first-chat", "first-chat");
+    assert.equal(await busy(), false);
+    await tap("#copy-ai");
+    await emit("AiStepChanged", { t: "Elsewhere", a: ["", "first-chat", "first-chat", "20000"] });
+    assert.deepEqual(await read("copied"), []);
+    await instructions("first-chat", "new-chat");
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "WordsOf", a: ["new-chat"] }]]);
+  });
+});
 
 test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
   const { back, read, frame, tap, key, type, cdp, enter, commands, visible, run,
