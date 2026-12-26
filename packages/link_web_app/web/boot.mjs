@@ -719,7 +719,9 @@ async function followLoad(copy) {
   }
 }
 
-const wasmRespPromise = fetch(WASM_URL, { credentials: "same-origin" }).then((resp) => {
+const request = Y.__mlWasmRequest ?? fetch(WASM_URL, { credentials: "same-origin" });
+delete Y.__mlWasmRequest;
+const wasmRespPromise = request.then((resp) => {
   if (!resp.ok) throw new Error("HTTP " + resp.status);
   wasmFetchMs = now() - t0;
   wasmBytes = +resp.headers.get("content-length") || 0;
