@@ -784,6 +784,12 @@ const postBridge = (obj) => {
 let writeChain = Promise.resolve();
 let nextWrite = null;
 let clears = 0;
+// The parts of the messages that changed, by number: they go with the next write.
+let changedParts = new Map();
+const numbered = (arg) => {
+  const at = arg.indexOf(":");
+  return [Number(arg.slice(0, at)), arg.slice(at + 1)];
+};
 let wsRetryTimer = 0;
 let wsPingTimer = 0;
 let wsPongTimer = 0;
@@ -935,23 +941,33 @@ function handleWebOp(kind, arg) {
     showStoreCorrupt(i18n.storeErrBody);
     return;
   }
+  if (kind === "store_part") {
+    changedParts.set(...numbered(arg));
+    return;
+  }
   if (kind === "store_put") {
     if (!bootStoreLoaded || bootStoreFailed || !tabOwned) {
       console.error("monoid.link refused store_put (boot store not loaded, corrupt, or lost tab ownership)");
       return;
     }
     if (nextWrite) {
-      nextWrite.text = arg;
+      nextWrite.state = arg;
       return;
     }
-    const write = (nextWrite = { text: arg, clears });
+    const write = (nextWrite = { state: arg, parts: changedParts, clears });
     writeChain = writeChain
       .then(async () => {
-        if (nextWrite === write) nextWrite = null;
+        if (nextWrite === write) {
+          nextWrite = null;
+          changedParts = new Map();
+        }
         if (write.clears !== clears || !bootStoreLoaded || !tabOwned || bootStoreFailed) return;
         const db = await ensureDb();
-        const res = await saveEncryptedState(db, TAB_OWNER_ID, crypto.subtle, crypto, write.text);
-        if (!res.ok) {
+        const [count, text] = numbered(write.state);
+        const res = await saveEncryptedState(db, TAB_OWNER_ID, crypto.subtle, crypto, text, count, write.parts);
+        if (res.ok) {
+          write.parts.clear();
+        } else {
           if (res.reason === "owner_lost") {
             handleTabTakenOver();
           } else {
@@ -963,6 +979,10 @@ function handleWebOp(kind, arg) {
       .catch((err) => {
         console.error("monoid.link store_put threw", err);
         postBridge({ t: "store_put_err", error: String(err?.message || err || "write failed") });
+      })
+      .then(() => {
+        // (what could not be written goes with the next one, but where that has something newer)
+        if (write.clears === clears) for (const [n, part] of write.parts) if (!changedParts.has(n)) changedParts.set(n, part);
       });
     return;
   }
@@ -977,6 +997,7 @@ function handleWebOp(kind, arg) {
     // (what comes from here on is written after it)
     clears += 1;
     nextWrite = null;
+    changedParts = new Map();
     writeChain = writeChain
       .then(async () => {
         // (the chats are another tab's by now)

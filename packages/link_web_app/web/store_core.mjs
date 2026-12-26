@@ -124,8 +124,9 @@ export async function getOrCreateKey(db, subtle) {
   });
 }
 
-// All but the messages is one record, `STATE_ID`. The messages may be in it, or beside it in parts: as many as it says it
-// has (`parts`), under the numbers from 0 on, each bound to its own, so that none is ever read in the place of another.
+// All but the messages is one record, `STATE_ID`. The messages are beside it in parts: as many as it says it has (`parts`;
+// none: they are in it, as they were until 2026-12), under the numbers from 0 on, each bound to its own, so that none is
+// ever read in the place of another.
 const cipher = (iv, part) =>
   part === undefined ? { name: "AES-GCM", iv } : { name: "AES-GCM", iv, additionalData: enc.encode(`part ${part}`) };
 
@@ -152,17 +153,19 @@ export async function loadEncryptedState(db, subtle) {
   return { value, parts };
 }
 
-// Encrypt outside any transaction, then verify `owner === ownerId` AND write state in ONE readwrite tx.
+// Encrypt outside any transaction, then verify `owner === ownerId` AND write in ONE readwrite tx: the state, those of the
+// `count` parts beside it that changed (`parts`, by number), and nothing that may be left beyond them.
 // A store with no owner at all is the one opened anew after the chats were cleared: whoever writes to it first owns it.
-export async function saveEncryptedState(db, ownerId, subtle, cryptoObj, jsonText) {
+export async function saveEncryptedState(db, ownerId, subtle, cryptoObj, jsonText, count, parts) {
   const key = await getOrCreateKey(db, subtle);
-  const iv = new Uint8Array(12);
-  cryptoObj.getRandomValues(iv);
-  const ct = await subtle.encrypt(
-    { name: "AES-GCM", iv },
-    key,
-    enc.encode(jsonText),
-  );
+  const seal = async (text, part) => {
+    const iv = cryptoObj.getRandomValues(new Uint8Array(12));
+    return { v: 1, iv, ct: await subtle.encrypt(cipher(iv, part), key, enc.encode(text)) };
+  };
+  const [state, ...changed] = await Promise.all([
+    seal(jsonText),
+    ...Array.from(parts, async ([part, text]) => [part, await seal(text, part)]),
+  ]);
 
   return new Promise((resolve) => {
     let ownerLost = false;
@@ -207,12 +210,19 @@ export async function saveEncryptedState(db, ownerId, subtle, cryptoObj, jsonTex
         return;
       }
       try {
-        const putReq = stateStore.put({ v: 1, iv, ct }, STATE_ID);
-        putReq.onerror = () => {
-          finish({ ok: false, reason: "write_error", error: String(putReq.error?.message || putReq.error || "put failed") });
-        };
+        for (const [id, record] of [[STATE_ID, { ...state, parts: count }], ...changed]) {
+          const putReq = stateStore.put(record, id);
+          putReq.onerror = () => {
+            finish({ ok: false, reason: "write_error", error: String(putReq.error?.message || putReq.error || "put failed") });
+          };
+        }
+        stateStore.delete(IDBKeyRange.bound(count, Infinity));
       } catch (err) {
         finish({ ok: false, reason: "write_error", error: String(err?.message || err || "put threw") });
+        // (what was put before it goes with it: the state is never written without its parts)
+        try {
+          tx.abort();
+        } catch {}
       }
     };
     ownerReq.onerror = () => {
