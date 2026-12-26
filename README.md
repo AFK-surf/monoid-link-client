@@ -32,9 +32,12 @@ Two `link_runtime` tests need a running relay. Without `MONOID_LINK_LIVE_E2E_JSO
 Use Node 24, esbuild 0.25.12, Binaryen 134 and the pinned Pion compiler. Run from the repository root. Set `CHROME` to a Chrome executable for the browser tests if `google-chrome` is unavailable.
 
 ```sh
-node --test packages/link_web_app/site/*.test.mjs packages/link_web_app/site/tests/*.test.mjs
+node --test --test-concurrency=1 packages/link_web_app/site/*.test.mjs packages/link_web_app/site/tests/*.test.mjs
 node packages/link_web_app/build-dist.mjs --skip-cli
+node --test packages/link_web_app/tests/entry.mjs
 ```
+
+The entry tests use the page Worker and the built files on loopback. Chrome types into the editor while the Wasm response is held back, then checks the draft once the chat is ready. Both `/` and `/join` have a 300 KB budget per language, including the Brotli-compressed HTML, styles, icon, initial script, one language module and core. Set `LINK_WEB_DIST` if you passed a custom `--out` path.
 
 For a release, omit `--skip-cli` so the builder downloads and checks the installers' binaries. The Worker serves the resulting `packages/link_web_app/dist` directory. The first script removes the invitation fragment before fetching the core and the localized module. A draft can be typed before WebAssembly finishes loading. The existing encrypted store remains readable by the previous page.
 
@@ -45,6 +48,7 @@ For a release, omit `--skip-cli` so the builder downloads and checks the install
 - default-server constant guard across `packages/`
 - cut supervision control guard (`approve_send`, `msg_budget`, `sent_count`)
 - `pionc check --locked` and `pionc test --locked` (Linux x64)
+- Web build, Worker, browser, startup and download size tests
 
 Native platform keystore code is **not** compiled or tested by this CI workflow:
 

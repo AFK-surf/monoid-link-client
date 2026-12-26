@@ -4,6 +4,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { browser } from "./chrome.mjs";
 
+const myAI = { channel_id: "old", link_id: "L", owner_is_me: true,
+  state: "Connected", agent_label: "Claude", label: "我的 AI" };
+const theirAI = { ...myAI, link_id: "R", owner_is_me: false, agent_label: "Codex", label: "Maya的 AI" };
+
 function channel(channel_id, peer_user_id = "") {
   return {
     channel_id, peer_user_id, peer_display_name: peer_user_id ? "Maya" : "", people: [],
@@ -12,7 +16,8 @@ function channel(channel_id, peer_user_id = "") {
   };
 }
 
-test("native chat", { timeout: 60000 }, async t => {
+// Each group starts with a clean browser profile and has its own time limit.
+async function chat(t) {
   const { open, back, read, frame, tap, key, type, cdp } = await browser(t);
   const enter = () => key("Enter", 13);
   const commands = async name => (await read("sent")).filter(c => c.t === name).map(c => c.a);
@@ -46,26 +51,6 @@ test("native chat", { timeout: 60000 }, async t => {
       });
     })()`);
   }
-  await t.test("a first join confirmed after startup resumes only on an empty page", async () => {
-    for (const width of [390, 1280]) {
-      await mount({ width });
-      await run("chat.ready()");
-      await emit("HydrateChannel", channel("old", "peer"));
-      await emit("GoOnWith", "old");
-      assert.equal(await visible("#more"), true);
-      assert.deepEqual((await commands("ChatUp")).at(-1), ["old"]);
-
-      await mount({ width });
-      await run("chat.ready()");
-      await tap("#ime");
-      await type("kept here");
-      await emit("HydrateChannel", channel("old", "peer"));
-      await emit("GoOnWith", "old");
-      assert.equal(await visible("#more"), false);
-      assert.equal(await read("editor.value"), "kept here");
-      assert.deepEqual((await commands("ChatUp")).at(-1), [""]);
-    }
-  });
 
   async function resume() {
     await emit("HydrateChannel", channel("old", "peer"));
@@ -86,6 +71,54 @@ test("native chat", { timeout: 60000 }, async t => {
     }] });
     await emit("MessageSendResult", id, channel_id, true, false, "");
   }
+
+  async function speech(selector, role = "button") {
+    const { root } = await cdp("DOM.getDocument");
+    const { nodeId } = await cdp("DOM.querySelector", { nodeId: root.nodeId, selector });
+    const { nodes } = await cdp("Accessibility.getPartialAXTree", { nodeId, fetchRelatives: false });
+    const node = nodes.find(n => n.role.value === role && !n.ignored);
+    return node && [node.name.value, node.description?.value];
+  }
+
+  async function firstMessage(width, lang) {
+    await mount({ width, lang });
+    await run("chat.ready()");
+    await type("first");
+    await enter();
+    const [[, request]] = await commands("StartChatLinkOnly");
+    await deliverFirst(request, "first");
+  }
+
+  return {
+    back, read, frame, tap, key, type, cdp, enter, commands, visible, run, event, emit,
+    say, mount, resume, made, deliverFirst, speech, firstMessage,
+  };
+}
+
+test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
+  const { back, read, tap, key, type, cdp, enter, commands, visible, run,
+    event, emit, mount, resume, made, deliverFirst, speech } = await chat(t);
+
+  await t.test("a first join confirmed after startup resumes only on an empty page", async () => {
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      await run("chat.ready()");
+      await emit("HydrateChannel", channel("old", "peer"));
+      await emit("GoOnWith", "old");
+      assert.equal(await visible("#more"), true);
+      assert.deepEqual((await commands("ChatUp")).at(-1), ["old"]);
+
+      await mount({ width });
+      await run("chat.ready()");
+      await tap("#ime");
+      await type("kept here");
+      await emit("HydrateChannel", channel("old", "peer"));
+      await emit("GoOnWith", "old");
+      assert.equal(await visible("#more"), false);
+      assert.equal(await read("editor.value"), "kept here");
+      assert.deepEqual((await commands("ChatUp")).at(-1), [""]);
+    }
+  });
 
   await t.test("typing before mount, Shift+Enter, a second send and a live caret", async () => {
     await mount({ before: "first" });
@@ -164,14 +197,6 @@ test("native chat", { timeout: 60000 }, async t => {
     await enter();
     assert.deepEqual(await read("[editor.value, sent, copied]"), ["你好", [], []]);
   });
-
-  async function speech(selector, role = "button") {
-    const { root } = await cdp("DOM.getDocument");
-    const { nodeId } = await cdp("DOM.querySelector", { nodeId: root.nodeId, selector });
-    const { nodes } = await cdp("Accessibility.getPartialAXTree", { nodeId, fetchRelatives: false });
-    const node = nodes.find(n => n.role.value === role && !n.ignored);
-    return node && [node.name.value, node.description?.value];
-  }
 
   await t.test("copy AI instructions, never the waiting message", async () => {
     await mount();
@@ -304,10 +329,12 @@ test("native chat", { timeout: 60000 }, async t => {
     assert.deepEqual(await commands("LinkAgain"), []);
     assert.deepEqual(await read("copied"), ["link"]);
   });
+});
 
-  const myAI = { channel_id: "old", link_id: "L", owner_is_me: true,
-    state: "Connected", agent_label: "Claude", label: "我的 AI" };
-  const theirAI = { ...myAI, link_id: "R", owner_is_me: false, agent_label: "Codex", label: "Maya的 AI" };
+test("native chat: AI activity and permissions", { timeout: 60000 }, async t => {
+  const { read, frame, tap, type, cdp, enter, commands, visible, run,
+    event, emit, say, mount, resume, speech, firstMessage } = await chat(t);
+
   const status = () => read("document.querySelector('#chat-agents')?.innerText || ''");
   const dots = () => read(`[...document.querySelectorAll("#chat-agents .online:not([hidden])")]
     .map(dot => dot.nextElementSibling.textContent)`);
@@ -583,6 +610,10 @@ test("native chat", { timeout: 60000 }, async t => {
     assert(!await visible("#history"));
     assert(await visible("#brand"));
   });
+});
+
+test("native chat: navigation and reading position", { timeout: 60000 }, async t => {
+  const { back, read, frame, tap, commands, visible, run, emit, say, mount, resume } = await chat(t);
 
   for (const width of [390, 999]) {
     await t.test("pick one of two identical remarks by sequence at " + width, async () => {
@@ -721,15 +752,10 @@ test("native chat", { timeout: 60000 }, async t => {
     await resume();
     assert(!await visible(badge));
   });
+});
 
-  async function firstMessage(width, lang) {
-    await mount({ width, lang });
-    await run("chat.ready()");
-    await type("first");
-    await enter();
-    const [[, request]] = await commands("StartChatLinkOnly");
-    await deliverFirst(request, "first");
-  }
+test("native chat: editor layout", { timeout: 60000 }, async t => {
+  const { read, frame, tap, key, type, cdp, commands, emit, firstMessage } = await chat(t);
 
   // Record the rendered surface, native text line and hit areas on each frame.
   async function track(event, duration = 0) {

@@ -10,9 +10,9 @@ import { join } from "node:path";
 
 const source = name => readFile(new URL("../" + name, import.meta.url), "utf8");
 
-export async function browser(t) {
-  const html = await source("app.html");
-  const server = createServer(async ({ url }, res) => {
+export async function browser(t, serve) {
+  const html = serve ? null : await source("app.html");
+  async function serveSource({ url }, res) {
     res.setHeader("Content-Security-Policy", "default-src 'self'");
     if (url === "/") {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -27,7 +27,8 @@ export async function browser(t) {
     } else {
       res.writeHead(404).end();
     }
-  });
+  }
+  const server = createServer(serve ?? serveSource);
   server.listen(0, "127.0.0.1");
   t.after(() => server.close());
   await once(server, "listening");
@@ -93,7 +94,7 @@ export async function browser(t) {
       throw new Error("Timed out waiting for " + method, { cause: error });
     }
   }
-  async function open(width) {
+  async function open(width, path = "/") {
     // A resized previous page can push a mobile history entry while the
     // next navigation is in flight. Leave it before changing the viewport.
     const left = navigation("Page.loadEventFired");
@@ -102,7 +103,7 @@ export async function browser(t) {
     const mobile = width < 768;
     await cdp("Emulation.setDeviceMetricsOverride", { width, height: mobile ? 844 : 820, mobile, deviceScaleFactor: 3 });
     const loaded = navigation("Page.loadEventFired");
-    await cdp("Page.navigate", { url: origin + "/" });
+    await cdp("Page.navigate", { url: origin + path });
     await loaded;
     await frame();
   }
