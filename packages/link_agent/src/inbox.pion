@@ -16,9 +16,15 @@ fn Cursor::hash_known(self : Cursor) -> Bool {
   self.hash.length() == 32 && (self.seq == 0L || !link_core::ct_bytes_eq(self.hash, link_core::zero_32()))
 }
 
-///| Where this agent begins: right after the message its admission names. Nothing from before is readable to it.
+///| Right after the message its admission names. In a chat whose signed log lets whoever comes read it from its start
+///| (`Room::from_start`) an agent begins at `room_start` instead: the earlier keys were sealed to it too.
 pub fn first_cursor(self_agent : link_core::RosterAgent) -> Cursor {
   Cursor::{ seq: self_agent.anchor_seq, hash: self_agent.anchor_msg_hash }
+}
+
+///| Before the room's first message.
+pub fn room_start() -> Cursor {
+  Cursor::{ seq: 0L, hash: link_core::zero_32() }
 }
 
 pub struct Message {
@@ -37,6 +43,9 @@ pub struct Message {
   pub label : Option[String]
   // As a person sees it: nothing hidden from them is told to an agent.
   pub text : String
+  // What this agent's own person said beside it to this agent alone; nobody else in the room can read it. `text` is ""
+  // where that is all the message says.
+  pub aside : Option[link_core::Aside]
   pub sent_at_ms : Int64
 }
 
@@ -93,7 +102,9 @@ pub fn keys_missing(invite : Invite, cursor : Cursor, keys : Array[(Int64, Bytes
 ///| the log, everyone's key logs and the missing keys, then give the same answer again. `log_read_since`: the room's log
 ///| and everyone's key logs were read after this answer came, so an entry a message names and the log does not have is
 ///| made up, and one whose writer does not check out is false. (A person's new device is in their own key log alone.) A
-///| key given with no bytes is one whose box does not open: the messages under it are counted as unreadable.
+///| key given with no bytes is one whose box does not open: the messages under it are counted as unreadable. `own` opens
+///| what is said to this agent alone; without it such a message is read past, as one said to somebody else.
+///| After `asides_most` of those the page ends early, `has_more`: opening one costs what checking dozens of messages does.
 pub fn read_page(
   invite : Invite,
   room : Room,
@@ -102,6 +113,8 @@ pub fn read_page(
   cursor : Cursor,
   answer : json::Json,
   log_read_since~ : Bool = false,
+  own~ : Option[AgentKeys] = None,
+  asides_most~ : Int = 2147483647,
 ) -> Result[Page, AgentError] {
   let own_root = match room.state.find_agent(invite.link_id) {
     Some(a) => a.admitted_by_root_id
@@ -110,7 +123,10 @@ pub fn read_page(
   let messages : Array[Message] = []
   let mut unreadable = 0
   let mut at = cursor
+  let mut asides = 0
+  let mut stopped = false
   for r in rows_after(invite, cursor.seq, answer)? {
+    if asides >= asides_most { stopped = true; break }
     if r.seq != at.seq + 1L { return Err(AgentError::Again("a message is missing before " + r.seq.to_string())) }
     if r.epoch_id > room.state.current_epoch { return Err(AgentError::Again("the room's log is behind its messages")) }
     let key = match key_of(keys, r.epoch_id) {
@@ -149,12 +165,12 @@ pub fn read_page(
       unreadable = unreadable + 1
       continue
     }
-    match message_of(invite, room, own_root, r.seq, hash, inner) {
-      Some(m) => messages.push(m)
+    match message_of(invite, room, own_root, own, r.seq, hash, inner) {
+      Some(m) => { if m.aside is Some(_) { asides = asides + 1 }; messages.push(m) }
       None => ()
     }
   }
-  let has_more = match answer.get("has_more") { Some(json::Json::Bool(b)) => b; _ => false }
+  let has_more = stopped || match answer.get("has_more") { Some(json::Json::Bool(b)) => b; _ => false }
   Ok(Page::{ messages, unreadable, cursor: at, has_more })
 }
 
@@ -171,8 +187,8 @@ fn known_head(room : Room, head : Bytes) -> Bool {
 }
 
 ///| None for what is no talk between people and agents (`msg_type` other than text), and for what was sent for its aside
-///| alone: that is said to somebody else.
-fn message_of(invite : Invite, room : Room, own_root : Bytes, seq : Int64, hash : Bytes, inner : link_core::EnvelopeInner) -> Option[Message] {
+///| alone where that is said to somebody else.
+fn message_of(invite : Invite, room : Room, own_root : Bytes, own : Option[AgentKeys], seq : Int64, hash : Bytes, inner : link_core::EnvelopeInner) -> Option[Message] {
   match inner.msg_type { link_core::MsgType::Text => (); _ => return None }
   // An agent's person is the one who signed its entry in the log, never whom that entry or its message names.
   let (root, by_agent) = match inner.sender_kind {
@@ -183,7 +199,10 @@ fn message_of(invite : Invite, room : Room, own_root : Bytes, seq : Int64, hash 
     _ => (inner.sender_root_id, false)
   }
   let said = link_core::decode_structured_message(inner.body_json)
-  if said.is_aside_alone() { return None }
+  let own_side = link_core::ct_bytes_eq(root, own_root)
+  // (only the person who let this agent in is its person: what another says to it alone is no word of theirs)
+  let aside = if own_side && !by_agent { aside_to(invite, own, inner.sender_id, said.aside) } else { None }
+  if said.is_aside_alone() && aside is None { return None }
   let label = match said.agent_label {
     Some(l) => if by_agent { let c = link_core::clean_join_text(l); if c == "" { None } else { Some(c) } } else { None }
     None => None
@@ -193,13 +212,25 @@ fn message_of(invite : Invite, room : Room, own_root : Bytes, seq : Int64, hash 
     hash,
     user_id: user_of(room, root),
     by_agent,
-    own_side: link_core::ct_bytes_eq(root, own_root),
+    own_side,
     mine: by_agent && inner.sender_id == invite.link_id,
     client_msg_id: inner.client_msg_id,
     label,
-    text: link_core::clean_message_text(said.text),
+    text: if said.is_aside_alone() { "" } else { link_core::clean_message_text(said.text) },
+    aside,
     sent_at_ms: inner.created_at_ms,
   })
+}
+
+///| What `sealed` says to this agent; `None` for one to others, one that does not open and one with nothing in it.
+fn aside_to(invite : Invite, own : Option[AgentKeys], sender_id : String, sealed : Option[Bytes]) -> Option[link_core::Aside] {
+  match (own, sealed) {
+    (Some(keys), Some(b)) => match link_core::open_aside(b, invite.channel_id, sender_id, invite.link_id, keys.box_secret) {
+      Ok(Some(a)) if a.text.trim() != "" || a.waiting.length() + a.done.length() + a.open.length() > 0 => Some(a)
+      _ => None
+    }
+    _ => None
+  }
 }
 
 fn user_of(room : Room, root : Bytes) -> String {
