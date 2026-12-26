@@ -10,24 +10,31 @@ struct CommentEnd {
   key : Int64
   margin : Bool
   mine : Bool
+  tick : Bool
   mut point : Option[(Double, Double)]
 }
 
 struct DesktopConnectors {
   ends : Array[CommentEnd]
   revision : signals::Signal[Int]
+  marks : signals::Signal[Int]
+  transcript : view::Scroll
 }
 
-fn DesktopConnectors::new() -> DesktopConnectors {
-  DesktopConnectors::{ ends: [], revision: signals::signal(0) }
+fn DesktopConnectors::new(transcript : view::Scroll) -> DesktopConnectors {
+  DesktopConnectors::{ transcript, ends: [], revision: signals::signal(0), marks: signals::signal(0) }
 }
 
-fn DesktopConnectors::watch(self : DesktopConnectors, v : view::View, key : Int64, mine : Bool, margin : Bool) -> Unit {
-  let end = CommentEnd::{ id: v.id(), key, mine, margin, point: None }
+fn DesktopConnectors::watch(self : DesktopConnectors, v : view::View, key : Int64, mine : Bool, margin : Bool, tick~ : Bool = false) -> Unit {
+  let end = CommentEnd::{ id: v.id(), key, mine, margin, tick, point: None }
   self.ends.push(end)
   let placed = fn(p : Option[(Double, Double)]) {
     if end.point != p {
+      // The margins only follow changes in which marks are visible.
+      // A wheel in either margin and a moving line leave them alone.
+      let changed = !margin && end.point.is_none() != p.is_none()
       end.point = p
+      if changed { self.marks.set(self.marks.untracked() + 1) }
       self.revision.set(self.revision.untracked() + 1)
     }
   }
@@ -56,29 +63,43 @@ fn DesktopConnectors::has_end(self : DesktopConnectors, key : Int64, margin : Bo
   false
 }
 
-// Lead horizontally past the widest bubble before turning. Identical
-// control positions for adjacent remarks keep their order in the gutter.
-fn comment_curve(side : (Double, Double), mark : (Double, Double), mine : Bool, bend : Double, bright : Bool, theme : desktop_tokens::Theme) -> paint::Line {
-  let sign = if mine { -1.0 } else { 1.0 }
-  let x = side.0 + sign * 4.0
-  let end = mark.0 - sign * 3.0
-  let start = if mine { bend.min(x) } else { bend.max(x) }
-  let points = [(x, side.1)]
-  if start != x { points.push((start, side.1)) }
-  let dx = end - start
-  let dy = mark.1 - side.1
-  let steps = (dy.abs() + dx.abs()).sqrt().ceil().to_int() + 6
-  for i in 1..=steps {
-    let t = i.to_double() / steps.to_double()
-    let u = 1.0 - t
-    let y = t * t * (3.0 - 2.0 * t)
-    // Cubic with both tangents horizontal, through the middle of the gap.
-    points.push((start + dx * (t * t * t + 1.5 * u * t), side.1 + dy * y))
+// A single cubic, starting beside the name and ending on the bubble.
+// Both tangents are horizontal. Keep the handles in the gap so that even a
+// short message turns towards the text column before the next long one.
+fn comment_path(side : (Double, Double), mark : (Double, Double), mine : Bool, edge : Double, tick : Bool, scale : Double) -> Array[Double] {
+  let sign = if mine { 1.0 } else { -1.0 }
+  let (x, y) = (mark.0 - sign * (if tick { desktop_tokens::g_20 } else { 0.0 }), mark.1)
+  let (to, bottom) = side
+  let dx = to - x
+  let dy = bottom - y
+  let points = [x, y]
+  if dy != 0.0 {
+    // Limit the error of the chords according to the actual pixel scale.
+    // The second derivative of either coordinate bounds the interpolation
+    // error by max(|B''|) / (8 * steps²).
+    let gap = (edge - x).abs().min(dx.abs())
+    let a = x + sign * (gap * 0.70).min(dx.abs() * 0.60)
+    let b = x + sign * (gap * 0.40)
+    let accel = (x - 2.0*a + b).abs().max((a - 2.0*b + to).abs()) + dy.abs()
+    let steps = (0.75 * accel / paint::curve_tol(scale)).sqrt().ceil().max(2.0).to_int()
+    for i in 1..<steps {
+      let t = i.to_double() / steps.to_double()
+      let u = 1.0 - t
+      points.push(u*u*u*x + 3.0*u*u*t*a + 3.0*u*t*t*b + t*t*t*to)
+      points.push(y + t*t*(3.0 - 2.0*t)*dy)
+    }
   }
-  let ink = if mine { theme.accent } else { theme.ink }
-  let tint = if mine { if theme.dark { 0.62 } else { 0.44 } } else { if theme.dark { 0.37 } else { 0.30 } }
-  let color = if bright { theme.accent } else { desktop_tokens::over(theme.floating, desktop_tokens::with_alpha(ink, tint)) }
-  paint::line(points, width=if bright { 1.75 } else { 1.0 }, color~)
+  points.push(to)
+  points.push(bottom)
+  points
+}
+
+// Stroke the outline once, so neighbouring samples share one anti-aliased
+// edge. Individually capped segments darken where their ends overlap.
+fn comment_curve(points : Array[Double], mine : Bool, bright : Bool, theme : desktop_tokens::Theme) -> paint::Shape {
+  let ink = if mine || bright { theme.accent } else { theme.ink }
+  let tint = if bright { 0.92 } else if mine { if theme.dark { 0.62 } else { 0.44 } } else { if theme.dark { 0.37 } else { 0.30 } }
+  paint::shape_of([(points, false)], width=if bright { 1.75 } else { 1.25 }, stroke=desktop_tokens::with_alpha(ink, tint))
 }
 
 fn desktop_connectors(parent : view::View, notes : DesktopComments) -> Unit {
@@ -86,24 +107,25 @@ fn desktop_connectors(parent : view::View, notes : DesktopComments) -> Unit {
   let _ = parent.box(fn(layer : view::View) {
     let origin = signals::signal((0.0, 0.0))
     let _ = layer.on_layout(fn(x, y, _w, _h) { origin.set((x, y)) })
-    let _ = layer.over(.Is(true)).points(.Is(false)).lines(.By(fn() {
-      let lines : Array[paint::Line] = []
+    let _ = layer.over(.Is(true)).points(.Is(false)).shapes(.By(fn() {
+      let lines : Array[paint::Shape] = []
       if !(notes.spread)() { return lines }
       let _ = links.revision.get()
       let (left, top) = origin.get()
       let width = layer.window_w()
-      let bend = desk_inset(width) - margin_inset(width) - 18.0
+      let edge = desk_inset(width) - margin_inset(width) - 36.0
       let theme = desktop_tokens::theme(layer)
       let picked = notes.picked.get()
       let over = notes.over.get()
-      let marks : Map[Int64, (Double, Double)] = Map::new()
+      let marks : Map[Int64, (Double, Double, Bool)] = Map::new()
       for end in links.ends {
-        if !end.margin && end.point is Some((x, y)) { marks.set(end.key, (x - left, y - top)) }
+        if !end.margin && end.point is Some((x, y)) { marks.set(end.key, (x - left, y - top, end.tick)) }
       }
       for end in links.ends {
-        if end.margin && end.point is Some((x, y)) && marks.get(end.key) is Some(mark) {
+        if end.margin && end.point is Some((x, y)) && marks.get(end.key) is Some((mx, my, tick)) {
           let bright = picked == Some(end.key) || over == Some(end.key)
-          lines.push(comment_curve((x - left, y - top), mark, end.mine, if end.mine { width - bend } else { bend }, bright, theme))
+          let path = comment_path((x - left, y - top), (mx, my), end.mine, if end.mine { width - edge } else { edge }, tick, layer.pixel_scale())
+          lines.push(comment_curve(path, end.mine, bright, theme))
         }
       }
       lines
