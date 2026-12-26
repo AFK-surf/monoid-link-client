@@ -247,6 +247,19 @@ async function chatPage(phone, assets) {
   Object.assign(window, { chat, say, sent, addChat, sheet: document.getElementById("chat-dialog") });
 }
 
+async function cancelRefresh(read, tap) {
+  await read(`say("Pair", "Code", "sample");
+    new Promise(resolve => {
+      const check = () => sheet.querySelector("#dialog-body button") ? resolve() : requestAnimationFrame(check);
+      check();
+    })`);
+  assert.match(await read("sheet.innerText"), /页面有新版本/);
+  assert.match(await read("sheet.innerText"), /没发/);
+  assert.equal(await read("document.activeElement.textContent"), "取消");
+  await tap("#dialog-body .choices button:last-child");
+  assert.equal(await read("sheet.open"), false);
+}
+
 test("a missing pairing file offers a manual refresh and keeps the draft on cancel", { timeout: 30000 }, async t => {
   const { open, read, tap, type } = await browser(t);
   for (const assets of [{ pair: "gone.mjs" }, { pairCss: "gone.css" }, { qr: "gone.wasm" }]) {
@@ -255,20 +268,29 @@ test("a missing pairing file offers a manual refresh and keeps the draft on canc
     await read('say("Pair", "Off"); chat.ready()');
     await tap("#ime");
     await type("A draft");
-    await read(`document.getElementById("ime").setSelectionRange(1, 4, "backward");
-      say("Pair", "Code", "sample");
-      new Promise(resolve => {
-        const check = () => sheet.querySelector("#dialog-body button") ? resolve() : requestAnimationFrame(check);
-        check();
-      })`);
-    assert.match(await read("sheet.innerText"), /页面有新版本/);
-    assert.match(await read("sheet.innerText"), /没发/);
-    assert.equal(await read("document.activeElement.textContent"), "取消");
-    await tap("#dialog-body .choices button:last-child");
-    assert.equal(await read("sheet.open"), false);
+    await read('document.getElementById("ime").setSelectionRange(1, 4, "backward")');
+    await cancelRefresh(read, tap);
     assert.deepEqual(await read(`((e) => [e.value, e.selectionStart, e.selectionEnd, e.selectionDirection])(
       document.getElementById("ime"))`), ["A draft", 1, 4, "backward"]);
   }
+});
+
+test("the refresh warning also covers a draft for a cancelled invitation", async t => {
+  const { open, read, tap, type, key } = await browser(t);
+  await open(1280);
+  await read(`(${chatPage})(false, { pair: "gone.mjs" })`);
+  await read('say("Pair", "Off"); chat.ready()');
+  const invitation = () => read('chat.opening(); say("LinkOpened", { channel_id: "new", name: "Lin", task: "Friday?", ai: "" })');
+  await invitation();
+  await key("Enter", 13);
+  await type("A draft for Lin");
+  await tap("#chat-help button");
+  assert.equal(await read('document.getElementById("ime").value'), "");
+  await cancelRefresh(read, tap);
+  await invitation();
+  await key("Enter", 13);
+  assert.equal(await read('document.getElementById("ime").value'), "A draft for Lin");
+  assert.deepEqual(await read('sent.filter(c => c.t === "SendMessage")'), []);
 });
 
 test("idle preparation skips data savers and scanners, and a failed download can be retried", { timeout: 30000 }, async t => {

@@ -60,6 +60,7 @@ export function chatWords(lang) {
     inactive: tr("没在看聊天", "沒在看聊天", "Away", "離席中", "자리 비움"),
     gone: tr("已离开", "已離開", "Left", "退出しました", "나감"),
     send: tr("发送", "傳送", "Send", "送信", "전송"),
+    sending: tr("发送中", "傳送中", "Sending…", "送信中…", "전송 중…"),
     message: tr("发消息", "傳訊息", "Message", "メッセージ", "메시지"),
     back: tr("返回", "返回", "Back", "戻る", "뒤로"),
     cancel: tr("取消", "取消", "Cancel", "キャンセル", "취소"),
