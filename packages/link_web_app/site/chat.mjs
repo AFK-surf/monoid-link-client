@@ -42,6 +42,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   const sizesItself = CSS.supports("field-sizing", "content");
   const dialog = byId("chat-dialog"), body = byId("dialog-body"), list = byId("chat-list");
   const pane = byId("messages"), title = byId("chat-title"), sample = byId("sample");
+  const agents = byId("chat-agents");
   const intro = byId("intro"), setup = byId("setup");
   const invite = byId("invite"), ai = byId("copy-ai"), split = byId("split"), submit = byId("send");
   const badge = activityDot();
@@ -89,8 +90,9 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     return "m-" + Date.now() + "-" + ++state.seq;
   }
 
-  function tell(text, receipt = false) {
+  function tell(text, receipt = false, arrival = null) {
     const note = byId("chat-note");
+    state.arrival = arrival;
     setText(note, text);
     note.hidden = !text || (receipt && !mobile.matches);
     if (receipt !== state.receipt) {
@@ -296,14 +298,61 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     setup.hidden = !!first;
     if (first) return;
     setText(setup.firstElementChild, r.given ? w.waitPeer : agent ? w.inviteNext : r.id ? w.connect : w.headline);
-    setText(setup.lastElementChild, agent ? w.myAI.replace("{}", () => agent.agent_label || "AI") + " · " + w.joined : "");
+  }
+
+  function agentName(link) {
+    const name = link.agent_label || "AI";
+    return link.label || (link.owner_is_me ? w.myAI.replace("{}", () => name) : name);
+  }
+
+  // Membership and presence arrive separately. A connected AI with no
+  // report yet has joined, but we don't know whether it is listening.
+  function showAgents(r, mine, theirs) {
+    const working = [];
+    // The other person's messages are on the left and ours on the right.
+    // On a phone, shorten distinct model names only when both sides are present.
+    const short = mobile.matches && mine.length === 1 && theirs.length === 1 &&
+      mine[0].agent_label && theirs[0].agent_label && mine[0].agent_label !== theirs[0].agent_label;
+    function side(node, links) {
+      while (node.childElementCount > links.length) node.lastElementChild.remove();
+      node.hidden = !links.length;
+      links.forEach((link, index) => {
+        let line = node.children[index];
+        if (!line) {
+          line = element("span", "", "agent");
+          line.append(element("i", "", "online"), element("bdi"), element("span"));
+          node.append(line);
+        }
+        const now = state.offline || state.ws === false ? null : r.aiNow.get(link.link_id);
+        const name = agentName(link);
+        const who = line.children[1];
+        setText(who, short ? link.agent_label : name);
+        if (short) who.setAttribute("aria-label", name);
+        else who.removeAttribute("aria-label");
+        if (!mobile.matches && who.title !== name) who.title = name;
+        line.classList.toggle("arriving", state.arrival === link.link_id);
+        line.classList.toggle("thinking", now === "Works");
+        line.classList.toggle("away", now === "Away");
+        line.firstElementChild.hidden = !now;
+        line.lastElementChild.hidden = !now;
+        setText(line.lastElementChild, now === "Listens" ? w.listening : now === "Works" ? w.thinking
+          : now === "Away" ? w.absent : "");
+        if (now === "Works") working.push({ id: link.link_id, author: name });
+      });
+    }
+    agents.hidden = !mine.length && !theirs.length;
+    side(agents.firstElementChild, theirs);
+    side(agents.lastElementChild, mine);
+    return working;
   }
 
   function draw() {
     if (state.mode === "blocked") return;
     const r = state.current;
-    const links = liveLinks(r);
-    const mine = links.filter(l => l.owner_is_me), theirs = links.find(l => !l.owner_is_me);
+    const links = ended(r) ? [] : liveLinks(r).filter(l => l.visible !== false);
+    const mine = links.filter(l => l.owner_is_me), theirs = links.filter(l => !l.owner_is_me);
+    if (state.arrival && (!mine.some(l => l.link_id === state.arrival) ||
+        r.aiNow.get(state.arrival) === "Away" || state.offline || state.ws === false)) tell("");
     const peer = peerName(r, w);
     const dual = r.agents > 0 && r.humans > 0 && !waiting(r);
     const canSplit = dual && wide.matches;
@@ -322,20 +371,20 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     else split.removeAttribute("aria-pressed");
     label(split, canSplit ? (r.sides ? w.hideSides : w.showSides) : (mobile.matches ? w.showBoth : w.both));
     if (wide.matches || split.hidden) state.people?.close();
-    title.hidden = !r.id || waiting(r);
-    title.classList.toggle("divided", canSplit && r.sides);
-    const pair = mine[0] && theirs;
-    setText(title.firstElementChild, (pair ? mine[0].agent_label : peer) || "AI");
-    setText(title.querySelector("span:last-of-type"), pair ? theirs.agent_label || "AI" : "");
-    title.querySelector("svg").toggleAttribute("hidden", !pair);
+    const working = showAgents(r, mine, theirs);
+    // In the expanded layout the person and their dot already head the side column.
+    title.hidden = !r.id || waiting(r) || (canSplit && r.sides && !!links.length);
+    setText(title.firstElementChild, peer);
     title.querySelector("i").hidden = !on;
-    showActions(r, open, mine);
+    const coming = [...r.links.values()].some(l => l.owner_is_me && !l.is_app_link && l.visible !== false && l.state === "PendingAdmit");
+    showActions(r, open, mine, coming);
     byId("compose").hidden = !open;
     composer.placeholder = !r.id && !r.unsent.length ? w.draft : w.note;
-    showHelp(r, mine);
+    showHelp(r, mine, links.length || coming);
     input();
     if (!pane.hidden) messages.show({ id: r.id || "new-chat", messages: r.messages, unsent: r.unsent,
-      me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides });
+      me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides,
+      working, hasAgents: !!links.length });
     if (list.open) fillList();
     if (state.mode === "ready") {
       historyLevel();
@@ -343,7 +392,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     }
   }
 
-  function showActions(r, open, mine) {
+  function showActions(r, open, mine, coming) {
     const actions = byId("ai-actions");
     const inline = !mobile.matches && !waiting(r);
     const receipt = !mobile.matches && waiting(r) && state.receipt;
@@ -356,7 +405,6 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     invite.setAttribute("aria-label", r.given ? w.linkOut : w.invite);
     const busy = state.clip?.room === r;
     invite.disabled = !!busy;
-    const coming = [...r.links.values()].some(l => l.owner_is_me && l.state === "PendingAdmit");
     actions.hidden = !open || !!mine.length;
     actions.classList.toggle("invited", !!receipt);
     ai.hidden = coming;
@@ -365,21 +413,24 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     const prompt = receipt ? w.connectMine : inline ? w.ai : w.copyAI;
     setText(ai.lastElementChild, action === w.ai ? prompt : action);
     ai.setAttribute("aria-label", action);
-    const hint = coming || r.words && !r.words.prompt ? w.pending : r.words?.copied ? w.copied : inline ? w.pasteShort : w.paste;
+    const hint = coming || r.words && !r.words.prompt ? w.pending : r.words?.copied ? w.copiedWaiting : inline ? w.pasteShort : w.paste;
+    actions.classList.toggle("pending", !!r.words?.copied);
     setText(byId("ai-hint"), receipt ? w.linkCopied : r.aiError || r.aiWait?.text || hint);
   }
 
-  function showHelp(r, mine) {
+  function showHelp(r, mine, hasAgents) {
     const area = byId("chat-help");
     const reconnecting = r.id && (state.offline || state.ws === false);
     const away = mine.length && !reconnecting && mine.every(l => r.aiNow.get(l.link_id) === "Away") && mine[0];
     const warning = r.doubt?.peer || state.doubts.has(r.channel?.peer_user_id)
       ? w.peerWarning.replace("{}", () => peerName(r, w)) : r.doubt?.order ? w.orderWarning : "";
+    const guide = !hasAgents && waiting(r) && (r.unsent.length || r.messages.length)
+      ? r.words?.copied ? w.pasteShort : r.words ? "" : w.later : "";
     const text = ended(r) ? r.channel.over.text || w.ended : r.undone?.text || (r.out && w.outOfReach) || warning
       || (reconnecting && w.reconnecting) || (away && w.away.replace("{}", () => away.agent_label || "AI"))
-      || (waiting(r) && (r.unsent.length || r.messages.length) ? w.later : "");
+      || guide;
     const action = ended(r) ? null : r.undone ? button(w.retry, () => command("GoOn", r.id))
-      : away ? button(w.recall, () => recall(r, away.link_id)) : null;
+      : away && writable(r) && (!away.number || away.call_back) ? button(w.recall, () => recall(r, away.link_id)) : null;
     area.hidden = !text && !action;
     const key = [r.id, text, action?.textContent, away?.link_id].join("\n");
     if (state.help !== key) {
@@ -689,6 +740,17 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     }
   }
 
+  function admit(r, link) {
+    const before = r.links.get(link.link_id);
+    if (r === state.current && state.mode === "ready" && !ended(r) && link.owner_is_me &&
+        !link.is_app_link && link.visible !== false && before?.state !== "Connected" &&
+        (before?.state === "PendingAdmit" || r.words?.id === link.link_id) &&
+        sample.hidden && !list.open && !dialog.open && !byId("chat-note").textContent) {
+      tell(agentName(link) + " " + w.joined, false, link.link_id);
+    }
+    link.state = "Connected";
+  }
+
   function receive({ t, a, previous, position, clear_text, retry_force, can_force }) {
     if (state.locked) return;
     const [x, y, z, last] = a;
@@ -791,6 +853,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
         break;
       case "HydrateLink": {
         const r = get(x.channel_id);
+        if (x.state === "Connected") admit(r, x);
         r.links.set(x.link_id, x);
         if (r.words?.id === x.link_id && x.state !== "WaitingRedeem") r.words = null;
         break;
@@ -798,7 +861,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
       case "LinkAdmitted": {
         const r = get(x);
         const l = r.links.get(y);
-        if (l) l.state = "Connected";
+        if (l) admit(r, l);
         if (r.words?.id === y) r.words = null;
         break;
       }
