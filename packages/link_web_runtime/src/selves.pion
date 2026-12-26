@@ -1,0 +1,643 @@
+// Everybody this device is.
+//
+// To the server, and to the others in their chats, somebody is a chain of keys, and two devices that were never put together
+// are two persons, each with chats of their own. Once they are put together (`pair.pion`) each of the two is both of them:
+// every one keeps their own chain, session, chats and line to the server (`WebRuntime`), and nobody they talk to sees anything
+// of it. The page has the chats of all of them in one list, and knows of one person (`WebPage`): whoever is first is the one
+// who starts a chat and who goes into one by a link.
+//
+// A chat is in one of them only. The two devices may have had one with each other: on each of them it stays what it was there.
+
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+/// What there is once, however many persons this device is.
+struct WebPage {
+  emit : (link_ui::Ev) -> Unit
+  dispatch : (String) -> Unit
+  mut tab_locked : Bool
+  mut store_corrupt : Bool
+  mut boot_store_done : Bool
+  mut boot_hash_done : Bool
+  mut pending_clear_notify : Bool
+  mut active_clear_in_flight : Bool
+  pending_boot_cmds : Array[link_ui::Cmd]
+  /// Somebody looks at the page: it is in front, and was touched not long ago.
+  mut looked_at : Bool
+  /// This is a phone, or something like it that is held in the hand.
+  mut on_phone : Bool
+  /// Their chats on another device of theirs, or from there: how far that is, and its own line to the server.
+  mut pair : Option[Pair]
+  mut pair_line : Int
+  /// Whom this device is about to be, while that is being kept.
+  mut moving_in : Option[MovesIn]
+  /// What the page was told last (`Ev::KeptElsewhere`).
+  mut elsewhere : Bool
+}
+
+/// Somebody this device is about to be: in the place `at`, whoever is there now, or as one more.
+pub struct ComesIn {
+  pub at : Int
+  pub next : WebState
+}
+
+struct MovesIn {
+  who : Array[ComesIn]
+  then : (Bool) -> Unit
+}
+
+/// All of them.
+let rt_slot : Array[WebRuntime] = []
+
+/// Whoever is first.
+fn rt() -> WebRuntime {
+  rt_slot[0]
+}
+
+fn self_at(at : Int) -> Option[WebRuntime] {
+  for r in rt_slot { if r.at == at { return Some(r) } }
+  None
+}
+
+/// Whoever of them is in the chat `cid`.
+fn self_in(cid : String) -> Option[WebRuntime] {
+  for r in rt_slot { if r.state.find_channel(cid) is Some(_) { return Some(r) } }
+  None
+}
+
+/// Whether the chat `cid` is there as somebody else than `r`.
+fn in_as_another(r : WebRuntime, cid : String) -> Bool {
+  self_in(cid) is Some(other) && other.at != r.at
+}
+
+fn self_of_user(user_id : String) -> Option[WebRuntime] {
+  for r in rt_slot { if user_id != "" && r.state.user_id == user_id { return Some(r) } }
+  None
+}
+
+// ---- What each of them has of its own ----
+
+/// What each of them asks the server is numbered apart, and so are its lines: by that it is known whose an answer is.
+let ids_apart : Int = 0x2000000
+/// The lines of a pairing are of nobody.
+let pair_lines_from : Int = 0x40000000
+
+/// The number after `id`, of the same one of them.
+pub fn next_id(id : Int) -> Int {
+  if id % ids_apart == ids_apart - 1 { id - ids_apart + 2 } else { id + 1 }
+}
+
+fn self_of_id(id : Int) -> Option[WebRuntime] {
+  self_at(id / ids_apart)
+}
+
+/// Sets the clock `kind`, or stops it: each of them has its own (`timers.mjs`).
+fn clock_op(r : WebRuntime, kind : String, ms~ : Int = 0) -> Unit {
+  let value = if ms > 0 { ms.to_string() } else { "" }
+  web_op(kind, if r.at == 0 { value } else { value + "@" + r.at.to_string() })
+}
+
+/// What one of them has to say to the page. The account the page shows is that of whoever is first.
+fn say_as(page : WebPage, at : Int, ev : link_ui::Ev) -> Unit {
+  let of_account = match ev {
+    link_ui::Ev::HydrateAccount(_, _, _, _, _) | link_ui::Ev::HydrateProfile(_, _) | link_ui::Ev::ServerSyncDone(_, _) => true
+    _ => false
+  }
+  if at == 0 || !of_account { (page.emit)(ev) }
+}
+
+/// The page is connected while any of them is. If only `r` is not, it is of its chats alone that nothing is known now.
+fn tell_connection(r : WebRuntime) -> Unit {
+  let mut up = false
+  for one in rt_slot { if one.ws_open && one.ws_authed { up = true } }
+  if !up || (r.ws_open && r.ws_authed) {
+    (r.page.emit)(link_ui::Ev::WsConnectionState(up))
+    return ()
+  }
+  for ch in r.state.channels {
+    if r.here.get(ch.channel_id) is Some(h) && (h.people.length() > 0 || h.ais.length() > 0) {
+      (r.emit)(link_ui::Ev::ChatHere(ch.channel_id, [], []))
+    }
+  }
+}
+
+/// `named`: it is their name that changed, which is kept from before they have anything else here.
+fn save_state(r : WebRuntime, named~ : Bool = false) -> Unit {
+  if !can_save_state(r.page.store_corrupt, r.page.tab_locked, r.page.boot_store_done) || gives_way(r) {
+    return ()
+  }
+  if !named && r.state.user_id == "" && r.state.channels.length() == 0 {
+    return ()
+  }
+  store_state(r.at, r.state)
+}
+
+fn store_state(at : Int, st : WebState) -> Unit {
+  let whose = if at == 0 { "" } else { "@" + at.to_string() }
+  for due in st.take_parts_due() {
+    web_op("store_part", "\{due.0}\{whose}:\{due.1}")
+  }
+  web_op("store_put", "\{st.parts()}\{whose}:\{st.to_json_str()}")
+}
+
+// ---- What the page asks for ----
+
+/// Whom it is asked of: whoever is in the chat it is about, or else whoever is first.
+fn self_for(cmd : link_ui::Cmd) -> WebRuntime {
+  let cid = match cmd {
+    link_ui::Cmd::GaveOut(link_ui::GivenOut::WordsOf(lid)) => {
+      for r in rt_slot { if r.state.find_pending_invite(lid) is Some(_) { return r } }
+      ""
+    }
+    link_ui::Cmd::GaveOut(link_ui::GivenOut::LinkOf(cid)) | link_ui::Cmd::LinkAgain(cid) | link_ui::Cmd::GoOn(cid) |
+    link_ui::Cmd::LeaveChat(cid) => cid
+    link_ui::Cmd::BringMyAi(cid, _) | link_ui::Cmd::RemovePerson(cid, _) | link_ui::Cmd::DisconnectLink(cid, _) |
+    link_ui::Cmd::SendAgain(cid, _) | link_ui::Cmd::DiscardPendingSend(cid, _) => cid
+    link_ui::Cmd::SendMessage(cid, _, _) => cid
+    _ => ""
+  }
+  self_in(cid).unwrap_or(rt())
+}
+
+/// The chat `cid` is up now (`""`: none is).
+fn chat_is_up(cid : String) -> Unit {
+  let whose = match self_in(cid) {
+    Some(r) => r.at
+    None if cid == "" => -1
+    None => return ()
+  }
+  for r in rt_slot {
+    let up = if r.at == whose { cid } else { "" }
+    if r.state.chat_up != Some(up) {
+      r.state.chat_up = Some(up)
+      save_state(r)
+      say_where(r)
+    }
+  }
+}
+
+/// Whoever is first starts a chat: till it is there, none is up.
+fn no_chat_is_up() -> Unit {
+  for r in rt_slot { r.state.chat_up = if r.at == 0 { None } else { Some("") } }
+}
+
+/// They go by `name` now, in all of their chats.
+fn go_by(page : WebPage, name : String) -> Unit {
+  let asked : Array[WebRuntime] = []
+  for r in rt_slot {
+    r.state.display_name = name
+    save_state(r, named=true)
+    if r.state.session_token != "" && (r.at == 0 || !is_local_device_revoked(r.state)) { asked.push(r) }
+  }
+  (page.emit)(link_ui::Ev::HydrateProfile("", name))
+  let mut left = asked.length()
+  let mut trouble = link_ui::Notice::Nothing
+  if left == 0 {
+    (page.emit)(link_ui::Ev::DisplayNameSaveDone(true, trouble))
+    return ()
+  }
+  for r in asked {
+    put_display_name(r, fn(st : Int, resp : String) -> Unit {
+      left = left - 1
+      if !parse_http_status_ok(st) { trouble = link_ui::Notice::Failed(link_ui::why_of_status(st, resp)) }
+      if left == 0 { (page.emit)(link_ui::Ev::DisplayNameSaveDone(trouble == link_ui::Notice::Nothing, trouble)) }
+    })
+  }
+}
+
+// ---- Another device of theirs (`pair.pion`) ----
+
+/// Whether there is anything to `r` that its person would miss.
+fn is_somebody(r : WebRuntime) -> Bool {
+  r.state.channels.length() > 0 || r.state.joins.length() > 0 || r.state.mates.length() > 0 ||
+    r.in_flight_creates.length() > 0 || r.card_waiters.length() > 0
+}
+
+fn name_here() -> String {
+  for r in rt_slot { if r.state.display_name != "" { return r.state.display_name } }
+  ""
+}
+
+fn pair_of(page : WebPage) -> Pair {
+  match page.pair {
+    Some(p) => p
+    None => {
+      let p = Pair::new(PairIo::{
+        join: fn(room : String, shows : Bool) -> Unit {
+          page.pair_line = if page.pair_line >= 0x7ffffff0 { pair_lines_from + 1 } else { page.pair_line + 1 }
+          let _ = web_ws_open(page.pair_line, pair_ws_url(rt().origin, room, shows))
+        },
+        leave: fn() -> Unit {
+          web_ws_close(page.pair_line)
+          page.pair_line = page.pair_line + 1
+        },
+        say: fn(text : String) -> Unit { let _ = web_ws_send(page.pair_line, text) },
+        wake_in: fn(ms : Int) -> Unit { web_op("pair_after", ms.to_string()) },
+        now_ms: web_wall_ms,
+        random: web_random_bytes,
+        log: eprintln,
+        tell: fn(now : link_ui::PairNow) -> Unit { (page.emit)(link_ui::Ev::Pair(now)) },
+        on_phone: fn() -> Bool { page.on_phone },
+        mine: fn() -> Array[WebState] {
+          let out : Array[WebState] = []
+          // (a device that is no device of theirs any more has nothing of them to give)
+          for r in rt_slot { if is_somebody(r) && !is_local_device_revoked(r.state) { out.push(r.state) } }
+          out
+        },
+        name: name_here,
+        ask: fn(by : PairAs, method : String, path : String, body : String, session : Bool, on_done : (Int, String) -> Unit) -> Unit {
+          match by {
+            PairAs::Mine(user_id) => match self_of_user(user_id) {
+              Some(r) => send_http_inner(r, method, path, body, true, session, false, false, false, false, on_done)
+              None => on_done(410, "")
+            }
+            PairAs::New(st) => send_http_inner(rt(), method, path, body, true, session, false, false, false, false, on_done, by=Some(st))
+          }
+        },
+        own_chain: fn(user_id : String, chain : link_core::PersonChainState, moved_on : Bool) -> Unit {
+          match self_of_user(user_id) {
+            Some(r) => {
+              put_verified_chain(r, user_id, chain)
+              if moved_on { save_state(r) }
+            }
+            None => ()
+          }
+        },
+        met: fn(user_id : String, group : String, mate : Mate) -> Unit {
+          match self_of_user(user_id) {
+            Some(r) => {
+              r.state.group = group
+              r.state.keep_mate(mate)
+              save_state(r)
+              tell_kept_elsewhere(page)
+            }
+            None => ()
+          }
+        },
+        move_in: fn(given : Array[WebState], then : (Bool) -> Unit) -> Unit { move_in(page, given, then) },
+      })
+      page.pair = Some(p)
+      p
+    }
+  }
+}
+
+/// Whether `id` is a line of a pairing. If it is the one there is, `take` is told what came of it.
+fn on_pair_line(id : Int, take : (Pair) -> Unit) -> Bool {
+  if id < pair_lines_from { return false }
+  let page = rt().page
+  match page.pair { Some(p) if id == page.pair_line => take(p); _ => () }
+  true
+}
+
+/// Where each of `given` goes, beside `mine`: everybody this device is, whoever is first first. Somebody it was before, till
+/// this device was put out, has their place again. While there is nothing to whoever is first (`first_free`), that is the place
+/// of the first one that is given. Chats that are here already, as somebody else, are not taken a second time.
+pub fn places(mine : Array[ComesIn], first_free : Bool, given : Array[WebState]) -> Array[ComesIn] {
+  let taken : Array[Int] = []
+  let mut more = 1
+  for one in mine { if one.at >= more { more = one.at + 1 } }
+  for st in given {
+    let mut at = -1
+    for one in mine { if st.root_id_b64 != "" && one.next.root_id_b64 == st.root_id_b64 { at = one.at } }
+    taken.push(at)
+  }
+  let mut free = first_free && !taken.contains(0)
+  for i in 0..<taken.length() {
+    if taken[i] >= 0 { continue }
+    if free {
+      free = false
+      taken[i] = 0
+    } else {
+      taken[i] = more
+      more = more + 1
+    }
+  }
+  let here : Map[String, Bool] = Map::new()
+  for one in mine { if !taken.contains(one.at) { for ch in one.next.channels { here.set(ch.channel_id, true) } } }
+  let out : Array[ComesIn] = []
+  for i in 0..<given.length() {
+    let st = given[i]
+    st.leave_out(fn(cid : String) -> Bool { here.get(cid) is Some(_) })
+    for ch in st.channels { here.set(ch.channel_id, true) }
+    // (the page goes on with a chat of whoever comes to be first, or stays where it is)
+    st.chat_up = if taken[i] != 0 { Some("") } else if st.goes_on_with() == "" { Some(st.talked_in_last()) } else { st.chat_up }
+    out.push(ComesIn::{ at: taken[i], next: st })
+  }
+  out
+}
+
+/// This device is all of `given`, too, once that is kept: all of them, or none (`moved_in`).
+fn move_in(page : WebPage, given : Array[WebState], then : (Bool) -> Unit) -> Unit {
+  if !can_save_state(page.store_corrupt, page.tab_locked, page.boot_store_done) || page.active_clear_in_flight ||
+    page.moving_in is Some(_) || rt_slot.length() + given.length() > 24 {
+    then(false)
+    return ()
+  }
+  let mine : Array[ComesIn] = []
+  for r in rt_slot { mine.push(ComesIn::{ at: r.at, next: r.state }) }
+  let who = places(mine, !is_somebody(rt()), given)
+  page.moving_in = Some(MovesIn::{ who, then })
+  for one in who { store_state(one.at, one.next) }
+  web_op("store_told", "")
+}
+
+/// Whether somebody else is about to have the place of `r`: nothing of it is kept from then on.
+fn gives_way(r : WebRuntime) -> Bool {
+  match r.page.moving_in {
+    Some(m) => {
+      for one in m.who { if one.at == r.at { return true } }
+      false
+    }
+    None => false
+  }
+}
+
+/// Whether what the page asks for has to wait: it is not known yet whom it is asked of.
+fn anybody_gives_way() -> Bool {
+  for r in rt_slot { if gives_way(r) { return true } }
+  false
+}
+
+fn moved_in(page : WebPage, kept : Bool) -> Unit {
+  let m = match page.moving_in { Some(m) => m; None => return () }
+  page.moving_in = None
+  if !kept {
+    // (some of it may be there: nobody goes on with that)
+    for one in m.who {
+      match self_at(one.at) {
+        Some(r) => save_state(r, named=true)
+        None => web_op("store_drop", one.at.to_string())
+      }
+    }
+    (m.then)(false)
+    run_waiting_cmds(page)
+    return ()
+  }
+  let anew : Array[WebRuntime] = []
+  for one in m.who {
+    let r = match self_at(one.at) {
+      Some(r) => {
+        forget_who_was_here(r)
+        r.state = one.next
+        r
+      }
+      None => {
+        let r = new_self(page, one.at, one.next)
+        rt_slot.push(r)
+        r
+      }
+    }
+    if r.at == 0 { anew.insert(0, r) } else { anew.push(r) }
+  }
+  // (they go by one name here)
+  let first = rt()
+  if first.state.display_name == "" && name_here() != "" {
+    first.state.display_name = name_here()
+    save_state(first, named=true)
+  }
+  go_on_as_kept(page, anew, fn() -> Unit { (m.then)(true) })
+  // What was meant for whoever was here goes on as whoever is. Only: nobody has everything wiped who did not ask for it.
+  let waiting = page.pending_boot_cmds.copy()
+  page.pending_boot_cmds.clear()
+  for cmd in waiting {
+    if cmd is link_ui::Cmd::ClearLocalChats(_) {
+      (page.emit)(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsNotListed(link_ui::Why::Again)))
+    } else {
+      handle_cmd(cmd)
+    }
+  }
+}
+
+/// Goes on with what is kept: tells the page all of it, and reads what came since to each of `anew`, whom it did not have
+/// before. `told`: is called once the page has the chats, before it is told which of them to go on with.
+fn go_on_as_kept(page : WebPage, anew : Array[WebRuntime], told : () -> Unit) -> Unit {
+  let first = rt()
+  for r in anew {
+    if normalize_unsent_for_boot(r.state.unsent) {
+      save_state(r)
+    }
+  }
+  // (opened by a link, it goes on with no chat: the link is what stands there)
+  if first.boot_hash_raw != "" { for r in rt_slot { r.state.chat_up = Some("") } }
+  // (as its chats are told, the page may take one up by itself: `Cmd::ChatUp`)
+  let mut goes_on = ""
+  if anew.length() > 0 && anew[0].at == 0 {
+    for r in rt_slot { if goes_on == "" { goes_on = r.state.goes_on_with() } }
+  }
+  hydrate_all_from_state(first)
+  for r in rt_slot {
+    for g in given_before(r.state, web_wall_ms()) {
+      (page.emit)(link_ui::Ev::GivenBefore(g.0, g.1, g.2, g.3))
+    }
+  }
+  told()
+  if goes_on != "" { (page.emit)(link_ui::Ev::GoOnWith(goes_on)) }
+  let mut chats = 0
+  for r in rt_slot { chats = chats + r.state.channels.length() }
+  for r in anew { read_since(r, first.boot_hash_raw == "" && chats == 0) }
+}
+
+/// Reads what came since to `r`. `alone`: there is no chat here, of nobody.
+fn read_since(r : WebRuntime, alone : Bool) -> Unit {
+  connect_ws(r)
+  for ch in r.state.channels {
+    sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
+  }
+  // (closed the last time before the answer came that they are in)
+  if r.state.drop_old_joins(web_wall_ms()) {
+    save_state(r)
+  }
+  let joins = r.state.joins.copy()
+  // A first visit may have ended after joining but before the reply.
+  // Only resume this chat if it is still the only one and this visit did
+  // not open a different invitation. A page with a draft can decline.
+  let resume_first = alone && joins.length() == 1
+  for j in joins {
+    look_for_join(r, j, fn(went : WentIn) -> Unit {
+      if went is WentIn::In(cid) {
+        if resume_first && r.state.channels.length() == 1 {
+          (r.emit)(link_ui::Ev::GoOnWith(cid))
+        }
+        sync_channel(r, cid, fn(_ok : Bool) { () })
+      }
+    })
+  }
+  withdraw_expired_pending_invites(r, "")
+}
+
+/// Goes on as `r.state.display_name` wherever that is another name than the server has: with a few devices, any of them may
+/// have changed it. (What was changed here and did not get through, the page was told so.)
+fn read_my_name(r : WebRuntime) -> Unit {
+  let gen = r.state_gen
+  api_request(r, "GET", "/api/v1/me", "", true, true, fn(st : Int, body : String) -> Unit {
+    if gen != r.state_gen || !parse_http_status_ok(st) { return () }
+    let there = json::parse(body).unwrap_or(json::Json::null()).get_str("display_name").unwrap_or("")
+    if there == r.state.display_name { return () }
+    if there == "" {
+      put_display_name(r, fn(_st : Int, _resp : String) -> Unit { () })
+      return ()
+    }
+    r.state.display_name = there
+    save_state(r, named=true)
+    (r.emit)(link_ui::Ev::HydrateProfile("", there))
+  })
+}
+
+// ---- Clearing this device ----
+
+/// Nothing is left here, of nobody.
+fn clear_state_and_reset(page : WebPage) -> Unit {
+  match page.pair { Some(p) => p.halt(); None => () }
+  page.moving_in = None
+  for r in rt_slot { forget_who_was_here(r) }
+  while rt_slot.length() > 1 { let _ = rt_slot.pop() }
+  page.store_corrupt = false
+  page.pending_clear_notify = true
+  page.pending_boot_cmds.clear()
+  web_op("store_clear", "")
+}
+
+/// Leaves the chats, and wipes this device after that: nothing is wiped while one of them could not be left. Where a person
+/// has other devices, their chats go on on those: it is this device that is taken off them.
+fn clear_everybody(page : WebPage) -> Unit {
+  if page.active_clear_in_flight { return () }
+  page.active_clear_in_flight = true
+  leave_as(page, 0, 0, link_ui::Why::Again)
+}
+
+fn clear_failed(page : WebPage, why : link_ui::Notice) -> Unit {
+  page.active_clear_in_flight = false
+  (page.emit)(link_ui::Ev::ClearChatsFailed(why))
+}
+
+/// Leaves the chats of the one of them that is `i`th, and then of those after it. `failed`: so many could not be left, the
+/// first of them for `why`.
+fn leave_as(page : WebPage, i : Int, failed : Int, why : link_ui::Why) -> Unit {
+  if i >= rt_slot.length() {
+    if failed > 0 { clear_failed(page, link_ui::Notice::ClearChatsNotLeft(failed, why)) } else { take_off_as(page, 0) }
+    return ()
+  }
+  let r = rt_slot[i]
+  if has_nothing_to_leave(r) || has_other_devices(r) {
+    leave_as(page, i + 1, failed, why)
+    return ()
+  }
+  let not_listed = fn(st : Int, body : String) -> Unit {
+    clear_failed(page, link_ui::Notice::ClearChatsNotListed(link_ui::why_of_status(st, body)))
+  }
+  let list_and_leave = fn() -> Unit {
+    api_request(r, "GET", "/api/v1/channels", "", true, true, fn(st : Int, body : String) -> Unit {
+      if !parse_http_status_ok(st) {
+        not_listed(st, body)
+        return ()
+      }
+      let cids : Array[String] = []
+      for item in json::parse(body).unwrap_or(json::Json::null()).get_array("channels").unwrap_or([]) {
+        let cid = item.get_str("channel_id").unwrap_or("")
+        if cid != "" && !has_str(cids, cid) {
+          cids.push(cid)
+        }
+      }
+      for ch in r.state.channels {
+        if ch.channel_id != "" && !has_str(cids, ch.channel_id) {
+          cids.push(ch.channel_id)
+        }
+      }
+      clear_channels_seq(r, cids, 0, failed, why, fn(failed : Int, why : link_ui::Why) -> Unit { leave_as(page, i + 1, failed, why) })
+    })
+  }
+  if r.state.session_token != "" { return list_and_leave() }
+  refresh_session_only(r, fn(ok : Bool, st : Int, body : String) -> Unit { if ok { list_and_leave() } else { not_listed(st, body) } })
+}
+
+/// Nobody had a chat as `r` yet, or this device is none of theirs any more.
+fn has_nothing_to_leave(r : WebRuntime) -> Bool {
+  (r.state.session_token == "" && r.state.channels.length() == 0 && r.state.sk_device_sign_b64 == "") || is_local_device_revoked(r.state)
+}
+
+fn has_other_devices(r : WebRuntime) -> Bool {
+  my_person_chain(r.state) is Ok(chain) && has_multiple_active_devices(chain)
+}
+
+/// Whether what is kept as `st` is on another device of theirs too. It is not enough that there is one on their chain: it has
+/// to have said so (`Mate::has`).
+pub fn is_on_a_mate(st : WebState) -> Bool {
+  if st.mates.length() == 0 { return false }
+  match my_person_chain(st) {
+    Ok(chain) => {
+      for m in st.mates {
+        if m.has && m.device_id != st.device_id && is_device_active_on_chain(chain, m.device_id) { return true }
+      }
+      false
+    }
+    Err(_) => false
+  }
+}
+
+/// Tells the page whether all the chats here are on another device of theirs, wherever that is not what it was told last.
+fn tell_kept_elsewhere(page : WebPage) -> Unit {
+  let mut chats = 0
+  let mut only_here = false
+  for r in rt_slot {
+    chats = chats + r.state.channels.length()
+    if !only_here && r.state.channels.length() > 0 && !is_on_a_mate(r.state) { only_here = true }
+  }
+  let now = chats > 0 && !only_here
+  if now != page.elsewhere {
+    page.elsewhere = now
+    (page.emit)(link_ui::Ev::KeptElsewhere(now))
+  }
+}
+
+/// All chats are left that were to be. Lets go of the sessions, and of what this device is on the chains of whoever has
+/// others, from the `i`th of them on. Then there is nothing any more that it would take to try again.
+fn take_off_as(page : WebPage, i : Int) -> Unit {
+  if i >= rt_slot.length() {
+    clear_state_and_reset(page)
+    return ()
+  }
+  let r = rt_slot[i]
+  if r.state.session_token == "" && r.state.sk_device_sign_b64 == "" {
+    take_off_as(page, i + 1)
+  } else if has_other_devices(r) && !is_local_device_revoked(r.state) {
+    put_out_device(r, r.state.device_id, fn(st : Int, body : String) -> Unit {
+      if parse_http_status_ok(st) {
+        take_off_as(page, i + 1)
+      } else {
+        clear_failed(page, link_ui::Notice::ClearChatsNotListed(link_ui::why_of_status(st, body)))
+      }
+    })
+  } else {
+    // (nobody has the key it is asked with once this is over: whether the server heard it makes no difference)
+    api_request(r, "POST", "/api/v1/auth/logout", "{}", true, true, fn(_st : Int, _b : String) -> Unit { take_off_as(page, i + 1) })
+  }
+}
+
+/// The device `device_id` is none of this person any more. `then` is told what the server said to it, which may be that it
+/// was so already.
+fn put_out_device(r : WebRuntime, device_id : String, then : (Int, String) -> Unit, tries~ : Int = 0) -> Unit {
+  api_request(r, "GET", "/api/v1/users/" + r.state.user_id + "/keychain", "", true, true, fn(st : Int, body : String) -> Unit {
+    if !parse_http_status_ok(st) { return then(st, body) }
+    let entry = match handle_keychain_updated_payload(r.state, body) {
+      Ok((chain, changed, _)) => {
+        put_verified_chain(r, r.state.user_id, chain)
+        if changed { save_state(r) }
+        if !is_device_active_on_chain(chain, device_id) { return then(200, "") }
+        device_revoke_body(r.state, chain, device_id, web_random_bytes, web_wall_ms())
+      }
+      Err(e) => Err(e)
+    }
+    match entry {
+      Ok(entry) => api_request(r, "POST", "/api/v1/me/keychain/entries", entry, true, true, fn(st : Int, body : String) -> Unit {
+        // (another device of theirs was quicker, or the answer got lost: the chain says what came of it)
+        if (st == 409 || st == 0) && tries < 3 { put_out_device(r, device_id, then, tries=tries + 1) } else { then(st, body) }
+      })
+      Err(e) => {
+        eprintln("monoid.link device put out: " + e)
+        then(500, "")
+      }
+    }
+  })
+}

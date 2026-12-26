@@ -31,7 +31,8 @@ function ask(pathname, init, cf) {
     },
     MONOID_LINK_SERVER: {
       fetch: async (req) => {
-        asked.server.push(new URL(req.url).pathname);
+        const { pathname: p, search } = new URL(req.url);
+        asked.server.push(p + search);
         return new Response("{}", { headers: { "Content-Type": "application/json" } });
       },
     },
@@ -142,6 +143,36 @@ test("nothing else under /cli is there, and the server is never asked for it", a
   assert.equal(old.resp.status, 404, "a version the site was not built with");
   assert.deepEqual(old.asked.server, []);
   assert.equal((await ask(FILE, { method: "POST" })).resp.status, 404);
+});
+
+test("a code for another device opens the front page, and only its own line goes to the server", async () => {
+  const page = await ask("/pair");
+  assert.equal(page.resp.status, 200);
+  assert.equal(await page.resp.text(), "<!doctype html>");
+  assert.equal(page.resp.headers.get("cache-control"), "public, max-age=0, must-revalidate, no-transform");
+  assert.match(page.resp.headers.get("content-security-policy") ?? "", /connect-src 'self' wss:\/\/monoid\.link;/);
+  assert.deepEqual(page.asked, { assets: ["/"], server: [] });
+  site.set("/index.html.br", ["application/octet-stream", brotliCompressSync("<!doctype html>")]);
+  const packed = await ask("/pair", { headers: { "Accept-Encoding": "br" } }).finally(() => site.delete("/index.html.br"));
+  assert.deepEqual(packed.asked, { assets: ["/index.html.br"], server: [] });
+  assert.equal(packed.resp.headers.get("content-encoding"), "br");
+
+  const room = "0123456789abcdef0123456789abcdef";
+  for (const role of ["app", "daemon"]) {
+    // (the server is asked for just that, however it was written here)
+    const { asked } = await ask(`/v2/ws?role=${role}&room%5Fid=${room}&kind=%73ession`);
+    assert.deepEqual(asked, { assets: [], server: [`/v2/ws?kind=session&room_id=${room}&role=${role}`] });
+  }
+  for (const q of [
+    "", "?kind=session", `?kind=session&room_id=${room}`, `?kind=session&room_id=${room}&role=server`, `?kind=session&room_id=${room.slice(1)}&role=app`,
+    `?kind=session&room_id=${room.toUpperCase()}&role=app`, `?kind=enroll&room_id=${room}&role=app`, `?room_id=${room}&role=app`,
+    `?kind=session&room_id=${room}&role=app&token=x`, `?kind=session&kind=enroll&room_id=${room}&role=app`,
+  ]) {
+    const { resp, asked } = await ask(`/v2/ws${q}`);
+    assert.equal(resp.status, 404, q);
+    assert.deepEqual(asked, { assets: [], server: [] }, q);
+  }
+  assert.equal((await ask(`/v2/ws?kind=session&room_id=${room}&role=app`, { method: "POST" })).resp.status, 404);
 });
 
 test("the server is asked for its own paths only, and is told who asks by nobody but us", async () => {

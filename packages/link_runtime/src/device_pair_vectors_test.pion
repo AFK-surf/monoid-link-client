@@ -26,6 +26,70 @@ fn pv_part(j : json::Json, k : String) -> json::Json {
   match j.get(k) { Some(v) => v; None => panic("missing " + k) }
 }
 
+fn pv_all(j : json::Json, k : String) -> Array[json::Json] {
+  match j.get_array(k) { Some(a) => a; None => panic("missing " + k) }
+}
+
+///| One of the two devices of the file.
+fn pv_talk(side : link_core::PairSide, secret : Bytes, j : json::Json) -> link_core::PairTalk {
+  let roots : Array[Bytes] = []
+  for p in pv_all(j, "persons") {
+    assert(pv_ok(link_core::pair_who(secret, pv_hex(p, "root_id")), "who") == pv_hex(p, "who"), "who")
+    // (in whatever order it has them: a hello has them in its own)
+    roots.insert(0, pv_hex(p, "root_id"))
+  }
+  let random = link_core::concat_all([pv_hex(j, "nonce"), pv_hex(j, "sign_seed"), pv_hex(j, "box_seed")])
+  pv_ok(link_core::PairTalk::new(side, secret, j.get_bool("phone") == Some(true), roots, random), "a device")
+}
+
+fn pv_wants(j : json::Json) -> Array[link_core::PairDevice] {
+  let out : Array[link_core::PairDevice] = []
+  for d in pv_all(j, "wants") {
+    out.push(link_core::PairDevice::{
+      device_id: pv_str(d, "device_id"),
+      pk_sign: pv_c(crypto::ed25519_public_key(pv_hex(d, "sign_seed"))),
+      pk_approval_p256: pv_c(crypto::p256_public_key(pv_hex(d, "approval_p256_secret"))),
+      pk_box: pv_ok(link_core::box_public_key(pv_hex(d, "box_seed")), "box key"),
+    })
+  }
+  out
+}
+
+///| The persons of `j` who are none of `other`, in the order of a hello.
+fn pv_only(j : json::Json, other : json::Json) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for p in pv_all(j, "persons") {
+    let mut both = false
+    for o in pv_all(other, "persons") { if pv_str(o, "root_id") == pv_str(p, "root_id") { both = true } }
+    if !both { out.push(p) }
+  }
+  out
+}
+
+fn pv_gives(talk : link_core::PairTalk, j : json::Json, other : json::Json) -> Bytes {
+  let gifts : Array[link_core::PairGift] = []
+  let who = pv_only(j, other)
+  let wanted = talk.wanted()
+  assert(wanted.length() == who.length(), "a device for each of them")
+  for i in 0..<who.length() {
+    assert(wanted[i].root_id == pv_hex(who[i], "root_id") && wanted[i].device.device_id == pv_str(pv_all(other, "wants")[i], "device_id"), "and for that one")
+    gifts.push(link_core::PairGift::{ payload: pv_str(who[i], "payload").to_bytes(), by: pv_str(who[i], "device_id"), sk_sign: pv_hex(who[i], "sign_seed") })
+  }
+  assert(talk.their_group() == pv_hex(other, "group"), "what the other one goes by")
+  let parts = pv_ok(talk.give(gifts, pv_hex(j, "bundle_random")), "given")
+  assert(parts.length() == 1, "in one part")
+  parts[0]
+}
+
+fn pv_got(talk : link_core::PairTalk, j : json::Json, other : json::Json) -> Unit {
+  let given = pv_ok(talk.open(), "opened")
+  let who = pv_only(other, j)
+  assert(given.length() == who.length(), "all of them")
+  for i in 0..<who.length() {
+    assert(given[i].by == pv_str(who[i], "device_id") && given[i].payload == pv_str(who[i], "payload").to_bytes(), "what was given")
+  }
+}
+
 ///| What `by` says is the frame of the file, and the other one hears it.
 fn pv_carry(frames : Array[json::Json], at : Int, by : link_core::PairTalk, to : link_core::PairTalk, say : Bytes) -> link_core::PairStep {
   let frame = pv_ok(by.frame(say, pv_hex(frames[at], "random")), "frame")
@@ -42,45 +106,32 @@ test "the meeting of two devices in device_pair_vectors.json comes to the same b
   let v = match json::parse(raw.to_string()) { Ok(j) => j; Err(_) => panic(path + " is not JSON") }
   let (shows, scans) = (pv_part(v, "shows"), pv_part(v, "scans"))
   let secret = pv_hex(v, "secret")
-  let root_id = pv_hex(shows, "root_id")
-  let box_seed = pv_hex(scans, "box_seed")
-  let sign_seed = pv_hex(scans, "sign_seed")
   assert(pv_ok(link_core::encode_pair_link(secret), "link") == pv_str(v, "link"), "link")
   assert(pv_ok(link_core::decode_pair_link(pv_str(v, "link")), "link") == secret, "secret")
   assert(pv_ok(link_core::pair_room(secret), "room") == pv_str(v, "room"), "room")
-  assert(pv_ok(link_core::pair_who(secret, root_id), "who") == pv_hex(shows, "who"), "who")
-  let computer = pv_ok(link_core::PairTalk::new(link_core::PairSide::Shows, secret, link_core::PairHello::{
-    phone: false, nonce: pv_hex(shows, "nonce"), who: pv_hex(shows, "who"), device: None,
-  }, Bytes::new(0)), "the computer")
-  let phone = pv_ok(link_core::PairTalk::new(link_core::PairSide::Scans, secret, link_core::PairHello::{
-    phone: true, nonce: pv_hex(scans, "nonce"), who: pv_hex(scans, "who"),
-    device: Some(link_core::PairDevice::{
-      device_id: pv_str(scans, "device_id"),
-      pk_sign: pv_c(crypto::ed25519_public_key(sign_seed)),
-      pk_approval_p256: pv_c(crypto::p256_public_key(pv_hex(scans, "approval_p256_secret"))),
-      pk_box: pv_ok(link_core::box_public_key(box_seed), "box key"),
-    }),
-  }, sign_seed), "the phone")
-  let frames = match v.get_array("frames") { Some(a) => a; None => panic("missing frames") }
-  assert(frames.length() == 7, "seven frames")
+  let computer = pv_talk(link_core::PairSide::Shows, secret, shows)
+  let phone = pv_talk(link_core::PairSide::Scans, secret, scans)
+  let frames = pv_all(v, "frames")
+  assert(frames.length() == 12, "twelve frames")
   let hello = pv_carry(frames, 0, computer, phone, computer.came()[0]).say
-  let back = pv_carry(frames, 1, phone, computer, hello[0]).say
-  let shown = pv_carry(frames, 2, computer, phone, back[0])
-  assert(shown.now is link_core::PairNow::Digits(d, false) && d == pv_str(v, "digits"), "the digits on the phone")
-  let asked = pv_carry(frames, 3, phone, computer, shown.say[0]).now
-  assert(asked is link_core::PairNow::Asks(_, true, d) && d == pv_str(v, "digits"), "and in the question")
-  pv_ok(computer.yes(), "yes")
-  let payload = pv_str(v, "payload").to_bytes()
-  let gives_seed = pv_hex(shows, "sign_seed")
-  let parts = pv_ok(computer.give(payload, pv_str(shows, "device_id"), gives_seed, pv_hex(v, "bundle_random")), "given")
-  assert(parts.length() == 1, "in one part")
-  match pv_carry(frames, 4, computer, phone, parts[0]).now {
-    link_core::PairNow::Got(sealed) => {
-      let given = pv_ok(phone.open(sealed, box_seed), "opened")
-      assert(given.payload == payload && given.by == pv_str(shows, "device_id"), "what was given")
-    }
-    _ => panic("all of it is there")
-  }
-  assert(pv_carry(frames, 5, phone, computer, pv_ok(phone.done(), "done")).now is link_core::PairNow::Done, "done")
-  assert(pv_carry(frames, 6, computer, phone, computer.no()).now is link_core::PairNow::Ends(link_core::PairEnd::SaidNo), "no")
+  let back = pv_carry(frames, 1, phone, computer, hello[0])
+  assert(back.now is link_core::PairNow::Met(2), "two the computer is not")
+  assert(pv_carry(frames, 2, computer, phone, back.say[0]).now is link_core::PairNow::Met(1), "one the phone is not")
+  let wants = pv_ok(phone.wants(pv_hex(scans, "group"), pv_wants(scans)), "wants")
+  assert(pv_carry(frames, 3, phone, computer, wants.say[0]).now is link_core::PairNow::Waits, "nobody is asked before both said so")
+  let wants = pv_ok(computer.wants(pv_hex(shows, "group"), pv_wants(shows)), "wants")
+  assert(wants.now is link_core::PairNow::Asks(d, true) && d == pv_str(v, "digits"), "the digits on the computer")
+  let asked = pv_carry(frames, 4, computer, phone, wants.say[0]).now
+  assert(asked is link_core::PairNow::Asks(d, false) && d == pv_str(v, "digits"), "and on the phone")
+  assert(pv_carry(frames, 5, computer, phone, pv_ok(computer.yes(), "yes")[0]).now is link_core::PairNow::Agreed, "yes")
+  assert(!computer.may_give() && !phone.may_give(), "one yes is not enough")
+  assert(pv_carry(frames, 6, phone, computer, pv_ok(phone.yes(), "yes")[0]).now is link_core::PairNow::Agreed, "and yes")
+  assert(computer.may_give() && phone.may_give(), "two are")
+  assert(pv_carry(frames, 7, computer, phone, pv_gives(computer, shows, scans)).now is link_core::PairNow::Got, "all of it is there")
+  assert(pv_carry(frames, 8, phone, computer, pv_gives(phone, scans, shows)).now is link_core::PairNow::Got, "and here")
+  pv_got(phone, scans, shows)
+  pv_got(computer, shows, scans)
+  assert(pv_carry(frames, 9, phone, computer, pv_ok(phone.done(), "done")).now is link_core::PairNow::Done, "done")
+  assert(pv_carry(frames, 10, computer, phone, pv_ok(computer.done(), "done")).now is link_core::PairNow::Done, "and done")
+  assert(pv_carry(frames, 11, phone, computer, phone.no()[0]).now is link_core::PairNow::Ends(link_core::PairEnd::SaidNo), "stopped")
 }

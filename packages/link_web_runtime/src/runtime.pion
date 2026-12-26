@@ -19,15 +19,17 @@ struct PendingRefreshWaiter {
   req : HttpReq
 }
 
+/// One of those this device is (`selves.pion`).
 struct WebRuntime {
+  /// What there is once for all of them.
+  page : WebPage
+  /// Which of them this is: the first one is 0.
+  at : Int
+  emit : (link_ui::Ev) -> Unit
   origin : String
   ws_url : String
-  emit : (link_ui::Ev) -> Unit
-  dispatch : (String) -> Unit
   mut state : WebState
   mut state_gen : Int
-  mut tab_locked : Bool
-  mut pending_clear_notify : Bool
   mut next_req_id : Int
   reqs : Array[HttpReq]
   /// Temporary offset applied strictly to PoP request-signing timestamps.
@@ -42,9 +44,6 @@ struct WebRuntime {
   mut boot_opening_link : Bool
   mut preview_id : Int
   mut boot_link_attempt_id : Int
-  mut boot_store_done : Bool
-  mut boot_hash_done : Bool
-  pending_boot_cmds : Array[link_ui::Cmd]
   mut ws_open : Bool
   mut ws_connecting : Bool
   mut ws_authed : Bool
@@ -59,8 +58,6 @@ struct WebRuntime {
   ws_wake_pong_timeout_ms : Int
   /// The chats this connection stands for with the server.
   mut ws_subscribed : Array[String]
-  /// Somebody looks at the page: it is in front, and was touched not long ago.
-  mut looked_at : Bool
   /// The chat the server was told last that somebody looks at (`""`: none), and when that was. A connection begins with none.
   mut here_said : String
   mut here_said_ms : Int64
@@ -70,8 +67,6 @@ struct WebRuntime {
   mut ws_retry_attempt : Int
   mut admit_retry_attempt : Int
   mut send_retry_attempt : Int
-  mut store_corrupt : Bool
-  mut active_clear_in_flight : Bool
   mut ensuring_guest : Bool
   mut guest_reset_retried : Bool
   guest_waiters : Array[(() -> Unit, (link_ui::Notice, Option[link_ui::LinkTrouble]) -> Unit)]
@@ -113,36 +108,17 @@ struct ChangesBy {
   other : link_ui::Who
 }
 
-let rt_slot : Array[WebRuntime] = []
-
 let STORE_CORRUPT_NOTICE : String = "打不开这个浏览器里的聊天。先再试一次。还是不行可以清掉，重新开始，但原来的聊天就没了。"
 
-fn rt() -> WebRuntime {
-  rt_slot[0]
-}
-
-fn new_req_id(r : WebRuntime) -> Int {
-  let id = r.next_req_id
-  r.next_req_id = if id >= 0x3ffffff0 { 1 } else { id + 1 }
-  id
-}
-
-/// `named`: it is their name that changed, which is kept from before they have anything else here.
-fn save_state(r : WebRuntime, named~ : Bool = false) -> Unit {
-  if !can_save_state(r.store_corrupt, r.tab_locked, r.boot_store_done) {
-    return ()
+/// Whether the answer to `req` is still for whoever this device is now, or is about to be.
+fn still_asked(r : WebRuntime, req : HttpReq) -> Bool {
+  match req.by {
+    Some(_) => req.state_gen == r.state_gen
+    None => matches_http_req_identity(req.state_gen, r.state_gen, req.req_device_id, r.state.device_id)
   }
-  if !named && r.state.user_id == "" && r.state.channels.length() == 0 {
-    return ()
-  }
-  for due in r.state.take_parts_due() {
-    web_op("store_part", "\{due.0}:\{due.1}")
-  }
-  web_op("store_put", "\{r.state.parts()}:\{r.state.to_json_str()}")
 }
 
 fn cancel_all_in_flight_http(r : WebRuntime, notify : Bool) -> Unit {
-  web_op("http_timeout_cancel", "")
   if r.reqs.length() == 0 {
     return ()
   }
@@ -152,27 +128,30 @@ fn cancel_all_in_flight_http(r : WebRuntime, notify : Bool) -> Unit {
   }
   r.reqs.clear()
   for req in cancelled {
+    web_op("http_timeout_cancel", req.req_id.to_string())
     web_http_cancel(req.req_id)
   }
   if notify {
     for req in cancelled {
-      if matches_http_req_identity(req.state_gen, r.state_gen, req.req_device_id, r.state.device_id) {
+      if still_asked(r, req) {
         (req.on_done)(0, "wake_cancel")
       }
     }
   }
 }
 
-fn clear_state_and_reset(r : WebRuntime, notify_ui_on_ok : Bool) -> Unit {
+/// Lets go of all that runs for whoever this device was, and of what was found out for them. (What is kept of them is another
+/// matter, and so is what the page was told.)
+fn forget_who_was_here(r : WebRuntime) -> Unit {
   r.state_gen = r.state_gen + 1
   cancel_all_in_flight_http(r, false)
-  web_op("ws_retry_cancel", "")
-  web_op("admit_retry_cancel", "")
+  clock_op(r, "ws_retry_cancel")
+  clock_op(r, "admit_retry_cancel")
   web_op("copy_cancel", "")
   reset_ws_liveness(r)
   if r.ws_open || r.ws_connecting {
     let old_id = r.ws_id
-    r.ws_id = next_ws_id(old_id)
+    r.ws_id = next_id(old_id)
     web_ws_close(old_id)
     r.ws_open = false
     r.ws_connecting = false
@@ -183,8 +162,6 @@ fn clear_state_and_reset(r : WebRuntime, notify_ui_on_ok : Bool) -> Unit {
   r.ws_close_pending_refresh = false
   r.admit_retry_attempt = 0
   r.send_retry_attempt = 0
-  r.store_corrupt = false
-  r.pending_clear_notify = notify_ui_on_ok
   r.state = WebState::empty()
   r.opened_join = None
   r.boot_hash_raw = ""
@@ -225,8 +202,6 @@ fn clear_state_and_reset(r : WebRuntime, notify_ui_on_ok : Bool) -> Unit {
   r.here_anew = []
   r.here_said = ""
   r.here_said_ms = 0L
-  r.pending_boot_cmds.clear()
-  web_op("store_clear", "")
 }
 
 fn find_req_index(r : WebRuntime, req_id : Int) -> Int {
@@ -260,18 +235,21 @@ fn send_http_inner(
   refreshed_once : Bool,
   skew_retried : Bool,
   on_done : (Int, String) -> Unit,
+  by~ : Option[WebState] = None,
 ) -> Unit {
-  let req_id = new_req_id(r)
+  let me = match by { Some(st) => st; None => r.state }
+  let req_id = r.next_req_id
+  r.next_req_id = next_id(req_id)
   let body_bytes = if body_str.length() > 0 { body_str.to_bytes() } else { Bytes::new(0) }
   let headers : Array[(String, String)] = [("Accept", "application/json")]
   if method != "GET" && method != "HEAD" && body_bytes.length() > 0 {
     headers.push(("Content-Type", "application/json"))
   }
-  if attach_auth && r.state.session_token != "" {
-    headers.push(("Authorization", "Bearer " + r.state.session_token))
+  if attach_auth && me.session_token != "" {
+    headers.push(("Authorization", "Bearer " + me.session_token))
   }
   if sign_pop {
-    match build_pop_headers(r.state, r.sign_clock_offset_ms, method, path, body_bytes) {
+    match build_pop_headers(me, r.sign_clock_offset_ms, method, path, body_bytes) {
       Ok(ph) => {
         for p in ph {
           headers.push(p)
@@ -295,7 +273,8 @@ fn send_http_inner(
     refreshed_once,
     skew_retried,
     state_gen: r.state_gen,
-    req_device_id: r.state.device_id,
+    req_device_id: me.device_id,
+    by,
     on_done,
   }
   r.reqs.push(req)
@@ -325,7 +304,7 @@ fn api_request(
 }
 
 fn replay_http_req(r : WebRuntime, req : HttpReq, refreshed_once : Bool, skew_retried : Bool) -> Unit {
-  if !matches_http_req_identity(req.state_gen, r.state_gen, req.req_device_id, r.state.device_id) {
+  if !still_asked(r, req) {
     return ()
   }
   send_http_inner(
@@ -340,6 +319,7 @@ fn replay_http_req(r : WebRuntime, req : HttpReq, refreshed_once : Bool, skew_re
     refreshed_once,
     skew_retried,
     req.on_done,
+    by=req.by,
   )
 }
 
@@ -428,14 +408,14 @@ fn refresh_session_only(r : WebRuntime, on_done : (Bool, Int, String) -> Unit) -
 }
 
 fn finish_http(id : Int, st : Int, body : String) -> Unit {
-  let r = rt()
+  let r = match self_of_id(id) { Some(r) => r; None => return () }
   let idx = find_req_index(r, id)
   if idx < 0 {
     return ()
   }
   web_op("http_timeout_cancel", id.to_string())
   let req = remove_req_at(r, idx)
-  if !matches_http_req_identity(req.state_gen, r.state_gen, req.req_device_id, r.state.device_id) {
+  if !still_asked(r, req) {
     return ()
   }
   if st == 0 {
@@ -455,7 +435,7 @@ fn finish_http(id : Int, st : Int, body : String) -> Unit {
     }
   }
   // Single automatic guest token refresh on 401 for regular authenticated requests.
-  if st == 401 && req.attach_auth && !req.is_refresh && !req.is_guest_auth && !req.refreshed_once && r.state.sk_device_sign_b64 != "" {
+  if st == 401 && req.by is None && req.attach_auth && !req.is_refresh && !req.is_guest_auth && !req.refreshed_once && r.state.sk_device_sign_b64 != "" {
     start_guest_refresh(r, req)
     return ()
   }
@@ -464,19 +444,14 @@ fn finish_http(id : Int, st : Int, body : String) -> Unit {
 
 // ---- Local identity & genesis keychain (lazy creation only on StartChat / EnterByLink) ----
 
-fn generate_local_device_and_genesis(st : WebState, now_ms : Int64) -> Result[link_core::PersonKeyChainEntry, String] {
-  let device_id = new_uuid_v4()?
-  let mut ed_seed = web_random_bytes(32)?
-  let pk_sign = match crypto::ed25519_public_key(ed_seed) {
-    Ok(p) => p
-    Err(e) => {
-      wipe(ed_seed)
-      return Err(crypto::crypto_error_message(e))
-    }
-  }
-  let (sk_box, pk_box) = generate_box_keypair_v2()?
-  let (sk_p256, pk_p256) = generate_p256_keypair()?
-  let mut r_backup = web_random_bytes(32)?
+/// What a device is called on the chain of its person. Everybody they have a chat with can read it there, and it stays there:
+/// what sort of device it is, only their own devices are told (`Mate`).
+let web_device_label : String = "Web browser"
+
+/// `random`: so many fresh random bytes (`web_random_bytes`).
+fn generate_local_device_and_genesis(st : WebState, now_ms : Int64, random : (Int) -> Result[Bytes, String]) -> Result[link_core::PersonKeyChainEntry, String] {
+  let keys = DeviceKeys::make(random)?
+  let mut r_backup = random(32)?
   let mut backup = core_err(link_core::derive_backup_keys(r_backup))?
   // Zero-resident rule: immediately wipe recovery secret and backup private keys.
   wipe(r_backup)
@@ -485,13 +460,13 @@ fn generate_local_device_and_genesis(st : WebState, now_ms : Int64) -> Result[li
   link_core::wipe_backup_keys(mut backup)
 
   let dev = link_core::PersonDevice::{
-    device_id,
-    label: "Web browser",
+    device_id: keys.device_id,
+    label: web_device_label,
     platform: link_core::Platform::Web,
     hw_presence: link_core::HwPresence::None,
-    pk_device_sign: pk_sign,
-    pk_device_box: pk_box,
-    pk_approval_p256: pk_p256,
+    pk_device_sign: keys.pk_sign,
+    pk_device_box: keys.pk_box,
+    pk_approval_p256: keys.pk_approval,
     added_at_ms: now_ms,
   }
   let unsigned = link_core::PersonKeyChainEntry::{
@@ -503,21 +478,15 @@ fn generate_local_device_and_genesis(st : WebState, now_ms : Int64) -> Result[li
     pk_recovery: Some(pk_rec),
     pk_backup_box: Some(pk_bb),
     signer_kind: link_core::SignerKind::Device,
-    signer_id: device_id,
+    signer_id: keys.device_id,
     created_at_ms: now_ms,
     sig: zeros(64),
   }
-  let signed = core_err(link_core::sign_person_entry(unsigned, ed_seed))?
+  let signed = core_err(link_core::sign_person_entry(unsigned, keys.sk_sign))?
   let verified = core_err(link_core::init_person_chain(signed))?
   let raw_cbor = core_err(link_core::person_entry_to_cbor_bytes(signed, true))?
 
-  st.device_id = device_id
-  st.sk_device_sign_b64 = b64u(ed_seed)
-  st.pk_device_sign_b64 = b64u(pk_sign)
-  st.sk_device_box_b64 = b64u(sk_box)
-  st.pk_device_box_b64 = b64u(pk_box)
-  st.sk_approval_p256_b64 = b64u(sk_p256)
-  st.pk_approval_p256_b64 = b64u(pk_p256)
+  st.set_device(keys)
   st.root_id_b64 = b64u(verified.root_id)
   st.pk_recovery_b64 = b64u(pk_rec)
   st.pk_backup_box_b64 = b64u(pk_bb)
@@ -526,7 +495,7 @@ fn generate_local_device_and_genesis(st : WebState, now_ms : Int64) -> Result[li
   st.keychain_head_hash_b64 = b64u(verified.head_hash)
   st.keychain_uploaded = false
   let _ = st.record_known_chain(st.root_id_b64, 0L, st.keychain_head_hash_b64)
-  wipe(ed_seed)
+  keys.wipe()
   Ok(signed)
 }
 
@@ -646,9 +615,8 @@ fn fail_guest_waiters(r : WebRuntime, err : link_ui::Notice, link~ : Option[link
 }
 
 fn hydrate_account_ui(r : WebRuntime) -> Unit {
-  let root_short = if r.state.root_id_b64.length() > 10 { r.state.root_id_b64.slice(0, 10) } else { r.state.root_id_b64 }
-  let label = if r.state.display_name != "" { r.state.display_name } else { "" }
-  (r.emit)(link_ui::Ev::HydrateAccount(label, root_short, 0L, true, true))
+  // (there is one account for good: whoever is in it, its page keeps what it shows)
+  (r.emit)(link_ui::Ev::HydrateAccount("", "", 0L, true, true))
   (r.emit)(link_ui::Ev::HydrateProfile("", r.state.display_name))
 }
 
@@ -673,7 +641,7 @@ fn put_display_name(r : WebRuntime, on_done : (Int, String) -> Unit) -> Unit {
 fn do_guest_auth_request(r : WebRuntime) -> Unit {
   if r.state.device_id == "" {
     let now_ms = web_wall_ms()
-    match generate_local_device_and_genesis(r.state, now_ms) {
+    match generate_local_device_and_genesis(r.state, now_ms, web_random_bytes) {
       Ok(_) => ()
       Err(e) => {
         eprintln("monoid.link local keygen failed: " + e)
@@ -747,7 +715,7 @@ fn do_guest_auth_request(r : WebRuntime) -> Unit {
 }
 
 fn ensure_guest_then(r : WebRuntime, lookup_key_b64 : String, on_ok : () -> Unit, on_err : (link_ui::Notice, Option[link_ui::LinkTrouble]) -> Unit) -> Unit {
-  if !r.boot_store_done || !r.boot_hash_done || r.store_corrupt || r.tab_locked {
+  if !r.page.boot_store_done || !r.page.boot_hash_done || r.page.store_corrupt || r.page.tab_locked {
     eprintln("monoid.link ensure_guest_then refused: boot incomplete, store_corrupt, or tab_locked")
     on_err(link_ui::Notice::Nothing, None)
     return ()
@@ -786,15 +754,11 @@ fn ws_channel_ids(r : WebRuntime) -> Array[String] {
   out
 }
 
-fn next_ws_id(id : Int) -> Int {
-  if id >= 0x3ffffff0 { 1 } else { id + 1 }
-}
-
 fn reset_ws_liveness(r : WebRuntime) -> Unit {
   r.ws_authed = false
   r.ws_ping_awaiting_pong = false
-  web_op("ws_ping_stop", "")
-  web_op("ws_pong_cancel", "")
+  clock_op(r, "ws_ping_stop")
+  clock_op(r, "ws_pong_cancel")
 }
 
 /// Lets go of the connection there is, or of the try for one.
@@ -802,29 +766,29 @@ fn drop_ws(r : WebRuntime) -> Unit {
   reset_ws_liveness(r)
   if r.ws_open || r.ws_connecting {
     let old_id = r.ws_id
-    r.ws_id = next_ws_id(old_id)
+    r.ws_id = next_id(old_id)
     web_ws_close(old_id)
     r.ws_open = false
     r.ws_connecting = false
     r.ws_subscribed = []
   }
-  (r.emit)(link_ui::Ev::WsConnectionState(false))
+  tell_connection(r)
 }
 
 fn force_ws_reconnect(r : WebRuntime) -> Unit {
   drop_ws(r)
-  if !r.tab_locked && !r.store_corrupt && r.state.session_token != "" {
-    web_op("ws_retry_cancel", "")
+  if !r.page.tab_locked && !r.page.store_corrupt && r.state.session_token != "" {
+    clock_op(r, "ws_retry_cancel")
     r.ws_retry_attempt = 0
     connect_ws(r)
   }
 }
 
 fn send_ws_ping(r : WebRuntime, pong_timeout_ms : Int) -> Unit {
-  if r.tab_locked || r.store_corrupt || !r.ws_open || !r.ws_authed {
+  if r.page.tab_locked || r.page.store_corrupt || !r.ws_open || !r.ws_authed {
     return ()
   }
-  web_op("ws_ping_stop", "")
+  clock_op(r, "ws_ping_stop")
   let now_ms = web_wall_ms()
   let here = here_to_say(looks_at(r), r.here_said, r.here_said_ms, now_ms)
   let rc = web_ws_send(r.ws_id, build_ws_ping_frame(now_ms, here))
@@ -838,17 +802,17 @@ fn send_ws_ping(r : WebRuntime, pong_timeout_ms : Int) -> Unit {
   }
   // (nobody waits for the answer to this one: the next asks again, should it be lost)
   if pong_timeout_ms <= 0 {
-    web_op("ws_ping_arm_next", next_ping_ms(r).to_string())
+    clock_op(r, "ws_ping_arm_next", ms=next_ping_ms(r))
     return ()
   }
   r.ws_ping_awaiting_pong = true
-  web_op("ws_pong_wait", pong_timeout_ms.to_string())
+  clock_op(r, "ws_pong_wait", ms=pong_timeout_ms)
 }
 
 /// The chat somebody looks at now (`""`: none), as the others in it are told.
 fn looks_at(r : WebRuntime) -> String {
   match r.state.chat_up {
-    Some(id) if r.looked_at && has_str(r.ws_subscribed, id) => match r.state.find_channel(id) {
+    Some(id) if r.page.looked_at && has_str(r.ws_subscribed, id) => match r.state.find_channel(id) {
       Some(ch) if !ch.over => id
       _ => ""
     }
@@ -861,8 +825,8 @@ fn say_where(r : WebRuntime) -> Unit {
   if !r.ws_open || !r.ws_authed { return () }
   match here_due_ms(looks_at(r), r.here_said, r.here_said_ms, web_wall_ms()) {
     // (a page nobody sees may be stopped before the answer comes: that is no broken connection)
-    Some(0L) => send_ws_ping(r, if r.looked_at { r.ws_pong_timeout_ms } else { 0 })
-    Some(later) => web_op("ws_ping_arm_next", later.to_string())
+    Some(0L) => send_ws_ping(r, if r.page.looked_at { r.ws_pong_timeout_ms } else { 0 })
+    Some(later) => clock_op(r, "ws_ping_arm_next", ms=later.to_int())
     None => ()
   }
 }
@@ -916,7 +880,7 @@ fn sync_failed_again(r : WebRuntime) -> Unit {
 }
 
 fn connect_ws(r : WebRuntime) -> Unit {
-  if r.tab_locked || r.store_corrupt || r.state.session_token == "" || r.ws_url == "" {
+  if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" || r.ws_url == "" {
     return ()
   }
   if r.ws_open {
@@ -947,11 +911,11 @@ fn connect_ws(r : WebRuntime) -> Unit {
 /// hang for minutes without a word.)
 fn wait_for_ws(r : WebRuntime) -> Unit {
   r.ws_ping_awaiting_pong = true
-  web_op("ws_pong_wait", r.ws_open_timeout_ms.to_string())
+  clock_op(r, "ws_pong_wait", ms=r.ws_open_timeout_ms)
 }
 
 fn schedule_ws_reconnect(r : WebRuntime) -> Unit {
-  if r.tab_locked || r.store_corrupt || r.state.session_token == "" {
+  if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" {
     return ()
   }
   // (a connection that comes back in a few seconds goes unseen; one that does not can tell of nobody)
@@ -963,11 +927,12 @@ fn schedule_ws_reconnect(r : WebRuntime) -> Unit {
   if r.ws_retry_attempt < 10 {
     r.ws_retry_attempt = r.ws_retry_attempt + 1
   }
-  web_op("ws_retry_after", delay.to_string())
+  clock_op(r, "ws_retry_after", ms=delay)
 }
 
 fn ws_opened(id : Int) -> Unit {
-  let r = rt()
+  if on_pair_line(id, fn(_p : Pair) -> Unit { () }) { return () }
+  let r = match self_of_id(id) { Some(r) => r; None => return () }
   if id != r.ws_id || !r.ws_connecting { return () }
   r.ws_connecting = false
   r.ws_open = true
@@ -977,9 +942,9 @@ fn ws_opened(id : Int) -> Unit {
   r.here_said = ""
   r.here_said_ms = 0L
   r.here_anew = []
-  web_op("ws_retry_cancel", "")
-  web_op("ws_ping_stop", "")
-  web_op("ws_pong_cancel", "")
+  clock_op(r, "ws_retry_cancel")
+  clock_op(r, "ws_ping_stop")
+  clock_op(r, "ws_pong_cancel")
   let ids = ws_channel_ids(r)
   let frame = link_ui::build_ws_auth_frame(r.state.session_token, ids)
   if web_ws_send(r.ws_id, frame) != 1 {
@@ -992,7 +957,8 @@ fn ws_opened(id : Int) -> Unit {
 }
 
 fn ws_text(id : Int, text : String) -> Unit {
-  let r = rt()
+  if on_pair_line(id, fn(p : Pair) -> Unit { p.line_said(text) }) { return () }
+  let r = match self_of_id(id) { Some(r) => r; None => return () }
   if id != r.ws_id || !r.ws_open { return () }
   let j = match json::parse(text) {
     Ok(v) => v
@@ -1006,10 +972,10 @@ fn ws_text(id : Int, text : String) -> Unit {
     r.ws_ping_awaiting_pong = false
     r.ws_retry_attempt = 0
     r.ws_auth_refresh_attempted = false
-    web_op("ws_pong_cancel", "")
-    web_op("ws_ping_arm_next", r.ws_ping_interval_ms.to_string())
-    tell_time(r)
-    (r.emit)(link_ui::Ev::WsConnectionState(true))
+    clock_op(r, "ws_pong_cancel")
+    clock_op(r, "ws_ping_arm_next", ms=r.ws_ping_interval_ms)
+    tell_time(r.page)
+    tell_connection(r)
     // (a chat it does not name has nobody in it now)
     match j.get("here") {
       Some(json::Json::Object(all)) => { for one in all.entries() { take_here(r, one.0, one.1) } }
@@ -1035,10 +1001,15 @@ fn ws_text(id : Int, text : String) -> Unit {
       claim_unseen_channel(r, cid, fn(_ok : Bool) { () })
     }
     backfill_unseen_channels_if_multi_device(r)
+    // (what another device of theirs changed while this one was not there)
+    if has_other_devices(r) {
+      read_my_name(r)
+      read_my_chain(r)
+    }
   } else if kind == "pong" && r.ws_authed {
     r.ws_ping_awaiting_pong = false
-    web_op("ws_pong_cancel", "")
-    web_op("ws_ping_arm_next", next_ping_ms(r).to_string())
+    clock_op(r, "ws_pong_cancel")
+    clock_op(r, "ws_ping_arm_next", ms=next_ping_ms(r))
   } else if kind == "error" || kind == "auth_error" {
     let code = parse_error_code(text)
     if code == "auth_expired" || code == "token_expired" || code == "unauthorized" || code == "invalid_token" {
@@ -1059,7 +1030,7 @@ fn ws_text(id : Int, text : String) -> Unit {
     let cid = j.get_str("channel_id").unwrap_or("")
     if cid != "" { take_here(r, cid, j) }
   } else if kind == "keychain_updated" {
-    refresh_my_keychain_on_ws_event(r)
+    read_my_chain(r)
   } else if kind == "channel_dirty" || kind == "channel_added" || kind == "link_admitted" || kind == "link_revoked" {
     let cid = j.get_str("channel_id").unwrap_or("")
     if cid != "" {
@@ -1077,13 +1048,14 @@ fn ws_text(id : Int, text : String) -> Unit {
 }
 
 fn ws_closed(id : Int, code : Int, reason : String) -> Unit {
-  let r = rt()
+  if on_pair_line(id, fn(p : Pair) -> Unit { p.line_down(reason == "replaced") }) { return () }
+  let r = match self_of_id(id) { Some(r) => r; None => return () }
   if id != r.ws_id || (!r.ws_open && !r.ws_connecting) { return () }
   reset_ws_liveness(r)
   r.ws_open = false
   r.ws_connecting = false
-  (r.emit)(link_ui::Ev::WsConnectionState(false))
-  if !r.tab_locked && !r.store_corrupt && r.state.session_token != "" {
+  tell_connection(r)
+  if !r.page.tab_locked && !r.page.store_corrupt && r.state.session_token != "" {
     if (r.ws_close_pending_refresh || is_ws_auth_expired_close(code, reason)) && !r.ws_auth_refresh_attempted {
       r.ws_close_pending_refresh = false
       r.ws_auth_refresh_attempted = true
@@ -1326,35 +1298,36 @@ fn send_state_from_unsent(u : StoredUnsent) -> link_ui::SendState {
   }
 }
 
+/// What did not get out yet, of all of them: the page takes it as the whole of it.
 fn emit_unsent_messages(r : WebRuntime) -> Unit {
   let out : Array[link_ui::UnsentMessage] = []
-  for u in r.state.unsent {
-    out.push(link_ui::UnsentMessage::{
-      channel_id: u.channel_id,
-      req_id: u.req_id,
-      body: u.body,
-      at_ms: u.at_ms,
-      state: send_state_from_unsent(u),
-    })
+  for one in rt_slot {
+    for u in one.state.unsent {
+      out.push(link_ui::UnsentMessage::{
+        channel_id: u.channel_id,
+        req_id: u.req_id,
+        body: u.body,
+        at_ms: u.at_ms,
+        state: send_state_from_unsent(u),
+      })
+    }
   }
   (r.emit)(link_ui::Ev::UnsentMessages(ImmArray::from_array(out)))
 }
 
-fn hydrate_all_from_state(r : WebRuntime) -> Unit {
-  hydrate_account_ui(r)
-  for ch in r.state.channels {
-    emit_channel(r, ch)
+/// Tells the page all there is, of all of them. `first`: whoever is first.
+fn hydrate_all_from_state(first : WebRuntime) -> Unit {
+  hydrate_account_ui(first)
+  for r in rt_slot { for ch in r.state.channels { emit_channel(r, ch) } }
+  for r in rt_slot { for m in r.state.messages { emit_stored_msg(r, m) } }
+  for r in rt_slot {
+    r.told_changes.clear()
+    r.changes_by.clear()
+    for ch in r.state.channels { tell_changes(r, ch) }
   }
-  for m in r.state.messages {
-    emit_stored_msg(r, m)
-  }
-  r.told_changes.clear()
-  r.changes_by.clear()
-  for ch in r.state.channels {
-    tell_changes(r, ch)
-  }
-  emit_unsent_messages(r)
-  account_told(r)
+  emit_unsent_messages(first)
+  tell_kept_elsewhere(first.page)
+  account_told(first)
 }
 
 /// Who came in and whose AI left, among what was said in `ch`: by its signed list, and till that is read here as it was kept.
@@ -2030,7 +2003,7 @@ fn build_ai_invite_material(
 }
 
 fn issue_ai_invite(r : WebRuntime, cid : String, task : String, on_done : (Bool) -> Unit) -> Unit {
-  if r.store_corrupt || r.state.session_token == "" || cid == "" {
+  if r.page.store_corrupt || r.state.session_token == "" || cid == "" {
     on_done(false)
     return ()
   }
@@ -2162,7 +2135,7 @@ fn withdraw_invite_once(
   force_withdraw_pending : Bool,
   on_done : () -> Unit,
 ) -> Unit {
-  if r.store_corrupt || r.state.session_token == "" || cid == "" || old_lid == "" {
+  if r.page.store_corrupt || r.state.session_token == "" || cid == "" || old_lid == "" {
     on_done()
     return ()
   }
@@ -2212,7 +2185,7 @@ fn withdraw_invite_once(
 }
 
 fn withdraw_expired_pending_invites(r : WebRuntime, cid : String) -> Unit {
-  if r.store_corrupt || r.tab_locked || r.state.session_token == "" {
+  if r.page.store_corrupt || r.page.tab_locked || r.state.session_token == "" {
     return ()
   }
   let due = collect_expired_pending_invite_ids(r.state.pending_invites, cid, web_wall_ms())
@@ -2245,7 +2218,7 @@ fn find_ais_in(r : WebRuntime, cid : String) -> Unit {
 
 /// Lets in the AIs that took up an invite of mine to the chat `cid`. `synced`: its roster was just read.
 fn check_pending_redeems(r : WebRuntime, cid : String, synced~ : Bool = false) -> Unit {
-  if r.store_corrupt || r.state.session_token == "" || cid == "" {
+  if r.page.store_corrupt || r.state.session_token == "" || cid == "" {
     return ()
   }
   find_ais_in(r, cid)
@@ -2278,7 +2251,7 @@ fn check_pending_redeems(r : WebRuntime, cid : String, synced~ : Bool = false) -
 }
 
 fn schedule_admit_retry(r : WebRuntime, cid : String, lid : String, why : link_ui::Why) -> Unit {
-  if r.tab_locked || r.store_corrupt {
+  if r.page.tab_locked || r.page.store_corrupt {
     return ()
   }
   let delay = build_ws_backoff_ms(r.admit_retry_attempt)
@@ -2287,7 +2260,7 @@ fn schedule_admit_retry(r : WebRuntime, cid : String, lid : String, why : link_u
     r.admit_retry_attempt = r.admit_retry_attempt + 1
   }
   (r.emit)(link_ui::Ev::AiWaits(cid, lid, link_ui::AiWait::Trying(why)))
-  web_op("admit_retry_after", eff_delay.to_string())
+  clock_op(r, "admit_retry_after", ms=eff_delay)
 }
 
 fn admit_pending_link(r : WebRuntime, cid : String, lid : String, link_json : json::Json) -> Unit {
@@ -2482,7 +2455,7 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
       api_request(r, "POST", "/api/v1/channels/" + cid + "/links/" + lid + "/admit", admit_body, true, true, fn(st : Int, resp : String) -> Unit {
         if parse_http_status_ok(st) {
           r.admit_retry_attempt = 0
-          web_op("admit_retry_cancel", "")
+          clock_op(r, "admit_retry_cancel")
           put_verified_roster(r, cid, next_rs)
           append_verified_roster_hash(r, cid, entry_hash)
           ch.roster_seq = next_rs.roster_seq
@@ -2608,12 +2581,14 @@ fn preview_join_hash(r : WebRuntime, hash_secret_str : String, is_boot_open : Bo
       tell(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, body))))
     }
   }
-  match r.state.chat_by_link(lookup_hash_b64) {
-    Some(ch) => {
-      go_into(ch.channel_id)
-      return ()
+  for one in rt_slot {
+    match one.state.chat_by_link(lookup_hash_b64) {
+      Some(ch) => {
+        go_into(ch.channel_id)
+        return ()
+      }
+      None => ()
     }
-    None => ()
   }
   let lookup_body = json_str(json::Json::obj([("lookup_key_b64", json::Json::str(lookup_b64))]))
   let gen = r.state_gen
@@ -2627,14 +2602,14 @@ fn preview_join_hash(r : WebRuntime, hash_secret_str : String, is_boot_open : Bo
     }
     // (it may have been themselves who used it)
     let lets_nobody_in = fn(why : link_ui::LinkTrouble) -> Unit {
-      find_chat_of_link(r, lookup_hash_b64, fn(went : WentIn) -> Unit {
+      find_chat_of_link(lookup_hash_b64, fn(went : WentIn) -> Unit {
         if r.preview_id != request || (is_boot_open && attempt_id != r.boot_link_attempt_id) {
           return ()
         }
         match went {
           WentIn::In(cid) => {
             go_into(cid)
-            sync_channel(r, cid, fn(_ok : Bool) { () })
+            sync_channel(self_in(cid).unwrap_or(r), cid, fn(_ok : Bool) { () })
           }
           WentIn::NotIn => {
             tell(link_ui::Ev::LinkOpenFailed(why))
@@ -2673,8 +2648,7 @@ fn preview_join_hash(r : WebRuntime, hash_secret_str : String, is_boot_open : Bo
                 done_boot()
                 return ()
               }
-              if r.state.find_channel(c.channel_id) is Some(_) ||
-                (r.state.user_id != "" && c.inviter_user_id == r.state.user_id) {
+              if self_in(c.channel_id) is Some(_) || self_of_user(c.inviter_user_id) is Some(_) {
                 go_into(c.channel_id)
                 return ()
               }
@@ -2800,12 +2774,15 @@ enum WentIn {
 }
 
 /// Whether they came into a chat by the link `lookup_hash_b64`, which lets nobody in now.
-fn find_chat_of_link(r : WebRuntime, lookup_hash_b64 : String, on_known : (WentIn) -> Unit) -> Unit {
-  match (r.state.chat_by_link(lookup_hash_b64), r.state.join_by_link(lookup_hash_b64)) {
-    (Some(ch), _) => on_known(WentIn::In(ch.channel_id))
-    (None, Some(j)) => look_for_join(r, j, on_known)
-    (None, None) => on_known(WentIn::NotIn)
+fn find_chat_of_link(lookup_hash_b64 : String, on_known : (WentIn) -> Unit) -> Unit {
+  for r in rt_slot {
+    match (r.state.chat_by_link(lookup_hash_b64), r.state.join_by_link(lookup_hash_b64)) {
+      (Some(ch), _) => return on_known(WentIn::In(ch.channel_id))
+      (None, Some(j)) => return look_for_join(r, j, on_known)
+      (None, None) => ()
+    }
   }
+  on_known(WentIn::NotIn)
 }
 
 /// Asks the server whether they are in the chat `j`, as the answer that would have said so may have got lost. If they are, the
@@ -3425,7 +3402,7 @@ fn finish_sync(r : WebRuntime, cid : String, ok : Bool, wrong~ : Bool = false) -
   if record_failed_sync(r.failed_syncs, cid, ok, wrong) {
     // (with a ping on its way, its pong does this)
     if r.ws_authed && !r.ws_ping_awaiting_pong {
-      web_op("ws_ping_arm_next", next_ping_ms(r).to_string())
+      clock_op(r, "ws_ping_arm_next", ms=next_ping_ms(r))
     }
   } else if r.failed_syncs.length() == 0 {
     r.failed_sync_tries = 0
@@ -3764,8 +3741,9 @@ fn ensure_member_chains_for_roster(
   )
 }
 
-fn refresh_my_keychain_on_ws_event(r : WebRuntime) -> Unit {
-  if r.tab_locked || r.store_corrupt || r.state.session_token == "" || r.state.user_id == "" {
+/// Which devices are theirs now.
+fn read_my_chain(r : WebRuntime) -> Unit {
+  if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" || r.state.user_id == "" {
     return ()
   }
   let gen = r.state_gen
@@ -3788,6 +3766,7 @@ fn refresh_my_keychain_on_ws_event(r : WebRuntime) -> Unit {
         put_verified_chain(r, uid, pc)
         if changed {
           save_state(r)
+          tell_kept_elsewhere(r.page)
         }
         if !active {
           emit_keychain_alert(r, "", KEYCHAIN_ALERT_PREFIX + " local device revoked on keychain")
@@ -3804,7 +3783,7 @@ fn refresh_my_keychain_on_ws_event(r : WebRuntime) -> Unit {
 /// Only fetches `GET /api/v1/channels` when `my_chain` has at least two active devices so
 /// single-device sessions do not spend an extra request on every connect.
 fn backfill_unseen_channels_if_multi_device(r : WebRuntime) -> Unit {
-  if r.tab_locked || r.store_corrupt || r.state.session_token == "" {
+  if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" {
     return ()
   }
   match my_person_chain(r.state) {
@@ -3827,15 +3806,20 @@ fn backfill_unseen_channels_if_multi_device(r : WebRuntime) -> Unit {
   })
 }
 
+/// Whether the chat `cid` is here, or about to be, whoever of them is in it.
+fn is_here(r : WebRuntime, cid : String) -> Bool {
+  self_in(cid) is Some(_) || has_str(r.in_flight_creates, cid) || has_join_for_channel(r.state, cid)
+}
+
 /// Verifies and claims a channel not yet present in `r.state.channels`.
 /// Refuses chats lacking `ChannelCreate`/`MemberJoin` signed by `my_chain`, chats where
 /// every `my_chain` signature comes from revoked devices, and `MemberRemove`d chats.
 fn claim_unseen_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit {
-  if r.tab_locked || r.store_corrupt || r.state.session_token == "" || cid == "" {
+  if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" || cid == "" {
     on_done(false)
     return ()
   }
-  if r.state.find_channel(cid) is Some(_) || has_str(r.in_flight_creates, cid) || has_join_for_channel(r.state, cid) {
+  if is_here(r, cid) {
     remove_str(r.pending_claims, cid)
     on_done(true)
     return ()
@@ -3894,7 +3878,7 @@ fn claim_unseen_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) 
           if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
             return ()
           }
-          if r.state.find_channel(cid) is Some(_) || has_str(r.in_flight_creates, cid) || has_join_for_channel(r.state, cid) {
+          if is_here(r, cid) {
             remove_str(r.pending_claims, cid)
             on_done(true)
             return ()
@@ -4039,7 +4023,7 @@ struct SyncFastState {
 
 fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit {
   // (told of a chat that is still being made: it is read once it is there)
-  if r.tab_locked || r.store_corrupt || r.state.session_token == "" || r.state.find_channel(cid) is None {
+  if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" || r.state.find_channel(cid) is None {
     on_done(false)
     return ()
   }
@@ -5272,35 +5256,27 @@ fn clear_channels_seq(
   idx : Int,
   failed_count : Int,
   first_why : link_ui::Why,
+  then : (Int, link_ui::Why) -> Unit,
 ) -> Unit {
   if idx >= cids.length() {
-    r.active_clear_in_flight = false
-    if failed_count > 0 {
-      (r.emit)(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsNotLeft(failed_count, first_why)))
-      return ()
-    }
-    // Every chat left and every invite withdrawn cleanly: revoke session token best-effort, then wipe IndexedDB.
-    api_request(r, "POST", "/api/v1/auth/logout", "{}", true, true, fn(_st : Int, _b : String) -> Unit {
-      clear_state_and_reset(r, true)
-    })
+    then(failed_count, first_why)
     return ()
   }
   let cid = cids[idx]
   let left_to_go = cids.length() - idx
   let fail_offline_or_next = fn(st : Int, resp : String) -> Unit {
     if st == 0 {
-      r.active_clear_in_flight = false
-      (r.emit)(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsNotLeft(left_to_go, link_ui::Why::Offline)))
+      clear_failed(r.page, link_ui::Notice::ClearChatsNotLeft(left_to_go, link_ui::Why::Offline))
       return ()
     }
     let next_why = if failed_count == 0 { link_ui::why_of_status(st, resp) } else { first_why }
-    clear_channels_seq(r, cids, idx + 1, failed_count + 1, next_why)
+    clear_channels_seq(r, cids, idx + 1, failed_count + 1, next_why, then)
   }
   fetch_live_roster_for_write(r, cid, fn(_info : json::Json, bundle : VerifiedRosterBundle, _chains : Array[link_core::VerifiedMemberChain], _ch : StoredChannel) -> Unit {
     let rs = bundle.roster
     let my_root = b64u_or_empty(r.state.root_id_b64)
     if !is_root_member_here(rs, my_root) {
-      clear_channels_seq(r, cids, idx + 1, failed_count, first_why)
+      clear_channels_seq(r, cids, idx + 1, failed_count, first_why, then)
       return ()
     }
     api_request(r, "GET", "/api/v1/links?channel_id=" + cid, "", true, true, fn(lst : Int, lbody : String) -> Unit {
@@ -5337,13 +5313,13 @@ fn clear_channels_seq(
       }
       withdraw_links_seq(r, cid, unredeemed, 0, fn() -> Unit {
         leave_channel_full(r, cid, fn() -> Unit {
-          clear_channels_seq(r, cids, idx + 1, failed_count, first_why)
+          clear_channels_seq(r, cids, idx + 1, failed_count, first_why, then)
         }, fail_offline_or_next)
       }, fail_offline_or_next)
     })
   }, fn(st : Int, msg : String) -> Unit {
     if st == 404 {
-      clear_channels_seq(r, cids, idx + 1, failed_count, first_why)
+      clear_channels_seq(r, cids, idx + 1, failed_count, first_why, then)
     } else {
       fail_offline_or_next(st, msg)
     }
@@ -5397,7 +5373,7 @@ fn finish_send_drain_step(r : WebRuntime, stop_for_net : Bool) -> Unit {
   if stop_for_net {
     r.send_drain_needed = false
     // (the connection may outlive what became of this request, and then nothing else brings it up again)
-    web_op("send_retry_after", build_ws_backoff_ms(r.send_retry_attempt).to_string())
+    clock_op(r, "send_retry_after", ms=build_ws_backoff_ms(r.send_retry_attempt))
     r.send_retry_attempt = r.send_retry_attempt + 1
     return ()
   }
@@ -5409,7 +5385,7 @@ fn finish_send_drain_step(r : WebRuntime, stop_for_net : Bool) -> Unit {
 }
 
 fn kick_send_drain(r : WebRuntime) -> Unit {
-  if r.tab_locked || r.store_corrupt || r.state.session_token == "" || is_local_device_revoked(r.state) {
+  if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" || is_local_device_revoked(r.state) {
     return ()
   }
   if r.sending_in_flight {
@@ -6194,55 +6170,28 @@ fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String)
 
 // ---- Boot handshake with JS WebCrypto/IDB bridge ----
 
-fn maybe_finish_boot(r : WebRuntime) -> Unit {
-  if !r.boot_store_done || !r.boot_hash_done {
+fn run_waiting_cmds(page : WebPage) -> Unit {
+  let waiting = page.pending_boot_cmds.copy()
+  page.pending_boot_cmds.clear()
+  for c in waiting {
+    handle_cmd(c)
+  }
+}
+
+fn maybe_finish_boot(page : WebPage) -> Unit {
+  if !page.boot_store_done || !page.boot_hash_done {
     return ()
   }
-  if r.store_corrupt || r.tab_locked {
+  if page.store_corrupt || page.tab_locked {
     // Do NOT create guest accounts, sync, flush queued commands, or overwrite IndexedDB.
-    r.pending_boot_cmds.clear()
+    page.pending_boot_cmds.clear()
     return ()
   }
-  if r.state.session_token != "" && r.state.user_id != "" {
-    if normalize_unsent_for_boot(r.state.unsent) {
-      save_state(r)
-    }
-    // (opened by a link, it goes on with no chat: the link is what stands there)
-    if r.boot_hash_raw != "" { r.state.chat_up = Some("") }
-    // (as its chats are told, the page may take one up by itself: `Cmd::ChatUp`)
-    let goes_on = r.state.goes_on_with()
-    hydrate_all_from_state(r)
-    for g in given_before(r.state, web_wall_ms()) {
-      (r.emit)(link_ui::Ev::GivenBefore(g.0, g.1, g.2, g.3))
-    }
-    if goes_on != "" { (r.emit)(link_ui::Ev::GoOnWith(goes_on)) }
-    connect_ws(r)
-    for ch in r.state.channels {
-      sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
-    }
-    // (closed the last time before the answer came that they are in)
-    if r.state.drop_old_joins(web_wall_ms()) {
-      save_state(r)
-    }
-    let joins : Array[StoredJoin] = []
-    for j in r.state.joins {
-      joins.push(j)
-    }
-    // A first visit may have ended after joining but before the reply.
-    // Only resume this chat if it is still the only one and this visit did
-    // not open a different invitation. A page with a draft can decline.
-    let resume_first = r.boot_hash_raw == "" && r.state.channels.length() == 0 && joins.length() == 1
-    for j in joins {
-      look_for_join(r, j, fn(went : WentIn) -> Unit {
-        if went is WentIn::In(cid) {
-          if resume_first && r.state.channels.length() == 1 {
-            (r.emit)(link_ui::Ev::GoOnWith(cid))
-          }
-          sync_channel(r, cid, fn(_ok : Bool) { () })
-        }
-      })
-    }
-    withdraw_expired_pending_invites(r, "")
+  let r = rt()
+  let known : Array[WebRuntime] = []
+  for one in rt_slot { if one.state.session_token != "" && one.state.user_id != "" { known.push(one) } }
+  if known.length() > 0 {
+    go_on_as_kept(page, known, fn() -> Unit { () })
   } else {
     // Fresh visitor: stay on lone_card with ZERO guest account created! (Their name may be kept from an earlier visit.)
     (r.emit)(link_ui::Ev::HydrateAccount("", "", 0L, true, true))
@@ -6251,27 +6200,19 @@ fn maybe_finish_boot(r : WebRuntime) -> Unit {
     }
     account_told(r)
   }
+  (page.emit)(link_ui::Ev::Pair(link_ui::PairNow::Off))
   if r.boot_hash_raw != "" {
     let h = r.boot_hash_raw
     r.boot_hash_raw = ""
     r.boot_hash_retry = h
     r.boot_opening_link = true
     r.boot_link_attempt_id = r.boot_link_attempt_id + 1
-    r.pending_boot_cmds.clear()
+    page.pending_boot_cmds.clear()
     web_op("link_open_pending", "")
     preview_join_hash(r, h, true, r.boot_link_attempt_id)
     return ()
   }
-  if r.pending_boot_cmds.length() > 0 {
-    let queued : Array[link_ui::Cmd] = []
-    for c in r.pending_boot_cmds {
-      queued.push(c)
-    }
-    r.pending_boot_cmds.clear()
-    for c in queued {
-      handle_cmd(c, r.emit)
-    }
-  }
+  run_waiting_cmds(page)
   // The page can act once local state has been hydrated.
   web_op("ready", "")
 }
@@ -6279,8 +6220,73 @@ fn maybe_finish_boot(r : WebRuntime) -> Unit {
 /// The page has no clock of its own for what runs out (the words for an AI, an invite) and for what day it is: it is
 /// told the time whenever the runtime is woken, which is at every ping, at every try to connect, and as it is looked at
 /// again.
-fn tell_time(r : WebRuntime) -> Unit {
-  (r.emit)(link_ui::Ev::HydrateClock(web_wall_ms()))
+fn tell_time(page : WebPage) -> Unit {
+  (page.emit)(link_ui::Ev::HydrateClock(web_wall_ms()))
+}
+
+/// What is kept of each of them. Whoever cannot be read makes all of it unreadable: nobody of them goes on without the others.
+fn read_store(page : WebPage, first : String, parts : Array[json::Json], others : Array[json::Json]) -> Result[Unit, String] {
+  let read = fn(value : String, parts : Array[json::Json]) -> Result[WebState, String] {
+    let texts : Array[String] = []
+    for part in parts { texts.push(part.as_str().unwrap_or("")) }
+    WebState::from_json_str(value, parts=texts)
+  }
+  let more : Array[WebRuntime] = []
+  let state = read(first, parts)?
+  for one in others {
+    let at = json_get_i64_any(one, "at").to_int()
+    if at <= 0 { return Err("nobody's place") }
+    more.push(new_self(page, at, read(one.get_str("value").unwrap_or(""), one.get_array("parts").unwrap_or([]))?))
+  }
+  rt().state = state
+  for r in more { rt_slot.push(r) }
+  Ok(())
+}
+
+fn store_unreadable(page : WebPage, why : String) -> Unit {
+  eprintln(why)
+  rt().state = WebState::empty()
+  page.store_corrupt = true
+  web_op("store_corrupt", "")
+}
+
+/// The page was seen again after it slept: what was asked for then may never be answered.
+fn wake(r : WebRuntime) -> Unit {
+  if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" { return () }
+  cancel_all_in_flight_http(r, true)
+  if r.ws_open {
+    if r.ws_authed {
+      r.failed_sync_tries = 0
+      for ch in r.state.channels {
+        sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
+      }
+      send_ws_ping(r, r.ws_wake_pong_timeout_ms)
+    } else {
+      // Wait at most 3s for pending auth_ok after wake before reconnecting.
+      r.ws_ping_awaiting_pong = true
+      clock_op(r, "ws_pong_wait", ms=r.ws_wake_pong_timeout_ms)
+    }
+  } else {
+    // (a try begun while the page slept is not waited for)
+    force_ws_reconnect(r)
+  }
+}
+
+/// Another tab has the chats now: nothing goes on here.
+fn let_go(r : WebRuntime) -> Unit {
+  cancel_all_in_flight_http(r, false)
+  r.sending_in_flight = false
+  r.send_drain_needed = false
+  clock_op(r, "ws_retry_cancel")
+  clock_op(r, "admit_retry_cancel")
+  reset_ws_liveness(r)
+  if r.ws_open || r.ws_connecting {
+    let old_id = r.ws_id
+    r.ws_id = next_id(old_id)
+    web_ws_close(old_id)
+    r.ws_open = false
+    r.ws_connecting = false
+  }
 }
 
 fn handle_bridge_message(json_msg : String) -> Unit {
@@ -6288,163 +6294,99 @@ fn handle_bridge_message(json_msg : String) -> Unit {
     return ()
   }
   let r = rt()
+  let page = r.page
   let j = match json::parse(json_msg) {
     Ok(v) => v
     Err(_) => return ()
   }
   let t = j.get_str("t").unwrap_or("")
   if t == "store_get_ok" {
-    if r.boot_store_done {
+    if page.boot_store_done {
       return ()
     }
-    let raw = j.get_str("value").unwrap_or("")
-    let parts : Array[String] = []
-    for part in j.get_array("parts").unwrap_or([]) {
-      parts.push(part.as_str().unwrap_or(""))
+    match read_store(page, j.get_str("value").unwrap_or(""), j.get_array("parts").unwrap_or([]), j.get_array("others").unwrap_or([])) {
+      Ok(_) => page.store_corrupt = false
+      Err(e) => store_unreadable(page, "monoid.link stored state decode failed: " + e)
     }
-    match WebState::from_json_str(raw, parts=parts) {
-      Ok(st) => {
-        r.state = st
-        r.store_corrupt = false
-      }
-      Err(e) => {
-        eprintln("monoid.link stored state decode failed: " + e)
-        r.state = WebState::empty()
-        r.store_corrupt = true
-        web_op("store_corrupt", "")
-      }
-    }
-    r.boot_store_done = true
-    maybe_finish_boot(r)
+    page.boot_store_done = true
+    maybe_finish_boot(page)
   } else if t == "store_get_err" {
-    if r.boot_store_done {
+    if page.boot_store_done {
       return ()
     }
-    eprintln("monoid.link store_get_err: " + j.get_str("error").unwrap_or(""))
-    r.state = WebState::empty()
-    r.store_corrupt = true
-    r.boot_store_done = true
-    web_op("store_corrupt", "")
-    maybe_finish_boot(r)
-  } else if t == "ws_retry" {
-    tell_time(r)
-    if !r.tab_locked && !r.store_corrupt && r.state.session_token != "" {
-      connect_ws(r)
-    }
-  } else if t == "ws_ping_tick" {
-    tell_time(r)
-    if !r.tab_locked && !r.store_corrupt && r.ws_open && r.ws_authed {
-      send_ws_ping(r, r.ws_pong_timeout_ms)
-      sync_failed_again(r)
-    }
-  } else if t == "ws_pong_timeout" {
-    if !r.tab_locked && !r.store_corrupt && r.ws_ping_awaiting_pong {
-      if r.ws_open && r.ws_authed {
-        force_ws_reconnect(r)
-      } else if r.ws_open || r.ws_connecting {
-        drop_ws(r)
-        schedule_ws_reconnect(r)
-      }
-    }
+    store_unreadable(page, "monoid.link store_get_err: " + j.get_str("error").unwrap_or(""))
+    page.boot_store_done = true
+    maybe_finish_boot(page)
+  } else if t == "ws_retry" || t == "ws_ping_tick" || t == "ws_pong_timeout" || t == "admit_retry" || t == "send_retry" {
+    match self_at(json_get_i64_any(j, "at").to_int()) { Some(r) => clock_rang(r, t); None => () }
   } else if t == "http_timeout" {
     let id = json_get_i64_any(j, "req_id").to_int()
+    let r = match self_of_id(id) { Some(r) => r; None => return () }
     let idx = find_req_index(r, id)
     if idx < 0 {
       return ()
     }
     let req = remove_req_at(r, idx)
     web_http_cancel(id)
-    if !matches_http_req_identity(req.state_gen, r.state_gen, req.req_device_id, r.state.device_id) {
+    if !still_asked(r, req) {
       return ()
     }
     (req.on_done)(0, "timeout")
   } else if t == "here" {
-    r.looked_at = j.get_bool("on").unwrap_or(false)
-    say_where(r)
+    page.looked_at = j.get_bool("on").unwrap_or(false)
+    for one in rt_slot { say_where(one) }
+  } else if t == "pair_time" {
+    match page.pair { Some(p) => p.woke(); None => () }
+  } else if t == "stored" {
+    moved_in(page, j.get_bool("ok").unwrap_or(false))
   } else if t == "ws_wake" {
-    tell_time(r)
-    if !r.tab_locked && !r.store_corrupt && r.state.session_token != "" {
-      cancel_all_in_flight_http(r, true)
-      if r.ws_open {
-        if r.ws_authed {
-          r.failed_sync_tries = 0
-          for ch in r.state.channels {
-            sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
-          }
-          send_ws_ping(r, r.ws_wake_pong_timeout_ms)
-        } else {
-          // Wait at most 3s for pending auth_ok after wake before reconnecting.
-          r.ws_ping_awaiting_pong = true
-          web_op("ws_pong_wait", r.ws_wake_pong_timeout_ms.to_string())
-        }
-      } else {
-        // (a try begun while the page slept is not waited for)
-        force_ws_reconnect(r)
-      }
-    }
-  } else if t == "admit_retry" {
-    if !r.tab_locked && !r.store_corrupt {
-      for ch in r.state.channels {
-        if has_active_pending_invite(r, ch.channel_id) {
-          check_pending_redeems(r, ch.channel_id)
-        }
-      }
-    }
-  } else if t == "send_retry" {
-    kick_send_drain(r)
+    match page.pair { Some(p) => p.page_woke(); None => () }
+    tell_time(page)
+    for one in rt_slot { wake(one) }
   } else if t == "tab_taken_over" {
-    r.tab_locked = true
-    r.pending_boot_cmds.clear()
-    cancel_all_in_flight_http(r, false)
-    r.sending_in_flight = false
-    r.send_drain_needed = false
-    web_op("ws_retry_cancel", "")
-    web_op("admit_retry_cancel", "")
-    reset_ws_liveness(r)
-    if r.ws_open || r.ws_connecting {
-      let old_id = r.ws_id
-      r.ws_id = next_ws_id(old_id)
-      web_ws_close(old_id)
-      r.ws_open = false
-      r.ws_connecting = false
-    }
-    (r.emit)(link_ui::Ev::WsConnectionState(false))
+    match page.pair { Some(p) => p.halt(); None => () }
+    page.moving_in = None
+    page.tab_locked = true
+    page.pending_boot_cmds.clear()
+    for one in rt_slot { let_go(one) }
+    (page.emit)(link_ui::Ev::WsConnectionState(false))
   } else if t == "store_put_err" {
     eprintln("monoid.link store_put_err: " + j.get_str("error").unwrap_or(""))
-    (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::NotKept))
+    (page.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::NotKept))
   } else if t == "store_clear_ok" {
-    r.active_clear_in_flight = false
-    let notify = r.pending_clear_notify
-    r.pending_clear_notify = false
-    (r.emit)(link_ui::Ev::HydrateAccount("", "", 0L, true, true))
-    (r.emit)(link_ui::Ev::HydrateProfile("", ""))
+    page.active_clear_in_flight = false
+    let notify = page.pending_clear_notify
+    page.pending_clear_notify = false
+    (page.emit)(link_ui::Ev::HydrateAccount("", "", 0L, true, true))
+    (page.emit)(link_ui::Ev::HydrateProfile("", ""))
+    tell_kept_elsewhere(page)
     account_told(r)
     if notify {
-      (r.emit)(link_ui::Ev::LocalChatsCleared)
+      (page.emit)(link_ui::Ev::LocalChatsCleared)
     }
   } else if t == "store_clear_err" {
     eprintln("monoid.link store_clear_err: " + j.get_str("error").unwrap_or(""))
-    r.active_clear_in_flight = false
-    r.pending_clear_notify = false
-    (r.emit)(link_ui::Ev::ClearChatsFailed(link_ui::Notice::NotWiped))
+    page.pending_clear_notify = false
+    clear_failed(page, link_ui::Notice::NotWiped)
   } else if t == "boot_hash" {
-    if r.boot_hash_done {
+    if page.boot_hash_done {
       return ()
     }
     r.boot_hash_raw = j.get_str("hash").unwrap_or("")
-    r.boot_hash_done = true
-    maybe_finish_boot(r)
+    page.on_phone = j.get_bool("phone").unwrap_or(false)
+    page.boot_hash_done = true
+    maybe_finish_boot(page)
   } else if t == "retry_boot_link" {
-    if r.boot_opening_link && r.boot_hash_retry != "" && !r.store_corrupt && !r.tab_locked {
+    if r.boot_opening_link && r.boot_hash_retry != "" && !page.store_corrupt && !page.tab_locked {
       r.boot_link_attempt_id = r.boot_link_attempt_id + 1
       preview_join_hash(r, r.boot_hash_retry, true, r.boot_link_attempt_id)
     }
   } else if t == "open_hash" {
     let h = j.get_str("hash").unwrap_or("")
-    if h == "" || r.store_corrupt || r.tab_locked {
+    if h == "" || page.store_corrupt || page.tab_locked {
       return ()
     }
-    if !r.boot_store_done || !r.boot_hash_done {
+    if !page.boot_store_done || !page.boot_hash_done {
       r.boot_hash_raw = h
     } else if r.boot_opening_link {
       r.boot_hash_retry = h
@@ -6453,6 +6395,36 @@ fn handle_bridge_message(json_msg : String) -> Unit {
       preview_join_hash(r, h, true, r.boot_link_attempt_id)
     } else {
       preview_join_hash(r, h, false, 0)
+    }
+  }
+}
+
+/// One of the clocks of `r` (`clock_op`).
+fn clock_rang(r : WebRuntime, kind : String) -> Unit {
+  if kind == "ws_retry" || kind == "ws_ping_tick" { tell_time(r.page) }
+  if kind == "send_retry" { return kick_send_drain(r) }
+  if r.page.tab_locked || r.page.store_corrupt { return () }
+  if kind == "ws_retry" {
+    if r.state.session_token != "" { connect_ws(r) }
+  } else if kind == "ws_ping_tick" {
+    if r.ws_open && r.ws_authed {
+      send_ws_ping(r, r.ws_pong_timeout_ms)
+      sync_failed_again(r)
+    }
+  } else if kind == "ws_pong_timeout" {
+    if r.ws_ping_awaiting_pong {
+      if r.ws_open && r.ws_authed {
+        force_ws_reconnect(r)
+      } else if r.ws_open || r.ws_connecting {
+        drop_ws(r)
+        schedule_ws_reconnect(r)
+      }
+    }
+  } else if kind == "admit_retry" {
+    for ch in r.state.channels {
+      if has_active_pending_invite(r, ch.channel_id) {
+        check_pending_redeems(r, ch.channel_id)
+      }
     }
   }
 }
@@ -6481,44 +6453,51 @@ fn gave_out(r : WebRuntime, what : link_ui::GivenOut) -> Unit {
   }
 }
 
-fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
-  // Never retain a native result in the browser's deferred boot commands.
-  if cmd is link_ui::Cmd::Computer(c) { return emit(c.unsupported()) }
+/// Reads all chats of `r` anew. (`finish_sync` says when that is done.)
+fn refresh_all(r : WebRuntime) -> Unit {
+  r.refresh_all_pending = []
+  r.refresh_all_ok = true
+  if r.state.session_token != "" {
+    for ch in r.state.channels {
+      if ch.channel_id != "" && !has_str(r.refresh_all_pending, ch.channel_id) {
+        r.refresh_all_pending.push(ch.channel_id)
+      }
+    }
+  }
+  if r.refresh_all_pending.length() == 0 {
+    account_told(r)
+    return ()
+  }
+  for ch in r.state.channels {
+    sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
+  }
+}
+
+fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
   if rt_slot.length() == 0 {
     return ()
   }
-  let r = rt()
-  if should_queue_boot_cmd(r.boot_store_done, r.boot_hash_done) {
-    r.pending_boot_cmds.push(cmd)
+  let page = rt().page
+  let emit = page.emit
+  // Never retain a native result in the browser's deferred commands.
+  if cmd is link_ui::Cmd::Computer(c) { return emit(c.unsupported()) }
+  if should_queue_boot_cmd(page.boot_store_done, page.boot_hash_done) || anybody_gives_way() {
+    page.pending_boot_cmds.push(cmd)
     return ()
   }
-  if r.store_corrupt || r.tab_locked {
+  if page.store_corrupt || page.tab_locked {
     return ()
   }
+  let r = self_for(cmd)
   match cmd {
     link_ui::Cmd::SetDisplayName(dn) => {
       match link_ui::check_display_name(dn) {
         Err(err) => emit(link_ui::Ev::DisplayNameSaveDone(false, err))
-        Ok(clean) => {
-          r.state.display_name = clean
-          save_state(r, named=true)
-          emit(link_ui::Ev::HydrateProfile("", clean))
-          if r.state.session_token != "" {
-            put_display_name(r, fn(st : Int, _resp : String) -> Unit {
-              if parse_http_status_ok(st) {
-                emit(link_ui::Ev::DisplayNameSaveDone(true, link_ui::Notice::Nothing))
-              } else {
-                emit(link_ui::Ev::DisplayNameSaveDone(false, link_ui::Notice::Failed(link_ui::why_of_status(st, _resp))))
-              }
-            })
-          } else {
-            emit(link_ui::Ev::DisplayNameSaveDone(true, link_ui::Notice::Nothing))
-          }
-        }
+        Ok(clean) => go_by(page, clean)
       }
     }
     link_ui::Cmd::StartChat(task, elsewhere) => {
-      r.state.chat_up = None
+      no_chat_is_up()
       web_op("copy_arm", "")
       let failed = fn(notice : link_ui::Notice) -> Unit {
         web_op("copy_cancel", "")
@@ -6545,7 +6524,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
       }, failed)
     }
     link_ui::Cmd::StartChatFor(task, elsewhere, card_id) => {
-      r.state.chat_up = None
+      no_chat_is_up()
       web_op("copy_arm", "")
       let failed = fn(notice : link_ui::Notice) -> Unit {
         web_op("copy_cancel", "")
@@ -6572,7 +6551,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
       }, failed)
     }
     link_ui::Cmd::StartChatLinkOnly(task, req_id, card_id) => {
-      r.state.chat_up = None
+      no_chat_is_up()
       web_op("copy_arm", "")
       let failed = fn(notice : link_ui::Notice) -> Unit {
         web_op("copy_cancel", "")
@@ -6585,55 +6564,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
         }, failed)
       }, failed)
     }
-    link_ui::Cmd::ClearLocalChats(force) => {
-      if force {
-        clear_state_and_reset(r, true)
-        return ()
-      }
-      if r.active_clear_in_flight {
-        return ()
-      }
-      let list_and_clear = fn() -> Unit {
-        api_request(r, "GET", "/api/v1/channels", "", true, true, fn(st : Int, body : String) -> Unit {
-          if !parse_http_status_ok(st) {
-            r.active_clear_in_flight = false
-            emit(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsNotListed(link_ui::why_of_status(st, body))))
-            return ()
-          }
-          let cids : Array[String] = []
-          for item in json::parse(body).unwrap_or(json::Json::null()).get_array("channels").unwrap_or([]) {
-            let cid = item.get_str("channel_id").unwrap_or("")
-            if cid != "" && !has_str(cids, cid) {
-              cids.push(cid)
-            }
-          }
-          for ch in r.state.channels {
-            if ch.channel_id != "" && !has_str(cids, ch.channel_id) {
-              cids.push(ch.channel_id)
-            }
-          }
-          clear_channels_seq(r, cids, 0, 0, link_ui::Why::Again)
-        })
-      }
-      if r.state.session_token == "" {
-        if r.state.channels.length() == 0 && r.state.sk_device_sign_b64 == "" {
-          clear_state_and_reset(r, true)
-          return ()
-        }
-        r.active_clear_in_flight = true
-        refresh_session_only(r, fn(ok : Bool, st : Int, body : String) -> Unit {
-          if ok {
-            list_and_clear()
-          } else {
-            r.active_clear_in_flight = false
-            emit(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsNotListed(link_ui::why_of_status(st, body))))
-          }
-        })
-        return ()
-      }
-      r.active_clear_in_flight = true
-      list_and_clear()
-    }
+    link_ui::Cmd::ClearLocalChats(force) => if force { clear_state_and_reset(page) } else { clear_everybody(page) }
     link_ui::Cmd::PreviewLink(id, link) => {
       match extract_join_hash_with_origin(link, r.origin) {
         Some(h) => preview_join_hash(r, h, false, 0, request=id)
@@ -6641,9 +6572,6 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
       }
     }
     link_ui::Cmd::OpenLink(link) => {
-      if r.store_corrupt {
-        return ()
-      }
       match extract_join_hash_with_origin(link, r.origin) {
         Some(h) => preview_join_hash(r, h, false, 0)
         None => emit(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
@@ -6662,12 +6590,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
       })
     }
     link_ui::Cmd::GaveOut(what) => gave_out(r, what)
-    link_ui::Cmd::ChatUp(cid) => {
-      if r.state.chat_up is Some(up) && up == cid { return () }
-      r.state.chat_up = Some(cid)
-      save_state(r)
-      say_where(r)
-    }
+    link_ui::Cmd::ChatUp(cid) => chat_is_up(cid)
     link_ui::Cmd::SendMessage(cid, req_id, body) => do_send_message(r, cid, req_id, body)
     link_ui::Cmd::SendAgain(cid, req_id) => {
       match r.state.find_unsent(cid, req_id) {
@@ -6692,26 +6615,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
       save_state(r)
       emit_unsent_messages(r)
     }
-    link_ui::Cmd::RefreshAll => {
-      if r.tab_locked || r.store_corrupt || r.state.session_token == "" || r.state.channels.length() == 0 {
-        emit(link_ui::Ev::ServerSyncDone(true, link_ui::Notice::Nothing))
-        return ()
-      }
-      r.refresh_all_pending = []
-      r.refresh_all_ok = true
-      for ch in r.state.channels {
-        if ch.channel_id != "" && !has_str(r.refresh_all_pending, ch.channel_id) {
-          r.refresh_all_pending.push(ch.channel_id)
-        }
-      }
-      if r.refresh_all_pending.length() == 0 {
-        emit(link_ui::Ev::ServerSyncDone(true, link_ui::Notice::Nothing))
-        return ()
-      }
-      for ch in r.state.channels {
-        sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
-      }
-    }
+    link_ui::Cmd::RefreshAll => { for one in rt_slot { refresh_all(one) } }
     link_ui::Cmd::RemovePerson(cid, uid) => {
       match r.state.find_channel(cid) {
         Some(ch) => {
@@ -6822,6 +6726,11 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
       // Loginless standalone Web edition has no account switcher; ignore cleanly.
       ()
     }
+    link_ui::Cmd::PairShow => pair_of(page).show()
+    link_ui::Cmd::PairScan(link) => pair_of(page).scan(link)
+    link_ui::Cmd::PairYes => pair_of(page).yes()
+    link_ui::Cmd::PairNo => pair_of(page).no()
+    link_ui::Cmd::PairStop => pair_of(page).stop()
     link_ui::Cmd::BringMyAi(cid, _elsewhere) => {
       web_op("copy_arm", "")
       let task = match r.state.find_channel(cid) { Some(c) => c.task; None => "" }
@@ -6836,20 +6745,18 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
   }
 }
 
-/// Install both callbacks before asking the browser for its store or invitation.
-pub fn start_browser(emit : (link_ui::Ev) -> Unit, dispatch : (String) -> Unit) -> Unit {
-  if rt_slot.length() != 0 { return () }
+fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
   let origin = web_origin()
-  rt_slot.push(WebRuntime::{
+  let r = WebRuntime::{
+    page,
+    at,
     origin,
     ws_url: ws_url_from_origin(origin),
-    emit,
-    dispatch,
-    state: WebState::empty(),
+    emit: fn(ev : link_ui::Ev) -> Unit { say_as(page, at, ev) },
+    state,
+    next_req_id: at * ids_apart + 1,
+    ws_id: at * ids_apart + 1,
     state_gen: 1,
-    tab_locked: false,
-    pending_clear_notify: false,
-    next_req_id: 1,
     reqs: [],
     sign_clock_offset_ms: 0L,
     refreshing: false,
@@ -6861,22 +6768,17 @@ pub fn start_browser(emit : (link_ui::Ev) -> Unit, dispatch : (String) -> Unit) 
     boot_opening_link: false,
     preview_id: 0,
     boot_link_attempt_id: 0,
-    boot_store_done: false,
-    boot_hash_done: false,
-    pending_boot_cmds: [],
     ws_open: false,
     ws_connecting: false,
     ws_authed: false,
     ws_ping_awaiting_pong: false,
     ws_auth_refresh_attempted: false,
     ws_close_pending_refresh: false,
-    ws_id: 1,
     ws_ping_interval_ms: 25000,
     ws_pong_timeout_ms: 10000,
     ws_open_timeout_ms: 15000,
     ws_wake_pong_timeout_ms: 3000,
     ws_subscribed: [],
-    looked_at: false,
     here_said: "",
     here_said_ms: 0L,
     here: Map::new(),
@@ -6884,8 +6786,6 @@ pub fn start_browser(emit : (link_ui::Ev) -> Unit, dispatch : (String) -> Unit) 
     ws_retry_attempt: 0,
     admit_retry_attempt: 0,
     send_retry_attempt: 0,
-    store_corrupt: false,
-    active_clear_in_flight: false,
     ensuring_guest: false,
     guest_reset_retried: false,
     guest_waiters: [],
@@ -6912,12 +6812,24 @@ pub fn start_browser(emit : (link_ui::Ev) -> Unit, dispatch : (String) -> Unit) 
     untold: [],
     told_changes: Map::new(),
     changes_by: Map::new(),
-  })
+  }
+  r
+}
+
+/// Install both callbacks before asking the browser for its store or invitation.
+pub fn start_browser(emit : (link_ui::Ev) -> Unit, dispatch : (String) -> Unit) -> Unit {
+  if rt_slot.length() != 0 { return () }
+  let page = WebPage::{
+    emit, dispatch, tab_locked: false, store_corrupt: false, boot_store_done: false, boot_hash_done: false,
+    pending_clear_notify: false, active_clear_in_flight: false, pending_boot_cmds: [], looked_at: false, on_phone: false,
+    pair: None, pair_line: pair_lines_from, moving_in: None, elsewhere: false,
+  }
+  rt_slot.push(new_self(page, 0, WebState::empty()))
   send_browser(link_ui::Cmd::RefreshAll)
   web_op("store_get", "")
   web_op("boot_take_hash", "")
 }
 
 pub fn send_browser(cmd : link_ui::Cmd) -> Unit {
-  if rt_slot.length() != 0 { handle_cmd(cmd, rt().emit) }
+  handle_cmd(cmd)
 }

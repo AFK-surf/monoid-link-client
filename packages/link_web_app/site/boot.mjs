@@ -30,6 +30,13 @@ export function mount(pendingHash, request) {
 
   // A new invitation pasted while loading takes precedence over the first.
   pendingHash = consumeLink() || pendingHash;
+  // `/pair#…` is the code another device of mine shows. It is no way into a chat, and not in the address any more either.
+  const scans = location.pathname === "/pair";
+  let scanned = "";
+  if (scans) {
+    [scanned, pendingHash] = [pendingHash, ""];
+    try { history.replaceState(null, "", "/"); } catch {}
+  }
   let askedForHash = false;
   let ready = false;
   let stopped = false;
@@ -72,7 +79,7 @@ export function mount(pendingHash, request) {
   function stop() {
     ready = false;
     stopped = true;
-    pendingHash = "";
+    pendingHash = scanned = "";
     clearTimeout(linkTimeout);
     clearTimeout(idleTimer);
     clock.stop();
@@ -201,7 +208,11 @@ export function mount(pendingHash, request) {
       case "log_error": return console.warn("monoid.link: chat operation failed");
       case "store_get": return session.read();
       case "store_part": return session.part(arg);
-      case "store_put": return session.write(arg);
+      case "store_put": return session.put(arg);
+      case "store_drop": return session.drop(arg);
+      case "store_told":
+        session.told().then(ok => post({ t: "stored", ok }));
+        return;
       case "store_corrupt": return onFailure();
       case "store_clear":
         clock.stop();
@@ -221,7 +232,7 @@ export function mount(pendingHash, request) {
         return;
       case "boot_take_hash":
         askedForHash = true;
-        post({ t: "boot_hash", hash: pendingHash });
+        post({ t: "boot_hash", hash: pendingHash, phone: matchMedia("(pointer: coarse)").matches });
         pendingHash = "";
         return;
       case "link_open_pending": chat.opening(); return opening();
@@ -242,6 +253,8 @@ export function mount(pendingHash, request) {
         chat.ready();
         sayLooking();
         performance.mark("chat-ready");
+        if (scanned) send({ t: "PairScan", a: [scanned] });
+        scanned = "";
         return;
       default: clock.handle(kind, arg);
     }

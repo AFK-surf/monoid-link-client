@@ -1,0 +1,1147 @@
+// The chats of a person on another device of theirs, as one of the two devices goes through it. One of them shows a code and
+// the other scans it. Each gives the other one the chats it has not: its person is asked, the other one goes on the chain of
+// each person it is not yet, and gets their chats; and what comes from there is looked through, and kept.
+// `link_core::PairTalk` has what the two say to each other and what of it is believed. Here is all about it that takes time:
+// who is in the room, what the server is asked, what is tried again, and when it is given up.
+//
+// There is no browser in here, `PairIo` is all of it: in `pair_test.pion` both ends run against each other.
+
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+/// As whom the server is asked.
+pub enum PairAs {
+  /// One of the persons this device is, by their user id.
+  Mine(String)
+  /// Somebody it is about to be.
+  New(WebState)
+}
+
+/// All that goes out of here.
+pub struct PairIo {
+  /// Goes into the room, as who shows the code (`true`) or as who scanned it. `Pair::line_said` and `Pair::line_down` are told
+  /// what comes of it.
+  pub join : (String, Bool) -> Unit
+  pub leave : () -> Unit
+  pub say : (String) -> Unit
+  /// Calls `Pair::woke` in so many ms, once, and in the place of the time it was told before. 0: not at all.
+  pub wake_in : (Int) -> Unit
+  pub now_ms : () -> Int64
+  pub random : (Int) -> Result[Bytes, String]
+  pub log : (String) -> Unit
+  pub tell : (link_ui::PairNow) -> Unit
+  pub on_phone : () -> Bool
+  /// The persons this device is, as they are now, whom it goes on as first: all that have chats, or are about to, or another
+  /// device.
+  pub mine : () -> Array[WebState]
+  /// What they go by here, chats or no chats.
+  pub name : () -> String
+  /// Asks the server `(as whom, method, path, body, with their session, answer)`, signed by the device of the one it is asked
+  /// as.
+  pub ask : (PairAs, String, String, String, Bool, (Int, String) -> Unit) -> Unit
+  /// The chain of one of these persons (a user id), as the server has it now, and whether what is kept of it moved on.
+  pub own_chain : (String, link_core::PersonChainState, Bool) -> Unit
+  /// What this device goes by among theirs, whoever it is there (`WebState::group`), and one more device of the person with
+  /// this user id.
+  pub met : (String, String, Mate) -> Unit
+  /// This device is these persons, too, once all of that is kept for good: `true`. Otherwise it stays what it was. Whoever is
+  /// first of them is whom it goes on as, if it has no chats yet.
+  pub move_in : (Array[WebState], (Bool) -> Unit) -> Unit
+}
+
+// How long things take, in ms. A code is another one after `code_lasts`, by itself, and `code_rests` after a try that came to
+// nothing.
+let code_lasts : Int64 = 270000L
+let code_rests : Int64 = 2500L
+// From the scan to the digits, and that long nobody may be in the room (the code on the other screen is another one by then).
+let scan_lasts : Int64 = 20000L
+let nobody_lasts : Int64 = 10000L
+// The question. The digits are up for longer than that, or whoever says yes late says it to nobody.
+let asks_lasts : Int64 = 60000L
+let digits_last : Int64 = 120000L
+// After the yes, from one step to the next one: the other device may be gone for that long. And all of it, however often it
+// begins anew.
+let gone_lasts : Int64 = 75000L
+let moves_last : Int64 = 900000L
+// As long as the end of it is told again to who may not have heard it.
+let told_lasts : Int64 = 60000L
+// The line: how long it may take to open, when it is asked whether it is still there, and how long that may take.
+let opens_within : Int64 = 10000L
+let quiet_for : Int64 = 20000L
+let answers_within : Int64 = 8000L
+/// So many parts are on their way at a time.
+let parts_ahead : Int = 4
+
+enum PairPhase {
+  Off
+  /// It came to nothing. There is a new code in a moment.
+  Rests
+  /// In the room, or on the way there: it is not known yet who the other one is.
+  Meets
+  /// The person is asked, here where there is something to give.
+  Asks
+  /// The digits are up: there is nothing to give here, or they said yes, and it is on the other one to be asked.
+  Digits
+  /// They said yes, wherever they were asked: the chats go over. Each half of it goes on by itself.
+  Moves
+  /// It is over here, and the other one may not know yet.
+  Told
+}
+
+/// What this device gives, or what it is given.
+enum PairHalf {
+  Idle
+  Goes
+  Good
+  Bad
+}
+
+enum PairLine {
+  Down
+  Opens
+  Up
+  /// It was asked whether it is still there.
+  Asked
+}
+
+/// One device's way through it, meeting after meeting. (The secrets of one are gone with it.)
+pub struct Pair {
+  io : PairIo
+  mut phase : PairPhase
+  /// One more with each meeting: what was asked for in one that is over is told to nobody.
+  mut run : Int
+  /// This device shows the code. Otherwise it scanned one.
+  mut shows : Bool
+  mut secret : Bytes
+  mut talk : Option[link_core::PairTalk]
+  /// What this device is to be known by, as each person only the other one is.
+  mut news : Array[DeviceKeys]
+  /// What it goes by among theirs, if it was never told before (`Pair::group`).
+  mut new_group : String
+  mut digits : String
+  /// The other one is a phone.
+  mut phone : Bool
+  mut line : PairLine
+  mut peer_here : Bool
+  /// So many times in a row the line was lost, or did not come.
+  mut lost : Int
+  /// The page was told that there is no way to the server: a code is no use before there is one.
+  mut offline : Bool
+  mut gives : PairHalf
+  mut takes : PairHalf
+  /// It is being kept: nothing is given up while nobody knows whether it is.
+  mut keeps : Bool
+  /// This one said last how a half of it ended.
+  mut last_word : Bool
+  /// Of those the other one is to be: so many it is by now. The next one was tried so many times, and waits for it to be here.
+  mut added : Int
+  mut posts : Int
+  mut add_waits : Bool
+  mut parts : Array[Bytes]
+  mut said : Int
+  mut heard : Int
+  /// What is on its way, in order: whether it is a part.
+  mut on_way : Array[Bool]
+  /// So many parts are here, of so many.
+  mut here : Int
+  mut in_all : Int
+  /// What is asked of the server again, and when.
+  mut nexts : Array[(Int64, () -> Unit)]
+  // When what is waited for is over (0: nothing is): what goes on now, all of it, the code, the wait for the other one in the
+  // room, the state the line is in.
+  mut until_ms : Int64
+  mut end_ms : Int64
+  mut code_ms : Int64
+  mut nobody_ms : Int64
+  mut line_ms : Int64
+}
+
+pub fn Pair::new(io : PairIo) -> Pair {
+  Pair::{
+    io, phase: PairPhase::Off, run: 0, shows: false, secret: Bytes::new(0), talk: None, news: [], new_group: "", digits: "",
+    phone: false,
+    line: PairLine::Down, peer_here: false, lost: 0, offline: false,
+    gives: PairHalf::Idle, takes: PairHalf::Idle, keeps: false, last_word: false, added: 0, posts: 0, add_waits: false,
+    parts: [], said: 0, heard: 0, on_way: [], here: 0, in_all: 0, nexts: [],
+    until_ms: 0L, end_ms: 0L, code_ms: 0L, nobody_ms: 0L, line_ms: 0L,
+  }
+}
+
+// ---- What the person does ----
+
+/// Shows a code, and another one whenever that is used up or out of date.
+pub fn Pair::show(self : Pair) -> Unit {
+  // (they need not wait for a device that went away in the middle of it)
+  if self.phase is PairPhase::Moves && (self.peer_here || self.keeps) { return () }
+  self.offline = false
+  self.begin(true, None)
+}
+
+/// They came here by the code another device shows: `link`, or what is behind its `#`.
+pub fn Pair::scan(self : Pair, link : String) -> Unit {
+  if self.phase is PairPhase::Moves { return () }
+  let secret = link.slice(link.index_of("#") + 1, link.length())
+  self.offline = false
+  match link_core::decode_pair_link(link_core::pair_link_prefix + secret) {
+    Ok(s) => {
+      (self.io.tell)(link_ui::PairNow::Joining)
+      self.begin(false, Some(s))
+    }
+    Err(_) => {
+      self.close()
+      self.shows = false
+      self.fail(link_ui::PairWhy::Taken)
+    }
+  }
+}
+
+/// The other device is theirs, and shows the same digits.
+pub fn Pair::yes(self : Pair) -> Unit {
+  if !(self.phase is PairPhase::Asks) { return () }
+  match self.talk {
+    Some(talk) => match talk.yes() {
+      Ok(say) => {
+        for one in say { self.say(one) }
+        if talk.may_give() {
+          self.move_on(talk)
+        } else {
+          // (the other one has something to give, too, and is not told yes there yet)
+          self.phase = PairPhase::Digits
+          self.until_ms = self.now() + digits_last
+          (self.io.tell)(link_ui::PairNow::Digits(self.digits, self.phone))
+        }
+      }
+      Err(e) => self.break_off(link_ui::PairWhy::Lost, link_core::core_error_message(e))
+    }
+    None => ()
+  }
+  self.arm()
+}
+
+pub fn Pair::no(self : Pair) -> Unit {
+  if self.phase is PairPhase::Asks {
+    self.say_no()
+    self.fail(link_ui::PairWhy::SaidNo)
+  }
+}
+
+/// They leave it. (After the yes it goes on without them: the other device is theirs by then.)
+pub fn Pair::stop(self : Pair) -> Unit {
+  match self.phase {
+    PairPhase::Off | PairPhase::Moves => return ()
+    PairPhase::Told => {
+      self.code_ms = 0L
+      self.arm()
+      return (self.io.tell)(link_ui::PairNow::Off)
+    }
+    _ => ()
+  }
+  self.say_no()
+  self.halt()
+}
+
+/// It is over here, whatever it was at: this page has nothing to say any more.
+pub fn Pair::halt(self : Pair) -> Unit {
+  self.close()
+  self.arm()
+  (self.io.tell)(link_ui::PairNow::Off)
+}
+
+// ---- One meeting ----
+
+fn Pair::now(self : Pair) -> Int64 { (self.io.now_ms)() }
+
+/// `secret`: of the code that was scanned.
+fn Pair::begin(self : Pair, shows : Bool, secret : Option[Bytes]) -> Unit {
+  self.close()
+  self.shows = shows
+  match self.meet(secret) {
+    Ok(_) => ()
+    Err(e) => self.break_off(link_ui::PairWhy::Lost, e)
+  }
+  self.arm()
+}
+
+fn Pair::meet(self : Pair, secret : Option[Bytes]) -> Result[Unit, String] {
+  let secret = match secret { Some(s) => s; None => (self.io.random)(32)? }
+  let roots : Array[Bytes] = []
+  for st in (self.io.mine)() { roots.push(b64u_dec(st.root_id_b64)?) }
+  let random = (self.io.random)(link_core::pair_meeting_random_len)?
+  let side = if self.shows { link_core::PairSide::Shows } else { link_core::PairSide::Scans }
+  let talk = core_err(link_core::PairTalk::new(side, secret, (self.io.on_phone)(), roots, random))
+  wipe(random)
+  self.talk = Some(talk?)
+  self.secret = secret
+  self.phase = PairPhase::Meets
+  if self.shows {
+    self.code_ms = self.now() + code_lasts
+    self.tell_code()
+  } else {
+    self.until_ms = self.now() + scan_lasts
+  }
+  self.join()
+  Ok(())
+}
+
+fn Pair::tell_code(self : Pair) -> Unit {
+  if self.offline { return () }
+  match link_core::encode_pair_link(self.secret) {
+    Ok(link) => (self.io.tell)(link_ui::PairNow::Code(link))
+    Err(_) => ()
+  }
+}
+
+/// Lets go of the meeting there is, and of every secret of it.
+fn Pair::close(self : Pair) -> Unit {
+  self.run = self.run + 1
+  if !(self.line is PairLine::Down) { (self.io.leave)() }
+  match self.talk { Some(t) => { let mut t = t; t.wipe() }; None => () }
+  for k in self.news { k.wipe() }
+  wipe(self.secret)
+  self.phase = PairPhase::Off
+  self.secret = Bytes::new(0)
+  self.talk = None
+  self.news = []
+  self.digits = ""
+  self.phone = false
+  self.line = PairLine::Down
+  self.peer_here = false
+  self.lost = 0
+  self.gives = PairHalf::Idle
+  self.takes = PairHalf::Idle
+  self.keeps = false
+  self.last_word = false
+  self.added = 0
+  self.posts = 0
+  self.add_waits = false
+  self.parts = []
+  self.said = 0
+  self.heard = 0
+  self.on_way = []
+  self.here = 0
+  self.in_all = 0
+  self.nexts = []
+  self.until_ms = 0L
+  self.end_ms = 0L
+  self.code_ms = 0L
+  self.nobody_ms = 0L
+  self.line_ms = 0L
+}
+
+/// It came to nothing before anything went over. Where a new try can come to something, there is a new code by itself.
+fn Pair::fail(self : Pair, why : link_ui::PairWhy) -> Unit {
+  // (or the other one waits for nothing)
+  self.say_no()
+  self.close()
+  (self.io.tell)(link_ui::PairNow::Failed(why))
+  let again = match why {
+    link_ui::PairWhy::SaidNo | link_ui::PairWhy::Taken | link_ui::PairWhy::Lost | link_ui::PairWhy::Unfinished => true
+    _ => false
+  }
+  if self.shows && again {
+    self.phase = PairPhase::Rests
+    self.code_ms = self.now() + code_rests
+  }
+  self.arm()
+}
+
+fn Pair::note(self : Pair, what : String) -> Unit { (self.io.log)("monoid.link pairing: " + what) }
+
+/// `what` went wrong: for whoever looks for it.
+fn Pair::break_off(self : Pair, why : link_ui::PairWhy, what : String) -> Unit {
+  self.note(what)
+  if self.phase is PairPhase::Moves { self.unfinished() } else { self.fail(why) }
+}
+
+// ---- Time ----
+
+fn Pair::arm(self : Pair) -> Unit {
+  let mut next = 0L
+  let sooner = fn(at : Int64) -> Unit { if at > 0L && (next == 0L || at < next) { next = at } }
+  for at in [self.until_ms, self.code_ms, self.nobody_ms, self.line_ms] { sooner(at) }
+  for one in self.nexts { sooner(one.0) }
+  if next == 0L {
+    (self.io.wake_in)(0)
+  } else {
+    let left = next - self.now()
+    (self.io.wake_in)(if left < 1L { 1 } else { left.to_int() })
+  }
+}
+
+/// The time told to `PairIo::wake_in` is over, or the page is looked at again after it slept.
+pub fn Pair::woke(self : Pair) -> Unit {
+  let now = self.now()
+  let due = fn(at : Int64) -> Bool { at > 0L && at <= now }
+  if due(self.line_ms) { self.line_due() }
+  let nexts = self.nexts
+  self.nexts = []
+  let run = self.run
+  for one in nexts {
+    if run != self.run { break }
+    if due(one.0) { (one.1)() } else { self.nexts.push(one) }
+  }
+  if due(self.nobody_ms) { self.fail(link_ui::PairWhy::Taken) }
+  if due(self.code_ms) { self.begin(true, None) }
+  if due(self.until_ms) {
+    self.until_ms = 0L
+    match self.phase {
+      PairPhase::Moves if self.keeps => ()
+      PairPhase::Moves => self.break_off(link_ui::PairWhy::Unfinished, "it took too long")
+      // (it told the other one for as long as there is any use in it)
+      PairPhase::Told => self.close()
+      _ => self.fail(link_ui::PairWhy::Lost)
+    }
+  }
+  self.arm()
+}
+
+/// `go` in so many ms.
+fn Pair::later(self : Pair, ms : Int64, go : () -> Unit) -> Unit {
+  self.nexts.push((self.now() + ms, go))
+}
+
+// ---- The line ----
+
+fn Pair::join(self : Pair) -> Unit {
+  match link_core::pair_room(self.secret) {
+    Ok(room) => {
+      self.line = PairLine::Opens
+      self.line_ms = self.now() + opens_within
+      (self.io.join)(room, self.shows)
+    }
+    Err(_) => ()
+  }
+}
+
+fn Pair::line_due(self : Pair) -> Unit {
+  self.line_ms = 0L
+  match self.line {
+    PairLine::Down => self.join()
+    PairLine::Up => self.ask_line(answers_within)
+    PairLine::Opens | PairLine::Asked => {
+      (self.io.leave)()
+      self.line_down(false)
+    }
+  }
+}
+
+fn Pair::ask_line(self : Pair, within : Int64) -> Unit {
+  self.line = PairLine::Asked
+  self.line_ms = self.now() + within
+  (self.io.say)("{\"v\":2,\"type\":\"ping\"}")
+}
+
+/// The page is looked at again: a line that was lost while it slept is not waited for.
+pub fn Pair::page_woke(self : Pair) -> Unit {
+  if self.line is PairLine::Up { self.ask_line(3000L) }
+  self.woke()
+}
+
+/// There is no line any more. `replaced`: somebody else came into the room as this one, with the same code.
+pub fn Pair::line_down(self : Pair, replaced : Bool) -> Unit {
+  self.line = PairLine::Down
+  self.line_ms = 0L
+  self.nobody_ms = 0L
+  self.peer_here = false
+  self.on_way = []
+  if self.talk is None { return self.arm() }
+  match self.phase {
+    PairPhase::Meets | PairPhase::Asks | PairPhase::Digits if replaced => return self.fail(link_ui::PairWhy::Taken)
+    _ => ()
+  }
+  self.lost = self.lost + 1
+  if self.phase is PairPhase::Meets && self.lost >= 3 && !self.offline {
+    if !self.shows { return self.fail(link_ui::PairWhy::Offline) }
+    self.offline = true
+    (self.io.tell)(link_ui::PairNow::Failed(link_ui::PairWhy::Offline))
+  }
+  self.line_ms = self.now() + (if self.lost >= 5 { 8000L } else { 500L * (1L << (self.lost - 1)) })
+  self.arm()
+}
+
+/// The relay says `text`.
+pub fn Pair::line_said(self : Pair, text : String) -> Unit {
+  if self.line is PairLine::Down { return () }
+  let j = match json::parse(text) { Ok(v) => v; Err(_) => return () }
+  let kind = j.get_str("type").unwrap_or("")
+  if kind == "joined" || !(self.line is PairLine::Opens) {
+    self.line = PairLine::Up
+    self.line_ms = self.now() + quiet_for
+  }
+  if kind == "joined" {
+    self.lost = 0
+    if self.offline {
+      self.offline = false
+      self.tell_code()
+    }
+    self.other_one(j.get_bool("peer_online").unwrap_or(false))
+  } else if kind == "peer_status" {
+    self.other_one(j.get_bool("online").unwrap_or(false))
+  } else if kind == "frame" {
+    match b64u_dec(j.get_str("payload_b64").unwrap_or("")) {
+      Ok(frame) => self.take(frame)
+      Err(_) => ()
+    }
+  } else if kind == "frame_ack" {
+    self.passed_on(json_get_i64_any(j, "delivered") > 0L)
+  }
+  self.arm()
+}
+
+/// The other one came into the room, or is gone from it.
+fn Pair::other_one(self : Pair, here : Bool) -> Unit {
+  self.peer_here = here
+  let talk = match self.talk { Some(t) => t; None => return () }
+  if here {
+    self.nobody_ms = 0L
+    // (who scanned it as it was about to become another one still gets in by it)
+    if self.phase is PairPhase::Meets && self.shows && self.code_ms < self.now() + scan_lasts { self.code_ms = self.now() + scan_lasts }
+    for one in talk.came() { self.say(one) }
+    self.said = 0
+    self.heard = 0
+    self.give_on()
+    if self.add_waits {
+      self.add_waits = false
+      self.add(talk)
+    }
+    return ()
+  }
+  match self.phase {
+    PairPhase::Meets if !self.shows => self.nobody_ms = self.now() + nobody_lasts
+    // (nobody sees any more what is to be compared)
+    PairPhase::Digits | PairPhase::Asks => {
+      let at = self.now() + gone_lasts
+      if at < self.until_ms { self.until_ms = at }
+    }
+    _ => ()
+  }
+}
+
+fn Pair::say(self : Pair, what : Bytes, part~ : Bool = false) -> Unit {
+  let talk = match self.talk { Some(t) => t; None => return () }
+  let framed = match (self.io.random)(link_core::pair_frame_random_len) {
+    Ok(random) => core_err(talk.frame(what, random))
+    Err(e) => Err(e)
+  }
+  match framed {
+    Ok(frame) => {
+      self.on_way.push(part)
+      (self.io.say)("{\"v\":2,\"type\":\"frame\",\"payload_b64\":\"" + b64u(frame) + "\"}")
+    }
+    Err(e) => self.note(e)
+  }
+}
+
+fn Pair::say_no(self : Pair) -> Unit {
+  match self.talk {
+    Some(talk) => { for one in talk.no() { if self.peer_here { self.say(one) } } }
+    None => ()
+  }
+}
+
+/// The relay is done with what it was given first of all that is on its way: the other one has it, or it was not there.
+fn Pair::passed_on(self : Pair, there : Bool) -> Unit {
+  let part = self.on_way.length() > 0 && self.on_way.remove(0)
+  if part && there && self.heard < self.said {
+    self.heard = self.heard + 1
+    self.goes_on()
+    self.give_on()
+  }
+}
+
+fn Pair::take(self : Pair, frame : Bytes) -> Unit {
+  let talk = match self.talk { Some(t) => t; None => return () }
+  match talk.take(frame) {
+    Ok(step) => {
+      for one in step.say { self.say(one) }
+      self.came_to(talk, step.now)
+    }
+    // (somebody else was there first, or is in it: with the next code it is only the two of them again)
+    Err(e) => self.break_off(if self.phase is PairPhase::Meets { link_ui::PairWhy::Taken } else { link_ui::PairWhy::Lost }, link_core::core_error_message(e))
+  }
+}
+
+fn Pair::came_to(self : Pair, talk : link_core::PairTalk, now : link_core::PairNow) -> Unit {
+  match now {
+    link_core::PairNow::Waits => ()
+    link_core::PairNow::Met(n) => match self.want(talk, n) {
+      Ok(step) => {
+        for one in step.say { self.say(one) }
+        self.came_to(talk, step.now)
+      }
+      Err(e) => self.break_off(link_ui::PairWhy::Lost, e)
+    }
+    link_core::PairNow::Asks(digits, phone) => {
+      self.phase = PairPhase::Asks
+      self.digits = digits
+      self.phone = phone
+      self.until_ms = self.now() + asks_lasts
+      (self.io.tell)(link_ui::PairNow::Ask(digits, phone))
+    }
+    link_core::PairNow::Digits(digits, phone) => {
+      self.phase = PairPhase::Digits
+      self.digits = digits
+      self.phone = phone
+      self.until_ms = self.now() + digits_last
+      (self.io.tell)(link_ui::PairNow::Digits(digits, phone))
+    }
+    // (said there first: here they are still asked)
+    link_core::PairNow::Agreed if self.phase is PairPhase::Asks => ()
+    link_core::PairNow::Agreed => self.move_on(talk)
+    link_core::PairNow::Getting(here, all) => self.got(here, all)
+    link_core::PairNow::Got => {
+      self.got(self.here + 1, self.here + 1)
+      self.take_all(talk)
+    }
+    link_core::PairNow::Done => {
+      self.gives = PairHalf::Good
+      let _ = self.given_to(talk, true)
+      self.settle()
+    }
+    link_core::PairNow::NotTaken => {
+      self.note("the other device could not take it")
+      self.gives = PairHalf::Bad
+      self.settle()
+    }
+    link_core::PairNow::NotGiven => {
+      self.note("the other device could not give it")
+      self.takes = PairHalf::Bad
+      self.settle()
+    }
+    link_core::PairNow::Ends(_) if self.phase is PairPhase::Moves => self.break_off(link_ui::PairWhy::Unfinished, "the other device left it")
+    link_core::PairNow::Ends(end) => self.fail(match end {
+      link_core::PairEnd::SamePerson => link_ui::PairWhy::SamePerson
+      link_core::PairEnd::TooMany => link_ui::PairWhy::BothHave
+      link_core::PairEnd::NoneHas => link_ui::PairWhy::NoneHas
+      link_core::PairEnd::SaidNo => link_ui::PairWhy::SaidNo
+      link_core::PairEnd::OtherVersion => link_ui::PairWhy::TooOld
+    })
+  }
+}
+
+/// Both said who they are. This device is to be somebody new `n` times.
+fn Pair::want(self : Pair, talk : link_core::PairTalk, n : Int) -> Result[link_core::PairStep, String] {
+  // (the code is used now, and it is on the other one to say what it wants)
+  self.code_ms = 0L
+  self.until_ms = self.now() + scan_lasts
+  let devices : Array[link_core::PairDevice] = []
+  for _ in 0..<n {
+    let k = DeviceKeys::make(self.io.random)?
+    self.news.push(k)
+    devices.push(link_core::PairDevice::{ device_id: k.device_id, pk_sign: k.pk_sign, pk_approval_p256: k.pk_approval, pk_box: k.pk_box })
+  }
+  core_err(talk.wants(b64u_dec(self.group()?)?, devices))
+}
+
+/// What this device goes by among theirs: as before, or from now on.
+fn Pair::group(self : Pair) -> Result[String, String] {
+  for st in (self.io.mine)() { if st.group != "" { return Ok(st.group) } }
+  if self.new_group == "" { self.new_group = b64u((self.io.random)(link_core::pair_group_len)?) }
+  Ok(self.new_group)
+}
+
+// ---- Both said yes ----
+
+fn Pair::move_on(self : Pair, talk : link_core::PairTalk) -> Unit {
+  self.phase = PairPhase::Moves
+  self.end_ms = self.now() + moves_last
+  self.takes = if self.news.length() > 0 { PairHalf::Goes } else { PairHalf::Idle }
+  self.gives = if talk.wanted().length() > 0 { PairHalf::Goes } else { PairHalf::Idle }
+  self.goes_on()
+  if self.gives is PairHalf::Goes { self.add(talk) }
+}
+
+/// One step further.
+fn Pair::goes_on(self : Pair) -> Unit {
+  let at = self.now() + gone_lasts
+  self.until_ms = if at < self.end_ms { at } else { self.end_ms }
+  (self.io.tell)(link_ui::PairNow::Moving(self.takes is PairHalf::Idle, self.heard + self.here, self.parts.length() + self.in_all))
+}
+
+fn Pair::got(self : Pair, here : Int, all : Int) -> Unit {
+  self.here = here
+  self.in_all = all
+  self.goes_on()
+}
+
+/// One half of it is over. With both of them, so is the meeting.
+fn Pair::settle(self : Pair) -> Unit {
+  if self.gives is PairHalf::Goes || self.takes is PairHalf::Goes { return self.goes_on() }
+  let bad = self.gives is PairHalf::Bad || self.takes is PairHalf::Bad
+  let now = if bad { link_ui::PairNow::Failed(link_ui::PairWhy::Unfinished) } else { link_ui::PairNow::Done(self.takes is PairHalf::Idle, self.phone) }
+  if self.last_word {
+    self.phase = PairPhase::Told
+    self.until_ms = self.now() + told_lasts
+  } else {
+    self.close()
+    if bad && self.shows { self.phase = PairPhase::Rests }
+  }
+  if bad && self.shows { self.code_ms = self.now() + code_rests }
+  (self.io.tell)(now)
+  self.arm()
+}
+
+/// What still goes on comes to nothing. What is kept by now stays.
+fn Pair::unfinished(self : Pair) -> Unit {
+  if self.gives is PairHalf::Goes { self.end_half(true) }
+  if self.takes is PairHalf::Goes { self.end_half(false) }
+  self.settle()
+}
+
+fn Pair::end_half(self : Pair, giving : Bool) -> Unit {
+  if giving { self.gives = PairHalf::Bad } else { self.takes = PairHalf::Bad }
+  match self.talk {
+    Some(talk) => match (if giving { talk.not_given() } else { talk.not_taken() }) {
+      Ok(what) => {
+        self.last_word = true
+        if self.peer_here { self.say(what) }
+      }
+      Err(_) => ()
+    }
+    None => ()
+  }
+}
+
+fn Pair::not_given(self : Pair, what : String) -> Unit {
+  self.note(what)
+  self.end_half(true)
+  self.settle()
+}
+
+fn Pair::not_taken(self : Pair, what : String) -> Unit {
+  self.note(what)
+  self.end_half(false)
+  self.settle()
+}
+
+// ---- The server ----
+
+/// Asks the server, a few times if it does not answer. What comes of it is told to nobody once this meeting is over.
+fn Pair::ask(self : Pair, by : PairAs, method : String, path : String, body : String, session : Bool, then : (Int, String) -> Unit, tries~ : Int = 0) -> Unit {
+  let run = self.run
+  (self.io.ask)(by, method, path, body, session, fn(status : Int, answer : String) -> Unit {
+    if run != self.run { return () }
+    if is_transient_keychain_http_status(status) && tries < 4 {
+      self.later(500L * (1L << tries), fn() { self.ask(by, method, path, body, session, then, tries=tries + 1) })
+    } else {
+      then(status, answer)
+    }
+    self.arm()
+  })
+}
+
+/// The person with this root, as this device has them now.
+fn Pair::person(self : Pair, root_id : Bytes) -> Result[WebState, String] {
+  let root = b64u(root_id)
+  for st in (self.io.mine)() { if st.root_id_b64 == root { return Ok(st) } }
+  Err("this device is not that person any more")
+}
+
+/// Puts the other device on the chain of each person it is not yet, one after the other. What the server says to it may get
+/// lost, and another device of theirs may be quicker: whether it is there is only seen on the chain itself, which is read
+/// before and after. (A device that is gone by now is put nowhere: it may never come back.)
+fn Pair::add(self : Pair, talk : link_core::PairTalk) -> Unit {
+  let wanted = talk.wanted()
+  if self.added >= wanted.length() { return self.give(talk) }
+  if !self.peer_here {
+    self.add_waits = true
+    return ()
+  }
+  let one = wanted[self.added]
+  let st = match self.person(one.root_id) { Ok(st) => st; Err(e) => return self.not_given(e) }
+  let me = PairAs::Mine(st.user_id)
+  self.ask(me, "GET", "/api/v1/users/" + st.user_id + "/keychain", "", true, fn(status : Int, body : String) -> Unit {
+    match self.add_to(st, one.device, status, body) {
+      Ok(None) => {
+        self.added = self.added + 1
+        self.posts = 0
+        self.goes_on()
+        self.add(talk)
+      }
+      Ok(Some(entry)) => {
+        let run = self.run
+        (self.io.ask)(me, "POST", "/api/v1/me/keychain/entries", entry, true, fn(status : Int, answer : String) -> Unit {
+          if run != self.run { return () }
+          if parse_http_status_ok(status) {
+            self.add(talk)
+          } else if status == 409 || is_transient_keychain_http_status(status) {
+            self.later(500L * (1L << self.posts), fn() { self.add(talk) })
+          } else {
+            self.not_given("the device was refused: HTTP " + status.to_string() + " " + parse_error_code(answer))
+          }
+          self.arm()
+        })
+      }
+      Err(e) => self.not_given(e)
+    }
+  })
+}
+
+/// What the server is asked to put on the chain it just told. `None`: the device is there, with the keys it said it has.
+fn Pair::add_to(self : Pair, st : WebState, device : link_core::PairDevice, status : Int, body : String) -> Result[Option[String], String] {
+  if !parse_http_status_ok(status) { return Err(keychain_fetch_failed_msg(st.user_id, status)) }
+  let (mine, changed) = verify_and_commit_fetched_chain(st, st.user_id, b64u_dec(st.root_id_b64)?, [], body, true, st.device_id)?
+  (self.io.own_chain)(st.user_id, mine.chain, changed)
+  if link_core::is_pair_device(mine.chain, device) { return Ok(None) }
+  if mine.chain.find_device(device.device_id) is Some(_) { return Err("the device is on the chain with other keys, or was put out") }
+  if self.posts >= 4 { return Err("the device does not get on the chain") }
+  self.posts = self.posts + 1
+  Ok(Some(device_add_body(st, mine.chain, device, self.now())?))
+}
+
+/// The entry that makes `d` a device of the person of `st`, for the server.
+pub fn device_add_body(st : WebState, chain : link_core::PersonChainState, d : link_core::PairDevice, now_ms : Int64) -> Result[String, String] {
+  person_entry_body(st, chain, link_core::PersonEntryKind::DeviceAdd, now_ms, [
+    ("device_id", json::Json::str(d.device_id)),
+    ("pk_device_sign", json::Json::str(b64u(d.pk_sign))),
+  ], device=Some(link_core::PersonDevice::{
+    device_id: d.device_id,
+    label: web_device_label,
+    platform: link_core::Platform::Web,
+    hw_presence: link_core::HwPresence::None,
+    pk_device_sign: d.pk_sign,
+    pk_device_box: d.pk_box,
+    pk_approval_p256: d.pk_approval_p256,
+    added_at_ms: now_ms,
+  }))
+}
+
+/// The entry by which the device `device_id` is none of this person's any more, for the server. (It may be this one.) With it
+/// go new recovery keys, that whoever has the old ones has nothing in hand: nobody keeps what these are made of.
+pub fn device_revoke_body(st : WebState, chain : link_core::PersonChainState, device_id : String, random : (Int) -> Result[Bytes, String], now_ms : Int64) -> Result[String, String] {
+  let r_backup = random(32)?
+  let made = core_err(link_core::derive_backup_keys(r_backup))
+  wipe(r_backup)
+  let backup = made?
+  wipe(backup.sk_recovery_seed)
+  wipe(backup.sk_backup_box)
+  person_entry_body(st, chain, link_core::PersonEntryKind::DeviceRevoke, now_ms, [
+    ("revoked_device_id", json::Json::str(device_id)),
+  ], revoked=Some(device_id), pk_recovery=Some(backup.pk_recovery), pk_backup_box=Some(backup.pk_backup_box))
+}
+
+/// The entry that comes next on `chain`, signed by this device, as the server takes it: `named` is what it says of it beside.
+fn person_entry_body(
+  st : WebState,
+  chain : link_core::PersonChainState,
+  kind : link_core::PersonEntryKind,
+  now_ms : Int64,
+  named : Array[(String, json::Json)],
+  device~ : Option[link_core::PersonDevice] = None,
+  revoked~ : Option[String] = None,
+  pk_recovery~ : Option[Bytes] = None,
+  pk_backup_box~ : Option[Bytes] = None,
+) -> Result[String, String] {
+  let sk = b64u_dec(st.sk_device_sign_b64)?
+  let signed = core_err(link_core::sign_person_entry(link_core::PersonKeyChainEntry::{
+    seq: chain.head_seq + 1L,
+    prev_hash: chain.head_hash,
+    kind,
+    device,
+    revoked_device_id: revoked,
+    pk_recovery,
+    pk_backup_box,
+    signer_kind: link_core::SignerKind::Device,
+    signer_id: st.device_id,
+    created_at_ms: now_ms,
+    sig: zeros(64),
+  }, sk))
+  wipe(sk)
+  let entry = signed?
+  // (what would not hold here is not sent)
+  let next = core_err(link_core::apply_person_entry(chain, entry))?
+  let body = [
+    ("expected_head_seq", json::Json::int(chain.head_seq)),
+    ("seq", json::Json::int(entry.seq)),
+    ("prev_hash", json::Json::str(b64u(entry.prev_hash))),
+    ("entry_hash", json::Json::str(b64u(next.head_hash))),
+    ("kind", json::Json::str(entry.kind.as_str())),
+    ("signer_kind", json::Json::str("device")),
+    ("signer_id", json::Json::str(entry.signer_id)),
+    ("entry_b64", json::Json::str(b64u(core_err(link_core::person_entry_to_cbor_bytes(entry, true))?))),
+    ("created_at_ms", json::Json::int(now_ms)),
+  ]
+  for one in named { body.push(one) }
+  Ok(json_str(json::Json::obj(body)))
+}
+
+// ---- The chats, where they are ----
+
+/// The other device is on the chain of each person it was not: now it gets their chats.
+fn Pair::give(self : Pair, talk : link_core::PairTalk) -> Unit {
+  match self.sealed_parts(talk) {
+    Ok(parts) => {
+      self.parts = parts
+      self.said = 0
+      self.heard = 0
+      self.goes_on()
+      self.give_on()
+    }
+    Err(e) => self.not_given(e)
+  }
+}
+
+fn Pair::sealed_parts(self : Pair, talk : link_core::PairTalk) -> Result[Array[Bytes], String] {
+  let persons = self.given_to(talk, false)?
+  let mine = (self.io.mine)()
+  let first = if mine.length() > 0 { mine[0].root_id_b64 } else { "" }
+  let gifts : Array[link_core::PairGift] = []
+  let bundles = bundles_of(persons, first)?
+  for i in 0..<persons.length() {
+    gifts.push(link_core::PairGift::{ payload: bundles[i], by: persons[i].device_id, sk_sign: b64u_dec(persons[i].sk_device_sign_b64)? })
+  }
+  let random = (self.io.random)(link_core::pair_bundle_random_len)?
+  let parts = talk.give(gifts, random)
+  for g in gifts {
+    wipe(g.payload)
+    wipe(g.sk_sign)
+  }
+  wipe(random)
+  core_err(parts)
+}
+
+/// Everybody the other device asked for, who have it for one of their devices from now on. `has`: it said that it keeps all
+/// it was given.
+fn Pair::given_to(self : Pair, talk : link_core::PairTalk, has : Bool) -> Result[Array[WebState], String] {
+  let group = self.group()?
+  let theirs = b64u(talk.their_group())
+  let persons : Array[WebState] = []
+  for one in talk.wanted() {
+    let st = self.person(one.root_id)?
+    (self.io.met)(st.user_id, group, Mate::{ device_id: one.device.device_id, group: theirs, has, phone: self.phone })
+    persons.push(st)
+  }
+  Ok(persons)
+}
+
+fn Pair::give_on(self : Pair) -> Unit {
+  while self.gives is PairHalf::Goes && self.peer_here && self.said < self.parts.length() && self.said - self.heard < parts_ahead {
+    let one = self.parts[self.said]
+    self.said = self.said + 1
+    self.say(one, part=true)
+  }
+}
+
+let bundle_version : Int = 2
+
+/// What is given of each of `persons`: whether this device goes on as them first (`first`, a root), their state as it is kept,
+/// and their messages in their parts, each with its length before it.
+pub fn bundles_of(persons : Array[WebState], first : String) -> Result[Array[Bytes], String] {
+  // (what they are sealed in takes a little more)
+  let most = link_core::pair_parts_most * link_core::pair_part_len - 8192
+  let mut room = 3 * 1024 * 1024
+  while true {
+    let out : Array[Bytes] = []
+    let mut takes = 0
+    let whole = whole_chats(persons, room)
+    for i in 0..<persons.length() {
+      let st = persons[i]
+      let given = to_give(st, whole[i])
+      let mut head = Bytes::new(2)
+      head[0] = bundle_version.to_byte()
+      head[1] = (if st.root_id_b64 == first { 1 } else { 0 }).to_byte()
+      let all = [head, link_core::len_prefixed(given.to_json_str().to_bytes())]
+      for i in 0..<given.parts() { all.push(link_core::len_prefixed(given.part_json(i).to_bytes())) }
+      let one = link_core::concat_all(all)
+      takes = takes + one.length()
+      out.push(one)
+    }
+    if takes <= most { return Ok(out) }
+    for b in out { wipe(b) }
+    if room == 0 { return Err("there is more than fits") }
+    room = if room < 65536 { 0 } else { room / 2 }
+  }
+  Err("there is more than fits")
+}
+
+/// `st` without what is this device's alone: its keys, its session, what it did not get out yet. The chats that are not among
+/// `whole` come without their messages, and are read from the server on the other device.
+fn to_give(st : WebState, whole : Array[String]) -> WebState {
+  let out = WebState::empty()
+  out.user_id = st.user_id
+  out.account_type = st.account_type
+  out.display_name = st.display_name
+  out.root_id_b64 = st.root_id_b64
+  out.pk_recovery_b64 = st.pk_recovery_b64
+  out.pk_backup_box_b64 = st.pk_backup_box_b64
+  out.keychain_entries_b64 = st.keychain_entries_b64.copy()
+  out.keychain_head_seq = st.keychain_head_seq
+  out.keychain_head_hash_b64 = st.keychain_head_hash_b64
+  out.keychain_uploaded = true
+  for k in st.known_chains { out.known_chains.push(KnownChainWatermark::{ ..k }) }
+  for p in st.pending_invites { out.pending_invites.push(p) }
+  for m in st.mates { out.mates.push(m) }
+  // (the chat they are in here is the one they go on with there)
+  out.chat_up = st.chat_up
+  for ch in st.channels {
+    let given = StoredChannel::{ ..ch, sender_seq: 0L, pending_op: "" }
+    out.channels.push(if whole.contains(ch.channel_id) { given } else { StoredChannel::{ ..given, last_seq: 0L, last_msg_hash_b64: b64u(zeros(32)) } })
+  }
+  for m in st.messages { if whole.contains(m.channel_id) { out.messages.push(m) } }
+  out
+}
+
+/// The chats of each of `persons` whose messages go into `room` bytes, all together: from the one that was said something in
+/// last. (Those that were quiet for the longest are left out.)
+fn whole_chats(persons : Array[WebState], room : Int) -> Array[Array[String]] {
+  let out : Array[Array[String]] = []
+  let all : Array[(Int64, Int, Int, String)] = []
+  for i in 0..<persons.length() {
+    out.push([])
+    let size : Map[String, Int] = Map::new()
+    let last : Map[String, Int64] = Map::new()
+    for m in persons[i].messages {
+      size.set(m.channel_id, size.get(m.channel_id).unwrap_or(0) + m.body.length() + 700)
+      if m.sent_at_ms > last.get(m.channel_id).unwrap_or(0L) { last.set(m.channel_id, m.sent_at_ms) }
+    }
+    for ch in persons[i].channels {
+      let at = last.get(ch.channel_id).unwrap_or(0L)
+      let mut k = 0
+      while k < all.length() && all[k].0 >= at { k = k + 1 }
+      all.insert(k, (at, size.get(ch.channel_id).unwrap_or(0), i, ch.channel_id))
+    }
+  }
+  let mut left = room
+  for one in all {
+    let (_, takes, i, id) = one
+    if takes <= left {
+      left = left - takes
+      out[i].push(id)
+    }
+  }
+  out
+}
+
+// ---- The chats, where they come to ----
+
+/// What was given of one person, and whether the other device goes on as them first.
+pub fn bundle_state(b : Bytes) -> Result[(WebState, Bool), String] {
+  if b.length() < 2 || b[0].to_int() != bundle_version || b[1].to_int() > 1 { return Err("given in another version") }
+  let said : Array[String] = []
+  let mut at = 2
+  while at < b.length() {
+    if at + 4 > b.length() { return Err("what was given is cut short") }
+    let n = link_core::read_u32_be(b, at).to_int64()
+    at = at + 4
+    if n > (b.length() - at).to_int64() { return Err("what was given is cut short") }
+    let to = at + n.to_int()
+    said.push(b.slice(at, to).to_string())
+    at = to
+  }
+  if said.length() == 0 { return Err("nothing was given") }
+  let parts : Array[String] = []
+  for i in 1..<said.length() { parts.push(said[i]) }
+  Ok((WebState::from_json_str(said[0], parts=parts)?, b[1].to_int() == 1))
+}
+
+/// One of the persons this device is to be: the how manieth it was given, as what, and as whom it is to go on.
+struct PairComes {
+  i : Int
+  given : link_core::PairGiven
+  next : WebState
+  first : Bool
+}
+
+/// All of it is here. It is taken if a device each person uses now gave it, on the chain that came with it and on the one the
+/// server has: that one may be further, and without the other device, or without this one. Till then it is looked at beside
+/// what this device is, and is kept nowhere. All of these persons are taken, or none.
+fn Pair::take_all(self : Pair, talk : link_core::PairTalk) -> Unit {
+  let given = match core_err(talk.open()) { Ok(v) => v; Err(e) => return self.not_taken(e) }
+  match self.opened(talk, given) {
+    Ok(comes) => self.look_through(talk, comes, 0)
+    Err(e) => {
+      for g in given { wipe(g.payload) }
+      self.not_taken(e)
+    }
+  }
+}
+
+fn Pair::opened(self : Pair, talk : link_core::PairTalk, given : Array[link_core::PairGiven]) -> Result[Array[PairComes], String] {
+  let group = self.group()?
+  let theirs = b64u(talk.their_group())
+  let out : Array[PairComes] = []
+  for i in 0..<given.length() {
+    let (next, first) = bundle_state(given[i].payload)?
+    let chain = my_person_chain(next)?
+    core_err(talk.check_given(i, given[i], chain))?
+    if next.user_id == "" { return Err("nobody's chats were given") }
+    next.root_id_b64 = b64u(chain.root_id)
+    next.keychain_head_seq = chain.head_seq
+    next.keychain_head_hash_b64 = b64u(chain.head_hash)
+    next.keychain_uploaded = true
+    next.session_token = ""
+    next.set_device(self.news[i])
+    next.group = group
+    // (their other devices came with it: that one is one more)
+    next.keep_mate(Mate::{ device_id: given[i].by, group: theirs, has: true, phone: self.phone })
+    if next.display_name == "" { next.display_name = (self.io.name)() }
+    if next.goes_on_with() == "" { next.chat_up = Some(next.talked_in_last()) }
+    // (none of it is kept here yet)
+    next.parts_due.clear()
+    for k in 0..<next.parts() { next.parts_due.push(k) }
+    let one = PairComes::{ i, given: given[i], next, first }
+    if first { out.insert(0, one) } else { out.push(one) }
+  }
+  Ok(out)
+}
+
+/// Asks the server about `comes[at]`, and goes on with the one after it.
+fn Pair::look_through(self : Pair, talk : link_core::PairTalk, comes : Array[PairComes], at : Int) -> Unit {
+  let over = fn(why : String) -> Unit {
+    for c in comes { wipe(c.given.payload) }
+    if why != "" { self.not_taken(why) }
+  }
+  if at >= comes.length() {
+    over("")
+    return self.keep(comes)
+  }
+  let one = comes[at]
+  let next = one.next
+  self.goes_on()
+  self.ask(PairAs::New(next), "POST", "/api/v1/auth/guest/refresh", "{}", false, fn(status : Int, body : String) -> Unit {
+    let j = json::parse(body).unwrap_or(json::Json::null())
+    next.session_token = j.get_str("session_token").unwrap_or("")
+    next.session_expires_at_ms = json_get_i64_any(j, "expires_at_ms")
+    if !parse_http_status_ok(status) || next.session_token == "" {
+      return over("the server does not know this device: HTTP " + status.to_string())
+    }
+    self.ask(PairAs::New(next), "GET", "/api/v1/users/" + next.user_id + "/keychain", "", true, fn(status : Int, body : String) -> Unit {
+      let known = if parse_http_status_ok(status) { still_given(talk, one, body) } else { Err(keychain_fetch_failed_msg(next.user_id, status)) }
+      match known {
+        Ok(_) => self.look_through(talk, comes, at + 1)
+        Err(e) => over(e)
+      }
+    })
+  })
+}
+
+/// Whether all of that still holds on the chain the server has, which goes on from the one that was given.
+fn still_given(talk : link_core::PairTalk, one : PairComes, body : String) -> Result[Unit, String] {
+  let (now, _) = verify_and_commit_fetched_chain(one.next, one.next.user_id, b64u_dec(one.next.root_id_b64)?, [], body, true, one.next.device_id)?
+  core_err(talk.check_given(one.i, one.given, now.chain))
+}
+
+fn Pair::keep(self : Pair, comes : Array[PairComes]) -> Unit {
+  let nexts : Array[WebState] = []
+  for c in comes { nexts.push(c.next) }
+  self.keeps = true
+  let run = self.run
+  (self.io.move_in)(nexts, fn(kept : Bool) -> Unit {
+    if run != self.run { return () }
+    self.keeps = false
+    if !kept { return self.not_taken("it could not be kept") }
+    self.takes = PairHalf::Good
+    match self.talk {
+      Some(talk) => match talk.done() {
+        Ok(what) => {
+          self.last_word = true
+          if self.peer_here { self.say(what) }
+        }
+        Err(e) => self.note(link_core::core_error_message(e))
+      }
+      None => ()
+    }
+    self.settle()
+  })
+}
