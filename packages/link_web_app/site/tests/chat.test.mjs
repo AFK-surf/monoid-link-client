@@ -427,7 +427,7 @@ test("native chat: AI invitation replies", { timeout: 30000 }, async t => {
 
 test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
   const { back, read, frame, tap, key, type, cdp, enter, commands, visible, run,
-    event, emit, mount, resume, made, deliverFirst, speech, newDraft } = await chat(t);
+    event, emit, mount, resume, made, deliverFirst, firstMessage, speech, newDraft } = await chat(t);
 
   await t.test("a first join confirmed after startup resumes only on an empty page", async () => {
     for (const width of [390, 1280]) {
@@ -691,6 +691,42 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       }
     });
   }
+
+  await t.test("desktop invite captions stay beside the icon without moving More", async () => {
+    const bounds = async () => {
+      const [gap, center, ...buttons] = await read(`(() => {
+        const button = document.querySelector("#invite");
+        const icon = button.querySelector("svg").getBoundingClientRect();
+        const range = document.createRange();
+        const label = [...button.querySelectorAll("span")].find(s => getComputedStyle(s).visibility === "visible");
+        range.selectNodeContents(label);
+        const text = range.getBoundingClientRect();
+        const rect = button.getBoundingClientRect();
+        const more = document.querySelector("#more").getBoundingClientRect();
+        return [text.left - icon.right, icon.left + text.right - rect.left - rect.right,
+          rect.x, rect.width, more.x, more.width];
+      })()`);
+      assert.equal(gap, 6);
+      assert(Math.abs(center) < 1);
+      return buttons;
+    };
+    for (const lang of ["en", "ko"]) {
+      await firstMessage(1024, lang);
+      assert(await visible("#more"));
+      const before = await bounds();
+      await tap("#invite");
+      await emit("LinkReady", "old", "link");
+      assert.deepEqual(await bounds(), before);
+      await emit("HydrateLink", myAI);
+      await tap("#invite");
+      await tap("#more", async () => {
+        await emit("LinkReady", "old", "again");
+        assert.deepEqual(await bounds(), before);
+      }, 4);
+      assert(await visible("#chat-dialog"));
+      assert.deepEqual(await read("copied"), ["link", "again"]);
+    }
+  });
 
   await t.test("a desktop press on the first AI caption survives room creation", async () => {
     await mount();
