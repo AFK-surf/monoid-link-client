@@ -78,6 +78,9 @@ struct WebRuntime {
   mut active_syncs : Array[String]
   sync_waiters : Array[(String, (Bool) -> Unit)]
   dirty_syncs : Array[String]
+  /// Chats that could not be read: they are read again with the next ping, which then comes sooner (`next_ping_ms`).
+  failed_syncs : Array[String]
+  mut failed_sync_tries : Int
   mut refresh_all_pending : Array[String]
   mut refresh_all_ok : Bool
   verified_rosters : Array[(String, link_core::RosterState)]
@@ -178,6 +181,8 @@ fn clear_state_and_reset(r : WebRuntime, notify_ui_on_ok : Bool) -> Unit {
   r.active_syncs = []
   r.sync_waiters.clear()
   r.dirty_syncs.clear()
+  r.failed_syncs.clear()
+  r.failed_sync_tries = 0
   r.refresh_all_pending = []
   r.refresh_all_ok = true
   r.verified_rosters.clear()
@@ -370,10 +375,8 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
           return ()
         }
       }
-      // Refresh failed: fail every waiting request immediately with NO retry loop.
-      if !is_wake_cancel(st, body) {
-        (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::SignInFailed(link_ui::Why::Again)))
-      }
+      // Refresh failed: fail every waiting request immediately with NO retry loop. (each says so itself where it was
+      // asked for by hand: nobody signed in here to be told that it did not go through)
       for w in waiters {
         (w.req.on_done)(st, body)
       }
@@ -826,6 +829,28 @@ fn send_ws_ping(r : WebRuntime, pong_timeout_ms : Int) -> Unit {
   web_op("ws_pong_wait", pong_timeout_ms.to_string())
 }
 
+/// Till the next ping: sooner while a chat could not be read, as it is read again with it.
+fn next_ping_ms(r : WebRuntime) -> Int {
+  let again = build_ws_backoff_ms(r.failed_sync_tries)
+  if r.failed_syncs.length() > 0 && again < r.ws_ping_interval_ms { again } else { r.ws_ping_interval_ms }
+}
+
+/// Those that fail again come back into `failed_syncs`.
+fn sync_failed_again(r : WebRuntime) -> Unit {
+  let cids : Array[String] = []
+  for cid in r.failed_syncs {
+    cids.push(cid)
+  }
+  if cids.length() == 0 {
+    return ()
+  }
+  r.failed_syncs.clear()
+  r.failed_sync_tries = r.failed_sync_tries + 1
+  for cid in cids {
+    sync_channel(r, cid, fn(_ok : Bool) { () })
+  }
+}
+
 fn connect_ws(r : WebRuntime) -> Unit {
   if r.tab_locked || r.store_corrupt || r.state.session_token == "" || r.ws_url == "" {
     return ()
@@ -901,6 +926,8 @@ fn handle_ws_message(json_msg : String, bytes : Option[Bytes]) -> Unit {
         web_op("ws_ping_arm_next", r.ws_ping_interval_ms.to_string())
         tell_time(r)
         (r.emit)(link_ui::Ev::WsConnectionState(true))
+        r.failed_syncs.clear()
+        r.failed_sync_tries = 0
         // Catch up every channel after initial connect or reconnect.
         for ch in r.state.channels {
           sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
@@ -912,7 +939,7 @@ fn handle_ws_message(json_msg : String, bytes : Option[Bytes]) -> Unit {
         r.ws_ping_awaiting_pong = false
         web_op("ws_pong_cancel", "")
         if r.ws_authed {
-          web_op("ws_ping_arm_next", r.ws_ping_interval_ms.to_string())
+          web_op("ws_ping_arm_next", next_ping_ms(r).to_string())
         }
       } else if kind == "error" || kind == "auth_error" {
         let code = parse_error_code(text)
@@ -2965,6 +2992,20 @@ fn put_verified_chain(r : WebRuntime, uid : String, chain : link_core::PersonCha
   r.verified_chains.push(link_core::VerifiedMemberChain::{ user_id: uid, chain })
 }
 
+/// The devices of the person `root` are read anew the next time they are needed.
+fn forget_verified_chain(r : WebRuntime, root : Bytes) -> Unit {
+  let keep : Array[link_core::VerifiedMemberChain] = []
+  for c in r.verified_chains {
+    if !link_core::ct_bytes_eq(c.chain.root_id, root) {
+      keep.push(c)
+    }
+  }
+  r.verified_chains.clear()
+  for c in keep {
+    r.verified_chains.push(c)
+  }
+}
+
 fn has_str(arr : Array[String], s : String) -> Bool {
   for x in arr {
     if x == s {
@@ -2987,8 +3028,19 @@ fn remove_str(arr : Array[String], s : String) -> Unit {
   }
 }
 
-fn finish_sync(r : WebRuntime, cid : String, ok : Bool) -> Unit {
+/// `wrong`: what came does not hold, and would not a second time. What failed on the way is read again by itself.
+fn finish_sync(r : WebRuntime, cid : String, ok : Bool, wrong~ : Bool = false) -> Unit {
   remove_str(r.active_syncs, cid)
+  remove_str(r.failed_syncs, cid)
+  if !ok && !wrong {
+    r.failed_syncs.push(cid)
+    // (with a ping on its way, its pong does this)
+    if r.ws_authed && !r.ws_ping_awaiting_pong {
+      web_op("ws_ping_arm_next", next_ping_ms(r).to_string())
+    }
+  } else if r.failed_syncs.length() == 0 {
+    r.failed_sync_tries = 0
+  }
   let cbs : Array[(Bool) -> Unit] = []
   let keep : Array[(String, (Bool) -> Unit)] = []
   for w in r.sync_waiters {
@@ -3015,7 +3067,7 @@ fn finish_sync(r : WebRuntime, cid : String, ok : Bool) -> Unit {
     if r.refresh_all_pending.length() == 0 {
       let all_ok = r.refresh_all_ok
       r.refresh_all_ok = true
-      (r.emit)(link_ui::Ev::ServerSyncDone(all_ok, if all_ok { link_ui::Notice::Nothing } else { link_ui::Notice::Failed(link_ui::Why::Again) }))
+      (r.emit)(link_ui::Ev::ServerSyncDone(all_ok, link_ui::Notice::Nothing))
     }
   }
   if ok {
@@ -3107,6 +3159,7 @@ fn remove_epoch_key(ch : StoredChannel, epoch_id : Int64) -> Unit {
   }
 }
 
+/// `on_ready([])`: they could not be read now, which is held against nobody.
 fn fetch_member_chains_step(
   r : WebRuntime,
   uids : Array[String],
@@ -3144,6 +3197,9 @@ fn fetch_member_chains_step(
             }
             _ => ()
           }
+        } else if st != 404 {
+          on_ready([])
+          return ()
         }
         fetch_member_chains_step(r, uids, idx + 1, acc, on_ready)
       })
@@ -3234,7 +3290,7 @@ fn fetch_missing_epoch_keys(
         }
         Err(_) => ()
       }
-    } else if bst == 0 || bst >= 500 {
+    } else if bst != 404 {
       // Transient fetch failure: do NOT skip messages encrypted under this epoch!
       failed_eps.push(target_ep)
     }
@@ -3305,7 +3361,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
             // P0-2 fail closed: keep local roster, seq, epoch, and keys untouched; send nothing!
             eprintln("monoid.link roster verify failed: " + e)
             (r.emit)(link_ui::Ev::RoomDoubted(cid, link_ui::RoomDoubt::{ peer: true, order: false }, false, e))
-            finish_sync(r, cid, false)
+            finish_sync(r, cid, false, wrong=true)
             return ()
           }
         }
@@ -3403,7 +3459,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
           check_pending_redeems(r, cid, synced=true)
           withdraw_expired_pending_invites(r, cid)
           if !keys_ok {
-            finish_sync(r, cid, false)
+            finish_sync(r, cid, false, wrong=true)
             return ()
           }
           fetch_envelopes(r, cid, failed_key_eps, fn(env_ok : Bool) { finish_sync(r, cid, env_ok) })
@@ -3707,6 +3763,7 @@ fn process_envelope_tail(
     inner_prev_hash,
     sig_verified,
     sig_err,
+    by_person=(inner_opt is Some(v) && v.sender_kind is link_core::SenderKind::Human),
   )
   match action {
     EnvelopeStepAction::SkipAlreadyRead => {
@@ -3717,6 +3774,9 @@ fn process_envelope_tail(
       on_done(changed, false)
     }
     EnvelopeStepAction::NeedRosterRefetch => {
+      if inner_opt is Some(v) && !sig_verified {
+        forget_verified_chain(r, v.sender_root_id)
+      }
       r.state.upsert_channel(ch)
       fetch_live_roster_for_write(r, cid, fn(_info : json::Json, bundle : VerifiedRosterBundle, _chains : Array[link_core::VerifiedMemberChain], updated_ch : StoredChannel) -> Unit {
         process_envelope_tail(r, cid, updated_ch, bundle.roster, tail, idx, failed_key_eps, true, changed, on_done)
@@ -5382,6 +5442,7 @@ fn handle_bridge_message(json_msg : String, _bytes : Option[Bytes]) -> Unit {
     tell_time(r)
     if !r.tab_locked && !r.store_corrupt && r.ws_open && r.ws_authed {
       send_ws_ping(r, r.ws_pong_timeout_ms)
+      sync_failed_again(r)
     }
   } else if t == "ws_pong_timeout" {
     if !r.tab_locked && !r.store_corrupt && r.ws_open && r.ws_ping_awaiting_pong {
@@ -5918,6 +5979,8 @@ pub fn create_web_worker_and_start() -> ui::Worker[link_ui::Cmd, link_ui::Ev] {
         active_syncs: [],
         sync_waiters: [],
         dirty_syncs: [],
+        failed_syncs: [],
+        failed_sync_tries: 0,
         refresh_all_pending: [],
         refresh_all_ok: true,
         verified_rosters: [],
