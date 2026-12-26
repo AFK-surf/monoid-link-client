@@ -69,17 +69,7 @@ const MINIFY_JS_FILES = new Set([
   "wipe-hash.js",
 ]);
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
-const HASHED_HTML_REFS = [
-  "wipe-hash.js",
-  "favicon.svg",
-  "inter.woff2",
-  "pion_wasm_rt_web.min.mjs",
-  "pion_host_bridge.mjs",
-  "store_core.mjs",
-  "boot.css",
-  "host.js",
-  "boot.mjs",
-];
+const HASHED_FILES = [...INVAR_WEB_FILES, ...APP_HASHED_FILES, "link_web_app.wasm"].sort();
 const WASM_OPT_FLAGS = [
   "-Oz",
   "--enable-bulk-memory",
@@ -204,7 +194,7 @@ function resolveInvarWebDir(invarRev) {
   );
 }
 
-function assertStrictHtml(htmlPath) {
+function assertStrictHtml(htmlPath, assetPrefix) {
   const html = fs.readFileSync(htmlPath, "utf8");
   if (/<style\b/i.test(html)) {
     throw new Error(`Inline <style> is forbidden in ${path.basename(htmlPath)}`);
@@ -215,11 +205,18 @@ function assertStrictHtml(htmlPath) {
       throw new Error(`Inline <script> is forbidden in ${path.basename(htmlPath)}`);
     }
   }
+  // boot.mjs fetches next to itself with same-origin credentials. A different URL or mode costs a second download.
+  const wasm = html.match(/<link\b[^>]*\bhref="[^"]+\.wasm"[^>]*>/gi) ?? [];
+  if (wasm.length !== 1 || !wasm[0].includes(`href="${assetPrefix}/link_web_app.wasm"`) ||
+      !/\srel="preload"/.test(wasm[0]) || !/\sas="fetch"/.test(wasm[0]) ||
+      !/\scrossorigin(?:="anonymous")?[\s>]/.test(wasm[0])) {
+    throw new Error(`Expected one matching Wasm preload in ${path.basename(htmlPath)}`);
+  }
 }
 
 function rewriteHtmlAssetRefs(html, assetPrefix) {
   let out = html;
-  for (const name of HASHED_HTML_REFS) {
+  for (const name of HASHED_FILES) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     out = out.replace(new RegExp(`(href|src)="/${escaped}"`, "g"), `$1="${assetPrefix}/${name}"`);
   }
@@ -309,9 +306,8 @@ try {
   }
   fs.copyFileSync(finalWasm, path.join(stageDir, "link_web_app.wasm"));
 
-  const hashedNames = [...INVAR_WEB_FILES, ...APP_HASHED_FILES, "link_web_app.wasm"].sort();
   const buildHashObj = crypto.createHash("sha256");
-  for (const name of hashedNames) {
+  for (const name of HASHED_FILES) {
     const buf = fs.readFileSync(path.join(stageDir, name));
     buildHashObj.update(name);
     buildHashObj.update("\0");
@@ -326,7 +322,7 @@ try {
   const assetOutDir = path.join(outDir, "assets", buildHash);
   fs.mkdirSync(assetOutDir, { recursive: true });
 
-  for (const name of hashedNames) {
+  for (const name of HASHED_FILES) {
     const src = path.join(stageDir, name);
     const dst = path.join(assetOutDir, name);
     fs.copyFileSync(src, dst);
@@ -354,12 +350,12 @@ try {
   const joinHtmlRaw = fs.readFileSync(path.join(tmpJoinDir, "join.html"), "utf8");
   fs.writeFileSync(path.join(outDir, "join.html"), rewriteHtmlAssetRefs(joinHtmlRaw, assetPrefix), "utf8");
 
-  assertStrictHtml(path.join(outDir, "index.html"));
-  assertStrictHtml(path.join(outDir, "join.html"));
+  assertStrictHtml(path.join(outDir, "index.html"), assetPrefix);
+  assertStrictHtml(path.join(outDir, "join.html"), assetPrefix);
 
   const reportEntries = [
     ...["index.html", "join.html", "_headers"].map((rel) => ({ rel, path: path.join(outDir, rel) })),
-    ...hashedNames.map((name) => ({ rel: `assets/${buildHash}/${name}`, path: path.join(assetOutDir, name) })),
+    ...HASHED_FILES.map((name) => ({ rel: `assets/${buildHash}/${name}`, path: path.join(assetOutDir, name) })),
   ];
   let totalRaw = 0;
   let totalWireBr = 0;
