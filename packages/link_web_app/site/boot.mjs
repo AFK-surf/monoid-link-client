@@ -58,7 +58,8 @@ export function mount(pendingHash, request) {
     boot.hidden = !mode || locked;
     boot.className = mode === "opening" ? mode : mode ? "err " + mode : "";
     boot.setAttribute("role", mode === "opening" ? "status" : "alert");
-    get("boot-et").textContent = title;
+    const heading = get("boot-et");
+    if (heading.textContent !== title) heading.textContent = title;
     get("boot-body").textContent = body;
     retry.hidden = !["retry", "reload", "store-err", "link-error"].includes(mode);
     clear.hidden = mode !== "store-err";

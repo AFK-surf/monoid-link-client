@@ -16,11 +16,19 @@ let request = fetch(__LINK_WASM__, { credentials: "same-origin" });
 request.catch(() => {});
 
 const lang = pickShellLang(navigator);
+const [htmlLang, opening, title, again] = __LINK_EARLY__[lang];
+document.documentElement.lang = htmlLang;
 const url = new URL("boot-" + lang + ".mjs", document.currentScript.src);
 const parsed = new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
 let attempts = 0;
 
 async function load() {
+  // Register before awaiting the language module, including on manual retry.
+  // An invitation hides the editor and would otherwise leave a blank page.
+  if (pendingHash) parsed.then(() => {
+    document.getElementById("boot-et").textContent = opening;
+    document.getElementById("boot").hidden = false;
+  });
   let page;
   try {
     page = await import(url.href);
@@ -30,14 +38,14 @@ async function load() {
     await parsed;
     const panel = document.getElementById("boot");
     const retry = document.getElementById("boot-r");
-    const [title, again] = __LINK_RETRY__[lang];
     document.getElementById("boot-et").textContent = title;
     panel.className = "err retry";
     panel.hidden = retry.hidden = false;
     retry.textContent = again;
     retry.onclick = () => {
       retry.onclick = null;
-      panel.hidden = true;
+      panel.className = "";
+      panel.hidden = retry.hidden = true;
       url.search = "?retry=" + ++attempts;
       load();
     };

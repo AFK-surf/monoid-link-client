@@ -10,6 +10,7 @@ import { brotliDecompressSync } from "node:zlib";
 import { browser } from "../site/tests/chrome.mjs";
 import worker from "../worker/src/index.ts";
 import { locales } from "../site/locale.mjs";
+import { shellWords } from "../site/shell-words.mjs";
 
 const dist = process.env.LINK_WEB_DIST || fileURLToPath(new URL("../dist/", import.meta.url));
 const file = path => readFileSync(join(dist, path));
@@ -95,3 +96,60 @@ for (const [page, route, width] of [["index.html", "/", 390], ["join.html", "/jo
     assert.deepEqual(requests.filter(url => url !== icon).sort(), [...common, ...loaded].sort());
   });
 }
+
+test("an invitation gives feedback before either chat download finishes", { timeout: 30000 }, async t => {
+  const language = "ja";
+  const words = shellWords[language];
+  const held = Promise.withResolvers();
+  const retrying = Promise.withResolvers();
+  const requests = [];
+  const { open, read, cdp, tap } = await browser(t, async ({ url }, res) => {
+    requests.push(url);
+    if (url.endsWith(".mjs?retry=1")) {
+      await retrying.promise;
+      return res.writeHead(503).end();
+    }
+    if (url.endsWith(".wasm") || url.endsWith(".mjs")) {
+      await held.promise;
+      return res.writeHead(503).end();
+    }
+    const type = url === "/join" ? "text/html" : url.endsWith(".css") ? "text/css" :
+      url.endsWith(".js") ? "text/javascript" : null;
+    if (!type) return res.writeHead(404).end();
+    res.writeHead(200, {
+      "Content-Type": type + "; charset=utf-8",
+      "Content-Security-Policy": "default-src 'self'",
+    });
+    res.end(file(url === "/join" ? "join.html" : url));
+  });
+  await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: language });
+  try {
+    await open(390, "/join#example-invitation");
+    assert.deepEqual(await read(`[location.hash, document.documentElement.lang,
+      document.getElementById("boot-et").innerText, document.getElementById("boot").checkVisibility(),
+      getComputedStyle(document.getElementById("app")).visibility, document.getElementById("boot-r").hidden]`),
+      ["", words.htmlLang, words.openingLink, true, "hidden", true]);
+    assert(!requests.some(url => url.includes("example-invitation")));
+  } finally {
+    held.resolve();
+  }
+  // The pending notice must give way to a real retry if the module fails.
+  assert.deepEqual(await read(`new Promise(resolve => {
+    const button = document.getElementById("boot-r");
+    const check = () => {
+      if (button.hidden) return requestAnimationFrame(check);
+      resolve([document.getElementById("boot-et").textContent, button.innerText]);
+    };
+    check();
+  })`), [words.loadErrTitle, words.reload]);
+  try {
+    await tap("#boot-r");
+    assert.deepEqual(await read(`[document.getElementById("boot-et").innerText,
+      document.getElementById("boot-r").hidden, document.getElementById("boot").matches(".retry")]`),
+      [words.openingLink, true, false]);
+  } finally {
+    retrying.resolve();
+  }
+  assert.equal(requests.filter(path => path.endsWith("/boot-ja.mjs")).length, 1);
+  assert.equal(requests.filter(path => path.endsWith(".wasm")).length, 1);
+});
