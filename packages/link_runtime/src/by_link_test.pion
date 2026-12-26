@@ -341,11 +341,15 @@ fn bl_cid(token : String) -> String {
 fn bl_redeem(net : BlNet, token : String, newer~ : Bool = false) -> String {
   let t = match link_core::decode_chat_token(token) { Ok(t) => t; Err(_) => panic("token") }
   let (cid, lid) = (ao_ok(bytes_to_uuid(t.channel_id)), ao_ok(bytes_to_uuid(t.link_id)))
+  bl_delegate(net, cid, lid, ao_ok(derive_invite_seed_native(t.secret)), newer)
+}
+
+fn bl_delegate(net : BlNet, cid : String, lid : String, seed : Bytes, newer : Bool) -> String {
   let (pks, pkb_known) = ao_ai_keys(lid)
   let pkb = if newer { br_later_key(lid) } else { pkb_known }
   let bare = link_core::AgentDelegation::{ channel_id: cid, link_id: lid, agent_id: lid, pk_agent_sign: pks, pk_agent_box: pkb, created_at_ms: ao_t0, sig: Bytes::new(0) }
   let un = match link_core::agent_delegation_to_cbor_bytes(bare, false) { Ok(v) => v; Err(_) => panic("delegation") }
-  let sig = match link_core::sign_agent_delegation(bare, ao_ok(derive_invite_seed_native(t.secret))) { Ok(v) => v.sig; Err(_) => panic("delegation") }
+  let sig = match link_core::sign_agent_delegation(bare, seed) { Ok(v) => v.sig; Err(_) => panic("delegation") }
   net.answers.update(fn(old : String) -> String {
     let links : Array[json::Json] = []
     for l in bl_json(old, "/api/v1/links").get_array("links").unwrap_or([]) {
@@ -427,28 +431,28 @@ fn BlNet::list(self : BlNet) -> String {
   out.join(" ")
 }
 
-fn bl_with(w : World, act : (BlNet, BlSide, BlSide, BlSide) -> Unit) -> Unit {
+fn bl_with(w : World, act : (BlNet, BlSide, BlSide, BlSide) -> Unit, invites? : Mutex[Array[(String, Bool)]]) -> Unit {
   let (lin, maya, chen) = ao_people()
   let lfd = tcp_listen(w, "127.0.0.1", 0)
   let port = tcp_local_port(w, lfd)
   let url = "http://127.0.0.1:" + port.to_string()
   let mut start = "{}"
   let sides : Array[BlSide] = []
-  let uids : Array[(String, String)] = []
+  let uids : Array[(String, String, String)] = []
   for p in [lin, maya, chen] {
     let home = ao_home(w, port) + "-" + p.handle
     seed_local_test_account(w, home, url, p.uid, p.dev, p.root, p.head, p.sk_sign, p.sk_box, p.pk_sign, p.pk_box, ao_t0)
     start = bl_set(start, "me " + p.uid, json::Json::obj([("user_id", bl_text(p.uid)), ("handle", bl_text(p.handle)), ("display_name", bl_text(p.name))]))
     start = bl_set(start, "/api/v1/users/" + p.uid + "/keychain", json::Json::obj([("entries", json::Json::arr([p.entry, p.entry2]))]))
-    uids.push(("tok-" + p.handle, p.uid))
+    uids.push(("tok-" + p.handle, p.uid, home))
     sides.push(BlSide::{ who: p, cfg: RelayConfig::{ base_url: url, session_token: "tok-" + p.handle, home_dir: home, root_home_dir: home }, told: [], asked: Mutex::new([]), links: [], answers: Mutex::new([]), tokens: Mutex::new([]) })
   }
   for s in [("/api/v1/links", "{\"links\":[]}"), ("/api/v1/friends", "{\"friends\":[]}"), ("/api/v1/friends/requests", "{\"incoming\":[],\"outgoing\":[]}"), ("rooms", "{\"rooms\":[]}")] {
     start = ao_put(start, s.0, s.1)
   }
   let net = BlNet::{ port, answers: Mutex::new(start), loses: Mutex::new([]), posts: Mutex::new([]), gets: AtomicInt::new(0) }
-  let who : Mutex[Array[(String, String)]] = Mutex::new([])
-  who.with_lock(fn(v : Array[(String, String)]) -> Unit { for u in uids { v.push(u) } })
+  let who : Mutex[Array[(String, String, String)]] = Mutex::new([])
+  who.with_lock(fn(v) { for u in uids { v.push(u) } })
   let (answers, loses, posts, gets) = (net.answers, net.loses, net.posts, net.gets)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
@@ -459,7 +463,14 @@ fn bl_with(w : World, act : (BlNet, BlSide, BlSide, BlSide) -> Unit) -> Unit {
         let (method, path, body) = mock_http_req_target(raw)
         if path == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
         let mut uid = ""
-        who.with_lock(fn(v : Array[(String, String)]) -> Unit { for u in v { if str_contains(raw, u.0) { uid = u.1 } } })
+        let mut home = ""
+        who.with_lock(fn(v) { for u in v { if str_contains(raw, u.0) { uid = u.1; home = u.2 } } })
+        if invites is Some(seen) && method == "POST" && path.ends_with("/links") {
+          let j = json::parse(body).unwrap_or(json::Json::null())
+          let pin = lookup_link_invite_pin_native(w, home, j.get_str("link_id").unwrap_or(""))
+          let pinned = pin is Some(p) && path == "/api/v1/channels/" + p.0 + "/links" && Some(p.1) == j.get_str("pk_invite")
+          seen.with_lock(fn(xs) { xs.push((body, pinned)) })
+        }
         let mut fate = 200
         if method == "POST" {
           posts.update(fn(old : Array[String]) -> Array[String] { old.push(path); old })

@@ -1,0 +1,196 @@
+// On an independent desktop the click can put a short invite on the clipboard
+// before either the chat or its signed invitation exists on the relay.
+import "link_core"
+import "link_model" as model
+import "signals"
+import "ui"
+import "view"
+
+/// Supplied by the native runtime of this window. Neither call does IO with the relay.
+pub struct DesktopAi {
+  /// Only live ids shared with the worker. Leave the invites themselves out of this set.
+  pub issued : Mutex[Array[String]]
+  pub generation : () -> Int
+  pub issue : () -> Option[model::DesktopAiInvite]
+}
+
+struct DesktopCopy {
+  invite : model::DesktopAiInvite
+  origin : String
+  mut place : String
+  mut room : String
+  mut registered : Bool
+}
+
+struct DesktopCopies {
+  root : view::View
+  source : DesktopAi
+  problem : signals::Signal[String]
+  mut account : Int
+  mut write : Int
+  mut all : Array[DesktopCopy]
+}
+
+fn desktop_copies(root : view::View, host : Option[LinkPluginHost], ai : Option[DesktopAi]) -> Option[DesktopCopies] {
+  match (host, ai) {
+    (Some(h), Some(source)) if !h.embedded_in_monoid && h.link_station is None => {
+      let copies = DesktopCopies::{ root, source, problem: signals::signal(""), account: (source.generation)(), write: 0, all: [] }
+      let _ = root.owns(fn() { copies.reset() })
+      Some(copies)
+    }
+    _ => None
+  }
+}
+
+fn DesktopCopies::current(self : DesktopCopies) -> Bool { self.account == (self.source.generation)() }
+
+fn DesktopCopies::active(self : DesktopCopies, id : String) -> Bool {
+  self.source.issued.with_lock(fn(ids) { ids.contains(id) })
+}
+
+fn DesktopCopies::retire(self : DesktopCopies, id : String) -> Unit {
+  self.source.issued.with_lock(fn(ids) {
+    for n in 0..<ids.length() { if ids[n] == id { let _ = ids.remove(n); break } }
+  })
+}
+
+fn DesktopCopies::reset(self : DesktopCopies) -> Unit {
+  for c in self.all { self.retire(c.invite.link_id) }
+  self.problem.set("")
+  self.all = []
+  self.account = (self.source.generation)()
+}
+
+/// The link of this card made the chat before the AI came. Otherwise retire the card.
+fn DesktopCopies::leave_card(self : DesktopCopies, card : String, room : String) -> Unit {
+  self.problem.set("")
+  for c in self.all {
+    if c.place == card {
+      if room == "" || (c.room != "" && c.room != room) { self.retire(c.invite.link_id) } else { c.place = room; c.room = room }
+    }
+  }
+}
+
+fn desktop_ai_unconfirmed() -> String {
+  tr("没能确认指令生效，请重新复制", "沒能確認指令生效，請重新複製", "Couldn't confirm the command. Copy it again.", "指令を確認できません。もう一度コピーしてください", "명령을 확인하지 못했어요. 다시 복사해 주세요.")
+}
+
+/// Failure and timeout belong to one invite. Even a lost response may mean it was registered.
+fn LinkFlow::desktop_ai_failed(self : LinkFlow, copies : DesktopCopies, id : String) -> Unit {
+  for c in copies.all {
+    if c.invite.link_id != id || c.registered || !copies.active(c.invite.link_id) { continue }
+    copies.retire(c.invite.link_id)
+    if copies.current() && self.ai_prompt_link_id.untracked() == id {
+      self.clear_ai_prompt()
+      if signals::untracked(fn() { self.ai_awaited() }) { copies.problem.set(desktop_ai_unconfirmed()) }
+    }
+  }
+}
+
+/// The push thread can be first. Give update_link_admitted / update_link_state
+/// the missing row only for an invitation of this window and account.
+fn LinkFlow::desktop_ai_event(self : LinkFlow, copies : DesktopCopies, ev : model::Ev) -> Unit {
+  if !copies.current() { return () }
+  let (room, id) = match ev {
+    model::Ev::GivesNot(place, model::GivenOut::WordsOf(id), _) => {
+      for c in copies.all { if c.origin == place && c.invite.link_id == id { self.desktop_ai_failed(copies, id) } }
+      return ()
+    }
+    model::Ev::HydrateLink(l) => (l.channel_id, l.link_id)
+    model::Ev::LinkAdmitted(cid, lid, _) | model::Ev::LinkDisconnected(cid, lid) |
+    model::Ev::AiWaits(cid, lid, model::AiWait::Stopped(_)) => (cid, lid)
+    _ => return ()
+  }
+  for c in copies.all {
+    if c.invite.link_id != id || !copies.active(id) || (c.room != "" && c.room != room) { continue }
+    if c.place != room && c.place != self.new_chat_card.v { continue }
+    if !c.registered && !c.invite.open_for_registration(self.time_now()) { return self.desktop_ai_failed(copies, id) }
+    c.room = room
+    c.registered = true
+    if c.place == self.new_chat_card.v { self.is_linked(room, false) }
+    self.no_words_before(fn(w) { w.0 == room })
+    if ev is model::Ev::HydrateLink(l) && l.state == model::AgentState::WaitingRedeem { return () }
+    if (ev is model::Ev::LinkAdmitted(_, _, _) || ev is model::Ev::LinkDisconnected(_, _)) && chat_of_invite(self.page.told.v, id) == "" {
+      let links = [model::ActiveLink::waiting_ai(room, id, c.invite.number)]
+      for l in self.page.told.v.links { links.push(l) }
+      self.page.told.v = model::UiSnapshot::{ ..self.page.told.v, links }
+    }
+    copies.retire(id)
+    if self.ai_prompt_link_id.untracked() == id && !(ev is model::Ev::AiWaits(_, _, _)) {
+      // A repeat write may still be awaiting its receipt. Keep the id on a
+      // new card only until its LinkReady or ElsewhereIn takes it into the chat.
+      let entered = ev is model::Ev::LinkAdmitted(_, _, _) || (ev is model::Ev::HydrateLink(l) && l.state == model::AgentState::Connected)
+      if entered && c.place == self.new_chat_card.v {
+        if self.giving.untracked() == Copied::AiWords { self.giving.set(Copied::Nothing) }
+        self.not_copied(Copied::AiWords)
+      } else { self.clear_ai_prompt() }
+    }
+    return ()
+  }
+}
+
+fn LinkFlow::copy_desktop_ai(self : LinkFlow, copies : DesktopCopies, who : AiAsker) -> Unit {
+  if !copies.current() || self.giving.untracked() != Copied::Nothing { return () }
+  let target = match who {
+    AiAsker::NewChat => model::DesktopAiTarget::Card(self.card_id(), self.first_words())
+    AiAsker::Room(id) => model::DesktopAiTarget::Room(id)
+    _ => return ()
+  }
+  let now = self.time_now()
+  let keep : Array[DesktopCopy] = []
+  let mut held : Option[model::DesktopAiInvite] = None
+  for c in copies.all {
+    let i = c.invite
+    if !copies.active(i.link_id) || now >= i.until_ms() || (!c.registered && !i.open_for_registration(now)) {
+      copies.retire(i.link_id)
+      continue
+    }
+    keep.push(c)
+    if c.place == target.place() { held = Some(i) }
+  }
+  copies.all = keep
+  copies.problem.set("")
+  self.asker.set(who)
+  let invite = match held {
+    Some(i) => i
+    None => match (copies.source.issue)() {
+      Some(i) if i.account_gen == copies.account && copies.current() => i
+      _ => { self.clear_ai_prompt(); return copies.problem.set(model::say_not_copied(lang())) }
+    }
+  }
+  if who == AiAsker::NewChat { (self.begin)() }
+  self.afresh()
+  let id = invite.link_id
+  let command = link_core::format_room_join_command(invite.server_url, invite.token)
+  let prompt = if self.page.computer_enabled { computer_invite(command) } else { say_copy_ai_prompt(command) }
+  self.ai_prompt.set(prompt)
+  self.ai_prompt_link_id.set(id)
+  self.ai_prompt_room.set(ai_asker_key(who))
+  self.ai_prompt_exp_ms.set(invite.until_ms())
+  self.giving.set(Copied::AiWords)
+  // The native write is synchronous. Only its receipt comes a frame later.
+  copies.write += 1
+  let write = copies.write
+  ui::clipboard_set_then(prompt, fn(ok : Bool) -> Unit {
+    if copies.write != write || self.ai_prompt_link_id.untracked() != id { return () }
+    if self.giving.untracked() == Copied::AiWords { self.giving.set(Copied::Nothing) }
+    if !copies.current() || (held is Some(_) && !copies.active(id)) { return () }
+    if !ok || !signals::untracked(fn() { self.ai_awaited() }) || self.time_now() >= invite.until_ms() {
+      self.clear_ai_prompt()
+      if !ok { copies.problem.set(model::say_not_copied(lang())) }
+      return ()
+    }
+    self.copied.set(Copied::AiWords)
+    self.ai_prompt_out.set(true)
+    if held is Some(_) { return () }
+    // Until the first receipt succeeds nothing is reusable or visible to the worker.
+    let room = self.ai_prompt_room.untracked()
+    let place = if room != "" { room } else { target.place() }
+    copies.source.issued.with_lock(fn(ids) { ids.push(id) })
+    copies.all.push(DesktopCopy::{ invite, origin: target.place(), place, room, registered: false })
+    if !invite.open_for_registration(self.time_now()) || !self.asks(model::Cmd::RegisterAi(target, invite)) {
+      return self.desktop_ai_failed(copies, id)
+    }
+    let _ = ui::after(copies.root, model::DESKTOP_AI_WAIT_MS.to_double(), fn() { self.desktop_ai_failed(copies, id) })
+  })
+}

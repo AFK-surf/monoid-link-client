@@ -1,0 +1,100 @@
+// Short invites for copy-on-press. Only issuing the random token runs on the
+// desktop. The authenticated worker makes and signs the card for its chat.
+import "crypto"
+import "json"
+import "link_core"
+import "link_ui"
+
+/// Pass to mount_link_plugin only in the standalone desktop window.
+pub fn LinkRuntimeHandle::desktop_ai(self : LinkRuntimeHandle) -> Option[link_ui::DesktopAi] {
+  self.desktop_source
+}
+
+fn desktop_source_native(
+  world : World, cfg : Mutex[(String, String, String, Int)], account : AtomicInt, stop : AtomicInt, issued : Mutex[Array[String]],
+) -> link_ui::DesktopAi {
+  let generation = fn() -> Int { if stop.load() == 0 { account.load() } else { -1 } }
+  link_ui::DesktopAi::{
+    generation, issued,
+    issue: fn() -> Option[link_ui::DesktopAiInvite] {
+      let gen = generation()
+      let mut server = ""
+      cfg.with_lock(fn(v : (String, String, String, Int)) {
+        if v.3 == gen && v.1 != "" && v.2 != "" { server = v.0 }
+      })
+      if gen < 0 || server == "" { return None }
+      let link_id = match new_uuid_v4(world) { Ok(id) => id; Err(_) => return None }
+      let secret = match random_bytes_or_err(world, 32) { Ok(s) => s; Err(_) => return None }
+      let encoded = link_core::encode_agent_invite(secret)
+      wipe_bytes(secret)
+      let token = match encoded { Ok(t) => t; Err(_) => return None }
+      if generation() != gen { return None }
+      Some(link_ui::DesktopAiInvite::{ account_gen: gen, server_url: server, link_id, token, number: ai_number(token), made_at_ms: clock_now_ms(world) })
+    },
+  }
+}
+
+/// Like the browser, seal the verified roster head and both identities. Only
+/// the ciphertext, public key and hashes go to the relay.
+fn desktop_card_native(
+  world : World, i : link_ui::DesktopAiInvite, channel_id : String, at : ListEnd, user_id : String, root : Bytes,
+  fields : Array[(String, json::Json)],
+) -> Result[(String, String, String, Bytes), String] {
+  if at.creator == "" { return Err("missing chat creator") }
+  let nonce = random_bytes_or_err(world, 24)?
+  let secret = of_core_native(link_core::decode_agent_invite(i.token))?
+  let derived = link_core::derive_agent_invite_keys(secret)
+  wipe_bytes(secret)
+  let keys = of_core_native(derived)?
+  let sealed = link_core::seal_agent_card(keys, nonce, link_core::AgentCard::{
+    channel_id, link_id: i.link_id, creator_user_id: at.creator, creator_root_id: at.creator_root,
+    inviter_user_id: user_id, inviter_root_id: root, roster_seq: at.seq, roster_head: at.head,
+    link_mode: link_core::LinkMode::Persistent, expires_at_ms: 0L,
+  })
+  let redeem_hash = crypto::sha256(keys.redeem_key)
+  wipe_bytes(keys.lookup_key)
+  wipe_bytes(keys.card_key)
+  wipe_bytes(keys.sign_seed)
+  wipe_bytes(keys.redeem_key)
+  let card = of_core_native(sealed)?
+  fields.push(("card_lookup_hash", json::Json::str(b64url_encode(keys.lookup_hash))))
+  fields.push(("card_b64", json::Json::str(b64url_encode(card))))
+  Ok((i.link_id, i.token, b64url_encode(redeem_hash), keys.pk_invite))
+}
+
+/// The same signed body on each attempt. A response can be lost even if
+/// registration succeeded. Retain its pin and unused-invite deadline then.
+fn register_desktop_ai_native(
+  world : World, cfg : RelayConfig, uid : String, channel_id : String, i : link_ui::DesktopAiInvite,
+  spec : link_ui::HttpRequestSpec, alive : () -> Bool,
+) -> Result[Unit, String] {
+  keep_by_link_native(world, cfg.home_dir, channel_id, [
+    ("link_id", json::Json::str(i.link_id)), ("elsewhere_exp_ms", json::Json::int(i.until_ms())),
+  ])?
+  let until = i.made_at_ms + link_ui::DESKTOP_AI_WAIT_MS
+  let (conn, read, total) = http_timeouts_ms(world)
+  let mut tries = 0
+  while alive() && i.open_for_registration(clock_now_ms(world)) {
+    let pop = make_device_pop_if_ready_native(world, cfg.home_dir, uid, spec.method, spec.path, spec.body_json)
+    let left = until - clock_now_ms(world)
+    if left <= 0L || !alive() { break }
+    tries += 1
+    let cap = fn(ms : Int) -> Int { if left < ms.to_int64() { left.to_int() } else { ms } }
+    let (st, body) = execute_relay_request_timeout_native(world, cfg, spec, pop, cap(conn), cap(read), cap(total))
+    if should_commit_http_status(st) || (tries > 1 && st == 409 && parse_error_code(body) == "conflict") {
+      return Ok(())
+    }
+    match link_ui::why_of_status(st, body) {
+      link_ui::Why::Slow | link_ui::Why::Offline | link_ui::Why::ServiceDown => {
+        let wait = match tries { 1 => 500; 2 => 1000; 3 => 2000; _ => 3000 }
+        if !alive() || clock_now_ms(world) + wait.to_int64() >= until { break }
+        sleep_ms(world, wait)
+      }
+      _ => {
+        if tries == 1 && st >= 400 && st < 500 { let _ = remove_link_invite_pin_native(world, cfg.home_dir, i.link_id) }
+        break
+      }
+    }
+  }
+  Err("AI invitation registration unconfirmed")
+}

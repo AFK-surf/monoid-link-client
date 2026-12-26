@@ -80,6 +80,7 @@ struct LinkFlow {
   chats_before : signals::Ref[Option[Array[String]]]
   /// Standalone copy-for-my-AI prompt, the page it was given on (`""` new chat, `"__link__"` join card, or room id), invite id, and expiry ms.
   ai_prompt : signals::Signal[String]
+  desktop_ai : Option[DesktopCopies]
   ai_prompt_room : signals::Signal[String]
   ai_prompt_link_id : signals::Signal[String]
   ai_prompt_exp_ms : signals::Signal[Int64]
@@ -137,7 +138,7 @@ fn LinkFlow::let_go_of_waiting(self : LinkFlow) -> Unit {
   self.page.chat_not_made(model::Why::Again)
   self.page.told.v = model::UiSnapshot::{ ..self.page.told.v, identity_prep_pending: false, ai_step: model::AiStep::Idle }
   self.page.say()
-  self.worker.send(model::Cmd::CancelPendingIdentityPrep)
+  self.worker.send(if self.desktop_ai is Some(_) { model::Cmd::LeavePendingPage } else { model::Cmd::CancelPendingIdentityPrep })
 }
 
 /// Lives as long as `root`, and lets go as the page that asked goes, or all of the plugin.
@@ -149,7 +150,15 @@ fn LinkFlow::follow(self : LinkFlow, root : view::View) -> Unit {
     }
     false
   }, fn(stale : Bool) { if stale { self.copied.set(Copied::Nothing) } })
-  root.reacts(fn() { self.asker_stays() }, fn(stays : Bool) { if !stays { self.let_go_of_waiting() } })
+  root.reacts(fn() { self.asker_stays() }, fn(stays : Bool) {
+    if !stays {
+      if self.desktop_ai is Some(copies) {
+        copies.problem.set("")
+        if self.giving.untracked() == Copied::AiWords { self.clear_ai_prompt() }
+      }
+      self.let_go_of_waiting()
+    }
+  })
   let _ = root.owns(fn() -> Unit {
     if self.page.told.v.identity_prep_pending { self.worker.send(model::Cmd::CancelPendingIdentityPrep) }
   })
@@ -179,6 +188,7 @@ fn LinkFlow::afresh(self : LinkFlow) -> Unit {
 }
 
 fn LinkFlow::rotate_card(self : LinkFlow) -> Unit {
+  if self.desktop_ai is Some(copies) { copies.leave_card(self.new_chat_card.v, "") }
   let n = CARD_SEQ_GEN.fetch_add(1) + 1
   self.new_chat_card.v = "card-\{n}"
   self.chats_before.v = None
@@ -292,6 +302,7 @@ fn LinkFlow::clear_ai_prompt(self : LinkFlow) -> Unit {
   self.ai_prompt_link_id.set("")
   self.ai_prompt_exp_ms.set(0L)
   self.ai_prompt_out.set(false)
+  if self.desktop_ai is Some(_) && self.giving.untracked() == Copied::AiWords { self.giving.set(Copied::Nothing) }
   self.not_copied(Copied::AiWords)
 }
 
@@ -392,14 +403,15 @@ fn LinkFlow::no_words_before(self : LinkFlow, which : ((String, String, Int64)) 
 }
 
 /// Has the device do what needs its identity. One that could not be made ready is tried again: `cmd` alone would only wait.
-fn LinkFlow::asks(self : LinkFlow, cmd : model::Cmd) -> Unit {
+fn LinkFlow::asks(self : LinkFlow, cmd : model::Cmd) -> Bool {
   let again = self.page.told.v.identity_prep is model::IdentityPrepState::Failed(_)
   if again {
     self.page.told.v = model::UiSnapshot::{ ..self.page.told.v, identity_prep: model::IdentityPrepState::Preparing, identity_prep_pending: true }
     self.page.say()
   }
-  self.worker.send(cmd)
+  let sent = self.worker.send(cmd)
   if again { self.worker.send(model::Cmd::RetryIdentityPrep) }
+  sent
 }
 
 fn LinkFlow::start_ai(self : LinkFlow, who : AiAsker, cmd : model::Cmd) -> Unit {
@@ -407,10 +419,11 @@ fn LinkFlow::start_ai(self : LinkFlow, who : AiAsker, cmd : model::Cmd) -> Unit 
   if who == AiAsker::NewChat { (self.begin)() }
   self.asker.set(who)
   self.set_step(model::AiStep::Opening)
-  self.asks(cmd)
+  let _ = self.asks(cmd)
 }
 
 fn LinkFlow::trigger_copy_ai(self : LinkFlow, who : AiAsker) -> Unit {
+  if self.desktop_ai is Some(copies) { return self.copy_desktop_ai(copies, who) }
   let key = ai_asker_key(who)
   let cmd = match who {
     AiAsker::NewChat => self.start_new_chat_cmd(true)
@@ -445,6 +458,7 @@ fn LinkFlow::ask(self : LinkFlow, who : AiAsker, words : () -> String, icon : Op
     ready: fn() { !ai_goes(self.page.now()) && enough() },
     go: fn() {
       if copy_mode {
+        if self.desktop_ai is Some(copies) { return self.copy_desktop_ai(copies, who) }
         if self.ai_prompt_good_now(key) {
           self.give_ai_prompt(self.ai_prompt.untracked(), prefer_share=true)
         } else {
@@ -524,7 +538,7 @@ fn LinkFlow::start_chat(self : LinkFlow, for_words : Bool) -> Unit {
     let req_id = "link-req-\{LINK_REQ_SEQ_GEN.fetch_add(1) + 1}"
     self.pending_link_req.set(req_id)
     self.for_words.set(for_words)
-    self.asks(model::Cmd::StartChatLinkOnly(self.first_words(), req_id, self.card_id()))
+    let _ = self.asks(model::Cmd::StartChatLinkOnly(self.first_words(), req_id, self.card_id()))
   })
 }
 
@@ -594,6 +608,13 @@ fn LinkFlow::waits_for(self : LinkFlow, channel_id : String) -> Bool {
   } else {
     match self.page.told.v.ai_step { model::AiStep::Elsewhere(_, _, link_id, _) => link_id; _ => return true }
   }
+  if self.desktop_ai is Some(copies) {
+    if !copies.current() { return false }
+    for l in self.page.told.v.links {
+      if l.link_id == given && l.channel_id == channel_id { return l.state == model::AgentState::Connected }
+    }
+    return false
+  }
   let chat = chat_of_invite(self.page.told.v, given)
   chat == "" || chat == channel_id
 }
@@ -635,6 +656,7 @@ fn LinkFlow::on_link_for(self : LinkFlow, req_id : String, channel_id : String, 
   } else if asked && ai_goes(self.page.told.v) {
     self.asker.set(AiAsker::Room(channel_id))
   }
+  if self.desktop_ai is Some(copies) { copies.leave_card(self.new_chat_card.v, channel_id) }
   self.card_is_made(channel_id)
   if gives { self.give(channel_id, link) }
   // (the next press gives it at once)
@@ -670,6 +692,8 @@ fn LinkFlow::on_link(self : LinkFlow, channel_id : String, link : String) -> Uni
 }
 
 fn LinkFlow::on_step(self : LinkFlow, step : model::AiStep) -> Unit {
+  // This desktop writes only on the press, never on a late answer to another window.
+  if self.desktop_ai is Some(_) && step is model::AiStep::Elsewhere(_, _, _, _) { return () }
   if step is model::AiStep::ElsewhereIn(id) && !self.waits_for(id) {
     return ()
   }
@@ -757,7 +781,7 @@ fn LinkFlow::on_ai_waits(self : LinkFlow, link_id : String, how : model::AiWait)
       return ()
     }
   }
-  let awaited = (self.page.told.v.ai_step is model::AiStep::Elsewhere(_, _, id, _) && id == link_id) || tracks_link
+  let awaited = (self.desktop_ai is Some(_) && link_id != "" && link_id == self.ai_prompt_link_id.untracked()) || (self.page.told.v.ai_step is model::AiStep::Elsewhere(_, _, id, _) && id == link_id) || tracks_link
   if link_id != "" && link_id == self.ai_prompt_link_id.untracked() { self.clear_ai_prompt() }
   self.no_words_before(fn(w) { w.1 == link_id })
   if awaited {
@@ -845,6 +869,7 @@ fn LinkFlow::hears(self : LinkFlow, ev : model::Ev) -> Bool {
 
 /// Another account: nothing of the last one's stays.
 fn LinkFlow::reset(self : LinkFlow) -> Unit {
+  if self.desktop_ai is Some(copies) { copies.reset() }
   self.preview.set(0)
   self.asker.set(AiAsker::Nobody)
   self.copied.set(Copied::Nothing)

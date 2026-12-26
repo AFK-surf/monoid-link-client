@@ -1,0 +1,203 @@
+// Only the loopback relay sees the signed body. Never include the stdin token
+// or request body in assertion messages.
+import "crypto"
+import "json"
+import "link_core"
+import "link_ui"
+import "ui"
+import "view"
+
+fn da_issue(source : link_ui::DesktopAi) -> link_ui::DesktopAiInvite {
+  match (source.issue)() { Some(i) => i; None => panic("could not issue") }
+}
+
+fn da_source(w : World, cfg : RelayConfig) -> link_ui::DesktopAi {
+  desktop_source_native(w, Mutex::new((cfg.base_url, cfg.session_token, cfg.home_dir, 0)), AtomicInt::new(0), AtomicInt::new(0), Mutex::new([]))
+}
+
+/// Empty only when this very invitation was refused.
+fn da_register(w : World, cfg : RelayConfig, target : link_ui::DesktopAiTarget, i : link_ui::DesktopAiInvite) -> String {
+  let mut room = ""
+  let mut failed = false
+  by_link_cmd_native(w, cfg, link_ui::Cmd::RegisterAi(target, i), None, fn() { true }, fn(e) {
+    match e {
+      link_ui::Ev::HydrateLink(l) if l.link_id == i.link_id => room = l.channel_id
+      link_ui::Ev::GivesNot(place, link_ui::GivenOut::WordsOf(id), _) if id == i.link_id && place == target.place() => failed = true
+      link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(_, _, _, _)) => panic("no worker clipboard command")
+      _ => ()
+    }
+  }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="desk")
+  debug_assert((room == "") == failed, "one correlated result")
+  room
+}
+
+fn da_check(
+  w : World, side : BlSide, creator : AoPerson, cid : String, i : link_ui::DesktopAiInvite, post : (String, Bool),
+) -> Unit {
+  debug_assert(post.1, "local pin already present when the POST reaches the relay")
+  let j = json::parse(post.0).unwrap_or(json::Json::null())
+  let secret = av_ok(link_core::decode_agent_invite(i.token), "short token")
+  let k = av_ok(link_core::derive_agent_invite_keys(secret), "invite")
+  debug_assert(!post.0.contains(i.token) && !post.0.contains(b64url_encode(secret)))
+  debug_assert(av_str(j, "card_lookup_hash") == b64url_encode(k.lookup_hash))
+  debug_assert(av_str(j, "redeem_hash_b64") == b64url_encode(crypto::sha256(k.redeem_key)))
+  debug_assert(av_str(j, "pk_invite") == b64url_encode(k.pk_invite))
+  let card = match av_ok(link_core::open_agent_card(k, ao_ok(b64url_decode(av_str(j, "card_b64")))), "sealed card") {
+    link_core::AgentCardContent::Invite(c) => c
+    _ => panic("invite version")
+  }
+  let (_, roster) = ao_ok(fetch_channel_info_and_roster_native(w, side.cfg, cid))
+  debug_assert(card.channel_id == cid && card.link_id == i.link_id && card.roster_seq == roster.roster_seq && bytes_eq(card.roster_head, roster.head_hash))
+  debug_assert(card.creator_user_id == creator.uid && bytes_eq(card.creator_root_id, creator.root))
+  debug_assert(card.inviter_user_id == side.who.uid && bytes_eq(card.inviter_root_id, side.who.root))
+  let cert = av_ok(link_core::decode_admission_cert_cbor(ao_ok(b64url_decode(av_str(j, "admission_cert_b64")))), "cert")
+  debug_assert(bytes_eq(cert.pk_invite, k.pk_invite) && cert.expires_at_ms == 0L && cert.link_mode == "persistent")
+  debug_assert(link_core::verify_admission_cert_with_pk(cert, cid, i.link_id, side.who.root, side.who.pk_sign, clock_now_ms(w)) is Ok(_))
+  let kept = by_link_of_native(w, side.cfg.home_dir, cid)
+  debug_assert(kept.get_i64("elsewhere_exp_ms") == Some(i.until_ms()) && !json_stringify_or_empty(kept).contains(i.token))
+  debug_assert(lookup_link_invite_ai_number_native(w, side.cfg.home_dir, cid, i.link_id) == ai_number(i.token))
+}
+
+test "desktop AI: two windows issue their own short invitations and only the second AI joins the second room" (w : World) {
+  let seen : Mutex[Array[(String, Bool)]] = Mutex::new([])
+  bl_with(w, fn(net, lin, _maya, _chen) {
+    let ai = da_source(w, lin.cfg)
+    let jobs : Array[(link_ui::DesktopAiTarget, link_ui::DesktopAiInvite)] = []
+    let worker = ui::Worker::inline(fn(cmd : link_ui::Cmd, _emit : (link_ui::Ev) -> Unit) {
+      if cmd is link_ui::Cmd::RegisterAi(target, i) { jobs.push((target, i)) }
+    })
+    let files = ui::Worker::inline(fn(_cmd : link_ui::ComputerFileCmd, _emit : (link_ui::ComputerFileEv) -> Unit) { panic("not a file request") })
+    let base = link_ui::demo_snapshot()
+    let snap = link_ui::UiSnapshot::{ ..base, messages: [], links: [], pending_invites: [],
+      onboarding: link_ui::OnboardingState::{ ..base.onboarding, device_platform: "native_windows", channels: [] } }
+    let host = link_ui::LinkPluginHost::{ ..rm_host(), relay_origin: lin.cfg.base_url }
+    let rooms : Array[String] = []
+    for n in 0..<2 {
+      let t = ui::Tester::tree(fn(root : view::View) {
+        link_ui::mount_link_plugin(root, host, worker, initial_snapshot=snap, now_ms_fn=fn() { clock_now_ms(w) },
+          desktop_ai?=Some(ai), computer_enabled=true, computer_files=files)
+      }, w=1280.0, h=820.0, platform=3)
+      t.run_for(700.0)
+      t.click(view::Role::Button, label="复制指令给我的 AI")
+      let copied = t.clipboard()
+      debug_assert(jobs.length() == n + 1 && net.count("/links") == n)
+      let (target, i) = jobs[n]
+      debug_assert(copied.contains("(monoid-link --help 2>/dev/null | grep -q 'monoid-link computer .* terminal -' || "))
+      debug_assert(copied.contains(link_core::format_room_join_command(lin.cfg.base_url, i.token)) && copied.split(i.token).length() == 2)
+      let cid = da_register(w, lin.cfg, target, i)
+      debug_assert(cid != "" && target is link_ui::DesktopAiTarget::Card(_, _))
+      da_check(w, lin, lin.who, cid, i, seen.with_lock(fn(posts) { posts[n] }))
+      rooms.push(cid)
+      t.dispose()
+    }
+    worker.close()
+    files.close()
+    debug_assert(rooms[0] != rooms[1] && jobs[0].0.place() != jobs[1].0.place() && jobs[0].1.token != jobs[1].1.token)
+    let i = jobs[1].1
+    let keys = av_ok(link_core::derive_agent_invite_keys(av_ok(link_core::decode_agent_invite(i.token), "invite")), "keys")
+    let lid = bl_delegate(net, rooms[1], i.link_id, keys.sign_seed, false)
+    let _ = ao_ok(handle_auto_admit_event_native(w, lin.cfg, rooms[1], lid, fn(_) {}))
+    let (_, before) = ao_ok(fetch_channel_info_and_roster_native(w, lin.cfg, rooms[0]))
+    let (_, after) = ao_ok(fetch_channel_info_and_roster_native(w, lin.cfg, rooms[1]))
+    debug_assert(before.active_agents.length() == 0 && after.core_roster.find_agent(lid) is Some(a) && !a.kicked)
+    withdraw_expired_elsewhere_invites_native(w, lin.cfg, fn(_) {}, now_ms=i.until_ms() + 1L)
+    debug_assert(net.count("/disconnect") == 1 && cl_bl_link_state(net, jobs[0].1.link_id) == "revoked", "only the unused invitation expires")
+  }, invites=seen)
+}
+
+test "desktop AI: lost registration response retries the same signed card for the guest in an existing room" (w : World) {
+  let seen : Mutex[Array[(String, Bool)]] = Mutex::new([])
+  bl_with(w, fn(net, lin, maya, _chen) {
+    lin.does(w, net, link_ui::Cmd::StartChatLinkOnly(BL_TASK, "req", "first"))
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    maya.does(w, net, link_ui::Cmd::EnterByLink)
+    let cid = rm_room_pair(net).0
+    let i = da_issue(da_source(w, maya.cfg))
+    net.lose("/links", 1)
+    net.lose("/links", 409)
+    debug_assert(da_register(w, maya.cfg, link_ui::DesktopAiTarget::Room(cid), i) == cid)
+    debug_assert(net.count("/links") == 2 && cl_bl_room_count(net) == 1)
+    let posts = seen.with_lock(fn(v) { v.to_imm() })
+    debug_assert(posts[0] == posts[1])
+    da_check(w, maya, lin.who, cid, i, posts[1])
+  }, invites=seen)
+}
+
+test "desktop AI: sign-in generation, stale queue, first conflict and a fresh click on the same card" (w : World) {
+  bl_with(w, fn(net, lin, _maya, _chen) {
+    let source = da_source(w, lin.cfg)
+    let i = da_issue(source)
+    let target = link_ui::DesktopAiTarget::Card("here", BL_TASK)
+    let job = link_ui::Cmd::RegisterAi(target, i)
+    let pending = merge_pending_by_link([(0, link_ui::Cmd::StartChatLinkOnly(BL_TASK, "req", "here"))], 0, job)
+    debug_assert(pending.length() == 2 && clone_pending_for_gen(pending, 1).length() == 1)
+    debug_assert(da_register(w, lin.cfg, target, link_ui::DesktopAiInvite::{ ..i, made_at_ms: 0L }) == "")
+    debug_assert(da_register(w, lin.cfg, target, link_ui::DesktopAiInvite::{ ..i, server_url: "https://other.example" }) == "")
+    debug_assert(net.asked_in_all() == 0)
+    net.lose("/links", 409)
+    debug_assert(da_register(w, lin.cfg, target, i) == "" && net.count("/links") == 1)
+    debug_assert(lookup_link_invite_pin_native(w, lin.cfg.home_dir, i.link_id) is None)
+    let again = da_issue(source)
+    let cid = da_register(w, lin.cfg, target, again)
+    debug_assert(cid != "" && again.link_id != i.link_id && again.token != i.token)
+    debug_assert(net.count("/links") == 2 && cl_bl_room_count(net) == 1, "same card, one chat")
+  })
+}
+
+test "desktop AI: interleaved identity preparation keeps A and B once across a repeat of A" {
+  let room = fn(id : String, name : String) { link_ui::Cmd::RegisterAi(link_ui::DesktopAiTarget::Room(name),
+    link_ui::DesktopAiInvite::{ account_gen: 3, server_url: "https://relay.example", link_id: id, token: "", number: "", made_at_ms: 1L }) }
+  let first = room("a", "one")
+  let second = room("b", "two")
+  let i = match first { link_ui::Cmd::RegisterAi(_, a) => a; _ => panic("missing request") }
+  let live = Mutex::new(["a"])
+  debug_assert(live_desktop_invite(i, 3, 1L, live) && !live_desktop_invite(i, 4, 1L, live))
+  debug_assert(!live_desktop_invite(i, 3, 1L + link_ui::DESKTOP_AI_WAIT_MS, live))
+  live.update(fn(_) { [] })
+  debug_assert(!live_desktop_invite(i, 3, 1L, live), "closed window")
+  let queued = merge_pending_by_link(merge_pending_by_link([], 3, first), 3, second)
+  let count = queued.length()
+  debug_assert(count == 2, "identity preparing, two copied commands, queued=\{count}")
+  let again = merge_pending_by_link(queued, 3, first)
+  debug_assert(again.length() == 2 && clone_pending_for_gen(again, 4).length() == 0)
+  let seen : Array[String] = []
+  for item in again { if item.1 is link_ui::Cmd::RegisterAi(_, i) { seen.push(i.link_id) } }
+  debug_assert(seen.contains("a") && seen.contains("b"))
+  let ordinary = merge_pending_by_link(again, 3, link_ui::Cmd::EnterByLink)
+  let next = merge_pending_by_link(ordinary, 3, link_ui::Cmd::BringMyAi("another", true))
+  debug_assert(next.length() == 3 && next[2].1 is link_ui::Cmd::BringMyAi(_, _), "ordinary pending intent still superseded")
+  debug_assert(merge_pending_by_link(next, 3, link_ui::Cmd::CancelPendingIdentityPrep).length() == 0)
+  let left = merge_pending_by_link(next, 3, link_ui::Cmd::LeavePendingPage)
+  debug_assert(left.length() == 2 && merge_pending_by_link(left, 4, link_ui::Cmd::LeavePendingPage).length() == 0)
+}
+
+test "desktop AI: the other person and the AI of one card join one room in either order" (w : World) {
+  for admitted in [true, false] {
+    bl_with(w, fn(net, lin, maya, _chen) {
+      let i = da_issue(da_source(w, lin.cfg))
+      let cid = da_register(w, lin.cfg, link_ui::DesktopAiTarget::Card("same", BL_TASK), i)
+      let admit = fn() {
+        let keys = av_ok(link_core::derive_agent_invite_keys(av_ok(link_core::decode_agent_invite(i.token), "invite")), "keys")
+        let lid = bl_delegate(net, cid, i.link_id, keys.sign_seed, false)
+        let _ = ao_ok(handle_auto_admit_event_native(w, lin.cfg, cid, lid, fn(_) {}))
+      }
+      if admitted { admit() }
+      let cmd = link_ui::Cmd::StartChatLinkOnly(BL_TASK, "req", "same")
+      let mut link = ""
+      by_link_cmd_native(w, lin.cfg, cmd, None, fn() { true }, fn(e) {
+        if e is link_ui::Ev::LinkReadyFor(req, room, url) {
+          debug_assert(req == "req" && room == cid, "the ordinary link belongs to the AI's room")
+          link = url
+        }
+      }, card_scope="desk")
+      debug_assert(link != "" && cl_bl_room_count(net) == 1)
+      maya.does(w, net, link_ui::Cmd::OpenLink(link))
+      maya.does(w, net, link_ui::Cmd::EnterByLink)
+      if !admitted { admit() }
+      let (_, roster) = ao_ok(fetch_channel_info_and_roster_native(w, lin.cfg, cid))
+      let mut guest = false
+      for m in roster.core_roster.members { if bytes_eq(m.root_id, maya.who.root) { guest = true } }
+      debug_assert(guest && roster.core_roster.find_agent(i.link_id) is Some(a) && !a.kicked)
+    })
+  }
+}
