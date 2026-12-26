@@ -185,3 +185,36 @@ test("holding a remark keeps the list open for touch selection but still accepts
   assert.equal(await read("document.querySelector('.msg-center .msg-picked')?.dataset.seq"), "1");
   assert(!await read("document.querySelector('.msg-dialog').open"));
 });
+
+test("the invitation bubble keeps its tail when the full message opens", async t => {
+  const { open, read, tap, frame } = await browser(t);
+  await open(320);
+  await read(`(async () => {
+    const { mountChat } = await import("/chat.mjs");
+    const chat = mountChat({ root: document.getElementById("app"), composer: document.getElementById("ime"),
+      lang: "zh", joining: true, copy: async () => true, send: () => true });
+    const task = ["one", "two", "three", "four", "five"].join("\\n");
+    chat.receive({ t: "LinkOpened", a: [{ name: "Lin", task }] });
+    chat.ready();
+  })()`);
+  const height = async () => {
+    await frame();
+    const [lines, edge, point, fill, tail] = await read(`(() => {
+      const bubble = document.querySelector("#offer .msg-bubble");
+      const summary = bubble.querySelector("summary");
+      const svg = bubble.querySelector(".msg-tail");
+      const b = bubble.getBoundingClientRect(), t = svg.getBoundingClientRect();
+      return [Math.round(summary.offsetHeight / parseFloat(getComputedStyle(summary).lineHeight)),
+        t.left - b.left, t.bottom - b.bottom, getComputedStyle(bubble.querySelector(".msg-surface"), "::before").backgroundColor,
+        getComputedStyle(svg).fill];
+    })()`);
+    assert.deepEqual([edge, point], [8, 7]);
+    assert.equal(tail, fill);
+    return lines;
+  };
+  assert.equal(await height(), 3);
+  await tap("#offer summary", null, undefined, true);
+  assert.equal(await height(), 5);
+  await tap("#offer summary", null, undefined, true);
+  assert.equal(await height(), 3);
+});
