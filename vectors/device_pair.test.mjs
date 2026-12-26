@@ -10,7 +10,7 @@ const v = JSON.parse(readFileSync(new URL("./device_pair_vectors.json", import.m
 
 const u16 = (n) => Buffer.from([n >> 8, n & 255]);
 const u32 = (n) => Buffer.from([n >>> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255]);
-const tag = (name) => "monoid.link/device-pair/v1/" + name;
+const tag = (name) => "monoid.link/device-pair/v2/" + name;
 
 const x25519 = (raw) => pkcs8("302e020100300506032b656e04220420", raw);
 const x25519Public = (raw) => crypto.createPublicKey({ key: cat(hex("302a300506032b656e032100"), raw), format: "der", type: "spki" });
@@ -41,70 +41,103 @@ function hpkeExport(shared, info, context, len) {
 
 const secret = hex(v.secret);
 const room = hkdf(NONE, secret, tag("room"), 16);
-const signKey = ed25519(hex(v.scans.sign_seed));
-const boxKey = xwing(hex(v.scans.box_seed));
-const p256 = crypto.createECDH("prime256v1");
-p256.setPrivateKey(hex(v.scans.approval_p256_secret));
+const sides = ["shows", "scans"];
+const byte = { shows: 1, scans: 2 };
+const other = { shows: "scans", scans: "shows" };
 
-const helloOf = (h, device) => cat([1, device ? 0 : 1, h.phone ? 1 : 0], hex(h.nonce), hex(h.who), device ?? NONE);
-const helloShows = helloOf(v.shows);
-const helloScans = helloOf(v.scans, cat(
-  uuid(v.scans.device_id), rawPublic(signKey, 32), p256.getPublicKey(), boxKey.pk,
-));
-const transcript = sha256(tag("transcript\0"), u32(helloShows.length), helloShows, u32(helloScans.length), helloScans);
-const signed = (name) => crypto.sign(null, cat(tag(name), transcript), signKey);
+const signKey = Object.fromEntries(sides.map((s) => [s, ed25519(hex(v[s].sign_seed))]));
+const boxKey = Object.fromEntries(sides.map((s) => [s, xwing(hex(v[s].box_seed))]));
+const hello = Object.fromEntries(sides.map((s) => [s, cat(
+  [2, v[s].phone ? 1 : 0, v[s].persons.length], hex(v[s].nonce), rawPublic(signKey[s], 32), boxKey[s].pk,
+  ...v[s].persons.map((p) => hex(p.who)),
+)]));
+const transcript = sha256(tag("transcript\0"), u32(hello.shows.length), hello.shows, u32(hello.scans.length), hello.scans);
+
+// The persons only this side is: it gives theirs, and the other one wants a device for each.
+const only = (s) => v[s].persons.filter((p) => !v[other[s]].persons.some((o) => o.root_id === p.root_id));
+
+function device(d) {
+  const p256 = crypto.createECDH("prime256v1");
+  p256.setPrivateKey(hex(d.approval_p256_secret));
+  return cat(uuid(d.device_id), rawPublic(ed25519(hex(d.sign_seed)), 32), p256.getPublicKey(), xwing(hex(d.box_seed)).pk);
+}
 
 function said(i) {
   const f = v.frames[i];
   const raw = hex(f.frame);
-  assert.equal(raw[0], 1);
+  assert.equal(raw[0], 2);
   assert.equal(raw.subarray(1, 25).toString("hex"), f.random);
   const key = hkdf(NONE, secret, tag("frame-key/" + f.by), 32);
-  return xopen(key, raw.subarray(1, 25), cat(tag("frame\0"), room, [f.by === "shows" ? 1 : 2]), raw.subarray(25));
+  return xopen(key, raw.subarray(1, 25), cat(tag("frame\0"), room, [byte[f.by]]), raw.subarray(25));
 }
 
-test("the code, the room it leads to, and whose device it is", () => {
+// What is said after the hellos, with the key in them.
+function signed(i) {
+  const { by } = v.frames[i];
+  const all = said(i);
+  const [what, sig] = [all.subarray(0, -64), all.subarray(-64)];
+  assert.ok(crypto.verify(null, cat(tag("said\0"), transcript, [byte[by]], what), crypto.createPublicKey(signKey[by]), sig), "frame " + i);
+  assert.ok(!crypto.verify(null, cat(tag("said\0"), transcript, [byte[other[by]]], what), crypto.createPublicKey(signKey[by]), sig));
+  return what;
+}
+
+test("the code, the room it leads to, and who each of the two is", () => {
   assert.equal(v.link, "https://monoid.link/pair#" + secret.toString("base64url"));
   assert.equal(v.room, room.toString("hex"));
-  assert.equal(v.shows.who, hkdf(NONE, secret, cat(tag("who\0"), hex(v.shows.root_id)), 32).toString("hex"));
+  for (const s of sides) {
+    for (const p of v[s].persons) assert.equal(p.who, hkdf(NONE, secret, cat(tag("who\0"), hex(p.root_id)), 32).toString("hex"));
+    assert.deepEqual(v[s].persons.map((p) => p.who), v[s].persons.map((p) => p.who).sort());
+    assert.equal(v[s].wants.length, only(other[s]).length);
+  }
+  assert.deepEqual([only("shows").length, only("scans").length], [1, 2]);
 });
 
 test("what the two say to each other, and the digits both show", () => {
-  assert.deepEqual(v.frames.map((f) => f.by), ["shows", "scans", "shows", "scans", "shows", "scans", "shows"]);
+  assert.deepEqual(v.frames.map((f) => f.by), ["shows", "scans", "shows", "scans", "shows", "shows", "scans", "shows", "scans", "scans", "shows", "scans"]);
   assert.equal(new Set(v.frames.map((f) => f.random)).size, v.frames.length);
-  assert.deepEqual(said(0), cat([1], sha256(tag("commit\0"), helloShows)));
-  assert.deepEqual(said(1), cat([2], helloScans));
-  assert.deepEqual(said(2), cat([2], helloShows));
-  assert.deepEqual(said(3), cat([3], signed("self\0")));
-  assert.deepEqual(said(5), cat([5], signed("done\0")));
-  assert.deepEqual(said(6), Buffer.from([6]));
+  assert.deepEqual(said(0), cat([1], sha256(tag("commit\0"), hello.shows)));
+  assert.deepEqual(said(1), cat([2], hello.scans));
+  assert.deepEqual(said(2), cat([2], hello.shows));
+  assert.deepEqual(signed(3), cat([3], hex(v.scans.group), ...v.scans.wants.map(device)));
+  assert.deepEqual(signed(4), cat([3], hex(v.shows.group), ...v.shows.wants.map(device)));
+  assert.deepEqual([signed(5), signed(6)], [Buffer.from([4]), Buffer.from([4])]);
+  assert.deepEqual([signed(9), signed(10)], [Buffer.from([6]), Buffer.from([6])]);
+  assert.deepEqual(signed(11), Buffer.from([7, 0]));
   const n = hkdf(transcript, secret, tag("digits"), 4).readUInt32BE(0) % 100;
   assert.equal(v.digits, String(n).padStart(2, "0"));
 });
 
-test("what is given is signed by who gives it, and opens with the new device's key and the code, with neither alone", () => {
-  const part = said(4);
-  assert.deepEqual([...part.subarray(0, 3)], [4, 0, 1]);
-  const sealed = part.subarray(3);
-  assert.equal(sealed[0], 1);
-  const [enc, nonce, ct] = [sealed.subarray(1, 1121), sealed.subarray(1121, 1145), sealed.subarray(1145)];
-  const random = hex(v.bundle_random);
-  assert.deepEqual(nonce, random.subarray(0, 24));
-  assert.deepEqual(enc.subarray(1088), rawPublic(x25519(random.subarray(56)), 32));
-  const info = cat(tag("bundle\0"), transcript);
-  const open = (shared, code) => {
-    const out = hpkeExport(shared, info, tag("bundle-key\0"), 32);
-    const key = hkdf(hkdf(NONE, code, tag("bundle-psk"), 32), out, cat(tag("bundle-key\0"), transcript), 32);
-    return xopen(key, nonce, info, ct);
-  };
-  const shared = xwingOpen(boxKey, enc);
-  const given = open(shared, secret);
-  assert.deepEqual(given.subarray(0, 16), uuid(v.shows.device_id));
-  const payload = given.subarray(80);
-  assert.deepEqual(payload, Buffer.from(v.payload, "utf8"));
-  const giver = crypto.createPublicKey(ed25519(hex(v.shows.sign_seed)));
-  const about = cat(tag("give\0"), transcript, sha256(payload));
-  assert.ok(crypto.verify(null, about, giver, given.subarray(16, 80)));
-  assert.throws(() => open(shared, Buffer.alloc(32, 7)));
-  assert.throws(() => open(Buffer.alloc(32, 7), secret));
-});
+for (const [at, by] of [[7, "shows"], [8, "scans"]]) {
+  test(`what who ${by} the code gives is signed for each person, and opens with the other one's key and the code, with neither alone`, () => {
+    const part = signed(at);
+    assert.deepEqual([...part.subarray(0, 3)], [5, 0, 1]);
+    const sealed = part.subarray(3);
+    assert.equal(sealed[0], 2);
+    const [enc, nonce, ct] = [sealed.subarray(1, 1121), sealed.subarray(1121, 1145), sealed.subarray(1145)];
+    const random = hex(v[by].bundle_random);
+    assert.deepEqual(nonce, random.subarray(0, 24));
+    assert.deepEqual(enc.subarray(1088), rawPublic(x25519(random.subarray(56)), 32));
+    const info = cat(tag("bundle\0"), transcript, [byte[by]]);
+    const open = (shared, code) => {
+      const out = hpkeExport(shared, info, tag("bundle-key\0"), 32);
+      const key = hkdf(hkdf(NONE, code, tag("bundle-psk"), 32), out, cat(tag("bundle-key\0"), transcript, [byte[by]]), 32);
+      return xopen(key, nonce, info, ct);
+    };
+    const shared = xwingOpen(boxKey[other[by]], enc);
+    let given = open(shared, secret);
+    only(by).forEach((p, i) => {
+      assert.deepEqual(given.subarray(0, 16), uuid(p.device_id));
+      const to = 84 + given.readUInt32BE(80);
+      const payload = given.subarray(84, to);
+      assert.deepEqual(payload, Buffer.from(p.payload, "utf8"));
+      const giver = crypto.createPublicKey(ed25519(hex(p.sign_seed)));
+      const about = (n) => cat(tag("give\0"), transcript, [byte[by], n], uuid(v[other[by]].wants[i].device_id), sha256(payload));
+      assert.ok(crypto.verify(null, about(i), giver, given.subarray(16, 80)));
+      assert.ok(!crypto.verify(null, about(i + 1), giver, given.subarray(16, 80)));
+      given = given.subarray(to);
+    });
+    assert.equal(given.length, 0);
+    assert.throws(() => open(shared, Buffer.alloc(32, 7)));
+    assert.throws(() => open(Buffer.alloc(32, 7), secret));
+  });
+}

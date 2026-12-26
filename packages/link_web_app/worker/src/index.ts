@@ -1,7 +1,7 @@
 // Independent-origin Cloudflare Worker template for `https://monoid.link`.
 //
 // Security invariants:
-// 1. Proxies ONLY `/api/v1/*`, `/v1/ws`, `/healthz` to the hardcoded Service Binding
+// 1. Proxies ONLY `/api/v1/*`, `/v1/ws`, `/healthz` and the line of `/pair` (`pairLine`) to the hardcoded Service Binding
 //    `MONOID_LINK_SERVER` targeting named entrypoint `WebProxyEntrypoint`
 //    (`export class WebProxyEntrypoint extends WorkerEntrypoint<Env>` on `monoid-link-server`).
 //    Paths like `/cli/*`, `/internal/*`, `/api/v1/admin/*`, `/openapi.json`, `/SKILL.md`
@@ -38,6 +38,7 @@ const ALLOWED_API_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "H
 const HASHED_ASSET_RE = /^\/assets\/[0-9a-f]{12,}\/[^/]+$/;
 const CLI_FILE_RE = /^\/cli\/v\d+\.\d+\.\d+\/(?:monoid-link-[a-z0-9-]+(?:\.exe)?|SHA256SUMS)$/;
 const INSTALL_FILE_RE = /^\/install\.(?:sh|ps1)$/;
+const PAIR_ROOM_RE = /^[0-9a-f]{32}$/;
 const PAGE_HEADERS = [
   ["Cache-Control", "public, max-age=0, must-revalidate, no-transform"],
   ["Vary", "Accept-Encoding"],
@@ -76,6 +77,24 @@ function acceptsBrotli(header: string | null): boolean {
     return Number.isFinite(q) && q > 0;
   }
   return false;
+}
+
+/**
+ * The line two devices of one person meet on, by a code one of them shows: what is asked for there, written anew, so that
+ * nothing else of the address goes on. No other room of the relay is reached from here.
+ */
+function pairLine(url: URL, method: string): string | null {
+  const asked = url.searchParams;
+  const room = asked.get("room_id") ?? "";
+  const role = asked.get("role");
+  const is =
+    url.pathname === "/v2/ws" &&
+    method === "GET" &&
+    [...asked.keys()].sort().join() === "kind,role,room_id" &&
+    asked.get("kind") === "session" &&
+    PAIR_ROOM_RE.test(room) &&
+    (role === "app" || role === "daemon");
+  return is ? `/v2/ws?kind=session&room_id=${room}&role=${role}` : null;
 }
 
 function isAllowedProxyPath(pathname: string, method: string): boolean {
@@ -145,11 +164,12 @@ export default {
     }
     const { pathname } = url;
 
-    if (isBlockedRelayPath(pathname)) {
+    const pair = pairLine(url, request.method);
+    if (isBlockedRelayPath(pathname) && !pair) {
       return jsonNotFound();
     }
 
-    if (isAllowedProxyPath(pathname, request.method)) {
+    if (pair || isAllowedProxyPath(pathname, request.method)) {
       const headers = new Headers(request.headers);
       // Always strip client-supplied IP header before forwarding real CF-Connecting-IP.
       headers.delete(HEADER_FORWARDED_IP);
@@ -159,7 +179,7 @@ export default {
         headers.set(HEADER_FORWARDED_IP, clientIp);
       }
 
-      const targetUrl = `https://monoid-link-server.internal${url.pathname}${url.search}`;
+      const targetUrl = `https://monoid-link-server.internal${pair ?? url.pathname + url.search}`;
       const isBodyless = request.method === "GET" || request.method === "HEAD";
       const proxied = new Request(targetUrl, {
         method: request.method,
@@ -225,9 +245,11 @@ export default {
       ]);
     }
 
+    // `/pair` is the front page: it reads the code another device shows from what stands after `#`.
+    const at = pathname === "/pair" ? "/" : pathname;
     // Use the browser's original encoding list if the edge rewrote the header.
     // Keep conditional requests so a return visit can still cost no body at all.
-    const page = pathname === "/" ? "/index.html.br" : pathname === "/join" ? "/join.html.br" : null;
+    const page = at === "/" ? "/index.html.br" : at === "/join" ? "/join.html.br" : null;
     const cf = (request as Request & { cf?: { clientAcceptEncoding?: string | null } }).cf;
     if (page && !request.headers.has("range") &&
         acceptsBrotli(cf?.clientAcceptEncoding ?? request.headers.get("accept-encoding"))) {
@@ -242,10 +264,10 @@ export default {
     }
 
     // `/join` is served directly from static `join.html` (generated alongside `index.html`).
-    const assetResp = await env.ASSETS.fetch(request);
+    const assetResp = await env.ASSETS.fetch(at === pathname ? request : new Request(url.origin + at, request));
     const isHtml =
-      pathname === "/" ||
-      pathname === "/join" ||
+      at === "/" ||
+      at === "/join" ||
       pathname.endsWith(".html") ||
       (assetResp.headers.get("content-type") || "").toLowerCase().includes("text/html");
     // `no-transform`: Cloudflare puts its analytics script into the pages of a zone otherwise. The policy above keeps it

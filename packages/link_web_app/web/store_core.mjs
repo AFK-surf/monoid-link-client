@@ -127,45 +127,73 @@ export async function getOrCreateKey(db, subtle) {
 // All but the messages is one record, `STATE_ID`. The messages are beside it in parts: as many as it says it has (`parts`;
 // none: they are in it, as they were until 2026-12), under the numbers from 0 on, each bound to its own, so that none is
 // ever read in the place of another.
-const cipher = (iv, part) =>
-  part === undefined ? { name: "AES-GCM", iv } : { name: "AES-GCM", iv, additionalData: enc.encode(`part ${part}`) };
+//
+// That is one person. A device that was put together with another one is more than one to the server: those after the first
+// are kept the same way under `[at, -1]` and `[at, part]`, where a page from before that neither reads nor deletes.
+const STATE = -1;
+const keyOf = (at, part) => at ? [at, part] : part === STATE ? STATE_ID : part;
+const after = (at, count) => at ? IDBKeyRange.bound([at, count], [at, []]) : IDBKeyRange.bound(count, Infinity);
+const cipher = (iv, at, part) => {
+  const name = [at ? `person ${at}` : "", part === STATE ? "" : `part ${part}`].join(" ").trim();
+  return name ? { name: "AES-GCM", iv, additionalData: enc.encode(name) } : { name: "AES-GCM", iv };
+};
 
-// What is kept, as it stood at one moment. Parts it does not speak of are none of it.
+// What is kept, as it stood at one moment: of the first person (`value`, `parts`), and of the `others`. Parts a state does
+// not speak of are none of it.
 export async function loadEncryptedState(db, subtle) {
   const tx = db.transaction([STORE_KEYS, STORE_STATE], "readonly");
   const kept = tx.objectStore(STORE_STATE);
-  const [key, state, beside] = await Promise.all([
+  const further = IDBKeyRange.lowerBound([]);
+  const [key, state, beside, keys, records] = await Promise.all([
     idbReq(tx.objectStore(STORE_KEYS).get(KEY_ID)),
     idbReq(kept.get(STATE_ID)),
     idbReq(kept.getAll(IDBKeyRange.bound(0, Infinity))),
+    idbReq(kept.getAllKeys(further)),
+    idbReq(kept.getAll(further)),
   ]);
-  if (!state) return { value: "", parts: [] };
-  const open = async (record, part) => {
+  const persons = new Map([[0, { state, beside }]]);
+  keys.forEach(([at, part], i) => {
+    if (!persons.has(at)) persons.set(at, { beside: [] });
+    if (part === STATE) persons.get(at).state = records[i];
+    else persons.get(at).beside[part] = records[i];
+  });
+  const open = async (record, at, part) => {
     if (!key || !record?.iv || !record.ct) {
       throw new Error("Encrypted local store is incomplete or missing decryption key");
     }
-    return dec.decode(await subtle.decrypt(cipher(record.iv, part), key, record.ct));
+    return dec.decode(await subtle.decrypt(cipher(record.iv, at, part), key, record.ct));
   };
-  const [value, ...parts] = await Promise.all([
-    open(state),
-    ...Array.from({ length: state.parts || 0 }, (_, part) => open(beside[part], part)),
-  ]);
-  return { value, parts };
+  const read = async ([at, { state, beside }]) => {
+    if (!state) return { at, value: "", parts: [] };
+    const [value, ...parts] = await Promise.all([
+      open(state, at, STATE),
+      ...Array.from({ length: state.parts || 0 }, (_, part) => open(beside[part], at, part)),
+    ]);
+    return { at, value, parts };
+  };
+  const [first, ...others] = await Promise.all([...persons].map(read));
+  return { value: first.value, parts: first.parts, others: others.filter(one => one.value) };
 }
 
-// Encrypt outside any transaction, then verify `owner === ownerId` AND write in ONE readwrite tx: the state, those of the
-// `count` parts beside it that changed (`parts`, by number), and nothing that may be left beyond them.
+// Encrypt outside any transaction, then verify `owner === ownerId` AND write in ONE readwrite tx, for each of `persons`
+// (`[at, { text, count, parts }]`): the state, those of the `count` parts beside it that changed (`parts`, by number), and
+// nothing that may be left beyond them. `[at, null]`: nothing is kept of that one any more.
 // A store with no owner at all is the one opened anew after the chats were cleared: whoever writes to it first owns it.
-export async function saveEncryptedState(db, ownerId, subtle, cryptoObj, jsonText, count, parts) {
+export async function saveEncryptedState(db, ownerId, subtle, cryptoObj, persons) {
   const key = await getOrCreateKey(db, subtle);
-  const seal = async (text, part) => {
+  const seal = async (text, at, part) => {
     const iv = cryptoObj.getRandomValues(new Uint8Array(12));
-    return { v: 1, iv, ct: await subtle.encrypt(cipher(iv, part), key, enc.encode(text)) };
+    return { v: 1, iv, ct: await subtle.encrypt(cipher(iv, at, part), key, enc.encode(text)) };
   };
-  const [state, ...changed] = await Promise.all([
-    seal(jsonText),
-    ...Array.from(parts, async ([part, text]) => [part, await seal(text, part)]),
-  ]);
+  const gone = [];
+  const records = [];
+  for (const [at, one] of persons) {
+    gone.push(after(at, one ? one.count : STATE));
+    if (!one) continue;
+    records.push((async () => [keyOf(at, STATE), { ...await seal(one.text, at, STATE), parts: one.count }])());
+    for (const [part, text] of one.parts) records.push((async () => [keyOf(at, part), await seal(text, at, part)])());
+  }
+  const sealed = await Promise.all(records);
 
   return new Promise((resolve) => {
     let ownerLost = false;
@@ -210,13 +238,13 @@ export async function saveEncryptedState(db, ownerId, subtle, cryptoObj, jsonTex
         return;
       }
       try {
-        for (const [id, record] of [[STATE_ID, { ...state, parts: count }], ...changed]) {
+        for (const [id, record] of sealed) {
           const putReq = stateStore.put(record, id);
           putReq.onerror = () => {
             finish({ ok: false, reason: "write_error", error: String(putReq.error?.message || putReq.error || "put failed") });
           };
         }
-        stateStore.delete(IDBKeyRange.bound(count, Infinity));
+        for (const range of gone) stateStore.delete(range);
       } catch (err) {
         finish({ ok: false, reason: "write_error", error: String(err?.message || err || "put threw") });
         // (what was put before it goes with it: the state is never written without its parts)

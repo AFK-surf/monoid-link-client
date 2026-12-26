@@ -1,4 +1,4 @@
-// Persisted browser state model serialized as JSON and encrypted by `web/boot.mjs`
+// Persisted browser state model serialized as JSON and encrypted by `site/session.mjs`
 // with a non-extractable WebCrypto AES-GCM-256 `CryptoKey` stored in IndexedDB.
 // Zero-resident rule: `R_backup`, `sk_recovery`, `sk_backup_box`, and opened `#<S>`
 // secrets from another person's join link are NEVER persisted here.
@@ -216,6 +216,17 @@ pub fn StoredChannel::bare(channel_id : String) -> StoredChannel {
   }
 }
 
+/// One of the devices of this person, and what it goes by among all that are theirs (`WebState::group`): whoever puts a device
+/// out does so on the chain of each person it is.
+pub struct Mate {
+  pub device_id : String
+  pub group : String
+  /// It said that it keeps all their chats. (Till then it is on their chain, and may have nothing of them.)
+  pub has : Bool
+  /// It is a phone, or something like it that is held in the hand.
+  pub phone : Bool
+}
+
 pub struct KnownChainWatermark {
   pub root_id_b64 : String
   pub mut head_seq : Int64
@@ -254,6 +265,10 @@ pub struct WebState {
   pub joins : Array[StoredJoin]
   /// The chat that is up (`""`: none is), as the page tells it. `None`: it never did, or one is being made since.
   pub mut chat_up : Option[String]
+  /// What this device goes by among theirs, the same whichever person it is there (`""`: it was never put together with another
+  /// one), and the other ones it was told of.
+  pub mut group : String
+  pub mates : Array[Mate]
 }
 
 /// So many messages are kept together. Whatever is said or changes, only the part it is in is written anew.
@@ -288,7 +303,32 @@ pub fn WebState::empty() -> WebState {
     unsent: [],
     joins: [],
     chat_up: None,
+    group: "",
+    mates: [],
   }
+}
+
+/// One more device of theirs, or what it goes by now. (It is not told of itself.)
+pub fn WebState::keep_mate(self : WebState, mate : Mate) -> Unit {
+  if mate.device_id == "" || mate.group == "" || mate.device_id == self.device_id { return () }
+  for i in 0..<self.mates.length() {
+    if self.mates[i].device_id == mate.device_id {
+      self.mates[i] = mate
+      return ()
+    }
+  }
+  self.mates.push(mate)
+}
+
+/// This device is `k`, for whoever this is.
+pub fn WebState::set_device(self : WebState, k : DeviceKeys) -> Unit {
+  self.device_id = k.device_id
+  self.sk_device_sign_b64 = b64u(k.sk_sign)
+  self.pk_device_sign_b64 = b64u(k.pk_sign)
+  self.sk_device_box_b64 = b64u(k.sk_box)
+  self.pk_device_box_b64 = b64u(k.pk_box)
+  self.sk_approval_p256_b64 = b64u(k.sk_approval)
+  self.pk_approval_p256_b64 = b64u(k.pk_approval)
 }
 
 pub fn WebState::known_chain(self : WebState, root_id_b64 : String) -> Option[(Int64, String)] {
@@ -519,6 +559,42 @@ pub fn WebState::goes_on_with(self : WebState) -> String {
     Some(id) => if self.find_channel(id) is Some(_) { id } else { "" }
     None => match self.being_made() { Some(ch) => ch.channel_id; None => "" }
   }
+}
+
+/// The chat something was said in last, of those that go on (`""`: none).
+pub fn WebState::talked_in_last(self : WebState) -> String {
+  let last : Map[String, Int64] = Map::new()
+  for m in self.messages {
+    if m.sent_at_ms > last.get(m.channel_id).unwrap_or(0L) { last.set(m.channel_id, m.sent_at_ms) }
+  }
+  let mut out = ""
+  let mut at = -1L
+  for ch in self.channels {
+    let said = last.get(ch.channel_id).unwrap_or(0L)
+    if !ch.over && said >= at {
+      out = ch.channel_id
+      at = said
+    }
+  }
+  out
+}
+
+/// Without the chats that are `here` already. (It goes where nothing of it is kept yet: every part of it is due.)
+pub fn WebState::leave_out(self : WebState, here : (String) -> Bool) -> Unit {
+  keep_if(self.channels, fn(ch : StoredChannel) -> Bool { !here(ch.channel_id) })
+  keep_if(self.messages, fn(m : StoredMsg) -> Bool { !here(m.channel_id) })
+  keep_if(self.pending_invites, fn(p : PendingInvite) -> Bool { !here(p.channel_id) })
+  keep_if(self.unsent, fn(u : StoredUnsent) -> Bool { !here(u.channel_id) })
+  keep_if(self.joins, fn(j : StoredJoin) -> Bool { !here(j.channel_id) })
+  self.parts_due.clear()
+  for part in 0..<self.parts() { self.parts_due.push(part) }
+}
+
+fn keep_if[T](all : Array[T], stays : (T) -> Bool) -> Unit {
+  let kept : Array[T] = []
+  for one in all { if stays(one) { kept.push(one) } }
+  all.clear()
+  for one in kept { all.push(one) }
 }
 
 /// The AI asked in by `link_id` goes by `number` where it runs. (Asked in again and again, the last ones are kept.)
@@ -790,7 +866,7 @@ pub fn WebState::to_json_str(self : WebState) -> String {
       ("head_hash", json::Json::str(kc.head_hash_b64)),
     ]))
   }
-  json_str(json::Json::obj([
+  let all = [
     ("v", json::Json::int(3L)),
     ("user_id", json::Json::str(self.user_id)),
     ("account_type", json::Json::str(self.account_type)),
@@ -818,7 +894,14 @@ pub fn WebState::to_json_str(self : WebState) -> String {
     ("unsent", json::Json::arr(unsent_arr)),
     ("joins", json::Json::arr(join_arr)),
     ("chat_up", match self.chat_up { Some(id) => json::Json::str(id); None => json::Json::null() }),
-  ]))
+  ]
+  if self.group != "" { all.push(("group", json::Json::str(self.group))) }
+  if self.mates.length() > 0 {
+    let mates : Array[json::Json] = []
+    for m in self.mates { mates.push(json::Json::obj([("d", json::Json::str(m.device_id)), ("g", json::Json::str(m.group)), ("h", json::Json::bool(m.has)), ("p", json::Json::bool(m.phone))])) }
+    all.push(("mates", json::Json::arr(mates)))
+  }
+  json_str(json::Json::obj(all))
 }
 
 /// The messages of `all`, one after another, behind those that are there.
@@ -1035,6 +1118,13 @@ pub fn WebState::from_json_str(raw : String, parts~ : Array[String] = []) -> Res
     }
   }
   st.chat_up = j.get_str("chat_up")
+  st.group = j.get_str("group").unwrap_or("")
+  for mj in j.get_array("mates").unwrap_or([]) {
+    st.keep_mate(Mate::{
+      device_id: mj.get_str("d").unwrap_or(""), group: mj.get_str("g").unwrap_or(""), has: mj.get_bool("h").unwrap_or(false),
+      phone: mj.get_bool("p").unwrap_or(false),
+    })
+  }
   for gj in j.get_array("joins").unwrap_or([]) {
     let cid = gj.get_str("channel_id").unwrap_or("")
     let root = gj.get_str("peer_root_id_b64").unwrap_or("")

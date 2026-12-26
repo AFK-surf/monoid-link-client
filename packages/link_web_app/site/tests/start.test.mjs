@@ -76,7 +76,7 @@ test("a first visit can show the example before the chat core asks for storage",
     const db = await openStoreDb(indexedDB);
     try {
       await claimOwner(db, "test");
-      const saved = await saveEncryptedState(db, "test", crypto.subtle, crypto, "returning", 0, []);
+      const saved = await saveEncryptedState(db, "test", crypto.subtle, crypto, [[0, { text: "returning", count: 0, parts: [] }]]);
       if (!saved.ok) throw Error("could not save the test state");
     } finally {
       db.close();

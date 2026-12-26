@@ -1,0 +1,1069 @@
+// A person's devices, both ends of it against each other: the two pages, the room of the relay they meet in, the server that
+// keeps key chains, and a clock that goes on when nothing else is under way. Whatever can go wrong in between is made to.
+
+import "crypto"
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+/// One of the pages.
+struct PtPage {
+  name : String
+  phone : Bool
+  /// Everybody it is that has anything here, whoever is first first.
+  mut mine : Array[ComesIn]
+  mut pair : Option[Pair]
+  /// All it showed, a word each, and the code and the digits that were up last.
+  shown : Array[String]
+  mut code : String
+  mut digits : String
+  logs : Array[String]
+  mut wake_at : Int64
+  // Its line: a number, or 0. The room it is in by it, or "" as long as it is on the way there.
+  mut line : Int
+  mut room : String
+  mut shows : Bool
+  mut said : Int
+  mut online : Bool
+  /// Whether its browser keeps what is to be kept, and how many times it was to.
+  mut keeps : Bool
+  mut kept : Int
+}
+
+/// What becomes of something the server is asked.
+enum PtNet {
+  Fine
+  /// It never got there.
+  Lost
+  /// It got there, and the answer got lost.
+  Unheard
+  Says(Int, String)
+}
+
+struct PtPerson {
+  uid : String
+  mut entries : Array[link_core::PersonKeyChainEntry]
+}
+
+struct PtScene {
+  mut now : Int64
+  mut count : Int
+  pages : Array[PtPage]
+  people : Array[PtPerson]
+  on_way : Array[() -> Unit]
+  mut at : Int
+  /// All that was said into the room.
+  heard : Array[String]
+  /// Told of each frame before it is handed over, with who said it and how many that one said so far. `false`: it is lost.
+  mut on_frame : (PtPage, Int) -> Bool
+  mut on_ask : (PtPage, String, String) -> PtNet
+}
+
+fn pt_scene() -> PtScene {
+  PtScene::{
+    now: 1766700000000L, count: 0, pages: [], people: [], on_way: [], at: 0, heard: [],
+    on_frame: fn(_p : PtPage, _n : Int) -> Bool { true },
+    on_ask: fn(_p : PtPage, _method : String, _path : String) -> PtNet { PtNet::Fine },
+  }
+}
+
+fn PtScene::random(self : PtScene, n : Int) -> Bytes {
+  let mut out = Bytes::new(0)
+  while out.length() < n {
+    self.count = self.count + 1
+    out = link_core::concat2(out, crypto::sha256(("pair test " + self.count.to_string()).to_bytes()))
+  }
+  out.slice(0, n)
+}
+
+fn pt_word(now : link_ui::PairNow) -> String {
+  let what = fn(phone : Bool) -> String { if phone { " phone" } else { " computer" } }
+  match now {
+    link_ui::PairNow::Off => "off"
+    link_ui::PairNow::Code(_) => "code"
+    link_ui::PairNow::Joining => "joining"
+    link_ui::PairNow::Ask(_, phone) => "ask" + what(phone)
+    link_ui::PairNow::Digits(_, phone) => "digits" + what(phone)
+    link_ui::PairNow::Moving(gives, _, _) => if gives { "moving out" } else { "moving in" }
+    link_ui::PairNow::Done(gives, phone) => (if gives { "done out" } else { "done in" }) + what(phone)
+    link_ui::PairNow::Failed(why) => match why {
+      link_ui::PairWhy::SamePerson => "same person"
+      link_ui::PairWhy::BothHave => "both have"
+      link_ui::PairWhy::NoneHas => "none has"
+      link_ui::PairWhy::SaidNo => "said no"
+      link_ui::PairWhy::Taken => "taken"
+      link_ui::PairWhy::Lost => "lost"
+      link_ui::PairWhy::Unfinished => "unfinished"
+      link_ui::PairWhy::TooOld => "too old"
+      link_ui::PairWhy::Offline => "offline"
+    }
+  }
+}
+
+fn PtPage::last(self : PtPage) -> String { if self.shown.length() == 0 { "" } else { self.shown[self.shown.length() - 1] } }
+
+fn PtPage::all(self : PtPage) -> String { self.name + ": " + self.shown.join(", ") + " | " + self.logs.join(" | ") }
+
+fn PtPage::run(self : PtPage) -> Pair { must_some(self.pair, "a page with its pairing") }
+
+/// What it has of the person `uid`.
+fn PtPage::of(self : PtPage, uid : String) -> WebState {
+  for one in self.mine { if one.next.user_id == uid { return one.next } }
+  panic(self.name + " is not " + uid)
+}
+
+/// Its chats, and whose each of them is.
+fn PtPage::chats(self : PtPage) -> String {
+  let out : Array[String] = []
+  for one in self.mine { for ch in one.next.channels { out.push(ch.channel_id + " " + one.next.user_id) } }
+  out.sort()
+  out.join(", ")
+}
+
+/// It is all of `given`, too, as the page does it (`moved_in`).
+fn PtPage::takes_in(self : PtPage, given : Array[WebState]) -> Unit {
+  let next = places(self.mine, self.mine.length() == 0, given)
+  let out : Array[ComesIn] = []
+  for one in self.mine {
+    let mut stays = true
+    for n in next { if n.at == one.at { stays = false } }
+    if stays { out.push(one) }
+  }
+  for n in next { if n.at == 0 { out.insert(0, n) } else { out.push(n) } }
+  self.mine = out
+}
+
+fn PtScene::page(self : PtScene, name : String, phone : Bool, mine : Array[WebState]) -> PtPage {
+  let here : Array[ComesIn] = []
+  for i in 0..<mine.length() { here.push(ComesIn::{ at: i, next: mine[i] }) }
+  let p = PtPage::{
+    name, phone, mine: here, pair: None, shown: [], code: "", digits: "", logs: [], wake_at: 0L, line: 0, room: "", shows: false, said: 0,
+    online: true, keeps: true, kept: 0,
+  }
+  p.pair = Some(Pair::new(PairIo::{
+    join: fn(room : String, shows : Bool) -> Unit { self.join(p, room, shows) },
+    leave: fn() -> Unit { self.leave(p) },
+    say: fn(text : String) -> Unit { self.say(p, text) },
+    wake_in: fn(ms : Int) -> Unit { p.wake_at = if ms > 0 { self.now + ms.to_int64() } else { 0L } },
+    now_ms: fn() -> Int64 { self.now },
+    random: fn(n : Int) -> Result[Bytes, String] { Ok(self.random(n)) },
+    log: fn(s : String) -> Unit { p.logs.push(s) },
+    tell: fn(now : link_ui::PairNow) -> Unit {
+      match now {
+        link_ui::PairNow::Code(link) => p.code = link
+        link_ui::PairNow::Ask(digits, _) | link_ui::PairNow::Digits(digits, _) => p.digits = digits
+        _ => ()
+      }
+      let word = pt_word(now)
+      if p.last() != word { p.shown.push(word) }
+    },
+    on_phone: fn() -> Bool { p.phone },
+    mine: fn() -> Array[WebState] {
+      let out : Array[WebState] = []
+      for one in p.mine { out.push(one.next) }
+      out
+    },
+    name: fn() -> String { if p.mine.length() > 0 { p.mine[0].next.display_name } else { "" } },
+    ask: fn(by : PairAs, method : String, path : String, body : String, _session : Bool, then : (Int, String) -> Unit) -> Unit {
+      let who = match by { PairAs::Mine(uid) => p.of(uid); PairAs::New(st) => st }
+      self.on_way.push(fn() -> Unit {
+        if !p.online { return then(0, "") }
+        match (self.on_ask)(p, method, path) {
+          PtNet::Fine => {
+            let (status, answer) = self.serve(who, method, path, body)
+            then(status, answer)
+          }
+          PtNet::Lost => then(0, "")
+          PtNet::Unheard => {
+            let _ = self.serve(who, method, path, body)
+            then(0, "")
+          }
+          PtNet::Says(status, answer) => then(status, answer)
+        }
+      })
+    },
+    own_chain: fn(uid : String, chain : link_core::PersonChainState, _moved_on : Bool) -> Unit {
+      debug_assert(p.of(uid).keychain_head_seq == chain.head_seq, "it is kept as it was told")
+    },
+    met: fn(uid : String, group : String, mate : Mate) -> Unit {
+      p.of(uid).group = group
+      p.of(uid).keep_mate(mate)
+    },
+    move_in: fn(given : Array[WebState], then : (Bool) -> Unit) -> Unit {
+      p.kept = p.kept + 1
+      self.on_way.push(fn() -> Unit {
+        if p.keeps { p.takes_in(given) }
+        then(p.keeps)
+      })
+    },
+  }))
+  self.pages.push(p)
+  p
+}
+
+// ---- The room ----
+
+fn PtScene::tell(self : PtScene, p : PtPage, text : String) -> Unit {
+  let line = p.line
+  self.on_way.push(fn() -> Unit { if line != 0 && p.line == line { p.run().line_said(text) } })
+}
+
+fn PtScene::other(self : PtScene, p : PtPage) -> Option[PtPage] {
+  for o in self.pages {
+    if o.name != p.name && o.room != "" && o.room == p.room && o.shows != p.shows { return Some(o) }
+  }
+  None
+}
+
+fn PtScene::tell_other(self : PtScene, p : PtPage, online : Bool) -> Unit {
+  match self.other(p) {
+    Some(o) => self.tell(o, "{\"v\":2,\"type\":\"peer_status\",\"online\":" + (if online { "true" } else { "false" }) + "}")
+    None => ()
+  }
+}
+
+fn PtScene::join(self : PtScene, p : PtPage, room : String, shows : Bool) -> Unit {
+  self.count = self.count + 1
+  let line = self.count
+  p.line = line
+  p.room = ""
+  p.shows = shows
+  self.on_way.push(fn() -> Unit {
+    if p.line != line { return () }
+    if !p.online {
+      p.line = 0
+      return p.run().line_down(false)
+    }
+    for o in self.pages {
+      if o.name != p.name && o.room == room && o.shows == shows {
+        self.tell_other(o, false)
+        o.room = ""
+        o.line = 0
+        o.run().line_down(true)
+      }
+    }
+    p.room = room
+    self.tell(p, "{\"v\":2,\"type\":\"joined\",\"peer_online\":" + (if self.other(p) is Some(_) { "true" } else { "false" }) + "}")
+    self.tell_other(p, true)
+  })
+}
+
+fn PtScene::leave(self : PtScene, p : PtPage) -> Unit {
+  let line = p.line
+  // (what was said before it left still gets there)
+  self.on_way.push(fn() -> Unit {
+    if line != 0 && p.line == line || p.line == 0 {
+      self.tell_other(p, false)
+      p.room = ""
+      p.line = 0
+    }
+  })
+}
+
+/// The line of `p` breaks.
+fn PtScene::breaks(self : PtScene, p : PtPage) -> Unit {
+  self.tell_other(p, false)
+  p.room = ""
+  p.line = 0
+  self.on_way.push(fn() -> Unit { p.run().line_down(false) })
+}
+
+fn PtScene::say(self : PtScene, p : PtPage, text : String) -> Unit {
+  let line = p.line
+  self.on_way.push(fn() -> Unit {
+    if p.line != line || p.room == "" { return () }
+    let j = must_json(text)
+    if j.get_str("type").unwrap_or("") == "ping" { return self.tell(p, "{\"v\":2,\"type\":\"pong\"}") }
+    self.heard.push(text)
+    p.said = p.said + 1
+    let goes = (self.on_frame)(p, p.said)
+    if p.line != line { return () }
+    match self.other(p) {
+      Some(o) if goes => {
+        self.tell(o, "{\"v\":2,\"type\":\"frame\",\"payload_b64\":\"" + j.get_str("payload_b64").unwrap_or("") + "\"}")
+        self.tell(p, "{\"v\":2,\"type\":\"frame_ack\",\"delivered\":1}")
+      }
+      _ => self.tell(p, "{\"v\":2,\"type\":\"frame_ack\",\"delivered\":0}")
+    }
+  })
+}
+
+fn must_json(text : String) -> json::Json { match json::parse(text) { Ok(j) => j; Err(_) => panic("not json: " + text) } }
+
+// ---- The server ----
+
+fn PtScene::person(self : PtScene, uid : String) -> PtPerson {
+  for one in self.people { if one.uid == uid { return one } }
+  panic("the server knows nobody called " + uid)
+}
+
+fn PtPerson::chain(self : PtPerson) -> link_core::PersonChainState { must_core(link_core::replay_person_chain(self.entries), "the chain the server has") }
+
+fn PtScene::serve(self : PtScene, by : WebState, method : String, path : String, body : String) -> (Int, String) {
+  if path == "/api/v1/auth/guest/refresh" {
+    for one in self.people {
+      if is_device_active_on_chain(one.chain(), by.device_id) { return (200, "{\"session_token\":\"session of " + by.device_id + "\",\"expires_at_ms\":1766800000000}") }
+    }
+    return (401, "{\"error\":{\"code\":\"unauthorized\"}}")
+  }
+  if method == "GET" {
+    let uid = path.slice("/api/v1/users/".length(), path.length() - "/keychain".length())
+    return (200, kc_entries_json_body(self.person(uid).entries))
+  }
+  debug_assert(path == "/api/v1/me/keychain/entries", "nothing else is asked: " + path)
+  let me = self.person(by.user_id)
+  let j = must_json(body)
+  if json_get_i64_any(j, "expected_head_seq") != me.chain().head_seq { return (409, "{\"error\":{\"code\":\"conflict\"}}") }
+  let entry = must_core(link_core::person_entry_from_cbor_bytes(must_str(b64u_dec(j.get_str("entry_b64").unwrap_or("")), "an entry")), "an entry")
+  for one in self.people {
+    if entry.device is Some(d) && one.chain().find_device(d.device_id) is Some(_) { return (409, "{\"error\":{\"code\":\"device_id_taken\"}}") }
+  }
+  let next = must_core(link_core::apply_person_entry(me.chain(), entry), "an entry that holds")
+  let kind = if entry.device is Some(_) { "device.add" } else { "device.revoke" }
+  let whose = if entry.device is Some(d) { ("device_id", d.device_id) } else { ("revoked_device_id", entry.revoked_device_id.unwrap_or("")) }
+  debug_assert(j.get_str("entry_hash").unwrap_or("") == b64u(next.head_hash) && j.get_str("kind").unwrap_or("") == kind && j.get_str(whose.0).unwrap_or("") == whose.1, "told as it is: " + body)
+  me.entries.push(entry)
+  (201, "{}")
+}
+
+/// Somebody with a device of theirs, known to the server.
+fn PtScene::somebody(self : PtScene, uid : String, name : String) -> WebState {
+  let st = WebState::empty()
+  st.user_id = uid
+  st.account_type = "guest"
+  st.display_name = name
+  let genesis = must_str(generate_local_device_and_genesis(st, self.now, fn(n : Int) -> Result[Bytes, String] { Ok(self.random(n)) }), "a person")
+  st.keychain_uploaded = true
+  st.session_token = "session of " + st.device_id
+  self.people.push(PtPerson::{ uid, entries: [genesis] })
+  st
+}
+
+/// `st` as it is read after it was kept.
+fn pt_kept(st : WebState) -> WebState {
+  let parts : Array[String] = []
+  for i in 0..<st.parts() { parts.push(st.part_json(i)) }
+  must_str(WebState::from_json_str(st.to_json_str(), parts=parts), "what was kept of " + st.user_id)
+}
+
+/// A chat of theirs with `n` messages in it.
+fn pt_chat(st : WebState, id : String, n : Int, long~ : Int = 0) -> Unit {
+  st.channels.push(StoredChannel::{ ..StoredChannel::bare(id), title: "Dinner " + id, last_seq: n.to_int64(), last_msg_hash_b64: b64u(mk_seed(9)), sender_seq: 7L, pending_op: "leave" })
+  for i in 1..=n {
+    let mut body = "words of " + id + " " + i.to_string()
+    while body.length() < long { body = body + body }
+    st.upsert_msg(StoredMsg::{
+      channel_id: id, seq: i.to_int64(), epoch_id: 1L, sender_kind: "human", sender_id: st.user_id, sender_name: "Lin", from_me: i % 2 == 0, speaker_role: "my_human",
+      owner_known: true, owner_name: "", agent_label: "", body, sent_at_ms: 1766600000000L + i.to_int64(), client_msg_id: "m-" + id + "-" + i.to_string(),
+      msg_hash_b64: b64u(mk_seed(i % 200)), is_unread: false,
+    })
+  }
+}
+
+// ---- Time ----
+
+/// Goes on with what is under way, and with the clock when nothing is, until it is so or for `most` ms.
+fn PtScene::until(self : PtScene, so : () -> Bool, most~ : Int64 = 900000L) -> Bool {
+  let end = self.now + most
+  while !so() {
+    if self.at < self.on_way.length() {
+      let next = self.on_way[self.at]
+      self.at = self.at + 1
+      next()
+    } else {
+      let mut who : Option[PtPage] = None
+      let mut at = 0L
+      for p in self.pages {
+        if p.wake_at > 0L && (at == 0L || p.wake_at < at) {
+          at = p.wake_at
+          who = Some(p)
+        }
+      }
+      match who {
+        Some(p) if at <= end => {
+          p.wake_at = 0L
+          if at > self.now { self.now = at }
+          p.run().woke()
+        }
+        _ => {
+          self.now = end
+          return so()
+        }
+      }
+    }
+  }
+  true
+}
+
+/// Whatever is under way gets there, and no time goes by.
+fn PtScene::settle(self : PtScene) -> Unit { let _ = self.until(fn() -> Bool { false }, most=0L) }
+
+fn PtScene::must(self : PtScene, so : () -> Bool, what : String) -> Unit {
+  if !self.until(so) {
+    let all : Array[String] = []
+    for p in self.pages { all.push(p.all()) }
+    panic("never came to it: " + what + "\n  " + all.join("\n  "))
+  }
+}
+
+/// Till both show the same digits, and each is asked who has something to give.
+fn PtScene::meet(self : PtScene, shows : PtPage, scans : PtPage) -> Unit {
+  shows.run().show()
+  self.must(fn() -> Bool { shows.last() == "code" }, "a code")
+  scans.run().scan(shows.code)
+  let up = fn(p : PtPage) -> Bool { p.last().slice(0, 3) == "ask" || p.last().slice(0, 3) == "dig" }
+  self.must(fn() -> Bool { up(shows) && up(scans) }, "the digits")
+  debug_assert(shows.digits == scans.digits && shows.digits.length() == 2, "the same digits: " + shows.digits + " " + scans.digits)
+}
+
+/// Lin's computer, with two chats, and Lin's phone, with none.
+fn pt_lin() -> (PtScene, PtPage, PtPage) {
+  let w = pt_scene()
+  let lin = w.somebody("u-lin", "Lin")
+  pt_chat(lin, "c-1", 40)
+  pt_chat(lin, "c-2", 3)
+  let computer = w.page("computer", false, [lin])
+  let phone = w.page("phone", true, [])
+  (w, computer, phone)
+}
+
+/// Lin's computer and Lin's phone, with chats on both, and one they had with each other: two persons, till now.
+fn pt_two() -> (PtScene, PtPage, PtPage) {
+  let (w, computer, _) = pt_lin()
+  pt_chat(computer.of("u-lin"), "c-0", 2)
+  let other = w.somebody("u-phone", "Lin's phone")
+  pt_chat(other, "c-0", 2)
+  pt_chat(other, "c-8", 50)
+  let _ = w.pages.pop()
+  (w, computer, w.page("phone", true, [other]))
+}
+
+/// Both devices are the person `uid` now, each with keys and a session of its own, and have the same chats of theirs.
+fn pt_same(w : PtScene, uid : String, a : PtPage, b : PtPage, what : String) -> Unit {
+  let what = what + ": " + uid
+  let chain = w.person(uid).chain()
+  let (x, y) = (a.of(uid), b.of(uid))
+  // (who never said what they go by, goes by what they are called on the device they come to)
+  debug_assert(x.root_id_b64 == y.root_id_b64 && (x.display_name == y.display_name || x.display_name == "" || y.display_name == "") && y.account_type == "guest", what + ": it is one person")
+  debug_assert(x.device_id != y.device_id && is_device_active_on_chain(chain, x.device_id) && is_device_active_on_chain(chain, y.device_id), what + ": both are devices of theirs")
+  debug_assert(x.sk_device_sign_b64 != y.sk_device_sign_b64 && x.sk_device_box_b64 != y.sk_device_box_b64 && x.sk_approval_p256_b64 != y.sk_approval_p256_b64, what + ": with keys of its own")
+  debug_assert(x.session_token == "session of " + x.device_id && y.session_token == "session of " + y.device_id && x.keychain_uploaded && y.keychain_uploaded, what + ": with a session of its own")
+  debug_assert(x.keychain_head_seq == chain.head_seq && y.keychain_head_seq == chain.head_seq && y.keychain_entries_b64.length() == w.person(uid).entries.length(), what + ": both know the chain as it is")
+  // Each knows what the other one goes by, whoever it is there.
+  let knows = fn(st : WebState, other : WebState) -> Bool {
+    for m in st.mates { if m.device_id == other.device_id && m.group == other.group { return st.group != "" && st.group != other.group } }
+    false
+  }
+  debug_assert(knows(x, y) && knows(y, x), what + ": they know each other")
+  for ch in y.channels {
+    // (one that either is in as somebody else, too, is there once: `PtPage::chats`)
+    match x.find_channel(ch.channel_id) {
+      Some(had) => debug_assert(ch.last_seq == had.last_seq && ch.last_msg_hash_b64 == had.last_msg_hash_b64, what + ": it goes on from the same message in " + ch.channel_id)
+      None => ()
+    }
+  }
+  let said = fn(st : WebState, in_both : WebState) -> String {
+    let out : Array[String] = []
+    for m in st.messages { if in_both.find_channel(m.channel_id) is Some(_) { out.push(m.channel_id + m.seq.to_string() + m.body + m.from_me.to_string()) } }
+    out.join("\n")
+  }
+  debug_assert(said(x, y) == said(y, x), what + ": word for word")
+}
+
+/// The phone is Lin's now, and has all there is.
+fn pt_all_there(w : PtScene, computer : PtPage, phone : PtPage, what : String) -> Unit {
+  pt_same(w, "u-lin", computer, phone, what)
+  debug_assert(phone.mine.length() == 1 && phone.chats() == computer.chats() && phone.kept == 1, what + ": all of it, kept once: " + phone.chats())
+  debug_assert(is_on_a_mate(computer.of("u-lin")) && is_on_a_mate(phone.of("u-lin")), what + ": neither has them alone")
+}
+
+/// Both are both now, whoever they were first stays first, and every chat is there once.
+fn pt_both_there(w : PtScene, computer : PtPage, phone : PtPage, what : String) -> Unit {
+  for uid in ["u-lin", "u-phone"] {
+    pt_same(w, uid, computer, phone, what)
+    debug_assert(w.person(uid).entries.length() == 2, what + ": each was put on the chain once")
+  }
+  debug_assert(computer.mine[0].next.user_id == "u-lin" && computer.chats() == "c-0 u-lin, c-1 u-lin, c-2 u-lin, c-8 u-phone", what + ": " + computer.chats())
+  debug_assert(phone.mine[0].next.user_id == "u-phone" && phone.chats() == "c-0 u-phone, c-1 u-lin, c-2 u-lin, c-8 u-phone", what + ": " + phone.chats())
+  debug_assert(computer.of("u-lin").group == computer.of("u-phone").group && phone.of("u-lin").group == phone.of("u-phone").group, what + ": a device goes by one thing, whoever it is")
+  debug_assert(computer.kept == 1 && phone.kept == 1, what + ": kept once")
+}
+
+// ---- What comes of it ----
+
+test "the chats of one device come to the other, whichever of them shows the code" {
+  for shows in ["computer", "phone"] {
+    let (w, computer, phone) = pt_lin()
+    if shows == "computer" { w.meet(computer, phone) } else { w.meet(phone, computer) }
+    // Each says what the other one is.
+    debug_assert(computer.last() == "ask phone" && phone.last() == "digits computer", computer.all() + "\n" + phone.all())
+    // Till the yes nothing is put on the chain, and nothing goes over, however long they look at it.
+    let _ = w.until(fn() -> Bool { false }, most=30000L)
+    debug_assert(w.person("u-lin").entries.length() == 1 && phone.kept == 0 && computer.last() == "ask phone", "they are asked first")
+    computer.run().yes()
+    w.must(fn() -> Bool { computer.last() == "done out phone" && phone.last() == "done in computer" }, "both have them, " + shows + " shows the code")
+    pt_all_there(w, computer, phone, shows + " shows the code")
+    debug_assert(w.person("u-lin").entries.length() == 2 && computer.shown.contains("moving out") && phone.shown.contains("moving in"), computer.all() + "\n" + phone.all())
+    // It has none of what is the computer's alone, and nothing that is still to be done there.
+    let (lin, here) = (computer.of("u-lin"), phone.of("u-lin"))
+    let on_phone = here.to_json_str()
+    for secret in [lin.sk_device_sign_b64, lin.sk_device_box_b64, lin.sk_approval_p256_b64, lin.session_token] {
+      debug_assert(secret.length() > 20 && on_phone.index_of(secret) < 0, "the computer's own stays there")
+    }
+    debug_assert(here.sk_device_sign_b64 != "" && here.channels[0].sender_seq == 0L && here.channels[0].pending_op == "", "its own keys, and its own place in each chat")
+    // Nothing of it can be read on the way.
+    let on_way = w.heard.join("\n")
+    for word in [lin.root_id_b64, "u-lin", b64u("words of c-1".to_bytes()).slice(0, 14), here.device_id, here.group, lin.group] { debug_assert(on_way.index_of(word) < 0, "said in the open: " + word) }
+    // It is over: nobody waits for anything, and the code is good for nobody else.
+    let _ = w.until(fn() -> Bool { false }, most=600000L)
+    debug_assert(computer.line == 0 && phone.line == 0 && computer.wake_at == 0L && phone.wake_at == 0L, "both have left the room")
+    debug_assert(computer.last() == "done out phone" && phone.last() == "done in computer", "and still say so")
+  }
+}
+
+test "the second device goes on with the chat that is open on the first, or with the one they talked in last" {
+  let cases : Array[(Option[String], String, String)] = [(Some("c-2"), "", "c-2"), (Some(""), "", "c-1"), (None, "", "c-1"), (Some("c-9"), "c-1", "c-2")]
+  for one in cases {
+    let (up, over, goes_on) = one
+    let (w, computer, phone) = pt_lin()
+    let lin = computer.of("u-lin")
+    lin.chat_up = up
+    for ch in lin.channels { if ch.channel_id == over { ch.over = true } }
+    w.meet(computer, phone)
+    computer.run().yes()
+    w.must(fn() -> Bool { phone.last() == "done in computer" }, "the phone has them")
+    debug_assert(phone.of("u-lin").goes_on_with() == goes_on, "goes on with " + phone.of("u-lin").goes_on_with() + ", not " + goes_on)
+    debug_assert(lin.chat_up == up, "nothing moves on the computer")
+  }
+}
+
+test "whoever says no, or does not answer, gives nothing" {
+  for how in ["no", "the phone leaves it", "the computer leaves it", "nobody answers"] {
+    let (w, computer, phone) = pt_lin()
+    w.meet(computer, phone)
+    let code = computer.code
+    let here = computer.shown.length()
+    if how == "no" { computer.run().no() } else if how == "the phone leaves it" { phone.run().stop() } else if how == "the computer leaves it" { computer.run().stop() }
+    let over = fn(p : PtPage) -> Bool { p.shown.contains("said no") || p.shown.contains("lost") || p.shown.contains("off") }
+    w.must(fn() -> Bool { over(computer) && over(phone) }, how)
+    debug_assert(phone.last() == (if how == "the phone leaves it" { "off" } else { "said no" }), how + ": " + phone.all())
+    debug_assert(computer.shown[here] == (if how == "nobody answers" { "lost" } else if how == "the computer leaves it" { "off" } else { "said no" }), how + ": " + computer.all())
+    let _ = w.until(fn() -> Bool { false }, most=100000L)
+    debug_assert(w.person("u-lin").entries.length() == 1 && phone.kept == 0 && phone.mine.length() == 0, how + ": nothing went over")
+    if how == "the computer leaves it" {
+      debug_assert(computer.last() == "off" && computer.line == 0 && computer.wake_at == 0L, how + ": it is left alone")
+    } else {
+      // The computer has another code up by itself, and that one works.
+      debug_assert(computer.last() == "code" && computer.code != code, how + ": " + computer.all())
+      phone.run().scan(computer.code)
+      w.must(fn() -> Bool { computer.last() == "ask phone" && phone.last() == "digits computer" }, how + ", and again")
+      computer.run().yes()
+      w.must(fn() -> Bool { computer.last() == "done out phone" && phone.last() == "done in computer" }, how + ", and yes")
+      pt_all_there(w, computer, phone, how)
+    }
+  }
+}
+
+test "with chats on both, each gets those of the other one, once both of them were told yes" {
+  for how in ["the computer shows it and is told first", "the computer shows it", "the phone shows it and is told first", "the phone shows it"] {
+    let (w, computer, phone) = pt_two()
+    let (shows, scans) = if how.slice(0, 9) == "the phone" { (phone, computer) } else { (computer, phone) }
+    w.meet(shows, scans)
+    debug_assert(computer.last() == "ask phone" && phone.last() == "ask computer", how + ": " + computer.all() + "\n" + phone.all())
+    let (one, other) = if how.index_of("first") > 0 { (shows, scans) } else { (scans, shows) }
+    one.run().yes()
+    // The other one is still asked, however long they take to get to it.
+    let _ = w.until(fn() -> Bool { false }, most=30000L)
+    debug_assert(one.last().slice(0, 6) == "digits" && other.last().slice(0, 3) == "ask", how + ": " + one.all() + "\n" + other.all())
+    debug_assert(w.person("u-lin").entries.length() == 1 && w.person("u-phone").entries.length() == 1 && one.kept + other.kept == 0, how + ": nothing goes over yet")
+    other.run().yes()
+    w.must(fn() -> Bool { computer.last() == "done in phone" && phone.last() == "done in computer" }, how)
+    pt_both_there(w, computer, phone, how)
+    debug_assert(computer.shown.contains("moving in") && phone.shown.contains("moving in"), how + ": " + computer.all())
+    // What is one device's alone stays there, both ways.
+    for pair in [(computer, phone, "u-lin"), (phone, computer, "u-phone")] {
+      let (from, to, uid) = pair
+      let mut there = ""
+      for one in to.mine { there = there + one.next.to_json_str() }
+      let st = from.of(uid)
+      for secret in [st.sk_device_sign_b64, st.sk_device_box_b64, st.sk_approval_p256_b64, st.session_token] {
+        debug_assert(secret.length() > 20 && there.index_of(secret) < 0, how + ": the keys of the " + from.name + " stay there")
+      }
+    }
+    let _ = w.until(fn() -> Bool { false }, most=600000L)
+    debug_assert(computer.line == 0 && phone.line == 0 && computer.wake_at == 0L && phone.wake_at == 0L, how + ": both have left the room")
+    debug_assert(computer.last() == "done in phone" && phone.last() == "done in computer", how + ": and still say so")
+    // From then on there is nothing one of them has and the other one does not.
+    shows.run().show()
+    w.must(fn() -> Bool { shows.last() == "code" }, "a code")
+    scans.run().scan(shows.code)
+    w.must(fn() -> Bool { computer.last() == "same person" && phone.last() == "same person" }, how + ", and again")
+  }
+}
+
+test "with chats on both, one no is enough" {
+  for how in ["the other says no", "the first takes it back", "the other does not answer"] {
+    let (w, computer, phone) = pt_two()
+    w.meet(computer, phone)
+    phone.run().yes()
+    w.must(fn() -> Bool { phone.last() == "digits computer" }, "one yes")
+    if how == "the other says no" { computer.run().no() } else if how == "the first takes it back" { phone.run().stop() }
+    let over = fn(p : PtPage) -> Bool { p.shown.contains("said no") || p.shown.contains("lost") || p.last() == "off" }
+    w.must(fn() -> Bool { over(computer) && over(phone) }, how)
+    debug_assert(w.person("u-lin").entries.length() == 1 && w.person("u-phone").entries.length() == 1 && computer.kept + phone.kept == 0, how + ": nothing went over")
+    debug_assert(computer.chats() == "c-0 u-lin, c-1 u-lin, c-2 u-lin" && phone.chats() == "c-0 u-phone, c-8 u-phone", how + ": both are as they were")
+  }
+}
+
+test "a third device gets everybody, whichever of the others it meets" {
+  let (w, computer, phone) = pt_two()
+  let has_all = fn(a : PtPage, b : PtPage) -> Bool { a.last().slice(0, 4) == "done" && b.last().slice(0, 4) == "done" }
+  w.meet(computer, phone)
+  computer.run().yes()
+  phone.run().yes()
+  w.must(fn() -> Bool { has_all(computer, phone) }, "the first two")
+  let other = w.somebody("u-tablet", "")
+  pt_chat(other, "c-9", 4)
+  let tablet = w.page("tablet", false, [other])
+  w.meet(phone, tablet)
+  debug_assert(phone.last() == "ask computer" && tablet.last() == "ask phone", phone.all() + "\n" + tablet.all())
+  tablet.run().yes()
+  phone.run().yes()
+  w.must(fn() -> Bool { has_all(phone, tablet) }, "the phone and the tablet")
+  for uid in ["u-lin", "u-phone", "u-tablet"] { pt_same(w, uid, phone, tablet, "phone and tablet") }
+  debug_assert(tablet.mine[0].next.user_id == "u-tablet" && tablet.chats() == "c-0 u-phone, c-1 u-lin, c-2 u-lin, c-8 u-phone, c-9 u-tablet", tablet.chats())
+  // The computer was told nothing of the tablet yet. It lacks one of the three, and is asked nothing for that.
+  w.meet(tablet, computer)
+  debug_assert(tablet.last() == "ask computer" && computer.last() == "digits computer", tablet.all() + "\n" + computer.all())
+  tablet.run().yes()
+  w.must(fn() -> Bool { computer.last() == "done in computer" && tablet.last() == "done out computer" }, "the tablet and the computer")
+  pt_same(w, "u-tablet", tablet, computer, "tablet and computer")
+  debug_assert(computer.chats() == "c-0 u-lin, c-1 u-lin, c-2 u-lin, c-8 u-phone, c-9 u-tablet", computer.chats())
+  for uid in ["u-lin", "u-phone", "u-tablet"] {
+    debug_assert(w.person(uid).chain().active_devices().length() == 3, uid + " has three devices")
+  }
+}
+
+test "two with nothing to give each other, or with too much, say so" {
+  let w = pt_scene()
+  let lin = w.somebody("u-lin", "Lin")
+  pt_chat(lin, "c-1", 3)
+  let ends = fn(a : PtPage, b : PtPage, what : String) -> Unit {
+    let here = a.shown.length()
+    a.run().show()
+    w.must(fn() -> Bool { a.last() == "code" }, "a code")
+    b.run().scan(a.code)
+    w.must(fn() -> Bool { a.last() == what && b.last() == what }, what)
+    // (a new code would come to the same)
+    let _ = w.until(fn() -> Bool { false }, most=60000L)
+    debug_assert(a.last() == what && a.shown.length() == here + 2 && a.line == 0 && b.line == 0, what + ": " + a.all())
+    for one in w.people { debug_assert(one.entries.length() == 1, what + ": nothing changed") }
+    debug_assert(a.kept + b.kept == 0, what + ": nothing changed")
+  }
+  ends(w.page("new 1", false, []), w.page("new 2", false, []), "none has")
+  ends(w.page("lin here", false, [lin]), w.page("lin there", false, [lin]), "same person")
+  let many = fn(from : Int, to : Int) -> Array[WebState] {
+    let out : Array[WebState] = []
+    for i in from..<to {
+      let one = w.somebody("u-" + i.to_string(), "")
+      pt_chat(one, "c-of-" + i.to_string(), 1)
+      out.push(one)
+    }
+    out
+  }
+  ends(w.page("four of them", false, many(0, 4)), w.page("five of them", false, many(4, 9)), "both have")
+}
+
+// ---- What gets lost ----
+
+test "a line that breaks while the chats go over takes nothing with it" {
+  // Whatever of it one of the two says next, its line breaks right there, or the other one's does.
+  for who in ["computer", "phone", "computer, chats on both", "phone, chats on both"] {
+    let both = who.index_of("both") > 0
+    let mut done = false
+    let mut at = 1
+    while !done {
+      let (w, computer, phone) = if both { pt_two() } else { pt_lin() }
+      if !both { pt_chat(computer.of("u-lin"), "c-3", 60, long=6000) }
+      w.meet(computer, phone)
+      let broken : Array[Int] = []
+      let before = computer.said + phone.said
+      w.on_frame = fn(_p : PtPage, _n : Int) -> Bool {
+        if broken.length() > 0 || computer.said + phone.said - before != at { return true }
+        broken.push(at)
+        w.breaks(if who.index_of("computer") == 0 { computer } else { phone })
+        // (every second time it still got there)
+        at % 2 == 0
+      }
+      phone.run().yes()
+      computer.run().yes()
+      let what = "the line of the " + who + ", breaks at " + at.to_string()
+      w.must(fn() -> Bool { computer.last() == (if both { "done in phone" } else { "done out phone" }) && phone.last() == "done in computer" }, what)
+      if both { pt_both_there(w, computer, phone, what) } else { pt_all_there(w, computer, phone, what) }
+      debug_assert(w.person("u-lin").entries.length() == 2, "and it is on the chain once")
+      if broken.length() == 0 { done = true }
+      at = at + 1
+    }
+    debug_assert(at > 5, "it was tried in the middle of it, too: " + at.to_string())
+  }
+}
+
+test "a line that breaks before the yes comes back, and one that does not is not waited for for ever" {
+  for who in ["computer", "phone"] {
+    let (w, computer, phone) = pt_lin()
+    w.meet(computer, phone)
+    let code = computer.code
+    w.breaks(if who == "computer" { computer } else { phone })
+    let _ = w.until(fn() -> Bool { false }, most=5000L)
+    debug_assert(computer.last() == "ask phone" && phone.last() == "digits computer" && computer.code == code, who + ": they are still asked: " + computer.all())
+    computer.run().yes()
+    w.must(fn() -> Bool { computer.last() == "done out phone" && phone.last() == "done in computer" }, who + ", and yes")
+    pt_all_there(w, computer, phone, who)
+    // For good.
+    let (w, computer, phone) = pt_lin()
+    w.meet(computer, phone)
+    let gone = if who == "computer" { computer } else { phone }
+    gone.online = false
+    w.breaks(gone)
+    let began = w.now
+    w.must(fn() -> Bool { computer.shown.contains("lost") && phone.shown.contains("lost") }, "the " + who + " is gone")
+    debug_assert(w.now - began <= 125000L && w.person("u-lin").entries.length() == 1 && phone.kept == 0, who + ": not for ever")
+  }
+  // One that is away for a moment before anybody is known comes back into the same room.
+  let (w, computer, phone) = pt_lin()
+  computer.run().show()
+  w.must(fn() -> Bool { computer.room != "" }, "a code")
+  let code = computer.code
+  w.breaks(computer)
+  phone.run().scan(code)
+  w.must(fn() -> Bool { computer.last() == "ask phone" && phone.last() == "digits computer" }, "they meet all the same")
+  debug_assert(computer.code == code, "by the same code")
+}
+
+test "what the server does not say, or says twice, puts the device on the chain once" {
+  for how in ["the first question", "the entry", "the answer to it", "every second answer", "somebody was quicker"] {
+    let (w, computer, phone) = pt_lin()
+    w.meet(computer, phone)
+    let asked : Array[String] = []
+    let lin = w.person("u-lin")
+    w.on_ask = fn(p : PtPage, method : String, _path : String) -> PtNet {
+      asked.push(method)
+      if p.name != "computer" { return PtNet::Fine }
+      let n = asked.length()
+      if how == "the first question" && n == 1 { return PtNet::Lost }
+      if how == "the entry" && n == 2 { return PtNet::Lost }
+      if how == "the answer to it" && n == 2 { return PtNet::Unheard }
+      if how == "every second answer" && n % 2 == 1 { return PtNet::Unheard }
+      if how == "somebody was quicker" && n == 2 {
+        let (other, _) = kc_test_device("7f1c1c6e-0c4e-4b0a-9a51-0d6d6f1f0a01", "Tablet", 77, w.now)
+        let st = computer.of("u-lin")
+        let (entry, _) = kc_test_add_device(lin.chain(), st.device_id, must_str(b64u_dec(st.sk_device_sign_b64), "sk"), other, w.now)
+        lin.entries.push(entry)
+      }
+      PtNet::Fine
+    }
+    computer.run().yes()
+    w.must(fn() -> Bool { computer.last() == "done out phone" && phone.last() == "done in computer" }, how)
+    pt_all_there(w, computer, phone, how)
+    debug_assert(lin.entries.length() == (if how == "somebody was quicker" { 3 } else { 2 }), how + ": once")
+  }
+}
+
+test "a server that refuses, or is not there, is not waited for for ever" {
+  for how in ["refuses", "is not there"] {
+    let (w, computer, phone) = pt_lin()
+    w.meet(computer, phone)
+    let code = computer.code
+    w.on_ask = fn(_p : PtPage, method : String, _path : String) -> PtNet {
+      if how == "is not there" { PtNet::Lost } else if method == "POST" { PtNet::Says(403, "{\"error\":{\"code\":\"forbidden\"}}") } else { PtNet::Fine }
+    }
+    let began = w.now
+    computer.run().yes()
+    w.must(fn() -> Bool { computer.shown.contains("unfinished") && phone.last() == "unfinished" }, how)
+    debug_assert(w.now - began < 20000L, how + ": it took " + (w.now - began).to_string())
+    debug_assert(phone.kept == 0 && phone.mine.length() == 0 && w.person("u-lin").entries.length() == 1, how + ": nothing went over")
+    w.must(fn() -> Bool { computer.last() == "code" && computer.code != code }, "a new code")
+  }
+}
+
+test "when one half of it fails, what the other half brought stays, and the next code brings the rest" {
+  for how in ["the phone is not let put the computer on its chain", "the computer cannot keep it", "the phone leaves for good once it has all"] {
+    let (w, computer, phone) = pt_two()
+    w.meet(computer, phone)
+    let code = computer.code
+    if how.index_of("not let") > 0 {
+      w.on_ask = fn(p : PtPage, method : String, path : String) -> PtNet {
+        if p.name == "phone" && method == "POST" && path.index_of("entries") > 0 { PtNet::Says(403, "{\"error\":{\"code\":\"forbidden\"}}") } else { PtNet::Fine }
+      }
+    } else if how.index_of("cannot keep") > 0 {
+      computer.keeps = false
+    } else {
+      w.on_ask = fn(p : PtPage, _method : String, path : String) -> PtNet {
+        // (from its first step towards the phone's chats the computer hears no word of it any more)
+        if p.name == "phone" && path.index_of("entries") > 0 { w.on_frame = fn(p : PtPage, _n : Int) -> Bool { p.name != "phone" } }
+        PtNet::Fine
+      }
+    }
+    computer.run().yes()
+    phone.run().yes()
+    w.must(fn() -> Bool { computer.shown.contains("unfinished") && phone.shown.contains("unfinished") }, how)
+    pt_same(w, "u-lin", computer, phone, how)
+    debug_assert(phone.chats() == "c-0 u-phone, c-1 u-lin, c-2 u-lin, c-8 u-phone" && computer.chats() == "c-0 u-lin, c-1 u-lin, c-2 u-lin", how + ": " + computer.chats() + " | " + phone.chats())
+    // The phone's own chats are nowhere else, whatever its chain says by now. Of Lin's, the computer only knows if it was told.
+    debug_assert(is_on_a_mate(phone.of("u-lin")) && is_on_a_mate(computer.of("u-lin")) == (how.index_of("for good") < 0), how + ": who has Lin's chats")
+    debug_assert(!is_on_a_mate(phone.of("u-phone")), how + ": the phone would be cleared as if they were")
+    // Nobody is told that it is done while it is not.
+    for p in [computer, phone] { for word in p.shown { debug_assert(word.slice(0, 4) != "done", how + ": " + p.all()) } }
+    // The computer has another code up by itself. What it still lacks comes by that one.
+    computer.keeps = true
+    w.on_ask = fn(_p : PtPage, _method : String, _path : String) -> PtNet { PtNet::Fine }
+    w.on_frame = fn(_p : PtPage, _n : Int) -> Bool { true }
+    w.must(fn() -> Bool { computer.last() == "code" && computer.code != code }, how + ": a new code")
+    phone.run().scan(computer.code)
+    w.must(fn() -> Bool { phone.last() == "ask computer" && computer.last() == "digits phone" }, how + ": only the phone has something to give now")
+    phone.run().yes()
+    w.must(fn() -> Bool { computer.last() == "done in phone" && phone.last() == "done out computer" }, how + ", and again")
+    pt_same(w, "u-phone", computer, phone, how)
+    debug_assert(computer.chats() == "c-0 u-lin, c-1 u-lin, c-2 u-lin, c-8 u-phone", how + ": " + computer.chats())
+  }
+}
+
+// ---- Who is not believed ----
+
+test "chats that do not hold on the chain the server has are kept nowhere" {
+  for how in ["an older chain", "another chain", "the giver is gone", "this one is gone", "no such device", "no chain", "the browser does not keep it"] {
+    let (w, computer, phone) = pt_lin()
+    w.meet(computer, phone)
+    let lin = w.person("u-lin")
+    let genesis = lin.entries[0]
+    w.on_ask = fn(p : PtPage, method : String, _path : String) -> PtNet {
+      if p.name != "phone" { return PtNet::Fine }
+      let st = computer.of("u-lin")
+      let sk = must_str(b64u_dec(st.sk_device_sign_b64), "sk")
+      if how == "no such device" && method == "POST" { return PtNet::Says(401, "{}") }
+      if method == "POST" { return PtNet::Fine }
+      if how == "no chain" { return PtNet::Says(404, "{}") }
+      if how == "an older chain" { return PtNet::Says(200, kc_entries_json_body([genesis])) }
+      if how == "another chain" {
+        // As long as the one that was given, with another device in the place of this one.
+        let (other, _) = kc_test_device("7f1c1c6e-0c4e-4b0a-9a51-0d6d6f1f0a02", "Tablet", 78, w.now)
+        let one = must_core(link_core::replay_person_chain([genesis]), "genesis")
+        let (entry, _) = kc_test_add_device(one, st.device_id, sk, other, w.now)
+        return PtNet::Says(200, kc_entries_json_body([genesis, entry]))
+      }
+      if how == "the giver is gone" || how == "this one is gone" {
+        let mine = must_some(lin.entries[1].device, "the phone's entry").device_id
+        let gone = if how == "this one is gone" { mine } else { st.device_id }
+        // (a device is taken off by another one: here by a tablet of theirs)
+        let (tablet, tablet_sk) = kc_test_device("7f1c1c6e-0c4e-4b0a-9a51-0d6d6f1f0a03", "Tablet", 79, w.now)
+        let (added, with_tablet) = kc_test_add_device(lin.chain(), st.device_id, sk, tablet, w.now)
+        let (revoked, _) = kc_test_revoke_device(with_tablet, tablet.device_id, tablet_sk, gone, 80, w.now)
+        return PtNet::Says(200, kc_entries_json_body([genesis, lin.entries[1], added, revoked]))
+      }
+      PtNet::Fine
+    }
+    if how == "the browser does not keep it" { phone.keeps = false }
+    computer.run().yes()
+    w.must(fn() -> Bool { phone.last() == "unfinished" }, how)
+    debug_assert(phone.mine.length() == 0, how + ": it is as it was")
+    debug_assert(phone.kept == (if how == "the browser does not keep it" { 1 } else { 0 }), how + ": nothing was to be kept")
+    // The computer is told so at once, and does not say that they are there.
+    let began = w.now
+    w.must(fn() -> Bool { computer.shown.contains("unfinished") }, how + ", on the computer")
+    debug_assert(!computer.shown.contains("done out phone") && w.now - began <= 1000L, how + ": " + computer.all())
+  }
+}
+
+test "a device that is on the chain with other keys, or was put out, gets nothing" {
+  for how in ["other keys", "put out"] {
+    let (w, computer, phone) = pt_lin()
+    w.meet(computer, phone)
+    let lin = w.person("u-lin")
+    let st = computer.of("u-lin")
+    let sk = must_str(b64u_dec(st.sk_device_sign_b64), "sk")
+    w.on_ask = fn(p : PtPage, method : String, _path : String) -> PtNet {
+      if p.name != "computer" || method != "GET" || lin.entries.length() != 2 { return PtNet::Fine }
+      // It is there, as the computer looks whether it is.
+      let there = must_some(lin.entries[1].device, "the phone's entry")
+      if how == "put out" {
+        let (gone, _) = kc_test_revoke_device(lin.chain(), st.device_id, sk, there.device_id, 80, w.now)
+        lin.entries.push(gone)
+      } else {
+        let (other, _) = kc_test_device(there.device_id, "Phone", 81, w.now)
+        let _ = lin.entries.pop()
+        let (entry, _) = kc_test_add_device(lin.chain(), st.device_id, sk, other, w.now)
+        lin.entries.push(entry)
+      }
+      PtNet::Fine
+    }
+    computer.run().yes()
+    w.must(fn() -> Bool { computer.shown.contains("unfinished") && phone.last() == "unfinished" }, how)
+    debug_assert(phone.mine.length() == 0 && phone.kept == 0 && !computer.shown.contains("done out phone"), how + ": nothing of it is kept")
+    debug_assert(w.heard.join("").length() < 60000, how + ": and nothing was said of the chats")
+  }
+}
+
+test "a device that is not that person any more gives nothing" {
+  let (w, computer, phone) = pt_lin()
+  let mallory = w.somebody("u-mallory", "Mallory")
+  pt_chat(mallory, "c-66", 2)
+  w.meet(computer, phone)
+  computer.mine = [ComesIn::{ at: 0, next: mallory }]
+  computer.run().yes()
+  w.must(fn() -> Bool { phone.last() == "unfinished" }, "it is not Lin's")
+  debug_assert(phone.mine.length() == 0 && phone.kept == 0 && w.person("u-lin").entries.length() == 1 && w.person("u-mallory").entries.length() == 1, "nothing of it is kept")
+}
+
+test "they went into a chat on the phone while the others came: all of them are there" {
+  let (w, computer, phone) = pt_lin()
+  w.meet(computer, phone)
+  let new = w.somebody("u-new", "")
+  pt_chat(new, "c-7", 1)
+  w.on_ask = fn(p : PtPage, _method : String, _path : String) -> PtNet {
+    if p.name == "phone" && p.mine.length() == 0 { p.mine = [ComesIn::{ at: 0, next: new }] }
+    PtNet::Fine
+  }
+  computer.run().yes()
+  w.must(fn() -> Bool { computer.last() == "done out phone" && phone.last() == "done in computer" }, "the chats come")
+  debug_assert(phone.mine[0].next.user_id == "u-new" && phone.chats() == "c-1 u-lin, c-2 u-lin, c-7 u-new", "and none is written over: " + phone.chats())
+}
+
+// ---- The code ----
+
+test "a device that is put out is none of theirs any more, and nothing it knew brings anybody back" {
+  let (w, computer, phone) = pt_lin()
+  debug_assert(!is_on_a_mate(computer.of("u-lin")), "till then the chats are here alone")
+  w.meet(computer, phone)
+  computer.run().yes()
+  w.must(fn() -> Bool { computer.last() == "done out phone" && phone.last() == "done in computer" }, "the chats on both")
+  let gone = phone.of("u-lin").device_id
+  let lin = w.person("u-lin")
+  let (entries, before) = (lin.entries.copy(), lin.chain())
+  // By the other device, and by itself, as it is cleared.
+  for by in [computer, phone] {
+    let what = "put out by the " + by.name
+    lin.entries = entries.copy()
+    let stays = pt_kept(computer.of("u-lin"))
+    debug_assert(is_on_a_mate(stays), what + ": both have them")
+    let entry = must_str(device_revoke_body(by.of("u-lin"), before, gone, fn(n : Int) -> Result[Bytes, String] { Ok(w.random(n)) }, w.now), what)
+    debug_assert(w.serve(by.of("u-lin"), "POST", "/api/v1/me/keychain/entries", entry).0 == 201, what + ": the server takes it")
+    let chain = lin.chain()
+    debug_assert(!is_device_active_on_chain(chain, gone) && is_device_active_on_chain(chain, stays.device_id), what + ": the computer stays")
+    debug_assert(chain.pk_recovery != before.pk_recovery && chain.pk_backup_box != before.pk_backup_box, what + ": and there is another way back")
+    debug_assert(w.serve(phone.of("u-lin"), "POST", "/api/v1/auth/guest/refresh", "{}").0 == 401, what + ": the server lets it in no more")
+    // Told so, the one that stays knows that it has them alone again.
+    let (_, moved_on, active) = must_str(handle_keychain_updated_payload(stays, kc_entries_json_body(lin.entries)), what)
+    debug_assert(moved_on && active && !is_on_a_mate(stays), what + ": they are here alone again")
+  }
+}
+
+test "a code is good for one device, and for a few minutes" {
+  let (w, computer, phone) = pt_lin()
+  computer.run().show()
+  w.must(fn() -> Bool { computer.room != "" }, "a code")
+  let first = computer.code
+  let _ = w.until(fn() -> Bool { false }, most=280000L)
+  debug_assert(computer.code != first && computer.last() == "code" && computer.shown.length() == 1, "it is another one by itself: " + computer.all())
+  phone.run().scan(first)
+  w.must(fn() -> Bool { phone.last() == "taken" }, "the old one leads nowhere")
+  w.settle()
+  debug_assert(phone.shown.join(", ") == "joining, taken" && phone.line == 0, phone.all())
+  // Nobody gets in between the two by a code that was scanned already.
+  phone.run().scan(computer.code)
+  w.must(fn() -> Bool { computer.last() == "ask phone" && phone.last() == "digits computer" }, "the new one does")
+  let used = computer.code
+  let third = w.page("third", true, [])
+  third.run().scan(used)
+  w.must(fn() -> Bool { computer.shown.contains("lost") && computer.last() == "code" }, "somebody else came in: it is over")
+  debug_assert(computer.code != used && w.person("u-lin").entries.length() == 1, "with another code")
+  w.must(fn() -> Bool { third.last() == "taken" }, "the third one gets nothing")
+  w.settle()
+  for bad in ["", "https://monoid.link/pair#", "https://monoid.link/pair#abc", "https://monoid.link/pair#" + used.slice(used.index_of("#") + 1, used.length()) + "A"] {
+    third.run().scan(bad)
+    debug_assert(third.last() == "taken" && third.line == 0, "no code: " + bad)
+  }
+}
+
+test "a code is shown once there is a way to the server" {
+  let (w, computer, phone) = pt_lin()
+  computer.online = false
+  computer.run().show()
+  w.must(fn() -> Bool { computer.last() == "offline" }, "it says that it is offline")
+  let _ = w.until(fn() -> Bool { false }, most=400000L)
+  debug_assert(computer.shown.join(", ") == "code, offline", "once: " + computer.all())
+  computer.online = true
+  w.must(fn() -> Bool { computer.last() == "code" }, "and the code, once it is not")
+  phone.online = false
+  phone.run().scan(computer.code)
+  w.must(fn() -> Bool { phone.last() == "offline" }, "the phone, too")
+  w.settle()
+  debug_assert(phone.line == 0 && phone.wake_at == 0L, "it is scanned again then")
+  phone.online = true
+  phone.run().scan(computer.code)
+  w.must(fn() -> Bool { computer.last() == "ask phone" }, "and works")
+}
+
+test "a page that is left, or closed, has nothing more to say" {
+  let (w, computer, phone) = pt_lin()
+  w.meet(computer, phone)
+  computer.run().yes()
+  w.must(fn() -> Bool { computer.last() == "moving out" }, "on the way")
+  // They look at something else in the meantime: it goes on.
+  computer.run().stop()
+  computer.run().show()
+  w.must(fn() -> Bool { phone.last() == "moving in" }, "on the way on the phone, too")
+  phone.run().stop()
+  phone.run().scan(computer.code)
+  w.must(fn() -> Bool { computer.last() == "done out phone" && phone.last() == "done in computer" }, "it goes on by itself")
+  pt_all_there(w, computer, phone, "left alone")
+  // Another tab has the chats now: this one lets go of the room, whatever it was at.
+  let (w, computer, phone) = pt_lin()
+  w.meet(computer, phone)
+  w.on_frame = fn(p : PtPage, _n : Int) -> Bool {
+    if p.name != "computer" { return true }
+    computer.run().halt()
+    false
+  }
+  computer.run().yes()
+  w.must(fn() -> Bool { computer.last() == "off" && phone.last() == "lost" }, "the other tab")
+  w.settle()
+  debug_assert(computer.line == 0 && computer.wake_at == 0L && phone.mine.length() == 0 && phone.kept == 0, "it is over")
+}
+
+// ---- What is given ----
+
+test "of very many messages the newest chats go over, and the others are read from the server" {
+  let w = pt_scene()
+  let lin = w.somebody("u-lin", "Lin")
+  for i in 0..<12 { pt_chat(lin, "c-" + i.to_string(), 100 - i, long=4000) }
+  let maya = w.somebody("u-maya", "Maya")
+  pt_chat(maya, "c-of-maya", 30)
+  lin.keep_mate(Mate::{ device_id: "a tablet", group: "g-tablet", has: true, phone: true })
+  let all = must_str(bundles_of([maya, lin], lin.root_id_b64), "a bundle for each")
+  let raw = all[1]
+  let both = all[0].length() + raw.length()
+  debug_assert(both <= link_core::pair_parts_most * link_core::pair_part_len - 8192 && both > 1000000, "as much as fits: " + both.to_string())
+  let (whose, maya_first) = must_str(bundle_state(all[0]), "read again")
+  let (given, first) = must_str(bundle_state(raw), "read again")
+  debug_assert(whose.user_id == "u-maya" && !maya_first && whose.messages.length() == 30 && given.user_id == "u-lin" && first, "each apart, and who is first")
+  debug_assert(given.mates.length() == 1 && given.mates[0].device_id == "a tablet" && given.mates[0].has && given.mates[0].phone && given.device_id == "" && given.group == "", "with their other devices, and nothing of this one")
+  debug_assert(given.channels.length() == 12, "every chat is there")
+  let mut whole = 0
+  for ch in given.channels {
+    let mut n = 0
+    for m in given.messages { if m.channel_id == ch.channel_id { n = n + 1 } }
+    let had = must_some(lin.find_channel(ch.channel_id), "a chat of Lin's")
+    if n > 0 {
+      whole = whole + 1
+      debug_assert(n.to_int64() == had.last_seq && ch.last_seq == had.last_seq && ch.last_msg_hash_b64 == had.last_msg_hash_b64, "all of it, and it goes on from there: " + ch.channel_id)
+    } else {
+      // (never the one that was said something in last)
+      debug_assert(ch.channel_id != "c-0" && ch.last_seq == 0L && ch.last_msg_hash_b64 == b64u(zeros(32)), "none of it, and it is read from its beginning: " + ch.channel_id)
+    }
+  }
+  debug_assert(whole >= 3 && whole < 12, "some of them: " + whole.to_string())
+  // What was cut short, or is of another version, is nothing.
+  for bad in [raw.slice(0, raw.length() - 1), raw.slice(0, 1), raw.slice(0, 40), Bytes::new(0), link_core::concat2(Bytes::new(1), raw.slice(1, raw.length()))] {
+    debug_assert(bundle_state(bad) is Err(_), "cut to " + bad.length().to_string())
+  }
+}
