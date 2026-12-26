@@ -677,6 +677,65 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert(await visible("#new-chat"));
   });
 
+  await t.test("even a blank invitation explains who can read the chat before joining", async () => {
+    for (const [width, lang] of [[320, "zh"], [390, "zh-TW"], [1280, "en"], [320, "ja"], [390, "ko"]]) {
+      await mount({ width, lang, joining: true });
+      await emit("LinkOpened", { channel_id: "b", name: "", task: "", ai: "" });
+      await run("chat.ready()");
+      assert(await visible("#offer #join-note"));
+      const note = await read("document.getElementById('join-note').innerText");
+      assert.match(note, /AI/);
+      if (lang === "zh") assert.match(note, /不用注册.*直接回复.*双方和加入的 AI/);
+      assert.equal((await speech("#dialog-body button.primary"))[1], note);
+      assert(await read("document.querySelector('#dialog-body button.primary').getBoundingClientRect().bottom <= innerHeight"));
+      assert.deepEqual(await commands("EnterByLink"), []);
+      assert.deepEqual(await commands("BringMyAi"), []);
+    }
+  });
+
+  await t.test("the preview belongs to the link even if its first send is discarded", async () => {
+    await mount({ width: 390 });
+    await run("chat.ready()");
+    await type("<b>first</b>");
+    await enter();
+    const [[, request]] = await commands("StartChatLinkOnly");
+    await emit("HydrateChannel", channel("old"));
+    await emit("RoomTask", "old", "<b>first</b>");
+    await emit("LinkReadyFor", request, "old", "link");
+    const [[, id]] = await commands("SendMessage");
+    await emit("MessageSendResult", id, "old", false, false, "failed");
+    await tap(".msg-actions button");
+    assert(!await visible(".msg-actions"));
+    assert(await visible("#chat-help summary"));
+    const expanded = () => read("document.querySelector('#chat-help details').open");
+    assert.equal(await expanded(), false);
+    await tap("#chat-help summary");
+    assert.equal(await expanded(), true);
+    const preview = () => read("document.querySelector('#chat-help details p').innerText");
+    assert.equal(await preview(), "<b>first</b>");
+    await emit("HydrateLink", myAI);
+    assert.equal(await expanded(), true);
+    assert.equal(await preview(), "<b>first</b>");
+    await emit("HydrateChannel", channel("old", "peer"));
+    assert(!await visible("#chat-help details"));
+  });
+
+  await t.test("an ended chat opens a separate draft without sending or copying", async () => {
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      await resume();
+      await tap("#ime");
+      await type("for this chat only");
+      await emit("HydrateChannel", { ...channel("old", "peer"), can_send: false, over: { t: "Over" } });
+      assert.equal(await read("document.querySelector('#chat-help button').innerText"), "新聊天");
+      await tap("#chat-help button");
+      assert(await visible("#invite"));
+      assert.deepEqual(await read("[editor.value, copied]"), ["", []]);
+      assert.deepEqual(await commands("StartChatLinkOnly"), []);
+      assert.deepEqual(await commands("SendMessage"), []);
+    }
+  });
+
   await t.test("an invitation never takes the first editor's text", async () => {
     await mount({ width: 390, joining: true });
     await type("mine");
@@ -859,7 +918,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
         return [x, y, width, height, invitation === button, caption === button.querySelector("span").firstChild];
       })()`);
       const initial = await rect();
-      assert.equal(await read("editor.placeholder"), "也可以先说说要做什么");
+      assert.equal(await read("editor.placeholder"), "先发一句，邀请里可预览");
       assert.equal(await read("invitation.querySelector('svg').getBoundingClientRect().width > 0"), width >= 768);
       assert.equal(await read("caption.data"), width < 768 ? "邀请对方" : "先邀请对方");
       assert.deepEqual(await speech("#invite"), [await read("caption.data"), "复制链接给对方"]);
