@@ -63,6 +63,63 @@ test("the fill, tail and selection follow the longest line after wrapping and re
   await check(".msg-dialog", 320);
 });
 
+test("a wide AI table keeps dates and amounts together and scrolls inside the message", async t => {
+  const { open, read, frame, cdp } = await browser(t);
+  await open(390);
+  const body = [
+    "| 账期 | 我们 | 你们 | 差 | 说明 |",
+    "| --- | --- | --- | --- | --- |",
+    "| 2026-10 | 291,300 | 291,300 | 0 | 一致 |",
+    "| 23:12:07 | 420 | 420 | 0 | 已核对 |",
+    "| 2026-11 | 320,040 | 318,440 | 1,600 | 两笔退款跨月，按 UTC 归到 11 月 |",
+  ].join("\n");
+  await read(`(async () => {
+    const { mountMessages } = await import("/messages.mjs");
+    const root = document.querySelector("#messages");
+    document.querySelector("#sample").hidden = true;
+    root.hidden = false;
+    document.documentElement.lang = "zh";
+    const view = mountMessages({ root, lang: "zh", send: () => true, copy: async () => true });
+    view.show({ id: "room", me: "Lin", peer: "Maya", messages: [{
+      seq: "1", row: "0", author: "Maya", sent_at_ms: "10", mine: false, agent: true,
+      note: { t: "Said", text: "" }, shown_body: ${JSON.stringify(body)},
+    }] });
+  })()`);
+  for (const [width, font] of [[390, ""], [320, ""], [320, "monospace"], [1280, ""]]) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: width < 768, deviceScaleFactor: 3 });
+    await frame();
+    await frame();
+    const result = await read(`(() => {
+      const wrap = document.querySelector(".msg-table");
+      const lines = cell => {
+        const range = new Range();
+        range.selectNodeContents(cell);
+        return range.getClientRects().length;
+      };
+      const cells = [...wrap.querySelectorAll("td:not(:last-child)")];
+      const heads = [...wrap.querySelectorAll("th")];
+      // Include wide digits even on hosts with a narrow default font.
+      wrap.style.fontFamily = ${JSON.stringify(font)};
+      wrap.scrollLeft = 0;
+      const edge = cells.at(-1).getBoundingClientRect().right - wrap.getBoundingClientRect().right;
+      wrap.scrollLeft = wrap.scrollWidth;
+      return {
+        edge, split: cells.filter(c => lines(c) !== 1).map(c => c.textContent),
+        scroll: wrap.scrollLeft, page: document.documentElement.scrollWidth,
+        aligned: heads.every(c => getComputedStyle(c).textAlign === "start"),
+        note: lines(wrap.querySelector("tr:last-child td:last-child")),
+      };
+    })()`);
+    assert.deepEqual(result.split, [], String(width));
+    assert(result.edge <= 1, `${width} ${font || "system"}: difference column clipped by ${result.edge}px before a swipe`);
+    assert(result.aligned && result.note <= 3);
+    if (width === 1280) assert.equal(result.note, 1);
+    assert.equal(result.page, width);
+    if (width < 768) assert(result.scroll > 0);
+    else assert.equal(result.scroll, 0);
+  }
+});
+
 test("a side remark points to its place even when only AI replies are in view", async t => {
   const { open, read, frame, tap, cdp } = await browser(t);
   await open(1280);
