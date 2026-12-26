@@ -314,6 +314,7 @@ function handleTabTakenOver() {
   cancelAdmitRetry();
   cancelArmedCopy();
   settlePendingManualCopy(false);
+  sayNews(0);
   postBridge({ t: "tab_taken_over" });
   if (tabLockEl) {
     tabLockEl.classList.add("show");
@@ -804,6 +805,7 @@ function showStoreCorrupt(msg) {
   cancelAdmitRetry();
   cancelArmedCopy();
   settlePendingManualCopy(false);
+  sayNews(0);
   if (!bootEl) return;
   bootEl.classList.remove("out");
   resetStoreCorruptView(msg || i18n.storeErrBody);
@@ -838,6 +840,14 @@ function cancelAdmitRetry() {
   }
 }
 
+// What came while nobody was looking stands in the tab's title, as a number and nothing more: a browser keeps titles in
+// its history, and carries that to a person's other machines.
+let news = 0;
+function sayNews(n) {
+  news = n;
+  D.title = n > 0 ? `(${n}) monoid.link` : "monoid.link";
+}
+
 // Wake WS immediately on mobile unlock / return to tab / reconnect.
 let wasHidden = D.visibilityState === "hidden";
 function wakeRealtime() {
@@ -849,6 +859,7 @@ D.addEventListener("visibilitychange", () => {
     wasHidden = true;
   } else if (wasHidden) {
     wasHidden = false;
+    if (news > 0) sayNews(0);
     wakeRealtime();
   }
 });
@@ -977,6 +988,10 @@ function handleWebOp(kind, arg) {
       const reqId = Number(raw) | 0;
       if (reqId > 0) cancelHttpTimer(reqId);
     }
+    return;
+  }
+  if (kind === "news") {
+    if (tabOwned && !bootStoreFailed && D.visibilityState === "hidden") sayNews(news + 1);
     return;
   }
   if (kind === "request_persist") {
