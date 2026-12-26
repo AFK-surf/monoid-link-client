@@ -526,8 +526,8 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert.equal(await read("document.querySelector('#offer summary').innerText"), "<b>work</b>");
     await tap("#dialog-body button.primary");
     await emit("HydrateChannel", channel("b", "peer"));
-    await emit("SelectChannel", "b");
-    assert.deepEqual(await commands("EnterByLink"), [[]]);
+    const [[request]] = await commands("EnterByLink");
+    await emit("LinkPreview", request, { t: "SelectChannel", a: ["b"] });
     assert.deepEqual(await commands("SendMessage"), []);
     assert.equal(await read("editor.value"), "");
     await newDraft(true);
@@ -554,9 +554,73 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert.equal((await speech("#dialog-body button.primary"))[0], action);
       await enter();
       await enter();
-      assert.deepEqual(await commands("EnterByLink"), [[]]);
+      assert.equal((await commands("EnterByLink")).length, 1);
       assert.deepEqual(await commands("SendMessage"), []);
     }
+  });
+
+  await t.test("only the answer to this try to join counts, and a failed one can be tried again", async () => {
+    await mount({ width: 390, joining: true });
+    await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "", ai: "" });
+    await run("chat.ready()");
+    const button = () => read(`(b => [b.innerText, b.disabled, b === document.activeElement])(
+      document.querySelector("#dialog-body button.primary"))`);
+    const hints = () => read('[...document.querySelectorAll("#offer .hint")].map(p => p.textContent)');
+    const answer = (request, t, ...a) => emit("LinkPreview", request, { t, a });
+    await enter();
+    const [[first]] = await commands("EnterByLink");
+    assert.deepEqual((await button()).slice(0, 2), ["正在进去…", true]);
+    await answer(first, "StatusNotice", "offline");
+    assert.deepEqual(await button(), ["再试一次", false, true]);
+    assert.deepEqual(await hints(), ["offline"]);
+
+    await enter();
+    const [, [second]] = await commands("EnterByLink");
+    assert.deepEqual((await button()).slice(0, 2), ["正在进去…", true]);
+    assert.deepEqual(await hints(), []);
+    // The first try has had its answer.
+    await answer(first, "LinkOpenFailed", { t: "Expired", text: "expired" });
+    assert.deepEqual((await button()).slice(0, 2), ["正在进去…", true]);
+    await emit("HydrateChannel", channel("b", "peer"));
+    await answer(second, "SelectChannel", "b");
+    assert.equal(await read('document.querySelector("#chat-dialog").open'), false);
+    assert.deepEqual((await commands("ChatUp")).at(-1), ["b"]);
+  });
+
+  await t.test("a notice about something else is no answer to a try to join", async () => {
+    for (const refused of [false, true]) {
+      await mount({ width: 390, joining: true });
+      await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "", ai: "" });
+      await run("chat.ready()");
+      await enter();
+      const [[request]] = await commands("EnterByLink");
+      if (refused) {
+        await emit("LinkPreview", request, { t: "LinkOpenFailed", a: [{ t: "Used", text: "used" }] });
+        await emit("StatusNotice", "not saved");
+        assert.equal(await read('document.querySelector("#dialog-title").innerText'), "used");
+        continue;
+      }
+      await emit("StatusNotice", "not saved");
+      assert.deepEqual(await read(`(b => [b.innerText, b.disabled])(
+        document.querySelector("#dialog-body button.primary"))`), ["正在进去…", true]);
+      assert(!await visible("#offer .hint"));
+      await enter();
+      assert.equal((await commands("EnterByLink")).length, 1);
+      await emit("HydrateChannel", channel("b", "peer"));
+      await emit("LinkPreview", request, { t: "SelectChannel", a: ["b"] });
+      assert.equal(await read('document.querySelector("#chat-dialog").open'), false);
+    }
+  });
+
+  await t.test("a link that lets nobody in says so instead of offering another try", async () => {
+    await mount({ width: 390, joining: true });
+    await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "", ai: "" });
+    await run("chat.ready()");
+    await enter();
+    const [[request]] = await commands("EnterByLink");
+    await emit("LinkPreview", request, { t: "LinkOpenFailed", a: [{ t: "Used", text: "used" }] });
+    assert.equal(await read('document.querySelector("#dialog-title").innerText'), "used");
+    assert(!await visible("#offer"));
   });
 
   await t.test("candidate confirmation and a lock leave the composer alone", async () => {

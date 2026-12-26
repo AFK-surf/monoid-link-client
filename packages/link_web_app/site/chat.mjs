@@ -1080,7 +1080,9 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       if (from !== state.from || enter.disabled) return;
       enter.disabled = true;
       enter.textContent = w.joining;
-      if (!command("EnterByLink")) enter.disabled = false;
+      offer.querySelector(".hint")?.remove();
+      state.preview = ++state.seq;
+      if (!command("EnterByLink", state.preview)) enter.disabled = false;
     }, "primary");
     enter.append(submit.firstElementChild.cloneNode(true), w.joinAction);
     state.enter = enter;
@@ -1113,8 +1115,6 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       const r = get(step.a[0]);
       r.words = r.aiWait = null;
       r.aiError = "";
-    } else if (step.t === "Failed" || step.t === "NotReady") {
-      if (state.joining && state.from) invitationPage(state.from);
     }
   }
 
@@ -1243,7 +1243,14 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         break;
       }
       case "LinkPreview":
-        if (x === state.preview) { state.preview = 0; receive(y); }
+        if (x !== state.preview) return;
+        state.preview = 0;
+        if (y.t !== "StatusNotice" || !state.enter?.disabled) return receive(y);
+        // Only the answer to this try offers another one.
+        state.enter.disabled = false;
+        state.enter.textContent = w.tryAgain;
+        state.enter.focus({ preventScroll: true });
+        byId("offer").append(element("p", y.a[0], "hint"));
         return;
       case "LinkOpened":
         if (state.mode === "ready") invitationPage(x);
@@ -1254,7 +1261,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         if (state.from && byId("offer")) byId("offer").setAttribute("aria-description", state.guest ? w.guest : "");
         break;
       case "LinkOpenFailed":
-        state.from = null;
+        state.from = state.enter = null;
         state.joining = true;
         state.linkError = x.text || w.bad;
         if (state.mode === "ready") panel(state.linkError, element("p", w.retryLink));
@@ -1318,11 +1325,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       case "StatusNotice":
         if (!x || state.mode === "blocked") return;
         if (state.joining && !state.from && !state.linkError) panel(w.bad, element("p", x));
-        else if (state.joining && state.enter?.disabled) {
-          state.enter.disabled = false;
-          state.enter.textContent = w.tryAgain;
-          byId("offer").append(element("p", x, "hint"));
-        } else tell(x);
+        else tell(x);
         break;
       default: return;
     }
