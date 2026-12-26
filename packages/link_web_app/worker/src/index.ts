@@ -38,6 +38,10 @@ const ALLOWED_API_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "H
 const HASHED_ASSET_RE = /^\/assets\/[0-9a-f]{12,}\/[^/]+$/;
 const CLI_FILE_RE = /^\/cli\/v\d+\.\d+\.\d+\/(?:monoid-link-[a-z0-9-]+(?:\.exe)?|SHA256SUMS)$/;
 const INSTALL_FILE_RE = /^\/install\.(?:sh|ps1)$/;
+const PAGE_HEADERS = [
+  ["Cache-Control", "public, max-age=0, must-revalidate, no-transform"],
+  ["Vary", "Accept-Encoding"],
+] as const;
 
 function contentTypeForAsset(pathname: string): string | null {
   if (pathname.endsWith(".wasm")) return "application/wasm";
@@ -221,6 +225,22 @@ export default {
       ]);
     }
 
+    // Use the browser's original encoding list if the edge rewrote the header.
+    // Keep conditional requests so a return visit can still cost no body at all.
+    const page = pathname === "/" ? "/index.html.br" : pathname === "/join" ? "/join.html.br" : null;
+    const cf = (request as Request & { cf?: { clientAcceptEncoding?: string | null } }).cf;
+    if (page && !request.headers.has("range") &&
+        acceptsBrotli(cf?.clientAcceptEncoding ?? request.headers.get("accept-encoding"))) {
+      const packed = await env.ASSETS.fetch(new Request(url.origin + page, request));
+      if (packed.status === 200 || packed.status === 304) {
+        return withSecurityHeaders(packed, [
+          ...PAGE_HEADERS,
+          ["Content-Type", "text/html; charset=utf-8"],
+          ["Content-Encoding", "br"],
+        ]);
+      }
+    }
+
     // `/join` is served directly from static `join.html` (generated alongside `index.html`).
     const assetResp = await env.ASSETS.fetch(request);
     const isHtml =
@@ -232,7 +252,7 @@ export default {
     // from running, but the page is to have nothing in it that was not built.
     return withSecurityHeaders(
       assetResp,
-      isHtml ? [["Cache-Control", "public, max-age=0, must-revalidate, no-transform"]] : undefined,
+      isHtml ? PAGE_HEADERS : undefined,
     );
   },
 };
