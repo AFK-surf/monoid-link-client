@@ -89,15 +89,26 @@ async function chat(t) {
     await deliverFirst(request, "first");
   }
 
+  async function newDraft(fromList) {
+    if (!fromList) {
+      assert(await visible("#new-chat"));
+      return tap("#new-chat");
+    }
+    assert(!await visible("#new-chat"));
+    await tap("#history", null, 8, true);
+    assert.deepEqual(await speech("#list-new"), ["新聊天", undefined]);
+    await tap("#list-new", null, 8, true);
+  }
+
   return {
-    back, read, frame, tap, key, type, cdp, enter, commands, visible, run, event, emit,
+    back, read, frame, tap, key, type, cdp, enter, commands, visible, run, event, emit, newDraft,
     say, mount, resume, made, deliverFirst, speech, firstMessage,
   };
 }
 
 test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
-  const { back, read, tap, key, type, cdp, enter, commands, visible, run,
-    event, emit, mount, resume, made, deliverFirst, speech } = await chat(t);
+  const { back, read, frame, tap, key, type, cdp, enter, commands, visible, run,
+    event, emit, mount, resume, made, deliverFirst, speech, newDraft } = await chat(t);
 
   await t.test("a first join confirmed after startup resumes only on an empty page", async () => {
     for (const width of [390, 1280]) {
@@ -168,6 +179,26 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert.match(await read("document.querySelector('#messages').innerText"), /private/);
   });
 
+  await t.test("landscape phones keep New chat in the list and the same size desktop keeps the shortcut", async () => {
+    await mount({ width: 844 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 844, height: 390, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await resume();
+      await type("old draft");
+      await newDraft(true);
+      assert.equal(await read("editor.value"), "");
+      await tap("#history", null, 8, true);
+      await tap("#rooms button", null, 8, true);
+      assert.equal(await read("editor.value"), "old draft");
+      assert.deepEqual(await commands("SendMessage"), []);
+    } finally {
+      await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+    await frame();
+    assert(await visible("#new-chat"));
+  });
+
   await t.test("an invitation never takes the first editor's text", async () => {
     await mount({ width: 390, joining: true });
     await type("mine");
@@ -180,7 +211,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert.deepEqual(await commands("EnterByLink"), [[]]);
     assert.deepEqual(await commands("SendMessage"), []);
     assert.equal(await read("editor.value"), "");
-    await tap("#new-chat");
+    await newDraft(true);
     assert.equal(await read("editor.value"), "mine");
   });
 
@@ -821,7 +852,7 @@ test("live arrivals follow the bottom through editor and viewport changes until 
 });
 
 test("native chat: navigation and reading position", { timeout: 60000 }, async t => {
-  const { back, read, frame, tap, commands, visible, run, emit, say, mount, resume } = await chat(t);
+  const { back, read, frame, tap, commands, visible, run, emit, say, mount, resume, newDraft } = await chat(t);
 
   for (const width of [390, 999]) {
     await t.test("pick one of two identical remarks by sequence at " + width, async () => {
@@ -886,7 +917,7 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
       await say("6", 5, true);
       await say("7", 6, true);
       assert.deepEqual(await seqs(), ["1", "2", "4", "5", "7"]);
-      await tap("#new-chat");
+      await newDraft(width === 390);
       await tap("#history");
       await tap("#rooms button");
       assert.deepEqual(await seqs(), ["1", "2", "4", "5", "7"]);
@@ -978,7 +1009,7 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
         ["Maya", "Maya 31", false], ["Lin", "Lin 18", false],
         ["Maya", "Maya 31", true], ["Lin", "Lin 18", true],
       ]) {
-        if (fresh) await tap("#new-chat");
+        if (fresh) await newDraft(width === 390);
         await choose(name);
         const y = await at(label);
         assert(Math.abs(y - 40) <= 1, label + " at " + y + " on " + width + " via draft " + fresh);
