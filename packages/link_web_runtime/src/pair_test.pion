@@ -29,6 +29,10 @@ struct PtPage {
   mut keeps : Bool
   mut kept : Int
   mut as_it_keeps : () -> Unit
+  /// Whoever it is first, as that was kept last.
+  mut saved : WebState
+  /// Its page is closed: what the server is asked by then gets there, and nobody hears the answer.
+  mut closed : Bool
 }
 
 /// What becomes of something the server is asked.
@@ -144,7 +148,9 @@ fn PtScene::page(self : PtScene, name : String, phone : Bool, mine : Array[WebSt
   let p = PtPage::{
     name, phone, mine: here, pair: None, shown: [], code: "", digits: "", logs: [], wake_at: 0L, line: 0, room: "", shows: false, said: 0,
     online: true, keeps: true, kept: 0, as_it_keeps: fn() -> Unit { () },
+    saved: if mine.length() > 0 { pt_kept(mine[0]) } else { WebState::empty() }, closed: false,
   }
+  let save = fn(uid : String) -> Unit { if p.mine[0].next.user_id == uid { p.saved = pt_kept(p.of(uid)) } }
   p.pair = Some(Pair::new(PairIo::{
     join: fn(room : String, shows : Bool) -> Unit { self.join(p, room, shows) },
     leave: fn() -> Unit { self.leave(p) },
@@ -174,6 +180,10 @@ fn PtScene::page(self : PtScene, name : String, phone : Bool, mine : Array[WebSt
       let who = match by { PairAs::Mine(uid) => p.of(uid); PairAs::New(st) => st }
       self.on_way.push(fn() -> Unit {
         if !p.online { return then(0, "") }
+        if p.closed {
+          let _ = self.serve(who, method, path, body)
+          return ()
+        }
         match (self.on_ask)(p, method, path) {
           PtNet::Fine => {
             let (status, answer) = self.serve(who, method, path, body)
@@ -188,14 +198,21 @@ fn PtScene::page(self : PtScene, name : String, phone : Bool, mine : Array[WebSt
         }
       })
     },
-    own_chain: fn(uid : String, chain : link_core::PersonChainState, _moved_on : Bool) -> Unit {
+    own_chain: fn(uid : String, chain : link_core::PersonChainState, moved_on : Bool) -> Unit {
       debug_assert(p.of(uid).keychain_head_seq == chain.head_seq, "it is kept as it was told")
+      if moved_on { save(uid) }
     },
-    met: fn(uid : String, group : String, mate : Mate) -> Unit {
+    met: fn(uid : String, group : String, mate : Mate, stays : Bool) -> Unit {
       p.of(uid).group = group
       p.of(uid).keep_mate(mate)
+      p.of(uid).goes_out(mate.device_id, !stays)
+      save(uid)
     },
-    put_out: fn(uid : String, device_id : String) -> Unit { self.put_out(p, uid, device_id) },
+    put_out: fn(uid : String, device_id : String) -> Unit {
+      p.of(uid).goes_out(device_id, true)
+      save(uid)
+      self.put_out(p, uid, device_id)
+    },
     move_in: fn(given : Array[WebState], then : (Bool) -> Unit) -> Unit {
       p.kept = p.kept + 1
       (p.as_it_keeps)()
@@ -209,21 +226,38 @@ fn PtScene::page(self : PtScene, name : String, phone : Bool, mine : Array[WebSt
   p
 }
 
-/// The device goes off the chain again, as the page does it (`put_out_device`).
+/// The device goes off the chain again, as the page does it (`put_out_due`).
 fn PtScene::put_out(self : PtScene, p : PtPage, uid : String, device_id : String) -> Unit {
   let st = p.of(uid)
+  let is_out = fn() -> Unit {
+    st.goes_out(device_id, false)
+    st.forget_mate(device_id)
+  }
   (p.run().io.ask)(PairAs::Mine(uid), "GET", "/api/v1/users/" + uid + "/keychain", "", true, fn(status : Int, body : String) -> Unit {
     if status != 200 { return () }
     let (chain, _, _) = must_str(handle_keychain_updated_payload(st, body), "their chain")
-    if !is_device_active_on_chain(chain, device_id) { return st.forget_mate(device_id) }
+    if !is_device_active_on_chain(chain, device_id) { return is_out() }
     let entry = must_str(device_revoke_body(st, chain, device_id, fn(n : Int) -> Result[Bytes, String] { Ok(self.random(n)) }, self.now), "a device that goes")
     (p.run().io.ask)(PairAs::Mine(uid), "POST", "/api/v1/me/keychain/entries", entry, true, fn(status : Int, _body : String) -> Unit {
       if status == 201 {
         let _ = must_str(handle_keychain_updated_payload(st, chain_with(st, entry)), "their chain, with that at its end")
-        st.forget_mate(device_id)
+        is_out()
       }
     })
   })
+}
+
+/// The page of `p` is closed, and opened again: it goes on with what was kept, and first of all with who is to go.
+fn PtScene::opened_again(self : PtScene, p : PtPage) -> PtPage {
+  self.tell_other(p, false)
+  p.closed = true
+  p.wake_at = 0L
+  p.line = 0
+  p.room = ""
+  keep_if(self.pages, fn(o : PtPage) -> Bool { !o.closed })
+  let next = self.page(p.name, p.phone, [p.saved])
+  for id in p.saved.putting_out.copy() { self.put_out(next, p.saved.user_id, id) }
+  next
 }
 
 // ---- The room ----
@@ -776,7 +810,7 @@ test "a line that breaks before the yes comes back, and one that does not is not
     gone.online = false
     w.breaks(gone)
     let began = w.now
-    w.must(fn() -> Bool { computer.shown.contains("said no") && phone.shown.contains("said no") }, "the " + who + " is gone")
+    w.must(fn() -> Bool { computer.shown.contains("lost") && phone.shown.contains("lost") }, "the " + who + " is gone, and nobody said no")
     debug_assert(w.now - began <= 125000L && w.person("u-lin").entries.length() == 1 && phone.kept == 0, who + ": not for ever")
   }
   // One that is away for a moment before anybody is known comes back into the same room.
@@ -915,6 +949,44 @@ test "a device that gets nothing after all goes off the chain it was put on" {
     let there = lin.entries.length() + w.person("u-maya").entries.length()
     debug_assert(there == 4, how + ": it was there, and went: " + there.to_string() + " " + computer.all())
   }
+}
+
+/// The page of the computer is closed, and opened again: what comes of the phone, which was being put on Lin's chain.
+fn pt_closed(w : PtScene, computer : PtPage, phone : PtPage, how : String) -> String {
+  let whole = computer.run().whole
+  let next = w.opened_again(computer)
+  let _ = w.until(fn() -> Bool { false }, most=200000L)
+  let (st, lin) = (next.of("u-lin"), w.person("u-lin"))
+  let there = lin.chain().active_devices().length()
+  debug_assert(st.putting_out.length() == 0 && st.keychain_head_seq == lin.chain().head_seq, how + ": nobody is left who is to go")
+  debug_assert(there == (if whole { 2 } else { 1 }) && st.mates.length() == there - 1, how + ": it stays once it may have all of it, and not before: " + there.to_string())
+  if phone.mine.length() == 1 { "has it" } else if whole { "lost it" } else if lin.entries.length() == 3 { "went" } else { "never came" }
+}
+
+test "a page that is closed in the middle of it takes the other device off the chain again when it is opened" {
+  let what : Map[String, Int] = Map::new()
+  let mut n = 0
+  while true {
+    let (w, computer, phone) = pt_lin()
+    w.meet(computer, phone)
+    yes(phone, computer)
+    // So much of it is done.
+    let end = w.at + n
+    if !w.until(fn() -> Bool { w.at >= end }) || computer.last() == "done out phone" { break }
+    let came = pt_closed(w, computer, phone, "closed after " + n.to_string())
+    what.set(came, what.get(came).unwrap_or(0) + 1)
+    n = n + 1
+  }
+  let times = fn(came : String) -> Int { what.get(came).unwrap_or(0) }
+  // (what is lost with the page is the last word of it, while that is on its way)
+  debug_assert(times("never came") > 0 && times("went") > 1 && times("has it") > 1 && times("lost it") < 2, n.to_string() + " times: " + times("went").to_string() + " " + times("lost it").to_string())
+  // With some of it there already, and more to come.
+  let (w, computer, phone) = pt_lin()
+  pt_chat(computer.of("u-lin"), "c-3", 40, long=20000)
+  w.meet(computer, phone)
+  yes(phone, computer)
+  w.must(fn() -> Bool { computer.run().heard > 1 }, "some of it")
+  debug_assert(computer.run().went && !computer.run().whole && pt_closed(w, computer, phone, "with some of it there") == "went", "it kept nothing of it: " + phone.all())
 }
 
 test "a device that can keep nothing of what it got goes off the chain, too" {
@@ -1221,7 +1293,7 @@ test "a code is good for one device, and for a few minutes" {
   let used = computer.code
   let third = w.page("third", true, [])
   third.run().scan(used)
-  w.must(fn() -> Bool { computer.shown.contains("said no") && computer.last() == "code" }, "somebody else came in: it is over")
+  w.must(fn() -> Bool { computer.shown.contains("lost") && computer.last() == "code" }, "somebody else came in: it is over")
   debug_assert(computer.code != used && w.person("u-lin").entries.length() == 1, "with another code")
   w.must(fn() -> Bool { third.last() == "taken" }, "the third one gets nothing")
   w.settle()
@@ -1271,7 +1343,7 @@ test "a page that is left, or closed, has nothing more to say" {
     false
   }
   yes(phone, computer)
-  w.must(fn() -> Bool { computer.last() == "off" && phone.last() == "said no" }, "the other tab")
+  w.must(fn() -> Bool { computer.last() == "off" && phone.last() == "lost" }, "the other tab")
   w.settle()
   debug_assert(computer.line == 0 && computer.wake_at == 0L && phone.mine.length() == 0 && phone.kept == 0, "it is over")
 }
@@ -1292,6 +1364,13 @@ test "nobody is signed out for good whose chats were not left, with no other dev
   w.settle()
   debug_assert(word(phone.of("u-lin"), true) == "signs out", "it is off their chain")
   debug_assert(word(lin, true) == "goes off", "the computer was not told yet")
+  // One that is to go itself is not counted on.
+  let id = lin.mates[0].device_id
+  lin.goes_out(id, true)
+  debug_assert(word(lin, true) == "not yet" && word(lin, false) == "signs out" && !is_on_a_mate(lin), "nobody knows how long it is there")
+  debug_assert(pt_kept(lin).putting_out == [id] && to_give(lin, []).putting_out.length() == 0, "it is to go off by whoever put it on the list")
+  lin.goes_out(id, false)
+  debug_assert(word(lin, true) == "goes off" && is_on_a_mate(lin) && pt_kept(lin).putting_out.length() == 0, "or not, after all")
   let _ = must_str(handle_keychain_updated_payload(lin, kc_entries_json_body(w.person("u-lin").entries)), "their chain")
   debug_assert(word(lin, true) == "not yet" && word(lin, false) == "signs out", "nobody else has the chats now: they are left first")
 }

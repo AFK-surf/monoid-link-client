@@ -36,6 +36,18 @@ struct WebPage {
   mut moving_in : Option[MovesIn]
   /// What the page was told last (`Ev::KeptElsewhere`).
   mut elsewhere : Bool
+  /// They said that this device is to be cleared, and were told then that their chats stay on another one: what they said yes
+  /// to. That holds however often they try it again, till they are told something else.
+  mut cleared_as_elsewhere : Bool
+}
+
+fn WebPage::new(emit : (link_ui::Ev) -> Unit, dispatch : (String) -> Unit) -> WebPage {
+  WebPage::{
+    emit, dispatch, tab_locked: false, store_corrupt: false, boot_store_done: false, boot_hash_done: false,
+    pending_clear_notify: false, active_clear_in_flight: false, pending_boot_cmds: [], looked_at: false, on_phone: false,
+    device_name: "",
+    pair: None, pair_line: pair_lines_from, moving_in: None, elsewhere: false, cleared_as_elsewhere: false,
+  }
 }
 
 /// Somebody this device is about to be: in the place `at`, whoever is there now, or as one more.
@@ -271,11 +283,12 @@ fn pair_of(page : WebPage) -> Pair {
             None => ()
           }
         },
-        met: fn(user_id : String, group : String, mate : Mate) -> Unit {
+        met: fn(user_id : String, group : String, mate : Mate, stays : Bool) -> Unit {
           match self_of_user(user_id) {
             Some(r) => {
               r.state.group = group
               r.state.keep_mate(mate)
+              r.state.goes_out(mate.device_id, !stays)
               save_state(r)
               tell_kept_elsewhere(page)
             }
@@ -284,13 +297,13 @@ fn pair_of(page : WebPage) -> Pair {
         },
         put_out: fn(user_id : String, device_id : String) -> Unit {
           match self_of_user(user_id) {
-            Some(r) if !page.tab_locked && !page.store_corrupt => put_out_device(r, device_id, fn(st : Int, _body : String) -> Unit {
-              if parse_http_status_ok(st) {
-                r.state.forget_mate(device_id)
-                save_state(r)
-              }
-            })
-            _ => ()
+            Some(r) => {
+              r.state.goes_out(device_id, true)
+              save_state(r)
+              tell_kept_elsewhere(page)
+              put_out_due(r)
+            }
+            None => ()
           }
         },
         move_in: fn(given : Array[WebState], then : (Bool) -> Unit) -> Unit { move_in(page, given, then) },
@@ -507,6 +520,7 @@ fn clear_state_and_reset(page : WebPage) -> Unit {
   for r in rt_slot { forget_who_was_here(r) }
   while rt_slot.length() > 1 { let _ = rt_slot.pop() }
   page.store_corrupt = false
+  page.cleared_as_elsewhere = false
   page.pending_clear_notify = true
   page.pending_boot_cmds.clear()
   web_op("store_clear", "")
@@ -519,12 +533,27 @@ fn clear_everybody(page : WebPage) -> Unit {
   // (nobody comes to be here from now on. While the chats go over it is not asked for: `Cmd::ClearLocalChats`)
   match page.pair { Some(p) => p.stop(); None => () }
   page.active_clear_in_flight = true
+  page.cleared_as_elsewhere = page.cleared_as_elsewhere || page.elsewhere
+  if only_here_by_now(page) { return clear_failed(page, link_ui::Notice::ClearChatsOnlyHere) }
   leave_as(page, 0, 0, link_ui::Why::Again, [])
 }
 
+/// It is not cleared, for `why`. Or for another reason that comes first: what they said yes to is not what would become of
+/// their chats by now. To try it again is to say yes to that.
 fn clear_failed(page : WebPage, why : link_ui::Notice) -> Unit {
   page.active_clear_in_flight = false
+  if only_here_by_now(page) {
+    page.cleared_as_elsewhere = false
+    return (page.emit)(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsOnlyHere))
+  }
   (page.emit)(link_ui::Ev::ClearChatsFailed(why))
+}
+
+/// They were told that their chats stay on another device when they said that this one is to be cleared, and that is not so any
+/// more.
+fn only_here_by_now(page : WebPage) -> Bool {
+  tell_kept_elsewhere(page)
+  page.cleared_as_elsewhere && !page.elsewhere
 }
 
 /// Leaves the chats of the one of them that is `i`th, and then of those after it. `failed`: so many could not be left, the
@@ -573,6 +602,8 @@ fn leave_as(page : WebPage, i : Int, failed : Int, why : link_ui::Why, stay : Ar
         } else if has_other_devices(r) {
           stay.push(r.at)
           leave_as(page, i + 1, failed, why, stay)
+        } else if only_here_by_now(page) {
+          clear_failed(page, link_ui::Notice::ClearChatsOnlyHere)
         } else {
           list_and_leave()
         }
@@ -590,7 +621,16 @@ fn has_nothing_to_leave(r : WebRuntime) -> Bool {
 }
 
 fn has_other_devices(r : WebRuntime) -> Bool {
-  my_person_chain(r.state) is Ok(chain) && has_multiple_active_devices(chain)
+  my_person_chain(r.state) is Ok(chain) && has_another(r.state, chain)
+}
+
+/// Whether whoever is kept as `st` has another device on `chain`. One that is to go off it is none any more: nobody can count
+/// on it that it has their chats.
+fn has_another(st : WebState, chain : link_core::PersonChainState) -> Bool {
+  for d in chain.active_devices() {
+    if d.device_id != st.device_id && !st.putting_out.contains(d.device_id) { return true }
+  }
+  false
 }
 
 /// Whether what is kept as `st` is on another device of theirs too. It is not enough that there is one on their chain: it has
@@ -600,7 +640,7 @@ pub fn is_on_a_mate(st : WebState) -> Bool {
   match my_person_chain(st) {
     Ok(chain) => {
       for m in st.mates {
-        if m.has && m.device_id != st.device_id && is_device_active_on_chain(chain, m.device_id) { return true }
+        if m.has && m.device_id != st.device_id && !st.putting_out.contains(m.device_id) && is_device_active_on_chain(chain, m.device_id) { return true }
       }
       false
     }
@@ -640,17 +680,25 @@ fn lets_go(st : WebState, stays : Bool) -> LetsGo {
   if st.session_token == "" && st.sk_device_sign_b64 == "" { return LetsGo::Nobody }
   if is_local_device_revoked(st) { return LetsGo::SignsOut }
   match my_person_chain(st) {
-    Ok(chain) if has_multiple_active_devices(chain) => LetsGo::GoesOff
+    Ok(chain) if has_another(st, chain) => LetsGo::GoesOff
     _ => if stays { LetsGo::NotYet } else { LetsGo::SignsOut }
   }
 }
 
 /// All chats are left that were to be. Lets go of the sessions, and of what this device is on the chains of whoever has
-/// others, from the `i`th of them on. Then there is nothing any more that it would take to try again.
+/// others, from the `i`th of them on. Then there is nothing any more that it would take to try again. None of them is let go
+/// of where one is not to be yet.
 fn take_off_as(page : WebPage, i : Int, stay : Array[Int]) -> Unit {
   if i >= rt_slot.length() {
     clear_state_and_reset(page)
     return ()
+  }
+  if i == 0 {
+    for r in rt_slot {
+      if lets_go(r.state, stay.contains(r.at)) is LetsGo::NotYet {
+        return clear_failed(page, link_ui::Notice::ClearChatsNotListed(link_ui::Why::Again))
+      }
+    }
   }
   let r = rt_slot[i]
   match lets_go(r.state, stay.contains(r.at)) {
@@ -688,6 +736,36 @@ fn read_own_chain(r : WebRuntime, then : (Result[link_core::PersonChainState, (I
       }
     }
   })
+}
+
+/// Takes the devices that are to go (`WebState::putting_out`) off the chain of `r`, one after the other. What the server did
+/// not answer is asked again with the next ping, and what it refused with the next line to it.
+fn put_out_due(r : WebRuntime) -> Unit {
+  // (while this device is cleared it takes itself off: one change of a chain at a time)
+  if r.put_out_under_way || r.page.tab_locked || r.page.store_corrupt || r.page.active_clear_in_flight || r.state.session_token == "" { return () }
+  let gen = r.state_gen
+  for id in r.state.putting_out {
+    if r.put_out_refused.contains(id) || (r.page.pair is Some(p) && p.gives_to(id)) { continue }
+    r.put_out_under_way = true
+    return put_out_device(r, id, fn(st : Int, body : String) -> Unit {
+      // (`r` is somebody else by now, or nobody)
+      if gen != r.state_gen { return () }
+      r.put_out_under_way = false
+      if parse_http_status_ok(st) {
+        r.state.goes_out(id, false)
+        r.state.forget_mate(id)
+        save_state(r)
+        tell_kept_elsewhere(r.page)
+        put_out_due(r)
+      } else {
+        eprintln("monoid.link device put out: HTTP " + st.to_string() + " " + parse_error_code(body))
+        if !is_transient_keychain_http_status(st) {
+          r.put_out_refused.push(id)
+          put_out_due(r)
+        }
+      }
+    })
+  }
 }
 
 /// The device `device_id` is none of this person any more. `then` is told what the server said to it, which may be that it
