@@ -272,7 +272,11 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   }
 
   function cancelCopy() {
-    if (state.clip) schedule();
+    if (state.clip) {
+      // The manual bar can return focus to the button on the next frame.
+      invite.disabled = ai.disabled = false;
+      schedule();
+    }
     state.clip = state.directCopy = null;
     cancelCopies?.();
   }
@@ -302,9 +306,8 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       armClipboardPromise?.(clip);
     }
     setTimeout(() => {
-      if (clip !== state.clip) return;
-      // The browser asks first, or the text has to be copied by hand.
-      clip.slow = true;
+      if (clip !== state.clip || clip.hint != null) return;
+      clip.hint = w.preparing;
       draw();
     }, 200);
   }
@@ -329,13 +332,21 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     if (!clip || clip.writing || clip.ai !== ai || place !== (r.id || r.card)) return;
     clip.writing = true;
     if (ai) {
-      clip.words = r.words = { id, until, copied: r.words?.id === id && r.words.copied };
+      // Only a completed write can report failure. A redraw may happen
+      // while the browser is still asking for clipboard permission.
+      const previous = r.words;
+      clip.words = r.words = { id, until };
+      if (previous?.id === id && previous.copied) clip.words.copied = true;
       // An earlier knock or refusal says nothing about these.
       r.aiError = r.aiWait = null;
     }
     const allowed = state.mode === "ready" && !state.joining && !dialog.open && !list.open
       && r === state.current && writable(r) && (ai || waiting(r));
-    const ok = allowed && await writeClipboard(text, clip.armed && clip).catch(() => false);
+    const ok = allowed && await writeClipboard(text, clip.armed && clip, () => {
+      // The manual bar now tells the user what to do, even on a fast refusal.
+      clip.hint = "";
+      draw();
+    }).catch(() => false);
     const mine = clip === state.clip;
     if (ai) clip.words.copied = ok && mine;
     if (!mine) return;
@@ -537,7 +548,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     // Let the visible caption name each button.
     if (r.given && again === w.linkOut) invite.removeAttribute("aria-description");
     else invite.setAttribute("aria-description", w.invite);
-    const clip = state.clip?.room === r && state.clip.slow && state.clip;
+    const clip = state.clip?.room === r && state.clip.hint != null && state.clip;
     invite.disabled = ai.disabled = !!clip;
     actions.hidden = !open || !!mine.length;
     actions.classList.toggle("invited", !!receipt);
@@ -558,7 +569,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       ai.setAttribute("aria-description", w.copyAI);
     } else ai.removeAttribute("aria-description");
     const hint = r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : short ? w.pasteShort : w.paste;
-    const status = coming ? wait || w.pending : copying ? w.preparing : error || wait || hint;
+    const status = coming ? wait || w.pending : copying ? clip.hint : error || wait || hint;
     setText(byId("ai-hint"), receipt ? w.linkCopied : status);
   }
 
