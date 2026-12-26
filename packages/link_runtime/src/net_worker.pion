@@ -1875,6 +1875,7 @@ struct ChannelSyncOutput {
   integrity_detail : String
   backfill : Option[DeferredBackfill]
   waiting_device : Bool
+  from_start : Bool
 }
 
 /// The signed list up to where this device last read it whole, and the last message it read then. What came after does not
@@ -2096,6 +2097,7 @@ fn sync_channel_from_seq_native(
         integrity_detail: if over == link_ui::ChatEnd::GoesOn { e } else { "" },
         backfill: None,
         waiting_device: false,
+        from_start: false,
       }
       }
     }
@@ -2125,12 +2127,13 @@ fn sync_channel_from_seq_native(
   // Subset of `kept_from_me` where the server returned 404 (no box yet for this device; may be backfilled by a sibling).
   let missing_box_epochs : Array[Int64] = []
   let is_suite2_chat = chat_min_suite_native(roster) == link_core::suite_id_v2
+  let from_start = reads_from_start_native(roster)
   // Those of them whose key was not there when their messages were read before, and is now.
   let mut key_came = false
   let without_key = unread_epochs_native(world, cfg.home_dir, channel_id)
   // Epochs whose key the relay did not answer for: their messages wait for the next sync.
   let not_answered : Array[Int64] = []
-  let mut ep = if from_epoch > 0L { from_epoch } else { 1L }
+  let mut ep = if from_start { 1L } else if from_epoch > 0L { from_epoch } else { 1L }
   while ep <= cur_epoch {
     let expected_commit = roster.epoch_commit(ep)
     let mut got : Option[Bytes] = None
@@ -2162,7 +2165,7 @@ fn sync_channel_from_seq_native(
             match fetch_res {
               Ok(k) => got = Some(k)
               Err(FetchOpError::BadBox(_)) => kept_from_me.push(ep)
-              Err(FetchOpError::NotFound(_)) => if was_user_member_in_epoch_native(roster, my_uid, ep) {
+              Err(FetchOpError::NotFound(_)) => if reads_epoch_native(roster, my_uid, my_root_cached, ep) {
                 kept_from_me.push(ep)
                 missing_box_epochs.push(ep)
               }
@@ -2212,6 +2215,7 @@ fn sync_channel_from_seq_native(
         integrity_detail: if integrity_detail.length() > 0 { integrity_detail } else { e },
         backfill: None,
         waiting_device: false,
+        from_start: false,
       }
     }
   }
@@ -2537,7 +2541,7 @@ fn sync_channel_from_seq_native(
           break
         }
         have_baseline = false
-        if e_id < from_epoch || !was_user_member_in_epoch_native(roster, my_uid, e_id) {
+        if (!from_start && e_id < from_epoch) || !reads_epoch_native(roster, my_uid, my_root_cached, e_id) {
           ()
         } else {
           alert_count = alert_count + 1
@@ -2573,6 +2577,7 @@ fn sync_channel_from_seq_native(
       trust_alert: false, trust_detail: "", fork_alert: false, gap_alert: false, integrity_detail: "",
       backfill: None,
       waiting_device: false,
+      from_start: false,
     }
   }
 
@@ -2664,6 +2669,7 @@ fn sync_channel_from_seq_native(
     integrity_detail: integrity_detail,
     backfill: deferred_bf,
     waiting_device: waiting_empty_chat,
+    from_start: from_start,
   }
 }
 
@@ -2892,6 +2898,7 @@ fn read_and_tell_all_native(
   let ch_recs : Array[link_ui::ChannelRecoverability] = []
   let ch_statuses : Array[String] = []
   let with_link : Array[String] = []
+  let with_from_start : Array[String] = []
   let all_msgs : Array[link_ui::ChatMessage] = []
   let deferred_backfills : Array[DeferredBackfill] = []
   let waiting_device_cids : Array[String] = []
@@ -3010,6 +3017,7 @@ fn read_and_tell_all_native(
           }
           if sout.roster_read {
             rooms_read.push(cid)
+            if sout.from_start { push_unique_str(with_from_start, cid) }
             over = sout.over
             people = chat_people_native(sout.people)
             made_by_me = sout.made_by_me
@@ -3528,7 +3536,7 @@ fn read_and_tell_all_native(
   say_kept_tasks_native(world, cfg.home_dir, emit)
   if cfg.home_dir.length() > 0 && user_id.length() > 0 {
     forget_by_link_native(world, cfg.home_dir, by_link_known, listed, out_of)
-    let _ = save_channels_summary_native(world, cfg.home_dir, hydrated_ch_recs, ch_statuses, emit_now_ms, by_link=with_link)
+    let _ = save_channels_summary_native(world, cfg.home_dir, hydrated_ch_recs, ch_statuses, emit_now_ms, by_link=with_link, from_start=with_from_start)
     let shown : Array[String] = []
     for ch in hydrated_ch_recs { shown.push(ch.channel_id) }
     drop_messages_but_native(world, cfg.home_dir, shown)
@@ -3580,6 +3588,7 @@ fn read_and_tell_all_native(
     let _ = let_ai_in_native(world, cfg, k.0, k.1, false, emit)
   }
   go_on_by_link_native(world, cfg, emit)
+  check_pending_joins_native(world, cfg, listed, emit)
   emit(link_ui::Ev::ServerSyncDone(true, link_ui::Notice::Nothing))
   for bf in deferred_backfills {
     backfill_sibling_devices_for_channel_native(
@@ -4059,10 +4068,11 @@ fn reseal_channel_backup_boxes_once_native(
     Err(e) => { wipe_bytes(new_k_epoch); wipe_bytes(eff_sk_sign); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Integrity(e))) }
   }
   wipe_bytes(eff_sk_sign)
-  match dry_run_apply_roster_entry(roster, entry_json, []) {
-    Ok(_) => ()
+  let next_core = match dry_run_apply_roster_entry(roster, entry_json, []) {
+    Ok(st) => st
     Err(e) => { wipe_bytes(new_k_epoch); wipe_box_key_candidates_native(eff_box_cands); return Err((false, FetchOpError::Integrity(e))) }
   }
+  let from_start = reads_from_start_native(roster)
   let raw_from_epoch = info_j.get_i64("recoverable_from_epoch").unwrap_or(1L)
   let from_epoch = if raw_from_epoch > 0L { raw_from_epoch } else { 1L }
   let mut my_pk_backup_box = b64_decode_or_empty(id.get_str("pk_backup_box").unwrap_or(""))
@@ -4075,7 +4085,7 @@ fn reseal_channel_backup_boxes_once_native(
   let resealed_boxes : Array[json::Json] = []
   let mut new_recoverable_from = from_epoch
   let mut have_resealed_any = false
-  let mut ep = from_epoch
+  let mut ep = if from_start { 1L } else { from_epoch }
   while ep <= cur_epoch {
     let mut k_opt : Option[Bytes] = None
     match ch_opt {
@@ -4083,7 +4093,7 @@ fn reseal_channel_backup_boxes_once_native(
       None => ()
     }
     if k_opt is None {
-      if !was_user_member_in_epoch_native(roster, user_id, ep) {
+      if !reads_epoch_native(roster, user_id, eff_root_id, ep) {
         if !have_resealed_any && ep == new_recoverable_from {
           new_recoverable_from = ep + 1L
         }
@@ -4170,14 +4180,20 @@ fn reseal_channel_backup_boxes_once_native(
     Ok(b) => b
     Err(e) => { wipe_bytes(new_k_epoch); return Err((false, FetchOpError::Integrity(e.log_message()))) }
   }
-  let body = json_stringify_or_empty(json::Json::obj([
+  let for_link = match new_key_for_link_fields_native(world, next_core, new_k_epoch) {
+    Ok(fs) => fs
+    Err(e) => { wipe_bytes(new_k_epoch); return Err((false, FetchOpError::Other(0, e))) }
+  }
+  let body_fields : Array[(String, json::Json)] = [
     ("expected_roster_seq", json::Json::int(roster.roster_seq)),
     ("expected_epoch_id", json::Json::int(cur_epoch)),
     ("entry", entry_json),
     ("epoch_boxes", json::Json::arr(boxes)),
     ("resealed_backup_boxes", json::Json::arr(resealed_boxes)),
     ("recoverable_from_epoch", json::Json::int(new_recoverable_from)),
-  ]))
+  ]
+  for f in for_link { body_fields.push(f) }
+  let body = json_stringify_or_empty(json::Json::obj(body_fields))
   let path = "/api/v1/channels/" + channel_id + "/roster"
   let pop = make_device_pop_if_ready_native(world, cfg.home_dir, user_id, "POST", path, body)
   let (st, resp_body) = execute_relay_request_pop(
@@ -6415,7 +6431,7 @@ fn channel_mode_wire(mode : link_ui::ChannelMode) -> String {
 }
 
 /// `by_link`: somebody comes in by its link, and till then the relay takes no message.
-fn channel_summary_json(ch : link_ui::ChannelRecoverability, st : String, by_link : Bool) -> json::Json {
+fn channel_summary_json(ch : link_ui::ChannelRecoverability, st : String, by_link : Bool, from_start~ : Bool = false) -> json::Json {
   json::Json::obj([
     ("channel_id", json::Json::str(ch.channel_id)),
     ("channel_name", json::Json::str(ch.channel_name)),
@@ -6432,19 +6448,20 @@ fn channel_summary_json(ch : link_ui::ChannelRecoverability, st : String, by_lin
     ("peer_is_friend", json::Json::bool(ch.peer_is_friend)),
     ("made_by_me", json::Json::bool(ch.made_by_me)),
     ("by_link", json::Json::bool(by_link)),
+    ("from_start", json::Json::bool(from_start)),
     ("over", over_json_native(ch.over)),
     ("people", people_json_native(ch.people)),
   ])
 }
 
 /// Keeps one chat beside the others, as the next sync of all will: what is read of it before that has a place here.
-fn keep_chat_native(world : World, home_dir : String, ch : link_ui::ChannelRecoverability, by_link : Bool) -> Unit {
+fn keep_chat_native(world : World, home_dir : String, ch : link_ui::ChannelRecoverability, by_link : Bool, from_start~ : Bool = false) -> Unit {
   if home_dir.length() == 0 { return () }
   let _ = rmw_json_state_locked_native(world, home_dir, "channels_summary", fn(cur : Result[Option[json::Json], String]) -> Result[JsonRmwOp, String] {
     let was = match cur? { Some(j) => j; None => json::Json::obj([]) }
     let items : Array[json::Json] = []
     for it in was.get_array("channels").unwrap_or([]) { if it.get_str("channel_id").unwrap_or("") != ch.channel_id { items.push(it) } }
-    items.push(channel_summary_json(ch, "active", by_link))
+    items.push(channel_summary_json(ch, "active", by_link, from_start=from_start))
     Ok(JsonRmwOp::Write(json::Json::obj([
       ("version", json::Json::int(1L)), ("synced_at_ms", json::Json::int(was.get_i64("synced_at_ms").unwrap_or(0L))), ("channels", json::Json::arr(items)),
     ])))
@@ -6460,6 +6477,7 @@ pub fn save_channels_summary_native(
   statuses : Array[String],
   synced_at_ms : Int64,
   by_link~ : Array[String] = [],
+  from_start~ : Array[String] = [],
 ) -> Result[Unit, String] {
   if home_dir.length() == 0 {
     return Ok(())
@@ -6473,7 +6491,7 @@ pub fn save_channels_summary_native(
     } else {
       "active"
     }
-    items.push(channel_summary_json(ch, st, str_in_array(by_link, ch.channel_id)))
+    items.push(channel_summary_json(ch, st, str_in_array(by_link, ch.channel_id), from_start=str_in_array(from_start, ch.channel_id)))
   }
   save_json_state(world, home_dir, "channels_summary", json::Json::obj([
     ("version", json::Json::int(1L)),
@@ -7093,7 +7111,6 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
   host_sub_box : Mutex[String],
   embedded_silent_genesis : Bool,
   ws_cfg_box_opt : Option[Mutex[(String, String, String, Int)]],
-  pair_cancel_gen_opt : Option[AtomicInt],
   channels_ver_opt : Option[AtomicInt],
   reauth_attempted_opt : Option[AtomicInt],
   committed_login_gen_opt : Option[AtomicInt],
@@ -7328,7 +7345,6 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
       account_gen,
       conn_sync_opt,
       ws_cfg_box_opt,
-      pair_cancel_gen_opt,
       next_cfg.base_url,
       next_cfg.session_token,
       next_cfg.home_dir,
@@ -7418,7 +7434,6 @@ pub fn exchange_monoid_identity_guarded_commit_native(
   host_sub_box : Mutex[String],
   embedded_silent_genesis : Bool,
   ws_cfg_box_opt : Option[Mutex[(String, String, String, Int)]],
-  pair_cancel_gen_opt : Option[AtomicInt],
   channels_ver_opt : Option[AtomicInt],
   reauth_attempted_opt : Option[AtomicInt],
   emit_mu_opt : Option[Mutex[Int]],
@@ -7438,7 +7453,7 @@ pub fn exchange_monoid_identity_guarded_commit_native(
   exchange_monoid_identity_guarded_commit_v2_native(
     world, cfg, identity_token_in, verifier_in, expected_sub_in, account_gen, my_gen,
     host_sub_box, embedded_silent_genesis, ws_cfg_box_opt,
-    pair_cancel_gen_opt, channels_ver_opt, reauth_attempted_opt, None, gate_opt, None, emit,
+    channels_ver_opt, reauth_attempted_opt, None, gate_opt, None, emit,
   )
 }
 
@@ -7464,7 +7479,6 @@ pub fn exchange_monoid_identity_guarded_native(
     my_gen,
     host_sub_box,
     embedded_silent_genesis,
-    None,
     None,
     None,
     None,
@@ -7828,17 +7842,23 @@ fn add_channel_member_tx_native(
     Ok(p) => p
     Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
   }
-  match dry_run_apply_roster_entry(roster, entry_json, [link_core::VerifiedMemberChain::{ user_id: member_uid, chain: member_kc.core_chain }]) {
-    Ok(_) => ()
+  let next_core = match dry_run_apply_roster_entry(roster, entry_json, [link_core::VerifiedMemberChain::{ user_id: member_uid, chain: member_kc.core_chain }]) {
+    Ok(st) => st
+    Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
+  }
+  let for_link = match new_key_for_link_fields_native(world, next_core, new_k_epoch) {
+    Ok(fs) => fs
     Err(e) => { wipe_bytes(new_k_epoch); return Err(e) }
   }
   let path = "/api/v1/channels/" + channel_id + "/roster"
-  let body = json_stringify_or_empty(json::Json::obj([
+  let body_fields : Array[(String, json::Json)] = [
     ("expected_roster_seq", json::Json::int(roster.roster_seq)),
     ("expected_epoch_id", json::Json::int(cur_epoch)),
     ("entry", entry_json),
     ("epoch_boxes", json::Json::arr(boxes)),
-  ]))
+  ]
+  for f in for_link { body_fields.push(f) }
+  let body = json_stringify_or_empty(json::Json::obj(body_fields))
   let pop = make_device_pop_if_ready_native(world, cfg.home_dir, my_uid, "POST", path, body)
   let (st, resp_body) = execute_relay_request_pop(
     world, cfg, link_ui::HttpRequestSpec::{ method: "POST", path: path, body_json: body }, pop,
@@ -7923,6 +7943,7 @@ fn make_chat_native(
   ]
   if for_join_link {
     fields.push(("for_join_link", json::Json::bool(true)))
+    fields.push(("from_start", json::Json::bool(true)))
   }
   if expires_at_ms > 0L {
     fields.push(("expires_at_ms", json::Json::int(expires_at_ms)))
@@ -7939,6 +7960,9 @@ fn make_chat_native(
   }
   let _ = store_channel_epoch_key_native(world, cfg.home_dir, channel_id, 1L, k_epoch, 0L, roster_head_hash, 0L, zeros(32), 0L)
   let _ = save_channel_creator_root_native(world, cfg.home_dir, channel_id, root_id)
+  if for_join_link {
+    let _ = keep_by_link_native(world, cfg.home_dir, channel_id, [("from_start", json::Json::bool(true))])
+  }
   let self_done_keys = own_sealed_sibling_done_keys_native(channel_id, dev_id, my_kc, boxes)
   mark_backfill_done_keys_for_epoch_native(world, cfg.home_dir, self_done_keys, 1L)
   if title.length() > 0 {
@@ -8233,7 +8257,16 @@ pub fn handle_cmd_native_step_opts(
 ) -> RelayConfig {
   let cfg = effective_cfg(world, cfg_in)
   match cmd {
-    link_ui::Cmd::RetryIdentityPrep | link_ui::Cmd::CancelPendingIdentityPrep | link_ui::Cmd::GaveOut(_) | link_ui::Cmd::ChatUp(_) => cfg
+    link_ui::Cmd::RetryIdentityPrep | link_ui::Cmd::CancelPendingIdentityPrep | link_ui::Cmd::ChatUp(_) => cfg
+    link_ui::Cmd::GaveOut(what) => {
+      match what {
+        link_ui::GivenOut::LinkOf(cid) if cid.length() > 0 => {
+          let _ = keep_by_link_native(world, cfg.home_dir, cid, [("link_out", json::Json::bool(true))])
+        }
+        _ => ()
+      }
+      cfg
+    }
     link_ui::Cmd::FailMonoidIdentityChallenge(req_id, err) => {
       if req_id > 0 {
         emit(link_ui::Ev::MonoidLoginState(false, err))

@@ -1,0 +1,295 @@
+// Native `from_start` tests ("whoever joins reads from the start") covering the core flow and all 6 web-review pitfalls.
+
+import "crypto"
+import "fs"
+import "json"
+import "link_core"
+import "link_ui"
+
+test "from_start sends immediately before peer joins, does not end past 1 day, and peer reads epoch 1 messages and earlier AI notes" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    keep_keys_in_native(lin.cfg.home_dir, KeyStore::InFiles)
+    keep_keys_in_native(maya.cfg.home_dir, KeyStore::InFiles)
+    let heard = LaHeard::{ words: [] }
+    let emit_lin = la_heard(heard, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) })
+    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
+    let cid = bl_cid(lin.token(0))
+    let _ = heard.take()
+    let _ = lin.take()
+
+    // Immediate send before peer joins: peer_is_native == PeerIs::In and /envelopes accepts 1 member.
+    debug_assert(peer_is_native(w, lin.cfg.home_dir, cid) is PeerIs::In, "from_start allows immediate send")
+    handle_cmd_native(w, lin.cfg, link_ui::Cmd::SendMessage(cid, "fs-m-1", "before maya came"), emit_lin)
+    let _ = heard.take()
+    debug_assert(net.count("/envelopes") == 1, "sent immediately with 1 member")
+
+    // Pitfall 1: past 1 day unused, from_start chat is still GoesOn (never LinkRanOut).
+    let now = clock_now_ms(w)
+    let day = link_core::join_link_max_ttl_ms
+    let over_later = match fetch_channel_info_and_roster_native(w, lin.cfg, cid) {
+      Ok((_, r)) => {
+        debug_assert(reads_from_start_native(r), "signed roster has pk_join_box")
+        over_end_native(r, [], now + day + 60000L)
+      }
+      Err(e) => panic(e)
+    }
+    debug_assert(over_later == link_ui::ChatEnd::GoesOn, "from_start chat does not expire past 1 day")
+
+    // Peer opens link and joins: receives link_keys (epochs 1..2), seals earlier_boxes, syncs from epoch 1.
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    debug_assert(maya.take().ends_with("into the chat; idle"), "Maya joined")
+    let _ = maya.take()
+    let maya_sout = sync_channel_from_seq_native(w, maya.cfg, cid, load_auth_user_id_native(w, maya.cfg.home_dir), "os_keyring", 0L)
+    let bodies : Array[String] = []
+    let mut saw_ai_note = false
+    for m in maya_sout.messages {
+      if m.row == 0L { bodies.push(m.body) }
+      if m.epoch_id == 2L && m.note is link_ui::ChatNote::AiIn(_, _) { saw_ai_note = true }
+    }
+    ao_says(bodies.join(","), "before maya came", "Maya reads epoch 1 message sent before joining")
+    debug_assert(saw_ai_note, "Maya sees earlier epoch 2 AI system note")
+
+    // Verify Maya sealed earlier_boxes for her own device on /join for epochs 1 and 2.
+    let mut snap = ""
+    net.answers.with_lock(fn(s : String) -> Unit { snap = s })
+    let maya_id = ao_ok(load_json_state_checked(w, maya.cfg.home_dir, "identity")).unwrap_or(json::Json::null())
+    let maya_dev = maya_id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+    let room = "/api/v1/channels/" + cid
+    debug_assert(bl_json(snap, room + "/epochs/1/box?recipient_id=dev:" + maya_dev).get_str("ct_b64") is Some(_), "earlier_box ep1 stored")
+    debug_assert(bl_json(snap, room + "/epochs/2/box?recipient_id=dev:" + maya_dev).get_str("ct_b64") is Some(_), "earlier_box ep2 stored")
+  })
+}
+
+test "from_start Pitfall 2: admitting AI fetches missing earlier epoch key first and retries on transient error" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, _maya : BlSide, _chen : BlSide) -> Unit {
+    keep_keys_in_native(lin.cfg.home_dir, KeyStore::InFiles)
+    let cid = match make_chat_native(w, lin.cfg, "", "persistent", 0L, for_join_link=true) { Ok(id) => id; Err(e) => panic(e) }
+    debug_assert(give_link_native(w, lin.cfg, cid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, fallback_task=BL_TASK), "link made")
+    let _ = lin.take()
+
+    // Drop epoch 1 from local cache while it remains on the server (e.g. second device or partial cache).
+    let ch_opt = ao_ok(load_json_state_checked(w, lin.cfg.home_dir, "channel_" + cid))
+    match ch_opt {
+      Some(ch) => {
+        let _ = ao_ok(save_json_state(w, lin.cfg.home_dir, "channel_" + cid, json_with(ch, [
+          ("epoch_keys", json::Json::obj([])),
+          ("epoch_id", json::Json::int(0L)),
+          ("k_epoch", json::Json::str("")),
+        ])))
+      }
+      None => panic("missing channel state")
+    }
+    let lin_id = ao_ok(load_json_state_checked(w, lin.cfg.home_dir, "identity")).unwrap_or(json::Json::null())
+    let lin_dev = lin_id.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+    let ep1_box_path = "/api/v1/channels/" + cid + "/epochs/1/box?recipient_id=dev:" + lin_dev
+    // Create an AI invite and redeem it.
+    lin.does(w, net, link_ui::Cmd::BringMyAi(cid, true))
+    let lid = bl_redeem(net, lin.token(0))
+    let _ = lin.take()
+
+    // Transient 503 fetching epoch 1 key -> AdmitFault::Later (does NOT admit without epoch 1).
+    let saved_ep1 = net.answers.with_lock(fn(s : String) -> String { bl_get(s, lin.who.uid, ep1_box_path) })
+    debug_assert(saved_ep1.length() > 0, "epoch 1 box exists on server")
+    net.answers.update(fn(old : String) -> String { ao_put(old, ep1_box_path, "fails=503") })
+    match handle_auto_admit_event_native(w, lin.cfg, cid, lid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }) {
+      Err(msg) => debug_assert(msg.length() > 0, "transient error reported")
+      Ok(_) => panic("must not admit AI when fetching earlier epoch key transiently fails")
+    }
+    debug_assert(net.count("/admit") == 0, "admit skipped while epoch 1 fetch failed")
+
+    // Retry succeeds: fetches epoch 1 from server and seals earlier_boxes for agent:<lid>.
+    net.answers.update(fn(old : String) -> String { ao_put(old, ep1_box_path, saved_ep1) })
+    debug_assert(handle_auto_admit_event_native(w, lin.cfg, cid, lid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }) is Ok(_), "admit succeeds on retry")
+    let mut snap = ""
+    net.answers.with_lock(fn(s : String) -> Unit { snap = s })
+    debug_assert(bl_json(snap, "/api/v1/channels/" + cid + "/epochs/1/box?recipient_id=agent:" + lid).get_str("ct_b64") is Some(_), "earlier_box ep1 sealed for AI")
+    debug_assert(bl_json(snap, "/api/v1/channels/" + cid + "/epochs/1/box?recipient_id=dev:" + lin_dev).get_str("ct_b64") is Some(_), ep1_box_path)
+  })
+}
+
+test "from_start Pitfall 3: replacing unused link racing with join treats 400 join_proof_invalid as PeerJoined" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    keep_keys_in_native(lin.cfg.home_dir, KeyStore::InFiles)
+    let cid = match make_chat_native(w, lin.cfg, "", "persistent", 0L, for_join_link=true) { Ok(id) => id; Err(e) => panic(e) }
+    debug_assert(give_link_native(w, lin.cfg, cid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, fallback_task=BL_TASK), "link 1 made")
+    let _ = lin.take()
+
+    // Mark link stale locally so make_link_native tries to replace it, while Maya joins right before POST /join-links.
+    let _ = ao_ok(keep_by_link_native(w, lin.cfg.home_dir, cid, [("link_until_ms", json::Json::int(clock_now_ms(w) + 60000L))]))
+    // Verify bl_take returns 400 join_proof_invalid directly on a used link.
+    let room = "/api/v1/channels/" + cid
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    let (used_st, used_body, _) = bl_take(
+      net.answers.with_lock(fn(s : String) -> String { s }),
+      lin.who.uid,
+      room + "/join-links",
+      json_stringify_or_empty(json::Json::obj([("entry", bl_json(net.answers.with_lock(fn(s : String) -> String { s }), room + "/roster").get_array("roster_entries").unwrap_or([])[1])])),
+      clock_now_ms(w),
+    )
+    debug_assert(used_st == 400 && parse_error_code(used_body) == "join_proof_invalid", "mock returns 400 join_proof_invalid")
+
+    // Re-running give_link_native after Maya joined clears secret/join_id/link_until_ms and emits PeerJoined (no error).
+    let mut saw_fault = false
+    let ok = give_link_native(w, lin.cfg, cid, fn(ev : link_ui::Ev) -> Unit {
+      if ev is link_ui::Ev::StatusNotice(link_ui::Notice::Failed(_)) { saw_fault = true }
+      lin.hears(ev)
+    }, replace_if_stale=true)
+    debug_assert(ok && !saw_fault, "PeerJoined returns ok without error")
+    let after = by_link_of_native(w, lin.cfg.home_dir, cid)
+    debug_assert(after.get_str("secret").unwrap_or("x") == "", "secret cleared")
+    debug_assert(after.get_str("join_id").unwrap_or("x") == "", "join_id cleared")
+    debug_assert(after.get_i64("link_until_ms").unwrap_or(-1L) == 0L, "link_until_ms cleared")
+  })
+}
+
+test "from_start Pitfall 4: lost POST /join reply persists encrypted pending_joins and recovers on reopen or sync" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    keep_keys_in_native(lin.cfg.home_dir, KeyStore::InFiles)
+    keep_keys_in_native(maya.cfg.home_dir, KeyStore::InFiles)
+    let cid = match make_chat_native(w, lin.cfg, "", "persistent", 0L, for_join_link=true) { Ok(id) => id; Err(e) => panic(e) }
+    debug_assert(give_link_native(w, lin.cfg, cid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, fallback_task=BL_TASK), "link made")
+    let link = lin.links[0]
+
+    // 1. Verify pending_joins is classified under KeyKind::Messages (encrypted at rest, wiped on sign-out).
+    debug_assert(key_kind_of(PENDING_JOINS) is Some(KeyKind::Messages), "PENDING_JOINS encrypted as messages")
+    let pj_path = state_file_path(maya.cfg.home_dir, PENDING_JOINS)
+    let secret = ao_ok(of_core_native(link_core::decode_join_link(link)))
+    let lkeys = ao_ok(of_core_native(link_core::derive_join_link_keys(secret)))
+    let lhash = b64url_encode(ao_ok(of_core_native(link_core::join_lookup_hash(lkeys.lookup_key))))
+    let lin_root = ao_ok(load_json_state_checked(w, lin.cfg.home_dir, "identity")).unwrap_or(json::Json::null()).get_str("root_id").unwrap_or("")
+
+    // Simulate Maya's POST /join succeeded on the server while her reply was lost and local pending_joins was persisted.
+    maya.does(w, net, link_ui::Cmd::OpenLink(link))
+    let _ = maya.take()
+    let _ = ao_ok(keep_pending_join_native(w, maya.cfg.home_dir, PendingJoin::{
+      channel_id: cid, lookup_hash_b64: lhash, task: BL_TASK,
+      peer_user_id: lin.who.uid, peer_name: lin.who.name, peer_root_id_b64: lin_root, at_ms: clock_now_ms(w),
+    }))
+    let raw = ao_ok(fs_read_bytes(w, pj_path))
+    debug_assert(raw.length() > HEAD_LEN && raw[0].to_int() == 0x89, "pending_joins sealed on disk")
+    debug_assert(assert_file_mode_0600(w, pj_path).is_ok(), "pending_joins 0600")
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    let _ = maya.take()
+    // Re-insert pending_joins and wipe local channel cache to emulate lost reply + restart.
+    let _ = ao_ok(keep_pending_join_native(w, maya.cfg.home_dir, PendingJoin::{
+      channel_id: cid, lookup_hash_b64: lhash, task: BL_TASK,
+      peer_user_id: lin.who.uid, peer_name: lin.who.name, peer_root_id_b64: lin_root, at_ms: clock_now_ms(w),
+    }))
+    delete_state_file(w, maya.cfg.home_dir, "channel_" + cid)
+    // Make lookup return 404 (as if server hides used/expired link) and verify OpenLink recovers via pending_joins.
+    let room = "/api/v1/channels/" + cid
+    let orig_lookup = net.answers.with_lock(fn(s : String) -> String { s })
+    net.answers.update(fn(old : String) -> String { ao_put(old, "link " + lhash, "") })
+    maya.does(w, net, link_ui::Cmd::OpenLink(link))
+    let recovered_ev = maya.take()
+    debug_assert(recovered_ev.ends_with("into the chat"), "OpenLink recovered joined channel via pending_joins: " + recovered_ev)
+    debug_assert(!fs_exists(w, pj_path), "pending_joins cleared after recovery")
+
+    // Also verify check_pending_joins_native recovers during sync_all and clear_auth wipes pending_joins.
+    net.answers.update(fn(_old : String) -> String { orig_lookup })
+    let _ = ao_ok(keep_pending_join_native(w, maya.cfg.home_dir, PendingJoin::{
+      channel_id: cid, lookup_hash_b64: lhash, task: BL_TASK,
+      peer_user_id: lin.who.uid, peer_name: lin.who.name, peer_root_id_b64: lin_root, at_ms: clock_now_ms(w),
+    }))
+    let mut saw_ch = false
+    check_pending_joins_native(w, maya.cfg, [], fn(ev : link_ui::Ev) -> Unit {
+      if ev is link_ui::Ev::HydrateChannel(ch) && ch.channel_id == cid { saw_ch = true }
+    })
+    debug_assert(saw_ch && !fs_exists(w, pj_path), "check_pending_joins_native recovered and cleared")
+
+    let _ = ao_ok(keep_pending_join_native(w, maya.cfg.home_dir, PendingJoin::{
+      channel_id: cid, lookup_hash_b64: lhash, task: BL_TASK,
+      peer_user_id: lin.who.uid, peer_name: lin.who.name, peer_root_id_b64: lin_root, at_ms: clock_now_ms(w),
+    }))
+    debug_assert(clear_auth_session_only_native(w, maya.cfg.home_dir).is_ok(), "sign out")
+    debug_assert(!fs_exists(w, pj_path), "pending_joins wiped on sign-out")
+  })
+}
+
+test "from_start Pitfall 5: earlier_boxes_json_native caps at latest 400 epochs" (w : World) {
+  let pk_box = ao_ok(of_core_native(link_core::derive_join_box_keys(crypto::sha256("cap-seed".to_bytes())))).pk_box
+  let keys : Array[(Int64, Bytes)] = []
+  let mut ep = 1L
+  while ep <= 405L {
+    keys.push((ep, crypto::sha256(("ep-" + ep.to_string()).to_bytes())))
+    ep = ep + 1L
+  }
+  let res = ao_ok(earlier_boxes_json_native(w, ao_uuid(501), keys, "agent:cap", pk_box))
+  let arr = res.as_array().unwrap_or([])
+  debug_assert(arr.length() == EARLIER_KEYS_MOST, "capped at 400, got " + arr.length().to_string())
+  debug_assert(arr[0].get_i64("epoch_id").unwrap_or(0L) == 6L, "starts at epoch 6")
+  debug_assert(arr[arr.length() - 1].get_i64("epoch_id").unwrap_or(0L) == 405L, "ends at epoch 405")
+}
+
+test "from_start Pitfall 6: link_key_box_b64 sent on admit/kick/reseal, omitted on remove/used, forget_used_link respects join_id, GaveOut persists link_out" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
+    keep_keys_in_native(lin.cfg.home_dir, KeyStore::InFiles)
+    keep_keys_in_native(maya.cfg.home_dir, KeyStore::InFiles)
+    let cid = match make_chat_native(w, lin.cfg, "", "persistent", 0L, for_join_link=true) { Ok(id) => id; Err(e) => panic(e) }
+    debug_assert(give_link_native(w, lin.cfg, cid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, fallback_task=BL_TASK), "link made")
+    let room = "/api/v1/channels/" + cid
+    let _ = lin.take()
+
+    // Admit AI while link is unused -> link_key_box_b64 appended to room/link_keys (epoch 2).
+    lin.does(w, net, link_ui::Cmd::BringMyAi(cid, true))
+    let lid = bl_redeem(net, lin.token(0))
+    debug_assert(handle_auto_admit_event_native(w, lin.cfg, cid, lid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }) is Ok(_), "admit ok")
+    let count_after_admit = bl_json(net.answers.with_lock(fn(s : String) -> String { s }), room + "/link_keys").get_array("link_keys").unwrap_or([]).length()
+    debug_assert(count_after_admit == 2, "admit appended link_key_box_b64 (ep 1+2), got " + count_after_admit.to_string())
+
+    // Kick AI while link is unused -> link_key_box_b64 appended (epoch 3).
+    lin.does(w, net, link_ui::Cmd::DisconnectLink(cid, lid))
+    let count_after_kick = bl_json(net.answers.with_lock(fn(s : String) -> String { s }), room + "/link_keys").get_array("link_keys").unwrap_or([]).length()
+    debug_assert(count_after_kick == 3, "kick appended link_key_box_b64 (ep 1+2+3), got " + count_after_kick.to_string())
+
+    // forget_used_link_native does NOT wipe an in-flight replacement secret when item.join_id != kept.join_id.
+    let _ = ao_ok(keep_by_link_native(w, lin.cfg.home_dir, cid, [("secret", json::Json::str("replacement-secret")), ("join_id", json::Json::str("jid-new"))]))
+    forget_used_link_native(w, lin.cfg.home_dir, json::Json::obj([
+      ("channel_id", bl_text(cid)),
+      ("join_link", json::Json::obj([("state", bl_text("expired")), ("join_id", bl_text("jid-old"))])),
+    ]))
+    debug_assert(by_link_of_native(w, lin.cfg.home_dir, cid).get_str("secret").unwrap_or("") == "replacement-secret", "kept replacement secret")
+
+    // Restore real link secret so link_is_good / GaveOut / Maya join work cleanly.
+    let real_secret = ao_ok(of_core_native(link_core::decode_join_link(lin.links[0])))
+    let _ = ao_ok(keep_by_link_native(w, lin.cfg.home_dir, cid, [
+      ("secret", json::Json::str(b64url_encode(real_secret))),
+      ("join_id", json::Json::str("jid-old")),
+      ("link_out", json::Json::bool(false)),
+    ]))
+    handle_cmd_native(w, lin.cfg, link_ui::Cmd::GaveOut(link_ui::GivenOut::LinkOf(cid)), fn(_e : link_ui::Ev) -> Unit {})
+    debug_assert(by_link_of_native(w, lin.cfg.home_dir, cid).get_bool("link_out").unwrap_or(false), "GaveOut persisted link_out=true")
+
+    // Maya joins and opens ALL 3 link_keys (epochs 1, 2, 3) even if local link_is_good says stale.
+    let (info, roster) = match fetch_channel_info_and_roster_native(w, lin.cfg, cid) { Ok(p) => p; Err(e) => panic(e) }
+    let _ = info
+    let link_obj = match roster.core_roster.join_link { Some(l) => l; None => panic("missing link") }
+    let stale_kept = json::Json::obj([("secret", bl_text(b64url_encode(real_secret))), ("link_until_ms", json::Json::int(clock_now_ms(w) + 60000L)), ("link_out", json::Json::bool(true))])
+    debug_assert(!link_is_good_native(stale_kept, link_obj, clock_now_ms(w)), "stale link replaced on sender side")
+    let unsent_old = json::Json::obj([("secret", bl_text(b64url_encode(real_secret))), ("link_until_ms", json::Json::int(clock_now_ms(w) + link_core::join_link_max_ttl_ms - 3700000L)), ("link_out", json::Json::bool(false))])
+    debug_assert(!link_is_good_native(unsent_old, link_obj, clock_now_ms(w)), "unsent link older than 1h replaced on sender side")
+    // Verify server-accepted join still succeeds for Maya and Maya reads all epochs.
+    maya.does(w, net, link_ui::Cmd::OpenLink(lin.links[0]))
+    maya.does(w, net, link_ui::Cmd::EnterByLink(false))
+    debug_assert(maya.take().ends_with("into the chat; idle"), "Maya joined using all 3 link_keys")
+
+    // RemovePerson must NOT include link_key_box_b64 (and link is used anyway).
+    let (_, roster_after_join) = match fetch_channel_info_and_roster_native(w, lin.cfg, cid) { Ok(p) => p; Err(e) => panic(e) }
+    let rm_entry = match sign_change_native(w, lin.cfg, cid, ListChange::RemovePerson(maya.who.uid, maya.who.root), info, roster_after_join) { Ok(e) => e; Err(e) => panic(fetch_op_error_msg(e)) }
+    debug_assert(rm_entry.for_link.length() == 0, "RemovePerson omits link_key_box_b64")
+  })
+}
+
+test "legacy expired link still returns no link again" (w : World) {
+  bl_ahead(w, fn(net : BlNet, lin : BlSide, _maya : BlSide, cid : String, _heard : LaHeard, _does : (link_ui::Cmd) -> Unit, _dirty : () -> Unit) -> Unit {
+    let room = "/api/v1/channels/" + cid
+    net.answers.update(fn(old : String) -> String {
+      let info = bl_json(old, room)
+      bl_set(old, room, ao_with(info, "join_link", ao_with(info.get("join_link").unwrap_or(json::Json::null()), "state", bl_text("expired"))))
+    })
+    lin.does(w, net, link_ui::Cmd::LinkAgain(cid))
+    ao_says(lin.take(), "no link again", "legacy expired link refuses replacement")
+  })
+}

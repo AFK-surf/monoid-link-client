@@ -68,7 +68,7 @@ fn bl_take(answers : String, uid : String, path : String, body : String, now_ms 
     let info = json::Json::obj([
       ("channel_id", bl_text(text("channel_id"))), ("kind", bl_text("chat")), ("mode", bl_text(text("mode"))), ("title", bl_text(text("title"))),
       ("current_epoch", json::Json::int(1L)), ("recoverable_from_epoch", json::Json::int(1L)), ("next_seq", json::Json::int(1L)),
-      ("for_join_link", json::Json::bool(said.get_bool("for_join_link").unwrap_or(false))), ("members_meta", json::Json::arr([bl_member(answers, uid)])),
+      ("for_join_link", json::Json::bool(said.get_bool("for_join_link").unwrap_or(false))), ("from_start", json::Json::bool(said.get_bool("from_start").unwrap_or(false))), ("members_meta", json::Json::arr([bl_member(answers, uid)])),
     ])
     let mut out = bl_set(answers, room, info)
     out = match bl_append(out, room, said.get("roster_entry").unwrap_or(json::Json::null()), said.get_array("epoch_boxes").unwrap_or([])) { Some(o) => o; None => return no(409, "conflict") }
@@ -96,10 +96,13 @@ fn bl_take(answers : String, uid : String, path : String, body : String, now_ms 
       let u = m.get_str("user_id").unwrap_or("")
       chains.push(json::Json::obj([("user_id", bl_text(u)), ("keychain", bl_json(answers, "/api/v1/users/" + u + "/keychain"))]))
     }
-    return (200, json_stringify_or_empty(json::Json::obj([
+    let p_fields : Array[(String, json::Json)] = [
       ("channel_id", info.get("channel_id").unwrap_or(json::Json::null())), ("state", bl_text(state)), ("card_b64", link.get("card_b64").unwrap_or(json::Json::null())),
       ("roster_entries", json::Json::arr(bl_json(answers, room + "/roster").get_array("roster_entries").unwrap_or([]))), ("keychains", json::Json::arr(chains)),
-    ])), answers)
+    ]
+    let lks = bl_json(answers, room + "/link_keys").get_array("link_keys").unwrap_or([])
+    if lks.length() > 0 { p_fields.push(("link_keys", json::Json::arr(lks))) }
+    return (200, json_stringify_or_empty(json::Json::obj(p_fields)), answers)
   }
   if path == "/api/v1/auth/logout" { return (200, "{}", answers) }
   if !path.starts_with("/api/v1/channels/") || path.length() < "/api/v1/channels/".length() + 36 {
@@ -119,34 +122,55 @@ fn bl_take(answers : String, uid : String, path : String, body : String, now_ms 
     ]))
     return (200, "{}", bl_set(answers, "/api/v1/links", json::Json::obj([("links", json::Json::arr(links))])))
   }
+  let push_link_key = fn(cur : String, ep : Int64, box_b64 : String) -> String {
+    if box_b64.length() == 0 { return cur }
+    let lks = bl_json(cur, room + "/link_keys").get_array("link_keys").unwrap_or([])
+    lks.push(json::Json::obj([("epoch_id", json::Json::int(ep)), ("key_box_b64", bl_text(box_b64))]))
+    bl_set(cur, room + "/link_keys", json::Json::obj([("link_keys", json::Json::arr(lks))]))
+  }
   if what.ends_with("/admit") {
     let (st, next) = ao_take_admission(answers, path, body)
     if st != 200 { return (st, ao_error(st), next) }
     let mut out = next
     let epoch = said.get("roster_entry").unwrap_or(json::Json::null()).get_i64("epoch_id").unwrap_or(0L)
     for b in said.get_array("epoch_boxes").unwrap_or([]) { out = bl_set(out, room + "/epochs/" + epoch.to_string() + "/box?recipient_id=" + b.get_str("recipient_id").unwrap_or(""), b) }
+    for b in said.get_array("earlier_boxes").unwrap_or([]) {
+      let bep = b.get_i64("epoch_id").unwrap_or(0L)
+      out = bl_set(out, room + "/epochs/" + bep.to_string() + "/box?recipient_id=" + b.get_str("recipient_id").unwrap_or(""), b)
+    }
+    out = push_link_key(out, epoch, text("link_key_box_b64"))
     return (200, "{}", out)
   }
   if what == "/join-links" {
     let payload = bl_entry(entry).payload
     let ends = payload.expires_at_ms.unwrap_or(0L)
     debug_assert(ends > now_ms && ends - now_ms <= link_core::join_link_max_ttl_ms, "the link lasts a day at the most")
+    let prev_link = info.get("join_link").unwrap_or(json::Json::null())
+    if prev_link.get_str("state").unwrap_or("") == "used" { return no(400, "join_proof_invalid") }
     if bl_room_of(answers, text("lookup_hash_b64")) != "" { return no(400, "a link of this chat is there") }
-    let out = match bl_append(answers, room, entry, []) { Some(o) => o; None => return no(409, "conflict") }
-    let link = json::Json::obj([("join_id", bl_text(payload.join_id.unwrap_or(""))), ("state", bl_text("open")), ("expires_at_ms", json::Json::int(ends)), ("card_b64", bl_text(text("card_b64")))])
+    let mut out = match bl_append(answers, room, entry, []) { Some(o) => o; None => return no(409, "conflict") }
+    let old_hash = prev_link.get_str("lookup_hash_b64").unwrap_or("")
+    if old_hash.length() > 0 { out = ao_put(out, "link " + old_hash, "") }
+    let lks = said.get_array("link_keys").unwrap_or([])
+    out = bl_set(out, room + "/link_keys", json::Json::obj([("link_keys", json::Json::arr(lks))]))
+    let link = json::Json::obj([("join_id", bl_text(payload.join_id.unwrap_or(""))), ("state", bl_text("open")), ("expires_at_ms", json::Json::int(ends)), ("card_b64", bl_text(text("card_b64"))), ("lookup_hash_b64", bl_text(text("lookup_hash_b64")))])
     return (200, "{}", ao_put(bl_set(out, room, ao_with(bl_json(out, room), "join_link", link)), "link " + text("lookup_hash_b64"), room))
   }
   if what == "/join" {
     let link = info.get("join_link").unwrap_or(json::Json::null())
     if bl_room_of(answers, bl_hash(said)) != room { return no(404, "not_found") }
     if link.get_str("state").unwrap_or("") != "open" { return no(410, "join_link_used") }
-    let out = match bl_append(answers, room, entry, said.get_array("epoch_boxes").unwrap_or([])) { Some(o) => o; None => return no(409, "conflict") }
+    let mut out = match bl_append(answers, room, entry, said.get_array("epoch_boxes").unwrap_or([])) { Some(o) => o; None => return no(409, "conflict") }
+    for b in said.get_array("earlier_boxes").unwrap_or([]) {
+      let bep = b.get_i64("epoch_id").unwrap_or(0L)
+      out = bl_set(out, room + "/epochs/" + bep.to_string() + "/box?recipient_id=" + b.get_str("recipient_id").unwrap_or(""), b)
+    }
     let metas = info.get_array("members_meta").unwrap_or([])
     metas.push(bl_member(answers, uid))
     return (200, "{}", bl_set(out, room, ao_with(ao_with(bl_json(out, room), "members_meta", json::Json::arr(metas)), "join_link", ao_with(link, "state", bl_text("used")))))
   }
   if what == "/envelopes" {
-    if info.get_array("members_meta").unwrap_or([]).length() < 2 { return no(409, "waiting_for_peer") }
+    if info.get_array("members_meta").unwrap_or([]).length() < 2 && !info.get_bool("from_start").unwrap_or(false) { return no(409, "waiting_for_peer") }
     return ao_take_message(answers, room, body)
   }
   if what.ends_with("/disconnect") {
@@ -156,13 +180,17 @@ fn bl_take(answers : String, uid : String, path : String, body : String, now_ms 
       links.push(if l.get_str("link_id").unwrap_or("") == lid { ao_with(l, "state", bl_text("revoked")) } else { l })
     }
     let mut out = bl_set(answers, "/api/v1/links", json::Json::obj([("links", json::Json::arr(links))]))
+    let mut last_ep = 0L
     for e in said.get_array("roster_entries").unwrap_or([]) {
+      last_ep = e.get_i64("epoch_id").unwrap_or(last_ep)
       out = match bl_append(out, room, e, said.get_array("epoch_boxes").unwrap_or([])) { Some(o) => o; None => return no(409, "conflict") }
     }
+    out = push_link_key(out, last_ep, text("link_key_box_b64"))
     return (200, "{}", out)
   }
   if what == "/roster" {
     let mut out = match bl_append(answers, room, entry, said.get_array("epoch_boxes").unwrap_or([])) { Some(o) => o; None => return no(409, "conflict") }
+    out = push_link_key(out, entry.get_i64("epoch_id").unwrap_or(0L), text("link_key_box_b64"))
     let parsed = bl_entry(entry)
     if parsed.kind == link_core::RosterEntryKind::MemberRemove {
       let gone_uid = parsed.payload.member_user_id.unwrap_or("")
@@ -460,7 +488,11 @@ fn bl_with(w : World, act : (BlNet, BlSide, BlSide, BlSide) -> Unit) -> Unit {
           let _ = gets.fetch_add(1)
           let mut out = ""
           answers.with_lock(fn(v : String) -> Unit { out = bl_get(v, uid, path) })
-          mock_http_reply(w, cfd, if out == "" { 404 } else { 200 }, if out == "" { ao_error(404) } else { out })
+          if out == "fails=503" {
+            mock_http_reply(w, cfd, 503, ao_error(503))
+          } else {
+            mock_http_reply(w, cfd, if out == "" { 404 } else { 200 }, if out == "" { ao_error(404) } else { out })
+          }
         }
         tcp_close(w, cfd)
       }
@@ -1097,12 +1129,17 @@ fn bl_reads(w : World, side : BlSide, cid : String) -> String {
   out.join(",")
 }
 
-/// Lin's chat with its link out and nobody in, and what is heard of her messages.
+/// Lin's legacy (non-`from_start`) chat with its link out and nobody in, and what is heard of her messages.
 fn bl_ahead(w : World, act : (BlNet, BlSide, BlSide, String, LaHeard, (link_ui::Cmd) -> Unit, () -> Unit) -> Unit) -> Unit {
   bl_with(w, fn(net : BlNet, lin : BlSide, maya : BlSide, _chen : BlSide) -> Unit {
     keep_keys_in_native(lin.cfg.home_dir, KeyStore::InFiles)
-    lin.does(w, net, link_ui::Cmd::StartChat(BL_TASK, false))
-    let cid = bl_cid(lin.token(0))
+    let cid = match make_chat_native(w, lin.cfg, "", "persistent", 0L, for_join_link=false) { Ok(id) => id; Err(e) => panic(e) }
+    let room = "/api/v1/channels/" + cid
+    net.answers.update(fn(old : String) -> String {
+      bl_set(old, room, ao_with(bl_json(old, room), "for_join_link", json::Json::bool(true)))
+    })
+    debug_assert(give_link_native(w, lin.cfg, cid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }, fallback_task=BL_TASK), "legacy link opened")
+    let _ = lin.take()
     let heard = LaHeard::{ words: [] }
     let quiet = fn(_e : link_ui::Ev) -> Unit {}
     act(net, lin, maya, cid, heard, fn(c : link_ui::Cmd) -> Unit { handle_cmd_native(w, lin.cfg, c, la_heard(heard, quiet)) }, fn() -> Unit {
@@ -1432,7 +1469,8 @@ test "a link that was not made once its key was kept is made as it is asked for 
     for _ in 0..<2 { lin.does(w, net, link_ui::Cmd::LinkAgain(cid)) }
     debug_assert(lin.links.length() == 2 && lin.links[0] == lin.links[1] && key() == kept, "one link, had twice, by the key that was kept: \{lin.take()}")
     ao_says(net.list(), "channel.create join.open", "made once")
-    // (one whose day is over is not given any more)
+    // (on a from_start chat, an expired unused link is seamlessly replaced with a new one)
+    let first_link = lin.links[0]
     let _ = lin.take()
     let room = "/api/v1/channels/" + cid
     net.answers.update(fn(old : String) -> String {
@@ -1440,7 +1478,7 @@ test "a link that was not made once its key was kept is made as it is asked for 
       bl_set(old, room, ao_with(info, "join_link", ao_with(info.get("join_link").unwrap_or(json::Json::null()), "state", bl_text("expired"))))
     })
     lin.does(w, net, link_ui::Cmd::LinkAgain(cid))
-    ao_says(lin.take(), "no link again", "its day is over")
+    debug_assert(lin.links.length() == 3 && lin.links[2] != first_link && lin.links[2].starts_with("https://"), "expired from_start link replaced: " + lin.take())
   })
 }
 
