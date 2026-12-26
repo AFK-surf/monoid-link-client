@@ -7,6 +7,15 @@ export function chatWords(lang) {
   const index = locales.indexOf(lang);
   const tr = (...words) => words[index] ?? words[2];
   return {
+    pairUpdate: tr("页面有新版本，刷新一下再扫", "頁面有新版本，重新整理後再掃", "A new version is available. Refresh the page and scan again.", "新しいバージョンがあります。ページを再読み込みしてからスキャンしてください。", "새 버전이 있어요. 페이지를 새로고침한 다음 다시 스캔하세요."),
+    pairDraft: tr("刷新会丢掉还没发的内容。", "重新整理會丟失還沒送出的內容。", "Refreshing will discard unsent messages and drafts.", "再読み込みすると未送信の内容が消えます。", "새로고침하면 보내지 않은 내용이 사라져요."),
+    refresh: tr("刷新", "重新整理", "Refresh", "再読み込み", "새로고침"),
+    pairToPhone: tr("在手机上接着聊", "在手機上接著聊", "Continue on your phone", "スマホで続ける", "휴대폰에서 이어가기"),
+    pairToComputer: tr("在电脑上接着聊", "在電腦上接著聊", "Continue on your computer", "パソコンで続ける", "컴퓨터에서 이어가기"),
+    alsoOnPhone: tr("手机上也有了", "手機上也有了", "Chats are on your phone too", "スマホでも開けます", "휴대폰에서도 볼 수 있어요"),
+    alsoOnComputer: tr("电脑上也有了", "電腦上也有了", "Chats are on your computer too", "パソコンでも開けます", "컴퓨터에서도 볼 수 있어요"),
+    fromPhone: tr("在手机上聊过？", "在手機上聊過？", "Chatted on your phone?", "スマホでチャットしましたか？", "휴대폰에서 대화한 적이 있나요?"),
+    fromComputer: tr("在电脑上聊过？", "在電腦上聊過？", "Chatted on your computer?", "パソコンでチャットしましたか？", "컴퓨터에서 대화한 적이 있나요?"),
     copyAI: tr("复制指令给我的 AI", "複製指令給我的 AI", "Copy AI instructions", "自分の AI 用に指示をコピー", "내 AI에 보낼 지침 복사"),
     connectMine: tr("接入我的 AI", "接入我的 AI", "Connect my AI", "自分の AI を接続", "내 AI 연결"),
     linkCopied: tr("邀请链接已复制，发给对方", "邀請連結已複製，傳給對方", "Link copied. Send it to them.", "招待リンクをコピーしました。相手に送ってください", "초대 링크를 복사했어요. 상대방에게 보내세요."),

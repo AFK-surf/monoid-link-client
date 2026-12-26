@@ -1189,6 +1189,64 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       assert.equal(said.includes("别的设备上的聊天不动"), elsewhere);
     }
   });
+
+  await t.test("a press cannot clear chats under an outdated warning", async () => {
+    await mount();
+    await resume();
+    await type("in flight");
+    await enter();
+    const [[id, request]] = await commands("SendMessage");
+    await tap("#history");
+    await tap("#profile");
+    await tap("#dialog-body .danger");
+    const detail = () => read("document.querySelector('#dialog-body p').innerText");
+    assert.match(await detail(), /1 条消息.*找不回来/);
+    await emit("KeptElsewhere", true);
+    assert.match(await detail(), /1 条消息.*别的设备上的聊天不动/);
+    await tap(".choices .danger", () => emit("KeptElsewhere", false));
+    assert.deepEqual(await commands("ClearLocalChats"), []);
+    assert.match(await detail(), /1 条消息.*找不回来/);
+    assert.equal(await read("document.activeElement.textContent"), "取消");
+    await emit("MessageSendResult", request, id, true, false, "");
+    assert.doesNotMatch(await detail(), /没确定发出/);
+    await run(`chat.receive({ t: "KeptElsewhere", a: [true] });
+      document.querySelector(".choices .danger").click()`);
+    assert.deepEqual(await commands("ClearLocalChats"), [], "check again before the next paint");
+    assert.match(await detail(), /别的设备上的聊天不动/);
+    await tap(".choices .danger");
+    await emit("KeptElsewhere", false);
+    const lastCopy = { t: "ClearChatsFailed", a: ["Only here"], ask_again: true,
+      retry_force: false, can_force: false };
+    await event(lastCopy);
+    assert.match(await detail(), /找不回来/);
+    assert.deepEqual(await read('[...document.querySelectorAll(".choices button")].map(b => b.innerText)'), ["清除", "取消"]);
+    assert.equal(await read("document.activeElement.textContent"), "取消");
+    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    await emit("KeptElsewhere", true);
+    assert.match(await detail(), /别的设备上的聊天不动/);
+    await emit("KeptElsewhere", false);
+    assert.match(await detail(), /找不回来/);
+    await tap(".choices .danger");
+    assert.deepEqual(await commands("ClearLocalChats"), [[false], [false]]);
+  });
+
+  await t.test("a warning about the last copy can be cancelled without losing a draft", async () => {
+    await mount({ width: 390, lang: "en" });
+    await resume();
+    await emit("KeptElsewhere", true);
+    await type("keep this");
+    await tap("#history");
+    await tap("#profile");
+    await tap("#dialog-body .danger");
+    await tap(".choices .danger");
+    await emit("KeptElsewhere", false);
+    await event({ t: "ClearChatsFailed", a: ["Only here"], ask_again: true });
+    assert.equal(await read("document.activeElement.textContent"), "Cancel");
+    await enter();
+    assert(!await visible(".choices"));
+    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    assert.equal(await read("editor.value"), "keep this");
+  });
 });
 
 test("live arrivals follow the bottom through editor and viewport changes until the reader scrolls up", { timeout: 60000 }, async t => {

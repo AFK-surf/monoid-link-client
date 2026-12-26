@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { locales, pickShellLang } from "./locale.mjs";
 import { shellWords } from "./shell-words.mjs";
 import { chatWords } from "./chat-words.mjs";
+import { pairWords } from "./pair-words.mjs";
 
 test("the first supported browser language names one of the packaged modules", () => {
   for (const [languages, lang] of [
@@ -17,7 +18,7 @@ test("the first supported browser language names one of the packaged modules", (
 });
 
 test("each language has a complete set of page and message labels", () => {
-  for (const labels of [chatWords, lang => shellWords[lang]]) {
+  for (const labels of [chatWords, pairWords, lang => shellWords[lang]]) {
     const keys = Object.keys(labels("en")).sort();
     for (const lang of locales) {
       const row = labels(lang);

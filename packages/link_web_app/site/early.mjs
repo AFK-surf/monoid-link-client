@@ -1,26 +1,30 @@
 // Bundle as a synchronous, external head script. Start both requests in the
 // same turn, after removing the invitation, without waiting for the DOM.
 import { pickShellLang } from "./locale.mjs";
+import { pairingInApp } from "./language.mjs";
+
+const embedded = pairingInApp(location.pathname, navigator.userAgent, navigator.maxTouchPoints, navigator.platform);
 
 // Only this closure retains the fragment and the in-flight response while
 // a module is loading or being retried. Never put either on window.
-let pendingHash = location.hash.slice(1);
-if (pendingHash) document.documentElement.classList.add("joining");
-if (location.hash || location.search) {
+let pendingHash = embedded ? "" : location.hash.slice(1);
+if (embedded || pendingHash) document.documentElement.classList.add("joining");
+if (!embedded && (location.hash || location.search)) {
   try { history.replaceState(null, "", location.pathname); } catch {}
 }
 
 // Share one fetch with the module. A preload can still cause WebKit to
 // request the core twice. The network error is handled when boot awaits it.
 const script = document.currentScript;
-const core = script.dataset.core;
-let request = fetch(core, { credentials: "same-origin" });
-request.catch(() => {});
+const assets = script.dataset;
+let request = embedded ? null : fetch(assets.core, { credentials: "same-origin" });
+request?.catch(() => {});
 
 const lang = pickShellLang(navigator);
 const [htmlLang, opening, title, again] = __LINK_EARLY__[lang];
 document.documentElement.lang = htmlLang;
-const url = new URL(script.getAttribute("data-boot-" + lang), script.src);
+const pair = script.getAttribute("data-pair-" + lang);
+const url = new URL(embedded ? pair : script.getAttribute("data-boot-" + lang), script.src);
 const parsed = new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
 let attempts = 0;
 
@@ -54,7 +58,8 @@ async function load() {
     return;
   }
   await parsed;
-  page.mount(pendingHash, request, core);
+  if (embedded) return page.openElsewhere(lang, /MicroMessenger/i.test(navigator.userAgent));
+  page.mount(pendingHash, request, { ...assets, pair });
   pendingHash = "";
   request = null;
 }
