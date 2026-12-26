@@ -1,0 +1,446 @@
+// A connection belongs to the desktop that opened it, never to a draft or a
+// restored page. Keep it separate from message composition and chat history.
+import "desktop_ui"
+import "link_core"
+import "link_model" as model
+import "signals"
+import "ui"
+import "view"
+
+// A worker can outlive the page to which it was bound.
+let computer_generation : AtomicInt = AtomicInt::new(0)
+
+#derive(Eq)
+struct ComputerTarget {
+  link : String
+  owner : String
+  mine : Bool
+  name : String
+}
+
+fn computer_target(ch : model::ChannelRecoverability, l : model::ActiveLink) -> Option[ComputerTarget] {
+  // A pending invitation may be given a local owner before there is a
+  // verified one. Only a current member on the chat's signed list counts.
+  let who = l.owner
+  if l.link_id == "" || !who.is_known() || who.at >= ch.people.length() { return None }
+  let owner = ch.people[who.at]
+  let then = who.people[who.at]
+  if !owner.here || !then.here || owner.user_id == "" || owner.user_id != then.user_id ||
+     owner.me != then.me || owner.me != l.owner_is_me { return None }
+  let name = model::own_name(link_core::clean_join_text(l.agent_label))
+  Some(ComputerTarget::{ link: l.link_id, owner: owner.user_id, mine: owner.me, name })
+}
+
+fn computer_room(cur : model::UiSnapshot, room : String, now : Int64) -> Option[model::ChannelRecoverability] {
+  guard room != "" && model::find_channel(cur, room) is Some(ch) else { return None }
+  if !cur.onboarding.account_signed_in || cur.onboarding.needs_device_recovery || model::is_web_client(cur) ||
+     ch.over != model::ChatEnd::GoesOn || (ch.expires_at_ms > 0L && ch.expires_at_ms <= now) ||
+     model::undone_of_chat(cur, room) != model::Undone::Nothing || model::doubt_of_chat(cur, room).any() ||
+     model::is_waiting_device_room(cur, room) || room_out_of_reach(cur, room) { return None }
+  Some(ch)
+}
+
+fn computer_online(cur : model::UiSnapshot) -> Bool {
+  cur.online && cur.ws_connected && cur.connection_state == model::ConnectionState::Online
+}
+
+fn computer_targets(cur : model::UiSnapshot, room : String, now : Int64) -> Array[ComputerTarget] {
+  guard computer_room(cur, room, now) is Some(ch) else { return [] }
+  let out : Array[ComputerTarget] = []
+  for pair in model::room_links(cur, room) {
+    let (l, state) = pair
+    if state != model::AgentState::Connected || model::effective_link_state(l, now) != model::AgentState::Connected ||
+       model::is_spent(cur, room, l.link_id) { continue }
+    if computer_target(ch, l) is Some(target) { out.push(target) }
+  }
+  out
+}
+
+/// A signed message can introduce or change an AI's display name. Keep
+/// the label seen at selection, but bind consent to its link and owner.
+fn ComputerTarget::matches(self : ComputerTarget, ch : model::ChannelRecoverability, l : model::ActiveLink) -> Bool {
+  guard l.channel_id == ch.channel_id && l.link_id == self.link && computer_target(ch, l) is Some(current) else { return false }
+  current.owner == self.owner && current.mine == self.mine
+}
+
+/// Check the same owner and link, including the account holding the window.
+fn computer_expiry(cur : model::UiSnapshot, room : String, target : ComputerTarget, now : Int64, limit : Int64) -> Int64 {
+  guard computer_online(cur) && computer_room(cur, room, now) is Some(ch) else { return 0L }
+  if model::is_spent(cur, room, target.link) { return 0L }
+  for pair in model::room_links(cur, room) {
+    let (l, state) = pair
+    if state == model::AgentState::Connected && target.matches(ch, l) {
+      let mut until = limit
+      for end in [ch.expires_at_ms, l.expires_at_ms] {
+        if end > 0L && end < until { until = end }
+      }
+      return until
+    }
+  }
+  0L
+}
+
+fn computer_loss(cur : model::UiSnapshot, room : String, target : ComputerTarget, now : Int64) -> model::ComputerStop {
+  if !computer_online(cur) { return .Offline }
+  guard model::find_channel(cur, room) is Some(ch) else { return .RosterChanged }
+  if ch.over == .LinkRanOut || (ch.expires_at_ms > 0L && ch.expires_at_ms <= now) { return .Expired }
+  if computer_room(cur, room, now) is None { return .RosterChanged }
+  for l in cur.links {
+    if l.channel_id == room && l.link_id == target.link {
+      if model::effective_link_state(l, now) == .Expired { return .Expired }
+      if !target.matches(ch, l) { return .RosterChanged }
+      break
+    }
+  }
+  .Unavailable
+}
+
+#derive(Eq)
+enum ComputerReview {
+  Action
+  Preview
+  BadName(Int)
+  NewLocation(Int)
+}
+
+#derive(Eq)
+enum ComputerReceipt {
+  Sent
+  Saved
+  Copied
+  Declined
+  Failed
+}
+
+fn computer_receipt(reply : link_core::ComputerReply) -> ComputerReceipt {
+  match reply {
+    .Text(_) => .Sent
+    .Saved => .Saved
+    .Copied => .Copied
+    .Declined => .Declined
+    .Failed => .Failed
+  }
+}
+
+#derive(Eq)
+enum ComputerStep {
+  Opening(ComputerReview)
+  Review(ComputerReview)
+  Choosing(Int)
+  Checking
+  Starting
+  Working
+  Finishing(ComputerReceipt)
+}
+
+struct ComputerRequest {
+  id : String
+  action : link_core::ComputerAction
+  step : ComputerStep
+  permit : Option[model::ComputerPermit]
+  attempt : Int
+  path : String
+  preview : String
+}
+
+/// Only the local file worker sees the suffix. The AI receives a single
+/// reply with the original request ID, regardless of how many panels ran.
+fn ComputerRequest::operation(self : ComputerRequest) -> String {
+  if self.attempt == 0 { self.id } else { "\{self.id}#\{self.attempt}" }
+}
+
+struct ComputerSession {
+  generation : Int
+  account : (String, String)
+  room : String
+  target : ComputerTarget
+  suffix : String
+  expires : Int64
+  connected : Bool
+  seen : Map[String, Bool]
+  request : Option[ComputerRequest]
+  saved : Option[(String, String)]
+}
+
+struct Computer {
+  root : view::View
+  flow : LinkFlow
+  room : () -> String
+  files : ui::Worker[ComputerFileCmd, ComputerFileEv]
+  dialog : desktop_ui::DialogHost
+  session : signals::Signal[Option[ComputerSession]]
+  // A local completion may race a stop. Keep only the identity of the
+  // in-flight write, never a file name, path, preview or authorization.
+  last_write : signals::Ref[Option[(Int, String, String, (String, String))]]
+  cancel_expiry : signals::Ref[() -> Unit]
+  cancel_save : signals::Ref[() -> Unit]
+}
+
+fn Computer::new(root : view::View, flow : LinkFlow, visible : () -> String, files : ui::Worker[ComputerFileCmd, ComputerFileEv]) -> Computer {
+  let c = Computer::{
+    root, flow, room: visible, files,
+    dialog: desktop_ui::DialogHost::new(),
+    session: signals::signal_ref(None),
+    last_write: signals::ref_new(None),
+    cancel_expiry: signals::ref_new(fn() { () }),
+    cancel_save: signals::ref_new(fn() { () }),
+  }
+  root.reacts(visible, fn(_room : String) { c.stop() }, at_start=false)
+  root.reacts(lang_seen, fn(_language : model::Lang) {
+    if c.session.untracked() is Some(s) && s.request is Some(r) && r.step is .Opening(what) {
+      c.advance(s, ComputerRequest::{ ..r, step: .Review(what) })
+    }
+    c.dialog.close()
+  }, at_start=false)
+  // A fast file answer can arrive while the first question is still
+  // closing. Start a fresh dialog when that transition finishes. Consume
+  // the opening once, so Escape leaves the preview available in the bar.
+  root.reacts(fn() -> Option[(Int, String, ComputerReview)] {
+    guard c.session.get() is Some(s) && s.request is Some(r) && r.step is .Opening(what) && !c.dialog.is_open() else { return None }
+    Some((s.generation, r.id, what))
+  }, fn(key) {
+    if key is Some((gen, id, what)) && c.pending(gen, id, .Opening(what)) is Some((s, r)) {
+      c.advance(s, ComputerRequest::{ ..r, step: .Review(what) })
+      c.review(gen, id, what)
+    }
+  })
+  root.reacts(fn() { flow.page.rev.get() }, fn(_rev : Int) {
+    if c.session.untracked() is Some(s) { let _ = c.live(s.generation) }
+  }, at_start=false)
+  root.owns(fn() { c.stop(unmount=true) })
+  c
+}
+
+fn Computer::now(self : Computer) -> Int64 {
+  let now = match self.flow.clock { Some(clock) => clock(); None => ui::wall_ms().to_int64() }
+  let told = self.flow.page.told.v.now_ms
+  if now > told { now } else { told }
+}
+
+fn Computer::stop(self : Computer, reason~ : model::ComputerStop = model::ComputerStop::ByMe, tell~ : Bool = true, unmount~ : Bool = false, disconnect~ : Bool = false) -> Unit {
+  let active = self.session.untracked()
+  if active is Some(s) && s.request is Some(r) && r.permit is Some(p) { p.cancelled.store(1) }
+  self.last_write.v = None
+  self.session.set(None)
+  (self.cancel_expiry.v)()
+  self.cancel_expiry.v = fn() { () }
+  (self.cancel_save.v)()
+  self.cancel_save.v = fn() { () }
+  if !unmount { self.dialog.close() }
+  if active is Some(s) {
+    if tell { self.flow.worker.send(model::Cmd::Computer(model::ComputerCmd::Stop(s.generation))) }
+    if !unmount && (reason != model::ComputerStop::ByMe || disconnect) {
+      let notice = match s.request {
+        Some(r) if r.step == .Finishing(.Saved) => computer_saved_offline()
+        Some(r) if r.step == .Finishing(.Copied) => computer_copied_offline()
+        Some(r) if r.step == .Finishing(.Sent) => computer_send_unknown()
+        Some(r) if r.step == .Finishing(.Failed) => "" // Keep the explanation of the failure.
+        Some(r) if r.step == .Working && r.action is .SaveText(_, _) => {
+          self.last_write.v = Some((s.generation, r.operation(), s.room, s.account))
+          computer_save_unknown()
+        }
+        _ => computer_stopped(reason)
+      }
+      if notice != "" { (self.flow.say)(notice) }
+    }
+  }
+}
+
+fn Computer::schedule(self : Computer, s : ComputerSession) -> Unit {
+  (self.cancel_expiry.v)()
+  let gen = s.generation
+  self.cancel_expiry.v = ui::after(self.root, (s.expires - self.now()).to_double(), fn() {
+    if self.session.untracked() is Some(current) && current.generation == gen {
+      self.stop(reason=model::ComputerStop::Expired)
+    }
+  })
+}
+
+fn Computer::connect(self : Computer, room : String, target : ComputerTarget) -> Unit {
+  if !self.root.alive() || self.session.untracked() is Some(_) || (self.room)() != room { return () }
+  let cur = self.flow.page.told.v
+  let now = self.now()
+  let expires = computer_expiry(cur, room, target, now, now + 1800000L)
+  if expires <= now {
+    (self.flow.say)(computer_stopped(computer_loss(cur, room, target, now)))
+    return ()
+  }
+  self.last_write.v = None
+  let generation = computer_generation.fetch_add(1) + 1
+  let s = ComputerSession::{
+    generation, room, target, expires,
+    suffix: computer_suffix(target, computer_targets(cur, room, now).to_imm()),
+    account: (cur.onboarding.account_email, cur.onboarding.root_id_short),
+    connected: false, seen: Map::new(), request: None, saved: None,
+  }
+  self.session.set(Some(s))
+  self.schedule(s)
+  // An immediately restored room may never have changed since mount.
+  if !self.flow.worker.send(model::Cmd::ChatUp(room)) ||
+     !self.flow.worker.send(model::Cmd::Computer(model::ComputerCmd::Connect(generation, room, target.link))) {
+    self.stop(reason=model::ComputerStop::Failed)
+  }
+}
+
+/// Check live data, including changes not drawn yet. Deadlines can only shorten.
+fn Computer::live(self : Computer, generation : Int) -> Option[ComputerSession] {
+  guard self.root.alive() && self.session.untracked() is Some(s) && generation == s.generation else { return None }
+  let cur = self.flow.page.told.v
+  let now = self.now()
+  if (self.room)() != s.room || (cur.onboarding.account_email, cur.onboarding.root_id_short) != s.account {
+    self.stop()
+    return None
+  }
+  let end = computer_expiry(cur, s.room, s.target, now, s.expires)
+  if end <= now {
+    self.stop(reason=if now >= s.expires { model::ComputerStop::Expired } else { computer_loss(cur, s.room, s.target, now) })
+    return None
+  }
+  // A queued read, a clipboard callback and the final review all share the
+  // same authorization. The runtime retires it when it reports Finished.
+  if s.request is Some(r) && r.permit is Some(p) && !(r.step is .Finishing(_)) &&
+     !p.active(now, clock_monotonic_us()) {
+    self.stop(reason=if now >= p.expires_at_ms || clock_monotonic_us() >= p.until_us { .Expired } else { .RosterChanged })
+    return None
+  }
+  if end < s.expires {
+    let next = ComputerSession::{ ..s, expires: end }
+    self.session.set(Some(next))
+    self.schedule(next)
+    return Some(next)
+  }
+  Some(s)
+}
+
+/// Every asynchronous answer and every button is bound to the request *and*
+/// the exact step it was made for, including the final local text review.
+fn Computer::pending(self : Computer, gen : Int, id : String, step : ComputerStep) -> Option[(ComputerSession, ComputerRequest)] {
+  guard self.live(gen) is Some(s) && s.connected && s.request is Some(r) && r.id == id && r.step == step else { return None }
+  Some((s, r))
+}
+
+fn Computer::advance(self : Computer, s : ComputerSession, r : ComputerRequest) -> Unit {
+  self.session.set(Some(ComputerSession::{ ..s, request: Some(r) }))
+}
+
+fn Computer::finish(self : Computer, s : ComputerSession, r : ComputerRequest, result : link_core::ComputerReply) -> Unit {
+  // Do not retain local bytes or a path while waiting for the acknowledgement.
+  self.advance(s, ComputerRequest::{ ..r, step: .Finishing(computer_receipt(result)), path: "", preview: "" })
+  if !self.flow.worker.send(model::Cmd::Computer(model::ComputerCmd::Finish(s.generation, r.id, result))) {
+    self.stop(reason=model::ComputerStop::Failed)
+  }
+}
+
+fn Computer::fail(self : Computer, s : ComputerSession, r : ComputerRequest, why : String) -> Unit {
+  (self.flow.say)(why)
+  self.finish(s, r, .Failed)
+}
+
+fn Computer::allow(self : Computer, s : ComputerSession, r : ComputerRequest, path : String) -> Unit {
+  self.advance(s, ComputerRequest::{ ..r, step: .Checking, path })
+  if !self.flow.worker.send(model::Cmd::Computer(model::ComputerCmd::Allow(s.generation, r.id))) {
+    self.stop(reason=model::ComputerStop::Failed)
+  }
+}
+
+fn computer_valid(action : link_core::ComputerAction) -> Bool {
+  match action {
+    .ReadText => true
+    .SaveText(name, text) => link_core::valid_computer_name(name) && computer_reviewable(text)
+    .CopyText(text) => computer_reviewable(text)
+  }
+}
+
+fn Computer::hear(self : Computer, ev : model::ComputerEv) -> Unit {
+  match ev {
+    .Stopped(gen, why) => {
+      if self.session.untracked() is Some(s) && s.generation == gen { self.stop(reason=why, tell=false) }
+    }
+    .Connected(gen, expires) => {
+      guard self.live(gen) is Some(s) && !s.connected else { return () }
+      if expires <= self.now() { self.stop(reason=model::ComputerStop::Expired); return () }
+      let next = ComputerSession::{ ..s, connected: true, expires: if expires < s.expires { expires } else { s.expires } }
+      self.session.set(Some(next))
+      self.schedule(next)
+    }
+    .Asked(gen, id, action) => {
+      guard self.live(gen) is Some(s) && s.connected && s.request is None && id != "" && s.seen.get(id) is None else { return () }
+      s.seen.set(id, true)
+      let r = ComputerRequest::{ id, action, step: .Review(.Action), permit: None, attempt: 0, path: "", preview: "" }
+      if !computer_valid(action) { self.fail(s, r, computer_invalid()); return () }
+      self.advance(s, r)
+    }
+    .Ready(gen, id, permit) => {
+      guard self.pending(gen, id, .Checking) is Some((session, req)) else { return () }
+      self.begin(session, req, permit)
+    }
+    .Finished(gen, id, reply) => {
+      guard self.pending(gen, id, .Finishing(computer_receipt(reply))) is Some((s, r)) && link_core::computer_reply_matches(r.action, reply) else { return () }
+      self.session.set(Some(ComputerSession::{ ..s, request: None }))
+      match reply {
+        .Failed => () // The local failure already explained how to proceed.
+        _ => (self.flow.say)(computer_result(reply))
+      }
+    }
+  }
+}
+
+fn computer_desktop(cur : model::UiSnapshot) -> Bool {
+  let host = ui::platform()
+  let device = cur.onboarding.device_platform
+  (host == 0 || host == 3) && (device == "desktop" || device == "native_macos" || device == "native_windows")
+}
+
+/// Drop access at the local decision, even if the network action fails.
+fn Computer::before(self : Computer, cmd : model::Cmd) -> Unit {
+  match cmd {
+    .ClearLocalChats(_) | .SwitchAccount(_) | .LeaveChat(_) => self.last_write.v = None
+    _ => ()
+  }
+  guard self.session.untracked() is Some(s) else { return () }
+  match cmd {
+    .ClearLocalChats(_) | .SwitchAccount(_) => self.stop()
+    .RemovePerson(room, _) | .LeaveChat(room) => if room == s.room { self.stop() }
+    .DisconnectLink(room, link) => if room == s.room && link == s.target.link { self.stop() }
+    _ => ()
+  }
+}
+
+/// The worker may deliver a loss followed by a restoration in one frame.
+/// Do not let coalescing page updates make the first event disappear. While
+/// reloading the same account, the list is empty until its rooms arrive.
+fn Computer::changed(self : Computer, ev : model::Ev) -> Unit {
+  if self.last_write.v is Some((_, _, room, account)) {
+    match ev {
+      .AccountSwitched(_) | .LocalChatsCleared => self.last_write.v = None
+      .HydrateAccount(email, root, _, signed, _) => if !signed || (email, root) != account { self.last_write.v = None }
+      .SelectChannel(id) => if id != room { self.last_write.v = None }
+      .ChatOver(id, how) => if room == id && how != .GoesOn { self.last_write.v = None }
+      _ => ()
+    }
+  }
+  guard self.session.untracked() is Some(s) else { return () }
+  match ev {
+    .AccountSwitched(_) | .LocalChatsCleared => self.stop()
+    .IdentityGateError(err) => if err != model::Notice::Nothing { self.stop() }
+    .HydrateDeviceRecoveryRequired(yes, _) => if yes { self.stop() }
+    .HydrateAccount(email, root, _, signed, online) => {
+      if !signed || (email, root) != s.account { self.stop() }
+      else if !online { self.stop(reason=.Offline) }
+    }
+    .WsConnectionState(up) => if !up { self.stop(reason=.Offline) }
+    .ConnectionStateChanged(state) => if state != model::ConnectionState::Online { self.stop(reason=.Offline) }
+    .LinkDisconnected(room, link) => if room == s.room && link == s.target.link { self.stop(reason=.Unavailable) }
+    .ChatOver(room, how) => if room == s.room && how != model::ChatEnd::GoesOn {
+      self.stop(reason=if how == .LinkRanOut { .Expired } else { .RosterChanged })
+    }
+    .ChatUndone(room, how) => if room == s.room && how != model::Undone::Nothing { self.stop(reason=.RosterChanged) }
+    .HydrateClock(ms) => if ms >= s.expires { self.stop(reason=.Expired) }
+    .SelectChannel(_) | .GoOnWith(_) | .LinkOpened(_) | .ChatPeople(_, _) | .HydrateLink(_) |
+    .HydrateChannel(_) | .AiWaits(_, _, _) | .RoomDoubted(_, _, _, _) | .PersonDoubted(_, _) |
+    .PeopleDoubted(_) | .OutOfReach(_, _) | .ChatsWaitingDevice(_) | .ServerSyncDone(_, _) => {
+      if self.flow.page.hold.v == 0 { let _ = self.live(s.generation) }
+    }
+    _ => ()
+  }
+}

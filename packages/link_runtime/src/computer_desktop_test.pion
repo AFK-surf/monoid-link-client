@@ -1,0 +1,142 @@
+// The desktop and the live receiver share a real worker boundary. Only the
+// platform clipboard and window are supplied by the offscreen Tester.
+import "link_core"
+import "link_ui"
+import "ui"
+import "view"
+
+test "computer: desktop consent goes through the signed loopback before one clipboard write and a private receipt" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(870, lin, [maya])
+  let lid = ao_uuid(871)
+  let id = ao_uuid(872)
+  ao_admit(r, lin, lid, Some(lin.root), "Iris")
+  let base = link_ui::demo_snapshot()
+  let people = [
+    link_ui::ChatPerson::{ user_id: lin.uid, name: lin.name, here: true, me: true },
+    link_ui::ChatPerson::{ user_id: maya.uid, name: maya.name, here: true, me: false },
+  ].to_imm()
+  let now = clock_now_ms(w)
+  let ch = link_ui::ChannelRecoverability::{ ..base.onboarding.channels[0], channel_id: r.cid, people, peer_user_id: maya.uid, expires_at_ms: now + 3600000L }
+  let link = link_ui::ActiveLink::{ ..base.links[0], channel_id: r.cid, link_id: lid, agent_label: "Iris",
+    owner: link_ui::Who::{ people, at: 0 }, owner_is_me: true, expires_at_ms: now + 3600000L }
+  let snap = link_ui::UiSnapshot::{ ..base, now_ms: now, messages: [], links: [link], pending_invites: [],
+    onboarding: link_ui::OnboardingState::{ ..base.onboarding, channels: [ch] } }
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let outs : Array[(link_ui::Ev) -> Unit] = []
+    let events : Array[link_ui::ComputerEv] = []
+    let tell = fn(ev : link_ui::Ev) -> Unit {
+      if ev is link_ui::Ev::Computer(e) { events.push(e) }
+      take(ev)
+      (outs[0])(ev)
+    }
+    let f = pc_feed(r.cid, [], take).desk.feed(0, tell)
+    let worker = ui::Worker::inline(fn(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
+      if outs.length() == 0 { outs.push(emit) }
+      f.leaving(cmd)
+      match cmd {
+        link_ui::Cmd::ChatUp(cid) => f.desk.here.set_chat_up(0, cid)
+        link_ui::Cmd::Computer(c) => pc_command(w, cfg, f, c)
+        _ => ()
+      }
+    })
+    let files = ui::Worker::inline(fn(_cmd : link_ui::ComputerFileCmd, _emit : (link_ui::ComputerFileEv) -> Unit) -> Unit {
+      panic("copy never accesses files")
+    })
+    let host = link_ui::LinkPluginHost::{ ..rm_host(), relay_origin: cfg.base_url,
+      own_window: Some(link_ui::OwnWindow::{ on_title: fn(_) { () }, on_chat: fn(_) { () }, kept: link_ui::PageKept::new() }) }
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      link_ui::mount_link_plugin(root, host, worker, initial_snapshot=snap, now_ms_fn=fn() { clock_now_ms(w) },
+        computer_enabled=true, computer_files=files)
+    }, w=1000.0, h=720.0, platform=0)
+    let _ = worker.send(link_ui::Cmd::RefreshAll)
+    t.run_for(700.0)
+    t.click(view::Role::Button, label="连接这台电脑")
+    t.run_for(450.0)
+    t.click(view::Role::Button, has="Iris")
+    t.run_for(450.0)
+    let s = pc_session(f)
+    let text = "untrusted clipboard text"
+    let body = pc_body(w, s, lin, link_core::ComputerItem::Request(id, link_core::ComputerAction::CopyText(text)), label=Some("Nova"))
+    let _ = pc_append(w, cfg, r, s, body, lin.root)
+    pc_dirty(w, cfg, f, r.cid, tell)
+    t.run_for(450.0)
+    // The first signed message can replace the invitation label. Deliver that
+    // link refresh while consent is pending and check the original session.
+    let mut renamed = false
+    let _ = hydrate_all_native_opts(w, cfg, false, fn(ev : link_ui::Ev) -> Unit {
+      take(ev)
+      if ev is link_ui::Ev::HydrateLink(l) && l.link_id == lid && l.channel_id == r.cid {
+        renamed = l.agent_label == "Nova" && l.owner_is_me && l.state == link_ui::AgentState::Connected
+        (outs[0])(ev)
+      }
+    }, computer=Some(f))
+    t.run_for(450.0)
+    debug_assert(renamed && pc_session(f).id == s.id, "a new name for the same signed AI preserves the connection")
+    t.click(view::Role::Button, label="查看请求")
+    t.run_for(450.0)
+    debug_assert(t.find(text) is Some(_) && t.clipboard_writes() == 0 && events.length() == 2, "consent precedes any effect")
+    t.click(view::Role::Button, label="复制这段文字")
+    t.run_for(600.0)
+    debug_assert(t.clipboard_writes() == 1 && t.clipboard_reads() == 0 && t.clipboard() == text, "one approved clipboard write")
+    debug_assert(events.length() == 4 && events[2] is link_ui::ComputerEv::Ready(_, _, permit) && permit.cancelled.load() == 1 &&
+      events[3] is link_ui::ComputerEv::Finished(_, _, link_core::ComputerReply::Copied), "rechecked then acknowledged")
+    // Lose the socket before disposal so the last message is the receipt.
+    f.lost("", link_ui::ComputerStop::Offline)
+    t.run_for(450.0)
+    debug_assert(t.find("连接这台电脑") is Some(_) && f.watch() is None, "no automatic reconnection")
+    t.dispose()
+    files.close()
+    worker.close()
+  }))
+  seen.sound()
+  let answer = pc_sent(seen, r, lin, lid, ao_uuid(873))
+  debug_assert(pc_posts(seen) == 3 && answer.item is link_core::ComputerItem::Reply(rid, link_core::ComputerReply::Copied) && rid == id, "one private reply")
+}
+
+test "computer: desktop invitation carries the exact stdin join that admits the selected AI" (w : World) {
+  bl_with(w, fn(net : BlNet, lin : BlSide, _maya : BlSide, _chen : BlSide) -> Unit {
+    let worker = ui::Worker::inline(fn(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
+      if cmd is link_ui::Cmd::StartChatFor(_, true, _) {
+        by_link_cmd_native(w, lin.cfg, cmd, None, fn() -> Bool { true }, fn(ev : link_ui::Ev) -> Unit {
+          lin.hears(ev)
+          emit(ev)
+        }, elsewhere_ttl_ms=link_ui::STANDALONE_AI_INVITE_TTL_MS, card_scope="computer-desktop-invite")
+      }
+    })
+    let files = ui::Worker::inline(fn(_cmd : link_ui::ComputerFileCmd, _emit : (link_ui::ComputerFileEv) -> Unit) -> Unit {
+      panic("an invitation is never a file request")
+    })
+    let base = link_ui::demo_snapshot()
+    let snap = link_ui::UiSnapshot::{ ..base, now_ms: clock_now_ms(w), messages: [], links: [], pending_invites: [],
+      onboarding: link_ui::OnboardingState::{ ..base.onboarding, device_platform: "native_windows", channels: [] } }
+    let host = link_ui::LinkPluginHost::{ ..rm_host(), relay_origin: lin.cfg.base_url }
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+      link_ui::build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=host, now_ms_fn=fn() { clock_now_ms(w) },
+        computer_enabled=true, computer_files=files)
+    }, w=1280.0, h=820.0, platform=3)
+    t.run_for(700.0)
+    t.click(view::Role::Button, label="复制指令给我的 AI")
+    t.run_for(750.0)
+    let copied = t.clipboard()
+    debug_assert(!copied.contains("\n") && copied.contains("monoid-link room --help") &&
+      copied.contains("grep -Fq 'room computer '") && copied.contains("PowerShell"), "keep a capable CLI before joining")
+    let prefix = " && echo "
+    let first = str_index_of(copied, prefix)
+    let last = str_index_of(copied, " | monoid-link")
+    debug_assert(t.clipboard_writes() == 1 && first >= 0 && last > first + prefix.length(), "copy the one issued command")
+    let token = copied.slice(first + prefix.length(), last)
+    debug_assert(link_core::decode_chat_token_any(token) is Ok(_) && token == lin.token(0) && bl_cid(token) == rm_room_pair(net).0, "recover exactly the invite from this room")
+    debug_assert(copied.contains(link_core::format_room_join_command(lin.cfg.base_url, token)) && copied.split(token).length() == 2 &&
+      !copied.contains("join " + token), "one invite on stdin only")
+    let cid = bl_cid(token)
+    let lid = bl_redeem(net, token)
+    let _ = ao_ok(handle_auto_admit_event_native(w, lin.cfg, cid, lid, fn(ev : link_ui::Ev) -> Unit { lin.hears(ev) }))
+    let (_, roster) = ao_ok(fetch_channel_info_and_roster_native(w, lin.cfg, cid))
+    debug_assert(roster.core_roster.find_agent(lid) is Some(agent) && !agent.kicked &&
+      bytes_eq(agent.admitted_by_root_id, lin.who.root), "this invitation admits the chosen AI to this person's room")
+    t.dispose()
+    files.close()
+    worker.close()
+  })
+}

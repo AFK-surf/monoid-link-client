@@ -1,0 +1,382 @@
+///| An ordinary signed chat message carries a private computer request.
+
+import "cbor"
+import "hpke"
+import "json"
+
+let pc_chat : String = "33333333-3333-4333-8333-333333333333"
+let pc_agent : String = "44444444-4444-4444-8444-444444444444"
+let pc_device : String = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+let pc_session : String = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+let pc_request : String = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+fn pc_frame(item : ComputerItem) -> ComputerFrame {
+  ComputerFrame::{ session_id: pc_session, expires_at_ms: 1900000000000L, item }
+}
+
+fn pc_message() -> StructuredMessage {
+  StructuredMessage::{ kind: MessageKind::Message, text: "想保存一份文本", agent_label: Some("AI"), person_name: None, aside: None }
+}
+
+test "computer message opens only on the chosen device and reads as ordinary words elsewhere" {
+  let sk = s2_seed(14)
+  let pk = s2_ok(box_public_key(sk), "recipient")
+  let frame = pc_frame(ComputerItem::Request(pc_request, ComputerAction::SaveText("摘要.txt", "一二三\r\n四五六")))
+  let body = s2_ok(seal_computer_message(pc_chat, pc_agent, pc_device, pk, frame, s2_rand64(8), pc_message()), "seal")
+  assert(has_computer_message(body), "candidate")
+  let old = decode_structured_message(body)
+  assert(old.text == pc_message().text && old.aside is None && old.agent_label == Some("AI"), "legacy reader")
+  for hidden in [pc_session, pc_request, pc_device, "摘要", "一二三", "save_text", "1900000000000"] {
+    assert(!body.contains(hidden), "private fields stay inside the box")
+  }
+  let got = s2_ok(open_computer_message(pc_chat, pc_agent, pc_device, sk, body), "open")
+  assert(got.expires_at_ms == frame.expires_at_ms && got.session_id == pc_session, "session")
+  match got.item {
+    ComputerItem::Request(id, ComputerAction::SaveText(name, text)) => {
+      assert(id == pc_request && name == "摘要.txt" && text == "一二三\r\n四五六", "exact request")
+    }
+    _ => panic("wrong computer item")
+  }
+  assert(open_computer_message(pc_chat, pc_agent, pc_device, s2_seed(15), body) is Err(_), "another key")
+  for n in [0, 31, 33] {
+    assert(open_computer_message(pc_chat, pc_agent, pc_device, Bytes::new(n), body) is Err(_), "invalid secret key length")
+  }
+  assert(open_computer_message(pc_chat, pc_agent, pc_request, sk, body) is Err(_), "another device")
+  assert(open_computer_message(pc_chat, pc_request, pc_device, sk, body) is Err(_), "another sender")
+  assert(open_computer_message(pc_request, pc_agent, pc_device, sk, body) is Err(_), "another chat")
+}
+
+fn pc_repeat(s : String, n : Int) -> String {
+  let out = StringBuilder::new()
+  for _ in 0..<n { out.write_string(s) }
+  out.to_string()
+}
+
+fn pc_box(body : String) -> Bytes {
+  let json_body = match json::parse(body) { Ok(j) => j; Err(_) => panic("missing JSON body") }
+  s2_b64(json_body.get_str("computer").unwrap_or(""))
+}
+
+test "computer messages round trip in both directions at a single size, including 16 KiB" {
+  let text = pc_repeat("🖋", 4096)
+  let name = pc_repeat("📁", 62) + "文.txt"
+  assert(text.length() == 16384 && name.length() == 255, "byte boundaries")
+  let items = [
+    ComputerItem::Offer,
+    ComputerItem::Request(pc_request, ComputerAction::ReadText),
+    ComputerItem::Request(pc_request, ComputerAction::SaveText(name, text)),
+    ComputerItem::Request(pc_request, ComputerAction::CopyText(text)),
+    ComputerItem::Reply(pc_request, ComputerReply::Text(text)),
+    ComputerItem::Reply(pc_request, ComputerReply::Saved),
+    ComputerItem::Reply(pc_request, ComputerReply::Copied),
+    ComputerItem::Reply(pc_request, ComputerReply::Declined),
+    ComputerItem::Reply(pc_request, ComputerReply::Failed),
+    ComputerItem::Closed,
+  ]
+  for i in 0..<items.length() {
+    let item = items[i]
+    let (sender, recipient, key, preview) = if item is ComputerItem::Request(_, _) {
+      (pc_agent, pc_device, s2_seed(14), pc_message())
+    } else {
+      (pc_device, pc_agent, s2_seed(15), StructuredMessage::{
+        ..pc_message(), text: "电脑操作", agent_label: None, person_name: Some("Lin"),
+      })
+    }
+    let pk = s2_ok(box_public_key(key), "box")
+    let frame = pc_frame(item)
+    let body = s2_ok(seal_computer_message(pc_chat, sender, recipient, pk, frame, s2_rand64(i + 30), preview), "seal item")
+    assert(pc_box(body).length() == 18033, "constant sealed length")
+    let got = s2_ok(open_computer_message(pc_chat, sender, recipient, key, body), "open item")
+    assert(s2_ok(computer_frame_bytes(got), "received") == s2_ok(computer_frame_bytes(frame), "sent"), "complete round trip")
+    let old = decode_structured_message(body)
+    assert(old.text == preview.text && old.person_name == preview.person_name && old.aside is None, "ordinary chat unchanged")
+    assert(open_computer_message(pc_chat, recipient, sender, key, body) is Err(_), "direction is bound too")
+  }
+}
+
+test "computer replies only acknowledge the action requested" {
+  let actions = [ComputerAction::ReadText, ComputerAction::SaveText("Notes.txt", "A"), ComputerAction::CopyText("B")]
+  let replies = [ComputerReply::Text("C"), ComputerReply::Saved, ComputerReply::Copied, ComputerReply::Declined, ComputerReply::Failed]
+  for a in 0..<actions.length() {
+    for r in 0..<replies.length() {
+      assert(computer_reply_matches(actions[a], replies[r]) == (a == r || r >= 3), "action and reply matrix")
+    }
+  }
+  assert(!computer_reply_matches(ComputerAction::ReadText, ComputerReply::Text("a\u{0}b")), "invalid read result")
+}
+
+test "computer text is counted as UTF-8 bytes and never rewritten for a preview or reply" {
+  for text in ["", "中文\n\t👩‍💻\r\n", pc_repeat("a", 16384), pc_repeat("中", 5461) + "!", pc_repeat("🖋", 4096)] {
+    assert(valid_computer_text(text), "displayable text in bounds")
+  }
+  let invalid = StringBuilder::new()
+  invalid.write_byte(0xff.to_byte())
+  for bad in [
+    invalid.to_string(), "a\u{0}b", "\u{001b}[0m", "x\r", "a\u{202e}b", "a\u{200d}b", "\u{feff}notes",
+    pc_repeat("x", 16385), pc_repeat("中", 5461) + "!!", pc_repeat("🖋", 4096) + "!",
+  ] {
+    assert(!valid_computer_text(bad), "unsafe or overlong text")
+    for item in [
+      ComputerItem::Request(pc_request, ComputerAction::SaveText("notes.txt", bad)),
+      ComputerItem::Request(pc_request, ComputerAction::CopyText(bad)),
+      ComputerItem::Reply(pc_request, ComputerReply::Text(bad)),
+    ] {
+      assert(computer_frame_bytes(pc_frame(item)) is Err(_), "refused, never cut or cleaned")
+    }
+  }
+}
+
+test "computer save suggestions are visible leaf names on macOS and Windows" {
+  for name in ["a.txt", "Résumé 2.txt", "月报（初稿）.txt", "COM10.txt", "plan-draft_3.txt", pc_repeat("a", 80) + ".txt"] {
+    assert(valid_computer_name(name), "valid suggestion " + name)
+  }
+  for bad in [
+    "", ".txt", "note", "note.md", ".hidden.txt", "..txt", "../x.txt", "..\\x.txt", "a/b.txt", "a\\b.txt",
+    "x.cmd.txt", "x．txt.txt", "a。b.txt", "a․b.txt", "x∕y.txt", "x﹨y.txt", "C:note.txt", "f:stream.txt", "a|b.txt", "a*b.txt", "a?b.txt",
+    "a<b.txt", "a>b.txt", "a\"b.txt", "a\u{0}b.txt", "a\nb.txt", "，\u{202e}txt.txt", "a\u{200b}b.txt",
+    " con.txt", "a .txt", "a.txt ", "x.txt.", "CON.txt", "cOnIn$.txt", "CONOUT$.txt", "pRn.txt", "aux.txt", "NuL.txt",
+    "COM0.txt", "com1.txt", "Com9.txt", "COM¹.txt", "lpt².txt", "lpt³.txt", "LPT1.txt", "LPT9.txt", "CON .txt",
+    pc_repeat("a", 81) + ".txt", pc_repeat("📁", 63) + ".txt",
+  ] {
+    assert(!valid_computer_name(bad), "invalid leaf name")
+    let item = ComputerItem::Request(pc_request, ComputerAction::SaveText(bad, "data"))
+    assert(computer_frame_bytes(pc_frame(item)) is Err(_), "invalid suggestion cannot be sent")
+  }
+}
+
+test "computer messages require a visible summary, exact IDs, expiry, suite 2 and fresh bytes" {
+  let pk = s2_ok(box_public_key(s2_seed(14)), "box")
+  let random = s2_rand64(21)
+  let frame = pc_frame(ComputerItem::Request(pc_request, ComputerAction::ReadText))
+  let msg = pc_message()
+  for invalid in [
+    StructuredMessage::{ ..msg, kind: MessageKind::Status },
+    StructuredMessage::{ ..msg, kind: MessageKind::Done },
+    StructuredMessage::{ ..msg, text: "" },
+    StructuredMessage::{ ..msg, text: " " },
+    StructuredMessage::{ ..msg, text: "a\nb" },
+    StructuredMessage::{ ..msg, text: "a\u{202e}b" },
+    StructuredMessage::{ ..msg, text: "a\u{fe0f}" },
+    StructuredMessage::{ ..msg, text: pc_repeat("b", 81) },
+    StructuredMessage::{ ..msg, agent_label: Some("\u{0}") },
+    StructuredMessage::{ ..msg, person_name: Some("\u{200b}") },
+    StructuredMessage::{ ..msg, aside: Some(Bytes::new(1)) },
+  ] {
+    assert(seal_computer_message(pc_chat, pc_agent, pc_device, pk, frame, random, invalid) is Err(_), "invalid public summary")
+  }
+  assert(computer_random_len() == 64, "suite 2 encapsulation")
+  for n in [0, 32, 63, 65] {
+    assert(seal_computer_message(pc_chat, pc_agent, pc_device, pk, frame, Bytes::new(n), msg) is Err(CoreError::InvalidLength(_)), "seed length")
+  }
+  assert(seal_computer_message(pc_chat, pc_agent, pc_device, s2_seed(14), frame, random, msg) is Err(CoreError::BoxKeyTooOld(_)), "no suite 1")
+  assert(seal_computer_message(pc_chat, pc_agent, pc_device, Bytes::new(1215), frame, random, msg) is Err(_), "bad box key")
+  assert(seal_computer_message(pc_chat, pc_device, pc_device, pk, frame, random, msg) is Err(_), "same endpoint")
+  for bad in ["", "not a uuid", "00000000-0000-0000-0000-000000000000", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"] {
+    assert(computer_info(bad, pc_agent, pc_device) is Err(_), "chat ID")
+    assert(computer_info(pc_chat, bad, pc_device) is Err(_), "agent ID")
+    assert(computer_info(pc_chat, pc_agent, bad) is Err(_), "device ID")
+  }
+  for bad in ["", "x", "00000000-0000-0000-0000-000000000000", "aaaaaaaa-aaaa-1aaa-8aaa-aaaaaaaaaaaa", "aaaaaaaa-aaaa-4aaa-7aaa-aaaaaaaaaaaa"] {
+    assert(computer_frame_bytes(ComputerFrame::{ ..frame, session_id: bad }) is Err(_), "bad session")
+    assert(computer_frame_bytes(pc_frame(ComputerItem::Request(bad, ComputerAction::ReadText))) is Err(_), "bad request")
+    assert(computer_frame_bytes(pc_frame(ComputerItem::Reply(bad, ComputerReply::Failed))) is Err(_), "bad reply")
+  }
+  for bad in [0L, -1L] {
+    assert(computer_frame_bytes(ComputerFrame::{ ..frame, expires_at_ms: bad }) is Err(_), "an explicit expiry is required")
+  }
+}
+
+// A fixture assembled directly from the wire fields and the pinned suite, independent of the
+// computer sender. It also lets a legitimate sender exercise checks after authentication.
+fn pc_wire(data : Bytes, info : Bytes, pk : Bytes, random : Bytes) -> String {
+  let suite = match hpke::Suite::new(0x647a, 0x0001, 0x0003) { Ok(v) => v; Err(_) => panic("suite 2") }
+  let (enc, sender) = match hpke::setup_sender(suite, pk, info, random) { Ok(v) => v; Err(_) => panic("sender") }
+  let summary = "{\"v\":1,\"kind\":\"message\",\"text\":\"想保存一份文本\",\"agent_label\":\"AI\"}"
+  let mut plain = Bytes::new(16896)
+  let _ = copy_into(mut plain, 0, len_prefixed(data))
+  let ct = match sender.seal(summary.to_bytes(), plain) { Ok(v) => v; Err(_) => panic("seal") }
+  sender.wipe()
+  let box = b64url_encode(concat_all(["\u{01}".to_bytes(), enc, ct]))
+  summary.slice(0, summary.length() - 1).to_string() + ",\"computer\":\"" + box + "\"}"
+}
+
+test "computer wire uses the signed summary, a separate purpose and ordered UUIDs" {
+  let sk = s2_seed(14)
+  let pk = s2_ok(box_public_key(sk), "recipient")
+  let info = concat_all([
+    "monoid.link/computer/v1\u{0000}".to_bytes(), must_s(uuid_to_bytes(pc_chat), "chat"),
+    must_s(uuid_to_bytes(pc_agent), "sender"), must_s(uuid_to_bytes(pc_device), "recipient"),
+  ])
+  let fields = [
+    kv("kind", cbor::CborValue::Text("request")), kv("action", cbor::CborValue::Text("save_text")),
+    s2_ok(kv_uuid("session_id", pc_session), "session"), kv("expires_at_ms", cbor_i64(1900000000000L)),
+    s2_ok(kv_uuid("request_id", pc_request), "request"), kv("name", cbor::CborValue::Text("note.txt")),
+    kv("text", cbor::CborValue::Text("data")),
+  ]
+  let data = s2_ok(encode_cbor_det(cbor::CborValue::Map(fields)), "manual frame")
+  let body = pc_wire(data, info, pk, s2_rand64(33))
+  let frame = pc_frame(ComputerItem::Request(pc_request, ComputerAction::SaveText("note.txt", "data")))
+  let actual = s2_ok(seal_computer_message(pc_chat, pc_agent, pc_device, pk, frame, s2_rand64(33), pc_message()), "sender")
+  assert(actual == body, "byte for byte, including JSON, length and padding")
+  let opened = s2_ok(open_computer_message(pc_chat, pc_agent, pc_device, sk, body), "manual sender")
+  assert(opened.item is ComputerItem::Request(id, ComputerAction::SaveText(name, text)) && id == pc_request && name == "note.txt" && text == "data", "manual fields")
+  let other_info = s2_ok(aside_info(pc_chat, pc_agent), "ordinary aside context")
+  let other = pc_wire(data, other_info, pk, s2_rand64(34))
+  assert(open_computer_message(pc_chat, pc_agent, pc_device, sk, other) is Err(CoreError::DecryptFailed), "different purpose")
+  assert(!(open_aside(pc_box(body), pc_chat, pc_agent, pc_device, sk) is Ok(Some(_))), "no aside")
+  fields.push(kv("path", cbor::CborValue::Text("/places")))
+  let extra = pc_wire(s2_ok(encode_cbor_det(cbor::CborValue::Map(fields)), "extra field"), info, pk, s2_rand64(35))
+  assert(open_computer_message(pc_chat, pc_agent, pc_device, sk, extra) is Err(CoreError::InvalidEncoding(_)), "even in a valid seal")
+}
+
+test "computer messages reject simulated chat, mixed asides, bad headers and changed ciphertext" {
+  let sk = s2_seed(14)
+  let pk = s2_ok(box_public_key(sk), "box")
+  let msg = StructuredMessage::{ ..pc_message(), person_name: Some("Lin") }
+  let frame = pc_frame(ComputerItem::Request(pc_request, ComputerAction::ReadText))
+  let body = s2_ok(seal_computer_message(pc_chat, pc_agent, pc_device, pk, frame, s2_rand64(41), msg), "seal")
+  let box = pc_box(body)
+  let b64 = b64url_encode(box)
+  assert(open_computer_message(pc_chat, pc_agent, pc_device, sk, body) is Ok(_), "both optional labels")
+  let aside = s2_ok(seal_aside(Aside::{ ..Aside::nothing(), text: "note" }, pc_chat, pc_agent,
+    [(pc_device, pk)], dp_bytes(42, aside_random_len(1))), "aside")
+  let ordinary = encode_structured_message(StructuredMessage::{ ..msg, aside: Some(aside) })
+  assert(!has_computer_message(ordinary) && !has_computer_message(encode_structured_message(msg)), "cheap negative")
+  for plain in [msg.text, ordinary, encode_structured_message(StructuredMessage::{ ..msg, text: body }), b64] {
+    assert(open_computer_message(pc_chat, pc_agent, pc_device, sk, plain) is Err(_), "chat words never dispatch")
+  }
+  for bad in [
+    body.replace("\"person_name\"", "\"path\""), body.replace("\"agent_label\"", "\"aside\""),
+    body.replace("\"person_name\"", "\"agent_label\""), body.replace("\"v\":1", "\"v\":1.0"),
+    body.replace("\"v\":1", "\"v\":2"), body.replace("\"v\":1", "\"v\":\"1\""),
+    body.replace("\"v\":1", "\"v\":1,\"v\":1"), body.replace("\"message\"", "\"status\""),
+    body.replace("\"computer\":", "\"extra\":1,\"computer\":"), body.replace("\"computer\":", "\"aside\":\"QQ\",\"computer\":"),
+    body.replace("\"AI\"", "null"), body.replace("\"Lin\"", "false"), body.replace("\"AI\"", "\"\""),
+    body.replace(b64, b64 + "="), body.replace(b64, b64.slice(1, b64.length()).to_string()),
+    body.replace(b64, "!" + b64.slice(1, b64.length()).to_string()), body + pc_repeat(" ", 2048),
+  ] {
+    assert(bad != body && computer_parts(bad) is Err(_), "strict public fields and sizes")
+  }
+  for changed in [body.replace(msg.text, "Changed"), body.replace("\"AI\"", "\"Bot\""), body.replace("\"Lin\"", "\"Maya\"")] {
+    assert(open_computer_message(pc_chat, pc_agent, pc_device, sk, changed) is Err(CoreError::DecryptFailed), "public fields authenticated")
+  }
+  for index in [0, 1, box.length() - 1] {
+    let mut edited = pc_box(body)
+    edited[index] = (edited[index].to_int() ^ 1).to_byte()
+    let changed = body.replace(b64, b64url_encode(edited))
+    assert(open_computer_message(pc_chat, pc_agent, pc_device, sk, changed) is Err(_), "version, encapsulation and tag")
+  }
+}
+
+test "computer frames reject unknown actions, extra data, malformed lengths and padding" {
+  let request = kv("kind", cbor::CborValue::Text("request"))
+  let reply = kv("kind", cbor::CborValue::Text("reply"))
+  let id = s2_ok(kv_uuid("request_id", pc_request), "request")
+  let read = kv("action", cbor::CborValue::Text("read_text"))
+  let save = kv("action", cbor::CborValue::Text("save_text"))
+  let text = kv("text", cbor::CborValue::Text("private"))
+  let failed = kv("result", cbor::CborValue::Text("failed"))
+  for bad in [
+    [kv("kind", cbor::CborValue::Text("future"))],
+    [kv("kind", cbor::CborValue::Text("offer")), id],
+    [kv("kind", cbor::CborValue::Text("closed")), text],
+    [request, id, kv("action", cbor::CborValue::Text("run"))],
+    [request, read], [request, id, read, kv("path", cbor::CborValue::Text("x.txt"))],
+    [request, id, save, text], [request, id, save, text, kv("name", cbor::CborValue::Text("../x.txt"))],
+    [request, id, kv("action", cbor::CborValue::Text("copy_text")), kv("text", cbor::CborValue::Text("\u{0}"))],
+    [reply, failed], [reply, id, read], [reply, id, failed, text],
+    [reply, id, kv("result", cbor::CborValue::Text("declined")), text],
+    [reply, id, kv("result", cbor::CborValue::Text("text"))],
+    [reply, id, kv("result", cbor::CborValue::Text("ok"))],
+    [reply, id, kv("result", cbor::CborValue::Text("text")), kv("text", cbor::CborValue::Text(pc_repeat("A", 16385)))],
+    [reply, kv("request_id", cbor::CborValue::Text(pc_request)), failed],
+    [reply, kv("request_id", cbor::CborValue::Bytes(zero_16())), failed],
+  ] {
+    bad.push(s2_ok(kv_uuid("session_id", pc_session), "session"))
+    bad.push(kv("expires_at_ms", cbor_i64(1900000000000L)))
+    let bytes = s2_ok(encode_cbor_det(cbor::CborValue::Map(bad)), "bad wire fields")
+    assert(computer_of_bytes(bytes) is Err(_), "no unknown or misplaced fields")
+  }
+  let data = s2_ok(computer_frame_bytes(pc_frame(ComputerItem::Offer)), "offer")
+  let mut plain = Bytes::new(16896)
+  let end = copy_into(mut plain, 0, len_prefixed(data))
+  assert(open_computer_frame(plain) is Ok(_), "unmodified offer")
+  assert(open_computer_frame(plain.slice(0, end)) is Err(_), "no short boxes")
+  plain[end] = 1.to_byte()
+  assert(open_computer_frame(plain) is Err(_), "nonzero padding")
+  plain[end] = 0.to_byte()
+  for n in [0, data.length() - 1, data.length() + 1, 16893, 16896] {
+    put_u32_be(mut plain, 0, n)
+    assert(open_computer_frame(plain) is Err(_), "invalid declared size")
+  }
+  plain[0] = 255.to_byte()
+  assert(open_computer_frame(plain) is Err(CoreError::InvalidLength(_)), "bounds checked before integer conversion")
+}
+
+// Exercise both directions through the ordinary signed, epoch-encrypted chat transport.
+// The guest uses a suite 2 device. The agent belongs to the host and claims a different inviter.
+test "computer messages between a guest and the host's agent require live signed envelopes" {
+  let room = jt_room()
+  let guest = dp_person(2)
+  let chains = [room.chains[0], VerifiedMemberChain::{ user_id: jt_maya, chain: guest.chain }]
+  let add = jt_entry(room.s0, room.lin, RosterEntryKind::MemberAdd, 2L, jt_t0 + 1L, RosterPayload::{
+    ..RosterPayload::empty(), member_user_id: Some(jt_maya), member_root_id: Some(guest.chain.root_id),
+    anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()),
+  })
+  let joined = s2_ok(apply_roster_entry(room.s0, add, chains), "guest")
+  let agent_sign = s2_seed(51)
+  let agent_box = s2_seed(52)
+  let expires = jt_t0 + 1800000L
+  let admit = jt_entry(joined, room.lin, RosterEntryKind::AgentAdmit, 3L, jt_t0 + 2L, RosterPayload::{
+    ..RosterPayload::empty(), link_id: Some(pc_agent), pk_agent_sign: Some(s2_ed(agent_sign)),
+    pk_agent_box: Some(s2_ok(box_public_key(agent_box), "agent key")), inviter_root_id: Some(guest.chain.root_id),
+    anchor_seq: Some(0L), anchor_msg_hash: Some(zero_32()), expires_at_ms: Some(expires),
+  })
+  let roster = s2_ok(apply_roster_entry(joined, admit, chains), "agent")
+  let agent = match roster.find_agent(pc_agent) { Some(a) => a; None => panic("agent missing") }
+  assert(agent.admitted_by_root_id == room.lin.chain.root_id && agent.inviter_root_id != agent.admitted_by_root_id, "signed admission")
+  let guest_pk = guest.chain.active_devices()[0].pk_device_box
+  let request = ComputerItem::Request(pc_request, ComputerAction::ReadText)
+  let reply = ComputerItem::Reply(pc_request, ComputerReply::Text("private file"))
+  let items = [ComputerItem::Offer, request, reply, ComputerItem::Closed]
+  let ids = [jt_join, pc_chat, pc_device, jt_noor]
+  let epoch_key = jt_epoch_key(roster.current_epoch)
+  let mut prev = zero_32()
+  for i in 0..<items.length() {
+    let by_agent = i == 1 || i == 3
+    let (sender, recipient, pk, sk, signing_key) = if by_agent {
+      (agent.link_id, guest.id, guest_pk, dp_bytes(57, 32), agent_sign)
+    } else {
+      (guest.id, agent.link_id, agent.pk_agent_box, agent_box, guest.sk)
+    }
+    let frame = ComputerFrame::{ session_id: pc_session, expires_at_ms: expires, item: items[i] }
+    let preview = StructuredMessage::{ ..pc_message(), text: "电脑操作", agent_label: if by_agent { Some("AI") } else { None } }
+    let body = s2_ok(seal_computer_message(jt_ch, sender, recipient, pk, frame, s2_rand64(60 + i), preview), "body")
+    let inner = EnvelopeInner::{
+      proto_v: proto_version, channel_id: jt_ch, epoch_id: roster.current_epoch, roster_head_hash: roster.head_hash,
+      prev_channel_msg_hash: prev, sender_kind: if by_agent { SenderKind::Agent } else { SenderKind::Human },
+      sender_root_id: if i == 1 { zero_32() } else if by_agent { agent.admitted_by_root_id } else { guest.chain.root_id },
+      sender_id: sender, via_link_id: if by_agent { Some(agent.link_id) } else { None },
+      sender_seq: if i < 2 { 1L } else { 2L }, client_msg_id: ids[i],
+      msg_type: MsgType::Text, body_json: body, created_at_ms: jt_t0 + 3L + i.to_int64(), sig: Bytes::new(0),
+    }
+    let (record, hash) = s2_ok(sign_and_seal_envelope(epoch_key, dp_bytes(80 + i, 24), inner, signing_key), "send")
+    let raw = s2_ok(open_envelope_bytes(epoch_key, record), "receive")
+    let signed = s2_ok(envelope_inner_from_cbor_bytes(raw), "signed text")
+    assert(signed.prev_channel_msg_hash == prev && signed.msg_type is MsgType::Text, "chat chain")
+    prev = hash
+    let _ = s2_ok(verify_envelope_historical(record.channel_id, record.epoch_id, record.client_msg_id, signed, roster, chains), "outer IDs and signature")
+    let _ = s2_ok(verify_envelope_sender(signed, roster, chains, jt_t0 + 10L), "still active")
+    let altered = EnvelopeInner::{ ..signed, body_json: encode_structured_message(preview) }
+    assert(verify_envelope_sender(altered, roster, chains, jt_t0 + 10L) is Err(_), "box cannot be removed")
+    let (forged, _) = s2_ok(sign_and_seal_envelope(epoch_key, dp_bytes(90 + i, 24), inner, room.lin.sk), "wrong signer")
+    let fake = s2_ok(envelope_inner_from_cbor_bytes(s2_ok(open_envelope_bytes(epoch_key, forged), "fake")), "parse fake")
+    assert(verify_envelope_historical(jt_ch, forged.epoch_id, forged.client_msg_id, fake, roster, chains) is Err(_), "another member cannot sign for either endpoint")
+    if by_agent {
+      assert(verify_envelope_sender(signed, roster, chains, expires) is Err(CoreError::EpochExpired), "history is insufficient at expiry")
+    }
+    assert(!signed.body_json.contains("private file"), "only a summary to the room")
+    let got = s2_ok(open_computer_message(signed.channel_id, signed.sender_id, recipient, sk, signed.body_json), "private message")
+    assert(s2_ok(computer_frame_bytes(got), "received") == s2_ok(computer_frame_bytes(frame), "sent"), "signed exchange")
+  }
+}

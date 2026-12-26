@@ -1101,19 +1101,6 @@ fn fetch_all_envelopes_typed_native(
   Ok(all)
 }
 
-fn fetch_all_envelopes_native(
-  world : World,
-  cfg : RelayConfig,
-  channel_id : String,
-  after_seq : Int64,
-  limit : Int,
-) -> Result[Array[json::Json], String] {
-  match fetch_all_envelopes_typed_native(world, cfg, channel_id, after_seq, limit) {
-    Ok(rows) => Ok(rows)
-    Err(e) => Err(fetch_op_error_msg(e))
-  }
-}
-
 /// What the message after `target_seq` says of it: its hash, or 32 zero bytes when it is certain nobody can read it (the
 /// key of its epoch is the one the signed list commits to, and still it does not open or is not in the right form).
 /// An error when that cannot be said: the relay did not answer, or there is no such key here. Never zeros then, as a reader
@@ -2045,6 +2032,7 @@ fn sync_channel_from_seq_native(
   local_hw_tag : String,
   after_seq : Int64,
   defer_backfill~ : Bool = false,
+  computer~ : Option[ComputerWatch] = None,
 ) -> ChannelSyncOutput {
   let msgs : Array[link_ui::ChatMessage] = []
   let approvals : Array[json::Json] = []
@@ -2061,9 +2049,14 @@ fn sync_channel_from_seq_native(
   // The last message read before the list went bad (-1: the list holds). Only those are read again then, by the list as it
   // was; nothing is kept or warned of, and nothing newer is shown.
   let mut known_to = -1L
+  let watch = match computer {
+    Some(w) if w.target.channel == channel_id => { w.proof = None; Some(w) }
+    _ => None
+  }
   let (info_j, roster) = match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
     Ok(pair) => pair
     Err(fault) => {
+      if watch is Some(w) { w.finish(why=computer_fetch_stop(fault)) }
       let e = fetch_op_error_msg(fault)
       fault_over = over_of_fault_native(fault)
       let over = if fault is FetchOpError::NotFound(_) { over_when_out_native(world, cfg, channel_id) } else { fault_over }
@@ -2118,6 +2111,12 @@ fn sync_channel_from_seq_native(
   }
   let ais = room_ais_native(channel_id, roster, people, my_root_cached)
   let mut over = if known_only { fault_over } else { over_end_native(roster, people, clock_now_ms(world)) }
+  let pin = match watch {
+    Some(w) if !known_only && over == link_ui::ChatEnd::GoesOn =>
+      w.check_roster(info_j, my_uid, id_opt, roster, ais, clock_now_ms(world))
+    Some(w) => { w.finish(why=link_ui::ComputerStop::Unavailable); None }
+    None => None
+  }
   let ch_opt = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) { Ok(v) => v; Err(_) => None }
 
   let epoch_keys : Array[(Int64, Bytes)] = []
@@ -2191,11 +2190,16 @@ fn sync_channel_from_seq_native(
     ep = ep + 1L
   }
   // Read again from the start then: the words take the place of what stood for them.
-  let after_seq = if key_came { 0L } else { after_seq }
+  let start = match watch { Some(w) if pin is Some(_) => Some(w.start(ch_opt, roster, my_root_cached)); _ => None }
+  let after_seq = if key_came { 0L } else {
+    match start { Some(p) if p.seq < after_seq => p.seq; _ => after_seq }
+  }
 
-  let tail = match fetch_all_envelopes_native(world, cfg, channel_id, after_seq, 200) {
+  let tail = match fetch_all_envelopes_typed_native(world, cfg, channel_id, after_seq, 200) {
     Ok(rows) => if known_only { known_rows_native(rows, known_to) } else { rows }
-    Err(e) => {
+    Err(fault) => {
+      if watch is Some(w) { w.finish(why=computer_fetch_stop(fault)) }
+      let e = fetch_op_error_msg(fault)
       return ChannelSyncOutput::{
         messages: msgs,
         approvals: approvals,
@@ -2235,6 +2239,10 @@ fn sync_channel_from_seq_native(
     }
   } else {
     zeros(32)
+  }
+  let batch = match (watch, start, pin) {
+    (Some(w), Some(p), Some(keys)) => Some(w.batch(keys, p, after_seq, last_hash))
+    _ => None
   }
   let mut have_baseline = after_seq == 0L || !is_all_zero(last_hash)
   let mut last_seq_seen = after_seq
@@ -2306,6 +2314,7 @@ fn sync_channel_from_seq_native(
               Ok(pt) => {
                 let read = link_core::envelope_inner_from_cbor_bytes(pt)
                 if !known_only && !list_read_again && names_unknown_list_native(read, list) {
+                  if watch is Some(w) { w.finish(why=link_ui::ComputerStop::RosterChanged) }
                   match fetch_channel_info_and_roster_typed_native(world, cfg, channel_id) {
                     Ok((_, newer)) => {
                       list = newer
@@ -2353,6 +2362,11 @@ fn sync_channel_from_seq_native(
                     have_baseline = true
                     verified_hashes.push((seq, h))
                     if sig_verified {
+                      // The historical verifier alone is insufficient for live requests. Hold
+                      // only signed, still-boxed candidates until the entire read checks out.
+                      if batch is Some(b) && !known_only && !list_read_again && alert_count == 0 && inner.client_msg_id == mid {
+                        b.verified(seq, inner, h, roster, read_at_ms)
+                      }
                       if inner.client_msg_id.length() > 0 {
                         push_unique_str(seen_client_msg_ids, inner.client_msg_id)
                       }
@@ -2619,13 +2633,20 @@ fn sync_channel_from_seq_native(
     } else {
       (prev_ls, prev_lh)
     }
-    let _ = store_channel_epoch_key_with_hashes_native(
+    let stored = store_channel_epoch_key_with_hashes_native(
       world, cfg.home_dir, channel_id, last_ep, last_k, roster.roster_seq, roster.head_hash, persist_ls, persist_lh, prev_ss, verified_hashes,
     )
+    if batch is Some(b) && !list_read_again && !trust_alert && !fork_alert && !gap_alert &&
+      over == link_ui::ChatEnd::GoesOn && stored is Ok(_) && last_ep == cur_epoch &&
+      (have_baseline || (b.start.seq > 0L && last_seq_seen == b.start.seq)) && b.agrees(ch_opt, verified_hashes) &&
+      last_seq_seen == after_seq + tail.length().to_int64() && last_seq_seen >= prev_ls && id_opt is Some(identity) {
+      b.complete(world, info_j, identity, roster, last_k, last_seq_seen, verified_hashes)
+    }
     for ki in 0..<last_idx {
       let _ = save_channel_epoch_key_only_native(world, cfg.home_dir, channel_id, epoch_keys[ki].0, epoch_keys[ki].1)
     }
   }
+  if watch is Some(w) { w.finish() }
   let mut deferred_bf : Option[DeferredBackfill] = None
   if alert_count == 0 && is_suite2_chat && cfg.session_token.length() > 0 && cfg.home_dir.length() > 0 {
     let bf = DeferredBackfill::{
@@ -2680,8 +2701,9 @@ fn sync_channel_native(
   my_uid : String,
   local_hw_tag : String,
   defer_backfill~ : Bool = false,
+  computer~ : Option[ComputerWatch] = None,
 ) -> ChannelSyncOutput {
-  sync_channel_from_seq_native(world, cfg, channel_id, my_uid, local_hw_tag, 0L, defer_backfill=defer_backfill)
+  sync_channel_from_seq_native(world, cfg, channel_id, my_uid, local_hw_tag, 0L, defer_backfill=defer_backfill, computer=computer)
 }
 
 fn emit_cached_approval(
@@ -2776,9 +2798,12 @@ pub fn hydrate_all_native_opts(
   cfg : RelayConfig,
   silent_genesis : Bool,
   emit : (link_ui::Ev) -> Unit,
+  computer~ : Option[ComputerFeed] = None,
 ) -> Int {
   let read_at = read_begins_native()
-  let rc = read_and_tell_all_native(world, cfg, silent_genesis, read_at, emit)
+  let watch = computer_watch(computer)
+  let rc = read_and_tell_all_native(world, cfg, silent_genesis, read_at, emit, watch)
+  if watch is Some(w) { w.finish() }
   read_done_native(read_at)
   rc
 }
@@ -2789,6 +2814,7 @@ fn read_and_tell_all_native(
   silent_genesis : Bool,
   read_at : Int64,
   emit : (link_ui::Ev) -> Unit,
+  watch : Option[ComputerWatch],
 ) -> Int {
   if cfg.session_token.length() == 0 {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
@@ -2808,6 +2834,7 @@ fn read_and_tell_all_native(
     return 2
   }
   if !should_commit_http_status(me_status) {
+    if watch is Some(w) { w.finish(why=computer_fetch_stop(classify_http_fetch_error(me_status, me_body))) }
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
     log_fault_native(world, "a sync did not come through", "同步账号失败（" + format_http_error_short(me_status, me_body) + "），已保留当前状态，恢复网络后可重试")
     emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::why_of_status(me_status, me_body))))
@@ -2935,6 +2962,7 @@ fn read_and_tell_all_native(
     return 2
   }
   if !should_commit_http_status(ch_status) {
+    if watch is Some(w) { w.finish(why=computer_fetch_stop(classify_http_fetch_error(ch_status, ch_body))) }
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
     log_fault_native(world, "a sync did not come through", "同步频道列表失败（" + format_http_error_short(ch_status, ch_body) + "），已保留当前状态，恢复网络后可重试")
     emit(link_ui::Ev::ServerSyncDone(false, link_ui::Notice::Failed(link_ui::why_of_status(ch_status, ch_body))))
@@ -2991,9 +3019,9 @@ fn read_and_tell_all_native(
         let mut people = kept_people_native(kept_chats, cid)
         let mut made_by_me = made_by_me_native(kept_chats, cid)
         if cid.length() > 0 && id_opt is Some(_) {
-          let mut sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag, defer_backfill=true)
+          let mut sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag, defer_backfill=true, computer=watch)
           if stop_ais_when_over_native(world, cfg, cid, sout, emit) {
-            sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag, defer_backfill=true)
+            sout = sync_channel_native(world, cfg, cid, user_id, local_hw_tag, defer_backfill=true, computer=watch)
           }
           if sout.waiting_device {
             push_unique_str(waiting_device_cids, cid)
@@ -7144,6 +7172,7 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
   emit : (link_ui::Ev) -> Unit,
   conn_log~ : ConnLogSink = ConnLogSink::none(),
   stop_flag_opt~ : Option[AtomicInt] = None,
+  computer~ : Option[ComputerDesk] = None,
 ) -> (RelayConfig, Bool) {
   let emit_for_gen = fn(want_gen : Int, ev : link_ui::Ev) -> Unit {
     match gate_opt {
@@ -7375,6 +7404,7 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
       next_cfg.home_dir,
       false,
       true,
+      computer=computer,
     )
     match committed_login_gen_opt {
       Some(clg) => clg.store(committed_gen)
@@ -8284,6 +8314,11 @@ pub fn handle_cmd_native_step_opts(
 ) -> RelayConfig {
   let cfg = effective_cfg(world, cfg_in)
   match cmd {
+    // Only a live, explicitly enabled desktop runtime can hold a connection.
+    link_ui::Cmd::Computer(c) => {
+      emit(c.unsupported())
+      cfg
+    }
     link_ui::Cmd::RetryIdentityPrep | link_ui::Cmd::CancelPendingIdentityPrep | link_ui::Cmd::ChatUp(_) => cfg
     link_ui::Cmd::GaveOut(what) => {
       match what {

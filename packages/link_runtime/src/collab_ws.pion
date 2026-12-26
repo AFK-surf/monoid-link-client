@@ -69,6 +69,8 @@ pub fn catch_up_channel_from_last_seq_native(
   cfg : RelayConfig,
   channel_id : String,
   emit : (link_ui::Ev) -> Unit,
+  computer~ : Option[ComputerFeed] = None,
+  command_watch~ : Option[ComputerWatch] = None,
 ) -> Int {
   let my_uid = load_auth_user_id_native(world, cfg.home_dir)
   let local_hw_tag = match load_json_state_checked(world, cfg.home_dir, "identity") {
@@ -76,9 +78,13 @@ pub fn catch_up_channel_from_last_seq_native(
     _ => "os_keyring"
   }
   let after_seq = load_channel_last_verified_seq_native(world, cfg.home_dir, channel_id)
-  let mut sout = sync_channel_from_seq_native(world, cfg, channel_id, my_uid, local_hw_tag, after_seq)
+  let watch = match command_watch {
+    Some(w) => Some(w)
+    None => match computer_watch(computer) { Some(w) if w.target.channel == channel_id => Some(w); _ => None }
+  }
+  let mut sout = sync_channel_from_seq_native(world, cfg, channel_id, my_uid, local_hw_tag, after_seq, computer=watch)
   if stop_ais_when_over_native(world, cfg, channel_id, sout, emit) {
-    sout = sync_channel_from_seq_native(world, cfg, channel_id, my_uid, local_hw_tag, after_seq)
+    sout = sync_channel_from_seq_native(world, cfg, channel_id, my_uid, local_hw_tag, after_seq, computer=watch)
   }
   if sout.roster_read || sout.over != link_ui::ChatEnd::GoesOn {
     let people = chat_people_native(sout.people)
@@ -115,10 +121,11 @@ pub fn catch_up_all_channels_native(
   world : World,
   cfg : RelayConfig,
   emit : (link_ui::Ev) -> Unit,
+  computer~ : Option[ComputerFeed] = None,
 ) -> Unit {
   let ch_ids = list_known_channel_ids_native(world, cfg.home_dir)
   for i in 0..<ch_ids.length() {
-    let _ = catch_up_channel_from_last_seq_native(world, cfg, ch_ids[i], emit)
+    let _ = catch_up_channel_from_last_seq_native(world, cfg, ch_ids[i], emit, computer=computer)
   }
   go_on_with_peer_native(world, cfg, emit)
 }
@@ -131,16 +138,20 @@ pub fn handle_ws_event_frame_native(
   cfg : RelayConfig,
   raw_frame : String,
   emit : (link_ui::Ev) -> Unit,
+  computer~ : Option[ComputerFeed] = None,
 ) -> Bool {
   let ev_j = match json::parse(raw_frame) {
     Ok(j) => j
     Err(_) => return false
   }
   let kind = ev_j.get_str("type").unwrap_or("")
+  if (kind == "link_revoked" || kind == "link_admitted" || kind == "link_pending_redeem") && computer is Some(f) {
+    if ev_j.get_str("channel_id") is Some(cid) && cid != "" { f.lost(cid, link_ui::ComputerStop::RosterChanged) }
+  }
   if kind == "channel_dirty" {
     let cid = ev_j.get_str("channel_id").unwrap_or("")
     if cid.length() > 0 {
-      let _ = catch_up_channel_from_last_seq_native(world, cfg, cid, emit)
+      let _ = catch_up_channel_from_last_seq_native(world, cfg, cid, emit, computer=computer)
       go_on_with_peer_native(world, cfg, emit)
     }
     false
@@ -158,7 +169,7 @@ pub fn handle_ws_event_frame_native(
     if cid.length() > 0 && lid.length() > 0 && ep > 0L {
       tell_native(cfg.home_dir, link_ui::Ev::LinkAdmitted(cid, lid, ep), emit)
     }
-    let _ = hydrate_all_native(world, cfg, emit)
+    let _ = hydrate_all_native_opts(world, cfg, false, emit, computer=computer)
     true
   } else if kind == "link_revoked" {
     let cid = ev_j.get_str("channel_id").unwrap_or("")
@@ -180,10 +191,10 @@ pub fn handle_ws_event_frame_native(
     if cid.length() > 0 {
       emit(link_ui::Ev::ChannelPromoteUpdated(cid, link_ui::PromoteState::Promoted))
     }
-    let _ = hydrate_all_native(world, cfg, emit)
+    let _ = hydrate_all_native_opts(world, cfg, false, emit, computer=computer)
     true
   } else if kind == "friend_request" || kind == "friend_accepted" || kind == "channel_added" {
-    let _ = hydrate_all_native(world, cfg, emit)
+    let _ = hydrate_all_native_opts(world, cfg, false, emit, computer=computer)
     true
   } else {
     false
@@ -399,6 +410,7 @@ fn sync_ws_subscriptions_native(
   on_fault~ : (String) -> Unit = fn(_e : String) -> Unit {},
   here_opt~ : Option[HereState] = None,
   my_gen~ : Int = 0,
+  computer~ : Option[ComputerFeed] = None,
 ) -> (Bool, Bool) {
   let cur_ver = channels_ver.load()
   if cur_ver == last_ver_box[0] {
@@ -425,7 +437,7 @@ fn sync_ws_subscriptions_native(
       }
       // Catch up newly subscribed channels immediately (without holding state_mu over HTTP).
       for i in 0..<missing.length() {
-        let _ = catch_up_channel_from_last_seq_native(world, cfg, missing[i], emit)
+        let _ = catch_up_channel_from_last_seq_native(world, cfg, missing[i], emit, computer=computer)
       }
       go_on_with_peer_native(world, cfg, emit)
       (true, true)
@@ -543,6 +555,16 @@ fn ws_send_ping_frame(world : World, conn : link_transport::WsConn, now : Int64,
   link_transport::ws_send_text(world, conn, ping)
 }
 
+// TLS close can block on a write. For a desktop that can issue permits, mark
+// this socket down and revoke before that write. A new Connect must fail too.
+// Other hosts keep the usual drop notification after their socket closes.
+fn close_authenticated_ws_native(
+  world : World, conn : link_transport::WsConn, feed : Option[ComputerFeed], on_ws_drop : (Int) -> Unit,
+) -> Unit {
+  if feed is Some(f) { on_ws_drop(f.account) }
+  link_transport::ws_close(world, conn)
+}
+
 /// Managed `/v1/ws` subscriber with:
 /// - Wake channel blocking when signed out / unconfigured (zero idle polling);
 /// - Deduplicated `WsConnectionState` emissions (emits only on actual state change);
@@ -571,6 +593,7 @@ pub fn run_v1_ws_loop_managed_native(
   wake_seq_opt~ : Option[AtomicInt] = None,
   open_timeout_ms~ : Int64 = WS_OPEN_TIMEOUT_MS,
   wake_pong_timeout_ms~ : Int64 = WS_WAKE_PONG_TIMEOUT_MS,
+  computer~ : Option[ComputerDesk] = None,
 ) -> Unit {
   let eff = conn_cfg.normalized()
   let eff_open_timeout_ms = if open_timeout_ms > 0L { open_timeout_ms } else { WS_OPEN_TIMEOUT_MS }
@@ -814,6 +837,7 @@ pub fn run_v1_ws_loop_managed_native(
     conn_log.emit_up(auth_ok_ms)
     emit_ws_changed(true)
     on_ws_auth(my_gen)
+    let feed = match computer { Some(d) if d.enabled => Some(d.feed(my_gen, emit)); _ => None }
     let mut last_ping_ms = auth_ok_ms
     let mut last_tick_ms = auth_ok_ms
     let mut awaiting_pong = false
@@ -839,9 +863,9 @@ pub fn run_v1_ws_loop_managed_native(
               Err(e) => {
                 log_ws_fault_native(world, "ping_send", e)
                 report_down(auth_ok_ms, LinkFaultAt::PingSend, e)
-                link_transport::ws_close(world, conn)
+                close_authenticated_ws_native(world, conn, feed, on_ws_drop)
                 emit_ws_changed(false)
-                on_ws_drop(my_gen)
+                if feed is None { on_ws_drop(my_gen) }
                 forget_on_attempt(attempt)
                 let wait = ws_backoff_ms(attempt)
                 attempt = attempt + 1
@@ -858,7 +882,7 @@ pub fn run_v1_ws_loop_managed_native(
     let last_ver_box : Array[Int] = [snap_ver]
     // Catch up ALL known channels on EVERY verified `auth_ok` to close any gap before subscription activation.
     let cu_t0 = clock_now_ms(world)
-    catch_up_all_channels_native(world, cfg, gen_emit)
+    catch_up_all_channels_native(world, cfg, gen_emit, computer=feed)
     let cu_now = clock_now_ms(world)
     let (np_cu, nt_cu) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, cu_now - cu_t0)
     ping_sent_ms = np_cu
@@ -883,7 +907,7 @@ pub fn run_v1_ws_loop_managed_native(
       }
       let sync_t0 = clock_now_ms(world)
       let (sync_ok, did_http) = sync_ws_subscriptions_native(
-        world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit,
+        world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit, computer=feed,
         on_fault=fn(e : String) -> Unit { report_down(auth_ok_ms, LinkFaultAt::SubscribeSend, e) },
         here_opt=here_opt,
         my_gen=my_gen,
@@ -939,7 +963,7 @@ pub fn run_v1_ws_loop_managed_native(
             }
             if !handled {
               let ev_t0 = clock_now_ms(world)
-              if handle_ws_event_frame_native(world, cfg, msg, gen_emit) {
+              if handle_ws_event_frame_native(world, cfg, msg, gen_emit, computer=feed) {
                 let _ = channels_ver.fetch_add(1)
               }
               let (np, nt) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, clock_now_ms(world) - ev_t0)
@@ -1086,7 +1110,7 @@ pub fn run_v1_ws_loop_managed_native(
           }
           if !handled {
             let ev_t0 = clock_now_ms(world)
-            if handle_ws_event_frame_native(world, cfg, msg, gen_emit) {
+            if handle_ws_event_frame_native(world, cfg, msg, gen_emit, computer=feed) {
               let _ = channels_ver.fetch_add(1)
             }
             let (np, nt) = ws_shift_timers_for_http(awaiting_pong, ping_sent_ms, last_tick_ms, clock_now_ms(world) - ev_t0)
@@ -1098,7 +1122,7 @@ pub fn run_v1_ws_loop_managed_native(
           }
           let sync2_t0 = clock_now_ms(world)
           let (sync2_ok, did_http2) = sync_ws_subscriptions_native(
-            world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit,
+            world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit, computer=feed,
             on_fault=fn(e : String) -> Unit { report_down(auth_ok_ms, LinkFaultAt::SubscribeSend, e) },
             here_opt=here_opt,
             my_gen=my_gen,
@@ -1118,7 +1142,7 @@ pub fn run_v1_ws_loop_managed_native(
           }
           let sync3_t0 = clock_now_ms(world)
           let (sync3_ok, did_http3) = sync_ws_subscriptions_native(
-            world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit,
+            world, conn, cfg, subscribed_ids, state_mu, channels_ver, last_ver_box, gen_emit, computer=feed,
             on_fault=fn(e : String) -> Unit { report_down(auth_ok_ms, LinkFaultAt::SubscribeSend, e) },
             here_opt=here_opt,
             my_gen=my_gen,
@@ -1189,7 +1213,7 @@ pub fn run_v1_ws_loop_managed_native(
         }
       }
     }
-    link_transport::ws_close(world, conn)
+    close_authenticated_ws_native(world, conn, feed, on_ws_drop)
     emit_ws_changed(false)
     if stop_flag.load() == 0 {
       let mut switched_now = false
@@ -1201,7 +1225,7 @@ pub fn run_v1_ws_loop_managed_native(
       if switched_now || account_gen.load() != my_gen {
         attempt = 0
       } else {
-        on_ws_drop(my_gen)
+        if feed is None { on_ws_drop(my_gen) }
         let wait = ws_backoff_ms(attempt)
         attempt = attempt + 1
         wait_backoff(wait)

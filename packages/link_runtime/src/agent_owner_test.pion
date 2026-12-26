@@ -475,6 +475,13 @@ fn ao_take_message(answers : String, room : String, body : String) -> (Int, Stri
   (200, "{\"seq\":" + next.to_string() + "}", out)
 }
 
+// Take this envelope just before the next POST. Optionally keep that
+// POST in flight while a different worker withdraws the local operation.
+struct AoAhead {
+  message : String
+  pause : Option[(Channel[Int], Channel[Int])]
+}
+
 /// `me` syncs `rooms`; `invited` are the invites this device made (room, link, name); then `remove` is asked for.
 /// `home`: a device used before, kept for the next look; `only_new`: it reads only what came since.
 /// `keys`: the room keys this device has, if not all of them. `more`: what else the relay answers. `first`: what it
@@ -483,9 +490,9 @@ fn ao_take_message(answers : String, room : String, body : String) -> (Int, Stri
 /// of a list in turn (0, and all after: it takes it; -1: it takes it, and the answer is lost). `foe`: lets an AI in again
 /// after each change the relay takes (30 times at the most, so that a removal that never ends fails and does not hang).
 /// `loses`: what becomes of a POST whose path ends so, each once and in turn: 0: it never came; 1: it is done, and the
-/// answer is lost; else it is answered with that status, and not done.
+/// answer is lost; -1: take it normally; else it is answered with that status, and not done.
 /// The relay is out of reach after a GET of `/net-off`, until one of `/net-on`.
-fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom], invited : Array[(AoRoom, String, String)], remove~ : Option[(AoRoom, String)] = None, friends~ : String = "", home~ : String = "", only_new~ : Bool = false, keys~ : Option[Array[(Int64, Bytes)]] = None, more~ : Array[(String, String)] = [], first~ : Array[(String, String)] = [], failing~ : Array[String] = [], posts~ : Array[Int] = [], loses~ : Array[(String, Int)] = [], foe~ : Option[AoFoe] = None, doing~ : Option[(RelayConfig, (link_ui::Ev) -> Unit) -> Unit] = None) -> AoSeen {
+fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom], invited : Array[(AoRoom, String, String)], remove~ : Option[(AoRoom, String)] = None, friends~ : String = "", home~ : String = "", only_new~ : Bool = false, keys~ : Option[Array[(Int64, Bytes)]] = None, more~ : Array[(String, String)] = [], first~ : Array[(String, String)] = [], failing~ : Array[String] = [], posts~ : Array[Int] = [], loses~ : Array[(String, Int)] = [], foe~ : Option[AoFoe] = None, ahead~ : Option[Channel[AoAhead]] = None, doing~ : Option[(RelayConfig, (link_ui::Ev) -> Unit) -> Unit] = None) -> AoSeen {
   let replies : Array[(String, String)] = []
   let texts = fn(items : Array[json::Json]) -> json::Json { json::Json::arr(items) }
   let room_json = fn(r : AoRoom) -> json::Json {
@@ -625,9 +632,10 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
           to_lose.with_lock(fn(old : Array[(String, Int)]) -> Unit {
             let mut i = 0
             while i < old.length() {
-              if fate < 0 && str_ends_with_ascii(path, old[i].0) {
+              if str_ends_with_ascii(path, old[i].0) {
                 fate = old[i].1
                 let _ = old.remove(i)
+                break
               } else {
                 i += 1
               }
@@ -669,7 +677,17 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
           if str_ends_with_ascii(path, "/envelopes") {
             answers.update(fn(old : String) -> String {
               let room = path.slice(0, path.length() - 10)
-              let (taken, says, next) = ao_take_message(old, room, body)
+              // An ordinary signed message reaches this room just before the caller's CAS.
+              let before = if ahead is Some(q) && q.try_recv() is Ok(Some(msg)) {
+                let (ok, _, newer) = ao_take_message(old, room, msg.message)
+                debug_assert(ok == 200, "the concurrent message was accepted")
+                if msg.pause is Some(pair) {
+                  let _ = pair.0.try_send(1)
+                  debug_assert(pair.1.recv_timeout(3000L) is Ok(Some(1)), "local withdrawal did not wait for POST")
+                }
+                newer
+              } else { old }
+              let (taken, says, next) = ao_take_message(before, room, body)
               st = taken
               said = says
               next
