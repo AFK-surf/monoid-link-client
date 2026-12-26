@@ -175,6 +175,13 @@ function assertStrictHtml(htmlPath, assetPrefix) {
       /<link\b[^>]*\bhref="[^"]+\.wasm"/i.test(html)) {
     throw new Error(`Expected one synchronous wipe-hash.js first and no Wasm preload in ${path.basename(htmlPath)}`);
   }
+  // Start the editor stylesheet in parallel without making it block the
+  // scrubber. Both tags must name the same immutable file on both routes.
+  const preload = html.indexOf(`<link rel="preload" href="${assetPrefix}/boot.css" as="style">`);
+  const style = html.indexOf(`<link rel="stylesheet" href="${assetPrefix}/boot.css">`);
+  if (preload < 0 || preload >= html.indexOf(first) || style <= html.indexOf(first)) {
+    throw new Error(`Expected boot.css preloaded before the scrubber and applied after it in ${path.basename(htmlPath)}`);
+  }
 }
 
 function rewriteHtmlAssetRefs(html, assetPrefix) {
