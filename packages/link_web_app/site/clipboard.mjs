@@ -15,62 +15,55 @@ export function clipboard(i18n) {
   // ---- Manual-copy fallback bar + Safari-safe ClipboardItem promise ----
 
   let disabled = false;
-  let armedCopy = null;
-  let pendingManualCopy = null;
+  // One request owns both the gesture and any later fallback. A native
+  // write already submitted to the browser cannot be recalled.
+  let current = null;
 
   function settlePendingManualCopy(ok) {
-    if (!pendingManualCopy) return;
-    const done = pendingManualCopy;
-    pendingManualCopy = null;
+    if (!current?.manual) return;
+    const done = current.manual;
+    current = null;
     hideManualCopyBar();
-    done(!!ok);
+    done(ok);
   }
 
   function cancelArmedCopy() {
-    if (!armedCopy) return;
-    const old = armedCopy;
-    armedCopy = null;
-    if (old.timer) clearTimeout(old.timer);
-    if (!old.settled) {
-      old.settled = true;
-      old.reject(new Error("copy cancelled"));
-    }
+    if (!current?.reject) return;
+    clearTimeout(current.timer);
+    current.reject(new Error("copy cancelled"));
+    current.resolve = current.reject = null;
   }
 
-  function armClipboardPromise() {
-    if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) return;
+  function cancelCopies(lock = false) {
+    disabled ||= lock;
     cancelArmedCopy();
-    let resolveFn = null;
-    let rejectFn = null;
-    const textPromise = new Promise((res, rej) => {
-      resolveFn = res;
-      rejectFn = rej;
-    });
-    const slot = {
-      settled: false,
-      resolve: resolveFn,
-      reject: rejectFn,
-      writePromise: null,
-      timer: 0,
-    };
+    settlePendingManualCopy(false);
+    current = null;
+  }
+
+  function armClipboardPromise(owner) {
+    if (disabled || (owner && current?.owner === owner)) return;
+    cancelCopies();
+    const slot = current = { owner };
+    if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) return;
+    const blob = new Promise((resolve, reject) => {
+      slot.resolve = resolve;
+      slot.reject = reject;
+    }).then(text => new Blob([text], { type: "text/plain" }));
+    blob.catch(() => {});
     slot.timer = setTimeout(() => {
-      if (armedCopy === slot) cancelArmedCopy();
+      if (current === slot) cancelArmedCopy();
     }, 15000);
     try {
-      const blob = textPromise.then(t => new Blob([t], { type: "text/plain" }));
-      blob.catch(() => {});
       const item = new ClipboardItem({ "text/plain": blob });
       slot.writePromise = navigator.clipboard.write([item]);
       slot.writePromise.catch(() => {});
-      armedCopy = slot;
     } catch {
-      slot.reject(new Error("copy unavailable"));
-      clearTimeout(slot.timer);
-      armedCopy = null;
+      if (current === slot) cancelArmedCopy();
     }
   }
 
-  function execCommandCopyFallback(text) {
+  function execCommandCopyFallback(slot, text) {
     const ta = document.createElement("textarea");
     const previous = document.activeElement;
     try {
@@ -79,13 +72,13 @@ export function clipboard(i18n) {
       ta.className = "ml-offscreen-copy";
       document.body.appendChild(ta);
       ta.select();
-      const ok = document.execCommand("copy");
+      const ok = current === slot && document.execCommand("copy");
       return !!ok;
     } catch {
       return false;
     } finally {
       ta.remove();
-      previous?.focus?.({ preventScroll: true });
+      if (current === slot) previous?.focus?.({ preventScroll: true });
     }
   }
 
@@ -103,78 +96,63 @@ export function clipboard(i18n) {
     copyInputEl.value = "";
   }
 
-  copyBtnEl?.addEventListener("click", async () => {
-    const val = copyInputEl?.value || "";
-    if (!val) {
-      settlePendingManualCopy(false);
-      return;
-    }
-    let ok = false;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(val);
-        ok = true;
-      }
-    } catch {}
-    if (!ok) ok = execCommandCopyFallback(val);
-    if (ok) {
-      settlePendingManualCopy(true);
-      return;
-    }
-    if (copyStatusEl) {
-      copyStatusEl.textContent = i18n.copyFallback;
-    }
-    if (copyInputEl) {
-      try {
-        copyInputEl.focus();
-        copyInputEl.select();
-      } catch {}
-    }
-  });
-
-  copyCloseEl?.addEventListener("click", () => {
-    settlePendingManualCopy(false);
-  });
-
-  async function copy(text) {
-    if (!text || disabled) return false;
-    if (armedCopy && !armedCopy.settled) {
-      const slot = armedCopy;
-      armedCopy = null;
-      if (slot.timer) clearTimeout(slot.timer);
-      slot.settled = true;
-      slot.resolve(text);
-      try {
-        await slot.writePromise;
-        return true;
-      } catch {}
-    }
-    if (disabled) return false;
+  async function writeText(slot, text) {
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
         return true;
       }
     } catch {}
-    if (disabled) return false;
-    if (execCommandCopyFallback(text)) {
-      return true;
-    }
-    if (pendingManualCopy) {
-      const prev = pendingManualCopy;
-      pendingManualCopy = null;
-      prev(false);
-    }
-    if (!showManualCopyBar(text)) return false;
-    return new Promise((resolve) => {
-      pendingManualCopy = resolve;
-    });
+    return current === slot && execCommandCopyFallback(slot, text);
   }
 
-  function cancelCopies(lock = false) {
-    disabled ||= lock;
-    cancelArmedCopy();
+  copyBtnEl?.addEventListener("click", async () => {
+    const slot = current;
+    if (!slot?.manual || slot.retrying) return;
+    const val = copyInputEl.value;
+    if (!val) return settlePendingManualCopy(false);
+    slot.retrying = true;
+    const ok = await writeText(slot, val);
+    if (current !== slot) return;
+    slot.retrying = false;
+    if (ok) return settlePendingManualCopy(true);
+    if (copyStatusEl) copyStatusEl.textContent = i18n.copyFallback;
+    try {
+      copyInputEl.focus();
+      if (current === slot) copyInputEl.select();
+    } catch {}
+  });
+
+  copyCloseEl?.addEventListener("click", () => {
     settlePendingManualCopy(false);
+  });
+
+  async function copy(text, owner) {
+    if (!text || disabled) return false;
+    if (!current || current.owner !== owner || current.started) {
+      // A late invitation may never borrow a newer gesture. Direct copies
+      // (e.g. a message) are new user actions in their own right.
+      if (owner) return false;
+      cancelCopies();
+      current = {};
+    }
+    const slot = current;
+    slot.started = true;
+    if (slot.resolve) {
+      clearTimeout(slot.timer);
+      slot.resolve(text);
+      slot.resolve = slot.reject = null;
+      try {
+        await slot.writePromise;
+        return current === slot;
+      } catch {}
+    }
+    if (current !== slot) return false;
+    const ok = await writeText(slot, text);
+    if (current !== slot) return false;
+    if (ok) return true;
+    if (!showManualCopyBar(text)) return false;
+    return new Promise(resolve => { slot.manual = resolve; });
   }
 
   return { armClipboardPromise, cancelArmedCopy, cancelCopies, copy };
