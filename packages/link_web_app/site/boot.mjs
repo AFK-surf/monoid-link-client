@@ -7,7 +7,7 @@ import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
 // These constants are supplied by build-dist for the selected language only.
-export function mount(pendingHash, request, core) {
+export function mount(pendingHash, request, assets) {
   const shellLang = __LINK_LANG__;
   const i18n = __LINK_SHELL__;
   document.documentElement.lang = i18n.htmlLang;
@@ -200,8 +200,7 @@ export function mount(pendingHash, request, core) {
       pendingHash = hash;
       if (boot.hidden) panel("opening", i18n.openingLink);
     } else {
-      chat.opening();
-      post({ t: "open_hash", hash });
+      if (chat.opening() !== false) post({ t: "open_hash", hash });
     }
   });
 
@@ -258,7 +257,7 @@ export function mount(pendingHash, request, core) {
         panel("");
         ready = true;
         sayNews(news);
-        chat.ready();
+        chat.ready(pairs?.t === "PairScan");
         sayLooking();
         performance.mark("chat-ready");
         if (pairs) send(pairs);
@@ -275,11 +274,11 @@ export function mount(pendingHash, request, core) {
   async function start() {
     if (loading || wire || !allowed()) return;
     loading = true;
-    if (pendingHash) panel("opening", i18n.openingLink);
+    if (pendingHash || pairs) panel("opening", i18n.openingLink);
     else panel("");
     let module;
     try {
-      const response = await (request ?? fetch(core, { credentials: "same-origin", cache: "reload" }));
+      const response = await (request ?? fetch(assets.core, { credentials: "same-origin", cache: "reload" }));
       if (!response.ok) throw new Error("download failed");
       module = await (WebAssembly.compileStreaming && response.headers.get("Content-Type") === "application/wasm"
         ? WebAssembly.compileStreaming(response)
@@ -323,7 +322,7 @@ export function mount(pendingHash, request, core) {
 
   try {
     if (pendingHash) panel("opening", i18n.openingLink);
-    chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, joining: !!pendingHash });
+    chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets, joining: !!pendingHash });
     performance.mark("composer-mounted");
     session = openSession({
       post, onTaken, onFailure,

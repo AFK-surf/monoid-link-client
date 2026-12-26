@@ -32,6 +32,33 @@ function asset(html, name) {
   return url;
 }
 
+test("the packaged encoder passes one square of binary cells to the page", async () => {
+  const wasm = asset(file("index.html").toString(), "link_web_qr.wasm");
+  const input = new TextEncoder().encode("https://monoid.link/pair#" + "0".repeat(43));
+  let reads = 0, draws = 0;
+  const { instance } = await WebAssembly.instantiate(file(wasm), { web: {
+    ml_qr_read(out, length) {
+      reads++;
+      assert.equal(length, input.length);
+      new Uint8Array(instance.exports.memory.buffer, Number(out), length).set(input);
+    },
+    ml_qr_draw(pointer, size) {
+      draws++;
+      assert.equal(size, 37);
+      const cells = new Uint8Array(instance.exports.memory.buffer, Number(pointer), size * size);
+      assert(cells.every(c => c === 0 || c === 1));
+      for (const start of [0, size - 7, (size - 7) * size]) {
+        assert.equal(cells.slice(start, start + 7).join(""), "1111111");
+        assert.equal(cells.slice(start + size, start + size + 7).join(""), "1000001");
+      }
+    },
+  } });
+  for (const length of [-1, 0, 1025]) instance.exports.ml_qr_encode(length);
+  assert.deepEqual([reads, draws], [0, 0]);
+  instance.exports.ml_qr_encode(input.length);
+  assert.deepEqual([reads, draws], [1, 1]);
+});
+
 for (const [page, route, width, retry] of [
   ["index.html", "/", 390], ["join.html", "/join", 1280], ["index.html", "/", 390, true],
 ]) {
@@ -46,18 +73,22 @@ for (const [page, route, width, retry] of [
     const common = ["/" + page, early, asset(html, "boot.css"), core];
     const icon = asset(html, "favicon.svg");
     const modules = locales.map(lang => asset(html, "boot-" + lang + ".mjs"));
+    const dialogs = locales.map(lang => asset(html, "pair-" + lang + ".mjs"));
+    const pairing = ["pair.css", "link_web_qr.wasm"].map(name => asset(html, name));
     const sizes = new Map();
-    for (const url of [...common, icon, ...modules]) {
+    for (const url of [...common, icon, ...modules, ...dialogs, ...pairing]) {
       const encoded = file(url + ".br");
       assert(brotliDecompressSync(encoded).equals(file(url)), "Stale compressed file for " + url);
       sizes.set(url, encoded.length);
     }
     const shared = [...common, icon].reduce((sum, url) => sum + sizes.get(url), 0);
-    for (const script of modules) {
+    for (const [i, script] of modules.entries()) {
       assert(!file(script).includes(core), "Core updates must not invalidate " + script);
       const bytes = shared + sizes.get(script);
-      t.diagnostic(script + " with page, styles, icon and core: " + bytes + " bytes (Brotli)");
-      assert(bytes <= limit, page + " and " + script + " need " + bytes + " bytes, limit " + limit);
+      const idle = sizes.get(dialogs[i]) + sizes.get(pairing[0]) + sizes.get(pairing[1]);
+      t.diagnostic(script + " with page, styles, icon and core: " + bytes + " bytes, plus " + idle +
+        " idle, total " + (bytes + idle) + " bytes (Brotli)");
+      assert(bytes + idle <= limit, page + " and " + script + " need " + (bytes + idle) + " bytes, limit " + limit);
     }
 
     const requests = [];
@@ -72,7 +103,7 @@ for (const [page, route, width, retry] of [
         return new Response(null, { status: 404 });
       },
     };
-    const { open, read, tap, type, frame } = await browser(t, async ({ url, headers }, res) => {
+    const { open, read, tap, type, frame, cdp } = await browser(t, async ({ url, headers }, res) => {
       const path = url === route ? "/" + page : url;
       requests.push(path);
       if (!sizes.has(path)) return res.writeHead(404).end();
@@ -91,6 +122,8 @@ for (const [page, route, width, retry] of [
     });
     try {
       await open(width, route);
+      // Hold the first idle callback until after checking the startup requests.
+      if (width === 1280) await read("window.requestIdleCallback = fn => { window.idlePair = fn; }; void 0");
       await tap("#ime");
       await type("K");
       assert.equal(await read('document.getElementById("ime").value'), "K");
@@ -125,6 +158,28 @@ for (const [page, route, width, retry] of [
     const expected = [...common, ...loaded];
     if (retry) expected.push(core);
     assert.deepEqual(requests.filter(url => url !== icon).sort(), expected.sort());
+
+    // Keep an old tab open through an update. Once idle, even a complete
+    // outage cannot prevent it from rendering a code with this release.
+    if (width === 1280) {
+      const files = [dialogs[modules.indexOf(loaded[0])], ...pairing];
+      await read(`new Promise(resolve => {
+        const check = () => window.idlePair ? resolve() : requestAnimationFrame(check);
+        check();
+      })`);
+      assert(!requests.some(url => files.includes(url)));
+      await read("window.idlePair()");
+      assert.deepEqual(requests.filter(url => files.includes(url)).sort(), files.sort());
+      await cdp("Network.enable");
+      await cdp("Network.setBlockedURLs", { urls: ["*/assets/*"] });
+      await tap("#brand");
+      await tap("#dialog-body button:nth-of-type(3)");
+      await read(`new Promise(resolve => {
+        const check = () => document.querySelector(".pair-code canvas") ? resolve() : requestAnimationFrame(check);
+        check();
+      })`);
+      assert.deepEqual(requests.filter(url => files.includes(url)).sort(), files);
+    }
   });
 }
 

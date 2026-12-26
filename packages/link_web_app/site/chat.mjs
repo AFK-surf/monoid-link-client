@@ -34,10 +34,11 @@ function invitation(text) {
 }
 
 export function mountChat({ root, composer, lang, send, copy: writeClipboard, armClipboardPromise, cancelCopies,
-  joining = false, safari = false }) {
+  assets = {}, joining = false, safari = false }) {
   const w = chatWords(lang);
   const byId = id => root.querySelector("#" + id);
   const mobile = matchMedia("(max-width: 767px)");
+  const phone = matchMedia("(pointer: coarse)").matches;
   const wide = matchMedia("(min-width: 1000px)");
   const sizesItself = CSS.supports("field-sizing", "content");
   const dialog = byId("chat-dialog"), body = byId("dialog-body"), list = byId("chat-list");
@@ -47,6 +48,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   const invite = byId("invite"), ai = byId("copy-ai"), split = byId("split"), submit = byId("send");
   const badge = activityDot();
   byId("history").append(badge);
+  label(byId("brand"), "monoid.link · " + w.me);
   const messages = mountMessages({ root: pane, lang, send: pendingAction, copy, words: w, unfold });
   // BringMyAi has a channel but no request id. Keep at most one request
   // per room. It can finish after navigation has cancelled the gesture.
@@ -56,6 +58,9 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     seq: 0, name: "", readyRoom: "", up: "", doubts: new Set(), activity: new Set(), composing: false, receipt: false,
   };
   state.current = state.fresh;
+  const pairStart = byId("pair-start");
+  pairStart.textContent = phone ? w.fromComputer : w.fromPhone;
+  pairStart.onclick = startPair;
   for (const node of root.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
   ai.dataset.caption = w.copyAI;
   const aside = intro.querySelector("aside");
@@ -447,6 +452,8 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     const open = writable(r);
     showStart(r, mine);
     const history = state.mode === "ready" && state.hasRooms && (sample.hidden || intro.hidden);
+    pairStart.hidden = state.hasRooms || sample.hidden;
+    pairStart.disabled = !state.canPair || state.mode !== "ready" || state.joining || !!state.pair;
     byId("brand").hidden = history;
     byId("history").hidden = !history;
     label(byId("history"), mobile.matches ? w.back : w.history);
@@ -561,11 +568,13 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   // Navigation state is just depth. There are no room ids, drafts or links in
   // the address, browser history or Web Storage.
   function depth() {
-    return Number(mobile.matches && !list.open && !byId("history").hidden) + Number(dialog.open || !!state.people?.open);
+    // A phone can turn wider than the chat layout breakpoint while transferring.
+    if (!mobile.matches) return Number(state.pair?.t === "Moving");
+    return Number(!list.open && !byId("history").hidden) + Number(dialog.open || !!state.people?.open);
   }
 
   function historyLevel() {
-    if (!mobile.matches || state.mode !== "ready" || state.traversing || location.hash) return;
+    if ((!mobile.matches && !phone) || state.mode !== "ready" || state.traversing || location.hash) return;
     try {
       const at = history.state?.mlChat || 0, next = depth();
       for (let n = at + 1; n <= next; n++) history.pushState({ mlChat: n }, "");
@@ -583,10 +592,10 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     if (location.hash || state.mode !== "ready") return;
     const layer = event.state?.mlChat || 0;
     if (state.traversing) state.traversing = false;
-    else if (mobile.matches && !state.clearing) {
+    else if (mobile.matches && !state.clearing && state.pair?.t !== "Moving") {
       if (state.people?.open) state.people.close();
       else if (dialog.open && layer === 1 && byId("menu-back")) byId("menu-back").click();
-      else if (dialog.open) closePanel();
+      else if (dialog.open) closePanel(true);
       if (layer === 0 && !byId("history").hidden) showList();
       else if (layer === 1 && list.open) list.close();
     }
@@ -623,7 +632,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   }
 
   function fillList() {
-    setText(byId("profile"), state.name || w.me);
+    setText(byId("profile").lastElementChild, state.name === w.me ? "" : state.name);
     const rows = byId("rooms");
     // Keep the row under a finger still until the native click finishes.
     if (rows.matches(":active")) return;
@@ -662,20 +671,123 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     historyLevel();
   }
 
-  function closePanel() {
+  function closePanel(cancel = false) {
+    const stop = cancel && state.pair && state.pair.t !== "Phone";
+    // Closing a modal opened while typing can put the caret back at zero.
+    const selection = state.pair && composer.value &&
+      [composer.selectionStart, composer.selectionEnd, composer.selectionDirection];
+    state.pair = null;
+    dialog.removeAttribute("closedby");
+    byId("dialog-close").disabled = false;
     state.joining = false;
     state.preview = 0;
     state.from = state.into = state.linkError = state.paste = state.enter = null;
     state.updateOptions = null;
     dialog.close();
+    if (selection && document.activeElement === composer) composer.setSelectionRange(...selection);
     byId("menu-back")?.remove();
     body.replaceChildren();
+    if (stop) command("PairStop");
   }
 
   function dismiss() {
-    if (state.clearing) return;
-    closePanel();
+    if (state.clearing || state.pair?.t === "Moving") return;
+    closePanel(true);
     draw();
+  }
+
+  function startPair() {
+    if (!state.canPair || state.mode !== "ready" || state.pair || state.clearing || state.joining) return;
+    if (phone) pairPanel({ t: "Phone" });
+    else command("PairShow");
+  }
+
+  // Keep each successful load for the lifetime of this page. In particular,
+  // a stylesheet failure must not discard a module from the previous release.
+  let sheet, styled, attempt = 0;
+  function loadSheet() {
+    if (!sheet) {
+      const url = new URL(assets.pair || "pair.mjs", import.meta.url);
+      if (attempt) url.search = "?retry=" + attempt;
+      sheet = import(url.href).catch(() => {
+        sheet = null;
+        attempt++;
+        throw url;
+      });
+    }
+    styled ??= new Promise((resolve, reject) => {
+      const css = element("link");
+      css.rel = "stylesheet";
+      const url = new URL(assets.pairCss || "pair.css", import.meta.url);
+      css.href = url.href;
+      css.onload = resolve;
+      css.onerror = () => {
+        styled = null;
+        css.remove();
+        reject(url);
+      };
+      document.head.append(css);
+    });
+    return Promise.all([sheet, styled]);
+  }
+
+  async function warmPair() {
+    if (state.mode !== "ready" || !state.canPair || state.pair || navigator.connection?.saveData) return;
+    try {
+      const [page] = await loadSheet();
+      if (!phone) await page.loadEncoder(assets.qr);
+    } catch {
+      // Opening the dialog will retry just the files that failed.
+    }
+  }
+
+  function offerRefresh(now) {
+    if (state.pair !== now) return;
+    const dirty = r => r.draft?.[0] || r.unsent.length;
+    const refresh = () => { if (state.pair === now) location.reload(); };
+    if (composer.value || dirty(state.fresh) || [...state.rooms.values()].some(dirty)) {
+      confirm(w.pairUpdate, "", w.pairDraft, w.refresh, refresh);
+    } else panel(w.pairUpdate, button(w.refresh, refresh, "primary"));
+  }
+
+  async function pairPanel(now) {
+    const moving = now.t === "Moving";
+    if (moving && state.pair?.t === "Moving") return;
+    state.pair = now;
+    // Revoke the old answers and pixels at once. The modal blocks interaction
+    // even for a short transfer that needs no visible progress message.
+    // Escape can dispatch a non-cancelable close request without user activation.
+    if (moving) dialog.setAttribute("closedby", "none");
+    else dialog.removeAttribute("closedby");
+    byId("dialog-close").disabled = moving;
+    panel(moving ? "" : "…");
+    if (moving) {
+      dialog.className = "pair-wait";
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (state.pair !== now) return;
+    }
+    dialog.className = "pair";
+    try {
+      const [{ showPair }] = await loadSheet();
+      if (state.pair !== now) return;
+      const title = showPair({
+        body, now, lang, retry: w.retry, encoderUrl: assets.qr, stale: () => offerRefresh(now),
+        send: t => state.pair === now && command(t),
+      });
+      setText(byId("dialog-title"), title || w.pairToComputer);
+    } catch (url) {
+      if (state.pair !== now) return;
+      if (moving) return panel(w.opening);
+      // import() and link.onerror do not expose an HTTP status. Check only
+      // the failed file, and only when the person actually tried to open it.
+      if (url instanceof URL) {
+        const reply = await fetch(url, {
+          method: "HEAD", cache: "no-store", signal: AbortSignal.timeout?.(3000),
+        }).catch(() => null);
+        if (reply?.status === 404) return offerRefresh(now);
+      }
+      if (state.pair === now) panel(w.bad, button(w.retry, () => pairPanel(now), "primary"));
+    }
   }
 
   function confirm(title, name, detail, yes, action) {
@@ -864,15 +976,31 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     panel(w.name, field, element("p", w.visible, "hint"), save,
       button(w.privacy, () => panel(w.privacy, ...[safari ? w.safari : w.local, w.guestKeep, w.e2e, w.metadata, w.server]
         .map(text => element("p", text)))));
-    if (state.rooms.size || state.name) body.append(button(w.clearDevice, () => {
-      let n = state.fresh.unsent.length;
-      for (const r of state.rooms.values()) n += r.unsent.length;
-      // What another device of theirs has as well is not gone.
-      const detail = state.elsewhere ? [w.clearHere, w.clearHereUnsent] : [w.clearDetail, w.clearUnsent];
-      confirm(w.confirmClear, "", detail[n ? 1 : 0].replace("{}", n), w.clear, () => clear(false));
-    }, "danger"));
-    field.focus();
-    field.select();
+    if (state.canPair) body.append(button(phone ? w.pairToComputer : w.pairToPhone, startPair));
+    if (state.rooms.size || state.name) body.append(button(w.clearDevice, confirmClear, "danger"));
+    if (!phone) {
+      field.focus();
+      field.select();
+    }
+  }
+
+  function clearDetail() {
+    let n = state.fresh.unsent.length;
+    for (const r of state.rooms.values()) n += r.unsent.length;
+    if (!n) return state.elsewhere ? w.clearHere : w.clearDetail;
+    return (state.elsewhere ? w.clearHereUnsent : w.clearUnsent).replace("{}", n);
+  }
+
+  function confirmClear() {
+    const detail = clearDetail();
+    // Replace the buttons too. A press on the old warning must not carry
+    // over to the new one, even if the click comes before the next frame.
+    const current = () => {
+      if (detail === clearDetail()) return true;
+      confirmClear();
+    };
+    confirm(w.confirmClear, "", detail, w.clear, () => { if (current()) clear(false); });
+    state.updateOptions = current;
   }
 
   function clear(force) {
@@ -912,6 +1040,8 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   }
 
   function opening() {
+    if (state.pair?.t === "Moving") return false;
+    if (state.pair) dismiss();
     if (state.fresh.making) hold();
     state.joining = true;
     state.preview = 0;
@@ -999,10 +1129,24 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     link.state = "Connected";
   }
 
-  function receive({ t, a, previous, position, clear_text, retry_force, can_force }) {
+  function receive({ t, a, previous, position, clear_text, retry_force, can_force, ask_again }) {
     if (state.locked) return;
     const [x, y, z, last] = a;
     switch (t) {
+      case "Pair":
+        if (x === "Off" || x === "Done") {
+          if (x === "Off") state.canPair = true;
+          if (state.pair) {
+            closePanel();
+            if (x === "Done") {
+              list.close();
+              if (y) tell(z ? w.alsoOnPhone : w.alsoOnComputer);
+            }
+          }
+        } else if (state.mode === "ready" && !state.clearing && !state.joining) {
+          pairPanel({ t: x, a: a.slice(1) });
+        }
+        break;
       case "HydrateProfile": state.name = y; break;
       case "DisplayNameSaveDone":
         if (body.contains(state.save)) {
@@ -1165,6 +1309,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         if (!state.clearing) return;
         state.clearing = false;
         byId("dialog-close").disabled = false;
+        if (ask_again) return confirmClear();
         panel(w.clearFailed, element("p", clear_text || x), button(w.retry, () => clear(retry_force), "primary"));
         if (can_force) body.append(button(w.force, () => clear(true), "danger"));
         break;
@@ -1191,7 +1336,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     return composer.value || state.fresh.unsent.length || state.clip || state.composing || state.fresh.making;
   }
 
-  function ready() {
+  function ready(scanning = false) {
     if (state.locked || state.mode === "ready") return;
     const retry = state.mode === "blocked";
     state.mode = "ready";
@@ -1215,12 +1360,19 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       else if (!retry && hasRooms && mobile.matches) showList();
     } else if (fresh.unsent.length || state.clip) start();
     draw();
+    if (!scanning && state.canPair && !navigator.connection?.saveData) {
+      setTimeout(() => {
+        if (window.requestIdleCallback) window.requestIdleCallback(warmPair);
+        else warmPair();
+      }, 2000);
+    }
   }
 
   function block(locked) {
     stopActivity();
     state.locked ||= locked;
     state.mode = "blocked";
+    state.canPair = false;
     state.activity.clear();
     pendingAI.clear();
     cancelCopy();

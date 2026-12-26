@@ -46,6 +46,7 @@ import zlib from "node:zlib";
 import { locales } from "./site/locale.mjs";
 import { shellWords } from "./site/shell-words.mjs";
 import { chatWords } from "./site/chat-words.mjs";
+import { pairWords } from "./site/pair-words.mjs";
 
 const PINNED_NODE_MAJOR = 24;
 const PINNED_BINARYEN_VERSION = "134.0.0";
@@ -54,7 +55,8 @@ const PINNED_ESBUILD_VERSION = "0.25.12";
 const CORE = "link_web_app.wasm";
 const UI_FILES = [
   "boot.css", "favicon.svg", "wipe-hash.js",
-  ...locales.map(lang => `boot-${lang}.mjs`),
+  "pair.css", "link_web_qr.wasm",
+  ...locales.flatMap(lang => [`boot-${lang}.mjs`, `pair-${lang}.mjs`]),
 ].sort();
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
 // Served under their own names. An `install.*` puts the command line of `cli.json` on a computer: it must name the same one.
@@ -255,41 +257,39 @@ console.log(`pionc_version=${pioncVersion}`);
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "monoid-link-web-build-"));
 try {
-  const unoptWasm = path.join(tmpDir, "link_web_app.unopt.wasm");
-  // The release manifest records the commit. Embedding it in the module
-  // would invalidate the browser's copy on every change to the UI.
-  execFileSync(
-    pionc,
-    ["build", "--release", "--locked", "--target", "wasm32", "--no-provenance", "--no-wasm-opt", "--wasm-plugin", "-p", "link_web_app", "-o", unoptWasm],
-    { cwd: repoRoot, stdio: "inherit" },
-  );
+  const stageDir = path.join(tmpDir, "assets");
+  fs.mkdirSync(stageDir, { recursive: true });
 
-  let finalWasm = unoptWasm;
-  let wasmOptVersion = "skipped";
-  if (!args["skip-wasm-opt"]) {
-    const wasmOpt = resolveWasmOpt();
-    wasmOptVersion = execFileSync(wasmOpt, ["--version"], { encoding: "utf8" }).trim();
-    if (!new RegExp(`^wasm-opt version ${PINNED_BINARYEN_MAJOR}\\b`).test(wasmOptVersion)) {
-      throw new Error(
-        `Unexpected wasm-opt version "${wasmOptVersion}"; expected binaryen@${PINNED_BINARYEN_VERSION} (major ${PINNED_BINARYEN_MAJOR}).`,
-      );
+  const wasmOpt = args["skip-wasm-opt"] ? null : resolveWasmOpt();
+  if (wasmOpt) {
+    const version = execFileSync(wasmOpt, ["--version"], { encoding: "utf8" }).trim();
+    if (!new RegExp(`^wasm-opt version ${PINNED_BINARYEN_MAJOR}\\b`).test(version)) {
+      throw new Error(`Unexpected wasm-opt version "${version}"; expected binaryen@${PINNED_BINARYEN_VERSION} (major ${PINNED_BINARYEN_MAJOR}).`);
     }
-    const optWasm = path.join(tmpDir, "link_web_app.opt.wasm");
-    execFileSync(wasmOpt, [...WASM_OPT_FLAGS, unoptWasm, "-o", optWasm], { stdio: "inherit" });
-    finalWasm = optWasm;
+    console.log(`wasm_opt_version=${version}`);
   } else {
     console.warn("WARNING: --skip-wasm-opt set; output wasm is unoptimized (dev only)");
   }
-  console.log(`wasm_opt_version=${wasmOptVersion}`);
 
-  const core = fs.readFileSync(finalWasm);
-  const module = new WebAssembly.Module(core);
-  const dependencies = WebAssembly.Module.imports(module);
-  const unexpected = dependencies.filter(i => i.module !== "web" || i.kind !== "function" || !i.name.startsWith("ml_web_"));
-  if (unexpected.length) throw new Error(`Unexpected application imports: ${unexpected.map(i => i.name).join(", ")}`);
-
-  const stageDir = path.join(tmpDir, "assets");
-  fs.mkdirSync(stageDir, { recursive: true });
+  // The release manifest records the commit. Embedding it in the module
+  // would invalidate the browser's copy on every change to the UI.
+  function buildWasm(name, allowed) {
+    const raw = path.join(tmpDir, name + ".unopt.wasm");
+    const final = path.join(stageDir, name + ".wasm");
+    execFileSync(
+      pionc,
+      ["build", "--release", "--locked", "--target", "wasm32", "--no-provenance", "--no-wasm-opt", "--wasm-plugin", "-p", name, "-o", raw],
+      { cwd: repoRoot, stdio: "inherit" },
+    );
+    if (wasmOpt) execFileSync(wasmOpt, [...WASM_OPT_FLAGS, raw, "-o", final], { stdio: "inherit" });
+    else fs.copyFileSync(raw, final);
+    const module = new WebAssembly.Module(fs.readFileSync(final));
+    const unexpected = WebAssembly.Module.imports(module).filter(i =>
+      i.module !== "web" || i.kind !== "function" || !allowed.test(i.name));
+    if (unexpected.length) throw new Error(`Unexpected ${name} imports: ${unexpected.map(i => i.name).join(", ")}`);
+  }
+  buildWasm("link_web_app", /^ml_web_/);
+  buildWasm("link_web_qr", /^ml_qr_(read|draw)$/);
 
   const esbuild = resolveEsbuild();
   const version = execFileSync(esbuild, ["--version"], { encoding: "utf8" }).trim();
@@ -307,12 +307,16 @@ try {
       { stdio: "inherit" });
   }
   bundle("boot.css", "boot.css");
+  bundle("pair.css", "pair.css");
   const early = {};
   for (const lang of locales) {
     const shell = shellWords[lang];
     early[lang] = [shell.htmlLang, shell.openingLink, shell.loadErrTitle, shell.reload];
     bundle("boot.mjs", `boot-${lang}.mjs`, "esm", {
       __LINK_LANG__: lang, __LINK_SHELL__: shell, __LINK_CHAT__: chatWords(lang),
+    });
+    bundle("pair.mjs", `pair-${lang}.mjs`, "esm", {
+      __LINK_LANG__: lang, __LINK_PAIR__: pairWords(lang),
     });
   }
   bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_EARLY__: early });
@@ -323,8 +327,8 @@ try {
   // or translation must not evict unchanged modules from the browser cache.
   const urls = {};
   const assets = [CORE, ...UI_FILES].map(name => {
-    const src = name === CORE ? finalWasm : path.join(stageDir, name);
-    const hash = shortHash(name === CORE ? core : fs.readFileSync(src));
+    const src = path.join(stageDir, name);
+    const hash = shortHash(fs.readFileSync(src));
     const rel = `assets/${hash}/${name}`;
     urls[name] = "/" + rel;
     return { src, rel };
@@ -348,8 +352,10 @@ try {
   const layout = fs.readFileSync(path.join(here, "site", "index.html"), "utf8");
   const app = fs.readFileSync(path.join(here, "site", "app.html"), "utf8");
   // Data attributes carry URLs without starting speculative downloads.
-  const modules = locales.map(lang => `data-boot-${lang.toLowerCase()}="${urls["boot-" + lang + ".mjs"]}"`);
-  const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${modules.join(" ")}>`;
+  const modules = locales.flatMap(lang => ["boot", "pair"].map(name =>
+    `data-${name}-${lang.toLowerCase()}="${urls[name + "-" + lang + ".mjs"]}"`));
+  const pairing = `data-pair-css="${urls["pair.css"]}" data-qr="${urls["link_web_qr.wasm"]}"`;
+  const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${modules.join(" ")}>`;
   const html = layout
     .replace('<script src="/wipe-hash.js">', first)
     .replaceAll('href="/boot.css"', `href="${urls["boot.css"]}"`)
