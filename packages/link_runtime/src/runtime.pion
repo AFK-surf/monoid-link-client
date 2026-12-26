@@ -147,6 +147,7 @@ struct CmdTask {
   cmd : link_ui::Cmd
   switch_cfg : Option[RelayConfig]
   auto_prep : Bool
+  preview_seq : Int
 }
 
 fn has_valid_local_identity_native(w : World, home_dir : String) -> Bool {
@@ -376,6 +377,8 @@ pub struct LinkRuntimeHandle {
   last_emitted_conn_code : AtomicInt
   ws_reconnect_now : AtomicInt
   wake_probe_flag : AtomicInt
+  wake_seq : AtomicInt
+  here_state : HereState
   sync_retry_gen : AtomicInt
   sync_retry_attempt : AtomicInt
   pub gate : GenEmitGate
@@ -619,9 +622,19 @@ pub fn LinkRuntimeHandle::commit_standalone_login_response(
 }
 
 /// Notify the runtime that the host device just woke from sleep so `/v1/ws` immediately
-/// probes liveness with a `ping` frame instead of waiting out `ping_interval_ms`.
+/// aborts any stalled connect/auth try or backoff and probes live connections with a short pong timeout.
 pub fn LinkRuntimeHandle::notify_system_wake(self : LinkRuntimeHandle) -> Unit {
+  let _ = self.wake_seq.fetch_add(1)
   self.wake_probe_flag.store(1)
+  self.ws_reconnect_now.store(1)
+}
+
+/// Tell the runtime whether a person is actively looking at this app/window right now
+/// (visible, focused/unobstructed, and touched within the last 5 minutes).
+/// Defaults to `false` until the host calls `notify_looked_at(true)` so an idle or hidden
+/// window never falsely reports presence.
+pub fn LinkRuntimeHandle::notify_looked_at(self : LinkRuntimeHandle, on : Bool) -> Unit {
+  self.here_state.set_looked_at(self.account_gen.load(), on)
 }
 
 /// Notify the runtime that the host Monoid account changed or logged out.
@@ -655,6 +668,7 @@ pub fn LinkRuntimeHandle::notify_host_account_changed(
       clean_sub.length() == 0,
       true,
     )
+    self.here_state.reset(next_gen)
     let _ = self.login_cancel_gen.fetch_add(1)
     self.reauth_attempted.store(0)
     self.active_challenge_gen.store(next_gen)
@@ -939,6 +953,7 @@ struct RefreshCtx {
   grace_wake : Channel[Int]
   channels_ver : AtomicInt
   conn_cfg : ConnConfig
+  here_state : HereState
 }
 
 fn dispatch_conn_input(
@@ -1060,7 +1075,21 @@ fn exec_refresh_all_native(
       }
       let _ = emit_if_current_gen(world, rctx.gate, cur_gen, out_ev, emit)
     }
-    let rc = hydrate_all_native_opts(world, r_cfg, rctx.embedded, r_emit)
+    let synced_cids : Array[String] = []
+    let r_emit_tracked = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::HydrateChannel(ch) => synced_cids.push(ch.channel_id)
+        _ => ()
+      }
+      r_emit(ev)
+    }
+    let rc = hydrate_all_native_opts(world, r_cfg, rctx.embedded, r_emit_tracked)
+    if rc == 0 && cur_tok.length() > 0 && rctx.here_state.take_go_on_pending(cur_gen) {
+      let go_on = goes_on_with_native(world, cur_home, synced_cids)
+      if go_on.length() > 0 {
+        let _ = emit_if_current_gen(world, rctx.gate, cur_gen, link_ui::Ev::GoOnWith(go_on), emit)
+      }
+    }
     if rc == 0 && cur_tok.length() > 0 {
       let drained = identity_prep_set_and_drain(
         world, rctx.gate, rctx.prep_box, cur_gen, -1, link_ui::IdentityPrepState::Ready, false, emit,
@@ -1203,6 +1232,7 @@ fn tell_reopened_page_native(
   let _ = hydrate_local_cache_native(world, cfg, sub, fn(ev : link_ui::Ev) -> Unit {
     let _ = emit_if_current_gen(world, rctx.gate, cur_gen, ev, emit)
   })
+  rctx.here_state.mark_go_on_done(cur_gen)
   // Read under `emit_mu`, so a change on its way is told after this and not before.
   rctx.gate.emit_mu.with_lock(fn(_u : Int) -> Unit {
     if rctx.account_gen.load() != cur_gen {
@@ -1363,6 +1393,9 @@ fn start_link_plugin_runtime_inner(
   let last_emitted_conn_code = AtomicInt::new(-1)
   let ws_reconnect_now = AtomicInt::new(0)
   let wake_probe_flag = AtomicInt::new(0)
+  let wake_seq = AtomicInt::new(0)
+  let preview_seq = AtomicInt::new(0)
+  let here_state = HereState::new()
   let sync_retry_gen = AtomicInt::new(-1)
   let sync_retry_attempt = AtomicInt::new(0)
   let sync_request = SyncRequest::new()
@@ -1427,8 +1460,10 @@ fn start_link_plugin_runtime_inner(
     grace_wake: grace_wake,
     channels_ver: channels_ver,
     conn_cfg: eff_conn_cfg,
+    here_state: here_state,
   }
   let emit_ev_fn = fn(ev : link_ui::Ev) -> Unit {
+    track_here_ev(here_state, account_gen.load(), ev)
     ctx.emit(ev)
   }
   let make_challenge_fn = fn() -> Option[(String, String)] {
@@ -1474,6 +1509,8 @@ fn start_link_plugin_runtime_inner(
       last_emitted_conn_code: last_emitted_conn_code,
       ws_reconnect_now: ws_reconnect_now,
       wake_probe_flag: wake_probe_flag,
+      wake_seq: wake_seq,
+      here_state: here_state,
       sync_retry_gen: sync_retry_gen,
       sync_retry_attempt: sync_retry_attempt,
       gate: gate,
@@ -1522,7 +1559,10 @@ fn start_link_plugin_runtime_inner(
           }
           exec_refresh_all_native(
             world, rctx, true,
-            fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+            fn(ev : link_ui::Ev) -> Unit {
+              track_here_ev(here_state, account_gen.load(), ev)
+              ctx.emit(ev)
+            },
           )
           break
         }
@@ -1561,7 +1601,10 @@ fn start_link_plugin_runtime_inner(
         let _ = sync_retry_attempt.fetch_add(1)
         exec_refresh_all_native(
           world, rctx, true,
-          fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+          fn(ev : link_ui::Ev) -> Unit {
+            track_here_ev(here_state, account_gen.load(), ev)
+            ctx.emit(ev)
+          },
         )
         break
       }
@@ -1606,7 +1649,12 @@ fn start_link_plugin_runtime_inner(
               Some(cfg) => {
                 waits = go_on_waiting_native(
                   world, cfg,
-                  fn(ev : link_ui::Ev) -> Unit { let _ = emit_if_current_gen(world, gate, my_gen, ev, fn(e : link_ui::Ev) -> Unit { ctx.emit(e) }) },
+                  fn(ev : link_ui::Ev) -> Unit {
+                    let _ = emit_if_current_gen(world, gate, my_gen, ev, fn(e : link_ui::Ev) -> Unit {
+                      track_here_ev(here_state, account_gen.load(), e)
+                      ctx.emit(e)
+                    })
+                  },
                 )
               }
               None => ()
@@ -1707,8 +1755,42 @@ fn start_link_plugin_runtime_inner(
           })
           return ()
         }
+        link_ui::Cmd::ChatUp(cid) => {
+          let cur_gen = account_gen.load()
+          here_state.set_chat_up(cur_gen, cid)
+          cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
+            q.push(CmdTask::{ gen: cur_gen, cmd: link_ui::Cmd::ChatUp(cid), switch_cfg: None, auto_prep: false, preview_seq: 0 })
+            q
+          })
+          let _ = cmd_wake.try_send(1)
+          return ()
+        }
+        link_ui::Cmd::PreviewLink(_, _) | link_ui::Cmd::OpenLink(_) => {
+          let cur_gen = account_gen.load()
+          let my_preview_seq = preview_seq.fetch_add(1) + 1
+          cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
+            let mut i = 0
+            while i < q.length() {
+              if q[i].gen == cur_gen && q[i].cmd is link_ui::Cmd::PreviewLink(_, _) {
+                let _ = q.remove(i)
+              } else {
+                i = i + 1
+              }
+            }
+            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None, auto_prep: false, preview_seq: my_preview_seq })
+            q
+          })
+          let _ = cmd_wake.try_send(1)
+          return ()
+        }
         link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) | link_ui::Cmd::StartChatLinkOnly(_, _, _) | link_ui::Cmd::EnterByLink | link_ui::Cmd::BringMyAi(_, _) => {
           let cur_gen = account_gen.load()
+          match cmd {
+            link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) | link_ui::Cmd::StartChatLinkOnly(_, _, _) => {
+              here_state.clear_chat_up(cur_gen)
+            }
+            _ => ()
+          }
           let mut cur_tok = ""
           ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
             cur_tok = quad.1
@@ -1752,7 +1834,7 @@ fn start_link_plugin_runtime_inner(
           } else if start_prep {
             if cur_tok.length() > 0 || embedded {
               cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-                q.push(CmdTask::{ gen: cur_gen, cmd: link_ui::Cmd::RetryIdentityPrep, switch_cfg: None, auto_prep: true })
+                q.push(CmdTask::{ gen: cur_gen, cmd: link_ui::Cmd::RetryIdentityPrep, switch_cfg: None, auto_prep: true, preview_seq: 0 })
                 q
               })
               let _ = cmd_wake.try_send(1)
@@ -1778,7 +1860,7 @@ fn start_link_plugin_runtime_inner(
             emit(link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Preparing, has_pend))
           })
           cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-            q.push(CmdTask::{ gen: cur_gen, cmd: link_ui::Cmd::RetryIdentityPrep, switch_cfg: None, auto_prep: false })
+            q.push(CmdTask::{ gen: cur_gen, cmd: link_ui::Cmd::RetryIdentityPrep, switch_cfg: None, auto_prep: false, preview_seq: 0 })
             q
           })
           let _ = cmd_wake.try_send(1)
@@ -1858,7 +1940,7 @@ fn start_link_plugin_runtime_inner(
           let _ = identity_prep_set_and_drain(world, gate, prep_box, next_gen, -1, link_ui::IdentityPrepState::Idle, false, emit)
           let old_cfg = RelayConfig::{ base_url: old_url, session_token: old_tok, home_dir: old_home, root_home_dir: root_home_dir }
           cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-            q.push(CmdTask::{ gen: next_gen, cmd: cmd, switch_cfg: Some(old_cfg), auto_prep: false })
+            q.push(CmdTask::{ gen: next_gen, cmd: cmd, switch_cfg: Some(old_cfg), auto_prep: false, preview_seq: 0 })
             q
           })
           let _ = cmd_wake.try_send(1)
@@ -1888,7 +1970,7 @@ fn start_link_plugin_runtime_inner(
             })
           }
           cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None, auto_prep: false })
+            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None, auto_prep: false, preview_seq: 0 })
             q
           })
           let _ = cmd_wake.try_send(1)
@@ -1897,7 +1979,7 @@ fn start_link_plugin_runtime_inner(
         _ => {
           let cur_gen = account_gen.load()
           cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None, auto_prep: false })
+            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None, auto_prep: false, preview_seq: 0 })
             q
           })
           let _ = cmd_wake.try_send(1)
@@ -1911,7 +1993,10 @@ fn start_link_plugin_runtime_inner(
   let _ = io_remaining.fetch_add(1)
   spawn(s, fn() -> Unit {
     let io_body = fn() -> Unit {
-    let emit = fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) }
+    let emit = fn(ev : link_ui::Ev) -> Unit {
+      track_here_ev(here_state, account_gen.load(), ev)
+      ctx.emit(ev)
+    }
     let issue_challenge = fn(cur_gen : Int) -> Unit {
       if embedded {
         let mut cur_sub = ""
@@ -1997,6 +2082,7 @@ fn start_link_plugin_runtime_inner(
       }
       let cmd = task.cmd
       let task_gen = task.gen
+      let task_preview_seq = task.preview_seq
       let exec_exchange_monoid_identity = fn(id_tok : String, ver : String, expected_sub : String, forget_unused : Bool) -> Unit {
         cmd_exec_mu.with_lock(fn(_u : Int) -> Unit {
           if ws_stop.load() != 0 || account_gen.load() != task_gen {
@@ -2295,6 +2381,48 @@ fn start_link_plugin_runtime_inner(
           return ()
         }
         match cmd {
+          link_ui::Cmd::ChatUp(cid) => {
+            if cur_home.length() > 0 {
+              keep_chat_up_native(world, cur_home, cid)
+            }
+            return ()
+          }
+          link_ui::Cmd::PreviewLink(id, link) => {
+            if task_preview_seq > 0 && preview_seq.load() != task_preview_seq {
+              return ()
+            }
+            let keep_going = fn() -> Bool {
+              ws_stop.load() == 0 && account_gen.load() == cur_gen && (task_preview_seq == 0 || preview_seq.load() == task_preview_seq)
+            }
+            open_link_native(
+              world,
+              RelayConfig::{ base_url: cur_url, session_token: cur_tok, home_dir: cur_home, root_home_dir: root_home_dir },
+              link,
+              fn(ev : link_ui::Ev) -> Unit {
+                let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::LinkPreview(id, ev), emit)
+              },
+              still_current=keep_going,
+            )
+            return ()
+          }
+          link_ui::Cmd::OpenLink(link) => {
+            if task_preview_seq > 0 && preview_seq.load() != task_preview_seq {
+              return ()
+            }
+            let keep_going = fn() -> Bool {
+              ws_stop.load() == 0 && account_gen.load() == cur_gen && (task_preview_seq == 0 || preview_seq.load() == task_preview_seq)
+            }
+            open_link_native(
+              world,
+              RelayConfig::{ base_url: cur_url, session_token: cur_tok, home_dir: cur_home, root_home_dir: root_home_dir },
+              link,
+              fn(ev : link_ui::Ev) -> Unit {
+                let _ = emit_if_current_gen(world, gate, cur_gen, ev, emit)
+              },
+              still_current=keep_going,
+            )
+            return ()
+          }
           link_ui::Cmd::ClearLocalChats(force) => {
             let wipe_emit = fn(ev : link_ui::Ev) -> Unit {
               let _ = emit_if_current_gen(world, gate, cur_gen, ev, emit)
@@ -2326,6 +2454,7 @@ fn start_link_plugin_runtime_inner(
                     true,
                     true,
                   )
+                  here_state.reset(next_gen)
                   clear_non_switch_cmd_queue(cmd_queue)
                   by_link_queue.update(fn(_q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] { [] })
                 })
@@ -2470,9 +2599,20 @@ fn start_link_plugin_runtime_inner(
           ws_cfg_box.with_lock(fn(v : (String, String, String, Int)) -> Unit { now = v })
           let alive = fn() -> Bool { ws_stop.load() == 0 && account_gen.load() == gen }
           if now.3 == gen && alive() {
+            match cmd {
+              link_ui::Cmd::StartChat(_, _) | link_ui::Cmd::StartChatFor(_, _, _) | link_ui::Cmd::StartChatLinkOnly(_, _, _) => {
+                clear_chat_up_native(world, now.2)
+              }
+              _ => ()
+            }
             by_link_cmd_native(
               world, RelayConfig::{ base_url: now.0, session_token: now.1, home_dir: now.2, root_home_dir: root_home_dir }, cmd, link_station, alive,
-              fn(ev : link_ui::Ev) -> Unit { let _ = emit_if_current_gen(world, gate, gen, ev, fn(e : link_ui::Ev) -> Unit { ctx.emit(e) }) },
+              fn(ev : link_ui::Ev) -> Unit {
+                let _ = emit_if_current_gen(world, gate, gen, ev, fn(e : link_ui::Ev) -> Unit {
+                  track_here_ev(here_state, account_gen.load(), e)
+                  ctx.emit(e)
+                })
+              },
               elsewhere_ttl_ms=elsewhere_ttl_ms,
               card_scope=card_boot_nonce,
             )
@@ -2531,7 +2671,10 @@ fn start_link_plugin_runtime_inner(
                         root_home_dir,
                         ex_url,
                         resp_body,
-                        fn(ev : link_ui::Ev) -> Unit { ctx.emit(ev) },
+                        fn(ev : link_ui::Ev) -> Unit {
+                          track_here_ev(here_state, account_gen.load(), ev)
+                          ctx.emit(ev)
+                        },
                       )
                     }
                     Err((e, why, code)) => {
@@ -2625,9 +2768,12 @@ fn start_link_plugin_runtime_inner(
         }
       },
       fn(ev : link_ui::Ev) -> Unit {
+        track_here_ev(here_state, account_gen.load(), ev)
         ctx.emit(ev)
       },
       conn_log=conn_log_sink,
+      here_opt=Some(here_state),
+      wake_seq_opt=Some(wake_seq),
     )
       }
     io_body()
@@ -2678,9 +2824,7 @@ fn start_link_plugin_runtime_inner(
 
   let boot_gen = account_gen.load()
   let boot_emit = fn(ev : link_ui::Ev) -> Unit {
-    let _ = emit_if_current_gen(world, gate, boot_gen, ev, fn(e : link_ui::Ev) -> Unit {
-      ctx.emit(e)
-    })
+    let _ = emit_if_current_gen(world, gate, boot_gen, ev, emit_ev_fn)
   }
   if boot_fault.holds_retry_page() {
     // (nothing has been asked of the network yet)
@@ -2691,6 +2835,7 @@ fn start_link_plugin_runtime_inner(
     boot_emit(link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Ready, false))
     if embedded && init_sub.length() > 0 && cfg.session_token.length() > 0 {
       let _ = hydrate_local_cache_native(world, cfg, init_sub, boot_emit)
+      here_state.mark_go_on_done(boot_gen)
     }
     sync_request.ask(boot_gen)
     let _ = sync_retry_wake.try_send(1)
@@ -2699,6 +2844,7 @@ fn start_link_plugin_runtime_inner(
   } else if cfg.session_token.length() > 0 {
     if embedded {
       let _ = hydrate_local_cache_native(world, cfg, init_sub, boot_emit)
+      here_state.mark_go_on_done(boot_gen)
     }
     sync_request.ask(boot_gen)
     let _ = sync_retry_wake.try_send(1)

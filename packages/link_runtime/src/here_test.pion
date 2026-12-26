@@ -1,0 +1,1074 @@
+// Tests for native ChatHere, ChatUp/GoOnWith, ai_number persistence, last AI name,
+// 15s open_timeout_ms, wake_seq abort, wake_pong_timeout_ms cap, and Pitfalls 1 & 2.
+
+import "fs"
+import "json"
+import "link_ui"
+import "net"
+import "websocket"
+
+fn ht_parse(raw : String) -> json::Json {
+  match json::parse(raw) {
+    Ok(j) => j
+    Err(e) => {
+      debug_assert(false, "bad json in " + raw)
+      json::Json::null()
+    }
+  }
+}
+
+fn ht_told(raw : String) -> HereTold {
+  here_told(ht_parse(raw), "u-lin")
+}
+
+fn ht_write_all_bytes(w : World, fd : Int, data : Bytes) -> Unit {
+  let mut off = 0
+  while off < data.length() {
+    match net::tcp_write_bytes_nb_result(w, fd, data, off) {
+      net::IoResult::Bytes(n) => {
+        if n <= 0 { break }
+        off = off + n
+      }
+      net::IoResult::WouldBlock => sleep_ms(w, 5)
+      _ => break
+    }
+  }
+}
+
+fn ht_reply_http(w : World, fd : Int, status : Int, body : String) -> Unit {
+  let text = if status == 200 { "OK" } else { "Error" }
+  let resp = "HTTP/1.1 " + status.to_string() + " " + text +
+    "\r\nContent-Type: application/json\r\nContent-Length: " + body.to_bytes().length().to_string() +
+    "\r\nConnection: close\r\n\r\n" + body
+  let _ = tcp_write(w, fd, resp)
+}
+
+fn ht_mk_ch(cid : String, name : String, mode : link_ui::ChannelMode, exp_ms : Int64) -> link_ui::ChannelRecoverability {
+  link_ui::ChannelRecoverability::{
+    made_by_me: false,
+    channel_id: cid,
+    channel_name: name,
+    current_epoch: 1L,
+    recoverable_from_epoch: 1L,
+    recoverable: true,
+    status_note: "",
+    promote_state: link_ui::PromoteState::None,
+    mode: mode,
+    expires_at_ms: exp_ms,
+    peer_user_id: "u-peer",
+    peer_handle: "peer",
+    peer_display_name: name,
+    peer_is_friend: mode == link_ui::ChannelMode::Persistent,
+    people: ImmArray::new(),
+    over: link_ui::ChatEnd::GoesOn,
+  }
+}
+
+fn ht_mk_ai(cid : String, lid : String, mine : Bool) -> RoomAi {
+  RoomAi::{
+    channel_id: cid,
+    link_id: lid,
+    epoch: 1L,
+    anchor: 0L,
+    removed: false,
+    gone: None,
+    expires_at_ms: 0L,
+    mine: mine,
+    may_remove: mine,
+    owner: if mine { link_ui::Who::myself() } else { link_ui::Who::nobody() },
+    owner_root: Bytes::new(),
+  }
+}
+
+test "here_told filters self, deduplicates people, and ignores unknown AI states" {
+  let h = ht_told("{\"v\":1,\"type\":\"channel_here\",\"channel_id\":\"c-1\",\"at_ms\":1700000000007,\"people\":[\"u-lin\",\"u-maya\",\"u-maya\",\"\",7]," +
+    "\"ais\":{\"l-1\":\"listens\",\"l-2\":\"works\",\"l-3\":\"away\",\"l-4\":\"sleeps\",\"l-5\":3}}")
+  debug_assert(h.at_ms == 1700000000007L, "at_ms")
+  debug_assert(h.people == ["u-maya"] && h.with_me, "filters self and deduplicates")
+  debug_assert(
+    h.ais == [("l-1", link_ui::AiNow::Listens), ("l-2", link_ui::AiNow::Works), ("l-3", link_ui::AiNow::Away)],
+    "maps known AI words and ignores unknown",
+  )
+  for raw in ["{}", "{\"people\":null,\"ais\":[]}", "{\"people\":\"u-maya\",\"ais\":\"l-1\"}"] {
+    let none = ht_told(raw)
+    debug_assert(none.at_ms == 0L && none.people.length() == 0 && none.ais.length() == 0 && !none.with_me, "empty for " + raw)
+  }
+}
+
+test "here_due_ms throttles changes to 1500ms and tolerates backward clock" {
+  debug_assert(here_due_ms("c-1", "c-1", 0L, 5000L) is None && here_due_ms("", "", 0L, 5000L) is None, "unchanged")
+  debug_assert(here_due_ms("c-1", "", 0L, 1700000000000L) == Some(0L), "first goes at once")
+  debug_assert(here_due_ms("", "c-1", 1700000000000L, 1700000000400L) == Some(1100L), "waits remainder")
+  debug_assert(here_due_ms("c-2", "c-1", 1700000000000L, 1700000001500L) == Some(0L), "sends at boundary")
+  debug_assert(here_due_ms("c-2", "c-1", 1700000009000L, 1700000000000L) == Some(0L), "backward clock does not stall")
+}
+
+test "ai_number matches CLI vector and link_invites stores only the 6-char digest" (w : World) {
+  let tok = "mlk1_dGVzdC10b2tlbi1ub3QtYS1yZWFsLWludml0ZQ"
+  debug_assert(ai_number(tok) == "n3t9dn", "got " + ai_number(tok))
+  debug_assert(ai_number("  " + tok + "\n") == "n3t9dn", "trims whitespace")
+  debug_assert(ai_number("") == "", "empty token")
+
+  let home = "/tmp/ml-here-inv-" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir(w, home)
+  let num = ai_number(tok)
+  debug_assert(
+    record_link_invite_pin_full_native(w, home, "l-1", "c-1", "cGs", "Codex", "temporary", 0L, ai_number=num).is_ok(),
+    "record invite with ai_number",
+  )
+  debug_assert(lookup_link_invite_ai_number_native(w, home, "c-1", "l-1") == "n3t9dn", "reads ai_number")
+  debug_assert(lookup_link_invite_ai_number_native(w, home, "c-2", "l-1") == "", "wrong channel returns empty")
+  debug_assert(lookup_link_invite_ai_number_native(w, home, "c-1", "l-9") == "", "unknown link returns empty")
+  let raw_str = match load_json_state_checked(w, home, "link_invites") {
+    Ok(Some(j)) => json_stringify_or_empty(j)
+    _ => ""
+  }
+  debug_assert(str_contains(raw_str, "n3t9dn"), "persisted json contains ai_number")
+  debug_assert(!str_contains(raw_str, "mlk1_") && !str_contains(raw_str, tok), "raw invite token never persisted")
+  let _ = fs::remove_dir(w, home)
+}
+
+test "chat_up persists and hydrate_local_cache emits GoOnWith strictly after HydrateChannel" (w : World) {
+  let home = "/tmp/ml-here-chatup-" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir(w, home)
+  debug_assert(load_chat_up_native(w, home) is None, "initially unset")
+  keep_chat_up_native(w, home, "c-2")
+  debug_assert(load_chat_up_native(w, home) == Some("c-2"), "persists open chat")
+  debug_assert(goes_on_with_native(w, home, ["c-1", "c-2"]) == "c-2", "matches shown")
+  debug_assert(goes_on_with_native(w, home, ["c-1"]) == "", "skips missing")
+  keep_chat_up_native(w, home, "")
+  debug_assert(load_chat_up_native(w, home) == Some("") && goes_on_with_native(w, home, ["c-1", "c-2"]) == "", "explicit none")
+  clear_chat_up_native(w, home)
+  debug_assert(load_chat_up_native(w, home) is None, "cleared")
+
+  let now = clock_now_ms(w)
+  let _ = save_json_state(w, home, "auth", json::Json::obj([
+    ("user_id", json::Json::str("u-lin")),
+    ("session_token", json::Json::str("tok-test")),
+    ("monoid_sub", json::Json::str("sub_lin_1")),
+    ("handle", json::Json::str("lin")),
+    ("display_name", json::Json::str("Lin")),
+  ]))
+  let _ = save_channels_summary_native(
+    w,
+    home,
+    [
+      ht_mk_ch("c-1", "Chat 1", link_ui::ChannelMode::Persistent, 0L),
+      ht_mk_ch("c-2", "Chat 2", link_ui::ChannelMode::Persistent, 0L),
+    ],
+    ["active", "active"],
+    now,
+  )
+  keep_chat_up_native(w, home, "c-2")
+  let cfg = RelayConfig::{ base_url: "http://127.0.0.1:1", session_token: "tok-test", home_dir: home, root_home_dir: "" }
+  let order : Array[String] = []
+  let ok = hydrate_local_cache_native(w, cfg, "sub_lin_1", fn(ev : link_ui::Ev) -> Unit {
+    match ev {
+      link_ui::Ev::HydrateChannel(ch) => order.push("ch:" + ch.channel_id)
+      link_ui::Ev::GoOnWith(cid) => order.push("go:" + cid)
+      _ => ()
+    }
+  })
+  debug_assert(ok, "hydrated")
+  debug_assert(order.length() == 3 && order[0] == "ch:c-1" && order[1] == "ch:c-2" && order[2] == "go:c-2", "GoOnWith emitted after HydrateChannel")
+
+  keep_chat_up_native(w, home, "c-gone")
+  let go_events : Array[String] = []
+  let _ = hydrate_local_cache_native(w, cfg, "sub_lin_1", fn(ev : link_ui::Ev) -> Unit {
+    match ev {
+      link_ui::Ev::GoOnWith(cid) => go_events.push(cid)
+      _ => ()
+    }
+  })
+  debug_assert(go_events.length() == 0, "missing saved chat emits no GoOnWith")
+  let _ = fs::remove_dir(w, home)
+}
+
+test "ai_names_native persists the last non-empty AI name across incremental reads" (w : World) {
+  let home = "/tmp/ml-here-names-" + clock_now_ms(w).to_string()
+  let _ = fs::create_dir(w, home)
+  let ais = [ht_mk_ai("c-1", "l-1", true), ht_mk_ai("c-1", "l-2", false)]
+  let first = ai_names_native(w, home, "c-1", ais, [("l-1", "Claude"), ("l-2", "Codex"), ("l-1", "Claude Code"), ("l-2", "")])
+  debug_assert(first == [("l-1", "Claude Code"), ("l-2", "Codex")], "uses last non-empty name")
+  let second = ai_names_native(w, home, "c-1", ais, [])
+  debug_assert(second == [("l-1", "Claude Code"), ("l-2", "Codex")], "retains last name when no new messages")
+  let third = ai_names_native(w, home, "c-1", ais, [("l-1", "Claude Next")])
+  debug_assert(third == [("l-1", "Claude Next"), ("l-2", "Codex")], "updates persisted name on rename")
+  let fourth = ai_names_native(w, home, "c-1", ais, [])
+  debug_assert(fourth == [("l-1", "Claude Next"), ("l-2", "Codex")], "persists renamed AI name")
+  let _ = fs::remove_dir(w, home)
+}
+
+test "HereState clears unmentioned chats on auth_ok, ignores stale at_ms, and resets on account change" {
+  let hs = HereState::new()
+  hs.set_user(0, "u-lin")
+  let first = hs.apply_auth_ok(
+    0,
+    ht_parse("{\"type\":\"auth_ok\",\"here\":{\"c-1\":{\"at_ms\":10,\"people\":[\"u-maya\"],\"ais\":{\"l-1\":\"listens\"}},\"c-2\":{\"at_ms\":20,\"people\":[\"u-kai\"],\"ais\":{}}}}"),
+    "u-lin",
+  )
+  debug_assert(first.length() == 2, "two chats populated")
+  debug_assert(hs.apply_channel_here(0, ht_parse("{\"channel_id\":\"c-1\",\"at_ms\":9,\"people\":[],\"ais\":{}}"), "u-lin") is None, "stale at_ms ignored")
+  let second = hs.apply_auth_ok(
+    0,
+    ht_parse("{\"type\":\"auth_ok\",\"here\":{\"c-1\":{\"at_ms\":15,\"people\":[\"u-maya\"],\"ais\":{\"l-1\":\"works\"}}}}"),
+    "u-lin",
+  )
+  let mut cleared_c2 = false
+  for ev in second {
+    if ev.0 == "c-2" && ev.1.length() == 0 && ev.2.length() == 0 {
+      cleared_c2 = true
+    }
+  }
+  debug_assert(cleared_c2, "reconnect auth_ok clears unmentioned chat")
+  hs.reset(1)
+  debug_assert(hs.take_go_on_pending(1), "reset re-arms go_on_pending")
+  debug_assert(hs.forget_all(1).length() == 0, "reset cleared prior presence")
+}
+
+test "WS loop receives auth_ok.here, channel_here, and resends here after 1500ms when omitted (Pitfall 1)" (w : World) {
+  let home = "/tmp/ml-here-ws1-" + clock_now_ms(w).to_string()
+  let _ = save_json_state(w, home, "auth", json::Json::obj([
+    ("user_id", json::Json::str("u-lin")),
+    ("session_token", json::Json::str("tok-here-1")),
+  ]))
+  let _ = save_json_state(w, home, "channels_index", json::Json::obj([
+    ("channels", json::Json::arr([json::Json::str("c-1"), json::Json::str("c-2")])),
+  ]))
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen")
+  let port = tcp_local_port(w, lfd)
+  let base_url = "http://127.0.0.1:" + port.to_string()
+
+  let srv_stop = AtomicInt::new(0)
+  let stop_flag = AtomicInt::new(0)
+  let account_gen = AtomicInt::new(0)
+  let channels_ver = AtomicInt::new(0)
+  let state_mu : Mutex[Int] = Mutex::new(0)
+  let cfg_box : Mutex[(String, String, String, Int)] = Mutex::new((base_url, "tok-here-1", home, 0))
+  let recent_waits : Mutex[Array[Int]] = Mutex::new([])
+  let c1_here_pings = AtomicInt::new(0)
+  let first_here_ping_ms : Mutex[Int64] = Mutex::new(0L)
+  let second_here_ping_ms : Mutex[Int64] = Mutex::new(0L)
+  let ev_log : Mutex[Array[String]] = Mutex::new([])
+
+  let hs = HereState::new()
+  hs.set_user(0, "u-lin")
+  hs.set_chat_active(0, "c-1", true)
+  hs.set_chat_up(0, "c-1")
+  hs.set_looked_at(0, true)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while srv_stop.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { sleep_ms(w, 10); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let raw = tcp_read(w, cfd, 8192)
+          if raw.length() == 0 { tcp_close(w, cfd); return () }
+          if str_contains(raw, "Upgrade: websocket") || str_contains(raw, "upgrade: websocket") {
+            match websocket::parse_client_handshake(raw) {
+              Ok(req) => {
+                let _ = tcp_write(w, cfd, websocket::build_server_handshake(req.key, None))
+                let _ = tcp_set_nonblock(w, cfd, true)
+                let dec = websocket::Decoder::new(websocket::Role::Server, 4194304)
+                let mut done = false
+                while srv_stop.load() == 0 && !done {
+                  let sb = StringBuilder::new()
+                  match net::tcp_read_nb_result(w, cfd, sb, 16384) {
+                    net::IoResult::Bytes(_) => {
+                      dec.feed(sb.to_string().to_bytes())
+                      while true {
+                        match dec.next_message() {
+                          Ok(Some(websocket::Message::Text(txt))) => {
+                            if str_contains(txt, "\"auth\"") {
+                              let ok = "{\"v\":1,\"type\":\"auth_ok\",\"here\":{\"c-1\":{\"at_ms\":100,\"people\":[\"u-lin\",\"u-maya\"],\"ais\":{\"l-1\":\"works\"}},\"c-2\":{\"at_ms\":90,\"people\":[\"u-lin\"],\"ais\":{\"l-2\":\"listens\"}}}}"
+                              ht_write_all_bytes(w, cfd, websocket::encode_message(websocket::Message::Text(ok), None))
+                            } else if str_contains(txt, "\"ping\"") {
+                              ht_write_all_bytes(w, cfd, websocket::encode_message(websocket::Message::Text("{\"v\":1,\"type\":\"pong\"}"), None))
+                              match json::parse(txt) {
+                                Ok(pj) => {
+                                  if pj.get_str("here").unwrap_or("") == "c-1" {
+                                    let now_p = clock_now_ms(w)
+                                    let n = c1_here_pings.fetch_add(1) + 1
+                                    if n == 1 {
+                                      first_here_ping_ms.update(fn(_v : Int64) -> Int64 { now_p })
+                                      // Stale frame (ignored) + newer frame omitting u-lin (Pitfall 1 resend trigger).
+                                      let stale = "{\"v\":1,\"type\":\"channel_here\",\"channel_id\":\"c-1\",\"at_ms\":99,\"people\":[],\"ais\":{}}"
+                                      ht_write_all_bytes(w, cfd, websocket::encode_message(websocket::Message::Text(stale), None))
+                                      let miss = "{\"v\":1,\"type\":\"channel_here\",\"channel_id\":\"c-1\",\"at_ms\":105,\"people\":[\"u-maya\"],\"ais\":{\"l-1\":\"away\"}}"
+                                      ht_write_all_bytes(w, cfd, websocket::encode_message(websocket::Message::Text(miss), None))
+                                    } else if n == 2 {
+                                      second_here_ping_ms.update(fn(_v : Int64) -> Int64 { now_p })
+                                    }
+                                  }
+                                }
+                                Err(_) => ()
+                              }
+                            }
+                          }
+                          Ok(Some(websocket::Message::Close(_))) => { done = true; break }
+                          Ok(None) => break
+                          Err(_) => { done = true; break }
+                          _ => ()
+                        }
+                      }
+                    }
+                    net::IoResult::WouldBlock => sleep_ms(w, 10)
+                    _ => { done = true; break }
+                  }
+                }
+              }
+              Err(_) => ()
+            }
+          } else {
+            ht_reply_http(w, cfd, 200, "{\"tail\":[],\"has_more\":false,\"next_after_seq\":0}")
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let cfg = ConnConfig::{
+      offline_grace_ms: 200L,
+      connect_timeout_ms: 2000,
+      ping_interval_ms: 25000L,
+      pong_timeout_ms: 500L,
+      wake_jump_ms: 5000L,
+    }
+    let _ = spawn(s, fn() -> Unit {
+      run_v1_ws_loop_managed_native(
+        w, cfg_box, account_gen, stop_flag, state_mu, channels_ver, None,
+        None, None, None, recent_waits, cfg,
+        fn(_g : Int) -> Unit { () },
+        fn(_g : Int) -> Unit { () },
+        fn(_g : Int) -> Unit { () },
+        fn(ev : link_ui::Ev) -> Unit {
+          match ev {
+            link_ui::Ev::ChatHere(cid, people, ais) => {
+              let mut ai_tag = ""
+              for a in ais {
+                let st = match a.1 {
+                  link_ui::AiNow::Listens => "listens"
+                  link_ui::AiNow::Works => "works"
+                  link_ui::AiNow::Away => "away"
+                }
+                ai_tag = ai_tag + a.0 + "=" + st + ","
+              }
+              let entry = cid + "|p=" + people.length().to_string() + "|a=" + ai_tag
+              ev_log.update(fn(arr : Array[String]) -> Array[String] { arr.push(entry); arr })
+            }
+            _ => ()
+          }
+        },
+        here_opt=Some(hs),
+      )
+    })
+
+    let mut waited = 0
+    while waited < 3500 && c1_here_pings.load() < 2 {
+      sleep_ms(w, 25)
+      waited = waited + 25
+    }
+    stop_flag.store(1)
+    srv_stop.store(1)
+    sleep_ms(w, 80)
+  })
+  let _ = fs::remove_dir(w, home)
+
+  let mut saw_c1_works = false
+  let mut saw_c2_listens = false
+  let mut saw_c1_away = false
+  let mut saw_stale = false
+  ev_log.with_lock(fn(arr : Array[String]) -> Unit {
+    for e in arr {
+      if e == "c-1|p=1|a=l-1=works," { saw_c1_works = true }
+      if e == "c-2|p=0|a=l-2=listens," { saw_c2_listens = true }
+      if e == "c-1|p=1|a=l-1=away," { saw_c1_away = true }
+      if e == "c-1|p=0|a=" { saw_stale = true }
+    }
+  })
+  let mut t1 = 0L
+  let mut t2 = 0L
+  first_here_ping_ms.with_lock(fn(v : Int64) -> Unit { t1 = v })
+  second_here_ping_ms.with_lock(fn(v : Int64) -> Unit { t2 = v })
+  debug_assert(saw_c1_works && saw_c2_listens, "auth_ok.here emitted")
+  debug_assert(saw_c1_away, "channel_here updated to away")
+  debug_assert(!saw_stale, "stale channel_here ignored")
+  debug_assert(c1_here_pings.load() >= 2, "Pitfall 1: expected resend ping for c-1, got " + c1_here_pings.load().to_string())
+  debug_assert(t2 - t1 >= 1400L, "Pitfall 1: resend respects 1500ms cooldown, dt=" + (t2 - t1).to_string())
+}
+
+test "WS loop keeps periodic ping armed after hidden here:null ping with no pong (Pitfall 2)" (w : World) {
+  let home = "/tmp/ml-here-ws2-" + clock_now_ms(w).to_string()
+  let _ = save_json_state(w, home, "auth", json::Json::obj([
+    ("user_id", json::Json::str("u-lin")),
+    ("session_token", json::Json::str("tok-here-2")),
+  ]))
+  let _ = save_json_state(w, home, "channels_index", json::Json::obj([
+    ("channels", json::Json::arr([json::Json::str("c-1")])),
+  ]))
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen")
+  let port = tcp_local_port(w, lfd)
+  let base_url = "http://127.0.0.1:" + port.to_string()
+
+  let srv_stop = AtomicInt::new(0)
+  let stop_flag = AtomicInt::new(0)
+  let account_gen = AtomicInt::new(0)
+  let channels_ver = AtomicInt::new(0)
+  let state_mu : Mutex[Int] = Mutex::new(0)
+  let cfg_box : Mutex[(String, String, String, Int)] = Mutex::new((base_url, "tok-here-2", home, 0))
+  let recent_waits : Mutex[Array[Int]] = Mutex::new([])
+  let ws_up = AtomicInt::new(0)
+  let ws_drops = AtomicInt::new(0)
+  let null_seen = AtomicInt::new(0)
+  let pings_after_null = AtomicInt::new(0)
+
+  let hs = HereState::new()
+  hs.set_user(0, "u-lin")
+  hs.set_chat_active(0, "c-1", true)
+  hs.set_chat_up(0, "c-1")
+  hs.set_looked_at(0, true)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while srv_stop.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { sleep_ms(w, 10); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let raw = tcp_read(w, cfd, 8192)
+          if raw.length() == 0 { tcp_close(w, cfd); return () }
+          if str_contains(raw, "Upgrade: websocket") || str_contains(raw, "upgrade: websocket") {
+            match websocket::parse_client_handshake(raw) {
+              Ok(req) => {
+                let _ = tcp_write(w, cfd, websocket::build_server_handshake(req.key, None))
+                let _ = tcp_set_nonblock(w, cfd, true)
+                let dec = websocket::Decoder::new(websocket::Role::Server, 4194304)
+                let mut done = false
+                while srv_stop.load() == 0 && !done {
+                  let sb = StringBuilder::new()
+                  match net::tcp_read_nb_result(w, cfd, sb, 16384) {
+                    net::IoResult::Bytes(_) => {
+                      dec.feed(sb.to_string().to_bytes())
+                      while true {
+                        match dec.next_message() {
+                          Ok(Some(websocket::Message::Text(txt))) => {
+                            if str_contains(txt, "\"auth\"") {
+                              ht_write_all_bytes(w, cfd, websocket::encode_message(websocket::Message::Text("{\"v\":1,\"type\":\"auth_ok\"}"), None))
+                            } else if str_contains(txt, "\"ping\"") {
+                              let is_null = str_contains(txt, "\"here\":null")
+                              if is_null && null_seen.fetch_add(1) == 0 {
+                                // Pitfall 2: suppress pong ONLY on the hidden leave ping.
+                                ()
+                              } else {
+                                if null_seen.load() > 0 {
+                                  let _ = pings_after_null.fetch_add(1)
+                                }
+                                ht_write_all_bytes(w, cfd, websocket::encode_message(websocket::Message::Text("{\"v\":1,\"type\":\"pong\"}"), None))
+                              }
+                            }
+                          }
+                          Ok(Some(websocket::Message::Close(_))) => { done = true; break }
+                          Ok(None) => break
+                          Err(_) => { done = true; break }
+                          _ => ()
+                        }
+                      }
+                    }
+                    net::IoResult::WouldBlock => sleep_ms(w, 10)
+                    _ => { done = true; break }
+                  }
+                }
+              }
+              Err(_) => ()
+            }
+          } else {
+            ht_reply_http(w, cfd, 200, "{\"tail\":[],\"has_more\":false,\"next_after_seq\":0}")
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let cfg = ConnConfig::{
+      offline_grace_ms: 200L,
+      connect_timeout_ms: 2000,
+      ping_interval_ms: 400L,
+      pong_timeout_ms: 200L,
+      wake_jump_ms: 5000L,
+    }
+    let _ = spawn(s, fn() -> Unit {
+      run_v1_ws_loop_managed_native(
+        w, cfg_box, account_gen, stop_flag, state_mu, channels_ver, None,
+        None, None, None, recent_waits, cfg,
+        fn(_g : Int) -> Unit { ws_up.store(1) },
+        fn(_g : Int) -> Unit { if ws_up.load() == 1 { let _ = ws_drops.fetch_add(1) } },
+        fn(_g : Int) -> Unit { () },
+        fn(_ev : link_ui::Ev) -> Unit { () },
+        here_opt=Some(hs),
+      )
+    })
+
+    let mut waited = 0
+    while waited < 2000 && ws_up.load() == 0 {
+      sleep_ms(w, 20)
+      waited = waited + 20
+    }
+    debug_assert(ws_up.load() == 1, "ws connected")
+    hs.set_looked_at(0, false)
+    waited = 0
+    while waited < 3500 && pings_after_null.load() == 0 {
+      sleep_ms(w, 25)
+      waited = waited + 25
+    }
+    stop_flag.store(1)
+    srv_stop.store(1)
+    sleep_ms(w, 80)
+  })
+  let _ = fs::remove_dir(w, home)
+  debug_assert(null_seen.load() >= 1, "expected hidden here:null ping")
+  debug_assert(ws_drops.load() == 0, "Pitfall 2: hidden here:null without pong must not drop WS, drops=" + ws_drops.load().to_string())
+  debug_assert(pings_after_null.load() >= 1, "Pitfall 2: periodic ping must stay armed after here:null")
+}
+
+test "WS open_timeout_ms caps stalled auth_ok and wake_seq aborts immediately (Pitfall 3)" (w : World) {
+  let home = "/tmp/ml-here-ws3-" + clock_now_ms(w).to_string()
+  let _ = save_json_state(w, home, "channels_index", json::Json::obj([("channels", json::Json::arr([]))]))
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen")
+  let port = tcp_local_port(w, lfd)
+  let base_url = "http://127.0.0.1:" + port.to_string()
+
+  // Part A: open_timeout_ms (350ms) caps auth_ok even when connect_timeout_ms is 4000ms.
+  let srv_stop1 = AtomicInt::new(0)
+  let stop1 = AtomicInt::new(0)
+  let gen1 = AtomicInt::new(0)
+  let ver1 = AtomicInt::new(0)
+  let mu1 : Mutex[Int] = Mutex::new(0)
+  let cfg_box1 : Mutex[(String, String, String, Int)] = Mutex::new((base_url, "tok-3a", home, 0))
+  let rw1 : Mutex[Array[Int]] = Mutex::new([])
+  let drops1 = AtomicInt::new(0)
+  let t0 = clock_now_ms(w)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while srv_stop1.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { sleep_ms(w, 10); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let raw = tcp_read(w, cfd, 8192)
+          if str_contains(raw, "Upgrade: websocket") || str_contains(raw, "upgrade: websocket") {
+            match websocket::parse_client_handshake(raw) {
+              Ok(req) => {
+                let _ = tcp_write(w, cfd, websocket::build_server_handshake(req.key, None))
+                // Hold connection open without sending auth_ok.
+                let mut held = 0
+                while srv_stop1.load() == 0 && held < 3000 { sleep_ms(w, 25); held = held + 25 }
+              }
+              Err(_) => ()
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+    })
+    let cfg = ConnConfig::{
+      offline_grace_ms: 200L,
+      connect_timeout_ms: 4000,
+      ping_interval_ms: 25000L,
+      pong_timeout_ms: 2000L,
+      wake_jump_ms: 5000L,
+    }
+    let _ = spawn(s, fn() -> Unit {
+      run_v1_ws_loop_managed_native(
+        w, cfg_box1, gen1, stop1, mu1, ver1, None, None, None, None, rw1, cfg,
+        fn(_g : Int) -> Unit { () },
+        fn(_g : Int) -> Unit { let _ = drops1.fetch_add(1) },
+        fn(_g : Int) -> Unit { () },
+        fn(_ev : link_ui::Ev) -> Unit { () },
+        open_timeout_ms=350L,
+      )
+    })
+    let mut waited = 0
+    while waited < 2500 && drops1.load() < 2 { sleep_ms(w, 25); waited = waited + 25 }
+    stop1.store(1)
+    srv_stop1.store(1)
+    sleep_ms(w, 80)
+  })
+  let dt_cap = clock_now_ms(w) - t0
+  debug_assert(drops1.load() >= 2 && dt_cap < 1800L, "open_timeout_ms must cap stalled auth_ok, drops=" + drops1.load().to_string() + " dt=" + dt_cap.to_string())
+
+  // Part B: wake_seq immediately aborts stalled auth_ok and skips backoff.
+  let srv_stop2 = AtomicInt::new(0)
+  let stop2 = AtomicInt::new(0)
+  let gen2 = AtomicInt::new(0)
+  let ver2 = AtomicInt::new(0)
+  let mu2 : Mutex[Int] = Mutex::new(0)
+  let cfg_box2 : Mutex[(String, String, String, Int)] = Mutex::new((base_url, "tok-3b", home, 0))
+  let rw2 : Mutex[Array[Int]] = Mutex::new([])
+  let accepts2 = AtomicInt::new(0)
+  let wake_seq2 = AtomicInt::new(0)
+  let mut dt_wake = -1L
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while srv_stop2.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { sleep_ms(w, 10); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let raw = tcp_read(w, cfd, 8192)
+          if str_contains(raw, "Upgrade: websocket") || str_contains(raw, "upgrade: websocket") {
+            match websocket::parse_client_handshake(raw) {
+              Ok(req) => {
+                let _ = tcp_write(w, cfd, websocket::build_server_handshake(req.key, None))
+                let _ = accepts2.fetch_add(1)
+                let mut held = 0
+                while srv_stop2.load() == 0 && held < 3000 { sleep_ms(w, 25); held = held + 25 }
+              }
+              Err(_) => ()
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+    })
+    let cfg = ConnConfig::{
+      offline_grace_ms: 200L,
+      connect_timeout_ms: 5000,
+      ping_interval_ms: 25000L,
+      pong_timeout_ms: 5000L,
+      wake_jump_ms: 5000L,
+    }
+    let _ = spawn(s, fn() -> Unit {
+      run_v1_ws_loop_managed_native(
+        w, cfg_box2, gen2, stop2, mu2, ver2, None, None, None, None, rw2, cfg,
+        fn(_g : Int) -> Unit { () },
+        fn(_g : Int) -> Unit { () },
+        fn(_g : Int) -> Unit { () },
+        fn(_ev : link_ui::Ev) -> Unit { () },
+        wake_seq_opt=Some(wake_seq2),
+        open_timeout_ms=5000L,
+      )
+    })
+    let mut waited = 0
+    while waited < 2000 && accepts2.load() < 1 { sleep_ms(w, 20); waited = waited + 20 }
+    debug_assert(accepts2.load() == 1, "first stalled connect accepted")
+    let wt0 = clock_now_ms(w)
+    let _ = wake_seq2.fetch_add(1)
+    waited = 0
+    while waited < 1500 && accepts2.load() < 2 { sleep_ms(w, 20); waited = waited + 20 }
+    dt_wake = clock_now_ms(w) - wt0
+    stop2.store(1)
+    srv_stop2.store(1)
+    sleep_ms(w, 80)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_dir(w, home)
+  debug_assert(accepts2.load() >= 2 && dt_wake >= 0L && dt_wake < 800L, "wake_seq must abort stalled auth_ok immediately, dt=" + dt_wake.to_string())
+}
+
+test "WS wake_pong_timeout_ms caps wake probe timeout" (w : World) {
+  let home = "/tmp/ml-here-ws4-" + clock_now_ms(w).to_string()
+  let _ = save_json_state(w, home, "channels_index", json::Json::obj([("channels", json::Json::arr([]))]))
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen")
+  let port = tcp_local_port(w, lfd)
+  let base_url = "http://127.0.0.1:" + port.to_string()
+
+  let srv_stop = AtomicInt::new(0)
+  let stop_flag = AtomicInt::new(0)
+  let account_gen = AtomicInt::new(0)
+  let channels_ver = AtomicInt::new(0)
+  let state_mu : Mutex[Int] = Mutex::new(0)
+  let cfg_box : Mutex[(String, String, String, Int)] = Mutex::new((base_url, "tok-4", home, 0))
+  let rw : Mutex[Array[Int]] = Mutex::new([])
+  let wake_seq = AtomicInt::new(0)
+  let ws_up = AtomicInt::new(0)
+  let ws_drops = AtomicInt::new(0)
+  let mut dt_drop = -1L
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while srv_stop.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { sleep_ms(w, 10); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let raw = tcp_read(w, cfd, 8192)
+          if str_contains(raw, "Upgrade: websocket") || str_contains(raw, "upgrade: websocket") {
+            match websocket::parse_client_handshake(raw) {
+              Ok(req) => {
+                let _ = tcp_write(w, cfd, websocket::build_server_handshake(req.key, None))
+                let _ = tcp_set_nonblock(w, cfd, true)
+                let dec = websocket::Decoder::new(websocket::Role::Server, 4194304)
+                let mut done = false
+                while srv_stop.load() == 0 && !done {
+                  let sb = StringBuilder::new()
+                  match net::tcp_read_nb_result(w, cfd, sb, 16384) {
+                    net::IoResult::Bytes(_) => {
+                      dec.feed(sb.to_string().to_bytes())
+                      while true {
+                        match dec.next_message() {
+                          Ok(Some(websocket::Message::Text(txt))) => {
+                            if str_contains(txt, "\"auth\"") {
+                              ht_write_all_bytes(w, cfd, websocket::encode_message(websocket::Message::Text("{\"v\":1,\"type\":\"auth_ok\"}"), None))
+                            }
+                            // Ignore pings to trigger wake_pong_timeout_ms.
+                          }
+                          Ok(Some(websocket::Message::Close(_))) => { done = true; break }
+                          Ok(None) => break
+                          Err(_) => { done = true; break }
+                          _ => ()
+                        }
+                      }
+                    }
+                    net::IoResult::WouldBlock => sleep_ms(w, 10)
+                    _ => { done = true; break }
+                  }
+                }
+              }
+              Err(_) => ()
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+    let cfg = ConnConfig::{
+      offline_grace_ms: 200L,
+      connect_timeout_ms: 2000,
+      ping_interval_ms: 25000L,
+      pong_timeout_ms: 10000L,
+      wake_jump_ms: 5000L,
+    }
+    let _ = spawn(s, fn() -> Unit {
+      run_v1_ws_loop_managed_native(
+        w, cfg_box, account_gen, stop_flag, state_mu, channels_ver, None,
+        None, None, None, rw, cfg,
+        fn(_g : Int) -> Unit { ws_up.store(1) },
+        fn(_g : Int) -> Unit { if ws_up.load() == 1 { let _ = ws_drops.fetch_add(1) } },
+        fn(_g : Int) -> Unit { () },
+        fn(_ev : link_ui::Ev) -> Unit { () },
+        wake_seq_opt=Some(wake_seq),
+        wake_pong_timeout_ms=250L,
+      )
+    })
+    let mut waited = 0
+    while waited < 2000 && ws_up.load() == 0 { sleep_ms(w, 20); waited = waited + 20 }
+    debug_assert(ws_up.load() == 1, "ws up before wake")
+    let wt0 = clock_now_ms(w)
+    let _ = wake_seq.fetch_add(1)
+    waited = 0
+    while waited < 2000 && ws_drops.load() == 0 { sleep_ms(w, 20); waited = waited + 20 }
+    dt_drop = clock_now_ms(w) - wt0
+    stop_flag.store(1)
+    srv_stop.store(1)
+    sleep_ms(w, 80)
+  })
+  let _ = fs::remove_dir(w, home)
+  debug_assert(ws_drops.load() >= 1 && dt_drop >= 0L && dt_drop < 1200L, "wake_pong_timeout_ms must cap wake probe, dt=" + dt_drop.to_string())
+}
+
+test "WS disconnect clears ChatHere on attempt 3 and keeps it during earlier retries" (w : World) {
+  let home = "/tmp/ml-here-ws5-" + clock_now_ms(w).to_string()
+  let _ = save_json_state(w, home, "channels_index", json::Json::obj([("channels", json::Json::arr([]))]))
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen")
+  let port = tcp_local_port(w, lfd)
+  let base_url = "http://127.0.0.1:" + port.to_string()
+
+  let srv_stop = AtomicInt::new(0)
+  let stop_flag = AtomicInt::new(0)
+  let account_gen = AtomicInt::new(0)
+  let channels_ver = AtomicInt::new(0)
+  let state_mu : Mutex[Int] = Mutex::new(0)
+  let cfg_box : Mutex[(String, String, String, Int)] = Mutex::new((base_url, "tok-5", home, 0))
+  let rw : Mutex[Array[Int]] = Mutex::new([])
+  let accepts = AtomicInt::new(0)
+  let cleared_at_accept = AtomicInt::new(-1)
+
+  let hs = HereState::new()
+  let _ = hs.apply_auth_ok(0, ht_parse("{\"here\":{\"c-1\":{\"at_ms\":10,\"people\":[\"u-maya\"],\"ais\":{\"l-1\":\"listens\"}}}}"), "u-lin")
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while srv_stop.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { sleep_ms(w, 10); continue }
+        let _ = accepts.fetch_add(1)
+        // Immediately close so handshake fails cleanly and increments attempt.
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, lfd)
+    })
+    let cfg = ConnConfig::{
+      offline_grace_ms: 200L,
+      connect_timeout_ms: 1000,
+      ping_interval_ms: 25000L,
+      pong_timeout_ms: 1000L,
+      wake_jump_ms: 5000L,
+    }
+    let _ = spawn(s, fn() -> Unit {
+      run_v1_ws_loop_managed_native(
+        w, cfg_box, account_gen, stop_flag, state_mu, channels_ver, None,
+        None, None, None, rw, cfg,
+        fn(_g : Int) -> Unit { () },
+        fn(_g : Int) -> Unit { () },
+        fn(_g : Int) -> Unit { () },
+        fn(ev : link_ui::Ev) -> Unit {
+          match ev {
+            link_ui::Ev::ChatHere(cid, people, ais) => {
+              if cid == "c-1" && people.length() == 0 && ais.length() == 0 && cleared_at_accept.load() < 0 {
+                cleared_at_accept.store(accepts.load())
+              }
+            }
+            _ => ()
+          }
+        },
+        here_opt=Some(hs),
+      )
+    })
+    let mut waited = 0
+    while waited < 12000 && cleared_at_accept.load() < 0 {
+      sleep_ms(w, 40)
+      waited = waited + 40
+    }
+    stop_flag.store(1)
+    srv_stop.store(1)
+    sleep_ms(w, 80)
+  })
+  let _ = fs::remove_dir(w, home)
+  debug_assert(cleared_at_accept.load() >= 4, "must clear ChatHere on 4th failure (attempt 3), got accept #" + cleared_at_accept.load().to_string())
+}
+
+
+test "PreviewLink drops superseded in-flight and queued replies without overwriting opened" (w : World) {
+  let root = "/tmp/ml-preview-latest-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let zero32 = crypto::sha256("pv-zero".to_bytes())
+  let make_card = fn(seed : String, cid : String, join_id : String, inviter : String, task : String) -> (String, String, String) {
+    let secret = crypto::sha256(seed.to_bytes())
+    let link = match link_core::encode_join_link(secret) { Ok(l) => l; Err(_) => panic("encode link") }
+    let keys = match link_core::derive_join_link_keys(secret) { Ok(k) => k; Err(_) => panic("derive keys") }
+    let lkey = b64url_encode(keys.lookup_key)
+    let card = link_core::JoinCard::{
+      v: link_core::join_card_v2,
+      join_id: join_id,
+      channel_id: cid,
+      inviter_user_id: "11111111-1111-4111-8111-111111111111",
+      inviter_root_id: zero32,
+      inviter_name: inviter,
+      inviter_agent_name: "Claude",
+      task: task,
+      keychain_seq: 0L,
+      keychain_head: zero32,
+      prev_roster_seq: 0L,
+      prev_roster_head: zero32,
+      created_at_ms: clock_now_ms(w),
+      expires_at_ms: clock_now_ms(w) + 86400000L,
+    }
+    let sealed = match link_core::seal_join_card(keys.card_key, crypto::sha256((seed + "-n").to_bytes()).slice(0, 24), card) {
+      Ok(b) => b64url_encode(b)
+      Err(_) => panic("seal card")
+    }
+    (link, lkey, sealed)
+  }
+  let (link1, lkey1, card1) = make_card("pv-1", "33333333-3333-4333-8333-333333333301", "22222222-2222-4222-8222-222222222201", "Lin", "task-1")
+  let (link2, lkey2, card2) = make_card("pv-2", "33333333-3333-4333-8333-333333333302", "22222222-2222-4222-8222-222222222202", "Maya", "task-2")
+  let (link3, lkey3, card3) = make_card("pv-3", "33333333-3333-4333-8333-333333333303", "22222222-2222-4222-8222-222222222203", "Chen", "task-3")
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(lfd >= 0, "listen")
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let srv_stop = AtomicInt::new(0)
+  let pv1_entered = AtomicInt::new(0)
+  let pv1_release = AtomicInt::new(0)
+  let pv1_hits = AtomicInt::new(0)
+  let pv2_hits = AtomicInt::new(0)
+  let pv3_hits = AtomicInt::new(0)
+
+  let host =
+    link_ui::LinkPluginHost::{
+      embedded_in_monoid: false,
+      request_monoid_identity_token: fn(_n : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit {
+        done(link_ui::MonoidIdentityTokenResult::SignedOut)
+      },
+      monoid_account_sub: fn() -> String { "" },
+      monoid_account_label: fn() -> String { "Lin" },
+      monoid_user_name: fn() -> String { "Lin" },
+      relay_origin: url,
+      sign_in_code: None, on_request_monoid_login: fn() { () },
+      on_copy_text: fn(_s : String) { () },
+      on_open_url: fn(_u : String) { () },
+      on_exit_plugin: None,
+      back_hook: None,
+      dark_mode: None,
+      send_button: None, on_share_link: None, on_mend_ai: None, link_station: None, room_statuses: None, ai_sessions: None, window_keys: None, own_window: None, language: fn() -> String { "zh" },
+      app_version: None,
+    }
+  let evs : Mutex[Array[link_ui::Ev]] = Mutex::new([])
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while srv_stop.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { sleep_ms(w, 10); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let raw = mock_http_read_full(w, cfd)
+          if raw.length() == 0 { tcp_close(w, cfd); return () }
+          let (_, target, body) = mock_http_req_target(raw)
+          if target == "/api/v1/join-links/lookup" {
+            if str_contains(body, lkey1) {
+              let _ = pv1_hits.fetch_add(1)
+              pv1_entered.store(1)
+              let mut waited = 0
+              while waited < 2000 && pv1_release.load() == 0 && srv_stop.load() == 0 {
+                sleep_ms(w, 15)
+                waited = waited + 15
+              }
+              ht_reply_http(w, cfd, 200, "{\"state\":\"open\",\"card_b64\":\"" + card1 + "\"}")
+            } else if str_contains(body, lkey2) {
+              let _ = pv2_hits.fetch_add(1)
+              ht_reply_http(w, cfd, 200, "{\"state\":\"open\",\"card_b64\":\"" + card2 + "\"}")
+            } else if str_contains(body, lkey3) {
+              let _ = pv3_hits.fetch_add(1)
+              ht_reply_http(w, cfd, 200, "{\"state\":\"open\",\"card_b64\":\"" + card3 + "\"}")
+            } else {
+              ht_reply_http(w, cfd, 404, "{}")
+            }
+          } else {
+            ht_reply_http(w, cfd, 200, "{}")
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let (worker, handle) = start_link_plugin_runtime(w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles)
+    let drain_all = fn() -> Unit {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        evs.update(fn(arr : Array[link_ui::Ev]) -> Array[link_ui::Ev] { arr.push(ev); arr })
+      })
+    }
+
+    // 1. In-flight PreviewLink(1) superseded by queued PreviewLink(2) superseded by PreviewLink(3).
+    let _ = worker.send(link_ui::Cmd::PreviewLink(1, link1))
+    let mut waited = 0
+    while waited < 2000 && pv1_entered.load() == 0 {
+      drain_all()
+      sleep_ms(w, 15)
+      waited = waited + 15
+    }
+    debug_assert(pv1_entered.load() == 1, "PreviewLink(1) entered lookup")
+    let _ = worker.send(link_ui::Cmd::PreviewLink(2, link2))
+    let _ = worker.send(link_ui::Cmd::PreviewLink(3, link3))
+    sleep_ms(w, 40)
+    pv1_release.store(1)
+    waited = 0
+    while waited < 2500 {
+      drain_all()
+      let mut got3 = false
+      evs.with_lock(fn(arr : Array[link_ui::Ev]) -> Unit {
+        for ev in arr {
+          match ev {
+            link_ui::Ev::LinkPreview(3, link_ui::Ev::LinkOpened(f)) if f.channel_id == "33333333-3333-4333-8333-333333333303" => got3 = true
+            _ => ()
+          }
+        }
+      })
+      if got3 { break }
+      sleep_ms(w, 20)
+      waited = waited + 20
+    }
+    let mut saw_1 = false
+    let mut saw_2 = false
+    let mut saw_3 = false
+    evs.with_lock(fn(arr : Array[link_ui::Ev]) -> Unit {
+      for ev in arr {
+        match ev {
+          link_ui::Ev::LinkPreview(1, _) => saw_1 = true
+          link_ui::Ev::LinkPreview(2, _) => saw_2 = true
+          link_ui::Ev::LinkPreview(3, link_ui::Ev::LinkOpened(f)) if f.channel_id == "33333333-3333-4333-8333-333333333303" => saw_3 = true
+          _ => ()
+        }
+      }
+    })
+    debug_assert(!saw_1, "late PreviewLink(1) must not emit")
+    debug_assert(!saw_2, "queued PreviewLink(2) must not emit")
+    debug_assert(saw_3, "latest PreviewLink(3) must emit LinkOpened(33333333-3333-4333-8333-333333333303)")
+    debug_assert(pv2_hits.load() == 0, "superseded queued PreviewLink(2) must not hit relay, got " + pv2_hits.load().to_string())
+    debug_assert(pv3_hits.load() == 1, "latest PreviewLink(3) must hit relay once")
+    match opened_native(root) {
+      Some(o) => debug_assert(o.card.channel_id == "33333333-3333-4333-8333-333333333303", "opened on disk must stay 33333333-3333-4333-8333-333333333303, got " + o.card.channel_id)
+      None => panic("expected opened on disk for 33333333-3333-4333-8333-333333333303")
+    }
+
+    // 2. In-flight PreviewLink(4) superseded by OpenLink(link2).
+    pv1_entered.store(0)
+    pv1_release.store(0)
+    evs.update(fn(_arr : Array[link_ui::Ev]) -> Array[link_ui::Ev] { [] })
+    let _ = worker.send(link_ui::Cmd::PreviewLink(4, link1))
+    waited = 0
+    while waited < 2000 && pv1_entered.load() == 0 {
+      drain_all()
+      sleep_ms(w, 15)
+      waited = waited + 15
+    }
+    debug_assert(pv1_entered.load() == 1, "PreviewLink(4) entered lookup")
+    let _ = worker.send(link_ui::Cmd::OpenLink(link2))
+    sleep_ms(w, 40)
+    pv1_release.store(1)
+    waited = 0
+    while waited < 2500 {
+      drain_all()
+      let mut got_open2 = false
+      evs.with_lock(fn(arr : Array[link_ui::Ev]) -> Unit {
+        for ev in arr {
+          match ev {
+            link_ui::Ev::LinkOpened(f) if f.channel_id == "33333333-3333-4333-8333-333333333302" => got_open2 = true
+            _ => ()
+          }
+        }
+      })
+      if got_open2 { break }
+      sleep_ms(w, 20)
+      waited = waited + 20
+    }
+    let mut saw_4 = false
+    let mut saw_open2 = false
+    evs.with_lock(fn(arr : Array[link_ui::Ev]) -> Unit {
+      for ev in arr {
+        match ev {
+          link_ui::Ev::LinkPreview(4, _) => saw_4 = true
+          link_ui::Ev::LinkOpened(f) if f.channel_id == "33333333-3333-4333-8333-333333333302" => saw_open2 = true
+          _ => ()
+        }
+      }
+    })
+    debug_assert(!saw_4, "OpenLink must supersede in-flight PreviewLink(4)")
+    debug_assert(saw_open2, "OpenLink(link2) must emit LinkOpened(33333333-3333-4333-8333-333333333302)")
+    match opened_native(root) {
+      Some(o) => debug_assert(o.card.channel_id == "33333333-3333-4333-8333-333333333302", "opened on disk must be 33333333-3333-4333-8333-333333333302, got " + o.card.channel_id)
+      None => panic("expected opened on disk for 33333333-3333-4333-8333-333333333302")
+    }
+
+    srv_stop.store(1)
+    wake_mock_http_quit(w, port)
+    handle.shutdown()
+  })
+  let _ = fs::remove_all(w, root)
+}

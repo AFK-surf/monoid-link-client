@@ -1,0 +1,515 @@
+// Who has a chat open now and what its AIs are at, as the server tells it,
+// plus last-open-chat persistence (`Cmd::ChatUp` / `Ev::GoOnWith`) and the
+// 6-character room number an AI of mine is called back by (`ai_number`).
+
+import "crypto"
+import "json"
+import "link_ui"
+
+let CHAT_UP_FILE : String = "chat_up"
+
+/// So long the server takes no other change of where somebody is (a second there): the next one goes after it.
+let HERE_EVERY_MS : Int64 = 1500L
+
+let AI_NUMBER_LETTERS : String = "0123456789abcdefghjkmnpqrstvwxyz"
+
+/// What the server told of one chat, all of it at once.
+pub struct HereTold {
+  /// When it was so, by the server's clock. It goes up with every change: what is older than what was told is late.
+  pub at_ms : Int64
+  pub people : ImmArray[String]
+  pub ais : ImmArray[(String, link_ui::AiNow)]
+  /// I have the chat open too, by what the server knows.
+  pub with_me : Bool
+}
+
+/// What `told` (a `channel_here`, or what an `auth_ok` has of one chat) says of everybody but `me`.
+/// A word for an AI that is not known here is none: nothing is said of that AI.
+pub fn here_told(told : json::Json, me : String) -> HereTold {
+  let people : Array[String] = []
+  let mut with_me = false
+  for p in told.get_array("people").unwrap_or([]) {
+    let id = p.as_str().unwrap_or("")
+    if id == me {
+      with_me = true
+    } else if id != "" && !people.contains(id) {
+      people.push(id)
+    }
+  }
+  let ais : Array[(String, link_ui::AiNow)] = []
+  match told.get("ais") {
+    Some(json::Json::Object(all)) => {
+      for one in all.entries() {
+        match one.1.as_str() {
+          Some("listens") => ais.push((one.0, link_ui::AiNow::Listens))
+          Some("works") => ais.push((one.0, link_ui::AiNow::Works))
+          Some("away") => ais.push((one.0, link_ui::AiNow::Away))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  HereTold::{
+    at_ms: told.get_i64("at_ms").unwrap_or(0L),
+    people: ImmArray::from_array(people),
+    ais: ImmArray::from_array(ais),
+    with_me,
+  }
+}
+
+/// How long it is till what somebody looks at now can be told, having changed:
+/// `said` was told last, at `said_ms`. `None`: nothing changed.
+pub fn here_due_ms(now : String, said : String, said_ms : Int64, at_ms : Int64) -> Option[Int64] {
+  if now == said { return None }
+  let left = said_ms + HERE_EVERY_MS - at_ms
+  Some(if left > 0L && left <= HERE_EVERY_MS { left } else { 0L })
+}
+
+/// The number an AI that comes in by `token` goes by on the computer it runs on:
+/// matches the CLI's `room_number` and `link_web_runtime::ai_number`.
+/// Never persist the raw invite token; only persist this 6-character digest.
+pub fn ai_number(token : String) -> String {
+  let clean = str_trim(token)
+  if clean.length() == 0 { return "" }
+  let h = crypto::sha256(("monoid.link/room-number/v1\n" + clean).to_bytes())
+  let mut bits = 0L
+  for i in 0..<4 {
+    bits = (bits << 8) | h[i].to_int().to_int64()
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<6 {
+    let at = ((bits >> (27 - i * 5)) & 31L).to_int()
+    sb.write_string(AI_NUMBER_LETTERS.slice(at, at + 1))
+  }
+  sb.to_string()
+}
+
+/// Persist the currently open chat id (`""` means no chat open).
+pub fn keep_chat_up_native(world : World, home_dir : String, channel_id : String) -> Unit {
+  if home_dir.length() == 0 { return () }
+  let _ = save_json_state(world, home_dir, CHAT_UP_FILE, json::Json::obj([
+    ("channel_id", json::Json::str(channel_id)),
+  ]))
+}
+
+/// Forget the saved open chat (e.g. when starting a new chat before its id exists).
+pub fn clear_chat_up_native(world : World, home_dir : String) -> Unit {
+  if home_dir.length() == 0 { return () }
+  delete_state_file(world, home_dir, CHAT_UP_FILE)
+}
+
+/// Load the last open chat id (`None`: never told or cleared; `Some("")`: explicitly none open).
+pub fn load_chat_up_native(world : World, home_dir : String) -> Option[String] {
+  if home_dir.length() == 0 { return None }
+  match load_json_state_checked(world, home_dir, CHAT_UP_FILE) {
+    Ok(Some(j)) => j.get_str("channel_id")
+    _ => None
+  }
+}
+
+/// The chat to resume on startup, if one was left open and is still among `shown`.
+pub fn goes_on_with_native(world : World, home_dir : String, shown : Array[String]) -> String {
+  match load_chat_up_native(world, home_dir) {
+    Some(id) if id.length() > 0 && str_in_array(shown, id) => id
+    _ => ""
+  }
+}
+
+struct HereInner {
+  mut gen : Int
+  mut user_id : String
+  mut chat_up : Option[String]
+  /// Defaults to `false` until the host calls `notify_looked_at(true)` so an idle,
+  /// minimized, or covered window never falsely claims presence.
+  mut looked_at : Bool
+  mut active_cids : Array[String]
+  mut over_cids : Array[String]
+  mut subscribed : Array[String]
+  mut here_said : String
+  mut here_said_ms : Int64
+  mut here : Array[(String, HereTold)]
+  mut here_anew : Array[String]
+  mut go_on_pending : Bool
+}
+
+fn empty_here_inner(gen : Int) -> HereInner {
+  HereInner::{
+    gen,
+    user_id: "",
+    chat_up: None,
+    looked_at: false,
+    active_cids: [],
+    over_cids: [],
+    subscribed: [],
+    here_said: "",
+    here_said_ms: 0L,
+    here: [],
+    here_anew: [],
+    go_on_pending: true,
+  }
+}
+
+fn here_reset_inner(inner : HereInner, gen : Int) -> Unit {
+  if inner.gen != gen {
+    inner.gen = gen
+    inner.user_id = ""
+    inner.chat_up = None
+    inner.active_cids = []
+    inner.over_cids = []
+    inner.subscribed = []
+    inner.here_said = ""
+    inner.here_said_ms = 0L
+    inner.here = []
+    inner.here_anew = []
+    inner.go_on_pending = true
+  }
+}
+
+fn here_find_entry(entries : Array[(String, HereTold)], cid : String) -> Int {
+  for i in 0..<entries.length() {
+    if entries[i].0 == cid { return i }
+  }
+  -1
+}
+
+fn here_looks_at_inner(inner : HereInner) -> (String, Bool) {
+  let looked = inner.looked_at
+  let cid = match inner.chat_up {
+    Some(id) if looked && id.length() > 0 && str_in_array(inner.subscribed, id) && str_in_array(inner.active_cids, id) && !str_in_array(inner.over_cids, id) => id
+    _ => ""
+  }
+  (cid, looked)
+}
+
+fn str_remove_all(arr : Array[String], needle : String) -> Array[String] {
+  let out : Array[String] = []
+  for s in arr {
+    if s != needle { out.push(s) }
+  }
+  out
+}
+
+/// Thread-safe leaf-locked presence state shared between `runtime.pion` and `collab_ws.pion`.
+/// Never invokes callbacks or acquires another lock while holding `mu`.
+pub struct HereState {
+  mu : Mutex[HereInner]
+  dirty : AtomicInt
+}
+
+pub fn HereState::new() -> HereState {
+  HereState::{
+    mu: Mutex::new(empty_here_inner(0)),
+    dirty: AtomicInt::new(0),
+  }
+}
+
+pub fn HereState::reset(self : HereState, gen : Int) -> Unit {
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    inner.gen = gen
+    inner.user_id = ""
+    inner.chat_up = None
+    inner.active_cids = []
+    inner.over_cids = []
+    inner.subscribed = []
+    inner.here_said = ""
+    inner.here_said_ms = 0L
+    inner.here = []
+    inner.here_anew = []
+    inner.go_on_pending = true
+  })
+  self.dirty.store(0)
+}
+
+pub fn HereState::set_user(self : HereState, gen : Int, user_id : String) -> Unit {
+  if user_id.length() == 0 { return () }
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    inner.user_id = user_id
+  })
+}
+
+pub fn HereState::get_user(self : HereState, gen : Int) -> String {
+  let mut uid = ""
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    uid = inner.user_id
+  })
+  uid
+}
+
+pub fn HereState::set_chat_up(self : HereState, gen : Int, cid : String) -> Unit {
+  let mut changed = false
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    inner.go_on_pending = false
+    match inner.chat_up {
+      Some(prev) if prev == cid => ()
+      _ => {
+        inner.chat_up = Some(cid)
+        changed = true
+      }
+    }
+  })
+  if changed { self.dirty.store(1) }
+}
+
+pub fn HereState::clear_chat_up(self : HereState, gen : Int) -> Unit {
+  let mut changed = false
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    inner.go_on_pending = false
+    if inner.chat_up is Some(_) {
+      inner.chat_up = None
+      changed = true
+    }
+  })
+  if changed { self.dirty.store(1) }
+}
+
+pub fn HereState::mark_go_on_done(self : HereState, gen : Int) -> Unit {
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    inner.go_on_pending = false
+  })
+}
+
+pub fn HereState::take_go_on_pending(self : HereState, gen : Int) -> Bool {
+  let mut pending = false
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    pending = inner.go_on_pending
+    inner.go_on_pending = false
+  })
+  pending
+}
+
+pub fn HereState::set_looked_at(self : HereState, gen : Int, on : Bool) -> Unit {
+  let mut changed = false
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    if inner.looked_at != on {
+      inner.looked_at = on
+      changed = true
+    }
+  })
+  if changed { self.dirty.store(1) }
+}
+
+pub fn HereState::set_chat_active(self : HereState, gen : Int, cid : String, active : Bool) -> Unit {
+  if cid.length() == 0 { return () }
+  let mut changed = false
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    let was_active = str_in_array(inner.active_cids, cid) && !str_in_array(inner.over_cids, cid)
+    if active {
+      if !str_in_array(inner.active_cids, cid) { inner.active_cids.push(cid) }
+      inner.over_cids = str_remove_all(inner.over_cids, cid)
+    } else {
+      inner.active_cids = str_remove_all(inner.active_cids, cid)
+      if !str_in_array(inner.over_cids, cid) { inner.over_cids.push(cid) }
+    }
+    if was_active != active {
+      match inner.chat_up {
+        Some(up) if up == cid => changed = true
+        _ => ()
+      }
+    }
+  })
+  if changed { self.dirty.store(1) }
+}
+
+pub fn HereState::set_subscribed(self : HereState, gen : Int, ids : Array[String]) -> Unit {
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    inner.subscribed = ids.copy()
+    inner.here_said = ""
+    inner.here_said_ms = 0L
+    inner.here_anew = []
+  })
+}
+
+pub fn HereState::add_subscribed(self : HereState, gen : Int, ids : Array[String]) -> Unit {
+  if ids.length() == 0 { return () }
+  let mut changed = false
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    for id in ids {
+      if id.length() > 0 && !str_in_array(inner.subscribed, id) {
+        inner.subscribed.push(id)
+        changed = true
+      }
+    }
+  })
+  if changed { self.dirty.store(1) }
+}
+
+pub fn HereState::current_ping_here(self : HereState, gen : Int) -> (String, Bool) {
+  let mut out = ("", false)
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    out = here_looks_at_inner(inner)
+  })
+  out
+}
+
+pub fn HereState::last_said_here(self : HereState, gen : Int) -> String {
+  let mut out = ""
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    out = inner.here_said
+  })
+  out
+}
+
+pub fn HereState::due_to_send(self : HereState, gen : Int, now_ms : Int64) -> Option[(String, Bool)] {
+  let mut out : Option[(String, Bool)] = None
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    let (now, looked) = here_looks_at_inner(inner)
+    match here_due_ms(now, inner.here_said, inner.here_said_ms, now_ms) {
+      Some(0L) => out = Some((now, looked))
+      _ => ()
+    }
+  })
+  out
+}
+
+pub fn HereState::note_ping_sent(self : HereState, gen : Int, sent_here : String, now_ms : Int64) -> Unit {
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    if sent_here != inner.here_said {
+      inner.here_said = sent_here
+      inner.here_said_ms = now_ms
+    }
+  })
+  self.dirty.store(0)
+}
+
+/// Pure helper: parse a server `channel_here` / `auth_ok.here[cid]` object without passing `HereInner`.
+fn plan_here_update(
+  user_id : String,
+  has_prev : Bool,
+  prev_at_ms : Int64,
+  here_said : String,
+  cid : String,
+  told : json::Json,
+) -> (Option[HereTold], Bool) {
+  let now = here_told(told, user_id)
+  if has_prev && now.at_ms < prev_at_ms {
+    return (None, false)
+  }
+  // Pitfall 1: told before this chat joined this connection's subscriptions, so the server dropped it.
+  let need_resend = !now.with_me && here_said == cid
+  (Some(now), need_resend)
+}
+
+pub fn HereState::apply_auth_ok(
+  self : HereState,
+  gen : Int,
+  j : json::Json,
+  my_uid : String,
+) -> Array[(String, ImmArray[String], ImmArray[(String, link_ui::AiNow)])] {
+  let out : Array[(String, ImmArray[String], ImmArray[(String, link_ui::AiNow)])] = []
+  let mut need_resend = false
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    if my_uid.length() > 0 { inner.user_id = my_uid }
+    inner.here_said = ""
+    inner.here_said_ms = 0L
+    inner.here_anew = []
+    match j.get("here") {
+      Some(json::Json::Object(all)) => {
+        for one in all.entries() {
+          let at = here_find_entry(inner.here, one.0)
+          let prev_at = if at >= 0 { inner.here[at].1.at_ms } else { 0L }
+          let (upd, resend) = plan_here_update(inner.user_id, at >= 0, prev_at, inner.here_said, one.0, one.1)
+          match upd {
+            Some(now) => {
+              if at >= 0 { inner.here[at] = (one.0, now) } else { inner.here.push((one.0, now)) }
+              if !str_in_array(inner.here_anew, one.0) { inner.here_anew.push(one.0) }
+              if resend {
+                inner.here_said = ""
+                need_resend = true
+              }
+              out.push((one.0, now.people, now.ais))
+            }
+            None => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    for i in 0..<inner.here.length() {
+      let fcid = inner.here[i].0
+      let was = inner.here[i].1
+      if !str_in_array(inner.here_anew, fcid) && (was.people.length() > 0 || was.ais.length() > 0) {
+        inner.here[i] = (fcid, HereTold::{ at_ms: was.at_ms, people: ImmArray::new(), ais: ImmArray::new(), with_me: false })
+        out.push((fcid, ImmArray::new(), ImmArray::new()))
+      }
+    }
+  })
+  if need_resend { self.dirty.store(1) }
+  out
+}
+
+pub fn HereState::apply_channel_here(
+  self : HereState,
+  gen : Int,
+  j : json::Json,
+  my_uid : String,
+) -> Option[(String, ImmArray[String], ImmArray[(String, link_ui::AiNow)])] {
+  let cid = j.get_str("channel_id").unwrap_or("")
+  if cid.length() == 0 { return None }
+  let out : Array[(String, ImmArray[String], ImmArray[(String, link_ui::AiNow)])] = []
+  let mut need_resend = false
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    if my_uid.length() > 0 { inner.user_id = my_uid }
+    let at = here_find_entry(inner.here, cid)
+    let prev_at = if at >= 0 { inner.here[at].1.at_ms } else { 0L }
+    let (upd, resend) = plan_here_update(inner.user_id, at >= 0, prev_at, inner.here_said, cid, j)
+    match upd {
+      Some(now) => {
+        if at >= 0 { inner.here[at] = (cid, now) } else { inner.here.push((cid, now)) }
+        if !str_in_array(inner.here_anew, cid) { inner.here_anew.push(cid) }
+        if resend {
+          inner.here_said = ""
+          need_resend = true
+        }
+        out.push((cid, now.people, now.ais))
+      }
+      None => ()
+    }
+  })
+  if need_resend { self.dirty.store(1) }
+  if out.length() > 0 { Some(out[0]) } else { None }
+}
+
+pub fn HereState::forget_all(
+  self : HereState,
+  gen : Int,
+) -> Array[(String, ImmArray[String], ImmArray[(String, link_ui::AiNow)])] {
+  let out : Array[(String, ImmArray[String], ImmArray[(String, link_ui::AiNow)])] = []
+  self.mu.with_lock(fn(inner : HereInner) -> Unit {
+    here_reset_inner(inner, gen)
+    inner.here_anew = []
+    for i in 0..<inner.here.length() {
+      let fcid = inner.here[i].0
+      let was = inner.here[i].1
+      if was.people.length() > 0 || was.ais.length() > 0 {
+        inner.here[i] = (fcid, HereTold::{ at_ms: was.at_ms, people: ImmArray::new(), ais: ImmArray::new(), with_me: false })
+        out.push((fcid, ImmArray::new(), ImmArray::new()))
+      }
+    }
+  })
+  out
+}
+
+fn track_here_ev(here : HereState, gen : Int, ev : link_ui::Ev) -> Unit {
+  match ev {
+    link_ui::Ev::HydrateChannel(ch) => here.set_chat_active(gen, ch.channel_id, ch.over == link_ui::ChatEnd::GoesOn)
+    link_ui::Ev::AccountSwitched(_) | link_ui::Ev::LocalChatsCleared => here.reset(gen)
+    _ => ()
+  }
+}
