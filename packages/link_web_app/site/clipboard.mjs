@@ -18,6 +18,25 @@ export function clipboard(i18n) {
   // write already submitted to the browser cannot be recalled.
   let current = null;
 
+  // The press can precede both startup and the browser's permission prompt.
+  // Even the temporary selection for execCommand would end an IME session.
+  let composing = false;
+  const editor = G("ime");
+  editor?.addEventListener("compositionstart", () => { composing = true; });
+  editor?.addEventListener("compositionend", () => { composing = false; });
+
+  function focusAtPress() {
+    const origin = document.activeElement;
+    const { value, selectionStart, selectionEnd, selectionDirection } = origin ?? {};
+    function unchanged() {
+      const active = document.activeElement;
+      return !composing && (active === origin || active === document.body) && origin?.value === value &&
+        origin?.selectionStart === selectionStart && origin?.selectionEnd === selectionEnd &&
+        origin?.selectionDirection === selectionDirection;
+    }
+    return { origin, unchanged };
+  }
+
   function settlePendingManualCopy(ok, restore = true) {
     if (!current?.manual) return;
     const { manual, origin } = current;
@@ -50,7 +69,7 @@ export function clipboard(i18n) {
   function armClipboardPromise(owner) {
     if (disabled || (owner && current?.owner === owner)) return;
     cancelCopies();
-    const slot = current = { owner };
+    const slot = current = { owner, focus: focusAtPress() };
     if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) return;
     const blob = new Promise((resolve, reject) => {
       slot.resolve = resolve;
@@ -88,28 +107,28 @@ export function clipboard(i18n) {
     }
   }
 
-  async function writeText(slot, text) {
+  async function writeText(slot, text, focus) {
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
         return true;
       }
     } catch {}
-    return current === slot && execCommandCopyFallback(slot, text);
+    return current === slot && focus.unchanged() && execCommandCopyFallback(slot, text);
   }
 
   copyBtnEl.addEventListener("click", async () => {
     const slot = current;
     if (!slot?.manual || slot.retrying) return;
     slot.retrying = true;
-    const pressed = document.activeElement;
+    const focus = focusAtPress();
     // Retry the original text, even if the field normalized its line endings.
-    const ok = await writeText(slot, slot.text);
+    const ok = await writeText(slot, slot.text, focus);
     if (current !== slot) return;
     slot.retrying = false;
     if (ok) return settlePendingManualCopy(true);
     copyStatusEl.textContent = i18n.copyFallback;
-    if (document.activeElement !== pressed) return;
+    if (!focus.unchanged()) return;
     try {
       copyInputEl.focus();
       if (current !== slot) return;
@@ -134,7 +153,8 @@ export function clipboard(i18n) {
     }
     const slot = current;
     slot.started = true;
-    const origin = document.activeElement, value = origin?.value;
+    const focus = slot.focus ?? focusAtPress();
+    slot.focus = null;
     if (slot.resolve) {
       clearTimeout(slot.timer);
       slot.resolve(text);
@@ -145,7 +165,7 @@ export function clipboard(i18n) {
       } catch {}
     }
     if (current !== slot) return false;
-    const ok = await writeText(slot, text);
+    const ok = await writeText(slot, text, focus);
     if (current !== slot) return false;
     if (ok) return true;
     return new Promise(resolve => {
@@ -155,8 +175,8 @@ export function clipboard(i18n) {
       slot.text = text;
       slot.manual = resolve;
       // Enter should retry the copy, never send a draft. Leave a new edit alone.
-      if (document.activeElement === document.body || (origin === document.activeElement && origin?.value === value)) {
-        slot.origin = origin;
+      if (focus.unchanged()) {
+        slot.origin = focus.origin;
         copyBtnEl.focus();
       }
       if (current === slot) onManual?.();

@@ -365,7 +365,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
 });
 
 test("native chat: copying by hand and retrying", { timeout: 45000 }, async t => {
-  const { mount, run, read, tap, key, type, frame, emit, commands, copied, refused, hint, note, wait } = await copyChat(t);
+  const { mount, run, read, tap, key, type, frame, emit, commands, copied, refused, hint, note, wait, cdp } = await copyChat(t);
 
   await t.test("the manual bar takes over from preparation until a successful retry", async () => {
     await mount();
@@ -454,6 +454,53 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
       assert.deepEqual(await read("[document.activeElement.id, document.activeElement.value]"), ["ime", draft]);
     }
     await close();
+    assert.deepEqual(await commands("GaveOut"), []);
+  });
+
+  await t.test("a press before startup respects edits and selections made while loading", async () => {
+    for (const button of ["#copy-ai", "#invite"]) {
+      await mount(false);
+      await run(`window.editor = document.getElementById("ime");
+        editor.focus();
+        navigator.clipboard.write = navigator.clipboard.writeText = async () => { throw Error("denied"); };
+        document.execCommand = () => false`);
+      await type("first draft");
+      await tap(button);
+      if (button === "#copy-ai") await type(" now");
+      else await run('editor.setSelectionRange(2, 8, "backward")');
+      const state = () => read(`[document.activeElement.id, editor.value,
+        editor.selectionStart, editor.selectionEnd, editor.selectionDirection]`);
+      const before = await state();
+      assert.equal(before[0], "ime");
+      if (button === "#invite") assert.deepEqual(before.slice(2), [2, 8, "backward"]);
+      await run("chat.ready()");
+      assert(!await read('document.getElementById("copy-bar").hidden'));
+      assert.deepEqual(await state(), before);
+      await type("!");
+      assert.equal(await read("editor.value"), button === "#copy-ai" ? "first draft now!" : "fi!aft");
+      await close();
+      assert.deepEqual(await commands("GaveOut"), []);
+    }
+  });
+
+  await t.test("a late fallback never blurs an unfinished input method composition", async () => {
+    await mount();
+    await run(`window.editor = document.getElementById("ime");
+      window.events = [];
+      for (const event of ["compositionstart", "blur", "compositionend"]) editor.addEventListener(event, () => events.push(event));
+      delayed = "words for first-chat"; document.execCommand = () => false`);
+    for (const button of ["#copy-ai", "#copy-btn"]) {
+      await run("old = Promise.withResolvers()");
+      await tap(button);
+      await run("editor.focus(); events.length = 0");
+      await cdp("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+      await run('old.reject(Error("denied"))');
+      assert.deepEqual(await read("[document.activeElement.id, events]"), ["ime", ["compositionstart"]]);
+      await type("你");
+    }
+    assert.equal(await read("editor.value"), "你你");
+    await close();
+    assert.deepEqual(await commands("SendMessage"), []);
     assert.deepEqual(await commands("GaveOut"), []);
   });
 
@@ -575,7 +622,10 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     await run('old.reject(Error("denied"))');
     assert(!await read('document.querySelector("#copy-bar").hidden'));
     assert.deepEqual(await removed(), [], "it is to be copied by hand");
+    await tap("#copy-btn");
+    assert.deepEqual(await removed(), [], "the retry failed too");
     await close();
+    assert.deepEqual(await commands("GaveOut"), []);
     assert.deepEqual([await removed(), await note()], [[], refused]);
     await run('delayed = ""');
     await change();
