@@ -23,7 +23,7 @@ export interface Env {
 const SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
   [
     "Content-Security-Policy",
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; connect-src 'self' wss://monoid.link; img-src 'self' data: blob:; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'none'; style-src 'self'; connect-src 'self' wss://monoid.link; img-src 'self' data:; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
   ],
   ["Strict-Transport-Security", "max-age=31536000"],
   ["X-Frame-Options", "DENY"],
