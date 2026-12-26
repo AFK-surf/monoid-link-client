@@ -3109,12 +3109,13 @@ fn submit_join_offer(
       return ()
     }
   }
-  let mut inv_entries_json : Array[json::Json] = []
+  let mut inv_keychain = json::Json::null()
   for k in offer.get_array("keychains").unwrap_or([]) {
     if k.get_str("user_id").unwrap_or("") == card.inviter_user_id {
-      inv_entries_json = k.get("keychain").unwrap_or(json::Json::null()).get_array("entries").unwrap_or([])
+      inv_keychain = k.get("keychain").unwrap_or(json::Json::null())
     }
   }
+  let inv_entries_json = inv_keychain.get_array("entries").unwrap_or([])
   let inv_entries = match parse_person_entries_json(inv_entries_json) {
     Ok(es) if es.length() > 0 => es
     Ok(_) => {
@@ -3165,7 +3166,6 @@ fn submit_join_offer(
     }
   }
   let obs_kc_seqs = observed_roster_kc_seqs_from_json(offer_entries_json, Some(offer_bundle.roster))
-  merge_observed_kc_seq(obs_kc_seqs, card.inviter_root_id, inv_chain.head_seq)
   let my_uid = r.state.user_id
   let my_root = my_chain.root_id
   let gen = r.state_gen
@@ -3401,7 +3401,8 @@ fn submit_join_offer(
     fn(err_msg : String) -> Unit {
       fail_join(r, opened, err_msg, false)
     },
-    extra_expected_snapshots=[(card.inviter_user_id, inv_chain.head_seq, b64u(inv_chain.head_hash))],
+    // (not in the chat yet, so not one who may ask the server for it)
+    given=[(card.inviter_user_id, json_str(inv_keychain))],
   )
 }
 
@@ -3662,7 +3663,6 @@ fn fetch_member_chains_parallel(
   initial_entries : Array[(String, Array[link_core::PersonKeyChainEntry])],
   on_ready : (Array[link_core::VerifiedMemberChain], Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit,
   on_err : (String) -> Unit,
-  extra_expected_snapshots~ : Array[(String, Int64, String)] = [],
 ) -> Unit {
   if to_fetch.length() == 0 {
     on_ready(initial_chains, initial_entries)
@@ -3709,7 +3709,6 @@ fn fetch_member_chains_parallel(
         fresh,
         initial_chains,
         initial_entries,
-        extra_expected_snapshots=extra_expected_snapshots,
       ) {
         Ok((chains, entries, state_dirty)) => {
           for vc in chains {
@@ -3743,6 +3742,7 @@ fn fetch_member_chains_parallel(
 /// Re-fetches all members in parallel (skipping own GET only when this device is the sole active
 /// device and passes local freshness guards, unless `force_fetch_self` is true), enforces
 /// `known_chains` anti-rollback/anti-fork and `observed_kc_seqs`, and fails closed on 404/errors.
+/// `given`: see `chains_needed`. Whoever is not in the chat yet has to pass what the server gave them.
 fn ensure_fresh_member_chains_for_write(
   r : WebRuntime,
   cid : String,
@@ -3752,47 +3752,30 @@ fn ensure_fresh_member_chains_for_write(
   on_ready : (Array[link_core::VerifiedMemberChain], Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit,
   on_err : (String) -> Unit,
   force_fetch_self~ : Bool = false,
-  extra_expected_snapshots~ : Array[(String, Int64, String)] = [],
+  given~ : Array[(String, String)] = [],
 ) -> Unit {
-  let initial_chains : Array[link_core::VerifiedMemberChain] = []
-  let initial_entries : Array[(String, Array[link_core::PersonKeyChainEntry])] = []
-  let to_fetch : Array[String] = []
-  if r.state.user_id != "" {
-    let mut skipped_self = false
-    if !force_fetch_self {
-      match parse_person_entries_b64(r.state.keychain_entries_b64) {
-        Ok(local_es) => {
-          match core_err(link_core::replay_person_chain(local_es)) {
-            Ok(local_mc) => {
-              if can_skip_own_keychain_fetch(r.state, local_mc, local_es, r.state.device_id, observed_kc_seqs) {
-                put_verified_chain(r, r.state.user_id, local_mc)
-                initial_chains.push(link_core::VerifiedMemberChain::{ user_id: r.state.user_id, chain: local_mc })
-                initial_entries.push((r.state.user_id, local_es))
-                skipped_self = true
-              }
-            }
-            Err(_) => ()
-          }
-        }
-        Err(_) => ()
+  let needed = match chains_needed(r.state, member_uids, expected_roots, observed_kc_seqs, given, force_fetch_self) {
+    Ok(n) => n
+    Err(err_msg) => {
+      if is_keychain_alert(err_msg) {
+        emit_keychain_alert(r, cid, err_msg)
       }
-    }
-    if !skipped_self {
-      to_fetch.push(r.state.user_id)
-    }
-  }
-  for uid in member_uids {
-    if uid != "" && uid != r.state.user_id && !has_str(to_fetch, uid) {
-      to_fetch.push(uid)
+      on_err(err_msg)
+      return ()
     }
   }
-  if initial_chains.length() == 0 && to_fetch.length() == 0 {
+  for vc in needed.chains {
+    put_verified_chain(r, vc.user_id, vc.chain)
+  }
+  if needed.changed {
+    save_state(r)
+  }
+  if needed.chains.length() == 0 && needed.ask.length() == 0 {
     on_err(KEYCHAIN_ALERT_PREFIX + " empty member list")
     return ()
   }
   fetch_member_chains_parallel(
-    r, cid, to_fetch, expected_roots, observed_kc_seqs, true, initial_chains, initial_entries, on_ready, on_err,
-    extra_expected_snapshots=extra_expected_snapshots,
+    r, cid, needed.ask, expected_roots, observed_kc_seqs, true, needed.chains, needed.entries, on_ready, on_err,
   )
 }
 

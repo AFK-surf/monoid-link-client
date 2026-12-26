@@ -2035,15 +2035,6 @@ pub fn has_join_for_channel(st : WebState, cid : String) -> Bool {
   false
 }
 
-fn lookup_extra_snapshot(snaps : Array[(String, Int64, String)], uid : String) -> Option[(Int64, String)] {
-  for s in snaps {
-    if s.0 == uid {
-      return Some((s.1, s.2))
-    }
-  }
-  None
-}
-
 /// Verifies and commits parallel member keychain fetch results strictly in `uids` order.
 /// Separates transient fetch errors (`KEYCHAIN_FETCH_FAILED:`, `is_alert = false`, retryable)
 /// from verification failures and non-retryable HTTP errors such as write-path 404
@@ -2059,7 +2050,6 @@ pub fn finalize_fetched_member_chains(
   fresh : Bool,
   initial_chains : Array[link_core::VerifiedMemberChain],
   initial_entries : Array[(String, Array[link_core::PersonKeyChainEntry])],
-  extra_expected_snapshots~ : Array[(String, Int64, String)] = [],
 ) -> Result[(Array[link_core::VerifiedMemberChain], Array[(String, Array[link_core::PersonKeyChainEntry])], Bool), (String, Bool, Bool)] {
   let mut state_dirty = false
   for i in 0..<uids.length() {
@@ -2068,8 +2058,7 @@ pub fn finalize_fetched_member_chains(
     let is_me = uid == my_uid
     if parse_http_status_ok(status) {
       let exp_root = lookup_expected_root(expected_roots, uid)
-      let extra_snap = lookup_extra_snapshot(extra_expected_snapshots, uid)
-      match verify_and_commit_fetched_chain(st, uid, exp_root, observed_kc_seqs, body, is_me, my_device_id, for_write=fresh, extra_expected_snapshot=extra_snap) {
+      match verify_and_commit_fetched_chain(st, uid, exp_root, observed_kc_seqs, body, is_me, my_device_id, for_write=fresh) {
         Ok((vc, changed)) => {
           state_dirty = state_dirty || changed
           initial_chains.push(vc)
@@ -2098,6 +2087,80 @@ pub fn finalize_fetched_member_chains(
     }
   }
   Ok((initial_chains, initial_entries, state_dirty))
+}
+
+/// What a write needs of its members' chains: those that are here already, and whose the server has to be asked for.
+pub struct ChainsNeeded {
+  chains : Array[link_core::VerifiedMemberChain]
+  entries : Array[(String, Array[link_core::PersonKeyChainEntry])]
+  ask : Array[String]
+  /// The state knows more than before: save it.
+  changed : Bool
+}
+
+/// Sorts the members of a write into `ChainsNeeded`. My own chain is here when nobody else can have changed it (see
+/// `can_skip_own_keychain_fetch`). `given` has chains that came with the answer this write goes by, as `(user_id, JSON
+/// like that of GET /users/<uid>/keychain)`: the server shows a chain only to who shares a chat with that person, so
+/// somebody coming in by a link cannot ask, and gets it with the link's offer, read from the person for that answer.
+/// A given chain goes through every check that a fetched one does.
+pub fn chains_needed(
+  st : WebState,
+  member_uids : Array[String],
+  expected_roots : Array[(String, Bytes)],
+  observed_kc_seqs : Array[(Bytes, Int64)],
+  given : Array[(String, String)],
+  force_fetch_self : Bool,
+) -> Result[ChainsNeeded, String] {
+  let chains : Array[link_core::VerifiedMemberChain] = []
+  let entries : Array[(String, Array[link_core::PersonKeyChainEntry])] = []
+  let ask : Array[String] = []
+  if st.user_id != "" {
+    let mut here = false
+    if !force_fetch_self {
+      match parse_person_entries_b64(st.keychain_entries_b64) {
+        Ok(es) => {
+          match core_err(link_core::replay_person_chain(es)) {
+            Ok(chain) if can_skip_own_keychain_fetch(st, chain, es, st.device_id, observed_kc_seqs) => {
+              chains.push(link_core::VerifiedMemberChain::{ user_id: st.user_id, chain })
+              entries.push((st.user_id, es))
+              here = true
+            }
+            _ => ()
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    if !here {
+      ask.push(st.user_id)
+    }
+  }
+  let given_uids : Array[String] = []
+  let given_answers : Array[(Int, String)] = []
+  for uid in member_uids {
+    if uid == "" || uid == st.user_id || has_str(ask, uid) || has_str(given_uids, uid) {
+      continue
+    }
+    let mut body : Option[String] = None
+    for g in given {
+      if g.0 == uid {
+        body = Some(g.1)
+      }
+    }
+    match body {
+      Some(b) => {
+        given_uids.push(uid)
+        given_answers.push((200, b))
+      }
+      None => ask.push(uid)
+    }
+  }
+  match finalize_fetched_member_chains(
+    st, given_uids, given_answers, expected_roots, observed_kc_seqs, st.user_id, st.device_id, true, chains, entries,
+  ) {
+    Ok((_, _, changed)) => Ok(ChainsNeeded::{ chains, entries, ask, changed })
+    Err((err_msg, _, _)) => Err(err_msg)
+  }
 }
 
 /// Extracts unique channel IDs from a `GET /api/v1/channels` response that are neither
@@ -2132,7 +2195,6 @@ pub fn verify_and_commit_fetched_chain(
   is_me : Bool,
   my_device_id : String,
   for_write~ : Bool = true,
-  extra_expected_snapshot~ : Option[(Int64, String)] = None,
 ) -> Result[(link_core::VerifiedMemberChain, Bool), String] {
   if uid == "" {
     return Err(KEYCHAIN_ALERT_PREFIX + " empty member user_id")
@@ -2161,12 +2223,6 @@ pub fn verify_and_commit_fetched_chain(
   let known = effective_known_chain(st, fetched.root_id)
   let obs_seq = lookup_observed_kc_seq(observed_kc_seqs, fetched.root_id)
   let wm = check_keychain_freshness(known, obs_seq, fetched, entries)?
-  match extra_expected_snapshot {
-    Some((snap_seq, snap_hash_b64)) => {
-      check_single_chain_floor("snapshot keychain", snap_seq, snap_hash_b64, fetched, entries)?
-    }
-    None => ()
-  }
   if is_me && st.keychain_head_seq >= 0L && st.keychain_head_hash_b64 != "" {
     check_single_chain_floor("local keychain", st.keychain_head_seq, st.keychain_head_hash_b64, fetched, entries)?
   }
