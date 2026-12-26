@@ -317,15 +317,15 @@ try {
       { stdio: "inherit" });
   }
   bundle("boot.css", "boot.css");
-  const retry = {};
+  const early = {};
   for (const lang of locales) {
     const shell = shellWords[lang];
-    retry[lang] = [shell.loadErrTitle, shell.reload];
+    early[lang] = [shell.htmlLang, shell.openingLink, shell.loadErrTitle, shell.reload];
     bundle("boot.mjs", `boot-${lang}.mjs`, "esm", {
       __LINK_WASM__: coreUrl, __LINK_LANG__: lang, __LINK_SHELL__: shell, __LINK_CHAT__: chatWords(lang),
     });
   }
-  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_WASM__: coreUrl, __LINK_RETRY__: retry });
+  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_WASM__: coreUrl, __LINK_EARLY__: early });
 
   fs.copyFileSync(path.join(here, "web", "favicon.svg"), path.join(stageDir, "favicon.svg"));
 
