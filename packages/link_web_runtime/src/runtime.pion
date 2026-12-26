@@ -1088,44 +1088,12 @@ fn store_chat_end_on_channel(ch : StoredChannel, over : link_ui::ChatEnd) -> Uni
   }
 }
 
-fn parse_chat_end_from_stored(r : WebRuntime, ch : StoredChannel) -> (ImmArray[link_ui::ChatPerson], link_ui::ChatEnd) {
-  let me_here = !ch.over || (ch.over_reason != "left" && ch.over_reason != "ended_by")
-  let peer_here = !ch.over || (ch.over_reason != "peer_left" && ch.over_reason != "peer_removed")
-  let people : Array[link_ui::ChatPerson] = [
-    link_ui::ChatPerson::{
-      user_id: r.state.user_id,
-      name: r.state.display_name,
-      here: me_here,
-      me: true,
-    },
-  ]
-  if ch.peer_user_id != "" {
-    people.push(link_ui::ChatPerson::{
-      user_id: ch.peer_user_id,
-      name: ch.peer_name,
-      here: peer_here,
-      me: false,
-    })
+/// Who is and was in the chat: by its signed list, or by what was kept of it while that is not read yet.
+fn people_of(r : WebRuntime, ch : StoredChannel) -> ImmArray[link_ui::ChatPerson] {
+  match find_verified_roster(r, ch.channel_id) {
+    Some(rs) => chat_people_imm(build_room_people(rs, b64u_or_empty(r.state.root_id_b64), r.state.display_name, ch.peer_user_id, ch.peer_name))
+    None => kept_people(ch, r.state.user_id, r.state.display_name)
   }
-  let who_named = fn(n : String) -> link_ui::Who {
-    if n != "" { link_ui::Who::named(n) } else { link_ui::Who::nobody() }
-  }
-  let over = if ch.over_reason == "left" {
-    link_ui::ChatEnd::ILeft
-  } else if ch.over_reason == "ended_by" {
-    link_ui::ChatEnd::EndedBy(who_named(ch.over_by_name))
-  } else if ch.over_reason == "peer_left" {
-    link_ui::ChatEnd::PersonLeft(who_named(ch.over_who_name))
-  } else if ch.over_reason == "peer_removed" {
-    link_ui::ChatEnd::PersonRemoved(who_named(ch.over_by_name), who_named(ch.over_who_name))
-  } else if ch.over_reason == "link_ran_out" {
-    link_ui::ChatEnd::LinkRanOut
-  } else if ch.over {
-    link_ui::ChatEnd::Over
-  } else {
-    link_ui::ChatEnd::GoesOn
-  }
-  (ImmArray::from_array(people), over)
 }
 
 fn emit_peer_account_types(r : WebRuntime) -> Unit {
@@ -1177,15 +1145,18 @@ fn say_order_doubt(r : WebRuntime, ch : StoredChannel, detail : String) -> Unit 
 }
 
 fn emit_channel(r : WebRuntime, ch : StoredChannel) -> Unit {
-  let (people_fallback, over) = parse_chat_end_from_stored(r, ch)
-  let people = match find_verified_roster(r, ch.channel_id) {
-    Some(rs) => {
-      let my_root = b64u_or_empty(r.state.root_id_b64)
-      chat_people_imm(build_room_people(rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name))
-    }
-    None => people_fallback
+  let people = people_of(r, ch)
+  emit_channel_with(r, ch, people, kept_end(ch, people))
+}
+
+/// The AIs of the chat, each with whose it is.
+fn emit_ais(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState) -> Unit {
+  let my_root = b64u_or_empty(r.state.root_id_b64)
+  let ch_name = if ch.peer_name != "" { ch.peer_name } else if ch.title != "" { ch.title } else { "chat " + short_id(ch.channel_id) }
+  let ais = build_room_ais(rs, build_room_people(rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name), my_root)
+  for lnk in active_links_from_roster(ch.channel_id, ch_name, rs, ais, web_wall_ms()) {
+    (r.emit)(link_ui::Ev::HydrateLink(lnk))
   }
-  emit_channel_with(r, ch, people, over)
 }
 
 /// The page is told of the chat `cid`, from now on.
@@ -1250,13 +1221,7 @@ fn emit_stored_msg(r : WebRuntime, m : StoredMsg) -> Unit {
   } else {
     link_ui::SpeakerRole::PeerHuman
   }
-  let who = if m.from_me {
-    link_ui::Who::myself()
-  } else if m.owner_known {
-    link_ui::Who::named(if m.owner_name != "" { m.owner_name } else { m.sender_name })
-  } else {
-    link_ui::Who::nobody()
-  }
+  let who = writer_of(m, match r.state.find_channel(m.channel_id) { Some(ch) => people_of(r, ch); None => ImmArray::new() })
   let ai = if m.sender_kind == "agent" {
     m.agent_label
   } else {
@@ -1720,6 +1685,7 @@ fn open_join_link_for_new_channel(
       creator_root_id_b64: b64u(my_chain.root_id),
       peer_user_id: "",
       peer_name: "",
+      peer_name_said: false,
       peer_root_id_b64: "",
       peer_account_type: "",
       roster_seq: 1L,
@@ -2030,11 +1996,7 @@ fn find_ais_in(r : WebRuntime, cid : String) -> Unit {
     }
     r.state.remove_pending_invite(one.0)
     save_state(r)
-    let ch_name = if ch.peer_name != "" { ch.peer_name } else if ch.title != "" { ch.title } else { "chat " + short_id(cid) }
-    let ais = build_room_ais(rs, build_room_people(rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name), my_root)
-    for lnk in active_links_from_roster(cid, ch_name, rs, ais, web_wall_ms()) {
-      (r.emit)(link_ui::Ev::HydrateLink(lnk))
-    }
+    emit_ais(r, ch, rs)
     ai_came_in(r, cid, one.0, one.1)
   }
 }
@@ -2535,6 +2497,7 @@ fn adopt_already_joined_channel(
         creator_root_id_b64: b64u(bundle.creator_root_id),
         peer_user_id: opened.card.inviter_user_id,
         peer_name: opened.card.inviter_name,
+        peer_name_said: false,
         peer_root_id_b64: b64u(opened.card.inviter_root_id),
         peer_account_type: account_type_wire(opened.inviter_account_type),
         roster_seq: bundle.roster.roster_seq,
@@ -2915,6 +2878,7 @@ fn submit_join_offer(
       creator_root_id_b64: b64u(bundle.creator_root_id),
       peer_user_id: card.inviter_user_id,
       peer_name: card.inviter_name,
+      peer_name_said: false,
       peer_root_id_b64: b64u(card.inviter_root_id),
       peer_account_type: account_type_wire(opened.inviter_account_type),
       roster_seq: next_roster.roster_seq,
@@ -3398,9 +3362,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
         if signed_root.length() == 32 {
           ch.peer_root_id_b64 = b64u(signed_root)
         }
-        if signed_name != "" {
-          ch.peer_name = signed_name
-        }
+        ch.peer_came_in_as(signed_name)
         if peer_joined {
           ch.join_secret_b64 = ""
           if release_peer_waiters(r.state.unsent, cid, web_wall_ms()) {
@@ -3885,6 +3847,16 @@ fn process_envelope_tail(
       }
       let next_changed = changed || doubt_order || !r.state.has_msg(cid, seq, "")
       r.state.upsert_msg(sm)
+      match decoded.person_name {
+        Some(said) if sig_ok && sm.speaker_role == "peer_human" && sm.owner_known => {
+          if ch.peer_goes_by(said) {
+            r.state.upsert_channel(ch)
+            emit_channel(r, ch)
+            emit_ais(r, ch, rs)
+          }
+        }
+        _ => ()
+      }
       let mut unsent_removed = false
       if sig_ok && sm.from_me && cmid != "" {
         if inner.sender_seq > ch.sender_seq {
@@ -5011,6 +4983,17 @@ fn rotate_expired_agents_seq(
   }, on_err)
 }
 
+/// A message of mine as it is sealed, with what I go by now: the signed list keeps the name of the day I came in, and the
+/// card of a link the one of the day it was made.
+fn my_words_json(r : WebRuntime, text : String) -> String {
+  link_core::encode_structured_message(link_core::StructuredMessage::{
+    kind: link_core::MessageKind::Message,
+    text,
+    agent_label: None,
+    person_name: Some(link_core::clean_join_text(r.state.display_name)),
+  })
+}
+
 fn seal_and_post_unsent(
   r : WebRuntime,
   cid : String,
@@ -5179,11 +5162,7 @@ fn seal_and_post_unsent(
   } else {
     zeros(32)
   }
-  let body_json = link_core::encode_structured_message(link_core::StructuredMessage::{
-    kind: link_core::MessageKind::Message,
-    text,
-    agent_label: None,
-  })
+  let body_json = my_words_json(r, text)
   let next_sender_seq = ch.sender_seq + 1L
   let inner = link_core::EnvelopeInner::{
     proto_v: link_core::proto_version,
@@ -5284,16 +5263,11 @@ fn process_one_unsent(
         return ()
       }
       if cur.has_sealed() {
-        let body_json = link_core::encode_structured_message(link_core::StructuredMessage::{
-          kind: link_core::MessageKind::Message,
-          text: cur.body,
-          agent_label: None,
-        })
         post_sealed_unsent(
           r, cid, req_id, by_itself, retries_left,
           cur.sealed_epoch_id, cur.sealed_roster_seq, cur.sealed_tail_seq,
           cur.sealed_sender_tag, cur.client_msg_id, cur.sealed_nonce_b64, cur.sealed_ct_b64,
-          cur.sealed_msg_hash_b64, cur.sealed_sender_seq, cur.sealed_at_ms, body_json, true,
+          cur.sealed_msg_hash_b64, cur.sealed_sender_seq, cur.sealed_at_ms, my_words_json(r, cur.body), true,
         )
         return ()
       }
