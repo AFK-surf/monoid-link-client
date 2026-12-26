@@ -55,6 +55,17 @@ function cells(line) {
   return line.trim().replace(/^\||\|$/g, "").split("|").map(cell => cell.trim());
 }
 
+function tableRule(header, rule) {
+  if (!header.includes("|") || !rule?.includes("|")) return;
+  const parts = cells(rule);
+  if (parts.every(cell => /^:?-{3,}:?$/.test(cell))) return parts;
+}
+
+function alignment(rule) {
+  if (rule.startsWith(":")) return rule.endsWith(":") ? "center" : "left";
+  return rule.endsWith(":") ? "right" : "";
+}
+
 // Only recognize blocks whose entire structure we can display. Unknown
 // syntax, including raw tags, remains text.
 export function markdown(parent, body, copyButton) {
@@ -62,6 +73,7 @@ export function markdown(parent, body, copyButton) {
   let group;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const rule = tableRule(line, lines[i + 1]);
     if (!line.trim()) {
       group = null;
     } else if (line.startsWith("```")) {
@@ -73,14 +85,18 @@ export function markdown(parent, body, copyButton) {
       box.append(copyButton(text));
       add(add(box, "pre"), "code", text);
       group = null;
-    } else if (line.includes("|") && lines[i + 1]?.includes("|") &&
-        cells(lines[i + 1]).every(cell => /^:?-{3,}:?$/.test(cell))) {
+    } else if (rule) {
+      const align = rule.map(alignment);
       const wrap = add(parent, "div");
       wrap.className = "msg-table";
       const table = add(wrap, "table");
       const row = (s, tag) => {
         const tr = add(table, "tr");
-        for (const part of cells(s)) inline(add(tr, tag), part, true);
+        for (const [j, part] of cells(s).entries()) {
+          const cell = add(tr, tag);
+          if (align[j]) cell.style.textAlign = align[j];
+          inline(cell, part, true);
+        }
       };
       row(line, "th");
       i++;
