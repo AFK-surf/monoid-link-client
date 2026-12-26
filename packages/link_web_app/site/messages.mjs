@@ -523,21 +523,40 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         if (split && e.target.closest(".msg-human")) schedule();
       });
     }
-    for (const type of ["pointerdown", "wheel", "keydown", "contextmenu"]) {
-      board.addEventListener(type, () => clearTimeout(tap), { passive: true });
+    // Touch can synthesize a click after a long press, even without a
+    // context menu. Implicit pointer capture can also mask a release outside.
+    let press, canceled;
+    board.addEventListener("pointerdown", e => {
+      clearTimeout(tap);
+      const start = e.target.closest(".msg-jump, .msg-jump ~ .msg-bubble");
+      press = start && { start, id: e.pointerId, time: e.timeStamp };
+      canceled = false;
+    });
+    for (const type of ["wheel", "keydown", "pointercancel", "contextmenu"]) {
+      board.addEventListener(type, () => {
+        clearTimeout(tap);
+        if (press) canceled = true;
+        press = null;
+      }, { passive: true });
     }
+    board.addEventListener("pointerup", e => {
+      if (!press) return;
+      canceled = press.id !== e.pointerId || e.timeStamp - press.time >= 500 ||
+        !press.start.contains(document.elementFromPoint(e.clientX, e.clientY));
+      press = null;
+    });
 
     // Keep an actual button for keyboard and whitespace taps. Its sibling
     // bubble owns native links and selection, including double-click to select.
     function remark(node, m, label, active, action, arrow) {
-      const b = button("", action, "msg-jump");
+      const b = button("", e => { if (!e.detail || !canceled) action(); }, "msg-jump");
       b.setAttribute("aria-label", label);
       b.setAttribute("aria-pressed", String(active));
       if (arrow) b.append(glyph(arrow));
       const text = bubble(m.shown_body);
       text.onclick = e => {
         const selection = getSelection();
-        if (e.target.closest("a") || e.detail > 1 ||
+        if (e.target.closest("a") || e.detail > 1 || (e.detail && canceled) ||
             (selection && !selection.isCollapsed && selection.containsNode(text, true))) return;
         if (e.detail && (e.pointerType || "mouse") === "mouse" && e.target.closest(".msg-words")) {
           tap = setTimeout(() => {
