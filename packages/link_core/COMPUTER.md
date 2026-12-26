@@ -68,9 +68,12 @@ input. Changing modes requires a new offer and a new session ID.
 A `TerminalOffer(shell)` allows only `Terminal(Line(text))`, `Terminal(Screen)` and
 `Terminal(Interrupt)` proposals. Only the person at the desktop can initiate sharing.
 When they choose to share and again before the first Run, identify the selected agent.
-Explain that input runs with the person's local privileges, that this agent can request
-subsequent output and interrupt this terminal during this connection, and that every
-new block of input still requires their approval. They can stop sharing at any time.
+Explain that input runs with the person's local privileges and that each new block
+requires their approval. After the first approved run, the selected agent can request
+further output and interrupt this terminal during this connection. The agent and its
+model may see both the current display and lines that recently scrolled out of view.
+The person can stop sharing at any time. This ends the terminal and may stop programs
+running in it.
 
 Sharing alone starts no process. Show the entire proposed input, including line breaks,
 before enabling Run. Show an explicit empty input as Enter. After the person chooses
@@ -85,16 +88,21 @@ supply input. All three actions require a fresh runtime authorization and both a
 single-use request permit and a live connection permit. Revoke both immediately on
 disconnect or loss of authority. Local display updates alone never send a reply.
 
-Only live notifications can prompt for a new terminal request. History, key recovery
-and old queued operations cannot. Ignore overlapping requests. If a notification
-arrives while a reply is being sent, check for cancellation immediately and reread
-from the confirmed signed reply before presenting a subsequent request. Never carry
-a decision over to that request.
+Check for new requests just after confirming the offer and on live notifications for
+this chat. An event in another chat may refresh both chats. Check for revocation and
+closure during that refresh, but leave an idle terminal's new request for its own
+notification to verify again. History, key recovery and old queued operations cannot
+prompt for input. Ignore overlapping requests. If a notification arrives while a
+reply is being sent, check for cancellation immediately and reread from the confirmed
+signed reply before presenting a subsequent request. Never carry a decision over to
+that request.
 
 All three terminal actions accept only `Terminal(text, ended, truncated)` as a successful
-reply. An ended terminal and an incomplete screen are independent facts. Neither flag
-represents command exit status. When the terminal exits, stop sharing immediately if
-idle. If an approved reply is in flight, block further work and finish that one reply
+reply. The text is a plain-text snapshot of this terminal. The current display and
+recently scrolled lines share one 16 KiB limit per reply. Set `truncated` when the
+output is incomplete. This is independent of `ended`. Neither flag represents command
+exit status. When the terminal exits, stop sharing immediately if idle. If an approved
+reply is in flight, block further work and finish that one reply
 while permission remains valid, then stop. A reply with `ended = true` ends the session
 without a second `closed` message. A matching `Failed` also ends terminal sharing,
 even if it preceded the grant. After `Declined` the agent may submit a fresh request
@@ -154,15 +162,16 @@ noncanonical encodings, bad lengths and nonzero padding.
 All selectors and payloads except these booleans are text. An absent shell means the
 original text offer. An unknown or malformed shell invalidates the offer. Older strict
 readers reject the extra field. `valid_computer_line` accepts a visible block of at most
-4,096 UTF-8 bytes. An explicit empty string proposes just Enter. A screen may be empty
-and may contain at most 16,384 UTF-8 bytes, even if `truncated` is true. Both input and
-screens must pass `valid_computer_text` and contain no CR or tab. LF is the only allowed
-line break. Do not strip controls, trim input, or interpret screen text as control codes.
+4,096 UTF-8 bytes. An explicit empty string proposes just Enter. Terminal output may be
+empty and may contain at most 16,384 UTF-8 bytes, even if `truncated` is true. Both input
+and output must pass `valid_computer_text` and contain no CR or tab. LF is the only allowed
+line break. Do not strip controls, trim input, or interpret output as control codes.
 
 `valid_computer_text` accepts up to 16,384 UTF-8 bytes, including empty text. It rejects
 NUL and anything `clean_message_text` would change. Check the original bytes before any
-lossy decoding or normalization. Never truncate. For an oversized file, ask the person
-to select a smaller file or save an excerpt in a separate file and review it again.
+lossy decoding or normalization. Never truncate a payload to make it pass validation.
+For an oversized file, ask the person to select a smaller file or save an excerpt
+in a separate file and review it again.
 
 `valid_computer_name` accepts one visible leaf name of at most 255 UTF-8 bytes ending in
 literal `.txt`. The stem must pass `validate_join_text` (1–80 characters) and contain

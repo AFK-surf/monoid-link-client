@@ -17,6 +17,7 @@ struct ComputerProof {
 #derive(Eq)
 enum TerminalRead {
   Passive
+  Incidental
   Live
   DuringSend
   AfterReceipt
@@ -42,7 +43,7 @@ fn ComputerSlot::awaiting_notice(self : ComputerSlot, s : ComputerSession) -> Bo
 
 fn ComputerFeed::watch(
   self : ComputerFeed, command~ : Option[link_ui::ComputerCmd] = None, live~ : Bool = false, notification~ : String = "",
-  receipt~ : Option[ComputerSession] = None,
+  receipt~ : Option[ComputerSession] = None, ws_refresh~ : Bool = false,
 ) -> Option[ComputerWatch] {
   if !self.desk.enabled { return None }
   let mut found : Option[(ComputerTarget, Option[ComputerSession], Bool)] = None
@@ -76,6 +77,8 @@ fn ComputerFeed::watch(
         } else if t.shell is Some(_) && command is None {
           if slot.pending is None && (live || notification != "") {
             terminal_read = .Live
+          } else if slot.pending is None && ws_refresh {
+            terminal_read = .Incidental
           } else if notification != "" && slot.pending is Some(p) && p.step == .Sending {
             // Serialize the notice with confirm. If confirm won, the live
             // branch above already starts at the new signed boundary.
@@ -93,8 +96,8 @@ fn ComputerFeed::watch(
   }
 }
 
-fn computer_watch(feed : Option[ComputerFeed]) -> Option[ComputerWatch] {
-  match feed { Some(f) => f.watch(); None => None }
+fn computer_watch(feed : Option[ComputerFeed], ws_refresh~ : Bool = false) -> Option[ComputerWatch] {
+  match feed { Some(f) => f.watch(ws_refresh=ws_refresh); None => None }
 }
 
 fn computer_fetch_stop(fault : FetchOpError) -> link_ui::ComputerStop {
@@ -265,9 +268,8 @@ fn computer_kind(action : link_core::ComputerAction) -> link_core::ComputerActio
   }
 }
 
-fn ComputerSlot::accepts(self : ComputerSlot, action : link_core::ComputerAction, t : ComputerTarget, terminal_requests : Bool) -> Bool {
+fn ComputerSlot::accepts(self : ComputerSlot, action : link_core::ComputerAction, t : ComputerTarget) -> Bool {
   if t.shell is None { return !(action is .Terminal(_)) }
-  if !terminal_requests { return false }
   match action {
     .Terminal(.Line(_)) => true
     .Terminal(.Screen) | .Terminal(.Interrupt) => self.terminal_live
@@ -313,33 +315,40 @@ fn ComputerBatch::deliver(self : ComputerBatch, world : World, session : Compute
       // Do not spend its next request id or advance past it. The POST's
       // own recheck (resume) still consumes everything before the reply.
       // Passive reads and backfills cannot consume the pending notice.
-      let deferred = w.terminal_read == .DuringSend ||
+      let mut deferred = w.terminal_read == .DuringSend ||
         (w.terminal_read == .AfterReceipt && !slot.awaiting_notice(session)) ||
         (slot.terminal_dirty && w.resume is None && !terminal_requests)
-      if !deferred {
-        if terminal_requests { slot.terminal_dirty = false }
-        slot.session = Some(ComputerSession::{ ..live, point: self.point })
-      }
       let mut asked : Option[link_ui::ComputerEv] = None
       for row in rows {
         if row.0 <= live.point.seq || str_in_array(slot.messages, row.1) { continue }
         if deferred && !(row.2.item is .Closed) { continue }
-        slot.messages.push(row.1)
         match row.2.item {
           link_core::ComputerItem::Closed => {
             (w.feed.emit)(slot.stop(link_ui::ComputerStop::Unavailable))
             return ()
           }
-          link_core::ComputerItem::Request(id, action) => {
-            if str_in_array(slot.requests, id) { continue }
+          link_core::ComputerItem::Request(id, action) if !str_in_array(slot.requests, id) => {
+            let eligible = slot.pending is None && slot.accepts(action, t)
+            // A different WS event can refresh all chats before channel_dirty
+            // arrives here. Leave this request and the verified point for our
+            // own notice. Still honor a subsequent Closed in the same batch.
+            if eligible && w.terminal_read == .Incidental && !self.backfill {
+              deferred = true
+              continue
+            }
             slot.requests.push(id)
-            if slot.pending is None && slot.accepts(action, t, terminal_requests) {
+            if eligible && (t.shell is None || terminal_requests) {
               slot.pending = Some(ComputerPending::{ id, action: computer_kind(action), step: ComputerStep::Asked, permit: None, sealed: "" })
               asked = Some(link_ui::ComputerEv::Asked(t.generation, id, action))
             }
           }
           _ => ()
         }
+        slot.messages.push(row.1)
+      }
+      if !deferred {
+        if terminal_requests { slot.terminal_dirty = false }
+        slot.session = Some(ComputerSession::{ ..live, point: self.point })
       }
       if asked is Some(ev) { (w.feed.emit)(link_ui::Ev::Computer(ev)) }
     })
