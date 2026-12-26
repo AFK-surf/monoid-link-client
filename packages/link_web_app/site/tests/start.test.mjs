@@ -34,7 +34,7 @@ test("the editor is ready before the example, and a returning chat skips it", as
   assert.deepEqual(await read('[editor.value, shown("intro")]'), ["K", false]);
   await read(`editor.value = "";
     chat.receive({t:"HydrateChannel",a:[{channel_id:"a", peer_user_id:"other", peer_display_name:"Lin",
-      waits:false, people:[], can_send:true, over:{t:"GoesOn"}}]});
+      waits:false, people:[], can_send:true, may_leave:true, over:{t:"GoesOn"}}]});
     chat.receive({t:"GoOnWith",a:["a"]});
     chat.ready()`);
   await frame();

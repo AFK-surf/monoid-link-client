@@ -415,7 +415,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     label(byId("history"), mobile.matches ? w.back : w.history);
     badge.hidden = !state.activity.size;
     byId("new-chat").hidden = !history || r === state.fresh;
-    byId("more").hidden = !r.channel || !history;
+    byId("more").hidden = !history || !hasOptions(r);
     split.hidden = mobile.matches || !dual;
     if (canSplit) split.setAttribute("aria-pressed", String(r.sides));
     else split.removeAttribute("aria-pressed");
@@ -423,6 +423,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     const canBrowse = mobile.matches ? r.humans > 0 : dual && !wide.matches;
     if (!canBrowse) state.people?.close();
     showAgents(r, mine, theirs);
+    state.updateOptions?.();
     // In the expanded layout the person and their dot already head the side column.
     title.hidden = !r.id || waiting(r) || (canSplit && r.sides && !!links.length);
     setText(title.firstElementChild, peer);
@@ -488,7 +489,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
       || (reconnecting && w.reconnecting) || (away && w.away)
       || guide;
     const action = ended(r) ? null : r.undone ? button(w.retry, () => command("GoOn", r.id))
-      : away && writable(r) && (!away.number || away.call_back) ? button(w.recall, () => recall(r, away.link_id)) : null;
+      : away && canRecall(r, away) ? button(w.recall, () => recall(r, away.link_id)) : null;
     area.hidden = !text && !action;
     const key = [r.id, text, action?.textContent, away?.link_id].join("\n");
     if (state.help !== key) {
@@ -498,12 +499,16 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     }
   }
 
+  function canRecall(r, link) {
+    return state.mode === "ready" && !state.clearing && r === state.current && !disconnected() && writable(r) &&
+      link?.owner_is_me && !link.is_app_link && link.visible !== false && link.state === "Connected" &&
+      r.aiNow.get(link.link_id) === "Away" && (!link.number || !!link.call_back);
+  }
+
   async function recall(r, id) {
     const current = r.links.get(id);
-    if (state.mode !== "ready" || disconnected() || r !== state.current || !writable(r) ||
-        !current?.owner_is_me || current.state !== "Connected" || r.aiNow.get(id) !== "Away") return;
+    if (!canRecall(r, current)) return;
     if (!current.number) return want(true);
-    if (!current.call_back) return;
     const ok = await copy(current.call_back).catch(() => false);
     if (state.mode === "ready" && r === state.current) tell(ok ? w.copied : w.copyFailed);
   }
@@ -535,6 +540,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     if (state.traversing) state.traversing = false;
     else if (mobile.matches && !state.clearing) {
       if (state.people?.open) state.people.close();
+      else if (dialog.open && layer === 1 && byId("menu-back")) byId("menu-back").click();
       else if (dialog.open) closePanel();
       if (layer === 0 && !byId("history").hidden) showList();
       else if (layer === 1 && list.open) list.close();
@@ -601,6 +607,8 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   function panel(title, ...children) {
     state.clip = null;
     state.people?.close();
+    state.updateOptions = null;
+    byId("menu-back")?.remove();
     dialog.className = "";
     byId("dialog-title").removeAttribute("aria-label");
     setText(byId("dialog-title"), title);
@@ -613,7 +621,9 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     state.joining = false;
     state.preview = 0;
     state.from = state.into = state.linkError = state.paste = state.enter = null;
+    state.updateOptions = null;
     dialog.close();
+    byId("menu-back")?.remove();
     body.replaceChildren();
   }
 
@@ -624,21 +634,87 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   }
 
   function confirm(title, name, detail, yes, action) {
+    const options = dialog.classList.contains("options");
     const choices = element("div", "", "choices");
     choices.append(button(yes, action, "danger"), button(w.cancel, dismiss));
     panel(title, element("strong", name), element("p", detail), choices);
+    if (options) dialog.className = "confirm";
     choices.lastChild.focus();
   }
 
-  function menu() {
+  // Reuse the header's Invar chevron and the icon next to the AI invitation.
+  function menuIcon(d) {
+    const svg = byId("history").querySelector("svg + svg").cloneNode(true);
+    if (d) svg.firstElementChild.setAttribute("d", d);
+    return svg;
+  }
+
+  function memberVisible(r, link) {
+    return link && !link.is_app_link && link.visible !== false &&
+      link.state !== "DisconnectedBlinded" && (link.may_remove || (!ended(r) && link.state === "Connected"));
+  }
+
+  function hasOptions(r) {
+    if (!r.channel) return false;
+    if (r.channel.may_remove || r.channel.may_leave || (mobile.matches && r.humans) || r.folded) return true;
+    for (const link of r.links.values()) if (memberVisible(r, link)) return true;
+    // For a read-only chat, folding may be all that's left. Don't scan its
+    // history again on every draw while the keyboard or activity changes.
+    if (r.optionsRevision !== r.revision || r.optionsLength !== r.messages.length) {
+      r.optionsRevision = r.revision;
+      r.optionsLength = r.messages.length;
+      r.hasFold = canFold(r);
+    }
+    return r.hasFold;
+  }
+
+  function menu(focusId) {
     const r = state.current;
-    const buttons = [];
+    const buttons = [], updates = [];
+    let focus;
+    const links = [...r.links.values()].filter(l => memberVisible(r, l));
+    // Keep the same order as the two sides in the header.
+    for (const link of links.sort((a, b) => Number(a.owner_is_me) - Number(b.owner_is_me))) {
+      const row = button("", () => manage(r, link, row), "member");
+      const icon = element("span", "", "avatar");
+      const dot = element("i", "", "online");
+      dot.setAttribute("role", "img");
+      dot.setAttribute("aria-label", w.recentlyActive);
+      icon.append(ai.querySelector(".bot").cloneNode(true), dot);
+      const info = element("span", "", "identity");
+      const product = element("small");
+      const owner = element("bdi", agentName(link));
+      info.append(owner, product);
+      const note = element("small");
+      row.append(icon, info, note, menuIcon());
+      if (link.link_id === focusId) focus = row;
+      // Presence and permissions can change under a finger. Keep these rows
+      // in place until the menu closes. Never retarget one to another link.
+      updates.push(() => {
+        const now = r.links.get(link.link_id);
+        const here = memberVisible(r, now);
+        const active = here && !ended(r) && now.state === "Connected" && !disconnected() && r.aiNow.get(link.link_id);
+        dot.hidden = active !== "Listens" && active !== "Works";
+        row.disabled = !here || !now.may_remove || now.state !== link.state || now.owner_is_me !== link.owner_is_me;
+        row.lastElementChild.hidden = row.disabled;
+        setText(owner, here ? agentName(now) : agentName(link));
+        const app = here && now.agent_label;
+        setText(product, app && app !== "AI" && app !== owner.textContent ? app : "");
+        setText(note, !here ? w.gone : active === "Away" ? w.inactive : now.state !== "Connected" ? now.state_text || w.pending : "");
+      });
+      buttons.push(row);
+    }
+    const people = buttons.length;
     if (mobile.matches && r.humans) {
-      buttons.push(button(w.showBoth, () => {
+      const show = button(w.showBoth, () => {
         // Replace the menu in the same history entry so Back returns to the chat.
         closePanel();
         showPeople();
-      }));
+      }, "next");
+      show.id = "show-people";
+      show.prepend(split.querySelector("svg").cloneNode(true));
+      show.append(menuIcon());
+      buttons.push(show);
     }
     if (r.folded || canFold(r)) {
       const collapse = !r.folded;
@@ -648,45 +724,83 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
         dismiss();
       });
       fold.id = "fold-ai";
+      fold.prepend(menuIcon(collapse ? "M7.35 4.26L12 8.9L16.65 4.26M7.35 19.74L12 15.1L16.65 19.74" : "M7.35 8.52L12 3.87L16.65 8.52M7.35 15.48L12 20.13L16.65 15.48"));
       buttons.push(fold);
     }
-    buttons.push(button(state.name || w.me, profile));
-    if (r.channel) {
-      const act = (t, ...args) => {
-        if (state.current === r && !state.clearing) command(t, r.id, ...args);
-        dismiss();
-      };
-      for (const link of r.links.values()) {
-        if (!link.may_remove) continue;
-        const who = agentName(link);
-        const product = link.agent_label;
-        const name = product && product !== "AI" && product !== who ? who + " · " + product : who;
-        const disconnect = replace => {
-          const current = r.links.get(link.link_id);
-          if (!current?.may_remove || current.state !== link.state) return dismiss();
-          if (replace) r.replacing = link.link_id;
-          act("DisconnectLink", link.link_id);
-        };
-        if (link.owner_is_me && link.state === "Connected") {
-          buttons.push(button(w.change, () => confirm(w.change, name, w.removeAI, w.change, () => disconnect(true))));
-        }
-        buttons.push(button(w.removeNamed.replace("{}", () => who), () =>
-          confirm(w.removeWhat, name, w.removeAI, w.remove, () => disconnect(false)), "danger"));
-      }
-      if (r.channel.may_remove) {
-        const id = r.channel.peer_user_id;
-        buttons.push(button(w.end, () => confirm(w.confirmEnd, peerName(r, w), w.removePerson, w.end, () => {
-          if (r.channel.may_remove && r.channel.peer_user_id === id) act("RemovePerson", id);
-          else dismiss();
-        }), "danger"));
-      }
-      if (r.channel.may_leave) buttons.push(button(w.leaveChat, () =>
-        confirm(w.confirmLeave, roomName(r, w), w.leaveDetail, w.leave, () => {
-          if (r.channel.may_leave) act("LeaveChat");
-          else dismiss();
-        }), "danger"));
+    if (people && buttons.length > people) buttons[people].classList.add("separate");
+    if (r.channel?.may_remove || r.channel?.may_leave) {
+      const id = r.channel.peer_user_id, end = r.channel.may_remove;
+      // An expired invitation may still be left, as indicated by the runtime.
+      const allowed = () => state.current === r && !state.clearing &&
+        (end ? r.channel.may_remove && id === r.channel.peer_user_id : r.channel.may_leave);
+      const exit = button(end ? w.end : w.leaveChat, () => {
+        if (!allowed()) return dismiss();
+        confirm(end ? w.confirmEnd : w.confirmLeave, end ? peerName(r, w) : roomName(r, w),
+          end ? w.removePerson : w.leaveDetail, end ? w.end : w.leave, () => {
+            if (allowed()) {
+              if (end) command("RemovePerson", r.id, id);
+              else command("LeaveChat", r.id);
+            }
+            dismiss();
+          });
+      }, "exit");
+      exit.prepend(menuIcon("M9.32 2.42H5.87A3.443 3.443 0 0 0 2.42 5.87V18.13A3.443 3.443 0 0 0 5.87 21.58H9.32M7.78 12H20.2M16.98 7.4L21.58 12L16.98 16.6"));
+      updates.push(() => { exit.disabled = !allowed(); });
+      buttons.push(exit);
     }
-    panel(w.more, ...buttons);
+    if (!buttons.length) return dismiss();
+    const peer = peerName(r, w);
+    panel(peer !== w.peer ? w.chatWith.replace("{}", () => peer) : w.details, ...buttons);
+    dialog.className = "options";
+    dialog.scrollTop = 0;
+    state.updateOptions = () => { for (const update of updates) update(); };
+    state.updateOptions();
+    if (focusId) (focus && !focus.disabled ? focus : byId("dialog-close")).focus();
+  }
+
+  function manage(r, link, row) {
+    const current = () => r.links.get(link.link_id);
+    const allowed = () => {
+      const now = current();
+      return state.current === r && !state.clearing && memberVisible(r, now) && now.may_remove &&
+        now.owner_is_me === link.owner_is_me && now.state === link.state;
+    };
+    if (!allowed()) return menu(link.link_id);
+    const who = agentName(current()), product = current().agent_label;
+    const name = product && product !== "AI" && product !== who ? who + " · " + product : who;
+    function ask(change) {
+      if (!allowed()) return menu(link.link_id);
+      confirm(change ? w.change : w.removeWhat, name, w.removeAI, change ? w.change : w.remove, () => {
+        if (allowed()) {
+          if (change) r.replacing = link.link_id;
+          command("DisconnectLink", r.id, link.link_id);
+        }
+        dismiss();
+      });
+    }
+    const actions = [];
+    const call = canRecall(r, current()) && button(w.recall, () => {
+      if (!allowed() || !canRecall(r, current())) return menu(link.link_id);
+      dismiss();
+      recall(r, link.link_id);
+    });
+    if (call) actions.push(call);
+    if (link.owner_is_me && link.state === "Connected") actions.push(button(w.change, () => ask(true)));
+    actions.push(button(w.removeNamed.replace("{}", () => who), () => ask(false), "danger"));
+    // On wide screens the header takes the clicked row's place so a second
+    // press at the same point can't select Remove.
+    dialog.style.setProperty("--member-top", row.getBoundingClientRect().top + "px");
+    panel(name, ...actions);
+    dialog.className = "options managing";
+    const back = button("", () => menu(link.link_id), "tool");
+    back.id = "menu-back";
+    label(back, w.back);
+    back.append(menuIcon());
+    byId("dialog-title").before(back);
+    state.updateOptions = () => {
+      for (const action of actions) action.disabled = !allowed() || (action === call && !canRecall(r, current()));
+    };
+    back.focus();
   }
 
   function profile() {
@@ -1094,10 +1208,14 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   byId("rooms").onpointerup = byId("rooms").onpointercancel = schedule;
   byId("new-chat").onclick = byId("list-new").onclick = () => select(state.fresh);
   byId("brand").onclick = byId("profile").onclick = profile;
-  byId("more").onclick = menu;
+  byId("more").onclick = () => menu();
   byId("list-close").onclick = () => { list.close(); draw(); };
   byId("dialog-close").onclick = dismiss;
-  dialog.oncancel = e => { e.preventDefault(); dismiss(); };
+  dialog.oncancel = e => {
+    e.preventDefault();
+    if (byId("menu-back")) byId("menu-back").click();
+    else dismiss();
+  };
   list.oncancel = e => { e.preventDefault(); select(state.current); };
   for (const node of [dialog, list]) {
     node.onclick = e => {

@@ -332,7 +332,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
 });
 
 test("native chat: AI activity and permissions", { timeout: 60000 }, async t => {
-  const { read, frame, tap, type, cdp, enter, commands, visible, run,
+  const { read, frame, tap, type, cdp, enter, key, back, commands, visible, run,
     event, emit, say, mount, resume, speech, firstMessage } = await chat(t);
 
   const status = () => read("document.querySelector('#chat-agents')?.innerText || ''");
@@ -542,23 +542,70 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       await resume();
       await emit("HydrateLink", { ...theirAI, may_remove: true, agent_label: "Claude" });
       await emit("HydrateLink", { ...myAI, may_remove: true });
-      const removals = "#dialog-body > button.danger";
+      await emit("ChatHere", "old", ["peer"], [["R", "Away"], ["L", "Listens"]]);
+      const theirs = "#dialog-body .member:first-child", mine = "#dialog-body .member:nth-child(2)";
       await tap("#more");
-      assert.deepEqual(await read(`[...document.querySelectorAll("${removals}")].slice(0, 2).map(b => b.textContent)`),
-        ["移出Maya的 AI", "移出我的 AI"]);
-      await tap(removals);
+      assert(!await visible("#dialog-body .danger"), "open chat details before showing destructive actions");
+      assert.deepEqual(await read(`[...document.querySelectorAll("#dialog-body .member")].map(b =>
+        [b.querySelector("bdi").textContent, b.querySelector("small").textContent, b.querySelector(".online").hidden])`),
+        [["Maya的 AI", "Claude", true], ["我的 AI", "Claude", false]]);
+      assert.match(await read(`document.querySelector("${theirs}").textContent`), /没在看聊天/);
+      await tap(theirs);
+      assert.deepEqual(await read('[...document.querySelectorAll("#dialog-body button")].map(b => b.textContent)'),
+        ["移出Maya的 AI"]);
+      if (width === 390) await back();
+      else await key("Escape", 27);
+      assert(await read(`document.activeElement.matches("${theirs}")`));
+      await tap(theirs);
+      await tap("#dialog-body .danger");
       assert.equal(await read("document.querySelector('#dialog-body strong').textContent"), "Maya的 AI · Claude");
       assert.equal(await read("document.activeElement.textContent"), "取消");
       await enter();
       assert.deepEqual(await commands("DisconnectLink"), []);
       await emit("HydrateLink", { ...theirAI, may_remove: true, label: "我的 AI", owner: "我" });
       await tap("#more");
-      assert.equal(await read(`document.querySelector("${removals}").textContent`), "移出对方的 AI");
-      await tap(removals + ":nth-child(2 of .danger)");
+      await tap(theirs);
+      assert.equal(await read('document.querySelector("#dialog-body .danger").textContent'), "移出对方的 AI");
+      await tap("#menu-back");
+      assert(await read(`document.activeElement.matches("${theirs}")`));
+      await tap(mine);
+      assert.equal(await read('document.querySelector("#dialog-body .danger").textContent'), "移出我的 AI");
+      await tap("#dialog-body .danger");
       assert.equal(await read("document.querySelector('#dialog-body strong').textContent"), "我的 AI · Claude");
       await tap(".choices .danger");
       assert.deepEqual(await commands("DisconnectLink"), [["old", "L"]]);
     }
+  });
+
+  await t.test("a late absence or loss of permission cannot retarget a press", async () => {
+    await mount({ width: 390 });
+    await resume();
+    await emit("HydrateLink", { ...myAI, may_remove: true });
+    await emit("HydrateLink", theirAI);
+    await emit("HydrateLink", { ...myAI, link_id: "hidden", visible: false, may_remove: true });
+    await emit("HydrateLink", { ...myAI, link_id: "app", is_app_link: true, may_remove: true });
+    await say("1", 0);
+    await tap("#more");
+    const mine = "#dialog-body .member:nth-child(2)";
+    assert.deepEqual(await read('[...document.querySelectorAll(".member")].map(b => b.disabled)'), [true, false]);
+    await emit("ChatHere", "old", [], [["L", "Works"]]);
+    assert(await read(`!document.querySelector("${mine} i").hidden`));
+    await tap(mine, () => emit("LinkDisconnected", "old", "L"));
+    assert(await visible("#show-people"));
+    assert(await read(`document.querySelector("${mine}").disabled`));
+    assert.deepEqual(await commands("DisconnectLink"), []);
+    await tap("#dialog-close");
+    await tap("#more");
+    assert.deepEqual(await read('[...document.querySelectorAll(".member bdi")].map(b => b.textContent)'), ["Maya的 AI"]);
+    await tap("#dialog-body .exit");
+    assert.equal(await read("document.activeElement.textContent"), "取消");
+    await enter();
+    assert.deepEqual(await commands("RemovePerson"), []);
+    await tap("#more");
+    await tap("#dialog-body .exit");
+    await emit("HydrateChannel", { ...channel("old", "peer"), may_remove: false });
+    await tap(".choices .danger");
+    assert.deepEqual(await commands("RemovePerson"), []);
   });
 
   await t.test("reconnection and revoked permission while confirming an AI change", async () => {
@@ -578,11 +625,40 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     await tap("#chat-help button");
     assert.deepEqual(await read("copied"), ["updated"]);
     await tap("#more");
-    await tap("#dialog-body button:nth-of-type(2)");
+    await tap("#dialog-body .member");
+    assert.equal(await read("document.querySelector('#dialog-body button').textContent"), "叫它回来");
+    await emit("HydrateLink", { ...link, call_back: "latest" });
+    await tap("#dialog-body button:first-child");
+    assert.deepEqual(await read("copied"), ["updated", "latest"]);
+    assert(!await visible("#chat-dialog"));
+    await tap("#more");
+    await tap("#dialog-body .member");
+    await emit("ChatHere", "old", ["peer"], [["L", "Listens"]]);
+    assert(await read('document.querySelector("#dialog-body button").disabled'));
+    await tap("#dialog-body button:nth-child(2)");
     await emit("HydrateLink", { ...link, may_remove: false });
     await tap(".choices .danger");
     assert.deepEqual(await commands("DisconnectLink"), []);
     assert(!await visible("#chat-dialog"));
+    assert.deepEqual(await read("copied"), ["updated", "latest"]);
+  });
+
+  await t.test("an expired invitation still permits leaving when the room allows it", async () => {
+    await mount({ width: 390 });
+    await resume();
+    const expired = { ...channel("old"), can_send: false, over: { t: "LinkRanOut" } };
+    await emit("HydrateChannel", expired);
+    await tap("#more");
+    await tap("#dialog-body .exit");
+    assert.equal(await read("document.activeElement.textContent"), "取消");
+    await enter();
+    assert.deepEqual(await commands("LeaveChat"), []);
+    await tap("#more");
+    await tap("#dialog-body .exit");
+    await tap(".choices .danger");
+    assert.deepEqual(await commands("LeaveChat"), [["old"]]);
+    await emit("HydrateChannel", { ...expired, may_leave: false, over: { t: "ILeft" } });
+    assert(!await visible("#more"), "no empty menu");
   });
 
   await t.test("only Pion authorizes clearing after a failure", async () => {
@@ -708,6 +784,18 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
     await tap("#fold-ai");
     await tap("#more");
     assert(!await visible("#fold-ai"), "there is no longer anything to expand");
+  });
+
+  await t.test("late replies can make a read-only chat foldable", async () => {
+    await mount({ width: 1280 });
+    await resume();
+    await emit("HydrateChannel", { ...channel("old", "peer"), may_remove: false,
+      can_send: false, over: { t: "Over" } });
+    await say("1", 0, true);
+    assert(!await visible("#more"));
+    await say("2", 1, true);
+    await tap("#more");
+    assert(await visible("#fold-ai"));
   });
 
   await t.test("two chats keep independent reading positions across switches and a new draft", async () => {
