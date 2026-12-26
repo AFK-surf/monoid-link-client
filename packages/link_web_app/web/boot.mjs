@@ -880,6 +880,30 @@ function sayNews(n) {
   D.title = n > 0 ? `(${n}) monoid.link` : "monoid.link";
 }
 
+// Whether somebody looks at the page: it is in front, and was touched not long ago. The others in the chat that is up are
+// told. (A window left open on a desk all day is nobody.)
+const LEFT_ALONE_MS = 300000;
+let touchedAt = Date.now();
+let lookedAt = null;
+let aloneTimer = 0;
+function sayLookedAt() {
+  if (!tabOwned || bootStoreFailed || !runtimeBootReady) return;
+  clearTimeout(aloneTimer);
+  const left = touchedAt + LEFT_ALONE_MS - Date.now();
+  const on = D.visibilityState !== "hidden" && left > 0;
+  if (on) aloneTimer = setTimeout(sayLookedAt, left);
+  if (on === lookedAt) return;
+  lookedAt = on;
+  postBridge({ t: "here", on });
+}
+function touched() {
+  touchedAt = Date.now();
+  if (!lookedAt) sayLookedAt();
+}
+for (const kind of ["pointerdown", "pointermove", "keydown", "wheel", "touchstart", "focus"]) {
+  Y.addEventListener(kind, touched, { capture: true, passive: true });
+}
+
 // Wake WS immediately on mobile unlock / return to tab / reconnect.
 let wasHidden = D.visibilityState === "hidden";
 function wakeRealtime() {
@@ -889,14 +913,18 @@ function wakeRealtime() {
 D.addEventListener("visibilitychange", () => {
   if (D.visibilityState === "hidden") {
     wasHidden = true;
+    sayLookedAt();
   } else if (wasHidden) {
     wasHidden = false;
     if (news > 0) sayNews(0);
+    touched();
     wakeRealtime();
   }
 });
 Y.addEventListener("pageshow", (e) => {
-  if (e.persisted) wakeRealtime();
+  if (!e.persisted) return;
+  touched();
+  wakeRealtime();
 });
 Y.addEventListener("online", wakeRealtime);
 Y.addEventListener("hashchange", () => {
@@ -1180,6 +1208,7 @@ function handleWebOp(kind, arg) {
     bootLinkPending = false;
     bootLinkTimedOut = false;
     runtimeBootReady = true;
+    sayLookedAt();
     maybeHideBoot();
   }
 }

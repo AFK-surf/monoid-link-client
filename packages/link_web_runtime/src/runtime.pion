@@ -48,14 +48,25 @@ struct WebRuntime {
   mut ws_open : Bool
   mut ws_connecting : Bool
   mut ws_authed : Bool
+  /// A ping, or a try to connect, is out, and its answer is waited for (`ws_pong_timeout`).
   mut ws_ping_awaiting_pong : Bool
   mut ws_auth_refresh_attempted : Bool
   mut ws_close_pending_refresh : Bool
   mut ws_id : Int
   ws_ping_interval_ms : Int
   ws_pong_timeout_ms : Int
+  ws_open_timeout_ms : Int
   ws_wake_pong_timeout_ms : Int
+  /// The chats this connection stands for with the server.
   mut ws_subscribed : Array[String]
+  /// Somebody looks at the page: it is in front, and was touched not long ago.
+  mut looked_at : Bool
+  /// The chat the server was told last that somebody looks at (`""`: none), and when that was. A connection begins with none.
+  mut here_said : String
+  mut here_said_ms : Int64
+  /// Who has each chat open, and what its AIs are at, as it was told last, and the chats this connection was told of.
+  here : Map[String, HereTold]
+  mut here_anew : Array[String]
   mut ws_retry_attempt : Int
   mut admit_retry_attempt : Int
   mut store_corrupt : Bool
@@ -204,6 +215,10 @@ fn clear_state_and_reset(r : WebRuntime, notify_ui_on_ok : Bool) -> Unit {
   r.untold.clear()
   r.told_changes.clear()
   r.changes_by.clear()
+  r.here.clear()
+  r.here_anew = []
+  r.here_said = ""
+  r.here_said_ms = 0L
   r.pending_boot_cmds.clear()
   web_op("store_clear", "")
 }
@@ -813,7 +828,8 @@ fn reset_ws_liveness(r : WebRuntime) -> Unit {
   web_op("ws_pong_cancel", "")
 }
 
-fn force_ws_reconnect(r : WebRuntime) -> Unit {
+/// Lets go of the connection there is, or of the try for one.
+fn drop_ws(r : WebRuntime) -> Unit {
   reset_ws_liveness(r)
   if r.ws_open || r.ws_connecting {
     let old_id = r.ws_id
@@ -824,6 +840,10 @@ fn force_ws_reconnect(r : WebRuntime) -> Unit {
     r.ws_subscribed = []
   }
   (r.emit)(link_ui::Ev::WsConnectionState(false))
+}
+
+fn force_ws_reconnect(r : WebRuntime) -> Unit {
+  drop_ws(r)
   if !r.tab_locked && !r.store_corrupt && r.state.session_token != "" {
     web_op("ws_retry_cancel", "")
     r.ws_retry_attempt = 0
@@ -836,20 +856,77 @@ fn send_ws_ping(r : WebRuntime, pong_timeout_ms : Int) -> Unit {
     return ()
   }
   web_op("ws_ping_stop", "")
-  let frame = build_ws_ping_frame(web_wall_ms())
-  let rc = hostapi::ws_send_text(r.ws_id, frame)
+  let (now_ms, here) = (web_wall_ms(), looks_at(r))
+  let rc = hostapi::ws_send_text(r.ws_id, build_ws_ping_frame(now_ms, here))
   if rc != 1 {
     force_ws_reconnect(r)
+    return ()
+  }
+  if here != r.here_said {
+    r.here_said = here
+    r.here_said_ms = now_ms
+  }
+  // (nobody waits for the answer to this one: the next asks again, should it be lost)
+  if pong_timeout_ms <= 0 {
+    web_op("ws_ping_arm_next", r.ws_ping_interval_ms.to_string())
     return ()
   }
   r.ws_ping_awaiting_pong = true
   web_op("ws_pong_wait", pong_timeout_ms.to_string())
 }
 
-/// Till the next ping: sooner while a chat could not be read, as it is read again with it.
+/// The chat somebody looks at now (`""`: none), as the others in it are told.
+fn looks_at(r : WebRuntime) -> String {
+  match r.state.chat_up {
+    Some(id) if r.looked_at && has_str(r.ws_subscribed, id) => match r.state.find_channel(id) {
+      Some(ch) if !ch.over => id
+      _ => ""
+    }
+    _ => ""
+  }
+}
+
+/// Tells the server at once where somebody is now, if that changed.
+fn say_where(r : WebRuntime) -> Unit {
+  if !r.ws_open || !r.ws_authed { return () }
+  match here_due_ms(looks_at(r), r.here_said, r.here_said_ms, web_wall_ms()) {
+    // (a page nobody sees may be stopped before the answer comes: that is no broken connection)
+    Some(0L) => send_ws_ping(r, if r.looked_at { r.ws_pong_timeout_ms } else { 0 })
+    Some(later) => web_op("ws_ping_arm_next", later.to_string())
+    None => ()
+  }
+}
+
+/// The server says of the chat `cid` who has it open, and what its AIs are at.
+fn take_here(r : WebRuntime, cid : String, told : json::Json) -> Unit {
+  let now = here_told(told, r.state.user_id)
+  if r.here.get(cid) is Some(was) && now.at_ms < was.at_ms { return () }
+  r.here.set(cid, now)
+  if !has_str(r.here_anew, cid) { r.here_anew.push(cid) }
+  (r.emit)(link_ui::Ev::ChatHere(cid, now.people, now.ais))
+  // (told before this chat was one of the connection's, it is not taken)
+  if !now.with_me && r.here_said == cid {
+    r.here_said = ""
+    say_where(r)
+  }
+}
+
+/// Of every chat this connection was not told of nothing is known any more.
+fn forget_here(r : WebRuntime) -> Unit {
+  for ch in r.state.channels {
+    if !has_str(r.here_anew, ch.channel_id) && r.here.get(ch.channel_id) is Some(was) && (was.people.length() > 0 || was.ais.length() > 0) {
+      r.here.set(ch.channel_id, HereTold::{ at_ms: was.at_ms, people: [], ais: [], with_me: false })
+      (r.emit)(link_ui::Ev::ChatHere(ch.channel_id, [], []))
+    }
+  }
+}
+
+/// Till the next ping: sooner while a chat could not be read, as it is read again with it, and where somebody went on since
+/// the last one.
 fn next_ping_ms(r : WebRuntime) -> Int {
   let again = build_ws_backoff_ms(r.failed_sync_tries)
-  if r.failed_syncs.length() > 0 && again < r.ws_ping_interval_ms { again } else { r.ws_ping_interval_ms }
+  let next = if r.failed_syncs.length() > 0 && again < r.ws_ping_interval_ms { again } else { r.ws_ping_interval_ms }
+  ping_in_ms(next, here_due_ms(looks_at(r), r.here_said, r.here_said_ms, web_wall_ms()))
 }
 
 /// Those that fail again come back into `failed_syncs`.
@@ -873,8 +950,10 @@ fn connect_ws(r : WebRuntime) -> Unit {
     return ()
   }
   if r.ws_open {
-    let frame = link_ui::build_ws_subscribe_frame(ws_channel_ids(r))
-    let _ = hostapi::ws_send_text(r.ws_id, frame)
+    let ids = ws_channel_ids(r)
+    let _ = hostapi::ws_send_text(r.ws_id, link_ui::build_ws_subscribe_frame(ids))
+    r.ws_subscribed = ids
+    say_where(r)
     return ()
   }
   if r.ws_connecting {
@@ -884,12 +963,26 @@ fn connect_ws(r : WebRuntime) -> Unit {
   let rc = hostapi::ws_open(r.ws_id, r.ws_url)
   if rc != 1 {
     r.ws_connecting = false
+    return ()
   }
+  wait_for_ws(r)
+}
+
+/// Waits so long for a try to come through, and no longer. (Begun as the network went away, on a phone that was locked, it can
+/// hang for minutes without a word.)
+fn wait_for_ws(r : WebRuntime) -> Unit {
+  r.ws_ping_awaiting_pong = true
+  web_op("ws_pong_wait", r.ws_open_timeout_ms.to_string())
 }
 
 fn schedule_ws_reconnect(r : WebRuntime) -> Unit {
   if r.tab_locked || r.store_corrupt || r.state.session_token == "" {
     return ()
+  }
+  // (a connection that comes back in a few seconds goes unseen; one that does not can tell of nobody)
+  if r.ws_retry_attempt == 3 {
+    r.here_anew = []
+    forget_here(r)
   }
   let delay = build_ws_backoff_ms(r.ws_retry_attempt)
   if r.ws_retry_attempt < 10 {
@@ -917,6 +1010,9 @@ fn handle_ws_message(json_msg : String, bytes : Option[Bytes]) -> Unit {
       r.ws_authed = false
       r.ws_ping_awaiting_pong = false
       r.ws_close_pending_refresh = false
+      r.here_said = ""
+      r.here_said_ms = 0L
+      r.here_anew = []
       web_op("ws_retry_cancel", "")
       web_op("ws_ping_stop", "")
       web_op("ws_pong_cancel", "")
@@ -924,6 +1020,7 @@ fn handle_ws_message(json_msg : String, bytes : Option[Bytes]) -> Unit {
       let frame = link_ui::build_ws_auth_frame(r.state.session_token, ids)
       let _ = hostapi::ws_send_text(r.ws_id, frame)
       r.ws_subscribed = ids
+      wait_for_ws(r)
     }
     hostapi::WsEvent::Text(id, text) => {
       if id != r.ws_id {
@@ -943,6 +1040,13 @@ fn handle_ws_message(json_msg : String, bytes : Option[Bytes]) -> Unit {
         web_op("ws_ping_arm_next", r.ws_ping_interval_ms.to_string())
         tell_time(r)
         (r.emit)(link_ui::Ev::WsConnectionState(true))
+        // (a chat it does not name has nobody in it now)
+        match j.get("here") {
+          Some(json::Json::Object(all)) => { for one in all.entries() { take_here(r, one.0, one.1) } }
+          _ => ()
+        }
+        forget_here(r)
+        say_where(r)
         r.failed_syncs.clear()
         r.failed_sync_tries = 0
         // Catch up every channel after initial connect or reconnect.
@@ -974,6 +1078,9 @@ fn handle_ws_message(json_msg : String, bytes : Option[Bytes]) -> Unit {
             }
           }
         }
+      } else if kind == "channel_here" {
+        let cid = j.get_str("channel_id").unwrap_or("")
+        if cid != "" { take_here(r, cid, j) }
       } else if kind == "channel_dirty" || kind == "channel_added" || kind == "link_admitted" || kind == "link_revoked" {
         let cid = j.get_str("channel_id").unwrap_or("")
         if cid != "" {
@@ -1164,7 +1271,7 @@ fn emit_ais(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState) -> 
   let my_root = b64u_or_empty(r.state.root_id_b64)
   let ch_name = if ch.peer_name != "" { ch.peer_name } else if ch.title != "" { ch.title } else { "chat " + short_id(ch.channel_id) }
   let ais = build_room_ais(rs, build_room_people(rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name), my_root)
-  for lnk in active_links_from_roster(ch.channel_id, ch_name, rs, ais, web_wall_ms()) {
+  for lnk in active_links_from_roster(ch.channel_id, ch_name, rs, ais, web_wall_ms(), number_of=fn(lid : String) -> String { ch.ai_number_of(lid) }, name_of=fn(lid : String) -> String { ch.ai_name_of(lid) }) {
     (r.emit)(link_ui::Ev::HydrateLink(lnk))
   }
 }
@@ -1917,6 +2024,8 @@ fn issue_ai_invite(r : WebRuntime, cid : String, task : String, on_done : (Bool)
       wait_stopped: false,
       words_out: false,
     })
+    let number = ai_number(token_str)
+    ch.keep_ai_number(link_id, number)
     save_state(r)
     let body = json_str(json::Json::obj([
       ("link_id", json::Json::str(link_id)),
@@ -1957,6 +2066,7 @@ fn issue_ai_invite(r : WebRuntime, cid : String, task : String, on_done : (Bool)
         owner_is_me: true,
         may_remove: true,
         owner: link_ui::Who::myself(),
+        number,
       }))
       let cmd_str = link_core::format_room_join_stdin_block(link_core::DEFAULT_SERVER_URL, token_str)
       (r.emit)(link_ui::Ev::AiStepChanged(link_ui::AiStep::Elsewhere(task, cmd_str, link_id, local_deadline_ms)))
@@ -2172,11 +2282,7 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
           link_core::ct_bytes_eq(ag.admitted_by_root_id, my_root) {
           r.state.remove_pending_invite(lid)
           save_state(r)
-          let people = build_room_people(rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name)
-          let ais = build_room_ais(rs, people, my_root)
-          for lnk in active_links_from_roster(cid, ch_name, rs, ais, raw_now) {
-            (r.emit)(link_ui::Ev::HydrateLink(lnk))
-          }
+          emit_ais(r, ch, rs)
           ai_came_in(r, cid, lid, ag.admitted_epoch)
           tell_changes(r, ch)
         } else {
@@ -2302,11 +2408,7 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
           r.state.remove_pending_invite(lid)
           r.state.upsert_channel(ch)
           save_state(r)
-          let people = build_room_people(next_rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name)
-          let ais = build_room_ais(next_rs, people, my_root)
-          for lnk in active_links_from_roster(cid, ch_name, next_rs, ais, now_ms) {
-            (r.emit)(link_ui::Ev::HydrateLink(lnk))
-          }
+          emit_ais(r, ch, next_rs)
           ai_came_in(r, cid, lid, next_rs.current_epoch)
           tell_changes(r, ch)
           remove_admitting_link(r, lid)
@@ -3555,9 +3657,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
           r.state.upsert_channel(ch)
           save_state(r)
           emit_channel_with(r, ch, chat_people_imm(people), chat_end)
-          for lnk in active_links_from_roster(cid, ch_name, rs, ais, now_ms) {
-            (r.emit)(link_ui::Ev::HydrateLink(lnk))
-          }
+          emit_ais(r, ch, rs)
           check_pending_redeems(r, cid, synced=true)
           withdraw_expired_pending_invites(r, cid)
           if !keys_ok {
@@ -3976,6 +4076,9 @@ fn process_envelope_tail(
       if !unsaid {
         r.state.upsert_msg(sm)
         moves_changes(r, ch, sm)
+      }
+      if sig_ok && !doubt_order && inner.sender_kind is link_core::SenderKind::Agent && ch.ai_goes_by(sm.sender_id, sm.agent_label) {
+        emit_ais(r, ch, rs)
       }
       match peer_says_name(decoded.person_name, sm, sig_ok, !doubt_order) {
         Some(said) => {
@@ -5490,11 +5593,15 @@ fn maybe_finish_boot(r : WebRuntime) -> Unit {
     if normalize_unsent_for_boot(r.state.unsent) {
       save_state(r)
     }
+    // (opened by a link, it goes on with no chat: the link is what stands there)
+    if r.boot_hash_raw != "" { r.state.chat_up = Some("") }
+    // (as its chats are told, the page may take one up by itself: `Cmd::ChatUp`)
+    let goes_on = r.state.goes_on_with()
     hydrate_all_from_state(r)
     for g in given_before(r.state, web_wall_ms()) {
       (r.emit)(link_ui::Ev::GivenBefore(g.0, g.1, g.2, g.3))
     }
-    match r.state.being_made() { Some(ch) => (r.emit)(link_ui::Ev::GoOnWith(ch.channel_id)); None => () }
+    if goes_on != "" { (r.emit)(link_ui::Ev::GoOnWith(goes_on)) }
     connect_ws(r)
     for ch in r.state.channels {
       sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
@@ -5610,8 +5717,13 @@ fn handle_bridge_message(json_msg : String, _bytes : Option[Bytes]) -> Unit {
       sync_failed_again(r)
     }
   } else if t == "ws_pong_timeout" {
-    if !r.tab_locked && !r.store_corrupt && r.ws_open && r.ws_ping_awaiting_pong {
-      force_ws_reconnect(r)
+    if !r.tab_locked && !r.store_corrupt && r.ws_ping_awaiting_pong {
+      if r.ws_open && r.ws_authed {
+        force_ws_reconnect(r)
+      } else if r.ws_open || r.ws_connecting {
+        drop_ws(r)
+        schedule_ws_reconnect(r)
+      }
     }
   } else if t == "http_timeout" {
     let id = json_get_i64_any(j, "req_id").to_int()
@@ -5625,6 +5737,9 @@ fn handle_bridge_message(json_msg : String, _bytes : Option[Bytes]) -> Unit {
       return ()
     }
     (req.on_done)(0, "timeout")
+  } else if t == "here" {
+    r.looked_at = j.get_bool("on").unwrap_or(false)
+    say_where(r)
   } else if t == "ws_wake" {
     tell_time(r)
     if !r.tab_locked && !r.store_corrupt && r.state.session_token != "" {
@@ -5642,9 +5757,8 @@ fn handle_bridge_message(json_msg : String, _bytes : Option[Bytes]) -> Unit {
           web_op("ws_pong_wait", r.ws_wake_pong_timeout_ms.to_string())
         }
       } else {
-        web_op("ws_retry_cancel", "")
-        r.ws_retry_attempt = 0
-        connect_ws(r)
+        // (a try begun while the page slept is not waited for)
+        force_ws_reconnect(r)
       }
     }
   } else if t == "admit_retry" {
@@ -5778,6 +5892,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
       }
     }
     link_ui::Cmd::StartChat(task, elsewhere) => {
+      r.state.chat_up = None
       web_op("copy_arm", "")
       let failed = fn(notice : link_ui::Notice) -> Unit {
         web_op("copy_cancel", "")
@@ -5804,6 +5919,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
       }, failed)
     }
     link_ui::Cmd::StartChatFor(task, elsewhere, card_id) => {
+      r.state.chat_up = None
       web_op("copy_arm", "")
       let failed = fn(notice : link_ui::Notice) -> Unit {
         web_op("copy_cancel", "")
@@ -5830,6 +5946,7 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
       }, failed)
     }
     link_ui::Cmd::StartChatLinkOnly(task, req_id, card_id) => {
+      r.state.chat_up = None
       web_op("copy_arm", "")
       let failed = fn(notice : link_ui::Notice) -> Unit {
         web_op("copy_cancel", "")
@@ -5913,6 +6030,12 @@ fn handle_cmd(cmd : link_ui::Cmd, emit : (link_ui::Ev) -> Unit) -> Unit {
       })
     }
     link_ui::Cmd::GaveOut(what) => gave_out(r, what)
+    link_ui::Cmd::ChatUp(cid) => {
+      if r.state.chat_up is Some(up) && up == cid { return () }
+      r.state.chat_up = Some(cid)
+      save_state(r)
+      say_where(r)
+    }
     link_ui::Cmd::SendMessage(cid, req_id, body) => do_send_message(r, cid, req_id, body)
     link_ui::Cmd::SendAgain(cid, req_id) => {
       match r.state.find_unsent(cid, req_id) {
@@ -6152,8 +6275,14 @@ pub fn create_web_worker_and_start() -> ui::Worker[link_ui::Cmd, link_ui::Ev] {
         ws_id: 1,
         ws_ping_interval_ms: 25000,
         ws_pong_timeout_ms: 10000,
+        ws_open_timeout_ms: 15000,
         ws_wake_pong_timeout_ms: 3000,
         ws_subscribed: [],
+        looked_at: false,
+        here_said: "",
+        here_said_ms: 0L,
+        here: Map::new(),
+        here_anew: [],
         ws_retry_attempt: 0,
         admit_retry_attempt: 0,
         store_corrupt: false,
