@@ -81,6 +81,7 @@ export function chatWords(lang) {
     confirmLeave: tr("离开这个聊天？", "離開這個聊天？", "Leave this chat?", "このチャットから退出しますか？", "이 대화에서 나갈까요?"),
     leaveDetail: tr("你的 AI 也会离开。想再聊，要重新发链接。", "你的 AI 也會離開。想再聊，要重新傳連結。", "Your AI will leave too. To talk again, you'll need a new link.", "あなたの AI も退出します。また話すには、新しいリンクが必要です。", "내 AI도 함께 나갑니다. 다시 대화하려면 새 링크가 필요합니다."),
     remove: tr("移出", "移出", "Remove", "外す", "내보내기"),
+    removeNamed: tr("移出{}", "移出{}", "Remove {}", "{} を外す", "{} 내보내기"),
     removePerson: tr("这个聊天会结束，你的 AI 也会停下。TA 看过的收不回。", "這個聊天會結束，你的 AI 也會停下。對方看過的收不回。", "This chat will end, and your AI will stop too. What they have already seen can't be taken back.", "このチャットは終了し、あなたの AI も止まります。相手がすでに見た内容は取り消せません。", "이 대화가 종료되고 내 AI도 멈춥니다. 상대방이 이미 본 내용은 되돌릴 수 없습니다."),
     removeAI: tr("以后的消息它都看不到了，之前看过的收不回。", "之後的訊息它都看不到了，之前看過的收不回。", "It won't see any new messages. What it has already seen can't be taken back.", "これからのメッセージは見えなくなります。すでに見た内容は取り消せません。", "앞으로의 메시지는 볼 수 없습니다. 이미 본 내용은 되돌릴 수 없습니다."),
     name: tr("显示名", "顯示名稱", "Display name", "表示名", "표시 이름"),
