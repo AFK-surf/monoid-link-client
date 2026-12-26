@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { json } from "node:stream/consumers";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, brotliDecompressSync, constants } from "node:zlib";
@@ -37,9 +38,11 @@ test("the published chat core uses the smaller Brotli encoding", () => {
   assert.equal(encoded.length, Math.min(standard.length, small.length));
 });
 
+const assets = html => html.match(/\/assets\/[a-f0-9]{16}\/[\w.-]+/g) ?? [];
+
 // A change to one file must leave every other immutable URL reusable.
 function asset(html, name) {
-  const url = html.match(/\/assets\/[a-f0-9]{16}\/[\w.-]+/g)?.find(path => path.endsWith("/" + name));
+  const url = assets(html).find(path => path.endsWith("/" + name));
   assert(url, "Missing asset in the page: " + name);
   const hash = createHash("sha256").update(file(url)).digest("hex").slice(0, 16);
   assert.equal(url, "/assets/" + hash + "/" + name);
@@ -72,6 +75,38 @@ test("the packaged encoder passes one square of binary cells to the page", async
   instance.exports.ml_qr_encode(input.length);
   assert.deepEqual([reads, draws], [1, 1]);
 });
+
+// Only serve compressed files in this release. The Worker negotiates the
+// encoding and applies the same headers as on a published page.
+async function serveRelease({ url, headers }, res, files) {
+  const ASSETS = {
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith(".br") && files.has(path.slice(0, -3))) return new Response(file(path));
+      return new Response(null, { status: 404 });
+    },
+  };
+  const req = new Request("http://127.0.0.1" + url, { headers });
+  const reply = await worker.fetch(req, { ASSETS });
+  const out = Object.fromEntries(reply.headers);
+  // Apply an additional restriction to keep the test on loopback.
+  out["content-security-policy"] = [out["content-security-policy"], "connect-src 'self'"];
+  res.writeHead(reply.status, out);
+  res.end(Buffer.from(await reply.arrayBuffer()));
+}
+
+async function chatReady(read, frame) {
+  await read(`new Promise(resolve => {
+    const observer = new PerformanceObserver(() => {
+      if (performance.getEntriesByName("chat-ready").length) {
+        observer.disconnect();
+        resolve(true);
+      }
+    });
+    observer.observe({ type: "mark", buffered: true });
+  })`);
+  await frame();
+}
 
 for (const [page, route, width, retry] of [
   ["index.html", "/", 390], ["join.html", "/join", 1280], ["index.html", "/", 390, true],
@@ -109,15 +144,6 @@ for (const [page, route, width, retry] of [
     const requests = [];
     let firstCore = true;
     const hold = Promise.withResolvers();
-    // Let the page Worker negotiate the actual files. Only its static asset
-    // binding is local. No request in this test needs an account or a relay.
-    const ASSETS = {
-      fetch(request) {
-        const path = new URL(request.url).pathname;
-        if (path.endsWith(".br") && sizes.has(path.slice(0, -3))) return new Response(file(path));
-        return new Response(null, { status: 404 });
-      },
-    };
     const { open, read, tap, type, frame, cdp } = await browser(t, async ({ url, headers }, res) => {
       const path = url === route ? "/" + page : url;
       requests.push(path);
@@ -127,13 +153,7 @@ for (const [page, route, width, retry] of [
         await hold.promise;
         if (retry) return res.writeHead(503).end();
       }
-      const req = new Request("http://127.0.0.1" + url, { headers });
-      const reply = await worker.fetch(req, { ASSETS });
-      const out = Object.fromEntries(reply.headers);
-      // Apply an additional restriction to keep the test on loopback.
-      out["content-security-policy"] = [out["content-security-policy"], "connect-src 'self'"];
-      res.writeHead(reply.status, out);
-      res.end(Buffer.from(await reply.arrayBuffer()));
+      await serveRelease({ url, headers }, res, sizes);
     });
     try {
       await open(width, route);
@@ -154,16 +174,7 @@ for (const [page, route, width, retry] of [
       })`);
       await tap("#boot-r");
     }
-    await read(`new Promise(resolve => {
-      const observer = new PerformanceObserver(() => {
-        if (performance.getEntriesByName("chat-ready").length) {
-          observer.disconnect();
-          resolve(true);
-        }
-      });
-      observer.observe({ type: "mark", buffered: true });
-    })`);
-    await frame();
+    await chatReady(read, frame);
     assert.deepEqual(await read('[document.getElementById("ime").value, document.getElementById("send").disabled]'),
       ["K", false]);
     const loaded = requests.filter(url => modules.includes(url));
@@ -197,6 +208,56 @@ for (const [page, route, width, retry] of [
     }
   });
 }
+
+test("the built invitation waits for a tap, then accepts typing before guest creation finishes", { timeout: 30000 }, async t => {
+  // The fictional join_link in protocol_vectors.json has a frozen v1 card.
+  // This fixture seals the same jv_join_link() card with join_card_v2
+  // and a distinct test nonce, jv_seed(25).slice(0, 24).
+  const vectors = new URL("../../../vectors/protocol_vectors.json", import.meta.url);
+  const { s, lookup } = JSON.parse(readFileSync(vectors)).join_link;
+  const card = readFileSync(new URL("join-card-v2.b64", import.meta.url), "utf8").trim();
+  const html = file("join.html").toString();
+  const files = new Set(["/join.html", ...assets(html)]);
+  const guest = Promise.withResolvers();
+  const hold = Promise.withResolvers();
+  const requests = [], calls = [];
+  let preview;
+  const { open, read, tap, type, frame } = await browser(t, async (req, res) => {
+    requests.push(req.url);
+    if (!req.url.startsWith("/api/")) return serveRelease(req, res, files);
+    calls.push(req.method + " " + req.url);
+    if (req.url === "/api/v1/join-links/lookup") {
+      preview = await json(req);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      return res.end(JSON.stringify({ state: "open", card_b64: card, inviter_account_type: "guest" }));
+    }
+    if (req.url === "/api/v1/auth/guest") {
+      guest.resolve((await json(req)).lookup_key_b64 === lookup);
+      await hold.promise;
+    }
+    res.writeHead(503).end();
+  });
+  try {
+    await open(390, "/join#" + s);
+    await chatReady(read, frame);
+    assert.equal(await read("location.hash"), "");
+    assert.deepEqual(preview, { lookup_key_b64: lookup });
+    assert.equal(await read("document.querySelector('#offer summary')?.innerText"), "Agree on the API of the billing page");
+    assert(await read("document.querySelector('#offer #join-note')?.checkVisibility()"));
+    assert.deepEqual(calls, ["POST /api/v1/join-links/lookup"]);
+    await tap("#chat-dialog.join button.primary", null, 8, true);
+    await type("春");
+    assert(await guest.promise);
+    await frame();
+    assert.deepEqual(await read("[document.activeElement.id, document.getElementById('ime').value]"), ["ime", "春"]);
+    assert.deepEqual(calls, ["POST /api/v1/join-links/lookup", "POST /api/v1/auth/guest"]);
+    const core = asset(html, "link_web_app.wasm");
+    assert.equal(requests.filter(path => path === core).length, 1);
+    assert(!requests.some(path => path.includes(s) || path.includes(lookup)));
+  } finally {
+    hold.resolve();
+  }
+});
 
 test("a second click cannot clear an unreadable store under the new warning", { timeout: 30000 }, async t => {
   const { open, read, key, frame, cdp } = await browser(t, ({ url }, res) => {
