@@ -1,0 +1,176 @@
+import "link_core"
+
+/// What they said first, as the link has it that they asked me into `channel_id` by (`""`: another link was opened last, or
+/// it has nothing).
+pub fn words_of_link(cur : UiSnapshot, channel_id : String) -> String {
+  match cur.link_from { Some(from) if channel_id != "" && from.channel_id == channel_id && said_task(from.task) != "" => from.task; _ => "" }
+}
+
+/// That as a message of the chat, till it is told with all that was said there. (No message has its `seq`.)
+pub fn said_by_link(cur : UiSnapshot, channel_id : String) -> Option[ChatMessage] {
+  let said = words_of_link(cur, channel_id)
+  if said == "" { return None }
+  for all in [cur.messages, cur.messages_before] {
+    for m in all { if m.channel_id == channel_id && m.row == 0L { return None } }
+  }
+  let words = said_task(said)
+  Some(ChatMessage::{
+    channel_id, seq: 0L, epoch_id: 0L, sender_kind: SenderKind::HumanDevice,
+    who: Who::named(match cur.link_from { Some(from) => from.name; None => "" }), ai: "", note: ChatNote::Said,
+    // (what is as long as a link holds was cut there)
+    body: if sanitize_preview_text_checked(words, task_most - 1).1 { words + "…" } else { words },
+    sent_at_ms: 0L, row: 0L, speaker_role: SpeakerRole::PeerHuman, agent_status_tag: "",
+  })
+}
+
+fn is_unreadable(m : ChatMessage) -> Bool {
+  m.row == 0L && m.note is ChatNote::Unread(_)
+}
+
+fn is_waiting_device(m : ChatMessage) -> Bool {
+  m.row == 0L && m.note is ChatNote::WaitingOtherDevice
+}
+
+/// (one message a `seq`, and one row a `row`: `merge_messages_ordered`) Those nobody can read, one after another, are one
+/// line, in the first one's place. Consecutive waiting-for-other-device rows collapse into one line with no count.
+/// Those not sent yet come last.
+pub fn room_messages(cur : UiSnapshot, channel_id : String) -> Array[ChatMessage] {
+  let out : Array[ChatMessage] = []
+  let people = match find_channel(cur, channel_id) { Some(ch) => ch.people; None => ImmArray::new() }
+  let mut lost = 0
+  let mut waited = false
+  let not_whole = is_not_whole(cur, channel_id)
+  if not_whole { out.push(earlier_lost(channel_id)) }
+  match said_by_link(cur, channel_id) { Some(m) => out.push(m); None => () }
+  let min_rows_before_wait = out.length()
+  for said in cur.messages {
+    if said.channel_id == channel_id {
+      let m = ChatMessage::{ ..said, who: said.who.among(people) }
+      if is_waiting_device(m) {
+        lost = 0
+        if waited {
+          continue
+        }
+        waited = true
+        out.push(m)
+        continue
+      }
+      waited = false
+      lost = if is_unreadable(m) { lost + 1 } else { 0 }
+      if lost > 0 && not_whole && out.length() == 1 {
+        // (the line over them says it)
+        continue
+      }
+      if lost > 1 {
+        out[out.length() - 1] = ChatMessage::{ ..out[out.length() - 1], note: ChatNote::Unread(lost) }
+      } else {
+        out.push(m)
+      }
+    }
+  }
+  if out.length() == min_rows_before_wait && is_waiting_device_room(cur, channel_id) {
+    out.push(waiting_device_row(channel_id))
+  }
+  for u in room_unsent(cur, channel_id) { out.push(u.0) }
+  out
+}
+
+/// Whether the recovery code brought a chat back only in part.
+pub fn is_not_whole(cur : UiSnapshot, channel_id : String) -> Bool {
+  for id in cur.rooms_not_whole {
+    if id == channel_id { return true }
+  }
+  false
+}
+
+/// Whether an empty suite 2 chat is waiting for another upgraded device to backfill its box.
+pub fn is_waiting_device_room(cur : UiSnapshot, channel_id : String) -> Bool {
+  for id in cur.rooms_waiting_device {
+    if id == channel_id { return true }
+  }
+  false
+}
+
+/// The line a chat begins with that did not come back whole. (No message has its `seq`.)
+fn earlier_lost(channel_id : String) -> ChatMessage {
+  ChatMessage::{
+    channel_id: channel_id, seq: 0L, epoch_id: 0L, sender_kind: SenderKind::AppSystem,
+    who: Who::nobody(), ai: "", note: ChatNote::EarlierLost, body: "", sent_at_ms: 0L, row: 0L,
+    speaker_role: SpeakerRole::SystemNote, agent_status_tag: "",
+  }
+}
+
+/// Ephemeral single-line hint for an empty suite 2 chat waiting for another device's backfill.
+fn waiting_device_row(channel_id : String) -> ChatMessage {
+  ChatMessage::{
+    channel_id: channel_id, seq: 0L, epoch_id: 0L, sender_kind: SenderKind::AppSystem,
+    who: Who::nobody(), ai: "", note: ChatNote::WaitingOtherDevice, body: "", sent_at_ms: 0L, row: 0L,
+    speaker_role: SpeakerRole::SystemNote, agent_status_tag: "",
+  }
+}
+
+/// Who said it, as it stands over a message.
+pub fn ChatMessage::speaker_in(self : ChatMessage, l : Lang) -> String {
+  match self.speaker_role {
+    SpeakerRole::MyAgent | SpeakerRole::PeerAgent => whose_ai(l, self.who, self.ai)
+    _ => if self.who.is_me() { say_me_in(l) } else { self.who.name_in(l) }
+  }
+}
+
+/// What it says: the message as it may be shown, or what happened.
+pub fn ChatMessage::shown_in(self : ChatMessage, l : Lang) -> String {
+  if self.note == ChatNote::Said { link_core::clean_message_text(self.body) } else { self.note.words_in(l) }
+}
+
+/// The AIs shown over a room, each with what it reads as by now.
+pub fn room_links(cur : UiSnapshot, channel_id : String) -> Array[(ActiveLink, AgentState)] {
+  // (while somebody is still to go, trying that again is all there is to do)
+  let kept = undone_of_chat(cur, channel_id) != Undone::Nothing
+  let out : Array[(ActiveLink, AgentState)] = []
+  // (nothing is known of who is in one whose list does not hold)
+  if room_over(cur, channel_id) == ChatEnd::Unusable || room_over(cur, channel_id) == ChatEnd::NeedsUpdate {
+    return out
+  }
+  for l in cur.links {
+    if !l.is_app_link && l.channel_id == channel_id && l.state != AgentState::DisconnectedBlinded {
+      out.push((ActiveLink::{ ..l, may_remove: l.may_remove && !kept }, effective_link_state(l, cur.now_ms)))
+    }
+  }
+  out
+}
+
+/// What was said of what the AIs are to do (`""`: nothing; the words that only stand for that are not shown).
+pub fn said_task(task : String) -> String {
+  let shown = shown_task(task)
+  for w in nothing_said { if shown == w { return "" } }
+  shown
+}
+
+pub fn room_task(cur : UiSnapshot, channel_id : String) -> String {
+  for t in cur.room_tasks {
+    if t.0 == channel_id {
+      return said_task(t.1)
+    }
+  }
+  ""
+}
+
+/// Whether nobody took up its link yet.
+pub fn room_waits(ch : ChannelRecoverability) -> Bool {
+  ch.peer_user_id == "" && ch.over == ChatEnd::GoesOn
+}
+
+/// Whether nobody ever came in by the link of a chat of mine, over or not.
+pub fn nobody_came(ch : ChannelRecoverability) -> Bool {
+  for p in ch.people { if !p.me { return false } }
+  ch.made_by_me && ch.peer_user_id == "" && ch.peer_display_name == ""
+}
+
+/// Whether a room is mine and nobody took up its link yet: it can be sent once more.
+pub fn room_link_waits(cur : UiSnapshot, channel_id : String) -> Bool {
+  find_channel(cur, channel_id) is Some(ch) && room_waits(ch) && ch.made_by_me
+}
+
+pub fn room_over(cur : UiSnapshot, channel_id : String) -> ChatEnd {
+  match find_channel(cur, channel_id) { Some(ch) => ch.over; None => ChatEnd::GoesOn }
+}

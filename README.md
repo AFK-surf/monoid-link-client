@@ -9,7 +9,8 @@ Client libraries, native keystore bridge, UI packages, and deterministic protoco
 - `packages/link_transport` — Pure-Pion RFC 6455 WebSocket transport client for `/v1/ws` and `/v2/ws`.
 - `packages/link_keystore` — Native hardware P-256 user-presence bridge for macOS, iOS, Android, Windows, and Linux, plus Android QR decoding via vendored `quirc`. Also the system store for the keys that seal local files; on Linux such a key is only a `0600` file.
 - `packages/link_runtime` — Client runtime loops, local state (`0600`; identity, chat keys, invites, friends, the list of chats, messages and names are sealed), WebSocket synchronization, and pairing orchestration.
-- `packages/link_ui` — Desktop and mobile UI components, worker command/event wire descriptors, QR rendering, and snapshot models.
+- `packages/link_model` — Chat snapshots, worker commands and events, and the wording shared by native and web clients. Put shared translations in `src/words.pion` and pass the language explicitly.
+- `packages/link_ui` — Desktop and mobile UI components, QR rendering, and the native entry points for the shared model.
 - `vectors/protocol_vectors.json` — Deterministic fictional test vectors for protocol version 1.1 (`suite_id = 1`; those of suite 2 are in `packages/link_core/suite2_test.pion`). `link_runtime` tests its `join_link`, `join_text`, `join_name`, `shown_names` and `message_text`.
 - `vectors/device_pair_vectors.json` — One whole meeting of two devices of one person (`packages/link_core/src/device_pair.pion`), byte for byte. `link_runtime` holds it again with `link_core`; `vectors/device_pair.test.mjs` works it out with Node's own primitives alone.
 
