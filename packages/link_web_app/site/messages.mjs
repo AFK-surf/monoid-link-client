@@ -207,7 +207,7 @@ class Lane {
     // The inline span bounds all lines, including embedded links. Batch the
     // geometry reads, then shrink only new or resized multiline bubbles.
     const widths = fit.map(b => {
-      const words = b.lastElementChild;
+      const words = b.querySelector(".msg-words");
       return words.getClientRects().length > 1 ? Math.ceil(words.getBoundingClientRect().width) : 0;
     });
     for (let j = 0; j < fit.length; j++) {
@@ -316,7 +316,9 @@ function bubble(body) {
   const b = el("span", "msg-bubble");
   const words = el("span", "msg-words");
   inline(words, body);
-  b.append(el("span", "msg-surface"), glyph("tail"), words);
+  const tail = glyph("tail");
+  tail.classList.add("msg-tail");
+  b.append(el("span", "msg-surface"), tail, words);
   return b;
 }
 
@@ -345,9 +347,9 @@ function bubbleEnd(lane, key, clip) {
 
 // React to the visible keys, not a moving line. A side can be read
 // independently while the transcript follows incoming messages at the foot.
-function followMarks(side, marks, foot, picked) {
+function followMarks(side, marks, foot, picked, current) {
   const { lane, group } = side;
-  const keys = [...marks.keys()];
+  const keys = lane.index.has(current) ? [current] : [...marks.keys()];
   const first = keys[0], last = keys.at(-1);
   const opened = marks.has(picked) ? picked : null;
   side.group = { first, last, opened, foot };
@@ -367,7 +369,7 @@ function followMarks(side, marks, foot, picked) {
 
 // One cubic per pair. The hidden tick still occupies its 20px slot, so
 // the near edge is exactly 8px from the name. Keep both handles in the gap.
-function connect(marks, { lane, mine, path }, board) {
+function connect(marks, { lane, mine, path }, board, current) {
   const clip = lane.view.getBoundingClientRect();
   const sign = mine ? 1 : -1;
   const edge = (mine ? clip.left : clip.right) - board.left + sign * 36;
@@ -388,7 +390,14 @@ function connect(marks, { lane, mine, path }, board) {
     if (row.matches(".msg-picked,:hover,:focus-within") || other.matches(":hover,:focus-within")) active += curve;
     else d += curve;
   }
-  for (const [key, other] of lane.mounted) other.classList.toggle("msg-linked", marks.has(key));
+  for (const [key, other] of lane.mounted) {
+    other.classList.toggle("msg-linked", marks.has(key));
+    const jump = other.firstChild;
+    if (jump.hasAttribute("aria-current") !== (key === current)) {
+      if (key === current) jump.setAttribute("aria-current", "true");
+      else jump.removeAttribute("aria-current");
+    }
+  }
   if (path.getAttribute("d") !== d) path.setAttribute("d", d);
   return active;
 }
@@ -510,12 +519,24 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       if (!links.parentNode) board.prepend(links);
       const bounds = board.getBoundingClientRect();
       let d = "";
-      for (const side of sides) {
-        const marks = visibleMarks(main, side.lane, bounds);
-        if (paintSides) side.lane.paint({ follow: followMarks(side, marks, !main.reading, picked) });
-        d += connect(marks, side, bounds);
+      const visible = sides.map(side => visibleMarks(main, side.lane, bounds));
+      // When the whole screen is between two remarks, identify the one
+      // preceding these replies. Never draw a curve to an unrelated row.
+      const current = visible.some(m => m.size) ? null : precedingRemark();
+      for (const [i, side] of sides.entries()) {
+        const marks = visible[i];
+        if (paintSides) side.lane.paint({ follow: followMarks(side, marks, !main.reading, picked, current) });
+        d += connect(marks, side, bounds, current);
       }
       if (accent.getAttribute("d") !== d) accent.setAttribute("d", d);
+    }
+
+    function precedingRemark() {
+      const top = main.view.scrollTop, end = main.first(top + main.view.clientHeight - 1);
+      for (let i = main.first(top + 1); i <= end && i < main.rows.length; i++) {
+        const row = main.rows[i];
+        if (row.message.agent && !event(row.message)) return row.remark;
+      }
     }
 
     for (const type of ["pointerover", "pointerout", "focusin", "focusout"]) {
@@ -552,8 +573,12 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const b = button("", e => { if (!e.detail || !canceled) action(); }, "msg-jump");
       b.setAttribute("aria-label", label);
       b.setAttribute("aria-pressed", String(active));
-      if (arrow) b.append(glyph(arrow));
       const text = bubble(m.shown_body);
+      if (arrow) {
+        const cue = glyph(arrow);
+        cue.classList.add("msg-cue");
+        text.append(cue);
+      }
       text.onclick = e => {
         const selection = getSelection();
         if (e.target.closest("a") || e.detail > 1 || (e.detail && canceled) ||
@@ -722,10 +747,13 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         if (time || !last) told = ms;
         last = ms;
       }
-      const prev = main.rows.at(-1)?.message;
+      const previous = main.rows.at(-1);
+      const prev = previous?.message;
       const continued = !time && prev && !event(prev) && !event(m) && m.agent === prev.agent &&
         m.mine === prev.mine && m.author === prev.author && ms - Number(prev.sent_at_ms) < 300000;
       main.push(keyOf(m), m, time, continued);
+      const row = main.rows.at(-1);
+      row.remark = spoken(m) ? row.key : previous?.remark;
     }
 
     // Positions and the input cursor count every row, including suppressed

@@ -63,6 +63,50 @@ test("the fill, tail and selection follow the longest line after wrapping and re
   await check(".msg-dialog", 320);
 });
 
+test("a side remark points to its place even when only AI replies are in view", async t => {
+  const { open, read, frame, tap, cdp } = await browser(t);
+  await open(1280);
+  await read(`(async () => {
+    const { mountMessages } = await import("/messages.mjs");
+    const root = document.querySelector("#messages");
+    document.querySelector("#sample").hidden = true;
+    root.hidden = false;
+    const page = mountMessages({ root, lang: "en", send: () => true, copy: async () => true });
+    const messages = Array.from({ length: 60 }, (_, i) => ({
+      seq: String(i + 1), row: "0", mine: !!(i % 2), agent: i !== 0 && i !== 25 && i !== 33,
+      visible: i !== 33, shown_body: "Check Tuesday", note: { t: "Said" },
+    }));
+    page.show({ id: "room", messages, split: true, me: "Lin", peer: "Maya" });
+    window.hints = () => [...root.querySelectorAll(".msg-cue")].filter(
+      n => getComputedStyle(n).visibility === "visible").map(n => n.closest(".msg-row").dataset.seq);
+  })()`);
+  await frame();
+  assert.deepEqual(await read("hints()"), ["26"], "only the latest visible remark has a cue");
+  assert.equal(await read("document.querySelector('.msg-jump[aria-current=true]').closest('.msg-row').dataset.seq"), "26");
+  assert(await read(`(() => {
+    const r = document.querySelector(".msg-right .msg-cue").getBoundingClientRect();
+    return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === document.querySelector(".msg-right .msg-jump");
+  })()`), "the cue is inside the jump button");
+  const words = ".msg-left .msg-words";
+  const point = await read(`(() => {
+    const r = document.querySelector("${words}").getBoundingClientRect();
+    return { x: r.left + 10, y: r.top + r.height / 2 };
+  })()`);
+  for (const clickCount of [1, 2]) {
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await cdp("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount });
+    }
+  }
+  await frame();
+  assert.equal((await read("getSelection().toString()")).trim(), "Check");
+  assert.equal(await read("!!document.querySelector('.msg-picked')"), false);
+  await read("getSelection().removeAllRanges()");
+  await tap(".msg-left .msg-bubble", null, 6);
+  assert.equal(await read("document.querySelector('.msg-center .msg-picked')?.dataset.seq"), "1");
+  assert.deepEqual(await read("hints()"), [], "the curve takes the place of the arrow");
+  assert.equal(await read("!!document.querySelector('.msg-jump[aria-current]')"), false);
+});
+
 test("a taller viewport can clamp the end before the bubbles rewrap", async t => {
   const { open, read, frame } = await browser(t);
   await open(932);
