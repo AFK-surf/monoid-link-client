@@ -509,6 +509,31 @@ test("native chat", { timeout: 60000 }, async t => {
     }
   });
 
+  await t.test("two AIs using the same product can be told apart before removal", async () => {
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      await resume();
+      await emit("HydrateLink", { ...theirAI, may_remove: true, agent_label: "Claude" });
+      await emit("HydrateLink", { ...myAI, may_remove: true });
+      const removals = "#dialog-body > button.danger";
+      await tap("#more");
+      assert.deepEqual(await read(`[...document.querySelectorAll("${removals}")].slice(0, 2).map(b => b.textContent)`),
+        ["移出Maya的 AI", "移出我的 AI"]);
+      await tap(removals);
+      assert.equal(await read("document.querySelector('#dialog-body strong').textContent"), "Maya的 AI · Claude");
+      assert.equal(await read("document.activeElement.textContent"), "取消");
+      await enter();
+      assert.deepEqual(await commands("DisconnectLink"), []);
+      await emit("HydrateLink", { ...theirAI, may_remove: true, label: "我的 AI", owner: "我" });
+      await tap("#more");
+      assert.equal(await read(`document.querySelector("${removals}").textContent`), "移出对方的 AI");
+      await tap(removals + ":nth-child(2 of .danger)");
+      assert.equal(await read("document.querySelector('#dialog-body strong').textContent"), "我的 AI · Claude");
+      await tap(".choices .danger");
+      assert.deepEqual(await commands("DisconnectLink"), [["old", "L"]]);
+    }
+  });
+
   await t.test("reconnection and revoked permission while confirming an AI change", async () => {
     await mount();
     await resume();

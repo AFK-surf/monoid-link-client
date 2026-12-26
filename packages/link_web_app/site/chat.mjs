@@ -319,7 +319,8 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   }
 
   function agentName(link) {
-    return link.label || (link.owner_is_me ? w.myAI : w.peerAI);
+    if (link.owner_is_me) return w.myAI;
+    return link.label && link.label !== w.myAI ? link.label : w.peerAI;
   }
 
   // These are room-wide activity reports, not a read receipt or a
@@ -641,7 +642,9 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
       };
       for (const link of r.links.values()) {
         if (!link.may_remove) continue;
-        const name = link.agent_label || "AI";
+        const who = agentName(link);
+        const product = link.agent_label;
+        const name = product && product !== "AI" && product !== who ? who + " · " + product : who;
         const disconnect = replace => {
           const current = r.links.get(link.link_id);
           if (!current?.may_remove || current.state !== link.state) return dismiss();
@@ -651,7 +654,7 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
         if (link.owner_is_me && link.state === "Connected") {
           buttons.push(button(w.change, () => confirm(w.change, name, w.removeAI, w.change, () => disconnect(true))));
         }
-        buttons.push(button(w.remove + " " + name, () =>
+        buttons.push(button(w.removeNamed.replace("{}", () => who), () =>
           confirm(w.removeWhat, name, w.removeAI, w.remove, () => disconnect(false)), "danger"));
       }
       if (r.channel.may_remove) {
