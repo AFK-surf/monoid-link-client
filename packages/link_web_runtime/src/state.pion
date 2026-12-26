@@ -23,6 +23,8 @@ pub struct PendingInvite {
   pub expires_at_ms : Int64
   pub local_deadline_ms : Int64
   pub mut wait_stopped : Bool
+  /// Its words were copied, or handed to another app.
+  pub mut words_out : Bool
 }
 
 pub struct StoredMsg {
@@ -146,6 +148,66 @@ pub struct StoredChannel {
   pub mut pending_op : String
   /// Messages of it were missing or changed. What comes after them is in order again: only this is left to tell it by.
   pub mut order_doubt : Bool
+  /// Whoever comes in by its link reads it from the first word on (`reads_from_start`): what I say in it waits for nobody.
+  pub mut from_start : Bool
+  /// When the link kept here (`join_secret_b64`) ends. 0: not known, or it may have been replaced already.
+  pub mut link_until_ms : Int64
+  /// That link was copied, or handed to another app.
+  pub mut link_out : Bool
+  /// Who came in and whose AI left, as its signed list had it last.
+  pub mut changes : Array[StoredChange]
+}
+
+/// A chat they go into by somebody's link: kept from before the server hears of it until its answer is here. Should that get
+/// lost, they are in it all the same, and the link leads nobody into it a second time. (The link itself is not theirs: it is
+/// never kept.)
+pub struct StoredJoin {
+  pub channel_id : String
+  pub lookup_hash_b64 : String
+  pub task : String
+  pub peer_user_id : String
+  pub peer_name : String
+  pub peer_root_id_b64 : String
+  pub peer_account_type : String
+  pub at_ms : Int64
+}
+
+/// The chat `channel_id`, as one just come into: nothing of it was read yet.
+pub fn StoredChannel::bare(channel_id : String) -> StoredChannel {
+  StoredChannel::{
+    channel_id,
+    title: "",
+    task: "",
+    for_join_link: true,
+    join_secret_b64: "",
+    join_lookup_hash_b64: "",
+    made_by_me: false,
+    creator_root_id_b64: "",
+    peer_user_id: "",
+    peer_name: "",
+    peer_name_said: false,
+    peer_root_id_b64: "",
+    peer_account_type: "",
+    roster_seq: 0L,
+    roster_head_b64: "",
+    verified_roster_heads_b64: [],
+    current_epoch: 1L,
+    join_epoch: 1L,
+    epoch_keys: [],
+    last_seq: 0L,
+    last_msg_hash_b64: b64u(zeros(32)),
+    sender_seq: 0L,
+    over: false,
+    over_reason: "",
+    over_by_name: "",
+    over_who_name: "",
+    pending_op: "",
+    order_doubt: false,
+    from_start: false,
+    link_until_ms: 0L,
+    link_out: false,
+    changes: [],
+  }
 }
 
 pub struct WebState {
@@ -174,6 +236,7 @@ pub struct WebState {
   pub parts_due : Array[Int]
   pub pending_invites : Array[PendingInvite]
   pub unsent : Array[StoredUnsent]
+  pub joins : Array[StoredJoin]
 }
 
 /// So many messages are kept together. Whatever is said or changes, only the part it is in is written anew.
@@ -205,7 +268,59 @@ pub fn WebState::empty() -> WebState {
     parts_due: [],
     pending_invites: [],
     unsent: [],
+    joins: [],
   }
+}
+
+/// The chat they came into by the link `lookup_hash_b64`.
+pub fn WebState::chat_by_link(self : WebState, lookup_hash_b64 : String) -> Option[StoredChannel] {
+  for ch in self.channels {
+    if lookup_hash_b64 != "" && ch.join_lookup_hash_b64 == lookup_hash_b64 {
+      return Some(ch)
+    }
+  }
+  None
+}
+
+pub fn WebState::join_by_link(self : WebState, lookup_hash_b64 : String) -> Option[StoredJoin] {
+  for j in self.joins {
+    if lookup_hash_b64 != "" && j.lookup_hash_b64 == lookup_hash_b64 {
+      return Some(j)
+    }
+  }
+  None
+}
+
+pub fn WebState::keep_join(self : WebState, next : StoredJoin) -> Unit {
+  self.drop_join(next.channel_id)
+  self.joins.push(next)
+}
+
+pub fn WebState::drop_join(self : WebState, channel_id : String) -> Unit {
+  let keep : Array[StoredJoin] = []
+  for j in self.joins {
+    if j.channel_id != channel_id {
+      keep.push(j)
+    }
+  }
+  self.joins.clear()
+  for j in keep {
+    self.joins.push(j)
+  }
+}
+
+/// Lets go of what is kept of comings in whose chat is here, or that nothing was heard of in a week. Whether there were any.
+pub fn WebState::drop_old_joins(self : WebState, now_ms : Int64) -> Bool {
+  let old : Array[String] = []
+  for j in self.joins {
+    if self.find_channel(j.channel_id) is Some(_) || now_ms - j.at_ms > 7L * 86400000L {
+      old.push(j.channel_id)
+    }
+  }
+  for cid in old {
+    self.drop_join(cid)
+  }
+  old.length() > 0
 }
 
 pub fn WebState::find_unsent(self : WebState, cid : String, req_id : String) -> Option[StoredUnsent] {
@@ -477,6 +592,8 @@ pub fn WebState::to_json_str(self : WebState) -> String {
     for rh in ch.verified_roster_heads_b64 {
       rh_arr.push(json::Json::str(rh))
     }
+    let changes : Array[json::Json] = []
+    for one in ch.changes { changes.push(one.to_json()) }
     ch_arr.push(json::Json::obj([
       ("channel_id", json::Json::str(ch.channel_id)),
       ("title", json::Json::str(ch.title)),
@@ -506,6 +623,10 @@ pub fn WebState::to_json_str(self : WebState) -> String {
       ("over_who_name", json::Json::str(ch.over_who_name)),
       ("pending_op", json::Json::str(ch.pending_op)),
       ("order_doubt", json::Json::bool(ch.order_doubt)),
+      ("from_start", json::Json::bool(ch.from_start)),
+      ("link_until_ms", json::Json::int(ch.link_until_ms)),
+      ("link_out", json::Json::bool(ch.link_out)),
+      ("changes", json::Json::arr(changes)),
     ]))
   }
   let pin_arr : Array[json::Json] = []
@@ -519,6 +640,7 @@ pub fn WebState::to_json_str(self : WebState) -> String {
       ("expires_at_ms", json::Json::int(p.expires_at_ms)),
       ("local_deadline_ms", json::Json::int(p.local_deadline_ms)),
       ("wait_stopped", json::Json::bool(p.wait_stopped)),
+      ("words_out", json::Json::bool(p.words_out)),
     ]))
   }
   let unsent_arr : Array[json::Json] = []
@@ -542,6 +664,19 @@ pub fn WebState::to_json_str(self : WebState) -> String {
       ("sealed_msg_hash_b64", json::Json::str(u.sealed_msg_hash_b64)),
       ("sealed_sender_seq", json::Json::int(u.sealed_sender_seq)),
       ("sealed_at_ms", json::Json::int(u.sealed_at_ms)),
+    ]))
+  }
+  let join_arr : Array[json::Json] = []
+  for g in self.joins {
+    join_arr.push(json::Json::obj([
+      ("channel_id", json::Json::str(g.channel_id)),
+      ("lookup_hash_b64", json::Json::str(g.lookup_hash_b64)),
+      ("task", json::Json::str(g.task)),
+      ("peer_user_id", json::Json::str(g.peer_user_id)),
+      ("peer_name", json::Json::str(g.peer_name)),
+      ("peer_root_id_b64", json::Json::str(g.peer_root_id_b64)),
+      ("peer_account_type", json::Json::str(g.peer_account_type)),
+      ("at_ms", json::Json::int(g.at_ms)),
     ]))
   }
   json_str(json::Json::obj([
@@ -569,6 +704,7 @@ pub fn WebState::to_json_str(self : WebState) -> String {
     ("messages_kept", json::Json::int(self.messages.length().to_int64())),
     ("pending_invites", json::Json::arr(pin_arr)),
     ("unsent", json::Json::arr(unsent_arr)),
+    ("joins", json::Json::arr(join_arr)),
   ]))
 }
 
@@ -663,6 +799,8 @@ pub fn WebState::from_json_str(raw : String, parts~ : Array[String] = []) -> Res
         _ => ()
       }
     }
+    let changes : Array[StoredChange] = []
+    for one in cj.get_array("changes").unwrap_or([]) { changes.push(StoredChange::from_json(one)) }
     let je = json_get_i64_any(cj, "join_epoch")
     st.channels.push(StoredChannel::{
       channel_id: cj.get_str("channel_id").unwrap_or(""),
@@ -693,6 +831,11 @@ pub fn WebState::from_json_str(raw : String, parts~ : Array[String] = []) -> Res
       over_who_name: cj.get_str("over_who_name").unwrap_or(""),
       pending_op: cj.get_str("pending_op").unwrap_or(""),
       order_doubt: cj.get_bool("order_doubt").unwrap_or(false),
+      from_start: cj.get_bool("from_start").unwrap_or(false),
+      link_until_ms: json_get_i64_any(cj, "link_until_ms"),
+      // (what was made before this was kept was copied as it was made)
+      link_out: cj.get_bool("link_out").unwrap_or(true),
+      changes,
     })
   }
   if v == 2L {
@@ -725,6 +868,7 @@ pub fn WebState::from_json_str(raw : String, parts~ : Array[String] = []) -> Res
         expires_at_ms: json_get_i64_any(pj, "expires_at_ms"),
         local_deadline_ms: json_get_i64_any(pj, "local_deadline_ms"),
         wait_stopped: pj.get_bool("wait_stopped").unwrap_or(false),
+        words_out: pj.get_bool("words_out").unwrap_or(true),
       })
     }
   }
@@ -752,6 +896,22 @@ pub fn WebState::from_json_str(raw : String, parts~ : Array[String] = []) -> Res
         sealed_msg_hash_b64: uj.get_str("sealed_msg_hash_b64").unwrap_or(""),
         sealed_sender_seq: json_get_i64_any(uj, "sealed_sender_seq"),
         sealed_at_ms: json_get_i64_any(uj, "sealed_at_ms"),
+      })
+    }
+  }
+  for gj in j.get_array("joins").unwrap_or([]) {
+    let cid = gj.get_str("channel_id").unwrap_or("")
+    let root = gj.get_str("peer_root_id_b64").unwrap_or("")
+    if cid != "" && root != "" {
+      st.joins.push(StoredJoin::{
+        channel_id: cid,
+        lookup_hash_b64: gj.get_str("lookup_hash_b64").unwrap_or(""),
+        task: gj.get_str("task").unwrap_or(""),
+        peer_user_id: gj.get_str("peer_user_id").unwrap_or(""),
+        peer_name: gj.get_str("peer_name").unwrap_or(""),
+        peer_root_id_b64: root,
+        peer_account_type: gj.get_str("peer_account_type").unwrap_or(""),
+        at_ms: json_get_i64_any(gj, "at_ms"),
       })
     }
   }
