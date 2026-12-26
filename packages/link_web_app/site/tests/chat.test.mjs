@@ -234,12 +234,14 @@ test("native chat", { timeout: 60000 }, async t => {
         return [x, y, width, height, invitation === button, caption === button.querySelector("span").firstChild];
       })()`);
       const initial = await rect();
+      assert.equal(await read("editor.placeholder"), "也可以先说说要做什么");
       assert.equal(await read("invitation.querySelector('svg').getBoundingClientRect().width > 0"), width >= 768);
       assert.equal(await read("caption.data"), width < 768 ? "邀请对方" : "先邀请对方");
       assert.deepEqual(await speech("#invite"), [await read("caption.data"), "复制链接给 TA"]);
       assert.deepEqual(await speech("#copy-ai"), ["复制指令给我的 AI", undefined]);
       await type("one");
       await enter();
+      assert.equal(await read("editor.placeholder"), "发消息");
       assert.deepEqual(await rect(), initial);
       const [[, request]] = await commands("StartChatLinkOnly");
       await tap("#invite", async () => {
@@ -324,6 +326,7 @@ test("native chat", { timeout: 60000 }, async t => {
       assert(!await visible("#chat-agents"));
       await emit("LinkAdmitted", "old", "L");
       assert(!await visible("#chat-help"));
+      assert.equal(await read("editor.placeholder"), "发消息", "my AI joining does not add a second side");
       assert.equal(await top(), first, "the AI's arrival keeps the first message still");
       assert.equal((await status()).trim(), "我的 AI");
       assert.match(await read("document.getElementById('chat-note').innerText"), /我的 AI 已加入/);
@@ -772,6 +775,7 @@ test("native chat", { timeout: 60000 }, async t => {
     assert(copy.every(r => r.x === copy[0].x && r.y === copy[0].y && r.pane === copy[0].pane));
     assert.deepEqual(await selection(), before);
     const frames = await join();
+    assert.equal(await read("editor.placeholder"), "补充一句，双方都能看到");
     assert(frames.every(r => r.bottom === 792 && r.radius === "20px" && r.inset === 10));
     assert(frames.every((r, i) => !i || r.height >= frames[i - 1].height));
     assert(frames.some(r => r.height > 40 && r.height < 74));

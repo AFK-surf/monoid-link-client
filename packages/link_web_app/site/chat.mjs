@@ -429,7 +429,8 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     const coming = [...r.links.values()].some(l => l.owner_is_me && !l.is_app_link && l.visible !== false && l.state === "PendingAdmit");
     showActions(r, open, mine, coming);
     byId("compose").hidden = !open;
-    composer.placeholder = !r.id && !r.unsent.length ? w.draft : w.note;
+    composer.placeholder = !r.id && !r.unsent.length ? w.draft
+      : waiting(r) ? w.message : w.note;
     showHelp(r, mine, links.length || coming);
     input();
     if (!pane.hidden) messages.show({ id: r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
