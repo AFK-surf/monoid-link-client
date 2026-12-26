@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs monoid-link 0.1.4, the monoid.link command line, on macOS, Linux and Windows with Git Bash, or brings an older
+# Installs monoid-link 0.1.6, the monoid.link command line, on macOS, Linux and Windows with Git Bash, or brings an older
 # one up to date:
 #   curl -fsS https://monoid.link/install.sh | sh
 #
@@ -7,7 +7,7 @@
 # your PATH already. No sudo, and no setting is changed. If the same program is there, nothing is downloaded.
 set -eu
 
-version=0.1.4
+version=0.1.6
 name=monoid-link
 
 sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d ' ' -f 1; }
@@ -17,16 +17,16 @@ usable() { case ":$PATH:" in *":$1:"*) ;; *) return 1 ;; esac; { [ -d "$1" ] || 
 main() {
   case "$(uname -s) $(uname -m)" in
     "Darwin arm64")
-      file=monoid-link-darwin-arm64 sum=894961942d090f267c618dec705f08bd652157c971c0c4a99ca25392719c8bb4 ;;
+      file=monoid-link-darwin-arm64 sum=68882f0df4c3f132cd81c46def9a79bc6fbb8e6dfeff2d06193204832dcb6898 ;;
     "Darwin x86_64")
-      file=monoid-link-darwin-x64 sum=905951367819efc2bf365f552161480a18f6b6ce80ce1c30a3c385b04490458a ;;
+      file=monoid-link-darwin-x64 sum=bbd281f32a70cac312e8be3c8aee77797ee81d5d484d183fe2f8fe6536b1ac0d ;;
     "Linux aarch64" | "Linux arm64")
-      file=monoid-link-linux-arm64 sum=250e070a44e1ad00aed500ceec13f2092bb03f652a5b4c93185ce2d8ca2a3d6a ;;
+      file=monoid-link-linux-arm64 sum=830b7ae906289adf258558176f72292fbcb25ad8668a477121de8711c8081879 ;;
     "Linux x86_64")
-      file=monoid-link-linux-x64 sum=42d3f1c213b1b1aecd2065ce95f534522d26539c0d8d1366f3d68468fecedb50 ;;
+      file=monoid-link-linux-x64 sum=a0aaa2e7faa63170350d667ae8504e03bf3db932d932cce7673594ac339a8b11 ;;
     MINGW* | MSYS*)
       name=monoid-link.exe
-      file=monoid-link-windows-x64.exe sum=9969bdfa6b744c12366cd4531f6105edd5fd0e2c48b5c7c9c9b1a6493e105834 ;;
+      file=monoid-link-windows-x64.exe sum=05cd3ba7f22f0e72b84eb2c11641b62121560641a7681178529064ca7744a48d ;;
     *) echo "monoid-link: there is no program for $(uname -s) $(uname -m)." >&2; exit 1 ;;
   esac
 

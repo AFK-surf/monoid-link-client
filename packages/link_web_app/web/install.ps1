@@ -1,4 +1,4 @@
-# Installs monoid-link 0.1.4, the monoid.link command line, on Windows, or brings an older one up to date:
+# Installs monoid-link 0.1.6, the monoid.link command line, on Windows, or brings an older one up to date:
 #   powershell -c "irm https://monoid.link/install.ps1 | iex"
 # On Linux, in WSL and on macOS it is this instead:
 #   curl -fsS https://monoid.link/install.sh | sh
@@ -11,8 +11,8 @@
   $ProgressPreference = 'SilentlyContinue'
   $PSNativeCommandUseErrorActionPreference = $false
 
-  $version = '0.1.4'
-  $sum = '9969bdfa6b744c12366cd4531f6105edd5fd0e2c48b5c7c9c9b1a6493e105834'
+  $version = '0.1.6'
+  $sum = '05cd3ba7f22f0e72b84eb2c11641b62121560641a7681178529064ca7744a48d'
 
   # (`Get-FileHash` is not there in a Windows PowerShell that PowerShell 7 started)
   function Sha256($file) {
