@@ -124,22 +124,32 @@ export async function getOrCreateKey(db, subtle) {
   });
 }
 
+// All but the messages is one record, `STATE_ID`. The messages may be in it, or beside it in parts: as many as it says it
+// has (`parts`), under the numbers from 0 on, each bound to its own, so that none is ever read in the place of another.
+const cipher = (iv, part) =>
+  part === undefined ? { name: "AES-GCM", iv } : { name: "AES-GCM", iv, additionalData: enc.encode(`part ${part}`) };
+
+// What is kept, as it stood at one moment. Parts it does not speak of are none of it.
 export async function loadEncryptedState(db, subtle) {
   const tx = db.transaction([STORE_KEYS, STORE_STATE], "readonly");
-  const keyP = idbReq(tx.objectStore(STORE_KEYS).get(KEY_ID));
-  const blobP = idbReq(tx.objectStore(STORE_STATE).get(STATE_ID));
-  const [key, blob] = await Promise.all([keyP, blobP]);
-  if (!key && !blob) return "";
-  if (!blob) return "";
-  if (!key || !blob.iv || !blob.ct) {
-    throw new Error("Encrypted local store is incomplete or missing decryption key");
-  }
-  const pt = await subtle.decrypt(
-    { name: "AES-GCM", iv: blob.iv },
-    key,
-    blob.ct,
-  );
-  return dec.decode(pt);
+  const kept = tx.objectStore(STORE_STATE);
+  const [key, state, beside] = await Promise.all([
+    idbReq(tx.objectStore(STORE_KEYS).get(KEY_ID)),
+    idbReq(kept.get(STATE_ID)),
+    idbReq(kept.getAll(IDBKeyRange.bound(0, Infinity))),
+  ]);
+  if (!state) return { value: "", parts: [] };
+  const open = async (record, part) => {
+    if (!key || !record?.iv || !record.ct) {
+      throw new Error("Encrypted local store is incomplete or missing decryption key");
+    }
+    return dec.decode(await subtle.decrypt(cipher(record.iv, part), key, record.ct));
+  };
+  const [value, ...parts] = await Promise.all([
+    open(state),
+    ...Array.from({ length: state.parts || 0 }, (_, part) => open(beside[part], part)),
+  ]);
+  return { value, parts };
 }
 
 // Encrypt outside any transaction, then verify `owner === ownerId` AND write state in ONE readwrite tx.

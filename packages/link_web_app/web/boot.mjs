@@ -778,8 +778,12 @@ const postBridge = (obj) => {
   }
 };
 
-// Serialize state writes to avoid out-of-order IndexedDB puts.
+// Serialize state writes to avoid out-of-order IndexedDB puts. One at most waits for its turn, `nextWrite`, and takes what
+// comes meanwhile: a state that was changed again before it could be written is not written, nor one from before the chats
+// were last cleared (`clears`).
 let writeChain = Promise.resolve();
+let nextWrite = null;
+let clears = 0;
 let wsRetryTimer = 0;
 let wsPingTimer = 0;
 let wsPongTimer = 0;
@@ -911,13 +915,13 @@ function handleWebOp(kind, arg) {
     if (bootStoreHandled) return;
     bootStoreHandled = true;
     bootStorePromise
-      .then((value) => {
+      .then(({ value, parts }) => {
         if (bootStoreFailed || !tabOwned) {
           postBridge({ t: "store_get_err", error: "store unavailable or tab lost ownership" });
           return;
         }
         bootStoreLoaded = true;
-        postBridge({ t: "store_get_ok", value });
+        postBridge({ t: "store_get_ok", value, parts });
       })
       .catch((err) => {
         console.error("monoid.link store_get failed", err);
@@ -936,11 +940,17 @@ function handleWebOp(kind, arg) {
       console.error("monoid.link refused store_put (boot store not loaded, corrupt, or lost tab ownership)");
       return;
     }
+    if (nextWrite) {
+      nextWrite.text = arg;
+      return;
+    }
+    const write = (nextWrite = { text: arg, clears });
     writeChain = writeChain
       .then(async () => {
-        if (!bootStoreLoaded || !tabOwned || bootStoreFailed) return;
+        if (nextWrite === write) nextWrite = null;
+        if (write.clears !== clears || !bootStoreLoaded || !tabOwned || bootStoreFailed) return;
         const db = await ensureDb();
-        const res = await saveEncryptedState(db, TAB_OWNER_ID, crypto.subtle, crypto, arg);
+        const res = await saveEncryptedState(db, TAB_OWNER_ID, crypto.subtle, crypto, write.text);
         if (!res.ok) {
           if (res.reason === "owner_lost") {
             handleTabTakenOver();
@@ -964,6 +974,9 @@ function handleWebOp(kind, arg) {
     cancelAdmitRetry();
     cancelArmedCopy();
     settlePendingManualCopy(false);
+    // (what comes from here on is written after it)
+    clears += 1;
+    nextWrite = null;
     writeChain = writeChain
       .then(async () => {
         // (the chats are another tab's by now)
