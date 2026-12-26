@@ -26,7 +26,7 @@ test("native chat", { timeout: 60000 }, async t => {
   const say = (seq, position, agent = false) => event({
     t: "HydrateMessage", previous: -1, position,
     a: [{ channel_id: "old", seq, row: "0", note: { t: "Said", a: [] },
-      shown_body: agent ? "reply" : "same", author: agent ? "Codex" : "Maya",
+      shown_body: agent ? "reply" : "same", author: agent ? "Maya的 AI" : "Maya",
       mine: false, agent, sent_at_ms: "500" }],
   });
   async function mount({ width = 1280, joining = false, before = "", lang = "zh" } = {}) {
@@ -197,6 +197,7 @@ test("native chat", { timeout: 60000 }, async t => {
     await tap("#ime");
     await type("draft");
     await tap("#more");
+    assert(!await read("document.getElementById('dialog-body').innerText.includes('查看双方发言')"));
     await back();
     assert(!await visible("#chat-dialog"));
     assert(!await visible("#chat-list"));
@@ -220,6 +221,8 @@ test("native chat", { timeout: 60000 }, async t => {
         return [x, y, width, height, invitation === button, caption === button.querySelector("span").firstChild];
       })()`);
       const initial = await rect();
+      assert.equal(await read("invitation.querySelector('svg').getBoundingClientRect().width > 0"), width >= 768);
+      assert.equal(await read("caption.data"), width < 768 ? "邀请对方" : "先邀请对方");
       await type("one");
       await enter();
       assert.deepEqual(await rect(), initial);
@@ -231,6 +234,7 @@ test("native chat", { timeout: 60000 }, async t => {
           shown_body: "one", author: "Lin", mine: true, agent: false, sent_at_ms: "500",
         }] });
         assert.deepEqual(await rect(), initial);
+        assert.equal(await visible("#split"), false);
       }, 8, width === 390);
       assert.deepEqual(await commands("LinkAgain"), [["a"]]);
       await emit("LinkReady", "a", "link");
@@ -281,12 +285,16 @@ test("native chat", { timeout: 60000 }, async t => {
   });
 
   const myAI = { channel_id: "old", link_id: "L", owner_is_me: true,
-    state: "Connected", agent_label: "Claude", label: "我的 Claude" };
-  const theirAI = { ...myAI, link_id: "R", owner_is_me: false, agent_label: "Codex", label: "Maya 的 Codex" };
+    state: "Connected", agent_label: "Claude", label: "我的 AI" };
+  const theirAI = { ...myAI, link_id: "R", owner_is_me: false, agent_label: "Codex", label: "Maya的 AI" };
   const status = () => read("document.querySelector('#chat-agents')?.innerText || ''");
-  await t.test("the invitation, arrival and first answer have distinct, persistent feedback", async () => {
+  const dots = () => read(`[...document.querySelectorAll("#chat-agents .online:not([hidden])")]
+    .map(dot => dot.nextElementSibling.textContent)`);
+  await t.test("show the AI joining, not a claim about what the model is doing", async () => {
     for (const width of [390, 1280]) {
       await firstMessage(width, "zh");
+      const top = () => read("document.querySelector('.msg-center .msg-words').getBoundingClientRect().top");
+      const first = await top();
       await tap("#copy-ai");
       await emit("HydrateLink", { ...myAI, state: "WaitingRedeem" });
       await emit("AiStepChanged", { t: "Elsewhere", a: ["", "instructions", "L", "20000"] });
@@ -297,32 +305,80 @@ test("native chat", { timeout: 60000 }, async t => {
       assert(!await visible("#chat-agents"));
       await emit("LinkAdmitted", "old", "L");
       assert(!await visible("#chat-help"));
-      assert.equal((await status()).trim(), "我的 Claude");
-      assert.match(await read("document.getElementById('chat-note').innerText"), /Claude 已加入/);
+      assert.equal(await top(), first, "the AI's arrival keeps the first message still");
+      assert.equal((await status()).trim(), "我的 AI");
+      assert.match(await read("document.getElementById('chat-note').innerText"), /我的 AI 已加入/);
       assert(!await visible("#chat-agents .online:not([hidden])"));
       await emit("ChatHere", "old", [], [["L", "Listens"]]);
-      assert.match(await status(), /在听/);
+      assert.equal(await status(), "我的 AI");
+      assert.deepEqual(await dots(), ["我的 AI"]);
       await type("next");
       await enter();
-      assert.match(await status(), /在听/);
       assert(!await visible(".msg-working"), "sending isn't proof that an AI has picked it up");
       await emit("ChatHere", "old", [], [["L", "Works"]]);
-      assert.match(await status(), /在想/);
-      assert(await visible("#chat-agents .thinking .online:not([hidden])"));
       await frame();
-      assert.match(await read("document.querySelector('.msg-window .msg-working:last-child')?.innerText || ''"),
-        /我的 Claude[\s\S]*在想/);
+      assert.equal(await status(), "我的 AI");
+      assert.deepEqual(await dots(), ["我的 AI"]);
+      assert(await visible(".msg-working[aria-hidden=true]"));
+      assert.equal(await read("document.querySelector('.msg-working').innerText"), "");
+      // A stopped process can still have this state after a later message.
+      // Neither message can be marked read or answered based on it.
+      await type("one more");
+      await enter();
+      await emit("ChatHere", "old", [], [["L", "Works"]]);
+      assert.doesNotMatch(await read("document.querySelector('#app').innerText"), /在听|在想|已收到|已读|正在输入|Claude|Codex/);
+      assert.equal(await read("document.querySelectorAll('.msg-working').length"), 1);
       await emit("ChatHere", "old", [], [["L", "Listens"]]);
       await frame();
       assert(!await visible(".msg-working"));
-      assert.match(await status(), /在听/);
+      assert.deepEqual(await dots(), ["我的 AI"]);
       await emit("ChatHere", "old", [], [["L", "Away"]]);
+      assert.deepEqual(await dots(), []);
+      assert.equal(await status(), "我的 AI");
       assert(!await visible("#chat-note"), "the arrival does not outlive the connection");
       assert(await visible("#chat-help button"));
       await emit("LinkDisconnected", "old", "L");
       assert(!await visible("#chat-agents"));
       assert(await visible("#copy-ai"));
     }
+  });
+
+  await t.test("an offline browser hides presence before the socket reports a loss", async () => {
+    await mount({ width: 390 });
+    await resume();
+    await emit("HydrateLink", myAI);
+    await emit("HydrateLink", theirAI);
+    await emit("ChatHere", "old", ["peer"], [["R", "Listens"]]);
+    await emit("ChatHere", "old", ["peer"], [["R", "Works"], ["L", "Away"]]);
+    await type("draft");
+    const network = offline => cdp("Network.emulateNetworkConditions", {
+      offline, downloadThroughput: -1, uploadThroughput: -1, latency: 0,
+    });
+    assert.deepEqual(await dots(), ["Maya的 AI"]);
+    assert(await visible(".msg-working"));
+    assert(await visible("#chat-help button"));
+    const peerDot = () => read("getComputedStyle(document.querySelector('#chat-title .online')).visibility");
+    assert.equal(await peerDot(), "visible");
+    try {
+      await network(true);
+      await frame();
+      assert.equal(await read("navigator.onLine"), false);
+      assert.deepEqual(await dots(), []);
+      assert.match(await status(), /Maya的 AI[\s\S]*我的 AI/);
+      assert(!await visible(".msg-working"));
+      assert(!await visible("#chat-help button"));
+      assert.equal(await peerDot(), "hidden");
+      await emit("WsConnectionState", false);
+    } finally {
+      await network(false);
+    }
+    await frame();
+    assert.deepEqual(await dots(), []);
+    await emit("ChatHere", "old", [], [["L", "Listens"]]);
+    await emit("WsConnectionState", true);
+    assert.deepEqual(await dots(), ["我的 AI"]);
+    assert(!await visible(".msg-working"));
+    assert.equal(await read("editor.value"), "draft");
   });
 
   await t.test("the two AIs report separately even when presence precedes the roster", async () => {
@@ -333,28 +389,98 @@ test("native chat", { timeout: 60000 }, async t => {
       assert(!await visible("#chat-agents"));
       await emit("HydrateLink", theirAI);
       await emit("HydrateLink", myAI);
-      assert.match(await status(), /Codex[\s\S]*在想[\s\S]*Claude[\s\S]*在听/);
-      if (width === 320) assert.doesNotMatch(await status(), /Maya|我的/);
-      else assert.match(await status(), /Maya 的 Codex[\s\S]*我的 Claude/);
+      assert.deepEqual(await dots(), ["Maya的 AI", "我的 AI"]);
+      assert(!await visible(".msg-working"), "a snapshot is not a new transition");
+      if (width === 320) {
+        assert.doesNotMatch(await status(), /Claude|Codex/);
+        const [back, title, more] = await read(`["#history", "#chat-title", "#more"].map(s => {
+          const r = document.querySelector(s).getBoundingClientRect();
+          return r.top + r.height / 2;
+        })`);
+        assert(Math.abs(back - title) < 0.5 && Math.abs(more - title) < 0.5, "the title lines up with both buttons");
+      } else assert.match(await status(), /Maya的 AI[\s\S]*我的 AI/);
       assert(!await visible("#chat-note"), "loading an existing room isn't a new arrival");
       await emit("HydrateLink", { ...myAI, link_id: "app", is_app_link: true, label: "hidden" });
       await emit("HydrateLink", { ...myAI, link_id: "hidden", visible: false, label: "hidden" });
       assert.doesNotMatch(await status(), /hidden/);
       await emit("ChatHere", "another-room", [], [["L", "Away"]]);
-      assert.match(await status(), /Claude[\s\S]*在听/);
+      assert.deepEqual(await dots(), ["Maya的 AI", "我的 AI"]);
       await emit("WsConnectionState", false);
-      assert.doesNotMatch(await status(), /在听|在想|离开/);
+      assert.deepEqual(await dots(), []);
       await emit("WsConnectionState", true);
       await emit("ChatHere", "old", [], [["R", "Away"]]);
-      assert.match(await status(), /Codex[\s\S]*离开[\s\S]*Claude/);
+      assert.match(await status(), /Maya的 AI[\s\S]*我的 AI/);
+      assert.deepEqual(await dots(), []);
       assert.doesNotMatch(await status(), /已加入/);
-      await emit("HydrateLink", { ...theirAI, agent_label: "Claude", label: "Maya 的 Claude" });
-      assert.match(await status(), /Maya 的 Claude[\s\S]*离开[\s\S]*我的 Claude/);
+      await emit("HydrateLink", { ...theirAI, agent_label: "Claude", label: "Maya的 AI" });
+      assert.match(await status(), /Maya的 AI[\s\S]*我的 AI/);
+      assert.deepEqual(await dots(), []);
       assert(!await visible("#chat-help button"), "only the owner can recall an AI");
       await emit("ChatHere", "old", [], []);
-      assert.doesNotMatch(await status(), /在听|在想|离开/);
+      assert.deepEqual(await dots(), []);
       await emit("HydrateChannel", { ...channel("old", "peer"), can_send: false, over: { t: "ILeft" } });
       assert(!await visible("#chat-agents"));
+    }
+  });
+
+  await t.test("activity follows a live transition and expires once, without restarting on identical reports", async () => {
+    await mount({ width: 390 });
+    await resume();
+    await emit("HydrateLink", theirAI);
+    await emit("HydrateLink", myAI);
+    await say("1", 0);
+    const report = (a, b) => emit("ChatHere", "old", [], [["R", a], ["L", b]]);
+    const count = () => read("document.querySelectorAll('.msg-working').length");
+    await report("Works", "Works");
+    assert.equal(await count(), 0);
+    await run(`window.indicators = new Map();
+      const later = window.setTimeout, cancel = window.clearTimeout;
+      window.setTimeout = (f, ms, ...args) => {
+        if (ms !== 120000) return later(f, ms, ...args);
+        indicators.set(f, ms);
+        return f;
+      };
+      window.clearTimeout = id => { if (!indicators.delete(id)) cancel(id); };`);
+    await report("Listens", "Listens");
+    await report("Works", "Works");
+    await frame();
+    assert.equal(await count(), 1, "one decoration for a chat even when both AIs report activity");
+    assert.equal(await read("indicators.size"), 2);
+    await say("2", 1, true);
+    await frame();
+    assert.equal(await count(), 1, "only the AI that replied stops");
+    await run("window.deadline = [...indicators.keys()][0]");
+    await report("Works", "Works");
+    assert(await read("indicators.size === 1 && indicators.has(deadline)"));
+    await run("deadline()");
+    await report("Works", "Works");
+    assert.equal(await count(), 0, "a duplicate doesn't extend a stale report");
+    await report("Listens", "Listens");
+    await report("Works", "Works");
+    await emit("LinkDisconnected", "old", "R");
+    await frame();
+    assert.equal(await count(), 1);
+    await report("Works", "Away");
+    await frame();
+    assert.equal(await count(), 0);
+  });
+
+  await t.test("a long name at 320px leaves both AI labels intact", async () => {
+    for (const [lang, mine, suffix] of [["en", "My AI", "'s AI"], ["ja", "私の AI", "さんの AI"]]) {
+      await mount({ width: 320, lang });
+      await resume();
+      const owner = "Maya ".repeat(30).trim();
+      await emit("HydrateLink", { ...theirAI, owner, label: owner + suffix });
+      await emit("HydrateLink", { ...myAI, label: mine });
+      await emit("ChatHere", "old", ["peer"], [["R", "Works"], ["L", "Works"]]);
+      assert.deepEqual(await dots(), [owner + suffix, mine]);
+      const geometry = await read(`(() => {
+        const [peer, me] = document.querySelectorAll("#chat-agents bdi");
+        const onlyName = peer.querySelector("span");
+        return [onlyName.scrollWidth > onlyName.clientWidth, me.scrollWidth <= me.clientWidth,
+          peer.scrollWidth <= peer.clientWidth + 1, document.body.scrollWidth <= innerWidth];
+      })()`);
+      assert.deepEqual(geometry, [true, true, true, true]);
     }
   });
 
@@ -413,11 +539,22 @@ test("native chat", { timeout: 60000 }, async t => {
       await mount({ width });
       await resume();
       await say("9007199254740993", 0);
-      assert.equal(await visible("#split"), width === 390);
+      assert(!await visible("#split"));
       await say("9007199254740994", 1, true);
       await say("9007199254740995", 2);
-      await tap("#split");
+      const remarks = async () => {
+        if (width === 999) return tap("#split");
+        assert.deepEqual(await read(`[...document.querySelectorAll(".chat-actions:last-child button")]
+          .filter(b => b.offsetWidth).map(b => b.id)`), ["more"]);
+        await tap("#more");
+        const first = "#dialog-body button:first-child";
+        assert.equal(await read(`document.querySelector("${first}").textContent`), "查看双方发言");
+        await tap(first);
+        assert(!await visible("#chat-dialog"));
+      };
+      await remarks();
       const sheet = "#messages dialog[open]";
+      await emit("ChatHere", "old", ["peer"], []);
       assert.deepEqual(await read(`(() => {
         const box = document.querySelector('${sheet}').getBoundingClientRect();
         return [box.width, box.height];
@@ -426,7 +563,7 @@ test("native chat", { timeout: 60000 }, async t => {
       assert(!await visible(sheet));
       assert(await visible('.msg-center [data-seq="9007199254740995"].msg-picked'));
       if (width === 390) {
-        await tap("#split");
+        await remarks();
         assert.equal(await read("history.state.mlChat"), 2);
         await back();
         assert(!await visible(sheet));

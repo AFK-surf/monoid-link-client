@@ -551,7 +551,7 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
       if (m.working) {
         if (unchanged(old, row, "working")) return old;
         const node = slot(row, "working", "msg-working");
-        node.append(el("bdi", "msg-author", m.author), el("i", "online"), el("span", "", w.thinking));
+        node.setAttribute("aria-hidden", "true");
         return node;
       }
       const selected = picked === key;
@@ -749,9 +749,7 @@ export function mountMessages({ root, lang, send, copy, words: w = chatWords(lan
       sent = main.rows.length;
       for (const u of unsent) main.push(keyOf(u), u);
       // Only a live part of the window, never a message, history entry or jump target.
-      for (const ai of state.working ?? []) {
-        main.push("working:" + ai.id, { working: true, author: ai.author });
-      }
+      if (state.working) main.push("working", { working: true });
       if (previous) main.restore(previous);
       split = wide && hasAI;
       board.classList.toggle("msg-solo", !hasAI);
