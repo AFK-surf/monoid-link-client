@@ -1,0 +1,1970 @@
+///| PR B unit tests for post-quantum suite 2 upgrade (`device.rekey`, `recovery.rotate`),
+///| monotonic `keychain_heads.json`, `retired_sk_device_boxes`, creation-time `min_suite`,
+///| per-person suite 2 sealing, symmetric sibling backfill, `WaitingOtherDevice` gating,
+///| and `NotJoined::OldKey` / auto-upgrade on start chat.
+
+fn s2b_make_entry(
+  root : Bytes,
+  seq : Int64,
+  prev_hash : Bytes,
+  kind : String,
+  dev : Option[PersonDevice],
+  revoked_id : String,
+  pk_rec : Bytes,
+  pk_bk : Bytes,
+  signer_kind : String,
+  signer_id : String,
+  sk_sign : Bytes,
+  ts : Int64,
+) -> (Bytes, json::Json) {
+  let un = ao_ok(person_entry_unsigned_cbor_native(seq, prev_hash, kind, dev, revoked_id, pk_rec, pk_bk, signer_kind, signer_id, ts))
+  let sig = ao_ok(sign_person_entry_native(sk_sign, un))
+  let signed = ao_ok(person_entry_signed_cbor_native(seq, prev_hash, kind, dev, revoked_id, pk_rec, pk_bk, signer_kind, signer_id, ts, sig))
+  let eh = crypto::sha256(signed)
+  let fields : Array[(String, json::Json)] = [
+    ("root_id", json::Json::str(b64url_encode(root))),
+    ("seq", json::Json::int(seq)),
+    ("prev_hash", json::Json::str(b64url_encode(prev_hash))),
+    ("entry_hash", json::Json::str(b64url_encode(eh))),
+    ("kind", json::Json::str(kind)),
+    ("signer_kind", json::Json::str(signer_kind)),
+    ("signer_id", json::Json::str(signer_id)),
+    ("entry_b64", json::Json::str(b64url_encode(signed))),
+    ("created_at_ms", json::Json::int(ts)),
+  ]
+  match dev {
+    Some(d) => {
+      fields.push(("device_id", json::Json::str(d.device_id)))
+      fields.push(("pk_device_sign", json::Json::str(b64url_encode(d.pk_device_sign))))
+    }
+    None => ()
+  }
+  (eh, json::Json::obj(fields))
+}
+
+fn s2b_xwing_pk(seed_tag : String) -> (Bytes, Bytes) {
+  let sk = crypto::sha256(seed_tag.to_bytes())
+  let pk = match link_core::box_public_key(sk) { Ok(p) => p; Err(_) => panic("xwing pk: " + seed_tag) }
+  (sk, pk)
+}
+
+fn s2b_x25519_pk(seed_tag : String) -> (Bytes, Bytes) {
+  let sk = crypto::sha256(seed_tag.to_bytes())
+  let pk = match crypto::x25519_public_key(sk) { Ok(p) => p; Err(_) => panic("x25519 pk: " + seed_tag) }
+  (sk, pk)
+}
+
+test "prb: init_roster app_audit accepts 1216B pk_app_box and rejects invalid length" {
+  let lin = ao_person(1, "lin", "Lin", ao_uuid(201))
+  let lin_kc = ao_ok(verify_person_keychain_native([lin.entry, lin.entry2], b64url_encode(lin.root)))
+  let chains = [link_core::VerifiedMemberChain::{ user_id: lin.uid, chain: lin_kc.core_chain }]
+  let app_pk_s = match crypto::ed25519_public_key(crypto::sha256("s2b-app-sign".to_bytes())) { Ok(p) => p; Err(_) => panic("app_pk_s") }
+  let (_, app_pk_v2) = s2b_xwing_pk("s2b-app-box-v2")
+  let (_, app_pk_v1) = s2b_x25519_pk("s2b-app-box-v1")
+  let cid = ao_uuid(202)
+  let commit = match link_core::compute_epoch_key_commit(cid, 1L, crypto::sha256("s2b-app-ep1".to_bytes())) { Ok(c) => c; Err(_) => panic("commit") }
+  let mk = fn(pk_b : Bytes) -> link_core::RosterEntry {
+    match link_core::sign_roster_entry(link_core::RosterEntry::{
+      channel_id: cid, roster_seq: 0L, prev_hash: zeros(32), kind: link_core::RosterEntryKind::ChannelCreate,
+      epoch_id: 1L, actor_kind: link_core::RosterActorKind::Device, actor_root_id: lin.root,
+      actor_id: lin.did, actor_keychain_seq: 0L,
+      payload: link_core::RosterPayload::{
+        ..link_core::RosterPayload::empty(),
+        channel_kind: Some(link_core::ChannelKind::AppAudit),
+        epoch_key_commit: Some(commit),
+        member_root_id: None,
+        member_user_id: Some(lin.uid),
+        binding_id: Some(ao_uuid(203)),
+        pk_app_sign: Some(app_pk_s),
+        pk_app_box: Some(pk_b),
+        link_id: None, pk_agent_sign: None, pk_agent_box: None, inviter_root_id: None,
+        anchor_seq: None, anchor_msg_hash: None, expires_at_ms: None,
+      },
+      created_at_ms: ao_t0, sig: Bytes::new(0),
+    }, lin.sk_sign) { Ok(e) => e; Err(_) => panic("sign_roster_entry") }
+  }
+  debug_assert(link_core::init_roster(cid, mk(app_pk_v2), chains).is_ok(), "1216B pk_app_box accepted")
+  debug_assert(link_core::init_roster(cid, mk(app_pk_v1), chains).is_ok(), "32B pk_app_box accepted")
+  debug_assert(link_core::init_roster(cid, mk(Bytes::new(16)), chains).is_err(), "16B pk_app_box rejected")
+}
+
+test "prb: chat_min_suite_native is fixed at creation" {
+  // Case A: suite 2 creator creates chat, then adds a 32B suite 1 sibling -> chat stays suite 2.
+  let lin = ao_person(1, "lin", "Lin", ao_uuid(211))
+  let (_, leg_pk) = s2b_x25519_pk("s2b-min-leg-sib")
+  let sib_sk = crypto::sha256("s2b-min-sib-s".to_bytes())
+  let sib_pk = match crypto::ed25519_public_key(sib_sk) { Ok(p) => p; Err(_) => panic("sib_pk") }
+  let sib_did = ao_uuid(212)
+  let sib_dev = PersonDevice::{ ..lin.dev, device_id: sib_did, label: "OldPhone", pk_device_sign: sib_pk, pk_device_box: leg_pk }
+  let kc_before = ao_ok(verify_person_keychain_native([lin.entry, lin.entry2], b64url_encode(lin.root)))
+  let (_, e2_j) = s2b_make_entry(lin.root, 2L, kc_before.head_hash, "device.add", Some(sib_dev), "", Bytes::new(0), Bytes::new(0), "device", lin.did, lin.sk_sign, ao_t0 + 2L)
+  let kc_after = ao_ok(verify_person_keychain_native([lin.entry, lin.entry2, e2_j], b64url_encode(lin.root)))
+  let ce_s2 = link_core::RosterEntry::{
+    channel_id: ao_uuid(213), roster_seq: 0L, prev_hash: zeros(32), kind: link_core::RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: link_core::RosterActorKind::Device, actor_root_id: lin.root,
+    actor_id: lin.did, actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::empty(),
+    created_at_ms: ao_t0 + 1L, sig: Bytes::new(0),
+  }
+  let dummy_core = link_core::RosterState::{
+    channel_id: ao_uuid(213), channel_kind: link_core::ChannelKind::Chat, roster_seq: 0L, head_hash: zeros(32),
+    current_epoch: 1L, creator_root_id: lin.root, members: [], member_history: [], app_binding: None,
+    agents: [], epoch_commits: [], member_keychain_seqs: [], join_link: None,
+  }
+  let dummy_vr = VerifiedRoster::{
+    core_roster: dummy_core, member_keychains: [(lin.uid, kc_after)], roster_seq: 0L, head_hash: zeros(32),
+    current_epoch: 1L, creator_root_id: lin.root, channel_kind: "chat", member_user_ids: [lin.uid],
+    member_epochs: [], member_add_anchors: [], member_chains: [], entry_hashes: [], moves: [],
+    epoch_commits: [], member_keychain_seqs: [], active_agents: [], known_agents: [],
+    app_binding_id: "", app_pk_sign: None, app_pk_box: None, min_suite: 0,
+  }
+  debug_assert(compute_roster_min_suite_native(dummy_vr, [(lin.uid, kc_after)], Some(ce_s2)) == link_core::suite_id_v2, "adding legacy sibling later keeps suite 2 chat at 2")
+  debug_assert(compute_roster_min_suite_native(dummy_vr, [(lin.uid, kc_after)], None) == link_core::suite_id_v1, "missing entry 0 defaults to 1")
+
+  // Case B: suite 1 creator creates chat, then rekeys device + rotates backup to suite 2 -> chat stays suite 1.
+  let leg = s2_legacy_person(2, "maya", "Maya", ao_uuid(214))
+  let leg_kc0 = ao_ok(verify_person_keychain_native([leg.entry, leg.entry2], b64url_encode(leg.root)))
+  let (_, new_dev_pk) = s2b_xwing_pk("s2b-min-rekey-dev")
+  let (_, new_bk_pk) = s2b_xwing_pk("s2b-min-rekey-bk")
+  let new_rec_pk = match crypto::ed25519_public_key(crypto::sha256("s2b-min-rekey-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let rekeyed_dev = PersonDevice::{ ..leg.dev, pk_device_box: new_dev_pk }
+  let (h2, r2_j) = s2b_make_entry(leg.root, 2L, leg_kc0.head_hash, "device.rekey", Some(rekeyed_dev), "", Bytes::new(0), Bytes::new(0), "device", leg.did, leg.sk_sign, ao_t0 + 2L)
+  let (_, r3_j) = s2b_make_entry(leg.root, 3L, h2, "recovery.rotate", None, "", new_rec_pk, new_bk_pk, "device", leg.did, leg.sk_sign, ao_t0 + 3L)
+  let leg_kc_after = ao_ok(verify_person_keychain_native([leg.entry, leg.entry2, r2_j, r3_j], b64url_encode(leg.root)))
+  let ce_s1 = link_core::RosterEntry::{
+    channel_id: ao_uuid(215), roster_seq: 0L, prev_hash: zeros(32), kind: link_core::RosterEntryKind::ChannelCreate,
+    epoch_id: 1L, actor_kind: link_core::RosterActorKind::Device, actor_root_id: leg.root,
+    actor_id: leg.did, actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::empty(),
+    created_at_ms: ao_t0 + 1L, sig: Bytes::new(0),
+  }
+  let vr_s1 = VerifiedRoster::{ ..dummy_vr, creator_root_id: leg.root, member_keychains: [(leg.uid, leg_kc_after)] }
+  debug_assert(compute_roster_min_suite_native(vr_s1, [(leg.uid, leg_kc_after)], Some(ce_s1)) == link_core::suite_id_v1, "rekeying creator later keeps suite 1 chat at 1")
+}
+
+test "prb: per-person suite 2 rule skips legacy sibling once user has a suite 2 device" (w : World) {
+  let lin = ao_person(1, "lin", "Lin", ao_uuid(221))
+  let lin_kc0 = ao_ok(verify_person_keychain_native([lin.entry, lin.entry2], b64url_encode(lin.root)))
+  let (_, leg_pk) = s2b_x25519_pk("s2b-pp-leg-sib")
+  let sib_sk = crypto::sha256("s2b-pp-sib-s".to_bytes())
+  let sib_pk = match crypto::ed25519_public_key(sib_sk) { Ok(p) => p; Err(_) => panic("sib_pk") }
+  let sib_did = ao_uuid(222)
+  let sib_dev = PersonDevice::{ ..lin.dev, device_id: sib_did, label: "OldPhone", pk_device_sign: sib_pk, pk_device_box: leg_pk }
+  let (_, e2_j) = s2b_make_entry(lin.root, 2L, lin_kc0.head_hash, "device.add", Some(sib_dev), "", Bytes::new(0), Bytes::new(0), "device", lin.did, lin.sk_sign, ao_t0 + 2L)
+  let lin_kc = ao_ok(verify_person_keychain_native([lin.entry, lin.entry2, e2_j], b64url_encode(lin.root)))
+
+  debug_assert(require_suite2_keychain_native(lin.uid, lin_kc).is_ok(), "1 s2 + 1 legacy sibling passes")
+  let cid = ao_uuid(223)
+  let k_ep = crypto::sha256("s2b-pp-ep1".to_bytes())
+  let boxes = match seal_epoch_boxes_for_users_native(w, cid, 1L, k_ep, [(lin.uid, lin_kc)], "", [], [], link_core::suite_id_v2) {
+    Ok(b) => b
+    Err(e) => panic("expected seal success skipping legacy sibling, got: " + e.log_message())
+  }
+  let mut saw_s2_dev = false
+  let mut saw_leg_sib = false
+  for bj in boxes {
+    let rid = bj.get_str("recipient_id").unwrap_or("")
+    let sid = bj.get_i64("suite_id").unwrap_or(0L)
+    debug_assert(sid == 2L, "only suite 2 boxes sealed in suite 2 chat: " + rid)
+    if rid == "dev:" + lin.did { saw_s2_dev = true }
+    if rid == "dev:" + sib_did { saw_leg_sib = true }
+  }
+  debug_assert(saw_s2_dev && !saw_leg_sib, "suite 2 device sealed, legacy sibling skipped")
+
+  // Suite 2 device + legacy backup fails with OldKeyOwner::Backup
+  let bk_ent = crypto::sha256("s2b-pp-old-bk".to_bytes()).slice(0, 20)
+  let old_bk = s2_old_backup_km(bk_ent)
+  let bk_user = ao_person(2, "chen", "Chen", ao_uuid(224), backup=Some(old_bk))
+  let bk_kc = ao_ok(verify_person_keychain_native([bk_user.entry, bk_user.entry2], b64url_encode(bk_user.root)))
+  match require_suite2_keychain_native(bk_user.uid, bk_kc) {
+    Err(f) => match f.owner {
+      OldKeyOwner::Backup(u) => debug_assert(u == bk_user.uid, "backup owner matches")
+      _ => panic("expected OldKeyOwner::Backup")
+    }
+    _ => panic("expected OldKeyOwner::Backup")
+  }
+  match seal_epoch_boxes_for_users_native(w, cid, 1L, k_ep, [(bk_user.uid, bk_kc)], "", [], [], link_core::suite_id_v2) {
+    Err(SealError::TooOld(f)) => match f.owner {
+      OldKeyOwner::Backup(u) => debug_assert(u == bk_user.uid, "seal refuses legacy backup owner")
+      _ => panic("expected seal OldKeyOwner::Backup")
+    }
+    Ok(_) => panic("expected seal refusal for suite 2 device + legacy backup")
+    Err(SealError::Other(e)) => panic("expected TooOld for backup, got: " + e)
+  }
+  // All suite 1 devices + suite 2 backup fails with OldKeyOwner::Device
+  let (d_sk, d_pk) = s2b_x25519_pk("s2b-pp-all-leg")
+  let _ = d_sk
+  let (_, b_pk) = s2b_xwing_pk("s2b-pp-bk-s2")
+  let s_dev_sk = crypto::sha256("s2b-pp-all-leg-s".to_bytes())
+  let s_dev_pk = match crypto::ed25519_public_key(s_dev_sk) { Ok(p) => p; Err(_) => panic("pk") }
+  let p256 = match crypto::p256_public_key(crypto::sha256("s2b-pp-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let u_all = ao_uuid(225)
+  let d_all = ao_uuid(226)
+  let (_, r_all, _, g_all) = make_signed_test_genesis_entry(u_all, d_all, s_dev_sk, s_dev_pk, d_pk, p256, s_dev_pk, b_pk, ao_t0)
+  let kc_all = ao_ok(verify_person_keychain_native([g_all], b64url_encode(r_all)))
+  match require_suite2_keychain_native(u_all, kc_all) {
+    Err(f) => match f.owner {
+      OldKeyOwner::Device(u, d, _) => debug_assert(u == u_all && d == d_all, "device owner matches")
+      _ => panic("expected OldKeyOwner::Device")
+    }
+    _ => panic("expected OldKeyOwner::Device")
+  }
+}
+
+test "prb: keychain_heads.json is strictly monotonic, preserved on logout, cleared on wipe" (w : World) {
+  let lin = ao_person(1, "lin", "Lin", ao_uuid(231))
+  let other = ao_person(2, "maya", "Maya", ao_uuid(232))
+  let home = "/tmp/mlk-s2b-heads-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, home)
+  let kc0 = ao_ok(verify_person_keychain_native([lin.entry], b64url_encode(lin.root)))
+  let kc1 = ao_ok(verify_person_keychain_native([lin.entry, lin.entry2], b64url_encode(lin.root)))
+  let other_kc = ao_ok(verify_person_keychain_native([other.entry], b64url_encode(other.root)))
+
+  debug_assert(check_and_record_keychain_head_native(w, home, lin.uid, [lin.entry], kc0).is_ok(), "seq 0 accepted")
+  debug_assert(check_and_record_keychain_head_native(w, home, lin.uid, [lin.entry, lin.entry2], kc1).is_ok(), "seq 1 accepted")
+  debug_assert(check_and_record_keychain_head_native(w, home, lin.uid, [lin.entry], kc0).is_err(), "rollback rejected")
+  debug_assert(check_and_record_keychain_head_native(w, home, lin.uid, [other.entry], other_kc).is_err(), "root change rejected")
+  // Equivocation: replace seq 1 (recorded prev_seq) with a different entry hash.
+  let forged_e1 = json::Json::obj([
+    ("root_id", json::Json::str(b64url_encode(lin.root))),
+    ("seq", json::Json::int(1L)),
+    ("entry_b64", json::Json::str(b64url_encode(crypto::sha256("forged".to_bytes())))),
+  ])
+  debug_assert(check_and_record_keychain_head_native(w, home, lin.uid, [lin.entry, forged_e1], kc1).is_err(), "equivocation at seq 1 rejected")
+
+  // Preserved on logout
+  let _ = save_json_state(w, home, "auth", json::Json::obj([("session_token", json::Json::str("tok"))]))
+  let _ = save_json_state(w, home, "backfill_done", json::Json::obj([("k1", json::Json::bool(true))]))
+  debug_assert(clear_auth_session_only_native(w, home).is_ok(), "logout ok")
+  debug_assert(load_json_state_checked(w, home, "keychain_heads").unwrap_or(None).is_some(), "keychain_heads preserved on logout")
+  // Cleared on wipe
+  debug_assert(clear_account_state_checked_native(w, home).is_ok(), "wipe ok")
+  debug_assert(load_json_state_checked(w, home, "keychain_heads").unwrap_or(Some(json::Json::null())).is_none(), "keychain_heads deleted on wipe")
+  debug_assert(load_json_state_checked(w, home, "backfill_done").unwrap_or(Some(json::Json::null())).is_none(), "backfill_done deleted on wipe")
+  let _ = fs::remove_all(w, home)
+}
+
+test "prb: rekey_local_device_native pending-before-POST, malformed 200 guard, missing resend, 409 rebuild, revoked rc=2, offline keep" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(241)
+  let did = ao_uuid(242)
+  let sk_dev = crypto::sha256("s2b-rk-dev-s".to_bytes())
+  let pk_dev = match crypto::ed25519_public_key(sk_dev) { Ok(p) => p; Err(_) => panic("pk_dev") }
+  let (sk_old_box, pk_old_box) = s2b_x25519_pk("s2b-rk-old-box")
+  let (_, pk_s2_bk) = s2b_xwing_pk("s2b-rk-s2-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-rk-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-rk-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev, root_id, kc_head, g_entry) = make_signed_test_genesis_entry(uid, did, sk_dev, pk_dev, pk_old_box, pk_p256, pk_rec, pk_s2_bk, t0)
+
+  let sib_did = ao_uuid(243)
+  let sib_sk = crypto::sha256("s2b-rk-sib-s".to_bytes())
+  let sib_pk = match crypto::ed25519_public_key(sib_sk) { Ok(p) => p; Err(_) => panic("sib_pk") }
+  let (_, sib_box_pk) = s2b_xwing_pk("s2b-rk-sib-b")
+  let sib_dev = PersonDevice::{ ..dev, device_id: sib_did, label: "Sib", pk_device_sign: sib_pk, pk_device_box: sib_box_pk }
+  let g_entry_s = json_stringify_or_empty(g_entry)
+  let (_, sib_e1_pre) = s2b_make_entry(root_id, 1L, kc_head, "device.add", Some(sib_dev), "", Bytes::new(0), Bytes::new(0), "device", did, sk_dev, t0 + 1L)
+  let rev_h1_pre = b64_decode_or_empty(sib_e1_pre.get_str("entry_hash").unwrap_or(""))
+  let pk_rec_rev = match crypto::ed25519_public_key(crypto::sha256("s2b-rk-rec-rev".to_bytes())) { Ok(p) => p; Err(_) => panic("rec_rev") }
+  let (_, pk_bk_rev) = s2b_xwing_pk("s2b-rk-bk-rev")
+  let (_, rev_e2_pre) = s2b_make_entry(root_id, 2L, rev_h1_pre, "device.revoke", None, did, pk_rec_rev, pk_bk_rev, "device", sib_did, sib_sk, t0 + 2L)
+  let entries_01_s = json_stringify_or_empty(json::Json::arr([g_entry, sib_e1_pre]))
+  let entries_rev_s = json_stringify_or_empty(json::Json::arr([g_entry, sib_e1_pre, rev_e2_pre]))
+  let entries_box : Mutex[String] = Mutex::new("[" + g_entry_s + "]")
+  let mode = AtomicInt::new(0) // 0=malformed_200, 1=offline_500, 2=real_accept, 3=conflict_once_then_accept
+  let post_count = AtomicInt::new(0)
+  let conflict_pk_box : Mutex[String] = Mutex::new("")
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let root_tmp = "/tmp/mlk-s2b-rekey-" + t0.to_string()
+  let make_home = fn(tag : String) -> String {
+    let h = join_path(root_tmp, tag)
+    let _ = ensure_private_dir(w, h)
+    seed_local_test_account(w, h, url, uid, dev, root_id, kc_head, sk_dev, sk_old_box, pk_dev, pk_old_box, t0)
+    // Put suite-2 pk_backup_box into identity so only device.rekey fires.
+    let id_j = match load_json_state_checked(w, h, "identity") { Ok(Some(j)) => j; _ => panic("id") }
+    let fields : Array[(String, json::Json)] = []
+    match id_j.as_obj() {
+      Some(obj) => {
+        for pair in obj.entries() {
+          if pair.0 != "pk_backup_box" { fields.push(pair) }
+        }
+      }
+      None => panic("id obj")
+    }
+    fields.push(("pk_backup_box", json::Json::str(b64url_encode(pk_s2_bk))))
+    let _ = save_json_state(w, h, "identity", json::Json::obj(fields))
+    h
+  }
+
+
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/" + uid + "/keychain" {
+          let mut cur = "[]"
+          entries_box.with_lock(fn(v : String) -> Unit { cur = v })
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + cur + "}")
+        } else if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          let _ = post_count.fetch_add(1)
+          let m = mode.load()
+          if m == 0 {
+            mock_http_reply(w, cfd, 200, "{}")
+          } else if m == 1 {
+            mock_http_reply(w, cfd, 500, "{\"error\":\"down\"}")
+          } else if m == 3 {
+            let ej0 = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad 409 body") }
+            let eb0 = b64_decode_or_empty(ej0.get_str("entry_b64").unwrap_or(""))
+            match decode_person_entry_cbor(eb0) {
+              Ok(dec) => match dec.device {
+                Some(d) => {
+                  let pk0 = b64url_encode(d.pk_device_box)
+                  conflict_pk_box.update(fn(_old : String) -> String { pk0 })
+                }
+                None => ()
+              }
+              Err(_) => ()
+            }
+            // Advance server head with sibling device.add and reply 409 conflict once.
+            entries_box.update(fn(_old : String) -> String { entries_01_s })
+            mode.store(2)
+            mock_http_reply(w, cfd, 409, "{\"code\":\"conflict\"}")
+          } else {
+            let ej = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad body") }
+            let seq = ej.get_i64("seq").unwrap_or(-1L)
+            let eh = ej.get_str("entry_hash").unwrap_or("")
+            entries_box.update(fn(old_s : String) -> String {
+              let arr = json::parse(old_s).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+              arr.push(ej)
+              json_stringify_or_empty(json::Json::arr(arr))
+            })
+            mock_http_reply(w, cfd, 201, "{\"head_seq\":" + seq.to_string() + ",\"head_hash\":\"" + eh + "\"}")
+          }
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    // 1) Malformed 200 {} must NOT promote identity.json and MUST keep identity_pending.json.
+    let h1 = make_home("malformed")
+    let cfg1 = RelayConfig::{ base_url: url, session_token: "t", home_dir: h1, root_home_dir: "" }
+    mode.store(0)
+    debug_assert(rekey_local_device_native(w, cfg1, uid, None, fn(_) {}).is_err(), "malformed 200 {} must not promote")
+    let id1 = match load_json_state_checked(w, h1, "identity") { Ok(Some(j)) => j; _ => panic("id1") }
+    debug_assert(identity_pk_device_box_native(id1).length() == 32, "identity stays 32B after malformed 200")
+    let p1 = match load_identity_pending_native(w, h1) { Ok(Some(j)) => j; _ => panic("pending kept after malformed 200") }
+    let kept_pk_b64 = p1.get("device").unwrap_or(json::Json::null()).get_str("pk_device_box").unwrap_or("")
+    debug_assert(b64_decode_or_empty(kept_pk_b64).length() == 1216, "pending has 1216B new key")
+
+    // 2) Missing on server + reconcile resends exact pending entry and promotes without history_recovery_pending.
+    mode.store(2)
+    let (rc_miss, _) = match reconcile_pending_identity_native_opts(w, cfg1, uid, true, fn(_) {}) { Ok(r) => r; Err(f) => panic(f.detail) }
+    debug_assert(rc_miss == 0, "missing pending resends and promotes")
+    let id1_after = match load_json_state_checked(w, h1, "identity") { Ok(Some(j)) => j; _ => panic("id1_after") }
+    debug_assert(id1_after.get("device").unwrap_or(json::Json::null()).get_str("pk_device_box").unwrap_or("") == kept_pk_b64, "promoted exact pending pk")
+    debug_assert(retired_sk_device_boxes_json_native(id1_after).length() == 1, "retired old 32B key kept")
+    debug_assert(!load_account_flags_native(w, h1).unwrap_or(AccountFlags::{ recovery_code_unconfirmed: false, history_recovery_pending: true, pending_reseal_channels: [], chats_not_whole: [] }).history_recovery_pending, "device.rekey does not set history_recovery_pending")
+
+    // 3) 409 conflict (head moved with device.add) rebuilds device.rekey at seq 2 with SAME new pk_device_box.
+    entries_box.update(fn(_old : String) -> String { "[" + g_entry_s + "]" })
+    let h2 = make_home("conflict")
+    let cfg2 = RelayConfig::{ base_url: url, session_token: "t", home_dir: h2, root_home_dir: "" }
+    mode.store(3)
+    let kc2 = match rekey_local_device_native(w, cfg2, uid, None, fn(_) {}) { Ok(k) => k; Err(e) => panic("conflict rebuild failed: " + e) }
+    debug_assert(kc2.head_seq == 2L, "rebuilt at seq 2, got " + kc2.head_seq.to_string())
+    let id2 = match load_json_state_checked(w, h2, "identity") { Ok(Some(j)) => j; _ => panic("id2") }
+    let id2_pk_b64 = id2.get("device").unwrap_or(json::Json::null()).get_str("pk_device_box").unwrap_or("")
+    let mut cpk = ""
+    conflict_pk_box.with_lock(fn(v : String) -> Unit { cpk = v })
+    debug_assert(identity_pk_device_box_native(id2).length() == 1216, "conflict rebuild promoted 1216B key")
+    debug_assert(cpk.length() > 0 && id2_pk_b64 == cpk, "conflict rebuild kept exact same pending pk_device_box")
+    debug_assert(retired_sk_device_boxes_json_native(id2).length() == 1, "conflict rebuild keeps retired 32B key")
+
+    // 4) Offline 500 keeps pending and lets old chats remain readable (ensure_local_identity_ready returns (0, "", None)).
+    entries_box.update(fn(_old : String) -> String { "[" + g_entry_s + "]" })
+    let h3 = make_home("offline")
+    let cfg3 = RelayConfig::{ base_url: url, session_token: "t", home_dir: h3, root_home_dir: "" }
+    mode.store(1)
+    debug_assert(rekey_local_device_native(w, cfg3, uid, None, fn(_) {}).is_err(), "500 returns err")
+    debug_assert(load_identity_pending_native(w, h3).unwrap_or(None).is_some(), "500 retains pending")
+    let (gate_rc, _, _) = ensure_local_identity_ready_native_opts(w, cfg3, uid, "lin@example.com", true, fn(_) {})
+    debug_assert(gate_rc == 0, "offline device.rekey does not lock user out of old chats")
+
+    // 5) Revoked device clears pending and returns rc=2.
+    entries_box.update(fn(_old : String) -> String { entries_rev_s })
+    let (rev_rc, _) = match reconcile_pending_identity_native_opts(w, cfg3, uid, true, fn(_) {}) { Ok(r) => r; Err(f) => panic(f.detail) }
+    debug_assert(rev_rc == 2, "revoked device returns rc=2, got " + rev_rc.to_string())
+    debug_assert(load_identity_pending_native(w, h3).unwrap_or(Some(json::Json::null())).is_none(), "revoked clears pending")
+
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, root_tmp)
+}
+
+test "prb: retired_sk_device_boxes preserved across device.rekey and recovery.rotate and opens older suite 1 box" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(251)
+  let did = ao_uuid(252)
+  let cid = ao_uuid(253)
+  let sk_dev = crypto::sha256("s2b-ret-dev-s".to_bytes())
+  let pk_dev = match crypto::ed25519_public_key(sk_dev) { Ok(p) => p; Err(_) => panic("pk_dev") }
+  let (sk_old_box, pk_old_box) = s2b_x25519_pk("s2b-ret-old-box")
+  let (_, pk_old_bk) = s2b_x25519_pk("s2b-ret-old-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-ret-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-ret-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev, root_id, kc_head, g_entry) = make_signed_test_genesis_entry(uid, did, sk_dev, pk_dev, pk_old_box, pk_p256, pk_rec, pk_old_bk, t0)
+
+  let k_ep = crypto::sha256("s2b-ret-ep1-key".to_bytes())
+  let old_eb = ao_ok(seal_epoch_box_native(cid, 1L, "dev:" + did, pk_old_box, k_ep, s2_rand64("s2b-ret-eb")))
+  let old_box_json = json_stringify_or_empty(json::Json::obj([
+    ("suite_id", json::Json::int(1L)),
+    ("enc_b64", json::Json::str(b64url_encode(old_eb.enc))),
+    ("ct_b64", json::Json::str(b64url_encode(old_eb.ct))),
+  ]))
+  let entries_box : Mutex[String] = Mutex::new(json_stringify_or_empty(json::Json::arr([g_entry])))
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-ret-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  seed_local_test_account(w, home, url, uid, dev, root_id, kc_head, sk_dev, sk_old_box, pk_dev, pk_old_box, t0)
+  let want_svc = service_id_for_server_native(url).unwrap_or("")
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: "" }
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/" + uid + "/keychain" {
+          let mut cur = "[]"
+          entries_box.with_lock(fn(v : String) -> Unit { cur = v })
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + cur + "}")
+        } else if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          let ej = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad body") }
+          let seq = ej.get_i64("seq").unwrap_or(-1L)
+          let eh = ej.get_str("entry_hash").unwrap_or("")
+          entries_box.update(fn(old_s : String) -> String {
+            let arr = json::parse(old_s).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+            arr.push(ej)
+            json_stringify_or_empty(json::Json::arr(arr))
+          })
+          mock_http_reply(w, cfd, 201, "{\"head_seq\":" + seq.to_string() + ",\"head_hash\":\"" + eh + "\"}")
+        } else if target == "/api/v1/channels" {
+          mock_http_reply(w, cfd, 200, "{\"channels\":[]}")
+        } else if str_contains(target, "/epochs/1/box") {
+          mock_http_reply(w, cfd, 200, old_box_json)
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let kc_after = match ensure_local_suite2_keys_native(w, cfg, uid, None, fn(_) {}) {
+      Ok(Some(k)) => k
+      Ok(None) => panic("expected upgraded kc")
+      Err(e) => panic("ensure_local_suite2_keys_native failed: " + e)
+    }
+    debug_assert(is_suite2_box_key_native(kc_after.pk_backup_box), "backup upgraded to suite 2")
+    let id_after = match load_json_state_checked(w, home, "identity") { Ok(Some(j)) => j; _ => panic("id_after") }
+    debug_assert(id_after.get_str("service_id").unwrap_or("") == want_svc, "service_id preserved across rotate")
+    let retired = retired_sk_device_boxes_json_native(id_after)
+    debug_assert(retired.length() == 1, "retired_sk_device_boxes preserved across rekey + rotate")
+    debug_assert(retired[0].get_str("pk_device_box").unwrap_or("") == b64url_encode(pk_old_box), "retired pk matches old 32B key")
+
+    let cands = identity_box_key_candidates_native(id_after)
+    let commit = match compute_epoch_key_commit_str(cid, 1L, k_ep) { Ok(c) => c; Err(e) => panic(e) }
+    let opened = match fetch_missing_device_epoch_key_with_candidates_typed_native(w, cfg, cid, 1L, did, cands, Some(commit)) {
+      Ok(k) => k
+      Err(e) => panic("retired key failed to open old suite 1 box: " + fetch_op_error_msg(e))
+    }
+    wipe_box_key_candidates_native(cands)
+    debug_assert(bytes_eq(opened, k_ep), "decrypted old suite 1 epoch key via retired key")
+
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+test "prb: symmetric sibling backfill batches <=500, handles 409 retry, persists done, skips non-rekeyed, and gates WaitingOtherDevice" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(261)
+  let d_a = ao_uuid(262) // existing suite-2 device (backfiller)
+  let d_b = ao_uuid(263) // legacy device that rekeyed to suite 2 (target!)
+  let d_c = ao_uuid(264) // fresh suite-2 device.add (must NOT be backfilled)
+  let d_d = ao_uuid(265) // added later to force 409 expected_keychain_seq refresh
+  let cid = ao_uuid(266)
+
+  let sk_a = crypto::sha256("s2b-bf-a-s".to_bytes())
+  let pk_a = match crypto::ed25519_public_key(sk_a) { Ok(p) => p; Err(_) => panic("pk_a") }
+  let (sk_ab, pk_ab) = s2b_xwing_pk("s2b-bf-a-b")
+  let (_, pk_bk) = s2b_xwing_pk("s2b-bf-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-bf-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-bf-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev_a, root_id, h0, e0) = make_signed_test_genesis_entry(uid, d_a, sk_a, pk_a, pk_ab, pk_p256, pk_rec, pk_bk, t0)
+
+  let sk_b = crypto::sha256("s2b-bf-b-s".to_bytes())
+  let pk_b = match crypto::ed25519_public_key(sk_b) { Ok(p) => p; Err(_) => panic("pk_b") }
+  let (_, pk_b_old) = s2b_x25519_pk("s2b-bf-b-old")
+  let (_, pk_b_new) = s2b_xwing_pk("s2b-bf-b-new")
+  let dev_b_old = PersonDevice::{ ..dev_a, device_id: d_b, label: "Phone", pk_device_sign: pk_b, pk_device_box: pk_b_old }
+  let dev_b_new = PersonDevice::{ ..dev_b_old, pk_device_box: pk_b_new }
+
+  let sk_c = crypto::sha256("s2b-bf-c-s".to_bytes())
+  let pk_c = match crypto::ed25519_public_key(sk_c) { Ok(p) => p; Err(_) => panic("pk_c") }
+  let (_, pk_c_box) = s2b_xwing_pk("s2b-bf-c-b")
+  let dev_c = PersonDevice::{ ..dev_a, device_id: d_c, label: "Tablet", pk_device_sign: pk_c, pk_device_box: pk_c_box }
+
+  let sk_d = crypto::sha256("s2b-bf-d-s".to_bytes())
+  let pk_d = match crypto::ed25519_public_key(sk_d) { Ok(p) => p; Err(_) => panic("pk_d") }
+  let (_, pk_d_box) = s2b_xwing_pk("s2b-bf-d-b")
+  let dev_d = PersonDevice::{ ..dev_a, device_id: d_d, label: "Extra", pk_device_sign: pk_d, pk_device_box: pk_d_box }
+
+  let (h1, e1) = s2b_make_entry(root_id, 1L, h0, "device.add", Some(dev_b_old), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 1L)
+  let (h2, e2) = s2b_make_entry(root_id, 2L, h1, "device.add", Some(dev_c), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 2L)
+  let (h3, e3) = s2b_make_entry(root_id, 3L, h2, "device.rekey", Some(dev_b_new), "", Bytes::new(0), Bytes::new(0), "device", d_b, sk_b, t0 + 3L)
+  let (_, e4) = s2b_make_entry(root_id, 4L, h3, "device.add", Some(dev_d), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 4L)
+  let kc3 = ao_ok(verify_person_keychain_native([e0, e1, e2, e3], b64url_encode(root_id)))
+
+  let batch_sizes : Mutex[Array[Int]] = Mutex::new([])
+  let recipients_seen : Mutex[Array[String]] = Mutex::new([])
+  let bf_mode = AtomicInt::new(0) // 0=fail_500, 1=409_once_then_200, 2=200
+  let entries_03_s = json_stringify_or_empty(json::Json::arr([e0, e1, e2, e3]))
+  let entries_04_s = json_stringify_or_empty(json::Json::arr([e0, e1, e2, e3, e4]))
+  let entries_box : Mutex[String] = Mutex::new(entries_03_s)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-bf-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  seed_local_test_account(w, home, url, uid, dev_a, root_id, h0, sk_a, sk_ab, pk_a, pk_ab, t0)
+  let id_a = match load_json_state_checked(w, home, "identity") { Ok(Some(j)) => j; _ => panic("id_a") }
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: "" }
+
+  let dummy_core = link_core::RosterState::{
+    channel_id: cid, channel_kind: link_core::ChannelKind::Chat, roster_seq: 0L, head_hash: zeros(32),
+    current_epoch: 501L, creator_root_id: root_id,
+    members: [link_core::RosterMember::{ user_id: uid, root_id: root_id }],
+    member_history: [link_core::RosterMemberHistory::{ user_id: uid, root_id: root_id, added_epoch: 1L, removed_epoch: None }],
+    app_binding: None,
+    agents: [], epoch_commits: [], member_keychain_seqs: [], join_link: None,
+  }
+  let vr = VerifiedRoster::{
+    core_roster: dummy_core, member_keychains: [(uid, kc3)], roster_seq: 0L, head_hash: zeros(32),
+    current_epoch: 501L, creator_root_id: root_id, channel_kind: "chat", member_user_ids: [uid],
+    member_epochs: [(uid, 1L, 0L)], member_add_anchors: [], member_chains: [], entry_hashes: [], moves: [],
+    epoch_commits: [], member_keychain_seqs: [], active_agents: [], known_agents: [],
+    app_binding_id: "", app_pk_sign: None, app_pk_box: None, min_suite: 2,
+  }
+  let ep_keys : Array[(Int64, Bytes)] = []
+  let mut ep = 1L
+  while ep <= 501L {
+    ep_keys.push((ep, crypto::sha256(("s2b-bf-ep-" + ep.to_string()).to_bytes())))
+    ep = ep + 1L
+  }
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/" + uid + "/keychain" {
+          let mut cur = "[]"
+          entries_box.with_lock(fn(v : String) -> Unit { cur = v })
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + cur + "}")
+        } else if method == "POST" && target == "/api/v1/channels/" + cid + "/epochs/boxes" {
+          let m = bf_mode.load()
+          if m == 0 {
+            mock_http_reply(w, cfd, 500, "{\"error\":\"retry\"}")
+          } else if m == 3 {
+            mock_http_reply(w, cfd, 200, "{}")
+          } else if m == 4 {
+            mock_http_reply(w, cfd, 200, "{\"channel_id\":\"" + cid + "\",\"written\":0,\"current_epoch\":501}")
+          } else if m == 1 {
+            entries_box.update(fn(_old : String) -> String { entries_04_s })
+            bf_mode.store(2)
+            mock_http_reply(w, cfd, 409, "{\"code\":\"conflict\"}")
+          } else {
+            let bj = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad backfill json") }
+            let arr = bj.get_array("boxes").unwrap_or([])
+            batch_sizes.with_lock(fn(v : Array[Int]) -> Unit { v.push(arr.length()) })
+            for item in arr {
+              let rid = item.get_str("recipient_id").unwrap_or("")
+              recipients_seen.with_lock(fn(v : Array[String]) -> Unit {
+                if !str_in_array(v, rid) { v.push(rid) }
+              })
+            }
+            mock_http_reply(w, cfd, 200, "{\"channel_id\":\"" + cid + "\",\"written\":" + arr.length().to_string() + ",\"current_epoch\":501}")
+          }
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    // 1) Transient 500 and malformed/short 200 must NOT record backfill_done.json.
+    bf_mode.store(0)
+    backfill_sibling_devices_for_channel_native(w, cfg, cid, uid, root_id, Some(id_a), vr, 501L, ep_keys, None)
+    let done_key = backfill_done_key_native(cid, d_b, pk_b_new)
+    debug_assert(!backfill_epoch_is_done_native(w, home, done_key, 1L), "500 failure must not mark ep1 done")
+
+    bf_mode.store(3)
+    backfill_sibling_devices_for_channel_native(w, cfg, cid, uid, root_id, Some(id_a), vr, 501L, ep_keys, None)
+    debug_assert(!backfill_epoch_is_done_native(w, home, done_key, 1L), "malformed 200 {} must not mark ep1 done")
+
+    bf_mode.store(4)
+    backfill_sibling_devices_for_channel_native(w, cfg, cid, uid, root_id, Some(id_a), vr, 501L, ep_keys, None)
+    debug_assert(!backfill_epoch_is_done_native(w, home, done_key, 1L), "mismatched written count must not mark ep1 done")
+
+    // 2) Next call hits 409, refreshes keychain to seq 4, retries 500 + 1 batches, succeeds, records per-epoch done.
+    bf_mode.store(1)
+    backfill_sibling_devices_for_channel_native(w, cfg, cid, uid, root_id, Some(id_a), vr, 501L, ep_keys, None)
+    debug_assert(backfill_epoch_is_done_native(w, home, done_key, 1L) && backfill_epoch_is_done_native(w, home, done_key, 501L), "successful backfill marks ep1 and ep501 done")
+    let mut sizes : Array[Int] = []
+    batch_sizes.with_lock(fn(v : Array[Int]) -> Unit { for x in v { sizes.push(x) } })
+    debug_assert(sizes.length() == 2 && sizes[0] == 500 && sizes[1] == 1, "501 boxes split into 500 + 1")
+    let mut rids : Array[String] = []
+    recipients_seen.with_lock(fn(v : Array[String]) -> Unit { for x in v { rids.push(x) } })
+    debug_assert(str_in_array(rids, "dev:" + d_b) && !str_in_array(rids, "dev:" + d_c), "rekeyed B backfilled, fresh device.add C skipped")
+
+    // 3) Third call skips repeating because done is persisted.
+    backfill_sibling_devices_for_channel_native(w, cfg, cid, uid, root_id, Some(id_a), vr, 501L, ep_keys, None)
+    let mut count_after = 0
+    batch_sizes.with_lock(fn(v : Array[Int]) -> Unit { count_after = v.length() })
+    debug_assert(count_after == 2, "done key skips repeat backfill POSTs")
+
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+
+  // WaitingOtherDevice emitted only for rekeyed sibling with >= 2 active devices.
+  let cid2 = ao_uuid(267)
+  let k1 = crypto::sha256("s2b-wait-k1".to_bytes())
+  let c1 = match compute_epoch_key_commit_str(cid2, 1L, k1) { Ok(c) => c; Err(e) => panic(e) }
+  let (r0_j, r0_h) = match build_signed_roster_entry_native(d_a, "device", root_id, 0L, sk_a, cid2, t0, 1L, "channel.create", RosterPayload::{ ..roster_payload_empty(), channel_kind: "chat", member_user_id: uid, member_root_id: Some(root_id), epoch_key_commit: Some(c1) }, zeros(32), 0L) { Ok(p) => p; Err(e) => panic(e) }
+  let mid1 = ao_uuid(268)
+  let bj1 = json_stringify_or_empty(json::Json::obj([("text", json::Json::str("after-backfill"))]))
+  let u1 = ao_ok(envelope_inner_cbor_native(bj1, cid2, mid1, t0 + 10L, 1L, "text", zeros(32), r0_h, d_a, "human", root_id, 1L, "", None))
+  let sg1 = ao_ok(sign_envelope_inner_native(sk_a, u1))
+  let sc1 = ao_ok(envelope_inner_cbor_native(bj1, cid2, mid1, t0 + 10L, 1L, "text", zeros(32), r0_h, d_a, "human", root_id, 1L, "", Some(sg1)))
+  let n1 = crypto::sha256("s2b-wait-n1".to_bytes()).slice(0, 24)
+  let ct1 = ao_ok(seal_envelope_native(k1, n1, cid2, 1L, mid1, sc1))
+  let env1 = json_stringify_or_empty(json::Json::obj([("tail", json::Json::arr([json::Json::obj([("seq", json::Json::int(1L)), ("epoch_id", json::Json::int(1L)), ("client_msg_id", json::Json::str(mid1)), ("nonce_b64", json::Json::str(b64url_encode(n1))), ("ct_b64", json::Json::str(b64url_encode(ct1)))])])), ("has_more", json::Json::bool(false))]))
+  let (sk_b_new, _) = s2b_xwing_pk("s2b-bf-b-new")
+  let box_b_eb = ao_ok(seal_epoch_box_native(cid2, 1L, "dev:" + d_b, pk_b_new, k1, s2_rand64("s2b-wait-eb")))
+  let box_b_json = json_stringify_or_empty(json::Json::obj([("suite_id", json::Json::int(2L)), ("enc_b64", json::Json::str(b64url_encode(box_b_eb.enc))), ("ct_b64", json::Json::str(b64url_encode(box_b_eb.ct)))]))
+
+  let pk_rec_rev_w = match crypto::ed25519_public_key(crypto::sha256("s2b-wait-rev-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("pk_rec_rev_w") }
+  let (_, pk_bk_rev_w) = s2b_xwing_pk("s2b-wait-rev-bk")
+  let (h4_rev_a, e4_rev_a) = s2b_make_entry(root_id, 4L, h3, "device.revoke", None, d_a, pk_rec_rev_w, pk_bk_rev_w, "device", d_b, sk_b, t0 + 4L)
+  let entries_rev_a_s = json_stringify_or_empty(json::Json::arr([e0, e1, e2, e3, e4_rev_a]))
+  let pk_rec_rev_c = match crypto::ed25519_public_key(crypto::sha256("s2b-wait-rev-rec-c".to_bytes())) { Ok(p) => p; Err(_) => panic("pk_rec_rev_c") }
+  let (_, pk_bk_rev_c) = s2b_xwing_pk("s2b-wait-rev-bk-c")
+  let (_, e5_rev_c) = s2b_make_entry(root_id, 5L, h4_rev_a, "device.revoke", None, d_c, pk_rec_rev_c, pk_bk_rev_c, "device", d_b, sk_b, t0 + 5L)
+  let entries_rev_ac_s = json_stringify_or_empty(json::Json::arr([e0, e1, e2, e3, e4_rev_a, e5_rev_c]))
+  let kc_mode = AtomicInt::new(0)
+  let r0_j_s = json_stringify_or_empty(r0_j)
+  let have_box = AtomicInt::new(0)
+  let lfd2 = tcp_listen(w, "127.0.0.1", 0)
+  let port2 = tcp_local_port(w, lfd2)
+  let url2 = "http://127.0.0.1:" + port2.to_string()
+  let home_b = "/tmp/mlk-s2b-wait-" + t0.to_string()
+  let _ = ensure_private_dir(w, home_b)
+  seed_local_test_account(w, home_b, url2, uid, dev_b_new, root_id, kc3.head_hash, sk_b, sk_b_new, pk_b, pk_b_new, t0)
+  let cfg_b = RelayConfig::{ base_url: url2, session_token: "t", home_dir: home_b, root_home_dir: "" }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd2)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (_, target, _) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/" + uid + "/keychain" {
+          let ent_s = if kc_mode.load() == 2 { entries_rev_ac_s } else if kc_mode.load() == 1 { entries_rev_a_s } else { entries_03_s }
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + ent_s + "}")
+        } else if target == "/api/v1/channels/" + cid2 {
+          mock_http_reply(w, cfd, 200, "{\"channel_id\":\"" + cid2 + "\",\"kind\":\"chat\",\"mode\":\"persistent\",\"current_epoch\":1,\"next_seq\":2,\"recoverable_from_epoch\":1}")
+        } else if str_ends_with_ascii(target, "/roster") {
+          mock_http_reply(w, cfd, 200, "{\"roster_entries\":[" + r0_j_s + "]}")
+        } else if str_contains(target, "/envelopes") {
+          mock_http_reply(w, cfd, 200, env1)
+        } else if str_contains(target, "/epochs/1/box") {
+          if have_box.load() == 1 { mock_http_reply(w, cfd, 200, box_b_json) } else { mock_http_reply(w, cfd, 404, "{\"error\":\"not_found\"}") }
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let out_wait = sync_channel_native(w, cfg_b, cid2, uid, "none")
+    debug_assert(out_wait.messages.length() == 1 && out_wait.messages[0].note is link_ui::ChatNote::WaitingOtherDevice, "rekeyed sibling without box sees WaitingOtherDevice")
+    // Revoking only A keeps WaitingOtherDevice because C is still an active suite-2 sibling.
+    kc_mode.store(1)
+    let out_still_c = sync_channel_native(w, cfg_b, cid2, uid, "none")
+    debug_assert(out_still_c.messages.length() == 1 && out_still_c.messages[0].note is link_ui::ChatNote::WaitingOtherDevice, "revoking A while C remains keeps WaitingOtherDevice")
+    // Revoking C too leaves zero other suite-2 siblings, so WaitingOtherDevice turns into Unread.
+    kc_mode.store(2)
+    let out_no_sib = sync_channel_native(w, cfg_b, cid2, uid, "none")
+    debug_assert(out_no_sib.messages.length() == 1 && out_no_sib.messages[0].note is link_ui::ChatNote::Unread(_), "without another suite-2 sibling, message is Unread")
+    have_box.store(1)
+    let out_read = sync_channel_native(w, cfg_b, cid2, uid, "none")
+    debug_assert(out_read.messages.length() == 1 && out_read.messages[0].note is link_ui::ChatNote::Said && out_read.messages[0].body == "after-backfill", "after backfill box arrives, WaitingOtherDevice replaced by real message")
+    wake_mock_http_quit(w, port2)
+  })
+  tcp_close(w, lfd2)
+  let _ = fs::remove_all(w, home_b)
+}
+
+test "prb: NotJoined::OldKey preserves opened link and start_chat_link_only_native auto-upgrades legacy keys" (w : World) {
+  // Part 1: Real enter_by_link_native hitting NotJoined::OldKey keeps opened link and emits KeyTooOld.
+  let tk0 = clock_now_ms(w)
+  let root_keep = "/tmp/mlk-s2b-keep-" + tk0.to_string()
+  let _ = ensure_private_dir(w, root_keep)
+  let inv_uid = ao_uuid(270)
+  let inv_did = ao_uuid(269)
+  let inv_sk_dev = crypto::sha256("s2b-ok-inv-dev".to_bytes())
+  let inv_pk_dev = match crypto::ed25519_public_key(inv_sk_dev) { Ok(p) => p; Err(_) => panic("inv_pk_dev") }
+  let (_, inv_pk_box) = s2b_x25519_pk("s2b-ok-inv-box")
+  let (_, inv_pk_bk) = s2b_x25519_pk("s2b-ok-inv-bk")
+  let inv_p256 = match crypto::p256_public_key(crypto::sha256("s2b-ok-inv-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("inv_p256") }
+  let inv_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-ok-inv-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("inv_rec") }
+  let (_, inv_root, inv_h0, inv_g_entry) = make_signed_test_genesis_entry(inv_uid, inv_did, inv_sk_dev, inv_pk_dev, inv_pk_box, inv_p256, inv_rec, inv_pk_bk, tk0)
+  let inv_cid = ao_uuid(271)
+  let inv_jid = ao_uuid(272)
+  let inv_k1 = crypto::sha256("s2b-ok-k1".to_bytes())
+  let inv_c1 = match compute_epoch_key_commit_str(inv_cid, 1L, inv_k1) { Ok(c) => c; Err(e) => panic(e) }
+  let (ir0_j, ir0_h) = match build_signed_roster_entry_native(inv_did, "device", inv_root, 0L, inv_sk_dev, inv_cid, tk0, 1L, "channel.create", RosterPayload::{ ..roster_payload_empty(), channel_kind: "chat", member_user_id: inv_uid, member_root_id: Some(inv_root), epoch_key_commit: Some(inv_c1) }, zeros(32), 0L) { Ok(p) => p; Err(e) => panic(e) }
+  let link_secret = crypto::sha256("s2b-ok-secret".to_bytes())
+  let link_keys = ao_ok(of_core_native(link_core::derive_join_link_keys(link_secret)))
+  let ok_card = link_core::JoinCard::{
+    v: link_core::join_card_v2,
+    join_id: inv_jid,
+    channel_id: inv_cid,
+    inviter_user_id: inv_uid,
+    inviter_root_id: inv_root,
+    keychain_seq: 0L,
+    keychain_head: inv_h0,
+    prev_roster_seq: 0L,
+    prev_roster_head: ir0_h,
+    inviter_name: "Maya",
+    inviter_agent_name: "Claude",
+    task: "hi",
+    created_at_ms: tk0,
+    expires_at_ms: tk0 + 600000L,
+  }
+  let ok_card_bytes = ao_ok(of_core_native(link_core::seal_join_card(link_keys.card_key, s2_rand64("s2b-ok-cn").slice(0, 24), ok_card)))
+  let ok_card_hash = ao_ok(of_core_native(link_core::join_card_hash(ok_card_bytes)))
+  let ok_ck_box = ao_ok(of_core_native(link_core::seal_join_card_key(inv_k1, inv_cid, 1L, inv_jid, s2_rand64("s2b-ok-ckn").slice(0, 24), link_keys.card_key)))
+  let ir1_core = ao_ok(of_core_native(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: inv_cid, roster_seq: 1L, prev_hash: ir0_h, kind: link_core::RosterEntryKind::JoinOpen,
+    epoch_id: 1L, actor_kind: link_core::RosterActorKind::Device, actor_root_id: inv_root,
+    actor_id: inv_did, actor_keychain_seq: 0L,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      join_id: Some(inv_jid),
+      pk_join: Some(link_keys.pk_join),
+      card_hash: Some(ok_card_hash),
+      card_key_box: Some(ok_ck_box),
+      expires_at_ms: Some(tk0 + 600000L),
+      epoch_key_commit: Some(inv_c1),
+    },
+    created_at_ms: tk0 + 1L, sig: Bytes::new(0),
+  }, inv_sk_dev)))
+  let ir1_raw = ao_ok(of_core_native(link_core::roster_entry_to_cbor_bytes(ir1_core, true)))
+  let ir1_h = ao_ok(of_core_native(link_core::roster_entry_hash(ir1_core)))
+  let ir1_j = json::Json::obj([
+    ("channel_id", json::Json::str(inv_cid)),
+    ("roster_seq", json::Json::int(1L)),
+    ("prev_hash", json::Json::str(b64url_encode(ir0_h))),
+    ("entry_hash", json::Json::str(b64url_encode(ir1_h))),
+    ("kind", json::Json::str("join.open")),
+    ("epoch_id", json::Json::int(1L)),
+    ("actor_kind", json::Json::str("device")),
+    ("actor_root_id", json::Json::str(b64url_encode(inv_root))),
+    ("actor_id", json::Json::str(inv_did)),
+    ("actor_keychain_seq", json::Json::int(0L)),
+    ("entry_b64", json::Json::str(b64url_encode(ir1_raw))),
+    ("created_at_ms", json::Json::int(tk0 + 1L)),
+  ])
+  let ok_offer_s = json_stringify_or_empty(json::Json::obj([
+    ("channel_id", json::Json::str(inv_cid)),
+    ("join_id", json::Json::str(inv_jid)),
+    ("state", json::Json::str("open")),
+    ("roster_seq", json::Json::int(1L)),
+    ("roster_head", json::Json::str(b64url_encode(ir1_h))),
+    ("current_epoch", json::Json::int(1L)),
+    ("card_b64", json::Json::str(b64url_encode(ok_card_bytes))),
+    ("roster_entries", json::Json::arr([ir0_j, ir1_j])),
+    ("keychains", json::Json::arr([json::Json::obj([
+      ("user_id", json::Json::str(inv_uid)),
+      ("keychain", json::Json::obj([("entries", json::Json::arr([inv_g_entry]))])),
+    ])])),
+  ]))
+
+  let me_uid = ao_uuid(277)
+  let me_did = ao_uuid(278)
+  let me_sk_dev = crypto::sha256("s2b-ok-me-dev".to_bytes())
+  let me_pk_dev = match crypto::ed25519_public_key(me_sk_dev) { Ok(p) => p; Err(_) => panic("me_pk_dev") }
+  let (me_sk_box, me_pk_box) = s2b_xwing_pk("s2b-ok-me-box")
+  let (_, me_pk_bk) = s2b_xwing_pk("s2b-ok-me-bk")
+  let me_p256 = match crypto::p256_public_key(crypto::sha256("s2b-ok-me-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("me_p256") }
+  let me_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-ok-me-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("me_rec") }
+  let (me_dev, me_root, me_h0, me_g_entry) = make_signed_test_genesis_entry(me_uid, me_did, me_sk_dev, me_pk_dev, me_pk_box, me_p256, me_rec, me_pk_bk, tk0)
+  let me_kc_s = json_stringify_or_empty(json::Json::obj([("entries", json::Json::arr([me_g_entry]))]))
+
+  let lfd_ok = tcp_listen(w, "127.0.0.1", 0)
+  let port_ok = tcp_local_port(w, lfd_ok)
+  let url_ok = "http://127.0.0.1:" + port_ok.to_string()
+  seed_local_test_account(w, root_keep, url_ok, me_uid, me_dev, me_root, me_h0, me_sk_dev, me_sk_box, me_pk_dev, me_pk_box, tk0)
+  let _ = save_json_state(w, root_keep, "auth", json::Json::obj([
+    ("user_id", json::Json::str(me_uid)),
+    ("server", json::Json::str(url_ok)),
+    ("session_token", json::Json::str("tok-s2b-ok")),
+    ("display_name", json::Json::str("Lin")),
+  ]))
+  let cfg_keep = RelayConfig::{ base_url: url_ok, session_token: "tok-s2b-ok", home_dir: root_keep, root_home_dir: root_keep }
+  keep_opened_native(root_keep, Some(Opened::{
+    root_home_dir: root_keep,
+    secret: link_secret,
+    card: ok_card,
+    joined_by: "",
+  }))
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd_ok)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (_, target, _) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/" + me_uid + "/keychain" {
+          mock_http_reply(w, cfd, 200, me_kc_s)
+        } else if target == "/api/v1/join-links/prepare" {
+          mock_http_reply(w, cfd, 200, ok_offer_s)
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let mut got_old_key = false
+    let by_c = ByLink::{ world: w, cfg: cfg_keep, station: None, elsewhere_ttl_ms: 1000L, alive: fn() { true }, emit: fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::StatusNotice(link_ui::Notice::KeyTooOld(_)) => got_old_key = true
+        _ => ()
+      }
+    } }
+    enter_by_link_native(by_c, false)
+    debug_assert(got_old_key, "enter_by_link_native emitted Notice::KeyTooOld on NotJoined::OldKey")
+    debug_assert(opened_native(root_keep).is_some(), "opened link kept after NotJoined::OldKey")
+    wake_mock_http_quit(w, port_ok)
+  })
+  tcp_close(w, lfd_ok)
+  keep_opened_native(root_keep, None)
+  let _ = fs::remove_all(w, root_keep)
+
+  // Part 2: start_chat_link_only_native auto-upgrades own legacy device + backup keys before creating chat.
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(273)
+  let did = ao_uuid(274)
+  let sk_dev = crypto::sha256("s2b-auto-dev-s".to_bytes())
+  let pk_dev = match crypto::ed25519_public_key(sk_dev) { Ok(p) => p; Err(_) => panic("pk_dev") }
+  let (sk_old_box, pk_old_box) = s2b_x25519_pk("s2b-auto-old-box")
+  let (_, pk_old_bk) = s2b_x25519_pk("s2b-auto-old-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-auto-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-auto-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev, root_id, kc_head, g_entry) = make_signed_test_genesis_entry(uid, did, sk_dev, pk_dev, pk_old_box, pk_p256, pk_rec, pk_old_bk, t0)
+
+  let entries_box : Mutex[String] = Mutex::new(json_stringify_or_empty(json::Json::arr([g_entry])))
+  let posted_kinds : Mutex[Array[String]] = Mutex::new([])
+  let created_cid_box : Mutex[String] = Mutex::new("")
+  let ch_roster_box : Mutex[String] = Mutex::new("[]")
+  let created_lid = ao_uuid(276)
+  let created_ch = AtomicInt::new(0)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-auto-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  seed_local_test_account(w, home, url, uid, dev, root_id, kc_head, sk_dev, sk_old_box, pk_dev, pk_old_box, t0)
+  let _ = save_json_state(w, home, "auth", json::Json::obj([
+    ("user_id", json::Json::str(uid)),
+    ("server", json::Json::str(url)),
+    ("session_token", json::Json::str("tok-s2b-auto")),
+    ("display_name", json::Json::str("Lin")),
+  ]))
+  let cfg = RelayConfig::{ base_url: url, session_token: "tok-s2b-auto", home_dir: home, root_home_dir: home }
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/" + uid + "/keychain" {
+          let mut cur = "[]"
+          entries_box.with_lock(fn(v : String) -> Unit { cur = v })
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + cur + "}")
+        } else if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          let ej = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad body") }
+          let seq = ej.get_i64("seq").unwrap_or(-1L)
+          let eh = ej.get_str("entry_hash").unwrap_or("")
+          let k = ej.get_str("kind").unwrap_or("")
+          posted_kinds.with_lock(fn(v : Array[String]) -> Unit { v.push(k) })
+          entries_box.update(fn(old_s : String) -> String {
+            let arr = json::parse(old_s).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+            arr.push(ej)
+            json_stringify_or_empty(json::Json::arr(arr))
+          })
+          mock_http_reply(w, cfd, 201, "{\"head_seq\":" + seq.to_string() + ",\"head_hash\":\"" + eh + "\"}")
+        } else if method == "POST" && target == "/api/v1/channels" {
+          let cj = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad create channel body") }
+          let cid_v = cj.get_str("channel_id").unwrap_or("")
+          let re_j = cj.get("roster_entry").unwrap_or(json::Json::null())
+          let re_s = json_stringify_or_empty(json::Json::arr([re_j]))
+          created_cid_box.update(fn(_old : String) -> String { cid_v })
+          ch_roster_box.update(fn(_old : String) -> String { re_s })
+          let _ = created_ch.fetch_add(1)
+          mock_http_reply(w, cfd, 201, "{\"channel_id\":\"" + cid_v + "\",\"current_epoch\":1}")
+        } else if method == "POST" && str_ends_with_ascii(target, "/join-links") {
+          let lj = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad join-links body") }
+          let le_j = lj.get("entry").unwrap_or(json::Json::null())
+          ch_roster_box.update(fn(old_s : String) -> String {
+            let arr = json::parse(old_s).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+            arr.push(le_j)
+            json_stringify_or_empty(json::Json::arr(arr))
+          })
+          mock_http_reply(w, cfd, 201, "{\"link_id\":\"" + created_lid + "\"}")
+        } else if method == "GET" && str_starts_with_ascii(target, "/api/v1/channels/") && str_ends_with_ascii(target, "/roster") {
+          let mut cur_cid = ""
+          created_cid_box.with_lock(fn(v : String) -> Unit { cur_cid = v })
+          let mut cur_rs = "[]"
+          ch_roster_box.with_lock(fn(v : String) -> Unit { cur_rs = v })
+          mock_http_reply(w, cfd, 200, "{\"channel_id\":\"" + cur_cid + "\",\"roster_entries\":" + cur_rs + "}")
+        } else if method == "GET" && str_starts_with_ascii(target, "/api/v1/channels/") {
+          let mut cur_cid = ""
+          created_cid_box.with_lock(fn(v : String) -> Unit { cur_cid = v })
+          mock_http_reply(w, cfd, 200, "{\"channel_id\":\"" + cur_cid + "\",\"kind\":\"chat\",\"mode\":\"persistent\",\"current_epoch\":1,\"next_seq\":1,\"for_join_link\":true,\"recoverable_from_epoch\":1,\"members_meta\":[{\"user_id\":\"" + uid + "\"}]}")
+        } else if target == "/api/v1/channels" || target == "/api/v1/links" {
+          mock_http_reply(w, cfd, 200, if str_ends_with_ascii(target, "/links") { "{\"links\":[]}" } else { "{\"channels\":[]}" })
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let mut got_link = ""
+    let mut got_mrk = ""
+    let c = ByLink::{ world: w, cfg: cfg, station: None, elsewhere_ttl_ms: 0L, alive: fn() { true }, emit: fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::LinkReadyFor(_, _, lnk) => got_link = lnk
+        link_ui::Ev::OneTimeRecoveryCode(code) => if code.length() > 0 { got_mrk = code }
+        _ => ()
+      }
+    } }
+    let res = start_chat_link_only_native(c, "auto-upgrade task", "req-s2b-1", "")
+    debug_assert(res.is_ok(), "start_chat_link_only_native succeeded after auto-upgrade")
+    let mut kinds : Array[String] = []
+    posted_kinds.with_lock(fn(v : Array[String]) -> Unit { for x in v { kinds.push(x) } })
+    debug_assert(str_in_array(kinds, "device.rekey") && str_in_array(kinds, "recovery.rotate"), "auto-ran device.rekey and recovery.rotate")
+    debug_assert(created_ch.load() == 1 && got_link.starts_with("https://monoid.link/join#"), "created suite 2 chat and emitted join link: " + got_link)
+    debug_assert(str_starts_with_ascii(got_mrk, "MRK1-"), "emitted OneTimeRecoveryCode prompt")
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+test "prb: ensure_local_suite2_keys_native rotates legacy 32B backup to 1216B when device key is already 1216B" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(281)
+  let did = ao_uuid(282)
+  let sk_dev = crypto::sha256("s2b-bkonly-dev-s".to_bytes())
+  let pk_dev = match crypto::ed25519_public_key(sk_dev) { Ok(p) => p; Err(_) => panic("pk_dev") }
+  let (sk_box, pk_box) = s2b_xwing_pk("s2b-bkonly-box")
+  let (_, pk_old_bk) = s2b_x25519_pk("s2b-bkonly-old-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-bkonly-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-bkonly-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev, root_id, kc_head, g_entry) = make_signed_test_genesis_entry(uid, did, sk_dev, pk_dev, pk_box, pk_p256, pk_rec, pk_old_bk, t0)
+
+  let entries_box : Mutex[String] = Mutex::new(json_stringify_or_empty(json::Json::arr([g_entry])))
+  let posted_kinds : Mutex[Array[String]] = Mutex::new([])
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-bkonly-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  seed_local_test_account(w, home, url, uid, dev, root_id, kc_head, sk_dev, sk_box, pk_rec, pk_old_bk, t0)
+  let cfg = RelayConfig::{ base_url: url, session_token: "tok-s2b-bkonly", home_dir: home, root_home_dir: home }
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/" + uid + "/keychain" {
+          let mut cur = "[]"
+          entries_box.with_lock(fn(v : String) -> Unit { cur = v })
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + cur + "}")
+        } else if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          let ej = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad body") }
+          let seq = ej.get_i64("seq").unwrap_or(-1L)
+          let eh = ej.get_str("entry_hash").unwrap_or("")
+          let k = ej.get_str("kind").unwrap_or("")
+          posted_kinds.with_lock(fn(v : Array[String]) -> Unit { v.push(k) })
+          entries_box.update(fn(old_s : String) -> String {
+            let arr = json::parse(old_s).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+            arr.push(ej)
+            json_stringify_or_empty(json::Json::arr(arr))
+          })
+          mock_http_reply(w, cfd, 201, "{\"head_seq\":" + seq.to_string() + ",\"head_hash\":\"" + eh + "\"}")
+        } else if target == "/api/v1/channels" {
+          mock_http_reply(w, cfd, 200, "{\"channels\":[]}")
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let mut got_mrk = ""
+    let mut got_reminder = false
+    let mut got_code_made = false
+    let res = ensure_local_suite2_keys_native(w, cfg, uid, None, fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::OneTimeRecoveryCode(code) => if code.length() > 0 { got_mrk = code }
+        link_ui::Ev::HydrateRecoveryReminder(on) => if on { got_reminder = true }
+        link_ui::Ev::StatusNotice(link_ui::Notice::CodeMade) => got_code_made = true
+        _ => ()
+      }
+    })
+    let kc_after = match res {
+      Ok(Some(k)) => k
+      Ok(None) => panic("expected updated keychain")
+      Err(e) => panic("ensure_local_suite2_keys_native failed: " + e)
+    }
+    let mut kinds : Array[String] = []
+    posted_kinds.with_lock(fn(v : Array[String]) -> Unit { for x in v { kinds.push(x) } })
+    debug_assert(kinds == ["recovery.rotate"], "must rotate backup only without device.rekey, got len=" + kinds.length().to_string())
+    debug_assert(kc_after.pk_backup_box.length() == 1216, "backup upgraded to 1216B")
+    debug_assert(got_reminder, "emitted HydrateRecoveryReminder(true)")
+    debug_assert(str_starts_with_ascii(got_mrk, "MRK1-"), "emitted OneTimeRecoveryCode")
+    debug_assert(got_code_made, "emitted StatusNotice(Notice::CodeMade) on automatic rotation")
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+
+test "prb: backfill tracks epochs individually so missing ep1 or disk failure never loops" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(291)
+  let d_a = ao_uuid(292)
+  let d_b = ao_uuid(293)
+  let cid = ao_uuid(294)
+
+  let sk_a = crypto::sha256("s2b-pe-a-s".to_bytes())
+  let pk_a = match crypto::ed25519_public_key(sk_a) { Ok(p) => p; Err(_) => panic("pk_a") }
+  let (sk_ab, pk_ab) = s2b_xwing_pk("s2b-pe-a-b")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-pe-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-pe-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (_, pk_bk) = s2b_xwing_pk("s2b-pe-bk")
+  let (dev_a, root_id, h0, e0) = make_signed_test_genesis_entry(uid, d_a, sk_a, pk_a, pk_ab, pk_p256, pk_rec, pk_bk, t0)
+
+  let sk_b = crypto::sha256("s2b-pe-b-s".to_bytes())
+  let pk_b = match crypto::ed25519_public_key(sk_b) { Ok(p) => p; Err(_) => panic("pk_b") }
+  let (_, pk_b_old) = s2b_x25519_pk("s2b-pe-b-old")
+  let (_, pk_b_new) = s2b_xwing_pk("s2b-pe-b-new")
+  let dev_b_old = PersonDevice::{ ..dev_a, device_id: d_b, label: "Phone", pk_device_sign: pk_b, pk_device_box: pk_b_old }
+  let dev_b_new = PersonDevice::{ ..dev_b_old, pk_device_box: pk_b_new }
+  let (h1, e1) = s2b_make_entry(root_id, 1L, h0, "device.add", Some(dev_b_old), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 1L)
+  let (_, e2) = s2b_make_entry(root_id, 2L, h1, "device.rekey", Some(dev_b_new), "", Bytes::new(0), Bytes::new(0), "device", d_b, sk_b, t0 + 2L)
+  let kc2 = ao_ok(verify_person_keychain_native([e0, e1, e2], b64url_encode(root_id)))
+
+  let dummy_core = link_core::RosterState::{
+    channel_id: cid, channel_kind: link_core::ChannelKind::Chat, roster_seq: 0L, head_hash: zeros(32),
+    current_epoch: 2L, creator_root_id: root_id,
+    members: [link_core::RosterMember::{ user_id: uid, root_id: root_id }],
+    member_history: [link_core::RosterMemberHistory::{ user_id: uid, root_id: root_id, added_epoch: 1L, removed_epoch: None }],
+    app_binding: None,
+    agents: [], epoch_commits: [], member_keychain_seqs: [], join_link: None,
+  }
+  let vr = VerifiedRoster::{
+    core_roster: dummy_core, member_keychains: [(uid, kc2)], roster_seq: 0L, head_hash: zeros(32),
+    current_epoch: 2L, creator_root_id: root_id, channel_kind: "chat", member_user_ids: [uid],
+    member_epochs: [(uid, 1L, 0L)], member_add_anchors: [], member_chains: [], entry_hashes: [], moves: [],
+    epoch_commits: [], member_keychain_seqs: [], active_agents: [], known_agents: [],
+    app_binding_id: "", app_pk_sign: None, app_pk_box: None, min_suite: 2,
+  }
+  let k1 = crypto::sha256("s2b-pe-k1".to_bytes())
+  let k2 = crypto::sha256("s2b-pe-k2".to_bytes())
+
+  let posted_epochs : Mutex[Array[Int64]] = Mutex::new([])
+  let post_count = AtomicInt::new(0)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-pe-" + t0.to_string()
+  let home_ro = "/tmp/mlk-s2b-pero-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  let _ = ensure_private_dir(w, home_ro)
+  seed_local_test_account(w, home, url, uid, dev_a, root_id, h0, sk_a, sk_ab, pk_a, pk_ab, t0)
+  seed_local_test_account(w, home_ro, url, uid, dev_a, root_id, h0, sk_a, sk_ab, pk_a, pk_ab, t0)
+  let id_a = match load_json_state_checked(w, home, "identity") { Ok(Some(j)) => j; _ => panic("id_a") }
+  // Force disk-write failure on `home_ro/backfill_done.json` by making it a non-empty directory.
+  let _ = ensure_private_dir(w, home_ro + "/backfill_done.json")
+  let _ = ensure_private_dir(w, home_ro + "/backfill_done.json/sub")
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: "" }
+  let cfg_ro = RelayConfig::{ base_url: url, session_token: "t", home_dir: home_ro, root_home_dir: "" }
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "POST" && target == "/api/v1/channels/" + cid + "/epochs/boxes" {
+          let bj = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad json") }
+          let arr = bj.get_array("boxes").unwrap_or([])
+          post_count.fetch_add(1)
+          posted_epochs.with_lock(fn(v : Array[Int64]) -> Unit {
+            for item in arr { v.push(item.get_i64("epoch_id").unwrap_or(-1L)) }
+          })
+          mock_http_reply(w, cfd, 200, "{\"channel_id\":\"" + cid + "\",\"written\":" + arr.length().to_string() + ",\"current_epoch\":2}")
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    // Missing ep1, holding ep2: two calls send only 1 POST (for ep2).
+    backfill_sibling_devices_for_channel_native(w, cfg, cid, uid, root_id, Some(id_a), vr, 2L, [(2L, k2)], None)
+    backfill_sibling_devices_for_channel_native(w, cfg, cid, uid, root_id, Some(id_a), vr, 2L, [(2L, k2)], None)
+    let mut eps : Array[Int64] = []
+    posted_epochs.with_lock(fn(v : Array[Int64]) -> Unit { for x in v { eps.push(x) } })
+    debug_assert(post_count.load() == 1 && eps == [2L], "missing ep1 + holding ep2 must POST ep2 only once")
+
+    // Once ep1 arrives: next call sends only ep1 (not ep2 again).
+    backfill_sibling_devices_for_channel_native(w, cfg, cid, uid, root_id, Some(id_a), vr, 2L, [(1L, k1), (2L, k2)], None)
+    eps = []
+    posted_epochs.with_lock(fn(v : Array[Int64]) -> Unit { for x in v { eps.push(x) } })
+    debug_assert(post_count.load() == 2 && eps == [2L, 1L], "ep1 arrival must POST only ep1")
+
+    // Disk-write failure: in-process memory set still prevents repeating POSTs.
+    backfill_sibling_devices_for_channel_native(w, cfg_ro, cid, uid, root_id, Some(id_a), vr, 2L, [(2L, k2)], None)
+    backfill_sibling_devices_for_channel_native(w, cfg_ro, cid, uid, root_id, Some(id_a), vr, 2L, [(2L, k2)], None)
+    debug_assert(post_count.load() == 3, "disk-write failure must not loop within same process")
+
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+  let _ = fs::remove_all(w, home_ro)
+}
+
+test "prb: ensure_local_suite2_keys_native serializes concurrent calls and avoids double rotation" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(295)
+  let did = ao_uuid(296)
+  let sk_dev = crypto::sha256("s2b-conc-dev-s".to_bytes())
+  let pk_dev = match crypto::ed25519_public_key(sk_dev) { Ok(p) => p; Err(_) => panic("pk_dev") }
+  let (sk_old_box, pk_old_box) = s2b_x25519_pk("s2b-conc-old-box")
+  let (_, pk_old_bk) = s2b_x25519_pk("s2b-conc-old-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-conc-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-conc-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev, root_id, kc_head, g_entry) = make_signed_test_genesis_entry(uid, did, sk_dev, pk_dev, pk_old_box, pk_p256, pk_rec, pk_old_bk, t0)
+
+  let entries_box : Mutex[String] = Mutex::new(json_stringify_or_empty(json::Json::arr([g_entry])))
+  let rekey_posts = AtomicInt::new(0)
+  let rotate_posts = AtomicInt::new(0)
+  let mrk_emits = AtomicInt::new(0)
+  let code_made_emits = AtomicInt::new(0)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-conc-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  seed_local_test_account(w, home, url, uid, dev, root_id, kc_head, sk_dev, sk_old_box, pk_rec, pk_old_bk, t0)
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: home }
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/" + uid + "/keychain" {
+          let mut cur = "[]"
+          entries_box.with_lock(fn(v : String) -> Unit { cur = v })
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + cur + "}")
+        } else if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          sleep_ms(w, 40)
+          let ej = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad body") }
+          let seq = ej.get_i64("seq").unwrap_or(-1L)
+          let eh = ej.get_str("entry_hash").unwrap_or("")
+          let k = ej.get_str("kind").unwrap_or("")
+          if k == "device.rekey" { rekey_posts.fetch_add(1) }
+          if k == "recovery.rotate" { rotate_posts.fetch_add(1) }
+          entries_box.update(fn(old_s : String) -> String {
+            let arr = json::parse(old_s).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+            arr.push(ej)
+            json_stringify_or_empty(json::Json::arr(arr))
+          })
+          mock_http_reply(w, cfd, 201, "{\"head_seq\":" + seq.to_string() + ",\"head_hash\":\"" + eh + "\"}")
+        } else if target == "/api/v1/channels" {
+          mock_http_reply(w, cfd, 200, "{\"channels\":[]}")
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let g_entry_s = json_stringify_or_empty(g_entry)
+    let root_b64 = b64url_encode(root_id)
+    scope(w, fn(s2 : Scope) -> Unit {
+      spawn(s2, fn() -> Unit {
+        let ej = json::parse(g_entry_s).unwrap_or(json::Json::null())
+        let kc_t = ao_ok(verify_person_keychain_native([ej], root_b64))
+        let _ = match ensure_local_suite2_keys_native(w, cfg, uid, Some(kc_t), fn(ev : link_ui::Ev) -> Unit {
+          match ev {
+            link_ui::Ev::OneTimeRecoveryCode(c) => if c.length() > 0 { let _ = mrk_emits.fetch_add(1) }
+            link_ui::Ev::StatusNotice(link_ui::Notice::CodeMade) => { let _ = code_made_emits.fetch_add(1) }
+            _ => ()
+          }
+        }) {
+          Ok(v) => v
+          Err(e) => panic("thread 1 failed: " + e)
+        }
+      })
+      spawn(s2, fn() -> Unit {
+        let ej = json::parse(g_entry_s).unwrap_or(json::Json::null())
+        let kc_t = ao_ok(verify_person_keychain_native([ej], root_b64))
+        let _ = match ensure_local_suite2_keys_native(w, cfg, uid, Some(kc_t), fn(ev : link_ui::Ev) -> Unit {
+          match ev {
+            link_ui::Ev::OneTimeRecoveryCode(c) => if c.length() > 0 { let _ = mrk_emits.fetch_add(1) }
+            link_ui::Ev::StatusNotice(link_ui::Notice::CodeMade) => { let _ = code_made_emits.fetch_add(1) }
+            _ => ()
+          }
+        }) {
+          Ok(v) => v
+          Err(e) => panic("thread 2 failed: " + e)
+        }
+      })
+    })
+    debug_assert(rekey_posts.load() == 1, "concurrent callers must send exactly 1 device.rekey, got " + rekey_posts.load().to_string())
+    debug_assert(rotate_posts.load() == 1, "concurrent callers must send exactly 1 recovery.rotate, got " + rotate_posts.load().to_string())
+    debug_assert(mrk_emits.load() == 1 && code_made_emits.load() == 1, "exactly one recovery code and CodeMade emitted")
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+test "prb: chain 1216B mismatching local 1216B or 32B key triggers rekey and retains old secret" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(297)
+  let did = ao_uuid(298)
+  let sk_dev = crypto::sha256("s2b-mis-dev-s".to_bytes())
+  let pk_dev = match crypto::ed25519_public_key(sk_dev) { Ok(p) => p; Err(_) => panic("pk_dev") }
+  let (sk_disk_1216, pk_disk_1216) = s2b_xwing_pk("s2b-mis-disk-1216")
+  let (_, pk_chain_1216) = s2b_xwing_pk("s2b-mis-chain-1216")
+  let (_, pk_bk) = s2b_xwing_pk("s2b-mis-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-mis-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-mis-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev_chain, root_id, kc_head, g_entry) = make_signed_test_genesis_entry(uid, did, sk_dev, pk_dev, pk_chain_1216, pk_p256, pk_rec, pk_bk, t0)
+  let dev_disk = PersonDevice::{ ..dev_chain, pk_device_box: pk_disk_1216 }
+  let chain_kc = ao_ok(verify_person_keychain_native([g_entry], b64url_encode(root_id)))
+
+  let entries_box : Mutex[String] = Mutex::new(json_stringify_or_empty(json::Json::arr([g_entry])))
+  let rekey_posts = AtomicInt::new(0)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-mis-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  seed_local_test_account(w, home, url, uid, dev_disk, root_id, kc_head, sk_dev, sk_disk_1216, pk_rec, pk_bk, t0)
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: home }
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/" + uid + "/keychain" {
+          let mut cur = "[]"
+          entries_box.with_lock(fn(v : String) -> Unit { cur = v })
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + cur + "}")
+        } else if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          let ej = match json::parse(body) { Ok(j) => j; Err(_) => panic("bad body") }
+          let seq = ej.get_i64("seq").unwrap_or(-1L)
+          let eh = ej.get_str("entry_hash").unwrap_or("")
+          if ej.get_str("kind").unwrap_or("") == "device.rekey" { rekey_posts.fetch_add(1) }
+          entries_box.update(fn(old_s : String) -> String {
+            let arr = json::parse(old_s).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+            arr.push(ej)
+            json_stringify_or_empty(json::Json::arr(arr))
+          })
+          mock_http_reply(w, cfd, 201, "{\"head_seq\":" + seq.to_string() + ",\"head_hash\":\"" + eh + "\"}")
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let kc_after = match ensure_local_suite2_keys_native(w, cfg, uid, Some(chain_kc), fn(_) {}) {
+      Ok(Some(k)) => k
+      Ok(None) => panic("expected refreshed kc")
+      Err(e) => panic("mismatch 1216->1216 rekey failed: " + e)
+    }
+    debug_assert(rekey_posts.load() == 1, "mismatch must rekey once")
+    let id_after = match load_json_state_checked(w, home, "identity") { Ok(Some(j)) => j; _ => panic("identity") }
+    let local_pk_after = identity_pk_device_box_native(id_after)
+    let cur_dev_after = match find_active_device_in_kc_native(kc_after, did, b64url_encode(pk_dev)) { Some(d) => d; None => panic("dev") }
+    debug_assert(local_pk_after.length() == 1216 && bytes_eq(local_pk_after, cur_dev_after.pk_device_box), "new 1216B key matches chain and disk")
+    debug_assert(!bytes_eq(local_pk_after, pk_chain_1216) && !bytes_eq(local_pk_after, pk_disk_1216), "fresh 1216B key generated")
+    let retired = retired_sk_device_boxes_json_native(id_after)
+    let mut kept_old = false
+    for r in retired {
+      if r.get_str("pk_device_box").unwrap_or("") == b64url_encode(pk_disk_1216) && r.get_str("sk_device_box").unwrap_or("") == b64url_encode(sk_disk_1216) {
+        kept_old = true
+      }
+    }
+    debug_assert(kept_old, "old local 1216B sk retained in retired_sk_device_boxes")
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+test "prb: existing member left with only legacy device does not block suite-2 seal while entering check still refuses" (w : World) {
+  let lin = ao_person(1, "lin", "Lin", ao_uuid(299))
+  let lin_kc = ao_ok(verify_person_keychain_native([lin.entry, lin.entry2], b64url_encode(lin.root)))
+
+  let (_, d_pk_leg) = s2b_x25519_pk("s2b-rem-leg-dev")
+  let (_, b_pk_s2) = s2b_xwing_pk("s2b-rem-s2-bk")
+  let s_sk = crypto::sha256("s2b-rem-leg-s".to_bytes())
+  let s_pk = match crypto::ed25519_public_key(s_sk) { Ok(p) => p; Err(_) => panic("s_pk") }
+  let p256 = match crypto::p256_public_key(crypto::sha256("s2b-rem-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let u_rem = ao_uuid(300)
+  let d_rem = ao_uuid(301)
+  let (_, r_rem, _, g_rem) = make_signed_test_genesis_entry(u_rem, d_rem, s_sk, s_pk, d_pk_leg, p256, s_pk, b_pk_s2, ao_t0)
+  let rem_kc = ao_ok(verify_person_keychain_native([g_rem], b64url_encode(r_rem)))
+
+  // Entering check still refuses a person with zero suite-2 devices.
+  debug_assert(require_suite2_keychain_native(u_rem, rem_kc).is_err(), "entering check refuses legacy-only member")
+
+  // Sealing for existing members (leave / kick AI) skips legacy device and seals suite-2 backup.
+  let cid = ao_uuid(302)
+  let k_ep = crypto::sha256("s2b-rem-ep".to_bytes())
+  let boxes = match seal_epoch_boxes_for_users_native(w, cid, 2L, k_ep, [(lin.uid, lin_kc), (u_rem, rem_kc)], "", [], [], link_core::suite_id_v2) {
+    Ok(b) => b
+    Err(e) => panic("legacy-only remaining member must not block suite-2 seal: " + e.log_message())
+  }
+  let mut saw_rem_backup = false
+  let mut saw_rem_dev = false
+  for b in boxes {
+    let rid = b.get_str("recipient_id").unwrap_or("")
+    if rid == "backup:" + u_rem && b.get_i64("suite_id").unwrap_or(0L) == 2L { saw_rem_backup = true }
+    if rid == "dev:" + d_rem { saw_rem_dev = true }
+  }
+  debug_assert(saw_rem_backup && !saw_rem_dev, "legacy-only remaining member gets suite-2 backup and no legacy dev box")
+}
+
+test "prb: concurrent rekey and rotate keep matching sk_device_box and record keychain_heads immediately" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(311)
+  let did = ao_uuid(312)
+  let sk_d = crypto::sha256("s2b-rr-ed".to_bytes())
+  let pk_d = match crypto::ed25519_public_key(sk_d) { Ok(p) => p; Err(_) => panic("pk_d") }
+  let (sk_box_old, pk_box_old) = s2b_x25519_pk("s2b-rr-x25519")
+  let (_, pk_bk0) = s2b_x25519_pk("s2b-rr-bk0")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-rr-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec0 = match crypto::ed25519_public_key(crypto::sha256("s2b-rr-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev0, root_id, kc_head, e0) = make_signed_test_genesis_entry(uid, did, sk_d, pk_d, pk_box_old, pk_p256, pk_rec0, pk_bk0, t0)
+  let e0_s = json_stringify_or_empty(e0)
+  let entries_box = Mutex::new("[" + e0_s + "]")
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-rr-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  seed_local_test_account(w, home, url, uid, dev0, root_id, kc_head, sk_d, sk_box_old, pk_rec0, pk_bk0, t0)
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: home }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "GET" && target == "/api/v1/users/" + uid + "/keychain" {
+          let mut out_s = ""
+          entries_box.with_lock(fn(v : String) -> Unit { out_s = v })
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + out_s + "}")
+        } else if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          let ej = json::parse(body).unwrap_or(json::Json::null())
+          let seq = ej.get_i64("seq").unwrap_or(-1L)
+          let eh = ej.get_str("entry_hash").unwrap_or("")
+          let mut accepted = false
+          entries_box.update(fn(v : String) -> String {
+            let arr = json::parse(v).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+            if seq == arr.length().to_int64() {
+              arr.push(ej)
+              accepted = true
+              json_stringify_or_empty(json::Json::arr(arr))
+            } else {
+              v
+            }
+          })
+          if accepted {
+            mock_http_reply(w, cfd, 201, "{\"head_seq\":" + seq.to_string() + ",\"head_hash\":\"" + eh + "\"}")
+          } else {
+            mock_http_reply(w, cfd, 409, "{\"error\":\"head_mismatch\"}")
+          }
+        } else if target == "/api/v1/channels" {
+          mock_http_reply(w, cfd, 200, "{\"channels\":[]}")
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let rekey_ok = AtomicInt::new(0)
+    let rot_ok = AtomicInt::new(0)
+    scope(w, fn(s2 : Scope) -> Unit {
+      spawn(s2, fn() -> Unit {
+        match rekey_local_device_native(w, cfg, uid, None, fn(_) {}) {
+          Ok(_) => { let _ = rekey_ok.fetch_add(1) }
+          Err(e) => panic("concurrent rekey failed: " + e)
+        }
+      })
+      spawn(s2, fn() -> Unit {
+        match rotate_recovery_code_native(w, cfg, uid) {
+          Ok(_) => { let _ = rot_ok.fetch_add(1) }
+          Err(e) => panic("concurrent rotate failed: " + e)
+        }
+      })
+    })
+    debug_assert(rekey_ok.load() == 1 && rot_ok.load() == 1, "both rekey and rotate succeed under lock")
+    let mut final_s = ""
+    entries_box.with_lock(fn(v : String) -> Unit { final_s = v })
+    let final_arr = json::parse(final_s).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+    debug_assert(final_arr.length() == 3, "genesis + rekey + rotate = 3 entries, got " + final_arr.length().to_string())
+    let final_kc = ao_ok(verify_person_keychain_native(final_arr, b64url_encode(root_id)))
+    let id_final = match load_json_state_checked(w, home, "identity") { Ok(Some(j)) => j; _ => panic("identity") }
+    let sk_final = ao_ok(b64url_decode(id_final.get_str("sk_device_box").unwrap_or("")))
+    let pk_final_local = identity_pk_device_box_native(id_final)
+    let chain_dev = final_kc.active_devices[0]
+    debug_assert(chain_dev.pk_device_box.length() == 1216 && bytes_eq(chain_dev.pk_device_box, pk_final_local), "local pk matches chain 1216B key")
+    let k_test = crypto::sha256("rr-box-check".to_bytes())
+    let eb = ao_ok(seal_epoch_box_native("a0000000-0000-4000-8000-000000000310", 1L, "dev:" + chain_dev.device_id, chain_dev.pk_device_box, k_test, s2_rand64("rr-eph")))
+    let opened = ao_ok(open_epoch_box_native("a0000000-0000-4000-8000-000000000310", 1L, "dev:" + chain_dev.device_id, eb.suite_id, sk_final, chain_dev.pk_device_box, eb.enc, eb.ct))
+    debug_assert(bytes_eq(opened, k_test), "final local sk_device_box opens box sealed to chain pk_device_box")
+    debug_assert(bytes_eq(b64_decode_or_empty(id_final.get_str("pk_backup_box").unwrap_or("")), final_kc.pk_backup_box), "local pk_backup_box matches chain")
+    let kh = match load_json_state_checked(w, home, "keychain_heads") { Ok(Some(j)) => j; _ => panic("keychain_heads missing") }
+    let rec = kh.get(uid).unwrap_or(json::Json::null())
+    debug_assert(rec.get_i64("seq").unwrap_or(-1L) == 2L, "keychain_heads seq recorded as 2 immediately")
+    debug_assert(rec.get_str("head_hash").unwrap_or("") == b64url_encode(final_kc.head_hash), "keychain_heads hash matches final head")
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+test "prb: identity.lock contention skips ensure upgrade cleanly and blocks mutators" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(313)
+  let did = ao_uuid(314)
+  let sk_d = crypto::sha256("s2b-lk-ed".to_bytes())
+  let pk_d = match crypto::ed25519_public_key(sk_d) { Ok(p) => p; Err(_) => panic("pk_d") }
+  let (sk_b, pk_b) = s2b_x25519_pk("s2b-lk-x25519")
+  let (_, pk_bk0) = s2b_x25519_pk("s2b-lk-bk0")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-lk-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec0 = match crypto::ed25519_public_key(crypto::sha256("s2b-lk-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev0, root_id, kc_head, e0) = make_signed_test_genesis_entry(uid, did, sk_d, pk_d, pk_b, pk_p256, pk_rec0, pk_bk0, t0)
+  let kc0 = ao_ok(verify_person_keychain_native([e0], b64url_encode(root_id)))
+  let home = "/tmp/mlk-s2b-lock-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  let cfg = RelayConfig::{ base_url: "http://127.0.0.1:9", session_token: "t", home_dir: home, root_home_dir: home }
+  seed_local_test_account(w, home, cfg.base_url, uid, dev0, root_id, kc_head, sk_d, sk_b, pk_rec0, pk_bk0, t0)
+  let lock_opts = fs::OpenOptions::{ read: true, write: true, append: false, truncate: false, create: true, create_new: false, mode: 384, nofollow: true, nonblock: false }
+  let lf = match fs::open(w, home + "/identity.lock", lock_opts) { Ok(f) => f; Err(e) => panic(e.message) }
+  debug_assert(match fs::try_lock(w, lf) { Ok(v) => v; Err(e) => panic(e.message) }, "test acquired identity.lock")
+  let skipped = ensure_local_suite2_keys_native(w, cfg, uid, Some(kc0), fn(_) {})
+  debug_assert(match skipped { Ok(Some(k)) => k.head_seq == 0L; _ => false }, "contended ensure skipped upgrade cleanly")
+  debug_assert(rotate_recovery_code_native(w, cfg, uid).is_err(), "rotate fails cleanly while locked")
+  let _ = fs::unlock(w, lf)
+  let _ = fs::close(w, lf)
+  let _ = fs::remove_all(w, home)
+}
+
+test "prb: empty suite 2 chat waiting hint uses WaitingOtherDevice flag instead of seq=0 message, and ignores incremental empty sync" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(315)
+  let d_a = ao_uuid(321)
+  let d_b = ao_uuid(322)
+  let sk_a = crypto::sha256("s2b-ew-eda".to_bytes())
+  let pk_a = match crypto::ed25519_public_key(sk_a) { Ok(p) => p; Err(_) => panic("pk_a") }
+  let sk_b = crypto::sha256("s2b-ew-edb".to_bytes())
+  let pk_b = match crypto::ed25519_public_key(sk_b) { Ok(p) => p; Err(_) => panic("pk_b") }
+  let (_, pk_a_old) = s2b_x25519_pk("s2b-ew-oa")
+  let (_, pk_b_old) = s2b_x25519_pk("s2b-ew-ob")
+  let (_, pk_a_new) = s2b_xwing_pk("s2b-ew-na")
+  let (sk_b_new, pk_b_new) = s2b_xwing_pk("s2b-ew-nb")
+  let (_, pk_bk) = s2b_xwing_pk("s2b-ew-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-ew-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-ew-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev_a0, root_id, h0, e0) = make_signed_test_genesis_entry(uid, d_a, sk_a, pk_a, pk_a_old, pk_p256, pk_rec, pk_bk, t0)
+  let dev_b0 = PersonDevice::{ ..dev_a0, device_id: d_b, label: "B", pk_device_sign: pk_b, pk_device_box: pk_b_old }
+  let dev_a1 = PersonDevice::{ ..dev_a0, pk_device_box: pk_a_new }
+  let dev_b1 = PersonDevice::{ ..dev_b0, pk_device_box: pk_b_new }
+  let (h1, e1) = s2b_make_entry(root_id, 1L, h0, "device.add", Some(dev_b0), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 1L)
+  let (h2, e2) = s2b_make_entry(root_id, 2L, h1, "device.rekey", Some(dev_a1), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 2L)
+  let (_, e3) = s2b_make_entry(root_id, 3L, h2, "device.rekey", Some(dev_b1), "", Bytes::new(0), Bytes::new(0), "device", d_b, sk_b, t0 + 3L)
+  let entries_s = json_stringify_or_empty(json::Json::arr([e0, e1, e2, e3]))
+  let kc3 = ao_ok(verify_person_keychain_native([e0, e1, e2, e3], b64url_encode(root_id)))
+  let cid = ao_uuid(316)
+  let k1 = crypto::sha256("ew-k1".to_bytes())
+  let r0_commit = ao_ok(compute_epoch_key_commit_str(cid, 1L, k1))
+  let (r0_j, _) = ao_ok(build_signed_roster_entry_native(d_a, "device", root_id, 3L, sk_a, cid, t0 + 4L, 1L, "channel.create", RosterPayload::{ ..roster_payload_empty(), channel_kind: "chat", member_user_id: uid, member_root_id: Some(root_id), epoch_key_commit: Some(r0_commit) }, zeros(32), 0L))
+  let r0_s = json_stringify_or_empty(r0_j)
+  let eb = ao_ok(seal_epoch_box_native(cid, 1L, "dev:" + d_b, pk_b_new, k1, s2_rand64("ew-eb")))
+  let box_s = json_stringify_or_empty(json::Json::obj([("suite_id", json::Json::int(2L)), ("enc_b64", json::Json::str(b64url_encode(eb.enc))), ("ct_b64", json::Json::str(b64url_encode(eb.ct)))]))
+  let have_box = AtomicInt::new(0)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-ew-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  seed_local_test_account(w, home, url, uid, dev_b1, root_id, kc3.head_hash, sk_b, sk_b_new, pk_rec, pk_bk, t0)
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: home }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (_, target, _) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/" + uid + "/keychain" {
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + entries_s + "}")
+        } else if target == "/api/v1/channels/" + cid {
+          mock_http_reply(w, cfd, 200, "{\"channel_id\":\"" + cid + "\",\"kind\":\"chat\",\"mode\":\"persistent\",\"current_epoch\":1,\"next_seq\":1,\"recoverable_from_epoch\":1}")
+        } else if str_ends_with_ascii(target, "/roster") {
+          mock_http_reply(w, cfd, 200, "{\"roster_entries\":[" + r0_s + "]}")
+        } else if str_contains(target, "/envelopes") {
+          mock_http_reply(w, cfd, 200, "{\"tail\":[],\"has_more\":false}")
+        } else if str_contains(target, "/epochs/1/box") {
+          if have_box.load() == 1 { mock_http_reply(w, cfd, 200, box_s) } else { mock_http_reply(w, cfd, 404, "{\"error\":\"not_found\"}") }
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let s_miss = sync_channel_native(w, cfg, cid, uid, "none")
+    debug_assert(s_miss.waiting_device && s_miss.messages.length() == 0, "empty chat sets waiting_device without seq=0 message")
+    let s_inc = sync_channel_from_seq_native(w, cfg, cid, uid, "none", 1L)
+    debug_assert(!s_inc.waiting_device && s_inc.messages.length() == 0, "incremental empty sync must not set waiting_device or push seq=0")
+    have_box.store(1)
+    let s_ready = sync_channel_native(w, cfg, cid, uid, "none")
+    debug_assert(!s_ready.waiting_device && s_ready.messages.length() == 0, "once box arrives waiting_device clears with zero leftover rows")
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+test "prb: legacy local device auto-upgrades before signing suite 2 roster change" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(317)
+  let d_a = "a0000000-0000-4000-8000-000000000323"
+  let d_b = "a0000000-0000-4000-8000-000000000324"
+  let sk_a = crypto::sha256("s2b-su-eda".to_bytes())
+  let pk_a = match crypto::ed25519_public_key(sk_a) { Ok(p) => p; Err(_) => panic("pk_a") }
+  let sk_b = crypto::sha256("s2b-su-edb".to_bytes())
+  let pk_b = match crypto::ed25519_public_key(sk_b) { Ok(p) => p; Err(_) => panic("pk_b") }
+  let (_, pk_a_old) = s2b_x25519_pk("s2b-su-oa")
+  let (sk_b_old, pk_b_old) = s2b_x25519_pk("s2b-su-ob")
+  let (_, pk_a_new) = s2b_xwing_pk("s2b-su-na")
+  let (_, pk_bk) = s2b_xwing_pk("s2b-su-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-su-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-su-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev_a0, root_id, h0, e0) = make_signed_test_genesis_entry(uid, d_a, sk_a, pk_a, pk_a_old, pk_p256, pk_rec, pk_bk, t0)
+  let dev_b0 = PersonDevice::{ ..dev_a0, device_id: d_b, label: "B", pk_device_sign: pk_b, pk_device_box: pk_b_old }
+  let dev_a1 = PersonDevice::{ ..dev_a0, pk_device_box: pk_a_new }
+  let (h1, e1) = s2b_make_entry(root_id, 1L, h0, "device.add", Some(dev_b0), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 1L)
+  let (_, e2) = s2b_make_entry(root_id, 2L, h1, "device.rekey", Some(dev_a1), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 2L)
+  let entries_box = Mutex::new(json_stringify_or_empty(json::Json::arr([e0, e1, e2])))
+  let kc2 = ao_ok(verify_person_keychain_native([e0, e1, e2], b64url_encode(root_id)))
+  let cid = ao_uuid(318)
+  let k1 = crypto::sha256("su-k1".to_bytes())
+  let r0_commit = ao_ok(compute_epoch_key_commit_str(cid, 1L, k1))
+  let (r0_j, _) = ao_ok(build_signed_roster_entry_native(d_a, "device", root_id, 2L, sk_a, cid, t0 + 3L, 1L, "channel.create", RosterPayload::{ ..roster_payload_empty(), channel_kind: "chat", member_user_id: uid, member_root_id: Some(root_id), epoch_key_commit: Some(r0_commit) }, zeros(32), 0L))
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-su-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  seed_local_test_account(w, home, url, uid, dev_b0, root_id, kc2.head_hash, sk_b, sk_b_old, pk_rec, pk_bk, t0)
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: home }
+  let rekey_count = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "GET" && target == "/api/v1/users/" + uid + "/keychain" {
+          let mut out_s = ""
+          entries_box.with_lock(fn(v : String) -> Unit { out_s = v })
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + out_s + "}")
+        } else if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          let ej = json::parse(body).unwrap_or(json::Json::null())
+          let seq = ej.get_i64("seq").unwrap_or(-1L)
+          let eh = ej.get_str("entry_hash").unwrap_or("")
+          if ej.get_str("kind").unwrap_or("") == "device.rekey" { let _ = rekey_count.fetch_add(1) }
+          entries_box.update(fn(v : String) -> String {
+            let arr = json::parse(v).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+            arr.push(ej)
+            json_stringify_or_empty(json::Json::arr(arr))
+          })
+          mock_http_reply(w, cfd, 201, "{\"head_seq\":" + seq.to_string() + ",\"head_hash\":\"" + eh + "\"}")
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let roster0 = ao_ok(verify_roster_chain_with_chains([r0_j], cid, [link_core::VerifiedMemberChain::{ user_id: uid, chain: kc2.core_chain }]))
+    let roster = VerifiedRoster::{ ..roster0, member_keychains: [(uid, kc2)], min_suite: 2 }
+    let le = ao_ok(sign_change_after_native(w, cfg, cid, ListChange::WithdrawInvite("lnk-1"), roster, 0L, zeros(32), 0L))
+    debug_assert(rekey_count.load() == 1, "legacy signing device auto-rekeyed before signing")
+    let mut saw_self = false
+    for b in le.boxes {
+      if b.get_str("recipient_id").unwrap_or("") == "dev:" + d_b && b.get_i64("suite_id").unwrap_or(0L) == 2L {
+        saw_self = true
+      }
+    }
+    debug_assert(saw_self, "upgraded signing device included in epoch_boxes with suite 2")
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+test "suite2b rotate_recovery_code succeeds when reply is lost and sibling appended seq+1" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(340)
+  let d_a = "a0000000-0000-4000-8000-000000000341"
+  let d_b = "a0000000-0000-4000-8000-000000000342"
+  let sk_a = crypto::sha256("s2b-lr-eda".to_bytes())
+  let pk_a = match crypto::ed25519_public_key(sk_a) { Ok(p) => p; Err(_) => panic("pk_a") }
+  let sk_b = crypto::sha256("s2b-lr-edb".to_bytes())
+  let pk_b = match crypto::ed25519_public_key(sk_b) { Ok(p) => p; Err(_) => panic("pk_b") }
+  let (sk_a_new, pk_a_new) = s2b_xwing_pk("s2b-lr-na")
+  let (_, pk_b_old) = s2b_x25519_pk("s2b-lr-ob")
+  let (_, pk_b_new) = s2b_xwing_pk("s2b-lr-nb")
+  let (_, pk_bk) = s2b_xwing_pk("s2b-lr-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-lr-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-lr-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev_a0, root_id, h0, e0) = make_signed_test_genesis_entry(uid, d_a, sk_a, pk_a, pk_a_new, pk_p256, pk_rec, pk_bk, t0)
+  let dev_b0 = PersonDevice::{ ..dev_a0, device_id: d_b, label: "B", pk_device_sign: pk_b, pk_device_box: pk_b_old }
+  let (h1, e1) = s2b_make_entry(root_id, 1L, h0, "device.add", Some(dev_b0), "", Bytes::new(0), Bytes::new(0), "device", d_a, sk_a, t0 + 1L)
+  let entries_box = Mutex::new(json_stringify_or_empty(json::Json::arr([e0, e1])))
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-lr-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  seed_local_test_account(w, home, url, uid, dev_a0, root_id, h1, sk_a, sk_a_new, pk_rec, pk_bk, t0)
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: home }
+  let post_count = AtomicInt::new(0)
+  let lr_root_b64 = b64url_encode(root_id)
+  let lr_sk_a_b64 = b64url_encode(sk_a)
+  let lr_pk_a_b64 = b64url_encode(pk_a)
+  let lr_sk_b_b64 = b64url_encode(sk_b)
+  let lr_pk_b_b64 = b64url_encode(pk_b)
+  let lr_pk_a_new_b64 = b64url_encode(pk_a_new)
+  let lr_pk_b_new_b64 = b64url_encode(pk_b_new)
+  let lr_pk_p256_b64 = b64url_encode(pk_p256)
+  let lr_pk_rec_b64 = b64url_encode(pk_rec)
+  let lr_pk_bk_b64 = b64url_encode(pk_bk)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "GET" && target == "/api/v1/users/" + uid + "/keychain" {
+          let mut out_s = ""
+          entries_box.with_lock(fn(v : String) -> Unit { out_s = v })
+          mock_http_reply(w, cfd, 200, "{\"entries\":" + out_s + "}")
+        } else if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          let _ = post_count.fetch_add(1)
+          let ej = json::parse(body).unwrap_or(json::Json::null())
+          let seq = ej.get_i64("seq").unwrap_or(-1L)
+          let eh_b64 = ej.get_str("entry_hash").unwrap_or("")
+          let eh = b64_decode_or_empty(eh_b64)
+          let (lr_dev_a0, _, _, _) = make_signed_test_genesis_entry(
+            uid, d_a, b64_decode_or_empty(lr_sk_a_b64), b64_decode_or_empty(lr_pk_a_b64),
+            b64_decode_or_empty(lr_pk_a_new_b64), b64_decode_or_empty(lr_pk_p256_b64),
+            b64_decode_or_empty(lr_pk_rec_b64), b64_decode_or_empty(lr_pk_bk_b64), t0,
+          )
+          let lr_dev_b1 = PersonDevice::{ ..lr_dev_a0, device_id: d_b, label: "B", pk_device_sign: b64_decode_or_empty(lr_pk_b_b64), pk_device_box: b64_decode_or_empty(lr_pk_b_new_b64) }
+          let (_, e_sib) = s2b_make_entry(b64_decode_or_empty(lr_root_b64), seq + 1L, eh, "device.rekey", Some(lr_dev_b1), "", Bytes::new(0), Bytes::new(0), "device", d_b, b64_decode_or_empty(lr_sk_b_b64), t0 + 10L)
+          entries_box.update(fn(v : String) -> String {
+            let arr = json::parse(v).unwrap_or(json::Json::arr([])).as_array().unwrap_or([])
+            arr.push(ej)
+            arr.push(e_sib)
+            json_stringify_or_empty(json::Json::arr(arr))
+          })
+          // Simulate lost reply after our entry (seq 2) and sibling's entry (seq 3) both committed.
+          mock_http_reply(w, cfd, 500, "{}")
+        } else if target == "/api/v1/channels" {
+          mock_http_reply(w, cfd, 200, "{\"channels\":[]}")
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let mrk1 = match rotate_recovery_code_native(w, cfg, uid) {
+      Ok(code) => code
+      Err(e) => panic("lost reply + sibling seq+1 MUST still return new MRK1, got Err: " + e)
+    }
+    debug_assert(post_count.load() == 1, "expected 1 POST")
+    debug_assert(mrk1.length() == 49 && str_starts_with_ascii(mrk1, "MRK1-"), "returned valid MRK1 code: " + mrk1)
+    let heads = match load_json_state_checked(w, home, "keychain_heads") { Ok(Some(j)) => j; _ => panic("keychain_heads missing") }
+    let rec = heads.get(uid).unwrap_or(json::Json::null())
+    debug_assert(rec.get_i64("seq").unwrap_or(-1L) == 3L, "keychain_heads MUST stay at seq 3, got " + rec.get_i64("seq").unwrap_or(-1L).to_string())
+    let id_after = match load_json_state_checked(w, home, "identity") { Ok(Some(j)) => j; _ => panic("identity missing") }
+    debug_assert(id_after.get_str("pk_recovery").unwrap_or("") != b64url_encode(pk_rec), "identity updated with rotated pk_recovery")
+    // Recording a lower seq directly returns Ok and keeps seq 3.
+    match record_own_keychain_head_native(w, home, uid, b64url_encode(root_id), 2L, b64url_encode(zeros(32))) {
+      Ok(_) => ()
+      Err(e) => panic("lower seq in record_own_keychain_head_native MUST return Ok, got: " + e)
+    }
+    let heads2 = match load_json_state_checked(w, home, "keychain_heads") { Ok(Some(j)) => j; _ => panic("keychain_heads2 missing") }
+    debug_assert(heads2.get(uid).unwrap_or(json::Json::null()).get_i64("seq").unwrap_or(-1L) == 3L, "seq 3 preserved after lower seq record")
+    // Equivocation at the same seq (3) MUST still return TRUST_BREAK_ALERT.
+    match record_own_keychain_head_native(w, home, uid, b64url_encode(root_id), 3L, b64url_encode(zeros(32))) {
+      Err(e) => debug_assert(str_contains(e, "TRUST_BREAK"), "same seq different hash must trigger TRUST_BREAK, got: " + e)
+      Ok(_) => panic("same seq different hash MUST fail with TRUST_BREAK")
+    }
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+test "suite2b genesis reconcile with pending_reseal_channels does not deadlock" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(350)
+  let cid = ao_uuid(352)
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home = "/tmp/mlk-s2b-gr-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: home }
+  let entries_box = Mutex::new("[]")
+  let roster_body_box = Mutex::new("{\"roster_entries\":[]}")
+  let roster_gets = AtomicInt::new(0)
+  let roster_posts = AtomicInt::new(0)
+  let ch_body = json_stringify_or_empty(json::Json::obj([
+    ("channel_id", json::Json::str(cid)),
+    ("kind", json::Json::str("chat")),
+    ("mode", json::Json::str("persistent")),
+    ("current_epoch", json::Json::int(1L)),
+    ("recoverable_from_epoch", json::Json::int(1L)),
+  ]))
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "POST" && target == "/api/v1/me/keychain/entries" {
+          let ej = json::parse(body).unwrap_or(json::Json::null())
+          entries_box.update(fn(_old : String) -> String { json_stringify_or_empty(json::Json::arr([ej])) })
+          mock_http_reply(w, cfd, 500, "{}")
+        } else if method == "GET" && target == "/api/v1/users/" + uid + "/keychain" {
+          let mut out_s = "[]"
+          entries_box.with_lock(fn(v : String) -> Unit { out_s = v })
+          if out_s == "[]" {
+            mock_http_reply(w, cfd, 404, "{\"error\":\"not_found\"}")
+          } else {
+            mock_http_reply(w, cfd, 200, "{\"entries\":" + out_s + "}")
+          }
+        } else if method == "GET" && target == "/api/v1/channels/" + cid + "/roster" {
+          let _ = roster_gets.fetch_add(1)
+          let mut rb = "{\"roster_entries\":[]}"
+          roster_body_box.with_lock(fn(v : String) -> Unit { rb = v })
+          mock_http_reply(w, cfd, 200, rb)
+        } else if method == "POST" && target == "/api/v1/channels/" + cid + "/roster" {
+          let _ = roster_posts.fetch_add(1)
+          mock_http_reply(w, cfd, 200, "{\"ok\":true}")
+        } else if method == "GET" && target == "/api/v1/channels/" + cid {
+          mock_http_reply(w, cfd, 200, ch_body)
+        } else {
+          mock_http_reply(w, cfd, 200, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    match initialize_personal_keychain_genesis_native(w, cfg, uid) {
+      Ok(_) => panic("expected 500 to leave genesis pending")
+      Err(_) => ()
+    }
+    let pend = match load_identity_pending_native(w, home) { Ok(Some(j)) => j; _ => panic("identity_pending missing") }
+    let root_id = b64_decode_or_empty(pend.get_str("root_id").unwrap_or(""))
+    let dev_id = pend.get("device").unwrap_or(json::Json::null()).get_str("device_id").unwrap_or("")
+    let sk_sign = b64_decode_or_empty(pend.get_str("sk_device_sign").unwrap_or(""))
+    let k1 = crypto::sha256("s2b-gr-k1".to_bytes())
+    let r0_commit = ao_ok(compute_epoch_key_commit_str(cid, 1L, k1))
+    let (r0_j, r0_hash) = ao_ok(build_signed_roster_entry_native(dev_id, "device", root_id, 0L, sk_sign, cid, t0 + 5L, 1L, "channel.create", RosterPayload::{ ..roster_payload_empty(), channel_kind: "chat", member_user_id: uid, member_root_id: Some(root_id), epoch_key_commit: Some(r0_commit) }, zeros(32), 0L))
+    roster_body_box.update(fn(_old : String) -> String {
+      json_stringify_or_empty(json::Json::obj([("roster_entries", json::Json::arr([r0_j]))]))
+    })
+    let _ = record_channel_index(w, home, cid)
+    let _ = store_channel_epoch_key_native(w, home, cid, 1L, k1, 0L, r0_hash, 0L, zeros(32), 0L)
+    let _ = save_account_flags_native(w, home, AccountFlags::{ recovery_code_unconfirmed: false, history_recovery_pending: false, pending_reseal_channels: [cid], chats_not_whole: [] })
+
+    // Reconciles active genesis, releases IDENTITY_STATE_LOCK, then runs reseal -> ensure_local_suite2_keys_native without deadlocking.
+    match reconcile_pending_identity_native_opts(w, cfg, uid, true, fn(_e : link_ui::Ev) -> Unit {}) {
+      Ok((0, _)) => ()
+      Ok((rc, _)) => panic("expected rc=0, got " + rc.to_string())
+      Err(f) => panic("reconcile failed: " + f.detail)
+    }
+    debug_assert(roster_gets.load() >= 1, "reseal_pending_channels_native actually ran and fetched roster")
+    debug_assert(roster_posts.load() == 1, "reseal_pending_channels_native completed POST /roster without deadlocking")
+    let f_after = match load_account_flags_native(w, home) { Ok(f) => f; Err(e) => panic(e) }
+    debug_assert(f_after.pending_reseal_channels.length() == 0, "pending_reseal_channels cleared")
+    debug_assert(fs_exists(w, state_file_path(home, "identity")), "identity promoted")
+    debug_assert(load_identity_pending_native(w, home).unwrap_or(Some(json::Json::null())).is_none(), "pending removed")
+    wake_mock_http_quit(w, port)
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, home)
+}
+
+test "suite2b reconcile fast path skips lock when no pending and tolerates contention with matching identity" (w : World) {
+  let t0 = clock_now_ms(w)
+  let uid = ao_uuid(360)
+  let d_a = "a0000000-0000-4000-8000-000000000361"
+  let sk_a = crypto::sha256("s2b-lk-eda".to_bytes())
+  let pk_a = match crypto::ed25519_public_key(sk_a) { Ok(p) => p; Err(_) => panic("pk_a") }
+  let (sk_a_new, pk_a_new) = s2b_xwing_pk("s2b-lk-na")
+  let (_, pk_bk) = s2b_xwing_pk("s2b-lk-bk")
+  let pk_p256 = match crypto::p256_public_key(crypto::sha256("s2b-lk-p256".to_bytes())) { Ok(p) => p; Err(_) => panic("p256") }
+  let pk_rec = match crypto::ed25519_public_key(crypto::sha256("s2b-lk-rec".to_bytes())) { Ok(p) => p; Err(_) => panic("rec") }
+  let (dev_a0, root_id, h0, _) = make_signed_test_genesis_entry(uid, d_a, sk_a, pk_a, pk_a_new, pk_p256, pk_rec, pk_bk, t0)
+  let home = "/tmp/mlk-s2b-lk-" + t0.to_string()
+  let _ = ensure_private_dir(w, home)
+  let url = "http://127.0.0.1:9"
+  let cfg = RelayConfig::{ base_url: url, session_token: "t", home_dir: home, root_home_dir: home }
+  let opts = fs::OpenOptions::{
+    read: true,
+    write: true,
+    append: false,
+    truncate: false,
+    create: true,
+    create_new: false,
+    mode: MODE_FILE_PRIVATE,
+    nofollow: true,
+    nonblock: false,
+  }
+  let lf = match fs::open(w, home + "/identity.lock", opts) { Ok(f) => f; Err(e) => panic(e.message) }
+  match fs::try_lock(w, lf) {
+    Ok(true) => ()
+    Ok(false) => panic("expected lock acquisition in fresh temp dir")
+    Err(e) => panic("try_lock failed: " + e.message)
+  }
+
+  // A) No identity_pending.json -> fast path returns Ok((0, "")) without acquiring identity.lock.
+  match reconcile_pending_identity_native_opts(w, cfg, uid, true, fn(_e : link_ui::Ev) -> Unit {}) {
+    Ok((0, "")) => ()
+    Ok((rc, s)) => panic("expected Ok((0, \"\")), got " + rc.to_string() + ":" + s)
+    Err(f) => panic("no-pending fast path MUST skip lock, got Err: " + f.detail)
+  }
+
+  // B) Pending exists + matching local identity.json + lock held -> continues cleanly without LocalSave gate error.
+  let svc_id = ao_ok(service_id_for_server_native(url))
+  let pend = json::Json::obj([
+    ("kind", json::Json::str("device.rekey")),
+    ("user_id", json::Json::str(uid)),
+    ("service_id", json::Json::str(svc_id)),
+    ("server", json::Json::str(url)),
+    ("root_id", json::Json::str(b64url_encode(root_id))),
+    ("head_seq", json::Json::int(1L)),
+    ("head_hash", json::Json::str(b64url_encode(crypto::sha256("s2b-lk-pend".to_bytes())))),
+    ("device", device_to_json_native(dev_a0)),
+  ])
+  match save_identity_pending_native(w, home, pend) { Ok(_) => (); Err(e) => panic(e) }
+  seed_local_test_account(w, home, url, uid, dev_a0, root_id, h0, sk_a, sk_a_new, pk_rec, pk_bk, t0)
+  let mut cleared_recovery_banner = false
+  match reconcile_pending_identity_native_opts(w, cfg, uid, true, fn(ev : link_ui::Ev) -> Unit {
+    match ev {
+      link_ui::Ev::HydrateDeviceRecoveryRequired(false, "") => cleared_recovery_banner = true
+      _ => ()
+    }
+  }) {
+    Ok((0, "")) => ()
+    Ok((rc, _)) => panic("contended with matching identity expected rc=0, got " + rc.to_string())
+    Err(f) => panic("contended with matching identity MUST NOT fail with gate error: " + f.detail)
+  }
+  debug_assert(cleared_recovery_banner, "emitted HydrateDeviceRecoveryRequired(false, \"\")")
+  debug_assert(fs_exists(w, state_file_path(home, "identity_pending")), "pending retained on lock contention")
+
+  // C) Pending exists + NO local identity.json + lock held -> returns LocalSave fault.
+  delete_state_file(w, home, "identity")
+  match reconcile_pending_identity_native_opts(w, cfg, uid, true, fn(_e : link_ui::Ev) -> Unit {}) {
+    Err(f) => debug_assert(f.kind == link_ui::IdentityFaultKind::LocalSave, "expected LocalSave without local identity")
+    Ok(_) => panic("contended without local identity MUST return LocalSave Err")
+  }
+
+  let _ = fs::unlock(w, lf)
+  let _ = fs::close(w, lf)
+  let _ = fs::remove_all(w, home)
+}
