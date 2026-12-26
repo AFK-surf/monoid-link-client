@@ -20,6 +20,9 @@ function channel(channel_id, peer_user_id = "") {
 async function chat(t) {
   const { open, back, read, frame, tap, key, type, cdp } = await browser(t);
   const enter = () => key("Enter", 13);
+  const network = offline => cdp("Network.emulateNetworkConditions", {
+    offline, downloadThroughput: -1, uploadThroughput: -1, latency: 0,
+  });
   const commands = async name => (await read("sent")).filter(c => c.t === name).map(c => c.a);
   const visible = selector => read(`!!document.querySelector(${JSON.stringify(selector)})?.offsetWidth`);
   async function run(expression) {
@@ -109,7 +112,7 @@ async function chat(t) {
   }
 
   return {
-    open, back, read, frame, tap, key, type, cdp, enter, commands, visible, run, event, emit, newDraft,
+    open, back, read, frame, tap, key, type, cdp, enter, network, commands, visible, run, event, emit, newDraft,
     say, mount, resume, made, known, deliverFirst, speech, firstMessage,
   };
 }
@@ -682,8 +685,8 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert.equal(await read("document.querySelector('#offer summary').innerText"), "<b>work</b>");
     await tap("#dialog-body button.primary");
     await emit("HydrateChannel", channel("b", "peer"));
-    const [[request]] = await commands("EnterByLink");
-    await emit("LinkPreview", request, { t: "SelectChannel", a: ["b"] });
+    assert.deepEqual(await commands("EnterByLink"), [[1]]);
+    await emit("LinkPreview", 1, { t: "SelectChannel", a: ["b"] });
     assert.deepEqual(await commands("SendMessage"), []);
     assert.equal(await read("editor.value"), "");
     await newDraft(true);
@@ -710,33 +713,34 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert.equal((await speech("#dialog-body button.primary"))[0], action);
       await enter();
       await enter();
-      assert.equal((await commands("EnterByLink")).length, 1);
+      assert.deepEqual(await commands("EnterByLink"), [[1]]);
       assert.deepEqual(await commands("SendMessage"), []);
     }
   });
 
+  const joinStatus = () => read('document.querySelector("#chat-help [role=status]")?.innerText');
   await t.test("only the answer to this try to join counts, and a failed one can be tried again", async () => {
     await mount({ width: 390, joining: true });
     await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "", ai: "" });
     await run("chat.ready()");
-    const button = () => read(`(b => [b.innerText, b.disabled, b === document.activeElement])(
-      document.querySelector("#dialog-body button.primary"))`);
-    const hints = () => read('[...document.querySelectorAll("#offer .hint")].map(p => p.textContent)');
     const answer = (request, t, ...a) => emit("LinkPreview", request, { t, a });
+    const retry = "#chat-help .primary";
     await enter();
     const [[first]] = await commands("EnterByLink");
-    assert.deepEqual((await button()).slice(0, 2), ["正在进去…", true]);
+    assert.equal(await joinStatus(), "正在进去…");
+    assert(!await visible(retry));
     await answer(first, "StatusNotice", "offline");
-    assert.deepEqual(await button(), ["再试一次", false, true]);
-    assert.deepEqual(await hints(), ["offline"]);
-
-    await enter();
+    assert.equal(await joinStatus(), "offline");
+    assert(await visible(retry));
+    await tap(retry);
     const [, [second]] = await commands("EnterByLink");
-    assert.deepEqual((await button()).slice(0, 2), ["正在进去…", true]);
-    assert.deepEqual(await hints(), []);
+    assert(second > first);
+    assert.equal(await joinStatus(), "正在进去…");
+    assert(!await visible(retry));
+    assert(await read("editor === document.activeElement"));
     // The first try has had its answer.
     await answer(first, "LinkOpenFailed", { t: "Expired", text: "expired" });
-    assert.deepEqual((await button()).slice(0, 2), ["正在进去…", true]);
+    assert.equal(await joinStatus(), "正在进去…");
     await emit("HydrateChannel", channel("b", "peer"));
     await answer(second, "SelectChannel", "b");
     assert.equal(await read('document.querySelector("#chat-dialog").open'), false);
@@ -752,19 +756,17 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       const [[request]] = await commands("EnterByLink");
       if (refused) {
         await emit("LinkPreview", request, { t: "LinkOpenFailed", a: [{ t: "Used", text: "used" }] });
-        await emit("StatusNotice", "not saved");
-        assert.equal(await read('document.querySelector("#dialog-title").innerText'), "used");
-        continue;
       }
       await emit("StatusNotice", "not saved");
-      assert.deepEqual(await read(`(b => [b.innerText, b.disabled])(
-        document.querySelector("#dialog-body button.primary"))`), ["正在进去…", true]);
-      assert(!await visible("#offer .hint"));
+      assert.equal(await read('document.querySelector("#chat-note").innerText'), "not saved");
+      assert.equal(await joinStatus(), refused ? "used" : "正在进去…");
+      assert(!await visible("#chat-help .primary"));
       await enter();
-      assert.equal((await commands("EnterByLink")).length, 1);
+      assert.deepEqual(await commands("EnterByLink"), [[request]]);
+      if (refused) continue;
       await emit("HydrateChannel", channel("b", "peer"));
       await emit("LinkPreview", request, { t: "SelectChannel", a: ["b"] });
-      assert.equal(await read('document.querySelector("#chat-dialog").open'), false);
+      assert.deepEqual((await commands("ChatUp")).at(-1), ["b"]);
     }
   });
 
@@ -775,7 +777,8 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     await enter();
     const [[request]] = await commands("EnterByLink");
     await emit("LinkPreview", request, { t: "LinkOpenFailed", a: [{ t: "Used", text: "used" }] });
-    assert.equal(await read('document.querySelector("#dialog-title").innerText'), "used");
+    assert.equal(await joinStatus(), "used");
+    assert(!await visible("#chat-help .primary"));
     assert(!await visible("#offer"));
   });
 
@@ -984,8 +987,253 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
   });
 });
 
+test("writing while joining", { timeout: 60000 }, async t => {
+  const { mount, resume, run, read, emit, type, enter, key, tap, back, cdp, frame, network, commands, visible } = await chat(t);
+  const reply = (request, t, ...a) => emit("LinkPreview", request, { t, a });
+  const attempt = async () => (await commands("EnterByLink")).at(-1)[0];
+  const open = async (id = "new") => {
+    await run("chat.opening()");
+    await emit("LinkOpened", { channel_id: id, name: "Lin", task: "Friday?", ai: "" });
+  };
+  const editor = () => read("[editor === document.querySelector('#ime'), editor === document.activeElement, editor.value, editor.selectionStart]");
+  const messages = async () => (await commands("SendMessage")).map(([id, , text]) => [id, text]);
+
+  await t.test("one tap focuses the editor and only confirmed sends cross into the selected room", async () => {
+    await mount({ width: 390 });
+    await run("chat.ready()");
+    await open();
+    await emit("SelectChannel", "new");
+    assert.deepEqual(await commands("EnterByLink"), []);
+    await tap("#dialog-body button.primary", null, 8, true);
+    const first = await attempt();
+    assert(Number.isSafeInteger(first) && first > 0);
+    assert.deepEqual(await editor(), [true, true, "", 0]);
+    assert.equal(await read("document.querySelector('#chat-title').innerText"), "Lin");
+    await cdp("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+    await enter();
+    await type("你");
+    await key("Enter", 13, 8);
+    await type("好");
+    await enter();
+    await enter();
+    await type("second");
+    await tap("#send");
+    await type("draft");
+    await key("ArrowLeft", 37);
+    assert.deepEqual(await read(`[...document.querySelectorAll(".msg-sending")].map(n => n.innerText)`),
+      ["发送中", "发送中"]);
+    await emit("StatusNotice", "Other room changed");
+    await emit("LinkOpenFailed", { t: "Expired", text: "Expired" });
+    await emit("HydrateChannel", channel("other", "peer"));
+    await emit("UnsentMessages", []);
+    await emit("SelectChannel", "new");
+    await reply(first + 1, "StatusNotice", "Stale");
+    await reply(first, "SelectChannel", "new");
+    await reply(first, "StatusNotice", "Duplicate");
+    assert.deepEqual(await read("sent.map(c => c.t)"), ["EnterByLink"]);
+    assert(!await visible("#invite"));
+    assert(!await visible("#copy-ai"));
+    await emit("HydrateChannel", channel("new", "peer"));
+    await reply(first, "SelectChannel", "new");
+    assert.deepEqual(await messages(), [["new", "你\n好"], ["new", "second"]]);
+    assert.equal(new Set((await commands("SendMessage")).map(a => a[1])).size, 2);
+    assert.deepEqual(await editor(), [true, true, "draft", 4]);
+    assert.equal(await read("document.querySelector('#chat-title').innerText"), "Maya");
+  });
+
+  await t.test("neither reconnection nor retry can submit the restored lines", async () => {
+    await mount();
+    await resume();
+    await type("old draft");
+    await open();
+    await enter();
+    await type("  first\nline ");
+    await enter();
+    await type("second");
+    await enter();
+    await type("tail");
+    await cdp("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+    const first = await attempt();
+    try {
+      await network(true);
+      await emit("WsConnectionState", false);
+      assert.equal(await read("navigator.onLine"), false);
+      await reply(first, "StatusNotice", "Offline");
+      await type("你");
+    } finally {
+      await network(false);
+    }
+    await emit("WsConnectionState", true);
+    assert.deepEqual(await commands("EnterByLink"), [[first]]);
+    assert.deepEqual(await messages(), []);
+    const restored = "  first\nline \nsecond\ntail你";
+    assert.equal(await read("editor.value"), restored);
+    assert.match(await read("document.querySelector('#chat-help').innerText"), /Offline/);
+    await emit("HydrateChannel", channel("new", "peer"));
+    await enter();
+    await tap("#chat-help .primary");
+    const retry = await attempt();
+    assert(retry > first);
+    await reply(first, "SelectChannel", "new");
+    await emit("SelectChannel", "new");
+    assert(await visible("#chat-help button"));
+    await reply(retry, "SelectChannel", "new");
+    assert.deepEqual(await commands("EnterByLink"), [[first], [retry]]);
+    assert.deepEqual(await messages(), []);
+    assert.deepEqual(await editor(), [true, true, restored, restored.length]);
+    await enter();
+    assert.deepEqual(await messages(), [["new", restored.trim()]]);
+    await tap("#history");
+    await tap("#rooms button:not([aria-current])");
+    assert.equal(await read("editor.value"), "old draft");
+  });
+
+  await t.test("mobile back restores the original draft and a late selection cannot claim the next attempt", async () => {
+    await mount({ width: 390 });
+    await resume();
+    await tap("#ime");
+    await type("private");
+    await key("ArrowLeft", 37);
+    await open();
+    await enter();
+    await type("cancelled");
+    await enter();
+    const first = await attempt();
+    await back();
+    assert.deepEqual(await read("[editor.value,editor.selectionStart]"), ["private", 6]);
+    await open("next");
+    await enter();
+    await type("different");
+    await enter();
+    await emit("HydrateChannel", channel("new", "peer"));
+    await reply(first, "SelectChannel", "new");
+    await emit("HydrateChannel", { ...channel("next", "peer"), can_send: false });
+    const next = await attempt();
+    await reply(next, "SelectChannel", "next");
+    await emit("HydrateChannel", channel("next", "peer"));
+    assert.equal(await read("editor.value"), "different");
+    await tap("#chat-help button");
+    await reply(next, "SelectChannel", "next");
+    assert.equal(await read("editor.value"), "private");
+    assert.deepEqual(await commands("StartChatLinkOnly"), []);
+    assert.deepEqual(await messages(), []);
+  });
+
+  await t.test("expired links keep the text and an already joined link just selects its room", async () => {
+    await mount({ width: 320, lang: "en" });
+    await resume();
+    await open();
+    await enter();
+    await type("unsent");
+    await enter();
+    const first = await attempt();
+    const text = "This link has expired\nAsk them to send you a new link.";
+    await reply(first, "LinkOpenFailed", { t: "Expired", a: [], text });
+    assert.equal(await read("document.querySelector('#chat-help [role=status]').innerText"), text);
+    assert(!await visible("#chat-help .primary"));
+    assert.equal(await read("editor.value"), "unsent");
+    await tap("#chat-help button");
+    await run("chat.opening()");
+    await emit("SelectChannel", "old");
+    assert(!await visible("#chat-dialog"));
+    assert.deepEqual(await commands("EnterByLink"), [[first]]);
+    assert.deepEqual(await messages(), []);
+  });
+
+  await t.test("a touch from the list focuses the editor through keyboard resize and Back cancels the send", async () => {
+    await mount({ width: 390 });
+    await resume();
+    await tap("#ime");
+    await type("private");
+    await tap("#history");
+    await open();
+    await tap("#dialog-body button.primary", null, 8, true);
+    assert(await read("navigator.userActivation.isActive"));
+    assert.deepEqual(await editor(), [true, true, "", 0]);
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 375, mobile: true, deviceScaleFactor: 3 });
+    await frame();
+    assert(await read("document.activeElement === editor && editor.getBoundingClientRect().bottom <= innerHeight"));
+    await type("测试");
+    await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", commands: ["InsertParagraph"] });
+    await frame();
+    assert.equal(await read("getComputedStyle(document.querySelector('.msg-sending')).visibility"), "visible");
+    const first = await attempt();
+    await back();
+    assert(await visible("#chat-list"));
+    assert.equal(await read("editor.value"), "private");
+    await open();
+    await enter();
+    assert.deepEqual(await editor(), [true, true, "测试", 2]);
+    await emit("HydrateChannel", channel("new", "peer"));
+    await reply(first, "SelectChannel", "new");
+    await reply(await attempt(), "SelectChannel", "old");
+    assert(await visible("#chat-help .primary"));
+    assert.equal(await read("editor.value"), "测试");
+    assert.deepEqual(await messages(), []);
+  });
+
+  await t.test("pasting another invitation keeps both drafts private and starts a new request", async () => {
+    const edit = cmd => cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", commands: [cmd] });
+    await mount();
+    await resume();
+    const link = "https://monoid.link/join#next";
+    await type(link);
+    await edit("SelectAll");
+    await edit("Cut");
+    await type("private");
+    await open();
+    await enter();
+    const first = await attempt();
+    await type("queued");
+    await enter();
+    await type("tail");
+    await edit("Paste");
+    const [[preview, text]] = await commands("PreviewLink");
+    assert.equal(text, link);
+    await reply(preview, "LinkOpened", { channel_id: "next", name: "Lin", task: "", ai: "" });
+    await enter();
+    const next = await attempt();
+    assert(first < preview && preview < next);
+    assert.equal(await read("editor.value"), "");
+    await type("second");
+    await enter();
+    await emit("HydrateChannel", channel("next", "peer"));
+    await reply(preview, "SelectChannel", "next");
+    await reply(first, "SelectChannel", "next");
+    await emit("SelectChannel", "next");
+    assert.deepEqual(await messages(), []);
+    await reply(next, "SelectChannel", "next");
+    assert.deepEqual(await messages(), [["next", "second"]]);
+    await open();
+    await enter();
+    assert.equal(await read("editor.value"), "queued\ntail");
+    await tap("#chat-help button");
+    await tap("#history");
+    await tap("#rooms button:not([aria-current])");
+    assert.equal(await read("editor.value"), "private");
+  });
+
+  await t.test("an existing destination draft survives a new one and a room switch", async () => {
+    await mount();
+    await resume();
+    await type("saved");
+    await tap("#new-chat");
+    await open("old");
+    await enter();
+    await type("new draft");
+    await reply(await attempt(), "SelectChannel", "old");
+    await tap("#new-chat");
+    await tap("#history");
+    await tap("#rooms button");
+    assert.equal(await read("editor.value"), "new draft");
+    await enter();
+    assert.deepEqual(await messages(), [["old", "new draft"]]);
+    assert.equal(await read("editor.value"), "saved");
+  });
+});
+
 test("native chat: AI activity and permissions", { timeout: 60000 }, async t => {
-  const { read, frame, tap, type, cdp, enter, key, back, commands, visible, run,
+  const { read, frame, tap, type, cdp, enter, key, back, network, commands, visible, run,
     event, emit, say, mount, resume, speech, firstMessage } = await chat(t);
 
   const status = () => read("document.querySelector('#chat-agents')?.innerText || ''");
@@ -1094,9 +1342,6 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     await emit("ChatHere", "old", ["peer"], [["R", "Listens"]]);
     await emit("ChatHere", "old", ["peer"], [["R", "Works"], ["L", "Away"]]);
     await type("draft");
-    const network = offline => cdp("Network.emulateNetworkConditions", {
-      offline, downloadThroughput: -1, uploadThroughput: -1, latency: 0,
-    });
     assert.deepEqual(await dots(), ["Maya的 AI"]);
     assert(await visible(".msg-working"));
     assert(await visible("#chat-help button"));
