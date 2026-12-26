@@ -250,11 +250,6 @@ export function mount(pendingHash, request, assets) {
           try { history.replaceState(history.state, "", "/"); } catch {}
         }
         return;
-      // These untagged hints can arrive twice for one press, or after a
-      // different chat has started copying. The chat owns the gesture and
-      // cancels it on navigation or a matching failure.
-      case "copy_arm":
-      case "copy_cancel": return;
       case "ready":
         if (ready) return;
         clearTimeout(linkTimeout);

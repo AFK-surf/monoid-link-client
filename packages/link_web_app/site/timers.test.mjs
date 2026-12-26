@@ -12,6 +12,10 @@ test("a message that got no answer is taken up again after the wait Pion asked f
   assert.deepEqual(posted, []);
   t.mock.timers.tick(1);
   assert.deepEqual(posted, ["send_retry"]);
+  // What was copied is told to the server again soon: it may be pasted by now.
+  clock.handle("gives_retry_after", "500@0");
+  t.mock.timers.tick(500);
+  assert.equal(posted.pop(), "gives_retry");
 
   // Asked for twice, it comes once. A tab that gave up its chats sends nothing.
   clock.handle("send_retry_after", "1000@0");

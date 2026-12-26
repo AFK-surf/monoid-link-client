@@ -52,9 +52,6 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   byId("history").append(badge);
   label(byId("brand"), "monoid.link · " + w.me);
   const messages = mountMessages({ root: pane, lang, send: pendingAction, copy, words: w, unfold });
-  // BringMyAi has a channel but no request id. Keep at most one request
-  // per room. It can finish after navigation has cancelled the gesture.
-  const pendingAI = new Map();
   const state = {
     mode: "starting", rooms: new Map(), fresh: room(), hasRooms: false, joining, preview: 0,
     seq: 0, name: "", readyRoom: "", up: "", doubts: new Set(), activity: new Set(), composing: false, receipt: false,
@@ -237,8 +234,11 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   // An explicit retry of one blind entry authorizes only that entry. Later
   // presses, even a new invitation, must never pick these up as a task.
   function hold() {
-    for (const m of state.fresh.unsent) m.held = true;
-    state.fresh.card = null;
+    const r = state.fresh;
+    for (const m of r.unsent) m.held = true;
+    // What was copied for this card leads there, not into the next one.
+    r.card = r.words = null;
+    r.given = false;
     startFailed(w.blocked);
   }
 
@@ -253,11 +253,12 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     }
   }
 
-  function made(key, id, link) {
+  function made(key, id) {
     const card = state.fresh;
     if (!key || key !== card.making || !id || state.mode !== "ready") return;
-    const r = get(id);
-    r.firstAI = card.firstAI;
+    const { firstAI, given, linkError, words, aiError } = card;
+    const r = Object.assign(get(id), { firstAI, given, linkError, words, aiError });
+    if (state.clip?.room === card) state.clip.room = r;
     state.fresh = room();
     if (state.current === card) state.current = r;
     else r.draft = card.draft;
@@ -268,10 +269,6 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         deliver(r, item);
       }
     }
-    if (state.clip?.room !== card || state.joining) return;
-    state.clip.room = r;
-    if (state.clip.ai) requestAI(r);
-    else give(r, link, "LinkOf", id);
   }
 
   function cancelCopy() {
@@ -291,65 +288,94 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     return ok;
   }
 
-  function want(ai) {
+  // `then`: what is to happen once it is copied, and only then.
+  function want(ai, then) {
     const r = state.current;
     if (!writable(r) || state.joining || state.mode === "blocked" || state.clearing || state.clip) return;
     if (state.receipt) tell("");
     if (state.directCopy) cancelCopy();
-    // Arm once during this press, even if the card is already being made.
-    // The same intent follows it from StartChatLinkOnly to BringMyAi.
-    state.clip = { room: r, ai };
-    armClipboardPromise?.(state.clip);
-    if (!r.id) start();
-    else if (ai) requestAI(r);
-    else if (!command("LinkAgain", r.id)) cancelCopy();
-    draw();
-  }
-
-  function requestAI(r) {
-    r.aiError = "";
-    if (r.words?.prompt) give(r, r.words.prompt, "WordsOf", r.words.id);
-    else if (!pendingAI.has(r)) {
-      pendingAI.set(r, null);
-      if (!command("BringMyAi", r.id, true) && finishAI(r)) cancelCopy();
+    const clip = state.clip = { room: r, ai, then };
+    if (state.mode === "ready") ask();
+    else {
+      // Only the core can make it. Keep this press until that has loaded.
+      clip.armed = true;
+      armClipboardPromise?.(clip);
     }
+    setTimeout(() => {
+      if (clip !== state.clip) return;
+      // The browser asks first, or the text has to be copied by hand.
+      clip.slow = true;
+      draw();
+    }, 200);
   }
 
-  function finishAI(r) {
-    return pendingAI.delete(r) && state.clip?.ai && state.clip.room === r && !state.clip.writing;
+  // The device makes the words and the link itself, without the server. They
+  // arrive during the press, so an older copy can't be pasted in their place.
+  function ask() {
+    const { room: r, ai } = state.clip;
+    if (!r.id) r.card ??= request();
+    const sent = command(ai ? "WordsFor" : "LinkFor", r.id || r.card);
+    if (!sent) cancelCopy();
+    // Without anything to give, no chat is made for it either.
+    if (!r.id && (state.clip || !sent)) start();
   }
 
   function forgetAI(r, id) {
     if (!id || r.words?.id === id) r.words = null;
-    if ((!id || pendingAI.get(r) === id) && finishAI(r)) cancelCopy();
   }
 
-  async function give(r, text, kind, id) {
-    const intent = state.clip;
-    if (intent?.room !== r || intent.ai !== (kind === "WordsOf") || intent.writing) return;
-    intent.writing = true;
-    if (intent.ai) {
-      // A retry must not keep the last success or leave its text behind if cancelled.
-      intent.words = r.words;
-      intent.words.copied = false;
-      intent.words.prompt = "";
+  async function give(place, kind, id, text, until) {
+    const clip = state.clip, r = clip?.room, ai = kind === "WordsOf";
+    if (!clip || clip.writing || clip.ai !== ai || place !== (r.id || r.card)) return;
+    clip.writing = true;
+    if (ai) {
+      clip.words = r.words = { id, until, copied: r.words?.id === id && r.words.copied };
+      // An earlier knock or refusal says nothing about these.
+      r.aiError = r.aiWait = null;
     }
-    const allowed = text && state.mode === "ready" && !state.joining && !dialog.open && !list.open
-      && r === state.current && writable(r) && (intent.ai || waiting(r));
-    const ok = allowed && await writeClipboard(text, intent).catch(() => false);
-    if (intent !== state.clip) return;
+    const allowed = state.mode === "ready" && !state.joining && !dialog.open && !list.open
+      && r === state.current && writable(r) && (ai || waiting(r));
+    const ok = allowed && await writeClipboard(text, clip.armed && clip).catch(() => false);
+    const mine = clip === state.clip;
+    if (ai) clip.words.copied = ok && mine;
+    if (!mine) return;
     cancelCopy();
-    // A refusal can be retried with the same link. Navigation or revocation
-    // cancels the intent above, so neither can save the abandoned instructions.
-    if (intent.ai && allowed) {
-      intent.words.prompt = text;
-      intent.words.copied = ok;
-    }
-    if (ok) {
+    if (!ok) {
+      if (!ai || byId("ai-actions").hidden) tell(w.copyFailed);
+    } else if (ai) {
       command("GaveOut", { t: kind, a: [id] });
-      if (kind === "LinkOf") { r.given = true; tell(w.sent, true); }
-    } else if (!intent.ai) tell(w.copyFailed);
-    schedule();
+      clip.words.at = Date.now();
+      setTimeout(schedule, 3100);
+      if (byId("ai-actions").hidden) tell(w.copiedWaiting);
+      clip.then?.();
+    } else {
+      // The new chat can have got its id meanwhile.
+      clip.room.given = true;
+      clip.room.linkError = "";
+      tell(w.sent, true);
+    }
+  }
+
+  // The server doesn't have it and won't: whoever got it can't come in.
+  function notGiven(place, kind, id, why) {
+    const r = state.rooms.get(place) || (place === state.fresh.card && state.fresh);
+    const ai = kind === "WordsOf";
+    if (!r || (ai && id && id !== r.words?.id)) return;
+    const mine = state.clip?.room === r && state.clip.ai === ai;
+    // A press that got nothing copied nothing: only its reason is told.
+    const dead = !(mine && !state.clip.writing) && (ai ? r.words?.copied : r.given);
+    if (mine) cancelCopy();
+    const text = (dead ? w.copyDead : "") + (why || (ai ? w.tryAgain : ""));
+    if (ai) {
+      r.words = r.aiWait = null;
+      r.aiError = text;
+      if (r === state.current && byId("ai-actions").hidden) tell(text);
+    } else {
+      r.given = false;
+      r.linkError = text;
+      // It may still say that the link is copied and can be sent.
+      if (r === state.current && state.receipt) tell("");
+    }
   }
 
   function showStart(r, mine) {
@@ -474,7 +500,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     title.hidden = !r.id || waiting(r) || (canSplit && r.sides && !!links.length);
     setText(title.firstElementChild, peer);
     title.querySelector("i").hidden = !on;
-    const coming = [...r.links.values()].some(l => l.owner_is_me && !l.is_app_link && l.visible !== false && l.state === "PendingAdmit");
+    const coming = [...r.links.values()].find(l => l.owner_is_me && !l.is_app_link && l.visible !== false && l.state === "PendingAdmit");
     showActions(r, open, mine, coming);
     byId("compose").hidden = !open;
     composer.placeholder = !r.id && !r.unsent.length ? w.draft
@@ -511,15 +537,19 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     // Let the visible caption name each button.
     if (r.given && again === w.linkOut) invite.removeAttribute("aria-description");
     else invite.setAttribute("aria-description", w.invite);
-    const busy = state.clip?.room === r;
-    invite.disabled = !!busy;
+    const clip = state.clip?.room === r && state.clip.slow && state.clip;
+    invite.disabled = ai.disabled = !!clip;
     actions.hidden = !open || !!mine.length;
     actions.classList.toggle("invited", !!receipt);
-    ai.hidden = coming;
-    ai.disabled = !!busy;
+    ai.hidden = !!coming;
     const repeat = mobile.matches ? w.aiAgain : w.copyAgain;
-    const copying = busy && state.clip.ai;
-    const error = r.aiError || (r.words?.copied === false && w.copyFailed);
+    const copying = clip && clip.ai;
+    // An AI can use manually copied words even if the clipboard refused.
+    // A late retry for an older invitation must not hide this copy's result.
+    const id = coming?.link_id || r.words?.id;
+    const wait = (!id || id === r.aiWait?.id) && r.aiWait?.text;
+    const error = r.aiError || (!wait && r.words?.copied === false && w.copyFailed);
+    const late = r.words?.copied && !r.links.has(id) && Date.now() - r.words.at >= 3000;
     const action = copying ? w.ai : r.words?.copied ? repeat : error ? w.tryAgain : w.ai;
     const short = inline || mobile.matches;
     const prompt = receipt ? w.connectMine : short ? w.ai : w.copyAI;
@@ -527,8 +557,9 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     if (action === repeat || action === w.tryAgain || ((receipt || mobile.matches) && action === w.ai)) {
       ai.setAttribute("aria-description", w.copyAI);
     } else ai.removeAttribute("aria-description");
-    const hint = coming || r.words?.before ? w.pending : r.words?.copied ? w.copiedWaiting : short ? w.pasteShort : w.paste;
-    setText(byId("ai-hint"), receipt ? w.linkCopied : copying ? w.preparing : error || r.aiWait?.text || hint);
+    const hint = r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : short ? w.pasteShort : w.paste;
+    const status = coming ? wait || w.pending : copying ? w.preparing : error || wait || hint;
+    setText(byId("ai-hint"), receipt ? w.linkCopied : status);
   }
 
   function showHelp(r, mine, hasAgents) {
@@ -540,7 +571,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     const guide = !hasAgents && waiting(r) && (r.unsent.length || r.visibleCount)
       ? r.words?.copied ? w.pasteShort : r.words ? "" : w.later : "";
     const text = ended(r) ? r.channel.over.text || w.ended : r.undone?.text || (r.out && w.outOfReach) || warning
-      || (reconnecting && w.reconnecting) || (away && w.away)
+      || (waiting(r) && r.linkError) || (reconnecting && w.reconnecting) || (away && w.away)
       || guide;
     const action = ended(r) ? null : r.undone ? button(w.retry, () => command("GoOn", r.id))
       : away && canRecall(r, away) ? button(w.recall, () => recall(r, away.link_id)) : null;
@@ -937,14 +968,14 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     if (!allowed()) return menu(link.link_id);
     const who = agentName(current()), product = current().agent_label;
     const name = product && product !== "AI" && product !== who ? who + " · " + product : who;
+    const remove = () => { if (allowed()) command("DisconnectLink", r.id, link.link_id); };
     function ask(change) {
       if (!allowed()) return menu(link.link_id);
       confirm(change ? w.change : w.removeWhat, name, w.removeAI, change ? w.change : w.remove, () => {
-        if (allowed()) {
-          if (change) r.replacing = link.link_id;
-          command("DisconnectLink", r.id, link.link_id);
-        }
+        const yes = allowed();
         dismiss();
+        // The one that is here stays until the words for another one are copied.
+        if (yes) change ? want(true, remove) : remove();
       });
     }
     const actions = [];
@@ -1034,7 +1065,6 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     closePanel();
     list.close();
     messages.clear();
-    pendingAI.clear();
     state.rooms.clear();
     state.hasRooms = false;
     state.current = state.fresh = room();
@@ -1109,25 +1139,6 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     state.preview = 0;
     closePanel();
     select(get(id));
-  }
-
-  function aiStep(step) {
-    if (step.t === "Elsewhere") {
-      const [, prompt, id, until] = step.a;
-      // HydrateLink identifies the room before the runtime gives us the
-      // words. Never keep the prompt from a copy the user abandoned.
-      for (const [r, link] of pendingAI) {
-        if (!id || link !== id) continue;
-        if (!finishAI(r)) return;
-        r.words = { id, until };
-        give(r, prompt, "WordsOf", id);
-        return;
-      }
-    } else if (step.t === "ElsewhereIn") {
-      const r = get(step.a[0]);
-      r.words = r.aiWait = null;
-      r.aiError = "";
-    }
   }
 
   function admit(r, link, confirmed = false) {
@@ -1240,20 +1251,12 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         }
         break;
       }
-      case "LinkReadyFor": made(x, y, z); break;
-      case "LinkReady": give(get(x), y, "LinkOf", x); break;
+      case "Gives": give(...a); break;
+      case "GivesNot": notGiven(...a); break;
+      case "LinkReadyFor": made(x, y); break;
       case "LinkAgainFailed":
         if (x === state.fresh.making) startFailed(y);
-        else if (state.clip?.room.id === x && !state.clip.ai && !state.clip.writing) { cancelCopy(); tell(y); }
         break;
-      case "InviteCmdFailed": {
-        const r = state.rooms.get(x);
-        if (finishAI(r)) {
-          r.aiError = y || w.tryAgain;
-          cancelCopy();
-        }
-        break;
-      }
       case "LinkPreview":
         if (x !== state.preview) return;
         state.preview = 0;
@@ -1292,9 +1295,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       case "HydrateLink": {
         const r = get(x.channel_id);
         if (x.state === "Connected") admit(r, x);
-        if (x.owner_is_me && !x.is_app_link && x.visible !== false && x.state === "WaitingRedeem") {
-          if (pendingAI.has(r) && !r.links.has(x.link_id)) pendingAI.set(r, x.link_id);
-        } else forgetAI(r, x.link_id);
+        if (!x.owner_is_me || x.is_app_link || x.visible === false || x.state !== "WaitingRedeem") forgetAI(r, x.link_id);
         r.links.set(x.link_id, x);
         break;
       }
@@ -1310,17 +1311,18 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         if (r === state.current) stopSignal(y);
         r.links.delete(y);
         forgetAI(r, y);
-        if (r.replacing === y) {
-          r.replacing = null;
-          if (r === state.current && !dialog.open && !list.open && !ended(r)) want(true);
-        }
         break;
       }
-      case "AiStepChanged": aiStep(x); break;
+      case "AiIn": {
+        const r = get(x);
+        r.words = r.aiWait = null;
+        r.aiError = "";
+        break;
+      }
       case "AiWaits": {
         const r = get(x);
         if (r.words && r.words.id !== y) break;
-        r.aiWait = z.t === "Nothing" ? null : z;
+        r.aiWait = z.t === "Nothing" ? null : { id: y, text: z.text };
         if (z.t === "Stopped") { forgetAI(r, y); r.aiError = z.text; }
         break;
       }
@@ -1373,7 +1375,8 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       else if (busy && hasRooms && state.current === fresh) tell(w.blocked);
       else if (!retry && state.rooms.has(state.readyRoom)) select(get(state.readyRoom));
       else if (!retry && hasRooms && mobile.matches) showList();
-    } else if (fresh.unsent.length || state.clip) start();
+    } else if (state.clip) ask();
+    else if (fresh.unsent.length) start();
     draw();
     if (!scanning && state.canPair && !navigator.connection?.saveData) {
       setTimeout(() => {
@@ -1389,7 +1392,6 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     state.mode = "blocked";
     state.canPair = false;
     state.activity.clear();
-    pendingAI.clear();
     cancelCopy();
     hold();
     state.clearing = false;

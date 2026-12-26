@@ -1,0 +1,297 @@
+// What lets an AI of mine, or somebody else, into a chat is made here, of random bytes and nothing else. So it is given out in
+// the very moment it is asked for, and the server is told of it after that: what was copied before is not what gets pasted, and
+// no browser is asked to let the page write to the clipboard any later than at the press.
+//
+// It lets nobody in until the server knows it. Should the server never come to know it, the page is told that what it gave is
+// no good (`Ev::GivesNot`).
+//
+// Its secret is in the memory of this page alone, and only while it is of use: it goes into no `PendingInvite`, no `WebState`,
+// nothing that is given to another device, no address and no log. The link of a chat is kept once the chat has it; the words for
+// an AI never are.
+
+import "link_core"
+import "link_model" as link_ui
+import "uuid"
+
+struct Promised {
+  /// The chat it leads into, or the card of one that is not made yet.
+  mut place : String
+  /// The invite whose words these are. `""`: it is the link.
+  link_id : String
+  secret : Bytes
+  until_ms : Int64
+  /// The page has it.
+  mut given : Bool
+  /// Its words were copied, or handed to another app.
+  mut out : Bool
+  /// What is kept here of the invite (`PendingInvite`, by which its AI is let in) stands for it. Once that is gone, so is this.
+  mut pinned : Bool
+  /// The server has it.
+  mut known : Bool
+  mut under_way : Bool
+  /// How often the server was told of it, and since when.
+  mut tries : Int
+  mut since_ms : Int64
+  /// When it is to be told again, or, with a try under way, when that is not waited for any more. 0: never.
+  mut due_ms : Int64
+  /// It is of no use any more, and its secret is wiped.
+  mut gone : Bool
+}
+
+fn Promised::what(self : Promised) -> link_ui::GivenOut {
+  if self.link_id == "" { link_ui::GivenOut::LinkOf(self.place) } else { link_ui::GivenOut::WordsOf(self.link_id) }
+}
+
+/// What is there for `where`, a chat or the card of one: the words for an AI, or the link.
+fn promised(page : WebPage, where_to : String, words : Bool) -> Option[Promised] {
+  for p in page.promised { if p.place == where_to && (p.link_id != "") == words { return Some(p) } }
+  None
+}
+
+/// Another one, in the place of the one there was.
+fn promise(page : WebPage, where_to : String, words : Bool, now_ms : Int64, random : (Int) -> Result[Bytes, String]) -> Result[Promised, String] {
+  if promised(page, where_to, words) is Some(before) { forget_promise(page, before) }
+  let link_id = if !words { "" } else {
+    match uuid::Uuid::from_random_bytes_v4(random(16)?) { Ok(u) => u.to_hyphenated(); Err(_) => return Err("uuid v4 failed") }
+  }
+  let p = Promised::{
+    place: where_to, link_id, secret: random(32)?,
+    until_ms: now_ms + (if words { link_ui::STANDALONE_AI_INVITE_TTL_MS } else { link_core::join_link_max_ttl_ms }),
+    given: false, out: false, pinned: false, known: false, under_way: false, tries: 0, since_ms: 0L, due_ms: 0L, gone: false,
+  }
+  page.promised.push(p)
+  Ok(p)
+}
+
+fn let_go_of(p : Promised) -> Unit {
+  wipe(p.secret)
+  p.gone = true
+}
+
+fn forget_promise(page : WebPage, p : Promised) -> Unit {
+  let_go_of(p)
+  forget_gone(page)
+}
+
+fn forget_gone(page : WebPage) -> Unit {
+  let stays : Array[Promised] = []
+  for p in page.promised { if !p.gone { stays.push(p) } }
+  page.promised = stays
+}
+
+/// Those into the chats of `r` go with whoever this device was; of whoever is first, those of the chats that are not made yet
+/// too.
+fn forget_promises_of(r : WebRuntime) -> Unit {
+  for p in r.page.promised {
+    if r.state.find_channel(p.place) is Some(_) || (r.at == 0 && self_in(p.place) is None) { let_go_of(p) }
+  }
+  forget_gone(r.page)
+}
+
+/// Whether `p` leads anywhere still: into `ch`, the chat it is for, where that is made, by the invite `pin`. `admitting`: an AI
+/// is being let in by it now.
+fn leads(p : Promised, ch : Option[StoredChannel], pin : Option[PendingInvite], admitting : Bool, now_ms : Int64) -> Bool {
+  if p.gone || now_ms >= p.until_ms { return false }
+  match ch {
+    // (a card: the chat is not made yet, or it would have been told by now)
+    None => p.tries == 0
+    Some(c) if c.over || c.pending_op != "" => false
+    Some(_) if !p.pinned => true
+    Some(_) => match pin { Some(i) => !i.wait_stopped && !admitting; None => false }
+  }
+}
+
+/// Forgets those that are of no use any more: used, run out, taken back, or their chat has ended.
+fn sweep_promises(page : WebPage) -> Unit {
+  if page.promised.length() == 0 { return () }
+  let now_ms = web_wall_ms()
+  for p in page.promised {
+    let (ch, pin, admitting) = match self_in(p.place) {
+      Some(r) => (r.state.find_channel(p.place), r.state.find_pending_invite(p.link_id), has_str(r.admitting_links, p.link_id))
+      None => (None, None, false)
+    }
+    if !leads(p, ch, pin, admitting, now_ms) { let_go_of(p) }
+  }
+  forget_gone(page)
+}
+
+// ---- Giving it ----
+
+fn promise_text(p : Promised, origin : String) -> Result[String, String] {
+  if p.link_id == "" { return encode_web_join_link(origin, p.secret) }
+  Ok(link_core::format_room_join_command(link_core::DEFAULT_SERVER_URL, core_err(link_core::encode_agent_invite(p.secret))?))
+}
+
+/// The words for an AI, or the link, that `where_to` has now, or else new ones: the page has them when this returns.
+fn give(r : WebRuntime, where_to : String, words : Bool) -> Option[Promised] {
+  let page = r.page
+  sweep_promises(page)
+  // (the page knows of none it was not given: this says that there is nothing for it)
+  let nothing = fn(why : String) -> Option[Promised] {
+    eprintln("monoid.link nothing to give: " + why)
+    let what = if words { link_ui::GivenOut::WordsOf("") } else { link_ui::GivenOut::LinkOf(where_to) }
+    (page.emit)(link_ui::Ev::GivesNot(where_to, what, link_ui::Notice::Failed(link_ui::Why::Again)))
+    None
+  }
+  let p = match promised(page, where_to, words) {
+    Some(p) => p
+    None => match promise(page, where_to, words, web_wall_ms(), web_random_bytes) {
+      Ok(p) => p
+      Err(e) => return nothing(e)
+    }
+  }
+  match promise_text(p, r.origin) {
+    Ok(text) => {
+      p.given = true
+      (page.emit)(link_ui::Ev::Gives(where_to, p.what(), text, p.until_ms))
+      Some(p)
+    }
+    Err(e) => {
+      forget_promise(page, p)
+      nothing(e)
+    }
+  }
+}
+
+/// The link into my chat `cid`: the one there is, or, where whoever gets that would have little of its day left or nothing,
+/// another one in its place.
+fn give_link(r : WebRuntime, cid : String) -> Unit {
+  if r.state.find_channel(cid) is Some(ch) && promised(r.page, cid, false) is None {
+    let what = link_ui::GivenOut::LinkOf(cid)
+    if is_local_device_revoked(r.state) {
+      (r.emit)(link_ui::Ev::GivesNot(cid, what, link_ui::Notice::DeviceUnknown))
+      return ()
+    }
+    // (a chat from before one could be replaced has the one it was made with)
+    if !ch.from_start || link_is_good(ch, web_wall_ms()) {
+      let url = link_url_for_channel(r.origin, ch)
+      if url == "" {
+        (r.emit)(link_ui::Ev::GivesNot(cid, what, link_ui::Notice::Failed(link_ui::Why::Again)))
+        return ()
+      }
+      (r.emit)(link_ui::Ev::Gives(cid, what, url, ch.link_until_ms))
+      // (it is out from here on, whatever becomes of the copying: it is not replaced as one nobody has)
+      gave_out(r, what)
+      return ()
+    }
+  }
+  if give(r, cid, false) is Some(p) && r.state.find_channel(cid) is Some(_) { tell_promise(r, p) }
+}
+
+/// What was given for `p` lets nobody in, and never will.
+fn not_given(page : WebPage, p : Promised, why : link_ui::Notice) -> Unit {
+  let (where_to, what, given) = (p.place, p.what(), p.given)
+  forget_promise(page, p)
+  if given { (page.emit)(link_ui::Ev::GivesNot(where_to, what, why)) }
+}
+
+// ---- Telling the server ----
+
+/// It may be pasted by now: whoever does that is to hear soon that it is no good.
+let telling_ms : Int64 = 8000L
+
+/// How long after a try that did not come through the next one is made, the first of `tries` being `since_ms` ago. 0: none is.
+fn next_try_ms(tries : Int, since_ms : Int64) -> Int64 {
+  let wait = match tries { 1 => 500L; 2 => 1000L; 3 => 2000L; _ => 3000L }
+  if since_ms + wait > telling_ms { 0L } else { wait }
+}
+
+/// Whether what kept the server from hearing of it may be gone in a moment.
+fn may_pass(why : link_ui::Notice) -> Bool {
+  match why {
+    link_ui::Notice::Failed(link_ui::Why::Offline) | link_ui::Notice::Failed(link_ui::Why::Slow) | link_ui::Notice::Failed(link_ui::Why::ServiceDown) => true
+    _ => false
+  }
+}
+
+/// Tells the server of `p`, which leads into a chat of `r`.
+fn tell_promise(r : WebRuntime, p : Promised) -> Unit {
+  if p.gone || p.known || p.under_way { return () }
+  p.under_way = true
+  if p.tries == 0 { p.since_ms = web_wall_ms() }
+  p.tries = p.tries + 1
+  p.due_ms = p.since_ms + telling_ms
+  wind_clock(r.page)
+  let told = fn(trouble : Option[link_ui::Notice]) -> Unit {
+    p.under_way = false
+    p.due_ms = 0L
+    if p.gone { return () }
+    match trouble {
+      // (the chat has its link itself from then on)
+      None => if p.link_id == "" { forget_promise(r.page, p) } else { p.known = true }
+      Some(why) => {
+        let now_ms = web_wall_ms()
+        let wait = if may_pass(why) { next_try_ms(p.tries, now_ms - p.since_ms) } else { 0L }
+        if wait > 0L {
+          p.due_ms = now_ms + wait
+          wind_clock(r.page)
+        } else {
+          not_given(r.page, p, why)
+        }
+      }
+    }
+  }
+  if p.link_id == "" { another_link(r, p, 0, told) } else { issue_ai_invite(r, p, told) }
+}
+
+/// They have one clock together, which rings for whatever is due first.
+fn wind_clock(page : WebPage) -> Unit {
+  let mut next = 0L
+  for p in page.promised { if p.due_ms > 0L && (next == 0L || p.due_ms < next) { next = p.due_ms } }
+  if next == 0L { return () }
+  let left = next - web_wall_ms()
+  clock_op(rt(), "gives_retry_after", ms=if left > 1L { left.to_int() } else { 1 })
+}
+
+/// The clock rang.
+fn tell_due(page : WebPage) -> Unit {
+  let now_ms = web_wall_ms()
+  for p in page.promised.copy() {
+    if p.due_ms == 0L || p.due_ms > now_ms { continue }
+    if p.under_way {
+      // (an answer that comes after all changes nothing here: what the server has by then is withdrawn like any other)
+      not_given(page, p, link_ui::Notice::Failed(link_ui::Why::Slow))
+    } else if self_in(p.place) is Some(r) {
+      tell_promise(r, p)
+    }
+  }
+  wind_clock(page)
+}
+
+/// It has its tries again from now on, and the next one right away. One that is under way is waited for as if it just began.
+fn Promised::anew(self : Promised, now_ms : Int64) -> Unit {
+  if self.due_ms == 0L { return () }
+  // (never as if the server was told nothing yet: an answer may be lost)
+  self.tries = 1
+  self.since_ms = now_ms
+  self.due_ms = if self.under_way { now_ms + telling_ms } else { now_ms }
+}
+
+/// The page slept, somebody looks at it again, or it is online again. `wake` lets go of what it asked for too long ago.
+fn tell_anew(page : WebPage, wake : () -> Unit) -> Unit {
+  let now_ms = web_wall_ms()
+  for p in page.promised { p.anew(now_ms) }
+  wake()
+  // (what was let go of just now is not under way any more)
+  for p in page.promised { p.anew(now_ms) }
+  tell_due(page)
+}
+
+/// The chat of the card `card` is `cid`: what was given for it leads there.
+fn card_is(r : WebRuntime, card : String, cid : String) -> Unit {
+  for words in [true, false] {
+    match promised(r.page, card, words) {
+      Some(p) if p.given => {
+        p.place = cid
+        tell_promise(r, p)
+      }
+      Some(p) => forget_promise(r.page, p)
+      None => ()
+    }
+  }
+}
+
+/// There is no chat of the card `card`.
+fn no_card(page : WebPage, card : String, why : link_ui::Notice) -> Unit {
+  for words in [true, false] { if promised(page, card, words) is Some(p) { not_given(page, p, why) } }
+}
