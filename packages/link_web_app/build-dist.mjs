@@ -296,8 +296,16 @@ try {
   for (const f of INVAR_WEB_FILES) {
     copyMaybeMinify(path.join(invarWebDir, f), f);
   }
+  // The bar of the loading page goes with the bytes of the program: `boot.mjs` is told how many there are.
+  const sizeLine = "const WASM_SIZE = 0;";
+  const bootParts = fs.readFileSync(path.join(here, "web", "boot.mjs"), "utf8").split(sizeLine);
+  if (bootParts.length !== 2) {
+    throw new Error(`web/boot.mjs must have \`${sizeLine}\` once`);
+  }
+  const sizedBoot = path.join(tmpDir, "boot.mjs");
+  fs.writeFileSync(sizedBoot, bootParts.join(`const WASM_SIZE = ${fs.statSync(finalWasm).size};`), "utf8");
   for (const f of APP_HASHED_FILES) {
-    copyMaybeMinify(path.join(here, "web", f), f);
+    copyMaybeMinify(f === "boot.mjs" ? sizedBoot : path.join(here, "web", f), f);
   }
   fs.copyFileSync(finalWasm, path.join(stageDir, "link_web_app.wasm"));
 
