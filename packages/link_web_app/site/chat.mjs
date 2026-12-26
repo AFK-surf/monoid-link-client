@@ -54,6 +54,8 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
   };
   state.current = state.fresh;
   for (const node of root.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
+  invite.dataset.caption = w.copyAgain;
+  ai.dataset.caption = w.copyAI;
   function exampleWords() {
     for (const node of intro.querySelectorAll("p")) {
       setText(node, w[node.dataset.word + (compact.matches ? "Short" : "")]);
@@ -448,10 +450,10 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     // A room can arrive between pointerdown and click. Keep the same text
     // and the same rightmost button until we actually finish copying.
     setText(invite.querySelector("span"), mobile.matches ? w.inviteShort : w.inviteFirst);
-    const again = mobile.matches ? w.copyAgain : receipt && mine.length ? w.sent : w.linkOut;
+    const again = mobile.matches ? w.linkAgain : receipt && mine.length ? w.sent : w.linkOut;
     setText(invite.lastElementChild, again);
     invite.classList.toggle("given", !!r.given);
-    // Let the visible caption name each button. Both can say "Copy again".
+    // Let the visible caption name each button.
     if (r.given && again === w.linkOut) invite.removeAttribute("aria-description");
     else invite.setAttribute("aria-description", w.invite);
     const busy = state.clip?.room === r;
@@ -460,14 +462,15 @@ export function mountChat({ root, composer, lang, send, copy, joining = false, s
     actions.classList.toggle("invited", !!receipt);
     ai.hidden = coming;
     ai.disabled = !!busy;
-    const action = busy && state.clip.ai ? w.preparing : r.words?.copied ? w.copyAgain : r.aiError ? w.tryAgain : w.ai;
-    const prompt = receipt ? w.connectMine : inline ? w.ai : w.copyAI;
+    const repeat = mobile.matches ? w.aiAgain : w.copyAgain;
+    const action = busy && state.clip.ai ? w.preparing : r.words?.copied ? repeat : r.aiError ? w.tryAgain : w.ai;
+    const short = inline || mobile.matches;
+    const prompt = receipt ? w.connectMine : short ? w.ai : w.copyAI;
     setText(ai.lastElementChild, action === w.ai ? prompt : action);
-    if (action === w.copyAgain || action === w.tryAgain || (receipt && action === w.ai)) {
+    if (action === repeat || action === w.tryAgain || ((receipt || mobile.matches) && action === w.ai)) {
       ai.setAttribute("aria-description", w.copyAI);
     } else ai.removeAttribute("aria-description");
-    const hint = coming || r.words && !r.words.prompt ? w.pending : r.words?.copied ? w.copiedWaiting : inline ? w.pasteShort : w.paste;
-    actions.classList.toggle("pending", !!r.words?.copied);
+    const hint = coming || r.words && !r.words.prompt ? w.pending : r.words?.copied ? w.copiedWaiting : short ? w.pasteShort : w.paste;
     setText(byId("ai-hint"), receipt ? w.linkCopied : r.aiError || r.aiWait?.text || hint);
   }
 
