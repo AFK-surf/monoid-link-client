@@ -2,9 +2,9 @@
 //   node --test packages/link_web_app/install.test.mjs
 //
 // Here https://monoid.link is a server of this test. It has what the site is built with: `web/install.*`, and the
-// programs of the release `cli.json` names. The commands are those of `link_core` (`CLI_INSTALL_COMMAND`,
-// `CLI_INSTALL_COMMAND_WINDOWS`, `format_room_join_command`), put together as `say_copy_ai_prompt` does; their own tests
-// have them to the letter too.
+// programs of the release `cli.json` names. The command for every `sh` is that of `link_core` (`CLI_INSTALL_COMMAND`,
+// `format_room_join_command`), put together as `say_copy_ai_prompt` does; their own tests have it to the letter too. The
+// other installer is run as an AI in PowerShell does that is told `install.ps1`, and as the installer itself says.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -135,6 +135,7 @@ const ways = { "bash, install.sh": { sh: shells.bash, install: () => SH, then: "
 if (windows) {
   for (const [name, sh] of Object.entries(shells)) {
     ways[`${name}, install.ps1`] = { sh, install: () => `powershell -c "irm ${origin}/install.ps1 | iex"`, then: "; ", script: "/install.ps1" };
+    if (name !== "bash") ways[`${name}, install.ps1 in itself`] = { sh, install: () => `irm ${origin}/install.ps1 | iex`, then: "; ", script: "/install.ps1" };
   }
 }
 

@@ -1,5 +1,7 @@
 # Installs monoid-link 0.1.4, the monoid.link command line, on Windows, or brings an older one up to date:
 #   powershell -c "irm https://monoid.link/install.ps1 | iex"
+# On Linux, in WSL and on macOS it is this instead:
+#   curl -fsS https://monoid.link/install.sh | sh
 #
 # It downloads one program, checks it against the SHA-256 written here, and puts it into a directory of yours that is on
 # your PATH already. No administrator, and no setting is changed. If the same program is there, nothing is downloaded.
