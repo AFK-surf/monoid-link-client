@@ -1,0 +1,84 @@
+// What is told of messages, and of AIs' invites, while a sync still reads them.
+//
+// A sync reads for as long as the network takes, and then tells the page all of it anew: the page drops what it had. What
+// another thread told in that time (a message that came or that I sent, an AI that came in) is not in what the sync read,
+// and would be gone until the next one. So the sync says it again over its own words.
+//
+// A chat made in that time, or one that ended, is found among those this device keeps (`chat_rows.pion`).
+
+import "link_ui"
+
+struct Meanwhile {
+  /// How many words were noted before those in `told`.
+  mut past : Int64
+  /// Where each sync that reads now began, as a count of the words noted by then.
+  reads : Array[Int64]
+  /// Whose folder it is of, and the words. None are noted while no sync reads.
+  told : Array[(String, link_ui::Ev)]
+}
+
+let MEANWHILE : Mutex[Meanwhile] = Mutex::new(Meanwhile::{ past: 0L, reads: [], told: [] })
+
+/// Tells the page of a message, or of what became of an AI's invite: whatever but a sync does, tells it by this. It is
+/// noted first. So either a sync finds it when its own words are out, or it is told over them.
+fn tell_native(home_dir : String, ev : link_ui::Ev, emit : (link_ui::Ev) -> Unit) -> Unit {
+  MEANWHILE.with_lock(fn(m : Meanwhile) -> Unit { if m.reads.length() > 0 { m.told.push((home_dir, ev)) } })
+  emit(ev)
+}
+
+/// A sync begins to read. What it gives is for `tell_again_native`, and for `read_done_native` in the end.
+fn read_begins_native() -> Int64 {
+  let mut at = 0L
+  MEANWHILE.with_lock(fn(m : Meanwhile) -> Unit {
+    at = m.past + m.told.length().to_int64()
+    m.reads.push(at)
+  })
+  at
+}
+
+fn read_done_native(at : Int64) -> Unit {
+  MEANWHILE.with_lock(fn(m : Meanwhile) -> Unit {
+    for i in 0..<m.reads.length() {
+      if m.reads[i] == at {
+        let _ = m.reads.remove(i)
+        break
+      }
+    }
+    // (what was noted before all that still read is of no use any more)
+    let mut first = m.past + m.told.length().to_int64()
+    for r in m.reads { if r < first { first = r } }
+    while m.past < first {
+      let _ = m.told.remove(0)
+      m.past = m.past + 1L
+    }
+  })
+}
+
+/// Says again what was told since the read `at` began. Of invites only what goes further than `links`, as the sync has just
+/// told them: an AI comes in after its invite, and is out after that.
+fn tell_again_native(home_dir : String, at : Int64, links : Array[link_ui::ActiveLink], emit : (link_ui::Ev) -> Unit) -> Unit {
+  let again : Array[link_ui::Ev] = []
+  MEANWHILE.with_lock(fn(m : Meanwhile) -> Unit {
+    for i in 0..<m.told.length() {
+      if m.past + i.to_int64() >= at && m.told[i].0 == home_dir { again.push(m.told[i].1) }
+    }
+  })
+  // -1: the sync has no such invite; 0: it waits; 1: its AI is in; 2: it is out
+  let how_far = fn(channel_id : String, link_id : String) -> Int {
+    for l in links {
+      if l.channel_id == channel_id && l.link_id == link_id {
+        return match l.state { link_ui::AgentState::Connected => 1; link_ui::AgentState::DisconnectedBlinded => 2; _ => 0 }
+      }
+    }
+    -1
+  }
+  for ev in again {
+    let is_news = match ev {
+      link_ui::Ev::HydrateLink(l) => how_far(l.channel_id, l.link_id) < 0
+      link_ui::Ev::LinkAdmitted(cid, lid, _) => how_far(cid, lid) < 1
+      link_ui::Ev::LinkDisconnected(cid, lid) => how_far(cid, lid) < 2
+      _ => true
+    }
+    if is_news { emit(ev) }
+  }
+}

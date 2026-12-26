@@ -482,12 +482,20 @@ pub enum ActiveSheet {
   LinkFailed(LinkTrouble)
   /// An AI from elsewhere is waited for.
   AiElsewhere
+  /// Paste someone else's join link (standalone app, without claiming OS universal links).
+  PasteJoinLink
   /// `(channel_id, link_id)`
   DisconnectConfirm(String, String)
   RemoveConfirm(String)
   LeaveConfirm(String)
   /// Messages not sent would go with it.
   SignOutConfirm
+  /// Guest mode local wipe confirmation.
+  ClearChatsConfirm
+  /// Guest mode local wipe stopped because leaving chats / disconnecting AIs failed.
+  ClearChatsFailed(Notice)
+  /// Honest web privacy disclosure (E2EE, server metadata, local-only storage, server-delivered code trust).
+  PrivacyNotice
   AccountPopover
   RoomMenu
   RecoveryCode
@@ -534,7 +542,18 @@ pub enum ConnectionState {
   Offline
 }
 
+/// Server-authoritative account classification (`"guest"` = unauthenticated local identity).
+/// Clients never self-claim `"monoid"`; peer badges show「未登录」strictly when server reports `Guest`.
+#derive(Eq)
+pub enum AccountType {
+  Unknown
+  Monoid
+  Guest
+}
+
 pub struct UiSnapshot {
+  pub link_account_type : AccountType
+  pub peer_account_types : Array[(String, AccountType)]
   pub server_url : String
   pub online : Bool
   pub connection_state : ConnectionState
@@ -569,6 +588,8 @@ pub struct UiSnapshot {
   pub rooms_out_of_reach : Array[String]
   /// The rooms the recovery code brought back only in part on this device, by id.
   pub rooms_not_whole : ImmArray[String]
+  /// The empty suite 2 rooms waiting for another upgraded device to backfill an epoch box.
+  pub rooms_waiting_device : ImmArray[String]
   /// How far the AI asked for last is.
   pub ai_step : AiStep
   /// Chats a person is not removed from yet, or that I have not left yet, by id.
@@ -581,6 +602,8 @@ pub struct UiSnapshot {
   pub unsent : Array[OnItsWay]
   /// What keeps AIs of mine out, by chat and invite.
   pub ai_waits : Array[(String, String, AiWait)]
+  /// True when running in standalone guest mode (no login, chats stored locally on this device).
+  pub is_guest : Bool
   /// Progress of local identity readiness, updated independently of `cmd_exec_mu`.
   pub identity_prep : IdentityPrepState
   /// True when a bring-in/start-chat intent is parked waiting for identity prep to finish.
@@ -622,6 +645,26 @@ fn decode_utf8_scalar(b : Bytes, pos : Int) -> (Int, Int) {
   } else {
     (0xFFFD, pos + 1)
   }
+}
+
+/// Validate optional display name matching server `validateDisplayName` (trimmed, <= 80 UTF-16 units, no control/bidi chars).
+pub fn check_display_name(raw : String) -> Result[String, Notice] {
+  let clean = raw.trim().to_string()
+  let bytes = clean.to_bytes()
+  let mut pos = 0
+  let mut u16_len = 0
+  while pos < bytes.length() {
+    let (cp, next_pos) = decode_utf8_scalar(bytes, pos)
+    if is_bidi_or_control(cp) {
+      return Err(Notice::NameInvalid)
+    }
+    u16_len = u16_len + (if cp > 0xFFFF { 2 } else { 1 })
+    if u16_len > 80 {
+      return Err(Notice::NameInvalid)
+    }
+    pos = next_pos
+  }
+  Ok(clean)
 }
 
 pub fn sanitize_preview_text_checked(raw : String, max_chars : Int) -> (String, Bool) {
@@ -1088,54 +1131,44 @@ pub fn initials_of(name : String) -> String {
   ascii_upper(bytes_from_ptr(array_data_ptr(out), out.length()).to_string())
 }
 
+/// Whether `a` stands above `b`, or in another chat that comes first.
+fn stands_before(a : ChatMessage, b : ChatMessage) -> Bool {
+  if a.channel_id != b.channel_id { return a.channel_id < b.channel_id }
+  a.seq < b.seq || (a.seq == b.seq && a.row < b.row)
+}
+
+/// `msg` in its place in `all`, which is in order, and instead of what was said of it before.
+fn put_in_order(all : Array[ChatMessage], msg : ChatMessage) -> Unit {
+  if msg.row > 0L {
+    // (a row goes by its number alone: it may have stood after another message)
+    for i in 0..<all.length() {
+      if all[i].row == msg.row && all[i].channel_id == msg.channel_id {
+        let _ = all.remove(i)
+        break
+      }
+    }
+  }
+  let mut at = all.length()
+  if at > 0 && !stands_before(all[at - 1], msg) {
+    let mut from = 0
+    while from < at {
+      let mid = (from + at) / 2
+      if stands_before(all[mid], msg) { from = mid + 1 } else { at = mid }
+    }
+  }
+  if at < all.length() && !stands_before(msg, all[at]) { all[at] = msg } else { all.insert(at, msg) }
+}
+
 /// Pure ordered deduplication & sort by `(channel_id, seq)` for gapless `/v1/ws` catch-up. Rows stand after the message
-/// they happened after, in the order of the member list.
+/// they happened after, in the order of the member list. What is there is in order already, so one more message is no
+/// more work than going over it once: a page nobody looked at all night is told of hundreds in one frame.
 pub fn merge_messages_ordered(
   existing : Array[ChatMessage],
   incoming : Array[ChatMessage],
 ) -> Array[ChatMessage] {
   let combined : Array[ChatMessage] = []
-  let upsert = fn(msg : ChatMessage) -> Unit {
-    let mut found = -1
-    let mut i = 0
-    while i < combined.length() {
-      let cur = combined[i]
-      if cur.channel_id == msg.channel_id && cur.row == msg.row && (cur.row > 0L || cur.seq == msg.seq) {
-        found = i
-        break
-      }
-      i = i + 1
-    }
-    if found >= 0 {
-      combined[found] = msg
-    } else {
-      combined.push(msg)
-    }
-  }
-  for m in existing {
-    upsert(m)
-  }
-  for m in incoming {
-    upsert(m)
-  }
-  // Stable insertion sort by `(channel_id, seq)`.
-  let mut i = 1
-  while i < combined.length() {
-    let item = combined[i]
-    let mut j = i - 1
-    while j >= 0 {
-      let prev = combined[j]
-      let greater = prev.channel_id > item.channel_id ||
-        (prev.channel_id == item.channel_id && (prev.seq > item.seq || (prev.seq == item.seq && prev.row > item.row)))
-      if greater {
-        combined[j + 1] = prev
-        j = j - 1
-      } else {
-        break
-      }
-    }
-    combined[j + 1] = item
-    i = i + 1
+  for all in [existing, incoming] {
+    for m in all { put_in_order(combined, m) }
   }
   // Each sender signs their own clock's time: none is shown as said before the messages above it.
   let mut last = -1
@@ -1271,9 +1304,24 @@ pub fn undone_of_chat(cur : UiSnapshot, channel_id : String) -> Undone {
   Undone::Nothing
 }
 
-/// What a page knows once it is told of a doubt, or of a chat that was not read (`None`: `ev` is about something else).
+pub fn is_web_client(cur : UiSnapshot) -> Bool {
+  cur.onboarding.device_platform == "web"
+}
+
+pub fn peer_account_type(cur : UiSnapshot, user_id : String) -> AccountType {
+  for p in cur.peer_account_types {
+    if p.0 == user_id { return p.1 }
+  }
+  AccountType::Unknown
+}
+
+/// What a page knows once it is told of a doubt, of a chat that was not read, or of where its AIs are (`None`: `ev` is
+/// about something else).
 pub fn after_doubt(cur : UiSnapshot, ev : Ev) -> Option[UiSnapshot] {
   match ev {
+    Ev::StatusSaid(cid, status) => Some(UiSnapshot::{
+      ..cur, statuses: set_of_chat(cur.statuses, cid, if status.says_nothing() { ChatStatus::nothing() } else { status }, ChatStatus::nothing()),
+    })
     Ev::RoomDoubted(cid, doubt, anew, _) => Some(set_room_doubt(cur, cid, doubt, anew))
     Ev::PersonDoubted(uid, _) => {
       let all = cur.people_doubted.copy()
@@ -1322,11 +1370,14 @@ pub fn demo_snapshot() -> UiSnapshot {
     PreviewField::{ label: "Amount", value: format_minor_amount(250000L, "USD"), source: .AppFact },
   ]
   UiSnapshot::{
+    link_account_type: AccountType::Unknown,
+    peer_account_types: [],
     undone: [],
     statuses: [],
     ai_sessions: [],
     unsent: [],
     ai_waits: [],
+    is_guest: false,
     identity_prep: IdentityPrepState::Idle,
     identity_prep_pending: false,
     server_url: DEFAULT_SERVER_URL,
@@ -1382,6 +1433,7 @@ pub fn demo_snapshot() -> UiSnapshot {
     room_tasks: [],
     rooms_out_of_reach: [],
     rooms_not_whole: ImmArray::new(),
+    rooms_waiting_device: ImmArray::new(),
     ai_step: AiStep::Idle,
     lookup_result: HandleLookupResult::{
       found: true,
@@ -1693,13 +1745,17 @@ pub fn empty_live_snapshot(
   device_platform : String,
   hw_presence_label : String,
   now_ms~ : Int64 = 0L,
+  is_guest~ : Bool = false,
 ) -> UiSnapshot {
   UiSnapshot::{
+    link_account_type: AccountType::Unknown,
+    peer_account_types: [],
     undone: [],
     statuses: [],
     ai_sessions: [],
     unsent: [],
     ai_waits: [],
+    is_guest: is_guest,
     identity_prep: IdentityPrepState::Idle,
     identity_prep_pending: false,
     server_url: server_url,
@@ -1723,6 +1779,7 @@ pub fn empty_live_snapshot(
     room_tasks: [],
     rooms_out_of_reach: [],
     rooms_not_whole: ImmArray::new(),
+    rooms_waiting_device: ImmArray::new(),
     ai_step: AiStep::Idle,
     pair_session: empty_pair_session(),
     pending_invites: [],
@@ -1754,11 +1811,14 @@ pub fn empty_live_snapshot(
 pub fn reset_for_account_switch(snap : UiSnapshot, next_email : String) -> UiSnapshot {
   let ob = snap.onboarding
   UiSnapshot::{
+    link_account_type: AccountType::Unknown,
+    peer_account_types: [],
     undone: [],
     statuses: [],
     ai_sessions: [],
     unsent: [],
     ai_waits: [],
+    is_guest: snap.is_guest,
     identity_prep: IdentityPrepState::Idle,
     identity_prep_pending: false,
     server_url: snap.server_url,
@@ -1782,6 +1842,7 @@ pub fn reset_for_account_switch(snap : UiSnapshot, next_email : String) -> UiSna
     room_tasks: [],
     rooms_out_of_reach: [],
     rooms_not_whole: ImmArray::new(),
+    rooms_waiting_device: ImmArray::new(),
     ai_step: AiStep::Idle,
     pair_session: empty_pair_session(),
     pending_invites: [],
@@ -1841,6 +1902,8 @@ pub fn apply_hydrate_account(
   let snapshot = UiSnapshot::{
     ..cur,
     online: online,
+    link_account_type: if same_account { cur.link_account_type } else { AccountType::Unknown },
+    peer_account_types: if same_account { cur.peer_account_types } else { [] },
     peer_name: if same_account { cur.peer_name } else { "" },
     peer_root_short: if same_account { cur.peer_root_short } else { "" },
     safety_number: if same_account { cur.safety_number } else { "" },
@@ -1862,6 +1925,7 @@ pub fn apply_hydrate_account(
     ai_sessions: [],
     unsent: if same_account { cur.unsent } else { [] },
     ai_waits: [],
+    is_guest: cur.is_guest,
     identity_prep: if same_account { cur.identity_prep } else { IdentityPrepState::Idle },
     identity_prep_pending: if same_account { cur.identity_prep_pending } else { false },
     onboarding: OnboardingState::{

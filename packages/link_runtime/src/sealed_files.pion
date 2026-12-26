@@ -91,11 +91,26 @@ struct OpenKey {
   key : Bytes
 }
 
+struct StoredOpenKey {
+  dir : String
+  kind : Int
+  slot : ImmBytes
+  key : ImmBytes
+}
+
+fn to_stored_open_key(k : OpenKey) -> StoredOpenKey {
+  StoredOpenKey::{ dir: k.dir, kind: k.kind, slot: k.slot.to_imm(), key: k.key.to_imm() }
+}
+
+fn from_stored_open_key(k : StoredOpenKey) -> OpenKey {
+  OpenKey::{ dir: k.dir, kind: k.kind, slot: k.slot.to_bytes(), key: k.key.to_bytes() }
+}
+
 struct LocalKeys {
   /// The data directories running, each with who keeps its keys.
   stores : Array[(String, KeyStore)]
   /// Keys had from the store once: an account open stays open when the device is locked.
-  open : Array[OpenKey]
+  open : Array[StoredOpenKey]
 }
 
 // (taken inside `LOCAL_STATE_IO_MU`, never around it)
@@ -106,13 +121,16 @@ pub fn keep_keys_in_native(root_home_dir : String, store : KeyStore) -> Unit {
   if root_home_dir.length() == 0 {
     return ()
   }
-  LOCAL_KEYS.update(fn(old : LocalKeys) -> LocalKeys {
-    let stores : Array[(String, KeyStore)] = []
-    let open : Array[OpenKey] = []
-    for s in old.stores { if s.0 != root_home_dir { stores.push(s) } }
-    for k in old.open { if !is_under(k.dir, root_home_dir) { open.push(k) } }
-    stores.push((root_home_dir, store))
-    LocalKeys::{ stores, open }
+  LOCAL_KEYS.with_lock(fn(old : LocalKeys) -> Unit {
+    let mut i = 0
+    while i < old.stores.length() {
+      if old.stores[i].0 == root_home_dir { let _ = old.stores.remove(i) } else { i += 1 }
+    }
+    let mut j = 0
+    while j < old.open.length() {
+      if is_under(old.open[j].dir, root_home_dir) { let _ = old.open.remove(j) } else { j += 1 }
+    }
+    old.stores.push((root_home_dir, store))
   })
   forget_asked_again_native(root_home_dir)
 }
@@ -139,7 +157,11 @@ fn store_of(dir : String) -> Option[KeyStore] {
 /// What a person is told of an account's file that would not load, from its error.
 pub fn local_file_fault_kind(err : String) -> link_ui::IdentityFaultKind {
   if str_contains(err, KEYS_LOCKED) {
-    link_ui::IdentityFaultKind::KeysLocked
+    if link_keystore::current_platform() == link_keystore::NativePlatform::NativeLinux {
+      link_ui::IdentityFaultKind::KeyringLocked
+    } else {
+      link_ui::IdentityFaultKind::KeysLocked
+    }
   } else if str_contains(err, KEY_GONE) {
     link_ui::IdentityFaultKind::KeyGone
   } else if str_contains(err, NEWER_FORMAT) {
@@ -243,23 +265,34 @@ fn from_store(r : Result[Bytes, link_keystore::KeystoreErr]) -> Result[Bytes, St
   }
 }
 
-fn KeyStore::wrap(self : KeyStore, slot : Bytes, key : Bytes) -> Result[Bytes, String] {
+fn store_slot_name(dir : String, kind : KeyKind, slot : Bytes) -> String {
+  if link_keystore::current_platform() == link_keystore::NativePlatform::NativeLinux {
+    let sep = Bytes::new(1)
+    return sha256_hex_lower(bytes_cat_many([dir.to_bytes(), sep, kind.byte().to_string().to_bytes(), sep, hex_of(slot).to_bytes()]))
+  }
+  hex_of(slot)
+}
+
+fn KeyStore::wrap(self : KeyStore, dir : String, kind : KeyKind, slot : Bytes, key : Bytes) -> Result[Bytes, String] {
   match self {
-    KeyStore::System => from_store(link_keystore::wrap_secret(hex_of(slot), key))
+    KeyStore::System => from_store(link_keystore::wrap_secret(store_slot_name(dir, kind, slot), key))
     KeyStore::InFiles => Ok(key)
     KeyStore::Elsewhere => Ok(bytes_cat("e".to_bytes(), key))
     KeyStore::Locked => Err(store_fault(link_keystore::KeystoreErr::Unavailable))
   }
 }
 
-fn KeyStore::unwrap(self : KeyStore, w : World, slot : Bytes, blob : Bytes) -> Result[Bytes, String] {
+fn KeyStore::unwrap(self : KeyStore, w : World, dir : String, kind : KeyKind, slot : Bytes, blob : Bytes) -> Result[Bytes, String] {
   match self {
-    KeyStore::System => match link_keystore::unwrap_secret(hex_of(slot), blob) {
-      // (a store that is not all right may say so too, and the key be there tomorrow)
-      Err(link_keystore::KeystoreErr::NotFound) if !store_keeps_native(
-        w, link_keystore::wrap_secret, link_keystore::unwrap_secret, link_keystore::forget_secret,
-      ) => Err(store_fault(link_keystore::KeystoreErr::Unavailable))
-      r => from_store(r)
+    KeyStore::System => {
+      let name = store_slot_name(dir, kind, slot)
+      match link_keystore::unwrap_secret(name, blob) {
+        // (a store that is not all right may say so too, and the key be there tomorrow)
+        Err(link_keystore::KeystoreErr::NotFound) if !store_keeps_native(
+          w, link_keystore::wrap_secret, link_keystore::unwrap_secret, link_keystore::forget_secret,
+        ) => Err(store_fault(link_keystore::KeystoreErr::Unavailable))
+        r => from_store(r)
+      }
     }
     KeyStore::InFiles => if blob.length() == 32 { Ok(blob) } else { Err(store_fault(link_keystore::KeystoreErr::AuthFailed)) }
     KeyStore::Elsewhere => if blob.length() == 33 { Ok(part(blob, 1, 33)) } else { Err(store_fault(link_keystore::KeystoreErr::NotFound)) }
@@ -300,6 +333,45 @@ fn hex_of(b : Bytes) -> String {
   sb.to_string()
 }
 
+fn migrate_linux_key_file_with(
+  w : World,
+  path : String,
+  kind : KeyKind,
+  slot : Bytes,
+  blob : Bytes,
+  key : Bytes,
+  wrap : (Bytes) -> Result[Bytes, link_keystore::KeystoreErr],
+  unwrap : (Bytes) -> Result[Bytes, link_keystore::KeystoreErr],
+) -> Unit {
+  if blob.length() != 32 {
+    return ()
+  }
+  match wrap(key) {
+    Ok(new_blob) if new_blob.length() != 32 => {
+      match unwrap(new_blob) {
+        Ok(back) if same_bytes(back, key) => {
+          let tmp = path + ".new"
+          match write_new_file_0600_unlocked(w, tmp, bytes_cat(head_of(key_mark(), kind, slot), new_blob), true) {
+            Ok(_) => {
+              match put_in_place_unlocked(w, tmp, path) {
+                Ok(_) => ()
+                Err(e) => {
+                  let _ = fs::remove_file(w, tmp)
+                  log_fault_native(w, "migrating key to secret service", e)
+                }
+              }
+            }
+            Err(e) => log_fault_native(w, "migrating key to secret service", e)
+          }
+        }
+        _ => log_fault_native(w, "migrating key to secret service", "read-back mismatch; keeping 0600 key file")
+      }
+    }
+    Ok(_) => ()
+    Err(_) => log_fault_native(w, "migrating key to secret service", "secret service unavailable; keeping 0600 key file")
+  }
+}
+
 fn read_key_file(w : World, dir : String, kind : KeyKind, store : KeyStore) -> Result[OpenKey, String] {
   let path = join_path(dir, kind.file())
   assert_file_mode_0600(w, path)?
@@ -311,20 +383,31 @@ fn read_key_file(w : World, dir : String, kind : KeyKind, store : KeyStore) -> R
     return Err(kind.file() + " is damaged")
   }
   let slot = slot_in(kind.file(), raw, kind)?
-  let key = store.unwrap(w, slot, part(raw, HEAD_LEN, raw.length()))?
+  let blob = part(raw, HEAD_LEN, raw.length())
+  let key = store.unwrap(w, dir, kind, slot, blob)?
+  if store is KeyStore::System &&
+     blob.length() == 32 &&
+     link_keystore::current_platform() == link_keystore::NativePlatform::NativeLinux {
+    let name = store_slot_name(dir, kind, slot)
+    migrate_linux_key_file_with(
+      w, path, kind, slot, blob, key,
+      fn(k : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] { link_keystore::wrap_secret(name, k) },
+      fn(b : Bytes) -> Result[Bytes, link_keystore::KeystoreErr] { link_keystore::unwrap_secret(name, b) },
+    )
+  }
   Ok(OpenKey::{ dir: dir, kind: kind.byte(), slot: slot, key: key })
 }
 
 /// The account's key, made when it has none yet (`make`) and no sealed file is there to say it had one.
 fn key_of_unlocked(w : World, dir : String, kind : KeyKind, make : Bool) -> Result[OpenKey, String] {
-  let mut had : Option[OpenKey] = None
+  let mut had : Option[StoredOpenKey] = None
   LOCAL_KEYS.with_lock(fn(k : LocalKeys) -> Unit {
     for o in k.open {
       if o.dir == dir && o.kind == kind.byte() { had = Some(o) }
     }
   })
   match had {
-    Some(k) => return Ok(k)
+    Some(k) => return Ok(from_stored_open_key(k))
     None => ()
   }
   let store = match store_of(dir) {
@@ -348,7 +431,7 @@ fn key_of_unlocked(w : World, dir : String, kind : KeyKind, make : Bool) -> Resu
     }
     let slot = random_bytes_or_err(w, SLOT_LEN)?
     let key = random_bytes_or_err(w, 32)?
-    let blob = store.wrap(slot, key)?
+    let blob = store.wrap(dir, kind, slot, key)?
     ensure_private_dir(w, dir)?
     let path = join_path(dir, kind.file())
     write_new_file_0600_unlocked(w, path + ".new", bytes_cat(head_of(key_mark(), kind, slot), blob), true)?
@@ -360,9 +443,9 @@ fn key_of_unlocked(w : World, dir : String, kind : KeyKind, make : Bool) -> Resu
     }
     back
   }
-  LOCAL_KEYS.update(fn(old : LocalKeys) -> LocalKeys {
-    old.open.push(k)
-    old
+  let stored = to_stored_open_key(k)
+  LOCAL_KEYS.with_lock(fn(old : LocalKeys) -> Unit {
+    old.open.push(stored)
   })
   Ok(k)
 }
@@ -568,15 +651,16 @@ fn forget_key_unlocked(w : World, dir : String, kind : KeyKind) -> Unit {
   let path = join_path(dir, kind.file())
   match (store_of(dir), fs_read_bytes(w, path)) {
     (Some(KeyStore::System), Ok(raw)) => match slot_in(kind.file(), raw, kind) {
-      Ok(slot) => { let _ = link_keystore::forget_secret(hex_of(slot)) }
+      Ok(slot) => { let _ = link_keystore::forget_secret(store_slot_name(dir, kind, slot)) }
       Err(_) => ()
     }
     _ => ()
   }
   let _ = fs::remove_file(w, path)
-  LOCAL_KEYS.update(fn(old : LocalKeys) -> LocalKeys {
-    let open : Array[OpenKey] = []
-    for k in old.open { if k.dir != dir || k.kind != kind.byte() { open.push(k) } }
-    LocalKeys::{ stores: old.stores, open }
+  LOCAL_KEYS.with_lock(fn(old : LocalKeys) -> Unit {
+    let mut i = 0
+    while i < old.open.length() {
+      if old.open[i].dir == dir && old.open[i].kind == kind.byte() { let _ = old.open.remove(i) } else { i += 1 }
+    }
   })
 }
