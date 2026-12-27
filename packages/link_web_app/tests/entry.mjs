@@ -783,6 +783,7 @@ test("a second click cannot clear an unreadable store under the new warning", { 
     for (const id of ["boot-clear", "boot-clear-confirm"]) {
       const b = document.getElementById(id);
       b.focus();
+      b.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true }));
       b.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: 247, clientY: 473, detail: 1 }));
     }
   }`);

@@ -45,6 +45,11 @@ export async function chat(t, { privateComposer } = {}) {
       const { mountChat } = await import("/chat.mjs");
       window.sent = [];
       window.copied = [];
+      // Some tests need to choose the click count, coordinates or timestamp.
+      window.pressAndClick = (target, click) => {
+        target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true }));
+        target.dispatchEvent(click);
+      };
       window.editor = document.querySelector("#ime");
       // What lets somebody in is made on the device. It answers in the press.
       window.link = "link";

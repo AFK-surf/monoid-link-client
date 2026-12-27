@@ -376,9 +376,11 @@ test("a second tap in the same place cannot approve removing a device", async t 
   await run("roster(here, mac)");
   await click("#brand");
   await show();
-  await run(`window.hit = selector => pick(selector).dispatchEvent(new PointerEvent("click", {
-    bubbles: true, detail: 1, clientX: 120, clientY: 400
-  }));
+  await run(`window.hit = selector => {
+    const button = pick(selector);
+    button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true }));
+    button.dispatchEvent(new PointerEvent("click", { bubbles: true, detail: 1, clientX: 120, clientY: 400 }));
+  };
   hit("${macButton}");
   hit("${confirm}");`);
   assert.deepEqual(await read("calls"), []);
