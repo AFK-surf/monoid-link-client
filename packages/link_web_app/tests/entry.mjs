@@ -123,6 +123,40 @@ test("the packaged encoder passes one square of binary cells to the page", async
   assert.deepEqual([reads, draws], [1, 1]);
 });
 
+test("retrying a damaged QR encoder loads a new copy for the current code", { timeout: 30000 }, async t => {
+  const html = file("index.html").toString();
+  const encoder = asset(html, "link_web_qr.wasm");
+  const files = new Set(["/index.html", ...assets(html)]);
+  let attempts = 0;
+  const { open, read } = await browser(t, (req, res) => {
+    if (req.url === encoder && ++attempts <= 2) {
+      // The second response compiles, but has no encoder.
+      const bad = attempts === 1 ? "bad copy" : Buffer.from("0061736d01000000", "hex");
+      return res.writeHead(200, {
+        "Content-Type": "application/wasm", "Cache-Control": "public, max-age=31536000, immutable",
+      }).end(bad);
+    }
+    if (req.url !== "/pair" && !files.has(req.url)) return res.writeHead(503).end();
+    return serveRelease(req, res, files);
+  });
+  await open(1280, "/pair");
+  const shown = () => read(`new Promise(resolve => {
+    const check = () => {
+      const el = document.querySelector(".pair-code button, .pair-code canvas");
+      if (el) resolve(el.tagName);
+      else requestAnimationFrame(check);
+    };
+    check();
+  })`);
+  for (const n of [1, 2]) {
+    assert.equal(await shown(), "BUTTON");
+    assert.equal(attempts, n);
+    await read("document.querySelector('.pair-code button').click()");
+  }
+  assert.equal(await shown(), "CANVAS");
+  assert.equal(attempts, 3);
+});
+
 // Only serve compressed files in this release. The Worker negotiates the
 // encoding and applies the same headers as on a published page.
 async function serveRelease({ url, headers }, res, files) {
