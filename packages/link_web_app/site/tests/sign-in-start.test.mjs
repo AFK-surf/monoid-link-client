@@ -330,7 +330,7 @@ for (const timing of ["immediate", "next frame"]) {
 
 for (const failure of ["404", "LinkError"]) {
   test("outdated sign-in code offers a manual reload here after " + failure, { timeout: 20000 }, async t => {
-    const { open, read, wait, ready, tap, navigation, requests } = await start(t, {
+    const { open, read, wait, ready, tap, tapAndLoad, requests } = await start(t, {
       status: 404, fail: failure === "404" ? [second] : [],
     });
     await open(390);
@@ -343,9 +343,7 @@ for (const failure of ["404", "LinkError"]) {
     assert.deepEqual(await read('[document.querySelector("#dialog-title").innerText, document.querySelector("#dialog-body button").innerText]'),
       ["A new version is available", "Refresh"]);
     assert.deepEqual(await read("record.order"), ["bind"]);
-    const loaded = navigation("Page.loadEventFired");
-    await tap("#dialog-body button");
-    await loaded;
+    await tapAndLoad("#dialog-body button");
     await ready();
     assert.equal(await read("location.pathname"), "/");
     assert.equal(requests.filter(([p]) => p === "/").length, 2);
