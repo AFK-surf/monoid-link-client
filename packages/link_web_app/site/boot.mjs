@@ -42,6 +42,9 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
     pendingHash = "";
     try { history.replaceState(null, "", "/"); } catch {}
   }
+  // The core can take the link before the database opens. Keep just the
+  // fact that this is an invitation for the waiting and retry panels.
+  let joining = !!pendingHash;
   let askedForHash = false;
   let ready = false;
   let syncAfterReady = false;
@@ -65,7 +68,7 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
   // A network error should leave a draft editable. While opening an invitation
   // or handling an unreadable store, never expose a different room underneath.
   function panel(mode, title = "", body = "") {
-    const block = mode !== "" && (mode !== "retry" || !!pendingHash || !!pairs);
+    const block = mode !== "" && (mode !== "retry" || joining || !!pairs);
     app.toggleAttribute("inert", block || locked);
     document.documentElement.classList.remove("joining");
     boot.hidden = !mode || locked;
@@ -84,8 +87,9 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
     }
   }
 
-  function stop() {
+  function stop(keepStore = false) {
     download.abort();
+    if (!keepStore) session?.stop();
     ready = false;
     stopped = true;
     pendingHash = "";
@@ -105,7 +109,6 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
     locked = true;
     wire?.post({ t: "tab_taken_over" });
     stop();
-    session?.stop();
     chat?.lock();
     panel("");
     get("tab-lock").hidden = false;
@@ -114,7 +117,7 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
 
   function onFailure() {
     if (!allowed()) return;
-    stop();
+    stop(true); // Keep the connection for an explicit, confirmed clear.
     chat?.fail();
     panel("store-err", __LINK_SHELL__.storeErrTitle, __LINK_SHELL__.storeErrBody);
   }
@@ -155,6 +158,9 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
     if (boot.classList.contains("link-error")) {
       opening();
       post({ t: "retry_boot_link" });
+    } else if (wire) {
+      waiting();
+      session.retry();
     } else start();
   });
 
@@ -203,13 +209,13 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
     const hash = consumeLink();
     if (!hash || !allowed()) return;
     pairs = null;
-    if (!askedForHash) {
-      pendingHash = hash;
+    if (!ready && !joining) {
+      joining = true;
       if (retry.hidden) waiting();
       else showRetry();
-    } else {
-      if (chat.opening() !== false) post({ t: "open_hash", hash });
     }
+    if (!askedForHash) pendingHash = hash;
+    else if (chat.opening() !== false) post({ t: "open_hash", hash });
   });
 
   function handle(kind, arg) {
@@ -321,11 +327,11 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
   }
 
   function showRetry() {
-    panel("retry", pendingHash ? __LINK_SHELL__.inviteHere : __LINK_SHELL__.waitingTitle);
+    if (allowed()) panel("retry", joining ? __LINK_SHELL__.inviteHere : __LINK_SHELL__.waitingTitle);
   }
 
   function waiting() {
-    if (pendingHash || pairs) panel("opening", __LINK_SHELL__.openingLink);
+    if (joining || pairs) panel("opening", __LINK_SHELL__.openingLink);
     else panel("");
   }
 
@@ -414,11 +420,12 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
   try {
     waiting();
     chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets,
-      loadPair: assets.pairCore ? loadPair : null, joining: !!pendingHash, how });
+      loadPair: assets.pairCore ? loadPair : null, joining, how });
     performance.mark("composer-mounted");
     session = openSession({
       post, onTaken, onFailure,
       onEmpty: chat.empty,
+      onSlow: showRetry,
     });
     start(request);
   } catch {

@@ -932,6 +932,58 @@ test("the built invitation waits for a tap, then accepts typing before guest cre
   }
 });
 
+test("an invitation survives retrying the download and then the store in place", { timeout: 30000 }, async t => {
+  const html = file("index.html").toString();
+  const files = new Set(["/index.html", "/join.html", ...assets(html)]);
+  const core = asset(html, "link_web_app.wasm");
+  const { s, lookup } = JSON.parse(readFileSync(new URL("../../../vectors/protocol_vectors.json", import.meta.url))).join_link;
+  const card = readFileSync(new URL("join-card-v2.b64", import.meta.url), "utf8").trim();
+  const calls = [];
+  let pages = 0, downloads = 0;
+  const { open, read, tap, frame, cdp } = await browser(t, async (req, res) => {
+    if (req.url === "/join") pages++;
+    if (req.url === core && ++downloads === 1) return res.writeHead(503).end();
+    if (!req.url.startsWith("/api/")) return serveRelease(req, res, files);
+    calls.push([req.url, await json(req)]);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ state: "open", card_b64: card, inviter_account_type: "guest" }));
+  });
+  await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "en" });
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    if (location.pathname === "/join") {
+      const open = indexedDB.open.bind(indexedDB);
+      window.opens = 0;
+      indexedDB.open = (...args) => ++opens < 3 ? {} : open(...args);
+      const set = window.setTimeout;
+      window.setTimeout = (fn, delay, ...args) => {
+        if (delay !== 4000) return set(fn, delay, ...args);
+        window.expireOpen = () => fn(...args);
+      };
+    }
+  ` });
+  const button = () => read(`new Promise(resolve => {
+    const check = () => document.getElementById("boot-r").checkVisibility() ? resolve() : requestAnimationFrame(check);
+    check();
+  })`);
+  await open(390, "/join#" + s);
+  await button();
+  assert.equal(await read("opens"), 1);
+  await read("window.expireOpen?.()");
+  assert.equal(await read("opens"), 2, "a second open even while waiting for the core");
+  await read("expireOpen()");
+  await tap("#boot-r");
+  await button();
+  assert.deepEqual([pages, downloads, calls], [1, 2, []]);
+  assert.deepEqual(await read(`[opens, location.hash, document.getElementById("app").inert,
+    document.getElementById("boot-et").innerText, document.getElementById("boot-clear").hidden]`),
+    [2, "", true, shellWords.en.inviteHere, true]);
+  await tap("#boot-r");
+  await chatReady(read, frame);
+  assert.deepEqual([pages, downloads, await read("opens")], [1, 2, 3]);
+  assert.deepEqual(calls, [["/api/v1/join-links/lookup", { lookup_key_b64: lookup }]]);
+  assert(await read('!!document.querySelector("#chat-dialog[open]")'));
+});
+
 test("a second click cannot clear an unreadable store under the new warning", { timeout: 30000 }, async t => {
   const { open, read, key, frame, cdp } = await browser(t, ({ url }, res) => {
     const type = url === "/" ? "text/html" : url.endsWith(".css") ? "text/css" :
