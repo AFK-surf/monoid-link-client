@@ -29,13 +29,13 @@ const copy = {
   added: ["{}加入", "{}加入", "Added {}", "{}に追加", "{}에 추가"],
   removing: ["正在移出…", "正在移出…", "Removing…", "取り外しています…", "내보내는 중…"],
   failed: ["还没移出", "還沒移出", "Not removed yet", "まだ外せていません", "아직 내보내지 못했어요"],
-  ask: ["移出那台{}？", "移出那台{}？", "Remove that {}?", "その{}を外しますか？", "해당 {} 내보낼까요?"],
+  ask: ["移出那{}？", "移出那{}？", "Remove that {}?", "その{}を外しますか？", "해당 {} 내보낼까요?"],
   detail: [
-    "移出后，那台{}马上就不能再收发消息了。已经看过的消息收不回。",
-    "移出後，那台{}馬上就不能再收發訊息了。已經看過的訊息收不回。",
-    "That {} will stop sending and receiving messages immediately. You can’t take back messages already seen there.",
-    "その{}ではすぐにメッセージを送受信できなくなります。すでに読まれたメッセージは取り消せません。",
-    "해당 기기에서는 즉시 메시지를 주고받을 수 없게 됩니다. 이미 본 메시지는 되돌릴 수 없어요.",
+    "移出后，那{}马上就不能再收发消息了。已经看过的消息收不回。那{}上还没人用过的邀请链接会换新，发过的要重发。",
+    "移出後，那{}馬上就不能再收發訊息了。已經看過的訊息收不回。那{}上還沒人用過的邀請連結會換新，發過的要重發。",
+    "That {} will stop sending and receiving messages immediately. You can’t take back messages already seen there. Unused invitation links on that {} will change. Resend any you’ve shared.",
+    "その{}ではすぐにメッセージを送受信できなくなります。すでに読まれたメッセージは取り消せません。その{}にある未使用の招待リンクは新しくなるため、すでに送ったものは送り直してください。",
+    "해당 {}에서는 즉시 메시지를 주고받을 수 없게 됩니다. 이미 본 메시지는 되돌릴 수 없어요. 해당 {}에 있는 미사용 초대 링크가 바뀌니 이미 보낸 링크는 다시 보내 주세요.",
   ],
 };
 
@@ -120,11 +120,13 @@ export function showDevices({ body, lang, words, rows, back, remove, clicks }) {
   function confirm(item) {
     asking = item;
     scroll = dialog.scrollTop;
-    const kind = word(item.kind).toLowerCase();
+    const phone = item.kind === "phone";
+    const unit = lang === "zh" || lang === "zh-TW" ? (phone ? "部" : "台") : "";
+    const kind = unit + word(item.kind).toLowerCase();
     dialog.className = "unlink";
-    title.textContent = word("ask").replace("{}", lang === "ko" ? kind + (item.kind === "phone" ? "을" : "를") : kind);
+    title.textContent = word("ask").replace("{}", lang === "ko" ? kind + (phone ? "을" : "를") : kind);
     const identity = node("p", [item.name, item.added].filter(Boolean).join("　"), "identity");
-    const detail = node("p", word("detail").replace("{}", kind));
+    const detail = node("p", word("detail").replaceAll("{}", kind));
     const actions = node("div", "", "choices");
     const yes = node("button", words.remove, "danger");
     const cancel = node("button", words.cancel);
@@ -142,7 +144,7 @@ export function showDevices({ body, lang, words, rows, back, remove, clicks }) {
     body.replaceChildren(identity, detail, actions);
     dialog.scrollTop = 0;
     clicks.shown();
-    cancel.focus();
+    cancel.focus({ preventScroll: true });
   }
 
   function list(focus) {
