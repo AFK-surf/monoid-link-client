@@ -249,13 +249,13 @@ test("tapping Close while connecting never answers the next pairing question", a
   }
 });
 
-async function chatPage(phone, assets) {
+async function chatPage(phone, assets, loadPair) {
   const { mountChat } = await import("/chat.mjs");
   const media = window.matchMedia.bind(window);
   window.matchMedia = q => q === "(pointer: coarse)" ? { matches: phone } : media(q);
   const sent = [];
   const chat = mountChat({
-    root: document.getElementById("app"), composer: document.getElementById("ime"), lang: "zh", assets,
+    root: document.getElementById("app"), composer: document.getElementById("ime"), lang: "zh", assets, loadPair,
     send: cmd => { sent.push(cmd); return true; }, copy() { throw Error("unexpected copy"); },
   });
   const say = (t, ...a) => chat.receive({ t, a });
@@ -298,11 +298,12 @@ async function cancelRefresh(read, tap) {
   assert.match(await read("sheet.innerText"), /页面有新版本/);
   assert.match(await read("sheet.innerText"), /没发/);
   assert.equal(await read("document.activeElement.textContent"), "取消");
-  await tap("#dialog-body .choices button:last-child");
+  assert.equal(await read("sheet.querySelectorAll('#dialog-body button').length"), 1);
+  await tap("#dialog-body button");
   assert.equal(await read("sheet.open"), false);
 }
 
-test("a missing pairing file offers a manual refresh and keeps the draft on cancel", { timeout: 30000 }, async t => {
+test("a missing pairing file keeps the draft and selection without a destructive refresh", { timeout: 30000 }, async t => {
   const { open, read, tap, type } = await browser(t);
   for (const assets of [{ pair: "gone.mjs" }, { pairCss: "gone.css" }, { qr: "gone.wasm" }]) {
     await open(1280);
@@ -333,6 +334,69 @@ test("the refresh warning also covers a draft for a cancelled invitation", async
   await key("Enter", 13);
   assert.equal(await read('document.getElementById("ime").value'), "A draft for Lin");
   assert.deepEqual(await read('sent.filter(c => c.t === "SendMessage")'), []);
+});
+
+test("closing or replacing a pending download sends no pairing commands", async t => {
+  const { open, read, tap, frame } = await browser(t);
+  await open(1280);
+  await read(`window.loading = Promise.withResolvers(); (${chatPage})(false, {}, () => loading.promise)`);
+  await read('say("Pair", "Off"); chat.ready()');
+  const start = () => read('void chat.beginPair({ t: "PairShow", a: [] }, true)');
+  await start();
+  await tap("#dialog-close");
+  await start();
+  await read("chat.opening(); loading.resolve()");
+  await frame();
+  assert.deepEqual(await read('sent.filter(c => c.t.startsWith("Pair"))'), []);
+});
+
+test("removal cancels a download's intent and only a fresh scan dismisses the notice", async t => {
+  const { open, read, frame } = await browser(t);
+  await open(390);
+  await read(`window.loading = Promise.withResolvers(); (${chatPage})(true, {}, () => loading.promise)`);
+  await read('say("Pair", "Off"); chat.ready(true); void chat.beginPair({ t: "PairScan", a: ["first"] })');
+  await read('say("RemovedHere", "Computer"); loading.resolve()');
+  await frame();
+  const sent = () => read('sent.filter(c => c.t === "StartAnew" || c.t.startsWith("Pair"))');
+  assert.deepEqual(await sent(), []);
+  assert(await read('!sheet.open && !!document.querySelector("#removed-here")'));
+  await read('chat.beginPair({ t: "PairScan", a: ["second"] })');
+  assert.deepEqual(await sent(), [{ t: "StartAnew", a: [] }, { t: "PairScan", a: ["second"] }]);
+  assert.equal(await read('document.querySelector("#removed-here")'), null);
+});
+
+test("only the current scan enters pairing after its code is available", async t => {
+  const { open, read, frame } = await browser(t);
+  await open(390);
+  await read(`window.loading = Promise.withResolvers(); (${chatPage})(true, {}, () => loading.promise)`);
+  await read('say("Pair", "Off"); chat.ready(true)');
+  for (const scan of ["first", "second"]) {
+    await read(`void chat.beginPair({ t: "PairScan", a: ["${scan}"] })`);
+  }
+  const commands = () => read('sent.filter(c => c.t.startsWith("Pair"))');
+  await frame();
+  assert.deepEqual(await commands(), []);
+  await read("loading.resolve()");
+  await frame();
+  assert.deepEqual(await commands(), [{ t: "PairScan", a: ["second"] }]);
+});
+
+test("a missing pairing core cannot replace the page while an outgoing message is pending", async t => {
+  const { open, read, tap, type, frame } = await browser(t);
+  await open(1280);
+  await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); })`);
+  await read('say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+  await tap("#ime");
+  await type("A message in flight");
+  await tap("#send");
+  assert.equal(await read("document.getElementById('ime').value"), "");
+  await read('chat.beginPair({ t: "PairShow", a: [] }, true)');
+  await frame();
+  assert.match(await read("sheet.innerText"), /没发/);
+  await tap("#dialog-body button");
+  assert.match(await read('document.getElementById("messages").innerText'), /A message in flight/);
+  assert.deepEqual(await read('sent.filter(c => c.t === "SendMessage").map(c => c.a[2])'), ["A message in flight"]);
+  assert.deepEqual(await read('sent.filter(c => c.t.startsWith("Pair"))'), []);
 });
 
 test("idle preparation skips data savers and scanners, and a failed download can be retried", { timeout: 30000 }, async t => {

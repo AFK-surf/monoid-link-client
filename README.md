@@ -30,7 +30,7 @@ Two `link_runtime` tests need a running relay. Without `MONOID_LINK_LIVE_E2E_JSO
 
 ### Standalone web page
 
-Use Node 24, esbuild 0.25.12, Binaryen 134 and the pinned Pion compiler. Run from the repository root. Set `CHROME` to a Chrome executable for the browser tests if `google-chrome` is unavailable.
+Use Node 24, esbuild 0.25.12, Binaryen 134.a (`wasm-opt` and `wasm-split` in the same directory) and the pinned Pion compiler. Run from the repository root. Set `CHROME` to a Chrome executable for the browser tests if `google-chrome` is unavailable.
 
 ```sh
 node --test --test-concurrency=1 packages/link_web_app/site/*.test.mjs packages/link_web_app/site/tests/*.test.mjs
@@ -38,7 +38,9 @@ node packages/link_web_app/build-dist.mjs --skip-cli
 node --test packages/link_web_app/tests/entry.mjs
 ```
 
-The entry tests use the page Worker and the built files on loopback. Chrome types into the editor while the Wasm response is held back, then checks the draft once the chat is ready. Both `/` and `/join` have a 300 KB budget per language, including the Brotli-compressed HTML, styles, icon, initial script, one language module and core. Set `LINK_WEB_DIST` if you passed a custom `--out` path.
+The entry tests use the page Worker and the built files on loopback. Chrome types into the editor while the Wasm response is held back, then checks the draft once the chat is ready. Both `/` and `/join` have a 300 KB budget per language, including all idle downloads. Set `LINK_WEB_DIST` if you passed a custom `--out` path.
+
+The chat core runs on its own. Only showing or scanning a code loads the matching `link_web_pair.wasm`. The two modules share memory and a function table. Keep `packages/link_web_app/pair-functions.txt` restricted to functions that can run only after a pairing command. When updating Pion, review renamed functions and their callers before changing the list. A missing function fails the build.
 
 For a release, omit `--skip-cli` so the builder downloads and checks the installers' binaries. The Worker serves the resulting `packages/link_web_app/dist` directory. The first script removes the invitation fragment before fetching the core and the localized module. A draft can be typed before WebAssembly finishes loading. The standalone page needs no separate Invar checkout or browser host. To roll back, redeploy the complete earlier build or rebuild its original commit. The previous page can read the existing encrypted store.
 

@@ -34,7 +34,7 @@ function invitation(text) {
   } catch { return false; }
 }
 
-export function mountChat({ root, composer, lang, send, copy: writeClipboard, armClipboardPromise, cancelCopies,
+export function mountChat({ root, composer, lang, send, loadPair, copy: writeClipboard, armClipboardPromise, cancelCopies,
   assets = {}, joining = false, safari = false }) {
   const w = chatWords(lang);
   const byId = id => root.querySelector("#" + id);
@@ -782,11 +782,12 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
 
   function closePanel(cancel = false) {
     state.devicePage = null;
-    const stop = cancel && state.pair && state.pair.t !== "Phone";
+    const stop = cancel && state.pair && state.pair.t !== "Phone" && state.pair.t !== "Loading";
     // Closing a modal opened while typing can put the caret back at zero.
     const selection = state.pair && composer.value &&
       [composer.selectionStart, composer.selectionEnd, composer.selectionDirection];
     state.pair = null;
+    state.pairEntry = null;
     dialog.removeAttribute("closedby");
     byId("dialog-close").disabled = false;
     if (state.enter) {
@@ -820,15 +821,31 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
 
   function startPair() {
     if (!state.canPair || state.mode !== "ready" || state.pair || state.clearing || state.joining) return;
-    if (!startAnew()) return;
-    if (phone) pairPanel({ t: "Phone" });
-    else command("PairShow");
+    if (phone) {
+      if (startAnew()) pairPanel({ t: "Phone" });
+    } else beginPair({ t: "PairShow", a: [] }, true);
   }
 
-  // Opening /pair, like choosing it in the menu, starts a new pairing.
-  // The removal notice only blocks events from the previous pairing.
-  function beginPair(cmd) {
-    if (!state.clearing && !state.joining) command(cmd.t, ...cmd.a);
+  async function beginPair(cmd, clicked = false) {
+    if (state.mode !== "ready" || state.clearing || state.joining) return;
+    state.pairEntry = clicked ? "menu" : cmd.t;
+    if (!loadPair) return command(cmd.t, ...cmd.a);
+    // The scan stays in this call, never in the dialog or the browser's
+    // history. A closed or replaced dialog must not enter pairing later.
+    const now = state.pair = { t: "Loading" };
+    panel(w.preparing);
+    try {
+      await loadPair();
+    } catch (error) {
+      if (state.pair !== now) return;
+      if (error?.status === 404 || error instanceof WebAssembly.LinkError) return offerRefresh(now);
+      panel(w.bad, answer(w.retry, () => beginPair(cmd, clicked), "primary"));
+      return;
+    }
+    if (state.pair !== now) return;
+    // Only a current pairing can acknowledge a previous removal.
+    now.t = "Starting";
+    if (!command(cmd.t, ...cmd.a) && state.pair === now) closePanel(false);
   }
 
   // Keep each successful load for the lifetime of this page. In particular,
@@ -888,16 +905,32 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     dialog.className = "";
     setText(byId("dialog-title"), state.devicePage ? w.devicesUpdate : w.pairUpdate);
     const dirty = r => r.draft?.[0] || r.unsent.length;
-    const refresh = () => { if (current()) location.reload(); };
-    if (now.edited || composer.value || state.drafts.size || dirty(state.fresh) || [...state.rooms.values()].some(dirty)) {
-      body.replaceChildren(element("p", w.refreshDraft));
-      const cancel = button(w.cancel, now.back || dismiss);
-      const choices = element("div", "", "choices");
-      choices.append(answer(w.refresh, refresh, "danger", cancel), cancel);
-      body.append(choices);
-      clicks.shown();
+    const unsent = occupied() || state.drafts.size || dirty(state.fresh) || [...state.rooms.values()].some(dirty);
+    if (state.devicePage) {
+      const refresh = () => { if (current()) location.reload(); };
+      if (now.edited || unsent) {
+        body.replaceChildren(element("p", w.refreshDraft));
+        const cancel = button(w.cancel, now.back);
+        const choices = element("div", "", "choices");
+        choices.append(answer(w.refresh, refresh, "danger", cancel), cancel);
+        body.append(choices);
+        clicks.shown();
+        cancel.focus();
+      } else body.replaceChildren(button(w.refresh, refresh, "primary"));
+      return;
+    }
+    // Only a click may take a clean page to /pair automatically. A missing
+    // file on /pair itself must not loop. Never put a scan back in the URL.
+    if (unsent) {
+      const cancel = button(w.cancel, dismiss);
+      panel(w.pairUpdate, element("p", w.pairDraft), cancel);
       cancel.focus();
-    } else body.replaceChildren(button(w.refresh, refresh, "primary"));
+    } else if (state.pairEntry === "PairScan") panel(w.pairAgain);
+    else if (state.pairEntry === "menu") location.replace("/pair");
+    else panel(w.pairUpdate, answer(w.refresh, () => {
+      state.pairEntry = "menu";
+      offerRefresh(now);
+    }, "primary"));
   }
 
   async function pairPanel(now) {
