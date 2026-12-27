@@ -997,6 +997,44 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     assert.equal(await read("editor.value"), "draft");
   });
 
+  await t.test("activity dots face each other only for a pair and do not move the names", async () => {
+    const edges = selector => read(`[...document.querySelectorAll("#chat-agents ${selector}")].map(el => {
+      const { left, right } = el.getBoundingClientRect();
+      return [left, right];
+    })`);
+    for (const width of [320, 1280]) {
+      await mount({ width });
+      await resume();
+      await emit("HydrateLink", { ...theirAI, owner: "Maya" });
+      const report = (a, b) => emit("ChatHere", "old", [], [["R", a], ["L", b]]);
+      await report("Listens", "Listens");
+      const [single] = await edges(".online");
+      assert(single[1] < (await edges(".agent-name"))[0][0]);
+
+      await emit("HydrateLink", myAI);
+      const names = await edges(".agent-name");
+      assert(await read(`(() => {
+        const owner = document.querySelector("#chat-agents .agent-name span");
+        return owner.scrollWidth <= owner.clientWidth;
+      })()`), "a short name still fits");
+      const [peer, mine] = await edges(".online");
+      assert(names[0][1] < peer[0] && peer[1] < mine[0] && mine[1] < names[1][0]);
+      for (const [a, b, active] of [
+        ["Away", "Listens", ["我的 AI"]],
+        ["Listens", "Away", ["Maya 的 AI"]],
+        ["Away", "Away", []],
+      ]) {
+        await report(a, b);
+        assert.deepEqual(await dots(), active);
+        assert.deepEqual(await edges(".agent-name"), names);
+      }
+      assert.equal(await speech("#chat-agents .online", "image"), undefined);
+      await emit("HydrateLink", { ...myAI, link_id: "another" });
+      const [first] = await edges(".online");
+      assert(first[1] < (await edges(".agent-name"))[0][0]);
+    }
+  });
+
   await t.test("the two AIs report separately even when presence precedes the roster", async () => {
     for (const width of [320, 1280]) {
       await mount({ width });
