@@ -1,4 +1,4 @@
-// Bundle as a synchronous, external head script. Start both requests in the
+// Bundle as a synchronous, external head script. Start the requests in the
 // same turn, after removing the invitation, without waiting for the DOM.
 import { pickShellLang } from "./locale.mjs";
 import { pairingInApp } from "./language.mjs";
@@ -19,6 +19,14 @@ const script = document.currentScript;
 const assets = script.dataset;
 let request = embedded ? null : fetch(assets.core, { credentials: "same-origin" });
 request?.catch(() => {});
+// A scan or a computer showing a code needs the matching half immediately.
+// An ordinary chat never fetches it here, even when the network is idle.
+let pairing;
+if (!embedded && assets.pairCore && location.pathname === "/pair" &&
+    (pendingHash || !matchMedia("(pointer: coarse)").matches)) {
+  pairing = fetch(assets.pairCore, { signal: AbortSignal.timeout?.(15000) });
+  pairing.catch(() => {});
+}
 
 const lang = pickShellLang(navigator);
 const [htmlLang, opening, title, again] = __LINK_EARLY__[lang];
@@ -59,9 +67,10 @@ async function load() {
   }
   await parsed;
   if (embedded) return page.openElsewhere(lang, /MicroMessenger/i.test(navigator.userAgent));
-  page.mount(pendingHash, request, { ...assets, pair });
+  page.mount(pendingHash, request, { ...assets, pair }, pairing);
   pendingHash = "";
   request = null;
+  pairing = null;
 }
 
 load();

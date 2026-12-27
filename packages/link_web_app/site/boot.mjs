@@ -8,7 +8,7 @@ import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
 // These constants are supplied by build-dist for the selected language only.
-export function mount(pendingHash, request, assets) {
+export function mount(pendingHash, request, assets, pairRequest) {
   const shellLang = __LINK_LANG__;
   document.documentElement.lang = __LINK_SHELL__.htmlLang;
   const copies = clipboard(__LINK_SHELL__.clipboard);
@@ -46,7 +46,7 @@ export function mount(pendingHash, request, assets) {
   let stopped = false;
   let locked = false;
   let linkTimeout;
-  let wire, chat, session;
+  let wire, chat, session, core, pairing;
   let persisted = false;
   const safari = detectOpenedInSafari();
   const allowed = () => !locked && !stopped;
@@ -87,6 +87,7 @@ export function mount(pendingHash, request, assets) {
     stopped = true;
     pendingHash = "";
     pairs = null;
+    core = pairRequest = pairing = null;
     clearTimeout(linkTimeout);
     clearTimeout(idleTimer);
     clock.stop();
@@ -199,6 +200,7 @@ export function mount(pendingHash, request, assets) {
   window.addEventListener("hashchange", () => {
     const hash = consumeLink();
     if (!hash || !allowed()) return;
+    pairs = null;
     if (!askedForHash) {
       pendingHash = hash;
       if (boot.hidden) panel("opening", __LINK_SHELL__.openingLink);
@@ -269,6 +271,34 @@ export function mount(pendingHash, request, assets) {
     }
   }
 
+  // The second instance installs functions into this core's table. Share
+  // an in-flight installation across closing and reopening the dialog.
+  let pairCache = "default";
+  function loadPair() {
+    return pairing ??= installPair().catch(error => {
+      // Even a broken response can already be in the immutable cache.
+      pairCache = "reload";
+      pairing = null;
+      throw error;
+    });
+  }
+
+  async function installPair() {
+    const request = pairRequest ?? fetch(assets.pairCore, {
+      cache: pairCache, signal: AbortSignal.timeout?.(15000),
+    });
+    pairRequest = null;
+    const response = await request;
+    if (!response.ok) throw response;
+    // Even an empty Wasm module would instantiate successfully. Check the
+    // same eight bytes of SHA-256 as build-dist before touching the table.
+    const bytes = await response.arrayBuffer();
+    const digest = new DataView(await crypto.subtle.digest("SHA-256", bytes));
+    const hash = digest.getBigUint64(0).toString(16).padStart(16, "0");
+    if (!assets.pairCore.includes("/" + hash + "/")) throw new Error("Wrong pairing file");
+    if (allowed()) await WebAssembly.instantiate(bytes, { core });
+  }
+
   // Reuse the one request started by the scrubber. Do not clone the response
   // or read the stream twice. A retry gets a fresh request and the same textarea.
   let loading = false;
@@ -310,7 +340,8 @@ export function mount(pendingHash, request, assets) {
       });
       const instance = await WebAssembly.instantiate(module, { web: wire.web });
       if (!allowed()) return;
-      wire.bind(instance.exports);
+      core = instance.exports;
+      wire.bind(core);
     } catch {
       fatal();
     }
@@ -324,7 +355,8 @@ export function mount(pendingHash, request, assets) {
 
   try {
     if (pendingHash) panel("opening", __LINK_SHELL__.openingLink);
-    chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets, joining: !!pendingHash });
+    chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets,
+      loadPair: assets.pairCore ? loadPair : null, joining: !!pendingHash });
     performance.mark("composer-mounted");
     session = openSession({
       post, onTaken, onFailure,

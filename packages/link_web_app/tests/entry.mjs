@@ -12,6 +12,7 @@ import { browser } from "../site/tests/chrome.mjs";
 import worker from "../worker/src/index.ts";
 import { locales } from "../site/locale.mjs";
 import { pairWords } from "../site/pair-words.mjs";
+import { chatWords } from "../site/chat-words.mjs";
 import { shellWords } from "../site/shell-words.mjs";
 import { makeTransport } from "../site/transport.mjs";
 
@@ -96,6 +97,82 @@ test("restoring chats keeps the order and authors without repeating the desktop 
   assert(!events.some(e => e.t === "PeerAccountTypes"));
 });
 
+test("one device can read, queue a message and reopen the same chat with just the main module", async () => {
+  const core = await WebAssembly.compile(file(asset(file("index.html").toString(), "link_web_app.wasm")));
+  const state = {
+    value: JSON.stringify({
+      v: 3, user_id: "me", session_token: "offline", session_expires_at_ms: Date.now() + 86400000,
+      channels: [{ channel_id: "a", peer_user_id: "peer", peer_name: "Lin", peer_account_type: "guest" }],
+      messages_kept: 1,
+    }),
+    parts: [JSON.stringify([{
+      channel_id: "a", seq: 1, epoch_id: 1, body: "hello", sent_at_ms: 1000,
+      sender_kind: "human", speaker_role: "peer_human", owner_known: true, owner_name: "Lin",
+    }])],
+  };
+  for (const reopen of [false, true]) {
+    const events = [];
+    const wire = makeTransport((kind, arg) => {
+      if (kind === "store_get") wire.post({ t: "store_get_ok", ...state, others: [] });
+      if (kind === "store_part") state.parts[parseInt(arg, 10)] = arg.slice(arg.indexOf(":") + 1);
+      if (kind === "store_put") state.value = arg.slice(arg.indexOf(":") + 1);
+      if (kind === "boot_take_hash") wire.post({ t: "boot_hash", hash: "", phone: true });
+      if (kind === "ui") events.push(JSON.parse(arg));
+    }, () => true, { lang: "en", onError: assert.fail });
+    const web = { ...wire.web, ml_web_origin: () => 0, ml_web_http_open: () => 1, ml_web_ws_open: () => 1 };
+    wire.bind((await WebAssembly.instantiate(core, { web })).exports);
+    assert.equal(events.find(e => e.t === "HydrateMessage").a[0].shown_body, "hello");
+    if (reopen) {
+      assert.equal(events.find(e => e.t === "GoOnWith").a[0], "a");
+    } else {
+      wire.command({ t: "ChatUp", a: ["a"] });
+      wire.command({ t: "SendMessage", a: ["a", "m1", "reply"] });
+    }
+    const pending = events.findLast(e => e.t === "UnsentMessages").a[0];
+    assert.deepEqual(pending.map(m => [m.channel_id, m.req_id, m.shown_body]), [["a", "m1", "reply"]]);
+    wire.close();
+  }
+});
+
+test("the chat starts on its own and uninstalled pairing functions trap", async t => {
+  const html = file("index.html").toString();
+  const core = await WebAssembly.compile(file(asset(html, "link_web_app.wasm")));
+  const pair = await WebAssembly.compile(file(asset(html, "link_web_pair.wasm")));
+  for (const installed of [false, true]) {
+    const states = [];
+    let error, ready = false;
+    const wire = makeTransport((kind, arg) => {
+      if (kind === "store_get") wire.post({ t: "store_get_ok", value: "", parts: [], others: [] });
+      if (kind === "boot_take_hash") wire.post({ t: "boot_hash", hash: "", phone: false, name: "Computer" });
+      if (kind === "ready") ready = true;
+      if (kind === "ui") {
+        const { t, a } = JSON.parse(arg);
+        if (t === "Pair") states.push(a[0]);
+      }
+    }, () => true, { lang: "en", onError: e => { error = e; } });
+    t.after(() => wire.close());
+    const web = { ...wire.web, ml_web_origin: () => 0, ml_web_http_open: () => 1, ml_web_ws_open: () => 1 };
+    const instance = await WebAssembly.instantiate(core, { web });
+    wire.bind(instance.exports);
+    assert(ready);
+    assert.deepEqual(states, ["Off"]);
+    assert.ifError(error);
+    if (installed) {
+      // Another build can have the same table and signatures. Its names must not link.
+      const other = Object.fromEntries(Object.entries(instance.exports).map(([name, value]) =>
+        [name.replace(/^[a-f0-9]{16}\./, "different."), value]));
+      await assert.rejects(WebAssembly.instantiate(pair, { core: other }), WebAssembly.LinkError);
+      await WebAssembly.instantiate(pair, { core: instance.exports });
+    }
+    wire.command({ t: "PairShow", a: [] });
+    if (installed) {
+      wire.command({ t: "PairStop", a: [] });
+      assert.ifError(error);
+      assert.deepEqual(states, ["Off", "Code", "Off"]);
+    } else assert(error instanceof WebAssembly.RuntimeError);
+  }
+});
+
 test("the packaged encoder passes one square of binary cells to the page", async () => {
   const wasm = asset(file("index.html").toString(), "link_web_qr.wasm");
   const input = new TextEncoder().encode("https://monoid.link/pair#" + "0".repeat(43));
@@ -171,9 +248,10 @@ for (const [page, route, width, retry] of [
     const modules = locales.map(lang => asset(html, "boot-" + lang + ".mjs"));
     const dialogs = locales.map(lang => asset(html, "pair-" + lang + ".mjs"));
     const pairing = ["pair.css", "link_web_qr.wasm"].map(name => asset(html, name));
+    const pair = asset(html, "link_web_pair.wasm");
     const devices = ["devices.mjs", "devices.css"].map(name => asset(html, name));
     const sizes = new Map();
-    for (const url of [...common, icon, ...modules, ...dialogs, ...pairing, ...devices]) {
+    for (const url of [...common, icon, ...modules, ...dialogs, ...pairing, pair, ...devices]) {
       const encoded = file(url + ".br");
       assert(brotliDecompressSync(encoded).equals(file(url)), "Stale compressed file for " + url);
       sizes.set(url, encoded.length);
@@ -233,8 +311,7 @@ for (const [page, route, width, retry] of [
     if (retry) expected.push(core);
     assert.deepEqual(requests.filter(url => url !== icon).sort(), expected.sort());
 
-    // Keep an old tab open through an update. Once idle, even a complete
-    // outage cannot prevent it from rendering a code with this release.
+    // The idle callback may prepare the dialog but never the second core.
     if (width === 1280) {
       const files = [dialogs[modules.indexOf(loaded[0])], ...pairing];
       await read(`new Promise(resolve => {
@@ -245,15 +322,27 @@ for (const [page, route, width, retry] of [
       await read("window.idlePair()");
       assert(!requests.some(url => devices.includes(url)), "the device list loads only on demand");
       assert.deepEqual(requests.filter(url => files.includes(url)).sort(), files.sort());
+      assert(!requests.includes(pair));
       await cdp("Network.enable");
       await cdp("Network.setBlockedURLs", { urls: ["*/assets/*"] });
       await tap("#brand");
       await tap("#dialog-body button:nth-of-type(3)");
       await read(`new Promise(resolve => {
+        const check = () => document.querySelector("#dialog-body button.primary") ? resolve() : requestAnimationFrame(check);
+        check();
+      })`);
+      assert.equal(await read("document.getElementById('ime').value"), "K");
+      await cdp("Network.setBlockedURLs", { urls: [] });
+      await read("document.querySelector('#dialog-body button.primary').click()");
+      await read(`new Promise(resolve => {
         const check = () => document.querySelector(".pair-code canvas") ? resolve() : requestAnimationFrame(check);
         check();
       })`);
       assert.deepEqual(requests.filter(url => files.includes(url)).sort(), files);
+      assert.equal(requests.filter(url => url === pair).length, 1);
+      assert(!requests.some(url => devices.includes(url)), "showing a code does not open the device list");
+      await tap("#dialog-close");
+      assert.equal(await read("document.getElementById('ime').value"), "K");
     }
   });
 }
@@ -304,6 +393,126 @@ for (const scan of [false, true]) {
   });
 }
 
+test("the chat starts while a pairing download is pending and retry replaces a bad cached copy", { timeout: 30000 }, async t => {
+  const html = file("index.html").toString();
+  const pair = asset(html, "link_web_pair.wasm");
+  const files = new Set(["/index.html", ...assets(html)]);
+  const hold = Promise.withResolvers();
+  let attempts = 0;
+  const { open, read, frame } = await browser(t, async (req, res) => {
+    if (req.url === pair && ++attempts <= 2) {
+      if (attempts === 1) await hold.promise;
+      // The second response is valid Wasm but installs no pairing functions.
+      const bad = attempts === 1 ? "bad copy" : Buffer.from("0061736d01000000", "hex");
+      return res.writeHead(200, {
+        "Content-Type": "application/wasm", "Cache-Control": "public, max-age=31536000, immutable",
+      }).end(bad);
+    }
+    if (req.url !== "/pair" && !files.has(req.url)) return res.writeHead(503).end();
+    return serveRelease(req, res, files);
+  });
+  try {
+    await open(1280, "/pair");
+    await chatReady(read, frame);
+    assert.equal(attempts, 1);
+    assert(!await read("!!document.querySelector('.pair-code canvas')"));
+  } finally {
+    hold.resolve();
+  }
+  const result = () => read(`new Promise(resolve => {
+    const check = () => {
+      const el = document.querySelector("#dialog-body button.primary, .pair-code canvas");
+      if (!document.getElementById("boot").hidden) resolve("chat stopped");
+      else if (el) resolve(el.tagName);
+      else requestAnimationFrame(check);
+    };
+    check();
+  })`);
+  for (const n of [1, 2]) {
+    assert.equal(await result(), "BUTTON");
+    assert.equal(attempts, n);
+    await read("document.querySelector('#dialog-body button.primary').click()");
+  }
+  assert.equal(await result(), "CANVAS");
+  assert.equal(attempts, 3);
+});
+
+test("a missing pairing core protects drafts, reopens a clean page and never saves a scan", { timeout: 30000 }, async t => {
+  const html = file("index.html").toString();
+  const pair = asset(html, "link_web_pair.wasm");
+  const core = asset(html, "link_web_app.wasm");
+  const files = new Set(["/index.html", ...assets(html)]);
+  const requests = [];
+  const { open, read, cdp, tap, type, frame, navigation } = await browser(t, (req, res) => {
+    requests.push(req.url);
+    if (req.url === pair) return res.writeHead(404, { "Cache-Control": "no-store" }).end();
+    return serveRelease(req, res, files);
+  });
+  const until = condition => read(`new Promise(resolve => {
+    const check = () => (${condition}) ? resolve() : requestAnimationFrame(check);
+    check();
+  })`);
+  const words = chatWords("en");
+  await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "en" });
+  await open(1280);
+  await chatReady(read, frame);
+  await tap("#ime");
+  await type("Keep this draft");
+  await tap("#brand");
+  await tap("#dialog-body button:nth-of-type(3)");
+  await until("document.querySelector('#dialog-body p')");
+  assert.equal(await read("document.querySelector('#dialog-body p').innerText"), words.pairDraft);
+  await tap("#dialog-body button");
+  assert.equal(await read("document.getElementById('ime').value"), "Keep this draft");
+  assert(!requests.includes("/pair"));
+
+  // A stale document can follow a clean /pair URL once. The replacement
+  // must not enter a reload loop if the asset is still absent.
+  await open(1280);
+  await chatReady(read, frame);
+  await tap("#brand");
+  const moved = navigation("Page.loadEventFired");
+  await Promise.all([moved, read("document.querySelector('#dialog-body button:nth-of-type(3)').click()")]);
+  await chatReady(read, frame);
+  await until("document.querySelector('#dialog-body button.primary')");
+  assert.equal(requests.filter(path => path === "/pair").length, 1);
+  assert.equal(await read("document.querySelector('#dialog-title').innerText"), words.pairUpdate);
+
+  const scan = "test-scan-" + "0".repeat(33);
+  await cdp("Network.enable");
+  await cdp("Network.setCacheDisabled", { cacheDisabled: true });
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  requests.length = 0;
+  await open(390, "/pair#" + scan);
+  await chatReady(read, frame);
+  await until("document.getElementById('dialog-title').innerText === " + JSON.stringify(words.pairAgain));
+  assert.equal(requests.filter(path => path === core).length, 1);
+  assert.equal(requests.filter(path => path === pair).length, 1);
+  assert(!requests.some(path => path.includes(scan)));
+  assert(await read(`(async () => {
+    const contains = value => JSON.stringify(value, (_, v) =>
+      v instanceof ArrayBuffer || ArrayBuffer.isView(v) ? new TextDecoder().decode(v) : v
+    ).includes(${JSON.stringify(scan)});
+    if (location.hash || contains([location.href, history.state, localStorage, sessionStorage])) return false;
+    const fetch = req => new Promise((ok, fail) => {
+      req.onsuccess = () => ok(req.result);
+      req.onerror = () => fail(req.error);
+    });
+    const databases = await indexedDB.databases();
+    for (const { name } of databases) {
+      if (contains(name)) return false;
+      const db = await fetch(indexedDB.open(name));
+      try {
+        for (const store of db.objectStoreNames) {
+          if (contains(store)) return false;
+          const records = db.transaction(store).objectStore(store);
+          if (contains(await Promise.all([fetch(records.getAllKeys()), fetch(records.getAll())]))) return false;
+        }
+      } finally { db.close(); }
+    }
+    return databases.length > 0;
+  })()`));
+});
 
 test("the built invitation waits for a tap, then accepts typing before guest creation finishes", { timeout: 30000 }, async t => {
   // The fictional join_link in protocol_vectors.json has a frozen v1 card.
@@ -349,6 +558,7 @@ test("the built invitation waits for a tap, then accepts typing before guest cre
     assert.deepEqual(calls, ["POST /api/v1/join-links/lookup", "POST /api/v1/auth/guest"]);
     const core = asset(html, "link_web_app.wasm");
     assert.equal(requests.filter(path => path === core).length, 1);
+    assert(!requests.includes(asset(html, "link_web_pair.wasm")));
     assert(!requests.some(path => path.includes(s) || path.includes(lookup)));
   } finally {
     hold.resolve();

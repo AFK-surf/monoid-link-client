@@ -147,5 +147,5 @@ export async function browser(t, serve) {
     }
   }
   const type = text => cdp("Input.insertText", { text });
-  return { cdp, open, back, read, frame, tap, key, type };
+  return { cdp, open, back, read, frame, tap, key, type, navigation };
 }

@@ -2,7 +2,7 @@
 //
 // Pinned external tool versions (fails loudly on any mismatch; never silently falls back):
 //   - Node.js major: 24  (zlib.brotliCompressSync output can vary across Node/Brotli versions)
-//   - binaryen (`wasm-opt`): 134.0.0  (`wasm-opt --version` must match `^wasm-opt version 134\b`)
+//   - Binaryen 134 (`wasm-opt` and `wasm-split` in the same directory)
 //   - esbuild: 0.25.12  (`esbuild --version` must equal `0.25.12`)
 //   - pionc: built from the repo's pinned toolchain commit
 //
@@ -20,7 +20,7 @@
 //   --esbuild PATH     Override `esbuild` binary (env: `ESBUILD` or `INVAR_ESBUILD`,
 //                      else `<pkg>/node_modules/.bin/esbuild`, `<repo>/node_modules/.bin/esbuild`,
 //                      `~/.cache/invar-component-tools/esbuild/node_modules/.bin/esbuild`, PATH).
-//   --skip-wasm-opt    Dev only: skip `wasm-opt`.
+//   --skip-wasm-opt    Dev only: build a single unoptimized chat module.
 //   --skip-minify-js   Dev only: skip `esbuild --minify`.
 //   --skip-precompress Dev only: skip brotli-11 `.br` sidecar generation.
 //   --skip-cli         Dev only: leave the command line out (it is downloaded).
@@ -53,6 +53,7 @@ const PINNED_BINARYEN_VERSION = "134.0.0";
 const PINNED_BINARYEN_MAJOR = "134";
 const PINNED_ESBUILD_VERSION = "0.25.12";
 const CORE = "link_web_app.wasm";
+const PAIR = "link_web_pair.wasm";
 const UI_FILES = [
   "boot.css", "favicon.svg", "wipe-hash.js",
   "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css",
@@ -62,9 +63,7 @@ const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
 // Served under their own names. An `install.*` puts the command line of `cli.json` on a computer: it must name the same one.
 const SITE_FILES = ["_headers", "install.ps1", "install.sh"];
 const CLI_RELEASES = "https://github.com/AFK-surf/monoid/releases/download/monoid-link-cli-v";
-const WASM_OPT_FLAGS = [
-  "-Oz",
-  "--converge",
+const WASM_FEATURES = [
   "--enable-bulk-memory",
   "--enable-sign-ext",
   "--enable-nontrapping-float-to-int",
@@ -268,14 +267,45 @@ try {
   fs.mkdirSync(stageDir, { recursive: true });
 
   const wasmOpt = args["skip-wasm-opt"] ? null : resolveWasmOpt();
+  const wasmSplit = wasmOpt && path.join(path.dirname(wasmOpt), "wasm-split");
   if (wasmOpt) {
-    const version = execFileSync(wasmOpt, ["--version"], { encoding: "utf8" }).trim();
-    if (!new RegExp(`^wasm-opt version ${PINNED_BINARYEN_MAJOR}\\b`).test(version)) {
-      throw new Error(`Unexpected wasm-opt version "${version}"; expected binaryen@${PINNED_BINARYEN_VERSION} (major ${PINNED_BINARYEN_MAJOR}).`);
+    for (const [name, bin] of [["wasm-opt", wasmOpt], ["wasm-split", wasmSplit]]) {
+      const version = execFileSync(bin, ["--version"], { encoding: "utf8" }).trim();
+      if (!new RegExp(`^${name} version ${PINNED_BINARYEN_MAJOR}\\b`).test(version)) {
+        throw new Error(`Unexpected ${name} version "${version}"; expected binaryen@${PINNED_BINARYEN_VERSION}.`);
+      }
+      console.log(`${name.replace("-", "_")}_version=${version}`);
     }
-    console.log(`wasm_opt_version=${version}`);
   } else {
     console.warn("WARNING: --skip-wasm-opt set; output wasm is unoptimized (dev only)");
+  }
+
+  // Only functions reached through a pairing command may leave the core.
+  // Use the checked-in names, never a profile or the order of the functions.
+  function splitPair(named, flags) {
+    const list = path.join(here, "pair-functions.txt");
+    const names = fs.readFileSync(list, "utf8");
+    const symbols = execFileSync(wasmOpt, [named, ...WASM_FEATURES, "-q", "--print-function-map"], { encoding: "utf8" });
+    const available = new Set(symbols.trim().split("\n").map(line => line.slice(line.indexOf(":") + 1)));
+    for (const name of names.trim().split(/\r?\n/)) {
+      if (!available.delete(name)) throw new Error("Missing or repeated pairing function: " + name);
+    }
+
+    // Both halves share the same memory and function table. Give their
+    // imports and exports matching names so a different build cannot link.
+    const prefix = shortHash(Buffer.concat([fs.readFileSync(named), Buffer.from(names)])) + ".";
+    execFileSync(wasmSplit, [named, ...WASM_FEATURES, "--split-funcs", "@" + list,
+      "--no-placeholders", "--strip-debug", "--import-namespace", "core", "--export-prefix", prefix,
+      "-o1", path.join(tmpDir, CORE), "-o2", path.join(tmpDir, PAIR)], { stdio: "inherit" });
+    for (const part of [CORE, PAIR]) {
+      execFileSync(wasmOpt, [path.join(tmpDir, part), ...WASM_FEATURES, "-Oz", ...flags, "-o", path.join(stageDir, part)],
+        { stdio: "inherit" });
+    }
+    const pairing = new WebAssembly.Module(fs.readFileSync(path.join(stageDir, PAIR)));
+    const imports = WebAssembly.Module.imports(pairing);
+    if (imports.some(i => i.module !== "core") || !imports.some(i => i.name.startsWith(prefix))) {
+      throw new Error("Pairing must import from its own chat core only");
+    }
   }
 
   // The release manifest records the commit. Embedding it in the module
@@ -283,13 +313,19 @@ try {
   function buildWasm(name, allowed, ...extraFlags) {
     const raw = path.join(tmpDir, name + ".unopt.wasm");
     const final = path.join(stageDir, name + ".wasm");
+    const split = wasmOpt && name + ".wasm" === CORE;
     execFileSync(
       pionc,
-      ["build", "--release", "--locked", "--target", "wasm32", "--no-provenance", "--no-wasm-opt", "--wasm-plugin", "-p", name, "-o", raw],
+      ["build", "--release", "--locked", "--target", "wasm32", "--no-provenance", "--no-wasm-opt", "--wasm-plugin",
+        ...(split ? ["--wasm-names"] : []), "-p", name, "-o", raw],
       { cwd: repoRoot, stdio: "inherit" },
     );
-    if (wasmOpt) execFileSync(wasmOpt, [...WASM_OPT_FLAGS, ...extraFlags, raw, "-o", final], { stdio: "inherit" });
-    else fs.copyFileSync(raw, final);
+    if (wasmOpt) {
+      const output = split ? path.join(tmpDir, "named.wasm") : final;
+      execFileSync(wasmOpt, ["-Oz", "--converge", ...WASM_FEATURES, ...extraFlags,
+        ...(split ? ["-g"] : []), raw, "-o", output], { stdio: "inherit" });
+      if (split) splitPair(output, extraFlags);
+    } else fs.copyFileSync(raw, final);
     const module = new WebAssembly.Module(fs.readFileSync(final));
     const unexpected = WebAssembly.Module.imports(module).filter(i =>
       i.module !== "web" || i.kind !== "function" || !allowed.test(i.name));
@@ -340,7 +376,7 @@ try {
   // The page pins one consistent set of assets. A new core, stylesheet
   // or translation must not evict unchanged modules from the browser cache.
   const urls = {};
-  const assets = [CORE, ...UI_FILES].map(name => {
+  const assets = [CORE, ...(wasmOpt ? [PAIR] : []), ...UI_FILES].map(name => {
     const src = path.join(stageDir, name);
     const hash = shortHash(fs.readFileSync(src));
     const rel = `assets/${hash}/${name}`;
@@ -368,7 +404,8 @@ try {
   // Data attributes carry URLs without starting speculative downloads.
   const modules = locales.flatMap(lang => ["boot", "pair"].map(name =>
     `data-${name}-${lang.toLowerCase()}="${urls[name + "-" + lang + ".mjs"]}"`));
-  const pairing = `data-pair-css="${urls["pair.css"]}" data-qr="${urls["link_web_qr.wasm"]}"`;
+  const pairing = `data-pair-css="${urls["pair.css"]}" data-qr="${urls["link_web_qr.wasm"]}"` +
+    (wasmOpt ? ` data-pair-core="${urls[PAIR]}"` : "");
   const devices = `data-devices="${urls["devices.mjs"]}" data-devices-css="${urls["devices.css"]}"`;
   const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${modules.join(" ")}>`;
   const html = layout

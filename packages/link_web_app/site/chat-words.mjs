@@ -7,7 +7,9 @@ export function chatWords(lang) {
   const index = locales.indexOf(lang);
   const tr = (...words) => words[index] ?? words[2];
   return {
-    pairUpdate: tr("页面有新版本，刷新一下再扫", "頁面有新版本，重新整理後再掃", "A new version is available. Refresh the page and scan again.", "新しいバージョンがあります。ページを再読み込みしてからスキャンしてください。", "새 버전이 있어요. 페이지를 새로고침한 다음 다시 스캔하세요."),
+    pairUpdate: tr("页面有新版本", "頁面有新版本", "A new version is available", "新しいバージョンがあります", "새 버전이 있어요"),
+    pairDraft: tr("还有没发出的内容，处理好再扫码。", "還有沒送出的內容，處理好再掃碼。", "You have unsent messages or drafts. Finish with them before scanning again.", "未送信の内容があります。確認してからもう一度スキャンしてください。", "아직 보내지 않은 내용이 있어요. 확인한 후 다시 스캔하세요."),
+    pairAgain: tr("页面已更新，请再扫一次码", "頁面已更新，請再掃一次碼", "The page has changed. Scan the code again.", "ページが更新されました。もう一度コードをスキャンしてください。", "페이지가 업데이트됐어요. 코드를 다시 스캔하세요."),
     refreshDraft: tr("刷新会丢掉没发的消息和没保存的修改。", "重新整理會丟失未送出的訊息和未儲存的修改。", "Refreshing discards unsent messages and unsaved changes.", "再読み込みすると未送信のメッセージと未保存の変更が消えます。", "새로고침하면 보내지 않은 메시지와 저장하지 않은 변경 사항이 사라져요."),
     refresh: tr("刷新", "重新整理", "Refresh", "再読み込み", "새로고침"),
     devicesUpdate: tr("页面有新版本，刷新后再看设备", "頁面有新版本，重新整理後再查看裝置", "Refresh the page to see your devices.", "再読み込みして端末を表示してください。", "기기를 보려면 새로고침하세요."),
