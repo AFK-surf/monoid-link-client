@@ -35,35 +35,42 @@ document.documentElement.lang = htmlLang;
 const pair = script.getAttribute("data-pair-" + lang);
 const source = embedded ? pair : script.getAttribute("data-boot-" + lang);
 const parsed = new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
-async function load(attempt = 0) {
-  // Register before awaiting the language module, including on manual retry.
-  // An invitation hides the editor and would otherwise leave a blank page.
-  if (pendingHash) parsed.then(() => {
-    document.getElementById("boot-et").textContent = opening;
-    document.getElementById("boot").hidden = false;
-  });
-  let page;
-  try {
-    page = await import(attempt ? source + "?retry=" + attempt : source);
-  } catch {
-    // A module load failure may be cached for this document. Keep both the
-    // pending invitation and anything already typed across a manual retry.
+let attempt = 0, pending = 0;
+async function load(id) {
+  // Start loading before the editor exists. An import reports no progress,
+  // so the timer below only offers another try.
+  pending++;
+  const loading = import(id ? source + "?retry=" + id : source).catch(() => null);
+  const timer = setTimeout(offer, 8000);
+  await parsed;
+  const panel = document.getElementById("boot");
+  const heading = document.getElementById("boot-et");
+  const retry = document.getElementById("boot-r");
+  panel.hidden = !pendingHash;
+  heading.textContent = pendingHash ? opening : "";
+  retry.hidden = true;
+  panel.className = "";
+
+  async function offer() {
     await parsed;
-    const panel = document.getElementById("boot");
-    const retry = document.getElementById("boot-r");
-    document.getElementById("boot-et").textContent = title;
+    // Only the latest attempt can offer a retry while any import is
+    // pending. Report a load error only when all of them have failed.
+    if (attempt < 0 || (pending && id !== attempt)) return;
+    if (!pending) heading.textContent = title;
     panel.className = "err retry";
     panel.hidden = retry.hidden = false;
     retry.textContent = again;
-    retry.onclick = () => {
-      retry.onclick = null;
-      panel.className = "";
-      panel.hidden = retry.hidden = true;
-      load(attempt + 1);
-    };
-    return;
+    retry.onclick = () => load(++attempt);
   }
-  await parsed;
+
+  const page = await loading;
+  clearTimeout(timer);
+  pending--;
+  if (!page) return offer();
+  // The first successful download takes the link and the editor.
+  if (attempt < 0) return;
+  attempt = -1;
+  retry.onclick = null;
   if (embedded) return page.openElsewhere(lang, /MicroMessenger/i.test(navigator.userAgent));
   page.mount(pendingHash, request, { ...assets, pair }, pairing, controller);
   pendingHash = "";
@@ -71,4 +78,4 @@ async function load(attempt = 0) {
   pairing = null;
 }
 
-load();
+load(0);

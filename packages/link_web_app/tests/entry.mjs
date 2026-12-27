@@ -1035,6 +1035,115 @@ test("an invitation gives feedback before either chat download finishes", { time
   assert.equal(requests.filter(path => path.endsWith(".wasm")).length, 1);
 });
 
+// Hold just the language module. Its imports cannot report byte progress or
+// be cancelled. Both responses may eventually run, in either order.
+for (const [path, scenario, attempts, first] of [
+  ["/", "retry", 2, 1],
+  ["/join", "original", 2, 0],
+  ["/pair", "no click", 1, 0],
+  ["/join", "after two errors", 3, 2],
+]) {
+  test(path + " opens once when a slow startup script arrives (" + scenario + ")", { timeout: 30000 }, async t => {
+    const html = file("index.html").toString();
+    const files = new Set(["/index.html", "/join.html", ...assets(html)]);
+    const script = asset(html, "boot-en.mjs");
+    const core = asset(html, "link_web_app.wasm");
+    const { s, lookup } = JSON.parse(readFileSync(new URL("../../../vectors/protocol_vectors.json", import.meta.url))).join_link;
+    const card = readFileSync(new URL("join-card-v2.b64", import.meta.url), "utf8").trim();
+    const gates = Array.from({ length: attempts }, () => Promise.withResolvers());
+    const received = gates.map(() => Promise.withResolvers());
+    const scripts = [], calls = [];
+    let cores = 0, pages = 0;
+    const { open, read, tap, type, frame, cdp } = await browser(t, async (req, res) => {
+      if (req.url === core) cores++;
+      if (req.url === path) pages++;
+      if (req.url.startsWith(script)) {
+        const n = scripts.push(req.url) - 1;
+        if (!gates[n]) return res.writeHead(500).end();
+        received[n].resolve();
+        if (await gates[n].promise === 503) return res.writeHead(503).end();
+      }
+      if (!req.url.startsWith("/api/")) return serveRelease(req, res, files);
+      calls.push([req.url, await json(req)]);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ state: "open", card_b64: card, inviter_account_type: "guest" }));
+    });
+    await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "en" });
+    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+      const set = window.setTimeout;
+      window.setTimeout = (fn, delay, ...args) => {
+        if (delay !== 8000 || window.expireScript) return set(fn, delay, ...args);
+        window.expireScript = () => fn(...args);
+      };
+    ` });
+    try {
+      await open(390, path === "/join" ? "/join#" + s : path === "/pair" ? "/pair#unused" : "/");
+      await received[0].promise;
+      const editor = 'document.getElementById("ime")';
+      const hidden = 'document.getElementById("boot-r").hidden';
+      assert.equal(await read("location.hash"), "");
+      assert(await read(hidden));
+      if (path === "/") {
+        await tap("#ime");
+        await type("first draft");
+        await read(editor + '.setSelectionRange(1, 5, "backward")');
+      }
+      const bottom = await read(editor + ".getBoundingClientRect().bottom");
+      await read("window.expireScript?.()");
+      assert(!await read(hidden), "offer an in-page retry after eight seconds without the script");
+      assert.equal(await read(editor + ".getBoundingClientRect().bottom"), bottom);
+      assert.equal(await read('document.getElementById("boot-r").innerText'), shellWords.en.reload);
+      assert.equal(await read('document.getElementById("boot-et").innerText'),
+        path === "/" ? "" : shellWords.en.openingLink);
+      if (path !== "/") assert(!await read(editor + ".checkVisibility({ visibilityProperty: true })"));
+      assert.deepEqual(scripts, [script]);
+      if (attempts > 1) {
+        await tap("#boot-r");
+        await received[1].promise;
+        assert(await read(hidden));
+        assert.deepEqual(scripts, [script, script + "?retry=1"]);
+      }
+      if (attempts === 3) {
+        // A failed retry still leaves the original download a chance.
+        for (const n of [1, 0]) {
+          gates[n].resolve(503);
+          await read(`import(${JSON.stringify(scripts[n])}).catch(() => true)`);
+          await frame();
+          assert(!await read(hidden));
+          assert.equal(await read('document.getElementById("boot-et").innerText'),
+            n ? shellWords.en.openingLink : shellWords.en.loadErrTitle);
+        }
+        await tap("#boot-r");
+        await received[2].promise;
+        assert.equal(scripts[2], script + "?retry=2");
+      }
+      gates[first].resolve();
+      await chatReady(read, frame);
+      if (scripts.length === 2) {
+        gates[1 - first].resolve();
+        // Wait for the losing module too, using this document's module map.
+        await read(`import(${JSON.stringify(scripts[1 - first])}).then(() => true)`);
+        await frame();
+      }
+      assert.equal(await read('performance.getEntriesByName("composer-mounted").length'), 1);
+      assert.equal(await read('performance.getEntriesByName("chat-ready").length'), 1);
+      assert.deepEqual(await read('[document.getElementById("boot").hidden, location.hash]'), [true, ""]);
+      assert.equal(pages, 1);
+      assert.equal(cores, 1);
+      assert.equal(scripts.length, attempts);
+      assert.deepEqual(calls, path === "/join" ? [["/api/v1/join-links/lookup", { lookup_key_b64: lookup }]] : []);
+      if (path === "/") {
+        assert.deepEqual(await read(`(box => [box.value, box.selectionStart, box.selectionEnd,
+          box.selectionDirection])(${editor})`), ["first draft", 1, 5, "backward"]);
+      } else {
+        assert(await read('!!document.querySelector("#chat-dialog[open]")'));
+      }
+    } finally {
+      for (const gate of gates) gate.resolve();
+    }
+  });
+}
+
 test("a second device waits for the invitation and an idle turn before loading the rest of the core", { timeout: 30000 }, async t => {
   const html = file("join.html").toString();
   const files = new Set(["/join.html", ...assets(html)]);
