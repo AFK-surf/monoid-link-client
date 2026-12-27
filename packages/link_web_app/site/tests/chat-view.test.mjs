@@ -4,6 +4,128 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { myAI, theirAI, channel, chat } from "./chat-harness.mjs";
 
+test("a message keeps its side while sending, with failures still available in the transcript", async t => {
+  const { mount, resume, emit, say, tap, type, enter, commands, run, read, frame } = await chat(t);
+  await mount({ width: 1280 });
+  await resume();
+  await say("1", 0, true);
+  await type("Tuesday");
+  await enter();
+  const [[, request]] = await commands("SendMessage");
+  const side = async () => {
+    await frame();
+    return read(`[...document.querySelectorAll(".msg-right .msg-bubble")].map(b => {
+      const r = b.getBoundingClientRect();
+      return [b.innerText, Math.round(r.x), Math.round(r.y)];
+    })`);
+  };
+  const sending = await side();
+  assert.deepEqual(sending.map(r => r[0]), ["Tuesday"]);
+  assert.equal(await read('document.querySelectorAll(".msg-center .msg-bubble").length'), 0);
+  assert(await read('!!document.querySelector(".msg-center .msg-linked .msg-mark")'));
+  const at_ms = await read("String(Date.now())");
+  const stamp = () => read('document.querySelector(".msg-center .msg-row:last-child time")?.textContent');
+  assert(await stamp(), "reserve the time after a long break");
+  await emit("UnsentMessages", [{ channel_id: "old", req_id: request, shown_body: "Tuesday", at_ms,
+    state: { t: "Sending", a: [], text: "Sending" }, can_retry: false, can_discard: false }]);
+  assert.deepEqual(await side(), sending);
+  const before = await stamp();
+  assert(before);
+  await tap("#split");
+  assert.deepEqual(await side(), []);
+  assert.equal(await read('document.querySelector(".msg-center .msg-bubble").innerText'), "Tuesday");
+  await tap("#split");
+  assert.deepEqual(await side(), sending);
+  await run(`
+    chat.receive({ t: "HydrateMessage", previous: -1, position: 1, a: [{
+      channel_id: "old", seq: "2", row: "0", note: { t: "Said" }, author: "Lin",
+      shown_body: "Tuesday", agent: false, mine: true, sent_at_ms: "${at_ms}",
+    }] });
+    chat.receive({ t: "MessageSendResult", a: [${JSON.stringify(request)}, "old", true, false, ""] });
+  `);
+  assert.deepEqual(await side(), sending);
+  assert.equal(await stamp(), before);
+  await type("at noon");
+  await enter();
+  const [, next] = (await commands("SendMessage")).at(-1);
+  assert.deepEqual((await side()).map(r => r[0]), ["Tuesday", "at noon"]);
+  await emit("MessageSendResult", next, "old", false, false, "offline");
+  assert.deepEqual(await side(), sending);
+  assert.equal(await read('document.querySelector(".msg-center .msg-status").innerText'), "offline");
+  await tap(".msg-center .msg-actions button:last-child");
+  assert.deepEqual((await side()).map(r => r[0]), ["Tuesday", "at noon"]);
+});
+
+test("a private send keeps its label and opens in place while sending", async t => {
+  const { mount, resume, emit, say, tap, type, enter, commands, run, read, frame, speech } = await chat(t);
+  await mount();
+  await resume();
+  await emit("HydrateLink", myAI);
+  await emit("TakesAsides", "old", ["L"]);
+  await say("1", 0, true);
+  await tap("#audience");
+  await type("only my AI");
+  await enter();
+  const [[channel_id, req_id, shown_body]] = await commands("TellMyAi");
+  await frame();
+  const side = ".msg-right .msg-private";
+  const mark = ".msg-center .msg-private .msg-mark";
+  assert.match((await speech(side + " .msg-jump"))[0], /只有你的 AI 看得到.*only my AI/);
+  const item = { channel_id, req_id, shown_body, alone: true, at_ms: String(Date.now()),
+    state: { t: "Sending", a: [], text: "发送中" }, can_retry: false, can_discard: false };
+  await run('document.querySelector(".msg-right .msg-jump").focus()');
+  await emit("UnsentMessages", [item]);
+  assert(await read('document.activeElement.matches(".msg-right .msg-jump")'));
+  assert.equal((await speech(mark))[1], "发送中");
+  assert.equal((await speech(side + " .msg-jump"))[1], "发送中");
+  await run('document.querySelector(".msg-sending").getAnimations().forEach(a => a.finish())');
+  assert.match(await read('document.querySelector(".msg-mark").innerText'), /私下[\s\S]*发送中/);
+  await tap(mark);
+  await frame();
+  assert.equal(await read('document.querySelector(".msg-center .msg-picked .msg-bubble").innerText'), shown_body);
+  await emit("UnsentMessages", [{ ...item, can_retry: true, can_discard: true, state: { t: "NotSent", text: "offline" } }]);
+  assert.equal(await read('document.querySelectorAll(".msg-right .msg-bubble").length'), 0);
+  assert.equal(await read('document.querySelector(".msg-center .msg-private .msg-status").innerText'), "offline");
+  assert.deepEqual(await commands("SendMessage"), []);
+});
+
+test("the side follows only active sends through a pause, a resize and a delivery", async t => {
+  const { mount, resume, emit, say, run, read, frame, cdp } = await chat(t);
+  await mount();
+  await resume();
+  await say("1", 0, true);
+  const a = { channel_id: "old", req_id: "a", shown_body: "Tuesday", at_ms: "600",
+    state: { t: "Sending", a: [], text: "Sending" }, can_retry: false, can_discard: false };
+  const b = { ...a, req_id: "b", shown_body: "at noon", at_ms: "700" };
+  const side = () => read('[...document.querySelectorAll(".msg-right .msg-words")].map(s => s.innerText)');
+  const resize = async width => {
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height: 820, mobile: false, deviceScaleFactor: 2 });
+    await frame();
+    await frame();
+  };
+  await emit("UnsentMessages", [a, b]);
+  assert.deepEqual(await side(), ["Tuesday", "at noon"]);
+  await resize(960);
+  assert.deepEqual(await side(), []);
+  assert.equal(await read('document.querySelectorAll(".msg-center .msg-bubble").length'), 2);
+  await resize(1280);
+  assert.deepEqual(await side(), ["Tuesday", "at noon"]);
+  await emit("UnsentMessages", [{ ...a, state: { t: "WaitsForNet", text: "offline" }, can_discard: true }, b]);
+  assert.deepEqual(await side(), ["at noon"]);
+  assert.equal(await read('document.querySelector(".msg-center .msg-status").innerText'), "offline");
+  await emit("UnsentMessages", [a, b]);
+  await run(`
+    chat.receive({ t: "HydrateMessage", previous: -1, position: 1, a: [{
+      channel_id: "old", seq: "2", row: "0", note: { t: "Said" }, author: "Lin",
+      shown_body: "Tuesday", agent: false, mine: true, sent_at_ms: "800",
+    }] });
+    chat.receive({ t: "MessageSendResult", a: ["a", "old", true, false, ""] });
+  `);
+  assert.deepEqual(await side(), ["Tuesday", "at noon"]);
+  await emit("UnsentMessages", []);
+  assert.deepEqual(await side(), ["Tuesday"]);
+});
+
 test("unfolding a phone keeps following wrapped replies until the reader scrolls up", async t => {
   const { mount, run, emit, read, frame, cdp } = await chat(t);
   const resize = async (width, height) => {
