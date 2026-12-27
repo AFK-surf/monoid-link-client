@@ -9,6 +9,10 @@
 ///| What the server can do is to give an older one, written with the same head. Whoever reads one puts it together with what
 ///| they have, where the later word counts: an older one takes nothing away.
 ///|
+///| Where the person can come back with a passkey (`vault`) it is sealed to the backup key on their chain as well. A device that
+///| comes back that way has that key for a moment, and reads what the others said last: as it was written before the entry that
+///| put this one on the chain, which is the one time that a record of another head than the last counts for anything.
+///|
 ///| Whichever of them writes one passes on in it what the others said. So what each of them says there has a signature of its own
 ///| (`sign_own_place`), which goes with it as it is: none of them can say anything as another one.
 ///|
@@ -17,8 +21,10 @@
 import "crypto"
 import "hpke"
 
-///| How many devices one is sealed to at most.
+///| How many devices one is sealed to at most. (The backup key is one more, and takes no device's place.)
 pub let own_state_to_most : Int = 16
+///| Who the backup key is among those that read one: no device has this id.
+pub let own_state_backup_id : String = "00000000-0000-0000-0000-000000000000"
 ///| As long as the server takes one to be, sealed.
 pub let own_state_len_most : Int = 65536
 
@@ -53,13 +59,13 @@ fn own_state_signed(about : Bytes, sealed : Bytes) -> Bytes {
   concat2(about, crypto::sha256(sealed))
 }
 
-///| How long what is said in one may be that so many devices are to read.
+///| How long what is said in one may be that so many are to read.
 pub fn own_state_room(to : Int) -> Int {
   let steps = (own_state_len_most - 2 - to * own_state_box_len - 24 - 16) / own_state_step
   if steps < 1 { 0 } else { steps * own_state_step - 1 }
 }
 
-///| How many random bytes one takes that so many devices are to read.
+///| How many random bytes one takes that so many are to read.
 pub fn own_state_random_len(to : Int) -> Int {
   56 + to * hpke::xwing_encap_seed_len
 }
@@ -73,8 +79,9 @@ pub fn own_state_readers(chain : PersonChainState) -> Array[(String, Bytes)] {
   out
 }
 
-///| `words`, as the `seq`th of the person of `chain`, by their device `writer_id`. `random` is fresh each time
-///| (`own_state_random_len` of `own_state_readers`), and the caller's to wipe.
+///| `words`, as the `seq`th of the person of `chain`, by their device `writer_id`. `backup`: for the backup key on the chain as
+///| well. `random` is fresh each time (`own_state_random_len` of as many as `own_state_readers`, and one more for the backup key),
+///| and the caller's to wipe.
 pub fn seal_own_state(
   words : Bytes,
   seq : Int64,
@@ -82,14 +89,19 @@ pub fn seal_own_state(
   writer_id : String,
   sk_device_sign : Bytes,
   random : Bytes,
+  backup~ : Bool = false,
 ) -> Result[OwnStateRecord, CoreError] {
   let to = own_state_readers(chain)
-  let n = to.length()
-  if n == 0 || n > own_state_to_most {
+  if to.length() == 0 {
     return Err(CoreError::InvalidLength("an own state is read by 1 to 16 devices"))
   }
+  if backup {
+    if box_suite_of(chain.pk_backup_box)? != suite_id_v2 { return Err(CoreError::InvalidInput("a backup key of an earlier version")) }
+    to.push((own_state_backup_id, chain.pk_backup_box))
+  }
+  let n = to.length()
   if random.length() != own_state_random_len(n) {
-    return Err(CoreError::InvalidLength("an own state takes 56 random bytes, and 64 for each device"))
+    return Err(CoreError::InvalidLength("an own state takes 56 random bytes, and 64 for each that reads it"))
   }
   let about = own_state_about(chain.root_id, writer_id, seq, chain.head_seq, chain.head_hash)?
   let mut key = random.slice(0, 32)
@@ -141,9 +153,31 @@ fn own_state_sealed(words : Bytes, about : Bytes, to : Array[(String, Bytes)], k
   }
 }
 
-///| What `record` says to `own_id`, a device of the person of `chain`. It is taken for theirs only where the chain is as it was
-///| when it was written, the one that wrote it is among their devices, and it was signed by that one. That is looked at before
-///| anything is opened. (`InvalidChainState`: their chain moved since. Whoever finds that writes it anew.)
+///| Where in `sealed` the box for `id` is, if there is one, and where what is said begins.
+fn own_state_box_of(sealed : Bytes, id : Bytes) -> Result[(Option[Int], Int), CoreError] {
+  if sealed.length() < 2 { return Err(CoreError::InvalidLength("an own state cut short")) }
+  if sealed[0].to_int() != own_state_form { return Err(CoreError::UnknownKind("an own state in a form of a later version")) }
+  let n = sealed[1].to_int()
+  let body = 2 + n * own_state_box_len
+  if n == 0 || n > own_state_to_most + 1 || sealed.length() < body + 24 + 16 {
+    return Err(CoreError::InvalidLength("an own state cut short"))
+  }
+  for i in 0..<n {
+    let at = 2 + i * own_state_box_len
+    if sealed.slice(at, at + 16) == id { return Ok((Some(at), body)) }
+  }
+  Ok((None, body))
+}
+
+///| Whether it is for the backup key as well. (A page from before there was that leaves it out. This says nothing of who wrote it.)
+pub fn OwnStateRecord::for_backup(self : OwnStateRecord) -> Bool {
+  own_state_box_of(self.sealed, Bytes::new(16)) is Ok((Some(_), _))
+}
+
+///| What `record` says to `own_id`, a device of the person of `chain` (or `own_state_backup_id`, with the key that is on it). It is
+///| taken for theirs only where the chain is as it was when it was written, the one that wrote it is among their devices, and it
+///| was signed by that one. That is looked at before anything is opened. (`InvalidChainState`: their chain moved since. Whoever
+///| finds that writes it anew.)
 pub fn open_own_state(record : OwnStateRecord, chain : PersonChainState, own_id : String, own_sk_box : Bytes) -> Result[Bytes, CoreError] {
   if record.head_seq != chain.head_seq || !ct_bytes_eq(record.head_hash, chain.head_hash) {
     return Err(CoreError::InvalidChainState("an own state written with another head"))
@@ -157,30 +191,22 @@ pub fn open_own_state(record : OwnStateRecord, chain : PersonChainState, own_id 
     return Err(CoreError::InvalidSignature("an own state"))
   }
   let sealed = record.sealed
-  if sealed.length() < 2 { return Err(CoreError::InvalidLength("an own state cut short")) }
-  if sealed[0].to_int() != own_state_form { return Err(CoreError::UnknownKind("an own state in a form of a later version")) }
-  let n = sealed[1].to_int()
-  let body = 2 + n * own_state_box_len
-  if n == 0 || n > own_state_to_most || sealed.length() < body + 24 + 16 {
-    return Err(CoreError::InvalidLength("an own state cut short"))
-  }
   let id = match uuid_to_bytes(own_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
-  for i in 0..<n {
-    let at = 2 + i * own_state_box_len
-    if sealed.slice(at, at + 16) != id { continue }
-    let enc = sealed.slice(at + 16, at + 16 + hpke::xwing_enc_len)
-    let rx = match hpke::setup_recipient(hpke_suite_v2()?, enc, own_sk_box, concat2(about, id)) {
-      Ok(v) => v
-      Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
-    }
-    let opened = rx.open(Bytes::new(0), sealed.slice(at + own_state_box_len - 48, at + own_state_box_len))
-    rx.wipe()
-    let mut key = match opened { Ok(k) => k; Err(_) => return Err(CoreError::DecryptFailed) }
-    let pt = crypto::xchacha20_poly1305_open(key, sealed.slice(body, body + 24), about, sealed.slice(body + 24, sealed.length()))
-    wipe_bytes(mut key)
-    return match pt { Ok(words) => Ok(words); Err(_) => Err(CoreError::DecryptFailed) }
+  let (at, body) = match own_state_box_of(sealed, id)? {
+    (Some(at), body) => (at, body)
+    (None, _) => return Err(CoreError::DecryptFailed)
   }
-  Err(CoreError::DecryptFailed)
+  let enc = sealed.slice(at + 16, at + 16 + hpke::xwing_enc_len)
+  let rx = match hpke::setup_recipient(hpke_suite_v2()?, enc, own_sk_box, concat2(about, id)) {
+    Ok(v) => v
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  let opened = rx.open(Bytes::new(0), sealed.slice(at + own_state_box_len - 48, at + own_state_box_len))
+  rx.wipe()
+  let mut key = match opened { Ok(k) => k; Err(_) => return Err(CoreError::DecryptFailed) }
+  let pt = crypto::xchacha20_poly1305_open(key, sealed.slice(body, body + 24), about, sealed.slice(body + 24, sealed.length()))
+  wipe_bytes(mut key)
+  match pt { Ok(words) => Ok(words); Err(_) => Err(CoreError::DecryptFailed) }
 }
 
 // ---- What each of them says in it ----

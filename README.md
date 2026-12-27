@@ -16,6 +16,7 @@ Client libraries, native keystore bridge, UI packages, and deterministic protoco
 - `vectors/protocol_vectors.json` — Deterministic fictional test vectors for protocol version 1.1 (`suite_id = 1`; those of suite 2 are in `packages/link_core/suite2_test.pion`). `link_runtime` tests its `join_link`, `join_text`, `join_name`, `shown_names` and `message_text`.
 - `vectors/device_pair_vectors.json` — One whole meeting of two devices, each of which gives the other its chats (`packages/link_core/src/device_pair.pion`), byte for byte. `link_runtime` holds it again with `link_core`; `vectors/device_pair.test.mjs` works it out with Node's own primitives alone.
 - `vectors/agent_invite_vectors.json` — The short invite of an AI (`packages/link_core/src/agent_invite.pion`), its keys and two cards sealed for whoever holds it. `link_runtime` comes to the same bytes with `link_core`, `vectors/agent_invite.test.mjs` with Node alone.
+- `vectors/vault_vectors.json` — What comes of a passkey, and what the server keeps for whoever has it (`packages/link_core/src/vault.pion`). `link_runtime` comes to the same bytes with `link_core`, `vectors/vault.test.mjs` with Node alone.
 
 ## Build and Test
 
