@@ -1,0 +1,662 @@
+/// Something done to the names of a drive that is not there for good before it settled.
+enum Turn {
+  Is(String, ImmBytes)
+  Gone(String)
+  Put(String, String, ImmBytes)
+}
+
+/// The files of an app in a test, with all that can befall them: a step that fails, an app that is stopped in the middle, and
+/// a device that loses its power, with only some of what did not settle there after that.
+struct Drive {
+  /// As they are for whoever looks now, and as they are for good.
+  mut now : Map[String, ImmBytes]
+  mut good : Map[String, ImmBytes]
+  since : Array[Turn]
+  /// How many steps were done, the one that fails (-1: none), and whether nothing goes on after that one.
+  mut steps : Int
+  mut fails_at : Int
+  mut stops : Bool
+  /// A file that is there and cannot be read (".": not even what is there).
+  mut blocked : String
+  /// Nothing settles, though all else can be done.
+  mut loose : Bool
+}
+
+fn Drive::new() -> Drive { Drive::{ now: Map::new(), good: Map::new(), since: [], steps: 0, fails_at: -1, stops: false, blocked: "", loose: false } }
+
+/// The same one, all of it there for good, on which the step `fails_at` from now fails.
+fn Drive::again(self : Drive, fails_at~ : Int = -1, stops~ : Bool = false) -> Drive {
+  Drive::{ now: self.now.copy(), good: self.now.copy(), since: [], steps: 0, fails_at: fails_at, stops: stops, blocked: "", loose: false }
+}
+
+fn Drive::step(self : Drive) -> Bool {
+  let n = self.steps
+  self.steps = n + 1
+  !(self.fails_at >= 0 && (n == self.fails_at || (self.stops && n > self.fails_at)))
+}
+
+fn turned(names : Map[String, ImmBytes], t : Turn) -> Unit {
+  match t {
+    Turn::Is(name, data) => names.set(name, data)
+    Turn::Gone(name) => names.remove(name)
+    Turn::Put(from, to, data) => {
+      names.remove(from)
+      names.set(to, data)
+    }
+  }
+}
+
+fn Drive::turns(self : Drive, t : Turn) -> Unit {
+  turned(self.now, t)
+  self.since.push(t)
+}
+
+/// What is there after the power was lost, if of what did not settle only this came to be: bit `n` is the `n`th of it.
+fn Drive::after(self : Drive, came : Int) -> Drive {
+  let names = self.good.copy()
+  for i in 0..<self.since.length() { if ((came >> i) & 1) == 1 { turned(names, self.since[i]) } }
+  Drive::{ now: names, good: names.copy(), since: [], steps: 0, fails_at: -1, stops: false, blocked: "", loose: false }
+}
+
+/// The same one as it is now, with what did not settle yet: whoever had it is stopped, and the device goes on.
+fn Drive::goes_on(self : Drive, fails_at~ : Int = -1) -> Drive {
+  Drive::{ now: self.now.copy(), good: self.good.copy(), since: self.since.copy(), steps: 0, fails_at: fails_at, stops: true, blocked: "", loose: false }
+}
+
+/// All that can be there if whoever has it is stopped now. The power is lost right then, or the next app opens what is there, and the
+/// power is lost at any step of that, or after it. `sees` has what is there then, twice: as it is, and what an app reads there.
+fn Drive::stops_now(self : Drive, vault : Vault, sees : (Drive, Vault, String) -> Unit) -> Unit {
+  let lost = fn(d : Drive, v : Vault) -> Unit {
+    debug_assert(d.since.length() < 12, "too many to try")
+    for came in 0..<(1 << d.since.length()) { sees(d.after(came), v.again(), d.after(came).says(keys=v.again().keys())) }
+  }
+  lost(self, vault)
+  let mut at = 0
+  while true {
+    let d = self.goes_on(fails_at=at)
+    let v = vault.again()
+    let _ = d.safe(7000, keys=v.keys()).open()
+    lost(d, v)
+    // (it came to its end before that step)
+    if d.steps <= at { return () }
+    at = at + 1
+  }
+}
+
+/// The file `name`, which is there.
+fn Drive::file(self : Drive, name : String) -> Bytes { match self.now.get(name) { Some(b) => b.to_bytes(); None => panic("no " + name) } }
+
+fn Drive::names(self : Drive) -> Array[String] {
+  let all = self.now.keys()
+  all.sort()
+  all
+}
+
+fn Drive::disk(self : Drive) -> Disk {
+  let failed : Result[Unit, String] = Err("no more")
+  Disk::{
+    names: fn() -> Result[Array[String], String] { if self.blocked == "." { Err("no more") } else { Ok(self.now.keys()) } },
+    read: fn(name : String) -> Result[Option[Bytes], String] {
+      if name == self.blocked { return Err("busy") }
+      Ok(match self.now.get(name) { Some(b) => Some(b.to_bytes()); None => None })
+    },
+    head: fn(name : String, n : Int) -> Result[Option[Bytes], String] {
+      if name == self.blocked { return Err("busy") }
+      Ok(match self.now.get(name) { Some(b) => Some(b.to_bytes().slice(0, if b.length() < n { b.length() } else { n })); None => None })
+    },
+    write: fn(name : String, data : Bytes) -> Result[Unit, String] {
+      if !self.step() {
+        // (half of it is there, as far as it came, unless nothing went on before that)
+        if self.steps - 1 == self.fails_at { self.turns(Turn::Is(name, data.slice(0, data.length() / 2).to_imm())) }
+        return failed
+      }
+      self.turns(Turn::Is(name, data.to_imm()))
+      Ok(())
+    },
+    put: fn(from : String, to : String) -> Result[Unit, String] {
+      if !self.step() { return failed }
+      match self.now.get(from) {
+        Some(data) => {
+          self.turns(Turn::Put(from, to, data))
+          if self.blocked == from { self.blocked = to }
+          Ok(())
+        }
+        None => Err("no " + from)
+      }
+    },
+    remove: fn(name : String) -> Result[Unit, String] {
+      if !self.step() { return failed }
+      if self.now.get(name) is Some(_) { self.turns(Turn::Gone(name)) }
+      Ok(())
+    },
+    settle: fn() -> Result[Unit, String] {
+      if !self.step() || self.loose { return failed }
+      self.good = self.now.copy()
+      self.since.clear()
+      Ok(())
+    },
+  }
+}
+
+/// Random bytes nobody has twice, the same ones in every run.
+fn counted(from : Int) -> (Int) -> Result[Bytes, String] {
+  let mut n = from
+  fn(len : Int) -> Result[Bytes, String] {
+    n = n + 1
+    let b = Bytes::new(len)
+    for i in 0..<len { b[i] = ((n * 31 + i * 7 + (n >> 8)) & 255).to_byte() }
+    if len >= 4 {
+      b[0] = (n & 255).to_byte()
+      b[1] = ((n >> 8) & 255).to_byte()
+    }
+    Ok(b)
+  }
+}
+
+/// A key that lies in its own file.
+fn in_file() -> Keys { KeyIn::File.keys(counted(0)) }
+
+/// The system's store in a test.
+struct Vault {
+  has : Map[String, ImmBytes]
+  /// Nothing can be done with it.
+  mut shut : Bool
+}
+
+fn Vault::new() -> Vault { Vault::{ has: Map::new(), shut: false } }
+
+fn Vault::again(self : Vault) -> Vault { Vault::{ has: self.has.copy(), shut: false } }
+
+fn Vault::keys(self : Vault) -> Keys {
+  Keys::{
+    wrap: fn(slot : Bytes, key : Bytes) -> Result[Bytes, String] {
+      if self.shut { return Err("shut") }
+      self.has.set(hex(slot), key.to_imm())
+      Ok("kept".to_bytes())
+    },
+    unwrap: fn(slot : Bytes, _blob : Bytes) -> Result[Bytes, Unread] {
+      if self.shut { return Err(Unread::Later) }
+      match self.has.get(hex(slot)) { Some(k) => Ok(k.to_bytes()); None => Err(Unread::KeyGone) }
+    },
+    forget: fn(slot : Bytes) -> Result[Unit, String] {
+      if self.shut { return Err("shut") }
+      self.has.remove(hex(slot))
+      Ok(())
+    },
+  }
+}
+
+fn Drive::safe(self : Drive, from : Int, keys~ : Keys = in_file()) -> Safe { Safe::new(self.disk(), keys, counted(from)) }
+
+fn said(all : ImmArray[Kept]) -> String {
+  let sb = StringBuilder::new()
+  for one in all { sb.write_string("\{one.at}:\{one.state}[\{one.parts.to_array().join("|")}] ") }
+  sb.to_string()
+}
+
+/// What a new app reads there.
+fn Drive::says(self : Drive, keys~ : Keys = in_file()) -> String {
+  match self.safe(9000, keys~).open() {
+    Ok(all) => said(all)
+    Err(Unread::Later) => "later"
+    Err(Unread::Blocked) => "blocked"
+    Err(Unread::KeyGone) => "no key"
+    Err(Unread::Newer) => "newer"
+    Err(Unread::Damaged) => "damaged"
+  }
+}
+
+fn has(at : Int, count : Int, state : String, parts : Array[(Int, String)]) -> Write {
+  Write::{ at: at, count: count, state: Some(state), parts: parts.to_imm() }
+}
+
+fn gone(at : Int) -> Write { Write::{ at: at, count: 0, state: None, parts: [] } }
+
+fn kept(r : Result[Unit, String]) -> Unit { match r { Ok(_) => (); Err(e) => panic(e) } }
+
+test "what is kept is read again by the next app, and nothing of it can be read on the disk" {
+  let d = Drive::new()
+  let s = d.safe(1)
+  debug_assert(s.open() is Ok(all) && all.length() == 0, "no chats yet")
+  kept(s.keep([has(0, 2, "{\"me\":\"Lin 林\"}", [(0, "first"), (1, "second\nline")]), has(3, 0, "{\"me\":\"Maya\"}", [])]))
+  let first = "0:{\"me\":\"Lin 林\"}[first|second\nline] 3:{\"me\":\"Maya\"}[] "
+  debug_assert(d.says() == first, d.says())
+  for name in d.names() {
+    let raw = d.file(name).to_string()
+    for word in ["Lin", "Maya", "first", "second", "people", "\"me\""] { debug_assert(!raw.contains(word), "\{word} in \{name}") }
+  }
+  debug_assert(d.names().length() == 4, d.names().join(" "))
+
+  // Only what changed is written, by an app that read it, too.
+  let next = d.safe(100)
+  debug_assert(next.open() is Ok(all) && said(all) == first, "read again")
+  let before = d.steps
+  kept(next.keep([has(0, 3, "{later}", [(1, "changed"), (2, "third")])]))
+  debug_assert(d.says() == "0:{later}[first|changed|third] 3:{\"me\":\"Maya\"}[] ", d.says())
+  // (two parts, what names them, their names, the last step and again the names, and the part nobody names any more)
+  debug_assert(d.steps - before == 7, "\{d.steps - before}")
+  kept(next.keep([has(0, 1, "{less}", []), gone(3)]))
+  debug_assert(d.says() == "0:{less}[first] " && d.names().length() == 3, d.says() + d.names().join(" "))
+  // As often as it is kept, no more files are there.
+  for i in 0..<20 { kept(next.keep([has(0, 1, "{\{i}}", [(0, "said \{i}")])])) }
+  debug_assert(d.says() == "0:{19}[said 19] " && d.names().length() == 3, d.names().join(" "))
+}
+
+test "wherever it is stopped, and whatever of it came to the disk, what is there is what was kept before or all of the new" {
+  let start = Drive::new()
+  let mut store = Vault::new()
+  // (0: nothing is there yet, and a key is to be made. 1: some of it changes, some goes, some comes)
+  let tries : Array[(ImmArray[Write], String)] = [
+    ([has(0, 2, "{a}", [(0, "one"), (1, "two")]), has(1, 1, "{b}", [(0, "theirs")])], "0:{a}[one|two] 1:{b}[theirs] "),
+    ([has(0, 3, "{a, later}", [(1, "two, later"), (2, "three")]), gone(1)], "0:{a, later}[one|two, later|three] "),
+  ]
+  let mut old = ""
+  let mut there = start.again()
+  let mut seen = 0
+  for n, t in tries {
+    let (writes, new) = t
+    let names_from = 500 * (n + 1)
+    let whole_run = there.again()
+    let theirs = store.again()
+    let safe = whole_run.safe(names_from, keys=theirs.keys())
+    let _ = safe.open()
+    let opened = whole_run.steps
+    kept(safe.keep(writes))
+    debug_assert(whole_run.says(keys=theirs.keys()) == new, whole_run.says(keys=theirs.keys()))
+    for at in opened..<whole_run.steps {
+      let d = there.again(fails_at=at, stops=true)
+      let v = store.again()
+      let app = d.safe(names_from, keys=v.keys())
+      let _ = app.open()
+      let done = app.keep(writes).is_ok()
+      d.stops_now(v, fn(after : Drive, vault : Vault, now : String) -> Unit {
+        debug_assert(now == old || now == new, "step \{at}: \{now}")
+        debug_assert(!done || now == new, "it was said to be kept: step \{at}: \{now}")
+        seen = seen + 1
+        // The next app goes on from there, and leaves nothing behind that nobody names.
+        let next = after.safe(5000, keys=vault.keys())
+        debug_assert(next.open().is_ok(), "it opens")
+        kept(next.keep([has(0, 1, "{next}", [(0, "goes on")])]))
+        debug_assert(after.says(keys=vault.keys()).starts_with("0:{next}[goes on] "), after.says(keys=vault.keys()))
+        let more = if now == old && old.contains("1:") { 1 } else if now == new && new.contains("1:") { 1 } else { 0 }
+        debug_assert(after.names().length() == 3 + more, "step \{at}: " + after.names().join(" "))
+        debug_assert(vault.has.length() == 1, "step \{at}: \{vault.has.length()} keys")
+      })
+    }
+    there = whole_run.again()
+    store = theirs
+    old = new
+  }
+  debug_assert(seen > 200, "\{seen}")
+}
+
+test "a step that fails takes nothing away, and the next time it is kept" {
+  let start = Drive::new()
+  let s = start.safe(1)
+  let _ = s.open()
+  kept(s.keep([has(0, 2, "{a}", [(0, "one"), (1, "two")])]))
+  let old = start.says()
+  let writes : ImmArray[Write] = [has(0, 3, "{b}", [(1, "two, later"), (2, "three")])]
+  let new = "0:{b}[one|two, later|three] "
+  let mut refused = 0
+  for at in 0..<7 {
+    let d = start.again(fails_at=at)
+    let app = d.safe(500)
+    debug_assert(app.open().is_ok(), "it reads")
+    let how = app.keep(writes)
+    if how.is_err() { refused = refused + 1 }
+    debug_assert(how.is_err() || d.says() == new, "said to be kept: \{at}")
+    debug_assert(d.says() == old || d.says() == new, "step \{at}: " + d.says())
+    // (told again with the next write, as the keeper does)
+    kept(app.keep(writes))
+    debug_assert(d.says() == new, "step \{at}: " + d.says())
+    // (what was left once goes with the next app)
+    debug_assert(d.safe(900).open().is_ok() && d.names().length() == 5, "step \{at}: " + d.names().join(" "))
+  }
+  // (that a file nobody needs any more does not go is no reason to say that it was not kept)
+  debug_assert(refused == 6, "\{refused}")
+}
+
+test "nobody's part is read in the place of another one, and a changed file does not open" {
+  let d = Drive::new()
+  let s = d.safe(1)
+  let _ = s.open()
+  kept(s.keep([has(0, 2, "{a}", [(0, "one"), (1, "two")])]))
+  let parts : Array[String] = []
+  for n in d.names() { if n.length() == 32 { parts.push(n) } }
+  let swapped = d.again()
+  swapped.now.set(parts[0], d.file(parts[1]).to_imm())
+  debug_assert(swapped.says() == "damaged", swapped.says())
+  for name in d.names() {
+    let raw = d.file(name)
+    for i in 0..<raw.length() {
+      let other = d.again()
+      let b = d.file(name)
+      b[i] = (b[i].to_int() ^ 1).to_byte()
+      other.now.set(name, b.to_imm())
+      debug_assert(other.says() == "damaged" || other.says() == "newer", "byte \{i} of \{name}: \{other.says()}")
+      // (that it cannot be read is no reason to touch it)
+      debug_assert(other.now.get(name) == Some(b.to_imm()) && other.steps == 0, "it is left as it is")
+    }
+    let short = d.again()
+    short.now.set(name, raw.slice(0, raw.length() - 1).to_imm())
+    debug_assert(short.says() == "damaged", "\{name}, without its end: \{short.says()}")
+  }
+  let lost = d.again()
+  lost.now.remove(parts[0])
+  debug_assert(lost.says() == "damaged", "a part is gone")
+}
+
+test "while the key cannot be had nothing is touched, and nothing is kept in its place" {
+  let d = Drive::new()
+  let s = d.safe(1)
+  let _ = s.open()
+  kept(s.keep([has(0, 1, "{a}", [(0, "one")])]))
+  let locked = d.again()
+  let app = locked.safe(50, keys=KeyIn::Locked.keys(counted(0)))
+  debug_assert(app.open() is Err(Unread::Later), "later")
+  debug_assert(app.keep([has(0, 0, "{b}", [])]).is_err() && locked.says() == "0:{a}[one] ", locked.says())
+  // Nor in the place of anything else that was not read, by whoever asks for it.
+  let half = d.again()
+  half.now.set(chats_file, d.file(chats_file).slice(0, 40).to_imm())
+  let hasty = half.safe(60)
+  debug_assert(hasty.keep([has_only("{b}")]).is_err(), "before it is read")
+  debug_assert(hasty.open() is Err(Unread::Damaged) && hasty.keep([has_only("{b}")]).is_err() && half.steps == 0, "and after it could not be")
+
+  let elsewhere = d.again()
+  elsewhere.now.remove(key_file)
+  debug_assert(elsewhere.says() == "no key" && elsewhere.steps == 0, elsewhere.says())
+  let newer = d.again()
+  let raw = d.file(chats_file)
+  raw[mark_len] = 2.to_byte()
+  newer.now.set(chats_file, raw.to_imm())
+  newer.now.remove(key_file)
+  debug_assert(newer.says() == "newer" && newer.steps == 0, newer.says())
+}
+
+test "a file that cannot be read now is not damaged, and it is read once it can be" {
+  let d = Drive::new()
+  let s = d.safe(1)
+  let _ = s.open()
+  kept(s.keep([has(0, 1, "{a}", [(0, "one")])]))
+  let names = d.names()
+  names.push(".")
+  debug_assert(names.length() == 4, names.join(" "))
+  let busy = d.again()
+  for name in names {
+    busy.blocked = name
+    debug_assert(busy.says() == "blocked" && busy.steps == 0, "\{name}: \{busy.says()}")
+  }
+  busy.blocked = ""
+  debug_assert(busy.says() == "0:{a}[one] ", busy.says())
+}
+
+test "cleared, nothing is left, what was copied opens no more, and it starts anew with another key" {
+  let d = Drive::new()
+  let v = Vault::new()
+  let s = d.safe(1, keys=v.keys())
+  let _ = s.open()
+  kept(s.keep([has(0, 2, "{a}", [(0, "one"), (1, "two")])]))
+  let copy = d.again()
+  debug_assert(copy.says(keys=v.keys()) == "0:{a}[one|two] " && v.has.length() == 1, copy.says(keys=v.keys()))
+  kept(s.clear())
+  debug_assert(d.names().length() == 0 && d.says(keys=v.keys()) == "" && v.has.is_empty(), d.names().join(" "))
+  debug_assert(copy.says(keys=v.keys()) == "no key", "a copy of the files is of no use")
+  kept(s.keep([has(0, 1, "{b}", [(0, "anew")])]))
+  debug_assert(d.says(keys=v.keys()) == "0:{b}[anew] ", d.says(keys=v.keys()))
+  // An app that could not read what is there can clear it, too.
+  copy.now.set(chats_file, "nothing of ours".to_bytes().to_imm())
+  let lost = copy.safe(80)
+  debug_assert(lost.open() is Err(Unread::Damaged), "it is damaged")
+  kept(lost.clear())
+  kept(lost.keep([has(0, 0, "{c}", [])]))
+  debug_assert(copy.says() == "0:{c}[] ", copy.says())
+}
+
+test "wherever a clearing is stopped, all of the chats are there, or nothing that opens" {
+  let start = Drive::new()
+  let v = Vault::new()
+  let s = start.safe(1, keys=v.keys())
+  let _ = s.open()
+  kept(s.keep([has(0, 1, "{a}", [(0, "one")])]))
+  let old = "0:{a}[one] "
+  let whole_run = start.again()
+  let sure = whole_run.safe(1, keys=v.again().keys())
+  let _ = sure.open()
+  debug_assert(whole_run.steps == 0, "all is in order")
+  kept(sure.clear())
+  debug_assert(whole_run.steps == 7, "\{whole_run.steps}")
+  let mut seen = 0
+  for at in 0..<whole_run.steps {
+    let half = start.again(fails_at=at, stops=true)
+    let theirs = v.again()
+    let app = half.safe(1, keys=theirs.keys())
+    let _ = app.open()
+    debug_assert(app.clear().is_err(), "step \{at}: it is told")
+    half.stops_now(theirs, fn(after : Drive, vault : Vault, now : String) -> Unit {
+      seen = seen + 1
+      debug_assert(now == old || now == "", "step \{at}: \{now}")
+      // Whoever goes on there has a key of their own, and what was copied before opens no more.
+      let next = after.safe(5000, keys=vault.keys())
+      let _ = next.open()
+      kept(next.keep([has_only("{next}")]))
+      debug_assert(vault.has.length() == 1, "step \{at}: \{vault.has.length()} keys")
+      debug_assert(now == old || start.again().says(keys=vault.keys()) == "no key", "step \{at}: a copy still opens")
+    })
+  }
+  debug_assert(seen > 40, "\{seen}")
+}
+
+fn has_only(state : String) -> Write { Write::{ at: 0, count: 0, state: Some(state), parts: [] } }
+
+test "a key the system's store does not let go of is not used again, and goes with the next try" {
+  let d = Drive::new()
+  let v = Vault::new()
+  let s = d.safe(1, keys=v.keys())
+  let _ = s.open()
+  kept(s.keep([has(0, 1, "{a}", [(0, "one")])]))
+  let copy = d.again()
+  v.shut = true
+  debug_assert(s.clear().is_err(), "they are told")
+  debug_assert(d.names().length() == 1 && is_old_key(d.names()[0]), "it is known which key it is: " + d.names().join(" "))
+  let later = d.again()
+  let theirs = v.again()
+
+  // The same app goes on.
+  debug_assert(s.keep([has_only("{b}")]).is_err(), "nothing is kept without a key")
+  v.shut = false
+  kept(s.keep([has_only("{b}")]))
+  debug_assert(v.has.length() == 2 && d.again().says(keys=v.again().keys()) == "0:{b}[] ", "with another one")
+  kept(s.clear())
+  debug_assert(d.names().length() == 0 && v.has.is_empty(), "and both go")
+  debug_assert(copy.again().says(keys=v.keys()) == "no key", "a copy of the files is of no use")
+
+  // The next one does.
+  theirs.shut = true
+  debug_assert(later.safe(100, keys=theirs.keys()).open() is Ok(all) && all.length() == 0, "there are no chats, whatever the store says")
+  debug_assert(later.names().length() == 1, "it is still known which key it is")
+  theirs.shut = false
+  debug_assert(later.safe(200, keys=theirs.keys()).open().is_ok() && later.names().length() == 0 && theirs.has.is_empty(), "it goes as soon as it can")
+}
+
+test "a key that was left without chats is not used again, and goes, whichever step fails" {
+  let start = Drive::new()
+  let v = Vault::new()
+  let s = start.safe(1, keys=v.keys())
+  let _ = s.open()
+  kept(s.keep([has(0, 1, "{a}", [(0, "one")])]))
+  let copy = start.again()
+  start.now.remove(chats_file)
+  let mut at = 0
+  while true {
+    let d = start.again(fails_at=at)
+    let theirs = v.again()
+    let app = d.safe(100, keys=theirs.keys())
+    debug_assert(app.open() is Ok(all) && all.length() == 0, "step \{at}: there are no chats")
+    if app.keep([has_only("{b}")]).is_err() { kept(app.keep([has_only("{b}")])) }
+    debug_assert(d.says(keys=theirs.keys()) == "0:{b}[] " && d.names().length() == 2, "step \{at}: " + d.names().join(" "))
+    debug_assert(theirs.has.length() == 1 && copy.says(keys=theirs.keys()) == "no key", "step \{at}: \{theirs.has.length()} keys")
+    // (it came to its end before that step)
+    if d.steps <= at { break }
+    at = at + 1
+  }
+  debug_assert(at > 8, "\{at}")
+}
+
+test "which key goes is known, or its file stays till it is" {
+  let d = Drive::new()
+  let v = Vault::new()
+  let s = d.safe(1, keys=v.keys())
+  let _ = s.open()
+  kept(s.keep([has(0, 1, "{a}", [(0, "one")])]))
+  for damaged in [true, false] {
+    let busy = d.again()
+    let theirs = v.again()
+    busy.blocked = key_file
+    if damaged { busy.now.set(chats_file, "nothing of ours".to_bytes().to_imm()) }
+    let app = busy.safe(50, keys=theirs.keys())
+    debug_assert(app.open().is_err(), "it cannot be read")
+    debug_assert(app.clear().is_err() && busy.names().length() == 1, "its file stays, and that is told")
+    debug_assert(theirs.has.length() == (if damaged { 1 } else { 0 }), "it goes if the chats said which one it is")
+    busy.blocked = ""
+    kept(app.clear())
+    debug_assert(busy.names().length() == 0 && theirs.has.is_empty(), "now it is known")
+  }
+
+  // A copy somebody made of the one in use is no key of its own.
+  let copied = d.again()
+  let name = key_file + ".00112233445566778899aabbccddeeff"
+  copied.now.set(name, d.file(key_file).to_imm())
+  copied.now.set(key_file + ".bak", d.file(key_file).to_imm())
+  debug_assert(copied.says(keys=v.keys()) == "0:{a}[one] " && v.has.length() == 1, "it is used")
+  debug_assert(!copied.names().contains(name) && copied.names().contains(key_file + ".bak"), "what is not ours stays")
+
+  // A newer app has it in the same place.
+  let newer = d.again()
+  let raw = d.file(key_file)
+  raw[mark_len] = 9.to_byte()
+  newer.now.set(key_file, raw.to_imm())
+  let old_app = newer.safe(60, keys=v.keys())
+  debug_assert(old_app.open() is Err(Unread::Newer), "it is newer")
+  kept(old_app.clear())
+  debug_assert(v.has.is_empty() && newer.names().length() == 0, "all of it is gone")
+}
+
+test "a key whose file is lost, damaged or another one goes with its chats, wherever that is stopped" {
+  let start = Drive::new()
+  let v = Vault::new()
+  let s = start.safe(1, keys=v.keys())
+  let _ = s.open()
+  kept(s.keep([has(0, 1, "{a}", [(0, "one")])]))
+  let short = start.file(key_file).slice(0, head_len - 1).to_imm()
+  let other = joined([head_of(mark_key, Bytes::new(slot_len)), "kept".to_bytes()]).to_imm()
+  for its in [None, Some(short), Some(other)] {
+    for runs in [true, false] {
+      let mut at = 0
+      while true {
+        let where = "key=\{match its { Some(b) => b.length(); None => 0 }} runs=\{runs} step \{at}"
+        let d = start.again()
+        let theirs = v.again()
+        let app = d.safe(100, keys=theirs.keys())
+        if runs { debug_assert(app.open().is_ok(), where) }
+        match its { Some(b) => d.now.set(key_file, b); None => d.now.remove(key_file) }
+        d.good = d.now.copy()
+        if !runs { debug_assert(app.open().is_err(), where) }
+        d.fails_at = at
+        d.stops = true
+        let told = app.clear()
+        d.stops_now(theirs, fn(after : Drive, vault : Vault, _now : String) -> Unit {
+          let next = after.safe(5000, keys=vault.keys())
+          // (nobody can read them any more: whoever goes on there has them cleared, too)
+          if next.open().is_err() { kept(next.clear()) }
+          debug_assert(vault.has.is_empty() && after.names().length() == 0, where + ": " + after.names().join(" "))
+        })
+        // (it came to its end before that step)
+        if d.steps <= at {
+          kept(told)
+          debug_assert(theirs.has.is_empty() && d.names().length() == 0, where)
+          break
+        }
+        debug_assert(told.is_err(), where + ": it is told")
+        at = at + 1
+      }
+      debug_assert(at > 6, "\{at}")
+    }
+  }
+}
+
+test "after a clearing that failed, what is said next is kept once the disk goes again, and no key is lost sight of" {
+  let start = Drive::new()
+  let v = Vault::new()
+  let s = start.safe(1, keys=v.keys())
+  let _ = s.open()
+  kept(s.keep([has(0, 1, "{a}", [(0, "one")])]))
+  let (old, next, slot) = ("0:{a}[one] ", "0:{b}[] ", v.has.keys()[0])
+  let mut seen = 0
+  for shut in [false, true] {
+    for again in [false, true] {
+      // The disk fails from the step `at` of the clearing on (-1: nothing settles), and goes again till the step `then` of what comes
+      // after it. Meanwhile another page may open what is there (`again`).
+      let mut at = -1
+      let mut fails = true
+      while fails {
+        let mut then = 0
+        let mut stops = true
+        while stops {
+          let where = "shut=\{shut} again=\{again} step \{at}, then \{then}"
+          let d = start.again(fails_at=at, stops=true)
+          d.loose = at < 0
+          let theirs = v.again()
+          let app = d.safe(100, keys=theirs.keys())
+          let _ = app.open()
+          theirs.shut = shut
+          let cleared = app.clear()
+          fails = d.steps > at
+          debug_assert(cleared.is_err() == (fails || shut), where)
+          let away = d.now.get(chats_file) is None
+          theirs.shut = false
+          if again { let _ = app.open() }
+          d.loose = false
+          d.fails_at = d.steps + then
+          let told = app.keep([has_only("{b}")])
+          stops = d.steps > d.fails_at
+          debug_assert(stops || told.is_ok(), where + ": it goes again")
+          d.stops_now(theirs, fn(after : Drive, vault : Vault, now : String) -> Unit {
+            seen = seen + 1
+            debug_assert(now == next || (told.is_err() && (now == "" || (now == old && cleared.is_err()))), "\{where}: \{now}")
+            let last = after.safe(5000, keys=vault.keys())
+            let _ = last.open()
+            debug_assert(!away || told.is_err() || vault.has.get(slot) is None, where + ": its key is still used")
+            kept(last.clear())
+            debug_assert(vault.has.get(slot) is None && after.names().length() == 0, where + ": nobody knows of its key")
+          })
+          then = then + 1
+        }
+        at = at + 1
+      }
+    }
+  }
+  debug_assert(seen > 1000, "\{seen}")
+
+  // What was read since is not of that clearing any more, wherever it came from.
+  let d = start.again(fails_at=1)
+  let app = d.safe(100, keys=v.keys())
+  let _ = app.open()
+  debug_assert(app.clear().is_err() && d.now.get(chats_file) is None, "it was taken away")
+  d.now.set(chats_file, start.file(chats_file).to_imm())
+  debug_assert(app.open() is Ok(all) && said(all) == old, "somebody brought it back")
+  kept(app.keep([gone(7)]))
+  debug_assert(d.says(keys=v.keys()) == old, "and it stays")
+}
+
+test "a key that could not be put there is not left with the system's store" {
+  for at in 0..<4 {
+    let d = Drive::new().again(fails_at=at)
+    let v = Vault::new()
+    let s = d.safe(1, keys=v.keys())
+    let _ = s.open()
+    debug_assert(s.keep([has_only("{a}")]).is_err() && v.has.is_empty(), "step \{at}")
+    kept(s.keep([has_only("{a}")]))
+    debug_assert(d.says(keys=v.keys()) == "0:{a}[] " && v.has.length() == 1 && d.names().length() == 2, "step \{at}: " + d.names().join(" "))
+  }
+}

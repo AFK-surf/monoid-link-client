@@ -1,0 +1,630 @@
+import "fs"
+import "http_client"
+import "websocket"
+
+/// The value of a header, or "".
+fn header(head : String, name : String) -> String {
+  for line in head.split("\r\n") {
+    let at = line.index_of(":")
+    if at > 0 && http_client::ascii_lower(line.slice(0, at)) == name { return line.slice(at + 1, line.length()).trim().to_string() }
+  }
+  ""
+}
+
+/// A server on this machine for a test. It tells `seen` what each connection asks, with the number of the connection, and
+/// answers by the path. It ends once `over` is set and one more has connected.
+fn serve(w : World, s : Scope, lfd : Int, seen : Channel[String], over : AtomicInt) -> Unit {
+  let mut n = 0
+  while true {
+    let fd = tcp_accept(w, lfd)
+    if fd < 0 { break }
+    if over.load() != 0 {
+      tcp_close(w, fd)
+      break
+    }
+    n = n + 1
+    let at = n
+    let _ = spawn(s, fn() -> Unit { talk(w, fd, at, seen) })
+  }
+  tcp_close(w, lfd)
+}
+
+fn talk(w : World, fd : Int, n : Int, seen : Channel[String]) -> Unit {
+  let mut buf = ""
+  let mut open = true
+  while open {
+    while open && !buf.contains("\r\n\r\n") {
+      let more = tcp_read(w, fd, 65536)
+      if more == "" { open = false } else { buf = buf + more }
+    }
+    if !open { break }
+    let end = buf.index_of("\r\n\r\n")
+    let head = buf.slice(0, end).to_string()
+    let from = end + 4
+    let len = header(head, "content-length").to_int().unwrap_or(0)
+    while buf.length() < from + len { buf = buf + tcp_read(w, fd, 65536) }
+    let body = buf.slice(from, from + len).to_string()
+    buf = buf.slice(from + len, buf.length()).to_string()
+    let asks = head.slice(0, head.index_of(" HTTP/")).to_string()
+    let _ = seen.send("\{n} \{asks}" + (if body == "" { "" } else { " " + body }))
+    if asks == "GET /line?a=1" {
+      echo_line(w, fd, header(head, "sec-websocket-key"))
+      break
+    }
+    if asks.starts_with("GET /v2/ws?kind=session&room_id=") {
+      is_taken_line(w, fd, header(head, "sec-websocket-key"))
+      break
+    }
+    if asks == "GET /silent" { continue }
+    let status = if asks == "GET /refused" { "403 Forbidden" } else if asks == "GET /elsewhere" { "302 Found\r\nlocation: http://127.0.0.1:9/" } else { "200 OK" }
+    let answer = "{\"by\":\"\{header(head, "user-agent")}\",\"as\":\"\{header(head, "authorization")}\"}"
+    let _ = tcp_write(w, fd, "HTTP/1.1 \{status}\r\ncontent-type: application/json\r\ncontent-length: \{answer.length()}\r\n\r\n\{answer}")
+    if asks == "GET /last" { break }
+  }
+  tcp_close(w, fd)
+}
+
+fn takes_line(w : World, fd : Int, key : String) -> Unit {
+  let _ = tcp_write(w, fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \{websocket::compute_accept_key(key)}\r\n\r\n")
+}
+
+fn closes_line(w : World, fd : Int, code : Int, words : String) -> Unit {
+  let _ = tcp_write(w, fd, websocket::encode_message(websocket::Message::Close(Some(websocket::CloseFrame::{ code: code, reason: words })), None).to_string())
+  let _ = tcp_read(w, fd, 64)
+}
+
+/// Another device came to the same meeting: this one has no place there any more.
+fn is_taken_line(w : World, fd : Int, key : String) -> Unit {
+  takes_line(w, fd, key)
+  closes_line(w, fd, 1000, "replaced")
+}
+
+/// Says what it is told. `bye` closes it.
+fn echo_line(w : World, fd : Int, key : String) -> Unit {
+  takes_line(w, fd, key)
+  let their = websocket::Decoder::new(websocket::Role::Server, 65536)
+  while true {
+    match their.next_message() {
+      Ok(Some(websocket::Message::Text("bye"))) => return closes_line(w, fd, 4001, "over")
+      Ok(Some(websocket::Message::Text(t))) => { let _ = tcp_write(w, fd, websocket::encode_message(websocket::Message::Text(t), None).to_string()) }
+      Ok(Some(_)) => ()
+      Ok(None) => {
+        let more = tcp_read(w, fd, 4096)
+        if more == "" { return () }
+        their.feed(more.to_bytes())
+      }
+      Err(_) => return ()
+    }
+  }
+}
+
+fn place_at(server : String, dir : String) -> Place {
+  Place::{ server: server, dir: dir, keys: KeyIn::File, lang: link_model::Lang::Zh, phone: true, name: "Android" }
+}
+
+/// A core that nothing was told yet, and that nobody looks at.
+fn bare_core(w : World, server : String) -> Core {
+  Core::new(w, place_at(server, ""), Channel::new(0), Channel::new(0), fn(_ev : link_model::Ev) -> Unit { () }, fn(_a : Aside) -> Unit { () })
+}
+
+/// With a server on this machine: where it is, and what it sees.
+fn with_server(w : World, body : (Scope, String, Channel[String]) -> Unit) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let seen : Channel[String] = Channel::new(0)
+  let over = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit { serve(w, s, lfd, seen, over) })
+    body(s, "http://127.0.0.1:\{port}", seen)
+    over.store(1)
+    let last = tcp_connect(w, "127.0.0.1", port)
+    tcp_close(w, last)
+  })
+}
+
+/// With such a core, a server it asks, and a page for it that asks for nothing.
+fn with_core(w : World, body : (Core, Scope, link_web_runtime::WebPage, Channel[String]) -> Unit) -> Unit {
+  with_server(w, fn(s : Scope, server : String, seen : Channel[String]) -> Unit {
+    let core = bare_core(w, server)
+    let page = link_web_runtime::WebPage::start(core.host(), fn(_ev : link_model::Ev) -> Unit { () })
+    core.todo.clear()
+    body(core, s, page, seen)
+    core.ends()
+    debug_assert(core.wires.is_empty() && core.lines.is_empty(), "every connection has ended")
+  })
+}
+
+/// What the core is told next, in short.
+fn Core::next(self : Core, s : Scope, page : link_web_runtime::WebPage) -> String {
+  while self.inputs.length() == 0 {
+    self.carries(s)
+    if self.inputs.length() > 0 { break }
+    match self.heard.recv_timeout(10000L) { Ok(Some(h)) => self.hears(page, h); _ => panic("nothing came") }
+  }
+  match self.inputs.remove(0) {
+    Input::Message(m) => m
+    Input::Answer(id, status, body) => "\{id} \{status} \{body}"
+    Input::LineUp(id) => "\{id} up"
+    Input::LineSays(id, text) => "\{id} says \{text}"
+    Input::LineDown(id, code, words) => "\{id} down \{code}: \{words}"
+  }
+}
+
+fn next_of(seen : Channel[String]) -> String { match seen.recv_timeout(10000L) { Ok(Some(t)) => t; _ => panic("the server saw nothing") } }
+
+let answered_so : String = "{\"by\":\"monoid.link\",\"as\":\"Bearer mine\"}"
+
+fn Core::asks(self : Core, id : Int, path : String, method~ : String = "GET", body~ : String = "") -> Unit {
+  self.ask(id, method, path, [("authorization", "Bearer mine")], body.to_bytes())
+}
+
+test "requests go over a connection that is there, one after the other" (w : World) {
+  with_core(w, fn(core : Core, s : Scope, page : link_web_runtime::WebPage, seen : Channel[String]) -> Unit {
+    core.asks(1, "/one")
+    debug_assert(core.next(s, page) == "1 200 " + answered_so, "answered")
+    core.asks(2, "/two", method="POST", body="{\"said\":\"你好\"}")
+    debug_assert(core.next(s, page) == "2 200 " + answered_so, "answered")
+    core.asks(3, "/refused")
+    debug_assert(core.next(s, page) == "3 403 " + answered_so, "refused, with what the server says to it")
+    core.asks(4, "/elsewhere")
+    debug_assert(core.next(s, page).starts_with("4 302 "), "nobody is sent elsewhere, with who they are")
+    for one in ["1 GET /one", "1 POST /two {\"said\":\"你好\"}", "1 GET /refused", "1 GET /elsewhere"] {
+      let got = next_of(seen)
+      debug_assert(got == one, got)
+    }
+    // It is closed behind the next one. The one after that opens another.
+    core.asks(5, "/last")
+    debug_assert(core.next(s, page).starts_with("5 200 "), "answered")
+    core.asks(6, "/one")
+    debug_assert(core.next(s, page).starts_with("6 200 "), "answered, over another one")
+    debug_assert(next_of(seen) == "1 GET /last" && next_of(seen).ends_with(" GET /one"), "both were seen")
+  })
+}
+
+test "a request that is called off is not answered, and what was silent since is not counted on" (w : World) {
+  with_core(w, fn(core : Core, s : Scope, page : link_web_runtime::WebPage, seen : Channel[String]) -> Unit {
+    // Two at once: two connections.
+    core.asks(1, "/silent")
+    core.asks(2, "/one")
+    debug_assert(core.next(s, page).starts_with("2 200 "), "the other one is answered")
+    let _ = next_of(seen)
+    let _ = next_of(seen)
+    debug_assert(core.wires.length() == 2, "\{core.wires.length()}")
+    for id in core.wires.keys() { if core.wires.get(id) is Some(wire) { wire.heard_ms = wire.heard_ms - quiet_ms - 1L } }
+    core.call_off(1)
+    for id in core.wires.keys() { if core.wires.get(id) is Some(wire) { debug_assert(wire.out.over, "none of them is used again") } }
+    core.asks(3, "/one")
+    debug_assert(core.next(s, page).starts_with("3 200 ") && next_of(seen) == "3 GET /one", "over a third one")
+    // While one is heard of, there is no doubt.
+    core.doubt()
+    core.asks(4, "/one")
+    debug_assert(core.next(s, page).starts_with("4 200 ") && next_of(seen) == "3 GET /one", "over the same")
+    // The clock was set back: it is not known how long it was silent.
+    for id in core.wires.keys() { if core.wires.get(id) is Some(wire) { wire.heard_ms = wire.heard_ms + 3600000L } }
+    core.doubt()
+    core.asks(5, "/one")
+    debug_assert(core.next(s, page).starts_with("5 200 ") && next_of(seen) == "4 GET /one", "over another")
+  })
+}
+
+test "where nobody answers, a request is told so" (w : World) {
+  with_core(w, fn(_core : Core, s : Scope, page : link_web_runtime::WebPage, _seen : Channel[String]) -> Unit {
+    let lfd = tcp_listen(w, "127.0.0.1", 0)
+    let nobody = "http://127.0.0.1:\{tcp_local_port(w, lfd)}"
+    tcp_close(w, lfd)
+    let alone = bare_core(w, nobody)
+    alone.asks(7, "/one")
+    debug_assert(alone.next(s, page).starts_with("7 0 "), "no answer")
+    alone.asks(8, "/no space here")
+    debug_assert(alone.next(s, page).starts_with("8 0 "), "nor for what is no address")
+    alone.open_line(s, 3, "ws" + nobody.slice(4, nobody.length()) + "/line?a=1")
+    debug_assert(alone.next(s, page) == "3 down 1006: ", "nor on a line")
+    alone.asks(9, "@127.0.0.1:9/one")
+    debug_assert(alone.next(s, page) == "9 0 no path", "and nobody else is asked in its place")
+  })
+}
+
+test "a line is told of by the name the core gave it, and only while the core has it" (w : World) {
+  with_core(w, fn(core : Core, s : Scope, page : link_web_runtime::WebPage, seen : Channel[String]) -> Unit {
+    let host = core.host()
+    let url = "ws://127.0.0.1:1/line?a=1"
+    core.open_line(s, 7, url)
+    debug_assert((host.ws_send)(7, "too early") == 0, "it is not there yet")
+    debug_assert(core.next(s, page) == "7 up", "it is there")
+    debug_assert((host.ws_send)(7, "hello") == 1 && (host.ws_send)(7, "你好") == 1 && (host.ws_send)(8, "nobody") == 0, "said")
+    debug_assert(core.next(s, page) == "7 says hello" && core.next(s, page) == "7 says 你好", "in this order")
+    debug_assert((host.ws_send)(7, "bye") == 1 && core.next(s, page) == "7 down 4001: over", "closed by the server, and why")
+    debug_assert((host.ws_send)(7, "after that") == 0, "nobody hears it")
+
+    // The same name again, and at once another one in its place: what comes of the first is nobody's.
+    core.open_line(s, 7, url)
+    debug_assert(core.next(s, page) == "7 up", "there")
+    let _ = (host.ws_send)(7, "of the first")
+    core.close_line(7)
+    core.open_line(s, 7, url)
+    debug_assert(core.next(s, page) == "7 up", "the second one")
+    let _ = (host.ws_send)(7, "of the second")
+    debug_assert(core.next(s, page) == "7 says of the second", "only what is said on it")
+    core.close_line(7)
+    core.asks(1, "/one")
+    debug_assert(core.next(s, page).starts_with("1 200 "), "nothing more is told of the line")
+    for _ in 0..<4 { let _ = next_of(seen) }
+    // One that is let go of before it is there.
+    core.open_line(s, 9, url)
+    core.close_line(9)
+    debug_assert(next_of(seen) == "5 GET /line?a=1", "it was on its way")
+  })
+}
+
+/// What a screen would do with it, in short (`""`: this is of something else).
+fn in_short(ev : link_model::Ev) -> String {
+  match ev {
+    link_model::Ev::Opens(link_model::Opens::Reading) => "reading"
+    link_model::Ev::Opens(link_model::Opens::Open) => "open"
+    link_model::Ev::Opens(link_model::Opens::Cannot(why)) => if why == Unread::Later.fault() { "locked" } else { "unreadable" }
+    link_model::Ev::HydrateProfile(_, name) if name != "" => "name " + name
+    link_model::Ev::ClearChatsFailed(link_model::Notice::NotWiped) => "not wiped"
+    link_model::Ev::Pair(link_model::PairNow::Failed(why)) => if why is link_model::PairWhy::Taken { "taken" } else { "no pair" }
+    _ => ""
+  }
+}
+
+/// An app that runs, and all it tells: `open`, `name Lin`, `unreadable`, `over`, `left`.
+fn run_app(w : World, app : App, place : Place, tells : Channel[String]) -> Unit {
+  let end = app.run(w, place, fn(ev : link_model::Ev) -> Unit {
+    let said = in_short(ev)
+    if said != "" { let _ = tells.send(said) }
+  }, fn(a : Aside) -> Unit {
+    let _ = tells.send(match a { Aside::News => "news"; Aside::Over(true) => "over"; Aside::Over(false) => "over, and not kept" })
+  })
+  let _ = tells.send(match end { End::Left => "left"; End::RunsAlready => "runs already"; End::NoPlace(_) => "no place"; End::RanBefore => "ran before" })
+}
+
+/// Runs an app in `dir` while `body` has it.
+fn with_app(w : World, dir : String, keys : KeyIn, body : (App, Channel[String]) -> Unit, server~ : String = "http://127.0.0.1:9") -> Unit {
+  let app = App::new()
+  let tells : Channel[String] = Channel::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let place = Place::{ ..place_at(server, dir), keys: keys }
+    let _ = spawn(s, fn() -> Unit { run_app(w, app, place, tells) })
+    debug_assert(next_of(tells) == "reading", "before anything else")
+    body(app, tells)
+    app.leave()
+    debug_assert(next_of(tells) == "over" && next_of(tells) == "left", "it ends when it is told to")
+  })
+}
+
+test "an app goes on with what it kept, and only one of it at a time" (w : World) {
+  in_new_dir(w, fn(dir : String) -> Unit {
+    with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "open", "nothing is there, and it can go on")
+      app.looked_at(true)
+      app.ask(link_model::Cmd::SetDisplayName("Lin"))
+      debug_assert(next_of(tells) == "name Lin", "the core takes what is asked for")
+      let others : Channel[String] = Channel::new(0)
+      run_app(w, App::new(), place_at("http://127.0.0.1:9", dir), others)
+      debug_assert(next_of(others) == "runs already", "a second one leaves the first alone")
+      app.woke()
+      // (told to leave right behind this, it keeps it before it does)
+      app.ask(link_model::Cmd::SetDisplayName("Lin at home"))
+      debug_assert(next_of(tells) == "name Lin at home", "taken")
+    })
+    with_app(w, dir, KeyIn::File, fn(_app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "name Lin at home" && next_of(tells) == "open", "it was kept")
+    })
+    let others : Channel[String] = Channel::new(0)
+    run_app(w, App::new(), place_at("http://127.0.0.1:9", dir + "/chats/in a file"), others)
+    debug_assert(next_of(others) == "no place", "a file is no directory")
+    run_app(w, App::new(), place_at("http://monoid.link", dir), others)
+    debug_assert(next_of(others) == "no place", "nor is that a server to tell who they are")
+  })
+}
+
+test "what is said to an app that ended is not done by another one" (w : World) {
+  in_new_dir(w, fn(dir : String) -> Unit {
+    let app = App::new()
+    let tells : Channel[String] = Channel::new(0)
+    app.leave()
+    run_app(w, app, place_at("http://127.0.0.1:9", dir + "/first"), tells)
+    for one in ["reading", "over", "left"] { debug_assert(next_of(tells) == one, one) }
+    app.ask(link_model::Cmd::SetDisplayName("Lin"))
+    run_app(w, app, place_at("http://127.0.0.1:9", dir + "/second"), tells)
+    debug_assert(next_of(tells) == "ran before" && !fs_exists(w, dir + "/second"), "nothing of the first one gets there")
+  })
+}
+
+test "who they are is told on the way to nobody but the server" {
+  for one in [
+    ("https://monoid.link", "https://monoid.link"), ("https://monoid.link//", "https://monoid.link"), ("http://127.0.0.1:8787/", "http://127.0.0.1:8787"),
+    ("http://localhost:8787", "http://localhost:8787"), ("http://[::1]:8787", "http://[::1]:8787"),
+  ] { debug_assert(server_of(one.0) is Ok(s) && s == one.1, one.0) }
+  for one in ["http://monoid.link", "http://127.0.0.1.example.com", "http://127.0.0.1@example.com", "http://127.0.0.1:80@example.com", "monoid.link", "ftp://127.0.0.1", ""] {
+    debug_assert(server_of(one) is Err(_), one)
+  }
+}
+
+test "a device whose place in a pairing went to another one is told so" (w : World) {
+  in_new_dir(w, fn(dir : String) -> Unit {
+    with_server(w, fn(_s : Scope, server : String, seen : Channel[String]) -> Unit {
+      with_app(w, dir, KeyIn::File, server=server, fn(app : App, tells : Channel[String]) -> Unit {
+        debug_assert(next_of(tells) == "open", "as on a first visit")
+        app.ask(link_model::Cmd::PairScan("https://monoid.link/pair#AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"))
+        debug_assert(next_of(tells) == "taken", "it does not try to have it back")
+        debug_assert(next_of(seen).starts_with("1 GET /v2/ws?"), "it was there")
+      })
+    })
+  })
+}
+
+test "chats that cannot be read are left alone, till they can be or their person starts anew" (w : World) {
+  in_new_dir(w, fn(dir : String) -> Unit {
+    with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
+      let _ = next_of(tells)
+      app.ask(link_model::Cmd::SetDisplayName("Maya"))
+      let _ = next_of(tells)
+    })
+    let there = fine((Disk::of(w, dir).read)(chats_file), "chats").unwrap_or(Bytes::new(0))
+    with_app(w, dir, KeyIn::Locked, fn(app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "locked", "they are told once")
+      app.ask(link_model::Cmd::SetDisplayName("Nobody"))
+      app.woke()
+      app.ask(link_model::Cmd::OpenAgain)
+      app.ask(link_model::Cmd::WipeUnread)
+      app.ask(link_model::Cmd::ClearLocalChats(true))
+    })
+    debug_assert(fine((Disk::of(w, dir).read)(chats_file), "chats") == Some(there), "what is locked is not touched")
+
+    let half = there.slice(0, there.length() / 2)
+    fine((Disk::of(w, dir).write)(chats_file, half), "damaged")
+    with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "unreadable", "they are told")
+      app.ask(link_model::Cmd::OpenAgain)
+      // (they had a copy of it)
+      fine((Disk::of(w, dir).write)(chats_file, there), "whole again")
+      app.ask(link_model::Cmd::OpenAgain)
+      debug_assert(next_of(tells) == "name Maya" && next_of(tells) == "open", "it is read as often as they want")
+    })
+    fine((Disk::of(w, dir).write)(chats_file, half), "damaged")
+    with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "unreadable", "they are told")
+      app.ask(link_model::Cmd::SetDisplayName("Nobody"))
+      app.looked_at(true)
+      debug_assert(fine((Disk::of(w, dir).read)(chats_file), "chats") == Some(half), "it is as it was")
+      app.ask(link_model::Cmd::WipeUnread)
+      debug_assert(next_of(tells) == "open", "as on a first visit")
+      app.ask(link_model::Cmd::SetDisplayName("Maya, anew"))
+      debug_assert(next_of(tells) == "name Maya, anew", "and it goes on")
+    })
+    with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "name Maya, anew" && next_of(tells) == "open", "it is kept again")
+      // (all is well: there is nothing to start anew from)
+      app.ask(link_model::Cmd::WipeUnread)
+    })
+
+    // It opens, and the core can make nothing of it.
+    let safe = Safe::new(Disk::of(w, dir), in_file(), random_of(w))
+    let _ = safe.open()
+    fine(safe.keep([Write::{ at: 0, count: 0, state: Some("{\"of\":"), parts: [] }]), "kept")
+    with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "unreadable", "they are told of that, too")
+      app.ask(link_model::Cmd::OpenAgain)
+      app.ask(link_model::Cmd::WipeUnread)
+      debug_assert(next_of(tells) == "open", "and can start anew")
+    })
+  })
+}
+
+test "a file that is in the way is no reason to give the chats up" (w : World) {
+  in_new_dir(w, fn(dir : String) -> Unit {
+    with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
+      let _ = next_of(tells)
+      app.ask(link_model::Cmd::SetDisplayName("Lin"))
+      let _ = next_of(tells)
+    })
+    let chats = dir + "/" + chats_file
+    fine(fs::rename(w, chats, dir + "/aside"), "aside")
+    debug_assert(fs_mkdir_p(w, chats), "no file, and nothing that goes away as one")
+    with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "unreadable", "they are told")
+      app.ask(link_model::Cmd::WipeUnread)
+      debug_assert(next_of(tells) == "not wiped", "and of that")
+      fine(fs::remove_all(w, chats), "out of the way")
+      fine(fs::rename(w, dir + "/aside", chats), "back")
+      app.ask(link_model::Cmd::OpenAgain)
+      debug_assert(next_of(tells) == "name Lin" && next_of(tells) == "open", "all of it is there")
+      app.ask(link_model::Cmd::WipeUnread)
+      app.ask(link_model::Cmd::SetDisplayName("Lin at home"))
+      debug_assert(next_of(tells) == "name Lin at home", "there is nothing to wipe any more")
+    })
+  })
+}
+
+test "chats that could not be wiped are still there, and that can be tried again" (w : World) {
+  let tells : Array[String] = []
+  let jobs : Channel[StoreJob] = Channel::new(0)
+  let core = Core::new(w, place_at("http://127.0.0.1:9", ""), Channel::new(0), jobs, fn(ev : link_model::Ev) -> Unit {
+    let said = in_short(ev)
+    if said != "" { tells.push(said) }
+  }, fn(_a : Aside) -> Unit { () })
+  let page = link_web_runtime::WebPage::start(core.host(), core.show)
+  let wipe = Heard::Asked(link_model::Cmd::WipeUnread)
+  core.hears(page, wipe)
+  debug_assert(jobs.try_recv().is_err(), "nothing is known to be wrong with them")
+  core.hears(page, Heard::Opened(Err(Unread::KeyGone)))
+  core.hears(page, wipe)
+  core.hears(page, wipe)
+  debug_assert(jobs.try_recv() is Ok(Some(StoreJob::Clear)) && jobs.try_recv().is_err(), "once, however often they press it")
+  core.hears(page, Heard::Cleared(Err("busy")))
+  core.hears(page, wipe)
+  debug_assert(jobs.try_recv() is Ok(Some(StoreJob::Clear)) && !core.anew, "and again")
+  core.hears(page, Heard::Cleared(Ok(())))
+  debug_assert(core.anew && core.unread is None, "now they are gone")
+  debug_assert(tells == ["unreadable", "not wiped"], tells.join(", "))
+}
+
+test "what is told of chats that are being wiped is not kept, nor are they read" (w : World) {
+  let jobs : Channel[StoreJob] = Channel::new(0)
+  let core = Core::new(w, place_at("http://127.0.0.1:9", ""), Channel::new(0), jobs, fn(_ev : link_model::Ev) -> Unit { () }, fn(_a : Aside) -> Unit { () })
+  let page = link_web_runtime::WebPage::start(core.host(), core.show)
+  core.hears(page, Heard::Opened(Err(Unread::Blocked)))
+  debug_assert(core.open_again is Some(_), "it is tried again")
+  core.hears(page, Heard::Asked(link_model::Cmd::WipeUnread))
+  debug_assert(jobs.try_recv() is Ok(Some(StoreJob::Clear)) && core.open_again is None, "now it is not")
+  // (it was asked for before)
+  core.inputs.clear()
+  core.hears(page, Heard::Opened(Ok([Kept::{ at: 0, state: "{}", parts: [] }])))
+  debug_assert(core.inputs.length() == 0 && !core.keeper.read, "nobody hears of it")
+  core.keeper.read = true
+  core.does("store_put", "0:{}")
+  core.keeps()
+  debug_assert(jobs.try_recv().is_err(), "nothing is written")
+  core.hears(page, Heard::Cleared(Ok(())))
+  core.lets_go()
+  debug_assert(core.keeper.write() is None, "nor later")
+}
+
+test "what is kept is read once at a time, whoever asks for it" (w : World) {
+  let jobs : Channel[StoreJob] = Channel::new(0)
+  let core = Core::new(w, place_at("http://127.0.0.1:9", ""), Channel::new(0), jobs, fn(_ev : link_model::Ev) -> Unit { () }, fn(_a : Aside) -> Unit { () })
+  let page = link_web_runtime::WebPage::start(core.host(), core.show)
+  let reads = fn() -> Bool { jobs.try_recv() is Ok(Some(StoreJob::Open)) }
+  let again = fn() -> Unit { core.hears(page, Heard::Asked(link_model::Cmd::OpenAgain)) }
+  scope(w, fn(s : Scope) -> Unit {
+    core.turn(s, page)
+    debug_assert(reads() && !reads(), "the page asked for it")
+    core.does("store_get", "")
+    debug_assert(!reads(), "and once is enough")
+    core.hears(page, Heard::Opened(Err(Unread::Blocked)))
+    core.open_again = Some(0L)
+    core.rings(s, page)
+    debug_assert(reads() && core.open_again is None, "it is tried again")
+    again()
+    again()
+    debug_assert(!reads() && !core.anew, "they press it meanwhile: it is being done")
+    core.hears(page, Heard::Opened(Err(Unread::Blocked)))
+    again()
+    core.rings(s, page)
+    debug_assert(reads() && !reads(), "now it is asked for, once")
+    core.hears(page, Heard::Opened(Ok([Kept::{ at: 0, state: "{\"of\":", parts: [] }])))
+    debug_assert(core.keeper.read && core.unread is None, "it is read")
+    core.turn(s, page)
+    debug_assert(core.unread is Some(Unread::Damaged) && !core.keeper.read, "and the core can make nothing of it")
+    core.does("store_put", "0:{}")
+    core.keeps()
+    debug_assert(jobs.try_recv().is_err(), "nothing is written in its place")
+    again()
+    debug_assert(core.anew, "another page reads it from the start")
+  })
+}
+
+test "an app that leaves tells whether all is as it was to be" (w : World) {
+  // What is told while it leaves (`+`: a change that comes in right before), and what it tells at last after so many more writes.
+  let (ok, no) : (Result[Unit, String], Result[Unit, String]) = (Ok(()), Err("full"))
+  let ends : Array[(Bool, Array[Heard], Int, Bool)] = [
+    (false, [Heard::Wrote(ok)], 0, true),
+    (false, [Heard::Wrote(no), Heard::Wrote(ok)], 1, true),
+    (false, [Heard::Wrote(no), Heard::Wrote(no)], 1, false),
+    (true, [Heard::Wrote(ok), Heard::Wrote(ok)], 1, true),
+    (true, [Heard::Wrote(ok), Heard::Wrote(no)], 1, false),
+    (true, [Heard::Wrote(no), Heard::Wrote(ok)], 1, true),
+  ]
+  for n, one in ends {
+    let (more, told, writes, kept) = one
+    let jobs : Channel[StoreJob] = Channel::new(0)
+    let heard : Channel[Heard] = Channel::new(0)
+    let asides : Array[Bool] = []
+    let core = Core::new(w, place_at("http://127.0.0.1:9", ""), heard, jobs, fn(_ev : link_model::Ev) -> Unit { () }, fn(a : Aside) -> Unit { if a is Aside::Over(all) { asides.push(all) } })
+    core.keeper.read = true
+    core.does("store_put", "0:{}")
+    core.keeps()
+    debug_assert(jobs.try_recv() is Ok(Some(StoreJob::Keep(_))), "\{n}: it is being written")
+    if more { core.does("store_put", "0:{later}") }
+    for h in told { let _ = heard.send(h) }
+    core.ends()
+    debug_assert(asides == [kept], "\{n}: once, and what is so")
+    for _ in 0..<writes { debug_assert(jobs.try_recv() is Ok(Some(StoreJob::Keep(_))), "\{n}: once more") }
+    debug_assert(jobs.try_recv().is_err() && heard.try_recv().is_err(), "\{n}: and no longer")
+  }
+}
+
+test "an app that leaves tells whether all is gone, if they asked for that" (w : World) {
+  let (ok, no) : (Result[Unit, String], Result[Unit, String]) = (Ok(()), Err("busy"))
+  let ends : Array[(Array[Heard], Bool)] = [
+    ([Heard::Cleared(ok)], true),
+    ([Heard::Cleared(no)], false),
+    ([Heard::Cleared(no), Heard::Cleared(ok)], true),
+    ([Heard::Cleared(no), Heard::Wrote(ok)], true),
+    ([Heard::Cleared(no), Heard::Wrote(no)], false),
+    ([Heard::Wrote(ok), Heard::Cleared(no)], false),
+    ([Heard::Cleared(no), Heard::Opened(Ok([]))], true),
+    ([Heard::Cleared(no), Heard::Opened(Err(Unread::Damaged))], false),
+  ]
+  for n, one in ends {
+    let (told, gone) = one
+    // It is the same however many of these came before they left.
+    for wiping in [false, true] {
+      for before in 0..=told.length() {
+        let heard : Channel[Heard] = Channel::new(0)
+        let asides : Array[Bool] = []
+        let core = Core::new(w, place_at("http://127.0.0.1:9", ""), heard, Channel::new(0), fn(_ev : link_model::Ev) -> Unit { () }, fn(a : Aside) -> Unit { if a is Aside::Over(all) { asides.push(all) } })
+        let page = link_web_runtime::WebPage::start(core.host(), core.show)
+        if wiping { core.unread = Some(Unread::Damaged) }
+        core.wiping = wiping
+        core.working = told.length()
+        for i, h in told { if i < before { core.hears(page, h) } else { let _ = heard.send(h) } }
+        core.ends()
+        debug_assert(asides == [gone], "\{n}: wiping=\{wiping} before=\{before}")
+      }
+    }
+  }
+}
+
+test "an app that leaves tries once more to keep what could not be kept" (w : World) {
+  let jobs : Channel[StoreJob] = Channel::new(0)
+  let heard : Channel[Heard] = Channel::new(0)
+  let core = Core::new(w, place_at("http://127.0.0.1:9", ""), heard, jobs, fn(_ev : link_model::Ev) -> Unit { () }, fn(_a : Aside) -> Unit { () })
+  let page = link_web_runtime::WebPage::start(core.host(), core.show)
+  let writes = fn() -> Bool { jobs.try_recv() is Ok(Some(StoreJob::Keep(_))) }
+  core.keeper.read = true
+  core.does("store_put", "0:{}")
+  core.keeps()
+  debug_assert(writes(), "written")
+  core.hears(page, Heard::Wrote(Err("full")))
+  core.keeps()
+  debug_assert(!writes(), "it waits for the next change")
+  core.hears(page, Heard::Woke)
+  core.keeps()
+  debug_assert(writes(), "or till they are back")
+  core.hears(page, Heard::Wrote(Err("full")))
+  let _ = heard.send(Heard::Wrote(Err("still full")))
+  core.ends()
+  debug_assert(writes() && !writes(), "once more, and no longer")
+}
+
+test "a number is taken once at a time, and what was called off is not told" (w : World) {
+  let core = bare_core(w, "http://127.0.0.1:9")
+  let host = core.host()
+  let opens = fn(id : Int) -> Int { (host.http_open)(id, "GET", "/one", [], Bytes::new(0)) }
+  debug_assert(opens(1) == 1 && opens(2) == 1 && opens(1) == 0, "in use")
+  debug_assert((host.ws_open)(1, "ws://127.0.0.1:9/line") == 1 && (host.ws_open)(1, "ws://127.0.0.1:9/line") == 0, "a line, too")
+  debug_assert(core.todo.length() == 3, "what was refused is not done")
+  // All of this came before the core knew that it does not want it any more.
+  core.todo.clear()
+  core.inputs = [
+    Input::LineUp(1), Input::Answer(1, 200, "one"), Input::LineSays(1, "hello"), Input::Answer(2, 200, "two"), Input::LineDown(1, 1006, ""),
+  ]
+  (host.http_cancel)(1)
+  (host.ws_close)(1)
+  debug_assert(opens(1) == 1 && (host.ws_open)(1, "ws://127.0.0.1:9/line") == 1, "both can be used again")
+  core.call_off(1)
+  core.close_line(1)
+  debug_assert(core.inputs.length() == 1 && core.inputs[0] is Input::Answer(2, 200, "two"), "only of the other one")
+}
+
+test "a part of the messages is given only as long as it was said to be" (w : World) {
+  let core = bare_core(w, "http://127.0.0.1:9")
+  let host = core.host()
+  core.opened(Ok([Kept::{ at: 0, state: "{}", parts: ["[1]", "[\"你\"]"] }]))
+  debug_assert((host.read)(3) == "[1]" && (host.read)(6) == "", "neither shorter nor longer")
+  debug_assert((host.read)(3) == "", "nor one there is not")
+}

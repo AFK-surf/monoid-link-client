@@ -1,0 +1,96 @@
+import "fs"
+
+fn fine[T, E](r : Result[T, E], what : String) -> T { match r { Ok(v) => v; Err(_) => panic(what) } }
+
+/// A directory of its own for one test, which is gone after it.
+fn in_new_dir(w : World, body : (String) -> Unit) -> Unit {
+  let dir = fine(fs::create_temp_dir(w, fs::temp_dir(w), "link-app-*"), "no directory")
+  body(dir)
+  let _ = fs::remove_all(w, dir)
+}
+
+test "a file of the chats is written, read, put in the place of another and removed" (w : World) {
+  in_new_dir(w, fn(top : String) -> Unit {
+    let dir = top + "/chats of theirs"
+    fine(own_dir(w, dir), "its own directory")
+    let d = Disk::of(w, dir)
+    debug_assert(fine((d.read)("chats"), "read") is None && fine((d.head)("chats", 3), "head") is None, "there is none")
+    let data = Bytes::new(200000)
+    for i in 0..<data.length() { data[i] = (i * 7).to_byte() }
+    fine((d.write)("chats.new", data), "write")
+    fine((d.put)("chats.new", "chats"), "put")
+    fine((d.settle)(), "settle")
+    debug_assert(fine((d.read)("chats"), "read") == Some(data), "all of it is there, as it was")
+    // Written over by less, nothing of what was there is left.
+    fine((d.write)("chats", "short".to_bytes()), "write")
+    debug_assert(fine((d.read)("chats"), "read") == Some("short".to_bytes()), "only that")
+    debug_assert(fine((d.head)("chats", 3), "head") == Some("sho".to_bytes()) && fine((d.head)("chats", 9), "head") == Some("short".to_bytes()), "how it begins")
+    debug_assert(fine((d.names)(), "names") == ["chats"], "the only one")
+    fine((d.remove)("chats"), "remove")
+    fine((d.remove)("chats"), "that it is gone already is fine")
+    debug_assert(fine((d.names)(), "names").length() == 0, "none")
+    debug_assert((d.put)("nobody", "chats").is_err(), "there is nothing to put there")
+  })
+}
+
+test "what others could read, or put in the place of a file, is not read" (w : World) {
+  if fs::is_windows() { return () }
+  in_new_dir(w, fn(dir : String) -> Unit {
+    fine(fs::set_permissions(w, dir, 0x1ED), "open to all")
+    fine(own_dir(w, dir), "its own directory")
+    let d = Disk::of(w, dir)
+    fine((d.write)("chats", "ours".to_bytes()), "write")
+    match fs::stat(w, dir + "/chats") { Ok(m) => debug_assert((m.mode & 0x1FF) == 0x180, "0600: \{m.mode}"); Err(_) => panic("no file") }
+    match fs::stat(w, dir) { Ok(m) => debug_assert((m.mode & 0x1FF) == 0x1C0, "0700: \{m.mode}"); Err(_) => panic("no directory") }
+    fine(fs::set_permissions(w, dir + "/chats", 0x1A4), "readable")
+    debug_assert((d.read)("chats").is_err(), "others can read it")
+    debug_assert(fine((d.head)("chats", 2), "head") == Some("ou".to_bytes()), "that is no secret")
+    // (one that was there, and that others could read, is nobody else's once it is written)
+    fine((d.write)("chats", "ours".to_bytes()), "write")
+    debug_assert(fine((d.read)("chats"), "read") == Some("ours".to_bytes()), "ours")
+    fine(fs::symlink(w, dir + "/chats", dir + "/key"), "a link")
+    debug_assert((d.read)("key").is_err() && (d.head)("key", 2).is_err() && (d.write)("key", "x".to_bytes()).is_err(), "a link is not followed")
+    debug_assert(fine((d.read)("chats"), "read") == Some("ours".to_bytes()), "nor written through")
+  })
+}
+
+test "a directory is made with all that it is in, and each is known to be in the one above it" (w : World) {
+  for one in [("/a/b", "/a"), ("/a/b//", "/a"), ("/a//b", "/a"), ("/a", "/"), ("/", "/"), ("a/b", "a"), ("a", "."), (".", "."), ("", ".")] {
+    debug_assert(above(one.0) == one.1, "\{one.0}: \{above(one.0)}")
+  }
+  in_new_dir(w, fn(top : String) -> Unit {
+    fine(own_dir(w, top + "/one/two/chats/"), "made")
+    fine(own_dir(w, top + "/one/two/chats"), "there")
+    debug_assert(fine(fs::read_dir_names_unsorted(w, top + "/one/two"), "names") == ["chats"], "its own")
+  })
+}
+
+test "one app at a time has the chats of a directory" (w : World) {
+  in_new_dir(w, fn(dir : String) -> Unit {
+    let mine = match lock_dir(w, dir) { Ok(Some(f)) => f; _ => panic("nobody has it") }
+    debug_assert(lock_dir(w, dir) is Ok(None), "it is taken")
+    let _ = fs::close(w, mine)
+    match lock_dir(w, dir) { Ok(Some(f)) => { let _ = fs::close(w, f) }; _ => panic("it is free again") }
+    fine(fs::write_file(w, dir + "/file", "x".to_bytes()), "a file")
+    debug_assert(lock_dir(w, dir + "/file/chats").is_err(), "no directory can be there")
+  })
+}
+
+test "what a key is made of is as much as was asked for, and not nothing" {
+  debug_assert(sure_random(counted(1))(32) is Ok(b) && b.length() == 32, "as it comes")
+  debug_assert(sure_random(fn(n : Int) -> Result[Bytes, String] { Ok(Bytes::new(n)) })(16).is_err(), "only zeros")
+  debug_assert(sure_random(fn(n : Int) -> Result[Bytes, String] { counted(1)(n - 1) })(16).is_err(), "too few")
+}
+
+test "chats on a real disk are there for the next app" (w : World) {
+  in_new_dir(w, fn(dir : String) -> Unit {
+    let s = Safe::new(Disk::of(w, dir), in_file(), random_of(w))
+    debug_assert(s.open() is Ok(all) && all.length() == 0, "no chats yet")
+    fine(s.keep([has(0, 2, "{a}", [(0, "one"), (1, "two")])]), "kept")
+    fine(s.keep([has(0, 2, "{b}", [(1, "two, later")])]), "kept")
+    let next = Safe::new(Disk::of(w, dir), in_file(), random_of(w))
+    debug_assert(next.open() is Ok(all) && said(all) == "0:{b}[one|two, later] ", "what was kept last")
+    fine(next.clear(), "cleared")
+    debug_assert(fine(fs::read_dir_names_unsorted(w, dir), "names").length() == 0, "nothing is left")
+  })
+}

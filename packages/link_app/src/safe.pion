@@ -1,0 +1,539 @@
+// What this device keeps of the chats, sealed: whoever has the disk, or a copy of it, reads nothing. The key is kept by the
+// system (`link_keystore::wrap_secret`).
+//
+//   key            the slot of the key in the system's store, and what that store gave back for it
+//   key.<32 hex>   which slot has a key that nothing is sealed with any more, till that store has let go of it
+//   chats          who this device is and all it knows but the messages, and which files have those
+//   <32 hex>       one part of the messages
+//
+// Without `chats` there are none, and `key` is not used for others: it would open what was copied of them.
+//
+// A part is never changed. One that is to change is written anew under another name, and `chats` that names the new ones is
+// put in the place of the last one in one step. So whatever stops it in between, what is there is what was kept before, or all
+// of what was to be kept. Files that nobody names are what such a stop left behind.
+//
+// Each file is: mark[8] || version[1] || slot[16] || nonce[24] || XChaCha20-Poly1305, with all before the nonce and the name of
+// the file bound in, so that none opens in the place of another one. The slot stays where it is in every version: whoever clears
+// here has to find it.
+//
+// Nothing that is there is ever written over because it cannot be read: neither while the system's store is locked, nor for a
+// newer version, nor where a file is damaged.
+
+import "crypto"
+import "json"
+import "link_keystore"
+import "link_model"
+
+// (never the start of any text)
+let mark_sealed : ImmArray[Int] = [0x89, 0x4d, 0x4c, 0x41, 0x46, 0x0d, 0x0a, 0x1a]
+let mark_key : ImmArray[Int] = [0x89, 0x4d, 0x4c, 0x41, 0x4b, 0x0d, 0x0a, 0x1a]
+let mark_len : Int = 8
+let safe_version : Int = 1
+let slot_len : Int = 16
+let nonce_len : Int = 24
+let tag_len : Int = 16
+/// Mark, version and slot.
+let head_len : Int = 25
+
+let chats_file : String = "chats"
+let key_file : String = "key"
+
+/// Who has the key of what is kept.
+pub enum KeyIn {
+  /// The system: its keychain, or what it has for that.
+  System
+  /// Nobody: it lies in its own file as it is. For tests, which must leave the system's store alone.
+  File
+  /// A store of the system that cannot be opened now. For tests.
+  Locked
+}
+
+/// Why what is here cannot be read, though all of it is left as it is.
+pub enum Unread {
+  /// The system's store cannot be opened now. It may be later, as when the device is unlocked.
+  Later
+  /// A file is there and cannot be read now: the disk fails, or others may read it, too.
+  Blocked
+  /// The store has no such key: these files came from another device.
+  KeyGone
+  /// A newer app wrote them.
+  Newer
+  Damaged
+}
+
+/// What they are told of it.
+pub fn Unread::fault(self : Unread) -> link_model::IdentityFaultKind {
+  match self {
+    // (what is locked there is not the device)
+    Unread::Later => if link_keystore::current_platform() == link_keystore::NativePlatform::NativeLinux { link_model::IdentityFaultKind::KeyringLocked } else { link_model::IdentityFaultKind::KeysLocked }
+    Unread::KeyGone => link_model::IdentityFaultKind::KeyGone
+    Unread::Newer => link_model::IdentityFaultKind::NeedsUpdate
+    Unread::Damaged | Unread::Blocked => link_model::IdentityFaultKind::LocalFile
+  }
+}
+
+/// Whether it may be read later, with nothing done about it here.
+fn Unread::may_pass(self : Unread) -> Bool { match self { Unread::Later | Unread::Blocked => true; _ => false } }
+
+/// Of one of the persons this device is: all but the messages, and those, part by part.
+struct Kept {
+  at : Int
+  state : String
+  parts : ImmArray[String]
+}
+
+struct Key {
+  slot : Bytes
+  key : Bytes
+}
+
+/// What `chats` says, as it is on the disk now, of one of them.
+struct Named {
+  state : String
+  /// The file of each part.
+  files : Array[String]
+}
+
+struct Safe {
+  disk : Disk
+  keys : Keys
+  random : (Int) -> Result[Bytes, String]
+  /// Whether what is there was read, or nothing is. Only then is something written.
+  mut opened : Bool
+  /// `chats` was taken away, and that may not be for good yet: it could still come back, and would want its key.
+  mut going : Bool
+  mut key : Option[Key]
+  mut named : Map[Int, Named]
+}
+
+fn Safe::new(disk : Disk, keys : Keys, random : (Int) -> Result[Bytes, String]) -> Safe {
+  Safe::{ disk: disk, keys: keys, random: random, opened: false, going: false, key: None, named: Map::new() }
+}
+
+/// So many hex digits as a part's name has.
+let name_len : Int = 32
+
+fn is_part_name(name : String) -> Bool {
+  if name.length() != name_len { return false }
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i).to_int()
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+  }
+  true
+}
+
+let key_fresh : String = "key.new"
+
+/// A key that nothing is sealed with (`key_fresh`: one that was still being put there).
+fn is_old_key(name : String) -> Bool {
+  name == key_fresh || (name.starts_with(key_file + ".") && is_part_name(name.slice(key_file.length() + 1, name.length()).to_string()))
+}
+
+fn hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for i in 0..<b.length() {
+    let v = b[i].to_int()
+    sb.write_string(digits.slice(v >> 4, (v >> 4) + 1))
+    sb.write_string(digits.slice(v & 15, (v & 15) + 1))
+  }
+  sb.to_string()
+}
+
+fn joined(all : Array[Bytes]) -> Bytes {
+  let mut n = 0
+  for b in all { n = n + b.length() }
+  let out = Bytes::new(n)
+  let mut at = 0
+  for b in all {
+    b.blit_to(out, 0, at, b.length())
+    at = at + b.length()
+  }
+  out
+}
+
+fn head_of(mark : ImmArray[Int], slot : Bytes) -> Bytes {
+  let out = Bytes::new(head_len)
+  for i in 0..<mark_len { out[i] = mark[i].to_byte() }
+  out[mark_len] = safe_version.to_byte()
+  slot.blit_to(out, 0, mark_len + 1, slot_len)
+  out
+}
+
+fn starts_so(raw : Bytes, mark : ImmArray[Int]) -> Bool {
+  if raw.length() <= mark_len { return false }
+  for i in 0..<mark_len { if raw[i].to_int() != mark[i] { return false } }
+  true
+}
+
+/// The slot a file names, if this version can read it.
+fn slot_of(raw : Bytes, mark : ImmArray[Int]) -> Result[Bytes, Unread] {
+  if !starts_so(raw, mark) { return Err(Unread::Damaged) }
+  // (a newer one may have changed all that comes after its number)
+  if raw[mark_len].to_int() > safe_version { return Err(Unread::Newer) }
+  if raw.length() < head_len || raw[mark_len].to_int() != safe_version { return Err(Unread::Damaged) }
+  Ok(raw.slice(mark_len + 1, head_len))
+}
+
+/// The same for whoever only wants the key gone: every version has it in the same place.
+fn any_slot_of(head : Bytes, mark : ImmArray[Int]) -> Option[Bytes] {
+  if starts_so(head, mark) && head.length() >= head_len { Some(head.slice(mark_len + 1, head_len)) } else { None }
+}
+
+fn Safe::seal(self : Safe, name : String, k : Key, plain : Bytes) -> Result[Bytes, String] {
+  let nonce = (self.random)(nonce_len)?
+  let head = head_of(mark_sealed, k.slot)
+  match crypto::xchacha20_poly1305_seal(k.key, nonce, joined([head, name.to_bytes()]), plain) {
+    Ok(ct) => Ok(joined([head, nonce, ct]))
+    Err(_) => Err(name + " is not sealed")
+  }
+}
+
+fn unseal(name : String, k : Key, raw : Bytes) -> Result[Bytes, Unread] {
+  let slot = slot_of(raw, mark_sealed)?
+  if raw.length() < head_len + nonce_len + tag_len || slot != k.slot { return Err(Unread::Damaged) }
+  let from = head_len + nonce_len
+  match crypto::xchacha20_poly1305_open(k.key, raw.slice(head_len, from), joined([raw.slice(0, head_len), name.to_bytes()]), raw.slice(from, raw.length())) {
+    Ok(plain) => Ok(plain)
+    Err(_) => Err(Unread::Damaged)
+  }
+}
+
+// ---- The key ----
+
+/// The few things asked of a store of keys, by the slot of one. A test can have one that fails (`safe_test.pion`).
+struct Keys {
+  /// It takes a key. What it gives back is kept in a file, and the key is not had without it.
+  wrap : (Bytes, Bytes) -> Result[Bytes, String]
+  unwrap : (Bytes, Bytes) -> Result[Bytes, Unread]
+  /// (none there: that is what was wanted)
+  forget : (Bytes) -> Result[Unit, String]
+}
+
+fn KeyIn::keys(self : KeyIn, random : (Int) -> Result[Bytes, String]) -> Keys {
+  match self {
+    KeyIn::System => Keys::{
+      wrap: fn(slot : Bytes, key : Bytes) -> Result[Bytes, String] {
+        match link_keystore::wrap_secret(hex(slot), key) { Ok(b) => Ok(b); Err(_) => Err("the system's store does not take the key") }
+      },
+      unwrap: fn(slot : Bytes, blob : Bytes) -> Result[Bytes, Unread] {
+        match link_keystore::unwrap_secret(hex(slot), blob) {
+          Ok(k) => Ok(k)
+          // (a store that is not all right may say so too, and have the key tomorrow)
+          Err(link_keystore::KeystoreErr::NotFound) => Err(if system_keeps(random) { Unread::KeyGone } else { Unread::Later })
+          Err(link_keystore::KeystoreErr::AuthFailed) | Err(link_keystore::KeystoreErr::BadArg) => Err(Unread::Damaged)
+          Err(_) => Err(Unread::Later)
+        }
+      },
+      forget: fn(slot : Bytes) -> Result[Unit, String] {
+        match link_keystore::forget_secret(hex(slot)) { Ok(_) => Ok(()); Err(_) => Err("the system's store does not forget the key") }
+      },
+    }
+    KeyIn::File => Keys::{
+      wrap: fn(_slot : Bytes, key : Bytes) -> Result[Bytes, String] { Ok(key) },
+      unwrap: fn(_slot : Bytes, blob : Bytes) -> Result[Bytes, Unread] { if blob.length() == 32 { Ok(blob) } else { Err(Unread::Damaged) } },
+      forget: fn(_slot : Bytes) -> Result[Unit, String] { Ok(()) },
+    }
+    KeyIn::Locked => Keys::{
+      wrap: fn(_slot : Bytes, _key : Bytes) -> Result[Bytes, String] { Err("the system's store is locked") },
+      unwrap: fn(_slot : Bytes, _blob : Bytes) -> Result[Bytes, Unread] { Err(Unread::Later) },
+      forget: fn(_slot : Bytes) -> Result[Unit, String] { Err("the system's store is locked") },
+    }
+  }
+}
+
+/// Whether the system's store takes a key, gives the same one back, and forgets it. Only then is it believed that it has none.
+fn system_keeps(random : (Int) -> Result[Bytes, String]) -> Bool {
+  match (random(slot_len), random(32)) {
+    (Ok(slot), Ok(key)) => {
+      let name = hex(slot)
+      let kept = match link_keystore::wrap_secret(name, key) {
+        Ok(blob) => link_keystore::unwrap_secret(name, blob) is Ok(back) && back == key
+        Err(_) => false
+      }
+      // (asked for even if it did not come back: it may be there)
+      let gone = link_keystore::forget_secret(name).is_ok()
+      kept && gone
+    }
+    _ => false
+  }
+}
+
+fn Safe::read_key(self : Safe) -> Result[Option[Key], Unread] {
+  let raw = match (self.disk.read)(key_file) {
+    Ok(Some(b)) => b
+    Ok(None) => return Ok(None)
+    Err(_) => return Err(Unread::Blocked)
+  }
+  let slot = slot_of(raw, mark_key)?
+  let key = (self.keys.unwrap)(slot, raw.slice(head_len, raw.length()))?
+  Ok(Some(Key::{ slot: slot, key: key }))
+}
+
+/// The key to seal with: the one of what is kept, or one made now, where nothing is kept yet.
+fn Safe::key_to_seal(self : Safe) -> Result[Key, String] {
+  match self.key { Some(k) => return Ok(k); None => () }
+  // (it could not be put aside when this was opened, or cleared)
+  if (self.disk.names)()?.contains(key_file) { let _ = self.puts_key_aside()? }
+  let slot = (self.random)(slot_len)?
+  let key = (self.random)(32)?
+  let blob = (self.keys.wrap)(slot, key)?
+  match self.puts_key(slot, key, blob) {
+    Ok(k) => {
+      self.key = Some(k)
+      Ok(k)
+    }
+    Err(why) => {
+      // (nobody would know that the store has it)
+      let _ = (self.keys.forget)(slot)
+      Err(why)
+    }
+  }
+}
+
+fn Safe::puts_key(self : Safe, slot : Bytes, key : Bytes, blob : Bytes) -> Result[Key, String] {
+  (self.disk.write)(key_fresh, joined([head_of(mark_key, slot), blob]))?
+  // (the last one was put aside, if there was one. Were only this one there for good, nobody would know of that one any more)
+  (self.disk.settle)()?
+  (self.disk.put)(key_fresh, key_file)?
+  (self.disk.settle)()?
+  // What will be there after a restart is what counts, not what is at hand now.
+  match self.read_key() { Ok(Some(k)) if k.key == key => Ok(k); _ => Err("the key does not come back as it was given") }
+}
+
+fn Safe::old_key_name(self : Safe) -> Result[String, String] { Ok(key_file + "." + hex((self.random)(name_len / 2)?)) }
+
+/// `key` is of chats that are gone. From here on nothing is sealed with it, whatever comes of the rest. What its name is now.
+fn Safe::puts_key_aside(self : Safe) -> Result[String, String] {
+  let name = self.old_key_name()?
+  // (gone for good: chats that came back would be there without it)
+  (self.disk.settle)()?
+  (self.disk.put)(key_file, name)?
+  Ok(name)
+}
+
+/// The slot of the key `chats` is sealed with, as far as that can be told.
+fn Safe::slot_of_chats(self : Safe) -> Option[Bytes] {
+  match self.key {
+    Some(k) => Some(k.slot)
+    None => match (self.disk.head)(chats_file, head_len) { Ok(Some(head)) => any_slot_of(head, mark_sealed); _ => None }
+  }
+}
+
+/// `names` has a file that says which key `chats` is sealed with, or gets one. `key` may be lost, or damaged: then only `chats` says
+/// it, and that one is to go.
+fn Safe::notes_key(self : Safe, names : Array[String]) -> Result[Unit, String] {
+  guard self.slot_of_chats() is Some(slot) else { return Ok(()) }
+  for name in names {
+    if (name == key_file || is_old_key(name)) && (self.disk.head)(name, head_len) is Ok(Some(head)) && any_slot_of(head, mark_key) is Some(its) && its == slot { return Ok(()) }
+  }
+  let name = self.old_key_name()?
+  (self.disk.write)(name, head_of(mark_key, slot))?
+  (self.disk.settle)()?
+  names.push(name)
+  Ok(())
+}
+
+/// The system's store lets go of every key among `names` that nothing is sealed with any more. A file that says which one that is
+/// stays as long as the store has it.
+fn Safe::drops_keys(self : Safe, names : Array[String]) -> Result[Unit, String] {
+  let mut end : Result[Unit, String] = Ok(())
+  let old : Array[String] = []
+  for name in names {
+    if is_old_key(name) { old.push(name) }
+    if name == key_file && self.key is None { match self.puts_key_aside() { Ok(aside) => old.push(aside); Err(why) => end = Err(why) } }
+  }
+  for name in old { match self.drops_key(name) { Ok(_) => (); Err(why) => end = Err(why) } }
+  end
+}
+
+fn Safe::drops_key(self : Safe, name : String) -> Result[Unit, String] {
+  let head = match (self.disk.head)(name, head_len)? { Some(b) => b; None => return Ok(()) }
+  if any_slot_of(head, mark_key) is Some(slot) {
+    // (a copy somebody made of the one that is used)
+    let used = match self.key { Some(k) => k.slot == slot; None => false }
+    if !used { (self.keys.forget)(slot)? }
+  }
+  (self.disk.remove)(name)
+}
+
+// ---- What is kept ----
+
+/// All that is kept here. Nothing of it: no chats yet.
+fn Safe::open(self : Safe) -> Result[ImmArray[Kept], Unread] {
+  self.opened = false
+  self.going = false
+  self.key = None
+  self.named = Map::new()
+  let names = match (self.disk.names)() { Ok(all) => all; Err(_) => return Err(Unread::Blocked) }
+  let raw = match (self.disk.read)(chats_file) { Ok(r) => r; Err(_) => return Err(Unread::Blocked) }
+  let raw = match raw {
+    Some(b) => b
+    None => {
+      self.opened = true
+      self.sweeps(names)
+      return Ok([])
+    }
+  }
+  // (said before the key is asked for: a newer app may keep its key in another way)
+  let _ = slot_of(raw, mark_sealed)?
+  let k = match self.read_key()? { Some(k) => k; None => return Err(Unread::KeyGone) }
+  let out : Array[Kept] = []
+  let named : Map[Int, Named] = Map::new()
+  let plain = unseal(chats_file, k, raw)?
+  let mut line = 0
+  while line < plain.length() && plain[line].to_int() != 10 { line = line + 1 }
+  if line == plain.length() { return Err(Unread::Damaged) }
+  let said = match json::parse(plain.slice(0, line).to_string()) { Ok(j) => j; Err(_) => return Err(Unread::Damaged) }
+  let mut from = line + 1
+  for one in said.get_array("people").unwrap_or([]) {
+    let at = one.get_i64("at").unwrap_or(-1L).to_int()
+    let len = one.get_i64("state").unwrap_or(-1L).to_int()
+    if at < 0 || len < 0 || from + len > plain.length() || named.get(at) is Some(_) { return Err(Unread::Damaged) }
+    let state = plain.slice(from, from + len).to_string()
+    from = from + len
+    let files : Array[String] = []
+    let parts : Array[String] = []
+    for part in one.get_array("parts").unwrap_or([]) {
+      let name = part.as_str().unwrap_or("")
+      if !is_part_name(name) { return Err(Unread::Damaged) }
+      match (self.disk.read)(name) {
+        Ok(Some(b)) => parts.push(unseal(name, k, b)?.to_string())
+        Ok(None) => return Err(Unread::Damaged)
+        Err(_) => return Err(Unread::Blocked)
+      }
+      files.push(name)
+    }
+    named.set(at, Named::{ state: state, files: files })
+    out.push(Kept::{ at: at, state: state, parts: parts.to_imm() })
+  }
+  if from != plain.length() { return Err(Unread::Damaged) }
+  self.opened = true
+  self.key = Some(k)
+  self.named = named
+  self.sweeps(names)
+  Ok(out.to_imm())
+}
+
+/// What a write that was stopped left behind, or a clearing. (If it does not go now, it does the next time.)
+fn Safe::sweeps(self : Safe, names : Array[String]) -> Unit {
+  let used : Map[String, Bool] = Map::new()
+  for at in self.named.keys() { if self.named.get(at) is Some(n) { for f in n.files { used.set(f, true) } } }
+  let left : Array[String] = []
+  let mut keys = false
+  for name in names {
+    if name == chats_file + ".new" || (is_part_name(name) && used.get(name) is None) { left.push(name) }
+    if is_old_key(name) || (name == key_file && self.key is None) { keys = true }
+  }
+  if left.length() == 0 && !keys { return () }
+  // (that `chats` was put there, or taken away, may not be for good yet, if whoever did it was stopped right then. The last one could
+  // still come back, and would want what goes here)
+  if (self.disk.settle)().is_err() { return () }
+  if keys { let _ = self.drops_keys(names) }
+  for name in left { let _ = (self.disk.remove)(name) }
+}
+
+/// All of `writes`, or nothing of them.
+fn Safe::keep(self : Safe, writes : ImmArray[Write]) -> Result[Unit, String] {
+  // (a clearing that was stopped comes first, as far as it can be done now)
+  if self.going { let _ = self.clear() }
+  if !self.opened { return Err("what is there was not read") }
+  let k = self.key_to_seal()?
+  let named : Map[Int, Named] = Map::new()
+  for at in self.named.keys() { if self.named.get(at) is Some(n) { named.set(at, n) } }
+  let made : Array[String] = []
+  let undo = fn(why : String) -> Result[Unit, String] {
+    for name in made { let _ = (self.disk.remove)(name) }
+    Err(why)
+  }
+  for one in writes {
+    let state = match one.state {
+      Some(s) => s
+      None => {
+        named.remove(one.at)
+        continue
+      }
+    }
+    let files = match named.get(one.at) { Some(n) => n.files.copy(); None => [] }
+    while files.length() > one.count { let _ = files.pop() }
+    while files.length() < one.count { files.push("") }
+    for part in one.parts {
+      let (n, text) = part
+      // (told, and then not needed any more)
+      if n < 0 || n >= one.count { continue }
+      let name = match (self.random)(name_len / 2) { Ok(b) => hex(b); Err(e) => return undo(e) }
+      let sealed = match self.seal(name, k, text.to_bytes()) { Ok(b) => b; Err(e) => return undo(e) }
+      made.push(name)
+      match (self.disk.write)(name, sealed) { Ok(_) => (); Err(e) => return undo(e) }
+      files[n] = name
+    }
+    for f in files { if f == "" { return undo("a part was never told") } }
+    named.set(one.at, Named::{ state: state, files: files })
+  }
+  let sealed = match self.seal(chats_file, k, chats_text(named)) { Ok(b) => b; Err(e) => return undo(e) }
+  let fresh = chats_file + ".new"
+  match (self.disk.write)(fresh, sealed) { Ok(_) => (); Err(e) => return undo(e) }
+  // (the names of the parts are there for good before anything counts on them)
+  if made.length() > 0 { match (self.disk.settle)() { Ok(_) => (); Err(e) => return undo(e) } }
+  match (self.disk.put)(fresh, chats_file) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = (self.disk.remove)(fresh)
+      return undo(e)
+    }
+  }
+  // From here on this is what is there, whatever comes of the rest.
+  let last = self.named
+  self.named = named
+  (self.disk.settle)()?
+  let used : Map[String, Bool] = Map::new()
+  for at in named.keys() { if named.get(at) is Some(n) { for f in n.files { used.set(f, true) } } }
+  for at in last.keys() {
+    if last.get(at) is Some(n) { for f in n.files { if used.get(f) is None { let _ = (self.disk.remove)(f) } } }
+  }
+  Ok(())
+}
+
+fn chats_text(named : Map[Int, Named]) -> Bytes {
+  let people : Array[json::Json] = []
+  let states = StringBuilder::new()
+  let ats = named.keys()
+  ats.sort()
+  for at in ats {
+    match named.get(at) {
+      Some(n) => {
+        let files : Array[json::Json] = []
+        for f in n.files { files.push(json::Json::str(f)) }
+        people.push(json::Json::obj([
+          ("at", json::Json::int(at.to_int64())), ("state", json::Json::int(n.state.length().to_int64())), ("parts", json::Json::arr(files)),
+        ]))
+        states.write_string(n.state)
+      }
+      None => ()
+    }
+  }
+  let head = json::stringify(json::Json::obj([("people", json::Json::arr(people))])).unwrap_or("{}")
+  (head + "\n" + states.to_string()).to_bytes()
+}
+
+/// Nothing is kept here any more, and what is left of it, or was copied, opens no more. Where some of that fails, it is told, and
+/// is done with the next try, or when this is opened the next time.
+fn Safe::clear(self : Safe) -> Result[Unit, String] {
+  let names = (self.disk.names)()?
+  self.notes_key(names)?
+  // Once this one is gone, there are no chats. All the rest is files that nobody names.
+  (self.disk.remove)(chats_file)?
+  self.opened = false
+  self.going = true
+  // (gone for good, before anything else is: what came back of them would want its key)
+  (self.disk.settle)()?
+  self.opened = true
+  self.going = false
+  self.key = None
+  self.named = Map::new()
+  let mut end = self.drops_keys(names)
+  let also = fn(r : Result[Unit, String]) -> Unit { if end.is_ok() { end = r } }
+  for name in names { if is_part_name(name) || name == chats_file + ".new" { also((self.disk.remove)(name)) } }
+  also((self.disk.settle)())
+  end
+}
