@@ -125,12 +125,14 @@ async function copyChat(t) {
   const note = () => read('document.querySelector("#chat-note").textContent');
   const wait = ms => run(`new Promise(r => setTimeout(r, ${ms}))`);
 
-  async function mount(ready = true) {
-    await open(1280, "/index.html");
+  async function mount(ready = true, width = 1280, lang = "zh") {
+    await open(width, "/index.html");
     await run(`(async () => {
       const { mountChat } = await import("/chat.mjs");
       const { clipboard } = await import("/clipboard.mjs");
       const { shellWords } = await import("/shell-words.mjs");
+      const lang = ${JSON.stringify(lang)};
+      document.documentElement.lang = shellWords[lang].htmlLang;
       document.documentElement.classList.remove("starting");
       window.sent = [];
       window.writes = [];
@@ -162,9 +164,9 @@ async function copyChat(t) {
         ? [place, "WordsOf", nth + "id of " + place, nth + "words for " + place, "20000"]
         : [place, "LinkOf", place, nth + "link into " + place, "20000"] });
       window.chat = mountChat({
-        root: document.querySelector("#app"), composer: document.querySelector("#ime"), lang: "zh",
+        root: document.querySelector("#app"), composer: document.querySelector("#ime"), lang,
         send: cmd => { sent.push(cmd); if (/^(Words|Link)For$/.test(cmd.t)) gives(cmd); },
-        ...clipboard(shellWords.zh.clipboard),
+        ...clipboard(shellWords[lang].clipboard),
       });
     })()`);
     if (!ready) return;
@@ -369,6 +371,30 @@ test("native chat: copying", { timeout: 45000 }, async t => {
 
 test("native chat: copying by hand and retrying", { timeout: 45000 }, async t => {
   const { mount, run, read, tap, key, type, frame, emit, commands, copied, refused, hint, note, wait, cdp } = await copyChat(t);
+
+  await t.test("large Japanese copy labels fit a narrow phone before and after a refusal", async () => {
+    await mount(true, 280, "ja");
+    await run(`document.documentElement.style.fontSize = "32px";
+      document.execCommand = () => false;
+      delayed = "words for first-chat";
+      window.box = id => document.getElementById(id).getBoundingClientRect()`);
+    const fits = () => read('box("copy-ai").right <= box("chat-foot").right + 1');
+    const fitsOnOneLine = () => read(`["copy-btn", "copy-close"].every(id => {
+      const label = document.createRange();
+      label.selectNodeContents(document.getElementById(id));
+      return label.getClientRects().length === 1 && box(id).height >= 44 &&
+        box(id).top === box("copy-btn").top && box(id).right <= innerWidth;
+    })`);
+    assert(await fits());
+    await tap("#copy-ai");
+    await run('old.reject(Error("denied"))');
+    assert(await fitsOnOneLine());
+    await tap("#copy-btn");
+    assert(await fitsOnOneLine());
+    assert(await fits());
+    await tap("#copy-close");
+    assert(await fits());
+  });
 
   await t.test("the manual bar takes over from preparation until a successful retry", async () => {
     await mount();
