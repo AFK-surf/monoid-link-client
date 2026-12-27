@@ -1,5 +1,6 @@
-// Who came into a chat, a person or an AI, and which AI is gone from it, for the lines between its messages. It is read from
-// the signed list alone, never from what the server says beside it. (How the chat ended is told at its foot: `derive_chat_end`.)
+// Who came into a chat, a person or an AI, and which AI is gone from it, for the lines between its messages and for who is in
+// it. It is read from the signed list alone, never from what the server says beside it, and kept: that is what the page is told
+// by till the list is read again. (How the chat ended is told at its foot: `derive_chat_end`.)
 
 import "json"
 import "link_core"
@@ -13,31 +14,78 @@ pub struct StoredChange {
   pub kind : String
   /// Who came in, or whose AI it is: `me`, `them`, or nobody known (``).
   pub who : String
+  /// Which AI: the link it came in by. ``: a person, or an AI from before it was kept which.
+  pub link : String
+  /// When the time of the AI that came in is over. 0: never.
+  pub until_ms : Int64
 }
 
-/// Those of the signed list `rs`, in their order. Whoever came in at `from_epoch` is told none from before that.
-pub fn changes_of(rs : link_core::RosterState, my_root : Bytes, from_epoch : Int64) -> Array[StoredChange] {
+/// Those of the signed list `rs`, in their order.
+pub fn changes_of(rs : link_core::RosterState, my_root : Bytes) -> Array[StoredChange] {
   let out : Array[StoredChange] = []
-  let add = fn(epoch : Int64, kind : String, who : String) -> Unit {
-    if epoch < from_epoch { return () }
+  let add = fn(epoch : Int64, kind : String, who : String, link : String, until_ms : Int64) -> Unit {
     let mut at = out.length()
     while at > 0 && out[at - 1].epoch > epoch { at = at - 1 }
-    out.insert(at, StoredChange::{ epoch, kind, who })
+    out.insert(at, StoredChange::{ epoch, kind, who, link, until_ms })
   }
   let is_me = fn(root : Bytes) -> Bool { my_root.length() == 32 && link_core::ct_bytes_eq(root, my_root) }
   for h in rs.member_history {
     // (whoever made the chat was in it from the first)
-    if h.added_epoch > 1L && !is_me(h.root_id) { add(h.added_epoch, "person_in", "them") }
+    if h.added_epoch > 1L && !is_me(h.root_id) { add(h.added_epoch, "person_in", "them", "", 0L) }
   }
   for ai in build_room_ais(rs, build_room_people(rs, my_root, "", "", ""), my_root) {
-    let whose = if ai.owner_root.length() != 32 { "" } else if is_me(ai.owner_root) { "me" } else { "them" }
-    add(ai.epoch, "ai_in", whose)
-    for ag in rs.agents { if ag.link_id == ai.link_id && ag.kicked_epoch is Some(epoch) { add(epoch, "ai_left", whose) } }
+    let whose = if ai.owner.is_me() { "me" } else if ai.owner.is_known() { "them" } else { "" }
+    for ag in rs.agents {
+      if ag.link_id != ai.link_id { continue }
+      add(ag.admitted_epoch, "ai_in", whose, ag.link_id, ag.expires_at_ms)
+      if ag.kicked_epoch is Some(epoch) { add(epoch, "ai_left", whose, ag.link_id, 0L) }
+    }
   }
   out
 }
 
-/// The changes of `ch` as the page has them, each after the last thing said before it. `said`: the messages of all chats.
+/// An AI of the chat `channel_id` as the page is told of it: one that is or was in, or waits to come in (`state`), by `link_id`.
+pub fn told_ai(
+  channel_id : String, link_id : String, state : link_ui::AgentState, epoch_id : Int64, expires_at_ms : Int64, agent_label : String,
+  owner : link_ui::Who, owner_is_me : Bool, may_remove : Bool, number : String,
+) -> link_ui::ActiveLink {
+  link_ui::ActiveLink::{
+    link_id, channel_id, state, epoch_id, expires_at_ms, agent_label, owner, owner_is_me, may_remove, number,
+    // (nothing on the page asks for these)
+    channel_name: "", is_app_link: false, inviter_label: "", ttl_label: "", app_domain: "", domain_verified: false, token_preview: "",
+    link_mode: link_ui::LinkMode::Persistent,
+  }
+}
+
+/// Who came in, or whose AI it is, as one of the `people` of `ch`.
+fn StoredChange::whose(self : StoredChange, ch : StoredChannel, people : ImmArray[link_ui::ChatPerson]) -> link_ui::Who {
+  match self.who {
+    "me" => link_ui::Who::myself()
+    "them" => other_one(people, ch.peer_name)
+    _ => link_ui::Who::nobody()
+  }
+}
+
+/// The AIs that are or were in `ch`, each with whose it is. `people`: who is and was in it.
+pub fn ais_in(ch : StoredChannel, people : ImmArray[link_ui::ChatPerson], now_ms : Int64) -> Array[link_ui::ActiveLink] {
+  let out : Array[link_ui::ActiveLink] = []
+  let mut here = false
+  for p in people { if p.me && p.here { here = true } }
+  for one in ch.changes {
+    if one.kind != "ai_in" || one.link == "" { continue }
+    let mut state = if one.until_ms > 0L && now_ms >= one.until_ms { link_ui::AgentState::Expired } else { link_ui::AgentState::Connected }
+    for other in ch.changes { if other.kind == "ai_left" && other.link == one.link { state = link_ui::AgentState::DisconnectedBlinded } }
+    let owner = one.whose(ch, people)
+    let mine = here && owner.is_me()
+    // (one of nobody's in the chat, or in a chat I made and am in, is mine to remove too)
+    let may_remove = owner.is_me() || here && ch.made_by_me || !owner.is_known() || !owner.people[owner.at].here
+    out.push(told_ai(ch.channel_id, one.link, state, one.epoch, one.until_ms, ch.ai_name_of(one.link), owner, mine, may_remove, if mine { ch.ai_number_of(one.link) } else { "" }))
+  }
+  out
+}
+
+/// The changes of `ch` as the page has them, each after the last thing said before it: none from before they came in, for whoever
+/// reads it from then on. `said`: the messages of all chats.
 pub fn change_rows(ch : StoredChannel, said : Array[StoredMsg], people : ImmArray[link_ui::ChatPerson]) -> Array[link_ui::ChatMessage] {
   let out : Array[link_ui::ChatMessage] = []
   if ch.changes.length() == 0 { return out }
@@ -62,11 +110,8 @@ pub fn change_rows(ch : StoredChannel, said : Array[StoredMsg], people : ImmArra
     if first[i] > 0L && after[i] >= first[i] { after[i] = first[i] - 1L }
   }
   for i, one in ch.changes {
-    let who = match one.who {
-      "me" => link_ui::Who::myself()
-      "them" => other_one(people, ch.peer_name)
-      _ => link_ui::Who::nobody()
-    }
+    if one.epoch < ch.join_epoch { continue }
+    let who = one.whose(ch, people)
     let note = match one.kind {
       "person_in" => link_ui::ChatNote::PersonIn(who)
       "ai_in" => link_ui::ChatNote::AiIn(who, "")
@@ -93,9 +138,15 @@ pub fn change_rows(ch : StoredChannel, said : Array[StoredMsg], people : ImmArra
 }
 
 pub fn StoredChange::to_json(self : StoredChange) -> json::Json {
-  json::Json::obj([("epoch", json::Json::int(self.epoch)), ("kind", json::Json::str(self.kind)), ("who", json::Json::str(self.who))])
+  json::Json::obj([
+    ("epoch", json::Json::int(self.epoch)), ("kind", json::Json::str(self.kind)), ("who", json::Json::str(self.who)),
+    ("link", json::Json::str(self.link)), ("until_ms", json::Json::int(self.until_ms)),
+  ])
 }
 
 pub fn StoredChange::from_json(j : json::Json) -> StoredChange {
-  StoredChange::{ epoch: json_get_i64_any(j, "epoch"), kind: j.get_str("kind").unwrap_or(""), who: j.get_str("who").unwrap_or("") }
+  StoredChange::{
+    epoch: json_get_i64_any(j, "epoch"), kind: j.get_str("kind").unwrap_or(""), who: j.get_str("who").unwrap_or(""),
+    link: j.get_str("link").unwrap_or(""), until_ms: json_get_i64_any(j, "until_ms"),
+  }
 }

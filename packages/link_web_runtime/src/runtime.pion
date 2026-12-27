@@ -770,7 +770,7 @@ fn do_guest_auth_request(r : WebRuntime) -> Unit {
 
 fn ensure_guest_then(r : WebRuntime, lookup_key_b64 : String, on_ok : () -> Unit, on_err : (link_ui::Notice, Option[link_ui::LinkTrouble]) -> Unit) -> Unit {
   if !r.page.boot_store_done || !r.page.boot_hash_done || r.page.store_corrupt || r.page.tab_locked {
-    r.page.log("monoid.link ensure_guest_then refused: boot incomplete, store_corrupt, or tab_locked")
+    r.page.log("monoid.link not ready to sign up")
     on_err(link_ui::Notice::Nothing, None)
     return ()
   }
@@ -1296,14 +1296,18 @@ fn emit_channel(r : WebRuntime, ch : StoredChannel) -> Unit {
   emit_channel_with(r, ch, people, kept_end(ch, people))
 }
 
-/// The AIs of the chat, each with whose it is.
+/// The AIs of the chat, each with whose it is, by its signed list `rs`.
 fn emit_ais(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState) -> Unit {
-  let ch_name = if ch.peer_name != "" { ch.peer_name } else if ch.title != "" { ch.title } else { "chat " + short_id(ch.channel_id) }
-  let ais = ais_of(r, ch, rs)
-  for lnk in active_links_from_roster(ch.channel_id, ch_name, rs, ais, r.page.now(), number_of=fn(lid : String) -> String { ch.ai_number_of(lid) }, name_of=fn(lid : String) -> String { ch.ai_name_of(lid) }) {
+  keep_changes(r, ch, rs)
+  tell_ais(r, ch)
+  tell_takes_asides(r, ch, rs, ais_of(r, ch, rs))
+}
+
+/// The same by what was kept of that list.
+fn tell_ais(r : WebRuntime, ch : StoredChannel) -> Unit {
+  for lnk in ais_in(ch, people_of(r, ch), r.page.now()) {
     (r.emit)(link_ui::Ev::HydrateLink(lnk))
   }
-  tell_takes_asides(r, ch, rs, ais)
 }
 
 /// The page is told of the chat `cid`, from now on.
@@ -1439,7 +1443,12 @@ fn emit_unsent_messages(r : WebRuntime) -> Unit {
 /// Tells the page all there is, of all of them. `first`: whoever is first.
 fn hydrate_all_from_state(first : WebRuntime) -> Unit {
   hydrate_account_ui(first)
-  for r in first.page.selves { for ch in r.state.channels { emit_channel(r, ch) } }
+  for r in first.page.selves {
+    for ch in r.state.channels {
+      emit_channel(r, ch)
+      tell_ais(r, ch)
+    }
+  }
   for r in first.page.selves {
     // Messages of different chats can alternate. Share a chat's people only
     // while restoring this account, as the next update may change the names.
@@ -1467,17 +1476,7 @@ fn tell_changes(r : WebRuntime, ch : StoredChannel) -> Unit {
   if r.changes_by.get(ch.channel_id) == Some(by) {
     return ()
   }
-  match find_verified_roster(r, ch.channel_id) {
-    Some(rs) => {
-      let now = changes_of(rs, b64u_or_empty(r.state.root_id_b64), ch.join_epoch)
-      if now != ch.changes {
-        ch.changes = now
-        r.state.upsert_channel(ch)
-        save_state(r)
-      }
-    }
-    None => ()
-  }
+  match find_verified_roster(r, ch.channel_id) { Some(rs) => keep_changes(r, ch, rs); None => () }
   if has_str(r.untold, ch.channel_id) {
     return ()
   }
@@ -1490,6 +1489,15 @@ fn tell_changes(r : WebRuntime, ch : StoredChannel) -> Unit {
     (r.emit)(link_ui::Ev::HydrateMessage(row))
   }
   r.told_changes.set(ch.channel_id, rows)
+}
+
+fn keep_changes(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState) -> Unit {
+  let now = changes_of(rs, b64u_or_empty(r.state.root_id_b64))
+  if now != ch.changes {
+    ch.changes = now
+    r.state.upsert_channel(ch)
+    save_state(r)
+  }
 }
 
 /// `m` is kept, as one more of `ch`. One from before the last change moves the line of that: it is looked for anew.
@@ -2237,27 +2245,7 @@ fn post_ai_invite(r : WebRuntime, p : Promised, rs : link_core::RosterState, ch 
     }
     // (or its AI is in by now, or was taken out)
     if waits_for_ai(r, link_id) {
-      let ch_name = if ch.peer_name != "" { ch.peer_name } else if ch.title != "" { ch.title } else { "chat " + short_id(cid) }
-      (r.emit)(link_ui::Ev::HydrateLink(link_ui::ActiveLink::{
-        link_id,
-        channel_id: cid,
-        channel_name: ch_name,
-        is_app_link: false,
-        inviter_label: r.state.display_name,
-        state: link_ui::AgentState::WaitingRedeem,
-        epoch_id: rs.current_epoch,
-        ttl_label: "",
-        app_domain: "",
-        domain_verified: false,
-        token_preview: "",
-        expires_at_ms: 0L,
-        agent_label: label,
-        link_mode: link_ui::LinkMode::Persistent,
-        owner_is_me: true,
-        may_remove: true,
-        owner: link_ui::Who::myself(),
-        number,
-      }))
+      (r.emit)(link_ui::Ev::HydrateLink(told_ai(cid, link_id, link_ui::AgentState::WaitingRedeem, rs.current_epoch, 0L, label, link_ui::Who::myself(), true, true, number)))
     }
     on_done(None)
     // What was given before for this chat and is not used lets nobody in any more.
@@ -2475,7 +2463,6 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
   }
   fetch_live_roster_for_write(r, cid, fn(info : json::Json, bundle : VerifiedRosterBundle, chains : Array[link_core::VerifiedMemberChain], ch : StoredChannel) -> Unit {
     let rs = bundle.roster
-    let ch_name = if ch.peer_name != "" { ch.peer_name } else if ch.title != "" { ch.title } else { "chat " + short_id(cid) }
     // Check whether this AI is already recorded in the verified signed roster.
     for ag in rs.agents {
       if ag.link_id == lid {
@@ -2533,7 +2520,7 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
       return ()
     }
     if missing.length() > 0 {
-      r.page.log("monoid.link lets an AI in without " + missing.length().to_string() + " keys of the chat, which nobody has here")
+      r.page.log("monoid.link keys not had for an AI: " + missing.length().to_string())
     }
     resolve_admit_anchor(r, cid, ch, info, rs, fn(anc_res : Result[(Int64, Bytes), (Int, String)]) -> Unit {
       let (anchor_seq, anchor_hash) = match anc_res {
@@ -4328,11 +4315,10 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
           }
         }
         if tampered_cached {
-          r.page.log("monoid.link cached epoch key commit mismatch; cleared and refetching")
+          r.page.log("monoid.link a kept key is wrong")
         }
 
         let missing_eps = epochs_without_key(ch, rs, my_root)
-        let ch_name = if ch.peer_name != "" { ch.peer_name } else if ch.title != "" { ch.title } else { "chat " + short_id(cid) }
         let emit_and_fetch = fn(keys_ok : Bool, failed_key_eps : Array[Int64]) -> Unit {
           r.state.upsert_channel(ch)
           save_state(r)
