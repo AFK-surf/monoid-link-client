@@ -41,6 +41,16 @@ struct WebPage {
   mut cleared_as_elsewhere : Bool
   /// What the page was given to let an AI of mine or somebody else in, as long as it is of use (`given.pion`). In memory alone.
   mut promised : Array[Promised]
+  /// What the page was told last of their devices (`Ev::Devices`).
+  mut devices_told : Array[link_ui::OwnDevice]
+  /// Another device of theirs put this one out: what is theirs goes from here, as soon as that can be (`put_out_here`).
+  mut taken_out : Bool
+  /// And it is all wiped now, for the one called this put it out.
+  mut put_out_by : Option[String]
+  /// The last place that anybody had in what is being wiped.
+  mut last_at : Int
+  /// The page has what was kept, and goes on by itself.
+  mut ready : Bool
 }
 
 fn WebPage::new(emit : (link_ui::Ev) -> Unit, dispatch : (String) -> Unit) -> WebPage {
@@ -49,6 +59,7 @@ fn WebPage::new(emit : (link_ui::Ev) -> Unit, dispatch : (String) -> Unit) -> We
     pending_clear_notify: false, active_clear_in_flight: false, pending_boot_cmds: [], looked_at: false, on_phone: false,
     device_name: "",
     pair: None, pair_line: pair_lines_from, moving_in: None, elsewhere: false, cleared_as_elsewhere: false, promised: [],
+    devices_told: [], taken_out: false, put_out_by: None, last_at: 0, ready: false,
   }
 }
 
@@ -292,10 +303,17 @@ fn pair_of(page : WebPage) -> Pair {
               r.state.group = group
               r.state.keep_mate(mate)
               r.state.goes_out(mate.device_id, !stays)
+              if stays { r.state.met_whole(mate.device_id) } else { r.state.meets_half(mate.device_id, false) }
               save_state(r)
               tell_kept_elsewhere(page)
             }
             None => ()
+          }
+        },
+        gives: fn(user_id : String, device_id : String) -> Unit {
+          if self_of_user(user_id) is Some(r) {
+            r.state.meets_half(device_id, true)
+            save_state(r)
           }
         },
         put_out: fn(user_id : String, device_id : String) -> Unit {
@@ -520,13 +538,43 @@ fn read_my_name(r : WebRuntime) -> Unit {
 fn clear_state_and_reset(page : WebPage) -> Unit {
   match page.pair { Some(p) => p.halt(); None => () }
   page.moving_in = None
-  for r in rt_slot { forget_who_was_here(r) }
+  for r in rt_slot {
+    forget_who_was_here(r)
+    if r.at > page.last_at { page.last_at = r.at }
+  }
   while rt_slot.length() > 1 { let _ = rt_slot.pop() }
   page.store_corrupt = false
   page.cleared_as_elsewhere = false
+  page.devices_told = []
+  page.taken_out = false
+  page.put_out_by = None
   page.pending_clear_notify = true
   page.pending_boot_cmds.clear()
   web_op("store_clear", "")
+}
+
+/// What was kept here is wiped: this is as on a first visit. Only that another device of theirs put this one out is still known,
+/// till they say that they start anew.
+fn all_wiped(page : WebPage) -> Unit {
+  page.active_clear_in_flight = false
+  let (tell, by) = (page.pending_clear_notify, page.put_out_by)
+  page.pending_clear_notify = false
+  page.put_out_by = None
+  let first = rt()
+  if by is Some(_) {
+    first.state.removed_by = by
+    store_state(0, first.state)
+    // (found out at the start, which goes on now)
+    if !page.ready { return maybe_finish_boot(page) }
+  }
+  (page.emit)(link_ui::Ev::HydrateAccount("", "", 0L, true, true))
+  (page.emit)(link_ui::Ev::HydrateProfile("", ""))
+  tell_kept_elsewhere(page)
+  account_told(first)
+  match by {
+    Some(name) => (page.emit)(link_ui::Ev::RemovedHere(name))
+    None => if tell { (page.emit)(link_ui::Ev::LocalChatsCleared) }
+  }
 }
 
 /// Leaves the chats, and wipes this device after that: nothing is wiped while one of them could not be left. Where a person
@@ -640,30 +688,35 @@ fn has_another(st : WebState, chain : link_core::PersonChainState) -> Bool {
 /// to have said so (`Mate::has`).
 pub fn is_on_a_mate(st : WebState) -> Bool {
   if st.mates.length() == 0 { return false }
-  match my_person_chain(st) {
-    Ok(chain) => {
-      for m in st.mates {
-        if m.has && m.device_id != st.device_id && !st.putting_out.contains(m.device_id) && is_device_active_on_chain(chain, m.device_id) { return true }
-      }
-      false
-    }
-    Err(_) => false
-  }
+  match my_person_chain(st) { Ok(chain) => has_whole_mate(st, chain); Err(_) => false }
 }
 
-/// Tells the page whether all the chats here are on another device of theirs, wherever that is not what it was told last.
+fn has_whole_mate(st : WebState, chain : link_core::PersonChainState) -> Bool {
+  for m in st.mates {
+    if m.has && m.device_id != st.device_id && !st.putting_out.contains(m.device_id) && is_device_active_on_chain(chain, m.device_id) { return true }
+  }
+  false
+}
+
+fn is_elsewhere(r : WebRuntime) -> Bool {
+  r.state.mates.length() > 0 && chain_of(r) is Some(chain) && has_whole_mate(r.state, chain)
+}
+
+/// Tells the page whether all the chats here are on another device of theirs, wherever that is not what it was told last, and
+/// which devices those are.
 fn tell_kept_elsewhere(page : WebPage) -> Unit {
   let mut chats = 0
   let mut only_here = false
   for r in rt_slot {
     chats = chats + r.state.channels.length()
-    if !only_here && r.state.channels.length() > 0 && !is_on_a_mate(r.state) { only_here = true }
+    if !only_here && r.state.channels.length() > 0 && !is_elsewhere(r) { only_here = true }
   }
   let now = chats > 0 && !only_here
   if now != page.elsewhere {
     page.elsewhere = now
     (page.emit)(link_ui::Ev::KeptElsewhere(now))
   }
+  tell_devices(page)
 }
 
 /// How this device lets go of one of them, once every chat is left that was to be.
@@ -741,8 +794,8 @@ fn read_own_chain(r : WebRuntime, then : (Result[link_core::PersonChainState, (I
   })
 }
 
-/// Takes the devices that are to go (`WebState::putting_out`) off the chain of `r`, one after the other. What the server did
-/// not answer is asked again with the next ping, and what it refused with the next line to it.
+/// Takes the devices that are to go (`WebState::putting_out`) off the chain of `r`, one after the other, and mends the chats
+/// then. What the server did not answer is asked again with the next ping, and what it refused with the next line to it.
 fn put_out_due(r : WebRuntime) -> Unit {
   // (while this device is cleared it takes itself off: one change of a chain at a time)
   if r.put_out_under_way || r.page.tab_locked || r.page.store_corrupt || r.page.active_clear_in_flight || r.state.session_token == "" { return () }
@@ -757,6 +810,7 @@ fn put_out_due(r : WebRuntime) -> Unit {
       if parse_http_status_ok(st) {
         r.state.goes_out(id, false)
         r.state.forget_mate(id)
+        r.mend_tried.clear()
         save_state(r)
         tell_kept_elsewhere(r.page)
         put_out_due(r)
@@ -764,11 +818,16 @@ fn put_out_due(r : WebRuntime) -> Unit {
         eprintln("monoid.link device put out: HTTP " + st.to_string() + " " + parse_error_code(body))
         if !is_transient_keychain_http_status(st) {
           r.put_out_refused.push(id)
+          tell_devices(r.page)
           put_out_due(r)
         }
       }
+      // (what was held back for that)
+      if goes_now(r).length() == 0 { kick_send_drain(r) }
+      put_out_or_not(r)
     })
   }
+  mend_due(r)
 }
 
 /// The device `device_id` is none of this person any more. `then` is told what the server said to it, which may be that it

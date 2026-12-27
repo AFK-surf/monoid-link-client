@@ -1,0 +1,520 @@
+// The devices of a person, and what is to be done once one of them was put out.
+//
+// Off their chain it can ask the server for nothing any more, and nobody takes its word for theirs. But it still has what it
+// had: the keys of their chats, the link into a chat that nobody came in by yet, and the words for an AI it made itself. So
+// each chat is mended: it gets another link, those words are taken back, and it gets another key, in this order. (Every new key
+// is sealed for the link, too: made any earlier, the old link would open it.) Nothing more is said in a chat before that.
+//
+// What is to be done is written down nowhere. It is seen in the signed list of the chat and in their chain, each time anew:
+// so it goes on after this page was closed, and on whichever of their other devices is there.
+
+import "link_core"
+import "link_model" as link_ui
+
+// ---- What it knows ----
+
+/// Those that another device of theirs took off `chain`. (One that took itself off was cleared by its person.)
+pub fn put_out_on(chain : link_core::PersonChainState) -> Array[link_core::ChainDeviceState] {
+  let out : Array[link_core::ChainDeviceState] = []
+  for d in chain.devices { if d.revoked && !d.left { out.push(d) } }
+  out
+}
+
+/// Whether `d`, which was put out or is about to be, may have the link `link` into a chat of theirs, as far as it is known to
+/// whoever is kept as `st`: it opened it, or was given it with all there was when it came.
+fn knows_link(st : WebState, d : link_core::ChainDeviceState, link : link_core::RosterJoinLink) -> Bool {
+  let id = d.device.device_id
+  if link.opened_by == id { return true }
+  // (whoever opened it knew that this one was put out)
+  if d.revoked_seq is Some(seq) && link.opened_kc_seq >= seq { return false }
+  // (that is known where it was put there from. Whatever another one of theirs put there may have been given everything)
+  if st.half_met_with(id) is Some(h) && !h.given { return false }
+  // (what it is given is taken after it is on the chain: a link may have been opened in between)
+  link.opened_kc_seq < d.added_seq || link.opened_at_ms <= d.device.added_at_ms + moves_last
+}
+
+/// Whether somebody can still come in by the link of the chat with the signed list `rs`, which is theirs, and a device that was
+/// put out may have it. `chain` is theirs. `also`: or one of these, which are about to be.
+pub fn link_is_known(st : WebState, chain : link_core::PersonChainState, rs : link_core::RosterState, now_ms : Int64, also~ : Array[String] = []) -> Bool {
+  match link_to_come_in_by(rs, now_ms) {
+    Some(link) if link_core::ct_bytes_eq(rs.creator_root_id, chain.root_id) => {
+      for d in chain.devices {
+        if ((d.revoked && !d.left) || also.contains(d.device.device_id)) && knows_link(st, d, link) { return true }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+/// The devices of theirs that are about to be put out: what is said or given from the moment on that they asked for it is not
+/// for those. They were told of any that the server would not take off (`refused`), and one that came to nothing has nothing.
+pub fn going_out(st : WebState, refused : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for id in st.putting_out {
+    if !refused.contains(id) && !(st.half_met_with(id) is Some(h) && !h.given) { out.push(id) }
+  }
+  out
+}
+
+/// Whether the words of the invite `p` may be known to a device that was put out. They are where they were made: no other
+/// device of theirs ever has them.
+pub fn is_void(st : WebState, chain : link_core::PersonChainState, p : PendingInvite) -> Bool {
+  for d in put_out_on(chain) {
+    let id = d.device.device_id
+    if p.made_by == id || (p.made_by == "" && !(st.half_met_with(id) is Some(h) && !h.given)) { return true }
+  }
+  false
+}
+
+/// The next invite into the chat `cid` that is to be taken back for that. `left_be`: those that could not be, just now.
+pub fn void_words(st : WebState, chain : link_core::PersonChainState, cid : String, left_be : Array[String]) -> Option[String] {
+  for p in st.pending_invites {
+    if p.channel_id == cid && !p.wait_stopped && !left_be.contains(p.link_id) && is_void(st, chain, p) { return Some(p.link_id) }
+  }
+  None
+}
+
+/// Whether the key the chat with the signed list `rs` has now may be known to a device that was put out: none of theirs made
+/// another one since, or it was sealed for a link that one has.
+pub fn wants_key(st : WebState, chain : link_core::PersonChainState, rs : link_core::RosterState) -> Bool {
+  let made = rs.minted_keychain_seq(chain.root_id).unwrap_or(-1L)
+  let theirs = link_core::ct_bytes_eq(rs.creator_root_id, chain.root_id)
+  for d in put_out_on(chain) {
+    if d.revoked_seq.unwrap_or(0L) > made { return true }
+    for link in rs.key_links { if theirs && knows_link(st, d, link) { return true } }
+  }
+  false
+}
+
+// ---- The list a page has of them ----
+
+/// One device of theirs, and what it is on the chain of each person they are: `(user id, device id)`.
+pub struct DeviceRow {
+  /// What it goes by among theirs, or, where that is not known here, one of its ids on a chain.
+  pub id : String
+  pub here : Bool
+  /// It was put together with this one, or told of by another one.
+  known : Bool
+  pub mut name : String
+  pub mut kind : link_ui::DeviceKind
+  pub mut added_at_ms : Int64
+  pub mut state : link_ui::DeviceState
+  pub on : Array[(String, String)]
+}
+
+/// What was put on their chains so close in time by a device this one was not told by is taken for one device.
+let same_time_ms : Int64 = 120000L
+
+fn DeviceRow::is_on(self : DeviceRow, user_id : String) -> Bool {
+  for one in self.on { if one.0 == user_id { return true } }
+  false
+}
+
+fn DeviceRow::comes_before(self : DeviceRow, other : DeviceRow) -> Bool {
+  if self.here != other.here { return self.here }
+  if self.added_at_ms != other.added_at_ms { return self.added_at_ms < other.added_at_ms }
+  self.id < other.id
+}
+
+/// The devices of whoever this one is: `selves`, each with their chain. It is the first of them, with this `name` and
+/// `phone`; the others follow as they came. `refused`: those that the server would not take off.
+pub fn device_rows(selves : Array[(WebState, link_core::PersonChainState)], name : String, phone : Bool, refused : Array[String]) -> Array[DeviceRow] {
+  let mut here_id = ""
+  for one in selves { if here_id == "" { here_id = one.0.group } }
+  for one in selves { if here_id == "" { here_id = one.0.device_id } }
+  let rows : Array[DeviceRow] = []
+  for one in selves {
+    let (st, chain) = one
+    if !is_device_active_on_chain(chain, st.device_id) { continue }
+    for d in chain.active_devices() {
+      let here = d.device_id == st.device_id
+      let goes = st.putting_out.contains(d.device_id)
+      let stays = goes && refused.contains(d.device_id)
+      // (one that is only just being put there, or goes off again by itself as that came to nothing, is none of theirs to see)
+      if goes && !stays && st.half_met_with(d.device_id) is Some(_) { continue }
+      let mate = st.mate(d.device_id)
+      let group = if here { here_id } else { match mate { Some(m) => m.group; None => "" } }
+      let mut row : Option[DeviceRow] = None
+      for r in rows {
+        let same = if group != "" { r.id == group } else {
+          let apart = r.added_at_ms - d.added_at_ms
+          !r.known && apart < same_time_ms && apart > -same_time_ms && !r.is_on(st.user_id)
+        }
+        if row is None && same { row = Some(r) }
+      }
+      let row = match row {
+        Some(r) => r
+        None => {
+          let r = DeviceRow::{
+            id: if group != "" { group } else { d.device_id }, here, known: group != "", name: if here { name } else { "" },
+            kind: if here { kind_of(phone) } else { link_ui::DeviceKind::Unknown },
+            added_at_ms: d.added_at_ms, state: link_ui::DeviceState::In, on: [],
+          }
+          rows.push(r)
+          r
+        }
+      }
+      if mate is Some(m) && !here {
+        if row.name == "" { row.name = m.name }
+        row.kind = kind_of(m.phone)
+      }
+      if d.added_at_ms < row.added_at_ms { row.added_at_ms = d.added_at_ms }
+      if stays { row.state = link_ui::DeviceState::Stays } else if goes && row.state == link_ui::DeviceState::In { row.state = link_ui::DeviceState::Going }
+      row.on.push((st.user_id, d.device_id))
+    }
+  }
+  let out : Array[DeviceRow] = []
+  for r in rows {
+    let mut at = 0
+    while at < out.length() && !r.comes_before(out[at]) { at = at + 1 }
+    out.insert(at, r)
+  }
+  out
+}
+
+fn kind_of(phone : Bool) -> link_ui::DeviceKind {
+  if phone { link_ui::DeviceKind::Phone } else { link_ui::DeviceKind::Computer }
+}
+
+fn devices_here(page : WebPage) -> Array[DeviceRow] {
+  let selves : Array[(WebState, link_core::PersonChainState)] = []
+  let refused : Array[String] = []
+  for r in rt_slot {
+    if chain_of(r) is Some(chain) { selves.push((r.state, chain)) }
+    for id in r.put_out_refused { refused.push(id) }
+  }
+  device_rows(selves, page.device_name, page.on_phone, refused)
+}
+
+/// Tells the page which devices are theirs, wherever that is not what it was told last. As long as this is the only one there
+/// ever was, it is told nothing.
+fn tell_devices(page : WebPage) -> Unit {
+  let mut others = page.devices_told.length() > 0
+  for r in rt_slot { if r.state.keychain_entries_b64.length() > 1 { others = true } }
+  if !others { return () }
+  let now : Array[link_ui::OwnDevice] = []
+  for row in devices_here(page) {
+    now.push(link_ui::OwnDevice::{ id: row.id, here: row.here, name: row.name, kind: row.kind, added_at_ms: row.added_at_ms, state: row.state })
+  }
+  if now == page.devices_told || (now.length() < 2 && page.devices_told.length() == 0) { return () }
+  page.devices_told = now
+  (page.emit)(link_ui::Ev::Devices(ImmArray::from_array(now)))
+}
+
+/// Their device `id` is to be none of theirs any more, whoever they are (`Cmd::PutOut`), and is tried again where that was
+/// refused.
+fn put_out_row(page : WebPage, id : String) -> Unit {
+  for row in devices_here(page) {
+    if row.id != id || row.here { continue }
+    for one in row.on {
+      if self_of_user(one.0) is Some(r) {
+        remove_str(r.put_out_refused, one.1)
+        r.state.goes_out(one.1, true)
+        save_state(r)
+      }
+    }
+  }
+  tell_kept_elsewhere(page)
+  for r in rt_slot { put_out_due(r) }
+}
+
+// ---- Their chain ----
+
+/// The chain of `r` as it is kept here: it is played through once for each head it has.
+fn chain_of(r : WebRuntime) -> Option[link_core::PersonChainState] {
+  if r.state.user_id == "" { return None }
+  match find_verified_chain(r, r.state.user_id) {
+    Some(chain) if chain.head_seq >= r.state.keychain_head_seq => Some(chain)
+    _ => match my_person_chain(r.state) {
+      Ok(chain) => {
+        let _ = upsert_verified_chain_monotonic(r.verified_chains, r.state.user_id, chain)
+        Some(chain)
+      }
+      Err(_) => None
+    }
+  }
+}
+
+/// The chain of `r` is longer than it was known to be here.
+fn chain_moved_on(r : WebRuntime, chain : link_core::PersonChainState) -> Unit {
+  let page = r.page
+  if chain.find_device(r.state.device_id) is Some(me) && me.revoked && !me.left {
+    // (what called for this goes on with the chats of `r` first: see `put_out_here`)
+    page.taken_out = true
+  }
+  let gone : Array[(Mate, Bool)] = []
+  for m in r.state.mates {
+    if chain.find_device(m.device_id) is Some(d) && d.revoked { gone.push((m, m.has && !d.left && d.revoked_by != r.state.device_id)) }
+  }
+  for one in gone {
+    r.state.forget_mate(one.0.device_id)
+    // (another one of theirs put it out, that may not be everybody this one is)
+    if one.1 && !page.taken_out {
+      for other in rt_slot {
+        if other.at == r.at { continue }
+        let its : Array[String] = []
+        for m in other.state.mates { if m.group == one.0.group && !other.state.putting_out.contains(m.device_id) { its.push(m.device_id) } }
+        for id in its { other.state.goes_out(id, true) }
+        if its.length() > 0 {
+          save_state(other)
+          put_out_due(other)
+        }
+      }
+    }
+  }
+  if gone.length() > 0 { save_state(r) }
+  tell_kept_elsewhere(page)
+}
+
+// ---- Mending a chat ----
+
+/// What is being done in a chat, one after the other.
+struct Mending {
+  cid : String
+  /// Who waits for it, and is told whether all of it is done.
+  waits : Array[(Bool) -> Unit]
+  /// The words that could not be taken back just now.
+  left_be : Array[String]
+  mut steps : Int
+  /// Something that lets somebody in is no good any more. (The page has it as it was given out.)
+  mut anew : Bool
+}
+
+/// More than there is to do in any chat, as long as what is done shows in what is seen of it.
+let mend_steps_most : Int = 24
+
+/// Another device of theirs put one out, and does this itself: it is left that long for it.
+let mend_rests_ms : Int64 = 60000L
+
+/// Their chain, and the signed list of the chat `cid`, where there may be something to mend: a device was put out, and `r` is in
+/// that chat.
+fn may_mend(r : WebRuntime, cid : String) -> Option[(link_core::PersonChainState, link_core::RosterState)] {
+  if r.state.keychain_entries_b64.length() < 2 { return None }
+  let chain = chain_of(r)?
+  if put_out_on(chain).length() == 0 || !is_device_active_on_chain(chain, r.state.device_id) { return None }
+  let ch = r.state.find_channel(cid)?
+  let rs = find_verified_roster(r, cid)?
+  if ch.over || !is_root_member_here(rs, chain.root_id) { return None }
+  Some((chain, rs))
+}
+
+/// Whether nothing is said in the chat `cid` yet: a device that was put out could read it, or whoever it gives the link to.
+fn holds_back(r : WebRuntime, cid : String) -> Bool {
+  match may_mend(r, cid) {
+    Some((chain, rs)) => link_is_known(r.state, chain, rs, web_wall_ms()) || wants_key(r.state, chain, rs)
+    None => false
+  }
+}
+
+fn is_to_mend(r : WebRuntime, cid : String) -> Bool {
+  holds_back(r, cid) || (may_mend(r, cid) is Some((chain, _)) && void_words(r.state, chain, cid, []) is Some(_))
+}
+
+/// `going_out`, but for one that is just being given their chats.
+fn goes_now(r : WebRuntime) -> Array[String] {
+  let out = going_out(r.state, r.put_out_refused)
+  if r.page.pair is Some(p) { keep_if(out, fn(id : String) -> Bool { !p.gives_to(id) }) }
+  out
+}
+
+/// Goes on once none of them is about to be put out any more: as long as one is, nothing is said, no chat is begun and no link
+/// is opened. `then` is told whether that is so: not where the server does not answer.
+fn once_out(r : WebRuntime, then : (Bool) -> Unit) -> Unit {
+  if goes_now(r).length() == 0 { return then(true) }
+  let gen = r.state_gen
+  // (whoever `r` was then: nobody waits for this any more)
+  r.put_out_waits.push(fn() -> Unit { if gen == r.state_gen { then(goes_now(r).length() == 0) } })
+  put_out_due(r)
+  put_out_or_not(r)
+}
+
+/// Why what waits for that, or for a chat that is to be mended, does not go on yet.
+fn why_held(r : WebRuntime) -> link_ui::Why { if r.ws_authed { link_ui::Why::ServiceDown } else { link_ui::Why::Offline } }
+
+/// Goes on with what waited for that, however it went.
+fn put_out_or_not(r : WebRuntime) -> Unit {
+  if r.put_out_under_way { return () }
+  let waits = r.put_out_waits.copy()
+  r.put_out_waits.clear()
+  for go_on in waits { go_on() }
+}
+
+/// Nobody is let in by the words of the invite `p` any more: a device that was put out may have given them to anybody.
+fn is_void_here(r : WebRuntime, p : PendingInvite) -> Bool {
+  r.state.keychain_entries_b64.length() > 1 && chain_of(r) is Some(chain) && is_void(r.state, chain, p)
+}
+
+/// Mends the chat `cid`, or waits for that where it is under way.
+fn mend_chat(r : WebRuntime, cid : String, then : (Bool) -> Unit) -> Unit {
+  for m in r.mending {
+    if m.cid == cid {
+      m.waits.push(then)
+      return ()
+    }
+  }
+  let m = Mending::{ cid, waits: [then], left_be: [], steps: 0, anew: false }
+  r.mending.push(m)
+  mend_step(r, m)
+}
+
+/// Does what comes first of all that is to be done.
+fn mend_step(r : WebRuntime, m : Mending) -> Unit {
+  let (chain, rs) = match may_mend(r, m.cid) { Some(p) => p; None => return mended(r, m, true) }
+  if m.steps >= mend_steps_most { return mended(r, m, false) }
+  m.steps = m.steps + 1
+  let gen = r.state_gen
+  let next = fn(ok : Bool) -> Unit {
+    // (whoever `r` was then: nobody waits for this any more)
+    if gen != r.state_gen { return () }
+    if ok { mend_step(r, m) } else { mended(r, m, false) }
+  }
+  if link_is_known(r.state, chain, rs, web_wall_ms()) {
+    m.anew = true
+    return mend_link(r, m.cid, next)
+  }
+  if void_words(r.state, chain, m.cid, m.left_be) is Some(lid) {
+    m.anew = true
+    return withdraw_invite_once(r, m.cid, lid, true, fn() -> Unit {
+      if gen == r.state_gen && r.state.find_pending_invite(lid) is Some(_) { m.left_be.push(lid) }
+      next(true)
+    })
+  }
+  if wants_key(r.state, chain, rs) {
+    return commit_roster_change(r, m.cid, RosterChangeKind::EpochRotate, 0, fn(_now : link_core::RosterState) -> Unit { next(true) }, fn(st : Int, why : String) -> Unit {
+      eprintln("monoid.link no other key for a chat: HTTP " + st.to_string() + " " + parse_error_code(why))
+      next(false)
+    })
+  }
+  mended(r, m, m.left_be.length() == 0)
+}
+
+fn mended(r : WebRuntime, m : Mending, ok : Bool) -> Unit {
+  keep_if(r.mending, fn(one : Mending) -> Bool { one.cid != m.cid })
+  if m.anew {
+    for g in given_before(r.state, web_wall_ms()) {
+      if g.0 == m.cid { (r.emit)(link_ui::Ev::GivenBefore(g.0, g.1, g.2, g.3)) }
+    }
+  }
+  for w in m.waits { w(ok) }
+}
+
+/// The chat `cid` of mine gets another link in the place of the one a device that was put out knows. Nobody has the new one:
+/// they are given it when they ask for the link.
+fn mend_link(r : WebRuntime, cid : String, then : (Bool) -> Unit) -> Unit {
+  // (they asked for one just now: that one takes its place)
+  if promised(r.page, cid, false) is Some(_) { return then(false) }
+  let p = match new_promise(cid, false, web_wall_ms(), web_random_bytes) { Ok(p) => p; Err(_) => return then(false) }
+  another_link(r, p, 0, fn(trouble : Option[link_ui::Notice]) -> Unit {
+    let_go_of(p)
+    match trouble {
+      // (or they came in just now, by the one there was)
+      None | Some(link_ui::Notice::Nothing) => then(true)
+      Some(_) => {
+        eprintln("monoid.link no other link for a chat")
+        then(false)
+      }
+    }
+  }, still=fn() -> Bool { may_mend(r, cid) is Some((chain, rs)) && link_is_known(r.state, chain, rs, web_wall_ms()) })
+}
+
+/// Mends the chats of `r`, one after the other, wherever there is something to mend. The device that put the other one out begins
+/// at once, and any other of theirs only when that one had its time for it.
+fn mend_due(r : WebRuntime) -> Unit {
+  if r.put_out_under_way || r.mending.length() > 0 || r.page.tab_locked || r.page.store_corrupt || r.page.active_clear_in_flight ||
+    r.page.moving_in is Some(_) || r.state.session_token == "" || r.state.keychain_entries_b64.length() < 2 { return () }
+  let chain = match chain_of(r) { Some(c) => c; None => return () }
+  let now_ms = web_wall_ms()
+  for d in put_out_on(chain) {
+    let ago = now_ms - d.revoked_at_ms
+    if d.revoked_by != r.state.device_id && ago < mend_rests_ms && ago > -mend_rests_ms { return () }
+  }
+  for ch in r.state.channels {
+    if r.mend_tried.contains(ch.channel_id) || !is_to_mend(r, ch.channel_id) { continue }
+    r.mend_tried.push(ch.channel_id)
+    return mend_chat(r, ch.channel_id, fn(_ok : Bool) -> Unit { mend_due(r) })
+  }
+}
+
+/// Whether the link kept of my chat `ch` is the one to give: it is still the chat's, and no device that was put out knows it, or
+/// one that is about to be.
+fn link_stands(r : WebRuntime, ch : StoredChannel) -> Bool {
+  let chain = if r.state.keychain_entries_b64.length() < 2 { None } else { chain_of(r) }
+  let goes = goes_now(r)
+  match find_verified_roster(r, ch.channel_id) {
+    // (another device of theirs may have replaced it)
+    Some(rs) => link_on_list(rs, b64u_or_empty(ch.join_secret_b64)) is Some(_) &&
+      !(chain is Some(c) && link_is_known(r.state, c, rs, web_wall_ms(), also=goes))
+    // (the list is not read yet: it stands if nobody was put out since it was made, or is about to be)
+    None => {
+      if goes.length() > 0 { return false }
+      if chain is Some(c) {
+        for d in put_out_on(c) { if d.revoked_at_ms > ch.link_until_ms - link_core::join_link_max_ttl_ms { return false } }
+      }
+      true
+    }
+  }
+}
+
+// ---- This one was put out ----
+
+/// Whoever of them this device was, till another one of theirs put it out: what that one is called, or `""`.
+fn put_out_by(r : WebRuntime) -> Option[String] {
+  if r.state.keychain_entries_b64.length() < 2 { return None }
+  let me = chain_of(r)?.find_device(r.state.device_id)?
+  if !me.revoked || me.left { return None }
+  match r.state.mate(me.revoked_by) { Some(m) => Some(m.name); None => Some("") }
+}
+
+/// Another device of theirs put this one out: it goes on with nothing of what is on that one, or on any other. What is nowhere
+/// else stays: nobody would have it any more. `None`: that is nothing, and all that was kept is being wiped.
+fn lets_go_as_put_out(page : WebPage) -> Option[String] {
+  page.taken_out = false
+  let goes : Array[WebRuntime] = []
+  let mut by = ""
+  let mut stays = 0
+  for r in rt_slot {
+    let out = put_out_by(r)
+    if out is Some(name) && by == "" { by = name }
+    let has_any = r.state.channels.length() > 0 || r.state.joins.length() > 0 || r.in_flight_creates.length() > 0 || r.card_waiters.length() > 0
+    if out is Some(_) || !has_any || is_on_a_mate(r.state) { goes.push(r) } else { stays = stays + 1 }
+  }
+  if stays == 0 {
+    // (at the start, what they came here for is still to be done)
+    let (hash, waiting) = (rt().boot_hash_raw, page.pending_boot_cmds.copy())
+    page.active_clear_in_flight = true
+    clear_state_and_reset(page)
+    page.put_out_by = Some(by)
+    if !page.ready {
+      rt().boot_hash_raw = hash
+      for cmd in waiting { page.pending_boot_cmds.push(cmd) }
+    }
+    return None
+  }
+  let hash = rt().boot_hash_raw
+  for r in goes {
+    forget_who_was_here(r)
+    if r.at != 0 { web_op("store_drop", r.at.to_string()) }
+  }
+  keep_if(rt_slot, fn(r : WebRuntime) -> Bool { r.at == 0 || r.state.user_id != "" })
+  let first = rt()
+  first.boot_hash_raw = hash
+  if first.state.user_id == "" {
+    // (whoever they start a chat as from here on)
+    first.state.display_name = name_here()
+    first.state.removed_by = Some(by)
+    store_state(0, first.state)
+  }
+  page.devices_told = []
+  for r in rt_slot { read_my_chain(r) }
+  Some(by)
+}
+
+/// If this device was put out, it lets go of all that is theirs, now that whatever found that out is through with it.
+fn put_out_here(page : WebPage) -> Unit {
+  if !page.taken_out || !page.ready || page.tab_locked || page.store_corrupt || page.active_clear_in_flight || page.moving_in is Some(_) { return () }
+  if lets_go_as_put_out(page) is Some(by) {
+    (page.emit)(link_ui::Ev::RemovedHere(by))
+    go_on_as_kept(page, [], fn() -> Unit { () })
+  }
+}

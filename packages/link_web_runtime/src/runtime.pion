@@ -98,7 +98,14 @@ struct WebRuntime {
   /// One of those that are to go is being taken off their chain (`put_out_due`), and these were refused since the line to the
   /// server is up.
   mut put_out_under_way : Bool
+  /// What goes on as soon as that is over: something was said in the meantime.
+  put_out_waits : Array[() -> Unit]
   put_out_refused : Array[String]
+  /// How far their chain goes that `chain_moved_on` was last told of.
+  mut chain_told_seq : Int64
+  /// The chats that are being mended after a device was put out (`devices.pion`), and those that were tried since the last ping.
+  mending : Array[Mending]
+  mend_tried : Array[String]
   /// Chats made here of which the page was given no more than the words for an AI: it is told of one as that AI comes in
   /// (`ai_came_in`), as its link is given, or as anybody else is in it (`stays_untold`).
   mut untold : Array[String]
@@ -207,7 +214,11 @@ fn forget_who_was_here(r : WebRuntime) -> Unit {
   r.in_flight_creates.clear()
   r.pending_claims.clear()
   r.put_out_under_way = false
+  r.put_out_waits.clear()
   r.put_out_refused.clear()
+  r.chain_told_seq = -1L
+  r.mending.clear()
+  r.mend_tried.clear()
   r.untold.clear()
   r.told_changes.clear()
   r.changes_by.clear()
@@ -395,6 +406,10 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
           return ()
         }
       }
+      // (another device of theirs put this one out: their chain comes with that, and says so itself)
+      if st == 403 && parse_error_code(body) == "device_revoked" {
+        match own_chain_is(r, body) { Ok(_) => (); Err(e) => eprintln("monoid.link own chain: " + e) }
+      }
       // Refresh failed: fail every waiting request immediately with NO retry loop. (each says so itself where it was
       // asked for by hand: nobody signed in here to be told that it did not go through)
       for w in waiters {
@@ -422,6 +437,12 @@ fn refresh_session_only(r : WebRuntime, on_done : (Bool, Int, String) -> Unit) -
 }
 
 fn finish_http(id : Int, st : Int, body : String) -> Unit {
+  let page = rt().page
+  answered(id, st, body)
+  put_out_here(page)
+}
+
+fn answered(id : Int, st : Int, body : String) -> Unit {
   let r = match self_of_id(id) { Some(r) => r; None => return () }
   let idx = find_req_index(r, id)
   if idx < 0 {
@@ -1021,6 +1042,8 @@ fn ws_text(id : Int, text : String) -> Unit {
       read_my_chain(r)
     }
     r.put_out_refused.clear()
+    r.mend_tried.clear()
+    tell_devices(r.page)
     put_out_due(r)
   } else if kind == "pong" && r.ws_authed {
     r.ws_ping_awaiting_pong = false
@@ -1295,7 +1318,8 @@ fn send_state_from_unsent(u : StoredUnsent) -> link_ui::SendState {
   if u.state_wire == "sending" {
     link_ui::SendState::Sending
   } else if u.state_wire == "waits_for_net" {
-    link_ui::SendState::WaitsForNet
+    // (with the line to the server there, it is only not out yet: it is tried again by itself)
+    if u.why_code == "offline" { link_ui::SendState::WaitsForNet } else { link_ui::SendState::Sending }
   } else if u.state_wire == "waits_for_peer" {
     link_ui::SendState::WaitsForPeer
   } else if u.state_wire == "not_sent" {
@@ -1566,6 +1590,18 @@ fn ensure_card_channel_then(
       on_err(notice)
     }
   }
+  once_out(r, fn(out : Bool) -> Unit {
+    if out { create_card_channel(r, card_id, eff_task, on_ok, fail) } else { fail(link_ui::Notice::Failed(why_held(r))) }
+  })
+}
+
+fn create_card_channel(
+  r : WebRuntime,
+  card_id : String,
+  eff_task : String,
+  on_ok : (String) -> Unit,
+  fail : (link_ui::Notice) -> Unit,
+) -> Unit {
   let fail_tech = fn(tech : String) -> Unit {
     eprintln("monoid.link start chat failed: " + tech)
     fail(link_ui::Notice::Failed(link_ui::Why::Again))
@@ -1800,7 +1836,14 @@ fn keep_link_itself(r : WebRuntime, ch : StoredChannel, link : NewLink, out : Bo
 }
 
 /// Tells the server of the link `p` into a chat of mine, which nobody came into yet. The one it had lets nobody in from then on.
-fn another_link(r : WebRuntime, p : Promised, attempt : Int, on_done : (Option[link_ui::Notice]) -> Unit) -> Unit {
+/// `still`: whether that is to be done, as the chat is by now.
+fn another_link(
+  r : WebRuntime,
+  p : Promised,
+  attempt : Int,
+  on_done : (Option[link_ui::Notice]) -> Unit,
+  still~ : () -> Bool = fn() -> Bool { true },
+) -> Unit {
   let cid = p.place
   let failed = fn(why : link_ui::Why) -> Unit { on_done(Some(link_ui::Notice::Failed(why))) }
   if is_local_device_revoked(r.state) {
@@ -1823,6 +1866,10 @@ fn another_link(r : WebRuntime, p : Promised, attempt : Int, on_done : (Option[l
     if link_on_list(rs, p.secret) is Some(link) {
       keep_link_itself(r, ch, link, p.given)
       save_state(r)
+      on_done(None)
+      return ()
+    }
+    if !still() {
       on_done(None)
       return ()
     }
@@ -1881,7 +1928,7 @@ fn another_link(r : WebRuntime, p : Promised, attempt : Int, on_done : (Option[l
         api_request(r, "POST", "/api/v1/channels/" + cid + "/join-links", link.body, true, true, fn(st : Int, resp : String) -> Unit {
           // (the chat moved on in between: with somebody in it by now, the server says that no link of it is good any more)
           if (st == 409 || (st == 400 && parse_error_code(resp) == "join_proof_invalid")) && attempt < 3 {
-            another_link(r, p, attempt + 1, on_done)
+            another_link(r, p, attempt + 1, on_done, still=still)
             return ()
           }
           match r.state.find_channel(cid) {
@@ -2064,6 +2111,7 @@ fn post_ai_invite(r : WebRuntime, p : Promised, rs : link_core::RosterState, ch 
     local_deadline_ms: p.until_ms,
     wait_stopped: false,
     words_out: p.out,
+    made_by: r.state.device_id,
   })
   p.pinned = true
   let number = ai_number(invite.said)
@@ -2240,7 +2288,7 @@ fn check_pending_redeems(r : WebRuntime, cid : String, synced~ : Bool = false) -
     for item in links {
       let lid = item.get_str("link_id").unwrap_or("")
       let waited_for = match r.state.find_pending_invite(lid) {
-        Some(pin) => lid != "" && pin.channel_id == cid && !pin.wait_stopped && !has_str(r.admitting_links, lid)
+        Some(pin) => lid != "" && pin.channel_id == cid && !pin.wait_stopped && !has_str(r.admitting_links, lid) && !is_void_here(r, pin)
         None => false
       }
       match item.get_str("state").unwrap_or("") {
@@ -2284,7 +2332,7 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
     return ()
   }
   let pin = match r.state.find_pending_invite(lid) {
-    Some(p) if p.channel_id == cid && !p.wait_stopped => p
+    Some(p) if p.channel_id == cid && !p.wait_stopped && !is_void_here(r, p) => p
     _ => {
       remove_admitting_link(r, lid)
       return ()
@@ -2347,6 +2395,15 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
         remove_admitting_link(r, lid)
         return ()
       }
+    }
+    // (it is let in with another key, which is sealed for the chat's link: not for one that a device has that was put out)
+    if is_to_mend(r, cid) {
+      mend_chat(r, cid, fn(ok : Bool) -> Unit {
+        if ok { return let_ai_in(r, cid, lid, link_json, attempt + 1, without) }
+        remove_admitting_link(r, lid)
+        schedule_admit_retry(r, cid, lid, link_ui::Why::Again)
+      })
+      return ()
     }
     // The AI is given the keys from before now or never: one I have not fetched yet (somebody came in this moment) comes first.
     let missing = if reads_from_start(rs) { epochs_without_key(ch, rs, my_root) } else { [] }
@@ -2444,7 +2501,7 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
           return ()
         }
       }
-      let admit_fields = match keys_with_ai(rs, next_rs, ch, lid, pk_agent_box, new_k_epoch, web_random_bytes) {
+      let admit_fields = match keys_with_ai(rs, next_rs, ch, lid, pk_agent_box, new_k_epoch, web_wall_ms(), web_random_bytes) {
         Ok(fs) => fs
         Err(e) => {
           wipe(new_k_epoch)
@@ -3343,10 +3400,12 @@ fn find_verified_chain(r : WebRuntime, uid : String) -> Option[link_core::Person
 }
 
 fn put_verified_chain(r : WebRuntime, uid : String, chain : link_core::PersonChainState) -> Unit {
-  let before = match find_verified_chain(r, uid) { Some(c) => c.head_seq; None => -1L }
   let _ = upsert_verified_chain_monotonic(r.verified_chains, uid, chain)
   // (one more device of theirs, or one that is gone)
-  if uid != "" && uid == r.state.user_id && chain.head_seq > before { tell_kept_elsewhere(r.page) }
+  if uid != "" && uid == r.state.user_id && chain.head_seq > r.chain_told_seq {
+    r.chain_told_seq = chain.head_seq
+    chain_moved_on(r, chain)
+  }
 }
 
 /// The devices of the person `root` are read anew the next time they are needed.
@@ -3440,6 +3499,7 @@ fn finish_sync(r : WebRuntime, cid : String, ok : Bool, wrong~ : Bool = false) -
   }
   if ok {
     kick_send_drain(r)
+    if is_to_mend(r, cid) { mend_due(r) }
   }
   for cb in cbs {
     cb(ok)
@@ -3554,6 +3614,8 @@ fn find_entries_for_uid(
 
 fn emit_keychain_alert(r : WebRuntime, cid : String, err_msg : String) -> Unit {
   eprintln("monoid.link keychain alert: " + err_msg)
+  // (that another device of theirs put this one out is told once, and for all of it)
+  if r.page.taken_out { return () }
   if cid != "" {
     (r.emit)(link_ui::Ev::RoomDoubted(cid, link_ui::RoomDoubt::{ peer: true, order: false }, false, err_msg))
   } else {
@@ -3759,7 +3821,12 @@ fn read_my_chain(r : WebRuntime) -> Unit {
       if is_transient_keychain_http_status(st) {
         eprintln("monoid.link " + keychain_fetch_failed_msg(uid, st))
       } else {
-        emit_keychain_alert(r, "", KEYCHAIN_ALERT_PREFIX + " keychain_updated fetch failed (HTTP " + st.to_string() + ")")
+        // (one that was put out is not told of it here any more, but where it asks to be let in again)
+        refresh_session_only(r, fn(_in : Bool, rst : Int, _said : String) -> Unit {
+          if !is_transient_keychain_http_status(rst) {
+            emit_keychain_alert(r, "", KEYCHAIN_ALERT_PREFIX + " keychain_updated fetch failed (HTTP " + st.to_string() + ")")
+          }
+        })
       }
       return ()
     }
@@ -4887,7 +4954,13 @@ fn commit_roster_change(
           }
         }
       }
-      RosterChangeKind::EpochRotate => ()
+      // (another device of theirs was quicker)
+      RosterChangeKind::EpochRotate => {
+        if find_verified_chain_in(chains, r.state.user_id, my_root) is Some(chain) && !wants_key(r.state, chain, rs) {
+          on_ok(rs)
+          return ()
+        }
+      }
     }
     resolve_tail_anchor(r, cid, ch, info, rs, fn(anc_res : Result[(Int64, Bytes), (Int, String)]) -> Unit {
       let (anchor_seq, anchor_hash) = match anc_res {
@@ -4944,7 +5017,7 @@ fn commit_roster_change(
       // (with a person gone there is nobody left to come in by the link)
       let for_link = match change {
         RosterChangeKind::RemovePerson(_, _) => Ok([])
-        _ => new_key_for_link(next_rs, new_k_epoch, web_random_bytes)
+        _ => new_key_for_link(next_rs, new_k_epoch, now_ms, web_random_bytes)
       }
       let for_link = match for_link {
         Ok(fs) => fs
@@ -5050,62 +5123,6 @@ fn commit_roster_change(
       }
     })
   }, on_err)
-}
-
-fn rotate_channels_seq(
-  r : WebRuntime,
-  cids : Array[String],
-  idx : Int,
-  rotated : Int,
-  first_err : String,
-  on_done : (Result[Int, String]) -> Unit,
-) -> Unit {
-  if idx >= cids.length() {
-    if first_err != "" {
-      on_done(Err(first_err))
-    } else {
-      on_done(Ok(rotated))
-    }
-    return ()
-  }
-  let cid = cids[idx]
-  commit_roster_change(r, cid, RosterChangeKind::EpochRotate, 0, fn(_next_rs : link_core::RosterState) -> Unit {
-    rotate_channels_seq(r, cids, idx + 1, rotated + 1, first_err, on_done)
-  }, fn(st : Int, resp : String) -> Unit {
-    let err_here = if first_err != "" {
-      first_err
-    } else {
-      cid + ": HTTP " + st.to_string() + " " + resp
-    }
-    rotate_channels_seq(r, cids, idx + 1, rotated, err_here, on_done)
-  })
-}
-
-/// Closes the `device.revoke` loop across all active channels: re-fetches and verifies
-/// our updated `my_chain` first (enforcing anti-rollback watermarks), then posts an
-/// `EpochRotate` signed with the new `actor_keychain_seq` to every active channel roster
-/// so peers and AIs see the revocation immediately.
-fn rotate_all_active_channels_after_revoke(
-  r : WebRuntime,
-  on_done : (Result[Int, String]) -> Unit,
-) -> Unit {
-  let my_uid = r.state.user_id
-  let my_root = b64u_or_empty(r.state.root_id_b64)
-  ensure_fresh_member_chains_for_write(
-    r,
-    "",
-    [my_uid],
-    [(my_uid, my_root)],
-    [],
-    fn(_chains : Array[link_core::VerifiedMemberChain], _entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
-      let cids = active_channel_ids_for_rotation(r.state.channels)
-      rotate_channels_seq(r, cids, 0, 0, "", on_done)
-    },
-    fn(err_msg : String) -> Unit {
-      on_done(Err(err_msg))
-    },
-    force_fetch_self=true,
-  )
 }
 
 fn leave_channel_full(
@@ -5890,6 +5907,17 @@ fn seal_and_post_unsent(
     mark_hard_fail(link_ui::Why::Again, link_ui::Notice::DeviceUnknown)
     return ()
   }
+  if goes_now(r).length() > 0 {
+    return once_out(r, fn(out : Bool) -> Unit {
+      if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
+        complete_unsent_already_present(r, cid, req_id)
+      } else if out {
+        seal_and_post_unsent(r, cid, req_id, text, client_msg_id, by_itself, retries_left, already_synced)
+      } else {
+        mark_wait_net(why_held(r))
+      }
+    })
+  }
   let ch = match r.state.find_channel(cid) {
     Some(c) => c
     None => {
@@ -5961,6 +5989,20 @@ fn seal_and_post_unsent(
       None => ()
     }
     finish_send_drain_step(r, false)
+    return ()
+  }
+  if holds_back(r, cid) {
+    let gen = r.state_gen
+    mend_chat(r, cid, fn(_ok : Bool) -> Unit {
+      if gen != r.state_gen { return () }
+      if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
+        complete_unsent_already_present(r, cid, req_id)
+      } else if holds_back(r, cid) {
+        mark_wait_net(why_held(r))
+      } else {
+        seal_and_post_unsent(r, cid, req_id, text, client_msg_id, by_itself, retries_left, true)
+      }
+    })
     return ()
   }
   let k_ep = match ch.epoch_key(ep) {
@@ -6115,7 +6157,10 @@ fn process_one_unsent(
         finish_send_drain_step(r, false)
         return ()
       }
-      if cur.has_sealed() {
+      // (what was sealed with another key than the chat has now is sealed anew: the one before may be known to a device that was
+      // put out since. So may this one be, as long as one is about to be, or the chat is not mended)
+      let same_key = r.state.find_channel(cid) is Some(ch) && ch.current_epoch == cur.sealed_epoch_id
+      if cur.has_sealed() && same_key && goes_now(r).length() == 0 && !holds_back(r, cid) {
         post_sealed_unsent(
           r, cid, req_id, by_itself, retries_left,
           cur.sealed_epoch_id, cur.sealed_roster_seq, cur.sealed_tail_seq,
@@ -6192,7 +6237,18 @@ fn maybe_finish_boot(page : WebPage) -> Unit {
     page.pending_boot_cmds.clear()
     return ()
   }
+  // (found out as this was closed, or while it was gone)
+  let mut removed_by : Option[String] = None
+  for one in rt_slot { if put_out_by(one) is Some(_) { page.taken_out = true } }
+  if page.taken_out {
+    removed_by = lets_go_as_put_out(page)
+    if removed_by is None { return () }
+  }
   let r = rt()
+  if removed_by is None { removed_by = r.state.removed_by }
+  // (they are here for something: a link they opened is what stands there)
+  if r.boot_hash_raw == "" && removed_by is Some(by) { (page.emit)(link_ui::Ev::RemovedHere(by)) }
+  page.ready = true
   let known : Array[WebRuntime] = []
   for one in rt_slot { if one.state.session_token != "" && one.state.user_id != "" { known.push(one) } }
   if known.length() > 0 {
@@ -6347,6 +6403,7 @@ fn handle_bridge_message(json_msg : String) -> Unit {
     match page.pair { Some(p) => p.woke(); None => () }
   } else if t == "stored" {
     moved_in(page, j.get_bool("ok").unwrap_or(false))
+    put_out_here(page)
   } else if t == "ws_wake" {
     match page.pair { Some(p) => p.page_woke(); None => () }
     tell_time(page)
@@ -6365,20 +6422,17 @@ fn handle_bridge_message(json_msg : String) -> Unit {
     eprintln("monoid.link store_put_err: " + j.get_str("error").unwrap_or(""))
     (page.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::NotKept))
   } else if t == "store_clear_ok" {
-    page.active_clear_in_flight = false
-    let notify = page.pending_clear_notify
-    page.pending_clear_notify = false
-    (page.emit)(link_ui::Ev::HydrateAccount("", "", 0L, true, true))
-    (page.emit)(link_ui::Ev::HydrateProfile("", ""))
-    tell_kept_elsewhere(page)
-    account_told(r)
-    if notify {
-      (page.emit)(link_ui::Ev::LocalChatsCleared)
-    }
+    all_wiped(page)
   } else if t == "store_clear_err" {
     eprintln("monoid.link store_clear_err: " + j.get_str("error").unwrap_or(""))
-    page.pending_clear_notify = false
-    clear_failed(page, link_ui::Notice::NotWiped)
+    if page.put_out_by is Some(_) {
+      // (nobody is there to try it again: what is kept is dropped, one after the other)
+      for at in 1..=page.last_at { web_op("store_drop", at.to_string()) }
+      all_wiped(page)
+    } else {
+      page.pending_clear_notify = false
+      clear_failed(page, link_ui::Notice::NotWiped)
+    }
   } else if t == "boot_hash" {
     if page.boot_hash_done {
       return ()
@@ -6422,6 +6476,7 @@ fn clock_rang(r : WebRuntime, kind : String) -> Unit {
     if r.ws_open && r.ws_authed {
       send_ws_ping(r, r.ws_pong_timeout_ms)
       sync_failed_again(r)
+      r.mend_tried.clear()
       put_out_due(r)
     }
   } else if kind == "ws_pong_timeout" {
@@ -6701,6 +6756,11 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
     link_ui::Cmd::PairYes => pair_of(page).yes()
     link_ui::Cmd::PairNo => pair_of(page).no()
     link_ui::Cmd::PairStop => pair_of(page).stop()
+    link_ui::Cmd::PutOut(id) if !page.active_clear_in_flight => put_out_row(page, id)
+    link_ui::Cmd::StartAnew => {
+      rt().state.removed_by = None
+      save_state(rt(), named=true)
+    }
     _ => ()
   }
 }
@@ -6771,7 +6831,11 @@ fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
     in_flight_creates: [],
     pending_claims: [],
     put_out_under_way: false,
+    put_out_waits: [],
     put_out_refused: [],
+    chain_told_seq: -1L,
+    mending: [],
+    mend_tried: [],
     untold: [],
     told_changes: Map::new(),
     changes_by: Map::new(),
