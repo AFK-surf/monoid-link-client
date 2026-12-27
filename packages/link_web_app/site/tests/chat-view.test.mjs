@@ -1,0 +1,505 @@
+// Node 24 and Chrome. Set CHROME to the browser executable if needed.
+// node --test packages/link_web_app/site/tests/chat-view.test.mjs
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { myAI, theirAI, channel, chat } from "./chat-harness.mjs";
+
+test("unfolding a phone keeps following wrapped replies until the reader scrolls up", async t => {
+  const { mount, run, emit, read, frame, cdp } = await chat(t);
+  const resize = async (width, height) => {
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 2 });
+    await frame();
+    await frame();
+  };
+  await mount({ width: 412 });
+  await resize(412, 915);
+  await emit("HydrateChannel", channel("old", "peer"));
+  await emit("HydrateLink", myAI);
+  await emit("HydrateLink", theirAI);
+  await run(`
+    window.appendReply = i => chat.receive({
+      t: "HydrateMessage", previous: -1, position: i, a: [{
+        channel_id: "old", seq: String(i + 1), row: "0", author: i % 2 ? "Lin" : "Maya",
+        sent_at_ms: "10", mine: !!(i % 2), agent: true, note: { t: "Said" },
+        shown_body: "I checked all 3,218 entries. Both refunds appear on the next monthly statement.",
+      }],
+    });
+    for (let i = 0; i < 85; i++) appendReply(i);
+    chat.receive({ t: "GoOnWith", a: ["old"] });
+    chat.ready();
+  `);
+  await emit("ChatHere", "old", ["peer"], [["L", "Listens"], ["R", "Listens"]]);
+  await run(`window.list = document.querySelector(".msg-center .msg-scroll");
+    // Fit one line at 884px in the wider mobile layout and two in the desktop column.
+    list.style.fontFamily = "monospace";
+    window.gap = () => list.scrollHeight - list.clientHeight - list.scrollTop;`);
+  await frame();
+  assert(Math.abs(await read("gap()")) <= 1);
+  await resize(884, 1104);
+  assert(Math.abs(await read("gap()")) <= 1, "unfolded");
+  await resize(412, 915);
+  await run("appendReply(85)");
+  assert(Math.abs(await read("gap()")) <= 1, "folded and still following");
+  await run("list.scrollTop -= 1800");
+  await resize(884, 1104);
+  assert(await read("gap()") > 100, "reading older replies");
+});
+
+test("live arrivals follow the bottom through editor and viewport changes until the reader scrolls up", { timeout: 60000 }, async t => {
+  const { mount, run, type, cdp, read, frame, emit, visible, tap } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", {
+    features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+  });
+  for (const width of [1280, 390]) {
+    const mobile = width === 390;
+    const resize = height => cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile, deviceScaleFactor: 3 });
+    await mount({ width });
+    await emit("HydrateChannel", channel("old"));
+    await run(`
+      window.appendRow = (n, notice = false) => chat.receive({
+        t: "HydrateMessage", previous: -1, position: n - 1, a: [{
+          channel_id: "old", seq: String(n), row: "0", mine: !!(n % 2), agent: !notice,
+          sent_at_ms: String(Date.now()), author: n % 2 ? "Lin" : "Maya",
+          note: notice ? { t: "PersonIn", text: "Maya joined" } : { t: "Said" },
+          shown_body: "Check Tuesday " + n,
+        }],
+      });
+      for (let n = 1; n <= 80; n++) appendRow(n);
+      chat.receive({ t: "GoOnWith", a: ["old"] });
+      chat.ready();
+    `);
+    await frame();
+    await run('window.list = document.querySelector(".msg-center .msg-scroll")');
+    const atEnd = async label => {
+      await frame();
+      await read(`Promise.all(document.getAnimations().filter(a =>
+        a.effect.target.matches(".msg-new, #chat-foot, #compose")).map(a => a.finished)).then(() => true)`);
+      await frame();
+      assert(await read(`(() => {
+        const row = list.querySelector(".msg-last").getBoundingClientRect();
+        const view = list.getBoundingClientRect();
+        return Math.abs(list.scrollHeight - list.scrollTop - list.clientHeight) <= 1 &&
+          row.bottom <= view.bottom + 1 && row.top >= view.top &&
+          view.bottom <= document.querySelector("#compose").getBoundingClientRect().top + 1;
+      })()`), width + " " + label);
+    };
+    await atEnd("history");
+    assert(await visible("#invite"));
+    await run("appendRow(81)");
+    await atEnd("first arrival");
+    assert(await visible(".msg-last.msg-new"));
+    await run("appendRow(82)");
+    await atEnd("reply after the animation finishes");
+    await tap("#invite");
+    assert(await visible(mobile ? "#chat-note" : "#ai-actions.invited"));
+    await atEnd("invitation feedback appears");
+    await run("gives = () => {}");
+    await tap("#invite");
+    assert(!await visible(mobile ? "#chat-note" : "#ai-actions.invited"));
+    await atEnd("invitation feedback leaves");
+    await emit("Gives", "old", "LinkOf", "old", "new link", "20000");
+    await run("appendRow(83, true)");
+    assert(await visible(".msg-last.msg-note"));
+    await atEnd("join notice");
+    await emit("HydrateChannel", channel("old", "peer"));
+    assert(!await visible("#invite"));
+    await atEnd("invitation leaves");
+    await emit("HydrateLink", myAI);
+    await emit("HydrateLink", theirAI);
+    await emit("ChatHere", "old", ["peer"], [["L", "Listens"], ["R", "Listens"]]);
+    await atEnd("AI controls leave");
+    for (let n = 84; n < 90; n++) await run("appendRow(" + n + ")");
+    await atEnd("consecutive replies");
+    await emit("ChatHere", "old", ["peer"], [["L", "Works"], ["R", "Works"]]);
+    await atEnd("activity appears");
+    assert.equal(await read('list.querySelectorAll(".msg-working").length'), 2);
+    await emit("ChatHere", "old", ["peer"], [["L", "Listens"], ["R", "Listens"]]);
+    await atEnd("activity leaves");
+    assert(!await visible(".msg-working"));
+    const height = await read("editor.offsetHeight");
+    await run("editor.focus()");
+    await type("one\ntwo\nthree\nfour");
+    await atEnd("multiline draft");
+    assert(await read("editor.offsetHeight") > height);
+    // Model the available height when the phone keyboard opens and closes.
+    await resize(mobile ? 440 : 540);
+    await atEnd("shorter viewport");
+    await resize(mobile ? 844 : 820);
+    await atEnd("taller viewport");
+    await run('editor.value = ""; editor.dispatchEvent(new Event("input"))');
+    await atEnd("editor shrinks");
+    await run("list.scrollTop -= 180");
+    const top = await read("list.scrollTop");
+    await run("appendRow(90)");
+    await run("appendRow(91)");
+    await frame();
+    assert.equal(await read("list.scrollTop"), top, "do not pull a reader back to the end");
+    assert(await visible(".msg-center .msg-icon"));
+    await tap(".msg-center .msg-icon");
+    await atEnd("requested latest");
+  }
+});
+
+test("the chat list previews AI tables without changing the message", async t => {
+  const { mount, resume, emit, event, read, tap } = await chat(t);
+  await mount({ width: 390 });
+  await resume();
+  await tap("#history");
+  const row = () => read('[...document.querySelectorAll("#rooms span, #rooms small")].map(n => n.textContent)');
+  assert.deepEqual(await row(), ["Maya", ""]);
+  await emit("RoomTask", "old", "October");
+  assert.deepEqual(await row(), ["Maya", "October"]);
+  await emit("RoomTask", "old", "");
+  const table = "| Period | Diff |\n| --- | ---: |\n| Oct | 1,600 |";
+  const update = (shown_body, agent = true, previous = 0) => event({
+    t: "HydrateMessage", previous, position: 0,
+    a: [{ channel_id: "old", seq: "1", row: "0", note: { t: "Said" },
+      author: "Maya", agent, shown_body, sent_at_ms: "500" }],
+  });
+  await update("Two refunds.\r\n\r\n" + table, true, -1);
+  assert.deepEqual(await row(), ["Maya", "Two refunds."]);
+  for (const body of ["A | B\nC | D", "  > value", "Use ` here", "![Details](https://example.com)"]) {
+    await update(body);
+    assert.deepEqual(await row(), ["Maya", body]);
+  }
+  for (const [body, hint] of [
+    ["**October**\n" + table, "October"],
+    ["# October\n\n" + table, "October"],
+    ["```md\n**October**\n```", "**October**"],
+    ["Before.\n```\n" + table, "Before."],
+    ["- Two **refunds**", "Two refunds"],
+    ["The total is `120`.", "The total is 120."],
+    ["[Details](https://example.com)", "Details"],
+    ["[Details](bad target)", "[Details](bad target)"],
+    ["| **Period** | Diff |\n| --- | ---: |\n| Oct | 1,600 |", "Period · Diff"],
+  ]) {
+    await update(body);
+    assert.deepEqual(await row(), ["Maya", hint]);
+  }
+  await update(table, false);
+  assert.deepEqual(await row(), ["Maya", table]);
+  await update(table);
+  assert.deepEqual(await row(), ["Maya", "Period · Diff"]);
+  await emit("UnsentMessages", [{ channel_id: "old", req_id: "m", shown_body: "**Friday**",
+    state: { t: "Sending", a: [], text: "" } }]);
+  assert.deepEqual(await row(), ["Maya", "**Friday**"]);
+  await emit("UnsentMessages", [{ channel_id: "old", req_id: "private", alone: true, shown_body: "private note",
+    state: { t: "Sending", a: [], text: "" } }]);
+  assert.deepEqual(await row(), ["Maya", "Period · Diff"]);
+  await emit("UnsentMessages", []);
+  await emit("HydrateChannel", channel("old"));
+  assert.deepEqual(await row(), ["Period · Diff", "等对方加入"]);
+  await tap("#rooms button");
+  assert.equal(await read('document.querySelector(".msg-table td:last-child").textContent'), "1,600");
+});
+
+test("native chat: navigation and reading position", { timeout: 60000 }, async t => {
+  const { back, read, frame, tap, commands, visible, run, emit, say, mount, resume, newDraft } = await chat(t);
+
+  for (const width of [390, 999]) {
+    await t.test("pick one of two identical remarks by sequence at " + width, async () => {
+      await mount({ width });
+      await resume();
+      await say("9007199254740993", 0);
+      assert(!await visible("#split"));
+      await say("9007199254740994", 1, true);
+      await say("9007199254740995", 2);
+      const remarks = async () => {
+        if (width === 999) return tap("#split");
+        assert.deepEqual(await read(`[...document.querySelectorAll(".chat-actions:last-child button")]
+          .filter(b => b.offsetWidth).map(b => b.id)`), ["more"]);
+        await tap("#more");
+        const first = "#dialog-body button:first-child";
+        assert.equal(await read(`document.querySelector("${first}").textContent`), "查看双方发言");
+        await tap(first);
+        assert(!await visible("#chat-dialog"));
+      };
+      await remarks();
+      const sheet = "#messages dialog[open]";
+      await emit("ChatHere", "old", ["peer"], []);
+      assert.deepEqual(await read(`(() => {
+        const box = document.querySelector('${sheet}').getBoundingClientRect();
+        return [box.width, box.height];
+      })()`), width === 390 ? [390, 422] : [360, 264]);
+      await tap(sheet + ' [data-seq="9007199254740995"] button');
+      assert(!await visible(sheet));
+      assert(await visible('.msg-center [data-seq="9007199254740995"].msg-picked'));
+      if (width === 390) {
+        await remarks();
+        assert.equal(await read("history.state.mlChat"), 2);
+        await back();
+        assert(!await visible(sheet));
+        assert(!await visible("#chat-list"));
+        assert.equal(await read("history.state.mlChat"), 1);
+        await back();
+        assert(await visible("#chat-list"));
+        assert.deepEqual(await commands("ChatUp"), [["old"], [""]]);
+      }
+    });
+  }
+
+  await t.test("folding keeps each run's final reply and finding a remark opens the conversation", async () => {
+    const seqs = () => read('[...document.querySelectorAll(".msg-center [data-seq]")].map(n => n.dataset.seq)');
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      await resume();
+      await say("1", 0, true);
+      await say("2", 1);
+      await say("3", 2, true);
+      await tap("#more");
+      assert(!await visible("#fold-ai"), "two separate replies have nothing to fold");
+      await tap("#dialog-close");
+      await say("4", 3, true);
+      await say("5", 4);
+      await tap("#more");
+      assert(await visible("#fold-ai"), "two replies in a row can be folded");
+      assert.equal(await read("document.querySelector('#fold-ai').textContent"), "收起 AI 过程");
+      await tap("#fold-ai");
+      assert.deepEqual(await seqs(), ["1", "2", "4", "5"]);
+      await say("6", 5, true);
+      await say("7", 6, true);
+      assert.deepEqual(await seqs(), ["1", "2", "4", "5", "7"]);
+      await newDraft(width === 390);
+      await tap("#history");
+      await tap("#rooms button");
+      assert.deepEqual(await seqs(), ["1", "2", "4", "5", "7"]);
+      await tap("#more");
+      assert.equal(await read("document.querySelector('#fold-ai').textContent"), "展开 AI 过程");
+      if (width === 390) {
+        await tap("#dialog-body button:first-child");
+        await tap('#messages dialog[open] [data-seq="5"] button');
+      } else {
+        await tap("#dialog-close");
+        await tap('.msg-left [data-seq="5"] button');
+      }
+      assert(await visible('.msg-center [data-seq="5"].msg-picked'));
+      assert.deepEqual(await seqs(), ["1", "2", "3", "4", "5", "6", "7"]);
+    }
+  });
+
+  await t.test("a correction while the menu is open can remove the last foldable run", async () => {
+    await mount({});
+    await resume();
+    await say("1", 0, true);
+    await say("3", 1, true);
+    await tap("#more");
+    assert(await visible("#fold-ai"));
+    // History arrives out of order. The missing remark separates the replies.
+    await say("2", 1);
+    await tap("#fold-ai");
+    await tap("#more");
+    assert(!await visible("#fold-ai"), "there is no longer anything to expand");
+  });
+
+  await t.test("late replies can make a read-only chat foldable", async () => {
+    await mount({ width: 1280 });
+    await resume();
+    await emit("HydrateChannel", { ...channel("old", "peer"), may_remove: false,
+      can_send: false, over: { t: "Over" } });
+    await say("1", 0, true);
+    assert(!await visible("#more"));
+    await say("2", 1, true);
+    await tap("#more");
+    assert(await visible("#fold-ai"));
+  });
+
+  await t.test("two chats keep independent reading positions across switches and a new draft", async () => {
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      for (const id of ["Lin", "Maya"]) {
+        await emit("HydrateChannel", { ...channel(id, "peer"), peer_display_name: id });
+        await run(`(() => {
+          for (let seq = 1; seq <= 100; ++seq) {
+            chat.receive({ t: "HydrateMessage", previous: -1, position: seq - 1,
+              a: [{ channel_id: "${id}", seq: String(seq), row: "0", note: { t: "Said", a: [] },
+                shown_body: "${id} " + seq, author: "${id}", mine: false, agent: false, sent_at_ms: "500" }] });
+          }
+        })()`);
+      }
+      await emit("GoOnWith", "Maya");
+      await run("chat.ready()");
+      const choose = async name => {
+        await tap("#history");
+        await tap('#rooms button[aria-label="' + name + '"]');
+        await frame();
+      };
+      const at = label => read(`(() => {
+        const view = document.querySelector(".msg-center .msg-scroll");
+        const item = [...view.querySelectorAll(".msg-words")].find(node => node.textContent === "${label}");
+        return item ? item.getBoundingClientRect().top - view.getBoundingClientRect().top : null;
+      })()`);
+      async function park(label, n) {
+        await run(`document.querySelector(".msg-center .msg-scroll").scrollTop = 68 * (${n} - 1)`);
+        await frame();
+        const delta = await at(label);
+        assert.notEqual(delta, null);
+        await run(`document.querySelector(".msg-center .msg-scroll").scrollTop += ${delta - 40}`);
+        await frame();
+        assert(Math.abs(await at(label) - 40) <= 1, label);
+      }
+      await park("Maya 31", 31);
+      await emit("HydrateLink", { ...myAI, channel_id: "Maya" });
+      for (const now of ["Works", "Listens"]) {
+        await emit("ChatHere", "Maya", [], [["L", now]]);
+        await frame();
+        assert(Math.abs(await at("Maya 31") - 40) <= 1, "AI activity does not pull the reader to the end");
+        assert(!await visible(".msg-working"));
+      }
+      await choose("Lin");
+      await park("Lin 18", 18);
+      for (const [name, label, fresh] of [
+        ["Maya", "Maya 31", false], ["Lin", "Lin 18", false],
+        ["Maya", "Maya 31", true], ["Lin", "Lin 18", true],
+      ]) {
+        if (fresh) await newDraft(width === 390);
+        await choose(name);
+        const y = await at(label);
+        assert(Math.abs(y - 40) <= 1, label + " at " + y + " on " + width + " via draft " + fresh);
+      }
+    }
+  });
+
+  await t.test("desktop activity is projected from Pion without moving the history button", async () => {
+    await mount();
+    const other = { ...channel("other", "peer2"), peer_display_name: "Lin" };
+    await emit("HydrateChannel", other);
+    await resume();
+    const badge = "#history .activity";
+    const row = '#rooms button[aria-label="Lin"]';
+    const rect = selector => read(`(() => {
+      const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return [r.x, r.y, r.width, r.height];
+    })()`);
+    const history = await rect("#history");
+    await say("1", 0);
+    assert(!await visible(badge));
+    await emit("DesktopActivity", "other", true);
+    await emit("DesktopActivity", "other", true);
+    await emit("HydrateChannel", other);
+    assert.deepEqual(await rect("#history"), history);
+    const [x, y, width] = history;
+    assert.deepEqual(await rect(badge), [x + width - 9, y + 2, 7, 7]);
+    assert.equal(await read(`document.elementFromPoint(${x + width - 5}, ${y + 5}).id`), "history");
+    await tap("#history");
+    const [left, top, w, h] = await rect(row);
+    const [dx, dy, dw, dh] = await rect(row + " .activity");
+    assert.deepEqual([dx, dw, dh], [left + w - 17, 7, 7]);
+    assert(Math.abs(dy + dh / 2 - top - h / 2) < .02);
+    assert(!await visible("#rooms [aria-current] .activity"));
+    await tap(row);
+    assert(await visible(badge));
+    await emit("DesktopActivity", "old", true);
+    await emit("DesktopActivity", "other", false);
+    assert(await visible(badge));
+    await emit("DesktopActivity", "old", false);
+    assert(!await visible(badge));
+    await emit("DesktopActivity", "old", true);
+    await emit("LocalChatsCleared");
+    await resume();
+    assert(!await visible(badge));
+  });
+});
+
+test("native chat: editor layout", { timeout: 60000 }, async t => {
+  const { read, frame, tap, key, type, cdp, commands, known, firstMessage } = await chat(t);
+
+  // Record the rendered surface, native text line and hit areas on each frame.
+  async function track(act, duration = 0) {
+    return read(`new Promise(resolve => {
+      const field = document.getElementById("compose");
+      const box = id => document.querySelector(id).getBoundingClientRect();
+      const samples = [];
+      const until = performance.now() + ${duration};
+      const measure = () => {
+        const { top, bottom, width, height } = field.getBoundingClientRect();
+        const line = box("#ime").top + parseFloat(getComputedStyle(editor).paddingTop);
+        const first = box(".msg-center .msg-words");
+        samples.push({ bottom, width, height, inset: line - top, radius: getComputedStyle(field).borderRadius,
+          x: first.left, y: first.top, pane: box("#messages").height,
+          ai: box("#copy-ai").height, invite: box("#invite").height });
+      };
+      measure();
+      ${typeof act === "string" ? act : `chat.receive(${JSON.stringify(act)})`};
+      function frame() {
+        measure();
+        if (samples.length > 4 && performance.now() >= until &&
+            !field.getAnimations().length && !field.parentNode.getAnimations().length) resolve(samples);
+        else requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    })`);
+  }
+
+  const join = () => track({ t: "HydrateChannel", a: [channel("old", "peer")] });
+  await t.test("copying the AI instructions twice keeps the first message in place in all five languages", async () => {
+    for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
+      await firstMessage(1060, lang);
+      const positions = () => read(`(() => {
+        const box = s => document.querySelector(s).getBoundingClientRect();
+        return [box(".msg-center .msg-words").top, box("#messages").height,
+          box("#copy-ai").top, box("#copy-ai").height, box("#compose").top - box("#ai-actions").top];
+      })()`);
+      const initial = await positions();
+      const samples = await track("document.querySelector('#copy-ai').click()", 300);
+      await known("old");
+      assert(samples.every(r => r.y === initial[0] && r.pane === initial[1] && r.ai === 36), lang);
+      assert.deepEqual(await positions(), initial);
+      await tap("#copy-ai");
+      assert.deepEqual(await positions(), initial);
+      assert.deepEqual(await read("copied"), ["instructions", "instructions"]);
+      assert.deepEqual(await commands("WordsFor"), [["old"], ["old"]]);
+      assert.deepEqual(initial.slice(-2), [36, 84]);
+    }
+  });
+
+  await t.test("copying keeps the first message still and joining grows the editor upwards", async () => {
+    await firstMessage(1280);
+    await type("draft");
+    await key("ArrowLeft", 37, 8);
+    const selection = () => read("[document.activeElement === editor, editor.value, editor.selectionStart, editor.selectionEnd]");
+    const before = await selection();
+    assert.deepEqual(before, [true, "draft", 4, 5]);
+    await tap("#invite");
+    const copy = await track("0", 900);
+    assert.deepEqual(await read("[copied, activeCopy]"), [["link"], true]);
+    assert.equal(await read("document.querySelector('#ai-hint').innerText"), "邀请链接已复制，发给对方");
+    assert.equal(await read("document.querySelector('#copy-ai span').innerText"), "接入我的 AI");
+    assert(copy.every(r => r.height === 40 && r.invite === 36 && r.ai === 36));
+    assert(copy.every(r => r.x === copy[0].x && r.y === copy[0].y && r.pane === copy[0].pane));
+    assert.deepEqual(await selection(), before);
+    const frames = await join();
+    assert.equal(await read("editor.placeholder"), "补充一句，双方都能看到");
+    assert(frames.every(r => r.bottom === 792 && r.radius === "20px" && r.inset === 10));
+    assert(frames.every((r, i) => !i || r.height >= frames[i - 1].height));
+    assert(frames.some(r => r.height > 40 && r.height < 74));
+    assert.deepEqual([frames.at(-1).height, frames.at(-1).width], [74, 620]);
+    assert.deepEqual(await selection(), before);
+    const close = await track({ t: "HydrateLink", a: [{ channel_id: "old", link_id: "L", owner_is_me: true,
+      state: "Connected", agent_label: "Codex" }] });
+    assert(close.every(r => r.bottom === 792 && r.radius === "20px" && r.inset === 10));
+    assert(close.every((r, i) => !i || r.height <= close[i - 1].height));
+    assert(close.some(r => r.height > 40 && r.height < 74));
+    assert.equal(close.at(-1).height, 40);
+    assert.deepEqual(await selection(), before);
+    await type("!");
+    assert.equal(await read("editor.value"), "draf!");
+    assert.equal((await commands("SendMessage")).length, 1);
+  });
+
+  await t.test("reduced motion, the six-line draft and the phone keep their own sizes", async () => {
+    await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await firstMessage(1280);
+    const frames = await join();
+    assert(frames.slice(1).every(r => r.height === 74 && r.width === 620));
+    await type("one\ntwo\nthree\nfour\nfive\nsix\nseven");
+    assert.deepEqual(await read("[document.querySelector('#compose').getBoundingClientRect().height, " +
+      "getComputedStyle(document.querySelector('#compose')).borderRadius]"), [174, "20px"]);
+    await firstMessage(1000);
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 1000, height: 540, mobile: false, deviceScaleFactor: 3 });
+    await frame();
+    const short = await join();
+    assert(short.every(r => r.bottom === 536 && r.x === short[0].x && r.y === short[0].y));
+    await firstMessage(390);
+    assert((await join()).every(r => r.height === 48 && r.width === 358 && r.radius === "24px"));
+  });
+});
