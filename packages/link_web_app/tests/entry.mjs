@@ -704,6 +704,174 @@ test("a missing pairing core protects drafts, reopens a clean page and never sav
   })()`));
 });
 
+// Exercise the real network stream. Advance only the eight-second silence
+// timer so this covers a slow download without spending eight seconds in CI.
+for (const [path, title] of [
+  ["/", "a slow core can resume on its own without losing a selection"],
+  ["/join", "a stalled invitation retries in place without losing the link"],
+  ["/pair", "a stalled pairing keeps the editor hidden until the page is ready"],
+]) {
+  test(title, { timeout: 30000 }, async t => {
+    const invite = path === "/join";
+    const html = file("index.html").toString();
+    const files = new Set(["/index.html", "/join.html", ...assets(html)]);
+    const core = asset(html, "link_web_app.wasm");
+    const { s, lookup } = JSON.parse(readFileSync(new URL("../../../vectors/protocol_vectors.json", import.meta.url))).join_link;
+    const card = readFileSync(new URL("join-card-v2.b64", import.meta.url), "utf8").trim();
+    const first = Promise.withResolvers();
+    const closed = Promise.withResolvers();
+    const calls = [];
+    let downloads = 0;
+    const { open, read, tap, type, frame, cdp } = await browser(t, async (req, res) => {
+      if (req.url === core && ++downloads === 1) {
+        res.once("close", closed.resolve);
+        return first.resolve(res);
+      }
+      if (!req.url.startsWith("/api/")) return serveRelease(req, res, files);
+      calls.push([req.url, await json(req)]);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ state: "open", card_b64: card, inviter_account_type: "guest" }));
+    });
+    await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "en" });
+    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+      const compile = WebAssembly.compileStreaming;
+      // TCP may split either write. Wait for every byte before advancing time.
+      const next = ReadableStreamDefaultReader.prototype.read;
+      window.bytes = 0;
+      ReadableStreamDefaultReader.prototype.read = async function() {
+        const part = await next.call(this);
+        if (!part.done) window.bytes += part.value.byteLength;
+        return part;
+      };
+      const hold = location.pathname === "/";
+      WebAssembly.compileStreaming = function(response, ...args) {
+        window.compiledFrom ??= response.url;
+        const result = compile.call(this, response, ...args);
+        if (!hold) return result;
+        return result.then(module => new Promise(resolve => { window.finish = () => resolve(module); }));
+      };
+      const set = window.setTimeout, clear = window.clearTimeout;
+      window.setTimeout = (fn, delay, ...args) => {
+        if (delay !== 8000) return set(fn, delay, ...args);
+        return window.silence = { expire: () => fn(...args) };
+      };
+      window.clearTimeout = id => {
+        if (id && id === window.silence) window.silence = null;
+        else clear(id);
+      };
+    ` });
+    await open(390, invite ? "/join#" + s : path === "/pair" ? "/pair#unused" : "/");
+    const stream = await first.promise;
+    try {
+      await read(`new Promise(resolve => {
+        const check = () => performance.getEntriesByName("composer-mounted").length ? resolve() : requestAnimationFrame(check);
+        check();
+      })`);
+      assert.equal(await read("location.hash"), "");
+      assert(await read("!!window.silence"), "watch for silence before the headers arrive");
+      if (path !== "/") {
+        assert(await read('document.getElementById("app").inert'));
+        // Even with large text a stranded reader must be able to press Retry.
+        await cdp("Emulation.setDeviceMetricsOverride", {
+          width: 320, height: 320, mobile: true, deviceScaleFactor: 3,
+        });
+        await read('document.documentElement.style.fontSize = "200%"');
+      } else {
+        await tap("#ime");
+        await type("first draft");
+        await read('document.getElementById("ime").setSelectionRange(1, 5, "backward")');
+        stream.writeHead(200, { "Content-Type": "application/wasm" });
+        const wasm = file(core);
+        let start = 0;
+        for (const end of [0, 32768, wasm.length]) {
+          await read("window.previous = silence; void 0");
+          if (!end) stream.flushHeaders();
+          else stream.write(wasm.subarray(start, end));
+          start = end;
+          await read(`new Promise(resolve => {
+            const check = () => silence && silence !== previous && bytes >= ${end} ? resolve() : requestAnimationFrame(check);
+            check();
+          })`);
+          assert(await read('document.getElementById("boot-r").hidden'));
+        }
+      }
+      await read("silence.expire()");
+      assert(await read('document.getElementById("boot-r").checkVisibility()'));
+      assert.equal(await read('document.getElementById("boot-et").innerText'),
+        invite ? shellWords.en.inviteHere : shellWords.en.waitingTitle);
+      // Coming online does not replace a request that could still finish.
+      await read('window.dispatchEvent(new Event("online"))');
+      await frame();
+      assert(!stream.destroyed);
+      assert.equal(downloads, 1);
+      assert.deepEqual(calls, []);
+      if (path !== "/") {
+        assert(await read('document.getElementById("app").inert'));
+        assert(await read('document.getElementById("boot-r").getBoundingClientRect().bottom <= innerHeight'));
+        await tap("#boot-r");
+        await closed.promise;
+      } else {
+        // The last bytes came before the stall. Only EOF follows it.
+        stream.end();
+        await read(`new Promise(resolve => {
+          const check = () => window.finish && !window.silence ? resolve() : requestAnimationFrame(check);
+          check();
+        })`);
+        assert(await read('document.getElementById("boot-r").hidden'));
+        await read("window.finish()");
+      }
+      await chatReady(read, frame);
+      // A synthesized response loses the browser's WebAssembly code cache.
+      assert.equal(await read("window.compiledFrom"), (await read("location.origin")) + core);
+      assert.equal(await read("window.silence"), null);
+      assert.equal(await read('performance.getEntriesByName("chat-ready").length'), 1);
+      assert.deepEqual(await read('[document.getElementById("boot").hidden, location.hash]'), [true, ""]);
+      assert.equal(downloads, path === "/" ? 1 : 2);
+      if (invite) {
+        assert.deepEqual(calls, [["/api/v1/join-links/lookup", { lookup_key_b64: lookup }]]);
+        assert(await read('document.querySelector("#chat-dialog.join[open] button.primary").checkVisibility()'));
+        assert(!stream.writableEnded, "the browser canceled the first request");
+      } else if (path === "/pair") {
+        assert.deepEqual(calls, []);
+        assert(await read('!!document.querySelector("#chat-dialog[open]")'));
+      } else {
+        assert.deepEqual(await read(`(() => {
+          const box = document.getElementById("ime");
+          return [box.value, box.selectionStart, box.selectionEnd, box.selectionDirection];
+        })()`), ["first draft", 1, 5, "backward"]);
+      }
+    } finally {
+      stream.end();
+    }
+  });
+}
+
+test("a failed core download can recover on reconnect without replacing the editor", { timeout: 30000 }, async t => {
+  const html = file("index.html").toString();
+  const files = new Set(["/index.html", ...assets(html)]);
+  const core = asset(html, "link_web_app.wasm");
+  let downloads = 0;
+  const { open, read, cdp, tap, type, frame } = await browser(t, (req, res) => {
+    if (req.url === core) downloads++;
+    return serveRelease(req, res, files);
+  });
+  await cdp("Network.enable");
+  await cdp("Network.setBlockedURLs", { urls: ["*" + core] });
+  await open(390);
+  await read(`new Promise(resolve => {
+    const check = () => document.getElementById("boot-r").hidden ? requestAnimationFrame(check) : resolve();
+    check();
+  })`);
+  assert.equal(downloads, 0);
+  await tap("#ime");
+  await type("first draft");
+  await cdp("Network.setBlockedURLs", { urls: [] });
+  await read('window.dispatchEvent(new Event("online"))');
+  await chatReady(read, frame);
+  assert.equal(await read('document.getElementById("ime").value'), "first draft");
+  assert.equal(downloads, 1);
+});
+
 test("the built invitation waits for a tap, then accepts typing before guest creation finishes", { timeout: 30000 }, async t => {
   // The fictional join_link in protocol_vectors.json has a frozen v1 card.
   // This fixture seals the same jv_join_link() card with join_card_v2

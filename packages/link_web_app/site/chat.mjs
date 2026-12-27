@@ -36,7 +36,7 @@ function invitation(text) {
 
 export function mountChat({ root, composer, lang, send, loadPair, copy: writeClipboard, armClipboardPromise, cancelCopies,
   assets = {}, joining = false, safari = false, privateComposer = false }) {
-  const w = chatWords(lang);
+  const w = chatWords(lang, privateComposer);
   const byId = id => root.querySelector("#" + id);
   const mobile = matchMedia("(max-width: 767px)");
   const phone = matchMedia("(pointer: coarse)").matches;
@@ -191,7 +191,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     storeDraft(r, null);
   }
 
-  const audience = byId("audience");
   // A phone can dispatch click to the button that moved under the finger.
   // Remember both the button and the audience visible at the start of the press.
   let shownTo, press, space;
@@ -229,31 +228,47 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function stillShown(r) {
     return shownTo && shownTo.ids === r.asides && shownTo.name === recipient(r);
   }
-  audience.onpointerdown = e => e.preventDefault();
-  audience.onclick = e => {
-    const r = state.current;
-    if (!privateComposer || !samePress(e, r, true)) return;
-    if (state.enter || state.composing || !writable(r) || (!r.alone && !stillShown(r))) return;
-    storeDraft(r, draft());
-    r.alone = !r.alone;
-    restoreDraft(r);
-    draw();
-    composer.focus({ preventScroll: true });
-  };
+  // The web editor stays shared. Tests can still opt into the private
+  // editor without shipping its controls or labels in the page bundle.
+  if (typeof __LINK_LANG__ !== "string" && privateComposer) {
+    const audience = byId("audience");
+    audience.onpointerdown = e => e.preventDefault();
+    audience.onclick = e => {
+      const r = state.current;
+      if (!samePress(e, r, true)) return;
+      if (state.enter || state.composing || !writable(r) || (!r.alone && !stillShown(r))) return;
+      storeDraft(r, draft());
+      r.alone = !r.alone;
+      restoreDraft(r);
+      draw();
+      composer.focus({ preventScroll: true });
+    };
+  }
 
   function showAudience(r, name, shared) {
     // A click can fall between a new recipient list and the next paint.
     if (!name) shownTo = null;
     else if (shownTo?.ids !== r.asides || shownTo.name !== name) shownTo = { ids: r.asides, name };
-    const caption = name ? (r.alone ? w.private : w.toAI) : w.unavailable;
-    // The web editor stays shared. Synced private messages and their retries still need the recipient list.
-    audience.hidden = !privateComposer || !writable(r) || (!name && !r.alone);
-    audience.setAttribute("aria-pressed", String(!!r.alone));
-    setText(audience, audience.hidden ? "" : caption);
-    if (r.alone) audience.setAttribute("aria-label", caption + " · " + w.share);
-    else audience.removeAttribute("aria-label");
-    composer.setAttribute("aria-label", r.alone ? caption : shared ? w.sharedMessage : w.message);
-    label(submit, r.alone ? w.send + " · " + caption : w.send);
+    // Keep tracking the recipient for retries of existing private messages.
+    if (typeof __LINK_LANG__ !== "string" && privateComposer) {
+      const audience = byId("audience");
+      const caption = name ? (r.alone ? w.private : w.toAI) : w.unavailable;
+      audience.hidden = !writable(r) || (!name && !r.alone);
+      audience.setAttribute("aria-pressed", String(!!r.alone));
+      setText(audience, audience.hidden ? "" : caption);
+      if (r.alone) audience.setAttribute("aria-label", caption + " · " + w.share);
+      else audience.removeAttribute("aria-label");
+      if (r.alone) {
+        composer.placeholder = w.privateMessage;
+        composer.setAttribute("aria-label", caption);
+        label(submit, w.send + " · " + caption);
+        return;
+      }
+    }
+    composer.placeholder = !state.enter && !r.id && !r.unsent.length ? w.draft
+      : waiting(r) ? w.message : shared ? w.sharedMessage : w.note;
+    composer.setAttribute("aria-label", shared ? w.sharedMessage : w.message);
+    label(submit, w.send);
   }
 
   // The editor is never re-mounted, not even when the new card gets its id.
@@ -660,8 +675,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     // editor unchanged while the private option becomes available.
     const shared = mine.length && !waiting(r);
     showAudience(r, name, shared);
-    composer.placeholder = r.alone ? w.privateMessage : !state.enter && !r.id && !r.unsent.length ? w.draft
-      : waiting(r) ? w.message : shared ? w.sharedMessage : w.note;
     if (!state.enter) showHelp(r, mine, links.length || coming);
     input();
     if (pane.hidden) messages.hide();
