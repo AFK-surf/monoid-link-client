@@ -53,7 +53,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   const invite = byId("invite"), ai = byId("copy-ai"), split = byId("split"), submit = byId("send");
   const badge = activityDot();
   byId("history").append(badge);
-  label(byId("brand"), "monoid.link · " + w.me);
+  label(byId("brand"), "monoid.link, " + w.me);
   const messages = mountMessages({ root: pane, lang, send: pendingAction, copy, words: w, unfold });
   const state = {
     mode: "starting", rooms: new Map(), drafts: new Map(), fresh: room(), hasRooms: false, joining, preview: 0,
@@ -258,12 +258,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       audience.hidden = !writable(r) || (!name && !r.alone);
       audience.setAttribute("aria-pressed", String(!!r.alone));
       setText(audience, audience.hidden ? "" : caption);
-      if (r.alone) audience.setAttribute("aria-label", caption + " · " + w.share);
+      if (r.alone) audience.setAttribute("aria-label", caption + ", " + w.share);
       else audience.removeAttribute("aria-label");
       if (r.alone) {
         composer.placeholder = w.privateMessage;
         composer.setAttribute("aria-label", caption);
-        label(submit, w.send + " · " + caption);
+        label(submit, w.send + ", " + caption);
         return;
       }
     }
@@ -942,7 +942,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       const preview = caption === name ? "" : caption;
       const line = r.row.lastElementChild;
       setText(line.firstChild, pending ? w.waitsForYou : "");
-      setText(line.lastChild, pending && preview ? " · " + preview : preview);
+      setText(line.lastChild, pending && preview ? " " + preview : preview);
       const at = rows.children[state.removed ? i + 1 : i];
       if (at !== r.row) rows.insertBefore(r.row, at || null);
     }
@@ -1340,7 +1340,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const who = () => agentName(current() ?? link);
     const name = () => {
       const product = (current() ?? link).agent_label;
-      return product && product !== "AI" && product !== who() ? who() + " · " + product : who();
+      return product && product !== "AI" && product !== who() ? who() + named(w.aiProduct, product) : who();
     };
     const remove = () => { if (allowed()) command("DisconnectLink", r.id, link.link_id); };
     function ask(change) {
@@ -1445,7 +1445,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }, "primary");
     field.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) save.click(); };
     panel(w.name, field, element("p", w.visible, "hint"), save,
-      button(w.privacy, () => panel(w.privacy, ...[safari ? w.safari : w.local, w.guestKeep, w.e2e, w.metadata, w.server]
+      button(w.privacy, () => panel(w.privacy, ...[safari ? w.safari : w.local, w.guestKeep, w.metadata, w.server]
         .map(text => element("p", text)))));
     if (state.canPair) body.append(button(phone ? w.pairToComputer : w.pairToPhone, startPair));
     deviceEntry();

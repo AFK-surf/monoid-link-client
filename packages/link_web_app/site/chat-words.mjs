@@ -186,6 +186,7 @@ export function chatWords(lang, privateComposer = false) {
     confirmLeave: tr("离开这个聊天？", "離開這個聊天？", "Leave this chat?", "このチャットから退出しますか？", "이 대화에서 나갈까요?"),
     leaveDetail: tr("你的 AI 也会离开。想再聊，要重新发链接。", "你的 AI 也會離開。想再聊，要重新傳連結。", "Your AI will leave too. To talk again, you'll need a new link.", "あなたの AI も退出します。また話すには、新しいリンクが必要です。", "내 AI도 함께 나갑니다. 다시 대화하려면 새 링크가 필요합니다."),
     remove: tr("移出", "移出", "Remove", "外す", "내보내기"),
+    aiProduct: tr("（{}）", "（{}）", " ({})", "（{}）", " ({})"),
     removeNamed: tr("移出{}", "移出{}", "Remove {}", "{} を外す", "{} 내보내기"),
     removePerson: tr("这个聊天会结束，你的 AI 也会停下。对方看过的收不回。", "這個聊天會結束，你的 AI 也會停下。對方看過的收不回。", "This chat will end, and your AI will stop too. What they have already seen can't be taken back.", "このチャットは終了し、あなたの AI も止まります。相手がすでに見た内容は取り消せません。", "이 대화가 종료되고 내 AI도 멈춥니다. 상대방이 이미 본 내용은 되돌릴 수 없습니다."),
     removeAI: tr("以后的消息它都看不到了，之前看过的收不回。", "之後的訊息它都看不到了，之前看過的收不回。", "It won't see any new messages. What it has already seen can't be taken back.", "これからのメッセージは見えなくなります。すでに見た内容は取り消せません。", "앞으로의 메시지는 볼 수 없습니다. 이미 본 내용은 되돌릴 수 없습니다."),
@@ -217,13 +218,6 @@ export function chatWords(lang, privateComposer = false) {
       "Both of you and the AIs in the chat can read what you send here. The other person keeps a copy that their coworkers may see.",
       "ここで送った内容は、お二人と参加中の AI が読めます。相手側にも履歴が残り、相手の同僚が見ることもあります。",
       "여기 쓴 글은 두 분과 참여한 AI가 볼 수 있습니다. 상대방에게도 기록이 남아 상대방의 동료가 볼 수도 있습니다.",
-    ),
-    e2e: tr(
-      "只跟自己的 AI 说的话，对方和对方的 AI 看不到内容。对方可能知道你什么时候私下说过话。",
-      "只跟自己的 AI 說的話，對方和對方的 AI 看不到內容。對方可能知道你什麼時候私下說過話。",
-      "The other person and their AI can’t read private messages between you and your AI. The other person may know when you exchanged them.",
-      "自分の AI との非公開のやりとりは、相手にも相手の AI にも内容が見えません。やりとりした時刻は相手にわかることがあります。",
-      "내 AI와 나눈 비공개 메시지의 내용은 상대방과 상대방의 AI가 볼 수 없습니다. 대화를 나눈 시각은 상대방이 알 수도 있습니다.",
     ),
     metadata: tr(
       "服务器看不到消息内容。它知道你填的名字、连了几台设备、什么时候连的、谁在哪个聊天、谁正开着哪个聊天，以及消息的时间和大小。",
