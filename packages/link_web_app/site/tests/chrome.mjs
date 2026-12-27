@@ -282,7 +282,7 @@ export async function browser(t, serve) {
     await moved;
     await frame();
   }
-  async function tap(selector, whilePressed, rightInset, touch = false) {
+  async function pressAndRelease(selector, whilePressed, rightInset, touch) {
     await frame();
     const hit = await read(`(() => {
       const node = document.querySelector(${JSON.stringify(selector)});
@@ -301,7 +301,14 @@ export async function browser(t, serve) {
     } finally {
       await press(false);
     }
+  }
+  async function tap(selector, whilePressed, rightInset, touch = false) {
+    await pressAndRelease(selector, whilePressed, rightInset, touch);
     await frame();
+  }
+  async function tapAndLoad(selector) {
+    // A reload can destroy the old document before its next frame.
+    await Promise.all([navigation("Page.loadEventFired"), pressAndRelease(selector)]);
   }
   async function key(key, windowsVirtualKeyCode, modifiers = 0) {
     for (const type of ["keyDown", "keyUp"]) {
@@ -310,5 +317,5 @@ export async function browser(t, serve) {
     }
   }
   const type = text => cdp("Input.insertText", { text });
-  return { cdp, open, back, read, frame, tap, key, type, navigation };
+  return { cdp, open, back, read, frame, tap, tapAndLoad, key, type, navigation };
 }
