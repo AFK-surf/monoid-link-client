@@ -31,14 +31,23 @@ export function said(m) {
 
 // Check on opening the menu, not on every new message or keystroke.
 export function canFold(r) {
+  if (r.status) return true;
   if (r.agents < 2) return false;
   let agent = false;
   for (const m of r.messages) {
     if (!said(m)) continue;
-    if (agent && m.agent) return true;
-    agent = m.agent;
+    const reply = m.agent && !m.alone;
+    if (agent && reply) return true;
+    agent = reply;
   }
   return false;
+}
+
+// Private progress belongs to this room only. It never becomes a message
+// (or a title, preview, notification or suggestion for the public editor).
+export function setStatus(r, status) {
+  r.status = status.waiting.length || status.done.length || status.open.length ? status : null;
+  if (r.folded && !canFold(r)) r.folded = false;
 }
 
 function count(r, m, delta) {
@@ -58,8 +67,8 @@ export function putMessage(r, m, previous = m.previous, position = m.position) {
   if (previous < 0 && position === rows.length) {
     rows.push(m);
     count(r, m, 1);
-    if (visible(m)) r.lastVisible = m;
-    if (!r.firstSaid && said(m)) r.firstSaid = m;
+    if (!m.alone && visible(m)) r.lastVisible = m;
+    if (!m.alone && !r.firstSaid && said(m)) r.firstSaid = m;
     return;
   }
   r.revision++;
@@ -73,14 +82,14 @@ export function putMessage(r, m, previous = m.previous, position = m.position) {
   count(r, m, 1);
   // A correction can split the last remaining run or hide one of its replies.
   if (r.folded && (!old || previous !== position || said(old) !== said(m) ||
-      old.agent !== m.agent) && !canFold(r)) r.folded = false;
+      old.agent !== m.agent || old.alone !== m.alone) && !canFold(r)) r.folded = false;
   // A rename or an unread count update can replace a row in place.
-  if (old && previous === position && visible(old) === visible(m) && said(old) === said(m)) {
+  if (old && previous === position && old.alone === m.alone && visible(old) === visible(m) && said(old) === said(m)) {
     if (r.lastVisible === old) r.lastVisible = m;
     if (r.firstSaid === old) r.firstSaid = m;
   } else {
-    r.lastVisible = rows.findLast(visible) ?? null;
-    r.firstSaid = rows.find(said) ?? null;
+    r.lastVisible = rows.findLast(m => !m.alone && visible(m)) ?? null;
+    r.firstSaid = rows.find(m => !m.alone && said(m)) ?? null;
   }
 }
 
@@ -116,7 +125,7 @@ export function listText(m) {
 export function roomName(r, w) {
   const peer = peerName(r, w);
   if (peer !== w.peer) return peer;
-  return r.task || listText(r.firstSaid) || r.unsent[0]?.shown_body || (waiting(r) ? w.newChat : peer);
+  return r.task || listText(r.firstSaid) || r.unsent.find(m => !m.alone)?.shown_body || (waiting(r) ? w.newChat : peer);
 }
 
 export function liveLinks(r) {
