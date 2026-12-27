@@ -1,0 +1,163 @@
+// Where this program runs.
+//
+// It has no clock, no network and no store of its own, and it keeps nothing outside of a `WebPage`. Whoever starts one gives it
+// a `Host`, and tells it what comes of what it asked for: the browser does (`link_web_app`), an app, or a test. So there can be
+// a few of them in one process. What all of these keep to:
+//
+// - One of them is one thread's, and is called once at a time. Neither `emit` nor anything in `Host` calls the same one again
+//   before the call that it is asked from is over: that stops the program. What is to be done (`Host::op`) is done after that
+//   call and before the next one, in the order in which it was asked for.
+// - The numbers of its requests and of its lines are its own: another `WebPage` in this process has the same. One that is in use
+//   is refused if it is asked for again.
+// - What was called off is over. Of a request after `http_cancel`, of a line after `ws_close`, and of a clock that was stopped or
+//   set anew, it hears nothing more, not even what was on its way by then. Nor does it of what was refused.
+//
+// What is kept (`Host::op`, by these names) is told as it is: the private keys of this device, the keys of the chats and all
+// that was said in them. So it is encrypted before it is written, in a way that shows if somebody changed it. The key to it
+// does not lie beside it: it is one of WebCrypto that cannot be exported, or one that the system keeps for this app. What is
+// kept of one `WebPage` is no other one's.
+//
+// - `store_get`: what is there? It hears `{"t":"store_get_ok","value":…,"parts":[…],"others":[{"at":…,"value":…,"parts":[…]}]}`
+//   with the length in bytes of each part, and then takes the parts one after the other (`Host::read`). `"value":""`: nobody was
+//   here yet. `{"t":"store_get_err","error":…}`: there is something that cannot be read, and that stays as it is.
+// - `store_part`, `12@1:…`: part 12 of the messages of whoever has place 1. (`12:…` is of place 0, here and below.)
+// - `store_put`, `13@1:…`: all the rest of what is theirs. Of their messages there are 13 parts now, and none from 13 on.
+// - `store_drop`, `1`: nothing is kept of whoever had place 1.
+//   All of these that come from one call are kept together, or none of them is: in one transaction, or in new files that are on
+//   the disk for good before one of them takes the place of the old one by its name. If they cannot be, it hears
+//   `{"t":"store_put_err","error":…}`, and they are kept with those that come next.
+// - `store_told`: is all of that kept by now? It hears `{"t":"stored","ok":…}`. In files it is once it would be there after the
+//   power went, too; a browser can say no more than that its transaction is over.
+// - `store_clear`: nothing is kept any more, of nobody, and the key goes, too. It hears `{"t":"store_clear_ok"}`, or
+//   `{"t":"store_clear_err","error":…}`.
+// - `store_corrupt`: what was there makes no sense. It is not written over: nothing goes on here till it is cleared.
+
+import "link_model" as link_ui
+
+pub struct Host {
+  /// What the clock of this device shows, in milliseconds since 1970: what runs out is held against it, and it is shown. (It can
+  /// be set back.)
+  pub now_ms : () -> Int64
+  /// So many fresh random bytes that nobody can guess. All secrets are made of them.
+  pub random : (Int) -> Result[Bytes, String]
+  /// Where the server is asked: `https://monoid.link`. The links given out here begin with it.
+  pub origin : () -> String
+  pub lang : () -> link_ui::Lang
+  /// Something to be done once this call is over, and with what: to keep something (see above), to set a clock
+  /// (`site/timers.mjs`), to show something. What comes of it is told by `WebPage::hears`.
+  pub op : (String, String) -> Unit
+  /// Asks the server `(id, method, path, headers, body)`. The path begins with `/`: where the server is comes before it. The
+  /// headers show who asks, and go nowhere else, wherever the server points to. 1: it is on its way, and `WebPage::answered`
+  /// follows, if it is not called off. Anything else: it was refused.
+  pub http_open : (Int, String, String, Array[(String, String)], Bytes) -> Int
+  pub http_cancel : (Int) -> Unit
+  /// A line to the server, by its id, and all of its address (`wss://…`). 1: it is being opened, or what is said is on its way.
+  pub ws_open : (Int, String) -> Int
+  pub ws_send : (Int, String) -> Int
+  pub ws_close : (Int) -> Unit
+  /// Just so many bytes of what comes behind `store_get_ok`: it asks for each part by its length, in their order.
+  pub read : (Int) -> String
+}
+
+/// There is a page now. It asks for what is kept and for what it was opened with. `emit` is told all that is to be seen.
+pub fn WebPage::start(host : Host, emit : (link_ui::Ev) -> Unit) -> WebPage {
+  let page = WebPage::new(host, emit)
+  page.enters()
+  page.selves.push(new_self(page, 0, WebState::empty()))
+  handle_cmd(page, link_ui::Cmd::RefreshAll)
+  page.op("store_get", "")
+  page.op("boot_take_hash", "")
+  page.entered = false
+  page
+}
+
+/// Their person asks for `cmd`.
+pub fn WebPage::asked(self : WebPage, cmd : link_ui::Cmd) -> Unit {
+  self.enters()
+  handle_cmd(self, cmd)
+  self.entered = false
+}
+
+/// What came of something that was to be done (`Host::op`), or what befell this device: a message with its kind in `t`.
+pub fn WebPage::hears(self : WebPage, message : String) -> Unit {
+  self.enters()
+  handle_bridge_message(self, message)
+  self.entered = false
+}
+
+/// The answer to what was asked as `id`. Status 0: there is none.
+pub fn WebPage::answered(self : WebPage, id : Int, status : Int, body : String) -> Unit {
+  self.enters()
+  finish_http(self, id, status, body)
+  self.entered = false
+}
+
+pub fn WebPage::line_up(self : WebPage, id : Int) -> Unit {
+  self.enters()
+  ws_opened(self, id)
+  self.entered = false
+}
+
+pub fn WebPage::line_says(self : WebPage, id : Int, text : String) -> Unit {
+  self.enters()
+  ws_text(self, id, text)
+  self.entered = false
+}
+
+pub fn WebPage::line_down(self : WebPage, id : Int, code : Int, reason : String) -> Unit {
+  self.enters()
+  ws_closed(self, id, code, reason)
+  self.entered = false
+}
+
+/// It is called now. Whoever calls it again before that is over would do so in the middle of something: it stops there.
+fn WebPage::enters(self : WebPage) -> Unit {
+  if self.entered { panic("called from within a call") }
+  self.entered = true
+}
+
+/// `host`, of which nothing is taken for random that cannot be: more bytes or fewer than were asked for, or, where that is no
+/// chance, only zeros.
+fn Host::watched(self : Host) -> Host {
+  let random = self.random
+  Host::{
+    ..self,
+    random: fn(n : Int) -> Result[Bytes, String] {
+      if n >= 0 && random(n) is Ok(made) && made.length() == n && (n < 16 || made != Bytes::new(n)) { Ok(made) } else { Err("no random bytes") }
+    },
+  }
+}
+
+// ---- What the rest of this package has of it ----
+//
+// (Those that are `pub` are for this package alone, too: a public one stays one call, and is not written out in full at each of
+// the many places that need it. That makes the page smaller.)
+
+pub fn WebPage::now(self : WebPage) -> Int64 { (self.host.now_ms)() }
+
+pub fn WebPage::random(self : WebPage, n : Int) -> Result[Bytes, String] { (self.host.random)(n) }
+
+fn WebPage::randoms(self : WebPage) -> (Int) -> Result[Bytes, String] { self.host.random }
+
+fn WebPage::origin(self : WebPage) -> String { (self.host.origin)() }
+
+fn WebPage::lang(self : WebPage) -> link_ui::Lang { (self.host.lang)() }
+
+pub fn WebPage::op(self : WebPage, kind : String, arg : String) -> Unit { (self.host.op)(kind, arg) }
+
+/// For whoever looks into what went wrong on this device. It stays here.
+pub fn WebPage::log(self : WebPage, why : String) -> Unit { self.op("log_error", why) }
+
+fn WebPage::http_open(self : WebPage, id : Int, method : String, path : String, headers : Array[(String, String)], body : Bytes) -> Int {
+  (self.host.http_open)(id, method, path, headers, body)
+}
+
+fn WebPage::http_cancel(self : WebPage, id : Int) -> Unit { (self.host.http_cancel)(id) }
+
+fn WebPage::ws_open(self : WebPage, id : Int, url : String) -> Int { (self.host.ws_open)(id, url) }
+
+fn WebPage::ws_send(self : WebPage, id : Int, text : String) -> Int { (self.host.ws_send)(id, text) }
+
+fn WebPage::ws_close(self : WebPage, id : Int) -> Unit { (self.host.ws_close)(id) }
+
+fn WebPage::read(self : WebPage, n : Int) -> String { (self.host.read)(n) }
