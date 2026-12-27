@@ -71,7 +71,7 @@ struct LinkFlow {
   say : (String) -> Unit
   asker : signals::Signal[AiAsker]
   copied : signals::Signal[Copied]
-  /// The chat whose link is on its way.
+  /// The chat whose link is on its way (where it comes at the press itself, also the card).
   fetching : signals::Signal[String]
   /// What is on its way to the clipboard, of which nothing is known yet.
   giving : signals::Signal[Copied]
@@ -93,8 +93,10 @@ struct LinkFlow {
   card_made : signals::Ref[(String, String)]
   /// What went out and is no good, till it is given anew.
   no_good : signals::Signal[Array[NoGood]]
-  /// The invites whose words went out from this page.
-  words_out : signals::Ref[Array[String]]
+  /// What went out from this page: the invites whose words did, and the chats and cards whose link did.
+  went_out : signals::Ref[Array[String]]
+  /// The chats that were asked for: by which request, and from which card.
+  chats_asked : signals::Ref[Array[(String, String)]]
   /// Whether that is for what was written on the card, before its link was asked for: nobody is given it by itself.
   for_words : signals::Signal[Bool]
   /// Per-new-chat-card ID so complementary AI/link taps on the same card share one chat while new cards or remounts never reuse an old one.
@@ -212,6 +214,8 @@ fn LinkFlow::afresh(self : LinkFlow) -> Unit {
 
 fn LinkFlow::rotate_card(self : LinkFlow) -> Unit {
   if self.desktop_ai is Some(copies) { copies.leave_card(self.new_chat_card.v, "") }
+  // (what is on its way to that one is not on its way to the next: `link_comes` follows this alone)
+  if self.fetching.untracked() == self.new_chat_card.v { self.fetching.set("") }
   let n = CARD_SEQ_GEN.fetch_add(1) + 1
   self.new_chat_card.v = "card-\{n}"
   self.chats_before.v = None
@@ -414,7 +418,7 @@ fn LinkFlow::give_ai_prompt(self : LinkFlow, prompt : String, prefer_share~ : Bo
     let id = self.ai_prompt_link_id.untracked()
     if !self.ai_prompt_out.untracked() { self.gave(model::GivenOut::WordsOf(id)) }
     self.ai_prompt_out.set(true)
-    if !self.words_out.v.contains(id) { self.words_out.v.push(id) }
+    self.goes_out(id)
   }
   if shared {
     self.not_copied(Copied::AiWords)
@@ -423,6 +427,8 @@ fn LinkFlow::give_ai_prompt(self : LinkFlow, prompt : String, prefer_share~ : Bo
     self.copy(prompt, Copied::AiWords, fn(ok : Bool) { if ok { out() } })
   }
 }
+
+fn LinkFlow::goes_out(self : LinkFlow, id : String) -> Unit { if !self.went_out.v.contains(id) { self.went_out.v.push(id) } }
 
 /// `what` is out of here. (Only a page somebody else may close needs it kept: one in Monoid stays.)
 fn LinkFlow::gave(self : LinkFlow, what : model::GivenOut) -> Unit {
@@ -605,16 +611,26 @@ fn LinkFlow::link_req_ends(self : LinkFlow) -> Unit {
 }
 
 /// Whether the link of a new chat is on its way to where it is given.
-fn LinkFlow::link_comes(self : LinkFlow) -> Bool { self.link_req_goes() && !self.for_words.get() && !self.card_given.get() }
+fn LinkFlow::link_comes(self : LinkFlow) -> Bool {
+  if self.gives_at_once { return self.fetching.get() == self.new_chat_card.v && self.new_chat_card.v != "" }
+  self.link_req_goes() && !self.for_words.get() && !self.card_given.get()
+}
 
 /// Starts a chat to have its link.
 fn LinkFlow::start_link_only(self : LinkFlow) -> Unit {
-  if self.card_given.untracked() {
-    // (it is out, and its chat is being made still: the same once more)
-    let _ = self.worker.send(model::Cmd::LinkFor(self.card_id()))
-    return ()
-  }
+  if self.gives_at_once { return self.ask_link("") }
   if !signals::untracked(fn() { self.link_comes() }) { self.start_chat(false) }
+}
+
+/// Asks for the link into `room`. It comes at once (`on_gives`), also that of the card, whose chat is made meanwhile.
+fn LinkFlow::ask_link(self : LinkFlow, room : String) -> Unit {
+  let place = if room == "" { self.card_id() } else { room }
+  if self.fetching.untracked() == place { return () }
+  signals::batch(fn() {
+    self.fetching.set(place)
+    let _ = self.worker.send(model::Cmd::LinkFor(place))
+    if room == "" && !signals::untracked(fn() { self.link_req_goes() }) { self.start_chat(false) }
+  })
 }
 
 /// Something is written on the card of a new chat: it is made for that. What is written while it is goes the same way.
@@ -630,10 +646,7 @@ fn LinkFlow::start_chat(self : LinkFlow, for_words : Bool) -> Unit {
     self.pending_link_req.set(req_id)
     self.for_words.set(for_words)
     let card = self.card_id()
-    if self.gives_at_once && !for_words {
-      self.is_no_good("", false, None)
-      let _ = self.worker.send(model::Cmd::LinkFor(card))
-    }
+    self.chats_asked.v.push((req_id, card))
     let _ = self.asks(model::Cmd::StartChatLinkOnly(self.first_words(), req_id, card))
   })
 }
@@ -646,6 +659,7 @@ fn LinkFlow::time_now(self : LinkFlow) -> Int64 { match self.clock { Some(clock)
 
 /// The link once more: told anew, then given. (One that is here still, for it did not get out, is given as it is.)
 fn LinkFlow::link_again(self : LinkFlow, channel_id : String) -> Unit {
+  if self.gives_at_once { return self.ask_link(channel_id) }
   if self.fetching.untracked() == channel_id {
     return ()
   }
@@ -658,8 +672,7 @@ fn LinkFlow::link_again(self : LinkFlow, channel_id : String) -> Unit {
     _ => ()
   }
   self.fetching.set(channel_id)
-  self.is_no_good(channel_id, false, None)
-  self.worker.send(if self.gives_at_once { model::Cmd::LinkFor(channel_id) } else { model::Cmd::LinkAgain(channel_id) })
+  self.worker.send(model::Cmd::LinkAgain(channel_id))
 }
 
 fn LinkFlow::shares(self : LinkFlow) -> Bool {
@@ -674,6 +687,8 @@ fn LinkFlow::give(self : LinkFlow, channel_id : String, link : String) -> Unit {
   }
   let out = fn() -> Unit {
     let room = self.room_at(channel_id)
+    self.goes_out(self.place_of(room))
+    self.is_no_good(room, false, None)
     if room == "" { return self.card_given.set(true) }
     if self.unlinked.untracked().contains(room) { self.gave(model::GivenOut::LinkOf(room)) }
     self.is_linked(room, true)
@@ -733,6 +748,7 @@ fn LinkFlow::card_is_made(self : LinkFlow, channel_id : String) -> Unit {
   let given = self.card_given.untracked()
   self.card_made.v = (card, channel_id)
   for on in [self.copied, self.giving] { if on.untracked() == Copied::LinkOf(card) { on.set(Copied::LinkOf(channel_id)) } }
+  if self.fetching.untracked() == card { self.fetching.set(channel_id) }
   for it in self.no_good.untracked() { if it.room == "" { self.is_no_good(channel_id, it.for_ai, Some(it.why)) } }
   self.let_go_of(AiAsker::NewChat)
   self.rotate_card()
@@ -743,6 +759,8 @@ fn LinkFlow::card_is_made(self : LinkFlow, channel_id : String) -> Unit {
 
 /// The link of a new chat, asked for from its card by `req_id`.
 fn LinkFlow::on_link_for(self : LinkFlow, req_id : String, channel_id : String, link : String) -> Unit {
+  // (what went out from its card leads into the chat, also from one that was left since)
+  for it in self.chats_asked.v { if it.0 == req_id && self.went_out.v.contains(it.1) { self.goes_out(channel_id) } }
   if req_id == "" || self.pending_link_req.untracked() != req_id {
     return ()
   }
@@ -777,8 +795,9 @@ fn LinkFlow::on_gives(self : LinkFlow, place : String, what : model::GivenOut, t
   let room = self.room_at(place)
   match what {
     model::GivenOut::LinkOf(_) => {
-      if self.fetching.untracked() == room { self.fetching.set("") }
-      if self.sheet.untracked() == ActiveSheet::None && signals::untracked(self.room_now) == room { self.give(self.place_of(room), text) }
+      let here = self.place_of(room)
+      if self.fetching.untracked() == here { self.fetching.set("") }
+      if self.sheet.untracked() == ActiveSheet::None && signals::untracked(self.room_now) == room { self.give(here, text) }
     }
     model::GivenOut::WordsOf(link_id) => {
       let who = if room == "" { AiAsker::NewChat } else { AiAsker::Room(room) }
@@ -788,20 +807,24 @@ fn LinkFlow::on_gives(self : LinkFlow, place : String, what : model::GivenOut, t
 }
 
 /// There is nothing to give for `place`, or what was given is no good: whoever got that can't come in. The first is said in
-/// passing, the second stands in the chat till it is given anew.
+/// passing, the second stands in the chat till it is given anew. What never got out is no loss to anybody.
 fn LinkFlow::on_gives_not(self : LinkFlow, place : String, what : model::GivenOut, why : model::Notice) -> Unit {
   let room = self.room_at(place)
+  let there = model::find_channel(self.page.told.v, room) is Some(_)
   let (for_ai, was_out) = match what {
     model::GivenOut::LinkOf(_) => {
-      let asked = room != "" && self.fetching.untracked() == room
-      let was_out = !asked && (if room == "" { self.card_given.untracked() } else { !self.unlinked.untracked().contains(room) })
-      if asked { self.fetching.set("") }
+      let here = self.place_of(room)
+      let asked = self.fetching.untracked() == here
+      let was_out = !asked && self.went_out.v.contains(here)
+      if asked {
+        self.fetching.set("")
+        if self.sheet.untracked() == ActiveSheet::None && signals::untracked(self.room_now) == room {
+          (self.say)(if why != model::Notice::Failed(model::Why::Again) { why.words() } else if self.shares() { model::Notice::NotSent(model::Why::Again).words() } else { model::say_not_copied(lang()) })
+        }
+      }
       if was_out {
-        if room == "" { self.card_given.set(false) } else { self.is_linked(room, false) }
-        self.not_copied(Copied::LinkOf(place))
-        self.not_copied(Copied::LinkOf(room))
-      } else if self.sheet.untracked() == ActiveSheet::None && signals::untracked(self.room_now) == room {
-        (self.say)(if self.shares() { model::Notice::NotSent(model::Why::Again).words() } else { model::say_not_copied(lang()) })
+        if room == "" { self.card_given.set(false) } else if there { self.is_linked(room, false) }
+        self.not_copied(Copied::LinkOf(here))
       }
       (false, was_out)
     }
@@ -813,12 +836,12 @@ fn LinkFlow::on_gives_not(self : LinkFlow, place : String, what : model::GivenOu
     model::GivenOut::WordsOf(link_id) => {
       if link_id == self.ai_prompt_link_id.untracked() { self.clear_ai_prompt() }
       if self.page.told.v.ai_step is model::AiStep::Elsewhere(_, _, id, _) && id == link_id { self.set_step(model::AiStep::Idle) }
-      (true, self.words_out.v.contains(link_id))
+      (true, self.went_out.v.contains(link_id))
     }
   }
   if !was_out { return () }
   // (the card it was for is gone, and no chat was made of it: there is no page of it to say this on)
-  if room != "" && model::find_channel(self.page.told.v, room) is None { return (self.say)(model::say_given_no_good(lang(), for_ai, why.words())) }
+  if room != "" && !there { return (self.say)(model::say_given_no_good(lang(), for_ai, why.words())) }
   self.is_no_good(room, for_ai, Some(why))
 }
 
@@ -1034,7 +1057,8 @@ fn LinkFlow::reset(self : LinkFlow) -> Unit {
   self.preview.set(0)
   self.entering.v = 0
   self.no_good.set([])
-  self.words_out.v = []
+  self.went_out.v = []
+  self.chats_asked.v = []
   self.asker.set(AiAsker::Nobody)
   self.copied.set(Copied::Nothing)
   self.fetching.set("")

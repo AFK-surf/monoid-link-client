@@ -22,34 +22,43 @@ fn iw_tap(t : ui::Tester, words : String) -> Unit {
   }
 }
 
-/// The chat open on a phone and on a desktop, with no AI of mine still to come. `see` gets the page, a way to tell it
-/// something, and what it had the device do.
+/// The chat open on a phone or a desktop, with no AI of mine still to come. `see` gets the page, a way to tell it things,
+/// all by the next frame, and what it had the device do.
+fn iw_open(phone : Bool, see : (ui::Tester, (Array[model::Ev]) -> Unit, signals::Ref[Array[model::Cmd]]) -> Unit) -> Unit {
+  let mut tell : Option[(model::Ev) -> Unit] = None
+  let done : signals::Ref[Array[model::Cmd]] = signals::ref_new([])
+  let worker = ui::Worker::inline(fn(cmd : model::Cmd, emit : (model::Ev) -> Unit) -> Unit {
+    tell = Some(emit)
+    done.v.push(cmd)
+  })
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let snap = ts_snapshot(phone, None)
+      if phone { build_mobile_view(root, worker, initial_snapshot=snap) } else { build_desktop_view(root, worker, initial_snapshot=snap) }
+    },
+    w=if phone { 390.0 } else { 1280.0 }, h=844.0, theme=ui::Theme::light,
+  )
+  worker.send(model::Cmd::RefreshAll)
+  t.frame(ms=400.0)
+  done.v = []
+  see(t, fn(all : Array[model::Ev]) -> Unit {
+    match tell { Some(f) => { for ev in all { f(ev) } }; None => panic("the page has no worker") }
+  }, done)
+  worker.close()
+  t.dispose()
+}
+
+/// On both, each thing told by itself and looked at once all is still.
 fn iw_pages(see : (ui::Tester, (model::Ev) -> Unit, signals::Ref[Array[model::Cmd]], String) -> Unit) -> Unit {
   for phone in [true, false] {
-    let mut tell : Option[(model::Ev) -> Unit] = None
-    let done : signals::Ref[Array[model::Cmd]] = signals::ref_new([])
-    let worker = ui::Worker::inline(fn(cmd : model::Cmd, emit : (model::Ev) -> Unit) -> Unit {
-      tell = Some(emit)
-      done.v.push(cmd)
+    iw_open(phone, fn(t, tell, done) {
+      let say = fn(ev : model::Ev) -> Unit {
+        tell([ev])
+        t.frame(ms=1200.0)
+        t.frame(ms=1200.0)
+      }
+      see(t, say, done, if phone { "phone" } else { "desktop" })
     })
-    let t = ui::Tester::tree(
-      fn(root : view::View) -> Unit {
-        let snap = ts_snapshot(phone, None)
-        if phone { build_mobile_view(root, worker, initial_snapshot=snap) } else { build_desktop_view(root, worker, initial_snapshot=snap) }
-      },
-      w=if phone { 390.0 } else { 1280.0 }, h=844.0, theme=ui::Theme::light,
-    )
-    worker.send(model::Cmd::RefreshAll)
-    t.frame(ms=400.0)
-    done.v = []
-    let say = fn(ev : model::Ev) -> Unit {
-      match tell { Some(f) => f(ev); None => panic("the page has no worker") }
-      t.frame(ms=1200.0)
-      t.frame(ms=1200.0)
-    }
-    see(t, say, done, if phone { "phone" } else { "desktop" })
-    worker.close()
-    t.dispose()
   }
 }
 
@@ -129,6 +138,32 @@ test "one that arrives is there once" {
   })
 }
 
+test "one of mine comes in once, though it is off the device's list before it is told as a message" {
+  let like = ts_snapshot(true, None).messages[0]
+  let ended = model::Ev::MessageSendResult("m-kept", "ch-billing", true, false, model::Notice::Nothing)
+  let came = model::Ev::HydrateMessage(model::ChatMessage::{ ..like, seq: 9L, body: "on-its-way", sent_at_ms: 1797866500400L })
+  let gone = model::Ev::UnsentMessages(ImmArray::new())
+  for how in [(true, [gone, came, ended]), (true, [gone, ended, came]), (false, [gone, came, ended]), (false, [gone, ended, came])] {
+    let (phone, out) = how
+    iw_open(phone, fn(t, tell, _done) {
+      let seen : Array[Double] = []
+      let look = fn(frames : Int) {
+        for _i in 0..<frames {
+          t.frame(ms=16.0)
+          for d in t.drawn() { if d.words == "on-its-way" { seen.push(d.alpha) } }
+        }
+      }
+      tell([iw_unsent(model::SendState::Sending)])
+      look(4)
+      tell(out)
+      look(40)
+      debug_assert(seen.length() == 44, "one copy in each frame, not \{seen.length()} in 44")
+      debug_assert(seen[3] > 0.0 && seen[3] < 1.0 && seen[43] == 1.0, "on its way in as it is sent: \{seen[3]}, \{seen[43]}")
+      for i in 1..<seen.length() { debug_assert(seen[i] >= seen[i - 1], "frame \{i}: \{seen[i - 1]} to \{seen[i]}") }
+    })
+  }
+}
+
 test "one that goes later than it was written says when it went, with one full copy" {
   iw_pages(fn(t, say, _done, on) -> Unit {
     t.set_utc_offset(0)
@@ -205,6 +240,62 @@ test "an old message with the same words is not taken for the one on its way" {
   page.message_came(model::ChatMessage::{ ..like, seq: 10L, body: "ok", sent_at_ms: 1003L })
   let key = fn(seq : Int64) -> Int64 { page.key_of(model::ChatMessage::{ ..like, seq }) }
   debug_assert(key(9L) >= model::unsent_from && key(10L) > key(9L), "step 12")
+}
+
+test "what a page has to do with each thing it is told does not grow with all that I said there" {
+  let like = ts_snapshot(true, None).messages[0]
+  for phone in [true, false] {
+    iw_open(phone, fn(t, tell, _done) {
+      let mut most = 0
+      signals::set_fanout_limit(1)
+      signals::set_on_fanout(Some(fn(_at : String, n : Int) -> Unit { if n > most { most = n } }))
+      let told = fn() -> Int {
+        most = 0
+        tell([model::Ev::HydrateClock(1797866500000L)])
+        t.frame(ms=16.0)
+        most
+      }
+      let says = fn(i : Int) -> Unit {
+        let id = "m-\{i}"
+        tell([model::Ev::UnsentMessages([model::UnsentMessage::{ channel_id: "ch-billing", req_id: id, body: "w\{i}", at_ms: 1797866500000L, state: model::SendState::Sending, alone: false }].to_imm())])
+        t.frame(ms=16.0)
+        tell([
+          model::Ev::UnsentMessages(ImmArray::new()),
+          model::Ev::HydrateMessage(model::ChatMessage::{ ..like, seq: 9L + i.to_int64(), body: "w\{i}", sent_at_ms: 1797866500400L }),
+          model::Ev::MessageSendResult(id, "ch-billing", true, false, model::Notice::Nothing),
+        ])
+        t.run_for(1200.0)
+      }
+      says(0)
+      let one = told()
+      for i in 1..<9 { says(i) }
+      let nine = told()
+      debug_assert(one > 0 && (nine - one) * 2 < 8, "\{if phone { "phone" } else { "desktop" }}: \{one} parts of the page follow it after one, and \{nine} after eight more")
+    })
+  }
+}
+
+test "two with the same words keep their places, whatever the device says first of the one that is out" {
+  let like = ts_snapshot(true, None).messages[0]
+  let came = fn(page : Page, seq : Int64) { page.message_came(model::ChatMessage::{ ..like, seq, body: "ok", sent_at_ms: 1001L }) }
+  let key = fn(page : Page, seq : Int64) -> Int64 { page.key_of(model::ChatMessage::{ ..like, seq }) }
+  for first in ["list", "message"] {
+    let (page, _done) = iw_page()
+    page.send_message("ch-billing", "ok", 1000L)
+    page.send_message("ch-billing", "ok", 1000L)
+    let both = page.told.v.unsent
+    let (a, b) = (both[0], both[1])
+    page.unsent_told([a.said, b.said].to_imm())
+    if first == "list" { page.unsent_told([b.said].to_imm()); came(page, 9L) } else { came(page, 9L); page.unsent_told([b.said].to_imm()) }
+    page.send_ended(a.said.req_id, "ch-billing", true, false, model::Notice::Nothing, true)
+    debug_assert(key(page, 9L) == a.seq(), "the first is where it was, \{first} first")
+    debug_assert(page.told.v.unsent.length() == 1 && page.told.v.unsent[0].seq() == b.seq(), "and the second too, \{first} first")
+    if first == "list" { page.unsent_told(ImmArray::new()); came(page, 10L) } else { came(page, 10L); page.unsent_told(ImmArray::new()) }
+    debug_assert(key(page, 10L) == b.seq() && page.told.v.unsent.length() == 0, "then the second is out, \{first} first")
+    // (what another device of mine says later in the same words is a row of its own)
+    came(page, 11L)
+    debug_assert(key(page, 11L) == 11L, "one place for one message, \{first} first")
+  }
 }
 
 test "one pressed for stays on its way till its own end, and a reason of another kind is told by its notice" {
@@ -298,7 +389,7 @@ fn iw_flow(page : Page, worker : ui::Worker[model::Cmd, model::Ev], room : Strin
     page: page, worker: worker, host: Some(LinkPluginHost::{ ..auth_test_host(true, None), on_copy_text: fn(_l) { given.v = given.v + 1 } }), gives_at_once: false, sheet: signals::signal(ActiveSheet::None), open: fn(_s) { () }, close: fn() { () },
     room_now: fn() { room }, enter: fn(_c, _by_link) { () }, say: fn(_w) { () }, asker: signals::signal(AiAsker::Nobody),
     copied: signals::signal(Copied::Nothing), fetching: signals::signal(""), giving: signals::signal(Copied::Nothing), link_held: signals::ref_new(None), unlinked: signals::signal([]), words_before: signals::signal([]),
-    preview: signals::signal(0), entering: signals::ref_new(0), card_given: signals::signal(false), card_made: signals::ref_new(("", "")), no_good: signals::signal([]), words_out: signals::ref_new([]),
+    preview: signals::signal(0), entering: signals::ref_new(0), card_given: signals::signal(false), card_made: signals::ref_new(("", "")), no_good: signals::signal([]), went_out: signals::ref_new([]), chats_asked: signals::ref_new([]),
     pending_link_req: signals::signal(""), for_words: signals::signal(false),
     new_chat_card: signals::ref_new(""),
     chats_before: signals::ref_new(None),
@@ -321,6 +412,19 @@ test "a new chat made while its page was left is not made a second time" {
   debug_assert(flow.asker.untracked() == AiAsker::NewChat, "step 27")
   flow.on_link("ch-new", "https://example.com/new")
   debug_assert(flow.asker.untracked() == AiAsker::Room("ch-new") && given.v == 0, "step 28")
+  worker.close()
+}
+
+test "what is on its way to a card is not on its way to the next" {
+  let (page, _done) = iw_page()
+  let worker = ui::Worker::inline(fn(_c : model::Cmd, _e : (model::Ev) -> Unit) -> Unit {})
+  let flow = LinkFlow::{ ..iw_flow(page, worker, "", signals::ref_new(0)), gives_at_once: true }
+  // (for what follows nothing else of the page)
+  let comes = signals::computed(fn(_last : Option[Bool]) -> Bool { flow.link_comes() })
+  flow.start_link_only()
+  debug_assert(comes.untracked(), "it is on its way")
+  flow.new_chat()
+  debug_assert(!comes.untracked(), "not to this one")
   worker.close()
 }
 
