@@ -1,16 +1,14 @@
 import { clipboard } from "./clipboard.mjs";
 import { trackClicks } from "./confirmation.mjs";
 import { deviceName } from "./device.mjs";
-import { detectOpenedInSafari } from "./language.mjs";
 import { mountChat } from "./chat.mjs";
 import { openSession } from "./session.mjs";
 import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
 // These constants are supplied by build-dist for the selected language only.
-export function mount(pendingHash, request, assets, pairRequest, download) {
+export function mount(consumeLink, pendingHash, request, assets, pairRequest, download, phone, safari) {
   const shellLang = __LINK_LANG__;
-  document.documentElement.lang = __LINK_SHELL__.htmlLang;
   const copies = clipboard(__LINK_SHELL__.clipboard);
   const get = id => document.getElementById(id);
   const app = get("app");
@@ -22,14 +20,6 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
   const confirm = get("boot-clear-confirm");
   const take = get("tab-take");
 
-  function consumeLink() {
-    const hash = location.hash.slice(1);
-    if (location.search || location.hash) {
-      try { history.replaceState(null, "", location.pathname); } catch {}
-    }
-    return hash;
-  }
-
   // A new invitation pasted while loading takes precedence over the first.
   pendingHash = consumeLink() || pendingHash;
   const how = location.pathname === "/" && !pendingHash && get("how");
@@ -38,7 +28,7 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
   let pairs = null;
   if (location.pathname === "/pair") {
     if (pendingHash) pairs = { t: "PairScan", a: [pendingHash] };
-    else if (!matchMedia("(pointer: coarse)").matches) pairs = { t: "PairShow", a: [] };
+    else if (!phone) pairs = { t: "PairShow", a: [] };
     pendingHash = "";
     try { history.replaceState(null, "", "/"); } catch {}
   }
@@ -53,14 +43,12 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
   let linkTimeout;
   let wire, chat, session, core, pairing;
   let persisted = false;
-  const safari = detectOpenedInSafari();
   const allowed = () => !locked && !stopped;
   const post = obj => { if (allowed()) wire?.post(obj); };
   const clock = timers(post);
 
   get("tab-lock-t").textContent = __LINK_SHELL__.tabLockTitle;
   take.textContent = __LINK_SHELL__.tabTake;
-  retry.textContent = __LINK_SHELL__.reload;
   clear.textContent = __LINK_SHELL__.clearBtn;
   cancel.textContent = __LINK_SHELL__.cancel;
   confirm.textContent = __LINK_SHELL__.clearConfirmBtn;
@@ -260,7 +248,7 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
         return;
       case "boot_take_hash":
         askedForHash = true;
-        post({ t: "boot_hash", hash: pendingHash, phone: matchMedia("(pointer: coarse)").matches, name: deviceName(navigator) });
+        post({ t: "boot_hash", hash: pendingHash, phone, name: deviceName(navigator) });
         pendingHash = "";
         return;
       case "link_open_pending": chat.opening(); return opening();
@@ -426,6 +414,7 @@ export function mount(pendingHash, request, assets, pairRequest, download) {
       post, onTaken, onFailure,
       onEmpty: chat.empty,
       onSlow: showRetry,
+      onOpen: waiting,
     });
     start(request);
   } catch {

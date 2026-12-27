@@ -136,6 +136,7 @@ async function stalled(t) {
     post: msg => { events.push(msg.t); loaded.resolve(msg); },
     onEmpty: () => events.push("empty"),
     onSlow: () => events.push("retry"),
+    onOpen: () => events.push("opened"),
     onFailure: () => events.push("failed"),
     onTaken: () => events.push("taken"),
   });
@@ -220,7 +221,28 @@ test("a manual retry can stall too and the original open can still restore the c
   await new Promise(ok => setImmediate(ok));
   assert.deepEqual(claims, [0]);
   assert.deepEqual(closed, [2]);
-  assert.deepEqual(events, ["retry", "retry", "store_get_ok"]);
+  assert.deepEqual(events, ["retry", "retry", "opened", "store_get_ok"]);
+});
+
+test("the first connection dismisses the retry before restoring the chats", async t => {
+  const { next, requests, claims, closed, events, loaded, world } = await stalled(t);
+  const held = Promise.withResolvers();
+  world.held = held.promise;
+  next.read();
+  t.mock.timers.tick(4000);
+  t.mock.timers.tick(4000);
+  assert.deepEqual(events, ["retry"]);
+  requests[1].onsuccess();
+  requests[0].onsuccess();
+  await new Promise(ok => setImmediate(ok));
+  assert.deepEqual(events, ["retry", "opened"]);
+  assert.deepEqual(claims, [1]);
+  assert.deepEqual(closed, [0]);
+  next.retry();
+  assert.equal(requests.length, 2);
+  held.resolve();
+  assert.deepEqual(await loaded, { t: "store_get_ok", value: "mine", parts: ["earlier"], others: [] });
+  assert.deepEqual(events, ["retry", "opened", "store_get_ok"]);
 });
 
 test("a failed read cannot turn into a first visit, even if an earlier open answers later", async t => {

@@ -23,7 +23,7 @@ function numbered(value) {
   return [Number(at) || 0, Number(n), value.slice(colon + 1)];
 }
 
-export function openSession({ post, onTaken, onFailure, onEmpty, onSlow }) {
+export function openSession({ post, onTaken, onFailure, onEmpty, onSlow, onOpen }) {
   const owner = newOwner();
   let db, channel, initial, connect, timer;
   let claimed = false;
@@ -108,6 +108,9 @@ export function openSession({ post, onTaken, onFailure, onEmpty, onSlow }) {
       if (!connect) return handle.close();
       connect = null;
       clearTimeout(timer);
+      // Only read() can hand the retry button to this store. Once a
+      // connection wins, retrying is no longer possible, even during restore.
+      if (!initial && timer === null) onOpen?.();
       resolve(restore(handle));
     };
     connect();
