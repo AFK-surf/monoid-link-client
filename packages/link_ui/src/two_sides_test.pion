@@ -55,20 +55,28 @@ fn ts_status(up_to : Int64) -> model::ChatStatus {
 }
 
 /// `cur` with what the AIs said in it long enough to be put away.
-fn ts_folding(long : Bool, cur : model::UiSnapshot) -> model::UiSnapshot {
-  if !long { return cur }
+fn ts_folding(cur : model::UiSnapshot) -> model::UiSnapshot {
   let messages : Array[model::ChatMessage] = []
   for m in cur.messages { messages.push(if is_ai_message(m) { ts_long(m) } else { m }) }
   model::UiSnapshot::{ ..cur, messages }
 }
 
-/// The chat open, on a phone and on a desktop.
+/// Two replies together, a person interrupting, and a final reply.
+fn ts_conversation(phone : Bool, status~ : Option[model::ChatStatus] = None) -> model::UiSnapshot {
+  let cur = ts_folding(ts_snapshot(phone, status))
+  let m = cur.messages
+  model::UiSnapshot::{ ..cur, messages: [
+    m[0], m[1], ts_message(m[0], 3L, .PeerAgent, "first-result"),
+    model::ChatMessage::{ ..m[2], seq: 4L }, model::ChatMessage::{ ..m[3], seq: 5L },
+  ] }
+}
+
 fn ts_pages(status : Option[model::ChatStatus], see : (ui::Tester, String) -> Unit, folding~ : Bool = true) -> Unit {
   for phone in [true, false] {
     let worker = ui::Worker::inline(handle_cmd_pure)
     let t = ui::Tester::tree(
       fn(root : view::View) -> Unit {
-        let snap = ts_folding(folding, ts_snapshot(phone, status))
+        let snap = if folding { ts_conversation(phone, status~) } else { ts_snapshot(phone, status) }
         if phone { build_mobile_view(root, worker, initial_snapshot=snap) } else { build_desktop_view(root, worker, initial_snapshot=snap) }
       },
       w=if phone { 390.0 } else { 1280.0 }, h=844.0, theme=ui::Theme::light,
@@ -170,6 +178,37 @@ test "both agents sign their replies in the same column in reading order" {
   }, folding=false)
 }
 
+test "folding preserves each exchange and private replies past either edge of a report" {
+  let base = ts_snapshot(true, None)
+  let id = "ch-billing"
+  let said = fn(seq : Int64, role : model::SpeakerRole) { ts_message(base.messages[0], seq, role, "\{seq}") }
+  let chat = model::UiSnapshot::{ ..base, messages: [
+    said(1L, .MyHuman), said(2L, .MyAgent), said(3L, .PeerAgent),
+    said(4L, .PeerHuman), said(5L, .PeerAgent), said(6L, .MyAgent),
+    model::ChatMessage::{ ..said(7L, .MyAgent), alone: true },
+    said(8L, .PeerAgent), said(9L, .MyAgent),
+  ] }
+  let check = fn(s : model::UiSnapshot, lines : Array[String], n : Int) {
+    let labels : Array[String] = []
+    for m in shown_messages(s, id, true) { labels.push(if model::is_status_row(m) { "progress" } else { m.body }) }
+    debug_assert(labels == lines, "each exchange keeps its last reply")
+    debug_assert(folds_away(s, id) == n, "count only the hidden replies")
+  }
+  check(chat, ["1", "3", "4", "6", "7", "9"], 3)
+  check(model::UiSnapshot::{ ..chat, statuses: [(id, ts_status(5L))] }, ["1", "4", "progress", "6", "7", "9"], 4)
+  check(model::UiSnapshot::{ ..chat, statuses: [(id, ts_status(8L))] }, ["1", "4", "7", "progress", "9"], 5)
+  check(model::UiSnapshot::{ ..chat, statuses: [(id, ts_status(0L))] }, ["1", "4", "7", "progress"], 6)
+  let notices = model::UiSnapshot::{ ..base, messages: [
+    said(1L, .MyAgent),
+    model::ChatMessage::{ ..said(2L, .PeerHuman), channel_id: "another" },
+    model::ChatMessage::{ ..said(3L, .SystemNote), note: .PersonIn(model::Who::named("Lee")) },
+    said(4L, .PeerAgent), said(5L, .PeerHuman),
+  ] }
+  check(notices, ["3", "4", "5"], 1)
+  check(model::UiSnapshot::{ ..notices, statuses: [(id, ts_status(1L))] }, ["progress", "3", "4", "5"], 1)
+  debug_assert(!can_fold(base, id), "one final reply per turn, nothing to hide")
+}
+
 test "one control folds older AI messages and brings them back, people's stay" {
   ts_pages(None, fn(t : ui::Tester, on : String) -> Unit {
     let phone = on == "phone"
@@ -207,8 +246,9 @@ test "folding shows progress with marks, opening leaves only the question" {
       ts_toggle(t, on == "phone", model::say_fold_ais(lang()))
       t.run_for(600.0)
       for words in [say_waits_for_you(), "keep the old rows?", "fields agree", "human-mine", "human-theirs"] { ts_must(t, words, true, on) }
-      for words in [model::say_is_done(lang()), model::say_not_done(lang()), "ai-mine", "ai-theirs", "这之后 AI 又说了 1 条"] { ts_must(t, words, false, on) }
-      ts_toggle(t, on == "phone", model::say_unfold(lang(), 2))
+      for words in [model::say_is_done(lang()), model::say_not_done(lang()), "ai-mine", "这之后 AI 又说了 1 条"] { ts_must(t, words, false, on) }
+      ts_must(t, "ai-theirs", at == 3L, on)
+      ts_toggle(t, on == "phone", model::say_unfold(lang(), if at == 3L { 1 } else { 2 }))
       t.run_for(600.0)
       ts_must(t, "ai-mine", true, on)
       ts_must(t, "keep the old rows?", true, on)
@@ -248,11 +288,12 @@ test "what came while it was folded away stands as it is unfolded, and what is s
     says(5L, model::SpeakerRole::PeerAgent, "new-theirs")
     says(6L, model::SpeakerRole::MyAgent, "new-mine")
     p.t.run_for(900.0)
-    let gone = ["ai-mine", "ai-theirs", "new-theirs", "new-mine"]
-    must(gone, "is folded away", fn(a) { a == 0.0 })
-    ts_toggle(p.t, phone, model::say_unfold(lang(), 4))
+    let all = ["ai-mine", "ai-theirs", "new-theirs", "new-mine"]
+    must(["new-mine"], "is still visible", fn(a) { a == 1.0 })
+    must(["ai-mine", "ai-theirs", "new-theirs"], "is folded away", fn(a) { a == 0.0 })
+    ts_toggle(p.t, phone, model::say_unfold(lang(), 3))
     p.t.frame(ms=16.0)
-    must(gone, "stands at once", fn(a) { a == 1.0 })
+    must(all, "stands at once", fn(a) { a == 1.0 })
     p.t.run_for(600.0)
     // One after the other, then two learned in one sync.
     says(7L, model::SpeakerRole::PeerAgent, "later-theirs")
@@ -277,7 +318,7 @@ test "what came while it was folded away stands as it is unfolded, and what is s
     p.t.frame(ms=16.0)
     p.t.frame(ms=50.0)
     must(["synced-mine", "synced-theirs"], "comes in as a sync tells both", fn(a) { (phone || a > 0.0) && a < 1.0 })
-    must(gone, "stays", fn(a) { a == 1.0 })
+    must(all, "stays", fn(a) { a == 1.0 })
     p.t.dispose()
   }
 }
@@ -305,7 +346,7 @@ test "the page follows where the host says its chats are, as it changes" {
     let worker = ui::Worker::inline(handle_cmd_pure)
     let host = LinkPluginHost::{ ..standalone_plugin_host("https://relay.example.com", fn() { () }, fn(_s) { () }, fn(_u) { () }), room_statuses: Some(fn() { told.get() }) }
     let t = ui::Tester::tree(
-      fn(root : view::View) -> Unit { mount_link_plugin(root, host, worker, is_mobile=phone, initial_snapshot=ts_folding(true, ts_snapshot(phone, None))) },
+      fn(root : view::View) -> Unit { mount_link_plugin(root, host, worker, is_mobile=phone, initial_snapshot=ts_conversation(phone)) },
       w=if phone { 390.0 } else { 1280.0 }, h=844.0, theme=ui::Theme::light,
     )
     t.frame(ms=400.0)
@@ -317,6 +358,9 @@ test "the page follows where the host says its chats are, as it changes" {
     t.frame(ms=400.0)
     for words in ["keep the old rows?", "fields agree"] { ts_must(t, words, true, on) }
     ts_must(t, "这之后 AI 又说了 1 条", false, on)
+    ts_must(t, "ai-theirs", true, on)
+    told.set([("ch-billing", ts_status(5L))].to_imm())
+    t.frame(ms=400.0)
     ts_must(t, "ai-theirs", false, on)
     // A status taken back leaves the newest message again.
     told.set(ImmArray::new())
@@ -553,7 +597,7 @@ test "a folded status belongs to me at its original place with both kinds of pro
     let q = pos("keep the old rows?")
     debug_assert(q.2 == 1.0 && (phone || ts_in_transcript(q.0)), "question in the transcript at \{q.0}")
     let folded = shown_messages(snap, "ch-billing", true)
-    debug_assert(folded.length() == 3 && folded[0].body == "human-mine" && model::is_status_row(folded[1]) && folded[2].body == "human-theirs", "at the last message covered by the status")
+    debug_assert(folded.length() == 4 && folded[0].body == "human-mine" && model::is_status_row(folded[1]) && folded[2].body == "human-theirs" && folded[3].body == "ai-theirs", "at the last message covered by the status")
     let first = ts_remark(p, "human-mine")
     let last = ts_remark(p, "human-theirs")
     debug_assert(first.2 == 1.0 && last.2 == 1.0 && first.1 < q.1 && q.1 < last.1, "between the two remarks")
