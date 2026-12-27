@@ -38,7 +38,7 @@ node packages/link_web_app/build-dist.mjs --skip-cli
 node --test packages/link_web_app/tests/entry.mjs
 ```
 
-The entry tests use the page Worker and the built files on loopback. Chrome types into the editor while the Wasm response is held back, then checks the draft once the chat is ready. Both `/` and `/join` have a 300 KB budget per language, including all idle downloads. Set `LINK_WEB_DIST` if you passed a custom `--out` path.
+The entry tests use the page Worker and the built files on loopback. Chrome types into the editor while the Wasm response is held back, then checks the draft once the chat is ready. For a new visitor or someone using a single device, both `/` and `/join` have a 300 KB budget per language. This includes the files a desktop prepares at idle to show a code. A returning visitor with several devices and an empty browser cache also downloads the second module at idle for sync. Count that file separately when reporting the total for those visits. Set `LINK_WEB_DIST` if you passed a custom `--out` path.
 
 The chat core runs on its own. The page loads the matching `link_web_pair.wasm` in two cases only: a person shows or scans a code, or a person with more than one device has the chat ready. In the second case the page waits until it is idle, and the core then keeps those devices in step. The two modules share memory and a function table. Keep `packages/link_web_app/pair-functions.txt` restricted to functions that can run only once the module is there: after a pairing command, or where the core checked `page.whole` (`own_go`, `finish_sync`). When updating Pion, review renamed functions and their callers before changing the list. A missing function fails the build.
 
