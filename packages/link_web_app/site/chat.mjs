@@ -1350,7 +1350,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const note = element("p", w.joinNote);
     note.id = "join-note";
     offer.append(note);
-    const enter = button("", () => {
+    const enter = answer("", () => {
       if (from !== state.from || state.enter || !from.channel_id) return;
       // Borrow only the editor. Neither the open room nor the new-chat
       // card owns anything typed while this invitation is pending.
