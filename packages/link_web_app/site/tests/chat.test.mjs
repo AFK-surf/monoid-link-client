@@ -1711,6 +1711,64 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     }
   });
 
+  await t.test("long names leave the AI visible and presence cannot move the next action under a finger", async () => {
+    const peer = "Maximiliana Featherstonehaugh";
+    for (const [lang, size, suffix] of [["en", 16, "'s AI"], ["zh", 32, "的 AI"]]) {
+      await mount({ width: 320, lang });
+      await run("document.documentElement.style.fontSize = '" + size + "px'");
+      await resume();
+      await emit("HydrateLink", { ...theirAI, may_remove: true, owner: peer, label: peer + suffix, agent_label: "Claude" });
+      await emit("HydrateLink", { ...myAI, may_remove: true });
+      const presence = (a, b) => emit("ChatHere", "old", ["peer"], [["R", a], ["L", b]]);
+      await presence("Listens", "Away");
+      await tap("#more");
+      const positions = () => read(`[...document.querySelectorAll("#dialog-body button")].map(b =>
+        [b.getBoundingClientRect().top, b.offsetHeight])`);
+      const check = () => read(`[...document.querySelectorAll(".member")].every(b => {
+        const name = b.querySelector("bdi"), product = b.querySelector("small");
+        return product.textContent === "Claude" && product.clientWidth > 0 &&
+          [b, name, product].every(el => el.scrollWidth <= el.clientWidth + 1);
+      })`);
+      assert(await check(), lang);
+      assert.equal(await read('document.querySelector(".member bdi").title'), peer + suffix);
+      const initial = await positions();
+      await tap(".member:nth-child(2)", async () => {
+        await presence("Away", "Listens");
+        assert(await check(), lang);
+        assert.deepEqual(await positions(), initial);
+      });
+      assert.equal(await read('document.querySelector("#dialog-body .danger").textContent'),
+        lang === "en" ? "Remove My AI" : "移出我的 AI");
+      assert.deepEqual(await commands("DisconnectLink"), []);
+    }
+  });
+
+  await t.test("the open menu and the AI action use the same current name", async () => {
+    await mount({ width: 390 });
+    await resume();
+    const rename = async owner => {
+      await emit("HydrateChannel", { ...channel("old", "peer"), peer_display_name: owner });
+      await emit("HydrateLink", { ...theirAI, may_remove: true, owner, label: owner + "的 AI" });
+    };
+    const title = () => read('document.querySelector("#dialog-title").textContent');
+    await rename("Maya");
+    await tap("#more");
+    await rename("Lin");
+    assert.equal(await title(), "和Lin的聊天");
+    assert.equal(await read('document.querySelector(".member bdi").textContent'), "Lin的 AI");
+    await tap(".member");
+    await rename("Ada");
+    assert.equal(await title(), "Ada的 AI · Codex");
+    assert.equal(await read('document.querySelector("#dialog-body .danger").textContent'), "移出Ada的 AI");
+    await tap("#dialog-body .danger");
+    await tap(".choices .danger", () => rename("Lin"));
+    assert.deepEqual(await commands("DisconnectLink"), []);
+    assert.equal(await read('document.querySelector("#dialog-body strong").textContent'), "Lin的 AI · Codex");
+    assert.equal(await read("document.activeElement.textContent"), "取消");
+    await tap(".choices .danger");
+    assert.deepEqual(await commands("DisconnectLink"), [["old", "R"]]);
+  });
+
   await t.test("two AIs using the same product can be told apart before removal", async () => {
     for (const width of [390, 1280]) {
       await mount({ width });
@@ -1755,6 +1813,60 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
 
 test("native chat: confirmations", { timeout: 60000 }, async t => {
   const { read, frame, tap, type, cdp, enter, key, commands, visible, run, event, emit, say, mount, resume } = await chat(t);
+
+  await t.test("ending a chat requires confirming the name now shown, even before the next paint", async () => {
+    await mount({ width: 1280 });
+    await resume();
+    await tap("#more");
+    await tap(".exit");
+    const name = () => read('document.querySelector("#dialog-body strong").textContent');
+    assert.equal(await name(), "Maya");
+    const renamed = { ...channel("old", "peer"), peer_display_name: "Lin" };
+    await run(`chat.receive({ t: "HydrateChannel", a: [${JSON.stringify(renamed)}] });
+      document.querySelector(".choices .danger").click()`);
+    assert.deepEqual(await commands("RemovePerson"), []);
+    assert.equal(await name(), "Lin");
+    assert.equal(await read("document.activeElement.textContent"), "取消");
+    await tap(".choices .danger", () => emit("HydrateChannel", channel("old", "peer")));
+    assert.deepEqual(await commands("RemovePerson"), []);
+    assert.equal(await name(), "Maya");
+    await tap(".choices .danger");
+    assert.deepEqual(await commands("RemovePerson"), [["old", "peer"]]);
+  });
+
+  await t.test("a touch finishing on a replacement warning cannot answer it", async () => {
+    const touch = (selector, change) => tap(selector, change, null, true);
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await mount({ width: 320 });
+      await resume();
+      await emit("HydrateLink", { ...theirAI, may_remove: true });
+      const held = async (change, command) => {
+        await touch(".choices .danger", change);
+        assert.deepEqual(await commands(command), []);
+        assert.equal(await read("document.activeElement.textContent"), "取消");
+        await enter();
+        assert.deepEqual(await commands(command), []);
+        assert(!await visible("#chat-dialog"));
+      };
+      await touch("#more");
+      await touch(".member");
+      await touch(".managing .danger");
+      await held(() => emit("HydrateLink", { ...theirAI, may_remove: true, owner: "Lin", label: "Lin的 AI" }),
+        "DisconnectLink");
+      await touch("#more");
+      await touch(".exit");
+      await held(() => emit("HydrateChannel", { ...channel("old", "peer"), peer_display_name: "Lin" }),
+        "RemovePerson");
+      await emit("KeptElsewhere", true);
+      await touch("#history");
+      await touch("#profile");
+      await touch("#dialog-body .danger");
+      await held(() => emit("KeptElsewhere", false), "ClearLocalChats");
+    } finally {
+      await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
 
   await t.test("a repeated tap cannot answer the confirmation it just opened", async () => {
     await mount({ width: 320 });

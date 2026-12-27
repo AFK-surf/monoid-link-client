@@ -266,6 +266,29 @@ async function chatPage(phone, assets) {
   Object.assign(window, { chat, say, sent, addChat, sheet: document.getElementById("chat-dialog") });
 }
 
+test("a finger held on Yes cannot accept a replacement pairing code", async t => {
+  const { open, read, tap, cdp, frame } = await browser(t);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await open(320);
+  await read(`(${chatPage})(true)`);
+  await read(`chat.ready(); say("Pair", "Ask", "003 456", true);
+    new Promise(resolve => {
+      const check = () => sheet.querySelector(".pair-answers") ? resolve() : requestAnimationFrame(check);
+      check();
+    })`);
+  const yes = ".pair-answers button:last-child";
+  const answers = () => read('sent.filter(c => c.t.startsWith("Pair")).map(c => c.t)');
+  await tap(yes, async () => {
+    await read('say("Pair", "Ask", "123 456", true)');
+    await frame();
+  }, null, true);
+  assert.deepEqual(await answers(), []);
+  assert.equal(await read("document.activeElement.textContent"), "不是");
+  assert.equal(await read('sheet.querySelector("strong").textContent'), "123 456");
+  await tap(yes, null, null, true);
+  assert.deepEqual(await answers(), ["PairYes"]);
+});
+
 async function cancelRefresh(read, tap) {
   await read(`say("Pair", "Code", "sample");
     new Promise(resolve => {
