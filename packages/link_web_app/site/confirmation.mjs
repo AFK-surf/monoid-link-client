@@ -2,6 +2,25 @@
 // Record clicks as they bubble up, after the new button has checked the last
 // one. Include blocked clicks so a third tap cannot confirm either.
 export function trackClicks(panel) {
+  // A phone can send both mousedown and click to a different button after
+  // touchend. Keep the new question's focus and require a fresh press on it.
+  let pressed;
+  panel.addEventListener("pointerdown", e => {
+    if (e.isPrimary) pressed = e.target.closest("button");
+  }, true);
+  panel.addEventListener("pointercancel", e => {
+    if (e.isPrimary) pressed = undefined;
+  });
+  function checkPress(e) {
+    if (!e.detail || pressed === undefined) return;
+    if (pressed !== e.target.closest("button")) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+    if (e.type === "click") pressed = undefined;
+  }
+  panel.addEventListener("mousedown", checkPress, true);
+  panel.addEventListener("click", checkPress, true);
   let last, shown = 0;
   panel.addEventListener("click", e => {
     last = e.detail && { x: e.clientX, y: e.clientY, at: e.timeStamp };

@@ -899,12 +899,20 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   }
 
   function confirm(title, name, detail, yes, action) {
-    const options = dialog.classList.contains("options");
+    const value = item => typeof item === "function" ? item() : item;
+    const who = value(name), warning = value(detail);
+    // A rename or a change to the last copy of a chat can arrive during
+    // the press. Replace the buttons too, and check again before acting.
+    const current = () => {
+      if (who === value(name) && warning === value(detail)) return true;
+      confirm(title, name, detail, yes, action);
+    };
     const choices = element("div", "", "choices");
     const cancel = button(w.cancel, dismiss);
-    choices.append(answer(yes, action, "danger", cancel), cancel);
-    panel(title, element("strong", name), element("p", detail), choices);
-    if (options) dialog.className = "confirm";
+    choices.append(answer(yes, () => { if (current()) action(); }, "danger", cancel), cancel);
+    panel(title, element("strong", who), element("p", warning), choices);
+    if (name) dialog.className = "confirm";
+    state.updateOptions = current;
     cancel.focus();
   }
 
@@ -949,10 +957,11 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       icon.append(ai.querySelector(".bot").cloneNode(true), dot);
       const info = element("span", "", "identity");
       const product = element("small");
-      const owner = element("bdi", agentName(link));
-      info.append(owner, product);
+      const owner = element("bdi");
       const note = element("small");
-      row.append(icon, info, note, menuIcon());
+      note.dataset.away = w.inactive;
+      info.append(owner, product, note);
+      row.append(icon, info, menuIcon());
       if (link.link_id === focusId) focus = row;
       // Presence and permissions can change under a finger. Keep these rows
       // in place until the menu closes. Never retarget one to another link.
@@ -963,7 +972,8 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         dot.hidden = active !== "Listens" && active !== "Works";
         row.disabled = !here || !now.may_remove || now.state !== link.state || now.owner_is_me !== link.owner_is_me;
         row.lastElementChild.hidden = row.disabled;
-        setText(owner, here ? agentName(now) : agentName(link));
+        const person = here ? now : link;
+        showAgentName(owner, agentName(person), person);
         const app = here && now.agent_label;
         setText(product, app && app !== "AI" && app !== owner.textContent ? app : "");
         setText(note, !here ? w.gone : active === "Away" ? w.inactive : now.state !== "Connected" ? now.state_text || w.pending : "");
@@ -1001,7 +1011,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         (end ? r.channel.may_remove && id === r.channel.peer_user_id : r.channel.may_leave);
       const exit = button(end ? w.end : w.leaveChat, () => {
         if (!allowed()) return dismiss();
-        confirm(end ? w.confirmEnd : w.confirmLeave, end ? peerName(r, w) : roomName(r, w),
+        confirm(end ? w.confirmEnd : w.confirmLeave, () => end ? peerName(r, w) : roomName(r, w),
           end ? w.removePerson : w.leaveDetail, end ? w.end : w.leave, () => {
             if (allowed()) {
               if (end) command("RemovePerson", r.id, id);
@@ -1015,8 +1025,12 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       buttons.push(exit);
     }
     if (!buttons.length) return dismiss();
-    const peer = peerName(r, w);
-    panel(peer !== w.peer ? w.chatWith.replace("{}", () => peer) : w.details, ...buttons);
+    const title = () => {
+      const peer = peerName(r, w);
+      return peer !== w.peer ? w.chatWith.replace("{}", () => peer) : w.details;
+    };
+    panel(title(), ...buttons);
+    updates.push(() => setText(byId("dialog-title"), title()));
     dialog.className = "options";
     dialog.scrollTop = 0;
     state.updateOptions = () => { for (const update of updates) update(); };
@@ -1032,8 +1046,11 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         now.owner_is_me === link.owner_is_me && now.state === link.state;
     };
     if (!allowed()) return menu(link.link_id);
-    const who = agentName(current()), product = current().agent_label;
-    const name = product && product !== "AI" && product !== who ? who + " · " + product : who;
+    const who = () => agentName(current() ?? link);
+    const name = () => {
+      const product = (current() ?? link).agent_label;
+      return product && product !== "AI" && product !== who() ? who() + " · " + product : who();
+    };
     const remove = () => { if (allowed()) command("DisconnectLink", r.id, link.link_id); };
     function ask(change) {
       if (!allowed()) return menu(link.link_id);
@@ -1052,11 +1069,13 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     });
     if (call) actions.push(call);
     if (link.owner_is_me && link.state === "Connected") actions.push(button(w.change, () => ask(true)));
-    actions.push(button(w.removeNamed.replace("{}", () => who), () => ask(false), "danger"));
+    const removeLabel = () => w.removeNamed.replace("{}", who);
+    const disconnect = button(removeLabel(), () => ask(false), "danger");
+    actions.push(disconnect);
     // On wide screens the header takes the clicked row's place so a second
     // press at the same point can't select Remove.
     dialog.style.setProperty("--member-top", row.getBoundingClientRect().top + "px");
-    panel(name, ...actions);
+    panel(name(), ...actions);
     dialog.className = "options managing";
     const back = button("", () => menu(link.link_id), "tool");
     back.id = "menu-back";
@@ -1064,6 +1083,10 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     back.append(menuIcon());
     byId("dialog-title").before(back);
     state.updateOptions = () => {
+      if (allowed()) {
+        setText(byId("dialog-title"), name());
+        setText(disconnect, removeLabel());
+      }
       for (const action of actions) action.disabled = !allowed() || (action === call && !canRecall(r, current()));
     };
     back.focus();
@@ -1101,15 +1124,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   }
 
   function confirmClear() {
-    const detail = clearDetail();
-    // Replace the buttons too. A press on the old warning must not carry
-    // over to the new one, even if the click comes before the next frame.
-    const current = () => {
-      if (detail === clearDetail()) return true;
-      confirmClear();
-    };
-    confirm(w.confirmClear, "", detail, w.clear, () => { if (current()) clear(false); });
-    state.updateOptions = current;
+    confirm(w.confirmClear, "", clearDetail, w.clear, () => clear(false));
   }
 
   function clear(force) {
