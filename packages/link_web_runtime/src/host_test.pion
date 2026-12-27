@@ -1,0 +1,193 @@
+// Two of them in one process, as on two devices: each has a place of its own to run, and what one does is no matter of the
+// other's.
+
+import "json"
+import "link_model" as link_ui
+
+/// A place to run where nothing is kept, and nobody can be asked.
+fn nowhere() -> Host {
+  Host::{
+    now_ms: fn() -> Int64 { made_ms },
+    random: told_random(1),
+    origin: fn() -> String { "https://monoid.link" },
+    lang: fn() -> link_ui::Lang { link_ui::Lang::Zh },
+    op: fn(_kind : String, _arg : String) -> Unit { () },
+    http_open: fn(_id : Int, _method : String, _path : String, _headers : Array[(String, String)], _body : Bytes) -> Int { 0 },
+    http_cancel: fn(_id : Int) -> Unit { () },
+    ws_open: fn(_id : Int, _url : String) -> Int { 0 },
+    ws_send: fn(_id : Int, _text : String) -> Int { 0 },
+    ws_close: fn(_id : Int) -> Unit { () },
+    read: fn(_n : Int) -> String { "" },
+  }
+}
+
+/// A device in a test. It writes down what it is asked for, and has what is to be kept.
+struct Place {
+  /// What the server is asked, each with its number, and the lines to it.
+  asked : Array[(Int, String)]
+  lines : Array[Int]
+  /// Nothing goes out from here, and no line is opened.
+  mut cut_off : Bool
+  done : Array[String]
+  seen : Array[link_ui::Ev]
+  /// The messages, by their part, and all the rest.
+  parts : Map[Int, String]
+  mut kept : String
+  mut count : Int
+}
+
+fn Place::new() -> Place {
+  Place::{ asked: [], lines: [], cut_off: false, done: [], seen: [], parts: Map::new(), kept: "", count: 0 }
+}
+
+/// `12:…`: that number, and what is behind it. (Nobody comes from another device here, so none of it is `12@1:…`.)
+fn told_with(arg : String) -> (Int, String) {
+  let colon = arg.index_of(":")
+  (arg.slice(0, colon).to_int().unwrap_or(-1), arg.slice(colon + 1, arg.length()))
+}
+
+fn Place::does(self : Place, kind : String, arg : String) -> Unit {
+  self.done.push(kind)
+  if kind == "store_part" {
+    let (n, text) = told_with(arg)
+    self.parts.set(n, text)
+  } else if kind == "store_put" {
+    let (n, text) = told_with(arg)
+    self.count = n
+    self.kept = text
+  }
+}
+
+/// The page is opened there, and has what was kept there before. It was opened by no link.
+fn Place::opens(self : Place, random : (Int) -> Result[Bytes, String]) -> WebPage {
+  self.asked.clear()
+  self.lines.clear()
+  self.done.clear()
+  self.seen.clear()
+  let behind : Array[String] = []
+  let lengths : Array[json::Json] = []
+  for n in 0..<self.count {
+    let text = self.parts.get(n).unwrap_or("")
+    behind.push(text)
+    lengths.push(json::Json::int(text.length().to_int64()))
+  }
+  let page = WebPage::start(Host::{
+    ..nowhere(),
+    random,
+    op: fn(kind : String, arg : String) -> Unit { self.does(kind, arg) },
+    http_open: fn(id : Int, method : String, path : String, _headers : Array[(String, String)], _body : Bytes) -> Int {
+      if self.cut_off { return 0 }
+      self.asked.push((id, method + " " + path))
+      1
+    },
+    ws_open: fn(id : Int, _url : String) -> Int {
+      self.lines.push(id)
+      if self.cut_off { 0 } else { 1 }
+    },
+    ws_send: fn(_id : Int, _text : String) -> Int { 1 },
+    read: fn(_n : Int) -> String { behind.remove(0) },
+  }, fn(ev : link_ui::Ev) -> Unit { self.seen.push(ev) })
+  page.hears(json_str(json::Json::obj([("t", json::Json::str("store_get_ok")), ("value", json::Json::str(self.kept)), ("parts", json::Json::arr(lengths))])))
+  page.hears("{\"t\":\"boot_hash\",\"hash\":\"\",\"phone\":false,\"name\":\"\"}")
+  page
+}
+
+fn Place::knows_as(self : Place) -> String {
+  let mut name = ""
+  for ev in self.seen { if ev is link_ui::Ev::HydrateProfile(_, n) { name = n } }
+  name
+}
+
+test "two of them in one process know nothing of each other" {
+  let here = Place::new()
+  let there = Place::new()
+  let lin = here.opens(told_random(1))
+  let maya = there.opens(told_random(2))
+  debug_assert(here.done.join(" ") == "store_get boot_take_hash ready" && there.done.join(" ") == here.done.join(" "), here.done.join(" "))
+  debug_assert(here.asked.length() == 0 && there.asked.length() == 0, "nobody signs up for having opened it")
+
+  there.done.clear()
+  there.seen.clear()
+  lin.asked(link_ui::Cmd::SetDisplayName("Lin"))
+  lin.asked(link_ui::Cmd::StartChatLinkOnly("", "r-1", "card-1"))
+  debug_assert(here.asked.length() == 1 && here.asked[0].1.starts_with("POST /api/v1/"), "they are about to be somebody")
+  debug_assert(there.asked.length() == 0 && there.done.length() == 0 && there.seen.length() == 0, "and the other one has nothing to do with it")
+
+  maya.asked(link_ui::Cmd::StartChatLinkOnly("", "r-2", "card-1"))
+  debug_assert(there.asked.length() == 1 && there.asked[0].0 == here.asked[0].0, "each of them counts for itself")
+  here.seen.clear()
+  there.seen.clear()
+  maya.answered(there.asked[0].0, 0, "")
+  let mut told = false
+  for ev in there.seen { if ev is link_ui::Ev::LinkAgainFailed("r-2", _) { told = true } }
+  debug_assert(told && here.seen.length() == 0, "and hears what came of what it asked")
+
+  let _ = here.opens(told_random(3))
+  let _ = there.opens(told_random(4))
+  debug_assert(here.knows_as() == "Lin" && there.knows_as() == "", "what is kept is there for the next one, and only there")
+}
+
+/// The first chat is asked for there, and the page heard that there is none.
+fn Place::gets_no_chat(self : Place, page : WebPage) -> Bool {
+  self.seen.clear()
+  page.asked(link_ui::Cmd::StartChatLinkOnly("", "r-1", "card-1"))
+  for ev in self.seen { if ev is link_ui::Ev::LinkAgainFailed("r-1", _) { return true } }
+  false
+}
+
+test "what is not random makes no secret" {
+  let none : Array[(Int) -> Result[Bytes, String]] = [
+    fn(_n : Int) -> Result[Bytes, String] { Err("there is none") },
+    fn(n : Int) -> Result[Bytes, String] { (told_random(1))(if n > 0 { n - 1 } else { 0 }) },
+    fn(n : Int) -> Result[Bytes, String] { (told_random(1))(n + 1) },
+    fn(n : Int) -> Result[Bytes, String] { Ok(Bytes::new(n)) },
+  ]
+  for random in none {
+    let here = Place::new()
+    let page = here.opens(random)
+    debug_assert(here.gets_no_chat(page), "they are told")
+    debug_assert(here.asked.length() == 0 && page.first().state.sk_device_sign_b64 == "", "nobody comes to be of it")
+    debug_assert((page.randoms())(32) is Err(_), "nor is it handed on")
+  }
+  let page = Place::new().opens(told_random(1))
+  debug_assert(page.random(-1) is Err(_) && page.random(0).is_ok(), "none at all is fine")
+  debug_assert((page.randoms())(32) is Ok(b) && b.length() == 32, "as many as were asked for")
+  let few = Place::new().opens(fn(n : Int) -> Result[Bytes, String] { Ok(Bytes::new(n)) })
+  debug_assert(few.random(1).is_ok(), "a single zero is by chance")
+}
+
+test "nothing goes out, and that is known at once" {
+  let here = Place::new()
+  let page = here.opens(told_random(1))
+  here.cut_off = true
+  debug_assert(here.gets_no_chat(page) && page.first().reqs.length() == 0, "they are told, and nothing is waited for")
+  here.cut_off = false
+  debug_assert(!here.gets_no_chat(page) && here.asked.length() == 1, "and it can be asked for again")
+}
+
+test "a line that is down is no matter of the next one" {
+  let here = Place::new()
+  let page = here.opens(told_random(1))
+  let me = page.first()
+  me.state.session_token = "t-1"
+  connect_ws(me)
+  let was = here.lines[0]
+  page.line_up(was)
+  debug_assert(me.ws_open && here.lines.length() == 1, "it is up")
+  page.line_down(was, 1006, "")
+  page.hears("{\"t\":\"ws_retry\",\"at\":0}")
+  debug_assert(here.lines.length() == 2 && here.lines[1] != was && me.ws_connecting, "the next one has another number")
+  page.line_up(was)
+  page.line_down(was, 1006, "")
+  debug_assert(me.ws_connecting && !me.ws_open, "what still comes of the one before is not heard")
+  page.line_up(here.lines[1])
+  page.line_down(was, 1006, "")
+  debug_assert(me.ws_open, "nor when the next one is up")
+
+  page.line_down(here.lines[1], 1006, "")
+  here.cut_off = true
+  page.hears("{\"t\":\"ws_retry\",\"at\":0}")
+  here.cut_off = false
+  page.hears("{\"t\":\"ws_retry\",\"at\":0}")
+  debug_assert(here.lines.length() == 4 && here.lines[2] != here.lines[1] && here.lines[3] != here.lines[2], here.lines.length().to_string())
+}

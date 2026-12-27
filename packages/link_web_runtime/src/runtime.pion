@@ -1,6 +1,7 @@
-// Pure wasm32 loginless runtime for monoid.link Web standalone.
-// Browser I/O arrives directly, including while the page is in the background.
-// Zero `fs`, `net`, `http`, `tls`, `spawn`, `sleep_ms`, `link_transport`, or `link_keystore`.
+// What monoid.link does for whoever uses it: the chats, who is in them, what is said, their devices. Nobody signs in.
+// It is the same in the browser (`link_web_app`), in an app and in a test. What it needs of where it runs, a `Host` gives it:
+// zero `fs`, `net`, `http`, `tls`, `spawn`, `sleep_ms`, `link_transport`, or `link_keystore`, and nothing is kept outside of a
+// `WebPage`.
 
 import "cbor"
 import "crypto"
@@ -35,7 +36,7 @@ struct WebRuntime {
   mut next_req_id : Int
   reqs : Array[HttpReq]
   /// Temporary offset applied strictly to PoP request-signing timestamps.
-  /// NEVER used for join-link, agent, or epoch expiry checks (`web_wall_ms()` is used there).
+  /// NEVER used for join-link, agent, or epoch expiry checks (`Host::now_ms` is used there).
   mut sign_clock_offset_ms : Int64
   mut refreshing : Bool
   refresh_waiters : Array[PendingRefreshWaiter]
@@ -136,8 +137,6 @@ struct ChangesBy {
   other : link_ui::Who
 }
 
-let STORE_CORRUPT_NOTICE : String = "打不开这个浏览器里的聊天。先再试一次。还是不行可以清掉，重新开始，但原来的聊天就没了。"
-
 /// Whether the answer to `req` is still for whoever this device is now, or is about to be.
 fn still_asked(r : WebRuntime, req : HttpReq) -> Bool {
   match req.by {
@@ -152,14 +151,14 @@ fn cancel_all_in_flight_http(r : WebRuntime, notify : Bool, older_ms~ : Int64 = 
     return ()
   }
   let cancelled : Array[HttpReq] = []
-  let from_ms = if older_ms > 0L { web_wall_ms() - older_ms } else { 0L }
+  let from_ms = if older_ms > 0L { r.page.now() - older_ms } else { 0L }
   for req in r.reqs {
     if older_ms == 0L || req.began_ms <= from_ms { cancelled.push(req) }
   }
   keep_if(r.reqs, fn(req : HttpReq) -> Bool { older_ms > 0L && req.began_ms > from_ms })
   for req in cancelled {
-    web_op("http_timeout_cancel", req.req_id.to_string())
-    web_http_cancel(req.req_id)
+    r.page.op("http_timeout_cancel", req.req_id.to_string())
+    r.page.http_cancel(req.req_id)
   }
   if notify {
     for req in cancelled {
@@ -182,7 +181,7 @@ fn forget_who_was_here(r : WebRuntime) -> Unit {
   if r.ws_open || r.ws_connecting {
     let old_id = r.ws_id
     r.ws_id = next_id(old_id)
-    web_ws_close(old_id)
+    r.page.ws_close(old_id)
     r.ws_open = false
     r.ws_connecting = false
     r.ws_subscribed = []
@@ -293,7 +292,7 @@ fn send_http_inner(
     headers.push(("Authorization", "Bearer " + me.session_token))
   }
   if sign_pop {
-    match build_pop_headers(me, r.sign_clock_offset_ms, method, path, body_bytes) {
+    match build_pop_headers(me, r.page.now() + r.sign_clock_offset_ms, r.page.randoms(), method, path, body_bytes) {
       Ok(ph) => {
         for p in ph {
           headers.push(p)
@@ -319,12 +318,12 @@ fn send_http_inner(
     state_gen: r.state_gen,
     req_device_id: me.device_id,
     by,
-    began_ms: web_wall_ms(),
+    began_ms: r.page.now(),
     on_done,
   }
   r.reqs.push(req)
   let url = if path.length() > 0 && path.slice(0, 1) == "/" { path } else { "/" + path }
-  let rc = open_raw_http(req_id, method, url, headers, body_bytes)
+  let rc = r.page.http_open(req_id, method, url, headers, body_bytes)
   if rc != 1 {
     let idx = find_req_index(r, req_id)
     if idx >= 0 {
@@ -332,7 +331,7 @@ fn send_http_inner(
     }
     on_done(0, "{\"error\":\"http_open_failed\"}")
   } else {
-    web_op("http_timeout_set", req_id.to_string() + ":" + http_timeout_ms.to_string())
+    r.page.op("http_timeout_set", req_id.to_string() + ":" + http_timeout_ms.to_string())
   }
 }
 
@@ -428,7 +427,7 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
       }
       // (another device of theirs put this one out: their chain comes with that, and says so itself)
       if st == 403 && parse_error_code(body) == "device_revoked" {
-        match own_chain_is(r, body) { Ok(_) => (); Err(e) => eprintln("monoid.link own chain: " + e) }
+        match own_chain_is(r, body) { Ok(_) => (); Err(e) => r.page.log("monoid.link own chain: " + e) }
       }
       // Refresh failed: fail every waiting request immediately with NO retry loop. (each says so itself where it was
       // asked for by hand: nobody signed in here to be told that it did not go through)
@@ -456,19 +455,18 @@ fn refresh_session_only(r : WebRuntime, on_done : (Bool, Int, String) -> Unit) -
   start_guest_refresh_inner(r)
 }
 
-fn finish_http(id : Int, st : Int, body : String) -> Unit {
-  let page = rt().page
-  answered(id, st, body)
+fn finish_http(page : WebPage, id : Int, st : Int, body : String) -> Unit {
+  answered(page, id, st, body)
   put_out_here(page)
 }
 
-fn answered(id : Int, st : Int, body : String) -> Unit {
-  let r = match self_of_id(id) { Some(r) => r; None => return () }
+fn answered(page : WebPage, id : Int, st : Int, body : String) -> Unit {
+  let r = match page.self_of_id(id) { Some(r) => r; None => return () }
   let idx = find_req_index(r, id)
   if idx < 0 {
     return ()
   }
-  web_op("http_timeout_cancel", id.to_string())
+  page.op("http_timeout_cancel", id.to_string())
   let req = remove_req_at(r, idx)
   if !still_asked(r, req) {
     return ()
@@ -483,7 +481,7 @@ fn answered(id : Int, st : Int, body : String) -> Unit {
     if code == "clock_skew" || code == "clock_skew_exceeded" {
       let server_ms = parse_server_time_ms(body)
       if server_ms > 0L {
-        r.sign_clock_offset_ms = server_ms - web_wall_ms()
+        r.sign_clock_offset_ms = server_ms - page.now()
         replay_http_req(r, req, req.refreshed_once, true)
         return ()
       }
@@ -500,10 +498,11 @@ fn answered(id : Int, st : Int, body : String) -> Unit {
 // ---- Local identity & genesis keychain (lazy creation only on StartChat / EnterByLink) ----
 
 /// What a device is called on the chain of its person. Everybody they have a chat with can read it there, and it stays there:
-/// what sort of device it is, only their own devices are told (`Mate`).
+/// what sort of device it is, only their own devices are told (`Mate`). So all of them say the same, and that they are the web
+/// (`Platform::Web`), an app too.
 let web_device_label : String = "Web browser"
 
-/// `random`: so many fresh random bytes (`web_random_bytes`).
+/// `random`: so many fresh random bytes (`Host::random`).
 fn generate_local_device_and_genesis(st : WebState, now_ms : Int64, random : (Int) -> Result[Bytes, String]) -> Result[link_core::PersonKeyChainEntry, String] {
   let keys = DeviceKeys::make(random)?
   let mut r_backup = random(32)?
@@ -563,10 +562,10 @@ fn my_person_chain(st : WebState) -> Result[link_core::PersonChainState, String]
   core_err(link_core::replay_person_chain(entries))
 }
 
-fn notice_for_box_too_old(resp : String, fallback : link_ui::Notice) -> link_ui::Notice {
+fn notice_for_box_too_old(page : WebPage, resp : String, fallback : link_ui::Notice) -> link_ui::Notice {
   match strip_box_too_old_prefix(resp) {
     Some(rest) => {
-      eprintln("monoid.link box key too old: " + rest)
+      page.log("monoid.link box key too old: " + rest)
       if rest.length() >= 6 && rest.slice(0, 6) == "agent:" {
         link_ui::Notice::AiTooOld
       } else {
@@ -583,7 +582,7 @@ fn upload_keychain_if_needed(r : WebRuntime, on_ready : (Result[Unit, link_ui::N
     return ()
   }
   if r.state.keychain_entries_b64.length() == 0 {
-    eprintln("monoid.link missing local keychain")
+    r.page.log("monoid.link missing local keychain")
     on_ready(Err(link_ui::Notice::Failed(link_ui::Why::Again)))
     return ()
   }
@@ -591,7 +590,7 @@ fn upload_keychain_if_needed(r : WebRuntime, on_ready : (Result[Unit, link_ui::N
   let raw = match b64u_dec(entry_b64) {
     Ok(b) => b
     Err(e) => {
-      eprintln("monoid.link keychain decode failed: " + e)
+      r.page.log("monoid.link keychain decode failed: " + e)
       on_ready(Err(link_ui::Notice::Failed(link_ui::Why::Again)))
       return ()
     }
@@ -599,7 +598,7 @@ fn upload_keychain_if_needed(r : WebRuntime, on_ready : (Result[Unit, link_ui::N
   let entry = match core_err(link_core::person_entry_from_cbor_bytes(raw)) {
     Ok(e) => e
     Err(e) => {
-      eprintln("monoid.link keychain cbor failed: " + e)
+      r.page.log("monoid.link keychain cbor failed: " + e)
       on_ready(Err(link_ui::Notice::Failed(link_ui::Why::Again)))
       return ()
     }
@@ -607,7 +606,7 @@ fn upload_keychain_if_needed(r : WebRuntime, on_ready : (Result[Unit, link_ui::N
   let dev = match entry.device {
     Some(d) => d
     None => {
-      eprintln("monoid.link missing genesis device")
+      r.page.log("monoid.link missing genesis device")
       on_ready(Err(link_ui::Notice::Failed(link_ui::Why::Again)))
       return ()
     }
@@ -638,7 +637,7 @@ fn upload_keychain_if_needed(r : WebRuntime, on_ready : (Result[Unit, link_ui::N
       save_state(r)
       on_ready(Ok(()))
     } else {
-      eprintln("monoid.link keychain upload failed: HTTP " + st.to_string())
+      r.page.log("monoid.link keychain upload failed: HTTP " + st.to_string())
       on_ready(Err(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))))
     }
   })
@@ -695,11 +694,11 @@ fn put_display_name(r : WebRuntime, on_done : (Int, String) -> Unit) -> Unit {
 
 fn do_guest_auth_request(r : WebRuntime) -> Unit {
   if r.state.device_id == "" {
-    let now_ms = web_wall_ms()
-    match generate_local_device_and_genesis(r.state, now_ms, web_random_bytes) {
+    let now_ms = r.page.now()
+    match generate_local_device_and_genesis(r.state, now_ms, r.page.randoms()) {
       Ok(_) => ()
       Err(e) => {
-        eprintln("monoid.link local keygen failed: " + e)
+        r.page.log("monoid.link local keygen failed: " + e)
         fail_guest_waiters(r, link_ui::Notice::Failed(link_ui::Why::Again))
         return ()
       }
@@ -729,7 +728,7 @@ fn do_guest_auth_request(r : WebRuntime) -> Unit {
         do_guest_auth_request(r)
         return ()
       }
-      eprintln("monoid.link guest auth failed: HTTP " + st.to_string() + " " + code)
+      r.page.log("monoid.link guest auth failed: HTTP " + st.to_string() + " " + code)
       fail_guest_waiters(r, link_ui::Notice::Failed(link_ui::why_of_status(st, resp)), link=(if r.guest_lookup_key != "" { link_refused(st, code) } else { None }))
       return ()
     }
@@ -739,7 +738,7 @@ fn do_guest_auth_request(r : WebRuntime) -> Unit {
     let atype = j.get_str("account_type").unwrap_or("guest")
     let exp = json_get_i64_any(j, "expires_at_ms")
     if uid == "" || tok == "" {
-      eprintln("monoid.link invalid guest auth response")
+      r.page.log("monoid.link invalid guest auth response")
       fail_guest_waiters(r, link_ui::Notice::Failed(link_ui::Why::Again))
       return ()
     }
@@ -771,7 +770,7 @@ fn do_guest_auth_request(r : WebRuntime) -> Unit {
 
 fn ensure_guest_then(r : WebRuntime, lookup_key_b64 : String, on_ok : () -> Unit, on_err : (link_ui::Notice, Option[link_ui::LinkTrouble]) -> Unit) -> Unit {
   if !r.page.boot_store_done || !r.page.boot_hash_done || r.page.store_corrupt || r.page.tab_locked {
-    eprintln("monoid.link ensure_guest_then refused: boot incomplete, store_corrupt, or tab_locked")
+    r.page.log("monoid.link ensure_guest_then refused: boot incomplete, store_corrupt, or tab_locked")
     on_err(link_ui::Notice::Nothing, None)
     return ()
   }
@@ -822,7 +821,7 @@ fn drop_ws(r : WebRuntime) -> Unit {
   if r.ws_open || r.ws_connecting {
     let old_id = r.ws_id
     r.ws_id = next_id(old_id)
-    web_ws_close(old_id)
+    r.page.ws_close(old_id)
     r.ws_open = false
     r.ws_connecting = false
     r.ws_subscribed = []
@@ -844,9 +843,9 @@ fn send_ws_ping(r : WebRuntime, pong_timeout_ms : Int) -> Unit {
     return ()
   }
   clock_op(r, "ws_ping_stop")
-  let now_ms = web_wall_ms()
+  let now_ms = r.page.now()
   let here = here_to_say(looks_at(r), r.here_said, r.here_said_ms, now_ms)
-  let rc = web_ws_send(r.ws_id, build_ws_ping_frame(now_ms, here))
+  let rc = r.page.ws_send(r.ws_id, build_ws_ping_frame(now_ms, here))
   if rc != 1 {
     force_ws_reconnect(r)
     return ()
@@ -878,7 +877,7 @@ fn looks_at(r : WebRuntime) -> String {
 /// Tells the server at once where somebody is now, if that changed.
 fn say_where(r : WebRuntime) -> Unit {
   if !r.ws_open || !r.ws_authed { return () }
-  match here_due_ms(looks_at(r), r.here_said, r.here_said_ms, web_wall_ms()) {
+  match here_due_ms(looks_at(r), r.here_said, r.here_said_ms, r.page.now()) {
     // (a page nobody sees may be stopped before the answer comes: that is no broken connection)
     Some(0L) => send_ws_ping(r, if r.page.looked_at { r.ws_pong_timeout_ms } else { 0 })
     Some(later) => clock_op(r, "ws_ping_arm_next", ms=later.to_int())
@@ -915,7 +914,7 @@ fn forget_here(r : WebRuntime) -> Unit {
 fn next_ping_ms(r : WebRuntime) -> Int {
   let again = build_ws_backoff_ms(r.failed_sync_tries)
   let next = if r.failed_syncs.length() > 0 && again < r.ws_ping_interval_ms { again } else { r.ws_ping_interval_ms }
-  ping_in_ms(next, here_due_ms(looks_at(r), r.here_said, r.here_said_ms, web_wall_ms()))
+  ping_in_ms(next, here_due_ms(looks_at(r), r.here_said, r.here_said_ms, r.page.now()))
 }
 
 /// Those that fail again come back into `failed_syncs`.
@@ -940,7 +939,7 @@ fn connect_ws(r : WebRuntime) -> Unit {
   }
   if r.ws_open {
     let ids = ws_channel_ids(r)
-    if web_ws_send(r.ws_id, link_ui::build_ws_subscribe_frame(ids)) != 1 {
+    if r.page.ws_send(r.ws_id, link_ui::build_ws_subscribe_frame(ids)) != 1 {
       drop_ws(r)
       schedule_ws_reconnect(r)
       return ()
@@ -953,8 +952,9 @@ fn connect_ws(r : WebRuntime) -> Unit {
     return ()
   }
   r.ws_connecting = true
-  let rc = web_ws_open(r.ws_id, r.ws_url)
+  let rc = r.page.ws_open(r.ws_id, r.ws_url)
   if rc != 1 {
+    r.ws_id = next_id(r.ws_id)
     r.ws_connecting = false
     schedule_ws_reconnect(r)
     return ()
@@ -985,9 +985,9 @@ fn schedule_ws_reconnect(r : WebRuntime) -> Unit {
   clock_op(r, "ws_retry_after", ms=delay)
 }
 
-fn ws_opened(id : Int) -> Unit {
-  if on_pair_line(id, fn(_p : Pair) -> Unit { () }) { return () }
-  let r = match self_of_id(id) { Some(r) => r; None => return () }
+fn ws_opened(page : WebPage, id : Int) -> Unit {
+  if on_pair_line(page, id, fn(_p : Pair) -> Unit { () }) { return () }
+  let r = match page.self_of_id(id) { Some(r) => r; None => return () }
   if id != r.ws_id || !r.ws_connecting { return () }
   r.ws_connecting = false
   r.ws_open = true
@@ -1002,7 +1002,7 @@ fn ws_opened(id : Int) -> Unit {
   clock_op(r, "ws_pong_cancel")
   let ids = ws_channel_ids(r)
   let frame = link_ui::build_ws_auth_frame(r.state.session_token, ids)
-  if web_ws_send(r.ws_id, frame) != 1 {
+  if page.ws_send(r.ws_id, frame) != 1 {
     drop_ws(r)
     schedule_ws_reconnect(r)
     return ()
@@ -1011,9 +1011,9 @@ fn ws_opened(id : Int) -> Unit {
   wait_for_ws(r)
 }
 
-fn ws_text(id : Int, text : String) -> Unit {
-  if on_pair_line(id, fn(p : Pair) -> Unit { p.line_said(text) }) { return () }
-  let r = match self_of_id(id) { Some(r) => r; None => return () }
+fn ws_text(page : WebPage, id : Int, text : String) -> Unit {
+  if on_pair_line(page, id, fn(p : Pair) -> Unit { p.line_said(text) }) { return () }
+  let r = match page.self_of_id(id) { Some(r) => r; None => return () }
   if id != r.ws_id || !r.ws_open { return () }
   let j = match json::parse(text) {
     Ok(v) => v
@@ -1110,10 +1110,12 @@ fn ws_text(id : Int, text : String) -> Unit {
   }
 }
 
-fn ws_closed(id : Int, code : Int, reason : String) -> Unit {
-  if on_pair_line(id, fn(p : Pair) -> Unit { p.line_down(reason == "replaced") }) { return () }
-  let r = match self_of_id(id) { Some(r) => r; None => return () }
+fn ws_closed(page : WebPage, id : Int, code : Int, reason : String) -> Unit {
+  if on_pair_line(page, id, fn(p : Pair) -> Unit { p.line_down(reason == "replaced") }) { return () }
+  let r = match page.self_of_id(id) { Some(r) => r; None => return () }
   if id != r.ws_id || (!r.ws_open && !r.ws_connecting) { return () }
+  // (whatever still comes of this line is not of the next one)
+  r.ws_id = next_id(id)
   reset_ws_liveness(r)
   r.ws_open = false
   r.ws_connecting = false
@@ -1251,7 +1253,7 @@ fn say_status(r : WebRuntime, ch : StoredChannel) -> Unit {
 
 /// The signed list of the chat is `rs` now, or some time went by (`statuses_left`). Whether that changed anything.
 fn status_of_those_left(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState) -> Bool {
-  let left = statuses_left(ch.statuses, rs.agents, web_wall_ms())
+  let left = statuses_left(ch.statuses, rs.agents, r.page.now())
   if left == ch.statuses { return false }
   ch.statuses = left
   say_status(r, ch)
@@ -1271,7 +1273,7 @@ fn ais_of(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState) -> Ar
 /// Tells the page which AIs of mine can be told something alone, where that is not what it was told last.
 fn tell_takes_asides(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState, ais : Array[RoomAiWeb]) -> Unit {
   let now : Array[String] = []
-  for ai in ais_told_alone(ch, rs, ais, web_wall_ms()) { now.push(ai.0) }
+  for ai in ais_told_alone(ch, rs, ais, r.page.now()) { now.push(ai.0) }
   if now != r.takes_asides.get(ch.channel_id).unwrap_or([]) {
     r.takes_asides.set(ch.channel_id, now)
     say_takes_asides(r, ch.channel_id)
@@ -1298,7 +1300,7 @@ fn emit_channel(r : WebRuntime, ch : StoredChannel) -> Unit {
 fn emit_ais(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState) -> Unit {
   let ch_name = if ch.peer_name != "" { ch.peer_name } else if ch.title != "" { ch.title } else { "chat " + short_id(ch.channel_id) }
   let ais = ais_of(r, ch, rs)
-  for lnk in active_links_from_roster(ch.channel_id, ch_name, rs, ais, web_wall_ms(), number_of=fn(lid : String) -> String { ch.ai_number_of(lid) }, name_of=fn(lid : String) -> String { ch.ai_name_of(lid) }) {
+  for lnk in active_links_from_roster(ch.channel_id, ch_name, rs, ais, r.page.now(), number_of=fn(lid : String) -> String { ch.ai_number_of(lid) }, name_of=fn(lid : String) -> String { ch.ai_name_of(lid) }) {
     (r.emit)(link_ui::Ev::HydrateLink(lnk))
   }
   tell_takes_asides(r, ch, rs, ais)
@@ -1419,7 +1421,7 @@ fn send_state_from_unsent(u : StoredUnsent) -> link_ui::SendState {
 /// What did not get out yet, of all of them: the page takes it as the whole of it.
 fn emit_unsent_messages(r : WebRuntime) -> Unit {
   let out : Array[link_ui::UnsentMessage] = []
-  for one in rt_slot {
+  for one in r.page.selves {
     for u in one.state.unsent {
       out.push(link_ui::UnsentMessage::{
         channel_id: u.channel_id,
@@ -1437,14 +1439,14 @@ fn emit_unsent_messages(r : WebRuntime) -> Unit {
 /// Tells the page all there is, of all of them. `first`: whoever is first.
 fn hydrate_all_from_state(first : WebRuntime) -> Unit {
   hydrate_account_ui(first)
-  for r in rt_slot { for ch in r.state.channels { emit_channel(r, ch) } }
-  for r in rt_slot {
+  for r in first.page.selves { for ch in r.state.channels { emit_channel(r, ch) } }
+  for r in first.page.selves {
     // Messages of different chats can alternate. Share a chat's people only
     // while restoring this account, as the next update may change the names.
     let people : Map[String, ImmArray[link_ui::ChatPerson]] = Map::new()
     for m in r.state.messages { emit_stored_msg(r, m, restoring=Some(people)) }
   }
-  for r in rt_slot {
+  for r in first.page.selves {
     r.told_changes.clear()
     r.changes_by.clear()
     for ch in r.state.channels { tell_changes(r, ch) }
@@ -1528,7 +1530,9 @@ fn roster_entry_json_obj(
   Ok(json::Json::obj(fields))
 }
 
+/// `random`: so many fresh random bytes (`Host::random`).
 fn epoch_boxes_json_arr(
+  random : (Int) -> Result[Bytes, String],
   channel_id : String,
   epoch_id : Int64,
   k_epoch : Bytes,
@@ -1539,7 +1543,7 @@ fn epoch_boxes_json_arr(
 ) -> Result[Array[json::Json], String] {
   let randoms : Array[Bytes] = []
   for _ in 0..<recipients.length() {
-    match web_random_bytes(64) {
+    match random(64) {
       Ok(b) => randoms.push(b)
       Err(e) => {
         for r64 in randoms {
@@ -1675,7 +1679,7 @@ fn ensure_card_channel_then(
     }
     r.card_waiters.push((card_id, [on_ok], [on_err]))
   }
-  let eff_task = if task.trim().to_string() != "" { task.trim().to_string() } else { link_ui::say_no_task(link_ui::lang_of(web_lang())) }
+  let eff_task = if task.trim().to_string() != "" { task.trim().to_string() } else { link_ui::say_no_task(r.page.lang()) }
   let fail = fn(notice : link_ui::Notice) -> Unit {
     if card_id != "" {
       finish_card_waiters_err(r, card_id, notice)
@@ -1696,7 +1700,7 @@ fn create_card_channel(
   fail : (link_ui::Notice) -> Unit,
 ) -> Unit {
   let fail_tech = fn(tech : String) -> Unit {
-    eprintln("monoid.link start chat failed: " + tech)
+    r.page.log("monoid.link start chat failed: " + tech)
     fail(link_ui::Notice::Failed(link_ui::Why::Again))
   }
   ensure_guest_then(
@@ -1737,8 +1741,8 @@ fn create_card_channel(
             }
           }
           let sk_sign = match b64u_dec(r.state.sk_device_sign_b64) { Ok(b) => b; Err(_) => { fail_tech("missing key"); return () } }
-          let ch_id = match new_uuid_v4() { Ok(u) => u; Err(_) => { fail_tech("uuid failed"); return () } }
-          let k_epoch = match web_random_bytes(32) { Ok(b) => b; Err(_) => { fail_tech("rng failed"); return () } }
+          let ch_id = match new_uuid_v4(r.page.randoms()) { Ok(u) => u; Err(_) => { fail_tech("uuid failed"); return () } }
+          let k_epoch = match r.page.random(32) { Ok(b) => b; Err(_) => { fail_tech("rng failed"); return () } }
           let give_up = fn(notice : link_ui::Notice) -> Unit {
             remove_str(r.in_flight_creates, ch_id)
             wipe(k_epoch)
@@ -1749,7 +1753,7 @@ fn create_card_channel(
             wipe(k_epoch)
             fail_tech(tech)
           }
-          let now_ms = web_wall_ms()
+          let now_ms = r.page.now()
           let commit = match core_err(link_core::compute_epoch_key_commit(ch_id, 1L, k_epoch)) {
             Ok(c) => c
             Err(_) => { give_up_tech("commit failed"); return () }
@@ -1798,11 +1802,11 @@ fn create_card_channel(
             here: true,
             me: true,
           }]
-          let boxes_json = match epoch_boxes_json_arr(ch_id, 1L, k_epoch, recips, roster0, create_chains, my_people) {
+          let boxes_json = match epoch_boxes_json_arr(r.page.randoms(), ch_id, 1L, k_epoch, recips, roster0, create_chains, my_people) {
             Ok(bs) => bs
             Err(e) => {
-              eprintln("monoid.link epoch boxes failed: " + e)
-              give_up(notice_for_box_too_old(e, link_ui::Notice::Failed(link_ui::Why::Again)))
+              r.page.log("monoid.link epoch boxes failed: " + e)
+              give_up(notice_for_box_too_old(r.page, e, link_ui::Notice::Failed(link_ui::Why::Again)))
               return ()
             }
           }
@@ -1869,10 +1873,10 @@ fn open_join_link_for_new_channel(
       return ()
     }
   }
-  let link = match make_link(r.state, p.secret, roster0, task, [(1L, k_epoch)], web_wall_ms(), web_random_bytes) {
+  let link = match make_link(r.state, p.secret, roster0, task, [(1L, k_epoch)], r.page.now(), r.page.randoms()) {
     Ok(l) => l
     Err(e) => {
-      eprintln("monoid.link open join link failed: " + e)
+      r.page.log("monoid.link open join link failed: " + e)
       give_up(link_ui::Notice::Failed(link_ui::Why::Again))
       return ()
     }
@@ -1895,7 +1899,7 @@ fn open_join_link_for_new_channel(
     r.untold.push(ch_id)
     save_state(r)
     tell_kept_elsewhere(r.page)
-    web_op("request_persist", "")
+    r.page.op("request_persist", "")
     connect_ws(r)
     if card_id != "" {
       finish_card_waiters_ok(r, card_id, ch_id)
@@ -2000,12 +2004,12 @@ fn another_link(
         }
         let keys = keys_held(cur_ch, rs.current_epoch)
         let task = task_of(r.state, cur_ch)
-        let made = make_link(r.state, p.secret, rs, if task != "" { task } else { link_ui::say_no_task(link_ui::lang_of(web_lang())) }, keys, web_wall_ms(), web_random_bytes)
+        let made = make_link(r.state, p.secret, rs, if task != "" { task } else { link_ui::say_no_task(r.page.lang()) }, keys, r.page.now(), r.page.randoms())
         wipe_keys(keys)
         let link = match made {
           Ok(l) => l
           Err(e) => {
-            eprintln("monoid.link another link failed: " + e)
+            r.page.log("monoid.link another link failed: " + e)
             if is_keychain_alert(e) { on_done(Some(link_ui::Notice::DeviceUnknown)) } else { failed(link_ui::Why::Again) }
             return ()
           }
@@ -2165,7 +2169,7 @@ fn post_ai_invite(r : WebRuntime, p : Promised, rs : link_core::RosterState, ch 
   let expires_at_ms = 0L
   let made = fn() -> Result[(AiInvite, Bytes), String] {
     let root_id = b64u_dec(r.state.root_id_b64)?
-    let invite = make_ai_invite(rs, link_id, r.state.user_id, root_id, p.secret, web_random_bytes)?
+    let invite = make_ai_invite(rs, link_id, r.state.user_id, root_id, p.secret, r.page.randoms())?
     let sk_sign = b64u_dec(r.state.sk_device_sign_b64)?
     let signed = link_core::sign_admission_cert(link_core::AgentAdmissionCert::{
       channel_id: cid,
@@ -2175,7 +2179,7 @@ fn post_ai_invite(r : WebRuntime, p : Promised, rs : link_core::RosterState, ch 
       inviter_device_id: r.state.device_id,
       link_mode,
       expires_at_ms,
-      created_at_ms: web_wall_ms(),
+      created_at_ms: r.page.now(),
       sig: zeros(64),
     }, sk_sign)
     wipe(sk_sign)
@@ -2184,7 +2188,7 @@ fn post_ai_invite(r : WebRuntime, p : Promised, rs : link_core::RosterState, ch 
   let (invite, cert_cbor) = match made() {
     Ok(m) => m
     Err(e) => {
-      eprintln("monoid.link invite for an AI: " + e)
+      r.page.log("monoid.link invite for an AI: " + e)
       on_done(Some(link_ui::Notice::Failed(link_ui::Why::Again)))
       return ()
     }
@@ -2301,7 +2305,7 @@ fn withdraw_invite_once(
       }
     }
     if found_state == "" || found_state == "revoked" || found_state == "expired" {
-      r.state.takes_back(old_lid, web_wall_ms())
+      r.state.takes_back(old_lid, r.page.now())
       save_state(r)
       (r.emit)(link_ui::Ev::LinkDisconnected(cid, old_lid))
       remove_withdrawing_link(r, old_lid)
@@ -2314,13 +2318,13 @@ fn withdraw_invite_once(
       return ()
     }
     commit_roster_change(r, cid, RosterChangeKind::WithdrawInvite(old_lid), 0, fn(_next : link_core::RosterState) -> Unit {
-      r.state.takes_back(old_lid, web_wall_ms())
+      r.state.takes_back(old_lid, r.page.now())
       save_state(r)
       (r.emit)(link_ui::Ev::LinkDisconnected(cid, old_lid))
       remove_withdrawing_link(r, old_lid)
       on_done()
     }, fn(dst : Int, dresp : String) -> Unit {
-      eprintln("monoid.link withdraw invite failed: status=" + dst.to_string() + " " + dresp)
+      r.page.log("monoid.link withdraw invite failed: status=" + dst.to_string() + " " + dresp)
       remove_withdrawing_link(r, old_lid)
       on_done()
     })
@@ -2331,7 +2335,7 @@ fn withdraw_expired_pending_invites(r : WebRuntime, cid : String) -> Unit {
   if r.page.store_corrupt || r.page.tab_locked || r.state.session_token == "" {
     return ()
   }
-  let due = collect_expired_pending_invite_ids(r.state.pending_invites, cid, web_wall_ms())
+  let due = collect_expired_pending_invite_ids(r.state.pending_invites, cid, r.page.now())
   for pair in due {
     if has_str(r.admitting_links, pair.1) {
       continue
@@ -2385,7 +2389,7 @@ fn check_pending_redeems(r : WebRuntime, cid : String, synced~ : Bool = false) -
         "active" if waited_for => in_by_now = true
         // (another device of theirs took it back)
         "revoked" | "expired" if waited_for && !has_str(r.withdrawing_links, lid) => {
-          r.state.takes_back(lid, web_wall_ms())
+          r.state.takes_back(lid, r.page.now())
           save_state(r)
           (r.emit)(link_ui::Ev::LinkDisconnected(cid, lid))
         }
@@ -2447,7 +2451,7 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
   let del_b64 = link_json.get_str("delegation_b64").unwrap_or("")
   let del_sig_b64 = link_json.get_str("delegation_sig_b64").unwrap_or("")
   let my_root = b64u_or_empty(r.state.root_id_b64)
-  let raw_now = web_wall_ms()
+  let raw_now = r.page.now()
   let ends_ms = match verify_pinned_redeem_delegation(
     pin, cid, lid, relay_mode, relay_exp, pk_agent_sign, pk_agent_box, del_b64, del_sig_b64, raw_now,
   ) {
@@ -2456,7 +2460,7 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
       r.state.mark_pending_invite_stopped(lid)
       save_state(r)
       let (stop, emit_notice) = ai_stop_for_admit_err(err_msg)
-      eprintln("monoid.link admit verify failed: " + err_msg)
+      r.page.log("monoid.link admit verify failed: " + err_msg)
       (r.emit)(link_ui::Ev::AiWaits(cid, lid, link_ui::AiWait::Stopped(stop)))
       if emit_notice {
         let is_new_ai = err_msg == "AI_KEY_TOO_NEW"
@@ -2529,7 +2533,7 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
       return ()
     }
     if missing.length() > 0 {
-      eprintln("monoid.link lets an AI in without " + missing.length().to_string() + " keys of the chat, which nobody has here")
+      r.page.log("monoid.link lets an AI in without " + missing.length().to_string() + " keys of the chat, which nobody has here")
     }
     resolve_admit_anchor(r, cid, ch, info, rs, fn(anc_res : Result[(Int64, Bytes), (Int, String)]) -> Unit {
       let (anchor_seq, anchor_hash) = match anc_res {
@@ -2557,8 +2561,8 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
         }
       }
       let sk_sign = match b64u_dec(r.state.sk_device_sign_b64) { Ok(b) if b.length() == 32 => b; _ => { remove_admitting_link(r, lid); return () } }
-      let new_k_epoch = match web_random_bytes(32) { Ok(b) => b; Err(_) => { remove_admitting_link(r, lid); return () } }
-      let now_ms = web_wall_ms()
+      let new_k_epoch = match r.page.random(32) { Ok(b) => b; Err(_) => { remove_admitting_link(r, lid); return () } }
+      let now_ms = r.page.now()
       let (entry, entry_hash, next_rs, recips) = match build_signed_agent_admit(
         cid, rs, chains, lid, pk_agent_sign, pk_agent_box, my_root, ends_ms,
         r.state.device_id, my_root, my_chain.head_seq, sk_sign, new_k_epoch, anchor_seq, anchor_hash, now_ms,
@@ -2566,7 +2570,7 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
         Ok(t) => t
         Err(e) => {
           wipe(new_k_epoch)
-          eprintln("monoid.link build admit failed: " + e)
+          r.page.log("monoid.link build admit failed: " + e)
           r.state.mark_pending_invite_stopped(lid)
           save_state(r)
           let (stop, emit_notice) = ai_stop_for_admit_err(e)
@@ -2583,31 +2587,31 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
         Ok(j) => j
         Err(e) => {
           wipe(new_k_epoch)
-          eprintln("monoid.link admit entry encode failed: " + e)
+          r.page.log("monoid.link admit entry encode failed: " + e)
           (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::Why::Again)))
           remove_admitting_link(r, lid)
           return ()
         }
       }
       let admit_people = build_room_people(next_rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name)
-      let boxes_j = match epoch_boxes_json_arr(cid, next_rs.current_epoch, new_k_epoch, recips, next_rs, chains, admit_people) {
+      let boxes_j = match epoch_boxes_json_arr(r.page.randoms(), cid, next_rs.current_epoch, new_k_epoch, recips, next_rs, chains, admit_people) {
         Ok(b) => b
         Err(e) => {
           wipe(new_k_epoch)
-          eprintln("monoid.link admit epoch boxes failed: " + e)
+          r.page.log("monoid.link admit epoch boxes failed: " + e)
           r.state.mark_pending_invite_stopped(lid)
           save_state(r)
           (r.emit)(link_ui::Ev::AiWaits(cid, lid, link_ui::AiWait::Stopped(link_ui::AiStop::Refused)))
-          (r.emit)(link_ui::Ev::StatusNotice(notice_for_box_too_old(e, link_ui::Notice::Failed(link_ui::Why::Again))))
+          (r.emit)(link_ui::Ev::StatusNotice(notice_for_box_too_old(r.page, e, link_ui::Notice::Failed(link_ui::Why::Again))))
           remove_admitting_link(r, lid)
           return ()
         }
       }
-      let admit_fields = match keys_with_ai(rs, next_rs, ch, lid, pk_agent_box, new_k_epoch, web_wall_ms(), web_random_bytes) {
+      let admit_fields = match keys_with_ai(rs, next_rs, ch, lid, pk_agent_box, new_k_epoch, r.page.now(), r.page.randoms()) {
         Ok(fs) => fs
         Err(e) => {
           wipe(new_k_epoch)
-          eprintln("monoid.link admit keys from before failed: " + e)
+          r.page.log("monoid.link admit keys from before failed: " + e)
           remove_admitting_link(r, lid)
           schedule_admit_retry(r, cid, lid, link_ui::Why::Again)
           return ()
@@ -2693,7 +2697,7 @@ fn finish_boot_link_open(r : WebRuntime) -> Unit {
   }
   r.boot_opening_link = false
   r.boot_hash_retry = ""
-  web_op("ready", "")
+  r.page.op("ready", "")
 }
 
 /// Whoever gives a link out has it at once, and the server has it a moment later (`given.pion`), on a bad line some seconds
@@ -2721,9 +2725,9 @@ fn preview_join_hash(
   let secret = match core_err(link_core::decode_join_link(full_url)) {
     Ok(s) => s
     Err(e) => {
-      eprintln("monoid.link decode join link failed: " + e)
+      r.page.log("monoid.link decode join link failed: " + e)
       tell(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
-      web_op("replace_root", "")
+      r.page.op("replace_root", "")
       done_boot()
       return ()
     }
@@ -2731,9 +2735,9 @@ fn preview_join_hash(
   let keys = match core_err(link_core::derive_join_link_keys(secret)) {
     Ok(k) => k
     Err(e) => {
-      eprintln("monoid.link derive join link keys failed: " + e)
+      r.page.log("monoid.link derive join link keys failed: " + e)
       tell(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
-      web_op("replace_root", "")
+      r.page.op("replace_root", "")
       done_boot()
       return ()
     }
@@ -2745,18 +2749,18 @@ fn preview_join_hash(
   }
   let go_into = fn(cid : String) -> Unit {
     tell(link_ui::Ev::SelectChannel(cid))
-    web_op("replace_root", "")
+    r.page.op("replace_root", "")
     done_boot()
   }
   let not_now = fn(st : Int, body : String) -> Unit {
     if is_boot_open {
       // Keep `#boot` up with retry and preserve the wiped link secret in memory.
-      web_op("link_open_error", "")
+      r.page.op("link_open_error", "")
     } else {
       tell(link_ui::Ev::StatusNotice(link_ui::Notice::Failed(link_ui::why_of_status(st, body))))
     }
   }
-  for one in rt_slot {
+  for one in r.page.selves {
     match one.state.chat_by_link(lookup_hash_b64) {
       Some(ch) => {
         go_into(ch.channel_id)
@@ -2777,14 +2781,14 @@ fn preview_join_hash(
     }
     // (it may have been themselves who used it)
     let lets_nobody_in = fn(why : link_ui::LinkTrouble) -> Unit {
-      find_chat_of_link(lookup_hash_b64, fn(went : WentIn) -> Unit {
+      find_chat_of_link(r.page, lookup_hash_b64, fn(went : WentIn) -> Unit {
         if r.preview_id != request || (is_boot_open && attempt_id != r.boot_link_attempt_id) {
           return ()
         }
         match went {
           WentIn::In(cid) => {
             go_into(cid)
-            sync_channel(self_in(cid).unwrap_or(r), cid, fn(_ok : Bool) { () })
+            sync_channel(r.page.self_in(cid).unwrap_or(r), cid, fn(_ok : Bool) { () })
           }
           WentIn::NotIn => {
             if st == 404 && link_comes_in(tries) is Some(ms) {
@@ -2794,7 +2798,7 @@ fn preview_join_hash(
               return clock_op(r, "link_retry_after", ms=ms)
             }
             tell(link_ui::Ev::LinkOpenFailed(why))
-            web_op("replace_root", "")
+            r.page.op("replace_root", "")
             done_boot()
           }
           WentIn::NotKnown => not_now(0, "")
@@ -2819,17 +2823,17 @@ fn preview_join_hash(
             Ok(link_core::JoinCardContent::Chat(c)) => {
               if c.v == link_core::join_card_v1 {
                 tell(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::TooOld))
-                web_op("replace_root", "")
+                r.page.op("replace_root", "")
                 done_boot()
                 return ()
               }
               if c.v != link_core::join_card_v2 {
                 tell(link_ui::Ev::StatusNotice(link_ui::Notice::UpdateFirst))
-                web_op("replace_root", "")
+                r.page.op("replace_root", "")
                 done_boot()
                 return ()
               }
-              if self_in(c.channel_id) is Some(_) || self_of_user(c.inviter_user_id) is Some(_) {
+              if r.page.self_in(c.channel_id) is Some(_) || r.page.self_of_user(c.inviter_user_id) is Some(_) {
                 go_into(c.channel_id)
                 return ()
               }
@@ -2837,23 +2841,23 @@ fn preview_join_hash(
             }
             Ok(link_core::JoinCardContent::Unsupported(_, _)) => {
               tell(link_ui::Ev::StatusNotice(link_ui::Notice::UpdateFirst))
-              web_op("replace_root", "")
+              r.page.op("replace_root", "")
               done_boot()
               return ()
             }
             Err(e) => {
-              eprintln("monoid.link open join card failed: " + e)
+              r.page.log("monoid.link open join card failed: " + e)
               tell(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
-              web_op("replace_root", "")
+              r.page.op("replace_root", "")
               done_boot()
               return ()
             }
           }
         }
         Err(e) => {
-          eprintln("monoid.link decode join card failed: " + e)
+          r.page.log("monoid.link decode join card failed: " + e)
           tell(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
-          web_op("replace_root", "")
+          r.page.op("replace_root", "")
           done_boot()
           return ()
         }
@@ -2867,9 +2871,9 @@ fn preview_join_hash(
     let card = match decoded_card {
       Some(c) => c
       None => {
-        eprintln("monoid.link lookup missing join card")
+        r.page.log("monoid.link lookup missing join card")
         tell(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
-        web_op("replace_root", "")
+        r.page.op("replace_root", "")
         done_boot()
         return ()
       }
@@ -2915,13 +2919,13 @@ fn came_in_by_link(r : WebRuntime, opened : OpenedJoin, cid : String) -> Unit {
   // (a link that was opened since keeps its address)
   if on_show(r, opened) {
     r.opened_join = None
-    web_op("replace_root", "")
+    r.page.op("replace_root", "")
   }
   sync_channel(r, cid, fn(_ok : Bool) { () })
 }
 
-/// The chat of the link `opened`, as its `card` has it.
-fn join_of(opened : OpenedJoin, card : link_core::JoinCard) -> StoredJoin {
+/// The chat of the link `opened`, as its `card` has it, gone into at `at_ms`.
+fn join_of(opened : OpenedJoin, card : link_core::JoinCard, at_ms : Int64) -> StoredJoin {
   StoredJoin::{
     channel_id: card.channel_id,
     lookup_hash_b64: lookup_hash_b64_from_key_b64(opened.lookup_key_b64),
@@ -2930,7 +2934,7 @@ fn join_of(opened : OpenedJoin, card : link_core::JoinCard) -> StoredJoin {
     peer_name: card.inviter_name,
     peer_root_id_b64: b64u(card.inviter_root_id),
     peer_account_type: account_type_wire(opened.inviter_account_type),
-    at_ms: web_wall_ms(),
+    at_ms,
   }
 }
 
@@ -2956,8 +2960,8 @@ enum WentIn {
 }
 
 /// Whether they came into a chat by the link `lookup_hash_b64`, which lets nobody in now.
-fn find_chat_of_link(lookup_hash_b64 : String, on_known : (WentIn) -> Unit) -> Unit {
-  for r in rt_slot {
+fn find_chat_of_link(page : WebPage, lookup_hash_b64 : String, on_known : (WentIn) -> Unit) -> Unit {
+  for r in page.selves {
     match (r.state.chat_by_link(lookup_hash_b64), r.state.join_by_link(lookup_hash_b64)) {
       (Some(ch), _) => return on_known(WentIn::In(ch.channel_id))
       (None, Some(j)) => return look_for_join(r, j, on_known)
@@ -2973,7 +2977,7 @@ fn look_for_join(r : WebRuntime, j : StoredJoin, on_known : (WentIn) -> Unit) ->
   let cid = j.channel_id
   let not_in = fn() -> Unit {
     // (what was asked for only just now may still be on its way there)
-    if web_wall_ms() - j.at_ms > 60000L {
+    if r.page.now() - j.at_ms > 60000L {
       r.state.drop_join(cid)
       save_state(r)
     }
@@ -3004,7 +3008,7 @@ fn look_for_join(r : WebRuntime, j : StoredJoin, on_known : (WentIn) -> Unit) ->
         let bundle = match replay_roster_json_anchored(cid, entries_json, chains, inviter_root, 0L, Bytes::new(0)) {
           Ok(b) => b
           Err(e) => {
-            eprintln("monoid.link roster of a chat gone into: " + e)
+            r.page.log("monoid.link roster of a chat gone into: " + e)
             on_known(WentIn::NotKnown)
             return ()
           }
@@ -3037,7 +3041,7 @@ fn look_for_join(r : WebRuntime, j : StoredJoin, on_known : (WentIn) -> Unit) ->
         r.state.upsert_channel(ch)
         save_state(r)
         tell_kept_elsewhere(r.page)
-        web_op("request_persist", "")
+        r.page.op("request_persist", "")
         emit_channel(r, ch)
         connect_ws(r)
         on_known(WentIn::In(cid))
@@ -3058,7 +3062,7 @@ fn adopt_already_joined_channel(
 ) -> Unit {
   let j = match r.state.join_by_link(lookup_hash_b64_from_key_b64(opened.lookup_key_b64)) {
     Some(kept) => kept
-    None => join_of(opened, opened.card)
+    None => join_of(opened, opened.card, r.page.now())
   }
   look_for_join(r, j, fn(went : WentIn) -> Unit {
     match went {
@@ -3141,7 +3145,7 @@ fn link_no_good(r : WebRuntime, opened : OpenedJoin, why : link_ui::LinkTrouble)
 }
 
 fn fail_join(r : WebRuntime, opened : OpenedJoin, tech_msg : String, retry_local : Bool) -> Unit {
-  eprintln("monoid.link join failed: " + tech_msg)
+  r.page.log("monoid.link join failed: " + tech_msg)
   if retry_local { not_in_now(r, opened, link_ui::Why::Again) } else { link_no_good(r, opened, link_ui::LinkTrouble::Faulty) }
 }
 
@@ -3229,7 +3233,7 @@ fn submit_join_offer(
       return ()
     }
   }
-  let raw_now_pre = web_wall_ms()
+  let raw_now_pre = r.page.now()
   match core_err(link_core::check_join_offer(offer_bundle.roster, inv_chain, inv_entries, sealed, card, keys.pk_join, raw_now_pre)) {
     Ok(_) => ()
     Err(e) => {
@@ -3287,7 +3291,7 @@ fn submit_join_offer(
       }
       let roster = bundle.roster
       // Use RAW local clock for join offer expiry verification (never sign_clock_offset_ms!).
-      let raw_now = web_wall_ms()
+      let raw_now = r.page.now()
       match core_err(link_core::check_join_offer(roster, fresh_inv_chain, fresh_inv_entries, sealed, card, keys.pk_join, raw_now)) {
         Ok(_) => ()
         Err(e) => {
@@ -3296,7 +3300,7 @@ fn submit_join_offer(
         }
       }
       let new_epoch = roster.current_epoch + 1L
-      let k_epoch = match web_random_bytes(32) {
+      let k_epoch = match r.page.random(32) {
         Ok(b) => b
         Err(e) => { fail_join(r, opened, "rng failed: " + e, true); return () }
       }
@@ -3308,7 +3312,7 @@ fn submit_join_offer(
         Ok(s) => s
         Err(e) => { wipe(k_epoch); fail_join(r, opened, "sign_member_join failed: " + e, true); return () }
       }
-      let wrap_nonce = match web_random_bytes(24) {
+      let wrap_nonce = match r.page.random(24) {
         Ok(b) => b
         Err(e) => { wipe(k_epoch); fail_join(r, opened, "rng failed: " + e, true); return () }
       }
@@ -3362,11 +3366,11 @@ fn submit_join_offer(
         Err(e) => { wipe(k_epoch); fail_join(r, opened, "生成加密收件人失败: " + e, false); return () }
       }
       let join_people = build_room_people(next_roster, fresh_my_chain.root_id, r.state.display_name, card.inviter_user_id, "")
-      let boxes_json = match epoch_boxes_json_arr(card.channel_id, new_epoch, k_epoch, recips, next_roster, chains, join_people) {
+      let boxes_json = match epoch_boxes_json_arr(r.page.randoms(), card.channel_id, new_epoch, k_epoch, recips, next_roster, chains, join_people) {
         Ok(bs) => bs
         Err(e) => {
           wipe(k_epoch)
-          eprintln("monoid.link join epoch boxes failed: " + e)
+          r.page.log("monoid.link join epoch boxes failed: " + e)
           match strip_box_too_old_prefix(e) {
             Some(_) => link_no_good(r, opened, link_ui::LinkTrouble::TooOld)
             None => fail_join(r, opened, e, false)
@@ -3399,7 +3403,7 @@ fn submit_join_offer(
       }
       if keys_before.length() > 0 {
         // (should the answer get lost, they are read from the server like the others: the link opens nothing any more by then)
-        match earlier_boxes(card.channel_id, keys_before, "dev:" + r.state.device_id, b64u_or_empty(r.state.pk_device_box_b64), web_random_bytes) {
+        match earlier_boxes(card.channel_id, keys_before, "dev:" + r.state.device_id, b64u_or_empty(r.state.pk_device_box_b64), r.page.randoms()) {
           Ok(bs) => join_fields.push(("earlier_boxes", bs))
           Err(e) => {
             wipe(k_epoch)
@@ -3418,7 +3422,7 @@ fn submit_join_offer(
       }
       next_hashes.push(join_hash)
       put_verified_roster_hashes(r, card.channel_id, next_hashes)
-      r.state.keep_join(join_of(opened, card))
+      r.state.keep_join(join_of(opened, card, r.page.now()))
       save_state(r)
       api_request(r, "POST", "/api/v1/channels/" + card.channel_id + "/join", json_str(json::Json::obj(join_fields)), true, true, fn(st : Int, resp : String) -> Unit {
         if !parse_http_status_ok(st) {
@@ -3444,7 +3448,7 @@ fn submit_join_offer(
           return ()
         }
         let ch = StoredChannel::{
-          ..chat_come_into(join_of(opened, card), bundle.creator_root_id),
+          ..chat_come_into(join_of(opened, card, r.page.now()), bundle.creator_root_id),
           roster_seq: next_roster.roster_seq,
           roster_head_b64: b64u(join_hash),
           current_epoch: new_epoch,
@@ -3462,7 +3466,7 @@ fn submit_join_offer(
         r.state.upsert_channel(ch)
         save_state(r)
         tell_kept_elsewhere(r.page)
-        web_op("request_persist", "")
+        r.page.op("request_persist", "")
         emit_channel(r, ch)
         connect_ws(r)
         came_in_by_link(r, opened, ch.channel_id)
@@ -3721,7 +3725,7 @@ fn find_entries_for_uid(
 }
 
 fn emit_keychain_alert(r : WebRuntime, cid : String, err_msg : String) -> Unit {
-  eprintln("monoid.link keychain alert: " + err_msg)
+  r.page.log("monoid.link keychain alert: " + err_msg)
   // (that another device of theirs put this one out is told once, and for all of it)
   if r.page.taken_out { return () }
   if cid != "" {
@@ -3808,7 +3812,7 @@ fn fetch_member_chains_parallel(
           if is_alert {
             emit_keychain_alert(r, cid, err_msg)
           } else if fresh {
-            eprintln("monoid.link " + err_msg)
+            r.page.log("monoid.link " + err_msg)
           }
           on_err(err_msg)
         }
@@ -3927,7 +3931,7 @@ fn read_my_chain(r : WebRuntime) -> Unit {
     }
     if !parse_http_status_ok(st) {
       if is_transient_keychain_http_status(st) {
-        eprintln("monoid.link " + keychain_fetch_failed_msg(uid, st))
+        r.page.log("monoid.link " + keychain_fetch_failed_msg(uid, st))
       } else {
         // (one that was put out is not told of it here any more, but where it asks to be let in again)
         refresh_session_only(r, fn(_in : Bool, rst : Int, _said : String) -> Unit {
@@ -3973,7 +3977,7 @@ fn backfill_unseen_channels_if_multi_device(r : WebRuntime) -> Unit {
       return ()
     }
     if !parse_http_status_ok(st) {
-      eprintln("monoid.link backfill channels fetch failed (HTTP " + st.to_string() + ")")
+      r.page.log("monoid.link backfill channels fetch failed (HTTP " + st.to_string() + ")")
       return ()
     }
     for cid in unseen_channel_ids_to_claim(r.state, r.in_flight_creates, body) {
@@ -3984,7 +3988,7 @@ fn backfill_unseen_channels_if_multi_device(r : WebRuntime) -> Unit {
 
 /// Whether the chat `cid` is here, or about to be, whoever of them is in it.
 fn is_here(r : WebRuntime, cid : String) -> Bool {
-  self_in(cid) is Some(_) || has_str(r.in_flight_creates, cid) || has_join_for_channel(r.state, cid)
+  r.page.self_in(cid) is Some(_) || has_str(r.in_flight_creates, cid) || has_join_for_channel(r.state, cid)
 }
 
 /// Verifies and claims a channel not yet present in `r.state.channels`.
@@ -4067,7 +4071,7 @@ fn claim_unseen_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) 
             Ok(b) => b
             Err(err_msg) => {
               remove_str(r.pending_claims, cid)
-              eprintln("monoid.link claim refused for " + cid + ": " + err_msg)
+              r.page.log("monoid.link claim refused for " + cid + ": " + err_msg)
               if !err_msg.contains("self is not an active member") {
                 (r.emit)(link_ui::Ev::RoomDoubted(cid, link_ui::RoomDoubt::{ peer: true, order: false }, false, err_msg))
               }
@@ -4155,7 +4159,7 @@ fn fetch_missing_epoch_keys(
       }
       KeyAnswer::Wrong(err_msg) => {
         remove_epoch_key(ch, target_ep)
-        eprintln("monoid.link epoch key verify failed: " + err_msg)
+        r.page.log("monoid.link epoch key verify failed: " + err_msg)
         (r.emit)(link_ui::Ev::RoomDoubted(cid, link_ui::RoomDoubt::{ peer: true, order: false }, false, err_msg))
         on_done(false, failed_eps)
         return ()
@@ -4249,7 +4253,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
           Ok(b) => b
           Err(e) => {
             // P0-2 fail closed: keep local roster, seq, epoch, and keys untouched; send nothing!
-            eprintln("monoid.link roster verify failed: " + e)
+            r.page.log("monoid.link roster verify failed: " + e)
             (r.emit)(link_ui::Ev::RoomDoubted(cid, link_ui::RoomDoubt::{ peer: true, order: false }, false, e))
             finish_sync(r, cid, false, wrong=true)
             return ()
@@ -4285,7 +4289,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
         ch.peer_came_in_as(signed_name)
         if peer_joined {
           ch.join_secret_b64 = ""
-          if release_peer_waiters(r.state.unsent, cid, web_wall_ms()) {
+          if release_peer_waiters(r.state.unsent, cid, r.page.now()) {
             emit_unsent_messages(r)
           }
         }
@@ -4300,7 +4304,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
         }
         let people = build_room_people(rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name)
         let ais = build_room_ais(rs, people, my_root)
-        let now_ms = web_wall_ms()
+        let now_ms = r.page.now()
         let chat_end = derive_chat_end(rs, entries_json, people, my_root, now_ms)
         store_chat_end_on_channel(ch, chat_end)
 
@@ -4324,7 +4328,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
           }
         }
         if tampered_cached {
-          eprintln("monoid.link cached epoch key commit mismatch; cleared and refetching")
+          r.page.log("monoid.link cached epoch key commit mismatch; cleared and refetching")
         }
 
         let missing_eps = epochs_without_key(ch, rs, my_root)
@@ -4764,7 +4768,7 @@ fn process_envelope_tail(
       match told {
         Some(status) => if ch.take_status(status, doubt=doubt_order) {
           // (the list may have moved on since this was asked for)
-          ch.statuses = statuses_left(ch.statuses, find_verified_roster(r, cid).unwrap_or(rs).agents, web_wall_ms())
+          ch.statuses = statuses_left(ch.statuses, find_verified_roster(r, cid).unwrap_or(rs).agents, r.page.now())
           for s in ch.statuses { if s.by == status.by && s.waiting.length() > 0 { asks = true } }
           say_status(r, ch)
         }
@@ -4817,7 +4821,7 @@ fn process_envelope_tail(
       }
       let news = if unsaid { asks } else { is_news(sm) }
       if news {
-        web_op("news", "")
+        r.page.op("news", "")
       }
       process_envelope_tail(r, cid, ch, rs, tail, idx + 1, failed_key_eps, roster_refetched_once, next_changed || unsent_removed, on_done)
     }
@@ -5117,8 +5121,8 @@ fn commit_roster_change(
         }
       }
       let sk_sign = match b64u_dec(r.state.sk_device_sign_b64) { Ok(b) => b; Err(e) => { on_err(0, e); return () } }
-      let new_k_epoch = match web_random_bytes(32) { Ok(b) => b; Err(e) => { on_err(0, e); return () } }
-      let now_ms = web_wall_ms()
+      let new_k_epoch = match r.page.random(32) { Ok(b) => b; Err(e) => { on_err(0, e); return () } }
+      let now_ms = r.page.now()
       let (entry, entry_hash, next_rs, recips) = match build_signed_roster_change(
         cid, rs, chains, change, r.state.device_id, my_root, my_chain.head_seq, sk_sign, new_k_epoch, anchor_seq, anchor_hash, now_ms,
       ) {
@@ -5138,7 +5142,7 @@ fn commit_roster_change(
         }
       }
       let change_people = build_room_people(next_rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name)
-      let boxes_j = match epoch_boxes_json_arr(cid, next_rs.current_epoch, new_k_epoch, recips, next_rs, chains, change_people) {
+      let boxes_j = match epoch_boxes_json_arr(r.page.randoms(), cid, next_rs.current_epoch, new_k_epoch, recips, next_rs, chains, change_people) {
         Ok(b) => b
         Err(e) => {
           wipe(new_k_epoch)
@@ -5149,7 +5153,7 @@ fn commit_roster_change(
       // (with a person gone there is nobody left to come in by the link)
       let for_link = match change {
         RosterChangeKind::RemovePerson(_, _) => Ok([])
-        _ => new_key_for_link(next_rs, new_k_epoch, now_ms, web_random_bytes)
+        _ => new_key_for_link(next_rs, new_k_epoch, now_ms, r.page.randoms())
       }
       let for_link = match for_link {
         Ok(fs) => fs
@@ -5843,7 +5847,7 @@ fn post_sealed_unsent(
               return ()
             }
             let over = match find_verified_roster(r, cid) {
-              Some(rs_live) => find_expired_agent_link_ids(rs_live, web_wall_ms())
+              Some(rs_live) => find_expired_agent_link_ids(rs_live, r.page.now())
               None => []
             }
             if over.length() == 0 {
@@ -6001,11 +6005,11 @@ fn my_words(r : WebRuntime, text : String) -> link_core::StructuredMessage {
 /// The same for those of `ids` alone that are still in the chat, as it is sealed (`words_alone`).
 fn my_words_alone(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState, text : String, ids : Array[String]) -> Result[String, String] {
   let devices = match chain_of(r) { Some(chain) => link_core::devices_for_aside(chain); None => [] }
-  let to = told_alone(r.state, ch, rs, ais_of(r, ch, rs), ids, devices, web_wall_ms())
+  let to = told_alone(r.state, ch, rs, ais_of(r, ch, rs), ids, devices, r.page.now())
   if to.length() == 0 {
     return Err("none of them is there")
   }
-  let random = web_random_bytes(link_core::aside_random_len(to.length()))?
+  let random = r.page.random(link_core::aside_random_len(to.length()))?
   let words = words_alone(r.state, ch.channel_id, my_words(r, text), to, random)
   wipe(random)
   words
@@ -6177,14 +6181,14 @@ fn seal_and_post_unsent(
     return ()
   }
   let sk_sign = b64u_or_empty(r.state.sk_device_sign_b64)
-  let nonce = match web_random_bytes(24) {
+  let nonce = match r.page.random(24) {
     Ok(b) => b
     Err(_) => {
       mark_hard_fail(link_ui::Why::Again, link_ui::Notice::Failed(link_ui::Why::Again))
       return ()
     }
   }
-  let now_ms = web_wall_ms()
+  let now_ms = r.page.now()
   // Zero-trust local expiry guard strictly against RAW local wall clock (never sign_clock_offset_ms!).
   if core_err(link_core::check_epoch_send_allowed(rs, now_ms)) is Err(_) {
     let over = find_expired_agent_link_ids(rs, now_ms)
@@ -6313,7 +6317,7 @@ fn process_one_unsent(
         }
       }
       let origin_ms = if cur.let_go_ms > 0L { cur.let_go_ms } else { cur.at_ms }
-      if by_itself && web_wall_ms() - origin_ms > send_late_ms {
+      if by_itself && r.page.now() - origin_ms > send_late_ms {
         cur.may_be_there = false
         cur.state_wire = "not_sent"
         cur.why_code = "again"
@@ -6373,7 +6377,7 @@ fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String,
     }
     None => ()
   }
-  let client_msg_id = match new_uuid_v4() {
+  let client_msg_id = match new_uuid_v4(r.page.randoms()) {
     Ok(u) => u
     Err(_) => {
       (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::Failed(link_ui::Why::Again)))
@@ -6383,7 +6387,7 @@ fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String,
   let waits_peer = !takes_words_now(r, cid)
   let init_state = if waits_peer { "waits_for_peer" } else { "sending" }
   let init_why = if waits_peer { "peer" } else { "" }
-  r.state.upsert_unsent(StoredUnsent::{ ..StoredUnsent::new(cid, req_id, text, client_msg_id, web_wall_ms(), init_state, init_why), alone, alone_to })
+  r.state.upsert_unsent(StoredUnsent::{ ..StoredUnsent::new(cid, req_id, text, client_msg_id, r.page.now(), init_state, init_why), alone, alone_to })
   save_state(r)
   emit_unsent_messages(r)
   if !waits_peer {
@@ -6392,13 +6396,13 @@ fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String,
   }
 }
 
-// ---- Boot handshake with JS WebCrypto/IDB bridge ----
+// ---- Boot: what is kept, and what the page was opened for ----
 
 fn run_waiting_cmds(page : WebPage) -> Unit {
   let waiting = page.pending_boot_cmds.copy()
   page.pending_boot_cmds.clear()
   for c in waiting {
-    handle_cmd(c)
+    handle_cmd(page, c)
   }
 }
 
@@ -6413,18 +6417,18 @@ fn maybe_finish_boot(page : WebPage) -> Unit {
   }
   // (found out as this was closed, or while it was gone)
   let mut removed_by : Option[String] = None
-  for one in rt_slot { if put_out_by(one) is Some(_) { page.taken_out = true } }
+  for one in page.selves { if put_out_by(one) is Some(_) { page.taken_out = true } }
   if page.taken_out {
     removed_by = lets_go_as_put_out(page)
     if removed_by is None { return () }
   }
-  let r = rt()
+  let r = page.first()
   if removed_by is None { removed_by = r.state.removed_by }
   // (they are here for something: a link they opened is what stands there)
   if r.boot_hash_raw == "" && removed_by is Some(by) { (page.emit)(link_ui::Ev::RemovedHere(by)) }
   page.ready = true
   let known : Array[WebRuntime] = []
-  for one in rt_slot { if one.state.session_token != "" && one.state.user_id != "" { known.push(one) } }
+  for one in page.selves { if one.state.session_token != "" && one.state.user_id != "" { known.push(one) } }
   if known.length() > 0 {
     go_on_as_kept(page, known, fn() -> Unit { () })
   } else {
@@ -6443,13 +6447,13 @@ fn maybe_finish_boot(page : WebPage) -> Unit {
     r.boot_opening_link = true
     r.boot_link_attempt_id = r.boot_link_attempt_id + 1
     page.pending_boot_cmds.clear()
-    web_op("link_open_pending", "")
+    page.op("link_open_pending", "")
     preview_join_hash(r, h, true, r.boot_link_attempt_id)
     return ()
   }
   run_waiting_cmds(page)
   // The page can act once local state has been hydrated.
-  web_op("ready", "")
+  page.op("ready", "")
 }
 
 /// The page has no clock of its own for what runs out (the words for an AI, an invite) and for what day it is: it is
@@ -6457,7 +6461,7 @@ fn maybe_finish_boot(page : WebPage) -> Unit {
 /// again.
 fn tell_time(page : WebPage) -> Unit {
   sweep_promises(page)
-  (page.emit)(link_ui::Ev::HydrateClock(web_wall_ms()))
+  (page.emit)(link_ui::Ev::HydrateClock(page.now()))
 }
 
 /// What is kept of each of them. Whoever cannot be read makes all of it unreadable: nobody of them goes on without the others.
@@ -6468,7 +6472,7 @@ fn read_store(page : WebPage, saved : json::Json) -> Result[Unit, String] {
     for part in one.get_array("parts").unwrap_or([]) {
       let len = part.as_i64().unwrap_or(-1L)
       if len <= 0L || len > 2147483647L { return Err("unreadable message part") }
-      texts.push(web_input(len.to_int()))
+      texts.push(page.read(len.to_int()))
     }
     WebState::from_json_str(value, parts=texts)
   }
@@ -6479,16 +6483,16 @@ fn read_store(page : WebPage, saved : json::Json) -> Result[Unit, String] {
     if at <= 0 { return Err("nobody's place") }
     more.push(new_self(page, at, read(one)?))
   }
-  rt().state = state
-  for r in more { rt_slot.push(r) }
+  page.first().state = state
+  for r in more { page.selves.push(r) }
   Ok(())
 }
 
 fn store_unreadable(page : WebPage, why : String) -> Unit {
-  eprintln(why)
-  rt().state = WebState::empty()
+  page.log(why)
+  page.first().state = WebState::empty()
   page.store_corrupt = true
-  web_op("store_corrupt", "")
+  page.op("store_corrupt", "")
 }
 
 /// The page was seen again after it slept: what was asked for then may never be answered.
@@ -6526,18 +6530,14 @@ fn let_go(r : WebRuntime) -> Unit {
   if r.ws_open || r.ws_connecting {
     let old_id = r.ws_id
     r.ws_id = next_id(old_id)
-    web_ws_close(old_id)
+    r.page.ws_close(old_id)
     r.ws_open = false
     r.ws_connecting = false
   }
 }
 
-fn handle_bridge_message(json_msg : String) -> Unit {
-  if rt_slot.length() == 0 {
-    return ()
-  }
-  let r = rt()
-  let page = r.page
+fn handle_bridge_message(page : WebPage, json_msg : String) -> Unit {
+  let r = page.first()
   let j = match json::parse(json_msg) {
     Ok(v) => v
     Err(_) => return ()
@@ -6561,23 +6561,23 @@ fn handle_bridge_message(json_msg : String) -> Unit {
     page.boot_store_done = true
     maybe_finish_boot(page)
   } else if t == "ws_retry" || t == "ws_ping_tick" || t == "ws_pong_timeout" || t == "admit_retry" || t == "send_retry" || t == "gives_retry" || t == "link_retry" {
-    match self_at(json_get_i64_any(j, "at").to_int()) { Some(r) => clock_rang(r, t); None => () }
+    match page.self_at(json_get_i64_any(j, "at").to_int()) { Some(r) => clock_rang(r, t); None => () }
   } else if t == "http_timeout" {
     let id = json_get_i64_any(j, "req_id").to_int()
-    let r = match self_of_id(id) { Some(r) => r; None => return () }
+    let r = match page.self_of_id(id) { Some(r) => r; None => return () }
     let idx = find_req_index(r, id)
     if idx < 0 {
       return ()
     }
     let req = remove_req_at(r, idx)
-    web_http_cancel(id)
+    page.http_cancel(id)
     if !still_asked(r, req) {
       return ()
     }
     (req.on_done)(0, "timeout")
   } else if t == "here" {
     page.looked_at = j.get_bool("on").unwrap_or(false)
-    for one in rt_slot { say_where(one) }
+    for one in page.selves { say_where(one) }
   } else if t == "pair_time" {
     match page.pair { Some(p) => p.woke(); None => () }
   } else if t == "stored" {
@@ -6588,27 +6588,27 @@ fn handle_bridge_message(json_msg : String) -> Unit {
   } else if t == "ws_wake" {
     match page.pair { Some(p) => p.page_woke(); None => () }
     tell_time(page)
-    tell_anew(page, fn() -> Unit { for one in rt_slot { wake(one) } })
+    tell_anew(page, fn() -> Unit { for one in page.selves { wake(one) } })
   } else if t == "tab_taken_over" {
     match page.pair { Some(p) => p.halt(); None => () }
     page.moving_in = None
     page.tab_locked = true
     page.pending_boot_cmds.clear()
-    for one in rt_slot {
+    for one in page.selves {
       forget_promises_of(one)
       let_go(one)
     }
     (page.emit)(link_ui::Ev::WsConnectionState(false))
   } else if t == "store_put_err" {
-    eprintln("monoid.link store_put_err: " + j.get_str("error").unwrap_or(""))
+    page.log("monoid.link store_put_err: " + j.get_str("error").unwrap_or(""))
     (page.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::NotKept))
   } else if t == "store_clear_ok" {
     all_wiped(page)
   } else if t == "store_clear_err" {
-    eprintln("monoid.link store_clear_err: " + j.get_str("error").unwrap_or(""))
+    page.log("monoid.link store_clear_err: " + j.get_str("error").unwrap_or(""))
     if page.put_out_by is Some(_) {
       // (nobody is there to try it again: what is kept is dropped, one after the other)
-      for at in 1..=page.last_at { web_op("store_drop", at.to_string()) }
+      for at in 1..=page.last_at { page.op("store_drop", at.to_string()) }
       all_wiped(page)
     } else {
       page.pending_clear_notify = false
@@ -6638,7 +6638,7 @@ fn handle_bridge_message(json_msg : String) -> Unit {
     } else if r.boot_opening_link {
       r.boot_hash_retry = h
       r.boot_link_attempt_id = r.boot_link_attempt_id + 1
-      web_op("link_open_pending", "")
+      page.op("link_open_pending", "")
       preview_join_hash(r, h, true, r.boot_link_attempt_id)
     } else {
       preview_join_hash(r, h, false, 0)
@@ -6685,7 +6685,7 @@ fn clock_rang(r : WebRuntime, kind : String) -> Unit {
   }
 }
 
-// ---- Browser command dispatcher ----
+// ---- What is asked for ----
 
 /// `what` is out of here, and kept as that at once: this page may be let go of while its person is in another app with it.
 fn gave_out(r : WebRuntime, what : link_ui::GivenOut) -> Unit {
@@ -6733,11 +6733,7 @@ fn refresh_all(r : WebRuntime) -> Unit {
   }
 }
 
-fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
-  if rt_slot.length() == 0 {
-    return ()
-  }
-  let page = rt().page
+fn handle_cmd(page : WebPage, cmd : link_ui::Cmd) -> Unit {
   let emit = page.emit
   // Never retain a native result in the browser's deferred commands.
   if cmd is link_ui::Cmd::Computer(c) { return emit(c.unsupported()) }
@@ -6749,7 +6745,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
   if page.store_corrupt || page.tab_locked {
     return ()
   }
-  let r = self_for(cmd)
+  let r = self_for(page, cmd)
   match cmd {
     link_ui::Cmd::SetDisplayName(dn) => {
       match link_ui::check_display_name(dn) {
@@ -6758,7 +6754,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
       }
     }
     link_ui::Cmd::StartChatLinkOnly(task, req_id, card_id) => {
-      no_chat_is_up()
+      no_chat_is_up(page)
       let failed = fn(notice : link_ui::Notice) -> Unit {
         let why = if notice == link_ui::Notice::Nothing { link_ui::Notice::Failed(link_ui::Why::Again) } else { notice }
         no_card(page, card_id, why)
@@ -6766,7 +6762,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
       }
       // (its link is made of this, also where nobody asked for that yet)
       if promised(page, card_id, false) is None {
-        match promise(page, card_id, false, web_wall_ms(), web_random_bytes) {
+        match promise(page, card_id, false, page.now(), page.randoms()) {
           Ok(_) => ()
           Err(_) => return failed(link_ui::Notice::Nothing)
         }
@@ -6806,7 +6802,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
     }
     link_ui::Cmd::LinkFor(place) => give_link(r, place)
     link_ui::Cmd::GaveOut(what) => gave_out(r, what)
-    link_ui::Cmd::ChatUp(cid) => chat_is_up(cid)
+    link_ui::Cmd::ChatUp(cid) => chat_is_up(page, cid)
     link_ui::Cmd::SendMessage(cid, req_id, body) => do_send_message(r, cid, req_id, body)
     link_ui::Cmd::TellMyAi(cid, req_id, body) => do_send_message(r, cid, req_id, body, alone=true)
     link_ui::Cmd::SendAgain(cid, req_id) => {
@@ -6815,7 +6811,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
           if u.state_wire == "waits_for_peer" && !takes_words_now(r, cid) {
             return ()
           }
-          u.at_ms = web_wall_ms()
+          u.at_ms = page.now()
           u.state_wire = "sending"
           u.why_code = ""
           u.is_for_those_now(r.takes_asides.get(cid).unwrap_or([]))
@@ -6833,7 +6829,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
       save_state(r)
       emit_unsent_messages(r)
     }
-    link_ui::Cmd::RefreshAll => { for one in rt_slot { refresh_all(one) } }
+    link_ui::Cmd::RefreshAll => { for one in page.selves { refresh_all(one) } }
     link_ui::Cmd::RemovePerson(cid, uid) => {
       match r.state.find_channel(cid) {
         Some(ch) => {
@@ -6849,7 +6845,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
       }
       remove_person_full(r, cid, uid, fn() -> Unit { () }, fn(st : Int, resp : String, who : link_ui::Who) -> Unit {
         emit(link_ui::Ev::ChatUndone(cid, link_ui::Undone::Remove(who, st == 0)))
-        emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(resp, link_ui::Notice::NotRemoved)))
+        emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(page, resp, link_ui::Notice::NotRemoved)))
       })
     }
     link_ui::Cmd::LeaveChat(cid) => {
@@ -6863,7 +6859,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
       }
       leave_channel_full(r, cid, fn() -> Unit { () }, fn(st : Int, resp : String) -> Unit {
         emit(link_ui::Ev::ChatUndone(cid, link_ui::Undone::Leave(st == 0)))
-        emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(resp, link_ui::Notice::NotLeft)))
+        emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(page, resp, link_ui::Notice::NotLeft)))
       })
     }
     link_ui::Cmd::GoOn(cid) => {
@@ -6875,13 +6871,13 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
         PendingRoomOp::Remove(uid) => {
           remove_person_full(r, cid, uid, fn() -> Unit { () }, fn(st : Int, resp : String, who : link_ui::Who) -> Unit {
             emit(link_ui::Ev::ChatUndone(cid, link_ui::Undone::Remove(who, st == 0)))
-            emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(resp, link_ui::Notice::NotRemoved)))
+            emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(page, resp, link_ui::Notice::NotRemoved)))
           })
         }
         PendingRoomOp::Leave => {
           leave_channel_full(r, cid, fn() -> Unit { () }, fn(st : Int, resp : String) -> Unit {
             emit(link_ui::Ev::ChatUndone(cid, link_ui::Undone::Leave(st == 0)))
-            emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(resp, link_ui::Notice::NotLeft)))
+            emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(page, resp, link_ui::Notice::NotLeft)))
           })
         }
         PendingRoomOp::None => {
@@ -6906,12 +6902,12 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
               return ()
             }
             commit_roster_change(r, cid, RosterChangeKind::RemoveAi(lid), 0, fn(_next : link_core::RosterState) -> Unit {
-              r.state.takes_back(lid, web_wall_ms())
+              r.state.takes_back(lid, page.now())
               save_state(r)
               emit(link_ui::Ev::LinkDisconnected(cid, lid))
               emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiGone))
             }, fn(_st : Int, resp : String) -> Unit {
-              emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(resp, link_ui::Notice::NotRemoved)))
+              emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(page, resp, link_ui::Notice::NotRemoved)))
             })
           }
           None => {
@@ -6920,14 +6916,14 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
             }
             r.withdrawing_links.push(lid)
             commit_roster_change(r, cid, RosterChangeKind::WithdrawInvite(lid), 0, fn(_next : link_core::RosterState) -> Unit {
-              r.state.takes_back(lid, web_wall_ms())
+              r.state.takes_back(lid, page.now())
               save_state(r)
               remove_withdrawing_link(r, lid)
               emit(link_ui::Ev::LinkDisconnected(cid, lid))
               emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiGone))
             }, fn(_st : Int, resp : String) -> Unit {
               remove_withdrawing_link(r, lid)
-              emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(resp, link_ui::Notice::NotRemoved)))
+              emit(link_ui::Ev::StatusNotice(notice_for_box_too_old(page, resp, link_ui::Notice::NotRemoved)))
             })
           }
         }
@@ -6944,15 +6940,16 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
     link_ui::Cmd::PairStop => pair_of(page).stop()
     link_ui::Cmd::PutOut(id) if !page.active_clear_in_flight => put_out_row(page, id)
     link_ui::Cmd::StartAnew => {
-      rt().state.removed_by = None
-      save_state(rt(), named=true)
+      let first = page.first()
+      first.state.removed_by = None
+      save_state(first, named=true)
     }
     _ => ()
   }
 }
 
 fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
-  let origin = web_origin()
+  let origin = page.origin()
   let r = WebRuntime::{
     page,
     at,
@@ -7034,17 +7031,4 @@ fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
     changes_by: Map::new(),
   }
   r
-}
-
-/// Install both callbacks before asking the browser for its store or invitation.
-pub fn start_browser(emit : (link_ui::Ev) -> Unit, dispatch : (String) -> Unit) -> Unit {
-  if rt_slot.length() != 0 { return () }
-  rt_slot.push(new_self(WebPage::new(emit, dispatch), 0, WebState::empty()))
-  send_browser(link_ui::Cmd::RefreshAll)
-  web_op("store_get", "")
-  web_op("boot_take_hash", "")
-}
-
-pub fn send_browser(cmd : link_ui::Cmd) -> Unit {
-  handle_cmd(cmd)
 }
