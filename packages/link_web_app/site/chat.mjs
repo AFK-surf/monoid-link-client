@@ -322,7 +322,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }
     const item = { channel_id: r.id || "new-chat", req_id: request(), shown_body: text, at_ms: String(Date.now()),
       state: { t: "Sending", a: [], text: "" }, local: true, can_retry: false, can_discard: false };
-    if (alone) item.alone = true;
+    if (alone) Object.assign(item, { alone, to: shownTo.ids });
     if (state.enter) {
       item.state.text = w.sending;
       r.lines.push(composer.value);
@@ -345,10 +345,14 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     item.can_retry = item.can_discard = true;
   }
 
+  // A private message is for the AIs that were on screen at the press.
+  function post({ channel_id, req_id, shown_body, alone, to }) {
+    return alone ? command("TellMyAi", channel_id, req_id, shown_body, to) : command("SendMessage", channel_id, req_id, shown_body);
+  }
+
   function deliver(r, item) {
     item.channel_id = r.id;
-    if (!writable(r) || (item.alone && !recipient(r)) ||
-        !command(item.alone ? "TellMyAi" : "SendMessage", r.id, item.req_id, item.shown_body)) failed(item, w.blocked);
+    if (!writable(r) || (item.alone && !recipient(r)) || !post(item)) failed(item, w.blocked);
   }
 
   function pendingAction({ t, a: [id, key] }, e) {
@@ -358,7 +362,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!item || !(t === "DiscardPendingSend" && item.can_discard || t === "SendAgain" && item.can_retry)) return;
     const retryPrivate = t === "SendAgain" && item.alone;
     if (!samePress(e, r, retryPrivate) || (retryPrivate && !stillShown(r))) return;
-    if (!item.local) command(t, r.id, key);
+    if (retryPrivate) item.to = shownTo.ids;
+    if (!item.local) retryPrivate ? post(item) : command(t, r.id, key);
     else if (t === "DiscardPendingSend") r.unsent.splice(r.unsent.indexOf(item), 1);
     else if (writable(r) && state.mode === "ready") {
       item.state = { t: "Sending", text: "", a: [] };
@@ -1464,15 +1469,16 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function confirmClear() {
-    confirm(w.confirmClear, "", clearDetail, w.clear, () => clear(false));
+    confirm(w.confirmClear, "", clearDetail, w.clear, () => clear(false, !!state.elsewhere));
   }
 
-  function clear(force) {
+  // What the question said of their other devices holds for every retry.
+  function clear(force, elsewhere) {
     if (state.clearing || state.mode !== "ready") return;
-    state.clearing = true;
+    state.clearing = { elsewhere };
     panel(w.clearing);
     byId("dialog-close").disabled = true;
-    if (!command("ClearLocalChats", force)) {
+    if (!command("ClearLocalChats", force, elsewhere)) {
       state.clearing = false;
       byId("dialog-close").disabled = false;
       dismiss();
@@ -1872,14 +1878,16 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         if (z.t === "Stopped") { forgetAI(r, y); r.aiError = z.text; }
         break;
       }
-      case "ClearChatsFailed":
+      case "ClearChatsFailed": {
         if (!state.clearing) return;
+        const { elsewhere } = state.clearing;
         state.clearing = false;
         byId("dialog-close").disabled = false;
         if (ask_again) return confirmClear();
-        panel(w.clearFailed, element("p", clear_text || x), answer(w.retry, () => clear(retry_force), "primary"));
-        if (can_force) body.append(answer(w.force, () => clear(true), "danger"));
+        panel(w.clearFailed, element("p", clear_text || x), answer(w.retry, () => clear(retry_force, elsewhere), "primary"));
+        if (can_force) body.append(answer(w.force, () => clear(true, elsewhere), "danger"));
         break;
+      }
       case "LocalChatsCleared": cleared(); break;
       case "KeptElsewhere": state.elsewhere = x; break;
       case "StatusNotice":

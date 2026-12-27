@@ -283,12 +283,12 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
         window.retry = document.querySelector("#dialog-body .${force ? "danger" : "primary"}");
         click(retry);
       `);
-      assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+      assert.deepEqual(await commands("ClearLocalChats"), [[false, false]]);
       assert.equal(await read("document.activeElement.id"), "dialog-close");
       await enter();
       assert(!await visible("#chat-dialog"));
       await run("retry.click()");
-      assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+      assert.deepEqual(await commands("ClearLocalChats"), [[false, false]]);
       assert.equal(await read("editor.value"), "keep this");
     }
   });
@@ -314,7 +314,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     await tap("#dialog-body .danger", null, 56);
     await event({ ...failure, retry_force: true });
     await tap("#dialog-body .primary");
-    assert.deepEqual(await commands("ClearLocalChats"), [[false], [false], [true], [true]]);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false, false], [false, false], [true, false], [true, false]]);
     await emit("LocalChatsCleared");
     assert.equal(await read("editor.value"), "");
     assert(!await visible("#history"));
@@ -374,18 +374,18 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     assert.match(await detail(), /找不回来/);
     assert.deepEqual(await read('[...document.querySelectorAll(".choices button")].map(b => b.innerText)'), ["清除", "取消"]);
     assert.equal(await read("document.activeElement.textContent"), "取消");
-    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false, true]]);
     await emit("KeptElsewhere", true);
     assert.match(await detail(), /别的设备上的聊天不动/);
     await emit("KeptElsewhere", false);
     assert.match(await detail(), /找不回来/);
     await run(`pressAndClick(document.querySelector(".choices .danger"), again)`);
-    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false, true]]);
     assert.equal(await read("document.activeElement.textContent"), "取消");
     await key("Tab", 9, 8);
     assert.equal(await read("document.activeElement.textContent"), "清除");
     await enter();
-    assert.deepEqual(await commands("ClearLocalChats"), [[false], [false]]);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false, true], [false, false]]);
   });
 
   await t.test("a late warning about the last copy needs a fresh click", async () => {
@@ -403,7 +403,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       };
       press();
     `);
-    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false, true]]);
     // The reply is late, but the next click lands as the warning changes.
     await read("new Promise(resolve => setTimeout(resolve, 1500))");
     await run(`
@@ -411,11 +411,45 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       chat.receive({ t: "ClearChatsFailed", a: ["Only here"], ask_again: true });
       press();
     `);
-    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false, true]]);
     assert.equal(await read("document.activeElement.textContent"), "Cancel");
     await read("new Promise(resolve => setTimeout(resolve, 550))");
     await run("press()");
-    assert.deepEqual(await commands("ClearLocalChats"), [[false], [false]]);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false, true], [false, false]]);
+  });
+
+  await t.test("each retry counts on what the question said of my other devices", async () => {
+    const failure = { t: "ClearChatsFailed", a: ["short"], retry_force: false, can_force: true };
+    const last = async command => assert.deepEqual((await commands("ClearLocalChats")).at(-1), command);
+    for (const force of [false, true]) {
+      // Clear anyway takes the center of Retry. Press off its center.
+      const again = () => force ? tap("#dialog-body .danger", null, 56) : tap("#dialog-body .primary");
+      await mount({ width: 390 });
+      await resume();
+      await emit("KeptElsewhere", true);
+      await tap("#history");
+      await tap("#profile");
+      await tap("#dialog-body .danger");
+      await tap(".choices .danger");
+      await last([false, true]);
+      // The other device let go of them. This page still shows the failure.
+      await event(failure);
+      await emit("KeptElsewhere", false);
+      await again();
+      await last([force, true]);
+      await event({ ...failure, a: ["Only here"], ask_again: true, can_force: false });
+      assert.match(await read("document.querySelector('#dialog-body p').innerText"), /找不回来/);
+      // A copy that is there again by the press is on screen by then, too.
+      await tap(".choices .danger", () => emit("KeptElsewhere", true));
+      assert.equal((await commands("ClearLocalChats")).length, 2);
+      await emit("KeptElsewhere", false);
+      await tap(".choices .danger");
+      await last([false, false]);
+      await event(failure);
+      await emit("KeptElsewhere", true);
+      await again();
+      await last([force, false]);
+    }
   });
 
   await t.test("a warning about the last copy can be cancelled without losing a draft", async () => {
@@ -432,7 +466,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     assert.equal(await read("document.activeElement.textContent"), "Cancel");
     await enter();
     assert(!await visible(".choices"));
-    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false, true]]);
     assert.equal(await read("editor.value"), "keep this");
   });
 });
@@ -481,16 +515,16 @@ test("retrying a private message on the web keeps the original request separate 
     await type("Tuesday");
     await run('editor.setSelectionRange(1, 4, "backward")');
     await tap(retry, () => emit("TakesAsides", "old", ["B"]), null, width === 390);
-    assert.deepEqual(await commands("SendAgain"), []);
+    assert.deepEqual(await commands("TellMyAi"), []);
     await emit("TakesAsides", "old", []);
     assert(await read('document.querySelector(".msg-actions button:last-child").disabled'));
     await emit("TakesAsides", "old", ["L"]);
     await tap(retry);
-    assert.deepEqual(await commands("SendAgain"), [["old", "private"]]);
+    assert.deepEqual(await commands("TellMyAi"), [["old", "private", "Only for my AI", ["L"]]]);
     assert.deepEqual(await read("[editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection]"),
       ["Tuesday", 1, 4, "backward"]);
     assert.deepEqual(await commands("SendMessage"), []);
-    assert.deepEqual(await commands("TellMyAi"), []);
+    assert.deepEqual(await commands("SendAgain"), []);
   }
 });
 
@@ -693,6 +727,42 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
   });
 
+  await t.test("one of two recipients replaced during a press needs a new press, and gets the new pair", async () => {
+    await mount({ width: 390 });
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await resume();
+    for (const id of ["A", "B", "C"]) await emit("HydrateLink", { ...myAI, link_id: id });
+    await emit("TakesAsides", "old", ["A", "B"]);
+    await tap("#audience", null, null, true);
+    await type("for these two");
+    // The change arrives with the release, before the next paint.
+    const press = selector => run(`{
+      const b = document.querySelector("${selector}");
+      const at = { pointerType: "touch", pointerId: 7, isPrimary: true, bubbles: true };
+      b.dispatchEvent(new PointerEvent("pointerdown", at));
+      window.release = () => { b.dispatchEvent(new PointerEvent("pointerup", at)); b.dispatchEvent(new PointerEvent("click", at)); };
+    }`);
+    const replaced = ids => run(`chat.receive({ t: "TakesAsides", a: ["old", ${JSON.stringify(ids)}] }); release()`);
+    await press("#send");
+    await replaced(["A", "C"]);
+    assert.deepEqual(await writes(), []);
+    assert.equal(await read("editor.value"), "for these two");
+    await tap("#send", null, null, true);
+    const [[id, req_id, shown_body, to]] = await commands("TellMyAi");
+    assert.deepEqual([shown_body, to], ["for these two", ["A", "C"]]);
+    await emit("UnsentMessages", [{ channel_id: id, req_id, shown_body, alone: true, at_ms: "500",
+      state: { t: "NotSent", text: "offline" }, can_retry: true, can_discard: true }]);
+    const retry = ".msg-actions button:last-child";
+    await press(retry);
+    await replaced(["B", "C"]);
+    assert.equal((await commands("TellMyAi")).length, 1);
+    await tap(retry, null, null, true);
+    assert.deepEqual((await commands("TellMyAi"))[1], [id, req_id, shown_body, ["B", "C"]]);
+    assert.deepEqual(await commands("SendMessage"), []);
+    assert.deepEqual(await commands("SendAgain"), []);
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+  });
+
   await t.test("holding Space cannot send or retry a private message to a replacement AI", async () => {
     await mount({ width: 1280 });
     await resume();
@@ -713,15 +783,15 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
     assert.deepEqual(await writes(), []);
     assert.equal(await read("editor.value"), "only my AI");
     await space("#send");
-    assert.deepEqual(await writes(), [["old", "only my AI"]]);
-    const req_id = (await commands("TellMyAi"))[0][1];
+    const [[, req_id]] = await commands("TellMyAi");
+    assert.deepEqual(await commands("TellMyAi"), [["old", req_id, "only my AI", ["B"]]]);
     await emit("UnsentMessages", [{ channel_id: "old", req_id, shown_body: "only my AI", alone: true,
       at_ms: "500", state: { t: "NotSent", text: "offline" }, can_retry: true, can_discard: true }]);
     const retry = ".msg-actions button:last-child";
     await space(retry, () => emit("TakesAsides", "old", ["L"]));
-    assert.deepEqual(await commands("SendAgain"), []);
+    assert.equal((await commands("TellMyAi")).length, 1);
     await space(retry);
-    assert.deepEqual(await commands("SendAgain"), [["old", req_id]]);
+    assert.deepEqual((await commands("TellMyAi")).slice(1), [["old", req_id, "only my AI", ["L"]]]);
     await tap("#audience");
     await tap("#ime");
     await type("shared");
@@ -734,7 +804,7 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
       await run('editor.value = "on a new device"; editor.dispatchEvent(new Event("input"))');
     });
     assert.deepEqual(await commands("StartAnew"), []);
-    assert.deepEqual(await writes(), [["old", "only my AI"]]);
+    assert.equal((await commands("TellMyAi")).length, 2);
     assert.equal(await read("editor.value"), "on a new device");
   });
 
@@ -872,13 +942,14 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
     const retry = ".msg-actions button:last-child";
     await restore("first");
     await tap(retry, () => emit("TakesAsides", "old", ["B"]), null, true);
-    assert.deepEqual(await commands("SendAgain"), []);
+    assert.deepEqual(await commands("TellMyAi"), []);
     await tap(retry, () => restore("second"), null, true);
-    assert.deepEqual(await commands("SendAgain"), []);
+    assert.deepEqual(await commands("TellMyAi"), []);
     await run('chat.receive({t:"TakesAsides",a:["old",["L"]]});document.querySelector(".msg-actions button:last-child").click()');
-    assert.deepEqual(await commands("SendAgain"), []);
+    assert.deepEqual(await commands("TellMyAi"), []);
     await tap(retry, null, null, true);
-    assert.deepEqual(await commands("SendAgain"), [["old", "second"]]);
+    assert.deepEqual(await commands("TellMyAi"), [["old", "second", "personal", ["L"]]]);
+    assert.deepEqual(await commands("SendAgain"), []);
     assert.deepEqual(await commands("SendMessage"), []);
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
   });
@@ -891,7 +962,8 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
     await tap("#audience");
     await type("only my AI");
     await enter();
-    const [[id, req, body]] = await commands("TellMyAi");
+    const [[id, req, body, first]] = await commands("TellMyAi");
+    assert.deepEqual(first, ["L"]);
     await emit("MessageSendResult", req, id, false, false, "offline");
     const retry = ".msg-actions button:last-child";
     // Before the device reports its outbox, a retry uses the original
@@ -900,7 +972,7 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
     await tap(retry, () => emit("TakesAsides", id, ["B"]), null, true);
     assert.deepEqual(await writes(), [[id, body]]);
     await tap(retry, null, null, true);
-    assert.deepEqual(await commands("TellMyAi"), [[id, req, body], [id, req, body]]);
+    assert.deepEqual(await commands("TellMyAi"), [[id, req, body, ["L"]], [id, req, body, ["B"]]]);
     assert.deepEqual(await commands("SendMessage"), []);
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
   });
@@ -929,7 +1001,9 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
     await emit("TakesAsides", id, ["B"]);
     assert.equal(await read('document.querySelector(".msg-status").innerText'), "offline");
     await tap(retry);
-    assert.deepEqual(await commands("SendAgain"), [[id, req_id]]);
+    assert.deepEqual((await commands("TellMyAi")).map(a => a[3]), [["L"], ["L"], ["B"]]);
+    assert.deepEqual((await commands("TellMyAi")).at(-1), [id, req_id, shown_body, ["B"]]);
+    assert.deepEqual(await commands("SendAgain"), []);
     await tap(".msg-actions button");
     assert.deepEqual(await commands("DiscardPendingSend"), [[id, req_id]]);
     await emit("MessageSendResult", req_id, id, true, false, "");

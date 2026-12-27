@@ -5995,12 +5995,12 @@ fn my_words(r : WebRuntime, text : String) -> link_core::StructuredMessage {
   }
 }
 
-/// The same for those of `ids` alone that are still in the chat, as it is sealed (`words_alone`).
+/// The same for those of my AIs alone that `ids` are, as it is sealed (`words_alone`).
 fn my_words_alone(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState, text : String, ids : Array[String]) -> Result[String, String] {
   let devices = match chain_of(r) { Some(chain) => link_core::devices_for_aside(chain); None => [] }
   let to = told_alone(r.state, ch, rs, ais_of(r, ch, rs), ids, devices, r.page.now())
   if to.length() == 0 {
-    return Err("none of them is there")
+    return Err("not all of them are there")
   }
   let random = r.page.random(link_core::aside_random_len(to.length()))?
   let words = words_alone(r.state, ch.channel_id, my_words(r, text), to, random)
@@ -6341,41 +6341,36 @@ fn process_one_unsent(
   seal_and_post_unsent(r, cid, req_id, u.body, u.client_msg_id, by_itself, retries_left, false)
 }
 
-/// `alone`: for my AIs alone, as the page was told last which of them can be told so (`Ev::TakesAsides`). It is for those,
-/// whoever comes in till it is out, and for those shown then where the person sends it once more (`is_for_those_now`).
-fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String, alone~ : Bool = false) -> Unit {
+/// `to`: for those of my AIs alone, and for them whoever comes in till it is out (`Cmd::TellMyAi`).
+fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String, to~ : Option[Array[String]] = None) -> Unit {
+  let alone = to is Some(_)
+  let alone_to = to.unwrap_or([])
   // (kept as it is sealed: `words_alone`)
   let text = if alone { link_core::clean_message_text(text) } else { text }
-  let alone_to = if alone { r.takes_asides.get(cid).unwrap_or([]) } else { [] }
+  let is_not_sent = fn(why : link_ui::Notice) -> Unit { (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, why)) }
   if text.trim().to_string() == "" || cid == "" || req_id == "" {
-    (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::NotSent(link_ui::Why::Again)))
-    return ()
+    return is_not_sent(link_ui::Notice::NotSent(link_ui::Why::Again))
   }
   if is_local_device_revoked(r.state) {
-    (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::DeviceUnknown))
-    return ()
+    return is_not_sent(link_ui::Notice::DeviceUnknown)
+  }
+  // (nor is it kept: whoever sends it once more is shown first whom it is for)
+  if alone && !can_tell_alone(r, cid, alone_to) {
+    return is_not_sent(link_ui::Notice::NotSent(link_ui::Why::Again))
   }
   match r.state.find_unsent(cid, req_id) {
     Some(existing) => {
       if existing.body != text || existing.alone != alone {
-        (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::NotSent(link_ui::Why::Again)))
-        return ()
+        return is_not_sent(link_ui::Notice::NotSent(link_ui::Why::Again))
       }
-      existing.is_for_those_now(alone_to)
-      if existing.state_wire != "waits_for_peer" || takes_words_now(r, cid) {
-        mark_manual_send(r, cid, req_id)
-        kick_send_drain(r)
-      }
-      return ()
+      existing.alone_to = alone_to
+      return send_again(r, existing)
     }
     None => ()
   }
   let client_msg_id = match new_uuid_v4(r.page.randoms()) {
     Ok(u) => u
-    Err(_) => {
-      (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::Failed(link_ui::Why::Again)))
-      return ()
-    }
+    Err(_) => return is_not_sent(link_ui::Notice::Failed(link_ui::Why::Again))
   }
   let waits_peer = !takes_words_now(r, cid)
   let init_state = if waits_peer { "waits_for_peer" } else { "sending" }
@@ -6385,6 +6380,32 @@ fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String,
   emit_unsent_messages(r)
   if !waits_peer {
     mark_manual_send(r, cid, req_id)
+    kick_send_drain(r)
+  }
+}
+
+/// Whether each of `to` is an AI of mine that can be told something alone in the chat `cid` now. Where the time of one ran out
+/// since the page was told, it is told first.
+fn can_tell_alone(r : WebRuntime, cid : String, to : Array[String]) -> Bool {
+  ais_run_out(r)
+  let now = r.takes_asides.get(cid).unwrap_or([])
+  for id in to { if !has_str(now, id) { return false } }
+  to.length() > 0
+}
+
+/// The person sends once more what is kept as `u`. (What waits for somebody to come in goes by itself then.)
+fn send_again(r : WebRuntime, u : StoredUnsent) -> Unit {
+  let goes = u.state_wire != "waits_for_peer" || takes_words_now(r, u.channel_id)
+  if goes {
+    u.at_ms = r.page.now()
+    u.state_wire = "sending"
+    u.why_code = ""
+  }
+  r.state.upsert_unsent(u)
+  save_state(r)
+  emit_unsent_messages(r)
+  if goes {
+    mark_manual_send(r, u.channel_id, u.req_id)
     kick_send_drain(r)
   }
 }
@@ -6776,10 +6797,10 @@ fn handle_cmd(page : WebPage, cmd : link_ui::Cmd) -> Unit {
       }, failed)
     }
     // (not in the middle of it, or the chats would be on neither of the two)
-    link_ui::Cmd::ClearLocalChats(_) if page.pair is Some(p) && p.moves() => {
+    link_ui::Cmd::ClearLocalChats(_, _) if page.pair is Some(p) && p.moves() => {
       emit(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsNotListed(link_ui::Why::Again)))
     }
-    link_ui::Cmd::ClearLocalChats(force) => if force { clear_state_and_reset(page) } else { clear_everybody(page) }
+    link_ui::Cmd::ClearLocalChats(force, elsewhere) => clear_everybody(page, force, elsewhere)
     // (whichever link was waited for before these two: it is another one they want now)
     link_ui::Cmd::PreviewLink(id, link) => {
       r.link_again = None
@@ -6804,23 +6825,10 @@ fn handle_cmd(page : WebPage, cmd : link_ui::Cmd) -> Unit {
     link_ui::Cmd::GaveOut(what) => gave_out(r, what)
     link_ui::Cmd::ChatUp(cid) => chat_is_up(page, cid)
     link_ui::Cmd::SendMessage(cid, req_id, body) => do_send_message(r, cid, req_id, body)
-    link_ui::Cmd::TellMyAi(cid, req_id, body) => do_send_message(r, cid, req_id, body, alone=true)
+    link_ui::Cmd::TellMyAi(cid, req_id, body, to) => do_send_message(r, cid, req_id, body, to=Some(to.to_array()))
     link_ui::Cmd::SendAgain(cid, req_id) => {
       match r.state.find_unsent(cid, req_id) {
-        Some(u) => {
-          if u.state_wire == "waits_for_peer" && !takes_words_now(r, cid) {
-            return ()
-          }
-          u.at_ms = page.now()
-          u.state_wire = "sending"
-          u.why_code = ""
-          u.is_for_those_now(r.takes_asides.get(cid).unwrap_or([]))
-          r.state.upsert_unsent(u)
-          save_state(r)
-          emit_unsent_messages(r)
-          mark_manual_send(r, cid, req_id)
-          kick_send_drain(r)
-        }
+        Some(u) => send_again(r, u)
         None => emit_unsent_messages(r)
       }
     }
