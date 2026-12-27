@@ -409,6 +409,11 @@ function event(m) {
     (m.note && m.note.t !== "Said");
 }
 
+// A failed or paused send still needs its explanation and controls in the transcript.
+export function sending(m) {
+  return m.state.t === "Sending" && !m.can_retry && !m.can_discard;
+}
+
 function keyOf(m) {
   return m.req_id != null ? "pending:" + m.req_id : m.seq + ":" + (m.row ?? "0");
 }
@@ -518,7 +523,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     root.replaceChildren(board);
     let state, source, frame, picked, target, dialog, both, folded, split, wide, dirty, tap;
     const arrivals = new Set();
-    let sent = 0, hasAI = false, last = 0, told = 0;
+    let sent = 0, rightSent = 0, hasAI = false, last = 0, told = 0;
     const opened = Date.now();
     const zone = new Date().getTimezoneOffset() * 60000;
     const day = ms => Math.floor((ms - zone) / 86400000);
@@ -669,13 +674,13 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       }
       const selected = picked === key;
       const pending = m.req_id != null;
-      const mark = split && !pending && !m.agent && !event(m) && m.seq !== "0";
+      const mark = split && (pending ? sides[1].lane.index.has(key) : spoken(m));
       // The waiting hint belongs only under the last outgoing message.
       const waiting = pending && !state.ended && m.state.t === "WaitsForPeer" &&
         (state.hasAgents || m !== state.unsent.at(-1));
       const blocked = pending && m.alone && !state.canTell;
-      const style = pending ? (blocked && !state.ended ? "blocked" : waiting ? "waiting" : state.ended) :
-        mark ? (selected ? "open" : "mark") : selected ? "picked" : "";
+      const style = mark ? (selected ? "open" : "mark") :
+        pending ? (blocked && !state.ended ? "blocked" : waiting ? "waiting" : state.ended) : selected ? "picked" : "";
       if (unchanged(old, row, style)) return old;
       const node = slot(row, style, event(m) ? "msg-note" : m.agent ? "msg-agent" : "msg-human");
       if (!mark && arrivals.has(key)) node.classList.add("msg-new");
@@ -707,6 +712,10 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
           tag.setAttribute("aria-label", speaker + "  " + m.shown_body);
           tag.setAttribute("aria-expanded", "false");
           tag.append(glyph("minus"), el("span", "", m.alone ? w.me + " · " + w.asideMark : author));
+          if (pending) {
+            tag.setAttribute("aria-description", w.sending);
+            tag.append(el("span", "msg-sending", m.state.text || w.sending));
+          }
           node.append(tag);
         } else if (mark) {
           remark(node, m, (m.alone ? w.onlyAI : author) + "  " + m.shown_body, true, () => {
@@ -714,7 +723,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
             schedule();
           });
         } else node.append(bubble(m.shown_body));
-        if (pending) delivery(node, id, m, state.ended, waiting, blocked);
+        if (pending && (!mark || selected)) delivery(node, id, m, state.ended, waiting, blocked);
         node.classList.toggle("msg-picked", selected);
       }
       return node;
@@ -722,19 +731,23 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
 
     function comment(row, old, combined) {
       const active = picked === row.key;
-      if (unchanged(old, row, combined)) {
+      // Neither the timestamp nor the delivery hint is drawn on the
+      // side. Keep its selection and focus when the outbox echoes a send.
+      const m = row.message, was = old?.message;
+      if (was && m.mine === was.mine && m.author === was.author &&
+          m.alone === was.alone && m.shown_body === was.shown_body) {
         if (old.firstChild.getAttribute("aria-pressed") !== String(active)) {
           old.firstChild.setAttribute("aria-pressed", String(active));
         }
         return old;
       }
-      const m = row.message;
       const node = slot(row, combined, "msg-human");
       const jump = w.locate;
       const speaker = m.alone ? w.onlyAI : m.author;
       if (combined || m.alone) node.append(el("span", "msg-author", speaker));
       remark(node, m, speaker + "  " + m.shown_body + "  " + jump, active,
         () => seek(row.key), m.mine ? "left" : "right");
+      if (m.req_id != null) node.firstChild.setAttribute("aria-description", w.sending);
       return node;
     }
 
@@ -832,6 +845,9 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         tail = newest = null;
       }
       through = boundary;
+      // Like the center, the right side has a temporary tail. Replace it
+      // before appending confirmed remarks, without revisiting the history.
+      sides[1]?.lane.truncate(rightSent);
       if (reset) {
         received.length = 0;
         if (both) rebuild(both);
@@ -899,7 +915,20 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       }
       sent = main.rows.length;
       if (status && !tail) addSummary();
-      for (const u of unsent) main.push(keyOf(u), u);
+      const right = sides[1]?.lane;
+      rightSent = right?.rows.length ?? 0;
+      // Render its marker and time in the same place as on delivery. A
+      // pending timestamp must not affect the next confirmed message.
+      const lastSent = last, lastShown = told;
+      for (const u of unsent) {
+        if (wide && !state.ended && sending(u)) {
+          const m = { ...u, author: state.me, mine: true, agent: false, sent_at_ms: u.at_ms };
+          append(m);
+          right.push(keyOf(m), m);
+        } else main.push(keyOf(u), u);
+      }
+      last = lastSent;
+      told = lastShown;
       // Only a live part of the window, never a message, history entry or jump target.
       for (const { link, author } of state.working ?? []) {
         main.push("working:" + link.link_id, { working: true, link, author });

@@ -1,4 +1,4 @@
-import { mountMessages, showAgentName, speechBubble } from "./messages.mjs";
+import { mountMessages, sending, showAgentName, speechBubble } from "./messages.mjs";
 import { chatWords } from "./chat-words.mjs";
 import { trackClicks } from "./confirmation.mjs";
 import { canFold, ended, listText, liveLinks, named, peerName, putMessage, room, roomName, setStatus, updateUnsent, waiting, writable } from "./rooms.mjs";
@@ -625,7 +625,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (state.arrival && (!links.some(l => l.link_id === state.arrival) ||
         r.aiNow.get(state.arrival) === "Away" || disconnected())) tell("");
     const peer = state.enter ? state.from.name || w.peer : peerName(r, w);
-    const dual = r.agents > 0 && r.humans > 0 && !waiting(r);
+    const dual = r.agents > 0 && !waiting(r) && (r.humans > 0 || (wide.matches && !ended(r) && r.unsent.some(sending)));
     const canSplit = dual && wide.matches;
     const on = online(r);
     const open = writable(r);
