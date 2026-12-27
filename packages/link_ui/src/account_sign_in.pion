@@ -1,0 +1,184 @@
+// The account belongs to the standalone app. All transitions, including a
+// device learning that another device signed in, come from the worker.
+import "link_model" as model
+import "mobile_tokens"
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+/// None until signed in. Once signed in, keep the last answer about
+/// missing chats while the browser is away and the other devices ring.
+fn afk_account(cur : model::UiSnapshot, last : Option[Bool]) -> Option[Bool] {
+  match cur.sign_in {
+    Some(.In(missing)) => Some(missing)
+    Some(.Going) | Some(.Back) | Some(.Rings(_)) => last
+    Some(.Failed(_, true)) => Some(last == Some(true))
+    _ => None
+  }
+}
+
+fn Page::home_sign_in(self : Page) -> Option[model::SignInNow] {
+  let cur = self.now()
+  if cur.sign_in is Some(.In(false)) || pair_step(cur) is Some(.Rung(_, _)) { return None }
+  if self.afk_in.v is Some(_) && cur.onboarding.channels.length() > 0 && !(cur.sign_in is Some(.Failed(_, _))) { return None }
+  cur.sign_in
+}
+
+fn afk_start(page : Page, at : view::View, sign : model::SignInNow) -> () -> Unit {
+  let sent = signals::ref_new(false)
+  fn() {
+    after_device_updates(at, fn() {
+      if sent.v || page.told.v.sign_in != Some(sign) { return () }
+      if pair_step(page.told.v) is Some(.Rung(_, _)) { return () }
+      sent.v = true
+      let _ = ui::after(at, ui::double_click_ms, fn() { sent.v = false })
+      (page.does.v)(model::Cmd::SignIn)
+    })
+  }
+}
+
+/// The surrounding example or dialog is centred. Give each change in height
+/// one continuous motion, even when two steps arrive very close together.
+fn account_frame[K : Eq](frame : view::View, which : () -> K, banner~ : Bool = false) -> () -> K {
+  frame.fills_across(true).shrink(0.0)
+  let step = signals::signal(signals::untracked(which))
+  frame.reacts(which, fn(next) {
+    view::transition(fn() {
+      let _ = if banner { frame.resizes(spec=(turn_in_ms + turn_out_ms, eased)) } else { frame.resizes() }
+      step.set(next)
+    }, within=frame)
+  }, at_start=false)
+  fn() { step.get() }
+}
+
+fn account_steps[K : Eq](parent : view::View, which : () -> K, build : (view::View, K) -> Unit, resize~ : Bool = true, contents~ : Bool = false) -> Unit {
+  if !resize { parent.switch_by(which, build, contents~); return () }
+  let _ = parent.box(fn(frame : view::View) {
+    frame.switch_by(account_frame(frame, which), build, contents~)
+  })
+}
+
+/// On a phone the two optional ways in belong together, away from the words
+/// of the example. Fall back to one action per line as the labels grow.
+fn afk_home_links(parent : view::View, page : Page, paste : () -> Unit) -> Unit {
+  account_steps(parent, fn() { page.home_sign_in() }, fn(at : view::View, state) {
+    at.fills_across(true).shrink(0.0).margin((0.0, mobile_tokens::sp_20, 0.0, 0.0))
+    let _ = at.box(fn(row : view::View) {
+      row.fills_across(true).shrink(0.0)
+      // Keep each 44 pt hit area in the layout when the actions stack.
+      let _ = mobile_ui::Button(row, label=say_open_link, kind=mobile_ui::ButtonKind::Text, style=beside_look(),
+        size=mobile_ui::ButtonSize::S, fill=state is None, on_press=paste).margin((0.0, 0.0, 0.0, 0.0))
+      guard state is Some(sign) else { return () }
+      let label = match sign {
+        .Failed(_, _) => say_try_again
+        _ => match page.afk_in.v { Some(true) => afk_bring; Some(false) => say_try_again; None => afk_login }
+      }
+      let busy = sign is .Back || sign is .Rings(_)
+      let across = fn() {
+        let size = mobile_tokens::style_size_of(row, mobile_tokens::TextStyle::Subheadline)
+        let labels = ui::measure_text_width(label(), size, weight=500) + ui::measure_text_width(say_open_link(), size, weight=500)
+        labels + 80.0 <= row.window_w() && mobile_tokens::type_scale_of(row) <= 1.2
+      }
+      row.row(view::Live::By(across)).lines_up(view::Along::Middle).lies_along(view::Lies::Middle)
+        .gap(view::Live::By(fn() { if across() { 12.0 } else { 0.0 } }))
+      let _ = mobile_ui::Button(row, label~, kind=mobile_ui::ButtonKind::Text, style=beside_look(),
+        size=mobile_ui::ButtonSize::S, loading=fn() { busy },
+        said_by=fn() { if busy && page.afk_in.v is None { model::say_signing_in(lang()) } else { label() } },
+        on_press=afk_start(page, row, sign)).margin((0.0, 0.0, 0.0, 0.0))
+    })
+    // Keep retry beside the other action as the error clears.
+    if state is Some(.Failed(why, _)) { pair_line(at, false, fn() { afk_error(why) }) }
+  })
+}
+
+fn afk_action(slot : view::View, desk : Bool, page : Page, sign : model::SignInNow, home~ : Bool) -> Unit {
+  let _ = slot.box(fn(at : view::View) {
+    at.fills_across(true).shrink(0.0).gap(8.0)
+    if home {
+      at.margin((0.0, 24.0, 0.0, 0.0))
+      side_rule(at, true, 0.0)
+    } else {
+      at.margin((0.0, 0.0, 0.0, 12.0))
+    }
+    let signed = page.afk_in.v is Some(_)
+    if !home && signed {
+      pair_line(at, desk, fn() { tr("已登录 AFK", "已登入 AFK", "Signed in to AFK", "AFK にログイン済み", "AFK에 로그인됨") })
+    }
+    let busy = sign is .Back || sign is .Rings(_)
+    let label = match sign {
+      .Failed(_, _) => say_try_again
+      .In(false) => return ()
+      _ if page.afk_in.v == Some(true) => {
+        if !home { pair_line(at, desk, afk_missing) }
+        if busy { fn() { afk_bring() + "…" } } else { afk_bring }
+      }
+      // A second sign-in can fail with the original account still in place.
+      // A retry can return from the browser without a reply, too.
+      .Going if signed => say_try_again
+      .Back | .Rings(_) => fn() { model::say_signing_in(lang()) }
+      _ => afk_login
+    }
+    way_button(at, desk, label, false, busy, afk_start(page, at, sign), 44.0)
+    if sign is .Failed(why, _) { pair_line(at, desk, fn() { afk_error(why) }) }
+  })
+}
+
+fn afk_request(at : view::View, desk : Bool, page : Page, ask : model::PairNow) -> Unit {
+  guard ask is .Rung(digits, phone) && pair_number(digits) else { return () }
+  pair_line(at, desk, fn() { by_sentence(afk_check(phone)) }, main=true)
+  pair_digits(at, desk, digits)
+  pair_line(at, desk, fn() {
+    tr("两边都点「是」，聊天就会合到一起。", "兩邊都點「是」，聊天就會合在一起。", "Choosing Yes on both devices combines their chats.",
+      "両方で「はい」を押すと、チャットが一緒になります。", "양쪽에서 ‘예’를 누르면 대화가 합쳐져요.")
+  })
+  pair_answers(at, desk, page, ask)
+}
+
+/// Asking here leaves the field, its selection and the keyboard alone. With
+/// less space, showing the number takes an explicit press.
+fn short_request(at : view::View) -> Bool {
+  at.keyboard_inset() > 0.0 || at.window_h() < 676.0 || ui::font_scale() > 1.2
+}
+
+fn afk_ring(parent : view::View, desk : Bool, flow : LinkFlow, inset~ : Bool = false) -> Unit {
+  let page = flow.page
+  let request = fn() -> Option[(model::PairNow, Bool)] {
+    let cur = page.now()
+    guard pair_step(cur) is Some(.Rung(digits, phone)) else { return None }
+    let sheet = flow.sheet.get()
+    if sheet == ActiveSheet::PairDevices || sheet == ActiveSheet::MyDevices { return None }
+    Some((model::PairNow::Rung(digits, phone), short_request(parent)))
+  }
+  let _ = parent.box(fn(frame : view::View) {
+    let now = account_frame(frame, request, banner=true)
+    let visible = fn() { now() is Some(_) }
+    frame.show(visible, fn(at : view::View) {
+      // Fade as the space closes. A changed number must replace the
+      // previous one at once, including while the first is leaving.
+      at.fills_across(true).shrink(0.0).points(view::Live::By(fn() { !at.leaving() }))
+        .alpha(view::Live::By(fn() {
+          if !at.leaving() { 1.0 }
+          else if page.now().pair is Some(.Off) { 1.0 - at.going() }
+          else { 0.0 }
+        }))
+      at.switch_by(while_it(fn() { !at.leaving() && visible() }, now), fn(entry : view::View, step) {
+        guard step is Some((ask, compact)) else { return () }
+        centred(entry, solo_width, fn(card : view::View) {
+          let side = if inset { 0.0 } else { 16.0 }
+          card.gap(8.0).padding((side, 8.0, side, 8.0))
+          if compact {
+            way_button(card, desk, afk_notify, false, false, fn() {
+              after_device_updates(card, fn() {
+                if pair_step(page.told.v) == Some(ask) { (flow.open)(ActiveSheet::PairDevices) }
+              })
+            }, 44.0)
+          } else {
+            afk_request(card, desk, page, ask)
+          }
+          side_rule(card, desk, 0.0)
+        })
+      }, contents=true)
+    }, leave=turn_out_ms, pop_leave=true, at_once=true)
+  })
+}

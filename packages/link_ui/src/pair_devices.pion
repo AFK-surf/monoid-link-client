@@ -12,19 +12,31 @@ fn pair_step(cur : model::UiSnapshot) -> Option[model::PairNow] {
   if before_chats(cur) is Some(_) { return None }
   match cur.pair {
     Some(.Moving(gives, _, _)) => Some(model::PairNow::Moving(gives, 0, 0))
+    Some(.Rung(digits, _)) if cur.sign_in is None || !pair_number(digits) => None
     now => now
   }
 }
 
-fn LinkFlow::follow_pair(self : LinkFlow, root : view::View) -> Unit {
+fn LinkFlow::follow_pair(self : LinkFlow, root : view::View, notice : signals::Signal[String]) -> Unit {
+  let finished = signals::ref_new("")
   let up = fn() { self.sheet.untracked() == ActiveSheet::PairDevices }
   root.reacts(fn() { pair_step(self.page.now()) }, fn(step) {
+    self.page.pair_answered.set(false)
+    // A second device need not wait for the first one's Done to go away.
+    if step is Some(.Rung(_, _)) && finished.v != "" && notice.untracked() == finished.v { (self.say)("") }
+    finished.v = ""
     match step {
       None | Some(.Off) => if up() { (self.close)() }
       Some(.Done(gives, phone)) => if up() {
         (self.close)()
-        (self.say)(pair_done(gives, phone))
+        finished.v = pair_done(gives, phone)
+        (self.say)(finished.v)
       }
+      // A call on this device is part of the current page until I act on it.
+      Some(.Rung(_, _)) => ()
+      // A scan can finish while the code sheet is going down after a tap
+      // outside it or a drag. A fresh question owns its own dismissal.
+      Some(.Ask(_, _)) => (self.open)(ActiveSheet::PairDevices)
       Some(_) => if !up() { (self.open)(ActiveSheet::PairDevices) }
     }
   })
@@ -35,25 +47,55 @@ fn LinkFlow::follow_pair(self : LinkFlow, root : view::View) -> Unit {
     was_up.v = here
     if leaving {
       match pair_step(self.page.told.v) {
-        None | Some(.Off) | Some(.Done(_, _)) => ()
+        None | Some(.Off) | Some(.Done(_, _)) | Some(.Rung(_, _)) => ()
         Some(_) => self.worker.send(model::Cmd::PairStop)
       }
     }
   })
 }
 
+/// A new number or a different account may already be queued on release.
+/// Worker.bind takes those events before the tree runs timers for that
+/// frame. An action that belonged to a vanished view is cancelled with it.
+fn after_device_updates(at : view::View, act : () -> Unit) -> Unit {
+  let _ = ui::after(at, 0.0, act)
+}
+
+/// Back, Escape and Close belong to the step visible at the time.
+fn close_pair_step(at : view::View, flow : LinkFlow, shown : Option[model::PairNow], close : () -> Unit) -> Unit {
+  after_device_updates(at, fn() {
+    if flow.sheet.untracked() == ActiveSheet::PairDevices && pair_step(flow.page.told.v) == shown { close() }
+  })
+}
+
+/// A sheet can stay open while a code turns into a question. Give its
+/// close button the same lifetime as the question it would turn down.
+fn sheet_close_button(parent : view::View, flow : LinkFlow, close : () -> Unit, draw : (view::View, () -> Unit) -> Unit) -> Unit {
+  let step = fn() -> Option[model::PairNow] {
+    if flow.sheet.get() == ActiveSheet::PairDevices { pair_step(flow.page.now()) } else { None }
+  }
+  parent.switch_by(step, fn(slot : view::View, shown) {
+    if shown is None { draw(slot, close); return () }
+    draw(slot, fn() { close_pair_step(slot, flow, shown, close) })
+  }, contents=true)
+}
+
 fn pair_start(parent : view::View, desk : Bool, page : Page, label : () -> String) -> Unit {
+  let current = pair_step(page.shown.v)
   let sent = signals::ref_new(false)
   way_button(parent, desk, label, true, false, fn() {
-    if !parent.alive() || sent.v { return () }
-    match pair_step(page.told.v) {
-      Some(.Off) | Some(.Done(_, _)) | Some(.Failed(_)) => {
-        sent.v = true
-        let _ = ui::after(parent, ui::double_click_ms, fn() { sent.v = false })
-        (page.does.v)(model::Cmd::PairShow)
+    after_device_updates(parent, fn() {
+      let cur = page.told.v
+      if sent.v || pair_step(cur) != current { return () }
+      match current {
+        Some(.Off) | Some(.Done(_, _)) | Some(.Failed(_)) => ()
+        Some(.Code(_)) if cur.sign_in is Some(.Rings(false)) => ()
+        _ => return ()
       }
-      _ => ()
-    }
+      sent.v = true
+      let _ = ui::after(parent, ui::double_click_ms, fn() { sent.v = false })
+      (page.does.v)(model::Cmd::PairShow)
+    })
   }, 44.0)
 }
 
@@ -75,38 +117,55 @@ fn pair_number(digits : String) -> Bool {
 }
 
 fn pair_answers(at : view::View, desk : Bool, page : Page, ask : model::PairNow) -> Unit {
+  // A press belongs to the number on this card, including the space.
+  let (digits, incoming) = match ask {
+    .Ask(n, _) => (n, false)
+    .Rung(n, _) => (n, true)
+    _ => return ()
+  }
   let ready = signals::signal(false)
   let _ = ui::after(at, ui::double_click_ms, fn() { ready.set(true) })
-  let off = fn() { !ready.get() }
+  let off = fn() { !ready.get() || page.pair_answered.get() }
   let answer = fn(cmd : model::Cmd) {
-    if !at.alive() || !ready.untracked() || pair_step(page.told.v) != Some(ask) { return () }
-    ready.set(false)
-    (page.does.v)(cmd)
+    after_device_updates(at, fn() {
+      if signals::untracked(off) || pair_step(page.told.v) != Some(ask) { return () }
+      page.pair_answered.set(true)
+      (page.does.v)(cmd)
+    })
   }
-  // (to the digits that are up here, whatever is asked by the time it gets there)
-  let yes = fn() { match ask { model::PairNow::Ask(digits, _) | model::PairNow::Rung(digits, _) => answer(model::Cmd::PairYes(digits)); _ => () } }
+  let decline = if incoming { afk_no } else { pair_no }
+  let quiet = fn() { answer(model::Cmd::RingsOff) }
+  let yes = fn() { answer(model::Cmd::PairYes(digits)) }
   let no = fn() { answer(model::Cmd::PairNo) }
   if desk {
     dialog_ends(at, fn(ft : view::View) {
-      let _ = desktop_ui::Button(ft, label=pair_no, kind=desktop_ui::ButtonKind::Outline, disabled=off, on_press=no)
+      if incoming {
+        let _ = desktop_ui::Button(ft, label=afk_quiet, kind=desktop_ui::ButtonKind::Ghost, disabled=off, on_press=quiet)
+      }
+      let _ = desktop_ui::Button(ft, label=decline, kind=desktop_ui::ButtonKind::Outline, disabled=off, on_press=no)
       let _ = desktop_ui::Button(ft, label=pair_yes, kind=desktop_ui::ButtonKind::Ink, disabled=off, on_press=yes)
     })
   } else {
     let _ = mobile_ui::Button(at, label=pair_yes, kind=mobile_ui::ButtonKind::Ink, size=mobile_ui::ButtonSize::L,
       disabled=off, fill=true, on_press=yes)
-    let _ = mobile_ui::Button(at, label=pair_no, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::L,
+    let _ = mobile_ui::Button(at, label=decline, kind=mobile_ui::ButtonKind::Secondary, size=mobile_ui::ButtonSize::L,
       disabled=off, fill=true, on_press=no)
+    if incoming {
+      let _ = mobile_ui::Button(at, label=afk_quiet, kind=mobile_ui::ButtonKind::Text, style=beside_look(),
+        size=mobile_ui::ButtonSize::M, disabled=off, fill=true, on_press=quiet).min_height(44.0)
+    }
   }
 }
 
 fn pair_progress(at : view::View, desk : Bool, page : Page, gives : Bool) -> Unit {
   let label = fn() { pair_moving(gives) }
   pair_line(at, desk, label, main=true)
-  at.switch_by(fn() { page.now().pair is Some(.Moving(_, _, all)) && all > 0 }, fn(box : view::View, known : Bool) {
+  let progress = while_it(fn() { page.now().pair is Some(.Moving(_, _, _)) }, fn() { page.now().pair })
+  at.switch_by(fn() { progress() is Some(.Moving(_, _, all)) && all > 0 }, fn(box : view::View, known : Bool) {
     box.fills_across(true).lines_up(view::Along::Middle)
     if known {
       let value = fn() -> Double {
-        match page.now().pair {
+        match progress() {
           Some(.Moving(_, done, all)) if all > 0 => done.to_double() / all.to_double()
           _ => 0.0
         }
@@ -122,15 +181,15 @@ fn pair_progress(at : view::View, desk : Bool, page : Page, gives : Bool) -> Uni
 
 /// A short window must show the entire code, including its white margin.
 /// Put the instructions beside it in landscape and below it on a narrow phone.
-fn pair_code(parent : view::View, desk : Bool, link : String) -> Unit {
+fn pair_code(parent : view::View, desk : Bool, link : String, backup~ : Bool = false) -> Unit {
   parent.switch_by(fn() {
     let short = parent.window_h() < 475.0
     (short, short && parent.window_w() >= 400.0, parent.window_h() < 365.0)
   }, fn(box : view::View, layout) {
     let (short, across, low) = layout
     box.fills_across(true).shrink(0.0).gap(14.0).row(across)
-    let title = fn() { pair_scan_here(desk) }
-    if !short { pair_line(box, desk, title, main=true) }
+    let title = fn() { if backup { afk_scan() } else { pair_scan_here(desk) } }
+    if !short { pair_line(box, desk, title, main=!backup) }
     let size = if low { 112.0 } else if short { 154.0 } else if desk { 204.0 } else { 196.0 }
     let _ = box.box(fn(centre : view::View) {
       centre.fills_across(!across).center().shrink(0.0)
@@ -139,31 +198,71 @@ fn pair_code(parent : view::View, desk : Bool, link : String) -> Unit {
     let _ = box.box(fn(words : view::View) {
       words.min_width(0.0).gap(8.0)
       if across { let _ = words.basis(0.0).grow(1.0) } else { let _ = words.fills_across(true) }
-      if short { pair_line(words, desk, title, main=true) }
+      if short { pair_line(words, desk, title, main=!backup) }
       pair_line(words, desk, pair_scan_note)
     })
   })
 }
 
-fn pair_body(parent : view::View, desk : Bool, page : Page) -> Unit {
-  parent.switch_by(fn() { pair_step(page.now()) }, fn(at : view::View, step : Option[model::PairNow]) {
+fn pair_digits(at : view::View, desk : Bool, digits : String) -> Unit {
+  let _ = side_words(at, desk, fn() { digits }, 36.0, 600, 46.0, fn(t) { t.ink }, tabular=true)
+    .fills_across(true).words_centered(view::Live::Is(true)).shrink(0.0)
+}
+
+fn pair_body(parent : view::View, desk : Bool, flow : LinkFlow) -> Unit {
+  let page = flow.page
+  // A finished transfer closes the sheet. A new request belongs on
+  // the page behind it, not in this sheet on its way down.
+  let active = fn() -> Bool {
+    if flow.sheet.get() != ActiveSheet::PairDevices { return false }
+    match pair_step(page.now()) {
+      None | Some(.Off) | Some(.Done(_, _)) => false
+      Some(_) => true
+    }
+  }
+  account_steps(parent, while_it(active, fn() {
+    let cur = page.now()
+    let rings = match cur.sign_in { Some(.Rings(on)) => Some(on); _ => None }
+    (pair_step(cur), rings)
+  }), fn(at : view::View, state) {
+    let (step, rings) = state
+    // Leaving the sheet already sends PairStop. Do not send it twice.
+    let skip = fn() {
+      way_button(at, desk, afk_continue, false, false, fn() {
+        after_device_updates(at, fn() {
+          if flow.sheet.untracked() == ActiveSheet::PairDevices && pair_step(page.told.v) == step && page.told.v.sign_in is Some(.Rings(_)) { (flow.close)() }
+        })
+      }, 44.0)
+    }
     at.fills_across(true).shrink(0.0).gap(14.0).padding((0.0, 10.0, 0.0, 8.0))
     guard step is Some(now) else { return () }
     match now {
       .Off | .Done(_, _) => ()
-      .Code(link) => pair_code(at, desk, link)
+      .Code(link) => {
+        if rings is Some(calling) {
+          if calling { pair_line(at, desk, afk_wait, main=true) }
+          else {
+            pair_line(at, desk, afk_not_yet)
+            pair_start(at, desk, page, say_try_again)
+          }
+          pair_code(at, desk, link, backup=calling)
+          skip()
+        } else {
+          pair_code(at, desk, link)
+        }
+      }
       .Joining => {
         pair_line(at, desk, fn() { tr("正在连接…", "正在連接…", "Connecting…", "接続しています…", "연결 중…") }, main=true)
       }
-      .Ask(digits, phone) | .Digits(digits, phone) | .Rung(digits, phone) => {
+      .Rung(_, _) => afk_request(at, desk, page, now)
+      .Ask(digits, phone) | .Digits(digits, phone) => {
         if !pair_number(digits) {
           pair_line(at, desk, fn() { pair_why(.Lost) })
           return ()
         }
         let ask = !(now is model::PairNow::Digits(_, _))
         pair_line(at, desk, fn() { if ask { pair_check(phone) } else { pair_other(phone) } }, main=true)
-        let _ = side_words(at, desk, fn() { digits }, 36.0, 600, 46.0, fn(t) { t.ink }, tabular=true)
-          .fills_across(true).words_centered(view::Live::Is(true)).shrink(0.0)
+        pair_digits(at, desk, digits)
         if ask {
           pair_line(at, desk, pair_warn)
           pair_answers(at, desk, page, now)
@@ -172,8 +271,9 @@ fn pair_body(parent : view::View, desk : Bool, page : Page) -> Unit {
       .Moving(gives, _, _) => pair_progress(at, desk, page, gives)
       .Failed(why) => {
         pair_line(at, desk, fn() { pair_why(why) })
-        if why == model::PairWhy::Stuck { pair_start(at, desk, page, say_try_again) }
+        if why == model::PairWhy::Stuck || rings is Some(_) { pair_start(at, desk, page, say_try_again) }
+        if rings is Some(_) { skip() }
       }
     }
-  })
+  }, resize=desk)
 }
