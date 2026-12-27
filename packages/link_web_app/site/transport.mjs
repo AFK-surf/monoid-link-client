@@ -7,7 +7,7 @@ export function makeTransport(onOp, allowed, { lang, safari, onError }) {
   const sockets = new Map();
   const pending = [];
   const ops = [];
-  let wasm, input;
+  let wasm, input, part;
   let busy = false, closed = false, taken = false;
   const live = () => !closed && !taken && allowed();
   const bytes = (ptr, len) => new Uint8Array(wasm.memory.buffer, Number(ptr), Number(len));
@@ -20,10 +20,25 @@ export function makeTransport(onOp, allowed, { lang, safari, onError }) {
     return data.length;
   }
 
+  // The messages are already JSON. Send only their byte counts in the header.
+  // The core reads the parts in order, first here and then for each other account.
+  function stored(obj) {
+    const chunks = [];
+    function size(text) {
+      const chunk = encode.encode(text);
+      if (chunk.length) chunks.push(chunk);
+      return chunk.length;
+    }
+    const person = ({ at, value, parts }) => ({ at, value, parts: parts.map(size) });
+    const header = { t: obj.t, ...person(obj), others: obj.others.map(person) };
+    return [encode.encode(JSON.stringify(header)), ...chunks];
+  }
+
   function enter(fn, data, ...args) {
     input = typeof data === "string" ? encode.encode(data) : data;
+    part = 0;
     try {
-      fn(...args, input.length);
+      fn(...args, Array.isArray(input) ? input[0].length : input.length);
     } finally {
       input = undefined;
     }
@@ -175,7 +190,11 @@ export function makeTransport(onOp, allowed, { lang, safari, onError }) {
       for (let i = 0; i < len; i += 65536) crypto.getRandomValues(dst.subarray(i, i + 65536));
       return 1;
     },
-    ml_web_read: (ptr, len) => bytes(ptr, len).set(input),
+    ml_web_read(ptr, len) {
+      const data = Array.isArray(input) ? input[part++] : input;
+      if (data.length !== len) throw Error("Input length mismatch");
+      bytes(ptr, len).set(data);
+    },
     ml_web_op(kp, kn, ap, an) {
       if (!closed) ops.push([read(kp, kn), read(ap, an)]);
     },
@@ -196,7 +215,7 @@ export function makeTransport(onOp, allowed, { lang, safari, onError }) {
     },
     post(obj) {
       if (closed || taken) return;
-      const data = JSON.stringify(obj);
+      const data = obj.t === "store_get_ok" ? stored(obj) : JSON.stringify(obj);
       const takeover = obj.t === "tab_taken_over";
       if (takeover) {
         taken = true;
