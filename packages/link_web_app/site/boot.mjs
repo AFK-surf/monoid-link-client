@@ -210,7 +210,11 @@ export function mount(pendingHash, request, assets) {
   function handle(kind, arg) {
     if (!allowed()) return;
     switch (kind) {
-      case "ui": return chat.receive(JSON.parse(arg));
+      case "ui": {
+        const event = JSON.parse(arg);
+        if (event.t === "RemovedHere") sayNews(0);
+        return chat.receive(event);
+      }
       // Never forward runtime text. It can contain private data.
       case "log_error": return console.warn("monoid.link: chat operation failed");
       case "store_get": return session.read();

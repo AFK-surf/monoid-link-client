@@ -370,7 +370,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
 });
 
 test("native chat: copying by hand and retrying", { timeout: 45000 }, async t => {
-  const { mount, run, read, tap, key, type, frame, emit, commands, copied, refused, hint, note, wait, cdp } = await copyChat(t);
+  const { mount, run, read, tap, key, type, frame, emit, commands, made, copied, refused, hint, note, wait, cdp } = await copyChat(t);
 
   await t.test("large Japanese copy labels fit a narrow phone before and after a refusal", async () => {
     await mount(true, 280, "ja");
@@ -616,6 +616,24 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
       assert(await read('document.querySelector("#ai-actions").hidden'));
       assert.equal(await note(), ok ? copied : refused);
     }
+  });
+
+  await t.test("removing this device cancels an old copy before a fresh invitation", async () => {
+    await mount();
+    await run('delete navigator.clipboard.write; delayed = "link into first-chat"');
+    await tap("#invite");
+    assert.deepEqual(await read("writes"), ["link into first-chat"]);
+    await emit("RemovedHere", "Mac · Safari");
+    await tap("#invite");
+    assert.deepEqual(await commands("StartAnew"), [[]]);
+    const [[, request, card]] = await commands("StartChatLinkOnly");
+    await made("new-chat", request);
+    await run('old.reject(Error("late failure"))');
+    assert.deepEqual(await commands("LinkFor"), [["first-chat"], [card]]);
+    assert.deepEqual(await read("writes"), ["link into first-chat", "link into " + card]);
+    assert.deepEqual(await commands("GaveOut"), []);
+    assert.equal(await hint(), "邀请链接已复制，发给对方");
+    assert(await read('document.querySelector("#copy-bar").hidden'));
   });
 
   await t.test("changing chats and opening an invitation clear the manual copy bar", async () => {

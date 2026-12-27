@@ -55,7 +55,7 @@ const PINNED_ESBUILD_VERSION = "0.25.12";
 const CORE = "link_web_app.wasm";
 const UI_FILES = [
   "boot.css", "favicon.svg", "wipe-hash.js",
-  "pair.css", "link_web_qr.wasm",
+  "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css",
   ...locales.flatMap(lang => [`boot-${lang}.mjs`, `pair-${lang}.mjs`]),
 ].sort();
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
@@ -317,6 +317,8 @@ try {
   }
   bundle("boot.css", "boot.css");
   bundle("pair.css", "pair.css");
+  bundle("devices.mjs", "devices.mjs", "esm");
+  bundle("devices.css", "devices.css");
   const early = {};
   for (const lang of locales) {
     const shell = shellWords[lang];
@@ -367,7 +369,8 @@ try {
   const modules = locales.flatMap(lang => ["boot", "pair"].map(name =>
     `data-${name}-${lang.toLowerCase()}="${urls[name + "-" + lang + ".mjs"]}"`));
   const pairing = `data-pair-css="${urls["pair.css"]}" data-qr="${urls["link_web_qr.wasm"]}"`;
-  const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${modules.join(" ")}>`;
+  const devices = `data-devices="${urls["devices.mjs"]}" data-devices-css="${urls["devices.css"]}"`;
+  const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${modules.join(" ")}>`;
   const html = layout
     .replace('<script src="/wipe-hash.js">', first)
     .replaceAll('href="/boot.css"', `href="${urls["boot.css"]}"`)
