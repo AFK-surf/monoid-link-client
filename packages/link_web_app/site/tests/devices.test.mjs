@@ -72,6 +72,10 @@ test("the list opens on demand and a pending removal survives closing it", { tim
   assert.equal(await read('pick(".device-rows li svg").getAttribute("aria-label")'), "手机");
   await click(macButton);
   assert.equal(await read('pick("#dialog-title").innerText'), "移出那台电脑？");
+  assert.match(await read('pick("#device-effect").innerText'), /还没人用过的邀请链接会换新，发过的要重发/);
+  for (const selector of [confirm, cancel]) {
+    assert.match(await read(`pick("${selector}").getAttribute("aria-describedby")`), /\bdevice-effect\b/);
+  }
   assert.equal(await read('document.activeElement.innerText'), "取消");
   await key("Enter", 13);
   await frame();
@@ -104,6 +108,54 @@ test("the list opens on demand and a pending removal survives closing it", { tim
   await click(".device-back");
   assert.equal(await read('pick("#open-devices")'), null);
   assert.equal(await read('pick("#dialog-body input").value'), "Draft");
+});
+
+test("the invitation warning names the same device as the question", async t => {
+  for (const [lang, phone, computer, other] of [
+    ["zh", "那部手机", "那台电脑", "那台设备"],
+    ["zh-TW", "那部手機", "那台電腦", "那台裝置"],
+    ["en", "phone", "computer", "device"],
+    ["ja", "スマートフォン", "パソコン", "端末"],
+    ["ko", "휴대폰", "컴퓨터", "기기"],
+  ]) {
+    const { click, show, run, read } = await start(t, 390, 844, true, lang);
+    await run("roster(here, mac)");
+    await click("#brand");
+    await show();
+    for (const [kind, name] of [["Computer", computer], ["Phone", phone], ["Unknown", other]]) {
+      await run(`roster(here, { ...mac, kind: "${kind}" })`);
+      await click(macButton);
+      assert((await read('pick("#dialog-title").innerText')).includes(name));
+      const text = await read('pick("#device-effect").innerText');
+      assert.equal(text.split(name).length, 3, text);
+      await click(cancel);
+    }
+    assert.deepEqual(await read("calls"), []);
+  }
+});
+
+test("a short screen shows which device will be removed before the choice, even with large text", async t => {
+  const { click, show, run, read, key, frame } = await start(t, 320, 320, true, "en");
+  await run('roster(here, mac); document.documentElement.style.fontSize = "32px"; pick("#brand").scrollIntoView()');
+  await click("#brand");
+  await run('pick("#open-devices").scrollIntoView()');
+  await show();
+  await run('pick(".device-rows li:nth-child(2) button").scrollIntoView()');
+  await click(macButton);
+  assert.equal(await read('pick("#chat-dialog").scrollTop'), 0);
+  assert.match(await read('pick("#device-name").innerText'), /Mac/);
+  assert.match(await read('pick("#device-effect").innerText'), /Unused invitation links/);
+  assert.equal(await read("document.activeElement.innerText"), "Cancel");
+  await run('pick("#chat-dialog").scrollTop = pick("#chat-dialog").scrollHeight');
+  assert(await read(`[...document.querySelectorAll(".unlink .choices button")].every(button => {
+    const rect = button.getBoundingClientRect();
+    const line = parseFloat(getComputedStyle(button).lineHeight);
+    return rect.top >= 0 && rect.bottom <= innerHeight && rect.height < 2 * line &&
+      button.scrollWidth <= button.clientWidth;
+  })`));
+  await key("Enter", 13);
+  await frame();
+  assert.deepEqual(await read("calls"), []);
 });
 
 test("a finger on Retry cannot remove the device moved into that row", async t => {
