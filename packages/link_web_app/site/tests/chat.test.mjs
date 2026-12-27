@@ -926,6 +926,67 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     }
   });
 
+  await t.test("a fresh invitation accepts a click where the last one closed", async () => {
+    await mount();
+    await run(`
+      const open = () => {
+        chat.opening();
+        chat.receive({ t: "LinkOpened", a: [{ channel_id: "b", name: "Maya", task: "Friday?", ai: "" }] });
+        return document.querySelector("#dialog-body button.primary");
+      };
+      chat.ready();
+      const first = open();
+      const box = first.getBoundingClientRect();
+      const click = () => new MouseEvent("click", {
+        bubbles: true, clientX: box.x + 24, clientY: box.y + 20, detail: 1,
+      });
+      // Reopen in the same turn, before the queued close event can run.
+      first.dispatchEvent(click());
+      document.querySelector("#chat-help button").click();
+      open().dispatchEvent(click());
+    `);
+    assert.deepEqual(await commands("EnterByLink"), [[1], [2]]);
+    assert(!await visible("#chat-dialog"));
+  });
+
+  await t.test("replacing an open invitation still blocks the second click", async () => {
+    await mount();
+    await run(`
+      chat.ready();
+      const invite = id => {
+        chat.opening();
+        chat.receive({ t: "LinkOpened", a: [{ channel_id: id, name: "Maya", task: "Friday?", ai: "" }] });
+      };
+      const click = selector => document.querySelector(selector).dispatchEvent(new MouseEvent("click", {
+        bubbles: true, clientX: 640, clientY: 770, detail: 1,
+      }));
+      invite("a");
+      click("#offer summary");
+      invite("b");
+      click("#dialog-body button.primary");
+    `);
+    assert.deepEqual(await commands("EnterByLink"), []);
+    assert(await visible("#chat-dialog.join[open]"));
+  });
+
+  await t.test("a press held across closing and reopening cannot join a chat", async () => {
+    await mount();
+    await run(`
+      chat.ready();
+      document.querySelector("#brand").click();
+      const close = document.querySelector("#dialog-close");
+      close.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true }));
+      close.click();
+      chat.opening();
+      chat.receive({ t: "LinkOpened", a: [{ channel_id: "b", name: "Maya", task: "", ai: "" }] });
+      document.querySelector("#dialog-body button.primary").dispatchEvent(
+        new MouseEvent("click", { bubbles: true, detail: 1 }));
+    `);
+    assert.deepEqual(await commands("EnterByLink"), []);
+    await tap("#dialog-body button.primary");
+    assert.deepEqual(await commands("EnterByLink"), [[1]]);
+  });
+
   await t.test("a second tap after collapsing the invitation cannot join the chat", async () => {
     await mount({ width: 390, joining: true });
     await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "周五一起看样品吗？".repeat(8), ai: "" });

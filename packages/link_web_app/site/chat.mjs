@@ -873,8 +873,11 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     dialog.className = "";
     setText(byId("dialog-title"), title);
     body.replaceChildren(...children);
-    if (!dialog.open) dialog.showModal();
-    clicks.shown();
+    if (dialog.open) clicks.shown();
+    else {
+      clicks.reset();
+      dialog.showModal();
+    }
     historyLevel();
   }
 
