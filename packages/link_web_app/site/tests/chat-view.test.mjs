@@ -207,6 +207,21 @@ test("live arrivals follow the bottom through editor and viewport changes until 
     };
     await atEnd("history");
     assert(await visible("#invite"));
+    // A taller list first clamps to its new end. Model a transition taking
+    // back some height by the time the browser delivers that scroll.
+    await run('list.style.maxHeight = "380px"');
+    await atEnd("before the invitation leaves");
+    const gap = await read(`new Promise(resolve => {
+      list.addEventListener("scroll", () => {
+        list.style.maxHeight = "450px";
+        resolve(list.scrollHeight - list.scrollTop - list.clientHeight);
+      }, { capture: true, once: true });
+      list.style.maxHeight = "470px";
+    })`);
+    assert(Math.abs(gap - 20) <= 1, "the viewport shrank after clamping");
+    await atEnd("controls settle after the invitation leaves");
+    await run('list.style.maxHeight = ""');
+    await atEnd("end after restoring the viewport");
     await run("appendRow(81)");
     await atEnd("first arrival");
     assert(await visible(".msg-last.msg-new"));
