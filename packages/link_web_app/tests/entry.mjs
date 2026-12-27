@@ -50,16 +50,30 @@ function asset(html, name) {
   return url;
 }
 
-test("restoring chats sends each chat without repeating the desktop list of account types", async t => {
-  const channels = ["a", "b"].map(id => ({
-    channel_id: id, peer_user_id: "peer-" + id, peer_account_type: "guest",
+test("restoring chats keeps the order and authors without repeating the desktop list of account types", async t => {
+  const channels = ["a", "b"].map((id, i) => ({
+    channel_id: id, peer_user_id: "peer-" + id, peer_name: i ? "Maya" : "Lin", peer_account_type: "guest",
   }));
-  const value = JSON.stringify({
-    v: 3, user_id: "me", session_token: "offline", session_expires_at_ms: Date.now() + 86400000, channels,
-  });
+  const messages = ["a", "b", "a", "b"].map((channel_id, i) => ({
+    channel_id, seq: i < 2 ? 1 : 2, epoch_id: 1, body: "message " + i, sent_at_ms: 1000 + i,
+    sender_kind: "human", speaker_role: "peer_human", owner_known: true, owner_name: "Earlier name",
+  }));
+  function account(user_id, channels, messages) {
+    const value = JSON.stringify({
+      v: 3, user_id, session_token: "offline", session_expires_at_ms: Date.now() + 86400000, channels,
+      messages_kept: messages.length,
+    });
+    return { value, parts: [JSON.stringify(messages)] };
+  }
+  // Another local account can have the same chat with a different view of its people.
+  const other = account("other", [{ ...channels[0], peer_user_id: "other-peer", peer_name: "Noa" }], [
+    { ...messages[0], seq: 3, body: "other account" },
+  ]);
   const events = [];
   const transport = makeTransport((kind, arg) => {
-    if (kind === "store_get") transport.post({ t: "store_get_ok", value, parts: [], others: [] });
+    if (kind === "store_get") {
+      transport.post({ t: "store_get_ok", ...account("me", channels, messages), others: [{ at: 1, ...other }] });
+    }
     if (kind === "boot_take_hash") transport.post({ t: "boot_hash", hash: "", phone: true });
     if (kind === "ui") events.push(JSON.parse(arg));
   }, () => true, { lang: "en", onError: assert.fail });
@@ -69,8 +83,15 @@ test("restoring chats sends each chat without repeating the desktop list of acco
   const url = asset(file("index.html").toString(), "link_web_app.wasm");
   const { instance } = await WebAssembly.instantiate(file(url), { web });
   transport.bind(instance.exports);
-  const chats = events.filter(e => e.t === "HydrateChannel");
-  assert.deepEqual(chats.map(e => e.a[0].channel_id), ["a", "b"]);
+  const restored = events.filter(e => e.t === "HydrateChannel" || e.t === "HydrateMessage");
+  assert.deepEqual(restored.slice(0, 3).map(e => [e.t, e.a[0].channel_id]), [
+    ["HydrateChannel", "a"], ["HydrateChannel", "b"], ["HydrateChannel", "a"],
+  ]);
+  assert.deepEqual(restored.slice(3).map(({ a: [m] }) => [m.channel_id, m.author, m.shown_body]), [
+    ["a", "Lin", "message 0"], ["b", "Maya", "message 1"],
+    ["a", "Lin", "message 2"], ["b", "Maya", "message 3"],
+    ["a", "Noa", "other account"],
+  ]);
   assert(!events.some(e => e.t === "PeerAccountTypes"));
 });
 
