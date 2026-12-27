@@ -73,7 +73,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       window.clickAt = (selector, y, detail = 1) => {
         const button = document.querySelector(selector);
         button.focus();
-        button.dispatchEvent(new PointerEvent("click", {
+        pressAndClick(button, new PointerEvent("click", {
           bubbles: true, clientX: 160, clientY: y, pointerType: "touch", detail,
         }));
       };
@@ -98,7 +98,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     // The second tap can now land outside it, with a new click count.
     await run(`
       const box = document.querySelector(".exit").getBoundingClientRect();
-      window.pressAt = (x, y) => document.elementFromPoint(x, y).dispatchEvent(
+      window.pressAt = (x, y) => pressAndClick(document.elementFromPoint(x, y),
         new PointerEvent("click", { bubbles: true, clientX: x, clientY: y, detail: 1 }));
       const x = box.x + box.width / 2, y = box.y + box.height / 2;
       pressAt(x, y);
@@ -274,7 +274,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       await run(`
         const click = b => {
           b.focus();
-          b.dispatchEvent(new MouseEvent("click", {
+          pressAndClick(b, new MouseEvent("click", {
             bubbles: true, clientX: 44, clientY: 802, detail: 1,
           }));
         };
@@ -379,7 +379,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     assert.match(await detail(), /别的设备上的聊天不动/);
     await emit("KeptElsewhere", false);
     assert.match(await detail(), /找不回来/);
-    await run(`document.querySelector(".choices .danger").dispatchEvent(again)`);
+    await run(`pressAndClick(document.querySelector(".choices .danger"), again)`);
     assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
     assert.equal(await read("document.activeElement.textContent"), "取消");
     await key("Tab", 9, 8);
@@ -399,7 +399,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       window.press = () => {
         const b = document.querySelector(".choices .danger");
         b.focus();
-        b.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: 44, clientY: 802, detail: 1 }));
+        pressAndClick(b, new MouseEvent("click", { bubbles: true, clientX: 44, clientY: 802, detail: 1 }));
       };
       press();
     `);

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { myAI, theirAI, channel, chat } from "./chat-harness.mjs";
 
 test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
-  const { back, read, frame, tap, key, type, cdp, enter, commands, visible, run,
+  const { open, back, read, frame, tap, key, type, cdp, enter, commands, visible, run,
     event, emit, mount, resume, made, known, deliverFirst, firstMessage, speech, newDraft } = await chat(t);
 
   await t.test("a first join confirmed after startup resumes only on an empty page", async () => {
@@ -171,9 +171,9 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
         bubbles: true, clientX: box.x + 24, clientY: box.y + 20, detail: 1,
       });
       // Reopen in the same turn, before the queued close event can run.
-      first.dispatchEvent(click());
+      pressAndClick(first, click());
       document.querySelector("#chat-help button").click();
-      open().dispatchEvent(click());
+      pressAndClick(open(), click());
     `);
     assert.deepEqual(await commands("EnterByLink"), [[1], [2]]);
     assert(!await visible("#chat-dialog"));
@@ -187,7 +187,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
         chat.opening();
         chat.receive({ t: "LinkOpened", a: [{ channel_id: id, name: "Maya", task: "Friday?", ai: "" }] });
       };
-      const click = selector => document.querySelector(selector).dispatchEvent(new MouseEvent("click", {
+      const click = selector => pressAndClick(document.querySelector(selector), new MouseEvent("click", {
         bubbles: true, clientX: 640, clientY: 770, detail: 1,
       }));
       invite("a");
@@ -197,6 +197,81 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     `);
     assert.deepEqual(await commands("EnterByLink"), []);
     assert(await visible("#chat-dialog.join[open]"));
+  });
+
+  await t.test("a touch before the chat script loads cannot answer a new invitation", async () => {
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await open(568, "/index.html");
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 568, height: 320, mobile: true, deviceScaleFactor: 3 });
+      await tap("#ime", () => run(`(async () => {
+        const { mountChat } = await import("/chat.mjs");
+        window.sent = [];
+        const chat = mountChat({
+          root: document.getElementById("app"), composer: document.getElementById("ime"),
+          lang: "zh", copy: async () => true, send: cmd => sent.push(cmd),
+        });
+        chat.ready();
+        chat.opening();
+        chat.receive({ t: "LinkOpened", a: [{ channel_id: "b", name: "Maya", task: "Friday?", ai: "" }] });
+      })()`), null, true);
+      assert.deepEqual(await commands("EnterByLink"), []);
+      assert(await visible("#chat-dialog.join[open]"));
+      await tap("#dialog-body button.primary", null, null, true);
+      assert.deepEqual(await commands("EnterByLink"), [[1]]);
+    } finally {
+      await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await t.test("a touch in the editor cannot join an invitation arriving under the finger", async () => {
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await mount({ width: 568 });
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 568, height: 320, mobile: true, deviceScaleFactor: 3 });
+      await run("chat.ready()");
+      await tap("#ime", () => run(`
+        chat.opening();
+        chat.receive({ t: "LinkOpened", a: [{ channel_id: "b", name: "Maya", task: "Friday?", ai: "" }] });
+      `), null, true);
+      assert.deepEqual(await commands("EnterByLink"), []);
+      assert(await visible("#chat-dialog.join[open]"));
+      await tap("#dialog-body button.primary", null, null, true);
+      assert.deepEqual(await commands("EnterByLink"), [[1]]);
+    } finally {
+      await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await t.test("a touch outside the dialog cannot dismiss an incoming invitation", async () => {
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await mount({ width: 390 });
+      await run("chat.ready()");
+      await tap("#invite", () => run("chat.opening()"), null, true);
+      assert(await visible("#chat-dialog[open]"));
+      assert.deepEqual(await commands("StartChatLinkOnly"), []);
+      await tap("#dialog-close", null, null, true);
+      assert(!await visible("#chat-dialog"));
+    } finally {
+      await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await t.test("a cancelled touch with zero click count cannot join, but non-pointer activation can", async () => {
+    await mount({ joining: true });
+    await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "Friday?", ai: "" });
+    await run(`
+      chat.ready();
+      const join = document.querySelector("#dialog-body button.primary");
+      for (const type of ["pointerdown", "pointercancel", "click"]) {
+        join.dispatchEvent(new PointerEvent(type, { bubbles: true, isPrimary: true, pointerType: "touch" }));
+      }
+    `);
+    assert.deepEqual(await commands("EnterByLink"), []);
+    assert(await visible("#chat-dialog.join[open]"));
+    await run('document.querySelector("#dialog-body button.primary").click()');
+    assert.deepEqual(await commands("EnterByLink"), [[1]]);
   });
 
   await t.test("a press held across closing and reopening cannot join a chat", async () => {
@@ -229,8 +304,8 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       const p = { bubbles: true, clientX: box.x + 24, clientY: box.y + 20, detail: 1 };
       const offer = document.querySelector("#offer details");
       offer.open = true;
-      offer.querySelector("summary").dispatchEvent(new MouseEvent("click", p));
-      join.dispatchEvent(new MouseEvent("click", p));
+      pressAndClick(offer.querySelector("summary"), new MouseEvent("click", p));
+      pressAndClick(join, new MouseEvent("click", p));
     `);
     assert.deepEqual(await commands("EnterByLink"), []);
     assert(await visible("#chat-dialog.join[open]"));

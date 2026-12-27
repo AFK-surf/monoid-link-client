@@ -4,6 +4,9 @@
 export function trackClicks(panel) {
   // A phone can send both mousedown and click to a different button after
   // touchend. Keep the new question's focus and require a fresh press on it.
+  // The editor can already be under a finger before this script loads.
+  // Only accept a pointer click that started here, on this same button
+  // (null for the backdrop). No pointerdown is distinct from the backdrop.
   let pressed;
   panel.addEventListener("pointerdown", e => {
     if (e.isPrimary) pressed = e.target.closest("button");
@@ -12,7 +15,9 @@ export function trackClicks(panel) {
     if (e.isPrimary) pressed = undefined;
   });
   function checkPress(e) {
-    if (!e.detail || pressed === undefined) return;
+    // A touch click can also have count zero. Keyboard and assistive
+    // activation have neither a pointer type nor a click count.
+    if (!e.pointerType && !e.detail) return;
     if (pressed !== e.target.closest("button")) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -30,8 +35,7 @@ export function trackClicks(panel) {
     reset() {
       last = undefined;
       shown = 0;
-      // A press still in flight did not start on any new button.
-      if (pressed !== undefined) pressed = null;
+      pressed = undefined;
     },
     // A server reply may replace the warning long after the first click.
     shown() { shown = performance.now(); },
