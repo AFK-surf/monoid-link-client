@@ -1,6 +1,7 @@
 // A phone's chat, from the first invitation through the agent conversation.
 // The field stays mounted as the example gives way to real messages.
 
+import "hostapi"
 import "link_model" as model
 import "mobile_tokens"
 import "mobile_ui"
@@ -72,20 +73,34 @@ fn mobile_chat_page(parent : view::View, page : Page, flow : LinkFlow, of : () -
   let room = fn() -> String { of().room() }
   let stage = parent.memo(fn() { chat_is(page.now(), of()) })
   let silent = parent.memo(fn() { room_is_silent(page.now(), id()) })
-  // A share and its failure can arrive on successive frames. Let the next
-  // worker delivery settle before taking the empty example off the screen.
-  // A message or a real room takes its place immediately.
-  let given = signals::signal(false)
-  parent.reacts(fn() { flow.gives_at_once && of() == CardOf::New && flow.card_given.get() }, fn(out) {
-    if !out { given.set(false); return () }
-    ui::after_drawn_frame(fn() {
-      if parent.alive() {
-        let _ = ui::after(parent, 0.0, fn() { given.set(flow.card_given.untracked()) })
-      }
+  // Wait one worker delivery for an immediate failure before hiding the example.
+  // A retry has its own request. A message or a real room takes over at once.
+  let share = fn() -> String {
+    if flow.gives_at_once && of() == CardOf::New && flow.card_given.get() &&
+      page.now().onboarding.channels.is_empty() && silent() { flow.pending_link_req.get() } else { "" }
+  }
+  let settled = signals::signal("")
+  let hook = signals::ref_new(0)
+  let cancel = fn() {
+    if hook.v != 0 { ui::remove_before_frame(hook.v); hook.v = 0 }
+  }
+  let _ = parent.owns(cancel)
+  parent.reacts(share, fn(req) {
+    cancel()
+    if req == "" { settled.set(""); return () }
+    // Workers deliver before layout. A timer can run earlier on a touch.
+    let window = ui::reactive_window_id()
+    hook.v = ui::on_before_frame(fn() {
+      if ui::current_window_id() != window { return () }
+      cancel()
+      if flow.pending_link_req.untracked() == req { settled.set(req) }
     })
+    hostapi::request_frame_for(window)
   })
-  let handing = fn() { flow.gives_at_once && of() == CardOf::New &&
-    flow.card_given.get() && !given.get() && page.now().onboarding.channels.length() == 0 && silent() }
+  let handing = fn() {
+    let req = share()
+    req != "" && req != settled.get()
+  }
   let intro = parent.memo(fn() { intro_first(flow, of()) || handing() })
   let link_error = parent.memo(fn() -> Option[String] {
     if intro() && of() == CardOf::New && flow.shares() && flow.no_good.get().length() > 0 && flow.no_good_on(of()) is Some(no) && !no.for_ai &&
@@ -205,8 +220,21 @@ fn mobile_chat_page(parent : view::View, page : Page, flow : LinkFlow, of : () -
           of() == CardOf::New && (handing() || (!flow.is_begun(of()) && (intro() || !making()))) &&
             !model::is_web_client(page.now()) && silent() && ways.drafts.field.text() == "" && rest.keyboard_inset() <= 0.0
         }
+        // The example stays while the instruction for my AI is in hand.
+        // Leave the same space below it if the other ways in come back.
+        let below = signals::ref_new(0.0)
         turns_into(rest, paste, fn(at : view::View, on : Bool) -> Unit {
-          if on { afk_home_links(at, page, ways.paste) }
+          if on {
+            afk_home_links(at, page, ways.paste)
+            at.reacts(fn() { at.laid_size_told() }, fn(size) {
+              if !at.leaving() && size is Some(sz) { below.v = sz.1 }
+            })
+          } else {
+            let _ = at.height(.By(fn() {
+              if intro() && flow.is_begun(of()) && rest.keyboard_inset() <= 0.0 &&
+                ways.drafts.field.text() == "" { Some(below.v) } else { None }
+            }))
+          }
         }, lies=view::Lies::Start, goes~, stays=true)
         rest.show(fn() { link_error() is Some(_) }, fn(v : view::View) { let _ = space(v) }, contents=true)
       })
@@ -514,8 +542,9 @@ fn mobile_dock(parent : view::View, goes : Goes, page : Page, flow : LinkFlow, o
       // A sent message needs that space immediately. An invitation leaves it free.
       primary.show(fn() { room_is_silent(page.now(), of().said_in()) }, fn(slot : view::View) {
         // Finish before the top of the growing editor reaches this button.
-        turns_into(slot, fn() { intro() && warning() is None }, fn(at : view::View, on : Bool) {
-          if on { mobile_intro_action(at, flow, of) }
+        let showing = fn() { intro() && warning() is None }
+        turns_into(slot, showing, fn(at : view::View, on : Bool) {
+          if on { mobile_intro_action(at, flow, of, showing) }
         }, lies=view::Lies::End, goes~, stays=true, out=50.0)
       }, at_once=true)
     }, contents=true)
@@ -559,9 +588,9 @@ fn mobile_dock(parent : view::View, goes : Goes, page : Page, flow : LinkFlow, o
 }
 
 /// Copying an invitation never establishes that an agent has joined.
-fn mobile_intro_action(parent : view::View, flow : LinkFlow, of : () -> CardOf) -> Unit {
+fn mobile_intro_action(parent : view::View, flow : LinkFlow, of : () -> CardOf, showing : () -> Bool) -> Unit {
   let copy = flow.copy_ai_mode() && !flow.shares()
-  let seat = parent.memo(fn() { flow.my_seat(of()) })
+  let seat = parent.memo(while_it(showing, fn() { flow.my_seat(of()) }))
   let _ = parent.lines_up(view::Live::Is(Some(view::Along::Middle)))
     .padding(view::Live::Is((mobile_tokens::sp_8, mobile_tokens::sp_4, mobile_tokens::sp_8, mobile_tokens::sp_16)))
     .gap(view::Live::Is(mobile_tokens::sp_8))

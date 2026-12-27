@@ -248,6 +248,185 @@ test "a link that fails on the way out leaves one copy of the first page" {
   }
 }
 
+test "a second share can cross the failure of the first between frames" {
+  set_language("zh")
+  let shared : Array[String] = []
+  let p = once_page(true, shared~)
+  let t = p.t
+  let frame = 1000.0 / 60.0
+  t.set_frame_period(frame)
+  t.run_for(600.0)
+  let (x, y, w, h) = t.get(view::Role::Button, label=say_send_link()).rect
+  let press = fn() {
+    t.touch(0, x + w / 2.0, y + h / 2.0)
+    t.touch(2, x + w / 2.0, y + h / 2.0)
+    t.frame(ms=frame)
+  }
+  let still = fn() {
+    let mut seen = 0
+    for line in t.drawn() {
+      if line.words == intro_example() {
+        debug_assert(line.alpha >= 0.999, "the example faded to \{line.alpha}")
+        seen += 1
+      }
+    }
+    debug_assert(seen == 1, "one example")
+  }
+  press()
+  let (card, req) = p.chat_asked()
+  debug_assert(shared == [once_link(card)])
+  still()
+  // The worker has answered, but the next touch comes before the next frame.
+  (p.emit)(model::Ev::GivesNot(card, .LinkOf(card), once_offline))
+  (p.emit)(model::Ev::LinkAgainFailed(req, once_offline))
+  press()
+  let (same, next) = p.chat_asked()
+  debug_assert(shared.length() == 2 && same == card && next != req, "a chat for the second invitation")
+  still()
+  (p.emit)(model::Ev::GivesNot(card, .LinkOf(card), once_offline))
+  (p.emit)(model::Ev::LinkAgainFailed(next, once_offline))
+  for _ in 0..<24 { t.frame(ms=frame); still() }
+  p.no_good(false, true, "the second link failed")
+  debug_assert(p.brief().is_empty(), "no second notice floating over it")
+  (p.close)()
+}
+
+test "a link or AI invitation can fail before the clipboard answers" {
+  set_language("zh")
+  for phone in [true, false] {
+    for words in [true, false] {
+      for refuse in [false, true] {
+        let p = once_page(phone, silent=true)
+        p.t.clipboard_refuses(refuse)
+        if words { p.calls_my_ai() } else { p.press(model::say_copy_link_for_them(lang())) }
+        let (card, req) = p.chat_asked()
+        let what = if words { model::GivenOut::WordsOf("inv-1") } else { model::GivenOut::LinkOf(card) }
+        let text = if words { ai_in_words("mlk1_first") } else { once_link(card) }
+        // One batch from the worker. The system reports the write on the next frame.
+        p.tells([
+          model::Ev::Gives(card, what, text, p.now.v + 45000L),
+          model::Ev::GivesNot(card, what, once_offline),
+          model::Ev::LinkAgainFailed(req, once_offline),
+        ])
+        debug_assert(p.t.clipboard_writes() == 1 && (p.t.clipboard() == "") == refuse)
+        p.no_good(words, !refuse, "only an invitation that got out needs a warning")
+        debug_assert(p.out.v.is_empty(), "never report a failed invitation as usable")
+        if !words {
+          let link = model::say_copy_link_for_them(lang())
+          debug_assert(p.can(link) == (if refuse { 1 } else { 2 }) && p.can(model::say_copied_for_them(lang())) == 0)
+          p.t.clipboard_refuses(false)
+          p.press_last(link)
+          let (same, next) = p.chat_asked()
+          debug_assert(same == card && next != req, "ready to try again")
+          p.tells([model::Ev::Gives(card, what, once_link("second"), p.now.v + 45000L)])
+          p.no_good(false, false, "the new link is good")
+          debug_assert(p.t.clipboard() == once_link("second"))
+        }
+        (p.close)()
+      }
+    }
+  }
+}
+
+test "the phone example stays in place if copied AI instructions turn out to be unusable" {
+  set_language("zh")
+  for small in [false, true] {
+    let p = once_page(true, silent=true, scale=3.0)
+    let t = p.t
+    t.set_frame_period(1000.0 / 60.0)
+    ui::set_system_bars(59.0, 34.0, 0.0, 0.0)
+    if small { t.resize(320.0, 568.0); t.set_font_scale(2.0) }
+    t.run_for(650.0)
+    if small { t.wheel(160.0, 215.0, 2600.0); t.run_for(700.0) }
+    let y = fn() -> Double { match t.rect_of(intro_example()) { Some(b) => b.1; None => panic("missing example") } }
+    let start = if small { 0.0 } else { y() }
+    t.click(view::Role::Button, label=intro_copy_ai())
+    let (card, req) = p.chat_asked()
+    (p.emit)(model::Ev::Gives(card, .WordsOf("inv-1"), ai_in_words("mlk1_first"), p.now.v + 45000L))
+    t.run_for(500.0)
+    debug_assert(p.can(say_open_link()) == 0, "the way into another chat is gone")
+    if !small { debug_assert((y() - start).abs() < 0.5, "the example stays where it stood") }
+    (p.emit)(model::Ev::GivesNot(card, .WordsOf("inv-1"), once_offline))
+    (p.emit)(model::Ev::LinkAgainFailed(req, once_offline))
+    t.run_for(700.0)
+    p.no_good(true, true, "those instructions no longer work")
+    debug_assert(p.can(say_try_again()) == 1, "can invite again")
+    (p.close)()
+    ui::set_system_bars(0.0, 0.0, 0.0, 0.0)
+  }
+}
+
+test "even an unusable copy replaces the previous link on the clipboard" {
+  set_language("zh")
+  for phone in [true, false] {
+    for refuse in [false, true] {
+      let p = once_page(phone, silent=true)
+      p.press(model::say_copy_link_for_them(lang()))
+      let (card, _) = p.chat_asked()
+      let until = p.now.v + 45000L
+      p.tells([model::Ev::Gives(card, .LinkOf(card), once_link("first"), until)])
+      p.chat_made("ch-new")
+      let copied = model::say_copied_for_them(lang())
+      debug_assert(p.can(copied) == 1, "the link on the clipboard")
+      p.t.clipboard_refuses(refuse)
+      p.calls_my_ai()
+      p.tells([
+        model::Ev::Gives("ch-new", .WordsOf("inv-1"), ai_in_words("mlk1_first"), until),
+        model::Ev::GivesNot("ch-new", .WordsOf("inv-1"), once_offline),
+      ])
+      p.no_good(true, !refuse, "only words that got out")
+      debug_assert((p.t.clipboard() == once_link("first")) == refuse, "only a refused write preserves the link")
+      debug_assert(p.can(copied) == (if refuse { 1 } else { 0 }), "the page follows the actual clipboard, \{phone}, \{refuse}")
+      (p.close)()
+    }
+  }
+}
+
+/// Ask again while creation is pending. The first request fails before the new invitation comes back.
+fn invite_during_creation(phone : Bool, words : Bool, leave~ : Bool = false) -> Unit {
+  let p = once_page(phone, silent=true)
+  if leave {
+    p.has_chat("ch-maya", "Maya")
+    ai_in_settles(p.t)
+    to_new_chat(p.t, phone)
+  }
+  let until = p.now.v + 45000L
+  p.press(model::say_copy_link_for_them(lang()))
+  let (card, req) = p.chat_asked()
+  p.tells([model::Ev::Gives(card, .LinkOf(card), once_link("first"), until)])
+  p.press(if words { say_bring_ai() } else { model::say_copied_for_them(lang()) })
+  let asked = (if words { "words " } else { "link " }) + card
+  p.was_asked(["link " + card, "chat " + card + " " + req, asked], "one chat so far")
+  if leave { p.back() }
+  p.chat_refused(once_offline, link=true)
+  debug_assert(p.chat_asked() == (card, req), "no retry on failure alone")
+  if words {
+    p.tells([model::Ev::Gives(card, .WordsOf("inv-2"), ai_in_words("mlk1_two"), until)])
+  } else {
+    p.tells([model::Ev::Gives(card, .LinkOf(card), once_link("second"), until)])
+  }
+  if leave {
+    debug_assert(p.t.clipboard_writes() == 1 && p.chat_asked() == (card, req), "nothing goes to the list")
+  } else {
+    let (same, next) = p.chat_asked()
+    debug_assert(card == same && next != req && p.asked.v.length() == 4, "one new request for what went out")
+    debug_assert(p.t.clipboard_writes() == 2 && p.t.clipboard().contains(if words { "mlk1_two" } else { once_link("second") }))
+    p.chat_made("ch-new")
+    debug_assert(p.t.clipboard_writes() == 2 && p.writes_in() == "said in ch-new", "in the new chat")
+  }
+  (p.close)()
+}
+
+test "the next link or AI invitation gets its own request if the chat failed meanwhile" {
+  for phone in [true, false] {
+    for words in [true, false] { invite_during_creation(phone, words) }
+  }
+}
+
+test "no invitation goes out to the list after leaving a new chat" {
+  for words in [false, true] { invite_during_creation(true, words, leave=true) }
+}
+
 test "a share that fails while the composer is changing height can be tried again" {
   set_language("zh")
   for ms in [50.0, 100.0] {
