@@ -26,6 +26,13 @@ export function trackClicks(panel) {
     last = e.detail && { x: e.clientX, y: e.clientY, at: e.timeStamp };
   });
   return {
+    // Reset on opening, since a queued close event can arrive too late.
+    reset() {
+      last = undefined;
+      shown = 0;
+      // A press still in flight did not start on any new button.
+      if (pressed !== undefined) pressed = null;
+    },
     // A server reply may replace the warning long after the first click.
     shown() { shown = performance.now(); },
     repeated(e) {
