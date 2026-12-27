@@ -109,6 +109,16 @@ export function updateUnsent(rooms, items) {
   }
 }
 
+// Puts a name into a sentence. Chinese words stand a space off a Latin
+// letter or a digit, also inside the sentences link_model makes.
+const latin = String.raw`[\p{Script=Latin}0-9]`;
+const meet = new RegExp(String.raw`\p{Script=Han}\n${latin}|${latin}\n\p{Script=Han}`, "u");
+export function named(words, name) {
+  const [before, after] = words.split("{}");
+  const join = (a, b) => a + (meet.test(a.slice(-2) + "\n" + b.slice(0, 2)) ? " " : "") + b;
+  return join(join(before, name), after);
+}
+
 export function peerName(r, w) {
   return r.channel?.peer_display_name || r.channel?.people?.find(p => !p.me && p.here)?.name || w.peer;
 }

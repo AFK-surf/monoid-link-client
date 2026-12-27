@@ -1,10 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canFold, putMessage, room, roomName } from "./rooms.mjs";
+import { canFold, named, putMessage, room, roomName } from "./rooms.mjs";
 
 const words = { peer: "Peer", newChat: "New chat" };
 const line = (seq, shown_body, changes) => ({
   seq: String(seq), row: "0", note: { t: "Said" }, shown_body, ...changes,
+});
+
+test("Chinese words stand a space off a Latin name, and off nothing else", () => {
+  assert.deepEqual([
+    ["移出{}", "Ada 的 AI"], ["移出{}", "陈远"], ["和{}的聊天", "Lin"], ["和{}的聊天", "𠮷野"], ["{}邀请你加入聊天", "Lin2"],
+    ["{}邀請你加入聊天", "對方"], ["{} 已加入", "我的 AI"], ["{}さんの AI", "Maya"], ["{}님의 AI", "Maya"], ["Remove {}", "陈远"],
+  ].map(([words, name]) => named(words, name)), [
+    "移出 Ada 的 AI", "移出陈远", "和 Lin 的聊天", "和𠮷野的聊天", "Lin2 邀请你加入聊天",
+    "對方邀請你加入聊天", "我的 AI 已加入", "Mayaさんの AI", "Maya님의 AI", "Remove 陈远",
+  ]);
 });
 
 test("a chat named from the first AI reply shows the introduction or the column names", () => {

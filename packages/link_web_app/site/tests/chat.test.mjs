@@ -6,7 +6,7 @@ import { browser } from "./chrome.mjs";
 
 const myAI = { channel_id: "old", link_id: "L", owner_is_me: true,
   state: "Connected", agent_label: "Claude", label: "我的 AI" };
-const theirAI = { ...myAI, link_id: "R", owner_is_me: false, agent_label: "Codex", label: "Maya的 AI" };
+const theirAI = { ...myAI, link_id: "R", owner_is_me: false, agent_label: "Codex", label: "Maya 的 AI" };
 
 function channel(channel_id, peer_user_id = "") {
   return {
@@ -34,7 +34,7 @@ async function chat(t) {
   const say = (seq, position, agent = false) => event({
     t: "HydrateMessage", previous: -1, position,
     a: [{ channel_id: "old", seq, row: "0", note: { t: "Said", a: [] },
-      shown_body: agent ? "reply" : "same", author: agent ? "Maya的 AI" : "Maya",
+      shown_body: agent ? "reply" : "same", author: agent ? "Maya 的 AI" : "Maya",
       mine: false, agent, sent_at_ms: "500" }],
   });
   async function mount({ width = 1280, joining = false, before = "", lang = "zh" } = {}) {
@@ -1716,7 +1716,7 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     await emit("ChatHere", "old", ["peer"], [["R", "Listens"]]);
     await emit("ChatHere", "old", ["peer"], [["R", "Works"], ["L", "Away"]]);
     await type("draft");
-    assert.deepEqual(await dots(), ["Maya的 AI"]);
+    assert.deepEqual(await dots(), ["Maya 的 AI"]);
     assert(await visible(".msg-working"));
     assert(await visible("#chat-help button"));
     const peerDot = () => read("getComputedStyle(document.querySelector('#chat-title .online')).visibility");
@@ -1726,7 +1726,7 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       await frame();
       assert.equal(await read("navigator.onLine"), false);
       assert.deepEqual(await dots(), []);
-      assert.match(await status(), /Maya的 AI[\s\S]*我的 AI/);
+      assert.match(await status(), /Maya 的 AI[\s\S]*我的 AI/);
       assert(!await visible(".msg-working"));
       assert(!await visible("#chat-help button"));
       assert.equal(await peerDot(), "hidden");
@@ -1751,7 +1751,7 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       assert(!await visible("#chat-agents"));
       await emit("HydrateLink", theirAI);
       await emit("HydrateLink", myAI);
-      assert.deepEqual(await dots(), ["Maya的 AI", "我的 AI"]);
+      assert.deepEqual(await dots(), ["Maya 的 AI", "我的 AI"]);
       assert(!await visible(".msg-working"), "a snapshot is not a new transition");
       if (width === 320) {
         assert.doesNotMatch(await status(), /Claude|Codex/);
@@ -1760,22 +1760,22 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
           return r.top + r.height / 2;
         })`);
         assert(Math.abs(back - title) < 0.5 && Math.abs(more - title) < 0.5, "the title lines up with both buttons");
-      } else assert.match(await status(), /Maya的 AI[\s\S]*我的 AI/);
+      } else assert.match(await status(), /Maya 的 AI[\s\S]*我的 AI/);
       assert(!await visible("#chat-note"), "loading an existing room isn't a new arrival");
       await emit("HydrateLink", { ...myAI, link_id: "app", is_app_link: true, label: "hidden" });
       await emit("HydrateLink", { ...myAI, link_id: "hidden", visible: false, label: "hidden" });
       assert.doesNotMatch(await status(), /hidden/);
       await emit("ChatHere", "another-room", [], [["L", "Away"]]);
-      assert.deepEqual(await dots(), ["Maya的 AI", "我的 AI"]);
+      assert.deepEqual(await dots(), ["Maya 的 AI", "我的 AI"]);
       await emit("WsConnectionState", false);
       assert.deepEqual(await dots(), []);
       await emit("WsConnectionState", true);
       await emit("ChatHere", "old", [], [["R", "Away"]]);
-      assert.match(await status(), /Maya的 AI[\s\S]*我的 AI/);
+      assert.match(await status(), /Maya 的 AI[\s\S]*我的 AI/);
       assert.deepEqual(await dots(), []);
       assert.doesNotMatch(await status(), /已加入/);
-      await emit("HydrateLink", { ...theirAI, agent_label: "Claude", label: "Maya的 AI" });
-      assert.match(await status(), /Maya的 AI[\s\S]*我的 AI/);
+      await emit("HydrateLink", { ...theirAI, agent_label: "Claude", label: "Maya 的 AI" });
+      assert.match(await status(), /Maya 的 AI[\s\S]*我的 AI/);
       assert.deepEqual(await dots(), []);
       assert(!await visible("#chat-help button"), "only the owner can recall an AI");
       await emit("ChatHere", "old", [], []);
@@ -1807,11 +1807,11 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     await report("Listens", "Listens");
     await report("Works", "Works");
     await frame();
-    assert.deepEqual(await active(), ["Maya的 AI", "我的 AI"], "each active AI has its own label");
+    assert.deepEqual(await active(), ["Maya 的 AI", "我的 AI"], "each active AI has its own label");
     assert.equal(await read("indicators.size"), 2);
-    await emit("HydrateLink", { ...theirAI, label: "Lin的 AI" });
+    await emit("HydrateLink", { ...theirAI, label: "Lin 的 AI" });
     await frame();
-    assert.deepEqual(await active(), ["Lin的 AI", "我的 AI"]);
+    assert.deepEqual(await active(), ["Lin 的 AI", "我的 AI"]);
     await say("2", 1, true);
     await frame();
     assert.deepEqual(await active(), ["我的 AI"], "only the AI that replied stops");
@@ -1895,23 +1895,23 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     await resume();
     const rename = async owner => {
       await emit("HydrateChannel", { ...channel("old", "peer"), peer_display_name: owner });
-      await emit("HydrateLink", { ...theirAI, may_remove: true, owner, label: owner + "的 AI" });
+      await emit("HydrateLink", { ...theirAI, may_remove: true, owner, label: owner + " 的 AI" });
     };
     const title = () => read('document.querySelector("#dialog-title").textContent');
     await rename("Maya");
     await tap("#more");
     await rename("Lin");
-    assert.equal(await title(), "和Lin的聊天");
-    assert.equal(await read('document.querySelector(".member bdi").textContent'), "Lin的 AI");
-    assert.equal((await speech(".member"))[0], "Lin的 AI Codex");
+    assert.equal(await title(), "和 Lin 的聊天");
+    assert.equal(await read('document.querySelector(".member bdi").textContent'), "Lin 的 AI");
+    assert.equal((await speech(".member"))[0], "Lin 的 AI Codex");
     await tap(".member");
     await rename("Ada");
-    assert.equal(await title(), "Ada的 AI · Codex");
-    assert.equal(await read('document.querySelector("#dialog-body .danger").textContent'), "移出Ada的 AI");
+    assert.equal(await title(), "Ada 的 AI · Codex");
+    assert.equal(await read('document.querySelector("#dialog-body .danger").textContent'), "移出 Ada 的 AI");
     await tap("#dialog-body .danger");
     await tap(".choices .danger", () => rename("Lin"));
     assert.deepEqual(await commands("DisconnectLink"), []);
-    assert.equal(await read('document.querySelector("#dialog-body strong").textContent'), "Lin的 AI · Codex");
+    assert.equal(await read('document.querySelector("#dialog-body strong").textContent'), "Lin 的 AI · Codex");
     assert.equal(await read("document.activeElement.textContent"), "取消");
     await tap(".choices .danger");
     assert.deepEqual(await commands("DisconnectLink"), [["old", "R"]]);
@@ -1929,17 +1929,17 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       assert(!await visible("#dialog-body .danger"), "open chat details before showing destructive actions");
       assert.deepEqual(await read(`[...document.querySelectorAll("#dialog-body .member")].map(b =>
         [b.querySelector("bdi").textContent, b.querySelector("small").textContent, b.querySelector(".online").hidden])`),
-        [["Maya的 AI", "Claude", true], ["我的 AI", "Claude", false]]);
+        [["Maya 的 AI", "Claude", true], ["我的 AI", "Claude", false]]);
       assert.match(await read(`document.querySelector("${theirs}").textContent`), /没在看聊天/);
       await tap(theirs);
       assert.deepEqual(await read('[...document.querySelectorAll("#dialog-body button")].map(b => b.textContent)'),
-        ["移出Maya的 AI"]);
+        ["移出 Maya 的 AI"]);
       if (width === 390) await back();
       else await key("Escape", 27);
       assert(await read(`document.activeElement.matches("${theirs}")`));
       await tap(theirs);
       await tap("#dialog-body .danger");
-      assert.equal(await read("document.querySelector('#dialog-body strong').textContent"), "Maya的 AI · Claude");
+      assert.equal(await read("document.querySelector('#dialog-body strong').textContent"), "Maya 的 AI · Claude");
       assert.equal(await read("document.activeElement.textContent"), "取消");
       await enter();
       assert.deepEqual(await commands("DisconnectLink"), []);
@@ -2000,7 +2000,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       await touch("#more");
       await touch(".member");
       await touch(".managing .danger");
-      await held(() => emit("HydrateLink", { ...theirAI, may_remove: true, owner: "Lin", label: "Lin的 AI" }),
+      await held(() => emit("HydrateLink", { ...theirAI, may_remove: true, owner: "Lin", label: "Lin 的 AI" }),
         "DisconnectLink");
       await touch("#more");
       await touch(".exit");
@@ -2107,7 +2107,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     assert.deepEqual(await commands("DisconnectLink"), []);
     await tap("#dialog-close");
     await tap("#more");
-    assert.deepEqual(await read('[...document.querySelectorAll(".member bdi")].map(b => b.textContent)'), ["Maya的 AI"]);
+    assert.deepEqual(await read('[...document.querySelectorAll(".member bdi")].map(b => b.textContent)'), ["Maya 的 AI"]);
     await tap("#dialog-body .exit");
     assert.equal(await read("document.activeElement.textContent"), "取消");
     await enter();
