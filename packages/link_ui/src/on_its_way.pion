@@ -21,12 +21,12 @@ fn Page::stuck_in(self : Page, channel_id : String) -> Int {
 fn Page::newest_said(self : Page, channel_id : String) -> Int64 {
   let cur = self.now()
   let mut key = 0L
-  for u in cur.unsent { if u.said.channel_id == channel_id { key = u.seq() } }
+  for u in cur.unsent { if u.said.channel_id == channel_id && !u.said.alone { key = u.seq() } }
   if key != 0L { return key }
   let mut i = cur.messages.length() - 1
   while i >= 0 {
     let m = cur.messages[i]
-    if m.channel_id == channel_id && m.row == 0L && m.speaker_role != model::SpeakerRole::SystemNote { return self.key_of(m) }
+    if m.channel_id == channel_id && !m.alone && m.row == 0L && m.speaker_role != model::SpeakerRole::SystemNote { return self.key_of(m) }
     i = i - 1
   }
   0L
@@ -43,8 +43,18 @@ fn Page::set_unsent(self : Page, all : Array[model::OnItsWay]) -> Unit {
   self.say()
 }
 
+/// A retry that the device never stored needs the original choice of audience too.
+fn send_words(id : String, req : String, body : String, to : Option[AsideTo]) -> model::Cmd {
+  match to {
+    Some(_) => model::Cmd::TellMyAi(id, req, body)
+    None => model::Cmd::SendMessage(id, req, body)
+  }
+}
+
 /// The person pressed send: it stands in the chat at once.
-fn Page::send_message(self : Page, channel_id : String, body : String, at_ms : Int64) -> Unit {
+fn Page::send_message(self : Page, channel_id : String, body : String, at_ms : Int64, to~ : Option[AsideTo] = None) -> Unit {
+  let alone = to is Some(_)
+  if alone && to != aside_to(self.told.v, channel_id) { return () }
   let place = self.next_place()
   self.sent_here.v = (channel_id, place)
   let made = channel_id != model::new_chat_key
@@ -52,9 +62,9 @@ fn Page::send_message(self : Page, channel_id : String, body : String, at_ms : I
   let req_id = "m-\{at_ms}-\{place}"
   let all : Array[model::OnItsWay] = []
   for u in self.told.v.unsent { all.push(u) }
-  all.push(model::OnItsWay::{ said: model::UnsentMessage::{ channel_id: channel_id, req_id: req_id, body: body, at_ms: at_ms, state: model::SendState::Sending, alone: false }, told: false, asked: true, place })
+  all.push(model::OnItsWay::{ said: model::UnsentMessage::{ channel_id: channel_id, req_id: req_id, body: body, at_ms: at_ms, state: model::SendState::Sending, alone }, told: false, asked: true, place })
   self.set_unsent(all)
-  if made { (self.does.v)(model::Cmd::SendMessage(channel_id, req_id, body)) } else { (self.makes_chat.v)() }
+  if made { (self.does.v)(send_words(channel_id, req_id, body, to)) } else { (self.makes_chat.v)() }
 }
 
 /// The chat of the new card is made: what was written on that is said in it.
@@ -62,7 +72,7 @@ fn Page::chat_is_made(self : Page, channel_id : String) -> Unit {
   let all : Array[model::OnItsWay] = []
   let go : Array[model::UnsentMessage] = []
   for u in self.told.v.unsent {
-    if u.said.channel_id != model::new_chat_key {
+    if u.said.channel_id != model::new_chat_key || u.said.alone {
       all.push(u)
       continue
     }
@@ -88,20 +98,23 @@ fn Page::chat_not_made(self : Page, why : model::Why) -> Unit {
 }
 
 /// The same one once more: under its first id, or there would be two.
-fn Page::send_again(self : Page, one : model::UnsentMessage) -> Unit {
+fn Page::send_again(self : Page, one : model::UnsentMessage, to~ : Option[AsideTo] = None) -> Unit {
+  if one.alone != (to is Some(_)) || (one.alone && to != aside_to(self.told.v, one.channel_id)) { return () }
   if one.channel_id == model::new_chat_key {
     // (all of them: it is their chat that was not made)
     for u in self.told.v.unsent { if u.said.channel_id == model::new_chat_key { self.unsent_is(model::new_chat_key, u.said.req_id, model::SendState::Sending, true) } }
     (self.makes_chat.v)()
     return ()
   }
-  let mut told = false
+  let mut stored : Option[Bool] = None
   for u in self.told.v.unsent {
-    if u.said.channel_id == one.channel_id && u.said.req_id == one.req_id { told = u.told }
+    if u.said.channel_id == one.channel_id && u.said.req_id == one.req_id &&
+        u.said.alone == one.alone && u.said.body == one.body && !u.asked { stored = Some(u.told) }
   }
+  guard stored is Some(told) else { return () }
   self.unsent_is(one.channel_id, one.req_id, model::SendState::Sending, true)
-  // (one the device could not even keep is not there to be sent again)
-  (self.does.v)(if told { model::Cmd::SendAgain(one.channel_id, one.req_id) } else { model::Cmd::SendMessage(one.channel_id, one.req_id, one.body) })
+  // A manual retry of an aside carries the audience shown for this press.
+  (self.does.v)(if told && !one.alone { model::Cmd::SendAgain(one.channel_id, one.req_id) } else { send_words(one.channel_id, one.req_id, one.body, to) })
 }
 
 fn Page::forget_unsent(self : Page, one : model::UnsentMessage) -> Unit {
@@ -186,7 +199,7 @@ fn Page::message_came(self : Page, m : model::ChatMessage) -> Unit {
   }
   let left : Array[model::OnItsWay] = []
   for u in cur.unsent {
-    if !landed && u.said.channel_id == m.channel_id && u.said.body == m.body && m.sent_at_ms >= u.said.at_ms {
+    if !landed && u.said.channel_id == m.channel_id && u.said.alone == m.alone && u.said.body == m.body && m.sent_at_ms >= u.said.at_ms {
       landed = true
       let of_chat = match self.landed.v.get(m.channel_id) {
         Some(all) => all
@@ -327,7 +340,7 @@ fn quiet_button(parent : view::View, desk : Bool, words : String, on_press : () 
 fn unsent_foot(parent : view::View, desk : Bool, page : Page, m : model::ChatMessage) -> Unit {
   if !model::is_unsent(m) { return () }
   let size = if desk { 12.5 } else { 13.0 }
-  page.part(parent, fn(cur : model::UiSnapshot) { match model::unsent_of(cur, m) { Some(u) => Some((u.said.state, model::never_went(cur, u.said), model::nobody_else_yet(cur, u.said.channel_id))); None => None } }, fn(parent : view::View, cur : model::UiSnapshot) -> Unit {
+  page.part(parent, fn(cur : model::UiSnapshot) { match model::unsent_of(cur, m) { Some(u) => Some((u.said.state, model::never_went(cur, u.said), model::nobody_else_yet(cur, u.said.channel_id), if u.said.alone { aside_to(cur, u.said.channel_id) } else { None })); None => None } }, fn(parent : view::View, cur : model::UiSnapshot) -> Unit {
     let one = match model::unsent_of(cur, m) { Some(u) => u.said; None => return () }
     let said = fn(words : String) -> Unit {
       let _ = side_words(parent, desk, fn() { words }, size, 400, 18.0, fn(t) { t.ink2 }, wrap=true).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
@@ -340,7 +353,7 @@ fn unsent_foot(parent : view::View, desk : Bool, page : Page, m : model::ChatMes
     }
     match one.state {
       // (nobody is there to have it yet, however soon it is sent)
-      model::SendState::Sending if model::nobody_else_yet(cur, one.channel_id) => ()
+      model::SendState::Sending if !one.alone && model::nobody_else_yet(cur, one.channel_id) => ()
       model::SendState::Sending => {
         // (most are there before there is anything to say)
         let slow = signals::signal(false)
@@ -379,8 +392,15 @@ fn unsent_foot(parent : view::View, desk : Bool, page : Page, m : model::ChatMes
         })
       }
       model::SendState::NotSent(why) => {
+        let to = if one.alone { aside_to(cur, one.channel_id) } else { None }
+        if one.alone && to is None {
+          said(aside_away())
+          presses([(say_do_not_send(), fn() { page.forget_unsent(one) }), (say_copy(), fn() { (page.copies.v)(one.body) })])
+          return ()
+        }
         said(model::say_not_sent(lang(), why))
-        presses([(say_do_not_send(), fn() { page.forget_unsent(one) }), (say_send_again(), fn() { page.send_again(one) })])
+        if to is Some(who) { said(who.label()) }
+        presses([(say_do_not_send(), fn() { page.forget_unsent(one) }), (say_send_again(), fn() { page.send_again(one, to~) })])
       }
     }
   })

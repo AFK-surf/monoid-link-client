@@ -6,9 +6,21 @@ import "signals"
 import "ui"
 import "view"
 
-/// The one field of the page, and what was written in the chats not on show.
+/// Saved in memory beside the shared drafts. Keep the audience even when its AI goes away.
+struct AsideDraft {
+  writer : String
+  to : AsideTo
+  text : String
+  selection : (Int, Int)
+  active : Bool
+}
+
+/// Sharing a field would also share its undo history. Keep two editors, showing just one.
 struct Drafts {
   field : ui::Field
+  other : signals::Ref[ui::Field]
+  to_ai : signals::Signal[Option[AsideTo]]
+  asides : signals::Ref[Array[AsideDraft]]
   /// Of every chat, the one on show too: what the host keeps while the window is closed (`PageKept`), if it does.
   all : signals::Ref[Array[ChannelDraft]]
   /// Whose words are in the field (`""`: nobody's, and nothing may be sent).
@@ -18,19 +30,62 @@ struct Drafts {
   account : () -> String
 }
 
-fn Drafts::new(all : signals::Ref[Array[ChannelDraft]], account : () -> String) -> Drafts {
-  Drafts::{ field: ui::Field::new(), all, chat: signals::ref_new(""), writer: signals::ref_new(""), account }
+fn Drafts::new(all : signals::Ref[Array[ChannelDraft]], account : () -> String, asides~ : signals::Ref[Array[AsideDraft]] = signals::ref_new([])) -> Drafts {
+  Drafts::{ field: ui::Field::new(), other: signals::ref_new(ui::Field::new()), to_ai: signals::signal(None), asides, all, chat: signals::ref_new(""), writer: signals::ref_new(""), account }
 }
 
 /// Lives as long as `root`. `on_show`: the chat whose field is on show (`""`: none is). One that is not in the list keeps
 /// what was written in it: after a start the chats come one by one, and it may be there yet.
 fn Drafts::follow(self : Drafts, root : view::View, on_show : () -> String) -> Unit {
   root.reacts(on_show, fn(id : String) { self.to(id) })
-  root.reacts(fn() { self.field.text() }, fn(_text : String) { self.note() })
+  root.reacts(fn() { self.editor(self.to_ai.get()).text() }, fn(_text : String) { self.note() })
 }
 
-fn Drafts::note(self : Drafts) -> Unit {
-  self.all.v = save_channel_draft(self.all.v, self.writer.v, self.chat.v, self.field.text())
+fn Drafts::editor(self : Drafts, to : Option[AsideTo]) -> ui::Field {
+  if to is Some(_) { self.other.v } else { self.field }
+}
+
+fn Drafts::note(self : Drafts, leaving~ : Bool = false) -> Unit {
+  guard self.to_ai.untracked() is Some(to) else {
+    self.all.v = save_channel_draft(self.all.v, self.writer.v, self.chat.v, self.field.text())
+    return ()
+  }
+  let writer = self.writer.v
+  let text = self.other.v.text()
+  let rest : Array[AsideDraft] = []
+  for d in self.asides.v { if d.writer != writer || d.to != to { rest.push(d) } }
+  if !leaving || text != "" {
+    rest.push(AsideDraft::{ writer, to, text, selection: self.other.v.selection(), active: !leaving })
+  }
+  self.asides.v = rest
+}
+
+fn Drafts::restore_aside(self : Drafts, target : Option[AsideTo]) -> Unit {
+  if target is None && self.to_ai.untracked() is None { return () }
+  let field = ui::Field::new()
+  if target is Some(to) {
+    for d in self.asides.v {
+      if d.writer == self.writer.v && d.to == to {
+        field.set(d.text)
+        field.pick(d.selection.0, d.selection.1)
+        break
+      }
+    }
+  }
+  self.other.v = field
+  self.to_ai.set(target)
+}
+
+fn Drafts::choose(self : Drafts, page : Page, selected : AsideTo, back : Bool) -> Unit {
+  if self.chat.v != selected.room || self.writer.v != (self.account)() { return () }
+  let was = self.to_ai.untracked()
+  if self.editor(was).composing() { return () }
+  if back {
+    if was != Some(selected) { return () }
+  } else if was is Some(_) || aside_to(page.told.v, selected.room) != Some(selected) { return () }
+  self.note(leaving=back)
+  self.restore_aside(if back { None } else { Some(selected) })
+  self.note()
 }
 
 fn Drafts::to(self : Drafts, id : String) -> Unit {
@@ -40,7 +95,12 @@ fn Drafts::to(self : Drafts, id : String) -> Unit {
   self.note()
   self.chat.v = id
   self.writer.v = account
+  let mut target : Option[AsideTo] = None
+  for d in self.asides.v {
+    if d.writer == account && d.to.room == id && d.active { target = Some(d.to); break }
+  }
   self.field.set(load_channel_draft(self.all.v, self.writer.v, id))
+  self.restore_aside(target)
 }
 
 /// The page of a new chat is that of `id` now: what is being written on it is that chat's.
@@ -52,11 +112,13 @@ fn Drafts::made(self : Drafts, id : String) -> Unit {
 
 /// What is to be sent, and to which chat; taken out of the field. Nothing where the chat on show is not the one it was
 /// written in.
-fn Drafts::take(self : Drafts, on_show : String) -> Option[(String, String)] {
+fn Drafts::take(self : Drafts, on_show : String, to~ : Option[AsideTo] = None) -> Option[(String, String)] {
   let id = self.chat.v
-  let text = self.field.text().trim().to_string()
-  if id == "" || id != on_show || text == "" { return None }
-  self.field.set("")
+  if id == "" || id != on_show || self.writer.v != (self.account)() || to != self.to_ai.untracked() { return None }
+  let field = self.editor(to)
+  let text = field.text().trim().to_string()
+  if text == "" || field.composing() { return None }
+  field.set("")
   self.note()
   Some((id, text))
 }
@@ -64,5 +126,15 @@ fn Drafts::take(self : Drafts, on_show : String) -> Option[(String, String)] {
 /// Another account, or none.
 fn Drafts::forget(self : Drafts) -> Unit {
   self.all.v = []
+  self.asides.v = []
+  self.restore_aside(None)
   self.field.set("")
+}
+
+/// Recheck against the last device event even before the page has repainted.
+fn Drafts::send(self : Drafts, page : Page, room : String, to : Option[AsideTo], now : () -> Int64) -> Unit {
+  if to is Some(_) && to != aside_to(page.told.v, room) { return () }
+  if self.take(room, to~) is Some(said) {
+    page.send_message(said.0, said.1, now(), to~)
+  }
 }
