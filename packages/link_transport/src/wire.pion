@@ -1,0 +1,187 @@
+///| A connection as it is: bytes both ways, over TLS where the address says so, through the proxy this machine is set up with.
+///| The line to the server runs over one (`ws_client.pion`), and HTTP does in an app (`link_app`).
+///|
+///| It is one thread's. That thread waits for what comes in as long as it takes (`Wire::next`). Another thread ends the wait with
+///| the wire's `Waker` when there is something to be sent.
+import "fetch"
+import "net"
+import "tls"
+
+pub struct Wire {
+  is_tls : Bool
+  tcp_fd : Int
+  poller : Option[net::Poller]
+  tls_conn : Option[tls::TlsConn]
+  mut waker : Option[net::WakeHandle]
+  /// It was woken while it did something else than wait for what comes in.
+  mut woken : Bool
+  mut closed : Bool
+}
+
+pub enum Got {
+  Data(Bytes)
+  /// The wait was ended by the wire's `Waker`. The wire is as it was.
+  Woken
+  /// Nothing comes any more, and why.
+  Over(String)
+}
+
+/// Ends the wait of the thread that has the wire: this one, or the next. For any thread.
+pub enum Waker {
+  OverTls(tls::TlsWaker)
+  Plain(net::WakeHandle)
+}
+
+pub fn Waker::wake(self : Waker, w : World) -> Unit {
+  let _ = match self {
+    Waker::OverTls(t) => tls::tls_waker_wake(w, t)
+    Waker::Plain(h) => net::waker_wake(w, h)
+  }
+}
+
+/// Once the wire is closed. Whoever wakes it does this, and wakes nobody after it.
+pub fn Waker::free(self : Waker, w : World) -> Unit {
+  match self {
+    Waker::OverTls(_) => ()
+    Waker::Plain(h) => net::waker_close_unattached(w, h)
+  }
+}
+
+fn Wire::over_tls(tc : tls::TlsConn) -> Wire {
+  Wire::{ is_tls: true, tcp_fd: -1, poller: None, tls_conn: Some(tc), waker: None, woken: false, closed: false }
+}
+
+fn Wire::plain(fd : Int, p : net::Poller) -> Wire {
+  Wire::{ is_tls: false, tcp_fd: fd, poller: Some(p), tls_conn: None, waker: None, woken: false, closed: false }
+}
+
+/// Connects to where `base_url` is, within `timeout_ms`. `alpn`: what may be spoken over TLS, the best first. (What goes to an
+/// `http://` address can be read by all in between: that is for a server on this device.)
+pub fn Wire::open(w : World, base_url : String, alpn : Array[String], timeout_ms : Int) -> Result[Wire, String] {
+  let ep = ws_endpoint_from_base(base_url, "/")?
+  let proxy = if ep.is_tls { system_proxy_for(w, ep)? } else { None }
+  let deadline = ws_ticks() + ws_eff_timeout_ms(timeout_ms).to_int64()
+  Ok(wire_open_ep(w, ep, alpn, deadline, proxy)?.0)
+}
+
+/// What both sides agreed to speak (`Wire::open`). `""`: nothing was said.
+pub fn Wire::speaks(self : Wire) -> String {
+  match self.tls_conn { Some(tc) => tls::tls_alpn(tc); None => "" }
+}
+
+/// What ends the wait of this wire's thread, for the others.
+pub fn Wire::waker(self : Wire, w : World) -> Result[Waker, String] {
+  match (self.tls_conn, self.poller, self.waker) {
+    (Some(tc), _, _) => Ok(Waker::OverTls(tls::tls_waker(tc)))
+    (_, _, Some(h)) => Ok(Waker::Plain(h))
+    (_, Some(p), None) => {
+      let h = net::poller_waker_new(w, p)?
+      self.waker = Some(h)
+      Ok(Waker::Plain(h))
+    }
+    _ => Err("ws missing poller")
+  }
+}
+
+/// A wake that came is not what else is waited for, and is kept for the next wait.
+fn Wire::notes_wake(self : Wire, w : World) -> Unit {
+  match self.waker { Some(h) => if net::waker_drain(w, h) > 0 { self.woken = true }; None => () }
+}
+
+/// What comes next, at most so many bytes of it. It waits as long as it takes.
+pub fn Wire::next(self : Wire, w : World, max_bytes : Int) -> Got {
+  if self.closed { return Got::Over("ws_closed") }
+  match (self.tls_conn, self.poller) {
+    (Some(tc), _) => match tls::tls_read_bytes_result(w, tc, max_bytes, -1) {
+      tls::TlsReadResult::Data(b) => Got::Data(b)
+      tls::TlsReadResult::Woken | tls::TlsReadResult::Timeout => Got::Woken
+      tls::TlsReadResult::Eof => Got::Over("ws_closed")
+      tls::TlsReadResult::Error(e) => Got::Over(ws_tls_err_with_io(w, tc, "ws tls read error: ", e))
+    }
+    (None, Some(p)) => {
+      while true {
+        self.notes_wake(w)
+        if self.woken {
+          self.woken = false
+          return Got::Woken
+        }
+        let sb = StringBuilder::new()
+        match net::tcp_read_nb_result(w, self.tcp_fd, sb, max_bytes) {
+          net::IoResult::Bytes(_) => return Got::Data(sb.to_string().to_bytes())
+          net::IoResult::Eof => return Got::Over("ws_closed")
+          net::IoResult::Error => return Got::Over("ws tcp read error")
+          net::IoResult::WouldBlock => {
+            let _ = net::poller_mod(w, p, self.tcp_fd, net::interest(true, false))
+            if net::poller_wait_result(w, p, -1) is net::WaitResult::Error { return Got::Over("ws poller read error") }
+          }
+        }
+      }
+      Got::Over("ws_closed")
+    }
+    _ => Got::Over("ws missing poller")
+  }
+}
+
+/// All of `data`, within `timeout_ms`.
+pub fn Wire::write(self : Wire, w : World, data : Bytes, timeout_ms : Int) -> Result[Unit, String] {
+  if self.closed { return Err("ws connection closed") }
+  match (self.tls_conn, self.poller) {
+    (Some(tc), _) => {
+      let _ = tls::tls_set_timeout(w, tc, 0, ws_eff_timeout_ms(timeout_ms))
+      let mut off = 0
+      while off < data.length() {
+        let chunk = if off == 0 { data } else { data.slice(off, data.length()) }
+        match tls::tls_write_bytes(w, tc, chunk) {
+          Ok(n) => {
+            if n <= 0 { return Err("ws tls write stalled") }
+            off = off + n
+          }
+          Err(e) => return Err(ws_tls_err_with_io(w, tc, "ws tls write failed: ", e))
+        }
+      }
+      Ok(())
+    }
+    (None, Some(p)) => ws_write_all_tcp(w, self.tcp_fd, p, data, timeout_ms, wire=self)
+    _ => Err("ws missing poller")
+  }
+}
+
+/// What comes within `timeout_ms`. `None`: nothing did.
+fn Wire::read(self : Wire, w : World, max_bytes : Int, timeout_ms : Int) -> Result[Option[Bytes], String] {
+  if self.closed { return Err("ws_closed") }
+  match (self.tls_conn, self.poller) {
+    (Some(tc), _) => match tls::tls_read_bytes_result(w, tc, max_bytes, timeout_ms) {
+      tls::TlsReadResult::Data(b) => Ok(Some(b))
+      tls::TlsReadResult::Timeout => Ok(None)
+      tls::TlsReadResult::Woken => Ok(None)
+      tls::TlsReadResult::Eof => Err("ws_closed")
+      tls::TlsReadResult::Error(e) => Err(ws_tls_err_with_io(w, tc, "ws tls read error: ", e))
+    }
+    (None, Some(p)) => tcp_read_chunk_deadline(w, self.tcp_fd, p, max_bytes, ws_ticks() + timeout_ms.to_int64(), wire=self)
+    _ => Err("ws missing poller")
+  }
+}
+
+/// `last`: what is said before it is closed, if that can still be said quickly.
+pub fn Wire::close(self : Wire, w : World, last~ : Bytes = Bytes::new(0)) -> Unit {
+  if self.closed { return () }
+  self.closed = true
+  match (self.tls_conn, self.poller) {
+    (Some(tc), _) => {
+      if last.length() > 0 {
+        let _ = tls::tls_set_timeout(w, tc, 0, WS_CLOSE_WRITE_TIMEOUT_MS)
+        let _ = tls::tls_write_bytes(w, tc, last)
+      }
+      tls::tls_close(w, tc)
+    }
+    (None, Some(p)) => close_tcp_poller(w, self.tcp_fd, p)
+    _ => ()
+  }
+}
+
+fn system_proxy_for(w : World, ep : WsEndpoint) -> Result[Option[fetch::Url], String] {
+  match fetch::resolve_system_proxy(w, ws_proxy_origin(ep)) {
+    Ok(v) => Ok(v)
+    Err(e) => Err("ws proxy resolve failed: " + ws_proxy_error_label(e.kind))
+  }
+}

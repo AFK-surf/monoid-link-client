@@ -1,0 +1,182 @@
+import "net"
+import "websocket"
+
+fn test_ok[T](r : Result[T, String]) -> T {
+  match r { Ok(v) => v; Err(e) => panic(e) }
+}
+
+test "a wait on a wire ends when another thread wakes it, and the wire goes on" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, lfd)
+      // (what was sent after the wake, and only then an answer)
+      let asked = test_read_exact(w, fd, 4)
+      if asked.to_string() == "ask!" { let _ = tcp_write(w, fd, "told") }
+      let _ = tcp_read(w, fd, 1)
+      tcp_close(w, fd)
+    })
+    let wire = test_ok(Wire::open(w, "http://127.0.0.1:" + port.to_string(), [], 3000))
+    debug_assert(wire.speaks() == "", "nothing was agreed on without TLS")
+    let waker = test_ok(wire.waker(w))
+    let _ = spawn(s, fn() -> Unit { waker.wake(w) })
+    debug_assert(wire.next(w, 4096) is Got::Woken, "the wait is over, with nothing come in")
+    debug_assert(wire.write(w, "ask!".to_bytes(), 1000).is_ok(), "the wire is as it was")
+    let said = StringBuilder::new()
+    while said.length() < 4 {
+      match wire.next(w, 4096) {
+        Got::Data(b) => said.write_bytes(b)
+        Got::Woken => panic("nobody woke it again")
+        Got::Over(why) => panic(why)
+      }
+    }
+    debug_assert(said.to_string() == "told", "and what comes in is had")
+    wire.close(w)
+    waker.free(w)
+    // (nothing happens any more, and nobody else's descriptor is touched)
+    waker.wake(w)
+    debug_assert(wire.next(w, 1) is Got::Over(_), "a closed wire has nothing more")
+  })
+  tcp_close(w, lfd)
+}
+
+test "a wake before the wait is not lost" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  scope(w, fn(s : Scope) -> Unit {
+    let done : Channel[Int] = Channel::new(0)
+    let _ = spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, lfd)
+      let _ = done.recv()
+      tcp_close(w, fd)
+    })
+    let wire = test_ok(Wire::open(w, "http://127.0.0.1:" + port.to_string(), [], 3000))
+    let waker = test_ok(wire.waker(w))
+    waker.wake(w)
+    waker.wake(w)
+    debug_assert(wire.next(w, 16) is Got::Woken, "it was woken before it waited")
+    done.send(1)
+    debug_assert(wire.next(w, 16) is Got::Over("ws_closed"), "both wakes were one, and then the other side went")
+    wire.close(w)
+    waker.free(w)
+  })
+  tcp_close(w, lfd)
+}
+
+test "a wake that comes while something is written is neither lost nor waited on" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  scope(w, fn(s : Scope) -> Unit {
+    let done : Channel[Int] = Channel::new(0)
+    let _ = spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, lfd)
+      // (it reads nothing of all that)
+      let _ = done.recv()
+      tcp_close(w, fd)
+    })
+    let wire = test_ok(Wire::open(w, "http://127.0.0.1:" + port.to_string(), [], 3000))
+    let waker = test_ok(wire.waker(w))
+    waker.wake(w)
+    debug_assert(wire.write(w, Bytes::new(64 * 1024 * 1024), 60) is Err("ws tcp write timeout"), "more than fits on the way")
+    match waker {
+      Waker::Plain(h) => debug_assert(net::waker_drain(w, h) == 0, "it did not end each wait of the write at once")
+      _ => panic("no TLS here")
+    }
+    // (so that no wait of this is for good)
+    done.send(1)
+    debug_assert(wire.next(w, 16) is Got::Woken, "and it is told of the wake")
+    debug_assert(wire.next(w, 16) is Got::Over(_), "once")
+    wire.close(w)
+    waker.free(w)
+  })
+  tcp_close(w, lfd)
+}
+
+test "what has no time left is not begun" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  let ep = test_ok(ws_endpoint_from_base("http://127.0.0.1:" + port.to_string(), "/"))
+  debug_assert(wire_open_ep(w, ep, [], ws_ticks() - 1L, None) is Err("ws connect timeout"), "it does not take the usual time instead")
+  tcp_close(w, lfd)
+}
+
+/// A server that makes a line of the one who connects next, hears one text, and sends `last` before it goes.
+fn test_line_that_ends(w : World, lfd : Int, last : ImmBytes) -> Unit {
+  let fd = tcp_accept(w, lfd)
+  let accept = test_ws_accept_header(test_read_http_head(w, fd))
+  let _ = tcp_write(w, fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+  let _ = tcp_read(w, fd, 64)
+  test_write_bytes(w, fd, last.to_bytes())
+  tcp_close(w, fd)
+}
+
+test "a line tells the code and the words it was closed with" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  let close = fn(how : Option[websocket::CloseFrame]) -> ImmBytes { websocket::encode_message(websocket::Message::Close(how), None).to_imm() }
+  let ends : Array[(ImmBytes, Option[(Int, String)])] = [
+    (close(Some(websocket::CloseFrame::{ code: 1000, reason: "replaced" })), Some((1000, "replaced"))),
+    (close(None), Some((1005, ""))),
+    // (it is just gone)
+    (Bytes::new(0).to_imm(), None),
+  ]
+  for one in ends {
+    let (last, told) = one
+    scope(w, fn(s : Scope) -> Unit {
+      let _ = spawn(s, fn() -> Unit { test_line_that_ends(w, lfd, last) })
+      let conn = test_ok(ws_connect_path_via_proxy(w, "http://127.0.0.1:" + port.to_string(), "/v1/ws", 3000, None))
+      debug_assert(ws_closed_with(conn) is None, "it is not closed yet")
+      debug_assert(ws_send_text(w, conn, "hello").is_ok(), "sent")
+      debug_assert(ws_next_text(w, conn).is_err(), "it is over")
+      debug_assert(ws_closed_with(conn) == told, "what the other side said")
+      ws_close(w, conn)
+    })
+  }
+  tcp_close(w, lfd)
+}
+
+test "a line says what came while its thread waited, answers pings, and tells how it was closed" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  let heard : Channel[String] = Channel::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, lfd)
+      let head = test_read_http_head(w, fd)
+      let accept = test_ws_accept_header(head)
+      let _ = tcp_write(w, fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+      let their = websocket::Decoder::new(websocket::Role::Server, 65536)
+      let mut asked = ""
+      while asked == "" {
+        match their.next_message() {
+          Ok(Some(websocket::Message::Text(t))) => asked = t
+          Ok(Some(_)) => ()
+          Ok(None) => their.feed(tcp_read(w, fd, 4096).to_bytes())
+          Err(_) => break
+        }
+      }
+      test_write_bytes(w, fd, websocket::encode_message(websocket::Message::Ping("p".to_bytes()), None))
+      let mut pong = ""
+      while pong == "" {
+        match their.next_message() {
+          Ok(Some(websocket::Message::Pong(b))) => pong = b.to_string()
+          Ok(Some(_)) => ()
+          Ok(None) => their.feed(tcp_read(w, fd, 4096).to_bytes())
+          Err(_) => break
+        }
+      }
+      test_write_bytes(w, fd, websocket::encode_message(websocket::Message::Text(asked + " " + pong), None))
+      test_write_bytes(w, fd, websocket::encode_message(websocket::Message::Close(Some(websocket::CloseFrame::{ code: 4001, reason: "over" })), None))
+      let _ = tcp_read(w, fd, 64)
+      tcp_close(w, fd)
+    })
+    let conn = test_ok(ws_connect_path_via_proxy(w, "http://127.0.0.1:" + port.to_string(), "/v1/ws", 3000, None))
+    let waker = test_ok(ws_waker(w, conn))
+    // (as an app has it: one thread waits, another one has something to say)
+    let _ = spawn(s, fn() -> Unit { waker.wake(w) })
+    debug_assert(ws_next_text(w, conn) is Ok(None), "woken")
+    debug_assert(ws_send_text(w, conn, "hello").is_ok(), "sent")
+    match ws_next_text(w, conn) { Ok(Some(t)) => heard.send(t); _ => panic("nothing came") }
+    match ws_next_text(w, conn) { Err(e) => heard.send(e); _ => panic("it was closed") }
+    ws_close(w, conn)
+    waker.free(w)
+  })
+  debug_assert(heard.recv() is Some("hello p"), "what was said came, after the ping was answered")
+  debug_assert(heard.recv() is Some("ws_closed:code=4001"), "and how it was closed")
+  tcp_close(w, lfd)
+}
