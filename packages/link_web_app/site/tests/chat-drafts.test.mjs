@@ -331,8 +331,11 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert.equal(await read("editor.value"), "mine");
   });
 
-  await t.test("the invitation makes room for Join when text is enlarged", async () => {
-    for (const [width, lang] of [[390, "en"], [375, "en"], [320, "ja"]]) {
+  // Chrome can count taps near the same spot across navigations as a double
+  // tap. Give each phone a fresh tab so each press really is the first.
+  for (const [width, lang] of [[390, "en"], [375, "en"], [320, "ja"]]) {
+    await t.test(`the invitation makes room for Join when text is enlarged (${lang} ${width}px)`, async phone => {
+      const { mount, run, emit, read, tap, commands } = await chat(phone);
       await mount({ width, lang, joining: true });
       await run('document.documentElement.style.fontSize = "32px"');
       await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "Shall we look at the new samples on Friday afternoon?", ai: "Codex" });
@@ -347,8 +350,8 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       await tap("#chat-dialog.join button.primary", null, 8, true);
       assert.deepEqual(await commands("EnterByLink"), [[1]]);
       assert(await read("document.activeElement === editor"));
-    }
-  });
+    });
+  }
 
   await t.test("the invitation reads as shown and Enter joins just once", async () => {
     for (const [width, lang, name, title, action, owner] of [
