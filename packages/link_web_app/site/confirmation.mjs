@@ -7,7 +7,7 @@ export function trackClicks(panel) {
   // The editor can already be under a finger before this script loads.
   // Only accept a pointer click that started here, on this same button
   // (null for the backdrop). No pointerdown is distinct from the backdrop.
-  let pressed;
+  let pressed, space;
   panel.addEventListener("pointerdown", e => {
     if (e.isPrimary) pressed = e.target.closest("button");
   }, true);
@@ -26,6 +26,16 @@ export function trackClicks(panel) {
   }
   panel.addEventListener("mousedown", checkPress, true);
   panel.addEventListener("click", checkPress, true);
+  // Space activates a button on release. Only the original press counts,
+  // even when a held key repeats after the new question appears.
+  panel.addEventListener("keydown", e => {
+    if (e.key === " " && !e.repeat) space = e.target;
+  }, true);
+  panel.addEventListener("keyup", e => {
+    if (e.key !== " ") return;
+    if (e.target.matches("button") && space !== e.target) e.preventDefault();
+    space = undefined;
+  });
   let last, shown = 0;
   panel.addEventListener("click", e => {
     last = e.detail && { x: e.clientX, y: e.clientY, at: e.timeStamp };
@@ -35,10 +45,14 @@ export function trackClicks(panel) {
     reset() {
       last = undefined;
       shown = 0;
-      pressed = undefined;
+      pressed = space = undefined;
     },
-    // A server reply may replace the warning long after the first click.
-    shown() { shown = performance.now(); },
+    // Close and the backdrop can be the same targets across questions.
+    // Invalidate held presses but keep the last click for repeated taps.
+    shown() {
+      pressed = space = undefined;
+      shown = performance.now();
+    },
     repeated(e) {
       // A new button can reset the click count. Allow for touch adjustment
       // within half a 44px target. Keyboard and assistive clicks have count 0.

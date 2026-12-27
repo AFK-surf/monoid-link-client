@@ -160,6 +160,7 @@ test("HTTP preserves the signed body, error statuses and UTF-8 split across chun
   assert.equal(init.headers.Accept, "application/json");
   assert.equal(init.credentials, "same-origin");
   assert.equal(init.cache, "no-store");
+  assert.equal(init.redirect, "error");
   assert.deepEqual(init.body, utf8.encode(body));
   assert.deepEqual(calls, [["http", 1, 503, "\uFEFF🕊️🙂"]]);
 });

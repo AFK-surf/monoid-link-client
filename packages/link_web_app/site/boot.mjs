@@ -7,7 +7,7 @@ import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
 // These constants are supplied by build-dist for the selected language only.
-export function mount(consumeLink, pendingHash, request, assets, pairRequest, download, phone, safari) {
+export function mount(consumeLink, pendingHash, request, assets, pairRequest, download, phone, safari, back = null) {
   const shellLang = __LINK_LANG__;
   const copies = clipboard(__LINK_SHELL__.clipboard);
   const get = id => document.getElementById(id);
@@ -21,11 +21,13 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
   const take = get("tab-take");
 
   // A new invitation pasted while loading takes precedence over the first.
-  pendingHash = consumeLink() || pendingHash;
+  pendingHash = back === null ? consumeLink() || pendingHash : "";
   const how = location.pathname === "/" && !pendingHash && get("how");
   // `/pair#…` is the code another device of mine shows; `/pair` alone, on a computer, is to show one. Neither is a way into
   // a chat, nor in the address any more.
-  let pairs = null;
+  let pairs = back === null ? null : { t: "SignInBack", a: [back] };
+  back = null;
+  if (pairs) window.addEventListener("pagehide", () => { pairs = null; }, { once: true });
   if (location.pathname === "/pair") {
     if (pendingHash) pairs = { t: "PairScan", a: [pendingHash] };
     else if (!phone) pairs = { t: "PairShow", a: [] };
@@ -195,7 +197,7 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
   window.addEventListener("online", () => retryOnline ? start() : wake());
   window.addEventListener("hashchange", () => {
     const hash = consumeLink();
-    if (!hash || !allowed()) return;
+    if (!hash || !allowed() || pairs?.t === "SignInBack") return;
     pairs = null;
     if (!ready && !joining) {
       joining = true;
@@ -211,6 +213,14 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
     switch (kind) {
       case "ui": {
         const event = JSON.parse(arg);
+        if (event.t === "OpenUrl") {
+          const url = Array.isArray(event.a) && event.a.length === 1 && event.a[0];
+          try {
+            if (ready && chat.awaitingSignIn() && typeof url === "string" && /^https:\/\/[^/]/i.test(url) &&
+                !/[\s\\\x00-\x1f\x7f]/.test(url) && new URL(url).protocol === "https:") location.assign(url);
+          } catch {}
+          return;
+        }
         if (event.t === "RemovedHere") sayNews(0);
         return chat.receive(event);
       }

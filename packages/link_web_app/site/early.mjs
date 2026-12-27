@@ -15,13 +15,20 @@ function consumeLink() {
   return hash;
 }
 
-let pendingHash = embedded ? "" : consumeLink();
+// Keep even an empty reply. A fragment on this route is never an invitation.
+// Remove the whole address before any download or retry can use it again.
+let back = location.pathname === "/signed-in" ? location.search.slice(1) : null;
+if (back !== null) {
+  try { history.replaceState(null, "", "/"); } catch { location.replace("/"); }
+  window.addEventListener("pagehide", () => { back = null; }, { once: true });
+}
+let pendingHash = embedded || back !== null ? "" : consumeLink();
 
 // On a computer even a bare /pair opens a code. Use the same input mode
 // for the first paint, the early fetch and the eventual pairing screen.
 const visitsPair = !embedded && location.pathname === "/pair";
 const phone = matchMedia("(pointer: coarse)").matches;
-const joining = !!pendingHash || (visitsPair && !phone);
+const joining = back !== null || !!pendingHash || (visitsPair && !phone);
 if (embedded || joining) document.documentElement.classList.add("joining");
 
 // Share one fetch with the module. A preload can still cause WebKit to
@@ -83,7 +90,8 @@ async function load(id) {
   retry.onclick = null;
   if (embedded) return page.openElsewhere(lang, /MicroMessenger/i.test(navigator.userAgent));
   page.mount(consumeLink, pendingHash, request, { ...assets, pair },
-    pairing, controller, phone, detectOpenedInSafari());
+    pairing, controller, phone, detectOpenedInSafari(), back);
+  back = null;
   pendingHash = "";
   request = null;
   pairing = null;

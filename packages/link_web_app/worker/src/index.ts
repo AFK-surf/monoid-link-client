@@ -47,14 +47,18 @@ const PAGE_HEADERS = [
 const SHOWN_AT = new Map([
   // The front page reads the code another device shows from what stands after `#`.
   ["/pair", "/"],
+  // The front page reads the reply to a web sign-in from its own address.
+  ["/signed-in", "/"],
   // Which app may open the links of this site. No file of the site has a name that begins with a dot.
   ["/.well-known/assetlinks.json", "/assetlinks.json"],
 ]);
+// A browser caches a page under its whole address. Both sign-in replies arrive in the query.
+const SIGN_IN_CACHE = ["Cache-Control", "no-store, no-transform"] as const;
+const WEB_SIGNED_IN_HEADERS = [SIGN_IN_CACHE, ["Vary", "Accept-Encoding"]] as const;
 // Where signing in for the app ends. The phone opens the app there. Its browser shows a page where it does not.
 const SIGNED_IN = "/app/signed-in";
 const SIGNED_IN_HEADERS = [
-  // A browser keeps a page under its whole address, and what signing in gave stands in this one.
-  ["Cache-Control", "no-store, no-transform"],
+  SIGN_IN_CACHE,
   // (that file has no ending that says what it is)
   ["Content-Type", "text/html; charset=utf-8"],
 ] as const;
@@ -260,6 +264,7 @@ export default {
     }
 
     const at = SHOWN_AT.get(pathname) ?? pathname;
+    const pageHeaders = pathname === "/signed-in" ? WEB_SIGNED_IN_HEADERS : PAGE_HEADERS;
     // Use the browser's original encoding list if the edge rewrote the header.
     // Keep conditional requests so a return visit can still cost no body at all.
     const page = at === "/" ? "/index.html.br" : at === "/join" ? "/join.html.br" : null;
@@ -269,7 +274,7 @@ export default {
       const packed = await env.ASSETS.fetch(new Request(url.origin + page, request));
       if (packed.status === 200 || packed.status === 304) {
         return withSecurityHeaders(packed, [
-          ...PAGE_HEADERS,
+          ...pageHeaders,
           ["Content-Type", "text/html; charset=utf-8"],
           ["Content-Encoding", "br"],
         ]);
@@ -277,7 +282,7 @@ export default {
     }
 
     // `/join` is served directly from static `join.html` (generated alongside `index.html`).
-    // What stands after `?` goes no further: what signing in gave stands there, and it is the app's.
+    // Neither sign-in reply belongs in a request for a static file.
     const assetResp = await env.ASSETS.fetch(new Request(url.origin + at, request));
     if (assetResp.status >= 400) return withSecurityHeaders(assetResp, [["Cache-Control", "no-store"]]);
     const isHtml =
@@ -289,7 +294,7 @@ export default {
     // from running, but the page is to have nothing in it that was not built.
     return withSecurityHeaders(
       assetResp,
-      at === SIGNED_IN ? SIGNED_IN_HEADERS : isHtml ? PAGE_HEADERS : undefined,
+      at === SIGNED_IN ? SIGNED_IN_HEADERS : isHtml ? pageHeaders : undefined,
     );
   },
 };
