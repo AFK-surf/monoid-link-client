@@ -1,7 +1,7 @@
 import { mountMessages, showAgentName, speechBubble } from "./messages.mjs";
 import { chatWords } from "./chat-words.mjs";
 import { trackClicks } from "./confirmation.mjs";
-import { canFold, ended, listText, liveLinks, peerName, putMessage, room, roomName, setStatus, updateUnsent, waiting, writable } from "./rooms.mjs";
+import { canFold, ended, listText, liveLinks, named, peerName, putMessage, room, roomName, setStatus, updateUnsent, waiting, writable } from "./rooms.mjs";
 
 function element(tag, text, cls) {
   const node = document.createElement(tag);
@@ -724,7 +724,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const reconnecting = r.id && disconnected();
     const away = mine.length && !reconnecting && mine.every(l => r.aiNow.get(l.link_id) === "Away") && mine[0];
     const warning = r.doubt?.peer || state.doubts.has(r.channel?.peer_user_id)
-      ? w.peerWarning.replace("{}", () => peerName(r, w)) : r.doubt?.order ? w.orderWarning : "";
+      ? named(w.peerWarning, peerName(r, w)) : r.doubt?.order ? w.orderWarning : "";
     // The invitation is made before the first send. Dropping a failed send does not change its preview.
     const preview = waiting(r) ? r.task : "";
     const guide = !r.alone && !hasAgents && waiting(r) && (r.unsent.length || r.visibleCount)
@@ -1206,7 +1206,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!buttons.length) return dismiss();
     const title = () => {
       const peer = peerName(r, w);
-      return peer !== w.peer ? w.chatWith.replace("{}", () => peer) : w.details;
+      return peer !== w.peer ? named(w.chatWith, peer) : w.details;
     };
     panel(title(), ...buttons);
     updates.push(() => setText(byId("dialog-title"), title()));
@@ -1248,7 +1248,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     });
     if (call) actions.push(call);
     if (link.owner_is_me && link.state === "Connected") actions.push(button(w.change, () => ask(true)));
-    const removeLabel = () => w.removeNamed.replace("{}", who);
+    const removeLabel = () => named(w.removeNamed, who());
     const disconnect = button(removeLabel(), () => ask(false), "danger");
     actions.push(disconnect);
     // On wide screens the header takes the clicked row's place so a second
@@ -1437,8 +1437,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function invitationPage(from) {
     state.joining = true;
     state.from = from;
-    // Keep a Latin name or number distinct from the Chinese words that follow.
-    const name = lang?.startsWith("zh") ? from.name?.replace(/[\p{Script=Latin}0-9]$/u, "$& ") : from.name;
+    const name = from.name;
     const offer = element("section");
     offer.id = "offer";
     if (from.task) {
@@ -1447,7 +1446,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       offer.append(speechBubble(details, "div"));
     }
     if (from.ai) {
-      offer.append(element("small", name ? w.theirAI.replace("{}", () => name) : w.peerAI));
+      offer.append(element("small", name ? named(w.theirAI, name) : w.peerAI));
     }
     const note = element("p", w.joinNote);
     note.id = "join-note";
@@ -1467,7 +1466,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }, "primary");
     enter.setAttribute("aria-describedby", note.id);
     enter.append(submit.firstElementChild.cloneNode(true), w.joinAction);
-    panel(name ? w.invitedBy.replace("{}", () => name) : w.invited, offer, enter);
+    panel(name ? named(w.invitedBy, name) : w.invited, offer, enter);
     dialog.className = "join";
     if (state.guest) offer.setAttribute("aria-description", w.guest);
     enter.focus({ preventScroll: true });
@@ -1558,7 +1557,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         !link.is_app_link && link.visible !== false && !disconnected() &&
         (confirmed || before?.state === "PendingAdmit" || r.words?.id === link.link_id) &&
         !list.open && !dialog.open && (state.receipt || !byId("chat-note").textContent)) {
-      tell(w.joined.replace("{}", () => agentName(link)), false, link.link_id);
+      tell(named(w.joined, agentName(link)), false, link.link_id);
     }
     link.state = "Connected";
   }
