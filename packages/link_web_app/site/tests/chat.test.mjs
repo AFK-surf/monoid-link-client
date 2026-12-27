@@ -37,7 +37,7 @@ async function chat(t) {
       shown_body: agent ? "reply" : "same", author: agent ? "Maya的 AI" : "Maya",
       mine: false, agent, sent_at_ms: "500" }],
   });
-  async function mount({ width = 1280, joining = false, before = "", lang = "zh" } = {}) {
+  async function mount({ width = 1280, joining = false, before = "", lang = "zh", safari = false } = {}) {
     await open(width);
     if (before) await type(before);
     // Only the Pion and clipboard ports are replaced. Load the real HTML,
@@ -52,7 +52,7 @@ async function chat(t) {
       window.gives = ({ t, a: [place] }) => chat.receive({ t: "Gives", a: t === "WordsFor"
         ? [place, "WordsOf", "L", "instructions", "20000"] : [place, "LinkOf", place, link, "20000"] });
       window.chat = mountChat({
-        root: document.querySelector("#app"), composer: editor, lang: ${JSON.stringify(lang)}, joining: ${joining},
+        root: document.querySelector("#app"), composer: editor, lang: ${JSON.stringify(lang)}, joining: ${joining}, safari: ${safari},
         send: cmd => { sent.push(cmd); if (/^(Words|Link)For$/.test(cmd.t)) gives(cmd); return true; },
         copy: async text => { window.activeCopy = navigator.userActivation.isActive; copied.push(text); return true; },
       });
@@ -875,7 +875,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert(await visible("#offer #join-note"));
       const note = await read("document.getElementById('join-note').innerText");
       assert.match(note, /AI/);
-      if (lang === "zh") assert.match(note, /不用注册.*直接回复.*双方和加入的 AI/);
+      if (lang === "zh") assert.match(note, /不用注册.*直接回复.*双方和加入的 AI.*普通消息/);
       assert.equal((await speech("#dialog-body button.primary"))[1], note);
       assert(await read("document.querySelector('#dialog-body button.primary').getBoundingClientRect().bottom <= innerHeight"));
       assert.deepEqual(await commands("EnterByLink"), []);
@@ -2223,6 +2223,25 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     assert(!await visible("#more"), "no empty menu");
   });
 
+  await t.test("privacy distinguishes shared messages, private replies and copies on other devices", async () => {
+    for (const safari of [false, true]) {
+      await mount({ width: 390, safari });
+      await resume();
+      await emit("KeptElsewhere", true);
+      await tap("#history");
+      await tap("#profile");
+      await tap("#dialog-body button.primary + button");
+      assert.equal(await read('document.getElementById("dialog-title").innerText'), "隐私说明");
+      const text = await read('document.getElementById("dialog-body").innerText');
+      assert.match(text, /清除浏览器数据.*其他设备/);
+      assert.equal(text.includes("七天"), safari);
+      assert.match(text, /双方和加入的 AI 都能看到普通消息/);
+      assert.match(text, /对方和对方的 AI 看不到内容/);
+      assert.match(text, /可能知道.*私下/);
+      assert.match(text, /服务器看不到消息内容.*连了几台设备.*什么时候连的/);
+    }
+  });
+
   await t.test("a repeated click cannot retry or force clearing after a failure", async () => {
     for (const force of [false, true]) {
       await mount({ width: 390 });
@@ -2291,6 +2310,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       await tap("#dialog-body .danger");
       const said = await read("document.querySelector('#dialog-body p').textContent");
       assert.equal(said.includes("找不回来"), !elsewhere);
+      if (!elsewhere) assert.match(said, /只存在这台设备上的聊天/);
       assert.equal(said.includes("别的设备上的聊天不动"), elsewhere);
     }
   });
@@ -2305,7 +2325,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     await tap("#profile");
     await tap("#dialog-body .danger");
     const detail = () => read("document.querySelector('#dialog-body p').innerText");
-    assert.match(await detail(), /1 条消息.*找不回来/);
+    assert.match(await detail(), /1 条消息.*只存在这里的聊天.*找不回来/);
     await emit("KeptElsewhere", true);
     assert.match(await detail(), /1 条消息.*别的设备上的聊天不动/);
     await tap(".choices .danger", () => emit("KeptElsewhere", false));
