@@ -3,6 +3,7 @@
 import {
   openStoreDb,
   claimOwner,
+  committed,
   loadEncryptedState,
   saveEncryptedState,
   clearEncryptedStore,
@@ -22,9 +23,9 @@ function numbered(value) {
   return [Number(at) || 0, Number(n), value.slice(colon + 1)];
 }
 
-export function openSession({ post, onTaken, onFailure, onEmpty }) {
+export function openSession({ post, onTaken, onFailure, onEmpty, onSlow }) {
   const owner = newOwner();
-  let db, channel, initial;
+  let db, channel, initial, connect, timer;
   let claimed = false;
   let closed = false;
   let loaded = false;
@@ -39,6 +40,8 @@ export function openSession({ post, onTaken, onFailure, onEmpty }) {
 
   function stop() {
     closed = true;
+    connect = null;
+    clearTimeout(timer);
     channel?.close();
     db?.close();
     initial = db = null;
@@ -56,26 +59,17 @@ export function openSession({ post, onTaken, onFailure, onEmpty }) {
   async function checkOwner() {
     if (closed || !claimed || !db) return;
     try {
-      const current = await new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE_META);
-        const get = tx.objectStore(STORE_META).get(OWNER_ID);
-        // A successful read can still have an open transaction. Closing
-        // and deleting the database then can block on our own connection.
-        tx.oncomplete = () => resolve(get.result);
-        tx.onabort = () => reject(tx.error);
-      });
-      if (current !== owner) taken();
+      const tx = db.transaction(STORE_META);
+      const get = tx.objectStore(STORE_META).get(OWNER_ID);
+      // Closing and deleting before the transaction completes could block on our own connection.
+      await committed(tx);
+      if (get.result !== owner) taken();
     } catch {
       taken();
     }
   }
 
-  async function open() {
-    const handle = await openStoreDb(indexedDB);
-    if (closed) {
-      handle.close();
-      return;
-    }
+  async function restore(handle) {
     db = handle;
     await claimOwner(db, owner);
     if (closed) return;
@@ -98,13 +92,47 @@ export function openSession({ post, onTaken, onFailure, onEmpty }) {
     // The transaction's owner check is authoritative even without broadcasts.
   }
 
-  initial = open().catch(() => {
+  // An open request can stay silent and cannot be cancelled. Race only
+  // connections: exactly one may claim ownership and read the chats.
+  initial = new Promise((resolve, reject) => {
+    let pending = 0;
+    connect = async () => {
+      pending++;
+      let handle;
+      try {
+        handle = await openStoreDb(indexedDB);
+      } catch (error) {
+        if (!--pending) reject(error);
+        return;
+      }
+      if (!connect) return handle.close();
+      connect = null;
+      clearTimeout(timer);
+      resolve(restore(handle));
+    };
+    connect();
+    timer = setTimeout(retry, 4000);
+  }).catch(() => {
+    connect = null;
+    clearTimeout(timer);
     if (!closed) onFailure();
     return null;
   });
 
+  function retry() {
+    if (!connect) return;
+    connect();
+    timer = setTimeout(() => {
+      timer = null;
+      if (!initial) onSlow?.();
+    }, 4000);
+  }
+
   function read() {
     if (!initial) return;
+    // Both attempts can stall while the core is downloading. Leave its
+    // own retry button alone until it asks for the chats.
+    if (connect && timer === null) onSlow?.();
     initial.then(state => {
       if (closed || !state) return;
       loaded = true;
@@ -179,7 +207,7 @@ export function openSession({ post, onTaken, onFailure, onEmpty }) {
   }
 
   return {
-    read, clear, told, stop, checkOwner,
+    read, retry, clear, told, stop, checkOwner,
     part(arg) {
       const [at, n, text] = numbered(arg);
       if (!closed && loaded) person(at).parts.set(n, text);

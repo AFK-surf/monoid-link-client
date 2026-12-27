@@ -25,14 +25,8 @@ export function openStoreDb(idb) {
     const req = idb.open(IDB_NAME, IDB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_KEYS)) {
-        db.createObjectStore(STORE_KEYS);
-      }
-      if (!db.objectStoreNames.contains(STORE_STATE)) {
-        db.createObjectStore(STORE_STATE);
-      }
-      if (!db.objectStoreNames.contains(STORE_META)) {
-        db.createObjectStore(STORE_META);
+      for (const name of [STORE_KEYS, STORE_STATE, STORE_META]) {
+        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
       }
     };
     req.onsuccess = () => {
@@ -48,30 +42,20 @@ export function openStoreDb(idb) {
   });
 }
 
-export function claimOwner(db, ownerId) {
+// A request can succeed and the transaction still abort. Wait for the
+// transaction and let the promise settle once, even on error then abort.
+export function committed(tx) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_META, "readwrite");
-    let settled = false;
-    tx.oncomplete = () => {
-      if (!settled) {
-        settled = true;
-        resolve({ ok: true });
-      }
-    };
-    tx.onerror = () => {
-      if (!settled) {
-        settled = true;
-        reject(tx.error || new Error("claimOwner failed"));
-      }
-    };
-    tx.onabort = () => {
-      if (!settled) {
-        settled = true;
-        reject(tx.error || new Error("claimOwner aborted"));
-      }
-    };
-    tx.objectStore(STORE_META).put(ownerId, OWNER_ID);
+    tx.oncomplete = () => resolve();
+    tx.onerror = tx.onabort = () => reject(tx.error || new Error("transaction failed"));
   });
+}
+
+export async function claimOwner(db, ownerId) {
+  const tx = db.transaction(STORE_META, "readwrite");
+  tx.objectStore(STORE_META).put(ownerId, OWNER_ID);
+  await committed(tx);
+  return { ok: true };
 }
 
 // Atomic single-DEK creation:
@@ -150,6 +134,7 @@ export async function loadEncryptedState(db, subtle) {
     idbReq(kept.getAll(IDBKeyRange.bound(0, Infinity))),
     idbReq(kept.getAllKeys(further)),
     idbReq(kept.getAll(further)),
+    committed(tx),
   ]);
   const persons = new Map([[0, { state, beside }]]);
   keys.forEach(([at, part], i) => {
@@ -195,68 +180,32 @@ export async function saveEncryptedState(db, ownerId, subtle, cryptoObj, persons
   }
   const sealed = await Promise.all(records);
 
-  return new Promise((resolve) => {
-    let ownerLost = false;
-    let settled = false;
-    const finish = (res) => {
-      if (!settled) {
-        settled = true;
-        resolve(res);
-      }
-    };
-    let tx;
-    try {
-      tx = db.transaction([STORE_META, STORE_STATE], "readwrite");
-    } catch (err) {
-      finish({ ok: false, reason: "write_error", error: String(err?.message || err || "transaction failed") });
-      return;
-    }
-    tx.oncomplete = () => finish({ ok: true });
-    tx.onabort = () => {
-      if (ownerLost) {
-        finish({ ok: false, reason: "owner_lost", error: "tab lost ownership" });
-      } else {
-        finish({ ok: false, reason: "write_error", error: String(tx.error?.message || tx.error || "transaction aborted") });
-      }
-    };
-    tx.onerror = () => {
-      if (!ownerLost) {
-        finish({ ok: false, reason: "write_error", error: String(tx.error?.message || tx.error || "write failed") });
-      }
-    };
-    const metaStore = tx.objectStore(STORE_META);
-    const stateStore = tx.objectStore(STORE_STATE);
-    const ownerReq = metaStore.get(OWNER_ID);
-    ownerReq.onsuccess = () => {
-      if (ownerReq.result === undefined) {
-        metaStore.put(ownerId, OWNER_ID);
-      } else if (ownerReq.result !== ownerId) {
+  let ownerLost = false;
+  try {
+    const tx = db.transaction([STORE_META, STORE_STATE], "readwrite");
+    const meta = tx.objectStore(STORE_META);
+    const state = tx.objectStore(STORE_STATE);
+    const owner = meta.get(OWNER_ID);
+    owner.onsuccess = () => {
+      if (owner.result !== undefined && owner.result !== ownerId) {
         ownerLost = true;
-        try {
-          tx.abort();
-        } catch {}
+        tx.abort();
         return;
       }
       try {
-        for (const [id, record] of sealed) {
-          const putReq = stateStore.put(record, id);
-          putReq.onerror = () => {
-            finish({ ok: false, reason: "write_error", error: String(putReq.error?.message || putReq.error || "put failed") });
-          };
-        }
-        for (const range of gone) stateStore.delete(range);
-      } catch (err) {
-        finish({ ok: false, reason: "write_error", error: String(err?.message || err || "put threw") });
-        // (what was put before it goes with it: the state is never written without its parts)
-        try {
-          tx.abort();
-        } catch {}
+        if (owner.result === undefined) meta.put(ownerId, OWNER_ID);
+        for (const [id, record] of sealed) state.put(record, id);
+        for (const range of gone) state.delete(range);
+      } catch {
+        // Never keep a state without its parts.
+        tx.abort();
       }
     };
-    ownerReq.onerror = () => {
-      finish({ ok: false, reason: "write_error", error: String(ownerReq.error?.message || ownerReq.error || "owner read failed") });
-    };
-  });
+    await committed(tx);
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: ownerLost ? "owner_lost" : "write_error" };
+  }
 }
 
 // Honestly reports whether IndexedDB deletion succeeded, was blocked, or errored.

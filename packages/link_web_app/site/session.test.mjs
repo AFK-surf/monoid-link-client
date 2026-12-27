@@ -109,6 +109,148 @@ async function page(t, world = database()) {
 
 const keys = world => [...world.stores.get("state").keys()].sort();
 
+// Hold just the open notifications, not the transactions or the stored data.
+async function stalled(t) {
+  const { world, session } = await page(t);
+  session.part("0@0:earlier");
+  session.put("1@0:mine");
+  assert(await session.told());
+  session.stop();
+  const { result } = world.open();
+  const requests = [], claims = [], closed = [], events = [];
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.indexedDB.open = () => {
+    const id = requests.length;
+    const request = { result: {
+      close() { closed.push(id); },
+      transaction(name, mode) {
+        if (mode === "readwrite") claims.push(id);
+        return result.transaction(name, mode);
+      },
+    } };
+    requests.push(request);
+    return request;
+  };
+  const loaded = Promise.withResolvers();
+  const next = openSession({
+    post: msg => { events.push(msg.t); loaded.resolve(msg); },
+    onEmpty: () => events.push("empty"),
+    onSlow: () => events.push("retry"),
+    onFailure: () => events.push("failed"),
+    onTaken: () => events.push("taken"),
+  });
+  t.after(() => next.stop());
+  return { next, requests, claims, closed, events, loaded: loaded.promise, world };
+}
+
+for (const winner of [0, 1, 2]) {
+  test("a silent store opens only once when request " + (winner + 1) + " answers first", async t => {
+    const { next, requests, claims, closed, events, loaded, world } = await stalled(t);
+    next.read();
+    t.mock.timers.tick(3999);
+    assert.equal(requests.length, 1);
+    t.mock.timers.tick(1);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(events, []);
+    if (winner === 2) {
+      t.mock.timers.tick(4000);
+      assert.deepEqual(events, ["retry"]);
+      t.mock.timers.tick(60000);
+      assert.equal(requests.length, 2, "only one automatic retry");
+      next.retry();
+    }
+    assert.deepEqual(claims, []);
+    const others = requests.map((_, i) => i).filter(i => i !== winner);
+    requests[winner].onsuccess();
+    for (const i of others) requests[i].onsuccess();
+    assert.deepEqual(await loaded, { t: "store_get_ok", value: "mine", parts: ["earlier"], others: [] });
+    t.mock.timers.tick(60000);
+    assert.deepEqual(claims, [winner]);
+    assert.deepEqual(closed, others);
+    assert.deepEqual(events, winner === 2 ? ["retry", "store_get_ok"] : ["store_get_ok"]);
+    assert.equal(world.kept, 1, "the only write was the original chat");
+  });
+}
+
+test("the store waits for the core before offering retry, and never opens after stop", async t => {
+  const { next, requests, claims, closed, events } = await stalled(t);
+  t.mock.timers.tick(4000);
+  t.mock.timers.tick(4000);
+  assert.deepEqual(events, []);
+  next.read();
+  assert.deepEqual(events, ["retry"]);
+  next.retry();
+  next.stop();
+  t.mock.timers.tick(4000);
+  for (const request of requests) request.onsuccess();
+  await new Promise(ok => setImmediate(ok));
+  assert.deepEqual(closed, [0, 1, 2]);
+  assert.deepEqual(claims, []);
+  assert.deepEqual(events, ["retry"]);
+});
+
+test("an open error is final only when no other request can answer", async t => {
+  const { next, requests, claims, events } = await stalled(t);
+  next.read();
+  t.mock.timers.tick(4000);
+  requests[1].onerror();
+  await new Promise(ok => setImmediate(ok));
+  assert.deepEqual(events, []);
+  requests[0].onerror();
+  await new Promise(ok => setImmediate(ok));
+  t.mock.timers.tick(4000);
+  assert.deepEqual(events, ["failed"]);
+  assert.deepEqual(claims, []);
+});
+
+test("a manual retry can stall too and the original open can still restore the chats", async t => {
+  const { next, requests, claims, closed, events, loaded } = await stalled(t);
+  next.read();
+  t.mock.timers.tick(4000);
+  t.mock.timers.tick(4000);
+  next.retry();
+  requests[1].onerror();
+  await new Promise(ok => setImmediate(ok));
+  t.mock.timers.tick(4000);
+  assert.deepEqual(events, ["retry", "retry"]);
+  assert.equal(requests.length, 3);
+  requests[0].onsuccess();
+  assert.deepEqual(await loaded, { t: "store_get_ok", value: "mine", parts: ["earlier"], others: [] });
+  requests[2].onsuccess();
+  await new Promise(ok => setImmediate(ok));
+  assert.deepEqual(claims, [0]);
+  assert.deepEqual(closed, [2]);
+  assert.deepEqual(events, ["retry", "retry", "store_get_ok"]);
+});
+
+test("a failed read cannot turn into a first visit, even if an earlier open answers later", async t => {
+  const { next, requests, claims, closed, events, world } = await stalled(t);
+  next.read();
+  t.mock.timers.tick(4000);
+  const db = requests[1].result;
+  const transaction = db.transaction;
+  db.transaction = (name, mode) => {
+    if (mode !== "readonly") return transaction(name, mode);
+    // The failed transaction sees an empty snapshot, but the chats are still there.
+    world.broken = true;
+    const state = world.stores.get("state");
+    world.stores.set("state", new Map());
+    const tx = transaction(name, mode);
+    world.stores.set("state", state);
+    return tx;
+  };
+  requests[1].onsuccess();
+  await new Promise(ok => setImmediate(ok));
+  world.broken = false;
+  requests[0].onsuccess();
+  await new Promise(ok => setImmediate(ok));
+  assert.deepEqual(claims, [1]);
+  assert.deepEqual(closed, [0]);
+  assert.deepEqual(events, ["failed"]);
+  assert.equal(world.kept, 1);
+  assert.deepEqual(keys(world), ['"blob_v1"', "0"]);
+});
+
 test("the runtime is told that a state is kept only once the database has all of it", async t => {
   const { world, session, settled } = await page(t);
   const held = Promise.withResolvers();
