@@ -280,15 +280,18 @@ test("the first tap stays in the editor when the buttons arrive under the finger
     res.end(html.slice(cut));
   });
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
-  await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "ja" });
   const rect = 'document.getElementById("ime").getBoundingClientRect().toJSON()';
   // A partial footer leaves both buttons out. Even the complete footer has
   // an empty shortcut until its label arrives and wraps at twice the size.
-  for (const [width, size, before] of [[390, 16, '<button id="send"'], [320, 32, "</footer>"]]) {
+  for (const [width, height, size, acceptLanguage, before] of [
+    [390, 844, 16, "ja", '<button id="send"'], [320, 844, 32, "ja", "</footer>"], [320, 320, 32, "zh", "</footer>"],
+  ]) {
+    await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage });
     cut = html.indexOf(before);
     assert(cut > html.indexOf("</textarea>"));
     rest = Promise.withResolvers();
     await open(width, "/blank");
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
     try {
       const moved = navigation("Page.frameNavigated");
       await cdp("Page.navigate", { url: await read("location.origin + '/'") });

@@ -400,6 +400,40 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
   });
 });
 
+test("a short phone at double text size keeps the first message and the editor in view", async t => {
+  const { read, run, mount, type, enter, commands, deliverFirst, emit, frame, cdp } = await chat(t);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await mount({ width: 320, lang: "en" });
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 3 });
+  await run('document.documentElement.style.fontSize = "32px"; chat.ready()');
+  await emit("Pair", "Off");
+  await type("At 3?");
+  await enter();
+  const [[, request]] = await commands("StartChatLinkOnly");
+  await deliverFirst(request, "At 3?");
+  await frame();
+
+  const inView = () => read(`(() => {
+    const words = document.querySelector(".msg-center .msg-words");
+    if (!words) return false;
+    const { top, bottom } = words.getBoundingClientRect();
+    const pane = document.getElementById("messages").getBoundingClientRect();
+    const field = editor.getBoundingClientRect();
+    return words.innerText === "At 3?" && top >= Math.max(0, pane.top) && bottom <= pane.bottom &&
+      pane.bottom <= field.top && field.bottom <= innerHeight;
+  })()`);
+  assert(await inView());
+  assert.deepEqual(await read(`["invite", "copy-ai", "ime"].map(id => {
+    const el = document.getElementById(id);
+    el.scrollIntoView({ block: "center" });
+    const { x, y, width, height } = el.getBoundingClientRect();
+    return el.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+  })`), [true, true, true]);
+  await emit("HydrateChannel", channel("old", "peer"));
+  await frame();
+  assert(await inView());
+});
+
 test("native chat: editor layout", { timeout: 60000 }, async t => {
   const { read, frame, tap, key, type, cdp, commands, known, firstMessage } = await chat(t);
 
