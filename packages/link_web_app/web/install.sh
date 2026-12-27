@@ -2,6 +2,8 @@
 # Installs monoid-link 0.1.15, the monoid.link command line, on macOS, Linux and Windows with Git Bash, or brings an older
 # one up to date:
 #   curl -fsS https://monoid.link/install.sh | sh
+# With an invite to a chat, both in one command, so that your user is asked once:
+#   curl -fsS https://monoid.link/install.sh | sh && echo '<invite>' | monoid-link room join
 #
 # It downloads one program, checks it against the SHA-256 written here, and puts it into a directory of yours that is on
 # your PATH already. No sudo, and no setting is changed. If the same program is there, nothing is downloaded.
