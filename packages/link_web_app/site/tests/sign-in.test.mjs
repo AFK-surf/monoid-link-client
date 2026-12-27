@@ -75,7 +75,8 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
     await mount({ home: true, lang });
     await run(`document.documentElement.lang = ${JSON.stringify(lang)}; chat.empty(); chat.ready()`);
     await emit("SignIn", "Out", "", false);
-    for (const width of [1240, 480, 430, 390, 375, 360, 340, 320]) {
+    // Include the first widths where the guide, brand icon or wider captions return.
+    for (const width of [1240, 480, 466, 430, 418, 390, 386, 375, 370, 360, 354, 340, 320]) {
       await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: width < 768, deviceScaleFactor: 3 });
       for (const [step, flag, label] of [["Out", false, word], ["In", true, chatWords(lang).bringChats],
         ["Failed", true, chatWords(lang).tryAgain]]) {
@@ -95,6 +96,7 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
         assert.equal(sign[3], label);
         assert(brand[0] >= 0 && brand[1] <= sign[0] && sign[1] <= invite[0] && invite[1] <= width &&
           sign[2] >= 44 && [brand, sign, invite].every(p => p[2] <= 50 && p[4]), context);
+        if (width < 768) assert(invite[2] >= 44 && (!guide[2] || guide[2] >= 44), context);
         if (width >= 390 || lang !== "ja" || step !== "In") {
           assert.equal(await read('document.querySelector("#brand img").offsetWidth'), 24, context);
         }
@@ -113,13 +115,17 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
   });
 
   test("large text keeps the sign-in label and edge taps inside their buttons in " + lang, async t => {
-    const { mount, run, emit, read, cdp } = await chat(t);
+    const { mount, run, emit, read, cdp, tap } = await chat(t);
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     await mount({ home: true, width: 320, lang });
     await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 3 });
     await run(`document.documentElement.lang = ${JSON.stringify(lang)}; chat.empty(); chat.ready()`);
-    for (const [step, label] of [["In", chatWords(lang).bringChats], ["Out", word]]) {
-      await emit("SignIn", step, "", step === "In");
+    for (const [step, label] of [["In", chatWords(lang).bringChats], ["Out", word], ["Failed", chatWords(lang).tryAgain]]) {
+      await emit("SignIn", step, step === "Failed" ? "Offline" : "", step !== "Out");
+      if (step === "Failed") {
+        await waitFor(read, "#dialog-body .primary");
+        await tap("#dialog-close", null, null, true);
+      }
       for (const size of [20.8, 32]) {
         const row = await read(`(() => {
           document.documentElement.style.fontSize = "${size}px";
