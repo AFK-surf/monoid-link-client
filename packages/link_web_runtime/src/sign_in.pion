@@ -1,0 +1,588 @@
+// Signing in with AFK ID. It says who somebody is, and nothing opens by it: with what the server has from it a device can ring
+// at the others of the same account (`link_core/account.pion`), and it is one of those that lets their chats come over
+// (`pair.pion`), once they said there that this one is theirs.
+//
+// Both ends of it are here. The device that signs in goes to AFK ID and may be another page when it is back, so what it needs
+// then is kept (`sign_in`, `sign_in_back`). It shows a code and rings for it (`told_pair`), and once nothing more comes over by
+// that, all that are here are of the account (`ends`). The device that is rung at asks for what the ring brings when somebody
+// looks at it (`ring_due`, `take_ring`), and goes into the pairing as if it had scanned the code (`Pair::rung`).
+
+import "crypto"
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+/// Whoever is back from AFK ID later than this begins again.
+let back_within_ms : Int64 = 3600000L
+/// They want no ring to ask anything here: that holds for so long.
+let hushed_for_ms : Int64 = 86400000L
+/// A clock may be put back by so much while they are at it, and nothing is made of that.
+let clock_slips_ms : Int64 = 300000L
+/// How long the server knows whoever signed in, where it does not say.
+let login_lasts_ms : Int64 = 900000L
+/// What cannot be had is asked for so many times more.
+let asked_again_most : Int = 2
+/// At more devices than this the server does not ring.
+let rings_most : Int = 128
+
+/// Somebody who is back from AFK ID, till it is known what comes of it here.
+pub struct SignIn {
+  /// Who asks the server: nobody it knows, but whoever has the key that was made for this one time (`build_pop_headers`).
+  by : WebState
+  /// What the server gave for the code.
+  mut token : String
+  /// How far its clock is ahead of the one here.
+  mut clock_ms : Int64
+  /// The devices to ring at, with the box key of each.
+  mut to : Array[(String, Bytes)]
+  /// The code that is rung for, and which ring that is.
+  mut link : String
+  mut ring_id : String
+  /// They said no on one of those devices: none rings till they ask for it here.
+  mut held : Bool
+  /// Nothing more comes over by it. Whoever is here goes into the account.
+  mut over : Bool
+  /// So many of them are being put into it, and these are in it, by their user ids.
+  mut left : Int
+  done : Array[String]
+  /// Who was here as they came back, by the same. (Whoever comes over by it is of an account already, or is not.)
+  here : Array[String]
+  /// Why somebody who is here did not get into it, when that was tried last.
+  mut failed : Option[link_ui::SignInWhy]
+}
+
+/// A ring that nobody here has asked about yet.
+struct Rung {
+  id : String
+  /// Which of those here it is for, by their user id.
+  user_id : String
+  mut asked : Bool
+  mut tries : Int
+}
+
+/// Where AFK ID is, for the server at `origin`. If that is no other than these, nobody signs in here: an address that a server
+/// says is not gone to.
+fn afk_at(origin : String) -> Option[String] {
+  if origin == "https://monoid.link" { return Some("https://auth.afk.surf") }
+  // (this very computer, and a port: each of the two has 17 letters, and there are digits after it)
+  if !(origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:")) || origin.length() == 17 { return None }
+  for i in 17..<origin.length() { if origin.code_unit_at(i) < 48 || origin.code_unit_at(i) > 57 { return None } }
+  Some("https://auth-staging.afk.surf")
+}
+
+/// Tells the page whether somebody here is signed in. `why`: they were about to, and that is why it came to nothing.
+fn tell_sign_in(page : WebPage, why~ : Option[link_ui::SignInWhy] = None) -> Unit {
+  if afk_at(page.origin()) is None { return () }
+  page.told_in = in_now(page)
+  (page.emit)(link_ui::Ev::SignIn(match why {
+    Some(it) => link_ui::SignInNow::Failed(it, anybody_in(page))
+    None => page.told_in
+  }))
+}
+
+fn in_now(page : WebPage) -> link_ui::SignInNow {
+  if anybody_in(page) { link_ui::SignInNow::In(page.first().state.sign_in.get("others") is Some(_)) } else { link_ui::SignInNow::Out }
+}
+
+fn anybody_in(page : WebPage) -> Bool {
+  for r in page.selves { if r.state.in_account { return true } }
+  false
+}
+
+/// Nothing goes on by itself of signing in here, nor of any ring.
+fn no_sign_in(page : WebPage) -> Unit {
+  page.sign_in = None
+  page.goes_to = ""
+  page.rung = None
+}
+
+/// Keeps `what` by this name with what is kept of signing in here, or nothing.
+fn keeps_signs(page : WebPage, name : String, what : Option[json::Json]) -> Unit {
+  let mut st = page.first().state
+  st.signs(name, what)
+  // (it is of this device, whoever is about to be first here)
+  if page.moving_in is Some(m) {
+    for one in m.who { if one.at == 0 { one.next.sign_in = st.sign_in; st = one.next } }
+  }
+  store_state(page, 0, st)
+}
+
+/// They went to AFK ID, and may still be back from there.
+fn is_in_time(page : WebPage, begun : json::Json) -> Bool {
+  let gone_ms = page.now() - json_get_i64_any(begun, "at_ms")
+  gone_ms > 0L - clock_slips_ms && gone_ms < back_within_ms
+}
+
+/// What they went there with is not kept for longer than it is good for. With `all` it is good for nothing any more.
+fn drops_begun(page : WebPage, all~ : Bool = false) -> Unit {
+  if page.first().state.sign_in.get("begun") is Some(begun) && (all || !is_in_time(page, begun)) { keeps_signs(page, "begun", None) }
+}
+
+// ---- To AFK ID, and back ----
+
+/// They sign in, for the first time here or once more.
+fn sign_in(page : WebPage) -> Unit {
+  let afk = match afk_at(page.origin()) { Some(at) => at; None => return () }
+  // (they pressed twice: what the first one takes is being kept, and they go with that)
+  if page.goes_to != "" { return () }
+  if !lets_pairing_go(page) { return tell_sign_in(page) }
+  match begin_sign_in(page, afk) {
+    // (nobody goes there before it is kept: `stored`)
+    Ok(to) => {
+      page.goes_to = to
+      page.op("store_told", "")
+      (page.emit)(link_ui::Ev::SignIn(link_ui::SignInNow::Going))
+    }
+    Err(e) => {
+      page.log("monoid.link sign-in: " + e)
+      tell_sign_in(page, why=Some(link_ui::SignInWhy::Later))
+    }
+  }
+}
+
+/// What it takes is kept, or it is not (`ok`): then they would come back to nothing.
+fn goes_to_sign_in(page : WebPage, ok : Bool) -> Unit {
+  let to = page.goes_to
+  page.goes_to = ""
+  if ok { return (page.emit)(link_ui::Ev::OpenUrl(to)) }
+  // (nor is it kept with what is changed next, or once this can be kept after all)
+  drops_begun(page, all=true)
+  tell_sign_in(page, why=Some(link_ui::SignInWhy::Later))
+}
+
+/// Another sign-in, and a pairing that is under way, are over by this one. Only where the chats go over already, that goes on.
+fn lets_pairing_go(page : WebPage) -> Bool {
+  if page.pair is Some(p) && p.moves() { return false }
+  page.sign_in = None
+  if page.pair is Some(p) { p.stop() }
+  true
+}
+
+/// Makes what this one time takes and keeps it with whoever is first. The address to go to comes of it.
+fn begin_sign_in(page : WebPage, afk : String) -> Result[String, String] {
+  let by = signs_as(page.random(32)?)?
+  let state = b64u(page.random(24)?)
+  let verifier = b64u(page.random(32)?)
+  let nonce = link_core::login_nonce(b64u_dec(by.device_id)?)
+  keeps_signs(page, "begun", Some(json::Json::obj([
+    ("seed", json::Json::str(by.sk_device_sign_b64)),
+    ("state", json::Json::str(state)),
+    ("verifier", json::Json::str(verifier)),
+    ("at_ms", json::Json::int(page.now())),
+  ])))
+  let (client, back) = if page.in_app { ("monoid-link-app", "/app/signed-in") } else { ("monoid-link", "/signed-in") }
+  Ok(afk + "/oauth2/authorize?response_type=code&scope=openid&resource=https%3A%2F%2Fmonoid.link&code_challenge_method=S256" +
+    "&client_id=" + client + "&redirect_uri=" + (page.origin() + back).replace(":", "%3A").replace("/", "%2F") +
+    "&state=" + state + "&nonce=" + nonce + "&code_challenge=" + link_core::login_challenge(verifier))
+}
+
+/// Whoever has the secret `seed`, as the server is asked.
+fn signs_as(seed : Bytes) -> Result[WebState, String] {
+  let pk = match crypto::ed25519_public_key(seed) { Ok(pk) => pk; Err(e) => return Err(crypto::crypto_error_message(e)) }
+  let st = WebState::empty()
+  st.sk_device_sign_b64 = b64u(seed)
+  st.pk_device_sign_b64 = b64u(pk)
+  st.device_id = st.pk_device_sign_b64
+  wipe(seed)
+  Ok(st)
+}
+
+/// They are back from AFK ID, with `said` behind the `?` of the address. It is good for whoever went there from here, once.
+fn sign_in_back(page : WebPage, said : String) -> Unit {
+  if afk_at(page.origin()) is None { return () }
+  let begun = page.first().state.sign_in.get("begun").unwrap_or(json::Json::null())
+  let (state, code) = (said_of(said, "state="), said_of(said, "code="))
+  if state == "" || !crypto::constant_time_eq(begun.get_str("state").unwrap_or("").to_bytes(), state.to_bytes()) {
+    // (the same address once more, or one from before, while they are signing in)
+    if page.sign_in is Some(_) || page.goes_to != "" { return () }
+    // (signed in by now, and gone back and forth in the browser)
+    return tell_sign_in(page, why=if anybody_in(page) { None } else { Some(link_ui::SignInWhy::Again) })
+  }
+  drops_begun(page, all=true)
+  // (they came back without having signed in)
+  if code == "" { return tell_sign_in(page) }
+  match signs_as(b64u_or_empty(begun.get_str("seed").unwrap_or(""))) {
+    Ok(by) if is_in_time(page, begun) => {
+      // (chats are on their way to this device or from it: that goes on)
+      if !lets_pairing_go(page) { return tell_sign_in(page, why=Some(link_ui::SignInWhy::Later)) }
+      let here : Array[String] = []
+      for r in page.selves { here.push(r.state.user_id) }
+      let me = SignIn::{
+        by, token: "", clock_ms: 0L, to: [], link: "", ring_id: "", held: false, over: false, left: 0, done: [], here, failed: None,
+      }
+      page.sign_in = Some(me)
+      (page.emit)(link_ui::Ev::SignIn(link_ui::SignInNow::Back))
+      ask_account(page, me, "login", json_str(json::Json::obj([
+        ("via", json::Json::str(if page.in_app { "app" } else { "web" })),
+        ("code", json::Json::str(code)),
+        ("code_verifier", json::Json::str(begun.get_str("verifier").unwrap_or(""))),
+      ])), 0)
+    }
+    _ => tell_sign_in(page, why=Some(link_ui::SignInWhy::Again))
+  }
+}
+
+/// What comes behind `name` (`"code="`) in what is behind the `?` of an address. (No letter of these is ever escaped there.)
+fn said_of(said : String, name : String) -> String {
+  let all = if said.starts_with("?") { "&" + said.slice(1, said.length()) } else { "&" + said }
+  let at = all.index_of("&" + name)
+  if at < 0 { return "" }
+  let more = all.slice(at + 1 + name.length(), all.length()).to_string()
+  let end = more.index_of("&")
+  if end < 0 { more } else { more.slice(0, end).to_string() }
+}
+
+// ---- What the server is asked by who signs in ----
+
+/// Whether `me` is still how they sign in here.
+fn still_signs_in(page : WebPage, me : SignIn) -> Bool {
+  page.sign_in is Some(now) && now.by.device_id == me.by.device_id
+}
+
+/// Asks `what` of the account, signed with the key of this one time.
+fn ask_account(page : WebPage, me : SignIn, what : String, body : String, tries : Int) -> Unit {
+  let ring_id = me.ring_id
+  send_http_inner(page.first(), "POST", "/api/v1/account/" + what, body, true, false, false, false, false, false,
+    fn(st : Int, resp : String) -> Unit { account_says(page, me, what, body, ring_id, tries, st, resp) }, by=Some(me.by))
+}
+
+/// Whether it is still of use what `ask_account` asked: of a ring, that is as long as the code is up that it is for, nobody came
+/// by that, and they want it to ring.
+fn is_wanted(page : WebPage, me : SignIn, what : String, ring_id : String) -> Bool {
+  still_signs_in(page, me) && (what != "rings" || (!me.held && !me.over && me.ring_id == ring_id && page.pair is Some(p) && is_up(p)))
+}
+
+/// A code is up here, and nobody came by it yet.
+fn is_up(p : Pair) -> Bool { p.shows && p.phase is PairPhase::Meets && !p.peer_here }
+
+fn account_says(page : WebPage, me : SignIn, what : String, body : String, ring_id : String, tries : Int, st : Int, resp : String) -> Unit {
+  if !is_wanted(page, me, what, ring_id) { return () }
+  if is_away(st) && tries < asked_again_most {
+    return pair_of(page).after(1500L, fn() -> Unit { if is_wanted(page, me, what, ring_id) { ask_account(page, me, what, body, tries + 1) } })
+  }
+  let j = json::parse(resp).unwrap_or(json::Json::null())
+  if !parse_http_status_ok(st) {
+    if what == "rings" && st != 401 {
+      page.log("monoid.link ring: HTTP " + st.to_string() + " " + parse_error_code(resp))
+      // (the same code is told once more when there is a way to the server again)
+      me.link = ""
+      return (page.emit)(link_ui::Ev::SignIn(link_ui::SignInNow::Rings(false)))
+    }
+    // (it is over for the server, too. A code that is up stays, as any other)
+    page.sign_in = None
+    tell_sign_in(page, why=Some(why_not(st, resp)))
+  } else if what == "login" {
+    me.token = j.get_str("account_token").unwrap_or("")
+    me.clock_ms = page.first().sign_clock_offset_ms
+    let left = json_get_i64_any(j, "until_ms") - page.now() - me.clock_ms
+    runs_out(page, me.by.device_id, if left > 0L && left < back_within_ms { left } else { login_lasts_ms })
+    // Whoever has chats here is of the account before it is asked who else is. So of two that sign in at the same time, one
+    // knows of the other in any case.
+    go_in(page, me)
+  } else if what == "devices" {
+    me.to = others_of(page, j)
+    let ids : Array[json::Json] = []
+    for one in me.to { ids.push(json::Json::str(one.0)) }
+    keeps_others(page, ids)
+    if me.to.length() == 0 { ends(page, me) } else { pair_of(page).show() }
+  }
+}
+
+/// In so many ms the server does not know them any more, and from then on neither does this device: nothing of it is here for
+/// longer than it is of use. Only, where the other one came by it, what comes of that ends it. (A code that is up stays, as any
+/// other.)
+fn runs_out(page : WebPage, device_id : String, ms : Int64) -> Unit {
+  pair_of(page).after(ms, fn() -> Unit {
+    match page.sign_in {
+      Some(me) if me.by.device_id == device_id && !me.over => {
+        if page.pair is Some(p) && (p.peer_here || p.moves()) { return runs_out(page, device_id, 60000L) }
+        page.sign_in = None
+        tell_sign_in(page, why=Some(link_ui::SignInWhy::Again))
+      }
+      _ => ()
+    }
+  })
+}
+
+/// It did not get to the server, or nobody there had time for it: it can be asked again as it is.
+fn is_away(st : Int) -> Bool { st == 0 || st >= 500 }
+
+fn why_not(st : Int, body : String) -> link_ui::SignInWhy {
+  if st == 0 { return link_ui::SignInWhy::Offline }
+  if st == 401 { return link_ui::SignInWhy::Again }
+  if parse_error_code(body) == "account_full" { link_ui::SignInWhy::Full } else { link_ui::SignInWhy::Later }
+}
+
+/// The devices in `said` that can be rung at, each of them once: not this one, nor any other of those who are here. (With one
+/// whose id is none, or whose key nothing can be sealed to, none of them would be rung at.)
+fn others_of(page : WebPage, said : json::Json) -> Array[(String, Bytes)] {
+  let known = known_here(page)
+  let out : Array[(String, Bytes)] = []
+  for one in said.get_array("devices").unwrap_or([]) {
+    let id = one.get_str("device_id").unwrap_or("")
+    let key = b64u_or_empty(one.get_str("pk_box_b64").unwrap_or(""))
+    if out.length() < rings_most && known.get(id) is None && is_uuid(id) && link_core::box_suite_of(key) is Ok(suite) && suite == link_core::suite_id_v2 {
+      known.set(id, true)
+      out.push((id, key))
+    }
+  }
+  out
+}
+
+/// An id in small letters, as each device has one.
+fn is_uuid(id : String) -> Bool { link_core::uuid_to_bytes(id) is Ok(b) && link_core::bytes_to_uuid(b) is Ok(s) && s == id }
+
+/// The devices of all who are here. What was put out is among them: whoever has it now is not to be asked for anything.
+fn known_here(page : WebPage) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  for r in page.selves {
+    out.set(r.state.device_id, true)
+    if chain_of(r) is Some(chain) { for d in chain.devices { out.set(d.device.device_id, true) } }
+  }
+  out
+}
+
+/// Keeps which devices have chats that did not come here (`SignInNow::In`), by their ids.
+fn keeps_others(page : WebPage, ids : Array[json::Json]) -> Unit {
+  keeps_signs(page, "others", if ids.length() > 0 { Some(json::Json::arr(ids)) } else { None })
+}
+
+/// The devices of whoever is here by now are not among those any more.
+fn fewer_others(page : WebPage) -> Unit {
+  if page.first().state.sign_in.get_array("others") is Some(ids) {
+    let known = known_here(page)
+    let left : Array[json::Json] = []
+    for id in ids { if known.get(id.as_str().unwrap_or("")) is None { left.push(id) } }
+    keeps_others(page, left)
+  }
+}
+
+// ---- What they do by hand ----
+
+/// They are about to pair by hand, and what they ask for last is what goes on: a sign-in that still asks who they are, or who
+/// else is of the account, is over by it. (One that is at its own pairing goes on by this one, and one that has nobody to wait
+/// for any more comes to its end beside it.)
+fn by_hand(page : WebPage) -> Pair {
+  if page.sign_in is Some(me) && me.to.length() == 0 && !me.over {
+    page.sign_in = None
+    tell_sign_in(page)
+  }
+  pair_of(page)
+}
+
+/// They leave the pairing. Whoever signs in by it goes on alone, also where nothing of it was up any more.
+fn leaves_pairing(page : WebPage) -> Unit {
+  let p = pair_of(page)
+  p.stop()
+  if page.sign_in is Some(me) && me.to.length() > 0 && !me.over && !p.moves() { ends(page, me) }
+}
+
+// ---- Ringing at the others ----
+
+/// The page is told how far a pairing is, and so is whoever waits for it here. (It is in the middle of something: nothing goes
+/// back into it from here.)
+fn told_pair(page : WebPage, now : link_ui::PairNow) -> Unit {
+  (page.emit)(link_ui::Ev::Pair(now))
+  match (page.sign_in, page.pair) {
+    (Some(me), Some(p)) if me.to.length() > 0 && !me.over => match now {
+      link_ui::PairNow::Code(link) if link != me.link => {
+        // (this one they asked for)
+        if p.tries == 0 { me.held = false }
+        if !me.held { ring(page, me, link) }
+      }
+      link_ui::PairNow::Failed(link_ui::PairWhy::SaidNo) => {
+        me.held = true
+        (page.emit)(link_ui::Ev::SignIn(link_ui::SignInNow::Rings(false)))
+      }
+      link_ui::PairNow::Off | link_ui::PairNow::Done(_, _) | link_ui::PairNow::Failed(link_ui::PairWhy::SamePerson) |
+      link_ui::PairNow::Failed(link_ui::PairWhy::BothHave) | link_ui::PairNow::Failed(link_ui::PairWhy::NoneHas) => ends(page, me)
+      _ => ()
+    }
+    // (whoever came over may be signed in, and may be who was missing)
+    _ => if now is link_ui::PairNow::Done(_, _) {
+      fewer_others(page)
+      if in_now(page) != page.told_in { tell_sign_in(page) }
+    }
+  }
+  ring_due(page)
+}
+
+/// Rings at all of them for the code `link`, which is up.
+fn ring(page : WebPage, me : SignIn, link : String) -> Unit {
+  me.link = link
+  let made = ring_for(page, me)
+  (page.emit)(link_ui::Ev::SignIn(link_ui::SignInNow::Rings(made is Ok(_))))
+  match made {
+    Ok(body) => ask_account(page, me, "rings", body, 0)
+    Err(e) => page.log("monoid.link ring: " + e)
+  }
+}
+
+fn ring_for(page : WebPage, me : SignIn) -> Result[String, String] {
+  me.ring_id = new_uuid_v4(page.randoms())?
+  // (it is of this device, and none that it asks about)
+  page.rung_last = me.ring_id
+  let secret = core_err(link_core::decode_pair_link(me.link))?
+  let to = sealed_to_all(page, me, secret)
+  wipe(secret)
+  Ok(json_str(json::Json::obj([
+    ("account_token", json::Json::str(me.token)),
+    ("ring_id", json::Json::str(me.ring_id)),
+    ("kind", json::Json::str(link_core::ring_kind_pair)),
+    ("to", json::Json::arr(to?)),
+  ])))
+}
+
+/// `secret` for each of them alone.
+fn sealed_to_all(page : WebPage, me : SignIn, secret : Bytes) -> Result[Array[json::Json], String] {
+  let to : Array[json::Json] = []
+  for one in me.to {
+    let random = page.random(link_core::ring_random_len)?
+    let sealed = core_err(link_core::seal_ring(link_core::ring_kind_pair, me.ring_id, one.0, one.1, secret, random))
+    wipe(random)
+    to.push(json::Json::obj([("device_id", json::Json::str(one.0)), ("sealed_b64", json::Json::str(b64u(sealed?)))]))
+  }
+  Ok(to)
+}
+
+// ---- Into the account ----
+
+/// Nothing more comes over by this. All that are here go into the account, and if there is nobody yet, somebody new.
+fn ends(page : WebPage, me : SignIn) -> Unit {
+  me.over = true
+  for r in page.selves { if r.state.user_id != "" && r.state.keychain_uploaded { return go_in(page, me) } }
+  ensure_guest_then(page.first(), "", fn() -> Unit { go_in(page, me) }, fn(said : link_ui::Notice, _t : Option[link_ui::LinkTrouble]) -> Unit {
+    me.failed = Some(if said == link_ui::Notice::Failed(link_ui::Why::Offline) { link_ui::SignInWhy::Offline } else { link_ui::SignInWhy::Later })
+    went_in(page, me)
+  })
+}
+
+/// Puts whoever is here and is somebody into the account, who may have been of another one.
+fn go_in(page : WebPage, me : SignIn) -> Unit {
+  if !still_signs_in(page, me) { return () }
+  let who : Array[WebRuntime] = []
+  for r in page.selves {
+    if r.state.user_id != "" && !me.done.contains(r.state.user_id) && !is_local_device_revoked(r.state) && (is_somebody(r) || (me.over && r.at == 0)) { who.push(r) }
+  }
+  me.left = who.length()
+  me.failed = None
+  if me.left == 0 { return went_in(page, me) }
+  for r in who { put_in(page, me, r, 0) }
+}
+
+fn put_in(page : WebPage, me : SignIn, r : WebRuntime, tries : Int) -> Unit {
+  let at_ms = page.now() + me.clock_ms
+  match core_err(link_core::sign_account_bind(b64u_or_empty(me.by.sk_device_sign_b64), me.token, r.state.user_id, r.state.device_id, at_ms)) {
+    Ok(sig) => api_request(r, "PUT", "/api/v1/me/account", json_str(json::Json::obj([
+      ("account_token", json::Json::str(me.token)),
+      ("at_ms", json::Json::int(at_ms)),
+      ("sig_b64", json::Json::str(b64u(sig))),
+    ])), true, true, fn(st : Int, resp : String) -> Unit { put_in_says(page, me, r, tries, st, resp) })
+    Err(_) => put_in_says(page, me, r, tries, 400, "")
+  }
+}
+
+fn put_in_says(page : WebPage, me : SignIn, r : WebRuntime, tries : Int, st : Int, resp : String) -> Unit {
+  if !still_signs_in(page, me) { return () }
+  if is_away(st) && tries < asked_again_most {
+    return pair_of(page).after(1500L, fn() -> Unit { if still_signs_in(page, me) { put_in(page, me, r, tries + 1) } })
+  }
+  if parse_http_status_ok(st) {
+    me.done.push(r.state.user_id)
+    r.state.in_account = true
+    save_state(r, named=true)
+  } else {
+    page.log("monoid.link account: HTTP " + st.to_string() + " " + parse_error_code(resp))
+    // (whoever came over by this and is signed in stays that)
+    if !r.state.in_account || me.here.contains(r.state.user_id) { me.failed = Some(why_not(st, resp)) }
+  }
+  me.left = me.left - 1
+  if me.left == 0 { went_in(page, me) }
+}
+
+/// All of them are in it, or it was tried.
+fn went_in(page : WebPage, me : SignIn) -> Unit {
+  // (they signed in once more since)
+  if !still_signs_in(page, me) { return () }
+  if !me.over { return ask_account(page, me, "devices", json_str(json::Json::obj([("account_token", json::Json::str(me.token))])), 0) }
+  page.sign_in = None
+  fewer_others(page)
+  tell_sign_in(page, why=if me.failed is None && !anybody_in(page) { Some(link_ui::SignInWhy::Later) } else { me.failed })
+  ring_due(page)
+}
+
+// ---- Being rung at ----
+
+/// A ring waits till somebody looks at this page.
+fn ring_due(page : WebPage) -> Unit {
+  if page.rung is Some(_) && page.looked_at && is_whole(page) { take_ring(page) }
+}
+
+/// Asks for what the ring brings, once nothing else is asked here. The first device of theirs that does gets it.
+fn take_ring(page : WebPage) -> Unit {
+  let g = match page.rung { Some(g) if !g.asked => g; _ => return () }
+  if page.store_corrupt || page.tab_locked || page.active_clear_in_flight || page.moving_in is Some(_) || !is_free_for(page, g.id) { return () }
+  let hushed = json_get_i64_any(page.first().state.sign_in, "hushed_ms") - page.now()
+  match page.self_of_user(g.user_id) {
+    Some(r) if is_user_id(g.id) && !(hushed > 0L && hushed <= hushed_for_ms + clock_slips_ms) => {
+      g.asked = true
+      api_request(r, "POST", "/api/v1/me/account/rings/" + g.id + "/take", "{}", true, true, fn(st : Int, resp : String) -> Unit { ring_says(page, g, st, resp) })
+    }
+    _ => page.rung = None
+  }
+}
+
+/// Nothing is asked here now. What they are told may still be how the last one went, once the other device there knows that,
+/// too. Or this device rings itself, and nobody came yet: of two that ring at each other one goes to the other, the one whose
+/// own ring is the later one by its id.
+fn is_free_for(page : WebPage, ring_id : String) -> Bool {
+  match (page.sign_in, page.pair) {
+    (Some(me), Some(p)) => ring_id < me.ring_id && is_up(p)
+    (Some(_), None) => false
+    (None, Some(p)) => p.phase is PairPhase::Off || (p.phase is PairPhase::Told && p.through)
+    _ => true
+  }
+}
+
+fn ring_says(page : WebPage, g : Rung, st : Int, resp : String) -> Unit {
+  g.asked = false
+  // (that device shows another code by now)
+  if !(page.rung is Some(now) && now.id == g.id) { return () }
+  if is_away(st) {
+    g.tries = g.tries + 1
+    // (or as somebody looks at the page the next time)
+    if g.tries <= asked_again_most { pair_of(page).after(1500L, fn() -> Unit { ring_due(page) }) }
+    return ()
+  }
+  page.rung = None
+  page.rung_last = g.id
+  if !parse_http_status_ok(st) || !is_free_for(page, g.id) { return () }
+  match page.self_of_user(g.user_id) {
+    Some(r) => match rung_with(r, g.id, resp) {
+      Ok(secret) => {
+        let p = pair_of(page)
+        if page.sign_in is None { return p.rung(secret) }
+        let link = link_core::encode_pair_link(secret)
+        wipe(secret)
+        if link is Ok(link) { p.scan(link) }
+      }
+      Err(e) => page.log("monoid.link ring: " + e)
+    }
+    None => ()
+  }
+}
+
+/// The secret that the ring `id` brings to the device of `r`.
+fn rung_with(r : WebRuntime, id : String, said : String) -> Result[Bytes, String] {
+  let sealed = b64u_dec(json_parse(said)?.get_str("sealed_b64").unwrap_or(""))?
+  let sk = b64u_dec(r.state.sk_device_box_b64)?
+  let secret = core_err(link_core::open_ring(link_core::ring_kind_pair, id, r.state.device_id, sk, sealed))
+  wipe(sk)
+  secret
+}
+
+/// Not today: whatever the server sends, no ring asks anything here for a day.
+fn rings_off(page : WebPage) -> Unit {
+  keeps_signs(page, "hushed_ms", Some(json::Json::int(page.now() + hushed_for_ms)))
+  if page.pair is Some(p) { p.no() }
+}

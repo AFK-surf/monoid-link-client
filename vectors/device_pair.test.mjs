@@ -4,40 +4,13 @@ import assert from "node:assert/strict";
 import * as crypto from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { NONE, cat, ed25519, expand, extract, hex, hkdf, pkcs8, rawPublic, sha256, uuid, xopen } from "./primitives.mjs";
+import { NONE, cat, ed25519, hex, hkdf, rawPublic, sha256, uuid, xopen } from "./primitives.mjs";
+import { hpkeExport, x25519, xwing, xwingOpen } from "./hpke.mjs";
 
 const v = JSON.parse(readFileSync(new URL("./device_pair_vectors.json", import.meta.url), "utf8"));
 
-const u16 = (n) => Buffer.from([n >> 8, n & 255]);
 const u32 = (n) => Buffer.from([n >>> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255]);
 const tag = (name) => "monoid.link/device-pair/v2/" + name;
-
-const x25519 = (raw) => pkcs8("302e020100300506032b656e04220420", raw);
-const x25519Public = (raw) => crypto.createPublicKey({ key: cat(hex("302a300506032b656e032100"), raw), format: "der", type: "spki" });
-const mlKem768 = (seed) => pkcs8("3054020100300b060960864801650304040204428040", seed);
-
-// draft-connolly-cfrg-xwing-kem: a key is the 32 bytes it is worked out from.
-function xwing(seed) {
-  const all = crypto.createHash("shake256", { outputLength: 96 }).update(seed).digest();
-  const m = mlKem768(all.subarray(0, 64));
-  const x = x25519(all.subarray(64));
-  return { m, x, pkX: rawPublic(x, 32), pk: cat(rawPublic(m, 1184), rawPublic(x, 32)) };
-}
-function xwingOpen(key, enc) {
-  const [ctM, ctX] = [enc.subarray(0, 1088), enc.subarray(1088)];
-  const ssX = crypto.diffieHellman({ privateKey: key.x, publicKey: x25519Public(ctX) });
-  return crypto.createHash("sha3-256").update(cat(crypto.decapsulate(key.m, ctM), ssX, ctX, key.pkX, "\\.//^\\")).digest();
-}
-
-// RFC 9180, base mode, and what it exports. X-Wing, HKDF-SHA256, ChaCha20-Poly1305.
-function hpkeExport(shared, info, context, len) {
-  const suite = cat("HPKE", u16(0x647a), u16(1), u16(3));
-  const labeledExtract = (salt, label, ikm) => extract(salt, cat("HPKE-v1", suite, label, ikm));
-  const labeledExpand = (prk, label, i, n) => expand(prk, cat(u16(n), "HPKE-v1", suite, label, i), n);
-  const schedule = cat([0], labeledExtract(NONE, "psk_id_hash", NONE), labeledExtract(NONE, "info_hash", info));
-  const secret = labeledExtract(shared, "secret", NONE);
-  return labeledExpand(labeledExpand(secret, "exp", schedule, 32), "sec", context, len);
-}
 
 const secret = hex(v.secret);
 const room = hkdf(NONE, secret, tag("room"), 16);

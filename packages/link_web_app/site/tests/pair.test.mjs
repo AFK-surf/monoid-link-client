@@ -27,8 +27,8 @@ async function mount() {
     node.append(canvas);
   }
   function paint(t, a = [], lang = "zh") {
-    const send = command => {
-      sent.push(command);
+    const send = (...command) => {
+      sent.push(command.join(" "));
       return window.accept;
     };
     title.textContent = showPair({ body, now: { t, a }, lang, send, qr, retry: "重试" });
@@ -93,7 +93,7 @@ test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
     await read("window.accept = true");
     await tap("#dialog-body button:last-child");
     await read("body.querySelectorAll('button').forEach(b => b.click())");
-    assert.deepEqual(await read("sent"), ["PairNo", "PairYes", "PairYes"]);
+    assert.deepEqual(await read("sent"), ["PairNo", "PairYes 000 000", "PairYes 000 000"]);
     for (const bad of [["03", true], ["123456", false], ["123  456", true], ["123 45z", true],
       ["123 456", "phone"], [123456, false]]) {
       for (const step of ["Ask", "Digits"]) {
@@ -233,10 +233,10 @@ test("tapping Close while connecting never answers the next pairing question", a
     assert(await read(`[...body.querySelectorAll("button")].every(b =>
       b.getBoundingClientRect().right < ${left} && b.offsetWidth >= 44 && b.offsetHeight >= 44)`));
     await tap(".pair-answers button:last-child", undefined, undefined, true);
-    assert.deepEqual(await read("sent"), ["PairYes"]);
+    assert.deepEqual(await read("sent"), ["PairYes 003 456"]);
     await read('paint("Ask", ["003 456", false])');
     await key("Enter", 13);
-    assert.deepEqual(await read("sent"), ["PairYes", "PairNo"]);
+    assert.deepEqual(await read("sent"), ["PairYes 003 456", "PairNo"]);
   }
 });
 
@@ -309,7 +309,7 @@ test("a finger held on Yes cannot accept a replacement pairing code", async t =>
       check();
     })`);
   const yes = ".pair-answers button:last-child";
-  const answers = () => read('sent.filter(c => c.t.startsWith("Pair")).map(c => c.t)');
+  const answers = () => read('sent.filter(c => c.t.startsWith("Pair")).map(c => [c.t, ...c.a].join(" "))');
   await tap(yes, async () => {
     await read('say("Pair", "Ask", "123 456", true)');
     await frame();
@@ -318,7 +318,7 @@ test("a finger held on Yes cannot accept a replacement pairing code", async t =>
   assert.equal(await read("document.activeElement.textContent"), "不是");
   assert.equal(await read('sheet.querySelector("strong").textContent'), "123 456");
   await tap(yes, null, null, true);
-  assert.deepEqual(await answers(), ["PairYes"]);
+  assert.deepEqual(await answers(), ["PairYes 123 456"]);
 });
 
 async function cancelRefresh(read, tap) {
@@ -565,7 +565,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   const { open, read, tap, key, frame, back, cdp } = await browser(t);
   const run = async script => { await read(script); await frame(); };
   const emit = (...a) => run('say("Pair", ...' + JSON.stringify(a) + ')');
-  const sent = () => read('sent.filter(c => c.t.startsWith("Pair")).map(c => c.t)');
+  const sent = () => read('sent.filter(c => c.t.startsWith("Pair")).map(c => [c.t, ...c.a].join(" "))');
   const active = () => read('sheet.open');
   const wait = condition => read(`new Promise((resolve, reject) => {
     let count = 0;
@@ -597,7 +597,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   assert.equal(await read("document.activeElement.textContent"), "不是");
   await tap(".pair-answers button:last-child");
   await emit("Digits", "003 456", true);
-  assert.deepEqual(await sent(), ["PairShow", "PairYes"]);
+  assert.deepEqual(await sent(), ["PairShow", "PairYes 003 456"]);
   assert.deepEqual(await read('[sheet.querySelector("strong").textContent, !!sheet.querySelector(".pair-answers")]'), ["003 456", false]);
   // Hold just the one-second timer. Intermediate progress cannot reset it.
   await run(`window.delays = [];
@@ -636,12 +636,12 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
     ["Lin", 0, 3]);
   assert.equal(await read('sheet.querySelector("#dialog-body button:nth-last-of-type(2)").textContent'), "在手机上接着聊");
   await tap("#dialog-body button:nth-last-of-type(2)");
-  assert.deepEqual(await sent(), ["PairShow", "PairYes", "PairShow"]);
+  assert.deepEqual(await sent(), ["PairShow", "PairYes 003 456", "PairShow"]);
   await emit("Failed", "TooOld");
   assert.match(await read("sheet.innerText"), /旧的/);
   await key("Escape", 27);
   assert(!await active());
-  assert.deepEqual(await sent(), ["PairShow", "PairYes", "PairShow", "PairStop"]);
+  assert.deepEqual(await sent(), ["PairShow", "PairYes 003 456", "PairShow", "PairStop"]);
 
   await emit("Moving", true, 0, 0);
   await emit("Done", true, true);
