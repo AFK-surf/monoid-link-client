@@ -1026,6 +1026,23 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert.equal(await read("editor.value"), "mine");
   });
 
+  await t.test("the invitation makes room for Join when text is enlarged", async () => {
+    await mount({ width: 390, lang: "en", joining: true });
+    await run('document.documentElement.style.fontSize = "32px"');
+    await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "Shall we look at the new samples on Friday afternoon?", ai: "Codex" });
+    await run("chat.ready()");
+    const [top, close, bottom, height] = await read(`(() => {
+      const bounds = id => document.getElementById(id).getBoundingClientRect();
+      return [bounds("dialog-title").top, bounds("dialog-close").bottom,
+        document.activeElement.getBoundingClientRect().bottom, innerHeight];
+    })()`);
+    assert(top >= close, "the heading clears the close button");
+    assert(bottom <= height, `Join reaches ${bottom} in a ${height}px viewport`);
+    await tap("#chat-dialog.join button.primary", null, 8, true);
+    assert.deepEqual(await commands("EnterByLink"), [[1]]);
+    assert(await read("document.activeElement === editor"));
+  });
+
   await t.test("the invitation reads as shown and Enter joins just once", async () => {
     for (const [width, lang, name, title, action, owner] of [
       [320, "zh", "Lin", "Lin 邀请你加入聊天", "加入聊天", "Lin 的 AI"],
@@ -1044,6 +1061,13 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert.equal((await speech("#dialog-title", "heading"))[0], title);
       assert.equal(await read("document.activeElement.innerText"), action);
       assert.equal((await speech("#dialog-body button.primary"))[0], action);
+      const [gap, inset] = await read(`(() => {
+        const note = document.getElementById("join-note").getBoundingClientRect();
+        const button = document.activeElement.getBoundingClientRect();
+        return [button.top - note.bottom, button.left - note.left];
+      })()`);
+      assert(gap >= 12 && gap <= 32, "the action stays next to the invitation");
+      assert(Math.abs(inset) < 1, "the invitation and its action share a column");
       await enter();
       await enter();
       assert.deepEqual(await commands("EnterByLink"), [[1]]);
