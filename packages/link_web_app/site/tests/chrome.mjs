@@ -164,7 +164,9 @@ after(async () => {
 });
 
 export async function browser(t, serve) {
-  const html = serve ? null : await source("app.html");
+  // Only the source fixtures exercise the optional private editor.
+  const html = serve ? null : (await source("app.html"))
+    .replace('<div id="ai-actions">', '<button id="audience" hidden></button>$&');
   async function serveSource({ url }, res) {
     res.setHeader("Content-Security-Policy", "default-src 'self'");
     if (url === "/") {
@@ -176,6 +178,9 @@ export async function browser(t, serve) {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.end((await source("index.html")).replace('<script src="/wipe-hash.js"></script>', "")
         .replace("<!-- composer -->", () => html));
+    } else if (url === "/chat.css") {
+      res.setHeader("Content-Type", "text/css");
+      res.end(await source("chat.css") + await source("tests/audience.css"));
     } else if (url === "/web/store_core.mjs") {
       res.setHeader("Content-Type", "text/javascript");
       res.end(await source("../web/store_core.mjs"));
