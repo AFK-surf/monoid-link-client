@@ -35,7 +35,7 @@ function invitation(text) {
 }
 
 export function mountChat({ root, composer, lang, send, loadPair, copy: writeClipboard, armClipboardPromise, cancelCopies,
-  assets = {}, joining = false, safari = false, privateComposer = false }) {
+  assets = {}, how, joining = false, safari = false, privateComposer = false }) {
   const w = chatWords(lang, privateComposer);
   const byId = id => root.querySelector("#" + id);
   const mobile = matchMedia("(max-width: 767px)");
@@ -61,12 +61,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   pairStart.textContent = phone ? w.fromComputer : w.fromPhone;
   pairStart.onclick = startPair;
   for (const node of root.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
-  // Size the mobile button for its two visible captions, including after a retry.
-  ai.dataset.caption = w.ai;
-  ai.dataset.again = w.aiAgain;
+  byId("ai-hint").dataset.tip = w.bringHint;
   const aside = intro.querySelector("aside");
   aside.setAttribute("aria-label", w.me);
   aside.append(speechBubble(w.aside));
+  intro.lastElementChild.setAttribute("aria-label", w.peer);
+  intro.lastElementChild.append(speechBubble(w.agreed));
   composer.setAttribute("aria-label", w.message);
   label(submit, w.send);
   label(byId("new-chat"), w.newChat);
@@ -111,7 +111,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const note = byId("chat-note");
     state.arrival = arrival;
     setText(note, text);
-    note.hidden = !text || (receipt && !mobile.matches);
+    note.hidden = !text || (receipt && (!mobile.matches || root.classList.contains("front")));
     if (receipt !== state.receipt) {
       state.receipt = receipt;
       schedule();
@@ -265,7 +265,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         return;
       }
     }
-    composer.placeholder = !state.enter && !r.id && !r.unsent.length ? w.draft
+    composer.placeholder = !state.enter && !r.id && !r.unsent.length ? (mobile.matches ? w.firstLine : w.draft)
       : waiting(r) ? w.message : shared ? w.sharedMessage : w.note;
     composer.setAttribute("aria-label", shared ? w.sharedMessage : w.message);
     label(submit, w.send);
@@ -536,10 +536,53 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }
   }
 
+  const guide = byId("guide"), mark = byId("brand").querySelector("img");
+  function showHome(active = false, fresh = false) {
+    if (!how) return;
+    // Keep both copy buttons under the finger while the core loads. Only
+    // reveal the heading, mark and guide after it confirms the empty home.
+    const show = active && state.mode === "ready";
+    // Stop any scroll to the guide while the body still owns it.
+    if (!how.hidden && (!show || !fresh)) document.body.scrollTop = 0;
+    root.classList.toggle("front", active);
+    root.classList.toggle("welcome", show);
+    if (show && !mark.src) mark.src = mark.dataset.src;
+    guide.hidden = how.hidden = !show || !fresh;
+    if (how.hidden || guide.onclick) return;
+    // Keep the address free of anchors. A fragment here would open an invitation.
+    guide.onclick = () => {
+      if (guide.hidden) return;
+      how.focus({ preventScroll: true });
+      how.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+    };
+    for (const node of how.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
+    how.querySelector(".msg-mine").append(speechBubble(w.aside));
+    // Use the real actions from the first screen, including their clipboard gesture.
+    const targets = [invite, ai, composer];
+    how.querySelectorAll("button").forEach((button, i) => {
+      const target = targets[i];
+      if (target !== composer) {
+        button.prepend(target.querySelector("svg").cloneNode(true));
+        button.setAttribute("aria-description", target === invite ? w.invite : w.copyAI);
+      }
+      button.onclick = () => {
+        if (how.hidden || target.disabled) return;
+        root.scrollIntoView();
+        // Safari must be free to bring the editor above the software keyboard.
+        target.focus();
+        if (target !== composer) target.click();
+      };
+    });
+  }
+
   function showStart(r, mine) {
     const alone = waiting(r);
     byId("chat-foot").classList.toggle("solo", alone);
     const start = alone && !r.folded && !r.unsent.length && !r.visibleCount && (!state.enter || !!state.from.task);
+    // The room can arrive before its invitation is attached to it. Keep
+    // the current example in place until the screen actually changes.
+    const home = r.firstVisit && start && (!state.hasRooms || r.making) && !state.joining && !state.enter && !state.removed;
+    showHome(home, !r.given && !r.words?.copied);
     sample.hidden = !start;
     pane.hidden = start;
     if (!start) return;
@@ -555,7 +598,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const agent = mine.find(l => r.aiNow.get(l.link_id) !== "Away");
     // Only a first, silent AI invitation belongs to the intro. Copying
     // instructions in a restored room must not take away its navigation.
-    const first = !state.hasRooms || (r.firstAI && !r.given && !agent &&
+    const first = home || !state.hasRooms || (r.firstAI && !r.given && !agent &&
       (r.words || state.clip?.ai) && state.rooms.size === 1);
     intro.hidden = !first;
     setup.hidden = !!first;
@@ -647,7 +690,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const open = writable(r);
     showStart(r, mine);
     const history = state.enter ? r.history : state.mode === "ready" && state.hasRooms && (sample.hidden || intro.hidden);
-    pairStart.hidden = !!state.enter || state.hasRooms || sample.hidden;
+    pairStart.hidden = !!state.enter || (state.hasRooms && !root.classList.contains("front")) || sample.hidden;
     pairStart.disabled = !state.canPair || state.mode !== "ready" || state.joining || !!state.pair;
     byId("brand").hidden = history || !!state.enter;
     byId("history").hidden = !history;
@@ -693,12 +736,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function showActions(r, open, mine, coming) {
     const actions = byId("ai-actions");
     const inline = !mobile.matches && !waiting(r);
-    const receipt = !mobile.matches && waiting(r) && state.receipt;
-    if (state.receipt) byId("chat-note").hidden = !mobile.matches;
+    const home = root.classList.contains("front");
+    const receipt = (home || !mobile.matches) && waiting(r) && state.receipt;
+    if (state.receipt) byId("chat-note").hidden = home || !mobile.matches;
     invite.hidden = !waiting(r) || !open;
     // A room can arrive between pointerdown and click. Keep the same text
     // and the same rightmost button until we actually finish copying.
-    setText(invite.querySelector("span"), mobile.matches ? w.inviteShort : w.inviteFirst);
+    setText(invite.querySelector("span"), home || mobile.matches ? w.inviteShort : w.inviteFirst);
     const again = mobile.matches ? w.linkAgain : receipt && mine.length ? w.sent : w.linkOut;
     // Reserve room for the third caption too, regardless of which is widest.
     const reserve = mobile.matches ? w.copyAgain : again === w.sent ? w.linkOut : w.sent;
@@ -713,7 +757,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     // Do not put an invitation and copy instructions between a private
     // draft and its audience when the last AI leaves.
     actions.hidden = !open || !!mine.length || !!r.alone;
-    actions.classList.toggle("invited", !!receipt);
+    actions.classList.toggle("invited", !home && !!receipt);
     ai.hidden = !!coming;
     const repeat = mobile.matches ? w.aiAgain : w.copyAgain;
     const copying = clip && clip.ai;
@@ -725,14 +769,20 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const late = r.words?.copied && !r.links.has(id) && Date.now() - r.words.at >= 3000;
     const action = copying ? w.ai : r.words?.copied ? repeat : error ? w.tryAgain : w.ai;
     const short = inline || mobile.matches;
-    const prompt = receipt ? w.connectMine : short ? w.ai : w.copyAI;
+    const prompt = home ? w.bring : receipt ? w.connectMine : short ? w.ai : w.copyAI;
+    if (home || mobile.matches) {
+      ai.dataset.caption = home ? w.bring : w.ai;
+      ai.dataset.again = repeat;
+    } else delete ai.dataset.caption;
     setText(ai.lastElementChild, action === w.ai ? prompt : action);
-    if (action === repeat || action === w.tryAgain || ((receipt || mobile.matches) && action === w.ai)) {
+    if (action === repeat || action === w.tryAgain || ((home || receipt || mobile.matches) && action === w.ai)) {
       ai.setAttribute("aria-description", w.copyAI);
     } else ai.removeAttribute("aria-description");
-    const hint = r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : short ? w.pasteShort : w.paste;
+    const hint = r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : home ? w.bringHint : short ? w.pasteShort : w.paste;
     const status = coming ? wait || w.pending : copying ? clip.hint : error || wait || hint;
-    setText(byId("ai-hint"), receipt ? w.linkCopied : status);
+    const help = byId("ai-hint");
+    help.classList.toggle("tip", !receipt && status === w.bringHint);
+    setText(help.firstElementChild, receipt ? w.linkCopied : status);
   }
 
   function showHelp(r, mine, hasAgents) {
@@ -1457,10 +1507,11 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   function opening() {
     if (state.pair?.t === "Moving") return false;
-    if (state.pair) dismiss();
+    if (state.pair) closePanel(true);
     if (state.enter) closePanel();
     if (state.fresh.making) hold();
     state.joining = true;
+    showHome();
     state.preview = 0;
     state.from = state.into = state.linkError = state.paste = state.enter = null;
     state.guest = false;
@@ -1522,7 +1573,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     r.error = "";
     r.request = ++state.seq;
     joinHelp(r);
-    composer.focus({ preventScroll: true });
+    // Let the browser bring the reply above the keyboard before the first keystroke.
+    composer.focus();
     if (!command("EnterByLink", r.request) && state.enter === r && r.request) joinFailed(w.bad);
   }
 
@@ -1829,6 +1881,16 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     return composer.value || state.fresh.unsent.length || state.clip || state.composing || state.fresh.making;
   }
 
+  // A local empty store can reveal the example before the core is ready.
+  // Size the actual buttons now, but keep the guide closed until ready.
+  function empty() {
+    if (how && state.mode === "starting" && !state.joining) {
+      state.fresh.firstVisit = true;
+      draw();
+    }
+    document.documentElement.classList.remove("starting");
+  }
+
   function ready(scanning = false) {
     if (state.locked || state.mode === "ready") return;
     const retry = state.mode === "blocked";
@@ -1838,6 +1900,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const fresh = state.fresh;
     const { hasRooms } = state;
     const busy = occupied();
+    fresh.firstVisit = !!how && !scanning && !state.joining && !state.into && !hasRooms && !state.removed && !retry;
     if (state.joining || state.into || hasRooms || retry) {
       if (fresh.unsent.length || state.clip) hold();
       if (state.into) selected(state.into);
@@ -1863,6 +1926,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function block(locked) {
+    showHome();
     stopActivity();
     state.locked ||= locked;
     state.mode = "blocked";
@@ -1965,5 +2029,5 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     input(true);
     preview(text);
   }
-  return { receive, ready, beginPair, opening, cancelCopy, lock: () => block(true), fail: () => block(false) };
+  return { receive, empty, ready, beginPair, opening, cancelCopy, lock: () => block(true), fail: () => block(false) };
 }

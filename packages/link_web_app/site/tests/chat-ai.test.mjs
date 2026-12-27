@@ -256,7 +256,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       const text = await read('document.getElementById("dialog-body").innerText');
       assert.match(text, /清除浏览器数据.*其他设备/);
       assert.equal(text.includes("七天"), safari);
-      assert.match(text, /双方和加入的 AI 都能看到普通消息/);
+      assert.match(text, /在这里发的话，双方和加入的 AI 都能看到/);
       assert.match(text, /对方和对方的 AI 看不到内容/);
       assert.match(text, /可能知道.*私下/);
       assert.match(text, /服务器看不到消息内容.*连了几台设备.*什么时候连的/);

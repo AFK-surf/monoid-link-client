@@ -36,8 +36,8 @@ export async function chat(t, { privateComposer } = {}) {
       shown_body: agent ? "reply" : "same", author: agent ? "Maya 的 AI" : "Maya",
       mine: false, agent, sent_at_ms: "500" }],
   });
-  async function mount({ width = 1280, joining = false, before = "", lang = "zh", safari = false } = {}) {
-    await open(width);
+  async function mount({ width = 1280, joining = false, before = "", lang = "zh", safari = false, home = false } = {}) {
+    await open(width, home ? "/index.html" : "/");
     if (before) await type(before);
     // Only the Pion and clipboard ports are replaced. Load the real HTML,
     // controllers and message list, including their event handlers.
@@ -57,7 +57,7 @@ export async function chat(t, { privateComposer } = {}) {
         ? [place, "WordsOf", "L", "instructions", "20000"] : [place, "LinkOf", place, link, "20000"] });
       window.chat = mountChat({
         root: document.querySelector("#app"), composer: editor, lang: ${JSON.stringify(lang)}, joining: ${joining}, safari: ${safari},
-        privateComposer: ${privateComposer},
+        how: document.getElementById("how"), privateComposer: ${privateComposer},
         send: cmd => { sent.push(cmd); if (/^(Words|Link)For$/.test(cmd.t)) gives(cmd); return true; },
         copy: async text => { window.activeCopy = navigator.userActivation.isActive; copied.push(text); return true; },
       });
