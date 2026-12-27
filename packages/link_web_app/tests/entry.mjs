@@ -12,6 +12,7 @@ import { browser } from "../site/tests/chrome.mjs";
 import worker from "../worker/src/index.ts";
 import { locales } from "../site/locale.mjs";
 import { shellWords } from "../site/shell-words.mjs";
+import { makeTransport } from "../site/transport.mjs";
 
 const dist = process.env.LINK_WEB_DIST || fileURLToPath(new URL("../dist/", import.meta.url));
 const file = path => readFileSync(join(dist, path));
@@ -48,6 +49,30 @@ function asset(html, name) {
   assert.equal(url, "/assets/" + hash + "/" + name);
   return url;
 }
+
+test("restoring chats sends each chat without repeating the desktop list of account types", async t => {
+  const channels = ["a", "b"].map(id => ({
+    channel_id: id, peer_user_id: "peer-" + id, peer_account_type: "guest",
+  }));
+  const value = JSON.stringify({
+    v: 3, user_id: "me", session_token: "offline", session_expires_at_ms: Date.now() + 86400000, channels,
+  });
+  const events = [];
+  const transport = makeTransport((kind, arg) => {
+    if (kind === "store_get") transport.post({ t: "store_get_ok", value, parts: [], others: [] });
+    if (kind === "boot_take_hash") transport.post({ t: "boot_hash", hash: "", phone: true });
+    if (kind === "ui") events.push(JSON.parse(arg));
+  }, () => true, { lang: "en", onError: assert.fail });
+  t.after(() => transport.close());
+  // Hold sync pending. Only the local snapshot should reach the page.
+  const web = { ...transport.web, ml_web_origin: () => 0, ml_web_http_open: () => 1, ml_web_ws_open: () => 1 };
+  const url = asset(file("index.html").toString(), "link_web_app.wasm");
+  const { instance } = await WebAssembly.instantiate(file(url), { web });
+  transport.bind(instance.exports);
+  const chats = events.filter(e => e.t === "HydrateChannel");
+  assert.deepEqual(chats.map(e => e.a[0].channel_id), ["a", "b"]);
+  assert(!events.some(e => e.t === "PeerAccountTypes"));
+});
 
 test("the packaged encoder passes one square of binary cells to the page", async () => {
   const wasm = asset(file("index.html").toString(), "link_web_qr.wasm");
