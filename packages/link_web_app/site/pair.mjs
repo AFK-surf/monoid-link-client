@@ -108,12 +108,22 @@ export function openElsewhere(lang, wechat) {
 // Only the device showing the code needs the encoder. Keep the module,
 // never a link or the instance memory, for the next code.
 let encoder;
+let encoderCache = "default";
+
+function forgetEncoder() {
+  // Even a broken response can already be in the browser's immutable cache.
+  encoder = null;
+  encoderCache = "reload";
+}
+
 export function loadEncoder(encoderUrl) {
-  return encoder ??= fetch(new URL(encoderUrl || "link_web_qr.wasm", import.meta.url)).then(async response => {
+  return encoder ??= fetch(new URL(encoderUrl || "link_web_qr.wasm", import.meta.url), {
+    cache: encoderCache,
+  }).then(async response => {
     if (!response.ok) throw response;
     return WebAssembly.compile(await response.arrayBuffer());
   }).catch(error => {
-    encoder = null;
+    forgetEncoder();
     throw error;
   });
 }
@@ -153,6 +163,9 @@ async function drawCode(slot, link, retry, encoderUrl, stale) {
   } catch (error) {
     if (!slot.isConnected) return;
     if (error?.status === 404) return stale();
+    // Compilation may have succeeded but drawing failed. Reopening the
+    // dialog should work just like pressing Retry here.
+    forgetEncoder();
     const button = document.createElement("button");
     button.textContent = retry;
     button.className = "primary";
