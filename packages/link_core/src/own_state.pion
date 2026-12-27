@@ -1,0 +1,216 @@
+///| What the devices of one person keep in step with each other: how each of them is called, what the person goes by, which
+///| links they have out. The server has one record of it for each person, and cannot read it: it is sealed to each of their
+///| devices, and signed by the one that wrote it.
+///|
+///| A record counts only for the head of their chain it was written with. The chain moves when a device comes or goes, and
+///| then it is written anew, for those that are there. So nothing that a device wrote before it was put out is taken for
+///| theirs, and it can read nothing that was written since.
+///|
+///| What the server can do is to give an older one, written with the same head. Whoever reads one puts it together with what
+///| they have, where the later word counts: an older one takes nothing away.
+///|
+///| Whichever of them writes one passes on in it what the others said. So what each of them says there has a signature of its own
+///| (`sign_own_place`), which goes with it as it is: none of them can say anything as another one.
+///|
+///| No `World` here: the caller has the network, the randomness and the clock. What is in it is the caller's, too.
+
+import "crypto"
+import "hpke"
+
+///| How many devices one is sealed to at most.
+pub let own_state_to_most : Int = 16
+///| As long as the server takes one to be, sealed.
+pub let own_state_len_most : Int = 65536
+
+// It is as long as a multiple of this: how long tells the server little of how much is in it.
+let own_state_step : Int = 512
+let own_state_form : Int = 1
+let own_state_box_len : Int = 16 + hpke::xwing_enc_len + 48
+
+///| One of them, as the server has it.
+pub struct OwnStateRecord {
+  ///| 1 for the first, and one more each time.
+  pub seq : Int64
+  ///| Which of their devices wrote it.
+  pub writer_id : String
+  ///| The head of their chain it was written with.
+  pub head_seq : Int64
+  pub head_hash : Bytes
+  pub sealed : Bytes
+  pub sig : Bytes
+}
+
+///| Whose it is, who wrote it, which one it is and with which head: all of it is bound to every part of it.
+fn own_state_about(root_id : Bytes, writer_id : String, seq : Int64, head_seq : Int64, head_hash : Bytes) -> Result[Bytes, CoreError] {
+  let by = match uuid_to_bytes(writer_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  if root_id.length() != 32 || head_hash.length() != 32 || seq < 1L || head_seq < 0L {
+    return Err(CoreError::InvalidInput("an own state is of one chain, and counted from 1"))
+  }
+  Ok(concat_all([tag_own_state.to_bytes(), root_id, by, u64_be_bytes(seq.to_uint64()), u64_be_bytes(head_seq.to_uint64()), head_hash]))
+}
+
+fn own_state_signed(about : Bytes, sealed : Bytes) -> Bytes {
+  concat2(about, crypto::sha256(sealed))
+}
+
+///| How long what is said in one may be that so many devices are to read.
+pub fn own_state_room(to : Int) -> Int {
+  let steps = (own_state_len_most - 2 - to * own_state_box_len - 24 - 16) / own_state_step
+  if steps < 1 { 0 } else { steps * own_state_step - 1 }
+}
+
+///| How many random bytes one takes that so many devices are to read.
+pub fn own_state_random_len(to : Int) -> Int {
+  56 + to * hpke::xwing_encap_seed_len
+}
+
+///| Those of `chain` that read one: the devices in use whose key is of suite 2, or the last of them to come where those are
+///| too many.
+pub fn own_state_readers(chain : PersonChainState) -> Array[(String, Bytes)] {
+  let all = devices_for_aside(chain)
+  let out : Array[(String, Bytes)] = []
+  for i in 0..<all.length() { if all.length() - i <= own_state_to_most { out.push(all[i]) } }
+  out
+}
+
+///| `words`, as the `seq`th of the person of `chain`, by their device `writer_id`. `random` is fresh each time
+///| (`own_state_random_len` of `own_state_readers`), and the caller's to wipe.
+pub fn seal_own_state(
+  words : Bytes,
+  seq : Int64,
+  chain : PersonChainState,
+  writer_id : String,
+  sk_device_sign : Bytes,
+  random : Bytes,
+) -> Result[OwnStateRecord, CoreError] {
+  let to = own_state_readers(chain)
+  let n = to.length()
+  if n == 0 || n > own_state_to_most {
+    return Err(CoreError::InvalidLength("an own state is read by 1 to 16 devices"))
+  }
+  if random.length() != own_state_random_len(n) {
+    return Err(CoreError::InvalidLength("an own state takes 56 random bytes, and 64 for each device"))
+  }
+  let about = own_state_about(chain.root_id, writer_id, seq, chain.head_seq, chain.head_hash)?
+  let mut key = random.slice(0, 32)
+  let made = own_state_sealed(words, about, to, key, random)
+  wipe_bytes(mut key)
+  let sealed = made?
+  if sealed.length() > own_state_len_most {
+    return Err(CoreError::InvalidLength("more than the server takes"))
+  }
+  match crypto::ed25519_sign(sk_device_sign, own_state_signed(about, sealed)) {
+    Ok(sig) => Ok(OwnStateRecord::{ seq, writer_id, head_seq: chain.head_seq, head_hash: chain.head_hash, sealed, sig })
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| `words`, sealed with `key`, and that in a box for each of `to`. (The caller wipes `key`, whatever comes of it.)
+fn own_state_sealed(words : Bytes, about : Bytes, to : Array[(String, Bytes)], key : Bytes, random : Bytes) -> Result[Bytes, CoreError] {
+  let suite = hpke_suite_v2()?
+  let n = to.length()
+  let mut head = Bytes::new(2)
+  head[0] = own_state_form.to_byte()
+  head[1] = n.to_byte()
+  let parts = [head]
+  for i in 0..<n {
+    let id = match uuid_to_bytes(to[i].0) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+    let at = 56 + i * hpke::xwing_encap_seed_len
+    let mut seed = random.slice(at, at + hpke::xwing_encap_seed_len)
+    let made = hpke::setup_sender(suite, to[i].1, concat2(about, id), seed)
+    wipe_bytes(mut seed)
+    let (enc, sender) = match made { Ok(v) => v; Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) }
+    let ct = sender.seal(Bytes::new(0), key)
+    sender.wipe()
+    match ct {
+      Ok(v) => parts.push(concat_all([id, enc, v]))
+      Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+    }
+  }
+  let mut pt = Bytes::new((words.length() + own_state_step) / own_state_step * own_state_step)
+  for i in copy_into(mut pt, 0, words)..<pt.length() { pt[i] = 0x20.to_byte() }
+  let ct = crypto::xchacha20_poly1305_seal(key, random.slice(32, 56), about, pt)
+  wipe_bytes(mut pt)
+  match ct {
+    Ok(v) => {
+      parts.push(random.slice(32, 56))
+      parts.push(v)
+      Ok(concat_all(parts))
+    }
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| What `record` says to `own_id`, a device of the person of `chain`. It is taken for theirs only where the chain is as it was
+///| when it was written, the one that wrote it is among their devices, and it was signed by that one. That is looked at before
+///| anything is opened. (`InvalidChainState`: their chain moved since. Whoever finds that writes it anew.)
+pub fn open_own_state(record : OwnStateRecord, chain : PersonChainState, own_id : String, own_sk_box : Bytes) -> Result[Bytes, CoreError] {
+  if record.head_seq != chain.head_seq || !ct_bytes_eq(record.head_hash, chain.head_hash) {
+    return Err(CoreError::InvalidChainState("an own state written with another head"))
+  }
+  let writer = match chain.find_device(record.writer_id) {
+    Some(d) if !d.revoked => d
+    _ => return Err(CoreError::UnauthorizedSigner("an own state that none of their devices wrote"))
+  }
+  let about = own_state_about(chain.root_id, record.writer_id, record.seq, record.head_seq, record.head_hash)?
+  if crypto::ed25519_verify_strict(writer.device.pk_device_sign, own_state_signed(about, record.sealed), record.sig) is Err(_) {
+    return Err(CoreError::InvalidSignature("an own state"))
+  }
+  let sealed = record.sealed
+  if sealed.length() < 2 { return Err(CoreError::InvalidLength("an own state cut short")) }
+  if sealed[0].to_int() != own_state_form { return Err(CoreError::UnknownKind("an own state in a form of a later version")) }
+  let n = sealed[1].to_int()
+  let body = 2 + n * own_state_box_len
+  if n == 0 || n > own_state_to_most || sealed.length() < body + 24 + 16 {
+    return Err(CoreError::InvalidLength("an own state cut short"))
+  }
+  let id = match uuid_to_bytes(own_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  for i in 0..<n {
+    let at = 2 + i * own_state_box_len
+    if sealed.slice(at, at + 16) != id { continue }
+    let enc = sealed.slice(at + 16, at + 16 + hpke::xwing_enc_len)
+    let rx = match hpke::setup_recipient(hpke_suite_v2()?, enc, own_sk_box, concat2(about, id)) {
+      Ok(v) => v
+      Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+    }
+    let opened = rx.open(Bytes::new(0), sealed.slice(at + own_state_box_len - 48, at + own_state_box_len))
+    rx.wipe()
+    let mut key = match opened { Ok(k) => k; Err(_) => return Err(CoreError::DecryptFailed) }
+    let pt = crypto::xchacha20_poly1305_open(key, sealed.slice(body, body + 24), about, sealed.slice(body + 24, sealed.length()))
+    wipe_bytes(mut key)
+    return match pt { Ok(words) => Ok(words); Err(_) => Err(CoreError::DecryptFailed) }
+  }
+  Err(CoreError::DecryptFailed)
+}
+
+// ---- What each of them says in it ----
+
+///| How often one of them may have something new to say: as far as a number in JSON is exact.
+pub let own_place_count_most : Int64 = 9007199254740991L
+
+///| What the device `device_id` signs of what it says: as whose device it says it, which one of theirs it is, how manieth it is
+///| of all that it said, and the words themselves.
+fn own_place_signed(root_id : Bytes, device_id : String, n : Int64, words : Bytes) -> Result[Bytes, CoreError] {
+  let by = match uuid_to_bytes(device_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  if root_id.length() != 32 || n < 1L || n > own_place_count_most {
+    return Err(CoreError::InvalidInput("what a device says is of one chain, and counted from 1"))
+  }
+  Ok(concat_all([tag_own_place.to_bytes(), root_id, by, u64_be_bytes(n.to_uint64()), crypto::sha256(words)]))
+}
+
+///| The signature that goes with `words`, the `n`th that the device `device_id` of the person of `chain` says. (No head is part of
+///| it: it is passed on with the next one, too, for as long as that device is among theirs.)
+pub fn sign_own_place(chain : PersonChainState, device_id : String, n : Int64, words : Bytes, sk_device_sign : Bytes) -> Result[Bytes, CoreError] {
+  match crypto::ed25519_sign(sk_device_sign, own_place_signed(chain.root_id, device_id, n, words)?) {
+    Ok(sig) => Ok(sig)
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| Whether `words` are what the device `device_id` said as its `n`th, and it is one of those in use on `chain`.
+pub fn is_own_place(chain : PersonChainState, device_id : String, n : Int64, words : Bytes, sig : Bytes) -> Bool {
+  match (chain.find_device(device_id), own_place_signed(chain.root_id, device_id, n, words)) {
+    (Some(d), Ok(signed)) if !d.revoked => crypto::ed25519_verify_strict(d.device.pk_device_sign, signed, sig) is Ok(_)
+    _ => false
+  }
+}

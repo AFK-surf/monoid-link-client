@@ -1,0 +1,579 @@
+// What the devices of one person tell each other, so that each of them can do what any of them can: what it is called, which
+// links into their chats there are, and which AIs are waited for. The server keeps one record of it for each person, and cannot
+// read it (`link_core::OwnStateRecord`).
+//
+// Each device has a place in it that it alone writes, and signs: the others pass that on as it is. It counts what it says there,
+// and has that kept before anybody is told. Whoever reads a record puts it together with what they have, and in each place the
+// later word counts. So an older record, which is all that the server could come up with, takes nothing away, and two that write
+// at once lose nothing.
+//
+// What another device says is taken for no more than that: a link has to be the one the signed list of its chat has, and what a
+// device goes by is only shown.
+//
+// Nobody needs any of this who has one device only: all of it is in the second half of the program, which the page fetches when
+// it is needed (`packages/link_web_app/pair-functions.txt`). So nothing here is called but by `own_go`, by `finish_sync` where that
+// half is there, and from in here.
+
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+/// What one device of theirs says.
+pub struct OwnPlace {
+  pub device_id : String
+  /// How often it had something new to say.
+  pub n : Int64
+  /// Its words, letter for letter as it signed them.
+  pub words : String
+  pub sig : String
+  /// The same, read: with what a later version may have put there.
+  pub said : json::Json
+}
+
+/// The names of all that a device says here, each between two blanks.
+let place_names : String = " group name phone named links ais "
+/// How many AIs a device tells the others of at most: the last ones. (Of links the server lets a person have 20.)
+let own_ais_most : Int = 40
+
+fn place_in(j : json::Json) -> Option[OwnPlace] {
+  let (device_id, words) = (j.get_str("id").unwrap_or(""), j.get_str("body").unwrap_or(""))
+  let n = json_get_i64_any(j, "n")
+  if device_id == "" || n < 1L || n > link_core::own_place_count_most { return None }
+  Some(OwnPlace::{ device_id, n, words, sig: j.get_str("sig").unwrap_or(""), said: json_parse(words).unwrap_or(json::Json::null()) })
+}
+
+/// The places among `all`, which is kept here: each of them was looked at when it came (`places_signed`). Of two for one device
+/// the later one counts.
+pub fn places_of(all : Array[json::Json]) -> Array[OwnPlace] {
+  let out : Array[OwnPlace] = []
+  for j in all { if place_in(j) is Some(p) { take_place(out, p) } }
+  out
+}
+
+/// The places among `all`, which came from elsewhere: those that the device signed whose place it is, one of those on `chain`.
+pub fn places_signed(all : Array[json::Json], chain : link_core::PersonChainState) -> Array[OwnPlace] {
+  let out : Array[OwnPlace] = []
+  for j in all {
+    if place_in(j) is Some(p) && link_core::is_own_place(chain, p.device_id, p.n, p.words.to_bytes(), b64u_or_empty(p.sig)) { take_place(out, p) }
+  }
+  out
+}
+
+fn OwnPlace::to_json(self : OwnPlace) -> json::Json {
+  json::Json::obj([("id", json::Json::str(self.device_id)), ("n", json::Json::int(self.n)), ("body", json::Json::str(self.words)), ("sig", json::Json::str(self.sig))])
+}
+
+pub fn said_in(places : Array[OwnPlace]) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for p in places { out.push(p.to_json()) }
+  out
+}
+
+/// It is said by the device that `st` is kept on.
+fn OwnPlace::signed(self : OwnPlace, st : WebState, chain : link_core::PersonChainState) -> Result[OwnPlace, String] {
+  let sk = b64u_or_empty(st.sk_device_sign_b64)
+  let sig = core_err(link_core::sign_own_place(chain, self.device_id, self.n, self.words.to_bytes(), sk))
+  wipe(sk)
+  Ok(OwnPlace::{ ..self, sig: b64u(sig?) })
+}
+
+/// `p` goes where its device said something before, if it is later than that.
+fn take_place(places : Array[OwnPlace], p : OwnPlace) -> Unit {
+  for i in 0..<places.length() {
+    if places[i].device_id == p.device_id {
+      if p.n > places[i].n { places[i] = p }
+      return ()
+    }
+  }
+  places.push(p)
+}
+
+/// What each device that is on `chain` now said last, as far as it is in `mine` or in `theirs`. Of two with the same number it is
+/// what `theirs` says: so a device that lost count of what it said finds out here, and says it again (`own_place`).
+pub fn put_together(mine : Array[OwnPlace], theirs : Array[OwnPlace], chain : link_core::PersonChainState) -> Array[OwnPlace] {
+  let out : Array[OwnPlace] = []
+  for places in [theirs, mine] {
+    for p in places { if is_device_active_on_chain(chain, p.device_id) { take_place(out, p) } }
+  }
+  out
+}
+
+/// Whether each of `places` is among `all`.
+fn has_each(all : Array[OwnPlace], places : Array[OwnPlace]) -> Bool {
+  for p in places {
+    let mut there = false
+    for q in all { if q.device_id == p.device_id && q.n == p.n { there = true } }
+    if !there { return false }
+  }
+  true
+}
+
+// All that is said is to go into one record, of which there is only so much (`link_core::own_state_len_most`): each of those that
+// read it has an equal part of that. Whoever has more to say leaves out the oldest of it (`own_place`), and what is longer all the
+// same, for it was said when they were fewer, is kept, but not passed on. So nobody can keep the others from being heard.
+
+/// What is around the places of a record: `{"v":1,"places":[]}`.
+let own_around_len : Int = 19
+
+/// As long as what each of the devices on `chain` says may be.
+pub fn own_part(chain : link_core::PersonChainState) -> Int {
+  let to = link_core::own_state_readers(chain).length()
+  if to == 0 { 0 } else { (link_core::own_state_room(to) - own_around_len) / to }
+}
+
+/// How much of the record it takes. (There is a comma after each but the last one.)
+fn OwnPlace::takes(self : OwnPlace) -> Int { json_str(self.to_json()).length() + 1 }
+
+/// Those of `places` that go into a record for the devices on `chain`.
+pub fn that_go_in(places : Array[OwnPlace], chain : link_core::PersonChainState) -> Array[OwnPlace] {
+  let part = own_part(chain)
+  let out : Array[OwnPlace] = []
+  for one in link_core::own_state_readers(chain) {
+    for p in places { if p.device_id == one.0 && p.takes() <= part { out.push(p) } }
+  }
+  out
+}
+
+// ---- What this device says ----
+
+/// The link into the chat `chat`, by its secret. `out`: it went out to somebody.
+#derive(Eq)
+struct ToldLink {
+  chat : String
+  secret : String
+  out : Bool
+}
+
+fn links_in(said : json::Json) -> Array[ToldLink] {
+  let out : Array[ToldLink] = []
+  for j in said.get_array("links").unwrap_or([]) {
+    let (chat, secret) = (j.get_str("chat").unwrap_or(""), j.get_str("secret").unwrap_or(""))
+    if chat != "" && secret != "" { out.push(ToldLink::{ chat, secret, out: j.get_bool("out").unwrap_or(true) }) }
+  }
+  out
+}
+
+/// Whether there is a link into the chat `ch` that is theirs to give.
+fn has_link(ch : StoredChannel) -> Bool {
+  ch.made_by_me && ch.peer_user_id == "" && !ch.over && ch.pending_op == ""
+}
+
+/// The links this device tells the others of: those it has and nobody else told of. What it said of a chat before stands as long
+/// as the list of that chat was not read here.
+fn links_to_tell(st : WebState, places : Array[OwnPlace], before : Array[ToldLink], list_of : (String) -> Option[link_core::RosterState], now_ms : Int64) -> Array[ToldLink] {
+  let out : Array[ToldLink] = []
+  for ch in st.channels {
+    if !has_link(ch) { continue }
+    let rs = match list_of(ch.channel_id) {
+      Some(rs) => rs
+      None => {
+        for one in before { if one.chat == ch.channel_id { out.push(one) } }
+        continue
+      }
+    }
+    if ch.join_secret_b64 == "" || !(link_to_come_in_by(rs, now_ms) is Some(link) && link.expires_at_ms == ch.link_until_ms) { continue }
+    let mut mine = Some(ToldLink::{ chat: ch.channel_id, secret: ch.join_secret_b64, out: ch.link_out })
+    for p in places {
+      if p.device_id == st.device_id { continue }
+      for one in links_in(p.said) {
+        if one.secret == ch.join_secret_b64 && (one.out || !ch.link_out) { mine = None }
+      }
+    }
+    // (once two of them told of it, each goes on with that as it was)
+    if mine is None { for one in before { if one.chat == ch.channel_id && one.secret == ch.join_secret_b64 { mine = Some(one) } } }
+    if mine is Some(one) { out.push(one) }
+  }
+  out
+}
+
+/// What the device that `st` is kept on has to say by now, `places` being what was said up to here, and whether that is news: then
+/// it is still to be signed. It goes by `name`, where that is known yet. `named_ms`: they gave themselves another name here then,
+/// which the server has. `part`: as long as it may be (`own_part`).
+pub fn own_place(
+  st : WebState,
+  places : Array[OwnPlace],
+  name : String,
+  phone : Bool,
+  list_of : (String) -> Option[link_core::RosterState],
+  now_ms : Int64,
+  part : Int,
+  named_ms~ : Int64 = 0L,
+) -> (OwnPlace, Bool) {
+  let mut before = OwnPlace::{ device_id: st.device_id, n: 0L, words: "", sig: "", said: json::Json::null() }
+  for p in places { if p.device_id == st.device_id { before = p } }
+  let links : Array[json::Json] = []
+  for one in links_to_tell(st, places, links_in(before.said), list_of, now_ms) {
+    links.push(json::Json::obj([("chat", json::Json::str(one.chat)), ("secret", json::Json::str(one.secret)), ("out", json::Json::bool(one.out))]))
+  }
+  let ais : Array[json::Json] = []
+  for p in st.pending_invites {
+    if p.made_by == st.device_id && !p.wait_stopped && p.local_deadline_ms > now_ms { ais.push(p.to_json()) }
+  }
+  while ais.length() > own_ais_most { let _ = ais.remove(0) }
+  let known = name != ""
+  let say = fn() -> OwnPlace {
+    let said = with_rest([
+      ("group", json::Json::str(st.group)),
+      ("name", json::Json::str(if known { name } else { before.said.get_str("name").unwrap_or("") })),
+      ("phone", json::Json::bool(if known { phone } else { before.said.get_bool("phone").unwrap_or(false) })),
+      ("named", json::Json::int(if named_ms > 0L { named_ms } else { json_get_i64_any(before.said, "named") })),
+      ("links", json::Json::arr(links)),
+      ("ais", json::Json::arr(ais)),
+    ], rest_of(before.said, place_names))
+    // (as long as it is once it is signed)
+    OwnPlace::{ device_id: st.device_id, n: before.n + 1L, words: json_str(said), sig: b64u(zeros(64)), said }
+  }
+  let mut now = say()
+  while now.takes() > part && (ais.length() > 0 || links.length() > 0) {
+    let _ = if ais.length() > 0 { ais.remove(0) } else { links.remove(0) }
+    now = say()
+  }
+  if now.words == before.words || before.n >= link_core::own_place_count_most { (before, false) } else { (now, true) }
+}
+
+/// Whether the device that `st` is kept on has something to say of the chat `cid` that it did not say yet: `places` is what was
+/// said up to here. (The list of it was read just now: no link is told of before that.)
+pub fn has_more_to_say(
+  st : WebState,
+  places : Array[OwnPlace],
+  chain : link_core::PersonChainState,
+  cid : String,
+  list_of : (String) -> Option[link_core::RosterState],
+  now_ms : Int64,
+) -> Bool {
+  st.find_channel(cid) is Some(ch) && has_link(ch) && ch.join_secret_b64 != "" && own_place(st, places, "", false, list_of, now_ms, own_part(chain)).1
+}
+
+// ---- What the others say ----
+
+/// What is another here since the others were heard.
+pub struct Taken {
+  pub mut any : Bool
+  /// They gave themselves another name on one of the others.
+  pub mut named : Bool
+  /// The chats that have another link by now, or another AI to wait for.
+  pub chats : Array[String]
+}
+
+fn Taken::of(self : Taken, cid : String) -> Unit {
+  self.any = true
+  if !self.chats.contains(cid) { self.chats.push(cid) }
+}
+
+/// Takes over what the other devices on `chain` say in `places`, as far as it is so. `list_of`: the signed list of a chat, once it
+/// was read here: what they say of any other chat is looked at again then (`only`: of that one).
+pub fn take_places(
+  st : WebState,
+  places : Array[OwnPlace],
+  chain : link_core::PersonChainState,
+  list_of : (String) -> Option[link_core::RosterState],
+  now_ms : Int64,
+  only~ : String = "",
+) -> Taken {
+  let t = Taken::{ any: false, named: false, chats: [] }
+  let others : Array[OwnPlace] = []
+  for p in places { if p.device_id != st.device_id && is_device_active_on_chain(chain, p.device_id) { others.push(p) } }
+  if only == "" { take_names(st, others, t) }
+  for p in others {
+    for one in links_in(p.said) {
+      if (only == "" || only == one.chat) && take_link(st, one, list_of, now_ms) { t.of(one.chat) }
+    }
+    take_ais(st, p, list_of, now_ms, only, t)
+  }
+  t
+}
+
+/// What each of the `others` goes by. They say so themselves, and may say what another one does: so it is only shown (`Mate::has`
+/// stays as it was), and what is known of one is not changed, but for a name where there was none. Of two that say they go by the
+/// same neither does, whichever was heard first, and none goes by what this one or one that was put together with it does.
+fn take_names(st : WebState, others : Array[OwnPlace], t : Taken) -> Unit {
+  let told : Array[Mate] = []
+  for p in others {
+    let group = p.said.get_str("group").unwrap_or("")
+    let mut m = st.mate(p.device_id).unwrap_or(Mate::{ device_id: p.device_id, group: "", has: false, phone: false, name: "" })
+    if m.name == "" {
+      m = Mate::{ ..m, name: device_name_of(p.said.get_str("name").unwrap_or("")), phone: if m.has { m.phone } else { p.said.get_bool("phone").unwrap_or(false) } }
+    }
+    if !m.has && m.group == "" && b64u_or_empty(group).length() == link_core::pair_group_len { m = Mate::{ ..m, group } }
+    told.push(m)
+  }
+  let known = st.mates.copy()
+  for m in told {
+    let mut taken = m.group == st.group
+    for all in [told, known] { for o in all { if o.device_id != m.device_id && o.group == m.group { taken = true } } }
+    let mate = if taken && !m.has { Mate::{ ..m, group: "" } } else { m }
+    if st.mate(m.device_id) == Some(mate) { continue }
+    st.keep_mate(mate)
+    t.any = true
+  }
+}
+
+fn take_link(st : WebState, one : ToldLink, list_of : (String) -> Option[link_core::RosterState], now_ms : Int64) -> Bool {
+  let ch = match st.find_channel(one.chat) { Some(ch) if has_link(ch) => ch; _ => return false }
+  if ch.join_secret_b64 == one.secret {
+    if !one.out || ch.link_out { return false }
+    ch.link_out = true
+    st.upsert_channel(ch)
+    return true
+  }
+  match list_of(one.chat) {
+    // (what is kept here may be the chat's link already, and the other one is over)
+    Some(rs) if link_to_come_in_by(rs, now_ms) is Some(_) && link_on_list(rs, b64u_or_empty(ch.join_secret_b64)) is None => match link_on_list(rs, b64u_or_empty(one.secret)) {
+      Some(link) => {
+        ch.keep_link(link, one.out)
+        st.upsert_channel(ch)
+        true
+      }
+      None => false
+    }
+    _ => false
+  }
+}
+
+fn take_ais(st : WebState, p : OwnPlace, list_of : (String) -> Option[link_core::RosterState], now_ms : Int64, only : String, t : Taken) -> Unit {
+  let told : Array[String] = []
+  for j in p.said.get_array("ais").unwrap_or([]) {
+    let ai = match PendingInvite::from_json(j) { Some(ai) if ai.made_by == p.device_id => ai; _ => continue }
+    told.push(ai.link_id)
+    if only != "" && only != ai.channel_id { continue }
+    match st.find_pending_invite(ai.link_id) {
+      Some(mine) => if mine.made_by == p.device_id && ai.words_out && !mine.words_out {
+        mine.words_out = true
+        st.upsert_pending_invite(mine)
+        t.of(ai.channel_id)
+      }
+      None => match (st.find_channel(ai.channel_id), list_of(ai.channel_id)) {
+        // (it may be in by now, or have been)
+        (Some(ch), Some(rs)) if !ch.over && !ai.wait_stopped && ai.local_deadline_ms > now_ms && rs.find_agent(ai.link_id) is None => {
+          st.upsert_pending_invite(ai)
+          t.of(ai.channel_id)
+        }
+        _ => ()
+      }
+    }
+  }
+  // (that device waits for it no more)
+  let gone : Array[PendingInvite] = []
+  for ai in st.pending_invites { if ai.made_by == p.device_id && !told.contains(ai.link_id) { gone.push(ai) } }
+  for ai in gone {
+    st.remove_pending_invite(ai.link_id)
+    t.of(ai.channel_id)
+  }
+}
+
+// ---- The record ----
+
+/// What the server said when it was asked for their record.
+enum OwnTold {
+  /// The record has this number and this signature, and these places, each signed by whose it is. None, where it does not count:
+  /// there is none yet, their chain moved since, or none of theirs wrote it.
+  Says(Int64, String, Array[OwnPlace])
+  /// It was written with more of their chain than is known here.
+  Longer
+  /// It is theirs, but not to be read here: it is left as it is.
+  LeftBe
+  NoAnswer
+}
+
+fn own_told(st : WebState, chain : link_core::PersonChainState, status : Int, body : String) -> OwnTold {
+  if status == 404 { return OwnTold::Says(0L, "", []) }
+  let j = json_parse(body).unwrap_or(json::Json::null())
+  let text = fn(name : String) -> String { j.get_str(name).unwrap_or("") }
+  let sig = text("sig_b64")
+  let record = link_core::OwnStateRecord::{
+    seq: json_get_i64_any(j, "seq"), writer_id: text("writer_device_id"), head_seq: json_get_i64_any(j, "head_seq"),
+    head_hash: b64u_or_empty(text("head_hash")), sealed: b64u_or_empty(text("blob_b64")), sig: b64u_or_empty(sig),
+  }
+  if !parse_http_status_ok(status) || record.seq < 1L || sig == "" { return OwnTold::NoAnswer }
+  if record.head_seq > chain.head_seq { return OwnTold::Longer }
+  let sk = b64u_or_empty(st.sk_device_box_b64)
+  let opened = link_core::open_own_state(record, chain, st.device_id, sk)
+  wipe(sk)
+  match opened {
+    Ok(words) => {
+      let said = json_parse(words.to_string()).unwrap_or(json::Json::null())
+      wipe(words)
+      if json_get_i64_any(said, "v") == 1L { OwnTold::Says(record.seq, sig, places_signed(said.get_array("places").unwrap_or([]), chain)) } else { OwnTold::LeftBe }
+    }
+    Err(link_core::CoreError::InvalidChainState(_)) if record.head_seq < chain.head_seq => OwnTold::Says(record.seq, sig, [])
+    Err(link_core::CoreError::UnauthorizedSigner(_)) | Err(link_core::CoreError::InvalidSignature(_)) => OwnTold::Says(record.seq, sig, [])
+    Err(_) => OwnTold::LeftBe
+  }
+}
+
+/// What the server is asked to put in the place of the record `seq`: one with `places`.
+fn own_record_body(st : WebState, chain : link_core::PersonChainState, seq : Int64, places : Array[json::Json], random : (Int) -> Result[Bytes, String]) -> Result[String, String] {
+  let words = json_str(json::Json::obj([("v", json::Json::int(1L)), ("places", json::Json::arr(places))])).to_bytes()
+  let fresh = random(link_core::own_state_random_len(link_core::own_state_readers(chain).length()))?
+  let sk = b64u_or_empty(st.sk_device_sign_b64)
+  let made = core_err(link_core::seal_own_state(words, seq + 1L, chain, st.device_id, sk, fresh))
+  for b in [words, fresh, sk] { wipe(b) }
+  let rec = made?
+  Ok(json_str(json::Json::obj([
+    ("expected_seq", json::Json::int(seq)),
+    ("seq", json::Json::int(rec.seq)),
+    ("writer_device_id", json::Json::str(rec.writer_id)),
+    ("head_seq", json::Json::int(rec.head_seq)),
+    ("head_hash", json::Json::str(b64u(rec.head_hash))),
+    ("blob_b64", json::Json::str(b64u(rec.sealed))),
+    ("sig_b64", json::Json::str(b64u(rec.sig))),
+  ])))
+}
+
+/// What comes next, once the server said what their record is.
+pub enum OwnNext {
+  /// All of it is there.
+  Done
+  /// This is to be written, in the place of the one with this signature.
+  Write(String, String)
+  /// Their chain is to be read first.
+  ChainFirst
+  /// The server is asked again later.
+  Later
+  /// Nothing more is done as long as this line to the server is up. This is why.
+  Rests(String)
+}
+
+/// The server answered with `status` and `body` when it was asked for the record: that is put together with what is kept as `st`,
+/// and with what this device has to say. All of that is to be kept before anything is written.
+pub fn own_step(
+  st : WebState,
+  chain : link_core::PersonChainState,
+  name : String,
+  phone : Bool,
+  list_of : (String) -> Option[link_core::RosterState],
+  now_ms : Int64,
+  status : Int,
+  body : String,
+  random : (Int) -> Result[Bytes, String],
+  named_ms~ : Int64 = 0L,
+) -> (OwnNext, Taken) {
+  let nothing = Taken::{ any: false, named: false, chats: [] }
+  let (seq, sig, theirs) = match own_told(st, chain, status, body) {
+    OwnTold::Says(seq, sig, places) => (seq, sig, places)
+    OwnTold::Longer => return (OwnNext::ChainFirst, nothing)
+    OwnTold::LeftBe => return (OwnNext::Rests("their record is not to be read here"), nothing)
+    OwnTold::NoAnswer => return (OwnNext::Later, nothing)
+  }
+  let before = places_of(st.own)
+  let places = put_together(before, theirs, chain)
+  let t = take_places(st, places, chain, list_of, now_ms)
+  t.named = named_last(places, st.device_id) > named_last(before, st.device_id)
+  let (mine, news) = own_place(st, places, name, phone, list_of, now_ms, own_part(chain), named_ms~)
+  if news {
+    match mine.signed(st, chain) {
+      Ok(p) => take_place(places, p)
+      Err(e) => return (OwnNext::Rests(e), t)
+    }
+  }
+  if before.length() != places.length() || !has_each(before, places) {
+    st.own = said_in(places)
+    t.any = true
+  }
+  let out = that_go_in(places, chain)
+  if has_each(theirs, out) { return (OwnNext::Done, t) }
+  match own_record_body(st, chain, seq, said_in(out), random) {
+    Ok(out) => (OwnNext::Write(out, sig), t)
+    Err(e) => (OwnNext::Rests(e), t)
+  }
+}
+
+/// When they gave themselves a name on a device other than `me`, the last time.
+fn named_last(places : Array[OwnPlace], me : String) -> Int64 {
+  let mut last = 0L
+  for p in places { if p.device_id != me { last = last.max(json_get_i64_any(p.said, "named")) } }
+  last
+}
+
+// ---- With the server ----
+
+/// How often it is tried again where another device was quicker.
+let own_tries_most : Int = 3
+/// How many records it is known of that they were written over.
+let own_wrote_most : Int = 32
+
+/// Asks for their record, and goes on from there. (`own_go` says when.)
+fn own_ask(r : WebRuntime) -> Unit {
+  r.own_due = false
+  r.own_under_way = true
+  let gen = r.state_gen
+  api_request(r, "GET", "/api/v1/me/own-state", "", true, true, fn(status : Int, body : String) -> Unit {
+    if gen == r.state_gen { own_heard(r, status, body, 0) }
+  })
+}
+
+fn own_heard(r : WebRuntime, status : Int, body : String, tries : Int) -> Unit {
+  // (one of theirs may be about to be put out by now)
+  let chain = match tells_own(r) { Some(c) => c; None => return own_over(r, false) }
+  let list_of = fn(cid : String) -> Option[link_core::RosterState] { find_verified_roster(r, cid) }
+  let (next, t) = own_step(r.state, chain, r.page.device_name, r.page.on_phone, list_of, web_wall_ms(), status, body, web_random_bytes, named_ms=r.own_named_ms)
+  // (all that this device has to say was looked at just now)
+  r.own_mark = own_mark_of(r)
+  own_taken(r, t)
+  match next {
+    OwnNext::Done => own_over(r, true)
+    OwnNext::Later => own_over(r, false)
+    OwnNext::ChainFirst => {
+      own_over(r, false)
+      read_my_chain(r)
+    }
+    OwnNext::Rests(why) => own_rest(r, why)
+    OwnNext::Write(_, onto) if r.own_wrote.contains(onto) => own_rest(r, "the server gives one again that was written over")
+    OwnNext::Write(out, onto) => {
+      let gen = r.state_gen
+      api_request(r, "PUT", "/api/v1/me/own-state", out, true, true, fn(status : Int, said : String) -> Unit {
+        if gen == r.state_gen { own_put(r, status, said, onto, tries) }
+      })
+    }
+  }
+}
+
+/// The server was given a record to put in the place of the one signed `onto`, and answered.
+fn own_put(r : WebRuntime, status : Int, said : String, onto : String, tries : Int) -> Unit {
+  if parse_http_status_ok(status) {
+    if r.own_wrote.length() >= own_wrote_most { let _ = r.own_wrote.remove(0) }
+    r.own_wrote.push(onto)
+    own_over(r, true)
+  } else if status == 409 && tries < own_tries_most {
+    // (it says what the record is now, or that there is none)
+    own_heard(r, if json_parse(said).unwrap_or(json::Json::null()).get_str("sig_b64") is Some(_) { 200 } else { 404 }, said, tries + 1)
+  } else if status >= 400 && status < 500 && status != 409 && status != 429 {
+    own_rest(r, "HTTP " + status.to_string() + " " + parse_error_code(said))
+  } else {
+    own_over(r, false)
+  }
+}
+
+fn own_rest(r : WebRuntime, why : String) -> Unit {
+  eprintln("monoid.link own state: " + why)
+  r.own_rests = true
+  own_over(r, false)
+}
+
+/// `ok`: all is told that was to be told when it was asked for.
+fn own_over(r : WebRuntime, ok : Bool) -> Unit {
+  r.own_under_way = false
+  if ok { own_go(r) } else { r.own_due = true }
+}
+
+/// Keeps what was taken from the others, and goes on with it.
+fn own_taken(r : WebRuntime, t : Taken) -> Unit {
+  if t.any {
+    save_state(r)
+    tell_kept_elsewhere(r.page)
+    for g in given_before(r.state, web_wall_ms()) {
+      if t.chats.contains(g.0) { (r.emit)(link_ui::Ev::GivenBefore(g.0, g.1, g.2, g.3)) }
+    }
+    for cid in t.chats { check_pending_redeems(r, cid) }
+  }
+  if t.named { read_my_name(r) }
+}
+
+/// The list of the chat `cid` was read: what the others said of it is looked at now, and what this device has to say of it.
+fn own_of_chat(r : WebRuntime, cid : String) -> Unit {
+  let chain = match chain_of(r) { Some(c) => c; None => return () }
+  let list_of = fn(one : String) -> Option[link_core::RosterState] { find_verified_roster(r, one) }
+  let places = places_of(r.state.own)
+  own_taken(r, take_places(r.state, places, chain, list_of, web_wall_ms(), only=cid))
+  if has_more_to_say(r.state, places, chain, cid, list_of, web_wall_ms()) { own_in_step(r) }
+}

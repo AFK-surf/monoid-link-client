@@ -43,6 +43,7 @@ export function mount(pendingHash, request, assets, pairRequest) {
   }
   let askedForHash = false;
   let ready = false;
+  let syncAfterReady = false;
   let stopped = false;
   let locked = false;
   let linkTimeout;
@@ -227,6 +228,12 @@ export function mount(pendingHash, request, assets, pairRequest) {
         session.told().then(ok => post({ t: "stored", ok }));
         return;
       case "store_corrupt": return onFailure();
+      // This person has other devices, and the core keeps in step with them:
+      // that is in the same half as pairing, and never comes before the chat.
+      case "second_half":
+        if (ready) prepareSync();
+        else syncAfterReady = true;
+        return;
       case "store_clear":
         clock.stop();
         chat.cancelCopy();
@@ -264,11 +271,23 @@ export function mount(pendingHash, request, assets, pairRequest) {
         chat.ready(pairs?.t === "PairScan");
         sayLooking();
         performance.mark("chat-ready");
+        if (syncAfterReady) prepareSync();
         if (pairs) chat.beginPair(pairs);
         pairs = null;
         return;
       default: clock.handle(kind, arg);
     }
+  }
+
+  // The socket may connect while a pending invitation still covers the chat.
+  function prepareSync() {
+    const install = async () => {
+      if (!allowed()) return;
+      const ok = !assets.pairCore || await loadPair().then(() => true, () => false);
+      post({ t: "second_half", ok });
+    };
+    if (window.requestIdleCallback) window.requestIdleCallback(install, { timeout: 5000 });
+    else setTimeout(install);
   }
 
   // The second instance installs functions into this core's table. Share
