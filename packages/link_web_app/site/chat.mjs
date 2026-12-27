@@ -952,8 +952,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       const row = button("", () => manage(r, link, row), "member");
       const icon = element("span", "", "avatar");
       const dot = element("i", "", "online");
-      dot.setAttribute("role", "img");
-      dot.setAttribute("aria-label", w.recentlyActive);
+      icon.setAttribute("aria-hidden", "true");
       icon.append(ai.querySelector(".bot").cloneNode(true), dot);
       const info = element("span", "", "identity");
       const product = element("small");
@@ -977,6 +976,9 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         const app = here && now.agent_label;
         setText(product, app && app !== "AI" && app !== owner.textContent ? app : "");
         setText(note, !here ? w.gone : active === "Away" ? w.inactive : now.state !== "Connected" ? now.state_text || w.pending : "");
+        // Flex items keep the suffix visible, but can split “Maya’s” in the accessible name.
+        row.setAttribute("aria-label", [!dot.hidden && w.recentlyActive, owner.textContent,
+          product.textContent, note.textContent].filter(Boolean).join(" "));
       });
       buttons.push(row);
     }

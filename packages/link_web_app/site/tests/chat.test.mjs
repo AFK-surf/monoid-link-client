@@ -1731,10 +1731,14 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       })`);
       assert(await check(), lang);
       assert.equal(await read('document.querySelector(".member bdi").title'), peer + suffix);
+      const name = peer + suffix + " Claude";
+      const active = lang === "en" ? "Recently active" : "最近有活动";
+      assert.equal((await speech(".member"))[0], active + " " + name);
       const initial = await positions();
       await tap(".member:nth-child(2)", async () => {
         await presence("Away", "Listens");
         assert(await check(), lang);
+        assert.equal((await speech(".member"))[0], name + (lang === "en" ? " Away" : " 没在看聊天"));
         assert.deepEqual(await positions(), initial);
       });
       assert.equal(await read('document.querySelector("#dialog-body .danger").textContent'),
@@ -1756,6 +1760,7 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     await rename("Lin");
     assert.equal(await title(), "和Lin的聊天");
     assert.equal(await read('document.querySelector(".member bdi").textContent'), "Lin的 AI");
+    assert.equal((await speech(".member"))[0], "Lin的 AI Codex");
     await tap(".member");
     await rename("Ada");
     assert.equal(await title(), "Ada的 AI · Codex");
