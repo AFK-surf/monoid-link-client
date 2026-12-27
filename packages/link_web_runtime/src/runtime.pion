@@ -101,6 +101,17 @@ struct WebRuntime {
   /// What goes on as soon as that is over: something was said in the meantime.
   put_out_waits : Array[() -> Unit]
   put_out_refused : Array[String]
+  /// The devices of theirs are to be in step again (`own_go`), and that is under way. `own_rests`: not as long as this line to
+  /// the server is up.
+  mut own_due : Bool
+  mut own_under_way : Bool
+  mut own_rests : Bool
+  /// The records that were written over from here, by their signatures: none is written over twice, whatever the server says.
+  own_wrote : Array[String]
+  /// What they were told last is made of this (`own_mark_of`).
+  mut own_mark : String
+  /// When the server was given their name from here.
+  mut own_named_ms : Int64
   /// How far their chain goes that `chain_moved_on` was last told of.
   mut chain_told_seq : Int64
   /// The chats that are being mended after a device was put out (`devices.pion`), and those that were tried since the last ping.
@@ -218,6 +229,12 @@ fn forget_who_was_here(r : WebRuntime) -> Unit {
   r.put_out_under_way = false
   r.put_out_waits.clear()
   r.put_out_refused.clear()
+  r.own_due = false
+  r.own_under_way = false
+  r.own_rests = false
+  r.own_wrote.clear()
+  r.own_mark = ""
+  r.own_named_ms = 0L
   r.chain_told_seq = -1L
   r.mending.clear()
   r.mend_tried.clear()
@@ -1047,6 +1064,8 @@ fn ws_text(id : Int, text : String) -> Unit {
     r.put_out_refused.clear()
     r.mend_tried.clear()
     tell_devices(r.page)
+    r.own_rests = false
+    r.own_due = true
     put_out_due(r)
   } else if kind == "pong" && r.ws_authed {
     r.ws_ping_awaiting_pong = false
@@ -1073,6 +1092,8 @@ fn ws_text(id : Int, text : String) -> Unit {
     if cid != "" { take_here(r, cid, j) }
   } else if kind == "keychain_updated" {
     read_my_chain(r)
+  } else if kind == "own_state" {
+    own_in_step(r)
   } else if kind == "channel_dirty" || kind == "channel_added" || kind == "link_admitted" || kind == "link_revoked" {
     let cid = j.get_str("channel_id").unwrap_or("")
     if cid != "" {
@@ -1899,11 +1920,7 @@ fn keep_link(r : WebRuntime, ch : StoredChannel, link : NewLink, out : Bool) -> 
 }
 
 fn keep_link_itself(r : WebRuntime, ch : StoredChannel, link : NewLink, out : Bool) -> Unit {
-  ch.from_start = true
-  ch.join_secret_b64 = link.secret_b64
-  ch.join_lookup_hash_b64 = link.lookup_hash_b64
-  ch.link_until_ms = link.until_ms
-  ch.link_out = out
+  ch.keep_link(link, out)
   r.state.upsert_channel(ch)
 }
 
@@ -2284,7 +2301,7 @@ fn withdraw_invite_once(
       }
     }
     if found_state == "" || found_state == "revoked" || found_state == "expired" {
-      r.state.remove_pending_invite(old_lid)
+      r.state.takes_back(old_lid, web_wall_ms())
       save_state(r)
       (r.emit)(link_ui::Ev::LinkDisconnected(cid, old_lid))
       remove_withdrawing_link(r, old_lid)
@@ -2297,7 +2314,7 @@ fn withdraw_invite_once(
       return ()
     }
     commit_roster_change(r, cid, RosterChangeKind::WithdrawInvite(old_lid), 0, fn(_next : link_core::RosterState) -> Unit {
-      r.state.remove_pending_invite(old_lid)
+      r.state.takes_back(old_lid, web_wall_ms())
       save_state(r)
       (r.emit)(link_ui::Ev::LinkDisconnected(cid, old_lid))
       remove_withdrawing_link(r, old_lid)
@@ -2366,6 +2383,12 @@ fn check_pending_redeems(r : WebRuntime, cid : String, synced~ : Bool = false) -
       match item.get_str("state").unwrap_or("") {
         "pending_redeem" if waited_for => admit_pending_link(r, cid, lid, item)
         "active" if waited_for => in_by_now = true
+        // (another device of theirs took it back)
+        "revoked" | "expired" if waited_for && !has_str(r.withdrawing_links, lid) => {
+          r.state.takes_back(lid, web_wall_ms())
+          save_state(r)
+          (r.emit)(link_ui::Ev::LinkDisconnected(cid, lid))
+        }
         _ => ()
       }
     }
@@ -3584,6 +3607,7 @@ fn finish_sync(r : WebRuntime, cid : String, ok : Bool, wrong~ : Bool = false) -
   if ok {
     kick_send_drain(r)
     if is_to_mend(r, cid) { mend_due(r) }
+    if r.page.whole && r.state.own.length() > 0 { own_of_chat(r, cid) }
   }
   for cb in cbs {
     cb(ok)
@@ -6554,6 +6578,8 @@ fn handle_bridge_message(json_msg : String) -> Unit {
   } else if t == "stored" {
     moved_in(page, j.get_bool("ok").unwrap_or(false))
     put_out_here(page)
+  } else if t == "second_half" {
+    second_half(page, j.get_bool("ok").unwrap_or(false))
   } else if t == "ws_wake" {
     match page.pair { Some(p) => p.page_woke(); None => () }
     tell_time(page)
@@ -6875,7 +6901,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
               return ()
             }
             commit_roster_change(r, cid, RosterChangeKind::RemoveAi(lid), 0, fn(_next : link_core::RosterState) -> Unit {
-              r.state.remove_pending_invite(lid)
+              r.state.takes_back(lid, web_wall_ms())
               save_state(r)
               emit(link_ui::Ev::LinkDisconnected(cid, lid))
               emit(link_ui::Ev::StatusNotice(link_ui::Notice::AiGone))
@@ -6889,7 +6915,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
             }
             r.withdrawing_links.push(lid)
             commit_roster_change(r, cid, RosterChangeKind::WithdrawInvite(lid), 0, fn(_next : link_core::RosterState) -> Unit {
-              r.state.remove_pending_invite(lid)
+              r.state.takes_back(lid, web_wall_ms())
               save_state(r)
               remove_withdrawing_link(r, lid)
               emit(link_ui::Ev::LinkDisconnected(cid, lid))
@@ -6988,6 +7014,12 @@ fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
     put_out_under_way: false,
     put_out_waits: [],
     put_out_refused: [],
+    own_due: false,
+    own_under_way: false,
+    own_rests: false,
+    own_wrote: [],
+    own_mark: "",
+    own_named_ms: 0L,
     chain_told_seq: -1L,
     mending: [],
     mend_tried: [],

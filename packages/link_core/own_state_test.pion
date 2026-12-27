@@ -1,0 +1,139 @@
+///| What the devices of one person keep in step with each other: who reads it, and what is taken for theirs at all.
+
+import "crypto"
+
+///| Person `n` with a second device, `dp_device(m)`, and its secret keys.
+fn os_two(n : Int, m : Int) -> (DpPerson, PersonChainState, DpPerson) {
+  let first = dp_person(n)
+  let second = dp_device(m)
+  let chain = dp_entry(first, PersonEntryKind::DeviceAdd, Some(dp_person_device(second)), None)
+  (first, chain, DpPerson::{ id: second.device_id, sk: dp_bytes(m, 32), sk_box: dp_bytes(m + 2, 32), chain })
+}
+
+fn os_seal(words : String, seq : Int64, chain : PersonChainState, by : DpPerson) -> OwnStateRecord {
+  dp_ok(seal_own_state(words.to_bytes(), seq, chain, by.id, by.sk, dp_bytes(200 + seq.to_int(), own_state_random_len(own_state_readers(chain).length()))), "sealed")
+}
+
+fn os_words(n : Int) -> String {
+  let mut b = Bytes::new(n)
+  for i in 0..<n { b[i] = 0x61.to_byte() }
+  b.to_string()
+}
+
+///| What `own` reads, or why it does not take it.
+fn os_open(record : OwnStateRecord, chain : PersonChainState, own : DpPerson) -> String {
+  match open_own_state(record, chain, own.id, own.sk_box) {
+    Ok(words) => words.to_string().trim().to_string()
+    Err(e) => core_error_message(e)
+  }
+}
+
+test "every device of a person reads what one of them wrote, and nobody else does" {
+  let (first, chain, second) = os_two(1, 10)
+  let said = "{\"name\":\"Lin\",\"devices\":[\"Windows · Chrome\"]}"
+  let record = os_seal(said, 1L, chain, first)
+  debug_assert(os_open(record, chain, first) == said && os_open(record, chain, second) == said, "both read it")
+  debug_assert(os_open(os_seal(said, 2L, chain, second), chain, first) == said, "whichever of them wrote it")
+  // Somebody else has it in hand, with keys of their own.
+  let other = dp_person(2)
+  debug_assert(open_own_state(record, chain, first.id, other.sk_box) is Err(CoreError::DecryptFailed), "not with another key")
+  debug_assert(open_own_state(record, chain, other.id, other.sk_box) is Err(CoreError::DecryptFailed), "it is not sealed to them")
+  debug_assert(open_own_state(record, other.chain, other.id, other.sk_box) is Err(_), "and is of nobody else")
+}
+
+test "a record counts only as long as nobody came to the person's devices or went" {
+  let (first, chain, second) = os_two(1, 10)
+  let before = os_seal("before", 1L, chain, second)
+  // One more device.
+  let third = dp_device(20)
+  let more = dp_entry(DpPerson::{ ..first, chain }, PersonEntryKind::DeviceAdd, Some(dp_person_device(third)), None)
+  debug_assert(open_own_state(before, more, first.id, first.sk_box) is Err(CoreError::InvalidChainState(_)), "one came: it is to be written anew")
+  // The second one is put out. It still has its keys, and what the server gave it.
+  let less = dp_entry(DpPerson::{ ..first, chain: more }, PersonEntryKind::DeviceRevoke, None, Some(second.id))
+  debug_assert(open_own_state(before, less, first.id, first.sk_box) is Err(CoreError::InvalidChainState(_)), "one went")
+  debug_assert(seal_own_state("mine still".to_bytes(), 2L, less, second.id, second.sk, dp_bytes(9, own_state_random_len(2))) is Ok(r) && open_own_state(r, less, first.id, first.sk_box) is Err(CoreError::UnauthorizedSigner(_)), "what one writes that was put out is not theirs")
+  let now = os_seal("now", 2L, less, first)
+  debug_assert(own_state_readers(less).length() == 2 && os_open(now, less, first) == "now", "it is sealed to those that are left")
+  debug_assert(open_own_state(now, less, second.id, second.sk_box) is Err(CoreError::DecryptFailed), "and not to the one that is gone")
+}
+
+test "nothing of a record can be changed, or taken from another one" {
+  let (first, chain, second) = os_two(1, 10)
+  let one = os_seal("one", 1L, chain, first)
+  let two = os_seal("two", 2L, chain, first)
+  let refused = fn(r : OwnStateRecord, what : String) -> Unit {
+    debug_assert(open_own_state(r, chain, first.id, first.sk_box) is Err(CoreError::InvalidSignature(_)), what)
+  }
+  refused(OwnStateRecord::{ ..one, seq: 2L }, "which one it is")
+  refused(OwnStateRecord::{ ..one, writer_id: second.id }, "who wrote it")
+  refused(OwnStateRecord::{ ..one, sealed: two.sealed }, "what it says")
+  refused(OwnStateRecord::{ ..one, sig: two.sig }, "whose word it is")
+  let mut bent = one.sealed.slice(0, one.sealed.length())
+  bent[bent.length() - 1] = (bent[bent.length() - 1].to_int() ^ 1).to_byte()
+  refused(OwnStateRecord::{ ..one, sealed: bent }, "a bit of it")
+  debug_assert(open_own_state(OwnStateRecord::{ ..one, head_seq: 0L }, chain, first.id, first.sk_box) is Err(CoreError::InvalidChainState(_)), "nor the head it was written with")
+  // One of theirs that signs what it took from an earlier one: each part says which one it is of.
+  let about = own_state_about(chain.root_id, first.id, 3L, chain.head_seq, chain.head_hash)
+  let again = OwnStateRecord::{ ..one, seq: 3L, sig: dp_c(crypto::ed25519_sign(first.sk, own_state_signed(dp_ok(about, "about"), one.sealed))) }
+  debug_assert(open_own_state(again, chain, second.id, second.sk_box) is Err(CoreError::DecryptFailed), "it does not open as another one")
+}
+
+test "how long a record is tells little of what is in it, and one that is too long is not made" {
+  let (first, chain, _) = os_two(1, 10)
+  let len = fn(words : Int) -> Int { os_seal(os_words(words), 1L, chain, first).sealed.length() }
+  debug_assert(len(1) == len(500) && len(500) < len(600) && len(600) - len(500) == 512, "in steps")
+  let most = own_state_random_len(2)
+  debug_assert(seal_own_state(Bytes::new(own_state_len_most), 1L, chain, first.id, first.sk, dp_bytes(5, most)) is Err(CoreError::InvalidLength(_)), "the server would not take it")
+  debug_assert(seal_own_state(Bytes::new(4), 1L, chain, first.id, first.sk, dp_bytes(5, most - 1)) is Err(CoreError::InvalidLength(_)), "nor with too few random bytes")
+  debug_assert(seal_own_state(Bytes::new(4), 0L, chain, first.id, first.sk, dp_bytes(5, most)) is Err(CoreError::InvalidInput(_)), "they are counted from 1")
+}
+
+test "a record of a later version is told from one that is broken" {
+  let (first, chain, _) = os_two(1, 10)
+  let one = os_seal("one", 1L, chain, first)
+  let sign = fn(sealed : Bytes) -> OwnStateRecord {
+    let about = dp_ok(own_state_about(chain.root_id, first.id, 1L, chain.head_seq, chain.head_hash), "about")
+    OwnStateRecord::{ ..one, sealed, sig: dp_c(crypto::ed25519_sign(first.sk, own_state_signed(about, sealed))) }
+  }
+  let mut later = one.sealed.slice(0, one.sealed.length())
+  later[0] = 2.to_byte()
+  debug_assert(open_own_state(sign(later), chain, first.id, first.sk_box) is Err(CoreError::UnknownKind(_)), "of a later version")
+  for cut in [0, 1, 2, 2 + 16, one.sealed.length() - 512 - 16] {
+    debug_assert(open_own_state(sign(one.sealed.slice(0, cut)), chain, first.id, first.sk_box) is Err(_), "cut short")
+  }
+}
+
+test "as much is said in a record as there is room for, and not a byte more" {
+  let (first, chain, _) = os_two(1, 10)
+  let room = own_state_room(2)
+  let most = own_state_random_len(2)
+  let made = fn(n : Int) -> Result[OwnStateRecord, CoreError] { seal_own_state(os_words(n).to_bytes(), 1L, chain, first.id, first.sk, dp_bytes(5, most)) }
+  debug_assert(made(room) is Ok(r) && r.sealed.length() <= own_state_len_most && os_open(r, chain, first).length() == room, "it fits: " + room.to_string())
+  debug_assert(made(room + 1) is Err(CoreError::InvalidLength(_)), "that one does not")
+  debug_assert(own_state_room(own_state_to_most) > 40000 && own_state_room(own_state_to_most) < own_state_room(1) && own_state_room(60) == 0, "the more they are, the less there is")
+}
+
+test "what a device says is its own word, for as long as it is one of theirs" {
+  let (first, chain, second) = os_two(1, 10)
+  let words = "{\"name\":\"iPhone · Safari\"}".to_bytes()
+  let sig = dp_ok(sign_own_place(chain, second.id, 3L, words, second.sk), "signed")
+  debug_assert(is_own_place(chain, second.id, 3L, words, sig), "it said that")
+  debug_assert(!is_own_place(chain, first.id, 3L, words, sig) && !is_own_place(chain, second.id, 4L, words, sig) && !is_own_place(chain, second.id, 3L, "{}".to_bytes(), sig), "and nothing else")
+  debug_assert(!is_own_place(chain, second.id, 3L, words, dp_ok(sign_own_place(chain, second.id, 3L, words, first.sk), "signed")), "nobody can say it for that one")
+  for bad in [Bytes::new(0), Bytes::new(64), sig.slice(0, 63)] { debug_assert(!is_own_place(chain, second.id, 3L, words, bad), "nor without its signature") }
+  let other = dp_person(2)
+  debug_assert(!is_own_place(other.chain, second.id, 3L, words, sig), "it is none of anybody else's")
+  // It says it as whose device it says it, too: the same device may be somebody else's.
+  let theirs = dp_entry(other, PersonEntryKind::DeviceAdd, Some(dp_person_device(dp_device(10))), None)
+  debug_assert(!is_own_place(theirs, second.id, 3L, words, sig) && is_own_place(theirs, second.id, 3L, words, dp_ok(sign_own_place(theirs, second.id, 3L, words, second.sk), "signed")), "it says it of one person")
+  // Passed on with the next head it stands. Once the device is put out nothing it ever said does.
+  let more = dp_entry(DpPerson::{ ..first, chain }, PersonEntryKind::DeviceAdd, Some(dp_person_device(dp_device(20))), None)
+  debug_assert(is_own_place(more, second.id, 3L, words, sig), "one more came")
+  let less = dp_entry(DpPerson::{ ..first, chain: more }, PersonEntryKind::DeviceRevoke, None, Some(second.id))
+  debug_assert(!is_own_place(less, second.id, 3L, words, sig), "it went")
+  // It is counted from 1, as far as a number in JSON is exact.
+  for n in [0L, -1L, own_place_count_most + 1L, 9223372036854775807L] {
+    debug_assert(sign_own_place(chain, first.id, n, words, first.sk) is Err(CoreError::InvalidInput(_)) && !is_own_place(chain, first.id, n, words, sig), "not as its " + n.to_string() + "th")
+  }
+  debug_assert(sign_own_place(chain, first.id, own_place_count_most, words, first.sk) is Ok(_), "that is the last one")
+}

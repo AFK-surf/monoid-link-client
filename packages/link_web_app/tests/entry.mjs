@@ -173,6 +173,66 @@ test("the chat starts on its own and uninstalled pairing functions trap", async 
   }
 });
 
+test("only a person with two devices needs the second module after the chat, to keep them in step", async t => {
+  const html = file("index.html").toString();
+  const core = await WebAssembly.compile(file(asset(html, "link_web_app.wasm")));
+  const pair = await WebAssembly.compile(file(asset(html, "link_web_pair.wasm")));
+  // Made up: a computer and a phone, with the keys of the computer.
+  const kept = JSON.parse(readFileSync(new URL("two-devices.json", import.meta.url)));
+  Object.assign(kept, { session_token: "offline", session_expires_at_ms: Date.now() + 86400000 });
+  const { fetch, WebSocket, location } = globalThis;
+  t.after(() => Object.assign(globalThis, { fetch, WebSocket, location }));
+  globalThis.location = { origin: "https://chat.test" };
+  for (const [devices, there] of [[1, true], [2, false], [2, true]]) {
+    const record = [];
+    let asked = 0, exports;
+    // All but the record of their devices is left without an answer.
+    globalThis.fetch = (url, { method, body }) => {
+      if (url !== "/api/v1/me/own-state") return new Promise(() => {});
+      record.push([method, body && JSON.parse(new TextDecoder().decode(body))]);
+      return Promise.resolve(method === "GET"
+        ? new Response('{"code":"not_found"}', { status: 404 })
+        : new Response('{"seq":1}'));
+    };
+    globalThis.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      constructor() { queueMicrotask(() => this.onopen()); }
+      send(text) {
+        if (JSON.parse(text).type === "auth") queueMicrotask(() => this.onmessage?.({ data: '{"type":"auth_ok"}' }));
+      }
+      close() {}
+    };
+    const value = JSON.stringify({ ...kept, keychain_entries_b64: kept.keychain_entries_b64.slice(0, devices) });
+    const settled = Promise.withResolvers();
+    const wire = makeTransport((kind, arg) => {
+      if (kind === "store_get") wire.post({ t: "store_get_ok", value, parts: [], others: [] });
+      if (kind === "boot_take_hash") wire.post({ t: "boot_hash", hash: "", phone: false, name: "Computer" });
+      if (kind === "ui" && JSON.parse(arg).t === "WsConnectionState" && JSON.parse(arg).a[0]) setTimeout(settled.resolve, 100);
+      if (kind === "second_half") {
+        asked++;
+        (there ? WebAssembly.instantiate(pair, { core: exports }) : Promise.reject())
+          .then(() => true, () => false).then(ok => wire.post({ t: "second_half", ok }));
+      }
+    }, () => true, { lang: "en", onError: settled.reject });
+    t.after(() => wire.close());
+    exports = (await WebAssembly.instantiate(core, { web: wire.web })).exports;
+    wire.bind(exports);
+    await settled.promise;
+    assert.equal(asked, devices - 1);
+    assert.deepEqual(record.map(([method]) => method), devices > 1 && there ? ["GET", "PUT"] : []);
+    if (!record.length) continue;
+    const { blob_b64, head_hash, sig_b64, ...rest } = record[1][1];
+    assert.deepEqual(rest, { expected_seq: 0, seq: 1, writer_device_id: kept.device_id, head_seq: 1 });
+    assert.equal(Buffer.from(head_hash, "base64url").length, 32);
+    assert.equal(Buffer.from(sig_b64, "base64url").length, 64);
+    // Two devices can open it. Nobody else can read what is in there.
+    const blob = Buffer.from(blob_b64, "base64url");
+    assert.equal(blob[1], 2);
+    assert(!blob.includes("Computer") && !blob.includes("group"));
+  }
+});
+
 test("the packaged encoder passes one square of binary cells to the page", async () => {
   const wasm = asset(file("index.html").toString(), "link_web_qr.wasm");
   const input = new TextEncoder().encode("https://monoid.link/pair#" + "0".repeat(43));
@@ -765,4 +825,81 @@ test("an invitation gives feedback before either chat download finishes", { time
   }
   assert.equal(requests.filter(path => path.endsWith("/boot-ja.mjs")).length, 1);
   assert.equal(requests.filter(path => path.endsWith(".wasm")).length, 1);
+});
+
+test("a second device waits for the invitation and an idle turn before loading the rest of the core", { timeout: 30000 }, async t => {
+  const html = file("join.html").toString();
+  const files = new Set(["/join.html", ...assets(html)]);
+  const pair = asset(html, "link_web_pair.wasm");
+  const { s } = JSON.parse(readFileSync(new URL("../../../vectors/protocol_vectors.json", import.meta.url))).join_link;
+  const card = readFileSync(new URL("join-card-v2.b64", import.meta.url), "utf8").trim();
+  const kept = JSON.parse(readFileSync(new URL("two-devices.json", import.meta.url)));
+  Object.assign(kept, { session_token: "offline", session_expires_at_ms: Date.now() + 86400000 });
+  const lookup = Promise.withResolvers(), preview = Promise.withResolvers(), written = Promise.withResolvers();
+  const requests = [];
+  const { open, read, frame, cdp } = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url === "/store.mjs") {
+      return res.writeHead(200, { "Content-Type": "text/javascript" })
+        .end(readFileSync(new URL("../web/store_core.mjs", import.meta.url)));
+    }
+    if (req.url === "/api/v1/join-links/lookup") {
+      lookup.resolve();
+      await preview.promise;
+      return res.writeHead(200, { "Content-Type": "application/json" })
+        .end(JSON.stringify({ state: "open", card_b64: card, inviter_account_type: "guest" }));
+    }
+    if (req.url === "/api/v1/me/own-state") {
+      requests.push(req.method);
+      if (req.method === "GET") return res.writeHead(404).end('{"code":"not_found"}');
+      written.resolve();
+      return res.writeHead(200).end('{"seq":1}');
+    }
+    if (req.url.startsWith("/api/")) return res.writeHead(503).end();
+    if (req.url === pair) requests.push("core");
+    return serveRelease(req, res, files);
+  });
+  await open(1280, "/blank");
+  await read(`(async () => {
+    const store = await import("/store.mjs");
+    const db = await store.openStoreDb(indexedDB);
+    try {
+      await store.claimOwner(db, "sample");
+      const text = ${JSON.stringify(JSON.stringify(kept))};
+      const saved = await store.saveEncryptedState(db, "sample", crypto.subtle, crypto, [[0, { text, count: 0, parts: [] }]]);
+      if (!saved.ok) throw Error("Could not save the test state");
+    } finally { db.close(); }
+  })()`);
+  // Complete authentication while the chat is still covered by the invitation.
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.idle = [];
+    window.requestIdleCallback = callback => idle.push(callback);
+    window.connected = Promise.withResolvers();
+    window.WebSocket = class {
+      static OPEN = 1;
+      readyState = 1;
+      constructor() { queueMicrotask(() => this.onopen()); }
+      send(text) {
+        if (JSON.parse(text).type === "auth") queueMicrotask(() => {
+          this.onmessage({ data: '{"type":"auth_ok"}' });
+          connected.resolve();
+        });
+      }
+      close() {}
+    };
+  ` });
+  try {
+    await open(1280, "/join#" + s);
+    await lookup.promise;
+    await read("connected.promise");
+    await frame();
+    assert.equal(await read('performance.getEntriesByName("chat-ready").length'), 0);
+    assert.equal(await read("idle.length"), 0);
+    assert.deepEqual(requests, []);
+  } finally { preview.resolve(); }
+  await chatReady(read, frame);
+  assert.deepEqual(requests, []);
+  await read("idle.shift()()");
+  await written.promise;
+  assert.deepEqual(requests, ["core", "GET", "PUT"]);
 });

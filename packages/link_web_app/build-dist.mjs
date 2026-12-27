@@ -281,7 +281,8 @@ try {
     console.warn("WARNING: --skip-wasm-opt set; output wasm is unoptimized (dev only)");
   }
 
-  // Only functions reached through a pairing command may leave the core.
+  // Only functions that wait for the second module may leave the core: they
+  // run after a pairing command, or where the core checked `page.whole`.
   // Use the checked-in names, never a profile or the order of the functions.
   function splitPair(named, flags) {
     const list = path.join(here, "pair-functions.txt");

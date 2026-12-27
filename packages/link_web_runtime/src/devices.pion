@@ -20,17 +20,27 @@ pub fn put_out_on(chain : link_core::PersonChainState) -> Array[link_core::Chain
   out
 }
 
-/// Whether `d`, which was put out or is about to be, may have the link `link` into a chat of theirs, as far as it is known to
-/// whoever is kept as `st`: it opened it, or was given it with all there was when it came.
-fn knows_link(st : WebState, d : link_core::ChainDeviceState, link : link_core::RosterJoinLink) -> Bool {
+/// Whether nothing of their chats can have come to `d`, as far as it is known to whoever is kept as `st`: its coming came to
+/// nothing where it was put there from, and no other device of theirs was there then. (Those tell each other of what they
+/// have: `own_state.pion`.)
+fn knows_nothing(st : WebState, chain : link_core::PersonChainState, d : link_core::ChainDeviceState) -> Bool {
   let id = d.device.device_id
-  if link.opened_by == id { return true }
+  if !(st.half_met_with(id) is Some(h) && !h.given) { return false }
+  let until = d.revoked_seq.unwrap_or(chain.head_seq + 1L)
+  for e in chain.devices {
+    let other = e.device.device_id
+    if other != id && other != d.added_by && e.added_seq < until && e.revoked_seq.unwrap_or(until) > d.added_seq { return false }
+  }
+  true
+}
+
+/// Whether `d`, which was put out or is about to be, may have the link `link` into a chat of theirs: it opened it, was given it
+/// with all there was when it came, or was told of it by whoever opened it later.
+fn knows_link(st : WebState, chain : link_core::PersonChainState, d : link_core::ChainDeviceState, link : link_core::RosterJoinLink) -> Bool {
+  if link.opened_by == d.device.device_id { return true }
   // (whoever opened it knew that this one was put out)
   if d.revoked_seq is Some(seq) && link.opened_kc_seq >= seq { return false }
-  // (that is known where it was put there from. Whatever another one of theirs put there may have been given everything)
-  if st.half_met_with(id) is Some(h) && !h.given { return false }
-  // (what it is given is taken after it is on the chain: a link may have been opened in between)
-  link.opened_kc_seq < d.added_seq || link.opened_at_ms <= d.device.added_at_ms + moves_last
+  !knows_nothing(st, chain, d)
 }
 
 /// Whether somebody can still come in by the link of the chat with the signed list `rs`, which is theirs, and a device that was
@@ -39,7 +49,7 @@ pub fn link_is_known(st : WebState, chain : link_core::PersonChainState, rs : li
   match link_to_come_in_by(rs, now_ms) {
     Some(link) if link_core::ct_bytes_eq(rs.creator_root_id, chain.root_id) => {
       for d in chain.devices {
-        if ((d.revoked && !d.left) || also.contains(d.device.device_id)) && knows_link(st, d, link) { return true }
+        if ((d.revoked && !d.left) || also.contains(d.device.device_id)) && knows_link(st, chain, d, link) { return true }
       }
       false
     }
@@ -49,10 +59,12 @@ pub fn link_is_known(st : WebState, chain : link_core::PersonChainState, rs : li
 
 /// The devices of theirs that are about to be put out: what is said or given from the moment on that they asked for it is not
 /// for those. They were told of any that the server would not take off (`refused`), and one that came to nothing has nothing.
-pub fn going_out(st : WebState, refused : Array[String]) -> Array[String] {
+/// `chain` is theirs.
+pub fn going_out(st : WebState, chain : link_core::PersonChainState, refused : Array[String]) -> Array[String] {
   let out : Array[String] = []
   for id in st.putting_out {
-    if !refused.contains(id) && !(st.half_met_with(id) is Some(h) && !h.given) { out.push(id) }
+    let nothing = match chain.find_device(id) { Some(d) => knows_nothing(st, chain, d); None => st.half_met_with(id) is Some(h) && !h.given }
+    if !refused.contains(id) && !nothing { out.push(id) }
   }
   out
 }
@@ -62,7 +74,7 @@ pub fn going_out(st : WebState, refused : Array[String]) -> Array[String] {
 pub fn is_void(st : WebState, chain : link_core::PersonChainState, p : PendingInvite) -> Bool {
   for d in put_out_on(chain) {
     let id = d.device.device_id
-    if p.made_by == id || (p.made_by == "" && !(st.half_met_with(id) is Some(h) && !h.given)) { return true }
+    if p.made_by == id || (p.made_by == "" && !knows_nothing(st, chain, d)) { return true }
   }
   false
 }
@@ -82,7 +94,7 @@ pub fn wants_key(st : WebState, chain : link_core::PersonChainState, rs : link_c
   let theirs = link_core::ct_bytes_eq(rs.creator_root_id, chain.root_id)
   for d in put_out_on(chain) {
     if d.revoked_seq.unwrap_or(0L) > made { return true }
-    for link in rs.key_links { if theirs && knows_link(st, d, link) { return true } }
+    for link in rs.key_links { if theirs && knows_link(st, chain, d, link) { return true } }
   }
   false
 }
@@ -94,8 +106,10 @@ pub struct DeviceRow {
   /// What it goes by among theirs, or, where that is not known here, one of its ids on a chain.
   pub id : String
   pub here : Bool
-  /// It was put together with this one, or told of by another one.
-  known : Bool
+  /// What it goes by among theirs, where that is known here.
+  group : String
+  /// It is this one, or was put together with it (`Mate::has`): what another one says it goes by does not make it one of these.
+  paired : Bool
   pub mut name : String
   pub mut kind : link_ui::DeviceKind
   pub mut added_at_ms : Int64
@@ -135,19 +149,23 @@ pub fn device_rows(selves : Array[(WebState, link_core::PersonChainState)], name
       if goes && !stays && st.half_met_with(d.device_id) is Some(_) { continue }
       let mate = st.mate(d.device_id)
       let group = if here { here_id } else { match mate { Some(m) => m.group; None => "" } }
+      let paired = here || (mate is Some(m) && m.has)
       let mut row : Option[DeviceRow] = None
+      let mut id = if group != "" { group } else { d.device_id }
       for r in rows {
-        let same = if group != "" { r.id == group } else {
+        // (nobody is there twice)
+        let same = r.here == here && !r.is_on(st.user_id) && r.group == group && (if group != "" { r.paired == paired } else {
           let apart = r.added_at_ms - d.added_at_ms
-          !r.known && apart < same_time_ms && apart > -same_time_ms && !r.is_on(st.user_id)
-        }
+          apart < same_time_ms && apart > -same_time_ms
+        })
         if row is None && same { row = Some(r) }
+        if r.id == id { id = d.device_id }
       }
       let row = match row {
         Some(r) => r
         None => {
           let r = DeviceRow::{
-            id: if group != "" { group } else { d.device_id }, here, known: group != "", name: if here { name } else { "" },
+            id, here, group, paired, name: if here { name } else { "" },
             kind: if here { kind_of(phone) } else { link_ui::DeviceKind::Unknown },
             added_at_ms: d.added_at_ms, state: link_ui::DeviceState::In, on: [],
           }
@@ -236,6 +254,14 @@ fn chain_of(r : WebRuntime) -> Option[link_core::PersonChainState] {
   }
 }
 
+/// What `gone`, which another device of theirs put out, is on the chain of whoever is kept as `st`: it is to go from there, too. It
+/// has to be one that was put together with this one on both, for what a device says it goes by may be what another one does.
+pub fn is_there_too(st : WebState, gone : Mate) -> Array[String] {
+  let out : Array[String] = []
+  for m in st.mates { if gone.has && m.has && m.group == gone.group && !st.putting_out.contains(m.device_id) { out.push(m.device_id) } }
+  out
+}
+
 /// The chain of `r` is longer than it was known to be here.
 fn chain_moved_on(r : WebRuntime, chain : link_core::PersonChainState) -> Unit {
   let page = r.page
@@ -245,7 +271,7 @@ fn chain_moved_on(r : WebRuntime, chain : link_core::PersonChainState) -> Unit {
   }
   let gone : Array[(Mate, Bool)] = []
   for m in r.state.mates {
-    if chain.find_device(m.device_id) is Some(d) && d.revoked { gone.push((m, m.has && !d.left && d.revoked_by != r.state.device_id)) }
+    if chain.find_device(m.device_id) is Some(d) && d.revoked { gone.push((m, !d.left && d.revoked_by != r.state.device_id)) }
   }
   for one in gone {
     r.state.forget_mate(one.0.device_id)
@@ -253,8 +279,7 @@ fn chain_moved_on(r : WebRuntime, chain : link_core::PersonChainState) -> Unit {
     if one.1 && !page.taken_out {
       for other in rt_slot {
         if other.at == r.at { continue }
-        let its : Array[String] = []
-        for m in other.state.mates { if m.group == one.0.group && !other.state.putting_out.contains(m.device_id) { its.push(m.device_id) } }
+        let its = is_there_too(other.state, one.0)
         for id in its { other.state.goes_out(id, true) }
         if its.length() > 0 {
           save_state(other)
@@ -265,6 +290,57 @@ fn chain_moved_on(r : WebRuntime, chain : link_core::PersonChainState) -> Unit {
   }
   if gone.length() > 0 { save_state(r) }
   tell_kept_elsewhere(page)
+  own_in_step(r)
+}
+
+// ---- In step with the others (`own_state.pion`) ----
+
+/// Their chain, where this device has others to tell of what it has, and may do so. It may not as long as one of them is about to
+/// be put out, or was only just put there: it may come to nothing yet.
+fn tells_own(r : WebRuntime) -> Option[link_core::PersonChainState] {
+  if !r.ws_authed || r.own_rests || r.page.tab_locked || r.page.store_corrupt || r.page.active_clear_in_flight || r.page.moving_in is Some(_) ||
+    r.state.session_token == "" || r.state.keychain_entries_b64.length() < 2 || goes_now(r).length() > 0 { return None }
+  let chain = chain_of(r)?
+  for h in r.state.half_met { if is_device_active_on_chain(chain, h.device_id) { return None } }
+  if !has_another(r.state, chain) { return None }
+  for one in link_core::own_state_readers(chain) { if one.0 == r.state.device_id { return Some(chain) } }
+  None
+}
+
+/// What this device has to tell the others is made of this, and of nothing else.
+fn own_mark_of(r : WebRuntime) -> String {
+  let all = [r.page.device_name]
+  for ch in r.state.channels {
+    if ch.made_by_me && ch.peer_user_id == "" && !ch.over && ch.join_lookup_hash_b64 != "" { all.push(ch.join_lookup_hash_b64 + (if ch.link_out { "+" } else { "" })) }
+  }
+  for p in r.state.pending_invites {
+    if p.made_by == r.state.device_id && !p.wait_stopped { all.push(p.link_id + (if p.words_out { "+" } else { "" })) }
+  }
+  all.join(" ")
+}
+
+/// This device has something to tell the others, or they have. Where that cannot be now, it is done with one of the next pings.
+fn own_in_step(r : WebRuntime) -> Unit {
+  r.own_due = true
+  own_go(r)
+}
+
+fn own_go(r : WebRuntime) -> Unit {
+  if !r.own_due || r.own_under_way || tells_own(r) is None { return () }
+  if r.page.whole { return own_ask(r) }
+  if !r.page.whole_asked {
+    r.page.whole_asked = true
+    web_op("second_half", "")
+  }
+}
+
+/// Pairing and `own_state.pion` are not in what the page starts with. Pairing asks for them by itself, before it sends its first
+/// command. This is what comes of it where `own_go` asked: they are `there`, or cannot be had. Then it is asked again on the
+/// next line to the server.
+fn second_half(page : WebPage, there : Bool) -> Unit {
+  page.whole = there
+  page.whole_asked = there
+  for r in rt_slot { if there { own_go(r) } else { r.own_rests = true } }
 }
 
 // ---- Mending a chat ----
@@ -313,7 +389,8 @@ fn is_to_mend(r : WebRuntime, cid : String) -> Bool {
 
 /// `going_out`, but for one that is just being given their chats.
 fn goes_now(r : WebRuntime) -> Array[String] {
-  let out = going_out(r.state, r.put_out_refused)
+  if r.state.putting_out.length() == 0 { return [] }
+  let out = match chain_of(r) { Some(chain) => going_out(r.state, chain, r.put_out_refused); None => r.state.putting_out.copy() }
   if r.page.pair is Some(p) { keep_if(out, fn(id : String) -> Bool { !p.gives_to(id) }) }
   out
 }
@@ -376,7 +453,7 @@ fn mend_step(r : WebRuntime, m : Mending) -> Unit {
   if void_words(r.state, chain, m.cid, m.left_be) is Some(lid) {
     m.anew = true
     return withdraw_invite_once(r, m.cid, lid, true, fn() -> Unit {
-      if gen == r.state_gen && r.state.find_pending_invite(lid) is Some(_) { m.left_be.push(lid) }
+      if gen == r.state_gen && r.state.find_pending_invite(lid) is Some(p) && !p.wait_stopped { m.left_be.push(lid) }
       next(true)
     })
   }
