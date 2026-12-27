@@ -1,0 +1,172 @@
+import "link_model" as model
+import "signals"
+import "ui"
+import "view"
+
+test "only unreadable local data or a missing key can lead to clearing this device" {
+  for desk in [false, true] {
+    for fault in [model::IdentityFaultKind::KeyringLocked, .KeysLocked, .NeedsUpdate, .KeyGone, .LocalFile, .ServiceBusy] {
+      let calls : Array[String] = []
+      let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+        let act = fn(at : view::View) {
+          opening_card(at, desk, fault, fn() { calls.push("retry") }, fn() { calls.push("update") }, fn() { calls.push("wipe") }, signals::signal(WipeState::Idle), min_hit=44.0)
+        }
+        if desk { act(root) } else { mobile_card_page(root, None, opening_title(fault), act) }
+      }, w=if desk { 900.0 } else { 320.0 }, h=568.0, theme=ui::Theme::light)
+      t.run_for(100.0)
+      let shows = fn(label : String) { t.all(view::Role::Button, label~).length() == 1 }
+      let press = fn(label : String) { t.click(view::Role::Button, label~); t.run_for(180.0) }
+      debug_assert(!shows(say_back()) && !shows(wipe_here()) && calls.length() == 0)
+      match fault {
+        .KeyGone | .LocalFile => {
+          press(start_again())
+          debug_assert(shows(wipe_here()) && calls.length() == 0)
+          press(say_cancel())
+          debug_assert(!shows(wipe_here()) && calls.length() == 0)
+          press(start_again())
+          press(wipe_here())
+          debug_assert(calls.length() == 0, "a double click is never a confirmation")
+          t.run_for(ui::double_click_ms)
+          press(wipe_here())
+          debug_assert(calls.length() == 1 && calls[0] == "wipe" && !shows(wipe_here()))
+        }
+        .NeedsUpdate => {
+          debug_assert(!shows(start_again()) && !shows(say_try_again()))
+          press(update_app())
+          debug_assert(calls.length() == 1 && calls[0] == "update")
+        }
+        _ => {
+          debug_assert(!shows(start_again()) && !shows(update_app()))
+          press(say_try_again())
+          debug_assert(calls.length() == 1 && calls[0] == "retry")
+        }
+      }
+      t.dispose()
+    }
+  }
+}
+
+test "a removed phone was already cleared and needs no destructive confirmation" {
+  for by in ["", "Lin’s laptop"] {
+    let calls : Array[String] = []
+    let t = ui::Tester::tree(fn(root : view::View) {
+      mobile_card_page(root, None, removed_title(), fn(at : view::View) {
+        removed_card(at, false, by, fn() { calls.push("fresh") }, min_hit=44.0)
+      })
+    }, w=320.0, h=568.0, theme=ui::Theme::light)
+    t.run_for(100.0)
+    debug_assert(t.all(view::Role::Button, label=wipe_here()).length() == 0)
+    t.click(view::Role::Button, label=start_again())
+    t.run_for(160.0)
+    debug_assert(calls.length() == 1 && calls[0] == "fresh")
+    t.dispose()
+  }
+}
+
+test "the device opens before the first page, without jumping into a chat or clearing it on a retry" {
+  for phone in [true, false] {
+    let calls : Array[String] = []
+    let none : Option[(model::Ev) -> Unit] = None
+    let to = signals::ref_new(none)
+    let worker = ui::Worker::inline(fn(cmd : model::Cmd, emit : (model::Ev) -> Unit) -> Unit {
+      to.v = Some(emit)
+      match cmd {
+        .OpenAgain => calls.push("retry")
+        .StartAnew => calls.push("new")
+        .WipeUnread => calls.push("wipe")
+        .ClearLocalChats(_) => calls.push("unexpected clear")
+        _ => ()
+      }
+    })
+    let host = LinkPluginHost::{ ..sa_host(), on_open_url: fn(url) { calls.push(url) } }
+    let snap = model::UiSnapshot::{ ..ko_none(), opens: model::Opens::Reading, is_guest: true }
+    let t = ui::Tester::tree(fn(root : view::View) {
+      if phone {
+        build_mobile_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+      } else {
+        build_desktop_view(root, worker, initial_snapshot=snap, initial_sheet=ActiveSheet::AccountPopover, plugin_host=host)
+      }
+    }, w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 },
+      platform=if phone { 1 } else { 0 }, theme=ui::Theme::light)
+    worker.send(model::Cmd::RefreshAll)
+    t.run_for(300.0)
+    let emit = match to.v { Some(f) => f; None => panic("no device") }
+    let hear = fn(ev : model::Ev) { emit(ev); t.run_for(250.0) }
+    let press = fn(word : String) { t.click(view::Role::Button, label=word); t.run_for(200.0) }
+    let button = fn(word : String) { t.all(view::Role::Button, label=word, disabled=false).length() == 1 }
+    let empty = fn() { t.all(view::Role::TextField).length() == 0 && t.find(intro_example()) is None && !button(say_back()) }
+    debug_assert(empty() && t.all(view::Role::Button).length() == 0, "no sheet over Reading, phone=\{phone}")
+    hear(model::Ev::StatusNotice(model::Notice::NotKept))
+    debug_assert(t.find(model::Notice::NotKept.words()) is None, "no chat notices yet")
+    hear(model::Ev::Opens(model::Opens::Cannot(model::IdentityFaultKind::KeyringLocked)))
+    debug_assert(empty() && !button(start_again()))
+    press(say_try_again())
+    hear(model::Ev::Opens(model::Opens::Cannot(model::IdentityFaultKind::NeedsUpdate)))
+    debug_assert(empty() && !button(start_again()) && !button(say_try_again()))
+    press(update_app())
+    debug_assert(calls.length() == 2 && calls[0] == "retry" && calls[1] == model::app_page)
+    hear(model::Ev::Opens(model::Opens::Cannot(model::IdentityFaultKind::KeyGone)))
+    press(start_again())
+    hear(model::Ev::Opens(model::Opens::Cannot(model::IdentityFaultKind::LocalFile)))
+    debug_assert(empty() && !button(wipe_here()) && calls.length() == 2)
+    press(start_again())
+    t.run_for(ui::double_click_ms)
+    press(wipe_here())
+    debug_assert(empty() && !button(wipe_here()) && !button(start_again()) && calls.length() == 3 && calls[2] == "wipe")
+    hear(model::Ev::ClearChatsFailed(model::Notice::NotWiped))
+    debug_assert(empty() && button(start_again()), "failed wipe stays on this page, phone=\{phone}")
+    debug_assert(t.find(by_sentence(model::Notice::NotWiped.words())) is Some(_), "reason shown in place, phone=\{phone}")
+    press(start_again())
+    t.run_for(ui::double_click_ms)
+    press(wipe_here())
+    debug_assert(calls.length() == 4 && calls[3] == "wipe")
+    hear(model::Ev::Opens(model::Opens::Open))
+    debug_assert(t.find(intro_example()) is Some(_))
+    t.click(view::Role::TextField, label=say_message())
+    t.type_text("old draft")
+    t.run_for(200.0)
+    debug_assert(t.get(view::Role::TextField, label=say_message()).value == "old draft")
+    hear(model::Ev::HydrateAccount("", "", 0L, true, false))
+    hear(model::Ev::HydrateProfile("", ""))
+    hear(model::Ev::RemovedHere("Maya’s phone"))
+    debug_assert(empty() && button(start_again()) && t.find("Maya’s phone") is Some(_))
+    press(start_again())
+    debug_assert(calls.length() == 5 && calls[4] == "new")
+    debug_assert(t.get(view::Role::TextField, label=say_message()).value == "", "old draft forgotten, phone=\{phone}")
+    hear(model::Ev::Opens(model::Opens::Reading))
+    hear(model::Ev::RemovedHere(""))
+    debug_assert(empty() && !button(start_again()))
+    hear(model::Ev::Opens(model::Opens::Open))
+    debug_assert(empty() && button(start_again()) && t.find(removed_title()) is Some(_))
+    press(start_again())
+    debug_assert(calls.length() == 6 && calls[5] == "new" && t.find(intro_example()) is Some(_))
+    worker.close()
+    t.dispose()
+  }
+}
+
+test "removal replaces an open chat and its menu, as well as the old list" {
+  for phone in [true, false] {
+    let snap = model::UiSnapshot::{ ..demo_mobile_snapshot(), is_guest: true }
+    let p = ko_open(phone, true, snap, initial_sheet=ActiveSheet::AccountPopover)
+    let t = p.t
+    ko_must(p, t.find(say_display_name()) is Some(_), "my settings were up")
+    (p.tell)(model::Ev::HydrateAccount("", "", 0L, true, false))
+    (p.tell)(model::Ev::HydrateProfile("", ""))
+    (p.tell)(model::Ev::RemovedHere("Kitchen"))
+    ko_must(p, t.find(say_display_name()) is None && t.all(view::Role::TextField).length() == 0, "settings and the chat are gone")
+    ko_must(p, t.find("Kitchen") is Some(_) && t.find(start_again()) is Some(_), "this device was removed")
+    t.click(view::Role::Button, label=start_again())
+    t.run_for(650.0)
+    ko_must(p, t.find(intro_example()) is Some(_) && t.find("Kitchen") is None, "an empty first page")
+    t.dispose()
+  }
+}
+
+test "clearing a device forgets the code but keeps the ability to pair" {
+  for pair in [None, Some(model::PairNow::Off), Some(model::PairNow::Code("abandoned"))] {
+    let page = Page::new(model::UiSnapshot::{ ..ko_none(), pair })
+    page.cleared_here(model::Ev::RemovedHere(""))
+    debug_assert(page.told.v.pair == (if pair is Some(_) { Some(model::PairNow::Off) } else { None }))
+  }
+}
