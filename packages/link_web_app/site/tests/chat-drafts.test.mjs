@@ -850,6 +850,16 @@ test("the desktop header names the available action for human remarks", async t 
         const owner = document.querySelector("#chat-agents .agent-name span");
         return owner.clientWidth >= owner.scrollWidth;
       })()`), "enlarging the text still leaves room for both names");
+      const owner = "Alexandra Featherstonehaugh Serrano the Third";
+      await emit("HydrateLink", { ...theirAI, owner, label: owner + " 的 AI" });
+      assert(await read(`(() => {
+        const name = document.querySelector("#chat-agents .agent-name span");
+        const menu = document.querySelector("#more");
+        const r = menu.getBoundingClientRect();
+        return name.clientWidth > 0 && name.clientWidth < name.scrollWidth &&
+          r.right <= document.querySelector("#chat-bar").getBoundingClientRect().right &&
+          menu.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+      })()`), "a long name on the second row leaves the menu reachable");
       await emit("LinkDisconnected", "old", "R");
       await emit("LinkDisconnected", "old", "L");
       assert(await read(`(() => {
