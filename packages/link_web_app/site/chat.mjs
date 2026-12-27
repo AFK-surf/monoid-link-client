@@ -900,9 +900,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function closePanel(cancel = false) {
     state.devicePage = null;
     const stop = cancel && state.pair && state.pair.t !== "Phone" && state.pair.t !== "Loading";
-    // Closing a modal opened while typing can put the caret back at zero.
-    const selection = state.pair && composer.value &&
-      [composer.selectionStart, composer.selectionEnd, composer.selectionDirection];
     state.pair = null;
     state.pairEntry = null;
     dialog.removeAttribute("closedby");
@@ -924,6 +921,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     state.preview = 0;
     state.from = state.into = state.linkError = state.paste = state.enter = null;
     state.updateOptions = null;
+    // Closing the dialog can reset the caret as the editor regains focus.
+    // Take the selection after restoring any draft borrowed for a reply.
+    const selection = dialog.open && composer.value &&
+      [composer.selectionStart, composer.selectionEnd, composer.selectionDirection];
     dialog.close();
     if (selection && document.activeElement === composer) composer.setSelectionRange(...selection);
     byId("menu-back")?.remove();

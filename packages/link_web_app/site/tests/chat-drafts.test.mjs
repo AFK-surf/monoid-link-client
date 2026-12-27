@@ -660,6 +660,27 @@ test("writing while joining", { timeout: 60000 }, async t => {
   const editor = () => read("[editor === document.querySelector('#ime'), editor === document.activeElement, editor.value, editor.selectionStart]");
   const messages = async () => (await commands("SendMessage")).map(([id, , text]) => [id, text]);
 
+  await t.test("closing an invitation returns typing to the same selection in the draft", async () => {
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      await resume();
+      await tap("#ime");
+      await type("On Friday afternoon");
+      await run('editor.setSelectionRange(3, 9, "backward")');
+      for (const preview of [false, true]) {
+        if (preview) await open();
+        else await run("chat.opening()");
+        await tap("#dialog-close", null, undefined, width === 390);
+        assert.deepEqual(await read(`[document.activeElement === editor, editor.selectionStart,
+          editor.selectionEnd, editor.selectionDirection]`),
+          [true, 3, 9, "backward"]);
+      }
+      await type("Monday");
+      assert.equal(await read("editor.value"), "On Monday afternoon");
+      assert.deepEqual(await commands("EnterByLink"), []);
+    }
+  });
+
   await t.test("one tap focuses the editor and only confirmed sends cross into the selected room", async () => {
     await mount({ width: 390 });
     await run("chat.ready()");
