@@ -32,6 +32,10 @@ fn Page::newest_said(self : Page, channel_id : String) -> Int64 {
   0L
 }
 
+/// Whether `m` is out. (Its row stays as it was made, and there are as many as were said: once this is so, none has the page
+/// to follow for it any more. `till`)
+fn Page::is_out(self : Page, m : model::ChatMessage) -> Bool { model::unsent_of(self.now(), m) is None }
+
 /// The place of one more.
 fn Page::next_place(self : Page) -> Int64 {
   self.places.v = self.places.v + 1L
@@ -139,7 +143,8 @@ fn Page::drop_unsent(self : Page, channel_id : String, req_id : String) -> Unit 
 }
 
 /// All the device has, in place of what was told before. One it has not got to yet stays; one shown already keeps its
-/// place. One the person pressed for is on its way till they are told how that ended, though the device is still at another.
+/// place, also as it is taken off because it is out: it comes as a message next (`message_came`). One the person pressed
+/// for is on its way till they are told how that ended, though the device is still at another.
 fn Page::unsent_told(self : Page, told : ImmArray[model::UnsentMessage]) -> Unit {
   let all : Array[model::OnItsWay] = []
   let was = self.told.v.unsent
@@ -157,13 +162,16 @@ fn Page::unsent_told(self : Page, told : ImmArray[model::UnsentMessage]) -> Unit
     if place == 0L { place = self.next_place() }
     all.push(model::OnItsWay::{ said: model::UnsentMessage::{ ..one, at_ms: at_ms, state: if asked && one.state != model::SendState::WaitsForPeer { model::SendState::Sending } else { one.state } }, told: true, asked: asked && one.state != model::SendState::WaitsForPeer, place })
   }
+  let went : Array[model::OnItsWay] = []
   for u in was {
-    let mut there = u.told
+    let mut listed = false
     for one in told {
-      if u.said.channel_id == one.channel_id && u.said.req_id == one.req_id { there = true }
+      if u.said.channel_id == one.channel_id && u.said.req_id == one.req_id { listed = true }
     }
-    if !there { all.push(u) }
+    if listed { continue }
+    if u.told { went.push(u) } else { all.push(u) }
   }
+  if went.length() > 0 { self.went.v = went }
   self.set_unsent(all)
 }
 
@@ -189,7 +197,7 @@ fn Page::is_said_there(self : Page, what : model::Notice) -> Bool {
 /// A message came. One of mine that was on its way stands where it stood: it does not come in a second time.
 fn Page::message_came(self : Page, m : model::ChatMessage) -> Unit {
   let cur = self.told.v
-  let mut landed = cur.unsent.length() == 0 || m.row != 0L || m.speaker_role != model::SpeakerRole::MyHuman
+  let mut landed = (cur.unsent.length() == 0 && self.went.v.length() == 0) || m.row != 0L || m.speaker_role != model::SpeakerRole::MyHuman
   if !landed {
     for all in [cur.messages, cur.messages_before] {
       for old in all {
@@ -197,19 +205,25 @@ fn Page::message_came(self : Page, m : model::ChatMessage) -> Unit {
       }
     }
   }
-  let left : Array[model::OnItsWay] = []
-  for u in cur.unsent {
-    if !landed && u.said.channel_id == m.channel_id && u.said.alone == m.alone && u.said.body == m.body && m.sent_at_ms >= u.said.at_ms {
-      landed = true
-      let of_chat = match self.landed.v.get(m.channel_id) {
-        Some(all) => all
-        None => { let all : Map[Int64, Int64] = Map::new(); self.landed.v.set(m.channel_id, all); all }
+  let less_it = fn(all : Array[model::OnItsWay]) -> Array[model::OnItsWay] {
+    let left : Array[model::OnItsWay] = []
+    for u in all {
+      if !landed && u.said.channel_id == m.channel_id && u.said.alone == m.alone && u.said.body == m.body && m.sent_at_ms >= u.said.at_ms {
+        landed = true
+        let of_chat = match self.landed.v.get(m.channel_id) {
+          Some(all) => all
+          None => { let all : Map[Int64, Int64] = Map::new(); self.landed.v.set(m.channel_id, all); all }
+        }
+        of_chat.set(m.seq, u.seq())
+      } else {
+        left.push(u)
       }
-      of_chat.set(m.seq, u.seq())
-    } else {
-      left.push(u)
     }
+    left
   }
+  // (those that are out first: another with the same words may still wait)
+  self.went.v = less_it(self.went.v)
+  let left = less_it(cur.unsent)
   let messages = model::merge_messages_ordered(cur.messages, [m])
   self.told.v = model::UiSnapshot::{ ..cur, unsent: left, messages }
   // A batch, a replaced draft, an earlier insertion or a note needs a fresh projection.
@@ -340,7 +354,12 @@ fn quiet_button(parent : view::View, desk : Bool, words : String, on_press : () 
 fn unsent_foot(parent : view::View, desk : Bool, page : Page, m : model::ChatMessage) -> Unit {
   if !model::is_unsent(m) { return () }
   let size = if desk { 12.5 } else { 13.0 }
-  page.part(parent, fn(cur : model::UiSnapshot) { match model::unsent_of(cur, m) { Some(u) => Some((u.said.state, model::never_went(cur, u.said), model::nobody_else_yet(cur, u.said.channel_id), if u.said.alone { aside_to(cur, u.said.channel_id) } else { None })); None => None } }, fn(parent : view::View, cur : model::UiSnapshot) -> Unit {
+  let now = fn() {
+    let cur = page.now()
+    match model::unsent_of(cur, m) { Some(u) => Some((u.said.state, model::never_went(cur, u.said), model::nobody_else_yet(cur, u.said.channel_id), if u.said.alone { aside_to(cur, u.said.channel_id) } else { None })); None => None }
+  }
+  parent.switch_by(till(fn() { page.is_out(m) }, now, None), fn(parent, _now) -> Unit {
+    let cur = page.shown.v
     let one = match model::unsent_of(cur, m) { Some(u) => u.said; None => return () }
     let said = fn(words : String) -> Unit {
       let _ = side_words(parent, desk, fn() { words }, size, 400, 18.0, fn(t) { t.ink2 }, wrap=true).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
@@ -403,7 +422,7 @@ fn unsent_foot(parent : view::View, desk : Bool, page : Page, m : model::ChatMes
         presses([(say_do_not_send(), fn() { page.forget_unsent(one) }), (say_send_again(), fn() { page.send_again(one, to~) })])
       }
     }
-  })
+  }, contents=true)
 }
 
 // An AI of mine that took up its invite and is not in.
