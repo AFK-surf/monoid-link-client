@@ -81,7 +81,15 @@ class Lane {
       }
     };
     if ("onscrollend" in this.view) this.view.onscrollend = () => { this.scrolling = false; };
-    this.observer = new ResizeObserver(schedule);
+    // After an invitation closes, the taller list can clamp scrollTop to
+    // its new end. Record that position before the controls animate back
+    // in and the delayed scroll event looks like someone scrolling up.
+    this.observer = new ResizeObserver(changes => {
+      const v = this.view;
+      if (!this.reading && v.scrollTop < this.top &&
+          v.clientHeight && v.scrollHeight - v.clientHeight - v.scrollTop <= 1) this.top = v.scrollTop;
+      schedule(changes);
+    });
     this.observer.observe(this.view);
     this.observer.observe(this.body);
   }
