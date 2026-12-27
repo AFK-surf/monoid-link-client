@@ -170,8 +170,9 @@ for (const [page, route, width, retry] of [
     const modules = locales.map(lang => asset(html, "boot-" + lang + ".mjs"));
     const dialogs = locales.map(lang => asset(html, "pair-" + lang + ".mjs"));
     const pairing = ["pair.css", "link_web_qr.wasm"].map(name => asset(html, name));
+    const devices = ["devices.mjs", "devices.css"].map(name => asset(html, name));
     const sizes = new Map();
-    for (const url of [...common, icon, ...modules, ...dialogs, ...pairing]) {
+    for (const url of [...common, icon, ...modules, ...dialogs, ...pairing, ...devices]) {
       const encoded = file(url + ".br");
       assert(brotliDecompressSync(encoded).equals(file(url)), "Stale compressed file for " + url);
       sizes.set(url, encoded.length);
@@ -241,6 +242,7 @@ for (const [page, route, width, retry] of [
       })`);
       assert(!requests.some(url => files.includes(url)));
       await read("window.idlePair()");
+      assert(!requests.some(url => devices.includes(url)), "the device list loads only on demand");
       assert.deepEqual(requests.filter(url => files.includes(url)).sort(), files.sort());
       await cdp("Network.enable");
       await cdp("Network.setBlockedURLs", { urls: ["*/assets/*"] });

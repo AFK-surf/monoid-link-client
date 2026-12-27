@@ -935,6 +935,6 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     },
     latest() { room?.latest(); },
     people() { room?.people(); },
-    clear,
+    clear() { clear(); saved.clear(); },
   };
 }

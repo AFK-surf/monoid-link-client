@@ -86,8 +86,19 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     return state.rooms.get(id);
   }
 
+  // Reading the notice or typing a draft does not acknowledge removal.
+  // Keep the first action in the same gesture, including a clipboard write.
+  function startAnew() {
+    if (!state.removed) return true;
+    if (send({ t: "StartAnew", a: [] }) === false) return false;
+    state.removed.remove();
+    state.removed = null;
+    schedule();
+    return true;
+  }
+
   function command(t, ...a) {
-    return state.mode === "ready" && send({ t, a }) !== false;
+    return state.mode === "ready" && (t === "ChatUp" || startAnew()) && send({ t, a }) !== false;
   }
 
   function request() {
@@ -428,6 +439,11 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       intro.hidden = setup.hidden = true;
       return;
     }
+    if (state.removed && r === state.fresh) {
+      intro.hidden = setup.hidden = true;
+      if (!list.open && state.removed.parentNode !== sample) sample.append(state.removed);
+      return;
+    }
     const agent = mine.find(l => r.aiNow.get(l.link_id) !== "Away");
     // Only a first, silent AI invitation belongs to the intro. Copying
     // instructions in a restored room must not take away its navigation.
@@ -654,7 +670,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   // the address, browser history or Web Storage.
   function depth() {
     // A phone can turn wider than the chat layout breakpoint while transferring.
-    if (!mobile.matches) return Number(state.pair?.t === "Moving");
+    if (!mobile.matches) return Number(state.pair?.t === "Moving" || !!state.devicePage);
     const inRoom = !list.open && !state.enter?.fromList && !byId("history").hidden;
     return Number(inRoom) + Number(!!state.enter || dialog.open || !!state.people?.open);
   }
@@ -678,6 +694,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     if (location.hash || state.mode !== "ready") return;
     const layer = event.state?.mlChat || 0;
     if (state.traversing) state.traversing = false;
+    else if (state.devicePage) { state.devicePage.back(); historyLevel(); return; }
     else if (mobile.matches && !state.clearing && state.pair?.t !== "Moving") {
       if (state.people?.open) state.people.close();
       else if (dialog.open && layer === 1 && byId("menu-back")) byId("menu-back").click();
@@ -723,6 +740,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     const rows = byId("rooms");
     // Keep the row under a finger still until the native click finishes.
     if (rows.matches(":active")) return;
+    if (state.removed && rows.firstChild !== state.removed) rows.prepend(state.removed);
     const all = [...state.rooms.values()].filter(r => r.channel);
     const when = r => Number(r.unsent.at(-1)?.at_ms || r.lastVisible?.sent_at_ms || 0) || Infinity;
     all.sort((a, b) => Number(ended(a)) - Number(ended(b)) || when(b) - when(a));
@@ -742,11 +760,13 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       r.row.children[1].hidden = !online(r);
       r.row.children[2].hidden = !state.activity.has(r.id);
       setText(r.row.lastElementChild, hint || (waiting(r) ? w.waitPeer : peerName(r, w)));
-      if (rows.children[i] !== r.row) rows.insertBefore(r.row, rows.children[i] || null);
+      const at = rows.children[state.removed ? i + 1 : i];
+      if (at !== r.row) rows.insertBefore(r.row, at || null);
     }
   }
 
   function panel(title, ...children) {
+    state.devicePage = null;
     cancelCopy();
     state.people?.close();
     state.updateOptions = null;
@@ -760,6 +780,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   }
 
   function closePanel(cancel = false) {
+    state.devicePage = null;
     const stop = cancel && state.pair && state.pair.t !== "Phone";
     // Closing a modal opened while typing can put the caret back at zero.
     const selection = state.pair && composer.value &&
@@ -798,56 +819,78 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
 
   function startPair() {
     if (!state.canPair || state.mode !== "ready" || state.pair || state.clearing || state.joining) return;
+    if (!startAnew()) return;
     if (phone) pairPanel({ t: "Phone" });
     else command("PairShow");
   }
 
   // Keep each successful load for the lifetime of this page. In particular,
   // a stylesheet failure must not discard a module from the previous release.
-  let sheet, styled, attempt = 0;
-  function loadSheet() {
-    if (!sheet) {
-      const url = new URL(assets.pair || "pair.mjs", import.meta.url);
-      if (attempt) url.search = "?retry=" + attempt;
-      sheet = import(url.href).catch(() => {
-        sheet = null;
-        attempt++;
+  const sheets = {};
+  function loadSheet(name) {
+    const sheet = sheets[name] ??= { attempt: 0 };
+    if (!sheet.module) {
+      const url = new URL(assets[name] || name + ".mjs", import.meta.url);
+      if (sheet.attempt) url.search = "?retry=" + sheet.attempt;
+      sheet.module = import(url.href).catch(() => {
+        sheet.module = null;
+        sheet.attempt++;
         throw url;
       });
     }
-    styled ??= new Promise((resolve, reject) => {
+    sheet.style ??= new Promise((resolve, reject) => {
       const css = element("link");
       css.rel = "stylesheet";
-      const url = new URL(assets.pairCss || "pair.css", import.meta.url);
+      const url = new URL(assets[name + "Css"] || name + ".css", import.meta.url);
       css.href = url.href;
       css.onload = resolve;
       css.onerror = () => {
-        styled = null;
+        sheet.style = null;
         css.remove();
         reject(url);
       };
       document.head.append(css);
     });
-    return Promise.all([sheet, styled]);
+    return Promise.all([sheet.module, sheet.style]);
   }
 
   async function warmPair() {
-    if (state.mode !== "ready" || !state.canPair || state.pair || navigator.connection?.saveData) return;
+    if (state.mode !== "ready" || state.removed || !state.canPair || state.pair || navigator.connection?.saveData) return;
     try {
-      const [page] = await loadSheet();
+      const [page] = await loadSheet("pair");
       if (!phone) await page.loadEncoder(assets.qr);
     } catch {
       // Opening the dialog will retry just the files that failed.
     }
   }
 
+  // import() and link.onerror do not expose an HTTP status. Check only
+  // the failed file, and only when the person actually tried to open it.
+  async function missing(url) {
+    if (!(url instanceof URL)) return false;
+    const reply = await fetch(url, {
+      method: "HEAD", cache: "no-store", signal: AbortSignal.timeout?.(3000),
+    }).catch(() => null);
+    return reply?.status === 404;
+  }
+
+  // Keep the open sheet and its history entry until the user decides.
   function offerRefresh(now) {
-    if (state.pair !== now) return;
+    const current = () => state.pair === now || state.devicePage === now;
+    if (!current()) return;
+    dialog.className = "";
+    setText(byId("dialog-title"), state.devicePage ? w.devicesUpdate : w.pairUpdate);
     const dirty = r => r.draft?.[0] || r.unsent.length;
-    const refresh = () => { if (state.pair === now) location.reload(); };
-    if (composer.value || state.drafts.size || dirty(state.fresh) || [...state.rooms.values()].some(dirty)) {
-      confirm(w.pairUpdate, "", w.pairDraft, w.refresh, refresh);
-    } else panel(w.pairUpdate, button(w.refresh, refresh, "primary"));
+    const refresh = () => { if (current()) location.reload(); };
+    if (now.edited || composer.value || state.drafts.size || dirty(state.fresh) || [...state.rooms.values()].some(dirty)) {
+      body.replaceChildren(element("p", w.refreshDraft));
+      const cancel = button(w.cancel, now.back || dismiss);
+      const choices = element("div", "", "choices");
+      choices.append(answer(w.refresh, refresh, "danger", cancel), cancel);
+      body.append(choices);
+      clicks.shown();
+      cancel.focus();
+    } else body.replaceChildren(button(w.refresh, refresh, "primary"));
   }
 
   async function pairPanel(now) {
@@ -868,7 +911,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     }
     dialog.className = "pair";
     try {
-      const [{ showPair }] = await loadSheet();
+      const [{ showPair }] = await loadSheet("pair");
       if (state.pair !== now) return;
       const title = showPair({
         body, now, lang, retry: w.retry, encoderUrl: assets.qr, stale: () => offerRefresh(now),
@@ -878,14 +921,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     } catch (url) {
       if (state.pair !== now) return;
       if (moving) return panel(w.opening);
-      // import() and link.onerror do not expose an HTTP status. Check only
-      // the failed file, and only when the person actually tried to open it.
-      if (url instanceof URL) {
-        const reply = await fetch(url, {
-          method: "HEAD", cache: "no-store", signal: AbortSignal.timeout?.(3000),
-        }).catch(() => null);
-        if (reply?.status === 404) return offerRefresh(now);
-      }
+      if (await missing(url)) return offerRefresh(now);
       if (state.pair === now) panel(w.bad, button(w.retry, () => pairPanel(now), "primary"));
     }
   }
@@ -1094,7 +1130,55 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     back.focus();
   }
 
-  function profile() {
+  // Loading a list must never replace a later prompt, or revive a closed one.
+  async function openDevices() {
+    const field = body.querySelector("input");
+    if (!field || !(state.devices?.length > 1)) return;
+    if (state.save?.disabled && body.contains(state.save)) return;
+    const draft = field.value;
+    panel(w.devices);
+    const back = () => {
+      if (state.devicePage !== page) return;
+      profile(true);
+      body.querySelector("input").value = draft;
+      (byId("open-devices") || byId("dialog-close")).focus({ preventScroll: true });
+    };
+    const page = state.devicePage = { back, edited: draft !== state.name };
+    historyLevel();
+    async function show() {
+      if (state.devicePage !== page) return;
+      body.replaceChildren();
+      setText(byId("dialog-title"), w.devices);
+      byId("dialog-close").focus();
+      try {
+        const [{ showDevices }] = await loadSheet("devices");
+        if (state.devicePage !== page) return;
+        Object.assign(page, showDevices({
+          body, lang, words: w, rows: state.devices, back, clicks,
+          remove: id => state.devicePage === page && command("PutOut", id),
+        }));
+      } catch (url) {
+        if (state.devicePage !== page) return;
+        if (await missing(url)) return offerRefresh(page);
+        if (state.devicePage !== page) return;
+        setText(byId("dialog-title"), w.bad);
+        body.append(button(w.retry, show, "primary"));
+      }
+    }
+    await show();
+  }
+
+  function deviceEntry() {
+    const entry = byId("open-devices");
+    if (state.devices?.length > 1) {
+      if (entry || !body.querySelector("input")) return;
+      const manage = button(w.devices, openDevices);
+      manage.id = "open-devices";
+      body.insertBefore(manage, body.querySelector(".danger"));
+    } else entry?.remove();
+  }
+
+  function profile(restoring = false) {
     const field = element("input");
     field.autocomplete = "off";
     field.value = state.name;
@@ -1111,8 +1195,9 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       button(w.privacy, () => panel(w.privacy, ...[safari ? w.safari : w.local, w.guestKeep, w.e2e, w.metadata, w.server]
         .map(text => element("p", text)))));
     if (state.canPair) body.append(button(phone ? w.pairToComputer : w.pairToPhone, startPair));
+    deviceEntry();
     if (state.rooms.size || state.name) body.append(button(w.clearDevice, confirmClear, "danger"));
-    if (!phone) {
+    if (!phone && !restoring) {
       field.focus();
       field.select();
     }
@@ -1141,15 +1226,17 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     }
   }
 
-  function cleared() {
+  function cleared(removed = false, by = "") {
     stopActivity();
-    state.clearing = false;
+    state.clearing = state.elsewhere = state.composing = false;
+    state.save = null;
     byId("dialog-close").disabled = false;
     closePanel();
     list.close();
     messages.clear();
     state.rooms.clear();
     state.drafts.clear();
+    state.devices = null;
     state.hasRooms = false;
     state.current = state.fresh = room();
     state.name = state.up = state.readyRoom = "";
@@ -1160,8 +1247,25 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     composer.value = "";
     state.width = 0;
     byId("rooms").replaceChildren();
+    setText(byId("profile").lastElementChild, "");
+    setText(byId("dialog-title"), "");
+    tell(removed ? "" : w.cleared);
+    state.removed?.remove();
+    state.removed = null;
+    if (removed) {
+      const note = state.removed = element("section");
+      note.id = "removed-here";
+      note.setAttribute("role", "status");
+      const detail = element("p");
+      detail.id = "removed-detail";
+      if (by.trim()) {
+        const [before, after] = w.removedBy.split("{}");
+        detail.append(before, element("bdi", by), after, "\n");
+      }
+      detail.append(w.removedElsewhere);
+      note.append(element("h1", w.removedHere), detail);
+    }
     draw();
-    tell(w.cleared);
     if (!mobile.matches) composer.focus();
   }
 
@@ -1313,7 +1417,17 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   function receive({ t, a, previous, position, clear_text, retry_force, can_force, ask_again }) {
     if (state.locked) return;
     const [x, y, z, last] = a;
+    // The device replays local-only chats after removal. Don't let an old
+    // selection, notification or pairing prompt cover the notice.
+    if (state.removed && (t === "StatusNotice" || t === "GoOnWith" ||
+        (t === "Pair" && x !== "Off"))) return;
     switch (t) {
+      case "RemovedHere": cleared(true, x); return;
+      case "Devices":
+        state.devices = x;
+        if (state.devicePage) state.devicePage.update?.(x);
+        else if (dialog.open) deviceEntry();
+        return;
       case "Pair":
         if (x === "Off" || x === "Done") {
           if (x === "Off") state.canPair = true;
@@ -1337,9 +1451,14 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         state.save = null;
         break;
       case "HydrateChannel": {
+        const kept = state.removed && !state.hasRooms;
         state.hasRooms = true;
         const r = get(x.channel_id);
         r.channel = x;
+        if (kept) {
+          state.removed.querySelector("p").append("\n", w.keptHere);
+          if (state.mode === "ready" && !dialog.open && !occupied()) showList();
+        }
         if (ended(r) || !writable(r)) forgetAI(r);
         if (state.enter?.selected && x.channel_id === state.from.channel_id) joined(r);
         break;
@@ -1530,7 +1649,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       else if (state.joining) opening();
       else if (busy && hasRooms && state.current === fresh) tell(w.blocked);
       else if (!retry && state.rooms.has(state.readyRoom)) select(get(state.readyRoom));
-      else if (!retry && hasRooms && mobile.matches) showList();
+      else if (!retry && hasRooms && (mobile.matches || state.removed)) showList();
     } else if (state.clip) ask();
     else if (fresh.unsent.length) start();
     draw();
@@ -1547,6 +1666,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     state.locked ||= locked;
     state.mode = "blocked";
     state.canPair = false;
+    state.devices = null;
     state.activity.clear();
     cancelCopy();
     hold();
@@ -1605,13 +1725,14 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
   byId("rooms").onpointerup = byId("rooms").onpointercancel = schedule;
   function newChat() { select(state.fresh); }
   byId("new-chat").onclick = byId("list-new").onclick = newChat;
-  byId("brand").onclick = byId("profile").onclick = profile;
+  byId("brand").onclick = byId("profile").onclick = () => profile();
   byId("more").onclick = () => menu();
   byId("list-close").onclick = () => { list.close(); draw(); };
   byId("dialog-close").onclick = dismiss;
   dialog.oncancel = e => {
     e.preventDefault();
-    if (byId("menu-back")) byId("menu-back").click();
+    if (state.devicePage) state.devicePage.back();
+    else if (byId("menu-back")) byId("menu-back").click();
     else dismiss();
   };
   list.oncancel = e => { e.preventDefault(); select(state.current); };
@@ -1621,7 +1742,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
       if (e.target !== node) return;
       const rect = node.getBoundingClientRect();
       if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
-        if (node.className === "confirm" && clicks.repeated(e)) {
+        if ((node.className === "confirm" || node.className === "unlink") && clicks.repeated(e)) {
           // A real pointer press moves focus off Cancel before click.
           return body.querySelector(".choices").lastElementChild.focus();
         }
