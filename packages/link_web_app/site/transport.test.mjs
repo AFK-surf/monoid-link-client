@@ -77,6 +77,35 @@ test("startup and background posts run in order without a frame, even after an u
   ]);
 });
 
+test("the header counts UTF-8 bytes and the core reads the original parts in account order", t => {
+  const { wasm, imp, transport, get, bind, calls, memory } = fixture(t);
+  const first = [JSON.stringify(["字🦉e\u0301", "a\nb", '"']), '["same"]'];
+  const last = ['["next"]'];
+  const read = n => {
+    imp.ml_web_read(0n, n);
+    return get(0, n);
+  };
+  wasm.ml_web_receive = n => {
+    const header = JSON.parse(read(n));
+    const size = text => utf8.encode(text).length;
+    assert.deepEqual(header, {
+      t: "store_get_ok", value: "me", parts: first.map(size),
+      others: [{ at: 1, value: "empty", parts: [] }, { at: 3, value: "you", parts: last.map(size) }],
+    });
+    memory.grow(1);
+    assert.deepEqual(header.parts.map(read), first);
+    assert.deepEqual(header.others[1].parts.map(read), last);
+    calls.push("read");
+  };
+  transport.post({
+    t: "store_get_ok", value: "me", parts: first,
+    others: [{ at: 1, value: "empty", parts: [] }, { at: 3, value: "you", parts: last }],
+  });
+  transport.command({ t: "RefreshAll", a: [] });
+  bind();
+  assert.deepEqual(calls, ["read", ["command", { t: "RefreshAll", a: [] }]]);
+});
+
 test("what a command brings about is handled in its gesture; posts from onOp wait until the Wasm call and its operations finish", t => {
   const f = fixture(t);
   const sample = "\uFEFF字🦉e\u0301\u0000".repeat(12000);

@@ -65,7 +65,7 @@ test("restoring chats keeps the order and authors without repeating the desktop 
       v: 3, user_id, session_token: "offline", session_expires_at_ms: Date.now() + 86400000, channels,
       messages_kept: messages.length,
     });
-    return { value, parts: [JSON.stringify(messages)] };
+    return { value, parts: messages.map(message => JSON.stringify([message])) };
   }
   // Another local account can have the same chat with a different view of its people.
   const other = account("other", [{ ...channels[0], peer_user_id: "other-peer", peer_name: "Noa" }], [
@@ -95,6 +95,33 @@ test("restoring chats keeps the order and authors without repeating the desktop 
     ["a", "Noa", "other account"],
   ]);
   assert(!events.some(e => e.t === "PeerAccountTypes"));
+});
+
+test("one unreadable message part in another account stops the whole restore", async t => {
+  const core = await WebAssembly.compile(file(asset(file("index.html").toString(), "link_web_app.wasm")));
+  const value = JSON.stringify({
+    v: 3, user_id: "me", session_token: "offline", session_expires_at_ms: Date.now() + 86400000,
+    channels: [{ channel_id: "a", peer_user_id: "peer", peer_name: "Lin", peer_account_type: "guest" }],
+    messages_kept: 1,
+  });
+  const part = JSON.stringify([{ channel_id: "a", seq: 1, epoch_id: 1, body: "hello", sent_at_ms: 1000 }]);
+  for (const bad of ["", "[", "[]"]) {
+    const seen = [];
+    const wire = makeTransport((kind, arg) => {
+      if (kind === "store_get") wire.post({
+        t: "store_get_ok", value, parts: [part],
+        others: [{ at: 1, value: '{"v":3,"user_id":"other","messages_kept":1}', parts: ["[]", bad] }],
+      });
+      if (kind === "boot_take_hash") wire.post({ t: "boot_hash", hash: "", phone: true });
+      if (kind === "ui") seen.push(JSON.parse(arg).t);
+      else seen.push(kind);
+    }, () => true, { lang: "en", onError: assert.fail });
+    t.after(() => wire.close());
+    const web = { ...wire.web, ml_web_origin: () => 0, ml_web_http_open: assert.fail, ml_web_ws_open: assert.fail };
+    wire.bind((await WebAssembly.instantiate(core, { web })).exports);
+    assert(seen.includes("store_corrupt"));
+    for (const op of ["HydrateChannel", "HydrateMessage", "store_part", "store_put"]) assert(!seen.includes(op));
+  }
 });
 
 test("one device can read, queue a message and reopen the same chat with just the main module", async () => {
