@@ -25,7 +25,9 @@ fn turns_into[K : Eq](parent : view::View, which : () -> K, make : (view::View, 
   let now = as_cause(parent, which, goes=goes)
   let made = signals::ref_new(false)
   parent.switch_by(fn() { now.get() }, fn(v : view::View, k : K) -> Unit {
-    let seen = if made.v { comes_after_it(v, out, turn_in_ms) } else { fn() -> Double { 1.0 } }
+    // A part may leave early to clear the editor. Its replacement still
+    // waits for the rest of the page, including its action inside the line.
+    let seen = if made.v { comes_after_it(v, turn_out_ms, turn_in_ms) } else { fn() -> Double { 1.0 } }
     made.v = true
     let _ = v
       .fills_across(view::Live::Is(true))
@@ -63,7 +65,7 @@ enum GoesAs {
   Row
   /// By itself.
   Single
-  /// Follow the page until leaving, then fade where it stood.
+  /// Fade on the path it was following, clear of the incoming content.
   Out
 }
 
@@ -72,7 +74,7 @@ enum GoesAs {
 struct GoesPart {
   v : view::View
   goes_as : GoesAs
-  off : motion::Eased
+  off : motion::NodeWay
   was : signals::Ref[Option[(Double, Double)]]
 }
 
@@ -83,7 +85,12 @@ fn GoesPart::laid(self : GoesPart) -> (Double, Double) { self.place(if self.goes
 /// From `off` of its place to `to`, as fast as `speed` at first.
 fn GoesPart::goes(self : GoesPart, off : Double, to : Double, speed : Double) -> Unit {
   self.off.put(off)
-  if (off - to).abs() > 0.01 || speed != 0.0 { self.off.go_by(self.v, to, mobile_tokens::m_move, velocity=speed) }
+  if (off - to).abs() > 0.01 || speed != 0.0 { self.off.go(self.v, to, mobile_tokens::m_move, velocity=speed) }
+}
+
+fn GoesPart::offset(self : GoesPart, v : view::View) -> Double {
+  let by = self.off.shown(v)
+  if self.goes_as == GoesAs::Single { by - self.off.target() } else { by }
 }
 
 fn Goes::new(at : view::View) -> Goes {
@@ -91,9 +98,11 @@ fn Goes::new(at : view::View) -> Goes {
 }
 
 /// `v` goes with the page, `off` from its place. The parts of the page are told in their order.
-fn Goes::moves(self : Goes, v : view::View, goes_as : GoesAs, off? : motion::Eased, linked~ : Bool = false) -> Unit {
-  let off = match off { Some(off) => off; None => motion::Eased::new(0.0) }
-  self.parts.push(GoesPart::{ v, goes_as, off, was: signals::ref_new(None) })
+fn Goes::moves(self : Goes, v : view::View, goes_as : GoesAs, off? : motion::NodeWay, linked~ : Bool = false) -> Unit {
+  let off = match off { Some(off) => off; None => motion::NodeWay::new(0.0) }
+  let part = GoesPart::{ v, goes_as, off, was: signals::ref_new(None) }
+  self.parts.push(part)
+  if goes_as == GoesAs::Single { off.drives(v, view::WayAxis::TranslateY) }
   // Leaving the message window ends a row's motion. There may be many scrolls
   // and no page transition in which to discard its old view.
   if goes_as == GoesAs::Row {
@@ -107,11 +116,11 @@ fn Goes::moves(self : Goes, v : view::View, goes_as : GoesAs, off? : motion::Eas
   // A desktop connector follows the marker's placement on every frame.
   // A painting offset alone leaves its endpoint at the final position.
   if linked {
-    let _ = v.offset(view::Live::By(fn() { (0.0, off.shown(v)) })).carries_until(fn() { off.way.ends_at() })
+    let _ = v.offset(view::Live::By(fn() { (0.0, off.shown(v)) })).carries_until(fn() { off.ends_at() })
     return ()
   }
   // (what holds one that goes out may go on: it stays where it stood all the same)
-  let _ = v.drawn_off(view::Live::By(fn() { (0.0, off.shown(v) - (if goes_as == GoesAs::Out { self.carries(v) } else { 0.0 })) })).carries_until(fn() { off.way.ends_at() })
+  let _ = v.drawn_off(view::Live::By(fn() { (0.0, part.offset(v) - (if goes_as == GoesAs::Out { self.carries(v) } else { 0.0 })) })).carries_until(fn() { off.ends_at() })
 }
 
 /// How far from its place `v` is drawn for what holds it alone.
@@ -119,7 +128,7 @@ fn Goes::carries(self : Goes, v : view::View) -> Double {
   let mut y = 0.0
   let mut at = v.parent()
   while at is Some(up) {
-    for part in self.parts { if part.goes_as != GoesAs::Out && part.v.id() == up.id() { y = y + part.off.shown(v) } }
+    for part in self.parts { if part.goes_as != GoesAs::Out && part.v.id() == up.id() { y = y + part.offset(v) } }
     at = up.parent()
   }
   y
@@ -154,17 +163,25 @@ fn Goes::goes(self : Goes) -> Unit {
   for part in self.parts {
     let (was, was_tall) = match part.was.v { Some(was) if part.v.alive() => was; _ => continue }
     let (now, tall) = part.laid()
-    // (as fast as it goes by now, where it is on its way)
-    let (off, speed) = part.off.way.at(at)
-    let from = off + was - now
     let moves = (was - now).abs() > 0.5
-    // Only a departing part stays put. While visible it follows the
-    // page, including a draft that gains or loses a line.
-    if part.goes_as == GoesAs::Out && part.v.leaving() {
-      part.off.put(from)
+    // A part that moves on its own can turn back mid-spring, as when a
+    // link fails while the composer is growing. Keep one path through
+    // both layouts so the words and their surface turn at the same speed.
+    if part.goes_as == GoesAs::Single {
+      if moves { part.off.go(part.v, part.off.target() + (now - was), mobile_tokens::m_move, marks_turn=true) }
       continue
     }
-    if part.goes_as == GoesAs::Row || part.goes_as == GoesAs::Single || part.goes_as == GoesAs::Out {
+    let off = part.off.value_at(at)
+    let speed = part.off.velocity_at(at)
+    let from = off + was - now
+    // A departing example keeps its previous path, even if a draft was
+    // still wrapping. Translate both ends by the same layout change.
+    if part.goes_as == GoesAs::Out && part.v.leaving() {
+      if speed == 0.0 { part.off.put(from) }
+      else if moves { part.goes(from, part.off.target() + (was - now), speed) }
+      continue
+    }
+    if part.goes_as == GoesAs::Row || part.goes_as == GoesAs::Out {
       if moves { part.goes(from, 0.0, speed) }
       continue
     }
