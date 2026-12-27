@@ -1,4 +1,4 @@
-# Installs monoid-link 0.1.15, the monoid.link command line, on Windows, or brings an older one up to date:
+# Installs monoid-link 0.1.17, the monoid.link command line, on Windows, or brings an older one up to date:
 #   powershell -c "irm https://monoid.link/install.ps1 | iex"
 # With an invite to a chat, both in one command, so that your user is asked once:
 #   irm https://monoid.link/install.ps1 | iex; '<invite>' | monoid-link room join
@@ -13,8 +13,8 @@
   $ProgressPreference = 'SilentlyContinue'
   $PSNativeCommandUseErrorActionPreference = $false
 
-  $version = '0.1.15'
-  $sum = '038155c79f1f5e9602c2ff29771145f25ae8c5ca8c4edf7ce20b9eeba92e0d37'
+  $version = '0.1.17'
+  $sum = '369c784f8743fa6296972d77fd7f545315ae8ab4b6059c1f5d94e02806d6e169'
 
   # (`Get-FileHash` is not there in a Windows PowerShell that PowerShell 7 started)
   function Sha256($file) {
