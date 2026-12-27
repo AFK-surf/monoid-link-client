@@ -1,0 +1,557 @@
+// A core that makes a link, and the words for an AI, at the press itself, and has its service know of them after that: what goes
+// out then, what the page says as the chat is made of it or is not, and how it goes into the chat of another one's link.
+
+import "link_model" as model
+import "signals"
+import "ui"
+import "view"
+
+fn once_link(place : String) -> String { "https://monoid.link/join#" + place }
+
+/// A page with no chat in it yet. What is asked for at a press is answered right there, unless `silent`. `shared`: what went
+/// into the phone's share sheet (`None`: it has none, and copies).
+fn once_page(phone : Bool, shared? : Array[String], silent~ : Bool = false) -> AiInPage {
+  let on = (if phone { "phone" } else { "desktop" }) + (if shared is Some(_) { " with a share sheet" } else { "" })
+  let none : Option[(model::Ev) -> Unit] = None
+  let tell = signals::ref_new(none)
+  let asked : signals::Ref[Array[String]] = signals::ref_new([])
+  let out : signals::Ref[Array[model::GivenOut]] = signals::ref_new([])
+  let sent : Array[String] = []
+  let now = signals::ref_new(1000000L)
+  let until = now.v + model::STANDALONE_AI_INVITE_TTL_MS
+  let worker = ui::Worker::inline(fn(cmd : model::Cmd, emit : (model::Ev) -> Unit) -> Unit {
+    tell.v = Some(emit)
+    match cmd {
+      model::Cmd::LinkFor(place) => {
+        asked.v.push("link " + place)
+        if !silent { emit(model::Ev::Gives(place, model::GivenOut::LinkOf(place), once_link(place), until)) }
+      }
+      model::Cmd::WordsFor(place) => {
+        asked.v.push("words " + place)
+        if !silent { emit(model::Ev::Gives(place, model::GivenOut::WordsOf("inv-" + place), ai_in_words("mlk1_" + place), until)) }
+      }
+      model::Cmd::StartChatLinkOnly(_, req, card) => asked.v.push("chat " + card + " " + req)
+      model::Cmd::EnterFor(n) => asked.v.push("in \{n}")
+      model::Cmd::GaveOut(what) => out.v.push(what)
+      model::Cmd::SendMessage(cid, _, body) => { sent.push(body); asked.v.push("said in " + cid) }
+      model::Cmd::LinkAgain(_) | model::Cmd::EnterByLink | model::Cmd::BringMyAi(_, _) | model::Cmd::StartChatFor(_, _, _) => panic("this core takes no such thing, " + on)
+      _ => ()
+    }
+  })
+  let like = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
+  let snap = model::UiSnapshot::{ ..like, is_guest: true, now_ms: now.v, onboarding: model::OnboardingState::{ ..like.onboarding, channels: [] }, messages: [], links: [] }
+  let host = sa_host(share=match shared { Some(all) => Some(fn(words : String) -> Bool { all.push(words); true }); None => None })
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      if phone {
+        build_mobile_view(root, worker, initial_snapshot=snap, plugin_host=host, now_ms_fn=fn() { now.v }, gives_at_once=true)
+      } else {
+        build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=host, now_ms_fn=fn() { now.v }, gives_at_once=true)
+      }
+    },
+    w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+  )
+  worker.send(model::Cmd::RefreshAll)
+  t.frame(ms=400.0)
+  let emit = match tell.v { Some(f) => f; None => panic("missing emit, " + on) }
+  AiInPage::{ t, sent, previews: [], on: if phone { "phone" } else { "desktop" }, like, emit, asked, out, now, close: fn() { worker.close(); t.dispose() } }
+}
+
+fn AiInPage::tells(self : AiInPage, all : Array[model::Ev]) -> Unit {
+  for ev in all { (self.emit)(ev) }
+  ai_in_settles(self.t)
+}
+
+/// The card and the request of the chat asked for last.
+fn AiInPage::chat_asked(self : AiInPage) -> (String, String) {
+  let all = self.asked.v
+  for i in 0..<all.length() {
+    let parts = all[all.length() - 1 - i].split(" ")
+    if parts[0] == "chat" { return (parts[1], parts[2]) }
+  }
+  panic("no chat was asked for, " + self.on)
+}
+
+/// That chat is made: `cid`. (Its link went out before: there is none in this)
+fn AiInPage::chat_made(self : AiInPage, cid : String) -> Unit {
+  let (_, req) = self.chat_asked()
+  self.tells([ai_in_chat(self.like, cid), model::Ev::RoomTask(cid, say_no_task()), model::Ev::LinkReadyFor(req, cid, "")])
+}
+
+/// It is not, and what was given out for it is no good.
+fn AiInPage::chat_refused(self : AiInPage, why : model::Notice, link~ : Bool = false, words~ : Bool = false) -> Unit {
+  let (card, req) = self.chat_asked()
+  let all : Array[model::Ev] = []
+  if words { all.push(model::Ev::GivesNot(card, model::GivenOut::WordsOf("inv-" + card), why)) }
+  if link { all.push(model::Ev::GivesNot(card, model::GivenOut::LinkOf(card), why)) }
+  all.push(model::Ev::LinkAgainFailed(req, why))
+  self.tells(all)
+}
+
+/// Whether the page says that what went out is no good: the words for my AI (`for_ai`), or the link.
+fn AiInPage::no_good(self : AiInPage, for_ai : Bool, there : Bool, why : String) -> Unit {
+  let (reason, _) = first_line(by_sentence(model::say_given_no_good(lang(), for_ai, "")))
+  self.shows(reason.trim().to_string(), there, why)
+}
+
+/// What is said in passing.
+fn AiInPage::brief(self : AiInPage) -> Array[String] {
+  let all : Array[String] = []
+  for it in self.t.all(view::Role::Status) { all.push(it.label) }
+  all
+}
+
+fn AiInPage::was_asked(self : AiInPage, all : Array[String], why : String) -> Unit {
+  if self.asked.v != all {
+    let mut said = ""
+    for a in self.asked.v { said = said + a + "; " }
+    panic(why + ", " + self.on + ": " + said)
+  }
+}
+
+/// How often `label` can be pressed.
+fn AiInPage::can(self : AiInPage, label : String) -> Int {
+  let mut n = 0
+  for b in self.t.all(view::Role::Button, label=label) { if !b.disabled { n += 1 } }
+  n
+}
+
+/// The first page asks for the words in its own way.
+fn AiInPage::calls_my_ai(self : AiInPage) -> Unit { self.press(if self.can(intro_copy_ai()) == 1 { intro_copy_ai() } else { say_bring_ai() }) }
+
+fn AiInPage::back(self : AiInPage) -> Unit {
+  self.press(say_back())
+  self.t.run_for(700.0)
+}
+
+let once_offline : model::Notice = model::Notice::Failed(model::Why::Offline)
+
+test "the link of a new chat is out at the press, and is not given out a second time as the chat is made" {
+  for how in [(true, true), (true, false), (false, false)] {
+    let (phone, shares) = how
+    let shared : Array[String] = []
+    let p = if shares { once_page(phone, shared~) } else { once_page(phone) }
+    let given = fn() -> (String, Int) { if shares { (if shared.length() > 0 { shared[shared.length() - 1] } else { "" }, shared.length()) } else { (p.t.clipboard(), p.t.clipboard_writes()) } }
+    let first = if shares { model::say_send_link(lang()) } else { model::say_copy_link_for_them(lang()) }
+    let again = if shares { model::say_send_link_again(lang()) } else { model::say_copied_for_them(lang()) }
+    p.press(first)
+    let (card, req) = p.chat_asked()
+    p.was_asked(["link " + card, "chat " + card + " " + req], "the link, then its chat")
+    debug_assert(given() == (once_link(card), 1), "it is out before the chat is there, " + p.on)
+    debug_assert(p.can(first) == 0 && p.can(again) == 1, "which the page says, " + p.on)
+    // Once more while the chat is being made: the same, and no second chat.
+    p.press(again)
+    p.was_asked(["link " + card, "chat " + card + " " + req, "link " + card], "the same once more")
+    debug_assert(given() == (once_link(card), 2), "it is given again, " + p.on)
+    p.chat_made("ch-new")
+    debug_assert(given() == (once_link(card), 2), "nothing is given out by itself, " + p.on)
+    debug_assert(p.can(first) == 0 && p.can(again) == 1, "the chat goes on with what the card said, " + p.on)
+    p.press(again)
+    debug_assert(p.asked_last(4, "in the chat") == "link ch-new" && given() == (once_link("ch-new"), 3), "the link of the chat, " + p.on)
+    debug_assert(p.writes_in() == "said in ch-new", "it is the chat on show, " + p.on)
+    // (what is known of one that went out before its chat was there is not told a second time)
+    debug_assert(p.out.v.length() == 0, "nothing else is to be kept, " + p.on)
+    (p.close)()
+  }
+}
+
+test "the page stays as it is as the chat of what went out is made" {
+  for phone in [true, false] {
+    for before in [false, true] {
+      for what in ["the link", "the words for my AI", "the link, and words that are no good"] {
+        let p = once_page(phone)
+        let why = what + (if before { ", with chats from before" } else { ", the first chat of all" })
+        let link = model::say_copy_link_for_them(lang())
+        if before {
+          p.has_chat("ch-maya", "Maya")
+          ai_in_settles(p.t)
+          to_new_chat(p.t, phone)
+        }
+        if what == "the words for my AI" { p.calls_my_ai() } else { p.press(link) }
+        if what == "the link, and words that are no good" {
+          p.calls_my_ai()
+          p.chat_refused(once_offline, link=true, words=true)
+          p.press(link)
+        }
+        let (_, req) = p.chat_asked()
+        p.t.run_for(2600.0)
+        p.stands_still(fn() {
+          (p.emit)(ai_in_chat(p.like, "ch-new"))
+          (p.emit)(model::Ev::RoomTask("ch-new", say_no_task()))
+          (p.emit)(model::Ev::LinkReadyFor(req, "ch-new", ""))
+          // (over the page of a chat stands who is in it)
+        }, why, under=if phone { 0.0 } else { 64.0 })
+        debug_assert(p.writes_in() == "said in ch-new", "it is that chat's page, " + why + ", " + p.on)
+        (p.close)()
+      }
+    }
+  }
+}
+
+test "a link that turns out to be no good is said where it went out, till it is given anew" {
+  for phone in [true, false] {
+    let p = once_page(phone)
+    let first = model::say_copy_link_for_them(lang())
+    p.press(first)
+    let (card, _) = p.chat_asked()
+    debug_assert(p.brief().length() == 0, "nothing is said in passing yet, " + p.on)
+    p.chat_refused(once_offline, link=true)
+    p.no_good(false, true, "nobody can come in by it")
+    debug_assert(p.brief().length() == 0, "it stands there, and is not said in passing too, \{p.on}: " + p.brief().join("; "))
+    debug_assert(p.can(model::say_copied_for_them(lang())) == 0 && p.can(first) == 2 && p.can(say_bring_ai()) == 1, "a new one is one press away, and so is my AI, " + p.on)
+    p.t.run_for(8000.0)
+    p.no_good(false, true, "it does not go by itself")
+    let had = p.asked.v.length()
+    p.press_last(first)
+    let (again, _) = p.chat_asked()
+    debug_assert(again == card && p.asked.v.length() == had + 2 && p.asked.v[had] == "link " + card, "the same card, asked for anew, " + p.on)
+    p.no_good(false, false, "it is given anew")
+    p.chat_made("ch-new")
+    p.no_good(false, false, "nothing is wrong with it")
+
+    // The same in a chat that is there. It is said in that one alone.
+    p.tells([model::Ev::GivesNot("ch-new", model::GivenOut::LinkOf("ch-new"), once_offline)])
+    p.no_good(false, true, "in the chat it leads into")
+    p.has_chat("ch-maya", "Maya")
+    ai_in_settles(p.t)
+    if phone { p.back(); p.press_last("Maya") } else { p.press_row("Maya") }
+    p.t.run_for(700.0)
+    p.no_good(false, false, "not in another")
+    if phone { p.back() }
+    p.press_row(say_new_chat())
+    p.no_good(false, true, "it is said there still")
+    p.press_last(first)
+    debug_assert(p.asked.v[p.asked.v.length() - 1] == "link ch-new", "of that chat, " + p.on)
+    p.no_good(false, false, "given anew there")
+
+    // Somebody is in: whoever has a link that is no good needs it no more.
+    p.tells([model::Ev::GivesNot("ch-new", model::GivenOut::LinkOf("ch-new"), once_offline)])
+    p.no_good(false, true, "once more")
+    p.has_chat("ch-new", "Chen")
+    ai_in_settles(p.t)
+    p.no_good(false, false, "they are here")
+    (p.close)()
+  }
+}
+
+test "the words for my AI are out at the press, for a new chat too, and it is in by them" {
+  for phone in [true, false] {
+    let p = once_page(phone)
+    p.calls_my_ai()
+    let (card, req) = p.chat_asked()
+    p.was_asked(["words " + card, "chat " + card + " " + req], "the words, then the chat")
+    debug_assert(p.t.clipboard().contains("mlk1_" + card) && p.t.clipboard_writes() == 1, "they are out before the chat is there, \{p.on}: " + p.t.clipboard())
+    debug_assert(p.out.v == [model::GivenOut::WordsOf("inv-" + card)], "which is kept, " + p.on)
+    p.shows(if phone { model::say_copied(lang()) } else { desk_ai_copied() }, true, "it is said")
+    p.chat_made("ch-new")
+    p.shows(if phone { model::say_copied(lang()) } else { desk_ai_copied() }, true, "in the chat too")
+    p.press(model::say_copied(lang()))
+    debug_assert(p.t.clipboard().contains("mlk1_" + card) && p.asked.v.length() == 2, "the same once more, " + p.on)
+    p.tells([
+      ai_in_invite(p.like, "ch-new", "inv-" + card, model::AgentState::Connected), model::Ev::LinkAdmitted("ch-new", "inv-" + card, 2L),
+      model::Ev::AiWaits("ch-new", "inv-" + card, model::AiWait::Nothing), model::Ev::AiStepChanged(model::AiStep::ElsewhereIn("ch-new")), model::Ev::StatusNotice(model::Notice::AiIn),
+    ])
+    p.mine_in(true, "in")
+    // The link of that chat was given to nobody yet.
+    p.press(model::say_copy_link_for_them(lang()))
+    debug_assert(p.asked_last(3, "in the chat") == "link ch-new" && p.t.clipboard() == once_link("ch-new"), "its link, " + p.on)
+    (p.close)()
+  }
+}
+
+test "words for my AI that turn out to be no good are said in their chat, whatever was asked for since" {
+  for phone in [true, false] {
+    let p = once_page(phone)
+    p.has_chat("ch-1", "Maya")
+    p.has_chat("ch-2", "Chen")
+    ai_in_settles(p.t)
+    let goes = fn(who : String) { if phone { p.press_last(who); p.t.run_for(700.0) } else { p.press_row(who) } }
+    goes("Maya")
+    p.press(say_bring_ai())
+    if phone { p.back() }
+    goes("Chen")
+    p.press(say_bring_ai())
+    p.was_asked(["words ch-1", "words ch-2"], "each chat has its own")
+    p.tells([model::Ev::GivesNot("ch-1", model::GivenOut::WordsOf("inv-ch-1"), once_offline)])
+    p.no_good(true, false, "not here")
+    p.shows(model::say_paste_to_ai_hint(lang()), true, "these are good")
+    if phone { p.back() }
+    goes("Maya")
+    p.no_good(true, true, "of the chat they lead into")
+    p.press(say_try_again())
+    p.no_good(true, false, "given anew")
+    debug_assert(p.asked_last(3, "in it") == "words ch-1" && p.t.clipboard().contains("mlk1_ch-1"), "new ones, " + p.on)
+    (p.close)()
+  }
+}
+
+test "of a card whose chat was refused both the link and the words are said, one after the other" {
+  for phone in [true, false] {
+    let p = once_page(phone)
+    let link = model::say_copy_link_for_them(lang())
+    p.press(link)
+    p.calls_my_ai()
+    let (card, req) = p.chat_asked()
+    p.was_asked(["link " + card, "chat " + card + " " + req, "words " + card], "one chat for both")
+    p.chat_refused(model::Notice::Failed(model::Why::ServiceDown), link=true, words=true)
+    let first = if p.can(say_try_again()) == 1 { (true, say_try_again()) } else { (false, link) }
+    p.no_good(first.0, true, "one of them")
+    p.no_good(!first.0, false, "and not both at a time")
+    p.press_last(first.1)
+    p.no_good(first.0, false, "given anew")
+    p.no_good(!first.0, true, "then the other")
+    p.press_last(if first.0 { link } else { say_try_again() })
+    p.no_good(!first.0, false, "given anew too")
+    p.no_good(first.0, false, "nothing is left")
+    (p.close)()
+  }
+}
+
+test "what went out for a card and is no good is said in the chat that is made of it after all" {
+  for phone in [true, false] {
+    let p = once_page(phone)
+    let link = model::say_copy_link_for_them(lang())
+    p.press(link)
+    p.calls_my_ai()
+    p.chat_refused(model::Notice::Failed(model::Why::ServiceDown), link=true, words=true)
+    // Only the link is given anew.
+    p.press(link)
+    p.chat_made("ch-new")
+    p.no_good(true, true, "the words let nobody in still")
+    p.no_good(false, false, "the link is a good one")
+    p.press(say_try_again())
+    debug_assert(p.asked.v[p.asked.v.length() - 1] == "words ch-new" && p.t.clipboard().contains("mlk1_ch-new"), "those of the chat, " + p.on)
+    p.no_good(true, false, "given anew")
+    p.no_good(false, false, "nothing is left")
+    // The next card is another one's.
+    to_new_chat(p.t, phone)
+    p.no_good(true, false, "nothing went out for the next one")
+    p.no_good(false, false, "nor its link")
+    (p.close)()
+  }
+}
+
+test "what comes late is given where it was asked for and goes to nobody elsewhere" {
+  for phone in [true, false] {
+    let p = once_page(phone, silent=true)
+    let link = model::say_copy_link_for_them(lang())
+    let until = p.now.v + model::STANDALONE_AI_INVITE_TTL_MS
+    p.has_chat("ch-maya", "Maya")
+    p.has_chat("ch-chen", "Chen")
+    ai_in_settles(p.t)
+    let goes = fn(who : String) { if phone { p.press_last(who); p.t.run_for(700.0) } else { p.press_row(who) } }
+    let leaves = fn() { if phone { p.back() } }
+
+    // The words that bring my AI into one chat, as another is on show.
+    goes("Maya")
+    p.press(say_bring_ai())
+    leaves()
+    goes("Chen")
+    p.tells([model::Ev::Gives("ch-maya", model::GivenOut::WordsOf("inv-1"), ai_in_words("mlk1_one"), until)])
+    debug_assert(p.t.clipboard_writes() == 0 && p.out.v.length() == 0, "they were not asked for here, " + p.on)
+    debug_assert(p.can(say_bring_ai()) == 1, "nothing is on its way here, " + p.on)
+    // (and those of another chat are not taken for the ones asked for here)
+    p.press(say_bring_ai())
+    p.tells([model::Ev::Gives("ch-maya", model::GivenOut::WordsOf("inv-2"), ai_in_words("mlk1_two"), until)])
+    debug_assert(p.t.clipboard_writes() == 0, "these bring it elsewhere, " + p.on)
+    p.tells([model::Ev::Gives("ch-chen", model::GivenOut::WordsOf("inv-3"), ai_in_words("mlk1_three"), until)])
+    debug_assert(p.t.clipboard().contains("mlk1_three") && p.t.clipboard_writes() == 1, "these are the ones, " + p.on)
+    leaves()
+    goes("Maya")
+    debug_assert(p.t.clipboard_writes() == 1 && p.can(say_bring_ai()) == 1, "nor by coming back, " + p.on)
+    p.tells([model::Ev::GivesNot("ch-maya", model::GivenOut::WordsOf("inv-1"), once_offline)])
+    p.no_good(true, false, "nobody has them")
+    p.press(say_bring_ai())
+    p.tells([model::Ev::Gives("ch-maya", model::GivenOut::WordsOf("inv-4"), ai_in_words("mlk1_four"), until)])
+    debug_assert(p.t.clipboard().contains("mlk1_four") && p.t.clipboard_writes() == 2, "asked for once more, " + p.on)
+
+    // The link of a card, as a chat is on show.
+    to_new_chat(p.t, phone)
+    p.press(link)
+    let (card, _) = p.chat_asked()
+    leaves()
+    goes("Chen")
+    p.tells([model::Ev::Gives(card, model::GivenOut::LinkOf(card), once_link(card), until)])
+    debug_assert(p.t.clipboard_writes() == 2, "it is not this chat's, " + p.on)
+    p.chat_made("ch-new")
+    leaves()
+    p.press_row(say_new_chat())
+    debug_assert(p.can(link) == 1 && p.can(model::say_copied_for_them(lang())) == 0, "it went to nobody, and the chat says so, " + p.on)
+
+    // The link of a chat that is there.
+    p.press(link)
+    debug_assert(p.asked.v[p.asked.v.length() - 1] == "link ch-new", "of that chat, " + p.on)
+    leaves()
+    goes("Chen")
+    p.tells([model::Ev::Gives("ch-new", model::GivenOut::LinkOf("ch-new"), once_link("ch-new"), until)])
+    debug_assert(p.t.clipboard_writes() == 2, "nor is that, " + p.on)
+    leaves()
+    p.press_row(say_new_chat())
+    p.press(link)
+    p.tells([model::Ev::Gives("ch-new", model::GivenOut::LinkOf("ch-new"), once_link("ch-new"), until)])
+    debug_assert(p.t.clipboard() == once_link("ch-new") && p.t.clipboard_writes() == 3, "asked for once more, " + p.on)
+
+    // The link of a card, as its chat was made just before.
+    to_new_chat(p.t, phone)
+    p.press(link)
+    let (last, _) = p.chat_asked()
+    p.chat_made("ch-last")
+    p.tells([model::Ev::Gives(last, model::GivenOut::LinkOf(last), once_link(last), until)])
+    debug_assert(p.t.clipboard() == once_link(last) && p.t.clipboard_writes() == 4, "it leads into the chat on show, " + p.on)
+    debug_assert(p.can(link) == 0 && p.can(model::say_copied_for_them(lang())) == 1, "which says so, " + p.on)
+    (p.close)()
+  }
+}
+
+test "where there is nothing to give, that is said at the press, and no more" {
+  for phone in [true, false] {
+    let p = once_page(phone, silent=true)
+    let again = model::Notice::Failed(model::Why::Again)
+    p.calls_my_ai()
+    let (card, _) = p.chat_asked()
+    p.tells([model::Ev::GivesNot(card, model::GivenOut::WordsOf(""), again)])
+    p.no_good(true, false, "none went out")
+    debug_assert(p.can(say_try_again()) == 1 && p.t.clipboard_writes() == 0, "it can be tried again, " + p.on)
+    p.chat_made("ch-new")
+    p.press(model::say_copy_link_for_them(lang()))
+    p.tells([model::Ev::GivesNot("ch-new", model::GivenOut::LinkOf("ch-new"), again)])
+    p.no_good(false, false, "none went out")
+    p.shows(model::say_not_copied(lang()), true, "it was not copied")
+    debug_assert(p.can(model::say_copy_link_for_them(lang())) == 1, "it can be tried again, " + p.on)
+    (p.close)()
+  }
+}
+
+test "a link that went out from a card that is gone is said to be no good all the same" {
+  for phone in [true, false] {
+    let p = once_page(phone)
+    p.has_chat("ch-maya", "Maya")
+    ai_in_settles(p.t)
+    to_new_chat(p.t, phone)
+    p.press(model::say_copy_link_for_them(lang()))
+    if phone { p.back() }
+    to_new_chat(p.t, phone)
+    debug_assert(p.can(model::say_copy_link_for_them(lang())) == 1, "the next card has no link of its own yet, " + p.on)
+    debug_assert(p.brief().length() == 0, "nothing is wrong yet, " + p.on)
+    p.chat_refused(once_offline, link=true)
+    debug_assert(p.brief() == [model::say_given_no_good(lang(), false, once_offline.words())], "somebody may have it, \{p.on}: " + p.brief().join("; "))
+    p.no_good(false, false, "but it is not this card's")
+    p.t.run_for(8000.0)
+    debug_assert(p.brief().length() == 0, "it is said once, " + p.on)
+    (p.close)()
+  }
+}
+
+test "I am in the chat of a link once the core says so, or read why not" {
+  for phone in [true, false] {
+    let p = once_page(phone)
+    let ask = fn() -> Int {
+      let last = p.asked.v[p.asked.v.length() - 1].split(" ")
+      if last[0] != "in" { panic("asked for something else: " + last[0]) }
+      last[1].to_int().unwrap_or(0)
+    }
+    p.link_opens("Maya", "ch-maya")
+    p.press(intro_join())
+    let first = ask()
+    debug_assert(p.can(intro_join()) == 0, "it is under way, " + p.on)
+    // Not now: the press says so and is the way to try it again.
+    p.tells([model::Ev::LinkPreview(first, model::Ev::StatusNotice(once_offline))])
+    p.shows(once_offline.words(), true, "why")
+    p.press(model::say_go_in_again(lang()))
+    let second = ask()
+    debug_assert(second != first, "asked for anew, " + p.on)
+    // (what came of the first is over)
+    p.tells([model::Ev::LinkPreview(first, model::Ev::LinkOpenFailed(model::LinkTrouble::Used))])
+    p.at_link("Maya", true, "that is not what came of this")
+    p.has_chat("ch-maya", "Maya")
+    p.tells([model::Ev::LinkPreview(second, model::Ev::SelectChannel("ch-maya"))])
+    p.at_link("Maya", false, "in")
+    debug_assert(p.writes_in() == "said in ch-maya" && p.can(say_bring_ai()) == 1, "and my AI may be called, " + p.on)
+
+    // Never by this one.
+    p.link_opens("Chen", "ch-chen")
+    p.press(intro_join())
+    p.tells([model::Ev::LinkPreview(ask(), model::Ev::LinkOpenFailed(model::LinkTrouble::Used))])
+    p.at_link("Chen", false, "there is no way in")
+    p.shows(model::LinkTrouble::Used.way_out_in(lang()), true, "what helps")
+    p.press_last(say_close())
+    p.t.run_for(700.0)
+    debug_assert(p.can(say_bring_ai()) == 1, "nothing is under way any more, " + p.on)
+
+    // Somebody else has the device from now on: nobody goes in by what was asked for before.
+    p.link_opens("Noah", "ch-noah")
+    p.press(intro_join())
+    let last = ask()
+    p.tells([model::Ev::LocalChatsCleared])
+    p.has_chat("ch-noah", "Noah")
+    p.has_chat("ch-chen", "Chen")
+    ai_in_settles(p.t)
+    if phone { p.press_last("Chen"); p.t.run_for(700.0) } else { p.press_row("Chen") }
+    p.tells([model::Ev::LinkPreview(last, model::Ev::SelectChannel("ch-noah"))])
+    debug_assert(p.writes_in() == "said in ch-chen", "what is on show stays, " + p.on)
+    (p.close)()
+  }
+}
+
+test "what is said of a link goes out where it stood as that is given anew" {
+  // (on the desktop the presses under it come up into its place meanwhile)
+  let p = once_page(false)
+  let first = model::say_copy_link_for_them(lang())
+  p.press(first)
+  p.chat_refused(once_offline, link=true)
+  p.t.run_for(1000.0)
+  let (reason, _) = first_line(by_sentence(model::say_given_no_good(lang(), false, "")))
+  let at = fn() -> Option[Double] {
+    for d in p.t.drawn() { if d.words == reason.trim() && d.alpha > 0.0 { return Some(d.y) } }
+    None
+  }
+  let stood = match at() { Some(y) => y; None => panic("it is not said") }
+  let all = p.t.all(view::Role::Button, label=first)
+  let r = all[all.length() - 1].rect
+  p.t.tap(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  let mut frames = 0
+  for i in 0..<40 {
+    p.t.frame(ms=8.0)
+    if at() is Some(y) {
+      frames += 1
+      debug_assert((y - stood).abs() < 0.5, "frame \{i}: from \{stood} to \{y}")
+    }
+  }
+  debug_assert(frames > 2 && at() is None, "it was seen going out: \{frames}")
+  (p.close)()
+}
+
+test "what comes of going in by a link does not take the page from one opened after it" {
+  for phone in [true, false] {
+    for comes in [true, false] {
+      let p = once_page(phone)
+      p.link_opens("Maya", "ch-maya")
+      p.press(intro_join())
+      let last = p.asked.v[0].split(" ")[1].to_int().unwrap_or(0)
+      p.link_opens("Chen", "ch-chen")
+      p.at_link("Chen", true, "the one opened last")
+      debug_assert(p.can(intro_join()) == 0, "one at a time, " + p.on)
+      if comes {
+        p.has_chat("ch-maya", "Maya")
+        p.tells([model::Ev::LinkPreview(last, model::Ev::SelectChannel("ch-maya"))])
+      } else {
+        p.tells([model::Ev::LinkPreview(last, model::Ev::LinkOpenFailed(model::LinkTrouble::Used))])
+      }
+      p.at_link("Chen", true, "still, comes \{comes}")
+      debug_assert(p.can(intro_join()) == 1, "and it can be gone into now, comes \{comes}, " + p.on)
+      (p.close)()
+    }
+  }
+}
+
+test "what an app says of a device that did not keep or wipe the chats names no browser" {
+  let l = model::Lang::Zh
+  for what in [model::Notice::NotWiped, model::Notice::NotKept] {
+    for l in [model::Lang::Zh, model::Lang::Tw, model::Lang::En, model::Lang::Ja, model::Lang::Ko] {
+      let (app, web) = (what.words_in(l, model::OpenedIn::App), what.words_in(l, model::OpenedIn::Browser))
+      debug_assert(app != "" && app != web, "another one than in a browser: " + app)
+      for word in ["浏览器", "瀏覽器", "页面", "分頁", "browser", "page", "tab", "ブラウザ", "ページ", "タブ", "브라우저", "페이지", "탭"] { debug_assert(!app.contains(word), app) }
+    }
+  }
+  debug_assert(model::Notice::NotKept.words_in(l, model::OpenedIn::Browser).contains("浏览器"), "as before in a browser")
+}
