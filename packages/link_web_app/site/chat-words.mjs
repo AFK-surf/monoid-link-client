@@ -30,6 +30,7 @@ export function chatWords(lang) {
       "只在这台的聊天还在。", "只在這台的聊天還在。", "Chats saved only here are still here.",
       "この端末だけにあったチャットは残っています。", "이 기기에만 있던 대화는 그대로 있어요.",
     ),
+    phoneHow: tr("电脑上打开 monoid.link/pair，再用手机自带的相机扫那个码。", "在電腦上打開 monoid.link/pair，再用手機內建的相機掃那個碼。", "On your computer, open monoid.link/pair, then scan the code with your phone's camera.", "パソコンで monoid.link/pair を開き、表示されたコードをスマホのカメラで読み取ってください。", "컴퓨터에서 monoid.link/pair 를 열고, 화면에 나온 코드를 휴대폰 기본 카메라로 스캔하세요."),
     pairToPhone: tr("在手机上接着聊", "在手機上接著聊", "Continue on your phone", "スマホで続ける", "휴대폰에서 이어가기"),
     pairToComputer: tr("在电脑上接着聊", "在電腦上接著聊", "Continue on your computer", "パソコンで続ける", "컴퓨터에서 이어가기"),
     alsoOnPhone: tr("手机上也有了", "手機上也有了", "Chats are on your phone too", "スマホでも開けます", "휴대폰에서도 볼 수 있어요"),

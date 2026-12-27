@@ -928,6 +928,33 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     } else beginPair({ t: "PairShow", a: [] }, true);
   }
 
+  // Share the in-flight compilation with the dialog. Never cache the code,
+  // the instance or its memory. A failed immutable response needs a new fetch.
+  const encoder = {
+    load() {
+      if (!this.pending) {
+        this.pending = fetch(new URL(assets.qr || "link_web_qr.wasm", import.meta.url), {
+          cache: this.cache, signal: AbortSignal.timeout?.(15000),
+        }).then(async response => {
+          if (!response.ok) throw response;
+          return WebAssembly.compile(await response.arrayBuffer());
+        });
+        this.pending.catch(() => { this.failed = true; });
+      }
+      return this.pending;
+    },
+    forget() {
+      this.pending = null;
+      this.failed = false;
+      this.cache = "reload";
+    },
+  };
+
+  function warmPair() {
+    if (state.mode !== "ready" || state.removed || !state.canPair || state.pair || navigator.connection?.saveData) return;
+    return Promise.allSettled([loadSheet("pair"), encoder.load().catch(() => encoder.forget())]);
+  }
+
   async function beginPair(cmd, clicked = false) {
     if (state.mode !== "ready" || state.clearing || state.joining) return;
     state.pairEntry = clicked ? "menu" : cmd.t;
@@ -937,6 +964,11 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const now = state.pair = { t: "Loading" };
     panel(w.preparing);
     try {
+      loadSheet("pair").catch(() => {});
+      if (cmd.t === "PairShow") {
+        if (encoder.failed) encoder.forget();
+        encoder.load();
+      }
       await loadPair();
     } catch (error) {
       if (state.pair !== now) return;
@@ -978,16 +1010,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       document.head.append(css);
     });
     return Promise.all([sheet.module, sheet.style]);
-  }
-
-  async function warmPair() {
-    if (state.mode !== "ready" || state.removed || !state.canPair || state.pair || navigator.connection?.saveData) return;
-    try {
-      const [page] = await loadSheet("pair");
-      if (!phone) await page.loadEncoder(assets.qr);
-    } catch {
-      // Opening the dialog will retry just the files that failed.
-    }
   }
 
   // import() and link.onerror do not expose an HTTP status. Check only
@@ -1045,6 +1067,11 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (moving) dialog.setAttribute("closedby", "none");
     else dialog.removeAttribute("closedby");
     byId("dialog-close").disabled = moving;
+    if (now.t === "Phone") {
+      panel(now.fromComputer ? w.pairToPhone : w.pairToComputer, element("p", w.phoneHow));
+      dialog.className = "pair";
+      return;
+    }
     panel(moving ? "" : "…");
     if (moving) {
       dialog.className = "pair-wait";
@@ -1056,10 +1083,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       const [{ showPair }] = await loadSheet("pair");
       if (state.pair !== now) return;
       const title = showPair({
-        body, now, lang, retry: w.retry, encoderUrl: assets.qr, stale: () => offerRefresh(now),
+        body, now, lang, retry: w.retry, encoder, stale: () => offerRefresh(now),
         send: t => state.pair === now && command(t),
       });
-      setText(byId("dialog-title"), title || (now.fromComputer ? w.pairToPhone : w.pairToComputer));
+      setText(byId("dialog-title"), title || w.pairToComputer);
     } catch (url) {
       if (state.pair !== now) return;
       if (moving) return panel(w.opening);
@@ -1810,7 +1837,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     } else if (state.clip) ask();
     else if (fresh.unsent.length) start();
     draw();
-    if (!scanning && state.canPair && !navigator.connection?.saveData) {
+    if (!phone && !scanning && state.canPair && !navigator.connection?.saveData) {
       setTimeout(() => {
         if (window.requestIdleCallback) window.requestIdleCallback(warmPair);
         else warmPair();

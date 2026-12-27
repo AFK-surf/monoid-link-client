@@ -27,18 +27,12 @@ function answers(body, word, send) {
 }
 
 // The host owns the dialog, its title and the lifetime of each code.
-export function showPair({ body, now, lang, send, qr = drawCode, retry, encoderUrl, stale }) {
+export function showPair({ body, now, lang, send, qr = drawCode, retry, encoder, stale }) {
   body.replaceChildren();
   const words = pairWords(lang);
   const word = key => words[key];
   const { t, a = [] } = now;
   switch (t) {
-    case "Phone": {
-      const note = document.createElement("p");
-      note.textContent = word("phone_how");
-      body.append(note);
-      return ""; // The host uses the phone entry label.
-    }
     case "Code": {
       const code = document.createElement("div");
       code.className = "pair-code";
@@ -46,7 +40,7 @@ export function showPair({ body, now, lang, send, qr = drawCode, retry, encoderU
       note.className = "pair-note";
       note.textContent = word("code_note");
       body.append(code, note);
-      qr(code, a[0], retry, encoderUrl, stale);
+      qr(code, a[0], retry, encoder, stale);
       return word("code_title");
     }
     case "Joining":
@@ -105,32 +99,9 @@ export function openElsewhere(lang, wechat) {
   document.getElementById("boot").hidden = false;
 }
 
-// Only the device showing the code needs the encoder. Keep the module,
-// never a link or the instance memory, for the next code.
-let encoder;
-let encoderCache = "default";
-
-function forgetEncoder() {
-  // Even a broken response can already be in the browser's immutable cache.
-  encoder = null;
-  encoderCache = "reload";
-}
-
-export function loadEncoder(encoderUrl) {
-  return encoder ??= fetch(new URL(encoderUrl || "link_web_qr.wasm", import.meta.url), {
-    cache: encoderCache,
-  }).then(async response => {
-    if (!response.ok) throw response;
-    return WebAssembly.compile(await response.arrayBuffer());
-  }).catch(error => {
-    forgetEncoder();
-    throw error;
-  });
-}
-
-async function drawCode(slot, link, retry, encoderUrl, stale) {
+async function drawCode(slot, link, retry, encoder, stale) {
   try {
-    const module = await loadEncoder(encoderUrl);
+    const module = await encoder.load();
     if (!slot.isConnected) return;
     const input = new TextEncoder().encode(link);
     const canvas = document.createElement("canvas");
@@ -165,14 +136,14 @@ async function drawCode(slot, link, retry, encoderUrl, stale) {
     if (error?.status === 404) return stale();
     // Compilation may have succeeded but drawing failed. Reopening the
     // dialog should work just like pressing Retry here.
-    forgetEncoder();
+    encoder.forget();
     const button = document.createElement("button");
     button.textContent = retry;
     button.className = "primary";
     button.onclick = () => {
       if (!button.isConnected) return;
       slot.replaceChildren();
-      drawCode(slot, link, retry, encoderUrl, stale);
+      drawCode(slot, link, retry, encoder, stale);
     };
     slot.replaceChildren(button);
   }
