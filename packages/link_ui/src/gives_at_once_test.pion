@@ -9,8 +9,8 @@ import "view"
 fn once_link(place : String) -> String { "https://monoid.link/join#" + place }
 
 /// A page with no chat in it yet. What is asked for at a press is answered right there, unless `silent`. `shared`: what went
-/// into the phone's share sheet (`None`: it has none, and copies).
-fn once_page(phone : Bool, shared? : Array[String], silent~ : Bool = false) -> AiInPage {
+/// into the phone's share sheet (`None`: it has none, and copies). A timed failure is for the first invitation only.
+fn once_page(phone : Bool, shared? : Array[String], silent~ : Bool = false, scale~ : Double = 2.0, fail_after? : Double) -> AiInPage {
   let on = (if phone { "phone" } else { "desktop" }) + (if shared is Some(_) { " with a share sheet" } else { "" })
   let none : Option[(model::Ev) -> Unit] = None
   let tell = signals::ref_new(none)
@@ -19,6 +19,7 @@ fn once_page(phone : Bool, shared? : Array[String], silent~ : Bool = false) -> A
   let sent : Array[String] = []
   let now = signals::ref_new(1000000L)
   let until = now.v + model::STANDALONE_AI_INVITE_TTL_MS
+  let first : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let worker = ui::Worker::inline(fn(cmd : model::Cmd, emit : (model::Ev) -> Unit) -> Unit {
     tell.v = Some(emit)
     match cmd {
@@ -30,7 +31,16 @@ fn once_page(phone : Bool, shared? : Array[String], silent~ : Bool = false) -> A
         asked.v.push("words " + place)
         if !silent { emit(model::Ev::Gives(place, model::GivenOut::WordsOf("inv-" + place), ai_in_words("mlk1_" + place), until)) }
       }
-      model::Cmd::StartChatLinkOnly(_, req, card) => asked.v.push("chat " + card + " " + req)
+      model::Cmd::StartChatLinkOnly(_, req, card) => {
+        asked.v.push("chat " + card + " " + req)
+        if fail_after is Some(ms) && first.v is Some(root) {
+          first.v = None
+          let _ = ui::after(root, ms, fn() {
+            emit(model::Ev::GivesNot(card, .LinkOf(card), once_offline))
+            emit(model::Ev::LinkAgainFailed(req, once_offline))
+          })
+        }
+      }
       model::Cmd::EnterFor(n) => asked.v.push("in \{n}")
       model::Cmd::GaveOut(what) => out.v.push(what)
       model::Cmd::SendMessage(cid, _, body) => { sent.push(body); asked.v.push("said in " + cid) }
@@ -43,13 +53,14 @@ fn once_page(phone : Bool, shared? : Array[String], silent~ : Bool = false) -> A
   let host = sa_host(share=match shared { Some(all) => Some(fn(words : String) -> Bool { all.push(words); true }); None => None })
   let t = ui::Tester::tree(
     fn(root : view::View) -> Unit {
+      if fail_after is Some(_) { first.v = Some(root) }
       if phone {
         build_mobile_view(root, worker, initial_snapshot=snap, plugin_host=host, now_ms_fn=fn() { now.v }, gives_at_once=true)
       } else {
         build_desktop_view(root, worker, initial_snapshot=snap, plugin_host=host, now_ms_fn=fn() { now.v }, gives_at_once=true)
       }
     },
-    w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
+    scale~, w=if phone { 390.0 } else { 1280.0 }, h=if phone { 844.0 } else { 820.0 }, platform=if phone { 1 } else { 0 }, theme=ui::Theme::light,
   )
   worker.send(model::Cmd::RefreshAll)
   t.frame(ms=400.0)
@@ -186,6 +197,108 @@ test "the page stays as it is as the chat of what went out is made" {
       }
     }
   }
+}
+
+/// A link has gone to the share sheet. Its room could not be made.
+fn AiInPage::share_fails(self : AiInPage, frames : Int) -> (String, String) {
+  self.press(say_send_link())
+  let (card, req) = self.chat_asked()
+  (self.emit)(model::Ev::Gives(card, .LinkOf(card), once_link(card), self.now.v + 45000L))
+  for _ in 0..<frames { self.t.frame(ms=1000.0 / 60.0) }
+  (self.emit)(model::Ev::GivesNot(card, .LinkOf(card), once_offline))
+  (self.emit)(model::Ev::LinkAgainFailed(req, once_offline))
+  (card, req)
+}
+
+test "a link that fails on the way out leaves one copy of the first page" {
+  for frames in [0, 1, 2, 4, 6, 12] {
+    let shared : Array[String] = []
+    let p = once_page(true, shared~, silent=true)
+    let t = p.t
+    let words = ["monoid.link", intro_example(), say_open_link(), say_bring_ai()]
+    let before : Array[Option[(Double, Double)]] = []
+    for line in words { before.push(fl_drawn(t, line)) }
+    let (card, req) = p.share_fails(frames)
+    for _ in 0..<24 {
+      t.frame(ms=1000.0 / 60.0)
+      for i, line in words {
+        let mut count = 0
+        for d in t.drawn() {
+          if d.words != line || d.alpha <= 0.001 { continue }
+          count = count + 1
+          if frames <= 1 { debug_assert(d.alpha >= 0.999, line + " faded out") }
+        }
+        debug_assert(count <= 1, "two copies of \{line} after \{frames} frames")
+        if frames <= 1 {
+          debug_assert(before[i] is Some(_) && fl_drawn(t, line) == before[i], "still on the first page: \{line}")
+        }
+      }
+    }
+    debug_assert(shared.length() == 1 && shared[0] == once_link(card))
+    p.no_good(false, true, "the failed link")
+    debug_assert(p.can(say_send_link()) == 1 && p.can(say_bring_ai()) == 1)
+    p.press(say_send_link())
+    let (next, again) = p.chat_asked()
+    debug_assert(next == card && req != again)
+    (p.emit)(model::Ev::Gives(card, .LinkOf(card), once_link("new"), p.now.v + 45000L))
+    p.chat_made("ch-new")
+    debug_assert(shared.length() == 2 && shared[1] == once_link("new") && fl_drawn(t, intro_example()) is None)
+    p.no_good(false, false, "a new invitation went out")
+    (p.close)()
+  }
+}
+
+test "a share that fails while the composer is changing height can be tried again" {
+  set_language("zh")
+  for ms in [50.0, 100.0] {
+    let shared : Array[String] = []
+    let p = once_page(true, shared~, scale=3.0, fail_after=ms)
+    let t = p.t
+    ui::set_system_bars(59.0, 34.0, 0.0, 0.0)
+    (p.emit)(model::Ev::Pair(.Off))
+    (p.emit)(model::Ev::ServerSyncDone(true, .Nothing))
+    t.set_frame_period(1000.0 / 60.0)
+    let _ = fl_walks(t, "wait 200\n")
+    let _ = fl_walks(t, "wait 760\ntap =\{say_send_link()}\nwait 1300\n")
+    p.no_good(false, true, "the failed invitation")
+    let _ = fl_walks(t, "tap =\{say_send_link()}\nwait 700\n")
+    debug_assert(shared.length() == 2, "one retry after \{ms} ms")
+    p.no_good(false, false, "the second link is out")
+    ui::set_system_bars(0.0, 0.0, 0.0, 0.0)
+    (p.close)()
+  }
+}
+
+test "a failed share is visible from the foot of a long example" {
+  for code in ["zh", "en", "ja"] {
+    set_language(code)
+    let p = once_page(true, shared=[], silent=true)
+    let t = p.t
+    p.tells([model::Ev::Pair(.Off)])
+    ui::set_system_bars(59.0, 34.0, 0.0, 0.0)
+    t.resize(320.0, 568.0)
+    t.set_font_scale(2.0)
+    t.run_for(650.0)
+    let top = t.get(view::Role::Button, label=say_send_link()).rect
+    let input = fn() { t.get(view::Role::TextField, label=say_message()).rect }
+    let field = input()
+    t.wheel(160.0, 215.0, 2600.0)
+    t.run_for(750.0)
+    let _ = p.share_fails(1)
+    t.run_for(700.0)
+    let (line, _) = first_line(by_sentence(model::say_given_no_good(lang(), false, "")))
+    let why = match t.rect_of(line.trim().to_string()) { Some(at) => at; None => panic(code + " missing reason") }
+    let mine = t.get(view::Role::Button, label=say_bring_ai()).rect
+    debug_assert(why.1 >= top.1 + top.3 && why.1 + why.3 <= mine.1, code + " explanation in view")
+    debug_assert(top == t.get(view::Role::Button, label=say_send_link()).rect && field == input())
+    t.wheel(160.0, 215.0, 2600.0)
+    t.run_for(750.0)
+    let open = t.get(view::Role::Button, label=say_open_link()).rect
+    debug_assert(open.1 >= top.1 + top.3 && open.1 + open.3 <= mine.1, code + " can still open a link")
+    ui::set_system_bars(0.0, 0.0, 0.0, 0.0)
+    (p.close)()
+  }
+  set_language("zh")
 }
 
 test "a link that turns out to be no good is said where it went out, till it is given anew" {
