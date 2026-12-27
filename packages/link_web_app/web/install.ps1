@@ -1,5 +1,7 @@
 # Installs monoid-link 0.1.15, the monoid.link command line, on Windows, or brings an older one up to date:
 #   powershell -c "irm https://monoid.link/install.ps1 | iex"
+# With an invite to a chat, both in one command, so that your user is asked once:
+#   irm https://monoid.link/install.ps1 | iex; '<invite>' | monoid-link room join
 # On Linux, in WSL and on macOS it is this instead:
 #   curl -fsS https://monoid.link/install.sh | sh
 #
