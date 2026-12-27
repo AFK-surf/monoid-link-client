@@ -106,6 +106,8 @@ struct WebRuntime {
   /// The chats that are being mended after a device was put out (`devices.pion`), and those that were tried since the last ping.
   mending : Array[Mending]
   mend_tried : Array[String]
+  /// Which AIs of mine can be told something alone, by chat, as the page was told last (`Ev::TakesAsides`).
+  takes_asides : Map[String, Array[String]]
   /// Chats made here of which the page was given no more than the words for an AI: it is told of one as that AI comes in
   /// (`ai_came_in`), as its link is given, or as anybody else is in it (`stays_untold`).
   mut untold : Array[String]
@@ -219,6 +221,7 @@ fn forget_who_was_here(r : WebRuntime) -> Unit {
   r.chain_told_seq = -1L
   r.mending.clear()
   r.mend_tried.clear()
+  r.takes_asides.clear()
   r.untold.clear()
   r.told_changes.clear()
   r.changes_by.clear()
@@ -1202,6 +1205,12 @@ fn emit_channel_with(r : WebRuntime, ch : StoredChannel, people : ImmArray[link_
   if ch.order_doubt {
     say_order_doubt(r, ch, "")
   }
+  if ch.statuses.length() > 0 {
+    say_status(r, ch)
+  }
+  if r.takes_asides.get(ch.channel_id).unwrap_or([]).length() > 0 {
+    say_takes_asides(r, ch.channel_id)
+  }
 }
 
 fn tell_task(r : WebRuntime, ch : StoredChannel) -> Unit {
@@ -1215,6 +1224,50 @@ fn say_order_doubt(r : WebRuntime, ch : StoredChannel, detail : String) -> Unit 
   (r.emit)(link_ui::Ev::RoomDoubted(ch.channel_id, link_ui::RoomDoubt::{ peer: false, order: true }, false, detail))
 }
 
+fn say_status(r : WebRuntime, ch : StoredChannel) -> Unit {
+  (r.emit)(link_ui::Ev::StatusSaid(ch.channel_id, ch.status()))
+}
+
+/// The signed list of the chat is `rs` now, or some time went by (`statuses_left`). Whether that changed anything.
+fn status_of_those_left(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState) -> Bool {
+  let left = statuses_left(ch.statuses, rs.agents, web_wall_ms())
+  if left == ch.statuses { return false }
+  ch.statuses = left
+  say_status(r, ch)
+  true
+}
+
+fn say_takes_asides(r : WebRuntime, cid : String) -> Unit {
+  (r.emit)(link_ui::Ev::TakesAsides(cid, ImmArray::from_array(r.takes_asides.get(cid).unwrap_or([]))))
+}
+
+/// The AIs of the chat, by its signed list `rs`.
+fn ais_of(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState) -> Array[RoomAiWeb] {
+  let my_root = b64u_or_empty(r.state.root_id_b64)
+  build_room_ais(rs, build_room_people(rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name), my_root)
+}
+
+/// Tells the page which AIs of mine can be told something alone, where that is not what it was told last.
+fn tell_takes_asides(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState, ais : Array[RoomAiWeb]) -> Unit {
+  let now : Array[String] = []
+  for ai in ais_told_alone(ch, rs, ais, web_wall_ms()) { now.push(ai.0) }
+  if now != r.takes_asides.get(ch.channel_id).unwrap_or([]) {
+    r.takes_asides.set(ch.channel_id, now)
+    say_takes_asides(r, ch.channel_id)
+  }
+}
+
+/// The time of an AI of mine may be over by now.
+fn ais_run_out(r : WebRuntime) -> Unit {
+  for ch in r.state.channels {
+    let told = r.takes_asides.get(ch.channel_id).unwrap_or([]).length() > 0 || ch.statuses.length() > 0
+    if told && find_verified_roster(r, ch.channel_id) is Some(rs) {
+      tell_takes_asides(r, ch, rs, ais_of(r, ch, rs))
+      if status_of_those_left(r, ch, rs) { save_state(r) }
+    }
+  }
+}
+
 fn emit_channel(r : WebRuntime, ch : StoredChannel) -> Unit {
   let people = people_of(r, ch)
   emit_channel_with(r, ch, people, kept_end(ch, people))
@@ -1222,12 +1275,12 @@ fn emit_channel(r : WebRuntime, ch : StoredChannel) -> Unit {
 
 /// The AIs of the chat, each with whose it is.
 fn emit_ais(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState) -> Unit {
-  let my_root = b64u_or_empty(r.state.root_id_b64)
   let ch_name = if ch.peer_name != "" { ch.peer_name } else if ch.title != "" { ch.title } else { "chat " + short_id(ch.channel_id) }
-  let ais = build_room_ais(rs, build_room_people(rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name), my_root)
+  let ais = ais_of(r, ch, rs)
   for lnk in active_links_from_roster(ch.channel_id, ch_name, rs, ais, web_wall_ms(), number_of=fn(lid : String) -> String { ch.ai_number_of(lid) }, name_of=fn(lid : String) -> String { ch.ai_name_of(lid) }) {
     (r.emit)(link_ui::Ev::HydrateLink(lnk))
   }
+  tell_takes_asides(r, ch, rs, ais)
 }
 
 /// The page is told of the chat `cid`, from now on.
@@ -1274,7 +1327,7 @@ fn emit_stored_msg(
       sent_at_ms: 0L,
       row: 0L,
       speaker_role: link_ui::SpeakerRole::SystemNote,
-      agent_status_tag: "",
+      alone: false,
     }))
     return ()
   }
@@ -1323,7 +1376,7 @@ fn emit_stored_msg(
     sent_at_ms: m.sent_at_ms,
     row: 0L,
     speaker_role,
-    agent_status_tag: "",
+    alone: m.alone,
   }))
 }
 
@@ -1351,6 +1404,7 @@ fn emit_unsent_messages(r : WebRuntime) -> Unit {
         channel_id: u.channel_id,
         req_id: u.req_id,
         body: u.body,
+        alone: u.alone,
         at_ms: u.at_ms,
         state: send_state_from_unsent(u),
       })
@@ -2349,6 +2403,13 @@ fn let_ai_in(r : WebRuntime, cid : String, lid : String, link_json : json::Json,
     remove_admitting_link(r, lid)
     return ()
   }
+  if goes_now(r).length() > 0 {
+    return once_out(r, fn(out : Bool) -> Unit {
+      if out { return let_ai_in(r, cid, lid, link_json, attempt, without) }
+      remove_admitting_link(r, lid)
+      schedule_admit_retry(r, cid, lid, why_held(r))
+    })
+  }
   let pin = match r.state.find_pending_invite(lid) {
     Some(p) if p.channel_id == cid && !p.wait_stopped && !is_void_here(r, p) => p
     _ => {
@@ -3018,6 +3079,11 @@ fn do_enter_by_link(r : WebRuntime, request : Int) -> Unit {
 /// Asks how the chat of the link `opened` stands, and comes in by that. Asked again (`attempt`) where it moved on in between:
 /// an AI was let in there at that moment, or the link was replaced.
 fn join_by_link(r : WebRuntime, opened : OpenedJoin, attempt : Int) -> Unit {
+  if goes_now(r).length() > 0 {
+    return once_out(r, fn(out : Bool) -> Unit {
+      if out { join_by_link(r, opened, attempt) } else { not_in_now(r, opened, why_held(r)) }
+    })
+  }
   let keys = match core_err(link_core::derive_join_link_keys(opened.secret)) {
     Ok(k) => k
     Err(e) => {
@@ -4182,6 +4248,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
           ch.current_epoch = rs.current_epoch
         }
         ch.from_start = reads_from_start(rs)
+        let _ = status_of_those_left(r, ch, rs)
         // Take peer identity & name strictly from verified signed roster (`MemberJoin`);
         // only UI badge `peer_account_type` comes from `members_meta`.
         let (signed_uid, signed_root, signed_name, peer_joined) = signed_peer_info_from_roster(rs, entries_json, my_root)
@@ -4592,6 +4659,7 @@ fn process_envelope_tail(
         client_msg_id: cmid,
         msg_hash_b64: "",
         is_unread: true,
+        alone: false,
         rest: [],
       }
       let next_changed = changed || doubt_order || !r.state.has_msg(cid, seq, "")
@@ -4616,9 +4684,10 @@ fn process_envelope_tail(
       }
       let mhash = sha256_bytes(pt_out)
       let decoded = link_core::decode_structured_message(inner.body_json)
+      let body = said_to_all(inner.body_json, decoded)
       let people = build_room_people(rs, my_root, r.state.display_name, ch.peer_user_id, ch.peer_name)
       let ais = build_room_ais(rs, people, my_root)
-      let sm = if sig_ok {
+      let read = if sig_ok {
         let attr = resolve_msg_attribution(inner, ais, people, my_root, decoded.agent_label.unwrap_or(""))
         let sname = if attr.from_me { r.state.display_name } else if attr.owner_known { attr.owner_name } else { "" }
         StoredMsg::{
@@ -4633,11 +4702,12 @@ fn process_envelope_tail(
           owner_known: attr.owner_known,
           owner_name: attr.owner_name,
           agent_label: attr.ai_label,
-          body: inner.body_json,
+          body,
           sent_at_ms: inner.created_at_ms,
           client_msg_id: cmid,
           msg_hash_b64: b64u(mhash),
           is_unread: false,
+          alone: false,
           rest: [],
         }
       } else {
@@ -4655,17 +4725,33 @@ fn process_envelope_tail(
           owner_known: false,
           owner_name: "",
           agent_label: "",
-          body: inner.body_json,
+          body,
           sent_at_ms: 0L,
           client_msg_id: cmid,
           msg_hash_b64: b64u(mhash),
           is_unread: false,
+          alone: false,
           rest: [],
         }
       }
-      // (it says nothing to all of the chat: there is no message to show, only one to have read)
-      let unsaid = sig_ok && decoded.is_aside_alone()
-      let next_changed = changed || doubt_order || unsaid || !r.state.has_msg(cid, seq, "")
+      // (`unsaid`: there is no message to show, only one to have read)
+      let (sm, told, unsaid) = heard_here(r.state, read, decoded, sure=sig_ok)
+      let mut asks = false
+      match told {
+        Some(status) => if ch.take_status(status, doubt=doubt_order) {
+          // (the list may have moved on since this was asked for)
+          ch.statuses = statuses_left(ch.statuses, find_verified_roster(r, cid).unwrap_or(rs).agents, web_wall_ms())
+          for s in ch.statuses { if s.by == status.by && s.waiting.length() > 0 { asks = true } }
+          say_status(r, ch)
+        }
+        None => ()
+      }
+      // (`read` has no speaker where its signature is not right)
+      if ch.hears_who_answers_alone(read, decoded) {
+        let now_rs = find_verified_roster(r, cid).unwrap_or(rs)
+        tell_takes_asides(r, ch, now_rs, ais_of(r, ch, now_rs))
+      }
+      let next_changed = changed || doubt_order || unsaid || told is Some(_) || !r.state.has_msg(cid, seq, "")
       if !unsaid {
         r.state.upsert_msg(sm)
         moves_changes(r, ch, sm)
@@ -4701,12 +4787,13 @@ fn process_envelope_tail(
       ch.last_msg_hash_b64 = b64u(mhash)
       if !unsaid {
         emit_stored_msg(r, sm)
-        if ch.task == "" && sm.from_me {
+        if ch.task == "" && sm.from_me && !sm.alone {
           tell_task(r, ch)
         }
-        if is_news(sm) {
-          web_op("news", "")
-        }
+      }
+      let news = if unsaid { asks } else { is_news(sm) }
+      if news {
+        web_op("news", "")
       }
       process_envelope_tail(r, cid, ch, rs, tail, idx + 1, failed_key_eps, roster_refetched_once, next_changed || unsent_removed, on_done)
     }
@@ -5087,9 +5174,11 @@ fn commit_roster_change(
           ch.set_epoch_key(next_rs.current_epoch, b64u(new_k_epoch))
           wipe(new_k_epoch)
         }
+        let _ = status_of_those_left(r, ch, next_rs)
         r.state.upsert_channel(ch)
         save_state(r)
         tell_changes(r, ch)
+        tell_takes_asides(r, ch, next_rs, ais_of(r, ch, next_rs))
         on_ok(next_rs)
       }
       let handle_resp = fn(st : Int, resp : String, is_withdraw : Bool, fallback_append : Bool, lid_for_fallback : String) -> Unit {
@@ -5481,7 +5570,7 @@ fn post_sealed_unsent(
   body_json : String,
   is_replay_of_sealed : Bool,
 ) -> Unit {
-  match r.state.find_unsent(cid, req_id) {
+  let alone = match r.state.find_unsent(cid, req_id) {
     Some(u) => {
       u.may_be_there = true
       u.state_wire = if by_itself && is_replay_of_sealed { "unsure" } else { "sending" }
@@ -5498,6 +5587,7 @@ fn post_sealed_unsent(
       r.state.upsert_unsent(u)
       save_state(r)
       emit_unsent_messages(r)
+      u.alone
     }
     None => {
       finish_send_drain_step(r, false)
@@ -5555,6 +5645,7 @@ fn post_sealed_unsent(
         client_msg_id,
         msg_hash_b64,
         is_unread: false,
+        alone,
         rest: [],
       }
       r.state.remove_unsent(cid, req_id)
@@ -5870,16 +5961,30 @@ fn rotate_expired_agents_seq(
   }, on_err)
 }
 
-/// A message of mine as it is sealed, with what I go by now: the signed list keeps the name of the day I came in, and the
-/// card of a link the one of the day it was made.
-fn my_words_json(r : WebRuntime, text : String) -> String {
-  link_core::encode_structured_message(link_core::StructuredMessage::{
+/// What I say, with what I go by now: the signed list keeps the name of the day I came in, and the card of a link the one
+/// of the day it was made.
+fn my_words(r : WebRuntime, text : String) -> link_core::StructuredMessage {
+  link_core::StructuredMessage::{
     kind: link_core::MessageKind::Message,
     text,
     agent_label: None,
     person_name: Some(link_core::clean_join_text(r.state.display_name)),
     aside: None,
-  })
+    answers_alone: false,
+  }
+}
+
+/// The same for those of `ids` alone that are still in the chat, as it is sealed (`words_alone`).
+fn my_words_alone(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState, text : String, ids : Array[String]) -> Result[String, String] {
+  let devices = match chain_of(r) { Some(chain) => link_core::devices_for_aside(chain); None => [] }
+  let to = told_alone(r.state, ch, rs, ais_of(r, ch, rs), ids, devices, web_wall_ms())
+  if to.length() == 0 {
+    return Err("none of them is there")
+  }
+  let random = web_random_bytes(link_core::aside_random_len(to.length()))?
+  let words = words_alone(r.state, ch.channel_id, my_words(r, text), to, random)
+  wipe(random)
+  words
 }
 
 fn seal_and_post_unsent(
@@ -5944,6 +6049,14 @@ fn seal_and_post_unsent(
     Some(c) => c
     None => {
       mark_hard_fail(link_ui::Why::Again, link_ui::Notice::NotSent(link_ui::Why::Again))
+      return ()
+    }
+  }
+  // (nothing is sealed for all to read that may have been meant for my AIs alone)
+  let unsent = match r.state.find_unsent(cid, req_id) {
+    Some(u) => u
+    None => {
+      finish_send_drain_step(r, false)
       return ()
     }
   }
@@ -6079,7 +6192,15 @@ fn seal_and_post_unsent(
   } else {
     zeros(32)
   }
-  let body_json = my_words_json(r, text)
+  let body_json = link_core::encode_structured_message(my_words(r, text))
+  let sealed_json = if !unsent.alone { Ok(body_json) } else { my_words_alone(r, ch, rs, text, unsent.alone_to) }
+  let sealed_json = match sealed_json {
+    Ok(s) => s
+    Err(_) => {
+      mark_hard_fail(link_ui::Why::Again, link_ui::Notice::NotSent(link_ui::Why::Again))
+      return ()
+    }
+  }
   let next_sender_seq = ch.sender_seq + 1L
   let inner = link_core::EnvelopeInner::{
     proto_v: link_core::proto_version,
@@ -6094,7 +6215,7 @@ fn seal_and_post_unsent(
     sender_seq: next_sender_seq,
     client_msg_id,
     msg_type: link_core::MsgType::Text,
-    body_json,
+    body_json: sealed_json,
     created_at_ms: now_ms,
     sig: zeros(64),
   }
@@ -6180,14 +6301,15 @@ fn process_one_unsent(
         return ()
       }
       // (what was sealed with another key than the chat has now is sealed anew: the one before may be known to a device that was
-      // put out since. So may this one be, as long as one is about to be, or the chat is not mended)
-      let same_key = r.state.find_channel(cid) is Some(ch) && ch.current_epoch == cur.sealed_epoch_id
+      // put out since. So may this one be, as long as one is about to be, or the chat is not mended. What is for my AIs alone
+      // always is: for those of them, and of my devices, that are there by now)
+      let same_key = !cur.alone && r.state.find_channel(cid) is Some(ch) && ch.current_epoch == cur.sealed_epoch_id
       if cur.has_sealed() && same_key && goes_now(r).length() == 0 && !holds_back(r, cid) {
         post_sealed_unsent(
           r, cid, req_id, by_itself, retries_left,
           cur.sealed_epoch_id, cur.sealed_roster_seq, cur.sealed_tail_seq,
           cur.sealed_sender_tag, cur.client_msg_id, cur.sealed_nonce_b64, cur.sealed_ct_b64,
-          cur.sealed_msg_hash_b64, cur.sealed_sender_seq, cur.sealed_at_ms, my_words_json(r, cur.body), true,
+          cur.sealed_msg_hash_b64, cur.sealed_sender_seq, cur.sealed_at_ms, link_core::encode_structured_message(my_words(r, cur.body)), true,
         )
         return ()
       }
@@ -6198,7 +6320,12 @@ fn process_one_unsent(
   seal_and_post_unsent(r, cid, req_id, u.body, u.client_msg_id, by_itself, retries_left, false)
 }
 
-fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String) -> Unit {
+/// `alone`: for my AIs alone, as the page was told last which of them can be told so (`Ev::TakesAsides`). It is for those,
+/// whoever comes in till it is out, and for those shown then where the person sends it once more (`is_for_those_now`).
+fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String, alone~ : Bool = false) -> Unit {
+  // (kept as it is sealed: `words_alone`)
+  let text = if alone { link_core::clean_message_text(text) } else { text }
+  let alone_to = if alone { r.takes_asides.get(cid).unwrap_or([]) } else { [] }
   if text.trim().to_string() == "" || cid == "" || req_id == "" {
     (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::NotSent(link_ui::Why::Again)))
     return ()
@@ -6209,10 +6336,11 @@ fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String)
   }
   match r.state.find_unsent(cid, req_id) {
     Some(existing) => {
-      if existing.body != text {
+      if existing.body != text || existing.alone != alone {
         (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, link_ui::Notice::NotSent(link_ui::Why::Again)))
         return ()
       }
+      existing.is_for_those_now(alone_to)
       if existing.state_wire != "waits_for_peer" || takes_words_now(r, cid) {
         mark_manual_send(r, cid, req_id)
         kick_send_drain(r)
@@ -6231,7 +6359,7 @@ fn do_send_message(r : WebRuntime, cid : String, req_id : String, text : String)
   let waits_peer = !takes_words_now(r, cid)
   let init_state = if waits_peer { "waits_for_peer" } else { "sending" }
   let init_why = if waits_peer { "peer" } else { "" }
-  r.state.upsert_unsent(StoredUnsent::new(cid, req_id, text, client_msg_id, web_wall_ms(), init_state, init_why))
+  r.state.upsert_unsent(StoredUnsent::{ ..StoredUnsent::new(cid, req_id, text, client_msg_id, web_wall_ms(), init_state, init_why), alone, alone_to })
   save_state(r)
   emit_unsent_messages(r)
   if !waits_peer {
@@ -6489,7 +6617,10 @@ fn handle_bridge_message(json_msg : String) -> Unit {
 
 /// One of the clocks of `r` (`clock_op`).
 fn clock_rang(r : WebRuntime, kind : String) -> Unit {
-  if kind == "ws_retry" || kind == "ws_ping_tick" { tell_time(r.page) }
+  if kind == "ws_retry" || kind == "ws_ping_tick" {
+    tell_time(r.page)
+    ais_run_out(r)
+  }
   if kind == "send_retry" { return kick_send_drain(r) }
   if r.page.tab_locked || r.page.store_corrupt { return () }
   if kind == "ws_retry" {
@@ -6646,6 +6777,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
     link_ui::Cmd::GaveOut(what) => gave_out(r, what)
     link_ui::Cmd::ChatUp(cid) => chat_is_up(cid)
     link_ui::Cmd::SendMessage(cid, req_id, body) => do_send_message(r, cid, req_id, body)
+    link_ui::Cmd::TellMyAi(cid, req_id, body) => do_send_message(r, cid, req_id, body, alone=true)
     link_ui::Cmd::SendAgain(cid, req_id) => {
       match r.state.find_unsent(cid, req_id) {
         Some(u) => {
@@ -6655,6 +6787,7 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
           u.at_ms = web_wall_ms()
           u.state_wire = "sending"
           u.why_code = ""
+          u.is_for_those_now(r.takes_asides.get(cid).unwrap_or([]))
           r.state.upsert_unsent(u)
           save_state(r)
           emit_unsent_messages(r)
@@ -6858,6 +6991,7 @@ fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
     chain_told_seq: -1L,
     mending: [],
     mend_tried: [],
+    takes_asides: Map::new(),
     untold: [],
     told_changes: Map::new(),
     changes_by: Map::new(),
