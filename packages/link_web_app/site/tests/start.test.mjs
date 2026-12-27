@@ -73,6 +73,31 @@ test("the first example shows two AIs and one aside without starting a chat", as
   }
 });
 
+test("the first example and its controls stay reachable in a short window at double size", async t => {
+  const { open, read, frame, cdp } = await browser(t);
+  await open(320);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 3 });
+  await read(`(async () => {
+    document.documentElement.style.fontSize = "32px";
+    const { mountChat } = await import("/chat.mjs");
+    const chat = mountChat({ root: document.getElementById("app"), composer: document.getElementById("ime"),
+      lang: "zh", copy: async () => true, send: () => true });
+    chat.receive({ t: "Pair", a: ["Off"] });
+    chat.ready();
+  })()`);
+  await frame();
+  assert.deepEqual(await read(`(() => {
+    function misses(node) {
+      node.scrollIntoView({ block: "center" });
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return !node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    }
+    return [...document.querySelectorAll("#brand, #invite, #intro small, #intro p, #intro .msg-bubble, #copy-ai, #ime, #pair-start")]
+      .filter(misses).map(node => node.id || node.dataset.word || node.className);
+  })()`), []);
+});
+
 test("a first visit can show the example before the chat core asks for storage", { timeout: 30000 }, async t => {
   const { open, read } = await browser(t);
   await open(390);

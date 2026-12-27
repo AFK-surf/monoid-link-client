@@ -61,7 +61,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   pairStart.textContent = phone ? w.fromComputer : w.fromPhone;
   pairStart.onclick = startPair;
   for (const node of root.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
-  ai.dataset.caption = w.copyAI;
+  // Size the mobile button for its two visible captions, including after a retry.
+  ai.dataset.caption = w.ai;
+  ai.dataset.again = w.aiAgain;
   const aside = intro.querySelector("aside");
   aside.setAttribute("aria-label", w.me);
   aside.append(speechBubble(w.aside));
