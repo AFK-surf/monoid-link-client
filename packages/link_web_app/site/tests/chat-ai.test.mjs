@@ -464,6 +464,35 @@ test("the web editor stays shared while private messages from another device sta
   }
 });
 
+test("retrying a private message on the web keeps the original request separate from the shared draft", async t => {
+  const { read, run, commands, emit, mount, resume, tap, type } = await chat(t);
+  const retry = ".msg-actions button:last-child";
+  for (const width of [390, 1280]) {
+    await mount({ width });
+    await resume();
+    await emit("HydrateLink", myAI);
+    await emit("HydrateLink", { ...myAI, link_id: "B", agent_label: "Other" });
+    await emit("TakesAsides", "old", ["L"]);
+    await emit("UnsentMessages", [{ channel_id: "old", req_id: "private", shown_body: "Only for my AI",
+      alone: true, at_ms: "500", state: { t: "NotSent", text: "offline" }, can_retry: true, can_discard: true }]);
+    assert.match(await read('document.querySelector("#messages").innerText'), /只有你的 AI 看得到/);
+    await tap("#ime");
+    await type("Tuesday");
+    await run('editor.setSelectionRange(1, 4, "backward")');
+    await tap(retry, () => emit("TakesAsides", "old", ["B"]), null, width === 390);
+    assert.deepEqual(await commands("SendAgain"), []);
+    await emit("TakesAsides", "old", []);
+    assert(await read('document.querySelector(".msg-actions button:last-child").disabled'));
+    await emit("TakesAsides", "old", ["L"]);
+    await tap(retry);
+    assert.deepEqual(await commands("SendAgain"), [["old", "private"]]);
+    assert.deepEqual(await read("[editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection]"),
+      ["Tuesday", 1, 4, "backward"]);
+    assert.deepEqual(await commands("SendMessage"), []);
+    assert.deepEqual(await commands("TellMyAi"), []);
+  }
+});
+
 test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
   const { read, run, commands, frame, emit, event, mount, resume, tap, enter, type, visible, cdp } =
     await chat(t, { privateComposer: true });
