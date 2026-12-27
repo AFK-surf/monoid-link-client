@@ -49,7 +49,7 @@ pub struct WebPage {
   /// What the page was told last (`Ev::KeptElsewhere`).
   mut elsewhere : Bool
   /// They said that this device is to be cleared, and were told then that their chats stay on another one: what they said yes
-  /// to. That holds however often they try it again, till they are told something else.
+  /// to (`Cmd::ClearLocalChats`).
   mut cleared_as_elsewhere : Bool
   /// What the page was given to let an AI of mine or somebody else in, as long as it is of use (`given.pion`). In memory alone.
   mut promised : Array[Promised]
@@ -200,7 +200,7 @@ fn self_for(page : WebPage, cmd : link_ui::Cmd) -> WebRuntime {
     link_ui::Cmd::GoOn(cid) | link_ui::Cmd::LeaveChat(cid) => cid
     link_ui::Cmd::RemovePerson(cid, _) | link_ui::Cmd::DisconnectLink(cid, _) | link_ui::Cmd::SendAgain(cid, _) |
     link_ui::Cmd::DiscardPendingSend(cid, _) => cid
-    link_ui::Cmd::SendMessage(cid, _, _) | link_ui::Cmd::TellMyAi(cid, _, _) => cid
+    link_ui::Cmd::SendMessage(cid, _, _) | link_ui::Cmd::TellMyAi(cid, _, _, _) => cid
     _ => ""
   }
   page.self_in(cid).unwrap_or(page.first())
@@ -486,7 +486,7 @@ fn moved_in(page : WebPage, kept : Bool) -> Unit {
   let waiting = page.pending_boot_cmds.copy()
   page.pending_boot_cmds.clear()
   for cmd in waiting {
-    if cmd is link_ui::Cmd::ClearLocalChats(_) {
+    if cmd is link_ui::Cmd::ClearLocalChats(_, _) {
       (page.emit)(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsNotListed(link_ui::Why::Again)))
     } else {
       handle_cmd(page, cmd)
@@ -624,39 +624,44 @@ fn all_wiped(page : WebPage) -> Unit {
   }
 }
 
-/// Leaves the chats, and wipes this device after that: nothing is wiped while one of them could not be left. Where a person
-/// has other devices, their chats go on on those: it is this device that is taken off them.
-fn clear_everybody(page : WebPage) -> Unit {
+/// Leaves the chats, and wipes this device after that: nothing is wiped while one of them could not be left, unless it is to be
+/// by `force`. Where a person has other devices, their chats go on on those: it is this device that is taken off them.
+/// `elsewhere`: that is what they were told as they said yes to it, and where it is not so any more nothing is wiped at all.
+fn clear_everybody(page : WebPage, force : Bool, elsewhere : Bool) -> Unit {
   if page.active_clear_in_flight { return () }
+  page.cleared_as_elsewhere = elsewhere
+  let only_here = only_here_by_now(page)
+  if force && !only_here { return clear_state_and_reset(page) }
   // (nobody comes to be here from now on, nor is anybody put into an account because of what ends here. While the chats go over
   // it is not asked for: `Cmd::ClearLocalChats`)
   no_sign_in(page)
   drops_begun(page, all=true)
   match page.pair { Some(p) => p.stop(); None => () }
   page.active_clear_in_flight = true
-  page.cleared_as_elsewhere = page.cleared_as_elsewhere || page.elsewhere
-  if only_here_by_now(page) { return clear_failed(page, link_ui::Notice::ClearChatsOnlyHere) }
+  if only_here { return clear_failed(page, link_ui::Notice::ClearChatsOnlyHere) }
   leave_as(page, 0, 0, link_ui::Why::Again, [])
 }
 
 /// It is not cleared, for `why`. Or for another reason that comes first: what they said yes to is not what would become of
-/// their chats by now. To try it again is to say yes to that.
+/// their chats by now.
 fn clear_failed(page : WebPage, why : link_ui::Notice) -> Unit {
   page.active_clear_in_flight = false
   // (whoever was about to sign in is not any more)
   tell_sign_in(page)
-  if only_here_by_now(page) {
-    page.cleared_as_elsewhere = false
-    return (page.emit)(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsOnlyHere))
-  }
-  (page.emit)(link_ui::Ev::ClearChatsFailed(why))
+  (page.emit)(link_ui::Ev::ClearChatsFailed(if only_here_by_now(page) { link_ui::Notice::ClearChatsOnlyHere } else { why }))
 }
 
-/// They were told that their chats stay on another device when they said that this one is to be cleared, and that is not so any
-/// more.
+/// They were told that their chats stay on another device when they said that this one is to be cleared, and there are some that
+/// do not. (Once nothing is left here but what could not be wiped, there are none.)
 fn only_here_by_now(page : WebPage) -> Bool {
   tell_kept_elsewhere(page)
-  page.cleared_as_elsewhere && !page.elsewhere
+  page.cleared_as_elsewhere && has_only_here(page)
+}
+
+/// Whether there are chats here that are on no other device of theirs.
+fn has_only_here(page : WebPage) -> Bool {
+  for r in page.selves { if r.state.channels.length() > 0 && !is_elsewhere(r) { return true } }
+  false
 }
 
 /// Leaves the chats of the one of them that is `i`th, and then of those after it. `failed`: so many could not be left, the
@@ -702,11 +707,12 @@ fn leave_as(page : WebPage, i : Int, failed : Int, why : link_ui::Why, stay : Ar
       match now {
         Ok(_) => if has_nothing_to_leave(r) {
           leave_as(page, i + 1, failed, why, stay)
+        } else if only_here_by_now(page) {
+          // (they may have another device all the same, which never said that it has the chats)
+          clear_failed(page, link_ui::Notice::ClearChatsOnlyHere)
         } else if has_other_devices(r) {
           stay.push(r.at)
           leave_as(page, i + 1, failed, why, stay)
-        } else if only_here_by_now(page) {
-          clear_failed(page, link_ui::Notice::ClearChatsOnlyHere)
         } else {
           list_and_leave()
         }
@@ -758,12 +764,8 @@ fn is_elsewhere(r : WebRuntime) -> Bool {
 /// which devices those are.
 fn tell_kept_elsewhere(page : WebPage) -> Unit {
   let mut chats = 0
-  let mut only_here = false
-  for r in page.selves {
-    chats = chats + r.state.channels.length()
-    if !only_here && r.state.channels.length() > 0 && !is_elsewhere(r) { only_here = true }
-  }
-  let now = chats > 0 && !only_here
+  for r in page.selves { chats = chats + r.state.channels.length() }
+  let now = chats > 0 && !has_only_here(page)
   if now != page.elsewhere {
     page.elsewhere = now
     (page.emit)(link_ui::Ev::KeptElsewhere(now))
@@ -888,12 +890,13 @@ fn put_out_due(r : WebRuntime) -> Unit {
 }
 
 /// The device `device_id` is none of this person any more. `then` is told what the server said to it, which may be that it
-/// was so already. The last one there is does not take itself off: nobody would be left to leave their chats.
+/// was so already. The last one there is does not take itself off: nobody would be left to leave their chats. Nor does this
+/// one where their chats were to be on another, and are not by now (`only_here_by_now`).
 fn put_out_device(r : WebRuntime, device_id : String, then : (Int, String) -> Unit, tries~ : Int = 0) -> Unit {
   read_own_chain(r, fn(now : Result[link_core::PersonChainState, (Int, String)]) -> Unit {
     let chain = match now { Ok(c) => c; Err((st, body)) => return then(st, body) }
     if !is_device_active_on_chain(chain, device_id) { return then(200, "") }
-    if device_id == r.state.device_id && !has_multiple_active_devices(chain) { return then(409, "") }
+    if device_id == r.state.device_id && (!has_multiple_active_devices(chain) || only_here_by_now(r.page)) { return then(409, "") }
     match device_revoke_body(r.state, chain, device_id, r.page.randoms(), r.page.now()) {
       Ok(entry) => api_request(r, "POST", "/api/v1/me/keychain/entries", entry, true, true, fn(st : Int, body : String) -> Unit {
         // (another device of theirs was quicker, or the answer got lost: the chain says what came of it)
