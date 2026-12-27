@@ -79,7 +79,7 @@ test("a private send keeps its label and opens in place while sending", async t 
   assert.equal((await speech(mark))[1], "发送中");
   assert.equal((await speech(side + " .msg-jump"))[1], "发送中");
   await run('document.querySelector(".msg-sending").getAnimations().forEach(a => a.finish())');
-  assert.match(await read('document.querySelector(".msg-mark").innerText'), /私下[\s\S]*发送中/);
+  assert.match(await read('document.querySelector(".msg-mark").innerText'), /我\s+私下[\s\S]*发送中/);
   await tap(mark);
   await frame();
   assert.equal(await read('document.querySelector(".msg-center .msg-picked .msg-bubble").innerText'), shown_body);

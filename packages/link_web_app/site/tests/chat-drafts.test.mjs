@@ -1329,12 +1329,12 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     assert.equal((await speech(".member"))[0], "Lin 的 AI Codex");
     await tap(".member");
     await rename("Ada");
-    assert.equal(await title(), "Ada 的 AI · Codex");
+    assert.equal(await title(), "Ada 的 AI（Codex）");
     assert.equal(await read('document.querySelector("#dialog-body .danger").textContent'), "移出 Ada 的 AI");
     await tap("#dialog-body .danger");
     await tap(".choices .danger", () => rename("Lin"));
     assert.deepEqual(await commands("DisconnectLink"), []);
-    assert.equal(await read('document.querySelector("#dialog-body strong").textContent'), "Lin 的 AI · Codex");
+    assert.equal(await read('document.querySelector("#dialog-body strong").textContent'), "Lin 的 AI（Codex）");
     assert.equal(await read("document.activeElement.textContent"), "取消");
     await tap(".choices .danger");
     assert.deepEqual(await commands("DisconnectLink"), [["old", "R"]]);
@@ -1362,7 +1362,7 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       assert(await read(`document.activeElement.matches("${theirs}")`));
       await tap(theirs);
       await tap("#dialog-body .danger");
-      assert.equal(await read("document.querySelector('#dialog-body strong').textContent"), "Maya 的 AI · Claude");
+      assert.equal(await read("document.querySelector('#dialog-body strong').textContent"), "Maya 的 AI（Claude）");
       assert.equal(await read("document.activeElement.textContent"), "取消");
       await enter();
       assert.deepEqual(await commands("DisconnectLink"), []);
@@ -1375,7 +1375,7 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       await tap(mine);
       assert.equal(await read('document.querySelector("#dialog-body .danger").textContent'), "移出我的 AI");
       await tap("#dialog-body .danger");
-      assert.equal(await read("document.querySelector('#dialog-body strong').textContent"), "我的 AI · Claude");
+      assert.equal(await read("document.querySelector('#dialog-body strong').textContent"), "我的 AI（Claude）");
       await tap(".choices .danger");
       assert.deepEqual(await commands("DisconnectLink"), [["old", "L"]]);
     }

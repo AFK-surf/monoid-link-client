@@ -8,6 +8,12 @@ function el(tag, cls, text) {
   return node;
 }
 
+function privateAuthor(author, visibility) {
+  const line = el("div", "msg-author", author + " ");
+  line.append(el("span", "", visibility));
+  return line;
+}
+
 function button(label, action, cls) {
   const node = el("button", cls, label);
   node.type = "button";
@@ -671,7 +677,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         if (old?.message.summary === m.summary) return old;
         const node = slot(row, "", "msg-summary");
         const { waiting, done, open } = m.summary;
-        node.append(el("div", "msg-author", w.myAI + " · " + w.onlyYou));
+        node.append(privateAuthor(w.myAI, w.onlyYou));
         for (const [title, lines] of [[w.waitsForYou, waiting], [w.done, done], [w.unfinished, open]]) {
           if (!lines.length) continue;
           const list = el("ul");
@@ -717,7 +723,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         node.append(el("time", "", t));
       }
       if (m.agent) {
-        node.append(el("div", "msg-author", m.alone ? author + " · " + w.onlyYou : author));
+        node.append(m.alone ? privateAuthor(author, w.onlyYou) : el("div", "msg-author", author));
         const text = el("div", "msg-body");
         markdown(text, m.shown_body, copyButton);
         node.append(text);
@@ -728,7 +734,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
           const speaker = m.alone ? w.onlyAI : author;
           tag.setAttribute("aria-label", speaker + "  " + m.shown_body);
           tag.setAttribute("aria-expanded", "false");
-          tag.append(glyph("minus"), el("span", "", m.alone ? w.me + " · " + w.asideMark : author));
+          tag.append(glyph("minus"), el("span", "", m.alone ? w.me + " " + w.asideMark : author));
           if (pending) {
             tag.setAttribute("aria-description", w.sending);
             tag.append(el("span", "msg-sending", m.state.text || w.sending));

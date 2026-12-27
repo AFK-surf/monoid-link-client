@@ -244,7 +244,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     assert(!await visible("#more"), "no empty menu");
   });
 
-  await t.test("privacy distinguishes shared messages, private replies and copies on other devices", async () => {
+  await t.test("web privacy explains the shared editor and copies on other devices", async () => {
     for (const safari of [false, true]) {
       await mount({ width: 390, safari });
       await resume();
@@ -257,8 +257,8 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       assert.match(text, /清除浏览器数据.*其他设备/);
       assert.equal(text.includes("七天"), safari);
       assert.match(text, /在这里发的话，双方和加入的 AI 都能看到/);
-      assert.match(text, /对方和对方的 AI 看不到内容/);
-      assert.match(text, /可能知道.*私下/);
+      assert.doesNotMatch(text, /App|私聊|私下/);
+      assert.match(text, /对方的同事也可能看到。\s+服务器看不到消息内容/);
       assert.match(text, /服务器看不到消息内容.*连了几台设备.*什么时候连的/);
     }
   });
@@ -453,6 +453,7 @@ test("the web editor stays shared while private messages from another device sta
       note: { t: "Said", a: [] }, author: "我的 AI", shown_body: "Only for Lin", sent_at_ms: "500",
     }] });
     await run('document.querySelector("#audience").click()');
+    assert.match(await read('document.querySelector(".msg-private .msg-author").innerText'), /^我的 AI\s+仅你可见$/);
     assert.match(await read('document.querySelector("#messages").innerText'), /仅你可见[\s\S]*Only for Lin/);
     assert.deepEqual(await read("[editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection, editor.placeholder]"),
       ["Tuesday", 1, 4, "backward", "双方都能看到"]);
@@ -1027,6 +1028,8 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
     const summary = await read('document.querySelector("#rooms").innerText');
     assert.doesNotMatch(summary, /private|time\?/);
     assert.match(summary, /shared first/);
+    assert.match(summary, /等你定\s+shared first/);
+    assert.match(transcript, /我的 AI\s+仅你可见/);
   });
 });
 
