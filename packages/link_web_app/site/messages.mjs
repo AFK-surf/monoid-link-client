@@ -236,7 +236,7 @@ class Lane {
     }
   }
 
-  paint({ target, clear = 28, follow } = {}) {
+  paint({ target, clear = 28, follow, inviting } = {}) {
     const h = this.view.clientHeight;
     if (!h) {
       this.spring = null;
@@ -279,8 +279,17 @@ class Lane {
       if (node) inset = parseFloat(getComputedStyle(node).paddingTop);
     } while (this.height(start) > position() ||
       (end < this.rows.length && this.height(end) < position() + h));
-    this.before.style.height = this.height(start) + "px";
     this.extent = this.height();
+    // Keep an opening sentence next to the invitation. When the controls
+    // leave, use their space for the next replies without moving that sentence.
+    let lead = this.height(start);
+    if ((inviting || this.firstY != null) && this.rows.length && this.extent < h) {
+      const { top, height } = this.view.getBoundingClientRect();
+      const room = height - this.extent;
+      lead = Math.max(0, inviting ? room : Math.min(room, this.firstY - top));
+      this.firstY = top + lead;
+    } else this.firstY = null;
+    this.before.style.height = lead + "px";
     this.after.style.height = this.extent - this.height(end) + "px";
     let top = position();
     // Browser scroll positions can round past the fractional last row.
@@ -986,7 +995,9 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const nextWide = !!state.split && width >= 1000 && !phone;
       if (dirty || nextWide !== wide) project(nextWide);
       dirty = false;
-      main.paint({ target, clear: phone ? 16 : 28 });
+      // When human messages move to the sides, all lanes start together.
+      if (split) main.firstY = null;
+      main.paint({ target, clear: phone ? 16 : 28, inviting: state.inviting && !hasAI && !state.status });
       arrivals.clear();
       if (main.spring) schedule();
       target = null;
@@ -1000,7 +1011,15 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
 
     return {
       id, latest, people,
-      show(next) { state = next; dirty = true; schedule(); },
+      show(next) {
+        // The real room replaces the provisional one in draw(). Fill the
+        // new board in that frame so the first bubble never disappears.
+        const first = !state;
+        state = next;
+        dirty = true;
+        if (first) paint();
+        else schedule();
+      },
       close() {
         clearTimeout(tap);
         if (dialog?.open) dialog.close();

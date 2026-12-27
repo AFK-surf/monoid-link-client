@@ -111,7 +111,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const note = byId("chat-note");
     state.arrival = arrival;
     setText(note, text);
-    note.hidden = !text || (receipt && (!mobile.matches || root.classList.contains("front")));
+    // Show the copy receipt in the same frame that takes down the hint.
+    note.hidden = !text || receipt;
     if (receipt !== state.receipt) {
       state.receipt = receipt;
       schedule();
@@ -727,6 +728,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (pane.hidden) messages.hide();
     else messages.show({ id: state.enter ? "joining" : r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
       me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
+      inviting: open && !state.enter && waiting(r) && !links.length && !coming,
       hasAgents: !!links.length, canTell: !!name, status: r.folded ? r.status : question(r),
       working: signals.size && !disconnected() ? [...theirs, ...mine].filter(l => signals.has(l.link_id))
         .map(link => ({ link, author: agentName(link) })) : [] });
@@ -742,7 +744,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const inline = !mobile.matches && !waiting(r);
     const home = root.classList.contains("front");
     const receipt = (home || !mobile.matches) && waiting(r) && state.receipt;
-    if (state.receipt) byId("chat-note").hidden = home || !mobile.matches;
+    if (state.receipt) byId("chat-note").hidden = !waiting(r) || home || !mobile.matches;
     invite.hidden = !waiting(r) || !open;
     // A room can arrive between pointerdown and click. Keep the same text
     // and the same rightmost button until we actually finish copying.
@@ -797,7 +799,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       ? named(w.peerWarning, peerName(r, w)) : r.doubt?.order ? w.orderWarning : "";
     // The invitation is made before the first send. Dropping a failed send does not change its preview.
     const preview = waiting(r) ? r.task : "";
-    const guide = !r.alone && !hasAgents && waiting(r) && (r.unsent.length || r.visibleCount)
+    // On a phone the copy confirmation takes the place of the hint.
+    const guide = !r.alone && !hasAgents && waiting(r) && !(state.receipt && mobile.matches) && (r.unsent.length || r.visibleCount)
       ? r.words?.copied ? w.pasteShort : r.words || preview ? "" : w.later : "";
     const text = ended(r) ? r.channel.over.text || w.ended : r.undone?.text || (r.out && w.outOfReach) || warning
       || (waiting(r) && r.linkError) || (reconnecting && w.reconnecting) || (away && w.away)

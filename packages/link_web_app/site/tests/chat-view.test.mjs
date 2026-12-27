@@ -572,7 +572,7 @@ test("a short phone at double text size keeps the first message and the editor i
 });
 
 test("native chat: editor layout", { timeout: 60000 }, async t => {
-  const { read, frame, tap, key, type, cdp, commands, known, firstMessage } = await chat(t);
+  const { read, frame, tap, key, type, cdp, commands, known, firstMessage, emit, say, mount, run, enter, deliverFirst } = await chat(t);
 
   // Record the rendered surface, native text line and hit areas on each frame.
   async function track(act, duration = 0) {
@@ -602,6 +602,73 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
   }
 
   const join = () => track({ t: "HydrateChannel", a: [channel("old", "peer")] });
+  await t.test("the handoff to the new room keeps the first bubble visible through copying", async () => {
+    await mount({ width: 390, lang: "zh" });
+    await run("chat.ready()");
+    await type("first");
+    await enter();
+    await frame();
+    // Observe the board replacement and both messages below it, including
+    // the frame before the scheduled repaint of the conversation.
+    await run(`
+      window.checks = [];
+      window.checkFirst = () => {
+        const get = s => document.querySelector(s);
+        const first = get(".msg-center .msg-bubble")?.getBoundingClientRect();
+        checks.push({
+          text: get(".msg-center .msg-words")?.textContent,
+          arrow: !!get(".msg-center > .msg-icon")?.offsetHeight,
+          stacked: !!(get("#chat-note").offsetHeight && get("#chat-help").offsetHeight),
+          clipped: first?.bottom > get("#messages").getBoundingClientRect().bottom + 1,
+        });
+      };
+      checkFirst();
+      window.watcher = new MutationObserver(checkFirst);
+      watcher.observe(document.getElementById("messages"), {childList: true});
+      watcher.observe(document.getElementById("chat-note"), {attributes: true});
+    `);
+    const [[, request]] = await commands("StartChatLinkOnly");
+    await deliverFirst(request, "first");
+    await tap("#invite");
+    await frame();
+    const records = await read("(checkFirst(), watcher.disconnect(), checks)");
+    assert(records.length >= 4);
+    assert.deepEqual(records.filter(r => r.text !== "first" || r.arrow || r.stacked || r.clipped), []);
+    assert(await read('document.getElementById("chat-note").offsetHeight > 0'));
+  });
+
+  await t.test("the first sentence sits just above the next step and stays put as the other person joins", async () => {
+    for (const [width, height] of [[390, 844], [1280, 820], [1920, 1080]]) {
+      await firstMessage(width, "zh");
+      await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 3 });
+      await frame();
+      const gap = await read(`(() => {
+        const box = s => document.querySelector(s).getBoundingClientRect();
+        return box("#chat-help").top - box(".msg-center .msg-bubble").bottom;
+      })()`);
+      assert(gap >= 12 && gap <= 64, `${width} leaves ${gap}px after the first sentence`);
+      const top = () => read('document.querySelector(".msg-center .msg-words").getBoundingClientRect().top');
+      const first = await top();
+      await tap("#invite");
+      await frame();
+      assert.equal(await top(), first, `${width} the confirmation leaves the message in place`);
+      assert(await read('copied.length === 1'));
+      const frames = await join();
+      assert(frames.every(r => r.y === frames[0].y), `${width} moves the sentence when the invitation leaves`);
+      assert(await read('!document.getElementById("chat-note").offsetHeight'), `${width} still asks to share after joining`);
+      if (width >= 1000) {
+        await emit("HydrateLink", myAI);
+        await say("2", 1, true);
+        await frame();
+        const distance = await read(`(() => {
+          const top = s => document.querySelector(s).getBoundingClientRect().top;
+          return Math.abs(top(".msg-center .msg-linked .msg-mark svg") - top(".msg-right .msg-bubble"));
+        })()`);
+        assert(distance < 64, `${width} leaves the marker ${distance}px from its message`);
+      }
+    }
+  });
+
   await t.test("copying the AI instructions twice keeps the first message in place in all five languages", async () => {
     for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
       await firstMessage(1060, lang);
