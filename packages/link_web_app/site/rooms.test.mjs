@@ -7,6 +7,23 @@ const line = (seq, shown_body, changes) => ({
   seq: String(seq), row: "0", note: { t: "Said" }, shown_body, ...changes,
 });
 
+test("a chat named from the first AI reply shows the introduction or the column names", () => {
+  const r = room("table");
+  const table = "Period | Diff\n:--- | ---:\nOct | 1,600";
+  const reply = line(1, "Two refunds.\n\n" + table, { agent: true });
+  putMessage(r, reply, -1, 0);
+  assert.equal(roomName(r, words), "Two refunds.");
+  assert.equal(reply.shown_body, "Two refunds.\n\n" + table);
+  putMessage(r, { ...reply, shown_body: table }, 0, 0);
+  assert.equal(roomName(r, words), "Period · Diff");
+  putMessage(r, { ...reply, shown_body: "**October**\r\n" + table }, 0, 0);
+  assert.equal(roomName(r, words), "October");
+  putMessage(r, { ...reply, shown_body: "\n```text\n" + table + "\n```" }, 0, 0);
+  assert.equal(roomName(r, words), table);
+  putMessage(r, { ...reply, shown_body: table, agent: false }, 0, 0);
+  assert.equal(roomName(r, words), table);
+});
+
 test("the fold action follows visible replies on both sides, including corrections", () => {
   const r = room("fold");
   putMessage(r, line(1, "first", { agent: true }), -1, 0);

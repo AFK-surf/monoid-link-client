@@ -66,6 +66,28 @@ function alignment(rule) {
   return rule.endsWith(":") ? "right" : "";
 }
 
+// The list shows the lead-in to a table or code block. When the block is
+// the whole reply, use its column names or literal code instead.
+export function replyPreview(text) {
+  if (text.includes("|") || text.includes("```")) {
+    const lines = text.split(/\r\n?|\n/);
+    for (const [i, line] of lines.entries()) {
+      const code = line.startsWith("```");
+      if (!code && !tableRule(line, lines[i + 1])) continue;
+      const lead = lines.slice(0, i).join("\n").trim();
+      if (!lead && code) {
+        let end = i + 1;
+        while (end < lines.length && !lines[end].startsWith("```")) end++;
+        return lines.slice(i + 1, end).join("\n");
+      }
+      text = lead || cells(line).filter(Boolean).join(" · ");
+      break;
+    }
+  }
+  return text.replace(/^(?:#{1,6}|[-+*>])[ \t]+(?=\S)/gm, "").replace(rich, (token, code, bold, italic, label, target) =>
+    code || bold || italic || (label && !token.startsWith("!") && webLink(target) ? label : token));
+}
+
 // Only recognize blocks whose entire structure we can display. Unknown
 // syntax, including raw tags, remains text.
 export function markdown(parent, body, copyButton) {

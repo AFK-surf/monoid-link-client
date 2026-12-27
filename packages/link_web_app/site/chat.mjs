@@ -1,7 +1,7 @@
 import { mountMessages, showAgentName, speechBubble } from "./messages.mjs";
 import { chatWords } from "./chat-words.mjs";
 import { trackClicks } from "./confirmation.mjs";
-import { canFold, ended, liveLinks, peerName, putMessage, room, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
+import { canFold, ended, listText, liveLinks, peerName, putMessage, room, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
 
 function element(tag, text, cls) {
   const node = document.createElement(tag);
@@ -550,7 +550,7 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     split.hidden = mobile.matches || !dual;
     if (canSplit) split.setAttribute("aria-pressed", String(r.sides));
     else split.removeAttribute("aria-pressed");
-    label(split, canSplit ? (r.sides ? w.hideSides : w.showSides) : w.both);
+    setText(split.lastElementChild, canSplit ? (r.sides ? w.hideSides : w.showSides) : w.showBoth);
     const canBrowse = mobile.matches ? r.humans > 0 : dual && !wide.matches;
     if (!canBrowse) state.people?.close();
     showAgents(r, mine, theirs);
@@ -752,14 +752,15 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
         r.row.append(element("span"), dot, activityDot(), element("small"));
       }
       const name = roomName(r, w);
-      const last = r.unsent.at(-1)?.shown_body || r.lastVisible?.shown_body || "";
+      const last = r.unsent.at(-1)?.shown_body || listText(r.lastVisible);
       const hint = ended(r) ? r.channel.over.text || w.ended : last !== name ? last : "";
       r.row.toggleAttribute("aria-current", state.current === r);
       r.row.setAttribute("aria-label", name);
       setText(r.row.firstElementChild, name);
       r.row.children[1].hidden = !online(r);
       r.row.children[2].hidden = !state.activity.has(r.id);
-      setText(r.row.lastElementChild, hint || (waiting(r) ? w.waitPeer : peerName(r, w)));
+      const caption = hint || (waiting(r) ? w.waitPeer : r.task || peerName(r, w));
+      setText(r.row.lastElementChild, caption === name ? "" : caption);
       const at = rows.children[state.removed ? i + 1 : i];
       if (at !== r.row) rows.insertBefore(r.row, at || null);
     }

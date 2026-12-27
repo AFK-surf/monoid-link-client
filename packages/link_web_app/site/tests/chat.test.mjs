@@ -1481,6 +1481,47 @@ test("writing while joining", { timeout: 60000 }, async t => {
   });
 });
 
+test("the desktop header names the available action for human remarks", async t => {
+  const { mount, resume, emit, say, tap, enter, run, read, frame, speech, visible } = await chat(t);
+  const check = async text => {
+    assert.equal(await read('document.querySelector("#split").innerText'), text);
+    assert.deepEqual(await speech("#split"), [text, undefined]);
+  };
+  for (const width of [999, 1000]) {
+    await mount({ width });
+    await resume();
+    await emit("HydrateLink", myAI);
+    await emit("HydrateLink", { ...theirAI, owner: "Maya" });
+    await say("1", 0);
+    await say("2", 1, true);
+    if (width === 999) {
+      await check("查看双方发言");
+      await tap("#split");
+      assert(await visible("#messages dialog[open]"));
+    } else {
+      await check("收起双方发言");
+      await tap("#split");
+      await check("展开双方发言");
+      assert(!await visible(".msg-left .msg-human"));
+      await enter();
+      await frame(); // The transcript paints on the frame after the header changes.
+      await check("收起双方发言");
+      assert(await visible(".msg-left .msg-human"));
+      await run('document.documentElement.style.fontSize = "200%"');
+      assert(await read(`(() => {
+        const owner = document.querySelector("#chat-agents .agent-name span");
+        return owner.clientWidth >= owner.scrollWidth;
+      })()`), "enlarging the text still leaves room for both names");
+      await emit("LinkDisconnected", "old", "R");
+      await emit("LinkDisconnected", "old", "L");
+      assert(await read(`(() => {
+        const r = document.querySelector("#chat-title").getBoundingClientRect();
+        return Math.abs(r.x + r.width / 2 - innerWidth / 2) < 1;
+      })()`), "the person's name stays centered when both AIs leave");
+    }
+  }
+});
+
 test("native chat: AI activity and permissions", { timeout: 60000 }, async t => {
   const { read, frame, tap, type, cdp, enter, key, back, network, commands, visible, run,
     event, emit, say, mount, resume, speech, firstMessage } = await chat(t);
@@ -2382,6 +2423,57 @@ test("live arrivals follow the bottom through editor and viewport changes until 
     await atEnd("requested latest");
   }
 });
+
+test("the chat list previews AI tables without changing the message", async t => {
+  const { mount, resume, emit, event, read, tap } = await chat(t);
+  await mount({ width: 390 });
+  await resume();
+  await tap("#history");
+  const row = () => read('[...document.querySelectorAll("#rooms span, #rooms small")].map(n => n.textContent)');
+  assert.deepEqual(await row(), ["Maya", ""]);
+  await emit("RoomTask", "old", "October");
+  assert.deepEqual(await row(), ["Maya", "October"]);
+  await emit("RoomTask", "old", "");
+  const table = "| Period | Diff |\n| --- | ---: |\n| Oct | 1,600 |";
+  const update = (shown_body, agent = true, previous = 0) => event({
+    t: "HydrateMessage", previous, position: 0,
+    a: [{ channel_id: "old", seq: "1", row: "0", note: { t: "Said" },
+      author: "Maya", agent, shown_body, sent_at_ms: "500" }],
+  });
+  await update("Two refunds.\r\n\r\n" + table, true, -1);
+  assert.deepEqual(await row(), ["Maya", "Two refunds."]);
+  for (const body of ["A | B\nC | D", "  > value", "Use ` here", "![Details](https://example.com)"]) {
+    await update(body);
+    assert.deepEqual(await row(), ["Maya", body]);
+  }
+  for (const [body, hint] of [
+    ["**October**\n" + table, "October"],
+    ["# October\n\n" + table, "October"],
+    ["```md\n**October**\n```", "**October**"],
+    ["Before.\n```\n" + table, "Before."],
+    ["- Two **refunds**", "Two refunds"],
+    ["The total is `120`.", "The total is 120."],
+    ["[Details](https://example.com)", "Details"],
+    ["[Details](bad target)", "[Details](bad target)"],
+    ["| **Period** | Diff |\n| --- | ---: |\n| Oct | 1,600 |", "Period · Diff"],
+  ]) {
+    await update(body);
+    assert.deepEqual(await row(), ["Maya", hint]);
+  }
+  await update(table, false);
+  assert.deepEqual(await row(), ["Maya", table]);
+  await update(table);
+  assert.deepEqual(await row(), ["Maya", "Period · Diff"]);
+  await emit("UnsentMessages", [{ channel_id: "old", req_id: "m", shown_body: "**Friday**",
+    state: { t: "Sending", a: [], text: "" } }]);
+  assert.deepEqual(await row(), ["Maya", "**Friday**"]);
+  await emit("UnsentMessages", []);
+  await emit("HydrateChannel", channel("old"));
+  assert.deepEqual(await row(), ["Period · Diff", "等对方加入"]);
+  await tap("#rooms button");
+  assert.equal(await read('document.querySelector(".msg-table td:last-child").textContent'), "1,600");
+});
+
 
 test("native chat: navigation and reading position", { timeout: 60000 }, async t => {
   const { back, read, frame, tap, commands, visible, run, emit, say, mount, resume, newDraft } = await chat(t);
