@@ -28,7 +28,7 @@ pub struct Place {
 pub enum Aside {
   /// Something came in that they may want to be told of.
   News
-  /// Nothing is done any more: the app may end now. Whether all is kept that was to be, or wiped, if they asked for that.
+  /// Nothing is done any more: the app may end now. Whether all is kept that was to be, and nothing is left of what was to be wiped.
   Over(Bool)
 }
 
@@ -63,8 +63,9 @@ pub fn App::woke(self : App) -> Unit { let _ = self.heard.send(Heard::Woke) }
 pub fn App::leave(self : App) -> Unit { let _ = self.heard.send(Heard::Leave) }
 
 /// Runs it, on this thread, till it is told to leave. `show` is told all that is to be seen, first of all whether what is kept
-/// here can be opened (`Ev::Opens`), and `aside` the rest. Both are called on this thread, and must not wait for it.
-pub fn App::run(self : App, w : World, place : Place, show : (link_model::Ev) -> Unit, aside : (Aside) -> Unit) -> End {
+/// here can be opened (`Ev::Opens`). Each time it is told all there is to say of what happened: the screens put it up at once, and
+/// are never drawn with half of it. `aside` is told the rest. Both are called on this thread, and must not wait for it.
+pub fn App::run(self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit) -> End {
   if self.runs.fetch_add(1) != 0 { return End::RanBefore }
   let end = self.runs_at(w, place, show, aside)
   // (nobody hears it any more)
@@ -72,7 +73,7 @@ pub fn App::run(self : App, w : World, place : Place, show : (link_model::Ev) ->
   end
 }
 
-fn App::runs_at(self : App, w : World, place : Place, show : (link_model::Ev) -> Unit, aside : (Aside) -> Unit) -> End {
+fn App::runs_at(self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit) -> End {
   let place = match server_of(place.server) { Ok(server) => Place::{ ..place, server: server }; Err(why) => return End::NoPlace(why) }
   let lock = match lock_dir(w, place.dir) {
     Ok(Some(f)) => f
@@ -136,7 +137,9 @@ struct Core {
   place : Place
   heard : Channel[Heard]
   jobs : Channel[StoreJob]
-  show : (link_model::Ev) -> Unit
+  show : (ImmArray[link_model::Ev]) -> Unit
+  /// What is to be seen, and was not shown yet.
+  said : Array[link_model::Ev]
   aside : (Aside) -> Unit
   todo : Array[Todo]
   mut inputs : Array[Input]
@@ -154,6 +157,8 @@ struct Core {
   mut wiping : Bool
   /// They asked for all of it to go, that could not be done, and nothing was read or kept since.
   mut unwiped : Bool
+  /// The system's store has a key left of chats that are gone.
+  mut key_left : Bool
   /// Another page starts, and reads what is there: all of it, or nothing any more.
   mut anew : Bool
   http : http_client::HttpClient
@@ -184,10 +189,10 @@ let again_ms : Int64 = 2000L
 /// If this thread wakes up later than it was to by more than this, the device slept.
 let slept_ms : Int64 = 3000L
 
-fn Core::new(w : World, place : Place, heard : Channel[Heard], jobs : Channel[StoreJob], show : (link_model::Ev) -> Unit, aside : (Aside) -> Unit) -> Core {
+fn Core::new(w : World, place : Place, heard : Channel[Heard], jobs : Channel[StoreJob], show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit) -> Core {
   Core::{
-    w: w, place: place, heard: heard, jobs: jobs, show: show, aside: aside, todo: [], inputs: [], clocks: Clocks::new(),
-    keeper: Keeper::new(), working: 0, reading: false, open_again: None, opens: link_model::Opens::Open, unread: None, wiping: false, unwiped: false, anew: false,
+    w: w, place: place, heard: heard, jobs: jobs, show: show, said: [], aside: aside, todo: [], inputs: [], clocks: Clocks::new(),
+    keeper: Keeper::new(), working: 0, reading: false, open_again: None, opens: link_model::Opens::Open, unread: None, wiping: false, unwiped: false, key_left: false, anew: false,
     http: http_client::HttpClient::new(http_client::PoolConfig::{
       ..http_client::PoolConfig::default(),
       max_conns_per_host: 4,
@@ -249,10 +254,22 @@ fn Core::host(self : Core) -> link_web_runtime::Host {
   }
 }
 
+fn Core::page(self : Core) -> link_web_runtime::WebPage {
+  link_web_runtime::WebPage::start(self.host(), fn(ev : link_model::Ev) -> Unit { self.said.push(ev) })
+}
+
+/// Shows what was said since the last time, all at once.
+fn Core::shows(self : Core) -> Unit {
+  if self.said.length() == 0 { return () }
+  let all = self.said.to_imm()
+  self.said.clear()
+  (self.show)(all)
+}
+
 /// Till it is told to leave.
 fn Core::goes_on(self : Core, s : Scope) -> Unit {
   self.tell_opens(link_model::Opens::Reading)
-  let mut page = link_web_runtime::WebPage::start(self.host(), self.show)
+  let mut page = self.page()
   self.turn(s, page)
   while !self.leaves {
     let (from, wall) = (ticks(), clock_now_ms(self.w))
@@ -274,7 +291,7 @@ fn Core::goes_on(self : Core, s : Scope) -> Unit {
     if self.anew {
       self.anew = false
       self.lets_go()
-      page = link_web_runtime::WebPage::start(self.host(), self.show)
+      page = self.page()
     }
     self.turn(s, page)
     self.rings(s, page)
@@ -282,7 +299,7 @@ fn Core::goes_on(self : Core, s : Scope) -> Unit {
 }
 
 /// Does what the core asked for, and tells it the next thing, till there is nothing left of either. All it asked for in one go
-/// is done before it is told anything.
+/// is done before it is told anything. What is to be seen of all that is shown then.
 fn Core::turn(self : Core, s : Scope, page : link_web_runtime::WebPage) -> Unit {
   while true {
     let todo = self.todo.copy()
@@ -298,7 +315,7 @@ fn Core::turn(self : Core, s : Scope, page : link_web_runtime::WebPage) -> Unit 
     }
     self.carries(s)
     self.keeps()
-    if self.inputs.length() == 0 { return () }
+    if self.inputs.length() == 0 { return self.shows() }
     match self.inputs.remove(0) {
       Input::Message(m) => page.hears(m)
       Input::Answer(id, status, body) => {
@@ -380,6 +397,7 @@ fn Core::hears(self : Core, page : link_web_runtime::WebPage, heard : Heard) -> 
     Heard::LookedAt(on) => self.tells("here", more=[("on", json::Json::bool(on))])
     Heard::Woke => self.woke()
     Heard::Leave => self.leaves = true
+    Heard::KeyLeft(left) => self.key_left = left
     Heard::Opened(what) => {
       self.did(heard)
       self.reading = false
@@ -400,7 +418,7 @@ fn Core::hears(self : Core, page : link_web_runtime::WebPage, heard : Heard) -> 
         }
         // (they can try again)
         (true, Err(_)) => {
-          (self.show)(link_model::Ev::ClearChatsFailed(link_model::Notice::NotWiped))
+          self.said.push(link_model::Ev::ClearChatsFailed(link_model::Notice::NotWiped))
           if self.unread is Some(why) { self.is_unread(why) }
         }
       }
@@ -484,6 +502,8 @@ fn Core::does(self : Core, kind : String, arg : String) -> Unit {
     // (it says this of all it cannot go on with. Where the files could not be read, it is known why)
     if self.unread is None { self.is_unread(Unread::Damaged) }
   } else if kind == "news" {
+    // (they see it by the time they are told of it)
+    self.shows()
     (self.aside)(Aside::News)
   }
 }
@@ -502,7 +522,7 @@ fn Core::woke(self : Core) -> Unit {
 fn Core::tell_opens(self : Core, how : link_model::Opens) -> Unit {
   if how != self.opens {
     self.opens = how
-    (self.show)(link_model::Ev::Opens(how))
+    self.said.push(link_model::Ev::Opens(how))
   }
 }
 
@@ -739,12 +759,13 @@ fn Core::ends(self : Core) -> Unit {
         self.keeps()
       } else {
         over = true
-        (self.aside)(Aside::Over(!self.unwiped && !self.keeper.has_left()))
+        (self.aside)(Aside::Over(!self.unwiped && !self.key_left && !self.keeper.has_left()))
       }
     }
     if over && self.wires.is_empty() && self.lines.is_empty() { return () }
     let heard = match self.heard.recv() { Some(h) => h; None => return () }
     match heard {
+      Heard::KeyLeft(left) => self.key_left = left
       Heard::Wrote(_) | Heard::Opened(_) => self.did(heard)
       Heard::Cleared(_) => {
         self.did(heard)
