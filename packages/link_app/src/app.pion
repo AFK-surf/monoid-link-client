@@ -1,0 +1,761 @@
+// An app that runs the chat core (`link_web_runtime`), as the web page does.
+//
+// All that is known is one thread's: the core, the clocks, what is to be kept, and what goes over the connections. Every other
+// thread carries something (a connection, the files, what the person does), and says it to that one through one queue. So
+// nothing is shared, and nothing is called while it is still busy with something else.
+
+import "fs"
+import "http_client"
+import "json"
+import "link_model"
+import "link_transport"
+import "link_web_runtime"
+
+/// Where and as what an app runs.
+pub struct Place {
+  /// Where the server is asked: `https://monoid.link`. The links given out here begin with it. (`http://` only on this device.)
+  pub server : String
+  /// The directory of these chats. It is nobody else's.
+  pub dir : String
+  pub keys : KeyIn
+  pub lang : link_model::Lang
+  /// Whether it is a phone, and what it is called among its person's own devices ("Android").
+  pub phone : Bool
+  pub name : String
+}
+
+/// What an app is told that is nothing its screens show.
+pub enum Aside {
+  /// Something came in that they may want to be told of.
+  News
+  /// Nothing is done any more: the app may end now. Whether all is kept that was to be, or wiped, if they asked for that.
+  Over(Bool)
+}
+
+pub enum End {
+  Left
+  /// Another one of this app has the chats of this directory.
+  RunsAlready
+  /// The directory, or the server, cannot be used, and why.
+  NoPlace(String)
+  /// This `App` ran before. What is still said to it is not for the next one: each run has its own.
+  RanBefore
+}
+
+/// A way to say something to an app that runs, from any thread.
+pub struct App {
+  heard : Channel[Heard]
+  runs : AtomicInt
+}
+
+pub fn App::new() -> App { App::{ heard: Channel::new(0), runs: AtomicInt::new(0) } }
+
+/// Its person asks for `cmd`.
+pub fn App::ask(self : App, cmd : link_model::Cmd) -> Unit { let _ = self.heard.send(Heard::Asked(cmd)) }
+
+/// Whether somebody looks at it now.
+pub fn App::looked_at(self : App, on : Bool) -> Unit { let _ = self.heard.send(Heard::LookedAt(on)) }
+
+/// The system woke it: it, or all of the device, may have slept.
+pub fn App::woke(self : App) -> Unit { let _ = self.heard.send(Heard::Woke) }
+
+/// It ends once all is kept, or cannot be (`Aside::Over`).
+pub fn App::leave(self : App) -> Unit { let _ = self.heard.send(Heard::Leave) }
+
+/// Runs it, on this thread, till it is told to leave. `show` is told all that is to be seen, first of all whether what is kept
+/// here can be opened (`Ev::Opens`), and `aside` the rest. Both are called on this thread, and must not wait for it.
+pub fn App::run(self : App, w : World, place : Place, show : (link_model::Ev) -> Unit, aside : (Aside) -> Unit) -> End {
+  if self.runs.fetch_add(1) != 0 { return End::RanBefore }
+  let end = self.runs_at(w, place, show, aside)
+  // (nobody hears it any more)
+  self.heard.close()
+  end
+}
+
+fn App::runs_at(self : App, w : World, place : Place, show : (link_model::Ev) -> Unit, aside : (Aside) -> Unit) -> End {
+  let place = match server_of(place.server) { Ok(server) => Place::{ ..place, server: server }; Err(why) => return End::NoPlace(why) }
+  let lock = match lock_dir(w, place.dir) {
+    Ok(Some(f)) => f
+    Ok(None) => return End::RunsAlready
+    Err(why) => return End::NoPlace(why)
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    let (heard, dir, keys) = (self.heard, place.dir, place.keys)
+    let jobs : Channel[StoreJob] = Channel::new(0)
+    let _ = spawn(s, fn() -> Unit { keep_files(w, heard, dir, keys, jobs) })
+    let core = Core::new(w, place, heard, jobs, show, aside)
+    core.goes_on(s)
+    core.ends()
+    jobs.close()
+  })
+  let _ = fs::close(w, lock)
+  End::Left
+}
+
+/// What comes before each path. Who they are is told with every request: nobody in between may read it.
+fn server_of(server : String) -> Result[String, String] {
+  let at = link_transport::ws_endpoint_from_base(server, "/")?
+  if !at.is_tls && !["127.0.0.1", "::1", "localhost"].contains(at.host) { return Err("only https:// goes to another device") }
+  Ok((if at.is_tls { "https://" } else { "http://" }) + at.host_header)
+}
+
+// ---- The core's thread ----
+
+/// Something the core asked for that is done once it has returned.
+enum Todo {
+  Do(String, String)
+  Ask(Int, String, String, Array[(String, String)], Bytes)
+  CallOff(Int)
+  OpenLine(Int, String)
+  CloseLine(Int)
+}
+
+/// Something the core is told next.
+enum Input {
+  Message(String)
+  Answer(Int, Int, String)
+  LineUp(Int)
+  LineSays(Int, String)
+  LineDown(Int, Int, String)
+}
+
+struct Wire {
+  out : Out[ImmBytes]
+  /// When something last came in, by the clock on the wall: that one goes on while the device sleeps.
+  mut heard_ms : Int64
+}
+
+struct Line {
+  /// What the core calls it. (It gives the same number to the next one.)
+  id : Int
+  out : Out[String]
+}
+
+struct Core {
+  w : World
+  place : Place
+  heard : Channel[Heard]
+  jobs : Channel[StoreJob]
+  show : (link_model::Ev) -> Unit
+  aside : (Aside) -> Unit
+  todo : Array[Todo]
+  mut inputs : Array[Input]
+  clocks : Clocks
+  mut keeper : Keeper
+  /// How many jobs the store has that it did not tell of yet, and whether one of them is to read what is kept.
+  mut working : Int
+  mut reading : Bool
+  /// When what is kept is tried again. `None`: it was read, or cannot be.
+  mut open_again : Option[Int64]
+  /// What the screens were told of that last.
+  mut opens : link_model::Opens
+  /// Why it cannot be read, though it will not be later either, and whether it is being wiped for that.
+  mut unread : Option[Unread]
+  mut wiping : Bool
+  /// They asked for all of it to go, that could not be done, and nothing was read or kept since.
+  mut unwiped : Bool
+  /// Another page starts, and reads what is there: all of it, or nothing any more.
+  mut anew : Bool
+  http : http_client::HttpClient
+  /// The numbers the core gave its requests that are neither answered nor called off, and its lines that are neither down nor
+  /// closed. None of them is taken twice.
+  asks : Map[Int, Bool]
+  has_lines : Map[Int, Bool]
+  /// The requests that are asked: the number the client gave each of them, and the core's.
+  asked : Map[Int, Int]
+  wires : Map[Int, Wire]
+  /// All lines whose thread runs, by a number each, and those of them the core counts on, by what it calls them.
+  lines : Map[Int, Line]
+  line_of : Map[Int, Int]
+  mut line_no : Int
+  /// The parts that come behind what is kept (`Host::read`).
+  mut parts : Array[String]
+  mut part : Int
+  mut leaves : Bool
+}
+
+/// What runs out is held against a clock nobody can set.
+fn ticks() -> Int64 { clock_monotonic_us() / 1000L }
+
+/// So long a connection may be silent before it is taken for dead, once there is a reason to doubt it.
+let quiet_ms : Int64 = 3000L
+/// How long until what is kept is tried again, while the system's store is locked.
+let again_ms : Int64 = 2000L
+/// If this thread wakes up later than it was to by more than this, the device slept.
+let slept_ms : Int64 = 3000L
+
+fn Core::new(w : World, place : Place, heard : Channel[Heard], jobs : Channel[StoreJob], show : (link_model::Ev) -> Unit, aside : (Aside) -> Unit) -> Core {
+  Core::{
+    w: w, place: place, heard: heard, jobs: jobs, show: show, aside: aside, todo: [], inputs: [], clocks: Clocks::new(),
+    keeper: Keeper::new(), working: 0, reading: false, open_again: None, opens: link_model::Opens::Open, unread: None, wiping: false, unwiped: false, anew: false,
+    http: http_client::HttpClient::new(http_client::PoolConfig::{
+      ..http_client::PoolConfig::default(),
+      max_conns_per_host: 4,
+      idle_timeout_ms: 60000L,
+      // (the server sends nobody elsewhere. Whoever does is not the server)
+      max_redirects: 0,
+    }),
+    asks: Map::new(), has_lines: Map::new(), asked: Map::new(), wires: Map::new(), lines: Map::new(), line_of: Map::new(),
+    line_no: 0, parts: [], part: 0, leaves: false,
+  }
+}
+
+fn Core::host(self : Core) -> link_web_runtime::Host {
+  let w = self.w
+  link_web_runtime::Host::{
+    now_ms: fn() -> Int64 { clock_now_ms(w) },
+    random: random_of(w),
+    origin: fn() -> String { self.place.server },
+    lang: fn() -> link_model::Lang { self.place.lang },
+    op: fn(kind : String, arg : String) -> Unit { self.todo.push(Todo::Do(kind, arg)) },
+    http_open: fn(id : Int, method : String, path : String, headers : Array[(String, String)], body : Bytes) -> Int {
+      if self.asks.get(id) is Some(_) {
+        0
+      } else {
+        self.asks.set(id, true)
+        self.todo.push(Todo::Ask(id, method, path, headers, body))
+        1
+      }
+    },
+    http_cancel: fn(id : Int) -> Unit {
+      self.asks.remove(id)
+      self.todo.push(Todo::CallOff(id))
+    },
+    ws_open: fn(id : Int, url : String) -> Int {
+      if self.has_lines.get(id) is Some(_) {
+        0
+      } else {
+        self.has_lines.set(id, true)
+        self.todo.push(Todo::OpenLine(id, url))
+        1
+      }
+    },
+    ws_send: fn(id : Int, text : String) -> Int {
+      match self.line(id) { Some(line) => if line.out.says(w, text) { 1 } else { 0 }; None => 0 }
+    },
+    ws_close: fn(id : Int) -> Unit {
+      self.has_lines.remove(id)
+      self.todo.push(Todo::CloseLine(id))
+    },
+    read: fn(n : Int) -> String {
+      let i = self.part
+      self.part = i + 1
+      if i >= self.parts.length() { return "" }
+      // (all that was ever said comes this way: it is not kept here as well)
+      let text = self.parts[i]
+      self.parts[i] = ""
+      if text.length() == n { text } else { "" }
+    },
+  }
+}
+
+/// Till it is told to leave.
+fn Core::goes_on(self : Core, s : Scope) -> Unit {
+  self.tell_opens(link_model::Opens::Reading)
+  let mut page = link_web_runtime::WebPage::start(self.host(), self.show)
+  self.turn(s, page)
+  while !self.leaves {
+    let (from, wall) = (ticks(), clock_now_ms(self.w))
+    let due = self.next_ms()
+    let heard = match due {
+      None => match self.heard.recv() { Some(h) => Some(h); None => return () }
+      Some(at) => match self.heard.recv_timeout(if at > from { at - from } else { 0L }) {
+        Ok(Some(h)) => Some(h)
+        Ok(None) => return ()
+        Err(_) => None
+      }
+    }
+    let now = ticks()
+    let passed = clock_now_ms(self.w) - wall
+    let late = if due is Some(at) { now - (if at > from { at } else { from }) } else { 0L }
+    // (either that clock stood still meanwhile, or it did not and it is long past what was due)
+    if passed - (now - from) > slept_ms || late > slept_ms { self.woke() }
+    if heard is Some(h) { self.hears(page, h) }
+    if self.anew {
+      self.anew = false
+      self.lets_go()
+      page = link_web_runtime::WebPage::start(self.host(), self.show)
+    }
+    self.turn(s, page)
+    self.rings(s, page)
+  }
+}
+
+/// Does what the core asked for, and tells it the next thing, till there is nothing left of either. All it asked for in one go
+/// is done before it is told anything.
+fn Core::turn(self : Core, s : Scope, page : link_web_runtime::WebPage) -> Unit {
+  while true {
+    let todo = self.todo.copy()
+    self.todo.clear()
+    for one in todo {
+      match one {
+        Todo::Do(kind, arg) => self.does(kind, arg)
+        Todo::Ask(id, method, path, headers, body) => self.ask(id, method, path, headers, body)
+        Todo::CallOff(id) => self.call_off(id)
+        Todo::OpenLine(id, url) => self.open_line(s, id, url)
+        Todo::CloseLine(id) => self.close_line(id)
+      }
+    }
+    self.carries(s)
+    self.keeps()
+    if self.inputs.length() == 0 { return () }
+    match self.inputs.remove(0) {
+      Input::Message(m) => page.hears(m)
+      Input::Answer(id, status, body) => {
+        self.asks.remove(id)
+        page.answered(id, status, body)
+      }
+      Input::LineUp(id) => page.line_up(id)
+      Input::LineSays(id, text) => page.line_says(id, text)
+      Input::LineDown(id, code, why) => {
+        self.has_lines.remove(id)
+        page.line_down(id, code, why)
+      }
+    }
+  }
+}
+
+/// The core is not told these any more.
+fn Core::forgets(self : Core, which : (Input) -> Bool) -> Unit {
+  let left : Array[Input] = []
+  for one in self.inputs { if !which(one) { left.push(one) } }
+  self.inputs = left
+}
+
+/// Another core comes in the place of this one, and counts from one again: nothing of this one's reaches it.
+fn Core::lets_go(self : Core) -> Unit {
+  self.todo.clear()
+  for id in self.asks.keys() { self.call_off(id) }
+  self.asks.clear()
+  for id in self.has_lines.keys() { self.close_line(id) }
+  self.has_lines.clear()
+  self.clocks.running.clear()
+  self.inputs.clear()
+  self.keeper = Keeper::new()
+}
+
+/// When something is due next.
+fn Core::next_ms(self : Core) -> Option[Int64] {
+  let mut next : Option[Int64] = None
+  for one in [self.clocks.next_ms(), self.http.next_timeout_ms(), self.open_again] {
+    match (one, next) {
+      (Some(at), Some(last)) => if at < last { next = one }
+      (Some(_), None) => next = one
+      _ => ()
+    }
+  }
+  next
+}
+
+/// All that is due by now.
+fn Core::rings(self : Core, s : Scope, page : link_web_runtime::WebPage) -> Unit {
+  let now = ticks()
+  if self.open_again is Some(at) && at <= now { self.reads() }
+  self.http.on_timeout(now)
+  self.turn(s, page)
+  while self.clocks.rang(now) is Some(message) {
+    self.inputs.push(Input::Message(message))
+    self.turn(s, page)
+  }
+}
+
+fn Core::hears(self : Core, page : link_web_runtime::WebPage, heard : Heard) -> Unit {
+  match heard {
+    // (these two are of what is kept here, and the core knows only what was read of it)
+    Heard::Asked(link_model::Cmd::OpenAgain) => if self.reading {
+      // (it is being done)
+      ()
+    } else if self.open_again is Some(_) {
+      self.open_again = Some(ticks())
+    } else if self.unread is Some(_) && !self.wiping {
+      // (another core reads it from the start: this one may have made nothing of it)
+      self.anew = true
+    }
+    Heard::Asked(link_model::Cmd::WipeUnread) => if self.unread is Some(_) && !self.wiping {
+      self.wiping = true
+      self.open_again = None
+      self.gives(StoreJob::Clear)
+    }
+    Heard::Asked(cmd) => page.asked(cmd)
+    Heard::LookedAt(on) => self.tells("here", more=[("on", json::Json::bool(on))])
+    Heard::Woke => self.woke()
+    Heard::Leave => self.leaves = true
+    Heard::Opened(what) => {
+      self.did(heard)
+      self.reading = false
+      self.opened(what)
+    }
+    Heard::Wrote(how) => {
+      self.did(heard)
+      if how is Err(why) { self.tells("store_put_err", more=[("error", json::Json::str(why))]) }
+    }
+    Heard::Cleared(how) => {
+      self.did(heard)
+      match (self.wiping, how) {
+        (false, Ok(_)) => self.tells("store_clear_ok")
+        (false, Err(why)) => self.tells("store_clear_err", more=[("error", json::Json::str(why))])
+        (true, Ok(_)) => {
+          self.unread = None
+          self.anew = true
+        }
+        // (they can try again)
+        (true, Err(_)) => {
+          (self.show)(link_model::Ev::ClearChatsFailed(link_model::Notice::NotWiped))
+          if self.unread is Some(why) { self.is_unread(why) }
+        }
+      }
+      self.wiping = false
+    }
+    Heard::WireUp(id, speaks, waker) => {
+      if self.wire_up(id, waker) { self.http.on_connected(id, speaks, ticks()) }
+    }
+    Heard::WireSaid(id, bytes) => match self.wires.get(id) {
+      Some(wire) => {
+        wire.heard_ms = clock_now_ms(self.w)
+        self.http.on_recv(id, bytes.to_bytes(), ticks())
+      }
+      None => ()
+    }
+    Heard::WireDown(id, why) => {
+      self.wire_down(id)
+      // (that it could not be connected it tells by itself from that it was closed)
+      self.http.on_connect_failed(id, why, ticks())
+    }
+    Heard::LineUp(n, waker) => match self.lines.get(n) {
+      Some(line) => {
+        line.out.up(self.w, waker)
+        if self.counts_on(n, line) { self.inputs.push(Input::LineUp(line.id)) }
+      }
+      None => ()
+    }
+    Heard::LineSaid(n, text) => match self.lines.get(n) {
+      Some(line) if self.counts_on(n, line) => self.inputs.push(Input::LineSays(line.id, text))
+      _ => ()
+    }
+    Heard::LineDown(n, code, why) => match self.lines.get(n) {
+      Some(line) => {
+        let counted = self.counts_on(n, line)
+        self.line_down(n, line)
+        if counted {
+          self.doubt()
+          self.inputs.push(Input::LineDown(line.id, code, why))
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+fn told(t : String, more : Array[(String, json::Json)]) -> String {
+  let all : Array[(String, json::Json)] = [("t", json::Json::str(t))]
+  for one in more { all.push(one) }
+  json::stringify(json::Json::obj(all)).unwrap_or("{}")
+}
+
+fn Core::tells(self : Core, t : String, more~ : Array[(String, json::Json)] = []) -> Unit {
+  self.inputs.push(Input::Message(told(t, more)))
+}
+
+/// One of the small things a core asks for (`Host::op`).
+fn Core::does(self : Core, kind : String, arg : String) -> Unit {
+  if self.clocks.does(kind, arg, ticks()) { return () }
+  if kind == "store_part" {
+    self.keeper.part(arg)
+  } else if kind == "store_put" {
+    self.keeper.put(arg)
+  } else if kind == "store_drop" {
+    self.keeper.drop(arg)
+  } else if kind == "store_told" {
+    self.keeper.ask()
+  } else if kind == "store_get" {
+    self.reads()
+  } else if kind == "store_clear" {
+    self.keeper.clear()
+    self.gives(StoreJob::Clear)
+  } else if kind == "boot_take_hash" {
+    // (a link that is opened comes as a command: `Cmd::PreviewLink`)
+    self.tells("boot_hash", more=[("hash", json::Json::str("")), ("phone", json::Json::bool(self.place.phone)), ("name", json::Json::str(self.place.name))])
+  } else if kind == "second_half" {
+    // (all of the program is here)
+    self.tells("second_half", more=[("ok", json::Json::bool(true))])
+  } else if kind == "ready" {
+    self.tell_opens(link_model::Opens::Open)
+  } else if kind == "store_corrupt" {
+    // (it says this of all it cannot go on with. Where the files could not be read, it is known why)
+    if self.unread is None { self.is_unread(Unread::Damaged) }
+  } else if kind == "news" {
+    (self.aside)(Aside::News)
+  }
+}
+
+/// What was asked for before may never be answered.
+fn Core::woke(self : Core) -> Unit {
+  self.doubt()
+  if self.open_again is Some(_) { self.open_again = Some(ticks()) }
+  self.keeper.again()
+  self.tells("ws_wake")
+}
+
+// ---- What is kept ----
+
+/// The screens are told once each time it changes.
+fn Core::tell_opens(self : Core, how : link_model::Opens) -> Unit {
+  if how != self.opens {
+    self.opens = how
+    (self.show)(link_model::Ev::Opens(how))
+  }
+}
+
+/// It cannot be read, and is left as it is, till it can be or its person starts anew (`Cmd::WipeUnread`).
+fn Core::is_unread(self : Core, why : Unread) -> Unit {
+  self.keeper.read = false
+  // (what is only locked is not given up)
+  self.unread = if why is Unread::Later { None } else { Some(why) }
+  self.open_again = if why.may_pass() { Some(ticks() + again_ms) } else { None }
+  self.tell_opens(link_model::Opens::Cannot(why.fault()))
+}
+
+fn Core::gives(self : Core, job : StoreJob) -> Unit {
+  self.working = self.working + 1
+  let _ = self.jobs.send(job)
+}
+
+/// What came of one of those jobs, whether the core still hears of it or not.
+fn Core::did(self : Core, what : Heard) -> Unit {
+  self.working = self.working - 1
+  match what {
+    Heard::Opened(Ok(_)) => self.unwiped = false
+    Heard::Wrote(how) => {
+      self.keeper.wrote(how.is_ok())
+      if how.is_ok() { self.unwiped = false }
+    }
+    Heard::Cleared(how) => self.unwiped = how.is_err()
+    _ => ()
+  }
+}
+
+/// Asks for what is kept, once at a time: what comes is for the page there is then.
+fn Core::reads(self : Core) -> Unit {
+  self.open_again = None
+  if self.reading { return () }
+  self.reading = true
+  self.gives(StoreJob::Open)
+}
+
+fn Core::keeps(self : Core) -> Unit {
+  // (what is told till that is done is of what they do not want any more)
+  if self.wiping { return () }
+  if self.keeper.write() is Some(writes) { self.gives(StoreJob::Keep(writes)) }
+  while self.keeper.answer() is Some(ok) { self.tells("stored", more=[("ok", json::Json::bool(ok))]) }
+}
+
+fn Core::opened(self : Core, what : Result[ImmArray[Kept], Unread]) -> Unit {
+  if self.wiping { return () }
+  match what {
+    Ok(all) => {
+      self.unread = None
+      self.keeper.read = true
+      let mut value = ""
+      let mut lengths : Array[json::Json] = []
+      let others : Array[json::Json] = []
+      self.parts = []
+      self.part = 0
+      // (the first of them comes first: it is read in this order)
+      for one in all {
+        let ns : Array[json::Json] = []
+        for part in one.parts {
+          ns.push(json::Json::int(part.length().to_int64()))
+          self.parts.push(part)
+        }
+        if one.at == 0 {
+          value = one.state
+          lengths = ns
+        } else {
+          others.push(json::Json::obj([("at", json::Json::int(one.at.to_int64())), ("value", json::Json::str(one.state)), ("parts", json::Json::arr(ns))]))
+        }
+      }
+      self.tells("store_get_ok", more=[("value", json::Json::str(value)), ("parts", json::Json::arr(lengths)), ("others", json::Json::arr(others))])
+    }
+    // Not told to the core: to it the chats would be lost. It waits, and so do they.
+    Err(why) => self.is_unread(why)
+  }
+}
+
+// ---- Requests ----
+
+fn Core::ask(self : Core, id : Int, method : String, path : String, headers : Array[(String, String)], body : Bytes) -> Unit {
+  // (behind the name of the server, anything else could be a part of that)
+  if !path.starts_with("/") { return self.inputs.push(Input::Answer(id, 0, "no path")) }
+  let all : Array[http_client::Header] = [http_client::Header::new("user-agent", "monoid.link")]
+  for h in headers { all.push(http_client::Header::new(h.0, h.1)) }
+  match self.http.request(http_client::ClientRequest::new(method, self.place.server + path, all, body), ticks()) {
+    Ok(n) => self.asked.set(n, id)
+    Err(why) => self.inputs.push(Input::Answer(id, 0, why.to_string()))
+  }
+}
+
+fn Core::call_off(self : Core, id : Int) -> Unit {
+  self.forgets(fn(one : Input) -> Bool { one is Input::Answer(n, _, _) && n == id })
+  for n in self.asked.keys() {
+    if self.asked.get(n) == Some(id) {
+      self.asked.remove(n)
+      let _ = self.http.cancel(n, ticks())
+      self.doubt()
+    }
+  }
+}
+
+/// What the client of the requests wants done.
+fn Core::carries(self : Core, s : Scope) -> Unit {
+  let w = self.w
+  while self.http.poll_action() is Some(action) {
+    match action {
+      http_client::Action::Connect(id, _) => {
+        let wire = Wire::{ out: Out::new(), heard_ms: clock_now_ms(w) }
+        self.wires.set(id, wire)
+        let (heard, server, out) = (self.heard, self.place.server, wire.out.to)
+        let _ = spawn(s, fn() -> Unit { carry(w, heard, id, server, out) })
+      }
+      http_client::Action::Send(id, bytes) => match self.wires.get(id) {
+        Some(wire) => { let _ = wire.out.says(w, bytes.to_imm()) }
+        None => ()
+      }
+      http_client::Action::Close(id) => match self.wires.get(id) { Some(wire) => wire.out.ends(w); None => () }
+      http_client::Action::Response(n, answer) => self.answers(n, answer.status, answer.body.to_string())
+      http_client::Action::Error(n, why) => self.answers(n, 0, why.to_string())
+    }
+  }
+}
+
+fn Core::answers(self : Core, n : Int, status : Int, body : String) -> Unit {
+  match self.asked.get(n) {
+    Some(id) => {
+      self.asked.remove(n)
+      self.inputs.push(Input::Answer(id, status, body))
+    }
+    None => ()
+  }
+}
+
+/// Whether anybody still wants it.
+fn Core::wire_up(self : Core, id : Int, waker : link_transport::Waker) -> Bool {
+  match self.wires.get(id) {
+    Some(wire) => {
+      wire.out.up(self.w, waker)
+      wire.heard_ms = clock_now_ms(self.w)
+      !wire.out.over
+    }
+    None => false
+  }
+}
+
+fn Core::wire_down(self : Core, id : Int) -> Unit {
+  match self.wires.get(id) {
+    Some(wire) => {
+      wire.out.down(self.w)
+      self.wires.remove(id)
+    }
+    None => ()
+  }
+}
+
+/// Something did not come back: no connection that was silent since is counted on any more, and the next request opens another
+/// one. (A phone that changed networks is told nothing of the connections it had.)
+fn Core::doubt(self : Core) -> Unit {
+  let now = clock_now_ms(self.w)
+  for id in self.wires.keys() {
+    match self.wires.get(id) {
+      Some(wire) if wire.out.waker is Some(_) && !wire.out.over => {
+        let silent = now - wire.heard_ms
+        // (less than none: the clock was set back)
+        if silent > quiet_ms || silent < 0L {
+          wire.out.ends(self.w)
+          self.http.on_closed(id, ticks())
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+// ---- The line ----
+
+fn Core::line(self : Core, id : Int) -> Option[Line] {
+  match self.line_of.get(id) { Some(n) => self.lines.get(n); None => None }
+}
+
+fn Core::counts_on(self : Core, n : Int, line : Line) -> Bool { self.line_of.get(line.id) == Some(n) }
+
+/// What comes behind the name of the server.
+fn path_of(url : String) -> String {
+  let at = url.index_of("://")
+  let rest = if at < 0 { url } else { url.slice(at + 3, url.length()) }
+  let slash = rest.index_of("/")
+  if slash < 0 { "/" } else { rest.slice(slash, rest.length()) }
+}
+
+fn Core::open_line(self : Core, s : Scope, id : Int, url : String) -> Unit {
+  self.line_no = self.line_no + 1
+  let n = self.line_no
+  let line = Line::{ id: id, out: Out::new() }
+  self.lines.set(n, line)
+  self.line_of.set(id, n)
+  let (w, heard, server, path, out) = (self.w, self.heard, self.place.server, path_of(url), line.out.to)
+  let _ = spawn(s, fn() -> Unit { hold_line(w, heard, n, server, path, out) })
+}
+
+/// The core is told nothing of this line any more.
+fn Core::close_line(self : Core, id : Int) -> Unit {
+  self.forgets(fn(one : Input) -> Bool {
+    match one { Input::LineUp(n) | Input::LineSays(n, _) | Input::LineDown(n, _, _) => n == id; _ => false }
+  })
+  if self.line(id) is Some(line) {
+    line.out.ends(self.w)
+    self.line_of.remove(id)
+    self.doubt()
+  }
+}
+
+fn Core::line_down(self : Core, n : Int, line : Line) -> Unit {
+  line.out.down(self.w)
+  self.lines.remove(n)
+  if self.line_of.get(line.id) == Some(n) { self.line_of.remove(line.id) }
+}
+
+// ---- The end ----
+
+/// Keeps what is still to be kept, and ends every connection. The core is told nothing any more.
+fn Core::ends(self : Core) -> Unit {
+  for id in self.wires.keys() { if self.wires.get(id) is Some(wire) { wire.out.ends(self.w) } }
+  for n in self.lines.keys() { if self.lines.get(n) is Some(line) { line.out.ends(self.w) } }
+  let mut last = false
+  let mut over = false
+  while true {
+    if !over && self.working == 0 {
+      if !last && self.keeper.has_left() {
+        // (what could not be kept is tried once more, and that is the last time)
+        last = true
+        self.keeper.again()
+        self.keeps()
+      } else {
+        over = true
+        (self.aside)(Aside::Over(!self.unwiped && !self.keeper.has_left()))
+      }
+    }
+    if over && self.wires.is_empty() && self.lines.is_empty() { return () }
+    let heard = match self.heard.recv() { Some(h) => h; None => return () }
+    match heard {
+      Heard::Wrote(_) | Heard::Opened(_) => self.did(heard)
+      Heard::Cleared(_) => {
+        self.did(heard)
+        if self.wiping { self.keeper = Keeper::new() }
+        self.wiping = false
+      }
+      Heard::WireUp(id, _, waker) => { let _ = self.wire_up(id, waker) }
+      Heard::WireDown(id, _) => self.wire_down(id)
+      Heard::LineUp(n, waker) => match self.lines.get(n) { Some(line) => line.out.up(self.w, waker); None => () }
+      Heard::LineDown(n, _, _) => match self.lines.get(n) { Some(line) => self.line_down(n, line); None => () }
+      _ => ()
+    }
+  }
+}

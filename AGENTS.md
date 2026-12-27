@@ -13,6 +13,8 @@ Client-only repository rules for `monoid-link-client`.
 - Keep `packages/link_core` pure: no `World`, no global mutable state, no closures in verification paths, and no floating-point arithmetic in clock or counter logic (use integer `Int64` milliseconds).
 - Keep `packages/link_agent` pure too: the caller has the network, the clock, the randomness and the storage. It takes crypto and roster checks from `link_core` and never makes its own.
 - Keep `packages/link_web_runtime` free of module-level mutable state and of imports from where it runs. What it needs from outside goes through `Host` (`src/host.pion`), so one process can have several `WebPage`s. Each `WebPage` belongs to one thread.
+- Keep everything `packages/link_app` knows on the core's one thread. Other threads carry bytes and files, and say what happened through the one queue (`Heard`); they share nothing else with it. Write the element type of every `Channel::new`.
+- `link_app` seals what it keeps before it writes it, writes it beside the old one and puts it in place in one step. What cannot be read now is left as it is, and is wiped only when its person asks for that.
 - Keep all domain separation tags unchanged unless the wire version is intentionally bumped.
 - Keep `DEFAULT_SERVER_URL`, `OFFICIAL_SERVICE_ID`, and `official_server_urls()` defined once in `packages/link_core/src/collab.pion` (re-exported by `packages/link_ui/src/default_server.pion`), and do not reintroduce `relay.monoid.link`.
 - Never weaken local verification checks, `0600` file-permission checks, or fail-closed error handling for corrupt local state.

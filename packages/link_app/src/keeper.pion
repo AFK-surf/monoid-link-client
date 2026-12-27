@@ -1,0 +1,194 @@
+// What is to be kept, and when. The core tells its state after every change, and the parts of its messages that changed
+// (`store_part`, `store_put`, `store_drop`). It is written by another thread, one write at a time: what is told while one is
+// going on goes with the next one, as the last of it.
+//
+// It is the same as on the web (`link_web_app/site/session.mjs`): what is told in one go is kept in one go, and what could not
+// be kept goes with the next write.
+
+/// What is to be kept of one of the persons this device is.
+struct Due {
+  /// So many parts their messages are.
+  mut count : Int
+  /// All but the messages.
+  mut state : Option[String]
+  /// The parts that changed.
+  parts : Map[Int, String]
+}
+
+/// The same for the thread that writes it. `state` `None`: nothing is to be kept of them any more.
+struct Write {
+  at : Int
+  count : Int
+  state : Option[String]
+  parts : ImmArray[(Int, String)]
+}
+
+struct Keeper {
+  /// Nothing is written before what is there was read: it would be lost.
+  mut read : Bool
+  /// By person. `None`: nothing is to be kept of them any more.
+  next : Map[Int, Option[Due]]
+  mut due : Bool
+  /// What is being written now, and whether the chats were cleared since.
+  going : Map[Int, Option[Due]]
+  mut writing : Bool
+  mut cleared : Bool
+  /// How many states were to be kept: all of them, those of the write going on, and those that are, for good.
+  mut asked : Int
+  mut upto : Int
+  mut kept : Int
+  /// Whoever asked whether all of it is kept, and how much that was (`lost`: it was cleared since).
+  waits : Array[Int]
+}
+
+let lost : Int = -1
+
+fn Keeper::new() -> Keeper {
+  Keeper::{
+    read: false, next: Map::new(), due: false, going: Map::new(), writing: false, cleared: false, asked: 0, upto: 0, kept: 0, waits: [],
+  }
+}
+
+/// `12@1:…` is of the second person this device is: `(1, 12, what is behind it)`. `12:…` is of the first one.
+fn numbered(arg : String) -> (Int, Int, String) {
+  let colon = arg.index_of(":")
+  if colon < 0 { return (0, whole(arg), "") }
+  let head = arg.slice(0, colon)
+  let split = head.index_of("@")
+  let (n, at) = if split < 0 { (whole(head), 0) } else { (whole(head.slice(0, split)), whole(head.slice(split + 1, head.length()))) }
+  (at, n, arg.slice(colon + 1, arg.length()))
+}
+
+fn Keeper::of(self : Keeper, at : Int) -> Due {
+  match self.next.get(at) {
+    Some(Some(d)) => d
+    _ => {
+      let d = Due::{ count: 0, state: None, parts: Map::new() }
+      self.next.set(at, Some(d))
+      d
+    }
+  }
+}
+
+fn Keeper::part(self : Keeper, arg : String) -> Unit {
+  if !self.read { return () }
+  let (at, n, text) = numbered(arg)
+  self.of(at).parts.set(n, text)
+}
+
+fn Keeper::put(self : Keeper, arg : String) -> Unit {
+  if !self.read { return () }
+  let (at, count, text) = numbered(arg)
+  let d = self.of(at)
+  d.count = count
+  d.state = Some(text)
+  self.asks()
+}
+
+fn Keeper::drop(self : Keeper, arg : String) -> Unit {
+  if !self.read { return () }
+  self.next.set(whole(arg), None)
+  self.asks()
+}
+
+fn Keeper::asks(self : Keeper) -> Unit {
+  self.asked = self.asked + 1
+  self.due = true
+}
+
+/// What is to be written now, if anything is, and no write is going on.
+fn Keeper::write(self : Keeper) -> Option[ImmArray[Write]] {
+  if self.writing || !self.due { return None }
+  self.due = false
+  self.writing = true
+  self.cleared = false
+  self.upto = self.asked
+  let out : Array[Write] = []
+  let early : Map[Int, Option[Due]] = Map::new()
+  let ats = self.next.keys()
+  ats.sort()
+  for at in ats {
+    match self.next.get(at) {
+      // (parts that came before what they are of: without it they would be nobody's)
+      Some(Some(d)) if d.state is None => early.set(at, Some(d))
+      Some(Some(d)) => {
+        let parts : Array[(Int, String)] = []
+        let ns = d.parts.keys()
+        ns.sort()
+        for n in ns { if d.parts.get(n) is Some(text) { parts.push((n, text)) } }
+        out.push(Write::{ at: at, count: d.count, state: d.state, parts: parts.to_imm() })
+        self.going.set(at, Some(d))
+      }
+      Some(None) => {
+        out.push(Write::{ at: at, count: 0, state: None, parts: [] })
+        self.going.set(at, None)
+      }
+      None => ()
+    }
+  }
+  self.next.clear()
+  for at in early.keys() { if early.get(at) is Some(d) { self.next.set(at, d) } }
+  Some(out.to_imm())
+}
+
+/// The write that was going on is over.
+fn Keeper::wrote(self : Keeper, ok : Bool) -> Unit {
+  self.writing = false
+  if ok {
+    self.kept = self.upto
+  } else if !self.cleared {
+    for at in self.going.keys() {
+      match (self.next.get(at), self.going.get(at)) {
+        (None, Some(was)) => self.next.set(at, was)
+        (Some(Some(now)), Some(Some(was))) => {
+          for n in was.parts.keys() {
+            if now.parts.get(n) is None && was.parts.get(n) is Some(text) { now.parts.set(n, text) }
+          }
+          if now.state is None {
+            now.state = was.state
+            now.count = was.count
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  self.going.clear()
+}
+
+/// Nothing is to be kept any more. What is told after this is.
+fn Keeper::clear(self : Keeper) -> Unit {
+  self.next.clear()
+  self.due = false
+  self.cleared = true
+  for i in 0..<self.waits.length() { self.waits[i] = lost }
+}
+
+/// What could not be kept is tried again, and does not wait for the next change.
+fn Keeper::again(self : Keeper) -> Unit { if !self.next.is_empty() { self.due = true } }
+
+/// Somebody waits to hear whether all that was told till now is kept.
+fn Keeper::ask(self : Keeper) -> Unit { self.waits.push(self.asked) }
+
+/// What the next of those is to be told, if that is known by now.
+fn Keeper::answer(self : Keeper) -> Option[Bool] {
+  if self.waits.length() == 0 { return None }
+  let upto = self.waits[0]
+  let ok = upto != lost && self.kept >= upto
+  if !ok && upto != lost && (self.writing || self.due) { return None }
+  let _ = self.waits.remove(0)
+  Some(ok)
+}
+
+/// Whether something is still to be kept that no write has now.
+fn Keeper::has_left(self : Keeper) -> Bool {
+  for at in self.next.keys() {
+    match self.next.get(at) {
+      // (parts without what they are of are nobody's)
+      Some(Some(d)) if d.state is None => ()
+      Some(_) => return true
+      None => ()
+    }
+  }
+  false
+}

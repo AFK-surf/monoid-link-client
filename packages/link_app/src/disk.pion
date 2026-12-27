@@ -1,0 +1,152 @@
+// The few things done to the files of an app's chats, all in one directory that is nobody else's. A test can have one that
+// stops at any step (`disk_test.pion`).
+
+import "fs"
+import "ioerr"
+
+struct Disk {
+  /// All that is there, by name.
+  names : () -> Result[Array[String], String]
+  /// `None`: there is none.
+  read : (String) -> Result[Option[Bytes], String]
+  /// Its first bytes, so many of them if it has as many. (Others may read them, too: what is asked for this way is no secret.)
+  head : (String, Int) -> Result[Option[Bytes], String]
+  /// A file nobody else may read. Once this answers, all of it is on the disk.
+  write : (String, Bytes) -> Result[Unit, String]
+  /// Puts one in the place of another, in one step.
+  put : (String, String) -> Result[Unit, String]
+  /// (none there: that is what was wanted)
+  remove : (String) -> Result[Unit, String]
+  /// Which names there are is so for good, once this answers.
+  settle : () -> Result[Unit, String]
+}
+
+let private_file : Int = 0x180 // 0600
+let private_dir : Int = 0x1C0 // 0700
+
+fn in_dir(dir : String, name : String) -> String { if dir.ends_with("/") { dir + name } else { dir + "/" + name } }
+
+/// Where `path` is in.
+fn above(path : String) -> String {
+  let mut at = path.length() - 1
+  while at > 0 && path.code_unit_at(at).to_int() == 47 { at = at - 1 }
+  while at >= 0 && path.code_unit_at(at).to_int() != 47 { at = at - 1 }
+  while at > 0 && path.code_unit_at(at - 1).to_int() == 47 { at = at - 1 }
+  if at < 0 { "." } else if at == 0 { "/" } else { path.slice(0, at).to_string() }
+}
+
+/// Makes `dir`, if it is not there, and lets nobody else in.
+fn own_dir(w : World, dir : String) -> Result[Unit, String] {
+  // (that each of them is there is written in the one above it)
+  let has_new : Array[String] = []
+  let mut at = dir
+  while !fs_exists(w, at) && has_new.length() < 64 {
+    at = above(at)
+    has_new.push(at)
+  }
+  if has_new.length() > 0 && !fs_mkdir_p(w, dir) { return Err("no directory " + dir) }
+  for one in has_new { let _ = fs::sync_dir(w, one) }
+  if fs::is_windows() { return Ok(()) }
+  match fs::open_dir(w, dir) {
+    Ok(d) => {
+      let set = fs::dir_set_permissions(w, d, private_dir.to_int64())
+      let _ = fs::dir_close(w, d)
+      match set { Ok(_) => Ok(()); Err(e) => Err("directory \{dir}: \{e.message}") }
+    }
+    Err(e) => Err("directory \{dir}: \{e.message}")
+  }
+}
+
+/// It is a file, no link to one, and only its person can read it (`private`): whoever else could change it could make this app read
+/// theirs.
+fn is_ours(w : World, f : fs::File, name : String, private : Bool) -> Result[Unit, String] {
+  match fs::file_metadata(w, f) {
+    Ok(m) => {
+      if !(m.kind is fs::FileKind::File) { return Err(name + " is no file") }
+      if private && !fs::is_windows() && (m.mode & 0x1FF) != private_file { return Err(name + " can be read by others") }
+      Ok(())
+    }
+    Err(e) => Err("\{name}: \{e.message}")
+  }
+}
+
+/// `most`: no more than so many bytes of it.
+fn read_ours(w : World, dir : String, name : String, private~ : Bool = true, most? : Int) -> Result[Option[Bytes], String] {
+  let path = in_dir(dir, name)
+  let f = match fs::open_read_nofollow(w, path) {
+    Ok(f) => f
+    Err(e) => return if e.kind is ioerr::ErrorKind::NotFound { Ok(None) } else { Err("\{name}: \{e.message}") }
+  }
+  let out = match is_ours(w, f, name, private) {
+    Ok(_) => {
+      let all = StringBuilder::new()
+      let mut end : Result[Unit, String] = Ok(())
+      while true {
+        let next = match most { Some(n) => n - all.length(); None => 1048576 }
+        if next <= 0 { break }
+        match fs::read(w, f, next) {
+          Ok(fs::ReadChunk::Data(b)) => all.write_bytes(b)
+          Ok(fs::ReadChunk::Eof) => break
+          Err(e) => {
+            end = Err("\{name}: \{e.message}")
+            break
+          }
+        }
+      }
+      match end { Ok(_) => Ok(Some(all.to_string().to_bytes())); Err(e) => Err(e) }
+    }
+    Err(e) => Err(e)
+  }
+  let _ = fs::close(w, f)
+  out
+}
+
+fn write_private(w : World, dir : String, name : String, data : Bytes) -> Result[Unit, String] {
+  let path = in_dir(dir, name)
+  let opts = fs::OpenOptions::{ ..fs::open_options(), read: false, write: true, truncate: true, create: true, mode: private_file, nofollow: true }
+  let f = match fs::open(w, path, opts) { Ok(f) => f; Err(e) => return Err("\{name}: \{e.message}") }
+  let steps : Array[() -> Result[Unit, ioerr::IoError]] = [
+    // (one that was there before keeps what it allowed)
+    fn() -> Result[Unit, ioerr::IoError] { if fs::is_windows() { Ok(()) } else { fs::file_set_permissions(w, f, private_file) } },
+    fn() -> Result[Unit, ioerr::IoError] { fs::write_all(w, f, data) },
+    fn() -> Result[Unit, ioerr::IoError] { fs::sync_full(w, f) },
+  ]
+  let mut end : Result[Unit, String] = Ok(())
+  for step in steps {
+    match step() {
+      Ok(_) => ()
+      Err(e) => {
+        end = Err("\{name}: \{e.message}")
+        break
+      }
+    }
+  }
+  match fs::close(w, f) {
+    Err(e) if end.is_ok() => end = Err("\{name}: \{e.message}")
+    _ => ()
+  }
+  if end.is_err() { let _ = fs::remove_file(w, path) }
+  end
+}
+
+fn Disk::of(w : World, dir : String) -> Disk {
+  let said = fn(r : Result[Unit, ioerr::IoError], name : String) -> Result[Unit, String] {
+    match r { Ok(_) => Ok(()); Err(e) => Err("\{name}: \{e.message}") }
+  }
+  Disk::{
+    names: fn() -> Result[Array[String], String] {
+      match fs::read_dir_names_unsorted(w, dir) { Ok(all) => Ok(all); Err(e) => Err(e.message) }
+    },
+    read: fn(name : String) -> Result[Option[Bytes], String] { read_ours(w, dir, name) },
+    head: fn(name : String, n : Int) -> Result[Option[Bytes], String] { read_ours(w, dir, name, private=false, most=n) },
+    write: fn(name : String, data : Bytes) -> Result[Unit, String] { write_private(w, dir, name, data) },
+    put: fn(from : String, to : String) -> Result[Unit, String] { said(fs::rename(w, in_dir(dir, from), in_dir(dir, to)), to) },
+    remove: fn(name : String) -> Result[Unit, String] {
+      match fs::remove_file(w, in_dir(dir, name)) {
+        Err(e) if e.kind is ioerr::ErrorKind::NotFound => Ok(())
+        r => said(r, name)
+      }
+    },
+    settle: fn() -> Result[Unit, String] { said(fs::sync_dir(w, dir), "directory") },
+  }
+}

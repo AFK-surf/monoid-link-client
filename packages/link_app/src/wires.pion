@@ -1,0 +1,144 @@
+// The threads beside the core's. Each of them has one connection and nothing else: it carries what is said, both ways, and the
+// core's thread hears all of it through one queue (`Heard`).
+
+import "link_model"
+import "link_transport"
+
+/// What the thread of the core is told, in the order in which it came.
+enum Heard {
+  Asked(link_model::Cmd)
+  LookedAt(Bool)
+  /// They are back: this app may have slept for long.
+  Woke
+  /// It is to end, once all is kept.
+  Leave
+  // -- of what is kept (`store.pion`) --
+  Opened(Result[ImmArray[Kept], Unread])
+  Wrote(Result[Unit, String])
+  Cleared(Result[Unit, String])
+  // -- of a connection for requests, by its number. `WireDown` is the last of each, whether it came up or not --
+  WireUp(Int, String, link_transport::Waker)
+  WireSaid(Int, ImmBytes)
+  WireDown(Int, String)
+  // -- of a line, the same. `LineDown` tells the code and the words the server closed it with, as a browser does: 1006 and none, if
+  // it just ended --
+  LineUp(Int, link_transport::Waker)
+  LineSaid(Int, String)
+  LineDown(Int, Int, String)
+}
+
+/// The core's end of one of those threads.
+struct Out[T] {
+  /// What it is to say. Closed: it is to end.
+  to : Channel[T]
+  /// What makes it look at that, from when it is connected.
+  mut waker : Option[link_transport::Waker]
+  mut over : Bool
+}
+
+fn Out::new[T : Send]() -> Out[T] { Out::{ to: Channel::new(0), waker: None, over: false } }
+
+/// It is connected.
+fn Out::up[T : Send](self : Out[T], w : World, waker : link_transport::Waker) -> Unit {
+  self.waker = Some(waker)
+  // (it may have been to end before it was, and nothing woke it then)
+  if self.over { waker.wake(w) }
+}
+
+/// Whether this is on its way. Nothing is, before it is connected.
+fn Out::says[T : Send](self : Out[T], w : World, one : T) -> Bool {
+  match self.waker {
+    Some(waker) if !self.over => {
+      let _ = self.to.send(one)
+      waker.wake(w)
+      true
+    }
+    _ => false
+  }
+}
+
+/// It is to end, and tells once it has.
+fn Out::ends[T : Send](self : Out[T], w : World) -> Unit {
+  if self.over { return () }
+  self.over = true
+  self.to.close()
+  if self.waker is Some(waker) { waker.wake(w) }
+}
+
+/// It has ended, and its connection is closed.
+fn Out::down[T : Send](self : Out[T], w : World) -> Unit {
+  self.over = true
+  if self.waker is Some(waker) { waker.free(w) }
+  self.waker = None
+}
+
+let connects_within : Int = 10000
+let writes_within : Int = 10000
+
+/// A connection for requests to `base_url`: it says `out`, and tells what comes back.
+fn carry(w : World, heard : Channel[Heard], id : Int, base_url : String, out : Channel[ImmBytes]) -> Unit {
+  let why = match link_transport::Wire::open(w, base_url, ["h2", "http/1.1"], connects_within) {
+    Err(e) => e
+    Ok(wire) => {
+      let end = match wire.waker(w) {
+        Err(e) => e
+        Ok(waker) => {
+          let _ = heard.send(Heard::WireUp(id, wire.speaks(), waker))
+          let mut end = ""
+          while end == "" {
+            end = say_all(out, fn(b : ImmBytes) -> Result[Unit, String] { wire.write(w, b.to_bytes(), writes_within) })
+            if end != "" { break }
+            match wire.next(w, 65536) {
+              link_transport::Got::Data(b) => { let _ = heard.send(Heard::WireSaid(id, b.to_imm())) }
+              link_transport::Got::Woken => ()
+              link_transport::Got::Over(e) => end = e
+            }
+          }
+          end
+        }
+      }
+      wire.close(w)
+      end
+    }
+  }
+  let _ = heard.send(Heard::WireDown(id, why))
+}
+
+/// The line to the server: it says `out`, and tells what comes in.
+fn hold_line(w : World, heard : Channel[Heard], id : Int, base_url : String, path : String, out : Channel[String]) -> Unit {
+  let mut closed : Option[(Int, String)] = None
+  match link_transport::ws_connect_path(w, base_url, path, connects_within) {
+    Err(_) => ()
+    Ok(conn) => {
+      match link_transport::ws_waker(w, conn) {
+        Err(_) => ()
+        Ok(waker) => {
+          let _ = heard.send(Heard::LineUp(id, waker))
+          while say_all(out, fn(text : String) -> Result[Unit, String] { link_transport::ws_send_text(w, conn, text) }) == "" {
+            match link_transport::ws_next_text(w, conn) {
+              Ok(Some(text)) => { let _ = heard.send(Heard::LineSaid(id, text)) }
+              Ok(None) => ()
+              Err(_) => break
+            }
+          }
+        }
+      }
+      closed = link_transport::ws_closed_with(conn)
+      link_transport::ws_close(w, conn)
+    }
+  }
+  let (code, words) = closed.unwrap_or((1006, ""))
+  let _ = heard.send(Heard::LineDown(id, code, words))
+}
+
+/// Says all that waits to be said. What it tells is why nothing more can be, or `""`.
+fn say_all[T : Send](out : Channel[T], say : (T) -> Result[Unit, String]) -> String {
+  while true {
+    match out.try_recv() {
+      Ok(Some(one)) => match say(one) { Ok(_) => (); Err(e) => return e }
+      Ok(None) => return "over"
+      Err(_) => return ""
+    }
+  }
+  ""
+}
