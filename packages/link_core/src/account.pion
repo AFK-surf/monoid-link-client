@@ -1,0 +1,92 @@
+///| Signing in with AFK ID, as far as the keys of a device are in it.
+///|
+///| Somebody says there who they are, and comes back with a code. Their device gives it to the server with a key `A` that it
+///| made for this one time, and is told which devices the others of the same account are on. All it can do with that is to
+///| ring at them. What a ring brings is the secret in a code that this device shows at the same time (`device_pair.pion`),
+///| sealed to each of them: the server has it in hand and cannot read it. It lets nobody in either. Both devices show the same
+///| digits then, and the person is asked on each of them.
+
+import "crypto"
+import "hpke"
+
+pub let tag_afk_login : String = "monoid.link/afk-login/v1\u{0000}"
+pub let tag_account_bind : String = "monoid.link/account-bind/v1\u{0000}"
+pub let tag_account_ring : String = "monoid.link/account-ring/v1\u{0000}"
+
+///| What a ring is about: another device of theirs shows a code (`PairSide::Shows`). There is nothing else yet.
+pub let ring_kind_pair : String = "pair"
+
+///| Random bytes it takes to seal one to one device.
+pub let ring_random_len : Int = hpke::xwing_encap_seed_len
+
+// The only form there is: HPKE in base mode, with suite 2.
+let ring_form : Int = 2
+let ring_secret_len : Int = 32
+let ring_len : Int = 1 + hpke::xwing_enc_len + ring_secret_len + 16
+
+///| The `nonce` that is asked for with the sign-in: what comes of it is for whoever has `A`, and for nobody else.
+pub fn login_nonce(pk : Bytes) -> String {
+  b64url_encode(crypto::sha256(concat2(tag_afk_login.to_bytes(), pk)))
+}
+
+///| (RFC 7636, `S256`)
+pub fn login_challenge(verifier : String) -> String {
+  b64url_encode(crypto::sha256(verifier.to_bytes()))
+}
+
+///| `A`, of the secret `sk`, says that the person `user_id` is of the account it signed in to, for their device `device_id`.
+///| `account_token` is what the server gave it for the code.
+pub fn sign_account_bind(sk : Bytes, account_token : String, user_id : String, device_id : String, at_ms : Int64) -> Result[Bytes, CoreError] {
+  match (uuid_to_bytes(user_id), uuid_to_bytes(device_id)) {
+    (Ok(user), Ok(device)) => {
+      let what = concat_all([
+        tag_account_bind.to_bytes(), crypto::sha256(account_token.to_bytes()), user, device, u64_be_bytes(at_ms.to_uint64()),
+      ])
+      match crypto::ed25519_sign(sk, what) { Ok(sig) => Ok(sig); Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e))) }
+    }
+    _ => Err(CoreError::InvalidEncoding("a person and a device go by their ids"))
+  }
+}
+
+fn ring_aad(kind : String, ring_id : String, device_id : String) -> Result[Bytes, CoreError] {
+  let mut out = tag_account_ring + kind
+  for id in [ring_id, device_id] {
+    match uuid_to_bytes(id) {
+      Ok(b) => match bytes_to_uuid(b) { Ok(s) => { out = out + "\u{0000}" + s }; Err(e) => return Err(CoreError::InvalidEncoding(e)) }
+      Err(e) => return Err(CoreError::InvalidEncoding(e))
+    }
+  }
+  Ok(out.to_bytes())
+}
+
+///| `secret` for the device `device_id` alone, whose box key is `pk_box`. `random` is fresh each time, and the caller's to wipe.
+pub fn seal_ring(kind : String, ring_id : String, device_id : String, pk_box : Bytes, secret : Bytes, random : Bytes) -> Result[Bytes, CoreError] {
+  if secret.length() != ring_secret_len || random.length() != ring_random_len {
+    return Err(CoreError::InvalidLength("a ring takes a secret of 32 bytes, and 64 random ones"))
+  }
+  if box_suite_of(pk_box)? != suite_id_v2 { return Err(CoreError::BoxKeyTooOld(device_id)) }
+  let aad = ring_aad(kind, ring_id, device_id)?
+  let (enc, sender) = match hpke::setup_sender(hpke_suite_v2()?, pk_box, tag_account_ring.to_bytes(), random) {
+    Ok(pair) => pair
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  let sealed = sender.seal(aad, secret)
+  sender.wipe()
+  let mut head = Bytes::new(1)
+  head[0] = ring_form.to_byte()
+  match sealed { Ok(ct) => Ok(concat_all([head, enc, ct])); Err(e) => Err(CoreError::HpkeFailure(hpke::hpke_error_message(e))) }
+}
+
+///| The secret in `sealed`, which came as this ring to this device. `sk_box`: the secret of its box key.
+pub fn open_ring(kind : String, ring_id : String, device_id : String, sk_box : Bytes, sealed : Bytes) -> Result[Bytes, CoreError] {
+  if sealed.length() != ring_len || sealed[0].to_int() != ring_form { return Err(CoreError::InvalidEncoding("no ring that is known here")) }
+  let aad = ring_aad(kind, ring_id, device_id)?
+  let cut = 1 + hpke::xwing_enc_len
+  let rx = match hpke::setup_recipient(hpke_suite_v2()?, sealed.slice(1, cut), sk_box, tag_account_ring.to_bytes()) {
+    Ok(ctx) => ctx
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  let opened = rx.open(aad, sealed.slice(cut, sealed.length()))
+  rx.wipe()
+  match opened { Ok(secret) => Ok(secret); Err(_) => Err(CoreError::DecryptFailed) }
+}

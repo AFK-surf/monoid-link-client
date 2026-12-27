@@ -31,9 +31,19 @@ pub struct WebPage {
   mut on_phone : Bool
   /// What it is called among their devices ("iPhone · Safari"), or nothing.
   mut device_name : String
+  /// This is the app, and no page in a browser.
+  mut in_app : Bool
   /// Their chats on another device of theirs, or from there: how far that is, and its own line to the server.
   mut pair : Option[Pair]
   mut pair_line : Int
+  /// They are back from signing in, and the address they go to for that, once what it takes is kept (`sign_in.pion`).
+  mut sign_in : Option[SignIn]
+  mut goes_to : String
+  /// The page was told last that somebody here is signed in.
+  mut told_in : link_ui::SignInNow
+  /// Another device of theirs rings here, and the last ring that was asked about, or went out from here.
+  mut rung : Option[Rung]
+  mut rung_last : String
   /// Whom this device is about to be, while that is being kept.
   mut moving_in : Option[MovesIn]
   /// What the page was told last (`Ev::KeptElsewhere`).
@@ -65,8 +75,8 @@ fn WebPage::new(host : Host, emit : (link_ui::Ev) -> Unit) -> WebPage {
   WebPage::{
     host: host.watched(), emit, selves: [], tab_locked: false, store_corrupt: false, boot_store_done: false, boot_hash_done: false,
     pending_clear_notify: false, active_clear_in_flight: false, pending_boot_cmds: [], looked_at: false, on_phone: false,
-    device_name: "",
-    pair: None, pair_line: pair_lines_from, moving_in: None, elsewhere: false, cleared_as_elsewhere: false, promised: [],
+    device_name: "", in_app: false,
+    pair: None, pair_line: pair_lines_from, sign_in: None, goes_to: "", told_in: link_ui::SignInNow::Out, rung: None, rung_last: "", moving_in: None, elsewhere: false, cleared_as_elsewhere: false, promised: [],
     devices_told: [], taken_out: false, put_out_by: None, last_at: 0, ready: false, whole: false, whole_asked: false,
     entered: false,
   }
@@ -252,7 +262,7 @@ fn go_by(page : WebPage, name : String) -> Unit {
 /// Whether there is anything to `r` that its person would miss.
 fn is_somebody(r : WebRuntime) -> Bool {
   r.state.channels.length() > 0 || r.state.joins.length() > 0 || r.state.mates.length() > 0 ||
-    r.in_flight_creates.length() > 0 || r.card_waiters.length() > 0
+    r.in_flight_creates.length() > 0 || r.card_waiters.length() > 0 || r.state.in_account
 }
 
 /// Whether the place of `r` is taken, if only by something that is just going on: they look at an invitation, or are about to
@@ -284,7 +294,7 @@ fn pair_of(page : WebPage) -> Pair {
         now_ms: page.host.now_ms,
         random: page.randoms(),
         log: fn(why : String) -> Unit { page.log(why) },
-        tell: fn(now : link_ui::PairNow) -> Unit { (page.emit)(link_ui::Ev::Pair(now)) },
+        tell: fn(now : link_ui::PairNow) -> Unit { told_pair(page, now) },
         on_phone: fn() -> Bool { page.on_phone },
         device_name: fn() -> String { page.device_name },
         mine: fn() -> Array[WebState] {
@@ -354,10 +364,11 @@ fn pair_of(page : WebPage) -> Pair {
   }
 }
 
-/// Whether `id` is a line of a pairing. If it is the one there is, `take` is told what came of it.
+/// Whether `id` is a line of a pairing. If it is the one there is, `take` is told what came of it. (That may have been the end
+/// of what a ring waits for.)
 fn on_pair_line(page : WebPage, id : Int, take : (Pair) -> Unit) -> Bool {
   if id < pair_lines_from { return false }
-  match page.pair { Some(p) if id == page.pair_line => take(p); _ => () }
+  match page.pair { Some(p) if id == page.pair_line => { take(p); ring_due(page) }; _ => () }
   true
 }
 
@@ -409,7 +420,11 @@ fn move_in(page : WebPage, given : Array[WebState], then : (Bool) -> Unit) -> Un
   for r in page.selves { mine.push(ComesIn::{ at: r.at, next: r.state }) }
   let who = places(mine, !is_taken(page.first()), given)
   page.moving_in = Some(MovesIn::{ who, then })
-  for one in who { store_state(page, one.at, one.next) }
+  for one in who {
+    // (that is of this device, whoever is here)
+    if one.at == 0 { one.next.sign_in = page.first().state.sign_in }
+    store_state(page, one.at, one.next)
+  }
   page.op("store_told", "")
 }
 
@@ -441,9 +456,12 @@ fn moved_in(page : WebPage, kept : Bool) -> Unit {
     return ()
   }
   let anew : Array[WebRuntime] = []
+  // (somebody new was on the way into the account here: what was asked for them is not answered any more)
+  let mut goes_in : Option[SignIn] = None
   for one in m.who {
     let r = match page.self_at(one.at) {
       Some(r) => {
+        if page.sign_in is Some(me) && me.over { goes_in = Some(me) }
         forget_who_was_here(r)
         r.state = one.next
         r
@@ -463,6 +481,7 @@ fn moved_in(page : WebPage, kept : Bool) -> Unit {
     save_state(first, named=true)
   }
   go_on_as_kept(page, anew, fn() -> Unit { (m.then)(true) })
+  if goes_in is Some(me) { go_in(page, me) }
   // What was meant for whoever was here goes on as whoever is. Only: nobody has everything wiped who did not ask for it.
   let waiting = page.pending_boot_cmds.copy()
   page.pending_boot_cmds.clear()
@@ -533,12 +552,20 @@ fn read_since(r : WebRuntime, alone : Bool) -> Unit {
 }
 
 /// Goes on as `r.state.display_name` wherever that is another name than the server has: with a few devices, any of them may
-/// have changed it. (What was changed here and did not get through, the page was told so.)
+/// have changed it. (What was changed here and did not get through, the page was told so.) And any of them may have signed in.
 fn read_my_name(r : WebRuntime) -> Unit {
   let gen = r.state_gen
+  let was_in = r.state.in_account
   api_request(r, "GET", "/api/v1/me", "", true, true, fn(st : Int, body : String) -> Unit {
     if gen != r.state_gen || !parse_http_status_ok(st) { return () }
-    let there = json::parse(body).unwrap_or(json::Json::null()).get_str("display_name").unwrap_or("")
+    let j = json::parse(body).unwrap_or(json::Json::null())
+    // (what this device did in between is later than what the server said)
+    if was_in == r.state.in_account && j.get_bool("signed_in").unwrap_or(was_in) != was_in {
+      r.state.in_account = !was_in
+      save_state(r)
+      if r.page.sign_in is None { tell_sign_in(r.page) }
+    }
+    let there = j.get_str("display_name").unwrap_or("")
     if there == r.state.display_name { return () }
     if there == "" {
       put_display_name(r, fn(_st : Int, _resp : String) -> Unit { () })
@@ -554,6 +581,7 @@ fn read_my_name(r : WebRuntime) -> Unit {
 
 /// Nothing is left here, of nobody.
 fn clear_state_and_reset(page : WebPage) -> Unit {
+  no_sign_in(page)
   match page.pair { Some(p) => p.halt(); None => () }
   page.moving_in = None
   for r in page.selves {
@@ -589,6 +617,7 @@ fn all_wiped(page : WebPage) -> Unit {
   (page.emit)(link_ui::Ev::HydrateProfile("", ""))
   tell_kept_elsewhere(page)
   account_told(first)
+  tell_sign_in(page)
   match by {
     Some(name) => (page.emit)(link_ui::Ev::RemovedHere(name))
     None => if tell { (page.emit)(link_ui::Ev::LocalChatsCleared) }
@@ -599,7 +628,10 @@ fn all_wiped(page : WebPage) -> Unit {
 /// has other devices, their chats go on on those: it is this device that is taken off them.
 fn clear_everybody(page : WebPage) -> Unit {
   if page.active_clear_in_flight { return () }
-  // (nobody comes to be here from now on. While the chats go over it is not asked for: `Cmd::ClearLocalChats`)
+  // (nobody comes to be here from now on, nor is anybody put into an account because of what ends here. While the chats go over
+  // it is not asked for: `Cmd::ClearLocalChats`)
+  no_sign_in(page)
+  drops_begun(page, all=true)
   match page.pair { Some(p) => p.stop(); None => () }
   page.active_clear_in_flight = true
   page.cleared_as_elsewhere = page.cleared_as_elsewhere || page.elsewhere
@@ -611,6 +643,8 @@ fn clear_everybody(page : WebPage) -> Unit {
 /// their chats by now. To try it again is to say yes to that.
 fn clear_failed(page : WebPage, why : link_ui::Notice) -> Unit {
   page.active_clear_in_flight = false
+  // (whoever was about to sign in is not any more)
+  tell_sign_in(page)
   if only_here_by_now(page) {
     page.cleared_as_elsewhere = false
     return (page.emit)(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsOnlyHere))
@@ -785,7 +819,11 @@ fn take_off_as(page : WebPage, i : Int, stay : Array[Int]) -> Unit {
       }
     })
     // (nobody has the key it is asked with once this is over: whether the server heard it makes no difference)
-    LetsGo::SignsOut => api_request(r, "POST", "/api/v1/auth/logout", "{}", true, true, fn(_st : Int, _b : String) -> Unit { take_off_as(page, i + 1, stay) })
+    LetsGo::SignsOut => {
+      let out = fn() -> Unit { api_request(r, "POST", "/api/v1/auth/logout", "{}", true, true, fn(_st : Int, _b : String) -> Unit { take_off_as(page, i + 1, stay) }) }
+      // (or the others of the account go on ringing at a device that is none)
+      if r.state.in_account { api_request(r, "DELETE", "/api/v1/me/account", "", true, true, fn(_st : Int, _b : String) -> Unit { out() }) } else { out() }
+    }
     LetsGo::NotYet => clear_failed(page, link_ui::Notice::ClearChatsNotListed(link_ui::Why::Again))
   }
 }

@@ -1,6 +1,6 @@
 import { pairWords } from "./pair-words.mjs";
 
-function answers(body, word, send) {
+function answers(body, word, digits, send) {
   const choices = document.createElement("div");
   choices.className = "pair-answers";
   choices.setAttribute("role", "group");
@@ -12,15 +12,15 @@ function answers(body, word, send) {
   no.textContent = word("ask_no");
   yes.textContent = word("ask_yes");
   no.autofocus = true;
-  function answer(command) {
+  function answer(...command) {
     // A superseded prompt must never answer a later one, even with the
     // same digits. Lock both buttons before calling back into the host.
     if (choices.parentNode !== body || no.disabled) return;
     no.disabled = yes.disabled = true;
-    if (!send(command) && choices.parentNode === body) no.disabled = yes.disabled = false;
+    if (!send(...command) && choices.parentNode === body) no.disabled = yes.disabled = false;
   }
   no.onclick = () => answer("PairNo");
-  yes.onclick = () => answer("PairYes");
+  yes.onclick = () => answer("PairYes", digits);
   choices.append(no, yes);
   body.append(choices);
   if (body.closest("dialog[open]")) no.focus({ preventScroll: true });
@@ -64,7 +64,7 @@ export function showPair({ body, now, lang, send, qr = drawCode, retry, encoder,
       warning.id = "pair-warning";
       warning.textContent = word("ask_warn");
       body.append(warning);
-      answers(body, word, send);
+      answers(body, word, digits, send);
       return word(phone ? "ask_title_phone" : "ask_title_computer");
     }
     case "Moving":

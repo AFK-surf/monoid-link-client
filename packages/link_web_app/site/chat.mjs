@@ -1169,7 +1169,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       if (state.pair !== now) return;
       const title = showPair({
         body, now, lang, retry: w.retry, encoder, stale: () => offerRefresh(now),
-        send: t => state.pair === now && command(t),
+        send: (...c) => state.pair === now && command(...c),
       });
       setText(byId("dialog-title"), title || w.pairToComputer);
     } catch (url) {

@@ -1,0 +1,2367 @@
+// Signing in, with the whole of each device: its page, what is kept there, and its lines. The server and AFK ID have what this
+// takes of them and nothing else, and they are as strict as the real ones about who asks. (The real server is walked against
+// where that is: this is about what the devices do, whatever happens in between.)
+
+import "crypto"
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+/// A device of somebody.
+struct SiDevice {
+  name : String
+  phone : Bool
+  mut page : Option[WebPage]
+  /// So many times it was opened: what was asked by a page that is closed is answered to nobody.
+  mut opened : Int
+  /// What is kept there, by where: "3@1" is a part, "@1" is what has them.
+  kept : Map[String, String]
+  mut keeps : Bool
+  /// What was to be written there last, for whoever is first, whether it was or not.
+  mut told_to_keep : String
+  /// So many times something was written there, and so many of these its page knows to be kept.
+  mut puts : Int
+  mut sure : Int
+  /// What its page was told of signing in and of the pairing, a word each. And the code, the digits, and where to go.
+  told : Array[String]
+  mut code : String
+  mut digits : String
+  mut goes_to : String
+  mut went : Int
+  mut wake_at : Int64
+  mut online : Bool
+  /// By so much its clock is ahead of the server's.
+  mut ahead : Int64
+}
+
+struct SiLine {
+  of : SiDevice
+  id : Int
+  /// The room it is in and as whom, or the device it is of.
+  room : String
+  shows : Bool
+  mut device_id : String
+}
+
+/// Somebody at AFK ID, on their way back from there.
+struct SiCode {
+  who : String
+  nonce : String
+  challenge : String
+  client : String
+  back : String
+}
+
+struct SiRing {
+  id : String
+  account : String
+  to : Map[String, String]
+  mut taken_by : String
+}
+
+struct SiWorld {
+  /// Where the pages are from.
+  mut origin : String
+  mut now : Int64
+  mut count : Int
+  devices : Array[SiDevice]
+  mut lines : Array[SiLine]
+  on_way : Array[() -> Unit]
+  mut at : Int
+  people : Array[PtPerson]
+  /// Whose each session is, by the device it is of.
+  sessions : Map[String, String]
+  codes : Map[String, SiCode]
+  /// Who signed in, by the token they have: the account, the key, and till when the server knows them.
+  logins : Map[String, (String, String, Int64)]
+  mut login_lasts : Int64
+  accounts : Map[String, String]
+  rings : Array[SiRing]
+  /// All that the server was asked, and all it was told.
+  asked : Array[String]
+  bodies : Array[String]
+  /// What it says in the place of what it would.
+  mut says : (String) -> Option[(Int, String)]
+  /// Which of its answers take their time, by whom and what was asked, and those that wait to be let go (`SiWorld::answers`).
+  mut holds : (String) -> Bool
+  mut late : Array[(String, () -> Unit)]
+  /// Whether what a device says into the room of a pairing gets there. If not, its line breaks with it.
+  mut passes : (SiDevice) -> Bool
+}
+
+fn si_world() -> SiWorld {
+  SiWorld::{
+    origin: "https://monoid.link", now: made_ms, count: 0, devices: [], lines: [], on_way: [], at: 0, people: [], sessions: Map::new(), codes: Map::new(),
+    logins: Map::new(), login_lasts: 900000L, accounts: Map::new(), rings: [], asked: [], bodies: [],
+    says: fn(_what : String) -> Option[(Int, String)] { None },
+    holds: fn(_what : String) -> Bool { false },
+    late: [],
+    passes: fn(_d : SiDevice) -> Bool { true },
+  }
+}
+
+fn SiWorld::random(self : SiWorld, n : Int) -> Bytes {
+  let mut out = Bytes::new(0)
+  while out.length() < n {
+    self.count = self.count + 1
+    out = link_core::concat2(out, crypto::sha256(("signing in " + self.count.to_string()).to_bytes()))
+  }
+  out.slice(0, n)
+}
+
+fn SiWorld::id(self : SiWorld) -> String { must_str(new_uuid_v4(fn(n : Int) -> Result[Bytes, String] { Ok(self.random(n)) }), "an id") }
+
+fn si_word(now : link_ui::SignInNow) -> String {
+  "*" + (match now {
+    link_ui::SignInNow::Out => "out"
+    link_ui::SignInNow::Going => "going"
+    link_ui::SignInNow::Back => "back"
+    link_ui::SignInNow::Rings(any) => if any { "rings" } else { "no ring" }
+    link_ui::SignInNow::In(more) => if more { "in alone" } else { "in" }
+    link_ui::SignInNow::Failed(why, already) => (match why {
+      link_ui::SignInWhy::Offline => "offline"
+      link_ui::SignInWhy::Later => "later"
+      link_ui::SignInWhy::Again => "again"
+      link_ui::SignInWhy::Full => "full"
+    }) + (if already { " but in" } else { "" })
+  })
+}
+
+// ---- A device ----
+
+fn SiWorld::device(self : SiWorld, name : String, phone : Bool) -> SiDevice {
+  let d = SiDevice::{
+    name, phone, page: None, opened: 0, kept: Map::new(), keeps: true, told_to_keep: "", puts: 0, sure: 0, told: [], code: "", digits: "", goes_to: "", went: 0,
+    wake_at: 0L, online: true, ahead: 0L,
+  }
+  self.devices.push(d)
+  d
+}
+
+fn SiDevice::run(self : SiDevice) -> WebPage { must_some(self.page, "the page of " + self.name) }
+
+fn SiDevice::first(self : SiDevice) -> WebState { self.run().first().state }
+
+fn SiDevice::hears(self : SiDevice, kind : String, more~ : Array[(String, json::Json)] = []) -> Unit {
+  let all : Array[(String, json::Json)] = [("t", json::Json::str(kind))]
+  for one in more { all.push(one) }
+  self.run().hears(json_str(json::Json::obj(all)))
+}
+
+/// Somebody looks at it now, or nobody does.
+fn SiDevice::is_looked_at(self : SiDevice, on : Bool) -> Unit { self.hears("here", more=[("on", json::Json::bool(on))]) }
+
+/// The chats there, and whose each is.
+fn SiDevice::chats(self : SiDevice) -> String {
+  let out : Array[String] = []
+  for r in self.run().selves { for ch in r.state.channels { out.push(ch.channel_id) } }
+  out.sort()
+  out.join(" ")
+}
+
+/// What it was told since this was asked the last time.
+fn SiDevice::news(self : SiDevice) -> String {
+  let out = self.told.join(", ")
+  self.told.clear()
+  out
+}
+
+fn si_kept_at(arg : String) -> (String, String) {
+  let colon = arg.index_of(":")
+  (arg.slice(0, colon).to_string(), arg.slice(colon + 1, arg.length()).to_string())
+}
+
+fn SiWorld::does(self : SiWorld, d : SiDevice, kind : String, arg : String) -> Unit {
+  let run = d.opened
+  let says = fn(what : String, more : Array[(String, json::Json)]) -> Unit {
+    self.on_way.push(fn() -> Unit { if d.opened == run { d.hears(what, more=more) } })
+  }
+  if kind == "store_part" {
+    let (at, text) = si_kept_at(arg)
+    if d.keeps { d.kept.set(at, text) }
+  } else if kind == "store_put" {
+    let (at, text) = si_kept_at(arg)
+    let place = at.index_of("@")
+    if place < 0 { d.told_to_keep = text }
+    d.puts = d.puts + 1
+    if d.keeps {
+      d.kept.set(if place < 0 { "@0" } else { at.slice(place, at.length()).to_string() }, text)
+      d.kept.set("n" + (if place < 0 { "@0" } else { at.slice(place, at.length()).to_string() }), if place < 0 { at } else { at.slice(0, place).to_string() })
+    }
+  } else if kind == "store_told" {
+    let (all, ok) = (d.puts, d.keeps)
+    self.on_way.push(fn() -> Unit {
+      d.sure = all
+      if d.opened == run { d.hears("stored", more=[("ok", json::Json::bool(ok))]) }
+    })
+  } else if kind == "store_clear" {
+    d.kept.clear()
+    says("store_clear_ok", [])
+  } else if kind == "second_half" {
+    says("second_half", [("ok", json::Json::bool(true))])
+  } else if kind == "pair_after" {
+    let ms = arg.to_int().unwrap_or(0)
+    d.wake_at = if ms > 0 { self.now + ms.to_int64() } else { 0L }
+  } else if kind == "log_error" {
+    d.told.push("(" + arg + ")")
+  }
+}
+
+/// The page is opened there, with what is kept there.
+fn SiWorld::opens(self : SiWorld, d : SiDevice, looked_at~ : Bool = true) -> Unit {
+  self.closes(d)
+  let texts : Array[String] = []
+  let kept_at = fn(place : String) -> Array[(String, json::Json)] {
+    let lengths : Array[json::Json] = []
+    for n in 0..<d.kept.get("n" + place).unwrap_or("0").to_int().unwrap_or(0) {
+      let text = d.kept.get(n.to_string() + (if place == "@0" { "" } else { place })).unwrap_or("")
+      texts.push(text)
+      lengths.push(json::Json::int(text.length().to_int64()))
+    }
+    [("value", json::Json::str(d.kept.get(place).unwrap_or(""))), ("parts", json::Json::arr(lengths))]
+  }
+  let first = kept_at("@0")
+  let others : Array[json::Json] = []
+  for at in 1..<9 {
+    if d.kept.get("@" + at.to_string()) is Some(_) {
+      let one = kept_at("@" + at.to_string())
+      one.push(("at", json::Json::int(at.to_int64())))
+      others.push(json::Json::obj(one))
+    }
+  }
+  first.push(("others", json::Json::arr(others)))
+  let run = d.opened
+  let read = [0]
+  d.page = Some(WebPage::start(Host::{
+    ..nowhere(),
+    now_ms: fn() -> Int64 { self.now + d.ahead },
+    origin: fn() -> String { self.origin },
+    random: fn(n : Int) -> Result[Bytes, String] { Ok(self.random(n)) },
+    op: fn(kind : String, arg : String) -> Unit { self.does(d, kind, arg) },
+    http_open: fn(id : Int, method : String, path : String, headers : Array[(String, String)], body : Bytes) -> Int {
+      self.on_way.push(fn() -> Unit {
+        let (status, answer) = if d.online { self.serve(d, method, path, headers, body.to_string()) } else { (0, "") }
+        let hears = fn() -> Unit { if d.opened == run { d.run().answered(id, status, answer) } }
+        let what = d.name + " " + method + " " + path.replace("/api/v1/", "")
+        if (self.holds)(what) { self.late.push((what, hears)) } else { hears() }
+      })
+      1
+    },
+    ws_open: fn(id : Int, url : String) -> Int {
+      self.on_way.push(fn() -> Unit { if d.opened == run { self.line_comes(d, id, url) } })
+      1
+    },
+    ws_send: fn(id : Int, text : String) -> Int {
+      self.on_way.push(fn() -> Unit { self.line_hears(d, id, text) })
+      1
+    },
+    ws_close: fn(id : Int) -> Unit { self.on_way.push(fn() -> Unit { self.line_goes(d, id) }) },
+    read: fn(_n : Int) -> String {
+      read[0] = read[0] + 1
+      texts[read[0] - 1]
+    },
+  }, fn(ev : link_ui::Ev) -> Unit {
+    match ev {
+      link_ui::Ev::SignIn(now) => d.told.push(si_word(now))
+      link_ui::Ev::OpenUrl(url) => {
+        debug_assert(d.sure == d.puts, "nobody is sent away before what it takes is kept")
+        d.goes_to = url
+        d.went = d.went + 1
+      }
+      link_ui::Ev::Pair(now) => {
+        match now {
+          link_ui::PairNow::Code(link) => d.code = link
+          link_ui::PairNow::Ask(digits, _) | link_ui::PairNow::Digits(digits, _) | link_ui::PairNow::Rung(digits, _) => d.digits = digits
+          _ => ()
+        }
+        let word = pt_word(now)
+        if d.told.length() == 0 || d.told[d.told.length() - 1] != word { d.told.push(word) }
+      }
+      _ => ()
+    }
+  }))
+  d.hears("store_get_ok", more=first)
+  d.hears("boot_hash", more=[("hash", json::Json::str("")), ("phone", json::Json::bool(d.phone)), ("name", json::Json::str(d.name))])
+  if looked_at { d.is_looked_at(true) }
+  self.settle()
+}
+
+fn SiWorld::closes(self : SiWorld, d : SiDevice) -> Unit {
+  d.opened = d.opened + 1
+  d.wake_at = 0L
+  for line in self.lines.copy() { if line.of.name == d.name { self.line_goes(d, line.id) } }
+}
+
+// ---- Time ----
+
+/// Whatever is under way gets there, and then the clock goes on, till it is so or for `most` ms.
+fn SiWorld::until(self : SiWorld, so : () -> Bool, most~ : Int64 = 900000L) -> Bool {
+  let end = self.now + most
+  while !so() {
+    if self.at < self.on_way.length() {
+      let next = self.on_way[self.at]
+      self.at = self.at + 1
+      next()
+    } else {
+      let mut who : Option[SiDevice] = None
+      for d in self.devices {
+        if d.wake_at > 0L && !(who is Some(w) && w.wake_at <= d.wake_at) { who = Some(d) }
+      }
+      match who {
+        Some(d) if d.wake_at <= end => {
+          if d.wake_at > self.now { self.now = d.wake_at }
+          d.wake_at = 0L
+          d.hears("pair_time")
+        }
+        _ => {
+          self.now = end
+          return so()
+        }
+      }
+    }
+  }
+  true
+}
+
+fn SiWorld::settle(self : SiWorld) -> Unit { let _ = self.until(fn() -> Bool { self.at >= self.on_way.length() }, most=0L) }
+
+fn SiWorld::goes_by(self : SiWorld, ms : Int64) -> Unit { let _ = self.until(fn() -> Bool { false }, most=ms) }
+
+/// The answers to `what` that were held back get there now.
+fn SiWorld::answers(self : SiWorld, what : String) -> Unit {
+  let late = self.late
+  self.late = []
+  for one in late { if one.0 == what { self.on_way.push(one.1) } else { self.late.push(one) } }
+  debug_assert(self.late.length() < late.length(), "nothing was asked that is " + what)
+  self.settle()
+}
+
+/// Till `d` was told this last.
+fn SiWorld::told(self : SiWorld, d : SiDevice, word : String, most~ : Int64 = 60000L) -> Unit {
+  if !self.until(fn() -> Bool { d.told.length() > 0 && d.told[d.told.length() - 1] == word }, most=most) {
+    let all : Array[String] = []
+    for one in self.devices { all.push(one.name + ": " + one.told.join(", ")) }
+    panic("never came to it: " + d.name + " " + word + "\n  " + all.join("\n  ") + "\n  " + self.asked.join("\n  "))
+  }
+}
+
+// ---- The lines ----
+
+fn SiWorld::line_comes(self : SiWorld, d : SiDevice, id : Int, url : String) -> Unit {
+  if !d.online { return d.run().line_down(id, 1006, "") }
+  let room = url.index_of("room_id=")
+  if room < 0 {
+    self.lines.push(SiLine::{ of: d, id, room: "", shows: false, device_id: "" })
+    return d.run().line_up(id)
+  }
+  let end = url.index_of("&role=")
+  let line = SiLine::{ of: d, id, room: url.slice(room + 8, end).to_string(), shows: url.ends_with("=app"), device_id: "" }
+  for other in self.lines.copy() {
+    if other.room == line.room && other.shows == line.shows {
+      self.lines = si_without(self.lines, other)
+      other.of.run().line_down(other.id, 1000, "replaced")
+    }
+  }
+  self.lines.push(line)
+  d.run().line_up(id)
+  let there = self.across(line)
+  d.run().line_says(id, "{\"v\":2,\"type\":\"joined\",\"peer_online\":" + (if there is Some(_) { "true" } else { "false" }) + "}")
+  if there is Some(o) { o.of.run().line_says(o.id, "{\"v\":2,\"type\":\"peer_status\",\"online\":true}") }
+}
+
+fn si_without(all : Array[SiLine], one : SiLine) -> Array[SiLine] {
+  let out : Array[SiLine] = []
+  for line in all { if line.of.name != one.of.name || line.id != one.id { out.push(line) } }
+  out
+}
+
+fn SiWorld::across(self : SiWorld, line : SiLine) -> Option[SiLine] {
+  for o in self.lines { if line.room != "" && o.room == line.room && o.shows != line.shows { return Some(o) } }
+  None
+}
+
+fn SiWorld::line(self : SiWorld, d : SiDevice, id : Int) -> Option[SiLine] {
+  for line in self.lines { if line.of.name == d.name && line.id == id { return Some(line) } }
+  None
+}
+
+fn SiWorld::line_goes(self : SiWorld, d : SiDevice, id : Int) -> Unit {
+  let line = match self.line(d, id) { Some(line) => line; None => return () }
+  let there = self.across(line)
+  self.lines = si_without(self.lines, line)
+  if there is Some(o) { o.of.run().line_says(o.id, "{\"v\":2,\"type\":\"peer_status\",\"online\":false}") }
+}
+
+fn SiWorld::line_hears(self : SiWorld, d : SiDevice, id : Int, text : String) -> Unit {
+  let line = match self.line(d, id) { Some(line) => line; None => return () }
+  let j = must_json(text)
+  let kind = j.get_str("type").unwrap_or("")
+  if kind == "auth" {
+    line.device_id = si_device_of(j.get_str("token").unwrap_or(""))
+    d.run().line_says(id, "{\"v\":1,\"type\":\"auth_ok\",\"here\":{}}")
+    for ring in self.rings { if ring.taken_by == "" && ring.to.get(line.device_id) is Some(_) { self.rings_at(line, ring.id) } }
+  } else if kind == "ping" {
+    if line.room != "" { d.run().line_says(id, "{\"v\":2,\"type\":\"pong\"}") }
+  } else if kind == "frame" {
+    if !(self.passes)(d) {
+      self.line_goes(d, id)
+      return d.run().line_down(id, 1006, "")
+    }
+    self.bodies.push(text)
+    let there = self.across(line)
+    if there is Some(o) { o.of.run().line_says(o.id, "{\"v\":2,\"type\":\"frame\",\"payload_b64\":\"" + j.get_str("payload_b64").unwrap_or("") + "\"}") }
+    // (that may have ended it here)
+    if self.line(d, id) is Some(_) { d.run().line_says(id, "{\"v\":2,\"type\":\"frame_ack\",\"delivered\":" + (if there is Some(_) { "1" } else { "0" }) + "}") }
+  }
+}
+
+fn SiWorld::rings_at(self : SiWorld, line : SiLine, id : String, kind~ : String = "pair") -> Unit {
+  line.of.run().line_says(line.id, "{\"v\":1,\"type\":\"account_ring\",\"ring_id\":\"" + id + "\",\"kind\":\"" + kind + "\",\"until_ms\":" + (self.now + 270000L).to_string() + "}")
+}
+
+/// The line of its own that `d` has.
+fn SiWorld::own_line(self : SiWorld, d : SiDevice) -> SiLine {
+  for line in self.lines { if line.of.name == d.name && line.room == "" { return line } }
+  panic(d.name + " has no line")
+}
+
+/// So many times `d` asked for what a ring brings.
+fn SiWorld::takes(self : SiWorld, d : SiDevice) -> Int {
+  let mut n = 0
+  for one in self.asked { if one.starts_with(d.name + " POST me/account/rings/") { n = n + 1 } }
+  n
+}
+
+// ---- The server ----
+
+fn si_device_of(token : String) -> String { token.replace("Bearer ", "").replace("session of ", "") }
+
+fn SiWorld::person(self : SiWorld, uid : String) -> PtPerson {
+  for one in self.people { if one.uid == uid { return one } }
+  panic("the server knows nobody called " + uid)
+}
+
+fn SiWorld::serve(self : SiWorld, d : SiDevice, method : String, path : String, headers : Array[(String, String)], body : String) -> (Int, String) {
+  let what = method + " " + path.replace("/api/v1/", "")
+  self.asked.push(d.name + " " + what)
+  self.bodies.push(body)
+  if (self.says)(what) is Some(answer) { return answer }
+  let head = fn(name : String) -> String {
+    for h in headers { if h.0 == name { return h.1 } }
+    ""
+  }
+  let no = fn(status : Int, code : String) -> (Int, String) { (status, "{\"code\":\"" + code + "\",\"message\":\"\"}") }
+  let j = if body == "" { json::Json::null() } else { must_json(body) }
+  // (whoever signs says when that is, by the clock here)
+  let is_far = fn(at_ms : Int64) -> Bool { at_ms > self.now + 60000L || at_ms < self.now - 60000L }
+  let signed_at = head("X-Monoid-Timestamp-Ms")
+  if signed_at != "" && is_far(json_get_i64_any(must_json("{\"at_ms\":" + signed_at + "}"), "at_ms")) {
+    return (400, "{\"code\":\"clock_skew\",\"message\":\"\",\"server_time_ms\":" + self.now.to_string() + "}")
+  }
+  let actor = head("X-Monoid-Actor-Id")
+  if what.starts_with("POST account/") {
+    debug_assert(head("X-Monoid-Actor-Kind") == "account" && head("Authorization") == "", "it is nobody the server knows who asks")
+    return self.account(what, actor, j)
+  }
+  if what == "POST auth/guest" {
+    let uid = self.id()
+    self.people.push(PtPerson::{ uid, entries: [] })
+    self.sessions.set(actor, uid)
+    return (201, "{\"user_id\":\"" + uid + "\",\"session_token\":\"session of " + actor + "\",\"account_type\":\"guest\",\"expires_at_ms\":0}")
+  }
+  if what == "POST auth/guest/refresh" {
+    for one in self.people {
+      if one.entries.length() > 0 && is_device_active_on_chain(one.chain(), actor) {
+        self.sessions.set(actor, one.uid)
+        return (200, "{\"session_token\":\"session of " + actor + "\",\"expires_at_ms\":0}")
+      }
+    }
+    return no(401, "unauthorized")
+  }
+  let device_id = si_device_of(head("Authorization"))
+  let me = match self.sessions.get(device_id) { Some(uid) => self.person(uid); None => return no(401, "unauthorized") }
+  if what.starts_with("GET users/") { return (200, kc_entries_json_body(self.person(path.slice("/api/v1/users/".length(), path.length() - "/keychain".length()).to_string()).entries)) }
+  if what == "POST me/keychain/entries" {
+    let entry = must_core(link_core::person_entry_from_cbor_bytes(must_str(b64u_dec(j.get_str("entry_b64").unwrap_or("")), "an entry")), "an entry")
+    if me.entries.length() > 0 { let _ = must_core(link_core::apply_person_entry(me.chain(), entry), "an entry that holds") }
+    me.entries.push(entry)
+    return (201, "{}")
+  }
+  if what == "PUT me/account" {
+    debug_assert(head("X-Monoid-Actor-Kind") == "device" && actor == device_id, "a device of theirs signs it")
+    let token = j.get_str("account_token").unwrap_or("")
+    let (account, key) = match self.login(token) { Some(it) => it; None => return no(401, "login_over") }
+    if is_far(json_get_i64_any(j, "at_ms")) { return no(401, "pop_invalid") }
+    let id = fn(of : String) -> Bytes { must_str(link_core::uuid_to_bytes(of), "an id") }
+    let signed = link_core::concat_all([
+      "monoid.link/account-bind/v1\u{0000}".to_bytes(), crypto::sha256(token.to_bytes()), id(me.uid), id(device_id), link_core::u64_be_bytes(json_get_i64_any(j, "at_ms").to_uint64()),
+    ])
+    debug_assert(crypto::ed25519_verify(must_str(b64u_dec(key), "a key"), signed, must_str(b64u_dec(j.get_str("sig_b64").unwrap_or("")), "what they sign")), "and who signed in wants it")
+    self.accounts.set(me.uid, account)
+    return (200, "{\"signed_in\":true}")
+  }
+  if what == "DELETE me/account" {
+    self.accounts.remove(me.uid)
+    return (200, "{\"signed_in\":false}")
+  }
+  if what.starts_with("POST me/account/rings/") {
+    debug_assert(actor == device_id && what.ends_with("/take"), what)
+    for ring in self.rings {
+      if what == "POST me/account/rings/" + ring.id + "/take" && ring.to.get(device_id) is Some(sealed) && self.accounts.get(me.uid) == Some(ring.account) {
+        if ring.taken_by != "" && ring.taken_by != device_id { return no(409, "ring_over") }
+        ring.taken_by = device_id
+        return (200, "{\"kind\":\"pair\",\"sealed_b64\":\"" + sealed + "\",\"until_ms\":0}")
+      }
+    }
+    return no(404, "not_found")
+  }
+  if what == "GET me" { return (200, "{\"display_name\":\"\",\"signed_in\":" + (if self.accounts.get(me.uid) is Some(_) { "true" } else { "false" }) + "}") }
+  if what == "GET channels" { return (200, "{\"channels\":[]}") }
+  if what == "PATCH me" || what == "POST auth/logout" { return (200, "{}") }
+  // (nothing of a chat is had here)
+  no(503, "unavailable")
+}
+
+/// Who has this token, and the key it is good with, as long as that is.
+fn SiWorld::login(self : SiWorld, token : String) -> Option[(String, String)] {
+  match self.logins.get(token) { Some((account, key, until)) if self.now < until => Some((account, key)); _ => None }
+}
+
+/// An id as the server takes them: in small letters.
+fn si_is_id(s : String) -> Bool {
+  if s.length() != 36 { return false }
+  for i in 0..<36 {
+    let c = s.code_unit_at(i)
+    let dash = i == 8 || i == 13 || i == 18 || i == 23
+    if dash != (c == 45) || !(dash || (c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+  }
+  true
+}
+
+fn SiWorld::account(self : SiWorld, what : String, key : String, j : json::Json) -> (Int, String) {
+  let no = fn(status : Int, code : String) -> (Int, String) { (status, "{\"code\":\"" + code + "\",\"message\":\"\"}") }
+  if what == "POST account/login" {
+    let code = match self.codes.get(j.get_str("code").unwrap_or("")) { Some(c) => c; None => return no(401, "login_refused") }
+    self.codes.remove(j.get_str("code").unwrap_or(""))
+    let via = j.get_str("via").unwrap_or("")
+    let holds = link_core::login_nonce(must_str(b64u_dec(key), "a key")) == code.nonce && link_core::login_challenge(j.get_str("code_verifier").unwrap_or("")) == code.challenge
+    if !holds || (via == "app") != (code.client == "monoid-link-app") { return no(401, "login_refused") }
+    let token = "mla1." + self.id()
+    let over_at = self.now + self.login_lasts
+    self.logins.set(token, (code.who, key, over_at))
+    return (200, "{\"account_token\":\"" + token + "\",\"until_ms\":" + over_at.to_string() + "}")
+  }
+  let account = match self.login(j.get_str("account_token").unwrap_or("")) { Some((account, by)) if by == key => account; _ => return no(401, "login_over") }
+  if what == "POST account/devices" {
+    let all : Array[json::Json] = []
+    for one in self.people {
+      if self.accounts.get(one.uid) == Some(account) {
+        for dev in one.chain().active_devices() { all.push(json::Json::obj([("device_id", json::Json::str(dev.device_id)), ("pk_box_b64", json::Json::str(b64u(dev.pk_device_box)))])) }
+      }
+    }
+    return (200, json_str(json::Json::obj([("devices", json::Json::arr(all))])))
+  }
+  debug_assert(what == "POST account/rings" && j.get_str("kind") == Some("pair"), what)
+  let ring = SiRing::{ id: j.get_str("ring_id").unwrap_or(""), account, to: Map::new(), taken_by: "" }
+  let to = j.get_array("to").unwrap_or([])
+  // (one that it does not take, or that is there twice, and it rings at none of them)
+  if !si_is_id(ring.id) || to.length() < 1 || to.length() > 128 { return no(400, "invalid_args") }
+  for one in to {
+    let (id, sealed) = (one.get_str("device_id").unwrap_or(""), one.get_str("sealed_b64").unwrap_or(""))
+    if !si_is_id(id) || ring.to.get(id) is Some(_) { return no(400, "invalid_args") }
+    debug_assert(must_str(b64u_dec(sealed), "a box").length() == 1169, "as long as each of them is")
+    ring.to.set(id, sealed)
+  }
+  self.rings.push(ring)
+  for line in self.lines.copy() {
+    if ring.to.get(line.device_id) is Some(_) { self.on_way.push(fn() -> Unit { if self.line(line.of, line.id) is Some(_) { self.rings_at(line, ring.id) } }) }
+  }
+  (201, "{\"until_ms\":" + (self.now + 270000L).to_string() + "}")
+}
+
+/// So many of what the server was asked are this.
+fn SiWorld::count_of(self : SiWorld, what : String) -> Int {
+  let mut n = 0
+  for one in self.asked { if one == what { n = n + 1 } }
+  n
+}
+
+// ---- AFK ID ----
+
+/// What `name` is in the address `url`, as it stands there.
+fn si_part(url : String, name : String) -> String {
+  for one in url.slice(url.index_of("?") + 1, url.length()).to_string().split("&") {
+    if one.starts_with(name + "=") { return one.slice(name.length() + 1, one.length()).to_string() }
+  }
+  ""
+}
+
+/// `d` is sent to AFK ID, and `who` signs in there. What they come back with.
+fn SiWorld::at_afk(self : SiWorld, d : SiDevice, who : String) -> String {
+  d.run().asked(link_ui::Cmd::SignIn)
+  self.settle()
+  let url = d.goes_to
+  debug_assert(url.starts_with("https://auth.afk.surf/oauth2/authorize?response_type=code&scope=openid&resource=https%3A%2F%2Fmonoid.link&code_challenge_method=S256&"), url)
+  let code = self.id()
+  self.codes.set(code, SiCode::{ who, nonce: si_part(url, "nonce"), challenge: si_part(url, "code_challenge"), client: si_part(url, "client_id"), back: si_part(url, "redirect_uri") })
+  "code=" + code + "&state=" + si_part(url, "state")
+}
+
+/// They sign in on `d`, and are back from it.
+fn SiWorld::signs_in(self : SiWorld, d : SiDevice, who : String) -> Unit {
+  let said = self.at_afk(d, who)
+  d.run().asked(link_ui::Cmd::SignInBack(said))
+}
+
+/// Somebody with chats on this device, who never signed in.
+fn SiWorld::has_chats(self : SiWorld, d : SiDevice, name : String, chats : Array[String]) -> Unit {
+  let st = WebState::empty()
+  st.user_id = self.id()
+  st.account_type = "guest"
+  st.display_name = name
+  let genesis = must_str(generate_local_device_and_genesis(st, self.now, fn(n : Int) -> Result[Bytes, String] { Ok(self.random(n)) }), "a person")
+  st.keychain_uploaded = true
+  st.session_token = "session of " + st.device_id
+  self.people.push(PtPerson::{ uid: st.user_id, entries: [genesis] })
+  self.sessions.set(st.device_id, st.user_id)
+  for id in chats { pt_chat(st, id, 3) }
+  for i in 0..<st.parts() { d.kept.set(i.to_string(), st.part_json(i)) }
+  d.kept.set("@0", st.to_json_str())
+  d.kept.set("n@0", st.parts().to_string())
+}
+
+/// Both show the same digits, and are asked. The one that was rung at says it as that.
+fn SiWorld::both_asked(self : SiWorld, new : SiDevice, old : SiDevice) -> Unit {
+  let kind = fn(d : SiDevice) -> String { if d.phone { " phone" } else { " computer" } }
+  self.told(new, "ask" + kind(old))
+  self.told(old, "rung" + kind(new))
+  debug_assert(new.digits == old.digits && new.digits.length() == 7, new.digits + " / " + old.digits)
+}
+
+/// Lin's computer, which has two chats and is signed in, and Lin's phone, which nobody used yet.
+fn si_lin() -> (SiWorld, SiDevice, SiDevice) {
+  let w = si_world()
+  let computer = w.device("computer", false)
+  let phone = w.device("phone", true)
+  w.has_chats(computer, "Lin", ["c-1", "c-2"])
+  w.opens(computer)
+  w.signs_in(computer, "lin")
+  w.told(computer, "*in")
+  let _ = computer.news()
+  w.opens(phone)
+  (w, computer, phone)
+}
+
+test "whoever signs in on a new device is asked for on the old one, and has the chats there after a yes on both" {
+  let (w, computer, phone) = si_lin()
+  debug_assert(w.asked.contains("computer PUT me/account") && w.rings.length() == 0, "with one device there is nobody to ring at")
+  debug_assert(phone.news() == "off, *out" && phone.chats() == "", "nobody is here")
+  w.asked.clear()
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  debug_assert(phone.news() == "*going, *back, code, *rings, ask computer", "the new one says what goes on")
+  debug_assert(computer.news() == "rung phone", "the old one asks, and says nothing before that")
+  debug_assert(w.count_of("phone POST auth/guest") == 0, "nobody new is made while somebody may come")
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(computer, "digits phone")
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  w.told(phone, "*in")
+  w.told(computer, "done out phone")
+  debug_assert(phone.chats() == "c-1 c-2" && computer.chats() == "c-1 c-2", phone.chats())
+  debug_assert(w.people.length() == 1 && phone.first().user_id == computer.first().user_id, "it is one person")
+  debug_assert(phone.first().device_id != computer.first().device_id && w.people[0].chain().active_devices().length() == 2, "with two devices")
+  w.settle()
+  debug_assert(w.count_of("phone POST account/devices") == 1 && w.count_of("phone PUT me/account") == 1, "that is all it takes: " + w.asked.join(", "))
+
+  // The server had the box in hand, and what is in it nowhere. Nor is it kept anywhere.
+  let secret = phone.code.slice(phone.code.index_of("#") + 1, phone.code.length()).to_string()
+  debug_assert(secret.length() > 40, secret)
+  for body in w.bodies { debug_assert(!body.contains(secret), "the secret of the code stays on the two devices") }
+
+  // The next one is asked for at once, on the first of them that somebody looks at, while both still say how this one went.
+  let tablet = w.device("tablet", true)
+  w.opens(tablet)
+  computer.is_looked_at(false)
+  let from = w.now
+  w.signs_in(tablet, "lin")
+  w.both_asked(tablet, phone)
+  debug_assert(w.now - from < 1000L && phone.news().ends_with("*in, rung phone") && computer.news().ends_with("done out phone"), "it is asked on one of them")
+  tablet.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "off")
+  computer.is_looked_at(true)
+
+  // Both go on as that when they are opened again.
+  for d in [computer, phone] {
+    let _ = d.news()
+    w.opens(d)
+    debug_assert(d.news() == "off, *in" && d.chats() == "c-1 c-2", d.name)
+    debug_assert(d.first().sign_in.get("begun") is None, "and nothing is left of this one time")
+  }
+}
+
+test "the first device of an account is of it with whoever is there, or with somebody new" {
+  let w = si_world()
+  let phone = w.device("phone", true)
+  w.opens(phone)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*in")
+  debug_assert(phone.news() == "off, *out, *going, *back, *in", "nobody is waited for")
+  debug_assert(w.people.length() == 1 && w.accounts.get(phone.first().user_id) == Some("lin"), "somebody new is in it")
+  w.opens(phone)
+  debug_assert(phone.news() == "off, *in" && phone.first().user_id == w.people[0].uid, "for good")
+
+  // There is no chat yet on either of the two. All the same they are one from here on, so that the next one is on both.
+  let computer = w.device("computer", false)
+  w.opens(computer)
+  w.signs_in(computer, "lin")
+  w.both_asked(computer, phone)
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  w.told(computer, "*in")
+  debug_assert(w.people.length() == 1 && computer.first().user_id == phone.first().user_id, "no second one is made")
+}
+
+test "chats on both devices come to both" {
+  let (w, computer, _) = si_lin()
+  let tablet = w.device("tablet", true)
+  w.has_chats(tablet, "Lin", ["c-7"])
+  w.opens(tablet)
+  w.signs_in(tablet, "lin")
+  w.both_asked(tablet, computer)
+  debug_assert(w.rings[0].to.length() == 1, "it does not ring at itself, though it is of the account by now")
+  tablet.run().asked(link_ui::Cmd::PairYes(tablet.digits))
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(tablet, "*in")
+  w.told(computer, "done in phone")
+  debug_assert(w.count_of("tablet PUT me/account") == 2, "each of the two is put into it once")
+  debug_assert(tablet.chats() == "c-1 c-2 c-7" && computer.chats() == "c-1 c-2 c-7", tablet.chats() + " / " + computer.chats())
+  debug_assert(w.people.length() == 2, "they were two, and stay it")
+  for one in w.people { debug_assert(w.accounts.get(one.uid) == Some("lin"), "both are of the account") }
+  for r in computer.run().selves { debug_assert(r.state.in_account, "and known to be here") }
+}
+
+test "who is here without a chat makes room for whoever comes over" {
+  let (w, computer, _) = si_lin()
+  let tablet = w.device("tablet", true)
+  w.has_chats(tablet, "", [])
+  w.opens(tablet)
+  w.signs_in(tablet, "lin")
+  w.both_asked(tablet, computer)
+  debug_assert(w.count_of("tablet PUT me/account") == 0, "it is not known yet who they are to be here")
+  tablet.run().asked(link_ui::Cmd::PairYes(tablet.digits))
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(tablet, "*in")
+  debug_assert(tablet.run().selves.length() == 1 && tablet.first().user_id == computer.first().user_id, "it is the one with the chats")
+  debug_assert(w.accounts.length() == 1, "and nobody is left behind in the account")
+}
+
+test "somebody new whom the server did not take yet is no reason to say that they are signed in" {
+  let w = si_world()
+  let phone = w.device("phone", true)
+  w.opens(phone)
+  let _ = phone.news()
+  w.says = fn(asked : String) -> Option[(Int, String)] { if asked == "POST me/keychain/entries" { Some((503, "")) } else { None } }
+  w.signs_in(phone, "lin")
+  w.told(phone, "*later")
+  debug_assert(phone.first().user_id != "" && w.accounts.length() == 0, "there is somebody by half")
+  w.says = fn(_asked : String) -> Option[(Int, String)] { None }
+  w.signs_in(phone, "lin")
+  w.told(phone, "*in")
+  debug_assert(w.people.length() == 1 && w.people[0].entries.length() == 1, "and it is the same one, by the whole now")
+}
+
+test "nothing is asked on a device that nobody looks at, and no more once the ring is over" {
+  let (w, computer, phone) = si_lin()
+  computer.is_looked_at(false)
+  w.asked.clear()
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  w.settle()
+  debug_assert(computer.news() == "" && w.rings.length() == 1 && w.rings[0].taken_by == "", "it is left there")
+  computer.is_looked_at(true)
+  w.both_asked(phone, computer)
+
+  // The same with a device that is opened only now.
+  let (w, computer, phone) = si_lin()
+  w.closes(computer)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  w.opens(computer)
+  w.both_asked(phone, computer)
+
+  // And with one that was looked at after another one took it.
+  let (w, computer, phone) = si_lin()
+  computer.is_looked_at(false)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  w.settle()
+  w.rings[0].taken_by = "another one"
+  computer.is_looked_at(true)
+  w.settle()
+  debug_assert(computer.news() == "" && w.count_of("computer POST me/account/rings/" + w.rings[0].id + "/take") == 1, "it is over for this one")
+  computer.is_looked_at(true)
+  w.settle()
+  debug_assert(w.count_of("computer POST me/account/rings/" + w.rings[0].id + "/take") == 1, "and is not asked for again")
+}
+
+test "a ring waits for what they are at" {
+  // They have a code up on the old device, for another one.
+  let (w, computer, phone) = si_lin()
+  computer.run().asked(link_ui::Cmd::PairShow)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  w.goes_by(1000L)
+  debug_assert(computer.news() == "code" && w.takes(computer) == 0, "that code stays up")
+  computer.run().asked(link_ui::Cmd::PairStop)
+  w.both_asked(phone, computer)
+  debug_assert(computer.news() == "off, rung phone", "and then it is asked")
+
+  // The next one rings while the chats go over.
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  let mut rang = false
+  w.passes = fn(d : SiDevice) -> Bool {
+    if !rang && d.name == "computer" && d.run().pair is Some(p) && p.moves() {
+      rang = true
+      w.rings_at(w.own_line(d), "one-more")
+    }
+    true
+  }
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked.contains("one-more") { debug_assert(computer.told.contains("done out phone"), "not before the chats are there") }
+    None
+  }
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  w.told(phone, "*in")
+  w.settle()
+  debug_assert(rang && w.count_of("computer POST me/account/rings/one-more/take") == 1, "it is asked for after that")
+}
+
+test "a ring waits till the last word of a pairing got there" {
+  for theirs in [false, true] {
+    let (w, computer, phone) = si_lin()
+    w.signs_in(phone, "lin")
+    w.both_asked(phone, computer)
+    computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+    // The line of one of them breaks as the new one says that all is there. The old one is to hear that all the same, or it
+    // would take back what it gave.
+    let mut broken = false
+    w.passes = fn(d : SiDevice) -> Bool {
+      if broken || d.name != "phone" || !(d.run().pair is Some(p) && p.phase is PairPhase::Told) { return true }
+      broken = true
+      if theirs {
+        for line in w.lines.copy() {
+          if line.of.name == "computer" && line.room != "" {
+            w.line_goes(computer, line.id)
+            computer.run().line_down(line.id, 1006, "")
+          }
+        }
+      }
+      theirs
+    }
+    phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+    w.told(phone, "*in")
+    w.settle()
+    debug_assert(broken && !computer.told.contains("done out phone"), "it does not know it yet")
+
+    // Another one rings just then, and it is the new one that somebody looks at.
+    computer.is_looked_at(false)
+    let tablet = w.device("tablet", true)
+    w.opens(tablet)
+    w.signs_in(tablet, "lin")
+    w.told(tablet, "*rings")
+    w.settle()
+    debug_assert(w.rings.length() == 2 && w.takes(phone) == 0, "it waits")
+    w.told(computer, "done out phone")
+    let at = w.now
+    w.both_asked(tablet, phone)
+    debug_assert(w.now == at && w.people[0].chain().active_devices().length() == 2, "and no longer than that")
+  }
+}
+
+test "after a no nothing rings, till they ask for it on the new device" {
+  let (w, computer, phone) = si_lin()
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  let _ = phone.news()
+  let _ = computer.news()
+  computer.run().asked(link_ui::Cmd::PairNo)
+  w.told(phone, "*no ring")
+  debug_assert(computer.news() == "off", "there is nothing more to it")
+  debug_assert(phone.news() == "said no, *no ring", "they are told")
+  w.goes_by(300000L)
+  debug_assert(phone.news() == "code" && computer.news() == "" && w.rings.length() == 1, "there are codes, and no ring for any of them")
+  phone.run().asked(link_ui::Cmd::PairShow)
+  w.both_asked(phone, computer)
+  debug_assert(w.rings.length() == 2, "one more")
+
+  // They leave it: this device goes on alone, as somebody new of the account.
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone")
+  debug_assert(w.people.length() == 2 && phone.chats() == "" && w.accounts.get(phone.first().user_id) == Some("lin"), "signed in, without the chats")
+  w.told(computer, "off")
+
+  // The server may say of a ring once more what it said before: it was answered.
+  let _ = computer.news()
+  let takes = w.takes(computer)
+  w.rings_at(w.own_line(computer), w.rings[1].id)
+  w.goes_by(30000L)
+  debug_assert(computer.news() == "" && w.takes(computer) == takes, "nothing is asked for that")
+
+  // Where they said yes on the old one already, a no on the new one is told there.
+  let (w, computer, phone) = si_lin()
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  let _ = computer.news()
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  phone.run().asked(link_ui::Cmd::PairNo)
+  w.told(computer, "said no")
+  debug_assert(computer.news() == "digits phone, said no", "and not that it is just over")
+}
+
+test "a code that runs out rings anew, and nobody is asked for ever" {
+  let (w, computer, phone) = si_lin()
+  computer.is_looked_at(false)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  let first = phone.code
+  w.goes_by(271000L)
+  debug_assert(phone.code != first && w.rings.length() == 2, "the next code rings, too")
+  computer.is_looked_at(true)
+  w.both_asked(phone, computer)
+
+  // Nobody says anything there.
+  let _ = phone.news()
+  let _ = computer.news()
+  w.goes_by(125000L)
+  debug_assert(phone.news() == "said no, *no ring, code" && computer.news() == "off", "no answer is a no")
+
+  // After a quarter of an hour the server does not know them any more. The code is up as any other.
+  let (w, computer, phone) = si_lin()
+  computer.is_looked_at(false)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  w.settle()
+  w.logins.clear()
+  let _ = phone.news()
+  w.told(phone, "*again", most=300000L)
+  debug_assert(phone.news() == "code, *rings, *again" && phone.run().sign_in is None, "they are to sign in again")
+  computer.is_looked_at(true)
+  w.settle()
+  let _ = computer.news()
+  computer.run().asked(link_ui::Cmd::PairScan(phone.code))
+  w.told(phone, "ask computer")
+  w.told(computer, "ask phone")
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(phone, "*in")
+  debug_assert(phone.chats() == "c-1 c-2", "who came over is signed in, and so are they")
+}
+
+test "whoever wants no ring today is left alone for a day" {
+  let (w, computer, phone) = si_lin()
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  let _ = computer.news()
+  computer.run().asked(link_ui::Cmd::RingsOff)
+  w.told(phone, "*no ring")
+  debug_assert(computer.news() == "off", "as after a no")
+  w.asked.clear()
+  phone.run().asked(link_ui::Cmd::PairShow)
+  w.told(phone, "*rings")
+  w.settle()
+  debug_assert(computer.news() == "" && w.asked.length() == 1, "the server rings, and nothing is asked here, nor there: " + w.asked.join(", "))
+  w.opens(computer)
+  debug_assert(computer.news() == "off, *in", "that is kept")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone")
+  // (signing in here once more is another matter)
+  let _ = w.at_afk(computer, "lin")
+  let _ = computer.news()
+  w.goes_by(3600000L)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  w.goes_by(1000L)
+  debug_assert(computer.news() == "" && w.takes(computer) == 0, "it still holds")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.goes_by(86400000L)
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+
+  // The clock of that device was ahead by days as they said it.
+  let (w, computer, phone) = si_lin()
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  w.now = w.now + 864000000L
+  computer.run().asked(link_ui::Cmd::RingsOff)
+  w.now = w.now - 864000000L
+  w.told(phone, "*no ring")
+  phone.run().asked(link_ui::Cmd::PairShow)
+  w.both_asked(phone, computer)
+}
+
+test "two devices that ring at each other find each other" {
+  // The ring of either of the two is the later one, and the first one gets there before the other device rings or after that.
+  for how in ["", "later", "first", "later, first"] {
+    let w = si_world()
+    let a = w.device("a", false)
+    let b = w.device("b", true)
+    if how.contains("later") { let _ = w.random(1) }
+    w.has_chats(a, "Lin", ["c-1"])
+    w.has_chats(b, "Lin", ["c-2"])
+    w.opens(a)
+    w.opens(b)
+    // Both are in the account before either asks who else is.
+    let (said_a, said_b) = (w.at_afk(a, "lin"), w.at_afk(b, "lin"))
+    if how.contains("first") { w.holds = fn(asked : String) -> Bool { asked == "b POST account/devices" } }
+    a.run().asked(link_ui::Cmd::SignInBack(said_a))
+    b.run().asked(link_ui::Cmd::SignInBack(said_b))
+    if how.contains("first") {
+      w.settle()
+      debug_assert(b.run().rung is Some(_) && b.news() == "off, *out, *going, *back", "it is about to ring itself")
+      w.holds = fn(_asked : String) -> Bool { false }
+      w.answers("b POST account/devices")
+    }
+    w.told(a, "ask phone")
+    w.told(b, "ask computer")
+    debug_assert(w.rings.length() == 2 && a.digits == b.digits, "both rang, and there is one meeting")
+    debug_assert(a.told.contains("joining") != b.told.contains("joining"), "one of them went to the other: " + a.told.join(", ") + " / " + b.told.join(", "))
+    a.run().asked(link_ui::Cmd::PairYes(a.digits))
+    b.run().asked(link_ui::Cmd::PairYes(b.digits))
+    w.told(a, "*in")
+    w.told(b, "*in")
+    debug_assert(a.chats() == "c-1 c-2" && b.chats() == "c-1 c-2", a.chats() + " / " + b.chats())
+  }
+}
+
+test "a device that was theirs before knows of it when they sign in on another one" {
+  let w = si_world()
+  let computer = w.device("computer", false)
+  let phone = w.device("phone", true)
+  w.has_chats(computer, "Lin", ["c-1"])
+  w.opens(computer)
+  w.opens(phone)
+  computer.run().asked(link_ui::Cmd::PairShow)
+  phone.run().asked(link_ui::Cmd::PairScan(computer.code))
+  w.told(computer, "ask phone")
+  w.told(phone, "ask computer")
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  w.told(computer, "done out phone")
+  w.told(phone, "done in computer")
+  w.asked.clear()
+  w.signs_in(phone, "lin")
+  w.told(phone, "*in")
+  debug_assert(w.rings.length() == 0, "the other one has all there is")
+  w.goes_by(1000L)
+  debug_assert(!computer.told.contains("*in"), "nobody told it yet")
+  let _ = computer.news()
+  w.opens(computer)
+  w.goes_by(1000L)
+  debug_assert(computer.news() == "off, *out, *in" && computer.first().in_account, "it asks as it goes on")
+  w.opens(computer)
+  w.goes_by(1000L)
+  debug_assert(computer.news() == "off, *in", "and keeps it")
+
+  // What this device did itself in between is later than what it hears, and was told. And if the account is left elsewhere, it
+  // is here, too.
+  read_my_name(computer.run().first())
+  computer.first().in_account = false
+  w.goes_by(1000L)
+  debug_assert(computer.news() == "" && !computer.first().in_account, "it was asked before that")
+  read_my_name(computer.run().first())
+  computer.first().in_account = true
+  w.goes_by(1000L)
+  debug_assert(computer.news() == "", "they know that they are signed in")
+  w.accounts.remove(computer.first().user_id)
+  w.opens(computer)
+  w.goes_by(1000L)
+  debug_assert(computer.news() == "off, *in, *out", "they are not signed in any more")
+}
+
+test "a device that is two persons goes into the account as both" {
+  let w = si_world()
+  let computer = w.device("computer", false)
+  let phone = w.device("phone", true)
+  w.has_chats(computer, "Lin", ["c-1"])
+  w.has_chats(phone, "Lin", ["c-2"])
+  w.opens(computer)
+  w.opens(phone)
+  computer.run().asked(link_ui::Cmd::PairShow)
+  phone.run().asked(link_ui::Cmd::PairScan(computer.code))
+  w.told(computer, "ask phone")
+  w.told(phone, "ask computer")
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+
+  // (while the chats go over they may press it, and hear how it is)
+  w.told(phone, "moving in")
+  let _ = phone.news()
+  phone.goes_to = ""
+  phone.run().asked(link_ui::Cmd::SignIn)
+  debug_assert(phone.news() == "*out" && phone.goes_to == "", "that goes on")
+  w.told(phone, "done in computer")
+  w.told(computer, "done in phone")
+  let _ = computer.news()
+  w.asked.clear()
+  w.signs_in(computer, "lin")
+  w.told(computer, "*in")
+  w.settle()
+  let said = computer.news()
+  debug_assert(said == "off, *going, off, *back, *in" && w.rings.length() == 0, "the phone has all there is: " + said)
+  debug_assert(w.count_of("computer PUT me/account") == 2 && w.count_of("computer POST account/devices") == 1, w.asked.join(", "))
+  for one in w.people { debug_assert(w.accounts.get(one.uid) == Some("lin"), "both are in it before it is asked who else is") }
+}
+
+test "a device that is two persons is asked once" {
+  let (w, computer, _) = si_lin()
+  let tablet = w.device("tablet", true)
+  w.has_chats(tablet, "Lin", ["c-7"])
+  w.opens(tablet)
+  w.signs_in(tablet, "lin")
+  w.both_asked(tablet, computer)
+  tablet.run().asked(link_ui::Cmd::PairYes(tablet.digits))
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(tablet, "*in")
+  w.told(computer, "done in phone")
+  computer.run().asked(link_ui::Cmd::PairStop)
+  w.closes(tablet)
+  w.settle()
+  let _ = computer.news()
+  w.asked.clear()
+
+  let phone = w.device("phone", true)
+  w.opens(phone)
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  debug_assert(w.rings[w.rings.length() - 1].to.length() == 4, "each person has two devices")
+  w.goes_by(1000L)
+  debug_assert(computer.news() == "rung phone", "it is one question")
+  debug_assert(w.takes(computer) == 1, w.asked.join(", "))
+}
+
+test "only the devices that can open what is in a ring are rung at" {
+  let (w, computer, phone) = si_lin()
+  let there = "{\"device_id\":\"" + computer.first().device_id + "\",\"pk_box_b64\":\"" + computer.first().pk_device_box_b64 + "\"}"
+  let mut more = "," + there
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked != "POST account/devices" { return None }
+    // One with a key as it was before, one whose key is none, and one that has no name.
+    Some((200, "{\"devices\":[{\"device_id\":\"" + w.id() + "\",\"pk_box_b64\":\"" + b64u(Bytes::new(32)) + "\"},{\"device_id\":\"" + w.id() + "\",\"pk_box_b64\":\"?\"},{}" + more + "]}"))
+  }
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  debug_assert(w.rings.length() == 1 && w.rings[0].to.length() == 1, "the others are left out")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone")
+  let _ = phone.news()
+  more = ""
+  w.signs_in(phone, "lin")
+  w.told(phone, "*in")
+  debug_assert(phone.news() == "*going, *back, *in" && w.rings.length() == 1, "and if there is none, nothing is waited for")
+
+  // Nor does a ring of another kind ask for anything here.
+  w.rings_at(w.own_line(computer), w.id(), kind="call")
+  let takes = w.takes(computer)
+  w.goes_by(1000L)
+  debug_assert(w.takes(computer) == takes, "nobody here knows what that would be")
+}
+
+test "a device that was put out is not rung at, whatever the server says" {
+  let (w, computer, phone) = si_lin()
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(phone, "*in")
+  let (id, key) = (computer.first().device_id, computer.first().pk_device_box_b64)
+  w.closes(computer)
+  for row in devices_here(phone.run()) { if !row.here { phone.run().asked(link_ui::Cmd::PutOut(row.id)) } }
+  w.goes_by(70000L)
+  debug_assert(!is_device_active_on_chain(w.people[0].chain(), id), "it is out: " + phone.told.join(", "))
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked != "POST account/devices" { return None }
+    Some((200, "{\"devices\":[{\"device_id\":\"" + id + "\",\"pk_box_b64\":\"" + key + "\"}]}"))
+  }
+  let _ = phone.news()
+  w.signs_in(phone, "lin")
+  w.told(phone, "*in")
+  let said = phone.news()
+  debug_assert(said == "*going, *back, *in" && w.rings.length() == 1, "whoever has it now is asked for nothing: " + said)
+}
+
+test "an answer that comes too late changes nothing" {
+  // They press it once more before the server said anything to the time before.
+  for what in ["POST account/login", "POST account/devices"] {
+    for refused in [false, true] {
+      let (w, _, phone) = si_lin()
+      let _ = phone.news()
+      let mut once = true
+      w.says = fn(asked : String) -> Option[(Int, String)] {
+        if asked != what || !once { return None }
+        once = false
+        phone.run().asked(link_ui::Cmd::SignIn)
+        if refused { Some((401, "")) } else { None }
+      }
+      w.signs_in(phone, "lin")
+      w.goes_by(5000L)
+      debug_assert(phone.news() == "*going, *back, *going", what + (if refused { ", refused" } else { "" }))
+    }
+  }
+
+  // Another code is up by the time it is known that the ring for the one before did not get through.
+  let (w, _, phone) = si_lin()
+  let mut once = true
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked != "POST account/rings" || !once { return None }
+    once = false
+    phone.run().asked(link_ui::Cmd::PairShow)
+    Some((0, ""))
+  }
+  w.signs_in(phone, "lin")
+  w.told(phone, "ask computer")
+  w.goes_by(5000L)
+  debug_assert(w.count_of("phone POST account/rings") == 2 && w.rings.length() == 1, "nothing rings for that one any more: " + w.asked.join(", "))
+
+  // The same on the old device: what the ring before brings is a code that is not up any more.
+  let (w, computer, phone) = si_lin()
+  let _ = computer.news()
+  let mut once = true
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if once && asked.ends_with("/take") {
+      once = false
+      w.rings_at(w.own_line(computer), "another")
+    }
+    None
+  }
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  w.goes_by(5000L)
+  debug_assert(computer.news() == "" && w.takes(computer) == 2, "it asks for the later one: " + w.asked.join(", "))
+
+  // The page is in use in another tab by then.
+  let (w, _, phone) = si_lin()
+  w.asked.clear()
+  w.signs_in(phone, "lin")
+  phone.hears("tab_taken_over")
+  w.goes_by(5000L)
+  debug_assert(w.asked.join(", ") == "phone POST account/login" && phone.run().sign_in is None, "that one goes on, if any: " + w.asked.join(", "))
+}
+
+test "what they come back with is good once, for whoever went there from here, and not for long" {
+  let (w, _, phone) = si_lin()
+  let said = w.at_afk(phone, "lin")
+  let _ = phone.news()
+  w.asked.clear()
+  for other in ["", "code=x&state=", "code=x", "state=x&code=x", said + "x"] {
+    phone.run().asked(link_ui::Cmd::SignInBack(other))
+    w.settle()
+    debug_assert(phone.news() == "*again" && w.asked.length() == 0, "nobody here asked for that: " + other)
+  }
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  w.told(phone, "*rings")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone")
+  w.goes_by(5000L)
+  let _ = phone.news()
+  w.asked.clear()
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  w.settle()
+  debug_assert(phone.news() == "*in alone" && w.asked.length() == 0, "it was used, and they are signed in: nothing is wrong: " + w.asked.join(", "))
+  phone.run().asked(link_ui::Cmd::SignInBack("code=x"))
+  w.settle()
+  debug_assert(phone.news() == "*in alone" && w.asked.length() == 0, "nor is it with an address that never was one of these")
+
+  // They came back without having signed in.
+  let (w, _, phone) = si_lin()
+  let said = w.at_afk(phone, "lin")
+  let _ = phone.news()
+  phone.run().asked(link_ui::Cmd::SignInBack("error=access_denied&" + said.slice(said.index_of("state="), said.length()).to_string()))
+  w.settle()
+  debug_assert(phone.news() == "*out", "nothing is wrong with that")
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  w.settle()
+  debug_assert(phone.news() == "*again", "and that was it")
+
+  let said = w.at_afk(phone, "lin")
+  let _ = phone.news()
+  w.now = w.now + 3600000L
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  w.settle()
+  debug_assert(phone.news() == "*again", "an hour is long")
+  let said = w.at_afk(phone, "lin")
+  let _ = phone.news()
+  w.now = w.now - 600000L
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  w.settle()
+  debug_assert(phone.news() == "*again", "and by a clock that was put back nobody knows how long it is")
+  // (it is set right by a little now and then, and some say it with the ? that stands before it)
+  let said = w.at_afk(phone, "lin")
+  let _ = phone.news()
+  w.now = w.now - 1000L
+  phone.run().asked(link_ui::Cmd::SignInBack("?" + said))
+  w.told(phone, "ask computer")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone")
+  let _ = phone.news()
+
+  // A code that was up is not up any more once they go there.
+  phone.run().asked(link_ui::Cmd::PairShow)
+  w.settle()
+  let _ = w.at_afk(phone, "lin")
+  let news = phone.news()
+  debug_assert(news == "code, off, *going", "it is one thing at a time: " + news)
+}
+
+test "the code is used by another device of theirs that has the same chats" {
+  let (w, computer, _) = si_lin()
+  let desk = w.device("desk", false)
+  let phone = w.device("phone", true)
+  w.has_chats(desk, "Lin", ["c-7"])
+  w.opens(desk)
+  w.opens(phone)
+  desk.run().asked(link_ui::Cmd::PairShow)
+  phone.run().asked(link_ui::Cmd::PairScan(desk.code))
+  w.told(desk, "ask phone")
+  w.told(phone, "ask computer")
+  desk.run().asked(link_ui::Cmd::PairYes(desk.digits))
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  w.told(phone, "done in computer")
+  computer.is_looked_at(false)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  desk.run().asked(link_ui::Cmd::PairScan(phone.code))
+  w.told(desk, "ask phone")
+  w.told(phone, "ask computer")
+  desk.run().asked(link_ui::Cmd::PairYes(desk.digits))
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  w.told(phone, "*in alone")
+  let said = phone.news()
+  debug_assert(said.ends_with("*rings, ask computer, digits computer, same person, *in alone") || said.ends_with("*rings, ask computer, same person, *in alone"), "nothing comes over by it, and they are signed in: " + said)
+}
+
+test "that chats of another device did not come over is known till they do" {
+  // Nobody is at the old device. The new one goes on without its chats, and knows that.
+  let (w, computer, phone) = si_lin()
+  computer.is_looked_at(false)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone")
+  let _ = phone.news()
+  w.opens(phone)
+  debug_assert(phone.news() == "off, *in alone", "for good")
+  // They sign in once more on the old one, which rings at the new one. That one has the chats then, and nothing is missing on it.
+  computer.is_looked_at(true)
+  w.signs_in(computer, "lin")
+  w.both_asked(computer, phone)
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(computer, "*in")
+  w.told(phone, "*in")
+  debug_assert(phone.chats() == "c-1 c-2" && computer.chats() == "c-1 c-2", phone.chats() + " / " + computer.chats())
+  for d in [computer, phone] {
+    let _ = d.news()
+    w.opens(d)
+    debug_assert(d.news() == "off, *in", d.name)
+  }
+
+  // The app is gone while it rings: what is missing is known all the same.
+  let (w, _, _) = si_lin()
+  let tablet = w.device("tablet", true)
+  w.has_chats(tablet, "Lin", ["c-7"])
+  w.opens(tablet)
+  w.signs_in(tablet, "lin")
+  w.told(tablet, "ask computer")
+  let _ = tablet.news()
+  w.opens(tablet)
+  debug_assert(tablet.news() == "off, *in alone" && tablet.chats() == "c-7", "they are signed in, with the chats of this one alone")
+  // (nor do they come over by the code of a device that never had them)
+  let other = w.device("other", false)
+  w.opens(other)
+  other.run().asked(link_ui::Cmd::PairShow)
+  tablet.run().asked(link_ui::Cmd::PairScan(other.code))
+  w.told(tablet, "ask computer")
+  tablet.run().asked(link_ui::Cmd::PairYes(tablet.digits))
+  other.run().asked(link_ui::Cmd::PairYes(other.digits))
+  w.told(tablet, "done out computer")
+  let _ = tablet.news()
+  w.opens(tablet)
+  debug_assert(tablet.news() == "off, *in alone" && other.chats() == "c-7", "it is another one that is missing")
+  w.closes(other)
+
+  // Two others are there, with other chats each. One of them lets its chats come over: the other's are missing still. They come
+  // over the next time, and only that one is asked for them.
+  let desk = w.device("desk", false)
+  w.opens(desk)
+  tablet.is_looked_at(false)
+  w.signs_in(desk, "lin")
+  let computer = w.devices[0]
+  w.both_asked(desk, computer)
+  desk.run().asked(link_ui::Cmd::PairYes(desk.digits))
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(desk, "*in alone")
+  debug_assert(desk.chats() == "c-1 c-2", desk.chats())
+  tablet.is_looked_at(true)
+  w.signs_in(desk, "lin")
+  w.both_asked(desk, tablet)
+  let to = w.rings[w.rings.length() - 1].to
+  debug_assert(to.get(tablet.first().device_id) is Some(_) && to.get(computer.first().device_id) is None, "the computer is of somebody who is here")
+  desk.run().asked(link_ui::Cmd::PairYes(desk.digits))
+  tablet.run().asked(link_ui::Cmd::PairYes(tablet.digits))
+  w.told(desk, "*in")
+  debug_assert(desk.chats() == "c-1 c-2 c-7", desk.chats())
+}
+
+test "it is another page that they come back to" {
+  let (w, computer, phone) = si_lin()
+  let said = w.at_afk(phone, "lin")
+  debug_assert(phone.first().sign_in.get("begun") is Some(_), "what it takes is kept")
+  w.opens(phone)
+  let _ = phone.news()
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  w.both_asked(phone, computer)
+  w.opens(phone)
+  debug_assert(phone.first().sign_in.get("begun") is None && phone.news().ends_with("off, *out"), "after that it is not, and they are to begin again")
+
+  // Where nothing is kept they would come back to nothing: they do not go.
+  phone.keeps = false
+  phone.goes_to = ""
+  phone.run().asked(link_ui::Cmd::SignIn)
+  w.settle()
+  debug_assert(phone.goes_to == "" && phone.news() == "*going, *later", "nobody is sent away")
+}
+
+test "the app comes back to itself" {
+  let w = si_world()
+  let phone = w.device("phone", true)
+  w.opens(phone)
+  debug_assert(w.at_afk(phone, "lin") != "", "it is sent there")
+  debug_assert(si_part(phone.goes_to, "client_id") == "monoid-link" && si_part(phone.goes_to, "redirect_uri") == "https%3A%2F%2Fmonoid.link%2Fsigned-in", phone.goes_to)
+  phone.run().in_app = true
+  let said = w.at_afk(phone, "lin")
+  debug_assert(si_part(phone.goes_to, "client_id") == "monoid-link-app" && si_part(phone.goes_to, "redirect_uri") == "https%3A%2F%2Fmonoid.link%2Fapp%2Fsigned-in", phone.goes_to)
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  w.told(phone, "*in")
+}
+
+test "a server that is away for a moment is asked again, and one that stays away is not waited for" {
+  for what in ["POST account/login", "POST account/devices", "POST account/rings", "PUT me/account"] {
+    for times in [2, 3] {
+      let (w, _, phone) = si_lin()
+      let left = [times]
+      w.says = fn(asked : String) -> Option[(Int, String)] {
+        if asked != what || left[0] == 0 { return None }
+        left[0] = left[0] - 1
+        Some((if left[0] == 1 { 0 } else { 503 }, ""))
+      }
+      let _ = phone.news()
+      w.signs_in(phone, "lin")
+      w.goes_by(5000L)
+      let said = phone.news()
+      if what == "PUT me/account" {
+        // (there is nobody here to be put into it before they go on alone)
+        phone.run().asked(link_ui::Cmd::PairStop)
+        w.goes_by(500L)
+        // (and whatever they do about a pairing in between: it is asked again all the same)
+        if times == 2 { phone.run().asked(link_ui::Cmd::PairShow) }
+        w.goes_by(5000L)
+        debug_assert(phone.news() == (if times == 2 { "off, code, *in alone" } else { "off, (monoid.link account: HTTP 503 ), *later" }), said)
+        debug_assert(w.people.length() == 2, "whoever was made for it stays")
+      } else if times == 2 {
+        debug_assert(said == "*going, *back, code, *rings, ask computer", what + ": " + said)
+      } else if what == "POST account/rings" {
+        debug_assert(said == "*going, *back, code, *rings, (monoid.link ring: HTTP 503 ), *no ring", said)
+        w.told(phone, "ask computer", most=300000L)
+      } else {
+        debug_assert(said == "*going, *back, *later" && phone.run().sign_in is None, what + ": " + said)
+      }
+    }
+  }
+
+  // The old one asks again, too, for what the ring brings. In the end it is left till somebody looks at it the next time.
+  for times in [2, 3] {
+    let (w, computer, phone) = si_lin()
+    let left = [times]
+    w.says = fn(asked : String) -> Option[(Int, String)] {
+      if !asked.ends_with("/take") || left[0] == 0 { return None }
+      left[0] = left[0] - 1
+      Some((if left[0] == 1 { 0 } else { 503 }, ""))
+    }
+    w.signs_in(phone, "lin")
+    w.told(phone, "*rings")
+    w.goes_by(10000L)
+    debug_assert(w.takes(computer) == 3, times.to_string() + ": " + w.asked.join(", "))
+    if times == 3 {
+      debug_assert(!computer.told.contains("rung phone"), "nothing came")
+      computer.is_looked_at(true)
+    }
+    w.both_asked(phone, computer)
+  }
+}
+
+test "why it came to nothing is told" {
+  let (w, computer, phone) = si_lin()
+  phone.online = false
+  let _ = phone.news()
+  w.signs_in(phone, "lin")
+  w.told(phone, "*offline")
+  phone.online = true
+  for one in [(401, "login_refused", "*again"), (404, "not_found", "*later"), (429, "rate_limited", "*later")] {
+    w.says = fn(asked : String) -> Option[(Int, String)] { if asked == "POST account/login" { Some((one.0, "{\"code\":\"" + one.1 + "\"}")) } else { None } }
+    w.signs_in(phone, "lin")
+    w.told(phone, one.2)
+  }
+  w.says = fn(asked : String) -> Option[(Int, String)] { if asked == "PUT me/account" { Some((409, "{\"code\":\"account_full\"}")) } else { None } }
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*full")
+
+  // Who is signed in already stays it, and hears of it all the same.
+  w.says = fn(asked : String) -> Option[(Int, String)] { if asked == "POST account/login" { Some((429, "")) } else { None } }
+  w.signs_in(computer, "lin")
+  w.told(computer, "*later but in")
+}
+
+test "clearing the last device of somebody takes them out of the account" {
+  let w = si_world()
+  let phone = w.device("phone", true)
+  w.opens(phone)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*in")
+  let _ = phone.news()
+  w.asked.clear()
+  phone.run().asked(link_ui::Cmd::ClearLocalChats(false))
+  w.settle()
+  debug_assert(w.asked.join(", ").contains("phone DELETE me/account, phone POST auth/logout") && w.accounts.length() == 0, w.asked.join(", "))
+  let news = phone.news()
+  debug_assert(news == "off, *out", "and the page is as on a first visit: " + news)
+
+  // (while that is under way nobody signs in, and nobody rings)
+  let (w, computer, phone) = si_lin()
+  w.says = fn(asked : String) -> Option[(Int, String)] { if asked == "DELETE me/account" { Some((0, "")) } else { None } }
+  computer.run().asked(link_ui::Cmd::ClearLocalChats(false))
+  computer.run().asked(link_ui::Cmd::SignIn)
+  debug_assert(computer.goes_to != "" && computer.news() == "*in", "it is told how it is")
+  w.settle()
+  w.goes_by(1000L)
+  debug_assert(!computer.kept.get("@0").unwrap_or("").contains("begun"), "nothing is begun")
+
+  // Nor does anything go on of what was under way: a new device that rings is as on a first visit after it.
+  for anyway in [false, true] {
+    let (w, computer, phone) = si_lin()
+    computer.is_looked_at(false)
+    w.signs_in(phone, "lin")
+    w.told(phone, "*rings")
+    let _ = phone.news()
+    phone.run().asked(link_ui::Cmd::ClearLocalChats(anyway))
+    w.goes_by(5000L)
+    let said = phone.news()
+    debug_assert(said == "off, *out" && phone.first().user_id == "" && w.people.length() == 1, "nobody new is made for it: " + said)
+  }
+
+  // And where they cannot be cleared now, they are told that they are still here, and signed in.
+  let (w, computer, _) = si_lin()
+  computer.is_looked_at(false)
+  let tablet = w.device("tablet", true)
+  w.has_chats(tablet, "Lin", ["c-7"])
+  w.opens(tablet)
+  w.signs_in(tablet, "lin")
+  w.told(tablet, "*rings")
+  w.settle()
+  let _ = tablet.news()
+  tablet.run().asked(link_ui::Cmd::ClearLocalChats(false))
+  w.goes_by(5000L)
+  let said = tablet.news()
+  debug_assert(said.ends_with("*in alone") && tablet.chats() == "c-7" && tablet.run().sign_in is None, said)
+}
+
+test "at another server nobody signs in" {
+  debug_assert(afk_at("https://monoid.link") == Some("https://auth.afk.surf") && afk_at("http://127.0.0.1:39500") == Some("https://auth-staging.afk.surf"), "where it is")
+  for other in [
+    "", "https://link.example.com", "https://monoid.link.example.com", "http://monoid.link", "https://127.0.0.1:1", "http://127.0.0.10:1", "http://localhost.example.com:1", "null",
+    "http://127.0.0.2:39500", "http://127.0.0.1:", "http://localhost:1x", "http://localhost:-1", "http://localhost:+1", "http://localhost:80@example.com", "http://127.0.0.1:1.example.com", "http://localhost:80/",
+  ] {
+    debug_assert(afk_at(other) is None, other)
+  }
+}
+
+test "a ring that did not get to the server is not sent once more when it is of no use" {
+  let once = fn(what : String) -> (String) -> Option[(Int, String)] {
+    let left = [1]
+    fn(asked : String) -> Option[(Int, String)] {
+      if asked != what || left[0] == 0 { return None }
+      left[0] = 0
+      Some((503, ""))
+    }
+  }
+
+  // Another code is up by then. The old device is to be asked about that one at once when somebody looks at it.
+  let (w, computer, phone) = si_lin()
+  computer.is_looked_at(false)
+  w.says = once("POST account/rings")
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  w.goes_by(500L)
+  debug_assert(w.count_of("phone POST account/rings") == 1 && w.rings.length() == 0, "it is to be sent once more")
+  phone.run().asked(link_ui::Cmd::PairShow)
+  w.goes_by(5000L)
+  debug_assert(w.count_of("phone POST account/rings") == 2 && w.rings.length() == 1, "only for the code that is up: " + w.asked.join(", "))
+  computer.is_looked_at(true)
+  let at = w.now
+  w.both_asked(phone, computer)
+  debug_assert(w.now == at, "nobody waits for a code that is not there")
+
+  // They said no on the other one, which had scanned the code.
+  let (w, computer, phone) = si_lin()
+  w.says = once("POST account/rings")
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  w.goes_by(500L)
+  computer.run().asked(link_ui::Cmd::PairScan(phone.code))
+  w.told(computer, "ask phone")
+  computer.run().asked(link_ui::Cmd::PairNo)
+  w.told(phone, "*no ring")
+  w.goes_by(5000L)
+  debug_assert(w.count_of("phone POST account/rings") == 1 && w.rings.length() == 0, "nothing rings after a no: " + w.asked.join(", "))
+
+  // Somebody came by the code in the meantime, or they scan another one: nobody else is to come by it.
+  let with_ring = fn() -> (SiWorld, SiDevice, SiDevice) {
+    let (w, computer, phone) = si_lin()
+    w.says = once("POST account/rings")
+    w.signs_in(phone, "lin")
+    w.told(phone, "*rings")
+    w.goes_by(500L)
+    (w, computer, phone)
+  }
+  let rings_nowhere = fn(w : SiWorld, why : String) -> Unit {
+    w.goes_by(5000L)
+    debug_assert(w.count_of("phone POST account/rings") == 1 && w.rings.length() == 0, why + ": " + w.asked.join(", "))
+  }
+  for scans in [false, true] {
+    let (w, computer, phone) = with_ring()
+    let (one, other) = if scans { (computer, phone) } else { (phone, computer) }
+    if scans { one.run().asked(link_ui::Cmd::PairShow) }
+    other.run().asked(link_ui::Cmd::PairScan(one.code))
+    w.told(phone, "ask computer")
+    w.told(computer, "ask phone")
+    rings_nowhere(w, "they are asked")
+    computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+    phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+    w.told(phone, "*in")
+    debug_assert(phone.chats() == "c-1 c-2", phone.chats())
+    rings_nowhere(w, "they have the chats")
+  }
+  // (nor where nobody is at that other one, or the one who came is gone in the middle of it, or is there and said nothing yet)
+  let (w, _, phone) = with_ring()
+  phone.run().asked(link_ui::Cmd::PairScan("https://monoid.link/pair#AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"))
+  rings_nowhere(w, "they wait for the other one")
+  let (w, computer, phone) = with_ring()
+  computer.run().asked(link_ui::Cmd::PairScan(phone.code))
+  w.told(phone, "ask computer")
+  w.closes(computer)
+  rings_nowhere(w, "that one may be back")
+  let (w, _, phone) = with_ring()
+  for line in w.lines { if line.of.name == "phone" && line.room != "" { phone.run().line_says(line.id, "{\"v\":2,\"type\":\"peer_status\",\"online\":true}") } }
+  rings_nowhere(w, "somebody is there")
+
+  // They go on alone, and that takes a moment, too.
+  let (w, computer, phone) = si_lin()
+  w.says = once("POST account/rings")
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  w.goes_by(1000L)
+  w.says = once("PUT me/account")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone")
+  debug_assert(w.count_of("phone PUT me/account") == 2 && w.count_of("phone POST account/rings") == 1 && w.rings.length() == 0, "no more of it: " + w.asked.join(", "))
+  debug_assert(!computer.told.contains("rung phone"), "and nothing is asked there")
+}
+
+test "somebody who did not get into the account is told that, whoever else is signed in here" {
+  // This device is signed in as Lin, and Maya signs in on it. There are as many of her as there can be.
+  let full = fn(asked : String) -> Option[(Int, String)] { if asked == "PUT me/account" { Some((409, "{\"code\":\"account_full\"}")) } else { None } }
+  let (w, computer, _) = si_lin()
+  let lin = computer.first().user_id
+  w.says = full
+  w.signs_in(computer, "maya")
+  w.told(computer, "*full but in")
+  debug_assert(w.accounts.get(lin) == Some("lin"), "they are who they were")
+  w.says = fn(_asked : String) -> Option[(Int, String)] { None }
+  w.signs_in(computer, "maya")
+  w.told(computer, "*in")
+  debug_assert(w.accounts.get(lin) == Some("maya"), "it was tried once more, and nothing of the time before is said")
+
+  // The same with somebody of hers to ring at.
+  let (w, computer, phone) = si_lin()
+  w.signs_in(phone, "maya")
+  w.told(phone, "*in")
+  phone.is_looked_at(false)
+  w.says = full
+  w.signs_in(computer, "maya")
+  w.told(computer, "*rings")
+  computer.run().asked(link_ui::Cmd::PairStop)
+  w.told(computer, "*full but in")
+  // It is tried again at the end, and by then she has one device less: only that is told.
+  w.signs_in(computer, "maya")
+  w.told(computer, "*rings")
+  w.says = fn(_asked : String) -> Option[(Int, String)] { None }
+  computer.run().asked(link_ui::Cmd::PairStop)
+  w.told(computer, "*in alone")
+
+  // One of the two that this device is gets into it, and the other one does not.
+  let w = si_world()
+  let computer = w.device("computer", false)
+  let phone = w.device("phone", true)
+  w.has_chats(computer, "Lin", ["c-1"])
+  w.has_chats(phone, "Lin", ["c-2"])
+  w.opens(computer)
+  w.opens(phone)
+  computer.run().asked(link_ui::Cmd::PairShow)
+  phone.run().asked(link_ui::Cmd::PairScan(computer.code))
+  w.told(computer, "ask phone")
+  w.told(phone, "ask computer")
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  w.told(computer, "done in phone")
+  let first = [true]
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked == "PUT me/account" && first[0] {
+      first[0] = false
+      return None
+    }
+    full(asked)
+  }
+  w.signs_in(computer, "lin")
+  w.told(computer, "*full but in")
+  debug_assert(w.accounts.length() == 1, "one of them is in it")
+
+  // Whoever comes over by it is signed in, however long that took: nothing is wrong with that.
+  let (w, computer, phone) = si_lin()
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  w.logins.clear()
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(phone, "*in")
+  let news = phone.news()
+  debug_assert(news.contains("HTTP 401 login_over") && !news.contains("*again") && phone.chats() == "c-1 c-2", "the server knew nothing of it any more: " + news)
+}
+
+test "what becomes of one sign-in does not end the next one" {
+  // With nobody here and nobody to ring at, somebody new is made. The answer to that is long in coming, and they sign in again.
+  let w = si_world()
+  let phone = w.device("phone", true)
+  w.opens(phone)
+  w.says = fn(asked : String) -> Option[(Int, String)] { if asked == "POST auth/guest" { Some((503, "")) } else { None } }
+  w.holds = fn(asked : String) -> Bool { asked == "phone POST auth/guest" || (asked == "phone POST account/login" && w.count_of(asked) == 2) }
+  w.signs_in(phone, "lin")
+  w.settle()
+  w.signs_in(phone, "lin")
+  w.settle()
+  debug_assert(phone.news() == "off, *out, *going, *back, *going, *back" && w.late.length() == 2, "the second one waits for its answer: " + w.asked.join(", "))
+  w.answers("phone POST auth/guest")
+  let news = phone.news()
+  debug_assert(!news.contains("*") && phone.run().sign_in is Some(_), "it goes on: " + news)
+  w.says = fn(_asked : String) -> Option[(Int, String)] { None }
+  w.holds = fn(_asked : String) -> Bool { false }
+  w.answers("phone POST account/login")
+  w.told(phone, "*in")
+  debug_assert(phone.news() == "*in" && w.people.length() == 1, "and comes to its end")
+}
+
+test "whoever is back from AFK ID while the chats go over has them first" {
+  // Also where they are all here by then, and are only being kept.
+  for keeping in [false, true] {
+    let (w, computer, phone) = si_lin()
+    let said = w.at_afk(phone, "lin")
+    computer.run().asked(link_ui::Cmd::PairShow)
+    phone.run().asked(link_ui::Cmd::PairScan(computer.code))
+    w.told(computer, "ask phone")
+    w.told(phone, "ask computer")
+    computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+    phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+    debug_assert(w.until(fn() -> Bool { if keeping { phone.run().moving_in is Some(_) } else { phone.run().pair is Some(p) && p.moves() } }), "they go over")
+    let _ = phone.news()
+    w.asked.clear()
+    // An address from before ends nothing that is good still.
+    phone.run().asked(link_ui::Cmd::SignInBack("code=x&state=y"))
+    debug_assert(phone.first().sign_in.get("begun") is Some(_), "that was not it")
+    let _ = phone.news()
+    phone.run().asked(link_ui::Cmd::SignInBack(said))
+    debug_assert(phone.news() == "*later" && phone.run().sign_in is None, "it is for later")
+    // (nor are they sent there now)
+    phone.run().asked(link_ui::Cmd::SignIn)
+    debug_assert(phone.news() == "*out", "they are told how it is")
+    w.told(phone, "*in")
+    let news = phone.news()
+    debug_assert(news == (if keeping { "done in computer, *in" } else { "moving in, done in computer, *in" }) && phone.chats() == "c-1 c-2", news)
+    w.goes_by(5000L)
+    debug_assert(w.count_of("phone POST account/login") == 0 && phone.went == 1 && phone.news() == "", "nothing was made of it")
+    w.opens(phone)
+    debug_assert(phone.first().sign_in.get("begun") is None && phone.chats() == "c-1 c-2", "nor is it there for another time")
+  }
+
+  // They could not be kept: then it is over all the same, and there is nothing of it for later.
+  let (w, computer, phone) = si_lin()
+  let said = w.at_afk(phone, "lin")
+  computer.run().asked(link_ui::Cmd::PairShow)
+  phone.run().asked(link_ui::Cmd::PairScan(computer.code))
+  w.told(computer, "ask phone")
+  w.told(phone, "ask computer")
+  phone.keeps = false
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  debug_assert(w.until(fn() -> Bool { phone.run().moving_in is Some(_) }), "they are being kept")
+  let _ = phone.news()
+  w.asked.clear()
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  debug_assert(phone.news() == "*later", "it is for later")
+  debug_assert(w.until(fn() -> Bool { phone.run().moving_in is None }) && phone.chats() == "", "they are not")
+  phone.keeps = true
+  phone.run().asked(link_ui::Cmd::SetDisplayName("Lin"))
+  w.goes_by(5000L)
+  debug_assert(w.count_of("phone POST account/login") == 0, "nothing was made of it")
+  let kept = phone.kept.get("@0").unwrap_or("")
+  debug_assert(kept.contains("Lin") && !kept.contains("begun"), "nor is it there for another time")
+}
+
+test "what they come back with goes to the server they went from" {
+  let (w, _, phone) = si_lin()
+  let said = w.at_afk(phone, "lin")
+  w.origin = "https://link.example.com"
+  w.opens(phone)
+  let _ = phone.news()
+  w.asked.clear()
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  w.goes_by(5000L)
+  debug_assert(phone.news() == "" && w.asked.length() == 0, "to no other: " + w.asked.join(", "))
+}
+
+test "what they went to AFK ID with is there for as long as it is good for something" {
+  let begun = fn(d : SiDevice) -> Bool { d.kept.get("@0").unwrap_or("").contains("begun") }
+  // They do not come back. Within the hour they still may.
+  let (w, _, phone) = si_lin()
+  let said = w.at_afk(phone, "lin")
+  w.goes_by(3500000L)
+  w.opens(phone)
+  debug_assert(begun(phone), "it is not over yet")
+  w.goes_by(200000L)
+  debug_assert(begun(phone), "it is there as long as nothing is done")
+  w.opens(phone)
+  debug_assert(!begun(phone) && phone.first().sign_in.get("begun") is None, "it is gone")
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  debug_assert(phone.news().ends_with("off, *out, *again"), "and so is what they could do with it")
+
+  // It could not be kept: then it is not kept with the next thing, either.
+  let (w, _, phone) = si_lin()
+  let _ = phone.news()
+  phone.keeps = false
+  phone.run().asked(link_ui::Cmd::SignIn)
+  w.settle()
+  debug_assert(phone.news() == "*going, *later" && phone.went == 0, "nobody is sent away")
+  debug_assert(!begun(phone) && !phone.told_to_keep.contains("begun"), "what is to be kept last is without it")
+  phone.keeps = true
+  phone.run().asked(link_ui::Cmd::SetDisplayName("Lin"))
+  w.settle()
+  debug_assert(phone.kept.get("@0").unwrap_or("").contains("Lin") && !begun(phone), "their name is there, and that alone")
+
+  // They said that this device is to be cleared, and it could not be.
+  let (w, _, _) = si_lin()
+  let tablet = w.device("tablet", true)
+  w.has_chats(tablet, "Lin", ["c-7"])
+  w.opens(tablet)
+  let said = w.at_afk(tablet, "lin")
+  debug_assert(begun(tablet), "it is there")
+  tablet.run().asked(link_ui::Cmd::ClearLocalChats(false))
+  w.goes_by(5000L)
+  debug_assert(tablet.chats() == "c-7" && !begun(tablet), "the chats are there still, and that is not")
+  let _ = tablet.news()
+  w.asked.clear()
+  tablet.run().asked(link_ui::Cmd::SignInBack(said))
+  w.settle()
+  debug_assert(tablet.news() == "*again" && w.asked.length() == 0, "nobody signs in by it any more: " + w.asked.join(", "))
+}
+
+test "they press it twice and go there once" {
+  let (w, computer, phone) = si_lin()
+  let _ = phone.news()
+  phone.run().asked(link_ui::Cmd::SignIn)
+  phone.run().asked(link_ui::Cmd::SignIn)
+  // (nor does an address from before get in between)
+  phone.run().asked(link_ui::Cmd::SignInBack("code=x&state=y"))
+  w.settle()
+  debug_assert(phone.news() == "*going" && phone.went == 1, "it is one time")
+  let url = phone.goes_to
+  let code = w.id()
+  w.codes.set(code, SiCode::{ who: "lin", nonce: si_part(url, "nonce"), challenge: si_part(url, "code_challenge"), client: si_part(url, "client_id"), back: si_part(url, "redirect_uri") })
+  let said = "code=" + code + "&state=" + si_part(url, "state")
+  // They are back, and their browser says so twice.
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  w.both_asked(phone, computer)
+  let news = phone.news()
+  debug_assert(news == "*back, code, *rings, ask computer", "nothing is wrong: " + news)
+}
+
+test "a sign-in is over here when it is for the server" {
+  // They said no on the old device, and leave the new one at that.
+  let (w, computer, phone) = si_lin()
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  computer.run().asked(link_ui::Cmd::PairNo)
+  w.told(phone, "*no ring")
+  w.goes_by(890000L)
+  debug_assert(phone.run().sign_in is Some(_), "for a quarter of an hour")
+  let _ = phone.news()
+  w.goes_by(11000L)
+  debug_assert(phone.news() == "*again" && phone.run().sign_in is None, "nothing of it is left")
+  let _ = computer.news()
+  computer.run().asked(link_ui::Cmd::PairScan(phone.code))
+  w.told(computer, "ask phone")
+  w.told(phone, "ask computer")
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  w.told(phone, "*in")
+  debug_assert(phone.chats() == "c-1 c-2", "the code that is up is as good as any")
+
+  // The server may say that it is less.
+  let (w, computer, phone) = si_lin()
+  w.login_lasts = 120000L
+  let over_at = w.now + 120000L
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  computer.run().asked(link_ui::Cmd::PairNo)
+  w.told(phone, "*no ring")
+  w.goes_by(over_at - w.now - 5000L)
+  debug_assert(phone.run().sign_in is Some(_), "it is not over yet")
+  w.goes_by(10000L)
+  debug_assert(phone.run().sign_in is None && phone.told.contains("*again"), "after two minutes")
+
+  // One that was over before does not end the one after it.
+  let (w, _, phone) = si_lin()
+  phone.is_looked_at(false)
+  w.signs_in(phone, "lin")
+  w.told(phone, "ask computer")
+  phone.run().asked(link_ui::Cmd::PairNo)
+  w.goes_by(600000L)
+  w.signs_in(phone, "lin")
+  w.goes_by(600000L)
+  debug_assert(phone.run().sign_in is Some(_) && !phone.told.contains("*again"), "that one has its own time")
+
+  // The other one came before it was over: they are not told that it came to nothing in the middle of it.
+  for breaks in [false, true] {
+    let (w, computer, phone) = si_lin()
+    computer.is_looked_at(false)
+    w.signs_in(phone, "lin")
+    w.told(phone, "*rings")
+    let mut over_at = 0L
+    for token in w.logins.keys() { if w.logins.get(token) is Some(it) && it.2 > over_at { over_at = it.2 } }
+    w.goes_by(over_at - w.now - 60000L)
+    computer.is_looked_at(true)
+    w.both_asked(phone, computer)
+    let _ = phone.news()
+    w.goes_by(if breaks { 59800L } else { 90000L })
+    debug_assert(phone.news() == "" && phone.run().sign_in is Some(_), "they are asked still")
+    if breaks {
+      // The line of the old one breaks as the first of it goes over, and is there again in half a second.
+      let mut broken = false
+      w.passes = fn(d : SiDevice) -> Bool {
+        if broken || d.name != "computer" || !(d.run().pair is Some(p) && p.said > 0) { return true }
+        broken = true
+        false
+      }
+    }
+    phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+    computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+    w.told(phone, "*in")
+    let news = phone.news()
+    debug_assert(!news.contains("*again") && !news.contains("*later") && phone.chats() == "c-1 c-2", news)
+    debug_assert(w.now >= over_at, "it was over for the server by then")
+  }
+}
+
+test "a device whose clock is wrong signs in like any other, and for as long" {
+  for ahead in [0L - 7200000L, 0L - 90000L, 90000L, 86400000L] {
+    for says_no in [false, true] {
+      let (w, computer, phone) = si_lin()
+      phone.ahead = ahead
+      w.opens(phone)
+      w.signs_in(phone, "lin")
+      w.both_asked(phone, computer)
+      if says_no {
+        computer.run().asked(link_ui::Cmd::PairNo)
+        w.told(phone, "*no ring")
+        w.goes_by(890000L)
+        debug_assert(phone.run().sign_in is Some(_), "for a quarter of an hour, whatever its clock says: " + ahead.to_string())
+        w.goes_by(11000L)
+        debug_assert(phone.run().sign_in is None && phone.told.contains("*again"), "and no longer: " + ahead.to_string())
+      } else {
+        phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+        computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+        w.told(phone, "*in")
+        debug_assert(phone.chats() == "c-1 c-2" && w.accounts.length() == 1 && phone.first().in_account, "they are there: " + ahead.to_string())
+      }
+    }
+    // And with chats of their own there.
+    let w = si_world()
+    let phone = w.device("phone", true)
+    phone.ahead = ahead
+    w.has_chats(phone, "Lin", ["c-1"])
+    w.opens(phone)
+    w.signs_in(phone, "lin")
+    w.told(phone, "*in")
+    debug_assert(w.accounts.length() == 1 && phone.first().in_account, "the first device of an account: " + ahead.to_string())
+  }
+}
+
+test "a list with something wrong in it keeps nobody from being rung at" {
+  let (w, computer, phone) = si_lin()
+  let (id, key) = (computer.first().device_id, computer.first().pk_device_box_b64)
+  let one = fn(id : String, key : String) -> String { "{\"device_id\":\"" + id + "\",\"pk_box_b64\":\"" + key + "\"}" }
+  let list : Array[String] = []
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked != "POST account/devices" { return None }
+    Some((200, "{\"devices\":[" + list.join(",") + "]}"))
+  }
+  // What is no id, what is one in other letters, and the same one twice.
+  for no in ["", "d-1", id + "0", id.slice(0, 35).to_string(), id.replace("-", ""), "{" + id + "}", "0000000g-0000-4000-8000-000000000000", "0123ABCD-0000-4000-8000-000000000000"] { list.push(one(no, key)) }
+  list.push("null")
+  list.push(one(id, key))
+  list.push(one(id, key))
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  debug_assert(w.rings.length() == 1 && w.rings[0].to.length() == 1, "it rings at the one that is there")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone")
+
+  // There are more than it can ring at.
+  w.told(computer, "off")
+  list.clear()
+  list.push(one(id, key))
+  for _ in 0..<130 { list.push(one(w.id(), key)) }
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  debug_assert(w.rings[w.rings.length() - 1].to.length() == 128, "it rings at as many as it can")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone")
+
+  // This device is among them, and what it has of its own chain cannot be read now.
+  list.clear()
+  let me = phone.first()
+  list.push(one(me.device_id, me.pk_device_box_b64))
+  let entries = me.keychain_entries_b64.copy()
+  phone.run().first().verified_chains.clear()
+  me.keychain_entries_b64.clear()
+  debug_assert(chain_of(phone.run().first()) is None && known_here(phone.run()).get(me.device_id) == Some(true), "it is known here all the same")
+  for e in entries { me.keychain_entries_b64.push(e) }
+}
+
+test "a clock that is set right does not end what they said" {
+  // By a second, or by some minutes, after they wanted no ring today.
+  for back in [1000L, 240000L] {
+    let (w, computer, phone) = si_lin()
+    w.signs_in(phone, "lin")
+    w.both_asked(phone, computer)
+    computer.run().asked(link_ui::Cmd::RingsOff)
+    w.told(phone, "*no ring")
+    let _ = computer.news()
+    w.now = w.now - back
+    phone.run().asked(link_ui::Cmd::PairShow)
+    w.told(phone, "*rings")
+    w.goes_by(1000L)
+    debug_assert(computer.news() == "" && w.takes(computer) == 1, "it holds")
+  }
+}
+
+test "a device is not asked about its own ring" {
+  let (w, computer, _) = si_lin()
+  computer.is_looked_at(false)
+  let tablet = w.device("tablet", true)
+  w.has_chats(tablet, "Lin", ["c-7"])
+  w.opens(tablet)
+  w.signs_in(tablet, "lin")
+  w.told(tablet, "*rings")
+  w.settle()
+  // The server says it to the one it came from.
+  w.rings_at(w.own_line(tablet), w.rings[0].id)
+  tablet.run().asked(link_ui::Cmd::PairStop)
+  w.told(tablet, "*in alone")
+  w.goes_by(5000L)
+  w.rings_at(w.own_line(tablet), w.rings[0].id)
+  w.goes_by(5000L)
+  debug_assert(w.takes(tablet) == 0, "it asks for nothing: " + w.asked.join(", "))
+  // Nor for one with an id that is none.
+  w.asked.clear()
+  for id in ["", "../../me", "a b", w.rings[0].id + w.rings[0].id] {
+    w.rings_at(w.own_line(tablet), id)
+    w.settle()
+    debug_assert(w.asked.length() == 0 && tablet.run().rung is None, id + ": " + w.asked.join(", "))
+  }
+}
+
+test "a yes that was meant for one device is none for the next one" {
+  let (w, computer, phone) = si_lin()
+  let other = w.device("other", true)
+  w.opens(other)
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  let before = computer.digits
+  // Another one rings while they are asked. The first one is gone then, and in the same moment they are asked about the other.
+  w.signs_in(other, "lin")
+  w.told(other, "*rings")
+  w.settle()
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.both_asked(other, computer)
+  debug_assert(computer.news() == "rung phone, off, rung phone" && computer.digits != before, "there are other digits up")
+  other.run().asked(link_ui::Cmd::PairYes(other.digits))
+  computer.run().asked(link_ui::Cmd::PairYes(before))
+  w.goes_by(5000L)
+  debug_assert(computer.news() == "" && other.chats() == "" && w.people[0].chain().active_devices().length() == 1, "nobody said yes to that one")
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(other, "*in")
+  debug_assert(other.chats() == "c-1 c-2", "now they did")
+}
+
+test "what comes while the chats are being kept does not stand in their place" {
+  // They are back from AFK ID right then.
+  let (w, computer, phone) = si_lin()
+  let said = w.at_afk(phone, "lin")
+  computer.run().asked(link_ui::Cmd::PairShow)
+  phone.run().asked(link_ui::Cmd::PairScan(computer.code))
+  w.told(computer, "ask phone")
+  w.told(phone, "ask computer")
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  debug_assert(w.until(fn() -> Bool { phone.run().moving_in is Some(_) }), "they are being kept")
+  phone.run().asked(link_ui::Cmd::SignInBack(said))
+  debug_assert(phone.run().moving_in is Some(_), "as something else is, too")
+  debug_assert(w.until(fn() -> Bool { phone.run().moving_in is None }), "they are kept")
+  debug_assert(phone.first().sign_in.get("begun") is None, "so is what came of that")
+  // The app is gone in that very moment. All of it is there when it is opened again.
+  w.opens(phone)
+  debug_assert(phone.chats() == "c-1 c-2" && phone.first().user_id == computer.first().user_id, "the chats are there: " + phone.chats())
+}
+
+test "what they begin by hand is what goes on, and a sign-in that still asks who they are is over by it" {
+  // It takes long to hear who that is, or who else is of the account. In the meantime they have the chats over by the code of one
+  // of the two, and the answer comes as they are asked, or once that is through.
+  for late in ["POST account/login", "POST account/devices"] {
+    for shows in [false, true] {
+      for after in [false, true] {
+        let (w, computer, phone) = si_lin()
+        w.holds = fn(asked : String) -> Bool { asked == "phone " + late }
+        w.signs_in(phone, "lin")
+        w.settle()
+        debug_assert(phone.news() == "off, *out, *going, *back", "nothing is known yet")
+        let (one, other) = if shows { (phone, computer) } else { (computer, phone) }
+        one.run().asked(link_ui::Cmd::PairShow)
+        other.run().asked(link_ui::Cmd::PairScan(one.code))
+        w.told(phone, "ask computer")
+        w.told(computer, "ask phone")
+        let news = phone.news()
+        debug_assert(news == (if shows { "*out, code, ask computer" } else { "*out, joining, ask computer" }), news)
+        phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+        w.told(phone, "digits computer")
+        if !after { w.answers("phone " + late) }
+        w.goes_by(5000L)
+        debug_assert(phone.news() == "digits computer" && computer.news().ends_with("ask phone"), "they are asked about the same digits still")
+        computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+        w.told(phone, "*in")
+        if after { w.answers("phone " + late) }
+        w.goes_by(5000L)
+        let news = phone.news()
+        debug_assert(news == "moving in, done in computer, *in" && phone.chats() == "c-1 c-2", news)
+        debug_assert(w.rings.length() == 0 && phone.first().sign_in.get("begun") is None, "nothing comes of the other one")
+
+        // The next one that rings gets through at once.
+        computer.is_looked_at(false)
+        w.holds = fn(_asked : String) -> Bool { false }
+        let tablet = w.device("tablet", true)
+        w.opens(tablet)
+        let from = w.now
+        w.signs_in(tablet, "lin")
+        w.both_asked(tablet, phone)
+        debug_assert(w.now - from < 1000L, "nothing is in its way")
+      }
+    }
+  }
+
+  // Whoever was here before is on the way into the account.
+  let (w, computer, _) = si_lin()
+  let tablet = w.device("tablet", true)
+  w.has_chats(tablet, "Lin", ["c-7"])
+  w.opens(tablet)
+  w.holds = fn(asked : String) -> Bool { asked == "tablet PUT me/account" }
+  w.signs_in(tablet, "lin")
+  w.settle()
+  tablet.run().asked(link_ui::Cmd::PairShow)
+  computer.run().asked(link_ui::Cmd::PairScan(tablet.code))
+  w.told(tablet, "ask computer")
+  w.told(computer, "ask phone")
+  w.answers("tablet PUT me/account")
+  w.goes_by(5000L)
+  let news = tablet.news()
+  debug_assert(news == "off, *out, *going, *back, *out, code, ask computer" && w.count_of("tablet POST account/devices") == 0, news)
+  tablet.run().asked(link_ui::Cmd::PairYes(tablet.digits))
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  w.told(tablet, "*in")
+  debug_assert(tablet.chats() == "c-1 c-2 c-7" && computer.chats() == "c-1 c-2 c-7", tablet.chats() + " / " + computer.chats())
+}
+
+test "whoever comes in the place of somebody new goes into the account in their place" {
+  // Nobody is of the account yet, nor here. Somebody new is on the way into it, or was left by half before, as the chats of a
+  // computer come over that nobody signed in on.
+  for by_half in [false, true] {
+    let w = si_world()
+    let computer = w.device("computer", false)
+    let phone = w.device("phone", true)
+    w.has_chats(computer, "Lin", ["c-1", "c-2"])
+    w.opens(computer)
+    w.opens(phone)
+    let what = if by_half { "POST me/keychain/entries" } else { "PUT me/account" }
+    if by_half {
+      w.says = fn(asked : String) -> Option[(Int, String)] { if asked == what { Some((503, "")) } else { None } }
+      w.signs_in(phone, "lin")
+      w.told(phone, "*later")
+      w.says = fn(_asked : String) -> Option[(Int, String)] { None }
+    }
+    w.asked.clear()
+    w.holds = fn(asked : String) -> Bool { asked == "phone " + what && w.count_of(asked) == 1 }
+    w.signs_in(phone, "lin")
+    w.settle()
+    debug_assert(phone.news().ends_with("*going, *back") && w.late.length() == 1 && phone.first().user_id != "", "there is somebody: " + w.asked.join(", "))
+    computer.run().asked(link_ui::Cmd::PairShow)
+    phone.run().asked(link_ui::Cmd::PairScan(computer.code))
+    w.told(computer, "ask phone")
+    w.told(phone, "ask computer")
+    computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+    phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+    debug_assert(w.until(fn() -> Bool { phone.run().sign_in is None }, most=20000L), "it comes to its end")
+    w.goes_by(5000L)
+    let news = phone.news()
+    debug_assert(news.contains("done in computer") && news.ends_with("*in") && !news.contains("*out"), news)
+    debug_assert(phone.run().selves.length() == 1 && phone.first().user_id == computer.first().user_id && phone.chats() == "c-1 c-2", phone.chats())
+    debug_assert(w.accounts.get(computer.first().user_id) == Some("lin"), "it is they who are of it")
+    w.answers("phone " + what)
+    w.goes_by(5000L)
+    debug_assert(phone.news() == "", "what was asked for the other one is of no use any more")
+    computer.is_looked_at(false)
+    let tablet = w.device("tablet", true)
+    w.opens(tablet)
+    w.signs_in(tablet, "lin")
+    w.both_asked(tablet, phone)
+  }
+}
+
+test "they go on alone also where no code is up any more" {
+  // They scanned the code of another device, and nobody is there.
+  let (w, computer, phone) = si_lin()
+  computer.is_looked_at(false)
+  w.signs_in(phone, "lin")
+  w.told(phone, "*rings")
+  phone.run().asked(link_ui::Cmd::PairScan("https://monoid.link/pair#AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"))
+  w.told(phone, "taken")
+  debug_assert(phone.run().sign_in is Some(_), "they can try it again")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone", most=5000L)
+  debug_assert(w.people.length() == 2 && w.accounts.get(phone.first().user_id) == Some("lin"), "as somebody new")
+
+  // Three times it came to nothing, and there is no other code by itself.
+  let (w, computer, phone) = si_lin()
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  phone.run().asked(link_ui::Cmd::PairNo)
+  for _ in 0..<2 {
+    w.told(phone, "code")
+    computer.run().asked(link_ui::Cmd::PairScan(phone.code))
+    w.told(phone, "ask computer")
+    phone.run().asked(link_ui::Cmd::PairNo)
+  }
+  debug_assert(phone.told.contains("stuck"), phone.news())
+  w.goes_by(5000L)
+  debug_assert(phone.run().sign_in is Some(_), "they can ask for one")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in alone", most=5000L)
+
+  // As long as it is only asked who they are, there is no pairing to leave.
+  let (w, computer, phone) = si_lin()
+  w.holds = fn(asked : String) -> Bool { asked == "phone POST account/login" }
+  w.signs_in(phone, "lin")
+  w.settle()
+  let _ = phone.news()
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.goes_by(1000L)
+  debug_assert(phone.news() == "" && w.count_of("phone POST auth/guest") == 0, "nothing comes of it: " + w.asked.join(", "))
+  w.answers("phone POST account/login")
+  w.both_asked(phone, computer)
+
+  // While the chats go over nobody goes on alone, whatever is pressed.
+  let (w, computer, phone) = si_lin()
+  w.signs_in(phone, "lin")
+  w.both_asked(phone, computer)
+  computer.run().asked(link_ui::Cmd::PairYes(computer.digits))
+  phone.run().asked(link_ui::Cmd::PairYes(phone.digits))
+  debug_assert(w.until(fn() -> Bool { phone.run().pair is Some(p) && p.moves() }), "they go over")
+  phone.run().asked(link_ui::Cmd::PairStop)
+  w.told(phone, "*in")
+  debug_assert(w.people.length() == 1 && w.count_of("phone PUT me/account") == 1 && phone.chats() == "c-1 c-2", w.asked.join(", "))
+}
+
+/// The chats of both are on both, by the code that `one` shows.
+fn SiWorld::pairs(self : SiWorld, one : SiDevice, other : SiDevice) -> Unit {
+  let kind = fn(d : SiDevice) -> String { if d.phone { " phone" } else { " computer" } }
+  one.run().asked(link_ui::Cmd::PairShow)
+  other.run().asked(link_ui::Cmd::PairScan(one.code))
+  self.told(one, "ask" + kind(other))
+  self.told(other, "ask" + kind(one))
+  one.run().asked(link_ui::Cmd::PairYes(one.digits))
+  other.run().asked(link_ui::Cmd::PairYes(other.digits))
+  self.goes_by(5000L)
+  debug_assert(one.chats() == other.chats(), one.chats() + " / " + other.chats())
+}
+
+/// They put `other` out on `d`.
+fn SiWorld::puts_out(self : SiWorld, d : SiDevice, other : SiDevice) -> Unit {
+  for row in devices_here(d.run()) { if row.name == other.name { d.run().asked(link_ui::Cmd::PutOut(row.id)) } }
+  self.goes_by(1000L)
+}
+
+test "a device that is put out while they sign in is not kept from anything by that" {
+  for late in ["", "POST account/login", "PUT me/account", "POST account/devices"] {
+    // The phone is Lin, from the computer, and with other chats it is somebody who was on a desk computer, too, and is nowhere
+    // else now. That one never signed in.
+    let (w, computer, phone) = si_lin()
+    w.pairs(computer, phone)
+    let desk = w.device("desk", false)
+    w.has_chats(desk, "Lin", ["c-9"])
+    w.opens(desk)
+    w.pairs(desk, phone)
+    w.puts_out(phone, desk)
+    w.closes(desk)
+    debug_assert(phone.chats() == "c-1 c-2 c-9" && phone.first().user_id == computer.first().user_id, phone.chats())
+    debug_assert(is_on_a_mate(phone.first()) && !is_on_a_mate(phone.run().selves[1].state), "only the one is on another device")
+    phone.run().asked(link_ui::Cmd::RingsOff)
+    w.holds = fn(asked : String) -> Bool { asked == "phone " + late }
+    if late != "" { w.signs_in(phone, "lin") }
+    w.settle()
+    let _ = phone.news()
+
+    // The computer puts the phone out, and that is told to it.
+    let id = phone.first().device_id
+    w.puts_out(computer, phone)
+    for line in w.lines.copy() { if line.device_id == id { phone.run().line_says(line.id, "{\"v\":1,\"type\":\"keychain_updated\"}") } }
+    w.goes_by(1000L)
+    debug_assert(phone.chats() == "c-9", late + ": what is nowhere else stays: " + phone.chats())
+    let news = phone.news()
+    // (the other one is of the account where that got through before)
+    debug_assert(news.ends_with(if late == "POST account/devices" { "*in" } else { "*out" }), late + ": " + news)
+    debug_assert(phone.first().sign_in.get("hushed_ms") is Some(_), late + ": what they said of rings on this device holds")
+    w.holds = fn(_asked : String) -> Bool { false }
+    if late != "" { w.answers("phone " + late) }
+    w.goes_by(5000L)
+    debug_assert(phone.news() == "" && phone.run().sign_in is None, late + ": nothing comes of it any more")
+    w.signs_in(phone, "lin")
+    w.both_asked(phone, computer)
+  }
+}
