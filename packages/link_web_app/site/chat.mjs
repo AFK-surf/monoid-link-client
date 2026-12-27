@@ -824,6 +824,12 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     else command("PairShow");
   }
 
+  // Opening /pair, like choosing it in the menu, starts a new pairing.
+  // The removal notice only blocks events from the previous pairing.
+  function beginPair(cmd) {
+    if (!state.clearing && !state.joining) command(cmd.t, ...cmd.a);
+  }
+
   // Keep each successful load for the lifetime of this page. In particular,
   // a stylesheet failure must not discard a module from the previous release.
   const sheets = {};
@@ -1759,5 +1765,5 @@ export function mountChat({ root, composer, lang, send, copy: writeClipboard, ar
     input(true);
     preview(text);
   }
-  return { receive, ready, opening, cancelCopy, lock: () => block(true), fail: () => block(false) };
+  return { receive, ready, beginPair, opening, cancelCopy, lock: () => block(true), fail: () => block(false) };
 }
