@@ -439,6 +439,7 @@ for (const [page, route, width, retry] of [
     for (const [i, script] of modules.entries()) {
       assert(!file(script).includes("__LINK_SHELL__"), "Unresolved startup label in " + script);
       assert(!file(script).includes(core), "Core updates must not invalidate " + script);
+      assert(!file(script).includes(".privateDraft"), "Private draft switching must stay out of " + script);
       const bytes = shared + sizes.get(script);
       const idle = sizes.get(dialogs[i]) + sizes.get(pairing[0]) + sizes.get(pairing[1]);
       t.diagnostic(script + " with page, styles, icon and core: " + bytes + " bytes, plus " + idle +

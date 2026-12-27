@@ -36,7 +36,10 @@ function invitation(text) {
 
 export function mountChat({ root, composer, lang, send, loadPair, copy: writeClipboard, armClipboardPromise, cancelCopies,
   assets = {}, how, joining = false, safari = false, privateComposer = false }) {
-  const w = chatWords(lang, privateComposer);
+  // The shipped editor only writes shared drafts. A private message from
+  // another device keeps its own audience, including when retried.
+  const canChooseAudience = typeof __LINK_LANG__ !== "string" && privateComposer;
+  const w = chatWords(lang, canChooseAudience);
   const byId = id => root.querySelector("#" + id);
   const mobile = matchMedia("(max-width: 767px)");
   const phone = matchMedia("(pointer: coarse)").matches;
@@ -183,12 +186,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function storeDraft(r, value) {
-    if (r.alone) r.privateDraft = value;
+    if (canChooseAudience && r.alone) r.privateDraft = value;
     else r.draft = value;
   }
 
   function restoreDraft(r) {
-    edit(r.alone ? r.privateDraft : r.draft?.[0] ? r.draft : takeDraft(r.id));
+    edit(canChooseAudience && r.alone ? r.privateDraft : r.draft?.[0] ? r.draft : takeDraft(r.id));
     storeDraft(r, null);
   }
 
@@ -229,9 +232,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function stillShown(r) {
     return shownTo && shownTo.ids === r.asides && shownTo.name === recipient(r);
   }
-  // The web editor stays shared. Tests can still opt into the private
-  // editor without shipping its controls or labels in the page bundle.
-  if (typeof __LINK_LANG__ !== "string" && privateComposer) {
+  if (canChooseAudience) {
     const audience = byId("audience");
     audience.onpointerdown = e => e.preventDefault();
     audience.onclick = e => {
@@ -251,7 +252,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!name) shownTo = null;
     else if (shownTo?.ids !== r.asides || shownTo.name !== name) shownTo = { ids: r.asides, name };
     // Keep tracking the recipient for retries of existing private messages.
-    if (typeof __LINK_LANG__ !== "string" && privateComposer) {
+    if (canChooseAudience) {
       const audience = byId("audience");
       const caption = name ? (r.alone ? w.private : w.toAI) : w.unavailable;
       audience.hidden = !writable(r) || (!name && !r.alone);
@@ -290,7 +291,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   function input(changed = false) {
     const r = state.enter || state.current;
-    submit.disabled = !composer.value.trim() || !writable(r) || (r.alone && !recipient(r)) ||
+    submit.disabled = !composer.value.trim() || !writable(r) || (canChooseAudience && r.alone && !recipient(r)) ||
       !!state.enter?.error || state.composing || state.clearing;
     if (!sizesItself && composer.clientWidth && (changed || state.width !== composer.clientWidth)) {
       state.width = composer.clientWidth;
@@ -311,8 +312,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const r = state.enter || state.current;
     const text = userText(composer.value.trim());
     if (!text || !writable(r) || state.enter?.error || state.composing || state.clearing || dialog.open || list.open || state.mode === "blocked") return;
-    if (r.alone && !stillShown(r)) return;
-    if (!r.alone && invitation(text)) {
+    const alone = canChooseAudience && r.alone;
+    if (alone && !stillShown(r)) return;
+    if (!alone && invitation(text)) {
       composer.value = "";
       input(true);
       preview(text);
@@ -320,13 +322,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }
     const item = { channel_id: r.id || "new-chat", req_id: request(), shown_body: text, at_ms: String(Date.now()),
       state: { t: "Sending", a: [], text: "" }, local: true, can_retry: false, can_discard: false };
-    if (r.alone) item.alone = true;
+    if (alone) item.alone = true;
     if (state.enter) {
       item.state.text = w.sending;
       r.lines.push(composer.value);
     }
     r.unsent.push(item);
-    if (!r.alone && r.id && state.drafts.has(r.id)) edit(takeDraft(r.id));
+    if (!alone && r.id && state.drafts.has(r.id)) edit(takeDraft(r.id));
     else composer.value = "";
     input(true);
     if (!state.enter && state.mode === "ready") {
@@ -762,7 +764,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     invite.disabled = ai.disabled = !!clip;
     // Do not put an invitation and copy instructions between a private
     // draft and its audience when the last AI leaves.
-    actions.hidden = !open || !!mine.length || !!r.alone;
+    actions.hidden = !open || !!mine.length || (canChooseAudience && !!r.alone);
     actions.classList.toggle("invited", !home && !!receipt);
     ai.hidden = !!coming;
     const repeat = mobile.matches ? w.aiAgain : w.copyAgain;
@@ -800,7 +802,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     // The invitation is made before the first send. Dropping a failed send does not change its preview.
     const preview = waiting(r) ? r.task : "";
     // On a phone the copy confirmation takes the place of the hint.
-    const guide = !r.alone && !hasAgents && waiting(r) && !(state.receipt && mobile.matches) && (r.unsent.length || r.visibleCount)
+    const guide = !(canChooseAudience && r.alone) && !hasAgents && waiting(r) &&
+      !(state.receipt && mobile.matches) && (r.unsent.length || r.visibleCount)
       ? r.words?.copied ? w.pasteShort : r.words || preview ? "" : w.later : "";
     const text = ended(r) ? r.channel.over.text || w.ended : r.undone?.text || (r.out && w.outOfReach) || warning
       || (waiting(r) && r.linkError) || (reconnecting && w.reconnecting) || (away && w.away)
@@ -1110,7 +1113,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!current()) return;
     dialog.className = "";
     setText(byId("dialog-title"), state.devicePage ? w.devicesUpdate : w.pairUpdate);
-    const dirty = r => r.draft?.[0] || r.privateDraft?.[0] || r.unsent.length;
+    const dirty = r => r.draft?.[0] || (canChooseAudience && r.privateDraft?.[0]) || r.unsent.length;
     const unsent = occupied() || state.drafts.size || dirty(state.fresh) || [...state.rooms.values()].some(dirty);
     if (state.devicePage) {
       const refresh = () => { if (current()) location.reload(); };
@@ -1632,13 +1635,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function joined(target) {
     if (!target?.channel) return;
     // Finish the invitation’s public text before swapping in a private draft.
-    if (target.alone && state.composing) return;
+    if (canChooseAudience && target.alone && state.composing) return;
     if (!writable(target)) return joinFailed(target.channel.over?.text || w.bad, true);
     const r = state.enter;
     storeDraft(state.current, r.before);
     r.before = null;
     state.current = target;
-    if (target.alone) {
+    if (canChooseAudience && target.alone) {
       if (composer.value) state.drafts.set(target.id, draft());
       restoreDraft(target);
     } else {
@@ -1985,7 +1988,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }
   };
   composer.onpaste = e => {
-    if ((state.enter || state.current).alone) return;
+    if (canChooseAudience && (state.enter || state.current).alone) return;
     const text = e.clipboardData?.getData("text/plain").trim();
     if (!text || !invitation(text)) return;
     e.preventDefault();
