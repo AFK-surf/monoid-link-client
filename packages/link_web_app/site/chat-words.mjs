@@ -2,7 +2,7 @@ import { locales } from "./locale.mjs";
 
 // The release build evaluates this table once per language. Tests can still
 // render the same page in several languages without building it first.
-export function chatWords(lang) {
+export function chatWords(lang, privateComposer = false) {
   if (typeof __LINK_LANG__ === "string") return __LINK_CHAT__;
   const index = locales.indexOf(lang);
   const tr = (...words) => words[index] ?? words[2];
@@ -71,12 +71,15 @@ export function chatWords(lang) {
     showSides: tr("展开双方发言", "展開雙方發言", "Show side notes", "両側の発言を表示", "양쪽 메시지 펼치기"),
     showBoth: tr("查看双方发言", "查看雙方發言", "View both sides’ notes", "双方の発言を表示", "양쪽의 메시지 보기"),
     onlyAI: tr("只有你的 AI 看得到", "只有你的 AI 看得到", "Only your AI can see this", "あなたの AI だけが読めます", "내 AI만 볼 수 있어요"),
-    toAI: tr("改为只跟我的 AI 说", "改為只跟我的 AI 說", "Switch to My AI only", "私の AI だけに切り替える", "내 AI에게만 말하기"),
-    private: tr("只跟我的 AI 说，对方看不到", "只跟我的 AI 說，對方看不到", "Only My AI can see this", "私の AI だけが読めます", "내 AI만 볼 수 있어요"),
+    ...privateComposer && {
+      toAI: tr("改为只跟我的 AI 说", "改為只跟我的 AI 說", "Switch to My AI only", "私の AI だけに切り替える", "내 AI에게만 말하기"),
+      private: tr("只跟我的 AI 说，对方看不到", "只跟我的 AI 說，對方看不到", "Only My AI can see this", "私の AI だけが読めます", "내 AI만 볼 수 있어요"),
+      unavailable: tr("我的 AI 不在，暂时不能发", "我的 AI 不在，暫時不能傳", "Your AI is away. Can’t send.", "自分の AI がいないため送れません", "내 AI가 없어 지금은 보낼 수 없어요"),
+      share: tr("切回双方可见", "切回雙方可見", "Return to shared messages", "双方に見える入力に戻る", "공개 대화로 돌아가기"),
+      privateMessage: tr("只跟我的 AI 说", "只跟我的 AI 說", "My AI only", "私の AI だけ", "내 AI에게만"),
+    },
     retryPrivate: tr("你的 AI 暂时收不到，叫它回来再试", "你的 AI 暫時收不到，叫它回來再試", "Your AI is away. Bring it back to retry.", "あなたの AI がいません。呼び戻してから再送してください", "내 AI가 없어요. 다시 부른 뒤 보내세요"),
     asideMark: tr("私下", "私下", "Private", "非公開", "비공개"),
-    unavailable: tr("我的 AI 不在，暂时不能发", "我的 AI 不在，暫時不能傳", "Your AI is away. Can’t send.", "自分の AI がいないため送れません", "내 AI가 없어 지금은 보낼 수 없어요"),
-    share: tr("切回双方可见", "切回雙方可見", "Return to shared messages", "双方に見える入力に戻る", "공개 대화로 돌아가기"),
     onlyYou: tr("仅你可见", "僅你可見", "Only you can see this", "自分のみ", "나만 볼 수 있음"),
     waitsForYou: tr("等你定", "等你決定", "Up to you", "判断待ち", "내 결정 대기"),
     done: tr("做好了", "做好了", "Done", "完了", "완료"),
@@ -100,7 +103,6 @@ export function chatWords(lang) {
     gone: tr("已离开", "已離開", "Left", "退出しました", "나감"),
     send: tr("发送", "傳送", "Send", "送信", "전송"),
     sending: tr("发送中", "傳送中", "Sending…", "送信中…", "전송 중…"),
-    privateMessage: tr("只跟我的 AI 说", "只跟我的 AI 說", "My AI only", "私の AI だけ", "내 AI에게만"),
     sharedMessage: tr("双方都能看到", "雙方都能看到", "To everyone", "全員に送信", "모두에게"),
     message: tr("发消息", "傳訊息", "Message", "メッセージ", "메시지"),
     back: tr("返回", "返回", "Back", "戻る", "뒤로"),

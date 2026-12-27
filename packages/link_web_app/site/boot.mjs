@@ -8,7 +8,7 @@ import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
 // These constants are supplied by build-dist for the selected language only.
-export function mount(pendingHash, request, assets, pairRequest) {
+export function mount(pendingHash, request, assets, pairRequest, download) {
   const shellLang = __LINK_LANG__;
   document.documentElement.lang = __LINK_SHELL__.htmlLang;
   const copies = clipboard(__LINK_SHELL__.clipboard);
@@ -64,7 +64,7 @@ export function mount(pendingHash, request, assets, pairRequest) {
   // A network error should leave a draft editable. While opening an invitation
   // or handling an unreadable store, never expose a different room underneath.
   function panel(mode, title = "", body = "") {
-    const block = mode !== "" && mode !== "retry";
+    const block = mode !== "" && (mode !== "retry" || !!pendingHash || !!pairs);
     app.toggleAttribute("inert", block || locked);
     document.documentElement.classList.remove("joining");
     boot.hidden = !mode || locked;
@@ -84,6 +84,7 @@ export function mount(pendingHash, request, assets, pairRequest) {
   }
 
   function stop() {
+    download.abort();
     ready = false;
     stopped = true;
     pendingHash = "";
@@ -148,13 +149,12 @@ export function mount(pendingHash, request, assets, pairRequest) {
     panel("store-err", __LINK_SHELL__.storeErrTitle, __LINK_SHELL__.clearFailBody);
   });
   retry.addEventListener("click", () => {
+    if (retry.hidden) return;
     if (!allowed()) return location.reload();
     if (boot.classList.contains("link-error")) {
       opening();
       post({ t: "retry_boot_link" });
-    } else {
-      start();
-    }
+    } else start();
   });
 
   // Keep titles free of names and messages, including in browser history.
@@ -197,14 +197,15 @@ export function mount(pendingHash, request, assets, pairRequest) {
   }
   document.addEventListener("visibilitychange", () => document.hidden ? sayLooking() : resume());
   window.addEventListener("pageshow", e => { if (e.persisted) resume(); });
-  window.addEventListener("online", wake);
+  window.addEventListener("online", () => retryOnline ? start() : wake());
   window.addEventListener("hashchange", () => {
     const hash = consumeLink();
     if (!hash || !allowed()) return;
     pairs = null;
     if (!askedForHash) {
       pendingHash = hash;
-      if (boot.hidden) panel("opening", __LINK_SHELL__.openingLink);
+      if (retry.hidden) waiting();
+      else showRetry();
     } else {
       if (chat.opening() !== false) post({ t: "open_hash", hash });
     }
@@ -318,24 +319,62 @@ export function mount(pendingHash, request, assets, pairRequest) {
     if (allowed()) await WebAssembly.instantiate(bytes, { core });
   }
 
-  // Reuse the one request started by the scrubber. Do not clone the response
-  // or read the stream twice. A retry gets a fresh request and the same textarea.
-  let loading = false;
-  let badModule = false;
-  async function start() {
-    if (loading || wire || !allowed()) return;
-    loading = true;
+  function showRetry() {
+    panel("retry", pendingHash ? __LINK_SHELL__.inviteHere : __LINK_SHELL__.waitingTitle);
+  }
+
+  function waiting() {
     if (pendingHash || pairs) panel("opening", __LINK_SHELL__.openingLink);
     else panel("");
+  }
+
+  let retryOnline = false;
+  let badModule = false;
+  async function start(first) {
+    if (wire || !allowed()) return;
+    retryOnline = false;
+    if (!first) {
+      download.abort();
+      download = new AbortController();
+    }
+    const { signal } = download;
+    // Silence offers a choice. Only an explicit retry cancels a live download.
+    // A resumed stream may finish while the retry button is on screen.
+    let timer;
+    signal.onabort = () => clearTimeout(timer);
+    function progress(done = false) {
+      if (signal.aborted) return;
+      if (!retry.hidden) waiting();
+      clearTimeout(timer);
+      if (!done) timer = setTimeout(showRetry, 8000);
+    }
+    progress();
     let module;
     try {
-      const response = await (request ?? fetch(assets.core, { credentials: "same-origin", cache: "reload" }));
-      if (!response.ok) throw new Error("download failed");
-      module = await (WebAssembly.compileStreaming && response.headers.get("Content-Type") === "application/wasm"
-        ? WebAssembly.compileStreaming(response)
-        : WebAssembly.compile(await response.arrayBuffer()));
+      const response = await (first ?? fetch(assets.core, { signal, cache: "reload" }));
+      if (!response.ok) throw response;
+      // Give the compiler the network response, including its code cache.
+      // Watch the other branch only until the last byte, not through compilation.
+      const stream = response.body && response.clone().body;
+      async function watch() {
+        if (!stream) return;
+        progress();
+        const reader = stream.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return progress(true);
+          if (value.byteLength) progress();
+        }
+      }
+      [module] = await Promise.all([
+        WebAssembly.compileStreaming && response.headers.get("Content-Type") === "application/wasm"
+          ? WebAssembly.compileStreaming(response)
+          : response.arrayBuffer().then(bytes => WebAssembly.compile(bytes)),
+        watch(),
+      ]);
     } catch (error) {
-      if (!allowed()) return;
+      if (signal.aborted) return;
+      download.abort();
       // A truncated or invalid cached response can also fail compilation.
       // Let a supported browser try a fresh download before giving up.
       if (!globalThis.WebAssembly || (badModule && error instanceof WebAssembly.CompileError)) {
@@ -343,16 +382,15 @@ export function mount(pendingHash, request, assets, pairRequest) {
         chat.fail();
         panel("cannot", __LINK_SHELL__.cannotOpenTitle, __LINK_SHELL__.cannotOpenBody);
       } else {
-        if (error instanceof WebAssembly.CompileError) badModule = true;
-        panel("retry", __LINK_SHELL__.loadErrTitle, __LINK_SHELL__.loadErrBody);
-        if (pendingHash) app.setAttribute("inert", "");
+        badModule ||= error instanceof WebAssembly.CompileError;
+        retryOnline = error instanceof TypeError;
+        showRetry();
       }
       return;
     } finally {
-      loading = false;
-      request = null;
+      clearTimeout(timer);
     }
-    if (!allowed()) return;
+    if (signal.aborted) return;
     try {
       wire = makeTransport(handle, allowed, {
         lang: shellLang, safari, onError: fatal,
@@ -373,7 +411,7 @@ export function mount(pendingHash, request, assets, pairRequest) {
   }
 
   try {
-    if (pendingHash) panel("opening", __LINK_SHELL__.openingLink);
+    waiting();
     chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets,
       loadPair: assets.pairCore ? loadPair : null, joining: !!pendingHash });
     performance.mark("composer-mounted");
@@ -381,7 +419,7 @@ export function mount(pendingHash, request, assets, pairRequest) {
       post, onTaken, onFailure,
       onEmpty: () => document.documentElement.classList.remove("starting"),
     });
-    start();
+    start(request);
   } catch {
     fatal();
   }

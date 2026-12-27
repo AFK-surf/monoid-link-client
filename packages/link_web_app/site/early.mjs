@@ -17,7 +17,8 @@ if (!embedded && (location.hash || location.search)) {
 // request the core twice. The network error is handled when boot awaits it.
 const script = document.currentScript;
 const assets = script.dataset;
-let request = embedded ? null : fetch(assets.core, { credentials: "same-origin" });
+const controller = new AbortController();
+let request = embedded ? null : fetch(assets.core, { signal: controller.signal });
 request?.catch(() => {});
 // A scan or a computer showing a code needs the matching half immediately.
 // An ordinary chat never fetches it here, even when the network is idle.
@@ -32,11 +33,9 @@ const lang = pickShellLang(navigator);
 const [htmlLang, opening, title, again] = __LINK_EARLY__[lang];
 document.documentElement.lang = htmlLang;
 const pair = script.getAttribute("data-pair-" + lang);
-const url = new URL(embedded ? pair : script.getAttribute("data-boot-" + lang), script.src);
+const source = embedded ? pair : script.getAttribute("data-boot-" + lang);
 const parsed = new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
-let attempts = 0;
-
-async function load() {
+async function load(attempt = 0) {
   // Register before awaiting the language module, including on manual retry.
   // An invitation hides the editor and would otherwise leave a blank page.
   if (pendingHash) parsed.then(() => {
@@ -45,7 +44,7 @@ async function load() {
   });
   let page;
   try {
-    page = await import(url.href);
+    page = await import(attempt ? source + "?retry=" + attempt : source);
   } catch {
     // A module load failure may be cached for this document. Keep both the
     // pending invitation and anything already typed across a manual retry.
@@ -60,14 +59,13 @@ async function load() {
       retry.onclick = null;
       panel.className = "";
       panel.hidden = retry.hidden = true;
-      url.search = "?retry=" + ++attempts;
-      load();
+      load(attempt + 1);
     };
     return;
   }
   await parsed;
   if (embedded) return page.openElsewhere(lang, /MicroMessenger/i.test(navigator.userAgent));
-  page.mount(pendingHash, request, { ...assets, pair }, pairing);
+  page.mount(pendingHash, request, { ...assets, pair }, pairing, controller);
   pendingHash = "";
   request = null;
   pairing = null;
