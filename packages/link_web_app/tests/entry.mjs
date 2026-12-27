@@ -1157,13 +1157,16 @@ for (const [path, scenario, attempts, first] of [
       }
       if (attempts === 3) {
         // A failed retry still leaves the original download a chance.
+        // Wait for the visible result of each failure. Importing the failed
+        // URL again can start another request and take the next retry's slot.
+        const heading = 'document.getElementById("boot-et").innerText';
         for (const n of [1, 0]) {
+          const change = n ? hidden : heading;
+          const before = await read(change);
           gates[n].resolve(503);
-          await read(`import(${JSON.stringify(scripts[n])}).catch(() => true)`);
-          await frame();
+          do { await frame(); } while (await read(change) === before);
           assert(!await read(hidden));
-          assert.equal(await read('document.getElementById("boot-et").innerText'),
-            n ? shellWords.en.openingLink : shellWords.en.loadErrTitle);
+          assert.equal(await read(heading), n ? shellWords.en.openingLink : shellWords.en.loadErrTitle);
         }
         await tap("#boot-r");
         await received[2].promise;
