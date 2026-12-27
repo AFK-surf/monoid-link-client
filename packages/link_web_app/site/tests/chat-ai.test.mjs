@@ -437,8 +437,36 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
   });
 });
 
+test("the web editor stays shared while private messages from another device stay private", async t => {
+  const { read, run, commands, emit, event, mount, resume, tap, type, visible } = await chat(t);
+  for (const width of [390, 1280]) {
+    await mount({ width });
+    await resume();
+    await emit("HydrateLink", myAI);
+    await tap("#ime");
+    await type("Tuesday");
+    await run('editor.setSelectionRange(1, 4, "backward")');
+    await emit("TakesAsides", "old", ["L"]);
+    assert(!await visible("#audience"));
+    await event({ t: "HydrateMessage", previous: -1, position: 0, a: [{
+      channel_id: "old", row: "0", seq: "1", agent: true, alone: true, mine: true,
+      note: { t: "Said", a: [] }, author: "我的 AI", shown_body: "Only for Lin", sent_at_ms: "500",
+    }] });
+    await run('document.querySelector("#audience").click()');
+    assert.match(await read('document.querySelector("#messages").innerText'), /仅你可见[\s\S]*Only for Lin/);
+    assert.deepEqual(await read("[editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection, editor.placeholder]"),
+      ["Tuesday", 1, 4, "backward", "双方都能看到"]);
+    await tap("#send");
+    assert.deepEqual((await commands("SendMessage")).map(a => a[2]), ["Tuesday"]);
+    assert.deepEqual(await commands("TellMyAi"), []);
+    await tap("#history");
+    assert.doesNotMatch(await read('document.querySelector("#rooms").innerText'), /Only for Lin/);
+  }
+});
+
 test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
-  const { read, run, commands, frame, emit, event, mount, resume, tap, enter, type, visible, cdp } = await chat(t);
+  const { read, run, commands, frame, emit, event, mount, resume, tap, enter, type, visible, cdp } =
+    await chat(t, { privateComposer: true });
   const own = async (id = "old") => {
     await emit("TakesAsides", id, ["L"]);
     await emit("HydrateLink", { ...myAI, channel_id: id });

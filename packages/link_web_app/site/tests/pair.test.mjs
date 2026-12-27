@@ -240,13 +240,13 @@ test("tapping Close while connecting never answers the next pairing question", a
   }
 });
 
-async function chatPage(phone, assets, loadPair, lang = "zh") {
+async function chatPage(phone, assets, loadPair, lang = "zh", privateComposer = false) {
   const { mountChat } = await import("/chat.mjs");
   const media = window.matchMedia.bind(window);
   window.matchMedia = q => q === "(pointer: coarse)" ? { matches: phone } : media(q);
   const sent = [];
   const chat = mountChat({
-    root: document.getElementById("app"), composer: document.getElementById("ime"), lang, assets, loadPair,
+    root: document.getElementById("app"), composer: document.getElementById("ime"), lang, assets, loadPair, privateComposer,
     send: cmd => { sent.push(cmd); return true; }, copy() { throw Error("unexpected copy"); },
   });
   const say = (t, ...a) => chat.receive({ t, a });
@@ -416,7 +416,7 @@ test("only the current scan enters pairing after its code is available", async t
 test("a missing pairing core protects a private draft when the shared editor is empty", async t => {
   const { open, read, tap, type, frame } = await browser(t);
   await open(1280);
-  await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); })`);
+  await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); }, "zh", true)`);
   await read(`say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready();
     say("TakesAsides", "a", ["L"]);
     say("HydrateLink", {channel_id: "a", link_id: "L", owner_is_me: true,

@@ -57,7 +57,7 @@ test("a message keeps its side while sending, with failures still available in t
 });
 
 test("a private send keeps its label and opens in place while sending", async t => {
-  const { mount, resume, emit, say, tap, type, enter, commands, run, read, frame, speech } = await chat(t);
+  const { mount, resume, emit, say, tap, type, enter, commands, run, read, frame, speech } = await chat(t, { privateComposer: true });
   await mount();
   await resume();
   await emit("HydrateLink", myAI);
