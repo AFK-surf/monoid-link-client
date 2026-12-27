@@ -47,6 +47,12 @@ export function canFold(r) {
 // (or a title, preview, notification or suggestion for the public editor).
 export function setStatus(r, status) {
   r.status = status.waiting.length || status.done.length || status.open.length ? status : null;
+  // Reuse the question, but place it according to what the AI has read now.
+  const { waiting, up_to } = status;
+  if (!waiting.length) r.question = null;
+  else if (waiting.length !== r.question?.waiting.length || waiting.some((text, i) => text !== r.question.waiting[i])) {
+    r.question = { waiting, up_to, done: [], open: [] };
+  } else r.question.up_to = up_to;
   if (r.folded && !canFold(r)) r.folded = false;
 }
 

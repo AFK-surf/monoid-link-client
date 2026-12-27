@@ -946,11 +946,29 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
     await emit("DesktopActivity", "other", true);
     await tap("#history");
     assert(await visible(row + " .activity"));
+    assert.match(await read('document.querySelector("#rooms").innerText'), /等你定/);
+    assert(await read(`(() => {
+      const room = document.querySelector('${row}');
+      const marker = room.querySelector("small strong");
+      return marker?.textContent === "等你定" && getComputedStyle(marker).color === getComputedStyle(room).color &&
+        getComputedStyle(marker).color !== getComputedStyle(room.querySelector("small")).color;
+    })()`), "the waiting label stands out from the preview");
     assert.doesNotMatch(await read('document.querySelector("#rooms").innerText'), /Change the time/);
     await tap(row);
     await emit("DesktopActivity", "other", false);
     await emit("StatusSaid", "other", question);
     assert(!await visible("#history .activity"));
+    const questionText = () => read('document.querySelector("#messages").innerText');
+    assert.match(await questionText(), /Change the time/);
+    await tap("#history");
+    const description = () => read(`document.querySelector('${row}').getAttribute("aria-description")`);
+    assert.equal(await description(), "等你定");
+    await emit("StatusSaid", "other", { ...question, waiting: [], done: ["Checked"] });
+    assert.doesNotMatch(await read('document.querySelector("#rooms").innerText'), /等你定|Checked/);
+    assert.equal(await description(), null);
+    await tap(row);
+    assert.doesNotMatch(await questionText(), /Change the time|Checked/);
+    await emit("StatusSaid", "other", question);
     await tap("#more");
     await tap("#fold-ai");
     assert.match(await read('document.querySelector("#messages").innerText'), /Change the time/);
@@ -984,7 +1002,7 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
 });
 
 test("native chat: folded progress", { timeout: 45000 }, async t => {
-  const { read, run, frame, emit, say, mount, resume, tap, visible } = await chat(t);
+  const { read, run, frame, event, emit, type, enter, commands, say, mount, resume, tap, visible } = await chat(t);
   const status = (up_to, changes, id = "old") => emit("StatusSaid", id, {
     waiting: [], done: [], open: [], at_ms: "1798328000000", up_to, ...changes,
   });
@@ -1011,7 +1029,9 @@ test("native chat: folded progress", { timeout: 45000 }, async t => {
       await say("9007199254740992", 2, true);
       await say("9007199254740993", 3);
       await say("9007199254740994", 4, true);
-      assert(!await visible(".msg-summary"));
+      assert.deepEqual(await rows(), ["1", "2", "9007199254740992", "9007199254740993", "9007199254740994", "progress"]);
+      assert.deepEqual(await lines(), ["等你定", question]);
+      assert(!await read('!!document.querySelector(".msg-summary :is(b, a, strong, button, input)")'));
       await toggle();
       assert.deepEqual(await rows(), ["1", "progress", "9007199254740993", "9007199254740994"]);
       assert.deepEqual(await lines(), ["等你定", question, "做好了", "Checked", "还没做完", "Review"]);
@@ -1024,9 +1044,121 @@ test("native chat: folded progress", { timeout: 45000 }, async t => {
         await tap("#show-people");
         await tap('#messages dialog[open] [data-seq="1"] button');
       } else await tap('.msg-left [data-seq="1"] button');
-      assert.deepEqual(await rows(), ["1", "2", "9007199254740992", "9007199254740993", "9007199254740994"]);
+      assert.deepEqual(await rows(), ["1", "2", "9007199254740992", "9007199254740993", "9007199254740994", "progress"]);
+      assert.deepEqual(await lines(), ["等你定", question]);
       assert(await visible('.msg-picked[data-seq="1"]'));
     }
+  });
+
+  await t.test("a reply stays below its question from the press through delivery", async () => {
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      await resume();
+      const time = await read("String(Date.now())");
+      const message = (seq, position, changes) => ({
+        t: "HydrateMessage", previous: -1, position, a: [{
+          channel_id: "old", seq, row: "0", note: { t: "Said" }, author: "Maya",
+          mine: false, agent: true, shown_body: "Checking", sent_at_ms: time, ...changes,
+        }],
+      });
+      const first = message("1", 0, { mine: true, agent: false, author: "Lin", shown_body: "Take a look" });
+      await event(first);
+      await status("1", { waiting: ["Change the time?"] });
+      await event(message("2", 1, { mine: true }));
+      await event(message("3", 2, { agent: false }));
+      assert.deepEqual(await rows(), ["1", "2", "3", "progress"]);
+      await type("Tomorrow");
+      await enter();
+      const [[, request]] = await commands("SendMessage");
+      const position = () => read(`[
+        ".msg-center .msg-summary li", ".msg-center .msg-row:last-child :is(.msg-mark, .msg-bubble)",
+        ".msg-right .msg-row:last-child .msg-bubble"
+      ].map(s => Math.round(document.querySelector(s)?.getBoundingClientRect().top))`);
+      await frame();
+      const pressed = await position();
+      assert.deepEqual(await rows(), ["1", "2", "3", "progress", "pending"]);
+      assert(pressed[0] < pressed[1] && pressed[0] > 0, `${width}: ${pressed}`);
+      const answer = message("4", 3, { mine: true, agent: false, author: "Lin", shown_body: "Tomorrow" });
+      await run(`chat.receive(${JSON.stringify(answer)});
+        chat.receive({ t: "MessageSendResult", a: [${JSON.stringify(request)}, "old", true, false, ""] })`);
+      assert.deepEqual(await rows(), ["1", "2", "3", "progress", "4"], width);
+      assert.deepEqual(await position(), pressed, width);
+      await event(message("5", 4));
+      assert.deepEqual(await rows(), ["1", "2", "3", "progress", "4", "5"]);
+      // Replaying the same data must agree with the live chat.
+      const reopen = async upTo => {
+        await mount({ width });
+        await resume();
+        await run(`for (const m of ${JSON.stringify([first, message("2", 1, { mine: true }),
+          message("3", 2, { agent: false }), answer, message("5", 4)])}) chat.receive(m)`);
+        await status(upTo, { waiting: ["Change the time?"], done: ["Checked"] });
+      };
+      const before = ["1", "2", "3", "progress", "4", "5"];
+      const last = ["1", "2", "3", "4", "5", "progress"];
+      await status("3", { waiting: ["Change the time?"], done: ["Checked"] });
+      assert.deepEqual(await rows(), before);
+      await reopen("3");
+      assert.deepEqual(await rows(), before);
+      await run('window.questionRow = document.querySelector(".msg-center .msg-summary li")');
+      await status("5", { waiting: ["Change the time?"], done: ["Checked"] });
+      assert.deepEqual(await rows(), last);
+      assert(await read('questionRow === document.querySelector(".msg-center .msg-summary li")'));
+      await reopen("5");
+      assert.deepEqual(await rows(), last);
+      await status("5", { waiting: ["Change the place?"] });
+      assert.deepEqual(await rows(), ["1", "2", "3", "4", "5", "progress"]);
+      await status("5", { done: ["Sent"] });
+      assert.deepEqual(await rows(), ["1", "2", "3", "4", "5"]);
+      assert.deepEqual(await lines(), []);
+    }
+  });
+
+  await t.test("a first question takes the place of setup before anyone has spoken", async () => {
+    await mount({ width: 390 });
+    await emit("HydrateChannel", channel("old"));
+    await emit("HydrateLink", myAI);
+    await status("0", { waiting: ["Change the time?"], open: ["Looking"] });
+    await emit("GoOnWith", "old");
+    await run("chat.ready()");
+    assert(await visible(".msg-summary"));
+    assert.deepEqual(await lines(), ["等你定", "Change the time?"]);
+    assert(!await visible("#sample"));
+    await status("0", { open: ["Looking"] });
+    assert(!await visible(".msg-summary"));
+    assert(await visible("#sample"));
+  });
+
+  await t.test("an ended chat keeps its closing note instead of asking for a decision", async () => {
+    await mount({});
+    await resume();
+    await say("1", 0);
+    await status("1", { waiting: ["Continue?"] });
+    assert.deepEqual(await lines(), ["等你定", "Continue?"]);
+    await emit("HydrateChannel", { ...channel("old", "peer"), over: { t: "Over", text: "Closed" }, can_send: false });
+    assert.deepEqual(await lines(), []);
+    await tap("#history");
+    assert.match(await read('document.querySelector("#rooms").textContent'), /Closed/);
+    assert.doesNotMatch(await read('document.querySelector("#rooms").textContent'), /等你定|Continue/);
+  });
+
+  await t.test("the open conversation keeps its place and shows only outstanding questions", async () => {
+    await mount({ width: 390 });
+    await resume();
+    for (let i = 1; i <= 16; i++) await say(String(i), i - 1, true);
+    await run('window.list = document.querySelector(".msg-center .msg-scroll"); list.scrollTop = 73');
+    await frame();
+    const before = await read("list.scrollTop");
+    assert(before > 0);
+    await status("8", { waiting: ["Continue?"], done: ["Checked"] });
+    assert(Math.abs(await read("list.scrollTop") - before) <= 1);
+    await run("list.scrollTop = list.scrollHeight");
+    await frame();
+    assert.deepEqual(await lines(), ["等你定", "Continue?"]);
+    await status("16", { waiting: ["What time?"], open: ["Review"] });
+    assert.deepEqual(await lines(), ["等你定", "What time?"]);
+    await status("16", {});
+    assert.deepEqual(await lines(), []);
+    assert(await visible('.msg-center [data-seq="16"]'));
   });
 
   await t.test("a snapshot replaces all three groups, even with no later message", async () => {
@@ -1175,7 +1307,8 @@ test("native chat: folded progress", { timeout: 45000 }, async t => {
     await tap("#history");
     assert.doesNotMatch(await read('document.querySelector("#rooms").textContent'), /Only here|Private question/);
     await tap('#rooms button[aria-label="Lin"]');
-    assert.deepEqual(await lines(), []);
+    assert.deepEqual(await lines(), ["等你定", "Private question"]);
+    assert.equal(await read("editor.value"), "");
     await toggle();
     assert.deepEqual(await lines(), ["等你定", "Private question"]);
     await status("3", { open: ["Only here later"] });

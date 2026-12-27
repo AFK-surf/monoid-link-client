@@ -575,10 +575,14 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     });
   }
 
+  function question(r) {
+    return ended(r) ? null : r.question;
+  }
+
   function showStart(r, mine) {
     const alone = waiting(r);
     byId("chat-foot").classList.toggle("solo", alone);
-    const start = alone && !r.folded && !r.unsent.length && !r.visibleCount && (!state.enter || !!state.from.task);
+    const start = alone && !r.folded && !question(r) && !r.unsent.length && !r.visibleCount && (!state.enter || !!state.from.task);
     // The room can arrive before its invitation is attached to it. Keep
     // the current example in place until the screen actually changes.
     const home = r.firstVisit && start && (!state.hasRooms || r.making) && !state.joining && !state.enter && !state.removed;
@@ -723,7 +727,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (pane.hidden) messages.hide();
     else messages.show({ id: state.enter ? "joining" : r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
       me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
-      hasAgents: !!links.length, canTell: !!name, status: r.folded ? r.status : null,
+      hasAgents: !!links.length, canTell: !!name, status: r.folded ? r.status : question(r),
       working: signals.size && !disconnected() ? [...theirs, ...mine].filter(l => signals.has(l.link_id))
         .map(link => ({ link, author: agentName(link) })) : [] });
     if (list.open) fillList();
@@ -913,7 +917,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         r.row = button("", () => select(r));
         const dot = element("i", "", "online");
         dot.setAttribute("aria-label", w.online);
-        r.row.append(element("span"), dot, activityDot(), element("small"));
+        const preview = element("small");
+        preview.append(element("strong"), "");
+        r.row.append(element("span"), dot, activityDot(), preview);
       }
       const name = roomName(r, w);
       const last = r.unsent.findLast(m => !m.alone)?.shown_body || listText(r.lastVisible);
@@ -923,8 +929,14 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       setText(r.row.firstElementChild, name);
       r.row.children[1].hidden = !online(r);
       r.row.children[2].hidden = !state.activity.has(r.id);
+      const pending = question(r);
+      if (pending) r.row.setAttribute("aria-description", w.waitsForYou);
+      else r.row.removeAttribute("aria-description");
       const caption = hint || (waiting(r) ? w.waitPeer : r.task || peerName(r, w));
-      setText(r.row.lastElementChild, caption === name ? "" : caption);
+      const preview = caption === name ? "" : caption;
+      const line = r.row.lastElementChild;
+      setText(line.firstChild, pending ? w.waitsForYou : "");
+      setText(line.lastChild, pending && preview ? " · " + preview : preview);
       const at = rows.children[state.removed ? i + 1 : i];
       if (at !== r.row) rows.insertBefore(r.row, at || null);
     }

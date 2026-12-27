@@ -827,7 +827,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const { messages, unsent = [], status } = state;
       const collapse = !!state.folded;
       const boundary = status ? BigInt(status.up_to) : undefined;
-      const reveal = status && through === undefined && (folded === false || !main.reading);
+      const reveal = status && ((collapse && folded === false) || (!main.reading && !main.index.has("summary")));
       // A replacement can share both the array and a frame with an append.
       const snapshot = messages !== source;
       const reset = snapshot || state.revision !== revision || messages.length < consumed;
@@ -840,7 +840,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       }
       let from = received.length;
       // As the report catches up, only the replies after its old position
-      // can change. Zero puts it at the end, even as more messages arrive.
+      // can change. A folded report with no boundary goes at the end.
       const forward = through && status && (boundary === 0n || boundary > through);
       if (reset || folded !== collapse || (boundary !== through && !forward)) {
         rebuild(main);
@@ -896,7 +896,9 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       // Keep the final reply in each run the snapshot doesn't cover.
       for (let i = from; i < received.length; i++) {
         const m = received[i];
-        if (boundary && !tail && BigInt(m.seq) > boundary) {
+        // A folded report covers what the AI read. In the full transcript
+        // keep its question last until my first reply, including on reload.
+        if (status && !tail && (folded ? boundary !== 0n : m.mine && spoken(m)) && BigInt(m.seq) > boundary) {
           tail = { from: i, sent: main.rows.length, last, told };
           addSummary();
         }
@@ -909,7 +911,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
             append(m);
             continue;
           }
-          if (status && !tail) continue;
+          if (folded && status && !tail) continue;
           if (folded && newest) {
             const notices = main.rows.slice(newest.index + 1);
             main.truncate(newest.index);
