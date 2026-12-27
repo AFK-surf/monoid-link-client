@@ -47,6 +47,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   const sizesItself = CSS.supports("field-sizing", "content");
   const dialog = byId("chat-dialog"), body = byId("dialog-body"), list = byId("chat-list");
   const clicks = trackClicks(dialog);
+  // A login request can move the guide or Invite under a held finger.
+  trackClicks(byId("chat-bar"));
   const pane = byId("messages"), title = byId("chat-title"), sample = byId("sample");
   const agents = byId("chat-agents");
   const intro = byId("intro"), setup = byId("setup");
@@ -63,6 +65,11 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   const pairStart = byId("pair-start");
   pairStart.textContent = phone ? w.fromComputer : w.fromPhone;
   pairStart.onclick = startPair;
+  const sign = button("", startSignIn);
+  sign.id = "sign-in";
+  const signed = element("p", w.signedIn, "account");
+  const firstDevice = element("div", w.firstDevice);
+  firstDevice.id = "first-device";
   for (const node of root.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
   byId("ai-hint").dataset.tip = w.bringHint;
   const aside = intro.querySelector("aside");
@@ -700,7 +707,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     showStart(r, mine);
     const history = state.enter ? r.history : state.mode === "ready" && state.hasRooms && (sample.hidden || intro.hidden);
     pairStart.hidden = !!state.enter || (state.hasRooms && !root.classList.contains("front")) || sample.hidden;
-    pairStart.disabled = !state.canPair || state.mode !== "ready" || state.joining || !!state.pair;
+    pairStart.disabled = !state.canPair || state.mode !== "ready" || state.joining || !!state.pair || !!state.ring;
+    signEntry();
     byId("brand").hidden = history || !!state.enter;
     byId("history").hidden = !history;
     label(byId("history"), mobile.matches ? w.back : w.history);
@@ -971,7 +979,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   function closePanel(cancel = false) {
     state.devicePage = null;
-    const stop = cancel && state.pair && state.pair.t !== "Phone" && state.pair.t !== "Loading";
+    const pair = state.pair;
+    if (cancel && pair?.login) cancelDeparture();
+    const stop = cancel && pair && !["Phone", "Loading", "SignIn", "Rung"].includes(pair.t);
     state.pair = null;
     state.pairEntry = null;
     dialog.removeAttribute("closedby");
@@ -998,10 +1008,18 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const selection = dialog.open && composer.value &&
       [composer.selectionStart, composer.selectionEnd, composer.selectionDirection];
     dialog.close();
+    const heading = byId("dialog-title");
+    if (heading.autofocus) {
+      heading.autofocus = false;
+      heading.removeAttribute("tabindex");
+    }
     if (selection && document.activeElement === composer) composer.setSelectionRange(...selection);
     byId("menu-back")?.remove();
     body.replaceChildren();
-    if (stop) command("PairStop");
+    if (stop && installed) command("PairStop");
+    if (cancel && pair?.t === "Rung") incoming(pair);
+    // Joining can end without closing a dialog: the editor held the reply.
+    state.ring?.place?.();
   }
 
   function dismiss() {
@@ -1011,10 +1029,64 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function startPair(e) {
-    if (!state.canPair || state.mode !== "ready" || state.pair || state.clearing || state.joining) return;
+    if (!state.canPair || state.mode !== "ready" || state.pair || state.ring || state.clearing || state.joining) return;
     if (phone) {
       if (startAnew()) pairPanel({ t: "Phone", fromComputer: e.currentTarget === pairStart });
     } else beginPair({ t: "PairShow", a: [] }, true);
+  }
+
+  function signEntry() {
+    const [step, , flag] = state.sign || [];
+    if (!step && !sign.isConnected && !firstDevice.isConnected) return;
+    const show = step && state.mode === "ready" && !state.removed && !state.joining && !state.enter;
+    const home = show && !state.hasRooms && !state.ring && state.pair?.t !== "Rung";
+    const busy = step === "Going" || step === "Back" || step === "Rings";
+    const missing = step === "In" && flag;
+    const retry = step === "Failed" || (step === "Going" && state.beforeSign?.[0] === "Failed");
+    if (home && step === "In" && !missing && !state.pairDone && !(state.devices?.length > 1)) {
+      if (!firstDevice.isConnected) pairStart.after(firstDevice);
+    } else firstDevice.remove();
+    const me = show && (state.hasRooms || state.signedIn) && body.querySelector("input");
+    sign.disabled = busy || !!state.pair || !!state.ring || state.clearing;
+    if (me && state.signedIn) {
+      setText(signed, missing ? w.signedIn + "\n" + w.missingChats : w.signedIn);
+      if (!body.contains(signed)) body.insertBefore(signed, body.querySelector("#sign-in, #open-devices, .danger"));
+    } else signed.remove();
+    if (home && !me && (step !== "In" || missing)) {
+      if (sign.parentNode !== invite.parentNode) invite.before(sign);
+      setText(sign, retry ? w.tryAgain : busy ? "…" : missing ? w.bringChats : w.login);
+      sign.classList.toggle("bring", missing || (retry && lang !== "ja"));
+      label(sign, busy ? w.signingIn : retry ? w.tryAgain : missing ? w.bringChats : w.signIn);
+    } else if (me && (step !== "In" || missing)) {
+      if (sign.parentNode !== body) body.insertBefore(sign, body.querySelector("#open-devices, .danger"));
+      setText(sign, busy ? w.signingIn : retry ? w.tryAgain : missing ? w.bringChats : w.signIn);
+      sign.removeAttribute("aria-label");
+      sign.removeAttribute("title");
+    } else sign.remove();
+  }
+
+  function unsent() {
+    const dirty = r => r.draft?.[0] || (canChooseAudience && r.privateDraft?.[0]) || r.unsent.length;
+    return occupied() || state.drafts.size || dirty(state.fresh) || [...state.rooms.values()].some(dirty);
+  }
+
+  function startSignIn(click) {
+    if (!state.sign || state.ring || state.mode !== "ready" || state.clearing || state.joining ||
+        (click && (!sign.isConnected || state.pair)) || ["Going", "Back", "Rings"].includes(state.sign[0])) return false;
+    // This click will navigate away. Keep unfinished work in its editor.
+    const field = body.querySelector("input");
+    if (unsent() || (field && field.value !== state.name)) {
+      if (dialog.open) {
+        if (!byId("sign-draft")) {
+          const warning = element("p", w.signDraft);
+          warning.id = "sign-draft";
+          body.insertBefore(warning, field ? sign : body.querySelector("button"));
+        }
+      } else tell(w.signDraft);
+      return false;
+    }
+    beginPair({ t: "SignIn", a: [] });
+    return true;
   }
 
   // Share the in-flight compilation with the dialog. Never cache the code,
@@ -1044,30 +1116,78 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     return Promise.allSettled([loadSheet("pair"), encoder.load().catch(() => encoder.forget())]);
   }
 
+  // Only an explicit command or a live pairing can require the second half.
+  // Warming the sheet and the QR encoder must never fetch it.
+  let installed = !loadPair;
+  async function install() {
+    if (!installed) {
+      await loadPair();
+      installed = true;
+    }
+  }
+
+  // The navigation may be stopped or the page restored from history.
+  // Back and Rings are already being handled by the core.
+  function cancelDeparture() {
+    if (state.sign?.[0] !== "Going") return;
+    state.sign = state.beforeSign;
+    state.beforeSign = null;
+  }
+
+  // Storage may finish after Close, or after a fresh press that shares
+  // the same pending departure and gets no second Going event.
+  function awaitingSignIn() {
+    return state.pairEntry === "SignIn" && state.pair?.login && state.pair.t === "SignIn" && dialog.open;
+  }
+
+  // Leaving invalidates a pending download or departure, even in the back/forward cache.
+  window.addEventListener("pagehide", () => {
+    if (state.pair?.login && (state.pair.t === "Loading" || awaitingSignIn())) closePanel();
+  });
+  window.addEventListener("pageshow", e => {
+    if (e.persisted && state.sign?.[0] === "Going") {
+      cancelDeparture();
+      if (state.pair?.login) closePanel();
+      schedule();
+    }
+  });
+
   async function beginPair(cmd, clicked = false) {
     if (state.mode !== "ready" || state.clearing || state.joining) return;
+    // A supporting core announces SignIn before ready. Older ones must
+    // not open a sheet or download code for an unrecognized callback.
+    if (cmd.t === "SignInBack" && !state.sign) return;
     state.pairEntry = clicked ? "menu" : cmd.t;
-    if (!loadPair) return command(cmd.t, ...cmd.a);
+    const login = cmd.t === "SignIn" || cmd.t === "SignInBack";
+    if (!loadPair && !login) return command(cmd.t, ...cmd.a);
     // The scan stays in this call, never in the dialog or the browser's
     // history. A closed or replaced dialog must not enter pairing later.
-    const now = state.pair = { t: "Loading" };
-    panel(w.preparing);
+    const now = state.pair = { t: "Loading", login };
+    // On a fresh redirect there was no press in this document. Announce
+    // the status first, then let Tab reach Close normally.
+    if (cmd.t === "SignInBack") {
+      const heading = byId("dialog-title");
+      heading.tabIndex = -1;
+      heading.autofocus = true;
+    }
+    panel(login ? w.signingIn : w.preparing);
     try {
       loadSheet("pair").catch(() => {});
       if (cmd.t === "PairShow") {
         if (encoder.failed) encoder.forget();
         encoder.load();
       }
-      await loadPair();
+      if (!installed) await install();
     } catch (error) {
       if (state.pair !== now) return;
-      if (error?.status === 404 || error instanceof WebAssembly.LinkError) return offerRefresh(now);
+      // Reloading a callback would discard its single-use reply.
+      if (cmd.t !== "SignInBack" && (error?.status === 404 || error instanceof WebAssembly.LinkError)) return offerRefresh(now);
       panel(w.bad, answer(w.retry, () => beginPair(cmd, clicked), "primary"));
       return;
     }
     if (state.pair !== now) return;
     // Only a current pairing can acknowledge a previous removal.
-    now.t = "Starting";
+    now.t = login ? "SignIn" : "Starting";
     if (!command(cmd.t, ...cmd.a) && state.pair === now) closePanel(false);
   }
 
@@ -1117,13 +1237,16 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!current()) return;
     dialog.className = "";
     setText(byId("dialog-title"), state.devicePage ? w.devicesUpdate : w.pairUpdate);
-    const dirty = r => r.draft?.[0] || (canChooseAudience && r.privateDraft?.[0]) || r.unsent.length;
-    const unsent = occupied() || state.drafts.size || dirty(state.fresh) || [...state.rooms.values()].some(dirty);
-    if (state.devicePage) {
-      const refresh = () => { if (current()) location.reload(); };
-      if (now.edited || unsent) {
+    if (state.devicePage || now.login) {
+      const warn = now.edited || unsent();
+      const refresh = () => {
+        if (!current()) return;
+        if (!warn && unsent()) return offerRefresh(now);
+        location.reload();
+      };
+      if (warn) {
         body.replaceChildren(element("p", w.refreshDraft));
-        const cancel = button(w.cancel, now.back);
+        const cancel = button(w.cancel, now.back || dismiss);
         const choices = element("div", "", "choices");
         choices.append(answer(w.refresh, refresh, "danger", cancel), cancel);
         body.append(choices);
@@ -1134,7 +1257,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }
     // Only a click may take a clean page to /pair automatically. A missing
     // file on /pair itself must not loop. Never put a scan back in the URL.
-    if (unsent) {
+    if (unsent()) {
       const cancel = button(w.cancel, dismiss);
       panel(w.pairUpdate, element("p", w.pairDraft), cancel);
       cancel.focus();
@@ -1146,9 +1269,67 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }, "primary"));
   }
 
+  function clearRing() {
+    state.ring?.stop?.();
+    state.ring = null;
+  }
+
+  async function incoming(now) {
+    const ring = state.ring = { now };
+    let show;
+    try {
+      const [[{ showRing }]] = await Promise.all([loadSheet("pair"), install()]);
+      show = showRing;
+    } catch {
+      // The retry must work even when the stylesheet itself was unavailable.
+    }
+    if (state.ring !== ring) return;
+    const conversation = byId("conversation");
+    const target = () => state.joining || state.clearing || root.querySelector("dialog[open]:not(#chat-list)")
+      ? null : list.open ? list : conversation;
+    let host, hide;
+    function place() {
+      const next = target();
+      if (state.ring !== ring || next === host) return;
+      hide?.();
+      host = next;
+      if (!host) return;
+      // A fresh slot revokes any press or unlock timer from before a sheet
+      // or invitation, even if the request itself is still current.
+      const slot = element("section");
+      slot.id = "ring";
+      if (host === list) byId("rooms").before(slot);
+      else host.append(slot);
+      const current = () => state.ring === ring && slot.isConnected && slot.parentNode === target();
+      const review = () => {
+        if (!current()) return;
+        clearRing();
+        if (show) pairPanel(now);
+        else incoming(now);
+      };
+      if (show) hide = show({
+        slot, now, lang, review, inList: host === list,
+        send: (t, ...a) => current() && !list.open && command(t, ...a),
+      });
+      else {
+        slot.append(button(w.retry, review));
+        hide = () => slot.remove();
+      }
+    }
+    const sheets = new MutationObserver(place);
+    sheets.observe(root, { subtree: true, attributeFilter: ["open"] });
+    ring.stop = () => { sheets.disconnect(); hide?.(); };
+    ring.place = place;
+    place();
+  }
+
   async function pairPanel(now) {
     const moving = now.t === "Moving";
     if (moving && state.pair?.t === "Moving") return;
+    // Reopening the same Rung needs its own frame, even if a callback
+    // from the previous opening is still pending.
+    const question = now.t === "Ask" || now.t === "Rung" ? { shown: false } : null;
+    now.question = question;
     state.pair = now;
     // Revoke the old answers and pixels at once. The modal blocks interaction
     // even for a short transfer that needs no visible progress message.
@@ -1168,19 +1349,36 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       if (state.pair !== now) return;
     }
     dialog.className = "pair";
+    const signingIn = now.t === "SignIn" || now.t === "Rung" || ["Back", "Rings"].includes(state.sign?.[0]);
     try {
-      const [{ showPair }] = await loadSheet("pair");
+      const [[{ showPair }]] = await Promise.all([loadSheet("pair"), install()]);
       if (state.pair !== now) return;
-      const title = showPair({
-        body, now, lang, retry: w.retry, encoder, stale: () => offerRefresh(now),
-        send: (...c) => state.pair === now && command(...c),
-      });
-      setText(byId("dialog-title"), title || w.pairToComputer);
+      function paint() {
+        // The placeholder and the finished sheet share Close and the backdrop.
+        clicks.shown();
+        const title = showPair({
+          body, now, lang, phone, retry: w.retry, again: w.tryAgain, encoder,
+          stale: signingIn ? null : () => offerRefresh(now),
+          rings: state.sign?.[0] === "Rings" ? state.sign[2] : undefined,
+          send(t, ...a) {
+            if (state.pair !== now || !dialog.open) return false;
+            if (t === "PairStop") { dismiss(); return true; }
+            if (t === "SignIn") return startSignIn();
+            return command(t, ...a);
+          },
+        });
+        setText(byId("dialog-title"), title || w.pairToComputer);
+      }
+      if (now.t === "Code" || now.t === "Failed") now.paint = paint;
+      paint();
+      if (question) requestAnimationFrame(() => { question.shown = true; });
+      if (now.t === "SignIn" && state.signedIn) body.prepend(element("p", w.signedIn));
     } catch (url) {
       if (state.pair !== now) return;
+      now.question = null;
       if (moving) return panel(w.opening);
-      if (await missing(url)) return offerRefresh(now);
-      if (state.pair === now) panel(w.bad, button(w.retry, () => pairPanel(now), "primary"));
+      if (!signingIn && await missing(url)) return offerRefresh(now);
+      if (state.pair === now) panel(w.bad, answer(w.retry, () => pairPanel(now), "primary"));
     }
   }
 
@@ -1448,12 +1646,26 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       if (!command("SetDisplayName", userText(field.value))) save.disabled = false;
     }, "primary");
     field.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) save.click(); };
-    panel(w.name, field, element("p", w.visible, "hint"), save,
-      button(w.privacy, () => panel(w.privacy, ...[safari ? w.safari : w.local, w.guestKeep, w.metadata, w.server]
-        .map(text => element("p", text)))));
-    if (state.canPair) body.append(button(phone ? w.pairToComputer : w.pairToPhone, startPair));
+    const privacy = button(w.privacy, () => {
+      panel(w.privacy, ...[safari ? w.safari : w.local, w.guestKeep, w.metadata, w.server].map(text => element("p", text)));
+      const account = element("p", w.afkPrivacy);
+      state.updateOptions = () => { if (state.sign && !account.isConnected) body.append(account); };
+      state.updateOptions();
+    });
+    panel(w.name, field, element("p", w.visible, "hint"), save, privacy);
+    const pair = button(phone ? w.pairToComputer : w.pairToPhone, startPair);
+    const erase = button(w.clearDevice, confirmClear, "danger");
+    // Keep the same input, focus and selection through account and device changes.
+    state.updateOptions = () => {
+      if (state.canPair && !pair.isConnected) privacy.after(pair);
+      pair.disabled = !!state.ring;
+      if (state.rooms.size || state.name || state.signedIn) {
+        if (!erase.isConnected) body.append(erase);
+      } else erase.remove();
+    };
+    state.updateOptions();
+    signEntry();
     deviceEntry();
-    if (state.rooms.size || state.name) body.append(button(w.clearDevice, confirmClear, "danger"));
     if (!phone && !restoring) {
       field.focus();
       field.select();
@@ -1463,8 +1675,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function clearDetail() {
     let n = state.fresh.unsent.length;
     for (const r of state.rooms.values()) n += r.unsent.length;
-    if (!n) return state.elsewhere ? w.clearHere : w.clearDetail;
-    return (state.elsewhere ? w.clearHereUnsent : w.clearUnsent).replace("{}", n);
+    const detail = n ? (state.elsewhere ? w.clearHereUnsent : w.clearUnsent).replace("{}", n)
+      : state.elsewhere ? w.clearHere : w.clearDetail;
+    return state.signedIn ? detail + "\n" + w.afkLeaving : detail;
   }
 
   function confirmClear() {
@@ -1486,6 +1699,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   function cleared(removed = false, by = "") {
     stopActivity();
+    clearRing();
+    state.pairDone = false;
+    state.beforeSign = null;
     state.clearing = state.elsewhere = state.composing = false;
     state.save = null;
     byId("dialog-close").disabled = false;
@@ -1690,15 +1906,55 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         (t === "Pair" && x !== "Off"))) return;
     switch (t) {
       case "RemovedHere": cleared(true, x); return;
+      case "SignIn": {
+        if (!["Out", "Going", "Back", "Rings", "In", "Failed"].includes(x) || typeof z !== "boolean") return;
+        const [step, why, flag] = state.sign || [];
+        if (x === "Going" && step !== x) state.beforeSign = state.sign;
+        // Rings reports reachability, not account status. Only terminal
+        // results change the sign-out warning and the account in Me.
+        if (x === "Out" || x === "In" || x === "Failed") {
+          state.signedIn = x === "In" || (x === "Failed" && z);
+          state.beforeSign = null;
+        }
+        state.sign = a;
+        const pair = state.pair;
+        if (step === x && why === y && flag === z && !pair?.login) return;
+        // Closing on Going can run history.go(-1) after location.assign,
+        // cancelling the navigation on a phone. Wait for a result or Back.
+        if (pair?.t === "SignIn" && (x === "In" || x === "Out" || (x === "Failed" && state.ring))) closePanel();
+        // An expired login can replace a failed pairing, but never a
+        // scannable code, a pending request, a question or a transfer.
+        const expired = step === "Rings" && y === "Again" && pair?.t === "Failed";
+        if (x === "Failed" && state.mode === "ready" && !state.joining && !state.ring &&
+            (!dialog.open || pair?.t === "SignIn" || expired)) {
+          pairPanel({ t: "SignIn", a: [y] });
+        } else if (x === "Rings" || step === "Rings") pair?.paint?.();
+        break;
+      }
       case "Devices":
         state.devices = x;
         if (state.devicePage) state.devicePage.update?.(x);
         else if (dialog.open) deviceEntry();
+        if (state.sign) signEntry();
         return;
-      case "Pair":
+      case "Pair": {
+        const current = state.ring?.now || state.pair;
+        if (current?.t === x && current.a?.[0] === y && current.a?.[1] === z) return;
+        state.pairDone = x === "Done";
+        clearRing();
+        if (x === "Rung") {
+          if (!state.sign || state.mode !== "ready" || state.clearing || typeof y !== "string" ||
+              !/^[0-9]{3} [0-9]{3}$/.test(y) || typeof z !== "boolean") break;
+          // A failure can be retried after this request. Leave an active
+          // login or the phone instructions in front until they finish.
+          if (state.pair && !state.pair.login && state.pair.t !== "Phone") closePanel();
+          if ([w.alsoOnPhone, w.alsoOnComputer].includes(byId("chat-note").textContent)) tell("");
+          incoming({ t: x, a: [y, z] });
+          break;
+        }
         if (x === "Off" || x === "Done") {
           if (x === "Off") state.canPair = true;
-          if (state.pair) {
+          if (state.pair && !state.pair.login && state.pair.t !== "SignIn") {
             closePanel();
             if (x === "Done") {
               list.close();
@@ -1709,6 +1965,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
           pairPanel({ t: x, a: a.slice(1) });
         }
         break;
+      }
       case "HydrateProfile": state.name = y; break;
       case "DisplayNameSaveDone":
         if (body.contains(state.save)) {
@@ -1953,6 +2210,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function block(locked) {
     showHome();
     stopActivity();
+    clearRing();
+    state.sign = null;
+    state.signedIn = false;
+    state.beforeSign = null;
     state.locked ||= locked;
     state.mode = "blocked";
     state.canPair = false;
@@ -2024,6 +2285,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   byId("more").onclick = () => menu();
   byId("list-close").onclick = () => { list.close(); draw(); };
   byId("dialog-close").onclick = dismiss;
+  // Escape can target the body and fire a non-cancelable dialog cancel
+  // before keyup. Only a fresh press after the digits appear can dismiss.
+  window.addEventListener("keydown", e => {
+    if (e.key !== "Escape" || !dialog.open) return;
+    const question = state.pair?.question;
+    if (question && (e.repeat || !question.shown)) e.preventDefault();
+  });
   dialog.oncancel = e => {
     e.preventDefault();
     if (state.devicePage) state.devicePage.back();
@@ -2054,5 +2322,5 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     input(true);
     preview(text);
   }
-  return { receive, empty, ready, beginPair, opening, cancelCopy, lock: () => block(true), fail: () => block(false) };
+  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, lock: () => block(true), fail: () => block(false) };
 }

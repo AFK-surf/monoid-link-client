@@ -111,6 +111,57 @@ test("the two entry pages can be compressed and still revalidate their own copie
   }
 });
 
+test("the static host keeps neither sign-in address in the browser cache", () => {
+  const headers = readFileSync(new URL("../../web/_headers", import.meta.url), "utf8");
+  for (const path of ["/signed-in", "/app/signed-in"]) {
+    const rule = headers.split("\n\n").find(block => block.startsWith(path + "\n"));
+    assert.match(rule, /^ +Cache-Control: no-store, no-transform$/m, path);
+  }
+});
+
+test("the sign-in callback serves only the front page and keeps its query out of asset requests", async () => {
+  const callback = "/signed-in?code=example%2B1&state=a+b";
+  const file = "/index.html.br";
+  const raw = site.get("/")[1];
+  const headers = { "Accept-Encoding": "br" };
+  const fallback = await ask(callback, { headers });
+  assert.deepEqual(fallback.asked, { assets: [file, "/"], server: [] });
+  assert.equal(fallback.resp.headers.get("cache-control"), "no-store, no-transform");
+  assert.equal(await fallback.resp.text(), raw);
+  site.set(file, ["application/octet-stream", brotliCompressSync(raw)]);
+  try {
+    for (const br of [false, true]) {
+      const path = br ? file : "/";
+      const encoding = br ? headers : {};
+      for (const method of ["GET", "HEAD"]) {
+        for (const cached of [false, true]) {
+          const tag = '"' + path + '"';
+          const match = cached ? { "If-None-Match": tag } : {};
+          const { resp, asked } = await ask(callback, { method, headers: { ...encoding, ...match } });
+          assert.deepEqual(asked, { assets: [path], server: [] });
+          assert.equal(resp.status, cached ? 304 : 200);
+          assert.equal(resp.headers.get("etag"), tag);
+          assert.equal(resp.headers.get("referrer-policy"), "no-referrer");
+          assert.equal(resp.headers.get("content-type"), "text/html; charset=utf-8");
+          assert.equal(resp.headers.get("content-encoding"), br ? "br" : null);
+          assert.equal(resp.headers.get("vary"), "Accept-Encoding");
+          assert.equal(resp.headers.get("cache-control"), "no-store, no-transform");
+          if (cached || method === "HEAD") assert.equal(resp.body, null);
+          else assert.equal(br ? brotliDecompressSync(await resp.arrayBuffer()).toString() : await resp.text(), raw);
+        }
+      }
+    }
+    const partial = await ask(callback, { headers: { ...headers, Range: "bytes=0-4" } });
+    assert.deepEqual(partial.asked, { assets: ["/"], server: [] });
+    assert.equal(partial.resp.headers.get("cache-control"), "no-store, no-transform");
+    assert.equal((await ask("/signed-in")).resp.status, 200);
+    for (const path of ["/signed-in/", "/signed-in.html"]) assert.equal((await ask(path)).resp.status, 404, path);
+    assert.equal((await ask(callback, { method: "POST" })).resp.status, 404);
+  } finally {
+    site.delete(file);
+  }
+});
+
 test("a missing asset is not cached and the same URL works after a rollback", async () => {
   const url = "https://monoid.link/assets/0123456789abcdef/boot-en.mjs";
   const immutable = "public, max-age=31536000, immutable";

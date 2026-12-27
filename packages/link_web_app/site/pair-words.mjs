@@ -6,6 +6,23 @@ export function pairWords(lang) {
   const index = locales.indexOf(lang);
   const tr = (...words) => words[index] ?? words[2];
   return {
+    ring_wait: tr("去另一台设备上查看登录请求。", "到另一台裝置上查看登入要求。", "Check the sign-in request on your other device.", "もう一台の端末でログインのリクエストを確認してください。", "다른 기기에서 로그인 요청을 확인해 주세요."),
+    ring_none: tr("还没连上其他设备。", "還沒連上其他裝置。", "No other device has connected yet.", "他の端末にはまだ接続していません。", "아직 다른 기기에 연결되지 않았어요."),
+    ring_scan: tr("也可以用原来的手机扫码", "也可以用原來的手機掃碼", "Or scan with your old phone", "元のスマホでの読み取りもできます", "기존 휴대폰으로 스캔해도 돼요"),
+    scan_phone: tr("用另一部手机的相机扫码", "用另一支手機的相機掃碼", "Scan with your other phone’s camera", "もう 1 台のスマホのカメラで読み取ってください", "다른 휴대폰의 카메라로 스캔하세요"),
+    scan_computer: tr("用你的手机相机扫码", "用你的手機相機掃碼", "Scan with your phone’s camera", "スマホのカメラで読み取ってください", "휴대폰 카메라로 스캔하세요"),
+    scan_note: tr("两边的六位数相同，就在两边都点「是」。", "兩邊的六位數相同，就在兩邊都點「是」。", "Check that the six digits match, then choose Yes on both devices.", "両方に同じ 6 桁の数字が出たら、両方で「はい」を押してください。", "양쪽에 표시된 여섯 자리가 같으면 두 기기에서 모두 ‘예’를 누르세요."),
+    ring_skip: tr("不等了，直接用", "不等了，直接用", "Skip for now", "待たずに使う", "바로 쓰기"),
+    ring_review: tr("查看登录请求", "查看登入要求", "Review sign-in", "ログインを確認", "로그인 요청 확인"),
+    ring_phone: tr("另一部手机想登录你的账号。那边显示的也是这组数字吗？", "另一支手機想登入你的帳號。那邊顯示的也是這組數字嗎？", "Another phone wants to sign in to your account. Does it show these numbers?", "別のスマホからのログインです。そちらにも同じ数字が表示されていますか？", "다른 휴대폰에서 로그인하려고 해요. 그쪽에도 같은 숫자가 보이나요?"),
+    ring_computer: tr("另一台电脑想登录你的账号。那边显示的也是这组数字吗？", "另一台電腦想登入你的帳號。那邊顯示的也是這組數字嗎？", "Another computer wants to sign in to your account. Does it show these numbers?", "別のパソコンからのログインです。そちらにも同じ数字が表示されていますか？", "다른 컴퓨터에서 로그인하려고 해요. 그쪽에도 같은 숫자가 보이나요?"),
+    ring_warn: tr("两边都点「是」，聊天就会合到一起。", "兩邊都點「是」，聊天就會合在一起。", "Choosing Yes on both devices combines their chats.", "両方で「はい」を押すと、チャットが一緒になります。", "양쪽에서 ‘예’를 누르면 대화가 합쳐져요."),
+    ring_no: tr("不是我", "不是我", "Not me", "私じゃない", "내가 아니에요"),
+    ring_quiet: tr("今天别再问", "今天別再問", "Mute for a day", "1 日通知しない", "하루 동안 끄기"),
+    Offline: tr("连上网再试。", "連上網再試。", "Connect to the internet and try again.", "ネットに接続してからお試しください。", "인터넷에 연결한 후 다시 시도해 주세요."),
+    Later: tr("暂时无法登录，稍后再试。", "暫時無法登入，稍後再試。", "Can’t sign in right now. Try again later.", "今はログインできません。しばらくしてからお試しください。", "지금은 로그인할 수 없어요. 잠시 후 다시 시도해 주세요."),
+    Again: tr("这次登录已失效，请重新登录。", "這次登入已失效，請重新登入。", "This sign-in expired. Sign in again.", "有効期限が切れました。もう一度ログインしてください。", "로그인 시간이 만료됐어요. 다시 로그인해 주세요."),
+    Full: tr("这个账号已满。", "這個帳號已滿。", "This account is full.", "アカウントの上限に達しました。", "이 계정은 한도에 도달했어요."),
     inWechat: tr("请点微信右上角「···」，选「在浏览器打开」，再核对数字。", "請點微信右上角「···」，選「在瀏覽器打開」，再核對數字。", "Tap “···” at the top right of WeChat and choose “Open in browser”. Then compare the numbers.", "WeChat の右上の「···」から「ブラウザで開く」を選び、数字を照合してください。", "위챗 오른쪽 위의 「···」를 누르고 「브라우저로 열기」를 선택한 다음 숫자를 확인하세요."),
     inApp: tr("请点菜单，选「在浏览器打开」，再核对数字。", "請點選單，選「在瀏覽器打開」，再核對數字。", "Open this page in your browser from the app menu, then compare the numbers.", "メニューから「ブラウザで開く」を選び、数字を照合してください。", "메뉴에서 「브라우저로 열기」를 선택한 다음 숫자를 확인하세요."),
     code_title: tr("用手机自带的相机扫一下", "用手機內建的相機掃一下", "Scan with your phone's camera", "スマホのカメラで読み取ってください", "휴대폰 카메라로 스캔하세요"),

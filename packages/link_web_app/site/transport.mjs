@@ -86,7 +86,7 @@ export function makeTransport(onOp, allowed, { lang, safari, onError }) {
     const controller = new AbortController();
     const init = {
       method, signal: controller.signal, cache: "no-store", credentials: "same-origin",
-      headers: JSON.parse(read(hp, hn)),
+      redirect: "error", headers: JSON.parse(read(hp, hn)),
     };
     if (bn && method !== "GET" && method !== "HEAD") init.body = bytes(bp, bn).slice();
     requests.set(id, controller);

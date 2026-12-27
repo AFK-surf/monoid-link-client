@@ -163,6 +163,26 @@ after(async () => {
   await shared.close();
 });
 
+// The requested control may depend on a lazy import or a guard against accidental taps.
+export function waitFor(read, selector) {
+  return read(`new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      observer.disconnect();
+      reject(Error("Timed out waiting for " + ${JSON.stringify(selector)}));
+    }, 5000);
+    const observer = new MutationObserver(check);
+    observer.observe(document, { subtree: true, childList: true, attributes: true });
+    function check() {
+      if (document.querySelector(${JSON.stringify(selector)})) {
+        observer.disconnect();
+        clearTimeout(timer);
+        resolve();
+      }
+    }
+    check();
+  })`);
+}
+
 export async function browser(t, serve) {
   // Only the source fixtures exercise the optional private editor.
   const html = serve ? null : (await source("app.html"))
