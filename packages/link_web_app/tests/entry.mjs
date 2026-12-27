@@ -11,6 +11,7 @@ import { brotliCompressSync, brotliDecompressSync, constants } from "node:zlib";
 import { browser } from "../site/tests/chrome.mjs";
 import worker from "../worker/src/index.ts";
 import { locales } from "../site/locale.mjs";
+import { pairWords } from "../site/pair-words.mjs";
 import { shellWords } from "../site/shell-words.mjs";
 import { makeTransport } from "../site/transport.mjs";
 
@@ -256,6 +257,53 @@ for (const [page, route, width, retry] of [
     }
   });
 }
+
+for (const scan of [false, true]) {
+  const title = scan ? "scanning a new code" : "showing a new code";
+  test(title + " after this device was removed", { timeout: 30000 }, async t => {
+    const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+    const { open, read, cdp, frame } = await browser(t, (req, res) => {
+      if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+      if (req.url === "/store.mjs") {
+        return res.writeHead(200, { "Content-Type": "text/javascript" })
+          .end(readFileSync(new URL("../web/store_core.mjs", import.meta.url)));
+      }
+      if (req.url !== "/pair" && !files.has(req.url)) return res.writeHead(503).end();
+      return serveRelease(req, res, files);
+    });
+    await open(1280, "/blank");
+    await read(`(async () => {
+      const s = await import("/store.mjs");
+      const db = await s.openStoreDb(indexedDB);
+      try {
+        await s.claimOwner(db, "sample");
+        const text = JSON.stringify({ v: 3, user_id: "", removed_by: "Computer" });
+        const saved = await s.saveEncryptedState(db, "sample", crypto.subtle, crypto, [[0, { text, count: 0, parts: [] }]]);
+        if (!saved.ok) throw Error("Could not save the removal notice");
+      } finally { db.close(); }
+    })()`);
+    await cdp("Network.enable");
+    await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "en" });
+    if (scan) await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    // The scanner must process even an invalid code and show its own error.
+    await open(scan ? 390 : 1280, scan ? "/pair#invalid" : "/pair");
+    await chatReady(read, frame);
+    const shown = await read(`new Promise(resolve => {
+      const end = performance.now() + 5000;
+      const check = () => {
+        if (performance.now() > end) return resolve(false);
+        if (${scan ? 'document.getElementById("dialog-title").innerText === ' + JSON.stringify(pairWords("en").why_taken) :
+          'document.querySelector(".pair-code canvas")'}) return resolve(true);
+        requestAnimationFrame(check);
+      };
+      check();
+    })`);
+    assert(shown);
+    assert(!await read("document.querySelector('#removed-here') !== null"));
+    assert.equal(await read("location.hash"), "");
+  });
+}
+
 
 test("the built invitation waits for a tap, then accepts typing before guest creation finishes", { timeout: 30000 }, async t => {
   // The fictional join_link in protocol_vectors.json has a frozen v1 card.

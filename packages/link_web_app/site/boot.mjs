@@ -262,7 +262,7 @@ export function mount(pendingHash, request, assets) {
         chat.ready(pairs?.t === "PairScan");
         sayLooking();
         performance.mark("chat-ready");
-        if (pairs) send(pairs);
+        if (pairs) chat.beginPair(pairs);
         pairs = null;
         return;
       default: clock.handle(kind, arg);
