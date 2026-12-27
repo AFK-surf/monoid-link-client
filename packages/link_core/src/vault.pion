@@ -1,0 +1,196 @@
+///| The way back in for a person who lost every device of theirs, or emptied the only browser they had: a passkey.
+///|
+///| A passkey with the `prf` extension gives the same 32 bytes each time its person presses, for the one salt it is asked with
+///| (`vault_prf_salt`), and gives them to nobody else. It is where the person's other passkeys are, so a new phone has it, too.
+///| Three things come of these bytes: `lookup`, by which the server finds what was put with this passkey; the key that is sealed
+///| for; and the key that says of a person "I put them here myself".
+///|
+///| For each person that was put with a passkey the server has one cell. In it is the seed of the recovery keys that are on that
+///| person's chain now (`derive_backup_keys`). With these a new device puts itself on the chain, and opens the key of each room,
+///| which is sealed for the person's backup with every new one.
+///|
+///| The recovery keys change whenever a device is put out. The one that does it seals the new seed for each passkey that still
+///| counts, and needs nobody to press for that: what it has to know of a passkey is in `VaultPass`, and is no secret.
+///|
+///| The server cannot open any of it. It can give nothing, or an older cell with the older chain it was for. Somebody else it
+///| cannot give: only the passkey signs for whom it is (`owner_sig`).
+///|
+///| No `World` here: the caller has the network and the randomness.
+
+import "crypto"
+import "hpke"
+
+let vault_cell_form : Int = 1
+let vault_seed_len : Int = 32
+// What is said in a cell: its form, the id of the person, the root of their chain, and the seed.
+let vault_said_len : Int = 1 + 16 + 32 + vault_seed_len
+
+///| How long a cell is.
+pub let vault_cell_len : Int = hpke::xwing_enc_len + vault_said_len + 16
+
+///| What a passkey is asked with, always.
+pub fn vault_prf_salt() -> Bytes { crypto::sha256(tag_vault_prf.to_bytes()) }
+
+///| What comes of the bytes that a passkey gives.
+pub struct VaultKeys {
+  ///| Whoever shows this to the server is given what was put with the passkey. The server keeps `vault_id` alone, which is its hash.
+  pub mut lookup : Bytes
+  pub vault_id : Bytes
+  pub mut sk_box : Bytes
+  pub pk_box : Bytes
+  pub mut sk_owner : Bytes
+  pub pk_owner : Bytes
+}
+
+///| `prf`: the 32 bytes the passkey gave for `vault_prf_salt`. The caller wipes them, and what comes of them.
+pub fn derive_vault_keys(prf : Bytes) -> Result[VaultKeys, CoreError] {
+  if prf.length() != 32 { return Err(CoreError::InvalidLength("a passkey gives 32 bytes")) }
+  let made : Array[Bytes] = []
+  for tag in [tag_vault_lookup, tag_vault_box, tag_vault_owner_key] {
+    match crypto::hkdf_sha256(Bytes::new(0), prf, tag.to_bytes(), 32) {
+      Ok(b) => made.push(b)
+      Err(e) => {
+        wipe_all(made)
+        return Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+      }
+    }
+  }
+  match (box_public_key(made[1]), crypto::ed25519_public_key(made[2])) {
+    (Ok(pk_box), Ok(pk_owner)) =>
+      Ok(VaultKeys::{ lookup: made[0], vault_id: crypto::sha256(made[0]), sk_box: made[1], pk_box, sk_owner: made[2], pk_owner })
+    (Err(e), _) => {
+      wipe_all(made)
+      Err(e)
+    }
+    (_, Err(e)) => {
+      wipe_all(made)
+      Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+    }
+  }
+}
+
+fn wipe_all(all : Array[Bytes]) -> Unit {
+  for b in all {
+    let mut one = b
+    wipe_bytes(mut one)
+  }
+}
+
+pub fn wipe_vault_keys(mut k : VaultKeys) -> Unit {
+  wipe_bytes(mut k.lookup)
+  wipe_bytes(mut k.sk_box)
+  wipe_bytes(mut k.sk_owner)
+}
+
+///| What everybody may know of a passkey that a person was put with: enough to seal a cell for it.
+pub struct VaultPass {
+  pub vault_id : Bytes
+  pub pk_box : Bytes
+  pub pk_owner : Bytes
+  ///| It says of the person whose chain has this root that whoever has the passkey put them with it.
+  pub owner_sig : Bytes
+}
+
+fn vault_owner_signed(vault_id : Bytes, root_id : Bytes) -> Result[Bytes, CoreError] {
+  if vault_id.length() != 32 || root_id.length() != 32 { return Err(CoreError::InvalidLength("a passkey is put with one chain")) }
+  Ok(concat_all([tag_vault_owner.to_bytes(), vault_id, root_id]))
+}
+
+///| The passkey, for the person whose chain has the root `root_id`.
+pub fn VaultKeys::pass_for(self : VaultKeys, root_id : Bytes) -> Result[VaultPass, CoreError] {
+  match crypto::ed25519_sign(self.sk_owner, vault_owner_signed(self.vault_id, root_id)?) {
+    Ok(owner_sig) => Ok(VaultPass::{ vault_id: self.vault_id, pk_box: self.pk_box, pk_owner: self.pk_owner, owner_sig })
+    Err(e) => Err(CoreError::CryptoFailure(crypto::crypto_error_message(e)))
+  }
+}
+
+///| Whether whoever has the passkey put the person with it whose chain has the root `root_id`, and what is sealed for it is safe
+///| from whoever keeps it for later (suite 2).
+pub fn VaultPass::is_for(self : VaultPass, root_id : Bytes) -> Bool {
+  match (box_suite_of(self.pk_box), vault_owner_signed(self.vault_id, root_id)) {
+    (Ok(suite), Ok(signed)) if suite == suite_id_v2 => crypto::ed25519_verify_strict(self.pk_owner, signed, self.owner_sig) is Ok(_)
+    _ => false
+  }
+}
+
+///| Which passkey a cell is for, of whose chain it is, and which entry of that chain put on the recovery keys it is for.
+fn vault_cell_about(vault_id : Bytes, root_id : Bytes, kc_seq : Int64) -> Result[Bytes, CoreError] {
+  if vault_id.length() != 32 || root_id.length() != 32 || kc_seq < 1L {
+    return Err(CoreError::InvalidInput("a cell is for one passkey, and for one entry of a chain"))
+  }
+  Ok(concat_all([tag_vault_cell.to_bytes(), vault_id, root_id, u64_be_bytes(kc_seq.to_uint64())]))
+}
+
+///| The cell of the person `user_id` for the passkey `pass`. `r_backup` is the seed of the recovery keys that the entry `kc_seq`
+///| of their chain puts on. `fresh`: 64 random bytes, for this cell alone, and the caller's to wipe.
+pub fn seal_vault_cell(pass : VaultPass, user_id : String, root_id : Bytes, kc_seq : Int64, r_backup : Bytes, fresh : Bytes) -> Result[Bytes, CoreError] {
+  if !pass.is_for(root_id) { return Err(CoreError::UnauthorizedSigner("nobody put this person with that passkey")) }
+  if r_backup.length() != vault_seed_len || fresh.length() != hpke::xwing_encap_seed_len {
+    return Err(CoreError::InvalidLength("a cell takes a seed of 32 bytes, and 64 random ones"))
+  }
+  let id = match uuid_to_bytes(user_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  let about = vault_cell_about(pass.vault_id, root_id, kc_seq)?
+  let mut form = Bytes::new(1)
+  form[0] = vault_cell_form.to_byte()
+  let (enc, sender) = match hpke::setup_sender(hpke_suite_v2()?, pass.pk_box, about, fresh) {
+    Ok(v) => v
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  let mut said = concat_all([form, id, root_id, r_backup])
+  let ct = sender.seal(about, said)
+  sender.wipe()
+  wipe_bytes(mut said)
+  match ct {
+    Ok(v) => Ok(concat2(enc, v))
+    Err(e) => Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+}
+
+///| The seed of the recovery keys of the person `user_id`, as the server gave their cell, and with it their chain, which was
+///| replayed from its root. It is theirs only where the passkey signed for that chain, the cell opens as the one for the entry
+///| that put the recovery keys on it which are there now, names the same person and the same root, and those keys are what comes
+///| of the seed. The caller wipes it.
+pub fn open_vault_cell(
+  keys : VaultKeys,
+  user_id : String,
+  owner_sig : Bytes,
+  sealed : Bytes,
+  chain : PersonChainState,
+) -> Result[Bytes, CoreError] {
+  let signed = vault_owner_signed(keys.vault_id, chain.root_id)?
+  if crypto::ed25519_verify_strict(keys.pk_owner, signed, owner_sig) is Err(_) {
+    return Err(CoreError::UnauthorizedSigner("this passkey was never put with them"))
+  }
+  if sealed.length() != vault_cell_len { return Err(CoreError::InvalidLength("a cell of a later version, or cut short")) }
+  let id = match uuid_to_bytes(user_id) { Ok(b) => b; Err(m) => return Err(CoreError::InvalidEncoding(m)) }
+  let about = vault_cell_about(keys.vault_id, chain.root_id, chain.recovery_seq)?
+  let rx = match hpke::setup_recipient(hpke_suite_v2()?, sealed.slice(0, hpke::xwing_enc_len), keys.sk_box, about) {
+    Ok(v) => v
+    Err(e) => return Err(CoreError::HpkeFailure(hpke::hpke_error_message(e)))
+  }
+  let opened = rx.open(about, sealed.slice(hpke::xwing_enc_len, sealed.length()))
+  rx.wipe()
+  let mut said = match opened { Ok(b) => b; Err(_) => return Err(CoreError::DecryptFailed) }
+  let taken = vault_seed_of(said, id, chain)
+  wipe_bytes(mut said)
+  taken
+}
+
+fn vault_seed_of(said : Bytes, id : Bytes, chain : PersonChainState) -> Result[Bytes, CoreError] {
+  if said.length() != vault_said_len || said[0].to_int() != vault_cell_form { return Err(CoreError::UnknownKind("a cell in a form of a later version")) }
+  if said.slice(1, 17) != id || said.slice(17, 49) != chain.root_id { return Err(CoreError::InvalidInput("the cell of somebody else")) }
+  let mut seed = said.slice(49, vault_said_len)
+  let made = derive_backup_keys(seed)
+  let same = match made {
+    Ok(k) => {
+      let same = ct_bytes_eq(k.pk_recovery, chain.pk_recovery) && ct_bytes_eq(k.pk_backup_box, chain.pk_backup_box)
+      let mut all = k
+      wipe_backup_keys(mut all)
+      same
+    }
+    Err(_) => false
+  }
+  if same { return Ok(seed) }
+  wipe_bytes(mut seed)
+  Err(CoreError::InvalidChainState("a cell for recovery keys that are not on the chain any more"))
+}

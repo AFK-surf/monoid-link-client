@@ -1,0 +1,125 @@
+///| The way back in with a passkey: who a cell is for, whom it is taken for, and what of an older or a foreign one is refused.
+
+import "crypto"
+
+let vt_lin : String = "11111111-1111-4111-8111-111111111111"
+let vt_maya : String = "22222222-2222-4222-8222-222222222222"
+
+fn vt_keys(n : Int) -> VaultKeys { dp_ok(derive_vault_keys(dp_bytes(n, 32)), "the keys of a passkey") }
+
+///| `p` puts on the recovery keys that come of `seed`.
+fn vt_rotate(p : DpPerson, seed : Bytes) -> PersonChainState {
+  let keys = dp_ok(derive_backup_keys(seed), "backup")
+  dp_ok(apply_person_entry(p.chain, dp_ok(sign_person_entry(PersonKeyChainEntry::{
+    seq: p.chain.head_seq + 1L, prev_hash: p.chain.head_hash, kind: PersonEntryKind::RecoveryRotate, device: None, revoked_device_id: None,
+    pk_recovery: Some(keys.pk_recovery), pk_backup_box: Some(keys.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: p.id, created_at_ms: 1797866000000L, sig: Bytes::new(0),
+  }, p.sk), "signed")), "taken")
+}
+
+///| One person put with the passkey `n`: their chain with its recovery keys, its seed, the passkey, and the cell.
+fn vt_put(person : Int, user_id : String, n : Int) -> (DpPerson, Bytes, VaultPass, Bytes) {
+  let first = dp_person(person)
+  let seed = dp_bytes(60 + n, 32)
+  let p = DpPerson::{ ..first, chain: vt_rotate(first, seed) }
+  let pass = dp_ok(vt_keys(n).pass_for(p.chain.root_id), "put with it")
+  (p, seed, pass, dp_ok(seal_vault_cell(pass, user_id, p.chain.root_id, p.chain.head_seq, seed, dp_bytes(80 + n, 64)), "sealed"))
+}
+
+test "whoever has the passkey gets back what was put with it, and nobody else does" {
+  let (p, seed, pass, cell) = vt_put(1, vt_lin, 3)
+  let keys = vt_keys(3)
+  debug_assert(cell.length() == vault_cell_len && keys.vault_id == crypto::sha256(keys.lookup) && keys.lookup != keys.sk_box && keys.sk_box != keys.sk_owner, "three things of one press")
+  let got = dp_ok(open_vault_cell(keys, vt_lin, pass.owner_sig, cell, p.chain), "opened")
+  debug_assert(got == seed, "the seed is back")
+  // Another passkey, which its person has put themselves with as well.
+  let other = vt_keys(4)
+  let theirs = dp_ok(other.pass_for(p.chain.root_id), "put with it")
+  debug_assert(open_vault_cell(other, vt_lin, theirs.owner_sig, cell, p.chain) is Err(CoreError::DecryptFailed), "not with another one")
+  debug_assert(derive_vault_keys(Bytes::new(31)) is Err(CoreError::InvalidLength(_)) && derive_vault_keys(Bytes::new(0)) is Err(_), "nor with none")
+}
+
+test "somebody that the passkey never signed for is not taken for its person" {
+  let (_, _, pass, _) = vt_put(1, vt_lin, 3)
+  let keys = vt_keys(3)
+  // Maya is somebody else. What a passkey takes to seal for it is no secret, so she can make a cell for it that opens.
+  let (maya, seed, _, _) = vt_put(2, vt_maya, 5)
+  let about = dp_ok(vault_cell_about(keys.vault_id, maya.chain.root_id, 1L), "about")
+  let id = match uuid_to_bytes(vt_maya) { Ok(b) => b; Err(m) => panic(m) }
+  let (enc, sender) = match hpke::setup_sender(dp_ok(hpke_suite_v2(), "suite"), keys.pk_box, about, dp_bytes(9, 64)) { Ok(v) => v; Err(e) => panic(hpke::hpke_error_message(e)) }
+  let mut form = Bytes::new(1)
+  form[0] = 1.to_byte()
+  let ct = match sender.seal(about, concat_all([form, id, maya.chain.root_id, seed])) { Ok(v) => v; Err(e) => panic(hpke::hpke_error_message(e)) }
+  let cell = concat2(enc, ct)
+  let mine = dp_ok(keys.pass_for(maya.chain.root_id), "had the passkey signed for her")
+  debug_assert(open_vault_cell(keys, vt_maya, mine.owner_sig, cell, maya.chain) is Ok(_), "it would open, had the passkey signed for her")
+  for sig in [pass.owner_sig, dp_ok(vt_keys(5).pass_for(maya.chain.root_id), "hers").owner_sig, Bytes::new(64), Bytes::new(0)] {
+    debug_assert(open_vault_cell(keys, vt_maya, sig, cell, maya.chain) is Err(CoreError::UnauthorizedSigner(_)), "it did not")
+  }
+  // Nor is anything sealed for a passkey that says of itself what it is not.
+  let root = maya.chain.root_id
+  let refused = fn(p : VaultPass, what : String) -> Unit {
+    debug_assert(!p.is_for(root) && seal_vault_cell(p, vt_maya, root, 1L, seed, dp_bytes(9, 64)) is Err(CoreError::UnauthorizedSigner(_)), what)
+  }
+  debug_assert(mine.is_for(root), "that one is right")
+  refused(pass, "it is for somebody else")
+  refused(VaultPass::{ ..mine, pk_owner: vt_keys(4).pk_owner }, "another one's name")
+  refused(VaultPass::{ ..mine, vault_id: vt_keys(4).vault_id }, "of another place")
+  refused(VaultPass::{ ..mine, pk_box: mine.pk_box.slice(0, 32) }, "a key that a quantum computer opens")
+}
+
+test "a cell is for the recovery keys that are on the chain now, and for one place" {
+  let (p, seed, pass, cell) = vt_put(1, vt_lin, 3)
+  let keys = vt_keys(3)
+  let open = fn(user : String, sealed : Bytes, chain : PersonChainState) -> Result[Bytes, CoreError] { open_vault_cell(keys, user, pass.owner_sig, sealed, chain) }
+  // A device was put out since: the recovery keys are others.
+  let next = dp_bytes(61, 32)
+  let later = vt_rotate(p, next)
+  debug_assert(p.chain.recovery_seq == 1L && later.recovery_seq == 2L, "a chain says which entry put them on it")
+  debug_assert(open(vt_lin, cell, later) is Err(CoreError::DecryptFailed), "the old cell with the new chain")
+  let anew = dp_ok(seal_vault_cell(pass, vt_lin, later.root_id, later.head_seq, next, dp_bytes(9, 64)), "sealed again, with nobody pressing")
+  debug_assert(open(vt_lin, anew, later) is Ok(s) && s == next, "the one that was sealed with it")
+  debug_assert(open(vt_lin, anew, p.chain) is Err(CoreError::DecryptFailed), "the new cell with the old chain")
+  // One more device came: they are the same still.
+  let more = dp_entry(DpPerson::{ ..p, chain: later }, PersonEntryKind::DeviceAdd, Some(dp_person_device(dp_device(20))), None)
+  debug_assert(more.head_seq == 3L && more.recovery_seq == 2L && open(vt_lin, anew, more) is Ok(_), "for as long as they are on it")
+  let less = dp_entry(DpPerson::{ ..p, chain: more }, PersonEntryKind::DeviceRevoke, None, Some(dp_device(20).device_id))
+  debug_assert(less.recovery_seq == 4L && open(vt_lin, anew, less) is Err(CoreError::DecryptFailed), "and no longer")
+  // For which entry it is, and for whom, is part of it.
+  for seq in [1L, 3L] {
+    let off = dp_ok(seal_vault_cell(pass, vt_lin, later.root_id, seq, next, dp_bytes(9, 64)), "sealed")
+    debug_assert(open(vt_lin, off, later) is Err(CoreError::DecryptFailed), "of which entry it is")
+  }
+  debug_assert(open(vt_maya, cell, p.chain) is Err(CoreError::InvalidInput(_)), "whose it is")
+  debug_assert(open(vt_lin, cell, dp_person(1).chain) is Err(CoreError::InvalidInput(_)), "no chain begins with recovery keys of its own cell")
+  for i in [0, 700, hpke::xwing_enc_len, cell.length() - 1] {
+    let mut bent = cell.slice(0, cell.length())
+    bent[i] = (bent[i].to_int() ^ 1).to_byte()
+    debug_assert(open(vt_lin, bent, p.chain) is Err(_), "a bit of it: " + i.to_string())
+  }
+  for cut in [0, 1, hpke::xwing_enc_len, cell.length() - 1] { debug_assert(open(vt_lin, cell.slice(0, cut), p.chain) is Err(CoreError::InvalidLength(_)), "cut short") }
+  debug_assert(open(vt_lin, concat2(cell, Bytes::new(1)), p.chain) is Err(CoreError::InvalidLength(_)), "or longer")
+  // A seed that is not the one of the chain is not taken, whoever sealed it.
+  let wrong = dp_ok(seal_vault_cell(pass, vt_lin, p.chain.root_id, 1L, dp_bytes(62, 32), dp_bytes(9, 64)), "sealed")
+  debug_assert(open(vt_lin, wrong, p.chain) is Err(CoreError::InvalidChainState(_)), "another seed")
+  for bad in [31, 33] { debug_assert(seal_vault_cell(pass, vt_lin, p.chain.root_id, 1L, Bytes::new(bad), dp_bytes(9, 64)) is Err(CoreError::InvalidLength(_)), "a seed is 32 bytes") }
+  debug_assert(seal_vault_cell(pass, vt_lin, p.chain.root_id, 1L, seed, dp_bytes(9, 63)) is Err(CoreError::InvalidLength(_)), "and 64 are random")
+}
+
+test "with what comes back a new device puts itself on the chain, and is one of theirs from then on" {
+  let (p, _, pass, cell) = vt_put(1, vt_lin, 3)
+  let seed = dp_ok(open_vault_cell(vt_keys(3), vt_lin, pass.owner_sig, cell, p.chain), "opened")
+  let keys = dp_ok(derive_backup_keys(seed), "backup")
+  let anew = dp_device(20)
+  let entry = dp_ok(sign_person_entry(PersonKeyChainEntry::{
+    seq: p.chain.head_seq + 1L, prev_hash: p.chain.head_hash, kind: PersonEntryKind::DeviceAdd, device: Some(dp_person_device(anew)), revoked_device_id: None,
+    pk_recovery: None, pk_backup_box: None,
+    signer_kind: SignerKind::Recovery, signer_id: "recovery", created_at_ms: 1797866000000L, sig: Bytes::new(0),
+  }, keys.sk_recovery_seed), "signed")
+  let now = dp_ok(apply_person_entry(p.chain, entry), "taken")
+  debug_assert(now.find_device(anew.device_id) is Some(d) && !d.revoked && d.added_by == "recovery", "it is there, and it says how it came")
+  debug_assert(now.recovered_since_seq == Some(2L) && now.pk_recovery == p.chain.pk_recovery, "the recovery keys are the same still")
+  // The device that was lost is put out by it, and the cell from before is of no use to whoever has that one.
+  let after = dp_entry(DpPerson::{ id: anew.device_id, sk: dp_bytes(20, 32), sk_box: dp_bytes(22, 32), chain: now }, PersonEntryKind::DeviceRevoke, None, Some(p.id))
+  debug_assert(open_vault_cell(vt_keys(3), vt_lin, pass.owner_sig, cell, after) is Err(CoreError::DecryptFailed), "the old cell is over")
+}
