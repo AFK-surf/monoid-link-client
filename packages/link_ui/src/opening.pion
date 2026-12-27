@@ -1,0 +1,220 @@
+// The local reading state comes before the chat list. These screens have no
+// routes into the old chats or account actions.
+import "desktop_ui"
+import "link_model" as model
+import "mobile_ui"
+import "signals"
+import "ui"
+import "view"
+
+// A blocked device replaces the whole window, including any previous chat.
+#derive(Eq)
+enum BeforeChats {
+  Reading
+  Cannot(model::IdentityFaultKind)
+  Removed(String)
+}
+
+fn before_chats(cur : model::UiSnapshot) -> Option[BeforeChats] {
+  match cur.opens {
+    .Reading => Some(BeforeChats::Reading)
+    .Cannot(why) => Some(BeforeChats::Cannot(why))
+    .Open => match cur.removed_by { Some(by) => Some(BeforeChats::Removed(by)); None => None }
+  }
+}
+
+#derive(Eq)
+enum WipeState {
+  Idle
+  Busy
+  Failed(model::Notice)
+}
+
+/// These events replace the whole window, even while the old chat is animating.
+fn Page::at_open(self : Page, ev : model::Ev, wiping : signals::Signal[WipeState], close : () -> Unit) -> Bool {
+  match ev {
+    model::Ev::ClearChatsFailed(why) if self.told.v.opens is model::Opens::Cannot(_) => {
+      wiping.set(WipeState::Failed(why))
+      true
+    }
+    model::Ev::Opens(how) => {
+      if self.told.v.opens != how {
+        wiping.set(WipeState::Idle)
+        if how != model::Opens::Open { close() }
+        self.way.v = 0
+        self.hold.v = 0
+        self.told.v = model::UiSnapshot::{ ..self.told.v, opens: how }
+        self.say()
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// Nothing in progress, including a pairing or an invitation, belongs to the new device.
+fn Page::cleared_here(self : Page, ev : model::Ev) -> Unit {
+  let guest = self.told.v.is_guest || ev is model::Ev::RemovedHere(_)
+  self.way.v = 0
+  self.hold.v = 0
+  let reset = model::reset_for_account_switch(self.told.v, "")
+  let ob = reset.onboarding
+  self.told.v = model::UiSnapshot::{
+    ..reset,
+    pair: if reset.pair is Some(_) { Some(model::PairNow::Off) } else { None },
+    removed_by: match ev { model::Ev::RemovedHere(by) => Some(by); _ => None },
+    is_guest: guest,
+    onboarding: model::OnboardingState::{ ..ob, account_signed_in: guest },
+  }
+}
+
+fn BeforeChats::title(self : BeforeChats) -> String {
+  match self {
+    .Reading => ""
+    .Removed(_) => removed_title()
+    .Cannot(why) => opening_title(why)
+  }
+}
+
+fn BeforeChats::show(self : BeforeChats, parent : view::View, desk : Bool, flow : LinkFlow, wipe : signals::Signal[WipeState], min_hit~ : Double = 0.0) -> Unit {
+  let page = flow.page
+  let here = fn() { parent.alive() && before_chats(page.told.v) == Some(self) }
+  match self {
+    .Reading => ()
+    .Removed(by) => removed_card(parent, desk, by, fn() {
+      if !here() { return () }
+      page.told.v = model::starts_anew(page.told.v)
+      page.say()
+      flow.worker.send(model::Cmd::StartAnew)
+    }, min_hit~)
+    .Cannot(why) => opening_card(parent, desk, why,
+      fn() { if here() { flow.worker.send(model::Cmd::OpenAgain) } },
+      fn() { if here() && flow.host is Some(h) { (h.on_open_url)(model::app_page) } },
+      fn() {
+        if !here() || !why.needs_registering() || wipe.untracked() == WipeState::Busy { return () }
+        wipe.set(WipeState::Busy)
+        flow.worker.send(model::Cmd::WipeUnread)
+      }, wipe, min_hit~)
+  }
+}
+
+fn start_again() -> String { tr("重新开始", "重新開始", "Start over", "最初からやり直す", "다시 시작") }
+fn update_app() -> String { tr("更新 App", "更新 App", "Update app", "アプリを更新", "앱 업데이트") }
+fn wipe_here() -> String { tr("清除并重新开始", "清除並重新開始", "Clear and start over", "消去してやり直す", "지우고 다시 시작") }
+
+fn opening_title(fault : model::IdentityFaultKind) -> String {
+  match fault {
+    .KeysLocked => tr("请先解锁设备", "請先解鎖裝置", "Unlock this device", "端末のロックを解除", "기기의 잠금을 풀어 주세요")
+    .KeyringLocked => tr("请先解锁钥匙串", "請先解鎖鑰匙圈", "Unlock your keyring", "キーリングのロックを解除", "키링의 잠금을 풀어 주세요")
+    .NeedsUpdate => tr("请先更新 App", "請先更新 App", "Update the app to continue", "アプリを更新してください", "앱을 업데이트해 주세요")
+    _ => tr("聊天打不开了", "聊天打不開了", "Can’t open chats", "チャットを開けません", "대화를 열 수 없어요")
+  }
+}
+
+fn opening_detail(fault : model::IdentityFaultKind) -> String {
+  match fault {
+    .KeysLocked | .KeyringLocked => tr(
+      "解锁后会自动打开聊天。", "解鎖後會自動開啟聊天。",
+      "Your chats will open automatically once you unlock it.",
+      "ロックを解除すると、自動でチャットが開きます。", "잠금을 풀면 대화가 자동으로 열려요.",
+    )
+    .NeedsUpdate => tr(
+      "这些聊天是用更新的版本保存的。更新后就能打开。", "這些聊天是用較新的版本儲存的。更新後就能開啟。",
+      "A newer version saved these chats. Update the app to open them.",
+      "新しいバージョンで保存されたチャットです。更新すると開けます。", "더 새 버전에서 저장한 대화예요. 앱을 업데이트하면 열 수 있어요.",
+    )
+    .KeyGone => tr(
+      "这台设备上找不到打开聊天的密钥。", "這台裝置上找不到開啟聊天的密鑰。",
+      "The key to open these chats is missing from this device.",
+      "この端末にチャットを開くための鍵がありません。", "이 기기에 대화를 열 수 있는 키가 없어요.",
+    )
+    .LocalFile => tr(
+      "这台设备上的聊天记录无法读取。", "無法讀取這台裝置上的聊天記錄。",
+      "This device couldn’t read the saved chats.",
+      "この端末のチャットを読み込めません。", "이 기기의 대화를 읽을 수 없어요.",
+    )
+    _ => tr("请稍后再试。", "請稍後再試。", "Try again in a moment.", "少し待ってからもう一度お試しください。", "잠시 후 다시 시도해 주세요.")
+  }
+}
+
+fn wipe_warning(desk : Bool) -> String {
+  let loss = if desk {
+    tr("这台电脑上的聊天会被清除。", "這台電腦上的聊天會被清除。", "This will clear all chats on this computer.", "このパソコンのチャットはすべて消えます。", "이 컴퓨터의 대화가 모두 지워져요.")
+  } else {
+    tr("这部手机上的聊天会被清除。", "這部手機上的聊天會被清除。", "This will clear all chats on this phone.", "このスマートフォンのチャットはすべて消えます。", "이 휴대폰의 대화가 모두 지워져요.")
+  }
+  loss + tr(
+    "其他设备上还留着的聊天，可以重新扫码连回来。", "其他裝置上還留著的聊天，可以重新掃碼連回來。",
+    " If you still have them on another device, scan the code to link it again.",
+    "別の端末に残っているチャットは、もう一度コードを読み取って引き継げます。", " 다른 기기에 남아 있는 대화는 코드를 다시 스캔해 연결할 수 있어요.",
+  )
+}
+
+/// The confirm step is local to this fault. A new page must never inherit it.
+fn opening_card(
+  parent : view::View, desk : Bool, fault : model::IdentityFaultKind,
+  retry : () -> Unit, update : () -> Unit, wipe : () -> Unit, state : signals::Signal[WipeState],
+  min_hit~ : Double = 0.0,
+) -> Unit {
+  let asking = signals::signal(false)
+  parent.switch_by(fn() { (asking.get(), state.get()) }, fn(slot : view::View, at : (Bool, WipeState)) -> Unit {
+    let (confirm, status) = at
+    let _ = lone_box(slot, desk, fn(card : view::View) -> Unit {
+      way_words(card, desk, if confirm { wipe_warning(desk) } else { opening_detail(fault) }, false)
+      if status is WipeState::Failed(why) { way_words(card, desk, why.words(), true) }
+      way_acts(card, desk, fn(act : view::View) -> Unit {
+        if status == WipeState::Busy {
+          way_button(act, desk, wipe_here, true, true, fn() { () }, min_hit)
+        } else if confirm {
+          // A second click meant for Start over cannot erase these chats.
+          let ready = signals::signal(false)
+          let _ = ui::after(act, ui::double_click_ms, fn() { ready.set(true) })
+          let accept = fn() -> Unit {
+            if !act.alive() || !asking.untracked() || !ready.untracked() { return () }
+            asking.set(false)
+            wipe()
+          }
+          way_button(act, desk, say_cancel, true, false, fn() { asking.set(false) }, min_hit)
+          if desk {
+            let _ = desktop_ui::Button(act, label=wipe_here, kind=desktop_ui::ButtonKind::Destructive, size=desktop_ui::ButtonSize::L, fill=true, disabled=fn() { !ready.get() }, on_press=accept)
+          } else {
+            let _ = mobile_ui::Button(act, label=wipe_here, kind=mobile_ui::ButtonKind::Destructive, size=mobile_ui::ButtonSize::M, fill=true, disabled=fn() { !ready.get() }, on_press=accept)
+              .min_height(view::Live::Is(Some(min_hit)))
+          }
+        } else if fault == model::IdentityFaultKind::NeedsUpdate {
+          way_button(act, desk, update_app, true, false, update, min_hit)
+        } else if fault.needs_registering() {
+          if fault == model::IdentityFaultKind::LocalFile { way_button(act, desk, say_try_again, true, false, retry, min_hit) }
+          way_button(act, desk, start_again, fault != model::IdentityFaultKind::LocalFile, false, fn() { state.set(WipeState::Idle); asking.set(true) }, min_hit)
+        } else {
+          way_button(act, desk, say_try_again, true, false, retry, min_hit)
+        }
+      })
+    })
+  }, contents=true)
+}
+
+fn removed_title() -> String {
+  tr("这台设备已被移出", "這台裝置已被移除", "This device was removed", "この端末は削除されました", "이 기기가 삭제됐어요")
+}
+
+fn removed_detail(by : String) -> String {
+  let from = if by.trim().to_string() == "" { "" } else {
+    tr("「\{by}」移出了这台设备。", "「\{by}」移除了這台裝置。", "Someone used “\{by}” to remove this device. ", "「\{by}」からこの端末が削除されました。", "‘\{by}’에서 이 기기를 삭제했어요. ")
+  }
+  from + tr(
+    "这里的聊天已清除，其他设备上的记录还在。", "這裡的聊天已清除，其他裝置上的記錄還在。",
+    "Chats were cleared here. Copies on your other devices are unchanged.",
+    "この端末のチャットは消去されました。他の端末の履歴はそのままです。", "여기 있는 대화는 지워졌지만 다른 기기의 대화는 그대로예요.",
+  )
+}
+
+/// This device has already been cleared. Starting again does not clear a second time.
+fn removed_card(parent : view::View, desk : Bool, by : String, start : () -> Unit, min_hit~ : Double = 0.0) -> Unit {
+  let _ = lone_box(parent, desk, fn(card : view::View) -> Unit {
+    way_words(card, desk, removed_detail(by), false)
+    way_acts(card, desk, fn(act : view::View) -> Unit {
+      way_button(act, desk, start_again, true, false, start, min_hit)
+    })
+  })
+}

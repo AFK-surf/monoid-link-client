@@ -704,6 +704,7 @@ enum MobileBack {
 /// The page that is up.
 #derive(Eq)
 enum MobilePage {
+  Opening(BeforeChats)
   /// They are not signed in: whether that is under way, the link that was opened, and what went wrong.
   SignIn(Bool, Option[model::LinkFrom], String)
   Gate(String)
@@ -825,6 +826,7 @@ pub fn build_mobile_view(
   let notice = signals::signal("")
   let notice_seq = signals::signal(0)
   let show_notice = fn(msg : String) -> Unit {
+    if msg != "" && before_chats(page.told.v) is Some(_) { return () }
     let next = notice_seq.untracked() + 1
     notice_seq.set(next)
     notice.set(msg)
@@ -836,7 +838,7 @@ pub fn build_mobile_view(
       })
     }
   }
-  let sheet_kind = signals::signal(initial_sheet)
+  let sheet_kind = signals::signal(if before_chats(page.told.v) is Some(_) { ActiveSheet::None } else { initial_sheet })
   let sheet_host = mobile_ui::SheetHost::new()
   let comments = MobileComments::new()
   let menu_fold : signals::Ref[Option[signals::Signal[Bool]]] = signals::ref_new(None)
@@ -857,19 +859,21 @@ pub fn build_mobile_view(
   let name_field = ui::Field::new()
   let name_saving = signals::signal(false)
   let clear_busy = signals::signal(false)
-  if initial_sheet == ActiveSheet::AccountPopover {
+  let wiping = signals::signal(WipeState::Idle)
+  if sheet_kind.untracked() == ActiveSheet::AccountPopover {
     name_field.set(page.told.v.onboarding.display_name)
   }
   let empty_scrolls : Array[RoomScrollEntry] = []
   let room_scrolls = signals::ref_new(empty_scrolls)
 
-  if initial_sheet != ActiveSheet::None && initial_sheet != ActiveSheet::JoinByLink {
+  if sheet_kind.untracked() != ActiveSheet::None && sheet_kind.untracked() != ActiveSheet::JoinByLink {
     sheet_host.open(detent=mobile_ui::Detent::Large)
   }
 
   // (what would have opened over a recovery code not saved yet)
   let waiting = signals::ref_new(ActiveSheet::None)
   let open_sheet = fn(k : ActiveSheet) -> Unit {
+    if k != ActiveSheet::JoinByLink && before_chats(page.told.v) is Some(_) { return () }
     if signals::untracked(fn() { comments.host.is_open() }) { comments.host.close() }
     if code_unsaved(sheet_kind, recovery_code_to_save) && k != ActiveSheet::RecoveryCode {
       waiting.v = k
@@ -1029,6 +1033,7 @@ pub fn build_mobile_view(
   }
 
   let on_handle_ev = fn(ev : model::Ev) -> Unit {
+    if page.at_open(ev, wiping, fn() { close_sheet(); show_notice("") }) { return () }
     match ev {
       model::Ev::StatusNotice(what) => if !page.is_said_there(what) { show_notice(what.words()) }
       model::Ev::CopyToClipboard(txt) => on_copy(txt)
@@ -1226,18 +1231,10 @@ pub fn build_mobile_view(
         }
         open_sheet(ActiveSheet::ClearChatsFailed(why))
       }
-      model::Ev::LocalChatsCleared => {
-        let keep_guest = page.told.v.is_guest
-        page.let_go()
+      model::Ev::LocalChatsCleared | model::Ev::RemovedHere(_) => {
+        page.cleared_here(ev)
         let _ = challenge_seq.fetch_add(1)
         room_scrolls.v = []
-        let reset = model::reset_for_account_switch(page.told.v, "")
-        let ob = reset.onboarding
-        page.told.v = model::UiSnapshot::{
-          ..reset,
-          is_guest: keep_guest,
-          onboarding: model::OnboardingState::{ ..ob, account_signed_in: keep_guest },
-        }
         selected_channel_id.set("")
         room_open.set(false)
         close_sheet()
@@ -1256,7 +1253,7 @@ pub fn build_mobile_view(
         identity_gate_err.set(model::Notice::Nothing)
         monoid_login_busy.set(false)
         monoid_login_err.set(model::Notice::Nothing)
-        show_notice(model::say_local_chats_cleared(lang()))
+        show_notice(if ev is model::Ev::RemovedHere(_) { "" } else { model::say_local_chats_cleared(lang()) })
         page.say()
       }
       model::Ev::HydrateProfile(h, dn) => {
@@ -1422,7 +1419,7 @@ pub fn build_mobile_view(
   let alive = AtomicInt::new(1)
   // (the one rule for back: `can_go_back` reads it, `back` does it)
   let next_back = fn() -> MobileBack {
-    if alive.load() == 0 {
+    if alive.load() == 0 || before_chats(page.now()) is Some(_) {
       return MobileBack::Leave
     }
     if comments.host.is_open() { return MobileBack::CloseComments }
@@ -1484,6 +1481,7 @@ pub fn build_mobile_view(
   let cards = chat_cards(root, card_of, made)
   let page_of = fn() -> MobilePage {
     let cur = page.now()
+    if before_chats(cur) is Some(how) { return MobilePage::Opening(how) }
     // (a local account file that will not load stops people before they are signed in)
     if identity_gate_err.get() != model::Notice::Nothing { return MobilePage::Gate("\{cur.onboarding.account_signed_in} \{identity_gate_err.get().words()}") }
     if !cur.onboarding.account_signed_in {
@@ -1503,7 +1501,7 @@ pub fn build_mobile_view(
   }, at_start=false)
   drafts.follow(root, fn() { if page_of() is MobilePage::Chat(_) { card_of().writes_in() } else { "" } })
   // (what somebody opens by a link stands before the chat: that one is not looked at)
-  root.reacts(fn() { if room_open.get() && !flow.joining() { room_now() } else { "" } }, fn(up : String) -> Unit { worker.send(model::Cmd::ChatUp(up)) }, at_start=false)
+  root.reacts(fn() { if room_open.get() && !flow.joining() && before_chats(page.now()) is None { room_now() } else { "" } }, fn(up : String) -> Unit { worker.send(model::Cmd::ChatUp(up)) }, at_start=false)
   let leave_page = fn() -> Unit {
     if !(back_handler.back)() { match on_exit_plugin { Some(exit) => exit(); None => () } }
   }
@@ -1516,6 +1514,10 @@ pub fn build_mobile_view(
     let _ = stage.switch_by(fn() { (page_up.get(), lang_seen()) }, fn(slot : view::View, at : (MobilePage, model::Lang)) -> Unit {
       let _ = slot.fill().fills_across(view::Live::Is(true))
       match at.0 {
+        MobilePage::Opening(how) => {
+          if how == BeforeChats::Reading { return () }
+          mobile_card_page(slot, None, how.title(), fn(col : view::View) { how.show(col, false, flow, wiping, min_hit~) })
+        }
         MobilePage::SignIn(going, from, _) => {
           let ask = SignInAsk::{
             going,
