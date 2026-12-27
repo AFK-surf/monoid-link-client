@@ -7,8 +7,161 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { after } from "node:test";
 
 const source = name => readFile(new URL("../" + name, import.meta.url), "utf8");
+
+// Share one headless Chrome process per test file (Node runs each file in its
+// own process) and isolate every browser(t, serve) call in its own browser
+// context, target, and CDP session.
+let sharedChrome = null;
+
+async function startSharedChrome() {
+  const profile = await mkdtemp(join(tmpdir(), "link-test-"));
+  const chrome = spawn(process.env.CHROME || "google-chrome", [
+    "--headless", "--no-first-run", "--disable-background-networking", "--remote-debugging-pipe",
+    "--user-data-dir=" + profile, "about:blank",
+  ], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"] });
+
+  let sequence = 0, buffer = "", closed = false, closing = null;
+  const pending = new Map();
+  const sessions = new Map();
+
+  function rejectPending(error) {
+    for (const request of pending.values()) request.reject(error);
+    pending.clear();
+  }
+
+  chrome.stdio[3].on("error", () => {});
+  chrome.stdio[4].setEncoding("utf8").on("data", chunk => {
+    const replies = (buffer + chunk).split("\0");
+    buffer = replies.pop();
+    for (const reply of replies) {
+      if (!reply) continue;
+      const { id, method, params, result, error, sessionId } = JSON.parse(reply);
+      if (sessionId) {
+        const session = sessions.get(sessionId);
+        if (session) {
+          if (method === "Runtime.exceptionThrown") {
+            session.errors.push(params.exceptionDetails.exception?.description);
+          }
+          if (method) session.events.emit(method, params);
+        }
+      }
+      if (!id) continue;
+      const request = pending.get(id);
+      if (!request) continue;
+      pending.delete(id);
+      if (error) request.reject(new Error(error.message));
+      else request.resolve(result);
+    }
+  });
+
+  const exited = once(chrome, "close").finally(() => {
+    closed = true;
+    if (sharedChrome === currentPromise) sharedChrome = null;
+    rejectPending(new Error("Chrome exited"));
+  });
+
+  const isAlive = () => !closed && Boolean(chrome.pid) && chrome.exitCode === null && chrome.signalCode === null;
+
+  function send(method, params = {}, sessionId) {
+    if (!isAlive()) return Promise.reject(new Error("Chrome exited"));
+    const id = ++sequence;
+    const request = Promise.withResolvers();
+    pending.set(id, { ...request, sessionId });
+    const message = sessionId ? { id, method, params, sessionId } : { id, method, params };
+    try {
+      chrome.stdio[3].write(JSON.stringify(message) + "\0");
+    } catch (error) {
+      pending.delete(id);
+      request.reject(error);
+    }
+    return request.promise;
+  }
+
+  function addSession(sessionId, session) {
+    sessions.set(sessionId, session);
+  }
+
+  function removeSession(sessionId) {
+    sessions.delete(sessionId);
+    for (const [id, request] of pending) {
+      if (request.sessionId !== sessionId) continue;
+      pending.delete(id);
+      request.reject(new Error("Browser session closed"));
+    }
+  }
+
+  function close() {
+    if (closing) return closing;
+    closing = (async () => {
+      try {
+        if (isAlive()) {
+          await send("Browser.close").catch(() => {});
+          const timer = setTimeout(() => {
+            if (isAlive()) chrome.kill("SIGKILL");
+          }, 5000);
+          timer.unref?.();
+          try {
+            await exited;
+          } finally {
+            clearTimeout(timer);
+          }
+        } else {
+          await exited.catch(() => {});
+        }
+      } finally {
+        await rm(profile, { recursive: true, force: true });
+      }
+    })();
+    return closing;
+  }
+
+  let currentPromise = null;
+  try {
+    await once(chrome, "spawn");
+  } catch (error) {
+    closed = true;
+    await rm(profile, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+  const instance = { send, addSession, removeSession, isAlive, close };
+  return {
+    instance,
+    bindPromise(promise) { currentPromise = promise; },
+  };
+}
+
+function getSharedChrome() {
+  if (!sharedChrome) {
+    const promise = startSharedChrome().then(
+      ({ instance, bindPromise }) => {
+        bindPromise(promise);
+        return instance;
+      },
+      error => {
+        if (sharedChrome === promise) sharedChrome = null;
+        throw error;
+      },
+    );
+    sharedChrome = promise;
+  }
+  return sharedChrome;
+}
+
+after(async () => {
+  if (!sharedChrome) return;
+  const promise = sharedChrome;
+  sharedChrome = null;
+  let shared;
+  try {
+    shared = await promise;
+  } catch {
+    return;
+  }
+  await shared.close();
+});
 
 export async function browser(t, serve) {
   const html = serve ? null : await source("app.html");
@@ -38,51 +191,36 @@ export async function browser(t, serve) {
   t.after(() => server.close());
   await once(server, "listening");
   const origin = "http://127.0.0.1:" + server.address().port;
-  const profile = await mkdtemp(join(tmpdir(), "link-test-"));
-  const chrome = spawn(process.env.CHROME || "google-chrome", [
-    "--headless", "--no-first-run", "--disable-background-networking", "--remote-debugging-pipe",
-    "--user-data-dir=" + profile, "about:blank",
-  ], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"] });
 
   // Chrome DevTools Protocol over private pipes, with no debugging port.
-  let sessionId, sequence = 0, buffer = "";
-  const pending = new Map(), errors = [], events = new EventEmitter();
-  function cdp(method, params = {}) {
-    const id = ++sequence;
-    const request = Promise.withResolvers();
-    pending.set(id, request);
-    chrome.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0");
-    return request.promise;
-  }
-  chrome.stdio[4].setEncoding("utf8").on("data", chunk => {
-    const replies = (buffer + chunk).split("\0");
-    buffer = replies.pop();
-    for (const reply of replies) {
-      const { id, method, params, result, error } = JSON.parse(reply);
-      if (method === "Runtime.exceptionThrown") errors.push(params.exceptionDetails.exception?.description);
-      if (method) events.emit(method, params);
-      if (!id) continue;
-      const request = pending.get(id);
-      pending.delete(id);
-      if (error) request.reject(new Error(error.message));
-      else request.resolve(result);
+  const shared = await getSharedChrome();
+  let browserContextId, targetId, sessionId;
+  try {
+    ({ browserContextId } = await shared.send("Target.createBrowserContext", { disposeOnDetach: false }));
+    ({ targetId } = await shared.send("Target.createTarget", { url: "about:blank", browserContextId }));
+    ({ sessionId } = await shared.send("Target.attachToTarget", { targetId, flatten: true }));
+  } catch (error) {
+    if (shared.isAlive()) {
+      if (targetId) await shared.send("Target.closeTarget", { targetId }).catch(() => {});
+      if (browserContextId) await shared.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
     }
-  });
-  const exited = once(chrome, "close").finally(() => {
-    for (const request of pending.values()) request.reject(new Error("Chrome exited"));
-  });
+    throw error;
+  }
+
+  const errors = [], events = new EventEmitter();
+  shared.addSession(sessionId, { errors, events });
+  const cdp = (method, params = {}) => shared.send(method, params, sessionId);
   t.after(async () => {
     try {
-      if (chrome.pid && chrome.exitCode === null && !chrome.signalCode) await cdp("Browser.close").catch(() => {});
-      await exited;
+      if (shared.isAlive()) {
+        await shared.send("Target.closeTarget", { targetId }).catch(() => {});
+        await shared.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
+      }
     } finally {
-      await rm(profile, { recursive: true, force: true });
+      shared.removeSession(sessionId);
     }
     assert.deepEqual(errors, []);
   });
-  await once(chrome, "spawn");
-  const { targetId } = await cdp("Target.createTarget", { url: "about:blank" });
-  ({ sessionId } = await cdp("Target.attachToTarget", { targetId, flatten: true }));
   await cdp("Runtime.enable");
   await cdp("Page.enable");
 
