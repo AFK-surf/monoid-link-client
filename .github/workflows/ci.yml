@@ -157,11 +157,8 @@ jobs:
       - name: Work the vectors out without our own code
         run: node --test vectors/*.test.mjs
 
-      - name: Check and test packages
-        run: |
-          set -euo pipefail
-          pionc check --locked
-          pionc test --locked
+      - name: Check packages
+        run: pionc check --locked
 
       - name: Fetch the pinned Binaryen tools and esbuild
         shell: bash
@@ -186,13 +183,14 @@ jobs:
             --esbuild "$RUNNER_TEMP/web-tools/package/bin/esbuild" \
             --out "$RUNNER_TEMP/dist"
 
-      - name: Save Pion cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: AFK-surf/pion/.github/actions/setup-pion@b50e85852ecb57100de0e6ab2409bd8c8ebbb797
-        with:
-          mode: save
-          pion-id: b50e85852ecb57100de0e6ab2409bd8c8ebbb797
-          prefix: monoid-link-client
+      - name: Start pionc test in background
+        id: start-pion-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/pion-test.pid" "$RUNNER_TEMP/pion-test.status" "$RUNNER_TEMP/pion-test.log"
+          setsid env -u GITHUB_ENV -u GITHUB_OUTPUT bash -c 'rc=0; pionc test --locked || rc=$?; echo "$rc" > "$1/pion-test.status"' _ "$RUNNER_TEMP" > "$RUNNER_TEMP/pion-test.log" 2>&1 < /dev/null &
+          echo "$!" > "$RUNNER_TEMP/pion-test.pid"
 
       - name: Check missing CJK fonts package
         id: apt-fonts
@@ -227,9 +225,74 @@ jobs:
           key: ${{ steps.apt-fonts.outputs.key }}
 
       - name: Test editing, startup and download size in Chrome
+        id: chrome-and-tests
+        shell: bash
         env:
           LINK_WEB_DIST: ${{ runner.temp }}/dist
         run: |
-          set -euo pipefail
+          set -uo pipefail
           google-chrome --version
-          node --test --test-concurrency=2 packages/link_web_app/site/tests/*.test.mjs packages/link_web_app/tests/entry.mjs
+          chrome_rc=0
+          node --test --test-concurrency=2 packages/link_web_app/site/tests/*.test.mjs packages/link_web_app/tests/entry.mjs || chrome_rc=$?
+
+          pion_rc=1
+          if [[ -f "$RUNNER_TEMP/pion-test.pid" ]]; then
+            pid="$(<"$RUNNER_TEMP/pion-test.pid")"
+            while [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 )) && kill -0 "$pid" 2>/dev/null; do
+              sleep 0.2
+            done
+          fi
+          echo "::group::pionc test --locked"
+          if [[ -f "$RUNNER_TEMP/pion-test.log" ]]; then
+            cat "$RUNNER_TEMP/pion-test.log"
+          else
+            echo "ERROR: $RUNNER_TEMP/pion-test.log not found" >&2
+          fi
+          echo "::endgroup::"
+          if [[ -f "$RUNNER_TEMP/pion-test.status" ]]; then
+            pion_rc="$(<"$RUNNER_TEMP/pion-test.status")"
+          fi
+          if [[ "$pion_rc" == "0" ]]; then
+            echo "pion_test_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pion_test_ok=false" >> "$GITHUB_OUTPUT"
+            echo "::error title=pionc test failed::pionc test --locked exited with status $pion_rc"
+          fi
+          if (( chrome_rc != 0 )); then
+            echo "::error title=Chrome tests failed::Chrome test suite exited with status $chrome_rc"
+          fi
+          if (( chrome_rc != 0 )) || [[ "$pion_rc" != "0" ]]; then
+            exit 1
+          fi
+
+      - name: Stop pionc test if still running
+        if: always() && steps.start-pion-test.outcome == 'success'
+        shell: bash
+        run: |
+          set -uo pipefail
+          [[ -f "$RUNNER_TEMP/pion-test.pid" ]] || exit 0
+          pid="$(<"$RUNNER_TEMP/pion-test.pid")"
+          if [[ ! "$pid" =~ ^[0-9]+$ ]] || (( pid <= 1 )); then
+            exit 0
+          fi
+          [[ -f "$RUNNER_TEMP/pion-test.status" ]] && exit 0
+          pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+          if [[ "$pgid" == "$pid" ]]; then
+            kill -TERM -- "-$pid" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              kill -0 "$pid" 2>/dev/null || exit 0
+              sleep 0.2
+            done
+            pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+            if [[ "$pgid" == "$pid" ]]; then
+              kill -KILL -- "-$pid" 2>/dev/null || true
+            fi
+          fi
+
+      - name: Save Pion cache (main only)
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.start-pion-test.outcome == 'success' && steps.chrome-and-tests.outputs.pion_test_ok == 'true'
+        uses: AFK-surf/pion/.github/actions/setup-pion@b50e85852ecb57100de0e6ab2409bd8c8ebbb797
+        with:
+          mode: save
+          pion-id: b50e85852ecb57100de0e6ab2409bd8c8ebbb797
+          prefix: monoid-link-client
