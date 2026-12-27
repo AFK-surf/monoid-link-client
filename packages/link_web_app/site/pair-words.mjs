@@ -8,7 +8,6 @@ export function pairWords(lang) {
   return {
     inWechat: tr("请点微信右上角「···」，选「在浏览器打开」，再核对数字。", "請點微信右上角「···」，選「在瀏覽器打開」，再核對數字。", "Tap “···” at the top right of WeChat and choose “Open in browser”. Then compare the numbers.", "WeChat の右上の「···」から「ブラウザで開く」を選び、数字を照合してください。", "위챗 오른쪽 위의 「···」를 누르고 「브라우저로 열기」를 선택한 다음 숫자를 확인하세요."),
     inApp: tr("请点菜单，选「在浏览器打开」，再核对数字。", "請點選單，選「在瀏覽器打開」，再核對數字。", "Open this page in your browser from the app menu, then compare the numbers.", "メニューから「ブラウザで開く」を選び、数字を照合してください。", "메뉴에서 「브라우저로 열기」를 선택한 다음 숫자를 확인하세요."),
-    phone_how: tr("电脑上打开 monoid.link/pair，再用手机自带的相机扫那个码。", "在電腦上打開 monoid.link/pair，再用手機內建的相機掃那個碼。", "On your computer, open monoid.link/pair, then scan the code with your phone's camera.", "パソコンで monoid.link/pair を開き、表示されたコードをスマホのカメラで読み取ってください。", "컴퓨터에서 monoid.link/pair 를 열고, 화면에 나온 코드를 휴대폰 기본 카메라로 스캔하세요."),
     code_title: tr("用手机自带的相机扫一下", "用手機內建的相機掃一下", "Scan with your phone's camera", "スマホのカメラで読み取ってください", "휴대폰 카메라로 스캔하세요"),
     code_note: tr("扫完，两边会显示同一个数，都点「是」。", "掃完，兩邊會顯示同一個數，都點「是」。", "After scanning, both show the same number. Say yes on both.", "読み取ると両方に同じ数字が出ます。どちらでも「はい」を押してください。", "스캔하면 양쪽에 같은 숫자가 나와요. 둘 다 「예」를 누르세요."),
     joining: tr("正在连上…", "正在連上…", "Connecting…", "接続しています…", "연결 중…"),

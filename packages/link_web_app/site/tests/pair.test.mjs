@@ -103,7 +103,7 @@ test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
     }
   });
 
-  await t.test("QR replacement, both directions and phone instructions", async () => {
+  await t.test("QR replacement and both directions of transfer", async () => {
     assert.deepEqual(await paint("Code", ["sample A"]), [
       "用手机自带的相机扫一下", "扫完，两边会显示同一个数，都点「是」。",
     ]);
@@ -124,7 +124,6 @@ test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
     assert.deepEqual(await paint("Moving", [true, 0, 0]), ["正在带过去…", ""]);
     assert.deepEqual(await paint("Moving", [false, 2, 5]), ["正在带过来…", ""]);
     assert.equal(await read("body.childElementCount"), 0);
-    assert.match((await paint("Phone"))[1], /电脑上打开 monoid\.link\/pair，再用手机自带的相机扫那个码/);
     assert.deepEqual(await read("codes"), ["sample A", "sample B"]);
   });
 
@@ -180,17 +179,12 @@ test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
             dialog.scrollWidth <= dialog.clientWidth && dialog.offsetWidth <= innerWidth &&
             [...body.querySelectorAll("button")].every(b => b.offsetHeight >= 44 && b.scrollWidth <= b.clientWidth);
         })()`), true, lang + " " + value);
-        const [, how] = await paint("Phone", [], lang);
-        const w = chatWords(lang);
-        assert(how.includes("monoid.link/pair"), lang);
-        assert(!how.includes(w.pairToPhone) && !how.includes(w.fromPhone), "no menu step required");
-        assert.equal(await read("!body.querySelector('button, canvas')"), true);
       }
     }
     assert.equal(await read("codes.at(-1)"), "renewed");
   });
 
-  await t.test("the code, answers and phone instructions fit a short landscape screen", async () => {
+  await t.test("the code and answers fit a short landscape screen", async () => {
     await cdp("Emulation.setDeviceMetricsOverride", { width: 568, height: 320, mobile: true, deviceScaleFactor: 3 });
     await frame();
     for (const [lang, where] of [
@@ -208,9 +202,6 @@ test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
       await paint("Ask", ["003 456", false], lang);
       assert.equal(await read("dialog.scrollHeight <= dialog.clientHeight"), true, lang);
       assert.equal(await read("document.activeElement === body.querySelector('button')"), true, lang);
-      await paint("Phone", [], lang);
-      await read(`document.getElementById("dialog-title").textContent = ${JSON.stringify(chatWords(lang).pairToComputer)}`);
-      assert.equal(await read("dialog.scrollHeight <= dialog.clientHeight"), true, lang);
     }
   });
 });
@@ -249,13 +240,13 @@ test("tapping Close while connecting never answers the next pairing question", a
   }
 });
 
-async function chatPage(phone, assets, loadPair) {
+async function chatPage(phone, assets, loadPair, lang = "zh") {
   const { mountChat } = await import("/chat.mjs");
   const media = window.matchMedia.bind(window);
   window.matchMedia = q => q === "(pointer: coarse)" ? { matches: phone } : media(q);
   const sent = [];
   const chat = mountChat({
-    root: document.getElementById("app"), composer: document.getElementById("ime"), lang: "zh", assets, loadPair,
+    root: document.getElementById("app"), composer: document.getElementById("ime"), lang, assets, loadPair,
     send: cmd => { sent.push(cmd); return true; }, copy() { throw Error("unexpected copy"); },
   });
   const say = (t, ...a) => chat.receive({ t, a });
@@ -265,6 +256,47 @@ async function chatPage(phone, assets, loadPair) {
   });
   Object.assign(window, { chat, say, sent, addChat, sheet: document.getElementById("chat-dialog") });
 }
+
+test("phone instructions fit in both themes without any pairing download", { timeout: 30000 }, async t => {
+  const { open, read, cdp, frame } = await browser(t);
+  const fits = () => read("sheet.open && sheet.scrollHeight <= sheet.clientHeight && sheet.scrollWidth <= sheet.clientWidth");
+  for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
+    await open(320);
+    await read(`(${chatPage})(true, {}, null, "${lang}")`);
+    await read(`{
+      const later = window.setTimeout;
+      window.setTimeout = (fn, ms, ...args) => ms === 2000 ? fn() : later(fn, ms, ...args);
+      window.requestIdleCallback = fn => { window.idlePair = fn; };
+      say("Pair", "Off");
+      chat.ready();
+      document.getElementById("pair-start").click();
+    } void 0`);
+    assert.equal(await read("!!window.idlePair"), false);
+    const words = chatWords(lang);
+    const how = await read('sheet.querySelector("#dialog-body p").textContent');
+    assert(how.includes("monoid.link/pair"), lang);
+    assert(!how.includes(words.pairToPhone) && !how.includes(words.fromPhone), "no menu step required");
+    assert.equal(await read('document.getElementById("dialog-title").textContent'), words.pairToPhone);
+    assert.equal(await read("!!sheet.querySelector('#dialog-body button, canvas')"), false);
+    for (const value of ["light", "dark"]) {
+      await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
+      for (const [width, height] of [[320, 568], [568, 320]]) {
+        await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
+        await frame();
+        assert(await fits(), lang + " " + value + " " + width);
+      }
+    }
+    // The same instructions have a different title when opened from the profile.
+    await read('document.getElementById("dialog-close").click()');
+    await frame();
+    await read('document.getElementById("brand").click(); sheet.querySelector("#dialog-body button:last-child").click()');
+    assert.equal(await read('document.getElementById("dialog-title").textContent'), words.pairToComputer);
+    assert.equal(await read('sheet.querySelector("#dialog-body p").textContent'), how);
+    assert(await fits(), lang);
+    assert.deepEqual(await read("performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).filter(n => /pair|link_web_qr/.test(n))"), []);
+    assert.deepEqual(await read('sent.filter(c => c.t.startsWith("Pair"))'), []);
+  }
+});
 
 test("a finger held on Yes cannot accept a replacement pairing code", async t => {
   const { open, read, tap, cdp, frame } = await browser(t);
@@ -659,6 +691,8 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   assert(!await active());
   assert.deepEqual(await sent(), []);
   await emit("Ask", "001 009", false);
+  await wait('sheet.querySelector(".pair-answers")');
+  assert(await read('document.activeElement === sheet.querySelector(".pair-answers button")'));
   await key("Enter", 13);
   assert.deepEqual(await sent(), ["PairNo"]);
   await emit("Off");

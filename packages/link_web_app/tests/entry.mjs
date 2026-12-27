@@ -484,8 +484,17 @@ test("the chat starts while a pairing download is pending and retry replaces a b
   const pair = asset(html, "link_web_pair.wasm");
   const files = new Set(["/index.html", ...assets(html)]);
   const hold = Promise.withResolvers();
+  const prepared = Promise.withResolvers();
+  const dialogs = locales.map(lang => asset(html, "pair-" + lang + ".mjs"));
+  const style = asset(html, "pair.css");
+  const encoder = asset(html, "link_web_qr.wasm");
+  const downloads = [];
   let attempts = 0;
   const { open, read, frame } = await browser(t, async (req, res) => {
+    if (req.url === style || req.url === encoder || dialogs.includes(req.url)) {
+      downloads.push(req.url);
+      if (downloads.length === 3) prepared.resolve();
+    }
     if (req.url === pair && ++attempts <= 2) {
       if (attempts === 1) await hold.promise;
       // The second response is valid Wasm but installs no pairing functions.
@@ -500,6 +509,10 @@ test("the chat starts while a pairing download is pending and retry replaces a b
   try {
     await open(1280, "/pair");
     await chatReady(read, frame);
+    // Neither the dialog nor the encoder needs to wait for the pairing core.
+    await prepared.promise;
+    assert(downloads.includes(style) && downloads.includes(encoder));
+    assert(downloads.some(url => dialogs.includes(url)));
     assert.equal(attempts, 1);
     assert(!await read("!!document.querySelector('.pair-code canvas')"));
   } finally {
@@ -521,6 +534,7 @@ test("the chat starts while a pairing download is pending and retry replaces a b
   }
   assert.equal(await result(), "CANVAS");
   assert.equal(attempts, 3);
+  assert.equal(downloads.length, 3, "retry only the failed core");
 });
 
 test("a missing pairing core protects drafts, reopens a clean page and never saves a scan", { timeout: 30000 }, async t => {
