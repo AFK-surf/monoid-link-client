@@ -46,6 +46,8 @@ struct WebRuntime {
   mut boot_opening_link : Bool
   mut preview_id : Int
   mut boot_link_attempt_id : Int
+  /// Asks once more for the invitation that nobody knew (`link_comes_in`).
+  mut link_again : Option[() -> Unit]
   mut ws_open : Bool
   mut ws_connecting : Bool
   mut ws_authed : Bool
@@ -176,6 +178,7 @@ fn forget_who_was_here(r : WebRuntime) -> Unit {
   r.boot_hash_retry = ""
   r.boot_opening_link = false
   r.boot_link_attempt_id = r.boot_link_attempt_id + 1
+  r.link_again = None
   r.sign_clock_offset_ms = 0L
   r.refreshing = false
   r.refresh_waiters.clear()
@@ -2548,9 +2551,19 @@ fn finish_boot_link_open(r : WebRuntime) -> Unit {
   web_op("ready", "")
 }
 
-fn preview_join_hash(r : WebRuntime, hash_secret_str : String, is_boot_open : Bool, attempt_id : Int, request~ : Int = 0) -> Unit {
+/// Whoever gives a link out has it at once, and the server has it a moment later (`given.pion`), on a bad line some seconds
+/// later. So an invitation that nobody knows is asked for again that long: after how many ms, the `tries`th time.
+fn link_comes_in(tries : Int) -> Option[Int] {
+  let waits = [500, 1000, 1500, 2000, 2000]
+  if tries < waits.length() { Some(waits[tries]) } else { None }
+}
+
+fn preview_join_hash(
+  r : WebRuntime, hash_secret_str : String, is_boot_open : Bool, attempt_id : Int, request~ : Int = 0, tries~ : Int = 0,
+) -> Unit {
   // Drop stale HTTP responses before they can overwrite the invitation used by Enter.
   r.preview_id = request
+  r.link_again = None
   let tell = fn(ev : link_ui::Ev) -> Unit {
     (r.emit)(if request == 0 { ev } else { link_ui::Ev::LinkPreview(request, ev) })
   }
@@ -2629,6 +2642,12 @@ fn preview_join_hash(r : WebRuntime, hash_secret_str : String, is_boot_open : Bo
             sync_channel(self_in(cid).unwrap_or(r), cid, fn(_ok : Bool) { () })
           }
           WentIn::NotIn => {
+            if st == 404 && link_comes_in(tries) is Some(ms) {
+              r.link_again = Some(fn() -> Unit {
+                preview_join_hash(r, hash_secret_str, is_boot_open, attempt_id, request=request, tries=tries + 1)
+              })
+              return clock_op(r, "link_retry_after", ms=ms)
+            }
             tell(link_ui::Ev::LinkOpenFailed(why))
             web_op("replace_root", "")
             done_boot()
@@ -6277,6 +6296,7 @@ fn wake(r : WebRuntime) -> Unit {
 /// Another tab has the chats now: nothing goes on here.
 fn let_go(r : WebRuntime) -> Unit {
   cancel_all_in_flight_http(r, false)
+  r.link_again = None
   r.sending_in_flight = false
   r.send_drain_needed = false
   clock_op(r, "ws_retry_cancel")
@@ -6319,7 +6339,7 @@ fn handle_bridge_message(json_msg : String) -> Unit {
     store_unreadable(page, "monoid.link store_get_err: " + j.get_str("error").unwrap_or(""))
     page.boot_store_done = true
     maybe_finish_boot(page)
-  } else if t == "ws_retry" || t == "ws_ping_tick" || t == "ws_pong_timeout" || t == "admit_retry" || t == "send_retry" || t == "gives_retry" {
+  } else if t == "ws_retry" || t == "ws_ping_tick" || t == "ws_pong_timeout" || t == "admit_retry" || t == "send_retry" || t == "gives_retry" || t == "link_retry" {
     match self_at(json_get_i64_any(j, "at").to_int()) { Some(r) => clock_rang(r, t); None => () }
   } else if t == "http_timeout" {
     let id = json_get_i64_any(j, "req_id").to_int()
@@ -6429,6 +6449,8 @@ fn clock_rang(r : WebRuntime, kind : String) -> Unit {
     }
   } else if kind == "gives_retry" {
     tell_due(r.page)
+  } else if kind == "link_retry" {
+    if r.link_again is Some(again) { again() }
   } else if kind == "admit_retry" {
     for ch in r.state.channels {
       if has_active_pending_invite(r, ch.channel_id) {
@@ -6535,13 +6557,19 @@ fn handle_cmd(cmd : link_ui::Cmd) -> Unit {
       emit(link_ui::Ev::ClearChatsFailed(link_ui::Notice::ClearChatsNotListed(link_ui::Why::Again)))
     }
     link_ui::Cmd::ClearLocalChats(force) => if force { clear_state_and_reset(page) } else { clear_everybody(page) }
+    // (whichever link was waited for before these two: it is another one they want now)
     link_ui::Cmd::PreviewLink(id, link) => {
+      r.link_again = None
       match extract_join_hash_with_origin(link, r.origin) {
         Some(h) => preview_join_hash(r, h, false, 0, request=id)
-        None => emit(link_ui::Ev::LinkPreview(id, link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty)))
+        None => {
+          r.preview_id = id
+          emit(link_ui::Ev::LinkPreview(id, link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty)))
+        }
       }
     }
     link_ui::Cmd::OpenLink(link) => {
+      r.link_again = None
       match extract_join_hash_with_origin(link, r.origin) {
         Some(h) => preview_join_hash(r, h, false, 0)
         None => emit(link_ui::Ev::LinkOpenFailed(link_ui::LinkTrouble::Faulty))
@@ -6714,6 +6742,7 @@ fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
     boot_opening_link: false,
     preview_id: 0,
     boot_link_attempt_id: 0,
+    link_again: None,
     ws_open: false,
     ws_connecting: false,
     ws_authed: false,

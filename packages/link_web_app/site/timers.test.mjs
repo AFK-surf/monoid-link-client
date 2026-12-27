@@ -16,6 +16,10 @@ test("a message that got no answer is taken up again after the wait Pion asked f
   clock.handle("gives_retry_after", "500@0");
   t.mock.timers.tick(500);
   assert.equal(posted.pop(), "gives_retry");
+  // An invitation the server does not know yet is asked for again.
+  clock.handle("link_retry_after", "500");
+  t.mock.timers.tick(500);
+  assert.equal(posted.pop(), "link_retry");
 
   // Asked for twice, it comes once. A tab that gave up its chats sends nothing.
   clock.handle("send_retry_after", "1000@0");
