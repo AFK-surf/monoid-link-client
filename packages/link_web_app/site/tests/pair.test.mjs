@@ -633,6 +633,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   assert.equal(await read('document.getElementById("pair-start").textContent'), "在电脑上聊过？");
   await tap("#pair-start");
   await wait('sheet.innerText.includes("monoid.link")');
+  assert.equal(await read('document.getElementById("dialog-title").textContent'), "在手机上接着聊");
   assert.equal(await read('sheet.querySelector("#dialog-body p").textContent'),
     "电脑上打开 monoid.link/pair，再用手机自带的相机扫那个码。");
   await back();
@@ -652,6 +653,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   assert.equal(await read('sheet.querySelector("#dialog-body button:nth-last-of-type(2)").textContent'), "在电脑上接着聊");
   await tap("#dialog-body button:nth-last-of-type(2)");
   await wait('sheet.innerText.includes("monoid.link")');
+  assert.equal(await read('document.getElementById("dialog-title").textContent'), "在电脑上接着聊");
   assert(!await read('sheet.querySelector("canvas, .pair-code, .pair-answers")'));
   await back();
   assert(!await active());

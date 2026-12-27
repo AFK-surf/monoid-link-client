@@ -921,10 +921,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     draw();
   }
 
-  function startPair() {
+  function startPair(e) {
     if (!state.canPair || state.mode !== "ready" || state.pair || state.clearing || state.joining) return;
     if (phone) {
-      if (startAnew()) pairPanel({ t: "Phone" });
+      if (startAnew()) pairPanel({ t: "Phone", fromComputer: e.currentTarget === pairStart });
     } else beginPair({ t: "PairShow", a: [] }, true);
   }
 
@@ -1059,7 +1059,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         body, now, lang, retry: w.retry, encoderUrl: assets.qr, stale: () => offerRefresh(now),
         send: t => state.pair === now && command(t),
       });
-      setText(byId("dialog-title"), title || w.pairToComputer);
+      setText(byId("dialog-title"), title || (now.fromComputer ? w.pairToPhone : w.pairToComputer));
     } catch (url) {
       if (state.pair !== now) return;
       if (moving) return panel(w.opening);
