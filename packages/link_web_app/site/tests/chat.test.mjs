@@ -926,6 +926,29 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     }
   });
 
+  await t.test("a second tap after collapsing the invitation cannot join the chat", async () => {
+    await mount({ width: 390, joining: true });
+    await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "周五一起看样品吗？".repeat(8), ai: "" });
+    await run("chat.ready()");
+    // Join can move under the finger when the text shrinks. The new
+    // target can restart the click count even on the same spot.
+    await run(`
+      const join = document.querySelector("#dialog-body button.primary");
+      const box = join.getBoundingClientRect();
+      const p = { bubbles: true, clientX: box.x + 24, clientY: box.y + 20, detail: 1 };
+      const offer = document.querySelector("#offer details");
+      offer.open = true;
+      offer.querySelector("summary").dispatchEvent(new MouseEvent("click", p));
+      join.dispatchEvent(new MouseEvent("click", p));
+    `);
+    assert.deepEqual(await commands("EnterByLink"), []);
+    assert(await visible("#chat-dialog.join[open]"));
+    assert(!await read("document.querySelector('#offer details').open"));
+    await run("document.querySelector('#dialog-body button.primary').focus()");
+    await enter();
+    assert.deepEqual(await commands("EnterByLink"), [[1]]);
+  });
+
   await t.test("an invitation never takes the first editor's text", async () => {
     await mount({ width: 390, joining: true });
     await type("mine");
