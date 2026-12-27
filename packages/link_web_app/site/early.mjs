@@ -1,17 +1,28 @@
 // Bundle as a synchronous, external head script. Start the requests in the
 // same turn, after removing the invitation, without waiting for the DOM.
 import { pickShellLang } from "./locale.mjs";
-import { pairingInApp } from "./language.mjs";
+import { detectOpenedInSafari, pairingInApp } from "./language.mjs";
 
 const embedded = pairingInApp(location.pathname, navigator.userAgent, navigator.maxTouchPoints, navigator.platform);
 
 // Only this closure retains the fragment and the in-flight response while
 // a module is loading or being retried. Never put either on window.
-let pendingHash = embedded ? "" : location.hash.slice(1);
-if (embedded || pendingHash) document.documentElement.classList.add("joining");
-if (!embedded && (location.hash || location.search)) {
-  try { history.replaceState(null, "", location.pathname); } catch {}
+function consumeLink() {
+  const hash = location.hash.slice(1);
+  if (location.search || location.hash) {
+    try { history.replaceState(null, "", location.pathname); } catch {}
+  }
+  return hash;
 }
+
+let pendingHash = embedded ? "" : consumeLink();
+
+// On a computer even a bare /pair opens a code. Use the same input mode
+// for the first paint, the early fetch and the eventual pairing screen.
+const visitsPair = !embedded && location.pathname === "/pair";
+const phone = matchMedia("(pointer: coarse)").matches;
+const joining = !!pendingHash || (visitsPair && !phone);
+if (embedded || joining) document.documentElement.classList.add("joining");
 
 // Share one fetch with the module. A preload can still cause WebKit to
 // request the core twice. The network error is handled when boot awaits it.
@@ -23,8 +34,7 @@ request?.catch(() => {});
 // A scan or a computer showing a code needs the matching half immediately.
 // An ordinary chat never fetches it here, even when the network is idle.
 let pairing;
-if (!embedded && assets.pairCore && location.pathname === "/pair" &&
-    (pendingHash || !matchMedia("(pointer: coarse)").matches)) {
+if (assets.pairCore && visitsPair && joining) {
   pairing = fetch(assets.pairCore, { signal: AbortSignal.timeout?.(15000) });
   pairing.catch(() => {});
 }
@@ -46,9 +56,10 @@ async function load(id) {
   const panel = document.getElementById("boot");
   const heading = document.getElementById("boot-et");
   const retry = document.getElementById("boot-r");
-  panel.hidden = !pendingHash;
-  heading.textContent = pendingHash ? opening : "";
+  panel.hidden = !joining;
+  heading.textContent = joining ? opening : "";
   retry.hidden = true;
+  retry.textContent = again;
   panel.className = "";
 
   async function offer() {
@@ -59,7 +70,6 @@ async function load(id) {
     if (!pending) heading.textContent = title;
     panel.className = "err retry";
     panel.hidden = retry.hidden = false;
-    retry.textContent = again;
     retry.onclick = () => load(++attempt);
   }
 
@@ -72,7 +82,8 @@ async function load(id) {
   attempt = -1;
   retry.onclick = null;
   if (embedded) return page.openElsewhere(lang, /MicroMessenger/i.test(navigator.userAgent));
-  page.mount(pendingHash, request, { ...assets, pair }, pairing, controller);
+  page.mount(consumeLink, pendingHash, request, { ...assets, pair },
+    pairing, controller, phone, detectOpenedInSafari());
   pendingHash = "";
   request = null;
   pairing = null;

@@ -1089,10 +1089,12 @@ test("an invitation gives feedback before either chat download finishes", { time
 
 // Hold just the language module. Its imports cannot report byte progress or
 // be cancelled. Both responses may eventually run, in either order.
-for (const [path, scenario, attempts, first] of [
+for (const [path, scenario, attempts, first, pairing] of [
   ["/", "retry", 2, 1],
   ["/join", "original", 2, 0],
-  ["/pair", "no click", 1, 0],
+  ["/pair", "no click", 1, 0, "scan"],
+  ["/pair", "show a code", 2, 1, "show"],
+  ["/pair", "no code on a phone", 1, 0, "phone"],
   ["/join", "after two errors", 3, 2],
 ]) {
   test(path + " opens once when a slow startup script arrives (" + scenario + ")", { timeout: 30000 }, async t => {
@@ -1115,6 +1117,7 @@ for (const [path, scenario, attempts, first] of [
         received[n].resolve();
         if (await gates[n].promise === 503) return res.writeHead(503).end();
       }
+      if (req.url.startsWith("/v2/ws?")) return res.writeHead(503).end();
       if (!req.url.startsWith("/api/")) return serveRelease(req, res, files);
       calls.push([req.url, await json(req)]);
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -1129,13 +1132,18 @@ for (const [path, scenario, attempts, first] of [
       };
     ` });
     try {
-      await open(390, path === "/join" ? "/join#" + s : path === "/pair" ? "/pair#unused" : "/");
+      const writable = path === "/" || pairing === "phone";
+      if (pairing === "phone") await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+      const link = path === "/join" ? "/join#" + s : pairing === "scan" ? "/pair#unused" : path;
+      await open(pairing === "show" ? 1280 : 390, link);
       await received[0].promise;
       const editor = 'document.getElementById("ime")';
       const hidden = 'document.getElementById("boot-r").hidden';
+      const visible = editor + ".checkVisibility({ visibilityProperty: true })";
       assert.equal(await read("location.hash"), "");
       assert(await read(hidden));
-      if (path === "/") {
+      assert.equal(await read(visible), writable, "the first paint agrees with the eventual destination");
+      if (writable) {
         await tap("#ime");
         await type("first draft");
         await read(editor + '.setSelectionRange(1, 5, "backward")');
@@ -1146,8 +1154,8 @@ for (const [path, scenario, attempts, first] of [
       assert.equal(await read(editor + ".getBoundingClientRect().bottom"), bottom);
       assert.equal(await read('document.getElementById("boot-r").innerText'), shellWords.en.reload);
       assert.equal(await read('document.getElementById("boot-et").innerText'),
-        path === "/" ? "" : shellWords.en.openingLink);
-      if (path !== "/") assert(!await read(editor + ".checkVisibility({ visibilityProperty: true })"));
+        writable ? "" : shellWords.en.openingLink);
+      assert.equal(await read(visible), writable);
       assert.deepEqual(scripts, [script]);
       if (attempts > 1) {
         await tap("#boot-r");
@@ -1184,7 +1192,7 @@ for (const [path, scenario, attempts, first] of [
       assert.equal(cores, 1);
       assert.equal(scripts.length, attempts);
       assert.deepEqual(calls, path === "/join" ? [["/api/v1/join-links/lookup", { lookup_key_b64: lookup }]] : []);
-      if (path === "/") {
+      if (writable) {
         assert.deepEqual(await read(`(box => [box.value, box.selectionStart, box.selectionEnd,
           box.selectionDirection])(${editor})`), ["first draft", 1, 5, "backward"]);
       } else {
