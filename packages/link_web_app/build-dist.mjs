@@ -418,8 +418,8 @@ try {
   const html = layout
     .replace('<script src="/wipe-hash.js">', first)
     .replaceAll('href="/boot.css"', `href="${urls["boot.css"]}"`)
-    .replace('href="/favicon.svg"', `href="${urls["favicon.svg"]}"`)
-    .replace("<!-- composer -->", () => app);
+    .replace("<!-- composer -->", () => app)
+    .replaceAll('"/favicon.svg"', `"${urls["favicon.svg"]}"`);
   const buildHash = shortHash(html);
   console.log(`build_hash=${buildHash}`);
   // The invitation preview has its own title, with the same description and assets.
@@ -427,7 +427,8 @@ try {
   if (!title.test(html) || !/<meta name="description" content="[^"]+">/.test(html)) {
     throw new Error("Missing page title or description in site/index.html");
   }
-  const invitation = html.replace(title, "<title>有人邀你聊天</title>");
+  const invitation = html.replace(title, "<title>有人邀你聊天</title>")
+    .replace(/  <section id="how"[\s\S]*?<\/section>\n/, "");
   for (const [page, contents] of [["index.html", html], ["join.html", invitation]]) {
     const file = path.join(outDir, page);
     fs.writeFileSync(file, contents);

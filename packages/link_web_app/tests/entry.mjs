@@ -20,11 +20,14 @@ const dist = process.env.LINK_WEB_DIST || fileURLToPath(new URL("../dist/", impo
 const file = path => readFileSync(join(dist, path));
 const limit = 300_000;
 
-test("the invitation preview changes just the page title", () => {
+test("the invitation keeps the same chat with its own title and no home guide", () => {
   const home = file("index.html").toString();
   const invite = file("join.html").toString();
   assert.match(home, /<title>monoid\.link<\/title>/);
-  assert.equal(invite, home.replace("<title>monoid.link</title>", "<title>有人邀你聊天</title>"));
+  assert.match(home, /<section id="how"[^>]*hidden/);
+  assert(!invite.includes('id="how"'));
+  const chat = home.replace(/  <section id="how"[\s\S]*?<\/section>\n/, "");
+  assert.equal(invite, chat.replace("<title>monoid.link</title>", "<title>有人邀你聊天</title>"));
 });
 
 test("the published chat core uses the smaller Brotli encoding", () => {
@@ -466,6 +469,7 @@ for (const [page, route, width, retry] of [
       assert.equal(await read('document.getElementById("ime").value'), "K");
       assert(requests.includes(core));
       assert.equal(await read('performance.getEntriesByName("chat-ready").length'), 0);
+      assert(!await read("!!document.querySelector('#how:not([hidden])')"));
     } finally {
       hold.resolve();
     }
@@ -479,6 +483,7 @@ for (const [page, route, width, retry] of [
     await chatReady(read, frame);
     assert.deepEqual(await read('[document.getElementById("ime").value, document.getElementById("send").disabled]'),
       ["K", false]);
+    assert.equal(await read("!!document.querySelector('#how:not([hidden])')"), route === "/");
     const loaded = requests.filter(url => modules.includes(url));
     assert.equal(loaded.length, 1);
     assert(requests.filter(url => url === icon).length <= 1);
@@ -599,6 +604,9 @@ test("the chat starts while a pairing download is pending and retry replaces a b
   try {
     await open(1280, "/pair");
     await chatReady(read, frame);
+    // The address is already "/" but this visit started on /pair.
+    assert.equal(await read("location.pathname"), "/");
+    assert(!await read("!!document.querySelector('#app.front, #how:not([hidden])')"));
     // Neither the dialog nor the encoder needs to wait for the pairing core.
     await prepared.promise;
     assert(downloads.includes(style) && downloads.includes(encoder));
@@ -905,6 +913,7 @@ test("the built invitation waits for a tap, then accepts typing before guest cre
     await chatReady(read, frame);
     assert.equal(await read("location.hash"), "");
     assert.deepEqual(preview, { lookup_key_b64: lookup });
+    assert(!await read("!!document.querySelector('#app.front, #how')"));
     assert.equal(await read("document.querySelector('#offer summary')?.innerText"), "Agree on the API of the billing page");
     assert(await read("document.querySelector('#offer #join-note')?.checkVisibility()"));
     assert.deepEqual(calls, ["POST /api/v1/join-links/lookup"]);

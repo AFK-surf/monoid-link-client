@@ -105,7 +105,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert(await visible("#offer #join-note"));
       const note = await read("document.getElementById('join-note').innerText");
       assert.match(note, /AI/);
-      if (lang === "zh") assert.match(note, /不用注册.*直接回复.*双方和加入的 AI.*普通消息/);
+      if (lang === "zh") assert.match(note, /不用注册.*直接回复.*在这里发的话，双方和加入的 AI 都能看到/);
       assert.equal((await speech("#dialog-body button.primary"))[1], note);
       assert(await read("document.querySelector('#dialog-body button.primary').getBoundingClientRect().bottom <= innerHeight"));
       assert.deepEqual(await commands("EnterByLink"), []);
@@ -332,20 +332,22 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
   });
 
   await t.test("the invitation makes room for Join when text is enlarged", async () => {
-    await mount({ width: 390, lang: "en", joining: true });
-    await run('document.documentElement.style.fontSize = "32px"');
-    await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "Shall we look at the new samples on Friday afternoon?", ai: "Codex" });
-    await run("chat.ready()");
-    const [top, close, bottom, height] = await read(`(() => {
-      const bounds = id => document.getElementById(id).getBoundingClientRect();
-      return [bounds("dialog-title").top, bounds("dialog-close").bottom,
-        document.activeElement.getBoundingClientRect().bottom, innerHeight];
-    })()`);
-    assert(top >= close, "the heading clears the close button");
-    assert(bottom <= height, `Join reaches ${bottom} in a ${height}px viewport`);
-    await tap("#chat-dialog.join button.primary", null, 8, true);
-    assert.deepEqual(await commands("EnterByLink"), [[1]]);
-    assert(await read("document.activeElement === editor"));
+    for (const [width, lang] of [[390, "en"], [375, "en"], [320, "ja"]]) {
+      await mount({ width, lang, joining: true });
+      await run('document.documentElement.style.fontSize = "32px"');
+      await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "Shall we look at the new samples on Friday afternoon?", ai: "Codex" });
+      await run("chat.ready()");
+      const [top, close, bottom, height] = await read(`(() => {
+        const bounds = id => document.getElementById(id).getBoundingClientRect();
+        return [bounds("dialog-title").top, bounds("dialog-close").bottom,
+          document.activeElement.getBoundingClientRect().bottom, innerHeight];
+      })()`);
+      assert(top >= close, "the heading clears the close button");
+      assert(bottom <= height, `${lang} ${width}px: Join reaches ${bottom} in a ${height}px viewport`);
+      await tap("#chat-dialog.join button.primary", null, 8, true);
+      assert.deepEqual(await commands("EnterByLink"), [[1]]);
+      assert(await read("document.activeElement === editor"));
+    }
   });
 
   await t.test("the invitation reads as shown and Enter joins just once", async () => {
@@ -521,7 +523,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
         return [x, y, width, height, invitation === button, caption === button.querySelector("span").firstChild];
       })()`);
       const initial = await rect();
-      assert.equal(await read("editor.placeholder"), "先发一句，邀请里可预览");
+      assert.equal(await read("editor.placeholder"), width < 768 ? "给对方写一句" : "先发一句，对方打开链接就能看到");
       assert.equal(await read("invitation.querySelector('svg').getBoundingClientRect().width > 0"), width >= 768);
       assert.equal(await read("caption.data"), width < 768 ? "邀请对方" : "先邀请对方");
       assert.deepEqual(await speech("#invite"), [await read("caption.data"), "复制链接给对方"]);
@@ -679,6 +681,26 @@ test("writing while joining", { timeout: 60000 }, async t => {
       assert.equal(await read("editor.value"), "On Monday afternoon");
       assert.deepEqual(await commands("EnterByLink"), []);
     }
+  });
+
+  await t.test("Join brings the editor above the keyboard before I type", async () => {
+    await mount({ width: 390, safari: true, joining: true });
+    // Opening /join keeps the editor hidden while the preview is read.
+    await run("editor.blur(); chat.ready()");
+    await open();
+    // A software keyboard can shrink the visible area while the page
+    // keeps its original height. Focusing the editor must allow scrolling.
+    await run('document.querySelector("#app").style.height = "695px"');
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 365, mobile: true, deviceScaleFactor: 3 });
+    await frame();
+    const bottom = () => read("editor.getBoundingClientRect().bottom");
+    assert(await bottom() > 365);
+    await tap("#dialog-body button.primary", null, 8, true);
+    await frame();
+    assert.deepEqual(await editor(), [true, true, "", 0]);
+    const end = await bottom();
+    assert(end <= 365, `editor ends at ${end} with 365px visible`);
+    assert.equal((await commands("EnterByLink")).length, 1);
   });
 
   await t.test("one tap focuses the editor and only confirmed sends cross into the selected room", async () => {
