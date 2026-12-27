@@ -1,7 +1,7 @@
 import { mountMessages, showAgentName, speechBubble } from "./messages.mjs";
 import { chatWords } from "./chat-words.mjs";
 import { trackClicks } from "./confirmation.mjs";
-import { canFold, ended, listText, liveLinks, peerName, putMessage, room, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
+import { canFold, ended, listText, liveLinks, peerName, putMessage, room, roomName, setStatus, updateUnsent, waiting, writable } from "./rooms.mjs";
 
 function element(tag, text, cls) {
   const node = document.createElement(tag);
@@ -168,14 +168,98 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     return [prefix + tail, start + prefix.length, end + prefix.length, direction];
   }
 
+  // The device supplies a full list every time. Until the matching links
+  // have arrived we cannot name the audience or offer this route.
+  function recipient(r) {
+    if (!r.asides?.length || ended(r)) return "";
+    for (const id of r.asides) {
+      const l = r.links.get(id);
+      if (!l?.owner_is_me || l.state !== "Connected" || l.is_app_link || l.visible === false) return "";
+    }
+    return r.asides.length === 1 && r.links.get(r.asides[0]).agent_label || w.myAI;
+  }
+
+  function storeDraft(r, value) {
+    if (r.alone) r.privateDraft = value;
+    else r.draft = value;
+  }
+
+  function restoreDraft(r) {
+    edit(r.alone ? r.privateDraft : r.draft?.[0] ? r.draft : takeDraft(r.id));
+    storeDraft(r, null);
+  }
+
+  const audience = byId("audience");
+  // A phone can dispatch click to the button that moved under the finger.
+  // Remember both the button and the audience visible at the start of the press.
+  let shownTo, press, space;
+  function pressed(button) {
+    const room = state.enter || state.current;
+    return { room, alone: room.alone, button, to: shownTo };
+  }
+  function unchanged(start, button, room, checkAudience) {
+    return start?.button === button && room === start.room && room.alone === start.alone &&
+      (!checkAudience || start.to === shownTo);
+  }
+  root.addEventListener("pointerdown", e => {
+    if (e.isPrimary) press = pressed(e.target.closest("button"));
+  }, true);
+  root.addEventListener("pointercancel", () => { press = null; });
+  // Space activates a focused button on release. Cancel that native click
+  // if the action changed, without intercepting Enter or assistive clicks.
+  const spaceAction = e => e.key === " " && e.target.matches("#send, #audience, .msg-actions button");
+  root.addEventListener("keydown", e => {
+    if (!e.repeat && spaceAction(e)) space = pressed(e.target);
+  });
+  root.addEventListener("keyup", e => {
+    if (e.key !== " ") return;
+    const r = state.enter || state.current;
+    if (spaceAction(e) && !unchanged(space, e.target, r, e.target !== submit || r.alone)) e.preventDefault();
+    space = null;
+  });
+  function samePress(e, room, checkAudience) {
+    // A canceled pointerdown can produce a touch click with zero detail too.
+    if (!e.pointerType && !e.detail) return true;
+    const start = press;
+    press = null;
+    return unchanged(start, e.currentTarget, room, checkAudience);
+  }
+  function stillShown(r) {
+    return shownTo && shownTo.ids === r.asides && shownTo.name === recipient(r);
+  }
+  audience.onpointerdown = e => e.preventDefault();
+  audience.onclick = e => {
+    const r = state.current;
+    if (!samePress(e, r, true)) return;
+    if (state.enter || state.composing || !writable(r) || (!r.alone && !stillShown(r))) return;
+    storeDraft(r, draft());
+    r.alone = !r.alone;
+    restoreDraft(r);
+    draw();
+    composer.focus({ preventScroll: true });
+  };
+
+  function showAudience(r, name, shared) {
+    // A click can fall between a new recipient list and the next paint.
+    if (!name) shownTo = null;
+    else if (shownTo?.ids !== r.asides || shownTo.name !== name) shownTo = { ids: r.asides, name };
+    const caption = name ? (r.alone ? w.private : w.toAI) : w.unavailable;
+    audience.hidden = !writable(r) || (!name && !r.alone);
+    audience.setAttribute("aria-pressed", String(!!r.alone));
+    setText(audience, audience.hidden ? "" : caption);
+    if (r.alone) audience.setAttribute("aria-label", caption + " · " + w.share);
+    else audience.removeAttribute("aria-label");
+    composer.setAttribute("aria-label", r.alone ? caption : shared ? w.sharedMessage : w.message);
+    label(submit, r.alone ? w.send + " · " + caption : w.send);
+  }
+
   // The editor is never re-mounted, not even when the new card gets its id.
   function select(next) {
     const r = state.current;
     if (r !== next) {
       stopActivity();
-      r.draft = draft();
-      edit(next.draft?.[0] ? next.draft : takeDraft(next.id));
-      next.draft = null;
+      storeDraft(r, draft());
+      restoreDraft(next);
       state.current = next;
       cancelCopy();
       tell("");
@@ -186,7 +270,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function input(changed = false) {
-    submit.disabled = !composer.value.trim() || !writable(state.enter || state.current) ||
+    const r = state.enter || state.current;
+    submit.disabled = !composer.value.trim() || !writable(r) || (r.alone && !recipient(r)) ||
       !!state.enter?.error || state.composing || state.clearing;
     if (!sizesItself && composer.clientWidth && (changed || state.width !== composer.clientWidth)) {
       state.width = composer.clientWidth;
@@ -207,7 +292,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const r = state.enter || state.current;
     const text = userText(composer.value.trim());
     if (!text || !writable(r) || state.enter?.error || state.composing || state.clearing || dialog.open || list.open || state.mode === "blocked") return;
-    if (invitation(text)) {
+    if (r.alone && !stillShown(r)) return;
+    if (!r.alone && invitation(text)) {
       composer.value = "";
       input(true);
       preview(text);
@@ -215,12 +301,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }
     const item = { channel_id: r.id || "new-chat", req_id: request(), shown_body: text, at_ms: String(Date.now()),
       state: { t: "Sending", a: [], text: "" }, local: true, can_retry: false, can_discard: false };
+    if (r.alone) item.alone = true;
     if (state.enter) {
       item.state.text = w.sending;
       r.lines.push(composer.value);
     }
     r.unsent.push(item);
-    if (r.id && state.drafts.has(r.id)) edit(takeDraft(r.id));
+    if (!r.alone && r.id && state.drafts.has(r.id)) edit(takeDraft(r.id));
     else composer.value = "";
     input(true);
     if (!state.enter && state.mode === "ready") {
@@ -239,14 +326,17 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   function deliver(r, item) {
     item.channel_id = r.id;
-    if (!writable(r) || !command("SendMessage", r.id, item.req_id, item.shown_body)) failed(item, w.blocked);
+    if (!writable(r) || (item.alone && !recipient(r)) ||
+        !command(item.alone ? "TellMyAi" : "SendMessage", r.id, item.req_id, item.shown_body)) failed(item, w.blocked);
   }
 
-  function pendingAction({ t, a: [id, key] }) {
+  function pendingAction({ t, a: [id, key] }, e) {
     const r = state.current;
     if (state.enter || id !== (r.id || "new-chat") || state.mode === "blocked" || state.clearing) return;
     const item = r.unsent.find(m => m.req_id === key);
     if (!item || !(t === "DiscardPendingSend" && item.can_discard || t === "SendAgain" && item.can_retry)) return;
+    const retryPrivate = t === "SendAgain" && item.alone;
+    if (!samePress(e, r, retryPrivate) || (retryPrivate && !stillShown(r))) return;
     if (!item.local) command(t, r.id, key);
     else if (t === "DiscardPendingSend") r.unsent.splice(r.unsent.indexOf(item), 1);
     else if (writable(r) && state.mode === "ready") {
@@ -431,7 +521,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function showStart(r, mine) {
     const alone = waiting(r);
     byId("chat-foot").classList.toggle("solo", alone);
-    const start = alone && !r.unsent.length && !r.visibleCount && (!state.enter || !!state.from.task);
+    const start = alone && !r.folded && !r.unsent.length && !r.visibleCount && (!state.enter || !!state.from.task);
     sample.hidden = !start;
     pane.hidden = start;
     if (!start) return;
@@ -550,7 +640,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     split.hidden = mobile.matches || !dual;
     if (canSplit) split.setAttribute("aria-pressed", String(r.sides));
     else split.removeAttribute("aria-pressed");
-    setText(split.lastElementChild, canSplit ? (r.sides ? w.hideSides : w.showSides) : w.showBoth);
+    setText(split, canSplit ? (r.sides ? w.hideSides : w.showSides) : w.showBoth);
     const canBrowse = mobile.matches ? r.humans > 0 : dual && !wide.matches;
     if (!canBrowse) state.people?.close();
     showAgents(r, mine, theirs);
@@ -562,13 +652,19 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const coming = [...r.links.values()].find(l => l.owner_is_me && !l.is_app_link && l.visible !== false && l.state === "PendingAdmit");
     showActions(r, open && !state.enter, mine, coming);
     byId("compose").hidden = !open;
-    composer.placeholder = !state.enter && !r.id && !r.unsent.length ? w.draft
-      : waiting(r) ? w.message : w.note;
+    const name = recipient(r);
+    // My AI can join before it offers private replies. Keep the public
+    // editor unchanged while the private option becomes available.
+    const shared = mine.length && !waiting(r);
+    showAudience(r, name, shared);
+    composer.placeholder = r.alone ? w.privateMessage : !state.enter && !r.id && !r.unsent.length ? w.draft
+      : waiting(r) ? w.message : shared ? w.sharedMessage : w.note;
     if (!state.enter) showHelp(r, mine, links.length || coming);
     input();
-    if (!pane.hidden) messages.show({ id: state.enter ? "joining" : r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
+    if (pane.hidden) messages.hide();
+    else messages.show({ id: state.enter ? "joining" : r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
       me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
-      hasAgents: !!links.length,
+      hasAgents: !!links.length, canTell: !!name, status: r.folded ? r.status : null,
       working: signals.size && !disconnected() ? [...theirs, ...mine].filter(l => signals.has(l.link_id))
         .map(link => ({ link, author: agentName(link) })) : [] });
     if (list.open) fillList();
@@ -598,7 +694,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     else invite.setAttribute("aria-description", w.invite);
     const clip = state.clip?.room === r && state.clip.hint != null && state.clip;
     invite.disabled = ai.disabled = !!clip;
-    actions.hidden = !open || !!mine.length;
+    // Do not put an invitation and copy instructions between a private
+    // draft and its audience when the last AI leaves.
+    actions.hidden = !open || !!mine.length || !!r.alone;
     actions.classList.toggle("invited", !!receipt);
     ai.hidden = !!coming;
     const repeat = mobile.matches ? w.aiAgain : w.copyAgain;
@@ -629,7 +727,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       ? w.peerWarning.replace("{}", () => peerName(r, w)) : r.doubt?.order ? w.orderWarning : "";
     // The invitation is made before the first send. Dropping a failed send does not change its preview.
     const preview = waiting(r) ? r.task : "";
-    const guide = !hasAgents && waiting(r) && (r.unsent.length || r.visibleCount)
+    const guide = !r.alone && !hasAgents && waiting(r) && (r.unsent.length || r.visibleCount)
       ? r.words?.copied ? w.pasteShort : r.words || preview ? "" : w.later : "";
     const text = ended(r) ? r.channel.over.text || w.ended : r.undone?.text || (r.out && w.outOfReach) || warning
       || (waiting(r) && r.linkError) || (reconnecting && w.reconnecting) || (away && w.away)
@@ -742,7 +840,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (rows.matches(":active")) return;
     if (state.removed && rows.firstChild !== state.removed) rows.prepend(state.removed);
     const all = [...state.rooms.values()].filter(r => r.channel);
-    const when = r => Number(r.unsent.at(-1)?.at_ms || r.lastVisible?.sent_at_ms || 0) || Infinity;
+    const when = r => Number(r.unsent.findLast(m => !m.alone)?.at_ms || r.lastVisible?.sent_at_ms || 0) || Infinity;
     all.sort((a, b) => Number(ended(a)) - Number(ended(b)) || when(b) - when(a));
     for (const [i, r] of all.entries()) {
       if (!r.row) {
@@ -752,7 +850,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         r.row.append(element("span"), dot, activityDot(), element("small"));
       }
       const name = roomName(r, w);
-      const last = r.unsent.at(-1)?.shown_body || listText(r.lastVisible);
+      const last = r.unsent.findLast(m => !m.alone)?.shown_body || listText(r.lastVisible);
       const hint = ended(r) ? r.channel.over.text || w.ended : last !== name ? last : "";
       r.row.toggleAttribute("aria-current", state.current === r);
       r.row.setAttribute("aria-label", name);
@@ -792,6 +890,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     byId("dialog-close").disabled = false;
     if (state.enter) {
       if (state.enter.before) {
+        state.enter.selected = false;
         if (state.composing) composer.blur();
         const saved = recover(state.enter);
         if (saved[0]) state.drafts.set(state.from.channel_id, saved);
@@ -904,7 +1003,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!current()) return;
     dialog.className = "";
     setText(byId("dialog-title"), state.devicePage ? w.devicesUpdate : w.pairUpdate);
-    const dirty = r => r.draft?.[0] || r.unsent.length;
+    const dirty = r => r.draft?.[0] || r.privateDraft?.[0] || r.unsent.length;
     const unsent = occupied() || state.drafts.size || dirty(state.fresh) || [...state.rooms.values()].some(dirty);
     if (state.devicePage) {
       const refresh = () => { if (current()) location.reload(); };
@@ -1006,7 +1105,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   function hasOptions(r) {
     if (!r.channel) return false;
-    if (r.channel.may_remove || r.channel.may_leave || (mobile.matches && r.humans) || r.folded) return true;
+    if (r.channel.may_remove || r.channel.may_leave || (mobile.matches && r.humans) || r.folded || r.status) return true;
     for (const link of r.links.values()) if (memberVisible(r, link)) return true;
     // For a read-only chat, folding may be all that's left. Don't scan its
     // history again on every draw while the keyboard or activity changes.
@@ -1060,14 +1159,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }
     const people = buttons.length;
     if (mobile.matches && r.humans) {
-      const show = button(w.showBoth, () => {
+      const show = byId("people-action").content.querySelector("button").cloneNode(true);
+      show.append(w.showBoth, menuIcon());
+      show.onclick = () => {
         // Replace the menu in the same history entry so Back returns to the chat.
         closePanel();
         showPeople();
-      }, "next");
-      show.id = "show-people";
-      show.prepend(split.querySelector("svg").cloneNode(true));
-      show.append(menuIcon());
+      };
       buttons.push(show);
     }
     if (r.folded || canFold(r)) {
@@ -1274,6 +1372,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     closePanel();
     list.close();
     messages.clear();
+    press = space = shownTo = null;
     state.rooms.clear();
     state.drafts.clear();
     state.devices = null;
@@ -1419,16 +1518,23 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   // Selection and the first writable snapshot can arrive in either order.
   function joined(target) {
     if (!target?.channel) return;
+    // Finish the invitation’s public text before swapping in a private draft.
+    if (target.alone && state.composing) return;
     if (!writable(target)) return joinFailed(target.channel.over?.text || w.bad, true);
     const r = state.enter;
-    state.current.draft = r.before;
+    storeDraft(state.current, r.before);
     r.before = null;
     state.current = target;
-    if (target.draft?.[0]) {
-      if (composer.value || state.composing) state.drafts.set(target.id, target.draft);
-      else edit(target.draft);
+    if (target.alone) {
+      if (composer.value) state.drafts.set(target.id, draft());
+      restoreDraft(target);
+    } else {
+      if (target.draft?.[0]) {
+        if (composer.value || state.composing) state.drafts.set(target.id, target.draft);
+        else edit(target.draft);
+      }
+      target.draft = null;
     }
-    target.draft = null;
     closePanel();
     for (const item of r.unsent) {
       target.unsent.push(item);
@@ -1504,6 +1610,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         break;
       }
       case "RoomTask": get(x).task = y; break;
+      case "StatusSaid":
+        if (state.rooms.has(x)) setStatus(state.rooms.get(x), y);
+        break;
       case "HydrateMessage": {
         const r = get(x.channel_id);
         const prev = previous ?? x.previous;
@@ -1527,6 +1636,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         if (state.mode !== "ready") state.into = x;
         else selected(x);
         break;
+      case "TakesAsides": {
+        const r = get(x);
+        // Replaying the same set must not interrupt a deliberate send.
+        if (r.asides?.length !== y.length || y.some(id => !r.asides.includes(id))) r.asides = y;
+        break;
+      }
       case "ChatHere": presence(get(x), y, z); break;
       // Pion decides which rooms have activity, including after a replay.
       case "DesktopActivity":
@@ -1727,6 +1842,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     state.composing = false;
     // Replacing the value during composition would commit the phonetic input.
     if (state.enter?.error && state.enter.lines.length) edit(recover(state.enter));
+    if (state.enter?.selected) joined(state.rooms.get(state.from.channel_id));
     input(true);
   });
   composer.onkeydown = e => {
@@ -1744,6 +1860,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }
   };
   composer.onpaste = e => {
+    if ((state.enter || state.current).alone) return;
     const text = e.clipboardData?.getData("text/plain").trim();
     if (!text || !invitation(text)) return;
     e.preventDefault();
@@ -1753,7 +1870,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   invite.onpointerdown = ai.onpointerdown = e => {
     if (!mobile.matches && e.button === 0 && document.activeElement === composer) e.preventDefault();
   };
-  submit.onclick = compose;
+  submit.onclick = e => {
+    const r = state.enter || state.current;
+    if (samePress(e, r, r.alone)) compose();
+  };
   invite.onclick = () => want(false);
   ai.onclick = () => want(true);
   split.onclick = () => {

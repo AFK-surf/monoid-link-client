@@ -381,6 +381,35 @@ test("only the current scan enters pairing after its code is available", async t
   assert.deepEqual(await commands(), [{ t: "PairScan", a: ["second"] }]);
 });
 
+test("a missing pairing core protects a private draft when the shared editor is empty", async t => {
+  const { open, read, tap, type, frame } = await browser(t);
+  await open(1280);
+  await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); })`);
+  await read(`say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready();
+    say("TakesAsides", "a", ["L"]);
+    say("HydrateLink", {channel_id: "a", link_id: "L", owner_is_me: true,
+      state: "Connected", agent_label: "Claude", label: "我的 AI"});`);
+  await tap("#audience");
+  await tap("#ime");
+  await type("A private draft");
+  await read('document.getElementById("ime").setSelectionRange(2, 8, "backward")');
+  await tap("#audience");
+  const editor = () => read("document.getElementById('ime').value");
+  assert.equal(await editor(), "");
+  await read('chat.beginPair({ t: "PairShow", a: [] }, true)');
+  await frame();
+  assert.equal(await read("location.pathname"), "/");
+  assert.match(await read("sheet.innerText"), /没发/);
+  assert.equal(await read("document.activeElement.textContent"), "取消");
+  await tap("#dialog-body button");
+  assert.equal(await read("sheet.open"), false);
+  assert.equal(await editor(), "");
+  await tap("#audience");
+  assert.deepEqual(await read(`((e) => [e.value, e.selectionStart, e.selectionEnd, e.selectionDirection])(
+    document.getElementById("ime"))`), ["A private draft", 2, 8, "backward"]);
+  assert.deepEqual(await read('sent.filter(c => c.t.startsWith("Pair") || c.t === "TellMyAi" || c.t === "SendMessage")'), []);
+});
+
 test("a missing pairing core cannot replace the page while an outgoing message is pending", async t => {
   const { open, read, tap, type, frame } = await browser(t);
   await open(1280);
