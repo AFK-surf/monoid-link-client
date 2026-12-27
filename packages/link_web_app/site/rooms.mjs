@@ -1,3 +1,5 @@
+import { replyPreview } from "./markdown.mjs";
+
 // Presentation data only. The device owns the history, delivery and membership.
 export function room(id = "") {
   return {
@@ -102,10 +104,19 @@ export function peerName(r, w) {
   return r.channel?.peer_display_name || r.channel?.people?.find(p => !p.me && p.here)?.name || w.peer;
 }
 
+// Corrected rows arrive as new objects. Reopening the list or changing an
+// online dot should not parse unchanged replies again.
+const previews = new WeakMap();
+export function listText(m) {
+  if (!m?.agent || !said(m) || !m.shown_body) return m?.shown_body;
+  if (!previews.has(m)) previews.set(m, replyPreview(m.shown_body));
+  return previews.get(m);
+}
+
 export function roomName(r, w) {
   const peer = peerName(r, w);
   if (peer !== w.peer) return peer;
-  return r.task || r.firstSaid?.shown_body || r.unsent[0]?.shown_body || (waiting(r) ? w.newChat : peer);
+  return r.task || listText(r.firstSaid) || r.unsent[0]?.shown_body || (waiting(r) ? w.newChat : peer);
 }
 
 export function liveLinks(r) {
