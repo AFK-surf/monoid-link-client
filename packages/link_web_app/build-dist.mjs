@@ -43,6 +43,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import zlib from "node:zlib";
+import { checkPairCalls } from "./pair-calls.mjs";
 import { locales } from "./site/locale.mjs";
 import { shellWords } from "./site/shell-words.mjs";
 import { chatWords } from "./site/chat-words.mjs";
@@ -285,11 +286,9 @@ try {
   function splitPair(named, flags) {
     const list = path.join(here, "pair-functions.txt");
     const names = fs.readFileSync(list, "utf8");
-    const symbols = execFileSync(wasmOpt, [named, ...WASM_FEATURES, "-q", "--print-function-map"], { encoding: "utf8" });
-    const available = new Set(symbols.trim().split("\n").map(line => line.slice(line.indexOf(":") + 1)));
-    for (const name of names.trim().split(/\r?\n/)) {
-      if (!available.delete(name)) throw new Error("Missing or repeated pairing function: " + name);
-    }
+    const report = execFileSync(wasmOpt, [named, ...WASM_FEATURES, "-q", "--print-function-map", "--print-call-graph"],
+      { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    checkPairCalls(report, names, fs.readFileSync(path.join(here, "pair-callers.txt"), "utf8"));
 
     // Both halves share the same memory and function table. Give their
     // imports and exports matching names so a different build cannot link.

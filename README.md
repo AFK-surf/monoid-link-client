@@ -44,6 +44,8 @@ The chat core runs on its own. Only showing or scanning a code loads the matchin
 
 For a release, omit `--skip-cli` so the builder downloads and checks the installers' binaries. The Worker serves the resulting `packages/link_web_app/dist` directory. The first script removes the invitation fragment before fetching the core and the localized module. A draft can be typed before WebAssembly finishes loading. The standalone page needs no separate Invar checkout or browser host. To roll back, redeploy the complete earlier build or rebuild its original commit. The previous page can read the existing encrypted store.
 
+The build checks every direct call from the chat core into the second module against `packages/link_web_app/pair-callers.txt`. It reads the optimized call graph just before splitting, while both functions still have names. For each change shown by the build, check that the caller can reach that function only after the second module is installed. Then update the reviewed pairs, one `caller -> callee` per line. This check covers direct calls only. The browser tests still need to exercise startup and ordinary chats without the second module.
+
 ## CI Platform Coverage
 
 `.github/workflows/ci.yml` runs on `ubuntu-latest` with no repository secrets and executes:
