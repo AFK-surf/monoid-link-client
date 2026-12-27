@@ -35,7 +35,7 @@ function invitation(text) {
 }
 
 export function mountChat({ root, composer, lang, send, loadPair, copy: writeClipboard, armClipboardPromise, cancelCopies,
-  assets = {}, joining = false, safari = false }) {
+  assets = {}, joining = false, safari = false, privateComposer = false }) {
   const w = chatWords(lang);
   const byId = id => root.querySelector("#" + id);
   const mobile = matchMedia("(max-width: 767px)");
@@ -232,7 +232,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   audience.onpointerdown = e => e.preventDefault();
   audience.onclick = e => {
     const r = state.current;
-    if (!samePress(e, r, true)) return;
+    if (!privateComposer || !samePress(e, r, true)) return;
     if (state.enter || state.composing || !writable(r) || (!r.alone && !stillShown(r))) return;
     storeDraft(r, draft());
     r.alone = !r.alone;
@@ -246,7 +246,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!name) shownTo = null;
     else if (shownTo?.ids !== r.asides || shownTo.name !== name) shownTo = { ids: r.asides, name };
     const caption = name ? (r.alone ? w.private : w.toAI) : w.unavailable;
-    audience.hidden = !writable(r) || (!name && !r.alone);
+    // The web editor stays shared. Synced private messages and their retries still need the recipient list.
+    audience.hidden = !privateComposer || !writable(r) || (!name && !r.alone);
     audience.setAttribute("aria-pressed", String(!!r.alone));
     setText(audience, audience.hidden ? "" : caption);
     if (r.alone) audience.setAttribute("aria-label", caption + " · " + w.share);

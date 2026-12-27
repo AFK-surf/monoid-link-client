@@ -16,7 +16,7 @@ export function channel(channel_id, peer_user_id = "") {
 }
 
 // Each group starts with a clean browser profile and has its own time limit.
-export async function chat(t) {
+export async function chat(t, { privateComposer } = {}) {
   const { open, back, read, frame, tap, key, type, cdp } = await browser(t);
   const enter = () => key("Enter", 13);
   const network = offline => cdp("Network.emulateNetworkConditions", {
@@ -52,6 +52,7 @@ export async function chat(t) {
         ? [place, "WordsOf", "L", "instructions", "20000"] : [place, "LinkOf", place, link, "20000"] });
       window.chat = mountChat({
         root: document.querySelector("#app"), composer: editor, lang: ${JSON.stringify(lang)}, joining: ${joining}, safari: ${safari},
+        privateComposer: ${privateComposer},
         send: cmd => { sent.push(cmd); if (/^(Words|Link)For$/.test(cmd.t)) gives(cmd); return true; },
         copy: async text => { window.activeCopy = navigator.userActivation.isActive; copied.push(text); return true; },
       });
