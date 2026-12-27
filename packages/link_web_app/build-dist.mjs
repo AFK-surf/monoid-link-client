@@ -352,6 +352,13 @@ try {
       { stdio: "inherit" });
   }
   bundle("boot.css", "boot.css");
+  // Use the very same words as the button to reserve its wrapped height.
+  // The head script selects the page language before the first paint.
+  const labels = key => locales.map(lang =>
+    'html[lang="' + shellWords[lang].htmlLang + '"] #chat-foot{--pair-label:' +
+    JSON.stringify(chatWords(lang)[key]) + '}').join("");
+  fs.appendFileSync(path.join(stageDir, "boot.css"),
+    labels("fromPhone") + "@media(pointer:coarse){" + labels("fromComputer") + "}");
   bundle("pair.css", "pair.css");
   bundle("devices.mjs", "devices.mjs", "esm");
   bundle("devices.css", "devices.css");

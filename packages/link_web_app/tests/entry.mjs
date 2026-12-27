@@ -266,6 +266,58 @@ async function chatReady(read, frame) {
   await frame();
 }
 
+test("the first tap stays in the editor when the buttons arrive under the finger", { timeout: 30000 }, async t => {
+  const html = file("index.html").toString();
+  const files = new Set(assets(html));
+  let cut, rest;
+  const { open, read, tap, type, frame, cdp, navigation } = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (files.has(req.url)) return serveRelease(req, res, files);
+    if (req.url !== "/") return res.writeHead(404).end();
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.write(html.slice(0, cut));
+    await rest.promise;
+    res.end(html.slice(cut));
+  });
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "ja" });
+  const rect = 'document.getElementById("ime").getBoundingClientRect().toJSON()';
+  // A partial footer leaves both buttons out. Even the complete footer has
+  // an empty shortcut until its label arrives and wraps at twice the size.
+  for (const [width, size, before] of [[390, 16, '<button id="send"'], [320, 32, "</footer>"]]) {
+    cut = html.indexOf(before);
+    assert(cut > html.indexOf("</textarea>"));
+    rest = Promise.withResolvers();
+    await open(width, "/blank");
+    try {
+      const moved = navigation("Page.frameNavigated");
+      await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+      await moved;
+      await read(`new Promise(resolve => {
+        function check() {
+          if (document.getElementById("ime") && [...document.styleSheets].some(s => s.href?.endsWith("/boot.css"))) resolve();
+          else requestAnimationFrame(check);
+        }
+        check();
+      })`);
+      await read(`document.documentElement.style.fontSize = "${size}px"`);
+      const first = await read(rect);
+      await tap("#ime", async () => {
+        rest.resolve();
+        await chatReady(read, frame);
+        // The hint can grow upwards, but the field stays above the same button.
+        assert.equal((await read(rect)).bottom, first.bottom);
+      }, undefined, true);
+      await type("K");
+      assert.equal(await read("document.activeElement.id"), "ime");
+      assert.equal(await read("document.getElementById('ime').value"), "K");
+      assert.deepEqual(await read(rect), first);
+    } finally {
+      rest.resolve();
+    }
+  }
+});
+
 for (const [page, route, width, retry] of [
   ["index.html", "/", 390], ["join.html", "/join", 1280], ["index.html", "/", 390, true],
 ]) {
