@@ -76,7 +76,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   label(byId("more"), w.more);
   label(byId("dialog-close"), w.close);
   label(byId("list-close"), w.close);
-  title.querySelector("i").setAttribute("aria-label", w.online);
+  title.querySelector("i").setAttribute("aria-hidden", "true");
 
   function activityDot() {
     const dot = element("i", "", "activity");
@@ -671,16 +671,19 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         let line = node.children[index];
         if (!line) {
           line = element("span", "", "agent");
-          const dot = element("i", "", "online");
-          dot.setAttribute("role", "img");
-          dot.setAttribute("aria-label", w.recentlyActive);
-          line.append(dot, element("bdi"));
+          line.setAttribute("role", "group");
+          const name = element("bdi");
+          name.setAttribute("aria-hidden", "true");
+          line.append(name);
           node.append(line);
         }
         const now = disconnected() ? null : r.aiNow.get(link.link_id);
-        showAgentName(line.lastElementChild, agentName(link), link);
+        const owner = agentName(link);
+        showAgentName(line.firstElementChild, owner, link);
         line.classList.toggle("arriving", state.arrival === link.link_id);
-        line.firstElementChild.hidden = now !== "Listens" && now !== "Works";
+        line.setAttribute("aria-label", owner);
+        if (now === "Listens" || now === "Works") line.setAttribute("aria-description", w.recentlyActive);
+        else line.removeAttribute("aria-description");
       });
     }
     agents.hidden = !mine.length && !theirs.length;
@@ -722,6 +725,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     title.hidden = !state.enter && (!r.id || waiting(r) || (canSplit && r.sides && !!links.length));
     setText(title.firstElementChild, peer);
     title.querySelector("i").hidden = !on;
+    if (on) title.setAttribute("aria-description", w.online);
+    else title.removeAttribute("aria-description");
     const coming = [...r.links.values()].find(l => l.owner_is_me && !l.is_app_link && l.visible !== false && l.state === "PendingAdmit");
     showActions(r, open && !state.enter, mine, coming);
     byId("compose").hidden = !open;
