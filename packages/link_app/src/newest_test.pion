@@ -1,0 +1,172 @@
+// Whether there is a newer one of this app: when the server is asked, and what they are told of it.
+
+/// A core of the release 7, that somebody looks at, and what it says of newer ones.
+fn release_core(w : World, server : String, jobs : Channel[StoreJob], told : Array[String], at~ : String = "/newest") -> Core {
+  let place = Place::{ ..place_at(server, ""), release: if at == "" { None } else { Some(Release::{ build: 7, newest_at: at }) } }
+  let core = Core::new(w, place, Channel::new(0), jobs, fn(all : ImmArray[link_model::Ev]) -> Unit {
+    for ev in all { if ev is link_model::Ev::NewerApp(version) { told.push(version) } }
+  }, fn(_a : Aside) -> Unit { () })
+  core.looked_at = true
+  core
+}
+
+fn quiet_page(core : Core) -> link_web_runtime::WebPage {
+  let page = link_web_runtime::WebPage::start(core.host(), fn(_ev : link_model::Ev) -> Unit { () })
+  core.todo.clear()
+  page
+}
+
+/// It is time to ask, and it does what comes of it as long as `goes` says so.
+fn Core::asks_now(self : Core, s : Scope, page : link_web_runtime::WebPage, goes : () -> Bool) -> Unit {
+  self.newer.due = Some(0L)
+  self.rings(s, page)
+  while goes() { match self.heard.recv_timeout(10000L) { Ok(Some(h)) => self.turns(s, page, h); _ => panic("nothing came") } }
+}
+
+/// Till that is answered, or it is known that nobody will.
+fn Core::asks_and_hears(self : Core, s : Scope, page : link_web_runtime::WebPage) -> Unit {
+  self.asks_now(s, page, fn() -> Bool { self.newer.out is Some(_) })
+}
+
+fn next_job(jobs : Channel[StoreJob]) -> String {
+  match jobs.try_recv() { Ok(Some(StoreJob::Newest(build, version))) => "\{build} \{version}"; Ok(Some(_)) => "something else"; _ => "" }
+}
+
+test "only what can be a version is taken for one" {
+  for one in [
+    ("{\"build\":8,\"version\":\"0.2.0\"}", Some((8, "0.2.0"))), ("{\"version\":\"1.0.0-beta.2\",\"build\":2147483647,\"more\":[1]}", Some((2147483647, "1.0.0-beta.2"))),
+    ("{\"build\":0,\"version\":\"0.2.0\"}", None), ("{\"build\":-8,\"version\":\"0.2.0\"}", None), ("{\"build\":2147483648,\"version\":\"0.2.0\"}", None),
+    ("{\"build\":\"8\",\"version\":\"0.2.0\"}", None), ("{\"build\":8}", None), ("{\"build\":8,\"version\":\"\"}", None), ("{\"build\":8,\"version\":2}", None),
+    ("{\"build\":8,\"version\":\"0.2.0 press here\"}", None), ("{\"build\":8,\"version\":\"0.2.0\\n\"}", None), ("{\"build\":8,\"version\":\"０\"}", None),
+    ("{\"build\":8,\"version\":\"0.2.0.0.0.0.0.0.0.0.0\"}", None), ("[8]", None), ("<!doctype html>", None), ("", None),
+  ] { debug_assert(newest_of(one.0) == one.1, one.0) }
+}
+
+test "a newer app is told of once, and kept, and one that is taken back is none" (w : World) {
+  with_server(w, fn(s : Scope, server : String, seen : Channel[String]) -> Unit {
+    let jobs : Channel[StoreJob] = Channel::new(0)
+    let told : Array[String] = []
+    let core = release_core(w, server, jobs, told)
+    let page = quiet_page(core)
+    core.asks_and_hears(s, page)
+    debug_assert(next_of(seen) == "1 GET /newest" && told == ["0.2.0"] && next_job(jobs) == "8 0.2.0", "told, and kept")
+    core.asks_and_hears(s, page)
+    debug_assert(told.length() == 1 && next_job(jobs) == "", "they know it")
+    // It is what was kept, or another one was put in its place.
+    core.hears(page, Heard::Newest(7, "0.1.1"))
+    core.turn(s, page)
+    debug_assert(told == ["0.2.0", ""], "this one is the newest")
+    core.ends()
+  })
+}
+
+test "the server is asked while somebody looks, and again half a day after it answered" (w : World) {
+  with_server(w, fn(s : Scope, server : String, seen : Channel[String]) -> Unit {
+    let core = release_core(w, server, Channel::new(0), [])
+    let page = quiet_page(core)
+    let looks = fn(on : Bool) -> Bool {
+      core.hears(page, Heard::LookedAt(on))
+      core.newer.due is Some(_)
+    }
+    let from = ticks()
+    debug_assert(looks(true), "they came to it")
+    debug_assert(core.newer.due is Some(at) && at >= from + newest_waits_ms && core.next_ms() is Some(next) && next <= at, "it is not the first thing that is asked")
+    debug_assert(!looks(false), "they are gone again")
+    core.hears(page, Heard::Woke)
+    debug_assert(core.newer.due is None, "nobody is there to be told")
+    let _ = looks(true)
+    core.rings(s, page)
+    debug_assert(core.newer.due is Some(_) && core.newer.out is None, "not yet")
+    core.newer.due = None
+    core.hears(page, Heard::Woke)
+    debug_assert(core.newer.due is Some(_), "there is a network again, and they are still there")
+    core.asks_and_hears(s, page)
+    debug_assert(next_of(seen) == "1 GET /newest" && core.newer.due is None && !looks(true), "it was answered just now")
+    let now = clock_now_ms(w)
+    for one in [(now - newest_holds_ms + 60000L, false), (now - newest_holds_ms, true), (now + 60000L, true)] {
+      core.newer.said_ms = Some(one.0)
+      debug_assert(looks(true) == one.1, "\{now - one.0} ms ago")
+    }
+    core.ends()
+  })
+}
+
+test "what was not answered is asked again, and a refusal is an answer" (w : World) {
+  with_server(w, fn(s : Scope, server : String, seen : Channel[String]) -> Unit {
+    let told : Array[String] = []
+    let known = fn(core : Core) -> Bool {
+      core.wonders()
+      core.newer.due is None
+    }
+    let refused = release_core(w, server, Channel::new(0), told, at="/newest/refused")
+    let page = quiet_page(refused)
+    refused.asks_and_hears(s, page)
+    debug_assert(next_of(seen) == "1 GET /newest/refused" && known(refused) && told.length() == 0, "it has none to tell of")
+    refused.ends()
+
+    let lfd = tcp_listen(w, "127.0.0.1", 0)
+    let nobody = "http://127.0.0.1:\{tcp_local_port(w, lfd)}"
+    tcp_close(w, lfd)
+    let alone = release_core(w, nobody, Channel::new(0), told)
+    let page = quiet_page(alone)
+    alone.asks_and_hears(s, page)
+    debug_assert(!known(alone), "nobody was there")
+    alone.ends()
+
+    let hangs = release_core(w, server, Channel::new(0), told, at="/silent")
+    let page = quiet_page(hangs)
+    let mut last : Option[Int] = None
+    for n in ["the first", "another one in its place"] {
+      hangs.asks_now(s, page, fn() -> Bool {
+        for id in hangs.wires.keys() { if hangs.wires.get(id) is Some(wire) && wire.out.is_up() { return false } }
+        true
+      })
+      debug_assert(next_of(seen).ends_with(" GET /silent"), n)
+      debug_assert(hangs.newer.out is Some(_) && hangs.newer.out != last && hangs.http.in_flight() == 1 && !known(hangs), n + " is out, and no other")
+      last = hangs.newer.out
+    }
+    hangs.ends()
+    debug_assert(told.length() == 0, "and nothing was told of any")
+  })
+}
+
+test "an app that the system has from a store asks nobody" (w : World) {
+  let told : Array[String] = []
+  let core = release_core(w, "http://127.0.0.1:9", Channel::new(0), told, at="")
+  let page = core.page()
+  core.hears(page, Heard::LookedAt(true))
+  debug_assert(core.newer.due is None, "it is never due")
+  core.asks_newest()
+  core.hears(page, Heard::Newest(8, "0.2.0"))
+  core.shows()
+  debug_assert(core.newer.out is None && told.length() == 0, "nor does it say anything")
+}
+
+test "an app knows of a newer one as it starts, whether or not it can open its chats" (w : World) {
+  in_new_dir(w, fn(dir : String) -> Unit {
+    with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "open", "as on a first visit")
+      app.ask(link_model::Cmd::SetDisplayName("Lin"))
+      debug_assert(next_of(tells) == "name Lin", "now there is something to open")
+    })
+    let jobs : Channel[StoreJob] = Channel::new(0)
+    for one in [StoreJob::Newest(9, "0.3.0"), StoreJob::Newest(8, "0.2.0")] { let _ = jobs.send(one) }
+    jobs.close()
+    keep_files(w, Channel::new(0), dir, KeyIn::File, jobs)
+    debug_assert(kept_newest(Disk::of(w, dir)) == Some((8, "0.2.0")), "the last one")
+    for one in [(7, KeyIn::File, ["newer 0.2.0", "name Lin", "open"]), (7, KeyIn::Locked, ["newer 0.2.0", "locked"]), (8, KeyIn::File, ["name Lin", "open"]), (9, KeyIn::File, ["name Lin", "open"])] {
+      let release = Some(Release::{ build: one.0, newest_at: "/newest" })
+      with_app(w, dir, one.1, release=release, fn(_app : App, tells : Channel[String]) -> Unit {
+        for want in one.2 {
+          let got = next_of(tells)
+          debug_assert(got == want, "release \{one.0}: \{got}")
+        }
+      })
+    }
+    // Somebody else's words in its place, or half of them, are none.
+    for text in ["{\"build\":9,", "", "newest"] {
+      fine((Disk::of(w, dir).write)(newest_file, text.to_bytes()), "written")
+      debug_assert(kept_newest(Disk::of(w, dir)) is None, text)
+    }
+  })
+}
