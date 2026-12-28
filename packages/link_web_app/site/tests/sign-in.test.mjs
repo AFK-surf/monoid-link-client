@@ -664,7 +664,7 @@ for (const [width, touch] of [[390, true], [1240, false]]) {
     assert(await leaving());
     await pause();
     await press(".choices .danger");
-    assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+    assert.deepEqual(await commands("ClearLocalChats"), [[false, false]]);
   });
 }
 
@@ -710,6 +710,30 @@ test("a keyboard or a short viewport requires an explicit review, preserving the
   await tap(yes);
   assert.deepEqual(await commands("PairYes"), [["004 005"]]);
   assert.equal(await read("editor.value"), "unsent");
+});
+
+test("an incoming request for the chats kept here survives the removal notice", async t => {
+  const { mount, resume, emit, read, run, tap, visible } = await chat(t);
+  await mount({ width: 390 });
+  await emit("SignIn", "In", "", false);
+  await resume();
+  await run(`sent.length = 0;
+    chat.receive({ t: "RemovedHere", a: ["Computer"] });
+    chat.receive({ t: "HydrateChannel", a: [${JSON.stringify(channel("kept", "peer"))}] });
+    chat.receive({ t: "SignIn", a: ["In", "", false] });
+    chat.receive({ t: "Pair", a: ["Rung", "003 456", true] })`);
+  await waitFor(read, "#chat-list #ring > button");
+  assert(await visible("#rooms #removed-here"));
+  assert(!await visible("#chat-dialog"));
+  await tap("#chat-list #ring > button");
+  const yes = "#chat-dialog .pair-answers button:nth-child(2)";
+  await waitFor(read, yes + ":enabled");
+  assert.equal(await read('document.querySelector("#pair-check strong").textContent'), "003 456");
+  assert.deepEqual(await read('sent.filter(c => c.t !== "ChatUp")'), []);
+  await tap(yes);
+  assert.deepEqual(await read('sent.filter(c => c.t !== "ChatUp")'), [
+    { t: "StartAnew", a: [] }, { t: "PairYes", a: ["003 456"] },
+  ]);
 });
 
 test("a request waits behind Me and stays reachable from the room list", async t => {
@@ -1047,7 +1071,7 @@ test("the last confirmed account controls clearing and the sign-out warning, eve
     assert((await detail()).endsWith(leaving));
   }
   await run('document.querySelector(".choices .danger").click()');
-  assert.deepEqual(await commands("ClearLocalChats"), [[false]]);
+  assert.deepEqual(await commands("ClearLocalChats"), [[false, true]]);
 });
 
 test("clearing keeps the core's Out and resets the previous transfer and departure", async t => {
