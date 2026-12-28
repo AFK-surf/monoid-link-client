@@ -285,15 +285,29 @@ fn ao_error(st : Int) -> String {
   "{\"code\":\"" + (if st == 404 { "not_found" } else if st == 409 { "conflict" } else { "error" }) + "\"}"
 }
 
-/// The answers with the one of `path` changed (`""`: there is none).
-fn ao_put(answers : String, path : String, to : String) -> String {
-  let next : Array[(String, json::Json)] = []
-  match json::parse(answers).unwrap_or(json::Json::null()).as_obj() {
-    Some(all) => { for e in all.entries() { if e.0 != path { next.push(e) } } }
-    None => ()
+// Keep each response as the exact bytes sent over HTTP. Serializing the
+// whole table on every change and parsing it on every GET costs much more
+// than serving one path. A test can keep a snapshot across later writes.
+struct AoAnswers {
+  rows : ImmArray[(String, String)]
+}
+
+fn AoAnswers::get(self : AoAnswers, path : String) -> Option[String] {
+  // Overrides in 'more' come after the default replies.
+  let mut i = self.rows.length()
+  while i > 0 {
+    i -= 1
+    if self.rows[i].0 == path { return Some(self.rows[i].1) }
   }
-  if to != "" { next.push((path, json::Json::str(to))) }
-  json_stringify_or_empty(json::Json::obj(next))
+  None
+}
+
+/// The answers with the one of 'path' changed ("" removes it).
+fn ao_put(answers : AoAnswers, path : String, to : String) -> AoAnswers {
+  let next : Array[(String, String)] = []
+  for row in answers.rows { if row.0 != path { next.push(row) } }
+  if to != "" { next.push((path, to)) }
+  AoAnswers::{ rows: next.to_imm() }
 }
 
 fn ao_with(j : json::Json, key : String, v : json::Json) -> json::Json {
@@ -308,9 +322,9 @@ fn ao_with(j : json::Json, key : String, v : json::Json) -> json::Json {
 
 /// What the relay does with a change of a list: one entry a request, for the epoch after this one, and one link withdrawn
 /// with it. Whoever is out gets no answers any more. Returns the status and the answers from then on.
-fn ao_take(answers : String, path : String, body : String, me : String) -> (Int, String) {
+fn ao_take(answers : AoAnswers, path : String, body : String, me : String) -> (Int, AoAnswers) {
   let has = fn(p : String) -> json::Json {
-    json::parse(json::parse(answers).unwrap_or(json::Json::null()).get_str(p).unwrap_or("")).unwrap_or(json::Json::null())
+    json::parse(answers.get(p).unwrap_or("")).unwrap_or(json::Json::null())
   }
   let room = path.slice(0, "/api/v1/channels/".length() + 36)
   let (info, list, links, said) = (has(room), has(room + "/roster"), has("/api/v1/links"), json::parse(body).unwrap_or(json::Json::null()))
@@ -370,9 +384,8 @@ fn ao_foe(who : AoPerson, says : Option[Bytes]) -> AoFoe {
   AoFoe::{ uid: who.uid, did: who.did, root: b64url_encode(who.root), sk_sign: b64url_encode(who.sk_sign), says: b64url_encode(says.unwrap_or(Bytes::new(0))) }
 }
 
-fn ao_foe_admits(answers : String, room : String, foe : AoFoe, n : Int) -> String {
-  let all = json::parse(answers).unwrap_or(json::Json::null())
-  let has = fn(p : String) -> json::Json { json::parse(all.get_str(p).unwrap_or("")).unwrap_or(json::Json::null()) }
+fn ao_foe_admits(answers : AoAnswers, room : String, foe : AoFoe, n : Int) -> AoAnswers {
+  let has = fn(p : String) -> json::Json { json::parse(answers.get(p).unwrap_or("")).unwrap_or(json::Json::null()) }
   let (info, list) = (has(room), has(room + "/roster"))
   let mut here = false
   for m in info.get_array("members_meta").unwrap_or([]) { if m.get_str("user_id").unwrap_or("") == foe.uid { here = true } }
@@ -401,9 +414,9 @@ fn ao_foe_admits(answers : String, room : String, foe : AoFoe, n : Int) -> Strin
 }
 
 /// What the relay does with an AI let in: once, by an entry for the epoch after this one.
-fn ao_take_admission(answers : String, path : String, body : String) -> (Int, String) {
+fn ao_take_admission(answers : AoAnswers, path : String, body : String) -> (Int, AoAnswers) {
   let has = fn(p : String) -> json::Json {
-    json::parse(json::parse(answers).unwrap_or(json::Json::null()).get_str(p).unwrap_or("")).unwrap_or(json::Json::null())
+    json::parse(answers.get(p).unwrap_or("")).unwrap_or(json::Json::null())
   }
   let room = path.slice(0, "/api/v1/channels/".length() + 36)
   let lid = path.slice(room.length() + 7, path.length() - 6)
@@ -440,13 +453,12 @@ fn ao_take_admission(answers : String, path : String, body : String) -> (Int, St
 
 /// What the relay does with a message, and the code or the place in the chat it answers with. As the service: first it
 /// looks for the message by its id and key; then the key must be the one of now; then it must say which was last.
-fn ao_take_message(answers : String, room : String, body : String) -> (Int, String, String) {
-  let all = json::parse(answers).unwrap_or(json::Json::null())
-  let info = json::parse(all.get_str(room).unwrap_or("")).unwrap_or(json::Json::null())
+fn ao_take_message(answers : AoAnswers, room : String, body : String) -> (Int, String, AoAnswers) {
+  let info = json::parse(answers.get(room).unwrap_or("")).unwrap_or(json::Json::null())
   let m = json::parse(body).unwrap_or(json::Json::null())
   let next = info.get_i64("next_seq").unwrap_or(1L)
   // (one it has already, by its id under the same key: the same again is taken, another refused)
-  let had = json::parse(all.get_str(room + "/taken").unwrap_or("{}")).unwrap_or(json::Json::null())
+  let had = json::parse(answers.get(room + "/taken").unwrap_or("{}")).unwrap_or(json::Json::null())
   let by = m.get_str("sender_tag").unwrap_or("") + "/" + m.get_str("client_msg_id").unwrap_or("")
   match had.get_str(by) {
     Some(kept) => return if kept.ends_with("/" + m.get_str("ct_b64").unwrap_or("")) {
@@ -468,7 +480,7 @@ fn ao_take_message(answers : String, room : String, body : String) -> (Int, Stri
   out = ao_put(out, room + "/taken", json_stringify_or_empty(ao_with(had, by, json::Json::str(next.to_string() + "/" + m.get_str("ct_b64").unwrap_or("")))))
   for after in 0..<next.to_int() {
     let at = room + "/envelopes?after_seq=" + after.to_string()
-    let tail = json::parse(all.get_str(at).unwrap_or("")).unwrap_or(json::Json::null()).get_array("tail").unwrap_or([])
+    let tail = json::parse(answers.get(at).unwrap_or("")).unwrap_or(json::Json::null()).get_array("tail").unwrap_or([])
     tail.push(kept)
     out = ao_put(out, at, page(tail))
   }
@@ -552,16 +564,8 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
   let cfg = RelayConfig::{ base_url: url, session_token: "tok-test-session", home_dir: home, root_home_dir: "" }
   let seen = AoSeen::{ msgs: [], links: [], friends: [], notices: [], removals: [], posts: [], overs: [], undone: [], people: [], doubts: [], doubted: [], not_read: [] }
   let sent : Mutex[String] = Mutex::new("")
-  let table : Array[(String, json::Json)] = []
-  for r in replies {
-    table.push((r.0, json::Json::str(r.1)))
-  }
-  let answers : Mutex[String] = Mutex::new(json_stringify_or_empty(json::Json::obj(table)))
-  let once : Array[(String, json::Json)] = []
-  for r in first {
-    once.push((r.0, json::Json::str(r.1)))
-  }
-  let answers_first : Mutex[String] = Mutex::new(json_stringify_or_empty(json::Json::obj(once)))
+  let answers = Mutex::new(AoAnswers::{ rows: replies.to_imm() })
+  let answers_first = Mutex::new(AoAnswers::{ rows: first.to_imm() })
   let posted : Mutex[String] = Mutex::new("")
   let changes = AtomicInt::new(0)
   let net_off = AtomicInt::new(0)
@@ -612,7 +616,7 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
           continue
         }
         if target == "/cut-links" {
-          answers_first.update(fn(_old : String) -> String { "{\"/api/v1/links\":\"{}\"}" })
+          answers_first.update(fn(_old : AoAnswers) -> AoAnswers { AoAnswers::{ rows: [("/api/v1/links", "{}")] } })
           mock_http_reply(w, cfd, 200, "{}")
           tcp_close(w, cfd)
           continue
@@ -651,7 +655,7 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
             st = 404
           }
           if str_ends_with_ascii(path, "/admit") {
-            answers.update(fn(old : String) -> String {
+            answers.update(fn(old : AoAnswers) -> AoAnswers {
               let (taken, next) = ao_take_admission(old, path, body)
               st = taken
               next
@@ -664,7 +668,7 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
             if how > 0 {
               st = how
             } else {
-              answers.update(fn(old : String) -> String {
+              answers.update(fn(old : AoAnswers) -> AoAnswers {
                 let (taken, next) = ao_take(old, path, body, my_uid)
                 st = taken
                 match foe {
@@ -676,7 +680,7 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
             }
           }
           if str_ends_with_ascii(path, "/envelopes") {
-            answers.update(fn(old : String) -> String {
+            answers.update(fn(old : AoAnswers) -> AoAnswers {
               let room = path.slice(0, path.length() - 10)
               // An ordinary signed message reaches this room just before the caller's CAS.
               let before = if ahead is Some(q) && q.try_recv() is Ok(Some(msg)) {
@@ -696,23 +700,10 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
           }
           if st != 0 && fate != 1 { mock_http_reply(w, cfd, st, if said.length() > 0 { said } else if st == 200 { "{\"ok\":true}" } else { ao_error(st) }) }
         } else {
-          let mut kept = ""
-          answers.with_lock(fn(v : String) -> Unit { kept = v })
-          let mut out = json::parse(kept).unwrap_or(json::Json::null()).get_str(path).unwrap_or("")
-          answers_first.update(fn(old : String) -> String {
-            let left = json::parse(old).unwrap_or(json::Json::null())
-            match left.get_str(path) {
-              Some(o) => {
-                out = o
-                let rest : Array[(String, json::Json)] = []
-                match left.as_obj() {
-                  Some(all) => {
-                    for e in all.entries() { if e.0 != path { rest.push(e) } }
-                  }
-                  None => ()
-                }
-                json_stringify_or_empty(json::Json::obj(rest))
-              }
+          let mut out = answers.with_lock(fn(v : AoAnswers) -> String { v.get(path).unwrap_or("") })
+          answers_first.update(fn(old : AoAnswers) -> AoAnswers {
+            match old.get(path) {
+              Some(o) => { out = o; ao_put(old, path, "") }
               None => old
             }
           })
@@ -735,7 +726,7 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
     }
     match doing {
       Some(act) => {
-        answers.update(fn(old : String) -> String {
+        answers.update(fn(old : AoAnswers) -> AoAnswers {
           let mut now = old
           for f in failing {
             let at = str_index_of_byte(f, 61)
