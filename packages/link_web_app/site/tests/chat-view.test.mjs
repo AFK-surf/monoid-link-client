@@ -642,7 +642,7 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
         const { top, bottom, width, height } = field.getBoundingClientRect();
         const line = box("#ime").top + parseFloat(getComputedStyle(editor).paddingTop);
         const first = box(".msg-center .msg-words");
-        samples.push({ bottom, width, height, inset: line - top, radius: getComputedStyle(field).borderRadius,
+        samples.push({ bottom, width, height, inset: line - top, radius: getComputedStyle(field.firstElementChild, "::before").borderRadius,
           x: first.left, y: first.top, pane: box("#messages").height,
           ai: box("#copy-ai").height, invite: box("#invite").height });
       };
@@ -764,14 +764,16 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
     assert.deepEqual(await selection(), before);
     const frames = await join();
     assert.equal(await read("editor.placeholder"), "补充一句，双方都能看到");
-    assert(frames.every(r => r.bottom === 792 && r.radius === "20px" && r.inset === 10));
+    // A capsule at one line. With sides to ease into, its corners are a quarter longer.
+    const shaped = r => r.radius === (r.height < 60 ? "20px" : "25px");
+    assert(frames.every(r => r.bottom === 792 && shaped(r) && r.inset === 10));
     assert(frames.every((r, i) => !i || r.height >= frames[i - 1].height));
     assert(frames.some(r => r.height > 40 && r.height < 74));
     assert.deepEqual([frames.at(-1).height, frames.at(-1).width], [74, 620]);
     assert.deepEqual(await selection(), before);
     const close = await track({ t: "HydrateLink", a: [{ channel_id: "old", link_id: "L", owner_is_me: true,
       state: "Connected", agent_label: "Codex" }] });
-    assert(close.every(r => r.bottom === 792 && r.radius === "20px" && r.inset === 10));
+    assert(close.every(r => r.bottom === 792 && shaped(r) && r.inset === 10));
     assert(close.every((r, i) => !i || r.height <= close[i - 1].height));
     assert(close.some(r => r.height > 40 && r.height < 74));
     assert.equal(close.at(-1).height, 40);
@@ -781,6 +783,20 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
     assert.equal((await commands("SendMessage")).length, 1);
   });
 
+  await t.test("the field stays under the button that lies in it", async () => {
+    for (const width of [768, 1280]) {
+      await firstMessage(width);
+      await join();
+      const inside = await read(`(() => {
+        const [a, b] = ["#copy-ai", "#compose"].map(s => document.querySelector(s).getBoundingClientRect());
+        return a.top > b.top && a.bottom < b.bottom && a.left > b.left && a.right < b.right;
+      })()`);
+      assert(inside, `at ${width} the button is elsewhere`);
+      await tap("#copy-ai");
+      assert.deepEqual(await read("copied"), ["instructions"]);
+    }
+  });
+
   await t.test("reduced motion, the six-line draft and the phone keep their own sizes", async () => {
     await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     await firstMessage(1280);
@@ -788,7 +804,7 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
     assert(frames.slice(1).every(r => r.height === 74 && r.width === 620));
     await type("one\ntwo\nthree\nfour\nfive\nsix\nseven");
     assert.deepEqual(await read("[document.querySelector('#compose').getBoundingClientRect().height, " +
-      "getComputedStyle(document.querySelector('#compose')).borderRadius]"), [174, "20px"]);
+      "getComputedStyle(document.querySelector('#compose > span'), '::before').borderRadius]"), [174, "25px"]);
     await firstMessage(1000);
     await cdp("Emulation.setDeviceMetricsOverride", { width: 1000, height: 540, mobile: false, deviceScaleFactor: 1 });
     await frame();
