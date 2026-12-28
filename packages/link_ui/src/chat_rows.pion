@@ -6,6 +6,7 @@ import "mobile_tokens"
 import "mobile_ui"
 import "motion"
 import "signals"
+import "text"
 import "ui"
 import "view"
 
@@ -87,28 +88,40 @@ fn mobile_estimator(date : (Int64, Int)) -> (model::SaidRow, Double) -> Double {
       return above + clock + note.line() * scale + mobile_tokens::sp_4 + lines * (body.line() + mobile_tokens::md_line_gap) * scale
     }
     let letter = body.size() * scale / 2.0
-    let room = ((width - 2.0 * mobile_tokens::sp_4) * person_share).min(500.0) - 26.0
+    let room = person_text_width((width - 2.0 * mobile_tokens::sp_4) * person_share)
     let (lines, fallback) = estimated_lines(r.m.body, room, letter)
-    above + clock + (if r.m.alone { 21.0 } else { 0.0 }) + lines * body.line() * scale + 27.0 + (if fallback { wide } else { 0.0 })
+    above + clock + (if r.m.alone { 21.0 } else { 0.0 }) + person_height(lines * body.line() * scale) + (if fallback { wide } else { 0.0 })
   }
 }
 
 /// A message, or what happened, where it stands under the last. `fresh`: it comes in; `brief`: there is more to it than is
 /// shown yet.
-fn mobile_said_row(parent : view::View, goes : Goes, page : Page, flow : LinkFlow, selected : (Int64) -> Bool, r : model::SaidRow, fresh : Bool, when : () -> String, brief : () -> Bool, on_link : (String) -> Unit) -> Unit {
+fn mobile_said_row(parent : view::View, goes : Goes, page : Page, flow : LinkFlow, selected : (Int64) -> Bool, r : model::SaidRow, fresh : Bool, current : () -> model::SaidRow, brief : () -> Bool, on_link : (String) -> Unit) -> Unit {
   let ai = is_ai_message(r.m)
   let above = mobile_space_before(r)
-  if r.tells_time {
-    let _ = mobile_ui::Label(parent, text=when, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, tabular=true, centered=true, lines=mobile_ui::Lines::One)
+  // As the old first line fills in, the scroll and the bubble move together.
+  let current = if r.by_link {
+    let first = as_cause(parent, current, goes=Some(goes))
+    fn() { first.get() }
+  } else { current }
+  let when = fn() { page.said_when(current().m) }
+  let clock = fn(at : view::View) {
+    let label = mobile_ui::Label(at, text=when, style=mobile_tokens::TextStyle::Footnote, ink=mobile_ui::Ink::Secondary, tabular=true, centered=true, lines=mobile_ui::Lines::One)
       .fills_across(view::Live::Is(true))
       .shrink(view::Live::Is(0.0))
       .margin(view::Live::Is((0.0, above, 0.0, words_apart)))
+    if !r.tells_time { let _ = label.alpha(.By(comes_after_it(label, turn_out_ms, turn_in_ms))) }
   }
+  if r.by_link {
+    parent.switch_by(fn() { current().tells_time }, fn(at, show) { if show { clock(at) } }, contents=true)
+  } else if r.tells_time { clock(parent) }
   let above = if r.tells_time { 0.0 } else { above }
   let happened = r.m.row != 0L || r.m.speaker_role == model::SpeakerRole::SystemNote
   let mine = r.m.speaker_role == model::SpeakerRole::MyHuman || r.m.speaker_role == model::SpeakerRole::MyAgent
   let alone = signals::untracked(fn() { model::nobody_else_yet(page.now(), r.m.channel_id) })
   let _ = parent.box(fn(row : view::View) -> Unit {
+    // When the time arrives with the full message, make room above it.
+    if r.by_link { goes.moves(row, GoesAs::Row) }
     let _ = row.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, above, 0.0, 0.0)))
     // (it comes up with all that is over it. What stood under the last goes out first; what I say in a chat that goes on has
     // nothing to wait for)
@@ -125,10 +138,9 @@ fn mobile_said_row(parent : view::View, goes : Goes, page : Page, flow : LinkFlo
       let _ = line
         .fills_across(view::Live::Is(true))
         .shrink(view::Live::Is(0.0))
-        .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=said_beside(r.m.speaker(), if is_slow() { model::say_sending(lang()) } else { when() }), selected?=if ai { None } else { Some(selected(page.key_of(r.m))) })) }))
+        .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=said_beside(current().m.speaker(), if is_slow() { model::say_sending(lang()) } else { when() }), selected?=if ai { None } else { Some(selected(page.key_of(current().m))) })) }))
       if ai { return mobile_ai_says(line, flow, r, on_link) }
-      let key = page.key_of(r.m)
-      mobile_comment(line, page, on_link, r, mine, is_slow, brief, fn() { selected(key) })
+      mobile_comment(line, page, on_link, r, mine, is_slow, current, brief, fn() { selected(page.key_of(current().m)) })
     })
     if mine && (alone || model::is_unsent(r.m)) {
       let key = page.row_key(r)
@@ -200,9 +212,39 @@ fn mobile_under(parent : view::View, page : Page, now : UnderNow, key : Int64, t
   })
 }
 
+/// Balance the three preview lines at the full width. Both opening them and
+/// filling in the rest of the message resize the same frame. Give the scroll
+/// its final destination even before the bubble grows to its full height.
+fn unfolding_words(frame : view::View, at : view::View, col : view::View, limit : () -> Double,
+  words : () -> String, lines : () -> mobile_ui::Lines,
+  show : (view::View, String, Option[Array[text::Run]], () -> mobile_ui::Lines) -> Unit) -> Unit {
+  let body = mobile_tokens::TextStyle::Body
+  let look = side_look(false, body.size(), body.weight(), body.line(), true, false, 0, true)
+  let now = resizing_frame(at, fn() { (words(), lines()) }, across=frame)
+  let content = at.memo(fn() { let text = now().0; (text, message_runs(text)) })
+  let full = at.memo(fn() {
+    let width = person_text_width(limit())
+    let scale = mobile_tokens::type_scale()
+    let (text, runs) = content()
+    match runs {
+      Some(parts) => ui::host_runs_measure(parts, look(), view::runs_plain, width, scale)
+      None => ui::host_words_measure(text, look(), width, scale)
+    }
+  })
+  let _ = at.width(.By(fn() { Some(full().0) }))
+  let _ = col.min_height(.By(fn() { if now().1 is mobile_ui::Lines::Wrap { Some(person_height(full().1)) } else { None } }))
+  at.switch_by(content, fn(v, body) {
+    show(v, body.0, body.1, fn() { now().1 })
+  }, contents=true)
+}
+
+fn message_runs(words : String) -> Option[Array[text::Run]] {
+  if words.contains("://") { Some(message_links([text::span(words)], 0L)) } else { None }
+}
+
 /// One body for spoken messages in the conversation and in the sheet. The
 /// 82% limit is relative to the local column, which is narrower on a sheet.
-fn mobile_person(parent : view::View, words : () -> String, mine : Bool, lines : () -> mobile_ui::Lines, alone~ : Bool = false, message? : (Page, String, (String) -> Unit)) -> view::View {
+fn mobile_person(parent : view::View, words : () -> String, mine : Bool, lines : () -> mobile_ui::Lines, alone~ : Bool = false, message? : (Page, (String) -> Unit), opening~ : Bool = false) -> view::View {
   let limit = fn() {
     let width = match parent.laid_size_told() {
       Some(size) if size.0 > 0.0 => size.0
@@ -210,43 +252,49 @@ fn mobile_person(parent : view::View, words : () -> String, mine : Bool, lines :
     }
     width * person_share
   }
-  person_bubble(parent, mine, limit, alone~, fn(b : view::View) {
+  person_bubble(parent, mine, limit, alone~, opening~, fn(b : view::View) {
     let body = mobile_tokens::TextStyle::Body
-    let label = fn(at : view::View) {
-      let _ = mobile_ui::Label(at, text=words, style=body,
+    let label = fn(at : view::View, text : () -> String, lines : () -> mobile_ui::Lines) {
+      let _ = mobile_ui::Label(at, text~, style=body,
         ink_by=fn() { person_ink(b, mine, alone~) }, lines_by=lines, balance=true)
     }
-    guard message is Some((page, text, open)) else { return label(b) }
-    mobile_message(b, page, text, fn(at) {
-      if !text.contains("://") { return label(at) }
-      let _ = message_text(at, text, open, mine, false, alone~, fn() {
-        let n = match lines() { mobile_ui::Lines::Max(count) => count; _ => 0 }
-        (side_look(false, body.size(), body.weight(), body.line(), true, false, n, true))()
+    guard message is Some((page, open)) else { return label(b, words, lines) }
+    let show = fn(at : view::View, text : String, runs : Option[Array[text::Run]], lines : () -> mobile_ui::Lines) {
+      mobile_message(at, page, text, fn(at) {
+        guard runs is Some(parts) else { return label(at, fn() { text }, lines) }
+        let _ = message_text(at, text, open, mine, false, alone~, runs=parts, fn() {
+          let n = match lines() { mobile_ui::Lines::Max(count) => count; _ => 0 }
+          (side_look(false, body.size(), body.weight(), body.line(), true, false, n, true))()
+        })
       })
-    })
+    }
+    if opening {
+      let _ = b.box(fn(at) { unfolding_words(b, at, parent, limit, words, lines, show) })
+    } else {
+      let text = signals::untracked(words)
+      show(b, text, message_runs(text), lines)
+    }
   })
-}
-
-fn mobile_bubble(parent : view::View, words : String, mine : Bool, slow : () -> Bool, lines~ : mobile_ui::Lines = mobile_ui::Lines::Wrap, lines_by? : () -> mobile_ui::Lines, alone~ : Bool = false, message? : (Page, String, (String) -> Unit)) -> view::View {
-  let seen = motion::eases_to(parent, fn() { !slow() }, ms=turn_in_ms)
-  let _ = parent.alpha(view::Live::By(fn() { 0.5 + 0.5 * seen() }))
-  mobile_person(parent, fn() { words }, mine, lines_by.unwrap_or(fn() { lines }), alone~, message?=message)
 }
 
 fn mobile_chosen(v : view::View) -> Int64 {
   mobile_tokens::palette(mobile_tokens::PaletteHue::Blue, mobile_tokens::PaletteStep::S4, mobile_tokens::is_dark(v))
 }
 
-fn mobile_comment(line : view::View, page : Page, on_link : (String) -> Unit, r : model::SaidRow, mine : Bool, slow : () -> Bool, brief : () -> Bool, picked : () -> Bool) -> Unit {
+fn mobile_comment(line : view::View, page : Page, on_link : (String) -> Unit, r : model::SaidRow, mine : Bool, slow : () -> Bool, current : () -> model::SaidRow, brief : () -> Bool, picked : () -> Bool) -> Unit {
   let _ = line.corners(all_round(mobile_tokens::r_l)).ground(view::Live::By(fn() { if picked() { mobile_chosen(line) } else { 0L } }))
     .ground_drawn(view::Live::Is(view::GroundShape::{ dx: 0.0, dy: -2.0, dw: 0.0, dh: 4.0, corners: Some((24.0, 24.0, 24.0, 24.0)) }))
     .padding(view::Live::Is((mobile_tokens::sp_4, 0.0, mobile_tokens::sp_4, 0.0)))
   let _ = line.box(fn(col : view::View) {
     let _ = col.fills_across(view::Live::Is(true))
     if r.m.alone { aside_caption(col, false) }
-    let _ = mobile_bubble(col, r.m.shown(), mine, slow, alone=r.m.alone, message=(page, r.m.shown(), on_link), lines_by=fn() {
-      if r.by_link && brief() { mobile_ui::Lines::Max(3) } else { mobile_ui::Lines::Wrap }
-    })
+    if mine {
+      let seen = motion::eases_to(col, fn() { !slow() }, ms=turn_in_ms)
+      let _ = col.alpha(view::Live::By(fn() { 0.5 + 0.5 * seen() }))
+    }
+    let lines = fn() { if r.by_link && brief() { mobile_ui::Lines::Max(3) } else { mobile_ui::Lines::Wrap } }
+    let _ = mobile_person(col, fn() { current().m.shown() }, mine, lines,
+      alone=r.m.alone, message=(page, on_link), opening=r.by_link)
   })
 }
 
