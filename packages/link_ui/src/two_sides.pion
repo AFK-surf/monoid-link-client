@@ -487,17 +487,23 @@ fn is_ai_message(m : model::ChatMessage) -> Bool {
   m.row == 0L && (m.speaker_role == model::SpeakerRole::MyAgent || m.speaker_role == model::SpeakerRole::PeerAgent)
 }
 
+/// Revealing a record on desktop does not turn it into a reply. On the
+/// phone these lines still participate exactly as ordinary messages.
+fn chat_speech(m : model::ChatMessage, desk : Bool) -> Bool {
+  if desk { m.note == model::ChatNote::Said } else { m.note.has_body() }
+}
+
 /// A report replaces only the public replies it covers. After it, keep
 /// the last reply before a person speaks or a private message arrives.
 /// Looking ahead stops at the next speaker in this chat. The scans do not overlap.
-fn fold_reply(lines : Array[model::ChatMessage], i : Int, status : Option[model::ChatStatus]) -> Bool {
+fn fold_reply(lines : Array[model::ChatMessage], i : Int, status : Option[model::ChatStatus], desk~ : Bool = false) -> Bool {
   let m = lines[i]
-  if m.alone || !is_ai_message(m) || m.note != model::ChatNote::Said { return false }
+  if m.alone || !is_ai_message(m) || !chat_speech(m, desk) { return false }
   if status is Some(s) && (s.up_to == 0L || m.seq <= s.up_to) { return true }
   let mut j = i + 1
   while j < lines.length() {
     let next = lines[j]
-    if next.channel_id == m.channel_id && next.row == 0L && next.note == model::ChatNote::Said {
+    if next.channel_id == m.channel_id && next.row == 0L && chat_speech(next, desk) {
       return !next.alone && is_ai_message(next)
     }
     j += 1
@@ -505,10 +511,10 @@ fn fold_reply(lines : Array[model::ChatMessage], i : Int, status : Option[model:
   false
 }
 
-fn hidden_replies(lines : Array[model::ChatMessage], channel_id : String, status : Option[model::ChatStatus], first_only~ : Bool = false) -> Int {
+fn hidden_replies(lines : Array[model::ChatMessage], channel_id : String, status : Option[model::ChatStatus], first_only~ : Bool = false, desk~ : Bool = false) -> Int {
   let mut count = 0
   for i, m in lines {
-    if m.channel_id == channel_id && fold_reply(lines, i, status) {
+    if m.channel_id == channel_id && fold_reply(lines, i, status, desk~) {
       if first_only { return 1 }
       count += 1
     }
@@ -516,20 +522,20 @@ fn hidden_replies(lines : Array[model::ChatMessage], channel_id : String, status
   count
 }
 
-fn folds_away(cur : model::UiSnapshot, channel_id : String) -> Int {
-  hidden_replies(cur.messages, channel_id, room_status(cur, channel_id))
+fn folds_away(cur : model::UiSnapshot, channel_id : String, desk~ : Bool = false) -> Int {
+  hidden_replies(cur.messages, channel_id, room_status(cur, channel_id), desk~)
 }
 
 /// A report can arrive with a private reply, or without any visible message.
 /// Questions already have a place in the full conversation.
-fn can_fold(cur : model::UiSnapshot, channel_id : String) -> Bool {
+fn can_fold(cur : model::UiSnapshot, channel_id : String, desk~ : Bool = false) -> Bool {
   let status = room_status(cur, channel_id)
   if status is Some(s) && (s.done.length() > 0 || s.open.length() > 0) { return true }
-  hidden_replies(cur.messages, channel_id, status, first_only=true) > 0
+  hidden_replies(cur.messages, channel_id, status, first_only=true, desk~) > 0
 }
 
-fn fold_action(cur : model::UiSnapshot, id : String, folded : Bool) -> String {
-  let n = folds_away(cur, id)
+fn fold_action(cur : model::UiSnapshot, id : String, folded : Bool, desk~ : Bool = false) -> String {
+  let n = folds_away(cur, id, desk~)
   if n > 0 { return if folded { model::say_unfold(lang(), n) } else { model::say_fold_ais(lang()) } }
   if folded {
     tr("收起 AI 进度", "收起 AI 進度", "Hide AI progress", "AI の進捗を隠す", "AI 진행 상황 숨기기")
@@ -545,15 +551,15 @@ let status_row_from : Int64 = -1099511627776L
 /// reply moves them into the transcript, just above the reply.
 let question_key : Int64 = status_row_from + 1L
 
-fn before_reply(rows : Array[model::ChatMessage], cur : model::UiSnapshot, id : String, include_tail~ : Bool = false) -> Unit {
+fn before_reply(rows : Array[model::ChatMessage], cur : model::UiSnapshot, id : String, include_tail~ : Bool = false, desk~ : Bool = false) -> Unit {
   guard room_status(cur, id) is Some(question) && question.waiting.length() > 0 else { return () }
   let row = model::ChatMessage::{ ..status_row(id, question), row: question_key }
-  place_question(rows, row, include_tail)
+  place_question(rows, row, include_tail, desk~)
 }
 
-fn place_question(rows : Array[model::ChatMessage], row : model::ChatMessage, include_tail : Bool) -> Unit {
+fn place_question(rows : Array[model::ChatMessage], row : model::ChatMessage, include_tail : Bool, desk~ : Bool = false) -> Unit {
   for i, m in rows {
-    if m.seq > row.seq && m.row == 0L && m.speaker_role == model::SpeakerRole::MyHuman && m.note == model::ChatNote::Said {
+    if m.seq > row.seq && m.row == 0L && m.speaker_role == model::SpeakerRole::MyHuman && chat_speech(m, desk) {
       rows.insert(i, row)
       return ()
     }
@@ -570,25 +576,31 @@ fn status_row(channel_id : String, s : model::ChatStatus) -> model::ChatMessage 
 
 /// Keep the final reply in each exchange the report doesn't cover.
 /// A folded status belongs after the last message it covers.
-fn shown_messages(cur : model::UiSnapshot, channel_id : String, folded : Bool) -> Array[model::ChatMessage] {
-  let all = model::room_messages(cur, channel_id)
+fn shown_messages(cur : model::UiSnapshot, channel_id : String, folded : Bool, desk~ : Bool = false, show_activity~ : Bool = false) -> Array[model::ChatMessage] {
+  // Decide whether a link preview still belongs here from the complete history.
+  let rows = model::room_messages(cur, channel_id)
+  let all = if desk && !show_activity {
+    let visible : Array[model::ChatMessage] = []
+    for m in rows { if m.note != model::ChatNote::ComputerActivity { visible.push(m) } }
+    visible
+  } else { rows }
   if !folded {
-    before_reply(all, cur, channel_id)
+    before_reply(all, cur, channel_id, desk~)
     return all
   }
   let out : Array[model::ChatMessage] = []
   let stands = room_status(cur, channel_id)
   // Showing progress on its own must not take away the join and leave notices.
-  if hidden_replies(all, channel_id, stands, first_only=true) == 0 {
+  if hidden_replies(all, channel_id, stands, first_only=true, desk~) == 0 {
     if stands is Some(s) {
       let row = status_row(channel_id, s)
-      if s.waiting.length() > 0 { place_question(all, row, true) } else { all.push(row) }
+      if s.waiting.length() > 0 { place_question(all, row, true, desk~) } else { all.push(row) }
     }
     return all
   }
   let mut told = false
   for i, m in all {
-    if fold_reply(all, i, stands) { continue }
+    if fold_reply(all, i, stands, desk~) { continue }
     if m.note is model::ChatNote::AiIn(_, _) || m.note is model::ChatNote::AiLeft(_, _) { continue }
     match stands {
       Some(s) if !told && s.up_to > 0L && m.seq > s.up_to => {
@@ -1150,9 +1162,9 @@ fn room_asks(cur : model::UiSnapshot, channel_id : String) -> Bool {
 }
 
 /// What a chat's row says under what it is for: what waits for me, else how it stands, else who said what last.
-fn row_line(cur : model::UiSnapshot, channel_id : String, links~ : Option[LinkFlow] = None) -> String {
+fn row_line(cur : model::UiSnapshot, channel_id : String, links~ : Option[LinkFlow] = None, desk~ : Bool = false, at_ms? : Int64) -> String {
   let said_before = fn(all : Array[model::ChatMessage], at : Int) -> Bool {
-    for i in 0..<at { if all[i].row == 0L && !all[i].alone && all[i].note == model::ChatNote::Said { return true } }
+    for i in 0..<at { if all[i].row == 0L && !all[i].alone && chat_speech(all[i], desk) { return true } }
     false
   }
   let over = model::room_over(cur, channel_id).words()
@@ -1167,8 +1179,8 @@ fn row_line(cur : model::UiSnapshot, channel_id : String, links~ : Option[LinkFl
   if cur.unsent.length() == 0 && model::find_channel(cur, channel_id) is Some(ch) && !is_nameless(ch) {
     for i = cur.messages.length() - 1; i >= 0; i = i - 1 {
       let m = cur.messages[i]
-      if m.channel_id != channel_id || m.row != 0L { continue }
-      if m.note == model::ChatNote::Said {
+      if m.channel_id != channel_id || m.row != 0L || (desk && m.note == model::ChatNote::ComputerActivity) { continue }
+      if m.note.has_body() {
         if m.alone { return aside_preview() }
         let words = plain_line(m.shown())
         let who = model::ChatMessage::{ ..m, who: m.who.among(ch.people) }.speaker()
@@ -1178,14 +1190,14 @@ fn row_line(cur : model::UiSnapshot, channel_id : String, links~ : Option[LinkFl
     }
   }
   let all = model::room_messages(cur, channel_id)
-  let latest = model::room_latest_ms(cur, channel_id)
+  let latest = match at_ms { Some(at) => at; None => preview_latest(cur, channel_id, desk) }
   let mut i = all.length() - 1
   while i >= 0 {
     let m = all[i]
     // (one of mine that is not sent stands last in the chat, and may be old news here)
-    if m.row == 0L && !(model::is_unsent(m) && m.sent_at_ms < latest) {
+    if m.row == 0L && !(desk && m.note == model::ChatNote::ComputerActivity) && !(model::is_unsent(m) && m.sent_at_ms < latest) {
       if m.alone { return aside_preview() }
-      let words = if m.note == model::ChatNote::Said { plain_line(m.shown()) } else { m.shown() }
+      let words = if m.note.has_body() { plain_line(m.shown()) } else { m.shown() }
       // (the first thing said is what a chat with nobody known in it is called)
       if words != "" && model::find_channel(cur, channel_id) is Some(ch) && is_nameless(ch) && !said_before(all, i) { break }
       if words != "" {
