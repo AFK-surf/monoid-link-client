@@ -888,13 +888,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function canRecall(r, link) {
     return state.mode === "ready" && !state.clearing && r === state.current && !disconnected() && writable(r) &&
       link?.owner_is_me && !link.is_app_link && link.visible !== false && link.state === "Connected" &&
-      r.aiNow.get(link.link_id) === "Away" && (!link.number || !!link.call_back);
+      r.aiNow.get(link.link_id) === "Away" && !!link.call_back;
   }
 
   async function recall(r, id) {
     const current = r.links.get(id);
     if (!canRecall(r, current)) return;
-    if (!current.number) return want(true);
     const ok = await copy(current.call_back);
     if (ok !== null && state.mode === "ready" && r === state.current) tell(ok ? w.recallCopied : w.copyFailed);
   }
