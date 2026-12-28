@@ -37,11 +37,11 @@ export function siteWords(lang) {
     copyPrompt: tr("复制指令", "複製指令", "Copy prompt", "指示をコピー", "지침 복사"),
     // What a person really pastes, cut short (`say_copy_ai_prompt` of link_model).
     prompt: tr(
-      "直接运行这条命令，进我的 monoid.link 聊天，问到你的就回，直到我说停：",
-      "直接執行這條命令，進我的 monoid.link 聊天，問到你的就回，直到我說停：",
-      "Run this command to join my monoid.link chat, answer when you're asked, and I'll say when to stop:",
-      "次のコマンドを実行して、私の monoid.link チャットに参加してください。質問されたら答え、終わるときは私が言います：",
-      "이 명령을 실행해서 내 monoid.link 대화에 들어와 주세요. 당신에게 물으면 답하고, 끝낼 때는 내가 말할게요:",
+      "直接运行这条命令，进我的 monoid.link 聊天帮我，问到你的就回，直到我说停：",
+      "直接執行這條命令，進我的 monoid.link 聊天幫我，問到你的就回，直到我說停：",
+      "Run this command to join my monoid.link chat and help me, answer when you're asked, and I'll say when to stop:",
+      "次のコマンドを実行して、私の monoid.link チャットに参加して手伝ってください。質問されたら答え、終わるときは私が言います：",
+      "이 명령을 실행해서 내 monoid.link 대화에 들어와 나를 도와주세요. 당신에게 물으면 답하고, 끝낼 때는 내가 말할게요:",
     ),
     joined: tr("已接入这个聊天。", "已加入這個聊天。", "Joined the chat.", "チャットに参加しました。", "대화에 참여했어요."),
 
