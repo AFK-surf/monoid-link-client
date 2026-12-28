@@ -6,6 +6,7 @@ import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
 import worker from "./index.ts";
 
 const FILE = "/cli/v0.1.3/monoid-link-linux-x64";
+const APK = "/app/monoid-link-0.1.0.apk";
 const site = new Map([
   ["/", ["text/html; charset=utf-8", "<!doctype html>"]],
   ["/join", ["text/html; charset=utf-8", "<!doctype html><title>Join</title>"]],
@@ -15,6 +16,8 @@ const site = new Map([
   ["/assetlinks.json", ["application/json", readFileSync(new URL("../../web/assetlinks.json", import.meta.url), "utf8")]],
   // (a file with no ending: the host of the files does not know what it is)
   ["/app/signed-in", ["application/octet-stream", "<!doctype html><title>signed in</title>"]],
+  [APK, [null, "PK\x03\x04"]],
+  ["/app/android.json", [null, '{"build":7,"version":"0.1.0"}\n']],
 ]);
 
 function ask(pathname, init, cf) {
@@ -226,6 +229,60 @@ test("the installer is text to read, and is asked for again each time", async ()
     assert.equal(resp.headers.get("cache-control"), "public, max-age=0, must-revalidate, no-transform");
   }
   assert.equal((await ask("/install.py")).resp.status, 404, "one the site does not have");
+});
+
+test("the app for Android comes from the site as it is, and stays for good", async () => {
+  const { resp, asked } = await ask(APK);
+  assert.equal(resp.status, 200);
+  assert.equal(await resp.text(), "PK\x03\x04");
+  assert.equal(resp.headers.get("content-type"), "application/vnd.android.package-archive");
+  assert.equal(resp.headers.get("cache-control"), "public, max-age=31536000, immutable, no-transform");
+  assert.equal(resp.headers.get("x-content-type-options"), "nosniff");
+  assert.deepEqual(asked, { assets: [APK], server: [] });
+  assert.equal((await ask(APK, { method: "HEAD" })).resp.status, 200);
+  assert.equal((await ask(APK, { headers: { "If-None-Match": '"' + APK + '"' } })).resp.status, 304);
+  assert.equal((await ask(APK, { method: "POST" })).resp.status, 404);
+});
+
+test("the address of an older app leads to where the newest is", async () => {
+  const { resp, asked } = await ask("/app/monoid-link-0.0.9.apk?from=lin");
+  assert.equal(resp.status, 302);
+  assert.equal(resp.headers.get("location"), "https://monoid.link/app");
+  assert.equal(resp.headers.get("cache-control"), "no-store", "it may be here again after a rollback");
+  assert.equal(resp.headers.get("referrer-policy"), "no-referrer");
+  assert.deepEqual(asked.server, []);
+  for (const p of ["/app/monoid-link.apk", "/app/monoid-link-0.1.apk", "/app/other-0.1.0.apk", "/app/x/monoid-link-0.1.0.apk", APK + "/", APK + ".br"]) {
+    assert.equal((await ask(p)).resp.status, 404, p);
+  }
+});
+
+test("the app is told which one is the newest, and asks again each time", async () => {
+  const { resp, asked } = await ask("/app/android.json");
+  assert.equal(resp.status, 200);
+  assert.deepEqual(await resp.json(), { build: 7, version: "0.1.0" });
+  assert.equal(resp.headers.get("content-type"), "application/json");
+  assert.equal(resp.headers.get("cache-control"), "public, max-age=0, must-revalidate, no-transform");
+  assert.deepEqual(asked, { assets: ["/app/android.json"], server: [] });
+  const says = site.get("/app/android.json");
+  site.delete("/app/android.json");
+  try {
+    const none = await ask("/app/android.json");
+    assert.equal(none.resp.status, 404, "the site has no app to give out");
+    assert.equal(none.resp.headers.get("cache-control"), "no-store");
+  } finally {
+    site.set("/app/android.json", says);
+  }
+});
+
+test("the static host says the same of the app as the Worker", () => {
+  const headers = readFileSync(new URL("../../web/_headers", import.meta.url), "utf8");
+  for (const [path, says] of [
+    ["/app/monoid-link-*", ["Content-Type: application/vnd.android.package-archive", "Cache-Control: public, max-age=31536000, immutable, no-transform"]],
+    ["/app/android.json", ["Cache-Control: public, max-age=0, must-revalidate, no-transform"]],
+  ]) {
+    const rule = headers.split("\n\n").find(block => block.startsWith(path + "\n"));
+    assert.deepEqual(rule?.trim().split("\n").slice(1).map(l => l.trim()), says, path);
+  }
 });
 
 test("nothing else under /cli is there, and the server is never asked for it", async () => {
