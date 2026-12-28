@@ -701,7 +701,7 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
     const copy = await track("0", 900);
     assert.deepEqual(await read("[copied, activeCopy]"), [["link"], true]);
     assert.equal(await read("document.querySelector('#ai-hint').innerText"), "邀请链接已复制，发给对方");
-    assert.equal(await read("document.querySelector('#copy-ai span').innerText"), "接入我的 AI");
+    assert.equal(await read("document.querySelector('#copy-ai span').innerText"), "叫上我的 AI");
     assert(copy.every(r => r.height === 40 && r.invite === 36 && r.ai === 36));
     assert(copy.every(r => r.x === copy[0].x && r.y === copy[0].y && r.pane === copy[0].pane));
     assert.deepEqual(await selection(), before);
