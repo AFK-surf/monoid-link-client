@@ -1239,9 +1239,28 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
       assert.equal(await spoken(), "Maya 的 AI");
       await report("Away", "Listens");
       assert.equal(await spoken("#chat-agents .agent-side:last-child .agent"), "我的 AI最近有活动");
+      // The newest connected AI on each side supplies both the name and
+      // its activity. The menu still describes every AI separately.
+      const mine = "#chat-agents .agent-side:last-child .agent";
+      await run("window.ownName = document.querySelector('#chat-agents .agent-side:last-child bdi')");
       await emit("HydrateLink", { ...myAI, link_id: "another" });
-      assert.equal((await names()).length, 3);
+      assert.deepEqual((await names()).map(n => n.bounds), bounds);
+      assert.deepEqual(await activeNames(), []);
+      assert.equal(await spoken(mine), "我的 AI");
       assert(!await visible("#chat-agents .online"));
+      await emit("ChatHere", "old", [], [["L", "Away"], ["another", "Works"]]);
+      assert.deepEqual(await activeNames(), ["我的 AI"]);
+      await emit("ChatHere", "old", [], [["L", "Listens"], ["another", "Away"]]);
+      assert.deepEqual(await activeNames(), []);
+      await tap("#more");
+      const members = () => read(`[...document.querySelectorAll(".member")].map(b =>
+        [b.querySelector("bdi").textContent, b.querySelector("small").textContent, b.querySelector(".online").hidden])`);
+      assert.deepEqual((await members()).slice(1), [["我的 AI", "Claude", false], ["我的 AI", "Claude（2）", true]]);
+      await key("Escape", 27);
+      await emit("LinkDisconnected", "old", "another");
+      assert.equal(await spoken(mine), "我的 AI最近有活动");
+      assert.deepEqual((await names()).map(n => n.bounds), bounds);
+      assert(await read("ownName === document.querySelector('#chat-agents .agent-side:last-child bdi')"));
     }
   });
 

@@ -609,7 +609,7 @@ test("same-name AIs in one chat", { timeout: 60000 }, async t => {
     assert.deepEqual(await read("copied"), ["new words for the second"]);
     await emit("LinkAdmitted", "old", "L");
     assert.deepEqual(await read('[...document.querySelectorAll("#chat-agents bdi")].map(b => b.textContent)'),
-      ["我的 AI", "我的 AI（2）"]);
+      ["我的 AI"]);
   });
 
   await t.test("neither a held choice nor a held answer can move to the next AI", async () => {

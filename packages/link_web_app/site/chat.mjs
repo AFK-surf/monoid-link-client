@@ -875,26 +875,28 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function showAgents(r, mine, theirs) {
-    // Match the left and right columns of the conversation.
-    function side(node, links) {
-      while (node.childElementCount > links.length) node.lastElementChild.remove();
-      node.hidden = !links.length;
-      links.forEach((link, index) => {
-        let line = node.children[index];
-        if (!line) {
-          line = element("span", "", "agent");
-          line.append(element("bdi"), element("span", w.recentlyActive, "agent-status"));
-          node.append(line);
-        }
-        const now = disconnected() ? null : r.aiNow.get(link.link_id);
-        showAgentName(line.firstElementChild, agentName(link, w) + (link.suffix || ""), link);
-        line.classList.toggle("arriving", state.arrival === link.link_id);
-        line.lastElementChild.hidden = now !== "Listens" && now !== "Works";
-      });
+    // Match the app: one name per side. Take its activity from the same
+    // link, the last connected AI on that side. The menu shows all of them.
+    function side(node, link) {
+      node.hidden = !link;
+      let line = node.firstElementChild;
+      if (!link) {
+        line?.remove();
+        return;
+      }
+      if (!line) {
+        line = element("span", "", "agent");
+        line.append(element("bdi"), element("span", w.recentlyActive, "agent-status"));
+        if (state.arrival === link.link_id) line.classList.add("arriving");
+        node.append(line);
+      }
+      const now = disconnected() ? null : r.aiNow.get(link.link_id);
+      showAgentName(line.firstElementChild, agentName(link, w), link);
+      line.lastElementChild.hidden = now !== "Listens" && now !== "Works";
     }
     agents.hidden = !mine.length && !theirs.length;
-    side(agents.firstElementChild, theirs);
-    side(agents.lastElementChild, mine);
+    side(agents.firstElementChild, theirs.at(-1));
+    side(agents.lastElementChild, mine.at(-1));
   }
 
   function paint() {
