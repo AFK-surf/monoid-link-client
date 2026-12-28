@@ -1,9 +1,8 @@
 import { inAppBrowser, ios } from "./language.mjs";
-import { siteWords } from "./site-words.mjs";
 
 // A regular browser can give the download its own tab. In a web view even
 // target=_blank can replace the conversation, losing an unfinished message.
-export function appLinks(url, lang, w) {
+export function appLinks(url, w, words) {
   if (!url || ios(navigator.userAgent, navigator.maxTouchPoints, navigator.platform)) return null;
   const embedded = inAppBrowser(navigator.userAgent);
   function enable(link) {
@@ -25,7 +24,6 @@ export function appLinks(url, lang, w) {
     return link;
   }
   function offer(e) {
-    const words = siteWords(lang);
     const dialog = document.createElement("dialog");
     dialog.id = "app-address";
     dialog.setAttribute("aria-labelledby", "address-label");

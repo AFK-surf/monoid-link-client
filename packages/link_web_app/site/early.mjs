@@ -2,6 +2,7 @@
 // same turn, after removing the invitation, without waiting for the DOM.
 import { pickShellLang } from "./locale.mjs";
 import { detectOpenedInSafari, pairingInApp } from "./language.mjs";
+import { placeEditor, siteControls } from "./first.mjs";
 
 const embedded = pairingInApp(location.pathname, navigator.userAgent, navigator.maxTouchPoints, navigator.platform);
 
@@ -54,11 +55,27 @@ const source = embedded ? pair : script.getAttribute("data-boot-" + lang);
 // The text box can be under a finger while the HTML is still arriving.
 // Keep the full-size editor in that case, just as on a tap after mount.
 function intoEditor(e) {
-  if (e.target.id === "ime" && (e.pointerType === "touch" || e.pointerType === "pen")) e.target.dataset.touched = "";
+  if (e.target.id !== "ime") return;
+  document.documentElement.classList.remove("checking");
+  const root = document.getElementById("app");
+  if (!root.matches(".front, .reserve")) e.target.dataset.touched = "";
 }
-document.addEventListener("pointerdown", intoEditor);
-const parsed = new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
-let attempt = 0, pending = 0;
+// The keyboard can start a composition before the module arrives. There
+// won't be another compositionstart when the chat takes over the field.
+const early = new AbortController();
+const { signal } = early;
+function composition(e) {
+  if (e.type === "compositionstart") intoEditor(e);
+  if (e.target.id === "ime") e.target.toggleAttribute("data-composing", e.type === "compositionstart");
+}
+document.addEventListener("compositionstart", composition, { signal });
+document.addEventListener("compositionend", composition, { signal });
+document.addEventListener("pointerdown", intoEditor, { signal });
+document.addEventListener("input", intoEditor, { signal });
+// This script runs in the head. All the controls are in place as soon
+// as parsing ends, even if a cached module is already available.
+const parsed = new Promise(resolve => document.addEventListener("readystatechange", resolve, { once: true }));
+let attempt = 0, pending = 0, first;
 async function load(id) {
   // Start loading before the editor exists. An import reports no progress,
   // so the timer below only offers another try.
@@ -94,10 +111,15 @@ async function load(id) {
   if (attempt < 0) return;
   attempt = -1;
   retry.onclick = null;
-  document.removeEventListener("pointerdown", intoEditor);
+  early.abort();
+  document.documentElement.classList.remove("checking");
   if (embedded) return page.openElsewhere(lang, /MicroMessenger/i.test(navigator.userAgent));
+  if (!first) {
+    const words = headlines();
+    if (words) first = siteControls(assets.app, words, words);
+  }
   page.mount(consumeLink, pendingHash, request, { ...assets, pair },
-    pairing, controller, phone, detectOpenedInSafari(), back);
+    pairing, controller, phone, detectOpenedInSafari(), back, first);
   back = null;
   pendingHash = "";
   request = null;
@@ -105,3 +127,58 @@ async function load(id) {
 }
 
 load(0);
+
+function headlines() {
+  const words = document.getElementById("hero")?.dataset.words;
+  return words && JSON.parse(words)[lang];
+}
+
+// Only a prompt, definite absence can skip the wait for the real,
+// all-account read. An older installation need not have left a marker.
+async function noDatabase() {
+  const start = performance.now();
+  try {
+    const list = await indexedDB.databases();
+    return performance.now() - start <= 100 && Array.isArray(list) &&
+      list.every(db => typeof db?.name === "string" && db.name !== __LINK_STORE__);
+  } catch {
+    return false;
+  }
+}
+
+// The parser may pause right after the textarea. Don't wait for the other
+// controls before laying out the field that a finger can already aim at.
+function editorReady() {
+  return new Promise(resolve => {
+    const observer = new MutationObserver(() => {
+      if (document.getElementById("ime")) done();
+    });
+    function done() { observer.disconnect(); resolve(); }
+    observer.observe(document, { subtree: true, childList: true });
+    parsed.then(done);
+  });
+}
+
+// Start the read while the parser is filling in the editor. Its result
+// controls visibility only. A warm module or a slow database must not
+// change the box that a press is aimed at.
+async function firstVisit() {
+  const html = document.documentElement;
+  let timer;
+  const empty = Promise.race([
+    noDatabase(),
+    new Promise(resolve => { timer = setTimeout(resolve, 100, false); }),
+  ]);
+  html.classList.add("checking");
+  try {
+    await editorReady();
+    const words = headlines();
+    if (!words || attempt || location.hash) return;
+    first = placeEditor(words, assets.app, phone, signal);
+    if (await empty && !attempt && !location.hash && !document.querySelector("#boot:not([hidden])")) first?.showSite();
+  } finally {
+    clearTimeout(timer);
+    html.classList.remove("checking");
+  }
+}
+if (!joining && location.pathname === "/") firstVisit();

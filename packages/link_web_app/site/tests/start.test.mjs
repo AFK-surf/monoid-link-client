@@ -501,7 +501,11 @@ test("the first example is told turn by turn, once, and a tab shows all of it", 
 test("the first example shows two AIs and both people without starting a chat", async t => {
   const { open, read, cdp } = await browser(t);
   await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-  for (const [width, height, least] of [[320, 568, 2], [568, 320, 2], [844, 390, 2], [1280, 820, 2], [390, 844, 5], [1440, 960, 5]]) {
+  for (const [width, height, least, below = false] of [
+    [320, 568, 2, true], [568, 320, 2, true], [844, 390, 2, true],
+    [1280, 820, 2], [390, 844, 5], [1440, 960, 5],
+    [360, 639, 2, true], [360, 640, 2], [320, 703, 2, true], [320, 704, 2],
+  ]) {
     await open(width, "/index.html");
     await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 1 });
     await read(`(async () => {
@@ -518,15 +522,26 @@ test("the first example shows two AIs and both people without starting a chat", 
       const mark = document.getElementById("example-mark"), example = document.getElementById("example");
       return [mark.offsetWidth > 0, mark.textContent, !!(mark.compareDocumentPosition(example) & Node.DOCUMENT_POSITION_FOLLOWING)];
     })()`), [true, "聊天示例", true]);
-    assert(await read(`(() => {
+    const gap = await read(`(() => {
       const sample = document.getElementById("sample"), page = document.body;
+      if (page.scrollWidth > page.clientWidth ||
+          sample.scrollHeight > sample.clientHeight || sample.scrollWidth > sample.clientWidth) return null;
+      if (${below}) {
+        const first = document.querySelector("#example .msg-center :is(.msg-author, .msg-body, .msg-bubble, .msg-mark)");
+        return first.getBoundingClientRect().top - document.getElementById("ime").getBoundingClientRect().bottom;
+      }
       const last = [...document.querySelectorAll("#example .msg-center :is(.msg-body, .msg-bubble, .msg-mark)")].at(-1)
         .getBoundingClientRect();
       const button = document.querySelector("#copy-ai").getBoundingClientRect();
-      return page.scrollWidth <= page.clientWidth &&
-        sample.scrollHeight <= sample.clientHeight && sample.scrollWidth <= sample.clientWidth &&
-        button.top - last.bottom >= 8 && button.top - last.bottom <= 120;
-    })()`), size);
+      return button.top - last.bottom;
+    })()`);
+    assert.notEqual(gap, null, size + " overflows");
+    assert(gap >= 8 && gap <= 120, size + ": " + gap);
+    if (below) {
+      // The first row can give up its leading padding. Its text must all be reachable.
+      const words = "#example .msg-center :is(.msg-author, .msg-body, .msg-bubble, .msg-mark)";
+      assert.deepEqual(await missed(read, ["#copy-ai", "#ime", words]), [], size);
+    }
     assert.deepEqual(await read('sent.filter(c => c.t === "SendMessage" || c.t === "StartChatLinkOnly")'), []);
   }
 });

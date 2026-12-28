@@ -1,18 +1,44 @@
 import { mountMessages } from "./messages.mjs";
 import { siteWords } from "./site-words.mjs";
-import { trackClicks } from "./confirmation.mjs";
 
 const said = (author, body, mine = false, agent = true) => ({ author, body, mine, agent });
 
 // What surrounds the app on the first page, and the examples in its window.
 // They are drawn by what draws the real chats, so they are what one gets.
-export function mountSite({ site, root, mobile, w, lang, download, back, pair, privacy, profile, start }) {
+export function mountSite(options) {
+  // A returning visitor may never go to the site. Leave the transcript,
+  // examples and other sections alone while we restore their chat.
+  const { site, root } = options;
+  let page, reserved = false;
+  const hero = document.getElementById("hero");
+  return {
+    show(front, ...state) {
+      if (!front && !page) {
+        reserved = root.classList.contains("reserve");
+        // A link pasted while the module loaded supersedes the first paint.
+        if (!hero.hidden) document.getElementById("site-bar").hidden = hero.hidden = true;
+        return;
+      }
+      page ??= openSite(options, reserved);
+      page.show(front, ...state);
+    },
+    get room() { return page.room; },
+    sign: document.getElementById("site-sign"),
+    retrieve: site.querySelector("[data-pair]"),
+  };
+}
+
+function openSite({ site, root, mobile, w, lang, actions, back, pair, privacy, profile, start }, reserved) {
+  const { download, header } = actions;
   const byId = id => document.getElementById(id);
   const bar = byId("site-bar"), hero = byId("hero"), scroller = document.body;
-  const copy = siteWords(lang);
-  for (const node of document.querySelectorAll("[data-site]")) node.textContent = copy[node.dataset.site];
-  for (const node of document.querySelectorAll("[data-chat]")) node.textContent = w[node.dataset.chat];
-  trackClicks(bar);
+  const copy = { ...actions.words, ...siteWords(lang) };
+  for (const node of document.querySelectorAll("[data-site]")) {
+    if (node.textContent !== copy[node.dataset.site]) node.textContent = copy[node.dataset.site];
+  }
+  for (const node of document.querySelectorAll("[data-chat]")) {
+    if (node.textContent !== w[node.dataset.chat]) node.textContent = w[node.dataset.chat];
+  }
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   // Both AIs are there, as in the header of a real chat.
   const mine = { link_id: "mine", owner_is_me: true }, theirs = { link_id: "theirs" };
@@ -81,45 +107,16 @@ export function mountSite({ site, root, mobile, w, lang, download, back, pair, p
     }, turn.agent ? 800 : 640);
   }
 
-  const tabs = [...byId("use-tabs").children];
-  function mark() {
-    const tab = tabs[current], line = tab.parentNode.style;
-    tab.parentNode.classList.toggle("wrap", tabs[0].offsetTop !== tabs.at(-1).offsetTop);
-    line.setProperty("--from", tab.offsetLeft + "px");
-    line.setProperty("--wide", tab.offsetWidth + "px");
-  }
-  function pick(i, focus) {
+  header.attach((i, initial) => {
     current = i;
-    example.setAttribute("aria-labelledby", tabs[i].id);
     transcript.textContent = chats[i].map(m => m.author + " — " + m.body).join("\n");
-    for (const [k, tab] of tabs.entries()) {
-      tab.setAttribute("aria-selected", String(k === i));
-      tab.tabIndex = k === i ? 0 : -1;
-    }
-    if (focus) tabs[i].focus();
-    mark();
-  }
-  byId("use-tabs").setAttribute("aria-label", w.example);
-  tabs.forEach((tab, i) => {
-    tab.id = "use-" + i;
-    tab.textContent = copy.tabs[i];
-    tab.setAttribute("aria-controls", example.id);
-    tab.onclick = () => { played = true; pick(i); play(); };
-    tab.onkeydown = e => {
-      const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
-      const edge = e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 : null;
-      if (!step && edge == null) return;
-      e.preventDefault();
-      played = true;
-      pick(edge ?? (i + step + tabs.length) % tabs.length, true);
-      play();
-    };
+    if (!initial || i) played = true;
+    if (!initial) play();
   });
-  pick(0);
 
   const seen = new ResizeObserver(() => {
     if (root.hidden || !root.classList.contains("front")) return;
-    mark();
+    header.mark();
     if (!told.length) return;
     revision++;
     draw();
@@ -134,16 +131,6 @@ export function mountSite({ site, root, mobile, w, lang, download, back, pair, p
   };
   slide.oninput();
 
-  function go(target) {
-    target.focus({ preventScroll: true });
-    target.scrollIntoView({ behavior: still.matches ? "instant" : "smooth", block: "start" });
-  }
-  // The address stays free of anchors. A fragment here would open an invitation.
-  for (const b of document.querySelectorAll("[data-to]")) b.onclick = () => go(byId(b.dataset.to));
-  byId("mark").onclick = e => {
-    e.preventDefault();
-    scroller.scrollTo({ top: 0, behavior: still.matches ? "instant" : "smooth" });
-  };
   byId("site-chats").onclick = back;
   byId("site-profile").onclick = profile;
   byId("how-ai").onclick = e => start(true, e.currentTarget.closest("article"));
@@ -154,7 +141,6 @@ export function mountSite({ site, root, mobile, w, lang, download, back, pair, p
     b.onclick = pair;
   }
   if (download) {
-    download(byId("site-app"));
     const section = byId("app-get");
     section.hidden = false;
     download(section.querySelector(".solid"));
@@ -162,20 +148,24 @@ export function mountSite({ site, root, mobile, w, lang, download, back, pair, p
   }
   scroller.addEventListener("scroll", () => bar.classList.toggle("over", scroller.scrollTop > 8), { passive: true });
 
-  let shown = false;
+  let shown = hero.hidden ? false : null;
   return {
-    room, sign: byId("site-sign"), retrieve: site.querySelector("[data-pair]"),
+    room,
     show(front, hasChats, hasProfile, canPair) {
       byId("site-chats").hidden = !hasChats;
       byId("site-profile").hidden = !hasProfile || hasChats;
       site.querySelector("[data-pair]").disabled = !canPair;
       if (front === shown) return;
       shown = front;
-      scroller.scrollTop = 0;
+      // On a short screen the visitor may already have scrolled to the
+      // editor while storage was opening. Revealing the header isn't a
+      // navigation. Keep the point they aimed at under their finger.
+      if (!front || (!reserved && hero.hidden)) scroller.scrollTop = 0;
+      reserved = false;
       bar.hidden = hero.hidden = site.hidden = !front;
-      // A low window would scroll down to the editor, which has the focus from the start.
       if (front) {
-        mark();
+        header.mark();
+        header.show();
         play();
         seen.observe(example);
         seen.observe(byId("use-tabs"));

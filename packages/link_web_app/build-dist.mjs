@@ -53,6 +53,7 @@ import { locales } from "./site/locale.mjs";
 import { shellWords } from "./site/shell-words.mjs";
 import { chatWords } from "./site/chat-words.mjs";
 import { siteWords } from "./site/site-words.mjs";
+import { IDB_NAME } from "./web/store_core.mjs";
 import { pairWords } from "./site/pair-words.mjs";
 
 const PINNED_NODE_MAJOR = 24;
@@ -386,12 +387,21 @@ try {
   bundle("pair.css", "pair.css");
   bundle("devices.mjs", "devices.mjs", "esm");
   bundle("devices.css", "devices.css");
-  const early = {};
+  const early = {}, headlines = {};
   for (const lang of locales) {
     const shell = shellWords[lang];
+    const chat = chatWords(lang), site = siteWords(lang);
+    // Send only the words needed above the fold before we have the module.
+    const { how, encryption, source, title, lead, tabs, openInBrowser, addressCopied, ...laterSite } = site;
+    const { download, example, inviteShort, linkAgain, copyAgain, sent, linkOut, bring, aiAgain,
+      bringHint, firstLine, draft, message, send, close, copy, tryAgain, ...laterChat } = chat;
     early[lang] = [shell.htmlLang, shell.openingLink, shell.loadErrTitle, shell.reload];
+    headlines[lang] = {
+      how, encryption, source, title, lead, tabs, download, example, inviteShort, linkAgain, copyAgain, sent,
+      linkOut, bring, aiAgain, bringHint, firstLine, draft, message, send, openInBrowser, addressCopied, close, copy, tryAgain,
+    };
     bundle("boot.mjs", `boot-${lang}.mjs`, "esm", {
-      __LINK_LANG__: lang, __LINK_CHAT__: chatWords(lang), __LINK_SITE__: siteWords(lang),
+      __LINK_LANG__: lang, __LINK_CHAT__: laterChat, __LINK_SITE__: laterSite,
       // Inline each startup label where it is used. Only the clipboard needs
       // its labels as an object, as it also runs outside the boot module.
       ...Object.fromEntries(Object.entries(shell).map(([key, text]) => ["__LINK_SHELL__." + key, text])),
@@ -400,7 +410,7 @@ try {
       __LINK_LANG__: lang, __LINK_PAIR__: pairWords(lang),
     });
   }
-  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_EARLY__: early });
+  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_EARLY__: early, __LINK_STORE__: IDB_NAME });
   bundle("signed-in.mjs", "signed-in.js", "iife", {
     __LINK_SIGNED_IN__: Object.fromEntries(locales.map(lang => {
       const { htmlLang, signedIn, notSignedIn, openApp } = shellWords[lang];
@@ -449,6 +459,13 @@ try {
   for (const name of SITE_FILES) {
     fs.copyFileSync(path.join(here, "web", name), path.join(outDir, name));
   }
+  // The Worker forwards these headers from the file it serves, including
+  // the compressed copy. Give the tiny script a head start on the CSS.
+  // It alone can decide which module and core to request.
+  const preload = `<${urls["wipe-hash.js"]}>; rel=preload; as=script`;
+  for (const route of ["/", "/join", "/pair", "/index.html.br", "/join.html.br", "/pair.html.br"]) {
+    fs.appendFileSync(path.join(outDir, "_headers"), `\n${route}\n  Link: ${preload}\n`);
+  }
   const layout = fs.readFileSync(path.join(here, "site", "index.html"), "utf8");
   const app = fs.readFileSync(path.join(here, "site", "app.html"), "utf8");
   // Data attributes carry URLs without starting speculative downloads.
@@ -462,7 +479,11 @@ try {
   const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${modules.join(" ")}${getApp}>`;
   const pictures = screens.map(name => `data-${name.slice(0, -5).toLowerCase()}="${urls[name]}"`);
   if (android) pictures.push(`data-code="${urls["app-code.svg"]}"`);
+  // Only the head script starts the language module and core. Keep the
+  // translated copy off that path, next to the heading it belongs to.
+  const words = JSON.stringify(headlines).replaceAll("&", "&amp;").replaceAll("'", "&#39;").replaceAll("<", "&lt;");
   const html = layout
+    .replace('id="hero"', () => `id="hero" data-words='${words}'`)
     .replace('id="app-get"', () => ['id="app-get"', ...pictures].join(" "))
     .replace('<script src="/wipe-hash.js">', first)
     .replaceAll('href="/boot.css"', `href="${urls["boot.css"]}"`)
