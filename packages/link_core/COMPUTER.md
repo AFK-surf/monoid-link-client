@@ -130,6 +130,17 @@ while permission remains valid, then stop. A reply with `ended = true` ends the 
 without a second `closed` message. A matching `Failed` also ends terminal sharing,
 even if it preceded the grant. After `Declined` the agent may submit a fresh request
 with a new ID. Reopening a terminal requires a new connection and a new approval.
+
+The text describes the screen. On the primary screen a desktop can join
+rows that the terminal wrapped automatically, including a wrap from the
+last retained history row to the first visible row. Keep spaces at the
+join. Preserve explicit line breaks. Keep the alternate screen separate
+from the primary screen and its history.
+
+Older desktops and programs that position their own text can leave a
+long line split across rows. Tabs can appear as spaces. Use a file read
+when the original spacing or line breaks matter.
+
 In both modes, `Declined` and `Failed` carry no data. Never send local content on
 refusal, failure or expiry.
 
