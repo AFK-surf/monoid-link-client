@@ -419,6 +419,18 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
           if exp > 0L {
             r.state.session_expires_at_ms = exp
           }
+          let uid = j.get_str("user_id").unwrap_or("")
+          if uid != "" && uid != r.state.user_id {
+            // (forgotten there, they were told of anew by another device of theirs, which may not know of all that this one does)
+            is_there_as(r, uid)
+            r.state.keychain_uploaded = false
+            save_state(r)
+            upload_keychain_if_needed(r, fn(_told : Result[Unit, link_ui::Notice]) -> Unit {
+              for w in waiters { (w.req.on_done)(0, never_left) }
+              for cb in only_cbs { cb(true, st, body) }
+            })
+            return ()
+          }
           save_state(r)
           for w in waiters {
             replay_http_req(r, w.req, true, w.req.skew_retried)
@@ -428,6 +440,13 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
           }
           return ()
         }
+      }
+      // (nothing was done of what was asked for as who they were there: whoever still wants it asks again)
+      if st == 401 && parse_error_code(body) == "unauthorized" && !r.state.goes_on_there() {
+        is_forgotten(r)
+        for w in waiters { (w.req.on_done)(0, never_left) }
+        for cb in only_cbs { cb(false, 0, never_left) }
+        return ()
       }
       // (another device of theirs put this one out: their chain comes with that, and says so itself)
       if st == 403 && parse_error_code(body) == "device_revoked" {
@@ -443,6 +462,36 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
       }
     },
   )
+}
+
+/// The server knows nobody by this device: it forgets whoever has no chat there and was not seen for a month. Here they are who
+/// they were, with the same devices, and to the server they are nobody yet, till there is something to tell it.
+fn is_forgotten(r : WebRuntime) -> Unit {
+  let was_in = r.state.in_account
+  is_there_as(r, "")
+  r.state.session_token = ""
+  r.state.session_expires_at_ms = 0L
+  r.state.keychain_uploaded = false
+  r.state.in_account = false
+  drop_ws(r)
+  save_state(r, named=true)
+  if was_in && r.page.sign_in is None { tell_sign_in(r.page) }
+  is_known_again(r)
+}
+
+/// Whoever the server forgot and has something here is told of again before it is needed: another device of theirs, or chats to
+/// take along to the next one. (Whoever has nothing of that is a new one to it as they begin something.)
+fn is_known_again(r : WebRuntime) -> Unit {
+  let has_past = r.state.keychain_entries_b64.length() > 1 || r.state.has_chat_there()
+  if r.state.user_id != "" || !has_past || r.page.active_clear_in_flight { return () }
+  ensure_guest_then(r, "", fn() -> Unit { () }, fn(_why : link_ui::Notice, _trouble : Option[link_ui::LinkTrouble]) -> Unit { () })
+}
+
+/// The server has them by another id than before (`""`: it does not have them).
+fn is_there_as(r : WebRuntime, user_id : String) -> Unit {
+  r.state.user_id = user_id
+  r.verified_chains.clear()
+  r.chain_told_seq = -1L
 }
 
 fn start_guest_refresh(r : WebRuntime, waiter : HttpReq) -> Unit {
@@ -590,61 +639,52 @@ fn upload_keychain_if_needed(r : WebRuntime, on_ready : (Result[Unit, link_ui::N
     on_ready(Err(link_ui::Notice::Failed(link_ui::Why::Again)))
     return ()
   }
-  let entry_b64 = r.state.keychain_entries_b64[0]
-  let raw = match b64u_dec(entry_b64) {
+  upload_keychain_from(r, 0, on_ready)
+}
+
+/// Tells the server of the `i`th entry of their chain and of all after that, one by one. It says 409 to one that it has.
+fn upload_keychain_from(r : WebRuntime, i : Int, on_ready : (Result[Unit, link_ui::Notice]) -> Unit) -> Unit {
+  if i >= r.state.keychain_entries_b64.length() {
+    r.state.keychain_uploaded = true
+    save_state(r)
+    on_ready(Ok(()))
+    return ()
+  }
+  let body = match kept_entry_body(r.state, i) {
     Ok(b) => b
     Err(e) => {
-      r.page.log("monoid.link keychain decode failed: " + e)
+      r.page.log("monoid.link unreadable local keychain: " + e)
       on_ready(Err(link_ui::Notice::Failed(link_ui::Why::Again)))
       return ()
     }
   }
-  let entry = match core_err(link_core::person_entry_from_cbor_bytes(raw)) {
-    Ok(e) => e
-    Err(e) => {
-      r.page.log("monoid.link keychain cbor failed: " + e)
-      on_ready(Err(link_ui::Notice::Failed(link_ui::Why::Again)))
-      return ()
-    }
-  }
-  let dev = match entry.device {
-    Some(d) => d
-    None => {
-      r.page.log("monoid.link missing genesis device")
-      on_ready(Err(link_ui::Notice::Failed(link_ui::Why::Again)))
-      return ()
-    }
-  }
-  let body = json_str(json::Json::obj([
-    ("root_id", json::Json::str(r.state.root_id_b64)),
-    ("seq", json::Json::int(0L)),
-    ("prev_hash", json::Json::str(b64u(zeros(32)))),
-    ("entry_hash", json::Json::str(r.state.keychain_head_hash_b64)),
-    ("kind", json::Json::str("genesis")),
-    ("signer_kind", json::Json::str("device")),
-    ("signer_id", json::Json::str(dev.device_id)),
-    ("device_id", json::Json::str(dev.device_id)),
-    ("pk_device_sign", json::Json::str(b64u(dev.pk_device_sign))),
-    ("entry_b64", json::Json::str(entry_b64)),
-    ("created_at_ms", json::Json::int(entry.created_at_ms)),
-  ]))
-  // Genesis append must use Bearer-only (sign_pop = false): UserDO.verifyDevicePop requires
-  // the device to already exist in person_keychain_entries, and index.ts uses requireUserWithOptionalDevicePop.
+  // Bearer-only (sign_pop = false): the server knows the key of this device by the entry that puts it on the chain.
   let gen = r.state_gen
   let req_device_id = r.state.device_id
   api_request(r, "POST", "/api/v1/me/keychain/entries", body, false, true, fn(st : Int, resp : String) -> Unit {
     if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
       return ()
     }
-    if parse_http_status_ok(st) || st == 409 {
-      r.state.keychain_uploaded = true
-      save_state(r)
-      on_ready(Ok(()))
-    } else {
-      r.page.log("monoid.link keychain upload failed: HTTP " + st.to_string())
-      on_ready(Err(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))))
+    let taken = st == 409 && parse_error_code(resp) == "device_id_taken"
+    if parse_http_status_ok(st) || (st == 409 && !taken) {
+      upload_keychain_from(r, i + 1, on_ready)
+      return ()
     }
+    // (forgotten there, another device of theirs came back before this one, as somebody apart. They cannot be put together there
+    // any more, so this one is somebody new)
+    if taken && !r.state.goes_on_there() {
+      reset_guest_identity(r)
+    }
+    r.page.log("monoid.link keychain upload failed: HTTP " + st.to_string())
+    on_ready(Err(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))))
   })
+}
+
+/// The `i`th entry of the chain that is kept in `st`, as the server takes it.
+fn kept_entry_body(st : WebState, i : Int) -> Result[String, String] {
+  let raw = b64u_dec(st.keychain_entries_b64[i])?
+  let entry = core_err(link_core::person_entry_from_cbor_bytes(raw))?
+  Ok(entry_told(entry, raw, if i == 0 { ("root_id", json::Json::str(st.root_id_b64)) } else { ("expected_head_seq", json::Json::int(entry.seq - 1L)) }))
 }
 
 fn finish_guest_waiters(r : WebRuntime) -> Unit {
@@ -684,7 +724,8 @@ fn account_told(r : WebRuntime) -> Unit {
   (r.emit)(link_ui::Ev::ServerSyncDone(true, link_ui::Notice::Nothing))
 }
 
-/// They are somebody else to the server from now on, by the same name. The chats that it was only to be told of go on.
+/// They are somebody else to the server from now on, by the same name. The chats that it was only to be told of go on, and what
+/// is over stays here.
 fn reset_guest_identity(r : WebRuntime) -> Unit {
   let before = r.state
   r.state = WebState::empty()
@@ -694,6 +735,8 @@ fn reset_guest_identity(r : WebRuntime) -> Unit {
     if !ch.over { ch.begun = Begun::Here }
     r.state.upsert_channel(ch)
   }
+  for m in before.messages { r.state.messages.push(m) }
+  r.state.all_due()
   for u in before.unsent { r.state.upsert_unsent(u) }
   r.verified_chains.clear()
 }
@@ -703,7 +746,8 @@ fn put_display_name(r : WebRuntime, on_done : (Int, String) -> Unit) -> Unit {
   api_request(r, "PATCH", "/api/v1/me", body, true, true, on_done)
 }
 
-fn do_guest_auth_request(r : WebRuntime) -> Unit {
+/// `anew`: they are somebody new to the server just now, and will not be that once more.
+fn do_guest_auth_request(r : WebRuntime, anew~ : Bool = false) -> Unit {
   if r.state.device_id == "" {
     let now_ms = r.page.now()
     match generate_local_device_and_genesis(r.state, now_ms, r.page.randoms()) {
@@ -770,6 +814,7 @@ fn do_guest_auth_request(r : WebRuntime) -> Unit {
           finish_guest_waiters(r)
         }
         Err(notice) => {
+          if r.state.user_id == "" && !anew { return do_guest_auth_request(r, anew=true) }
           fail_guest_waiters(r, notice)
         }
       }
@@ -2609,6 +2654,10 @@ fn do_enter_by_link(r : WebRuntime, request : Int) -> Unit {
       return ()
     }
   }
+  come_in_by_link(r, opened)
+}
+
+fn come_in_by_link(r : WebRuntime, opened : OpenedJoin) -> Unit {
   ensure_guest_then(
     r,
     opened.lookup_key_b64,
@@ -2648,6 +2697,8 @@ fn join_by_link(r : WebRuntime, opened : OpenedJoin, attempt : Int) -> Unit {
   }
   let prep_body = json_str(json::Json::obj([("lookup_key_b64", json::Json::str(opened.lookup_key_b64))]))
   api_request(r, "POST", "/api/v1/join-links/prepare", prep_body, true, true, fn(st : Int, body : String) -> Unit {
+    // (it had forgotten them, as it says to this: they are somebody there again, and come in then)
+    if st == 0 && r.state.user_id == "" { return come_in_by_link(r, opened) }
     if !parse_http_status_ok(st) {
       let say_why = fn() -> Unit {
         match link_refused(st, parse_error_code(body)) {
@@ -3899,7 +3950,7 @@ fn sync_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) -> Unit 
         let ended = ej.get_str("membership_ended").unwrap_or("")
         if ended == "left" {
           store_chat_end_on_channel(ch, link_ui::ChatEnd::ILeft)
-        } else {
+        } else if !ch.over {
           store_chat_end_on_channel(ch, link_ui::ChatEnd::Over)
         }
         r.state.upsert_channel(ch)
@@ -6098,6 +6149,7 @@ fn store_unreadable(page : WebPage, why : String) -> Unit {
 
 /// The page was seen again after it slept: what was asked for then may never be answered.
 fn wake(r : WebRuntime) -> Unit {
+  is_known_again(r)
   if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" { return () }
   // (they may have looked at another window for a second, with a chat being made here)
   cancel_all_in_flight_http(r, true, older_ms=may_have_slept_ms)
