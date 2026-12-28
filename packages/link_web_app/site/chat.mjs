@@ -1691,6 +1691,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       state.updateOptions();
     });
     panel(w.name, field, element("p", w.visible, "hint"), save, privacy);
+    if (assets.app) {
+      // In a tab of its own, which can close itself to come back to this one.
+      const link = element("a", w.getApp);
+      Object.assign(link, { id: "get-app", href: assets.app, target: "_blank", rel: "opener" });
+      privacy.after(link);
+    }
     const pair = button(phone ? w.pairToComputer : w.pairToPhone, startPair);
     const erase = button(w.clearDevice, confirmClear, "danger");
     // Keep the same input, focus and selection through account and device changes.

@@ -36,8 +36,8 @@
 // and the two always fit each other.
 //
 // So does the app for Android, `app/monoid-link-<version>.apk`: the one that `android.json` names. The app itself asks
-// `app/android.json` whether there is a newer one. While `android.json` says `null` there is no app to give out, and
-// nothing of the site may speak of one.
+// `app/android.json` whether there is a newer one. People get it from the page `app/download`, which the Worker shows at
+// `/app`. While `android.json` says `null` there is no app to give out, and nothing of the site may speak of one.
 
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -47,6 +47,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import zlib from "node:zlib";
+import { appCode, downloadPage } from "./download-page.mjs";
 import { checkPairCalls } from "./pair-calls.mjs";
 import { locales } from "./site/locale.mjs";
 import { shellWords } from "./site/shell-words.mjs";
@@ -70,6 +71,9 @@ const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
 const SITE_FILES = ["_headers", "assetlinks.json", "install.ps1", "install.sh"];
 // Where signing in for the app ends, for a phone that does not open the app there by itself. Served at its own name.
 const SIGNED_IN = "app/signed-in";
+// The page that gives out the app, and what only it loads.
+const DOWNLOAD = "app/download";
+const DOWNLOAD_FILES = ["app-code.svg", "download.css", "download.js"];
 const CLI_RELEASES = "https://github.com/AFK-surf/monoid/releases/download/monoid-link-cli-v";
 const ANDROID_RELEASES = "https://github.com/AFK-surf/monoid-link-client/releases/download/android-v";
 const WASM_FEATURES = [
@@ -402,13 +406,18 @@ try {
       return [lang, [htmlLang, signedIn, notSignedIn, openApp]];
     })),
   });
+  if (android) {
+    bundle("download.mjs", "download.js", "iife");
+    bundle("download.css", "download.css");
+    fs.writeFileSync(path.join(stageDir, "app-code.svg"), appCode(fs.readFileSync(path.join(stageDir, "link_web_qr.wasm"))));
+  }
 
   fs.copyFileSync(path.join(here, "web", "favicon.svg"), path.join(stageDir, "favicon.svg"));
 
   // The page pins one consistent set of assets. A new core, stylesheet
   // or translation must not evict unchanged modules from the browser cache.
   const urls = {};
-  const assets = [CORE, ...(wasmOpt ? [PAIR] : []), ...UI_FILES].map(name => {
+  const assets = [CORE, ...(wasmOpt ? [PAIR] : []), ...UI_FILES, ...(android ? DOWNLOAD_FILES : [])].map(name => {
     const src = path.join(stageDir, name);
     const hash = shortHash(fs.readFileSync(src));
     const rel = `assets/${hash}/${name}`;
@@ -445,7 +454,9 @@ try {
   const pairing = `data-pair-css="${urls["pair.css"]}" data-qr="${urls["link_web_qr.wasm"]}"` +
     (wasmOpt ? ` data-pair-core="${urls[PAIR]}"` : "");
   const devices = `data-devices="${urls["devices.mjs"]}" data-devices-css="${urls["devices.css"]}"`;
-  const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${modules.join(" ")}>`;
+  // Only this gives the chat its way to the app.
+  const getApp = android ? ' data-app="/app"' : "";
+  const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${modules.join(" ")}${getApp}>`;
   const html = layout
     .replace('<script src="/wipe-hash.js">', first)
     .replaceAll('href="/boot.css"', `href="${urls["boot.css"]}"`)
@@ -481,10 +492,13 @@ try {
   if (android) {
     const bytes = fs.statSync(path.join(outDir, android.file), { throwIfNoEntry: false })?.size;
     fs.writeFileSync(path.join(outDir, "app/android.json"), JSON.stringify({ build: android.build, version: android.version, bytes }) + "\n");
+    fs.writeFileSync(path.join(outDir, DOWNLOAD),
+      downloadPage(fs.readFileSync(path.join(here, "site", "download.html"), "utf8"), { ...android, bytes }, urls));
   }
 
   const reportEntries = [
-    ...["index.html", "join.html", SIGNED_IN, ...SITE_FILES].map((rel) => ({ rel, path: path.join(outDir, rel) })),
+    ...["index.html", "join.html", SIGNED_IN, ...(android ? [DOWNLOAD] : []), ...SITE_FILES]
+      .map((rel) => ({ rel, path: path.join(outDir, rel) })),
     ...assets.map(({ rel }) => ({ rel, path: path.join(outDir, rel) })),
   ];
   let totalRaw = 0;
