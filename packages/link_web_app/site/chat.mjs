@@ -1,5 +1,6 @@
 import { mountMessages, sending, showAgentName, speechBubble } from "./messages.mjs";
 import { chatWords } from "./chat-words.mjs";
+import { ios } from "./language.mjs";
 import { trackClicks } from "./confirmation.mjs";
 import { canFold, ended, listText, liveLinks, named, peerName, putMessage, room, roomName, setStatus, updateUnsent, waiting, writable } from "./rooms.mjs";
 
@@ -1691,7 +1692,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       state.updateOptions();
     });
     panel(w.name, field, element("p", w.visible, "hint"), save, privacy);
-    if (assets.app) {
+    if (assets.app && !ios(navigator.userAgent, navigator.maxTouchPoints, navigator.platform)) {
       // In a tab of its own, which can close itself to come back to this one.
       const link = element("a", w.getApp);
       Object.assign(link, { id: "get-app", href: assets.app, target: "_blank", rel: "opener" });

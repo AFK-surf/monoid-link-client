@@ -91,6 +91,27 @@ const devices = {
   computer: { userAgent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) ${chrome} Safari/537.36`, platform: "Win32", touch: false, width: 1280 },
   ios: { userAgent: `Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) ${safari} Mobile/15E148 Safari/604.1`, platform: "iPhone", touch: true, width: 390 },
 };
+const inside = { ...devices.android, userAgent: devices.android.userAgent + " MicroMessenger/8.0" };
+
+test("Me skips the Android download on an iPhone or iPad, including one asking for the desktop site", { timeout: 30000 }, async t => {
+  const { cdp, mount, emit, run, tap, read } = await chat(t);
+  for (const [name, device, show] of [
+    ["iPhone", devices.ios, false],
+    ["iPad", { userAgent: mac, platform: "MacIntel", touch: true, width: 1024 }, false],
+    ["Mac", { userAgent: mac, platform: "MacIntel", touch: false, width: 1024 }, true],
+    ["Android", inside, true],
+  ]) {
+    const { userAgent, platform, touch, width } = device;
+    await cdp("Network.setUserAgentOverride", { userAgent, platform });
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: 5 });
+    await mount({ width, assets: { app: "/app" } });
+    await emit("Pair", "Off");
+    await run("chat.ready()");
+    await tap("#brand");
+    assert.deepEqual(await read('[document.querySelector("#chat-dialog").open, !!document.getElementById("get-app")]'), [true, show], name);
+  }
+});
+
 const parts = "#download :is(h1, h2, p, a, section img)";
 
 // The Worker answers, so the page runs under its real policy.
@@ -142,6 +163,20 @@ test("each device gets what it can use, in the language of its browser", { timeo
   }
 });
 
+test("in an Android app the file is still one tap away, along with a way out if that fails", { timeout: 30000 }, async t => {
+  const { on, read } = await page(t);
+  for (const lang of locales) {
+    const words = downloadWords(lang);
+    for (const userAgent of [inside.userAgent, "(Linux; Android; wv) Version/4.0 Chrome/146.0", "Android Lark/10"]) {
+      await on({ ...inside, userAgent }, lang);
+      assert.deepEqual(await read(`[...document.querySelectorAll("#android :is(a, p)")].map(el => el.innerText)`),
+        [words.version + " " + app.version, words.download, words.browser, words.install], lang);
+      assert.ok(words.browser?.length);
+      assert.equal(await read('document.querySelector("#android [download]").getAttribute("href")'), app.file);
+    }
+  }
+});
+
 test("neither the width nor a browser that hides its name changes what a device gets", { timeout: 30000 }, async t => {
   const { on, read } = await page(t);
   for (const [kind, name, device] of [
@@ -159,9 +194,9 @@ test("neither the width nor a browser that hides its name changes what a device 
 
 test("a short or narrow screen shows all of it, even with letters twice as large", { timeout: 60000 }, async t => {
   const { on, read, frame, cdp } = await page(t);
-  for (const kind of Object.keys(devices)) {
+  for (const [kind, device] of Object.entries({ ...devices, inside })) {
     for (const lang of locales) {
-      await on(devices[kind], lang);
+      await on(device, lang);
       for (const [width, height, size] of [[320, 568, 16], [320, 568, 32], [568, 320, 32], [844, 390, 32]]) {
         await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
         await read(`document.documentElement.style.fontSize = "${size}px"`);

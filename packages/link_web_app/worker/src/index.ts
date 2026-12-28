@@ -378,6 +378,10 @@ export default {
     // `/join` is served directly from static `join.html` (generated alongside `index.html`).
     // Neither sign-in reply belongs in a request for a static file.
     const assetResp = await env.ASSETS.fetch(new Request(url.origin + at, request));
+    // An installed app may still open this address while no build is available.
+    if (at === DOWNLOAD && assetResp.status === 404) {
+      return withSecurityHeaders(Response.redirect(url.origin + "/", 302), [["Cache-Control", "no-store"]]);
+    }
     if (assetResp.status >= 400) return withSecurityHeaders(assetResp, [["Cache-Control", "no-store"]]);
     const isHtml =
       at === "/" ||
