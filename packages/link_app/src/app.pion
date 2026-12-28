@@ -165,7 +165,7 @@ struct Core {
   mut looked_at : Bool
   http : http_client::HttpClient
   /// The numbers the core gave its requests that are neither answered nor called off, and its lines that are neither down nor
-  /// closed. None of them is taken twice.
+  /// closed. None of them is taken twice. Of a request: whether there was a connection since, that it may have gone out on.
   asks : Map[Int, Bool]
   has_lines : Map[Int, Bool]
   /// The requests that are asked: the number the client gave each of them, and the core's.
@@ -215,18 +215,29 @@ fn Core::host(self : Core) -> link_web_runtime::Host {
     origin: fn() -> String { self.place.server },
     lang: fn() -> link_model::Lang { self.place.lang },
     op: fn(kind : String, arg : String) -> Unit { self.todo.push(Todo::Do(kind, arg)) },
+    // (no system says so here yet)
+    offline: fn() -> Bool { false },
     http_open: fn(id : Int, method : String, path : String, headers : Array[(String, String)], body : Bytes) -> Int {
       if self.asks.get(id) is Some(_) {
         0
       } else {
-        self.asks.set(id, true)
+        self.asks.set(id, false)
         self.todo.push(Todo::Ask(id, method, path, headers, body))
         1
       }
     },
-    http_cancel: fn(id : Int) -> Unit {
+    http_cancel: fn(id : Int) -> Bool {
+      let left = self.asks.get(id) != Some(false)
       self.asks.remove(id)
+      for i, one in self.todo {
+        if one is Todo::Ask(n, _, _, _, _) && n == id {
+          // (it is not asked at all then)
+          self.todo.remove(i)
+          return left
+        }
+      }
       self.todo.push(Todo::CallOff(id))
+      left
     },
     ws_open: fn(id : Int, url : String) -> Int {
       if self.has_lines.get(id) is Some(_) {
@@ -434,7 +445,10 @@ fn Core::hears(self : Core, page : link_web_runtime::WebPage, heard : Heard) -> 
       self.wiping = false
     }
     Heard::WireUp(id, speaks, waker) => {
-      if self.wire_up(id, waker) { self.http.on_connected(id, speaks, ticks()) }
+      if self.wire_up(id, waker) {
+        for n in self.asks.keys() { self.asks.set(n, true) }
+        self.http.on_connected(id, speaks, ticks())
+      }
     }
     Heard::WireSaid(id, bytes) => match self.wires.get(id) {
       Some(wire) => {
@@ -618,7 +632,10 @@ fn Core::ask(self : Core, id : Int, method : String, path : String, headers : Ar
   let all : Array[http_client::Header] = [http_client::Header::new("user-agent", "monoid.link")]
   for h in headers { all.push(http_client::Header::new(h.0, h.1)) }
   match self.http.request(http_client::ClientRequest::new(method, self.place.server + path, all, body), ticks()) {
-    Ok(n) => self.asked.set(n, id)
+    Ok(n) => {
+      self.asked.set(n, id)
+      for one in self.wires.keys() { if self.wires.get(one) is Some(wire) && wire.out.is_up() { self.asks.set(id, true) } }
+    }
     Err(why) => self.inputs.push(Input::Answer(id, 0, why.to_string()))
   }
 }
@@ -651,7 +668,8 @@ fn Core::carries(self : Core, s : Scope) -> Unit {
       }
       http_client::Action::Close(id) => match self.wires.get(id) { Some(wire) => wire.out.ends(w); None => () }
       http_client::Action::Response(n, answer) => self.answers(n, answer.status, answer.body.to_string())
-      http_client::Action::Error(n, why) => self.answers(n, 0, why.to_string())
+      // (-1: there was no connection for it to go out on)
+      http_client::Action::Error(n, why) => self.answers(n, if self.asked.get(n) is Some(id) && self.asks.get(id) == Some(false) { -1 } else { 0 }, why.to_string())
     }
   }
 }
@@ -694,7 +712,7 @@ fn Core::doubt(self : Core) -> Unit {
   let now = clock_now_ms(self.w)
   for id in self.wires.keys() {
     match self.wires.get(id) {
-      Some(wire) if wire.out.waker is Some(_) && !wire.out.over => {
+      Some(wire) if wire.out.is_up() => {
         let silent = now - wire.heard_ms
         // (less than none: the clock was set back)
         if silent > quiet_ms || silent < 0L {
