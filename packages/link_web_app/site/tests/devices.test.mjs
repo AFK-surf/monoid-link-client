@@ -481,10 +481,11 @@ test("removing this device clears the active chat, history, name and unfinished 
   assert.equal(await read('pick("#removed-here p").textContent'), "已同步的聊天从这台清除了，其他设备上还在。");
   assert.equal(await read('pick("#ime").value'), "");
   assert(!await read('pick("#app").textContent.includes("Old")'));
-  assert.deepEqual(await read("calls"), []);
+  // Whoever is kept here may still have it in the list: it is not read there.
+  assert.deepEqual(await read("calls"), [{ t: "ChatUp", a: [""] }]);
   assert(await read('pick("#copy-ai").offsetWidth && !pick("#history").offsetWidth'));
   await key("Enter", 13);
-  assert.deepEqual(await read("calls"), []);
+  assert.equal(await read("calls.length"), 1);
   await click("#app-me");
   assert.equal(await read('pick("#dialog-body input").value'), "");
   assert(!await read('pick("#open-devices") || pick("#dialog-body .danger")'));
