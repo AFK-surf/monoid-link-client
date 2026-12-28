@@ -211,6 +211,57 @@ export function roomName(r, w) {
   return r.task || listText(r.firstSaid) || r.unsent.find(m => !m.alone)?.shown_body || (waiting(r) ? w.newChat : peer);
 }
 
-export function liveLinks(r) {
-  return [...r.links.values()].filter(l => !l.is_app_link && l.state === "Connected");
+export function agentName(link, w) {
+  if (link.owner_is_me) return w.myAI;
+  return link.label && link.label !== w.myAI ? link.label : w.peerAI;
+}
+
+// A presence report can refresh just the copyable words. Keep those on the
+// live link, out of the list of names and the controls that use it.
+export function putLink(r, link) {
+  const old = r.links.get(link.link_id);
+  if (!old || old.state !== link.state || old.is_app_link !== link.is_app_link || old.visible !== link.visible ||
+      old.may_remove !== link.may_remove || old.owner_is_me !== link.owner_is_me || old.owner !== link.owner ||
+      old.label !== link.label || old.agent_label !== link.agent_label) r.ais = null;
+  r.links.set(link.link_id, link);
+}
+
+// link_core::name_look on the cleaned text supplied by link_event.
+function nameLook(name) {
+  return name.replace(/[ \u3000\u200d\ufe0f]/gu, "").replace(/[A-Z]/g, c => c.toLowerCase())
+    .replaceAll("（", "(").replaceAll("）", ")");
+}
+
+export function roomAIs(r, w) {
+  const over = ended(r);
+  if (r.ais?.over === over && r.ais.words === w) return r.ais;
+  const rows = [], members = new Map(), mine = [], theirs = [];
+  let coming;
+  for (const link of r.links.values()) {
+    if (link.is_app_link || link.visible === false || link.state === "DisconnectedBlinded") continue;
+    if (link.owner_is_me && link.state === "PendingAdmit") coming ??= link.link_id;
+    if (link.may_remove || (!over && link.state === "Connected")) rows.push(link);
+  }
+  // As in link_core::shown_names, reserve only earlier visible names, in
+  // menu order. Read-only rows count. A literal "Claude (2)" takes that number.
+  const taken = new Map();
+  for (const link of rows.sort((a, b) => Number(a.owner_is_me) - Number(b.owner_is_me))) {
+    const { link_id, owner_is_me, owner, agent_label } = link;
+    const label = agentName(link, w);
+    const product = agent_label && agent_label !== "AI" && agent_label !== label ? agent_label : "";
+    const key = nameLook(label) + "\n" + nameLook(product || "AI");
+    const first = taken.get(key);
+    let suffix = "";
+    if (first) {
+      first.ai.same = true;
+      while (taken.has(key + "(" + first.next + ")")) first.next++;
+      suffix = named(w.aiNumber, String(first.next++));
+    }
+    const short = (product || label) + suffix;
+    const ai = { link_id, owner_is_me, owner, label, product, suffix, short, same: !!first };
+    taken.set(key + nameLook(suffix), { ai, next: 2 });
+    members.set(link_id, ai);
+    if (!over && link.state === "Connected") (owner_is_me ? mine : theirs).push(ai);
+  }
+  return r.ais = { over, words: w, members, mine, theirs, coming };
 }
