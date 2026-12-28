@@ -49,6 +49,7 @@ const TAKEN_AWAY: ReadonlyArray<readonly [RegExp, string, string]> = [
   [APK_RE, "application/vnd.android.package-archive", FOR_GOOD],
   [/^\/app\/android\.json$/, "application/json", ASKED_AGAIN],
 ];
+const PART_RE = /^bytes=(\d+)-(\d*)$/;
 const PAIR_ROOM_RE = /^[0-9a-f]{32}$/;
 const PAGE_HEADERS = [
   ["Cache-Control", ASKED_AGAIN],
@@ -176,6 +177,74 @@ function withSecurityHeaders(resp: Response, extra?: ReadonlyArray<readonly [str
   return new Response(resp.body, init);
 }
 
+/** (of the Workers runtime: says how long its body is, and breaks off if it turns out otherwise) */
+declare class FixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
+  constructor(length: number);
+}
+
+/** What stands from `from` to right before `to`. No more is read than that takes. */
+function cut(body: ReadableStream<Uint8Array>, from: number, to: number): ReadableStream<Uint8Array> {
+  const reader = body.getReader({ mode: "byob" });
+  let at = 0;
+  const part = new ReadableStream<Uint8Array>({
+    async pull(out) {
+      while (at < to) {
+        const { value: piece } = await reader.read(new Uint8Array(Math.min((at < from ? from : to) - at, 1 << 16)));
+        if (!piece?.length) throw new Error("the file is shorter than was written down");
+        at += piece.length;
+        if (at > from) return out.enqueue(piece);
+      }
+      out.close();
+      await reader.cancel();
+    },
+    cancel: why => reader.cancel(why),
+  }, { highWaterMark: 0 });
+  return part.pipeThrough(new FixedLengthStream(to - from));
+}
+
+/** How many bytes the app at `pathname` has. The host of the files does not tell the Worker that: the build wrote it down. */
+async function sizeOfApp(files: Fetcher, { origin, pathname }: URL): Promise<number> {
+  const says = await files.fetch(new Request(`${origin}/app/android.json`));
+  const app: { version?: string; bytes?: number } = says.ok ? await says.json() : {};
+  return pathname === `/app/monoid-link-${app.version}.apk` ? app.bytes ?? 0 : 0;
+}
+
+/**
+ * The app, to whoever may have a part of it. It is large for the network of a phone, and the host of the files gives them only
+ * whole: what a download that broke off still lacks is cut out here, so that it goes on from where it was.
+ */
+async function appFrom(request: Request, files: Fetcher, url: URL): Promise<Response> {
+  const forFile = new Headers(request.headers);
+  for (const name of ["range", "if-range", "if-match"]) forFile.delete(name);
+  const whole = await files.fetch(new Request(request, { headers: forFile }));
+  if (whole.status !== 200) return whole;
+
+  const headers = new Headers(whole.headers);
+  headers.set("Accept-Ranges", "bytes");
+  const none = (status: number) => {
+    void whole.body?.cancel();
+    headers.delete("Content-Length");
+    return new Response(null, { status, headers });
+  };
+  // A part goes only with parts of the very same file. Whoever has another gets this one whole, or nothing if they say so.
+  const tag = headers.get("etag");
+  const only = request.headers.get("if-match");
+  if (only && only !== "*" && !only.split(",").some(one => one.trim() === tag)) return none(412);
+  const [, first, last] = PART_RE.exec(request.headers.get("range") ?? "") ?? [];
+  const same = (request.headers.get("if-range") ?? tag) === tag;
+  const size = first && same && whole.body ? await sizeOfApp(files, url) : 0;
+  const from = Number(first);
+  const to = last ? Math.min(Number(last) + 1, size) : size;
+  if (size && from >= size) {
+    headers.set("Content-Range", `bytes */${size}`);
+    return none(416);
+  }
+  if (!whole.body || !(from < to)) return new Response(whole.body, { headers });
+  headers.set("Content-Range", `bytes ${from}-${to - 1}/${size}`);
+  headers.set("Content-Length", String(to - from));
+  return new Response(cut(whole.body, from, to), { status: 206, headers });
+}
+
 function jsonNotFound(): Response {
   return withSecurityHeaders(
     new Response(JSON.stringify({ error: "not_found" }), {
@@ -264,12 +333,16 @@ export default {
 
     const taken = TAKEN_AWAY.find(([name]) => name.test(pathname));
     if (taken) {
-      const fileResp = await env.ASSETS.fetch(request);
+      const isApp = APK_RE.test(pathname);
+      const fileResp = await (isApp ? appFrom(request, env.ASSETS, url) : env.ASSETS.fetch(request));
       if (fileResp.ok || fileResp.status === 304) {
         return withSecurityHeaders(fileResp, [["Content-Type", taken[1]], ["Cache-Control", taken[2]]]);
       }
+      if (fileResp.status === 412 || fileResp.status === 416) {
+        return withSecurityHeaders(fileResp, [["Cache-Control", "no-store"]]);
+      }
       // (whoever kept the address of an older app is shown where the newest is)
-      return APK_RE.test(pathname)
+      return isApp
         ? withSecurityHeaders(Response.redirect(`${url.origin}/app`, 302), [["Cache-Control", "no-store"]])
         : jsonNotFound();
     }
