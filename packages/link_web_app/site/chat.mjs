@@ -265,7 +265,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function showAudience(r, name, shared) {
     // A click can fall between a new recipient list and the next paint.
     if (!name) shownTo = null;
-    else if (shownTo?.ids !== r.asides || shownTo.name !== name) shownTo = { ids: r.asides, name };
+    else if (shownTo?.ids !== r.asides || shownTo.name !== name) {
+      const retry = r.asides.length === 1 ? named(w.resendTo, name) : named(w.resendToMany, String(r.asides.length));
+      shownTo = { ids: r.asides, name, retry };
+    }
     // Keep tracking the recipient for retries of existing private messages.
     if (canChooseAudience) {
       const audience = byId("audience");
@@ -931,7 +934,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     else messages.show({ id: state.enter ? "joining" : r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
       me: w.me, peer, online: on && title.hidden, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
       inviting: open && !state.enter && waiting(r) && !links.length && !coming,
-      hasAgents: !!links.length, canTell: !!name, status: r.folded ? r.status : r.question,
+      hasAgents: !!links.length, privateRetry: shownTo?.retry, status: r.folded ? r.status : r.question,
       working: signals.size && !disconnected() ? [...theirs, ...mine].filter(l => signals.has(l.link_id))
         .map(link => ({ link, author: agentName(link) })) : [] });
     if (list.open) fillList();

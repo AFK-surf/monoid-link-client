@@ -62,7 +62,7 @@ function openSite({ site, root, mobile, w, lang, actions, back, pair, privacy, p
   }
   function show(working, from) {
     window_.show({ id: "example" + current, messages: from ? told.slice(from) : told, revision, unsent: [], me: w.me, peer: w.peer, online: true, ended: false,
-      phone: mobile.matches, split: root.clientWidth >= 1000, folded: false, inviting: false, hasAgents: true, canTell: false, status: null,
+      phone: mobile.matches, split: root.clientWidth >= 1000, folded: false, inviting: false, hasAgents: true, status: null,
       working: working ? [{ link: working.mine ? mine : theirs, author: working.author }] : [] }, true);
   }
   // In a low window the earlier turns step back whole. None is cut in half under the bar.
