@@ -22,17 +22,17 @@ fn RoomScrollEntry::seek_message(self : RoomScrollEntry, key : Int64) -> Unit {
 }
 
 fn is_human_comment(m : model::ChatMessage) -> Bool {
-  m.seq > 0L && !model::is_unsent(m) && m.row == 0L && m.note == model::ChatNote::Said &&
+  m.seq > 0L && !model::is_unsent(m) && m.row == 0L && m.note.has_body() &&
     m.sender_kind == model::SenderKind::HumanDevice &&
     (m.speaker_role == model::SpeakerRole::MyHuman || m.speaker_role == model::SpeakerRole::PeerHuman)
 }
 
 /// Only shared remarks belong in the per-room index. A preview from an
 /// invitation and a local send still awaiting delivery stay in the transcript.
-fn human_comments(cur : model::UiSnapshot, room_id : String) -> Array[model::ChatMessage] {
+fn human_comments(cur : model::UiSnapshot, room_id : String, desk~ : Bool = false) -> Array[model::ChatMessage] {
   let out : Array[model::ChatMessage] = []
   for m in model::room_messages(cur, room_id) {
-    if is_human_comment(m) { out.push(m) }
+    if is_human_comment(m) && chat_speech(m, desk) { out.push(m) }
   }
   out
 }
@@ -58,6 +58,7 @@ struct MessageInputs {
   revision : Int
   date : (Int64, Int)
   folded : Bool
+  show_activity : Bool
   alone : Bool
   width : Double
   room : String
@@ -131,15 +132,23 @@ fn MessageHistory::update(self : MessageHistory, page : Page, now : MessageInput
   let first = if self.phone { model::words_of_link(cur, now.room) } else { "" }
   let height = if self.phone { mobile_estimator(now.date) } else { board_estimate }
   let estimate = fn(r : model::SaidRow) { height(r, now.width) + (if self.phone { 0.0 } else { board_space_before(r) }) }
-  if page.appended.v == now.revision && !now.alone && !now.folded && first == "" && self.cursor.has_timed_message() &&
-    previous is Some(before) && MessageInputs::{ ..before, revision: before.revision + 1 } == now {
+  let appended = page.appended.v == now.revision && !now.alone &&
+    previous is Some(before) && MessageInputs::{ ..before, revision: before.revision + 1 } == now
+  // A hidden delivery advances neither the visible speaker nor the clock.
+  // Rebuild if the first real message could displace a sequence-zero preview.
+  if appended && !self.phone && !now.show_activity {
+    let m = cur.messages[cur.messages.length() - 1]
+    if m.channel_id != now.room { return false }
+    if m.note == model::ChatNote::ComputerActivity && (self.cursor.has_timed_message() || self.rows.keys.get(0L) is None) { return false }
+  }
+  if appended && !now.folded && first == "" && self.cursor.has_timed_message() {
     let m = cur.messages[cur.messages.length() - 1]
     if m.channel_id != now.room { return false }
     let people = match model::find_channel(cur, now.room) { Some(ch) => ch.people; None => ImmArray::new() }
     let one = model::ChatMessage::{ ..m, who: m.who.among(people) }
     let rows = [one]
     if m.speaker_role == model::SpeakerRole::MyHuman && self.rows.keys.get(question_key) is None {
-      before_reply(rows, cur, now.room)
+      before_reply(rows, cur, now.room, desk=!self.phone)
     }
     for r in model::said_rows(rows, now.date.0, now.date.1, self.opened_ms, cursor=self.cursor) {
       self.data.push(r)
@@ -149,7 +158,7 @@ fn MessageHistory::update(self : MessageHistory, page : Page, now : MessageInput
   }
   self.cursor = model::SaidCursor::new()
   let all = if now.alone { [] } else {
-    let shown = shown_messages(cur, now.room, now.folded)
+    let shown = shown_messages(cur, now.room, now.folded, desk=!self.phone, show_activity=now.show_activity)
     model::said_rows(shown, now.date.0, now.date.1, self.opened_ms, first~, cursor=self.cursor)
   }
   let reuse = previous is Some(last) && last.width == now.width && last.room == now.room
@@ -169,9 +178,48 @@ fn MessageHistory::update(self : MessageHistory, page : Page, now : MessageInput
   true
 }
 
+/// Keep the next message when folding or hiding records removes the reading
+/// position. A run of records at the very end has only a preceding neighbour.
+fn MessageRows::surviving(self : MessageRows, old : MessageRows, was : Option[(Int64, Double)], preceding~ : Bool = true) -> Option[(Int64, Double)] {
+  if was is Some((key, _)) && self.keys.get(key) is None && old.keys.get(key) is Some(start) {
+    for i in start.index..<old.order.length() {
+      let s = old.order[i]
+      if self.keys.get(s.key) is Some(_) { return Some((s.key, old.read_top(s))) }
+    }
+    if preceding {
+      for i = start.index - 1; i >= 0; i = i - 1 {
+        let s = old.order[i]
+        if self.keys.get(s.key) is Some(_) { return Some((s.key, old.read_top(s))) }
+      }
+      return None
+    }
+  }
+  was
+}
+
+/// On a return visit the expanded rows are gone. Only a hidden record can
+/// transfer its place to another message. Its offset belonged to the old row.
+fn MessageHistory::restore_y(self : MessageHistory, page : Page, room : String, saved : (Int64, Double), inset : Double) -> Option[Double] {
+  let (key, offset) = saved
+  if self.rows.keys.get(key) is Some(s) { return Some(self.rows.read_top(s) + inset - offset) }
+  guard !self.phone && self.previous is Some(now) && !now.show_activity && now.room == room &&
+    room != "" && key > 0L && model::find_channel(page.shown.v, room) is Some(_) else { return None }
+  let mut found = false
+  let mut before : Option[MessageSlot] = None
+  for m in model::room_messages(page.shown.v, room) {
+    if m.row != 0L || m.seq <= 0L { continue }
+    if m.note == model::ChatNote::ComputerActivity && page.key_of(m) == key { found = true }
+    if m.note == model::ChatNote::Said && self.rows.keys.get(page.key_of(m)) is Some(s) {
+      if found { return Some(self.rows.read_top(s) + inset) }
+      before = Some(s)
+    }
+  }
+  if found && before is Some(s) { Some(self.rows.read_top(s) + inset) } else { None }
+}
+
 /// `row` receives only visible messages and a screen of overscan on either side.
 /// The returned function tells whether questions already have a row here.
-fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : RoomScrollEntry, how : MessageLayout, chat : () -> String, folded : signals::Signal[Bool], row : (view::View, model::SaidRow, () -> model::SaidRow) -> Unit) -> () -> Bool {
+fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : RoomScrollEntry, how : MessageLayout, chat : () -> String, folded : signals::Signal[Bool], row : (view::View, model::SaidRow, () -> model::SaidRow) -> Unit, show_activity~ : () -> Bool = fn() { false }) -> () -> Bool {
   let phone = how is MessageLayout::Phone(_, _)
   let stands = match how { MessageLayout::Board(f) => f; _ => fn() { false } }
   let above = match how { MessageLayout::Phone(_, f) => f; _ => fn() { Some(board_history_inset) } }
@@ -193,21 +241,13 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
     let inner = wide - 2.0 * (if phone { mobile_tokens::sp_16 } else { board_text_in })
     let w = if !phone && inner > board_text_max { board_text_max } else { inner }
     let alone = stands()
-    MessageInputs::{ revision: page.history_revision(), date: page.day.get(), folded: folded.get(), alone, width: w, room: chat() }
+    MessageInputs::{ revision: page.history_revision(), date: page.day.get(), folded: folded.get(), show_activity: show_activity(), alone, width: w, room: chat() }
   }, fn(now : MessageInputs) -> Unit {
     let was = anchor()
     let old = history.rows
     if !history.update(page, now) { return () }
     if page.notices is Some(_) { offer.set(history.offer_replies(page)) }
-    let next = history.rows
-    // If folding hid the anchor, keep the next surviving message in place.
-    if was is Some((key, _)) && next.keys.get(key) is None && old.keys.get(key) is Some(start) {
-      for i in start.index..<old.order.length() {
-        let s = old.order[i]
-        if next.keys.get(s.key) is Some(_) { return place(Some((s.key, old.read_top(s)))) }
-      }
-    }
-    place(was)
+    place(history.rows.surviving(old, was, preceding=!phone))
   })
   // Restore the key once the parts above the history have their size. Old
   // pixels alone cannot locate a message among newly estimated rows.
@@ -217,9 +257,9 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
     if saved.v is Some(_) && history.rows.order.length() > 0 { return above() }
     None
   }, fn(inset : Option[Double]) -> Unit {
-    if inset is Some(h) && saved.v is Some((key, offset)) {
+    if inset is Some(h) && saved.v is Some(reading) {
       saved.v = None
-      if history.rows.keys.get(key) is Some(s) { scroll.put(history.rows.read_top(s) + h - offset) }
+      if history.restore_y(page, entry.channel_id, reading, h) is Some(target) { scroll.put(target) }
     }
   })
   parent.reacts(fn() {

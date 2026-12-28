@@ -13,9 +13,17 @@ Use the existing signed `MsgType::Text` envelope. Pass the complete output of
 short, public sentence such as “想读取你选择的文本文件”. Use fixed, localized wording. Never
 interpolate file names, paths, contents, shell names, input, screens, errors, IDs or private
 decisions into the sentence or labels. Keep payloads out of logs and cached receipt metadata.
-Anyone in the chat sees these words, the sender, timing and the presence of the
-extension. The request and result are private. A sentence, a quoted message, a label, an
-`aside` or an old client's reply can never initiate or authorize an action.
+Everyone in the chat receives the public sentence and can see who sent it, when
+it was sent and that the extension is present. The request and result are private.
+A sentence, a quoted message, a label, an `aside` or an old client's reply can never
+initiate or authorize an action.
+
+Desktop clients that recognize the fixed request and reply notices can collapse
+them by default. Choose **Show computer activity** in that chat's menu to see them.
+Ordinary messages with the same wording, messages from unidentified senders and
+older cached messages without an activity marker remain visible as usual.
+This classification affects only the display. It leaves verification, permissions
+and chat membership unchanged.
 
 The caller owns the clock, verified chains, keys, randomness and in-memory session state.
 The codec works only with the values passed in. Handle incoming messages in this order.
@@ -85,14 +93,45 @@ model may see both the current display and lines that recently scrolled out of v
 The person can stop sharing at any time. This ends the terminal and may stop programs
 running in it.
 
-Sharing alone starts no process. By default, identify the agent and explain the risks
-when sharing and before the first Run. Show the entire proposal, including line
-breaks, before enabling Run. In continuous mode, keep the mode, agent, deadline
-and controls visible. Show only the last input sent even if the terminal does not echo
-it. Keep it separate from the current screen and any new proposal. Retain its
-scroll position until the next input is sent.
-Clear it when sharing ends. Show an explicit empty input as Enter. In either
-case recheck permission for each request before sending exactly that input
+Sharing alone starts no process. Keep the conversation in view by default.
+In both input modes, keep the agent's identity, mode, deadline
+and controls such as **Interrupt** and **Stop sharing** visible.
+
+**Details** starts collapsed and covers only the current session on this computer.
+Show the action status and the current terminal screen when available.
+Start showing the last input only after the desktop sends input in continuous
+mode during this session. Enter alone counts. Until sharing ends, each new
+input sent replaces the previous one, even after the person switches back to
+per-input approval. Show the last input even if the terminal does not echo it.
+Keep it separate from the screen and any new proposal. Retain its scroll
+position until the next input is sent.
+Clear it when sharing ends. Show an explicit empty input as Enter.
+
+By default, identify the agent and explain the risks when sharing and before the
+first **Run**. With per-input approval, the person can choose **Decline** without
+opening the proposal. **View action** opens only the current proposal,
+independently of **Details**.
+Show the full input, including line breaks. The person must review it and scroll
+to the bottom if needed. Enable **Run** only while the proposal is open, its end
+is visible and the delay to prevent accidental clicks has elapsed. Each new
+proposal starts collapsed and requires a fresh review.
+
+When the desktop recognizes a whole input line, a local title can name the action
+and target, or just the action in a narrow space. For a proposal to append a line
+to `sample.txt` and read the file back, **View action** can show `+ final` on a
+separate line before the full input. The same review applies to unrecognized input.
+Neither the title nor the preview grants permission, identifies the running
+program, resolves a path or confirms success.
+
+With **Details** closed and no proposal pending, **Last sent** can show a
+title if the desktop recognizes the last input it sent. This applies in
+continuous mode and after the person switches back to per-input approval.
+Approvals and controls take priority when space is tight. **Details** still
+shows the original record. Titles and previews stay on the sharing computer.
+They never enter the chat or its cache. Everyone still receives the same fixed
+public notices.
+
+In either mode, recheck permission for each request before sending the exact input
 followed by one Enter.
 Never replay or retry input. Only the first approved line can start a terminal. Each
 connection can have at most one instance.
@@ -106,10 +145,11 @@ An agent's Interrupt never changes this choice.
 
 Once the first approved line has returned a confirmed live result, the desktop can
 handle each new `Screen` or `Interrupt` request for that same instance without another
-click. Show each action and its status locally. Neither action may start a process or
-supply input. All three actions require a fresh runtime authorization and both a
-single-use request permit and a live connection permit. Revoke both immediately on
-disconnect or loss of authority. Local display updates alone never send a reply.
+click. The person can open **Details** to see each action and its status.
+Neither action may start a process or supply input. All three actions
+require a fresh runtime authorization and both a single-use request permit and a
+live connection permit. Revoke both immediately on disconnect or loss of authority.
+Local display updates alone never send a reply.
 
 Check for new requests just after confirming the offer and on live notifications for
 this chat. An event in another chat may refresh both chats. Check for revocation and

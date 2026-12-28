@@ -5,6 +5,7 @@ import "desktop_ui"
 import "hostapi"
 import "invar_icons"
 import "signals"
+import "text"
 import "ui"
 import "view"
 
@@ -45,6 +46,13 @@ fn terminal_button_height(v : view::View, size : desktop_ui::ButtonSize) -> Doub
   if size == .M { height.max(ui::room_least()) } else { height }
 }
 
+fn terminal_says_text(words : () -> String) -> view::Live[Option[view::Said]] {
+  view::Live::By(fn() {
+    let label = words()
+    if label == "" { None } else { Some(view::said(view::Role::Text, label=label)) }
+  })
+}
+
 fn terminal_disclosure(mine : Bool) -> String {
   let _ = lang_seen()
   if mine { terminal_consent() } else { terminal_consent() + " " + terminal_peer() }
@@ -63,154 +71,254 @@ fn terminal_wrapped(v : view::View, text : String, style : desktop_tokens::TextS
   ui::host_words_measure(text, look, width.max(1.0), scale).1
 }
 
+fn terminal_shell_label() -> String { if ui::platform() == 3 { "PowerShell" } else { "zsh" } }
+
+fn terminal_button_width(v : view::View, size : desktop_ui::ButtonSize, label : String) -> Double {
+  let m = desktop_ui::control_at(v, size.step())
+  let text = desktop_ui::words_width(v, label, m.words, desktop_tokens::btn_weight).ceil()
+  (text + 2.0 * m.pad).max(desktop_ui::hit_of(v)).max(ui::room_least())
+}
+
+// Reserve a whole last chat row, including the author or the time above
+// a bubble. These are the scrolling board's insets, not extra padding
+// on the terminal. All unused space still belongs to the conversation.
+fn terminal_chat_height(panel : view::View, line : Double) -> Double {
+  let author = desktop_tokens::style_line_of(panel, desktop_tokens::msg_name_style)
+  let words = desktop_tokens::style_line_of(panel, desktop_tokens::msg_style)
+  let time = desktop_tokens::style_line_of(panel, desktop_tokens::msg_meta_style)
+  let answer = author + desktop_tokens::msg_para_gap + words
+  let message = time + desktop_tokens::msg_meta_gap + person_height(line)
+  board_history_inset + answer.max(message) + 36.0
+}
+
+// Count real graphemes. The name is still one separate elidable label.
+fn terminal_name_start(name : String) -> String {
+  let mut count = 0
+  for end in text::graphemes_utf8(name) {
+    if end > 0 { count = count + 1 }
+    if count == 4 && end < name.length() { return name.slice(0, end).to_string() + "…" }
+  }
+  name
+}
+
+#derive(Eq)
+struct TerminalColumns {
+  grow : Double
+  width : Double
+  height : Double
+  shell_inside : Bool
+  shell_above : Bool
+}
+
+// Two ordinary rows or one enlarged row, including space at the scroll limit.
+fn terminal_record_row(panel : view::View) -> Double {
+  desktop_tokens::style_line_of(panel, .Body).max(2.0 * desktop_tokens::TextStyle::Body.line()) + desktop_tokens::sp_2
+}
+
+// Only open history measures these labels. Always allow for an
+// interrupt and for the late cut flag, even before either has arrived.
+fn terminal_columns(panel : view::View, width : Double, row : Double, available : Double,
+  reviewing : Bool, enter : Bool, inner : Double) -> TerminalColumns {
+  let gap = desktop_tokens::sp_4
+  let caption = desktop_tokens::style_line_of(panel, .Caption)
+  let head = caption + desktop_tokens::sp_2
+  let missing = terminal_incomplete()
+  let picture = said_beside(terminal_picture(), missing)
+  let interrupted = said_beside(terminal_activity(.LocalInterrupt(true)), missing)
+  let sent = if enter { terminal_last_enter() } else { terminal_last_input() }
+  let shell = desktop_ui::words_width(panel, terminal_shell_label(), .Caption, desktop_tokens::w_regular).ceil()
+  let pair = fn(grow : Double) {
+    let right = (width - desktop_tokens::sp_12) / (grow + 1.0)
+    let left = right * grow
+    let screen = terminal_wrapped(panel, picture, .Caption, left)
+      .max(terminal_wrapped(panel, interrupted, .Caption, left)) + inner + row
+    let last = terminal_wrapped(panel, sent, .Caption, right) + (if enter { 0.0 } else { inner + row })
+    let height = screen.max(last) + head
+    if !reviewing || height <= available || right <= shell + gap {
+      return TerminalColumns::{ grow, width: right, height, shell_inside: false, shell_above: false }
+    }
+    // With two headings of different heights the shorter one can often
+    // take the shell name, without losing a single line from either reader.
+    let above = screen.max(last + caption + inner)
+    let beside = if enter { height } else {
+      screen.max(terminal_wrapped(panel, sent, .Caption, right - shell - gap) + inner + row)
+    }
+    let inside = above.min(beside) < height
+    TerminalColumns::{ grow, width: if inside && beside <= above { right - shell - gap } else { right },
+      height: height.min(above).min(beside), shell_inside: inside, shell_above: inside && above < beside }
+  }
+  let wide = pair(2.0)
+  if wide.height <= available && !wide.shell_inside { return wide }
+  let even = pair(1.0)
+  if wide.height <= even.height { wide } else { even }
+}
+
 #derive(Eq)
 struct TerminalLayout {
   lines : Int
   compact : Bool
   gap : Double
+  bar : Double
+  mode_row : Option[(Double, Double)]
+  history : Double
   across : Bool
-  screen_grow : Double
-  sent_width : Double
-  upper : Double
-  lower : Double
-  spare : Double
-  header_limit : Double
-  full : Double
+  columns : TerminalColumns
+  review : Double
+  preview_title_style : desktop_tokens::TextStyle
   inset : Double
   disclosure : desktop_tokens::TextStyle
   scroll_notice : Bool
   decisions : Double
+  hint_width : Double
+  recent_row : Bool
 }
 
-// Size for the largest combination that can arrive during this share.
-// Never use a changing screen, the current scroll or the presence of a
-// proposal to decide where a button will stand.
+// The line cap depends on the share's capabilities and on the window,
+// never on the draft, a pending request, Escape, or either disclosure.
 fn terminal_layout(panel : view::View, room : Double, dock : (Double, Double), identity : Double,
-  status : Double, paired : Bool, mine : Bool, mode : (Double, Double, Double)) -> TerminalLayout {
+  mode : (Double, Double, Double), paired : Bool, summary : Double, reviewing : Bool,
+  first : Bool, mine : Bool, details : Bool, sent : Bool, continuous : Bool, enter : Bool) -> TerminalLayout {
   let width = match panel.laid_size_told() { Some(size) => size.0; None => board_text_max }
+  let _ = lang_seen()
+  let gap = desktop_tokens::sp_4
+  let small = desktop_tokens::sp_2
+  let pad = desktop_tokens::sp_8
   let body = desktop_tokens::style_line_of(panel, .Body)
-  let note = desktop_tokens::style_line_of(panel, .Footnote).max(17.0)
+  let caption = desktop_tokens::style_line_of(panel, .Caption)
+  let footnote = desktop_tokens::style_line_of(panel, .Footnote)
+  let note = footnote.max(17.0)
   // The editor pairs the composer font size with the message line height.
   let line = ui::sp_line_at(ui::font_scale(), desktop_tokens::composer_style.size(), desktop_tokens::msg_style.line())
-  let outside = field_tall - desktop_tokens::msg_style.line()
-  let one = field_tall.max(outside + line)
+  let one = field_tall.max(field_tall - desktop_tokens::msg_style.line() + line)
   let two = one + line
   let six = one + 5.0 * line
   let target = (panel.window_h() * 0.47).min(392.0)
-  let _ = lang_seen()
+  let tools = terminal_button_height(panel, .S).max(ui::room_least())
+  let base = identity + small + tools
+  let extra = if mode.0 == width && mode.1 == ui::font_scale() { (mode.2 - tools).max(0.0) } else { 0.0 }
+  let again = terminal_wrapped(panel, terminal_esc_again(), .Caption, width) + small
+  let switched = if paired { again + terminal_wrapped(panel, terminal_switched(), .Caption, width) } else { again }
+  let hint = width - terminal_toggle_width(panel) -
+    terminal_button_width(panel, .M, computer_decline()) - terminal_button_width(panel, .M, terminal_run()) - 3.0 * gap
   let button = terminal_button_height(panel, .M)
-  let m = desktop_ui::control_at(panel, desktop_ui::ButtonSize::M.step())
-  let button_width = fn(text : String) {
-    desktop_ui::hit_of(panel).max(desktop_ui::words_width(panel, text, m.words, desktop_tokens::btn_weight) + 2.0 * m.pad)
+  let decisions = button.max(terminal_wrapped(panel, terminal_read_all(), .Caption, hint))
+    .max(terminal_wrapped(panel, computer_busy(), .Caption, hint))
+  let asking = button.max(terminal_wrapped(panel, terminal_request_summary(false), .Footnote, hint))
+    .max(terminal_wrapped(panel, terminal_request_summary(true), .Footnote, hint))
+  let chat = terminal_chat_height(panel, line)
+  let folded = chat + (asking + switched).max(extra)
+  let preview_width = width - 2.0 * pad
+  let title = terminal_wrapped(panel, terminal_input(), .Footnote, preview_width)
+  let read = terminal_read_height.max(title + gap + body + small)
+  let row = terminal_record_row(panel)
+  let head = caption + small
+  let stacked = 2.0 * row + 3.0 * note + 1.0
+  let proposal = read + decisions + 3.0 * pad
+  let full = proposal + stacked + 4.0 * small + head
+  let single = read + decisions + 3.0 * small + row + gap + 2.0 * note + head
+  let usable = room - dock.0 - base - 1.0
+  let normal = desktop_tokens::sp_20 + 4.0 * gap
+  let compact = usable < normal + six + folded.max(if paired { full + 4.0 * (gap - small) } else { single })
+  let step = if compact { small } else { gap }
+  let mut preview = title + step + body + small
+  let space = usable - (if compact { small } else { desktop_tokens::sp_20 }) - 4.0 * step
+  let narrow = paired && space - two < full
+  let reserve = if narrow {
+    read + decisions + 3.0 * small + row + 2.0 * note + step + head
+  } else if paired { full } else { single }
+  let mut lines = if narrow { 2 } else { 6 }
+  while lines > 1 {
+    if space - (one + (lines - 1).to_double() * line) >= reserve.max(folded) { break }
+    lines = lines - 1
   }
-  // Keep the same row when the scroll hint goes away or is replaced by the busy message.
-  let hint = width - button_width(computer_decline()) - button_width(terminal_run()) - 2.0 * desktop_tokens::sp_8
-  let decisions = button.max(terminal_wrapped(panel, terminal_read_all(), .Footnote, hint))
-    .max(terminal_wrapped(panel, computer_busy(), .Footnote, hint))
-  let title = terminal_wrapped(panel, terminal_input(), .Footnote, width - 2.0 * desktop_tokens::sp_8)
-  let preview = title + desktop_tokens::sp_4 + body + desktop_tokens::sp_2
-  let read = terminal_read_height.max(preview)
-  let proposal = read + 3.0 * desktop_tokens::sp_8 + decisions
-  let normal_full = target.max(2.0 * read + 4.0 * desktop_tokens::sp_8 + decisions)
-  // Retain the original allowance for Escape if the normal status is shorter.
-  let baseline = desktop_tokens::TextStyle::Footnote.line().max(17.0)
-  let header = identity + desktop_tokens::sp_2 + status.max(if paired { 2.0 * baseline } else { baseline })
-  let usable = room - dock.0 - header.max(terminal_button_height(panel, .S)) - 1.0
-  let record = 2.0 * body + desktop_tokens::sp_2
-  let stacked = 2.0 * record + 3.0 * note + 1.0
-  let gaps = if paired { 3.0 } else { 2.0 }
-  let normal = desktop_tokens::sp_20 + desktop_tokens::sp_12 + gaps * desktop_tokens::sp_8
-  let minimum = if paired { proposal + stacked + 4.0 * desktop_tokens::sp_4 } else { normal_full }
-  let compact = usable < normal + minimum + six
-  let inner = if compact { desktop_tokens::sp_2 } else { desktop_tokens::sp_4 }
-  let column = stacked + 4.0 * inner
-  let tight = usable - (gaps + 2.0) * desktop_tokens::sp_4
-  let small = if paired { tight < proposal + column + two } else { tight < normal_full + six }
-  let gap = if !compact { desktop_tokens::sp_8 } else if small { desktop_tokens::sp_2 } else { desktop_tokens::sp_4 }
-  let space = if compact { usable - 2.0 * desktop_tokens::sp_4 - gaps * gap } else { usable - normal }
 
-  // Use smaller vertical gaps before giving up a draft line. A first
-  // proposal needs the entire warning, its title and a complete code row.
-  // Only if none of the prose sizes fit does the warning scroll with it.
-  let words = terminal_disclosure(mine)
-  let available = space - one - decisions - preview
-  let prose = terminal_wrapped(panel, words, .Body, width)
-  let inset = if available < prose + 4.0 * desktop_tokens::sp_8 ||
-    (!paired && small && space < 2.0 * read + 4.0 * desktop_tokens::sp_4 + decisions + six) {
-    desktop_tokens::sp_2
-  } else if !paired && small { desktop_tokens::sp_4 } else { desktop_tokens::sp_8 }
-  let limit = available - 4.0 * inset
-  let (disclosure, notice) = if prose <= limit {
-    (desktop_tokens::TextStyle::Body, prose)
-  } else {
-    let foot = terminal_wrapped(panel, words, .Footnote, width)
-    if foot <= limit { (desktop_tokens::TextStyle::Footnote, foot) }
-    else { (desktop_tokens::TextStyle::Caption, terminal_wrapped(panel, words, .Caption, width)) }
-  }
-  let scroll_notice = notice > limit
-  let first = (if scroll_notice { preview } else { notice + preview }) + 4.0 * inset + decisions
-  let needed = first.max(2.0 * read + 4.0 * inset + decisions)
-  let manual = normal_full.min(space - six).max(needed)
-  // Return to the full-width records before adding a third line.
-  let across = paired && space < proposal + column + two
-  let upper_min = if across { record + 4.0 * note + inner } else { column }
-  let lines = if across {
-    if space >= (proposal + record + 2.0 * note + inner).max(first) + two { 2 } else { 1 }
-  } else {
-    let reserved = if paired { (proposal + column).max(first) } else { manual }
-    // Compare in the same order as the six-row cap above. Subtracting
-    // the reservation and dividing back can lose a row at an exact fit.
-    let mut n = 6
-    while n > 1 {
-      if space - (one + (n - 1).to_double() * line) >= reserved { break }
-      n = n - 1
+  // Only the actual editor occupies space. Keep both readers and all
+  // decision targets in place for the first frame of an Escape warning.
+  let field = dock.1.min(one + (lines - 1).to_double() * line)
+  let pinned = details && sent
+  let keep = if !pinned { if continuous { extra } else { 0.0 } }
+    else if reviewing { if narrow { again } else { switched } }
+    else { extra.max(switched) }
+  let bar = base + keep
+  // Reuse the first row of a wrapped toolbar after switching back.
+  // Only open history without a review has already reserved this space.
+  let mode_row = if pinned && !continuous && !reviewing && extra >= tools + small {
+    Some((width, extra - small))
+  } else { None }
+  let available = space - field + (if !details { step } else { 0.0 }) +
+    (if !reviewing && summary <= 0.0 { step } else { 0.0 })
+  let free = available - keep
+  // Before and after the first Escape, the same amount is available
+  // below the shell. Only the explanation above the records disappears.
+  let effect = if details && paired && !reviewing {
+    let shell = desktop_ui::words_width(panel, terminal_shell_label(), .Caption, desktop_tokens::w_regular).ceil()
+    terminal_wrapped(panel, terminal_switch_effect(), .Caption, width - shell - gap).max(caption) - caption
+  } else { 0.0 }
+  let stack = stacked + 4.0 * step + head
+  let request = if reviewing { read + decisions + 3.0 * small } else { summary }
+  let across = pinned && (narrow || free - request < stack + effect)
+  let columns = if across {
+    terminal_columns(panel, width, row, free - decisions - preview - 3.0 * small, reviewing, enter, step)
+  } else { TerminalColumns::{ grow: 1.0, width: 0.0, height: 0.0, shell_inside: false, shell_above: false } }
+  let records = if !details { 0.0 } else if first {
+    if reviewing { caption } else { head + note }
+  } else if sent {
+    if across { columns.height } else { stack }
+  } else { head + 2.0 * note + gap + row }
+
+  // Spend the rest on the exact preview, not on a percentage of the
+  // window. The well has two insets and there is one gap per sibling.
+  // A first review has no shell to pay for unless Details is actually open.
+  let mut preview_title_style = desktop_tokens::TextStyle::Footnote
+  let (review, inset, disclosure, scroll_notice) = if reviewing {
+    let available = free - records - decisions
+    // A shorter input heading can leave a full row in each history column.
+    if details && !first && across && available - 3.0 * small < preview {
+      let shorter = terminal_wrapped(panel, terminal_input(), .Caption, preview_width)
+      if shorter < title {
+        preview_title_style = desktop_tokens::TextStyle::Caption
+        preview = shorter + step + body + small
+      }
     }
-    n
-  }
-  let free = (space - dock.1.min(one + (lines - 1).to_double() * line)).max(0.0)
-  let wanted = target / 2.0 + 28.0
-  let usual = wanted.min(free - upper_min).max(proposal).min(free)
-  // Measure both routes back to review, including a late cut flag.
-  // Reserve a full row, its gap and the scroll's bottom allowance under
-  // the taller heading. Keep the wider screen on a tie.
-  let (records, screen_grow, sent_width) = if paired {
-    let missing = terminal_incomplete()
-    let picture = said_beside(terminal_picture(), missing)
-    let interrupted = said_beside(terminal_activity(.LocalInterrupt(true)), missing)
-    let sent = terminal_last_input()
-    let columns = fn(grow : Double) {
-      let right = (width - desktop_tokens::sp_12) / (grow + 1.0)
-      let left = grow * right
-      let heading = terminal_wrapped(panel, picture, .Caption, left)
-        .max(terminal_wrapped(panel, interrupted, .Caption, left))
-        .max(terminal_wrapped(panel, sent, .Caption, right))
-      (heading + body + 2.0 * desktop_tokens::sp_2, grow, right)
+    let (inset, style, scrolls, fixed) = if first {
+      let words = terminal_disclosure(mine)
+      let prose = terminal_wrapped(panel, words, .Body, width)
+      let inset = if available >= read + prose + 4.0 * pad { pad } else { small }
+      let limit = available - 4.0 * inset - preview
+      let (style, notice) = if prose <= limit { (desktop_tokens::TextStyle::Body, prose) }
+        else {
+          let foot = terminal_wrapped(panel, words, .Footnote, width)
+          if foot <= limit { (desktop_tokens::TextStyle::Footnote, foot) }
+          else { (desktop_tokens::TextStyle::Caption, terminal_wrapped(panel, words, .Caption, width)) }
+        }
+      let scrolls = notice > limit
+      let fixed = if scrolls { 3.0 * inset } else { notice + 4.0 * inset }
+      (inset, style, scrolls, fixed)
+    } else {
+      let inset = if available >= read + 3.0 * pad { pad } else { small }
+      (inset, desktop_tokens::TextStyle::Body, false, 3.0 * inset)
     }
-    let wide = columns(2.0)
-    let even = columns(1.0)
-    if wide.0 <= even.0 { wide } else { even }
-  } else { (0.0, 1.0, 0.0) }
-  // This limit is independent of the measured toolbar and of the draft's
-  // current line cap. A change of type must never undo its own selection.
-  let review = preview + decisions + desktop_tokens::sp_8
-  let header_limit = room - dock.0 - one - 1.0 - 2.0 * desktop_tokens::sp_4 -
-    gaps * desktop_tokens::sp_2 - records - review - 2.0 * desktop_tokens::sp_2
-  // The mode and the upper records share the same space, never both at
-  // once. Retain the last mode height after switching to manual review.
-  let spare = (free - usual).max(records.min(free - review - 2.0 * inset))
-  let mode_height = if mode.0 == width && mode.1 == ui::font_scale() { mode.2 } else { 0.0 }
-  let lower = if across {
-    usual.min((free - records.max(mode_height)).max(review + 2.0 * inset))
-  } else { usual }
-  let upper = (lower - 4.0 * (desktop_tokens::sp_4 - inner)).min(free - lower).max(0.0)
-  let full = manual.min(free)
-  TerminalLayout::{ lines, compact, gap, across, screen_grow, sent_width, upper, lower,
-    spare, header_limit, full, inset, disclosure, scroll_notice, decisions }
+    let remaining = available - fixed
+    let height = read.min(remaining).max(preview)
+    let reader = if scrolls { height } else {
+      // Allow for the title and Enter hint, one line of changes and two lines of input.
+      let short = 2.0 * footnote + 3.0 * body + 3.0 * step + small
+      height.max(short.min(remaining - chat))
+    }
+    (reader + fixed + decisions, inset, style, scrolls)
+  } else { (0.0, small, desktop_tokens::TextStyle::Body, false) }
+  let left = (free - (if reviewing { review } else { summary })).max(0.0)
+  let history = if !details { 0.0 } else if first && reviewing { caption } else {
+    let wanted = if first { target / 2.0 } else { target }
+    let used = wanted.min(left - effect).max(records)
+    (used + (if continuous { effect } else { 0.0 })).min(left)
+  }
+  TerminalLayout::{ lines, compact, gap: step, bar, mode_row, history, across, columns, review,
+    preview_title_style, inset, disclosure, scroll_notice, decisions, hint_width: hint, recent_row: free >= chat + small + caption }
 }
 
-fn TerminalSpace::fit(self : TerminalSpace, panel : view::View, page : Page, paired : Bool,
-  mine : Bool, identity : signals::Signal[Double], status : signals::Signal[Double],
-  mode : signals::Signal[(Double, Double, Double)]) -> () -> TerminalLayout {
+fn TerminalSpace::fit(self : TerminalSpace, panel : view::View, page : Page,
+  layout : (Double, (Double, Double)) -> TerminalLayout) -> () -> TerminalLayout {
   let room : signals::Signal[Option[Double]] = signals::signal(None)
   if page.under_head.v is Some((mid, _)) {
     let measure = fn(_x : Double, _y : Double, _w : Double, _h : Double) {
@@ -226,11 +334,11 @@ fn TerminalSpace::fit(self : TerminalSpace, panel : view::View, page : Page, pai
   let fit = panel.memo(fn() {
     let height = panel.window_h()
     let available = room.get().unwrap_or(height - 2.0 * board_in - 56.0)
-    terminal_layout(panel, available, self.dock.get(), identity.get(), status.get(), paired, mine, mode.get())
+    layout(available, self.dock.get())
   })
   panel.reacts(fit, fn(layout) {
     self.lines.set(layout.lines)
-    self.bottom.set(if layout.compact { desktop_tokens::sp_4 } else { desktop_tokens::sp_20 })
+    self.bottom.set(if layout.compact { desktop_tokens::sp_2 } else { desktop_tokens::sp_20 })
   })
   panel.owns(fn() { self.sharing.set(false); self.lines.set(6); self.bottom.set(desktop_tokens::sp_20) })
   fit
@@ -241,8 +349,8 @@ fn Computer::terminal_panel(self : Computer, at : view::View, gen : Int, space :
   let mine = start.target.mine
   let suffix = start.suffix
   let name = start.target.name
-  let paired = start.terminal is Some(t) && t.continuous is Some(_)
-  let shell = if ui::platform() == 3 { "PowerShell" } else { "zsh" }
+  let sample = terminal_name_start(name)
+  let paired = start.terminal is Some(t) && (t.continuous is Some(_) || t.last_input is Some(_))
   let active = fn() -> Bool {
     self.session.get() is Some(s) && s.generation == gen && s.terminal is Some(t) &&
       (t.phase == .Launching || t.phase == .Running)
@@ -253,13 +361,27 @@ fn Computer::terminal_panel(self : Computer, at : view::View, gen : Int, space :
   let close = fn() {
     if self.session.untracked() is Some(s) && s.generation == gen { self.stop(disconnect=true) }
   }
+  // These belong to this board and generation, never to the connection
+  // model. Neither disclosure owns the session's unmount callback.
+  let details = signals::signal(false)
+  let opened : signals::Signal[Option[String]] = signals::signal(None)
+  let quiet = signals::signal(0.0)
+  let protect = fn() {
+    let until = at.cause_at() + at.twice_ms().max(ui::double_click_ms)
+    quiet.set(until)
+    let _ = at.at_moment(until, fn() { if quiet.untracked() == until { quiet.set(0.0) } })
+  }
   // One screen position per terminal, including while a fresh input takes
   // some of its space. Every input review has its own scroll from the top.
   let screen_scroll = view::Scroll::new()
   screen_scroll.put(scroll_pos_inf())
   round_buttons(at, true)
   centred(at, board_text_max, fn(panel : view::View) {
-    let switch_back = fn() { continuous() && self.confirm_each(gen) }
+    let switch_back = fn() -> Bool {
+      if !continuous() || !self.confirm_each(gen) { return false }
+      protect()
+      true
+    }
     panel.owns(fn() {
       if self.session.untracked() is Some(s) && s.generation == gen { self.stop(unmount=true) }
     })
@@ -301,59 +423,8 @@ fn Computer::terminal_panel(self : Computer, at : view::View, gen : Int, space :
       close()
       true
     })
-    let gap = desktop_tokens::sp_8
-    let identity = signals::signal(if paired { 36.0 } else { 18.0 })
-    let status_height = signals::signal(0.0)
-    let mode_size = signals::signal((0.0, 0.0, 0.0))
-    let fit = space.fit(panel, self.flow.page, paired, mine, identity, status_height, mode_size)
-    let small_button = fn() { Some(terminal_button_height(panel, .S)) }
-    panel.gap(fn() { fit().gap })
-      .padding(fn() { (0.0, 0.0, 0.0, if fit().compact { desktop_tokens::sp_4 } else { desktop_tokens::sp_12 }) })
-    desktop_ui::Separator(panel)
-    panel.show(continuous, fn(mode : view::View) {
-      let inner = desktop_tokens::sp_2
-      let width = signals::signal(0.0)
-      // Decide from the original copy at the width left by Switch.
-      // The resulting height can only change the reader, never this choice.
-      let split = mode.memo(fn() -> (Bool, desktop_tokens::TextStyle) {
-        let _ = lang_seen()
-        let w = width.get()
-        let f = fit()
-        if !f.across || w <= 0.0 { return (false, .Body) }
-        let title = fn(style : desktop_tokens::TextStyle) {
-          terminal_wrapped(mode, terminal_continuous(), style, w, weight=desktop_tokens::w_semibold)
-        }
-        let button = terminal_button_height(mode, .S)
-        let ordinary = title(.Body)
-        let effect = terminal_wrapped(mode, terminal_switch_effect(), .Footnote, w)
-        if button.max(ordinary + inner + effect) <= f.spare { return (false, .Body) }
-        if ordinary <= button { return (true, .Body) }
-        if title(.Footnote) <= button { return (true, .Footnote) }
-        (true, .Caption)
-      })
-      mode.gap(inner).fills_across(true).shrink(0.0)
-      let _ = mode.on_layout(fn(_x, _y, w, h) {
-        if h > 0.0 { mode_size.set((w, ui::font_scale(), h)) }
-      })
-      mode.box(fn(row : view::View) {
-        row.row(true).lines_up(view::Along::Middle).gap(gap).fills_across(true).shrink(0.0)
-        row.box(fn(info : view::View) {
-          info.fill().gap(inner)
-          let _ = info.on_layout(fn(_x, _y, w, _h) { width.set(w) })
-          desktop_ui::Label(info, text=terminal_continuous, style_by=fn(_) { split().1 },
-            weight=desktop_tokens::w_semibold, lines=.Wrap)
-          info.show(fn() { !split().0 }, fn(at : view::View) {
-            desktop_ui::Label(at, text=terminal_switch_effect, style=.Footnote, ink=.Secondary, lines=.Wrap)
-          }, contents=true, at_once=true)
-        })
-        desktop_ui::Button(row, label=terminal_switch_back, kind=.Outline, size=.S, on_press=fn() { let _ = switch_back() })
-          .min_height(small_button).shrink(0.0)
-      })
-      mode.show(fn() { split().0 }, fn(at : view::View) {
-        desktop_ui::Label(at, text=terminal_switch_effect, style=.Caption, ink=.Secondary, lines=.Wrap)
-      }, contents=true, at_once=true)
-    }, at_once=true)
-    let state = panel.memo(fn() -> Option[(Bool, Option[String], Bool, Bool)] {
+    // Screen and activity updates need no layout pass when these sizing inputs stay the same.
+    let state = kept(panel, fn() -> Option[(Bool, Option[String], Bool, Bool, Bool)] {
       guard self.session.get() is Some(s) && s.generation == gen && s.terminal is Some(t) else { return None }
       let sent = t.last_input is Some(_)
       let started = t.phase == .Running || t.phase == .Ended || (t.phase == .Launching && sent)
@@ -362,152 +433,270 @@ fn Computer::terminal_panel(self : Computer, at : view::View, gen : Int, space :
           r.step == .Checking || r.step == .Starting || (!started && r.step == .Working)) => Some(r.id)
         _ => None
       }
-      Some((started, review, sent, t.continuous is Some(_)))
+      Some((started, review, sent, t.continuous is Some(_), t.last_input is Some((_, ""))))
     })
-    panel.box(fn(row : view::View) {
-      row.row(true).lines_up(view::Along::Middle).gap(gap).fills_across(true).shrink(0.0)
-        .order(fn() { if state() is Some((_, Some(_), true, _)) { 1 } else { 0 } })
-      let shift = signals::signal(0.0)
-      let fixed = fn() { (0.0, shift.get()) }
-      desktop_ui::Glyph(row, name=invar_icons::terminal(), size=desktop_tokens::g_20, style=.Invar).shrink(0.0).offset(fixed)
-      row.box(fn(info : view::View) {
-        info.fill().gap(desktop_tokens::sp_2)
-        let owner = fn() {
-          let _ = lang_seen()
-          said_beside(said_beside(shell, computer_who(mine, suffix)), name)
-        }
-        let deadline = info.memo(fn() {
-          let _ = lang_seen()
-          guard self.session.get() is Some(s) && s.generation == gen else { return "" }
-          if !s.connected { return computer_connecting() }
-          terminal_until(self.flow.page.time_of(s.expires))
-        })
-        let styles = info.memo(fn() -> (desktop_tokens::TextStyle, desktop_tokens::TextStyle) {
-          guard paired && info.laid_size_told() is Some((w, _)) && w > 0.0 else { return (.Body, .Footnote) }
-          let title = terminal_wrapped(info, owner(), .Body, w, weight=desktop_tokens::w_semibold)
-            .min(2.0 * desktop_tokens::style_line_of(info, .Body))
-          let room = fit().header_limit - desktop_tokens::sp_2
-          if title + terminal_wrapped(info, deadline(), .Footnote, w) <= room { return (.Body, .Footnote) }
-          let smaller = terminal_wrapped(info, deadline(), .Caption, w)
-          if title + smaller <= room { return (.Body, .Caption) }
-          (.Caption, .Caption)
-        })
-        let label = desktop_ui::Label(info, text=owner, style_by=fn(_) { styles().0 },
-          weight=desktop_tokens::w_semibold, lines=.Max(2))
-        let _ = label.on_layout(fn(_x, _y, _w, h) { identity.set(h) })
-        // Keep the original second-press instruction. Prefix it only if
-        // this particular key press actually withdrew continuous input.
-        info.box(fn(status : view::View) {
-          let switched = fn() { esc_until.get() > 0.0 && esc_switched.get() && active() }
-          status.fills_across(true)
-            .says(.By(fn() { if switched() { Some(view::said(view::Role::Status, label=terminal_esc_waiting())) } else { None } }))
-          status.show(switched, fn(prefix : view::View) {
-            desktop_ui::Label(prefix, text=terminal_switched, style_by=fn(_) { styles().1 }, ink=.Secondary, lines=.Wrap)
+    let request = panel.memo(fn() -> Option[String] {
+      match state() { Some((_, id, _, _, _)) => id; None => None }
+    })
+    // Follow dispatches, not screen updates. The same ID owns the sent reader.
+    let last_id = panel.memo(fn() -> Option[String] {
+      guard self.session.get() is Some(s) && s.generation == gen && s.terminal is Some(t) &&
+        t.last_input is Some((id, _)) else { return None }
+      Some(id)
+    })
+    let recent = panel.memo(fn() -> Option[(String, String)] {
+      guard last_id() is Some(id) && self.session.untracked() is Some(s) && s.generation == gen &&
+        s.terminal is Some(t) && t.last_input is Some((op, line)) && op == id && line != "" &&
+        terminal_action(line, ui::platform() == 3) is Some(a) else { return None }
+      let _ = lang_seen()
+      Some((terminal_recent_title(a.title()), terminal_recent_title(a.short_title())))
+    })
+    // A replacement request always starts folded. A screen update, a
+    // clock tick and a Details click must never replace its reader.
+    panel.reacts(request, fn(_) { opened.set(None) })
+    let reading = fn() { request() is Some(id) && opened.get() == Some(id) }
+    let identity_height = signals::signal(desktop_tokens::g_20)
+    let mode_size = signals::signal((0.0, 0.0, 0.0))
+    let summary = signals::signal(0.0)
+    let fit = space.fit(panel, self.flow.page, fn(room, dock) {
+      let current = state()
+      let started = current is Some((true, _, _, _, _))
+      let sent = current is Some((_, _, true, _, _))
+      let automatic = current is Some((_, _, _, true, _))
+      let history = details.get()
+      let enter = history && sent && current is Some((_, _, _, _, true))
+      terminal_layout(panel, room, dock, identity_height.get(), mode_size.get(), paired,
+        if request() is Some(_) { summary.get() } else { 0.0 }, reading(), !started, mine, history, sent, automatic, enter)
+    })
+    let gap = desktop_tokens::sp_4
+    panel.gap(fn() { fit().gap }).padding(fn() { (0.0, 0.0, 0.0, fit().gap) })
+    desktop_ui::Separator(panel)
+    let sent_position : signals::Ref[Option[(String, view::Scroll)]] = signals::ref_new(None)
+    panel.show(fn() { details.get() }, fn(history : view::View) {
+      history.fills_across(true).gap(desktop_tokens::sp_2).shrink(0.0).height(fn() { Some(fit().history) })
+      history.show(fn() { !fit().columns.shell_inside }, fn(head : view::View) {
+        head.row(true).gap(gap).lines_up(view::Along::Middle).fills_across(true).shrink(0.0)
+        desktop_ui::Label(head, text=terminal_shell_label,
+          style=.Caption, ink=.Secondary, lines=.NoCut)
+        head.show(continuous, fn(note : view::View) {
+          desktop_ui::Label(note, text=terminal_switch_effect, style=.Caption, ink=.Secondary, lines=.Wrap).fill()
+        }, contents=true)
+      }, at_once=true)
+      history.switch_by(fn() {
+        match state() { Some((started, _, sent, _, _)) => (started, sent); None => (false, false) }
+      }, fn(slot : view::View, stage) {
+        if stage.1 {
+          self.terminal_records(slot, gen, screen_scroll, sent_position, last_id, fit)
+        } else if stage.0 {
+          self.terminal_output(slot, gen, screen_scroll, across=fn() { Some(desktop_tokens::sp_4) })
+        } else {
+          slot.show(fn() { !reading() }, fn(waiting : view::View) {
+            desktop_ui::ScrollArea(waiting, label=terminal_waiting, children=fn(copy : view::View) {
+              copy.fills_across(true).gap(gap)
+              desktop_ui::Label(copy, text=terminal_waiting, style=.Footnote, lines=.Wrap).shrink(0.0)
+              copy.show(fn() { request() is None }, fn(next : view::View) {
+                desktop_ui::Label(next, text=fn() { computer_next(mine) }, ink=.Secondary, lines=.Wrap).shrink(0.0)
+              }, contents=true)
+              copy.show(continuous, fn(explanation : view::View) {
+                desktop_ui::Label(explanation, text=terminal_waiting_scope, ink=.Secondary, lines=.Wrap).shrink(0.0)
+              }, contents=true)
+            }).fill()
           }, contents=true)
-          desktop_ui::Label(status, text=fn() {
-            let _ = lang_seen()
-            guard self.session.get() is Some(s) && s.generation == gen else { return "" }
-            if esc_until.get() > 0.0 {
-              if active() { return terminal_esc_again() }
-              if esc_switched.get() && s.terminal is Some(t) && t.phase == .Waiting { return terminal_esc_waiting() }
-            }
-            deadline()
-          }, style_by=fn(_) { styles().1 }, ink=.Secondary, lines=.Wrap)
-          // The row grows upward if the prefix wraps. Keep the controls
-          // centred on the original row without changing its layout.
-          let normal = signals::ref_new(0.0)
-          let _ = status.on_layout(fn(_x, _y, _w, h) {
-            if esc_until.untracked() == 0.0 || normal.v == 0.0 {
-              normal.v = h
-              status_height.set(h)
-            }
-            shift.set((h - normal.v).max(0.0) / 2.0)
-          })
-        })
-      })
-      desktop_ui::Button(row, label=terminal_interrupt, kind=.Ghost, size=.S, disabled=fn() { !active() },
-        on_press=fn() { self.interrupt_terminal(gen, switch_back()) }).min_height(small_button).shrink(0.0).offset(fixed)
-      desktop_ui::Button(row, label=terminal_stop, kind=.Outline, size=.S, on_press=close).min_height(small_button).shrink(0.0).offset(fixed)
-    })
-    // Reflow the same records. Only replacing a dispatched ID can create
-    // a new sent-input scroll. Changing the proposal never does.
-    panel.show(fn() { state() is Some((_, _, true, _)) }, fn(history : view::View) {
-      let inner = fn() { if fit().compact { desktop_tokens::sp_2 } else { desktop_tokens::sp_4 } }
-      history.fills_across(true).shrink(0.0).row(fn() { fit().across })
-        .gap(fn() { if fit().across { desktop_tokens::sp_12 } else { inner() } })
-        .height(fn() { Some(if state() is Some((_, Some(_), _, _)) { fit().upper } else { fit().lower }) })
-      // Keep the chosen split. Only the type of the sent heading needs
-      // the height of the mounted row.
-      let sent_style = history.memo(fn() -> desktop_tokens::TextStyle {
-        let _ = lang_seen()
-        let layout = fit()
-        guard layout.across && history.laid_size_told() is Some((_, h)) else { return .Footnote }
-        let room = h - desktop_tokens::style_line_of(history, .Body) - inner() - desktop_tokens::sp_2
-        if terminal_wrapped(history, terminal_last_input(), .Footnote, layout.sent_width) <= room { .Footnote } else { .Caption }
-      })
-      // In a column each caption gets its actual height first, then
-      // both scrolls share the rest. In a row both records use the full height.
-      let record = fn(part : view::View, screen : Bool) {
-        let caption = signals::signal(0.0)
-        part.fills_across(true).gap(inner).min_width(0.0).min_height(0.0)
-          .grow(fn() { if screen && fit().across { fit().screen_grow } else { 1.0 } })
-          .basis(fn() { Some(if fit().across { 0.0 } else { caption.get() }) })
-        caption
-      }
-      history.box(fn(output : view::View) {
-        self.terminal_output(output, gen, screen_scroll, caption=record(output, true),
-          across=fn() { if fit().across { Some(inner()) } else { None } })
-      })
-      history.show(fn() { !fit().across }, fn(rule : view::View) { desktop_ui::Separator(rule) }, contents=true)
-      history.switch_by(fn() -> Option[String] {
-        guard self.session.get() is Some(s) && s.generation == gen && s.terminal is Some(t) &&
-          t.last_input is Some((id, _)) else { return None }
-        Some(id)
-      }, fn(last : view::View, id) {
-        guard self.session.untracked() is Some(s) && s.generation == gen && s.terminal is Some(t) &&
-          t.last_input is Some((op, line)) && Some(op) == id else { return () }
-        last.box(fn(input : view::View) { terminal_sent(input, line, record(input, false), sent_style) })
+        }
       }, contents=true)
     }, at_once=true)
-    panel.switch_by(state, fn(slot : view::View, current) {
-      guard current is Some((started, review, sent, automatic)) else { return () }
-      if sent && review is None { return () }
-      slot.box(fn(body : view::View) {
-        body.fills_across(true).gap(fn() { if sent { gap } else { fit().inset } }).shrink(0.0)
-        if !started && review is None {
-          let hint = fn() {
+    panel.switch_by(request, fn(slot : view::View, key) {
+      guard key is Some(id) && self.session.untracked() is Some(s) && s.generation == gen &&
+        s.request is Some(r) && r.id == id && r.action is .Terminal(.Line(line)) else { return () }
+      let first = s.terminal is Some(t) && t.phase == .Waiting
+      self.terminal_review(slot, gen, id, line, first, mine, opened, quiet, protect, summary, fit)
+    }, contents=true)
+    // History and approval grow upwards. Keep the same Stop and
+    // Interrupt targets next to the composer, even during Escape.
+    panel.box(fn(bar : view::View) {
+      let small = desktop_tokens::sp_2
+      let button = fn() { Some(terminal_button_height(bar, .S).max(ui::room_least())) }
+      let connected = fn() { self.session.get() is Some(s) && s.generation == gen && s.connected }
+      bar.fills_across(true).gap(small).shrink(0.0).lies_along(view::Lies::End)
+        .min_height(fn() { Some(fit().bar) })
+      bar.show(fn() { esc_until.get() > 0.0 && (active() || (esc_switched.get() &&
+        self.session.get() is Some(s) && s.generation == gen && s.terminal is Some(t) && t.phase == .Waiting)) },
+        fn(status : view::View) {
+          let switched = fn() { esc_switched.get() && active() }
+          status.fills_across(true).shrink(0.0)
+            .says(.By(fn() { if switched() { Some(view::said(view::Role::Status, label=terminal_esc_waiting())) } else { None } }))
+          status.show(switched, fn(prefix : view::View) {
+            desktop_ui::Label(prefix, text=terminal_switched, style=.Caption, lines=.Wrap)
+          }, contents=true)
+          desktop_ui::Label(status, text=fn() { if active() { terminal_esc_again() } else { terminal_esc_waiting() } },
+            style=.Caption, lines=.Wrap)
+        }, at_once=true)
+      let who = bar.memo(fn() { let _ = lang_seen(); computer_who(mine, suffix) })
+      let deadline = bar.memo(fn() {
+        let _ = lang_seen()
+        guard self.session.get() is Some(s) && s.generation == gen else { return "" }
+        if !s.connected { return computer_connecting() }
+        terminal_until(self.flow.page.time_of(s.expires))
+      })
+      // Only the self-reported name may be elided. Keep the signed role
+      // and distinguishing suffix together, separate from the name.
+      let sizing = bar.memo(fn() -> (desktop_tokens::TextStyle, Bool) {
+        let w = match bar.laid_size_told() { Some(size) => size.0; None => board_text_max }
+        let fits = fn(style : desktop_tokens::TextStyle) {
+          let role = desktop_ui::words_width(bar, who(), style, desktop_tokens::w_semibold)
+          let end = desktop_ui::words_width(bar, deadline(), style, desktop_tokens::w_regular)
+          let prefix = desktop_ui::words_width(bar, sample, style, desktop_tokens::w_regular)
+          w >= role.ceil() + end.ceil() + desktop_tokens::g_20 + 3.0 * small + prefix.ceil()
+        }
+        if fits(.Body) { (.Body, false) } else { (.Caption, !fits(.Caption)) }
+      })
+      // Use only space left after the entire name. A separate line above
+      // the identity may spend spare chat height, never the last message.
+      let apart = desktop_tokens::sp_12
+      let placement = bar.memo(fn() -> Option[(String, Bool)] {
+        guard !details.get() && request() is None && esc_until.get() <= 0.0 &&
+          recent() is Some((full, short)) && bar.laid_size_told() is Some((w, _)) else { return None }
+        let (style, stacked) = sizing()
+        let width = fn(words : String) { terminal_label_width(bar, words, .Caption) }
+        let whole = width(full)
+        let spare = if stacked { 0.0 } else {
+          let weight = desktop_tokens::theme(bar).words_weight(style, asked=desktop_tokens::w_semibold)
+          let role = desktop_ui::words_width(bar, who(), style, weight).ceil()
+          w - desktop_tokens::g_20 - role - terminal_label_width(bar, name, style) -
+            terminal_label_width(bar, deadline(), style) - 4.0 * small - 2.0 * apart
+        }
+        if !stacked && whole <= spare { return Some((full, true)) }
+        let above = fit().recent_row
+        if above && whole <= w { return Some((full, false)) }
+        if full == short || (stacked && !above) { return None }
+        let brief = width(short)
+        if !stacked && brief <= spare { return Some((short, true)) }
+        if above && brief <= w { Some((short, false)) } else { None }
+      })
+      let show_recent = fn(parent : view::View, beside : Bool) {
+        parent.switch_by(placement, fn(at : view::View, item) {
+          guard item is Some((words, same_row)) && same_row == beside else { return () }
+          let label = desktop_ui::Label(at, text=fn() { words }, style=.Caption, lines=.NoCut)
+            .says(.Is(Some(view::said(view::Role::Text, label=words))))
+          if beside { let _ = label.margin((apart, 0.0, apart, 0.0)).lined_up(Some(view::Along::Middle)) }
+        }, contents=true)
+      }
+      show_recent(bar, false)
+      bar.box(fn(identity : view::View) {
+        let _ = identity.on_layout(fn(_x, _y, _w, h) { identity_height.set(h) })
+        identity.row(fn() { !sizing().1 }).gap(small).fills_across(true).shrink(0.0)
+        identity.box(fn(person : view::View) {
+          person.row(true).gap(small).lines_up(view::Along::Middle).grow(1.0).shrink(1.0).min_width(0.0)
+          desktop_ui::Glyph(person, name=invar_icons::monitor(), size=desktop_tokens::g_20, style=.Invar, ink=.Secondary).shrink(0.0)
+          desktop_ui::Label(person, text=who, style_by=fn(_) { sizing().0 }, weight=desktop_tokens::w_semibold,
+            lines=.Wrap).shrink(1.0).min_width(0.0).says(terminal_says_text(who))
+          let full_name = fn() { name }
+          desktop_ui::Label(person, text=full_name, style_by=fn(_) { sizing().0 }, lines=.One)
+            .fill().allow_ellipsis(true).says(terminal_says_text(full_name))
+        })
+        show_recent(identity, true)
+        desktop_ui::Label(identity, text=deadline, ink=.Secondary, style_by=fn(_) { sizing().0 }, lines=.NoCut)
+          .says(terminal_says_text(deadline))
+      })
+      bar.box(fn(actions : view::View) {
+        actions.row(true).wraps(small).gap(gap).lines_up(view::Along::End).fills_across(true).shrink(0.0)
+        let _ = actions.on_layout(fn(_x, _y, w, h) {
+          if continuous() && h > 0.0 { mode_size.set((w, ui::font_scale(), h)) }
+        })
+        actions.box(fn(mode : view::View) {
+          let separate = fn() {
+            if esc_until.get() > 0.0 || request() is Some(_) { None } else { fit().mode_row }
+          }
+          mode.row(true).gap(gap).lines_up(view::Along::Middle).max_width(view::Live::Is(None), within=true)
+            .width(fn() { match separate() { Some(size) => Some(size.0); None => None } })
+            .min_height(fn() { match separate() { Some(size) => Some(size.1); None => button() } })
+          let mode_words = mode.memo(fn() {
             let _ = lang_seen()
-            guard self.session.get() is Some(s) && s.generation == gen && s.connected else { return "" }
-            if s.request is Some(_) { computer_busy() } else { computer_next(mine) }
-          }
-          if !paired {
-            desktop_ui::Label(body, text=hint, ink=.Secondary, lines=.Wrap)
-            return ()
-          }
-          // Centre short copy. Taller copy starts at the top and scrolls
-          // below the deadline, never over the toolbar.
-          let height = fn() { Some(fit().lower) }
-          body.height(height)
-          desktop_ui::ScrollArea(body, label=terminal_waiting, children=fn(copy : view::View) {
-            copy.fills_across(true).gap(gap).min_height(height).lies_along(view::Lies::Middle)
-            if automatic {
-              desktop_ui::Label(copy, text=terminal_waiting, weight=desktop_tokens::w_semibold, lines=.Wrap).shrink(0.0)
-            }
-            desktop_ui::Label(copy, text=hint, ink=.Secondary, lines=.Wrap).shrink(0.0)
-            if automatic {
-              desktop_ui::Separator(copy)
-              desktop_ui::Label(copy, text=terminal_waiting_scope, ink=.Secondary, lines=.Wrap).shrink(0.0)
-            }
-          }).fill()
-          return ()
-        }
-        if sent { body.order(1) }
-        body.height(fn() { Some(if sent { fit().lower } else { fit().full }) })
-        if started && !sent { self.terminal_output(body, gen, screen_scroll) }
-        if review is Some(id) && self.session.untracked() is Some(s) && s.generation == gen &&
-          s.request is Some(r) && r.id == id && r.action is .Terminal(.Line(line)) {
-          self.terminal_review(body, gen, id, line, !started, mine, fit)
-        }
+            if continuous() { terminal_continuous() } else { terminal_each() }
+          })
+          desktop_ui::Label(mode, text=mode_words, ink=.Secondary, style=.Footnote, lines=.Wrap, shrinks=true)
+            .says(terminal_says_text(mode_words))
+          mode.show(continuous, fn(change : view::View) {
+            desktop_ui::Button(change, label=terminal_switch_back, kind=.Outline, size=.S, on_press=fn() {
+              let _ = switch_back()
+            }).min_height(button).shrink(0.0)
+          }, contents=true)
+        })
+        actions.box(fn(tools : view::View) {
+          tools.row(true).gap(gap).grow(1.0).shrink(0.0).lies_along(view::Lies::End).lines_up(view::Along::Middle)
+          tools.show(connected, fn(toggle : view::View) {
+            desktop_ui::Button(toggle, label=fn() { if details.get() { terminal_hide_details() } else { terminal_details() } },
+              kind=.Ghost, size=.S, on_press=fn() {
+                if !toggle.alive() || !connected() { return () }
+                protect()
+                details.set(!details.untracked())
+              }).min_height(button).shrink(0.0).width(fn() {
+                let _ = lang_seen()
+                Some(terminal_button_width(tools, .S, terminal_details()).max(terminal_button_width(tools, .S, terminal_hide_details())))
+              })
+          }, contents=true)
+          desktop_ui::Button(tools, label=terminal_interrupt, kind=.Ghost, size=.S, disabled=fn() { !active() },
+            on_press=fn() { if active() { self.interrupt_terminal(gen, switch_back()) } }).min_height(button).shrink(0.0)
+          desktop_ui::Button(tools, label=terminal_stop, kind=.Outline, size=.S, on_press=close).min_height(button).shrink(0.0)
+        })
+      })
+    })
+  })
+}
+
+fn Computer::terminal_records(self : Computer, slot : view::View, gen : Int, screen_scroll : view::Scroll,
+  sent_position : signals::Ref[Option[(String, view::Scroll)]], last_id : () -> Option[String],
+  fit : () -> TerminalLayout) -> Unit {
+  // Preserve the independent reading positions, but never a detached
+  // subtree. A new sent ID starts at the top even with echo disabled.
+  slot.box(fn(history : view::View) {
+    let inner = fn() { if fit().compact { desktop_tokens::sp_2 } else { desktop_tokens::sp_4 } }
+    history.fill().fills_across(true).row(fn() { fit().across })
+      .gap(fn() { if fit().across { desktop_tokens::sp_12 } else { inner() } })
+    // Keep the chosen split. Only the type of the sent heading needs
+    // the height of the mounted row.
+    let sent_style = fn(enter : Bool) -> desktop_tokens::TextStyle {
+      let _ = lang_seen()
+      let layout = fit()
+      guard layout.across && history.laid_size_told() is Some((_, h)) else { return .Footnote }
+      let shell = if layout.columns.shell_above { desktop_tokens::style_line_of(history, .Caption) + inner() } else { 0.0 }
+      let room = if enter { h - shell } else { h - shell - terminal_record_row(history) - inner() }
+      let words = if enter { terminal_last_enter() } else { terminal_last_input() }
+      if terminal_wrapped(history, words, .Footnote, layout.columns.width) <= room { .Footnote } else { .Caption }
+    }
+    // Split a single measured remainder. A caption that wraps and then
+    // unwraps must restore exactly the same height at a fractional scale.
+    let top = signals::signal(0.0)
+    let bottom = signals::signal(0.0)
+    let rows = history.memo(fn() -> Double {
+      guard !fit().across && history.laid_size_told() is Some((_, h)) else { return 0.0 }
+      let room = h - 1.0 - 4.0 * inner() - top.get() - bottom.get()
+      return (room.max(0.0) / 2.0).floor()
+    })
+    let record = fn(part : view::View, screen : Bool) {
+      let caption = if screen { top } else { bottom }
+      part.fills_across(true).gap(inner).min_width(0.0).min_height(0.0)
+        .grow(fn() { if !fit().across { 0.0 } else if screen { fit().columns.grow } else { 1.0 } })
+        .basis(fn() { Some(if fit().across { 0.0 } else { caption.get() + inner() + rows() }) })
+      caption
+    }
+    history.box(fn(output : view::View) {
+      self.terminal_output(output, gen, screen_scroll, caption=record(output, true),
+        across=fn() { if fit().across { Some(inner()) } else { None } })
+    })
+    history.show(fn() { !fit().across }, fn(rule : view::View) { desktop_ui::Separator(rule) }, contents=true)
+    history.switch_by(last_id, fn(last : view::View, id) {
+      guard self.session.untracked() is Some(s) && s.generation == gen && s.terminal is Some(t) &&
+        t.last_input is Some((op, line)) && Some(op) == id else { return () }
+      let scroll = match sent_position.v {
+        Some((was, scroll)) if was == op => scroll
+        _ => view::Scroll::new()
+      }
+      sent_position.v = Some((op, scroll))
+      last.box(fn(input : view::View) {
+        let style = input.memo(fn() { sent_style(line == "") })
+        if line == "" { bottom.set(0.0) }
+        terminal_sent(input, line, record(input, false), style, scroll, fit)
       })
     }, contents=true)
   })
@@ -516,7 +705,13 @@ fn Computer::terminal_panel(self : Computer, at : view::View, gen : Int, space :
 // This is already dispatched, even when echo is off. Keep its caption
 // visible while scrolling. Only a new request ID creates a new Scroll.
 fn terminal_sent(last : view::View, line : String, caption : signals::Signal[Double],
-  style : () -> desktop_tokens::TextStyle) -> Unit {
+  style : () -> desktop_tokens::TextStyle, scroll : view::Scroll, fit : () -> TerminalLayout) -> Unit {
+  let shell = fn(at : view::View) {
+    desktop_ui::Label(at, text=terminal_shell_label, style=.Caption, ink=.Secondary, lines=.NoCut).shrink(0.0)
+  }
+  last.show(fn() { fit().columns.shell_above }, fn(at : view::View) {
+    let _ = shell(at)
+  }, contents=true, at_once=true)
   if line == "" {
     last.box(fn(enter : view::View) {
       enter.fill().fills_across(true).lies_along(view::Lies::Middle)
@@ -525,10 +720,15 @@ fn terminal_sent(last : view::View, line : String, caption : signals::Signal[Dou
     })
     return ()
   }
-  let label = desktop_ui::Label(last, text=terminal_last_input, style_by=fn(_) { style() },
-    ink=.Secondary, lines=.Wrap).shrink(0.0)
-  let _ = label.on_layout(fn(_x, _y, _w, h) { caption.set(h) })
-  let scroll = view::Scroll::new()
+  last.box(fn(head : view::View) {
+    head.row(true).fills_across(true).lines_up(view::Along::Start).gap(desktop_tokens::sp_4).shrink(0.0)
+    desktop_ui::Label(head, text=terminal_last_input, style_by=fn(_) { style() },
+      ink=.Secondary, lines=.Wrap).grow(1.0).shrink(1.0).min_width(0.0)
+    head.show(fn() { fit().columns.shell_inside && !fit().columns.shell_above }, fn(at : view::View) {
+      let _ = shell(at)
+    }, contents=true, at_once=true)
+    let _ = head.on_layout(fn(_x, _y, _w, h) { caption.set(h) })
+  })
   desktop_ui::ScrollArea(last, scroll~, label=terminal_last_input, children=fn(content : view::View) {
     desktop_ui::reads_ltr(content)
     // Leave the last line clear of the pixel-rounded scroll limit.
@@ -557,20 +757,105 @@ fn terminal_follow_bottom(area : view::View, scroll : view::Scroll) -> Unit {
   })
 }
 
-fn Computer::terminal_review(self : Computer, body : view::View, gen : Int, id : String, line : String,
-  first : Bool, mine : Bool, fit : () -> TerminalLayout) -> Unit {
-  let scroll = view::Scroll::new()
-  // Even the first proposal can appear under a pointer on its way elsewhere.
-  // This view is keyed by the request, so every new line gets its own wait.
-  let ready = read_first(body)
-  let pending = fn() { self.session.get() is Some(s) && s.generation == gen &&
-    s.request is Some(r) && r.id == id && r.step == .Review(.Action) }
-  let visible = signals::signal(false)
-  let bottom = fn() { visible.get() && scroll.drawn_now() + 0.5 >= scroll.reach() }
+fn terminal_toggle_width(row : view::View) -> Double {
+  let _ = lang_seen()
+  terminal_button_width(row, .S, terminal_view_action()).max(terminal_button_width(row, .S, terminal_hide_action()))
+}
+
+fn terminal_label_width(v : view::View, words : String, style : desktop_tokens::TextStyle) -> Double {
+  desktop_ui::words_width(v, words, style, desktop_tokens::theme(v).words_weight(style)).ceil()
+}
+
+// Keep the last line clear when the scroll offset rounds to a physical pixel.
+let terminal_preview_tail : Double = desktop_tokens::sp_2
+
+fn terminal_preview_read(offset : Double, reach : Double) -> Bool {
+  // Ignore the tail only if the entire input fits at the top. When any
+  // text overflows, require the same end position as before.
+  reach <= terminal_preview_tail || offset + 0.5 >= reach
+}
+
+fn Computer::terminal_review(self : Computer, slot : view::View, gen : Int, id : String, line : String,
+  first : Bool, mine : Bool, opened : signals::Signal[Option[String]], quiet : signals::Signal[Double],
+  protect : () -> Unit, summary : signals::Signal[Double], fit : () -> TerminalLayout) -> Unit {
+  let pending = fn() { self.session.get() is Some(s) && s.generation == gen && s.connected &&
+    s.terminal is Some(t) && t.automatic != Some(id) && s.request is Some(r) &&
+    r.id == id && r.step == .Review(.Action) }
+  // Do not let the second click on a previous item reject or open this one.
+  let enter_only = line == ""
+  let action = if enter_only { None } else { terminal_action(line, ui::platform() == 3) }
+  let blocked = fn() { !pending() || quiet.get() > 0.0 }
+  slot.switch_by(fn() { opened.get() == Some(id) }, fn(part : view::View, showing : Bool) {
+    let gap = desktop_tokens::sp_4
+    let current = fn() { part.alive() && (opened.untracked() == Some(id)) == showing && !blocked() }
+    let scroll = view::Scroll::new()
+    let visible = signals::signal(false)
+    let bottom = fn() { visible.get() && terminal_preview_read(scroll.drawn_now(), scroll.reach()) }
+    part.fills_across(true).shrink(0.0)
+    if showing {
+      part.height(fn() { Some(fit().review) }).gap(fn() { fit().inset })
+      terminal_preview(part, line, action, first, mine, scroll, visible, fit)
+    } else {
+      let _ = part.on_layout(fn(_x, _y, _w, h) { summary.set(h) })
+    }
+    part.box(fn(row : view::View) {
+      let button = fn() { Some(terminal_button_height(row, .M)) }
+      let run_width = fn() { let _ = lang_seen(); terminal_button_width(row, .M, terminal_run()) }
+      row.row(true).lines_up(view::Along::Middle).gap(gap).fills_across(true).shrink(0.0)
+      if showing {
+        row.min_height(fn() { Some(fit().decisions) })
+      } else {
+        // Keep Decline out of Run's slot. No hidden control or hit target.
+        row.padding(fn() { (0.0, 0.0, run_width() + gap, 0.0) })
+      }
+      desktop_ui::Button(row, label=if showing { terminal_hide_action } else { terminal_view_action },
+        size=.S, kind=.Ghost, disabled=blocked, on_press=fn() {
+          if !current() { return () }
+          // Run first appears on opening, so protect starts the full read_first wait even for the first proposal.
+          protect()
+          opened.set(if showing { None } else { Some(id) })
+        }).width(fn() { Some(terminal_toggle_width(row)) }).min_height(button).shrink(0.0)
+      if showing {
+        let hint = row.memo(fn() {
+          let _ = lang_seen()
+          if !pending() { computer_busy() } else if bottom() { "" } else { terminal_read_all() }
+        })
+        desktop_ui::Label(row, text=hint, ink=.Secondary, style=.Caption, lines=.Wrap).fill()
+          .says(terminal_says_text(hint))
+      } else {
+        let hint = row.memo(fn() {
+          let _ = lang_seen()
+          guard action is Some(a) else { return terminal_request_summary(enter_only) }
+          let title = a.title()
+          if terminal_label_width(row, title, .Footnote) <= fit().hint_width { title } else { a.short_title() }
+        })
+        desktop_ui::Label(row, text=hint, style=.Footnote, lines=.Wrap).fill().says(terminal_says_text(hint))
+      }
+      desktop_ui::Button(row, label=computer_decline, kind=.Outline, disabled=blocked, on_press=fn() {
+        if !current() { return () }
+        protect()
+        self.decide(gen, id, .Action, false)
+      }).min_height(button).shrink(0.0)
+      if showing {
+        desktop_ui::Button(row, label=terminal_run,
+          disabled=fn() { blocked() || !bottom() }, on_press=fn() {
+            if !current() || !visible.untracked() ||
+              !terminal_preview_read(scroll.at(row.tree), scroll.most()) { return () }
+            protect()
+            self.run_terminal(gen, id)
+          }).width(fn() { Some(run_width()) }).min_height(button).shrink(0.0)
+      }
+    })
+  })
+}
+
+fn terminal_preview(body : view::View, line : String, action : Option[TerminalAction], first : Bool, mine : Bool,
+  scroll : view::Scroll, visible : signals::Signal[Bool], fit : () -> TerminalLayout) -> Unit {
   let title = if line == "" { terminal_enter } else { terminal_input }
   let notice = fn(at : view::View) -> Unit {
-    desktop_ui::Label(at, text=fn() { terminal_disclosure(mine) }, style_by=fn(_) { fit().disclosure },
-      lines=.Wrap).shrink(0.0)
+    let words = at.memo(fn() { terminal_disclosure(mine) })
+    desktop_ui::Label(at, text=words, style_by=fn(_) { fit().disclosure }, lines=.Wrap)
+      .shrink(0.0).says(terminal_says_text(words))
   }
   if first {
     body.show(fn() { !fit().scroll_notice }, notice, contents=true, at_once=true)
@@ -580,32 +865,29 @@ fn Computer::terminal_review(self : Computer, body : view::View, gen : Int, id :
     let pad = desktop_tokens::sp_8
     well.fill().fills_across(true).padding(fn() { (pad, fit().inset, pad, fit().inset) })
     let area = desktop_ui::ScrollArea(well, scroll~, label=title, children=fn(content : view::View) {
-      content.fills_across(true).gap(desktop_tokens::sp_4).padding((0.0, 0.0, 0.0, desktop_tokens::sp_2))
+      content.fills_across(true).gap(fn() { fit().gap }).padding((0.0, 0.0, 0.0, terminal_preview_tail))
       if first { content.show(fn() { fit().scroll_notice }, notice, contents=true, at_once=true) }
-      desktop_ui::Label(content, text=title, style=.Footnote, ink=.Secondary, lines=.Wrap).shrink(0.0)
+      // Keep the verbatim input last in the same reader. Reaching the
+      // description or the proposed change alone cannot enable Run.
+      if action is Some(a) {
+        let heading = content.memo(fn() { let _ = lang_seen(); a.title() })
+        desktop_ui::Label(content, text=heading, style=.Footnote, lines=.Wrap)
+          .shrink(0.0).says(terminal_says_text(heading))
+        if a.change() is Some(change) {
+          desktop_ui::Label(content, text=fn() { change }, face=hostapi::face_code, lines=.Wrap,
+            cut=false, balance=false).fills_across(true).shrink(0.0)
+            .says(view::Live::Is(Some(view::said(view::Role::Text, label=change))))
+        }
+      }
+      desktop_ui::Label(content, text=title, style_by=fn(_) { fit().preview_title_style }, ink=.Secondary, lines=.Wrap).shrink(0.0)
       if line != "" {
         desktop_ui::reads_ltr(content)
         desktop_ui::Label(content, text=fn() { line }, face=hostapi::face_code, lines=.Wrap,
           cut=false, balance=false).fills_across(true).shrink(0.0)
+          .says(view::Live::Is(Some(view::said(view::Role::Text, label=line))))
       }
     }).fill()
     let _ = area.on_layout(fn(_x, _y, w, h) { visible.set(w > 0.0 && h >= desktop_tokens::style_line_of(area, .Body)) })
-  })
-  body.box(fn(row : view::View) {
-    let button = fn() { Some(terminal_button_height(row, .M)) }
-    row.row(true).lines_up(view::Along::Middle).gap(desktop_tokens::sp_8).fills_across(true).shrink(0.0)
-      .min_height(fn() { Some(fit().decisions) })
-    desktop_ui::Label(row, text=fn() {
-      if !pending() { computer_busy() } else if bottom() { "" } else { terminal_read_all() }
-    },
-      ink=.Secondary, style=.Footnote, lines=.Wrap).fill()
-    desktop_ui::Button(row, label=computer_decline, kind=.Outline, disabled=fn() { !pending() }, on_press=fn() {
-      self.decide(gen, id, .Action, false)
-    }).min_height(button).shrink(0.0)
-    desktop_ui::Button(row, label=terminal_run, disabled=fn() { !pending() || !ready.get() || !bottom() }, on_press=fn() {
-      if !body.alive() || !ready.untracked() || !visible.untracked() || scroll.at(body.tree) + 0.5 < scroll.most() { return () }
-      self.run_terminal(gen, id)
-    }).min_height(button).shrink(0.0)
   })
 }
 
@@ -619,9 +901,11 @@ fn Computer::terminal_output(self : Computer, parent : view::View, gen : Int, sc
       let activity = terminal_activity(t.activity)
       let full = said_beside(activity, terminal_brief(t.cut))
       guard across() is Some(gap) && area.laid_size_told() is Some((w, h)) else { return (full, .Footnote, None) }
-      // Use this column's actual box. Reserve one complete row below its
-      // heading, the gap and the screen's bottom rounding allowance.
-      let room = h - desktop_tokens::style_line_of(area, .Body) - gap - desktop_tokens::sp_2
+      // At enlarged sizes drop the repeated scope only if keeping it
+      // would actually cost the one complete enlarged row.
+      let body = desktop_tokens::style_line_of(area, .Body)
+      let rows = if body > desktop_tokens::TextStyle::Body.line() { body + desktop_tokens::sp_2 } else { terminal_record_row(area) }
+      let room = h - rows - gap
       let most = said_beside(activity, terminal_brief(true))
       let regular = terminal_wrapped(area, most, .Footnote, w)
       if regular <= room { return (full, .Footnote, Some(regular)) }

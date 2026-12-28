@@ -1,0 +1,143 @@
+// The public text shown in history, independent of any running computer session.
+import "crypto"
+import "json"
+import "link_core"
+import "link_ui"
+
+fn activity_body(
+  w : World, room : AoRoom, person : AoPerson, agent : String, text : String, item : link_core::ComputerItem,
+) -> String {
+  let (from, to, key) = if item is .Request(_, _) {
+    (agent, person.did, person.pk_box)
+  } else {
+    (person.did, agent, ao_ai_keys(agent).1)
+  }
+  let seed = ao_ok(random_bytes_or_err(w, link_core::computer_random_len()))
+  let result = link_core::seal_computer_message(
+    room.cid, from, to, key, link_core::ComputerFrame::{ session_id: ao_uuid(1815), expires_at_ms: ao_t0 + 1800000L, item }, seed,
+    link_core::StructuredMessage::{ kind: .Message, text, aside: None, person_name: None, agent_label: None, answers_alone: false },
+  )
+  wipe_bytes(seed)
+  ao_ok(of_core_native(result))
+}
+
+test "computer activity: signed history keeps the speaker and time across identical names and link ids" (w : World) {
+  let (lin, _, chen) = ao_people()
+  let maya = ao_person(2, "maya", lin.name, ao_uuid(102))
+  let a = ao_room(1810, lin, [maya])
+  let b = ao_room(1811, maya, [lin])
+  let lid = ao_uuid(1812)
+  let rid = ao_uuid(1813)
+  let ask = "想读取你选择的文本文件"
+  let reply = "已答复电脑操作请求。"
+  for pair in [(a, lin), (b, maya)] {
+    let (room, owner) = pair
+    ao_admit(room, owner, lid, Some(owner.root), "Atlas")
+    let body = activity_body(w, room, owner, lid, ask, .Request(rid, .ReadText))
+    ao_send(room, "agent", lid, zeros(32), crypto::sha256(("ao-ai-s-" + lid).to_bytes()), lid, body)
+    ao_send(room, "human", owner.did, owner.root, owner.sk_sign, "", activity_body(w, room, owner, lid, reply, .Reply(rid, .Declined)))
+    ao_ai_says(room, lid, "Atlas", ask)
+    ao_say(room, owner, reply)
+  }
+  let home = ao_home(w, 1810)
+  keep_keys_in_native(home, KeyStore::InFiles)
+  let seen = ao_look(w, lin, [lin, maya], [a, b], [(a, lid, "Atlas")], home=home)
+  seen.sound()
+  let reopened = km_offline(w, KmRoom::{ lin, maya, chen, a, home })
+  for room in [a, b] {
+    let mine = room.cid == a.cid
+    let chat : Array[link_ui::ChatMessage] = []
+    for m in seen.msgs { if m.channel_id == room.cid && m.row == 0L { chat.push(m) } }
+    debug_assert(chat.length() == 4, "two signed summaries and two ordinary messages")
+    for i, m in chat {
+      let ai = i == 0 || i == 2
+      let role = if ai {
+        if mine { link_ui::SpeakerRole::MyAgent } else { link_ui::SpeakerRole::PeerAgent }
+      } else { if mine { link_ui::SpeakerRole::MyHuman } else { link_ui::SpeakerRole::PeerHuman } }
+      debug_assert(m.who.is_known() && m.who.is_me() == mine && m.speaker_role == role, "signed owner in this room")
+      debug_assert(m.seq == i.to_int64() + 1L && m.sent_at_ms == ao_t0 + 1000L + m.seq && !m.alone, "signed time and order")
+      debug_assert(m.body == (if ai { ask } else { reply }) && m.shown() == m.body, "original public words")
+      debug_assert(m.note == (if i < 2 { link_ui::ChatNote::ComputerActivity } else { link_ui::ChatNote::Said }), "same words alone are ordinary")
+    }
+    let offline : Array[link_ui::ChatMessage] = []
+    for m in reopened { if m.channel_id == room.cid && m.row == 0L { offline.push(m) } }
+    debug_assert(offline == chat, "same messages from sealed history without a network")
+    let kept = messages_json(chat)
+    debug_assert(!json_stringify_or_empty(kept).contains("\"computer\""), "no sealed body in the cache")
+    debug_assert(messages_of_json(room.cid, kept) == chat, "reopening preserves each field")
+  }
+}
+
+test "computer activity: only verified exact public summaries in the right direction qualify" (w : World) {
+  let (lin, _, _) = ao_people()
+  let room = ao_room(1816, lin, [])
+  let lid = ao_uuid(1817)
+  let rid = ao_uuid(1818)
+  let agent = link_ui::SenderKind::AgentViaLink
+  let person = link_ui::SenderKind::HumanDevice
+  let asks : Array[(String, link_core::ComputerAction)] = [
+    ("想用一下共享的终端", .Terminal(.Screen)), ("想读取你选择的文本文件", .ReadText),
+    ("想请你保存一份文本文件", .SaveText("plan.txt", "plan")), ("想请你把一段文字复制到剪贴板", .CopyText("plan")),
+  ]
+  for pair in asks {
+    let (text, action) = pair
+    let body = activity_body(w, room, lin, lid, text, .Request(rid, action))
+    debug_assert(computer_chat_note(true, agent, text, body) == .ComputerActivity, "known public request")
+    debug_assert(computer_chat_note(false, agent, text, body) == .Said && computer_chat_note(true, person, text, body) == .Said &&
+      computer_chat_note(true, .AppSystem, text, body) == .Said, "verification and sender required")
+  }
+  let text = "已答复电脑操作请求。"
+  let reply = activity_body(w, room, lin, lid, text, .Reply(rid, .Declined))
+  debug_assert(computer_chat_note(true, person, text, reply) == .ComputerActivity &&
+    computer_chat_note(true, agent, text, reply) == .Said, "only the human reply")
+  let j = json::parse(reply).unwrap_or(json::Json::null())
+  for field in ["aside", "unknown"] {
+    let extra = json_stringify_or_empty(ao_with(j, field, json::Json::str("extra")))
+    debug_assert(computer_chat_note(true, person, text, extra) == .Said, "no extra fields")
+  }
+  let malformed = json_stringify_or_empty(ao_with(j, "computer", json::Json::bool(true)))
+  debug_assert(computer_chat_note(true, person, text, malformed) == .Said, "malformed field")
+  let notices : Array[(String, link_core::ComputerItem)] = [
+    ("已连接电脑，每次操作都需要本人同意。", .Offer), ("已共享电脑终端。运行方式由电脑主人决定。", .TerminalOffer("zsh")),
+    ("已断开电脑。", .Closed), (text + "!", .Reply(rid, .Declined)),
+  ]
+  for pair in notices {
+    let (words, item) = pair
+    let body = activity_body(w, room, lin, lid, words, item)
+    debug_assert(link_core::is_computer_message(body) && computer_chat_note(true, person, words, body) == .Said, "other notices stay visible")
+  }
+}
+
+test "computer activity: cache flags degrade to ordinary speech and never infer from words" {
+  let m = link_ui::ChatMessage::{
+    channel_id: "chat", seq: 4L, epoch_id: 1L, sender_kind: .HumanDevice, who: link_ui::Who::myself(), ai: "",
+    note: .ComputerActivity, body: "已答复电脑操作请求。", sent_at_ms: 1000L, row: 0L, speaker_role: .MyHuman, alone: false,
+  }
+  let j = messages_json([m])
+  let row = j.get_array("messages").unwrap_or([])[0]
+  let flag = row.get("note").unwrap_or(json::Json::null())
+  let table = PeopleTable::{ lists: [] }
+  debug_assert(json_stringify_or_empty(flag) == "{\"computer_activity\":true}" && table.note_of(flag) == Some(.Said), "legacy reader sees ordinary speech")
+  let read = fn(note : json::Json) {
+    messages_of_json("chat", ao_with(j, "messages", json::Json::arr([ao_with(row, "note", note)])))
+  }
+  let said = link_ui::ChatMessage::{ ..m, note: .Said }
+  debug_assert(read(flag) == [m] && read(json::Json::null()) == [said], "old unmarked copy stays ordinary")
+  let unknown = link_ui::ChatMessage::{ ..m, who: link_ui::Who::nobody(), speaker_role: .PeerHuman }
+  let expected = link_ui::ChatMessage::{ ..unknown, note: .Said }
+  debug_assert(messages_of_json("chat", messages_json([unknown])) == [expected], "an unassigned receipt keeps its text and time")
+  for bad in [ao_with(flag, "kind", json::Json::str("")), ao_with(flag, "computer_activity", json::Json::str("true")),
+    ao_with(flag, "computer_activity", json::Json::bool(false))] {
+    debug_assert(read(bad) == [said], "an ambiguous or mistyped marker is ignored")
+  }
+  let unread = link_ui::ChatMessage::{ ..m, note: .Unread(2) }
+  debug_assert(read(ao_with(table.note_json(unread.note), "computer_activity", json::Json::bool(true))) == [unread], "old kinds take precedence")
+  for wrong in [
+    link_ui::ChatMessage::{ ..m, seq: 0L }, link_ui::ChatMessage::{ ..m, seq: link_ui::unsent_from },
+    link_ui::ChatMessage::{ ..m, row: 1L }, link_ui::ChatMessage::{ ..m, alone: true }, link_ui::ChatMessage::{ ..m, epoch_id: 0L },
+    link_ui::ChatMessage::{ ..m, sender_kind: .AgentViaLink }, link_ui::ChatMessage::{ ..m, speaker_role: .PeerAgent },
+    link_ui::ChatMessage::{ ..m, body: "想读取你选择的文本文件" },
+  ] {
+    debug_assert(messages_of_json("chat", messages_json([wrong])) == [link_ui::ChatMessage::{ ..wrong, note: .Said }], "only landed matching messages")
+  }
+}

@@ -1,0 +1,235 @@
+import "link_core"
+
+// Display only. A recognized line grants no permission and says nothing about
+// the result. Keep the original input for review, including on a match.
+enum TerminalAction {
+  ReadFile(String)
+  WriteLine(String, String, Bool)
+  AppendLine(String, String, Bool)
+  ListHere
+  ListWithHidden
+  ListAt(String)
+  ShowDirectory
+  GoTo(String)
+  RunNode(String, TerminalNodeArg)
+  GitStatus
+  GitDiff
+  GitDiffStat
+}
+
+// Only these literal arguments can reach either title.
+enum TerminalNodeArg {
+  NoArg
+  Check
+  Preview
+}
+
+fn TerminalNodeArg::suffix(self : TerminalNodeArg) -> String {
+  let arg = match self {
+    .NoArg => return ""
+    .Check => "check"
+    .Preview => "preview"
+  }
+  tr("（参数 \{arg}）", "（參數 \{arg}）", " (argument “\{arg}”)", "（引数 \{arg}）", "(인수 \{arg})")
+}
+
+fn terminal_action_ascii(c : Int, first : Bool) -> Bool {
+  let alnum = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+  alnum || c == 95 || (!first && (c == 45 || c == 46))
+}
+
+// A single visible ASCII word. No leading option, dot, escape or expansion.
+fn terminal_action_word(word : String) -> Bool {
+  if word == "" || word.length() > 48 { return false }
+  for i in 0..<word.length() {
+    let c = word.code_unit_at(i).to_int()
+    if !terminal_action_ascii(c, i == 0) { return false }
+  }
+  true
+}
+
+// text_cps skips invalid UTF-8. Require the original, unmodified value first.
+fn terminal_action_phrase(text : String) -> Bool {
+  if !link_core::valid_computer_text(text) { return false }
+  let cps = link_core::text_cps(text)
+  if cps.length() > 48 { return false }
+  let emoji = "🌿🌱🍃🪁🌸⭐✨✅🎉🚀💡📌📝😀😊🙂👍"
+  let mut first = true
+  for cp in cps {
+    if cp == 32 && !first { first = true; continue }
+    let han = (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff)
+    let kana = (cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30a1 && cp <= 0x30fa) || cp == 0x30fc
+    let hangul = cp >= 0xac00 && cp <= 0xd7a3
+    if !terminal_action_ascii(cp, first) && !han && !kana && !hangul && !emoji.contains(link_core::cp_text(cp)) { return false }
+    first = false
+  }
+  !first
+}
+
+fn terminal_action_path(path : String, win : Bool) -> Bool {
+  let sep = if win && path.contains("\\") { "\\" } else { "/" }
+  if path == "" || path.length() > 48 || path.starts_with(sep) || path.ends_with(sep) ||
+    path.contains(sep + sep) || path.contains("..") { return false }
+  for piece in path.split(sep) {
+    let name = piece.to_string()
+    if !terminal_action_word(name) || name.ends_with(".") { return false }
+    if win {
+      let stem = ascii_lower(name.split(".")[0].to_string())
+      if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+      if stem.length() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+        "0123456789".contains(stem.slice(3, 4).to_string()) { return false }
+    }
+  }
+  true
+}
+
+fn terminal_action(line : String, win : Bool) -> Option[TerminalAction] {
+  if line == "" || line.length() > 160 || line.starts_with(" ") || line.ends_with(" ") ||
+    line.contains("  ") { return None }
+  if line == "git status" || line == "git status -s" || line == "git status --short" {
+    return Some(TerminalAction::GitStatus)
+  }
+  if line == "git diff" { return Some(TerminalAction::GitDiff) }
+  if line == "git diff --stat" { return Some(TerminalAction::GitDiffStat) }
+  let (read, list, here, go) = if win {
+    ("Get-Content", "Get-ChildItem", "Get-Location", "Set-Location")
+  } else {
+    ("cat", "ls", "pwd", "cd")
+  }
+  if line == here { return Some(TerminalAction::ShowDirectory) }
+  if line == list || (!win && line == "ls -l") { return Some(TerminalAction::ListHere) }
+  if (win && line == "Get-ChildItem -Force") || (!win && (line == "ls -a" || line == "ls -la" || line == "ls -al")) {
+    return Some(TerminalAction::ListWithHidden)
+  }
+
+  // Only a write can have a second command. Compare that suffix literally,
+  // including the entire relative path, without resolving or rewriting it.
+  let parts = line.split("; ")
+  let back = parts.length() == 2
+  if parts.length() > 2 || (!back && line.contains(";")) { return None }
+  let first = parts[0].to_string()
+  let head = if back && first.ends_with(" ") { first.slice(0, first.length() - 1).to_string() } else { first }
+  let args = head.split(" ")
+  let n = args.length()
+  if !back && n >= 2 && args[0] == "node" {
+    let path = args[1].to_string()
+    guard terminal_action_path(path, win) &&
+      (path.ends_with(".js") || path.ends_with(".cjs") || path.ends_with(".mjs")) else { return None }
+    let arg : TerminalNodeArg = match n {
+      2 => .NoArg
+      3 if args[2] == "check" => .Check
+      3 if args[2] == "preview" => .Preview
+      _ => return None
+    }
+    return Some(TerminalAction::RunNode(path, arg))
+  }
+  let read_option = win && n == 3 && args[0] == read && (args[1] == "-Raw" || args[1] == "-LiteralPath")
+  if !back && (n == 2 || read_option) {
+    let path = args[n - 1].to_string()
+    if !terminal_action_path(path, win) { return None }
+    if args[0] == read { return Some(TerminalAction::ReadFile(path)) }
+    if args[0] == list { return Some(TerminalAction::ListAt(path)) }
+    if args[0] == go { return Some(TerminalAction::GoTo(path)) }
+    return None
+  }
+  let (path, raw, append) = if win {
+    guard n >= 3 && (args[0] == "Set-Content" || args[0] == "Add-Content") else { return None }
+    let start = args[0].length() + args[1].length() + 2
+    let suffix = " -Encoding UTF8"
+    let end = if n >= 5 && head.ends_with(suffix) {
+      head.length() - suffix.length()
+    } else { head.length() }
+    (args[1].to_string(), head.slice(start, end).to_string(), args[0] == "Add-Content")
+  } else {
+    let formatted = n >= 5 && args[0] == "printf" && args[1] == "'%s\\n'"
+    guard formatted || (n >= 4 && (args[0] == "echo" || args[0] == "print")) else { return None }
+    guard args[n - 2] == ">" || args[n - 2] == ">>" else { return None }
+    let start = if formatted { args[0].length() + args[1].length() + 2 } else { args[0].length() + 1 }
+    let end = head.length() - args[n - 1].length() - args[n - 2].length() - 2
+    (args[n - 1].to_string(), head.slice(start, end).to_string(), args[n - 2] == ">>")
+  }
+  if !terminal_action_path(path, win) || (back && line != first + "; " + read + " " + path) { return None }
+  let quoted = raw.length() >= 2 && ((raw.starts_with("'") && raw.ends_with("'")) ||
+    (raw.starts_with("\"") && raw.ends_with("\"")))
+  let text = if quoted { raw.slice(1, raw.length() - 1).to_string() } else { raw }
+  let valid = if quoted { terminal_action_phrase(text) } else { terminal_action_word(text) }
+  if !valid { return None }
+  if append { Some(TerminalAction::AppendLine(path, text, back)) } else { Some(TerminalAction::WriteLine(path, text, back)) }
+}
+
+fn TerminalAction::title(self : TerminalAction) -> String {
+  match self {
+    .ReadFile(path) => tr("读取 \{path}", "讀取 \{path}", "Read \{path}", "\{path} を読む", "\{path} 읽기")
+    .WriteLine(path, _, back) => if back {
+      tr("写入 \{path}，再读回（可能覆盖）", "寫入 \{path}，再讀回（可能覆寫）",
+        "Write to \{path}, then read it back (may overwrite)",
+        "\{path} に書き込んで読み直す（上書きの可能性あり）", "\{path}에 쓰고 다시 읽기(덮어쓸 수 있음)")
+    } else {
+      tr("写入 \{path}（可能覆盖）", "寫入 \{path}（可能覆寫）", "Write to \{path} (may overwrite)",
+        "\{path} に書き込む（上書きの可能性あり）", "\{path}에 쓰기(덮어쓸 수 있음)")
+    }
+    .AppendLine(path, _, back) => if back {
+      tr("在 \{path} 末尾追加一行，再读回", "在 \{path} 結尾新增一行，再讀回",
+        "Append a line to \{path}, then read it back",
+        "\{path} の末尾に1行追加して読み直す", "\{path} 끝에 한 줄 추가하고 다시 읽기")
+    } else {
+      tr("在 \{path} 末尾追加一行", "在 \{path} 結尾新增一行", "Append a line to \{path}",
+        "\{path} の末尾に1行追加する", "\{path} 끝에 한 줄 추가하기")
+    }
+    .ListAt(path) => tr("列出 \{path} 里的内容", "列出 \{path} 裡的內容", "List contents of \{path}",
+      "\{path} の内容を一覧表示", "\{path} 내용 나열하기")
+    .GoTo(path) => tr("切换到 \{path}", "切換到 \{path}", "Change directory to \{path}",
+      "\{path} に移動する", "\{path} 폴더로 이동")
+    .RunNode(path, arg) => tr("用 Node.js 运行 \{path}", "用 Node.js 執行 \{path}", "Run \{path} with Node.js",
+      "Node.js で \{path} を実行", "Node.js로 \{path} 실행") + arg.suffix()
+    .GitStatus => tr("查看当前仓库的 Git 状态", "查看目前儲存庫的 Git 狀態", "Check Git status in this repository",
+      "このリポジトリの Git 状態を確認", "현재 저장소의 Git 상태 확인")
+    .GitDiff => tr("查看当前仓库未暂存的改动", "查看目前儲存庫尚未暫存的變更", "View unstaged changes in this repository",
+      "このリポジトリの未ステージの変更を確認", "현재 저장소에서 스테이징하지 않은 변경 사항 확인")
+    .GitDiffStat => tr("查看当前仓库未暂存改动的统计", "查看目前儲存庫尚未暫存的變更統計",
+      "View statistics for unstaged changes in this repository",
+      "このリポジトリで未ステージの変更統計を確認", "현재 저장소에서 스테이징하지 않은 변경 사항의 통계 확인")
+    .ListWithHidden => tr("列出当前目录的内容（含隐藏项）", "列出目前目錄的內容（含隱藏項目）",
+      "List the current directory, including hidden items",
+      "現在のディレクトリの内容を隠し項目も含めて一覧表示", "숨김 항목을 포함한 현재 폴더 내용 나열하기")
+    .ListHere | .ShowDirectory => self.short_title()
+  }
+}
+
+fn TerminalAction::short_title(self : TerminalAction) -> String {
+  match self {
+    .ReadFile(_) => tr("读取文件", "讀取檔案", "Read a file", "ファイルを読む", "파일 읽기")
+    .WriteLine(_, _, back) => if back {
+      tr("写入并读回（可能覆盖）", "寫入並讀回（可能覆寫）", "Write and read back (may overwrite)",
+        "書き込んで読み直す（上書きの可能性あり）", "쓰고 다시 읽기(덮어쓸 수 있음)")
+    } else {
+      tr("写入文件（可能覆盖）", "寫入檔案（可能覆寫）", "Write a file (may overwrite)",
+        "ファイルに書き込む（上書きの可能性あり）", "파일 쓰기(덮어쓸 수 있음)")
+    }
+    .AppendLine(_, _, back) => if back {
+      tr("追加一行并读回", "新增一行並讀回", "Append a line and read back", "1行追加して読み直す", "한 줄 추가하고 다시 읽기")
+    } else {
+      tr("追加一行", "在結尾新增一行", "Append a line", "1行追加する", "한 줄 추가하기")
+    }
+    .ListHere => tr("列出当前目录里的内容", "列出目前目錄裡的內容", "List the current directory",
+      "現在のディレクトリの内容を一覧表示", "현재 폴더 내용 나열하기")
+    .ListWithHidden => tr("列出当前目录（含隐藏项）", "列出目前目錄（含隱藏項目）", "List here, including hidden items",
+      "現在のフォルダの一覧（隠し項目を含む）", "현재 폴더 목록 보기(숨김 항목 포함)")
+    .ListAt(_) => tr("列出目录内容", "列出目錄內容", "List directory contents", "ディレクトリの内容を一覧表示", "폴더 내용 나열하기")
+    .ShowDirectory => tr("查看当前目录", "查看目前目錄", "Show the current directory", "現在のディレクトリを確認", "현재 폴더 확인")
+    .GoTo(_) => tr("切换目录", "切換目錄", "Change directory", "ディレクトリを移動", "폴더 이동")
+    .RunNode(_, arg) => tr("运行脚本", "執行指令碼", "Run script", "スクリプトを実行", "스크립트 실행") + arg.suffix()
+    .GitStatus => tr("查看 Git 状态", "查看 Git 狀態", "Check Git status", "Git の状態を確認", "Git 상태 확인")
+    .GitDiff => tr("查看未暂存的改动", "查看尚未暫存的變更", "View unstaged changes", "未ステージの変更を確認", "스테이징하지 않은 변경 사항 확인")
+    .GitDiffStat => tr("查看未暂存改动统计", "查看尚未暫存的變更統計", "View unstaged change stats",
+      "未ステージの変更統計を確認", "스테이징하지 않은 변경 통계 확인")
+  }
+}
+
+// Only for an explicitly opened review. This is proposed text, not a file diff.
+fn TerminalAction::change(self : TerminalAction) -> Option[String] {
+  match self {
+    .WriteLine(_, text, _) | .AppendLine(_, text, _) => Some("+ " + text)
+    _ => None
+  }
+}

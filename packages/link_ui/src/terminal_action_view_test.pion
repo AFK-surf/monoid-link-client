@@ -1,0 +1,703 @@
+// Drive the desktop approval and inline workers. No real shell or files.
+import "link_core"
+import "link_model" as model
+import "ui"
+import "view"
+
+fn terminal_action_folded(t : ui::Tester, title : String, line : String, change : String) -> Unit {
+  let see = terminal_draft_button(t, terminal_view_action())
+  let no = terminal_draft_button(t, computer_decline())
+  let label = t.get(view::Role::Text, label=title)
+  debug_assert(!label.hidden && t.all(view::Role::Button, label=terminal_run()).length() == 0,
+    "only a description, inspect and decline")
+  let _ = terminal_visible_copy(t, title, see.0 + see.2, 64.0, no.0, terminal_draft_button(t, terminal_stop()).1)
+  for marker in [line, change, terminal_request_summary(false), terminal_input(), terminal_consent()] {
+    if marker != "" { terminal_absent(t, marker) }
+  }
+}
+
+test "recognizable PowerShell and zsh proposals describe the input without replacing the first review" {
+  for sample in [
+    (3, "Add-Content sample.txt final; Get-Content sample.txt", "在 sample.txt 末尾追加一行，再读回", "+ final"),
+    (0, "cat notes/a.txt", "读取 notes/a.txt", "")
+  ] {
+    let (platform, line, title, change) = sample
+    let p = computer_test_page(platform~, width=720.0, height=520.0, dark=platform == 3)
+    let t = p.t
+    let id = p.start_draft()
+    let g = p.share()
+    let stop = terminal_draft_button(t, terminal_stop())
+    p.ev(.Asked(g, "one", .Terminal(.Line(line))))
+    terminal_action_folded(t, title, line, change)
+    terminal_toggle_request(p, true)
+    ts_must(t, terminal_consent() + " " + terminal_peer(), true, "first review still explains the risk")
+    let area = t.get(view::Role::Group, label=terminal_input())
+    let r = area.rect
+    let row = fn(text : String, top : Double) {
+      let n = t.get(view::Role::Text, label=text, within=area)
+      debug_assert(!n.hidden, "accessible review row")
+      terminal_visible_copy(t, text, r.0, top, r.0 + r.2, r.1 + r.3)
+    }
+    let end = row(title, r.1)
+    // The reader already speaks its own caption as its group label.
+    let after = if change == "" { end } else { row(change, end) }
+    let caption = terminal_visible_copy(t, terminal_input(), r.0, after, r.0 + r.2, r.1 + r.3)
+    let _ = row(line, caption)
+    terminal_toggle_request(p, false)
+    terminal_action_folded(t, title, line, change)
+    terminal_toggle_request(p, true)
+    debug_assert(terminal_draft_button(t, terminal_stop()) == stop, "inspection keeps Stop fixed")
+    p.press(terminal_run())
+    debug_assert(p.sent.length() == 2 && p.sent[1] is .Allow(n, "one") && n == g &&
+      p.local.length() == 0, "a separate decision, no local input yet")
+    let life = p.permit()
+    p.ev(.TerminalReady(g, "one", p.permit(), life))
+    debug_assert(p.local.length() == 1 && p.local[0] is .Terminal(v, "one", .Line(raw), _, _) &&
+      v == g && raw == line, "only the original bytes")
+    (p.answer)(.Terminal(g, "one", "OutputMarker", false, false))
+    t.run_for(250.0)
+    p.ev(.Finished(g, "one", .Terminal("", false, false)))
+    terminal_records_closed(t)
+    for marker in [title, line, "OutputMarker", "最近送出"] { terminal_absent(t, marker) }
+    for item in [("other", "UnrecognizedInput"), ("enter", "")] {
+      let (op, text) = item
+      p.ev(.Asked(g, op, .Terminal(.Line(text))))
+      terminal_request_closed(t, text == "")
+      terminal_absent(t, "UnrecognizedInput")
+      terminal_absent(t, title)
+      p.press(computer_decline())
+      p.ev(.Finished(g, op, .Declined))
+    }
+    p.draft_intact(id, terminal_draft_six(), 6)
+    p.end()
+  }
+}
+
+test "a compact overwrite warning cannot authorize input before the last row or carry a review into a replacement" {
+  let p = computer_test_page(platform=3, width=720.0, height=520.0, dark=true)
+  let t = p.t
+  let g = p.share()
+  t.set_font_scale(2.0)
+  t.run_for(650.0)
+  let stop = terminal_draft_button(t, terminal_stop())
+  let path = "notes/spring_collection_sample.txt"
+  let line = "Set-Content " + path + " draft; Get-Content " + path
+  let title = "写入 " + path + "，再读回（可能覆盖）"
+  for op in ["first", "replacement"] {
+    p.ev(.Asked(g, op, .Terminal(.Line(line))))
+    terminal_action_folded(t, "写入并读回（可能覆盖）", line, "+ draft")
+    t.click(view::Role::Button, label=terminal_view_action())
+    let _ = terminal_guarded(t, true)
+    t.run_for(ui::double_click_ms + 150.0)
+    let area = t.get(view::Role::Group, label=terminal_input()).rect
+    let run = fn() { t.get(view::Role::Button, label=terminal_run()) }
+    ts_must(t, title, true, "review names the target and the overwrite risk")
+    debug_assert(run().disabled && computer_text_edges(t, line).1 > area.1 + area.3,
+      "description alone never enables Run")
+    t.wheel(area.0 + area.2 / 2.0, area.1 + area.3 / 2.0, 500000.0)
+    t.run_for(800.0)
+    let rows = t.lines_of(line)
+    debug_assert(!run().disabled && rows.length() > 1 &&
+      terminal_whole(t, area, rows[rows.length() - 1].trim().to_string()) &&
+      terminal_draft_button(t, terminal_stop()) == stop, "only now is the last row visible")
+    p.press(computer_decline())
+    p.ev(.Finished(g, op, .Declined))
+    terminal_absent(t, "+ draft")
+  }
+  debug_assert(p.local.length() == 0 && p.sent.length() == 3 && p.sent[1] is .Finish(_, "first", .Declined) &&
+    p.sent[2] is .Finish(_, "replacement", .Declined), "two refusals, no input")
+  p.end()
+}
+
+test "only a dispatched line can replace the last sent action and the description belongs to this chat" {
+  for platform in [0, 3] {
+    let p = computer_test_page(platform~, width=720.0, height=520.0)
+    let t = p.t
+    let id = p.start_draft()
+    let g = p.share_continuous()
+    let life = p.permit()
+    let stop = terminal_draft_button(t, terminal_stop())
+    let line = if platform == 3 { "Add-Content sample.txt final; Get-Content sample.txt" }
+      else { "echo final >> sample.txt; cat sample.txt" }
+    let shown = "最近送出  在 sample.txt 末尾追加一行，再读回"
+    let latest = fn() {
+      let n = t.get(view::Role::Text, has="最近送出")
+      debug_assert(!n.hidden && n.label == shown && terminal_whole(t, n.rect, shown) &&
+        terminal_draft_button(t, terminal_stop()) == stop, "one complete dispatch label, no claim about the result")
+      terminal_records_closed(t)
+      for marker in ["final", "OutputMarker", "ScreenMarker"] { terminal_absent(t, marker) }
+      p.draft_intact(id, terminal_draft_six(), 2)
+    }
+    p.automatic_line(g, "sent", line)
+    terminal_absent(t, "最近送出")
+    p.ev(.TerminalReady(g, "sent", p.permit(), life))
+    debug_assert(p.local.length() == 1 && p.local[0] is .Terminal(_, "sent", .Line(raw), _, _) &&
+      raw == line, "real local dispatch precedes its receipt")
+    latest()
+    (p.answer)(.TerminalView(g, "ScreenMarker", false, true))
+    t.run_for(250.0)
+    latest()
+    (p.answer)(.Terminal(g, "sent", "OutputMarker", false, false))
+    t.run_for(250.0)
+    p.ev(.Finished(g, "sent", .Terminal("", false, false)))
+    for action in [link_core::ComputerTerminal::Screen, .Interrupt] {
+      let op = if action is .Screen { "screen" } else { "interrupt" }
+      p.ev(.Asked(g, op, .Terminal(action)))
+      p.ev(.TerminalReady(g, op, p.permit(), life))
+      latest()
+      (p.answer)(.Terminal(g, op, "OutputMarker", false, false))
+      t.run_for(250.0)
+      p.ev(.Finished(g, op, .Terminal("", false, false)))
+    }
+    debug_assert(p.local.length() == 3 && p.local[1] is .Terminal(_, "screen", .Screen, _, _) &&
+      p.local[2] is .Terminal(_, "interrupt", .Interrupt, _, _), "both controls actually ran")
+    p.press(terminal_details())
+    terminal_absent(t, "最近送出")
+    p.last_line(line)
+    p.press(terminal_hide_details())
+    latest()
+    p.press(terminal_switch_back())
+    let next = if platform == 3 { "Add-Content skipped.txt denied" } else { "print denied >> skipped.txt" }
+    p.ev(.Asked(g, "skip", .Terminal(.Line(next))))
+    terminal_absent(t, "最近送出")
+    terminal_action_folded(t, "在 skipped.txt 末尾追加一行", next, "+ denied")
+    terminal_toggle_request(p, true)
+    let r = t.get(view::Role::Group, label=terminal_input()).rect
+    debug_assert(terminal_whole(t, r, "+ denied") && terminal_whole(t, r, next), "proposal and exact text")
+    p.press(computer_decline())
+    p.ev(.Finished(g, "skip", .Declined))
+    latest()
+    terminal_absent(t, "skipped.txt")
+    debug_assert(p.local.length() == 3, "a refusal sends nothing locally")
+    if platform == 3 {
+      (p.tell)(.SelectChannel(p.snap.onboarding.channels[1].channel_id))
+      t.run_for(450.0)
+    } else { p.press(terminal_stop()) }
+    terminal_absent(t, "最近送出")
+    terminal_absent(t, "sample.txt")
+    debug_assert(life.cancelled.load() == 1 && p.local.length() == 4 &&
+      p.local[3] is .TerminalStop(stopped) && stopped == g, "the original generation ended")
+    p.end()
+  }
+}
+
+test "a separate large action label leaves the long name, last chat, Stop and draft in place" {
+  let base = terminal_named_sample()
+  let message = ts_message(base.messages[0], 1L, .PeerHuman, "Meet at noon")
+  let snap = model::UiSnapshot::{ ..base, messages: [message] }
+  for sample in [
+    ("zh", "最近送出  读取 notes/a.txt"),
+    ("zh-TW", "最近送出  讀取 notes/a.txt"),
+    ("en", "Last sent  Read notes/a.txt"),
+    ("ja", "直前に送信  notes/a.txt を読む"),
+    ("ko", "마지막으로 보낸 작업  notes/a.txt 읽기")
+  ] {
+    let (language, label) = sample
+    let p = computer_test_page(platform=3, language~, snap~, width=720.0, height=520.0, dark=true)
+    let t = p.t
+    let id = p.start_draft()
+    let g = p.share_long_name()
+    let life = p.permit()
+    t.set_font_scale(2.0)
+    t.run_for(650.0)
+    let stop = terminal_draft_button(t, terminal_stop())
+    let edit = terminal_draft_field(t).rect
+    let name = base.links[1].agent_label
+    let original = t.lines_of(name)
+    p.continuous_first(g, life, line="Get-Content notes/a.txt", screen="OutputMarker")
+    let n = t.get(view::Role::Text, label~)
+    let field = terminal_draft_field(t)
+    let now = t.lines_of(name)
+    let who = t.get(view::Role::Text, label=computer_who(false, "04db95da"))
+    debug_assert(!n.hidden && terminal_whole(t, n.rect, label) && n.rect.1 + n.rect.3 <= who.rect.1 &&
+      terminal_whole(t, (0.0, 64.0, 720.0, n.rect.1 - 64.0), message.body) &&
+      original.length() == 1 && now.length() == 1 && now[0] == original[0] &&
+      terminal_whole(t, (0.0, who.rect.1, 720.0, stop.1 - who.rect.1), now[0].trim().to_string()),
+      "a distinct action between chat and identity in " + language)
+    debug_assert(terminal_draft_button(t, terminal_stop()) == stop && field.id == id && field.focused &&
+      terminal_draft_hit(t, field) == edit && field.value == terminal_draft_six() &&
+      terminal_inside(t.ime_rect(), edit), "unchanged controls in " + language)
+    terminal_absent(t, "Get-Content")
+    terminal_absent(t, "OutputMarker")
+    for item in [("unknown", "UnrecognizedInput"), ("enter", "")] {
+      let (op, text) = item
+      p.automatic_line(g, op, text)
+      if text != "" { ts_must(t, label, true, "held until the next dispatch") }
+      p.ev(.TerminalReady(g, op, p.permit(), life))
+      (p.answer)(.Terminal(g, op, "OutputMarker", false, false))
+      t.run_for(250.0)
+      p.ev(.Finished(g, op, .Terminal("", false, false)))
+      terminal_absent(t, label)
+      terminal_absent(t, "UnrecognizedInput")
+      terminal_absent(t, "OutputMarker")
+    }
+    p.end()
+  }
+}
+
+test "a lone peer's overwrite and readback leave chat, the invitation and a six-line draft usable at 200 percent" {
+  let base = terminal_named_sample()
+  let peer = base.links[1]
+  let snap = model::UiSnapshot::{ ..base, links: [peer], messages: [] }
+  let message = ts_message(base.messages[0], 1L, .PeerHuman, "Tea at six")
+  let path = "notes/spring_collection_sample.txt"
+  let line = "Set-Content " + path + " draft; Get-Content " + path
+  let next = "Set-Content " + path + " revised; Get-Content " + path
+  let mut shown = 0
+  for sample in [
+    ("zh", "最近送出", "写入并读回（可能覆盖）"),
+    ("zh-TW", "最近送出", "寫入並讀回（可能覆寫）"),
+    ("en", "Last sent", "Write and read back (may overwrite)"),
+    ("ja", "直前に送信", "書き込んで読み直す（上書きの可能性あり）"),
+    ("ko", "마지막으로 보낸 작업", "쓰고 다시 읽기(덮어쓸 수 있음)")
+  ] {
+    let (language, prefix, short) = sample
+    let p = computer_test_page(snap~, language~, platform=3, width=720.0, height=520.0, dark=true)
+    let t = p.t
+    let id = p.start_draft()
+    (p.tell)(.HydrateMessage(message))
+    t.run_for(450.0)
+    p.press(computer_connect())
+    t.click(view::Role::Radio, label=terminal_continuous())
+    t.run_for(400.0)
+    let who = computer_who(false, "04db95da")
+    debug_assert(t.all(view::Role::Button, has=terminal_select() + "  ").length() == 1, "only the peer")
+    t.click(view::Role::Button, label=said_beside(terminal_select(), said_beside(who, peer.agent_label)))
+    t.run_for(ui::double_click_ms + 350.0)
+    p.press(terminal_allow_continuous())
+    guard p.sent.length() == 1 && p.sent[0] is .ConnectTerminal(g, room, link, "powershell") &&
+      room == peer.channel_id && link == peer.link_id else { panic("wrong terminal in " + language) }
+    p.ev(.Connected(g, p.now.v + 900000L))
+    t.set_font_scale(2.0)
+    t.run_for(650.0)
+    let life = p.permit()
+    p.continuous_first(g, life, line~, screen="OutputMarker")
+    debug_assert(p.local[0] is .Terminal(gen, "first", .Line(raw), _, _) && gen == g && raw == line &&
+      p.sent[2] is .Finish(done, "first", .Terminal("OutputMarker", false, false)) && done == g, "one exact input and reply")
+
+    // The toolbar may wrap differently after switching back. Measure each frame on its own.
+    let check = fn(top : Double, mode : String) {
+      debug_assert(ui::platform() == 3 && ui::font_scale() == 2.0 && t.size() == (720.0, 520.0), language)
+      terminal_records_closed(t)
+      p.peer_header(peer.agent_label)
+      let stop = dock_ai_button(t, terminal_stop())
+      let interrupt = dock_ai_button(t, terminal_interrupt())
+      let field = terminal_draft_field(t)
+      let edit = terminal_draft_hit(t, field)
+      let invite = terminal_draft_button(t, say_bring_ai())
+      let y = edit.1 + edit.3
+      debug_assert(stop.1 + stop.3 <= edit.1 && interrupt.1 + interrupt.3 <= edit.1 && y <= invite.1 &&
+        terminal_whole(t, (invite.0, y, invite.2, 512.0 - y), say_bring_ai()), "invitation below the editor in " + language)
+      debug_assert(field.id == id && field.focused && field.value == terminal_draft_six() &&
+        t.field_words() == terminal_draft_six() && terminal_inside(t.ime_rect(), edit) &&
+        terminal_whole(t, edit, "Review the set together."), "same focused draft in " + language)
+      let owner = t.get(view::Role::Text, label=who).rect
+      debug_assert(terminal_whole(t, (0.0, 64.0, 720.0, top.min(owner.1) - 64.0), message.body), "last chat in " + language)
+      let _ = terminal_visible_copy(t, mode, 0.0, owner.1, 720.0, edit.1)
+      let nodes = t.semantics()
+      for marker in ["Set-Content", "Get-Content", "draft", "revised", "OutputMarker"] {
+        terminal_absent(t, marker)
+        for n in nodes { debug_assert(!n.description.contains(marker), "description in " + language) }
+      }
+    }
+    let recent = t.all(view::Role::Text, has=prefix)
+    if recent.length() == 0 {
+      terminal_absent(t, prefix)
+      check(terminal_draft_button(t, terminal_stop()).1, terminal_continuous())
+    } else {
+      let full = tr("写入 \{path}，再读回（可能覆盖）", "寫入 \{path}，再讀回（可能覆寫）",
+        "Write to \{path}, then read it back (may overwrite)", "\{path} に書き込んで読み直す（上書きの可能性あり）",
+        "\{path}에 쓰고 다시 읽기(덮어쓸 수 있음)")
+      let n = recent[0]
+      debug_assert(recent.length() == 1 && !n.hidden && (n.label == prefix + "  " + short ||
+        n.label == prefix + "  " + full) && terminal_whole(t, n.rect, n.label), "whole last action in " + language)
+      shown += 1
+      check(n.rect.1, terminal_continuous())
+    }
+    terminal_draft_tap(t, dock_ai_button(t, terminal_switch_back()))
+    p.ev(.Asked(g, "next", .Terminal(.Line(next))))
+    terminal_absent(t, prefix)
+    terminal_action_folded(t, short, next, "+ revised")
+    let see = dock_ai_button(t, terminal_view_action())
+    let no = dock_ai_button(t, computer_decline())
+    check(see.1.min(no.1).min(t.get(view::Role::Text, label=short).rect.1), terminal_each())
+    debug_assert(!p.button(terminal_switch_back()) && p.sent.length() == 3 && p.local.length() == 1, "awaiting review")
+    terminal_draft_tap(t, no)
+    debug_assert(p.sent.length() == 4 && p.sent[3] is .Finish(n, "next", .Declined) && n == g &&
+      p.local.length() == 1 && life.cancelled.load() == 0, "only the second input declined in " + language)
+    p.ev(.Finished(g, "next", .Declined))
+    debug_assert(p.no_terminal_review() && !p.button(computer_decline()) && p.sent.length() == 4 &&
+      p.local.length() == 1 && life.cancelled.load() == 0, "no second dispatch on acknowledgement")
+    let field = terminal_draft_field(t)
+    debug_assert(field.id == id && field.focused && field.value == terminal_draft_six() &&
+      t.field_words() == terminal_draft_six(), "same draft after refusal in " + language)
+    for cmd in p.chat {
+      debug_assert(!(cmd is .SendMessage(_, _, _)) && !(cmd is .TellMyAi(_, _, _, _)), "unsent draft")
+    }
+    p.end()
+  }
+  debug_assert(shown > 0, "at least one language has room for the last action at 200 percent")
+}
+
+test "the first append and readback fits without scrolling with Details closed or open" {
+  check_terminal_append(true)
+}
+
+fn check_terminal_append(first : Bool) -> Unit {
+  let title = "在 proofA/again.txt 末尾追加一行，再读回"
+  let change = "+ final"
+  for sample in [
+    (3, "Add-Content proofA/again.txt final; Get-Content proofA/again.txt"),
+    (0, "print final >> proofA/again.txt; cat proofA/again.txt")
+  ] {
+    let (platform, line) = sample
+    for details in [false, true] {
+      let p = computer_test_page(platform~, language="zh", width=1060.0, height=740.0)
+      let t = p.t
+      let g = p.share(mine=true)
+      let on = "first=\{first} platform=\{platform} details=\{details} input=\{line}"
+      debug_assert(t.size() == (1060.0, 740.0) && ui::font_scale() == 1.0 && ui::platform() == platform, on)
+      terminal_records_closed(t)
+      let stop = terminal_draft_button(t, terminal_stop())
+      if !first {
+        let life = p.permit()
+        p.launched(g, life)
+        debug_assert(p.local.length() == 1 && p.local[0] is .Terminal(n, "first", .Line("测试 🌿"), _, _) && n == g &&
+          p.sent.length() == 3 && p.sent[1] is .Allow(allowed, "first") && allowed == g &&
+          p.sent[2] is .Finish(done, "first", .Terminal("screen 1", false, false)) && done == g &&
+          life.cancelled.load() == 0 && !t.get(view::Role::Button, label=terminal_interrupt()).disabled, on)
+      }
+      if details { p.press(terminal_details()) }
+      if !first { ts_must(t, "screen 1", details, on) }
+      p.ev(.Asked(g, "append", .Terminal(.Line(line))))
+      let pending = fn() {
+        if details {
+          let _ = terminal_draft_button(t, terminal_hide_details())
+          ts_must(t, if platform == 3 { "PowerShell" } else { "zsh" }, true, on)
+        } else { terminal_records_closed(t) }
+        if first {
+          debug_assert(p.sent.length() == 1 && p.local.length() == 0 && terminal_draft_button(t, terminal_stop()) == stop, on)
+        } else {
+          debug_assert(p.sent.length() == 3 && p.local.length() == 1 && terminal_draft_button(t, terminal_stop()) == stop, on)
+        }
+      }
+      let describe = fn(node : ui::SemNode) {
+        let b = node.rect
+        let x = b.0 + b.2 / 2.0
+        let hit = t.press_target_at(x, b.1 + b.3 / 2.0)
+        let center = hit is .TreePressed(_)
+        let top = t.press_target_at(x, b.1 + 2.0) == hit
+        let low = t.press_target_at(x, b.1 + b.3 - 2.0) == hit
+        "\{node.label}=\{b.1}..\{b.1 + b.3} disabled=\{node.disabled} hit=\{center} edges=\{top}/\{low}"
+      }
+      pending()
+      let summary = on + " " + describe(t.get(view::Role::Button, label=terminal_view_action()))
+      let folded = t.all(view::Role::Text, label=title)
+      debug_assert(folded.length() == 1 && !folded[0].hidden && ts_shows(t, title), summary)
+      terminal_action_folded(t, title, line, change)
+      for marker in ["final", if platform == 3 { "Add-Content" } else { "print " },
+        if platform == 3 { "Get-Content" } else { "cat proofA/" }] {
+        terminal_absent(t, marker)
+        for n in t.semantics() { debug_assert(!n.description.contains(marker), summary) }
+      }
+
+      // Check the first guarded frame and the original toggle after the double-click interval.
+      terminal_toggle_request(p, true)
+      pending()
+      let area = t.get(view::Role::Group, label=terminal_input())
+      let r = area.rect
+      let bottom = r.1 + r.3
+      let run = t.get(view::Role::Button, label=terminal_run())
+      let no = t.get(view::Role::Button, label=computer_decline())
+      let info = "\{on} reader=\{r.1}..\{bottom} " + describe(run) + " " + describe(no)
+      if first {
+        debug_assert(!area.hidden && terminal_inside(r, (0.0, 64.0, 1060.0, no.rect.1 - 64.0)) &&
+          bottom <= run.rect.1 && ts_shows(t, terminal_consent()), info)
+      } else {
+        debug_assert(!area.hidden && terminal_inside(r, (0.0, 64.0, 1060.0, no.rect.1 - 64.0)) &&
+          bottom <= run.rect.1, info)
+        terminal_absent(t, terminal_consent())
+      }
+
+      // A clipped final row can still be in the drawing and the accessibility tree.
+      let drawn = t.drawn()
+      let runs = t.text_runs()
+      let mut y = r.1
+      for text in [title, change, terminal_input(), line] {
+        let mut box = ""
+        for d in drawn {
+          if d.words == text && d.alpha > 0.0 { box = "\{d.y}..\{d.y + d.h}" }
+        }
+        let note = "\{info} text=\{text} drawn=\{box}"
+        if text != terminal_input() {
+          let nodes = t.all(view::Role::Text, label=text, within=area)
+          debug_assert(nodes.length() == 1 && !nodes[0].hidden && nodes[0].label == text, note + " in reader")
+        }
+        let rows = t.lines_of(text)
+        debug_assert(box != "" && rows.length() > 0 &&
+          rows.join("").replace(" ", "") == text.replace(" ", ""), note)
+        for row in rows {
+          let words = row.trim().to_string()
+          let mut found = false
+          let mut ink = "missing"
+          for part in runs {
+            if part.text != words { continue }
+            ink = "\{part.top}..\{part.bottom} x=\{part.x0}..\{part.x1}"
+            if part.top >= y - 0.01 && part.bottom <= bottom + 0.01 && part.top < part.bottom &&
+              part.x0 >= r.0 - 0.5 && part.x1 <= r.0 + r.2 + 0.5 && part.x0 < part.x1 {
+              y = part.bottom
+              found = true
+              break
+            }
+          }
+          debug_assert(found, "\{note} after=\{y} ink=\{ink} row=\{row}")
+        }
+      }
+      debug_assert(!run.hidden && !run.disabled && !no.disabled && terminal_whole(t, run.rect, terminal_run()) &&
+        !ts_shows(t, terminal_read_all()), "\{info} last row ends at \{y}")
+      let _ = terminal_draft_hit(t, run)
+      p.press(computer_decline())
+      if first {
+        debug_assert(p.sent.length() == 2 && p.sent[1] is .Finish(gen, "append", .Declined) && gen == g &&
+          p.local.length() == 0, info + " only Decline")
+      } else {
+        debug_assert(p.sent.length() == 4 && p.sent[3] is .Finish(gen, "append", .Declined) && gen == g &&
+          p.local.length() == 1, info + " only Decline")
+      }
+      p.ev(.Finished(g, "append", .Declined))
+      if first {
+        debug_assert(p.no_terminal_review() && p.sent.length() == 2 && p.local.length() == 0, info + " no dispatch")
+      } else {
+        debug_assert(p.no_terminal_review() && p.sent.length() == 4 && p.local.length() == 1, info + " no dispatch")
+      }
+      p.end()
+    }
+  }
+}
+
+test "the first Node.js review shows the paper kite argument and exact input without running it" {
+  let caption = "拟输入的内容，末尾再按一次回车"
+  for platform in [0, 3] {
+    for arg in ["check", "preview"] {
+      let p = computer_test_page(platform~, language="zh", width=720.0, height=520.0)
+      let t = p.t
+      let g = p.share()
+      let line = "node paper-kite.cjs " + arg
+      let title = "用 Node.js 运行 paper-kite.cjs（参数 \{arg}）"
+      let on = "\{platform} \{arg}"
+      let absent = fn(marker : String) {
+        terminal_absent(t, marker)
+        for n in t.semantics() { debug_assert(!n.description.contains(marker), on) }
+      }
+      debug_assert(ui::platform() == platform && ui::font_scale() == 1.0 && t.size() == (720.0, 520.0), on)
+      p.ev(.Asked(g, arg, .Terminal(.Line(line))))
+      terminal_action_folded(t, title, line, "+ ")
+      absent("node ")
+      debug_assert(ts_shows(t, title) && !ts_shows(t, terminal_run()) && p.sent.length() == 1 && p.local.length() == 0, on)
+
+      terminal_toggle_request(p, true)
+      let area = t.get(view::Role::Group, label=caption)
+      let r = area.rect
+      let run = terminal_draft_button(t, terminal_run())
+      let notice = terminal_consent() + " " + terminal_peer()
+      debug_assert(!area.hidden && terminal_inside(r, (0.0, 64.0, 720.0, run.1 - 64.0)) && ts_shows(t, notice), on)
+      for n in t.all(view::Role::Text, within=area) {
+        debug_assert(n.label == title || n.label == line || n.label == caption || n.label == notice, on + " no inferred result")
+      }
+      let mut y = r.1
+      for text in [title, caption, line] {
+        if text != caption { debug_assert(!t.get(view::Role::Text, label=text, within=area).hidden, on) }
+        debug_assert(terminal_whole(t, r, text), "\{on} whole row \{text} in \{r.1}..\{r.1 + r.3}")
+        y = terminal_visible_copy(t, text, r.0, y, r.0 + r.2, r.1 + r.3)
+      }
+      absent("+ ")
+      p.press(computer_decline())
+      debug_assert(p.sent.length() == 2 && p.sent[1] is .Finish(gen, id, .Declined) && gen == g && id == arg &&
+        p.local.length() == 0, on)
+      p.ev(.Finished(g, arg, .Declined))
+      debug_assert(p.no_terminal_review() && !p.button(computer_decline()) &&
+        p.sent.length() == 2 && p.local.length() == 0, on)
+      absent("paper-kite.cjs")
+      absent(caption)
+      p.end()
+    }
+  }
+}
+
+test "the first paper kite write shows the overwrite risk and the complete Chinese input before Run" {
+  // Only padding below the last row can be skipped. Even a tenth of a
+  // point of unread text keeps the original half-point end check.
+  debug_assert(terminal_preview_read(0.0, 1.4) && terminal_preview_read(0.0, 2.0) &&
+    !terminal_preview_read(0.0, 2.1) && !terminal_preview_read(1.5, 2.1) &&
+    terminal_preview_read(1.6, 2.1), "blank tail versus clipped input")
+  let title = "写入 paper-kite/title.txt，再读回（可能覆盖）"
+  let change = "+ 周五设计评审 🌿"
+  for sample in [
+    (3, "Set-Content paper-kite/title.txt '周五设计评审 🌿' -Encoding UTF8; Get-Content paper-kite/title.txt"),
+    (0, "printf '%s\\n' '周五设计评审 🌿' > paper-kite/title.txt; cat paper-kite/title.txt")
+  ] {
+    let (platform, line) = sample
+    let p = computer_test_page(platform~, language="zh", width=720.0, height=520.0)
+    let t = p.t
+    let g = p.share()
+    debug_assert(ui::platform() == platform && ui::font_scale() == 1.0 && t.size() == (720.0, 520.0))
+    p.ev(.Asked(g, "kite", .Terminal(.Line(line))))
+    terminal_action_folded(t, title, line, change)
+    debug_assert(t.lines_of(title) == [title] && terminal_whole(t, t.get(view::Role::Text, label=title).rect, title),
+      "one complete warning")
+    for marker in ["周五设计评审", "🌿", if platform == 3 { "Set-Content" } else { "printf" },
+      if platform == 3 { "Get-Content" } else { "cat paper-kite/" }] {
+      terminal_absent(t, marker)
+      for n in t.semantics() { debug_assert(!n.description.contains(marker), "closed review") }
+    }
+
+    terminal_toggle_request(p, true)
+    let area = t.get(view::Role::Group, label=terminal_input())
+    let r = area.rect
+    let run = fn() { t.get(view::Role::Button, label=terminal_run()) }
+    let on = "\{platform} reader=\{r.1}..\{r.1 + r.3}"
+    debug_assert(!area.hidden && terminal_inside(r, (0.0, 64.0, 720.0, run().rect.1 - 64.0)) &&
+      ts_shows(t, terminal_consent() + " " + terminal_peer()), on)
+    // Compare spaces before inspecting the individual, trimmed glyph rows.
+    for text in [title, change, line] {
+      let n = t.get(view::Role::Text, label=text, within=area)
+      debug_assert(!n.hidden && n.label == text && ts_shows(t, text), on + " exact " + text)
+    }
+    let mut y = r.1
+    for text in [title, change, terminal_input()] {
+      debug_assert(terminal_whole(t, r, text), on + " whole " + text)
+      y = terminal_visible_copy(t, text, r.0, y, r.0 + r.2, r.1 + r.3)
+    }
+
+    let rows = t.lines_of(line)
+    debug_assert(rows.length() > 0 && rows.join("").replace(" ", "") == line.replace(" ", ""), on)
+    let mut seen = 0
+    for row in rows {
+      if !terminal_whole(t, (r.0, y, r.2, r.1 + r.3 - y), row.trim().to_string()) { break }
+      seen += 1
+    }
+    if seen == rows.length() {
+      debug_assert(!run().disabled && !ts_shows(t, terminal_read_all()), on + " no scrolling past visible text")
+    } else {
+      debug_assert(run().disabled && ts_shows(t, terminal_read_all()), on + " unread input")
+      t.wheel(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, 500000.0)
+      t.run_for(800.0)
+    }
+    for i in seen..<rows.length() {
+      debug_assert(terminal_whole(t, r, rows[i].trim().to_string()), on + " row " + rows[i])
+    }
+    debug_assert(t.get(view::Role::Group, label=terminal_input()).rect == r &&
+      terminal_whole(t, r, rows[rows.length() - 1].trim().to_string()) && !run().disabled &&
+      !ts_shows(t, terminal_read_all()) && p.sent.length() == 1 && p.local.length() == 0, on)
+    let _ = terminal_draft_hit(t, run())
+    p.press(computer_decline())
+    debug_assert(p.sent.length() == 2 && p.sent[1] is .Finish(gen, "kite", .Declined) && gen == g &&
+      p.local.length() == 0, on)
+    p.ev(.Finished(g, "kite", .Declined))
+    debug_assert(p.no_terminal_review() && p.sent.length() == 2 && p.local.length() == 0, on)
+    terminal_absent(t, "paper-kite/title.txt")
+    terminal_absent(t, "周五设计评审")
+
+    // Force real overflow independently of how this font wrapped the command.
+    p.review_line(g, "long", terminal_fixture(512, 32, "\nKiteTail"))
+    let reader = t.get(view::Role::Group, label=terminal_input()).rect
+    debug_assert(!terminal_whole(t, reader, "KiteTail") && run().disabled &&
+      ts_shows(t, terminal_read_all()), on + " last row still hidden")
+    t.wheel(reader.0 + reader.2 / 2.0, reader.1 + reader.3 / 2.0, 500000.0)
+    t.run_for(800.0)
+    debug_assert(terminal_whole(t, reader, "KiteTail") && !run().disabled &&
+      !ts_shows(t, terminal_read_all()) && p.sent.length() == 2 && p.local.length() == 0, on + " read to the end")
+    p.press(computer_decline())
+    p.ev(.Finished(g, "long", .Declined))
+    debug_assert(p.sent.length() == 3 && p.sent[2] is .Finish(gen, "long", .Declined) && gen == g &&
+      p.local.length() == 0, on + " only declined")
+    p.end()
+  }
+}
+
+test "the folded strip keeps the full file name and Atlas visible through the first continuous reply" {
+  let base = computer_sample()
+  let mine = model::ActiveLink::{ ..base.links[0], agent_label: "Atlas" }
+  let snap = model::UiSnapshot::{ ..base, links: [mine, base.links[1]] }
+  for platform in [3, 0] {
+    for path in ["notes.txt", "notes/spring_collection_sample.txt"] {
+      let p = computer_test_page(platform~, snap~, language="zh", width=1060.0, height=740.0)
+      let t = p.t
+      let g = p.share_continuous(mine=true, expected_name="Atlas")
+      let command = if platform == 3 { "Get-Content " } else { "cat " }
+      let line = command + path
+      let shown = "最近送出  读取 " + path
+      let on = "platform=\{platform} expected=\{shown}"
+      debug_assert(t.size() == (1060.0, 740.0) && ui::font_scale() == 1.0 && ui::platform() == platform, on)
+      let stop = terminal_draft_button(t, terminal_stop())
+      let until = p.now.v + 900000L
+      let local_end = until + ui::utc_offset_min(until.to_double()).to_int64() * 60000L
+      let deadline = terminal_until(time_words(local_end, day_now().0))
+      let who = computer_who(true, "a06cb53d")
+      let check = fn(stage : String) {
+        let now = t.get(view::Role::Button, label=terminal_stop())
+        let detail = t.get(view::Role::Button, label=terminal_details())
+        let interrupt = t.get(view::Role::Button, label=terminal_interrupt())
+        let recent = t.all(view::Role::Text, has="最近送出")
+        let mut info = "\{on} \{stage} stop=" + place_words(now.rect) + " before=" + place_words(stop) +
+          " details=" + place_words(detail.rect) + " interrupt=" + place_words(interrupt.rect) + " textCount=\{recent.length()}"
+        for n in recent { info = info + " text=" + n.label + place_words(n.rect) + " hidden=\{n.hidden}" }
+        let mut count = 0
+        let mut exact = false
+        for d in t.drawn() {
+          if d.words.contains("最近送出") {
+            info = info + " drawn=" + d.words + place_words((d.x, d.y, d.w, d.h)) + " alpha=\{d.alpha}"
+            count += 1
+            exact = d.words == shown && d.alpha > 0.0
+          }
+        }
+        for run in t.text_runs() {
+          if run.text.contains("最近送出") {
+            info = info + " ink=\{run.text} x=\{run.x0}..\{run.x1} y=\{run.top}..\{run.bottom}"
+          }
+        }
+        let band = (0.0, 64.0, 1060.0, stop.1 - 64.0)
+        for label in [who, "Atlas", deadline] {
+          let n = t.get(view::Role::Text, label~)
+          info = info + " " + label + place_words(n.rect)
+          debug_assert(!n.hidden && terminal_inside(n.rect, band) && terminal_whole(t, n.rect, label), info)
+        }
+        debug_assert(count == 1 && exact && recent.length() == 1 && recent[0].label == shown && !recent[0].hidden, info)
+        let r = recent[0].rect
+        let role = t.get(view::Role::Text, label=who).rect
+        debug_assert(terminal_inside(r, band) && terminal_whole(t, r, shown) &&
+          (path == "notes.txt" || r.1 + r.3 <= role.1) && now.rect == stop && !now.disabled &&
+          terminal_whole(t, stop, terminal_stop()) && bt_over(interrupt.rect, stop) == 0.0 && bt_over(detail.rect, stop) == 0.0, info)
+        let _ = terminal_draft_hit(t, now)
+        terminal_records_closed(t)
+        debug_assert(p.local.length() == 1 && p.no_terminal_review(), info)
+        for marker in [command, line, "OutputMarker"] {
+          terminal_absent(t, marker)
+          for n in t.semantics() { debug_assert(!n.description.contains(marker), info) }
+        }
+      }
+      p.automatic_line(g, "read", line)
+      terminal_absent(t, "最近送出")
+      let once = p.permit()
+      let life = p.permit()
+      p.ev(.TerminalReady(g, "read", once, life))
+      debug_assert(p.sent.length() == 2 && p.local.length() == 1 &&
+        p.local[0] is .Terminal(gen, "read", .Line(raw), _, _) && gen == g && raw == line, on)
+      check("dispatched")
+      (p.answer)(.Terminal(g, "read", "OutputMarker", false, false))
+      t.run_for(250.0)
+      debug_assert(p.sent.length() == 3 && p.sent[2] is .Finish(done, "read", .Terminal("OutputMarker", false, false)) &&
+        done == g, on)
+      check("replied")
+      once.cancelled.store(1)
+      p.ev(.Finished(g, "read", .Terminal("", false, false)))
+      debug_assert(p.sent.length() == 3 && life.cancelled.load() == 0, on)
+      check("acknowledged")
+      p.end()
+    }
+  }
+}
+
+test "a second manual append and readback fits without scrolling with Details closed or open" {
+  check_terminal_append(false)
+}
