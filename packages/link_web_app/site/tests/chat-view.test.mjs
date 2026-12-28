@@ -1196,3 +1196,27 @@ test("long names leave both actions on the bar with a centered heading at large 
     await check("#chat-agents");
   }
 });
+
+test("short names stay whole on both sides of the line in a narrow desktop chat", async t => {
+  const { mount, run, resume, emit, say, read } = await chat(t);
+  for (const [lang, peer, mine] of [
+    ["zh", "Maya 的 AI", "我的 AI"], ["zh-TW", "Maya 的 AI", "我的 AI"],
+    ["en", "Maya's AI", "My AI"], ["ja", "Mayaさんの AI", "私の AI"], ["ko", "Maya님의 AI", "내 AI"],
+  ]) {
+    await mount({ width: 1000, lang, home: true });
+    await run("document.documentElement.lang = " + JSON.stringify(lang));
+    await resume({ ...channel("old", "peer"), peer_display_name: "Maya" });
+    await emit("HydrateLink", { ...myAI, label: mine });
+    await emit("HydrateLink", { ...theirAI, owner: "Maya", label: peer });
+    await say("1", 0);
+    await say("2", 1, true);
+    assert(await read(`(() => {
+      const pair = document.querySelector("#chat-agents");
+      const [left, right] = pair.querySelectorAll(".agent-name");
+      const name = left.querySelector("span");
+      const gap = right.getBoundingClientRect().left - left.getBoundingClientRect().right;
+      return name.textContent === "Maya" && name.clientWidth >= name.scrollWidth &&
+        left.clientWidth >= left.scrollWidth && gap >= parseFloat(getComputedStyle(pair, "::before").width);
+    })()`), lang);
+  }
+});
