@@ -151,11 +151,19 @@ export function updateUnsent(rooms, items) {
     acknowledged.get(id).set(item.req_id, item);
   }
   for (const r of rooms.values()) {
-    const next = acknowledged.get(r.id) || new Map();
-    for (const m of r.unsent) if (m.local && !next.has(m.req_id)) next.set(m.req_id, m);
-    const pending = [...next.values()];
-    // Keep an acknowledged row in its slot until we have the real message.
-    for (const [i, m] of r.unsent.entries()) if (m.placed) pending.splice(i, 0, m);
+    const next = acknowledged.get(r.id);
+    if (!next && !r.unsent.length) continue;
+    // The device can hear about a later send before an earlier retry.
+    // Replace each known request in place until its message arrives.
+    const pending = [];
+    for (const m of r.unsent) {
+      const known = next?.get(m.req_id);
+      if (known) {
+        pending.push(known);
+        next.delete(m.req_id);
+      } else if (m.local || m.placed) pending.push(m);
+    }
+    if (next) for (const m of next.values()) pending.push(m);
     r.unsent = pending;
   }
 }
