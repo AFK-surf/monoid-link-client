@@ -559,7 +559,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     center.append(main.view, back);
     board.append(center);
     root.replaceChildren(board);
-    let state, source, frame, picked, target, dialog, both, folded, split, wide, dirty, tap;
+    let state, source, frame, picked = places.picked, target, dialog, both, folded, split, wide, dirty, tap;
     const arrivals = new Set();
     let sent = 0, rightSent = 0, hasAI = false, last = 0, told = 0;
     const opened = Date.now();
@@ -1067,19 +1067,20 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
 
     return {
       id, latest, people,
-      show(next) {
+      show(next, sync) {
         // The real room replaces the provisional one in draw(). Fill the
         // new board in that frame so the first bubble never disappears.
         const first = !state;
         state = next;
         dirty = true;
-        if (first) paint();
+        if (first || sync) paint();
         else schedule();
       },
       close() {
         clearTimeout(tap);
         if (dialog?.open) dialog.close();
         if (main.rows.length) places.history = main.reading;
+        places.picked = picked;
         main.dispose();
         for (const { lane, mine } of sides) {
           if (lane.rows.length) places[mine ? "right" : "left"] = lane.reading;
@@ -1102,12 +1103,12 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     // Drop private text from the document when the start page takes its
     // place. Keep the reading positions for a return to the same chats.
     hide: clear,
-    show(next) {
+    show(next, sync = false) {
       if (next.id !== room?.id) {
         clear();
         room = open(next.id);
       }
-      room.show(next);
+      room.show(next, sync);
     },
     latest() { room?.latest(); },
     people() { room?.people(); },

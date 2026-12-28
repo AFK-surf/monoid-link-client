@@ -289,7 +289,7 @@ test("phone instructions fit in both themes without any pairing download", { tim
     // The same instructions have a different title when opened from the profile.
     await read('document.getElementById("dialog-close").click()');
     await frame();
-    await read('document.getElementById("brand").click(); sheet.querySelector("#dialog-body button:last-child").click()');
+    await read('document.getElementById("app-me").click(); sheet.querySelector("#dialog-body button:last-child").click()');
     assert.equal(await read('document.getElementById("dialog-title").textContent'), words.pairToComputer);
     assert.equal(await read('sheet.querySelector("#dialog-body p").textContent'), how);
     assert(await fits(), lang);
@@ -541,7 +541,7 @@ test("touch opens the profile without starting to edit the name", async t => {
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     await read(`(${chatPage})(true)`);
     await read('say("Pair", "Off"); chat.ready()');
-    await touch("#brand");
+    await touch("#app-me");
     assert.equal(await read("document.activeElement.id"), "dialog-close");
     await touch("#dialog-close");
     await read('addChat("home"); say("GoOnWith", "home")');
@@ -586,7 +586,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   assert.equal(await read('document.getElementById("ime").getBoundingClientRect().bottom'), bottom);
   assert(!await read('performance.getEntriesByType("resource").some(r => /pair|qr/.test(r.name))'));
   assert.equal(await read('document.getElementById("pair-start").textContent'), "在手机上聊过？");
-  await tap("#brand");
+  await tap("#app-me");
   assert.equal(await read('sheet.querySelector("#dialog-body button:last-child").textContent'), "在手机上接着聊");
   await key("Escape", 27);
   assert(!await active());

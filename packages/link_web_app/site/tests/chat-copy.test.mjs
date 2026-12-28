@@ -245,7 +245,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     };
     const waits = yes => emit("LinkWaits", "first-chat", yes);
     const [title, more] = ["链接还没生效", "联网后回到这里，会自动重试。"];
-    const paste = { 390: "粘贴给 Claude Code 或 Codex", 1280: "粘贴给 Claude Code 或 Codex，让它加入。" };
+    const paste = { 390: "粘贴给 Claude\u00a0Code 或 Codex", 1280: "粘贴给 Claude\u00a0Code 或 Codex，让它加入。" };
     for (const width of [390, 1280]) {
       const receipt = (short, long) => width === 390 ? [short, "", paste[390]] : ["", "", long];
       await mount(true, width);
@@ -714,7 +714,7 @@ test("native chat: AI invitation replies", { timeout: 30000 }, async t => {
     await known("first-chat", "first-chat");
     assert.equal(await hint(), copied);
     await emit("LinkDisconnected", "first-chat", "first-chat");
-    assert.equal(await hint(), "粘贴给 Claude Code 或 Codex，让它加入。");
+    assert.equal(await hint(), "粘贴给 Claude\u00a0Code 或 Codex，让它加入。");
     await tap("#copy-ai");
     assert.equal((await read("copied")).length, 2);
     assert.equal(await hint(), copied);

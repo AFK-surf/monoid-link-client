@@ -279,7 +279,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     await mount();
     await run(`
       chat.ready();
-      document.querySelector("#brand").click();
+      document.querySelector("#app-me").click();
       const close = document.querySelector("#dialog-close");
       close.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true }));
       close.click();
@@ -476,7 +476,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     assert.deepEqual(await commands("WordsFor"), [[card], ["a"]]);
     assert.deepEqual(await read("copied"), ["instructions", "instructions"]);
     assert.deepEqual(await speech("#copy-ai"), ["再复制一次", "复制指令给我的 AI"]);
-    assert(await visible("#intro"));
+    assert(await visible("#setup"));
     assert(!await visible("#more"));
     assert(!await visible("#new-chat"));
   });

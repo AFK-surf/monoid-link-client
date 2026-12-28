@@ -20,7 +20,7 @@ test("Me leads to the app only once there is one", { timeout: 30000 }, async t =
       await mount({ lang, assets });
       await emit("Pair", "Off");
       await run("chat.ready()");
-      await tap("#brand");
+      await tap("#app-me");
       assert.deepEqual(await read('[...document.querySelectorAll("#dialog-body > :is(button, a)")].map(row => row.innerText)'),
         assets.app ? [...before, words.getApp] : before, lang);
     }
@@ -38,7 +38,7 @@ for (const [width, height, touch] of [[390, 844, true], [568, 320, true], [844, 
     await run("chat.ready()");
     await press("#ime");
     await type("Friday afternoon");
-    await press("#brand");
+    await press("#app-me");
     await press("#dialog-body input");
     await type("Lin");
 
@@ -107,14 +107,14 @@ test("Me skips the Android download on an iPhone or iPad, including one asking f
     await mount({ width, assets: { app: "/app" } });
     await emit("Pair", "Off");
     await run("chat.ready()");
-    await tap("#brand");
+    await tap("#app-me");
     assert.deepEqual(await read('[document.querySelector("#chat-dialog").open, !!document.getElementById("get-app")]'), [true, show], name);
   }
 });
 
-test("only an empty home offers the app, beside sign in on desktop or pairing on a phone", { timeout: 30000 }, async t => {
+test("the site and the chat list lead to the app without putting a link in the conversation", { timeout: 30000 }, async t => {
   const { cdp, mount, emit, run, read, tap, resume } = await chat(t);
-  const links = () => read(`[...document.querySelectorAll('#app a[href="/app"]')].filter(a => a.offsetWidth).map(a => a.id)`);
+  const links = () => read(`[...document.querySelectorAll('#site-bar a[href="/app"], #app a[href="/app"]')].filter(a => a.offsetWidth).map(a => a.id)`);
   for (const [device, available, show] of [
     [devices.computer, false, false], [devices.android, false, false], [devices.ios, true, false],
     [{ userAgent: mac, platform: "MacIntel", touch: true, width: 1024 }, true, false],
@@ -128,17 +128,25 @@ test("only an empty home offers the app, beside sign in on desktop or pairing on
       await mount(options);
       await emit("SignIn", "Out", "", false);
       await emit("Pair", "Off");
-      await run(`document.documentElement.lang = ${JSON.stringify(lang)}; chat.empty()`);
       assert.deepEqual(await links(), []);
+      await run(`document.documentElement.lang = ${JSON.stringify(lang)}; chat.empty()`);
+      assert.deepEqual(await links(), show ? ["site-app"] : []);
       await run("chat.ready()");
-      assert.deepEqual(await links(), show ? ["home-app"] : [], userAgent);
-      if (!show) continue;
+      assert.deepEqual(await links(), show ? ["site-app"] : [], userAgent);
+      assert.equal(await read("!!document.querySelector('#app-get:not([hidden])')"), show);
+      if (!show) {
+        await mount(options);
+        await resume();
+        await tap("#history", null, null, touch);
+        assert.deepEqual(await links(), []);
+        continue;
+      }
       const words = chatWords(lang);
       assert.deepEqual(await read(`(() => {
-        const a = document.getElementById("home-app");
+        const a = document.getElementById("site-app");
         return [a.innerText, a.getAttribute("href"), a.target, a.rel];
       })()`), [words.download, "/app", "_blank", "opener"]);
-      const ids = touch ? ["home-app", "pair-start"] : ["guide", "home-app", "sign-in", "invite"];
+      const ids = touch ? ["mark", "sign-in", "site-app"] : ["mark", "how-link", "sign-in", "site-app"];
       const aligned = () => read(`(() => {
         let end = 0, middle;
         for (const id of ${JSON.stringify(ids)}) {
@@ -146,10 +154,11 @@ test("only an empty home offers the app, beside sign in on desktop or pairing on
           const { left, right, top, bottom, height } = el.getBoundingClientRect();
           const y = (top + bottom) / 2;
           const lines = document.createRange();
-          lines.selectNodeContents(el.querySelector("span") || el);
+          if (id === "mark") lines.selectNode(el.querySelector("img"));
+          else lines.selectNodeContents(el);
           if (left < end || right > innerWidth || top < 0 || bottom > innerHeight || el.scrollWidth > el.clientWidth ||
               !el.contains(document.elementFromPoint((left + right) / 2, y)) || lines.getClientRects().length !== 1 ||
-              (id === "home-app" && height < 44) || (middle && Math.abs(y - middle) > 1)) return false;
+              (id === "site-app" && height < 44) || (middle && Math.abs(y - middle) > 1)) return false;
           end = right;
           middle = y;
         }
@@ -160,28 +169,28 @@ test("only an empty home offers the app, beside sign in on desktop or pairing on
         // A slightly wider system font must not push the editor up a line.
         const top = () => read("document.getElementById('ime').getBoundingClientRect().top");
         const before = await top();
-        assert.equal(await read(`(() => {
-          const [end, start] = ["home-app", "pair-start"].map(id => {
+        assert(await read(`(() => {
+          const [end, start] = ["sign-in", "site-app"].map(id => {
             const text = document.createRange();
             text.selectNodeContents(document.getElementById(id));
             return text.getBoundingClientRect();
           });
           return Math.round(start.left - end.right);
-        })()`), width < 360 ? 12 : 24, lang + " at " + width);
-        await run(`for (const el of document.querySelectorAll("#home-app, #pair-start")) el.style.letterSpacing = "0.5px"`);
+        })()`) >= (width < 360 ? 12 : 24), lang + " at " + width);
+        await run(`for (const el of document.querySelectorAll("#site-app, #sign-in")) el.style.letterSpacing = "0.5px"`);
         assert(await aligned(), lang + " with wider letters");
         assert.equal(await top(), before, lang);
-        await run(`for (const el of document.querySelectorAll("#home-app, #pair-start")) el.style.letterSpacing = ""`);
+        await run(`for (const el of document.querySelectorAll("#site-app, #sign-in")) el.style.letterSpacing = ""`);
       }
       await run(`window.followed = false;
-        document.getElementById("home-app").onclick = e => { window.followed = !e.defaultPrevented; e.preventDefault(); }`);
-      await tap("#home-app", null, null, touch);
+        document.getElementById("site-app").onclick = e => { window.followed = !e.defaultPrevented; e.preventDefault(); }`);
+      await tap("#site-app", null, null, touch);
       assert(await read("followed"));
-      // When the text needs both rows to itself, the link moves to the introduction.
+      // The link stays in the same bar at twice the normal font size.
       await run('document.documentElement.style.fontSize = "200%"');
-      assert.deepEqual(await links(), ["intro-app"]);
+      assert.deepEqual(await links(), ["site-app"]);
       assert(await read(`(() => {
-        const a = document.getElementById("intro-app");
+        const a = document.getElementById("site-app");
         const { left, right, top, bottom } = a.getBoundingClientRect();
         return a.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
       })()`));
@@ -190,6 +199,9 @@ test("only an empty home offers the app, beside sign in on desktop or pairing on
       await mount(options);
       await resume();
       assert.deepEqual(await links(), []);
+      await tap("#history", null, null, touch);
+      assert.deepEqual(await links(), ["list-app"]);
+      assert.equal(await read('document.querySelector("#list-app").innerText'), words.download);
     }
   }
 });

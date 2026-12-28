@@ -10,6 +10,7 @@ const APK = "/app/monoid-link-0.1.0.apk";
 const site = new Map([
   ["/", ["text/html; charset=utf-8", "<!doctype html>"]],
   ["/join", ["text/html; charset=utf-8", "<!doctype html><title>Join</title>"]],
+  ["/pair", ["text/html; charset=utf-8", "<!doctype html><title>Pair</title>"]],
   [FILE, [null, "\x7fELF"]],
   ["/install.sh", ["application/x-sh", "#!/bin/sh\n"]],
   ["/install.ps1", [null, "$version = ''\n"]],
@@ -100,14 +101,14 @@ test("both entry pages use the standalone policy in the Worker and the static ho
     "form-action 'none'", "frame-ancestors 'none'",
     "img-src 'self' data:", "require-trusted-types-for 'script'", "trusted-types 'none'",
   ].sort());
-  for (const path of ["/", "/join"]) {
+  for (const path of ["/", "/join", "/pair"]) {
     const { resp } = await ask(path);
     assert.equal(resp.headers.get("content-security-policy"), policy);
   }
 });
 
-test("the two entry pages can be compressed and still revalidate their own copies", async () => {
-  for (const [path, file] of [["/", "/index.html.br"], ["/join", "/join.html.br"]]) {
+test("the three entry pages can be compressed and still revalidate their own copies", async () => {
+  for (const [path, file] of [["/", "/index.html.br"], ["/join", "/join.html.br"], ["/pair", "/pair.html.br"]]) {
     const raw = site.get(path)[1];
     const headers = { "Accept-Encoding": "gzip, br" };
     const fallback = await ask(path, { headers });
@@ -468,16 +469,16 @@ test("nothing else under /cli is there, and the server is never asked for it", a
   assert.equal((await ask(FILE, { method: "POST" })).resp.status, 404);
 });
 
-test("a code for another device opens the front page, and only its own line goes to the server", async () => {
+test("a code for another device opens the pairing page, and only its own line goes to the server", async () => {
   const page = await ask("/pair");
   assert.equal(page.resp.status, 200);
-  assert.equal(await page.resp.text(), "<!doctype html>");
+  assert.equal(await page.resp.text(), site.get("/pair")[1]);
   assert.equal(page.resp.headers.get("cache-control"), "public, max-age=0, must-revalidate, no-transform");
   assert.match(page.resp.headers.get("content-security-policy") ?? "", /connect-src 'self' wss:\/\/monoid\.link;/);
-  assert.deepEqual(page.asked, { assets: ["/"], server: [] });
-  site.set("/index.html.br", ["application/octet-stream", brotliCompressSync("<!doctype html>")]);
-  const packed = await ask("/pair", { headers: { "Accept-Encoding": "br" } }).finally(() => site.delete("/index.html.br"));
-  assert.deepEqual(packed.asked, { assets: ["/index.html.br"], server: [] });
+  assert.deepEqual(page.asked, { assets: ["/pair"], server: [] });
+  site.set("/pair.html.br", ["application/octet-stream", brotliCompressSync(site.get("/pair")[1])]);
+  const packed = await ask("/pair", { headers: { "Accept-Encoding": "br" } }).finally(() => site.delete("/pair.html.br"));
+  assert.deepEqual(packed.asked, { assets: ["/pair.html.br"], server: [] });
   assert.equal(packed.resp.headers.get("content-encoding"), "br");
 
   const room = "0123456789abcdef0123456789abcdef";

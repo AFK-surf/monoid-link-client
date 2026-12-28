@@ -28,10 +28,17 @@ test("the invitation keeps the same chat with its own title and no home guide", 
   const home = file("index.html").toString();
   const invite = file("join.html").toString();
   assert.match(home, /<title>monoid\.link<\/title>/);
-  assert.match(home, /<section id="how"[^>]*hidden/);
-  assert(!invite.includes('id="how"'));
-  const chat = home.replace(/  <section id="how"[\s\S]*?<\/section>\n/, "");
-  assert.equal(invite, chat.replace("<title>monoid.link</title>", "<title>有人邀你聊天</title>"));
+  const pair = file("pair.html").toString();
+  for (const id of ["site-bar", "hero", "site", "how", "app-get"]) {
+    assert(home.includes('id="' + id + '"'));
+    assert(!pair.includes('id="' + id + '"'));
+  }
+  assert.match(home, /<div id="site" hidden>/);
+  // Only the sections outside the chat and the invitation title differ.
+  const composer = page => page.slice(page.indexOf('<main id="app"'), page.indexOf("</main>") + 7);
+  assert(composer(home).includes('id="ime"'));
+  assert.equal(composer(pair), composer(home));
+  assert.equal(invite, pair.replace("<title>monoid.link</title>", "<title>有人邀你聊天</title>"));
 });
 
 test("the published chat core uses the smaller Brotli encoding", () => {
@@ -324,10 +331,13 @@ test("the site has the way to the app and its page only while there is an app, a
   const made = readdirSync(dist, { recursive: true }).map(name => basename(name))
     .filter(name => /^(?:download|app-code)/.test(name) && !name.endsWith(".br"));
   assert.deepEqual(made.sort(), android ? ["app-code.svg", "download", "download.css", "download.js"] : []);
-  for (const page of ["index.html", "join.html"]) {
+  for (const page of ["index.html", "join.html", "pair.html"]) {
     const html = file(page).toString();
     assert.equal(html.includes(' data-app="/app"'), !!android, page);
-    assert(!assets(html).some(url => /\/(?:download|app-code)/.test(url)), page + " loads nothing of the download page");
+    const eager = html.replace(/ data-code="[^"]+"/g, "");
+    assert(!assets(eager).some(url => /\/(?:download|app-code)/.test(url)), page + " loads nothing of the download page");
+    assert.equal(html.includes(" data-code="), !!android && page === "index.html");
+    assert.equal(assets(html).filter(url => url.endsWith(".webp")).length, android && page === "index.html" ? 20 : 0);
   }
   const ASSETS = {
     async fetch(request) {
@@ -346,9 +356,9 @@ test("the site has the way to the app and its page only while there is an app, a
 });
 
 test("retrying a damaged QR encoder loads a new copy for the current code", { timeout: 30000 }, async t => {
-  const html = file("index.html").toString();
+  const html = file("pair.html").toString();
   const encoder = asset(html, "link_web_qr.wasm");
-  const files = new Set(["/index.html", ...assets(html)]);
+  const files = new Set(["/pair.html", ...assets(html)]);
   let attempts = 0;
   const { open, read } = await browser(t, (req, res) => {
     if (req.url === encoder && ++attempts <= 2) {
@@ -593,7 +603,9 @@ for (const [page, route, width, retry] of [
       assert.equal(await read('document.getElementById("ime").value'), "K");
       assert(requests.includes(core));
       assert.equal(await read('performance.getEntriesByName("chat-ready").length'), 0);
-      assert(!await read("!!document.querySelector('#how:not([hidden])')"));
+      // Only a known empty device can see How while the core is on its way.
+      assert.equal(await read("!!document.getElementById('how')?.offsetWidth"),
+        route === "/" && !await read('document.documentElement.classList.contains("starting")'));
     } finally {
       hold.resolve();
     }
@@ -607,7 +619,7 @@ for (const [page, route, width, retry] of [
     await chatReady(read, frame);
     assert.deepEqual(await read('[document.getElementById("ime").value, document.getElementById("send").disabled]'),
       ["K", false]);
-    assert.equal(await read("!!document.querySelector('#how:not([hidden])')"), route === "/");
+    assert.equal(await read("!!document.getElementById('how')?.offsetWidth"), route === "/");
     const loaded = requests.filter(url => modules.includes(url));
     assert.equal(loaded.length, 1);
     assert(requests.filter(url => url === icon).length <= 1);
@@ -630,7 +642,7 @@ for (const [page, route, width, retry] of [
       assert(!requests.includes(pair));
       await cdp("Network.enable");
       await cdp("Network.setBlockedURLs", { urls: ["*/assets/*"] });
-      await tap("#brand");
+      await tap("#app-me");
       assert.equal(await read("!!document.querySelector('#dialog-body a')"), !!android, "Me leads to the app once there is one");
       await tap("#dialog-body button:nth-of-type(3)");
       await read(`new Promise(resolve => {
@@ -656,7 +668,7 @@ for (const [page, route, width, retry] of [
 for (const scan of [false, true]) {
   const title = scan ? "scanning a new code" : "showing a new code";
   test(title + " after this device was removed", { timeout: 30000 }, async t => {
-    const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+    const files = new Set(["/index.html", "/pair.html", ...assets(file("index.html").toString())]);
     const { open, read, cdp, frame } = await browser(t, (req, res) => {
       if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
       if (req.url === "/store.mjs") {
@@ -702,7 +714,7 @@ for (const scan of [false, true]) {
 test("the chat starts while a pairing download is pending and retry replaces a bad cached copy", { timeout: 30000 }, async t => {
   const html = file("index.html").toString();
   const pair = asset(html, "link_web_pair.wasm");
-  const files = new Set(["/index.html", ...assets(html)]);
+  const files = new Set(["/index.html", "/pair.html", ...assets(html)]);
   const hold = Promise.withResolvers();
   const prepared = Promise.withResolvers();
   const dialogs = locales.map(lang => asset(html, "pair-" + lang + ".mjs"));
@@ -764,9 +776,9 @@ test("a missing pairing core protects drafts, reopens a clean page and never sav
   const html = file("index.html").toString();
   const pair = asset(html, "link_web_pair.wasm");
   const core = asset(html, "link_web_app.wasm");
-  const files = new Set(["/index.html", ...assets(html)]);
+  const files = new Set(["/index.html", "/pair.html", ...assets(html)]);
   const requests = [];
-  const { open, read, cdp, tap, type, frame, navigation } = await browser(t, (req, res) => {
+  const { open, read, cdp, tap, tapAndLoad, type, frame } = await browser(t, (req, res) => {
     requests.push(req.url);
     if (req.url === pair) return res.writeHead(404, { "Cache-Control": "no-store" }).end();
     return serveRelease(req, res, files);
@@ -781,8 +793,8 @@ test("a missing pairing core protects drafts, reopens a clean page and never sav
   await chatReady(read, frame);
   await tap("#ime");
   await type("Keep this draft");
-  await tap("#brand");
-  await tap("#dialog-body button:nth-of-type(3)");
+  await read('document.querySelector("[data-pair]").scrollIntoView({ block: "center" })');
+  await tap("[data-pair]");
   await until("document.querySelector('#dialog-body p')");
   assert.equal(await read("document.querySelector('#dialog-body p').innerText"), words.pairDraft);
   await tap("#dialog-body button");
@@ -793,9 +805,8 @@ test("a missing pairing core protects drafts, reopens a clean page and never sav
   // must not enter a reload loop if the asset is still absent.
   await open(1280);
   await chatReady(read, frame);
-  await tap("#brand");
-  const moved = navigation("Page.loadEventFired");
-  await Promise.all([moved, read("document.querySelector('#dialog-body button:nth-of-type(3)').click()")]);
+  await read('document.querySelector("[data-pair]").scrollIntoView({ block: "center" })');
+  await tapAndLoad("[data-pair]");
   await chatReady(read, frame);
   await until("document.querySelector('#dialog-body button.primary')");
   assert.equal(requests.filter(path => path === "/pair").length, 1);
@@ -847,7 +858,7 @@ for (const [path, title] of [
   test(title, { timeout: 30000 }, async t => {
     const invite = path === "/join";
     const html = file("index.html").toString();
-    const files = new Set(["/index.html", "/join.html", ...assets(html)]);
+    const files = new Set(["/index.html", "/pair.html", "/join.html", ...assets(html)]);
     const core = asset(html, "link_web_app.wasm");
     const { s, lookup } = JSON.parse(readFileSync(new URL("../../../vectors/protocol_vectors.json", import.meta.url))).join_link;
     const card = readFileSync(new URL("join-card-v2.b64", import.meta.url), "utf8").trim();
@@ -1224,7 +1235,7 @@ for (const [path, scenario, attempts, first, pairing] of [
 ]) {
   test(path + " opens once when a slow startup script arrives (" + scenario + ")", { timeout: 30000 }, async t => {
     const html = file("index.html").toString();
-    const files = new Set(["/index.html", "/join.html", ...assets(html)]);
+    const files = new Set(["/index.html", "/join.html", "/pair.html", ...assets(html)]);
     const script = asset(html, "boot-en.mjs");
     const core = asset(html, "link_web_app.wasm");
     const { s, lookup } = JSON.parse(readFileSync(new URL("../../../vectors/protocol_vectors.json", import.meta.url))).join_link;
@@ -1331,6 +1342,48 @@ for (const [path, scenario, attempts, first, pairing] of [
     }
   });
 }
+
+test("a chat kept only under a second account never shows the site on the way in", { timeout: 30000 }, async t => {
+  const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+  const { open, cdp, read, frame } = await browser(t, (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url === "/store.mjs") {
+      return res.writeHead(200, { "Content-Type": "text/javascript" })
+        .end(readFileSync(new URL("../web/store_core.mjs", import.meta.url)));
+    }
+    if (req.url.startsWith("/api/")) return res.writeHead(503).end();
+    return serveRelease(req, res, files);
+  });
+  await open(390, "/blank");
+  assert(await read(`(async () => {
+    const store = await import("/store.mjs");
+    const db = await store.openStoreDb(indexedDB);
+    await store.claimOwner(db, "sample");
+    const channel = { channel_id: "b", peer_user_id: "peer", peer_name: "Maya", peer_account_type: "guest" };
+    const text = JSON.stringify({ v: 3, user_id: "reader", session_token: "offline",
+      session_expires_at_ms: Date.now() + 86400000, channels: [channel], messages_kept: 1 });
+    const message = { channel_id: "b", seq: 1, epoch_id: 1, body: "From the second account", sent_at_ms: 1000,
+      sender_kind: "human", speaker_role: "peer_human", owner_known: true, owner_name: "Maya" };
+    const parts = new Map([[0, JSON.stringify([message])]]);
+    const saved = await store.saveEncryptedState(db, "sample", crypto.subtle, crypto, [[1, { text, count: 1, parts }]]);
+    db.close();
+    return saved.ok && !localStorage.length;
+  })()`));
+  // Even an appearance shorter than a frame will leave a change to hidden.
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.uncovered = [];
+    new MutationObserver(records => {
+      for (const r of records) {
+        if (["hero", "site", "site-bar"].includes(r.target.id) && (r.oldValue === null || !r.target.hidden))
+          uncovered.push(r.target.id);
+      }
+    }).observe(document, { subtree: true, attributeOldValue: true, attributeFilter: ["hidden"] });
+  ` });
+  await open(390);
+  await chatReady(read, frame);
+  assert(await read('document.querySelector("#chat-list[open] #rooms").innerText.includes("From the second account")'));
+  assert.deepEqual(await read("uncovered"), []);
+});
 
 test("a second device waits for the invitation and an idle turn before loading the rest of the core", { timeout: 30000 }, async t => {
   const html = file("join.html").toString();

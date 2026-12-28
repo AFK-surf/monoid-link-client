@@ -407,13 +407,13 @@ test("stopping after OpenUrl keeps a failed account retry usable on this page", 
   await wait("#dialog-body .primary");
   await tap("#dialog-close");
   for (let i = 1; i <= 2; i++) {
-    assert.equal(await read('document.querySelector("#chat-bar #sign-in:enabled")?.innerText'), "Try again");
+    assert.equal(await read('document.querySelector("#site-sign #sign-in:enabled")?.innerText'), "Try again");
     await tap("#sign-in");
     await read("record.sent.promise");
     await read(`record.ui("SignIn", "Going", "", false);
       record.ui("OpenUrl", "https://login.example.com/start")`);
     await frame();
-    assert.equal(await read('document.querySelector("#chat-bar #sign-in:disabled")?.innerText'), "Try again");
+    assert.equal(await read('document.querySelector("#site-sign #sign-in:disabled")?.innerText'), "Try again");
     await tap("#dialog-close");
     assert.equal(await read('record.order.filter(t => t === "SignIn").length'), i);
     assert.equal(await read("record.assigned.length"), i);
@@ -427,7 +427,7 @@ test("a request withdrawn during installation cannot return when the sheet close
   await open(390);
   await ready();
   await read(`record.ui("SignIn", "In", "", false); record.ui("Pair", "Rung", "111 000", true)`);
-  await tap("#brand");
+  await tap("#site-profile");
   await read(`record.ui("Pair", "Off");
     window.field = document.querySelector("#dialog-body input");
     field.value = "Lin"; field.focus()`);

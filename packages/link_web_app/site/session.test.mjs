@@ -85,11 +85,12 @@ async function page(t, world = database()) {
   globalThis.indexedDB = { open: world.open };
   globalThis.IDBKeyRange = { bound: (from, to) => ({ from, to }), lowerBound: from => ({ from }) };
   const posts = [];
-  let taken = 0;
+  let empty = false, taken = 0;
   const loaded = Promise.withResolvers();
   const session = openSession({
     post: message => { posts.push(message); if (message.t === "store_get_ok") loaded.resolve(); },
     onTaken: () => taken++,
+    onEmpty: () => { empty = true; },
     onFailure: () => loaded.reject(new Error("not opened")),
   });
   t.after(() => {
@@ -104,8 +105,19 @@ async function page(t, world = database()) {
     for (let i = 0; i < 20; i++) await new Promise(ok => setImmediate(ok));
     return answer;
   };
-  return { world, session, posts, settled, taken: () => taken };
+  return { world, session, posts, settled, empty, taken: () => taken };
 }
+
+test("a missing first account does not make the device empty", async t => {
+  const { world, session, empty } = await page(t);
+  assert(empty);
+  session.put("0@1:{second}");
+  assert(await session.told());
+  session.stop();
+  const next = await page(t, world);
+  assert(!next.empty);
+  assert.deepEqual(next.posts[0].others, [{ at: 1, value: "{second}", parts: [] }]);
+});
 
 const keys = world => [...world.stores.get("state").keys()].sort();
 
