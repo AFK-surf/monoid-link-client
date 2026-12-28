@@ -573,7 +573,7 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
 
   await t.test("late support for private replies leaves the public editor and its selection in place", async () => {
     await mount({ width: 320 });
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 1 });
     await run('document.documentElement.style.fontSize = "32px"');
     await resume();
     await emit("HydrateLink", myAI);

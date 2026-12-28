@@ -120,7 +120,7 @@ test("inviting either participant from home never shares unsent words", async t 
 test("the guide never extends the viewport that holds the keyboard and the first reply", async t => {
   const { mount, run, read, tap, type, cdp, commands, made, visible } = await chat(t);
   for (const width of [360, 390]) {
-    const size = height => cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
+    const size = height => cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 1 });
     await mount({ home: true, width });
     await size(780);
     await run('chat.receive({ t: "Pair", a: ["Off"] }); chat.empty(); chat.ready()');
@@ -264,7 +264,7 @@ test("the first example shows two AIs and one aside without starting a chat", as
   const { open, read, frame, cdp } = await browser(t);
   for (const [width, height] of [[320, 568], [568, 320], [844, 390], [1280, 820]]) {
     await open(width);
-    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 1 });
     await read(`(async () => {
       const { mountChat } = await import("/chat.mjs");
       window.sent = [];
@@ -292,7 +292,7 @@ test("the first example and its controls stay reachable in a short window at dou
   const { open, read, frame, cdp } = await browser(t);
   await open(320);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
-  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 3 });
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 1 });
   await read(`(async () => {
     document.documentElement.style.fontSize = "32px";
     const { mountChat } = await import("/chat.mjs");
@@ -317,7 +317,7 @@ test("at double size a small phone still shows the AI action and retains its rec
   const { mount, run, read, tap, cdp, commands, visible } = await chat(t);
   for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
     await mount({ home: true, width: 320, lang });
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 1 });
     await run('document.documentElement.style.fontSize = "32px"; chat.receive({ t: "Pair", a: ["Off"] }); chat.empty(); chat.ready()');
     assert(await read(`(() => {
       const action = document.querySelector("#copy-ai").getBoundingClientRect();

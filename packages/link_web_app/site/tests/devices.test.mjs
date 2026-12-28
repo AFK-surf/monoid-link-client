@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { browser } from "./chrome.mjs";
+import { uiBrowser } from "./chrome.mjs";
 
 async function setup(lang, ready = true, assets) {
   const { mountChat } = await import("/chat.mjs");
@@ -26,11 +26,11 @@ async function setup(lang, ready = true, assets) {
 }
 
 async function start(t, width = 390, height = 844, ready = true, lang = "zh") {
-  const driver = await browser(t);
+  const driver = await uiBrowser(t);
   const { open, read, tap, frame, cdp } = driver;
   await open(width);
   const touch = width !== 1280;
-  await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 3 });
+  await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 1 });
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: touch });
   const run = async code => { await read(code); await frame(); };
   await run(`(${setup})(${JSON.stringify(lang)}, ${ready})`);
@@ -291,13 +291,13 @@ test("the first roster can arrive before ready, including a pending or failed re
 });
 
 test("a missing device file preserves unsaved input and the Back button", { timeout: 30000 }, async t => {
-  const { open, read, tap, key, type, cdp, back, frame } = await browser(t);
+  const { open, read, tap, key, type, cdp, back, frame } = await uiBrowser(t);
   for (const [asset, name, draft] of [["devices", "Lin", ""], ["devicesCss", "", "First words"], ["devices", "", ""]]) {
     const touch = !name && !draft;
     const assets = asset === "devices" ? { devices: "gone.mjs" } : { devicesCss: "gone.css" };
     await open(touch ? 844 : 1280);
     if (touch) {
-      await cdp("Emulation.setDeviceMetricsOverride", { width: 844, height: 390, mobile: false, deviceScaleFactor: 3 });
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 844, height: 390, mobile: false, deviceScaleFactor: 1 });
       await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     }
     await read(`(${setup})("zh", true, ${JSON.stringify(assets)})`);

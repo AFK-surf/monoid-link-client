@@ -294,7 +294,7 @@ test("a short or narrow screen shows all of it, even with letters twice as large
     for (const lang of locales) {
       await on(device, lang);
       for (const [width, height, size] of [[320, 568, 16], [320, 568, 32], [568, 320, 32], [844, 390, 32]]) {
-        await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
+        await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 1 });
         await read(`document.documentElement.style.fontSize = "${size}px"`);
         await frame();
         const [room, wide, tall, boxes] = await read(`(() => {

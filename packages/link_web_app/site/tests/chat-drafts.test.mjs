@@ -55,6 +55,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
 
   await t.test("no blind entries in restored chats or invitations created later", async () => {
     await mount();
+    await frame(); // Let autofocus run before typing into the starting page.
     await type("private");
     await enter();
     await type("draft");
@@ -79,7 +80,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
 
   await t.test("landscape phones keep New chat in the list and the same size desktop keeps the shortcut", async () => {
     await mount({ width: 844 });
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 844, height: 390, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 844, height: 390, mobile: true, deviceScaleFactor: 1 });
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     try {
       await resume();
@@ -203,7 +204,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     try {
       await open(568, "/index.html");
-      await cdp("Emulation.setDeviceMetricsOverride", { width: 568, height: 320, mobile: true, deviceScaleFactor: 3 });
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 568, height: 320, mobile: true, deviceScaleFactor: 1 });
       await tap("#ime", () => run(`(async () => {
         const { mountChat } = await import("/chat.mjs");
         window.sent = [];
@@ -228,7 +229,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     try {
       await mount({ width: 568 });
-      await cdp("Emulation.setDeviceMetricsOverride", { width: 568, height: 320, mobile: true, deviceScaleFactor: 3 });
+      await cdp("Emulation.setDeviceMetricsOverride", { width: 568, height: 320, mobile: true, deviceScaleFactor: 1 });
       await run("chat.ready()");
       await tap("#ime", () => run(`
         chat.opening();
@@ -317,6 +318,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
 
   await t.test("an invitation never takes the first editor's text", async () => {
     await mount({ width: 390, joining: true });
+    await frame(); // Let autofocus run before typing into the starting page.
     await type("mine");
     await emit("LinkOpened", { channel_id: "b", name: "Maya", task: "<b>work</b>", ai: "Codex" });
     await run("chat.ready()");
@@ -515,7 +517,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     await t.test("the invitation stays under a press across room creation at " + width, async () => {
       await mount({ width });
       if (width === 568) {
-        await cdp("Emulation.setDeviceMetricsOverride", { width, height: 320, mobile: true, deviceScaleFactor: 3 });
+        await cdp("Emulation.setDeviceMetricsOverride", { width, height: 320, mobile: true, deviceScaleFactor: 1 });
       }
       await run("chat.ready()");
       await read(`window.invitation = document.getElementById("invite");
@@ -694,7 +696,7 @@ test("writing while joining", { timeout: 60000 }, async t => {
     // A software keyboard can shrink the visible area while the page
     // keeps its original height. Focusing the editor must allow scrolling.
     await run('document.querySelector("#app").style.height = "695px"');
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 365, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 365, mobile: true, deviceScaleFactor: 1 });
     await frame();
     const bottom = () => read("editor.getBoundingClientRect().bottom");
     assert(await bottom() > 365);
@@ -858,7 +860,7 @@ test("writing while joining", { timeout: 60000 }, async t => {
     await tap("#dialog-body button.primary", null, 8, true);
     assert(await read("navigator.userActivation.isActive"));
     assert.deepEqual(await editor(), [true, true, "", 0]);
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 375, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 375, mobile: true, deviceScaleFactor: 1 });
     await frame();
     assert(await read("document.activeElement === editor && editor.getBoundingClientRect().bottom <= innerHeight"));
     await type("测试");
