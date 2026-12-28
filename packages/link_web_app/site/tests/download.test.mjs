@@ -77,7 +77,7 @@ const app = { version: "0.1.0", build: 7, file: "/app/monoid-link-0.1.0.apk" };
 const folder = "/assets/0123456789abcdef/";
 const source = name => readFileSync(new URL("../" + name, import.meta.url), "utf8");
 // The page as it is built. Only its script is still in the parts it is written in.
-const html = downloadPage(source("download.html"), app, Object.fromEntries(
+const html = release => downloadPage(source("download.html"), release, Object.fromEntries(
   ["app-code.svg", "boot.css", "download.css", "download.js", "favicon.svg"].map(name => [name, folder + name]),
 )).replace('download.js" defer', 'download.js" type="module"');
 const square = '<svg xmlns="http://www.w3.org/2000/svg" width="33" height="33"><path d="M0 0h33v33H0z"/></svg>';
@@ -198,10 +198,11 @@ const parts = "#download :is(h1, h2, p, a, section img)";
 
 // The Worker answers, so the page runs under its real policy.
 async function page(t, code = square) {
+  let release = app;
   const ASSETS = {
     async fetch(request) {
       const path = new URL(request.url).pathname;
-      if (path === "/app/download") return new Response(html);
+      if (path === "/app/download") return new Response(html(release));
       const name = path.startsWith(folder) ? path.slice(folder.length) : "";
       if (name === "app-code.svg" && code) return new Response(code);
       if (name === "favicon.svg") return new Response(source("../web/favicon.svg"));
@@ -210,7 +211,7 @@ async function page(t, code = square) {
     },
   };
   const driver = await browser(t, async ({ url, headers }, res) => {
-    const reply = await worker.fetch(new Request("http://127.0.0.1" + url, { headers }), { ASSETS });
+    const reply = await worker.fetch(new Request("http://" + headers.host + url, { headers }), { ASSETS });
     res.writeHead(reply.status, Object.fromEntries(reply.headers));
     res.end(Buffer.from(await reply.arrayBuffer()));
   });
@@ -219,15 +220,28 @@ async function page(t, code = square) {
     await driver.cdp("Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: 5 });
     await driver.open(width, "/app");
   }
-  return { ...driver, on };
+  return { ...driver, on, publish(next) { release = next; } };
 }
+
+test("a download page left open through a release leads to the new app", { timeout: 30000 }, async t => {
+  const { on, read, publish, tapAndLoad } = await page(t);
+  await on(devices.android);
+  const link = 'document.querySelector("#android a").getAttribute("href")';
+  assert.equal(await read(link), app.file);
+  const next = { version: "0.1.1", build: 8, file: "/app/monoid-link-0.1.1.apk" };
+  publish(next);
+  // The missing APK redirects to /app. Saving that HTML would strand the reader on the old page.
+  await tapAndLoad("#android a");
+  assert.equal(await read("location.pathname"), "/app");
+  assert.equal(await read(link), next.file);
+});
 
 test("each device gets what it can use, in the language of its browser", { timeout: 30000 }, async t => {
   const { on, read } = await page(t);
   for (const lang of locales) {
     const words = downloadWords(lang);
     for (const [kind, shows] of Object.entries({
-      android: [["p", words.version + " " + app.version], ["a", words.download, app.file, true], ["p", words.install]],
+      android: [["p", words.version + " " + app.version], ["a", words.download, app.file, false], ["p", words.install]],
       computer: [["h2", words.scan], ["img", words.code, 231, 231, true], ["p", "monoid.link/app"]],
       ios: [["h2", words.ios], ["p", words.inBrowser]],
     })) {
@@ -254,7 +268,7 @@ test("in an Android app the file is still one tap away, along with a way out if 
       assert.deepEqual(await read(`[...document.querySelectorAll("#android :is(a, p)")].map(el => el.innerText)`),
         [words.version + " " + app.version, words.download, words.browser, words.install], lang);
       assert.ok(words.browser?.length);
-      assert.equal(await read('document.querySelector("#android [download]").getAttribute("href")'), app.file);
+      assert.equal(await read('document.querySelector("#android a:not([download])").getAttribute("href")'), app.file);
     }
   }
 });

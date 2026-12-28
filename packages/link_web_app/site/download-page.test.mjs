@@ -10,7 +10,7 @@ const urls = Object.fromEntries(["app-code.svg", "boot.css", "download.css", "do
 
 test("the page gives out the one app of this build, from the files of this build", () => {
   const page = downloadPage(html, app, urls);
-  assert.match(page, /<a class="primary" href="\/app\/monoid-link-0\.1\.0\.apk" download /);
+  assert.match(page, /<a class="primary" href="\/app\/monoid-link-0\.1\.0\.apk" data-word="download">/);
   assert.match(page, /<\/span> 0\.1\.0<\/p>/);
   const sized = downloadPage(html, { ...app, bytes: 13_380_250 }, urls);
   assert.equal(sized, page.replace("0.1.0</p>", "0.1.0 · 13.4 MB</p>"));
