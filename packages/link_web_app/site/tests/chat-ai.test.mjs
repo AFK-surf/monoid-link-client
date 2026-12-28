@@ -504,6 +504,7 @@ test("the web editor stays shared while private messages from another device sta
 test("retrying a private message on the web keeps the original request separate from the shared draft", async t => {
   const { read, run, commands, emit, mount, resume, tap, type } = await chat(t);
   const retry = ".msg-actions button:last-child";
+  const label = () => read('document.querySelector(".msg-actions button:last-child").innerText');
   for (const width of [390, 1280]) {
     await mount({ width });
     await resume();
@@ -516,11 +517,19 @@ test("retrying a private message on the web keeps the original request separate 
     await tap("#ime");
     await type("Tuesday");
     await run('editor.setSelectionRange(1, 4, "backward")');
+    assert.equal(await label(), "再发给 Claude");
     await tap(retry, () => emit("TakesAsides", "old", ["B"]), null, width === 390);
     assert.deepEqual(await commands("TellMyAi"), []);
+    assert.equal(await label(), "再发给 Other");
+    await emit("HydrateLink", { ...myAI, link_id: "B", agent_label: "Helper" });
+    assert.equal(await label(), "再发给 Helper");
+    await emit("TakesAsides", "old", ["B", "L"]);
+    assert.equal(await label(), "再发给我的 2 个 AI");
     await emit("TakesAsides", "old", []);
     assert(await read('document.querySelector(".msg-actions button:last-child").disabled'));
+    assert.equal(await label(), "再发一次");
     await emit("TakesAsides", "old", ["L"]);
+    assert.equal(await label(), "再发给 Claude");
     await tap(retry);
     assert.deepEqual(await commands("TellMyAi"), [["old", "private", "Only for my AI", ["L"]]]);
     assert.deepEqual(await read("[editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection]"),

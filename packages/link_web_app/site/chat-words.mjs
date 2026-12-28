@@ -106,6 +106,8 @@ export function chatWords(lang, privateComposer = false) {
       privateMessage: tr("只跟我的 AI 说", "只跟我的 AI 說", "My AI only", "私の AI だけ", "내 AI에게만"),
     },
     retryPrivate: tr("你的 AI 暂时收不到，叫它回来再试", "你的 AI 暫時收不到，叫它回來再試", "Your AI is away. Bring it back to retry.", "あなたの AI がいません。呼び戻してから再送してください", "내 AI가 없어요. 다시 부른 뒤 보내세요"),
+    resendTo: tr("再发给{}", "再傳給{}", "Resend to {}", "{} に再送", "{}에게 다시 보내기"),
+    resendToMany: tr("再发给我的{}个 AI", "再傳給我的{}個 AI", "Resend to my {} AIs", "自分の AI {} つに再送", "내 AI {}개에게 다시 보내기"),
     asideMark: tr("私下", "私下", "Private", "非公開", "비공개"),
     onlyYou: tr("仅你可见", "僅你可見", "Only you can see this", "自分のみ", "나만 볼 수 있음"),
     waitsForYou: tr("等你定", "等你決定", "Up to you", "判断待ち", "내 결정 대기"),

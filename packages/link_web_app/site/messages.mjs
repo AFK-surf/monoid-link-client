@@ -510,8 +510,9 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     return b;
   }
 
-  function delivery(node, id, m, ended, hideHint, blocked) {
+  function delivery(node, id, m, { ended, privateRetry }, hideHint) {
     const state = m.state.t;
+    const blocked = m.alone && !privateRetry;
     const action = (label, t) => button(label, e => send({ t, a: [id, m.req_id] }, e));
     const status = el("div", "msg-status", m.state.text);
     const controls = el("div", "msg-actions");
@@ -531,7 +532,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     }
     if (m.can_discard) controls.append(action(forget, "DiscardPendingSend"));
     if (m.can_retry && !ended) {
-      const again = action(retry, "SendAgain");
+      const again = action(m.alone && privateRetry || retry, "SendAgain");
       if (blocked) status.textContent = w.retryPrivate;
       again.disabled = blocked;
       controls.append(again);
@@ -727,10 +728,11 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       // The waiting hint belongs only under the last outgoing message.
       const waiting = pending && !state.ended && m.state.t === "WaitsForPeer" &&
         (state.hasAgents || m !== state.unsent.at(-1));
-      const blocked = pending && m.alone && !state.canTell;
+      const privateRetry = pending && m.alone && m.can_retry && !state.ended;
       const inFlight = pending && !state.ended && sending(m);
       const style = mark ? (selected ? "open" : "mark") :
-        pending && !inFlight ? (blocked && !state.ended ? "blocked" : waiting ? "waiting" : state.ended) :
+        privateRetry ? state.privateRetry || "blocked" :
+        pending && !inFlight ? (waiting ? "waiting" : state.ended) :
         selected ? "picked" : "";
       if (unchanged(old, row, style)) {
         if (m.receipt && !old.message.receipt) {
@@ -752,7 +754,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
           tag?.removeAttribute("aria-description");
           old.querySelector(".msg-sending")?.remove();
         } else if (!tag && !old.querySelector(".msg-status")) {
-          delivery(old, id, m, state.ended, waiting, blocked);
+          delivery(old, id, m, state, waiting);
         }
         remember(old, row, style);
         return old;
@@ -791,7 +793,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
             schedule();
           });
         } else node.append(bubble(m.shown_body));
-        if (pending && !m.placed && (!mark || selected)) delivery(node, id, m, state.ended, waiting, blocked);
+        if (pending && !m.placed && (!mark || selected)) delivery(node, id, m, state, waiting);
         node.classList.toggle("msg-picked", selected);
       }
       return node;
