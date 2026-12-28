@@ -23,7 +23,7 @@
 //   --skip-wasm-opt    Dev only: build a single unoptimized chat module.
 //   --skip-minify-js   Dev only: skip `esbuild --minify`.
 //   --skip-precompress Dev only: skip brotli-11 `.br` sidecar generation.
-//   --skip-cli         Dev only: leave the command line out (it is downloaded).
+//   --skip-cli         Dev only: leave out what is downloaded, the command line and the app for Android.
 //
 // Builds `link_web_app` for `wasm32`, runs pinned `wasm-opt` (`-Oz --enable-simd`),
 // minifies JS/MJS assets with pinned `esbuild --minify`, places each immutable asset under
@@ -34,6 +34,10 @@
 // The command line that a person's AI runs goes out with the page, under `cli/v<version>/`: the files of the public
 // release that `cli.json` names, each checked against its SHA-256 there. So whoever can open the page can install it,
 // and the two always fit each other.
+//
+// So does the app for Android, `app/monoid-link-<version>.apk`: the one that `android.json` names. The app itself asks
+// `app/android.json` whether there is a newer one. While `android.json` says `null` there is no app to give out, and
+// nothing of the site may speak of one.
 
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -67,6 +71,7 @@ const SITE_FILES = ["_headers", "assetlinks.json", "install.ps1", "install.sh"];
 // Where signing in for the app ends, for a phone that does not open the app there by itself. Served at its own name.
 const SIGNED_IN = "app/signed-in";
 const CLI_RELEASES = "https://github.com/AFK-surf/monoid/releases/download/monoid-link-cli-v";
+const ANDROID_RELEASES = "https://github.com/AFK-surf/monoid-link-client/releases/download/android-v";
 const WASM_FEATURES = [
   "--enable-bulk-memory",
   "--enable-sign-ext",
@@ -234,29 +239,40 @@ function assertInstallsCli(name, cli) {
   }
 }
 
-async function downloadCli(cli, dir) {
-  fs.mkdirSync(dir, { recursive: true });
-  await Promise.all(Object.entries(cli.files).map(async ([name, sha256]) => {
-    const url = `${CLI_RELEASES}${cli.version}/${name}`;
-    let bytes = null;
-    let why = "";
-    for (let i = 0; i < 3 && bytes === null; i++) {
-      try {
-        const resp = await fetch(url, { signal: AbortSignal.timeout(60_000) });
-        if (resp.ok) bytes = Buffer.from(await resp.arrayBuffer());
-        else why = `HTTP ${resp.status}`;
-      } catch (err) {
-        why = String(err?.cause ?? err);
-      }
+/** The app for Android that this site gives out, with its address here (`file`), or `null` while there is none. */
+function readAndroid() {
+  const app = JSON.parse(fs.readFileSync(path.join(here, "android.json"), "utf8"));
+  if (app === null) return null;
+  const { version, build, sha256 } = app;
+  if (Object.keys(app).sort().join() !== "build,sha256,version" || !/^\d+\.\d+\.\d+$/.test(version) ||
+      !Number.isSafeInteger(build) || build < 1 || !/^[0-9a-f]{64}$/.test(sha256)) {
+    throw new Error("android.json must be null, or name the version, the build and the SHA-256 of the app");
+  }
+  return { version, build, sha256, file: `/app/monoid-link-${version}.apk` };
+}
+
+/** Writes what a public release has at `url` to `file`, if it is what `pinned` names. */
+async function download(url, sha256, pinned, file) {
+  let bytes = null;
+  let why = "";
+  for (let i = 0; i < 3 && bytes === null; i++) {
+    try {
+      const resp = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+      if (resp.ok) bytes = Buffer.from(await resp.arrayBuffer());
+      else why = `HTTP ${resp.status}`;
+    } catch (err) {
+      why = String(err?.cause ?? err);
     }
-    if (bytes === null) throw new Error(`${url}: ${why}`);
-    const got = crypto.createHash("sha256").update(bytes).digest("hex");
-    if (got !== sha256) throw new Error(`${url} has SHA-256 ${got}, not the ${sha256} of cli.json`);
-    fs.writeFileSync(path.join(dir, name), bytes);
-  }));
+  }
+  if (bytes === null) throw new Error(`${url}: ${why}`);
+  const got = crypto.createHash("sha256").update(bytes).digest("hex");
+  if (got !== sha256) throw new Error(`${url} has SHA-256 ${got}, not the ${sha256} of ${pinned}`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, bytes);
 }
 
 const cli = readCli();
+const android = readAndroid();
 for (const name of SITE_FILES) {
   if (name.startsWith("install.")) assertInstallsCli(name, cli);
 }
@@ -408,8 +424,14 @@ try {
   }
 
   if (!args["skip-cli"]) {
-    await downloadCli(cli, path.join(outDir, "cli", `v${cli.version}`));
+    await Promise.all([
+      ...Object.entries(cli.files).map(([name, sha256]) => download(
+        `${CLI_RELEASES}${cli.version}/${name}`, sha256, "cli.json", path.join(outDir, "cli", `v${cli.version}`, name))),
+      ...(android ? [download(`${ANDROID_RELEASES}${android.version}/${path.posix.basename(android.file)}`,
+        android.sha256, "android.json", path.join(outDir, android.file))] : []),
+    ]);
     console.log(`cli_version=${cli.version}`);
+    console.log(`android_version=${android ? `${android.version} (${android.build})` : "none"}`);
   }
 
   for (const name of SITE_FILES) {
@@ -454,6 +476,10 @@ try {
   }
   fs.mkdirSync(path.join(outDir, path.dirname(SIGNED_IN)), { recursive: true });
   fs.writeFileSync(path.join(outDir, SIGNED_IN), signedIn);
+  // What the app asks to find out whether there is a newer one (`newest.pion` of `link_app` reads it).
+  if (android) {
+    fs.writeFileSync(path.join(outDir, "app/android.json"), JSON.stringify({ build: android.build, version: android.version }) + "\n");
+  }
 
   const reportEntries = [
     ...["index.html", "join.html", SIGNED_IN, ...SITE_FILES].map((rel) => ({ rel, path: path.join(outDir, rel) })),

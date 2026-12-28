@@ -37,10 +37,21 @@ const HEADER_FORWARDED_IP = "x-monoid-client-ip";
 const ALLOWED_API_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]);
 const HASHED_ASSET_RE = /^\/assets\/[0-9a-f]{12,}\/[^/]+$/;
 const CLI_FILE_RE = /^\/cli\/v\d+\.\d+\.\d+\/(?:monoid-link-[a-z0-9-]+(?:\.exe)?|SHA256SUMS)$/;
-const INSTALL_FILE_RE = /^\/install\.(?:sh|ps1)$/;
+const APK_RE = /^\/app\/monoid-link-\d+\.\d+\.\d+\.apk$/;
+const FOR_GOOD = "public, max-age=31536000, immutable, no-transform";
+const ASKED_AGAIN = "public, max-age=0, must-revalidate, no-transform";
+// The files that are taken away from here. A file of a version never changes.
+const TAKEN_AWAY: ReadonlyArray<readonly [RegExp, string, string]> = [
+  // The command line for a person's AI, and what installs it: shown as text to whoever wants to read it first.
+  [CLI_FILE_RE, "application/octet-stream", FOR_GOOD],
+  [/^\/install\.(?:sh|ps1)$/, "text/plain; charset=utf-8", ASKED_AGAIN],
+  // The app for Android, and what it asks to find out whether there is a newer one.
+  [APK_RE, "application/vnd.android.package-archive", FOR_GOOD],
+  [/^\/app\/android\.json$/, "application/json", ASKED_AGAIN],
+];
 const PAIR_ROOM_RE = /^[0-9a-f]{32}$/;
 const PAGE_HEADERS = [
-  ["Cache-Control", "public, max-age=0, must-revalidate, no-transform"],
+  ["Cache-Control", ASKED_AGAIN],
   ["Vary", "Accept-Encoding"],
 ] as const;
 // What is shown at an address that is not the name of its file.
@@ -251,16 +262,16 @@ export default {
       return withSecurityHeaders(assetResp, extra);
     }
 
-    // The command line for a person's AI, and what installs it. A file of a version never changes. The installer is always
-    // asked for again, and is shown as text to whoever wants to read it first.
-    const isCliFile = CLI_FILE_RE.test(pathname);
-    if (isCliFile || INSTALL_FILE_RE.test(pathname)) {
+    const taken = TAKEN_AWAY.find(([name]) => name.test(pathname));
+    if (taken) {
       const fileResp = await env.ASSETS.fetch(request);
-      if (!fileResp.ok && fileResp.status !== 304) return jsonNotFound();
-      return withSecurityHeaders(fileResp, [
-        ["Content-Type", isCliFile ? "application/octet-stream" : "text/plain; charset=utf-8"],
-        ["Cache-Control", isCliFile ? "public, max-age=31536000, immutable, no-transform" : "public, max-age=0, must-revalidate, no-transform"],
-      ]);
+      if (fileResp.ok || fileResp.status === 304) {
+        return withSecurityHeaders(fileResp, [["Content-Type", taken[1]], ["Cache-Control", taken[2]]]);
+      }
+      // (whoever kept the address of an older app is shown where the newest is)
+      return APK_RE.test(pathname)
+        ? withSecurityHeaders(Response.redirect(`${url.origin}/app`, 302), [["Cache-Control", "no-store"]])
+        : jsonNotFound();
     }
 
     const at = SHOWN_AT.get(pathname) ?? pathname;
