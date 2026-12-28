@@ -191,7 +191,17 @@ test("live arrivals follow the bottom through editor and viewport changes until 
       chat.ready();
     `);
     await frame();
-    await run('window.list = document.querySelector(".msg-center .msg-scroll")');
+    await run(`
+      window.list = document.querySelector(".msg-center .msg-scroll");
+      window.onListScroll = run => {
+        const once = e => {
+          if (e.target !== list) return;
+          list.removeEventListener("scroll", once, true);
+          run();
+        };
+        list.addEventListener("scroll", once, true);
+      }
+    `);
     const atEnd = async label => {
       await frame();
       await read(`Promise.all(document.getAnimations().filter(a =>
@@ -209,17 +219,44 @@ test("live arrivals follow the bottom through editor and viewport changes until 
     assert(await visible("#invite"));
     // A taller list first clamps to its new end. Model a transition taking
     // back some height by the time the browser delivers that scroll.
-    await run('list.style.maxHeight = "380px"');
-    await atEnd("before the invitation leaves");
-    const gap = await read(`new Promise(resolve => {
-      list.addEventListener("scroll", () => {
+    for (const timing of ["resize first", "scroll pending", "same turn"]) {
+      await run('list.style.maxHeight = "380px"');
+      await atEnd("before the invitation leaves");
+      const gap = await read(`new Promise(resolve => {
+        onListScroll(() => {
+          list.style.maxHeight = "450px";
+          resolve(list.scrollHeight - list.scrollTop - list.clientHeight);
+        });
+        if (${timing !== "resize first"}) {
+          // Following the end during a size change can already have a
+          // scroll queued before the next resize notification.
+          list.style.maxHeight = "379px";
+          list.scrollTop = list.scrollHeight;
+        }
+        list.style.maxHeight = "470px";
+        if (${timing === "same turn"}) {
+          // Both changes can finish before either callback runs.
+          void list.scrollTop;
+          list.style.maxHeight = "450px";
+        }
+      })`);
+      assert(Math.abs(gap - 20) <= 1, "the viewport shrank after clamping");
+      await atEnd("controls settle after the invitation leaves: " + timing);
+    }
+    if (!mobile) {
+      // Hold the first frame of a desktop arrival across both changes.
+      // Its translated bottom padding must not extend the scroll range.
+      await run('list.style.maxHeight = "380px"');
+      await atEnd("before a desktop arrival");
+      await run(`
+        list.querySelector(".msg-last").style.transform = "translateY(14px)";
+        list.style.maxHeight = "470px";
+        void list.scrollTop;
         list.style.maxHeight = "450px";
-        resolve(list.scrollHeight - list.scrollTop - list.clientHeight);
-      }, { capture: true, once: true });
-      list.style.maxHeight = "470px";
-    })`);
-    assert(Math.abs(gap - 20) <= 1, "the viewport shrank after clamping");
-    await atEnd("controls settle after the invitation leaves");
+      `);
+      await run('list.querySelector(".msg-last").style.transform = ""');
+      await atEnd("the last reply finishes moving while the controls settle");
+    }
     await run('list.style.maxHeight = ""');
     await atEnd("end after restoring the viewport");
     await run("appendRow(81)");
@@ -274,6 +311,26 @@ test("live arrivals follow the bottom through editor and viewport changes until 
     assert(await visible(".msg-center .msg-icon"));
     await tap(".msg-center .msg-icon");
     await atEnd("requested latest");
+    // The same 20px gap from scrolling up must still stop following.
+    const end = await read("list.scrollTop");
+    await run("list.scrollTop -= 20; appendRow(92)");
+    await frame();
+    assert.equal(await read("list.scrollTop"), end - 20, "a short scroll before the next reply");
+
+    // The reader can also move first, just as a control gives back space.
+    await run('list.style.maxHeight = "380px"; list.scrollTop = list.scrollHeight');
+    await atEnd("back at the latest reply");
+    const before = await read("list.scrollTop");
+    await read(`new Promise(resolve => {
+      onListScroll(() => {
+        list.style.maxHeight = "385px";
+        appendRow(93);
+        resolve();
+      });
+      list.scrollTop -= 40;
+    })`);
+    await frame();
+    assert.equal(await read("list.scrollTop"), before - 40, "the reader moved before the resize");
   }
 });
 
