@@ -748,7 +748,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!canBrowse) state.people?.close();
     showAgents(r, mine, theirs);
     state.updateOptions?.();
-    // In the expanded layout the person and their dot already head the side column.
+    // With the sides open, show presence beside the remarks only while
+    // the AIs take the middle. Their old messages can outlast their links.
     title.hidden = !state.enter && (!r.id || waiting(r) || (canSplit && r.sides && !!links.length));
     setText(title.firstElementChild, peer);
     title.querySelector("i").hidden = !on;
@@ -766,7 +767,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     input();
     if (pane.hidden) messages.hide();
     else messages.show({ id: state.enter ? "joining" : r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
-      me: state.name || w.me, peer, online: on, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
+      me: state.name || w.me, peer, online: on && title.hidden, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
       inviting: open && !state.enter && waiting(r) && !links.length && !coming,
       hasAgents: !!links.length, canTell: !!name, status: r.folded ? r.status : question(r),
       working: signals.size && !disconnected() ? [...theirs, ...mine].filter(l => signals.has(l.link_id))

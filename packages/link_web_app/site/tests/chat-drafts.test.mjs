@@ -1117,12 +1117,35 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     assert(await visible(".msg-left .msg-human"));
     assert.equal(await side(), x);
     assert(await visible(heading + ".msg-online"));
+
+    // After the last AI leaves the remarks still have their column, but
+    // presence is back with the name in the middle.
+    await emit("LinkDisconnected", "old", "L");
+    await frame();
+    const inTheMiddle = async () => {
+      assert(await light());
+      assert.deepEqual(await speech("#chat-title", "heading"), ["Maya", "在线"]);
+      assert(!await visible(heading + ".msg-online"));
+    };
+    await inTheMiddle();
+    assert.deepEqual(await speech(heading, "heading"), ["Maya", undefined]);
+    await tap("#split");
+    await inTheMiddle();
+    await tap("#split");
+    await inTheMiddle();
+    assert(await visible(".msg-left .msg-human"));
+    await emit("HydrateLink", myAI);
+    assert(!await visible("#chat-title"));
+    assert(await visible(heading + ".msg-online"));
     await event({ t: "HydrateMessage", previous: 2, position: 2, a: [{
       channel_id: "old", seq: "3", row: "0", visible: false, note: { t: "Said", a: [] },
     }] });
     assert(await visible(heading + ".msg-online"));
     assert(!await read('document.querySelector(".msg-left .msg-human")'));
     assert(!await visible(".msg-icon"), "a withdrawn remark leaves no scroll gap");
+    await emit("LinkDisconnected", "old", "L");
+    await inTheMiddle();
+    assert(!await visible(heading), "no side heading without a person or AI to show");
   });
 
   await t.test("an offline browser hides presence before the socket reports a loss", async () => {
