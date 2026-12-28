@@ -43,6 +43,15 @@ const PAGE_HEADERS = [
   ["Cache-Control", "public, max-age=0, must-revalidate, no-transform"],
   ["Vary", "Accept-Encoding"],
 ] as const;
+// What is shown at an address that is not the name of its file.
+const SHOWN_AT = new Map([
+  // The front page reads the code another device shows from what stands after `#`.
+  ["/pair", "/"],
+  // Which app may open the links of this site. No file of the site has a name that begins with a dot.
+  ["/.well-known/assetlinks.json", "/assetlinks.json"],
+]);
+// Where signing in for the app ends. The phone opens the app there. Its browser shows a page where it does not.
+const SIGNED_IN = "/app/signed-in";
 
 function contentTypeForAsset(pathname: string): string | null {
   if (pathname.endsWith(".wasm")) return "application/wasm";
@@ -244,8 +253,7 @@ export default {
       ]);
     }
 
-    // `/pair` is the front page: it reads the code another device shows from what stands after `#`.
-    const at = pathname === "/pair" ? "/" : pathname;
+    const at = SHOWN_AT.get(pathname) ?? pathname;
     // Use the browser's original encoding list if the edge rewrote the header.
     // Keep conditional requests so a return visit can still cost no body at all.
     const page = at === "/" ? "/index.html.br" : at === "/join" ? "/join.html.br" : null;
@@ -263,18 +271,21 @@ export default {
     }
 
     // `/join` is served directly from static `join.html` (generated alongside `index.html`).
-    const assetResp = await env.ASSETS.fetch(at === pathname ? request : new Request(url.origin + at, request));
+    // What stands after `?` goes no further: what signing in gave stands there, and it is the app's.
+    const assetResp = await env.ASSETS.fetch(new Request(url.origin + at, request));
     if (assetResp.status >= 400) return withSecurityHeaders(assetResp, [["Cache-Control", "no-store"]]);
     const isHtml =
       at === "/" ||
       at === "/join" ||
+      at === SIGNED_IN ||
       pathname.endsWith(".html") ||
       (assetResp.headers.get("content-type") || "").toLowerCase().includes("text/html");
     // `no-transform`: Cloudflare puts its analytics script into the pages of a zone otherwise. The policy above keeps it
     // from running, but the page is to have nothing in it that was not built.
     return withSecurityHeaders(
       assetResp,
-      isHtml ? PAGE_HEADERS : undefined,
+      // (that file has no ending that says what it is)
+      at === SIGNED_IN ? [...PAGE_HEADERS, ["Content-Type", "text/html; charset=utf-8"]] : isHtml ? PAGE_HEADERS : undefined,
     );
   },
 };

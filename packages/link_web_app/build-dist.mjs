@@ -56,13 +56,16 @@ const PINNED_ESBUILD_VERSION = "0.25.12";
 const CORE = "link_web_app.wasm";
 const PAIR = "link_web_pair.wasm";
 const UI_FILES = [
-  "boot.css", "favicon.svg", "wipe-hash.js",
+  "boot.css", "favicon.svg", "wipe-hash.js", "signed-in.js",
   "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css",
   ...locales.flatMap(lang => [`boot-${lang}.mjs`, `pair-${lang}.mjs`]),
 ].sort();
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
 // Served under their own names. An `install.*` puts the command line of `cli.json` on a computer: it must name the same one.
-const SITE_FILES = ["_headers", "install.ps1", "install.sh"];
+// `assetlinks.json` says which app may open the links of the site: Android asks for it at `/.well-known/assetlinks.json`.
+const SITE_FILES = ["_headers", "assetlinks.json", "install.ps1", "install.sh"];
+// Where signing in for the app ends, for a phone that does not open the app there by itself. Served at its own name.
+const SIGNED_IN = "app/signed-in";
 const CLI_RELEASES = "https://github.com/AFK-surf/monoid/releases/download/monoid-link-cli-v";
 const WASM_FEATURES = [
   "--enable-bulk-memory",
@@ -377,6 +380,12 @@ try {
     });
   }
   bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_EARLY__: early });
+  bundle("signed-in.mjs", "signed-in.js", "iife", {
+    __LINK_SIGNED_IN__: Object.fromEntries(locales.map(lang => {
+      const { htmlLang, signedIn, notSignedIn, openApp } = shellWords[lang];
+      return [lang, [htmlLang, signedIn, notSignedIn, openApp]];
+    })),
+  });
 
   fs.copyFileSync(path.join(here, "web", "favicon.svg"), path.join(stageDir, "favicon.svg"));
 
@@ -436,8 +445,18 @@ try {
     precompress(file);
   }
 
+  const signedIn = fs.readFileSync(path.join(here, "site", "signed-in.html"), "utf8")
+    .replace('"/signed-in.js"', `"${urls["signed-in.js"]}"`)
+    .replace('"/boot.css"', `"${urls["boot.css"]}"`)
+    .replace('"/favicon.svg"', `"${urls["favicon.svg"]}"`);
+  if (/<style\b|<script\b(?![^>]*\bsrc=)|\s(?:style|on\w+)\s*=/i.test(signedIn) || /(?:src|href)="(?!\/assets\/)/.test(signedIn)) {
+    throw new Error(`Expected nothing inline and only built files in ${SIGNED_IN}`);
+  }
+  fs.mkdirSync(path.join(outDir, path.dirname(SIGNED_IN)), { recursive: true });
+  fs.writeFileSync(path.join(outDir, SIGNED_IN), signedIn);
+
   const reportEntries = [
-    ...["index.html", "join.html", ...SITE_FILES].map((rel) => ({ rel, path: path.join(outDir, rel) })),
+    ...["index.html", "join.html", SIGNED_IN, ...SITE_FILES].map((rel) => ({ rel, path: path.join(outDir, rel) })),
     ...assets.map(({ rel }) => ({ rel, path: path.join(outDir, rel) })),
   ];
   let totalRaw = 0;

@@ -331,6 +331,8 @@ async function serveRelease({ url, headers }, res, files) {
     fetch(request) {
       const path = new URL(request.url).pathname;
       if (path.endsWith(".br") && files.has(path.slice(0, -3))) return new Response(file(path));
+      // (the one page that is small enough to go as it is)
+      if (path === "/app/signed-in" && files.has(path)) return new Response(file(path));
       return new Response(null, { status: 404 });
     },
   };
@@ -342,6 +344,32 @@ async function serveRelease({ url, headers }, res, files) {
   res.writeHead(reply.status, out);
   res.end(Buffer.from(await reply.arrayBuffer()));
 }
+
+test("where a phone did not open the app after signing in, the page hands it the whole address, once by itself and at each press", { timeout: 30000 }, async t => {
+  const files = new Set(["/app/signed-in", ...assets(file("app/signed-in").toString())]);
+  assert.equal(files.size, 4, "the page, its script, its style and its icon");
+  const { cdp, open, read, tap } = await browser(t, (req, res) => serveRelease(req, res, files));
+  const cases = [
+    ...locales.map(lang => [lang, "?code=c0de-_1&state=5tate%3D", "signedIn"]), ["zh", "?error=access_denied&state=5tate", "notSignedIn"],
+  ];
+  await cdp("Page.addScriptToEvaluateOnNewDocument", {
+    source: "window.went = []; navigation.onnavigate = e => { if (e.destination.url.startsWith('intent:')) { went.push(e.destination.url); e.preventDefault(); } };",
+  });
+  for (const [lang, search, says] of cases) {
+    const words = shellWords[lang];
+    await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: lang });
+    await open(320, "/app/signed-in" + search);
+    assert.deepEqual(await read("[document.documentElement.lang, document.querySelector('#boot h2').innerText, document.querySelector('#boot button').innerText]"),
+      [words.htmlLang, words[says], words.openApp]);
+    const app = "intent://monoid.link/app/signed-in" + search + "#Intent;scheme=https;package=surf.afk.monoidlink;end";
+    assert.deepEqual(await read("window.went"), [app]);
+    await tap("#boot button");
+    assert.deepEqual(await read("window.went"), [app, app]);
+  }
+  await cdp("Page.reload");
+  await read("new Promise(done => document.readyState === 'complete' ? done(0) : addEventListener('load', () => done(0)))");
+  assert.deepEqual(await read("[window.went, document.querySelector('#boot').hidden]"), [[], false], "an old tab that is shown again opens nothing by itself");
+});
 
 async function chatReady(read, frame) {
   await read(`new Promise(resolve => {
