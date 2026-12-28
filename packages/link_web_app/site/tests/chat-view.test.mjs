@@ -1165,7 +1165,7 @@ test("a named person keeps the same speaker in the middle and on the right", asy
 test("long names leave both actions on the bar with a centered heading at large type", async t => {
   const { mount, run, resume, emit, say, read } = await chat(t);
   const owner = "Alexandra Featherstonehaugh Serrano the Third";
-  for (const [width, scale] of [[1280, 100], [1000, 200]]) {
+  for (const [width, scale] of [[1280, 100], [1000, 100], [1000, 200]]) {
     await mount({ width, lang: "ja", home: true });
     await run(`document.documentElement.lang = "ja"; document.documentElement.style.fontSize = "${scale}%"`);
     await resume({ ...channel("old", "peer"), peer_display_name: owner });
@@ -1174,13 +1174,16 @@ test("long names leave both actions on the bar with a centered heading at large 
       const result = await read(`(() => {
         const heading = document.querySelector("${selector}").getBoundingClientRect();
         const button = document.querySelector("#new-chat");
-        const r = button.getBoundingClientRect();
+        const reachable = el => {
+          const r = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        };
         const word = new Range();
         word.setStart(button.firstChild, "新しい".length);
         word.setEnd(button.firstChild, button.textContent.length);
         return [
           Math.abs(heading.x + heading.width / 2 - innerWidth / 2) < 1,
-          button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)),
+          [button, ...document.querySelectorAll("#brand, #history, #more")].every(reachable),
           word.getClientRects().length,
         ];
       })()`);

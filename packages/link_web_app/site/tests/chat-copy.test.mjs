@@ -595,6 +595,8 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
         && offer.bottom <= innerHeight;
     })()`);
     assert(await clear());
+    await emit("HydrateLink", { ...myAI, channel_id: "first-chat" });
+    assert(await clear());
     await cdp("Emulation.setDeviceMetricsOverride", { width: 900, height: 260, mobile: false, deviceScaleFactor: 1 });
     await run(`document.documentElement.style.fontSize = "200%";
       document.querySelector("#chat-bar").scrollIntoView({ block: "start" });
