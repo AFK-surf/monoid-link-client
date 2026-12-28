@@ -37,7 +37,7 @@ function invitation(text) {
 }
 
 export function mountChat({ root, composer, lang, send, loadPair, copy: writeClipboard, armClipboardPromise, cancelCopies,
-  assets = {}, site, joining = false, safari = false, privateComposer = false }) {
+  assets = {}, site, startOnSite = !!site, joining = false, safari = false, privateComposer = false }) {
   // The shipped editor only writes shared drafts. A private message from
   // another device keeps its own audience, including when retried.
   const canChooseAudience = typeof __LINK_LANG__ !== "string" && privateComposer;
@@ -278,7 +278,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         return;
       }
     }
-    composer.placeholder = !state.enter && !r.id && !r.unsent.length ? (mobile.matches ? w.firstLine : w.draft)
+    composer.placeholder = !state.enter && !r.id && (front || !r.unsent.length) ? (mobile.matches ? w.firstLine : w.draft)
       : waiting(r) ? w.message : shared ? w.sharedMessage : w.note;
     composer.setAttribute("aria-label", shared ? w.sharedMessage : w.message);
     label(submit, w.send);
@@ -340,6 +340,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       item.state.text = w.sending;
       r.lines.push(composer.value);
     }
+    if (front) state.opened = true;
     r.unsent.push(item);
     if (!alone && r.id && state.drafts.has(r.id)) edit(takeDraft(r.id));
     else composer.value = "";
@@ -383,7 +384,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     else if (t === "DiscardPendingSend") r.unsent.splice(r.unsent.indexOf(item), 1);
     else if (writable(r) && state.mode === "ready") {
       item.state = { t: "Sending", text: "", a: [] };
-      item.held = item.can_retry = item.can_discard = false;
+      item.can_retry = item.can_discard = false;
       if (r.id) deliver(r, item);
       else start();
     }
@@ -398,15 +399,14 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     r.firstAI = !state.hasRooms && state.clip?.ai;
     r.card ??= request();
     r.making = request();
-    const first = r.unsent.find(m => !m.held);
+    // A refused message stays on the draft card until its own Retry.
+    // It must not become the preview of a later invitation.
+    const first = r.unsent.find(sending);
     if (!command("StartChatLinkOnly", first?.shown_body || "", r.making, r.card)) hold();
   }
 
-  // An explicit retry of one blind entry authorizes only that entry. Later
-  // presses, even a new invitation, must never pick these up as a task.
   function hold() {
     const r = state.fresh;
-    for (const m of r.unsent) m.held = true;
     // What was copied for this card leads there, not into the next one.
     r.card = r.words = null;
     r.given = false;
@@ -416,7 +416,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function startFailed(why) {
     const r = state.fresh;
     r.making = null;
-    for (const m of r.unsent) failed(m, m.held ? w.blocked : why);
+    for (const m of r.unsent) if (sending(m)) failed(m, why);
     const clip = state.clip;
     if (clip?.room === r) {
       if (clip.ai) r.aiError = why || w.tryAgain;
@@ -436,10 +436,17 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       state.clip.room = r;
     }
     state.fresh = room();
-    if (state.current === card) state.current = r;
-    else r.draft = card.draft;
+    if (state.current !== card) r.draft = card.draft;
+    else if (returnTo === card && !state.opened && !state.clip) {
+      // They went back to the site while the first message was on its way.
+      // Keep that chat and its draft together, without taking over the site.
+      returnTo = r;
+      storeDraft(r, draft());
+      state.current = state.fresh;
+      restoreDraft(state.fresh);
+    } else state.current = r;
     for (const item of card.unsent) {
-      if (item.held) state.fresh.unsent.push(item);
+      if (!sending(item)) state.fresh.unsent.push(item);
       else {
         r.unsent.push(item);
         deliver(r, item);
@@ -587,15 +594,18 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   // This is the same editor in both sizes. Remember the old room only for
   // an explicit trip to the site, never when recovering a chat at launch.
-  const page = site && mountSite({ site, root, w, lang, download, back: leaveSite,
+  const page = site && mountSite({ site, root, mobile, w, lang, download, back: leaveSite,
     pair: () => startPair({ currentTarget: pairStart }), privacy: showPrivacy,
     profile: () => profile(), start: fromWindow });
   let front = false, returnTo = null;
   function atHome() {
     const r = state.current;
-    return !!page && !state.opened && !state.enter && !state.joining && !state.removed &&
-      !r.unsent.length && !r.given && !r.words?.copied &&
-      ((r === state.fresh && !r.making && (returnTo || (r.firstVisit && !state.hasRooms))) ||
+    if (!page || state.opened || state.enter || state.joining || state.removed) return false;
+    // Back and the logo are explicit. Even a failed first send can be
+    // left in the chat and reached again through Open chats.
+    if (returnTo && r === state.fresh) return true;
+    return !r.unsent.length && !r.given && !r.words?.copied &&
+      ((r === state.fresh && !r.making && r.firstVisit && !state.hasRooms) ||
         (state.clip?.source && state.clip.room === r));
   }
   function leaveSite() {
@@ -613,10 +623,18 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!page || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     if (state.composing || state.joining || state.removed || state.mode !== "ready") return;
+    visitSite();
+  };
+  function visitSite() {
     returnTo = state.current;
+    state.fresh.firstVisit = !state.hasRooms;
     state.opened = false;
     select(state.fresh);
-  };
+  }
+  function backFromRoom() {
+    if (mobile.matches && page && !state.hasRooms && !state.enter && state.current === state.fresh) visitSite();
+    else showList();
+  }
   function closeSite() {
     front = false;
     returnTo = null;
@@ -685,8 +703,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     front = !!atHome();
     if (!front) returnTo = null;
     root.classList.toggle("front", front);
-    sample.hidden = !start;
-    pane.hidden = start;
+    sample.hidden = !front && !start;
+    pane.hidden = start || front;
     byId("example").hidden = byId("example-mark").hidden = !front;
     if (front) setup.hidden = true;
     if (!start) return;
@@ -790,10 +808,11 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const history = state.enter ? r.history : state.mode === "ready" && (state.hasRooms || state.opened) && !front;
     pairStart.hidden = front || !!state.enter || state.hasRooms || sample.hidden;
     pairStart.disabled = !state.canPair || state.mode !== "ready" || state.joining || !!state.pair || !!state.ring;
-    page?.show(front, !!returnTo && state.hasRooms, state.signedIn && !(state.sign?.[0] === "In" && state.sign[2]), !pairStart.disabled);
+    page?.show(front, showChats(), profileInBar(), !pairStart.disabled);
     signEntry();
-    byId("brand").hidden = front || !!state.enter || (mobile.matches && !!history);
-    byId("app-me").hidden = !!page || !!history || !!state.enter;
+    const showBrand = !front && !state.enter && state.mode === "ready";
+    byId("brand").hidden = !showBrand || (mobile.matches && !!history);
+    byId("app-me").hidden = !showBrand || !!history;
     byId("list-brand").hidden = false;
     byId("history").hidden = !history;
     label(byId("history"), mobile.matches ? w.back : w.history);
@@ -828,7 +847,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     // editor unchanged while the private option becomes available.
     const shared = mine.length && !waiting(r);
     showAudience(r, name, shared);
-    if (!state.enter) showHelp(r, mine, links.length || coming);
+    if (front) byId("chat-help").hidden = true;
+    else if (!state.enter) showHelp(r, mine, links.length || coming);
     input();
     if (pane.hidden) messages.hide();
     else messages.show({ id: state.enter ? "joining" : r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
@@ -885,16 +905,19 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const late = r.words?.copied && !r.links.has(id) && Date.now() - r.words.at >= 3000;
     const action = copying ? w.ai : r.words?.copied ? repeat : error ? w.tryAgain : w.ai;
     const short = inline || mobile.matches;
-    const prompt = home || receipt ? w.bring : short ? w.ai : w.copyAI;
+    // Entering the empty editor on a phone still offers the same first action.
+    const first = home || (r === state.fresh && r.firstVisit && !state.hasRooms && !state.enter &&
+      !r.unsent.length && !r.given && !r.words?.copied);
+    const prompt = first || receipt ? w.bring : short ? w.ai : w.copyAI;
     if (home || mobile.matches) {
-      ai.dataset.caption = home ? w.bring : w.ai;
+      ai.dataset.caption = first ? w.bring : w.ai;
       ai.dataset.again = repeat;
     } else delete ai.dataset.caption;
     setText(ai.lastElementChild, action === w.ai ? prompt : action);
     if (action === repeat || action === w.tryAgain || ((home || receipt || mobile.matches) && action === w.ai)) {
       ai.setAttribute("aria-description", w.copyAI);
     } else ai.removeAttribute("aria-description");
-    const hint = r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : home ? w.bringHint : short ? w.pasteShort : w.paste;
+    const hint = r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : first ? w.bringHint : short ? w.pasteShort : w.paste;
     const status = coming ? wait || w.pending : copying ? clip.hint : error || wait || hint;
     const help = byId("ai-hint");
     help.classList.toggle("tip", !receipt && status === w.bringHint);
@@ -981,7 +1004,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       if (state.people?.open) state.people.close();
       else if (dialog.open && layer === 1 && byId("menu-back")) byId("menu-back").click();
       else if (dialog.open || state.enter) closePanel(true);
-      if (layer === 0 && !byId("history").hidden) showList();
+      if (layer === 0 && !byId("history").hidden) backFromRoom();
       else if (layer === 1 && list.open) list.close();
     }
     draw();
@@ -1139,11 +1162,26 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     } else beginPair({ t: "PairShow", a: [] }, true);
   }
 
+  function showChats() {
+    return !!returnTo && (state.hasRooms || !!returnTo.id || !!returnTo.unsent.length || !!returnTo.making);
+  }
+
+  function localProfile() {
+    return !!state.name || state.devices?.length > 1;
+  }
+
+  // A failed attempt can leave the previous account intact. Keep Me
+  // accessible alongside Retry. Get my chats has its own place instead.
+  function profileInBar() {
+    const [step, , flag] = state.sign || [];
+    return step === "In" ? !flag : state.signedIn || localProfile();
+  }
+
   function signEntry() {
     const [step, , flag] = state.sign || [];
     if (!step && !sign.isConnected && !firstDevice.isConnected) return;
     const show = step && state.mode === "ready" && !state.removed && !state.joining && !state.enter;
-    const home = show && !state.hasRooms && !state.ring && state.pair?.t !== "Rung";
+    const home = show && !state.hasRooms && !showChats() && !state.ring && state.pair?.t !== "Rung";
     const busy = step === "Going" || step === "Back" || step === "Rings";
     const missing = step === "In" && flag;
     const retry = step === "Failed" || (step === "Going" && state.beforeSign?.[0] === "Failed");
@@ -1151,13 +1189,14 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       const link = front ? page.retrieve : pairStart;
       if (firstDevice.previousElementSibling !== link) link.after(firstDevice);
     } else firstDevice.remove();
-    const me = show && (state.hasRooms || state.signedIn) && body.querySelector("input");
+    const me = show && (state.hasRooms || state.signedIn || localProfile()) && body.querySelector("input");
     sign.disabled = busy || !!state.pair || !!state.ring || state.clearing;
     if (me && state.signedIn) {
       setText(signed, missing ? w.signedIn + "\n" + w.missingChats : w.signedIn);
       if (!body.contains(signed)) body.insertBefore(signed, body.querySelector("#sign-in, #open-devices, .danger"));
     } else signed.remove();
-    if (home && !me && (step !== "In" || missing)) {
+    const plainLogin = step === "Out" && !(front && localProfile());
+    if (home && !me && (plainLogin || retry || busy || missing)) {
       const place = front ? page.sign : invite.parentNode;
       if (sign.parentNode !== place) front ? place.append(sign) : invite.before(sign);
       setText(sign, retry ? w.tryAgain : busy ? "…" : missing ? w.bringChats : w.login);
@@ -2054,6 +2093,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         state.devices = x;
         if (state.devicePage) state.devicePage.update?.(x);
         else if (dialog.open) deviceEntry();
+        if (front) break;
         if (state.sign) signEntry();
         return;
       case "Pair": {
@@ -2288,7 +2328,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   // Only an empty store may show the site before the core is ready.
   function empty() {
-    if (site && state.mode === "starting" && !state.joining) {
+    if (startOnSite && state.mode === "starting" && !state.joining) {
       state.fresh.firstVisit = true;
       draw();
     }
@@ -2304,7 +2344,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const fresh = state.fresh;
     const { hasRooms } = state;
     const busy = occupied();
-    fresh.firstVisit = !!site && !scanning && !state.joining && !state.into && !hasRooms && !state.removed && !retry;
+    fresh.firstVisit = startOnSite && !scanning && !state.joining && !state.into && !hasRooms && !state.removed && !retry;
     if (state.joining || state.into || hasRooms || retry) {
       if (fresh.unsent.length || state.clip) hold();
       if (state.into) selected(state.into);
@@ -2409,7 +2449,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     state.current.sides = !state.current.sides;
     draw();
   };
-  byId("history").onclick = showList;
+  byId("history").onclick = backFromRoom;
   byId("rooms").onpointerup = byId("rooms").onpointercancel = schedule;
   function newChat() { select(state.fresh); }
   byId("new-chat").onclick = byId("list-new").onclick = newChat;

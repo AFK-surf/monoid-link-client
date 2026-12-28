@@ -1,7 +1,7 @@
 // The site and an open chat share one real editor.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chat, myAI } from "./chat-harness.mjs";
+import { channel, chat, myAI } from "./chat-harness.mjs";
 import { siteWords } from "../site-words.mjs";
 
 const android = "Mozilla/5.0 (Linux; Android 14) Chrome/141 Mobile Safari/537.36";
@@ -33,6 +33,11 @@ test("in an embedded browser the app address is on top of the current sheet, wit
           document.activeElement.readOnly, document.activeElement.value]`), [parent, true, address], target);
       assert.equal((await speech("#app-address", "dialog"))[0], words.openInBrowser);
       const copy = "#app-address button:last-child";
+      // Opening over the list or Me must not restyle the copy action as a list row.
+      assert.deepEqual(await read(`(() => {
+        const s = getComputedStyle(document.querySelector("${copy}"));
+        return [s.borderRadius, s.padding, s.minHeight, s.backgroundColor];
+      })()`), ["24px", "8px 16px", "44px", "rgb(13, 13, 13)"], target);
       await press(copy);
       assert.deepEqual(await read("[document.activeElement.selectionStart, document.activeElement.selectionEnd, writes.length]"),
         [0, address.length, 0], "the system can copy the selected address");
@@ -385,4 +390,211 @@ test("the AI name stays together in the narrow Japanese window", async t => {
     return [...range.getClientRects()].map(box => box.top);
   })()`);
   assert.equal(new Set(lines).size, 1, "Claude Code");
+});
+
+test("the example follows the page breakpoint, including a narrow desktop with a scrollbar", async t => {
+  const { cdp, mount, read, run, frame } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce, { name: "prefers-color-scheme", value: "dark" }] });
+  await mount({ home: true, width: 768, lang: "en", assets });
+  await run("chat.empty(); chat.ready()");
+  for (const width of [768, 767, 815, 816, 831, 1024]) {
+    const mobile = width < 768;
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height: 820, mobile, deviceScaleFactor: 1 });
+    await frame();
+    const [paper, sample, font] = await read(`(() => {
+      const board = getComputedStyle(document.querySelector("#example .msg-board"));
+      return [getComputedStyle(document.querySelector("#app")).backgroundColor, board.backgroundColor, board.fontSize];
+    })()`);
+    assert.deepEqual([sample, font], [paper, mobile ? "17px" : "14px"], String(width));
+  }
+});
+
+test("the last two turns can grow the example without leaving space on a later visit", async t => {
+  const { cdp, mount, read, run, frame } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
+  await mount({ home: true, width: 390, lang: "en" });
+  await run("chat.empty(); chat.ready()");
+  const size = () => read('document.getElementById("example").clientHeight');
+  const normal = await size();
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 1 });
+  await run('document.documentElement.style.fontSize = "200%"');
+  assert(await size() > normal);
+  assert(await read('document.querySelectorAll("#example .msg-row").length >= 2'));
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, mobile: true, deviceScaleFactor: 1 });
+  await run('document.documentElement.style.fontSize = ""');
+  await frame();
+  assert.equal(await size(), normal);
+});
+
+test("Back from the first edit returns to the site without losing a selection or showing an empty list", async t => {
+  const { cdp, mount, run, read, visible, tap, type, back, frame, commands } = await chat(t);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
+  for (const system of [false, true]) {
+    await mount({ home: true, width: 390, assets });
+    await run("chat.empty(); chat.ready()");
+    const copy = () => read('["copy-ai", "ai-hint"].map(id => document.getElementById(id).innerText)');
+    const initial = await copy();
+    await tap("#ime", null, null, true);
+    assert(!await visible("#site-bar"));
+    const full = await copy();
+    await type("Friday afternoon");
+    await run('editor.setSelectionRange(2, 9, "backward")');
+    if (system) await back();
+    else await tap("#history", null, null, true);
+    await frame();
+    assert(!await visible("#chat-list"));
+    assert(await visible("#site-bar"));
+    assert.deepEqual(await read("[editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection]"),
+      ["Friday afternoon", 2, 9, "backward"]);
+    assert.deepEqual(full, initial);
+    assert.deepEqual(await commands("StartChatLinkOnly"), []);
+  }
+});
+
+test("on a device with a name or paired devices but no chats, Me still offers sign-in", async t => {
+  const { mount, run, emit, visible, tap, read } = await chat(t);
+  for (const width of [390, 1280]) {
+    await mount({ home: true, width, assets });
+    await run("chat.empty(); chat.ready()");
+    await emit("SignIn", "Out", "", false);
+    assert(await visible("#site-sign #sign-in"));
+    assert(!await visible("#site-profile"));
+    await emit("HydrateProfile", "", "Lin");
+    await tap("#site-profile");
+    assert.equal(await read('document.querySelector("#dialog-body input").value'), "Lin");
+    assert(await visible("#dialog-body #sign-in"));
+    assert(await visible("#dialog-body .danger"));
+    await tap("#dialog-close");
+    await emit("HydrateProfile", "", "");
+    assert(!await visible("#site-profile"));
+    await emit("Devices", [{}, {}]);
+    assert(!await visible("#site-sign #sign-in"));
+    await tap("#site-profile");
+    assert(await visible("#dialog-body #sign-in"));
+    assert(await visible("#open-devices"));
+    await tap("#dialog-close");
+    await emit("SignIn", "In", "", true);
+    assert(!await visible("#site-profile"));
+    assert.equal(await read('document.querySelector("#site-sign #sign-in").innerText'), "取回聊天");
+  }
+});
+
+test("the person joining can visit the site and return to the same draft", async t => {
+  const { cdp, mount, emit, run, tap, type, commands, visible, read, frame } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
+  for (const width of [390, 1280]) {
+    const phone = width === 390;
+    await mount({ home: true, joining: true, width });
+    await run("chat.empty()");
+    assert(!await visible("#site-bar"));
+    await emit("LinkOpened", { channel_id: "b", name: "Lin", task: "Friday?", ai: "" });
+    await run("chat.ready()");
+    assert(!await visible("#site-bar"));
+    await tap("#chat-dialog.join button.primary", null, 8, phone);
+    const [[request]] = await commands("EnterByLink");
+    await emit("HydrateChannel", channel("b", "lin"));
+    await emit("LinkPreview", request, { t: "SelectChannel", a: ["b"] });
+    assert(!await visible("#site-bar"));
+    await tap("#ime");
+    await type("Friday afternoon");
+    await run('editor.setSelectionRange(2, 9, "backward")');
+    if (phone) await tap("#history");
+    await tap(phone ? "#list-brand" : "#brand");
+    assert(await visible("#site-chats"));
+    await tap("#site-chats");
+    await frame();
+    assert.deepEqual(await read('[editor === document.getElementById("ime"), editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection]'),
+      [true, "Friday afternoon", 2, 9, "backward"]);
+    assert.deepEqual(await commands("SendMessage"), []);
+  }
+});
+
+test("a profile cannot open while this browser is still checking for chats", async t => {
+  const { mount, visible, run } = await chat(t);
+  await mount({ home: true, width: 390, assets });
+  await run("void 0");
+  assert(!await visible("#site-bar"));
+  assert(!await visible("#app-me"));
+  assert(!await visible("#brand"));
+});
+
+test("a first message on its way or refused stays reachable through a visit to the site", async t => {
+  const { cdp, mount, emit, run, read, visible, tap, type, back, frame, commands, made } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
+  for (const [width, reply] of [[390, "late"], [390, "offline"], [1280, "offline"], [1280, "ready"]]) {
+    const phone = width === 390;
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: phone });
+    await mount({ home: true, width, assets });
+    await run("chat.empty(); chat.ready()");
+    await tap("#ime", null, null, phone);
+    await type("Friday afternoon");
+    await tap("#send", null, null, phone);
+    const [[, req]] = await commands("StartChatLinkOnly");
+    if (reply === "offline") await emit("LinkAgainFailed", req, "offline");
+    await type("at three");
+    await run('editor.setSelectionRange(1, 4, "backward")');
+    if (!phone) await tap("#brand");
+    else if (reply === "offline") await tap("#history", null, null, true);
+    else await back();
+    await frame();
+    assert(await visible("#site-bar"));
+    assert(!await visible("#chat-list"));
+    assert(await visible("#site-chats"));
+    if (reply === "late") await emit("LinkAgainFailed", req, "offline");
+    if (reply === "ready") {
+      await made("joined", req);
+      assert(await visible("#site-bar"));
+      assert.equal(await read("editor.value"), "");
+    }
+    await tap("#site-chats", null, null, phone);
+    if (reply !== "ready") assert(await visible("#messages .msg-actions button"));
+    assert((await read('document.querySelector("#messages").innerText')).includes("Friday afternoon"));
+    assert.deepEqual(await read("[editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection]"),
+      ["at three", 1, 4, "backward"]);
+    assert.equal((await commands("StartChatLinkOnly")).length, 1);
+    assert.deepEqual((await commands("SendMessage")).map(([id, , text]) => [id, text]),
+      reply === "ready" ? [["joined", "Friday afternoon"]] : []);
+  }
+});
+
+test("a refused first message needs its own retry, even after returning to the site", async t => {
+  const { cdp, mount, emit, run, read, visible, tap, type, commands, made } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
+  for (const next of ["send", "invite", "how-ai", "retry"]) {
+    await mount({ home: true, width: 1280, assets });
+    await run("chat.empty(); chat.ready(); editor.focus()");
+    const placeholder = await read("editor.placeholder");
+    await type("Friday afternoon");
+    await tap("#send");
+    const [[, req]] = await commands("StartChatLinkOnly");
+    await emit("LinkAgainFailed", req, "Could not start");
+    await tap("#brand");
+    assert(await visible("#site-chats"));
+    assert(!await visible("#chat-help"));
+    assert.equal(await read("editor.placeholder"), placeholder);
+    if (next === "send") {
+      await tap("#ime");
+      await type("Saturday morning");
+      await tap("#send");
+    } else if (next === "retry") {
+      await tap("#site-chats");
+      await tap("#messages .msg-actions button:last-child");
+    } else {
+      if (next === "how-ai") await run('document.getElementById("how-ai").scrollIntoView({ block: "center" })');
+      await tap("#" + next);
+    }
+    const starts = await commands("StartChatLinkOnly");
+    assert.equal(starts.length, 2, next);
+    const task = next === "retry" ? "Friday afternoon" : next === "send" ? "Saturday morning" : "";
+    assert.equal(starts[1][0], task, next);
+    await made("joined", starts[1][1]);
+    assert.deepEqual((await commands("SendMessage")).map(([, , text]) => text), task ? [task] : [], next);
+    if (next !== "retry") {
+      await tap("#history");
+      await tap("#list-new");
+      assert((await read('document.querySelector("#messages").innerText')).includes("Friday afternoon"));
+      assert(await visible("#messages .msg-actions button:last-child"));
+    }
+  }
 });

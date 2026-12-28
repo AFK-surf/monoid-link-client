@@ -1042,7 +1042,8 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     function paint() {
       frame = null;
       const width = board.clientWidth;
-      const phone = !!root.closest("[data-phone]") || width < 768;
+      // The site's example shares the page's layout even inside an inset window.
+      const phone = state.phone ?? (width < 768);
       // Widening can clamp the scroller to a shorter end. The desktop
       // margins can then wrap the same text onto more lines again.
       main.readScroll();

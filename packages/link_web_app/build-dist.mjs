@@ -475,12 +475,9 @@ try {
   if (!title.test(html) || !/<meta name="description" content="[^"]+">/.test(html)) {
     throw new Error("Missing page title or description in site/index.html");
   }
-  // Neither an invitation nor a device code needs the site surrounding the editor.
-  const pair = html.replace(/  <header id="site-bar"[\s\S]*?<div id="first">/, '  <div id="first">')
-    .replace(/    <section id="hero"[\s\S]*?<\/section>\n/, "")
-    .replace(/  <div id="site" hidden>[\s\S]*?  <noscript>/, "  <noscript>");
-  const invitation = pair.replace(title, "<title>有人邀你聊天</title>");
-  for (const [page, contents] of [["index.html", html], ["join.html", invitation], ["pair.html", pair]]) {
+  // Visiting the site from a chat must keep the original document and editor.
+  const invitation = html.replace(title, "<title>有人邀你聊天</title>");
+  for (const [page, contents] of [["index.html", html], ["join.html", invitation], ["pair.html", html]]) {
     const file = path.join(outDir, page);
     fs.writeFileSync(file, contents);
     assertStrictHtml(file, first, urls["boot.css"]);
