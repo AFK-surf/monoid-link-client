@@ -2,7 +2,7 @@ import { mountMessages, sending, showAgentName, speechBubble } from "./messages.
 import { chatWords } from "./chat-words.mjs";
 import { ios } from "./language.mjs";
 import { trackClicks } from "./confirmation.mjs";
-import { canFold, ended, listText, liveLinks, named, peerName, putMessage, room, roomName, setStatus, updateUnsent, waiting, writable } from "./rooms.mjs";
+import { canFold, ended, listText, liveLinks, named, peerName, placeMessage, putMessage, room, roomName, setStatus, updateUnsent, waiting, writable } from "./rooms.mjs";
 
 function element(tag, text, cls) {
   const node = document.createElement(tag);
@@ -1120,7 +1120,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function unsent() {
-    const dirty = r => r.draft?.[0] || (canChooseAudience && r.privateDraft?.[0]) || r.unsent.length;
+    const dirty = r => r.draft?.[0] || (canChooseAudience && r.privateDraft?.[0]) || r.unsent.some(m => !m.placed);
     return occupied() || state.drafts.size || dirty(state.fresh) || [...state.rooms.values()].some(dirty);
   }
 
@@ -1729,7 +1729,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   function clearDetail() {
     let n = state.fresh.unsent.length;
-    for (const r of state.rooms.values()) n += r.unsent.length;
+    for (const r of state.rooms.values()) n += r.unsent.filter(m => !m.placed).length;
     const detail = n ? (state.elsewhere ? w.clearHereUnsent : w.clearUnsent).replace("{}", n)
       : state.elsewhere ? w.clearHere : w.clearDetail;
     return state.signedIn ? detail + "\n" + w.afkLeaving : detail;
@@ -2089,7 +2089,16 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         else if (y) state.activity.add(x);
         else state.activity.delete(x);
         break;
-      case "AccountSwitched": state.activity.clear(); state.drafts.clear(); break;
+      case "AccountSwitched":
+        state.activity.clear();
+        state.drafts.clear();
+        // Nobody will tell the messages that these rows still wait for.
+        for (const r of state.rooms.values()) {
+          r.places.clear();
+          r.sent.clear();
+          r.unsent = r.unsent.filter(m => !m.placed);
+        }
+        break;
       case "ChatPeople": get(x).channel.people = y; break;
       case "ChatOver": {
         const r = get(x);
@@ -2111,11 +2120,14 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         if (state.offline) stopActivity();
         break;
       case "WsConnectionState": state.ws = x; if (!x) stopActivity(); break;
+      case "MessageAt":
+        if (state.rooms.has(y)) placeMessage(state.rooms.get(y), x, z);
+        break;
       case "UnsentMessages": updateUnsent(state.rooms, x); break;
       case "MessageSendResult": {
         const r = get(y);
         const item = r.unsent.find(m => m.req_id === x);
-        if (z) r.unsent = r.unsent.filter(m => m !== item);
+        if (z) r.unsent = r.unsent.filter(m => m !== item || m.placed);
         else if (item?.local) {
           failed(item, a[4]);
           if (last) {

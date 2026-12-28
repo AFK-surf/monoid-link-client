@@ -3,7 +3,7 @@ import { replyPreview } from "./markdown.mjs";
 // Presentation data only. The device owns the history, delivery and membership.
 export function room(id = "") {
   return {
-    id, messages: [], unsent: [], links: new Map(),
+    id, messages: [], unsent: [], places: new Map(), sent: new Set(), links: new Map(),
     revision: 0, visibleCount: 0, lastVisible: null, firstSaid: null,
     here: [], aiNow: new Map(), sides: true, folded: false, agents: 0, humans: 0,
   };
@@ -64,10 +64,21 @@ function count(r, m, delta) {
   else if (m.seq !== "0") r.humans += delta;
 }
 
+// A roster entry can share a sequence number with a message, and an AI of
+// mine is not me. Only the original human row can take over a request.
+function takeOver(r, m) {
+  if (!m.mine || m.agent || !said(m)) return;
+  const receipt = r.places.get(m.seq);
+  if (!receipt) return;
+  m.receipt = receipt;
+  r.unsent = r.unsent.filter(u => u.req_id !== receipt.id);
+}
+
 // Pion has already ordered and deduplicated the rows within this chat.
 // A moved row's new position counts from the start after removing the old one.
 export function putMessage(r, m, previous = m.previous, position = m.position) {
   const rows = r.messages;
+  takeOver(r, m);
   // Suppressed rows still occupy a position. Only a pure append leaves the
   // already rendered prefix intact, even if more rows arrive in this frame.
   if (previous < 0 && position === rows.length) {
@@ -99,19 +110,53 @@ export function putMessage(r, m, previous = m.previous, position = m.position) {
   }
 }
 
+// The device says which message a request became. The same words can come from
+// another device of mine as well, so neither they nor the time ever tell.
+export function placeMessage(r, req_id, seq) {
+  if (!req_id || typeof seq !== "string" || !/^[1-9]\d*$/.test(seq)) return;
+  if (r.sent.has(req_id) || r.places.has(seq)) return;
+  const item = r.unsent.find(m => m.req_id === req_id);
+  if (!item) return;
+  // The history is ordered by sequence then row. Look only for row zero,
+  // even when an old send is confirmed on reconnect.
+  let lo = 0, hi = r.messages.length;
+  const at = BigInt(seq);
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (BigInt(r.messages[mid].seq) < at) lo = mid + 1;
+    else hi = mid;
+  }
+  const m = r.messages[lo];
+  const here = m?.seq === seq && m.row === "0";
+  if (here && (!m.mine || m.agent || !said(m))) return;
+  // Whichever row is already on screen keeps its key and selection. If
+  // both are there, only remove the provisional one. Leave history intact.
+  r.places.set(seq, { id: req_id, here });
+  r.sent.add(req_id);
+  Object.assign(item, { placed: seq, local: false, can_retry: false, can_discard: false,
+    state: { t: "Sending", a: [], text: "" } });
+  if (here) takeOver(r, m);
+}
+
 // Requests stay local until the device acknowledges having them. A snapshot
 // for another chat or the previous press cannot remove a more recent press.
 export function updateUnsent(rooms, items) {
   const acknowledged = new Map();
   for (const item of items) {
     const id = item.channel_id;
+    // A snapshot can still list a request the chat has acknowledged. Check
+    // the outbox, without walking the history of earlier receipts.
+    if (rooms.get(id)?.sent.has(item.req_id)) continue;
     if (!acknowledged.has(id)) acknowledged.set(id, new Map());
     acknowledged.get(id).set(item.req_id, item);
   }
   for (const r of rooms.values()) {
     const next = acknowledged.get(r.id) || new Map();
     for (const m of r.unsent) if (m.local && !next.has(m.req_id)) next.set(m.req_id, m);
-    r.unsent = [...next.values()];
+    const pending = [...next.values()];
+    // Keep an acknowledged row in its slot until we have the real message.
+    for (const [i, m] of r.unsent.entries()) if (m.placed) pending.splice(i, 0, m);
+    r.unsent = pending;
   }
 }
 
