@@ -3,7 +3,7 @@ import { mountSite } from "./site.mjs";
 import { siteWords } from "./site-words.mjs";
 import { chatWords } from "./chat-words.mjs";
 import { siteControls } from "./first.mjs";
-import { trackClicks } from "./confirmation.mjs";
+import { nearTap, trackClicks } from "./confirmation.mjs";
 import { canFold, ended, listText, liveLinks, named, peerName, placeMessage, putMessage, room, roomName, setStatus, updateUnsent, waiting, writable } from "./rooms.mjs";
 
 function element(tag, text, cls) {
@@ -672,11 +672,38 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   let growing = false;
+  let click, openedBy, moving;
+  if (page) {
+    // Remember the click that changes pages, even if a copy has to finish first.
+    document.addEventListener("click", e => {
+      click = e.isTrusted && (e.detail || e.pointerType) && { x: e.clientX, y: e.clientY, at: e.timeStamp };
+    }, true);
+    document.addEventListener("keydown", () => { click = null; }, true);
+    document.addEventListener("pointerdown", e => {
+      if (!e.isTrusted || !e.isPrimary || e.button !== 0) return;
+      const covered = moving && e.target === document.documentElement;
+      moving?.skipTransition();
+      moving = null;
+      // A double tap on Open chats can land on More, even just after
+      // the snapshots have gone. Consume both the press and its click.
+      if (nearTap(e, openedBy)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        reachThrough(e, true);
+      } else {
+        openedBy = null;
+        if (covered) reachThrough(e, false);
+      }
+    }, true);
+  }
   const afterPaint = [];
   function draw(card) {
     if (growing) return;
     if (!page || front === !!atHome() || (!front && !returnTo) || state.mode !== "ready" ||
-        state.composing || !document.startViewTransition || still.matches || document.hidden) return paint();
+        state.composing) return paint();
+    openedBy = click;
+    click = null;
+    if (!document.startViewTransition || still.matches || document.hidden) return paint();
     growing = true;
     // The editor can be a whole screen away when the press came from How.
     if (card?.tagName === "ARTICLE") card.classList.add("expand");
@@ -687,23 +714,17 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       for (const finish of afterPaint.splice(0)) finish();
     });
     turn.ready.catch(() => {});
-    const stop = e => {
-      if (!e.isTrusted || !e.isPrimary || e.button !== 0) return;
-      done();
-      turn.skipTransition();
-      if (e.target === document.documentElement) reachThrough(e);
-    };
-    const done = () => document.removeEventListener("pointerdown", stop, true);
-    document.addEventListener("pointerdown", stop, true);
+    moving = turn;
+    const done = () => { if (moving === turn) moving = null; };
     turn.finished.then(done, done);
   }
 
   // A snapshot can cover the whole page. After it goes away, let the
   // browser finish this very gesture on the live control. Never forward
   // a press to Send, a dialog or a new sign-in request.
-  function reachThrough(e) {
+  function reachThrough(e, repeated) {
     const at = p => document.elementFromPoint(p.clientX, p.clientY);
-    const hit = growing ? null : at(e)?.closest(
+    const hit = growing || repeated ? null : at(e)?.closest(
       "#ime, #brand, #app-me, #history, #new-chat, #split, #more, #invite, #copy-ai, " +
       "#mark, #site-chats, #site-app, #site-profile, #site-bar nav a, #site-bar [data-to], #use-tabs button");
     const target = hit?.disabled ? null : hit;

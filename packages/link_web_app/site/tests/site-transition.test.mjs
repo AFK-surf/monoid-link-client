@@ -148,3 +148,32 @@ test("pressing the logo or Open chats still works when the chat gets its id whil
     assert.deepEqual((await commands("SendMessage")).map(([id]) => id), ["new"]);
   }
 });
+
+test("double tapping Open chats does not open More, but a tap elsewhere still works", async t => {
+  const { cdp, mount, read, tap, resume, frame } = await chat(t);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  const point = id => read(`(() => {
+    const { x, y, width, height } = document.getElementById("${id}").getBoundingClientRect();
+    return { x: x + width / 2, y: y + height / 2 };
+  })()`);
+  async function touch(hit) {
+    await cdp("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [hit] });
+    await cdp("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+  for (const value of ["no-preference", "reduce"]) for (const repeat of [true, false]) {
+    await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value }] });
+    await mount({ home: true, width: 390, assets: { app: "/app" } });
+    await resume();
+    await tap("#history");
+    await tap("#list-brand");
+    await read("document.activeViewTransition?.finished");
+    const open = await point("site-chats");
+    await touch(open);
+    // Let this transition run at its natural speed.
+    await read("document.activeViewTransition?.ready");
+    await touch(repeat ? open : await point("history"));
+    await frame();
+    assert.deepEqual(await read(`[document.getElementById("site").hidden,
+      document.getElementById("chat-dialog").open, document.getElementById("chat-list").open]`), [true, false, !repeat]);
+  }
+});
