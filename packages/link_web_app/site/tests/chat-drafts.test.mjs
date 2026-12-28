@@ -600,8 +600,9 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert(Math.abs(center) < 1);
       return buttons;
     };
-    for (const lang of ["en", "ko"]) {
-      await firstMessage(1024, lang);
+    for (const [lang, width, font] of [["en", 1024], ["ko", 1024], ["ko", 1024, "DejaVu Sans"], ["ja", 1000]]) {
+      await firstMessage(width, lang);
+      if (font) await run('document.querySelector("#invite").style.fontFamily = ' + JSON.stringify(font));
       assert(await visible("#more"));
       const before = await bounds();
       await tap("#invite");
