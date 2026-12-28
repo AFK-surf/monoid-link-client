@@ -118,7 +118,7 @@ test("only an empty home offers the app, beside sign in on desktop or pairing on
   for (const [device, available, show] of [
     [devices.computer, false, false], [devices.android, false, false], [devices.ios, true, false],
     [{ userAgent: mac, platform: "MacIntel", touch: true, width: 1024 }, true, false],
-    [devices.computer, true, true], [{ ...devices.android, width: 320 }, true, true],
+    [devices.computer, true, true], [{ ...devices.android, width: 320 }, true, true], [{ ...devices.android, width: 360 }, true, true],
   ]) {
     const { userAgent, platform, touch, width } = device;
     await cdp("Network.setUserAgentOverride", { userAgent, platform });
@@ -160,6 +160,14 @@ test("only an empty home offers the app, beside sign in on desktop or pairing on
         // A slightly wider system font must not push the editor up a line.
         const top = () => read("document.getElementById('ime').getBoundingClientRect().top");
         const before = await top();
+        assert.equal(await read(`(() => {
+          const [end, start] = ["home-app", "pair-start"].map(id => {
+            const text = document.createRange();
+            text.selectNodeContents(document.getElementById(id));
+            return text.getBoundingClientRect();
+          });
+          return Math.round(start.left - end.right);
+        })()`), width < 360 ? 12 : 24, lang + " at " + width);
         await run(`for (const el of document.querySelectorAll("#home-app, #pair-start")) el.style.letterSpacing = "0.5px"`);
         assert(await aligned(), lang + " with wider letters");
         assert.equal(await top(), before, lang);
