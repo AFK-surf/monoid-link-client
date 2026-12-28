@@ -112,6 +112,70 @@ test("Me skips the Android download on an iPhone or iPad, including one asking f
   }
 });
 
+test("only an empty home offers the app, beside sign in on desktop or pairing on a phone", { timeout: 30000 }, async t => {
+  const { cdp, mount, emit, run, read, tap, resume } = await chat(t);
+  const links = () => read(`[...document.querySelectorAll('#app a[href="/app"]')].filter(a => a.offsetWidth).map(a => a.id)`);
+  for (const [device, available, show] of [
+    [devices.computer, false, false], [devices.android, false, false], [devices.ios, true, false],
+    [{ userAgent: mac, platform: "MacIntel", touch: true, width: 1024 }, true, false],
+    [devices.computer, true, true], [{ ...devices.android, width: 320 }, true, true],
+  ]) {
+    const { userAgent, platform, touch, width } = device;
+    await cdp("Network.setUserAgentOverride", { userAgent, platform });
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: 5 });
+    for (const lang of show ? locales : ["zh"]) {
+      const options = { width, lang, home: true, assets: available ? { app: "/app" } : {} };
+      await mount(options);
+      await emit("SignIn", "Out", "", false);
+      await emit("Pair", "Off");
+      await run(`document.documentElement.lang = ${JSON.stringify(lang)}; chat.empty()`);
+      assert.deepEqual(await links(), []);
+      await run("chat.ready()");
+      assert.deepEqual(await links(), show ? ["home-app"] : [], userAgent);
+      if (!show) continue;
+      const words = chatWords(lang);
+      assert.deepEqual(await read(`(() => {
+        const a = document.getElementById("home-app");
+        return [a.innerText, a.getAttribute("href"), a.target, a.rel];
+      })()`), [words.download, "/app", "_blank", "opener"]);
+      const ids = touch ? ["home-app", "pair-start"] : ["guide", "home-app", "sign-in", "invite"];
+      assert(await read(`(() => {
+        let end = 0, middle;
+        for (const id of ${JSON.stringify(ids)}) {
+          const el = document.getElementById(id);
+          const { left, right, top, bottom, height } = el.getBoundingClientRect();
+          const y = (top + bottom) / 2;
+          const lines = document.createRange();
+          lines.selectNodeContents(el.querySelector("span") || el);
+          if (left < end || right > innerWidth || top < 0 || bottom > innerHeight || el.scrollWidth > el.clientWidth ||
+              !el.contains(document.elementFromPoint((left + right) / 2, y)) || lines.getClientRects().length !== 1 ||
+              (id === "home-app" && height < 44) || (middle && Math.abs(y - middle) > 1)) return false;
+          end = right;
+          middle = y;
+        }
+        return true;
+      })()`), lang + " at " + width);
+      await run(`window.followed = false;
+        document.getElementById("home-app").onclick = e => { window.followed = !e.defaultPrevented; e.preventDefault(); }`);
+      await tap("#home-app", null, null, touch);
+      assert(await read("followed"));
+      // When the text needs both rows to itself, the link moves to the introduction.
+      await run('document.documentElement.style.fontSize = "200%"');
+      assert.deepEqual(await links(), ["intro-app"]);
+      assert(await read(`(() => {
+        const a = document.getElementById("intro-app");
+        const { left, right, top, bottom } = a.getBoundingClientRect();
+        return a.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
+      })()`));
+      await run("chat.opening()");
+      assert.deepEqual(await links(), []);
+      await mount(options);
+      await resume();
+      assert.deepEqual(await links(), []);
+    }
+  }
+});
+
 const parts = "#download :is(h1, h2, p, a, section img)";
 
 // The Worker answers, so the page runs under its real policy.

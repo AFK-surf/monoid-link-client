@@ -569,6 +569,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   const guide = byId("guide"), mark = byId("brand").querySelector("img");
+  const canDownload = assets.app && !ios(navigator.userAgent, navigator.maxTouchPoints, navigator.platform);
+  function appLink(id, text) {
+    // The download opens in a tab that can close itself to return to this draft.
+    return Object.assign(element("a", text), { id, href: assets.app, target: "_blank", rel: "opener" });
+  }
+  const download = how && canDownload && appLink("home-app", w.download);
+  const besideIntro = download && appLink("intro-app", w.download);
   function showHome(active = false, fresh = false) {
     if (!how) return;
     // Keep both copy buttons under the finger while the core loads. Only
@@ -580,6 +587,14 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     root.classList.toggle("welcome", show);
     if (show && !mark.src) mark.src = mark.dataset.src;
     guide.hidden = how.hidden = !show || !fresh;
+    if (download && !how.hidden) {
+      if (!besideIntro.isConnected) intro.querySelector("header").prepend(besideIntro);
+      if (mobile.matches && download.nextSibling !== pairStart) pairStart.before(download);
+      if (!mobile.matches && guide.nextSibling !== download) guide.after(download);
+    } else if (download?.isConnected) {
+      download.remove();
+      besideIntro.remove();
+    }
     if (how.hidden || guide.onclick) return;
     // Keep the address free of anchors. A fragment here would open an invitation.
     guide.onclick = () => {
@@ -1693,12 +1708,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       state.updateOptions();
     });
     panel(w.name, field, element("p", w.visible, "hint"), save, privacy);
-    if (assets.app && !ios(navigator.userAgent, navigator.maxTouchPoints, navigator.platform)) {
-      // In a tab of its own, which can close itself to come back to this one.
-      const link = element("a", w.getApp);
-      Object.assign(link, { id: "get-app", href: assets.app, target: "_blank", rel: "opener" });
-      privacy.after(link);
-    }
+    if (canDownload) privacy.after(appLink("get-app", w.getApp));
     const pair = button(phone ? w.pairToComputer : w.pairToPhone, startPair);
     const erase = button(w.clearDevice, confirmClear, "danger");
     // Keep the same input, focus and selection through account and device changes.
