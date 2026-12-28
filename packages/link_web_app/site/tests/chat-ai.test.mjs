@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { myAI, theirAI, channel, chat } from "./chat-harness.mjs";
 
 test("native chat: confirmations", { timeout: 60000 }, async t => {
-  const { read, frame, tap, type, cdp, enter, key, commands, visible, run, event, emit, say, mount, resume } = await chat(t);
+  const { read, frame, tap, type, cdp, enter, key, commands, visible, run, event, emit, say, mount, resume, speech } = await chat(t);
 
   await t.test("ending a chat requires confirming the name now shown, even before the next paint", async () => {
     await mount({ width: 1280 });
@@ -171,10 +171,12 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       state: "Connected", agent_label: "Codex", may_remove: true, number: "testroom", call_back: "return" };
     await emit("HydrateLink", link);
     await emit("ChatHere", "old", ["peer"], [["L", "Away"]]);
-    const online = () => read("getComputedStyle(document.querySelector('#chat-title i')).visibility");
-    assert.equal(await online(), "visible");
+    // With an AI in the bar the heading still reports the peer's
+    // presence, without drawing a second status indicator.
+    const online = () => speech("#chat-title", "heading");
+    assert.deepEqual(await online(), ["Maya", "在线"]);
     await emit("WsConnectionState", false);
-    assert.equal(await online(), "hidden");
+    assert.deepEqual(await online(), ["Maya", undefined]);
     assert(!await visible("#chat-help button"));
     await emit("WsConnectionState", true);
     await emit("HydrateLink", { ...link, call_back: "updated" });
