@@ -276,13 +276,9 @@ test("a finger in the editor opens the app at once with the caret in place, a mo
     assert(await read(`editor.getBoundingClientRect().top >= 0 &&
       editor.getBoundingClientRect().bottom <= visualViewport.height`), width + "x" + keyboard);
     assert.deepEqual(await commands("StartChatLinkOnly"), []);
-    // The mark leads back to the site, and the words stay in the editor.
+    // Back leads directly to the site before there is a chat to list.
     await size(height);
-    if (width < 768) {
-      await tap("#history", null, null, true);
-      await frame();
-    }
-    await tap(width < 768 ? "#list-brand" : "#brand", null, null, true);
+    await tap(width < 768 ? "#history" : "#brand", null, null, true);
     await returned(page);
     assert.deepEqual(await site(read), all);
     assert.equal(await read("editor.value"), "Friday afternoon");

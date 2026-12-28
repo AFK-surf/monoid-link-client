@@ -68,7 +68,7 @@ export async function chat(t, { privateComposer } = {}) {
         ? [place, "WordsOf", "L", "instructions", "20000"] : [place, "LinkOf", place, link, "20000"] });
       window.chat = mountChat({
         root: document.querySelector("#app"), composer: editor, lang: ${JSON.stringify(lang)}, joining: ${joining}, safari: ${safari},
-        site: document.getElementById("site"), privateComposer: ${privateComposer}, assets: ${JSON.stringify(assets)},
+        site: document.getElementById("site"), startOnSite: ${home && !joining}, privateComposer: ${privateComposer}, assets: ${JSON.stringify(assets)},
         send: cmd => { sent.push(cmd); if (/^(Words|Link)For$/.test(cmd.t)) gives(cmd); return true; },
         copy: async text => { window.activeCopy = navigator.userActivation.isActive; copied.push(text); return true; },
       });

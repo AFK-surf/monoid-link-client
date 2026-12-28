@@ -86,6 +86,7 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
           await tap("#dialog-close");
         }
         assert(await read('!!document.querySelector("#site-sign #sign-in:enabled")'), lang + " " + step);
+        assert.equal(await read('document.getElementById("site-profile").hidden'), step !== "Failed", lang + " " + step);
         const positions = await read(`["mark", "sign-in", "invite", "how-link"].map(id => {
           const node = document.getElementById(id);
           const box = node.getBoundingClientRect();
@@ -771,7 +772,7 @@ for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
   test("each login failure explains itself, preserves an existing login and retries only once in " + lang, { timeout: 30000 }, async t => {
     const { mount, emit, run, read, tap, commands, visible } = await chat(t);
     const words = chatWords(lang);
-    await mount({ home: true, width: 320, lang });
+    await mount({ home: true, width: 320, lang, assets: { app: "/app" } });
     await emit("SignIn", "Out", "", false);
     await run("chat.ready()");
     await tap("#sign-in");
@@ -796,6 +797,8 @@ for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
     assert.deepEqual(await commands("SignIn"), [[], [], [], []]);
     assert.deepEqual(await commands("PairStop"), []);
     assert(!await visible("#first-device"));
+    assert(await visible("#site-sign #sign-in:enabled"));
+    assert(await visible("#site-app"));
     await tap("#site-profile");
     const me = await read('document.querySelector("#dialog-body").innerText');
     assert(me.includes(words.signedIn) && !me.includes(words.missingChats) && !me.includes(words.bringChats));
@@ -1046,10 +1049,9 @@ test("the last confirmed account controls clearing and the sign-out warning, eve
   const { mount, run, read, tap, emit, visible, commands, cdp } = await chat(t);
   await mount({ home: true, width: 390 });
   await run("chat.ready()");
+  await emit("SignIn", "In", "", false);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
-  await tap("#ime", null, null, true);
-  await tap("#history");
-  await tap("#profile");
+  await tap("#site-profile", null, null, true);
   await run(`window.field = document.querySelector("#dialog-body input");
     field.value = "Lin"; field.focus(); field.setSelectionRange(1, 2)`);
   for (const [step, flag, inside] of [["Out", false, false], ["Rings", true, false], ["In", false, true],

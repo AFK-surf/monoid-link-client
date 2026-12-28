@@ -6,7 +6,7 @@ const said = (author, body, mine = false, agent = true) => ({ author, body, mine
 
 // What surrounds the app on the first page, and the examples in its window.
 // They are drawn by what draws the real chats, so they are what one gets.
-export function mountSite({ site, root, w, lang, download, back, pair, privacy, profile, start }) {
+export function mountSite({ site, root, mobile, w, lang, download, back, pair, privacy, profile, start }) {
   const byId = id => document.getElementById(id);
   const bar = byId("site-bar"), hero = byId("hero"), scroller = document.body;
   const copy = siteWords(lang);
@@ -35,13 +35,14 @@ export function mountSite({ site, root, w, lang, download, back, pair, privacy, 
   }
   function show(working, from) {
     window_.show({ id: "example" + current, messages: from ? told.slice(from) : told, revision, unsent: [], me: w.me, peer: w.peer, online: true, ended: false,
-      split: root.clientWidth >= 1000, folded: false, inviting: false, hasAgents: true, canTell: false, status: null,
+      phone: mobile.matches, split: root.clientWidth >= 1000, folded: false, inviting: false, hasAgents: true, canTell: false, status: null,
       working: working ? [{ link: working.mine ? mine : theirs, author: working.author }] : [] }, true);
   }
   // In a low window the earlier turns step back whole. None is cut in half under the bar.
   function draw(working) {
     // At most five rows. Fit them in the same paint as the new example.
     // Always leave the last two turns. At larger font sizes let the page grow.
+    root.style.removeProperty("--turns");
     let from = 0;
     for (;;) {
       show(working, from);
@@ -164,9 +165,9 @@ export function mountSite({ site, root, w, lang, download, back, pair, privacy, 
   let shown = false;
   return {
     room, sign: byId("site-sign"), retrieve: site.querySelector("[data-pair]"),
-    show(front, hasChats, signedIn, canPair) {
+    show(front, hasChats, hasProfile, canPair) {
       byId("site-chats").hidden = !hasChats;
-      byId("site-profile").hidden = !signedIn || hasChats;
+      byId("site-profile").hidden = !hasProfile || hasChats;
       site.querySelector("[data-pair]").disabled = !canPair;
       if (front === shown) return;
       shown = front;

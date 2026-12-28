@@ -24,17 +24,17 @@ const limit = 300_000;
 // The app this site was built with, or `null` while there is none.
 const android = JSON.parse(readFileSync(new URL("../android.json", import.meta.url), "utf8"));
 
-test("the invitation keeps the same chat with its own title and no home guide", () => {
+test("the invitation has its own title and keeps the same chat and hidden site", () => {
   const home = file("index.html").toString();
   const invite = file("join.html").toString();
   assert.match(home, /<title>monoid\.link<\/title>/);
   const pair = file("pair.html").toString();
   for (const id of ["site-bar", "hero", "site", "how", "app-get"]) {
     assert(home.includes('id="' + id + '"'));
-    assert(!pair.includes('id="' + id + '"'));
+    assert(pair.includes('id="' + id + '"'));
   }
   assert.match(home, /<div id="site" hidden>/);
-  // Only the sections outside the chat and the invitation title differ.
+  assert.equal(pair, home);
   const composer = page => page.slice(page.indexOf('<main id="app"'), page.indexOf("</main>") + 7);
   assert(composer(home).includes('id="ime"'));
   assert.equal(composer(pair), composer(home));
@@ -336,8 +336,8 @@ test("the site has the way to the app and its page only while there is an app, a
     assert.equal(html.includes(' data-app="/app"'), !!android, page);
     const eager = html.replace(/ data-code="[^"]+"/g, "");
     assert(!assets(eager).some(url => /\/(?:download|app-code)/.test(url)), page + " loads nothing of the download page");
-    assert.equal(html.includes(" data-code="), !!android && page === "index.html");
-    assert.equal(assets(html).filter(url => url.endsWith(".webp")).length, android && page === "index.html" ? 20 : 0);
+    assert.equal(html.includes(" data-code="), !!android, page);
+    assert.equal(assets(html).filter(url => url.endsWith(".webp")).length, android ? 20 : 0, page);
   }
   const ASSETS = {
     async fetch(request) {
@@ -475,6 +475,19 @@ test("the built download page gives each device its part, from its own files alo
   }
   assert(await read('document.querySelector("#computer img").naturalWidth > 0'));
 });
+
+async function watchSite(cdp) {
+  // Even an appearance shorter than a frame will leave a change to hidden.
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.uncovered = [];
+    new MutationObserver(records => {
+      for (const r of records) {
+        if (["hero", "site", "site-bar"].includes(r.target.id) && (r.oldValue === null || !r.target.hidden))
+          uncovered.push(r.target.id);
+      }
+    }).observe(document, { subtree: true, attributeOldValue: true, attributeFilter: ["hidden"] });
+  ` });
+}
 
 async function chatReady(read, frame) {
   await read(`new Promise(resolve => {
@@ -743,7 +756,7 @@ test("the chat starts while a pairing download is pending and retry replaces a b
     await chatReady(read, frame);
     // The address is already "/" but this visit started on /pair.
     assert.equal(await read("location.pathname"), "/");
-    assert(!await read("!!document.querySelector('#app.front, #how:not([hidden])')"));
+    assert(!await read("!!document.querySelector('#app.front') || document.getElementById('how').checkVisibility()"));
     // Neither the dialog nor the encoder needs to wait for the pairing core.
     await prepared.promise;
     assert(downloads.includes(style) && downloads.includes(encoder));
@@ -1049,7 +1062,7 @@ test("the built invitation waits for a tap, then accepts typing before guest cre
     await chatReady(read, frame);
     assert.equal(await read("location.hash"), "");
     assert.deepEqual(preview, { lookup_key_b64: lookup });
-    assert(!await read("!!document.querySelector('#app.front, #how')"));
+    assert(!await read("!!document.querySelector('#app.front') || document.getElementById('how').checkVisibility()"));
     assert.equal(await read("document.querySelector('#offer summary')?.innerText"), "Agree on the API of the billing page");
     assert(await read("document.querySelector('#offer #join-note')?.checkVisibility()"));
     assert.deepEqual(calls, ["POST /api/v1/join-links/lookup"]);
@@ -1268,6 +1281,7 @@ for (const [path, scenario, attempts, first, pairing] of [
       };
     ` });
     try {
+      if (path !== "/") await watchSite(cdp);
       const writable = path === "/" || pairing === "phone";
       if (pairing === "phone") await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
       const link = path === "/join" ? "/join#" + s : pairing === "scan" ? "/pair#unused" : path;
@@ -1330,6 +1344,7 @@ for (const [path, scenario, attempts, first, pairing] of [
       assert.equal(pages, 1);
       assert.equal(cores, 1);
       assert.equal(scripts.length, attempts);
+      if (path !== "/") assert.deepEqual(await read("uncovered"), []);
       assert.deepEqual(calls, path === "/join" ? [["/api/v1/join-links/lookup", { lookup_key_b64: lookup }]] : []);
       if (writable) {
         assert.deepEqual(await read(`(box => [box.value, box.selectionStart, box.selectionEnd,
@@ -1369,16 +1384,7 @@ test("a chat kept only under a second account never shows the site on the way in
     db.close();
     return saved.ok && !localStorage.length;
   })()`));
-  // Even an appearance shorter than a frame will leave a change to hidden.
-  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
-    window.uncovered = [];
-    new MutationObserver(records => {
-      for (const r of records) {
-        if (["hero", "site", "site-bar"].includes(r.target.id) && (r.oldValue === null || !r.target.hidden))
-          uncovered.push(r.target.id);
-      }
-    }).observe(document, { subtree: true, attributeOldValue: true, attributeFilter: ["hidden"] });
-  ` });
+  await watchSite(cdp);
   await open(390);
   await chatReady(read, frame);
   assert(await read('document.querySelector("#chat-list[open] #rooms").innerText.includes("From the second account")'));
