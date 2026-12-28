@@ -12,6 +12,7 @@ struct AsCase {
   /// Monoid's account is changed under the page (else the service refuses the session and gives a new account for the same one).
   host_changes : Bool
   is_mobile : Bool
+  refresh_during_sign_in : Bool
 }
 
 /// Whether the page says just `label` somewhere (`find` takes a part of it too).
@@ -75,10 +76,12 @@ test "while another account is read, the page offers no second sign-in, on a pho
       }
     })
     for c in [
-      AsCase::{ name: "phone, account changed in Monoid", host_changes: true, is_mobile: true },
-      AsCase::{ name: "desktop, account changed in Monoid", host_changes: true, is_mobile: false },
-      AsCase::{ name: "phone, session refused and a new account given", host_changes: false, is_mobile: true },
-      AsCase::{ name: "desktop, session refused and a new account given", host_changes: false, is_mobile: false },
+      AsCase::{ name: "phone, account changed in Monoid", host_changes: true, is_mobile: true, refresh_during_sign_in: false },
+      AsCase::{ name: "desktop, account changed in Monoid", host_changes: true, is_mobile: false, refresh_during_sign_in: false },
+      AsCase::{ name: "phone, session refused and a new account given", host_changes: false, is_mobile: true, refresh_during_sign_in: false },
+      AsCase::{ name: "desktop, session refused and a new account given", host_changes: false, is_mobile: false, refresh_during_sign_in: false },
+      AsCase::{ name: "desktop, refresh during sign-in", host_changes: false, is_mobile: false, refresh_during_sign_in: true },
+      AsCase::{ name: "phone, refresh during sign-in", host_changes: false, is_mobile: true, refresh_during_sign_in: true },
     ] {
       let root = "/tmp/mlk-account-switch-" + clock_now_ms(w).to_string()
       reentry_account(w, root, url)
@@ -86,6 +89,7 @@ test "while another account is read, the page offers no second sign-in, on a pho
       exchanges.store(0)
       old_session.store(if !c.host_changes && c.is_mobile { 1 } else { 0 })
       let asked = AtomicInt::new(0)
+      let answer : Array[(link_ui::MonoidIdentityTokenResult) -> Unit] = []
       let host_sub : Mutex[String] = Mutex::new("sub_lin_1")
       let sub_now = fn() -> String {
         let mut v = ""
@@ -97,7 +101,7 @@ test "while another account is read, the page offers no second sign-in, on a pho
         embedded_in_monoid: true,
         request_monoid_identity_token: fn(_n : String, done : (link_ui::MonoidIdentityTokenResult) -> Unit) -> Unit {
           let _ = asked.fetch_add(1)
-          done(link_ui::MonoidIdentityTokenResult::Ok("idjwt-next"))
+          if c.refresh_during_sign_in { answer.push(done) } else { done(link_ui::MonoidIdentityTokenResult::Ok("idjwt-next")) }
         },
         monoid_account_sub: sub_now,
         monoid_account_label: fn() -> String { "Lin" },
@@ -156,6 +160,12 @@ test "while another account is read, the page offers no second sign-in, on a pho
           old_session.store(3)
           let _ = worker.send(link_ui::Cmd::RefreshAll)
         }
+        if c.refresh_during_sign_in {
+          // A refresh in the new generation, before the host has answered.
+          if !pump(fn() { answer.length() > 0 }) { panic(c.name + ": not asked to sign in") }
+          let _ = worker.send(link_ui::Cmd::RefreshAll)
+          (answer[0])(link_ui::MonoidIdentityTokenResult::Ok("idjwt-next"))
+        }
         if !pump(fn() { stage.load() == 1 }) { panic(c.name + ": the new account is read") }
         // (what the runtime said before that read is all on the page)
         for _ in 0..<5 {
@@ -193,4 +203,40 @@ test "while another account is read, the page offers no second sign-in, on a pho
   if wrong.length() > 0 {
     panic("another account is read: " + wrong.join("; "))
   }
+}
+
+test "a refresh after a sign-in failure can report that nobody is signed in" (w : World) {
+  let root = "/tmp/mlk-refresh-after-sign-in-" + clock_now_ms(w).to_string()
+  let _ = ensure_private_dir(w, root)
+  let stop = AtomicInt::new(0)
+  let mut failed = false
+  let mut refreshed = false
+  scope(w, fn(s : Scope) -> Unit {
+    // The test service answers the sign-in with a 503.
+    let (_, url) = cl_start_ws_server(w, s, stop, 0, 1000)
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, cl_test_host("sub_example"), root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let _ = worker.send(link_ui::Cmd::PrepareMonoidIdentityNonce)
+    let mut left = 250
+    while left > 0 && !refreshed {
+      let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+        match ev {
+          link_ui::Ev::MonoidIdentityChallenge(_, _, verifier) =>
+            { let _ = worker.send(link_ui::Cmd::ExchangeMonoidIdentityFor("test", verifier, "sub_example")) }
+          link_ui::Ev::MonoidLoginState(false, err) if err != link_ui::Notice::Nothing && !failed => {
+            failed = true
+            let _ = worker.send(link_ui::Cmd::RefreshAll)
+          }
+          link_ui::Ev::HydrateAccount(_, _, _, false, _) if failed => refreshed = true
+          _ => ()
+        }
+      })
+      if !refreshed { sleep_ms(w, 10); left -= 1 }
+    }
+    stop.store(1)
+    handle.shutdown()
+  })
+  let _ = fs::remove_all(w, root)
+  debug_assert(failed && refreshed, "a completed request cannot hold the next refresh")
 }
