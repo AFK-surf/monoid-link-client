@@ -168,8 +168,12 @@ function openSite({ site, root, mobile, w, lang, actions, back, pair, privacy, p
         header.mark();
         header.show();
         play();
-        seen.observe(example);
+        // Measure the space left by the controls. The example itself
+        // can grow during draw() to fit its last two messages.
+        seen.observe(scroller);
         seen.observe(byId("use-tabs"));
+        seen.observe(byId("chat-bar"));
+        seen.observe(byId("chat-foot"));
       } else {
         clearTimeout(timer);
         seen.disconnect();
