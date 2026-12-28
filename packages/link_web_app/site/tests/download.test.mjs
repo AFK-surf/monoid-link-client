@@ -139,7 +139,7 @@ test("only an empty home offers the app, beside sign in on desktop or pairing on
         return [a.innerText, a.getAttribute("href"), a.target, a.rel];
       })()`), [words.download, "/app", "_blank", "opener"]);
       const ids = touch ? ["home-app", "pair-start"] : ["guide", "home-app", "sign-in", "invite"];
-      assert(await read(`(() => {
+      const aligned = () => read(`(() => {
         let end = 0, middle;
         for (const id of ${JSON.stringify(ids)}) {
           const el = document.getElementById(id);
@@ -154,7 +154,17 @@ test("only an empty home offers the app, beside sign in on desktop or pairing on
           middle = y;
         }
         return true;
-      })()`), lang + " at " + width);
+      })()`);
+      assert(await aligned(), lang + " at " + width);
+      if (touch) {
+        // A slightly wider system font must not push the editor up a line.
+        const top = () => read("document.getElementById('ime').getBoundingClientRect().top");
+        const before = await top();
+        await run(`for (const el of document.querySelectorAll("#home-app, #pair-start")) el.style.letterSpacing = "0.5px"`);
+        assert(await aligned(), lang + " with wider letters");
+        assert.equal(await top(), before, lang);
+        await run(`for (const el of document.querySelectorAll("#home-app, #pair-start")) el.style.letterSpacing = ""`);
+      }
       await run(`window.followed = false;
         document.getElementById("home-app").onclick = e => { window.followed = !e.defaultPrevented; e.preventDefault(); }`);
       await tap("#home-app", null, null, touch);
