@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs monoid-link 0.1.22, the monoid.link command line, on macOS, Linux and Windows with Git Bash, or brings an older
+# Installs monoid-link 0.1.23, the monoid.link command line, on macOS, Linux and Windows with Git Bash, or brings an older
 # one up to date:
 #   curl -fsS https://monoid.link/install.sh | sh
 # With an invite to a chat, both in one command, so that your user is asked once:
@@ -9,7 +9,7 @@
 # your PATH already. No sudo, and no setting is changed. If the same program is there, nothing is downloaded.
 set -eu
 
-version=0.1.22
+version=0.1.23
 name=monoid-link
 
 sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1"; } | cut -d ' ' -f 1; }
@@ -19,16 +19,16 @@ usable() { case ":$PATH:" in *":$1:"*) ;; *) return 1 ;; esac; { [ -d "$1" ] || 
 main() {
   case "$(uname -s) $(uname -m)" in
     "Darwin arm64")
-      file=monoid-link-darwin-arm64 sum=e1f1fb92c3856e10f25f16dae999f9253402a0e5defbc0b7ce7963a5e6b148c2 ;;
+      file=monoid-link-darwin-arm64 sum=59ada3b3934a54a7170e745b9327cbc1ba50b6d89c22369d60e470687e4efe42 ;;
     "Darwin x86_64")
-      file=monoid-link-darwin-x64 sum=14b65a6d8286970a4ea5f8f71d83f6c5aa4d10c7c9aa560ac0d02785a3c150da ;;
+      file=monoid-link-darwin-x64 sum=35554c1b00ba9fca4958505090d9bbe2efbe12debb36fbccac4b3b0ae8e9bdeb ;;
     "Linux aarch64" | "Linux arm64")
-      file=monoid-link-linux-arm64 sum=f1c819d027612200aa458afd4c5fb52a55c9f1c9d457f66d010392a8b015f807 ;;
+      file=monoid-link-linux-arm64 sum=49ff8d777382d90c6dcc0ec35475726ff1c74e6326190f554b620712f58a8c64 ;;
     "Linux x86_64")
-      file=monoid-link-linux-x64 sum=7ef8050a19df0c272096d751c5706e6cf9600bcbe0f7bca314aca33aaf5e403e ;;
+      file=monoid-link-linux-x64 sum=72c6870af63e8ca4cb0309438cbedf6147f2f1000e1e6e5afc8cd695713cd363 ;;
     MINGW* | MSYS*)
       name=monoid-link.exe
-      file=monoid-link-windows-x64.exe sum=5c621695d486dfb4b2d15e3fedba97a1b277c5a448443fc83eb550362d4a4686 ;;
+      file=monoid-link-windows-x64.exe sum=a8e0c469b5a0deac7d8a1f515aecd6b9e4855e6af5760eac5b31fe8babc8557b ;;
     *) echo "monoid-link: there is no program for $(uname -s) $(uname -m)." >&2; exit 1 ;;
   esac
 
