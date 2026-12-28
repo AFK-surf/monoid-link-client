@@ -207,7 +207,7 @@ test("the chat starts on its own and uninstalled pairing functions trap", async 
   }
 });
 
-test("only a person with two devices needs the second module after the chat, to keep them in step", async t => {
+test("only a person with two devices needs the second module after the chat, to keep them in step", { timeout: 30000 }, async t => {
   const html = file("index.html").toString();
   const core = await WebAssembly.compile(file(asset(html, "link_web_app.wasm")));
   const pair = await WebAssembly.compile(file(asset(html, "link_web_pair.wasm")));
