@@ -782,7 +782,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const late = r.words?.copied && !r.links.has(id) && Date.now() - r.words.at >= 3000;
     const action = copying ? w.ai : r.words?.copied ? repeat : error ? w.tryAgain : w.ai;
     const short = inline || mobile.matches;
-    const prompt = home ? w.bring : receipt ? w.connectMine : short ? w.ai : w.copyAI;
+    const prompt = home || receipt ? w.bring : short ? w.ai : w.copyAI;
     if (home || mobile.matches) {
       ai.dataset.caption = home ? w.bring : w.ai;
       ai.dataset.again = repeat;

@@ -552,7 +552,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert.deepEqual(await speech("#invite"), width < 768
         ? ["再复制链接", "复制链接给对方"] : ["再复制一次链接", undefined]);
       assert.deepEqual(await speech("#copy-ai"), width < 768
-        ? ["复制给我的 AI", "复制指令给我的 AI"] : ["接入我的 AI", "复制指令给我的 AI"]);
+        ? ["复制给我的 AI", "复制指令给我的 AI"] : ["叫上我的 AI", "复制指令给我的 AI"]);
       if (width < 768) {
         const bounds = async () => {
           const [link, button, icon, text] = await read(`["#invite", "#copy-ai", "#copy-ai svg", "#copy-ai span"].map(s => {
