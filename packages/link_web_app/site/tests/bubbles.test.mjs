@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { browser } from "./chrome.mjs";
+import { uiBrowser } from "./chrome.mjs";
 
 test("the fill, tail and selection follow the longest line after wrapping and resizing", async t => {
-  const { open, read, frame, cdp } = await browser(t);
-  await open(390);
+  const { open, read, frame, cdp } = await uiBrowser(t);
+  await open(390, "/", 3);
   await read(`(async () => {
     const { mountMessages } = await import("/messages.mjs");
     const root = document.querySelector("#messages");
@@ -64,7 +64,7 @@ test("the fill, tail and selection follow the longest line after wrapping and re
 });
 
 test("a wide AI table keeps dates and amounts together and scrolls inside the message", async t => {
-  const { open, read, frame, cdp } = await browser(t);
+  const { open, read, frame, cdp } = await uiBrowser(t);
   await open(390);
   const body = [
     "| 账期 | 我们 | 你们 | 差 | 说明 |",
@@ -121,7 +121,7 @@ test("a wide AI table keeps dates and amounts together and scrolls inside the me
 });
 
 test("AI tables align each column as marked in both the heading and the values", async t => {
-  const { open, read } = await browser(t);
+  const { open, read } = await uiBrowser(t);
   await open(390);
   const body = [
     "| Period | State | Total | Note |",
@@ -152,7 +152,7 @@ test("AI tables align each column as marked in both the heading and the values",
 });
 
 test("a side remark points to its place even when only AI replies are in view", async t => {
-  const { open, read, frame, tap, cdp } = await browser(t);
+  const { open, read, frame, tap, cdp } = await uiBrowser(t);
   await open(1280);
   await read(`(async () => {
     const { mountMessages } = await import("/messages.mjs");
@@ -196,7 +196,7 @@ test("a side remark points to its place even when only AI replies are in view", 
 });
 
 test("a taller viewport can clamp the end before the bubbles rewrap", async t => {
-  const { open, read, frame } = await browser(t);
+  const { open, read, frame } = await uiBrowser(t);
   await open(932);
   await read(`(async () => {
     const { mountMessages } = await import("/messages.mjs");
@@ -234,7 +234,7 @@ test("a taller viewport can clamp the end before the bubbles rewrap", async t =>
 });
 
 test("holding a remark keeps the list open for touch selection but still accepts a slow mouse click", async t => {
-  const { open, read, frame, tap, cdp, key } = await browser(t);
+  const { open, read, frame, tap, cdp, key } = await uiBrowser(t);
   await open(390);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await read(`(async () => {
@@ -275,7 +275,7 @@ test("holding a remark keeps the list open for touch selection but still accepts
 });
 
 test("the invitation bubble keeps its tail when the full message opens", async t => {
-  const { open, read, tap, frame } = await browser(t);
+  const { open, read, tap, frame } = await uiBrowser(t);
   await open(320);
   await read(`(async () => {
     const { mountChat } = await import("/chat.mjs");

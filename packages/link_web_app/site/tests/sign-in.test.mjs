@@ -77,7 +77,7 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
     await emit("SignIn", "Out", "", false);
     // Include the first widths where the guide, brand icon or wider captions return.
     for (const width of [1240, 480, 466, 430, 418, 390, 386, 375, 370, 360, 354, 340, 320]) {
-      await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: width < 768, deviceScaleFactor: 3 });
+      await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: width < 768, deviceScaleFactor: 1 });
       for (const [step, flag, label] of [["Out", false, word], ["In", true, chatWords(lang).bringChats],
         ["Failed", true, chatWords(lang).tryAgain]]) {
         await emit("SignIn", step, step === "Failed" ? "Offline" : "", flag);
@@ -118,7 +118,7 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
     const { mount, run, emit, read, cdp, tap } = await chat(t);
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     await mount({ home: true, width: 320, lang });
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 1 });
     await run(`document.documentElement.lang = ${JSON.stringify(lang)}; chat.empty(); chat.ready()`);
     for (const [step, label] of [["In", chatWords(lang).bringChats], ["Out", word], ["Failed", chatWords(lang).tryAgain]]) {
       await emit("SignIn", step, step === "Failed" ? "Offline" : "", step !== "Out");
@@ -311,7 +311,7 @@ for (const sheet of ["SignIn", "Code", "Failed"]) {
     for (const [width, height, touch = true] of sizes) {
       await cdp("Emulation.setTouchEmulationEnabled", { enabled: touch });
       await mount({ home: true, width });
-      await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: touch, deviceScaleFactor: 3 });
+      await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: touch, deviceScaleFactor: 1 });
       await delayPairStyle(run);
       if (sheet === "Code") await stubEncoder(run);
       assert.equal(await read('matchMedia("(pointer: coarse)").matches'), touch);
@@ -692,7 +692,7 @@ test("a keyboard or a short viewport requires an explicit review, preserving the
   assert.deepEqual(await read("[editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection]"),
     ["unsent", 1, 4, "backward"]);
   await run("delete visualViewport.height");
-  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 3 });
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 1 });
   await run("visualViewport.dispatchEvent(new Event('resize'))");
   assert(await visible("#ring > button"));
   assert(!await visible(".pair-answers"));
@@ -872,7 +872,7 @@ test("the incoming question and the first real message stay apart in all five la
     await emit("Pair", "Rung", "003 456", false);
     await waitFor(read, "#ring .pair-answers");
     for (const width of [390, 320, 1240]) {
-      await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: width < 768, deviceScaleFactor: 3 });
+      await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: width < 768, deviceScaleFactor: 1 });
       await frame();
       assert.deepEqual(await read(`[...document.querySelectorAll("#ring > strong, #ring #pair-check strong, #ring #pair-warning, #ring button")]
         .map(n => n.textContent)`), [words.ring_computer, "003 456", words.ring_warn, words.ring_no, words.ask_yes, words.ring_quiet]);
@@ -892,7 +892,7 @@ test("the 44px Close target aligns with the first line of a wrapped pairing titl
   const { mount, resume, emit, read, cdp, tap, frame } = await chat(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await mount({ width: 320 });
-  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 3 });
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 1 });
   await emit("SignIn", "In", "", false);
   await resume();
   await emit("Pair", "Rung", "268 493", false);
@@ -1117,7 +1117,7 @@ for (const device of ["phone", "desktop"]) {
     const { mount, run, emit, read, tap, visible, commands, cdp } = await chat(t);
     const phone = device === "phone";
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: phone });
-    await mount({ home: true, width: phone ? 390 : 1240 });
+    await mount({ home: true, width: phone ? 390 : 1240, deviceScaleFactor: 3 });
     assert.equal(await read('matchMedia("(pointer: coarse)").matches'), phone);
     await run("chat.ready()");
     await stubEncoder(run);

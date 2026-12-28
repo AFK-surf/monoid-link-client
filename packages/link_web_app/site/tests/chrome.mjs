@@ -11,14 +11,20 @@ import { after } from "node:test";
 
 const source = name => readFile(new URL("../" + name, import.meta.url), "utf8");
 
-// Share one headless Chrome process per test file (Node runs each file in its
-// own process) and isolate every browser(t, serve) call in its own browser
-// context, target, and CDP session.
+// Share Chrome within one Node process. Every group gets its own browser
+// context, target, CDP session and loopback server, including concurrent tests.
 let sharedChrome = null;
+let shell;
+
+export function useHeadlessShell(executable) {
+  if (sharedChrome) throw new Error("Chrome has already started");
+  shell = executable;
+}
 
 async function startSharedChrome() {
   const profile = await mkdtemp(join(tmpdir(), "link-test-"));
-  const chrome = spawn(process.env.CHROME || "google-chrome", [
+  const chrome = spawn(shell || process.env.CHROME || "google-chrome", [
+    ...(shell ? ["--font-render-hinting=slight"] : []),
     "--headless", "--no-first-run", "--disable-background-networking", "--remote-debugging-pipe",
     "--user-data-dir=" + profile, "about:blank",
   ], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"] });
@@ -183,12 +189,24 @@ export function waitFor(read, selector) {
   })`);
 }
 
-export async function browser(t, serve) {
+// Boot and storage tests can update the page independently of the test driver.
+export function browser(t, serve) {
+  return page(t, serve, false);
+}
+
+// These pages use the real controls but no worker or persistent store.
+export function uiBrowser(t) {
+  return page(t, null, true);
+}
+
+async function page(t, serve, ui) {
   // Only the source fixtures exercise the optional private editor.
   const html = serve ? null : (await source("app.html"))
     .replace('<div id="ai-actions">', '<button id="audience" hidden></button>$&');
   async function serveSource({ url }, res) {
     res.setHeader("Content-Security-Policy", "default-src 'self'");
+    // Only successful, static UI assets can be reused. Each navigation,
+    // error response and startup download still goes through its server.
     if (url === "/") {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">' +
@@ -200,13 +218,17 @@ export async function browser(t, serve) {
         .replace("<!-- composer -->", () => html));
     } else if (url === "/chat.css") {
       res.setHeader("Content-Type", "text/css");
+      if (ui) res.setHeader("Cache-Control", "private, max-age=3600");
       res.end(await source("chat.css") + await source("tests/audience.css"));
     } else if (url === "/web/store_core.mjs") {
       res.setHeader("Content-Type", "text/javascript");
       res.end(await source("../web/store_core.mjs"));
     } else if (/^\/[a-z\d-]+\.(css|mjs)$/.test(url)) {
       res.setHeader("Content-Type", url.endsWith("css") ? "text/css" : "text/javascript");
-      res.end(await source(url.slice(1)).catch(() => { res.statusCode = 404; }));
+      const content = await source(url.slice(1)).catch(() => null);
+      if (content === null) return res.writeHead(404).end();
+      if (ui) res.setHeader("Cache-Control", "private, max-age=3600");
+      res.end(content);
     } else {
       res.writeHead(404).end();
     }
@@ -246,15 +268,17 @@ export async function browser(t, serve) {
     }
     assert.deepEqual(errors, []);
   });
-  await cdp("Runtime.enable");
-  await cdp("Page.enable");
+  await Promise.all([cdp("Runtime.enable"), cdp("Page.enable")]);
+  // Match Linux Chrome's generic fixed-width font in Headless Shell.
+  if (shell) await cdp("Page.setFontFamilies", { fontFamilies: { fixed: "monospace" } });
 
   async function read(expression) {
     const out = await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
     if (out.exceptionDetails) throw new Error(out.exceptionDetails.exception?.description || out.exceptionDetails.text);
     return out.result.value;
   }
-  const frame = () => read("new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(() => ok())))");
+  const frame = (update = "") => read(update +
+    "\n;new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(() => ok())))");
   async function navigation(method) {
     try {
       await once(events, method, { signal: AbortSignal.timeout(5000) });
@@ -262,18 +286,22 @@ export async function browser(t, serve) {
       throw new Error("Timed out waiting for " + method, { cause: error });
     }
   }
-  async function open(width, path = "/") {
+  let opened = false;
+  async function open(width, path = "/", deviceScaleFactor = 1) {
     // A resized previous page can push a mobile history entry while the
-    // next navigation is in flight. Leave it before changing the viewport.
-    const left = navigation("Page.loadEventFired");
-    await cdp("Page.navigate", { url: "about:blank" });
-    await left;
+    // next navigation is in flight. A new target is already on about:blank.
+    if (opened) {
+      const left = navigation("Page.loadEventFired");
+      await cdp("Page.navigate", { url: "about:blank" });
+      await left;
+    }
+    opened = true;
     const mobile = width < 768;
-    await cdp("Emulation.setDeviceMetricsOverride", { width, height: mobile ? 844 : 820, mobile, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height: mobile ? 844 : 820, mobile, deviceScaleFactor });
     const loaded = navigation("Page.loadEventFired");
     await cdp("Page.navigate", { url: origin + path });
     await loaded;
-    await frame();
+    if (!ui) await frame();
   }
   async function back() {
     const { currentIndex, entries } = await cdp("Page.getNavigationHistory");
@@ -283,7 +311,15 @@ export async function browser(t, serve) {
     await frame();
   }
   async function pressAndRelease(selector, whilePressed, rightInset, touch) {
+    // A key can send a command before the corresponding row is painted.
     await frame();
+    // On desktop the editor moves up and widens when a chat opens. Measure
+    // its controls after both transitions so the press lands where we aimed.
+    if (ui && ["#ime", "#send", "#audience"].includes(selector)) {
+      await read(`Promise.all(document.querySelector("#chat-foot").getAnimations({ subtree: true })
+        .filter(a => a.transitionProperty === "width" || a.transitionProperty === "padding-bottom")
+        .map(a => a.finished)).then(() => true)`);
+    }
     const hit = await read(`(() => {
       const node = document.querySelector(${JSON.stringify(selector)});
       if (!node || node.disabled) return null;

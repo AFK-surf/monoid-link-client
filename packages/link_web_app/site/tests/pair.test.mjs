@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chatWords } from "../chat-words.mjs";
-import { browser } from "./chrome.mjs";
+import { uiBrowser } from "./chrome.mjs";
 
 // Run in the existing chat shell. Only the command and QR callbacks are fakes.
 async function mount() {
@@ -39,7 +39,7 @@ async function mount() {
 }
 
 test("all six pairing digits fit the sheet with enlarged text", async t => {
-  const { open, read, cdp } = await browser(t);
+  const { open, read, cdp } = await uiBrowser(t);
   await cdp("Page.setFontSizes", { fontSizes: { standard: 32 } });
   for (const width of [320, 1280]) {
     await open(width);
@@ -58,7 +58,7 @@ test("all six pairing digits fit the sheet with enlarged text", async t => {
 });
 
 test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
-  const { open, read, tap, key, cdp, frame } = await browser(t);
+  const { open, read, tap, key, cdp, frame } = await uiBrowser(t);
   await open(1280);
   await read(`(${mount})()`);
   const paint = (...args) => read(`paint(...${JSON.stringify(args)})`);
@@ -163,7 +163,7 @@ test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
   });
 
   await t.test("five languages fit the narrow sheet in both themes", async () => {
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 1 });
     for (const value of ["light", "dark"]) {
       await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
       await frame();
@@ -185,7 +185,7 @@ test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
   });
 
   await t.test("the code and answers fit a short landscape screen", async () => {
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 568, height: 320, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 568, height: 320, mobile: true, deviceScaleFactor: 1 });
     await frame();
     for (const [lang, where] of [
       ["zh", "都点「是」"], ["zh-TW", "都點「是」"], ["en", "Say yes on both."],
@@ -207,12 +207,12 @@ test("pairing in the native chat dialog", { timeout: 30000 }, async t => {
 });
 
 test("tapping Close while connecting never answers the next pairing question", async t => {
-  const { open, read, tap, key, cdp, frame } = await browser(t);
+  const { open, read, tap, key, cdp, frame } = await uiBrowser(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await open(390);
   await read(`(${mount})()`);
   for (const [width, height] of [[320, 568], [390, 844], [568, 320]]) {
-    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 1 });
     await read('sent.length = 0; paint("Joining")');
     await frame();
     const [left, x, y] = await read(`(() => {
@@ -258,7 +258,7 @@ async function chatPage(phone, assets, loadPair, lang = "zh", privateComposer = 
 }
 
 test("phone instructions fit in both themes without any pairing download", { timeout: 30000 }, async t => {
-  const { open, read, cdp, frame } = await browser(t);
+  const { open, read, cdp, frame } = await uiBrowser(t);
   const fits = () => read("sheet.open && sheet.scrollHeight <= sheet.clientHeight && sheet.scrollWidth <= sheet.clientWidth");
   for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
     await open(320);
@@ -281,7 +281,7 @@ test("phone instructions fit in both themes without any pairing download", { tim
     for (const value of ["light", "dark"]) {
       await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
       for (const [width, height] of [[320, 568], [568, 320]]) {
-        await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
+        await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 1 });
         await frame();
         assert(await fits(), lang + " " + value + " " + width);
       }
@@ -299,7 +299,7 @@ test("phone instructions fit in both themes without any pairing download", { tim
 });
 
 test("a finger held on Yes cannot accept a replacement pairing code", async t => {
-  const { open, read, tap, cdp, frame } = await browser(t);
+  const { open, read, tap, cdp, frame } = await uiBrowser(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await open(320);
   await read(`(${chatPage})(true)`);
@@ -336,7 +336,7 @@ async function cancelRefresh(read, tap) {
 }
 
 test("a missing pairing file keeps the draft and selection without a destructive refresh", { timeout: 30000 }, async t => {
-  const { open, read, tap, type } = await browser(t);
+  const { open, read, tap, type } = await uiBrowser(t);
   for (const assets of [{ pair: "gone.mjs" }, { pairCss: "gone.css" }, { qr: "gone.wasm" }]) {
     await open(1280);
     await read(`(${chatPage})(false, ${JSON.stringify(assets)})`);
@@ -351,7 +351,7 @@ test("a missing pairing file keeps the draft and selection without a destructive
 });
 
 test("the refresh warning also covers a draft for a cancelled invitation", async t => {
-  const { open, read, tap, type, key } = await browser(t);
+  const { open, read, tap, type, key } = await uiBrowser(t);
   await open(1280);
   await read(`(${chatPage})(false, { pair: "gone.mjs" })`);
   await read('say("Pair", "Off"); chat.ready()');
@@ -369,7 +369,7 @@ test("the refresh warning also covers a draft for a cancelled invitation", async
 });
 
 test("closing or replacing a pending download sends no pairing commands", async t => {
-  const { open, read, tap, frame } = await browser(t);
+  const { open, read, tap, frame } = await uiBrowser(t);
   await open(1280);
   await read(`window.loading = Promise.withResolvers(); (${chatPage})(false, {}, () => loading.promise)`);
   await read('say("Pair", "Off"); chat.ready()');
@@ -383,7 +383,7 @@ test("closing or replacing a pending download sends no pairing commands", async 
 });
 
 test("removal cancels a download's intent and only a fresh scan dismisses the notice", async t => {
-  const { open, read, frame } = await browser(t);
+  const { open, read, frame } = await uiBrowser(t);
   await open(390);
   await read(`window.loading = Promise.withResolvers(); (${chatPage})(true, {}, () => loading.promise)`);
   await read('say("Pair", "Off"); chat.ready(true); void chat.beginPair({ t: "PairScan", a: ["first"] })');
@@ -398,7 +398,7 @@ test("removal cancels a download's intent and only a fresh scan dismisses the no
 });
 
 test("only the current scan enters pairing after its code is available", async t => {
-  const { open, read, frame } = await browser(t);
+  const { open, read, frame } = await uiBrowser(t);
   await open(390);
   await read(`window.loading = Promise.withResolvers(); (${chatPage})(true, {}, () => loading.promise)`);
   await read('say("Pair", "Off"); chat.ready(true)');
@@ -414,13 +414,14 @@ test("only the current scan enters pairing after its code is available", async t
 });
 
 test("a missing pairing core protects a private draft when the shared editor is empty", async t => {
-  const { open, read, tap, type, frame } = await browser(t);
+  const { open, read, tap, type, frame } = await uiBrowser(t);
   await open(1280);
   await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); }, "zh", true)`);
   await read(`say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready();
     say("TakesAsides", "a", ["L"]);
     say("HydrateLink", {channel_id: "a", link_id: "L", owner_is_me: true,
       state: "Connected", agent_label: "Claude", label: "我的 AI"});`);
+  await frame(); // The new recipient becomes selectable in the next draw.
   await tap("#audience");
   await tap("#ime");
   await type("A private draft");
@@ -443,7 +444,7 @@ test("a missing pairing core protects a private draft when the shared editor is 
 });
 
 test("a missing pairing core cannot replace the page while an outgoing message is pending", async t => {
-  const { open, read, tap, type, frame } = await browser(t);
+  const { open, read, tap, type, frame } = await uiBrowser(t);
   await open(1280);
   await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); })`);
   await read('say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
@@ -461,7 +462,7 @@ test("a missing pairing core cannot replace the page while an outgoing message i
 });
 
 test("idle preparation skips data savers and scanners, and a failed download can be retried", { timeout: 30000 }, async t => {
-  const { open, read } = await browser(t);
+  const { open, read } = await uiBrowser(t);
   for (const [saving, scanning] of [[true, false], [false, true], [false, false]]) {
     await open(1280);
     await read(`(${chatPage})(false)`);
@@ -492,7 +493,7 @@ test("idle preparation skips data savers and scanners, and a failed download can
 });
 
 test("opening a device code does not require a menu action", { timeout: 30000 }, async t => {
-  const { open, read, tap, frame } = await browser(t);
+  const { open, read, tap, frame } = await uiBrowser(t);
   await open(1280);
   await read(`(${chatPage})(false)`);
   await read(`
@@ -532,11 +533,11 @@ test("opening a device code does not require a menu action", { timeout: 30000 },
 });
 
 test("touch opens the profile without starting to edit the name", async t => {
-  const { open, read, tap, cdp, type, frame } = await browser(t);
+  const { open, read, tap, cdp, type, frame } = await uiBrowser(t);
   const touch = selector => tap(selector, null, null, true);
   for (const [width, height] of [[320, 568], [568, 320], [844, 390]]) {
     await open(width);
-    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 1 });
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     await read(`(${chatPage})(true)`);
     await read('say("Pair", "Off"); chat.ready()');
@@ -562,7 +563,7 @@ test("touch opens the profile without starting to edit the name", async t => {
 });
 
 test("chat controls and device pairing events share one modal", { timeout: 30000 }, async t => {
-  const { open, read, tap, key, frame, back, cdp } = await browser(t);
+  const { open, read, tap, key, frame, back, cdp } = await uiBrowser(t);
   const run = async script => { await read(script); await frame(); };
   const emit = (...a) => run('say("Pair", ...' + JSON.stringify(a) + ')');
   const sent = () => read('sent.filter(c => c.t.startsWith("Pair")).map(c => [c.t, ...c.a].join(" "))');
@@ -701,7 +702,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   await back();
   assert(await active());
   assert(!await read('sheet.querySelector("progress")'));
-  await cdp("Emulation.setDeviceMetricsOverride", { width: 844, height: 390, mobile: true, deviceScaleFactor: 3 });
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 844, height: 390, mobile: true, deviceScaleFactor: 1 });
   await frame();
   await back();
   assert(await active());

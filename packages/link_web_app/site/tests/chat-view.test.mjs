@@ -174,7 +174,7 @@ test("live arrivals follow the bottom through editor and viewport changes until 
   });
   for (const width of [1280, 390]) {
     const mobile = width === 390;
-    const resize = height => cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile, deviceScaleFactor: 3 });
+    const resize = height => cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile, deviceScaleFactor: 1 });
     await mount({ width });
     await emit("HydrateChannel", channel("old"));
     await run(`
@@ -598,7 +598,7 @@ test("a short phone at double text size keeps the first message and the editor i
   const { read, run, mount, type, enter, commands, deliverFirst, emit, frame, cdp } = await chat(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await mount({ width: 320, lang: "en" });
-  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 3 });
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 1 });
   await run('document.documentElement.style.fontSize = "32px"; chat.ready()');
   await emit("Pair", "Off");
   await type("At 3?");
@@ -697,7 +697,7 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
   await t.test("the first sentence sits just above the next step and stays put as the other person joins", async () => {
     for (const [width, height] of [[390, 844], [1280, 820], [1920, 1080]]) {
       await firstMessage(width, "zh");
-      await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 3 });
+      await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 1 });
       await frame();
       const gap = await read(`(() => {
         const box = s => document.querySelector(s).getBoundingClientRect();
@@ -790,7 +790,7 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
     assert.deepEqual(await read("[document.querySelector('#compose').getBoundingClientRect().height, " +
       "getComputedStyle(document.querySelector('#compose')).borderRadius]"), [174, "20px"]);
     await firstMessage(1000);
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 1000, height: 540, mobile: false, deviceScaleFactor: 3 });
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 1000, height: 540, mobile: false, deviceScaleFactor: 1 });
     await frame();
     const short = await join();
     assert(short.every(r => r.bottom === 536 && r.x === short[0].x && r.y === short[0].y));

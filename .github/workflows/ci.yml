@@ -172,6 +172,17 @@ jobs:
       - name: Check packages
         run: pionc check --locked
 
+      # Native tests don't need the web tools or their build. Join both
+      # suites in the Chrome step, including failures from either process.
+      - name: Start pionc test in background
+        id: start-pion-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/pion-test.pid" "$RUNNER_TEMP/pion-test.status" "$RUNNER_TEMP/pion-test.log"
+          setsid env -u GITHUB_ENV -u GITHUB_OUTPUT bash -c 'rc=0; pionc test --locked || rc=$?; echo "$rc" > "$1/pion-test.status"' _ "$RUNNER_TEMP" > "$RUNNER_TEMP/pion-test.log" 2>&1 < /dev/null &
+          echo "$!" > "$RUNNER_TEMP/pion-test.pid"
+
       - name: Fetch the pinned Binaryen tools and esbuild
         shell: bash
         run: |
@@ -188,21 +199,38 @@ jobs:
           fetch_tool https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-0.25.12.tgz \
             f7efc127658a108dcda9d4210b01804ee8f5d6b3acbd6d63f20aa51d3b50bd5f package/bin/esbuild
 
+      # Drive the source fixtures with the pinned shell. The release runs
+      # separately with the runner's installed Chrome.
+      - name: Fetch Chrome Headless Shell for the source tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=159.0.8154.112
+          cd "$RUNNER_TEMP/web-tools"
+          curl -fsSL --retry 2 --connect-timeout 10 --max-time 60 -o shell.zip \
+            "https://storage.googleapis.com/chrome-for-testing-public/$version/linux64/chrome-headless-shell-linux64.zip"
+          # Install in a root-owned directory so the AppArmor rule names
+          # only the pinned executable, never a path writable by a test.
+          sudo install -D -m 0644 shell.zip /opt/link-web-ci/shell.zip
+          cd /opt/link-web-ci
+          echo "698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802  shell.zip" | sha256sum -c
+          sudo unzip -q shell.zip
+          # Let the shell create its Linux sandbox on Ubuntu, as installed Chrome does.
+          # https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md
+          sudo apparmor_parser --add <<'PROFILE'
+          abi <abi/4.0>,
+          profile link-ci-shell /opt/link-web-ci/chrome-headless-shell-linux64/chrome-headless-shell flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          ./chrome-headless-shell-linux64/chrome-headless-shell --version
+
       - name: Build the standalone web page
         run: |
           node packages/link_web_app/build-dist.mjs --skip-cli \
             --wasm-opt "$RUNNER_TEMP/web-tools/binaryen-version_134.a/bin/wasm-opt" \
             --esbuild "$RUNNER_TEMP/web-tools/package/bin/esbuild" \
             --out "$RUNNER_TEMP/dist"
-
-      - name: Start pionc test in background
-        id: start-pion-test
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f "$RUNNER_TEMP/pion-test.pid" "$RUNNER_TEMP/pion-test.status" "$RUNNER_TEMP/pion-test.log"
-          setsid env -u GITHUB_ENV -u GITHUB_OUTPUT bash -c 'rc=0; pionc test --locked || rc=$?; echo "$rc" > "$1/pion-test.status"' _ "$RUNNER_TEMP" > "$RUNNER_TEMP/pion-test.log" 2>&1 < /dev/null &
-          echo "$!" > "$RUNNER_TEMP/pion-test.pid"
 
       - name: Check missing CJK fonts package
         id: apt-fonts
@@ -241,11 +269,12 @@ jobs:
         shell: bash
         env:
           LINK_WEB_DIST: ${{ runner.temp }}/dist
+          LINK_UI_CHROME: /opt/link-web-ci/chrome-headless-shell-linux64/chrome-headless-shell
         run: |
           set -uo pipefail
           google-chrome --version
           chrome_rc=0
-          node --test --test-concurrency=3 packages/link_web_app/site/tests/*.test.mjs packages/link_web_app/tests/entry.mjs || chrome_rc=$?
+          node --test --test-timeout=60000 --test-concurrency=2 packages/link_web_app/tests/browser.mjs packages/link_web_app/tests/entry.mjs || chrome_rc=$?
 
           pion_rc=1
           if [[ -f "$RUNNER_TEMP/pion-test.pid" ]]; then

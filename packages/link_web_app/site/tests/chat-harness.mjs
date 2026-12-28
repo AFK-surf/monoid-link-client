@@ -1,7 +1,7 @@
 // Shared browser chat harness for packages/link_web_app/site/tests/chat-*.test.mjs.
 // Node 24 and Chrome. Set CHROME to the browser executable if needed.
 import assert from "node:assert/strict";
-import { browser } from "./chrome.mjs";
+import { uiBrowser } from "./chrome.mjs";
 
 export const myAI = { channel_id: "old", link_id: "L", owner_is_me: true,
   state: "Connected", agent_label: "Claude", label: "我的 AI", call_back: "return" };
@@ -15,9 +15,9 @@ export function channel(channel_id, peer_user_id = "") {
   };
 }
 
-// Each group starts with a clean browser profile and has its own time limit.
+// Each group has a fresh tab, loopback server and time limit.
 export async function chat(t, { privateComposer } = {}) {
-  const { open, back, read, frame, tap, key, type, cdp } = await browser(t);
+  const { open, back, read, frame, tap, key, type, cdp } = await uiBrowser(t);
   const enter = () => key("Enter", 13);
   const network = offline => cdp("Network.emulateNetworkConditions", {
     offline, downloadThroughput: -1, uploadThroughput: -1, latency: 0,
@@ -28,7 +28,10 @@ export async function chat(t, { privateComposer } = {}) {
     await read(expression);
     await frame();
   }
-  const event = e => run("chat.receive(" + JSON.stringify(e) + ")");
+  // Deliver one snapshot in order, then wait for its paint. Keep separate
+  // turns wherever a test reads the page or inspects an outgoing command.
+  const receive = (...events) => `for (const e of ${JSON.stringify(events)}) chat.receive(e);`;
+  const event = (...events) => frame(receive(...events));
   const emit = (t, ...a) => event({ t, a });
   const say = (seq, position, agent = false) => event({
     t: "HydrateMessage", previous: -1, position,
@@ -36,13 +39,20 @@ export async function chat(t, { privateComposer } = {}) {
       shown_body: agent ? "reply" : "same", author: agent ? "Maya 的 AI" : "Maya",
       mine: false, agent, sent_at_ms: "500" }],
   });
-  async function mount({ width = 1280, joining = false, before = "", lang = "zh", safari = false, home = false,
-    assets = {} } = {}) {
-    await open(width, home ? "/index.html" : "/");
-    if (before) await type(before);
+  async function mount({
+    width = 1280, joining = false, before = "", lang = "zh", safari = false, home = false,
+    deviceScaleFactor, assets = {},
+  } = {}) {
+    await open(width, home ? "/index.html" : "/", deviceScaleFactor);
+    // Wait for the browser to autofocus the editor before typing into the
+    // unmounted page. Otherwise the first action will wait for paint.
+    if (before) {
+      await frame();
+      await type(before);
+    }
     // Only the Pion and clipboard ports are replaced. Load the real HTML,
     // controllers and message list, including their event handlers.
-    await run(`(async () => {
+    await read(`(async () => {
       const { mountChat } = await import("/chat.mjs");
       window.sent = [];
       window.copied = [];
@@ -65,14 +75,17 @@ export async function chat(t, { privateComposer } = {}) {
     })()`);
   }
 
-  async function resume() {
-    await emit("HydrateChannel", channel("old", "peer"));
-    await emit("GoOnWith", "old");
-    await run("chat.ready()");
+  function resume(room = channel("old", "peer")) {
+    return frame(receive(
+      { t: "HydrateChannel", a: [room] },
+      { t: "GoOnWith", a: [room.channel_id] },
+    ) + "chat.ready()");
   }
-  async function made(id, request) {
-    await emit("HydrateChannel", channel(id));
-    await emit("LinkReadyFor", request, id);
+  function made(id, request) {
+    return event(
+      { t: "HydrateChannel", a: [channel(id)] },
+      { t: "LinkReadyFor", a: [request, id] },
+    );
   }
   // The server has the words for my AI by now.
   async function known(channel_id, link_id = "L") {
@@ -82,11 +95,13 @@ export async function chat(t, { privateComposer } = {}) {
     await made("old", request);
     const [[channel_id, id, body]] = await commands("SendMessage");
     assert.deepEqual([channel_id, body], ["old", expected]);
-    await event({ t: "HydrateMessage", previous: -1, position: 0, a: [{
-      channel_id, seq: "1", row: "0", note: { t: "Said", a: [] },
-      shown_body: body, author: "Lin", mine: true, agent: false, sent_at_ms: "500",
-    }] });
-    await emit("MessageSendResult", id, channel_id, true, false, "");
+    await event(
+      { t: "HydrateMessage", previous: -1, position: 0, a: [{
+        channel_id, seq: "1", row: "0", note: { t: "Said", a: [] },
+        shown_body: body, author: "Lin", mine: true, agent: false, sent_at_ms: "500",
+      }] },
+      { t: "MessageSendResult", a: [id, channel_id, true, false, ""] },
+    );
   }
 
   async function speech(selector, role = "button") {
@@ -125,7 +140,7 @@ export async function chat(t, { privateComposer } = {}) {
 
 export async function copyChat(t) {
   const page = await chat(t);
-  const { open, run, read, emit } = page;
+  const { open, run, read, resume } = page;
   const copied = "已复制，等你的 AI 进来…", refused = "没复制成，先别贴，再点一次";
   const hint = () => read('document.querySelector("#ai-hint").textContent');
   const note = () => read('document.querySelector("#chat-note").textContent');
@@ -133,7 +148,7 @@ export async function copyChat(t) {
 
   async function mount(ready = true, width = 1280, lang = "zh") {
     await open(width, "/index.html");
-    await run(`(async () => {
+    await read(`(async () => {
       const { mountChat } = await import("/chat.mjs");
       const { clipboard } = await import("/clipboard.mjs");
       const { shellWords } = await import("/shell-words.mjs");
@@ -175,10 +190,7 @@ export async function copyChat(t) {
         ...clipboard(shellWords[lang].clipboard),
       });
     })()`);
-    if (!ready) return;
-    await emit("HydrateChannel", channel("first-chat"));
-    await emit("GoOnWith", "first-chat");
-    await run("chat.ready()");
+    if (ready) await resume(channel("first-chat"));
   }
 
   return { ...page, mount, copied, refused, hint, note, wait };
