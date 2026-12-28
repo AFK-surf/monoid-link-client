@@ -52,6 +52,12 @@ const SHOWN_AT = new Map([
 ]);
 // Where signing in for the app ends. The phone opens the app there. Its browser shows a page where it does not.
 const SIGNED_IN = "/app/signed-in";
+const SIGNED_IN_HEADERS = [
+  // A browser keeps a page under its whole address, and what signing in gave stands in this one.
+  ["Cache-Control", "no-store, no-transform"],
+  // (that file has no ending that says what it is)
+  ["Content-Type", "text/html; charset=utf-8"],
+] as const;
 
 function contentTypeForAsset(pathname: string): string | null {
   if (pathname.endsWith(".wasm")) return "application/wasm";
@@ -277,15 +283,13 @@ export default {
     const isHtml =
       at === "/" ||
       at === "/join" ||
-      at === SIGNED_IN ||
       pathname.endsWith(".html") ||
       (assetResp.headers.get("content-type") || "").toLowerCase().includes("text/html");
     // `no-transform`: Cloudflare puts its analytics script into the pages of a zone otherwise. The policy above keeps it
     // from running, but the page is to have nothing in it that was not built.
     return withSecurityHeaders(
       assetResp,
-      // (that file has no ending that says what it is)
-      at === SIGNED_IN ? [...PAGE_HEADERS, ["Content-Type", "text/html; charset=utf-8"]] : isHtml ? PAGE_HEADERS : undefined,
+      at === SIGNED_IN ? SIGNED_IN_HEADERS : isHtml ? PAGE_HEADERS : undefined,
     );
   },
 };
