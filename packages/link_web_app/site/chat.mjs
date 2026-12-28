@@ -1900,10 +1900,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function receive({ t, a, previous, position, clear_text, retry_force, can_force, ask_again }) {
     if (state.locked) return;
     const [x, y, z, last] = a;
-    // The device replays local-only chats after removal. Don't let an old
-    // selection, notification or pairing prompt cover the notice.
+    // Keep old prompts off the removal notice. A new request for the
+    // chats kept here can arrive as soon as the device replays them.
     if (state.removed && (t === "StatusNotice" || t === "GoOnWith" ||
-        (t === "Pair" && x !== "Off"))) return;
+        (t === "Pair" && x !== "Off" && x !== "Rung"))) return;
     switch (t) {
       case "RemovedHere": cleared(true, x); return;
       case "SignIn": {
