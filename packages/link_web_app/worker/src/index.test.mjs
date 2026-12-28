@@ -12,6 +12,9 @@ const site = new Map([
   [FILE, [null, "\x7fELF"]],
   ["/install.sh", ["application/x-sh", "#!/bin/sh\n"]],
   ["/install.ps1", [null, "$version = ''\n"]],
+  ["/assetlinks.json", ["application/json", readFileSync(new URL("../../web/assetlinks.json", import.meta.url), "utf8")]],
+  // (a file with no ending: the host of the files does not know what it is)
+  ["/app/signed-in", ["application/octet-stream", "<!doctype html><title>signed in</title>"]],
 ]);
 
 function ask(pathname, init, cf) {
@@ -19,8 +22,8 @@ function ask(pathname, init, cf) {
   const env = {
     ASSETS: {
       fetch: async (req) => {
-        const { pathname: p } = new URL(req.url);
-        asked.assets.push(p);
+        const { pathname: p, search } = new URL(req.url);
+        asked.assets.push(p + search);
         const found = site.get(p);
         if (!found) return new Response("", { status: 404 });
         const headers = found[0] ? { "Content-Type": found[0] } : {};
@@ -218,6 +221,34 @@ test("a code for another device opens the front page, and only its own line goes
     assert.deepEqual(asked, { assets: [], server: [] }, q);
   }
   assert.equal((await ask(`/v2/ws?kind=session&room_id=${room}&role=app`, { method: "POST" })).resp.status, 404);
+});
+
+test("a phone is told at once which app may open the links, and that is our own", async () => {
+  const { resp, asked } = await ask("/.well-known/assetlinks.json");
+  assert.equal(resp.status, 200);
+  assert.equal(resp.headers.get("content-type"), "application/json");
+  assert.deepEqual(asked, { assets: ["/assetlinks.json"], server: [] });
+  const says = await resp.json();
+  assert.equal(says.length, 1);
+  assert.deepEqual(says[0].relation, ["delegate_permission/common.handle_all_urls"]);
+  const { namespace, package_name, sha256_cert_fingerprints: certs } = says[0].target;
+  assert.deepEqual([namespace, package_name, certs.length], ["android_app", "surf.afk.monoidlink", 1]);
+  assert.match(certs[0], /^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/);
+  assert.equal((await ask("/.well-known/other.json")).resp.status, 404);
+});
+
+test("where signing in for the app ends there is a page, and what stands in its address goes no further", async () => {
+  const { resp, asked } = await ask("/app/signed-in?code=c0de&state=5tate");
+  assert.equal(resp.status, 200);
+  assert.equal(await resp.text(), "<!doctype html><title>signed in</title>");
+  assert.equal(resp.headers.get("content-type"), "text/html; charset=utf-8");
+  const front = (await ask("/")).resp.headers;
+  for (const h of ["cache-control", "content-security-policy", "referrer-policy", "x-frame-options", "x-content-type-options"]) {
+    assert(resp.headers.has(h), h);
+    assert.equal(resp.headers.get(h), front.get(h), h);
+  }
+  assert.deepEqual(asked, { assets: ["/app/signed-in"], server: [] });
+  for (const p of ["/app", "/app/", "/app/signed-in/", "/app/signed-in.html"]) assert.equal((await ask(p)).resp.status, 404, p);
 });
 
 test("the server is asked for its own paths only, and is told who asks by nobody but us", async () => {

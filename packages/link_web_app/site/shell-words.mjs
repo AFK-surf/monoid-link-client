@@ -24,6 +24,9 @@ export const shellWords = {
     clearFailBody: "没清干净。关掉 monoid.link 的其他标签页，再试一次。",
     tabLockTitle: "聊天在另一个标签页里开着",
     tabTake: "在这里继续",
+    signedIn: "回到 App 完成登录",
+    notSignedIn: "没能登录",
+    openApp: "打开 App",
     clipboard: {
       copyRegionLabel: "手动复制",
       copyInputLabel: "待复制内容",
@@ -56,6 +59,9 @@ export const shellWords = {
     clearFailBody: "沒清乾淨。關掉 monoid.link 的其他分頁，再試一次。",
     tabLockTitle: "聊天在另一個分頁裡開著",
     tabTake: "在這裡繼續",
+    signedIn: "回到 App 完成登入",
+    notSignedIn: "沒能登入",
+    openApp: "開啟 App",
     clipboard: {
       copyRegionLabel: "手動複製",
       copyInputLabel: "待複製內容",
@@ -88,6 +94,9 @@ export const shellWords = {
     clearFailBody: "Couldn't clear everything. Close other monoid.link tabs and try again.",
     tabLockTitle: "Chat is open in another tab",
     tabTake: "Continue here",
+    signedIn: "Finish signing in",
+    notSignedIn: "Couldn't sign in",
+    openApp: "Back to the app",
     clipboard: {
       copyRegionLabel: "Copy manually",
       copyInputLabel: "Text to copy",
@@ -120,6 +129,9 @@ export const shellWords = {
     clearFailBody: "消去できませんでした。monoid.link のほかのタブを閉じてから、もう一度試してください。",
     tabLockTitle: "チャットは別のタブで開いています",
     tabTake: "ここで続ける",
+    signedIn: "アプリでログインを続けてください",
+    notSignedIn: "ログインできませんでした",
+    openApp: "アプリを開く",
     clipboard: {
       copyRegionLabel: "手動コピー",
       copyInputLabel: "コピーする内容",
@@ -152,6 +164,9 @@ export const shellWords = {
     clearFailBody: "다 지우지 못했습니다. monoid.link의 다른 탭을 닫고 다시 시도해 주세요.",
     tabLockTitle: "다른 탭에서 대화가 열려 있습니다",
     tabTake: "여기서 계속하기",
+    signedIn: "앱에서 로그인을 마치세요",
+    notSignedIn: "로그인하지 못했습니다",
+    openApp: "앱 열기",
     clipboard: {
       copyRegionLabel: "직접 복사",
       copyInputLabel: "복사할 내용",
