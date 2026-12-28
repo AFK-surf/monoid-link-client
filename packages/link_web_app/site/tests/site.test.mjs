@@ -70,6 +70,32 @@ test("in an embedded browser the app address is on top of the current sheet, wit
   }
 });
 
+test("each control of the site has room for a finger", async t => {
+  const { cdp, mount, read, run } = await chat(t);
+  await cdp("Network.setUserAgentOverride", { userAgent: android, platform: "Linux armv8l" });
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
+  for (const width of [320, 390]) {
+    await mount({ home: true, width, lang: "en", assets });
+    await run("chat.empty(); chat.ready()");
+    const [count, small] = await read(`(() => {
+      const small = [];
+      let count = 0;
+      for (const node of document.querySelectorAll("#site-bar :is(a, button), #hero button, #app :is(a, button), #site :is(a, button)")) {
+        if (!node.checkVisibility()) continue;
+        count++;
+        node.scrollIntoView({ block: "center" });
+        const { x, y, width, height } = node.getBoundingClientRect();
+        const reaches = [-21, 21].every(from => node.contains(document.elementFromPoint(x + width / 2, y + height / 2 + from)));
+        if (!reaches) small.push(node.id || node.innerText);
+      }
+      return [count, small];
+    })()`);
+    assert(count >= 15, String(count));
+    assert.deepEqual(small, [], String(width));
+  }
+});
+
 test("back from the site to the same words, reading position and draft, even with a new arrival", async t => {
   const { cdp, mount, resume, emit, run, read, tap, frame, type, visible } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
