@@ -1,0 +1,156 @@
+// Local to one presentation of the picker. A different account, signed
+// roster or set of choices must never inherit a half-finished confirmation.
+import "desktop_tokens"
+import "desktop_ui"
+import "link_model" as model
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+enum ComputerPage {
+  Each
+  Text
+  Pick
+  Confirm(ComputerTarget)
+}
+
+#derive(Eq)
+struct TerminalRoster {
+  epoch : Int64
+  people : ImmArray[(String, Bool, Bool)]
+}
+
+// The position identifies the owner. A person's display name can change
+// without changing their identity, membership or side of the chat.
+fn terminal_roster(ch : model::ChannelRecoverability) -> TerminalRoster {
+  let people : Array[(String, Bool, Bool)] = []
+  for p in ch.people { people.push((p.user_id, p.here, p.me)) }
+  TerminalRoster::{ epoch: ch.current_epoch, people: people.to_imm() }
+}
+
+fn TerminalRoster::same_people(self : TerminalRoster, people : ImmArray[model::ChatPerson]) -> Bool {
+  if people.length() != self.people.length() { return false }
+  for i, person in people {
+    if self.people[i] != (person.user_id, person.here, person.me) { return false }
+  }
+  true
+}
+
+/// A room and its links can arrive in either order. Only a held redraw
+/// can still be missing a row or the initial HydrateChannel's people.
+fn TerminalRoster::current(self : TerminalRoster, cur : model::UiSnapshot, room : String, target : ComputerTarget,
+  connected : Bool, rebuilding : Bool) -> Bool {
+  let channel = model::find_channel(cur, room)
+  if channel is Some(ch) {
+    if ch.current_epoch != self.epoch { return false }
+    if (!rebuilding || ch.people.length() > 0) && !self.same_people(ch.people) { return false }
+  } else if !rebuilding { return false }
+  let mut found = false
+  for link in cur.links {
+    if link.channel_id != room || link.link_id != target.link { continue }
+    // live has checked the owner. Check the signed position even
+    // before the room is available to computer_target.
+    let slot = link.owner.at
+    if link.epoch_id != target.epoch || slot < 0 || slot >= self.people.length() ||
+       self.people[slot] != (target.owner, true, target.mine) { return false }
+    // Only a connected session may keep its label across a rename.
+    if !connected && !(channel is Some(ch) && computer_target(ch, link) is Some(now) && now.name == target.name) {
+      return false
+    }
+    found = true
+  }
+  found || rebuilding
+}
+
+#derive(Eq)
+struct TerminalChoice {
+  dialog : view::NodeId
+  account : (String, String)
+  room : String
+  roster : TerminalRoster
+  targets : ImmArray[ComputerTarget]
+  expires : Int64
+}
+
+fn terminal_choice(cur : model::UiSnapshot, room : String, now : Int64, dialog : view::NodeId) -> Option[TerminalChoice] {
+  guard computer_online(cur) && computer_room(cur, room, now) is Some(ch) else { return None }
+  let targets = computer_targets(cur, room, now).to_imm()
+  if targets.length() == 0 { return None }
+  let mut expires = ch.expires_at_ms
+  for target in targets {
+    if target.expires > 0L && (expires <= 0L || expires > target.expires) { expires = target.expires }
+  }
+  Some(TerminalChoice::{ dialog, room, targets, expires, account: (cur.onboarding.account_email, cur.onboarding.root_id_short),
+    roster: terminal_roster(ch) })
+}
+
+fn Computer::close_choice(self : Computer, notice~ : String = "") -> Unit {
+  let choice = self.choosing.v
+  self.choosing.v = None
+  self.choice_notice.set(if notice != "" && choice is Some(c) { Some((c.room, c.account, notice)) } else { None })
+  self.dialog.close()
+}
+
+fn TerminalChoice::loss(self : TerminalChoice, cur : model::UiSnapshot, now : Int64, held : Bool) -> String {
+  if !computer_online(cur) { return terminal_choice_offline() }
+  if self.expires > 0L && self.expires <= now { return terminal_choice_expired() }
+  // The latest snapshot can shorten a deadline before the old timer fires.
+  for target in self.targets {
+    if computer_loss(cur, self.room, target, now) == .Expired { return terminal_choice_expired() }
+  }
+  // While the same account reloads, even an unchanged list is briefly
+  // absent. The decision has lapsed, but a change is not established.
+  if held { terminal_choice_invalid() } else { terminal_choice_changed() }
+}
+
+fn Computer::refresh_choice(self : Computer, expired~ : Bool = false) -> Unit {
+  guard self.choosing.v is Some(choice) else { return () }
+  let cur = self.flow.page.told.v
+  if (self.room)() != choice.room || !cur.onboarding.account_signed_in ||
+     (cur.onboarding.account_email, cur.onboarding.root_id_short) != choice.account {
+    self.close_choice()
+    return ()
+  }
+  let now = self.now()
+  let held = self.flow.page.hold.v != 0
+  if expired || held || terminal_choice(cur, choice.room, now, choice.dialog) != Some(choice) {
+    self.close_choice(notice=if expired { terminal_choice_expired() } else { choice.loss(cur, now, held) })
+  }
+}
+
+fn Computer::confirm_choice(self : Computer, at : view::View, choice : TerminalChoice, target : ComputerTarget,
+  page : signals::Signal[ComputerPage]) -> Unit {
+  let current = fn() {
+    at.tree.takes_presses(at.id()) && page.untracked() == .Confirm(target) && self.choosing.v == Some(choice)
+  }
+  let ready = signals::signal(false)
+  // The second click on a row must not press the new button in its place.
+  let _ = ui::after(at, at.twice_ms().max(ui::double_click_ms), fn() { ready.set(true) })
+  let who = computer_who(target.mine, computer_suffix(target, choice.targets))
+  at.box(fn(identity : view::View) {
+    identity.gap(desktop_tokens::sp_2).fills_across(true)
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label=who))))
+    computer_person(identity, who, target.name, selected=true)
+  })
+  desktop_ui::Label(at, text=terminal_continuous_consent, lines=.Wrap)
+  if !target.mine { desktop_ui::Label(at, text=terminal_peer, lines=.Wrap) }
+  at.box(fn(row : view::View) {
+    let gap = desktop_tokens::sp_8
+    row.row(true).wraps(gap).gap(gap).fills_across(true).lines_up(view::Along::Middle)
+    desktop_ui::Button(row, label=say_back, kind=.Ghost, on_press=fn() {
+      if current() { page.set(.Pick) }
+    })
+    row.box(fn(space : view::View) { space.grow(1.0) })
+    desktop_ui::Button(row, label=say_cancel, kind=.Outline, on_press=fn() {
+      if current() { self.close_choice() }
+    })
+    desktop_ui::Button(row, label=terminal_allow_continuous, disabled=fn() { !ready.get() }, on_press=fn() {
+      if !current() || !ready.untracked() { return () }
+      self.refresh_choice()
+      if !current() { return () }
+      self.close_choice()
+      self.connect(choice.room, target, terminal=Some(TerminalSession::new(continuous=Some(choice.roster))))
+    })
+  })
+}

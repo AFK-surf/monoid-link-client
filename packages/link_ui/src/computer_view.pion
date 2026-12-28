@@ -7,6 +7,7 @@ import "link_core"
 import "link_model" as model
 import "signals"
 import "text"
+import "ui"
 import "view"
 
 /// Keep the signed identity apart from the untrusted label. Disambiguate
@@ -26,9 +27,12 @@ fn computer_who(mine : Bool, suffix : String) -> String {
   "\{role}  #\{suffix}"
 }
 
-fn computer_person(at : view::View, who : String, name : String) -> Unit {
+fn computer_person(at : view::View, who : String, name : String, selected~ : Bool = false) -> Unit {
   desktop_ui::Label(at, text=fn() { who }, weight=desktop_tokens::w_semibold, lines=.Wrap)
-  if name != "" { desktop_ui::Label(at, text=fn() { name }, ink=.Secondary, lines=.Wrap) }
+  if name != "" {
+    let label = desktop_ui::Label(at, text=fn() { name }, ink=.Secondary, lines=.Wrap)
+    if selected { label.says(view::Live::Is(Some(view::said(view::Role::Text, label=name)))) }
+  }
 }
 
 /// Invar's native shaper takes at most 8192 clusters per call. One plain
@@ -92,20 +96,71 @@ fn computer_paragraph(well : view::View, raw : String, runs : Array[text::Run]) 
 }
 
 fn Computer::choose(self : Computer, room : String) -> Unit {
-  if (self.room)() != room || self.session.untracked() is Some(_) { return () }
+  if self.redraw.switching || self.redraw.waiting_account || (self.room)() != room || self.session.untracked() is Some(_) { return () }
+  self.choice_notice.set(None)
   if !computer_online(self.flow.page.told.v) { (self.flow.say)(computer_stopped(.Offline)); return () }
-  let terminal = signals::signal(true)
-  self.dialog.show(title=computer_choose, message=fn() {
-    if terminal.get() { terminal_explain() } else { computer_explain() }
+  let page = signals::signal(ComputerPage::Each)
+  self.dialog.show(title=fn() {
+    if page.get() is .Confirm(_) { terminal_continuous() } else { computer_choose() }
+  }, message=fn() {
+    match page.get() {
+      .Each => terminal_explain()
+      .Text => computer_explain()
+      .Pick => terminal_pick_one()
+      .Confirm(_) => ""
+    }
   }, actions=[], body=fn(at : view::View) {
     at.shrink(0.0).gap(desktop_tokens::sp_8)
-    desktop_ui::Button(at, label=fn() { if terminal.get() { terminal_to_text() } else { terminal_to_shell() } },
-      kind=.Ghost, size=.S, on_press=fn() { terminal.toggle() })
+    at.owns(fn() {
+      if self.choosing.v is Some(c) && c.dialog == at.id() { self.choosing.v = None }
+      page.set(.Each)
+    })
+    // Use the choices that were on screen. A row may have expired
+    // between this paint and the press, even without a clock event.
+    let offered = at.memo(fn() { terminal_choice(self.flow.page.now(), room, self.now(), at.id()) })
+    at.show(fn() {
+      (page.get() == .Each || page.get() == .Pick) && offered() is Some(_)
+    }, fn(options : view::View) {
+      desktop_ui::Segmented(options, label=terminal_mode, labels=fn() { [terminal_each(), terminal_continuous()] },
+        fill=true, size=.Compact, selected=fn() { if page.get() == .Each { 0 } else { 1 } }, on_select=fn(i) {
+          if !options.tree.takes_presses(options.id()) { return () }
+          if i == 0 && page.untracked() == .Pick {
+            self.choosing.v = None
+            page.set(.Each)
+          } else if i == 1 && page.untracked() == .Each {
+            guard offered() is Some(choice) else { return () }
+            self.choosing.v = Some(choice)
+            self.refresh_choice()
+            if self.choosing.v == Some(choice) { page.set(.Pick) }
+          }
+        })
+    }, contents=true)
     at.switch_by(fn() {
       let cur = self.flow.page.now()
-      (computer_targets(cur, room, self.now()).to_imm(), model::room_link_waits(cur, room), terminal.get())
-    }, fn(list : view::View, key : (ImmArray[ComputerTarget], Bool, Bool)) {
+      (computer_targets(cur, room, self.now()).to_imm(), model::room_link_waits(cur, room), page.get())
+    }, fn(list : view::View, key : (ImmArray[ComputerTarget], Bool, ComputerPage)) {
       list.fills_across(true).gap(desktop_tokens::sp_12)
+      if key.2 == .Pick || key.2 is .Confirm(_) {
+        guard self.choosing.v is Some(choice) && choice.dialog == at.id() else { return () }
+        // An idle picker cannot wait for another message to learn that
+        // one of its rows expired. The timer belongs to this page only.
+        if choice.expires > 0L {
+          let _ = ui::after(list, (choice.expires - self.now()).to_double(), fn() {
+            if self.choosing.v == Some(choice) { self.refresh_choice(expired=true) }
+          })
+        }
+        if key.2 is .Confirm(target) {
+          self.confirm_choice(list, choice, target, page)
+          return ()
+        }
+      }
+      let current = fn() { list.tree.takes_presses(list.id()) && page.untracked() == key.2 }
+      desktop_ui::Button(list, label=if key.2 == .Text { terminal_to_shell } else { terminal_to_text },
+        kind=.Ghost, size=.S, on_press=fn() {
+          if !current() { return () }
+          self.choosing.v = None
+          page.set(if key.2 == .Text { .Each } else { .Text })
+        })
       if key.0.length() == 0 {
         desktop_ui::Label(list, text=computer_empty, weight=desktop_tokens::w_semibold, lines=.Wrap)
         desktop_ui::Button(list, label=if self.flow.copy_ai_mode() { intro_copy_ai } else { say_bring_ai }, icon="plus", fill=true,
@@ -130,13 +185,20 @@ fn Computer::choose(self : Computer, room : String) -> Unit {
             info.grow(1.0).shrink(1.0).min_width(0.0).gap(desktop_tokens::sp_2)
             computer_person(info, who, target.name)
           })
-          let label = if key.2 { terminal_share } else { computer_join }
+          let label = if key.2 == .Text { computer_join } else if key.2 == .Pick { terminal_select } else { terminal_share }
           desktop_ui::Button(row, label~, kind=.Outline,
             said_by=fn() { said_beside(label(), said_beside(who, target.name)) },
             on_press=fn() {
-              if terminal.untracked() != key.2 { return () }
-              self.dialog.close()
-              self.connect(room, target, terminal=key.2)
+              if !current() { return () }
+              if key.2 == .Pick {
+                self.refresh_choice()
+                if self.choosing.v is Some(choice) && choice.dialog == at.id() && choice.targets == key.0 {
+                  page.set(.Confirm(target))
+                }
+                return ()
+              }
+              self.close_choice()
+              self.connect(room, target, terminal=if key.2 == .Each { Some(TerminalSession::new()) } else { None })
             }).shrink(0.0)
         })
       }
@@ -209,11 +271,23 @@ struct ComputerBar {
   saved : Bool
 }
 
-fn Computer::bar(self : Computer, board : view::View, room : () -> String) -> Unit {
+fn Computer::bar(self : Computer, board : view::View, room : () -> String, space : TerminalSpace) -> Unit {
+  // Keep this feedback in the originating board. A later account or
+  // another picker must never inherit it, even during a toast transition.
+  board.switch_by(fn() {
+    if self.choice_notice.get() is Some((id, _, notice)) && id == room() { notice } else { "" }
+  }, fn(at : view::View, message : String) {
+    if message == "" { return () }
+    centred(at, board_text_max, fn(row : view::View) {
+      desktop_ui::Label(row, text=fn() { message }, ink=.Secondary, lines=.Wrap)
+        .says(view::Live::Is(Some(view::said(view::Role::Status, label=message))))
+      let _ = ui::after(row, 4000.0, fn() { self.choice_notice.set(None) })
+    })
+  }, contents=true)
   board.switch_by(fn() -> Option[Int] {
     if self.session.get() is Some(s) && s.terminal is Some(_) && room() == s.room { Some(s.generation) } else { None }
   }, fn(at : view::View, key : Option[Int]) {
-    if key is Some(gen) { self.terminal_panel(at, gen) }
+    if key is Some(gen) { self.terminal_panel(at, gen, space) }
   }, contents=true)
   board.switch_by(fn() -> (String, Option[ComputerBar]) {
     let id = room()

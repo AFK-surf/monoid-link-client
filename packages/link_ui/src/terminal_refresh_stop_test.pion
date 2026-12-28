@@ -1,0 +1,170 @@
+// The first roster is visible but its Done is still outstanding. The
+// second roster owns the display when an independent connection fails.
+import "link_model" as model
+import "ui"
+import "view"
+
+fn short_hold_after_loss(ev : model::Ev, why : model::ComputerStop, runtime~ : Bool = false) -> Unit {
+  let p = computer_test_page()
+  let (g, once, life) = p.reviewed_redraw(true)
+  p.redraw_rooms(true)
+  p.t.run_for(350.0)
+  let titles = p.titles.length()
+  debug_assert(p.titles[titles - 1] == "May" && p.redraw_dot(), "A is visible and another room is unread")
+  p.t.click(view::Role::TextField, label=say_message())
+  p.t.run_for(300.0)
+  p.t.type_text("ab")
+  p.t.key(3)
+  p.t.frame()
+  let first = p.t.get(view::Role::TextField, label=say_message())
+  debug_assert(first.focused && first.value == "ab", "a short draft with the caret between the letters")
+  p.t.compose("ni")
+  p.t.frame()
+  let half = p.t.get(view::Role::TextField, label=say_message()).value
+  let sessions = p.t.ime_field_sessions().length()
+  let composing = fn() -> Bool {
+    let fields = p.t.all(view::Role::TextField, label=say_message())
+    fields.length() == 1 && fields[0].id == first.id && fields[0].focused && fields[0].value == half &&
+      ui::window_composing() && p.t.ime_field_sessions().length() == sessions
+  }
+  p.reload_terminal() // B
+  (p.tell)(.Computer(.Stopped(g - 1, why)))
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 4, 2)
+  debug_assert(once.cancelled.load() == 0 && p.titles.length() == titles && p.redraw_dot() && composing(),
+    "B still holds both rooms, the draft and the in-flight operation")
+
+  if runtime {
+    // The slot clears both permits before it emits Stopped. The UI must
+    // still close the local terminal, without echoing Stop to the slot.
+    life.cancelled.store(1)
+    once.cancelled.store(1)
+    (p.tell)(.Computer(.Stopped(g, why)))
+  } else { (p.tell)(ev) }
+  p.t.frame(ms=0.0)
+  let closed = fn() -> Bool {
+    if !runtime { return p.redraw_closed(g, once, life, 5) }
+    p.sent.length() == 4 && p.local.length() == 3 && p.local[2] is .TerminalStop(n) && n == g &&
+      life.cancelled.load() == 1 && once.cancelled.load() == 1
+  }
+  debug_assert(closed() && !p.button(terminal_stop()), "both permits retired and one local stop immediately")
+  p.t.run_for(16.0)
+  debug_assert(p.t.all(view::Role::Status, label=computer_stopped(why)).length() == 1,
+    "the stop notice does not wait for the roster")
+  p.t.run_for(64.0)
+  if runtime { (p.tell)(ev) } // neither a later loss nor A's Done can restart the short timer
+  (p.tell)(.ServerSyncDone(true, .Nothing)) // A
+  p.t.run_for(20.0)
+  let title = p.titles.length() == titles && p.titles[titles - 1] == "May"
+  let dot = p.redraw_dot()
+  let draft = composing()
+  let mut caret = false
+  if draft {
+    p.t.type_text("你")
+    p.t.frame(ms=0.0)
+    let fields = p.t.all(view::Role::TextField, label=say_message())
+    caret = fields.length() == 1 && fields[0].id == first.id && fields[0].focused &&
+      fields[0].value == "a你b" && !ui::window_composing()
+  }
+  // 285 ms is past the original deadline but before a timer started at 80 ms.
+  p.t.run_for(185.0)
+  let on_time = p.titles[p.titles.length() - 1] == "monoid.link"
+  p.t.run_for(65.0)
+  let released = p.titles[p.titles.length() - 1] == "monoid.link" && !p.button(desk_history())
+  (p.tell)(.WsConnectionState(true))
+  (p.tell)(.ConnectionStateChanged(.Online))
+  p.redraw_rooms(false) // B, including the same sequence 900
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  (p.tell)(.Computer(.TerminalReady(g, "next", p.permit(), p.permit())))
+  (p.answer)(.Terminal(g, "next", "late screen", true, false))
+  (p.tell)(.Computer(.Finished(g, "next", .Terminal("", true, false))))
+  p.t.run_for(350.0)
+  debug_assert(closed() && !p.button(terminal_stop()) && !ts_shows(p.t, "late screen") &&
+    p.titles[p.titles.length() - 1] == "Maya" && p.redraw_dot(), "only the rooms return after late replies")
+  debug_assert(title && dot && draft && caret && on_time && released,
+    "title=\{title} dot=\{dot} draft=\{draft} caret=\{caret} on_time=\{on_time} released=\{released}")
+  p.end()
+}
+
+test "a failed sync stops the terminal but leaves the draft on the ordinary chat timer" {
+  short_hold_after_loss(.ServerSyncDone(false, .Nothing), .Failed)
+}
+
+test "a lost socket stops the terminal but leaves the draft on the ordinary chat timer" {
+  short_hold_after_loss(.WsConnectionState(false), .Offline)
+}
+
+test "a runtime stop followed by an offline event neither echoes Stop nor restarts the chat timer" {
+  short_hold_after_loss(.ConnectionStateChanged(.Offline), .Offline, runtime=true)
+  short_hold_after_loss(.WsConnectionState(false), .Failed, runtime=true)
+}
+
+test "an offline account or connection stops a waiting line while the empty roster gets only the short hold" {
+  for account in [true, false] {
+    let p = computer_test_page()
+    let (g, once, life) = p.reviewed_redraw(false)
+    if account {
+      let ob = p.snap.onboarding
+      (p.tell)(.HydrateAccount(ob.account_email, ob.root_id_short, 0L, true, false))
+    } else { (p.tell)(.ConnectionStateChanged(.Offline)) }
+    p.t.frame()
+    p.refresh_stopped(g, life, once)
+    p.t.run_for(100.0)
+    let held = p.titles[p.titles.length() - 1] == "Maya" && p.redraw_dot()
+    p.t.run_for(185.0)
+    debug_assert(held && p.titles[p.titles.length() - 1] == "monoid.link", "one ordinary chat hold")
+    p.redraw_rooms(false)
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.t.run_for(350.0)
+    p.refresh_stopped(g, life, once)
+    p.end()
+  }
+}
+
+test "a complete roster needs no hold when the remaining network work fails" {
+  for ev in [model::Ev::ServerSyncDone(false, .Nothing), .WsConnectionState(false)] {
+    let p = computer_test_page()
+    let (g, once, life) = p.reviewed_redraw(true)
+    p.redraw_rooms(true)
+    p.t.run_for(350.0)
+    check_refresh_terminal(p, g, life, 4, 2)
+    debug_assert(p.titles[p.titles.length() - 1] == "May" && p.redraw_dot(), "the roster is visible")
+    (p.tell)(ev)
+    p.t.frame()
+    debug_assert(p.redraw_closed(g, once, life, 5) && !p.button(terminal_stop()), "the terminal stops immediately")
+    (p.tell)(.HydrateChannel(p.snap.onboarding.channels[0]))
+    p.t.run_for(100.0)
+    debug_assert(p.titles[p.titles.length() - 1] == "Maya" && p.redraw_dot(), "a rename appears without a new hold")
+    p.end()
+  }
+}
+
+test "a sync failure at the earlier request deadline cannot extend the empty roster" {
+  let p = computer_test_page()
+  let g = p.share()
+  let life = p.permit()
+  let once = model::ComputerPermit::{ ..p.permit(), expires_at_ms: p.now.v + 30000L }
+  p.awaiting_sync(g, life, once)
+  debug_assert(p.titles[p.titles.length() - 1] == "Maya", "the unfinished roster still owns the display")
+  p.now.v = once.expires_at_ms
+  (p.tell)(.ServerSyncDone(false, .Nothing))
+  p.t.run_for(100.0)
+  p.refresh_stopped(g, life, once)
+  debug_assert(p.titles[p.titles.length() - 1] == "monoid.link", "no short timer after expiry")
+  p.end()
+}
+
+test "the fifteen second terminal roster deadline releases the empty page without an extra short hold" {
+  let p = computer_test_page()
+  let (g, once, life) = p.reviewed_redraw(true)
+  p.t.advance(14900.0)
+  p.t.frame(ms=0.0)
+  check_refresh_terminal(p, g, life, 4, 2)
+  debug_assert(once.cancelled.load() == 0 && p.titles[p.titles.length() - 1] == "Maya" && p.redraw_dot(),
+    "the terminal still owns the display just before the deadline")
+  p.t.run_for(150.0)
+  debug_assert(p.redraw_closed(g, once, life, 5) && !p.button(terminal_stop()) &&
+    p.titles[p.titles.length() - 1] == "monoid.link" && !p.button(desk_history()),
+    "the timer releases the page when it stops the terminal")
+  p.end()
+}

@@ -1,0 +1,293 @@
+// The inline workers only record messages. A same-account reload can span
+// multiple frames while the channel and its links are still on their way.
+import "link_model" as model
+
+fn check_refresh_terminal(p : ComputerTest, g : Int, life : model::ComputerPermit, sent : Int, local : Int) -> Unit {
+  let mut stopped = false
+  let mut closed = false
+  for cmd in p.sent { if cmd is .Stop(id) && id == g { stopped = true } }
+  for cmd in p.local { if cmd is .TerminalStop(id) && id == g { closed = true } }
+  let cancelled = life.cancelled.load()
+  debug_assert(!stopped && !closed && p.sent.length() == sent && p.local.length() == local &&
+    life.active(p.now.v, clock_monotonic_us()),
+    "same-account reload, Stop=\{stopped}, TerminalStop=\{closed}, cancelled=\{cancelled}, sent=\{sent}->\{p.sent.length()}, local=\{local}->\{p.local.length()}")
+}
+
+fn finish_terminal_refresh(p : ComputerTest) -> Unit {
+  (p.tell)(.HydrateChannel(p.snap.onboarding.channels[0]))
+  for link in p.snap.links { (p.tell)(.HydrateLink(link)) }
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(400.0)
+}
+
+test "terminal view during a same-account reload keeps the running terminal" {
+  let p = computer_test_page()
+  let g = p.share()
+  let life = p.permit()
+  p.launched(g, life)
+  let sent = p.sent.length()
+  let local = p.local.length()
+  let ob = p.snap.onboarding
+  (p.tell)(.HydrateAccount(ob.account_email, ob.root_id_short, 0L, true, true))
+  p.t.run_for(50.0)
+  (p.answer)(.TerminalView(g, "during refresh", false, false))
+  p.t.run_for(100.0)
+  check_refresh_terminal(p, g, life, sent, local)
+  finish_terminal_refresh(p)
+  check_refresh_terminal(p, g, life, sent, local)
+  debug_assert(p.button(terminal_stop()), "still sharing")
+  ts_must(p.t, "during refresh", true, "the new screen survives the reload")
+  p.end()
+}
+
+test "terminal survives a same-account reload past the display hold without local events" {
+  let p = computer_test_page()
+  let g = p.share()
+  let life = p.permit()
+  p.launched(g, life)
+  let sent = p.sent.length()
+  let local = p.local.length()
+  let ob = p.snap.onboarding
+  (p.tell)(.HydrateAccount(ob.account_email, ob.root_id_short, 0L, true, true))
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, sent, local)
+  finish_terminal_refresh(p)
+  check_refresh_terminal(p, g, life, sent, local)
+  p.propose(g, "next", "after refresh")
+  check_refresh_terminal(p, g, life, sent, local)
+  p.end()
+}
+
+fn ComputerTest::reload_terminal(self : ComputerTest) -> Unit {
+  let ob = self.snap.onboarding
+  (self.tell)(.HydrateAccount(ob.account_email, ob.root_id_short, 0L, true, true))
+}
+
+fn ComputerTest::refill_terminal(self : ComputerTest) -> Unit {
+  let ch = self.snap.onboarding.channels[0]
+  let peer = model::ChatPerson::{ ..ch.people[1], name: "May" }
+  (self.tell)(.HydrateChannel(model::ChannelRecoverability::{ ..ch, people: [ch.people[0], peer].to_imm() }))
+  for link in self.snap.links { (self.tell)(.HydrateLink(link)) }
+}
+
+test "the local roster releases the display, only Done releases the original reviewed line" {
+  let p = computer_test_page()
+  let g = p.share()
+  let life = p.permit()
+  let once = p.permit()
+  p.launched(g, life)
+  p.reload_terminal()
+  p.propose(g, "next", "new line")
+  p.press(terminal_run())
+  debug_assert(p.sent.length() == 4 && p.sent[3] is .Allow(n, "next") && n == g, "one approval")
+  p.ev(.TerminalReady(g, "next", once, life))
+  (p.answer)(.Terminal(g, "next", "not started", false, false))
+  (p.answer)(.TerminalView(g, "still here", false, false))
+  p.t.run_for(200.0)
+  check_refresh_terminal(p, g, life, 4, 1)
+  ts_must(p.t, "still here", true, "only local progress")
+  p.press(terminal_interrupt())
+  debug_assert(p.local.length() == 2 && p.local[1] is .TerminalInterrupt(n) && n == g, "owner can interrupt during refill")
+  p.refill_terminal()
+  (p.tell)(.ReconcilePendingInvites(""))
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 4, 2)
+  debug_assert(p.titles[p.titles.length() - 1] == "Maya", "old title until doubts arrive")
+  (p.tell)(.PeopleDoubted(ImmArray::new()))
+  p.t.run_for(350.0)
+  debug_assert(p.titles[p.titles.length() - 1] == "May", "new title before the network finishes")
+  p.t.advance(16000.0)
+  p.t.run_for(100.0)
+  check_refresh_terminal(p, g, life, 4, 2)
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.ev(.TerminalReady(g, "next", p.permit(), life))
+  check_refresh_terminal(p, g, life, 4, 3)
+  debug_assert(p.local[2] is .Terminal(n, "next", .Line("new line"), _, _) && n == g, "exact line once")
+  (p.answer)(.Terminal(g, "next", "once", false, false))
+  p.t.run_for(200.0)
+  debug_assert(p.sent.length() == 5 && p.sent[4] is .Finish(n, "next", .Terminal("once", false, false)) &&
+    n == g, "only the matching answer")
+  p.ev(.Finished(g, "next", .Terminal("", false, false)))
+  p.end()
+}
+
+test "a reload in the dispatch frame and another after Done block both automatic terminal actions" {
+  for screen in [true, false] {
+    let p = computer_test_page()
+    let g = p.share(mine=true)
+    let life = p.permit()
+    let once = p.permit()
+    p.launched(g, life)
+    if screen { p.ev(.Asked(g, "auto", .Terminal(.Screen))) }
+    else { p.ev(.Asked(g, "auto", .Terminal(.Interrupt))) }
+    debug_assert(p.sent.length() == 4 && p.sent[3] is .Allow(_, "auto"), "one automatic check")
+    (p.tell)(.Computer(.TerminalReady(g, "auto", once, life)))
+    p.reload_terminal()
+    p.t.run_for(350.0)
+    check_refresh_terminal(p, g, life, 4, 1)
+    p.refill_terminal()
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.reload_terminal()
+    p.t.run_for(350.0)
+    check_refresh_terminal(p, g, life, 4, 1)
+    finish_terminal_refresh(p)
+    check_refresh_terminal(p, g, life, 4, 2)
+    guard p.local[1] is .Terminal(n, "auto", action, _, _) else { panic("wrong operation") }
+    debug_assert(n == g && ((screen && action is .Screen) || (!screen && action is .Interrupt)), "same request once")
+    p.press(terminal_stop())
+    debug_assert(once.cancelled.load() == 1 && life.cancelled.load() == 1, "the original permits")
+    p.end()
+  }
+}
+
+fn ComputerTest::awaiting_sync(self : ComputerTest, g : Int, life : model::ComputerPermit, once : model::ComputerPermit) -> Unit {
+  self.launched(g, life)
+  self.reload_terminal()
+  self.ev(.Asked(g, "wait", .Terminal(.Screen)))
+  self.ev(.TerminalReady(g, "wait", once, life))
+  check_refresh_terminal(self, g, life, 4, 1)
+}
+
+fn ComputerTest::refresh_stopped(self : ComputerTest, g : Int, life : model::ComputerPermit, once : model::ComputerPermit) -> Unit {
+  debug_assert(self.sent.length() == 5 && self.sent[4] is .Stop(n) && n == g &&
+    self.local.length() == 2 && self.local[1] is .TerminalStop(id) && id == g &&
+    life.cancelled.load() == 1 && once.cancelled.load() == 1 && !self.button(terminal_stop()),
+    "one teardown, no dispatch or late answer")
+}
+
+test "one loss during refill wins over a restoration in the very same frame" {
+  let base = computer_sample()
+  let ch = base.onboarding.channels[0]
+  let link = base.links[1]
+  let gone = model::ChatPerson::{ ..ch.people[1], here: false }
+  let other = model::ChatPerson::{ ..ch.people[1], user_id: "other" }
+  let losses : Array[model::Ev] = [
+    .ChatPeople(ch.channel_id, [ch.people[0], gone].to_imm()),
+    .HydrateLink(model::ActiveLink::{ ..link, owner: model::Who::{ people: [ch.people[0], other].to_imm(), at: 1 } }),
+    .HydrateChannel(model::ChannelRecoverability::{ ..ch, people: [ch.people[0], other].to_imm() }),
+    .PersonDoubted(ch.people[1].user_id, ""), .LinkDisconnected(ch.channel_id, link.link_id),
+    .WsConnectionState(false), .HydrateClock(base.now_ms + 900000L),
+    .HydrateAccount(base.onboarding.account_email, "changed", 0L, true, true),
+  ]
+  for loss in losses {
+    let p = computer_test_page(snap=base)
+    let g = p.share()
+    let life = p.permit()
+    let once = p.permit()
+    p.awaiting_sync(g, life, once)
+    (p.tell)(loss)
+    (p.tell)(.WsConnectionState(true))
+    (p.tell)(.HydrateClock(base.now_ms))
+    p.reload_terminal()
+    p.refill_terminal()
+    (p.tell)(.PeopleDoubted(ImmArray::new()))
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    (p.answer)(.Terminal(g, "wait", "late", false, false))
+    p.ev(.TerminalReady(g, "wait", p.permit(), p.permit()))
+    p.refresh_stopped(g, life, once)
+    p.end()
+  }
+}
+
+test "an incomplete roster, a failed sync, revocation or a local end never releases a pending action" {
+  for how in 0..<8 {
+    let p = computer_test_page()
+    let g = p.share()
+    let life = p.permit()
+    let once = p.permit()
+    p.awaiting_sync(g, life, once)
+    if how < 2 {
+      (p.tell)(.HydrateChannel(p.snap.onboarding.channels[0]))
+      (p.tell)(.HydrateLink(p.snap.links[0]))
+      if how == 0 { (p.tell)(.PeopleDoubted(ImmArray::new())) }
+      else { (p.tell)(.ServerSyncDone(true, .Nothing)) }
+    } else if how == 2 {
+      p.refill_terminal()
+      (p.tell)(.PeopleDoubted(ImmArray::new()))
+      (p.tell)(.ServerSyncDone(false, .Nothing))
+    } else if how == 3 {
+      p.refill_terminal()
+      (p.tell)(.PeopleDoubted(ImmArray::new()))
+      p.t.run_for(200.0)
+      once.cancelled.store(1)
+      (p.tell)(.ServerSyncDone(true, .Nothing))
+    } else if how == 4 { p.press(terminal_stop()) }
+    else if how == 5 { (p.answer)(.TerminalView(g, "ended", true, false)) }
+    else if how == 6 {
+      p.refill_terminal()
+      (p.tell)(.PeopleDoubted([p.snap.onboarding.channels[0].people[1].user_id].to_imm()))
+    } else {
+      p.refill_terminal()
+      (p.tell)(.ServerSyncDone(true, .Nothing))
+      (p.tell)(.WsConnectionState(false))
+      (p.tell)(.WsConnectionState(true))
+    }
+    p.t.run_for(400.0)
+    p.refresh_stopped(g, life, once)
+    p.refill_terminal()
+    p.t.run_for(350.0)
+    debug_assert(p.titles[p.titles.length() - 1] == "May", "the display is free even without another Done")
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.ev(.Finished(g, "wait", .Terminal("", false, false)))
+    p.refresh_stopped(g, life, once)
+    p.end()
+  }
+}
+
+test "only missing local data times out at fifteen seconds and a shorter permit still wins" {
+  for missing in [true, false] {
+    let p = computer_test_page()
+    let g = p.share()
+    let life = p.permit()
+    let once = if missing { p.permit() } else { model::ComputerPermit::{ ..p.permit(), expires_at_ms: p.now.v + 3000L } }
+    p.awaiting_sync(g, life, once)
+    if missing {
+      p.t.advance(8000.0)
+      p.reload_terminal()
+      p.t.run_for(150.0)
+      check_refresh_terminal(p, g, life, 4, 1)
+      p.t.advance(7500.0)
+    } else {
+      p.refill_terminal()
+      (p.tell)(.PeopleDoubted(ImmArray::new()))
+      p.t.run_for(150.0)
+      check_refresh_terminal(p, g, life, 4, 1)
+      p.t.advance(3200.0)
+    }
+    p.t.run_for(350.0)
+    p.refresh_stopped(g, life, once)
+    p.refill_terminal()
+    p.t.run_for(350.0)
+    debug_assert(p.titles[p.titles.length() - 1] == "May", "no page freeze")
+    p.end()
+  }
+}
+
+test "a stopped terminal's deadline and late local events cannot release the next display" {
+  let p = computer_test_page()
+  let g = p.share()
+  let life = p.permit()
+  let once = p.permit()
+  p.awaiting_sync(g, life, once)
+  p.t.advance(8500.0)
+  p.press(terminal_stop())
+  p.refresh_stopped(g, life, once)
+  finish_terminal_refresh(p)
+  let next = p.share()
+  let fresh = p.permit()
+  p.launched(next, fresh)
+  let sent = p.sent.length()
+  let local = p.local.length()
+  p.reload_terminal()
+  p.t.run_for(100.0)
+  (p.answer)(.TerminalView(g, "old", true, false))
+  p.ev(.Stopped(g, .Offline))
+  p.t.advance(7000.0)
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, next, fresh, sent, local)
+  ts_must(p.t, "screen 1", true, "next generation still visible")
+  finish_terminal_refresh(p)
+  check_refresh_terminal(p, next, fresh, sent, local)
+  p.end()
+}

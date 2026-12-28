@@ -2798,13 +2798,30 @@ pub fn hydrate_all_native_opts(
   emit : (link_ui::Ev) -> Unit,
   computer~ : Option[ComputerFeed] = None,
   ws_refresh~ : Bool = false,
+  roster_hint~ : Bool = false,
 ) -> Int {
   let read_at = read_begins_native()
   let watch = computer_watch(computer, ws_refresh=ws_refresh)
-  let rc = read_and_tell_all_native(world, cfg, silent_genesis, read_at, emit, watch)
+  // A desktop can start a read before it has any offer to watch.
+  let hint = match computer { Some(f) => f.desk.announces_account(); None => roster_hint }
+  let rc = read_and_tell_all_native(world, cfg, silent_genesis, read_at, emit, watch, roster_hint=hint)
   if watch is Some(w) { w.finish() }
   read_done_native(read_at)
   rc
+}
+
+/// Only a full read has a list of doubts and a successful sync to follow.
+/// Its empty-root account event can also be emitted by a recovery prompt.
+/// Keep the ordinary event intact and use its own gated or buffered emitter.
+fn tell_roster_account_native(
+  email : String, root_id : String, rec_since : Int64, signed : Bool,
+  roster_hint : Bool, emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  let root = short_id(root_id)
+  if roster_hint && signed && root == "" {
+    emit(link_ui::Ev::Computer(link_ui::ComputerEv::RootlessRoster))
+  }
+  emit(link_ui::Ev::HydrateAccount(email, root, rec_since, signed, true))
 }
 
 fn read_and_tell_all_native(
@@ -2814,6 +2831,7 @@ fn read_and_tell_all_native(
   read_at : Int64,
   emit : (link_ui::Ev) -> Unit,
   watch : Option[ComputerWatch],
+  roster_hint~ : Bool = false,
 ) -> Int {
   if cfg.session_token.length() == 0 {
     emit(link_ui::Ev::HydrateClock(clock_now_ms(world)))
@@ -3528,7 +3546,7 @@ fn read_and_tell_all_native(
   let cached_approvals = load_approvals_cache(world, cfg.home_dir)
   let emit_now_ms = clock_now_ms(world)
 
-  emit(link_ui::Ev::HydrateAccount(email, short_id(root_id), rec_since, user_id.length() > 0, true))
+  tell_roster_account_native(email, root_id, rec_since, user_id.length() > 0, roster_hint, emit)
   if handle.length() > 0 || display_name.length() > 0 {
     emit(link_ui::Ev::HydrateProfile(handle, display_name))
   }
@@ -6854,6 +6872,7 @@ pub fn finish_login_session_native_opts(
   resp_body : String,
   silent_genesis : Bool,
   emit : (link_ui::Ev) -> Unit,
+  roster_hint~ : Bool = false,
 ) -> RelayConfig {
   match json::parse(resp_body) {
     Ok(pj) => {
@@ -6935,7 +6954,7 @@ pub fn finish_login_session_native_opts(
       }
       let next_cfg = RelayConfig::{ base_url: cfg.base_url, session_token: tok, home_dir: acct_dir, root_home_dir: root_dir }
       let label = if d_out.length() > 0 { d_out } else if h_out.length() > 0 { "@" + h_out } else { em_out }
-      let sync_rc = hydrate_all_native_opts(world, next_cfg, silent_genesis, emit)
+      let sync_rc = hydrate_all_native_opts(world, next_cfg, silent_genesis, emit, roster_hint~)
       if sync_rc == 1 {
         emit(link_ui::Ev::HydrateAccount(em_out, "", 0L, true, false))
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignedInOffline))
@@ -6960,6 +6979,7 @@ fn finish_register_session_native(
   display_name : String,
   resp_body : String,
   emit : (link_ui::Ev) -> Unit,
+  roster_hint~ : Bool = false,
 ) -> RelayConfig {
   match json::parse(resp_body) {
     Ok(pj) => {
@@ -7042,7 +7062,7 @@ fn finish_register_session_native(
               Ok(Some(idj)) => short_id(idj.get_str("root_id").unwrap_or(""))
               _ => ""
             }
-            let sync_rc = hydrate_all_native(world, next_cfg, emit)
+            let sync_rc = hydrate_all_native_opts(world, next_cfg, false, emit, roster_hint~)
             if sync_rc != 0 {
               emit(link_ui::Ev::HydrateAccount(em_out, gen_root_short, 0L, true, false))
             }
@@ -7053,7 +7073,7 @@ fn finish_register_session_native(
             return next_cfg
           }
           Err(e) => {
-            let sync_rc = hydrate_all_native(world, next_cfg, emit)
+            let sync_rc = hydrate_all_native_opts(world, next_cfg, false, emit, roster_hint~)
             if sync_rc == 1 {
               emit(link_ui::Ev::HydrateAccount(em_out, "", 0L, true, false))
             }
@@ -7062,7 +7082,7 @@ fn finish_register_session_native(
           }
         }
       }
-      let sync_rc = hydrate_all_native(world, next_cfg, emit)
+      let sync_rc = hydrate_all_native_opts(world, next_cfg, false, emit, roster_hint~)
       if sync_rc == 1 {
         emit(link_ui::Ev::HydrateAccount(em_out, "", 0L, true, false))
       }
@@ -7381,7 +7401,8 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
   }
   let next_cfg = RelayConfig::{ base_url: cfg.base_url, session_token: tok, home_dir: acct_dir, root_home_dir: root_dir }
   let label = if d_out.length() > 0 { d_out } else if h_out.length() > 0 { "@" + h_out } else { em_out }
-  let sync_rc = hydrate_all_native_opts(world, next_cfg, embedded_silent_genesis, buf_emit)
+  let roster_hint = computer is Some(d) && d.announces_account()
+  let sync_rc = hydrate_all_native_opts(world, next_cfg, embedded_silent_genesis, buf_emit, roster_hint~)
 
   // Stage 2 final commit check (memory-only under `host_sub_box`).
   let mut final_discarded = false
@@ -7394,17 +7415,19 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
     if sync_rc == 2 {
       return ()
     }
-    committed_gen = advance_account_gen_locked(
-      account_gen,
-      conn_sync_opt,
-      ws_cfg_box_opt,
-      next_cfg.base_url,
-      next_cfg.session_token,
-      next_cfg.home_dir,
-      false,
-      true,
-      computer=computer,
-    )
+    committed_gen = publish_account_locked(computer, emit, fn() -> Int {
+      advance_account_gen_locked(
+        account_gen,
+        conn_sync_opt,
+        ws_cfg_box_opt,
+        next_cfg.base_url,
+        next_cfg.session_token,
+        next_cfg.home_dir,
+        false,
+        true,
+        computer=computer,
+      )
+    })
     match committed_login_gen_opt {
       Some(clg) => clg.store(committed_gen)
       None => ()
@@ -7434,7 +7457,7 @@ pub fn exchange_monoid_identity_guarded_commit_v2_native(
     }
     for ev in buffered_evs {
       match ev {
-        link_ui::Ev::HydrateAccount(_, _, _, true, _) => ()
+        link_ui::Ev::Computer(link_ui::ComputerEv::RootlessRoster) | link_ui::Ev::HydrateAccount(_, _, _, true, _) => ()
         link_ui::Ev::HydrateProfile(_, _) => ()
         link_ui::Ev::AccountSwitched(_) => ()
         link_ui::Ev::MonoidLoginState(true, _) => ()
@@ -7625,6 +7648,7 @@ fn accept_friend_request_native(
   cfg : RelayConfig,
   request_id : String,
   emit : (link_ui::Ev) -> Unit,
+  roster_hint~ : Bool = false,
 ) -> Result[Unit, String] {
   if request_id.length() == 0 {
     return Err("缺少好友请求 ID")
@@ -7722,7 +7746,7 @@ fn accept_friend_request_native(
       return Err(e)
     }
   }
-  let _ = hydrate_all_native(world, cfg, emit)
+  let _ = hydrate_all_native_opts(world, cfg, false, emit, roster_hint~)
   emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已同意好友请求（未当面核对）")))
   Ok(())
 }
@@ -7784,6 +7808,7 @@ fn send_friend_request_signed_native(
   cfg : RelayConfig,
   to_user_id : String,
   emit : (link_ui::Ev) -> Unit,
+  roster_hint~ : Bool = false,
 ) -> Result[Unit, String] {
   if to_user_id.length() == 0 {
     return Err("缺少对方 user_id")
@@ -7817,7 +7842,7 @@ fn send_friend_request_signed_native(
     return Err(err)
   }
   // The request comes back in the service's own list, so what says it was sent holds on a page opened anew.
-  let _ = hydrate_all_native(world, cfg, emit)
+  let _ = hydrate_all_native_opts(world, cfg, false, emit, roster_hint~)
   emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已发送好友请求，对方同意后可当面核对")))
   Ok(())
 }
@@ -8315,6 +8340,7 @@ pub fn handle_cmd_native_step_opts(
   cmd : link_ui::Cmd,
   silent_genesis : Bool,
   emit : (link_ui::Ev) -> Unit,
+  roster_hint~ : Bool = false,
 ) -> RelayConfig {
   let cfg = effective_cfg(world, cfg_in)
   match cmd {
@@ -8624,7 +8650,7 @@ pub fn handle_cmd_native_step_opts(
     link_ui::Cmd::ExchangeMonoidIdentity(identity_token_in, verifier_in) => {
       match exchange_monoid_identity_http_native(world, cfg.base_url, identity_token_in, verifier_in) {
         Ok(resp_body) => {
-          let next_cfg = finish_login_session_native_opts(world, cfg, "", "", "", resp_body, silent_genesis, emit)
+          let next_cfg = finish_login_session_native_opts(world, cfg, "", "", "", resp_body, silent_genesis, emit, roster_hint~)
           emit(link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
           next_cfg
         }
@@ -8720,7 +8746,7 @@ pub fn handle_cmd_native_step_opts(
       match monoid_pkce_browser_login_cancellable_native(world, "", 180L, cg, 0, emit) {
         Ok((id_tok, ver)) => {
           match exchange_monoid_identity_http_native(world, cfg.base_url, id_tok, ver) {
-            Ok(resp_body) => finish_login_session_native(world, cfg, "", "", "", resp_body, emit)
+            Ok(resp_body) => finish_login_session_native_opts(world, cfg, "", "", "", resp_body, false, emit, roster_hint~)
             Err(e) => {
               emit(link_ui::Ev::HydrateAccount("", "", 0L, false, false))
               log_fault_native(world, "signing in", "用 Monoid 登录失败：" + e)
@@ -8756,7 +8782,7 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("登录失败（" + format_http_error_short(status, resp_body) + "）")))
         return cfg
       }
-      finish_login_session_native(world, cfg, email, "", "", resp_body, emit)
+      finish_login_session_native_opts(world, cfg, email, "", "", resp_body, false, emit, roster_hint~)
     }
     link_ui::Cmd::RegisterWithHandle(handle_in, display_name_in, password, email_in) => {
       let handle = link_ui::normalize_handle(handle_in)
@@ -8783,7 +8809,7 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("注册失败（" + format_http_error_short(status, resp_body) + "）")))
         return cfg
       }
-      finish_register_session_native(world, cfg, email, handle, display_name, resp_body, emit)
+      finish_register_session_native(world, cfg, email, handle, display_name, resp_body, emit, roster_hint~)
     }
     link_ui::Cmd::LoginWithHandle(handle_or_email_in, password) => {
       let raw = str_trim(handle_or_email_in)
@@ -8806,8 +8832,8 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("登录失败（" + format_http_error_short(status, resp_body) + "）")))
         return cfg
       }
-      finish_login_session_native(
-        world, cfg, if is_email { raw } else { "" }, if is_email { "" } else { link_ui::normalize_handle(raw) }, "", resp_body, emit,
+      finish_login_session_native_opts(
+        world, cfg, if is_email { raw } else { "" }, if is_email { "" } else { link_ui::normalize_handle(raw) }, "", resp_body, false, emit, roster_hint~,
       )
     }
     link_ui::Cmd::SetHandle(handle_in) => {
@@ -8856,11 +8882,11 @@ pub fn handle_cmd_native_step_opts(
       cfg
     }
     link_ui::Cmd::SendFriendRequest(to_user_id) => {
-      let _ = send_friend_request_signed_native(world, cfg, to_user_id, emit)
+      let _ = send_friend_request_signed_native(world, cfg, to_user_id, emit, roster_hint~)
       cfg
     }
     link_ui::Cmd::AcceptFriendRequest(request_id, _verified) => {
-      match accept_friend_request_native(world, cfg, request_id, emit) {
+      match accept_friend_request_native(world, cfg, request_id, emit, roster_hint~) {
         Ok(_) => ()
         Err(e) => emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("同意好友请求失败：" + e)))
       }
@@ -8881,7 +8907,7 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("忽略好友请求失败：" + format_http_error_short(st, resp_body))))
         return cfg
       }
-      let _ = hydrate_all_native(world, cfg, emit)
+      let _ = hydrate_all_native_opts(world, cfg, false, emit, roster_hint~)
       emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已忽略好友请求")))
       cfg
     }
@@ -8931,7 +8957,7 @@ pub fn handle_cmd_native_step_opts(
         world, cfg.home_dir, peer_user_id, "", "", pinned_root, face_to_face, clock_now_ms(world),
       ) {
         Ok(_) => {
-          let _ = hydrate_all_native(world, cfg, emit)
+          let _ = hydrate_all_native_opts(world, cfg, false, emit, roster_hint~)
           emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted(if face_to_face { "已当面核对" } else { "已核对安全码" })))
         }
         Err(e) => {
@@ -8963,7 +8989,7 @@ pub fn handle_cmd_native_step_opts(
       let promoted = mode_after == "persistent" || pj.get_bool("promoted").unwrap_or(false) || state_after == "promoted"
       if promoted {
         emit(link_ui::Ev::ChannelPromoteUpdated(channel_id, link_ui::PromoteState::Promoted))
-        let _ = hydrate_all_native(world, cfg, emit)
+        let _ = hydrate_all_native_opts(world, cfg, false, emit, roster_hint~)
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已长期保留（临时接入的 AI 不会变成常驻）")))
       } else {
         emit(link_ui::Ev::ChannelPromoteUpdated(channel_id, link_ui::PromoteState::PendingByMe))
@@ -9059,7 +9085,7 @@ pub fn handle_cmd_native_step_opts(
                   Ok(Some(idj)) => short_id(idj.get_str("root_id").unwrap_or(""))
                   _ => ""
                 }
-                let sync_rc = hydrate_all_native(world, next_cfg, emit)
+                let sync_rc = hydrate_all_native_opts(world, next_cfg, false, emit, roster_hint~)
                 if sync_rc != 0 {
                   emit(link_ui::Ev::HydrateAccount(email, gen_root_short, 0L, true, false))
                 }
@@ -9073,7 +9099,7 @@ pub fn handle_cmd_native_step_opts(
                 return next_cfg
               }
               Err(e) => {
-                let sync_rc = hydrate_all_native(world, next_cfg, emit)
+                let sync_rc = hydrate_all_native_opts(world, next_cfg, false, emit, roster_hint~)
                 if sync_rc == 1 {
                   emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, false))
                 }
@@ -9082,7 +9108,7 @@ pub fn handle_cmd_native_step_opts(
               }
             }
           }
-          let sync_rc = hydrate_all_native(world, next_cfg, emit)
+          let sync_rc = hydrate_all_native_opts(world, next_cfg, false, emit, roster_hint~)
           if sync_rc == 1 {
             emit(link_ui::Ev::HydrateAccount(email, "", 0L, true, false))
             emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("已注册并登录账号：" + email + "（首次同步失败，当前离线，恢复网络后可重试刷新）")))
@@ -9128,7 +9154,7 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::HydrateClock(pre_now_ms))
         emit(link_ui::Ev::ApprovalUpdated(challenge_id, link_ui::ApprovalStatus::Expired))
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("该审批请求已到期，未签署或提交")))
-        let _ = hydrate_all_native(world, cfg, emit)
+        let _ = hydrate_all_native_opts(world, cfg, false, emit, roster_hint~)
         return cfg
       }
       let auth_uid = load_auth_user_id_native(world, cfg.home_dir)
@@ -9186,7 +9212,7 @@ pub fn handle_cmd_native_step_opts(
         emit(link_ui::Ev::HydrateClock(now_ms))
         emit(link_ui::Ev::ApprovalUpdated(challenge_id, link_ui::ApprovalStatus::Expired))
         emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("该审批请求已到期，未签署或提交")))
-        let _ = hydrate_all_native(world, cfg, emit)
+        let _ = hydrate_all_native_opts(world, cfg, false, emit, roster_hint~)
         return cfg
       }
       let cbor_bytes = match approval_decision_cbor_native(
@@ -9343,7 +9369,7 @@ pub fn handle_cmd_native_step_opts(
       cfg
     }
     link_ui::Cmd::RefreshAll => {
-      let _ = hydrate_all_native_opts(world, cfg, silent_genesis, emit)
+      let _ = hydrate_all_native_opts(world, cfg, silent_genesis, emit, roster_hint~)
       cfg
     }
     link_ui::Cmd::QueryOutcome(channel_id, req_id) => {
@@ -10242,7 +10268,7 @@ pub fn handle_cmd_native_step_opts(
       })
       emit(link_ui::Ev::HydrateHistoryRecoveryPending(false))
       emit(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
-      let _ = hydrate_all_native_opts(world, cfg, silent_genesis, emit)
+      let _ = hydrate_all_native_opts(world, cfg, silent_genesis, emit, roster_hint~)
       if integrity_failed_channels > 0 {
         emit(link_ui::Ev::RecoveryDrillDone(true, link_ui::Notice::ChatsLeftOut(integrity_failed_channels)))
       } else {

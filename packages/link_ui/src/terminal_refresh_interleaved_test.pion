@@ -1,0 +1,438 @@
+// Real desktop event consumption, with both workers recording in memory.
+import "link_core"
+import "link_model" as model
+
+test "two clears before either list finishes hold the title, unread room and reviewed line separately" {
+  let p = computer_test_page()
+  let (g, once, life) = p.reviewed_redraw(false)
+  let titles = p.titles.length()
+  p.reload_terminal()
+  // A's last local event can land after B has cleared both rooms.
+  (p.tell)(.PeopleDoubted(ImmArray::new()))
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 4, 1)
+  debug_assert(p.titles.length() == titles && p.redraw_dot() && once.cancelled.load() == 0, "still missing B")
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 4, 1)
+  debug_assert(p.titles.length() == titles && p.redraw_dot(), "A cannot publish or prune B")
+  p.redraw_rooms(true)
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 4, 1)
+  debug_assert(p.titles.length() == titles + 1 && p.titles[titles] == "May" && p.redraw_dot(), "B is visible before Done")
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 4, 2)
+  debug_assert(p.local[1] is .Terminal(n, "next", .Line("reviewed line"), _, _) && n == g &&
+    once.cancelled.load() == 0 && p.redraw_dot(), "only the approved request")
+  p.end()
+}
+
+test "a roster filled before connecting still owes a Done during the next redraw" {
+  let p = computer_test_page()
+  p.reload_terminal()
+  p.redraw_rooms(false)
+  p.t.run_for(350.0)
+  debug_assert(p.redraw_dot() && p.button(computer_connect()), "ordinary page released without Done")
+  let g = p.share()
+  let life = p.permit()
+  let once = p.permit()
+  p.reload_terminal()
+  p.propose(g, "first", "approved")
+  p.press(terminal_run())
+  p.ev(.TerminalReady(g, "first", once, life))
+  debug_assert(p.sent.length() == 2 && p.sent[1] is .Allow(n, "first") && n == g, "one approval after connecting")
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 2, 0)
+  debug_assert(p.redraw_dot() && p.titles[p.titles.length() - 1] == "Maya", "A predates the offer")
+  p.redraw_rooms(true)
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 2, 0)
+  debug_assert(p.redraw_dot() && p.titles[p.titles.length() - 1] == "May", "the new roster is visible")
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 2, 1)
+  debug_assert(p.local[0] is .Terminal(n, "first", .Line("approved"), _, _) && n == g &&
+    once.cancelled.load() == 0, "launch once after both completions")
+  p.end()
+}
+
+test "switching back between overlapping rosters declines the automatic line once and never dispatches it" {
+  for how in [(false, false), (false, true), (true, false), (true, true)] {
+    let (ready, filled) = how
+    let p = computer_test_page()
+    let g = p.share_continuous()
+    let life = p.permit()
+    let once = p.permit()
+    p.continuous_first(g, life)
+    p.reload_terminal()
+    p.redraw_rooms(true)
+    p.t.run_for(350.0)
+    p.reload_terminal()
+    p.automatic_line(g, "wait", "never sent")
+    if ready { p.ev(.TerminalReady(g, "wait", once, life)) }
+    if filled { p.redraw_rooms(false) }
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.t.run_for(350.0)
+    check_refresh_terminal(p, g, life, 4, 1)
+    p.press(terminal_switch_back())
+    debug_assert(!p.button(terminal_switch_back()) && p.redraw_dot() &&
+      p.titles[p.titles.length() - 1] == (if filled { "Maya" } else { "May" }), "B still owes its completion")
+    if !ready {
+      check_refresh_terminal(p, g, life, 4, 1)
+      p.ev(.TerminalReady(g, "wait", once, life))
+    }
+    debug_assert(p.sent.length() == 5 && p.sent[4] is .Finish(n, "wait", .Declined) && n == g, "one immediate decline")
+    if !filled { p.redraw_rooms(false) }
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.ev(.TerminalReady(g, "wait", once, life))
+    p.ev(.Finished(g, "wait", .Declined))
+    check_refresh_terminal(p, g, life, 5, 1)
+    p.last_line("first line")
+    debug_assert(p.redraw_dot() && p.titles[p.titles.length() - 1] == "Maya", "same unread room after the rename")
+    p.propose(g, "after", "manual")
+    p.end()
+  }
+}
+
+test "a doubt or revocation at the first of two local completions takes effect in that drain" {
+  let base = computer_sample()
+  let ch = base.onboarding.channels[0]
+  let losses : Array[model::Ev] = [
+    .PeopleDoubted([ch.people[1].user_id].to_imm()),
+    .LinkDisconnected(ch.channel_id, base.links[1].link_id),
+    .ChatPeople(ch.channel_id, [ch.people[0], model::ChatPerson::{ ..ch.people[1], here: false }].to_imm()),
+  ]
+  for loss in losses {
+    let p = computer_test_page(snap=base)
+    let (g, once, life) = p.reviewed_redraw(false)
+    p.reload_terminal()
+    (p.tell)(loss)
+    if !(loss is .PeopleDoubted(_)) { (p.tell)(.PeopleDoubted(ImmArray::new())) }
+    p.redraw_rooms(false)
+    p.t.frame()
+    p.refresh_stopped(g, life, once)
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.ev(.TerminalReady(g, "next", p.permit(), p.permit()))
+    p.refresh_stopped(g, life, once)
+    p.end()
+  }
+}
+
+test "a failed logout cannot revive the old grant or discard the restored socket's first roster" {
+  let p = computer_test_page()
+  let (old, previous, original) = p.reviewed_redraw(false)
+  p.redraw_rooms(false)
+  p.t.run_for(350.0)
+  test_open_history(p.t)
+  p.press(shown_name_or_me(p.snap))
+  p.press(say_sign_out())
+  let mut sent = false
+  for cmd in p.chat { if cmd is .SwitchAccount("") { sent = true } }
+  debug_assert(sent, "real local decision")
+  p.refresh_stopped(old, original, previous)
+  p.press(computer_connect())
+  debug_assert(!p.button(terminal_to_text()), "no new offer on the outgoing account")
+  p.ev(.AccountChanged)
+  // The restored socket can begin before the failure notice. Neither the
+  // notice nor an ordinary identity update can settle this new round.
+  p.reload_terminal()
+  p.redraw_rooms(false)
+  (p.tell)(.StatusNotice(.NotSignedOut))
+  p.t.run_for(350.0)
+  let g = p.share()
+  let life = p.permit()
+  let once = p.permit()
+  p.propose(g, "next", "new approval")
+  p.press(terminal_run())
+  p.ev(.TerminalReady(g, "next", once, life))
+  (p.tell)(.IdentityPrepChanged(.Idle, false))
+  (p.tell)(.MonoidLoginState(false, .Nothing))
+  (p.tell)(.StatusNotice(.NotSignedOut))
+  (p.answer)(.Terminal(old, "next", "late", true, false))
+  p.ev(.TerminalReady(old, "next", previous, original))
+  p.ev(.Finished(old, "next", .Failed))
+  p.ev(.Stopped(old, .Failed))
+  check_refresh_terminal(p, g, life, 7, 2)
+  debug_assert(g != old && p.sent[6] is .Allow(n, "next") && n == g && !ts_shows(p.t, "late") &&
+    p.redraw_dot() && once.cancelled.load() == 0, "same request id, different offer")
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 7, 3)
+  debug_assert(p.local[2] is .Terminal(n, "next", .Line("new approval"), _, _) && n == g,
+    "no old debt and no early dispatch")
+  p.end()
+}
+
+test "a desktop without an offer balances the new socket before and after a buffered account announcement" {
+  let d = DesktopRefresh::new()
+  let user = model::Ev::HydrateAccount("lin@example.com", "one", 0L, true, true)
+  let list = model::Ev::PeopleDoubted(ImmArray::new())
+  let ok = model::Ev::ServerSyncDone(true, .Nothing)
+  d.receive(user)
+  d.receive(.Computer(.AccountChanged))
+  debug_assert(d.filling == 0 && d.syncing == 0, "the old generation ended")
+  d.receive(user)
+  d.receive(.AccountSwitched("lin@example.com"))
+  d.receive(.HydrateAccount("lin@example.com", "one", 0L, true, false))
+  d.receive(.HydrateAccount("lin@example.com", "", 0L, true, true))
+  d.receive(.HydrateAccount("", "", 0L, false, false))
+  d.receive(.ServerSyncDone(false, .Nothing))
+  debug_assert(d.filling == 1 && d.syncing == 1, "offline, recovery and failure cannot settle B")
+  d.receive(user)
+  d.receive(list)
+  d.receive(ok)
+  debug_assert(d.filling == 1 && d.syncing == 1, "one of two")
+  d.receive(list)
+  d.receive(ok)
+  d.receive(ok)
+  debug_assert(d.filling == 0 && d.syncing == 0, "no debt or credit from a duplicate")
+  d.receive(.HydrateAccount("lin@example.com", "", 0L, false, true))
+  d.receive(user)
+  d.receive(list)
+  d.receive(ok)
+  debug_assert(d.filling == 1 && d.syncing == 1, "an unsigned online list has its own pair")
+  d.receive(.ClearChatsFailed(.ClearChatsNotDeleted))
+  debug_assert(d.filling == 0 && d.syncing == 0, "partial local deletion retired the generation")
+  d.receive(user)
+  d.receive(.LocalChatsCleared)
+  debug_assert(d.filling == 0 && d.syncing == 0, "complete local deletion did too")
+}
+
+test "a late account announcement cannot pay a new socket's Done or leave an old terminal alive" {
+  let p = computer_test_page()
+  let (old, retired, previous) = p.reviewed_redraw(false)
+  p.redraw_rooms(false)
+  p.ev(.AccountChanged)
+  debug_assert(p.sent.length() == 4 && p.local.length() == 2 && p.local[1] is .TerminalStop(n) && n == old &&
+    retired.cancelled.load() == 1 && previous.cancelled.load() == 1 && !p.button(terminal_stop()),
+    "the runtime already discarded the old slot")
+  p.press(computer_connect())
+  debug_assert(!p.button(terminal_to_text()), "old room still drawn but unusable")
+  // B starts before the buffered announcement and C follows it.
+  p.reload_terminal()
+  (p.tell)(.AccountSwitched(p.snap.onboarding.account_email))
+  p.reload_terminal()
+  (p.tell)(.HydrateProfile(p.snap.onboarding.handle, p.snap.onboarding.display_name))
+  (p.tell)(.WsConnectionState(true))
+  (p.tell)(.ConnectionStateChanged(.Online))
+  p.redraw_rooms(false)
+  p.redraw_rooms(true)
+  p.t.run_for(350.0)
+  let g = p.share()
+  let life = p.permit()
+  p.propose(g, "next", "new line")
+  p.press(terminal_run())
+  p.ev(.TerminalReady(g, "next", p.permit(), life))
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.ev(.Stopped(old, .Failed))
+  check_refresh_terminal(p, g, life, 6, 2)
+  debug_assert(g != old && p.sent[5] is .Allow(n, "next") && n == g, "B did not settle C")
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 6, 3)
+  debug_assert(p.local[2] is .Terminal(n, "next", .Line("new line"), _, _) && n == g, "only B and C counted")
+  p.end()
+}
+
+// Both outcomes take the actual file-worker reply path. A failure stops
+// locally at once. A final screen closes locally only at the matching ack.
+fn last_receipt_redraw(answer_first : Bool, roster_first : Bool) -> Unit {
+  for failed in [false, true] {
+    let p = computer_test_page()
+    let g = p.share()
+    let life = p.permit()
+    let once = p.permit()
+    p.launched(g, life)
+    p.redraw_message()
+    p.propose(g, "next", "reviewed line")
+    p.press(terminal_run())
+    p.ev(.TerminalReady(g, "next", once, life))
+    check_refresh_terminal(p, g, life, 4, 2)
+    guard p.local[1] is .Terminal(n, "next", .Line("reviewed line"), one, original) && n == g else {
+      panic("expected the approved line before the redraw")
+    }
+    let ack : link_core::ComputerReply = if failed { .Failed } else { .Terminal("", true, true) }
+    if !answer_first { p.reload_terminal(); p.t.frame() }
+    if failed { (p.answer)(.Failed(g, "next")) }
+    else { (p.answer)(.Terminal(g, "next", "last screen", true, true)) }
+    p.t.frame()
+    debug_assert(p.sent.length() == 5, "one answer")
+    if failed {
+      debug_assert(p.sent[4] is .Finish(k, "next", .Failed) && k == g &&
+        p.local.length() == 3 && p.local[2] is .TerminalStop(id) && id == g, "one immediate local stop")
+    } else {
+      debug_assert(p.sent[4] is .Finish(k, "next", .Terminal("last screen", true, true)) && k == g &&
+        p.local.length() == 2, "the final screen precedes the receipt")
+    }
+    let waiting = fn() {
+      p.sent.length() == 5 && p.local.length() == (if failed { 3 } else { 2 }) && life.cancelled.load() == 0 &&
+        once.cancelled.load() == 0 && one.cancelled.load() == 0 && original.cancelled.load() == 0
+    }
+    let titles = p.titles.length()
+    if answer_first { p.reload_terminal() }
+    (p.tell)(.Computer(.Finished(g, "other", ack)))
+    p.t.run_for(350.0)
+    debug_assert(waiting() && p.titles.length() == titles && p.titles[titles - 1] == "Maya" && p.redraw_dot(),
+      "an empty roster outlives the short timer while the answer is unacknowledged")
+    if roster_first {
+      p.redraw_rooms(true)
+      (p.tell)(.ServerSyncDone(true, .Nothing))
+      p.t.run_for(350.0)
+      debug_assert(waiting() && p.titles[p.titles.length() - 1] == "May" && p.redraw_dot(),
+        "a complete refresh updates the chat but cannot retire either permit")
+    }
+    (p.tell)(.Computer(.Finished(g, "next", ack)))
+    p.t.frame()
+    debug_assert(p.redraw_closed(g, once, life, 6) && one.cancelled.load() == 1 && original.cancelled.load() == 1,
+      "retire both grants in the receipt frame")
+    if !roster_first {
+      p.t.run_for(100.0)
+      debug_assert(p.titles.length() == titles && p.redraw_dot(), "ordinary short hold after the receipt")
+      if answer_first {
+        p.t.run_for(250.0)
+        debug_assert(p.titles[p.titles.length() - 1] == "monoid.link" && !p.button(desk_history()),
+          "no terminal timer remains")
+      }
+      p.redraw_rooms(true)
+      (p.tell)(.ServerSyncDone(true, .Nothing))
+    }
+    (p.tell)(.Computer(.Finished(g, "next", ack)))
+    (p.answer)(.Failed(g, "next"))
+    p.t.run_for(350.0)
+    debug_assert(p.redraw_closed(g, once, life, 6) && p.titles[p.titles.length() - 1] == "May" &&
+      (answer_first || p.titles.length() == titles + 1) && p.redraw_dot() && !p.button(terminal_stop()),
+      "no second stop, missing unread or transient empty chat before the short deadline")
+    p.end()
+  }
+}
+
+test "a redraw starting after Finish holds the chat until Finished and then only for the ordinary delay" {
+  last_receipt_redraw(true, false)
+}
+
+test "a redraw ending between Finish and Finished shows the new roster without retiring the permits" {
+  last_receipt_redraw(false, true)
+}
+
+test "a redraw refilled one hundred milliseconds after Finished never shows an empty chat" {
+  last_receipt_redraw(false, false)
+}
+
+test "recovery hints never settle another read and a full rootless roster counts once without an offer" {
+  let d = DesktopRefresh::new()
+  let account = model::Ev::HydrateAccount("lin@example.com", "", 0L, true, true)
+  let list = model::Ev::PeopleDoubted(ImmArray::new())
+  let done = model::Ev::ServerSyncDone(true, .Nothing)
+  d.receive(.HydrateAccount("lin@example.com", "root", 0L, true, true))
+  d.receive(.HydrateHistoryRecoveryPending(true))
+  d.receive(.HydrateDeviceRecoveryRequired(true, "root"))
+  d.receive(.RecoveryDrillDone(false, .PartlyRestored))
+  debug_assert(d.filling == 1 && d.syncing == 1, "a failed recovery had no account event")
+  d.receive(account)
+  d.receive(.HydrateClock(1L))
+  d.receive(.HydrateHistoryRecoveryPending(false))
+  d.receive(.HydrateDeviceRecoveryRequired(true, ""))
+  debug_assert(d.filling == 1 && d.syncing == 1, "a recovery prompt had no roster")
+  d.receive(.Computer(.RootlessRoster))
+  debug_assert(d.filling == 2 && d.syncing == 2, "the hint counts before the clear")
+  d.receive(account)
+  d.receive(list)
+  d.receive(done)
+  debug_assert(d.filling == 1 && d.syncing == 1, "the same account event added nothing")
+  d.receive(list)
+  debug_assert(d.filling == 0 && d.syncing == 1, "the last list is visible but still awaiting Done")
+  d.receive(done)
+  d.receive(.Computer(.RootlessRoster))
+  d.receive(.Computer(.AccountChanged))
+  d.receive(.Computer(.RootlessRoster))
+  debug_assert(d.waiting_account && d.filling == 1 && d.syncing == 1, "a hint alone cannot reopen the account")
+  d.receive(account)
+  d.receive(list)
+  d.receive(done)
+  d.receive(done)
+  debug_assert(!d.waiting_account && d.filling == 0 && d.syncing == 0, "the cut-off start cannot outlive its generation")
+}
+
+test "a rootless list received before sharing waits for its own completion through both kinds of recovery" {
+  for prompt in [false, true] {
+    let p = computer_test_page()
+    p.reload_terminal()
+    p.redraw_rooms(false)
+    p.t.run_for(350.0)
+    debug_assert(p.sent.length() == 0 && p.local.length() == 0 && p.redraw_dot(), "A before connecting")
+    let account = model::Ev::HydrateAccount(p.snap.onboarding.account_email, "", 0L, true, true)
+    if prompt {
+      (p.tell)(account)
+      (p.tell)(.HydrateClock(p.now.v))
+    }
+    (p.tell)(.HydrateHistoryRecoveryPending(true))
+    (p.tell)(.HydrateDeviceRecoveryRequired(true, "root"))
+    if !prompt { (p.tell)(.RecoveryDrillDone(false, .PartlyRestored)) }
+    p.t.run_for(350.0)
+    debug_assert(!p.button(computer_connect()) && p.sent.length() == 0 && p.local.length() == 0, "no sharing during recovery")
+    (p.tell)(.HydrateHistoryRecoveryPending(false))
+    (p.tell)(.HydrateDeviceRecoveryRequired(false, ""))
+    (p.tell)(.Computer(.RootlessRoster))
+    (p.tell)(account)
+    p.redraw_rooms(false)
+    p.t.run_for(350.0)
+    let g = p.share()
+    let life = p.permit()
+    p.propose(g, "one", "approved")
+    p.press(terminal_run())
+    p.ev(.TerminalReady(g, "one", p.permit(), life))
+    check_refresh_terminal(p, g, life, 2, 0)
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.t.run_for(350.0)
+    check_refresh_terminal(p, g, life, 2, 0)
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.t.run_for(350.0)
+    check_refresh_terminal(p, g, life, 2, 1)
+    debug_assert(p.sent[1] is .Allow(a, "one") && a == g &&
+      p.local[0] is .Terminal(n, "one", .Line("approved"), _, _) && n == g, "two full reads and one approval")
+    p.end()
+  }
+}
+
+test "a Ready between a rootless start and its clear cannot dispatch or survive a recovery stop" {
+  for outcome in [(false, true), (true, false), (true, true)] {
+    let (recover, clear_first) = outcome
+    let snap = computer_sample()
+    let p = computer_test_page(snap=model::UiSnapshot::{ ..snap,
+      onboarding: model::OnboardingState::{ ..snap.onboarding, root_id_short: "" } })
+    let g = p.share()
+    let once = p.permit()
+    let life = p.permit()
+    p.propose(g, "one", "approved")
+    p.press(terminal_run())
+    (p.tell)(.Computer(.RootlessRoster))
+    p.ev(.TerminalReady(g, "one", once, life))
+    check_refresh_terminal(p, g, life, 2, 0)
+    if clear_first { p.reload_terminal() }
+    if recover {
+      (p.tell)(.HydrateDeviceRecoveryRequired(true, "root"))
+      (p.tell)(.HydrateDeviceRecoveryRequired(false, ""))
+      p.t.frame()
+      debug_assert(p.sent.length() == 3 && p.sent[2] is .Stop(n) && n == g && p.local.length() == 1 &&
+        p.local[0] is .TerminalStop(id) && id == g && once.cancelled.load() == 1 && life.cancelled.load() == 1,
+        "both recovery shapes stop in the same frame")
+      if !clear_first { p.reload_terminal() }
+    }
+    p.redraw_rooms(true)
+    p.t.run_for(350.0)
+    if !recover { check_refresh_terminal(p, g, life, 2, 0) }
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.t.run_for(350.0)
+    if !recover {
+      check_refresh_terminal(p, g, life, 2, 1)
+      debug_assert(p.local[0] is .Terminal(n, "one", .Line("approved"), _, _) && n == g, "only the original input")
+    } else {
+      debug_assert(p.sent.length() == 3 && p.local.length() == 1 && !p.button(terminal_stop()), "late Done cannot revive it")
+    }
+    p.end()
+  }
+}

@@ -2,7 +2,8 @@
 
 A person offers one device to one agent in a chat. Either the host or a guest can offer
 their own device and choose an agent admitted by any active member. The person at the
-computer approves each file or clipboard action and each new block of terminal input.
+computer approves each file or clipboard action. Terminal input defaults to approval
+for each block. Only the person at that computer can opt in to continuous input.
 Ordinary chat keeps working throughout.
 
 ## Sending and receiving
@@ -57,7 +58,7 @@ even if sending `closed` fails. Never restore a connection from the chat log.
 
 The desktop selects exactly one mode when offering the session. Bind that mode to the
 session ID. An `Offer` allows only the three text requests below. It never enables terminal
-input. Changing modes requires a new offer and a new session ID.
+input. Switching between text and terminal sharing requires a new offer and session ID.
 
 | Request | Person at the computer | Successful reply |
 | --- | --- | --- |
@@ -67,19 +68,41 @@ input. Changing modes requires a new offer and a new session ID.
 
 A `TerminalOffer(shell)` allows only `Terminal(Line(text))`, `Terminal(Screen)` and
 `Terminal(Interrupt)` proposals. Only the person at the desktop can initiate sharing.
-When they choose to share and again before the first Run, identify the selected agent.
-Explain that input runs with the person's local privileges and that each new block
-requires their approval. After the first approved run, the selected agent can request
+For continuous input, require a separate confirmation before sharing. Identify the
+selected agent by its owner and link suffix, with its display name shown separately.
+In every supported language, explain that the agent can run programs, use the
+network and read, write or delete files on this computer with the current user's
+privileges, including outside the project. Even answers to program prompts go
+straight to the terminal. The agent and its model receive output, which can
+include content outside the project. When sharing with the other person's
+agent, explain that they may see this output too. Keep this choice local to that session.
+Never send or restore it. Recheck the displayed choices before confirming. Once
+connected, a change of display name alone leaves the selected name and grant intact.
+Changes to membership, ownership or the room or link generation end that grant.
+After the first approved run, the selected agent can request
 further output and interrupt this terminal during this connection. The agent and its
 model may see both the current display and lines that recently scrolled out of view.
 The person can stop sharing at any time. This ends the terminal and may stop programs
 running in it.
 
-Sharing alone starts no process. Show the entire proposed input, including line breaks,
-before enabling Run. Show an explicit empty input as Enter. After the person chooses
-Run and the desktop rechecks permission, send exactly that input followed by one Enter.
+Sharing alone starts no process. By default, identify the agent and explain the risks
+when sharing and before the first Run. Show the entire proposal, including line
+breaks, before enabling Run. In continuous mode, keep the mode, agent, deadline
+and controls visible. Show only the last input sent even if the terminal does not echo
+it. Keep it separate from the current screen and any new proposal. Retain its
+scroll position until the next input is sent.
+Clear it when sharing ends. Show an explicit empty input as Enter. In either
+case recheck permission for each request before sending exactly that input
+followed by one Enter.
 Never replay or retry input. Only the first approved line can start a terminal. Each
 connection can have at most one instance.
+
+In continuous mode, restore per-input approval immediately when the person switches
+back, presses Interrupt or presses Escape. A second distinct Escape within two
+seconds stops sharing. Decline an unsent automatic input once its authorization
+arrives, or immediately if already authorized. Preserve the actual result of
+dispatched work. Enabling continuous input again requires a fresh offer.
+An agent's Interrupt never changes this choice.
 
 Once the first approved line has returned a confirmed live result, the desktop can
 handle each new `Screen` or `Interrupt` request for that same instance without another
