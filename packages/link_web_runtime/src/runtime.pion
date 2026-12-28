@@ -73,6 +73,8 @@ struct WebRuntime {
   mut admit_retry_attempt : Int
   mut ensuring_guest : Bool
   mut guest_reset_retried : Bool
+  /// When the server said last that it knows nobody by this device (0: not since the page is open).
+  mut forgotten_ms : Int64
   guest_waiters : Array[(() -> Unit, (link_ui::Notice, Option[link_ui::LinkTrouble]) -> Unit)]
   mut guest_lookup_key : String
   mut admitting_links : Array[String]
@@ -208,6 +210,7 @@ fn forget_who_was_here(r : WebRuntime) -> Unit {
   r.refresh_only_waiters.clear()
   r.ensuring_guest = false
   r.guest_reset_retried = false
+  r.forgotten_ms = 0L
   r.guest_waiters.clear()
   r.guest_lookup_key = ""
   r.admitting_links = []
@@ -377,7 +380,6 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
   }
   r.refreshing = true
   let gen = r.state_gen
-  let req_device_id = r.state.device_id
   send_http_inner(
     r,
     "POST",
@@ -393,12 +395,6 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
       if gen != r.state_gen {
         return ()
       }
-      if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
-        r.refreshing = false
-        r.refresh_waiters.clear()
-        r.refresh_only_waiters.clear()
-        return ()
-      }
       r.refreshing = false
       let waiters : Array[PendingRefreshWaiter] = []
       for w in r.refresh_waiters {
@@ -410,6 +406,11 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
         only_cbs.push(cb)
       }
       r.refresh_only_waiters.clear()
+      // (nothing was done of what was asked for as who they were there: whoever still wants it asks again)
+      let ask_again = fn(ok : Bool) -> Unit {
+        for w in waiters { (w.req.on_done)(0, never_left) }
+        for cb in only_cbs { cb(ok, if ok { st } else { 0 }, if ok { body } else { never_left }) }
+      }
       if parse_http_status_ok(st) {
         let j = json::parse(body).unwrap_or(json::Json::null())
         let tok = j.get_str("session_token").unwrap_or("")
@@ -424,12 +425,8 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
             // (forgotten there, they were told of anew by another device of theirs, which may not know of all that this one does)
             is_there_as(r, uid)
             r.state.keychain_uploaded = false
-            save_state(r)
-            upload_keychain_if_needed(r, fn(_told : Result[Unit, link_ui::Notice]) -> Unit {
-              for w in waiters { (w.req.on_done)(0, never_left) }
-              for cb in only_cbs { cb(true, st, body) }
-            })
-            return ()
+            force_ws_reconnect(r)
+            return ask_again(true)
           }
           save_state(r)
           for w in waiters {
@@ -441,12 +438,9 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
           return ()
         }
       }
-      // (nothing was done of what was asked for as who they were there: whoever still wants it asks again)
-      if st == 401 && parse_error_code(body) == "unauthorized" && !r.state.goes_on_there() {
+      if st == 401 && parse_error_code(body) == "unauthorized" && may_be_anew(r) {
         is_forgotten(r)
-        for w in waiters { (w.req.on_done)(0, never_left) }
-        for cb in only_cbs { cb(false, 0, never_left) }
-        return ()
+        return ask_again(false)
       }
       // (another device of theirs put this one out: their chain comes with that, and says so itself)
       if st == 403 && parse_error_code(body) == "device_revoked" {
@@ -464,26 +458,36 @@ fn start_guest_refresh_inner(r : WebRuntime) -> Unit {
   )
 }
 
+/// Whether nothing is given up when the server has them as somebody else than before.
+fn may_be_anew(r : WebRuntime) -> Bool { !r.state.goes_on_there() && !is_local_device_revoked(r.state) }
+
 /// The server knows nobody by this device: it forgets whoever has no chat there and was not seen for a month. Here they are who
 /// they were, with the same devices, and to the server they are nobody yet, till there is something to tell it.
 fn is_forgotten(r : WebRuntime) -> Unit {
+  // (it forgets nobody in a day. Where it says so again that soon, it is not told of them on and on)
+  let now = r.page.now()
+  let again = now - r.forgotten_ms < 24L * link_hour_ms
+  r.forgotten_ms = now
   let was_in = r.state.in_account
   is_there_as(r, "")
   r.state.session_token = ""
   r.state.session_expires_at_ms = 0L
   r.state.keychain_uploaded = false
   r.state.in_account = false
+  is_nobody_there(r, was_in)
+  if !again { is_known_again(r) }
+}
+
+/// As it is kept now, the server has nobody for them. `was_in`: they were signed in as whom it had.
+fn is_nobody_there(r : WebRuntime, was_in : Bool) -> Unit {
   drop_ws(r)
   save_state(r, named=true)
   if was_in && r.page.sign_in is None { tell_sign_in(r.page) }
-  is_known_again(r)
 }
 
-/// Whoever the server forgot and has something here is told of again before it is needed: another device of theirs, or chats to
-/// take along to the next one. (Whoever has nothing of that is a new one to it as they begin something.)
+/// Whoever the server forgot is told of again before it is needed, if there is something here to know them for.
 fn is_known_again(r : WebRuntime) -> Unit {
-  let has_past = r.state.keychain_entries_b64.length() > 1 || r.state.has_chat_there()
-  if r.state.user_id != "" || !has_past || r.page.active_clear_in_flight { return () }
+  if r.state.user_id != "" || !r.state.has_past() || r.page.active_clear_in_flight { return () }
   ensure_guest_then(r, "", fn() -> Unit { () }, fn(_why : link_ui::Notice, _trouble : Option[link_ui::LinkTrouble]) -> Unit { () })
 }
 
@@ -629,7 +633,9 @@ fn notice_for_box_too_old(page : WebPage, resp : String, fallback : link_ui::Not
   }
 }
 
-fn upload_keychain_if_needed(r : WebRuntime, on_ready : (Result[Unit, link_ui::Notice]) -> Unit) -> Unit {
+/// Tells the server, which has them, of what it does not have of their chain. `anew`: it turned out on the way that it has them
+/// as somebody else than before by now, or as nobody.
+fn upload_keychain_if_needed(r : WebRuntime, on_ready : (Result[Unit, link_ui::Notice]) -> Unit, anew : () -> Unit) -> Unit {
   if r.state.keychain_uploaded {
     on_ready(Ok(()))
     return ()
@@ -639,7 +645,12 @@ fn upload_keychain_if_needed(r : WebRuntime, on_ready : (Result[Unit, link_ui::N
     on_ready(Err(link_ui::Notice::Failed(link_ui::Why::Again)))
     return ()
   }
-  upload_keychain_from(r, 0, on_ready)
+  let was = r.state.user_id
+  upload_keychain_from(r, 0, fn(res : Result[Unit, link_ui::Notice]) -> Unit {
+    // (nobody is made there of whoever is about to be cleared)
+    let as_who = r.state.user_id
+    if res is Err(_) && as_who != was && (as_who != "" || !r.page.active_clear_in_flight) { anew() } else { on_ready(res) }
+  })
 }
 
 /// Tells the server of the `i`th entry of their chain and of all after that, one by one. It says 409 to one that it has.
@@ -662,9 +673,7 @@ fn upload_keychain_from(r : WebRuntime, i : Int, on_ready : (Result[Unit, link_u
   let gen = r.state_gen
   let req_device_id = r.state.device_id
   api_request(r, "POST", "/api/v1/me/keychain/entries", body, false, true, fn(st : Int, resp : String) -> Unit {
-    if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
-      return ()
-    }
+    if gen != r.state_gen { return () }
     let taken = st == 409 && parse_error_code(resp) == "device_id_taken"
     if parse_http_status_ok(st) || (st == 409 && !taken) {
       upload_keychain_from(r, i + 1, on_ready)
@@ -672,9 +681,7 @@ fn upload_keychain_from(r : WebRuntime, i : Int, on_ready : (Result[Unit, link_u
     }
     // (forgotten there, another device of theirs came back before this one, as somebody apart. They cannot be put together there
     // any more, so this one is somebody new)
-    if taken && !r.state.goes_on_there() {
-      reset_guest_identity(r)
-    }
+    if taken && may_be_anew(r) { reset_guest_identity(r) }
     r.page.log("monoid.link keychain upload failed: HTTP " + st.to_string())
     on_ready(Err(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))))
   })
@@ -687,29 +694,22 @@ fn kept_entry_body(st : WebState, i : Int) -> Result[String, String] {
   Ok(entry_told(entry, raw, if i == 0 { ("root_id", json::Json::str(st.root_id_b64)) } else { ("expected_head_seq", json::Json::int(entry.seq - 1L)) }))
 }
 
-fn finish_guest_waiters(r : WebRuntime) -> Unit {
+/// Nobody waits for the account any more: whoever did, to be told now.
+fn take_guest_waiters(r : WebRuntime) -> Array[(() -> Unit, (link_ui::Notice, Option[link_ui::LinkTrouble]) -> Unit)] {
   let waiters : Array[(() -> Unit, (link_ui::Notice, Option[link_ui::LinkTrouble]) -> Unit)] = []
-  for w in r.guest_waiters {
-    waiters.push(w)
-  }
+  for w in r.guest_waiters { waiters.push(w) }
   r.guest_waiters.clear()
   r.ensuring_guest = false
-  for w in waiters {
-    (w.0)()
-  }
+  waiters
+}
+
+fn finish_guest_waiters(r : WebRuntime) -> Unit {
+  for w in take_guest_waiters(r) { (w.0)() }
 }
 
 /// There is no account for them now. `link`: nor will there be one by the link they came with, which lets nobody in any more.
 fn fail_guest_waiters(r : WebRuntime, err : link_ui::Notice, link~ : Option[link_ui::LinkTrouble] = None) -> Unit {
-  let waiters : Array[(() -> Unit, (link_ui::Notice, Option[link_ui::LinkTrouble]) -> Unit)] = []
-  for w in r.guest_waiters {
-    waiters.push(w)
-  }
-  r.guest_waiters.clear()
-  r.ensuring_guest = false
-  for w in waiters {
-    (w.1)(err, link)
-  }
+  for w in take_guest_waiters(r) { (w.1)(err, link) }
 }
 
 fn hydrate_account_ui(r : WebRuntime) -> Unit {
@@ -728,9 +728,15 @@ fn account_told(r : WebRuntime) -> Unit {
 /// is over stays here.
 fn reset_guest_identity(r : WebRuntime) -> Unit {
   let before = r.state
+  let asked : Array[HttpReq] = []
+  for req in r.reqs { if still_asked(r, req) { asked.push(req) } }
+  cancel_all_in_flight_http(r, false)
   r.state = WebState::empty()
   r.state.display_name = before.display_name
   r.state.chat_up = before.chat_up
+  // (these two are of this device, whoever it is)
+  r.state.group = before.group
+  r.state.sign_in = before.sign_in
   for ch in before.channels {
     if !ch.over { ch.begun = Begun::Here }
     r.state.upsert_channel(ch)
@@ -738,7 +744,12 @@ fn reset_guest_identity(r : WebRuntime) -> Unit {
   for m in before.messages { r.state.messages.push(m) }
   r.state.all_due()
   for u in before.unsent { r.state.upsert_unsent(u) }
-  r.verified_chains.clear()
+  is_there_as(r, "")
+  is_nobody_there(r, before.in_account)
+  // (there is no other device of theirs any more)
+  tell_kept_elsewhere(r.page)
+  // (what was asked for as who they were: whoever still wants it asks again)
+  for req in asked { (req.on_done)(0, never_left) }
 }
 
 fn put_display_name(r : WebRuntime, on_done : (Int, String) -> Unit) -> Unit {
@@ -746,8 +757,8 @@ fn put_display_name(r : WebRuntime, on_done : (Int, String) -> Unit) -> Unit {
   api_request(r, "PATCH", "/api/v1/me", body, true, true, on_done)
 }
 
-/// `anew`: they are somebody new to the server just now, and will not be that once more.
-fn do_guest_auth_request(r : WebRuntime, anew~ : Bool = false) -> Unit {
+/// The server makes somebody of them, or knows them already. (`tries`: `ensure_guest_then`)
+fn do_guest_auth_request(r : WebRuntime, tries~ : Int = 0) -> Unit {
   if r.state.device_id == "" {
     let now_ms = r.page.now()
     match generate_local_device_and_genesis(r.state, now_ms, r.page.randoms()) {
@@ -760,16 +771,10 @@ fn do_guest_auth_request(r : WebRuntime, anew~ : Bool = false) -> Unit {
     }
   }
   let gen = r.state_gen
-  let req_device_id = r.state.device_id
   let said_name = r.state.display_name
   let body = build_guest_auth_body(r.state.pk_device_sign_b64, said_name, r.guest_lookup_key)
   send_http_inner(r, "POST", "/api/v1/auth/guest", body, true, false, false, true, false, false, fn(st : Int, resp : String) -> Unit {
     if gen != r.state_gen {
-      return ()
-    }
-    if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
-      r.ensuring_guest = false
-      r.guest_waiters.clear()
       return ()
     }
     if !parse_http_status_ok(st) {
@@ -780,7 +785,7 @@ fn do_guest_auth_request(r : WebRuntime, anew~ : Bool = false) -> Unit {
         ((st == 409 && (code == "device_id_taken" || code == "conflict")) || st == 401 || st == 404) {
         r.guest_reset_retried = true
         reset_guest_identity(r)
-        do_guest_auth_request(r)
+        do_guest_auth_request(r, tries~)
         return ()
       }
       r.page.log("monoid.link guest auth failed: HTTP " + st.to_string() + " " + code)
@@ -814,31 +819,35 @@ fn do_guest_auth_request(r : WebRuntime, anew~ : Bool = false) -> Unit {
           finish_guest_waiters(r)
         }
         Err(notice) => {
-          if r.state.user_id == "" && !anew { return do_guest_auth_request(r, anew=true) }
+          // (the line comes as that is told after all)
+          schedule_ws_reconnect(r)
           fail_guest_waiters(r, notice)
         }
       }
-    })
+    }, fn() -> Unit { for w in take_guest_waiters(r) { ensure_guest_then(r, r.guest_lookup_key, w.0, w.1, tries=tries + 1) } })
   })
 }
 
-fn ensure_guest_then(r : WebRuntime, lookup_key_b64 : String, on_ok : () -> Unit, on_err : (link_ui::Notice, Option[link_ui::LinkTrouble]) -> Unit) -> Unit {
+/// `on_ok` as the server has them and all of their chain. `tries`: so often it turned out since they began to wait for this that
+/// it has them as somebody else by now, or as nobody.
+fn ensure_guest_then(r : WebRuntime, lookup_key_b64 : String, on_ok : () -> Unit, on_err : (link_ui::Notice, Option[link_ui::LinkTrouble]) -> Unit, tries~ : Int = 0) -> Unit {
   if !r.page.boot_store_done || !r.page.boot_hash_done || r.page.store_corrupt || r.page.tab_locked {
     r.page.log("monoid.link not ready to sign up")
     on_err(link_ui::Notice::Nothing, None)
     return ()
   }
-  if r.state.session_token != "" && r.state.user_id != "" && r.state.keychain_uploaded {
-    on_ok()
+  if tries > 2 {
+    on_err(link_ui::Notice::Failed(link_ui::Why::Again), None)
     return ()
   }
-  if r.state.session_token != "" && r.state.user_id != "" && !r.state.keychain_uploaded {
+  if r.state.session_token != "" && r.state.user_id != "" {
+    // (each on its own: one that hangs holds up nobody else)
     upload_keychain_if_needed(r, fn(res : Result[Unit, link_ui::Notice]) -> Unit {
       match res {
         Ok(_) => on_ok()
         Err(notice) => on_err(notice, None)
       }
-    })
+    }, fn() -> Unit { ensure_guest_then(r, lookup_key_b64, on_ok, on_err, tries=tries + 1) })
     return ()
   }
   r.guest_waiters.push((on_ok, on_err))
@@ -847,7 +856,7 @@ fn ensure_guest_then(r : WebRuntime, lookup_key_b64 : String, on_ok : () -> Unit
   }
   r.ensuring_guest = true
   r.guest_lookup_key = lookup_key_b64
-  do_guest_auth_request(r)
+  do_guest_auth_request(r, tries~)
 }
 
 // ---- WebSocket realtime notifications ----
@@ -1006,6 +1015,20 @@ fn connect_ws(r : WebRuntime) -> Unit {
     return ()
   }
   r.ws_connecting = true
+  if r.state.keychain_uploaded { return open_ws(r) }
+  // (it is told first of what it does not have of their chain: by the line comes what is to be checked against all of that)
+  let id = r.ws_id
+  let goes_on = fn() -> Bool { r.ws_connecting && r.ws_id == id }
+  wait_for_ws(r)
+  ensure_guest_then(r, "", fn() -> Unit { if goes_on() { open_ws(r) } }, fn(_why : link_ui::Notice, _trouble : Option[link_ui::LinkTrouble]) -> Unit {
+    if goes_on() {
+      drop_ws(r)
+      schedule_ws_reconnect(r)
+    }
+  })
+}
+
+fn open_ws(r : WebRuntime) -> Unit {
   let rc = r.page.ws_open(r.ws_id, r.ws_url)
   if rc != 1 {
     r.ws_id = next_id(r.ws_id)
@@ -2654,20 +2677,21 @@ fn do_enter_by_link(r : WebRuntime, request : Int) -> Unit {
       return ()
     }
   }
-  come_in_by_link(r, opened)
+  come_in_by_link(r, opened, 0)
 }
 
-fn come_in_by_link(r : WebRuntime, opened : OpenedJoin) -> Unit {
+/// (`attempt`: `join_by_link`)
+fn come_in_by_link(r : WebRuntime, opened : OpenedJoin, attempt : Int) -> Unit {
   ensure_guest_then(
     r,
     opened.lookup_key_b64,
     fn() {
       // (asked for before, and no answer came)
       if r.state.join_by_link(lookup_hash_b64_from_key_b64(opened.lookup_key_b64)) is Some(_) {
-        let ask = fn() -> Unit { join_by_link(r, opened, 0) }
+        let ask = fn() -> Unit { join_by_link(r, opened, attempt) }
         adopt_already_joined_channel(r, opened, ask, ask)
       } else {
-        join_by_link(r, opened, 0)
+        join_by_link(r, opened, attempt)
       }
     },
     fn(notice : link_ui::Notice, link : Option[link_ui::LinkTrouble]) {
@@ -2681,7 +2705,7 @@ fn come_in_by_link(r : WebRuntime, opened : OpenedJoin) -> Unit {
 }
 
 /// Asks how the chat of the link `opened` stands, and comes in by that. Asked again (`attempt`) where it moved on in between:
-/// an AI was let in there at that moment, or the link was replaced.
+/// an AI was let in there at that moment, or the link was replaced; or where the server knew them no more.
 fn join_by_link(r : WebRuntime, opened : OpenedJoin, attempt : Int) -> Unit {
   if goes_now(r).length() > 0 {
     return once_out(r, fn(out : Bool) -> Unit {
@@ -2698,7 +2722,9 @@ fn join_by_link(r : WebRuntime, opened : OpenedJoin, attempt : Int) -> Unit {
   let prep_body = json_str(json::Json::obj([("lookup_key_b64", json::Json::str(opened.lookup_key_b64))]))
   api_request(r, "POST", "/api/v1/join-links/prepare", prep_body, true, true, fn(st : Int, body : String) -> Unit {
     // (it had forgotten them, as it says to this: they are somebody there again, and come in then)
-    if st == 0 && r.state.user_id == "" { return come_in_by_link(r, opened) }
+    if st == 0 && r.state.user_id == "" {
+      return if attempt < 3 { come_in_by_link(r, opened, attempt + 1) } else { not_in_now(r, opened, link_ui::Why::Again) }
+    }
     if !parse_http_status_ok(st) {
       let say_why = fn() -> Unit {
         match link_refused(st, parse_error_code(body)) {
@@ -6075,8 +6101,8 @@ fn maybe_finish_boot(page : WebPage) -> Unit {
   page.ready = true
   let known : Array[WebRuntime] = []
   for one in page.selves {
-    // (nobody to the server yet, they are here by the chats that they began)
-    let begins = one.state.has_begun() || (one.state.user_id == "" && one.state.channels.length() > 0)
+    // (nobody to the server yet, or not any more, they are here by the chats that they began or had, or by their other devices)
+    let begins = one.state.has_begun() || (one.state.user_id == "" && (one.state.channels.length() > 0 || one.state.has_past()))
     if begins || (one.state.session_token != "" && one.state.user_id != "") { known.push(one) }
   }
   if known.length() > 0 {
@@ -6615,6 +6641,7 @@ fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
     admit_retry_attempt: 0,
     ensuring_guest: false,
     guest_reset_retried: false,
+    forgotten_ms: 0L,
     guest_waiters: [],
     guest_lookup_key: "",
     admitting_links: [],
