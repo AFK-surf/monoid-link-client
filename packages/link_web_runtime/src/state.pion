@@ -163,6 +163,56 @@ pub fn StoredUnsent::clear_sealed(self : StoredUnsent) -> Unit {
   self.sealed_at_ms = 0L
 }
 
+/// How far a chat got that is begun on this device: it is here from the moment that is asked for, with the id and the key it
+/// goes by for good.
+#derive(Eq)
+pub enum Begun {
+  /// The server has it.
+  There
+  /// The server was told nothing of it.
+  Here
+  /// The server was asked for it, and may have it.
+  Asked
+}
+
+/// As it is kept.
+fn Begun::word(self : Begun) -> String {
+  match self { Begun::There => ""; Begun::Here => "here"; Begun::Asked => "asked" }
+}
+
+fn begun_of(word : String) -> Begun {
+  if word == "" { Begun::There } else if word == "here" { Begun::Here } else { Begun::Asked }
+}
+
+/// A link into a chat of mine that the server does not know of yet. Once it does, the link is the chat's.
+pub struct LinkToBe {
+  pub secret_b64 : String
+  pub until_ms : Int64
+  /// As with the link of a chat (`StoredChannel::link_given`).
+  pub given : Bool
+  pub out : Bool
+}
+
+fn LinkToBe::to_json(self : LinkToBe) -> json::Json {
+  json::Json::obj([
+    ("secret_b64", json::Json::str(self.secret_b64)),
+    ("until_ms", json::Json::int(self.until_ms)),
+    ("given", json::Json::bool(self.given)),
+    ("out", json::Json::bool(self.out)),
+  ])
+}
+
+fn LinkToBe::from_json(j : json::Json) -> Option[LinkToBe] {
+  let secret_b64 = j.get_str("secret_b64")?
+  if b64u_or_empty(secret_b64).length() != 32 { return None }
+  Some(LinkToBe::{
+    secret_b64,
+    until_ms: json_get_i64_any(j, "until_ms"),
+    given: j.get_bool("given").unwrap_or(true),
+    out: j.get_bool("out").unwrap_or(false),
+  })
+}
+
 pub struct StoredChannel {
   pub channel_id : String
   pub title : String
@@ -200,10 +250,15 @@ pub struct StoredChannel {
   pub mut answer_alone : Array[String]
   /// Whoever comes in by its link reads it from the first word on (`reads_from_start`): what I say in it waits for nobody.
   pub mut from_start : Bool
-  /// When the link kept here (`join_secret_b64`) ends. 0: not known, or it may have been replaced already.
+  /// When the link kept here (`join_secret_b64`) ends. 0: not known.
   pub mut link_until_ms : Int64
-  /// That link was copied, or handed to another app.
+  /// The page was given that link: somebody may have it.
+  pub mut link_given : Bool
+  /// It was copied, or handed to another app.
   pub mut link_out : Bool
+  pub mut begun : Begun
+  /// The link that takes the place of that one, or is the chat's first.
+  pub mut link_to_be : Option[LinkToBe]
   /// Who came in and whose AI left, as its signed list had it last.
   pub mut changes : Array[StoredChange]
   /// The AIs asked in from here, by link, each with the number it goes by where it runs (`link_core::room_number`): the last ones.
@@ -263,7 +318,10 @@ pub fn StoredChannel::bare(channel_id : String) -> StoredChannel {
     answer_alone: [],
     from_start: false,
     link_until_ms: 0L,
+    link_given: false,
     link_out: false,
+    begun: Begun::There,
+    link_to_be: None,
     changes: [],
     ai_numbers: [],
     ai_names: [],
@@ -370,7 +428,8 @@ let chat_names : ImmArray[String] = [
   "creator_root_id_b64", "peer_user_id", "peer_name", "peer_name_said", "peer_root_id_b64", "peer_account_type",
   "roster_seq", "roster_head_b64", "verified_roster_heads_b64", "current_epoch", "join_epoch", "epoch_keys", "last_seq",
   "last_msg_hash_b64", "sender_seq", "over", "over_reason", "over_by_name", "over_who_name", "pending_op", "order_doubt",
-  "from_start", "link_until_ms", "link_out", "changes", "ai_numbers", "statuses", "answer_alone",
+  "from_start", "link_until_ms", "link_given", "link_out", "changes", "ai_numbers", "statuses", "answer_alone", "begun",
+  "link_to_be",
 ]
 let msg_names : ImmArray[String] = [
   "channel_id", "seq", "epoch_id", "sender_kind", "sender_id", "sender_name", "from_me", "speaker_role", "owner_known",
@@ -717,6 +776,22 @@ pub fn WebState::find_channel(self : WebState, cid : String) -> Option[StoredCha
   None
 }
 
+/// Whether the server is still to be told of the chat: it is on no other device, and nothing can be asked of the server about it.
+pub fn StoredChannel::is_begun(self : StoredChannel) -> Bool {
+  self.begun != Begun::There
+}
+
+pub fn WebState::has_begun(self : WebState) -> Bool {
+  for ch in self.channels { if ch.is_begun() && !ch.over { return true } }
+  false
+}
+
+/// Whether the server has a chat of theirs.
+pub fn WebState::has_chat_there(self : WebState) -> Bool {
+  for ch in self.channels { if !ch.is_begun() { return true } }
+  false
+}
+
 /// The chat made here last, while nobody came into it yet by its link: what was being made as the page was left.
 pub fn WebState::being_made(self : WebState) -> Option[StoredChannel] {
   let n = self.channels.length()
@@ -963,7 +1038,7 @@ pub fn WebState::to_json_str(self : WebState) -> String {
     for one in ch.ai_numbers { ai_numbers.push((one.0, json::Json::str(one.1))) }
     let answer_alone : Array[json::Json] = []
     for id in ch.answer_alone { answer_alone.push(json::Json::str(id)) }
-    ch_arr.push(with_rest([
+    let one : Array[(String, json::Json)] = [
       ("channel_id", json::Json::str(ch.channel_id)),
       ("title", json::Json::str(ch.title)),
       ("task", json::Json::str(ch.task)),
@@ -996,10 +1071,14 @@ pub fn WebState::to_json_str(self : WebState) -> String {
       ("answer_alone", json::Json::arr(answer_alone)),
       ("from_start", json::Json::bool(ch.from_start)),
       ("link_until_ms", json::Json::int(ch.link_until_ms)),
+      ("link_given", json::Json::bool(ch.link_given)),
       ("link_out", json::Json::bool(ch.link_out)),
       ("changes", json::Json::arr(changes)),
       ("ai_numbers", json::Json::obj(ai_numbers)),
-    ], ch.rest))
+    ]
+    if ch.is_begun() { one.push(("begun", json::Json::str(ch.begun.word()))) }
+    if ch.link_to_be is Some(link) { one.push(("link_to_be", link.to_json())) }
+    ch_arr.push(with_rest(one, ch.rest))
   }
   let pin_arr : Array[json::Json] = []
   for p in self.pending_invites {
@@ -1323,7 +1402,10 @@ pub fn WebState::from_json_str(raw : String, parts~ : Array[String] = []) -> Res
       from_start: cj.get_bool("from_start").unwrap_or(false),
       link_until_ms: json_get_i64_any(cj, "link_until_ms"),
       // (what was made before this was kept was copied as it was made)
+      link_given: cj.get_bool("link_given").unwrap_or(cj.get_bool("link_out").unwrap_or(true)),
       link_out: cj.get_bool("link_out").unwrap_or(true),
+      begun: begun_of(cj.get_str("begun").unwrap_or("")),
+      link_to_be: match cj.get("link_to_be") { Some(j) => LinkToBe::from_json(j); None => None },
       changes,
       ai_numbers,
       ai_names: [],

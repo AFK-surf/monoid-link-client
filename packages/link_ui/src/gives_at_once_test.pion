@@ -10,7 +10,8 @@ fn once_link(place : String) -> String { "https://monoid.link/join#" + place }
 
 /// A page with no chat in it yet. What is asked for at a press is answered right there, unless `silent`. `shared`: what went
 /// into the phone's share sheet (`None`: it has none, and copies). A timed failure is for the first invitation only.
-fn once_page(phone : Bool, shared? : Array[String], silent~ : Bool = false, scale~ : Double = 2.0, fail_after? : Double) -> AiInPage {
+/// With `immediate` the chat exists locally in the same round trip, even if the server is unreachable.
+fn once_page(phone : Bool, shared? : Array[String], silent~ : Bool = false, scale~ : Double = 2.0, fail_after? : Double, immediate~ : Bool = false) -> AiInPage {
   let on = (if phone { "phone" } else { "desktop" }) + (if shared is Some(_) { " with a share sheet" } else { "" })
   let none : Option[(model::Ev) -> Unit] = None
   let tell = signals::ref_new(none)
@@ -20,19 +21,25 @@ fn once_page(phone : Bool, shared? : Array[String], silent~ : Bool = false, scal
   let now = signals::ref_new(1000000L)
   let until = now.v + model::STANDALONE_AI_INVITE_TTL_MS
   let first : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let like = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
   let worker = ui::Worker::inline(fn(cmd : model::Cmd, emit : (model::Ev) -> Unit) -> Unit {
     tell.v = Some(emit)
     match cmd {
       model::Cmd::LinkFor(place) => {
         asked.v.push("link " + place)
-        if !silent { emit(model::Ev::Gives(place, model::GivenOut::LinkOf(place), once_link(place), until)) }
+        if !silent { emit(model::Ev::Gives(place, model::GivenOut::LinkOf(place), once_link(if immediate { "ch-new" } else { place }), until)) }
       }
       model::Cmd::WordsFor(place) => {
         asked.v.push("words " + place)
         if !silent { emit(model::Ev::Gives(place, model::GivenOut::WordsOf("inv-" + place), ai_in_words("mlk1_" + place), until)) }
       }
-      model::Cmd::StartChatLinkOnly(_, req, card) => {
+      model::Cmd::StartChatLinkOnly(task, req, card) => {
         asked.v.push("chat " + card + " " + req)
+        if immediate {
+          emit(ai_in_chat(like, "ch-new"))
+          emit(model::Ev::RoomTask("ch-new", task))
+          emit(model::Ev::LinkReadyFor(req, "ch-new", ""))
+        }
         if fail_after is Some(ms) && first.v is Some(root) {
           first.v = None
           let _ = ui::after(root, ms, fn() {
@@ -43,12 +50,16 @@ fn once_page(phone : Bool, shared? : Array[String], silent~ : Bool = false, scal
       }
       model::Cmd::EnterFor(n) => asked.v.push("in \{n}")
       model::Cmd::GaveOut(what) => out.v.push(what)
-      model::Cmd::SendMessage(cid, _, body) => { sent.push(body); asked.v.push("said in " + cid) }
+      model::Cmd::SendMessage(cid, req, body) => {
+        sent.push(body)
+        asked.v.push("said in " + cid)
+        if immediate { emit(model::Ev::MessageSendResult(req, cid, false, false, .NotSent(.Offline))) }
+      }
+      model::Cmd::DiscardPendingSend(cid, req) => asked.v.push("discard " + cid + " " + req)
       model::Cmd::LinkAgain(_) | model::Cmd::EnterByLink | model::Cmd::BringMyAi(_, _) | model::Cmd::StartChatFor(_, _, _) => panic("this core takes no such thing, " + on)
       _ => ()
     }
   })
-  let like = if phone { demo_mobile_snapshot() } else { demo_snapshot() }
   let snap = model::UiSnapshot::{ ..like, is_guest: true, now_ms: now.v, onboarding: model::OnboardingState::{ ..like.onboarding, channels: [] }, messages: [], links: [] }
   let host = sa_host(share=match shared { Some(all) => Some(fn(words : String) -> Bool { all.push(words); true }); None => None })
   let t = ui::Tester::tree(
@@ -154,14 +165,16 @@ test "the link of a new chat is out at the press, and is not given out a second 
     p.press(again)
     p.was_asked(["link " + card, "chat " + card + " " + req, "link " + card], "the same once more")
     debug_assert(given() == (once_link(card), 2), "it is given again, " + p.on)
+    debug_assert(p.out.v.is_empty(), "the device cannot keep a receipt by a card number")
     p.chat_made("ch-new")
+    debug_assert(p.out.v == [model::GivenOut::LinkOf("ch-new")], "the earlier handoff is kept when the chat is made")
+    p.tells([model::Ev::LinkReadyFor(req, "ch-new", "")])
     debug_assert(given() == (once_link(card), 2), "nothing is given out by itself, " + p.on)
     debug_assert(p.can(first) == 0 && p.can(again) == 1, "the chat goes on with what the card said, " + p.on)
     p.press(again)
     debug_assert(p.asked_last(4, "in the chat") == "link ch-new" && given() == (once_link("ch-new"), 3), "the link of the chat, " + p.on)
     debug_assert(p.writes_in() == "said in ch-new", "it is the chat on show, " + p.on)
-    // (what is known of one that went out before its chat was there is not told a second time)
-    debug_assert(p.out.v.length() == 0, "nothing else is to be kept, " + p.on)
+    debug_assert(p.out.v == [model::GivenOut::LinkOf("ch-new")], "one receipt under its chat, " + p.on)
     (p.close)()
   }
 }
@@ -1005,4 +1018,157 @@ test "what an app says of a device that did not keep or wipe the chats names no 
     }
   }
   debug_assert(model::Notice::NotKept.words_in(l, model::OpenedIn::Browser).contains("浏览器"), "as before in a browser")
+}
+
+test "an offline invitation follows its chat from the first press until the link works" {
+  for how in [(true, true), (true, false), (false, false)] {
+    let (phone, shares) = how
+    let shared : Array[String] = []
+    let p = if shares { once_page(phone, shared~, immediate=true) } else { once_page(phone, immediate=true) }
+    p.press(if shares { say_send_link() } else { model::say_copy_link_for_them(lang()) })
+    let (card, req) = p.chat_asked()
+    p.shows(invite_retry(), false, "no warning on the first attempt")
+    p.shows(intro_wait_peer(), true, "the chat was made at the press")
+    p.tells([model::Ev::LinkWaits("ch-new", true)])
+    p.no_good(false, false, "the invitation can still work")
+    p.shows(invite_not_ready(), true, "the peer cannot join yet")
+    p.shows(invite_retry(), true, "return once online")
+    p.shows(intro_wait_peer(), false, "the link must work first")
+    let send_it = if phone { say_copied_for_them() } else { desk_link_copied() }
+    p.shows(send_it, false, "no instruction to send an inactive link")
+    p.shows(invite_copied(), !shares, "a clipboard receipt only for a copy")
+    p.press(if shares { model::say_send_link_again(lang()) } else { model::say_copy_link_again(lang()) })
+    p.was_asked(["link " + card, "chat " + card + " " + req, "link ch-new"], "the same chat gives the link again")
+    if shares {
+      debug_assert(shared == [once_link("ch-new"), once_link("ch-new")], p.on)
+    } else {
+      debug_assert(p.t.clipboard_writes() == 2 && p.t.clipboard() == once_link("ch-new"), p.on)
+    }
+    debug_assert(p.out.v == [model::GivenOut::LinkOf("ch-new")], "one receipt, before or after local creation")
+    p.shows(invite_retry(), true, "a second press does not make the invitation ready")
+    debug_assert(p.writes_in() == "said in ch-new", p.on)
+    p.shows(model::say_sends_when_back(lang()), true, "writes in the local chat")
+    p.shows(invite_retry(), true, "still visible with a message in the chat")
+    p.tells([model::Ev::LinkWaits("ch-elsewhere", true), .LinkWaits("ch-elsewhere", false)])
+    debug_assert(iw_count(p.t, invite_retry()) == 1, p.on)
+    p.tells([model::Ev::LinkWaits("ch-new", false)])
+    p.shows(invite_retry(), false, "the link is ready")
+    // The usual phone heading goes away once a message is present.
+    p.shows(intro_wait_peer(), !phone, "the usual conversation")
+    p.shows(send_it, !shares, "the copied link can be used now")
+    debug_assert(p.sent == ["hello"], "the page did not send a second time")
+    (p.close)()
+  }
+}
+
+test "an offline invitation restored with its chat can still expire" {
+  for phone in [true, false] {
+    let p = once_page(phone)
+    let id = "ch-new"
+    let u = model::UnsentMessage::{ channel_id: id, req_id: "m-one", body: "Edit the draft.", at_ms: p.now.v, state: .WaitsForNet, alone: false }
+    p.tells([ai_in_chat(p.like, id), .RoomTask(id, u.body), .UnsentMessages([u].to_imm()), .GivenBefore(id, true, "", 0L), .LinkWaits(id, true), .GoOnWith(id)])
+    p.shows(invite_retry(), true, "restored without another press")
+    debug_assert(iw_count(p.t, u.body) == 1, "the preview is not a second message")
+    p.press(say_do_not_send())
+    p.tells([model::Ev::RoomTask(id, say_no_task()), .UnsentMessages(ImmArray::new())])
+    p.shows(u.body, false, "the first message was discarded")
+    p.shows(invite_retry(), true, "the invitation is still waiting")
+    p.tells([model::Ev::LinkWaits(id, false), .GivesNot(id, .LinkOf(id), .Failed(.Again))])
+    p.shows(invite_retry(), false, "no automatic retry left")
+    p.no_good(false, true, "someone has the expired invitation from the previous page")
+    p.was_asked(["discard ch-new m-one"], "only the restored message was discarded")
+    debug_assert(p.sent.is_empty(), p.on)
+    (p.close)()
+  }
+}
+
+test "an offline invitation does not speak for another chat, an AI or a failed copy" {
+  for phone in [true, false] {
+    let p = once_page(phone, immediate=true)
+    let link = model::say_copy_link_for_them(lang())
+    p.t.clipboard_refuses(true)
+    p.press(link)
+    p.tells([model::Ev::LinkWaits("ch-new", true)])
+    debug_assert(p.out.v.is_empty(), "nothing to restore as having gone out")
+    p.shows(invite_retry(), false, "the clipboard refused the link")
+    p.t.clipboard_refuses(false)
+    p.press_last(link)
+    debug_assert(p.out.v == [model::GivenOut::LinkOf("ch-new")], "only a successful copy is kept")
+    p.shows(invite_retry(), true, "the invitation is now out")
+    p.calls_my_ai()
+    p.tells([model::Ev::GivesNot("ch-new", .WordsOf("inv-ch-new"), once_offline)])
+    p.no_good(true, true, "the instructions failed")
+    p.no_good(false, false, "the invitation is still waiting")
+    p.shows(invite_retry(), true, "an AI failure cannot end a link retry")
+    p.has_chat("ch-maya", "Maya")
+    ai_in_settles(p.t)
+    if phone { p.back() }
+    p.press_row("Maya")
+    p.shows(invite_retry(), false, "another chat")
+    debug_assert(p.writes_in() == "said in ch-maya", p.on)
+    if phone { p.back() }
+    p.press_row(say_new_chat())
+    p.shows(invite_retry(), true, "back to the chat that is waiting")
+    p.tells([model::Ev::LinkWaits("ch-new", false)])
+    p.no_good(true, true, "making the link ready cannot revive the instructions")
+    (p.close)()
+  }
+}
+
+test "an offline invitation looks the same in the list and the empty chat" {
+  for phone in [true, false] {
+    let p = once_page(phone)
+    let id = "ch-local"
+    p.has_chat("ch-maya", "Maya")
+    p.tells([ai_in_chat(p.like, id), .GivenBefore(id, true, "", 0L), .LinkWaits(id, true), .SelectChannel(id)])
+    p.shows(invite_retry(), true, "where I am")
+    if phone { p.back() } else { p.press(desk_history()) }
+    p.shows("Maya", true, "on the list")
+    p.shows(model::say_waiting_for_them(lang()), false, "someone cannot join yet, " + p.on)
+    p.shows(invite_not_ready(), true, "the existing row tells the same story")
+    // The first thing said is what the chat is called. The next one is not what its row has to say as long as the link waits.
+    let mut said : Array[model::UnsentMessage] = []
+    for body in ["Edit the draft.", "Then send it."] {
+      let at_ms = p.now.v + said.length().to_int64()
+      said.push(model::UnsentMessage::{ channel_id: id, req_id: "m-\{said.length()}", body, at_ms, state: .WaitsForNet, alone: false })
+      p.tells([model::Ev::UnsentMessages(said.to_imm())])
+      p.shows(invite_not_ready(), true, "after \{body}")
+    }
+    let last = model::say_label(lang(), model::say_me_in(lang()), "Then send it.")
+    p.shows(last, false, "nobody can read it yet")
+    p.tells([model::Ev::LinkWaits(id, false)])
+    p.shows(last, true, "it is in order: what was said last")
+    p.shows(invite_not_ready(), false, "nothing to say of the link")
+    p.tells([model::Ev::UnsentMessages(ImmArray::new())])
+    p.shows(model::say_waiting_for_them(lang()), true, "its usual line")
+    p.shows(invite_not_ready(), false, "nothing to retry")
+    p.tells([model::Ev::GivenBefore(id, false, "", 0L), .LinkWaits(id, true)])
+    p.shows(model::say_waiting_for_them(lang()), false, "a refused copy cannot invite anyone")
+    p.shows(invite_not_ready(), false, "nothing was shared")
+    (p.close)()
+  }
+}
+
+test "a single invitation fits desktop history at large type" {
+  let p = once_page(false)
+  let id = "ch-local"
+  p.tells([ai_in_chat(p.like, id), .GivenBefore(id, true, "", 0L), .LinkWaits(id, true), .SelectChannel(id)])
+  p.press(desk_history())
+  for scale in [1.0, 1.5, 2.0, 1.0] {
+    p.t.set_font_scale(scale)
+    ai_in_settles(p.t)
+    // The lower of the two buttons called New chat is the only row in the scroller.
+    let rows = p.t.all(view::Role::Button, label=say_new_chat())
+    debug_assert(rows.length() == 2, "the button and the chat")
+    let row = if rows[0].rect.1 > rows[1].rect.1 { rows[0].rect } else { rows[1].rect }
+    let mut preview = false
+    for d in p.t.drawn() {
+      if d.words == invite_not_ready() && d.y >= row.1 && d.y + d.h <= row.1 + row.3 + 0.5 { preview = true }
+      if d.clips && d.x <= row.0 && d.x + d.w >= row.0 + row.2 && d.y <= row.1 && d.y + d.h > row.1 {
+        debug_assert(row.1 + row.3 <= d.y + d.h + 0.5, "the entire row fits at \{scale}")
+      }
+    }
+    debug_assert(preview, "the invitation status fits the row at \{scale}")
+  }
+  (p.close)()
 }
