@@ -706,7 +706,7 @@ describe("Large text on the first screen", { concurrency: 3 }, () => {
   for (const [width, height, size, lang] of [
     [390, 844, 32, "ja"], [768, 820, 32, "ja"], ...locales.map(lang => [320, 568, 20.8, lang]),
     [360, 360, 20.8, "ko"], [390, 400, 20.8, "ja"], [568, 320, 20.8, "en"],
-    [844, 390, 20.8, "en"], [1366, 600, 20.8, "zh"],
+    [844, 390, 20.8, "en"], [1366, 600, 20.8, "zh"], [768, 416, 32, "zh"],
   ]) {
     test(`large text keeps the editor and its actions in place at ${width}x${height} in ${lang}`,
       t => check(t, width, height, size, lang));
@@ -721,6 +721,8 @@ describe("Large text on the first screen", { concurrency: 3 }, () => {
     await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
       indexedDB.databases = async () => [];
+      window.pageErrors = [];
+      addEventListener("error", event => pageErrors.push(event.message));
       new MutationObserver((_, observer) => {
         if (!document.documentElement) return;
         document.documentElement.style.fontSize = "${size}px";
@@ -759,13 +761,15 @@ describe("Large text on the first screen", { concurrency: 3 }, () => {
     });
     assert.equal(await read("document.activeElement.id"), "ime");
     // With no animation each tab renders the final turns straight away.
-    for (const i of [0, 1, 2, 3, 0]) {
+    // Finish on a conversation that needs more room than the first.
+    for (const i of [0, 1, 2, 3, 0, 3]) {
       await frame(`document.getElementById("use-tabs").children[${i}].click()`);
       assert.deepEqual(await read(boxes), before);
     }
     // Send appears on a computer only when there is a draft.
     await type("A");
-    assert.equal(await read('document.getElementById("ime").value'), "A");
+    await frame();
+    await checkDraft();
     assert.deepEqual(await read(boxes), before);
     const hits = `${actions}.filter(e => {
       const { x, y, width, height } = e.getBoundingClientRect();
@@ -784,6 +788,26 @@ describe("Large text on the first screen", { concurrency: 3 }, () => {
           await scrollToInvite(h);
         }
       }
+      if (width === 320) {
+        // Refit the same turns from split view to landscape.
+        for (const [w, h] of [[390, 400], [568, 320]]) {
+          await cdp("Emulation.setDeviceMetricsOverride", { width: w, height: h, mobile, deviceScaleFactor: 3 });
+          await frame();
+          await checkDraft();
+        }
+      }
+    }
+
+    async function checkDraft() {
+      assert.deepEqual(await read("pageErrors"), []);
+      assert.equal(await read('document.getElementById("ime").value'), "A");
+      // Fitting the last two turns must not cut off the first speaker.
+      assert(await read(`(() => {
+        const view = document.querySelector("#example .msg-center .msg-scroll");
+        const rows = view.querySelectorAll(".msg-row"), first = rows[0];
+        return rows.length >= 2 && first.getBoundingClientRect().top + parseFloat(getComputedStyle(first).paddingTop)
+          >= view.getBoundingClientRect().top;
+      })()`));
     }
 
     async function scrollToInvite(limit) {
