@@ -64,8 +64,6 @@ const DOWNLOAD_HEADERS = [
 ] as const;
 // What is shown at an address that is not the name of its file.
 const SHOWN_AT = new Map([
-  // The front page reads the code another device shows from what stands after `#`.
-  ["/pair", "/"],
   // The front page reads the reply to a web sign-in from its own address.
   ["/signed-in", "/"],
   // Which app may open the links of this site. No file of the site has a name that begins with a dot.
@@ -90,6 +88,7 @@ function contentTypeForAsset(pathname: string): string | null {
   if (pathname.endsWith(".js") || pathname.endsWith(".mjs")) return "text/javascript; charset=utf-8";
   if (pathname.endsWith(".css")) return "text/css; charset=utf-8";
   if (pathname.endsWith(".svg")) return "image/svg+xml";
+  if (pathname.endsWith(".webp")) return "image/webp";
   if (pathname.endsWith(".woff2")) return "font/woff2";
   return null;
 }
@@ -361,7 +360,7 @@ export default {
     const pageHeaders = pathname === "/signed-in" ? WEB_SIGNED_IN_HEADERS : PAGE_HEADERS;
     // Use the browser's original encoding list if the edge rewrote the header.
     // Keep conditional requests so a return visit can still cost no body at all.
-    const page = at === "/" ? "/index.html.br" : at === "/join" ? "/join.html.br" : null;
+    const page = at === "/" ? "/index.html.br" : at === "/join" || at === "/pair" ? at + ".html.br" : null;
     const cf = (request as Request & { cf?: { clientAcceptEncoding?: string | null } }).cf;
     if (page && !request.headers.has("range") &&
         acceptsBrotli(cf?.clientAcceptEncoding ?? request.headers.get("accept-encoding"))) {
@@ -375,7 +374,7 @@ export default {
       }
     }
 
-    // `/join` is served directly from static `join.html` (generated alongside `index.html`).
+    // `/join` and `/pair` use the corresponding pages generated alongside `index.html`.
     // Neither sign-in reply belongs in a request for a static file.
     const assetResp = await env.ASSETS.fetch(new Request(url.origin + at, request));
     // An installed app may still open this address while no build is available.
@@ -385,7 +384,7 @@ export default {
     if (assetResp.status >= 400) return withSecurityHeaders(assetResp, [["Cache-Control", "no-store"]]);
     const isHtml =
       at === "/" ||
-      at === "/join" ||
+      at === "/join" || at === "/pair" ||
       pathname.endsWith(".html") ||
       (assetResp.headers.get("content-type") || "").toLowerCase().includes("text/html");
     // `no-transform`: Cloudflare puts its analytics script into the pages of a zone otherwise. The policy above keeps it

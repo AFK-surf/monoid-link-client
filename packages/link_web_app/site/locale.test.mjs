@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { locales, pickShellLang } from "./locale.mjs";
 import { shellWords } from "./shell-words.mjs";
+import { siteWords } from "./site-words.mjs";
 import { chatWords } from "./chat-words.mjs";
 import { pairWords } from "./pair-words.mjs";
 import { downloadWords } from "./download-words.mjs";
@@ -30,7 +31,19 @@ test("each language has a complete set of page and message labels", () => {
       assert.deepEqual(Object.keys(row).sort(), keys);
       for (const [name, value] of Object.entries(row)) {
         assert.ok(typeof value === "string" && value.trim(), lang + " " + name);
+        assert.doesNotMatch(value, /Claude Code/, lang + " " + name);
       }
     }
+  }
+});
+
+test("all four examples and the site around the chat are in each language", () => {
+  for (const lang of locales) {
+    const row = siteWords(lang);
+    assert.deepEqual(Object.keys(row).sort(), Object.keys(siteWords("en")).sort());
+    assert.equal(row.tabs.length, 4);
+    assert.equal(row.examples.length, 3);
+    for (const example of row.examples) assert.equal(example.length, 5);
+    for (const text of Object.values(row).flat(2)) assert.ok(typeof text === "string" && text.trim(), lang);
   }
 });

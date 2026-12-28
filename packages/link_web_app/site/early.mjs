@@ -51,6 +51,12 @@ const [htmlLang, opening, title, again] = __LINK_EARLY__[lang];
 document.documentElement.lang = htmlLang;
 const pair = script.getAttribute("data-pair-" + lang);
 const source = embedded ? pair : script.getAttribute("data-boot-" + lang);
+// The text box can be under a finger while the HTML is still arriving.
+// Keep the full-size editor in that case, just as on a tap after mount.
+function intoEditor(e) {
+  if (e.target.id === "ime" && (e.pointerType === "touch" || e.pointerType === "pen")) e.target.dataset.touched = "";
+}
+document.addEventListener("pointerdown", intoEditor);
 const parsed = new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
 let attempt = 0, pending = 0;
 async function load(id) {
@@ -88,6 +94,7 @@ async function load(id) {
   if (attempt < 0) return;
   attempt = -1;
   retry.onclick = null;
+  document.removeEventListener("pointerdown", intoEditor);
   if (embedded) return page.openElsewhere(lang, /MicroMessenger/i.test(navigator.userAgent));
   page.mount(consumeLink, pendingHash, request, { ...assets, pair },
     pairing, controller, phone, detectOpenedInSafari(), back);

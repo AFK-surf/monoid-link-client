@@ -76,7 +76,8 @@ export function openSession({ post, onTaken, onFailure, onEmpty, onSlow, onOpen 
     claimed = true;
     channel?.postMessage({ type: "takeover", owner });
     const state = await loadEncryptedState(db, crypto.subtle);
-    if (!closed && !state.value) onEmpty?.();
+    // The first account may be gone while another still has its chats.
+    if (!closed && !state.value && !state.others.length) onEmpty?.();
     return state;
   }
 

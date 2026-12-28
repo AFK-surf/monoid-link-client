@@ -52,6 +52,7 @@ import { checkPairCalls } from "./pair-calls.mjs";
 import { locales } from "./site/locale.mjs";
 import { shellWords } from "./site/shell-words.mjs";
 import { chatWords } from "./site/chat-words.mjs";
+import { siteWords } from "./site/site-words.mjs";
 import { pairWords } from "./site/pair-words.mjs";
 
 const PINNED_NODE_MAJOR = 24;
@@ -390,7 +391,7 @@ try {
     const shell = shellWords[lang];
     early[lang] = [shell.htmlLang, shell.openingLink, shell.loadErrTitle, shell.reload];
     bundle("boot.mjs", `boot-${lang}.mjs`, "esm", {
-      __LINK_LANG__: lang, __LINK_CHAT__: chatWords(lang),
+      __LINK_LANG__: lang, __LINK_CHAT__: chatWords(lang), __LINK_SITE__: siteWords(lang),
       // Inline each startup label where it is used. Only the clipboard needs
       // its labels as an object, as it also runs outside the boot module.
       ...Object.fromEntries(Object.entries(shell).map(([key, text]) => ["__LINK_SHELL__." + key, text])),
@@ -417,8 +418,10 @@ try {
   // The page pins one consistent set of assets. A new core, stylesheet
   // or translation must not evict unchanged modules from the browser cache.
   const urls = {};
-  const assets = [CORE, ...(wasmOpt ? [PAIR] : []), ...UI_FILES, ...(android ? DOWNLOAD_FILES : [])].map(name => {
-    const src = path.join(stageDir, name);
+  const screens = android ? locales.flatMap(lang =>
+    ["list", "chat"].flatMap(view => ["light", "dark"].map(theme => `${lang}-${view}-${theme}.webp`))) : [];
+  const assets = [CORE, ...(wasmOpt ? [PAIR] : []), ...UI_FILES, ...(android ? DOWNLOAD_FILES : []), ...screens].map(name => {
+    const src = screens.includes(name) ? path.join(here, "site", "screens", name) : path.join(stageDir, name);
     const hash = shortHash(fs.readFileSync(src));
     const rel = `assets/${hash}/${name}`;
     urls[name] = "/" + rel;
@@ -457,7 +460,10 @@ try {
   // Only this gives the chat its way to the app.
   const getApp = android ? ' data-app="/app"' : "";
   const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${modules.join(" ")}${getApp}>`;
+  const pictures = screens.map(name => `data-${name.slice(0, -5).toLowerCase()}="${urls[name]}"`);
+  if (android) pictures.push(`data-code="${urls["app-code.svg"]}"`);
   const html = layout
+    .replace('id="app-get"', () => ['id="app-get"', ...pictures].join(" "))
     .replace('<script src="/wipe-hash.js">', first)
     .replaceAll('href="/boot.css"', `href="${urls["boot.css"]}"`)
     .replace("<!-- composer -->", () => app)
@@ -469,9 +475,12 @@ try {
   if (!title.test(html) || !/<meta name="description" content="[^"]+">/.test(html)) {
     throw new Error("Missing page title or description in site/index.html");
   }
-  const invitation = html.replace(title, "<title>有人邀你聊天</title>")
-    .replace(/  <section id="how"[\s\S]*?<\/section>\n/, "");
-  for (const [page, contents] of [["index.html", html], ["join.html", invitation]]) {
+  // Neither an invitation nor a device code needs the site surrounding the editor.
+  const pair = html.replace(/  <header id="site-bar"[\s\S]*?<div id="first">/, '  <div id="first">')
+    .replace(/    <section id="hero"[\s\S]*?<\/section>\n/, "")
+    .replace(/  <div id="site" hidden>[\s\S]*?  <noscript>/, "  <noscript>");
+  const invitation = pair.replace(title, "<title>有人邀你聊天</title>");
+  for (const [page, contents] of [["index.html", html], ["join.html", invitation], ["pair.html", pair]]) {
     const file = path.join(outDir, page);
     fs.writeFileSync(file, contents);
     assertStrictHtml(file, first, urls["boot.css"]);
@@ -497,7 +506,7 @@ try {
   }
 
   const reportEntries = [
-    ...["index.html", "join.html", SIGNED_IN, ...(android ? [DOWNLOAD] : []), ...SITE_FILES]
+    ...["index.html", "join.html", "pair.html", SIGNED_IN, ...(android ? [DOWNLOAD] : []), ...SITE_FILES]
       .map((rel) => ({ rel, path: path.join(outDir, rel) })),
     ...assets.map(({ rel }) => ({ rel, path: path.join(outDir, rel) })),
   ];

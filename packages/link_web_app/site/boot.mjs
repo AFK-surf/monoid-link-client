@@ -22,7 +22,7 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
 
   // A new invitation pasted while loading takes precedence over the first.
   pendingHash = back === null ? consumeLink() || pendingHash : "";
-  const how = location.pathname === "/" && !pendingHash && get("how");
+  const site = location.pathname === "/" && !pendingHash ? get("site") : null;
   // `/pair#…` is the code another device of mine shows; `/pair` alone, on a computer, is to show one. Neither is a way into
   // a chat, nor in the address any more.
   let pairs = back === null ? null : { t: "SignInBack", a: [back] };
@@ -418,7 +418,7 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
   try {
     waiting();
     chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets,
-      loadPair: assets.pairCore ? loadPair : null, joining, how });
+      loadPair: assets.pairCore ? loadPair : null, joining, site });
     performance.mark("composer-mounted");
     session = openSession({
       post, onTaken, onFailure,
