@@ -6,6 +6,7 @@ export function downloadWords(lang) {
   const tr = (...words) => words[index] ?? words[2];
   return {
     version: tr("版本", "版本", "Version", "バージョン", "버전"),
+    requires: tr("需要 Android 11 或更新版本", "需要 Android 11 或更新版本", "Requires Android 11 or later", "Android 11 以降が必要です", "Android 11 이상 필요"),
     download: tr("下载 Android 版", "下載 Android 版", "Download for Android", "Android 版をダウンロード", "Android 앱 다운로드"),
     browser: tr("如果下载没开始，点右上角的「···」，选「在浏览器打开」。", "如果下載沒開始，點右上角的「···」，選「在瀏覽器開啟」。", "If the download doesn’t start, open the menu at the top right and choose “Open in browser”.", "ダウンロードが始まらないときは、右上のメニューから「ブラウザで開く」を選んでください。", "다운로드가 시작되지 않으면 오른쪽 위 메뉴에서 ‘브라우저로 열기’를 선택하세요."),
     install: tr("下载后点开文件，按提示允许浏览器安装应用。", "下載完成後，點開安裝檔，依提示允許瀏覽器安裝應用程式。", "When the download finishes, open the file and follow the prompts to let your browser install the app.", "ダウンロードが終わったらファイルを開き、表示に従ってブラウザからのアプリのインストールを許可してください。", "다운로드가 끝나면 파일을 열고, 안내에 따라 브라우저의 앱 설치를 허용해 주세요."),

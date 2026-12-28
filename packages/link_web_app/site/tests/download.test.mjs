@@ -112,15 +112,17 @@ test("Me skips the Android download on an iPhone or iPad, including one asking f
   }
 });
 
-test("the site and the chat list lead to the app without putting a link in the conversation", { timeout: 30000 }, async t => {
-  const { cdp, mount, emit, run, read, tap, resume } = await chat(t);
-  const links = () => read(`[...document.querySelectorAll('#site-bar a[href="/app"], #app a[href="/app"]')].filter(a => a.offsetWidth).map(a => a.id)`);
-  for (const [device, available, show] of [
-    [devices.computer, false, false], [devices.android, false, false], [devices.ios, true, false],
-    [{ userAgent: mac, platform: "MacIntel", touch: true, width: 1024 }, true, false],
-    [devices.computer, true, true], [{ ...devices.android, width: 320 }, true, true], [{ ...devices.android, width: 360 }, true, true],
-  ]) {
-    const { userAgent, platform, touch, width } = device;
+// Each combination opens the site and then the chat list in a fresh document.
+// Give each device its own test so all languages run even on a busy machine.
+for (const [{ userAgent, platform, touch, width }, available, show] of [
+  [devices.computer, false, false], [devices.android, false, false], [devices.ios, true, false],
+  [{ userAgent: mac, platform: "MacIntel", touch: true, width: 1024 }, true, false],
+  [devices.computer, true, true], [{ ...devices.android, width: 320 }, true, true], [{ ...devices.android, width: 360 }, true, true],
+]) {
+  const device = `${platform} ${width}px${available ? "" : " without an installer"}`;
+  test(`app link on the site and in the chat list, never in the conversation (${device})`, { timeout: 30000 }, async t => {
+    const { cdp, mount, emit, run, read, tap, resume } = await chat(t);
+    const links = () => read(`[...document.querySelectorAll('#site-bar a[href="/app"], #app a[href="/app"]')].filter(a => a.offsetWidth).map(a => a.id)`);
     await cdp("Network.setUserAgentOverride", { userAgent, platform });
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: 5 });
     for (const lang of show ? locales : ["zh"]) {
@@ -203,8 +205,8 @@ test("the site and the chat list lead to the app without putting a link in the c
       assert.deepEqual(await links(), ["list-app"]);
       assert.equal(await read('document.querySelector("#list-app").innerText'), words.download);
     }
-  }
-});
+  });
+}
 
 const parts = "#download :is(h1, h2, p, a, section img)";
 
@@ -253,7 +255,7 @@ test("each device gets what it can use, in the language of its browser", { timeo
   for (const lang of locales) {
     const words = downloadWords(lang);
     for (const [kind, shows] of Object.entries({
-      android: [["p", words.version + " " + app.version], ["a", words.download, app.file, false], ["p", words.install]],
+      android: [["p", words.version + " " + app.version + "\n" + words.requires], ["a", words.download, app.file, false], ["p", words.install]],
       computer: [["h2", words.scan], ["img", words.code, 231, 231, true], ["p", "monoid.link/app"]],
       ios: [["h2", words.ios], ["p", words.inBrowser]],
     })) {
@@ -278,7 +280,8 @@ test("in an Android app the file is still one tap away, along with a way out if 
     for (const userAgent of [inside.userAgent, "(Linux; Android; wv) Version/4.0 Chrome/146.0", "Android Lark/10"]) {
       await on({ ...inside, userAgent }, lang);
       assert.deepEqual(await read(`[...document.querySelectorAll("#android :is(a, p)")].map(el => el.innerText)`),
-        [words.version + " " + app.version, words.download, words.browser, words.install], lang);
+        [words.version + " " + app.version + "\n" + words.requires, words.download, words.browser, words.install], lang);
+      assert.match(words.requires, /Android 11/, lang);
       assert.ok(words.browser?.length);
       assert.equal(await read('document.querySelector("#android a:not([download])").getAttribute("href")'), app.file);
     }
