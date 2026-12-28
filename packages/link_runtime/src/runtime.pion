@@ -508,12 +508,17 @@ fn commit_standalone_pkce_login_native(
     let mut l_url = ""
     let mut l_tok = ""
     let mut l_home = ""
+    let mut source_gen = -1
     ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
       l_url = quad.0
       l_tok = quad.1
       l_home = quad.2
+      source_gen = quad.3
     })
     host_sub_box.with_lock(fn(_s : String) -> Unit {
+      if computer.announces_account() && (account_gen.load() != source_gen || expected_cancel_gen != login_cancel_gen.load()) {
+        return ()
+      }
       next_gen_id = advance_account_gen_locked(
         account_gen,
         Some(conn_sync),
@@ -526,13 +531,22 @@ fn commit_standalone_pkce_login_native(
         computer=Some(computer),
       )
     })
-    let next_cfg = finish_login_session_native(
+    if next_gen_id < 0 { return () }
+    // No new socket can hydrate until the configuration below goes live.
+    // A concurrent logout can still supersede us between any two events.
+    let publish = fn(ev : link_ui::Ev) -> Unit {
+      if computer.announces_account() {
+        let _ = emit_if_current_gen(world, computer.gate, next_gen_id, ev, emit)
+      } else { emit(ev) }
+    }
+    if computer.announces_account() { publish(link_ui::Ev::Computer(link_ui::ComputerEv::AccountChanged)) }
+    let next_cfg = finish_login_session_native_opts(
       world,
       RelayConfig::{ base_url: l_url, session_token: l_tok, home_dir: l_home, root_home_dir: root_home_dir },
-      "", "", "", resp_body,
-      emit,
+      "", "", "", resp_body, false,
+      publish, roster_hint=computer.announces_account(),
     )
-    emit(link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
+    publish(link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing))
     host_sub_box.with_lock(fn(_s : String) -> Unit {
       if account_gen.load() == next_gen_id {
         ws_cfg_box.update(fn(_old : (String, String, String, Int)) -> (String, String, String, Int) {
@@ -716,6 +730,9 @@ pub fn LinkRuntimeHandle::notify_host_account_changed(
       (self.emit_ev_fn)(link_ui::Ev::HydrateDeviceRecoveryRequired(false, ""))
       (self.emit_ev_fn)(link_ui::Ev::IdentityGateError(link_ui::Notice::Nothing))
       (self.emit_ev_fn)(link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Idle, false))
+      if self.stop.computer.announces_account() {
+        (self.emit_ev_fn)(link_ui::Ev::Computer(link_ui::ComputerEv::AccountChanged))
+      }
       (self.emit_ev_fn)(link_ui::Ev::AccountSwitched(""))
       if clean_sub.length() == 0 {
         self.active_challenge_req_id.store(0)
@@ -1474,7 +1491,7 @@ fn start_link_plugin_runtime_inner(
   let platform = link_keystore::current_platform()
   let computer = ComputerDesk::new(
     computer_available(computer_enabled, embedded, platform), platform,
-    host_sub_box, gate, ws_stop, conn_box, here_state, grace_wake,
+    host_sub_box, gate, ws_stop, conn_box, here_state, grace_wake, standalone=standalone,
   )
   let rctx = RefreshCtx::{
     desktop_invites,
@@ -1781,7 +1798,9 @@ fn start_link_plugin_runtime_inner(
               signed_in = quad.1.length() > 0
             })
             now_gen = if signed_in {
-              let g = advance_account_gen_locked(account_gen, Some(conn_sync), Some(ws_cfg_box), url, "", "", false, true, computer=Some(computer))
+              let g = publish_account_locked(Some(computer), emit, fn() -> Int {
+                advance_account_gen_locked(account_gen, Some(conn_sync), Some(ws_cfg_box), url, "", "", false, true, computer=Some(computer))
+              })
               clear_non_switch_cmd_queue(cmd_queue)
               by_link_queue.update(fn(_q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] { [] })
               g
@@ -2376,6 +2395,11 @@ fn start_link_plugin_runtime_inner(
             if account_gen.load() != task_gen {
               return ()
             }
+            // Both outcomes retire the old generation. All earlier commands
+            // have drained and neither failure has restored its socket yet.
+            if computer.announces_account() {
+              let _ = emit_if_current_gen(world, gate, task_gen, link_ui::Ev::Computer(link_ui::ComputerEv::AccountChanged), emit)
+            }
             let restore_switch_cfg = fn() -> Unit {
               host_sub_box.with_lock(fn(_s : String) -> Unit {
                 if account_gen.load() != task_gen {
@@ -2590,7 +2614,7 @@ fn start_link_plugin_runtime_inner(
           RelayConfig::{ base_url: cur_url, session_token: cur_tok, home_dir: cur_home, root_home_dir: root_home_dir },
           cmd,
           embedded,
-          step_emit,
+          step_emit, roster_hint=computer.announces_account(),
         )
         let cfg_changed = active_cfg.base_url != cur_url || active_cfg.session_token != cur_tok || active_cfg.home_dir != cur_home
         let mut emit_gen = cur_gen
@@ -2608,17 +2632,19 @@ fn start_link_plugin_runtime_inner(
               })
               let _ = ws_wake.try_send(1)
             } else {
-              emit_gen = advance_account_gen_locked(
-                account_gen,
-                Some(conn_sync),
-                Some(ws_cfg_box),
-                active_cfg.base_url,
-                active_cfg.session_token,
-                active_cfg.home_dir,
-                active_cfg.session_token.length() == 0,
-                true,
-                computer=Some(computer),
-              )
+              emit_gen = publish_account_locked(Some(computer), emit, fn() -> Int {
+                advance_account_gen_locked(
+                  account_gen,
+                  Some(conn_sync),
+                  Some(ws_cfg_box),
+                  active_cfg.base_url,
+                  active_cfg.session_token,
+                  active_cfg.home_dir,
+                  active_cfg.session_token.length() == 0,
+                  true,
+                  computer=Some(computer),
+                )
+              })
             }
           })
         }
@@ -2627,7 +2653,7 @@ fn start_link_plugin_runtime_inner(
           for ev in buffered_auth_evs {
             if signed_out_after {
               match ev {
-                link_ui::Ev::HydrateAccount(_, _, _, true, _) => ()
+                link_ui::Ev::Computer(link_ui::ComputerEv::RootlessRoster) | link_ui::Ev::HydrateAccount(_, _, _, true, _) => ()
                 _ => { let _ = emit_if_current_gen(world, gate, emit_gen, ev, emit) }
               }
             } else {

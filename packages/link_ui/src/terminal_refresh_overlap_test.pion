@@ -1,0 +1,201 @@
+// Only the two inline workers record commands. The second room has one
+// unread message. Replaying its exact sequence cannot create a fresh dot.
+import "link_core"
+import "link_model" as model
+import "view"
+
+fn ComputerTest::redraw_message(self : ComputerTest) -> Unit {
+  let other = self.snap.onboarding.channels[1]
+  let m = ts_message(self.snap.messages[0], 900L, .PeerHuman, "a second room")
+  (self.tell)(.HydrateMessage(model::ChatMessage::{ ..m, channel_id: other.channel_id }))
+}
+
+fn ComputerTest::redraw_dot(self : ComputerTest) -> Bool {
+  self.t.all(view::Role::Status, label=desk_activity()).length() == 1
+}
+
+fn ComputerTest::redraw_rooms(self : ComputerTest, rename : Bool) -> Unit {
+  if rename { self.refill_terminal() }
+  else {
+    (self.tell)(.HydrateChannel(self.snap.onboarding.channels[0]))
+    for link in self.snap.links { (self.tell)(.HydrateLink(link)) }
+  }
+  (self.tell)(.HydrateChannel(self.snap.onboarding.channels[1]))
+  self.redraw_message()
+  (self.tell)(.PeopleDoubted(ImmArray::new()))
+}
+
+fn ComputerTest::reviewed_redraw(self : ComputerTest, working : Bool) -> (Int, model::ComputerPermit, model::ComputerPermit) {
+  let g = self.share()
+  let life = self.permit()
+  let once = self.permit()
+  self.launched(g, life)
+  debug_assert(self.sent.length() == 3 && self.sent[1] is .Allow(first, "first") && first == g &&
+    self.sent[2] is .Finish(done, "first", .Terminal("screen 1", false, false)) && done == g &&
+    !self.redraw_dot(), "the launch already finished, no unread activity")
+  self.redraw_message()
+  self.propose(g, "next", "reviewed line")
+  self.press(terminal_run())
+  debug_assert(self.sent.length() == 4 && self.sent[3] is .Allow(n, "next") && n == g &&
+    self.local.length() == 1 && self.titles[self.titles.length() - 1] == "Maya" && self.redraw_dot(),
+    "one manual approval with both rooms present")
+  // Leave Ready and A in the same drain for Starting. For Working, first
+  // require the real local send and only then clear the account.
+  (self.tell)(.Computer(.TerminalReady(g, "next", once, life)))
+  if working {
+    self.t.run_for(350.0)
+    check_refresh_terminal(self, g, life, 4, 2)
+    debug_assert(self.local[1] is .Terminal(n, "next", .Line("reviewed line"), _, _) && n == g, "already dispatched")
+  }
+  self.reload_terminal()
+  self.t.frame()
+  check_refresh_terminal(self, g, life, 4, if working { 2 } else { 1 })
+  debug_assert(once.cancelled.load() == 0 && self.button(terminal_stop()) && self.redraw_dot(), "A holds the room")
+  (g, once, life)
+}
+
+fn overlapping_terminal_redraws(b_filled : Bool) -> Unit {
+  let p = computer_test_page()
+  let (g, once, life) = p.reviewed_redraw(false)
+  p.redraw_rooms(true)
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 4, 1)
+  debug_assert(p.titles[p.titles.length() - 1] == "May" && p.redraw_dot(), "A is visible, still waiting for Done")
+  let start = p.titles.length()
+  p.reload_terminal()
+  p.t.frame()
+  check_refresh_terminal(p, g, life, 4, 1)
+  if b_filled {
+    p.redraw_rooms(false)
+    p.t.run_for(350.0)
+    check_refresh_terminal(p, g, life, 4, 1)
+    debug_assert(p.titles[p.titles.length() - 1] == "Maya" && p.redraw_dot(), "both rosters have arrived")
+  }
+  (p.tell)(.ServerSyncDone(true, .Nothing)) // A
+  p.t.run_for(350.0)
+  // Keep the intermediate evidence even if the first Done caused a stop.
+  // A hidden history button is not proof that the unread was discarded.
+  let sent = p.sent.length()
+  let local = p.local.length()
+  let kept = once.cancelled.load() == 0 && life.cancelled.load() == 0 && p.button(terminal_stop())
+  let title = p.titles[p.titles.length() - 1] == (if b_filled { "Maya" } else { "May" })
+  let dot = p.redraw_dot()
+  if !b_filled {
+    p.redraw_rooms(false)
+    p.t.run_for(350.0)
+  }
+  let waiting = p.sent.length() == 4 && p.local.length() == 1 && p.button(terminal_stop()) &&
+    once.cancelled.load() == 0 && life.cancelled.load() == 0
+  (p.tell)(.ServerSyncDone(true, .Nothing)) // B
+  p.t.run_for(350.0)
+  let stable = p.titles.length() == start + 1
+  let restored = p.titles[p.titles.length() - 1] == "Maya"
+  let unread = p.redraw_dot()
+  debug_assert(sent == 4 && local == 1 && kept && title && dot && waiting && stable && restored && unread,
+    "A sent=\{sent} local=\{local} kept=\{kept} title=\{title} dot=\{dot}, B waiting=\{waiting} stable=\{stable} restored=\{restored} unread=\{unread}")
+  check_refresh_terminal(p, g, life, 4, 2)
+  guard p.local[1] is .Terminal(n, "next", .Line("reviewed line"), one, original) && n == g else { panic("wrong dispatch") }
+  debug_assert(once.cancelled.load() == 0 && one.cancelled.load() == 0 && original.cancelled.load() == 0, "live at dispatch")
+  p.press(terminal_stop())
+  debug_assert(once.cancelled.load() == 1 && life.cancelled.load() == 1 && one.cancelled.load() == 1 &&
+    original.cancelled.load() == 1 && p.sent.length() == 5 && p.sent[4] is .Stop(id) && id == g &&
+    p.local.length() == 3 && p.local[2] is .TerminalStop(gen) && gen == g, "one line with the original permits")
+  p.end()
+}
+
+test "the first Done cannot close a terminal or lose unread activity while the second roster is empty" {
+  overlapping_terminal_redraws(false)
+}
+
+test "the first Done cannot dispatch a reviewed line when both rosters are already visible" {
+  overlapping_terminal_redraws(true)
+}
+
+fn ComputerTest::redraw_closed(self : ComputerTest, g : Int, once : model::ComputerPermit, life : model::ComputerPermit,
+  sent : Int) -> Bool {
+  self.sent.length() == sent && self.sent[sent - 1] is .Stop(id) && id == g &&
+    self.local.length() == 3 && self.local[2] is .TerminalStop(n) && n == g &&
+    once.cancelled.load() == 1 && life.cancelled.load() == 1
+}
+
+fn terminal_answer_during_redraw(failed : Bool) -> Unit {
+  let p = computer_test_page()
+  let (g, once, life) = p.reviewed_redraw(true)
+  guard p.local[1] is .Terminal(_, "next", _, one, original) else { panic("missing permits") }
+  let ack : link_core::ComputerReply = if failed { .Failed } else { .Terminal("", true, true) }
+  if failed { (p.answer)(.Failed(g, "next")) }
+  else { (p.answer)(.Terminal(g, "next", "last screen", true, true)) }
+  p.t.run_for(350.0)
+  // Failure shuts the local worker down immediately. Normal exit waits
+  // for Finished before its one TerminalStop. Neither retires the grant.
+  let sent = p.sent.length()
+  let local = p.local.length()
+  let result = if failed {
+    sent >= 5 && p.sent[4] is .Finish(n, "next", .Failed) && n == g
+  } else {
+    sent >= 5 && p.sent[4] is .Finish(n, "next", .Terminal("last screen", true, true)) && n == g
+  }
+  let early_stop = sent >= 6 && p.sent[5] is .Stop(gen) && gen == g
+  let stopped = local == 3 && p.local[2] is .TerminalStop(id) && id == g
+  let waiting = fn() {
+    p.sent.length() == 5 && p.local.length() == local && once.cancelled.load() == 0 && life.cancelled.load() == 0 &&
+      one.cancelled.load() == 0 && original.cancelled.load() == 0
+  }
+  let held = waiting()
+  let title = p.titles[p.titles.length() - 1] == "Maya"
+  let dot = p.redraw_dot()
+  (p.tell)(.Computer(.Finished(g + 1, "next", ack)))
+  (p.tell)(.Computer(.Finished(g, "other", ack)))
+  (p.tell)(.Computer(.Finished(g, "next", .Terminal("", false, true))))
+  p.t.frame()
+  let ignored = waiting()
+  p.ev(.Finished(g, "next", ack))
+  let closed = p.redraw_closed(g, once, life, 6) && one.cancelled.load() == 1 && original.cancelled.load() == 1
+  (p.answer)(.Terminal(g, "next", "late", true, true))
+  (p.answer)(.Failed(g, "next"))
+  p.ev(.Finished(g, "next", ack))
+  p.redraw_rooms(true)
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(350.0)
+  let restored = p.titles[p.titles.length() - 1] == "May"
+  let unread = p.redraw_dot()
+  debug_assert(result && (if failed { stopped } else { local == 2 }) && held && ignored && title && dot && closed &&
+    p.redraw_closed(g, once, life, 6) &&
+    !p.button(terminal_stop()) && !ts_shows(p.t, "late") && restored && unread,
+    "Finish=\{result} Stop=\{early_stop} TerminalStop=\{stopped} sent=\{sent} local=\{local} held=\{held} ignored=\{ignored} closed=\{closed} " +
+    "title=\{title} dot=\{dot} restored=\{restored} unread=\{unread}")
+  p.end()
+}
+
+test "a final terminal screen during an empty redraw keeps both permits until the matching Finished" {
+  terminal_answer_during_redraw(false)
+}
+
+test "a failed working terminal during an empty redraw stops locally once and waits for the matching Finished" {
+  terminal_answer_during_redraw(true)
+}
+
+test "owner stop during an empty redraw is immediate and returns the page to its short hold" {
+  let p = computer_test_page()
+  let (g, once, life) = p.reviewed_redraw(true)
+  let titles = p.titles.length()
+  p.t.click(view::Role::Button, label=terminal_stop())
+  p.t.frame()
+  debug_assert(p.redraw_closed(g, once, life, 5), "immediate owner stop before a local reply or any refill")
+  p.t.run_for(100.0)
+  let title = p.titles.length() == titles
+  let dot = p.redraw_dot()
+  p.t.run_for(250.0)
+  let released = p.titles[p.titles.length() - 1] == "monoid.link" && !p.button(desk_history())
+  (p.answer)(.Terminal(g, "next", "late", true, true))
+  p.redraw_rooms(true)
+  p.t.run_for(350.0)
+  let restored = p.titles[p.titles.length() - 1] == "May"
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(350.0)
+  let unread = p.redraw_dot()
+  debug_assert(title && dot && released && restored && unread && p.redraw_closed(g, once, life, 5) &&
+    !p.button(terminal_stop()) && !ts_shows(p.t, "late"),
+    "short title=\{title} dot=\{dot} released=\{released} restored=\{restored} unread=\{unread}")
+  p.end()
+}

@@ -1,0 +1,195 @@
+// Both workers are the desktop Tester's recorders.
+import "link_model" as model
+import "ui"
+import "view"
+
+test "a continuous line survives a split redraw, but only Done can dispatch it once" {
+  for screen in [true, false] {
+    let p = computer_test_page()
+    let g = p.share_continuous()
+    let life = p.permit()
+    let once = p.permit()
+    p.continuous_first(g, life)
+    let ch = p.snap.onboarding.channels[0]
+    let link = p.snap.links[1]
+    let renamed = model::ActiveLink::{ ..link, agent_label: "Dawn" }
+    let people = [ch.people[0], model::ChatPerson::{ ..ch.people[1], name: "May" }].to_imm()
+    p.reload_terminal()
+    if screen {
+      p.t.run_for(50.0)
+      (p.answer)(.TerminalView(g, "live redraw", false, false))
+      p.t.run_for(100.0)
+    } else { p.t.run_for(350.0) }
+    check_refresh_terminal(p, g, life, 3, 1)
+    ts_must(p.t, if screen { "live redraw" } else { "first screen" }, true, "same terminal")
+    p.automatic_line(g, "wait", "held line")
+    p.ev(.TerminalReady(g, "wait", once, life))
+    // No link row yet. Neither a different room, another AI nor a
+    // duplicate admission can invalidate the selected generation.
+    (p.tell)(.LinkAdmitted(p.snap.onboarding.channels[1].channel_id, link.link_id, link.epoch_id + 1L))
+    (p.tell)(.LinkAdmitted(ch.channel_id, p.snap.links[0].link_id, link.epoch_id + 1L))
+    (p.tell)(.LinkAdmitted(ch.channel_id, link.link_id, link.epoch_id))
+    (p.tell)(.ChatPeople(ch.channel_id, people))
+    if screen { (p.tell)(.HydrateLink(renamed)) }
+    p.t.frame()
+    check_refresh_terminal(p, g, life, 4, 1)
+    (p.tell)(.HydrateChannel(model::ChannelRecoverability::{ ..ch, people: ImmArray::new() }))
+    p.t.frame()
+    check_refresh_terminal(p, g, life, 4, 1)
+    (p.tell)(.ChatPeople(ch.channel_id, people))
+    p.t.frame()
+    check_refresh_terminal(p, g, life, 4, 1)
+    if !screen { (p.tell)(.HydrateLink(renamed)) }
+    (p.tell)(.LinkAdmitted(ch.channel_id, link.link_id, link.epoch_id))
+    (p.tell)(.PeopleDoubted(ImmArray::new()))
+    p.ev(.TerminalReady(g, "wait", p.permit(), life))
+    check_refresh_terminal(p, g, life, 4, 1)
+    debug_assert(p.button(terminal_switch_back()) && p.titles[p.titles.length() - 1] == "May", "renames only")
+    p.last_line("first line")
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.ev(.TerminalReady(g, "wait", p.permit(), life))
+    check_refresh_terminal(p, g, life, 4, 2)
+    guard p.local[1] is .Terminal(gen, "wait", .Line("held line"), sent, original) && gen == g else { panic("wrong line") }
+    p.last_line("held line")
+    p.press(terminal_stop())
+    debug_assert(once.cancelled.load() == 1 && sent.cancelled.load() == 1 && life.cancelled.load() == 1 &&
+      original.cancelled.load() == 1, "the original pair of permits")
+    p.end()
+  }
+}
+
+test "switching back in a continuous redraw disarms now and declines once with the matching permit" {
+  for step in [(false, false, false), (true, false, false), (false, true, false), (true, false, true)] {
+    let (ready, escape, interrupt) = step
+    let p = computer_test_page()
+    let g = p.share_continuous()
+    let life = p.permit()
+    let once = p.permit()
+    p.continuous_first(g, life)
+    p.reload_terminal()
+    p.automatic_line(g, "wait", "not sent")
+    if ready { p.ev(.TerminalReady(g, "wait", once, life)) }
+    check_refresh_terminal(p, g, life, 4, 1)
+    if escape {
+      p.t.key(ui::key_escape)
+      p.t.key_release(ui::key_escape)
+    } else { p.press(if interrupt { terminal_interrupt() } else { terminal_switch_back() }) }
+    let local = if interrupt { 2 } else { 1 }
+    debug_assert(!p.button(terminal_switch_back()) && p.local.length() == local &&
+      (!interrupt || (p.local[1] is .TerminalInterrupt(id) && id == g)), "immediate owner control")
+    if !ready {
+      p.ev(.TerminalReady(g, "other", p.permit(), life))
+      check_refresh_terminal(p, g, life, 4, local)
+      p.ev(.TerminalReady(g, "wait", once, life))
+    }
+    debug_assert(p.sent.length() == 5 && p.sent[4] is .Finish(gen, "wait", .Declined) && gen == g, "decline before Done")
+    finish_terminal_refresh(p)
+    p.ev(.TerminalReady(g, "wait", once, life))
+    p.ev(.Finished(g, "wait", .Declined))
+    p.ev(.Asked(g, "wait", .Terminal(.Line("replay"))))
+    check_refresh_terminal(p, g, life, 5, local)
+    p.last_line("first line")
+    p.propose(g, "manual", "review this")
+    p.end()
+  }
+}
+
+test "a continuous roster loss before the room arrives wins over same-frame restoration" {
+  let base = computer_sample()
+  let ch = base.onboarding.channels[0]
+  let me = ch.people[0]
+  let peer = ch.people[1]
+  let link = base.links[1]
+  let changed = [model::ChatPerson::{ ..me, user_id: "u-sam" }, peer].to_imm()
+  let losses : Array[model::Ev] = [
+    .ChatPeople(ch.channel_id, changed),
+    .ChatPeople(ch.channel_id, [model::ChatPerson::{ ..me, here: false }, peer].to_imm()),
+    .ChatPeople(ch.channel_id, [model::ChatPerson::{ ..me, me: false }, peer].to_imm()),
+    .ChatPeople(ch.channel_id, [peer, me].to_imm()),
+    .ChatPeople(ch.channel_id, [peer].to_imm()),
+    .ChatPeople(ch.channel_id, ImmArray::new()),
+    .HydrateChannel(model::ChannelRecoverability::{ ..ch, people: changed }),
+    .HydrateChannel(model::ChannelRecoverability::{ ..ch, people: ImmArray::new(), current_epoch: ch.current_epoch + 1L }),
+    .HydrateLink(model::ActiveLink::{ ..link, epoch_id: link.epoch_id + 1L }),
+    .HydrateLink(model::ActiveLink::{ ..link, owner: model::Who::{ people: [peer, me].to_imm(), at: 0 } }),
+    .LinkAdmitted(ch.channel_id, link.link_id, link.epoch_id + 1L),
+  ]
+  for loss in losses {
+    let p = computer_test_page(snap=base)
+    let g = p.share_continuous()
+    let life = p.permit()
+    let once = p.permit()
+    p.continuous_first(g, life)
+    p.reload_terminal()
+    p.automatic_line(g, "wait", "held line")
+    p.ev(.TerminalReady(g, "wait", once, life))
+    check_refresh_terminal(p, g, life, 4, 1)
+    (p.tell)(loss)
+    (p.tell)(.ChatPeople(ch.channel_id, ch.people))
+    (p.tell)(.LinkAdmitted(ch.channel_id, link.link_id, link.epoch_id))
+    finish_terminal_refresh(p)
+    p.ev(.TerminalReady(g, "wait", once, life))
+    p.refresh_stopped(g, life, once)
+    p.end()
+  }
+}
+
+test "a new admission invalidates confirmation and a connected continuous session in the very same drain" {
+  for connected in [false, true] {
+    let p = computer_test_page()
+    let link = p.snap.links[1]
+    let same = model::Ev::LinkAdmitted(link.channel_id, link.link_id, link.epoch_id)
+    let change = model::Ev::LinkAdmitted(link.channel_id, link.link_id, link.epoch_id + 1L)
+    if connected {
+      let g = p.share_continuous()
+      let life = p.permit()
+      p.continuous_first(g, life)
+      (p.tell)(same)
+      (p.tell)(.LinkAdmitted(link.channel_id, p.snap.links[0].link_id, link.epoch_id + 1L))
+      p.t.frame()
+      check_refresh_terminal(p, g, life, 3, 1)
+      (p.tell)(change)
+      (p.tell)(same)
+      p.ev(.Asked(g, "late", .Terminal(.Line("never run"))))
+      debug_assert(p.sent.length() == 4 && p.sent[3] is .Stop(n) && n == g && life.cancelled.load() == 1 &&
+        p.local.length() == 2 && p.local[1] is .TerminalStop(id) && id == g, "no inherited grant")
+    } else {
+      p.pick_continuous()
+      let old = p.t.get(view::Role::Button, label=terminal_allow_continuous())
+      (p.tell)(same)
+      p.t.run_for(450.0)
+      debug_assert(!p.t.get(view::Role::Button, label=terminal_allow_continuous()).disabled && p.sent.length() == 0,
+        "same epoch keeps the decision")
+      (p.tell)(change)
+      (p.tell)(same)
+      p.t.run_for(450.0)
+      p.t.act_on(old, view::Action::Activate)
+      p.no_terminal_choice(terminal_choice_changed())
+    }
+    p.end()
+  }
+}
+
+test "a failed continuous terminal clears its last input and frees this redraw before the failure receipt" {
+  let p = computer_test_page()
+  let g = p.share_continuous()
+  let life = p.permit()
+  p.continuous_first(g, life)
+  p.last_line("first line")
+  ts_must(p.t, "first screen", true, "screen before failure")
+  p.reload_terminal()
+  p.refill_terminal()
+  p.t.frame()
+  debug_assert(p.titles[p.titles.length() - 1] == "Maya", "still holding")
+  p.ev(.Asked(g, "bad", .ReadText))
+  debug_assert(p.sent.length() == 4 && p.sent[3] is .Finish(n, "bad", .Failed) && n == g &&
+    p.local.length() == 2 && p.local[1] is .TerminalStop(id) && id == g && !p.button(terminal_switch_back()) &&
+    !ts_shows(p.t, "first line") && !ts_shows(p.t, "first screen") && p.titles[p.titles.length() - 1] == "May",
+    "fail closed and release the display without waiting for Done")
+  (p.answer)(.TerminalView(g, "late screen", false, false))
+  p.ev(.Finished(g, "bad", .Failed))
+  debug_assert(p.sent.length() == 5 && p.sent[4] is .Stop(n) && n == g && p.local.length() == 2 &&
+    life.cancelled.load() == 1 && !ts_shows(p.t, "late screen"), "one local stop, one final teardown")
+  p.end()
+}

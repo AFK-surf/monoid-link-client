@@ -1,0 +1,251 @@
+// Only the two inline workers and the standalone host receive these
+// actions. There is no browser, account store, socket or native terminal.
+import "link_model" as model
+import "signals"
+import "ui"
+import "view"
+
+// computer_test_page uses a no-op login callback. Observe the actual
+// standalone button here, keeping the existing fixtures unchanged.
+fn standalone_return_page(logins : Array[Int]) -> ComputerTest {
+  let snap = computer_sample()
+  let now = signals::ref_new(snap.now_ms)
+  let locale = signals::signal("zh")
+  let tells : Array[(model::Ev) -> Unit] = []
+  let answers : Array[(ComputerFileEv) -> Unit] = []
+  let chat : Array[model::Cmd] = []
+  let sent : Array[model::ComputerCmd] = []
+  let local : Array[ComputerFileCmd] = []
+  let titles : Array[String] = []
+  let worker = ui::Worker::inline(fn(cmd : model::Cmd, emit : (model::Ev) -> Unit) {
+    if tells.length() == 0 { tells.push(emit) }
+    chat.push(cmd)
+    if cmd is .Computer(req) { sent.push(req) }
+  })
+  let files = ui::Worker::inline(fn(cmd : ComputerFileCmd, emit : (ComputerFileEv) -> Unit) {
+    if answers.length() == 0 { answers.push(emit) }
+    local.push(cmd)
+  })
+  let host = LinkPluginHost::{ ..sa_host(), language: fn() { locale.get() },
+    on_request_monoid_login: fn() { logins.push(1) },
+    own_window: Some(OwnWindow::{ on_title: fn(title) { titles.push(title) }, on_chat: fn(_) { () }, kept: PageKept::new() }) }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    mount_link_plugin(root, host, worker, initial_snapshot=snap, now_ms_fn=fn() { now.v },
+      computer_enabled=true, computer_files=files)
+  }, w=1000.0, h=720.0, platform=0, theme=ui::Theme::light)
+  worker.send(.RefreshAll)
+  t.run_for(700.0)
+  ComputerTest::{ t, worker, files, sent, local, chat, titles, locale, now, snap,
+    tell: fn(ev) { (tells[0])(ev) }, answer: fn(ev) { (answers[0])(ev) } }
+}
+
+// A returning device with a known root, no recovery and no pending work.
+// Keep the local checks before the account and the roster before Done.
+fn ComputerTest::return_roster(self : ComputerTest) -> Unit {
+  let ob = self.snap.onboarding
+  let flags = fn() {
+    (self.tell)(.HydrateRecoveryReminder(false))
+    (self.tell)(.HydrateHistoryRecoveryPending(false))
+    (self.tell)(.ChatsNotWhole(ImmArray::new()))
+  }
+  flags()
+  (self.tell)(.HydrateDeviceRecoveryRequired(false, ""))
+  (self.tell)(.IdentityGateError(.Nothing))
+  (self.tell)(.HydrateAccount(ob.account_email, ob.root_id_short, ob.recovered_since_seq, true, true))
+  (self.tell)(.HydrateProfile(ob.handle, ob.display_name))
+  (self.tell)(.HydrateClock(self.now.v))
+  flags()
+  (self.tell)(.ClearFriendRequests)
+  for room in ob.channels { (self.tell)(.HydrateChannel(room)) }
+  for link in self.snap.links { (self.tell)(.HydrateLink(link)) }
+  (self.tell)(.ReconcilePendingInvites(""))
+  (self.tell)(.ChatsWaitingDevice(ImmArray::new()))
+  (self.tell)(.PeopleDoubted(ImmArray::new()))
+  (self.tell)(.ServerSyncDone(true, .Nothing))
+}
+
+test "standalone sign out retires the old approval and signing back in allows just one new terminal" {
+  let logins : Array[Int] = []
+  let p = standalone_return_page(logins)
+  let (old, previous, original) = p.reviewed_redraw(false)
+  p.redraw_rooms(false)
+  p.t.run_for(350.0)
+  test_open_history(p.t)
+  p.press(shown_name_or_me(p.snap))
+  check_refresh_terminal(p, old, original, 4, 1)
+  debug_assert(previous.cancelled.load() == 0, "the old line is waiting for Done")
+  p.t.click(view::Role::Button, label=say_sign_out())
+  p.t.frame()
+  let mut switches = 0
+  for cmd in p.chat { if cmd is .SwitchAccount("") { switches = switches + 1 } }
+  debug_assert(switches == 1 && previous.cancelled.load() == 1 && original.cancelled.load() == 1,
+    "the click revokes both permits before any worker reply")
+  debug_assert(p.sent.length() == 5 && p.sent[4] is .Stop(n) && n == old &&
+    p.local.length() == 2 && p.local[1] is .TerminalStop(id) && id == old, "one immediate stop on each worker")
+
+  // SwitchAccount("") succeeds after the old command has drained.
+  (p.tell)(.IdentityPrepChanged(.Idle, false))
+  (p.tell)(.Computer(.AccountChanged))
+  (p.tell)(.OneTimeRecoveryCode(""))
+  (p.tell)(.HydrateRecoveryReminder(false))
+  (p.tell)(.HydrateHistoryRecoveryPending(false))
+  (p.tell)(.HydrateDeviceRecoveryRequired(false, ""))
+  (p.tell)(.AccountSwitched(""))
+  (p.tell)(.StatusNotice(.SignedOut))
+  p.t.run_for(450.0)
+  p.refresh_stopped(old, original, previous)
+  let login = model::say_sign_in_monoid(lang())
+  debug_assert(p.button(login) && logins.length() == 0 && !p.button(computer_connect()) && !p.redraw_dot(),
+    "signed out with no automatic login or access to the old chat")
+  p.press(login)
+  debug_assert(logins.length() == 1 && !p.button(login) && p.button(say_cancel()), "one standalone login request")
+
+  // The login commits a new generation. Only after the initial sync
+  // finishes can the socket authenticate and request its own refresh.
+  let ob = p.snap.onboarding
+  (p.tell)(.MonoidLoginState(true, .Nothing))
+  (p.tell)(.Computer(.AccountChanged))
+  (p.tell)(.HydrateProfile(ob.handle, ob.display_name))
+  p.return_roster()
+  (p.tell)(.HydrateDeviceRecoveryRequired(false, ""))
+  (p.tell)(.StatusNotice(.SignedIn))
+  (p.tell)(.MonoidLoginState(false, .Nothing))
+  p.t.run_for(350.0)
+  p.refresh_stopped(old, original, previous)
+  (p.tell)(.WsConnectionState(true))
+  p.return_roster()
+  (p.tell)(.IdentityPrepChanged(.Ready, false))
+  (p.tell)(.ConnectionStateChanged(.Online))
+  p.t.run_for(350.0)
+  p.refresh_stopped(old, original, previous)
+  debug_assert(p.titles[p.titles.length() - 1] == "Maya" && !p.redraw_dot(), "the same room on a fresh account page")
+
+  let g = p.share()
+  p.propose(g, "next", "new approval")
+  p.press(terminal_run())
+  p.ev(.TerminalReady(old, "next", previous, original))
+  debug_assert(g != old && p.sent.length() == 7 && p.sent[6] is .Allow(n, "next") && n == g &&
+    p.local.length() == 2, "old Ready cannot use the new approval")
+  let once = p.permit()
+  let life = p.permit()
+  p.ev(.TerminalReady(g, "next", once, life))
+  (p.answer)(.Terminal(old, "next", "late", true, false))
+  p.ev(.Finished(old, "next", .Failed))
+  p.ev(.Stopped(old, .Failed))
+  check_refresh_terminal(p, g, life, 7, 3)
+  debug_assert(p.local[2] is .Terminal(n, "next", .Line("new approval"), _, _) && n == g &&
+    once.cancelled.load() == 0 && original.cancelled.load() == 1 && previous.cancelled.load() == 1 &&
+    !ts_shows(p.t, "late") && logins.length() == 1, "only the fresh line reached the new terminal")
+  (p.answer)(.Terminal(g, "next", "fresh", false, false))
+  p.t.run_for(350.0)
+  debug_assert(p.sent.length() == 8 && p.sent[7] is .Finish(n, "next", .Terminal("fresh", false, false)) && n == g,
+    "only the fresh screen is returned")
+  once.cancelled.store(1)
+  p.ev(.Finished(g, "next", .Terminal("", false, false)))
+  check_refresh_terminal(p, g, life, 8, 3)
+  p.end()
+}
+
+test "two overlapping terminal rosters keep a short chat draft focused with its composition and caret" {
+  let p = computer_test_page()
+  let g = p.share()
+  let life = p.permit()
+  p.launched(g, life)
+  p.redraw_message()
+  let field = fn() -> ui::SemNode { p.t.get(view::Role::TextField, label=say_message()) }
+  p.t.click(view::Role::TextField, label=say_message())
+  p.t.run_for(300.0)
+  p.t.type_text("ab")
+  p.t.key(3)
+  p.t.frame()
+  let first = field()
+  debug_assert(first.focused && first.value == "ab" && p.redraw_dot(), "a short draft and an unread room")
+  p.t.compose("ni")
+  p.t.frame()
+  let half = field().value
+  let sessions = p.t.ime_field_sessions().length()
+  let kept = fn() -> Bool {
+    let f = field()
+    f.id == first.id && f.focused && f.value == half && ui::window_composing() &&
+      p.t.ime_field_sessions().length() == sessions && p.redraw_dot()
+  }
+  debug_assert(kept(), "composition started in the same field")
+  p.reload_terminal()
+  p.t.frame()
+  debug_assert(kept(), "first empty list")
+  p.redraw_rooms(true)
+  p.t.run_for(350.0)
+  debug_assert(kept() && p.titles[p.titles.length() - 1] == "May", "first roster shown")
+  p.reload_terminal()
+  p.t.frame()
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(350.0)
+  debug_assert(kept() && p.titles[p.titles.length() - 1] == "May", "first Done with the second list empty")
+  p.redraw_rooms(false)
+  p.t.run_for(350.0)
+  debug_assert(kept() && p.titles[p.titles.length() - 1] == "Maya", "second roster shown")
+  (p.tell)(.ServerSyncDone(true, .Nothing))
+  p.t.run_for(350.0)
+  debug_assert(kept(), "second Done leaves the word half composed")
+  p.t.type_text("你")
+  p.t.frame()
+  debug_assert(field().id == first.id && field().focused && field().value == "a你b" && !ui::window_composing(),
+    "one composition committed between the two original letters without refocusing")
+  check_refresh_terminal(p, g, life, 3, 1)
+  p.end()
+}
+
+// A has a complete roster but still owes Done. B is empty when terminal
+// ownership ends. The page now has only its normal 250 ms hold.
+fn short_hold_after_redraw(finished : Bool) -> Unit {
+  let p = computer_test_page()
+  let (g, once, life) = p.reviewed_redraw(true)
+  p.redraw_rooms(true)
+  p.t.run_for(350.0)
+  check_refresh_terminal(p, g, life, 4, 2)
+  let titles = p.titles.length()
+  debug_assert(p.titles[titles - 1] == "May" && p.redraw_dot(), "A has both rooms and one unread message")
+  p.reload_terminal()
+  p.t.frame()
+  check_refresh_terminal(p, g, life, 4, 2)
+  if finished {
+    (p.answer)(.Terminal(g, "next", "last screen", true, true))
+    p.t.frame()
+    debug_assert(p.sent.length() == 5 && p.sent[4] is .Finish(n, "next", .Terminal("last screen", true, true)) &&
+      n == g && p.local.length() == 2 && once.cancelled.load() == 0 && life.cancelled.load() == 0,
+      "one final reply, both permits still live")
+    (p.tell)(.Computer(.Finished(g, "next", .Terminal("", true, true))))
+  } else { p.t.click(view::Role::Button, label=terminal_stop()) }
+  p.t.frame()
+  let sent = if finished { 6 } else { 5 }
+  debug_assert(p.redraw_closed(g, once, life, sent) && p.titles.length() == titles && p.redraw_dot(),
+    "immediate revocation and one local stop while B is empty")
+
+  p.t.run_for(80.0)
+  (p.tell)(.ServerSyncDone(true, .Nothing)) // A
+  p.t.run_for(20.0)
+  let title = p.titles.length() == titles && p.titles[titles - 1] == "May"
+  let dot = p.redraw_dot()
+  // Check between the original deadline and one restarted at A's Done.
+  p.t.run_for(185.0)
+  let on_time = p.titles[p.titles.length() - 1] == "monoid.link"
+  p.t.run_for(65.0)
+  let released = p.titles[p.titles.length() - 1] == "monoid.link" && !p.button(desk_history())
+  p.redraw_rooms(false) // replay exactly the same sequence, 900
+  (p.tell)(.ServerSyncDone(true, .Nothing)) // B
+  p.t.run_for(350.0)
+  let restored = p.titles[p.titles.length() - 1] == "Maya"
+  let unread = p.redraw_dot()
+  debug_assert(title && dot && on_time && released && restored && unread &&
+    p.redraw_closed(g, once, life, sent) && !p.button(terminal_stop()),
+    "title=\{title} dot=\{dot} on_time=\{on_time} released=\{released} restored=\{restored} unread=\{unread}")
+  p.end()
+}
+
+test "after owner stop the first Done preserves the short hold while a second roster is empty" {
+  short_hold_after_redraw(false)
+}
+
+test "after matched Finished the first Done preserves the short hold while a second roster is empty" {
+  short_hold_after_redraw(true)
+}

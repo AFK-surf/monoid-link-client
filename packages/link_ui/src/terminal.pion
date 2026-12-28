@@ -1,5 +1,5 @@
-// An offer grants no input. Only a reviewed Line can create the first
-// terminal. After it ends, a new terminal needs a new connection.
+// An offer starts no terminal. Only an authorized Line can do that.
+// After it ends, a new terminal needs a new local choice.
 import "link_core"
 import "link_model" as model
 import "ui"
@@ -17,19 +17,112 @@ enum TerminalActivity {
   Input
   Screen
   Interrupt
-  LocalInterrupt
+  LocalInterrupt(Bool)
 }
 
 struct TerminalSession {
+  continuous : Option[TerminalRoster]
+  // The origin of the one in-flight Line survives a switch back. Its ID
+  // cannot be reused within this generation (ComputerSession.seen).
+  automatic : Option[String]
+  last_input : Option[(String, String)]
   phase : TerminalPhase
+  // The display can be released before ServerSyncDone clears this id.
+  refresh : Int
   life : Option[model::ComputerPermit]
   screen : String
   cut : Bool
   activity : TerminalActivity
 }
 
-fn TerminalSession::new() -> TerminalSession {
-  TerminalSession::{ phase: .Waiting, life: None, screen: "", cut: false, activity: .Input }
+fn TerminalSession::new(continuous~ : Option[TerminalRoster] = None) -> TerminalSession {
+  TerminalSession::{ continuous, automatic: None, last_input: None,
+    phase: .Waiting, refresh: 0, life: None, screen: "", cut: false, activity: .Input }
+}
+
+fn TerminalSession::holding(self : TerminalSession, page : Page) -> Bool {
+  self.refresh != 0 && self.refresh == page.hold.v
+}
+
+fn TerminalSession::release(self : TerminalSession, page : Page) -> Unit {
+  if self.holding(page) { page.let_go() }
+}
+
+// The final answer can arrive before the doubts event. Publishing a
+// complete roster here is safe for display only, never for dispatch.
+fn ComputerSession::roster_present(self : ComputerSession, cur : model::UiSnapshot, now : Int64) -> Bool {
+  if computer_expiry(cur, self.room, self.target, now, self.expires) <= now { return false }
+  if self.terminal is Some(t) && t.continuous is Some(roster) {
+    return roster.current(cur, self.room, self.target, self.connected, false)
+  }
+  true
+}
+
+fn Computer::release_answer(self : Computer, s : ComputerSession, t : TerminalSession) -> Unit {
+  let page = self.flow.page
+  if t.holding(page) && self.redraw.syncing <= 1 && s.roster_present(page.told.v, self.now()) {
+    t.release(page)
+  }
+}
+
+/// The normal session timer stays armed. While Done is missing also
+/// honor any earlier permit deadline, even with no further page events.
+fn Computer::watch_refresh(self : Computer, s : ComputerSession, t : TerminalSession) -> Unit {
+  (self.cancel_refresh.v)()
+  self.cancel_refresh.v = fn() { () }
+  let one = match s.request { Some(r) if !(r.step is .Finishing(_)) => r.permit; _ => None }
+  let now = self.now()
+  let tick = clock_monotonic_us()
+  let left = (s.expires - now).to_double()
+  let mut wait = left
+  for permit in [t.life, one] {
+    if permit is Some(p) {
+      wait = wait.min((p.expires_at_ms - now).to_double()).min((p.until_us - tick).to_double() / 1000.0)
+    }
+  }
+  if wait >= left { return () }
+  let gen = s.generation
+  let mine = t.refresh
+  self.cancel_refresh.v = ui::after(self.root, wait.max(0.0), fn() {
+    if self.session.untracked() is Some(current) && current.generation == gen &&
+       current.terminal is Some(active) && active.refresh == mine { self.stop(reason=.Expired) }
+  })
+}
+
+/// Called only for a same-account redraw. A second reset while we are
+/// still missing the roster cannot buy another fifteen seconds.
+fn Computer::hold_terminal(self : Computer) -> Bool {
+  guard self.session.untracked() is Some(s) && s.connected && s.terminal is Some(t) else { return false }
+  let page = self.flow.page
+  if t.holding(page) { return true }
+  page.hold_on(self.root, terminal=true)
+  let mine = page.hold.v
+  let gen = s.generation
+  let next = TerminalSession::{ ..t, refresh: mine }
+  self.session.set(Some(ComputerSession::{ ..s, terminal: Some(next) }))
+  self.watch_refresh(s, next)
+  // Connected can arrive after the roster. Keep the dispatch barrier,
+  // but do not freeze a verified display for a slow network tail.
+  if self.redraw.filling == 0 {
+    if self.live(gen, complete=true) is Some(_) { next.release(page) }
+    return true
+  }
+  let _ = ui::after(self.root, 15000.0, fn() {
+    if page.hold.v == mine && self.session.untracked() is Some(current) && current.generation == gen &&
+       current.terminal is Some(active) && active.refresh == mine { self.stop(reason=.Failed) }
+  })
+  true
+}
+
+/// The last local doubts precede network work. A complete, verified roster
+/// can be displayed then. Only a successful sync can release a Starting.
+fn Computer::terminal_synced(self : Computer, gen : Int) -> Unit {
+  guard self.live(gen, complete=true) is Some(s) && s.terminal is Some(t) && t.refresh != 0 else { return () }
+  (self.cancel_refresh.v)()
+  self.cancel_refresh.v = fn() { () }
+  t.release(self.flow.page)
+  self.session.set(Some(ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, refresh: 0 }) }))
+  if s.request is Some(r) && r.step == .Starting { self.dispatch(gen, r.id, r.operation()) }
 }
 
 fn terminal_shell() -> String {
@@ -38,8 +131,11 @@ fn terminal_shell() -> String {
 
 fn Computer::ask_terminal(self : Computer, s : ComputerSession, t : TerminalSession, r : ComputerRequest) -> Unit {
   match r.action {
-    .Terminal(.Line(line)) if (t.phase == .Waiting || t.phase == .Running) && link_core::valid_computer_line(line) =>
-      self.advance(s, r)
+    .Terminal(.Line(line)) if (t.phase == .Waiting || t.phase == .Running) && link_core::valid_computer_line(line) => {
+      if t.continuous is None { self.advance(s, r); return () }
+      let next = TerminalSession::{ ..t, automatic: Some(r.id) }
+      self.allow(ComputerSession::{ ..s, terminal: Some(next) }, r, "")
+    }
     // Access to the current screen and foreground interruption is part
     // of the first Run. Neither may launch a process or supply input.
     .Terminal(.Screen) | .Terminal(.Interrupt) if t.phase == .Running && t.life is Some(_) =>
@@ -68,7 +164,12 @@ fn Computer::terminal_ready(self : Computer, gen : Int, id : String, permit : mo
       us >= life.until_us || us >= permit.until_us { .Expired } else { .RosterChanged })
     return ()
   }
-  self.begin(ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, life: Some(life) }) }, r, permit)
+  let current = ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, life: Some(life) }) }
+  if t.automatic == Some(id) && t.continuous is None {
+    self.finish(current, ComputerRequest::{ ..r, permit: Some(permit) }, .Declined)
+    return ()
+  }
+  self.begin(current, r, permit)
 }
 
 /// Called after the rest of the frame's events have drained. Local progress
@@ -81,15 +182,36 @@ fn Computer::send_terminal(self : Computer, gen : Int, id : String, input : link
     .Interrupt if t.phase == .Running => .Interrupt
     _ => { self.stop(reason=.Failed); return () }
   }
-  let next = TerminalSession::{ ..t, activity, phase: if t.phase == .Waiting { .Launching } else { t.phase } }
-  let started = ComputerSession::{ ..s, terminal: Some(next) }
-  self.session.set(Some(started))
-  if !self.files.send(.Terminal(gen, id, input, permit, life)) { self.terminal_failed(started, next, r) }
+  if !self.files.send(.Terminal(gen, id, input, permit, life)) {
+    self.terminal_failed(s, t, r)
+    return ()
+  }
+  // A program may turn echo off. Keep only the most recent dispatched
+  // input in this panel, independent of both the screen and the receipt.
+  let last_input = match input {
+    .Line(line) if t.continuous is Some(_) || t.last_input is Some(_) => Some((id, line))
+    _ => t.last_input
+  }
+  let next = TerminalSession::{ ..t, activity, last_input, phase: if t.phase == .Waiting { .Launching } else { t.phase } }
+  self.session.set(Some(ComputerSession::{ ..s, terminal: Some(next) }))
 }
 
-fn Computer::interrupt_terminal(self : Computer, gen : Int) -> Unit {
+/// Checking must await this request's Ready before declining. At Starting
+/// the permit is already here: finishing now invalidates begin's frame-end
+/// check. A dispatched Line keeps its real answer, even before first paint.
+fn Computer::confirm_each(self : Computer, gen : Int) -> Bool {
+  guard self.live(gen) is Some(s) && s.terminal is Some(t) && t.continuous is Some(_) else { return false }
+  let next = ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, continuous: None }) }
+  if s.request is Some(r) && t.automatic == Some(r.id) && r.step == .Starting {
+    self.finish(next, r, .Declined)
+  } else { self.session.set(Some(next)) }
+  true
+}
+
+fn Computer::interrupt_terminal(self : Computer, gen : Int, switched : Bool) -> Unit {
   guard self.live(gen) is Some(s) && s.terminal is Some(t) && (t.phase == .Launching || t.phase == .Running) else { return () }
-  self.session.set(Some(ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, activity: .LocalInterrupt }) }))
+  let show_switch = switched || t.activity is .LocalInterrupt(true)
+  self.session.set(Some(ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, activity: .LocalInterrupt(show_switch) }) }))
   if !self.files.send(.TerminalInterrupt(gen)) { self.stop(reason=.Failed) }
 }
 
@@ -98,7 +220,9 @@ fn Computer::terminal_failed(self : Computer, s : ComputerSession, t : TerminalS
   // Its state is unknown. Never retry input, even if the next request
   // would be the same. Stop locally while the failure receipt is in flight.
   if t.life is Some(_) { self.files.send(.TerminalStop(s.generation)) }
-  self.fail(ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, phase: .Failed, screen: "" }) }, r, why)
+  let failed = TerminalSession::{ ..t, continuous: None, automatic: None, last_input: None, phase: .Failed, screen: "" }
+  self.fail(ComputerSession::{ ..s, terminal: Some(failed) }, r, why)
+  self.release_answer(s, t)
 }
 
 fn Computer::terminal_screen(self : Computer, gen : Int, id : Option[String], screen : String, ended : Bool, cut : Bool) -> Unit {
@@ -118,10 +242,13 @@ fn Computer::terminal_screen(self : Computer, gen : Int, id : Option[String], sc
     else { self.stop(reason=.Failed) }
     return ()
   }
-  let next = TerminalSession::{ ..t, phase: if over { .Ended } else { .Running }, screen, cut }
+  let next = if over {
+    TerminalSession::{ ..t, continuous: None, automatic: None, last_input: None, phase: .Ended, screen, cut }
+  } else { TerminalSession::{ ..t, phase: .Running, screen, cut } }
   let current = ComputerSession::{ ..s, terminal: Some(next) }
   if id is Some(_) && s.request is Some(r) {
     self.finish(current, r, reply)
+    if over { self.release_answer(s, t) }
     return ()
   }
   // A final view may follow the official answer before Finished, or race
@@ -134,4 +261,5 @@ fn Computer::terminal_screen(self : Computer, gen : Int, id : Option[String], sc
     }
   }
   self.session.set(Some(current))
+  if over { self.release_answer(s, t) }
 }

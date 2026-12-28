@@ -1,0 +1,91 @@
+// No runtime, identity, service or device. Exercise the same publication
+// wrapper as the buffered login paths and the real per-account feed guard.
+import "link_ui"
+
+test "only an enabled standalone desk publishes a boundary before its new feed can deliver" {
+  for mode in [(true, true), (true, false), (false, true)] {
+    let (enabled, standalone) = mode
+    let events : Array[link_ui::ComputerEv] = []
+    let old = pc_feed("room", events, fn(_ : link_ui::Ev) -> Unit {}, enabled~)
+    let d = ComputerDesk::{ ..old.desk, standalone }
+    let cfg = Mutex::new(("", "", "", 0))
+    let mut calls = 0
+    let mut published = -1
+    let emit = fn(ev : link_ui::Ev) -> Unit {
+      cfg.with_lock(fn(value : (String, String, String, Int)) -> Unit { published = value.3 })
+      debug_assert(published == d.gate.account_gen.load(), "configuration already belongs to this boundary")
+      (old.emit)(ev)
+    }
+    d.host_account.with_lock(fn(_sub : String) -> Unit {
+      let g = publish_account_locked(Some(d), emit, fn() -> Int {
+        calls = calls + 1
+        advance_account_gen_locked(d.gate.account_gen, None, Some(cfg), "", "", "", false, true, computer=Some(d))
+      })
+      debug_assert(g == 1 && calls == 1, "the original advance is performed once")
+    })
+    if enabled && standalone {
+      debug_assert(published == 1 && events.length() == 1 && events[0] is .AccountChanged, "one local boundary")
+    } else {
+      debug_assert(published == -1 && events.length() == 0, "no new event outside the desktop")
+    }
+    let mut seen = 0
+    old.change(fn() { seen = seen + 10 })
+    d.feed(1, emit).change(fn() { seen = seen + 1 })
+    debug_assert(seen == 1, "only the new feed can deliver")
+  }
+}
+
+test "only a signed rootless full roster on an enabled standalone desktop announces its start" {
+  for mode in [(true, true), (true, false), (false, true)] {
+    let (enabled, standalone) = mode
+    let feed = pc_feed("room", [], fn(_ : link_ui::Ev) -> Unit {}, enabled~)
+    let desk = ComputerDesk::{ ..feed.desk, standalone }
+    let events : Array[link_ui::Ev] = []
+    let take = fn(ev : link_ui::Ev) -> Unit { events.push(ev) }
+    let hint = desk.announces_account()
+    tell_roster_account_native("lin@example.com", "", 0L, true, hint, take)
+    let extra = if enabled && standalone { 1 } else { 0 }
+    debug_assert(events.length() == extra + 1, "only one extra event for a capable desktop")
+    if extra == 1 {
+      debug_assert(events[0] is .Computer(.RootlessRoster) && should_defer_standalone_auth_ev(events[0]), "buffered before the account")
+    }
+    debug_assert(events[extra] is .HydrateAccount("lin@example.com", "", 0L, true, true) &&
+      should_defer_standalone_auth_ev(events[extra]), "ordinary signed-in event is unchanged")
+    tell_roster_account_native("", "", 7L, false, hint, take)
+    tell_roster_account_native("", "0123456789abcdefg", 9L, true, hint, take)
+    debug_assert(events.length() == extra + 3 && events[extra + 1] is .HydrateAccount("", "", 7L, false, true) &&
+      events[extra + 2] is .HydrateAccount("", "0123456789...cdefg", 9L, true, true), "normal lists count themselves")
+  }
+}
+
+test "a generation change between the rootless hint and its account drops the old account and late Done" (w : World) {
+  let feed = pc_feed("room", [], fn(_ : link_ui::Ev) -> Unit {})
+  let desk = ComputerDesk::{ ..feed.desk, standalone: true }
+  let events : Array[link_ui::Ev] = []
+  let take = fn(ev : link_ui::Ev) -> Unit { events.push(ev) }
+  let old = fn(ev : link_ui::Ev) -> Unit {
+    let sent = emit_if_current_gen(w, desk.gate, 0, ev, take)
+    if ev is .Computer(.RootlessRoster) {
+      debug_assert(sent, "start reached the old generation")
+      desk.host_account.with_lock(fn(_sub : String) -> Unit {
+        let next = publish_account_locked(Some(desk), take, fn() -> Int {
+          advance_account_gen_locked(desk.gate.account_gen, None, None, "", "", "", false, true, computer=Some(desk))
+        })
+        debug_assert(next == 1, "one account change")
+      })
+    } else { debug_assert(!sent, "no old tail") }
+  }
+  tell_roster_account_native("", "", 0L, true, desk.announces_account(), old)
+  let current = fn(ev : link_ui::Ev) -> Unit {
+    let sent = emit_if_current_gen(w, desk.gate, 1, ev, take)
+    debug_assert(sent, "current generation")
+  }
+  tell_roster_account_native("", "", 0L, true, desk.announces_account(), current)
+  old(.PeopleDoubted(ImmArray::new()))
+  old(.ServerSyncDone(true, .Nothing))
+  current(.PeopleDoubted(ImmArray::new()))
+  current(.ServerSyncDone(true, .Nothing))
+  debug_assert(events.length() == 6 && events[0] is .Computer(.RootlessRoster) && events[1] is .Computer(.AccountChanged) &&
+    events[2] is .Computer(.RootlessRoster) && events[3] is .HydrateAccount("", "", 0L, true, true) &&
+    events[4] is .PeopleDoubted(_) && events[5] is .ServerSyncDone(true, .Nothing), "only the new roster completes")
+}
