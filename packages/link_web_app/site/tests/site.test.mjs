@@ -177,7 +177,8 @@ test("the comparison responds to touch and arrow keys, with both shares read out
   const { cdp, mount, read, run, tap, key, speech } = await chat(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await mount({ home: true, width: 390, assets });
-  await run('chat.empty(); chat.ready(); document.getElementById("veil").scrollIntoView({block:"center"})');
+  await run("chat.empty(); chat.ready()");
+  await run('document.getElementById("veil").scrollIntoView({block:"center"})');
   const selector = "#veil input";
   const words = siteWords("zh");
   assert.equal((await speech(selector, "slider"))[0], words.slider);
@@ -243,8 +244,9 @@ test("How shows the reason for a failed press and lets the same person retry", a
         window.gives = original;
         const words = t === "WordsFor";
         chat.receive({ t: "GivesNot", a: [place, words ? "WordsOf" : "LinkOf", words ? "" : place, "Try again"] });
-      };
-      document.querySelector("${target}").scrollIntoView({block:"center"});`);
+      };`);
+    // The editor has its focus by now. As that comes, the browser scrolls to it.
+    await run(`document.querySelector("${target}").scrollIntoView({block:"center"})`);
     await tap(target);
     assert.deepEqual(await commands("StartChatLinkOnly"), []);
     assert.deepEqual(await read("copied"), []);
