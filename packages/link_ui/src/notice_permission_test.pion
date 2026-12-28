@@ -198,3 +198,142 @@ test "only a standalone app that opts in offers notifications" {
     }, outside=host.1, embedded=host.0)
   }
 }
+
+/// A person opens a link and replies to the message there. Drive the real
+/// editor and return the request number the worker received, as the app does.
+fn reply_page(phone : Bool, see : (ui::Tester, (model::Ev) -> Unit, String) -> Unit, state~ : String = "ask", asked~ : Bool = false, outside~ : Bool = true, earlier~ : Bool = false, large~ : Bool = false, app_scale~ : Bool = false) -> Unit {
+  let base = ts_snapshot(phone, None)
+  let ch = model::ChannelRecoverability::{ ..base.onboarding.channels[0], made_by_me: false }
+  let snap = model::UiSnapshot::{ ..base, onboarding: model::OnboardingState::{ ..base.onboarding, channels: [ch] },
+    messages: if earlier { [base.messages[0], base.messages[2]] } else { [base.messages[2]] }, links: [] }
+  let shown = signals::signal(asked)
+  let app = TellsOutside::{
+    was_asked: fn() { shown.get() },
+    ask: fn() { if ui::notice_ask() { shown.set(true) } },
+  }
+  let emit = signals::ref_new(fn(_ev : model::Ev) { () })
+  let sent = signals::ref_new("")
+  let worker = ui::Worker::inline(fn(cmd : model::Cmd, tell : (model::Ev) -> Unit) {
+    emit.v = tell
+    if cmd is model::Cmd::SendMessage("ch-billing", req, "sure") { sent.v = req }
+  })
+  let notices = if outside { Some(app) } else { None }
+  let t = ui::Tester::tree(fn(top : view::View) {
+    if phone { build_mobile_view(top, worker, initial_snapshot=snap, type_scale=if app_scale { 2.0 } else { 1.0 }, tells_outside?=notices) }
+    else { build_desktop_view(top, worker, initial_snapshot=snap, tells_outside?=notices) }
+  }, w=if large { 320.0 } else if phone { 390.0 } else { 1280.0 }, h=844.0, theme=ui::Theme::light)
+  t.set_notice_permission(state)
+  if large && !app_scale { t.set_font_scale(2.0) }
+  worker.send(model::Cmd::RefreshAll)
+  t.run_for(700.0)
+  notice_entry(t, say_tell_of_reply(), false)
+  let _ = fl_walks(t, fl_says("sure"))
+  debug_assert(sent.v != "", "actually sent")
+  notice_entry(t, say_tell_of_reply(), false)
+  see(t, emit.v, sent.v)
+  worker.close()
+  t.dispose()
+}
+
+fn reply_arrives(tell : (model::Ev) -> Unit, req : String) -> Unit {
+  tell(.MessageAt(req, "ch-billing", 4L))
+  tell(.HydrateMessage(ts_message(demo_snapshot().messages[0], 4L, .MyHuman, "sure")))
+  tell(.MessageSendResult(req, "ch-billing", true, false, .Nothing))
+}
+
+test "only the first public reply offers notifications and the offer waits for a press" {
+  for phone in [true, false] {
+    for allow in [true, false] {
+      reply_page(phone, fn(t, tell, req) {
+        let label = say_tell_of_reply()
+        reply_arrives(tell, req)
+        t.frame(ms=16.0)
+        let next = t.all(view::Role::Button, label~)
+        if next.length() > 0 {
+          let (x, y, w, h) = next[0].rect
+          t.tap(x + w / 2.0, y + h / 2.0)
+        }
+        t.run_for(600.0)
+        notice_calls(t, 0)
+        notice_entry(t, label, true)
+        t.set_notice_reply(Some(allow))
+        notice_press(t, label)
+        notice_entry(t, label, false)
+        t.set_notice_permission("ask")
+        t.run_for(500.0)
+        notice_entry(t, label, false)
+        notice_calls(t, 1)
+      })
+    }
+    for which in ["denied", "granted", "asked", "off", "earlier"] {
+      reply_page(phone, fn(t, tell, req) {
+        reply_arrives(tell, req)
+        t.run_for(600.0)
+        notice_entry(t, say_tell_of_reply(), false)
+        notice_calls(t, 0)
+      }, state=if which == "granted" || which == "denied" { which } else { "ask" },
+        asked=which == "asked", outside=which != "off", earlier=which == "earlier")
+    }
+  }
+}
+
+test "a reply or permission change can beat the notification button" {
+  for phone in [true, false] {
+    for moment in ["first", "during", "held", "granted"] {
+      reply_page(phone, fn(t, tell, req) {
+        let label = say_tell_of_reply()
+        let other = model::Ev::HydrateMessage(ts_message(demo_snapshot().messages[0], 5L, .PeerHuman, "okay"))
+        if moment == "first" { tell(other) }
+        reply_arrives(tell, req)
+        if moment == "held" || moment == "granted" {
+          t.run_for(600.0)
+          notice_entry(t, label, true)
+          let (x, y, w, h) = t.get(view::Role::Button, label~).rect
+          t.press_at(x + w / 2.0, y + h / 2.0)
+          if moment == "held" { tell(other) } else { t.set_notice_permission("granted") }
+          t.run_for(50.0)
+          t.release(x + w / 2.0, y + h / 2.0)
+        } else if moment == "during" {
+          t.run_for(110.0)
+          tell(other)
+        }
+        t.run_for(600.0)
+        ts_must(t, "sure", true, "my reply")
+        if moment != "granted" { ts_must(t, "okay", true, "their reply") }
+        notice_entry(t, label, false)
+        notice_calls(t, 0)
+      })
+    }
+  }
+}
+
+test "the reply notification action stays with the bubble at double size in all five languages" {
+  for code in ["zh", "zh-TW", "en", "ja", "ko"] {
+    set_language(code)
+    for app_scale in [false, true] {
+      reply_page(true, fn(t, tell, req) {
+        reply_arrives(tell, req)
+        t.run_for(600.0)
+        let label = say_tell_of_reply()
+        debug_assert(lang() == model::lang_of(code), code)
+        let b = t.get(view::Role::Button, label~)
+        let (x, y, w, h) = b.rect
+        debug_assert((x + w - 300.0).abs() <= 0.5 && x >= 16.0 && !b.disabled && h > 0.0, "\{code} at \{x} width \{w}")
+        let short = tr("通知我", "通知我", "Notify me", "通知する", "알림 받기")
+        let mut seen = false
+        for d in t.drawn() {
+          if d.words == label || d.words == short {
+            debug_assert(d.x >= x && d.x + d.w <= x + w + 0.5 && d.y >= y && d.y + d.h <= y + h + 0.5, code)
+            seen = true
+          }
+        }
+        debug_assert(seen, "full or short label, " + code)
+        notice_calls(t, 0)
+        t.tap(x + w / 2.0, y + h / 2.0)
+        t.run_for(500.0)
+        notice_calls(t, 1)
+      }, large=true, app_scale~)
+    }
+  }
+  set_language("zh")
+}
