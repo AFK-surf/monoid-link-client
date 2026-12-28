@@ -97,11 +97,17 @@ test "what has no time left is not begun" (w : World) {
   tcp_close(w, lfd)
 }
 
-/// A server that makes a line of the one who connects next, hears one text, and sends `last` before it goes.
-fn test_line_that_ends(w : World, lfd : Int, last : ImmBytes) -> Unit {
+/// A server makes a line of the one who connects next.
+fn test_line_taken(w : World, lfd : Int) -> Int {
   let fd = tcp_accept(w, lfd)
   let accept = test_ws_accept_header(test_read_http_head(w, fd))
   let _ = tcp_write(w, fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+  fd
+}
+
+/// A server that hears one text on the next line, and sends `last` before it goes.
+fn test_line_that_ends(w : World, lfd : Int, last : ImmBytes) -> Unit {
+  let fd = test_line_taken(w, lfd)
   let _ = tcp_read(w, fd, 64)
   test_write_bytes(w, fd, last.to_bytes())
   tcp_close(w, fd)
@@ -131,15 +137,49 @@ test "a line tells the code and the words it was closed with" (w : World) {
   tcp_close(w, lfd)
 }
 
+test "whoever closes a line says so, after all else it said" (w : World) {
+  let (lfd, port) = test_listen_loopback(w)
+  let heard : Channel[String] = Channel::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let fd = test_line_taken(w, lfd)
+      let their = websocket::Decoder::new(websocket::Role::Server, 65536)
+      let mut on = true
+      while on {
+        let what = match their.next_message() {
+          Ok(Some(websocket::Message::Text(t))) => t
+          Ok(Some(websocket::Message::Close(None))) => "(it closes)"
+          Ok(None) => {
+            let more = tcp_read(w, fd, 4096).to_bytes()
+            if more.length() > 0 {
+              their.feed(more)
+              continue
+            }
+            "(it is gone)"
+          }
+          _ => "(something else)"
+        }
+        let _ = heard.send(what)
+        on = what == "hello"
+      }
+      tcp_close(w, fd)
+    })
+    let conn = test_ok(ws_connect_path_via_proxy(w, "http://127.0.0.1:" + port.to_string(), "/v1/ws", 3000, None))
+    debug_assert(ws_send_text(w, conn, "hello").is_ok(), "sent")
+    ws_close(w, conn)
+    debug_assert(ws_is_closed(conn), "and it is closed here")
+  })
+  debug_assert(heard.recv() is Some("hello"), "what it said")
+  debug_assert(heard.recv() is Some("(it closes)"), "the server can tell this from a line that broke off")
+  tcp_close(w, lfd)
+}
+
 test "a line says what came while its thread waited, answers pings, and tells how it was closed" (w : World) {
   let (lfd, port) = test_listen_loopback(w)
   let heard : Channel[String] = Channel::new(0)
   scope(w, fn(s : Scope) -> Unit {
     let _ = spawn(s, fn() -> Unit {
-      let fd = tcp_accept(w, lfd)
-      let head = test_read_http_head(w, fd)
-      let accept = test_ws_accept_header(head)
-      let _ = tcp_write(w, fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+      let fd = test_line_taken(w, lfd)
       let their = websocket::Decoder::new(websocket::Role::Server, 65536)
       let mut asked = ""
       while asked == "" {
