@@ -129,9 +129,10 @@ export const shellWords = {
     clearFailBody: "消去できませんでした。monoid.link のほかのタブを閉じてから、もう一度試してください。",
     tabLockTitle: "チャットは別のタブで開いています",
     tabTake: "ここで続ける",
-    signedIn: "アプリでログインを続けてください",
-    notSignedIn: "ログインできませんでした",
-    openApp: "アプリを開く",
+    // (a line may end at \u200b)
+    signedIn: "アプリで\u200bログインを\u200b続けて\u200bください",
+    notSignedIn: "ログイン\u200bできません\u200bでした",
+    openApp: "アプリを\u200b開く",
     clipboard: {
       copyRegionLabel: "手動コピー",
       copyInputLabel: "コピーする内容",

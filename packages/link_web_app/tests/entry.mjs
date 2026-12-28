@@ -365,6 +365,18 @@ test("where a phone did not open the app after signing in, the page hands it the
     assert.deepEqual(await read("window.went"), [app]);
     await tap("#boot button");
     assert.deepEqual(await read("window.went"), [app, app]);
+    // A narrow screen, or letters twice as large: a line ends inside a word only where the word is longer than the line.
+    await open(160, "/app/signed-in" + search);
+    assert.deepEqual(await read(`["h2", "button"].flatMap(name => {
+      const at = document.querySelector("#boot " + name), text = at.firstChild, range = document.createRange();
+      const room = at.clientWidth - 2 * parseFloat(getComputedStyle(at).paddingLeft);
+      return [...text.data.matchAll(/[^ \\u200b]+/g)].filter(word => {
+        range.setStart(text, word.index);
+        range.setEnd(text, word.index + word[0].length);
+        const parts = [...range.getClientRects()];
+        return new Set(parts.map(part => part.top)).size > 1 && parts.reduce((sum, part) => sum + part.width, 0) < room;
+      }).map(word => word[0]);
+    })`), [], lang + " breaks inside a word");
   }
   await cdp("Page.reload");
   await read("new Promise(done => document.readyState === 'complete' ? done(0) : addEventListener('load', () => done(0)))");

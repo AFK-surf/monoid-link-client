@@ -242,8 +242,9 @@ test("where signing in for the app ends there is a page, and what stands in its 
   assert.equal(resp.status, 200);
   assert.equal(await resp.text(), "<!doctype html><title>signed in</title>");
   assert.equal(resp.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.equal(resp.headers.get("cache-control"), "no-store, no-transform", "a browser keeps nothing under this address");
   const front = (await ask("/")).resp.headers;
-  for (const h of ["cache-control", "content-security-policy", "referrer-policy", "x-frame-options", "x-content-type-options"]) {
+  for (const h of ["content-security-policy", "referrer-policy", "x-frame-options", "x-content-type-options"]) {
     assert(resp.headers.has(h), h);
     assert.equal(resp.headers.get(h), front.get(h), h);
   }
