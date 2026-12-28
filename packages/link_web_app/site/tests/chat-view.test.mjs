@@ -1136,3 +1136,60 @@ test("a fast send leaves the bubble in place while the sending hint is hidden", 
     })()`));
   }
 });
+
+test("a named person keeps the same speaker in the middle and on the right", async t => {
+  const { mount, resume, emit, event, say, read, speech, tap, visible } = await chat(t);
+  for (const [lang, me, start] of [
+    ["zh", "我", "新聊天"], ["zh-TW", "我", "新聊天"], ["en", "Me", "New chat"],
+    ["ja", "自分", "新しいチャット"], ["ko", "나", "새 대화"],
+  ]) {
+    await mount({ width: 1280, lang, home: true });
+    await resume();
+    await emit("HydrateProfile", "", "Lin");
+    await say("1", 0, true);
+    await event(mine("2", 1, { author: me }));
+    const labels = () => read(`[".msg-center .msg-mark span", ".msg-right .msg-title", "#new-chat"]
+      .map(s => document.querySelector(s).innerText)`);
+    assert.deepEqual(await labels(), [me, me, start], lang);
+    assert.deepEqual(await speech(".msg-right .msg-title", "heading"), [me, undefined]);
+    assert.deepEqual(await speech("#new-chat"), [start, undefined]);
+    await emit("HydrateProfile", "", "Lin Q");
+    assert.deepEqual(await labels(), [me, me, start]);
+    await tap("#new-chat");
+    assert(!await visible("#new-chat"));
+    await tap("#history");
+    assert.equal(await read('document.querySelector("#profile bdi").innerText'), "Lin Q");
+  }
+});
+
+test("long names leave both actions on the bar with a centered heading at large type", async t => {
+  const { mount, run, resume, emit, say, read } = await chat(t);
+  const owner = "Alexandra Featherstonehaugh Serrano the Third";
+  for (const [width, scale] of [[1280, 100], [1000, 200]]) {
+    await mount({ width, lang: "ja", home: true });
+    await run(`document.documentElement.lang = "ja"; document.documentElement.style.fontSize = "${scale}%"`);
+    await resume({ ...channel("old", "peer"), peer_display_name: owner });
+    await say("1", 0);
+    const check = async selector => {
+      const result = await read(`(() => {
+        const heading = document.querySelector("${selector}").getBoundingClientRect();
+        const button = document.querySelector("#new-chat");
+        const r = button.getBoundingClientRect();
+        const word = new Range();
+        word.setStart(button.firstChild, "新しい".length);
+        word.setEnd(button.firstChild, button.textContent.length);
+        return [
+          Math.abs(heading.x + heading.width / 2 - innerWidth / 2) < 1,
+          button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)),
+          word.getClientRects().length,
+        ];
+      })()`);
+      assert.deepEqual(result, [true, true, 1], selector + " at " + width);
+    };
+    await check("#chat-title");
+    await emit("HydrateLink", { ...myAI, label: "私の AI" });
+    await emit("HydrateLink", { ...theirAI, owner, label: owner + "さんの AI" });
+    await say("2", 1, true);
+    await check("#chat-agents");
+  }
+});

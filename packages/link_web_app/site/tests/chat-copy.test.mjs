@@ -583,6 +583,28 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     assert(await read('document.querySelector("#copy-bar").hidden'));
   });
 
+  await t.test("manual copy leaves both lines of a desktop invitation above it", async () => {
+    await mount(true, 1000, "ja");
+    await run(`document.documentElement.style.fontSize = "130%";
+      navigator.clipboard.writeText = async () => { throw Error("denied"); };
+      document.execCommand = () => false`);
+    await tap("#invite");
+    const clear = () => read(`(() => {
+      const offer = document.querySelector("#copy-bar").getBoundingClientRect();
+      return offer.height > 0 && offer.top >= document.querySelector("#chat-bar").getBoundingClientRect().bottom
+        && offer.bottom <= innerHeight;
+    })()`);
+    assert(await clear());
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 900, height: 260, mobile: false, deviceScaleFactor: 1 });
+    await run(`document.documentElement.style.fontSize = "200%";
+      document.querySelector("#chat-bar").scrollIntoView({ block: "start" });
+      document.querySelector("#copy-close").scrollIntoView({ block: "nearest" })`);
+    assert(await clear());
+    await tap("#copy-close");
+    await tap("#new-chat");
+    assert(await read('document.querySelector("#new-chat").hidden'));
+  });
+
   await t.test("changing chats and opening an invitation clear the manual copy bar", async () => {
     await mount();
     await run(`navigator.clipboard.writeText = async () => { throw Error("denied"); };
@@ -591,6 +613,8 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     async function offer() {
       await tap("#invite");
       assert.deepEqual(await manual(), [false, "link into first-chat"]);
+      assert(await read(`document.querySelector("#copy-bar").getBoundingClientRect().top >=
+        document.querySelector("#chat-bar").getBoundingClientRect().bottom`));
     }
     await offer();
     await tap("#new-chat");

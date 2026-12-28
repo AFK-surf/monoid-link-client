@@ -77,7 +77,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   byId("ai-hint").dataset.tip = w.bringHint;
   composer.setAttribute("aria-label", w.message);
   label(submit, w.send);
-  label(byId("new-chat"), w.newChat);
   label(byId("more"), w.more);
   label(byId("dialog-close"), w.close);
   label(byId("list-close"), w.close);
@@ -852,7 +851,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     input();
     if (pane.hidden) messages.hide();
     else messages.show({ id: state.enter ? "joining" : r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
-      me: state.name || w.me, peer, online: on && title.hidden, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
+      me: w.me, peer, online: on && title.hidden, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
       inviting: open && !state.enter && waiting(r) && !links.length && !coming,
       hasAgents: !!links.length, canTell: !!name, status: r.folded ? r.status : question(r),
       working: signals.size && !disconnected() ? [...theirs, ...mine].filter(l => signals.has(l.link_id))
