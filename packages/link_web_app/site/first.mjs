@@ -7,7 +7,7 @@ const get = id => document.getElementById(id);
 // between a press and a release, or after a choice has already been made.
 function controls(copy, w, download) {
   const bar = get("site-bar"), list = get("use-tabs"), tabs = [...list.children];
-  trackClicks(bar);
+  const clicks = trackClicks(bar);
   if (download) {
     const link = get("site-app");
     link.textContent = w.download;
@@ -67,6 +67,7 @@ function controls(copy, w, download) {
   });
   pick(0);
   return {
+    startPress: clicks.start,
     mark,
     attach(select) {
       change = select;

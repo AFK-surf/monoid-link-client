@@ -53,7 +53,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   const dialog = byId("chat-dialog"), body = byId("dialog-body"), list = byId("chat-list");
   const clicks = trackClicks(dialog);
   // A login request can move Invite under a held finger.
-  trackClicks(byId("chat-bar"));
+  const bar = trackClicks(byId("chat-bar"));
   const pane = byId("messages"), title = byId("chat-title"), sample = byId("sample");
   const agents = byId("chat-agents");
   const setup = byId("setup");
@@ -439,6 +439,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       Object.assign(r, { firstVisit, madeBy: state.clip });
       state.clip.room = r;
     }
+    // A held invitation is still for this same chat as it gets its id.
+    if (press?.room === card && (press.button === invite || press.button === ai)) press.room = r;
     state.fresh = room();
     if (state.current !== card) r.draft = card.draft;
     else if (returnTo === card && !state.opened && !state.clip) {
@@ -678,12 +680,66 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     growing = true;
     // The editor can be a whole screen away when the press came from How.
     if (card?.tagName === "ARTICLE") card.classList.add("expand");
-    document.startViewTransition(() => {
+    const turn = document.startViewTransition(() => {
       card?.classList?.remove("expand");
       growing = false;
       paint();
       for (const finish of afterPaint.splice(0)) finish();
-    }).ready.catch(() => {});
+    });
+    turn.ready.catch(() => {});
+    const stop = e => {
+      if (!e.isTrusted || !e.isPrimary || e.button !== 0) return;
+      done();
+      turn.skipTransition();
+      if (e.target === document.documentElement) reachThrough(e);
+    };
+    const done = () => document.removeEventListener("pointerdown", stop, true);
+    document.addEventListener("pointerdown", stop, true);
+    turn.finished.then(done, done);
+  }
+
+  // A snapshot can cover the whole page. After it goes away, let the
+  // browser finish this very gesture on the live control. Never forward
+  // a press to Send, a dialog or a new sign-in request.
+  function reachThrough(e) {
+    const at = p => document.elementFromPoint(p.clientX, p.clientY);
+    const hit = growing ? null : at(e)?.closest(
+      "#ime, #brand, #app-me, #history, #new-chat, #split, #more, #invite, #copy-ai, " +
+      "#mark, #site-chats, #site-app, #site-profile, #site-bar nav a, #site-bar [data-to], #use-tabs button");
+    const target = hit?.disabled ? null : hit;
+    const start = press = pressed(target);
+    if (target === composer) {
+      e.preventDefault();
+      composer.focus({ preventScroll: true });
+    } else if (target) {
+      target.setPointerCapture(e.pointerId);
+      bar.start(target);
+      page.startPress(target);
+      if (!mobile.matches && document.activeElement === composer) e.preventDefault();
+    }
+
+    // Pointer capture also delivers a click after a drag off the button.
+    // A touch can also click whatever replaced the snapshot, even
+    // without capture. Require the same action on release either way.
+    const hold = new AbortController();
+    const options = { capture: true, signal: hold.signal };
+    // A canceled tap or a scroll can end without a click. Touch ids are
+    // not reused, so any new primary press takes over.
+    document.addEventListener("pointerdown", p => { if (p.isPrimary) hold.abort(); }, options);
+    document.addEventListener("pointercancel", p => { if (p.pointerId === e.pointerId) hold.abort(); }, options);
+    document.addEventListener("click", up => {
+      if (!up.pointerType && !up.detail) return;
+      if (up.pointerType && up.pointerId !== e.pointerId) return;
+      hold.abort();
+      // Going to the site and back is still the same action if the
+      // chat gets its id or a private recipient changes under the finger.
+      const inChat = target === invite || target === ai || target === split || target === byId("more");
+      if (!target || target.disabled || press !== start || !target.contains(up.target) || !target.contains(at(up)) ||
+          (inChat && !unchanged(start, target, state.enter || state.current, false))) {
+        up.preventDefault();
+        up.stopImmediatePropagation();
+      }
+    }, options);
   }
 
   function afterDraw(finish) {

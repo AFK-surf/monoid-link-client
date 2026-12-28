@@ -12,6 +12,7 @@ export function mountSite(options) {
   let page, reserved = false;
   const hero = document.getElementById("hero");
   return {
+    startPress: target => options.actions.header.startPress(target),
     show(front, ...state) {
       if (!front && !page) {
         reserved = root.classList.contains("reserve");

@@ -8,8 +8,11 @@ export function trackClicks(panel) {
   // Only accept a pointer click that started here, on this same button
   // (null for the backdrop). No pointerdown is distinct from the backdrop.
   let pressed, space;
+  function start(target) {
+    if (panel.contains(target)) pressed = target.closest("button");
+  }
   panel.addEventListener("pointerdown", e => {
-    if (e.isPrimary) pressed = e.target.closest("button");
+    if (e.isPrimary) start(e.target);
   }, true);
   panel.addEventListener("pointercancel", e => {
     if (e.isPrimary) pressed = undefined;
@@ -41,6 +44,8 @@ export function trackClicks(panel) {
     last = e.detail && { x: e.clientX, y: e.clientY, at: e.timeStamp };
   });
   return {
+    // When the page was a snapshot the press belonged to the document.
+    start,
     // Reset on opening, since a queued close event can arrive too late.
     reset() {
       last = undefined;
