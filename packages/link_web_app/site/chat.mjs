@@ -403,8 +403,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     r.firstAI = !state.hasRooms && state.clip?.ai;
     r.card ??= request();
     r.making = request();
-    // A refused message stays on the draft card until its own Retry.
-    // It must not become the preview of a later invitation.
+    // A refused message must not become the preview of a later invitation.
     const first = r.unsent.find(sending);
     if (!command("StartChatLinkOnly", first?.shown_body || "", r.making, r.card)) hold();
   }
@@ -452,11 +451,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       restoreDraft(state.fresh);
     } else state.current = r;
     for (const item of card.unsent) {
-      if (!sending(item)) state.fresh.unsent.push(item);
-      else {
-        r.unsent.push(item);
-        deliver(r, item);
-      }
+      // Failed messages belong to this chat too. Only their own Retry can send them.
+      r.unsent.push(item);
+      if (sending(item)) deliver(r, item);
+      else item.channel_id = id;
     }
     if (given) linkIsOut(r);
   }

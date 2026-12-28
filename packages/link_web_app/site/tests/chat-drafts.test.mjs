@@ -74,8 +74,15 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     await made("new", request);
     assert.deepEqual(await commands("SendMessage"), []);
     assert(await visible("#new-chat"));
+    const messages = () => read("document.querySelector('#messages').innerText");
+    assert.match(await messages(), /private/);
+    assert(await visible("#messages .msg-actions button:last-child"));
+    assert.equal(await read("editor.value"), "draft");
     await tap("#new-chat");
-    assert.match(await read("document.querySelector('#messages').innerText"), /private/);
+    assert.doesNotMatch(await messages(), /private/);
+    assert.equal(await read("editor.value"), "");
+    assert.deepEqual(await commands("SendMessage"), []);
+    assert.equal((await commands("StartChatLinkOnly")).length, 1);
   });
 
   await t.test("landscape phones keep New chat in the list and the same size desktop keeps the shortcut", async () => {

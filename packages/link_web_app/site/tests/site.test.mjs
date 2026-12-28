@@ -608,18 +608,66 @@ test("a first message on its way or refused stays reachable through a visit to t
   }
 });
 
+test("the outbox can acknowledge a later message before an earlier retry", async t => {
+  const { cdp, mount, emit, run, read, tap, type, commands, made } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
+  for (const width of [390, 1280]) {
+    const phone = width === 390;
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: phone });
+    await mount({ home: true, width, assets });
+    await run("chat.empty(); chat.ready(); editor.focus()");
+    const send = async text => {
+      await type(text);
+      await tap("#send", null, null, phone);
+    };
+    await send("Friday afternoon");
+    const [[, req]] = await commands("StartChatLinkOnly");
+    await emit("LinkAgainFailed", req, "Could not start");
+    await send("Saturday morning");
+    const [, [task, start]] = await commands("StartChatLinkOnly");
+    assert.equal(task, "Saturday morning");
+    await made("joined", start);
+    const [[channel_id, req_id, shown_body]] = await commands("SendMessage");
+    const second = { channel_id, req_id, shown_body, at_ms: "100",
+      state: { t: "WaitsForPeer", a: [], text: "Once they join" }, can_discard: true };
+    const rows = () => read('[...document.querySelectorAll(".msg-center .msg-words")].map(m => m.innerText)');
+    const order = ["Friday afternoon", "Saturday morning"];
+    assert.deepEqual(await rows(), order);
+    await emit("UnsentMessages", [second]);
+    assert.deepEqual(await rows(), order);
+    assert.deepEqual(await read('[...document.querySelectorAll(".msg-center .msg-status")].map(m => m.innerText)'),
+      ["Could not start", "Once they join"]);
+    await tap(".msg-center .msg-actions button:last-child", null, null, phone);
+    const [later, first] = await commands("SendMessage");
+    assert.deepEqual(later, ["joined", req_id, "Saturday morning"]);
+    assert.equal(first[0], "joined");
+    assert.equal(first[2], "Friday afternoon");
+    assert.notEqual(first[1], req_id);
+    const retry = { ...second, req_id: first[1], shown_body: first[2], at_ms: "200" };
+    await emit("UnsentMessages", [second, retry]);
+    assert.deepEqual(await rows(), order);
+    await emit("MessageAt", req_id, "joined", "1");
+    await emit("UnsentMessages", [second, retry]); // a stale snapshot cannot duplicate a receipt
+    assert.deepEqual(await rows(), order);
+    await emit("UnsentMessages", [retry]);
+    assert.deepEqual(await rows(), order);
+  }
+});
+
 test("a refused first message needs its own retry, even after returning to the site", async t => {
   const { cdp, mount, emit, run, read, visible, tap, type, commands, made } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
-  for (const next of ["send", "invite", "how-ai", "retry"]) {
-    await mount({ home: true, width: 1280, assets });
+  for (const next of ["send", "invite", "how-ai", "retry", "discard"]) {
+    const phone = next === "discard";
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: phone });
+    await mount({ home: true, width: phone ? 390 : 1280, assets });
     await run("chat.empty(); chat.ready(); editor.focus()");
     const placeholder = await read("editor.placeholder");
     await type("Friday afternoon");
-    await tap("#send");
+    await tap("#send", null, null, phone);
     const [[, req]] = await commands("StartChatLinkOnly");
     await emit("LinkAgainFailed", req, "Could not start");
-    await tap("#brand");
+    await tap(phone ? "#history" : "#brand", null, null, phone);
     assert(await visible("#site-chats"));
     assert(!await visible("#chat-help"));
     assert.equal(await read("editor.placeholder"), placeholder);
@@ -632,7 +680,7 @@ test("a refused first message needs its own retry, even after returning to the s
       await tap("#messages .msg-actions button:last-child");
     } else {
       if (next === "how-ai") await run('document.getElementById("how-ai").scrollIntoView({ block: "center" })');
-      await tap("#" + next);
+      await tap(next === "discard" ? "#invite" : "#" + next, null, null, phone);
     }
     const starts = await commands("StartChatLinkOnly");
     assert.equal(starts.length, 2, next);
@@ -640,11 +688,29 @@ test("a refused first message needs its own retry, even after returning to the s
     assert.equal(starts[1][0], task, next);
     await made("joined", starts[1][1]);
     assert.deepEqual((await commands("SendMessage")).map(([, , text]) => text), task ? [task] : [], next);
+    const messages = () => read('document.querySelector("#messages").innerText');
+    const retry = "#messages .msg-actions button:last-child";
     if (next !== "retry") {
-      await tap("#history");
-      await tap("#list-new");
-      assert((await read('document.querySelector("#messages").innerText')).includes("Friday afternoon"));
-      assert(await visible("#messages .msg-actions button:last-child"));
+      assert((await messages()).includes("Friday afternoon"), next);
+      assert((await messages()).includes("Could not start"), next);
+      if (next === "send") assert((await messages()).includes(task), next);
+      assert(await visible(retry), next);
+      if (next === "discard") {
+        await tap("#messages .msg-actions button:first-child", null, null, true);
+        assert(!(await messages()).includes("Friday afternoon"));
+        assert(!await visible(retry));
+        assert.deepEqual(await commands("SendMessage"), []);
+        assert.deepEqual(await commands("DiscardPendingSend"), []);
+      } else {
+        await tap(retry);
+        assert.deepEqual((await commands("SendMessage")).map(([id, , text]) => [id, text]),
+          [...(task ? [["joined", task]] : []), ["joined", "Friday afternoon"]], next);
+      }
+      assert.equal((await commands("StartChatLinkOnly")).length, 2, next);
     }
+    await tap("#history", null, null, phone);
+    await tap("#list-new", null, null, phone);
+    assert(!(await messages()).includes("Friday afternoon"), next);
+    assert(!await visible(retry), next);
   }
 });
