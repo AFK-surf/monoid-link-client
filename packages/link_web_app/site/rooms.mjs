@@ -29,10 +29,20 @@ export function said(m) {
   return visible(m) && m.row === "0" && m.note.t === "Said" && m.speaker_role !== "SystemNote";
 }
 
-// Check on opening the menu, not on every new message or keystroke.
+// The open menu and its button can both refresh during typing or activity.
+// A progress report changes independently of the replies in the history.
 export function canFold(r) {
   if (r.status) return true;
   if (r.agents < 2) return false;
+  if (r.optionsRevision !== r.revision || r.optionsLength !== r.messages.length) {
+    r.optionsRevision = r.revision;
+    r.optionsLength = r.messages.length;
+    r.hasFold = consecutiveReplies(r);
+  }
+  return r.hasFold;
+}
+
+function consecutiveReplies(r) {
   let agent = false;
   for (const m of r.messages) {
     if (!said(m)) continue;
@@ -45,7 +55,11 @@ export function canFold(r) {
 
 // Private progress belongs to this room only. It never becomes a message
 // (or a title, preview, notification or suggestion for the public editor).
-export function setStatus(r, status) {
+export function setStatus(r, report) {
+  // An unavailable chat can come back at the next sync. Keep the report
+  // intact, but only a live chat can ask for a decision, folded or not.
+  r.report = report;
+  const status = report.waiting.length && ended(r) ? { ...report, waiting: [] } : report;
   r.status = status.waiting.length || status.done.length || status.open.length ? status : null;
   // Reuse the question, but place it according to what the AI has read now.
   const { waiting, up_to } = status;

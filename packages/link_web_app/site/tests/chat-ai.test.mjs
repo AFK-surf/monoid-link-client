@@ -1249,6 +1249,51 @@ test("native chat: folded progress", { timeout: 45000 }, async t => {
     assert.doesNotMatch(await read('document.querySelector("#rooms").textContent'), /等你定|Continue/);
   });
 
+  await t.test("folding never asks for a decision after a chat closes", async () => {
+    for (const width of [390, 1280]) {
+      await mount({ width });
+      await resume();
+      await say("1", 0, true);
+      const report = { waiting: ["Continue?"], done: ["Checked"], open: ["Review"] };
+      const finished = ["做好了", "Checked", "还没做完", "Review"];
+      await status("1", report);
+      if (width === 390) await toggle();
+      await emit("HydrateChannel", { ...channel("old", "peer"), over: { t: "Over", text: "Closed" }, can_send: false });
+      if (width === 1280) await toggle();
+      assert.deepEqual(await lines(), finished);
+      await status("1", { ...report, waiting: ["Later?"] });
+      assert.deepEqual(await lines(), finished);
+      await toggle();
+      assert.deepEqual(await lines(), []);
+      assert.deepEqual(await rows(), ["1"]);
+    }
+  });
+
+  await t.test("a question alone cannot hide a reply once a chat stops", async () => {
+    await mount({});
+    await resume();
+    await say("1", 0, true);
+    await status("1", { waiting: ["Continue?"] });
+    await toggle();
+    assert.deepEqual(await rows(), ["progress"]);
+    await tap("#more");
+    await emit("ChatOver", "old", { t: "Unusable", text: "Not available" });
+    assert(await read('document.querySelector("#fold-ai").disabled'));
+    await tap("#dialog-close");
+    assert.deepEqual(await rows(), ["1"]);
+    assert.deepEqual(await lines(), []);
+    if (await visible("#more")) {
+      await tap("#more");
+      assert(!await visible("#fold-ai"));
+      await tap("#dialog-close");
+    }
+    await status("1", { waiting: ["Still there?"] });
+    assert.deepEqual(await lines(), []);
+    await emit("ChatOver", "old", { t: "GoesOn", text: "" });
+    assert.deepEqual(await lines(), ["等你定", "Still there?"]);
+    assert.deepEqual(await rows(), ["1", "progress"]);
+  });
+
   await t.test("the open conversation keeps its place and shows only outstanding questions", async () => {
     await mount({ width: 390 });
     await resume();

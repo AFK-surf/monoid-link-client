@@ -766,10 +766,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     else finish();
   }
 
-  function question(r) {
-    return ended(r) ? null : r.question;
-  }
-
   // The device makes the chat within the press, before the browser has copied
   // what it is for. The screen changes once, when that is done.
   function beingMade(r) {
@@ -779,7 +775,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function showStart(r, mine) {
     const alone = waiting(r);
     byId("chat-foot").classList.toggle("solo", alone);
-    const start = alone && !r.folded && !question(r) && !r.unsent.length && !r.visibleCount && (!state.enter || !!state.from.task);
+    const start = alone && !r.folded && !r.question && !r.unsent.length && !r.visibleCount && (!state.enter || !!state.from.task);
     front = !!atHome();
     if (!front) returnTo = null;
     root.classList.toggle("front", front);
@@ -935,7 +931,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     else messages.show({ id: state.enter ? "joining" : r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
       me: w.me, peer, online: on && title.hidden, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
       inviting: open && !state.enter && waiting(r) && !links.length && !coming,
-      hasAgents: !!links.length, canTell: !!name, status: r.folded ? r.status : question(r),
+      hasAgents: !!links.length, canTell: !!name, status: r.folded ? r.status : r.question,
       working: signals.size && !disconnected() ? [...theirs, ...mine].filter(l => signals.has(l.link_id))
         .map(link => ({ link, author: agentName(link) })) : [] });
     if (list.open) fillList();
@@ -1148,7 +1144,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       setText(r.row.firstElementChild, name);
       r.row.children[1].hidden = !online(r);
       r.row.children[2].hidden = !state.activity.has(r.id);
-      const pending = question(r);
+      const pending = r.question;
       const description = pending ? w.waitsForYou : link;
       if (description) r.row.setAttribute("aria-description", description);
       else r.row.removeAttribute("aria-description");
@@ -1650,14 +1646,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!r.channel) return false;
     if (r.channel.may_remove || r.channel.may_leave || (mobile.matches && r.humans) || r.folded || r.status) return true;
     for (const link of r.links.values()) if (memberVisible(r, link)) return true;
-    // For a read-only chat, folding may be all that's left. Don't scan its
-    // history again on every draw while the keyboard or activity changes.
-    if (r.optionsRevision !== r.revision || r.optionsLength !== r.messages.length) {
-      r.optionsRevision = r.revision;
-      r.optionsLength = r.messages.length;
-      r.hasFold = canFold(r);
-    }
-    return r.hasFold;
+    return canFold(r);
   }
 
   function menu(focusId) {
@@ -1719,6 +1708,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         dismiss();
       });
       fold.id = "fold-ai";
+      updates.push(() => { fold.disabled = collapse ? r.folded || !canFold(r) : !r.folded; });
       fold.prepend(menuIcon(collapse ? "M7.35 4.26L12 8.9L16.65 4.26M7.35 19.74L12 15.1L16.65 19.74" : "M7.35 8.52L12 3.87L16.65 8.52M7.35 15.48L12 20.13L16.65 15.48"));
       buttons.push(fold);
     }
@@ -2218,7 +2208,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         const kept = state.removed && !state.hasRooms;
         state.hasRooms = true;
         const r = get(x.channel_id);
+        const wasOver = ended(r);
         r.channel = x;
+        if (wasOver !== ended(r) && r.report?.waiting.length) setStatus(r, r.report);
         if (kept) {
           state.removed.querySelector("p").append("\n", w.keptHere);
           if (state.mode === "ready" && !dialog.open && !occupied()) showList();
@@ -2271,7 +2263,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       case "ChatPeople": get(x).channel.people = y; break;
       case "ChatOver": {
         const r = get(x);
+        const wasOver = ended(r);
         r.channel.over = y;
+        if (wasOver !== ended(r) && r.report?.waiting.length) setStatus(r, r.report);
         if (ended(r)) forgetAI(r);
         break;
       }

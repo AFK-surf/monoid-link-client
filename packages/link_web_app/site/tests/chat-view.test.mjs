@@ -479,8 +479,13 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
     await tap("#more");
     assert(await visible("#fold-ai"));
     // History arrives out of order. The missing remark separates the replies.
-    await say("2", 1);
-    await tap("#fold-ai");
+    await tap("#fold-ai", async () => {
+      await say("2", 1);
+      await frame();
+      assert(await read('document.querySelector("#fold-ai").disabled'));
+    });
+    assert(await visible("#dialog-close"), "the stale press did not change the view");
+    await tap("#dialog-close");
     await tap("#more");
     assert(!await visible("#fold-ai"), "there is no longer anything to expand");
   });
