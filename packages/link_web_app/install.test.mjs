@@ -66,12 +66,12 @@ after(() => {
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
-/** A home with nothing in it, whose `~/.local/bin` is on PATH. */
+/** A home with nothing in it, whose `~/other` and `~/.local/bin` are on PATH. */
 function home() {
   const dir = fs.mkdtempSync(path.join(tmp, "a home "));
   const bin = path.join(dir, ".local", "bin");
   fs.mkdirSync(path.join(dir, "temp"));
-  return { dir, bin, program: path.join(bin, NAME), all: () => (fs.existsSync(bin) ? fs.readdirSync(bin) : []) };
+  return { dir, bin, other: path.join(dir, "other"), program: path.join(bin, NAME), all: () => (fs.existsSync(bin) ? fs.readdirSync(bin) : []) };
 }
 
 function run(file, args, env) {
@@ -116,7 +116,7 @@ done
 exec "$REAL_CURL" "$@"
 `, { mode: 0o755 });
     const bash = windows ? path.join(process.env.ProgramFiles, "Git", "bin", "bash.exe") : "/bin/bash";
-    return run(bash, ["-c", `export REAL_CURL="$(command -v curl)" PATH="$HOME/fake:$HOME/.local/bin:$PATH"\n${command}`], { HOME: at.dir, USERPROFILE: at.dir });
+    return run(bash, ["-c", `export REAL_CURL="$(command -v curl)" PATH="$HOME/fake:$HOME/other:$HOME/.local/bin:$PATH"\n${command}`], { HOME: at.dir, USERPROFILE: at.dir });
   },
 };
 if (windows) {
@@ -124,7 +124,7 @@ if (windows) {
     shells[shell] = (at, command) => {
       const temp = path.join(at.dir, "temp");
       return run(shell, ["-NoProfile", "-Command", `${command}; exit $LASTEXITCODE`], {
-        USERPROFILE: at.dir, HOME: at.dir, TEMP: temp, TMP: temp, LOCALAPPDATA: path.join(at.dir, "local"), PATH: `${at.bin};${PATH}`,
+        USERPROFILE: at.dir, HOME: at.dir, TEMP: temp, TMP: temp, LOCALAPPDATA: path.join(at.dir, "local"), PATH: `${at.other};${at.bin};${PATH}`,
       });
     };
   }
@@ -173,6 +173,19 @@ for (const [way, { sh, install, then, script }] of Object.entries(ways)) {
     assert.ok(fs.readFileSync(at.program).equals(older), "the older one is as it was");
   });
 
+  test(`${way}: one that is in another place on PATH is replaced there`, async () => {
+    const at = home();
+    const there = path.join(at.other, NAME);
+    fs.mkdirSync(at.other);
+    fs.writeFileSync(there, Buffer.concat([program, Buffer.from("older")]), { mode: 0o755 });
+    served = program;
+    const r = await sh(at, install());
+    assert.equal(r.code, 0, r.said);
+    assert.equal(sha256(fs.readFileSync(there)), cli.files[FILE], r.said);
+    assert.deepEqual(at.all(), [], "and there is no second one");
+    assert.equal(r.stdout.trim(), `monoid-link ${cli.version}`, "and nothing else is said");
+  });
+
   test(`${way}: one that runs is replaced too, and runs on`, async () => {
     const at = home();
     fs.mkdirSync(at.bin, { recursive: true });
@@ -202,4 +215,19 @@ for (const [way, { sh, install, then, script }] of Object.entries(ways)) {
     }
     cut = 1;
   });
+}
+
+if (windows) {
+  for (const shell of ["powershell", "pwsh"]) {
+    test(`${shell}, install.ps1: PowerShell is not asked for a program that is not there`, async () => {
+      const at = home();
+      served = program;
+      // (It says so of each name that it finds nowhere, after it went through all its modules for it.)
+      const says = '$ExecutionContext.InvokeCommand.CommandNotFoundAction = { param($name) [Console]::Error.WriteLine("nowhere: $name") }';
+      const r = await shells[shell](at, `${says}; irm ${origin}/install.ps1 | iex`);
+      assert.equal(r.code, 0, r.said);
+      assert.deepEqual(at.all(), [NAME], r.said);
+      assert.doesNotMatch(r.said, /nowhere/);
+    });
+  }
 }
