@@ -2089,16 +2089,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         else if (y) state.activity.add(x);
         else state.activity.delete(x);
         break;
-      case "AccountSwitched":
-        state.activity.clear();
-        state.drafts.clear();
-        // Nobody will tell the messages that these rows still wait for.
-        for (const r of state.rooms.values()) {
-          r.places.clear();
-          r.sent.clear();
-          r.unsent = r.unsent.filter(m => !m.placed);
-        }
-        break;
+      case "AccountSwitched": state.activity.clear(); state.drafts.clear(); break;
       case "ChatPeople": get(x).channel.people = y; break;
       case "ChatOver": {
         const r = get(x);

@@ -744,7 +744,7 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
 
 // The history and the outbox tell of a message apart. Only MessageAt joins them.
 const mine = (seq, position, changes) => ({ t: "HydrateMessage", previous: -1, position, a: [{
-  channel_id: "old", seq, row: "0", note: { t: "Said" }, author: "Lin", shown_body: "Tuesday",
+  channel_id: "old", seq, row: "0", note: { t: "Said" }, author: "我", shown_body: "Tuesday",
   mine: true, agent: false, sent_at_ms: String(Date.now()), ...changes,
 }] });
 const failedSend = req_id => ({ channel_id: "old", req_id, shown_body: "Tuesday", at_ms: String(Date.now()),
@@ -810,7 +810,7 @@ test("a request goes on as its message in one row, whatever the order and the fr
     // Look after every repaint, so that not even one frame can lose a row or show it twice.
     await run(`window.counts = [];
       new MutationObserver(() => counts.push(document.querySelectorAll(".msg-center .msg-mine").length))
-        .observe(document.querySelector("#messages"), { childList: true, subtree: true })`);
+        .observe(document.querySelector("#messages"), { childList: true, subtree: true, attributeFilter: ["data-seq"] })`);
     let n = 1;
     const press = async () => {
       await type("Tuesday");
@@ -901,7 +901,7 @@ test("a private message stays open and labelled from its request through a corre
 });
 
 test("a receipt goes with its chats, and an ended chat does not call a sent message unsent", async t => {
-  const { mount, resume, emit, event, type, enter, commands, read, visible } = await chat(t);
+  const { mount, resume, emit, event, type, enter, commands, read, visible, tap } = await chat(t);
   const press = async () => {
     await type("Tuesday");
     await enter();
@@ -922,8 +922,12 @@ test("a receipt goes with its chats, and an ended chat does not call a sent mess
   await emit("MessageAt", id, "old", "2");
   assert.deepEqual(await rowsIn(read), ["1", "pending"]);
   assert(!await visible(".msg-center :is(.msg-status, .msg-actions)"));
-  await emit("AccountSwitched", "");
-  assert.deepEqual(await rowsIn(read), ["1"]);
+  await emit("RemovedHere", "Computer");
+  await emit("HydrateChannel", channel("old", "peer"));
+  await tap("#rooms button");
+  assert.deepEqual(await rowsIn(read), []);
+  await event(mine("2", 0));
+  assert(await visible('.msg-center [data-seq="2"].msg-new'), "a removed device forgets its receipts too");
 });
 
 test("an outgoing message keeps the spacing of the same speaker on a phone", async t => {
@@ -949,13 +953,14 @@ test("an outgoing message keeps the spacing of the same speaker on a phone", asy
 });
 
 test("a receipt takes sending off the side without losing keyboard focus", async t => {
-  const { mount, resume, emit, say, event, type, enter, commands, read, run, speech } = await chat(t);
+  const { mount, resume, emit, say, event, type, enter, commands, read, run, speech, frame } = await chat(t);
   await mount();
   await resume();
   await emit("HydrateProfile", "", "Lin");
   await say("1", 0, true);
   await type("Tuesday");
   await enter();
+  await frame();
   const [[, id]] = await commands("SendMessage");
   const side = ".msg-right .msg-jump";
   await run('document.querySelector(".msg-right .msg-jump").focus()');
@@ -988,5 +993,89 @@ test("a late receipt leaves a selection in the message that arrived first", asyn
     await emit("MessageAt", id, "old", "2");
     assert.deepEqual(await rowsIn(read), ["1", "2"]);
     assert.equal(await read("String(getSelection())"), "Tuesday", width + " keeps the original row");
+  }
+});
+
+test("a receipt before the words keeps a selection and the focused marker", async t => {
+  const { mount, resume, emit, event, say, tap, type, enter, commands, read, run, frame } = await chat(t);
+  for (const [width, marker] of [[390, false], [1280, true], [1280, false]]) {
+    await mount({ width });
+    await resume();
+    await emit("HydrateProfile", "", "Lin");
+    await say("1", 0, true);
+    await type("Tuesday");
+    await enter();
+    await frame();
+    const [[, id]] = await commands("SendMessage");
+    const at = ".msg-center .msg-mine";
+    if (marker) await run('document.querySelector(".msg-center .msg-mark").focus()');
+    else {
+      if (width === 1280) await tap(at + " .msg-mark");
+      await run(`getSelection().selectAllChildren(document.querySelector('${at} .msg-words'))`);
+    }
+    const check = async step => {
+      if (marker) assert(await read('document.activeElement.matches(".msg-center .msg-mark")'), step);
+      else assert.equal(await read("String(getSelection())"), "Tuesday", width + " " + step);
+    };
+    await check("before the receipt");
+    await emit("MessageAt", id, "old", "2");
+    await check("on the receipt");
+    await emit("UnsentMessages", []);
+    await emit("MessageSendResult", id, "old", true, false, "");
+    await check("after the outbox empties");
+    await event(mine("2", 1));
+    await check("after the words arrive");
+    assert.deepEqual(await rowsIn(read), ["1", "2"]);
+    assert.equal(await read('document.querySelector(".msg-center .msg-mine").getAttribute("aria-label")'), "我");
+  }
+});
+
+test("a fast send leaves the bubble in place while the sending hint is hidden", async t => {
+  const { mount, resume, emit, event, type, enter, commands, read, run, frame } = await chat(t);
+  for (const width of [390, 1280]) {
+    await mount({ width });
+    await resume();
+    await emit("HydrateProfile", "", "Lin");
+    // Fill the viewport. Only a reader following the end can be pushed up.
+    const history = Array.from({ length: 40 }, (_, i) =>
+      mine(String(i + 1), i, { shown_body: "earlier " + i, sent_at_ms: "1560000000000" }));
+    await run(`for (const e of ${JSON.stringify(history)}) chat.receive(e)`);
+    const send = async (id, text) => emit("UnsentMessages", [{
+      channel_id: "old", req_id: id, shown_body: text, at_ms: String(Date.now()),
+      state: { t: "Sending", a: [], text: "发送中" }, can_retry: false, can_discard: false,
+    }]);
+    await type("Tuesday");
+    await enter();
+    await frame();
+    const [[, id]] = await commands("SendMessage");
+    const top = () => read('document.querySelector(".msg-center .msg-last .msg-words").getBoundingClientRect().top');
+    assert(await read('document.querySelector(".msg-center .msg-scroll").scrollTop > 0'));
+    // The editor moves independently as it leaves the empty chat.
+    await read(`Promise.all(document.getAnimations().filter(a =>
+      a.effect.target.matches(".msg-new, #chat-foot, #compose")).map(a => a.finished)).then(() => true)`);
+    await frame();
+    const before = await top();
+    await send(id, "Tuesday");
+    await run(`{
+      const animation = document.querySelector(".msg-center .msg-sending").getAnimations()[0];
+      animation.pause();
+      animation.currentTime = 400;
+    }`);
+    const hidden = await top();
+    await emit("MessageAt", id, "old", "41");
+    const placed = await top();
+    await event(mine("41", 40));
+    const after = await top();
+    assert.deepEqual([hidden, placed, after], [before, before, before], String(width));
+
+    await type("and Wednesday");
+    await enter();
+    await send((await commands("SendMessage")).at(-1)[1], "and Wednesday");
+    await run('document.querySelector(".msg-center .msg-sending").getAnimations()[0].finish()');
+    assert(await read(`(() => {
+      const hint = document.querySelector(".msg-center .msg-sending");
+      return hint.innerText === "发送中" && getComputedStyle(hint).visibility === "visible" &&
+        hint.getBoundingClientRect().height > 0;
+    })()`));
   }
 });

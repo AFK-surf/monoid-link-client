@@ -465,19 +465,31 @@ function unchanged(node, row, style) {
 
 function slot(row, style, cls) {
   const node = el("div", "msg-row " + cls);
+  remember(node, row, style);
+  const m = row.message;
+  if (m.mine || m.req_id != null) node.classList.add("msg-mine");
+  if (m.alone) node.classList.add("msg-private");
+  return node;
+}
+
+function remember(node, row, style) {
   node.styleKey = style;
   node.time = row.time;
   const m = row.message;
   // Only mounted rows snapshot display fields. A pending object can receive
   // a new send state in place while the button is on screen.
   node.message = { ...m, note: { ...m.note }, state: { ...m.state } };
-  if (m.mine || m.req_id != null) node.classList.add("msg-mine");
-  if (m.alone) node.classList.add("msg-private");
   if (m.seq != null) {
     node.dataset.seq = m.seq;
     node.dataset.row = m.row ?? "0";
   }
-  return node;
+}
+
+// The lane has matched the row by request, never by its contents. Check the
+// visible fields only to decide whether its text and button can stay mounted.
+function sameRemark(a, b) {
+  return a.mine === b.mine && a.author === b.author &&
+    a.alone === b.alone && a.shown_body === b.shown_body;
 }
 
 export function mountMessages({ root, lang, send, copy, unfold, words: w = chatWords(lang) }) {
@@ -673,6 +685,17 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       schedule();
     }
 
+    function stamp(node, row) {
+      if (row.time) {
+        const date = new Date(Number(row.message.sent_at_ms));
+        const today = date.toDateString() === new Date().toDateString();
+        const t = date.toLocaleString(lang, {
+          dateStyle: today ? undefined : "medium", timeStyle: "short", hour12: false,
+        });
+        node.prepend(el("time", "", t));
+      }
+    }
+
     function message(row, old) {
       const { key, message: m } = row;
       if (m.summary) {
@@ -704,13 +727,33 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const waiting = pending && !state.ended && m.state.t === "WaitsForPeer" &&
         (state.hasAgents || m !== state.unsent.at(-1));
       const blocked = pending && m.alone && !state.canTell;
+      const inFlight = pending && !state.ended && sending(m);
       const style = mark ? (selected ? "open" : "mark") :
-        pending ? (blocked && !state.ended ? "blocked" : waiting ? "waiting" : state.ended) : selected ? "picked" : "";
+        pending && !inFlight ? (blocked && !state.ended ? "blocked" : waiting ? "waiting" : state.ended) :
+        selected ? "picked" : "";
       if (unchanged(old, row, style)) {
         if (m.receipt && !old.message.receipt) {
           old.message.receipt = m.receipt;
           old.classList.remove("msg-new");
         }
+        return old;
+      }
+      // A receipt can precede the history by several frames. Keep native
+      // selection and keyboard focus while the time and send hint change.
+      if (!state.ended && old?.message.req_id != null && old.styleKey === style && sending(old.message) &&
+          (inFlight || (m.receipt && !m.agent && !event(m))) && sameRemark(old.message, m)) {
+        if (old.time !== row.time || (row.time && old.message.sent_at_ms !== m.sent_at_ms)) {
+          old.querySelector("time")?.remove();
+          stamp(old, row);
+        }
+        const tag = old.querySelector(".msg-mark");
+        if (m.placed || m.receipt) {
+          tag?.removeAttribute("aria-description");
+          old.querySelector(".msg-sending")?.remove();
+        } else if (!tag && !old.querySelector(".msg-status")) {
+          delivery(old, id, m, state.ended, waiting, blocked);
+        }
+        remember(old, row, style);
         return old;
       }
       const node = slot(row, style, event(m) ? "msg-note" : m.agent ? "msg-agent" : "msg-human");
@@ -722,14 +765,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const author = m.author || (m.mine || pending ? state.me : state.peer);
       node.setAttribute("role", "group");
       if (author) node.setAttribute("aria-label", author);
-      if (row.time) {
-        const date = new Date(Number(m.sent_at_ms));
-        const today = date.toDateString() === new Date().toDateString();
-        const t = date.toLocaleString(lang, {
-          dateStyle: today ? undefined : "medium", timeStyle: "short", hour12: false,
-        });
-        node.append(el("time", "", t));
-      }
+      stamp(node, row);
       if (m.agent) {
         node.append(m.alone ? privateAuthor(author, w.onlyYou) : el("div", "msg-author", author));
         const text = el("div", "msg-body");
@@ -765,16 +801,11 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       // Neither the timestamp nor the delivery hint is drawn on the
       // side. Keep its selection and focus when the outbox echoes a send.
       const m = row.message, was = old?.message;
-      if (was && m.mine === was.mine && m.author === was.author &&
-          m.alone === was.alone && m.shown_body === was.shown_body) {
+      if (was && sameRemark(was, m)) {
         if (was.req_id != null && !was.placed && (m.req_id == null || m.placed)) {
           old.firstChild.removeAttribute("aria-description");
         }
-        if (was.req_id != null && m.seq != null) {
-          old.dataset.seq = m.seq;
-          old.dataset.row = m.row ?? "0";
-        }
-        if (was.req_id !== m.req_id || was.placed !== m.placed) old.message = { ...m };
+        if (was.req_id !== m.req_id || was.placed !== m.placed) remember(old, row, combined);
         if (old.firstChild.getAttribute("aria-pressed") !== String(active)) {
           old.firstChild.setAttribute("aria-pressed", String(active));
         }
@@ -965,7 +996,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         // Its message can arrive between the draw that listed it and this paint.
         if (main.index.has(keyOf(u)) || (u.placed && main.index.has(u.placed + ":0"))) continue;
         if (!state.ended && sending(u)) {
-          const m = { ...u, author: state.me, mine: true, agent: false, sent_at_ms: u.at_ms };
+          const m = { ...u, author: w.me, mine: true, agent: false, sent_at_ms: u.at_ms };
           append(m);
           if (wide) right.push(keyOf(m), m);
         } else main.push(keyOf(u), u);
