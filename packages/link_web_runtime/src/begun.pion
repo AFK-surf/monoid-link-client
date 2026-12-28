@@ -1,0 +1,463 @@
+// A chat of mine, from its beginning till somebody comes into it.
+//
+// It is here the moment it is asked for, with the id and the key it goes by for good, and so is the link into it (`given.pion`):
+// it is talked in and its link is given with a network or without. The server is told of both after that, however long it takes,
+// by this page or by the next one here. Till then the chat is on this device alone (`Begun`).
+
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+// ---- Here ----
+
+fn find_card_channel(r : WebRuntime, card_id : String) -> String {
+  for p in r.card_channels { if card_id != "" && p.0 == card_id { return p.1 } }
+  ""
+}
+
+/// The chat of the card `card`: the one there is, or one that begins now. Whoever opens its link reads `task` first.
+fn begin_chat(r : WebRuntime, card : String, task : String) -> Result[StoredChannel, link_ui::Notice] {
+  if r.state.find_channel(find_card_channel(r, card)) is Some(ch) { return Ok(ch) }
+  if is_local_device_revoked(r.state) { return Err(link_ui::Notice::DeviceUnknown) }
+  let page = r.page
+  let made = fn() -> Result[(String, String), String] {
+    let cid = new_uuid_v4(page.randoms())?
+    let key = page.random(32)?
+    let key_b64 = b64u(key)
+    wipe(key)
+    // (it has its link from the start, also where nobody asked for that yet)
+    if promised(page, card, false) is None { let _ = promise(page, card, false, page.now(), page.randoms())? }
+    Ok((cid, key_b64))
+  }
+  let (cid, key_b64) = match made() {
+    Ok(m) => m
+    Err(e) => {
+      page.log("monoid.link start chat failed: " + e)
+      return Err(link_ui::Notice::Failed(link_ui::Why::Again))
+    }
+  }
+  let said = task.trim().to_string()
+  let ch = StoredChannel::{
+    ..StoredChannel::bare(cid),
+    task: if said != "" { said } else { link_ui::say_no_task(page.lang()) },
+    made_by_me: true,
+    from_start: true,
+    begun: Begun::Here,
+    epoch_keys: [EpochKeyEntry::{ epoch_id: 1L, key_b64 }],
+  }
+  r.state.upsert_channel(ch)
+  if card != "" { r.card_channels.push((card, cid)) }
+  // (what was given on the card leads there)
+  for p in page.promised { if p.place == card { p.place = cid } }
+  if promised(page, cid, false) is Some(link) { keep_till_told(r, ch, link) }
+  Ok(ch)
+}
+
+/// They want a chat to begin on the card `card`, and are told of it at once.
+fn start_chat(r : WebRuntime, card : String, task : String, req_id : String) -> Unit {
+  let page = r.page
+  no_chat_is_up(page)
+  match begin_chat(r, card, task) {
+    Ok(ch) => {
+      emit_channel(r, ch)
+      (r.emit)(link_ui::Ev::LinkReadyFor(req_id, ch.channel_id, ""))
+      tell_kept_elsewhere(page)
+      if promised(page, ch.channel_id, true) is Some(words) && words.given { tell_promise(r, words) }
+      tells_of(r, ch)
+    }
+    Err(why) => {
+      no_card(page, card, why)
+      (r.emit)(link_ui::Ev::LinkAgainFailed(req_id, why))
+    }
+  }
+}
+
+/// Whoever opens the link into `ch` reads the first thing I say there. It is that for as long as the server does not have the
+/// chat's first link: what I take back before that, nobody reads.
+fn link_says(r : WebRuntime, ch : StoredChannel) -> Unit {
+  if ch.over || !(ch.is_begun() || (ch.join_secret_b64 == "" && ch.link_to_be is Some(_))) { return () }
+  let mut task = said_first(r.state, ch.channel_id)
+  for u in r.state.unsent {
+    if task == "" && u.channel_id == ch.channel_id && !u.alone { task = link_core::clean_join_text(u.body) }
+  }
+  if task == "" { task = link_ui::say_no_task(r.page.lang()) }
+  if task == ch.task { return () }
+  ch.task = task
+  r.state.upsert_channel(ch)
+  save_state(r)
+  tell_task(r, ch)
+}
+
+/// Whether what is said in the chat `cid` holds on yet: the server does not have the chat, or is just being told of its first
+/// link, which would come in between.
+fn holds_on(r : WebRuntime, cid : String) -> Bool {
+  match r.state.find_channel(cid) {
+    Some(ch) if ch.is_begun() => true
+    Some(ch) => ch.join_secret_b64 == "" && ch.peer_user_id == "" && promised(r.page, cid, false) is Some(link) && link.under_way
+    None => false
+  }
+}
+
+/// The server does not have the chat `ch`, for `why`, and is told of it again in `wait_ms`. 0: it is not, before its person does
+/// something there. That is told of all that waits for it.
+fn chat_is_not_there(r : WebRuntime, ch : StoredChannel, why : link_ui::Notice, wait_ms : Int64) -> Unit {
+  let cid = ch.channel_id
+  let again = wait_ms > 0L
+  if promised(r.page, cid, true) is Some(words) && (!again || r.page.now() + wait_ms > words.since_ms + telling_ms) {
+    not_given(r.page, words, why)
+  }
+  let (code, not_sent) = match why {
+    _ if again => ("offline", link_ui::Notice::NotSent(link_ui::Why::Offline))
+    link_ui::Notice::Failed(w) => (why_code_str(w), link_ui::Notice::NotSent(w))
+    _ => (why_code_str(link_ui::Why::Again), why)
+  }
+  let told : Array[String] = []
+  let mut changed = false
+  for u in r.state.unsent {
+    if u.channel_id != cid || u.state_wire == "not_sent" { continue }
+    if !again || is_manual_send(r, cid, u.req_id) { told.push(u.req_id) }
+    let state = if again { "waits_for_net" } else { "not_sent" }
+    changed = changed || u.state_wire != state || u.why_code != code
+    u.state_wire = state
+    u.why_code = code
+  }
+  if changed {
+    save_state(r)
+    emit_unsent_messages(r)
+  }
+  for req_id in told {
+    clear_manual_send(r, cid, req_id)
+    (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, false, not_sent))
+  }
+}
+
+// ---- And at the server ----
+
+/// What the server is told of a chat with nobody in it but me, and the chat's signed list with that.
+struct ChatToTell {
+  roster : link_core::RosterState
+  head : Bytes
+  body : String
+}
+
+fn chat_to_tell(r : WebRuntime, ch : StoredChannel, my_chain : link_core::PersonChainState, now_ms : Int64) -> Result[ChatToTell, String] {
+  let sk_sign = b64u_dec(r.state.sk_device_sign_b64)?
+  let made = match ch.epoch_key(1L) {
+    Some(k_epoch) => {
+      let made = signed_beginning(r, ch.channel_id, k_epoch, sk_sign, my_chain, now_ms)
+      wipe(k_epoch)
+      made
+    }
+    None => Err("the chat has no key")
+  }
+  wipe(sk_sign)
+  made
+}
+
+fn signed_beginning(r : WebRuntime, cid : String, k_epoch : Bytes, sk_sign : Bytes, my_chain : link_core::PersonChainState, now_ms : Int64) -> Result[ChatToTell, String] {
+  let user_id = r.state.user_id
+  let entry = core_err(link_core::sign_roster_entry(link_core::RosterEntry::{
+    channel_id: cid,
+    roster_seq: 0L,
+    prev_hash: zeros(32),
+    kind: link_core::RosterEntryKind::ChannelCreate,
+    epoch_id: 1L,
+    actor_kind: link_core::RosterActorKind::Device,
+    actor_root_id: my_chain.root_id,
+    actor_id: r.state.device_id,
+    actor_keychain_seq: my_chain.head_seq,
+    payload: link_core::RosterPayload::{
+      ..link_core::RosterPayload::empty(),
+      channel_kind: Some(link_core::ChannelKind::Chat),
+      epoch_key_commit: Some(core_err(link_core::compute_epoch_key_commit(cid, 1L, k_epoch))?),
+      member_user_id: Some(user_id),
+      member_root_id: Some(my_chain.root_id),
+    },
+    created_at_ms: now_ms,
+    sig: zeros(64),
+  }, sk_sign))?
+  let head = core_err(link_core::roster_entry_hash(entry))?
+  let chains = [link_core::VerifiedMemberChain::{ user_id, chain: my_chain }]
+  let roster = core_err(link_core::init_roster(cid, entry, chains))?
+  let to = core_err(link_core::derive_epoch_recipients(roster, chains, now_ms, min_suite=link_core::suite_id_v2))?
+  let me = [RoomPersonWeb::{ user_id, root_id: my_chain.root_id, said: r.state.display_name, here: true, me: true }]
+  let boxes = epoch_boxes_json_arr(r.page.randoms(), cid, 1L, k_epoch, to, roster, chains, me)?
+  let body = json_str(json::Json::obj([
+    ("channel_id", json::Json::str(cid)),
+    ("kind", json::Json::str("chat")),
+    ("mode", json::Json::str("persistent")),
+    ("title", json::Json::str("")),
+    ("member_user_ids", json::Json::arr([json::Json::str(user_id)])),
+    ("for_join_link", json::Json::bool(true)),
+    ("from_start", json::Json::bool(true)),
+    ("roster_entry", roster_entry_json_obj(entry, head)?),
+    ("epoch_boxes", json::Json::arr(boxes)),
+  ]))
+  Ok(ChatToTell::{ roster, head, body })
+}
+
+/// Tells the server of the chat that `p` leads into, and of that link right after it. `told`: what came of it.
+fn make_chat(r : WebRuntime, p : Promised, told : (Option[link_ui::Notice]) -> Unit) -> Unit {
+  let (cid, nth) = (p.place, p.nth)
+  ensure_guest_then(r, "", fn() -> Unit {
+    let gen = r.state_gen
+    let req_device_id = r.state.device_id
+    let me = (r.state.user_id, b64u_or_empty(r.state.root_id_b64))
+    ensure_fresh_member_chains_for_write(r, "", [me.0], [me], [], fn(chains : Array[link_core::VerifiedMemberChain], _entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+      // (it took so long that another try began, or another link is told of)
+      if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) || p.gone || p.nth != nth { return () }
+      match (my_fresh_chain(r, "", chains), r.state.find_channel(cid)) {
+        (Err(why), _) => told(Some(why))
+        (Ok(mine), Some(ch)) if ch.is_begun() && !ch.over && ch.pending_op == "" && !r.page.active_clear_in_flight => post_chat(r, ch, mine, p, told)
+        // (the server has it by now, or nothing is to become of it)
+        _ => told(Some(link_ui::Notice::Failed(link_ui::Why::Slow)))
+      }
+    }, fn(err_msg : String) -> Unit {
+      told(Some(if is_keychain_alert(err_msg) { link_ui::Notice::DeviceUnknown } else { link_ui::Notice::Failed(link_ui::Why::Offline) }))
+    })
+  }, fn(why : link_ui::Notice, link : Option[link_ui::LinkTrouble]) -> Unit {
+    // `link`: they were asked for together with somebody else's link that they opened, and it is that one which is no good. The
+    // next try asks for them alone.
+    told(Some(if link is Some(_) { link_ui::Notice::Failed(link_ui::Why::Slow) } else if why == link_ui::Notice::Nothing { link_ui::Notice::Failed(link_ui::Why::Again) } else { why }))
+  })
+}
+
+fn post_chat(r : WebRuntime, ch : StoredChannel, my_chain : link_core::PersonChainState, p : Promised, told : (Option[link_ui::Notice]) -> Unit) -> Unit {
+  let cid = ch.channel_id
+  let made = match chat_to_tell(r, ch, my_chain, r.page.now()) {
+    Ok(m) => m
+    Err(e) => {
+      r.page.log("monoid.link start chat failed: " + e)
+      return told(Some(notice_for_box_too_old(r.page, e, link_ui::Notice::Failed(link_ui::Why::Again))))
+    }
+  }
+  put_verified_chain(r, r.state.user_id, my_chain)
+  let before = ch.begun
+  ch.begun = Begun::Asked
+  r.state.upsert_channel(ch)
+  save_state(r)
+  r.in_flight_creates.push(cid)
+  let nth = r.create_tries.get(cid).unwrap_or(0) + 1
+  r.create_tries.set(cid, nth)
+  api_request(r, "POST", "/api/v1/channels", made.body, true, true, fn(st : Int, resp : String) -> Unit {
+    remove_str(r.in_flight_creates, cid)
+    let ch = match r.state.find_channel(cid) { Some(ch) => ch; None => return () }
+    let leaves = ch.pending_op == "leave"
+    // (another try was quicker: what this one says of the chat is old)
+    let known = !ch.is_begun()
+    if known || parse_http_status_ok(st) || st == 409 {
+      // (409: it has the chat since a try whose answer was lost)
+      if !known { chat_is_there(r, ch, if st == 409 { None } else { Some(made) }) }
+      if !known && leaves { return leave_chat(r, cid) }
+      // (they were given another link meanwhile, which has its own tries, or left the chat)
+      if p.gone { return () }
+      if known || st == 409 { return another_link(r, p, 0, told) }
+      return open_link(r, p, ch, made.roster, fn(_why : link_ui::Why) -> Unit { another_link(r, p, 0, told) }, told)
+    }
+    // It did not take it, or never heard of this one. Whether it surely does not have it hangs on the others too: any from
+    // before this may have got there, or any since, whatever is known of them by now.
+    let not_by_this = (st >= 400 && st < 500) || (st == 0 && resp == never_left)
+    if not_by_this && before == Begun::Here && r.create_tries.get(cid) == Some(nth) {
+      ch.begun = Begun::Here
+      r.state.upsert_channel(ch)
+      save_state(r)
+    }
+    if leaves { leave_chat(r, cid) } else { told(Some(link_ui::Notice::Failed(link_ui::why_of_status(st, resp)))) }
+  })
+}
+
+/// The server has my chat `ch`. `made`: what it was told of it just now.
+fn chat_is_there(r : WebRuntime, ch : StoredChannel, made : Option[ChatToTell]) -> Unit {
+  let cid = ch.channel_id
+  ch.begun = Begun::There
+  if made is Some(m) {
+    put_verified_roster(r, cid, m.roster)
+    put_verified_roster_hashes(r, cid, [m.head])
+    persist_roster_heads(ch, [m.head])
+    ch.creator_root_id_b64 = b64u(m.roster.creator_root_id)
+    ch.roster_seq = m.roster.roster_seq
+    ch.roster_head_b64 = b64u(m.head)
+  }
+  r.state.upsert_channel(ch)
+  save_state(r)
+  emit_channel(r, ch)
+  tell_kept_elsewhere(r.page)
+  r.page.op("request_persist", "")
+  connect_ws(r)
+  if promised(r.page, cid, true) is Some(words) { tell_promise(r, words) }
+}
+
+/// They leave the chat `cid`. One that the server was told nothing of is over with that.
+fn leave_chat(r : WebRuntime, cid : String) -> Unit {
+  if r.state.find_channel(cid) is Some(ch) {
+    let only_here = ch.begun == Begun::Here
+    ch.pending_op = if only_here { "" } else { "leave" }
+    if only_here { store_chat_end_on_channel(ch, link_ui::ChatEnd::ILeft) }
+    r.state.upsert_channel(ch)
+    save_state(r)
+    if only_here {
+      // (they know why)
+      chat_is_not_there(r, ch, link_ui::Notice::Nothing, 0L)
+      (r.emit)(link_ui::Ev::ChatOver(cid, link_ui::ChatEnd::ILeft))
+      (r.emit)(link_ui::Ev::ChatUndone(cid, link_ui::Undone::Nothing))
+      return ()
+    }
+    // (the server is just being told of it, and may not have it yet: this goes on with its answer)
+    if has_str(r.in_flight_creates, cid) { return () }
+  }
+  leave_channel_full(r, cid, fn() -> Unit { () }, fn(st : Int, resp : String) -> Unit {
+    (r.emit)(link_ui::Ev::ChatUndone(cid, link_ui::Undone::Leave(st == 0)))
+    (r.emit)(link_ui::Ev::StatusNotice(notice_for_box_too_old(r.page, resp, link_ui::Notice::NotLeft)))
+  })
+}
+
+// ---- The link into it ----
+
+fn link_url_for_channel(origin : String, ch : StoredChannel) -> String {
+  match b64u_dec(ch.join_secret_b64) {
+    Ok(sec) if sec.length() == 32 => encode_web_join_link(origin, sec).unwrap_or("")
+    _ => ""
+  }
+}
+
+/// My own chain, of the `chains` that were asked for just now, where something may be sealed by it.
+fn my_fresh_chain(r : WebRuntime, cid : String, chains : Array[link_core::VerifiedMemberChain]) -> Result[link_core::PersonChainState, link_ui::Notice] {
+  let mine = match find_verified_chain_in(chains, r.state.user_id, b64u_or_empty(r.state.root_id_b64)) {
+    Some(c) => c
+    None => return Err(link_ui::Notice::DeviceUnknown)
+  }
+  match verify_chains_still_fresh_before_seal(r.state, r.state.device_id, mine, chains) {
+    Ok(_) => Ok(mine)
+    Err(e) => {
+      if !is_keychain_alert(e) { return Err(link_ui::Notice::Failed(link_ui::Why::Again)) }
+      emit_keychain_alert(r, cid, e)
+      Err(link_ui::Notice::DeviceUnknown)
+    }
+  }
+}
+
+/// The server has the link of my chat `ch` by now: it is kept, with the chat's signed list as it is with it.
+fn keep_link(r : WebRuntime, ch : StoredChannel, link : NewLink, p : Promised) -> Unit {
+  put_verified_roster(r, ch.channel_id, link.roster)
+  append_verified_roster_hash(r, ch.channel_id, link.roster.head_hash)
+  match find_verified_roster_hashes_opt(r, ch.channel_id) {
+    Some(hs) => persist_roster_heads(ch, hs)
+    None => ()
+  }
+  ch.roster_seq = link.roster.roster_seq
+  ch.roster_head_b64 = b64u(link.roster.head_hash)
+  keep_link_itself(r, ch, link, p)
+}
+
+fn keep_link_itself(r : WebRuntime, ch : StoredChannel, link : NewLink, p : Promised) -> Unit {
+  ch.keep_link(link, p.given, p.out)
+  r.state.upsert_channel(ch)
+  save_state(r)
+}
+
+/// Tells the server of the link `p` into my chat `ch`, whose signed list is `rs`. `moved`: the chat went on in between.
+fn open_link(
+  r : WebRuntime,
+  p : Promised,
+  ch : StoredChannel,
+  rs : link_core::RosterState,
+  moved : (link_ui::Why) -> Unit,
+  on_done : (Option[link_ui::Notice]) -> Unit,
+) -> Unit {
+  let cid = ch.channel_id
+  let failed = fn(why : link_ui::Why) -> Unit { on_done(Some(link_ui::Notice::Failed(why))) }
+  let keys = keys_held(ch, rs.current_epoch)
+  let task = task_of(r.state, ch)
+  let made = make_link(r.state, p.secret, rs, if task != "" { task } else { link_ui::say_no_task(r.page.lang()) }, keys, r.page.now(), r.page.randoms())
+  wipe_keys(keys)
+  let link = match made {
+    Ok(l) => l
+    Err(e) => {
+      r.page.log("monoid.link no link for a chat: " + e)
+      if is_keychain_alert(e) { on_done(Some(link_ui::Notice::DeviceUnknown)) } else { failed(link_ui::Why::Again) }
+      return ()
+    }
+  }
+  api_request(r, "POST", "/api/v1/channels/" + cid + "/join-links", link.body, true, true, fn(st : Int, resp : String) -> Unit {
+    let why = link_ui::why_of_status(st, resp)
+    // (with somebody in it by now, the server says that no link of it is good any more)
+    if st == 409 || (st == 400 && parse_error_code(resp) == "join_proof_invalid") { return moved(why) }
+    match r.state.find_channel(cid) {
+      // (they were given another link meanwhile, or the chat ended)
+      _ if p.gone => on_done(None)
+      Some(now) if parse_http_status_ok(st) => {
+        keep_link(r, now, link, p)
+        on_done(None)
+      }
+      _ => failed(why)
+    }
+  })
+}
+
+/// Tells the server of the link `p` into a chat of mine that it has, and which nobody came into yet. The one there was lets
+/// nobody in from then on. `still`: whether that is to be done, as the chat is by now.
+fn another_link(
+  r : WebRuntime,
+  p : Promised,
+  attempt : Int,
+  on_done : (Option[link_ui::Notice]) -> Unit,
+  still~ : () -> Bool = fn() -> Bool { true },
+) -> Unit {
+  let cid = p.place
+  let failed = fn(why : link_ui::Why) -> Unit { on_done(Some(link_ui::Notice::Failed(why))) }
+  if is_local_device_revoked(r.state) {
+    on_done(Some(link_ui::Notice::DeviceUnknown))
+    return ()
+  }
+  sync_channel(r, cid, fn(ok : Bool) -> Unit {
+    let (rs, ch) = match (find_verified_roster(r, cid), r.state.find_channel(cid)) {
+      (Some(rs), Some(ch)) if ok => (rs, ch)
+      _ => {
+        // (what does not hold is no better for being asked for again. The page is told of that by itself)
+        failed(if has_str(r.wrong_syncs, cid) { link_ui::Why::Again } else { link_ui::Why::Offline })
+        return ()
+      }
+    }
+    if signed_peer_joined(rs, b64u_or_empty(r.state.root_id_b64)) {
+      // (they came in just now, by the one there was: the page says so)
+      on_done(Some(link_ui::Notice::Nothing))
+      return ()
+    }
+    if link_on_list(rs, p.secret) is Some(link) {
+      keep_link_itself(r, ch, link, p)
+      on_done(None)
+      return ()
+    }
+    if !still() {
+      on_done(None)
+      return ()
+    }
+    let gen = r.state_gen
+    let req_device_id = r.state.device_id
+    let member_uids = collect_roster_member_uids(r.state.user_id, ch.peer_user_id, json::Json::null(), [])
+    let expected_roots = collect_expected_member_roots(r.state, ch.peer_user_id, ch.peer_root_id_b64, Some(rs))
+    let obs_kc_seqs = observed_roster_kc_seqs_from_json([], Some(rs))
+    ensure_fresh_member_chains_for_write(
+      r,
+      cid,
+      member_uids,
+      expected_roots,
+      obs_kc_seqs,
+      fn(chains : Array[link_core::VerifiedMemberChain], _entries : Array[(String, Array[link_core::PersonKeyChainEntry])]) -> Unit {
+        if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) {
+          return ()
+        }
+        match (my_fresh_chain(r, cid, chains), r.state.find_channel(cid)) {
+          (Err(why), _) => on_done(Some(why))
+          (Ok(_), Some(now)) => open_link(r, p, now, rs, fn(why : link_ui::Why) -> Unit {
+            if attempt < 3 { another_link(r, p, attempt + 1, on_done, still=still) } else { failed(why) }
+          }, on_done)
+          _ => failed(link_ui::Why::Again)
+        }
+      },
+      fn(err_msg : String) -> Unit {
+        if is_keychain_alert(err_msg) { on_done(Some(link_ui::Notice::DeviceUnknown)) } else { failed(link_ui::Why::Offline) }
+      },
+    )
+  })
+}

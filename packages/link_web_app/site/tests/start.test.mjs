@@ -201,6 +201,25 @@ test("the guide uses the chat controls without a second editor or an invitation 
   }
 });
 
+test("a link that opens nothing says what is wrong and, below, what to do about it", async t => {
+  const { mount, emit, run, read } = await chat(t);
+  const shown = () => read('["#dialog-title", "#dialog-body"].map(s => document.querySelector(s).innerText)');
+  for (const [text, title, body] of [
+    ["Can’t open this link yet\nAsk them to open monoid.link.", "Can’t open this link yet", "Ask them to open monoid.link."],
+    ["This link has expired", "This link has expired", "Ask for another link."],
+    ["", "Can't open right now", "Ask for another link."],
+  ]) {
+    // It can turn out before the rest of the page is there, or after that.
+    await mount({ joining: true, lang: "en" });
+    await emit("LinkOpenFailed", { t: "NotYet", text });
+    await run("chat.ready()");
+    assert.deepEqual(await shown(), [title, body]);
+    await run("chat.opening()");
+    await emit("LinkOpenFailed", { t: "NotYet", text });
+    assert.deepEqual(await shown(), [title, body]);
+  }
+});
+
 test("an incoming invitation replaces the phone instructions before its preview arrives", async t => {
   const { cdp, mount, emit, run, read, tap, type, commands, visible } = await chat(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });

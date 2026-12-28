@@ -67,6 +67,12 @@ export function chatWords(lang, privateComposer = false) {
       "가입 없이 직접 답하거나 내 AI를 초대할 수 있어요. 여기 쓴 글은 두 분과 참여한 AI가 볼 수 있어요.",
     ),
     waitPeer: tr("等对方加入", "等對方加入", "Waiting for them to join", "相手の参加を待っています", "상대방의 참여를 기다리는 중"),
+    linkWaits: tr("链接还没生效", "連結還沒生效", "Link not active yet", "リンクを準備中", "링크 준비 중"),
+    linkRetry: tr(
+      "联网后回到这里，会自动重试。", "連上網路後回到這裡，會自動重試。", "Come back here when you’re online. We’ll retry automatically.",
+      "オンラインに戻ったら、ここを開くと自動で再試行します。", "인터넷에 연결한 뒤 여기로 돌아오면 자동으로 다시 시도해요.",
+    ),
+    copiedLink: tr("链接已复制", "連結已複製", "Link copied", "リンクをコピーしました", "링크를 복사했어요"),
     inviteNext: tr("邀请对方加入", "邀請對方加入", "Invite someone to join", "相手を招待", "상대방 초대하기"),
     connect: tr("叫上你的 AI", "叫上你的 AI", "Invite your AI", "自分の AI を招待", "내 AI 초대하기"),
     joined: tr("{} 已加入", "{} 已加入", "{} joined", "{} が参加しました", "{}가 참여했습니다"),

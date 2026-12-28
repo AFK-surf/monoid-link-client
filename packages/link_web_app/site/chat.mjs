@@ -144,6 +144,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   window.addEventListener("offline", () => { stopActivity(); schedule(); });
   window.addEventListener("online", schedule);
 
+  // The link went out before the server could be told of it. The core goes on
+  // trying, and until then nobody can come in by it.
+  function early(r) {
+    return waiting(r) && !!r.given && !!r.linkWaits;
+  }
+
   function online(r) {
     return !disconnected() && !ended(r) && !!r.channel?.peer_user_id && r.here.includes(r.channel.peer_user_id);
   }
@@ -418,9 +424,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function made(key, id) {
     const card = state.fresh;
     if (!key || key !== card.making || !id || state.mode !== "ready") return;
-    const { firstAI, given, linkError, words, aiError } = card;
+    const { firstAI, firstVisit, given, linkError, words, aiError } = card;
     const r = Object.assign(get(id), { firstAI, given, linkError, words, aiError });
-    if (state.clip?.room === card) state.clip.room = r;
+    if (state.clip?.room === card) {
+      Object.assign(r, { firstVisit, madeBy: state.clip });
+      state.clip.room = r;
+    }
     state.fresh = room();
     if (state.current === card) state.current = r;
     else r.draft = card.draft;
@@ -431,6 +440,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         deliver(r, item);
       }
     }
+    if (given) linkIsOut(r);
   }
 
   function cancelCopy() {
@@ -485,6 +495,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!r.id && (state.clip || !sent)) start();
   }
 
+  // It may have gone out before its chat had a name.
+  function linkIsOut(r) {
+    r.given = true;
+    if (r.id) command("GaveOut", { t: "LinkOf", a: [r.id] });
+  }
+
   function forgetAI(r, id) {
     if (!id || r.words?.id === id) r.words = null;
   }
@@ -523,8 +539,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       clip.then?.();
     } else {
       // The new chat can have got its id meanwhile.
-      clip.room.given = true;
       clip.room.linkError = "";
+      linkIsOut(clip.room);
       tell(w.sent, true);
     }
   }
@@ -594,13 +610,19 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     return ended(r) ? null : r.question;
   }
 
+  // The device makes the chat within the press, before the browser has copied
+  // what it is for. The screen changes once, when that is done.
+  function beingMade(r) {
+    return !!r.making || (!!r.madeBy && r.madeBy === state.clip);
+  }
+
   function showStart(r, mine) {
     const alone = waiting(r);
     byId("chat-foot").classList.toggle("solo", alone);
     const start = alone && !r.folded && !question(r) && !r.unsent.length && !r.visibleCount && (!state.enter || !!state.from.task);
     // The room can arrive before its invitation is attached to it. Keep
     // the current example in place until the screen actually changes.
-    const home = r.firstVisit && start && (!state.hasRooms || r.making) && !state.joining && !state.enter && !state.removed;
+    const home = r.firstVisit && start && (!state.hasRooms || beingMade(r)) && !state.joining && !state.enter && !state.removed;
     showHome(home, !r.given && !r.words?.copied);
     sample.hidden = !start;
     pane.hidden = start;
@@ -622,7 +644,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     intro.hidden = !first;
     setup.hidden = !!first;
     if (first) return;
-    setText(setup, r.given ? w.waitPeer : agent ? w.inviteNext : r.id ? w.connect : w.headline);
+    const [heading, retry] = setup.children;
+    retry.hidden = !early(r);
+    setText(heading, early(r) ? w.linkWaits : r.given ? w.waitPeer : agent ? w.inviteNext : r.id && !beingMade(r) ? w.connect : w.headline);
   }
 
   function agentName(link) {
@@ -758,14 +782,19 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const inline = !mobile.matches && !waiting(r);
     const home = root.classList.contains("front");
     const receipt = (home || !mobile.matches) && waiting(r) && state.receipt;
-    if (state.receipt) byId("chat-note").hidden = !waiting(r) || home || !mobile.matches;
+    // Nobody is to be told to send a link that opens nothing yet.
+    const copied = early(r) ? w.copiedLink : w.sent;
+    if (state.receipt) {
+      setText(byId("chat-note"), copied);
+      byId("chat-note").hidden = !waiting(r) || home || !mobile.matches;
+    }
     invite.hidden = !waiting(r) || !open;
     // A room can arrive between pointerdown and click. Keep the same text
     // and the same rightmost button until we actually finish copying.
     setText(invite.querySelector("span"), home || mobile.matches ? w.inviteShort : w.inviteFirst);
-    const again = mobile.matches ? w.linkAgain : receipt && mine.length ? w.sent : w.linkOut;
+    const again = mobile.matches ? w.linkAgain : receipt && mine.length ? copied : w.linkOut;
     // Reserve room for the third caption too, regardless of which is widest.
-    const reserve = mobile.matches ? w.copyAgain : again === w.sent ? w.linkOut : w.sent;
+    const reserve = mobile.matches ? w.copyAgain : again === w.linkOut ? w.sent : w.linkOut;
     if (invite.dataset.caption !== reserve) invite.dataset.caption = reserve;
     setText(invite.lastElementChild, again);
     invite.classList.toggle("given", !!r.given);
@@ -802,12 +831,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const status = coming ? wait || w.pending : copying ? clip.hint : error || wait || hint;
     const help = byId("ai-hint");
     help.classList.toggle("tip", !receipt && status === w.bringHint);
-    setText(help.firstElementChild, receipt ? w.linkCopied : status);
+    setText(help.firstElementChild, receipt ? early(r) ? copied : w.linkCopied : status);
   }
 
   function showHelp(r, mine, hasAgents) {
     const area = byId("chat-help");
-    const reconnecting = r.id && disconnected();
+    const reconnecting = r.id && !beingMade(r) && disconnected();
     const away = mine.length && !reconnecting && mine.every(l => r.aiNow.get(l.link_id) === "Away") && mine[0];
     const warning = r.doubt?.peer || state.doubts.has(r.channel?.peer_user_id)
       ? named(w.peerWarning, peerName(r, w)) : r.doubt?.order ? w.orderWarning : "";
@@ -817,16 +846,17 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const guide = !(canChooseAudience && r.alone) && !hasAgents && waiting(r) &&
       !(state.receipt && mobile.matches) && (r.unsent.length || r.visibleCount)
       ? r.words?.copied ? w.pasteShort : r.words || preview ? "" : w.later : "";
+    // In an empty chat its title says so, and it says more than that there is no network.
+    const link = waiting(r) && r.linkError || (early(r) ? sample.hidden && w.linkWaits + "\n" + w.linkRetry : reconnecting && w.reconnecting);
     const text = ended(r) ? r.channel.over.text || w.ended : r.undone?.text || (r.out && w.outOfReach) || warning
-      || (waiting(r) && r.linkError) || (reconnecting && w.reconnecting) || (away && w.away)
-      || guide;
+      || link || (away && w.away) || guide;
     const action = ended(r) ? button(w.newChat, newChat) : r.undone ? button(w.retry, () => command("GoOn", r.id))
       : away && canRecall(r, away) ? button(w.recall, () => recall(r, away.link_id)) : null;
     area.hidden = !text && !action && !preview;
     const key = [r.id, text, action?.textContent, away?.link_id, preview].join("\n");
     if (state.help !== key) {
       state.help = key;
-      area.replaceChildren(text);
+      area.replaceChildren(text && lines(text));
       if (action) area.append(action);
       if (preview) {
         const details = element("details");
@@ -941,14 +971,16 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       }
       const name = roomName(r, w);
       const last = r.unsent.findLast(m => !m.alone)?.shown_body || listText(r.lastVisible);
-      const hint = ended(r) ? r.channel.over.text || w.ended : last !== name ? last : "";
+      const link = early(r) ? w.linkWaits : "";
+      const hint = ended(r) ? r.channel.over.text || w.ended : link || (last !== name ? last : "");
       r.row.toggleAttribute("aria-current", state.current === r);
       r.row.setAttribute("aria-label", name);
       setText(r.row.firstElementChild, name);
       r.row.children[1].hidden = !online(r);
       r.row.children[2].hidden = !state.activity.has(r.id);
       const pending = question(r);
-      if (pending) r.row.setAttribute("aria-description", w.waitsForYou);
+      const description = pending ? w.waitsForYou : link;
+      if (description) r.row.setAttribute("aria-description", description);
       else r.row.removeAttribute("aria-description");
       const caption = hint || (waiting(r) ? w.waitPeer : r.task || peerName(r, w));
       const preview = caption === name ? "" : caption;
@@ -975,6 +1007,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       dialog.showModal();
     }
     historyLevel();
+  }
+
+  // The first line says what is wrong with the link, the rest what to do.
+  function badLink() {
+    const [title, help] = state.linkError.split(/\n(.*)/s);
+    panel(title, element("p", help || w.retryLink));
   }
 
   function closePanel(cancel = false) {
@@ -1817,9 +1855,16 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!command("EnterByLink", r.request) && state.enter === r && r.request) joinFailed(w.bad);
   }
 
+  /** A text of one line or more, each of them broken evenly. */
+  function lines(text) {
+    const node = element("span");
+    node.append(...text.split("\n").map(line => element("span", line)));
+    return node;
+  }
+
   function joinHelp(r) {
     const area = byId("chat-help");
-    const status = element("span", r.error || w.joining);
+    const status = lines(r.error || w.joining);
     status.setAttribute("role", "status");
     const actions = element("div", "", "chat-actions");
     actions.append(button(w.cancel, dismiss));
@@ -2087,8 +2132,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       case "LinkOpenFailed":
         if (!state.joining || state.preview || state.from) return;
         state.linkError = x.text || w.bad;
-        if (state.mode === "ready") panel(state.linkError, element("p", w.retryLink));
+        if (state.mode === "ready") badLink();
         break;
+      case "LinkWaits": get(x).linkWaits = y; break;
       case "GivenBefore": {
         const r = get(x);
         r.given = y;
@@ -2191,7 +2237,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         command("PreviewLink", state.preview, state.paste);
         state.paste = null;
       } else if (state.from) invitationPage(state.from);
-      else if (state.linkError) panel(state.linkError, element("p", w.retryLink));
+      else if (state.linkError) badLink();
       else if (state.joining) opening();
       else if (busy && hasRooms && state.current === fresh) tell(w.blocked);
       else if (!retry && state.rooms.has(state.readyRoom)) select(get(state.readyRoom));

@@ -37,9 +37,15 @@ struct SiDevice {
   mut goes_to : String
   mut went : Int
   mut wake_at : Int64
+  /// When the clock of its links rings (`gives_retry_after`).
+  mut links_at : Int64
   /// In so many ms what got nowhere is to be sent again (`0`: it is not).
   mut again_in : Int
   mut online : Bool
+  /// Nothing it asks for ever leaves it, and that is known at once.
+  mut cut_off : Bool
+  /// Is told of whatever its page is told.
+  mut hears_of : (link_ui::Ev) -> Unit
   /// By so much its clock is ahead of the server's.
   mut ahead : Int64
   /// Whether what it calls off may have left it by then.
@@ -101,6 +107,8 @@ struct SiWorld {
   mut late : Array[(String, () -> Unit)]
   /// Whether what a device says into the room of a pairing gets there. If not, its line breaks with it.
   mut passes : (SiDevice) -> Bool
+  /// Which chats each line wants to hear of, as it said that.
+  wants : Array[String]
 }
 
 fn si_world() -> SiWorld {
@@ -111,6 +119,7 @@ fn si_world() -> SiWorld {
     holds: fn(_what : String) -> Bool { false },
     late: [],
     passes: fn(_d : SiDevice) -> Bool { true },
+    wants: [],
   }
 }
 
@@ -146,7 +155,7 @@ fn si_word(now : link_ui::SignInNow) -> String {
 fn SiWorld::device(self : SiWorld, name : String, phone : Bool) -> SiDevice {
   let d = SiDevice::{
     name, phone, page: None, opened: 0, kept: Map::new(), keeps: true, wipes: true, told_to_keep: "", puts: 0, sure: 0, told: [], given: [], clears: [], sends: [], code: "", digits: "", goes_to: "", went: 0,
-    wake_at: 0L, again_in: 0, online: true, ahead: 0L, leaves: true, says_offline: false,
+    wake_at: 0L, links_at: 0L, again_in: 0, online: true, cut_off: false, hears_of: fn(_ev : link_ui::Ev) -> Unit { () }, ahead: 0L, leaves: true, says_offline: false,
   }
   self.devices.push(d)
   d
@@ -218,6 +227,10 @@ fn SiWorld::does(self : SiWorld, d : SiDevice, kind : String, arg : String) -> U
   } else if kind == "pair_after" {
     let ms = arg.to_int().unwrap_or(0)
     d.wake_at = if ms > 0 { self.now + ms.to_int64() } else { 0L }
+  } else if kind == "gives_retry_after" {
+    // (as `clocks.pion` of the app and `timers.mjs` of the page have it)
+    let ms = arg.split("@")[0].to_int().unwrap_or(0)
+    d.links_at = self.now + (if ms < 250 { 250L } else if ms > 10000 { 10000L } else { ms.to_int64() })
   } else if kind == "send_retry_after" {
     d.again_in = arg.split("@")[0].to_int().unwrap_or(0)
   } else if kind == "log_error" {
@@ -257,6 +270,7 @@ fn SiWorld::opens(self : SiWorld, d : SiDevice, looked_at~ : Bool = true) -> Uni
     random: fn(n : Int) -> Result[Bytes, String] { Ok(self.random(n)) },
     op: fn(kind : String, arg : String) -> Unit { self.does(d, kind, arg) },
     http_open: fn(id : Int, method : String, path : String, headers : Array[(String, String)], body : Bytes) -> Int {
+      if d.cut_off { return 0 }
       self.on_way.push(fn() -> Unit {
         let (status, answer) = if d.online { self.serve(d, method, path, headers, body.to_string()) } else { (0, "") }
         let hears = fn() -> Unit { if d.opened == run { d.run().answered(id, status, answer) } }
@@ -281,6 +295,7 @@ fn SiWorld::opens(self : SiWorld, d : SiDevice, looked_at~ : Bool = true) -> Uni
       texts[read[0] - 1]
     },
   }, fn(ev : link_ui::Ev) -> Unit {
+    (d.hears_of)(ev)
     match ev {
       link_ui::Ev::SignIn(now) => d.told.push(si_word(now))
       link_ui::Ev::OpenUrl(url) => {
@@ -321,6 +336,7 @@ fn SiWorld::opens(self : SiWorld, d : SiDevice, looked_at~ : Bool = true) -> Uni
 fn SiWorld::closes(self : SiWorld, d : SiDevice) -> Unit {
   d.opened = d.opened + 1
   d.wake_at = 0L
+  d.links_at = 0L
   for line in self.lines.copy() { if line.of.name == d.name { self.line_goes(d, line.id) } }
 }
 
@@ -336,14 +352,28 @@ fn SiWorld::until(self : SiWorld, so : () -> Bool, most~ : Int64 = 900000L) -> B
       next()
     } else {
       let mut who : Option[SiDevice] = None
+      let mut at = 0L
+      let mut links = false
       for d in self.devices {
-        if d.wake_at > 0L && !(who is Some(w) && w.wake_at <= d.wake_at) { who = Some(d) }
+        for of_links in [false, true] {
+          let rings_at = if of_links { d.links_at } else { d.wake_at }
+          if rings_at > 0L && (at == 0L || rings_at < at) {
+            who = Some(d)
+            at = rings_at
+            links = of_links
+          }
+        }
       }
       match who {
-        Some(d) if d.wake_at <= end => {
-          if d.wake_at > self.now { self.now = d.wake_at }
-          d.wake_at = 0L
-          d.hears("pair_time")
+        Some(d) if at <= end => {
+          if at > self.now { self.now = at }
+          if links {
+            d.links_at = 0L
+            d.hears("gives_retry")
+          } else {
+            d.wake_at = 0L
+            d.hears("pair_time")
+          }
         }
         _ => {
           self.now = end
@@ -428,6 +458,7 @@ fn SiWorld::line_hears(self : SiWorld, d : SiDevice, id : Int, text : String) ->
   let line = match self.line(d, id) { Some(line) => line; None => return () }
   let j = must_json(text)
   let kind = j.get_str("type").unwrap_or("")
+  for one in j.get_array("channel_ids").unwrap_or([]) { self.wants.push(one.as_str().unwrap_or("")) }
   if kind == "auth" {
     line.device_id = si_device_of(j.get_str("token").unwrap_or(""))
     d.run().line_says(id, "{\"v\":1,\"type\":\"auth_ok\",\"here\":{}}")
@@ -496,9 +527,16 @@ fn SiWorld::serve(self : SiWorld, d : SiDevice, method : String, path : String, 
     return self.account(what, actor, j)
   }
   if what == "POST auth/guest" {
-    let uid = self.id()
-    self.people.push(PtPerson::{ uid, entries: [] })
-    self.sessions.set(actor, uid)
+    // (a device that it knows is of whom it was)
+    let uid = match self.sessions.get(actor) {
+      Some(uid) => uid
+      None => {
+        let uid = self.id()
+        self.people.push(PtPerson::{ uid, entries: [] })
+        self.sessions.set(actor, uid)
+        uid
+      }
+    }
     return (201, "{\"user_id\":\"" + uid + "\",\"session_token\":\"session of " + actor + "\",\"account_type\":\"guest\",\"expires_at_ms\":0}")
   }
   if what == "POST auth/guest/refresh" {
@@ -515,6 +553,7 @@ fn SiWorld::serve(self : SiWorld, d : SiDevice, method : String, path : String, 
   if what.starts_with("GET users/") { return (200, kc_entries_json_body(self.person(path.slice("/api/v1/users/".length(), path.length() - "/keychain".length()).to_string()).entries)) }
   if what == "POST me/keychain/entries" {
     let entry = must_core(link_core::person_entry_from_cbor_bytes(must_str(b64u_dec(j.get_str("entry_b64").unwrap_or("")), "an entry")), "an entry")
+    if me.entries.length() > 0 && entry.seq == 0L { return no(409, "conflict") }
     if me.entries.length() > 0 { let _ = must_core(link_core::apply_person_entry(me.chain(), entry), "an entry that holds") }
     me.entries.push(entry)
     return (201, "{}")
@@ -2498,6 +2537,12 @@ test "they go on alone also where no code is up any more" {
 
 /// The chats of both are on both, by the code that `one` shows.
 fn SiWorld::pairs(self : SiWorld, one : SiDevice, other : SiDevice) -> Unit {
+  self.go_over(one, other)
+  debug_assert(one.chats() == other.chats(), one.chats() + " / " + other.chats())
+}
+
+/// They pair the two by the code that `one` shows, whatever comes of that.
+fn SiWorld::go_over(self : SiWorld, one : SiDevice, other : SiDevice) -> Unit {
   let kind = fn(d : SiDevice) -> String { if d.phone { " phone" } else { " computer" } }
   one.run().asked(link_ui::Cmd::PairShow)
   other.run().asked(link_ui::Cmd::PairScan(one.code))
@@ -2506,7 +2551,6 @@ fn SiWorld::pairs(self : SiWorld, one : SiDevice, other : SiDevice) -> Unit {
   one.run().asked(link_ui::Cmd::PairYes(one.digits))
   other.run().asked(link_ui::Cmd::PairYes(other.digits))
   self.goes_by(5000L)
-  debug_assert(one.chats() == other.chats(), one.chats() + " / " + other.chats())
 }
 
 /// They put `other` out on `d`.

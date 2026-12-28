@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { myAI, channel, chat, copyChat } from "./chat-harness.mjs";
 
 test("native chat: copying", { timeout: 45000 }, async t => {
-  const { mount, run, read, tap, emit, commands, made, known, copied, refused, hint, note, wait } = await copyChat(t);
+  const { mount, run, read, tap, emit, commands, made, known, copied, refused, hint, note, wait, speech } = await copyChat(t);
 
   await t.test("a press copies in its own gesture, before the server knows of the new chat", async () => {
     for (const [button, kind, text] of [["#copy-ai", "WordsFor", "words for "], ["#invite", "LinkFor", "link into "]]) {
@@ -182,6 +182,109 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     await emit("GivesNot", "first-chat", "LinkOf", "first-chat", "offline");
     assert.equal(await help(), "刚才复制的内容不能用。offline");
     assert.notEqual(await hint(), "邀请链接已复制，发给对方");
+  });
+
+  await t.test("a link counts as out once it is copied and its chat has a name, whichever comes first", async () => {
+    const out = [[{ t: "LinkOf", a: ["new-chat"] }]];
+    const title = () => read('document.querySelector("#setup h1").textContent');
+    for (const first of ["copied", "made", "refused"]) {
+      await mount();
+      await run('gives = ({ a: [place] }) => chat.receive({ t: "Gives", a: [place, "LinkOf", place, "the link", "20000"] })');
+      await tap("#new-chat");
+      const before = await title();
+      if (first !== "copied") await run('delayed = "the link"; document.execCommand = () => false');
+      await tap("#invite");
+      const [[, request]] = await commands("StartChatLinkOnly");
+      assert.deepEqual(await commands("GaveOut"), []);
+      if (first === "copied") assert.equal(await title(), "等对方加入");
+      await made("new-chat", request);
+      if (first !== "copied") {
+        // The chat is there within the press. What it says changes once, when the browser is done.
+        assert.deepEqual([await commands("GaveOut"), await title()], [[], before]);
+        await run(first === "made" ? "old.resolve()" : 'old.reject(Error("denied"))');
+        if (first === "refused") {
+          assert.equal(await title(), before, "it can still be copied by hand");
+          await run('document.querySelector("#copy-close").click()');
+        }
+      }
+      assert.deepEqual(await commands("GaveOut"), first === "refused" ? [] : out);
+      assert.equal(await title(), first === "refused" ? "叫上你的 AI" : "等对方加入");
+    }
+  });
+
+  await t.test("a link that is out and lets nobody in yet says so in its chat and on the list, till it does", async () => {
+    const seen = () => read(`["#setup h1", "#setup p", "#chat-note", "#chat-help", "#ai-hint"].map(s => {
+      const node = document.querySelector(s);
+      return node.offsetWidth ? node.innerText : "";
+    })`);
+    const row = async () => {
+      await tap("#history");
+      const text = await read('document.querySelector("#rooms small").innerText');
+      const [, description] = await speech("#rooms button");
+      assert.equal(description, { [title]: title, ["等你定 " + title]: "等你定" }[text]);
+      await run('document.querySelector("#chat-list").close()');
+      return text;
+    };
+    const waits = yes => emit("LinkWaits", "first-chat", yes);
+    const [title, more] = ["链接还没生效", "联网后回到这里，会自动重试。"];
+    const paste = { 390: "粘贴给 Claude Code 或 Codex", 1280: "粘贴给 Claude Code 或 Codex，让它加入。" };
+    for (const width of [390, 1280]) {
+      const receipt = (short, long) => width === 390 ? [short, "", paste[390]] : ["", "", long];
+      await mount(true, width);
+      // Nobody has it: there is nothing to wait for.
+      await waits(true);
+      assert.deepEqual(await seen(), ["叫上你的 AI", "", "", "", paste[width]]);
+      assert.equal(await row(), "等对方加入");
+      await run('delayed = "link into first-chat"; document.execCommand = () => false');
+      await tap("#invite");
+      await run('old.reject(Error("denied"))');
+      await run('document.querySelector("#copy-close").click()');
+      assert.equal((await seen())[0], "叫上你的 AI", "a refused copy is not out");
+      await run('delayed = ""');
+      await tap("#invite");
+      assert.deepEqual(await seen(), [title, more, ...receipt("链接已复制", "链接已复制")]);
+      await waits(false);
+      assert.deepEqual(await seen(), ["等对方加入", "", ...receipt("已复制，发给对方", "邀请链接已复制，发给对方")]);
+      assert.equal(await row(), "等对方加入");
+      await waits(true);
+      assert.equal(await row(), title);
+      // The next page is told that it went out, and then that it still waits.
+      await mount(true, width);
+      await emit("GivenBefore", "first-chat", true, "", "0");
+      await waits(true);
+      assert.deepEqual(await seen(), [title, more, "", "", paste[width]]);
+      await emit("WsConnectionState", false);
+      assert.deepEqual(await seen(), [title, more, "", "", paste[width]], "the title says it, and nothing says it again");
+      await emit("WsConnectionState", true);
+      // Below a message there is no title. It is said above the buttons, instead of what else is known of the network.
+      const first = { channel_id: "first-chat", req_id: "m", at_ms: "500", shown_body: "Friday?",
+        state: { t: "WaitsForNet", text: "", a: [] }, can_discard: true };
+      await emit("UnsentMessages", [first]);
+      await emit("WsConnectionState", false);
+      assert.deepEqual((await seen()).slice(0, 4), ["", "", "", title + "\n" + more]);
+      assert.equal(await row(), title);
+      // The first line names the chat. A second one is not what the list has to say of it as long as the link waits.
+      await emit("UnsentMessages", [first, { ...first, req_id: "n", at_ms: "501", shown_body: "At noon?" }]);
+      assert.equal(await row(), title);
+      await waits(false);
+      assert.equal(await row(), "At noon?");
+      await waits(true);
+      assert.equal(await row(), title);
+      // A question that waits for its person comes before it.
+      const asked = waiting => emit("StatusSaid", "first-chat", { waiting, done: [], open: [], up_to: "0" });
+      await asked(["Which day?"]);
+      assert.equal(await row(), "等你定 " + title);
+      await asked([]);
+      assert.equal(await row(), title);
+      await emit("GivesNot", "first-chat", "LinkOf", "first-chat", "late");
+      assert.equal((await seen())[3], "刚才复制的内容不能用。late");
+      // Whoever came in by it says that it works, whatever is told of it after that.
+      await emit("GivenBefore", "first-chat", true, "", "0");
+      await emit("HydrateChannel", channel("first-chat", "peer"));
+      await waits(true);
+      assert.equal((await seen())[3], "正在重连");
+      assert.notEqual(await row(), title);
+    }
   });
 
   await t.test("on a slow connection it says not to paste yet, until the server has the words", async () => {
@@ -457,7 +560,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     await run('old.reject(Error("late failure"))');
     assert.deepEqual(await commands("LinkFor"), [["first-chat"], [card]]);
     assert.deepEqual(await read("writes"), ["link into first-chat", "link into " + card]);
-    assert.deepEqual(await commands("GaveOut"), []);
+    assert.deepEqual(await commands("GaveOut"), [[{ t: "LinkOf", a: ["new-chat"] }]]);
     assert.equal(await hint(), "邀请链接已复制，发给对方");
     assert(await read('document.querySelector("#copy-bar").hidden'));
   });
