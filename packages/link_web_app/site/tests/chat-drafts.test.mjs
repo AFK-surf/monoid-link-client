@@ -460,7 +460,11 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
 
   await t.test("candidate confirmation and a lock leave the composer alone", async () => {
     await mount();
+    // Chrome can receive the IME command before it autofocuses the textarea.
+    await frame();
+    assert.equal(await read("document.activeElement === editor"), true);
     await cdp("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+    assert.equal(await read("editor.value"), "ni");
     await enter();
     await type("你");
     await type("好");
