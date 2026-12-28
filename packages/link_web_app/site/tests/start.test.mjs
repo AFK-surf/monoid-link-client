@@ -499,10 +499,10 @@ test("the first example is told turn by turn, once, and a tab shows all of it", 
 });
 
 test("the first example shows two AIs and both people without starting a chat", async t => {
-  const { open, read, cdp } = await browser(t);
+  const { open, read, cdp, key } = await browser(t);
   await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   for (const [width, height, least, below = false] of [
-    [320, 568, 2, true], [568, 320, 2, true], [844, 390, 2, true],
+    [320, 568, 2, true], [568, 320, 2, true], [844, 390, 2, true], [1366, 600, 2, true],
     [1280, 820, 2], [390, 844, 5], [1440, 960, 5],
     [360, 639, 2, true], [360, 640, 2], [320, 703, 2, true], [320, 704, 2],
   ]) {
@@ -522,36 +522,55 @@ test("the first example shows two AIs and both people without starting a chat", 
       const mark = document.getElementById("example-mark"), example = document.getElementById("example");
       return [mark.offsetWidth > 0, mark.textContent, !!(mark.compareDocumentPosition(example) & Node.DOCUMENT_POSITION_FOLLOWING)];
     })()`), [true, "聊天示例", true]);
-    const gap = await read(`(() => {
+    const words = "#example .msg-center :is(.msg-author, .msg-body, .msg-bubble, .msg-mark)";
+    const gaps = await read(`(() => {
       const sample = document.getElementById("sample"), page = document.body;
       if (page.scrollWidth > page.clientWidth ||
           sample.scrollHeight > sample.clientHeight || sample.scrollWidth > sample.clientWidth) return null;
-      if (${below}) {
-        const first = document.querySelector("#example .msg-center :is(.msg-author, .msg-body, .msg-bubble, .msg-mark)");
-        return first.getBoundingClientRect().top - document.getElementById("ime").getBoundingClientRect().bottom;
-      }
+      const box = s => document.querySelector(s).getBoundingClientRect();
+      const invite = box("#invite"), label = box("#example-mark"), first = box("${words}");
+      const above = box("${below ? "#compose" : "#use-tabs"}").bottom;
       const last = [...document.querySelectorAll("#example .msg-center :is(.msg-body, .msg-bubble, .msg-mark)")].at(-1)
         .getBoundingClientRect();
-      const button = document.querySelector("#copy-ai").getBoundingClientRect();
-      return button.top - last.bottom;
+      return {
+        beforeInvite: invite.top - above,
+        afterInvite: first.top - invite.bottom,
+        beforeLabel: label.top - above,
+        afterLabel: first.top - label.bottom,
+        beforeCopy: box("#copy-ai").top - (${below} ? box("#app").top : last.bottom),
+        ...(${below} ? { afterEditor: first.top - box("#ime").bottom } : {}),
+      };
     })()`);
-    assert.notEqual(gap, null, size + " overflows");
-    assert(gap >= 8 && gap <= 120, size + ": " + gap);
+    assert.notEqual(gaps, null, size + " overflows");
+    for (const [where, gap] of Object.entries(gaps)) {
+      assert(gap >= 8 && gap <= 120, size + " " + where + ": " + gap);
+    }
     if (below) {
       // The first row can give up its leading padding. Its text must all be reachable.
-      const words = "#example .msg-center :is(.msg-author, .msg-body, .msg-bubble, .msg-mark)";
-      assert.deepEqual(await missed(read, ["#copy-ai", "#ime", words]), [], size);
+      assert.deepEqual(await missed(read, ["#copy-ai", "#ime", "#example-mark", "#invite", words]), [], size);
+    }
+    await read('document.querySelector("#use-tabs button[aria-selected=true]").focus()');
+    const order = below ? ["copy-ai", "ime", "invite"] : ["invite", "copy-ai", "ime"];
+    for (const id of order) {
+      await key("Tab", 9);
+      assert.equal(await read("document.activeElement.id"), id, size);
+    }
+    for (const id of [order[1], order[0]]) {
+      await key("Tab", 9, 8);
+      assert.equal(await read("document.activeElement.id"), id, size);
     }
     assert.deepEqual(await read('sent.filter(c => c.t === "SendMessage" || c.t === "StartChatLinkOnly")'), []);
   }
 });
 
 test("the first example and its controls stay reachable in a short window at double size", async t => {
-  const { open, read, tap, cdp } = await browser(t);
+  const { open, read, tap, cdp, frame } = await browser(t);
   await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   await open(320, "/index.html");
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
-  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 320, mobile: true, deviceScaleFactor: 1 });
+  const resize = (width, height) =>
+    cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 1 });
+  await resize(320, 320);
   await read(`(async () => {
     document.documentElement.style.fontSize = "32px";
     const { mountChat } = await import("/chat.mjs");
@@ -566,6 +585,13 @@ test("the first example and its controls stay reachable in a short window at dou
   const press = "a, button, input, textarea";
   assert.deepEqual(await missed(read, ["#mark", "#hero h1", "#hero p", "#example-mark", "#invite", "#copy-ai", "#ime",
     "#how-ai", "#how-invite", "#site [data-pair]"], "#example :is(.msg-author, .msg-body, .msg-bubble), " + press), []);
+  // Even a wide phone turned sideways needs the whole row at double size.
+  await resize(844, 375);
+  await frame();
+  assert(await read(`document.getElementById("hero").getBoundingClientRect().bottom <=
+    document.getElementById("app").getBoundingClientRect().top`));
+  await resize(320, 320);
+  await frame();
   // The same goes for the app itself, once a finger in its editor has given it the whole page.
   await read('document.getElementById("ime").scrollIntoView({ block: "center" })');
   await tap("#ime", null, null, true);

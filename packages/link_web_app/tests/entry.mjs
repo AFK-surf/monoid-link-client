@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { json } from "node:stream/consumers";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, brotliDecompressSync, constants } from "node:zlib";
 import { browser } from "../site/tests/chrome.mjs";
@@ -702,11 +702,18 @@ test("desktop keeps the tab choice and the control being pressed when the scroll
 
 // The tabs and the sample caption can wrap at different widths. Both
 // the desktop grid and the phone row must keep room for those lines.
-for (const [width, height, size, lang] of [
-  [390, 844, 32, "ja"], [768, 820, 32, "ja"], ...locales.map(lang => [320, 568, 20.8, lang]),
-]) {
-  test(`large text keeps the editor and its actions in place at ${width} in ${lang}`, async t => {
-    const { cdp, read, frame, mount, ready, navigation, open, type } = await holdHome(t);
+describe("Large text on the first screen", { concurrency: 3 }, () => {
+  for (const [width, height, size, lang] of [
+    [390, 844, 32, "ja"], [768, 820, 32, "ja"], ...locales.map(lang => [320, 568, 20.8, lang]),
+    [360, 360, 20.8, "ko"], [390, 400, 20.8, "ja"], [568, 320, 20.8, "en"],
+    [844, 390, 20.8, "en"], [1366, 600, 20.8, "zh"],
+  ]) {
+    test(`large text keeps the editor and its actions in place at ${width}x${height} in ${lang}`,
+      t => check(t, width, height, size, lang));
+  }
+
+  async function check(t, width, height, size, lang) {
+    const { cdp, read, frame, mount, ready, navigation, open, type, tap } = await holdHome(t);
     await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: shellWords[lang].htmlLang });
     await open(width, "/blank");
     const mobile = width < 768;
@@ -731,21 +738,29 @@ for (const [width, height, size, lang] of [
     assert.equal(await read('getComputedStyle(document.documentElement).fontSize'), size + "px");
     assert.equal(await read('document.querySelector("#hero h1").textContent'), siteWords(lang).title);
     assert(before.every(r => r.top >= 0 && r.bottom <= height), JSON.stringify(before));
+    assert(await read('document.getElementById("use-tabs").getBoundingClientRect().bottom <= innerHeight'));
+    assert(await read(`document.getElementById("invite").getBoundingClientRect().left -
+      document.getElementById("example-mark").getBoundingClientRect().right >= 8`));
     // Keep the title in view. The editor may have the keyboard without
     // dragging the whole page down to the end of the card.
     const top = 'document.querySelector("#hero h1").getBoundingClientRect().top';
     const y = await read(top);
     assert(y >= 0 && y < height, "the heading is in the first screen at " + y);
-    await mount();
-    assert.deepEqual(await read(boxes), before);
-    assert.equal(await read(top), y);
-    await ready();
-    assert.deepEqual(await read(boxes), before);
-    assert.equal(await read(top), y);
+    // Keep the mouse down while the example and its controls come to life.
+    await tap("#ime", async () => {
+      await mount();
+      assert.deepEqual(await read(boxes), before);
+      assert.equal(await read(top), y);
+      await read('document.getElementById("use-1").click()');
+      await ready();
+      assert.equal(await read('document.getElementById("use-1").ariaSelected'), "true");
+      assert.deepEqual(await read(boxes), before);
+      assert.equal(await read(top), y);
+    });
+    assert.equal(await read("document.activeElement.id"), "ime");
     // With no animation each tab renders the final turns straight away.
-    for (const i of [1, 2, 3, 0]) {
-      await read(`document.getElementById("use-tabs").children[${i}].click()`);
-      await frame();
+    for (const i of [0, 1, 2, 3, 0]) {
+      await frame(`document.getElementById("use-tabs").children[${i}].click()`);
       assert.deepEqual(await read(boxes), before);
     }
     // Send appears on a computer only when there is a draft.
@@ -757,14 +772,30 @@ for (const [width, height, size, lang] of [
       return !e.contains(document.elementFromPoint(x + width / 2, y + height / 2));
     }).map(e => e.id)`;
     assert.deepEqual(await read(hits), []);
-    if (width === 320) {
-      await read('document.documentElement.style.fontSize = "200%"');
-      await frame();
-      await read('document.getElementById("ime").scrollIntoView({ block: "end", behavior: "instant" })');
+    if (size < 32) {
+      await frame('document.documentElement.style.fontSize = "200%"');
+      await scrollToInvite(height);
+      if (width === 390) {
+        // A second line in either the Japanese hint or Invite can push
+        // the first action off the top of a split window.
+        for (const [w, h] of [[368, 410], [375, 375]]) {
+          await cdp("Emulation.setDeviceMetricsOverride", { width: w, height: h, mobile, deviceScaleFactor: 3 });
+          await frame();
+          await scrollToInvite(h);
+        }
+      }
+    }
+
+    async function scrollToInvite(limit) {
+      // Invite is the last action in the card on a short screen.
+      await read('document.getElementById("invite").scrollIntoView({ block: "end", behavior: "instant" })');
+      const bar = await read('document.getElementById("site-bar").getBoundingClientRect().bottom');
+      const visible = await read(boxes);
+      assert(visible.every(r => r.top >= Math.max(0, bar) - .5 && r.bottom <= limit + .5), JSON.stringify(visible));
       assert.deepEqual(await read(hits), []);
     }
-  });
-}
+  }
+});
 
 test("a phone click without a pointer type goes straight to the full editor before mount", async t => {
   const { cdp, open, read, type, mount, ready } = await holdHome(t);
