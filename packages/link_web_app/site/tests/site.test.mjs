@@ -435,6 +435,28 @@ test("the example follows the page breakpoint, including a narrow desktop with a
   }
 });
 
+test("the names of the example stand beside its controls until the text is large", async t => {
+  const { cdp, mount, read, run, frame } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
+  const beside = () => read(`(() => {
+    const [names, invite] = ["#chat-heading", "#invite"].map(q => document.querySelector(q).getBoundingClientRect());
+    return Math.abs(names.top + names.height / 2 - invite.top - invite.height / 2) < 4;
+  })()`);
+  for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
+    await mount({ home: true, width: 1280, lang, assets });
+    await run("chat.empty(); chat.ready()");
+    for (const width of [768, 1100, 1280]) {
+      await cdp("Emulation.setDeviceMetricsOverride", { width, height: 900, mobile: false, deviceScaleFactor: 1 });
+      await frame();
+      assert(await beside(), `${lang} at ${width}`);
+    }
+    await run('document.documentElement.style.fontSize = "200%"');
+    await frame();
+    assert(!await beside(), lang + " at double size");
+    await run('document.documentElement.style.fontSize = ""');
+  }
+});
+
 test("the last two turns can grow the example without leaving space on a later visit", async t => {
   const { cdp, mount, read, run, frame } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
