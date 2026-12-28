@@ -1,6 +1,6 @@
 // What the devices of one person tell each other, so that each of them can do what any of them can: what it is called, which
-// links into their chats there are, and which AIs are waited for. The server keeps one record of it for each person, and cannot
-// read it (`link_core::OwnStateRecord`).
+// links into their chats there are, which AIs are waited for, and how far they saw their chats. The server keeps one record of
+// it for each person, and cannot read it (`link_core::OwnStateRecord`).
 //
 // Each device has a place in it that it alone writes, and signs: the others pass that on as it is. It counts what it says there,
 // and has that kept before anybody is told. Whoever reads a record puts it together with what they have, and in each place the
@@ -31,9 +31,11 @@ pub struct OwnPlace {
 }
 
 /// The names of all that a device says here.
-let place_names : ImmArray[String] = ["group", "name", "phone", "named", "links", "ais"]
+let place_names : ImmArray[String] = ["group", "name", "phone", "named", "links", "ais", "seen"]
 /// How many AIs a device tells the others of at most: the last ones. (Of links the server lets a person have 20.)
 let own_ais_most : Int = 40
+/// Of how many chats it tells them at most how far they were seen: of those where something was said last.
+let own_seen_most : Int = 100
 
 fn place_in(j : json::Json) -> Option[OwnPlace] {
   let (device_id, words) = (j.get_str("id").unwrap_or(""), j.get_str("body").unwrap_or(""))
@@ -189,9 +191,45 @@ fn links_to_tell(st : WebState, places : Array[OwnPlace], before : Array[ToldLin
   out
 }
 
+/// How far the chat `ch` was seen, by what a device `said`.
+fn seen_in(said : json::Json, ch : StoredChannel) -> Option[UpTo] {
+  let to = said.get("seen")?.get_array(name_in_seen(ch))?
+  if to.length() < 2 { return None }
+  Some(UpTo::{ seq: to[0].as_i64().unwrap_or(0L), epoch: to[1].as_i64().unwrap_or(0L) })
+}
+
+/// The end of its id, which is random: there are many of them.
+fn name_in_seen(ch : StoredChannel) -> String {
+  let n = ch.channel_id.length()
+  ch.channel_id.slice(if n > 12 { n - 12 } else { 0 }, n).to_string()
+}
+
+/// How far they saw their chats, for this device to tell the others: `most` of them, those where something was said last. Where
+/// another one says as much already, what this one said of it before stands, so that none of them answers what it heard.
+fn seen_to_tell(st : WebState, places : Array[OwnPlace], before : json::Json, most : Int) -> Option[json::Json] {
+  let picked : Map[String, Bool] = Map::new()
+  let pick = fn(cid : String) -> Unit { if picked.length() < most { picked.set(cid, true) } }
+  for i in 0..<st.messages.length() { pick(st.messages[st.messages.length() - 1 - i].channel_id) }
+  for i in 0..<st.channels.length() { pick(st.channels[st.channels.length() - 1 - i].channel_id) }
+  let out : Array[(String, json::Json)] = []
+  for ch in st.channels {
+    if picked.get(ch.channel_id) is None { continue }
+    let mut to = Some(ch.news.seen)
+    for p in places {
+      if p.device_id != st.device_id && seen_in(p.said, ch) is Some(theirs) && theirs.covers(ch.news.seen) { to = seen_in(before, ch) }
+    }
+    match to {
+      Some(to) if to.seq > 0L || to.epoch > 0L => out.push((name_in_seen(ch), json::Json::arr([json::Json::int(to.seq), json::Json::int(to.epoch)])))
+      _ => ()
+    }
+  }
+  if out.length() == 0 { None } else { Some(json::Json::obj(out)) }
+}
+
 /// What the device that `st` is kept on has to say by now, `places` being what was said up to here, and whether that is news: then
 /// it is still to be signed. It goes by `name`, where that is known yet. `named_ms`: they gave themselves another name here then,
-/// which the server has. `part`: as long as it may be (`own_part`).
+/// which the server has. `part`: as long as it may be (`own_part`). `seen`: also how far they saw their chats by now (`tell_seen`).
+/// Else what it said of that before stands.
 pub fn own_place(
   st : WebState,
   places : Array[OwnPlace],
@@ -201,6 +239,7 @@ pub fn own_place(
   now_ms : Int64,
   part : Int,
   named_ms~ : Int64 = 0L,
+  seen~ : Bool = false,
 ) -> (OwnPlace, Bool) {
   let mut before = OwnPlace::{ device_id: st.device_id, n: 0L, words: "", sig: "", said: json::Json::null() }
   for p in places { if p.device_id == st.device_id { before = p } }
@@ -217,21 +256,29 @@ pub fn own_place(
   }
   while ais.length() > own_ais_most { let _ = ais.remove(0) }
   let known = name != ""
+  let mut seen_most = own_seen_most
   let say = fn() -> OwnPlace {
-    let said = with_rest([
+    let all = [
       ("group", json::Json::str(st.group)),
       ("name", json::Json::str(if known { name } else { before.said.get_str("name").unwrap_or("") })),
       ("phone", json::Json::bool(if known { phone } else { before.said.get_bool("phone").unwrap_or(false) })),
       ("named", json::Json::int(if named_ms > 0L { named_ms } else { json_get_i64_any(before.said, "named") })),
       ("links", json::Json::arr(links)),
       ("ais", json::Json::arr(ais)),
-    ], rest_of(before.said, place_names))
+    ]
+    let far = if seen { seen_to_tell(st, places, before.said, seen_most) } else if seen_most > 0 { before.said.get("seen") } else { None }
+    if far is Some(far) { all.push(("seen", far)) }
+    let said = with_rest(all, rest_of(before.said, place_names))
     // (as long as it is once it is signed)
     OwnPlace::{ device_id: st.device_id, n: before.n + 1L, words: json_str(said), sig: b64u(zeros(64)), said }
   }
   let mut now = say()
-  while now.takes() > part && (ais.length() > 0 || links.length() > 0) {
-    let _ = if ais.length() > 0 { ais.remove(0) } else { links.remove(0) }
+  while now.takes() > part && (seen_most > 0 || ais.length() > 0 || links.length() > 0) {
+    if seen_most > 0 {
+      seen_most = if seen { seen_most / 2 } else { 0 }
+    } else {
+      let _ = if ais.length() > 0 { ais.remove(0) } else { links.remove(0) }
+    }
     now = say()
   }
   if now.words == before.words || before.n >= link_core::own_place_count_most { (before, false) } else { (now, true) }
@@ -259,7 +306,11 @@ pub struct Taken {
   pub mut named : Bool
   /// The chats that have another link by now, or another AI to wait for.
   pub chats : Array[String]
+  /// Those they saw more of there than here.
+  pub seen : Array[String]
 }
+
+fn Taken::nothing() -> Taken { Taken::{ any: false, named: false, chats: [], seen: [] } }
 
 fn Taken::of(self : Taken, cid : String) -> Unit {
   self.any = true
@@ -276,7 +327,7 @@ pub fn take_places(
   now_ms : Int64,
   only~ : String = "",
 ) -> Taken {
-  let t = Taken::{ any: false, named: false, chats: [] }
+  let t = Taken::nothing()
   let others : Array[OwnPlace] = []
   for p in places { if p.device_id != st.device_id && is_device_active_on_chain(chain, p.device_id) { others.push(p) } }
   if only == "" { take_names(st, others, t) }
@@ -285,6 +336,12 @@ pub fn take_places(
       if (only == "" || only == one.chat) && take_link(st, one, list_of, now_ms) { t.of(one.chat) }
     }
     take_ais(st, p, list_of, now_ms, only, t)
+    for ch in st.channels {
+      if (only == "" || only == ch.channel_id) && seen_in(p.said, ch) is Some(to) && ch.is_seen(to) {
+        t.any = true
+        if !t.seen.contains(ch.channel_id) { t.seen.push(ch.channel_id) }
+      }
+    }
   }
   t
 }
@@ -454,8 +511,9 @@ pub fn own_step(
   body : String,
   random : (Int) -> Result[Bytes, String],
   named_ms~ : Int64 = 0L,
+  seen~ : Bool = false,
 ) -> (OwnNext, Taken) {
-  let nothing = Taken::{ any: false, named: false, chats: [] }
+  let nothing = Taken::nothing()
   let (seq, sig, theirs) = match own_told(st, chain, status, body) {
     OwnTold::Says(seq, sig, places) => (seq, sig, places)
     OwnTold::Longer => return (OwnNext::ChainFirst, nothing)
@@ -466,7 +524,7 @@ pub fn own_step(
   let places = put_together(before, theirs, chain)
   let t = take_places(st, places, chain, list_of, now_ms)
   t.named = named_last(places, st.device_id) > named_last(before, st.device_id)
-  let (mine, news) = own_place(st, places, name, phone, list_of, now_ms, own_part(chain), named_ms~)
+  let (mine, news) = own_place(st, places, name, phone, list_of, now_ms, own_part(chain), named_ms~, seen~)
   if news {
     match mine.signed(st, chain) {
       Ok(p) => take_place(places, p)
@@ -513,7 +571,9 @@ fn own_heard(r : WebRuntime, status : Int, body : String, tries : Int) -> Unit {
   // (one of theirs may be about to be put out by now)
   let chain = match tells_own(r) { Some(c) => c; None => return own_over(r, false) }
   let list_of = fn(cid : String) -> Option[link_core::RosterState] { find_verified_roster(r, cid) }
-  let (next, t) = own_step(r.state, chain, r.page.device_name, r.page.on_phone, list_of, r.page.now(), status, body, r.page.randoms(), named_ms=r.own_named_ms)
+  let (next, t) = own_step(r.state, chain, r.page.device_name, r.page.on_phone, list_of, r.page.now(), status, body, r.page.randoms(), named_ms=r.own_named_ms, seen=r.seen_goes)
+  // (it is kept with what this device says, if it was said at all)
+  if next is OwnNext::Done || next is OwnNext::Write(_, _) { r.seen_goes = false }
   // (all that this device has to say was looked at just now)
   r.own_mark = own_mark_of(r)
   own_taken(r, t)
@@ -572,6 +632,7 @@ fn own_taken(r : WebRuntime, t : Taken) -> Unit {
       if t.chats.contains(g.0) { (r.emit)(link_ui::Ev::GivenBefore(g.0, g.1, g.2, g.3)) }
     }
     for cid in t.chats { check_pending_redeems(r, cid) }
+    for cid in t.seen { if r.state.find_channel(cid) is Some(ch) { tell_unseen(r, ch) } }
   }
   if t.named { read_my_name(r) }
 }
