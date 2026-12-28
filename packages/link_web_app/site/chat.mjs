@@ -1,7 +1,8 @@
 import { mountMessages, sending, showAgentName, speechBubble } from "./messages.mjs";
 import { mountSite } from "./site.mjs";
+import { siteWords } from "./site-words.mjs";
 import { chatWords } from "./chat-words.mjs";
-import { appLinks } from "./app-link.mjs";
+import { siteControls } from "./first.mjs";
 import { trackClicks } from "./confirmation.mjs";
 import { canFold, ended, listText, liveLinks, named, peerName, placeMessage, putMessage, room, roomName, setStatus, updateUnsent, waiting, writable } from "./rooms.mjs";
 
@@ -37,11 +38,13 @@ function invitation(text) {
 }
 
 export function mountChat({ root, composer, lang, send, loadPair, copy: writeClipboard, armClipboardPromise, cancelCopies,
-  assets = {}, site, startOnSite = !!site, joining = false, safari = false, privateComposer = false }) {
+  assets = {}, site, first, startOnSite = !!site, joining = false, safari = false, privateComposer = false }) {
   // The shipped editor only writes shared drafts. A private message from
   // another device keeps its own audience, including when retried.
   const canChooseAudience = typeof __LINK_LANG__ !== "string" && privateComposer;
-  const w = chatWords(lang, canChooseAudience);
+  // The head script already has the words on the first screen. The
+  // language module only carries what is still missing.
+  const w = { ...first?.words, ...chatWords(lang, canChooseAudience) };
   const byId = id => root.querySelector("#" + id);
   const mobile = matchMedia("(max-width: 767px)");
   const phone = matchMedia("(pointer: coarse)").matches;
@@ -65,6 +68,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   };
   state.current = state.fresh;
   state.opened = composer.hasAttribute("data-touched");
+  state.composing = composer.hasAttribute("data-composing");
+  composer.removeAttribute("data-composing");
   const pairStart = byId("pair-start");
   pairStart.textContent = phone ? w.fromComputer : w.fromPhone;
   pairStart.onclick = startPair;
@@ -584,7 +589,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   const marks = [byId("brand"), byId("list-brand")];
-  const download = appLinks(assets.app, lang, w);
+  const actions = typeof __LINK_LANG__ === "string" ? first : siteControls(assets.app, siteWords(lang), w);
+  const { download } = actions;
   download?.(byId("list-app"));
   for (const mark of marks) {
     const img = mark.firstElementChild;
@@ -593,7 +599,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   // This is the same editor in both sizes. Remember the old room only for
   // an explicit trip to the site, never when recovering a chat at launch.
-  const page = site && mountSite({ site, root, mobile, w, lang, download, back: leaveSite,
+  const page = site && mountSite({ site, root, mobile, w, lang, actions, back: leaveSite,
     pair: () => startPair({ currentTarget: pairStart }), privacy: showPrivacy,
     profile: () => profile(), start: fromWindow });
   let front = false, returnTo = null;
@@ -637,7 +643,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function closeSite() {
     front = false;
     returnTo = null;
-    root.classList.remove("front");
+    root.classList.remove("front", "reserve");
     page?.show(false);
   }
   function fromWindow(forAI, card) {
@@ -702,6 +708,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     front = !!atHome();
     if (!front) returnTo = null;
     root.classList.toggle("front", front);
+    if (front || state.mode !== "starting" || state.opened || state.joining || state.enter) root.classList.remove("reserve");
     sample.hidden = !front && !start;
     pane.hidden = start || front;
     byId("example").hidden = byId("example-mark").hidden = !front;
@@ -2394,12 +2401,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   composer.oninput = input;
   composer.addEventListener("pointerdown", e => {
-    if (!front && state.mode === "starting" && (e.pointerType === "touch" || e.pointerType === "pen")) state.opened = true;
+    if (!front && !root.classList.contains("reserve") && state.mode === "starting" &&
+        (e.pointerType === "touch" || e.pointerType === "pen")) state.opened = true;
   });
   // The keyboard would leave the window no room between the site and itself.
   // So the app takes the whole page as a finger goes into its editor.
   composer.addEventListener("click", e => {
-    if (!front || e.pointerType === "mouse" || (!e.pointerType && !phone)) return;
+    if ((!front && !root.classList.contains("reserve")) || e.pointerType === "mouse" || (!e.pointerType && !phone)) return;
     state.opened = true;
     paint();
   });
@@ -2486,8 +2494,11 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }, true);
   }
   mobile.onchange = wide.onchange = draw;
-  draw();
-  if (!joining && invitation(composer.value.trim())) {
+  // If the first paint already has the site, storage has positively
+  // reported no chat database. Mount its actions in the same turn.
+  if (startOnSite && root.classList.contains("front")) empty();
+  else draw();
+  if (!joining && !state.composing && invitation(composer.value.trim())) {
     const text = composer.value.trim();
     composer.value = "";
     input(true);

@@ -7,7 +7,7 @@ import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
 // These constants are supplied by build-dist for the selected language only.
-export function mount(consumeLink, pendingHash, request, assets, pairRequest, download, phone, safari, back = null) {
+export function mount(consumeLink, pendingHash, request, assets, pairRequest, download, phone, safari, back = null, first) {
   const shellLang = __LINK_LANG__;
   const copies = clipboard(__LINK_SHELL__.clipboard);
   const get = id => document.getElementById(id);
@@ -419,7 +419,7 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
   try {
     waiting();
     chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets,
-      loadPair: assets.pairCore ? loadPair : null, joining, site: get("site"), startOnSite });
+      loadPair: assets.pairCore ? loadPair : null, joining, site: get("site"), startOnSite, first });
     performance.mark("composer-mounted");
     session = openSession({
       post, onTaken, onFailure,

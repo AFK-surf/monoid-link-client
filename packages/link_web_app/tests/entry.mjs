@@ -13,6 +13,7 @@ import worker from "../worker/src/index.ts";
 import { appCode } from "../download-page.mjs";
 import { locales } from "../site/locale.mjs";
 import { pairWords } from "../site/pair-words.mjs";
+import { siteWords } from "../site/site-words.mjs";
 import { chatWords } from "../site/chat-words.mjs";
 import { downloadWords } from "../site/download-words.mjs";
 import { shellWords } from "../site/shell-words.mjs";
@@ -389,13 +390,27 @@ test("retrying a damaged QR encoder loads a new copy for the current code", { ti
   assert.equal(attempts, 3);
 });
 
+// Link rules for the HTML files served by the assets binding.
+const hints = new Map([...file("_headers").toString().matchAll(/^(\/\S*)\n  Link: (.+)$/gm)]
+  .map(([, path, links]) => [path, links]));
+
+test("the first response preloads just the synchronous script", () => {
+  const html = file("index.html").toString();
+  const script = asset(html, "wipe-hash.js");
+  for (const route of ["/", "/join", "/pair", "/index.html.br", "/join.html.br", "/pair.html.br"]) {
+    assert.equal(hints.get(route), `<${script}>; rel=preload; as=script`);
+  }
+});
+
 // Only serve compressed files in this release. The Worker negotiates the
 // encoding and applies the same headers as on a published page.
 async function serveRelease({ url, headers }, res, files) {
   const ASSETS = {
     fetch(request) {
       const path = new URL(request.url).pathname;
-      if (path.endsWith(".br") && files.has(path.slice(0, -3))) return new Response(file(path));
+      if (path.endsWith(".br") && files.has(path.slice(0, -3))) {
+        return new Response(file(path), { headers: hints.has(path) ? { Link: hints.get(path) } : {} });
+      }
       // (the pages that are small enough to go as they are)
       if (path.startsWith("/app/") && files.has(path)) return new Response(file(path));
       return new Response(null, { status: 404 });
@@ -486,6 +501,17 @@ async function watchSite(cdp) {
           uncovered.push(r.target.id);
       }
     }).observe(document, { subtree: true, attributeOldValue: true, attributeFilter: ["hidden"] });
+    // The hidden header can still reserve space. Also check what
+    // a stylesheet could reveal without changing a hidden attribute.
+    requestAnimationFrame(function check() {
+      for (const id of ["site-bar", "hero", "site"]) {
+        if (document.getElementById(id)?.checkVisibility({ visibilityProperty: true })) {
+          uncovered.push(id);
+          return;
+        }
+      }
+      requestAnimationFrame(check);
+    });
   ` });
 }
 
@@ -502,14 +528,515 @@ async function chatReady(read, frame) {
   await frame();
 }
 
-test("the first tap stays in the editor when the buttons arrive under the finger", { timeout: 30000 }, async t => {
+// Hold both downloads independently. Loading the editor, opening its store
+// and making a chat usable are three different moments on a slow phone.
+async function holdHome(t) {
+  const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+  const script = Promise.withResolvers(), core = Promise.withResolvers();
+  const page = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url === "/store.mjs") {
+      return res.writeHead(200, { "Content-Type": "text/javascript" })
+        .end(readFileSync(new URL("../web/store_core.mjs", import.meta.url)));
+    }
+    if (req.url.startsWith("/api/")) return res.writeHead(503).end();
+    if (/\/boot-.*\.mjs$/.test(req.url)) await script.promise;
+    if (req.url.endsWith("/link_web_app.wasm")) await core.promise;
+    return serveRelease(req, res, files);
+  });
+  t.after(() => { script.resolve(); core.resolve(); });
+  async function mount() {
+    script.resolve();
+    await page.read(`new Promise(resolve => {
+      function check() {
+        if (performance.getEntriesByName("composer-mounted").length) resolve();
+        else requestAnimationFrame(check);
+      }
+      check();
+    })`);
+    await page.frame();
+  }
+  async function ready() {
+    core.resolve();
+    await chatReady(page.read, page.frame);
+  }
+  return { ...page, mount, ready };
+}
+
+for (const lang of locales) {
+  test("the very first frame speaks " + lang + " and the tabs stay under a finger as the chat loads", async t => {
+    const { cdp, open, read, tap, mount, ready } = await holdHome(t);
+    const copy = siteWords(lang), language = shellWords[lang].htmlLang;
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: language });
+    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+      // An immediate, definite answer even on a busy test machine.
+      indexedDB.databases = async () => [{ name: "unrelated", version: 1 }];
+      window.first = [];
+      const observer = new MutationObserver(() => {
+        const heading = document.querySelector("#hero h1");
+        if (!heading) return;
+        observer.disconnect();
+        heading.setAttribute("elementtiming", "headline");
+      });
+      observer.observe(document, { subtree: true, childList: true });
+      new PerformanceObserver(list => {
+        for (const e of list.getEntries()) if (e.identifier === "headline") first.push(e.renderTime);
+      }).observe({ type: "element", buffered: true });
+    ` });
+    await open(lang === "ja" ? 320 : 390, "/", 3);
+    const words = `[document.documentElement.lang, ...[...document.querySelectorAll("#hero h1, #hero p, #use-tabs button")]
+      .map(e => e.checkVisibility() && e.textContent)]`;
+    assert.deepEqual(await read(words), [language, copy.title, copy.lead, ...copy.tabs]);
+    assert.equal(await read('performance.getEntriesByName("composer-mounted").length'), 0);
+    const positions = `[...document.querySelectorAll("#mark, #site-app, #use-tabs button, #invite, #copy-ai, #ime, #send")]
+      .map(n => [n.id, n.getBoundingClientRect().toJSON()])`;
+    const initial = await read(positions);
+    assert.equal(await read('document.getElementById("site-app").checkVisibility()'), !!android);
+    await tap("#use-tabs button:last-child", async () => {
+      await mount();
+      assert.deepEqual(await read(positions), initial);
+      await ready();
+      assert.deepEqual(await read(positions), initial);
+      assert.deepEqual(await read(words), [language, copy.title, copy.lead, ...copy.tabs]);
+      assert.deepEqual(await read("first"), [await read('performance.getEntriesByName("first-contentful-paint")[0].startTime')]);
+    }, undefined, true);
+    assert.equal(await read('document.querySelector("#use-tabs button:last-child").ariaSelected'), "true");
+  });
+}
+
+test("an invitation pasted after first paint takes the whole screen when the script arrives", async t => {
+  const { cdp, open, read, mount } = await holdHome(t);
+  const { s } = JSON.parse(readFileSync(new URL("../../../vectors/protocol_vectors.json", import.meta.url))).join_link;
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
+  await open(390, "/");
+  await read(`new Promise(resolve => {
+    function check() {
+      if (!document.getElementById("hero").hidden) resolve();
+      else requestAnimationFrame(check);
+    }
+    check();
+  })`);
+  assert.equal(await read('document.getElementById("site-bar").hidden'), false);
+  await read("location.hash = " + JSON.stringify(s));
+  await mount();
+  assert.deepEqual(await read(`[location.hash, document.getElementById("app").inert,
+    ...["site-bar", "hero", "site"].map(id => document.getElementById(id).hidden)]`), ["", true, true, true, true]);
+});
+
+test("the first screen fits its tabs as soon as the CSS arrives, before the rest of the HTML", async t => {
   const html = file("index.html").toString();
   const files = new Set(assets(html));
+  const split = html.indexOf('<div id="site"');
+  assert(split > html.indexOf('</main>'));
+  const sheet = Promise.withResolvers(), rest = Promise.withResolvers();
+  const { open, read, cdp, tap, frame, navigation } = await browser(t, async (req, res) => {
+    if (req.url.endsWith("/boot.css")) await sheet.promise;
+    if (files.has(req.url)) return serveRelease(req, res, files);
+    if (req.url === "/blank") return res.writeHead(200).end("<!doctype html>");
+    if (req.url !== "/") return res.writeHead(404).end();
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.write(html.slice(0, split));
+    await rest.promise;
+    res.end(html.slice(split));
+  });
+  await open(1280, "/blank");
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
+  try {
+    const moved = navigation("Page.frameNavigated");
+    await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+    await moved;
+    // Let the language, tabs and empty-store answer precede the sheet.
+    // A measurement of the unstyled buttons must not survive the first paint.
+    await read(`new Promise(resolve => {
+      const observer = new MutationObserver(check);
+      observer.observe(document, { subtree: true, childList: true, attributes: true });
+      function check() {
+        if (!document.querySelector("#app.front")) return;
+        observer.disconnect();
+        resolve();
+      }
+      check();
+    })`);
+    assert.equal(await read("document.styleSheets.length"), 0);
+    sheet.resolve();
+    await read(`new Promise(resolve => {
+      const link = document.querySelector("link[rel=stylesheet]");
+      if (link.sheet) resolve();
+      else link.addEventListener("load", () => resolve(), { once: true });
+    })`);
+    await frame();
+    assert(await read(`(() => {
+      const tabs = document.getElementById("use-tabs"), tab = tabs.querySelector("[aria-selected=true]");
+      const indicator = getComputedStyle(tabs, "::before");
+      return indicator.translate === tab.offsetLeft + "px" && indicator.width === tab.offsetWidth + "px";
+    })()`));
+    assert.deepEqual(await read('[document.readyState, document.querySelector("#hero h1").checkVisibility()]'),
+      ["loading", true]);
+    await tap("#how-link");
+  } finally { sheet.resolve(); rest.resolve(); }
+  await chatReady(read, frame);
+  assert.equal(await read("document.activeElement.id"), "how");
+});
+
+test("desktop keeps the tab choice and the control being pressed when the scrollbar arrives", async t => {
+  const { cdp, open, read, tap, mount, ready } = await holdHome(t);
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
+  await open(1280, "/", 2);
+  await tap("#use-1");
+  await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "End" });
+  await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "End" });
+  assert.equal(await read("document.activeElement.id"), "use-3");
+  const controls = `[...document.querySelectorAll("#mark, #how-link, #site-app, #ime, #invite, #copy-ai, #send, #use-tabs button")]
+    .map(n => [n.id, n.getBoundingClientRect().toJSON()])`;
+  const start = await read(controls);
+  await tap("#how-link", async () => {
+    await mount();
+    assert.deepEqual(await read(controls), start);
+    await ready();
+    assert.deepEqual(await read(controls), start);
+    assert.equal(await read('document.querySelector("#use-3").ariaSelected'), "true");
+  });
+  assert.equal(await read("document.activeElement.id"), "how");
+});
+
+// The tabs and the sample caption can wrap at different widths. Both
+// the desktop grid and the phone row must keep room for those lines.
+for (const [width, height, size, lang] of [
+  [390, 844, 32, "ja"], [768, 820, 32, "ja"], ...locales.map(lang => [320, 568, 20.8, lang]),
+]) {
+  test(`large text keeps the editor and its actions in place at ${width} in ${lang}`, async t => {
+    const { cdp, read, frame, mount, ready, navigation, open, type } = await holdHome(t);
+    await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: shellWords[lang].htmlLang });
+    await open(width, "/blank");
+    const mobile = width < 768;
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile, deviceScaleFactor: mobile ? 3 : 2 });
+    await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+      indexedDB.databases = async () => [];
+      new MutationObserver((_, observer) => {
+        if (!document.documentElement) return;
+        document.documentElement.style.fontSize = "${size}px";
+        observer.disconnect();
+      }).observe(document, { childList: true });
+    ` });
+    const loaded = navigation("Page.loadEventFired");
+    await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+    await loaded;
+    await frame();
+    const actions = '[...document.querySelectorAll("#invite, #copy-ai, #ime, #send")]';
+    const boxes = actions + ".map(e => e.getBoundingClientRect().toJSON())";
+    const before = await read(boxes);
+    assert.equal(before.length, 4);
+    assert.equal(await read('getComputedStyle(document.documentElement).fontSize'), size + "px");
+    assert.equal(await read('document.querySelector("#hero h1").textContent'), siteWords(lang).title);
+    assert(before.every(r => r.top >= 0 && r.bottom <= height), JSON.stringify(before));
+    // Keep the title in view. The editor may have the keyboard without
+    // dragging the whole page down to the end of the card.
+    const top = 'document.querySelector("#hero h1").getBoundingClientRect().top';
+    const y = await read(top);
+    assert(y >= 0 && y < height, "the heading is in the first screen at " + y);
+    await mount();
+    assert.deepEqual(await read(boxes), before);
+    assert.equal(await read(top), y);
+    await ready();
+    assert.deepEqual(await read(boxes), before);
+    assert.equal(await read(top), y);
+    // With no animation each tab renders the final turns straight away.
+    for (const i of [1, 2, 3, 0]) {
+      await read(`document.getElementById("use-tabs").children[${i}].click()`);
+      await frame();
+      assert.deepEqual(await read(boxes), before);
+    }
+    // Send appears on a computer only when there is a draft.
+    await type("A");
+    assert.equal(await read('document.getElementById("ime").value'), "A");
+    assert.deepEqual(await read(boxes), before);
+    const hits = `${actions}.filter(e => {
+      const { x, y, width, height } = e.getBoundingClientRect();
+      return !e.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    }).map(e => e.id)`;
+    assert.deepEqual(await read(hits), []);
+    if (width === 320) {
+      await read('document.documentElement.style.fontSize = "200%"');
+      await frame();
+      await read('document.getElementById("ime").scrollIntoView({ block: "end", behavior: "instant" })');
+      assert.deepEqual(await read(hits), []);
+    }
+  });
+}
+
+test("a phone click without a pointer type goes straight to the full editor before mount", async t => {
+  const { cdp, open, read, type, mount, ready } = await holdHome(t);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
+  await open(390, "/", 3);
+  assert(await read('document.getElementById("app").classList.contains("front")'));
+  await read(`const editor = document.getElementById("ime");
+    editor.focus();
+    editor.dispatchEvent(new MouseEvent("click", { bubbles: true }))`);
+  const whole = 'document.getElementById("hero").hidden && document.activeElement.id === "ime"';
+  assert(await read(whole));
+  await type("K");
+  await mount();
+  assert(await read(whole));
+  await ready();
+  assert(await read(whole));
+  assert.equal(await read("document.activeElement.value"), "K");
+});
+
+test("pre-edit text begun before the script stays under the input method through the first chat", async t => {
+  const { cdp, open, read, tap, type, mount, ready } = await holdHome(t);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await open(390, "/", 3);
+  await tap("#ime", undefined, undefined, true);
+  await read(`window.field = document.activeElement;
+    window.events = [];
+    for (const type of ["compositionstart", "compositionend"]) field.addEventListener(type, () => events.push(type))`);
+  const edit = text => cdp("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+  const state = `[field === document.getElementById("ime"), field === document.activeElement, field.value,
+    field.selectionStart, field.selectionEnd, document.getElementById("send").disabled, events]`;
+  await edit("ni");
+  const writing = [true, true, "ni", 2, 2, true, ["compositionstart"]];
+  assert.deepEqual(await read(state), writing);
+  await mount();
+  assert.deepEqual(await read(state), writing);
+  await ready();
+  await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", code: "Enter", key: "Enter", windowsVirtualKeyCode: 13 });
+  assert.deepEqual(await read(state), writing);
+  await edit("nihao");
+  await type("你好");
+  assert.deepEqual(await read(state), [true, true, "你好", 2, 2, false, ["compositionstart", "compositionend"]]);
+});
+
+for (const [mode, list] of [
+  ["missing", "undefined"], ["throws", "() => { throw Error() }"], ["rejected", "async () => { throw Error() }"],
+  ["unknown", "async () => [{}]"], ["pending", "() => new Promise(() => {})"],
+  ["late", "() => new Promise(resolve => setTimeout(() => resolve([]), 160))"],
+]) {
+  test("restore decides whether to show the site when listing chat databases fails (" + mode + ")", async t => {
+    const { cdp, open, read, mount, ready } = await holdHome(t);
+    await watchSite(cdp);
+    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = " + list });
+    await open(390);
+    if (mode === "late") await read("new Promise(resolve => setTimeout(resolve, 200))");
+    assert.deepEqual(await read("uncovered"), []);
+    await mount();
+    assert.equal(await read('getComputedStyle(document.getElementById("app")).opacity'), "1");
+    await ready();
+    assert(await read('document.querySelector("#hero h1").checkVisibility()'));
+  });
+}
+
+for (const [mode, list] of [["missing", "undefined"], ["pending", "() => new Promise(() => {})"]]) {
+  test("large text leaves the editor in view while waiting for storage (" + mode + ")", async t => {
+    const { cdp, open, read, frame, mount, ready } = await holdHome(t);
+    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+      indexedDB.databases = ${list};
+      new MutationObserver((_, observer) => {
+        if (!document.documentElement) return;
+        document.documentElement.style.fontSize = "32px";
+        observer.disconnect();
+      }).observe(document, { childList: true });
+    ` });
+    await open(390, "/", 3);
+    await read(`new Promise(resolve => {
+      function check() {
+        if (document.documentElement.classList.contains("checking")) requestAnimationFrame(check);
+        else resolve();
+      }
+      check();
+    })`);
+    await frame();
+    const box = 'document.getElementById("ime").getBoundingClientRect().toJSON()';
+    const before = await read(box);
+    assert(await read('!document.getElementById("hero").checkVisibility({ visibilityProperty: true })'));
+    assert.equal(await read('document.activeElement.id'), "ime");
+    assert(before.top >= 0 && before.bottom <= await read("innerHeight"), JSON.stringify(before));
+    await mount();
+    assert.deepEqual(await read(box), before);
+    await ready();
+    assert.deepEqual(await read(box), before);
+  });
+}
+
+async function holdStorage(cdp, listed) {
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    indexedDB.databases = ${listed ? "async () => []" : "undefined"};
+    const openStore = indexedDB.open.bind(indexedDB);
+    const { promise, resolve } = Promise.withResolvers();
+    window.opened = promise;
+    indexedDB.open = (...args) => {
+      const request = openStore(...args);
+      request.addEventListener("success", event => {
+        event.stopImmediatePropagation();
+        window.release = () => request.onsuccess(event);
+        resolve();
+      }, { once: true });
+      return request;
+    };
+  ` });
+}
+
+// The module can arrive between the database list and the actual open.
+// Check what is visible on each side of that boundary, even if a normal
+// local open would finish within a frame.
+for (const listed of [true, false]) {
+  test("the site and its actions agree while opening storage " + (listed ? "after an empty list" : "without a list"), async t => {
+    const { cdp, open, read, mount, ready } = await holdHome(t);
+    await holdStorage(cdp, listed);
+    await open(390);
+    await mount();
+    await read("opened");
+    const view = `[document.getElementById("hero").checkVisibility({ visibilityProperty: true }),
+      !!document.getElementById("how").offsetWidth, document.documentElement.classList.contains("starting")]`;
+    assert.deepEqual(await read(view), [listed, listed, !listed]);
+    assert.equal(await read('getComputedStyle(document.getElementById("invite")).visibility'), listed ? "visible" : "hidden");
+    await read("release()");
+    await ready();
+    assert.deepEqual(await read(view), [true, true, false]);
+  });
+}
+
+for (const mode of ["saved", "unreadable", "other tab", "cleared"]) {
+  test("a chat database without a marker, " + mode + ", before and after the chat loads", async t => {
+    const { cdp, open, read, frame, mount, ready } = await holdHome(t);
+    await open(390, "/blank");
+    const list = await read(`(async () => {
+      const store = await import("/store.mjs");
+      const db = await store.openStoreDb(indexedDB);
+      await store.claimOwner(db, "sample");
+      const text = JSON.stringify({ v: 3, user_id: "reader", session_token: "offline",
+        session_expires_at_ms: Date.now() + 86400000, channels: [{ channel_id: "a", peer_user_id: "peer",
+          peer_name: "Maya", peer_account_type: "guest" }], messages_kept: 0 });
+      const saved = await store.saveEncryptedState(db, "sample", crypto.subtle, crypto, [[0, { text, count: 0, parts: [] }]]);
+      db.close();
+      if (!saved.ok || localStorage.length) throw Error("expected a stored chat and no marker");
+      if (${mode === "cleared"} && !(await store.clearEncryptedStore(indexedDB)).ok) throw Error("clear");
+      return indexedDB.databases();
+    })()`);
+    assert.equal(list.length, mode === "cleared" ? 0 : 1);
+    if (mode === "other tab") {
+      const { result } = await cdp("Runtime.evaluate", { userGesture: true, awaitPromise: true, expression: `
+        new Promise(resolve => {
+          const tab = window.open("/blank");
+          tab.onload = () => {
+            const request = tab.indexedDB.open(${JSON.stringify(list[0].name)});
+            request.onsuccess = () => { tab.db = request.result; resolve(true); };
+          };
+        })` });
+      assert.equal(result.value, true);
+      await cdp("Page.bringToFront");
+    }
+    await watchSite(cdp);
+    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+      if (location.pathname === "/") {
+        // Keep the real database list, including while a second tab
+        // holds the database open. Only pin the timing of the fast path.
+        if (${mode === "cleared"}) indexedDB.databases = async () => ${JSON.stringify(list)};
+        if (${mode === "unreadable"}) indexedDB.open = () => { throw Error("unreadable"); };
+      }
+    ` });
+    await open(390);
+    if (mode === "cleared") assert(await read('document.querySelector("#hero h1").checkVisibility()'));
+    else assert.deepEqual(await read("uncovered"), []);
+    await mount();
+    if (mode === "unreadable") {
+      await frame();
+      assert(await read('document.getElementById("boot").classList.contains("store-err")'));
+      assert.equal(await read('document.getElementById("app").classList.contains("reserve")'), false);
+    } else await ready();
+    if (mode !== "cleared") assert.deepEqual(await read("uncovered"), []);
+  });
+}
+
+// A tap is aimed at a painted field. A real device can learn that the
+// store is empty between choosing that point and dispatching pointerdown.
+for (const touch of [false, true]) for (const when of [
+  "while listing databases", "after an ordinary restore", "during a failed download",
+]) {
+  const listing = when === "while listing databases", offline = when === "during a failed download";
+  test("the first " + (touch ? "touch" : "click") + " still hits the field " + when, async t => {
+    const { cdp, open, read, type, frame, mount, ready } = await holdHome(t);
+    if (touch) await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    if (offline) {
+      await holdStorage(cdp, false);
+      const core = asset(file("index.html").toString(), "link_web_app.wasm");
+      await cdp("Network.enable");
+      await cdp("Network.setBlockedURLs", { urls: ["*" + core] });
+    } else if (listing) {
+      // Take aim before the list returns, but only after the CSS is
+      // applied. A busy runner may get here after the 100 ms cutoff.
+      await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+        let answer;
+        indexedDB.databases = () => new Promise(resolve => { answer = resolve; });
+        window.aim = new Promise(resolve => addEventListener("load", () => requestAnimationFrame(() => {
+          resolve(document.getElementById("ime").getBoundingClientRect().toJSON());
+          answer([]);
+        }), { once: true }));
+      ` });
+    } else await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = undefined" });
+    await open(390, "/", 3);
+    const field = 'document.getElementById("ime")';
+    const box = field + ".getBoundingClientRect().toJSON()";
+    if (offline) {
+      await mount();
+      await read("opened");
+      await read(`new Promise(resolve => {
+        const check = () => document.getElementById("boot-r").hidden ? requestAnimationFrame(check) : resolve();
+        check();
+      })`);
+    }
+    await frame();
+    await read("window.editor = " + field);
+    const before = await read(listing ? "aim" : box);
+    const point = { x: before.x + before.width / 2, y: before.y + before.height / 2 };
+    await read(`window.press = [];
+      for (const type of ["pointerdown", "click"]) addEventListener(type, e => press.push(e.target.id), true)`);
+    if (offline) await read("release()");
+    else await mount();
+    await read(`new Promise(resolve => {
+      function check() {
+        if (document.documentElement.classList.contains("starting")) requestAnimationFrame(check);
+        else resolve();
+      }
+      check();
+    })`);
+    await frame();
+    assert(await read('document.getElementById("app").classList.contains("front")'));
+    const after = await read(box);
+    if (touch) {
+      await cdp("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+      await cdp("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    } else {
+      for (const type of ["mousePressed", "mouseReleased"]) {
+        await cdp("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+      }
+    }
+    await frame();
+    const draft = offline ? "first draft" : "K";
+    await type(draft);
+    assert.deepEqual(await read("[press, document.activeElement.id, editor.value]"), [["ime", "ime"], "ime", draft]);
+    assert.deepEqual(after, before);
+    if (offline) {
+      await cdp("Network.setBlockedURLs", { urls: [] });
+      await read('window.dispatchEvent(new Event("online"))');
+    }
+    await ready();
+    assert(await read("editor === " + field));
+    assert.equal(await read(field + ".value"), draft);
+  });
+}
+
+test("the first tap stays in the editor when the buttons arrive under the finger", { timeout: 30000 }, async t => {
+  const pages = new Map([["/join", file("join.html").toString()], ["/", file("index.html").toString()]]);
+  const files = new Set(assets(pages.get("/")));
   let cut, rest;
   const { open, read, tap, type, frame, cdp, navigation } = await browser(t, async (req, res) => {
     if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
     if (files.has(req.url)) return serveRelease(req, res, files);
-    if (req.url !== "/") return res.writeHead(404).end();
+    const html = pages.get(req.url);
+    if (!html) return res.writeHead(404).end();
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.write(html.slice(0, cut));
     await rest.promise;
@@ -523,36 +1050,44 @@ test("the first tap stays in the editor when the buttons arrive under the finger
     [390, 844, 16, "ja", '<button id="send"'], [320, 844, 32, "ja", "</footer>"], [320, 320, 32, "zh", "</footer>"],
   ]) {
     await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage });
-    cut = html.indexOf(before);
-    assert(cut > html.indexOf("</textarea>"));
-    rest = Promise.withResolvers();
-    await open(width, "/blank");
-    await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
-    try {
-      const moved = navigation("Page.frameNavigated");
-      await cdp("Page.navigate", { url: await read("location.origin + '/'") });
-      await moved;
-      await read(`new Promise(resolve => {
-        function check() {
-          if (document.getElementById("ime") && [...document.styleSheets].some(s => s.href?.endsWith("/boot.css"))) resolve();
-          else requestAnimationFrame(check);
-        }
-        check();
-      })`);
-      await read(`document.documentElement.style.fontSize = "${size}px"`);
-      const first = await read(rect);
-      await tap("#ime", async () => {
+    let full;
+    for (const [path, html] of pages) {
+      cut = html.indexOf(before);
+      assert(cut > html.indexOf("</textarea>"));
+      rest = Promise.withResolvers();
+      await open(width, "/blank");
+      await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 3 });
+      try {
+        const moved = navigation("Page.frameNavigated");
+        await cdp("Page.navigate", { url: await read("location.origin") + path });
+        await moved;
+        await read(`new Promise(resolve => {
+          function check() {
+            if (document.getElementById("ime") && [...document.styleSheets].some(s => s.href?.endsWith("/boot.css"))) resolve();
+            else requestAnimationFrame(check);
+          }
+          check();
+        })`);
+        await read(`document.documentElement.style.fontSize = "${size}px"`);
+        // With large text the editor in the site can start below the fold.
+        if (path === "/") await frame('document.getElementById("ime").scrollIntoView({ block: "center" });');
+        const first = await read(rect);
+        if (path === "/join") full = first;
+        await tap("#ime", async () => {
+          rest.resolve();
+          await chatReady(read, frame);
+          assert.deepEqual(await read(rect), first);
+        }, undefined, true);
+        // A touch on the site opens the full editor only on release.
+        // Both routes must now match the original full-size field.
+        assert.deepEqual(await read(rect), full);
+        await type("K");
+        assert.equal(await read("document.activeElement.id"), "ime");
+        assert.equal(await read("document.getElementById('ime').value"), "K");
+        assert.deepEqual(await read(rect), full);
+      } finally {
         rest.resolve();
-        await chatReady(read, frame);
-        // The hint can grow upwards, but the field stays above the same button.
-        assert.equal((await read(rect)).bottom, first.bottom);
-      }, undefined, true);
-      await type("K");
-      assert.equal(await read("document.activeElement.id"), "ime");
-      assert.equal(await read("document.getElementById('ime').value"), "K");
-      assert.deepEqual(await read(rect), first);
-    } finally {
-      rest.resolve();
+      }
     }
   }
 });
@@ -617,8 +1152,10 @@ for (const [page, route, width, retry] of [
       assert(requests.includes(core));
       assert.equal(await read('performance.getEntriesByName("chat-ready").length'), 0);
       // Only a known empty device can see How while the core is on its way.
-      assert.equal(await read("!!document.getElementById('how')?.offsetWidth"),
-        route === "/" && !await read('document.documentElement.classList.contains("starting")'));
+      // Take one snapshot. Storage can finish between two round trips.
+      const [how, starting] = await read(`[!!document.getElementById("how")?.offsetWidth,
+        document.documentElement.classList.contains("starting")]`);
+      assert.equal(how, route === "/" && !starting);
     } finally {
       hold.resolve();
     }
