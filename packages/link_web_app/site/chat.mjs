@@ -1976,7 +1976,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     returnTo = null;
     state.current = state.fresh = room();
     state.fresh.firstVisit = !removed && !!page;
-    state.name = state.up = state.readyRoom = "";
+    // Drawing the empty page tells the core that the chat it was told of
+    // is not open any more. It may still be there, in the list.
+    state.name = state.readyRoom = "";
     state.ws = undefined;
     state.doubts.clear();
     state.activity.clear();

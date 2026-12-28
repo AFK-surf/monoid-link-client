@@ -67,15 +67,20 @@ pub fn App::leave(self : App) -> Unit { let _ = self.heard.send(Heard::Leave) }
 /// Runs it, on this thread, till it is told to leave. `show` is told all that is to be seen, first of all whether what is kept
 /// here can be opened (`Ev::Opens`). Each time it is told all there is to say of what happened: the screens put it up at once, and
 /// are never drawn with half of it. `aside` is told the rest. Both are called on this thread, and must not wait for it.
-pub fn App::run(self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit) -> End {
+/// `up`: of which chats something is up outside as this begins, that was put up before, each with its mark (`ChatNews.mark`).
+pub fn App::run(
+  self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit, up~ : ImmArray[(String, String)] = [],
+) -> End {
   if self.runs.fetch_add(1) != 0 { return End::RanBefore }
-  let end = self.runs_at(w, place, show, aside)
+  let end = self.runs_at(w, place, show, aside, up)
   // (nobody hears it any more)
   self.heard.close()
   end
 }
 
-fn App::runs_at(self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit) -> End {
+fn App::runs_at(
+  self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit, up : ImmArray[(String, String)],
+) -> End {
   let place = match server_of(place.server) { Ok(server) => Place::{ ..place, server: server }; Err(why) => return End::NoPlace(why) }
   let lock = match lock_dir(w, place.dir) {
     Ok(Some(f)) => f
@@ -87,6 +92,7 @@ fn App::runs_at(self : App, w : World, place : Place, show : (ImmArray[link_mode
     let jobs : Channel[StoreJob] = Channel::new(0)
     let _ = spawn(s, fn() -> Unit { keep_files(w, heard, dir, keys, jobs) })
     let core = Core::new(w, place, heard, jobs, show, aside)
+    for one in up { core.up.set(one.0, one.1) }
     core.goes_on(s)
     core.ends()
     jobs.close()
@@ -143,6 +149,8 @@ struct Core {
   /// What is to be seen, and was not shown yet.
   said : Array[link_model::Ev]
   aside : (Aside) -> Unit
+  /// Of which chats something is up outside, each with its mark: whatever was as this began, and what was said since.
+  up : Map[String, String]
   todo : Array[Todo]
   mut inputs : Array[Input]
   clocks : Clocks
@@ -198,7 +206,7 @@ let slept_ms : Int64 = 3000L
 
 fn Core::new(w : World, place : Place, heard : Channel[Heard], jobs : Channel[StoreJob], show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit) -> Core {
   Core::{
-    w: w, place: place, heard: heard, jobs: jobs, show: show, said: [], aside: aside, todo: [], inputs: [], clocks: Clocks::new(),
+    w: w, place: place, heard: heard, jobs: jobs, show: show, said: [], aside: aside, up: Map::new(), todo: [], inputs: [], clocks: Clocks::new(),
     keeper: Keeper::new(), working: 0, reading: false, open_again: None, opens: link_model::Opens::Open, unread: None, wiping: false, unwiped: false, key_left: false, anew: false, looked_at: false, newer: Newer::new(),
     http: http_client::HttpClient::new(http_client::PoolConfig::{
       ..http_client::PoolConfig::default(),
@@ -360,10 +368,29 @@ fn Core::turn(self : Core, s : Scope, page : link_web_runtime::WebPage) -> Unit 
 }
 
 /// Has said outside of the app what is to be said there by now. (The screens show all of it already.)
+///
+/// All that goes by is kept first: what is not is given to be kept, and nothing is said till then. So whenever this app ends, the
+/// next one that starts knows what the notices say that are up.
 fn Core::says_outside(self : Core, page : link_web_runtime::WebPage) -> Unit {
-  let (says, again) = page.outside()
+  self.outside_due = None
+  // (it comes here again once that is done, also where it could not be kept)
+  if self.keeper.writing { return () }
+  let (says, again) = page.outside(self.up)
   self.outside_due = match again { Some(ms) => Some(ticks() + ms); None => None }
-  for one in says { (self.aside)(Aside::Outside(one)) }
+  for one in says {
+    match one {
+      link_model::Outside::News(news) => self.up.set(news.chat.channel_id, news.mark)
+      link_model::Outside::NoNews(cid) => self.up.remove(cid)
+      link_model::Outside::Rings(_) => ()
+    }
+    (self.aside)(Aside::Outside(one))
+  }
+}
+
+/// Nothing is said of any chat outside any more: they are gone. (No page may know of them: what could not be read is gone unread.)
+fn Core::says_no_news(self : Core) -> Unit {
+  for cid in self.up.keys() { (self.aside)(Aside::Outside(link_model::Outside::NoNews(cid))) }
+  self.up.clear()
 }
 
 /// The core is not told these any more.
@@ -449,8 +476,6 @@ fn Core::hears(self : Core, page : link_web_runtime::WebPage, heard : Heard) -> 
     }
     Heard::Cleared(how) => {
       self.did(heard)
-      // (no page may know which chats something is said of outside: what could not be read is gone unread)
-      if how is Ok(_) { (self.aside)(Aside::Outside(link_model::Outside::NoNews(""))) }
       match (self.wiping, how) {
         (false, Ok(_)) => self.tells("store_clear_ok")
         (false, Err(why)) => self.tells("store_clear_err", more=[("error", json::Json::str(why))])
@@ -591,7 +616,10 @@ fn Core::did(self : Core, what : Heard) -> Unit {
       self.keeper.wrote(how.is_ok())
       if how.is_ok() { self.unwiped = false }
     }
-    Heard::Cleared(how) => self.unwiped = how.is_err()
+    Heard::Cleared(how) => {
+      self.unwiped = how.is_err()
+      if how.is_ok() { self.says_no_news() }
+    }
     _ => ()
   }
 }
