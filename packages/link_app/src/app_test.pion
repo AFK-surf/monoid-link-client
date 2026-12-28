@@ -55,6 +55,10 @@ fn talk(w : World, fd : Int, n : Int, seen : Channel[String]) -> Unit {
       is_taken_line(w, fd, header(head, "sec-websocket-key"))
       break
     }
+    if asks == "GET /v1/ws" {
+      rings_on_line(w, fd, header(head, "sec-websocket-key"))
+      break
+    }
     if asks == "GET /silent" { continue }
     let status = if asks == "GET /refused" || asks == "GET /newest/refused" { "403 Forbidden" } else if asks == "GET /elsewhere" { "302 Found\r\nlocation: http://127.0.0.1:9/" } else { "200 OK" }
     let answer = if asks.starts_with("GET /newest") { "{\"build\":8,\"version\":\"0.2.0\"}" } else { "{\"by\":\"\{header(head, "user-agent")}\",\"as\":\"\{header(head, "authorization")}\"}" }
@@ -77,6 +81,15 @@ fn closes_line(w : World, fd : Int, code : Int, words : String) -> Unit {
 fn is_taken_line(w : World, fd : Int, key : String) -> Unit {
   takes_line(w, fd, key)
   closes_line(w, fd, 1000, "replaced")
+}
+
+/// Whoever it is is known, and another device of theirs rings.
+fn rings_on_line(w : World, fd : Int, key : String) -> Unit {
+  takes_line(w, fd, key)
+  for one in ["{\"v\":1,\"type\":\"auth_ok\",\"here\":{}}", "{\"v\":1,\"type\":\"account_ring\",\"ring_id\":\"00000000-0000-4000-8000-000000000012\",\"kind\":\"pair\"}"] {
+    let _ = tcp_write(w, fd, websocket::encode_message(websocket::Message::Text(one), None).to_string())
+  }
+  while tcp_read(w, fd, 4096) != "" { () }
 }
 
 /// Says what it is told. `bye` closes it.
@@ -334,10 +347,27 @@ fn in_shorts(all : ImmArray[link_model::Ev]) -> Array[String] {
   out
 }
 
-/// An app that runs, and all it tells: `open`, `name Lin`, `unreadable`, `over`, `left`.
+/// What is told aside, in short.
+fn aside_in_short(a : Aside) -> String {
+  match a {
+    Aside::Outside(link_model::Outside::News(news)) => "news of " + news.chat.channel_id
+    Aside::Outside(link_model::Outside::NoNews("")) => "no news at all"
+    Aside::Outside(link_model::Outside::NoNews(id)) => "no news of " + id
+    Aside::Outside(link_model::Outside::Rings(rings)) => if rings { "a device rings" } else { "none rings" }
+    Aside::Over(kept) => if kept { "over" } else { "over, and not kept" }
+  }
+}
+
+/// An app that runs, and all it tells: `open`, `name Lin`, `unreadable`, `news of c-1`, `over`, `left`.
 fn run_app(w : World, app : App, place : Place, tells : Channel[String]) -> Unit {
+  let mut rang = false
   let end = app.run(w, place, fn(all : ImmArray[link_model::Ev]) -> Unit { for one in in_shorts(all) { let _ = tells.send(one) } }, fn(a : Aside) -> Unit {
-    let _ = tells.send(match a { Aside::News => "news"; Aside::Over(true) => "over"; Aside::Over(false) => "over, and not kept" })
+    // (each page says at first that none rings)
+    if a is Aside::Outside(link_model::Outside::Rings(rings)) {
+      if rings == rang { return () }
+      rang = rings
+    }
+    let _ = tells.send(aside_in_short(a))
   })
   let _ = tells.send(match end { End::Left => "left"; End::RunsAlready => "runs already"; End::NoPlace(_) => "no place"; End::RanBefore => "ran before" })
 }
@@ -382,7 +412,87 @@ test "an app goes on with what it kept, and only one of it at a time" (w : World
   })
 }
 
-test "all that the core says of one thing is shown at once, before anything of it is told aside" (w : World) {
+/// Lin, with a chat in which Maya said something that nobody saw yet.
+fn lin_with_news() -> link_web_runtime::WebState {
+  let st = link_web_runtime::WebState::empty()
+  st.display_name = "Lin"
+  let ch = link_web_runtime::StoredChannel::bare("c-1")
+  ch.last_seq = 1L
+  ch.news = link_web_runtime::StoredNews::{ ..link_web_runtime::StoredNews::nothing(), said: 1L, calls: 1L }
+  st.channels.push(ch)
+  st.upsert_msg(link_web_runtime::StoredMsg::{
+    channel_id: "c-1", seq: 1L, epoch_id: 1L, sender_kind: "human", sender_id: "", sender_name: "", from_me: false, speaker_role: "peer_human",
+    owner_known: true, owner_name: "Maya", agent_label: "", body: "hello", sent_at_ms: 1700000000000L, client_msg_id: "m-1", msg_hash_b64: "",
+    is_unread: false, alone: false, rest: [],
+  })
+  st
+}
+
+/// All of `st`, as it is kept.
+fn parts_of(st : link_web_runtime::WebState) -> Array[(Int, String)] {
+  let parts : Array[(Int, String)] = []
+  for i in 0..<st.parts() { parts.push((i, st.part_json(i))) }
+  parts
+}
+
+test "what is new in a chat is told aside behind all that is shown, once, and till they see it" (w : World) {
+  in_new_dir(w, fn(dir : String) -> Unit {
+    let st = lin_with_news()
+    let safe = Safe::new(Disk::of(w, dir), in_file(), random_of(w))
+    let _ = safe.open()
+    fine(safe.keep([Write::{ at: 0, count: st.parts(), state: Some(st.to_json_str()), parts: parts_of(st).to_imm() }]), "kept")
+    with_app(w, dir, KeyIn::File, fn(_app : App, tells : Channel[String]) -> Unit {
+      for one in ["name Lin", "open", "news of c-1"] { debug_assert(next_of(tells) == one, one) }
+    })
+    with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "name Lin" && next_of(tells) == "open", "as before")
+      app.ask(link_model::Cmd::ChatUp("c-1"))
+      app.looked_at(true)
+      debug_assert(next_of(tells) == "no news of c-1", "nothing more was told till they look")
+    })
+    with_app(w, dir, KeyIn::File, fn(_app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "name Lin" && next_of(tells) == "open", "and that is all there is to it")
+    })
+  })
+}
+
+test "what is to be told aside later is asked for again then" (w : World) {
+  with_server(w, fn(s : Scope, server : String, _seen : Channel[String]) -> Unit {
+    let told : Array[String] = []
+    let heard : Channel[Heard] = Channel::new(0)
+    let jobs : Channel[StoreJob] = Channel::new(0)
+    // (what it asks to have read is given to it below)
+    let _ = spawn(s, fn() -> Unit { while jobs.recv() is Some(job) { if job is StoreJob::Keep(_) { let _ = heard.send(Heard::Wrote(Ok(()))) } } })
+    let core = Core::new(w, place_at(server, ""), heard, jobs, fn(_all : ImmArray[link_model::Ev]) -> Unit { () }, fn(a : Aside) -> Unit { told.push(aside_in_short(a)) })
+    let page = core.page()
+    core.outside_due = Some(ticks() - 1L)
+    debug_assert(core.next_ms() == core.outside_due, "nothing is due before that")
+    core.turn(s, page)
+    debug_assert(core.outside_due is None && told.length() == 0, "a page that read nothing yet has nothing to say")
+    let st = lin_with_news()
+    st.user_id = "00000000-0000-4000-8000-000000000011"
+    st.session_token = "session"
+    st.keychain_uploaded = true
+    let texts : Array[String] = []
+    for one in parts_of(st) { texts.push(one.1) }
+    core.hears(page, Heard::Opened(Ok([Kept::{ at: 0, state: st.to_json_str(), parts: texts.to_imm() }])))
+    core.turn(s, page)
+    debug_assert(told == ["news of c-1", "none rings"] && core.outside_due is None, told.join(", "))
+    debug_assert(core.working == 1 && core.todo.length() == 0, "that it was told is being kept")
+    // Another device of theirs rings, which goes by after a while.
+    let from = ticks()
+    while told.length() < 3 {
+      match core.heard.recv_timeout(10000L) { Ok(Some(h)) => core.hears(page, h); _ => panic("nothing came") }
+      core.turn(s, page)
+    }
+    debug_assert(told[2] == "a device rings", told.join(", "))
+    debug_assert(core.outside_due is Some(at) && at > from + 200000L && at <= ticks() + 270000L && core.next_ms() is Some(next) && next <= at, "it asks again by then")
+    core.ends()
+    jobs.close()
+  })
+}
+
+test "all that the core says of one thing is shown at once" (w : World) {
   in_new_dir(w, fn(dir : String) -> Unit {
     with_app(w, dir, KeyIn::File, fn(app : App, tells : Channel[String]) -> Unit {
       debug_assert(next_of(tells) == "open", "it can go on")
@@ -405,12 +515,6 @@ test "all that the core says of one thing is shown at once, before anything of i
       debug_assert(first == "reading" && then == "name Lin, open", "\{first}; \{then}")
     })
   })
-  let told : Array[String] = []
-  let core = Core::new(w, place_at("http://127.0.0.1:9", ""), Channel::new(0), Channel::new(0), fn(all : ImmArray[link_model::Ev]) -> Unit { told.push(in_shorts(all).join(", ")) }, fn(_a : Aside) -> Unit { told.push("news") })
-  core.said.push(link_model::Ev::Opens(link_model::Opens::Open))
-  core.does("news", "")
-  core.does("news", "")
-  debug_assert(told == ["open", "news", "news"], told.join("; "))
 }
 
 test "what is said to an app that ended is not done by another one" (w : World) {
@@ -484,7 +588,7 @@ test "chats that cannot be read are left alone, till they can be or their person
       app.looked_at(true)
       debug_assert(fine((Disk::of(w, dir).read)(chats_file), "chats") == Some(half), "it is as it was")
       app.ask(link_model::Cmd::WipeUnread)
-      debug_assert(next_of(tells) == "open", "as on a first visit")
+      debug_assert(next_of(tells) == "no news at all" && next_of(tells) == "open", "as on a first visit")
       app.ask(link_model::Cmd::SetDisplayName("Maya, anew"))
       debug_assert(next_of(tells) == "name Maya, anew", "and it goes on")
     })
@@ -502,7 +606,7 @@ test "chats that cannot be read are left alone, till they can be or their person
       debug_assert(next_of(tells) == "unreadable", "they are told of that, too")
       app.ask(link_model::Cmd::OpenAgain)
       app.ask(link_model::Cmd::WipeUnread)
-      debug_assert(next_of(tells) == "open", "and can start anew")
+      debug_assert(next_of(tells) == "no news at all" && next_of(tells) == "open", "and can start anew")
     })
   })
 }
@@ -534,8 +638,9 @@ test "a file that is in the way is no reason to give the chats up" (w : World) {
 
 test "chats that could not be wiped are still there, and that can be tried again" (w : World) {
   let tells : Array[String] = []
+  let beside : Array[String] = []
   let jobs : Channel[StoreJob] = Channel::new(0)
-  let core = Core::new(w, place_at("http://127.0.0.1:9", ""), Channel::new(0), jobs, fn(all : ImmArray[link_model::Ev]) -> Unit { for one in in_shorts(all) { tells.push(one) } }, fn(_a : Aside) -> Unit { () })
+  let core = Core::new(w, place_at("http://127.0.0.1:9", ""), Channel::new(0), jobs, fn(all : ImmArray[link_model::Ev]) -> Unit { for one in in_shorts(all) { tells.push(one) } }, fn(a : Aside) -> Unit { beside.push(aside_in_short(a)) })
   let page = core.page()
   let wipe = Heard::Asked(link_model::Cmd::WipeUnread)
   core.hears(page, wipe)
@@ -546,11 +651,11 @@ test "chats that could not be wiped are still there, and that can be tried again
   debug_assert(jobs.try_recv() is Ok(Some(StoreJob::Clear)) && jobs.try_recv().is_err(), "once, however often they press it")
   core.hears(page, Heard::Cleared(Err("busy")))
   core.hears(page, wipe)
-  debug_assert(jobs.try_recv() is Ok(Some(StoreJob::Clear)) && !core.anew, "and again")
+  debug_assert(jobs.try_recv() is Ok(Some(StoreJob::Clear)) && !core.anew && beside.length() == 0, "and again")
   core.hears(page, Heard::Cleared(Ok(())))
   debug_assert(core.anew && core.unread is None, "now they are gone")
   core.shows()
-  debug_assert(tells == ["unreadable", "not wiped"], tells.join(", "))
+  debug_assert(tells == ["unreadable", "not wiped"] && beside == ["no news at all"], tells.join(", ") + "; " + beside.join(", "))
 }
 
 test "a page that starts anew knows whether somebody looks at the app" (w : World) {

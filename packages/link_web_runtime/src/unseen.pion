@@ -1,0 +1,341 @@
+// How far their person saw each chat, and what an app says of the chats outside of it while nobody looks.
+//
+// A chat is seen as far as it goes by then while it is up and somebody looks at the page. That never goes back, it is kept, and
+// their devices tell each other (`own_state.pion`): what was seen on one of them is new on none.
+//
+// What is new in a chat is known without looking through what was said there: it keeps the last message that is news, the last
+// of these that calls its person, and the last by which an AI of theirs began to wait for something. So an app has one thing to
+// say of a chat at most, whatever came in: the last of those that call, or else the last. (`WebPage::outside`. The page in a
+// browser asks for none of it.)
+
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+/// How far a chat goes: what is said in it is counted, and each who comes in begins an epoch.
+#derive(Eq)
+pub struct UpTo {
+  pub seq : Int64
+  pub epoch : Int64
+}
+
+pub fn UpTo::covers(self : UpTo, other : UpTo) -> Bool { self.seq >= other.seq && self.epoch >= other.epoch }
+
+fn UpTo::with(self : UpTo, other : UpTo) -> UpTo { UpTo::{ seq: self.seq.max(other.seq), epoch: self.epoch.max(other.epoch) } }
+
+/// What the notice of a chat is about, outside of the app.
+#derive(Eq)
+pub enum NoticeOf {
+  /// There is none.
+  Nothing
+  Said
+  Asks
+  CameIn
+}
+
+fn NoticeOf::number(self : NoticeOf) -> Int64 {
+  match self { NoticeOf::Nothing => 0L; NoticeOf::Said => 1L; NoticeOf::Asks => 2L; NoticeOf::CameIn => 3L }
+}
+
+fn notice_of(number : Int64) -> NoticeOf {
+  match number { 1L => NoticeOf::Said; 2L => NoticeOf::Asks; 3L => NoticeOf::CameIn; _ => NoticeOf::Nothing }
+}
+
+/// What is kept of all this with a chat. (It is never changed: another one takes its place.)
+#derive(Eq)
+pub struct StoredNews {
+  /// So far they saw it, on whichever of their devices.
+  pub seen : UpTo
+  /// So far the app said what is new in it outside of it, or had no need to.
+  pub told : UpTo
+  /// The last message that is news to them, the last of these that calls them, and the last by which an AI of theirs began to
+  /// wait for something. (0: there was none.)
+  pub said : Int64
+  pub calls : Int64
+  pub asks : Int64
+  /// What the app says of it outside of it by now.
+  pub notice : NoticeOf
+}
+
+pub fn StoredNews::nothing() -> StoredNews {
+  let start = UpTo::{ seq: 0L, epoch: 0L }
+  StoredNews::{ seen: start, told: start, said: 0L, calls: 0L, asks: 0L, notice: NoticeOf::Nothing }
+}
+
+fn StoredNews::to_json(self : StoredNews) -> json::Json {
+  let out : Array[json::Json] = []
+  for n in [self.seen.seq, self.seen.epoch, self.told.seq, self.told.epoch, self.said, self.calls, self.asks, self.notice.number()] {
+    out.push(json::Json::int(n))
+  }
+  json::Json::arr(out)
+}
+
+/// `there`: so far the chat goes that this was kept with. It was seen as far as that where nobody wrote down yet how far it was.
+fn news_of_json(kept : Array[json::Json], there : UpTo) -> StoredNews {
+  if kept.length() < 8 { return StoredNews::{ ..StoredNews::nothing(), seen: there, told: there } }
+  let n = fn(i : Int) -> Int64 { kept[i].as_i64().unwrap_or(0L) }
+  StoredNews::{
+    seen: UpTo::{ seq: n(0), epoch: n(1) }, told: UpTo::{ seq: n(2), epoch: n(3) }, said: n(4), calls: n(5), asks: n(6), notice: notice_of(n(7)),
+  }
+}
+
+// ---- What is new in a chat ----
+
+/// The epoch that somebody else came in with last, as long as I am in it. (0: nobody did.)
+fn StoredChannel::came_in(self : StoredChannel) -> Int64 {
+  let mut last = 0L
+  for one in self.changes { if one.kind == "person_in" && one.epoch >= self.join_epoch && one.epoch > last { last = one.epoch } }
+  last
+}
+
+/// As far as there is anything new in it by now. (What I say there myself is not.)
+pub fn StoredChannel::by_now(self : StoredChannel) -> UpTo {
+  UpTo::{ seq: self.news.said.max(self.news.asks), epoch: self.came_in() }
+}
+
+/// It was seen as far as `to`. Whether that is further than it was known to be.
+pub fn StoredChannel::is_seen(self : StoredChannel, to : UpTo) -> Bool {
+  if self.news.seen.covers(to) { return false }
+  self.news = StoredNews::{ ..self.news, seen: self.news.seen.with(to) }
+  true
+}
+
+/// Whether an AI of mine waits there for something.
+fn StoredChannel::waits_for_me(self : StoredChannel) -> Bool {
+  for s in self.statuses { if s.waiting.length() > 0 { return true } }
+  false
+}
+
+/// Whether an AI of mine waits for something by `told` that it did not wait for before: asked before that is taken.
+pub fn StoredChannel::asks_anew(self : StoredChannel, told : StoredStatus) -> Bool {
+  let mut before : Array[String] = []
+  for s in self.statuses { if s.by == told.by { before = s.waiting } }
+  for line in told.waiting { if !before.contains(line) { return true } }
+  false
+}
+
+/// Whether an AI of mine that says something in the chat says it to me: nobody else is there who could be meant.
+pub fn is_to_me(people : Array[RoomPersonWeb], agents : Array[link_core::RosterAgent], now_ms : Int64) -> Bool {
+  for p in people { if p.here && !p.me { return false } }
+  let mut ais = 0
+  for ag in agents { if !ag.kicked && !(ag.expires_at_ms > 0L && now_ms >= ag.expires_at_ms) { ais = ais + 1 } }
+  ais == 1
+}
+
+/// `m` came in, for whoever is there to see it (`shown`) or only to be read. `to_me`: if an AI of mine says it, it is to me
+/// (`is_to_me`). `asks`: by it an AI of mine began to wait for something.
+pub fn StoredChannel::goes_on(self : StoredChannel, m : StoredMsg, shown~ : Bool, to_me~ : Bool, asks~ : Bool) -> Unit {
+  let was = self.news
+  let news = shown && is_news(m)
+  let calls = news && match m.speaker_role {
+    // (nobody is called in the name of somebody who may not have said it)
+    "peer_human" => m.owner_known
+    "my_agent" => m.alone || to_me
+    _ => false
+  }
+  let last = fn(here : Bool, before : Int64) -> Int64 { if here { before.max(m.seq) } else { before } }
+  self.news = StoredNews::{ ..was, said: last(news, was.said), calls: last(calls, was.calls), asks: last(asks, was.asks) }
+}
+
+/// What there is in it that they did not see.
+pub fn StoredChannel::unseen(self : StoredChannel) -> link_ui::Unseen {
+  let news = self.news
+  if news.asks > news.seen.seq && self.waits_for_me() {
+    link_ui::Unseen::Asked
+  } else if news.said > news.seen.seq || self.came_in() > news.seen.epoch {
+    link_ui::Unseen::Said
+  } else {
+    link_ui::Unseen::Nothing
+  }
+}
+
+/// The one thing to say of a chat.
+struct Newest {
+  what : NoticeOf
+  /// Which message that is, or which epoch.
+  at : Int64
+  calls : Bool
+}
+
+fn StoredChannel::newest(self : StoredChannel) -> Option[Newest] {
+  let news = self.news
+  let (seen, came) = (news.seen.seq, self.came_in())
+  if news.asks > seen && news.asks >= news.calls && self.waits_for_me() {
+    Some(Newest::{ what: NoticeOf::Asks, at: news.asks, calls: true })
+  } else if news.calls > seen {
+    Some(Newest::{ what: NoticeOf::Said, at: news.calls, calls: true })
+  } else if came > news.seen.epoch {
+    Some(Newest::{ what: NoticeOf::CameIn, at: came, calls: true })
+  } else if news.said > seen {
+    Some(Newest::{ what: NoticeOf::Said, at: news.said, calls: false })
+  } else {
+    None
+  }
+}
+
+// ---- While somebody looks ----
+
+/// All there is in `ch` by now is seen, if somebody looks at it. Whether it was not before: that is still to be kept then.
+fn sees(r : WebRuntime, ch : StoredChannel) -> Bool {
+  if !r.page.looked_at || r.state.chat_up != Some(ch.channel_id) || !ch.is_seen(ch.by_now()) { return false }
+  r.seen_due = true
+  true
+}
+
+/// The same for whichever chat is up.
+fn sees_what_is_up(r : WebRuntime) -> Unit {
+  let cid = r.state.chat_up.unwrap_or("")
+  if cid != "" && r.state.find_channel(cid) is Some(ch) && sees(r, ch) {
+    save_state(r)
+    tell_unseen(r, ch)
+  }
+}
+
+/// What they saw here is told to their other devices, if there is anything of that to tell: as they look away, and as long as they
+/// look with each ping. (With each message, two devices they look at would answer each other all the time.)
+fn tell_seen(r : WebRuntime) -> Unit {
+  if !r.seen_due { return () }
+  r.seen_due = false
+  r.seen_goes = true
+  own_in_step(r)
+}
+
+/// Tells the page what there is in `ch` that they did not see, wherever that is not what it was told last.
+fn tell_unseen(r : WebRuntime, ch : StoredChannel) -> Unit {
+  let now = ch.unseen()
+  if r.unseen_told.get(ch.channel_id).unwrap_or(link_ui::Unseen::Nothing) != now {
+    r.unseen_told.set(ch.channel_id, now)
+    (r.emit)(link_ui::Ev::Unseen(ch.channel_id, now))
+  }
+}
+
+// ---- While nobody does ----
+
+/// Another device of theirs that has the chat open says how far they saw it there every so often (`tell_seen`): as long as
+/// this it is waited for.
+let sees_there_ms : Int64 = 40000L
+/// Once it does not have it open any more, or once the line to the server is up again, that word is on its way.
+let sees_late_ms : Int64 = 5000L
+/// So long all of what came in is being read: what is said of it is said once.
+let reads_ms : Int64 = 3000L
+
+/// What is left of `lasts`, begun at `since`. (Nothing is, if the clock was set back meanwhile.)
+fn left_of(since : Int64, lasts : Int64, now_ms : Int64) -> Int64 {
+  let left = since + lasts - now_ms
+  if left > 0L && left <= lasts { left } else { 0L }
+}
+
+/// How long nothing is said yet of what is new in the chat `cid`, since it was to be said at `since`: they may be seeing it on
+/// another device of theirs.
+fn rests_for(r : WebRuntime, cid : String, since : Int64, now_ms : Int64) -> Int64 {
+  let mut rests = if r.active_syncs.contains(cid) { left_of(since, reads_ms, now_ms) } else { 0L }
+  if chain_of(r) is Some(chain) && has_another(r.state, chain) {
+    if r.here.get(cid) is Some(h) && h.with_me { rests = sees_there_ms }
+    if r.here_left.get(cid) is Some(at) { rests = rests.max(left_of(at, sees_late_ms, now_ms)) }
+    if r.own_due || r.own_under_way { rests = rests.max(left_of(r.line_ms, sees_late_ms, now_ms)) }
+  }
+  rests.min(left_of(since, sees_there_ms, now_ms))
+}
+
+/// What an app says outside of it now, and in how many milliseconds it is asked for that again if nothing happens till then.
+struct Outward {
+  says : Array[link_ui::Outside]
+  mut again_ms : Option[Int64]
+}
+
+fn Outward::again(self : Outward, ms : Int64) -> Unit {
+  if !(self.again_ms is Some(at) && at <= ms) { self.again_ms = Some(ms) }
+}
+
+/// What an app is to say of the chats outside of it, beside what it says there already, and in how many milliseconds it is to
+/// ask for that again at the latest. It asks each time something happened, and what this gives it once counts as said.
+pub fn WebPage::outside(self : WebPage) -> (Array[link_ui::Outside], Option[Int64]) {
+  let to = Outward::{ says: [], again_ms: None }
+  if self.ready && !self.tab_locked && !self.store_corrupt && !self.active_clear_in_flight && self.moving_in is None {
+    self.enters()
+    says_outside(self, to)
+    self.entered = false
+  }
+  (to.says, to.again_ms)
+}
+
+fn says_outside(page : WebPage, to : Outward) -> Unit {
+  let now_ms = page.now()
+  let mut chat_is_up = false
+  for r in page.selves { if r.state.chat_up != Some("") { chat_is_up = true } }
+  let before = page.said_outside
+  page.said_outside = []
+  for r in page.selves {
+    let mut moved = false
+    for ch in r.state.channels {
+      if says_of(r, ch, chat_is_up, now_ms, to) { moved = true }
+      if ch.news.notice != NoticeOf::Nothing { page.said_outside.push(ch.channel_id) }
+    }
+    if moved { save_state(r) }
+  }
+  for cid in before { if page.self_in(cid) is None { to.says.push(link_ui::Outside::NoNews(cid)) } }
+  let rings = match page.rung {
+    Some(g) if !page.looked_at && !is_hushed(page) && page.self_of_user(g.user_id) is Some(_) => left_of(g.at_ms, ring_lasts_ms, now_ms)
+    _ => 0L
+  }
+  if rings > 0L { to.again(rings) }
+  if page.rings_told != Some(rings > 0L) {
+    page.rings_told = Some(rings > 0L)
+    to.says.push(link_ui::Outside::Rings(rings > 0L))
+  }
+}
+
+/// What is to be said of `ch`. Whether something of that is to be kept.
+fn says_of(r : WebRuntime, ch : StoredChannel, chat_is_up : Bool, now_ms : Int64, to : Outward) -> Bool {
+  let (cid, was) = (ch.channel_id, ch.news)
+  let since = r.held.get(cid).unwrap_or(now_ms)
+  r.held.remove(cid)
+  let mut says = match ch.newest() {
+    Some(newest) => newest
+    None => {
+      if was.notice == NoticeOf::Nothing { return false }
+      to.says.push(link_ui::Outside::NoNews(cid))
+      ch.news = StoredNews::{ ..was, notice: NoticeOf::Nothing }
+      return true
+    }
+  }
+  if says.at <= (if says.what == NoticeOf::CameIn { was.told.epoch } else { was.told.seq }) {
+    // (no AI waits any more for what the notice says: what else is new takes its place, without a sound)
+    if was.notice != NoticeOf::Asks || says.what == NoticeOf::Asks { return false }
+    says = Newest::{ ..says, calls: false }
+  } else if r.page.looked_at && !(chat_is_up && says.calls) {
+    // (they see it in the list of the chats. Beside another chat only what calls them is said)
+    ch.news = StoredNews::{ ..was, told: was.told.with(ch.by_now()) }
+    return true
+  } else {
+    let rests = rests_for(r, cid, since, now_ms)
+    if rests > 0L {
+      r.held.set(cid, since)
+      to.again(rests)
+      return false
+    }
+  }
+  let notice = match news_told(r, ch, says) {
+    Some(news) => {
+      to.says.push(link_ui::Outside::News(news))
+      says.what
+    }
+    None => {
+      if was.notice != NoticeOf::Nothing { to.says.push(link_ui::Outside::NoNews(cid)) }
+      NoticeOf::Nothing
+    }
+  }
+  ch.news = StoredNews::{ ..was, told: was.told.with(ch.by_now()), notice }
+  ch.news != was
+}
+
+/// `says` of `ch`, as the app is told. `None`: this device does not have the message.
+fn news_told(r : WebRuntime, ch : StoredChannel, says : Newest) -> Option[link_ui::ChatNews] {
+  let people = people_of(r, ch)
+  let what = match says.what {
+    NoticeOf::Asks => link_ui::NewsOf::Asks(ch.status().waiting)
+    NoticeOf::CameIn => link_ui::NewsOf::CameIn(other_one(people, ch.peer_name))
+    _ => link_ui::NewsOf::Said(message_told(r.state.shown_msg(ch.channel_id, says.at)?, people))
+  }
+  Some(link_ui::ChatNews::{ chat: channel_told(ch, people, kept_end(ch, people)), calls: says.calls, what })
+}

@@ -69,6 +69,17 @@ struct WebRuntime {
   /// Who has each chat open, and what its AIs are at, as it was told last, and the chats this connection was told of.
   here : Map[String, HereTold]
   mut here_anew : Array[String]
+  /// When I went out of a chat, on whichever of my devices I had it open.
+  here_left : Map[String, Int64]
+  /// When this connection was up.
+  mut line_ms : Int64
+  /// They saw something here that their other devices are to be told of, and are told of now (`tell_seen`).
+  mut seen_due : Bool
+  mut seen_goes : Bool
+  /// What the page was told last of what they did not see, by chat (`Ev::Unseen`).
+  unseen_told : Map[String, link_ui::Unseen]
+  /// The chats an app does not say yet what is new in, and since when (`rests_for`).
+  held : Map[String, Int64]
   mut ws_retry_attempt : Int
   mut admit_retry_attempt : Int
   mut ensuring_guest : Bool
@@ -250,6 +261,12 @@ fn forget_who_was_here(r : WebRuntime) -> Unit {
   r.changes_by.clear()
   r.here.clear()
   r.here_anew = []
+  r.here_left.clear()
+  r.line_ms = 0L
+  r.seen_due = true
+  r.seen_goes = false
+  r.unseen_told.clear()
+  r.held.clear()
   r.here_said = ""
   r.here_said_ms = 0L
 }
@@ -950,7 +967,10 @@ fn say_where(r : WebRuntime) -> Unit {
 /// The server says of the chat `cid` who has it open, and what its AIs are at.
 fn take_here(r : WebRuntime, cid : String, told : json::Json) -> Unit {
   let now = here_told(told, r.state.user_id)
-  if r.here.get(cid) is Some(was) && now.at_ms < was.at_ms { return () }
+  if r.here.get(cid) is Some(was) {
+    if now.at_ms < was.at_ms { return () }
+    if was.with_me && !now.with_me { r.here_left.set(cid, r.page.now()) }
+  }
   r.here.set(cid, now)
   if !has_str(r.here_anew, cid) { r.here_anew.push(cid) }
   (r.emit)(link_ui::Ev::ChatHere(cid, now.people, now.ais))
@@ -964,9 +984,11 @@ fn take_here(r : WebRuntime, cid : String, told : json::Json) -> Unit {
 /// Of every chat this connection was not told of nothing is known any more.
 fn forget_here(r : WebRuntime) -> Unit {
   for ch in r.state.channels {
-    if !has_str(r.here_anew, ch.channel_id) && r.here.get(ch.channel_id) is Some(was) && (was.people.length() > 0 || was.ais.length() > 0) {
-      r.here.set(ch.channel_id, HereTold::{ at_ms: was.at_ms, people: [], ais: [], with_me: false })
-      (r.emit)(link_ui::Ev::ChatHere(ch.channel_id, [], []))
+    let cid = ch.channel_id
+    if !has_str(r.here_anew, cid) && r.here.get(cid) is Some(was) {
+      r.here.set(cid, HereTold::{ at_ms: was.at_ms, people: [], ais: [], with_me: false })
+      if was.with_me { r.here_left.set(cid, r.page.now()) }
+      if was.people.length() > 0 || was.ais.length() > 0 { (r.emit)(link_ui::Ev::ChatHere(cid, [], [])) }
     }
   }
 }
@@ -1100,6 +1122,7 @@ fn ws_text(page : WebPage, id : Int, text : String) -> Unit {
   // auth_ok cannot answer the other wait.
   if kind == "auth_ok" && !r.ws_authed {
     r.ws_authed = true
+    r.line_ms = r.page.now()
     r.ws_ping_awaiting_pong = false
     r.ws_retry_attempt = 0
     r.ws_auth_refresh_attempted = false
@@ -1143,6 +1166,7 @@ fn ws_text(page : WebPage, id : Int, text : String) -> Unit {
     tell_devices(r.page)
     r.own_rests = false
     r.own_due = true
+    tell_seen(r)
     put_out_due(r)
   } else if kind == "pong" && r.ws_authed {
     r.ws_ping_awaiting_pong = false
@@ -1175,7 +1199,7 @@ fn ws_text(page : WebPage, id : Int, text : String) -> Unit {
     // (a later one stands in the place of the one before: that device shows another code by now)
     let id = j.get_str("ring_id").unwrap_or("")
     if id != page.rung_last && !(page.rung is Some(g) && g.id == id) && j.get_str("kind") == Some(link_core::ring_kind_pair) {
-      page.rung = Some(Rung::{ id, user_id: r.state.user_id, asked: false, tries: 0 })
+      page.rung = Some(Rung::{ id, user_id: r.state.user_id, asked: false, tries: 0, at_ms: page.now() })
     }
     ring_due(page)
   } else if kind == "channel_dirty" || kind == "channel_added" || kind == "link_admitted" || kind == "link_revoked" {
@@ -1286,8 +1310,9 @@ fn people_of(r : WebRuntime, ch : StoredChannel) -> ImmArray[link_ui::ChatPerson
   }
 }
 
-fn emit_channel_with(r : WebRuntime, ch : StoredChannel, people : ImmArray[link_ui::ChatPerson], over : link_ui::ChatEnd) -> Unit {
-  (r.emit)(link_ui::Ev::HydrateChannel(link_ui::ChannelRecoverability::{
+/// `ch`, as the page has it.
+fn channel_told(ch : StoredChannel, people : ImmArray[link_ui::ChatPerson], over : link_ui::ChatEnd) -> link_ui::ChannelRecoverability {
+  link_ui::ChannelRecoverability::{
     channel_id: ch.channel_id,
     channel_name: if ch.peer_name != "" { ch.peer_name } else if ch.title != "" { ch.title } else { "chat " + short_id(ch.channel_id) },
     current_epoch: if ch.current_epoch > 0L { ch.current_epoch } else { 1L },
@@ -1304,7 +1329,12 @@ fn emit_channel_with(r : WebRuntime, ch : StoredChannel, people : ImmArray[link_
     made_by_me: ch.made_by_me,
     people,
     over,
-  }))
+  }
+}
+
+fn emit_channel_with(r : WebRuntime, ch : StoredChannel, people : ImmArray[link_ui::ChatPerson], over : link_ui::ChatEnd) -> Unit {
+  (r.emit)(link_ui::Ev::HydrateChannel(channel_told(ch, people, over)))
+  tell_unseen(r, ch)
   tell_task(r, ch)
   if ch.order_doubt {
     say_order_doubt(r, ch, "")
@@ -1367,7 +1397,10 @@ fn ais_run_out(r : WebRuntime) -> Unit {
     let told = r.takes_asides.get(ch.channel_id).unwrap_or([]).length() > 0 || ch.statuses.length() > 0
     if told && find_verified_roster(r, ch.channel_id) is Some(rs) {
       tell_takes_asides(r, ch, rs, ais_of(r, ch, rs))
-      if status_of_those_left(r, ch, rs) { save_state(r) }
+      if status_of_those_left(r, ch, rs) {
+        save_state(r)
+        tell_unseen(r, ch)
+      }
     }
   }
 }
@@ -1405,10 +1438,21 @@ fn emit_stored_msg(
   m : StoredMsg,
   restoring~ : Option[Map[String, ImmArray[link_ui::ChatPerson]]] = None,
 ) -> Unit {
-  // (a later version of this page keeps its words in a place of their own: here there is nothing of it to show)
-  if m.body == "" && m.rest.length() > 0 { return () }
+  if !m.is_shown() { return () }
+  let people = if restoring is Some(rooms) && rooms.get(m.channel_id) is Some(found) {
+    found
+  } else {
+    let found = match r.state.find_channel(m.channel_id) { Some(ch) => people_of(r, ch); None => ImmArray::new() }
+    if restoring is Some(rooms) { rooms.set(m.channel_id, found) }
+    found
+  }
+  (r.emit)(link_ui::Ev::HydrateMessage(message_told(m, people)))
+}
+
+/// `m`, as the page has it, in a chat of these `people`.
+fn message_told(m : StoredMsg, people : ImmArray[link_ui::ChatPerson]) -> link_ui::ChatMessage {
   if m.is_unread {
-    (r.emit)(link_ui::Ev::HydrateMessage(link_ui::ChatMessage::{
+    return link_ui::ChatMessage::{
       channel_id: m.channel_id,
       seq: m.seq,
       epoch_id: m.epoch_id,
@@ -1421,8 +1465,7 @@ fn emit_stored_msg(
       row: 0L,
       speaker_role: link_ui::SpeakerRole::SystemNote,
       alone: false,
-    }))
-    return ()
+    }
   }
   let decoded = link_core::decode_structured_message(m.body)
   let speaker_role = if m.speaker_role == "my_agent" {
@@ -1444,20 +1487,13 @@ fn emit_stored_msg(
   } else {
     link_ui::SpeakerRole::PeerHuman
   }
-  let people = if restoring is Some(rooms) && rooms.get(m.channel_id) is Some(found) {
-    found
-  } else {
-    let found = match r.state.find_channel(m.channel_id) { Some(ch) => people_of(r, ch); None => ImmArray::new() }
-    if restoring is Some(rooms) { rooms.set(m.channel_id, found) }
-    found
-  }
   let who = writer_of(m, people)
   let ai = if m.sender_kind == "agent" {
     m.agent_label
   } else {
     decoded.agent_label.unwrap_or("")
   }
-  (r.emit)(link_ui::Ev::HydrateMessage(link_ui::ChatMessage::{
+  link_ui::ChatMessage::{
     channel_id: m.channel_id,
     seq: m.seq,
     epoch_id: m.epoch_id,
@@ -1470,7 +1506,7 @@ fn emit_stored_msg(
     row: 0L,
     speaker_role,
     alone: m.alone,
-  }))
+  }
 }
 
 fn send_state_from_unsent(u : StoredUnsent) -> link_ui::SendState {
@@ -1509,6 +1545,7 @@ fn emit_unsent_messages(r : WebRuntime) -> Unit {
 /// Tells the page all there is, of all of them. `first`: whoever is first.
 fn hydrate_all_from_state(first : WebRuntime) -> Unit {
   hydrate_account_ui(first)
+  for r in first.page.selves { r.unseen_told.clear() }
   for r in first.page.selves {
     for ch in r.state.channels {
       emit_channel(r, ch)
@@ -1558,8 +1595,10 @@ fn keep_changes(r : WebRuntime, ch : StoredChannel, rs : link_core::RosterState)
   let now = changes_of(rs, b64u_or_empty(r.state.root_id_b64))
   if now != ch.changes {
     ch.changes = now
+    let _ = sees(r, ch)
     r.state.upsert_channel(ch)
     save_state(r)
+    tell_unseen(r, ch)
   }
 }
 
@@ -3174,7 +3213,13 @@ fn finish_sync(r : WebRuntime, cid : String, ok : Bool, wrong~ : Bool = false) -
   remove_str(r.active_syncs, cid)
   remove_str(r.wrong_syncs, cid)
   if wrong { r.wrong_syncs.push(cid) }
-  match r.state.find_channel(cid) { Some(ch) => tell_changes(r, ch); None => () }
+  match r.state.find_channel(cid) {
+    Some(ch) => {
+      tell_changes(r, ch)
+      tell_unseen(r, ch)
+    }
+    None => ()
+  }
   if record_failed_sync(r.failed_syncs, cid, ok, wrong) {
     // (with a ping on its way, its pong does this)
     if r.ws_authed && !r.ws_ping_awaiting_pong {
@@ -4371,18 +4416,22 @@ fn process_envelope_tail(
       // (`unsaid`: there is no message to show, only one to have read)
       let (sm, told, unsaid) = heard_here(r.state, read, decoded, sure=sig_ok)
       let mut asks = false
+      let mut asks_anew = false
+      // (the list may have moved on since this was asked for)
+      let now_rs = find_verified_roster(r, cid).unwrap_or(rs)
       match told {
-        Some(status) => if ch.take_status(status, doubt=doubt_order) {
-          // (the list may have moved on since this was asked for)
-          ch.statuses = statuses_left(ch.statuses, find_verified_roster(r, cid).unwrap_or(rs).agents, r.page.now())
-          for s in ch.statuses { if s.by == status.by && s.waiting.length() > 0 { asks = true } }
-          say_status(r, ch)
+        Some(status) => {
+          asks_anew = ch.asks_anew(status)
+          if ch.take_status(status, doubt=doubt_order) {
+            ch.statuses = statuses_left(ch.statuses, now_rs.agents, r.page.now())
+            for s in ch.statuses { if s.by == status.by && s.waiting.length() > 0 { asks = true } }
+            say_status(r, ch)
+          }
         }
         None => ()
       }
       // (`read` has no speaker where its signature is not right)
       if ch.hears_who_answers_alone(read, decoded) {
-        let now_rs = find_verified_roster(r, cid).unwrap_or(rs)
         tell_takes_asides(r, ch, now_rs, ais_of(r, ch, now_rs))
       }
       let next_changed = changed || doubt_order || unsaid || told is Some(_) || !r.state.has_msg(cid, seq, "")
@@ -4424,6 +4473,8 @@ fn process_envelope_tail(
           tell_task(r, ch)
         }
       }
+      ch.goes_on(sm, shown=!unsaid, to_me=is_to_me(people, now_rs.agents, r.page.now()), asks=asks && asks_anew)
+      let _ = sees(r, ch)
       let news = if unsaid { asks } else { is_news(sm) }
       if news {
         r.page.op("news", "")
@@ -6272,7 +6323,11 @@ fn handle_bridge_message(page : WebPage, json_msg : String) -> Unit {
     (req.on_done)(0, if left { "timeout" } else { never_left })
   } else if t == "here" {
     page.looked_at = j.get_bool("on").unwrap_or(false)
-    for one in page.selves { say_where(one) }
+    for one in page.selves {
+      sees_what_is_up(one)
+      say_where(one)
+      tell_seen(one)
+    }
     ring_due(page)
   } else if t == "pair_time" {
     match page.pair { Some(p) => p.woke(); None => () }
@@ -6361,6 +6416,7 @@ fn clock_rang(r : WebRuntime, kind : String) -> Unit {
       send_ws_ping(r, r.ws_pong_timeout_ms)
       sync_failed_again(r)
       r.mend_tried.clear()
+      tell_seen(r)
       put_out_due(r)
     }
   } else if kind == "ws_pong_timeout" {
@@ -6654,6 +6710,12 @@ fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
     here_said_ms: 0L,
     here: Map::new(),
     here_anew: [],
+    here_left: Map::new(),
+    line_ms: 0L,
+    seen_due: true,
+    seen_goes: false,
+    unseen_told: Map::new(),
+    held: Map::new(),
     ws_retry_attempt: 0,
     admit_retry_attempt: 0,
     ensuring_guest: false,
