@@ -186,6 +186,24 @@ test("cancel while reading or connecting drops late fetch results even when an i
   assert.deepEqual(calls, [["http", 7, 204, ""]]);
 });
 
+test("what the browser says of the network is passed on, and no request is judged by it", async t => {
+  const { bind, calls, http, imp } = fixture(t);
+  bind();
+  let online;
+  Object.defineProperty(navigator, "onLine", { configurable: true, get: () => online });
+  t.after(() => delete navigator.onLine);
+  assert.equal(imp.ml_web_offline(), 0);
+  online = true;
+  assert.equal(imp.ml_web_offline(), 0);
+  online = false;
+  assert.equal(imp.ml_web_offline(), 1);
+  // It may be wrong, and a message may well be there whose answer was lost.
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("lost"); });
+  assert.equal(http(1, "POST", "{}"), 1);
+  await setImmediate();
+  assert.deepEqual(calls, [["http", 1, 0, "lost"]]);
+});
+
 test("fetch rejection and a broken response each finish once with status zero", async t => {
   const { bind, calls, http } = fixture(t);
   bind();

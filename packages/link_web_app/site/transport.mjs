@@ -184,6 +184,7 @@ export function makeTransport(onOp, allowed, { lang, safari, onError }) {
     ml_web_lang: (ptr, cap) => write(ptr, cap, lang),
     ml_web_opened_in_safari: () => safari ? 1 : 0,
     ml_web_origin: (ptr, cap) => write(ptr, cap, location.origin),
+    ml_web_offline: () => navigator.onLine === false ? 1 : 0,
     ml_web_rand_fill(ptr, len) {
       if (!ptr || len <= 0 || !globalThis.crypto?.getRandomValues) return 0;
       const dst = bytes(ptr, len);
