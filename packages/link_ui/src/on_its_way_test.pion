@@ -249,11 +249,18 @@ test "what a page has to do with each thing it is told does not grow with all th
       let mut most = 0
       signals::set_fanout_limit(1)
       signals::set_on_fanout(Some(fn(_at : String, n : Int) -> Unit { if n > most { most = n } }))
-      let told = fn() -> Int {
+      let told = fn(at : Int64) -> (Int, Int) {
         most = 0
-        tell([model::Ev::HydrateClock(1797866500000L)])
+        tell([model::Ev::HydrateClock(at)])
         t.frame(ms=16.0)
-        most
+        let clock = most
+        most = 0
+        // A clock tick can leave the chat entirely alone. A change of connection reaches it.
+        for state in [model::ConnectionState::Offline, .Online] {
+          tell([.ConnectionStateChanged(state)])
+          t.run_for(400.0)
+        }
+        (clock, most)
       }
       let says = fn(i : Int) -> Unit {
         let id = "m-\{i}"
@@ -267,9 +274,10 @@ test "what a page has to do with each thing it is told does not grow with all th
         t.run_for(1200.0)
       }
       says(0)
-      let one = told()
+      let (tick_one, one) = told(1797866501000L)
       for i in 1..<9 { says(i) }
-      let nine = told()
+      let (tick_nine, nine) = told(1797866510000L)
+      debug_assert(tick_one > 0 && (tick_nine - tick_one) * 2 < 8, "clock followers after one and nine messages: \{tick_one}, \{tick_nine}")
       debug_assert(one > 0 && (nine - one) * 2 < 8, "\{if phone { "phone" } else { "desktop" }}: \{one} parts of the page follow it after one, and \{nine} after eight more")
     })
   }
@@ -476,6 +484,99 @@ test "desktop send status and retry stay below my bubble with the sides open or 
   })
 }
 
+test "each of my lines on a desktop says how far it is itself, sent again, forgotten or out, and in another chat" {
+  iw_open(false, fn(t, tell, done) {
+    let mut here = ""
+    let mut other = ("", "")
+    for r in room_looks(ts_snapshot(false, None)) { if r.id == "ch-billing" { here = r.name } else if other.0 == "" && r.over == "" { other = (r.id, r.name) } }
+    let one = fn(chat : String, id : String, state : model::SendState) {
+      model::UnsentMessage::{ channel_id: chat, req_id: id, body: "words-" + id, at_ms: 1797866500000L, state, alone: false }
+    }
+    let told = fn(all : Array[model::Ev]) { tell(all); t.run_for(1400.0) }
+    let press = fn(words : String) { iw_tap(t, words); t.run_for(1400.0) }
+    let open = fn(title : String) { test_open_history(t); t.click(view::Role::Button, label=title); t.run_for(1400.0) }
+    let slow = model::say_not_sent(lang(), .Slow)
+    let again = model::say_not_sent(lang(), .Again)
+    let maybe = model::say_maybe_sent(lang())
+    let goes = model::say_sending(lang())
+    let says = fn(all : Array[(String, Int)], when : String) {
+      for one in all { let n = iw_count(t, one.0); debug_assert(n == one.1, "\{when}: \{n} times \{one.0}, not \{one.1}") }
+    }
+    let last = fn() { done.v[done.v.length() - 1] }
+    told([.UnsentMessages([one("ch-billing", "a", .NotSent(.Slow)), one("ch-billing", "b", .Unsure), one("ch-billing", "c", .Sending), one(other.0, "d", .NotSent(.Again))].to_imm())])
+    says([(slow, 1), (maybe, 1), (goes, 1), (again, 0), ("words-d", 0)], "each its own")
+    // (it comes to nothing in the same way before that is seen: what stands there is for the one there is now)
+    iw_tap(t, say_send_again())
+    told([.MessageSendResult("a", "ch-billing", false, false, .NotSent(.Slow))])
+    says([(slow, 1), (maybe, 1), (goes, 1)], "in vain")
+    press(say_send_again())
+    says([(slow, 0), (maybe, 1), (goes, 2)], "sent again")
+    let mut n = 0
+    for c in done.v { if c is model::Cmd::SendAgain("ch-billing", "a") { n = n + 1 } }
+    debug_assert(n == 2, "sent again \{n} times")
+    press(say_ask_no_more())
+    debug_assert(last() is model::Cmd::DiscardPendingSend("ch-billing", "b"), "the one it stands under is forgotten")
+    says([("words-b", 0), (maybe, 0), (goes, 2)], "forgotten")
+    told([.HydrateMessage(model::ChatMessage::{ ..ts_snapshot(true, None).messages[0], seq: 9L, body: "words-c", sent_at_ms: 1797866500400L }), .MessageSendResult("c", "ch-billing", true, false, .Nothing)])
+    says([("words-a", 1), ("words-c", 1), (goes, 1)], "out")
+    open(other.1)
+    says([("words-d", 1), (again, 1), (goes, 0), ("words-a", 0)], "in the other chat")
+    press(say_do_not_send())
+    debug_assert(last() is model::Cmd::DiscardPendingSend(id, "d") && id == other.0, "there too")
+    says([("words-d", 0), (again, 0)], "forgotten there")
+    told([.MessageSendResult("a", "ch-billing", false, false, .NotSent(.Slow))])
+    says([(slow, 0)], "it says so where it is alone")
+    open(here)
+    says([("words-a", 1), ("words-c", 1), (slow, 1), (goes, 0)], "back in the first")
+  })
+}
+
+// (with a reader of the whole page under each, one thing told would be told to more of them than the limit)
+test "forty lines of mine on their way leave a desktop no more to do with each thing it is told than one does" {
+  let p = once_page(false)
+  let t = p.t
+  t.click(view::Role::Button, label=model::say_copy_link_for_them(lang()))
+  t.run_for(420.0)
+  p.chat_made("ch-new")
+  t.set_fanout_limit(32)
+  let mine = fn(from : Int, to : Int, state : model::SendState) -> model::Ev {
+    let all : Array[model::UnsentMessage] = []
+    for i in from..<to { all.push(model::UnsentMessage::{ channel_id: "ch-new", req_id: "m-\{i}", body: "line \{i}", at_ms: p.now.v + i.to_int64(), state, alone: false }) }
+    model::Ev::UnsentMessages(all.to_imm())
+  }
+  let told = fn(what : String, all : Array[model::Ev]) {
+    for ev in all { (p.emit)(ev) }
+    t.frame(ms=16.0)
+    t.run_for(1400.0)
+    let over = t.fanout_faults()
+    debug_assert(over.length() == 0, what + ": " + (if over.length() > 0 { over[0] } else { "" }))
+  }
+  let says = fn(words : String, least : Int) { let n = iw_count(t, words); debug_assert(n >= least, "\{n} times \{words}, not \{least}") }
+  for i in 0..<40 { (p.emit)(mine(0, i + 1, .WaitsForPeer)); t.frame(ms=16.0) }
+  told("all written", [])
+  says("line 0", 1)
+  says(say_seen_once_in(), 1)
+  told("the clock", [.HydrateClock(p.now.v + 60000L)])
+  told("no network", [.ConnectionStateChanged(.Offline)])
+  told("the network", [.ConnectionStateChanged(.Online)])
+  told("somebody is in", [.HydrateChannel(lt_chat(p.like.onboarding.channels[0], true))])
+  told("they go out", [mine(0, 40, .Sending)])
+  says(model::say_sending(lang()), 5)
+  told("no network for them", [.ConnectionStateChanged(.Offline)])
+  says(model::say_sends_when_back(lang()), 5)
+  told("a network for them", [.ConnectionStateChanged(.Online)])
+  told("in vain", [mine(0, 40, .NotSent(.Slow))])
+  says(model::say_not_sent(lang(), .Slow), 3)
+  told("the clock again", [.HydrateClock(p.now.v + 120000L)])
+  let out : Array[model::Ev] = [mine(40, 40, .Sending)]
+  for i in 0..<40 {
+    out.push(.HydrateMessage(model::ChatMessage::{ ..lt_said(p.like.messages[0], i.to_int64() + 1L, .MyHuman, "line \{i}"), who: model::Who::myself(), sent_at_ms: p.now.v + 1000L + i.to_int64() }))
+  }
+  told("all out", out)
+  debug_assert(iw_count(t, model::say_not_sent(lang(), .Slow)) == 0 && iw_count(t, "line 39") == 1, "nothing stands under them any more")
+  (p.close)()
+}
+
 test "the first example stops following an invitation once it went out" {
   let (page, _) = iw_page()
   let worker = ui::Worker::inline(fn(_c : model::Cmd, _e : (model::Ev) -> Unit) -> Unit {})
@@ -487,13 +588,50 @@ test "the first example stops following an invitation once it went out" {
     intro_first(flow, CardOf::Chat(room))
   })
   debug_assert(!example.untracked())
-  page.say()
+  page.send_message(room, "one", 5L)
   debug_assert(!example.untracked() && reads.v == 1, "an update in a chat cannot bring the example back")
   flow.is_linked(room, false)
   let _ = example.untracked()
-  page.say()
+  page.send_message(room, "two", 6L)
   let _ = example.untracked()
   debug_assert(reads.v == 3, "while the invitation is unsent the example still follows it")
   example.dispose()
   worker.close()
+}
+
+test "a pending message at startup belongs to its own chat after a second one arrives" {
+  let base = ts_snapshot(false, None)
+  let a = model::UnsentMessage::{ channel_id: "ch-refactor", req_id: "a", body: "before", at_ms: base.now_ms, state: .WaitsForPeer, alone: false }
+  let b = model::UnsentMessage::{ ..a, channel_id: "ch-billing", req_id: "b", body: "after", state: .NotSent(.Slow) }
+  let waiting = model::ChannelRecoverability::{ ..base.onboarding.channels[1], peer_user_id: "", peer_handle: "", peer_display_name: "", made_by_me: true }
+  let snap = model::UiSnapshot::{ ..base,
+    onboarding: model::OnboardingState::{ ..base.onboarding, channels: [base.onboarding.channels[0], waiting] },
+    room_tasks: [(a.channel_id, "the first chat")],
+    unsent: [model::OnItsWay::{ said: a, told: true, asked: false, place: 1L }],
+  }
+  let tell = signals::ref_new(fn(_ev : model::Ev) -> Unit { () })
+  let removed : Array[String] = []
+  let worker = ui::Worker::inline(fn(cmd : model::Cmd, emit : (model::Ev) -> Unit) -> Unit {
+    tell.v = emit
+    if cmd is model::Cmd::DiscardPendingSend(cid, req) { removed.push(cid + "/" + req) }
+  })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    build_desktop_view(root, worker, initial_snapshot=snap)
+  }, w=1280.0, h=844.0, theme=ui::Theme::light)
+  worker.send(.RefreshAll)
+  t.run_for(420.0)
+  (tell.v)(.UnsentMessages([a, b].to_imm()))
+  t.run_for(720.0)
+  debug_assert(iw_count(t, "after") == 1, "the failed one is in the open chat")
+  t.click(view::Role::Button, label=say_do_not_send())
+  t.run_for(720.0)
+  debug_assert(iw_count(t, "after") == 0, "the failed one is gone")
+  test_open_history(t)
+  t.click(view::Role::Button, label=chat_called(snap, waiting))
+  t.run_for(1400.0)
+  debug_assert(t.all(view::Role::Button, label=chat_called(snap, waiting)).length() == 0, "back in the chat")
+  debug_assert(iw_count(t, "before") == 1, "the other chat still has its message")
+  worker.close()
+  t.dispose()
+  debug_assert(removed == ["ch-billing/b"], "the one in sight, got " + removed.join(", "))
 }

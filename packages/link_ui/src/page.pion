@@ -7,6 +7,30 @@ import "signals"
 import "ui"
 import "view"
 
+/// What the page's data is about. A part that names what it goes by (`Page::about`) is not woken by the rest: a chat has
+/// dozens of them up, and most of what it is told concerns a few.
+#derive(Eq)
+enum About {
+  /// Me on this device, which app opens it and whether its chats open.
+  Me
+  /// Which chats there are, and whose link was opened.
+  Where
+  /// Each chat: who is in it, what it is for, and what came of it.
+  Chats
+  /// What is said, or on its way, and how much of that is here.
+  Said
+  /// Whatever changes.
+  All
+  /// What the AIs of a chat are at, by themselves and by the host.
+  Status
+  /// The AIs that are in or coming, and the time their links go by.
+  Ais
+  /// Who is there now, and whether the service is.
+  Here
+  /// My other devices, and signing in to have them.
+  Devices
+}
+
 /// The page's data: `told` as the events so far leave it, `shown` as the page reads it.
 struct Page {
   /// Only the standalone desktop that supplies local file handling opts in.
@@ -14,7 +38,10 @@ struct Page {
   told : signals::Ref[model::UiSnapshot]
   shown : signals::Ref[model::UiSnapshot]
   rev : signals::Signal[Int]
-  /// The revision that added just the final message to the previous snapshot.
+  /// How often each of these came out otherwise, in the order they are told in: which page is up before what is on it, and
+  /// what is said before the rows of that.
+  abouts : Array[(About, signals::Signal[Int])]
+  /// The history revision that added just the final message to the preceding rows.
   appended : signals::Ref[Int]
   /// The hold still on (0: none), that of what goes from one place to another (`on_its_way`), and how many there were.
   hold : signals::Ref[Int]
@@ -62,11 +89,20 @@ struct Page {
 }
 
 fn Page::new(first : model::UiSnapshot, computer_enabled~ : Bool = false) -> Page {
+  let rev = signals::signal(0)
+  // The host can hand us a page that already has messages on their way.
+  // A row's place follows it across chats, including the first one made here.
+  let mut last_place = 0L
+  for u in first.unsent { if u.place > last_place { last_place = u.place } }
   Page::{
     computer_enabled,
     told: signals::ref_new(first),
     shown: signals::ref_new(first),
-    rev: signals::signal(0),
+    rev,
+    abouts: [
+      (.Me, signals::signal(0)), (.Where, signals::signal(0)), (.Chats, signals::signal(0)), (.Said, signals::signal(0)), (.All, rev),
+      (.Status, signals::signal(0)), (.Ais, signals::signal(0)), (.Here, signals::signal(0)), (.Devices, signals::signal(0)),
+    ],
     appended: signals::ref_new(-1),
     hold: signals::ref_new(0),
     way: signals::ref_new(0),
@@ -80,7 +116,7 @@ fn Page::new(first : model::UiSnapshot, computer_enabled~ : Bool = false) -> Pag
     does: signals::ref_new(fn(_c : model::Cmd) -> Unit { () }),
     makes_chat: signals::ref_new(fn() -> Unit { () }),
     copies: signals::ref_new(fn(_words : String) -> Unit { () }),
-    places: signals::ref_new(0L),
+    places: signals::ref_new(last_place),
     sent_here: signals::ref_new(("", 0L)),
     landed: signals::ref_new(Map::new()),
     went: signals::ref_new([]),
@@ -93,10 +129,73 @@ fn Page::new(first : model::UiSnapshot, computer_enabled~ : Bool = false) -> Pag
   }
 }
 
-/// What is shown, read again as it changes.
+/// What is shown, read again as anything of it changes.
 fn Page::now(self : Page) -> model::UiSnapshot {
   let _ = self.rev.get()
   self.shown.v
+}
+
+/// The same, read again only as one of `these` does: whoever asks goes by nothing else of it.
+fn Page::about(self : Page, these : Array[About]) -> model::UiSnapshot {
+  for one in self.abouts { if these.contains(one.0) { let _ = one.1.get() } }
+  self.shown.v
+}
+
+/// Only these inputs can change a row in the history. Each counter only increases.
+/// A single delivery advances their sum by one even with clock or presence updates
+/// in between. A changed roster or report in the same batch prevents an append.
+fn Page::history_revision(self : Page) -> Int {
+  let mut revision = 0
+  for one in self.abouts {
+    match one.0 {
+      .Chats | .Said | .Status => revision = revision + one.1.get()
+      _ => ()
+    }
+  }
+  revision
+}
+
+/// Whether it came out as it was. A field that is in none of these is read by `now` alone.
+fn About::same(self : About, was : model::UiSnapshot, now : model::UiSnapshot) -> Bool {
+  let p = was.onboarding
+  let q = now.onboarding
+  match self {
+    .Me => was.newer_app == now.newer_app && was.is_guest == now.is_guest && was.opens == now.opens && was.removed_by == now.removed_by &&
+      p.account_email == q.account_email && p.account_signed_in == q.account_signed_in && p.handle == q.handle &&
+      p.display_name == q.display_name && p.root_id_short == q.root_id_short && p.needs_device_recovery == q.needs_device_recovery &&
+      p.recovery_root_short == q.recovery_root_short && p.recovery_code_unconfirmed == q.recovery_code_unconfirmed &&
+      p.history_recovery_pending == q.history_recovery_pending && p.recovery_enabled == q.recovery_enabled &&
+      p.recovery_method == q.recovery_method && p.recovery_drill_passed == q.recovery_drill_passed &&
+      p.is_last_device == q.is_last_device && p.recovered_since_seq == q.recovered_since_seq &&
+      p.device_platform == q.device_platform && p.hw_presence_label == q.hw_presence_label
+    .Where => signals::same_value(was.link_from, now.link_from) && was.link_account_type == now.link_account_type && same_chats(p.channels, q.channels)
+    .Chats => signals::same_value(p.channels, q.channels) && signals::same_value(was.undone, now.undone) &&
+      signals::same_value(was.rooms_out_of_reach, now.rooms_out_of_reach) && signals::same_value(was.room_doubts, now.room_doubts) &&
+      signals::same_value(was.people_doubted, now.people_doubted) && signals::same_value(was.room_tasks, now.room_tasks) &&
+      signals::same_value(was.peer_account_types, now.peer_account_types)
+    // (a chat may have thousands: whoever changes one of them makes the list anew, so none is looked through for this)
+    .Said => signals::same_ref(was.messages, now.messages) && signals::same_ref(was.messages_before, now.messages_before) &&
+      signals::same_ref(was.unsent, now.unsent) && signals::same_value(was.link_from, now.link_from) &&
+      signals::same_value(was.rooms_not_whole, now.rooms_not_whole) && signals::same_value(was.rooms_waiting_device, now.rooms_waiting_device)
+    .All => false
+    // (the host's own are made anew each time they are asked for)
+    .Status => signals::same_value(was.statuses, now.statuses) && signals::same_value(was.ai_sessions, now.ai_sessions)
+    .Ais => was.now_ms == now.now_ms && was.ai_step == now.ai_step && was.identity_prep == now.identity_prep &&
+      was.identity_prep_pending == now.identity_prep_pending && signals::same_value(was.links, now.links) &&
+      signals::same_value(was.ai_waits, now.ai_waits) && signals::same_value(was.asides, now.asides) && was.ai_elsewhere == now.ai_elsewhere
+    .Here => was.online == now.online && was.ws_connected == now.ws_connected && was.connection_state == now.connection_state &&
+      signals::same_value(was.here, now.here)
+    // (`afk_in` goes by `sign_in`)
+    .Devices => was.pair == now.pair && was.sign_in == now.sign_in && was.kept_elsewhere == now.kept_elsewhere &&
+      signals::same_value(was.devices, now.devices)
+  }
+}
+
+fn same_chats(a : Array[model::ChannelRecoverability], b : Array[model::ChannelRecoverability]) -> Bool {
+  if signals::same_ref(a, b) { return true }
+  if a.length() != b.length() { return false }
+  for i, ch in a { if ch.channel_id != b[i].channel_id { return false } }
+  true
 }
 
 /// What is told is shown from now on (once a sync under way has told all of it, and what goes to its place is there).
@@ -112,8 +211,11 @@ fn Page::say(self : Page) -> Unit {
       None => ()
     }
     self.afk_in.v = afk_account(self.told.v, self.afk_in.v)
+    let was = self.shown.v
     self.shown.v = self.told.v
-    self.rev.set(self.rev.untracked() + 1)
+    signals::batch(fn() {
+      for one in self.abouts { if !one.0.same(was, self.shown.v) { one.1.set(one.1.untracked() + 1) } }
+    })
   }
 }
 
@@ -204,9 +306,10 @@ fn Page::on_its_way(self : Page, channel_id : String) -> Unit {
   })
 }
 
-/// A part of `parent`, laid out as though made in it, made again only as what it `sees` of the data changes.
-fn Page::part[K : Eq](self : Page, parent : view::View, sees : (model::UiSnapshot) -> K, make : (view::View, model::UiSnapshot) -> Unit) -> Unit {
-  parent.switch_by(fn() { sees(self.now()) }, fn(v : view::View, _k : K) -> Unit { make(v, self.shown.v) }, contents=true)
+/// A part of `parent`, laid out as though made in it, made again only as what it `sees` of the data changes, which is about
+/// `these`.
+fn Page::part[K : Eq](self : Page, parent : view::View, these : Array[About], sees : (model::UiSnapshot) -> K, make : (view::View, model::UiSnapshot) -> Unit) -> Unit {
+  parent.switch_by(fn() { sees(self.about(these)) }, fn(v : view::View, _k : K) -> Unit { make(v, self.shown.v) }, contents=true)
 }
 
 /// What a row goes by on the page.
@@ -215,29 +318,22 @@ fn Page::row_key(self : Page, r : model::SaidRow) -> Int64 { if r.by_link { by_l
 /// What they said first goes by this: the same row as their link has it and as the chat does.
 let by_link_key : Int64 = -4611686018427387904L
 
-/// What a room says of itself in a list and over its messages.
+/// What is read in the list. Presence changes separately, without reading the messages again.
 #derive(Eq)
 struct RoomLook {
   id : String
-  /// What it is called: `chat_called`.
   name : String
-  /// Whether nobody took up the link yet.
-  waits : Bool
-  /// What the AIs are to do there ("": not said).
-  task : String
-  /// What stands under that, whether it waits for me, and when the last message was said.
   line : String
   asks : Bool
   /// The state of the button, separate from its name and any personal text.
   list_state : String
-  seats : Array[Seat]
   at_ms : Int64
-  /// When it ends (`""`: it stays), and whether that is soon.
-  ends : String
-  ends_soon : Bool
-  /// What ended it, in words (`""`: it goes on).
   over : String
-  /// Whether there is anything in its menu.
+}
+
+struct RoomHead {
+  name : String
+  ends : String
   has_menu : Bool
 }
 
@@ -265,34 +361,63 @@ fn chat_called(cur : model::UiSnapshot, ch : model::ChannelRecoverability) -> St
   if first != "" { first } else { shown_room_name(ch) }
 }
 
-fn room_look(cur : model::UiSnapshot, ch : model::ChannelRecoverability, preview~ : Bool = true, links~ : Option[LinkFlow] = None) -> RoomLook {
-  let asks = preview && room_asks(cur, ch.channel_id)
-  let early = preview && !asks && model::room_waits(ch) && links is Some(flow) && flow.waiting_for_link(CardOf::Chat(ch.channel_id))
+fn room_look(cur : model::UiSnapshot, ch : model::ChannelRecoverability) -> RoomHead {
+  RoomHead::{
+    name: chat_called(cur, ch),
+    ends: if ch.over == model::ChatEnd::GoesOn { room_ends_label(ch, cur.now_ms) } else { "" },
+    has_menu: has_menu(cur, ch),
+  }
+}
+
+fn room_preview(cur : model::UiSnapshot, ch : model::ChannelRecoverability, links : Option[LinkFlow]) -> RoomLook {
+  let asks = room_asks(cur, ch.channel_id)
+  let early = !asks && model::room_waits(ch) && links is Some(flow) && flow.waiting_for_link(CardOf::Chat(ch.channel_id))
   let state = if asks { say_waits_for_you() } else if early { invite_not_ready() } else { "" }
   RoomLook::{
     id: ch.channel_id,
     name: chat_called(cur, ch),
-    waits: model::room_waits(ch),
-    task: model::room_task(cur, ch.channel_id),
     // Nobody can read the words yet while the link waits.
-    line: if early { state } else if preview { row_line(cur, ch.channel_id, links~) } else { "" },
+    line: if early { state } else { row_line(cur, ch.channel_id, links~) },
     asks,
     list_state: state,
-    seats: room_seats(cur, ch.channel_id),
-    at_ms: if preview { model::room_latest_ms(cur, ch.channel_id) } else { 0L },
-    ends: if ch.over == model::ChatEnd::GoesOn { room_ends_label(ch, cur.now_ms) } else { "" },
-    ends_soon: room_ends_soon(ch, cur.now_ms),
+    at_ms: model::room_latest_ms(cur, ch.channel_id),
     over: ch.over.words(),
-    has_menu: has_ai_session(cur, ch.channel_id) || room_menu(cur, ch).length() > 0,
   }
+}
+
+fn LinkFlow::previews(self : LinkFlow) -> Array[RoomLook] {
+  room_looks(self.page.about([.Chats, .Said, .Status]), links=self)
+}
+
+/// Group once instead of looking through the other chats for each row. Keep the order
+/// within each chat, including rows from a sync that arrived together.
+fn grouped_by_chat[T](rows : Array[T], chat : (T) -> String) -> Map[String, Array[T]] {
+  let groups : Map[String, Array[T]] = Map::new()
+  for row in rows {
+    let id = chat(row)
+    match groups.get(id) {
+      Some(group) => group.push(row)
+      None => groups.set(id, [row])
+    }
+  }
+  groups
 }
 
 /// The rooms as they are listed: those that go on, then those that are over, each with what was said last on top (a link
 /// just made over them all).
 fn room_looks(cur : model::UiSnapshot, links? : LinkFlow) -> Array[RoomLook] {
   let out : Array[RoomLook] = []
-  for ch in cur.onboarding.channels {
-    let look = room_look(cur, ch, links~)
+  let rooms = cur.onboarding.channels
+  if rooms.length() == 0 { return out }
+  if rooms.length() == 1 { return [room_preview(cur, rooms[0], links)] }
+  let history = grouped_by_chat(cur.messages, fn(m : model::ChatMessage) { m.channel_id })
+  let pending = grouped_by_chat(cur.unsent, fn(u : model::OnItsWay) { u.said.channel_id })
+  for ch in rooms {
+    let one = model::UiSnapshot::{ ..cur,
+      messages: match history.get(ch.channel_id) { Some(rows) => rows; None => [] },
+      unsent: match pending.get(ch.channel_id) { Some(rows) => rows; None => [] },
+    }
+    let look = room_preview(one, ch, links)
     let mut at = out.length()
     while at > 0 && room_before(look, out[at - 1]) {
       at = at - 1
@@ -310,6 +435,10 @@ fn room_before(a : RoomLook, b : RoomLook) -> Bool {
   let new_a = a.over == "" && a.at_ms == 0L
   let new_b = b.over == "" && b.at_ms == 0L
   if new_a || new_b { new_a && !new_b } else { a.at_ms > b.at_ms }
+}
+
+fn has_menu(cur : model::UiSnapshot, ch : model::ChannelRecoverability) -> Bool {
+  has_ai_session(cur, ch.channel_id) || room_menu(cur, ch).length() > 0
 }
 
 /// What a room's menu holds, each with the page that asks before it is done. A room that is over has nobody to remove and
@@ -371,9 +500,9 @@ fn room_out_of_reach(cur : model::UiSnapshot, channel_id : String) -> Bool {
 }
 
 /// (the last message left out: it is not said over the room)
-fn room_head(cur : model::UiSnapshot, channel_id : String) -> Option[RoomLook] {
+fn room_head(cur : model::UiSnapshot, channel_id : String) -> Option[RoomHead] {
   match model::find_channel(cur, channel_id) {
-    Some(ch) => Some(room_look(cur, ch, preview=false))
+    Some(ch) => Some(room_look(cur, ch))
     None => None
   }
 }
@@ -554,7 +683,7 @@ fn is_last_room(cur : model::UiSnapshot, id : String) -> Bool {
 /// Beside a page's name, small, while the service has been out of reach for a while (`ConnConfig::offline_grace_ms`).
 /// It has room of its own there, so that nothing moves as it comes and goes; all else works as ever meanwhile.
 fn reconnecting_words(beside : view::View, desk : Bool, page : Page) -> Unit {
-  beside.show(fn() { model::is_offline(page.now()) }, fn(at : view::View) -> Unit {
+  beside.show(fn() { model::is_offline(page.about([.Here])) }, fn(at : view::View) -> Unit {
     let _ = at.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).alpha(view::Live::By(motion::fades_in(at, ms=200.0)))
     let _ = side_words(at, desk, fn() { say_reconnecting() }, if desk { 12.0 } else { 13.0 }, 400, 18.0, fn(t) { t.ink2 }).shorter(view::Live::Is([""]))
   }, along_row=true)
