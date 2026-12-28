@@ -671,19 +671,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         let line = node.children[index];
         if (!line) {
           line = element("span", "", "agent");
-          line.setAttribute("role", "group");
-          const name = element("bdi");
-          name.setAttribute("aria-hidden", "true");
-          line.append(name);
+          line.append(element("bdi"), element("span", w.recentlyActive, "agent-status"));
           node.append(line);
         }
         const now = disconnected() ? null : r.aiNow.get(link.link_id);
-        const owner = agentName(link);
-        showAgentName(line.firstElementChild, owner, link);
+        showAgentName(line.firstElementChild, agentName(link), link);
         line.classList.toggle("arriving", state.arrival === link.link_id);
-        line.setAttribute("aria-label", owner);
-        if (now === "Listens" || now === "Works") line.setAttribute("aria-description", w.recentlyActive);
-        else line.removeAttribute("aria-description");
+        line.lastElementChild.hidden = now !== "Listens" && now !== "Works";
       });
     }
     agents.hidden = !mine.length && !theirs.length;
