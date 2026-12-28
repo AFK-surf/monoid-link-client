@@ -141,30 +141,34 @@ fn Page::drop_unsent(self : Page, channel_id : String, req_id : String) -> Unit 
 /// If a send succeeded, MessageAt has already associated its place with the delivered message, when known.
 fn Page::unsent_told(self : Page, told : ImmArray[model::UnsentMessage]) -> Unit {
   let all : Array[model::OnItsWay] = []
-  let was = self.told.v.unsent
-  for one in told {
+  // A later message can reach the device before an earlier one. Keep every
+  // row already on screen in its place until it gets its own receipt.
+  let index : Map[String, Map[String, Int]] = Map::new()
+  for i, one in told {
+    guard index.get(one.channel_id) is Some(in_room) else {
+      let found : Map[String, Int] = Map::new()
+      found.set(one.req_id, i)
+      index.set(one.channel_id, found)
+      continue
+    }
+    in_room.set(one.req_id, i)
+  }
+  for u in self.told.v.unsent {
+    guard index.get(u.said.channel_id) is Some(in_room) && in_room.get(u.said.req_id) is Some(i) && i >= 0 else {
+      if !u.told { all.push(u) }
+      continue
+    }
+    let one = told[i]
+    in_room.set(one.req_id, -1)
+    let asked = u.asked && one.state != model::SendState::WaitsForPeer
+    let said = model::UnsentMessage::{ ..one, at_ms: u.said.at_ms, state: if asked { .Sending } else { one.state } }
+    all.push(model::OnItsWay::{ ..u, said, told: true, asked })
+  }
+  for i, one in told {
+    guard index.get(one.channel_id) is Some(in_room) && in_room.get(one.req_id) == Some(i) else { continue }
     // An older copy of the outbox can race a receipt from the other worker.
     if self.landed.v.get(one.channel_id) is Some(chat) && chat.sent.get(one.req_id) is Some(_) { continue }
-    let mut at_ms = one.at_ms
-    let mut asked = false
-    let mut place = 0L
-    for u in was {
-      if u.said.channel_id == one.channel_id && u.said.req_id == one.req_id {
-        at_ms = u.said.at_ms
-        asked = u.asked
-        place = u.place
-      }
-    }
-    if place == 0L { place = self.next_place() }
-    all.push(model::OnItsWay::{ said: model::UnsentMessage::{ ..one, at_ms: at_ms, state: if asked && one.state != model::SendState::WaitsForPeer { model::SendState::Sending } else { one.state } }, told: true, asked: asked && one.state != model::SendState::WaitsForPeer, place })
-  }
-  for u in was {
-    let mut listed = false
-    for one in told {
-      if u.said.channel_id == one.channel_id && u.said.req_id == one.req_id { listed = true }
-    }
-    if listed { continue }
-    if !u.told { all.push(u) }
+    all.push(model::OnItsWay::{ said: one, told: true, asked: false, place: self.next_place() })
   }
   self.set_unsent(all)
 }
@@ -292,6 +296,26 @@ fn Page::message_came(self : Page, m : model::ChatMessage) -> Unit {
 }
 
 fn Page::has_landed(self : Page, m : model::ChatMessage) -> Bool { !model::is_unsent(m) && self.key_of(m) >= model::unsent_from }
+
+/// A later message can land above one that is still waiting for a retry.
+/// Let the unsent one move down before showing the other in its new place.
+fn Page::lands_above(self : Page, row : view::View, moves : Goes, current : () -> model::ChatMessage) -> Unit {
+  let m = signals::untracked(current)
+  if !model::is_unsent(m) { return () }
+  row.reacts(fn() { model::is_unsent(current()) }, fn(sending : Bool) -> Unit {
+    if sending { return () }
+    let id = signals::untracked(current).channel_id
+    for u in self.shown.v.unsent {
+      if u.said.channel_id == id && u.seq() < m.seq {
+        moves.told(fn() {
+          let seen = comes_after_it(row, turn_in_ms, turn_in_ms)
+          let _ = row.alpha(.By(seen)).presses(.By(fn() { seen() > 0.0 }))
+        })
+        return ()
+      }
+    }
+  }, at_start=false)
+}
 
 /// What a message goes by on the page. One of mine keeps, as it lands, what it went by on its way: it is the same row.
 fn Page::key_of(self : Page, m : model::ChatMessage) -> Int64 {
