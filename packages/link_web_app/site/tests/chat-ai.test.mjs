@@ -1244,6 +1244,21 @@ test("native chat: speaking to my AI only", { timeout: 45000 }, async t => {
     assert.deepEqual(await commands("SendMessage"), []);
   });
 
+  await t.test("both lines of the private label follow the right edge of my bubble", async () => {
+    await mount({ width: 195, lang: "ja" });
+    await resume();
+    await line(0, "Friday afternoon");
+    const gaps = await read(`(() => {
+      const row = document.querySelector(".msg-center .msg-human.msg-private");
+      const label = row.querySelector(".msg-author");
+      const right = row.querySelector(".msg-bubble").getBoundingClientRect().right;
+      const text = document.createRange();
+      text.selectNodeContents(label);
+      return Array.from(text.getClientRects(), r => right - r.right);
+    })()`);
+    assert(gaps.length > 1 && gaps.every(d => Math.abs(d) < 1), String(gaps));
+  });
+
   await t.test("the private bubble keeps its own text and tail colors while sending and after delivery", async () => {
     await mount({ width: 390 });
     await resume();
