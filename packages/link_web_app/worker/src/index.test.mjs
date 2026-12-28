@@ -382,12 +382,18 @@ test("the address of an older app leads to where the newest is", async () => {
 
 test("the page that gives out the app is there once there is an app, and like the front page", async () => {
   const PAGE = "/app/download";
-  for (const p of ["/app", "/app/"]) {
-    const { resp, asked } = await ask(p);
-    assert.equal(resp.status, 404, p);
-    assert.equal(resp.headers.get("cache-control"), "no-store", p);
-    assert.deepEqual(asked, { assets: [PAGE], server: [] }, p);
+  // The app or an old installer may still send someone here after a rollback.
+  for (const method of ["GET", "HEAD"]) {
+    for (const p of ["/app", "/app/", "/app?from=lin", PAGE]) {
+      const { resp, asked } = await ask(p, { method });
+      assert.equal(resp.status, 302, p);
+      assert.equal(resp.headers.get("location"), "https://monoid.link/", p);
+      assert.equal(resp.headers.get("cache-control"), "no-store", p);
+      assert.equal(resp.headers.get("referrer-policy"), "no-referrer", p);
+      assert.deepEqual(asked, { assets: [PAGE], server: [] }, p);
+    }
   }
+  assert.equal((await ask("/app", { method: "POST" })).resp.status, 404);
   site.set(PAGE, ["application/octet-stream", "<!doctype html><title>app</title>"]);
   try {
     const front = (await ask("/")).resp.headers;
@@ -518,7 +524,8 @@ test("where signing in for the app ends there is a page, and what stands in its 
     assert.equal(resp.headers.get(h), front.get(h), h);
   }
   assert.deepEqual(asked, { assets: ["/app/signed-in"], server: [] });
-  for (const p of ["/app", "/app/", "/app/signed-in/", "/app/signed-in.html"]) assert.equal((await ask(p)).resp.status, 404, p);
+  for (const p of ["/app", "/app/"]) assert.equal((await ask(p)).resp.status, 302, p);
+  for (const p of ["/app/signed-in/", "/app/signed-in.html"]) assert.equal((await ask(p)).resp.status, 404, p);
 });
 
 test("the server is asked for its own paths only, and is told who asks by nobody but us", async () => {

@@ -338,9 +338,10 @@ test("the site has the way to the app and its page only while there is an app, a
       }
     },
   };
-  for (const [path, there] of [["/app", !!android], ["/app/", !!android], ["/app/android.json", !!android], ["/app/signed-in", true]]) {
+  for (const [path, missing] of [["/app", 302], ["/app/", 302], ["/app/android.json", 404], ["/app/signed-in", 200]]) {
     const reply = await worker.fetch(new Request("https://monoid.link" + path), { ASSETS });
-    assert.equal(reply.status, there ? 200 : 404, path);
+    assert.equal(reply.status, android ? 200 : missing, path);
+    if (reply.status === 302) assert.equal(reply.headers.get("location"), "https://monoid.link/");
   }
 });
 

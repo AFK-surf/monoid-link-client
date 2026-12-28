@@ -1,4 +1,4 @@
-function ios(ua, touch, platform) {
+export function ios(ua, touch, platform) {
   return /iPhone|iPad|iPod/i.test(ua) || (touch > 1 && (/Macintosh/i.test(ua) || /Mac/i.test(platform)));
 }
 
@@ -17,10 +17,12 @@ export function detectOpenedInSafari() {
   return /Safari\//i.test(ua) && !/Chrome|Chromium|CriOS|FxiOS|EdgiOS|Edg\/|OPR\/|Opera|Firefox|DuckDuckGo/i.test(ua);
 }
 
-// An app's embedded browser has its own storage. Ask for the system browser
-// only when linking devices. Ordinary chat invitations work in the app.
-export function pairingInApp(path, ua, touch, platform) {
-  if (path !== "/pair") return false;
-  if (ios(ua, touch, platform) && !/Safari\//i.test(ua)) return true;
+// A download may need the system browser too, even where an ordinary invitation works.
+export function inAppBrowser(ua) {
   return /MicroMessenger\/|\bQQ\/|Weibo|\bLark\/|Feishu|DingTalk\/|AlipayClient\/|AliApp\(|\bLine\/|FBA[NV]\/|Instagram|; wv\)/i.test(ua);
+}
+
+// Device pairing needs the same storage as the regular browser.
+export function pairingInApp(path, ua, touch, platform) {
+  return path === "/pair" && (inAppBrowser(ua) || (ios(ua, touch, platform) && !/Safari\//i.test(ua)));
 }
