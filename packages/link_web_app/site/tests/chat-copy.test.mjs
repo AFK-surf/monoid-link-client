@@ -76,7 +76,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
   await t.test("a late recall cannot replace the receipt of a newer invitation", async () => {
     await mount();
     await run('delayed = "return"');
-    await emit("HydrateLink", { ...myAI, channel_id: "first-chat", number: "1", call_back: "return" });
+    await emit("HydrateLink", { ...myAI, channel_id: "first-chat" });
     await emit("ChatHere", "first-chat", [], [["L", "Away"]]);
     await tap("#chat-help button");
     assert.deepEqual(await read("writes"), ["return"]);
@@ -91,7 +91,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     await mount();
     await tap("#copy-ai");
     await run('delayed = "return"');
-    await emit("HydrateLink", { ...myAI, channel_id: "first-chat", number: "1", call_back: "return" });
+    await emit("HydrateLink", { ...myAI, channel_id: "first-chat" });
     await emit("ChatHere", "first-chat", [], [["L", "Away"]]);
     await tap("#chat-help button");
     await emit("GivesNot", "first-chat", "WordsOf", "id of first-chat", "late");
@@ -104,7 +104,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     await mount();
     // (what `link_core::room_number_by_link` makes of the link L)
     const back = "monoid-link room history bnqpsdgy";
-    await emit("HydrateLink", { ...myAI, channel_id: "first-chat", number: "bnqpsdgy", call_back: back });
+    await emit("HydrateLink", { ...myAI, channel_id: "first-chat", call_back: back });
     await emit("ChatHere", "first-chat", [], [["L", "Away"]]);
     for (const times of [1, 2, 3]) {
       await tap("#chat-help button");
@@ -549,10 +549,10 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     assert.equal(await hint(), copied);
   });
 
-  await t.test("calling back an AI that has no number says how the copy went while the buttons are hidden", async () => {
+  await t.test("calling an AI back says how the copy went while the buttons are hidden", async () => {
     for (const ok of [true, false]) {
       await mount();
-      if (!ok) await run('delayed = "words for first-chat"; document.execCommand = () => false');
+      if (!ok) await run('delayed = "return"; document.execCommand = () => false');
       await emit("HydrateLink", { ...myAI, channel_id: "first-chat" });
       await emit("ChatHere", "first-chat", [], [["L", "Away"]]);
       await tap("#chat-help button");
@@ -561,7 +561,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
         await close();
       }
       assert(await read('document.querySelector("#ai-actions").hidden'));
-      assert.equal(await note(), ok ? copied : refused);
+      assert.equal(await note(), ok ? "已复制，粘贴给原来的 AI" : refused);
     }
   });
 

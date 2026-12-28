@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { browser } from "./chrome.mjs";
 
 export const myAI = { channel_id: "old", link_id: "L", owner_is_me: true,
-  state: "Connected", agent_label: "Claude", label: "我的 AI" };
+  state: "Connected", agent_label: "Claude", label: "我的 AI", call_back: "return" };
 export const theirAI = { ...myAI, link_id: "R", owner_is_me: false, agent_label: "Codex", label: "Maya 的 AI" };
 
 export function channel(channel_id, peer_user_id = "") {

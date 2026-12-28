@@ -168,7 +168,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     await mount();
     await resume();
     const link = { channel_id: "old", link_id: "L", owner_is_me: true,
-      state: "Connected", agent_label: "Codex", may_remove: true, number: "testroom", call_back: "return" };
+      state: "Connected", agent_label: "Codex", may_remove: true, call_back: "return" };
     await emit("HydrateLink", link);
     await emit("ChatHere", "old", ["peer"], [["L", "Away"]]);
     // With an AI in the bar the heading still reports the peer's
