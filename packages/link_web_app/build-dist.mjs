@@ -476,9 +476,11 @@ try {
   }
   fs.mkdirSync(path.join(outDir, path.dirname(SIGNED_IN)), { recursive: true });
   fs.writeFileSync(path.join(outDir, SIGNED_IN), signedIn);
-  // What the app asks to find out whether there is a newer one (`newest.pion` of `link_app` reads it).
+  // What the app asks to find out whether there is a newer one (`newest.pion` of `link_app` reads it). The Worker reads there
+  // how large the app is, to give out a part of it.
   if (android) {
-    fs.writeFileSync(path.join(outDir, "app/android.json"), JSON.stringify({ build: android.build, version: android.version }) + "\n");
+    const bytes = fs.statSync(path.join(outDir, android.file), { throwIfNoEntry: false })?.size;
+    fs.writeFileSync(path.join(outDir, "app/android.json"), JSON.stringify({ build: android.build, version: android.version, bytes }) + "\n");
   }
 
   const reportEntries = [

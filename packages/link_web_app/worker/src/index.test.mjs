@@ -20,6 +20,44 @@ const site = new Map([
   ["/app/android.json", [null, '{"build":7,"version":"0.1.0"}\n']],
 ]);
 
+// The runtime of the Workers has this one. It breaks off where a body is not as long as was said.
+globalThis.FixedLengthStream = class extends TransformStream {
+  constructor(length) {
+    let left = length;
+    super({
+      transform(piece, out) {
+        left -= piece.length;
+        assert(left >= 0, "longer than was said");
+        out.enqueue(piece);
+      },
+      flush: () => assert.equal(left, 0, "shorter than was said"),
+    });
+  }
+};
+
+// The host of the files gives a body in pieces of this many bytes. `given` is how many of the app went out the last time,
+// `left` whether nobody wanted the rest.
+const host = { piece: 3, given: 0, left: false };
+function inPieces(bytes, tells) {
+  let given = 0;
+  tells({ given, left: false });
+  return new ReadableStream({
+    type: "bytes",
+    pull(out) {
+      const into = out.byobRequest?.view;
+      const piece = bytes.subarray(given, given + Math.min(host.piece, into?.length ?? Infinity));
+      given += piece.length;
+      tells({ given });
+      if (!piece.length) out.close();
+      if (into) {
+        new Uint8Array(into.buffer, into.byteOffset).set(piece);
+        out.byobRequest.respond(piece.length);
+      } else if (piece.length) out.enqueue(new Uint8Array(piece));
+    },
+    cancel() { tells({ left: true }); },
+  });
+}
+
 function ask(pathname, init, cf) {
   const asked = { assets: [], server: [] };
   const env = {
@@ -29,10 +67,13 @@ function ask(pathname, init, cf) {
         asked.assets.push(p + search);
         const found = site.get(p);
         if (!found) return new Response("", { status: 404 });
+        assert(!["Range", "If-Range", "If-Match"].some(name => p === APK && req.headers.has(name)), "it gives files whole");
+        const bytes = Buffer.from(found[1]);
         const headers = found[0] ? { "Content-Type": found[0] } : {};
         headers.ETag = '"' + p + '"';
         if (req.headers.get("If-None-Match") === headers.ETag) return new Response(null, { status: 304, headers });
-        return new Response(req.method === "HEAD" ? null : found[1], { headers });
+        const body = inPieces(bytes, now => { if (p === APK) Object.assign(host, now); });
+        return new Response(req.method === "HEAD" ? null : body, { headers });
       },
     },
     MONOID_LINK_SERVER: {
@@ -242,6 +283,89 @@ test("the app for Android comes from the site as it is, and stays for good", asy
   assert.equal((await ask(APK, { method: "HEAD" })).resp.status, 200);
   assert.equal((await ask(APK, { headers: { "If-None-Match": '"' + APK + '"' } })).resp.status, 304);
   assert.equal((await ask(APK, { method: "POST" })).resp.status, 404);
+});
+
+test("a download of the app that broke off goes on from where it was", async () => {
+  const [kept, said] = [APK, "/app/android.json"].map(name => site.get(name));
+  const bytes = Buffer.from("PK\x03\x04 and all that follows");
+  const size = bytes.length;
+  const tag = '"' + APK + '"';
+  site.set(APK, [null, bytes]);
+  // (the host of the files says nowhere how long they are)
+  const says = app => site.set("/app/android.json", [null, JSON.stringify(app)]);
+  says({ build: 7, version: "0.1.0", bytes: size });
+  try {
+    for (host.piece of [1, 3, 10, size, 99]) {
+      for (let from = 0; from < size; from++) {
+        for (const last of ["", from, from + 1, from + 4, size - 1, size + 9]) {
+          const { resp, asked } = await ask(APK, { headers: { Range: `bytes=${from}-${last}`, "If-Range": tag } });
+          const to = last === "" ? size : Math.min(last + 1, size);
+          const when = `${from}-${last} in pieces of ${host.piece}`;
+          assert.equal(resp.status, 206, when);
+          assert.deepEqual(Buffer.from(await resp.arrayBuffer()), bytes.subarray(from, to), when);
+          assert.equal(resp.headers.get("content-range"), `bytes ${from}-${to - 1}/${size}`, when);
+          assert.equal(resp.headers.get("content-length"), String(to - from), when);
+          assert.equal(resp.headers.get("content-type"), "application/vnd.android.package-archive");
+          assert.equal(resp.headers.get("cache-control"), "public, max-age=31536000, immutable, no-transform");
+          assert.equal(resp.headers.get("etag"), tag);
+          assert.equal(resp.headers.get("accept-ranges"), "bytes");
+          assert.equal(resp.headers.get("x-content-type-options"), "nosniff");
+          assert.deepEqual(asked, { assets: [APK, "/app/android.json"], server: [] });
+        }
+      }
+    }
+    host.piece = 3;
+    await (await ask(APK, { headers: { Range: "bytes=4-8" } })).resp.arrayBuffer();
+    assert(host.left && host.given < size, "what comes after it is not read");
+    const some = (await ask(APK, { headers: { Range: "bytes=4-" } })).resp.body.getReader();
+    await some.read();
+    await some.cancel();
+    assert(host.left && host.given < size, "whoever goes in the middle of it lets go of the file");
+
+    const whole = async (headers, when) => {
+      const { resp } = await ask(APK, { headers });
+      assert.equal(resp.status, 200, when);
+      assert.deepEqual(Buffer.from(await resp.arrayBuffer()), bytes, when);
+      assert.equal(resp.headers.get("accept-ranges"), "bytes", when);
+      assert(!resp.headers.has("content-range"), when);
+    };
+    await whole({}, "nothing is there yet");
+    await whole({ Range: "bytes=4-", "If-Range": '"another"' }, "what is there is of another one");
+    for (const Range of ["bytes=-4", "bytes=0-1,4-5", "bytes=9-4", "bytes=", "lines=4-", "bytes=4"]) {
+      await whole({ Range }, Range);
+    }
+    says({ build: 8, version: "0.1.1", bytes: size + 9 });
+    await whole({ Range: "bytes=4-" }, "how large another version is says nothing of this one");
+    says({ build: 7, version: "0.1.0" });
+    await whole({ Range: "bytes=4-" }, "how large it is was not written down");
+    site.delete("/app/android.json");
+    await whole({ Range: "bytes=4-" }, "nothing was written down");
+    says({ build: 7, version: "0.1.0", bytes: size });
+
+    const refused = async (headers, status, range) => {
+      const { resp } = await ask(APK, { headers });
+      assert.equal(resp.status, status);
+      assert.equal(await resp.text(), "");
+      assert.equal(resp.headers.get("content-range"), range);
+      assert.equal(resp.headers.get("cache-control"), "no-store");
+      assert(host.left, "nobody wants the file");
+    };
+    await refused({ Range: `bytes=${size}-` }, 416, `bytes */${size}`);
+    await refused({ Range: "bytes=4-", "If-Match": '"another", "yet another"' }, 412, null);
+    for (const one of [tag, `"another", ${tag}`, "*"]) {
+      const { resp } = await ask(APK, { headers: { Range: "bytes=4-", "If-Match": one } });
+      assert.equal(resp.status, 206, one);
+      await resp.arrayBuffer();
+    }
+
+    const looks = await ask(APK, { method: "HEAD", headers: { Range: "bytes=4-" } });
+    assert.deepEqual([looks.resp.status, looks.resp.headers.get("accept-ranges"), looks.asked.assets], [200, "bytes", [APK]]);
+    assert.equal((await ask(APK, { headers: { Range: "bytes=4-", "If-None-Match": tag } })).resp.status, 304);
+  } finally {
+    host.piece = 3;
+    site.set(APK, kept);
+    site.set("/app/android.json", said);
+  }
 });
 
 test("the address of an older app leads to where the newest is", async () => {
