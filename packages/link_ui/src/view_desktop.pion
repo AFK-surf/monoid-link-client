@@ -169,12 +169,13 @@ fn desktop_list_row(parent : view::View, label : () -> String, selected : () -> 
   })
 }
 
-fn desktop_new_chat_row(parent : view::View, standalone : Bool, start : () -> Unit, paste : () -> Unit) -> Unit {
+fn desktop_new_chat_row(parent : view::View, page : Page, standalone : Bool, start : () -> Unit, paste : () -> Unit) -> Unit {
   let menu = desktop_ui::MenuCard::new()
   let held : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let plus = desktop_ui::IconButton(parent, icon="plus", label=say_new_chat, kind=desktop_ui::IconButtonKind::Ghost, size=desktop_ui::IconButtonSize::Compact,
     on_press=fn() { if standalone { desktop_ui::dropdown_menu_press(menu, held.v) } else { start() } })
   if standalone {
+    page.close_on_notice(parent, fn() { menu.is_up() }, fn() { menu.close() })
     held.v = Some(plus)
     desktop_ui::dropdown_menu_hang(plus, menu, label=say_new_chat, along=view::Along::End, entries=fn() {
       [desktop_ui::MenuEntry::item(say_new_chat(), on_press=start), desktop_ui::MenuEntry::item(say_open_link(), on_press=paste)]
@@ -205,7 +206,7 @@ fn desktop_history_height(cur : model::UiSnapshot) -> Double {
 }
 
 /// Keep the button under the pointer when its preview changes.
-fn desktop_room_row(parent : view::View, room : signals::Signal[RoomLook], pending : signals::KeyedList[String, String], selected : (String) -> Bool, on_select : (String) -> Unit) -> Unit {
+fn desktop_room_row(parent : view::View, room : signals::Signal[RoomLook], pending : Option[signals::KeyedList[String, String]], selected : (String) -> Bool, on_select : (String) -> Unit) -> Unit {
   desktop_list_row(parent, fn() { room.get().name }, fn() { selected(room.get().id) }, fn() { on_select(room.get().id) }, fn(row : view::View) -> Unit {
     // Reveal a newly selected row once. Scrolling by hand is independent of later previews.
     row.reacts(fn() { selected(room.get().id) }, fn(active : Bool) -> Unit {
@@ -221,7 +222,10 @@ fn desktop_room_row(parent : view::View, room : signals::Signal[RoomLook], pendi
         })
       }, contents=true)
     })
-    desktop_activity_dot(row, fn() { pending.get(room.get().id) is Some(_) }, false)
+    activity_dot(row, fn() {
+      if pending is Some(local) { if local.get(room.get().id) is Some(_) { .Said } else { .Nothing } }
+      else { room.get().unseen }
+    })
   }, value=fn() { room.get().list_state })
 }
 
@@ -304,7 +308,7 @@ fn dialog_row(group : view::View, title : String, value : String, on_press : () 
       .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
       .gap(view::Live::Is(6.0))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .says(view::Live::Is(Some(view::said(view::Role::Button, label=title))))
+      .says(view::Live::Is(Some(view::said(view::Role::Button, label=title, value~))))
       .presses(view::Live::Is(true))
       .on_press(on_press)
     let _ = desktop_label(row, fn() { title }, 13.5, 500, 20.0, fn() {
@@ -587,6 +591,13 @@ fn desktop_dialog_overlay(
                 dialog_row(at, if d { model::say_to_light(lang()) } else { model::say_to_dark(lang()) }, "", fn() { dark.set(!dark.untracked()) }, push=false)
               }, contents=true)
             }
+            if page.notices is Some(notices) {
+              group.switch_by(fn() { notices.action() }, fn(at : view::View, what : Option[NoticeAction]) {
+                guard what is Some(action) else { return () }
+                desktop_hrule(at)
+                dialog_row(at, say_notifications(), action.words(), fn() { notices.choose(action) })
+              }, contents=true)
+            }
             desktop_hrule(group)
             dialog_row(group, say_privacy_title(), "", fn() { open_sheet(ActiveSheet::PrivacyNotice) })
             if !embedded {
@@ -685,6 +696,8 @@ pub fn build_desktop_view(
   desktop_ai? : DesktopAi,
   computer_files? : ui::Worker[ComputerFileCmd, ComputerFileEv],
   gives_at_once~ : Bool = false,
+  unseen_from_core~ : Bool = false,
+  tells_outside? : TellsOutside,
 ) -> Unit {
   set_signs_in(!gives_at_once)
   let _ = font_scale
@@ -736,7 +749,7 @@ pub fn build_desktop_view(
     _ => None
   }
   let page = Page::new(if init_now > 0L { model::UiSnapshot::{ ..init_snap0, now_ms: init_now } } else { init_snap0 },
-    computer_enabled=local_files is Some(_))
+    computer_enabled=local_files is Some(_), unseen_from_core~, notices?=if embedded { None } else { tells_outside })
   page.root.v = Some(root)
   page.keep_day(root)
   page.follow_host(root, plugin_host)
@@ -786,7 +799,7 @@ pub fn build_desktop_view(
   }
   let empty_scrolls : Array[RoomScrollEntry] = []
   let room_scrolls = signals::ref_new(empty_scrolls)
-  let activity = DesktopActivity::new(page.shown.v)
+  let legacy = if unseen_from_core { None } else { Some(DesktopActivity::new(page.shown.v)) }
 
   // (whether the page of a new chat is up, over whichever chat is chosen)
   let made = signals::ref_new("")
@@ -890,6 +903,7 @@ pub fn build_desktop_view(
 
   flow.follow(root)
   flow.follow_pair(root, notice)
+  flow.follow_notice(root, recovery_code_to_save)
   let card_of = root.memo(fn() {
     let id = room_now()
     if id == "" { CardOf::New } else { CardOf::Chat(id) }
@@ -941,7 +955,7 @@ pub fn build_desktop_view(
     worker.send(cmd)
   }
   root.reacts(visible_room, fn(up : String) {
-    activity.seen(up)
+    if legacy is Some(a) { a.seen(up) }
     worker.send(model::Cmd::ChatUp(up))
   }, at_start=false)
   // (a link opened takes the pane, and keeps it while the words for an AI from elsewhere are up)
@@ -1175,10 +1189,11 @@ pub fn build_desktop_view(
         signing_in.set(false)
         monoid_login_busy.set(false)
         let out = model::apply_hydrate_account(page.told.v, email, root_short, rec_since, signed_in, online)
+        if !out.same_account || !signed_in { page.from_notice.set("") }
         if !out.same_account { page.forget_sends() }
         page.told.v = out.snapshot
         if !out.same_account || !signed_in {
-          activity.reset()
+          if legacy is Some(a) { a.reset() }
         }
         if flow.desktop_ai is Some(copies) && (!out.same_account || !signed_in || !copies.current()) {
           flow.reset()
@@ -1208,7 +1223,7 @@ pub fn build_desktop_view(
           page.let_go()
           let _ = challenge_seq.fetch_add(1)
           room_scrolls.v = []
-          activity.reset()
+          if legacy is Some(a) { a.reset() }
           page.forget_sends()
           let reset = model::reset_for_account_switch(page.told.v, "")
           let ob = reset.onboarding
@@ -1245,7 +1260,7 @@ pub fn build_desktop_view(
         page.cleared_here(ev)
         let _ = challenge_seq.fetch_add(1)
         room_scrolls.v = []
-        activity.reset()
+        if legacy is Some(a) { a.reset() }
         selected_channel_id.set("")
         composing.set(false)
         sheet_kind.set(ActiveSheet::None)
@@ -1328,7 +1343,7 @@ pub fn build_desktop_view(
         page.say()
       }
       model::Ev::HydrateMessage(msg) => {
-        activity.received(msg, signals::untracked(visible_room))
+        if legacy is Some(a) { a.received(msg, signals::untracked(visible_room)) }
         page.message_came(msg)
       }
       model::Ev::UnsentMessages(all) => page.unsent_told(all)
@@ -1382,7 +1397,7 @@ pub fn build_desktop_view(
       model::Ev::ServerSyncDone(ok, msg) => {
         let filling = computer is Some(c) && c.redraw.filling > 0
         if ok {
-          if !filling { activity.synced(page.told.v) }
+          if !filling && legacy is Some(a) { a.synced(page.told.v) }
           identity_gate_err.set(model::Notice::Nothing)
         }
         if msg != model::Notice::Nothing {
@@ -1397,7 +1412,7 @@ pub fn build_desktop_view(
         page.let_go()
         let _ = challenge_seq.fetch_add(1)
         room_scrolls.v = []
-        activity.reset()
+        if legacy is Some(a) { a.reset() }
         page.forget_sends()
         page.told.v = model::reset_for_account_switch(page.told.v, next_email)
         selected_channel_id.set("")
@@ -1602,6 +1617,7 @@ pub fn build_desktop_view(
             })
           })
           let open = signals::signal(false)
+          page.close_on_notice(split, fn() { open.get() }, fn() { open.set(false) })
           let account = fn() { if page.now().is_guest { say_me() } else { shown_name_or_me(page.now()) } }
           let _ = split.box(fn(top : view::View) {
             let _ = top.over(view::Live::Is(true), edges=(Some(0.0), Some(TOP_MIDDLE - ROW_TALL / 2.0), None, None))
@@ -1616,7 +1632,10 @@ pub fn build_desktop_view(
                 let _ = desktop_ui::Popover(at, open~, label=desk_history, along=view::Along::Start, width=320.0, pad=desktop_tokens::sp_8,
                   trigger=fn(v : view::View) {
                     let button = desktop_ui::IconButton(v, icon="panel-left", label=desk_history, on_press=fn() { open.set(!open.untracked()) }).alpha(view::Live::By(reveal))
-                    desktop_activity_dot(button, fn() { activity.pending.get().length() > 0 }, true)
+                    activity_dot(button, fn() {
+                      if legacy is Some(a) { if a.pending.get().length() > 0 { .Said } else { .Nothing } }
+                      else { history_activity(page.about([.Chats])) }
+                    }, badge=true)
                   },
                   content=fn(sb : view::View) {
                     desktop_popup_height(sb, open, fn() {
@@ -1626,7 +1645,10 @@ pub fn build_desktop_view(
                     desktop_popup_title(sb, desk_history, open)
                     // Opening a different chat and marking a message unread each concern only their own rows.
                     let chosen = sb.selected(fn() { if joining() { None } else { Some(room_now()) } })
-                    let pending = sb.keyed_by(fn() { activity.pending.get() }, fn(id : String) { id })
+                    let pending = match legacy {
+                      Some(a) => Some(sb.keyed_by(fn() { a.pending.get() }, fn(id : String) { id }))
+                      None => None
+                    }
                     // The chats, one list
                     let _ = sb.box(fn(all : view::View) -> Unit {
                       let _ = all.fill().fills_across(view::Live::Is(true))
@@ -1675,7 +1697,7 @@ pub fn build_desktop_view(
                     let _ = desktop_ui::Button(slot, label=say_open_link, kind=desktop_ui::ButtonKind::Ghost,
                       size=desktop_ui::ButtonSize::S, on_press=paste)
                   } else {
-                    desktop_new_chat_row(slot, standalone, fn() { flow.new_chat() }, paste)
+                    desktop_new_chat_row(slot, page, standalone, fn() { flow.new_chat() }, paste)
                   }
                 }, contents=true)
               }
