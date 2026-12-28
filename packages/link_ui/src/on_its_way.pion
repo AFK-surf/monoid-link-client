@@ -9,20 +9,12 @@ import "signals"
 import "ui"
 import "view"
 
-/// How many of mine in a chat are.
-fn Page::stuck_in(self : Page, channel_id : String) -> Int {
-  let cur = self.now()
-  let mut n = 0
-  for u in cur.unsent { if u.said.channel_id == channel_id && u.held_by(cur) is Some(_) { n = n + 1 } }
-  n
-}
-
 /// What the last thing said in a chat goes by on the page (0: nothing was).
 fn Page::newest_said(self : Page, channel_id : String) -> Int64 {
-  let cur = self.now()
+  let cur = self.about([.Said])
   let mut key = 0L
   for u in cur.unsent { if u.said.channel_id == channel_id && !u.said.alone { key = u.seq() } }
-  if key != 0L { return key }
+  if key != 0L || channel_id == model::new_chat_key { return key }
   let mut i = cur.messages.length() - 1
   while i >= 0 {
     let m = cur.messages[i]
@@ -31,10 +23,6 @@ fn Page::newest_said(self : Page, channel_id : String) -> Int64 {
   }
   0L
 }
-
-/// Whether `m` is out. (Its row stays as it was made, and there are as many as were said: once this is so, none has the page
-/// to follow for it any more. `till`)
-fn Page::is_out(self : Page, m : model::ChatMessage) -> Bool { model::unsent_of(self.now(), m) is None }
 
 /// The place of one more.
 fn Page::next_place(self : Page) -> Int64 {
@@ -231,7 +219,7 @@ fn Page::message_came(self : Page, m : model::ChatMessage) -> Unit {
     m.note == model::ChatNote::Said && messages.length() == cur.messages.length() + 1 {
     let last = messages[messages.length() - 1]
     if last.channel_id == m.channel_id && last.seq == m.seq && last.row == 0L {
-      self.appended.v = self.rev.untracked() + 1
+      self.appended.v = signals::untracked(fn() { self.history_revision() }) + 1
     }
   }
   self.say()
@@ -289,7 +277,7 @@ fn Page::just_said(self : Page, v : view::View, room : () -> String) -> JustSaid
   there(signals::untracked(fn() { last(self.shown.v) }))
   // (once the rows of what was told are made: all of it is new, on both sides, and none that was folded away meanwhile is
   // as it is unfolded)
-  v.reacts(fn() { last(self.now()) }, fn(now : LastSaid) -> Unit { let _ = v.at_moment(v.cause_at(), fn() { there(now) }, later=true) })
+  v.reacts(fn() { last(self.about([.Said])) }, fn(now : LastSaid) -> Unit { let _ = v.at_moment(v.cause_at(), fn() { there(now) }, later=true) })
   said
 }
 
@@ -309,7 +297,7 @@ fn JustSaid::is_since(self : JustSaid, at_ms : Int64) -> Bool { at_ms == 0L || a
 
 /// What the newest of all that was said since goes by on the page (0: nothing was).
 fn JustSaid::newest(self : JustSaid) -> Int64 {
-  let cur = self.page.now()
+  let cur = self.page.about([.Said])
   let id = (self.room)()
   let mut key = 0L
   for m in cur.messages { if m.channel_id == id { key = if self.is_since(m.sent_at_ms) { self.page.key_of(m) } else { 0L } } }
@@ -350,17 +338,62 @@ fn quiet_button(parent : view::View, desk : Bool, words : String, on_press : () 
   }
 }
 
+/// What stands under one of mine on a computer while it is not surely sent (`unsent_foot`).
+#derive(Eq)
+struct UnsentFoot {
+  /// What its row goes by, which stays as it is sent.
+  key : Int64
+  chat : String
+  req : String
+  state : model::SendState
+  /// Whom it would go to once more, where it is for my AIs alone.
+  to : Option[AsideTo]
+  /// It is being sent, and there is no network for that.
+  offline : Bool
+}
+
+/// Those there are, worked out once for all their rows (`View::keyed_by`): each is told of its own alone. They are of every
+/// chat: one goes by its place, which no other has, also as it is sent again or the chat it was written for is made.
+fn Page::unsent_feet(self : Page) -> Array[UnsentFoot] {
+  let cur = self.about([.Chats, .Said, .Here])
+  let all : Array[UnsentFoot] = []
+  for u in cur.unsent {
+    let state = u.said.state
+    let quiet = match state {
+      // (nobody is there to have it yet, however soon it is sent)
+      model::SendState::Sending => !u.said.alone && model::nobody_else_yet(cur, u.said.channel_id)
+      // (it goes by itself once they are in, which stands under the last thing said)
+      model::SendState::WaitsForPeer => !model::never_went(cur, u.said)
+      _ => false
+    }
+    if quiet { continue }
+    all.push(UnsentFoot::{
+      key: u.seq(),
+      chat: u.said.channel_id,
+      req: u.said.req_id,
+      state,
+      to: if u.said.alone && state is model::SendState::NotSent(_) { aside_to(self.about([.Chats, .Ais]), u.said.channel_id) } else { None },
+      offline: state == model::SendState::Sending && model::is_offline(cur),
+    })
+  }
+  all
+}
+
 /// Under a message that is not surely sent: how far it is, and what may be done.
-fn unsent_foot(parent : view::View, desk : Bool, page : Page, m : model::ChatMessage) -> Unit {
+fn unsent_foot(parent : view::View, desk : Bool, page : Page, feet : signals::KeyedList[Int64, UnsentFoot], m : model::ChatMessage) -> Unit {
   if !model::is_unsent(m) { return () }
   let size = if desk { 12.5 } else { 13.0 }
-  let now = fn() {
-    let cur = page.now()
-    match model::unsent_of(cur, m) { Some(u) => Some((u.said.state, model::never_went(cur, u.said), model::nobody_else_yet(cur, u.said.channel_id), if u.said.alone { aside_to(cur, u.said.channel_id) } else { None })); None => None }
-  }
-  parent.switch_by(till(fn() { page.is_out(m) }, now, None), fn(parent, _now) -> Unit {
-    let cur = page.shown.v
-    let one = match model::unsent_of(cur, m) { Some(u) => u.said; None => return () }
+  let copy = fn() { (page.copies.v)(m.body) }
+  parent.switch_by(fn() { match feet.get(m.seq) { Some(one) => Some((one.chat, one.req, one.state, one.to)); None => None } }, fn(parent, now) -> Unit {
+    guard now is Some((chat, req, state, to)) else { return () }
+    // Act only on the request this control was made for. A row can outlive
+    // a change in the queue, or move from the draft to its new chat.
+    let with_it = fn(does : (model::UnsentMessage) -> Unit) -> () -> Unit {
+      fn() {
+        if model::unsent_of(page.told.v, m) is Some(u) && u.said.channel_id == chat && u.said.req_id == req { does(u.said) }
+      }
+    }
+    let forget = with_it(fn(one) { page.forget_unsent(one) })
     let said = fn(words : String) -> Unit {
       let _ = side_words(parent, desk, fn() { words }, size, 400, 18.0, fn(t) { t.ink2 }, wrap=true, even=false)
         .lined_up(Some(view::Along::End)).margin((12.0, 0.0, 12.0, 0.0))
@@ -371,9 +404,7 @@ fn unsent_foot(parent : view::View, desk : Bool, page : Page, m : model::ChatMes
         for p in all { quiet_button(row, desk, p.0, p.1) }
       })
     }
-    match one.state {
-      // (nobody is there to have it yet, however soon it is sent)
-      model::SendState::Sending if !one.alone && model::nobody_else_yet(cur, one.channel_id) => ()
+    match state {
       model::SendState::Sending => {
         // (most are there before there is anything to say)
         let slow = signals::signal(false)
@@ -384,24 +415,22 @@ fn unsent_foot(parent : view::View, desk : Bool, page : Page, m : model::ChatMes
             .over(view::Live::Is(true), edges=(None, None, Some(0.0), Some(-22.0)))
             .points(view::Live::Is(false))
             .alpha(view::Live::By(motion::fades_in(at, ms=200.0)))
-          let _ = side_words(at, desk, fn() { if model::is_offline(page.now()) { model::say_sends_when_back(lang()) } else { model::say_sending(lang()) } }, size, 400, 18.0, fn(t) { t.ink2 }).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+          let _ = side_words(at, desk, fn() { if feet.get(m.seq) is Some(one) && one.offline { model::say_sends_when_back(lang()) } else { model::say_sending(lang()) } }, size, 400, 18.0, fn(t) { t.ink2 }).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
         })
       }
       model::SendState::Unsure => {
         said(model::say_maybe_sent(lang()))
-        presses([(say_ask_no_more(), fn() { page.forget_unsent(one) })])
+        presses([(say_ask_no_more(), forget)])
       }
       model::SendState::WaitsForNet => {
         said(model::say_sends_when_back(lang()))
-        presses([(say_do_not_send(), fn() { page.forget_unsent(one) })])
+        presses([(say_do_not_send(), forget)])
       }
       model::SendState::WaitsForPeer => {
-        // (it goes by itself once they are in, which stands under the last thing said)
-        if !model::never_went(cur, one) { return () }
         let _ = parent.box(fn(row : view::View) -> Unit {
           let _ = row.row(true).lies_along(view::Lies::End).lines_up(view::Along::Middle).gap(4.0).wraps(Some(4.0))
           let _ = side_words(row, desk, fn() { model::say_not_sent(lang(), model::Why::Again) }, size, 400, 18.0, fn(t) { t.ink2 })
-          let presses : Array[(() -> String, () -> Unit)] = [(say_copy, fn() { (page.copies.v)(one.body) }), (say_delete, fn() { page.forget_unsent(one) })]
+          let presses : Array[(() -> String, () -> Unit)] = [(say_copy, copy), (say_delete, forget)]
           for p in presses {
             if desk {
               let _ = desktop_ui::Button(row, label=p.0, kind=desktop_ui::ButtonKind::Ghost, size=desktop_ui::ButtonSize::S, on_press=p.1)
@@ -412,15 +441,14 @@ fn unsent_foot(parent : view::View, desk : Bool, page : Page, m : model::ChatMes
         })
       }
       model::SendState::NotSent(why) => {
-        let to = if one.alone { aside_to(cur, one.channel_id) } else { None }
-        if one.alone && to is None {
+        if m.alone && to is None {
           said(aside_away())
-          presses([(say_do_not_send(), fn() { page.forget_unsent(one) }), (say_copy(), fn() { (page.copies.v)(one.body) })])
+          presses([(say_do_not_send(), forget), (say_copy(), copy)])
           return ()
         }
         said(model::say_not_sent(lang(), why))
         if to is Some(who) { said(who.label()) }
-        presses([(say_do_not_send(), fn() { page.forget_unsent(one) }), (say_send_again(), fn() { page.send_again(one, to~) })])
+        presses([(say_do_not_send(), forget), (say_send_again(), with_it(fn(one) { page.send_again(one, to~) }))])
       }
     }
   }, contents=true)
@@ -457,7 +485,7 @@ fn Page::let_ai_in(self : Page, channel_id : String, link_id : String) -> Unit {
 
 /// (`in_card`: in a phone's card nobody has said anything under yet, told as all else that went wrong there is)
 fn ai_wait_note(parent : view::View, desk : Bool, page : Page, channel_id : String, in_card~ : Bool = false) -> Unit {
-  page.part(parent, fn(cur : model::UiSnapshot) { model::room_ai_wait(cur, channel_id) }, fn(parent : view::View, cur : model::UiSnapshot) -> Unit {
+  page.part(parent, [.Chats, .Ais], fn(cur : model::UiSnapshot) { model::room_ai_wait(cur, channel_id) }, fn(parent : view::View, cur : model::UiSnapshot) -> Unit {
     let (link_id, how) = match model::room_ai_wait(cur, channel_id) { Some(w) => w; None => return () }
     let _ = parent.box(fn(col : view::View) -> Unit {
       let _ = col.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Start)))

@@ -32,12 +32,10 @@ fn mobile_mid_line(parent : view::View, words : String, above : Double, below~ :
 }
 
 /// After all that was said: how the chat ended, or that it soon does (`""`: neither, or the page's own line says it).
-fn chat_end_words(cur : model::UiSnapshot, of : CardOf) -> String {
-  let stage = chat_is(cur, of)
-  if stage == ChatIs::Asked || stage == ChatIs::Alone { return "" }
-  let over = model::room_over(cur, of.room()).words()
-  if over != "" { return if stage == ChatIs::Silent { "" } else { over } }
-  match room_head(cur, of.room()) { Some(ch) if ch.ends_soon => ch.ends; _ => "" }
+fn chat_end_words(cur : model::UiSnapshot, stage : ChatIs, room : String) -> String {
+  guard (stage == ChatIs::Silent || stage == ChatIs::Said) && model::find_channel(cur, room) is Some(ch) else { return "" }
+  if ch.over != model::ChatEnd::GoesOn { return if stage == ChatIs::Silent { "" } else { ch.over.words() } }
+  if room_ends_soon(ch, cur.now_ms) { room_ends_label(ch, cur.now_ms) } else { "" }
 }
 
 /// What stands under one of mine.
@@ -50,13 +48,40 @@ enum UnderNow {
   Held(model::SendState)
 }
 
-/// `key`: what its row goes by, which stays as it is sent.
-fn Page::under_now(self : Page, channel_id : String, key : Int64) -> UnderNow {
-  let cur = self.now()
+/// One of mine that is not surely with them yet, as its row shows it.
+#derive(Eq)
+struct OnWay {
+  /// What its row goes by, which stays as it is sent.
+  key : Int64
+  under : UnderNow
+  /// Whom it would go to once more, where it is for my AIs alone.
+  to : Option[AsideTo]
+  /// It goes out now, to somebody who is there to have it.
+  goes_out : Bool
+}
+
+/// Those of a chat, worked out once for all its rows (`View::keyed_by`): there may be dozens before anybody is in, and each
+/// is told of its own alone.
+fn Page::on_way(self : Page, channel_id : String) -> Array[OnWay] {
+  let cur = self.about([.Chats, .Said, .Here])
+  let early = model::nobody_else_yet(cur, channel_id)
+  let mut held = false
+  for u in cur.unsent { if u.said.channel_id == channel_id && u.held_by(cur) is Some(_) { held = true } }
+  let last = if early && !held { self.newest_said(channel_id) } else { 0L }
+  let all : Array[OnWay] = []
+  // (the last may be out already)
+  if last != 0L { all.push(OnWay::{ key: last, under: UnderNow::SeenOnceIn, to: None, goes_out: false }) }
   for u in cur.unsent {
-    if u.seq() == key && u.held_by(cur) is Some(state) { return UnderNow::Held(state) }
+    if u.said.channel_id != channel_id || u.seq() == last { continue }
+    let why = u.held_by(cur)
+    all.push(OnWay::{
+      key: u.seq(),
+      under: match why { Some(state) => UnderNow::Held(state); None => UnderNow::Nothing },
+      to: if u.said.alone && why is Some(model::SendState::NotSent(_)) { aside_to(self.about([.Chats, .Ais]), channel_id) } else { None },
+      goes_out: why is None && u.said.state == model::SendState::Sending && (u.said.alone || !early),
+    })
   }
-  if model::nobody_else_yet(cur, channel_id) && self.stuck_in(channel_id) == 0 && self.newest_said(channel_id) == key { UnderNow::SeenOnceIn } else { UnderNow::Nothing }
+  all
 }
 
 fn mobile_space_before(r : model::SaidRow) -> Double {
@@ -96,7 +121,7 @@ fn mobile_estimator(date : (Int64, Int)) -> (model::SaidRow, Double) -> Double {
 
 /// A message, or what happened, where it stands under the last. `fresh`: it comes in; `brief`: there is more to it than is
 /// shown yet.
-fn mobile_said_row(parent : view::View, goes : Goes, page : Page, flow : LinkFlow, selected : (Int64) -> Bool, r : model::SaidRow, fresh : Bool, current : () -> model::SaidRow, brief : () -> Bool, on_link : (String) -> Unit) -> Unit {
+fn mobile_said_row(parent : view::View, goes : Goes, page : Page, flow : LinkFlow, selected : (Int64) -> Bool, on_way : (Int64) -> Option[OnWay], r : model::SaidRow, fresh : Bool, current : () -> model::SaidRow, brief : () -> Bool, on_link : (String) -> Unit) -> Unit {
   let ai = is_ai_message(r.m)
   let above = mobile_space_before(r)
   // As the old first line fills in, the scroll and the bubble move together.
@@ -131,8 +156,9 @@ fn mobile_said_row(parent : view::View, goes : Goes, page : Page, flow : LinkFlo
       return status_in_chat(row, false, page, r.m)
     }
     if happened { return mobile_mid_line(row, r.m.shown(), 0.0) }
+    let key = page.row_key(r)
     let slow = signals::signal(false)
-    let is_slow = till(fn() { slow.get() && page.is_out(r.m) }, fn() -> Bool { slow.get() && model::unsent_of(page.now(), r.m) is Some(u) && u.said.state == model::SendState::Sending && u.held_by(page.now()) is None && (u.said.alone || !model::nobody_else_yet(page.now(), u.said.channel_id)) }, false)
+    let is_slow = fn() -> Bool { slow.get() && on_way(key) is Some(one) && one.goes_out }
     if mine && model::is_unsent(r.m) { let _ = ui::after(row, slow_ms, fn() { slow.set(true) }) }
     let _ = row.box(fn(line : view::View) -> Unit {
       let _ = line
@@ -143,13 +169,10 @@ fn mobile_said_row(parent : view::View, goes : Goes, page : Page, flow : LinkFlo
       mobile_comment(line, page, on_link, r, mine, is_slow, current, brief, fn() { selected(page.key_of(current().m)) })
     })
     if mine && (alone || model::is_unsent(r.m)) {
-      let key = page.row_key(r)
       let under = row.box(fn(at : view::View) -> Unit { let _ = at.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)) })
-      let somebody = fn() { let cur = page.now(); model::find_channel(cur, r.m.channel_id) is Some(_) && !model::nobody_else_yet(cur, r.m.channel_id) }
-      turns_into(under, till(fn() { page.is_out(r.m) && somebody() }, fn() {
-        let n = page.under_now(r.m.channel_id, key)
-        (n, if r.m.alone && n is UnderNow::Held(model::SendState::NotSent(_)) { aside_to(page.now(), r.m.channel_id) } else { None })
-      }, (UnderNow::Nothing, None)), fn(at : view::View, now : (UnderNow, Option[AsideTo])) -> Unit {
+      turns_into(under, fn() {
+        match on_way(key) { Some(one) => (one.under, one.to); None => (UnderNow::Nothing, None) }
+      }, fn(at : view::View, now : (UnderNow, Option[AsideTo])) -> Unit {
         mobile_under(at, page, now.0, key, now.1)
       }, lies=view::Lies::Start, goes~)
     }
