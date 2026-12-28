@@ -1,0 +1,170 @@
+// A receipt names the request on this device and its place in this chat.
+
+import "link_model" as model
+import "signals"
+import "ui"
+
+test "a failed send stays even if the same person says the same words on another device" {
+  let (page, done) = iw_page()
+  let like = ts_snapshot(true, None).messages[0]
+  page.send_message("ch-billing", "ok", 1000L)
+  let a = page.told.v.unsent[0].said
+  page.unsent_told([a].to_imm())
+  page.send_ended(a.req_id, a.channel_id, false, false, .NotSent(.Slow), true)
+  let other = model::ChatMessage::{ ..like, seq: 9L, body: "ok", sent_at_ms: 1001L }
+  page.message_came(other)
+  let warning = signals::ref_new(false)
+  page.sign_out(fn(at : ActiveSheet) { warning.v = at is .SignOutConfirm }, fn() {})
+  let left = page.shown.v.unsent.length()
+  let same = page.has_landed(other)
+  let switched = done.v[done.v.length()-1] is model::Cmd::SwitchAccount(_)
+  debug_assert(left == 1 && !same && warning.v && !switched, "left \{left}, landed \{same}, warning \{warning.v}, signed out \{switched}")
+}
+
+test "two devices can say the same words while one still offers to send again" {
+  iw_pages(fn(t, say, done, on) -> Unit {
+    say(iw_unsent(.NotSent(.Slow)))
+    let like = ts_snapshot(true, None).messages[0]
+    let other = model::ChatMessage::{ ..like, seq: 9L, body: "on-its-way", sent_at_ms: 1797866500001L }
+    say(.MessageAt("another", "ch-billing", 9L))
+    say(.MessageAt("m-kept", "other-room", 9L))
+    say(.HydrateMessage(other))
+    debug_assert(iw_count(t, "on-its-way") == 2, on + ": both devices' messages")
+    ts_must(t, say_do_not_send(), true, on)
+    iw_tap(t, say_send_again())
+    t.run_for(1000.0)
+    debug_assert(done.v.length() == 1 && done.v[0] is .SendAgain("ch-billing", "m-kept"), on + ": retry the local one")
+    say(.MessageAt("m-kept", "ch-billing", 10L))
+    say(.HydrateMessage(model::ChatMessage::{ ..other, seq: 10L }))
+    say(.MessageSendResult("m-kept", "ch-billing", true, false, .Nothing))
+    say(.UnsentMessages(ImmArray::new()))
+    debug_assert(iw_count(t, "on-its-way") == 2, on + ": one of each")
+    iw_sending(t, false, on)
+    ts_must(t, say_send_again(), false, on)
+  })
+}
+
+test "a retry of the same words keeps its row in either order of message and receipt" {
+  let like = ts_snapshot(true, None).messages[0]
+  let came = model::Ev::HydrateMessage(model::ChatMessage::{ ..like, seq: 9L, body: "on-its-way", sent_at_ms: 1797866499999L })
+  let at = model::Ev::MessageAt("m-kept", "ch-billing", 9L)
+  let ended = model::Ev::MessageSendResult("m-kept", "ch-billing", true, false, .Nothing)
+  let gone = model::Ev::UnsentMessages(ImmArray::new())
+  for phone in [true, false] {
+    for order in [[came, at, ended, gone], [at, gone, ended, came], [at, came, gone, ended]] {
+      iw_open(phone, fn(t, tell, _done) {
+        tell([iw_unsent(.NotSent(.Slow))])
+        t.run_for(1000.0)
+        iw_tap(t, say_send_again())
+        t.run_for(1000.0)
+        let was = t.find("on-its-way")
+        // A slow send on a phone is already dim. It can brighten, never disappear and come in again.
+        let mut alpha = 0.0
+        for d in t.drawn() { if d.words == "on-its-way" { alpha = d.alpha } }
+        debug_assert(alpha >= 0.5 && was is Some(_), "already visible")
+        tell(order)
+        for _i in 0..<42 {
+          t.frame(ms=16.0)
+          debug_assert(iw_count(t, "on-its-way") == 1, "one visible message")
+          for d in t.drawn() {
+            if d.words == "on-its-way" {
+              debug_assert(d.alpha >= alpha, "no second arrival")
+              alpha = d.alpha
+            }
+          }
+          debug_assert(t.find("on-its-way") == was, "the remark did not move")
+        }
+        debug_assert(alpha == 1.0, "fully visible")
+        tell([at, came])
+        t.run_for(1000.0)
+        debug_assert(iw_count(t, "on-its-way") == 1, "also after reading again")
+        iw_sending(t, false, "after retry")
+      })
+    }
+  }
+}
+
+test "when the server confirms the request before the message comes, its row stays" {
+  let like = ts_snapshot(true, None).messages[0]
+  let at = model::Ev::MessageAt("m-kept", "ch-billing", 9L)
+  let ended = model::Ev::MessageSendResult("m-kept", "ch-billing", true, false, .Nothing)
+  let gone = model::Ev::UnsentMessages(ImmArray::new())
+  let came = model::Ev::HydrateMessage(model::ChatMessage::{ ..like, seq: 9L, body: "on-its-way", sent_at_ms: 1797866500001L })
+  for phone in [true, false] {
+    for order in [[at, gone, ended, came], [at, ended, gone, came]] {
+      iw_open(phone, fn(t, tell, _done) {
+        tell([iw_unsent(.Sending)])
+        t.run_for(440.0)
+        let was = t.find("on-its-way")
+        for ev in order {
+          tell([ev])
+          for _i in 0..<4 {
+            t.frame(ms=16.0)
+            debug_assert(iw_count(t, "on-its-way") == 1 && was == t.find("on-its-way"), "no gap on receipt, phone \{phone}")
+          }
+        }
+        iw_sending(t, false, "confirmed")
+      })
+    }
+  }
+}
+
+test "an older outbox cannot restore a retry after the receipt, and a new account starts fresh" {
+  let (page, done) = iw_page()
+  page.send_message("ch-billing", "ok", 1000L)
+  let a = page.told.v.unsent[0]
+  page.message_at(a.said.req_id, a.said.channel_id, 9L)
+  page.unsent_told([a.said].to_imm())
+  let visible = message_at_number(page.shown.v.messages, "ch-billing", 9L)
+  debug_assert(page.shown.v.unsent.length() == 0 && visible is Some(m) && m.body == "ok" && page.key_of(m) == a.seq(), "confirmed once")
+  debug_assert(message_at_number(page.told.v.messages, "ch-billing", 9L) is None, "the preview does not rewrite device history")
+  page.sign_out(fn(_at : ActiveSheet) { panic("not waiting now") }, fn() {})
+  debug_assert(done.v[done.v.length()-1] is model::Cmd::SwitchAccount(_), "no warning")
+  page.forget_sends()
+  page.unsent_told([a.said].to_imm())
+  debug_assert(page.shown.v.unsent.length() == 1 && message_at_number(page.shown.v.messages, "ch-billing", 9L) is None, "no cross-account match")
+}
+
+test "a message read first does not stand for a send until the receipt names it" {
+  let like = ts_snapshot(true, None).messages[0]
+  let came = model::Ev::HydrateMessage(model::ChatMessage::{ ..like, seq: 9L, body: "on-its-way", sent_at_ms: 1797866500001L })
+  let at = model::Ev::MessageAt("m-kept", "ch-billing", 9L)
+  for phone in [true, false] {
+    iw_open(phone, fn(t, tell, _done) {
+      tell([iw_unsent(.Sending)])
+      t.run_for(440.0)
+      let was = t.find("on-its-way")
+      tell([came])
+      t.run_for(480.0)
+      debug_assert(iw_count(t, "on-its-way") == 2, "no receipt yet")
+      tell([at])
+      for _i in 0..<42 {
+        t.frame(ms=16.0)
+        debug_assert(iw_count(t, "on-its-way") == 1 && was == t.find("on-its-way"), "one message in its place, phone \{phone}")
+      }
+      tell([came, at, .UnsentMessages(ImmArray::new())])
+      t.run_for(440.0)
+      debug_assert(iw_count(t, "on-its-way") == 1 && was == t.find("on-its-way"), "one after reading again")
+    })
+  }
+}
+
+test "a receipt still waiting for its message leaves the history alone on a clock tick" {
+  let (page, _) = iw_page()
+  let id = "ch-billing"
+  page.send_message(id, "first", 1000L)
+  page.send_message(id, "second", 1000L)
+  let pair = page.told.v.unsent
+  page.message_at(pair[0].said.req_id, id, 9L)
+  let once = page.shown.v.messages
+  page.told.v = model::UiSnapshot::{ ..page.told.v, now_ms: 1001L }
+  page.say()
+  debug_assert(signals::same_ref(once, page.shown.v.messages), "the clock does not copy history")
+  page.message_at(pair[1].said.req_id, id, 10L)
+  debug_assert(message_at_number(page.shown.v.messages, id, 10L) is Some(m) && m.body == "second", "also over the same history")
+  let like = ts_snapshot(true, None).messages[0]
+  page.message_came(model::ChatMessage::{ ..like, seq: 10L, body: "second" })
+  debug_assert(message_at_number(page.shown.v.messages, id, 9L) is Some(m) && m.body == "first", "the other receipt stays")
+  page.message_came(model::ChatMessage::{ ..like, seq: 9L, body: "first" })
+  debug_assert(signals::same_ref(page.told.v.messages, page.shown.v.messages), "only the actual messages now")
+}

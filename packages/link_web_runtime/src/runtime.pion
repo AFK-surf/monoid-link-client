@@ -4408,13 +4408,12 @@ fn process_envelope_tail(
         if inner.sender_seq > ch.sender_seq {
           ch.sender_seq = inner.sender_seq
         }
-        match r.state.remove_unsent_by_client_msg_id(cid, cmid) {
-          Some(removed) => {
-            unsent_removed = true
-            emit_unsent_messages(r)
-            (r.emit)(link_ui::Ev::MessageSendResult(removed.req_id, cid, true, false, link_ui::Notice::Nothing))
-          }
-          None => ()
+        // A message sent by my AI also has from_me set. Only my own words can finish a send.
+        if inner.sender_kind is link_core::SenderKind::Human && r.state.remove_unsent_by_client_msg_id(cid, cmid) is Some(removed) {
+          unsent_removed = true
+          say_message_at(r, removed.req_id, cid, seq)
+          emit_unsent_messages(r)
+          (r.emit)(link_ui::Ev::MessageSendResult(removed.req_id, cid, true, false, link_ui::Notice::Nothing))
         }
       }
       ch.last_seq = seq
@@ -5208,12 +5207,45 @@ fn kick_send_drain(r : WebRuntime) -> Unit {
   kick_send_drain(r)
 }
 
-fn complete_unsent_already_present(r : WebRuntime, cid : String, req_id : String) -> Unit {
+/// Where what was asked for as `req_id` is in its chat. Whoever takes it off the list of what is not out yet says so, before
+/// the list goes to the page without it: so it is said once, and never of a request that is not known here any more.
+fn say_message_at(r : WebRuntime, req_id : String, cid : String, seq : Int64) -> Unit {
+  if seq > 0L { (r.emit)(link_ui::Ev::MessageAt(req_id, cid, seq)) }
+}
+
+/// A read may have finished the request while it was waiting. Check once, with the
+/// id of this attempt. A later request, even with the same local name, is separate.
+fn complete_unsent_already_present(r : WebRuntime, cid : String, req_id : String, client_msg_id : String) -> Bool {
+  let u = match r.state.find_unsent(cid, req_id) {
+    Some(one) if one.client_msg_id == client_msg_id => one
+    _ => {
+      finish_send_drain_step(r, cid)
+      return true
+    }
+  }
+  let m = match r.state.find_msg_by_client_msg_id(cid, client_msg_id) {
+    Some(one) => one
+    None => return false
+  }
+  if !m.from_me || m.sender_kind != "human" {
+    // A record from someone else cannot tell us whether this request arrived.
+    u.state_wire = if u.may_be_there { "unsure" } else { "not_sent" }
+    u.why_code = "again"
+    r.state.upsert_unsent(u)
+    save_state(r)
+    emit_unsent_messages(r)
+    let notice = if u.may_be_there { link_ui::Notice::Failed(link_ui::Why::Again) } else { link_ui::Notice::NotSent(link_ui::Why::Again) }
+    (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, false, u.may_be_there, notice))
+    if u.may_be_there { rest_sends(r, cid) } else { finish_send_drain_step(r, cid) }
+    return true
+  }
+  say_message_at(r, req_id, cid, m.seq)
   r.state.remove_unsent(cid, req_id)
   save_state(r)
   emit_unsent_messages(r)
   (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, true, false, link_ui::Notice::Nothing))
   finish_send_drain_step(r, cid)
+  true
 }
 
 fn post_sealed_unsent(
@@ -5236,7 +5268,7 @@ fn post_sealed_unsent(
   is_replay_of_sealed : Bool,
 ) -> Unit {
   let alone = match r.state.find_unsent(cid, req_id) {
-    Some(u) => {
+    Some(u) if u.client_msg_id == client_msg_id => {
       u.may_be_there = true
       u.state_wire = if by_itself && is_replay_of_sealed { "unsure" } else { "sending" }
       u.why_code = ""
@@ -5254,7 +5286,7 @@ fn post_sealed_unsent(
       emit_unsent_messages(r)
       u.alone
     }
-    None => {
+    _ => {
       finish_send_drain_step(r, cid)
       return ()
     }
@@ -5273,6 +5305,9 @@ fn post_sealed_unsent(
     if gen != r.state_gen {
       return ()
     }
+    // A read may have finished it, or it was taken back. A late answer still
+    // tells us what was posted, never the fate of a different request.
+    let current = r.state.find_unsent(cid, req_id) is Some(u) && u.client_msg_id == client_msg_id
     if parse_http_status_ok(st) {
       let j = json::parse(resp).unwrap_or(json::Json::null())
       let seq = json_get_i64_any(j, "seq")
@@ -5313,15 +5348,23 @@ fn post_sealed_unsent(
         alone,
         rest: [],
       }
-      r.state.remove_unsent(cid, req_id)
+      // (`seq`, and not `eff_seq`: that may be a guess)
+      if current {
+        say_message_at(r, req_id, cid, seq)
+        r.state.remove_unsent(cid, req_id)
+      }
       r.state.upsert_msg(sm)
       save_state(r)
-      emit_unsent_messages(r)
+      if current { emit_unsent_messages(r) }
       emit_stored_msg(r, sm)
-      (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, true, false, link_ui::Notice::Nothing))
+      if current { (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, true, false, link_ui::Notice::Nothing)) }
       if need_catchup {
         sync_channel(r, cid, fn(_ok : Bool) { () })
       }
+      finish_send_drain_step(r, cid)
+      return ()
+    }
+    if !current {
       finish_send_drain_step(r, cid)
       return ()
     }
@@ -5362,10 +5405,7 @@ fn post_sealed_unsent(
           if gen != r.state_gen {
             return ()
           }
-          if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
-            complete_unsent_already_present(r, cid, req_id)
-            return ()
-          }
+          if complete_unsent_already_present(r, cid, req_id, client_msg_id) { return () }
           match r.state.find_unsent(cid, req_id) {
             Some(u) => {
               u.may_be_there = true
@@ -5418,10 +5458,7 @@ fn post_sealed_unsent(
               rest_sends(r, cid)
               return ()
             }
-            if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
-              complete_unsent_already_present(r, cid, req_id)
-              return ()
-            }
+            if complete_unsent_already_present(r, cid, req_id, client_msg_id) { return () }
             match r.state.find_unsent(cid, req_id) {
               Some(u) => seal_and_post_unsent(r, cid, req_id, u.body, u.client_msg_id, by_itself, retries_left - 1, true)
               None => finish_send_drain_step(r, cid)
@@ -5479,10 +5516,7 @@ fn post_sealed_unsent(
               rest_sends(r, cid)
               return ()
             }
-            if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
-              complete_unsent_already_present(r, cid, req_id)
-              return ()
-            }
+            if complete_unsent_already_present(r, cid, req_id, client_msg_id) { return () }
             let over = match find_verified_roster(r, cid) {
               Some(rs_live) => find_expired_agent_link_ids(rs_live, r.page.now())
               None => []
@@ -5701,9 +5735,8 @@ fn seal_and_post_unsent(
   }
   if goes_now(r).length() > 0 {
     return once_out(r, fn(out : Bool) -> Unit {
-      if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
-        complete_unsent_already_present(r, cid, req_id)
-      } else if out {
+      if complete_unsent_already_present(r, cid, req_id, client_msg_id) { return () }
+      if out {
         seal_and_post_unsent(r, cid, req_id, text, client_msg_id, by_itself, retries_left, already_synced)
       } else {
         mark_wait_net(why_held(r))
@@ -5749,10 +5782,7 @@ fn seal_and_post_unsent(
         mark_wait_net(link_ui::Why::Offline)
         return ()
       }
-      if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
-        complete_unsent_already_present(r, cid, req_id)
-        return ()
-      }
+      if complete_unsent_already_present(r, cid, req_id, client_msg_id) { return () }
       if !takes_words_now(r, cid) {
         match r.state.find_unsent(cid, req_id) {
           Some(u) => {
@@ -5798,9 +5828,8 @@ fn seal_and_post_unsent(
     let gen = r.state_gen
     mend_chat(r, cid, fn(_ok : Bool) -> Unit {
       if gen != r.state_gen { return () }
-      if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
-        complete_unsent_already_present(r, cid, req_id)
-      } else if holds_back(r, cid) {
+      if complete_unsent_already_present(r, cid, req_id, client_msg_id) { return () }
+      if holds_back(r, cid) {
         mark_wait_net(why_held(r))
       } else {
         seal_and_post_unsent(r, cid, req_id, text, client_msg_id, by_itself, retries_left, true)
@@ -5839,10 +5868,7 @@ fn seal_and_post_unsent(
           return ()
         }
         (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::AiRunOut))
-        if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, client_msg_id) is Some(_) {
-          complete_unsent_already_present(r, cid, req_id)
-          return ()
-        }
+        if complete_unsent_already_present(r, cid, req_id, client_msg_id) { return () }
         seal_and_post_unsent(r, cid, req_id, text, client_msg_id, by_itself, retries_left - 1, true)
       }, fn(_rst : Int, _rresp : String) -> Unit {
         if gen != r.state_gen {
@@ -5916,10 +5942,7 @@ fn process_one_unsent(
       return ()
     }
   }
-  if r.state.find_msg_by_client_msg_id(cid, u.client_msg_id) is Some(_) {
-    complete_unsent_already_present(r, cid, req_id)
-    return ()
-  }
+  if complete_unsent_already_present(r, cid, req_id, u.client_msg_id) { return () }
   if u.may_be_there {
     let gen = r.state_gen
     let cmid = u.client_msg_id
@@ -5927,10 +5950,7 @@ fn process_one_unsent(
       if gen != r.state_gen {
         return ()
       }
-      if r.state.find_unsent(cid, req_id) is None || r.state.find_msg_by_client_msg_id(cid, cmid) is Some(_) {
-        complete_unsent_already_present(r, cid, req_id)
-        return ()
-      }
+      if complete_unsent_already_present(r, cid, req_id, cmid) { return () }
       if !sync_ok {
         match r.state.find_unsent(cid, req_id) {
           Some(cur) => {

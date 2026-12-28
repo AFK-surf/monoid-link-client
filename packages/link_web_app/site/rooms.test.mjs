@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canFold, named, putMessage, room, roomName } from "./rooms.mjs";
+import { canFold, named, placeMessage, putMessage, room, roomName, updateUnsent } from "./rooms.mjs";
 
 const words = { peer: "Peer", newChat: "New chat" };
 const line = (seq, shown_body, changes) => ({
@@ -122,4 +122,47 @@ test("a corrected unread count precedes a hidden tail and can split around an in
   assert.deepEqual([r.visibleCount, r.humans, r.agents], [3, 1, 0]);
   assert.equal(r.lastVisible, r.messages[2]);
   assert.equal(roomName(r, words), "Middle");
+});
+
+const out = (channel_id, req_id) => ({ channel_id, req_id, shown_body: "Tuesday", at_ms: "10",
+  state: { t: "NotSent" }, can_retry: true, can_discard: true });
+
+test("only the request in its own room can take the row, even across a stale outbox snapshot", () => {
+  const a = room("a"), b = room("b");
+  const rooms = new Map([["a", a], ["b", b]]);
+  const snapshot = () => [out("a", "first"), out("a", "second"), out("b", "second")];
+  const seq = "9007199254740993";
+  updateUnsent(rooms, snapshot());
+  putMessage(a, line("9007199254740992", "Tuesday", { mine: true }), -1, 0);
+  putMessage(b, line(seq, "Tuesday", { mine: true }), -1, 0);
+  placeMessage(a, "second", seq);
+  updateUnsent(rooms, snapshot());
+  assert.deepEqual(a.unsent.map(m => m.placed), [undefined, seq]);
+  assert.deepEqual(b.unsent, [out("b", "second")]);
+  putMessage(a, line(seq, "Joined", { row: "1", note: { t: "PersonIn" } }), -1, 1);
+  assert.equal(a.unsent.length, 2, "a roster row is not a message");
+  putMessage(a, line(seq, "Tuesday", { mine: true }), -1, 1);
+  placeMessage(a, "second", seq);
+  placeMessage(a, "first", seq);
+  updateUnsent(rooms, snapshot());
+  assert.deepEqual(a.unsent, [out("a", "first")]);
+  assert.deepEqual(b.unsent, [out("b", "second")]);
+  placeMessage(b, "second", seq);
+  updateUnsent(rooms, snapshot());
+  assert.deepEqual(b.unsent, []);
+  assert.deepEqual(a.unsent, [out("a", "first")]);
+});
+
+test("neither another speaker nor a missing request can acknowledge an outgoing message", () => {
+  const r = room("a");
+  r.unsent = [out("a", "mine")];
+  putMessage(r, line(1, "Tuesday", { mine: false }), -1, 0);
+  putMessage(r, line(2, "Tuesday", { mine: true, agent: true }), -1, 1);
+  for (const seq of ["1", "2", "0", "-1"]) placeMessage(r, "mine", seq);
+  placeMessage(r, "someone else", "3");
+  assert.deepEqual(r.unsent, [out("a", "mine")]);
+  putMessage(r, line(3, "Tuesday", { mine: true }), -1, 2);
+  assert.deepEqual(r.unsent, [out("a", "mine")]);
+  placeMessage(r, "mine", "3");
+  assert.deepEqual(r.unsent, []);
 });

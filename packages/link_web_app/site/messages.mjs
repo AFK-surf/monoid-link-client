@@ -437,8 +437,10 @@ export function sending(m) {
   return m.state.t === "Sending" && !m.can_retry && !m.can_discard;
 }
 
+// A request and the message it became are one row, so it never leaves and enters again.
 function keyOf(m) {
-  return m.req_id != null ? "pending:" + m.req_id : m.seq + ":" + (m.row ?? "0");
+  const request = m.req_id ?? (m.receipt?.here ? null : m.receipt?.id);
+  return request != null ? "pending:" + request : m.seq + ":" + (m.row ?? "0");
 }
 
 // Shorten a long name without losing the AI suffix, in both the header and the chat.
@@ -457,7 +459,7 @@ function unchanged(node, row, style) {
   return a.alone === b.alone && a.mine === b.mine && a.agent === b.agent && a.author === b.author &&
     a.shown_body === b.shown_body && a.sent_at_ms === b.sent_at_ms &&
     a.note?.t === b.note?.t && a.note?.text === b.note?.text &&
-    a.can_retry === b.can_retry && a.can_discard === b.can_discard &&
+    a.can_retry === b.can_retry && a.can_discard === b.can_discard && a.placed === b.placed &&
     a.state?.t === b.state?.t && a.state?.text === b.state?.text;
 }
 
@@ -704,7 +706,13 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const blocked = pending && m.alone && !state.canTell;
       const style = mark ? (selected ? "open" : "mark") :
         pending ? (blocked && !state.ended ? "blocked" : waiting ? "waiting" : state.ended) : selected ? "picked" : "";
-      if (unchanged(old, row, style)) return old;
+      if (unchanged(old, row, style)) {
+        if (m.receipt && !old.message.receipt) {
+          old.message.receipt = m.receipt;
+          old.classList.remove("msg-new");
+        }
+        return old;
+      }
       const node = slot(row, style, event(m) ? "msg-note" : m.agent ? "msg-agent" : "msg-human");
       if (!mark && arrivals.has(key)) node.classList.add("msg-new");
       if (event(m)) {
@@ -735,7 +743,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
           tag.setAttribute("aria-label", speaker + "  " + m.shown_body);
           tag.setAttribute("aria-expanded", "false");
           tag.append(glyph("minus"), el("span", "", m.alone ? w.me + " " + w.asideMark : author));
-          if (pending) {
+          if (pending && !m.placed) {
             tag.setAttribute("aria-description", w.sending);
             tag.append(el("span", "msg-sending", m.state.text || w.sending));
           }
@@ -746,7 +754,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
             schedule();
           });
         } else node.append(bubble(m.shown_body));
-        if (pending && (!mark || selected)) delivery(node, id, m, state.ended, waiting, blocked);
+        if (pending && !m.placed && (!mark || selected)) delivery(node, id, m, state.ended, waiting, blocked);
         node.classList.toggle("msg-picked", selected);
       }
       return node;
@@ -759,6 +767,14 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const m = row.message, was = old?.message;
       if (was && m.mine === was.mine && m.author === was.author &&
           m.alone === was.alone && m.shown_body === was.shown_body) {
+        if (was.req_id != null && !was.placed && (m.req_id == null || m.placed)) {
+          old.firstChild.removeAttribute("aria-description");
+        }
+        if (was.req_id != null && m.seq != null) {
+          old.dataset.seq = m.seq;
+          old.dataset.row = m.row ?? "0";
+        }
+        if (was.req_id !== m.req_id || was.placed !== m.placed) old.message = { ...m };
         if (old.firstChild.getAttribute("aria-pressed") !== String(active)) {
           old.firstChild.setAttribute("aria-pressed", String(active));
         }
@@ -770,7 +786,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       if (combined || m.alone) node.append(el("span", "msg-author", speaker));
       remark(node, m, speaker + "  " + m.shown_body + "  " + jump, active,
         () => seek(row.key), m.mine ? "left" : "right");
-      if (m.req_id != null) node.firstChild.setAttribute("aria-description", w.sending);
+      if (m.req_id != null && !m.placed) node.firstChild.setAttribute("aria-description", w.sending);
       return node;
     }
 
@@ -890,7 +906,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         // Even a hidden insertion can push a known row past the old cursor.
         if (!snapshot && i >= consumed && Number(m.sent_at_ms) >= opened) {
           const key = keyOf(m);
-          if (!known.has(key)) arrivals.add(key);
+          if (!m.receipt && !known.has(key)) arrivals.add(key);
         }
         if (spoken(m)) {
           sides[m.mine ? 1 : 0]?.lane.push(keyOf(m), m);
@@ -946,10 +962,12 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       // pending timestamp must not affect the next confirmed message.
       const lastSent = last, lastShown = told;
       for (const u of unsent) {
-        if (wide && !state.ended && sending(u)) {
+        // Its message can arrive between the draw that listed it and this paint.
+        if (main.index.has(keyOf(u)) || (u.placed && main.index.has(u.placed + ":0"))) continue;
+        if (!state.ended && sending(u)) {
           const m = { ...u, author: state.me, mine: true, agent: false, sent_at_ms: u.at_ms };
           append(m);
-          right.push(keyOf(m), m);
+          if (wide) right.push(keyOf(m), m);
         } else main.push(keyOf(u), u);
       }
       last = lastSent;

@@ -741,3 +741,252 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
     assert((await join()).every(r => r.height === 48 && r.width === 358 && r.radius === "24px"));
   });
 });
+
+// The history and the outbox tell of a message apart. Only MessageAt joins them.
+const mine = (seq, position, changes) => ({ t: "HydrateMessage", previous: -1, position, a: [{
+  channel_id: "old", seq, row: "0", note: { t: "Said" }, author: "Lin", shown_body: "Tuesday",
+  mine: true, agent: false, sent_at_ms: String(Date.now()), ...changes,
+}] });
+const failedSend = req_id => ({ channel_id: "old", req_id, shown_body: "Tuesday", at_ms: String(Date.now()),
+  state: { t: "NotSent", a: [], text: "offline" }, can_retry: true, can_discard: true });
+const rowsIn = (read, lane = ".msg-center") =>
+  read(`[...document.querySelectorAll("${lane} .msg-row")].map(n => n.dataset.seq || "pending")`);
+
+test("the same words sent from another device or twice from here only end with their own receipt", async t => {
+  const { mount, resume, emit, event, say, tap, type, enter, commands, read } = await chat(t);
+  const detail = () => read('document.querySelector("#dialog-body p").innerText');
+  const buttons = () => read('document.querySelectorAll(".msg-center .msg-actions button").length');
+  const leave = async () => {
+    await tap("#history");
+    await tap("#profile");
+    await tap("#dialog-body .danger");
+    return detail();
+  };
+  for (const width of [390, 1280]) {
+    await mount({ width });
+    await resume();
+    await say("1", 0, true);
+    for (let i = 0; i < 2; i++) {
+      await type("Tuesday");
+      await enter();
+    }
+    const [first, second] = (await commands("SendMessage")).map(([, id]) => id);
+    await emit("UnsentMessages", [failedSend(first), failedSend(second)]);
+    await event(mine("2", 1));
+    assert.deepEqual(await rowsIn(read), ["1", "2", "pending", "pending"], "nobody said which one it is");
+    assert.equal(await buttons(), 4);
+    assert.match(await leave(), /^2 条消息/);
+    await tap(".choices button:last-child");
+    await tap("#rooms button");
+    await tap(".msg-center .msg-row:last-child .msg-actions button:last-child");
+    assert.deepEqual(await commands("SendAgain"), [["old", second]]);
+    await emit("UnsentMessages", [failedSend(first), { ...failedSend(second),
+      state: { t: "Sending", a: [], text: "" }, can_retry: false, can_discard: false }]);
+    assert.match(await leave(), /^2 条消息/);
+    // The words come last. Until then every step has frames of its own.
+    for (const step of [
+      ["MessageAt", second, "old", "3"], ["UnsentMessages", [failedSend(first)]],
+      ["MessageSendResult", second, "old", true, false, ""],
+    ]) {
+      await emit(...step);
+      assert.match(await detail(), /^1 条消息/, width + " " + step[0]);
+      assert.deepEqual(await rowsIn(read), ["1", "2", "pending", "pending"], width + " " + step[0]);
+      assert.equal(await buttons(), 2, width + " " + step[0]);
+    }
+    await event(mine("3", 2));
+    assert.deepEqual(await rowsIn(read), ["1", "2", "3", "pending"]);
+    assert.equal(await read(`document.querySelectorAll('.msg-center [data-seq="3"].msg-new').length`), 0, "it was here already");
+    assert.equal(await buttons(), 2);
+    assert.match(await detail(), /^1 条消息/);
+  }
+});
+
+test("a request goes on as its message in one row, whatever the order and the frames in between", async t => {
+  const { mount, resume, say, tap, type, enter, commands, run, read, frame, visible } = await chat(t);
+  for (const width of [390, 1280]) {
+    await mount({ width });
+    await resume();
+    await say("1", 0, true);
+    // Look after every repaint, so that not even one frame can lose a row or show it twice.
+    await run(`window.counts = [];
+      new MutationObserver(() => counts.push(document.querySelectorAll(".msg-center .msg-mine").length))
+        .observe(document.querySelector("#messages"), { childList: true, subtree: true })`);
+    let n = 1;
+    const press = async () => {
+      await type("Tuesday");
+      await enter();
+      await run("counts.length = 0");
+      const [, id] = (await commands("SendMessage")).at(-1);
+      const seq = String(++n);
+      return {
+        place: { t: "MessageAt", a: [id, "old", seq] },
+        gone: { t: "UnsentMessages", a: [[]] },
+        stale: { t: "UnsentMessages", a: [[failedSend(id)]] },
+        sent: { t: "MessageSendResult", a: [id, "old", true, false, ""] },
+        words: mine(seq, n - 1),
+        again: { ...mine(seq, n - 1, { author: "Lin Q" }), previous: n - 1 },
+      };
+    };
+    const receive = events => run(`for (const e of ${JSON.stringify(events)}) chat.receive(e)`);
+    const settled = async label => {
+      const all = Array.from({ length: n }, (_, i) => String(i + 1));
+      assert.deepEqual(await rowsIn(read), all, label);
+      if (width === 1280) assert.deepEqual(await rowsIn(read, ".msg-right"), all.slice(1), label);
+      assert.equal(await read('document.querySelectorAll(".msg-center .msg-new").length'), 0, label);
+      return read("[Math.min(...counts), Math.max(...counts)]");
+    };
+    for (const order of [
+      ["place", "gone", "sent", "words"],
+      ["place", "gone", "words", "sent"],
+      ["words", "place", "gone", "sent"],
+      ["place", "place", "stale", "words", "stale", "again", "place", "gone", "sent", "sent"],
+    ]) {
+      let events = await press();
+      for (const [i, step] of order.entries()) {
+        const label = width + " " + order.slice(0, i + 1);
+        await receive([events[step]]);
+        const placed = order.indexOf("place") <= i, here = order.indexOf("words") <= i;
+        assert.deepEqual((await rowsIn(read)).slice(n - 1),
+          !here ? ["pending"] : placed ? [String(n)] : [String(n), "pending"], label);
+        if (placed) assert.equal(await read(
+          'document.querySelectorAll(".msg-center :is(.msg-status, .msg-actions, .msg-sending)").length'), 0, label);
+      }
+      assert.equal((await settled(width + " " + order))[0], n - 1, "no repaint may lose a row");
+      events = await press();
+      await receive(order.map(step => events[step]));
+      assert.deepEqual(await settled(width + " at once " + order), [n - 1, n - 1]);
+    }
+    // The words can also come after the draw that listed the row, and before its paint.
+    const { place, words, gone, sent } = await press();
+    await run(`chat.receive(${JSON.stringify(place)});
+      requestAnimationFrame(() => { for (const e of ${JSON.stringify([words, gone, sent])}) chat.receive(e); })`);
+    await frame();
+    assert.deepEqual(await settled(width + " between a draw and its paint"), [n - 1, n - 1]);
+    if (width === 390) {
+      await tap("#more");
+      await tap("#dialog-body button:first-child");
+    }
+    await tap((width === 390 ? "#messages dialog[open]" : ".msg-right") + ` [data-seq="${n}"] button`);
+    assert(await visible(`.msg-center [data-seq="${n}"].msg-picked`), width + " can still be found from the side");
+  }
+});
+
+test("a private message stays open and labelled from its request through a correction", async t => {
+  const { mount, resume, emit, event, say, tap, type, enter, commands, visible, speech } = await chat(t, { privateComposer: true });
+  await mount();
+  await resume();
+  await emit("HydrateLink", myAI);
+  await emit("TakesAsides", "old", ["L"]);
+  await say("1", 0, true);
+  await tap("#audience");
+  await type("only my AI");
+  await enter();
+  const [[, id, shown_body]] = await commands("TellMyAi");
+  const open = ".msg-center .msg-private.msg-picked";
+  await tap(".msg-center .msg-private .msg-mark");
+  assert(await visible(open));
+  await emit("MessageAt", id, "old", "2");
+  assert(await visible(open));
+  for (const [author, previous] of [["Lin", -1], ["Lin Q", 1]]) {
+    await event({ ...mine("2", 1, { author, shown_body, alone: true }), previous });
+    assert(await visible(open + '[data-seq="2"]'), author);
+    const [label, description] = await speech('.msg-right [data-seq="2"].msg-private .msg-jump');
+    assert.match(label, /只有你的 AI 看得到.*only my AI/);
+    assert.equal(description, undefined, "nothing is being sent any more");
+  }
+  await tap(open + " .msg-jump");
+  assert(!await visible(open));
+  await tap('.msg-right [data-seq="2"] .msg-jump');
+  assert(await visible(open + '[data-seq="2"]'));
+});
+
+test("a receipt goes with its chats, and an ended chat does not call a sent message unsent", async t => {
+  const { mount, resume, emit, event, type, enter, commands, read, visible } = await chat(t);
+  const press = async () => {
+    await type("Tuesday");
+    await enter();
+    return (await commands("SendMessage")).at(-1)[1];
+  };
+  await mount();
+  await resume();
+  await emit("MessageAt", await press(), "old", "1");
+  assert.deepEqual(await rowsIn(read), ["pending"]);
+  await emit("LocalChatsCleared");
+  await resume();
+  assert.deepEqual(await rowsIn(read), []);
+  await event(mine("1", 0));
+  assert(await visible('.msg-center [data-seq="1"].msg-new'), "nothing is left of the earlier request");
+  const id = await press();
+  await emit("HydrateChannel", { ...channel("old", "peer"), can_send: false, over: { t: "ILeft", a: [], text: "" } });
+  assert(await visible(".msg-center .msg-status"));
+  await emit("MessageAt", id, "old", "2");
+  assert.deepEqual(await rowsIn(read), ["1", "pending"]);
+  assert(!await visible(".msg-center :is(.msg-status, .msg-actions)"));
+  await emit("AccountSwitched", "");
+  assert.deepEqual(await rowsIn(read), ["1"]);
+});
+
+test("an outgoing message keeps the spacing of the same speaker on a phone", async t => {
+  const { mount, resume, emit, event, type, enter, commands, read, frame } = await chat(t);
+  await mount({ width: 390 });
+  await resume();
+  await emit("HydrateProfile", "", "Lin");
+  const spacing = () => read(`(() => {
+    const [a, b] = document.querySelectorAll(".msg-center .msg-bubble");
+    return b.getBoundingClientRect().top - a.getBoundingClientRect().bottom;
+  })()`);
+  await event(mine("1", 0));
+  await type("Tuesday");
+  await enter();
+  await frame();
+  const [[, id]] = await commands("SendMessage");
+  const before = await spacing();
+  await emit("MessageAt", id, "old", "2");
+  const placed = await spacing();
+  await event(mine("2", 1));
+  const after = await spacing();
+  assert.deepEqual([before, placed], [after, after]);
+});
+
+test("a receipt takes sending off the side without losing keyboard focus", async t => {
+  const { mount, resume, emit, say, event, type, enter, commands, read, run, speech } = await chat(t);
+  await mount();
+  await resume();
+  await emit("HydrateProfile", "", "Lin");
+  await say("1", 0, true);
+  await type("Tuesday");
+  await enter();
+  const [[, id]] = await commands("SendMessage");
+  const side = ".msg-right .msg-jump";
+  await run('document.querySelector(".msg-right .msg-jump").focus()');
+  assert.equal((await speech(side))[1], "发送中");
+  await emit("MessageAt", id, "old", "2");
+  assert.equal((await speech(side))[1], undefined, "already sent, even if its message is late");
+  await event(mine("2", 1));
+  assert(await read('document.activeElement.matches(\'.msg-right [data-seq="2"] .msg-jump\')'));
+  assert.equal((await speech(side))[1], undefined);
+});
+
+test("a late receipt leaves a selection in the message that arrived first", async t => {
+  const { mount, resume, emit, event, say, tap, type, enter, commands, read, run } = await chat(t);
+  for (const width of [390, 1280]) {
+    await mount({ width });
+    await resume();
+    await emit("HydrateProfile", "", "Lin");
+    await say("1", 0, true);
+    await type("Tuesday");
+    await enter();
+    const [[, id]] = await commands("SendMessage");
+    await event(mine("2", 1));
+    const at = '.msg-center [data-seq="2"]';
+    if (width === 1280) await tap(at + " .msg-mark");
+    await run(`{
+      const words = document.querySelector('${at} .msg-words');
+      getSelection().selectAllChildren(words);
+    }`);
+    assert.equal(await read("String(getSelection())"), "Tuesday");
+    await emit("MessageAt", id, "old", "2");
+    assert.deepEqual(await rowsIn(read), ["1", "2"]);
+    assert.equal(await read("String(getSelection())"), "Tuesday", width + " keeps the original row");
+  }
+});
