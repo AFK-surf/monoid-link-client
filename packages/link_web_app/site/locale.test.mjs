@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { locales, pickShellLang } from "./locale.mjs";
 import { shellWords } from "./shell-words.mjs";
 import { siteWords } from "./site-words.mjs";
@@ -46,4 +47,11 @@ test("all four examples and the site around the chat are in each language", () =
     for (const example of row.examples) assert.equal(example.length, 5);
     for (const text of Object.values(row).flat(2)) assert.ok(typeof text === "string" && text.trim(), lang);
   }
+});
+
+test("the site shows the sentence people really paste, up to the command", async () => {
+  const words = await readFile(new URL("../../link_model/src/words.pion", import.meta.url), "utf8");
+  const spoken = words.split("pub fn say_copy_ai_prompt(")[1].split("\n}")[0];
+  const pasted = [...spoken.matchAll(/^ *"([^`"]+?) ?`/gm)].map(found => found[1].replace(" (it finishes in seconds)", ""));
+  assert.deepEqual(locales.map(lang => siteWords(lang).prompt), pasted);
 });
