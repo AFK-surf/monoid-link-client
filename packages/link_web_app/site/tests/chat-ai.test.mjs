@@ -473,6 +473,222 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
   });
 });
 
+test("same-name AIs in one chat", { timeout: 60000 }, async t => {
+  const { read, tap, cdp, commands, visible, event, emit, mount, resume, speech } = await chat(t);
+  const first = { ...myAI, may_remove: true };
+  const second = { ...first, link_id: "second", call_back: "bring back the second" };
+  const third = { ...first, link_id: "third" };
+  const links = (...rows) => event(...rows.map(link => ({ t: "HydrateLink", a: [link] })));
+  const text = s => read(`document.querySelector("${s}").textContent`);
+  const row = ".member:nth-child(2)";
+  const remove = ".managing .danger", yes = ".confirm .danger";
+  const touch = (selector, change) => tap(selector, change, null, true);
+
+  for (const width of [390, 1280]) {
+    await t.test("the second row, its actions and the actual removal agree at " + width, async () => {
+      await mount({ width });
+      await resume();
+      await links(first, second);
+      await emit("ChatHere", "old", [], [["L", "Listens"], ["second", "Listens"]]);
+      await tap("#more");
+      assert.equal((await speech(".member"))[0], "最近有活动 我的 AI Claude");
+      assert.equal((await speech(row))[0], "最近有活动 我的 AI Claude（2）");
+      assert.equal(await text(row + " small"), "Claude（2）");
+      await tap(row);
+      const name = "我的 Claude（2）";
+      assert.equal(await text("#dialog-title"), name);
+      assert.equal((await speech("#dialog-title", "heading"))[0], name);
+      assert.equal((await speech(remove))[0], "移出" + name);
+      await tap(remove);
+      assert.equal(await text("#dialog-title"), "移出 AI？");
+      assert.equal((await speech("#dialog-title", "heading"))[0], "移出 AI？");
+      assert.equal(await text(".confirm strong"), name);
+      assert.deepEqual(await commands("DisconnectLink"), []);
+      await tap(yes);
+      assert.deepEqual(await commands("DisconnectLink"), [["old", "second"]]);
+    });
+  }
+
+  await t.test("only earlier visible names of this owner count, including read-only rows", async () => {
+    for (const [lang, number] of [["zh", "（3）"], ["zh-TW", "（3）"], ["ja", "（3）"], ["en", " (3)"], ["ko", "(3)"]]) {
+      await mount({ width: 390, lang });
+      await resume();
+      await links(
+        { ...first, link_id: "hidden", visible: false },
+        { ...first, link_id: "other", channel_id: "other" },
+        { ...first, link_id: "app", is_app_link: true },
+        { ...first, link_id: "gone", state: "DisconnectedBlinded" },
+        { ...myAI, link_id: "waiting", state: "WaitingRedeem" },
+        myAI, { ...theirAI, agent_label: "Claude" },
+        { ...second, agent_label: "Claude (2)" }, { ...third, agent_label: "c　LAUDE" },
+      );
+      await tap("#more");
+      assert.deepEqual(await read(`[...document.querySelectorAll(".member")].map(b =>
+        [b.querySelector("small").textContent, b.disabled])`), [
+        ["Claude", true], ["Claude", true], ["Claude (2)", false], ["c　LAUDE" + number, false],
+      ], lang);
+      await tap(".member:nth-child(4)");
+      assert((await text("#dialog-title")).endsWith(number));
+      await tap(remove);
+      assert((await text(".confirm strong")).endsWith(number));
+    }
+  });
+
+  await t.test("long names leave the number on screen and the full name in the question", async () => {
+    const owner = "Maya ".repeat(14).trim(), app = "Translation".repeat(7);
+    const peer = { ...theirAI, may_remove: true, owner, label: owner + "'s AI", agent_label: app };
+    const fits = selector => read(`(() => {
+      const node = document.querySelector("${selector}"), dialog = document.querySelector("#chat-dialog");
+      const bounds = node.getBoundingClientRect(), box = dialog.getBoundingClientRect();
+      const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+      for (let t; (t = walker.nextNode());) {
+        const i = t.data.search(/[(（]2[)）]/);
+        if (i < 0) continue;
+        const range = new Range();
+        range.setStart(t, i);
+        range.setEnd(t, i + 3);
+        const r = range.getBoundingClientRect();
+        return r.width > 0 && r.left >= bounds.left - 1 && r.right <= bounds.right + 1 &&
+          r.top >= box.top && r.bottom <= box.bottom && dialog.scrollWidth <= dialog.clientWidth + 1;
+      }
+    })()`);
+    for (const width of [320, 1280]) {
+      await mount({ width, lang: "en" });
+      await resume();
+      await links(peer, { ...peer, link_id: "second" });
+      await tap("#more");
+      assert.equal(await text(row + " small"), app + " (2)");
+      assert(await fits(row + " small"));
+      await tap(row);
+      assert(await fits("#dialog-title"));
+      assert((await text(remove)).endsWith(" (2)"));
+      assert(await fits(remove));
+      await tap(remove);
+      assert.equal(await text(".confirm strong"), peer.label + " · " + app + " (2)");
+      assert(await fits(".confirm strong"));
+      assert.deepEqual(await commands("DisconnectLink"), []);
+
+      await mount({ width });
+      await resume();
+      const agent_label = "翻译".repeat(40);
+      await links({ ...first, agent_label }, { ...second, agent_label });
+      await emit("ChatHere", "old", [], [["L", "Away"], ["second", "Away"]]);
+      await tap("#more");
+      await tap(row);
+      assert(await fits(".managing #dialog-body button"));
+      assert(await fits(remove));
+      await tap(remove);
+      assert.equal(await text(".confirm strong"), "我的" + agent_label + "（2）");
+    }
+  });
+
+  await t.test("an empty product and AI share a name, and calling back follows the chosen AI", async () => {
+    await mount({ width: 320 });
+    await resume();
+    await links({ ...first, agent_label: "" }, { ...second, agent_label: "AI" });
+    await emit("ChatHere", "old", [], [["L", "Away"], ["second", "Away"]]);
+    assert.equal(await text("#chat-help button"), "叫我的 AI 回来");
+    await tap("#more");
+    assert.equal(await text(".member bdi"), "我的 AI");
+    assert.equal(await text(row + " bdi"), "我的 AI（2）");
+    await tap(row);
+    assert.equal(await text("#dialog-title"), "我的 AI（2）");
+    assert.equal(await text(".managing #dialog-body button"), "叫我的 AI（2）回来");
+    await tap(".managing #dialog-body button");
+    assert.deepEqual(await read("copied"), ["bring back the second"]);
+    assert.deepEqual(await commands("DisconnectLink"), []);
+  });
+
+  await t.test("the only one to call back can still be second in the menu", async () => {
+    await mount({ width: 320 });
+    await resume();
+    await links({ ...first, state: "PendingAdmit" }, second);
+    await emit("ChatHere", "old", [], [["second", "Away"]]);
+    assert.equal((await speech("#chat-help button"))[0], "叫 Claude（2）回来");
+    await tap("#chat-help button", () => links({ ...second, call_back: "new words for the second" }));
+    assert.deepEqual(await read("copied"), ["new words for the second"]);
+    await emit("LinkAdmitted", "old", "L");
+    assert.deepEqual(await read('[...document.querySelectorAll("#chat-agents bdi")].map(b => b.textContent)'),
+      ["我的 AI", "我的 AI（2）"]);
+  });
+
+  await t.test("neither a held choice nor a held answer can move to the next AI", async () => {
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await mount({ width: 390 });
+      await resume();
+      await links(first, second, third);
+      await touch("#more");
+      await touch(row, () => emit("LinkDisconnected", "old", "second"));
+      assert(!await visible(remove));
+      assert(await read(`document.querySelector("${row}").disabled`));
+      assert.equal(await text(".member:nth-child(3) small"), "Claude（2）");
+      await touch(".member:nth-child(3)");
+      await touch(remove);
+      await touch(yes, () => emit("LinkDisconnected", "old", "L"));
+      assert.deepEqual(await commands("DisconnectLink"), []);
+      assert.equal(await text(".confirm strong"), "我的 AI（Claude）");
+      assert.equal(await read("document.activeElement.textContent"), "取消");
+      // Start a new tap outside the guard against double-tapping a warning.
+      await read("new Promise(resolve => setTimeout(resolve, 550))");
+      await touch(yes);
+      assert.deepEqual(await commands("DisconnectLink"), [["old", "third"]]);
+    } finally {
+      await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+
+  await t.test("a replacement with the same number cannot inherit a confirmation", async () => {
+    await mount({ width: 1280 });
+    await resume();
+    await links(first, second, third);
+    await tap("#more");
+    await tap(row);
+    await tap(remove);
+    assert.equal(await text(".confirm strong"), "我的 Claude（2）");
+    await tap(yes, () => emit("LinkDisconnected", "old", "second"));
+    assert.deepEqual(await commands("DisconnectLink"), []);
+    assert.equal(await text(".confirm strong"), "已离开");
+    assert.equal(await read("document.activeElement.textContent"), "取消");
+  });
+
+  await t.test("a call back cannot move under a finger as the first AI leaves", async () => {
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    try {
+      await mount({ width: 390 });
+      await resume();
+      await links(first, second);
+      await emit("ChatHere", "old", [], [["L", "Away"], ["second", "Away"]]);
+      assert.equal(await text("#chat-help button"), "叫 Claude 回来");
+      await touch("#chat-help button", () => emit("LinkDisconnected", "old", "L"));
+      assert.deepEqual(await read("copied"), []);
+      assert.equal(await text("#chat-help button"), "叫它回来");
+      await touch("#chat-help button");
+      assert.deepEqual(await read("copied"), ["bring back the second"]);
+    } finally {
+      await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+    }
+  });
+});
+
+test("same-name AIs require a fresh press if the sole private recipient loses its number", async t => {
+  const { mount, resume, emit, tap, type, commands, read } = await chat(t, { privateComposer: true });
+  await mount({ width: 390 });
+  await resume();
+  await emit("HydrateLink", myAI);
+  await emit("HydrateLink", { ...myAI, link_id: "second" });
+  await emit("TakesAsides", "old", ["second"]);
+  await tap("#audience");
+  await type("for the second");
+  await tap("#send", () => emit("LinkDisconnected", "old", "L"));
+  assert.deepEqual(await commands("TellMyAi"), []);
+  assert.equal(await read("editor.value"), "for the second");
+  await tap("#send");
+  assert.deepEqual((await commands("TellMyAi")).map(([id, , words, ids]) => [id, words, ids]),
+    [["old", "for the second", ["second"]]]);
+  assert.deepEqual(await commands("SendMessage"), []);
+});
+
 test("the web editor stays shared while private messages from another device stay private", async t => {
   const { read, run, commands, emit, event, mount, resume, tap, type, visible } = await chat(t);
   for (const width of [390, 1280]) {
@@ -523,6 +739,12 @@ test("retrying a private message on the web keeps the original request separate 
     assert.equal(await label(), "再发给 Other");
     await emit("HydrateLink", { ...myAI, link_id: "B", agent_label: "Helper" });
     assert.equal(await label(), "再发给 Helper");
+    await emit("HydrateLink", { ...myAI, link_id: "B" });
+    assert.equal(await label(), "再发给 Claude（2）");
+    await tap(retry, () => emit("HydrateLink", { ...myAI, agent_label: "Other" }), null, width === 390);
+    assert.deepEqual(await commands("TellMyAi"), []);
+    assert.equal(await label(), "再发给 Claude");
+    await emit("HydrateLink", myAI);
     await emit("TakesAsides", "old", ["B", "L"]);
     assert.equal(await label(), "再发给我的 2 个 AI");
     await emit("TakesAsides", "old", []);
