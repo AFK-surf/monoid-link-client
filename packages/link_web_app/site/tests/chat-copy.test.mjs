@@ -100,6 +100,24 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     assert.equal(await note(), "已复制，粘贴给原来的 AI");
   });
 
+  await t.test("on a device that did not ask my AI in, a press calls that one back, and only once it is out is a new one asked in", async () => {
+    await mount();
+    // (what `link_core::room_number_by_link` makes of the link L)
+    const back = "monoid-link room history bnqpsdgy";
+    await emit("HydrateLink", { ...myAI, channel_id: "first-chat", number: "bnqpsdgy", call_back: back });
+    await emit("ChatHere", "first-chat", [], [["L", "Away"]]);
+    for (const times of [1, 2, 3]) {
+      await tap("#chat-help button");
+      assert.deepEqual(await read("writes"), Array(times).fill(back));
+      assert.equal(await note(), "已复制，粘贴给原来的 AI");
+    }
+    assert.deepEqual(await commands("WordsFor"), [], "no second one is asked in");
+    await emit("LinkDisconnected", "first-chat", "L");
+    await tap("#copy-ai");
+    assert.deepEqual(await commands("WordsFor"), [["first-chat"]], "it is out: a new one is asked in");
+    assert.deepEqual(await read("writes"), [back, back, back, "words for first-chat"]);
+  });
+
   await t.test("a late invitation write leaves the unsent message's copy receipt alone", async () => {
     await mount();
     await run('delayed = "link into first-chat"');
