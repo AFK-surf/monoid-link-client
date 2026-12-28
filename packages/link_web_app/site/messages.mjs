@@ -70,7 +70,12 @@ class Lane {
     this.view.setAttribute("role", "region");
     this.view.setAttribute("aria-label", label);
     this.view.tabIndex = 0;
-    this.view.append(this.before, this.body, this.after);
+    // The list can grow and shrink again before either scroll or
+    // ResizeObserver runs. Let the browser clamp a second copy of the
+    // old end through those same changes, without any reader input.
+    this.limit = el("div", "msg-scroll-limit");
+    this.limit.inert = true;
+    this.view.append(this.before, this.body, this.after, this.limit);
     this.view.onkeydown = e => {
       if ((e.key !== "Home" && e.key !== "End") || e.target !== this.view || e.defaultPrevented ||
           e.isComposing || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !getSelection()?.isCollapsed) return;
@@ -87,15 +92,7 @@ class Lane {
       }
     };
     if ("onscrollend" in this.view) this.view.onscrollend = () => { this.scrolling = false; };
-    // After an invitation closes, the taller list can clamp scrollTop to
-    // its new end. Record that position before the controls animate back
-    // in and the delayed scroll event looks like someone scrolling up.
-    this.observer = new ResizeObserver(changes => {
-      const v = this.view;
-      if (!this.reading && v.scrollTop < this.top &&
-          v.clientHeight && v.scrollHeight - v.clientHeight - v.scrollTop <= 1) this.top = v.scrollTop;
-      schedule(changes);
-    });
+    this.observer = new ResizeObserver(schedule);
     this.observer.observe(this.view);
     this.observer.observe(this.body);
   }
@@ -151,9 +148,11 @@ class Lane {
   // A wheel or scrollbar move can precede its scroll event. Read it
   // against the layout the reader saw, before changing the columns.
   readScroll() {
-    if (this.view.scrollTop === this.top || !this.view.clientHeight) return false;
+    const top = this.view.scrollTop;
+    if (top === this.top || !this.view.clientHeight) return false;
     this.spring = null;
-    this.remember();
+    if (!this.reading && top < this.top && Math.abs(top - this.limit.scrollTop) <= 1) this.top = top;
+    else this.remember();
     return true;
   }
 
@@ -297,6 +296,7 @@ class Lane {
     } else this.firstY = null;
     this.before.style.height = lead + "px";
     this.after.style.height = this.extent - this.height(end) + "px";
+    this.limit.style.setProperty("--extent", this.extent + "px");
     let top = position();
     // Browser scroll positions can round past the fractional last row.
     // Only animate inside the mounted buffer, never through a spacer.
@@ -323,6 +323,7 @@ class Lane {
       this.top = this.view.scrollTop;
       anchor.i = this.index.get(anchor.key);
     }
+    if (!this.reading) this.limit.scrollTop = this.top;
   }
 
   dispose() {
