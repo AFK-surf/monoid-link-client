@@ -369,7 +369,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function failed(item, why) {
-    item.state = { t: "NotSent", text: why || w.tryAgain, a: [] };
+    item.state = { t: "NotSent", text: why, a: [] };
     item.can_retry = item.can_discard = true;
   }
 

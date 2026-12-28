@@ -654,6 +654,19 @@ test("the outbox can acknowledge a later message before an earlier retry", async
   }
 });
 
+test("a failed first message with no reason says what happened above the retry", async t => {
+  const { cdp, mount, emit, run, read, tap, type, commands } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
+  await mount({ home: true, width: 390, assets });
+  await run("chat.empty(); chat.ready(); editor.focus()");
+  await type("Friday afternoon");
+  await tap("#send");
+  const [[, req]] = await commands("StartChatLinkOnly");
+  await emit("LinkAgainFailed", req, "");
+  assert.deepEqual(await read(`[document.querySelector(".msg-center .msg-status").innerText,
+    document.querySelector(".msg-center .msg-actions button:last-child").innerText]`), ["没发出去", "再发一次"]);
+});
+
 test("a refused first message needs its own retry, even after returning to the site", async t => {
   const { cdp, mount, emit, run, read, visible, tap, type, commands, made } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
