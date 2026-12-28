@@ -827,6 +827,108 @@ test "CancelMonoidLogin resets Preparing to Idle and clears pending so later Sta
   let _ = fs::remove_all(w, root)
 }
 
+// Cancel travels through the router while sign-in prompts come from the command worker.
+// Local empty lookups tell us exactly when the worker has passed a queued request.
+fn ip_cancel_before_prompt(w : World, first : link_ui::Cmd, at_emit : Bool, host~ : link_ui::LinkPluginHost = ip_host("sub_ip_queued_cancel")) -> Unit {
+  let root = "/tmp/mlk-idprep-stop-prompt-" + ao_ok(new_uuid_v4(w))
+  let _ = ensure_private_dir(w, root)
+  let mut after_cancel = 0
+  let mut after_start = 0
+  scope(w, fn(s : Scope) -> Unit {
+    let url = "http://127.0.0.1:9"
+    let (worker, handle) = start_link_plugin_runtime(
+      w, s, host, root, url, "", default_server_url=url, keys=KeyStore::InFiles,
+    )
+    let mut cancelled = false
+    let mut through = 0
+    let mut prompts = 0
+    let wait_for = fn(done : () -> Bool) -> Unit {
+      let mut waited = 0
+      while waited < 1000 {
+        let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+          match ev {
+            link_ui::Ev::StatusNotice(link_ui::Notice::SignInCancelled) => cancelled = true
+            link_ui::Ev::HydrateLookupResult(_) => through = through + 1
+            link_ui::Ev::IdentityPrepChanged(link_ui::IdentityPrepState::Failed(link_ui::Notice::SignInFirst), _) =>
+              if !host.embedded_in_monoid { prompts = prompts + 1 }
+            link_ui::Ev::MonoidLoginState(false, link_ui::Notice::SignInFirst) |
+            link_ui::Ev::MonoidIdentityChallenge(_, _, _) => prompts = prompts + 1
+            _ => ()
+          }
+        })
+        if done() { return () }
+        sleep_ms(w, 5)
+        waited = waited + 5
+      }
+    }
+    let mut stopped = false
+    if at_emit {
+      // The worker has taken the request, but hasn't yet told the window.
+      let _ = worker.send(link_ui::Cmd::LookupHandle(""))
+      wait_for(fn() { through == 1 })
+      prompts = 0
+      let gate = handle.gate
+      gate.hook_active.store(1)
+      let _ = worker.send(first)
+      wait_for(fn() { gate.hook_entered.load() > 0 })
+      let paused = gate.hook_entered.load() > 0 && ((host.monoid_account_sub)() == "" || handle.active_challenge_req_id.load() > 0)
+      let _ = worker.send(link_ui::Cmd::CancelMonoidLogin)
+      // Cancellation publishes Idle, then reaches the same delivery barrier.
+      wait_for(fn() { gate.hook_entered.load() > 1 })
+      stopped = paused && gate.hook_entered.load() > 1 && handle.active_challenge_req_id.load() == 0
+      gate.hook_active.store(0)
+      gate.hook_release.store(1)
+    } else {
+      // Keep the worker busy on the lookup until cancellation has finished.
+      handle.pkce_commit_probe().with_cmd_exec_lock(fn() -> Unit {
+        let _ = worker.send(link_ui::Cmd::LookupHandle(""))
+        let _ = worker.send(first)
+        let _ = worker.send(link_ui::Cmd::CancelMonoidLogin)
+        wait_for(fn() { cancelled })
+        stopped = cancelled && through == 0
+      })
+    }
+    let _ = worker.send(link_ui::Cmd::LookupHandle(""))
+    wait_for(fn() { through == 2 && cancelled })
+    after_cancel = prompts
+    let (state, pending) = handle.current_identity_prep()
+    let _ = worker.send(if host.embedded_in_monoid { link_ui::Cmd::StartChat("a later chat", true) } else { link_ui::Cmd::RetryIdentityPrep })
+    let _ = worker.send(link_ui::Cmd::LookupHandle(""))
+    wait_for(fn() { through == 3 })
+    after_start = prompts - after_cancel
+    handle.shutdown()
+    debug_assert(stopped && cancelled && through == 3, "the cancellation crossed a pending request")
+    debug_assert(state == link_ui::IdentityPrepState::Idle && !pending, "nothing is preparing for the cancelled request")
+  })
+  let _ = fs::remove_all(w, root)
+  debug_assert(after_cancel == 0 && after_start == 1, "prompts after cancel: \{after_cancel}, after starting again: \{after_start}")
+}
+
+test "cancel before the sign-in prompt for a new chat runs" (w : World) {
+  ip_cancel_before_prompt(w, link_ui::Cmd::StartChat("cancelled", true), false)
+}
+
+test "cancel before the sign-in prompt for an explicit retry runs" (w : World) {
+  ip_cancel_before_prompt(w, link_ui::Cmd::RetryIdentityPrep, false)
+}
+
+test "cancel before the sign-in prompt for an open page runs" (w : World) {
+  ip_cancel_before_prompt(w, link_ui::Cmd::PrepareMonoidIdentityNonce, false)
+}
+
+test "cancel before the sign-in prompt is delivered to the window" (w : World) {
+  ip_cancel_before_prompt(w, link_ui::Cmd::StartChat("cancelled", true), true)
+}
+
+test "cancel before the sign-in prompt tells a signed-out window to try again" (w : World) {
+  let host = link_ui::LinkPluginHost::{ ..ip_host(""), embedded_in_monoid: true }
+  ip_cancel_before_prompt(w, link_ui::Cmd::StartChat("cancelled", true), true, host=host)
+}
+
+test "cancel before the sign-in prompt for a standalone retry runs" (w : World) {
+  ip_cancel_before_prompt(w, link_ui::Cmd::RetryIdentityPrep, false, host=ip_host(""))
+}
+
 test "stale active_challenge_req_id from prior account_gen does not block StartChat from issuing challenge" (w : World) {
   let root = "/tmp/mlk-idprep-stale-chal-" + clock_now_ms(w).to_string()
   let _ = ensure_private_dir(w, root)
