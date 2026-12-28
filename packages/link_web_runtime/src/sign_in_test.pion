@@ -100,8 +100,9 @@ struct SiWorld {
   /// All that the server was asked, and all it was told.
   asked : Array[String]
   bodies : Array[String]
-  /// What it says in the place of what it would.
+  /// What it says in the place of what it would, and who it is that asks (`""`: nobody it knows).
   mut says : (String) -> Option[(Int, String)]
+  mut asker : String
   /// Which of its answers take their time, by whom and what was asked, and those that wait to be let go (`SiWorld::answers`).
   mut holds : (String) -> Bool
   mut late : Array[(String, () -> Unit)]
@@ -116,6 +117,7 @@ fn si_world() -> SiWorld {
     origin: "https://monoid.link", now: made_ms, count: 0, devices: [], lines: [], on_way: [], at: 0, people: [], sessions: Map::new(), codes: Map::new(),
     logins: Map::new(), login_lasts: 900000L, accounts: Map::new(), rings: [], asked: [], bodies: [],
     says: fn(_what : String) -> Option[(Int, String)] { None },
+    asker: "",
     holds: fn(_what : String) -> Bool { false },
     late: [],
     passes: fn(_d : SiDevice) -> Bool { true },
@@ -460,7 +462,13 @@ fn SiWorld::line_hears(self : SiWorld, d : SiDevice, id : Int, text : String) ->
   let kind = j.get_str("type").unwrap_or("")
   for one in j.get_array("channel_ids").unwrap_or([]) { self.wants.push(one.as_str().unwrap_or("")) }
   if kind == "auth" {
-    line.device_id = si_device_of(j.get_str("token").unwrap_or(""))
+    let of = si_device_of(j.get_str("token").unwrap_or(""))
+    if self.sessions.get(of) is None {
+      self.lines = si_without(self.lines, line)
+      d.run().line_says(id, "{\"v\":1,\"type\":\"auth_error\",\"code\":\"unauthorized\",\"request_id\":\"\"}")
+      return d.run().line_down(id, 1000, "auth_error")
+    }
+    line.device_id = of
     d.run().line_says(id, "{\"v\":1,\"type\":\"auth_ok\",\"here\":{}}")
     for ring in self.rings { if ring.taken_by == "" && ring.to.get(line.device_id) is Some(_) { self.rings_at(line, ring.id) } }
   } else if kind == "ping" {
@@ -504,15 +512,23 @@ fn SiWorld::person(self : SiWorld, uid : String) -> PtPerson {
   panic("the server knows nobody called " + uid)
 }
 
+/// Whose device it is, by the chains that the server has.
+fn SiWorld::is_of(self : SiWorld, device_id : String) -> Option[String] {
+  for one in self.people { if one.entries.length() > 0 && is_device_active_on_chain(one.chain(), device_id) { return Some(one.uid) } }
+  None
+}
+
 fn SiWorld::serve(self : SiWorld, d : SiDevice, method : String, path : String, headers : Array[(String, String)], body : String) -> (Int, String) {
   let what = method + " " + path.replace("/api/v1/", "")
   self.asked.push(d.name + " " + what)
   self.bodies.push(body)
-  if (self.says)(what) is Some(answer) { return answer }
   let head = fn(name : String) -> String {
     for h in headers { if h.0 == name { return h.1 } }
     ""
   }
+  let device_id = si_device_of(head("Authorization"))
+  self.asker = self.sessions.get(device_id).unwrap_or("")
+  if (self.says)(what) is Some(answer) { return answer }
   let no = fn(status : Int, code : String) -> (Int, String) { (status, "{\"code\":\"" + code + "\",\"message\":\"\"}") }
   let j = if body == "" { json::Json::null() } else { must_json(body) }
   // (whoever signs says when that is, by the clock here)
@@ -528,9 +544,9 @@ fn SiWorld::serve(self : SiWorld, d : SiDevice, method : String, path : String, 
   }
   if what == "POST auth/guest" {
     // (a device that it knows is of whom it was)
-    let uid = match self.sessions.get(actor) {
-      Some(uid) => uid
-      None => {
+    let uid = match (self.sessions.get(actor), self.is_of(actor)) {
+      (Some(uid), _) | (None, Some(uid)) => uid
+      _ => {
         let uid = self.id()
         self.people.push(PtPerson::{ uid, entries: [] })
         self.sessions.set(actor, uid)
@@ -540,20 +556,31 @@ fn SiWorld::serve(self : SiWorld, d : SiDevice, method : String, path : String, 
     return (201, "{\"user_id\":\"" + uid + "\",\"session_token\":\"session of " + actor + "\",\"account_type\":\"guest\",\"expires_at_ms\":0}")
   }
   if what == "POST auth/guest/refresh" {
-    for one in self.people {
-      if one.entries.length() > 0 && is_device_active_on_chain(one.chain(), actor) {
-        self.sessions.set(actor, one.uid)
-        return (200, "{\"session_token\":\"session of " + actor + "\",\"expires_at_ms\":0}")
-      }
-    }
-    return no(401, "unauthorized")
+    let uid = match self.is_of(actor) { Some(uid) => uid; None => return no(401, "unauthorized") }
+    self.sessions.set(actor, uid)
+    return (200, "{\"user_id\":\"" + uid + "\",\"session_token\":\"session of " + actor + "\",\"expires_at_ms\":0}")
   }
-  let device_id = si_device_of(head("Authorization"))
-  let me = match self.sessions.get(device_id) { Some(uid) => self.person(uid); None => return no(401, "unauthorized") }
-  if what.starts_with("GET users/") { return (200, kc_entries_json_body(self.person(path.slice("/api/v1/users/".length(), path.length() - "/keychain".length()).to_string()).entries)) }
+  if self.asker == "" { return no(401, "unauthorized") }
+  let me = self.person(self.asker)
+  if what.starts_with("GET users/") {
+    let uid = path.slice("/api/v1/users/".length(), path.length() - "/keychain".length()).to_string()
+    for one in self.people { if one.uid == uid { return (200, kc_entries_json_body(one.entries)) } }
+    return no(404, "not_found")
+  }
   if what == "POST me/keychain/entries" {
-    let entry = must_core(link_core::person_entry_from_cbor_bytes(must_str(b64u_dec(j.get_str("entry_b64").unwrap_or("")), "an entry")), "an entry")
-    if me.entries.length() > 0 && entry.seq == 0L { return no(409, "conflict") }
+    let raw = must_str(b64u_dec(j.get_str("entry_b64").unwrap_or("")), "an entry")
+    let entry = must_core(link_core::person_entry_from_cbor_bytes(raw), "an entry")
+    let named = fn(name : String) -> String { j.get_str(name).unwrap_or("") }
+    if named("kind") != entry.kind.as_str() || json_get_i64_any(j, "seq") != entry.seq || named("prev_hash") != b64u(entry.prev_hash) || named("entry_hash") != b64u(crypto::sha256(raw)) { return no(400, "invalid_args") }
+    // (it goes after the one that is said to be the last)
+    let n = me.entries.length().to_int64()
+    if entry.seq != n || (n > 0L && (j.get("expected_head_seq") is None || json_get_i64_any(j, "expected_head_seq") != n - 1L)) { return no(409, "conflict") }
+    if n == 0L && named("root_id") != b64u(must_core(link_core::compute_root_id(entry), "a first entry")) { return no(400, "invalid_args") }
+    // (each device is of whom it was first)
+    if entry.device is Some(dev) {
+      let of = match (self.sessions.get(dev.device_id), self.is_of(dev.device_id)) { (Some(uid), _) | (None, Some(uid)) => uid; _ => me.uid }
+      if of != me.uid { return no(409, "device_id_taken") }
+    }
     if me.entries.length() > 0 { let _ = must_core(link_core::apply_person_entry(me.chain(), entry), "an entry that holds") }
     me.entries.push(entry)
     return (201, "{}")
