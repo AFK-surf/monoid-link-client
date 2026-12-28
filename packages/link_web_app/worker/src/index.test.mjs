@@ -380,6 +380,42 @@ test("the address of an older app leads to where the newest is", async () => {
   }
 });
 
+test("the page that gives out the app is there once there is an app, and like the front page", async () => {
+  const PAGE = "/app/download";
+  for (const p of ["/app", "/app/"]) {
+    const { resp, asked } = await ask(p);
+    assert.equal(resp.status, 404, p);
+    assert.equal(resp.headers.get("cache-control"), "no-store", p);
+    assert.deepEqual(asked, { assets: [PAGE], server: [] }, p);
+  }
+  site.set(PAGE, ["application/octet-stream", "<!doctype html><title>app</title>"]);
+  try {
+    const front = (await ask("/")).resp.headers;
+    for (const p of ["/app", "/app/", "/app?from=lin"]) {
+      const { resp, asked } = await ask(p);
+      assert.equal(resp.status, 200, p);
+      assert.equal(await resp.text(), "<!doctype html><title>app</title>", p);
+      for (const h of ["content-type", "cache-control", "vary", "content-security-policy", "cross-origin-opener-policy",
+        "referrer-policy", "x-frame-options", "x-content-type-options"]) {
+        assert(resp.headers.has(h), h);
+        assert.equal(resp.headers.get(h), front.get(h), p + " " + h);
+      }
+      assert.deepEqual(asked, { assets: [PAGE], server: [] }, p);
+    }
+    assert.equal((await ask("/app", { method: "HEAD" })).resp.status, 200);
+    assert.equal((await ask("/app", { headers: { "If-None-Match": '"' + PAGE + '"' } })).resp.status, 304);
+    assert.equal((await ask("/app", { method: "POST" })).resp.status, 404);
+    for (const p of ["/app/other", "/app/download/", "/app/download.html", "/app/signed-in/", "/app/monoid-link.apk"]) {
+      assert.equal((await ask(p)).resp.status, 404, p);
+    }
+    const back = await ask("/app/signed-in?code=c0de&state=5tate");
+    assert.equal(await back.resp.text(), "<!doctype html><title>signed in</title>");
+    assert.equal(back.resp.headers.get("cache-control"), "no-store, no-transform");
+  } finally {
+    site.delete(PAGE);
+  }
+});
+
 test("the app is told which one is the newest, and asks again each time", async () => {
   const { resp, asked } = await ask("/app/android.json");
   assert.equal(resp.status, 200);
@@ -403,6 +439,7 @@ test("the static host says the same of the app as the Worker", () => {
   for (const [path, says] of [
     ["/app/monoid-link-*", ["Content-Type: application/vnd.android.package-archive", "Cache-Control: public, max-age=31536000, immutable, no-transform"]],
     ["/app/android.json", ["Cache-Control: public, max-age=0, must-revalidate, no-transform"]],
+    ["/app/download", ["Content-Type: text/html; charset=utf-8", "Cache-Control: public, max-age=0, must-revalidate, no-transform"]],
   ]) {
     const rule = headers.split("\n\n").find(block => block.startsWith(path + "\n"));
     assert.deepEqual(rule?.trim().split("\n").slice(1).map(l => l.trim()), says, path);

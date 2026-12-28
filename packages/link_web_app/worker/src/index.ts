@@ -55,6 +55,13 @@ const PAGE_HEADERS = [
   ["Cache-Control", ASKED_AGAIN],
   ["Vary", "Accept-Encoding"],
 ] as const;
+// The page that gives out the app. The site has it only while it has an app to give out.
+const DOWNLOAD = "/app/download";
+const DOWNLOAD_HEADERS = [
+  ...PAGE_HEADERS,
+  // (that file has no ending that says what it is)
+  ["Content-Type", "text/html; charset=utf-8"],
+] as const;
 // What is shown at an address that is not the name of its file.
 const SHOWN_AT = new Map([
   // The front page reads the code another device shows from what stands after `#`.
@@ -63,6 +70,9 @@ const SHOWN_AT = new Map([
   ["/signed-in", "/"],
   // Which app may open the links of this site. No file of the site has a name that begins with a dot.
   ["/.well-known/assetlinks.json", "/assetlinks.json"],
+  // The files of the app are in a folder of this name.
+  ["/app", DOWNLOAD],
+  ["/app/", DOWNLOAD],
 ]);
 // A browser caches a page under its whole address. Both sign-in replies arrive in the query.
 const SIGN_IN_CACHE = ["Cache-Control", "no-store, no-transform"] as const;
@@ -378,7 +388,7 @@ export default {
     // from running, but the page is to have nothing in it that was not built.
     return withSecurityHeaders(
       assetResp,
-      at === SIGNED_IN ? SIGNED_IN_HEADERS : isHtml ? pageHeaders : undefined,
+      at === SIGNED_IN ? SIGNED_IN_HEADERS : at === DOWNLOAD ? DOWNLOAD_HEADERS : isHtml ? pageHeaders : undefined,
     );
   },
 };

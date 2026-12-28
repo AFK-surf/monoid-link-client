@@ -2,23 +2,27 @@
 // node --test packages/link_web_app/tests/entry.mjs
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { json } from "node:stream/consumers";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, brotliDecompressSync, constants } from "node:zlib";
 import { browser } from "../site/tests/chrome.mjs";
 import worker from "../worker/src/index.ts";
+import { appCode } from "../download-page.mjs";
 import { locales } from "../site/locale.mjs";
 import { pairWords } from "../site/pair-words.mjs";
 import { chatWords } from "../site/chat-words.mjs";
+import { downloadWords } from "../site/download-words.mjs";
 import { shellWords } from "../site/shell-words.mjs";
 import { makeTransport } from "../site/transport.mjs";
 
 const dist = process.env.LINK_WEB_DIST || fileURLToPath(new URL("../dist/", import.meta.url));
 const file = path => readFileSync(join(dist, path));
 const limit = 300_000;
+// The app this site was built with, or `null` while there is none.
+const android = JSON.parse(readFileSync(new URL("../android.json", import.meta.url), "utf8"));
 
 test("the invitation keeps the same chat with its own title and no home guide", () => {
   const home = file("index.html").toString();
@@ -290,6 +294,56 @@ test("the packaged encoder passes one square of binary cells to the page", async
   assert.deepEqual([reads, draws], [1, 1]);
 });
 
+test("the code to scan says https://monoid.link/app and nothing else, on whole pixels", async () => {
+  const wasm = file(asset(file("index.html").toString(), "link_web_qr.wasm"));
+  const input = new TextEncoder().encode("https://monoid.link/app");
+  let size, cells;
+  const { instance } = await WebAssembly.instantiate(wasm, { web: {
+    ml_qr_read(out, length) {
+      new Uint8Array(instance.exports.memory.buffer, Number(out), length).set(input);
+    },
+    ml_qr_draw(pointer, n) {
+      size = n;
+      cells = Array.from(new Uint8Array(instance.exports.memory.buffer, Number(pointer), n * n));
+    },
+  } });
+  instance.exports.ml_qr_encode(input.length);
+
+  const svg = appCode(wasm);
+  const edge = Number(svg.match(/ viewBox="0 0 (\d+) \1" /)[1]);
+  assert.equal(edge, size + 8, "four white modules on each side");
+  assert(svg.includes(`<path fill="#fff" d="M0 0h${edge}v${edge}H0z"/>`), "white also where the page is dark");
+  const drawn = Array(size * size).fill(0);
+  for (const [, x, y] of svg.matchAll(/M(\d+) (\d+)h1v1h-1z/g)) drawn[(y - 4) * size + (x - 4)] = 1;
+  assert.deepEqual(drawn, cells);
+  const page = readFileSync(new URL("../site/download.html", import.meta.url), "utf8");
+  assert.equal(page.match(/"\/app-code\.svg" alt="" width="(\d+)" height="\1"/)[1] % edge, 0);
+});
+
+test("the site has the way to the app and its page only while there is an app, and signing in for it ends as before", async () => {
+  const made = readdirSync(dist, { recursive: true }).map(name => basename(name))
+    .filter(name => /^(?:download|app-code)/.test(name) && !name.endsWith(".br"));
+  assert.deepEqual(made.sort(), android ? ["app-code.svg", "download", "download.css", "download.js"] : []);
+  for (const page of ["index.html", "join.html"]) {
+    const html = file(page).toString();
+    assert.equal(html.includes(' data-app="/app"'), !!android, page);
+    assert(!assets(html).some(url => /\/(?:download|app-code)/.test(url)), page + " loads nothing of the download page");
+  }
+  const ASSETS = {
+    async fetch(request) {
+      try {
+        return new Response(file(new URL(request.url).pathname));
+      } catch {
+        return new Response(null, { status: 404 });
+      }
+    },
+  };
+  for (const [path, there] of [["/app", !!android], ["/app/", !!android], ["/app/android.json", !!android], ["/app/signed-in", true]]) {
+    const reply = await worker.fetch(new Request("https://monoid.link" + path), { ASSETS });
+    assert.equal(reply.status, there ? 200 : 404, path);
+  }
+});
+
 test("retrying a damaged QR encoder loads a new copy for the current code", { timeout: 30000 }, async t => {
   const html = file("index.html").toString();
   const encoder = asset(html, "link_web_qr.wasm");
@@ -331,8 +385,8 @@ async function serveRelease({ url, headers }, res, files) {
     fetch(request) {
       const path = new URL(request.url).pathname;
       if (path.endsWith(".br") && files.has(path.slice(0, -3))) return new Response(file(path));
-      // (the one page that is small enough to go as it is)
-      if (path === "/app/signed-in" && files.has(path)) return new Response(file(path));
+      // (the pages that are small enough to go as they are)
+      if (path.startsWith("/app/") && files.has(path)) return new Response(file(path));
       return new Response(null, { status: 404 });
     },
   };
@@ -381,6 +435,34 @@ test("where a phone did not open the app after signing in, the page hands it the
   await cdp("Page.reload");
   await read("new Promise(done => document.readyState === 'complete' ? done(0) : addEventListener('load', () => done(0)))");
   assert.deepEqual(await read("[window.went, document.querySelector('#boot').hidden]"), [[], false], "an old tab that is shown again opens nothing by itself");
+});
+
+test("the built download page gives each device its part, from its own files alone", { timeout: 30000, skip: !android }, async t => {
+  const html = file("app/download").toString();
+  const files = new Set(["/app/download", ...assets(html)]);
+  assert.equal(files.size, 6, "the page, its script, its two styles, its icon and the code");
+  for (const url of assets(html)) asset(html, basename(url));
+  const wasm = file(asset(file("index.html").toString(), "link_web_qr.wasm"));
+  assert.equal(file(asset(html, "app-code.svg")).toString(), appCode(wasm));
+  const { cdp, open, read } = await browser(t, (req, res) => serveRelease(req, res, files));
+  const words = downloadWords("en");
+  const app = [[words.download, `/app/monoid-link-${android.version}.apk`]];
+  for (const [kind, userAgent, platform, touch, links] of [
+    ["android", "Mozilla/5.0 (Linux; Android 16; K) Chrome/146.0.0.0 Mobile Safari/537.36", "Linux armv81", true, app],
+    ["ios", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) Mobile/15E148 Safari/604.1", "iPhone", true, []],
+    ["computer", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/146.0.0.0 Safari/537.36", "Win32", false, []],
+  ]) {
+    await cdp("Network.setUserAgentOverride", { userAgent, platform, acceptLanguage: "en" });
+    await cdp("Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: 5 });
+    await open(390, "/app?from=lin");
+    assert.deepEqual(await read(`[...document.querySelectorAll("#download section")].map(part => [part.id, part.checkVisibility()])`), [[kind, true]]);
+    assert.deepEqual(await read(`[...document.querySelectorAll("#download a")].map(link => [link.innerText, link.getAttribute("href")])`),
+      [...links, [words.web, "/"]], kind);
+    const loaded = await read('performance.getEntriesByType("resource").map(({ name }) => new URL(name).pathname)');
+    assert.deepEqual(loaded.filter(url => !files.has(url)), [], kind);
+    assert.equal(loaded.some(url => url.endsWith("/app-code.svg")), kind === "computer", kind);
+  }
+  assert(await read('document.querySelector("#computer img").naturalWidth > 0'));
 });
 
 async function chatReady(read, frame) {
@@ -548,6 +630,7 @@ for (const [page, route, width, retry] of [
       await cdp("Network.enable");
       await cdp("Network.setBlockedURLs", { urls: ["*/assets/*"] });
       await tap("#brand");
+      assert.equal(await read("!!document.querySelector('#dialog-body a')"), !!android, "Me leads to the app once there is one");
       await tap("#dialog-body button:nth-of-type(3)");
       await read(`new Promise(resolve => {
         const check = () => document.querySelector("#dialog-body button.primary") ? resolve() : requestAnimationFrame(check);
