@@ -123,11 +123,13 @@ separate line before the full input. The same review applies to unrecognized inp
 Neither the title nor the preview grants permission, identifies the running
 program, resolves a path or confirms success.
 
-With **Details** closed and no proposal pending, **Last sent** can show a
-title if the desktop recognizes the last input it sent. This applies in
-continuous mode and after the person switches back to per-input approval.
-Approvals and controls take priority when space is tight. **Details** still
-shows the original record. Titles and previews stay on the sharing computer.
+Once the desktop has sent input in continuous mode during this session,
+**Last sent** appears when **Details** is closed, no proposal is pending
+and there is room. It stays available after switching back to per-input
+approval. A recognized whole line gets a title. Otherwise, show only the
+line count (one plus the number of LF characters) or **Enter** for Enter
+alone. The Enter added after the input does not count. **Details** keeps
+the original input. Titles and previews stay on the sharing computer.
 They never enter the chat or its cache. Everyone still receives the same fixed
 public notices.
 

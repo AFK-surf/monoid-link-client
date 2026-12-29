@@ -12,6 +12,7 @@ enum TerminalAction {
   ShowDirectory
   GoTo(String)
   RunNode(String, TerminalNodeArg)
+  NpmTest
   GitStatus
   GitDiff
   GitDiffStat
@@ -49,7 +50,7 @@ fn terminal_action_word(word : String) -> Bool {
 }
 
 // text_cps skips invalid UTF-8. Require the original, unmodified value first.
-fn terminal_action_phrase(text : String) -> Bool {
+fn terminal_action_phrase(text : String, filename~ : Bool = false) -> Bool {
   if !link_core::valid_computer_text(text) { return false }
   let cps = link_core::text_cps(text)
   if cps.length() > 48 { return false }
@@ -58,23 +59,55 @@ fn terminal_action_phrase(text : String) -> Bool {
   for cp in cps {
     if cp == 32 && !first { first = true; continue }
     let han = (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff)
+    if terminal_action_ascii(cp, first) || han { first = false; continue }
+    if filename { return false }
     let kana = (cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30a1 && cp <= 0x30fa) || cp == 0x30fc
     let hangul = cp >= 0xac00 && cp <= 0xd7a3
-    if !terminal_action_ascii(cp, first) && !han && !kana && !hangul && !emoji.contains(link_core::cp_text(cp)) { return false }
+    if !kana && !hangul && !emoji.contains(link_core::cp_text(cp)) { return false }
     first = false
   }
   !first
 }
 
-fn terminal_action_path(path : String, win : Bool) -> Bool {
+// A field is either bare or enclosed in one pair of straight quotes.
+// Keep the original tokens for exact readback. No escapes or joined fragments.
+fn terminal_action_fields(head : String) -> Option[Array[String]] {
+  let fields : Array[String] = []
+  let mut start = 0
+  let mut quote = 0
+  for i in 0..<head.length() {
+    let c = head.code_unit_at(i).to_int()
+    if c == 34 || c == 39 {
+      if i == start { quote = c }
+      else if c == quote && (i + 1 == head.length() || head.code_unit_at(i + 1).to_int() == 32) { quote = 0 }
+      else { return None }
+    } else if c == 32 && quote == 0 {
+      fields.push(head.slice(start, i).to_string())
+      start = i + 1
+    }
+  }
+  if quote != 0 { return None }
+  fields.push(head.slice(start, head.length()).to_string())
+  Some(fields)
+}
+
+fn terminal_action_literal(raw : String) -> String {
+  if raw.starts_with("'") || raw.starts_with("\"") { raw.slice(1, raw.length() - 1).to_string() } else { raw }
+}
+
+// Display a leading current-directory marker as written. Node keeps its
+// narrower grammar of unquoted ASCII components without that marker.
+fn terminal_action_path(path : String, win : Bool, script~ : Bool = false) -> Bool {
   let sep = if win && path.contains("\\") { "\\" } else { "/" }
   if path == "" || path.length() > 48 || path.starts_with(sep) || path.ends_with(sep) ||
     path.contains(sep + sep) || path.contains("..") { return false }
-  for piece in path.split(sep) {
+  let rest = if !script && path.starts_with("." + sep) { path.slice(2, path.length()).to_string() } else { path }
+  for piece in rest.split(sep) {
     let name = piece.to_string()
-    if !terminal_action_word(name) || name.ends_with(".") { return false }
+    let valid = if script { terminal_action_word(name) } else { terminal_action_phrase(name, filename=true) }
+    if !valid || name.ends_with(".") { return false }
     if win {
-      let stem = ascii_lower(name.split(".")[0].to_string())
+      let stem = ascii_lower(name.split(".")[0].to_string().trim().to_string())
       if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
       if stem.length() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
         "0123456789".contains(stem.slice(3, 4).to_string()) { return false }
@@ -86,6 +119,7 @@ fn terminal_action_path(path : String, win : Bool) -> Bool {
 fn terminal_action(line : String, win : Bool) -> Option[TerminalAction] {
   if line == "" || line.length() > 160 || line.starts_with(" ") || line.ends_with(" ") ||
     line.contains("  ") { return None }
+  if line == "npm test" || line == "npm run test" { return Some(TerminalAction::NpmTest) }
   if line == "git status" || line == "git status -s" || line == "git status --short" {
     return Some(TerminalAction::GitStatus)
   }
@@ -109,11 +143,11 @@ fn terminal_action(line : String, win : Bool) -> Option[TerminalAction] {
   if parts.length() > 2 || (!back && line.contains(";")) { return None }
   let first = parts[0].to_string()
   let head = if back && first.ends_with(" ") { first.slice(0, first.length() - 1).to_string() } else { first }
-  let args = head.split(" ")
+  guard terminal_action_fields(head) is Some(args) else { return None }
   let n = args.length()
   if !back && n >= 2 && args[0] == "node" {
-    let path = args[1].to_string()
-    guard terminal_action_path(path, win) &&
+    let path = args[1]
+    guard terminal_action_path(path, win, script=true) &&
       (path.ends_with(".js") || path.ends_with(".cjs") || path.ends_with(".mjs")) else { return None }
     let arg : TerminalNodeArg = match n {
       2 => .NoArg
@@ -125,34 +159,28 @@ fn terminal_action(line : String, win : Bool) -> Option[TerminalAction] {
   }
   let read_option = win && n == 3 && args[0] == read && (args[1] == "-Raw" || args[1] == "-LiteralPath")
   if !back && (n == 2 || read_option) {
-    let path = args[n - 1].to_string()
+    let path = terminal_action_literal(args[n - 1])
     if !terminal_action_path(path, win) { return None }
     if args[0] == read { return Some(TerminalAction::ReadFile(path)) }
     if args[0] == list { return Some(TerminalAction::ListAt(path)) }
     if args[0] == go { return Some(TerminalAction::GoTo(path)) }
     return None
   }
-  let (path, raw, append) = if win {
-    guard n >= 3 && (args[0] == "Set-Content" || args[0] == "Add-Content") else { return None }
-    let start = args[0].length() + args[1].length() + 2
-    let suffix = " -Encoding UTF8"
-    let end = if n >= 5 && head.ends_with(suffix) {
-      head.length() - suffix.length()
-    } else { head.length() }
-    (args[1].to_string(), head.slice(start, end).to_string(), args[0] == "Add-Content")
+  let (token, raw, append) = if win {
+    guard (n == 3 || (n == 5 && args[3] == "-Encoding" && args[4] == "UTF8")) &&
+      (args[0] == "Set-Content" || args[0] == "Add-Content") else { return None }
+    (args[1], args[2], args[0] == "Add-Content")
   } else {
-    let formatted = n >= 5 && args[0] == "printf" && args[1] == "'%s\\n'"
-    guard formatted || (n >= 4 && (args[0] == "echo" || args[0] == "print")) else { return None }
+    let formatted = n == 5 && args[0] == "printf" && args[1] == "'%s\\n'"
+    guard formatted || (n == 4 && (args[0] == "echo" || args[0] == "print")) else { return None }
     guard args[n - 2] == ">" || args[n - 2] == ">>" else { return None }
-    let start = if formatted { args[0].length() + args[1].length() + 2 } else { args[0].length() + 1 }
-    let end = head.length() - args[n - 1].length() - args[n - 2].length() - 2
-    (args[n - 1].to_string(), head.slice(start, end).to_string(), args[n - 2] == ">>")
+    (args[n - 1], args[n - 3], args[n - 2] == ">>")
   }
-  if !terminal_action_path(path, win) || (back && line != first + "; " + read + " " + path) { return None }
-  let quoted = raw.length() >= 2 && ((raw.starts_with("'") && raw.ends_with("'")) ||
-    (raw.starts_with("\"") && raw.ends_with("\"")))
-  let text = if quoted { raw.slice(1, raw.length() - 1).to_string() } else { raw }
-  let valid = if quoted { terminal_action_phrase(text) } else { terminal_action_word(text) }
+  if back && line != first + "; " + read + " " + token { return None }
+  let path = terminal_action_literal(token)
+  if !terminal_action_path(path, win) { return None }
+  let text = terminal_action_literal(raw)
+  let valid = if text != raw { terminal_action_phrase(text) } else { terminal_action_word(text) }
   if !valid { return None }
   if append { Some(TerminalAction::AppendLine(path, text, back)) } else { Some(TerminalAction::WriteLine(path, text, back)) }
 }
@@ -182,6 +210,8 @@ fn TerminalAction::title(self : TerminalAction) -> String {
       "\{path} に移動する", "\{path} 폴더로 이동")
     .RunNode(path, arg) => tr("用 Node.js 运行 \{path}", "用 Node.js 執行 \{path}", "Run \{path} with Node.js",
       "Node.js で \{path} を実行", "Node.js로 \{path} 실행") + arg.suffix()
+    .NpmTest => tr("运行项目的 npm 测试脚本", "執行專案的 npm 測試指令碼", "Run the project’s npm test script",
+      "プロジェクトの npm テストスクリプトを実行", "프로젝트의 npm 테스트 스크립트 실행")
     .GitStatus => tr("查看当前仓库的 Git 状态", "查看目前儲存庫的 Git 狀態", "Check Git status in this repository",
       "このリポジトリの Git 状態を確認", "현재 저장소의 Git 상태 확인")
     .GitDiff => tr("查看当前仓库未暂存的改动", "查看目前儲存庫尚未暫存的變更", "View unstaged changes in this repository",
@@ -219,6 +249,8 @@ fn TerminalAction::short_title(self : TerminalAction) -> String {
     .ShowDirectory => tr("查看当前目录", "查看目前目錄", "Show the current directory", "現在のディレクトリを確認", "현재 폴더 확인")
     .GoTo(_) => tr("切换目录", "切換目錄", "Change directory", "ディレクトリを移動", "폴더 이동")
     .RunNode(_, arg) => tr("运行脚本", "執行指令碼", "Run script", "スクリプトを実行", "스크립트 실행") + arg.suffix()
+    .NpmTest => tr("运行 npm 测试脚本", "執行 npm 測試指令碼", "Run npm test script",
+      "npm テストスクリプトを実行", "npm 테스트 스크립트 실행")
     .GitStatus => tr("查看 Git 状态", "查看 Git 狀態", "Check Git status", "Git の状態を確認", "Git 상태 확인")
     .GitDiff => tr("查看未暂存的改动", "查看尚未暫存的變更", "View unstaged changes", "未ステージの変更を確認", "스테이징하지 않은 변경 사항 확인")
     .GitDiffStat => tr("查看未暂存改动统计", "查看尚未暫存的變更統計", "View unstaged change stats",
