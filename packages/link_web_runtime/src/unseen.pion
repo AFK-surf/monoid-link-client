@@ -1,8 +1,9 @@
 // How far their person saw each chat, and what an app says of the chats outside of it while nobody looks.
 //
 // A chat is seen as far as it goes by then while it is up and somebody looks at the page. Which one is up is what the screens
-// said since this page started, and nothing else (`WebPage::up`). That it was seen never goes back, it is kept, and their devices
-// tell each other (`own_state.pion`): what was seen on one of them is new on none.
+// said since this page started, and nothing else (`WebPage::up`): till they say it, neither a chat is nor the list. That it was
+// seen never goes back, it is kept, and their devices tell each other (`own_state.pion`): what was seen on one of them is new on
+// none.
 //
 // What is new in a chat is known without looking through what was said there: it keeps the last message that is news, the last
 // of these that calls its person, and of all that AIs of theirs wait for the message by which each of it was asked. So an app has
@@ -89,11 +90,13 @@ fn StoredChannel::asked_last(self : StoredChannel) -> Int64 {
   last
 }
 
-/// All that AIs of mine wait for, what was asked last first. What two of them ask is one thing, as the later of them asked it.
-fn StoredChannel::questions(self : StoredChannel) -> Array[Question] {
+/// All that AIs of mine wait for of what was asked up to `to`, what was asked last first. What two of them asked by then is one thing,
+/// as the later of them asked it.
+fn StoredChannel::questions(self : StoredChannel, to : Int64) -> Array[Question] {
   let all : Array[Question] = []
   for s in self.asking() {
     for q in s.waiting {
+      if q.since > to { continue }
       let mut at = 0
       while at < all.length() && all[at].since >= q.since { at = at + 1 }
       all.insert(at, q)
@@ -172,21 +175,36 @@ struct Newest {
   calls : Bool
 }
 
-/// The one thing to say of it: the last of what calls them, or else the last there is, of all they did not see. `told`: of what
-/// they were told of before. If not, of what they were not told of yet.
-fn StoredChannel::newest(self : StoredChannel, told : Bool) -> Option[Newest] {
+/// The one thing to say of all that came behind `from`, up to `to`: the last of what calls them, or else the last there is.
+fn StoredChannel::newest(self : StoredChannel, from : UpTo, to : UpTo) -> Option[Newest] {
   let news = self.news
-  let is_it = fn(at : Int64) -> Bool { at > news.seen.seq && (at <= news.told.seq) == told }
+  let is_it = fn(at : Int64) -> Bool { at > from.seq && at <= to.seq }
   let mut asks = 0L
   for s in self.asking() { for q in s.waiting { if is_it(q.since) { asks = asks.max(q.since) } } }
   if is_it(news.calls) && news.calls > asks { return Some(Newest::{ what: NewsKind::Said, at: news.calls, calls: true }) }
   if asks > 0L { return Some(Newest::{ what: NewsKind::Asks, at: asks, calls: true }) }
   let came = self.came_in()
-  if came > news.seen.epoch && (came <= news.told.epoch) == told { return Some(Newest::{ what: NewsKind::CameIn, at: came, calls: true }) }
-  // (beside what calls them it is not said that there is more: they find it there)
-  let calls_yet = fn() -> Bool { self.newest(true) is Some(before) && before.calls }
-  if is_it(news.said) && (told || !calls_yet()) { Some(Newest::{ what: NewsKind::Said, at: news.said, calls: false }) } else { None }
+  if came > from.epoch && came <= to.epoch { return Some(Newest::{ what: NewsKind::CameIn, at: came, calls: true }) }
+  if is_it(news.said) { Some(Newest::{ what: NewsKind::Said, at: news.said, calls: false }) } else { None }
 }
+
+/// Of what they were told of up to `to`, and did not see yet.
+fn StoredChannel::told_yet(self : StoredChannel, to : UpTo) -> Option[Newest] { self.newest(self.news.seen, to) }
+
+/// Of what they did not see that came behind `from`, up to `to`. (Beside what calls them it is not said that there is more: they
+/// find it there.)
+fn StoredChannel::newer(self : StoredChannel, from : UpTo, to : UpTo) -> Option[Newest] {
+  match self.newest(self.news.seen.with(from), to) {
+    Some(one) if !one.calls && self.told_yet(self.news.told) is Some(before) && before.calls => None
+    other => other
+  }
+}
+
+/// Of what they were not told of yet.
+fn StoredChannel::untold(self : StoredChannel) -> Option[Newest] { self.newer(self.news.told, self.by_now()) }
+
+/// They were told of all there is by now, or had no need to be.
+fn StoredChannel::is_told(self : StoredChannel) -> Unit { self.news = StoredNews::{ ..self.news, told: self.news.told.with(self.by_now()) } }
 
 /// Whether an AI of theirs still waits for something it asked by the message `at`.
 fn StoredChannel::waits_since(self : StoredChannel, at : Int64) -> Bool {
@@ -194,18 +212,34 @@ fn StoredChannel::waits_since(self : StoredChannel, at : Int64) -> Bool {
   false
 }
 
-/// What AIs of theirs wait for, as far as they were told of it.
-fn StoredChannel::told_questions(self : StoredChannel) -> Array[Question] {
-  let out : Array[Question] = []
-  for q in self.questions() { if q.since <= self.news.told.seq { out.push(q) } }
+/// Everything that is new to them and was not told yet: each message by which an AI of theirs asked something, and of what else calls
+/// them, and of what does not, the last.
+fn StoredChannel::all_untold(self : StoredChannel) -> Array[Newest] {
+  let news = self.news
+  let out : Array[Newest] = []
+  for s in self.asking() { for q in s.waiting { out.push(Newest::{ what: NewsKind::Asks, at: q.since, calls: true }) } }
+  out.push(Newest::{ what: NewsKind::Said, at: news.calls, calls: true })
+  out.push(Newest::{ what: NewsKind::CameIn, at: self.came_in(), calls: true })
+  if news.said > news.calls { out.push(Newest::{ what: NewsKind::Said, at: news.said, calls: false }) }
+  keep_if(out, fn(one : Newest) -> Bool { self.is_untold(one) })
   out
+}
+
+/// Whether that is still so, and they neither saw it nor were told of it.
+fn StoredChannel::is_untold(self : StoredChannel, one : Newest) -> Bool {
+  let from = self.news.seen.with(self.news.told)
+  match one.what {
+    NewsKind::Said => one.at > from.seq
+    NewsKind::Asks => one.at > from.seq && self.waits_since(one.at)
+    NewsKind::CameIn => one.at > from.epoch
+  }
 }
 
 // ---- While somebody looks ----
 
 /// Whether somebody looks at the chat `cid` here. (Not at the one that was kept: that is only where the page may go on. It may show
 /// a link instead that was opened, the list, or another chat that they went to right as it started.)
-fn WebPage::shows(self : WebPage, cid : String) -> Bool { self.looked_at && self.up == Some(cid) }
+fn WebPage::shows(self : WebPage, cid : String) -> Bool { self.looked_at && self.up == Up::Chat(cid) }
 
 /// All there is in `ch` by now is seen, if somebody looks at it. Whether it was not before: that is still to be kept then.
 fn sees(r : WebRuntime, ch : StoredChannel) -> Bool {
@@ -217,7 +251,7 @@ fn sees(r : WebRuntime, ch : StoredChannel) -> Bool {
 /// Another chat is up, somebody looks at it from now on, or not any more, or it is of somebody else here: what they see now is
 /// seen, and it is told where they are. `moves`: there is something to be kept of `r` either way.
 fn stands_there(r : WebRuntime, moves~ : Bool = false) -> Unit {
-  let ch = r.state.find_channel(r.page.up.unwrap_or(""))
+  let ch = match r.page.up { Up::Chat(cid) => r.state.find_channel(cid); _ => None }
   let more = ch is Some(ch) && sees(r, ch)
   if moves || more { save_state(r) }
   say_where(r)
@@ -278,6 +312,79 @@ fn IsUp::is_seen(self : IsUp, seen : UpTo) -> Bool { self.by[0] <= (if self.what
 
 // ---- While nobody does ----
 
+/// Something that is new in a chat waits to be said outside. (Of what was said, and of those who came in, it is the first that they do
+/// not know of. What an AI asks waits by itself: that may be over, and something else be asked, before this page hears of either.)
+struct Waits {
+  what : Newest
+  since : Int64
+  /// So far they had seen the chat by then. Once they saw more of it, on another device of theirs, they are there: whatever they did not
+  /// see yet waits from then on.
+  seen : UpTo
+}
+
+/// Whether `other` waits along with it.
+fn Waits::is_for(self : Waits, other : Newest) -> Bool {
+  let one = self.what
+  one.what == other.what && one.calls == other.calls && (one.at == other.at || !(one.what is NewsKind::Asks))
+}
+
+/// Takes note of what came of what this page was told last: what they see in the app needs no word outside, and what else is new to
+/// them waits for one from now on. An app asks for this each time, before it tells this page the next thing, and whether something
+/// can be said then or not. For once it can (`WebPage::outside`), they may have left the app again, or have seen on another device
+/// what waited, and there is something newer.
+pub fn WebPage::takes_note(self : WebPage) -> Unit {
+  if !self.has_chats() { return () }
+  self.enters()
+  for r in self.selves {
+    let mut more = false
+    for ch in r.state.channels { if takes_note_of(r, ch) { more = true } }
+    if more { save_state(r) }
+  }
+  // (one that was not said outside yet they may not see in the app either: another pairing may be up there)
+  if self.looked_at && self.rung is Some(g) && g.said { g.known = true }
+  self.entered = false
+}
+
+/// Their chats are here, and nothing else becomes of them just now.
+fn WebPage::has_chats(self : WebPage) -> Bool {
+  self.ready && !self.tab_locked && !self.store_corrupt && !self.active_clear_in_flight && self.moving_in is None
+}
+
+/// Whether there is something of that to be kept.
+fn takes_note_of(r : WebRuntime, ch : StoredChannel) -> Bool {
+  let (page, cid) = (r.page, ch.channel_id)
+  let fresh = match ch.untold() {
+    Some(fresh) if page.is_first_in(r, cid) => fresh
+    _ => {
+      r.waits.remove(cid)
+      return false
+    }
+  }
+  // They see what is new in the list of the chats. Beside another chat, or on their way to one, what calls them is still to be said.
+  if page.looked_at && (page.up is Up::List || !fresh.calls) {
+    ch.is_told()
+    return true
+  }
+  let waits = r.waits.get(cid).unwrap_or([]).copy()
+  keep_if(waits, fn(one : Waits) -> Bool { one.seen == ch.news.seen && ch.is_untold(one.what) })
+  for what in ch.all_untold() {
+    let mut there = false
+    for one in waits { if one.is_for(what) { there = true } }
+    if !there { waits.push(Waits::{ what, since: page.now(), seen: ch.news.seen }) }
+  }
+  r.waits.set(cid, waits)
+  false
+}
+
+/// Since when something waits to be said of `ch` that calls them, or that does not. (Since now, if that was not taken note of yet.)
+fn since_when(r : WebRuntime, ch : StoredChannel, calls : Bool, now_ms : Int64) -> Int64 {
+  for one in r.waits.get(ch.channel_id).unwrap_or([]) { if one.what.calls == calls && ch.is_untold(one.what) { return one.since } }
+  now_ms
+}
+
+/// Two of the persons this device is may be in one chat: there it is the first one's, as on the screens.
+fn WebPage::is_first_in(self : WebPage, r : WebRuntime, cid : String) -> Bool { self.self_in(cid) is Some(first) && first.at == r.at }
+
 /// Another device of theirs that has the chat open says how far they saw it there every so often (`tell_seen`): as long as
 /// this it is waited for.
 let sees_there_ms : Int64 = 40000L
@@ -285,27 +392,34 @@ let sees_there_ms : Int64 = 40000L
 let sees_late_ms : Int64 = 5000L
 /// So long all of what came in is being read: what is said of it is said once.
 let reads_ms : Int64 = 3000L
+/// A ring is heard after so long, if nobody took it: whichever device of theirs they look at does that at once.
+let ring_waits_ms : Int64 = 1000L
 
-/// What is left of `lasts`, begun at `since`. (Nothing is, if the clock was set back meanwhile.)
-fn left_of(since : Int64, lasts : Int64, now_ms : Int64) -> Int64 {
-  let left = since + lasts - now_ms
-  if left > 0L && left <= lasts { left } else { 0L }
-}
+/// No more chats than this have something said of them at once: there is no room for more outside. (Android 11 has 25 places for the
+/// notices of an app, and what is to go may still have one as the next comes. As many that go and as many that come fit in, with a
+/// ring, and what the system itself puts over them.)
+let most_at_once : Int = 10
 
-/// How long nothing is said yet of what is new in the chat `cid`, since it was to be said at `since`: they may be seeing it on
-/// another device of theirs.
-fn rests_for(r : WebRuntime, cid : String, since : Int64, now_ms : Int64) -> Int64 {
-  let mut rests = if r.active_syncs.contains(cid) { left_of(since, reads_ms, now_ms) } else { 0L }
+/// When what goes on for `lasts` from `since` is over. (It is, if the clock was set back meanwhile.)
+fn end_of(since : Int64, lasts : Int64, now_ms : Int64) -> Int64 { if since > now_ms { 0L } else { since + lasts } }
+
+/// Till when nothing is said yet of what is new in the chat `cid` and waits since then: they may be seeing it on another device of
+/// theirs.
+fn rests_till(r : WebRuntime, cid : String, since : Int64, now_ms : Int64) -> Int64 {
+  let mut till = if r.active_syncs.contains(cid) { end_of(since, reads_ms, now_ms) } else { 0L }
   if chain_of(r) is Some(chain) && has_another(r.state, chain) {
-    if r.here.get(cid) is Some(h) && h.with_me { rests = sees_there_ms }
-    if r.here_left.get(cid) is Some(at) { rests = rests.max(left_of(at, sees_late_ms, now_ms)) }
-    if r.own_due || r.own_under_way { rests = rests.max(left_of(r.line_ms, sees_late_ms, now_ms)) }
+    if r.here.get(cid) is Some(h) && h.with_me { till = now_ms + sees_there_ms }
+    if r.here_left.get(cid) is Some(at) { till = till.max(end_of(at, sees_late_ms, now_ms)) }
+    if r.own_due || r.own_under_way { till = till.max(end_of(r.line_ms, sees_late_ms, now_ms)) }
   }
-  rests.min(left_of(since, sees_there_ms, now_ms))
+  till.min(end_of(since, sees_there_ms, now_ms))
 }
 
 /// What an app says outside of it now, and in how many milliseconds it is asked for that again if nothing happens till then.
 struct Outward {
+  now_ms : Int64
+  /// All that had come by then was told to this page.
+  told_ms : Int64
   says : Array[link_ui::Outside]
   mut again_ms : Option[Int64]
 }
@@ -314,12 +428,21 @@ fn Outward::again(self : Outward, ms : Int64) -> Unit {
   if !(self.again_ms is Some(at) && at <= ms) { self.again_ms = Some(ms) }
 }
 
+/// Whether a word that may come till then is still waited for. It may have come since, however late it is by now: only what this
+/// page was told of counts.
+fn Outward::waits(self : Outward, till : Int64) -> Bool { till > self.told_ms }
+
+/// It is asked for that again then, or right away where that is over.
+fn Outward::again_at(self : Outward, till : Int64) -> Unit { self.again((till - self.now_ms).max(0L)) }
+
 /// What an app is to say of the chats outside of it, beside what is up there by now (`up`: of which chat, and with which mark),
-/// and in how many milliseconds it is to ask for that again at the latest. It asks each time something happened, once all it was
-/// given to keep is kept, and what this gives it once counts as said.
-pub fn WebPage::outside(self : WebPage, up : Map[String, String]) -> (Array[link_ui::Outside], Option[Int64]) {
-  let to = Outward::{ says: [], again_ms: None }
-  if self.ready && !self.tab_locked && !self.store_corrupt && !self.active_clear_in_flight && self.moving_in is None {
+/// and in how many milliseconds it is to ask for that again at the latest. It asks each time something happened, once it can say
+/// something, and once this page was told all that had come by `told_ms` (`0L`: by now): that may be the end of what would be said.
+/// What this gives it once counts as said.
+pub fn WebPage::outside(self : WebPage, up : Map[String, String], told_ms~ : Int64 = 0L) -> (Array[link_ui::Outside], Option[Int64]) {
+  let now_ms = self.now()
+  let to = Outward::{ now_ms, told_ms: if told_ms > 0L { told_ms.min(now_ms) } else { now_ms }, says: [], again_ms: None }
+  if self.has_chats() {
     self.enters()
     says_of_chats(self, up, to)
     says_ring(self, to)
@@ -328,50 +451,54 @@ pub fn WebPage::outside(self : WebPage, up : Map[String, String]) -> (Array[link
   (to.says, to.again_ms)
 }
 
-/// What comes of a look at a chat. Nothing of that counts before it is said.
+/// What comes of a look at a chat.
 struct Look {
   r : WebRuntime
   ch : StoredChannel
-  /// With how far they were told of it then.
+  /// With how far they know of what is new there once it is said.
   news : StoredNews
   says : Option[link_ui::Outside]
-  /// Something new is there of which nothing is said yet: since when, and how long that goes on.
-  held : Option[(Int64, Int64)]
+}
+
+/// In which order it is said: first that something is over, then what only takes the place of what is up, or was till they waved it
+/// off, then what is new, and last what calls them. The last ones are sure of a place.
+fn Look::rank(self : Look) -> Int {
+  match self.says { Some(link_ui::Outside::News(news)) => if news.in_place { 1 } else if news.calls { 3 } else { 2 }; _ => 0 }
 }
 
 fn says_of_chats(page : WebPage, up : Map[String, String], to : Outward) -> Unit {
-  let now_ms = page.now()
-  let at_list = page.looked_at && page.up.unwrap_or("") == "" && !page.else_up
+  // (in a moment it is known where they are. In the list they see it all)
+  if page.looked_at && page.up is Up::Unsaid { return () }
   let looks : Array[Look] = []
   for r in page.selves {
-    for ch in r.state.channels {
-      // (two of the persons this device is may be in one chat: there it is the first one's, as on the screens)
-      if page.self_in(ch.channel_id) is Some(whose) && whose.at != r.at { continue }
-      looks.push(look_at(r, ch, up.get(ch.channel_id), at_list, now_ms))
-    }
+    for ch in r.state.channels { if page.is_first_in(r, ch.channel_id) { looks.push(look_at(r, ch, up.get(ch.channel_id), to)) } }
   }
-  let says : Array[link_ui::Outside] = []
-  for one in looks { if one.says is Some(word) { says.push(word) } }
-  for cid in up.keys() { if page.self_in(cid) is None { says.push(link_ui::Outside::NoNews(cid)) } }
-  // (once that is kept, they are looked at anew)
+  let says = in_turn(page, up, looks)
+  // (what goes to be kept before that has to be kept first: then they are looked at anew)
   if says.length() > 0 && hands_over(page) { return to.again(0L) }
-  let told : Array[Int] = []
+  for word in says { to.says.push(word) }
+  let more : Array[Int] = []
   for one in looks {
-    let (r, cid) = (one.r, one.ch.channel_id)
-    match one.held {
-      Some((since, left)) => {
-        r.held.set(cid, since)
-        to.again(left)
-      }
-      None => r.held.remove(cid)
-    }
     if one.ch.news != one.news {
       one.ch.news = one.news
-      if !told.contains(r.at) { told.push(r.at) }
+      if !more.contains(one.r.at) { more.push(one.r.at) }
     }
   }
-  for word in says { to.says.push(word) }
-  for r in page.selves { if told.contains(r.at) { save_state(r) } }
+  for r in page.selves { if more.contains(r.at) { save_state(r) } }
+}
+
+/// All that is to be said of the chats, in its order.
+fn in_turn(page : WebPage, up : Map[String, String], looks : Array[Look]) -> Array[link_ui::Outside] {
+  let says : Array[link_ui::Outside] = []
+  for cid in up.keys() { if page.self_in(cid) is None { says.push(link_ui::Outside::NoNews(cid)) } }
+  for one in looks { if one.says is Some(word) && one.rank() == 0 { says.push(word) } }
+  let news : Array[link_ui::ChatNews] = []
+  for rank in [1, 2, 3] { for one in looks { if one.says is Some(link_ui::Outside::News(word)) && one.rank() == rank { news.push(word) } } }
+  // (what there is no room for would be taken down again for the others at once. It counts as said, and the app shows it)
+  let first = (news.length() - most_at_once).max(0)
+  for i in 0..<first { if up.contains(news[i].chat.channel_id) { says.push(link_ui::Outside::NoNews(news[i].chat.channel_id)) } }
+  for i in first..<news.length() { says.push(link_ui::Outside::News(news[i])) }
+  says
 }
 
 /// Gives to be kept what is known by now and was not given yet, wherever it came from. Whether there was any. (Nothing waits for
@@ -387,11 +514,17 @@ fn hands_over(page : WebPage) -> Bool {
 }
 
 fn says_ring(page : WebPage, to : Outward) -> Unit {
-  let now_ms = page.now()
-  // (each ring is said once: whoever looked at the app since knows of it)
+  let now_ms = to.now_ms
+  // (each ring is said once)
   let (id, rings) = match page.rung {
-    Some(g) if !page.looked_at && !g.over && (!g.said || page.ring_told == Some(g.id)) && !is_hushed(page) && g.asks(page) is Some(_) => {
-      (g.id, left_of(g.at_ms, g.lasts_ms, now_ms))
+    Some(g) if !page.looked_at && !g.known && !g.over && (!g.said || page.ring_told == Some(g.id)) && !is_hushed(page) && g.asks(page) is Some(_) => {
+      let till = end_of(g.at_ms, ring_waits_ms, now_ms)
+      if to.waits(till) {
+        to.again_at(till)
+        ("", 0L)
+      } else {
+        (g.id, (end_of(g.at_ms, g.lasts_ms, now_ms) - now_ms).max(0L))
+      }
     }
     _ => ("", 0L)
   }
@@ -404,38 +537,34 @@ fn says_ring(page : WebPage, to : Outward) -> Unit {
   }
 }
 
-/// What is to be said of `there`, where the notice with this mark is up, or none. `at_list`: somebody looks at the list of the
-/// chats.
-fn look_at(r : WebRuntime, there : StoredChannel, mark : Option[String], at_list : Bool, now_ms : Int64) -> Look {
-  let cid = there.channel_id
-  // (it is tried on this one how far they were told then)
+/// What is to be said of `there`, where the notice with this mark is up, or none.
+fn look_at(r : WebRuntime, there : StoredChannel, mark : Option[String], to : Outward) -> Look {
+  let (page, cid) = (r.page, there.channel_id)
+  // (it is tried on this one how far they know of it then)
   let ch = StoredChannel::{ ..there }
-  let mut held : Option[(Int64, Int64)] = None
   let up = if mark is Some(m) { is_up_by(m) } else { None }
   // (an app that ended as it put that up did not keep that they were told)
   if up is Some(u) { ch.news = StoredNews::{ ..ch.news, told: ch.news.told.with(u.told) } }
   // They did not see yet what is up. What does not call them is no reason to tell them again then.
-  let goes_on = up is Some(u) && !u.is_seen(ch.news.seen) && !r.page.shows(cid)
-  // What is up stays while it is so. Then what they were told of before stands there again, or nothing does.
+  let goes_on = up is Some(u) && !u.is_seen(ch.news.seen) && !page.shows(cid)
+  // What is up stays while it is so, or gives its place to what they saw in the app since then. When it is not so any more, what
+  // they were told of before with it stands there again, or nothing does.
   let mut says = match up {
     // (what an AI said last could not be kept. It is read here in a moment, and that stays as it is till then)
-    Some(u) if goes_on && u.what is NewsKind::Asks && u.by[0] > ch.last_seq => return Look::{ r, ch: there, news: ch.news, says: None, held }
+    Some(u) if goes_on && u.what is NewsKind::Asks && u.by[0] > ch.last_seq => return Look::{ r, ch: there, news: there.news, says: None }
+    Some(u) if goes_on && ch.newer(u.told, ch.news.told) is Some(later) => Some(later)
     Some(u) if goes_on && (!(u.what is NewsKind::Asks) || ch.waits_since(u.by[0])) => Some(Newest::{ what: u.what, at: u.by[0], calls: true })
-    _ => if mark is Some(_) { ch.newest(true) } else { None }
+    _ => if mark is Some(_) { ch.told_yet(if up is Some(u) { u.told } else { ch.news.told }) } else { None }
   }
   let mut in_place = true
-  if ch.newest(false) is Some(fresh) {
-    // (they see it in the list of the chats. Beside another chat, or on their way to one, only what calls them is said)
-    let in_list = at_list || (r.page.looked_at && !fresh.calls)
-    let since = r.held.get(cid).unwrap_or(now_ms)
-    let left = if in_list { 0L } else { rests_for(r, cid, since, now_ms) }
-    if left > 0L {
-      held = Some((since, left))
+  if ch.untold() is Some(fresh) {
+    let till = rests_till(r, cid, since_when(r, ch, fresh.calls, to.now_ms), to.now_ms)
+    if to.waits(till) {
+      to.again_at(till)
     } else {
-      ch.news = StoredNews::{ ..ch.news, told: ch.news.told.with(ch.by_now()) }
-      // (what is up is to be what is new, seen in the list or not)
-      if goes_on || !in_list { says = Some(fresh) }
-      in_place = in_list || (goes_on && !fresh.calls)
+      ch.is_told()
+      says = Some(fresh)
+      in_place = goes_on && !fresh.calls
     }
   }
   let mut by : ImmArray[Int64] = []
@@ -443,7 +572,7 @@ fn look_at(r : WebRuntime, there : StoredChannel, mark : Option[String], at_list
   if says is Some(it) {
     if it.what == NewsKind::Asks {
       let each : Array[Int64] = []
-      for q in ch.told_questions() {
+      for q in ch.questions(ch.news.told.seq) {
         each.push(q.since)
         lines.push(q.words)
       }
@@ -451,13 +580,13 @@ fn look_at(r : WebRuntime, there : StoredChannel, mark : Option[String], at_list
     } else {
       by = [it.at]
     }
-    if up is Some(u) && it.what == u.what && by == u.by { return Look::{ r, ch: there, news: ch.news, says: None, held } }
+    if up is Some(u) && it.what == u.what && by == u.by { return Look::{ r, ch: there, news: ch.news, says: None } }
   }
   let word = match says {
     Some(it) if news_told(r, ch, it, by, lines.to_imm(), in_place~) is Some(news) => Some(link_ui::Outside::News(news))
     _ => if mark is Some(_) { Some(link_ui::Outside::NoNews(cid)) } else { None }
   }
-  Look::{ r, ch: there, news: ch.news, says: word, held }
+  Look::{ r, ch: there, news: ch.news, says: word }
 }
 
 /// `says` of `ch`, as the app is told. `by`: as in `IsUp`. `asked`: that is what AIs of theirs wait for. `None`: this device does
