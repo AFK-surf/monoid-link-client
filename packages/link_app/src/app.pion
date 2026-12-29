@@ -26,14 +26,6 @@ pub struct Place {
   pub release : Option[Release]
 }
 
-/// What an app is told that is nothing its screens show.
-pub enum Aside {
-  /// Something is to be said outside of the app, or not to be said there any more.
-  Outside(link_model::Outside)
-  /// Nothing is done any more: the app may end now. Whether all is kept that was to be, and nothing is left of what was to be wiped.
-  Over(Bool)
-}
-
 pub enum End {
   Left
   /// Another one of this app has the chats of this directory.
@@ -61,25 +53,35 @@ pub fn App::looked_at(self : App, on : Bool) -> Unit { let _ = self.heard.send(H
 /// The system woke it: it, or all of the device, may have slept.
 pub fn App::woke(self : App) -> Unit { let _ = self.heard.send(Heard::Woke) }
 
-/// It ends once all is kept, or cannot be (`Aside::Over`).
+/// It ends once all is kept, or cannot be (`App::run`, `over`).
 pub fn App::leave(self : App) -> Unit { let _ = self.heard.send(Heard::Leave) }
 
-/// Runs it, on this thread, till it is told to leave. `show` is told all that is to be seen, first of all whether what is kept
-/// here can be opened (`Ev::Opens`). Each time it is told all there is to say of what happened: the screens put it up at once, and
-/// are never drawn with half of it. `aside` is told the rest. Both are called on this thread, and must not wait for it.
+/// Runs it, on this thread, till it is told to leave. These three are called on this thread, and must not wait for it:
+///
+/// `show` is told all that is to be seen, first of all whether what is kept here can be opened (`Ev::Opens`). Each time it is told
+/// all there is to say of what happened: the screens put it up at once, and are never drawn with half of it.
+///
+/// `outside` is told what is to be said outside of the app, or not any more, and has done that as it returns. Whether the system
+/// lets it be there. That they were told of it is kept only then: nothing is lost, wherever the app ends.
+///
+/// `over`: nothing is done any more, and the app may end. Whether all is kept that was to be, and nothing is left of what was to be
+/// wiped.
+///
 /// `up`: of which chats something is up outside as this begins, that was put up before, each with its mark (`ChatNews.mark`).
 pub fn App::run(
-  self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit, up~ : ImmArray[(String, String)] = [],
+  self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, outside : (link_model::Outside) -> Bool,
+  over : (Bool) -> Unit, up~ : ImmArray[(String, String)] = [],
 ) -> End {
   if self.runs.fetch_add(1) != 0 { return End::RanBefore }
-  let end = self.runs_at(w, place, show, aside, up)
+  let end = self.runs_at(w, place, show, outside, over, up)
   // (nobody hears it any more)
   self.heard.close()
   end
 }
 
 fn App::runs_at(
-  self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit, up : ImmArray[(String, String)],
+  self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, outside : (link_model::Outside) -> Bool,
+  over : (Bool) -> Unit, up : ImmArray[(String, String)],
 ) -> End {
   let place = match server_of(place.server) { Ok(server) => Place::{ ..place, server: server }; Err(why) => return End::NoPlace(why) }
   let lock = match lock_dir(w, place.dir) {
@@ -91,7 +93,7 @@ fn App::runs_at(
     let (heard, dir, keys) = (self.heard, place.dir, place.keys)
     let jobs : Channel[StoreJob] = Channel::new(0)
     let _ = spawn(s, fn() -> Unit { keep_files(w, heard, dir, keys, jobs) })
-    let core = Core::new(w, place, heard, jobs, show, aside)
+    let core = Core::new(w, place, heard, jobs, show, outside, over)
     for one in up { core.up.set(one.0, one.1) }
     core.goes_on(s)
     core.ends()
@@ -148,8 +150,9 @@ struct Core {
   show : (ImmArray[link_model::Ev]) -> Unit
   /// What is to be seen, and was not shown yet.
   said : Array[link_model::Ev]
-  aside : (Aside) -> Unit
-  /// Of which chats something is up outside, each with its mark: whatever was as this began, and what was said since.
+  outside : (link_model::Outside) -> Bool
+  over : (Bool) -> Unit
+  /// Of which chats something is up outside, each with its mark: whatever was as this began, and what was put up since.
   up : Map[String, String]
   todo : Array[Todo]
   mut inputs : Array[Input]
@@ -204,9 +207,12 @@ let again_ms : Int64 = 2000L
 /// If this thread wakes up later than it was to by more than this, the device slept.
 let slept_ms : Int64 = 3000L
 
-fn Core::new(w : World, place : Place, heard : Channel[Heard], jobs : Channel[StoreJob], show : (ImmArray[link_model::Ev]) -> Unit, aside : (Aside) -> Unit) -> Core {
+fn Core::new(
+  w : World, place : Place, heard : Channel[Heard], jobs : Channel[StoreJob], show : (ImmArray[link_model::Ev]) -> Unit,
+  outside : (link_model::Outside) -> Bool, over : (Bool) -> Unit,
+) -> Core {
   Core::{
-    w: w, place: place, heard: heard, jobs: jobs, show: show, said: [], aside: aside, up: Map::new(), todo: [], inputs: [], clocks: Clocks::new(),
+    w: w, place: place, heard: heard, jobs: jobs, show: show, said: [], outside: outside, over: over, up: Map::new(), todo: [], inputs: [], clocks: Clocks::new(),
     keeper: Keeper::new(), working: 0, reading: false, open_again: None, opens: link_model::Opens::Open, unread: None, wiping: false, unwiped: false, key_left: false, anew: false, looked_at: false, newer: Newer::new(),
     http: http_client::HttpClient::new(http_client::PoolConfig::{
       ..http_client::PoolConfig::default(),
@@ -369,8 +375,9 @@ fn Core::turn(self : Core, s : Scope, page : link_web_runtime::WebPage) -> Unit 
 
 /// Has said outside of the app what is to be said there by now. (The screens show all of it already.)
 ///
-/// All that goes by is kept first: what is not is given to be kept, and nothing is said till then. So whenever this app ends, the
-/// next one that starts knows what the notices say that are up.
+/// All that goes by is kept first: what is not is given to be kept, and nothing is said till then. That they were told of it is
+/// kept behind that, once it is up. So whenever this app ends, the next one that starts knows what the notices say that are up,
+/// and says what is not.
 fn Core::says_outside(self : Core, page : link_web_runtime::WebPage) -> Unit {
   self.outside_due = None
   // (it comes here again once that is done, also where it could not be kept)
@@ -378,18 +385,19 @@ fn Core::says_outside(self : Core, page : link_web_runtime::WebPage) -> Unit {
   let (says, again) = page.outside(self.up)
   self.outside_due = match again { Some(ms) => Some(ticks() + ms); None => None }
   for one in says {
+    let is_let = (self.outside)(one)
     match one {
-      link_model::Outside::News(news) => self.up.set(news.chat.channel_id, news.mark)
+      // (where the system does not let it be there, nothing of that chat is up any more)
+      link_model::Outside::News(news) => if is_let { self.up.set(news.chat.channel_id, news.mark) } else { self.up.remove(news.chat.channel_id) }
       link_model::Outside::NoNews(cid) => self.up.remove(cid)
       link_model::Outside::Rings(_) => ()
     }
-    (self.aside)(Aside::Outside(one))
   }
 }
 
 /// Nothing is said of any chat outside any more: they are gone. (No page may know of them: what could not be read is gone unread.)
 fn Core::says_no_news(self : Core) -> Unit {
-  for cid in self.up.keys() { (self.aside)(Aside::Outside(link_model::Outside::NoNews(cid))) }
+  for cid in self.up.keys() { let _ = (self.outside)(link_model::Outside::NoNews(cid)) }
   self.up.clear()
 }
 
@@ -834,7 +842,7 @@ fn Core::ends(self : Core) -> Unit {
         self.keeps()
       } else {
         over = true
-        (self.aside)(Aside::Over(!self.unwiped && !self.key_left && !self.keeper.has_left()))
+        (self.over)(!self.unwiped && !self.key_left && !self.keeper.has_left())
       }
     }
     if over && self.wires.is_empty() && self.lines.is_empty() { return () }

@@ -76,6 +76,7 @@ struct SiCode {
 
 struct SiRing {
   id : String
+  until_ms : Int64
   account : String
   to : Map[String, String]
   mut taken_by : String
@@ -493,8 +494,11 @@ fn SiWorld::line_hears(self : SiWorld, d : SiDevice, id : Int, text : String) ->
   }
 }
 
-fn SiWorld::rings_at(self : SiWorld, line : SiLine, id : String, kind~ : String = "pair") -> Unit {
-  line.of.run().line_says(line.id, "{\"v\":1,\"type\":\"account_ring\",\"ring_id\":\"" + id + "\",\"kind\":\"" + kind + "\",\"until_ms\":" + (self.now + 270000L).to_string() + "}")
+/// The server says to `line` that it rings. `ago`: so long ago it began, where it knows of no such ring.
+fn SiWorld::rings_at(self : SiWorld, line : SiLine, id : String, kind~ : String = "pair", ago~ : Int64 = 0L) -> Unit {
+  let mut until_ms = self.now - ago + 270000L
+  for ring in self.rings { if ring.id == id { until_ms = ring.until_ms } }
+  line.of.run().line_says(line.id, "{\"v\":1,\"type\":\"account_ring\",\"ring_id\":\"" + id + "\",\"kind\":\"" + kind + "\",\"until_ms\":" + until_ms.to_string() + "}")
 }
 
 /// The line of its own that `d` has.
@@ -667,7 +671,7 @@ fn SiWorld::account(self : SiWorld, what : String, key : String, j : json::Json)
     return (200, json_str(json::Json::obj([("devices", json::Json::arr(all))])))
   }
   debug_assert(what == "POST account/rings" && j.get_str("kind") == Some("pair"), what)
-  let ring = SiRing::{ id: j.get_str("ring_id").unwrap_or(""), account, to: Map::new(), taken_by: "" }
+  let ring = SiRing::{ id: j.get_str("ring_id").unwrap_or(""), until_ms: self.now + 270000L, account, to: Map::new(), taken_by: "" }
   let to = j.get_array("to").unwrap_or([])
   // (one that it does not take, or that is there twice, and it rings at none of them)
   if !si_is_id(ring.id) || to.length() < 1 || to.length() > 128 { return no(400, "invalid_args") }
@@ -1415,6 +1419,30 @@ test "a device that was put out is not rung at, whatever the server says" {
   w.told(phone, "*in")
   let said = phone.news()
   debug_assert(said == "*going, *back, *in" && w.rings.length() == 1, "whoever has it now is asked for nothing: " + said)
+}
+
+test "of two rings the later one asks, whichever the server tells of first" {
+  for told in [["earlier", "later"], ["later", "earlier"]] {
+    let (w, computer, _) = si_lin()
+    computer.is_looked_at(false)
+    let rings = fn(id : String) -> Unit { w.rings_at(w.own_line(computer), id, ago=if id == "earlier" { 20000L } else { 0L }) }
+    for id in told { rings(id) }
+    computer.is_looked_at(true)
+    w.settle()
+    rings("earlier")
+    w.settle()
+    debug_assert(w.takes(computer) == 1 && w.count_of("computer POST me/account/rings/later/take") == 1, "that device shows another code by now: " + w.asked.join(", "))
+  }
+  // The word of the earlier one comes once the later one is over.
+  let (w, computer, _) = si_lin()
+  computer.is_looked_at(false)
+  let line = w.own_line(computer)
+  w.rings_at(line, "later")
+  computer.run().line_says(line.id, "{\"v\":1,\"type\":\"account_ring_over\",\"ring_id\":\"later\"}")
+  w.rings_at(line, "earlier", ago=3000L)
+  computer.is_looked_at(true)
+  w.goes_by(5000L)
+  debug_assert(w.takes(computer) == 0, "nor does it ask then: " + w.asked.join(", "))
 }
 
 test "an answer that comes too late changes nothing" {
@@ -2788,8 +2816,43 @@ test "the chat that is up stays up as whoever was put out there comes over once 
   }
 }
 
-test "a ring for whoever is still here waits no longer once the other one is put out" {
-  // The phone is Lin, from the computer, and somebody with a chat that is nowhere else. Both are of the account.
+test "what they look at counts at once, also while the chats of another device are being kept" {
+  for keeps in [true, false] {
+    for goes in [link_ui::Cmd::ChatUp(""), link_ui::Cmd::ElseUp] {
+      // The phone is somebody with a chat that is nowhere else, and it is up there.
+      let (w, computer, phone) = si_lin()
+      let desk = w.device("desk", false)
+      w.has_chats(desk, "Lin", ["c-9"])
+      w.opens(desk)
+      w.pairs(desk, phone)
+      phone.run().asked(link_ui::Cmd::ChatUp("c-9"))
+      let theirs = fn() -> StoredChannel { must_some(must_some(phone.run().self_in("c-9"), "whoever is in it").state.find_channel("c-9"), "it is there") }
+      // They look away, and something is said there. The chats of the computer come over meanwhile.
+      phone.is_looked_at(false)
+      theirs().news = StoredNews::{ ..theirs().news, said: 100L, calls: 100L }
+      phone.keeps = keeps
+      w.holds = fn(what : String) -> Bool { what == "phone stored" }
+      w.go_over(computer, phone)
+      debug_assert(phone.run().moving_in is Some(_), "they are being kept")
+      // It was up all the time, till they tapped a notice, or went to the list.
+      phone.run().asked(link_ui::Cmd::ChatUp("c-9"))
+      phone.run().asked(goes)
+      phone.is_looked_at(true)
+      let is_new = fn() -> Bool { !theirs().news.seen.covers(theirs().by_now()) && phone.run().else_up == (goes is link_ui::Cmd::ElseUp) }
+      debug_assert(is_new(), "that chat is not what they came back to")
+      w.answers("phone stored")
+      w.goes_by(1000L)
+      debug_assert(phone.run().moving_in is None && phone.chats() == (if keeps { "c-1 c-2 c-9" } else { "c-9" }), phone.chats())
+      debug_assert(is_new(), "nor is it once they are kept: " + keeps.to_string())
+      for r in phone.run().selves { debug_assert(looks_at(r) == "" && r.state.chat_up == Some(""), "and it is not gone on there") }
+      phone.run().asked(link_ui::Cmd::ChatUp("c-9"))
+      debug_assert(!is_new(), "now they see it")
+    }
+  }
+}
+
+/// The phone is Lin, from the computer, and somebody with a chat that is nowhere else. Both are of the account.
+fn si_two_on_phone() -> (SiWorld, SiDevice, SiDevice) {
   let (w, computer, phone) = si_lin()
   w.pairs(computer, phone)
   let desk = w.device("desk", false)
@@ -2800,28 +2863,113 @@ test "a ring for whoever is still here waits no longer once the other one is put
   w.closes(desk)
   w.signs_in(phone, "lin")
   w.told(phone, "*in")
-  // They sign in once more there, and as that takes a while, a tablet rings at the one with that chat.
-  let left = phone.run().selves[1].state
-  w.holds = fn(asked : String) -> Bool { asked == "phone POST account/login" }
-  w.signs_in(phone, "lin")
-  w.settle()
-  let _ = phone.news()
+  (w, computer, phone)
+}
+
+/// A tablet signs in and rings at the phone alone, which is told of it for each of these, one after the other.
+fn SiWorld::tablet_rings(self : SiWorld, computer : SiDevice, phone : SiDevice, by : Array[String]) -> (SiDevice, SiRing) {
   computer.is_looked_at(false)
-  let tablet = w.device("tablet", true)
-  w.opens(tablet)
-  w.signs_in(tablet, "lin")
-  w.told(tablet, "*rings")
-  w.settle()
-  let ring = w.rings[w.rings.length() - 1]
+  let tablet = self.device("tablet", true)
+  self.opens(tablet)
+  self.signs_in(tablet, "lin")
+  self.told(tablet, "*rings")
+  self.settle()
+  let ring = self.rings[self.rings.length() - 1]
   phone.run().rung = None
-  for line in w.lines.copy() { if line.device_id == left.device_id { w.rings_at(line, ring.id) } }
-  w.goes_by(2000L)
-  debug_assert(phone.news() == "" && ring.taken_by == "", "it waits")
+  self.tells_of_ring(phone, ring, by)
+  (tablet, ring)
+}
+
+fn SiWorld::tells_of_ring(self : SiWorld, phone : SiDevice, ring : SiRing, by : Array[String]) -> Unit {
+  for id in by { for line in self.lines.copy() { if line.of.name == phone.name && line.device_id == id { self.rings_at(line, ring.id) } } }
+}
+
+/// The computer puts out the phone, which hears of that as whoever is on both of them.
+fn SiWorld::phone_is_put_out(self : SiWorld, computer : SiDevice, phone : SiDevice) -> Unit {
   let id = phone.first().device_id
-  w.puts_out(computer, phone)
-  for line in w.lines.copy() { if line.device_id == id { phone.run().line_says(line.id, "{\"v\":1,\"type\":\"keychain_updated\"}") } }
+  self.puts_out(computer, phone)
+  for line in self.lines.copy() { if line.device_id == id { phone.run().line_says(line.id, "{\"v\":1,\"type\":\"keychain_updated\"}") } }
   // (nothing else has to happen here for that)
+  self.settle()
+}
+
+test "a ring for whoever is still here waits no longer once the other one is put out" {
+  for goes_first in [true, false] {
+    let (w, computer, phone) = si_two_on_phone()
+    // They sign in once more there, and as that takes a while, a tablet rings at both of them.
+    let (goes, left) = (phone.first().device_id, phone.run().selves[1].state.device_id)
+    w.holds = fn(asked : String) -> Bool { asked == "phone POST account/login" }
+    w.signs_in(phone, "lin")
+    w.settle()
+    let _ = phone.news()
+    let (tablet, ring) = w.tablet_rings(computer, phone, if goes_first { [goes, left] } else { [left, goes] })
+    w.goes_by(2000L)
+    debug_assert(phone.news() == "" && ring.taken_by == "", "it waits")
+    w.phone_is_put_out(computer, phone)
+    debug_assert(phone.chats() == "c-9" && ring.taken_by == left, "it is theirs, whoever heard of it first: " + goes_first.to_string())
+    w.both_asked(tablet, phone)
+  }
+}
+
+test "where one of those here cannot have what a ring brings, the next one asks for it" {
+  for what in ["not let", "not let, and the other hears of it later", "gone", "over"] {
+    let (w, computer, phone) = si_two_on_phone()
+    let (first, left) = (phone.first().device_id, phone.run().selves[1].state.device_id)
+    phone.is_looked_at(false)
+    let late = what.ends_with("later")
+    let (tablet, ring) = w.tablet_rings(computer, phone, if late { [first] } else { [first, left] })
+    let asked = [0]
+    w.says = fn(asks : String) -> Option[(Int, String)] {
+      if !asks.ends_with("/take") { return None }
+      asked[0] = asked[0] + 1
+      if asked[0] > 1 { return None }
+      Some(match what { "gone" => (0, ""); "over" => (409, "{\"code\":\"ring_over\",\"message\":\"\"}"); _ => (404, "{\"code\":\"not_found\",\"message\":\"\"}") })
+    }
+    w.holds = fn(asks : String) -> Bool { what == "gone" && asks.ends_with("/take") && asked[0] == 1 }
+    phone.is_looked_at(true)
+    w.settle()
+    if what == "over" {
+      w.tells_of_ring(phone, ring, [first, left])
+      w.goes_by(5000L)
+      debug_assert(asked[0] == 1 && phone.run().rung is None, "another device took it: that is so for both")
+      continue
+    }
+    if what == "gone" {
+      debug_assert(asked[0] == 1 && ring.taken_by == "", "it waits for an answer")
+      w.phone_is_put_out(computer, phone)
+    }
+    if late {
+      debug_assert(asked[0] == 1 && ring.taken_by == "", "nobody else is known to be rung at")
+      // (and the first one hears of it once more, since the line came up again)
+      w.tells_of_ring(phone, ring, [first, left])
+      w.settle()
+    }
+    debug_assert(asked[0] == 2 && ring.taken_by == left, what + ": " + w.asked.join(", "))
+    w.both_asked(tablet, phone)
+  }
+}
+
+test "a ring that was over as one of those here asked does not go on for the other one" {
+  let (w, computer, phone) = si_two_on_phone()
+  let (first, left) = (phone.first().device_id, phone.run().selves[1].state.device_id)
+  phone.is_looked_at(false)
+  let (_, ring) = w.tablet_rings(computer, phone, [first])
+  let is_take = fn(asks : String) -> Bool { asks.ends_with("/take") }
+  // (whoever asks is of another account by now: to them there is no such ring)
+  w.says = fn(asks : String) -> Option[(Int, String)] { if is_take(asks) { Some((404, "{\"code\":\"not_found\",\"message\":\"\"}")) } else { None } }
+  w.holds = is_take
+  phone.is_looked_at(true)
   w.settle()
-  debug_assert(phone.chats() == "c-9" && ring.taken_by == left.device_id, "it is theirs")
-  w.both_asked(tablet, phone)
+  debug_assert(w.takes(phone) == 1 && w.late.length() == 1, "it is asked for")
+  // Another device has it. That is known here before the answer, and the word of the ring was still on its way to the other one.
+  for line in w.lines.copy() { if line.device_id == first { phone.run().line_says(line.id, "{\"v\":1,\"type\":\"account_ring_over\",\"ring_id\":\"" + ring.id + "\"}") } }
+  w.holds = fn(_asks : String) -> Bool { false }
+  w.answers(w.late[0].0)
+  phone.is_looked_at(false)
+  let _ = phone.run().outside(Map::new())
+  w.tells_of_ring(phone, ring, [left])
+  debug_assert(phone.run().outside(Map::new()).0.is_empty(), "nothing rings")
+  phone.is_looked_at(true)
+  w.goes_by(5000L)
+  debug_assert(w.takes(phone) == 1, "nor does it ask: " + w.asked.join(", "))
 }
