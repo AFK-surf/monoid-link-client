@@ -251,7 +251,8 @@ fn MessageHistory::restore_y(self : MessageHistory, page : Page, room : String, 
   if found && before is Some(s) { Some(self.rows.read_top(s) + inset) } else { None }
 }
 
-/// `row` receives only visible messages and a screen of overscan on either side.
+/// Keep a screen of overscan on each side. A large upward step can
+/// briefly include the gap back to the last window.
 /// The returned function tells whether questions already have a row here.
 fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : RoomScrollEntry, how : MessageLayout, chat : () -> String, folded : signals::Signal[Bool], row : (view::View, model::SaidRow, () -> model::SaidRow) -> Unit, show_activity~ : () -> Bool = fn() { false }) -> () -> Bool {
   let phone = how is MessageLayout::Phone(_, _)
@@ -335,10 +336,11 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
   })
   let sizes : signals::Ref[Array[(Int64, Double)]] = signals::ref_new([])
   let measured = signals::signal(0)
-  let crossing : signals::Ref[Option[(Int64, Double)]] = signals::ref_new(None)
+  let crossing : signals::Ref[Option[Int64]] = signals::ref_new(None)
   parent.reacts(fn() { measured.get() }, fn(_n : Int) {
-    let was = match crossing.v { Some(_) => crossing.v; None => anchor() }
-    crossing.v = None
+    let was = if crossing.v is Some(key) && history.rows.keys.get(key) is Some(slot) {
+      Some((key, history.rows.read_top(slot)))
+    } else { anchor() }
     if history.rows.measure(sizes.v) { place(was) }
     sizes.v = []
   }, at_start=false)
@@ -374,6 +376,8 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
     }))
   }
   let mount = fn(col : view::View) -> Unit {
+    // First mounted row, layout revision and scroll offset after placement.
+    let last = signals::ref_new((0, -1, 0.0))
     let range = col.memo(fn() -> (Int, Int, Int) {
       let rev = layout.get()
       // The chat can grow before it reports its new height, even
@@ -401,22 +405,36 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
         if pinned && here + h <= foot { foot } else { here.min(foot) }
       }
       let (start, end) = history.rows.window(at, h)
-      (start, end, rev)
+      // When one wheel step clears both buffers, measure the rows
+      // between them as well. Limit this to two more screens so that
+      // jumping back through years of messages still costs one window.
+      let (i, version, _) = last.v
+      if end < i && version == rev && i < history.rows.order.length() &&
+        history.rows.top(i) <= at + 4.0 * h &&
+        at > 0.0 && entry.pending.untracked() is None && !scroll.at_foot_now() {
+        (start, i, rev)
+      } else { (start, end, rev) }
     })
-    // A fast wheel can cross the entire buffer in one frame. Hold the
-    // overlapping edge of the old window while measuring the rows crossed.
-    let last = signals::ref_new((0, -1))
+    // A long upward step can expose several batches of unmeasured
+    // rows. Use the same reading position for all of them. A resize
+    // can also change the range before the first sizes are known.
+    let measuring = signals::ref_new(false)
     col.reacts(range, fn(now : (Int, Int, Int)) -> Unit {
-      let (start, end, rev) = now
-      let (i, previous_rev) = last.v
-      last.v = (start, rev)
-      crossing.v = None
-      if previous_rev == rev && start < i && i < end && entry.pending.untracked() is None {
-        let edge = history.rows.order[i]
-        if y() > 0.0 && y() < history.rows.top(i) {
-          crossing.v = Some((edge.key, history.rows.read_top(edge)))
-        }
+      let (start, _, rev) = now
+      if measuring.v { return () }
+      let (i, previous_rev, from) = last.v
+      let at = y()
+      if previous_rev == rev && start < i && at < from &&
+        at > 0.0 && entry.pending.untracked() is None && !scroll.at_foot_now() {
+        if history.rows.anchor(from + edge) is Some((key, _)) { crossing.v = Some(key) }
       }
+      measuring.v = true
+      let _ = col.after_layout(fn() {
+        let (first, _, version) = range()
+        last.v = (first, version, y())
+        crossing.v = None
+        measuring.v = false
+      })
     })
     // Rows in normal flow keep the visible tail and the controls below it
     // at their true positions even before the first measurement.
