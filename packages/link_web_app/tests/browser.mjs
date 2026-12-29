@@ -8,8 +8,13 @@ import { useHeadlessShell } from "../site/tests/chrome.mjs";
 if (process.env.LINK_UI_CHROME) useHeadlessShell(process.env.LINK_UI_CHROME);
 
 const source = new URL("../site/tests/", import.meta.url);
-describe("Chrome", { concurrency: 5 }, async () => {
-  const tests = readdirSync(source).filter(name => name.endsWith(".test.mjs"));
+// Overlap waits for paints. Each top-level test keeps its own context and
+// server, and the steps in a conversation still run in order.
+describe("Chrome", { concurrency: 9 }, async () => {
+  const tests = readdirSync(source).filter(name => name.endsWith(".test.mjs")).sort();
   if (!tests.length) throw new Error("No browser tests found");
-  for (const name of tests.sort()) await import(new URL(name, source));
+  // Keep the long conversations and real-time double taps away from the
+  // initial load of the built pages and the native test suite.
+  const later = name => name.startsWith("chat-") || name === "site-transition.test.mjs";
+  for (const name of tests.sort((a, b) => later(a) - later(b))) await import(new URL(name, source));
 });

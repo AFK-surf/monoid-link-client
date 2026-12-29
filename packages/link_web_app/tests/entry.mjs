@@ -356,7 +356,14 @@ test("the site has the way to the app and its page only while there is an app, a
   }
 });
 
-test("retrying a damaged QR encoder loads a new copy for the current code", { timeout: 30000 }, async t => {
+// The transport test replaces process globals. Keep it serial, and give
+// the large text suite all its slots. The other pages can run in pairs.
+const pageTests = [];
+function pageTest(...args) {
+  pageTests.push(args);
+}
+
+pageTest("retrying a damaged QR encoder loads a new copy for the current code", { timeout: 30000 }, async t => {
   const html = file("pair.html").toString();
   const encoder = asset(html, "link_web_qr.wasm");
   const files = new Set(["/pair.html", ...assets(html)]);
@@ -394,7 +401,7 @@ test("retrying a damaged QR encoder loads a new copy for the current code", { ti
 const hints = new Map([...file("_headers").toString().matchAll(/^(\/\S*)\n  Link: (.+)$/gm)]
   .map(([, path, links]) => [path, links]));
 
-test("the first response preloads just the synchronous script", () => {
+pageTest("the first response preloads just the synchronous script", () => {
   const html = file("index.html").toString();
   const script = asset(html, "wipe-hash.js");
   for (const route of ["/", "/join", "/pair", "/index.html.br", "/join.html.br", "/pair.html.br"]) {
@@ -425,7 +432,7 @@ async function serveRelease({ url, headers }, res, files) {
   res.end(Buffer.from(await reply.arrayBuffer()));
 }
 
-test("where a phone did not open the app after signing in, the page hands it the whole address, once by itself and at each press", { timeout: 30000 }, async t => {
+pageTest("where a phone did not open the app after signing in, the page hands it the whole address, once by itself and at each press", { timeout: 30000 }, async t => {
   const files = new Set(["/app/signed-in", ...assets(file("app/signed-in").toString())]);
   assert.equal(files.size, 4, "the page, its script, its style and its icon");
   const { cdp, open, read, tap } = await browser(t, (req, res) => serveRelease(req, res, files));
@@ -463,7 +470,7 @@ test("where a phone did not open the app after signing in, the page hands it the
   assert.deepEqual(await read("[window.went, document.querySelector('#boot').hidden]"), [[], false], "an old tab that is shown again opens nothing by itself");
 });
 
-test("the built download page gives each device its part, from its own files alone", { timeout: 30000, skip: !android }, async t => {
+pageTest("the built download page gives each device its part, from its own files alone", { timeout: 30000, skip: !android }, async t => {
   const html = file("app/download").toString();
   const files = new Set(["/app/download", ...assets(html)]);
   assert.equal(files.size, 6, "the page, its script, its two styles, its icon and the code");
@@ -564,7 +571,7 @@ async function holdHome(t) {
 }
 
 for (const lang of locales) {
-  test("the very first frame speaks " + lang + " and the tabs stay under a finger as the chat loads", async t => {
+  pageTest("the very first frame speaks " + lang + " and the tabs stay under a finger as the chat loads", async t => {
     const { cdp, open, read, tap, mount, ready } = await holdHome(t);
     const copy = siteWords(lang), language = shellWords[lang].htmlLang;
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
@@ -605,7 +612,7 @@ for (const lang of locales) {
   });
 }
 
-test("an invitation pasted after first paint takes the whole screen when the script arrives", async t => {
+pageTest("an invitation pasted after first paint takes the whole screen when the script arrives", async t => {
   const { cdp, open, read, mount } = await holdHome(t);
   const { s } = JSON.parse(readFileSync(new URL("../../../vectors/protocol_vectors.json", import.meta.url))).join_link;
   await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
@@ -624,7 +631,7 @@ test("an invitation pasted after first paint takes the whole screen when the scr
     ...["site-bar", "hero", "site"].map(id => document.getElementById(id).hidden)]`), ["", true, true, true, true]);
 });
 
-test("the first screen fits its tabs as soon as the CSS arrives, before the rest of the HTML", async t => {
+pageTest("the first screen fits its tabs as soon as the CSS arrives, before the rest of the HTML", async t => {
   const html = file("index.html").toString();
   const files = new Set(assets(html));
   const split = html.indexOf('<div id="site"');
@@ -679,7 +686,7 @@ test("the first screen fits its tabs as soon as the CSS arrives, before the rest
   assert.equal(await read("document.activeElement.id"), "how");
 });
 
-test("desktop keeps the tab choice and the control being pressed when the scrollbar arrives", async t => {
+pageTest("desktop keeps the tab choice and the control being pressed when the scrollbar arrives", async t => {
   const { cdp, open, read, tap, mount, ready } = await holdHome(t);
   await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
   await open(1280, "/", 2);
@@ -821,7 +828,7 @@ describe("Large text on the first screen", { concurrency: 3 }, () => {
   }
 });
 
-test("a phone click without a pointer type goes straight to the full editor before mount", async t => {
+pageTest("a phone click without a pointer type goes straight to the full editor before mount", async t => {
   const { cdp, open, read, type, mount, ready } = await holdHome(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
@@ -840,7 +847,7 @@ test("a phone click without a pointer type goes straight to the full editor befo
   assert.equal(await read("document.activeElement.value"), "K");
 });
 
-test("Enter before the chat script arrives sends the edited draft once when ready", async t => {
+pageTest("Enter before the chat script arrives sends the edited draft once when ready", async t => {
   const { open, read, type, key, mount, ready } = await holdHome(t);
   await open(1280);
   await read('window.editor = document.getElementById("ime"); editor.focus()');
@@ -861,7 +868,7 @@ test("Enter before the chat script arrives sends the edited draft once when read
     ["First\nline two!"]);
 });
 
-test("a phone can send with a paragraph break before the chat script arrives", async t => {
+pageTest("a phone can send with a paragraph break before the chat script arrives", async t => {
   const { cdp, open, read, tap, type, mount, ready } = await holdHome(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await open(390, "/", 3);
@@ -883,7 +890,7 @@ test("a phone can send with a paragraph break before the chat script arrives", a
   assert.equal(await read('document.querySelector("#messages .msg-words").innerText'), "First!");
 });
 
-test("Shift+Enter and confirming a word before mount leave the draft alone", async t => {
+pageTest("Shift+Enter and confirming a word before mount leave the draft alone", async t => {
   const { cdp, open, read, type, key, mount, ready } = await holdHome(t);
   await open(1280);
   await read('window.editor = document.getElementById("ime"); editor.focus()');
@@ -902,7 +909,7 @@ test("Shift+Enter and confirming a word before mount leave the draft alone", asy
   assert.equal(await read('document.querySelector("#messages .msg-words")'), null);
 });
 
-test("pre-edit text begun before the script stays under the input method through the first chat", async t => {
+pageTest("pre-edit text begun before the script stays under the input method through the first chat", async t => {
   const { cdp, open, read, tap, type, mount, ready } = await holdHome(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await open(390, "/", 3);
@@ -931,7 +938,7 @@ for (const [mode, list] of [
   ["unknown", "async () => [{}]"], ["pending", "() => new Promise(() => {})"],
   ["late", "() => new Promise(resolve => setTimeout(() => resolve([]), 160))"],
 ]) {
-  test("restore decides whether to show the site when listing chat databases fails (" + mode + ")", async t => {
+  pageTest("restore decides whether to show the site when listing chat databases fails (" + mode + ")", async t => {
     const { cdp, open, read, mount, ready } = await holdHome(t);
     await watchSite(cdp);
     await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = " + list });
@@ -946,7 +953,7 @@ for (const [mode, list] of [
 }
 
 for (const [mode, list] of [["missing", "undefined"], ["pending", "() => new Promise(() => {})"]]) {
-  test("large text leaves the editor in view while waiting for storage (" + mode + ")", async t => {
+  pageTest("large text leaves the editor in view while waiting for storage (" + mode + ")", async t => {
     const { cdp, open, read, frame, mount, ready } = await holdHome(t);
     await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
       indexedDB.databases = ${list};
@@ -999,7 +1006,7 @@ async function holdStorage(cdp, listed) {
 // Check what is visible on each side of that boundary, even if a normal
 // local open would finish within a frame.
 for (const listed of [true, false]) {
-  test("the site and its actions agree while opening storage " + (listed ? "after an empty list" : "without a list"), async t => {
+  pageTest("the site and its actions agree while opening storage " + (listed ? "after an empty list" : "without a list"), async t => {
     const { cdp, open, read, mount, ready } = await holdHome(t);
     await holdStorage(cdp, listed);
     await open(390);
@@ -1016,7 +1023,7 @@ for (const listed of [true, false]) {
 }
 
 for (const mode of ["saved", "early Enter", "unreadable", "other tab", "cleared"]) {
-  test("a chat database without a marker, " + mode + ", before and after the chat loads", async t => {
+  pageTest("a chat database without a marker, " + mode + ", before and after the chat loads", async t => {
     const { cdp, open, read, frame, type, key, mount, ready } = await holdHome(t);
     await open(390, "/blank");
     const list = await read(`(async () => {
@@ -1082,7 +1089,7 @@ for (const touch of [false, true]) for (const when of [
   "while listing databases", "after an ordinary restore", "during a failed download",
 ]) {
   const listing = when === "while listing databases", offline = when === "during a failed download";
-  test("the first " + (touch ? "touch" : "click") + " still hits the field " + when, async t => {
+  pageTest("the first " + (touch ? "touch" : "click") + " still hits the field " + when, async t => {
     const { cdp, open, read, type, frame, mount, ready } = await holdHome(t);
     if (touch) await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     if (offline) {
@@ -1154,7 +1161,7 @@ for (const touch of [false, true]) for (const when of [
   });
 }
 
-test("the first tap stays in the editor when the buttons arrive under the finger", { timeout: 30000 }, async t => {
+pageTest("the first tap stays in the editor when the buttons arrive under the finger", { timeout: 30000 }, async t => {
   const pages = new Map([["/join", file("join.html").toString()], ["/", file("index.html").toString()]]);
   const files = new Set(assets(pages.get("/")));
   let cut, rest;
@@ -1223,7 +1230,7 @@ for (const [page, route, width, retry] of [
 ]) {
   const title = retry ? "a manual retry requests the same core and keeps the first character" :
     route + " keeps input during startup and stays within the download budget";
-  test(title, { timeout: 30000 }, async t => {
+  pageTest(title, { timeout: 30000 }, async t => {
     const html = file(page).toString();
     const early = asset(html, "wipe-hash.js");
     const core = asset(html, "link_web_app.wasm");
@@ -1343,7 +1350,7 @@ for (const [page, route, width, retry] of [
 
 for (const scan of [false, true]) {
   const title = scan ? "scanning a new code" : "showing a new code";
-  test(title + " after this device was removed", { timeout: 30000 }, async t => {
+  pageTest(title + " after this device was removed", { timeout: 30000 }, async t => {
     const files = new Set(["/index.html", "/pair.html", ...assets(file("index.html").toString())]);
     const { open, read, cdp, frame } = await browser(t, (req, res) => {
       if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
@@ -1387,7 +1394,7 @@ for (const scan of [false, true]) {
   });
 }
 
-test("the chat starts while a pairing download is pending and retry replaces a bad cached copy", { timeout: 30000 }, async t => {
+pageTest("the chat starts while a pairing download is pending and retry replaces a bad cached copy", { timeout: 30000 }, async t => {
   const html = file("index.html").toString();
   const pair = asset(html, "link_web_pair.wasm");
   const files = new Set(["/index.html", "/pair.html", ...assets(html)]);
@@ -1448,7 +1455,7 @@ test("the chat starts while a pairing download is pending and retry replaces a b
   assert.equal(downloads.length, 3, "retry only the failed core");
 });
 
-test("a missing pairing core protects drafts, reopens a clean page and never saves a scan", { timeout: 30000 }, async t => {
+pageTest("a missing pairing core protects drafts, reopens a clean page and never saves a scan", { timeout: 30000 }, async t => {
   const html = file("index.html").toString();
   const pair = asset(html, "link_web_pair.wasm");
   const core = asset(html, "link_web_app.wasm");
@@ -1531,7 +1538,7 @@ for (const [path, title] of [
   ["/join", "a stalled invitation retries in place without losing the link"],
   ["/pair", "a stalled pairing keeps the editor hidden until the page is ready"],
 ]) {
-  test(title, { timeout: 30000 }, async t => {
+  pageTest(title, { timeout: 30000 }, async t => {
     const invite = path === "/join";
     const html = file("index.html").toString();
     const files = new Set(["/index.html", "/pair.html", "/join.html", ...assets(html)]);
@@ -1666,7 +1673,7 @@ for (const [path, title] of [
   });
 }
 
-test("a failed core download can recover on reconnect without replacing the editor", { timeout: 30000 }, async t => {
+pageTest("a failed core download can recover on reconnect without replacing the editor", { timeout: 30000 }, async t => {
   const html = file("index.html").toString();
   const files = new Set(["/index.html", ...assets(html)]);
   const core = asset(html, "link_web_app.wasm");
@@ -1692,7 +1699,7 @@ test("a failed core download can recover on reconnect without replacing the edit
   assert.equal(downloads, 1);
 });
 
-test("the built invitation waits for a tap, then accepts typing before guest creation finishes", { timeout: 30000 }, async t => {
+pageTest("the built invitation waits for a tap, then accepts typing before guest creation finishes", { timeout: 30000 }, async t => {
   // The fictional join_link in protocol_vectors.json has a frozen v1 card.
   // This fixture seals the same jv_join_link() card with join_card_v2
   // and a distinct test nonce, jv_seed(25).slice(0, 24).
@@ -1744,7 +1751,7 @@ test("the built invitation waits for a tap, then accepts typing before guest cre
   }
 });
 
-test("an invitation survives retrying the download and then the store in place", { timeout: 30000 }, async t => {
+pageTest("an invitation survives retrying the download and then the store in place", { timeout: 30000 }, async t => {
   const html = file("index.html").toString();
   const files = new Set(["/index.html", "/join.html", ...assets(html)]);
   const core = asset(html, "link_web_app.wasm");
@@ -1796,7 +1803,7 @@ test("an invitation survives retrying the download and then the store in place",
   assert(await read('!!document.querySelector("#chat-dialog[open]")'));
 });
 
-test("a second click cannot clear an unreadable store under the new warning", { timeout: 30000 }, async t => {
+pageTest("a second click cannot clear an unreadable store under the new warning", { timeout: 30000 }, async t => {
   const { open, read, key, frame, cdp } = await browser(t, ({ url }, res) => {
     const type = url === "/" ? "text/html" : url.endsWith(".css") ? "text/css" :
       url.endsWith(".wasm") ? "application/wasm" : url.endsWith("js") ? "text/javascript" : null;
@@ -1842,7 +1849,7 @@ test("a second click cannot clear an unreadable store under the new warning", { 
   assert.equal(await read("deletes"), 1);
 });
 
-test("an invitation gives feedback before either chat download finishes", { timeout: 30000 }, async t => {
+pageTest("an invitation gives feedback before either chat download finishes", { timeout: 30000 }, async t => {
   const language = "ja";
   const words = shellWords[language];
   const held = Promise.withResolvers();
@@ -1909,7 +1916,7 @@ for (const [path, scenario, attempts, first, pairing] of [
   ["/pair", "no code on a phone", 1, 0, "phone"],
   ["/join", "after two errors", 3, 2],
 ]) {
-  test(path + " opens once when a slow startup script arrives (" + scenario + ")", { timeout: 30000 }, async t => {
+  pageTest(path + " opens once when a slow startup script arrives (" + scenario + ")", { timeout: 30000 }, async t => {
     const html = file("index.html").toString();
     const files = new Set(["/index.html", "/join.html", "/pair.html", ...assets(html)]);
     const script = asset(html, "boot-en.mjs");
@@ -2021,7 +2028,7 @@ for (const [path, scenario, attempts, first, pairing] of [
   });
 }
 
-test("a chat kept only under a second account never shows the site on the way in", { timeout: 30000 }, async t => {
+pageTest("a chat kept only under a second account never shows the site on the way in", { timeout: 30000 }, async t => {
   const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
   const { open, cdp, read, frame } = await browser(t, (req, res) => {
     if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
@@ -2054,7 +2061,7 @@ test("a chat kept only under a second account never shows the site on the way in
   assert.deepEqual(await read("uncovered"), []);
 });
 
-test("a second device waits for the invitation and an idle turn before loading the rest of the core", { timeout: 30000 }, async t => {
+pageTest("a second device waits for the invitation and an idle turn before loading the rest of the core", { timeout: 30000 }, async t => {
   const html = file("join.html").toString();
   const files = new Set(["/join.html", ...assets(html)]);
   const pair = asset(html, "link_web_pair.wasm");
@@ -2129,4 +2136,8 @@ test("a second device waits for the invitation and an idle turn before loading t
   await read("idle.shift()()");
   await written.promise;
   assert.deepEqual(requests, ["core", "GET", "PUT"]);
+});
+
+describe("Built pages", { concurrency: 2 }, () => {
+  for (const args of pageTests) test(...args);
 });
