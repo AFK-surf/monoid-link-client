@@ -732,6 +732,9 @@ test("an incoming request for the chats kept here survives the removal notice", 
     chat.receive({ t: "Pair", a: ["Rung", "003 456", true] })`);
   await waitFor(read, "#chat-list #ring > button");
   assert(await visible("#rooms #removed-here"));
+  // The request between the header and the notice must leave the title room to wrap.
+  assert.deepEqual(await read(`[getComputedStyle(document.querySelector("#chat-list header")).flexWrap,
+    getComputedStyle(document.getElementById("list-title")).flexBasis]`), ["wrap", "max-content"]);
   assert(!await visible("#chat-dialog"));
   await tap("#chat-list #ring > button");
   const yes = "#chat-dialog .pair-answers button:nth-child(2)";

@@ -974,7 +974,10 @@ for (const [mode, list] of [["missing", "undefined"], ["pending", "() => new Pro
     await frame();
     const box = 'document.getElementById("ime").getBoundingClientRect().toJSON()';
     const before = await read(box);
-    assert(await read('!document.getElementById("hero").checkVisibility({ visibilityProperty: true })'));
+    assert(await read(`["site-bar", "hero"].every(id => {
+      const el = document.getElementById(id);
+      return el.offsetHeight > 0 && !el.checkVisibility({ visibilityProperty: true });
+    })`), "leave room for the header and title without showing them");
     assert.equal(await read('document.activeElement.id'), "ime");
     assert(before.top >= 0 && before.bottom <= await read("innerHeight"), JSON.stringify(before));
     await mount();
