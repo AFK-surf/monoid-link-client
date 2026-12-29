@@ -10,7 +10,7 @@ import "view"
 
 enum MessageLayout {
   Phone(Goes, () -> Option[Double])
-  Board(() -> Bool)
+  Board(() -> Bool, () -> Unit)
 }
 
 /// Keep selection separate from the one-shot scroll request. A second press
@@ -252,7 +252,7 @@ fn MessageHistory::restore_y(self : MessageHistory, page : Page, room : String, 
 /// The returned function tells whether questions already have a row here.
 fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : RoomScrollEntry, how : MessageLayout, chat : () -> String, folded : signals::Signal[Bool], row : (view::View, model::SaidRow, () -> model::SaidRow) -> Unit, show_activity~ : () -> Bool = fn() { false }) -> () -> Bool {
   let phone = how is MessageLayout::Phone(_, _)
-  let stands = match how { MessageLayout::Board(f) => f; _ => fn() { false } }
+  let stands = match how { MessageLayout::Board(f, _) => f; _ => fn() { false } }
   let above = match how { MessageLayout::Phone(_, f) => f; _ => fn() { Some(board_history_inset) } }
   let history = MessageHistory::{ phone, opened_ms: page.shown.v.now_ms, previous: None, cursor: model::SaidCursor::new(), rows: MessageRows::new(), data: [] }
   let scroll = entry.scroll
@@ -367,6 +367,9 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
   // measured. Consume this request once, leaving subsequent scrolling alone.
   parent.reacts(fn() { entry.pending.get() }, fn(request : Option[Int64]) -> Unit {
     guard request is Some(key) else { return () }
+    // The full remark can be taller than its marker. Start at the drawn
+    // position before layout moves a pinned scroll to the new foot.
+    if !phone && scroll.at_foot_now() && history.find(page, key) is Some(_) { scroll.put(scroll.drawn_now()) }
     let _ = parent.after_layout(fn() -> Unit {
       if entry.pending.untracked() != request { return () }
       entry.pending.set(None)
@@ -375,13 +378,18 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
       saved.v = None
       let h = mid.laid_size().1
       let to = history.seek_y(s, h) + above().unwrap_or(0.0)
-      // New measurements at the end can still change the scroll extent.
-      if to >= scroll.most() { scroll.put(scroll_pos_inf()) }
-      else if (scroll.drawn_now() - to).abs() < h && !ui::reduced_motion() { scroll.spring_to(to) }
+      let foot = scroll.most()
+      if to >= foot {
+        // The board stays visible. Glide to the measured end and follow
+        // new replies. On a phone the sheet is already sliding away.
+        if how is MessageLayout::Board(_, follow) && (scroll.drawn_now() - foot).abs() < h && !ui::reduced_motion() {
+          follow()
+        } else { scroll.put(scroll_pos_inf()) }
+      } else if (scroll.drawn_now() - to).abs() < h && !ui::reduced_motion() { scroll.spring_to(to) }
       else { scroll.put(to) }
     })
   })
-  let moves = match how { MessageLayout::Phone(goes, _) => goes; MessageLayout::Board(_) => Goes::new(parent) }
+  let moves = match how { MessageLayout::Phone(goes, _) => goes; MessageLayout::Board(_, _) => Goes::new(parent) }
   // A row coming into view from above may be much shorter than its
   // estimate. Letting the scroll shrink before moving the reading
   // position would put us at the foot and unmount the same row again.
@@ -572,11 +580,13 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
     // A closing question needs room until release. A new one can wait below.
     let minimum : signals::Signal[Option[Double]] = signals::signal(None)
     let _ = board.min_height(.By(fn() { minimum.get() }))
-    board.reacts(heights, fn(now : Option[(Double, Double)]) -> Unit {
+    let adjust = fn(questions : view::View, now : Option[(Double, Double)]) -> Unit {
       guard now is Some((was, height)) else {
-        // A rewrap invalidates the old space immediately. On release,
-        // let the board close that space along with the opening remark.
-        if entry.held.untracked() is Some(_) || ui::reduced_motion() { minimum.set(None) }
+        // Animate only space actually left under the last row and question.
+        // Otherwise resizing the board hides the expanded remark's height
+        // just when the scroll needs to choose its destination.
+        let extra = minimum.untracked().unwrap_or(0.0) - history.rows.height() - questions.placed_now().3
+        if entry.held.untracked() is Some(_) || extra <= 0.5 || ui::reduced_motion() { minimum.set(None) }
         else {
           view::transition(fn() {
             let _ = board.resizes()
@@ -586,15 +596,22 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
         return ()
       }
       minimum.set(Some(was))
-      guard height - was > 0.5 &&
-        scroll.at_foot_now() && scroll.most() > 0.0 && !scroll.in_hand() && scroll.glides_till() is None &&
-        entry.held.untracked() is Some(press) && press.top is None else { return () }
+      guard scroll.at_foot_now() && scroll.most() > 0.0 && !scroll.in_hand() && scroll.glides_till() is None &&
+        entry.held.untracked() is Some(press) else { return () }
+      if press.top is Some(top) {
+        // A reply arriving as a panel closes may briefly clip the
+        // saved position before the minimum takes effect.
+        if was - height > 0.5 && top > scroll.most() { scroll.put(top) }
+        return ()
+      }
+      if height - was <= 0.5 { return () }
       let top = (scroll.most() - (height - was)).max(0.0)
       press.top = Some(top)
       scroll.put(top)
-    }, at_start=false)
+    }
     centred(board, board_text_max, fn(col : view::View) { reserve(col); mount(col) })
     centred(board, board_text_max, fn(col : view::View) {
+      board.reacts(heights, fn(now) { adjust(col, now) }, at_start=false)
       live_questions(col, true, page, fn() { if stands() { "" } else { chat() } }, fn() { folded.get() || answered() })
     })
   })
