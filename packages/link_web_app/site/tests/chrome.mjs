@@ -214,7 +214,7 @@ export function wrongCorners() {
       // The end of a capsule is told half the height of its one line, and both
       // have to find room beside each other. Several lines leave it a side, and
       // a button without its words yet is lower.
-      const end = px(css.borderShape.match(/^shape\(from 0px ([\d.]+px)/)?.[1]);
+      const end = px(css.borderShape.match(/^shape\(from 0px (?:min\()?([\d.]+px)/)?.[1]);
       const side = height - 2 * end;
       const lines = (height - px(css.paddingTop) - px(css.paddingBottom)) / px(css.lineHeight);
       // Only contain puts what it fills on whole pixels.
@@ -301,14 +301,16 @@ async function page(t, serve, ui) {
     let corners = [];
     try {
       if (shared.isAlive()) {
-        const wrong = () => read(`(${wrongCorners})()`).catch(() => []);
+        const wrong = () => read(`(${wrongCorners})()`);
         corners = await wrong();
         // The thumb of the tabs follows the size of its words one frame later.
         if (corners.length) corners = await frame().then(wrong);
+      }
+    } finally {
+      if (shared.isAlive()) {
         await shared.send("Target.closeTarget", { targetId }).catch(() => {});
         await shared.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
       }
-    } finally {
       shared.removeSession(sessionId);
     }
     assert.deepEqual(errors, []);
