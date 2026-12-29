@@ -21,7 +21,7 @@ describe("Chrome", () => {
     for (const name of pages.sort((a, b) => later(a) - later(b))) await import(new URL(name, source));
   });
 
-  // Leave the real double tap its 500 ms window even on a busy runner.
+  // Limit concurrent snapshots while these pages run real view transitions.
   describe("Page transitions", { concurrency: 3 }, async () => {
     await import(new URL(transitions, source));
   });

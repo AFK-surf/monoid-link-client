@@ -156,9 +156,9 @@ test("double tapping Open chats does not open More, but a tap elsewhere still wo
     const { x, y, width, height } = document.getElementById("${id}").getBoundingClientRect();
     return { x: x + width / 2, y: y + height / 2 };
   })()`);
-  async function touch(hit) {
-    await cdp("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [hit] });
-    await cdp("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  async function touch(hit, timestamp) {
+    await cdp("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [hit], timestamp });
+    await cdp("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [], timestamp: timestamp + 0.04 });
   }
   for (const value of ["no-preference", "reduce"]) for (const repeat of [true, false]) {
     await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value }] });
@@ -168,12 +168,20 @@ test("double tapping Open chats does not open More, but a tap elsewhere still wo
     await tap("#list-brand");
     await read("document.activeViewTransition?.finished");
     const open = await point("site-chats");
-    await touch(open);
+    // Give the browser two taps 200 ms apart even if the snapshots take longer.
+    const first = Date.now() / 1000;
+    await touch(open, first);
     // Let this transition run at its natural speed.
     await read("document.activeViewTransition?.ready");
-    await touch(repeat ? open : await point("history"));
+    await touch(repeat ? open : await point("history"), first + 0.2);
     await frame();
     assert.deepEqual(await read(`[document.getElementById("site").hidden,
       document.getElementById("chat-dialog").open, document.getElementById("chat-list").open]`), [true, false, !repeat]);
+    if (repeat) {
+      // The button at the same spot must still work on a later tap.
+      await touch(open, first + 1);
+      await frame();
+      assert.equal(await read('document.getElementById("chat-dialog").open'), true);
+    }
   }
 });
