@@ -710,9 +710,9 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
         const first = "#rooms button:first-child";
         const top = () => read(`document.querySelector('${first}').getAttribute("aria-label")`);
         assert.equal(await top(), "Lin");
-        const reply = (name, time) => event({ t: "HydrateMessage", previous: -1, position: 100,
-          a: [{ channel_id: name, seq: "101", row: "0", note: { t: "Said", a: [] },
-            shown_body: name + " 101", author: name, mine: false, agent: false, sent_at_ms: time }] });
+        const reply = (name, time, seq = 101) => event({ t: "HydrateMessage", previous: -1, position: seq - 1,
+          a: [{ channel_id: name, seq: String(seq), row: "0", note: { t: "Said", a: [] },
+            shown_body: name + " " + seq, author: name, mine: false, agent: false, sent_at_ms: time }] });
         await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
         try {
           await tap(first, async () => {
@@ -731,13 +731,36 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
         const before = await commands("ChatUp");
         await read(`window.touch = (node, type) => node.dispatchEvent(new PointerEvent(type,
           { bubbles: true, isPrimary: true, pointerType: "touch" }));
-          const maya = document.querySelector('${first}');
-          touch(maya, "pointerdown"); touch(maya, "pointerup");`);
+          // Control the fallback without racing a real half-second on a busy runner.
+          const later = window.setTimeout, cancel = window.clearTimeout;
+          window.setTimeout = (fn, ms, ...args) => {
+            if (ms !== 500) return later(fn, ms, ...args);
+            window.afterDrag = fn;
+            return fn;
+          };
+          window.clearTimeout = id => {
+            if (id === window.afterDrag) window.afterDrag = null;
+            else cancel(id);
+          };
+          window.lift = () => {
+            const row = document.querySelector('${first}');
+            touch(row, "pointerdown"); touch(row, "pointerup");
+          };
+          lift();`);
         await reply("Lin", "700");
         assert.equal(await top(), "Maya");
         await run(`touch(document.querySelector('#rooms button[aria-label="Lin"]'), "click")`);
         assert.deepEqual(await commands("ChatUp"), before);
+        assert.equal(await read("window.afterDrag"), null);
         assert.equal(await top(), "Lin");
+
+        // A drag can end without a click. A pending reply must still appear.
+        await read("lift()");
+        await reply("Maya", "800", 102);
+        assert.equal(await top(), "Lin");
+        await run("afterDrag()");
+        assert.equal(await top(), "Maya");
+        assert.deepEqual(await commands("ChatUp"), before);
       }
     }
   });
