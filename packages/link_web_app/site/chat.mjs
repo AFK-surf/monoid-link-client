@@ -73,6 +73,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   const bar = trackClicks(byId("chat-bar"));
   // Another AI can take the departing one's place under a held finger.
   trackClicks(byId("chat-help"));
+  const rows = byId("rooms");
   const pane = byId("messages"), title = byId("chat-title"), sample = byId("sample");
   const agents = byId("chat-agents");
   const setup = byId("setup");
@@ -1170,9 +1171,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   function fillList() {
     setText(byId("profile").lastElementChild, state.name === w.me ? "" : state.name);
-    const rows = byId("rooms");
-    // Keep the row under a finger still until the native click finishes.
-    if (rows.matches(":active")) return;
+    // A phone can capture a touch without setting :active. Keep the
+    // order still through the click, even when another chat gets a reply.
+    if (rows.matches(":active") || rowClick || press?.holdsRow?.()) return;
     if (state.removed && rows.firstChild !== state.removed) rows.prepend(state.removed);
     const all = [...state.rooms.values()].filter(r => r.channel);
     const when = r => Number(r.unsent.findLast(m => !m.alone)?.at_ms || r.lastVisible?.sent_at_ms || 0) || Infinity;
@@ -1573,7 +1574,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       // or invitation, even if the request itself is still current.
       const slot = element("section");
       slot.id = "ring";
-      if (host === list) byId("rooms").before(slot);
+      if (host === list) rows.before(slot);
       else host.append(slot);
       const current = () => state.ring === ring && slot.isConnected && slot.parentNode === target();
       const review = () => {
@@ -2002,7 +2003,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     cancelCopy();
     composer.value = "";
     state.width = 0;
-    byId("rooms").replaceChildren();
+    rows.replaceChildren();
     setText(byId("profile").lastElementChild, "");
     setText(byId("dialog-title"), "");
     tell(removed ? "" : w.cleared);
@@ -2580,7 +2581,29 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     draw();
   };
   byId("history").onclick = backFromRoom;
-  byId("rooms").onpointerup = byId("rooms").onpointercancel = schedule;
+
+  let rowClick;
+  function releaseRows() {
+    clearTimeout(rowClick);
+    rowClick = null;
+    schedule();
+  }
+  // Release even a click that trackClicks stops after the list scrolls.
+  rows.addEventListener("click", () => { if (rowClick) releaseRows(); }, true);
+  trackClicks(rows);
+  rows.onpointerdown = ({ isPrimary, target, pointerId }) => {
+    if (isPrimary) press.holdsRow = () => target.hasPointerCapture(pointerId);
+  };
+  rows.onpointercancel = releaseRows;
+  rows.onpointerup = e => {
+    if (!e.isPrimary) return;
+    if (e.pointerType === "mouse") return releaseRows();
+    // A paint can fall between touchend and the native click. Fall back
+    // after a long press or drag that never sends a click.
+    clearTimeout(rowClick);
+    rowClick = setTimeout(releaseRows, 500);
+  };
+
   function newChat() { select(state.fresh); }
   byId("new-chat").onclick = byId("list-new").onclick = newChat;
   byId("app-me").onclick = byId("profile").onclick = () => profile();

@@ -537,7 +537,7 @@ test("the chat list previews AI tables without changing the message", async t =>
 });
 
 test("native chat: navigation and reading position", { timeout: 60000 }, async t => {
-  const { back, read, frame, tap, commands, visible, run, emit, say, mount, resume, newDraft } = await chat(t);
+  const { back, read, frame, tap, commands, visible, run, emit, event, say, mount, resume, newDraft, cdp } = await chat(t);
 
   for (const width of [390, 999]) {
     await t.test("pick one of two identical remarks by sequence at " + width, async () => {
@@ -703,6 +703,41 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
         await choose(name);
         const y = await at(label);
         assert(Math.abs(y - 40) <= 1, label + " at " + y + " on " + width + " via draft " + fresh);
+      }
+
+      if (width === 390) {
+        await tap("#history");
+        const first = "#rooms button:first-child";
+        const top = () => read(`document.querySelector('${first}').getAttribute("aria-label")`);
+        assert.equal(await top(), "Lin");
+        const reply = (name, time) => event({ t: "HydrateMessage", previous: -1, position: 100,
+          a: [{ channel_id: name, seq: "101", row: "0", note: { t: "Said", a: [] },
+            shown_body: name + " 101", author: name, mine: false, agent: false, sent_at_ms: time }] });
+        await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+        try {
+          await tap(first, async () => {
+            await reply("Maya", "600");
+            assert.equal(await top(), "Lin", "the new reply cannot move another chat under a finger");
+          }, null, true);
+        } finally {
+          await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
+        }
+        assert.deepEqual((await commands("ChatUp")).at(-1), ["Lin"]);
+        await tap("#history");
+        assert.equal(await top(), "Maya");
+
+        // A frame between release and click must not reorder the list.
+        // If scrolling still puts a different row under the tap, ignore it.
+        const before = await commands("ChatUp");
+        await read(`window.touch = (node, type) => node.dispatchEvent(new PointerEvent(type,
+          { bubbles: true, isPrimary: true, pointerType: "touch" }));
+          const maya = document.querySelector('${first}');
+          touch(maya, "pointerdown"); touch(maya, "pointerup");`);
+        await reply("Lin", "700");
+        assert.equal(await top(), "Maya");
+        await run(`touch(document.querySelector('#rooms button[aria-label="Lin"]'), "click")`);
+        assert.deepEqual(await commands("ChatUp"), before);
+        assert.equal(await top(), "Lin");
       }
     }
   });
