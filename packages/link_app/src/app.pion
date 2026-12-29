@@ -61,15 +61,15 @@ pub fn App::leave(self : App) -> Unit { let _ = self.heard.send(Heard::Leave) }
 /// `show` is told all that is to be seen, first of all whether what is kept here can be opened (`Ev::Opens`). Each time it is told
 /// all there is to say of what happened: the screens put it up at once, and are never drawn with half of it.
 ///
-/// `outside` is told what is to be said outside of the app, or not any more, and has done that as it returns. Whether the system
-/// lets it be there. That they were told of it is kept only then: nothing is lost, wherever the app ends.
+/// `outside` is told what is to be said outside of the app, or not any more, and has done that as it returns: with what came of it.
+/// That they were told of it is kept only then: nothing is lost, wherever the app ends.
 ///
 /// `over`: nothing is done any more, and the app may end. Whether all is kept that was to be, and nothing is left of what was to be
 /// wiped.
 ///
 /// `up`: of which chats something is up outside as this begins, that was put up before, each with its mark (`ChatNews.mark`).
 pub fn App::run(
-  self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, outside : (link_model::Outside) -> Bool,
+  self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, outside : (link_model::Outside) -> link_model::Went,
   over : (Bool) -> Unit, up~ : ImmArray[(String, String)] = [],
 ) -> End {
   if self.runs.fetch_add(1) != 0 { return End::RanBefore }
@@ -80,7 +80,7 @@ pub fn App::run(
 }
 
 fn App::runs_at(
-  self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, outside : (link_model::Outside) -> Bool,
+  self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, outside : (link_model::Outside) -> link_model::Went,
   over : (Bool) -> Unit, up : ImmArray[(String, String)],
 ) -> End {
   let place = match server_of(place.server) { Ok(server) => Place::{ ..place, server: server }; Err(why) => return End::NoPlace(why) }
@@ -94,7 +94,7 @@ fn App::runs_at(
     let jobs : Channel[StoreJob] = Channel::new(0)
     let _ = spawn(s, fn() -> Unit { keep_files(w, heard, dir, keys, jobs) })
     let core = Core::new(w, place, heard, jobs, show, outside, over)
-    for one in up { core.up.set(one.0, one.1) }
+    for one in up { core.there.was_there(one.0, one.1) }
     core.goes_on(s)
     core.ends()
     jobs.close()
@@ -150,10 +150,10 @@ struct Core {
   show : (ImmArray[link_model::Ev]) -> Unit
   /// What is to be seen, and was not shown yet.
   said : Array[link_model::Ev]
-  outside : (link_model::Outside) -> Bool
+  outside : (link_model::Outside) -> link_model::Went
   over : (Bool) -> Unit
-  /// Of which chats something is up outside, each with its mark: whatever was as this began, and what was put up since.
-  up : Map[String, String]
+  /// What is up outside: whatever was as this began, and what was put up since.
+  mut there : link_web_runtime::OutThere
   todo : Array[Todo]
   mut inputs : Array[Input]
   clocks : Clocks
@@ -223,10 +223,10 @@ let round_ms : Int64 = 1000L
 
 fn Core::new(
   w : World, place : Place, heard : Channel[Heard], jobs : Channel[StoreJob], show : (ImmArray[link_model::Ev]) -> Unit,
-  outside : (link_model::Outside) -> Bool, over : (Bool) -> Unit,
+  outside : (link_model::Outside) -> link_model::Went, over : (Bool) -> Unit,
 ) -> Core {
   Core::{
-    w: w, place: place, heard: heard, jobs: jobs, show: show, said: [], outside: outside, over: over, up: Map::new(), todo: [], inputs: [], clocks: Clocks::new(),
+    w: w, place: place, heard: heard, jobs: jobs, show: show, said: [], outside: outside, over: over, there: link_web_runtime::OutThere::new(), todo: [], inputs: [], clocks: Clocks::new(),
     keeper: Keeper::new(), working: 0, reading: false, asked_again: false, open_again: None, opens: link_model::Opens::Open, unread: None,
     wiping: false, unwiped: false, key_left: false, anew: false, looked_at: false, newer: Newer::new(),
     http: http_client::HttpClient::new(http_client::PoolConfig::{
@@ -422,17 +422,12 @@ fn Core::says_outside(self : Core, s : Scope, page : link_web_runtime::WebPage, 
     return ()
   }
   let from = ticks()
-  let (says, again) = page.outside(self.up, told_ms=by.ms)
+  let (says, again) = page.outside(self.there, told_ms=by.ms)
   self.outside_due = if again is Some(ms) { Some(from + ms) } else { None }
   for one in says {
     // (to find out what there is to say takes its time, and to say it, and what rings goes on for no longer than that)
-    let is_let = (self.outside)(match one { link_model::Outside::Rings(ms) => link_model::Outside::Rings((ms + from - ticks()).max(0L)); _ => one })
-    match one {
-      // (where the system does not let it be there, nothing of that chat is up any more)
-      link_model::Outside::News(news) => if is_let { self.up.set(news.chat.channel_id, news.mark) } else { self.up.remove(news.chat.channel_id) }
-      link_model::Outside::NoNews(cid) => self.up.remove(cid)
-      link_model::Outside::Rings(_) => ()
-    }
+    let went = (self.outside)(match one { link_model::Outside::Rings(ms) => link_model::Outside::Rings((ms + from - ticks()).max(0L)); _ => one })
+    self.there.was_said(one, went)
   }
   if says.length() > 0 { self.next_round = ticks() + round_ms }
   // (what came of that is to be kept)
@@ -441,8 +436,8 @@ fn Core::says_outside(self : Core, s : Scope, page : link_web_runtime::WebPage, 
 
 /// Nothing is said of any chat outside any more: they are gone. (No page may know of them: what could not be read is gone unread.)
 fn Core::says_no_news(self : Core) -> Unit {
-  for cid in self.up.keys() { let _ = (self.outside)(link_model::Outside::NoNews(cid)) }
-  self.up.clear()
+  for cid in self.there.chats() { let _ = (self.outside)(link_model::Outside::NoNews(cid)) }
+  self.there = link_web_runtime::OutThere::new()
 }
 
 /// The core is not told these any more.
