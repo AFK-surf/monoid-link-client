@@ -55,24 +55,24 @@ function openSite({ site, root, mobile, w, lang, actions, back, pair, privacy, p
   picture.inert = true;
   example.replaceChildren(transcript, picture);
   const window_ = mountMessages({ root: picture, lang, words: w, send() {}, copy: async () => false, unfold() {} });
-  let current = 0, told = [], revision = 0, timer, played = false;
+  let current = 0, told, working, revision = 0, timer, played = false;
   function add({ author, body, mine, agent }) {
     told.push({ channel_id: "example", seq: String(told.length + 1), row: "0", note: { t: "Said", a: [] },
       shown_body: body, author, mine, agent, sent_at_ms: String(Date.now()) });
   }
-  function show(working, from) {
+  function show(from) {
     window_.show({ id: "example" + current, messages: from ? told.slice(from) : told, revision, unsent: [], me: w.me, peer: w.peer, online: true, ended: false,
       phone: mobile.matches, split: root.clientWidth >= 1000, folded: false, inviting: false, hasAgents: true, status: null,
       working: working ? [{ link: working.mine ? mine : theirs, author: working.author }] : [] }, true);
   }
   // In a low window the earlier turns step back whole. None is cut in half under the bar.
-  function draw(working) {
+  function draw() {
     // At most five rows. Fit them in the same paint as the new example.
     // Always leave the last two turns. At larger font sizes let the page grow.
     root.style.removeProperty("--turns");
     let from = 0;
     for (;;) {
-      show(working, from);
+      show(from);
       const rows = example.querySelector(".msg-center .msg-scroll"), first = rows.querySelector(".msg-row");
       if (!first) return;
       const clipped = rows.getBoundingClientRect().top - first.getBoundingClientRect().top -
@@ -91,7 +91,7 @@ function openSite({ site, root, mobile, w, lang, actions, back, pair, privacy, p
   function play(i = 0) {
     const turns = chats[current];
     clearTimeout(timer);
-    if (!i) { told = []; revision++; }
+    if (!i) { told = []; working = null; revision++; }
     if (still.matches || played) {
       for (const turn of turns.slice(i)) add(turn);
       draw();
@@ -100,8 +100,10 @@ function openSite({ site, root, mobile, w, lang, actions, back, pair, privacy, p
     }
     if (i === turns.length) { played = true; draw(); return; }
     const turn = turns[i];
-    draw(turn.agent && turn);
+    working = turn.agent && turn;
+    draw();
     timer = setTimeout(() => {
+      working = null;
       add(turn);
       draw();
       timer = setTimeout(() => play(i + 1), turn.agent ? 240 : 640);
@@ -118,7 +120,9 @@ function openSite({ site, root, mobile, w, lang, actions, back, pair, privacy, p
   const seen = new ResizeObserver(() => {
     if (root.hidden || !root.classList.contains("front")) return;
     header.mark();
-    if (!told.length) return;
+    // On startup the header can already be on screen. Fit the first turn
+    // once, after the controls have their final sizes.
+    if (!told) return play();
     revision++;
     draw();
   });
@@ -161,21 +165,27 @@ function openSite({ site, root, mobile, w, lang, actions, back, pair, privacy, p
       // On a short screen the visitor may already have scrolled to the
       // editor while storage was opening. Revealing the header isn't a
       // navigation. Keep the point they aimed at under their finger.
-      if (!front || (!reserved && hero.hidden)) scroller.scrollTop = 0;
+      const reveal = hero.hidden;
+      if (!front || (!reserved && reveal)) scroller.scrollTop = 0;
       reserved = false;
       bar.hidden = hero.hidden = site.hidden = !front;
       if (front) {
-        header.mark();
         header.show();
-        play();
         // Measure the space left by the controls. The example itself
         // can grow during draw() to fit its last two messages.
         seen.observe(scroller);
         seen.observe(byId("use-tabs"));
         seen.observe(byId("chat-bar"));
         seen.observe(byId("chat-foot"));
+        // A transition from a chat captures the new page before resize
+        // observers run. Include the selected tab and the example in it.
+        if (reveal) {
+          header.mark();
+          play();
+        }
       } else {
         clearTimeout(timer);
+        working = null;
         seen.disconnect();
         window_.hide();
         played = true;
