@@ -472,6 +472,41 @@ test("the names of the example stand beside its controls until the text is large
   }
 });
 
+test("a short example drops the covered turns together but keeps one that just fits", async t => {
+  const { cdp, mount, run, read, tap } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
+  await mount({ home: true, width: 900 });
+  // Scroll offsets round to a pixel. With two fractional rows above it,
+  // the third text starts at .75px, and at 1px once it is the first.
+  await run(`
+    const css = new CSSStyleSheet();
+    css.replaceSync('#example .msg-center .msg-scroll { flex: 0 0 285px }' +
+      '#example .msg-center .msg-row { box-sizing: border-box; height: 100px }' +
+      '#example .msg-center :is([data-seq="1"], [data-seq="2"]) { height: 99.875px }');
+    document.adoptedStyleSheets = [css];
+    window.port = css.cssRules[0].style;
+    window.secondWasFirst = false;
+    new MutationObserver(changes => {
+      if (changes.some(({ target }) => target.matches('.msg-first[data-seq="2"]'))) secondWasFirst = true;
+    }).observe(document.getElementById("example"), { subtree: true, attributeFilter: ["class"] });
+    chat.empty();
+    chat.ready();
+  `);
+  const turns = () => read('[...document.querySelectorAll("#example .msg-center .msg-row")].map(r => r.dataset.seq)');
+  assert.deepEqual(await turns(), ["3", "4", "5"]);
+  assert.equal(await read("secondWasFirst"), false);
+  // A time label after a long pause can disappear when the previous turn
+  // goes away. Give the third row that extra height until it comes first.
+  await run(`document.adoptedStyleSheets[0].insertRule(
+    '#example .msg-center [data-seq="3"]:not(.msg-first) { height: 130px }');`);
+  await tap("#use-tabs button:nth-child(2)");
+  assert.deepEqual(await turns(), ["3", "4", "5"]);
+  // One pixel less leaves no clearance above the third name.
+  await run(`port.flexBasis = "284px"`);
+  await tap("#use-tabs button:first-child");
+  assert.deepEqual(await turns(), ["4", "5"]);
+});
+
 test("the last two turns can grow the example without leaving space on a later visit", async t => {
   const { cdp, mount, read, run, frame } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });

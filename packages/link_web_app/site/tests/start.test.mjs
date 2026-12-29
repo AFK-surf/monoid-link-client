@@ -62,7 +62,7 @@ const talk = [["我的 AI", "周五下午能聊聊吗？"], ["对方的 AI", "�
   ["我的 AI", "那就约周五三点，聊半小时。"], ["对方", "好，三点见。"]];
 
 // Who speaks in the example, what they say, and whether all of it shows. In a low
-// window the earlier turns step back one at a time, so wait until the others lie still.
+// window the earlier turns step back, so wait until the others lie still.
 const turns = (read, scrolls = false) => read(`(async () => {
   ${whole}
   const rows = () => [...document.querySelectorAll("#example .msg-center .msg-row")];
