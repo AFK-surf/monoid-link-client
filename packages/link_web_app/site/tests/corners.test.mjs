@@ -1,36 +1,9 @@
-// A corner eases into the sides beside it. A plain one is only right on a
-// circle or a capsule, which have no straight side to ease into.
+// The corners of what the other tests come by only in passing. Each of them
+// looks at those it leaves on the screen, too (wrongCorners).
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chat, myAI, theirAI } from "./chat-harness.mjs";
-import { waitFor } from "./chrome.mjs";
-
-function wrongCorners() {
-  const px = Number.parseFloat, wrong = [];
-  for (const el of document.querySelectorAll("body *")) {
-    if (!el.checkVisibility({ visibilityProperty: true })) continue;
-    for (const part of [null, "::before", "::after"]) {
-      const css = getComputedStyle(el, part);
-      if (part && /^(none|normal)$/.test(css.content)) continue;
-      const shown = css.backgroundColor !== "rgba(0, 0, 0, 0)" || css.boxShadow !== "none" ||
-        css.borderTopWidth !== "0px" || el.matches("img, button, a, input");
-      const width = part ? px(css.width) : el.offsetWidth, height = part ? px(css.height) : el.offsetHeight;
-      const corners = ["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map(at => [
-        css[`border${at}Radius`], css[`corner${at}Shape`]]).filter(([radius]) => px(radius));
-      if (!shown || !width || !height || !corners.length) continue;
-      const [radius, shape] = corners[0];
-      const drawn = radius.endsWith("%") ? px(radius) / 100 * Math.min(width, height) : px(radius);
-      // A sheet at the edge of the screen has corners at its top alone.
-      const room = Math.min(width, corners.length < 3 ? 2 * height : height) / 2;
-      // A smooth one is a quarter longer than the whole number it is given.
-      const right = shape === "superellipse(1.5)" ? drawn <= room && Number.isInteger(drawn * .8)
-        // A bubble between one line and two eases as far as its height allows.
-        : drawn * 1.25 > room || el.matches(".msg-surface") && shape === "superellipse(1.115)";
-      if (!right) wrong.push(`${el.localName}#${el.id}.${el.className}${part ?? ""} ${width}x${height}: ${radius} ${shape}`);
-    }
-  }
-  return wrong;
-}
+import { waitFor, wrongCorners } from "./chrome.mjs";
 
 for (const width of [1280, 390]) test("every corner is smooth at " + width, { timeout: 60000 }, async t => {
   const { cdp, mount, resume, run, read, emit, event, tap, type, frame, visible } = await chat(t);

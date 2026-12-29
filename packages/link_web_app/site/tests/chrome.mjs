@@ -192,6 +192,43 @@ export function waitFor(read, selector) {
   })`);
 }
 
+// A corner eases into the sides beside it, and the ends of a capsule into its
+// long edges. Only a circle is plain: it has no side to ease into.
+export function wrongCorners() {
+  const px = Number.parseFloat, wrong = [];
+  for (const el of document.querySelectorAll("body *")) {
+    if (!el.checkVisibility({ visibilityProperty: true })) continue;
+    for (const part of [null, "::before", "::after"]) {
+      const css = getComputedStyle(el, part);
+      if (part && /^(none|normal)$/.test(css.content)) continue;
+      const shown = css.backgroundColor !== "rgba(0, 0, 0, 0)" || css.boxShadow !== "none" ||
+        css.borderTopWidth !== "0px" || el.matches("img, button, a, input");
+      const width = part ? px(css.width) : el.offsetWidth, height = part ? px(css.height) : el.offsetHeight;
+      const corners = ["TopLeft", "TopRight", "BottomRight", "BottomLeft"].map(at => [
+        css[`border${at}Radius`], css[`corner${at}Shape`]]).filter(([radius]) => px(radius));
+      if (!shown || !width || !height || !corners.length) continue;
+      const [radius, shape] = corners[0];
+      const drawn = radius.endsWith("%") ? px(radius) / 100 * Math.min(width, height) : px(radius);
+      // A sheet at the edge of the screen has corners at its top alone.
+      const room = Math.min(width, corners.length < 3 ? 2 * height : height) / 2;
+      // The end of a capsule is told half the height of its one line, and both
+      // have to find room beside each other. Several lines leave it a side, and
+      // a button without its words yet is lower.
+      const end = px(css.borderShape.match(/^shape\(from 0px ([\d.]+px)/)?.[1]);
+      const side = height - 2 * end;
+      const lines = (height - px(css.paddingTop) - px(css.paddingBottom)) / px(css.lineHeight);
+      // Only contain puts what it fills on whole pixels.
+      const right = end ? (css.contain !== "none" || css.backgroundColor === "rgba(0, 0, 0, 0)") && width >= 2 * end &&
+          (Math.abs(side) <= 1 || (side > 0 ? lines > 1.9 : !el.textContent.trim()))
+        // A smooth one is a quarter longer than the whole number it is given.
+        : shape === "superellipse(1.5)" ? drawn <= room && Number.isInteger(drawn * .8)
+          : Math.abs(width - height) <= 1 && drawn >= room;
+      if (!right) wrong.push(`${el.localName}#${el.id}.${el.className}${part ?? ""} ${width}x${height}: ${radius} ${shape} ${end} ${css.contain}`);
+    }
+  }
+  return wrong;
+}
+
 // Boot and storage tests can update the page independently of the test driver.
 export function browser(t, serve) {
   return page(t, serve, false);
@@ -261,8 +298,13 @@ async function page(t, serve, ui) {
   shared.addSession(sessionId, { errors, events });
   const cdp = (method, params = {}) => shared.send(method, params, sessionId);
   t.after(async () => {
+    let corners = [];
     try {
       if (shared.isAlive()) {
+        const wrong = () => read(`(${wrongCorners})()`).catch(() => []);
+        corners = await wrong();
+        // The thumb of the tabs follows the size of its words one frame later.
+        if (corners.length) corners = await frame().then(wrong);
         await shared.send("Target.closeTarget", { targetId }).catch(() => {});
         await shared.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
       }
@@ -270,6 +312,7 @@ async function page(t, serve, ui) {
       shared.removeSession(sessionId);
     }
     assert.deepEqual(errors, []);
+    assert.deepEqual(corners, []);
   });
   await Promise.all([cdp("Runtime.enable"), cdp("Page.enable")]);
   // Match Linux Chrome's generic fixed-width font in Headless Shell.

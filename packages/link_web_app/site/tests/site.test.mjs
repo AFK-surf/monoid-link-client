@@ -75,7 +75,7 @@ test("each control of the site has room for a finger", async t => {
   await cdp("Network.setUserAgentOverride", { userAgent: android, platform: "Linux armv8l" });
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
-  for (const width of [320, 390]) {
+  for (const width of [390, 320]) {
     await mount({ home: true, width, lang: "en", assets });
     await run("chat.empty(); chat.ready()");
     const [count, small] = await read(`(() => {
@@ -94,6 +94,15 @@ test("each control of the site has room for a finger", async t => {
     assert(count >= 15, String(count));
     assert.deepEqual(small, [], String(width));
   }
+  // The icon stands alone in the narrow bar. A press beside it, above or below, is still its own.
+  const [name, ...rows] = await read(`(() => {
+    const mark = document.getElementById("mark"), { x, y, width, height } = mark.getBoundingClientRect();
+    const reached = from => Array.from({ length: width }, (_, at) => document.elementFromPoint(x + at + .5, y + from))
+      .filter(node => mark.contains(node)).length;
+    return [mark.innerText, ...[.5, 1.5, 2.5, height / 2, height - 2.5, height - 1.5, height - .5].map(reached)];
+  })()`);
+  assert.equal(name, "");
+  assert(Math.min(...rows) >= 16, rows.join(" "));
 });
 
 test("back from the site to the same words, reading position and draft, even with a new arrival", async t => {
