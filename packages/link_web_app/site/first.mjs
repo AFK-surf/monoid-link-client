@@ -33,9 +33,11 @@ function controls(copy, w, download) {
   let current, change;
   function mark() {
     const tab = tabs[current];
+    // Measure before moving the indicator. The tabs inherit both properties.
+    const left = tab.offsetLeft, width = tab.offsetWidth;
     list.classList.toggle("wrap", tabs[0].offsetTop !== tabs.at(-1).offsetTop);
-    list.style.setProperty("--from", tab.offsetLeft + "px");
-    list.style.setProperty("--wide", tab.offsetWidth + "px");
+    list.style.setProperty("--from", left + "px");
+    list.style.setProperty("--wide", width + "px");
   }
   function pick(i, focus) {
     if (current != null) list.classList.add("picked");

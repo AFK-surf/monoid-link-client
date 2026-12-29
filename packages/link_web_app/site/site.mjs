@@ -75,15 +75,21 @@ function openSite({ site, root, mobile, w, lang, actions, back, pair, privacy, p
       show(working, from);
       const rows = example.querySelector(".msg-center .msg-scroll"), first = rows.querySelector(".msg-row");
       if (!first) return;
-      const clipped = rows.getBoundingClientRect().top - first.getBoundingClientRect().top -
-        parseFloat(getComputedStyle(first).paddingTop);
+      const top = rows.getBoundingClientRect().top;
+      const clipped = top - first.getBoundingClientRect().top - parseFloat(getComputedStyle(first).paddingTop);
       // At double size the author’s glyphs can extend a pixel above the line box.
       if (clipped <= -1) return;
       if (told.length - from <= 2) {
         root.style.setProperty("--turns", Math.ceil(rows.scrollHeight) + "px");
         return;
       }
+      // Skip whole turns above the window. Measure a partly visible one again
+      // when it comes first. Its time label may disappear and scroll offsets round.
       from++;
+      for (let row = first.nextElementSibling; row && from < told.length - 2; row = row.nextElementSibling) {
+        if (row.getBoundingClientRect().bottom >= top) break;
+        from++;
+      }
       revision++;
     }
   }
