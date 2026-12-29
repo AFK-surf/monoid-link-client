@@ -97,7 +97,7 @@ test("a line around a capsule is whole and thin at every size", { timeout: 60000
     css.replaceSync(\`body > :not(main) { display: none; }
       main { position: fixed; inset: 0; background: black; }
       main i { position: absolute; container: line / size; }
-      main i::before { content: ""; position: absolute; inset: 0; border-shape: --capsule(50cqh); contain: layout style;
+      main i::before { content: ""; position: absolute; inset: 0; --cap-radius: 50cqh; border-shape: var(--capsule); contain: layout style;
         box-shadow: inset 0 0 0 2px red, 0 0 0 2px lime; outline: 2px solid blue; outline-offset: 3px; }\`);
     document.adoptedStyleSheets = [css];
     const main = document.createElement("main");
