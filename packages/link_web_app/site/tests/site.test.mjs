@@ -222,7 +222,10 @@ test("an action below the fold expands that card, using the original press to co
       const transition = document.startViewTransition.bind(document);
       window.sources = [];
       document.startViewTransition = draw => {
-        sources.push(document.querySelector("article.expand button")?.id);
+        // Only the pressed card can own the transition name in the old view.
+        const card = document.querySelector("article.expand");
+        sources.push([card.querySelector("button").id, getComputedStyle(card).viewTransitionName,
+          getComputedStyle(document.getElementById("app")).viewTransitionName]);
         return window.turn = transition(draw);
       };`);
     await type("keep for later");
@@ -232,8 +235,9 @@ test("an action below the fold expands that card, using the original press to co
     assert.equal(first, "");
     await made("new", req);
     await read("window.turn?.finished.then(() => true)");
-    assert.deepEqual(await read("[sources, activeCopy, copied, editor.value]"),
-      [reduced ? [] : [target.slice(1)], true, [ai ? "instructions" : "link"], "keep for later"]);
+    assert.deepEqual(await read(`[sources, getComputedStyle(document.getElementById("app")).viewTransitionName,
+      activeCopy, copied, editor.value]`),
+      [reduced ? [] : [[target.slice(1), "app", "none"]], "app", true, [ai ? "instructions" : "link"], "keep for later"]);
     assert(!await visible("#site"));
     assert(await visible("#ime"));
     assert.equal((await commands("StartChatLinkOnly")).length, 1);
