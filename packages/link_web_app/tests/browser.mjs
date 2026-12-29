@@ -8,13 +8,21 @@ import { useHeadlessShell } from "../site/tests/chrome.mjs";
 if (process.env.LINK_UI_CHROME) useHeadlessShell(process.env.LINK_UI_CHROME);
 
 const source = new URL("../site/tests/", import.meta.url);
-// Overlap waits for paints. Each top-level test keeps its own context and
-// server, and the steps in a conversation still run in order.
-describe("Chrome", { concurrency: 9 }, async () => {
+describe("Chrome", () => {
   const tests = readdirSync(source).filter(name => name.endsWith(".test.mjs")).sort();
-  if (!tests.length) throw new Error("No browser tests found");
-  // Keep the long conversations and real-time double taps away from the
-  // initial load of the built pages and the native test suite.
-  const later = name => name.startsWith("chat-") || name === "site-transition.test.mjs";
-  for (const name of tests.sort((a, b) => later(a) - later(b))) await import(new URL(name, source));
+  const transitions = "site-transition.test.mjs";
+  const pages = tests.filter(name => name !== transitions);
+  if (!pages.length) throw new Error("No browser tests found");
+
+  // Overlap paint waits in separate contexts. Run long conversations later,
+  // once the built pages have had time to load. Their own steps stay serial.
+  describe("Source pages", { concurrency: 8 }, async () => {
+    const later = name => name.startsWith("chat-");
+    for (const name of pages.sort((a, b) => later(a) - later(b))) await import(new URL(name, source));
+  });
+
+  // Leave the real double tap its 500 ms window even on a busy runner.
+  describe("Page transitions", { concurrency: 3 }, async () => {
+    await import(new URL(transitions, source));
+  });
 });
