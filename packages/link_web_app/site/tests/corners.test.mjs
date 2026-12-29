@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chat, myAI, theirAI } from "./chat-harness.mjs";
-import { waitFor, wrongCorners } from "./chrome.mjs";
+import { uiBrowser, waitFor, wrongCorners } from "./chrome.mjs";
 
 for (const width of [1280, 390]) test("every corner is smooth at " + width, { timeout: 60000 }, async t => {
   const { cdp, mount, resume, run, read, emit, event, tap, type, frame, visible } = await chat(t);
@@ -70,4 +70,52 @@ for (const width of [1280, 390]) test("every corner is smooth at " + width, { ti
   await emit("Pair", "Ask", "003 456", true);
   await waitFor(read, ".pair-answers");
   await check("the same digits");
+});
+
+// A page cannot see its own pixels, but a picture of them.
+async function pixels({ cdp, read }, clip, expression) {
+  const { data } = await cdp("Page.captureScreenshot", { clip: { ...clip, scale: 1 } });
+  return read(`(async () => {
+    const png = Uint8Array.from(atob("${data}"), c => c.charCodeAt());
+    const image = await createImageBitmap(new Blob([png]));
+    const canvas = new OffscreenCanvas(image.width, image.height).getContext("2d");
+    canvas.drawImage(image, 0, 0);
+    const { width, height } = image, { data } = canvas.getImageData(0, 0, width, height);
+    return ${expression};
+  })()`);
+}
+
+test("a line around a capsule is whole and thin at every size", { timeout: 60000 }, async t => {
+  const page = await uiBrowser(t), clip = { x: 0, y: 0, width: 1280, height: 2000 };
+  await page.open(1280);
+  await page.cdp("Emulation.setDeviceMetricsOverride", { ...clip, mobile: false, deviceScaleFactor: 1 });
+  // One line in letters of any size, and what is hardly wider than its two ends.
+  const boxes = Array.from({ length: 160 }, (_, i) => [100, 28 + i * 13 / 64])
+    .concat([32, 44, 49.1875].flatMap(high => Array.from({ length: 27 }, (_, i) => [high * 1.36 + i / 16, high])));
+  await page.read(`(() => {
+    const css = new CSSStyleSheet();
+    css.replaceSync(\`body > :not(main) { display: none; }
+      main { position: fixed; inset: 0; background: black; }
+      main i { position: absolute; container: line / size; }
+      main i::before { content: ""; position: absolute; inset: 0; border-shape: --capsule(50cqh); contain: layout style;
+        box-shadow: inset 0 0 0 2px red, 0 0 0 2px lime; outline: 2px solid blue; outline-offset: 3px; }\`);
+    document.adoptedStyleSheets = [css];
+    const main = document.createElement("main");
+    main.append(...${JSON.stringify(boxes)}.map(([width, height], i) => Object.assign(document.createElement("i"), {
+      style: \`width: \${width}px; height: \${height}px; left: \${i % 10 * 120 + 8}px; top: \${Math.floor(i / 10) * 80 + 8}px\` })));
+    document.body.append(main);
+  })()`);
+  await page.frame();
+  // How much of each color there is around each box.
+  const painted = await pixels(page, clip, `${JSON.stringify(boxes)}.map((_, i) => {
+    const sum = [0, 0, 0], left = i % 10 * 120, top = Math.floor(i / 10) * 80;
+    for (let y = top; y < top + 80; y++) for (let x = left; x < left + 120; x++)
+      for (const c of [0, 1, 2]) sum[c] += data[(y * width + x) * 4 + c] / 255;
+    return sum;
+  })`);
+  const wrong = boxes.flatMap(([wide, high], i) => [-1, 1, 4].flatMap((out, c) => {
+    const want = 2 * (2 * (wide - high) + Math.PI * (high + 2 * out)), got = painted[i][c];
+    return Math.abs(got / want - 1) < .2 ? [] : [`${wide}x${high} ${["inside", "outside", "ring"][c]}: ${got.toFixed()} of ${want.toFixed()}`];
+  }));
+  assert.deepEqual(wrong, []);
 });

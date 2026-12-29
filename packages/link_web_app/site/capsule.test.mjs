@@ -8,7 +8,7 @@ test("a bubble of one line has the curve of every other capsule", () => {
     const [, body] = readFileSync(new URL(name, import.meta.url), "utf8").match(shape);
     return Array.from(body.replace(/vline.*/, "").matchAll(size), ([, n = 1]) => (n / whole).toFixed(4));
   };
-  const all = curve("chat.css", /result: shape\((.*?)close/s, /(?:(-?[\d.]+)\*)?var\(--r\)/g, 1);
+  const all = curve("chat.css", /result: shape\((.*?)close/s, /(?:(-?[\d.]+)\*)?var\(--[xy]\)/g, 1);
   assert(all.length);
   assert.deepEqual(curve("messages.css", /border-shape: shape\((.*?)close/s, /(-?[\d.]+)cqh/g, 50), all);
 });
