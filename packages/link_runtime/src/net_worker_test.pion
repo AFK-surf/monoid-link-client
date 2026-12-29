@@ -6462,6 +6462,9 @@ test "embedded startup monoid_sub check (offline same/diff/logout/legacy) and si
     ("monoid_sub", json::Json::str("sub_lin_1")),
   ]))
   let _ = save_active_account_native(w, root_401, url_401, uid, d_401)
+  let lookup_hits = AtomicInt::new(0)
+  let sent_expired = AtomicInt::new(0)
+  let channel_hits = AtomicInt::new(0)
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       while true {
@@ -6470,6 +6473,11 @@ test "embedded startup monoid_sub check (offline same/diff/logout/legacy) and si
         let raw = mock_http_read_full(w, cfd)
         let (_m, target, _b) = mock_http_req_target(raw)
         if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if target == "/api/v1/users/lookup?handle=maya" {
+          let _ = lookup_hits.fetch_add(1)
+          if raw.contains("tok-expired-401") { sent_expired.store(1) }
+        }
+        if target == "/api/v1/channels" { let _ = channel_hits.fetch_add(1) }
         mock_http_reply(w, cfd, 401, "{\"code\":\"unauthorized\"}")
         tcp_close(w, cfd)
       }
@@ -6493,26 +6501,64 @@ test "embedded startup monoid_sub check (offline same/diff/logout/legacy) and si
       app_version: None,
     }
     let (worker, handle) = start_link_plugin_runtime(w, s, host_401, root_401, url_401, "", default_server_url=url_401, keys=KeyStore::InFiles)
-    sleep_ms(w, 120)
-    let _ = worker.send(link_ui::Cmd::RefreshAll)
-    sleep_ms(w, 120)
-    let mut challenges = 0
-    let _ = worker.drain(fn(ev : link_ui::Ev) -> Unit {
+    let challenges : Array[Int] = []
+    let mut replies = 0
+    let mut clear_failed = link_ui::Notice::Nothing
+    let receive = fn(ev : link_ui::Ev) -> Unit {
       match ev {
-        link_ui::Ev::MonoidIdentityChallenge(_, _, _) => challenges = challenges + 1
+        link_ui::Ev::MonoidIdentityChallenge(id, _, _) => challenges.push(id)
+        link_ui::Ev::HydrateLookupResult(_) => replies = replies + 1
+        link_ui::Ev::ClearChatsFailed(why) => clear_failed = why
         _ => ()
       }
-    })
-    debug_assert(challenges == 1, "expired session 401 triggers exactly ONE silent re-exchange, got " + challenges.to_string())
+    }
+    drain_account_events(w, worker, fn() { challenges.length() > 0 }, receive)
+    let before = handle.current_account_gen()
+    let still_waiting = fn() -> Unit {
+      debug_assert(challenges.length() == 1, "expired session 401 triggers exactly ONE silent re-exchange")
+      debug_assert(handle.active_challenge_req_id.load() == challenges[0] && handle.active_challenge_gen.load() == before, "the same challenge is pending")
+      handle.ws_cfg_box.with_lock(fn(q : (String, String, String, Int)) -> Unit {
+        debug_assert(q.0 == url_401 && q.1 == "" && q.2 == d_401 && q.3 == before, "waiting with the account directory but no session")
+      })
+    }
+    still_waiting()
+    let lookup = fn(name : String) -> Unit {
+      let prior = replies
+      if !worker.send(link_ui::Cmd::LookupHandle(name)) { panic("lookup was not queued") }
+      drain_account_events(w, worker, fn() { replies > prior }, receive)
+      debug_assert(replies == prior + 1, "the lookup was answered")
+      // The reply can precede the end of the command.
+      handle.pkce_commit_probe().with_cmd_exec_lock(fn() -> Unit { () })
+    }
+    if !worker.send(link_ui::Cmd::RefreshAll) { panic("refresh was not queued") }
+    lookup("")
+    let after = handle.current_account_gen()
+    debug_assert(after == before, "empty lookup changed the account")
+    still_waiting()
+    lookup("maya")
+    debug_assert(lookup_hits.load() == 1, "the nonempty lookup reached the relay")
+    debug_assert(sent_expired.load() == 0, "lookup sent the expired session from disk")
+    debug_assert(handle.current_account_gen() == before, "nonempty lookup changed the account")
+    still_waiting()
+    // Clearing has its own dispatch path. It must neither reuse the saved token nor skip leaving the chats.
+    if !worker.send(link_ui::Cmd::ClearLocalChats(false, false)) { panic("clear was not queued") }
+    drain_account_events(w, worker, fn() { clear_failed != link_ui::Notice::Nothing }, receive)
+    debug_assert(clear_failed == link_ui::Notice::ClearChatsNotListed(link_ui::Why::SignInAgain), "clearing needs a live session")
+    debug_assert(channel_hits.load() == 0, "no request to list chats with an expired session")
+    still_waiting()
     handle.shutdown()
+    // A caller with only the directory can still load the saved session.
+    let saved = handle_cmd_native_step(w, RelayConfig::{ base_url: url_401, session_token: "", home_dir: d_401, root_home_dir: root_401 },
+      link_ui::Cmd::LookupHandle(""), fn(_ev : link_ui::Ev) -> Unit { () })
+    debug_assert(saved.session_token == "tok-expired-401", "the expired session is still on disk")
     let qfd = tcp_connect(w, "127.0.0.1", port_401)
     let _ = tcp_write(w, qfd, "GET /quit HTTP/1.1\r\nHost: x\r\n\r\n")
     let _ = tcp_read(w, qfd, 1024)
     tcp_close(w, qfd)
   })
   tcp_close(w, lfd_401)
-  let _ = fs::remove_dir(w, root)
-  let _ = fs::remove_dir(w, root_401)
+  let _ = fs::remove_all(w, root)
+  let _ = fs::remove_all(w, root_401)
 }
 
 test "deterministic TOCTOU barrier blocks stale WS and background events after switch" (w : World) {
