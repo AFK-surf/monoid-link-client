@@ -1,10 +1,11 @@
 // The first roster is visible but its Done is still outstanding. The
 // second roster owns the display when an independent connection fails.
+import "link_core"
 import "link_model" as model
 import "ui"
 import "view"
 
-fn short_hold_after_loss(ev : model::Ev, why : model::ComputerStop, runtime~ : Bool = false) -> Unit {
+fn short_hold_after_loss(ev : model::Ev, why : model::ComputerStop, runtime~ : Bool = false, queued~ : Int = 0) -> Unit {
   let p = computer_test_page()
   let (g, once, life) = p.reviewed_redraw(true)
   p.redraw_rooms(true)
@@ -34,7 +35,15 @@ fn short_hold_after_loss(ev : model::Ev, why : model::ComputerStop, runtime~ : B
   debug_assert(once.cancelled.load() == 0 && p.titles.length() == titles && p.redraw_dot() && composing(),
     "B still holds both rooms, the draft and the in-flight operation")
 
-  if runtime {
+  if queued != 0 {
+    // B's first channel is already ahead of Stopped. Both grants have
+    // been revoked, but the desktop has not seen the disconnect yet.
+    life.cancelled.store(queued)
+    once.cancelled.store(queued)
+    debug_assert(!life.active(p.now.v, clock_monotonic_us()) && !once.active(p.now.v, clock_monotonic_us()),
+      "neither permit survives the slot")
+    (p.tell)(.HydrateChannel(p.snap.onboarding.channels[0]))
+  } else if runtime {
     // The slot clears both permits before it emits Stopped. The UI must
     // still close the local terminal, without echoing Stop to the slot.
     life.cancelled.store(1)
@@ -43,7 +52,7 @@ fn short_hold_after_loss(ev : model::Ev, why : model::ComputerStop, runtime~ : B
   } else { (p.tell)(ev) }
   p.t.frame(ms=0.0)
   let closed = fn() -> Bool {
-    if !runtime { return p.redraw_closed(g, once, life, 5) }
+    if !runtime && queued == 0 { return p.redraw_closed(g, once, life, 5) }
     p.sent.length() == 4 && p.local.length() == 3 && p.local[2] is .TerminalStop(n) && n == g &&
       life.cancelled.load() == 1 && once.cancelled.load() == 1
   }
@@ -52,7 +61,8 @@ fn short_hold_after_loss(ev : model::Ev, why : model::ComputerStop, runtime~ : B
   debug_assert(p.t.all(view::Role::Status, label=computer_stopped(why)).length() == 1,
     "the stop notice does not wait for the roster")
   p.t.run_for(64.0)
-  if runtime { (p.tell)(ev) } // neither a later loss nor A's Done can restart the short timer
+  if queued != 0 { (p.tell)(.Computer(.Stopped(g, why))) }
+  if runtime || queued != 0 { (p.tell)(ev) } // neither a later loss nor A's Done can restart the short timer
   (p.tell)(.ServerSyncDone(true, .Nothing)) // A
   p.t.run_for(20.0)
   let title = p.titles.length() == titles && p.titles[titles - 1] == "May"
@@ -68,9 +78,14 @@ fn short_hold_after_loss(ev : model::Ev, why : model::ComputerStop, runtime~ : B
   }
   // 285 ms is past the original deadline but before a timer started at 80 ms.
   p.t.run_for(185.0)
-  let on_time = p.titles[p.titles.length() - 1] == "monoid.link"
+  let partial = fn() -> Bool {
+    let fields = p.t.all(view::Role::TextField, label=say_message())
+    p.titles[p.titles.length() - 1] == "Maya" && p.redraw_dot() && fields.length() == 1 &&
+      fields[0].id == first.id && fields[0].focused && fields[0].value == "a你b" && !ui::window_composing()
+  }
+  let on_time = if queued != 0 { partial() } else { p.titles[p.titles.length() - 1] == "monoid.link" }
   p.t.run_for(65.0)
-  let released = p.titles[p.titles.length() - 1] == "monoid.link" && !p.button(desk_history())
+  let released = if queued != 0 { partial() } else { p.titles[p.titles.length() - 1] == "monoid.link" && !p.button(desk_history()) }
   (p.tell)(.WsConnectionState(true))
   (p.tell)(.ConnectionStateChanged(.Online))
   p.redraw_rooms(false) // B, including the same sequence 900
@@ -167,4 +182,426 @@ test "the fifteen second terminal roster deadline releases the empty page withou
     p.titles[p.titles.length() - 1] == "monoid.link" && !p.button(desk_history()),
     "the timer releases the page when it stops the terminal")
   p.end()
+}
+
+test "a channel ahead of the socket stop keeps the draft and releases the old title on time" {
+  short_hold_after_loss(.WsConnectionState(false), .Offline, queued=2)
+}
+
+test "a channel ahead of the failed runtime stop keeps the draft and releases the old title on time" {
+  short_hold_after_loss(.ServerSyncDone(false, .Nothing), .Failed, queued=3)
+}
+
+test "withdrawal, a departed or replaced member and switching rooms release the display on the next frame" {
+  let base = computer_sample()
+  let ch = base.onboarding.channels[0]
+  let gone = model::ChatPerson::{ ..ch.people[1], here: false }
+  let other = model::ChatPerson::{ ..ch.people[1], user_id: "other" }
+  let changes : Array[model::Ev] = [
+    .LinkDisconnected(ch.channel_id, base.links[1].link_id),
+    .ChatPeople(ch.channel_id, [ch.people[0], gone].to_imm()),
+    .ChatPeople(ch.channel_id, [ch.people[0], other].to_imm()),
+    .SelectChannel(base.onboarding.channels[1].channel_id),
+  ]
+  for change in changes {
+    let p = computer_test_page(snap=base)
+    let (g, once, life) = p.reviewed_redraw(false)
+    // An explicit member change must win even with a pending loss.
+    let mark = if change is .ChatPeople(_, _) { 2 } else { 1 }
+    life.cancelled.store(mark)
+    once.cancelled.store(mark)
+    (p.tell)(change)
+    p.t.frame(ms=0.0)
+    p.t.frame(ms=16.0)
+    p.refresh_stopped(g, life, once)
+    debug_assert(p.titles[p.titles.length() - 1] == "monoid.link" && !p.button(desk_history()),
+      "explicit withdrawal gets no connection grace")
+    if change is .ChatPeople(_, _) {
+      debug_assert(p.t.all(view::Role::Status, label=computer_stopped(.RosterChanged)).length() == 1, "membership wins")
+    }
+    p.end()
+  }
+}
+
+test "a marked first TerminalReady retires both permits before Stopped without opening a terminal" {
+  for offline in [true, false] {
+    let p = computer_test_page()
+    let g = p.share()
+    p.redraw_message()
+    p.review_line(g, "first", "approved")
+    p.press(terminal_run())
+    p.reload_terminal()
+    let once = p.permit()
+    let life = p.permit()
+    let why : model::ComputerStop = if offline { .Offline } else { .Failed }
+    if offline { life.cancelled.store(2) } else { once.cancelled.store(3) }
+    (p.tell)(.Computer(.TerminalReady(g - 1, "first", once, life)))
+    (p.tell)(.Computer(.TerminalReady(g, "other", once, life)))
+    p.t.frame()
+    debug_assert(p.sent.length() == 2 && p.sent[1] is .Allow(n, "first") && n == g && p.local.length() == 0 &&
+      p.button(terminal_stop()) && p.redraw_dot() && life.cancelled.load() == (if offline { 2 } else { 0 }) &&
+      once.cancelled.load() == (if offline { 0 } else { 3 }), "no consumption by a stale Ready")
+    (p.tell)(.Computer(.TerminalReady(g, "first", once, life)))
+    p.t.frame(ms=0.0)
+    debug_assert(life.cancelled.load() == 1 && once.cancelled.load() == 1 && !p.button(terminal_stop()) &&
+      p.sent.length() == 2 && p.local.length() == 0, "no echo or local start or stop before Stopped")
+    p.t.run_for(100.0)
+    debug_assert(p.t.all(view::Role::Status, label=computer_stopped(why)).length() == 1 &&
+      p.titles[p.titles.length() - 1] == "Maya" && p.redraw_dot(), "the first Ready carries the reason")
+    (p.tell)(.Computer(.Stopped(g, why)))
+    p.t.run_for(185.0)
+    debug_assert(p.titles[p.titles.length() - 1] == "monoid.link" && !p.button(desk_history()) &&
+      p.sent.length() == 2 && p.local.length() == 0, "the later stop cannot extend the hold")
+    p.end()
+  }
+}
+
+test "an expired request takes precedence over a marked lifetime at Ready and during refill" {
+  for ready in [true, false] {
+    let p = computer_test_page()
+    let g = p.share()
+    let life = p.permit()
+    let once = model::ComputerPermit::{ ..p.permit(), expires_at_ms: p.now.v + 30000L }
+    if ready {
+      p.launched(g, life)
+      p.reload_terminal()
+      p.ev(.Asked(g, "wait", .Terminal(.Screen)))
+      debug_assert(p.sent.length() == 4 && p.sent[3] is .Allow(n, "wait") && n == g, "waiting for Ready")
+    } else { p.awaiting_sync(g, life, once) }
+    life.cancelled.store(3)
+    p.now.v = once.expires_at_ms
+    if ready { (p.tell)(.Computer(.TerminalReady(g, "wait", once, life))) }
+    else { (p.tell)(.HydrateClock(p.now.v)) }
+    p.t.frame(ms=0.0)
+    p.t.frame(ms=16.0)
+    p.refresh_stopped(g, life, once)
+    debug_assert(p.t.all(view::Role::Status, label=computer_stopped(.Expired)).length() == 1 &&
+      p.titles[p.titles.length() - 1] == "monoid.link", "no grace or loss notice at expiry")
+    p.end()
+  }
+}
+
+// The page sent Finish, but neither of the two runtime events has arrived.
+fn queued_last_screen(ended : Bool) -> (ComputerTest, Int, model::ComputerPermit, model::ComputerPermit) {
+  let p = computer_test_page()
+  let g = p.share()
+  let life = p.permit()
+  let once = p.permit()
+  p.review_line(g, "closing", "结束")
+  p.press(terminal_run())
+  p.ev(.TerminalReady(g, "closing", once, life))
+  p.press(terminal_details())
+  (p.answer)(.Terminal(g, "closing", "one screen", ended, true))
+  if !ended { (p.answer)(.TerminalView(g, "local final", true, false)) }
+  p.t.run_for(240.0)
+  debug_assert(p.sent.length() == 3 && p.sent[2] is .Finish(n, "closing", .Terminal("one screen", flag, true)) &&
+    n == g && flag == ended && p.local.length() == 1 && p.button(terminal_stop()) &&
+    once.cancelled.load() == 0 && life.cancelled.load() == 0, "only the original result is in flight")
+  ts_must(p.t, terminal_ending(), true, "the local terminal has ended")
+  (p, g, once, life)
+}
+
+test "a queued unchanged roster cannot displace the final terminal receipt after both grants retire" {
+  let (p, g, once, life) = queued_last_screen(true)
+  let ch = p.snap.onboarding.channels[0]
+  once.cancelled.store(1)
+  life.cancelled.store(1)
+  (p.tell)(.ChatPeople(ch.channel_id, ch.people))
+  p.t.frame()
+  debug_assert(p.sent.length() == 3 && p.local.length() == 1 && p.button(terminal_stop()) &&
+    !life.active(p.now.v, clock_monotonic_us()) && !once.active(p.now.v, clock_monotonic_us()) &&
+    !ts_shows(p.t, computer_stopped(.RosterChanged)), "no early teardown or restoration of access")
+  (p.tell)(.Computer(.Finished(g - 1, "closing", .Terminal("", true, true))))
+  (p.tell)(.Computer(.Finished(g, "other", .Terminal("", true, true))))
+  (p.tell)(.Computer(.Finished(g, "closing", .Terminal("", false, true))))
+  (p.tell)(.Computer(.Finished(g, "closing", .Terminal("", true, false))))
+  (p.tell)(.Computer(.Finished(g, "closing", .Terminal("not an ack", true, true))))
+  (p.tell)(.Computer(.Asked(g, "new", .Terminal(.Line("new input")))))
+  (p.tell)(.Computer(.TerminalReady(g, "new", p.permit(), p.permit())))
+  p.t.run_for(240.0)
+  debug_assert(p.sent.length() == 3 && p.local.length() == 1 && p.no_terminal_review() &&
+    p.button(terminal_stop()) && !p.button(computer_connect()) &&
+    p.t.get(view::Role::Button, label=terminal_interrupt()).disabled &&
+    once.cancelled.load() == 1 && life.cancelled.load() == 1, "still retired, only the exact receipt can close it")
+  p.ev(.Finished(g, "closing", .Terminal("", true, true)))
+  debug_assert(p.sent.length() == 4 && p.sent[3] is .Stop(n) && n == g && p.local.length() == 2 &&
+    p.local[1] is .TerminalStop(id) && id == g && ts_shows(p.t, terminal_ended()), "only the matching receipt closes it")
+  p.ev(.Stopped(g, .ByMe))
+  debug_assert(p.sent.length() == 4 && p.local.length() == 2 && !p.button(terminal_stop()) &&
+    ts_shows(p.t, terminal_ended()) && !ts_shows(p.t, computer_stopped(.RosterChanged)), "the later stop is inert")
+  p.end()
+}
+
+test "an ended view never masks a changed owner, expiry, connection loss or a nonfinal receipt" {
+  for cause in ["owner", "expiry", "offline", "failure", "view", "unknown"] {
+    let (p, g, once, life) = queued_last_screen(cause != "view")
+    let ch = p.snap.onboarding.channels[0]
+    let other = model::ChatPerson::{ ..ch.people[1], user_id: "other" }
+    let people = if cause == "owner" { [ch.people[0], other].to_imm() } else { ch.people }
+    let lost = cause == "offline" || cause == "failure"
+    let why : model::ComputerStop = match cause {
+      "offline" => .Offline
+      "failure" => .Failed
+      "expiry" => .Expired
+      _ => .RosterChanged
+    }
+    if cause == "expiry" { p.now.v = life.expires_at_ms }
+    once.cancelled.store(1)
+    life.cancelled.store(match cause { "offline" => 2; "failure" => 3; "unknown" => 4; _ => 1 })
+    (p.tell)(.ChatPeople(ch.channel_id, people))
+    p.t.frame()
+    p.t.frame()
+    debug_assert(p.local.length() == 2 && p.local[1] is .TerminalStop(id) && id == g &&
+      (if lost { p.sent.length() == 3 } else { p.sent.length() == 4 && p.sent[3] is .Stop(n) && n == g }) &&
+      !p.button(terminal_stop()) && p.t.all(view::Role::Status, label=computer_stopped(why)).length() == 1 &&
+      !ts_shows(p.t, terminal_ended()), "no wait for a final receipt after " + cause)
+    p.end()
+  }
+}
+
+// The runtime has sent Finished and retired the lifetime. The same people
+// were already in the queue, and neither roster has delivered Done yet.
+fn retired_answer_during_redraw(failed : Bool, expire : Bool) -> Unit {
+  let p = computer_test_page()
+  let (g, once, life) = p.reviewed_redraw(true)
+  p.redraw_rooms(true)
+  p.t.run_for(350.0)
+  let titles = p.titles.length()
+  let field = fn() -> ui::SemNode { p.t.get(view::Role::TextField, label=say_message()) }
+  p.t.click(view::Role::TextField, label=say_message())
+  p.t.run_for(300.0)
+  p.t.type_text("ab")
+  p.t.key(3)
+  p.t.frame()
+  let first = field()
+  debug_assert(first.focused && first.value == "ab" && p.titles[titles - 1] == "May", "draft before the next reload")
+  p.t.compose("ni")
+  p.t.frame()
+  let half = field().value
+  let sessions = p.t.ime_field_sessions().length()
+  let kept = fn() -> Bool {
+    let fields = p.t.all(view::Role::TextField, label=say_message())
+    if fields.length() != 1 { return false }
+    let f = fields[0]
+    f.id == first.id && f.focused && f.value == half && ui::window_composing() &&
+      p.t.ime_field_sessions().length() == sessions && p.redraw_dot() && p.titles.length() == titles
+  }
+  p.reload_terminal()
+  p.t.frame()
+  if failed { (p.answer)(.Failed(g, "next")) }
+  else { (p.answer)(.Terminal(g, "next", "last screen", true, true)) }
+  p.t.frame()
+  let result = if failed {
+    p.sent.length() == 5 && p.sent[4] is .Finish(n, "next", .Failed) && n == g &&
+      p.local.length() == 3 && p.local[2] is .TerminalStop(id) && id == g
+  } else {
+    p.sent.length() == 5 && p.sent[4] is .Finish(n, "next", .Terminal("last screen", true, true)) &&
+      n == g && p.local.length() == 2
+  }
+  debug_assert(result && kept() && once.cancelled.load() == 0 && life.cancelled.load() == 0, "one local answer")
+  let ch = p.snap.onboarding.channels[0]
+  (p.tell)(.ChatPeople(ch.channel_id, ch.people))
+  once.cancelled.store(1)
+  life.cancelled.store(1)
+  let ack : link_core::ComputerReply = if failed { .Failed } else { .Terminal("", true, true) }
+  let wrong : link_core::ComputerReply = if failed { .Terminal("", true, true) } else { .Failed }
+  (p.tell)(.Computer(.Finished(g - 1, "next", ack)))
+  (p.tell)(.Computer(.Finished(g, "other", ack)))
+  (p.tell)(.Computer(.Finished(g, "next", wrong)))
+  (p.tell)(.Computer(.Asked(g, "late", .Terminal(.Line("late")))))
+  (p.tell)(.Computer(.TerminalReady(g, "late", p.permit(), p.permit())))
+  (p.answer)(.Terminal(g, "next", "too late", true, true))
+  p.t.run_for(300.0)
+  debug_assert(p.sent.length() == 5 && p.local.length() == (if failed { 3 } else { 2 }) &&
+    once.cancelled.load() == 1 && life.cancelled.load() == 1 && !p.button(computer_connect()) &&
+    p.no_terminal_review() && !ts_shows(p.t, "too late") && kept(), "no new work, replay or early release")
+  if expire {
+    p.now.v = life.expires_at_ms
+    (p.tell)(.HydrateClock(p.now.v))
+    p.t.frame()
+    p.t.frame()
+    debug_assert(p.redraw_closed(g, once, life, 6) && p.titles[p.titles.length() - 1] == "monoid.link",
+      "a deadline still closes the page before the receipt")
+    p.ev(.Finished(g, "next", ack))
+    debug_assert(p.redraw_closed(g, once, life, 6) && !ts_shows(p.t, terminal_ended()), "an expired answer stays closed")
+  } else {
+    (p.tell)(.Computer(.Finished(g, "next", ack)))
+    p.t.frame(ms=0.0)
+    debug_assert(p.redraw_closed(g, once, life, 6) && kept(), "exactly one local stop and one teardown")
+    p.t.run_for(80.0)
+    (p.tell)(.Computer(.Stopped(g, if failed { .Failed } else { .ByMe })))
+    (p.tell)(.ServerSyncDone(true, .Nothing))
+    p.t.run_for(120.0)
+    let notice = if failed { terminal_failed_notice() } else { terminal_ended() }
+    debug_assert(kept() && ts_shows(p.t, notice) && !ts_shows(p.t, computer_stopped(.RosterChanged)),
+      "the original notice and composition survive the short hold")
+    p.t.type_text("你")
+    p.t.frame(ms=0.0)
+    debug_assert(field().id == first.id && field().value == "a你b" && !ui::window_composing(), "same caret")
+    p.t.run_for(85.0)
+    debug_assert(p.redraw_closed(g, once, life, 6) && p.titles[p.titles.length() - 1] == "monoid.link",
+      "no second 250 ms timer from Stopped or Done")
+  }
+  p.end()
+}
+
+test "a failed terminal with a queued receipt keeps its error and composition without renewing authority" {
+  retired_answer_during_redraw(true, false)
+  retired_answer_during_redraw(true, true)
+}
+
+test "a final screen with a queued receipt keeps the composition only through the ordinary delay" {
+  retired_answer_during_redraw(false, false)
+  retired_answer_during_redraw(false, true)
+}
+
+test "an unavailable AI releases an incomplete roster immediately and cannot mask a real member change" {
+  for order in ["closed", "member", "split", "expired"] {
+    let changed = order == "member"
+    let p = computer_test_page()
+    let (g, once, life) = p.reviewed_redraw(true)
+    let ch = p.snap.onboarding.channels[0]
+    let other = model::ChatPerson::{ ..ch.people[1], user_id: "other" }
+    let people = if changed { [ch.people[0], other].to_imm() } else { ch.people }
+    life.cancelled.store(5)
+    // A real stop writes one cause. Also challenge the reader with a
+    // different second mark: it cannot replace the first or hide expiry.
+    once.cancelled.store(if order == "split" { 2 } else { 5 })
+    if order == "expired" { p.now.v = once.expires_at_ms }
+    (p.tell)(.ChatPeople(ch.channel_id, people))
+    p.t.frame(ms=0.0)
+    p.t.frame(ms=16.0)
+    let why : model::ComputerStop = if changed { .RosterChanged } else if order == "expired" { .Expired } else { .Unavailable }
+    let sent = if changed || order == "expired" { 5 } else { 4 }
+    debug_assert(p.titles[p.titles.length() - 1] == "monoid.link" && p.local.length() == 3 &&
+      p.local[2] is .TerminalStop(n) && n == g && p.sent.length() == sent &&
+      p.t.all(view::Role::Status, label=computer_stopped(why)).length() == 1, "release with the first real reason")
+    p.ev(.Stopped(g, .Unavailable))
+    debug_assert(p.sent.length() == sent && p.local.length() == 3 && !p.button(terminal_stop()), "one teardown")
+    p.end()
+  }
+}
+
+// A queued text grant can cross exactly the same roster update. Text
+// has no terminal lifetime, local terminal stop or extra display hold.
+test "a roster on either side of text Ready preserves the loss without reading or sending again" {
+  for stage in ["hydrate", "queued", "starting", "working", "preview"] {
+    let p = computer_test_page()
+    let g = p.start()
+    let ch = p.snap.onboarding.channels[0]
+    let file = "local review only".to_bytes()
+    let permit = p.permit()
+    p.t.picks_held([("one.txt", file, "/notes/one.txt")])
+    p.ask(g, "read", .ReadText)
+    p.press(computer_pick())
+    let hydrate = stage == "hydrate"
+    let offline = hydrate || stage == "queued" || stage == "preview"
+    let why : model::ComputerStop = if offline { .Offline } else { .Failed }
+    let deliveries = if hydrate || stage == "queued" || stage == "starting" { 0 } else { 1 }
+    if deliveries == 1 {
+      p.ev(.Ready(g, "read", permit))
+      debug_assert(p.local.length() == 1 && p.local[0] is .Read(n, "read", _, _) && n == g, "read once")
+      if stage == "preview" {
+        (p.answer)(.Read(g, "read", file.to_imm()))
+        p.t.run_for(500.0)
+        debug_assert(p.button(computer_send(false)), "awaiting the second decision")
+      }
+    }
+    if hydrate {
+      permit.cancelled.store(2)
+      (p.tell)(.Computer(.Ready(g - 1, "read", permit)))
+      (p.tell)(.Computer(.Ready(g, "other", permit)))
+      p.t.frame()
+      debug_assert(permit.cancelled.load() == 2 && p.button(computer_disconnect()) &&
+        p.sent.length() == 2 && p.local.length() == 0, "stale grants cannot stop the pending read")
+      let ob = p.snap.onboarding
+      (p.tell)(.Computer(.Ready(g, "read", permit)))
+      (p.tell)(.HydrateAccount(ob.account_email, ob.root_id_short, 0L, true, true))
+      p.t.frame(ms=0.0)
+      p.t.run_for(100.0)
+    } else {
+      if stage == "queued" { (p.tell)(.ChatPeople(ch.channel_id, ch.people)) }
+      if deliveries == 0 { (p.tell)(.Computer(.Ready(g, "read", permit))) }
+      if stage != "queued" { (p.tell)(.ChatPeople(ch.channel_id, ch.people)) }
+      permit.cancelled.store(if offline { 2 } else { 3 })
+      p.t.run_for(350.0)
+    }
+    debug_assert(p.sent.length() == 2 && p.sent[1] is .Allow(n, "read") && n == g &&
+      p.local.length() == deliveries && !p.button(computer_disconnect()) && !p.button(computer_send(false)) &&
+      p.t.all(view::Role::Status, label=computer_stopped(why)).length() == 1, "no echo or wrong reason at " + stage)
+    if deliveries == 1 { (p.answer)(.Read(g, "read", file.to_imm())) }
+    if hydrate {
+      (p.tell)(.Computer(.Stopped(g, why)))
+      p.t.run_for(185.0)
+      debug_assert(p.titles[p.titles.length() - 1] == "monoid.link", "no extra hold after the late stop")
+    } else { p.ev(.Stopped(g, why)) }
+    debug_assert(p.sent.length() == 2 && p.local.length() == deliveries && !ts_shows(p.t, file.to_string()) &&
+      !p.button(computer_send(false)), "no late preview or data")
+    p.end()
+  }
+}
+
+test "a marked text permit keeps each local result distinct across the queued roster and stop" {
+  for result in ["writing", "saved", "copied", "sent", "failed"] {
+    let p = computer_test_page()
+    let g = p.start()
+    let ch = p.snap.onboarding.channels[0]
+    let permit = p.permit()
+    let note = "for this decision"
+    if result == "copied" {
+      p.ask(g, "one", .CopyText(note))
+      p.press(computer_copy_once())
+    } else if result == "saved" || result == "writing" {
+      p.ask(g, "one", .SaveText("draft.txt", note))
+      p.save_path(.Picked("/notes/new.txt"))
+    } else {
+      p.t.picks_held([("one.txt", note.to_bytes(), "/notes/one.txt")])
+      p.ask(g, "one", .ReadText)
+      p.press(computer_pick())
+    }
+    p.ev(.Ready(g, "one", permit))
+    if result == "saved" { (p.answer)(.Saved(g, "one")) }
+    if result == "failed" { (p.answer)(.Failed(g, "one")) }
+    if result == "sent" {
+      (p.answer)(.Read(g, "one", note.to_bytes().to_imm()))
+      p.t.run_for(500.0)
+      p.press(computer_send(false))
+    }
+    p.t.run_for(100.0)
+    let sent = if result == "writing" { 2 } else { 3 }
+    let notice = match result {
+      "saved" => computer_saved_offline()
+      "writing" => computer_save_unknown()
+      "copied" => computer_copied_offline()
+      "sent" => computer_send_unknown()
+      _ => computer_read_failed()
+    }
+    debug_assert(p.sent.length() == sent, "one decision")
+    if sent == 3 {
+      guard p.sent[2] is .Finish(n, "one", actual) && n == g else { panic("wrong generation or id") }
+      debug_assert(match result {
+        "saved" => actual is .Saved
+        "copied" => actual is .Copied
+        "sent" => actual is .Text(text) && text == note
+        _ => actual is .Failed
+      }, "the exact result")
+    }
+    permit.cancelled.store(2)
+    (p.tell)(.ChatPeople(ch.channel_id, ch.people))
+    p.t.run_for(100.0)
+    debug_assert(p.sent.length() == sent && (if result == "writing" { ts_shows(p.t, notice) } else { p.button(computer_disconnect()) }),
+      "a write can still complete and an outstanding receipt waits for Stopped")
+    p.ev(.Stopped(g, .Offline))
+    ts_must(p.t, notice, true, "keep the exact result for " + result)
+    debug_assert(p.sent.length() == sent && p.local.length() == (if result == "copied" { 0 } else { 1 }) &&
+      p.t.clipboard_writes() == (if result == "copied" { 1 } else { 0 }) && !p.button(computer_disconnect()),
+      "no retry or echo")
+    if result == "writing" {
+      (p.answer)(.Saved(g, "one"))
+      p.t.run_for(320.0)
+      ts_must(p.t, computer_saved_here(), true, "acknowledge the late local publication")
+      debug_assert(p.sent.length() == 2 && p.local.length() == 1, "no late reply")
+    }
+    p.end()
+  }
 }

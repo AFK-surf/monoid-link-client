@@ -416,7 +416,7 @@ test "computer terminal: incidental sync preserves neither authority nor a backl
       pc_dirty(w, cfg, f, a.cid, take)
       pc_dirty(w, cfg, f, a.cid, take)
       match order {
-        "withdraw" | "closed" => debug_assert(events.length() == 2 && s.cancelled.load() == 1 && f.watch() is None, "stopped")
+        "withdraw" | "closed" => debug_assert(events.length() == 2 && s.cancelled.load() == (if order == "closed" { 5 } else { 1 }) && f.watch() is None, "stopped")
         "replace" => debug_assert(events.length() == 3 && s.cancelled.load() == 1, "no input follows a replacement")
         "busy" => debug_assert(events.length() == 3 && events[2] is .Finished(1, _, .Declined), "busy id cannot be reused")
         _ => debug_assert(events.length() == 1 && pc_session(f).point.seq == next.point.seq, "history never asks")
@@ -496,4 +496,134 @@ test "computer terminal: a refresh begun during a request returns after confirma
 test "computer terminal: a refresh begun during a request returns while sending" (w : World) {
   pc_refresh_over_reply(w, false, closed=true)
   pc_refresh_over_reply(w, false)
+}
+
+// Install a checked slot in memory. Exercise the actual Allow and stop
+// paths, observing both shared flags inside the emitter, before delivery.
+fn pc_stop_marks(w : World, why : link_ui::ComputerStop, mark : Int, receipt~ : Bool = false) -> Unit {
+  let events : Array[link_ui::ComputerEv] = []
+  let feed = pc_feed("room", events, fn(_ : link_ui::Ev) -> Unit { panic("unexpected event") })
+  let t = ComputerTarget::{ account: feed.account, generation: 1, channel: "room", agent: "agent", shell: Some("zsh") }
+  let empty = Bytes::new(0).to_imm()
+  let pin = ComputerPin::{ user: "owner", root: empty, device: "device", device_sign: empty, device_box: empty,
+    owner: empty, agent_sign: empty, agent_box: empty, head: empty, key_commit: empty, roster_seq: 1L, epoch: 1L }
+  let now = clock_now_ms(w)
+  let s = ComputerSession::{ target: t, pin, id: "session", issued: now, expires: now + 60000L,
+    until_us: clock_monotonic_us() + 60000000L, point: ComputerPoint::{ seq: 1L, hash: empty }, cancelled: AtomicInt::new(0) }
+  feed.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+    slot.last = 1
+    slot.target = Some(t)
+    slot.session = Some(s)
+    slot.pending = Some(ComputerPending::{ id: "one", action: .Terminal(.Line("")), step: .Checking, permit: None, sealed: "" })
+  })
+  debug_assert(feed.admit(w, s, .Allow(1, "one")) is Ok(_), "one admission")
+  guard events.length() == 1 && events[0] is .TerminalReady(1, "one", once, life) else { panic("missing permits") }
+  feed.stop(ComputerTarget::{ ..t, generation: 0 }, .Failed)
+  debug_assert(events.length() == 1 && life.active(now, clock_monotonic_us()) && once.active(now, clock_monotonic_us()),
+    "a previous generation cannot revoke either permit")
+  let f = feed.desk.feed(feed.account, fn(ev : link_ui::Ev) -> Unit {
+    if ev is .Computer(.Finished(1, "one", _)) {
+      debug_assert(receipt && once.cancelled.load() == 1 && life.cancelled.load() == 0, "request ends before its receipt")
+    }
+    if ev is .Computer(.Stopped(1, reason)) {
+      debug_assert(reason == why && life.cancelled.load() == mark && once.cancelled.load() == (if receipt { 1 } else { mark }) &&
+        !life.active(now, 0L) && !once.active(now, 0L), "both flags are final before Stopped")
+    }
+    (feed.emit)(ev)
+  })
+  if receipt {
+    // No offer and no dirty notice. Confirmation cannot open a reader.
+    f.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+      guard slot.pending is Some(p) && !slot.terminal_dirty else { panic("not waiting") }
+      slot.pending = Some(ComputerPending::{ ..p, step: .Sending })
+    })
+    let cfg = RelayConfig::{ base_url: "", session_token: "", home_dir: "", root_home_dir: "" }
+    let ack : link_core::ComputerReply = if why == .Failed { .Failed } else { .Terminal("", true, false) }
+    f.confirm(w, cfg, s, .Finish(1, "one", ack), s.point)
+    debug_assert(events.length() == 3 && events[1] is .Finished(1, "one", reply) &&
+      ((why == .Failed && reply is .Failed) || (why == .ByMe && reply is .Terminal("", true, false))),
+      "receipt before stop")
+  } else {
+    match why {
+      .Offline => f.desk.connection_input(.WsAuthRejected(f.account), f.emit)
+      .RosterChanged => f.leaving(.LeaveChat(t.channel))
+      _ => f.stop(t, why)
+    }
+    debug_assert(events.length() == 2, "one stop without a receipt")
+  }
+  debug_assert(events[events.length() - 1] is .Stopped(1, reason) && reason == why && s.cancelled.load() == mark,
+    "the stopped session shares the lifetime flag")
+}
+
+test "computer terminal: socket loss marks both queued permits offline before Stopped" (w : World) {
+  pc_stop_marks(w, .Offline, 2)
+}
+
+test "computer terminal: a failed slot marks both queued permits before Stopped" (w : World) {
+  pc_stop_marks(w, .Failed, 3)
+}
+
+test "computer terminal: leaving and final receipts retire only the grants they own" (w : World) {
+  pc_stop_marks(w, .RosterChanged, 1)
+  pc_stop_marks(w, .ByMe, 1)
+  pc_stop_marks(w, .ByMe, 1, receipt=true)
+  pc_stop_marks(w, .Failed, 1, receipt=true)
+}
+
+test "computer terminal: a signed close revokes the shared lifetime even after the first Ready was declined" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1180, lin, [maya])
+  let (lid, id) = (ao_uuid(1181), ao_uuid(1182))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  for declined in [false, true] {
+    let events : Array[link_ui::ComputerEv] = []
+    let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(r.cid, events, take)
+      pc_command(w, cfg, f, .ConnectTerminal(1, r.cid, lid, "zsh"))
+      let _ = pc_terminal(w, cfg, r, pc_session(f), lin, id, .Line("first"))
+      pc_dirty(w, cfg, f, r.cid, take)
+      let (once, life) = pc_terminal_ready(w, cfg, f, events, id)
+      if declined {
+        pc_command(w, cfg, f, .Finish(1, id, .Declined))
+        debug_assert(events.length() == 4 && events[3] is .Finished(1, _, .Declined) &&
+          once.cancelled.load() == 1 && life.active(0L, 0L), "only the request retired")
+      }
+      let s = pc_session(f)
+      let _ = pc_append(w, cfg, r, s, pc_body(w, s, lin, .Closed), zeros(32))
+      pc_dirty(w, cfg, f, r.cid, take)
+      debug_assert(events.length() == (if declined { 5 } else { 4 }) &&
+        events[events.length() - 1] is .Stopped(1, .Unavailable) && f.watch() is None &&
+        !life.active(0L, 0L) && !once.active(0L, 0L) && life.cancelled.load() == 5 &&
+        once.cancelled.load() == (if declined { 1 } else { 5 }), "Closed marks only grants that are still out")
+    }))
+    seen.sound()
+  }
+}
+
+test "computer text: loss marks a queued file grant before Stopped without reviving its reply" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1183, lin, [maya])
+  let (lid, id) = (ao_uuid(1184), ao_uuid(1185))
+  ao_admit(r, lin, lid, Some(lin.root), "Agent")
+  for why in [link_ui::ComputerStop::Offline, .Failed, .Unavailable] {
+    let events : Array[link_ui::ComputerEv] = []
+    let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+      let f = pc_feed(r.cid, events, take)
+      pc_command(w, cfg, f, .Connect(1, r.cid, lid))
+      pc_read_request(w, cfg, f, r, lin, id)
+      let permit = pc_ready(w, cfg, f, events, id)
+      let session = pc_session(f)
+      let mark = if why == .Offline { 2 } else if why == .Failed { 3 } else { 5 }
+      let deliver = fn(ev : link_ui::Ev) -> Unit {
+        debug_assert(ev is .Computer(.Stopped(1, reason)) && reason == why &&
+          permit.cancelled.load() == mark && session.cancelled.load() == mark && !permit.active(0L, 0L), "cause precedes delivery")
+        (f.emit)(ev)
+      }
+      if why == .Offline { f.desk.connection_input(.WsAuthRejected(f.account), deliver) }
+      else { f.desk.feed(f.account, deliver).stop(session.target, why) }
+      debug_assert(events.length() == 4 && f.watch() is None &&
+        f.route(w, .Finish(1, id, .Text("late"))) is None, "no late reply")
+    }))
+    seen.sound()
+  }
 }

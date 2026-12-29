@@ -438,8 +438,15 @@ fn ComputerSession::rebuilding_expiry(self : ComputerSession, cur : model::UiSna
   end
 }
 
+// A queued permit and Stopped report the same loss. Neither asks the
+// runtime to stop again. Only a broken connection gets the short hold.
+fn Computer::stopped(self : Computer, why : model::ComputerStop) -> Unit {
+  self.stop(reason=why, tell=false, display=if why == .Offline || why == .Failed { .ConnectionLoss } else { .Release })
+}
+
 /// Check live data, including changes not drawn yet. Deadlines can only shorten.
-fn Computer::live(self : Computer, generation : Int, complete~ : Bool = false) -> Option[ComputerSession] {
+fn Computer::live(self : Computer, generation : Int, complete~ : Bool = false,
+  incoming_life~ : Option[model::ComputerPermit] = None, incoming_permit~ : Option[model::ComputerPermit] = None) -> Option[ComputerSession] {
   guard self.root.alive() && self.session.untracked() is Some(s) && generation == s.generation else { return None }
   let cur = self.flow.page.told.v
   let now = self.now()
@@ -459,24 +466,38 @@ fn Computer::live(self : Computer, generation : Int, complete~ : Bool = false) -
     self.stop(reason=.RosterChanged)
     return None
   }
-  if s.terminal is Some(t) && t.life is Some(life) && !life.active(now, clock_monotonic_us()) {
-    self.stop(reason=if now >= life.expires_at_ms || clock_monotonic_us() >= life.until_us { .Expired } else { .RosterChanged })
+  // The queued Ready can share the lifetime already held by the desktop.
+  // Inspect all relevant permits before stop can overwrite either flag.
+  let life = match s.terminal { Some(t) => t.life; _ => None }
+  // Finished retires the request before the receipt reaches the page.
+  let one = match s.request { Some(r) if !(r.step is .Finishing(_)) => r.permit; _ => None }
+  let mut revoked : Option[model::ComputerStop] = None
+  for permit in [life, one, incoming_life, incoming_permit] {
+    if permit is Some(p) && p.revocation(now, clock_monotonic_us()) is Some(why) {
+      if why == .Expired { self.stop(reason=.Expired); return None }
+      if revoked is None { revoked = Some(why) }
+    }
+  }
+  // For a final receipt only the lifetime is checked. The slot queues
+  // Finished before retiring it. Do not return a usable session, and
+  // leave the exact receipt and the earlier of the deadlines in charge.
+  let retiring = revoked == Some(model::ComputerStop::ByMe) && life is Some(_) &&
+    incoming_life is None && incoming_permit is None &&
+    s.terminal is Some(t) && s.request is Some(r) &&
+    ((t.phase == .Ended && r.step is .Finishing(.Terminal(true, _))) ||
+     (t.phase == .Failed && r.step == .Finishing(.Failed)))
+  if revoked is Some(why) && !retiring {
+    if why == .Offline || why == .Failed || why == .Unavailable { self.stopped(why) }
+    else { self.stop(reason=.RosterChanged) }
     return None
   }
-  // A queued read, a clipboard callback and the final review all share the
-  // same authorization. The runtime retires it when it reports Finished.
-  if s.request is Some(r) && r.permit is Some(p) && !(r.step is .Finishing(_)) &&
-     !p.active(now, clock_monotonic_us()) {
-    self.stop(reason=if now >= p.expires_at_ms || clock_monotonic_us() >= p.until_us { .Expired } else { .RosterChanged })
-    return None
-  }
-  if end < s.expires {
+  let current = if end < s.expires {
     let next = ComputerSession::{ ..s, expires: end }
     self.session.set(Some(next))
     self.schedule(next)
-    return Some(next)
-  }
-  Some(s)
+    next
+  } else { s }
+  if retiring { None } else { Some(current) }
 }
 
 /// Every asynchronous answer and every button is bound to the request *and*
@@ -539,7 +560,7 @@ fn Computer::hear(self : Computer, ev : model::ComputerEv) -> Unit {
     .RootlessRoster => { let _ = self.hold_terminal() }
     .Stopped(gen, why) => {
       if self.session.untracked() is Some(s) && s.generation == gen {
-        self.stop(reason=why, tell=false, display=if why == .Offline || why == .Failed { .ConnectionLoss } else { .Release })
+        self.stopped(why)
       }
     }
     .Connected(gen, expires) => {
@@ -560,7 +581,14 @@ fn Computer::hear(self : Computer, ev : model::ComputerEv) -> Unit {
     }
     .TerminalReady(gen, id, permit, life) => self.terminal_ready(gen, id, permit, life)
     .Ready(gen, id, permit) => {
-      guard self.pending(gen, id, .Checking) is Some((session, req)) && session.terminal is None else { return () }
+      guard self.session.untracked() is Some(waiting) && waiting.generation == gen && waiting.connected &&
+        waiting.terminal is None && waiting.request is Some(req) && req.id == id && req.step == .Checking &&
+        !(req.action is .Terminal(_)) else { return () }
+      // A refresh can empty the roster before the frame dispatches the file request.
+      guard self.live(gen, incoming_permit=Some(permit)) is Some(session) else {
+        permit.cancelled.store(1)
+        return ()
+      }
       self.begin(session, req, permit)
     }
     .Finished(gen, id, reply) => {
