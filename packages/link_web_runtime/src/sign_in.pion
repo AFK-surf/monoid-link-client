@@ -56,8 +56,10 @@ pub struct SignIn {
 /// A ring that nobody here has asked about yet.
 struct Rung {
   id : String
-  /// Which of those here it is for, by their user id.
-  user_id : String
+  /// Those here it came for, by their user ids. Each of them has a device of its own, which the server lets have what it brings
+  /// or not: they ask for that one after the other (`asks`), and it is the turn of this one.
+  to : Array[String]
+  mut turn : Int
   mut asked : Bool
   mut tries : Int
   /// It is over by now, while this device was at asking for what it brings: nothing is said of it any more.
@@ -67,6 +69,23 @@ struct Rung {
   /// When it came, and how long it went on from then.
   at_ms : Int64
   lasts_ms : Int64
+}
+
+/// Whoever asks for what it brings, of those it came for: the next who is still here. (`None`: it may come yet for somebody else
+/// who is.)
+fn Rung::asks(self : Rung, page : WebPage) -> Option[WebRuntime] {
+  while self.turn < self.to.length() {
+    if page.self_of_user(self.to[self.turn]) is Some(r) { return Some(r) }
+    self.goes_on()
+  }
+  None
+}
+
+/// Whoever asked for it is gone from here, or is not let have it: the next of them does.
+fn Rung::goes_on(self : Rung) -> Unit {
+  self.turn = self.turn + 1
+  self.asked = false
+  self.tries = 0
 }
 
 /// So long a ring goes on at most (`RING_MS` of the server).
@@ -541,15 +560,22 @@ fn went_in(page : WebPage, me : SignIn) -> Unit {
 // ---- Being rung at ----
 
 /// Another device of `r` rings, by what the server says (`said`): it does so each time a line comes up while that goes on. A
-/// later one stands in the place of the one before: that device shows another code by now.
+/// later one stands in the place of the one before: that device shows another code by now. (Of several, the server tells in any
+/// order, and the word of the one before may come when the later one is over.)
 fn is_rung(r : WebRuntime, said : json::Json) -> Unit {
   let page = r.page
   let id = said.get_str("ring_id").unwrap_or("")
-  if is_user_id(id) && !page.rang.contains(id) && !(page.rung is Some(g) && g.id == id) && said.get_str("kind") == Some(link_core::ring_kind_pair) {
-    ring_ends(page)
-    // (this device may hear of it long after it began)
-    let lasts_ms = if said.get("left_ms") is Some(_) { json_get_i64_any(said, "left_ms").max(0L).min(ring_lasts_ms) } else { ring_lasts_ms }
-    page.rung = Some(Rung::{ id, user_id: r.state.user_id, asked: false, tries: 0, over: false, said: false, at_ms: page.now(), lasts_ms })
+  if is_user_id(id) && !page.rang.contains(id) && said.get_str("kind") == Some(link_core::ring_kind_pair) {
+    let until_ms = json_get_i64_any(said, "until_ms")
+    if page.rung is Some(g) && g.id == id {
+      if !g.to.contains(r.state.user_id) { g.to.push(r.state.user_id) }
+    } else if until_ms >= page.rang_until_ms {
+      ring_ends(page)
+      page.rang_until_ms = until_ms
+      // (this device may hear of it long after it began)
+      let lasts_ms = if said.get("left_ms") is Some(_) { json_get_i64_any(said, "left_ms").max(0L).min(ring_lasts_ms) } else { ring_lasts_ms }
+      page.rung = Some(Rung::{ id, to: [r.state.user_id], turn: 0, asked: false, tries: 0, over: false, said: false, at_ms: page.now(), lasts_ms })
+    }
   }
   ring_due(page)
 }
@@ -570,11 +596,11 @@ fn ring_ends(page : WebPage) -> Unit {
 /// A device of theirs took what the ring `id` brings. If this one asked for it, that may be this one, and the answer is on its way
 /// or got lost: it goes on asking, and hears from the server who has it.
 fn ring_is_over(page : WebPage, id : String) -> Unit {
+  if !is_user_id(id) { return () }
+  // (the word of it may come before the ring does)
+  has_rung(page, id)
   if page.rung is Some(g) && g.id == id {
-    if g.asked || g.tries > 0 { g.over = true } else { ring_ends(page) }
-  } else if is_user_id(id) {
-    // (the word of it may come before the ring does)
-    has_rung(page, id)
+    if g.asked || g.tries > 0 { g.over = true } else { page.rung = None }
   }
 }
 
@@ -591,9 +617,12 @@ fn is_hushed(page : WebPage) -> Bool {
 
 /// Asks for what the ring brings, once nothing else is asked here. The first device of theirs that does gets it.
 fn take_ring(page : WebPage) -> Unit {
-  let g = match page.rung { Some(g) if !g.asked => g; _ => return () }
+  let g = match page.rung { Some(g) => g; None => return () }
   if page.store_corrupt || page.tab_locked || page.active_clear_in_flight || page.moving_in is Some(_) || !is_free_for(page, g.id) { return () }
-  match page.self_of_user(g.user_id) {
+  let by = g.asks(page)
+  if g.asked { return () }
+  match by {
+    None => ()
     Some(r) if !is_hushed(page) => {
       // (its digits go before the new ones are asked for, or a yes that was meant for these could be one to those. This is
       // begun anew by that: `told_pair`)
@@ -627,9 +656,15 @@ fn ring_says(page : WebPage, g : Rung, st : Int, resp : String) -> Unit {
     if g.tries <= asked_again_most { pair_of(page).after(1500L, fn() -> Unit { ring_due(page) }) }
     return ()
   }
+  if !parse_http_status_ok(st) && parse_error_code(resp) != "ring_over" {
+    // (that was said to one of them. That it is over is so for all)
+    g.goes_on()
+    return ring_due(page)
+  }
+  let by = g.asks(page)
   ring_ends(page)
   if !parse_http_status_ok(st) || !is_free_for(page, g.id) { return () }
-  match page.self_of_user(g.user_id) {
+  match by {
     Some(r) => match rung_with(r, g.id, resp) {
       Ok(secret) => {
         let p = pair_of(page)
