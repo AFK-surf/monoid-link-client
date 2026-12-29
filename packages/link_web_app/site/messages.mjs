@@ -156,6 +156,18 @@ class Lane {
     return true;
   }
 
+  // The keyboard can take half the window in a single frame. Keep the
+  // mounted rows at the end until paint can measure the new window.
+  // Leave any reader scroll (even one still awaiting its event) alone.
+  followResize() {
+    if (this.reading || this.spring || this.view.scrollTop !== this.top) return;
+    const h = this.view.clientHeight;
+    if (!h || this.extent - h <= this.top + .5) return;
+    this.view.scrollTop = this.extent - h;
+    this.top = this.view.scrollTop;
+    this.limit.scrollTop = this.top;
+  }
+
   remember() {
     const { scrollTop, clientHeight, scrollHeight } = this.view;
     // A translated arrival can extend scrollHeight past the laid-out rows.
@@ -295,6 +307,9 @@ class Lane {
       this.firstY = top + lead;
     } else this.firstY = null;
     this.before.style.height = lead + "px";
+    // The opening sentence must fit even before the next paint measures
+    // the space taken by a keyboard. Never cap a spacer for unmounted rows.
+    this.before.style.maxHeight = this.firstY == null ? "" : `max(0px, 100% - ${this.extent}px)`;
     this.after.style.height = this.extent - this.height(end) + "px";
     this.limit.style.setProperty("--extent", this.extent + "px");
     let top = position();
@@ -570,8 +585,10 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     function schedule(resized) {
       frame ??= requestAnimationFrame(paint);
       // ResizeObserver runs after animation callbacks, but before the frame
-      // is shown. Move the overlay with the already reflowed text now.
-      if (split && resized) alignLinks();
+      // is shown. Follow the end and move the links with the reflowed text.
+      if (!resized) return;
+      if (target == null && resized.some(entry => entry.target === main.view)) main.followResize();
+      if (split) alignLinks();
     }
 
     function alignLinks(paintSides = false) {

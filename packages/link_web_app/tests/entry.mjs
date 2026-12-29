@@ -840,6 +840,68 @@ test("a phone click without a pointer type goes straight to the full editor befo
   assert.equal(await read("document.activeElement.value"), "K");
 });
 
+test("Enter before the chat script arrives sends the edited draft once when ready", async t => {
+  const { open, read, type, key, mount, ready } = await holdHome(t);
+  await open(1280);
+  await read('window.editor = document.getElementById("ime"); editor.focus()');
+  await type("First");
+  await key("Enter", 13, 8);
+  await type("line");
+  assert.equal(await read("editor.value"), "First\nline");
+  await key("Enter", 13);
+  assert.equal(await read("editor.value"), "First\nline");
+  await type(" two");
+  await key("Enter", 13);
+  await mount();
+  assert.equal(await read("editor.value"), "First\nline two");
+  await type("!");
+  await ready();
+  assert.equal(await read("editor.value"), "");
+  assert.deepEqual(await read('[...document.querySelectorAll("#messages .msg-words")].map(e => e.innerText)'),
+    ["First\nline two!"]);
+});
+
+test("a phone can send with a paragraph break before the chat script arrives", async t => {
+  const { cdp, open, read, tap, type, mount, ready } = await holdHome(t);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await open(390, "/", 3);
+  await tap("#ime", undefined, undefined, true);
+  await type("First");
+  await read(`
+    window.editor = document.activeElement;
+    window.insert = inputType => editor.dispatchEvent(new InputEvent("beforeinput",
+      { bubbles: true, cancelable: true, inputType }));
+  `);
+  assert(await read('insert("insertLineBreak")'));
+  await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Unidentified", windowsVirtualKeyCode: 229 });
+  assert(!await read('insert("insertParagraph")'));
+  await type("!");
+  await mount();
+  assert.equal(await read("editor.value"), "First!");
+  await ready();
+  assert.equal(await read("editor.value"), "");
+  assert.equal(await read('document.querySelector("#messages .msg-words").innerText'), "First!");
+});
+
+test("Shift+Enter and confirming a word before mount leave the draft alone", async t => {
+  const { cdp, open, read, type, key, mount, ready } = await holdHome(t);
+  await open(1280);
+  await read('window.editor = document.getElementById("ime"); editor.focus()');
+  await key("Enter", 13);
+  assert.equal(await read("editor.value"), "");
+  await type("First");
+  await key("Enter", 13, 8);
+  await cdp("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+  await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", code: "Enter", key: "Enter", windowsVirtualKeyCode: 13 });
+  await read(`editor.dispatchEvent(new InputEvent("beforeinput",
+    { bubbles: true, cancelable: true, inputType: "insertParagraph" }))`);
+  await type("你");
+  await mount();
+  await ready();
+  assert.equal(await read("editor.value"), "First\n你");
+  assert.equal(await read('document.querySelector("#messages .msg-words")'), null);
+});
+
 test("pre-edit text begun before the script stays under the input method through the first chat", async t => {
   const { cdp, open, read, tap, type, mount, ready } = await holdHome(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
@@ -953,9 +1015,9 @@ for (const listed of [true, false]) {
   });
 }
 
-for (const mode of ["saved", "unreadable", "other tab", "cleared"]) {
+for (const mode of ["saved", "early Enter", "unreadable", "other tab", "cleared"]) {
   test("a chat database without a marker, " + mode + ", before and after the chat loads", async t => {
-    const { cdp, open, read, frame, mount, ready } = await holdHome(t);
+    const { cdp, open, read, frame, type, key, mount, ready } = await holdHome(t);
     await open(390, "/blank");
     const list = await read(`(async () => {
       const store = await import("/store.mjs");
@@ -995,12 +1057,21 @@ for (const mode of ["saved", "unreadable", "other tab", "cleared"]) {
     await open(390);
     if (mode === "cleared") assert(await read('document.querySelector("#hero h1").checkVisibility()'));
     else assert.deepEqual(await read("uncovered"), []);
+    if (mode === "early Enter") {
+      await read('window.editor = document.getElementById("ime"); editor.focus()');
+      await type("  keep my draft ");
+      await key("Enter", 13);
+    }
     await mount();
     if (mode === "unreadable") {
       await frame();
       assert(await read('document.getElementById("boot").classList.contains("store-err")'));
       assert.equal(await read('document.getElementById("app").classList.contains("reserve")'), false);
     } else await ready();
+    if (mode === "early Enter") {
+      assert.equal(await read("editor.value"), "  keep my draft ");
+      assert.equal(await read('document.querySelector("#messages .msg-words")'), null);
+    }
     if (mode !== "cleared") assert.deepEqual(await read("uncovered"), []);
   });
 }
