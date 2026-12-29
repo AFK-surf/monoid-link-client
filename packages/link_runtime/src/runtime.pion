@@ -146,6 +146,7 @@ struct CmdTask {
   gen : Int
   cmd : link_ui::Cmd
   switch_cfg : Option[RelayConfig]
+  // First page or automatic retry. A later page needs a reply of its own.
   auto_prep : Bool
   // A prompt can outlive a cancellation without the account changing.
   login_gen : Int
@@ -2079,8 +2080,10 @@ fn start_link_plugin_runtime_inner(
           ws_cfg_box.with_lock(fn(quad : (String, String, String, Int)) -> Unit {
             cur_tok = quad.1
           })
+          // Count the opening even if its command goes stale in the queue.
+          let first = pages_opened.fetch_add(1) == 0
           // Replay `identity_prep` immediately for reopened pages without waiting on `cmd_exec_mu`.
-          if embedded && cur_tok.length() > 0 && pages_opened.load() > 0 {
+          if embedded && cur_tok.length() > 0 && !first {
             gate.emit_mu.with_lock(fn(_u : Int) -> Unit {
               if gate.account_gen.load() != cur_gen {
                 return ()
@@ -2097,7 +2100,7 @@ fn start_link_plugin_runtime_inner(
             })
           }
           cmd_queue.update(fn(q : Array[CmdTask]) -> Array[CmdTask] {
-            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None, auto_prep: false, login_gen: login_cancel_gen.load(), preview_seq: 0 })
+            q.push(CmdTask::{ gen: cur_gen, cmd: cmd, switch_cfg: None, auto_prep: first, login_gen: login_cancel_gen.load(), preview_seq: 0 })
             q
           })
           let _ = cmd_wake.try_send(1)
@@ -2321,13 +2324,20 @@ fn start_link_plugin_runtime_inner(
           if cur_gen != task_gen {
             continue
           }
-          let reopened = pages_opened.fetch_add(1) > 0
           if embedded && cur_tok.length() > 0 {
-            if reopened {
+            if !task.auto_prep {
               tell_reopened_page_native(world, rctx, cur_gen, emit)
             }
             let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::MonoidLoginState(false, link_ui::Notice::Nothing), emit)
             continue
+          }
+          // Boot may have asked the host for this page already. Let the
+          // refresh finish publishing that request before checking for it.
+          // A later page needs its own reply, as does an explicit retry.
+          if embedded && task.auto_prep {
+            let mut asked = false
+            cmd_exec_mu.with_lock(fn(_u : Int) -> Unit { asked = rctx.waiting_for_host(cur_gen) })
+            if asked { continue }
           }
           issue_challenge(cur_gen, task.login_gen)
           continue
