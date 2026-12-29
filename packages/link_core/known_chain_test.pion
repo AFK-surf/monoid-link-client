@@ -1,0 +1,61 @@
+///| What a client holds a person's key chain against before it takes it: how far it has seen that chain, and what a signed list says of it.
+
+let kc_now : Int64 = 1797866000000L
+
+///| Another device on the chain, put there by `by`.
+fn kc_adds(s : PersonChainState, by : (String, Bytes), id : String, tag : Int) -> (PersonKeyChainEntry, PersonChainState, Bytes) {
+  let at = kc_now + (s.head_seq + 1L) * 1000L
+  let (d, sk, _, _) = make_device(id, "D", Platform::Web, HwPresence::None, tag, at)
+  let e = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: s.head_seq + 1L, prev_hash: s.head_hash, kind: PersonEntryKind::DeviceAdd, device: Some(d), revoked_device_id: None,
+    pk_recovery: None, pk_backup_box: None, signer_kind: SignerKind::Device, signer_id: by.0, created_at_ms: at, sig: Bytes::new(0),
+  }, by.1), "sign add")
+  (e, must_core(apply_person_entry(s, e), "apply add"), sk)
+}
+
+test "a key chain is taken only if it goes on from what was seen of it" {
+  let id = fn(n : Int) -> String { "33333333-3333-4333-8333-33333333334" + n.to_string() }
+  let bk = must_core(derive_backup_keys(tseed(1)), "backup keys")
+  let (d0, sk0, _, _) = make_device(id(0), "D", Platform::Web, HwPresence::None, 10, kc_now)
+  let g = must_core(sign_person_entry(PersonKeyChainEntry::{
+    seq: 0L, prev_hash: zero_32(), kind: PersonEntryKind::Genesis, device: Some(d0), revoked_device_id: None,
+    pk_recovery: Some(bk.pk_recovery), pk_backup_box: Some(bk.pk_backup_box),
+    signer_kind: SignerKind::Device, signer_id: d0.device_id, created_at_ms: kc_now, sig: Bytes::new(0),
+  }, sk0), "sign genesis")
+  let s0 = must_core(init_person_chain(g), "s0")
+  let (e1, s1, _) = kc_adds(s0, (id(0), sk0), id(1), 20)
+  let (e2, s2, _) = kc_adds(s1, (id(0), sk0), id(2), 30)
+  // The same person, as somebody tells it who took the first entry and went on in another way. Every signature is good.
+  let (o1, t1, _) = kc_adds(s0, (id(0), sk0), id(3), 40)
+  let (o2, t2, _) = kc_adds(t1, (id(0), sk0), id(4), 50)
+
+  let seen = fn(s : PersonChainState) -> Option[(Int64, String)] { Some((s.head_seq, b64url_encode(s.head_hash))) }
+  let says = fn(known : Option[(Int64, String)], listed : Option[Int64], s : PersonChainState, es : Array[PersonKeyChainEntry]) -> String {
+    match check_keychain_freshness(known, listed, s, es) {
+      Ok(w) => { debug_assert(w.root_id_b64 == b64url_encode(s0.root_id) && Some((w.head_seq, w.head_hash_b64)) == seen(s), "it says how far that is"); "" }
+      Err(e) => { debug_assert(is_keychain_alert(e), "it is told as an alert: " + e); e }
+    }
+  }
+  debug_assert(says(None, None, s1, [g, e1]) == "", "the first that is seen is the beginning")
+  debug_assert(says(seen(s1), None, s1, [g, e1]) == "" && says(seen(s1), Some(1L), s2, [g, e1, e2]) == "", "the same, and one that went on")
+  debug_assert(says(seen(s1), None, s0, [g]) == "KEYCHAIN_ALERT: keychain rollback: fetched seq 0 < known seq 1", "a shorter one")
+  debug_assert(says(seen(s1), None, t1, [g, o1]) == "KEYCHAIN_ALERT: keychain fork: head_hash mismatch at seq 1", "another at the same place")
+  debug_assert(says(seen(s1), None, t2, [g, o1, o2]) == "KEYCHAIN_ALERT: keychain fork: history diverged at seq 1", "a longer one that went another way")
+  debug_assert(says(seen(s1), None, s2, [g, e2]) == "KEYCHAIN_ALERT: keychain fork: missing entry at known seq 1", "one without the entry to hold it against")
+  debug_assert(says(None, Some(2L), s1, [g, e1]) == "KEYCHAIN_ALERT: frozen keychain: fetched seq 1 < roster observed seq 2", "one behind the signed list of a chat")
+  debug_assert(says(seen(s0), Some(1L), s1, [g, e1]) == "", "one that is as long as that list says")
+  debug_assert(check_keychain_freshness(None, None, PersonChainState::{ ..s1, head_hash: Bytes::new(0) }, [g, e1]) is Err(_), "one without a head")
+  debug_assert(check_single_chain_floor("local keychain", 1L, b64url_encode(s1.head_hash), s0, [g]) == Err("KEYCHAIN_ALERT: local keychain rollback: fetched seq 0 < known seq 1"), "whose it is, is said")
+}
+
+test "what was seen of a key chain only goes forward" {
+  let known : Array[KnownChainWatermark] = []
+  debug_assert(known_chain(known, "root-a") is None && known_chain(known, "") is None, "nothing yet")
+  debug_assert(record_known_chain(known, "root-a", 1L, "hash-1") && known_chain(known, "root-a") == Some((1L, "hash-1")), "the first")
+  debug_assert(!record_known_chain(known, "root-a", 0L, "hash-0") && !record_known_chain(known, "root-a", 1L, "hash-x"), "neither back, nor to another at the same place")
+  debug_assert(known_chain(known, "root-a") == Some((1L, "hash-1")), "it stays as it was")
+  debug_assert(record_known_chain(known, "root-b", 0L, "hash-b") && record_known_chain(known, "root-a", 3L, "hash-3"), "on, and each for itself")
+  debug_assert(known_chain(known, "root-a") == Some((3L, "hash-3")) && known_chain(known, "root-b") == Some((0L, "hash-b")) && known.length() == 2, "both")
+  debug_assert(!record_known_chain(known, "", 1L, "h") && !record_known_chain(known, "root-c", -1L, "h") && !record_known_chain(known, "root-c", 1L, ""), "nothing that is not whole")
+  debug_assert(known.length() == 2 && !is_keychain_alert("KEYCHAIN_FETCH_FAILED: offline") && is_keychain_alert(KEYCHAIN_ALERT_PREFIX + " x"), "and not every error says something of a chain")
+}

@@ -1,0 +1,140 @@
+///| What a client holds a person's key chain against before it takes it, wherever that came from. An older chain has good
+///| signatures, too: who gives that out again could hide that a device was removed. So it is held against
+///|
+///| - how far this client has seen the chain of that root identity, and the hash it had there (`KnownChainWatermark`; each client keeps
+///|   these for itself), and
+///| - how long that chain was by the signed list of a chat when its person did something there (`actor_keychain_seq`).
+///|
+///| It is for the client to say what is no answer at all (it is offline, the server is busy): that says nothing about a chain.
+
+///| What an error begins with that says of a chain: this is not to be taken.
+pub let KEYCHAIN_ALERT_PREFIX : String = "KEYCHAIN_ALERT:"
+
+pub fn is_keychain_alert(msg : String) -> Bool {
+  let n = KEYCHAIN_ALERT_PREFIX.length()
+  msg.length() >= n && msg.slice(0, n) == KEYCHAIN_ALERT_PREFIX
+}
+
+///| How far the chain of a root identity was seen, and the hash of its entry there.
+pub struct KnownChainWatermark {
+  pub root_id_b64 : String
+  pub mut head_seq : Int64
+  pub mut head_hash_b64 : String
+}
+
+///| How far the chain of `root_id_b64` was seen, and the hash there.
+pub fn known_chain(known : Array[KnownChainWatermark], root_id_b64 : String) -> Option[(Int64, String)] {
+  if root_id_b64 == "" {
+    return None
+  }
+  for kc in known {
+    if kc.root_id_b64 == root_id_b64 {
+      return Some((kc.head_seq, kc.head_hash_b64))
+    }
+  }
+  None
+}
+
+///| Monotonically advances the watermark for `root_id_b64`, and says whether it did.
+///| Never regresses `head_seq` and never overwrites `head_hash_b64` at the same `seq`.
+pub fn record_known_chain(
+  known : Array[KnownChainWatermark],
+  root_id_b64 : String,
+  head_seq : Int64,
+  head_hash_b64 : String,
+) -> Bool {
+  if root_id_b64 == "" || head_seq < 0L || head_hash_b64 == "" {
+    return false
+  }
+  for kc in known {
+    if kc.root_id_b64 == root_id_b64 {
+      if head_seq > kc.head_seq {
+        kc.head_seq = head_seq
+        kc.head_hash_b64 = head_hash_b64
+        return true
+      }
+      return false
+    }
+  }
+  known.push(KnownChainWatermark::{ root_id_b64, head_seq, head_hash_b64 })
+  true
+}
+
+fn find_person_entry_by_seq(entries : Array[PersonKeyChainEntry], seq : Int64) -> Option[PersonKeyChainEntry] {
+  for e in entries {
+    if e.seq == seq {
+      return Some(e)
+    }
+  }
+  None
+}
+
+///| Whether a verified chain goes on from what was known of it: it is no shorter, and has the known hash at the known place.
+pub fn check_single_chain_floor(
+  label : String,
+  known_seq : Int64,
+  known_hash_b64 : String,
+  fetched : PersonChainState,
+  fetched_entries : Array[PersonKeyChainEntry],
+) -> Result[Unit, String] {
+  if fetched.head_seq < known_seq {
+    return Err(KEYCHAIN_ALERT_PREFIX + " " + label + " rollback: fetched seq " +
+      fetched.head_seq.to_string() + " < known seq " + known_seq.to_string())
+  }
+  let fetched_head_b64 = b64url_encode(fetched.head_hash)
+  if fetched.head_seq == known_seq {
+    if known_hash_b64 != "" && fetched_head_b64 != known_hash_b64 {
+      return Err(KEYCHAIN_ALERT_PREFIX + " " + label + " fork: head_hash mismatch at seq " + known_seq.to_string())
+    }
+    return Ok(())
+  }
+  if known_seq >= 0L && known_hash_b64 != "" && fetched_entries.length() > 0 {
+    match find_person_entry_by_seq(fetched_entries, known_seq) {
+      Some(e) => {
+        let h = match person_entry_hash(e) { Ok(h) => h; Err(err) => return Err(core_error_message(err)) }
+        if b64url_encode(h) != known_hash_b64 {
+          return Err(KEYCHAIN_ALERT_PREFIX + " " + label + " fork: history diverged at seq " + known_seq.to_string())
+        }
+      }
+      None => {
+        return Err(KEYCHAIN_ALERT_PREFIX + " " + label + " fork: missing entry at known seq " + known_seq.to_string())
+      }
+    }
+  }
+  Ok(())
+}
+
+///| Pure freshness & anti-rollback gate for a freshly verified Personal Key Chain.
+///| Enforces:
+///| - `fetched.head_seq >= known_seq` (same `seq` must match `head_hash`, longer chain must match entry hash at `known_seq`), and
+///| - `fetched.head_seq >= observed_roster_kc_seq` (must not freeze behind roster-observed `actor_keychain_seq`).
+pub fn check_keychain_freshness(
+  known : Option[(Int64, String)],
+  observed_roster_kc_seq : Option[Int64],
+  fetched : PersonChainState,
+  fetched_entries : Array[PersonKeyChainEntry],
+) -> Result[KnownChainWatermark, String] {
+  if fetched.root_id.length() != 32 || fetched.head_hash.length() != 32 || fetched.head_seq < 0L {
+    return Err(KEYCHAIN_ALERT_PREFIX + " invalid fetched keychain head")
+  }
+  match known {
+    Some((known_seq, known_hash_b64)) => {
+      check_single_chain_floor("keychain", known_seq, known_hash_b64, fetched, fetched_entries)?
+    }
+    None => ()
+  }
+  match observed_roster_kc_seq {
+    Some(obs_seq) => {
+      if fetched.head_seq < obs_seq {
+        return Err(KEYCHAIN_ALERT_PREFIX + " frozen keychain: fetched seq " +
+          fetched.head_seq.to_string() + " < roster observed seq " + obs_seq.to_string())
+      }
+    }
+    None => ()
+  }
+  Ok(KnownChainWatermark::{
+    root_id_b64: b64url_encode(fetched.root_id),
+    head_seq: fetched.head_seq,
+    head_hash_b64: b64url_encode(fetched.head_hash),
+  })
+}
