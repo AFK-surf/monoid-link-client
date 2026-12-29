@@ -123,15 +123,35 @@ separate line before the full input. The same review applies to unrecognized inp
 Neither the title nor the preview grants permission, identifies the running
 program, resolves a path or confirms success.
 
-Once the desktop has sent input in continuous mode during this session,
-**Last sent** appears when **Details** is closed, no proposal is pending
-and there is room. It stays available after switching back to per-input
-approval. A recognized whole line gets a title. Otherwise, show only the
-line count (one plus the number of LF characters) or **Enter** for Enter
-alone. The Enter added after the input does not count. **Details** keeps
-the original input. Titles and previews stay on the sharing computer.
-They never enter the chat or its cache. Everyone still receives the same fixed
-public notices.
+In either mode, show one local summary when **Details** is closed, no
+proposal or stop warning needs that space and there is room. **Last sent**
+starts only when the local worker accepts a new input. **Replied to AI**
+means the service accepted the reply for that input in this session, even
+if the screen was empty. Add **(output incomplete)** if that reply was
+truncated. This says nothing about whether the AI read the reply or the
+program succeeded. A screen update, a screen request or an interrupt
+on its own leaves the last input's summary and status unchanged.
+
+Show **Declined** with the proposal's own title as soon as the person
+declines it, even if the last input had the same title. Send a manual
+refusal immediately. In continuous mode, **Interrupt** on the control bar
+and the first Escape also switch back to per-input approval. If switching
+back withdraws an automatic input before dispatch, mark that input
+**Declined** immediately. Send the refusal at once if already authorized.
+Only a pending authorization delays the refusal until the matching
+`TerminalReady` arrives. The receipt leaves the local decision in place.
+A refusal never replaces the input shown in **Details**. Switching back
+after dispatch preserves the actual reply.
+
+Keep only the recognized action and target for the title, or just the line
+count (one plus the number of LF characters) or **Enter** for Enter alone.
+The Enter added after the input does not count. A shorter title must keep
+any overwrite warning. The summary never stores input, proposed changes or
+output and never enables the last-input reader in **Details**. It survives
+switching back to per-input approval and clears on failure, terminal exit
+or the end of sharing. Titles and previews stay on the sharing computer.
+They never enter the chat or its cache. Everyone still receives the same
+fixed public notices.
 
 In either mode, recheck permission for each request before sending the exact input
 followed by one Enter.
