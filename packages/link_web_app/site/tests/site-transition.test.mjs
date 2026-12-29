@@ -20,6 +20,12 @@ async function during(t) {
       document.startViewTransition = draw => {
         const turn = window.turn = start(draw);
         turn.ready.then(() => {
+          if (${back}) {
+            const tabs = document.getElementById("use-tabs");
+            const width = document.getElementById("use-0").offsetWidth;
+            window.siteReady = width > 0 && tabs.style.getPropertyValue("--wide") === width + "px" &&
+              !!document.querySelector("#example .msg-center .msg-row");
+          }
           for (const a of document.getAnimations()) {
             if (a.effect.pseudoElement?.startsWith("::view-transition")) a.pause();
           }
@@ -29,6 +35,7 @@ async function during(t) {
     await type("Meet Friday");
     await tap(back ? "#brand" : "#send");
     await read("turn.ready.then(() => true)");
+    if (back) assert(await read("siteReady"));
   }
   async function press(id, touch, hold, away = false) {
     const at = await read(`(() => {

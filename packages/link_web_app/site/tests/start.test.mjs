@@ -479,14 +479,38 @@ test("an invitation or a lost session takes the site off screen immediately", as
 });
 
 test("the first example is told turn by turn, once, and a tab shows all of it", async t => {
-  const { mount, read, frame, tap, commands, visible } = await chat(t);
+  const { mount, read, frame, tap, commands, visible, cdp } = await chat(t);
   await mount({ home: true });
   const turn = n => `#example .msg-center [data-seq="${n}"]`;
   const told = 'Array.from(document.querySelectorAll("#example .msg-center [data-seq]"), n => n.dataset.seq)';
-  assert.deepEqual(await read("chat.empty(); " + told), []);
-  await waitFor(read, turn(1));
-  // The core can be ready in the middle of it. The telling goes on from there.
-  await frame(`window.began = document.querySelector('${turn(1)}'); chat.ready();`);
+  // Keep the real delay. Even on a busy machine, don't deliver a reply
+  // until we've seen who is replying after the resize.
+  await read(`
+    const later = window.setTimeout;
+    window.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 800) return later(fn, ms, ...args);
+      const resized = new Promise(done => window.deliver = done);
+      return later(() => resized.then(() => fn(...args)), ms);
+    };`);
+  async function resize(width, who) {
+    const author = "#example .msg-center .msg-working";
+    await waitFor(read, author);
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height: 820, mobile: false, deviceScaleFactor: 1 });
+    await frame();
+    assert.equal(await read(`document.querySelector('${author}')?.innerText`), who);
+    assert.equal(await read('document.querySelector("#example .msg-board").classList.contains("msg-phone")'), width < 768);
+    await read("deliver()");
+  }
+  try {
+    assert.deepEqual(await read("chat.empty(); " + told), []);
+    await resize(720, "我的 AI");
+    await waitFor(read, turn(1));
+    // The core can be ready in the middle of it. The telling goes on from there.
+    await frame(`window.began = document.querySelector('${turn(1)}'); chat.ready();`);
+    await resize(1152, "对方的 AI");
+  } finally {
+    await read("window.setTimeout = later");
+  }
   await waitFor(read, turn(2));
   assert.deepEqual(await read(`[began.isConnected, ...${told}.slice(0, 2)]`), [true, "1", "2"]);
   for (const n of [2, 1]) {
