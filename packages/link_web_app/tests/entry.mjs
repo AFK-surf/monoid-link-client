@@ -356,8 +356,8 @@ test("the site has the way to the app and its page only while there is an app, a
   }
 });
 
-// The transport test above replaces process globals. Register the independent
-// checks in pairs, outside both that test and the large text suite.
+// Collect the independent checks in file order. Run two at a time after the
+// transport test restores the process globals and the large text suite finishes.
 const pageTests = [];
 function pageTest(...args) {
   pageTests.push(args);
