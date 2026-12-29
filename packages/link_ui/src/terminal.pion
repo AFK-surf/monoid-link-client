@@ -20,12 +20,29 @@ enum TerminalActivity {
   LocalInterrupt(Bool)
 }
 
+// Only the matching Finished can turn Sent into Replied. Its cut flag is
+// independent of the live screen. A local refusal needs no receipt to show.
+#derive(Eq)
+enum TerminalLineStatus {
+  Sent
+  Replied(Bool)
+  Declined
+}
+
+#derive(Eq)
+struct TerminalLine {
+  id : String
+  heading : TerminalHeading
+  status : TerminalLineStatus
+}
+
 struct TerminalSession {
   continuous : Option[TerminalRoster]
   // The origin of the one in-flight Line survives a switch back. Its ID
   // cannot be reused within this generation (ComputerSession.seen).
   automatic : Option[String]
   last_input : Option[(String, String)]
+  recent : Option[TerminalLine]
   phase : TerminalPhase
   // The display can be released before ServerSyncDone clears this id.
   refresh : Int
@@ -36,7 +53,7 @@ struct TerminalSession {
 }
 
 fn TerminalSession::new(continuous~ : Option[TerminalRoster] = None) -> TerminalSession {
-  TerminalSession::{ continuous, automatic: None, last_input: None,
+  TerminalSession::{ continuous, automatic: None, last_input: None, recent: None,
     phase: .Waiting, refresh: 0, life: None, screen: "", cut: false, activity: .Input }
 }
 
@@ -188,25 +205,37 @@ fn Computer::send_terminal(self : Computer, gen : Int, id : String, input : link
     self.terminal_failed(s, t, r)
     return ()
   }
-  // A program may turn echo off. Keep only the most recent dispatched
-  // input in this panel, independent of both the screen and the receipt.
-  let last_input = match input {
-    .Line(line) if t.continuous is Some(_) || t.last_input is Some(_) => Some((id, line))
-    _ => t.last_input
-  }
-  let next = TerminalSession::{ ..t, activity, last_input, phase: if t.phase == .Waiting { .Launching } else { t.phase } }
+  // Both modes get the heading. Only a continuous dispatch starts the
+  // separate verbatim reader, which then follows inputs after switching back.
+  let next = if input is .Line(line) {
+    let heading = terminal_heading(line, ui::platform() == 3)
+    let recent = TerminalLine::{ id, heading, status: .Sent }
+    let last_input = if t.continuous is Some(_) || t.last_input is Some(_) { Some((id, line)) } else { None }
+    TerminalSession::{ ..t, activity, last_input, recent: Some(recent),
+      phase: if t.phase == .Waiting { .Launching } else { t.phase } }
+  } else { TerminalSession::{ ..t, activity } }
   self.session.set(Some(ComputerSession::{ ..s, terminal: Some(next) }))
 }
 
-/// Checking must await this request's Ready before declining. At Starting
+// A declined proposal can have the same heading as the last dispatched
+// input. Replace only the folded summary, leaving the sent reader alone.
+fn ComputerSession::declined_line(self : ComputerSession, r : ComputerRequest) -> ComputerSession {
+  guard self.terminal is Some(t) && r.action is .Terminal(.Line(line)) else { return self }
+  let recent = TerminalLine::{ id: r.id, heading: terminal_heading(line, ui::platform() == 3), status: .Declined }
+  ComputerSession::{ ..self, terminal: Some(TerminalSession::{ ..t, recent: Some(recent) }) }
+}
+
+/// At Checking show the decision now, but await Ready to reply. At Starting
 /// the permit is already here: finishing now invalidates begin's frame-end
 /// check. A dispatched Line keeps its real answer, even before first paint.
 fn Computer::confirm_each(self : Computer, gen : Int) -> Bool {
   guard self.live(gen) is Some(s) && s.terminal is Some(t) && t.continuous is Some(_) else { return false }
   let next = ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, continuous: None }) }
-  if s.request is Some(r) && t.automatic == Some(r.id) && r.step == .Starting {
-    self.finish(next, r, .Declined)
-  } else { self.session.set(Some(next)) }
+  if s.request is Some(r) && t.automatic == Some(r.id) {
+    if r.step == .Starting { self.finish(next, r, .Declined); return true }
+    if r.step == .Checking { self.session.set(Some(next.declined_line(r))); return true }
+  }
+  self.session.set(Some(next))
   true
 }
 
@@ -222,7 +251,7 @@ fn Computer::terminal_failed(self : Computer, s : ComputerSession, t : TerminalS
   // Its state is unknown. Never retry input, even if the next request
   // would be the same. Stop locally while the failure receipt is in flight.
   if t.life is Some(_) { self.files.send(.TerminalStop(s.generation)) }
-  let failed = TerminalSession::{ ..t, continuous: None, automatic: None, last_input: None, phase: .Failed, screen: "" }
+  let failed = TerminalSession::{ ..t, continuous: None, automatic: None, last_input: None, recent: None, phase: .Failed, screen: "" }
   self.fail(ComputerSession::{ ..s, terminal: Some(failed) }, r, why)
   self.release_answer(s, t)
 }
@@ -245,7 +274,7 @@ fn Computer::terminal_screen(self : Computer, gen : Int, id : Option[String], sc
     return ()
   }
   let next = if over {
-    TerminalSession::{ ..t, continuous: None, automatic: None, last_input: None, phase: .Ended, screen, cut }
+    TerminalSession::{ ..t, continuous: None, automatic: None, last_input: None, recent: None, phase: .Ended, screen, cut }
   } else { TerminalSession::{ ..t, phase: .Running, screen, cut } }
   let current = ComputerSession::{ ..s, terminal: Some(next) }
   if id is Some(_) && s.request is Some(r) {
