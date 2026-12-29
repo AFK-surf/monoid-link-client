@@ -167,6 +167,155 @@ test("unfolding a phone keeps following wrapped replies until the reader scrolls
   assert(await read("gap()") > 100, "reading older replies");
 });
 
+test("a keyboard can shrink and pan the visible area without resizing the page", async t => {
+  const { mount, resume, say, tap, visible: shown, type, run, read, frame, cdp } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await mount({ width: 320, lang: "ja", safari: true });
+  await resume();
+  await say("1", 0, true);
+  await tap("#ime", null, 8, true);
+  await run(`
+    window.list = document.querySelector(".msg-center .msg-scroll");
+    window.fit = (height, offsetTop = 0, scale = 1) => {
+      const resize = visualViewport.height !== height || visualViewport.scale !== scale;
+      for (const [name, value] of Object.entries({ height, offsetTop, pageTop: scrollY + offsetTop, scale })) {
+        Object.defineProperty(visualViewport, name, { value, configurable: true });
+      }
+      visualViewport.dispatchEvent(new Event(resize ? "resize" : "scroll"));
+    };
+  `);
+  async function visible(label) {
+    await frame();
+    assert(await read(`(() => {
+      const { offsetTop: top, height } = visualViewport;
+      const view = list.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(list.querySelector(".msg-last .msg-body p"));
+      const last = [...range.getClientRects()].at(-1);
+      const input = editor.getBoundingClientRect();
+      return document.activeElement === editor && input.top >= top - 1 && input.bottom <= top + height + 1 &&
+        editor === document.elementFromPoint(input.x + input.width / 2, input.y + input.height / 2) &&
+        last.top >= Math.max(view.top, top) - 1 && last.bottom <= Math.min(view.bottom, input.top) + 1;
+    })()`), label);
+    assert(!await shown(".msg-center .msg-icon"), label);
+  }
+  await run("fit(375)");
+  await visible("first reply");
+  await run("fit(375, innerHeight - 375)");
+  await visible("the browser pans to the caret");
+  // Moving the document need not send a visualViewport event.
+  await run("fit(375); delete visualViewport.pageTop; document.body.style.height = '150vh'; scrollTo(0, 120)");
+  await frame();
+  assert.equal(await read("scrollY"), 120);
+  assert.equal(await read('document.getElementById("app").getBoundingClientRect().top'), 0);
+  await visible("the document itself can move");
+  await run("document.body.style.height = ''; scrollTo(0, 0); fit(375, 125)");
+  await say("2", 1, true);
+  await visible("next reply");
+  await run("fit(360, 0, 1.0000001)");
+  await visible("a rounding error is not pinch zoom");
+  await type("one\ntwo\nthree\nfour\nfive\nsix\nseven");
+  await run('document.documentElement.style.fontSize = "24px"; editor.setSelectionRange(1, 4); fit(336, 125)');
+  await visible("large type and a multiline draft");
+  await run("fit(innerHeight)");
+  await visible("keyboard closed");
+  assert.deepEqual(await read("[editor.selectionStart, editor.selectionEnd]"), [1, 4]);
+  const height = () => read('document.querySelector("#conversation").clientHeight');
+  const full = await height();
+  await run("fit(innerHeight / 2, 50, 2)");
+  assert.equal(await height(), full, "pinch zoom leaves the layout alone");
+  await run("fit(innerHeight)");
+  for (let i = 3; i <= 18; i++) await say(String(i), i - 1, true);
+  await frame();
+  // Give the list only the frame in which the keyboard appears.
+  const gap = await read(`new Promise(resolve => requestAnimationFrame(() => {
+    fit(336, 100);
+    requestAnimationFrame(() => resolve(list.scrollHeight - list.clientHeight - list.scrollTop));
+  }))`);
+  assert(Math.abs(gap) <= 1, "the last reply must not disappear for a frame");
+  await run("fit(innerHeight)");
+  // Even a scroll whose event is still pending takes precedence.
+  const top = await read(`new Promise(resolve => requestAnimationFrame(() => {
+    list.scrollTop -= 300;
+    resolve(list.scrollTop);
+    fit(336, 100);
+  }))`);
+  assert(top > 0);
+  await frame();
+  assert.equal(await read("list.scrollTop"), top, "respect a pending scroll");
+  await say("19", 18, true);
+  await frame();
+  assert.equal(await read("list.scrollTop"), top, "do not move a reader to the latest reply");
+  assert(await shown(".msg-center .msg-icon"));
+  await run("fit(innerHeight)");
+  assert.equal(await read("list.scrollTop"), top);
+});
+
+test("the first sentence stays above a keyboard that opens in one frame", async t => {
+  const { cdp, mount, resume, say, read, frame } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await mount({ width: 390, safari: true });
+  await resume(channel("old"));
+  await say("1", 0);
+  await frame();
+  const visible = await read(`new Promise(resolve => requestAnimationFrame(() => {
+    Object.defineProperty(visualViewport, "height", { value: 375 });
+    visualViewport.dispatchEvent(new Event("resize"));
+    requestAnimationFrame(() => {
+      const row = document.querySelector(".msg-last .msg-words").getBoundingClientRect();
+      const list = document.querySelector(".msg-center .msg-scroll").getBoundingClientRect();
+      resolve(row.top >= list.top && row.bottom <= list.bottom && list.bottom <= visualViewport.height);
+    });
+  }))`);
+  assert(visible, "the opening sentence must fit without waiting for another frame");
+});
+
+test("a short chat leaves room for the home indicator with the keyboard closed", async t => {
+  const { cdp, mount, resume, say, run, frame, read } = await chat(t);
+  await mount({ width: 844, safari: true });
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 844, height: 390, mobile: true, deviceScaleFactor: 3 });
+  await cdp("Emulation.setSafeAreaInsetsOverride", { insets: { bottom: 21, bottomMax: 21 } });
+  await resume();
+  await say("1", 0, true);
+  await run('document.documentElement.style.fontSize = "24px"');
+  await frame();
+  assert(await read("editor.getBoundingClientRect().bottom <= innerHeight - 21"));
+  await run(`
+    Object.defineProperty(visualViewport, "height", { value: 225 });
+    visualViewport.dispatchEvent(new Event("resize"));
+  `);
+  await frame();
+  assert(await read("editor.getBoundingClientRect().bottom > visualViewport.height - 21"),
+    "the keyboard already covers the home indicator");
+});
+
+test("a short landscape chat still shows a failed send above a multiline draft", async t => {
+  const { cdp, mount, resume, emit, read, tap, commands, run, frame } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await mount({ width: 844, lang: "en" });
+  await resume();
+  await emit("UnsentMessages", [{ channel_id: "old", req_id: "C", at_ms: "500", shown_body: "Tuesday",
+    can_retry: true, can_discard: true, state: { t: "NotSent", text: "Not sent" } }]);
+  await tap("#ime");
+  await run(`
+    document.documentElement.style.fontSize = "32px";
+    editor.value = "one\\ntwo\\nthree";
+    editor.dispatchEvent(new Event("input"));
+  `);
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 844, height: 194, mobile: false, deviceScaleFactor: 1 });
+  await frame();
+  assert(await read(`(() => {
+    const words = document.querySelector(".msg-center .msg-words").getBoundingClientRect();
+    const list = document.querySelector(".msg-center .msg-scroll").getBoundingClientRect();
+    const field = editor.getBoundingClientRect();
+    return words.top >= Math.max(0, list.top) - 1 && words.bottom <= list.bottom &&
+      list.bottom <= field.top && field.bottom <= innerHeight;
+  })()`), "the failed message and the editor must both fit");
+  await tap(".msg-actions button:last-child");
+  assert.deepEqual(await commands("SendAgain"), [["old", "C"]]);
+  assert.equal(await read("editor.value"), "one\ntwo\nthree");
+});
+
 test("live arrivals follow the bottom through editor and viewport changes until the reader scrolls up", { timeout: 60000 }, async t => {
   const { mount, run, type, cdp, read, frame, emit, visible, tap } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", {

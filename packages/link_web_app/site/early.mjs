@@ -2,7 +2,7 @@
 // same turn, after removing the invitation, without waiting for the DOM.
 import { pickShellLang } from "./locale.mjs";
 import { detectOpenedInSafari, pairingInApp } from "./language.mjs";
-import { placeEditor, siteControls } from "./first.mjs";
+import { placeEditor, sendOnEnter, siteControls } from "./first.mjs";
 
 const embedded = pairingInApp(location.pathname, navigator.userAgent, navigator.maxTouchPoints, navigator.platform);
 
@@ -70,6 +70,16 @@ function composition(e) {
 }
 document.addEventListener("compositionstart", composition, { signal });
 document.addEventListener("compositionend", composition, { signal });
+// The editor can take a keystroke before the chat module is here.
+// Keep the request on that editor. Its text can still change.
+function rememberSend(e) {
+  const field = e.target;
+  if (field.id === "ime" && sendOnEnter(e, field.hasAttribute("data-composing"))) {
+    field.toggleAttribute("data-send", !!field.value.trim());
+  }
+}
+document.addEventListener("keydown", rememberSend, { signal });
+document.addEventListener("beforeinput", rememberSend, { signal });
 document.addEventListener("pointerdown", intoEditor, { signal });
 document.addEventListener("input", intoEditor, { signal });
 // This script runs in the head. All the controls are in place as soon

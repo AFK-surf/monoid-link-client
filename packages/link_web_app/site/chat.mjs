@@ -2,7 +2,7 @@ import { mountMessages, sending, showAgentName, speechBubble } from "./messages.
 import { mountSite } from "./site.mjs";
 import { siteWords } from "./site-words.mjs";
 import { chatWords } from "./chat-words.mjs";
-import { siteControls } from "./first.mjs";
+import { sendOnEnter, siteControls } from "./first.mjs";
 import { nearTap, trackClicks } from "./confirmation.mjs";
 import { agentName, canFold, ended, listText, named, peerName, placeMessage, putLink, putMessage, room, roomAIs, roomName, setStatus, updateUnsent, waiting, writable } from "./rooms.mjs";
 
@@ -49,6 +49,23 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   const mobile = matchMedia("(max-width: 767px)");
   const phone = matchMedia("(pointer: coarse)").matches;
   const wide = matchMedia("(min-width: 1000px)");
+  // Some keyboards change only the visible area and pan it to the caret.
+  // Work in page coordinates: the browser can also scroll the document
+  // while keeping the layout as tall as it was before the keyboard opened.
+  const viewport = window.visualViewport;
+  function fitWindow() {
+    const { height, pageTop, scale } = viewport;
+    const inset = Math.abs(scale - 1) < .001 && height > 0;
+    root.style.setProperty("--chat-height", inset ? height + "px" : "");
+    root.style.setProperty("--chat-pan", inset && pageTop > 0 ? pageTop + "px" : "");
+  }
+  if (viewport) {
+    window.addEventListener("resize", fitWindow);
+    window.addEventListener("scroll", fitWindow, { passive: true });
+    viewport.addEventListener("resize", fitWindow);
+    viewport.addEventListener("scroll", fitWindow);
+    fitWindow();
+  }
   const sizesItself = CSS.supports("field-sizing", "content");
   const dialog = byId("chat-dialog"), body = byId("dialog-body"), list = byId("chat-list");
   const clicks = trackClicks(dialog);
@@ -2480,6 +2497,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       else if (!retry && hasRooms && (mobile.matches || state.removed)) showList();
     } else if (state.clip) ask();
     else if (fresh.unsent.length) start();
+    // Enter pressed before mount belongs to the new chat only.
+    else if (!scanning && !state.removed && state.current === fresh && composer.hasAttribute("data-send")) compose();
+    composer.removeAttribute("data-send");
     draw();
     if (!phone && !scanning && state.canPair && !navigator.connection?.saveData) {
       setTimeout(() => {
@@ -2534,19 +2554,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (state.enter?.selected) joined(state.rooms.get(state.from.channel_id));
     input(true);
   });
-  composer.onkeydown = e => {
-    if (e.key !== "Enter" || e.shiftKey || e.keyCode === 229) return;
-    e.preventDefault();
-    if (!e.repeat && !e.isComposing && !state.composing) compose();
-  };
-  composer.onbeforeinput = e => {
-    if (!e.cancelable) return;
-    if (state.composing || e.isComposing) {
-      if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") e.preventDefault();
-    } else if (e.inputType === "insertParagraph") {
-      e.preventDefault();
-      compose();
-    }
+  composer.onkeydown = composer.onbeforeinput = e => {
+    if (sendOnEnter(e, state.composing)) compose();
   };
   composer.onpaste = e => {
     if (canChooseAudience && (state.enter || state.current).alone) return;

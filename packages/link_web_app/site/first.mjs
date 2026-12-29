@@ -89,6 +89,20 @@ export function siteControls(app, copy, w) {
   return { words: copy, download, get header() { return header ??= controls(copy, w, download); } };
 }
 
+// The same editor accepts Return before and after the chat takes over.
+// Some phone keyboards send a paragraph break without an Enter key.
+export function sendOnEnter(e, composing) {
+  const choosing = composing || e.isComposing;
+  if (e.type === "keydown") {
+    if (e.key !== "Enter" || e.shiftKey || e.keyCode === 229) return false;
+  } else {
+    if (!e.cancelable) return false;
+    if (e.inputType !== "insertParagraph" && !(choosing && e.inputType === "insertLineBreak")) return false;
+  }
+  e.preventDefault();
+  return !choosing && !e.repeat;
+}
+
 // The HTML already contains the actual header and editor. Fill those in
 // before uncovering them. Never open a store or construct a second editor.
 export function placeEditor(w, app, phone, signal) {
