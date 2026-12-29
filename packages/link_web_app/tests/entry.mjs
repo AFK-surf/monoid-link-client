@@ -356,8 +356,8 @@ test("the site has the way to the app and its page only while there is an app, a
   }
 });
 
-// The transport test replaces process globals. Keep it serial, and give
-// the large text suite all its slots. The other pages can run in pairs.
+// The transport test above replaces process globals. Register the independent
+// checks in pairs, outside both that test and the large text suite.
 const pageTests = [];
 function pageTest(...args) {
   pageTests.push(args);
