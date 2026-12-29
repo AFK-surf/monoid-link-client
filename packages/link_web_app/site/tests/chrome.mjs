@@ -24,7 +24,10 @@ export function useHeadlessShell(executable) {
 async function startSharedChrome() {
   const profile = await mkdtemp(join(tmpdir(), "link-test-"));
   const chrome = spawn(shell || process.env.CHROME || "google-chrome", [
-    ...(shell ? ["--font-render-hinting=slight"] : []),
+    // Installed Chrome otherwise starts background extension processes for
+    // the fresh contexts used to test the built pages.
+    ...(shell ? ["--font-render-hinting=slight"] :
+      ["--disable-extensions", "--disable-component-extensions-with-background-pages"]),
     "--headless", "--no-first-run", "--disable-background-networking", "--remote-debugging-pipe",
     "--user-data-dir=" + profile, "about:blank",
   ], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"] });
