@@ -108,6 +108,7 @@ fn computer_loss(cur : model::UiSnapshot, room : String, target : ComputerTarget
 #derive(Eq)
 enum ComputerReview {
   Action
+  Permissions
   Preview
   BadName(Int)
   NewLocation(Int)
@@ -118,9 +119,11 @@ enum ComputerReceipt {
   Terminal(Bool, Bool)
   Sent
   Saved
+  Unverified
   Copied
   Declined
   Failed
+  FileProblem(ComputerFileProblem)
 }
 
 fn computer_receipt(reply : link_core::ComputerReply) -> ComputerReceipt {
@@ -128,6 +131,7 @@ fn computer_receipt(reply : link_core::ComputerReply) -> ComputerReceipt {
     .Terminal(_, ended, cut) => .Terminal(ended, cut)
     .Text(_) => .Sent
     .Saved => .Saved
+    .Unverified => .Unverified
     .Copied => .Copied
     .Declined => .Declined
     .Failed => .Failed
@@ -153,12 +157,19 @@ struct ComputerRequest {
   attempt : Int
   path : String
   preview : String
+  inspected : Option[ComputerPreview]
 }
 
 /// Only the local file worker sees the suffix. The AI receives a single
 /// reply with the original request ID, regardless of how many panels ran.
 fn ComputerRequest::operation(self : ComputerRequest) -> String {
   if self.attempt == 0 { self.id } else { "\{self.id}#\{self.attempt}" }
+}
+
+#derive(Eq)
+enum ComputerWrite {
+  Save(String)
+  Apply(String)
 }
 
 struct ComputerSession {
@@ -235,6 +246,8 @@ struct Computer {
   root : view::View
   flow : LinkFlow
   room : () -> String
+  brief : () -> String
+  stop_notice : (String) -> Unit
   files : ui::Worker[ComputerFileCmd, ComputerFileEv]
   dialog : desktop_ui::DialogHost
   choosing : signals::Ref[Option[TerminalChoice]]
@@ -242,15 +255,16 @@ struct Computer {
   session : signals::Signal[Option[ComputerSession]]
   // A local completion may race a stop. Keep only the identity of the
   // in-flight write, never a file name, path, preview or authorization.
-  last_write : signals::Ref[Option[(Int, String, String, (String, String))]]
+  last_write : signals::Ref[Option[(Int, ComputerWrite, String, (String, String))]]
   cancel_expiry : signals::Ref[() -> Unit]
   cancel_refresh : signals::Ref[() -> Unit]
   cancel_save : signals::Ref[() -> Unit]
 }
 
-fn Computer::new(root : view::View, flow : LinkFlow, visible : () -> String, files : ui::Worker[ComputerFileCmd, ComputerFileEv]) -> Computer {
+fn Computer::new(root : view::View, flow : LinkFlow, visible : () -> String, files : ui::Worker[ComputerFileCmd, ComputerFileEv],
+  brief : () -> String, stop_notice : (String) -> Unit) -> Computer {
   let c = Computer::{
-    root, flow, room: visible, files,
+    root, flow, room: visible, files, brief, stop_notice,
     redraw: DesktopRefresh::new(),
     dialog: desktop_ui::DialogHost::new(),
     choosing: signals::ref_new(None),
@@ -349,17 +363,25 @@ fn Computer::stop(self : Computer, reason~ : model::ComputerStop = model::Comput
   if !unmount { self.dialog.close() }
   if active is Some(s) {
     if tell { self.flow.worker.send(model::Cmd::Computer(model::ComputerCmd::Stop(s.generation))) }
-    if !unmount && (reason != model::ComputerStop::ByMe || disconnect) {
+    let file_pending = s.request is Some(req) && req.action is .File(_) &&
+      ((req.step == .Working && req.inspected is Some(_)) || req.step == .Finishing(.Unverified) ||
+       req.step == .Finishing(.Saved) || req.step == .Finishing(.Sent))
+    if !unmount && (reason != model::ComputerStop::ByMe || disconnect || file_pending) {
       let notice = match s.request {
         Some(r) if r.step == .Finishing(.Saved) => computer_saved_offline()
         Some(r) if r.step == .Finishing(.Copied) => computer_copied_offline()
         Some(r) if r.step == .Finishing(.Sent) => computer_send_unknown()
+        Some(r) if r.step == .Finishing(.Unverified) => desktop_unverified()
+        Some(r) if r.step == .Working && r.inspected is Some(_) && r.action is .File(f) && !desktop_sends(f) => {
+          self.last_write.v = Some((s.generation, .Apply(r.id), s.room, s.account))
+          desktop_unverified()
+        }
         Some(r) if r.step == .Finishing(.Failed) => "" // Keep the explanation of the failure.
         Some(r) if r.step == .Working && r.action is .SaveText(_, _) => {
-          self.last_write.v = Some((s.generation, r.operation(), s.room, s.account))
+          self.last_write.v = Some((s.generation, .Save(r.operation()), s.room, s.account))
           computer_save_unknown()
         }
-        _ => computer_stopped(reason)
+        _ => { (self.stop_notice)(computer_stopped(reason)); return () }
       }
       if notice != "" { (self.flow.say)(notice) }
     }
@@ -382,9 +404,10 @@ fn Computer::connect(self : Computer, room : String, target : ComputerTarget, te
   let now = self.now()
   let expires = computer_expiry(cur, room, target, now, now + 1800000L)
   if expires <= now {
-    (self.flow.say)(computer_stopped(computer_loss(cur, room, target, now)))
+    (self.stop_notice)(computer_stopped(computer_loss(cur, room, target, now)))
     return ()
   }
+  (self.stop_notice)("")
   self.last_write.v = None
   let generation = computer_generation.fetch_add(1) + 1
   let s = ComputerSession::{
@@ -398,7 +421,7 @@ fn Computer::connect(self : Computer, room : String, target : ComputerTarget, te
   self.schedule(s)
   // An immediately restored room may never have changed since mount.
   let offer : model::ComputerCmd = if terminal is Some(_) {
-    .ConnectTerminal(generation, room, target.link, terminal_shell())
+    .ConnectDesktop(generation, room, target.link, terminal_shell())
   } else { .Connect(generation, room, target.link) }
   if !self.flow.worker.send(model::Cmd::ChatUp(room)) || !self.flow.worker.send(model::Cmd::Computer(offer)) {
     self.stop(reason=model::ComputerStop::Failed)
@@ -515,14 +538,24 @@ fn Computer::advance(self : Computer, s : ComputerSession, r : ComputerRequest) 
   }
 }
 
-fn Computer::finish(self : Computer, s : ComputerSession, r : ComputerRequest, result : link_core::ComputerReply) -> Unit {
-  let current = if result is .Declined { s.declined_line(r) } else { s }
+fn Computer::finish(self : Computer, s : ComputerSession, r : ComputerRequest, result : link_core::ComputerReply,
+  backup~ : String = "", problem? : ComputerFileProblem) -> Unit {
+  let current = if r.action is .File(file) && s.terminal is Some(t) {
+    let local = match problem {
+      Some(why) if result is .Failed => ComputerReceipt::FileProblem(why)
+      _ => computer_receipt(result)
+    }
+    let record = desktop_file_result(file, r.inspected, local, backup)
+    ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, file_result: Some((r.id, record)), recent: None }) }
+  } else if result is .Declined { s.declined_line(r) } else { s }
   // Retain the kind, not a terminal input or local file data, while waiting.
   let action = match r.action {
     .Terminal(.Line(_)) => link_core::ComputerAction::Terminal(.Line(""))
+    .Program(_, _) => link_core::ComputerAction::Program("", "")
+    .File(file) => link_core::ComputerAction::File(desktop_file_kind(file))
     _ => r.action
   }
-  self.advance(current, ComputerRequest::{ ..r, action, step: .Finishing(computer_receipt(result)), path: "", preview: "" })
+  self.advance(current, ComputerRequest::{ ..r, action, step: .Finishing(computer_receipt(result)), path: "", preview: "", inspected: None })
   if !self.flow.worker.send(model::Cmd::Computer(model::ComputerCmd::Finish(s.generation, r.id, result))) {
     self.stop(reason=model::ComputerStop::Failed)
   }
@@ -542,7 +575,7 @@ fn Computer::allow(self : Computer, s : ComputerSession, r : ComputerRequest, pa
 
 fn computer_valid(action : link_core::ComputerAction) -> Bool {
   match action {
-    .Terminal(_) => false
+    .Terminal(_) | .File(_) | .Program(_, _) => false
     .ReadText => true
     .SaveText(name, text) => link_core::valid_computer_name(name) && computer_reviewable(text)
     .CopyText(text) => computer_reviewable(text)
@@ -575,7 +608,7 @@ fn Computer::hear(self : Computer, ev : model::ComputerEv) -> Unit {
     .Asked(gen, id, action) => {
       guard self.live(gen) is Some(s) && s.connected && s.request is None && id != "" && s.seen.get(id) is None else { return () }
       s.seen.set(id, true)
-      let r = ComputerRequest::{ id, action, step: .Review(.Action), permit: None, attempt: 0, path: "", preview: "" }
+      let r = ComputerRequest::{ id, action, step: .Review(.Action), permit: None, attempt: 0, path: "", preview: "", inspected: None }
       if s.terminal is Some(t) { self.ask_terminal(s, t, r); return () }
       if !computer_valid(action) { self.fail(s, r, computer_invalid()); return () }
       self.advance(s, r)
@@ -596,19 +629,21 @@ fn Computer::hear(self : Computer, ev : model::ComputerEv) -> Unit {
       guard self.session.untracked() is Some(last) && last.generation == gen && last.request is Some(req) &&
         req.id == id && req.step == .Finishing(computer_receipt(reply)) && link_core::computer_reply_matches(req.action, reply) else { return () }
       if reply is .Terminal(text, _, _) && text != "" { return () }
+      if req.action is .File(_) && reply is .Text(text) && text != "" { return () }
       // The runtime can retire both permits immediately after emitting the
       // last receipt. Only tear down here, never start or send anything else.
       if last.terminal is Some(t) && (t.phase == .Ended || t.phase == .Failed) {
         self.stop(display=.AfterReceipt)
-        if t.phase == .Ended { (self.flow.say)(terminal_ended()) }
+        if t.phase == .Ended { (self.stop_notice)(terminal_ended()) }
         return ()
       }
       guard self.live(gen) is Some(s) else { return () }
-      let terminal = if req.action is .Terminal(.Line(_)) && reply is .Terminal(_, false, cut) &&
+      let terminal = if req.action is .Program(_, _) && reply is .Terminal(_, false, cut) &&
         s.terminal is Some(t) && t.recent is Some(line) && line.id == id && line.status == .Sent {
         Some(TerminalSession::{ ..t, recent: Some(TerminalLine::{ ..line, status: .Replied(cut) }) })
       } else { s.terminal }
       self.session.set(Some(ComputerSession::{ ..s, terminal, request: None }))
+      if req.action is .File(_) { return () }
       match reply {
         .Terminal(_, _, _) | .Failed => () // The terminal shows its own status.
         _ => (self.flow.say)(computer_result(reply))

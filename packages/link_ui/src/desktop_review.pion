@@ -1,0 +1,479 @@
+// A request is presented in its own scroll area above the connection bar.
+// Its controls, Stop sharing and the draft never scroll with the proposal.
+import "comma_tokens"
+import "desktop_tokens"
+import "desktop_ui"
+import "invar_icons"
+import "link_core"
+import "signals"
+import "ui"
+import "view"
+
+fn ComputerRequest::desktop_review(self : ComputerRequest) -> Option[(String, ComputerReview)] {
+  match (self.action, self.step) {
+    (.Program(_, _), .Review(.Action)) | (.File(_), .Review(.Action)) |
+    (.File(_), .Choosing(_)) => Some((self.id, .Action))
+    (.Program(_, _), .Review(.Permissions)) | (.Program(_, _), .Checking) |
+    (.Program(_, _), .Starting) => Some((self.id, .Permissions))
+    (.File(_), .Review(.Preview)) => Some((self.id, .Preview))
+    (.File(_), .Starting) if self.inspected is Some(_) => Some((self.id, .Preview))
+    _ => None
+  }
+}
+
+// A single local surface owns both the reader and its decisions. It is
+// independent of the chat rows and never participates in their history.
+fn desktop_card_face(card : view::View, fit : () -> TerminalLayout) -> Unit {
+  card.width(fn() { Some(fit().card_width) }).lined_up(Some(view::Along::Start))
+    .shrink(0.0).radius(comma_tokens::radius_2xl)
+    .ground(fn() { link_colors(card).bg_popup_secondary })
+    .edge(fn() { (comma_tokens::border_width_default, link_colors(card).border_primary) })
+}
+
+fn desktop_card(card : view::View, fit : () -> TerminalLayout) -> Unit {
+  desktop_card_face(card, fit)
+  let _ = desktop_ui::lift_layers(card, fn(th : desktop_tokens::Theme) {
+    let layers = if th.dark { comma_tokens::shadow_dark_sm() } else { comma_tokens::shadow_sm() }
+    // The first layer is on top in CSS, the last in the view.
+    layers.reverse()
+    let drops : Array[desktop_tokens::DropShadowLayer] = []
+    for layer in layers {
+      drops.push(desktop_tokens::DropShadowLayer::{ dx: layer.x, dy: layer.y, blur: layer.blur,
+        spread: layer.spread, ink: layer.color })
+    }
+    drops
+  })
+}
+
+// Match Label's line boxes and use the first line even when the text wraps.
+fn desktop_card_line(v : view::View, style : desktop_tokens::TextStyle, line : Double) -> Double {
+  line * (desktop_tokens::field_size_of(v, style) / style.size()) * v.words_scale()
+}
+
+fn desktop_label_top(v : view::View, heading~ : Bool = false) -> Double {
+  let th = desktop_tokens::theme(v)
+  let weight = if heading { comma_tokens::weight_semibold } else { th.words_weight(.Body) }
+  let body = ui::line_baseline(desktop_card_line(v, .Body, comma_tokens::type_small.line),
+    size=desktop_tokens::style_size_of(v, .Body), weight~)
+  let note = ui::line_baseline(desktop_card_line(v, .Footnote, comma_tokens::type_mini.line),
+    size=desktop_tokens::style_size_of(v, .Footnote), weight=th.words_weight(.Footnote))
+  (body - note).max(0.0)
+}
+
+fn desktop_card_title(parent : view::View, title : () -> String, reviewing : Bool, line~ : Int = 0) -> Unit {
+  parent.box(fn(row : view::View) {
+    let inset = if reviewing { 0.0 } else { comma_tokens::space_md }
+    let mark_size = if reviewing { 0.0 } else { comma_tokens::space_3xl }
+    let line_height = fn() { desktop_card_line(row, .Body, comma_tokens::type_small.line) }
+    let title_top = fn() { (mark_size - line_height()).max(0.0) / 2.0 }
+    row.fills_across(true).shrink(0.0).row(true).lines_up(view::Along::Start)
+      .gap(comma_tokens::space_lg).margin((inset, 0.0, inset, 0.0))
+    if !reviewing {
+      row.box(fn(mark : view::View) {
+        mark.width(mark_size).height(mark_size).shrink(0.0).center().radius(comma_tokens::radius_lg)
+          .margin(fn() { (0.0, (line_height() - mark_size).max(0.0) / 2.0, 0.0, 0.0) })
+          .ground(fn() { link_colors(mark).bg_secondary })
+          .edge(fn() { (comma_tokens::border_width_default, link_colors(mark).border_secondary) })
+        desktop_glyph(mark, invar_icons::file_text(), desktop_tokens::g_16, fn() { link_colors(mark).text_primary })
+      })
+    }
+    desktop_ui::Label(row, text=title, weight=comma_tokens::weight_semibold, line=comma_tokens::type_small.line,
+      ink_by=fn() { link_colors(row).text_primary }, tracking=0.0, lines=.Wrap, cut=false, balance=false)
+      .fill().margin(fn() { (0.0, title_top(), 0.0, 0.0) }).says(terminal_says_text(title))
+    if line > 0 {
+      let words = fn() { desktop_at_line(line) }
+      desktop_ui::Label(row, text=words, style=.Footnote, line=comma_tokens::type_mini.line,
+        ink_by=fn() { link_colors(row).text_secondary }, tracking=0.0, lines=.NoCut)
+        .shrink(0.0).margin(fn() { (0.0, title_top() + desktop_label_top(row, heading=true), 0.0, 0.0) })
+        .says(terminal_says_text(words))
+    }
+  })
+}
+
+fn desktop_card_note(parent : view::View, words : () -> String, inset~ : Double = 0.0) -> Unit {
+  desktop_ui::Label(parent, text=words, style=.Footnote, line=comma_tokens::type_mini.line,
+    ink_by=fn() { link_colors(parent).text_secondary }, tracking=0.0, lines=.Wrap, cut=false, balance=false)
+    .fills_across(true).margin((inset, 0.0, inset, 0.0)).shrink(0.0).says(terminal_says_text(words))
+}
+
+fn desktop_decision_pad(compact : Bool) -> Double {
+  if compact || ui::font_scale() > 1.0 { comma_tokens::space_xxs } else { comma_tokens::space_md }
+}
+
+// Keep both readers usable when history is open. Measure only the
+// unconstrained content, never the viewport that depends on that height.
+fn desktop_reader(parent : view::View, title : () -> String, scroll : view::Scroll,
+  visible : signals::Signal[Bool], limit : () -> Double, height : signals::Signal[Double],
+  compact : () -> Bool, children : (view::View) -> Unit, icon? : invar_icons::Icon) -> Unit {
+  let pad = comma_tokens::space_md
+  let area = desktop_ui::ScrollArea(parent, scroll~, label=title, children=fn(content : view::View) {
+    let gap = fn() { if compact() { comma_tokens::space_xxs } else { comma_tokens::space_md } }
+    content.fills_across(true)
+    let _ = content.on_layout(fn(_x, _y, _w, h) { height.set(h) })
+    if icon is Some(glyph) {
+      // One leading glyph for the whole request. Every line of copy,
+      // including the comparison and the warning, starts in the same column.
+      let inset = comma_tokens::space_lg
+      content.row(true).lines_up(view::Along::Start).gap(pad)
+        .padding(fn() { (inset, if compact() { comma_tokens::space_xs } else { inset }, inset, terminal_preview_tail) })
+      desktop_glyph(content, glyph, desktop_tokens::g_16, fn() { link_colors(content).fg_secondary })
+        .shrink(0.0).margin(fn() {
+          let line = desktop_card_line(content, .Body, comma_tokens::type_small.line)
+          (0.0, (line - desktop_tokens::g_16).max(0.0) / 2.0, 0.0, 0.0)
+        })
+      content.box(fn(column : view::View) {
+        column.fill().min_width(0.0).gap(gap)
+        children(column)
+      })
+    } else {
+      content.gap(gap).padding((pad, comma_tokens::space_xl, pad, terminal_preview_tail))
+      children(content)
+    }
+  }).fills_across(true).height(fn() {
+    Some(limit().max(desktop_tokens::style_line_of(parent, .Body) + pad))
+  }).shrink(0.0)
+  let _ = area.on_layout(fn(_x, _y, w, h) {
+    visible.set(w > 0.0 && h >= desktop_tokens::style_line_of(area, .Body))
+  })
+}
+
+fn desktop_note(at : view::View, words : () -> String) -> Unit {
+  desktop_ui::Label(at, text=words, style=.Footnote, ink=.Secondary, lines=.Wrap, cut=false, balance=false)
+    .fills_across(true).shrink(0.0).says(terminal_says_text(words))
+}
+
+fn desktop_heading(at : view::View, words : () -> String) -> Unit {
+  desktop_ui::Label(at, text=words, weight=desktop_tokens::w_semibold, lines=.Wrap, cut=false, balance=false)
+    .fills_across(true).shrink(0.0).says(terminal_says_text(words))
+}
+
+fn desktop_verbatim(at : view::View, raw : String, previous~ : Bool = false) -> Unit {
+  guard computer_runs(raw) is Some(runs) else { return () }
+  at.box(fn(body : view::View) {
+    body.fills_across(true).shrink(0.0)
+    desktop_ui::reads_as_written(body, fn() { desktop_ui::direction_of_words(raw) })
+    if runs.length() == 1 {
+      desktop_ui::Label(body, text=fn() { raw }, line=comma_tokens::type_small.line,
+        ink_by=fn() { if previous { link_colors(body).text_secondary } else { link_colors(body).text_primary } },
+        tracking=0.0, lines=.Wrap, cut=false, balance=false)
+        .fills_across(true).shrink(0.0).says(terminal_says_text(fn() { raw }))
+    } else { computer_paragraph(body, raw, runs, secondary=previous) }
+  })
+}
+
+// Describe a replacement in the context of the line(s) it touches. Never
+// elide the start, the end, a newline in the match or an appended suffix.
+fn desktop_change(file : link_core::ComputerFile, p : ComputerPreview) -> (String, String) {
+  let (offset, count) = match file {
+    .Append(_, _) => (p.before.length(), 0)
+    .Replace(_, old, _) => (p.before.index_of(old), old.length())
+    _ => return (p.before, p.after)
+  }
+  if offset < 0 { return (p.before, p.after) }
+  let mut start = offset
+  while start > 0 && p.before.code_unit_at(start - 1).to_int() != 10 { start -= 1 }
+  let mut end = offset + count
+  while end < p.before.length() && p.before.code_unit_at(end).to_int() != 10 { end += 1 }
+  if end > offset + count && p.before.code_unit_at(end - 1).to_int() == 13 { end -= 1 }
+  let tail = p.before.length() - end
+  (p.before.slice(start, end).to_string(), p.after.slice(start, p.after.length() - tail).to_string())
+}
+
+// Name a difference that can disappear at the end of a line. Collapse
+// CRLF to one distinct token only in this explanation, never in either
+// displayed line, the preview retained for approval or the worker command.
+fn desktop_spacing(before : String, after : String) -> String {
+  let a = link_core::text_cps(before.replace("\r\n", "\r"))
+  let b = link_core::text_cps(after.replace("\r\n", "\r"))
+  let mut start = 0
+  while start < a.length() && start < b.length() && a[start] == b[start] { start += 1 }
+  if start == a.length() && start == b.length() { return "" }
+  let first = start
+  let mut left = a.length()
+  let mut right = b.length()
+  while left > start && right > start && a[left - 1] == b[right - 1] { left -= 1; right -= 1 }
+  let blank = fn(c : Int) { c == 9 || c == 10 || c == 13 || link_core::is_blank_cp(c) }
+  while start > 0 && blank(a[start - 1]) { start -= 1 }
+  while left < a.length() && blank(a[left]) { left += 1; right += 1 }
+  // A full file of alternating tabs and spaces still gets one short
+  // note. Count first, before building any words. Equal counts can
+  // conceal a reordering, so identify the first difference as well.
+  let runs = fn(cps : Array[Int], end : Int) -> Int {
+    let mut n = 0
+    for i in start..<end {
+      if !blank(cps[i]) { return -1 }
+      if i == start || cps[i] != cps[i - 1] { n += 1 }
+    }
+    n
+  }
+  let old = runs(a, left)
+  let new_runs = runs(b, right)
+  if old < 0 || new_runs < 0 { return "" }
+  let none = tr("无", "無", "None", "なし", "없음")
+  if old > 3 || new_runs > 3 {
+    let was = if first < left { desktop_space_unit(a[first]) } else { none }
+    let now = if first < right { desktop_space_unit(b[first]) } else { none }
+    return desktop_space_summary(left - start, right - start, first - start + 1, was, now)
+  }
+  let describe = fn(cps : Array[Int], end : Int) {
+    if start == end { return none }
+    let words = StringBuilder::new()
+    let mut i = start
+    while i < end {
+      let mut j = i + 1
+      while j < end && cps[i] == cps[j] { j += 1 }
+      if i != start { words.write_string(" + ") }
+      words.write_string(desktop_space_unit(cps[i]))
+      if j > i + 1 { words.write_string(" × \{j - i}") }
+      i = j
+    }
+    words.to_string()
+  }
+  describe(a, left) + " → " + describe(b, right)
+}
+
+fn desktop_row(at : view::View, label : () -> String, raw : String, empty_file~ : Bool = false,
+  previous~ : Bool = false) -> Unit {
+  at.box(fn(row : view::View) {
+    row.row(true).fills_across(true).shrink(0.0).gap(desktop_tokens::sp_12).lines_up(view::Along::Start)
+    desktop_ui::Label(row, text=label, style=.Footnote, line=comma_tokens::type_mini.line,
+      ink_by=fn() { link_colors(row).text_secondary }, lines=.NoCut).shrink(0.0).min_width(fn() {
+      let _ = lang_seen()
+      Some(terminal_label_width(row, desktop_before(), .Footnote).max(terminal_label_width(row, desktop_after(), .Footnote)))
+    }).margin(fn() { (0.0, if raw == "" { 0.0 } else { desktop_label_top(row) }, 0.0, 0.0) })
+      .says(terminal_says_text(label))
+    row.box(fn(text : view::View) {
+      text.fill().min_width(0.0)
+      if raw == "" { desktop_note(text, if empty_file { computer_empty_file } else { desktop_blank }) }
+      else { desktop_verbatim(text, raw, previous~) }
+    })
+  })
+}
+
+// The path is a local value, never part of a trusted question or button.
+// It wraps inside the reader and cannot insert its own lines of UI.
+fn desktop_location(at : view::View, path : String) -> Unit {
+  if path == "" { return () }
+  if computer_reviewable(path) && !path.contains("\n") && !path.contains("\r") && !path.contains("\t") {
+    desktop_row(at, desktop_folder, path)
+  } else { desktop_note(at, desktop_path_unavailable) }
+}
+
+fn desktop_show_edit(at : view::View, edit : DesktopEdit, reviewing : Bool) -> Unit {
+  at.box(fn(body : view::View) {
+    body.fills_across(true).shrink(0.0).gap(comma_tokens::space_xs)
+    if !reviewing {
+      let x = comma_tokens::space_lg
+      let y = comma_tokens::space_md
+      body.padding((x, y, x, y)).radius(comma_tokens::radius_lg)
+        .ground(fn() { link_colors(body).bg_secondary })
+        .edge(fn() { (comma_tokens::border_width_default, link_colors(body).border_secondary) })
+    }
+    match edit {
+      .Created(raw) => {
+        if raw == "" { desktop_note(body, computer_empty_file) } else { desktop_verbatim(body, raw) }
+      }
+      .Changed(before, after, was_empty, now_empty) => {
+        desktop_row(body, desktop_before, before, empty_file=was_empty, previous=reviewing)
+        desktop_row(body, desktop_after, after, empty_file=now_empty)
+      }
+    }
+  })
+  if edit is .Changed(before, after, _, _) {
+    let spacing = desktop_spacing(before, after)
+    if reviewing || spacing != "" {
+      desktop_card_note(at, fn() { if reviewing { said_beside(spacing, desktop_keep_original()) } else { spacing } },
+        inset=if reviewing { 0.0 } else { comma_tokens::space_md })
+    }
+  }
+}
+
+fn desktop_file_copy(at : view::View, r : ComputerRequest, file : link_core::ComputerFile, mine : Bool, continuous : Bool) -> Unit {
+  let name = desktop_file_name(file)
+  let line = match r.inspected {
+    Some(p) if file is .Append(_, _) || file is .Replace(_, _, _) => p.line
+    _ => 0
+  }
+  desktop_card_title(at, fn() {
+    if !continuous && r.inspected is None { desktop_folder_question(file) }
+    else { desktop_question(file, name) }
+  }, true, line~)
+  guard r.inspected is Some(p) else {
+    desktop_card_note(at, fn() { desktop_folder_scope(continuous) })
+    if file is .List { desktop_card_note(at, desktop_list_scope) }
+    desktop_card_note(at, desktop_change_folder)
+    return ()
+  }
+  if desktop_edit(file, p) is Some(edit) { desktop_show_edit(at, edit, true) }
+  else if file is .List {
+    desktop_card_note(at, fn() { desktop_names_only(mine) })
+    desktop_card_note(at, desktop_list_scope)
+    if p.before == "" {
+      desktop_heading(at, desktop_no_names)
+      desktop_card_note(at, desktop_change_folder)
+    } else { desktop_verbatim(at, p.before) }
+  }
+  else {
+    desktop_card_note(at, fn() { computer_private(mine) })
+    if p.before == "" { desktop_card_note(at, computer_empty_file) }
+    else { desktop_verbatim(at, p.before) }
+  }
+}
+
+fn Computer::desktop_review(self : Computer, slot : view::View, gen : Int, r : ComputerRequest, what : ComputerReview,
+  first : Bool, mine : Bool, details : signals::Signal[Bool], opened : signals::Signal[Option[String]], quiet : signals::Signal[Double],
+  protect : () -> Unit, summary : signals::Signal[Double], fit : () -> TerminalLayout) -> Unit {
+  let id = r.id
+  let permissions = what == .Permissions
+  let program = r.action is .Program(_, _)
+  let sending = what == .Preview && r.action is .File(file) && desktop_sends(file)
+  let pending = fn() { self.session.get() is Some(s) && s.generation == gen && s.connected &&
+    s.terminal is Some(t) && t.automatic != Some(id) && s.request is Some(req) &&
+    req.id == id && req.step == .Review(what) }
+  let blocked = fn() { !pending() || quiet.get() > 0.0 || !ui::this_window_focused() }
+  let label = fn() {
+    if program { if permissions { terminal_run() } else { terminal_view_action() } }
+    else if what == .Action { desktop_choose_folder() }
+    else if sending { say_send() }
+    else if r.action is .File(.Create(_, _)) { desktop_create() }
+    else { desktop_apply() }
+  }
+  // Opening the optional input must not undo the scroll check on a
+  // permissions notice, or let a long input be approved by folding it.
+  let input_read = signals::signal(true)
+  let notice_scroll = view::Scroll::new()
+  slot.switch_by(fn() { permissions && opened.get() == Some(id) }, fn(part : view::View, showing : Bool) {
+    let gap = comma_tokens::space_xs
+    let compact = fn() { details.get() || ui::font_scale() > 1.0 }
+    let pad = fn() { if showing { 0.0 } else { desktop_decision_pad(details.get()) } }
+    let current = fn() { part.alive() && part.tree.takes_presses(part.id()) &&
+      (opened.untracked() == Some(id)) == showing && !blocked() }
+    let scroll = if showing { view::Scroll::new() } else { notice_scroll }
+    let visible = signals::signal(false)
+    let bottom = fn() { visible.get() && terminal_preview_read(scroll.drawn_now(), scroll.reach()) }
+    let seen = fn() { visible.untracked() && terminal_preview_read(scroll.at(part.tree), scroll.most()) }
+    let buttons = signals::signal(terminal_button_height(part, .M))
+    let ready = if what == .Preview { read_first(part) } else { signals::signal(true) }
+    let needs_end = permissions || what == .Preview || !program
+    desktop_card_face(part, fit)
+    part.says(.By(fn() { Some(view::said(view::Role::Group, label=terminal_needs_review())) }))
+      .margin(fn() {
+        let layout = fit()
+        // Keep the toggle's baseline when the optional input is shorter.
+        let above = if showing && !details.get() { (layout.card - layout.review).max(0.0) } else { 0.0 }
+        (layout.card_left, above, 0.0, layout.clearance)
+      })
+    if showing && r.action is .Program(_, line) {
+      part.height(fn() { Some(fit().review) }).gap(fn() { fit().inset })
+      terminal_preview(part, line, first, mine, scroll, visible, fit)
+    } else {
+      desktop_reader(part, if program { desktop_program } else { desktop_files }, scroll, visible,
+        fn() { fit().card - buttons.get() - 2.0 * pad() }, summary, compact, fn(body : view::View) {
+          match r.action {
+            .Program(purpose, line) => {
+              desktop_card_title(body, fn() {
+                if permissions { desktop_permission(line == "") } else { terminal_request_summary(line == "") }
+              }, true)
+              desktop_verbatim(body, desktop_purpose(purpose))
+              desktop_card_note(body, desktop_unconfirmed)
+              if permissions {
+                desktop_card_note(body, desktop_risk)
+                desktop_card_note(body, fn() { desktop_output(mine) })
+              }
+            }
+            .File(file) => {
+              let automatic = fn() { self.session.get() is Some(s) && s.terminal is Some(t) && t.continuous is Some(_) }
+              body.switch_by(automatic, fn(content : view::View, direct : Bool) {
+                desktop_file_copy(content, r, file, mine, direct)
+              }, contents=true)
+              if r.path != "" {
+                body.show(fn() { details.get() }, fn(info : view::View) { desktop_location(info, r.path) }, contents=true, at_once=true)
+              }
+            }
+            _ => ()
+          }
+        }, icon=if program { invar_icons::monitor_play() } else { invar_icons::file_text() })
+    }
+    part.box(fn(row : view::View) {
+      desktop_computer_buttons(row)
+      let button = fn() { Some(terminal_button_height(row, .M)) }
+      // Only the controls can force a second row. The hint changes when
+      // scrolling to the end and must never move a button under a press.
+      row.row(true).lines_up(view::Along::Middle).gap(gap).fills_across(true).shrink(0.0)
+        .wraps(fn() {
+          let width = fit().card_width - 2.0 * comma_tokens::space_md
+          let room = if permissions { terminal_hint_width(row, width) } else {
+            width - terminal_button_width(row, .M, say_cancel()) - terminal_button_width(row, .M, label()) - 2.0 * gap
+          }
+          if room < 0.0 { Some(gap) } else { None }
+        }, reverse=true)
+        .margin(fn() { (comma_tokens::space_md, pad(), comma_tokens::space_md, pad()) })
+      let _ = row.on_layout(fn(_x, _y, _w, h) { buttons.set(h) })
+      // The folded notice must keep the same viewport when reaching its end
+      // replaces the scroll hint with the (possibly taller) reopen hint.
+      if permissions {
+        row.min_height(fn() {
+          let minimum = fit().decisions
+          if showing || input_read.get() { return Some(minimum) }
+          let width = match row.laid_size_told() { Some(size) => size.0; None => board_text_max }
+          Some(minimum.max(terminal_wrapped(row, desktop_read_input(), .Caption, terminal_hint_width(row, width))))
+        })
+      }
+      if permissions {
+        desktop_ui::Button(row, label=if showing { terminal_hide_action } else { terminal_show_input },
+          size=.S, kind=.Ghost, disabled=fn() { blocked() || (!showing && !bottom()) }, on_press=fn() {
+            if !current() || (!showing && !seen()) { return () }
+            protect()
+            if showing { input_read.set(seen()) }
+            opened.set(if showing { None } else { Some(id) })
+          }).width(fn() { Some(terminal_toggle_width(row)) }).min_height(button).shrink(0.0)
+      }
+      let hint = row.memo(fn() {
+        let _ = lang_seen()
+        if !pending() { computer_busy() }
+        else if needs_end && !bottom() { terminal_read_all() }
+        else if !showing && !input_read.get() { desktop_read_input() }
+        else { "" }
+      })
+      desktop_ui::Label(row, text=hint, ink=.Secondary, style=.Caption, lines=.Wrap).fill()
+        .says(terminal_says_text(hint))
+      desktop_ui::Button(row, label=say_cancel, kind=.Secondary,
+        disabled=blocked, on_press=fn() {
+          if !current() { return () }
+          protect()
+          self.decide(gen, id, what, false)
+        }).min_height(button).shrink(0.0)
+      let disabled = fn() { blocked() || !ready.get() || (needs_end && !bottom()) || (!showing && !input_read.get()) }
+      desktop_ui::Button(row, label~, said_by=fn() { if sending { computer_send(mine) } else { label() } },
+        kind=if permissions { .Secondary } else { .Accent }, disabled~, on_press=fn() {
+          if !current() || disabled() || (needs_end && !seen()) { return () }
+          protect()
+          if permissions { self.run_terminal(gen, id) }
+          else if program { self.show_permissions(gen, id) }
+          else { self.decide(gen, id, what, true) }
+        }).min_height(button).shrink(0.0)
+    })
+  })
+}
+
+fn desktop_receipt(slot : view::View, notice : DesktopFileNotice, folder : String,
+  summary : signals::Signal[Double], fit : () -> TerminalLayout) -> Unit {
+  desktop_card(slot, fit)
+  slot.margin(fn() { (fit().card_left, 0.0, 0.0, 0.0) })
+  desktop_reader(slot, desktop_files, view::Scroll::new(), signals::signal(false), fn() { fit().card },
+    summary, fn() { false }, fn(body : view::View) {
+      desktop_card_title(body, fn() { notice.headings().0 }, false)
+      if notice is .Result(result, _) {
+        // A list receipt keeps no names or count, including in continuous mode.
+        if result.receipt == .Sent && result.name == "" {
+          desktop_note(body, desktop_list_scope)
+          desktop_note(body, desktop_change_folder)
+        }
+        if result.edit is Some(edit) { desktop_show_edit(body, edit, false) }
+        if result.backup != "" {
+          desktop_note(body, fn() { desktop_backup(result.backup, result.receipt == .Unverified) })
+        }
+      }
+      desktop_location(body, folder)
+    })
+}

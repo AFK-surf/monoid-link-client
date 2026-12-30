@@ -1,4 +1,4 @@
-// An offer starts no terminal. Only an authorized Line can do that.
+// An offer starts no terminal. Only an authorized Program can do that.
 // After it ends, a new terminal needs a new local choice.
 import "link_core"
 import "link_model" as model
@@ -32,7 +32,7 @@ enum TerminalLineStatus {
 #derive(Eq)
 struct TerminalLine {
   id : String
-  heading : TerminalHeading
+  purpose : String
   status : TerminalLineStatus
 }
 
@@ -43,6 +43,9 @@ struct TerminalSession {
   automatic : Option[String]
   last_input : Option[(String, String)]
   recent : Option[TerminalLine]
+  // Path chosen here. A successful inspection supplies its stable identity.
+  folder : Option[(String, String)]
+  file_result : Option[(String, DesktopFileResult)]
   phase : TerminalPhase
   // The display can be released before ServerSyncDone clears this id.
   refresh : Int
@@ -54,6 +57,7 @@ struct TerminalSession {
 
 fn TerminalSession::new(continuous~ : Option[TerminalRoster] = None) -> TerminalSession {
   TerminalSession::{ continuous, automatic: None, last_input: None, recent: None,
+    folder: None, file_result: None,
     phase: .Waiting, refresh: 0, life: None, screen: "", cut: false, activity: .Input }
 }
 
@@ -146,9 +150,20 @@ fn terminal_shell() -> String {
   if ui::platform() == 3 { "powershell" } else { "zsh" }
 }
 
-fn Computer::ask_terminal(self : Computer, s : ComputerSession, t : TerminalSession, r : ComputerRequest) -> Unit {
+fn Computer::ask_terminal(self : Computer, session : ComputerSession, active : TerminalSession, r : ComputerRequest) -> Unit {
+  // Retire the previous action as soon as its replacement arrives, even
+  // before inspection or Ready. Screen and interrupt aren't new inputs.
+  let recent = if r.action is .Terminal(_) { active.recent } else { None }
+  let t = TerminalSession::{ ..active, recent, file_result: None }
+  let s = ComputerSession::{ ..session, terminal: Some(t) }
   match r.action {
-    .Terminal(.Line(line)) if (t.phase == .Waiting || t.phase == .Running) && link_core::valid_computer_line(line) => {
+    .File(file) => {
+      if !link_core::valid_computer_file(file) { self.finish(s, r, .Failed); return () }
+      if t.folder is Some((path, _)) { self.check_folder(s, t, r, path) }
+      else { self.advance(s, r) }
+    }
+    .Program(purpose, line) if (t.phase == .Waiting || t.phase == .Running) &&
+      link_core::valid_computer_purpose(purpose) && link_core::valid_computer_line(line) => {
       if t.continuous is None { self.advance(s, r); return () }
       let next = TerminalSession::{ ..t, automatic: Some(r.id) }
       self.allow(ComputerSession::{ ..s, terminal: Some(next) }, r, "")
@@ -161,19 +176,26 @@ fn Computer::ask_terminal(self : Computer, s : ComputerSession, t : TerminalSess
   }
 }
 
-fn Computer::run_terminal(self : Computer, gen : Int, id : String) -> Unit {
+fn Computer::show_permissions(self : Computer, gen : Int, id : String) -> Unit {
   guard self.pending(gen, id, .Review(.Action)) is Some((s, r)) &&
+    r.action is .Program(_, _) else { return () }
+  self.advance(s, ComputerRequest::{ ..r, step: .Review(.Permissions) })
+}
+
+fn Computer::run_terminal(self : Computer, gen : Int, id : String) -> Unit {
+  guard self.pending(gen, id, .Review(.Permissions)) is Some((s, r)) &&
     s.terminal is Some(t) && (t.phase == .Waiting || t.phase == .Running) &&
-    r.action is .Terminal(.Line(line)) && link_core::valid_computer_line(line) else { return () }
+    r.action is .Program(purpose, line) && link_core::valid_computer_purpose(purpose) &&
+    link_core::valid_computer_line(line) else { return () }
   self.allow(s, r, "")
 }
 
-/// Ready for a file or a stale approval cannot enter this path. Retain
-/// the connection permit across requests, including while the user reads.
+/// The desktop uses both permits even for inspecting the chosen folder.
+/// A legacy single-permit Ready cannot enter this path.
 fn Computer::terminal_ready(self : Computer, gen : Int, id : String, permit : model::ComputerPermit, life : model::ComputerPermit) -> Unit {
   // A stale Ready cannot retire the current terminal or supply its reason.
   guard self.session.untracked() is Some(waiting) && waiting.generation == gen && waiting.connected &&
-    waiting.request is Some(r) && r.id == id && r.step == .Checking && r.action is .Terminal(_) &&
+    waiting.request is Some(r) && r.id == id && r.step == .Checking &&
     waiting.terminal is Some(t) else {
     let _ = self.live(gen)
     return ()
@@ -205,24 +227,22 @@ fn Computer::send_terminal(self : Computer, gen : Int, id : String, input : link
     self.terminal_failed(s, t, r)
     return ()
   }
-  // Both modes get the heading. Only a continuous dispatch starts the
+  // Keep the AI's claim separate from the input. Only continuous mode starts the
   // separate verbatim reader, which then follows inputs after switching back.
-  let next = if input is .Line(line) {
-    let heading = terminal_heading(line, ui::platform() == 3)
-    let recent = TerminalLine::{ id, heading, status: .Sent }
+  let next = if input is .Line(line) && r.action is .Program(purpose, _) {
+    let recent = TerminalLine::{ id, purpose, status: .Sent }
     let last_input = if t.continuous is Some(_) || t.last_input is Some(_) { Some((id, line)) } else { None }
-    TerminalSession::{ ..t, activity, last_input, recent: Some(recent),
+    TerminalSession::{ ..t, activity, last_input, recent: Some(recent), file_result: None,
       phase: if t.phase == .Waiting { .Launching } else { t.phase } }
   } else { TerminalSession::{ ..t, activity } }
   self.session.set(Some(ComputerSession::{ ..s, terminal: Some(next) }))
 }
 
-// A declined proposal can have the same heading as the last dispatched
-// input. Replace only the folded summary, leaving the sent reader alone.
+// A declined proposal can repeat a purpose without replacing the sent reader.
 fn ComputerSession::declined_line(self : ComputerSession, r : ComputerRequest) -> ComputerSession {
-  guard self.terminal is Some(t) && r.action is .Terminal(.Line(line)) else { return self }
-  let recent = TerminalLine::{ id: r.id, heading: terminal_heading(line, ui::platform() == 3), status: .Declined }
-  ComputerSession::{ ..self, terminal: Some(TerminalSession::{ ..t, recent: Some(recent) }) }
+  guard self.terminal is Some(t) && r.action is .Program(purpose, _) else { return self }
+  let recent = TerminalLine::{ id: r.id, purpose, status: .Declined }
+  ComputerSession::{ ..self, terminal: Some(TerminalSession::{ ..t, recent: Some(recent), file_result: None }) }
 }
 
 /// At Checking show the decision now, but await Ready to reply. At Starting
@@ -232,7 +252,12 @@ fn Computer::confirm_each(self : Computer, gen : Int) -> Bool {
   guard self.live(gen) is Some(s) && s.terminal is Some(t) && t.continuous is Some(_) else { return false }
   let next = ComputerSession::{ ..s, terminal: Some(TerminalSession::{ ..t, continuous: None }) }
   if s.request is Some(r) && t.automatic == Some(r.id) {
-    if r.step == .Starting { self.finish(next, r, .Declined); return true }
+    // An inspection hasn't sent text to the AI or begun a write. Retire
+    // it now, including if its local answer is waiting in the same frame.
+    if r.step == .Starting || (r.step == .Working && r.action is .File(_) && r.inspected is None) {
+      self.finish(next, r, .Declined)
+      return true
+    }
     if r.step == .Checking { self.session.set(Some(next.declined_line(r))); return true }
   }
   self.session.set(Some(next))
@@ -264,7 +289,8 @@ fn Computer::terminal_screen(self : Computer, gen : Int, id : Option[String], sc
   guard self.live(gen) is Some(s) && s.connected && s.terminal is Some(t) && t.life is Some(_) &&
     t.phase != .Waiting else { return () }
   if id is Some(op) {
-    guard s.request is Some(r) && r.id == op && r.step == .Working && r.action is .Terminal(_) else { return () }
+    guard s.request is Some(r) && r.id == op && r.step == .Working &&
+      (r.action is .Terminal(_) || r.action is .Program(_, _)) else { return () }
   }
   let over = ended || t.phase == .Ended
   let reply = link_core::ComputerReply::Terminal(screen, over, cut)
@@ -287,8 +313,9 @@ fn Computer::terminal_screen(self : Computer, gen : Int, id : Option[String], sc
   // to wait for. Never let queued input follow an exited terminal.
   if over {
     match s.request {
+      Some(r) if r.action is .File(_) => { self.stop(disconnect=true); return () }
       Some(r) if r.step == .Working || r.step is .Finishing(_) => ()
-      _ => { self.stop(); (self.flow.say)(terminal_ended()); return () }
+      _ => { self.stop(); (self.stop_notice)(terminal_ended()); return () }
     }
   }
   self.session.set(Some(current))

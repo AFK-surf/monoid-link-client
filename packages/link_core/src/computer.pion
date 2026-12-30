@@ -14,12 +14,25 @@ pub enum ComputerTerminal {
   Interrupt
 }
 
+///| One operation in the folder chosen on this computer. Names are single leaves.
+pub enum ComputerFile {
+  List
+  Read(String)
+  Create(String, String)
+  Append(String, String)
+  ///| Name, exact old text and its replacement.
+  Replace(String, String, String)
+}
+
 pub enum ComputerAction {
   ReadText
   ///| Suggested leaf name and contents. The person chooses where to put it.
   SaveText(String, String)
   CopyText(String)
   Terminal(ComputerTerminal)
+  File(ComputerFile)
+  ///| The agent's unverified explanation and one exact block of input.
+  Program(String, String)
 }
 
 pub enum ComputerReply {
@@ -30,6 +43,8 @@ pub enum ComputerReply {
   Terminal(String, Bool, Bool)
   Declined
   Failed
+  ///| A file may have changed, but the result could not be verified.
+  Unverified
 }
 
 pub enum ComputerItem {
@@ -39,6 +54,8 @@ pub enum ComputerItem {
   Request(String, ComputerAction)
   Reply(String, ComputerReply)
   Closed
+  ///| File proposals and separately authorized program input.
+  DesktopOffer(String)
 }
 
 pub struct ComputerFrame {
@@ -48,6 +65,8 @@ pub struct ComputerFrame {
 }
 
 pub let computer_text_max_bytes : Int = 16384
+pub let computer_file_notice : String = "想操作你选择的文件夹里的文本文件"
+pub let computer_program_notice : String = "想在这台电脑上运行程序"
 let computer_form : Int = 1
 let tag_computer : String = "monoid.link/computer/v1\u{0000}"
 // Space for a full text, the name and the CBOR fields. Even a refusal has the same sealed size.
@@ -97,13 +116,52 @@ pub fn valid_computer_name(name : String) -> Bool {
   }
 }
 
+///| Each proposal shares one text budget. Check the actual file and final text separately.
+pub fn valid_computer_file(file : ComputerFile) -> Bool {
+  match file {
+    ComputerFile::List => true
+    ComputerFile::Read(name) => valid_computer_name(name)
+    ComputerFile::Create(name, text) => valid_computer_name(name) && valid_computer_text(text)
+    ComputerFile::Append(name, text) => text != "" && valid_computer_name(name) && valid_computer_text(text)
+    ComputerFile::Replace(name, old, text) => valid_computer_name(name) && old != "" &&
+      old.length() <= computer_text_max_bytes && text.length() <= computer_text_max_bytes - old.length() &&
+      old != text && valid_computer_text(old) && valid_computer_text(text)
+  }
+}
+
+///| Keep the agent's words on one line and inside the desktop's own quotation marks.
+pub fn valid_computer_purpose(purpose : String) -> Bool {
+  if validate_join_text(purpose, "purpose") is Err(_) || !valid_computer_text(purpose) { return false }
+  for cp in text_cps(purpose) {
+    if "\"'\u{60}“”‘’„‟‚‛«»‹›「」『』｢｣〝〞〟＂＇".contains(cp_text(cp)) { return false }
+  }
+  true
+}
+
+fn valid_computer_list(text : String) -> Bool {
+  if text == "" { return true }
+  if !valid_computer_text(text) || text.starts_with("\n") || text.ends_with("\n") || text.contains("\n\n") { return false }
+  for name in text.split("\n") {
+    if !valid_computer_name(name.to_string()) { return false }
+  }
+  true
+}
+
 ///| Use only after matching the active session and outstanding request ID.
 pub fn computer_reply_matches(action : ComputerAction, reply : ComputerReply) -> Bool {
   match (action, reply) {
-    (ComputerAction::ReadText, ComputerReply::Text(text)) => valid_computer_text(text)
+    (ComputerAction::ReadText, ComputerReply::Text(text)) |
+    (ComputerAction::File(ComputerFile::Read(_)), ComputerReply::Text(text)) => valid_computer_text(text)
+    (ComputerAction::File(ComputerFile::List), ComputerReply::Text(text)) => valid_computer_list(text)
+    (ComputerAction::File(file), ComputerReply::Saved) |
+    (ComputerAction::File(file), ComputerReply::Unverified) => match file {
+      ComputerFile::Create(_, _) | ComputerFile::Append(_, _) | ComputerFile::Replace(_, _, _) => true
+      ComputerFile::List | ComputerFile::Read(_) => false
+    }
     (ComputerAction::SaveText(_, _), ComputerReply::Saved) => true
     (ComputerAction::CopyText(_), ComputerReply::Copied) => true
-    (ComputerAction::Terminal(_), ComputerReply::Terminal(screen, _, _)) => valid_computer_screen(screen)
+    (ComputerAction::Terminal(_), ComputerReply::Terminal(screen, _, _)) |
+    (ComputerAction::Program(_, _), ComputerReply::Terminal(screen, _, _)) => valid_computer_screen(screen)
     (_, ComputerReply::Declined) | (_, ComputerReply::Failed) => true
     _ => false
   }
@@ -134,6 +192,33 @@ fn computer_text(text : String) -> Result[cbor::CborValue, CoreError] {
   Ok(cbor::CborValue::Text(text))
 }
 
+fn computer_line(line : String) -> Result[cbor::CborValue, CoreError] {
+  if !valid_computer_line(line) {
+    return Err(CoreError::InvalidInput("use visible terminal input of at most 4096 UTF-8 bytes"))
+  }
+  Ok(cbor::CborValue::Text(line))
+}
+
+fn computer_file_fields(file : ComputerFile, fields : Array[(cbor::CborValue, cbor::CborValue)]) -> Result[String, CoreError] {
+  if !valid_computer_file(file) { return Err(CoreError::InvalidInput("invalid computer file request")) }
+  match file {
+    ComputerFile::List => Ok("list")
+    ComputerFile::Read(name) => {
+      fields.push(kv("name", cbor::CborValue::Text(name)))
+      Ok("read")
+    }
+    ComputerFile::Create(name, text) | ComputerFile::Append(name, text) | ComputerFile::Replace(name, _, text) => {
+      fields.push(kv("name", cbor::CborValue::Text(name)))
+      fields.push(kv("text", cbor::CborValue::Text(text)))
+      if file is ComputerFile::Replace(_, old, _) {
+        fields.push(kv("old", cbor::CborValue::Text(old)))
+        return Ok("replace")
+      }
+      if file is ComputerFile::Create(_, _) { Ok("create") } else { Ok("append") }
+    }
+  }
+}
+
 fn computer_frame_bytes(frame : ComputerFrame) -> Result[Bytes, CoreError] {
   if frame.expires_at_ms <= 0L {
     return Err(CoreError::InvalidInput("a computer session must expire"))
@@ -144,12 +229,12 @@ fn computer_frame_bytes(frame : ComputerFrame) -> Result[Bytes, CoreError] {
   ]
   let kind = match frame.item {
     ComputerItem::Offer => "offer"
-    ComputerItem::TerminalOffer(shell) => {
+    ComputerItem::TerminalOffer(shell) | ComputerItem::DesktopOffer(shell) => {
       if shell != "zsh" && shell != "powershell" {
         return Err(CoreError::InvalidInput("unsupported computer terminal"))
       }
       fields.push(kv("shell", cbor::CborValue::Text(shell)))
-      "offer"
+      if frame.item is ComputerItem::DesktopOffer(_) { "desktop" } else { "offer" }
     }
     ComputerItem::Closed => "closed"
     ComputerItem::Request(id, action) => {
@@ -168,12 +253,18 @@ fn computer_frame_bytes(frame : ComputerFrame) -> Result[Bytes, CoreError] {
           fields.push(kv("text", computer_text(text)?))
           "copy_text"
         }
+        ComputerAction::File(file) => computer_file_fields(file, fields)?
+        ComputerAction::Program(purpose, line) => {
+          if !valid_computer_purpose(purpose) {
+            return Err(CoreError::InvalidInput("use one visible purpose of up to 80 characters without quotes"))
+          }
+          fields.push(kv("purpose", cbor::CborValue::Text(purpose)))
+          fields.push(kv("text", computer_line(line)?))
+          "program"
+        }
         ComputerAction::Terminal(input) => match input {
           ComputerTerminal::Line(line) => {
-            if !valid_computer_line(line) {
-              return Err(CoreError::InvalidInput("use visible terminal input of at most 4096 UTF-8 bytes"))
-            }
-            fields.push(kv("text", cbor::CborValue::Text(line)))
+            fields.push(kv("text", computer_line(line)?))
             "terminal"
           }
           ComputerTerminal::Screen => "screen"
@@ -204,6 +295,7 @@ fn computer_frame_bytes(frame : ComputerFrame) -> Result[Bytes, CoreError] {
         }
         ComputerReply::Declined => "declined"
         ComputerReply::Failed => "failed"
+        ComputerReply::Unverified => "unverified"
       }
       fields.push(kv("result", cbor::CborValue::Text(what)))
       "reply"
@@ -220,12 +312,21 @@ fn computer_of_bytes(data : Bytes) -> Result[ComputerFrame, CoreError] {
       None => ComputerItem::Offer
       Some(_) => ComputerItem::TerminalOffer(cbor_req_text(fields, "shell")?)
     }
+    "desktop" => ComputerItem::DesktopOffer(cbor_req_text(fields, "shell")?)
     "closed" => ComputerItem::Closed
     "request" => {
       let action = match cbor_req_text(fields, "action")? {
         "read_text" => ComputerAction::ReadText
         "save_text" => ComputerAction::SaveText(cbor_req_text(fields, "name")?, cbor_req_text(fields, "text")?)
         "copy_text" => ComputerAction::CopyText(cbor_req_text(fields, "text")?)
+        "list" => ComputerAction::File(ComputerFile::List)
+        "read" => ComputerAction::File(ComputerFile::Read(cbor_req_text(fields, "name")?))
+        "create" => ComputerAction::File(ComputerFile::Create(cbor_req_text(fields, "name")?, cbor_req_text(fields, "text")?))
+        "append" => ComputerAction::File(ComputerFile::Append(cbor_req_text(fields, "name")?, cbor_req_text(fields, "text")?))
+        "replace" => ComputerAction::File(ComputerFile::Replace(
+          cbor_req_text(fields, "name")?, cbor_req_text(fields, "old")?, cbor_req_text(fields, "text")?,
+        ))
+        "program" => ComputerAction::Program(cbor_req_text(fields, "purpose")?, cbor_req_text(fields, "text")?)
         "terminal" => ComputerAction::Terminal(ComputerTerminal::Line(cbor_req_text(fields, "text")?))
         "screen" => ComputerAction::Terminal(ComputerTerminal::Screen)
         "interrupt" => ComputerAction::Terminal(ComputerTerminal::Interrupt)
@@ -243,6 +344,7 @@ fn computer_of_bytes(data : Bytes) -> Result[ComputerFrame, CoreError] {
         )
         "declined" => ComputerReply::Declined
         "failed" => ComputerReply::Failed
+        "unverified" => ComputerReply::Unverified
         _ => return Err(CoreError::UnknownKind("unknown computer reply"))
       }
       ComputerItem::Reply(cbor_req_uuid(fields, "request_id")?, reply)
@@ -268,8 +370,18 @@ fn computer_info(channel_id : String, sender_id : String, recipient_id : String)
   Ok(concat_all([tag_computer.to_bytes(), computer_id(channel_id)?, computer_id(sender_id)?, computer_id(recipient_id)?]))
 }
 
+// Request details stay inside the box. Keep legacy summaries compatible.
+fn check_computer_notice(item : ComputerItem, text : String) -> Result[Unit, CoreError] {
+  match item {
+    ComputerItem::Request(_, ComputerAction::File(_)) if text != computer_file_notice =>
+      Err(CoreError::InvalidPreview("use the fixed file request notice"))
+    ComputerItem::Request(_, ComputerAction::Program(_, _)) if text != computer_program_notice =>
+      Err(CoreError::InvalidPreview("use the fixed program request notice"))
+    _ => Ok(())
+  }
+}
+
 // The public summary and optional display names are also authenticated by the box.
-// The caller supplies a fixed, localized summary with no names of files or private data.
 fn computer_preview(message : StructuredMessage) -> Result[Bytes, CoreError] {
   if !(message.kind is MessageKind::Message) {
     return Err(CoreError::InvalidPreview("a computer message needs an ordinary summary"))
@@ -298,6 +410,7 @@ pub fn seal_computer_message(
   message : StructuredMessage,
 ) -> Result[String, CoreError] {
   let info = computer_info(channel_id, sender_id, recipient_id)?
+  check_computer_notice(frame.item, message.text)?
   let aad = computer_preview(message)?
   if random.length() != computer_random_len() {
     return Err(CoreError::InvalidLength("a computer message takes 64 fresh random bytes"))
@@ -346,7 +459,7 @@ pub fn is_computer_message(body : String) -> Bool {
   computer_parts(body) is Ok(_)
 }
 
-fn computer_parts(body : String) -> Result[(Bytes, Bytes), CoreError] {
+fn computer_parts(body : String) -> Result[(Bytes, Bytes, String), CoreError] {
   let invalid = CoreError::InvalidEncoding("invalid computer message")
   if !has_computer_message(body) { return Err(invalid) }
   // The JSON parser counts the root object as well as each of its four to six values.
@@ -369,7 +482,7 @@ fn computer_parts(body : String) -> Result[(Bytes, Bytes), CoreError] {
   let sealed = match b64url_decode(box) { Ok(b) => b; Err(_) => return Err(invalid) }
   if sealed.length() != computer_box_len || b64url_encode(sealed) != box { return Err(invalid) }
   if sealed[0].to_int() != computer_form { return Err(CoreError::UnknownKind("unknown computer version")) }
-  Ok((aad, sealed))
+  Ok((aad, sealed, text))
 }
 
 fn open_computer_frame(pt : Bytes) -> Result[ComputerFrame, CoreError] {
@@ -398,7 +511,7 @@ pub fn open_computer_message(
   body : String,
 ) -> Result[ComputerFrame, CoreError] {
   let info = computer_info(channel_id, sender_id, recipient_id)?
-  let (aad, sealed) = computer_parts(body)?
+  let (aad, sealed, text) = computer_parts(body)?
   let cut = 1 + hpke::xwing_enc_len
   let rx = match hpke::setup_recipient(hpke_suite_v2()?, sealed.slice(1, cut), recipient_sk, info) {
     Ok(ctx) => ctx
@@ -409,5 +522,7 @@ pub fn open_computer_message(
   let mut pt = match opened { Ok(b) => b; Err(_) => return Err(CoreError::DecryptFailed) }
   let frame = open_computer_frame(pt)
   wipe_bytes(mut pt)
-  frame
+  let opened_frame = frame?
+  check_computer_notice(opened_frame.item, text)?
+  Ok(opened_frame)
 }

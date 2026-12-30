@@ -4,26 +4,46 @@ import "link_core"
 import "link_ui"
 import "link_keystore"
 
+// Only a local command can choose the mode. A peer cannot change it by
+// sending an offer, and a shell alone never implies permission to use files.
+#derive(Eq)
+enum ComputerMode {
+  Text
+  Terminal(String)
+  Desktop(String)
+}
+
+fn ComputerMode::needs_live_notice(self : ComputerMode) -> Bool {
+  match self {
+    .Text => false
+    .Terminal(_) | .Desktop(_) => true
+  }
+}
+
 #derive(Eq)
 struct ComputerTarget {
   account : Int
   generation : Int
   channel : String
   agent : String
-  // None is the original text-only offer. This choice never comes from a frame.
-  shell : Option[String]
+  mode : ComputerMode
 }
 
 fn computer_target(account : Int, cmd : link_ui::ComputerCmd) -> Option[ComputerTarget] {
   match cmd {
-    .Connect(g, cid, lid) => Some(ComputerTarget::{ account, generation: g, channel: cid, agent: lid, shell: None })
-    .ConnectTerminal(g, cid, lid, shell) => Some(ComputerTarget::{ account, generation: g, channel: cid, agent: lid, shell: Some(shell) })
+    .Connect(g, cid, lid) => Some(ComputerTarget::{ account, generation: g, channel: cid, agent: lid, mode: .Text })
+    .ConnectTerminal(g, cid, lid, shell) => Some(ComputerTarget::{ account, generation: g, channel: cid, agent: lid, mode: .Terminal(shell) })
+    .ConnectDesktop(g, cid, lid, shell) => Some(ComputerTarget::{ account, generation: g, channel: cid, agent: lid, mode: .Desktop(shell) })
     _ => None
   }
 }
 
 fn ComputerTarget::offer(self : ComputerTarget) -> link_core::ComputerItem {
-  match self.shell { Some(shell) => .TerminalOffer(shell); None => .Offer }
+  match self.mode {
+    .Text => .Offer
+    .Terminal(shell) => .TerminalOffer(shell)
+    .Desktop(shell) => .DesktopOffer(shell)
+  }
 }
 
 // All of these must still agree at consent and at send. In particular, neither the
@@ -105,7 +125,7 @@ struct ComputerSlot {
   mut target : Option[ComputerTarget]
   mut session : Option[ComputerSession]
   mut pending : Option[ComputerPending]
-  // Only an approved Line followed by a confirmed live result can set this.
+  // Only approved input followed by a confirmed live result can set this.
   mut terminal_live : Bool
   // A notification overlaps a reply POST. Store no input from that read.
   mut terminal_dirty : Bool
@@ -176,8 +196,12 @@ fn publish_account_locked(computer : Option[ComputerDesk], emit : (link_ui::Ev) 
   gen
 }
 
-fn ComputerDesk::supports(self : ComputerDesk, shell : String) -> Bool {
-  (self.platform == .NativeMacos && shell == "zsh") || (self.platform == .NativeWindows && shell == "powershell")
+fn ComputerDesk::supports(self : ComputerDesk, mode : ComputerMode) -> Bool {
+  match mode {
+    .Text => true
+    .Terminal(shell) | .Desktop(shell) =>
+      (self.platform == .NativeMacos && shell == "zsh") || (self.platform == .NativeWindows && shell == "powershell")
+  }
 }
 
 // Created inside each producer, with the account it actually read and its unwrapped emitter.
@@ -259,8 +283,10 @@ fn computer_box(world : World, session : ComputerSession, item : link_core::Comp
   let text = match item {
     link_core::ComputerItem::Offer => "已连接电脑，每次操作都需要本人同意。"
     link_core::ComputerItem::TerminalOffer(_) => "已共享电脑终端。运行方式由电脑主人决定。"
+    link_core::ComputerItem::DesktopOffer(_) => "已连接电脑。操作方式由电脑主人决定。"
     link_core::ComputerItem::Closed => "已断开电脑。"
-    _ => "已答复电脑操作请求。"
+    link_core::ComputerItem::Reply(_, _) => "已答复电脑操作请求。"
+    link_core::ComputerItem::Request(_, _) => return Err("only the selected agent can request an action")
   }
   let seed = random_bytes_or_err(world, link_core::computer_random_len())?
   let body = link_core::seal_computer_message(
@@ -289,7 +315,7 @@ fn ComputerFeed::route(self : ComputerFeed, world : World, cmd : link_ui::Comput
         slot.last = t.generation
         slot.closing = None
         slot.target = Some(t)
-        if t.shell is Some(shell) && !self.desk.supports(shell) {
+        if !self.desk.supports(t.mode) {
           (self.emit)(slot.stop(link_ui::ComputerStop::Unsupported))
         } else if !computer_uuid(t.channel) || !computer_uuid(t.agent) {
           (self.emit)(slot.stop(link_ui::ComputerStop::Unavailable))
@@ -356,7 +382,7 @@ fn ComputerFeed::route(self : ComputerFeed, world : World, cmd : link_ui::Comput
               let ack = match reply {
                 .Text(_) => link_core::ComputerReply::Text("")
                 .Terminal(_, ended, truncated) => link_core::ComputerReply::Terminal("", ended, truncated)
-                _ => reply
+                .Saved | .Copied | .Declined | .Failed | .Unverified => reply
               }
               next = Some(link_ui::Cmd::Computer(link_ui::ComputerCmd::Finish(g, id, ack)))
             }

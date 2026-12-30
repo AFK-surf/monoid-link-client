@@ -1,0 +1,164 @@
+// Exercise the desktop's signed requests without a system terminal or file system.
+import "link_core"
+import "link_ui"
+
+test "computer desktop: each offer accepts only its own proposals and live controls" {
+  let feed = pc_feed("room", [], fn(_ : link_ui::Ev) -> Unit {})
+  let target = ComputerTarget::{ account: 0, generation: 1, channel: "room", agent: "agent", mode: .Text }
+  let terminal = ComputerTarget::{ ..target, mode: .Terminal("zsh") }
+  let desktop = ComputerTarget::{ ..target, mode: .Desktop("zsh") }
+  let text : Array[link_core::ComputerAction] = [.ReadText, .SaveText("a.txt", "a"), .CopyText("a")]
+  let files : Array[link_core::ComputerAction] = [
+    .File(.List), .File(.Read("a.txt")), .File(.Create("a.txt", "a")), .File(.Append("a.txt", "b")),
+    .File(.Replace("a.txt", "a", "b")), .Program("整理文档", "input"),
+  ]
+  let controls : Array[link_core::ComputerAction] = [.Terminal(.Screen), .Terminal(.Interrupt)]
+  feed.desk.slot.with_lock(fn(slot : ComputerSlot) -> Unit {
+    for live in [false, true] {
+      slot.terminal_live = live
+      for t in [target, terminal, desktop] {
+        for a in text { debug_assert(slot.accepts(a, t) == (t.mode is .Text), "text only") }
+        for a in files { debug_assert(slot.accepts(a, t) == (t.mode is .Desktop(_)), "desktop only") }
+        debug_assert(slot.accepts(.Terminal(.Line("")), t) == (t.mode is .Terminal(_)), "raw input only on legacy terminals")
+        for control in controls {
+          debug_assert(slot.accepts(control, t) == (live && t.mode != .Text), "same live program required")
+        }
+      }
+    }
+  })
+  debug_assert(computer_kind(files[0]) is .File(.List) && computer_kind(files[1]) is .File(.Read("")) &&
+    computer_kind(files[2]) is .File(.Create("", "")) && computer_kind(files[3]) is .File(.Append("", "")) &&
+    computer_kind(files[4]) is .File(.Replace("", "", "")) && computer_kind(files[5]) is .Program("", ""),
+    "retain only the action and file variants")
+}
+
+test "computer desktop: a file never starts or stops a program and an uncertain write gets one private receipt" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1910, lin, [maya])
+  let (lid, other) = (ao_uuid(1911), ao_uuid(1912))
+  ao_admit(r, maya, lid, Some(maya.root), "Iris")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take, platform=.NativeWindows)
+    pc_command(w, cfg, f, .ConnectDesktop(1, r.cid, lid, "zsh"))
+    debug_assert(events[0] is .Stopped(1, .Unsupported) && f.watch() is None, "same platform checks as a terminal")
+    pc_command(w, cfg, f, .ConnectDesktop(2, r.cid, lid, "powershell"))
+    let s = pc_session(f)
+    debug_assert(s.pin.owner == maya.root.to_imm() && s.target.mode is .Desktop("powershell"), "chosen AI and mode")
+    let old = pc_propose(w, cfg, r, s, lin, ao_uuid(1913), .File(.Read("SECRET.txt")))
+    let _ = hydrate_all_native_opts(w, cfg, false, take, computer=Some(f))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 2 && pc_session(f).point.seq == old.point.seq, "history never asks")
+    let write = ao_uuid(1914)
+    let _ = pc_propose(w, cfg, r, pc_session(f), lin, write, .File(.Replace("SECRET.txt", "SECRET_OLD", "SECRET_NEW")))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 3 && events[2] is .Asked(2, rid, .File(.Replace("SECRET.txt", "SECRET_OLD", "SECRET_NEW"))) &&
+      rid == write && f.route(w, .Finish(2, write, .Unverified)) is None && f.route(w, .Finish(2, write, .Saved)) is None,
+      "the exact request and no write outcome before the permit")
+    let (once, life) = pc_terminal_ready(w, cfg, f, events, write)
+    guard f.route(w, .Finish(2, write, .Unverified)) is Some(.Computer(cmd)) else { panic("write receipt") }
+    debug_assert(cmd is .Finish(2, _, .Unverified), "uncertainty has no payload")
+    f.execute(w, cfg, cmd)
+    f.execute(w, cfg, cmd)
+    debug_assert(events.length() == 5 && events[4] is .Finished(2, _, .Unverified) && !once.active(0L, 0L) &&
+      life.active(0L, 0L), "one receipt, connection remains active")
+
+    let dup = pc_propose(w, cfg, r, pc_session(f), lin, write, .Program("整理文档", "SECRET_LINE"))
+    let screen = pc_terminal(w, cfg, r, dup, lin, ao_uuid(1915), .Screen)
+    let _ = pc_terminal(w, cfg, r, screen, lin, ao_uuid(1916), .Line("SECRET_LINE"))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 5, "no reused id, screen before a program or raw input")
+    let input = ao_uuid(1917)
+    let _ = pc_propose(w, cfg, r, pc_session(f), lin, input, .Program("整理文档", "SECRET_LINE"))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events[5] is .Asked(2, _, .Program("整理文档", "SECRET_LINE")) &&
+      f.route(w, .Finish(2, input, .Terminal("", false, false))) is None, "fresh approval for program input")
+    let _ = pc_terminal_ready(w, cfg, f, events, input)
+    pc_command(w, cfg, f, .Finish(2, input, .Terminal("SECRET_SCREEN", false, false)))
+    let read = ao_uuid(1918)
+    let _ = pc_propose(w, cfg, r, pc_session(f), lin, read, .File(.Read("SECRET.txt")))
+    pc_dirty(w, cfg, f, r.cid, take)
+    let (reading, connected) = pc_terminal_ready(w, cfg, f, events, read)
+    pc_command(w, cfg, f, .Finish(2, read, .Failed))
+    debug_assert(events[10] is .Finished(2, _, .Failed) && !reading.active(0L, 0L) && connected.active(0L, 0L) &&
+      life.active(0L, 0L), "file failure leaves the program and connection alone")
+    let last = ao_uuid(1919)
+    let _ = pc_terminal(w, cfg, r, pc_session(f), lin, last, .Screen)
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events[11] is .Asked(2, _, .Terminal(.Screen)), "still the same terminal")
+    pc_command(w, cfg, f, .Finish(2, last, .Failed))
+    debug_assert(events.length() == 14 && events[12] is .Finished(2, _, .Failed) && events[13] is .Stopped(2, .Failed) &&
+      !life.active(0L, 0L) && !connected.active(0L, 0L), "terminal failure ends the connection")
+    for m in kept_messages_native(w, cfg.home_dir, r.cid) {
+      debug_assert(!m.body.contains("SECRET") && !m.body.contains("整理文档") && !m.body.contains(write), "no private cache")
+    }
+  }))
+  seen.sound()
+  let messages = AoSeen::{ ..seen, posts: [] }
+  for p in seen.posts { if p.0.ends_with("/envelopes") { messages.posts.push(p) } }
+  let offer = pc_sent(AoSeen::{ ..seen, posts: [messages.posts[0]] }, r, lin, lid, other)
+  let answer = pc_sent(AoSeen::{ ..seen, posts: [messages.posts[3]] }, r, lin, lid, other)
+  debug_assert(offer.item is .DesktopOffer("powershell") && answer.item is .Reply(id, .Unverified) && id == ao_uuid(1914) &&
+    offer.session_id == answer.session_id, "private offer and receipt for the same session")
+  pc_private(seen, ["SECRET", "整理文档"])
+}
+
+test "computer desktop: stale file content and permits cannot cross a new agent or a directed close" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1920, lin, [maya])
+  let (first, second, id) = (ao_uuid(1921), ao_uuid(1922), ao_uuid(1923))
+  ao_admit(r, lin, first, Some(lin.root), "Iris")
+  ao_admit(r, maya, second, Some(maya.root), "Iris")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, .ConnectDesktop(1, r.cid, first, "zsh"))
+    let s = pc_session(f)
+    let _ = pc_propose(w, cfg, r, s, lin, id, .File(.Read("draft.txt")))
+    pc_dirty(w, cfg, f, r.cid, take)
+    let (one, life) = pc_terminal_ready(w, cfg, f, events, id)
+    guard f.route(w, .Finish(1, id, .Text("LOCAL_SECRET"))) is Some(.Computer(cmd)) else { panic("queued file reply") }
+    debug_assert(cmd is .Finish(1, _, .Text("")), "no data in the ordinary command queue")
+    pc_command(w, cfg, f, .ConnectDesktop(2, r.cid, second, "zsh"))
+    let next = pc_session(f)
+    debug_assert(s.id != next.id && !one.active(0L, 0L) && !life.active(0L, 0L) &&
+      events[3] is .Stopped(1, .ByMe) && events[4] is .Connected(2, _), "retire both permits before switching")
+    let _ = pc_propose(w, cfg, r, next, lin, id, .File(.List))
+    pc_dirty(w, cfg, f, r.cid, take)
+    f.execute(w, cfg, cmd)
+    debug_assert(events.length() == 6 && events[5] is .Asked(2, _, .File(.List)) &&
+      f.route(w, .Allow(1, id)) is None && f.route(w, .Stop(1)) is None && f.route(w, .Finish(2, id, .Text("a.txt"))) is None,
+      "the same id must be authorized anew for the new AI")
+    let (again, connected) = pc_terminal_ready(w, cfg, f, events, id)
+    let current = pc_session(f)
+    let _ = pc_append(w, cfg, r, current, pc_body(w, current, lin, .Closed), zeros(32))
+    pc_dirty(w, cfg, f, r.cid, take)
+    debug_assert(events.length() == 8 && events[7] is .Stopped(2, .Unavailable) &&
+      !again.active(0L, 0L) && !connected.active(0L, 0L) && f.route(w, .Finish(2, id, .Text("a.txt"))) is None, "late preview discarded")
+    debug_assert(ao_ok(all_unsent_native(w, cfg.home_dir)).length() == 0, "no deferred reply")
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 5, "only two offers, two requests and the close")
+  pc_private(seen, ["LOCAL_SECRET", "draft.txt"])
+}
+
+test "computer desktop: Ready never widens a list into a file read or program" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let r = ao_room(1950, lin, [maya])
+  let (lid, id) = (ao_uuid(1951), ao_uuid(1952))
+  ao_admit(r, lin, lid, Some(lin.root), "Iris")
+  let events : Array[link_ui::ComputerEv] = []
+  let seen = ao_look(w, lin, [lin, maya], [r], [], doing=Some(fn(cfg : RelayConfig, take : (link_ui::Ev) -> Unit) -> Unit {
+    let f = pc_feed(r.cid, events, take)
+    pc_command(w, cfg, f, .ConnectDesktop(1, r.cid, lid, "zsh"))
+    let _ = pc_propose(w, cfg, r, pc_session(f), lin, id, .File(.List))
+    pc_dirty(w, cfg, f, r.cid, take)
+    let (one, life) = pc_terminal_ready(w, cfg, f, events, id)
+    debug_assert(f.route(w, .Finish(1, id, .Text("LOCAL_SECRET\nnotes.txt"))) is None &&
+      !one.active(0L, 0L) && !life.active(0L, 0L) && events[3] is .Stopped(1, .Failed), "malformed result blocked before send")
+    debug_assert(f.route(w, .Finish(1, id, .Terminal("", false, false))) is None && f.watch() is None, "no fallback")
+  }))
+  seen.sound()
+  debug_assert(pc_posts(seen) == 2, "only the offer and request")
+  pc_private(seen, ["LOCAL_SECRET", "notes.txt"])
+}
