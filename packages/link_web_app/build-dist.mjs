@@ -39,14 +39,31 @@
 // `app/android.json` whether there is a newer one. People get it from the page `app/download`, which the Worker shows at
 // `/app`. While `android.json` says `null` there is no app to give out, and nothing of the site may speak of one.
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
+import { parseArgs, promisify } from "node:util";
 import zlib from "node:zlib";
+
+const execFileAsync = promisify(execFile);
+const brotliCompressAsync = promisify(zlib.brotliCompress);
+const gzipAsync = promisify(zlib.gzip);
+
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 import { appCode, downloadPage } from "./download-page.mjs";
 import { checkPairCalls } from "./pair-calls.mjs";
 import { locales } from "./site/locale.mjs";
@@ -202,21 +219,24 @@ function shortHash(bytes) {
   return crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 16);
 }
 
-function precompress(file) {
+async function precompress(file) {
   if (args["skip-precompress"]) return;
   const raw = fs.readFileSync(file);
   const params = {
     [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
     [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
   };
-  let br = zlib.brotliCompressSync(raw, { params });
+  let br;
   // A 256 KiB window often helps the chat core. Keep the default on
   // builds where longer matches save more. Only the sidecar changes.
   if (path.basename(file) === CORE) {
-    const small = zlib.brotliCompressSync(raw, {
-      params: { ...params, [zlib.constants.BROTLI_PARAM_LGWIN]: 18 },
-    });
-    if (small.length < br.length) br = small;
+    const [full, small] = await Promise.all([
+      brotliCompressAsync(raw, { params }),
+      brotliCompressAsync(raw, { params: { ...params, [zlib.constants.BROTLI_PARAM_LGWIN]: 18 } }),
+    ]);
+    br = small.length < full.length ? small : full;
+  } else {
+    br = await brotliCompressAsync(raw, { params });
   }
   if (br.length < raw.length) fs.writeFileSync(file + ".br", br);
 }
@@ -309,23 +329,21 @@ try {
   // Only functions that wait for the second module may leave the core: they
   // run after a pairing command, or where the core checked `page.whole`.
   // Use the checked-in names, never a profile or the order of the functions.
-  function splitPair(named, flags) {
+  async function splitPair(named, flags) {
     const list = path.join(here, "pair-functions.txt");
     const names = fs.readFileSync(list, "utf8");
-    const report = execFileSync(wasmOpt, [named, ...WASM_FEATURES, "-q", "--print-function-map", "--print-call-graph"],
+    const { stdout: report } = await execFileAsync(wasmOpt, [named, ...WASM_FEATURES, "-q", "--print-function-map", "--print-call-graph"],
       { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
     checkPairCalls(report, names, fs.readFileSync(path.join(here, "pair-callers.txt"), "utf8"));
 
     // Both halves share the same memory and function table. Give their
     // imports and exports matching names so a different build cannot link.
     const prefix = shortHash(Buffer.concat([fs.readFileSync(named), Buffer.from(names)])) + ".";
-    execFileSync(wasmSplit, [named, ...WASM_FEATURES, "--split-funcs", "@" + list,
+    await execFileAsync(wasmSplit, [named, ...WASM_FEATURES, "--split-funcs", "@" + list,
       "--no-placeholders", "--strip-debug", "--import-namespace", "core", "--export-prefix", prefix,
-      "-o1", path.join(tmpDir, CORE), "-o2", path.join(tmpDir, PAIR)], { stdio: "inherit" });
-    for (const part of [CORE, PAIR]) {
-      execFileSync(wasmOpt, [path.join(tmpDir, part), ...WASM_FEATURES, "-Oz", ...flags, "-o", path.join(stageDir, part)],
-        { stdio: "inherit" });
-    }
+      "-o1", path.join(tmpDir, CORE), "-o2", path.join(tmpDir, PAIR)]);
+    await Promise.all([CORE, PAIR].map(part =>
+      execFileAsync(wasmOpt, [path.join(tmpDir, part), ...WASM_FEATURES, "-Oz", ...flags, "-o", path.join(stageDir, part)])));
     const pairing = new WebAssembly.Module(fs.readFileSync(path.join(stageDir, PAIR)));
     const imports = WebAssembly.Module.imports(pairing);
     if (imports.some(i => i.module !== "core") || !imports.some(i => i.name.startsWith(prefix))) {
@@ -335,9 +353,8 @@ try {
 
   // The release manifest records the commit. Embedding it in the module
   // would invalidate the browser's copy on every change to the UI.
-  function buildWasm(name, allowed, ...extraFlags) {
+  function compileWasmRaw(name) {
     const raw = path.join(tmpDir, name + ".unopt.wasm");
-    const final = path.join(stageDir, name + ".wasm");
     const split = wasmOpt && name + ".wasm" === CORE;
     execFileSync(
       pionc,
@@ -345,21 +362,22 @@ try {
         ...(split ? ["--wasm-names"] : []), "-p", name, "-o", raw],
       { cwd: repoRoot, stdio: "inherit" },
     );
+    return raw;
+  }
+  async function optimizeWasm(name, raw, allowed, ...extraFlags) {
+    const final = path.join(stageDir, name + ".wasm");
+    const split = wasmOpt && name + ".wasm" === CORE;
     if (wasmOpt) {
       const output = split ? path.join(tmpDir, "named.wasm") : final;
-      execFileSync(wasmOpt, ["-Oz", "--converge", ...WASM_FEATURES, ...extraFlags,
-        ...(split ? ["-g"] : []), raw, "-o", output], { stdio: "inherit" });
-      if (split) splitPair(output, extraFlags);
+      await execFileAsync(wasmOpt, ["-Oz", "--converge", ...WASM_FEATURES, ...extraFlags,
+        ...(split ? ["-g"] : []), raw, "-o", output]);
+      if (split) await splitPair(output, extraFlags);
     } else fs.copyFileSync(raw, final);
     const module = new WebAssembly.Module(fs.readFileSync(final));
     const unexpected = WebAssembly.Module.imports(module).filter(i =>
       i.module !== "web" || i.kind !== "function" || !allowed.test(i.name));
     if (unexpected.length) throw new Error(`Unexpected ${name} imports: ${unexpected.map(i => i.name).join(", ")}`);
   }
-  // Keeping larger single-caller functions separate makes this core
-  // compress better under Brotli and gzip, even though the raw Wasm grows.
-  buildWasm("link_web_app", /^ml_web_/, "--one-caller-inline-max-function-size=24");
-  buildWasm("link_web_qr", /^ml_qr_(read|draw)$/);
 
   const esbuild = resolveEsbuild();
   const version = execFileSync(esbuild, ["--version"], { encoding: "utf8" }).trim();
@@ -368,22 +386,15 @@ try {
 
   // Send exactly one module, including the selected language. No second
   // request for a dictionary and no other languages in that module.
+  const bundleJobs = [];
   function bundle(source, name, format, defines = {}) {
     const flags = ["--bundle", "--target=es2020", "--tsconfig-raw={}", "--log-level=warning", "--charset=utf8"];
     if (format) flags.push("--format=" + format);
     if (!args["skip-minify-js"]) flags.push("--minify");
     for (const [key, value] of Object.entries(defines)) flags.push(`--define:${key}=${JSON.stringify(value)}`);
-    execFileSync(esbuild, [path.join(here, "site", source), ...flags, `--outfile=${path.join(stageDir, name)}`],
-      { stdio: "inherit" });
+    bundleJobs.push([path.join(here, "site", source), ...flags, `--outfile=${path.join(stageDir, name)}`]);
   }
   bundle("boot.css", "boot.css");
-  // Use the very same words as the button to reserve its wrapped height.
-  // The head script selects the page language before the first paint.
-  const labels = key => locales.map(lang =>
-    'html[lang="' + shellWords[lang].htmlLang + '"] #chat-foot{--pair-label:' +
-    JSON.stringify(chatWords(lang)[key]) + '}').join("");
-  fs.appendFileSync(path.join(stageDir, "boot.css"),
-    labels("fromPhone") + "@media(pointer:coarse){" + labels("fromComputer") + "}");
   bundle("pair.css", "pair.css");
   bundle("devices.mjs", "devices.mjs", "esm");
   bundle("devices.css", "devices.css");
@@ -420,6 +431,27 @@ try {
   if (android) {
     bundle("download.mjs", "download.js", "iife");
     bundle("download.css", "download.css");
+  }
+
+  // Run the two pionc builds serially to avoid cache contention, while
+  // overlapping wasm-opt/wasm-split and esbuild bundles with the rest.
+  const bundlesPromise = mapLimit(bundleJobs, 4, job => execFileAsync(esbuild, job));
+  // Keeping larger single-caller functions separate makes this core
+  // compress better under Brotli and gzip, even though the raw Wasm grows.
+  const rawApp = compileWasmRaw("link_web_app");
+  const optAppPromise = optimizeWasm("link_web_app", rawApp, /^ml_web_/, "--one-caller-inline-max-function-size=24");
+  const rawQr = compileWasmRaw("link_web_qr");
+  const optQrPromise = optimizeWasm("link_web_qr", rawQr, /^ml_qr_(read|draw)$/);
+  await Promise.all([optAppPromise, optQrPromise, bundlesPromise]);
+
+  // Use the very same words as the button to reserve its wrapped height.
+  // The head script selects the page language before the first paint.
+  const labels = key => locales.map(lang =>
+    'html[lang="' + shellWords[lang].htmlLang + '"] #chat-foot{--pair-label:' +
+    JSON.stringify(chatWords(lang)[key]) + '}').join("");
+  fs.appendFileSync(path.join(stageDir, "boot.css"),
+    labels("fromPhone") + "@media(pointer:coarse){" + labels("fromComputer") + "}");
+  if (android) {
     fs.writeFileSync(path.join(stageDir, "app-code.svg"), appCode(fs.readFileSync(path.join(stageDir, "link_web_qr.wasm"))));
   }
 
@@ -438,12 +470,17 @@ try {
     return { src, rel };
   });
   fs.rmSync(outDir, { recursive: true, force: true });
+  const toPrecompress = [];
   for (const { src, rel } of assets) {
     const dst = path.join(outDir, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(src, dst);
-    if (PRECOMPRESS_EXTS.has(path.extname(rel).toLowerCase())) precompress(dst);
+    if (PRECOMPRESS_EXTS.has(path.extname(rel).toLowerCase())) toPrecompress.push(dst);
   }
+  // Compress the largest assets (including link_web_app.wasm) first so they
+  // finish alongside the smaller ones on Node's 4-thread libuv pool.
+  toPrecompress.sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+  await mapLimit(toPrecompress, 4, precompress);
 
   if (!args["skip-cli"]) {
     await Promise.all([
@@ -498,12 +535,13 @@ try {
   }
   // Visiting the site from a chat must keep the original document and editor.
   const invitation = html.replace(title, "<title>有人邀你聊天</title>");
-  for (const [page, contents] of [["index.html", html], ["join.html", invitation], ["pair.html", html]]) {
+  const pages = [["index.html", html], ["join.html", invitation], ["pair.html", html]];
+  await Promise.all(pages.map(([page, contents]) => {
     const file = path.join(outDir, page);
     fs.writeFileSync(file, contents);
     assertStrictHtml(file, first, urls["boot.css"]);
-    precompress(file);
-  }
+    return precompress(file);
+  }));
 
   const signedIn = fs.readFileSync(path.join(here, "site", "signed-in.html"), "utf8")
     .replace('"/signed-in.js"', `"${urls["signed-in.js"]}"`)
@@ -532,21 +570,25 @@ try {
   let totalWireBr = 0;
   let totalGz = 0;
   console.log("=== DIST SHA256 ===");
-  for (const item of reportEntries) {
+  const reportRows = await mapLimit(reportEntries, 4, async item => {
     if (!fs.existsSync(item.path)) {
       throw new Error(`Missing required output file: ${item.rel}`);
     }
     const buf = fs.readFileSync(item.path);
     const sha = crypto.createHash("sha256").update(buf).digest("hex");
-    const gz = zlib.gzipSync(buf, { level: 9 }).length;
+    const gz = (await gzipAsync(buf, { level: 9 })).length;
     const brPath = item.path + ".br";
     const brLen = fs.existsSync(brPath) ? fs.statSync(brPath).size : buf.length;
-    totalRaw += buf.length;
-    totalGz += gz;
-    totalWireBr += brLen;
-    console.log(
-      `${sha}  ${String(buf.length).padStart(8)}  br=${String(brLen).padStart(7)}  gz=${String(gz).padStart(7)}  ${item.rel}`,
-    );
+    return {
+      raw: buf.length, gz, brLen,
+      line: `${sha}  ${String(buf.length).padStart(8)}  br=${String(brLen).padStart(7)}  gz=${String(gz).padStart(7)}  ${item.rel}`,
+    };
+  });
+  for (const row of reportRows) {
+    totalRaw += row.raw;
+    totalGz += row.gz;
+    totalWireBr += row.brLen;
+    console.log(row.line);
   }
   const collectFiles = (dir, prefix = "") => {
     const out = [];

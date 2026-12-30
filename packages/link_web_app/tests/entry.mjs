@@ -722,7 +722,7 @@ pageTest("desktop keeps the tab choice and the control being pressed when the sc
 
 // The tabs and the sample caption can wrap at different widths. Both
 // the desktop grid and the phone row must keep room for those lines.
-describe("Large text on the first screen", { concurrency: 3 }, () => {
+describe("Large text on the first screen", { concurrency: 2 }, () => {
   for (const [width, height, size, lang] of [
     [390, 844, 32, "ja"], [768, 820, 32, "ja"], ...locales.map(lang => [320, 568, 20.8, lang]),
     [360, 360, 20.8, "ko"], [390, 400, 20.8, "ja"], [568, 320, 20.8, "en"],
