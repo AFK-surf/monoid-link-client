@@ -279,7 +279,13 @@ test("a short chat leaves room for the home indicator with the keyboard closed",
   await say("1", 0, true);
   await run('document.documentElement.style.fontSize = "24px"');
   await frame();
-  assert(await read("editor.getBoundingClientRect().bottom <= innerHeight - 21"));
+  const clearsIndicator = () => read("editor.getBoundingClientRect().bottom <= innerHeight - 21");
+  assert(await clearsIndicator());
+  // Larger type moves the actions above the field. Their old padding can
+  // hide a missing inset or look like one after the keyboard opens.
+  await read(`Promise.all(document.querySelector("#compose").getAnimations()
+    .filter(a => a.transitionProperty === "padding-bottom").map(a => a.finished)).then(() => true)`);
+  assert(await clearsIndicator());
   await run(`
     Object.defineProperty(visualViewport, "height", { value: 225 });
     visualViewport.dispatchEvent(new Event("resize"));
@@ -287,6 +293,8 @@ test("a short chat leaves room for the home indicator with the keyboard closed",
   await frame();
   assert(await read("editor.getBoundingClientRect().bottom > visualViewport.height - 21"),
     "the keyboard already covers the home indicator");
+  assert(await read("editor.getBoundingClientRect().bottom <= visualViewport.height"),
+    "the editor stays above the keyboard");
 });
 
 test("a short landscape chat still shows a failed send above a multiline draft", async t => {
