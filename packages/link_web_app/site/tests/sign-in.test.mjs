@@ -76,15 +76,16 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
     await run(`document.documentElement.lang = ${JSON.stringify(lang)}; chat.empty(); chat.ready()`);
     await emit("SignIn", "Out", "", false);
     // Include the first widths where the guide, brand icon or wider captions return.
-    for (const width of [1240, 480, 466, 430, 418, 390, 386, 375, 370, 360, 354, 340, 320]) {
-      await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: width < 768, deviceScaleFactor: 1 });
-      for (const [step, flag, label] of [["Out", false, word], ["In", true, chatWords(lang).bringChats],
-        ["Failed", true, chatWords(lang).tryAgain]]) {
-        await emit("SignIn", step, step === "Failed" ? "Offline" : "", flag);
-        if (step === "Failed") {
-          await waitFor(read, "#dialog-body .primary");
-          await tap("#dialog-close");
-        }
+    const widths = [1240, 480, 466, 430, 418, 390, 386, 375, 370, 360, 354, 340, 320];
+    for (const [step, flag, label] of [["Out", false, word], ["In", true, chatWords(lang).bringChats],
+      ["Failed", true, chatWords(lang).tryAgain]]) {
+      await emit("SignIn", step, step === "Failed" ? "Offline" : "", flag);
+      if (step === "Failed") {
+        await waitFor(read, "#dialog-body .primary");
+        await tap("#dialog-close");
+      }
+      for (const width of widths) {
+        await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: width < 768, deviceScaleFactor: 1 });
         assert(await read('!!document.querySelector("#site-sign #sign-in:enabled")'), lang + " " + step);
         assert.equal(await read('document.getElementById("site-profile").hidden'), step !== "Failed", lang + " " + step);
         const positions = await read(`["mark", "sign-in", "invite", "how-link"].map(id => {
