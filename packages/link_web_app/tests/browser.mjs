@@ -16,13 +16,13 @@ describe("Chrome", () => {
 
   // Overlap paint waits in separate contexts. Run long conversations later,
   // once the built pages have had time to load. Their own steps stay serial.
-  describe("Source pages", { concurrency: 4 }, async () => {
+  describe("Source pages", { concurrency: 8 }, async () => {
     const later = name => name.startsWith("chat-");
     for (const name of pages.sort((a, b) => later(a) - later(b))) await import(new URL(name, source));
   });
 
   // Limit concurrent snapshots while these pages run real view transitions.
-  describe("Page transitions", { concurrency: 2 }, async () => {
+  describe("Page transitions", { concurrency: 3 }, async () => {
     await import(new URL(transitions, source));
   });
 });
