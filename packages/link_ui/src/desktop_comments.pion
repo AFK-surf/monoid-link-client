@@ -50,7 +50,7 @@ struct DesktopComments {
 }
 
 fn desktop_comments(parent : view::View, page : Page, id : () -> String, entry : RoomScrollEntry, folded : signals::Signal[Bool], flow : LinkFlow) -> DesktopComments {
-  let expanded = signals::signal(true)
+  let expanded = signals::signal(false)
   let agents = signals::signal(false)
   let activities = signals::signal(false)
   let first = signals::untracked(id)
@@ -141,10 +141,23 @@ fn desktop_person_words(b : view::View, page : Page, words : String, mine : Bool
   })
 }
 
+// Each clickable copy waits for its own second click, even for the same remark.
+fn comment_pending(clickable : Bool) -> Option[signals::Signal[Int]] {
+  if clickable { Some(signals::signal(-1)) } else { None }
+}
+
 /// Both the transcript and the margins use the same spoken message.
-fn desktop_human_text(parent : view::View, flow : LinkFlow, m : model::ChatMessage, max_w : () -> Double, picked? : () -> Bool) -> view::View {
+fn desktop_human_text(parent : view::View, flow : LinkFlow, m : model::ChatMessage,
+  pending : Option[signals::Signal[Int]], max_w : () -> Double, picked? : () -> Bool) -> view::View {
   let mine = m.speaker_role == model::SpeakerRole::MyHuman
-  let bubble = person_bubble(parent, mine, max_w, desk=true, fn(b : view::View) {
+  let pressed = match pending {
+    None => None
+    Some(last) => Some(fn() {
+      let press = last.get()
+      press >= 0 && press == parent.window_downs() && ui::picked_now() is None
+    })
+  }
+  let bubble = person_bubble(parent, mine, max_w, desk=true, pressed?=pressed, fn(b : view::View) {
     desktop_person_words(b, flow.page, m.shown(), mine, fn(url) { flow.open_message_link(url) })
   })
   if picked is Some(on) {
@@ -185,7 +198,8 @@ fn comment_press_in(v : view::View) -> Option[(Double, Double)] {
 /// An Invar pressable owns pointer-down, which would steal drags from
 /// words_picked. Leave the text to the selection and link handlers. Only
 /// act on a plain tap after the double-click interval has elapsed.
-fn desktop_comment_click(row : view::View, bubble : view::View, jump : () -> Unit, tapped~ : () -> Unit = fn() { }) -> Unit {
+fn desktop_comment_click(row : view::View, bubble : view::View, pending : signals::Signal[Int],
+  jump : () -> Unit, tapped~ : () -> Unit = fn() { }) -> Unit {
   let _ = row.takes(fn(w, h, _) {
     if bubble.alive() && ui::pointing() is ui::Pointing::Mouse {
       let (x, y, _, _) = row.placed_window_now()
@@ -200,7 +214,10 @@ fn desktop_comment_click(row : view::View, bubble : view::View, jump : () -> Uni
     guard comment_press_in(bubble) is Some((x, y)) && bubble.finger_target_id(x, y) is None else { return }
     let press = bubble.window_downs()
     tapped()
+    if !bubble.window_down_is_finger() { pending.set(press) }
     let _ = ui::after(bubble, ui::double_click_ms, fn() {
+      // An earlier timer must leave a later tap on the same bubble alone.
+      if pending.untracked() == press { pending.set(-1) }
       if press == bubble.window_downs() && ui::picked_now() is None { jump() }
     })
   }, at_start=false)
@@ -226,19 +243,25 @@ fn desktop_comment_link(parent : view::View, notes : DesktopComments, key : Int6
       })
     }
     if !combined && model::is_unsent(m) { comes_in(row, 0.0) }
-    let bubble = desktop_human_text(row, notes.flow, m, fn() {
+    let pending = comment_pending(!combined)
+    let bubble = desktop_human_text(row, notes.flow, m, pending, fn() {
       if combined { return 300.0 }
       let w = row.window_w()
       desk_inset(w) - 2.0 * margin_inset(w) - 36.0
     })
-    if !combined {
+    if pending is Some(last) {
       notes.links.watch(bubble, key, mine, true)
-      desktop_comment_click(row, bubble, fn() { commit(); jump() }, tapped=fn() { act(bubble.cause_at() + ui::double_click_ms) })
+      desktop_comment_click(row, bubble, last, fn() { commit(); jump() },
+        tapped=fn() { act(bubble.cause_at() + ui::double_click_ms) })
     }
-    let _ = desktop_glyph(row, if mine { invar_icons::chevron_left() } else { invar_icons::chevron_right() }, desktop_tokens::g_16, fn() {
+    let (anchor, inset, top) = if combined { (row, 6.0, 36.0) } else {
+      let line = comma_tokens::type_small.line
+      (bubble, -(desktop_tokens::sp_8 + desktop_tokens::g_16), person_inset_y + (line - desktop_tokens::g_16) * 0.5)
+    }
+    let _ = desktop_glyph(anchor, if mine { invar_icons::chevron_left() } else { invar_icons::chevron_right() }, desktop_tokens::g_16, fn() {
       let t = desktop_tokens::theme(row)
       if bright() { t.accent } else { t.ink2 }
-    }).over(.Is(true), edges=(if mine { Some(6.0) } else { None }, Some(if combined { 36.0 } else { 15.0 }), if mine { None } else { Some(6.0) }, None))
+    }).over(.Is(true), edges=(if mine { Some(inset) } else { None }, Some(top), if mine { None } else { Some(inset) }, None))
       .points(.Is(false)).alpha(.By(fn() { if combined || (bright() && !notes.links.has_end(key, false)) { 1.0 } else { 0.0 } }))
   })
 }
@@ -471,13 +494,14 @@ fn desktop_interjection(parent : view::View, page : Page, notes : DesktopComment
       }
       line.switch_by(fn() { mark && !selected() }, fn(v : view::View, short : Bool) {
         if !short {
-          let bubble = desktop_human_text(v, notes.flow, m, fn() {
+          let pending = comment_pending(mark)
+          let bubble = desktop_human_text(v, notes.flow, m, pending, fn() {
             let w = v.window_w()
             (w - desk_inset(w) * 2.0 - 2.0 * board_text_in).min(board_text_max) * desktop_tokens::msg_bubble_share
           }, picked=fn() { selected() && (!mark || !notes.links.has_end(key, true)) })
-          if mark {
+          if pending is Some(last) {
             notes.links.watch(bubble, key, mine, false)
-            desktop_comment_click(line, bubble, fn() { notes.picked.set(None) })
+            desktop_comment_click(line, bubble, last, fn() { notes.picked.set(None) })
           }
           return ()
         }
