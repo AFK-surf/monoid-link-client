@@ -325,6 +325,102 @@ test "a delivery elsewhere leaves this chat's place alone even when its replies 
   }
 }
 
+test "the page omits old private history, pending messages and reports before building lists or restoring a chat" {
+  let base = ts_snapshot(false, None)
+  let id = "ch-billing"
+  let first = base.messages[0]
+  let last = base.messages[3]
+  let secret = model::ChatMessage::{ ..first, body: "not a title", alone: true }
+  let answer = model::ChatMessage::{ ..last, seq: 7L, body: "not a preview", sent_at_ms: last.sent_at_ms + 99L, alone: true }
+  let report = model::ChatMessage::{ ..last, row: -10L, body: "not a transcript row" }
+  let old = model::UnsentMessage::{ channel_id: id, req_id: "previous", body: "never retry",
+    state: .NotSent(.Again), at_ms: last.sent_at_ms + 300L, alone: true }
+  let pending = model::OnItsWay::{ said: old, place: 42L, told: true, asked: false }
+  let visible = model::UiSnapshot::{ ..base, messages: [last], messages_before: [first], unseen: [], room_tasks: [] }
+  let mixed = model::UiSnapshot::{ ..visible, messages: [secret, last, report, answer], messages_before: [first, answer],
+    unsent: [pending], statuses: [(id, ts_status(7L))], asides: [(id, ["old"])], unseen: [(id, .Asked)] }
+  let page = Page::new(mixed)
+  let cur = page.shown.v
+  debug_assert(cur.messages == visible.messages && cur.messages_before == visible.messages_before)
+  debug_assert(cur.unsent.is_empty() && cur.statuses.is_empty() && cur.asides.is_empty() && cur.unseen.is_empty())
+  debug_assert(mixed.messages.length() == 4 && mixed.messages_before.length() == 2, "leave the host's snapshot alone")
+  for desk in [false, true] {
+    debug_assert(room_looks(cur, desk~) == room_looks(visible, desk~), "same order, timestamp, unread state and preview")
+    debug_assert(first_words(cur, id, desk~) == last.body)
+    debug_assert(shown_messages(cur, id, false, desk~) == shown_messages(visible, id, false, desk~))
+  }
+  guard model::after_doubt(cur, .ChatNotRead(id)) is Some(restored) else { panic("lost the earlier chat") }
+  debug_assert(restored.messages.length() == 2 && restored.messages[0].seq == first.seq && restored.messages[1].seq == last.seq)
+  let done : Array[model::Cmd] = []
+  page.does.v = fn(c) { done.push(c) }
+  page.send_again(old)
+  page.message_at(old.req_id, id, 9L)
+  debug_assert(done.is_empty() && page.shown.v.unsent.is_empty() && page.shown.v.messages == visible.messages)
+  page.send_message(id, "public", last.sent_at_ms + 1L)
+  debug_assert(page.shown.v.unsent.length() == 1 && page.shown.v.unsent[0].place > pending.place)
+}
+
+test "a dropped private delivery never displaces a shared row or forces an extra history read" {
+  let base = ts_snapshot(false, None)
+  let first = base.messages[0]
+  let id = first.channel_id
+  let rows = [first]
+  let plain = model::UiSnapshot::{ ..base, messages: rows, messages_before: rows }
+  let page = Page::new(plain)
+  debug_assert(signals::same_ref(rows, page.told.v.messages) && signals::same_ref(rows, page.shown.v.messages_before))
+  let reads = signals::ref_new(0)
+  let count = page.over_messages(fn(cur, _id) { reads.v += 1; cur.messages.length() }, fn(n, _cur, _i) { n + 1 })
+  debug_assert(count(page.shown.v, id) == 1)
+  page.message_came(base.messages[1])
+  debug_assert(count(page.shown.v, id) == 2 && page.in_order())
+  let kept = page.shown.v.messages
+  let revision = signals::untracked(fn() { page.history_revision() })
+  page.message_came(model::ChatMessage::{ ..first, alone: true, body: "replacement" })
+  page.message_came(model::ChatMessage::{ ..first, row: -10L, body: "old report" })
+  page.message_came(model::ChatMessage::{ ..first, seq: 3L, alone: true })
+  let old = model::UnsentMessage::{ channel_id: id, req_id: "old", body: "old draft",
+    at_ms: first.sent_at_ms, state: .NotSent(.Again), alone: true }
+  page.unsent_told([old].to_imm())
+  page.message_at(old.req_id, id, 3L)
+  debug_assert(signals::same_ref(plain.unsent, page.shown.v.unsent))
+  debug_assert(signals::same_ref(kept, page.shown.v.messages) && signals::untracked(fn() { page.history_revision() }) == revision)
+  page.message_came(base.messages[2])
+  debug_assert(count(page.shown.v, id) == 3 && reads.v == 1 && page.appended.v == (revision + 1, 2))
+  debug_assert(page.shown.v.messages[0].body == first.body && page.shown.v.messages[2].body == base.messages[2].body)
+}
+
+test "an old outbox and its receipt never add a message, draft or retry on either screen" {
+  iw_pages(fn(t, say, done, on) -> Unit {
+    let base = ts_snapshot(true, None)
+    let id = "ch-billing"
+    let old = model::UnsentMessage::{ channel_id: id, req_id: "old", body: "never shared",
+      at_ms: base.now_ms + 1L, state: .NotSent(.Again), alone: true }
+    let shared = model::UnsentMessage::{ ..old, req_id: "public", body: "the shared retry", alone: false }
+    let field = fn() { t.get(view::Role::TextField, label=say_message()) }
+    let before = field()
+    say(.UnsentMessages([old].to_imm()))
+    say(.MessageAt(old.req_id, id, 5L))
+    say(.HydrateMessage(model::ChatMessage::{ ..base.messages[0], seq: 5L, body: old.body, alone: true }))
+    say(.HydrateMessage(model::ChatMessage::{ ..base.messages[1], seq: 6L, body: "obsolete reply", alone: true }))
+    debug_assert(t.find(say_send_again()) is None && field().id == before.id && field().value == "")
+    debug_assert(done.v.is_empty(), "no automatic retry")
+    say(.UnsentMessages([old, shared].to_imm()))
+    say(.MessageAt(old.req_id, id, 5L))
+    for hidden in [old.body, "obsolete reply"] {
+      ts_must(t, hidden, false, on)
+      for item in t.semantics() { debug_assert(!item.label.contains(hidden) && !item.value.contains(hidden)) }
+    }
+    ts_must(t, shared.body, true, on)
+    debug_assert(t.all(view::Role::Button, label=say_send_again()).length() == 1)
+    iw_tap(t, say_send_again())
+    t.run_for(700.0)
+    debug_assert(done.v.length() == 1 && done.v[0] is model::Cmd::SendAgain("ch-billing", "public"))
+    say(.MessageAt(shared.req_id, id, 7L))
+    say(.HydrateMessage(model::ChatMessage::{ ..base.messages[0], seq: 7L, body: shared.body }))
+    debug_assert(iw_count(t, shared.body) >= 1 && field().value == "")
+  })
+}
+
 test "a changed unread count or status leaves the messages in order until they are replaced" {
   let base = ts_snapshot(true, None)
   let a = base.messages[0]
