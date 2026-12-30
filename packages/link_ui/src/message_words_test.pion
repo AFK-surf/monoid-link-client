@@ -1,5 +1,6 @@
 // A selection belongs to the message where it starts, including what an AI writes.
 
+import "desktop_tokens"
 import "link_model" as model
 import "text"
 import "ui"
@@ -65,6 +66,7 @@ test "a right click or a phone hold copies one whole message including an AI's M
   let ai = "One paragraph\n\n- a list item\n\n```\ncount = 3\n```"
   for phone in [false, true] {
     mw_page(phone, human, ai, fn(t, _, _) {
+      if !phone { open_desktop_margins(t) }
       mw_copy(t, phone, human, human)
       mw_copy(t, phone, "a list item", ai)
       mw_copy(t, phone, "My own reply", "My own reply")
@@ -115,8 +117,194 @@ test "a desktop right click copies what I wrote before the other person joined" 
   })
 }
 
+// Use the original word's position even after a second copy opens in the transcript.
+fn mw_margin_bubble(t : ui::Tester, x : Double, y : Double) -> ((Double, Double, Double, Double), Int64) {
+  let width = t.size().0
+  let edge = desk_inset(width)
+  for b in t.drawn_rects() {
+    if b.0 + b.2 > edge && b.0 < width - edge { continue }
+    if x > b.0 + person_inset && x < b.0 + b.2 - person_inset &&
+      y > b.1 + person_inset_y && y < b.1 + b.3 - person_inset_y {
+      return ((b.0, b.1, b.2, b.3), b.4)
+    }
+  }
+  panic("missing margin bubble under the word")
+}
+
+fn mw_readable_bubble(t : ui::Tester, words : String, x : Double, y : Double) -> ((Double, Double, Double, Double), Int64) {
+  let (box, fill) = mw_margin_bubble(t, x, y)
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.0 && (box.0 + person_inset - d.x).abs() < 1.0 &&
+      (box.1 + person_inset_y - d.y).abs() < 1.0 {
+      debug_assert(desktop_tokens::contrast(d.ink, fill) >= 4.5, "legible text on " + words)
+      return (box, fill)
+    }
+  }
+  panic("missing text in its own bubble: " + words)
+}
+
+test "a margin bubble answers a text click before opening the remark" {
+  for mine in [false, true] {
+    mw_page(false, "North river bank", "A reply", fn(t, _, _) {
+      open_desktop_margins(t)
+      let left = mw_remark("North river bank")
+      let m = if mine { ts_message(left, 3L, .MyHuman, "My own reply") } else { left }
+      let selected = fn() { t.get(view::Role::Button, label=desk_find(m)).pressed == Some(true) }
+      let (x, y) = mw_at(t, if mine { "My own reply" } else { "river" })
+      let (u, v) = mw_at(t, if mine { "river" } else { "My own reply" })
+      let bubble = fn() { mw_readable_bubble(t, m.shown(), x, y) }
+      t.move_to(x, y)
+      t.run_for(200.0)
+      let rest = bubble()
+      let other = mw_margin_bubble(t, u, v)
+      t.press_at(x, y)
+      t.run_for(48.0)
+      debug_assert(bubble() == rest && !selected(), "the press can still become a drag")
+      t.release(x, y)
+      let mut elapsed = 0.0
+      for at in [80.0, 200.0, ui::double_click_ms - 80.0] {
+        t.run_for(at - elapsed)
+        elapsed = at
+        let now = bubble()
+        debug_assert(now.0 == rest.0 && now.1 != rest.1, "only the fill changes while waiting")
+        debug_assert(!selected() && mw_margin_bubble(t, u, v) == other)
+        if at == 200.0 {
+          debug_assert(desktop_tokens::contrast(rest.1, now.1) >= 1.5, "the clicked bubble stands out")
+        }
+      }
+      t.run_for(800.0)
+      debug_assert(selected() && bubble() == rest, "the remark opened and its bubble returned to rest")
+    })
+  }
+}
+
+test "a margin bubble keeps white text legible on my reply in dark mode" {
+  let snap = ts_snapshot(false)
+  let worker = ui::Worker::inline(handle_cmd_pure)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    build_desktop_view(root, worker, initial_dark=true, initial_snapshot=snap)
+  }, w=1280.0, h=844.0, platform=3, pointing=ui::Pointing::Mouse, theme=ui::Theme::dark)
+  t.run_for(500.0)
+  open_desktop_margins(t)
+  let white = 0xFFFFFFFFL
+  let ground = find_largest_ground(t)
+  debug_assert(ground != 0L && desktop_tokens::contrast(white, ground) > desktop_tokens::contrast(0x000000FFL, ground),
+    "the app drew a dark background")
+  let click = fn(words : String, mine : Bool) {
+    let (x, y) = mw_at(t, words)
+    if mine {
+      debug_assert(x > t.size().0 - desk_inset(t.size().0), "my reply is in the right margin")
+    } else {
+      debug_assert(x < desk_inset(t.size().0), "their reply is in the left margin")
+    }
+    let rest = mw_readable_bubble(t, words, x, y)
+    t.tap(x, y)
+    t.run_for(200.0)
+    let waiting = mw_readable_bubble(t, words, x, y)
+    debug_assert(waiting.0 == rest.0 && desktop_tokens::contrast(rest.1, waiting.1) >= 1.5,
+      "the clicked bubble stands out in place")
+    (rest.1, waiting.1)
+  }
+  let (rest, waiting) = click(snap.messages[0].shown(), true)
+  debug_assert(desktop_tokens::contrast(white, rest) >= 4.5 && desktop_tokens::contrast(white, waiting) >= 4.5,
+    "white text needs at least 4.5:1 contrast at rest and while waiting")
+  debug_assert(waiting != rest && desktop_tokens::contrast(white, waiting) >= desktop_tokens::contrast(white, rest),
+    "the tint must change without reducing white text contrast")
+  let _ = click(snap.messages[2].shown(), false)
+  t.dispose()
+  worker.close()
+}
+
+test "a margin bubble releases its tint when a double click selects a word" {
+  mw_page(false, "North river bank", "A reply", fn(t, _, _) {
+    open_desktop_margins(t)
+    let (x, y) = mw_at(t, "river")
+    let bubble = fn() { mw_margin_bubble(t, x, y) }
+    let rest = bubble()
+    t.tap(x, y)
+    t.run_for(80.0)
+    debug_assert(bubble().1 != rest.1)
+    t.tap(x, y)
+    t.run_for(260.0)
+    debug_assert(bubble() == rest && ui::picked_now() is Some(_), "selection ends the feedback before the timer")
+    t.key(ui::key_code_copy, mods=ui::mod_cmd)
+    t.run_for(ui::double_click_ms)
+    debug_assert(t.clipboard() == "river" && bubble() == rest)
+    debug_assert(t.get(view::Role::Button, label=desk_find(mw_remark("North river bank"))).pressed == Some(false))
+  })
+}
+
+test "a margin bubble keeps its arrow beside its own words when the mark is offscreen" {
+  let snap = desk_turns()
+  mw_chat(false, snap, fn(t, _, _) {
+    open_desktop_margins(t)
+    for i in [19, 51] {
+      let m = snap.messages[i]
+      let (x, y) = mw_at(t, m.shown())
+      t.move_to(x, y)
+      t.run_for(200.0)
+      let b = mw_margin_bubble(t, x, y).0
+      // The centre of the 16 pt glyph is one 8 pt gap plus half its width away.
+      let cx = if m.speaker_role == model::SpeakerRole::MyHuman { b.0 - 16.0 } else { b.0 + b.2 + 16.0 }
+      let cy = b.1 + b.3 * 0.5
+      let mut found = false
+      for s in t.drawn_shapes() {
+        if (s.0 + s.2 * 0.5 - cx).abs() < 3.0 && (s.1 + s.3 * 0.5 - cy).abs() < 3.0 { found = true }
+      }
+      debug_assert(found, "the arrow belongs to " + m.shown())
+    }
+  })
+}
+
+test "a margin bubble stays unchanged while its open copy waits for a second click" {
+  let words = "North river bank"
+  for twice in [false, true] {
+    mw_page(false, words, "A reply", fn(t, _, _) {
+      open_desktop_margins(t)
+      let label = desk_find(mw_remark(words))
+      let selected = fn() { t.get(view::Role::Button, label~).pressed == Some(true) }
+      let (u, v) = mw_at(t, "river")
+      let margin = fn() { mw_margin_bubble(t, u, v) }
+      let side = margin()
+      t.tap(u, v)
+      t.run_for(ui::double_click_ms + 700.0)
+      // Both copies now say the same thing. Match the transcript text to its own fill.
+      let centre = fn() -> Option[(Double, Double, Int64)] {
+        for d in t.drawn() {
+          if d.words != words || !ts_in_transcript(d.x) { continue }
+          for b in t.drawn_rects() {
+            if (b.0 + person_inset - d.x).abs() < 1.0 && (b.1 + person_inset_y - d.y).abs() < 1.0 {
+              return Some((d.x + d.w / 2.0, d.y + d.h / 2.0, b.4))
+            }
+          }
+        }
+        None
+      }
+      guard centre() is Some((x, y, rest)) else { panic("missing open remark") }
+      debug_assert(selected() && margin() == side)
+      t.tap(x, y)
+      t.run_for(80.0)
+      debug_assert(centre() is Some((_, _, tint)) && tint != rest && selected() && margin() == side,
+        "only the open copy answers the click")
+      if twice {
+        t.tap(x, y)
+        t.run_for(260.0)
+        debug_assert(centre() == Some((x, y, rest)) && ui::picked_now() is Some(_))
+        t.run_for(ui::double_click_ms)
+        t.key(ui::key_code_copy, mods=ui::mod_cmd)
+        debug_assert(t.clipboard() == "river" && selected() && centre() is Some(_), "select without closing")
+      } else {
+        t.run_for(ui::double_click_ms + 300.0)
+        debug_assert(!selected() && centre() is None, "a single click closes the remark")
+      }
+      debug_assert(margin() == side)
+    })
+  }
+}
+
 test "a desktop double click picks a word for the keyboard and the menu, in that message alone" {
   mw_page(false, "North river bank", "cost and time", fn(t, _, _) {
+    open_desktop_margins(t)
     let (x, y) = mw_at(t, "river")
     t.tap(x, y)
     t.tap(x, y)
@@ -133,6 +321,7 @@ test "a desktop double click picks a word for the keyboard and the menu, in that
 
 test "a desktop drag copies across lines but does not take the next message" {
   mw_page(false, "Bright moon\nabove the lake", "Other words", fn(t, _, _) {
+    open_desktop_margins(t)
     let (x, y) = mw_at(t, "Bright")
     let (a, b) = mw_at(t, "lake")
     t.drag(x, y, a, b)
@@ -154,6 +343,7 @@ test "a message opens web links without punctuation and opens an invitation insi
   let site = "https://example.com/a_(b)?q=1#end"
   for phone in [false, true] {
     mw_page(phone, "见（" + site + "），稍后。", pasted_invite + "。", fn(t, opened, invited) {
+      if !phone { open_desktop_margins(t) }
       t.tap_run("example.com")
       t.run_for(100.0)
       debug_assert(opened == [site], "the site alone, phone \{phone}")
@@ -211,12 +401,14 @@ test "links in formatted text keep their words and weight, skip code and unsafe 
 test "clicking the text in a margin opens that remark while a link handles its own click" {
   let link = "https://example.com/view"
   mw_page(false, "North river bank", "A reply", fn(t, _, _) {
+    open_desktop_margins(t)
     let (x, y) = mw_at(t, "river")
     t.tap(x, y)
     t.run_for(950.0)
     debug_assert(t.get(view::Role::Button, label=desk_find(mw_remark("North river bank"))).pressed == Some(true), "clicking words selects the remark")
   })
   mw_page(false, link, "A reply", fn(t, opened, _) {
+    open_desktop_margins(t)
     t.tap_run("example.com")
     t.run_for(950.0)
     debug_assert(opened == [link] && t.get(view::Role::Button, label=desk_find(mw_remark(link))).pressed == Some(false), "links open without jumping")
