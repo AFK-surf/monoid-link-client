@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -25,14 +26,72 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check main reuse
+        id: reuse
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 scripts/ci-main-reuse.py ci \
+            --repo-root . \
+            --event "${{ github.event_name }}" \
+            --ref "${{ github.ref }}" \
+            --run-attempt "${{ github.run_attempt }}" \
+            --pion-id b50e85852ecb57100de0e6ab2409bd8c8ebbb797 \
+            --prefix monoid-link-client \
+            --refresh-hours 6 \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Report reused pull-request run
+        if: steps.reuse.outputs.mode == 'skip'
+        run: |
+          echo "Reused exact matching pull-request run ${{ steps.reuse.outputs.matched_run_id }} (${{ steps.reuse.outputs.reason }})."
+
+      - name: Plan checks
+        id: plan
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          BEFORE_SHA: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CAS_FRESH: ${{ steps.reuse.outputs.cas_bucket_fresh }}
+          CJK_FRESH: ${{ steps.reuse.outputs.cjk_fresh }}
+          REACH_FRESH: ${{ steps.reuse.outputs.reach_fresh }}
+        run: |
+          set -euo pipefail
+          extra=()
+          # When main runs full with any stale cache or reach snapshot, run both web
+          # and native tests so CAS working-set, CJK fonts, and reach all refresh.
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == "refs/heads/main" && ( "$CAS_FRESH" != "true" || "$CJK_FRESH" != "true" || "$REACH_FRESH" != "true" ) ]]; then
+            extra+=(--force-full)
+          fi
+          python3 scripts/ci-plan.py \
+            --repo-root . \
+            --event "$EVENT_NAME" \
+            --ref "$REF_NAME" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --before "$BEFORE_SHA" \
+            --pion-id b50e85852ecb57100de0e6ab2409bd8c8ebbb797 \
+            --reach-out "$RUNNER_TEMP/pion-reach-base.bin" \
+            --github-output "$GITHUB_OUTPUT" \
+            "${extra[@]}"
+
+      # build-dist.mjs needs pionc and its CAS cache to compile link_web_app.wasm
+      # and link_web_qr.wasm, so only skip these steps when neither web nor pion tests run.
       - name: Fetch pinned pionc
         id: pionc
+        if: steps.reuse.outputs.mode == 'cache_warm_only' || (steps.reuse.outputs.mode != 'skip' && (steps.plan.outputs.need_web != 'false' || steps.plan.outputs.need_pion_test != 'false'))
         uses: AFK-surf/pion/.github/actions/setup-pion@b50e85852ecb57100de0e6ab2409bd8c8ebbb797
         with:
           mode: fetch
           pion-rev: b50e85852ecb57100de0e6ab2409bd8c8ebbb797
 
       - name: Require pinned pionc
+        if: steps.reuse.outputs.mode == 'cache_warm_only' || (steps.reuse.outputs.mode != 'skip' && (steps.plan.outputs.need_web != 'false' || steps.plan.outputs.need_pion_test != 'false'))
         env:
           HIT: ${{ steps.pionc.outputs.toolchain-hit }}
           MISS: ${{ steps.pionc.outputs.miss-reason }}
@@ -44,6 +103,7 @@ jobs:
           pionc --version
 
       - name: Restore Pion cache (read-only on PRs)
+        if: steps.reuse.outputs.mode == 'cache_warm_only' || (steps.reuse.outputs.mode != 'skip' && (steps.plan.outputs.need_web != 'false' || steps.plan.outputs.need_pion_test != 'false'))
         uses: AFK-surf/pion/.github/actions/setup-pion@b50e85852ecb57100de0e6ab2409bd8c8ebbb797
         with:
           mode: restore
@@ -53,6 +113,7 @@ jobs:
           refresh-hours: "6"
 
       - name: Guard default server constants
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only'
         run: |
           set -euo pipefail
           if grep -rnF "relay.monoid.link" packages/link_ui/ packages/link_model/ packages/link_core/; then
@@ -94,6 +155,7 @@ jobs:
           PY
 
       - name: Guard the chat core against what is outside of it
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only'
         run: |
           set -euo pipefail
           # It gets everything through its Host (src/host.pion) and keeps nothing outside of a WebPage.
@@ -106,6 +168,7 @@ jobs:
           fi
 
       - name: Guard cut supervision controls
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only'
         run: |
           set -euo pipefail
           # Chat supervision is disconnect-only. Comment lines are fine.
@@ -126,6 +189,7 @@ jobs:
           fi
 
       - name: Guard Windows keystore skips TPM key creation
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only'
         run: |
           python3 - <<'PY'
           import re
@@ -144,22 +208,51 @@ jobs:
           assert "NCRYPT_SILENT_FLAG" not in code, "mlk_ks_sign_p256_es256 must not silently bypass legacy presence prompt"
           PY
 
+      - name: Verify CI scripts
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only'
+        run: |
+          python3 scripts/ci-plan.py --self-test
+          python3 scripts/ci-main-reuse.py --self-test
+
       - name: Check packages
+        if: steps.reuse.outputs.mode == 'cache_warm_only' || (steps.reuse.outputs.mode != 'skip' && steps.plan.outputs.need_pion_test != 'false')
         run: pionc check --locked
+
+      # Refresh the 6h CAS bucket after an exact PR tree match without re-running tests.
+      # --no-run is incompatible with --timings, and saving keeps working-set=false so
+      # wasm32 units in the restored working-set snapshot are preserved.
+      - name: Warm Pion cache (main only)
+        id: warm-pion-cache
+        if: steps.reuse.outputs.mode == 'cache_warm_only'
+        run: pionc test --locked --no-run --jobs 6
 
       # Start native tests while setting up Node and the web tools. Six workers
       # let other batches run while the storage tests wait for I/O. Join both
       # suites in the Chrome step, including failures from either process.
       - name: Start pionc test in background
         id: start-pion-test
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_pion_test != 'false' && steps.plan.outputs.need_web != 'false'
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          ALLOW_REACH: ${{ steps.plan.outputs.allow_reach }}
+          REACH_READY: ${{ steps.plan.outputs.reach_ready }}
+          REACH_PATH: ${{ steps.plan.outputs.reach_path }}
         run: |
           set -euo pipefail
-          rm -f "$RUNNER_TEMP/pion-test.pid" "$RUNNER_TEMP/pion-test.status" "$RUNNER_TEMP/pion-test.log"
-          setsid env -u GITHUB_ENV -u GITHUB_OUTPUT bash -c 'rc=0; time pionc test --locked --jobs 6 --timings || rc=$?; echo "$rc" > "$1/pion-test.status"' _ "$RUNNER_TEMP" > "$RUNNER_TEMP/pion-test.log" 2>&1 < /dev/null &
+          rm -f "$RUNNER_TEMP/pion-test.pid" "$RUNNER_TEMP/pion-test.status" "$RUNNER_TEMP/pion-test.log" "$RUNNER_TEMP/pion-reach-out.bin"
+          args=(test --locked --jobs 6 --timings)
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == "refs/heads/main" ]]; then
+            args+=(--write-reach "$RUNNER_TEMP/pion-reach-out.bin")
+          elif [[ "$ALLOW_REACH" == "true" && "$REACH_READY" == "true" && -n "$REACH_PATH" && -f "$REACH_PATH" ]]; then
+            args+=(--affected-from "$REACH_PATH")
+          fi
+          setsid env -u GITHUB_ENV -u GITHUB_OUTPUT bash -c 'runner_temp="$1"; shift; rc=0; time pionc "$@" || rc=$?; echo "$rc" > "$runner_temp/pion-test.status"' _ "$RUNNER_TEMP" "${args[@]}" > "$RUNNER_TEMP/pion-test.log" 2>&1 < /dev/null &
           echo "$!" > "$RUNNER_TEMP/pion-test.pid"
 
       - name: Test Linux Secret Service shim
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only'
         run: |
           set -euo pipefail
           T="$(mktemp -d)"
@@ -174,19 +267,24 @@ jobs:
           "$T/secret_linux_test" --probe-system
 
       - uses: actions/setup-node@v4
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only'
         with:
           node-version: 24
 
       - name: Test the Worker of the page
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_web != 'false'
         run: node --test packages/link_web_app/worker/src/index.test.mjs
 
       - name: Test the browser host and language selection
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_web != 'false'
         run: node --test packages/link_web_app/site/*.test.mjs
 
       - name: Work the vectors out without our own code
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only'
         run: node --test vectors/*.test.mjs
 
       - name: Fetch pinned Binaryen, esbuild and Chrome Headless Shell
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_web != 'false'
         shell: bash
         run: |
           set -euo pipefail
@@ -210,6 +308,7 @@ jobs:
       # Drive the source fixtures with the pinned shell. The release runs
       # separately with the runner's installed Chrome.
       - name: Install Chrome Headless Shell for the source tests
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_web != 'false'
         shell: bash
         run: |
           set -euo pipefail
@@ -231,6 +330,7 @@ jobs:
           ./chrome-headless-shell-linux64/chrome-headless-shell --version
 
       - name: Build the standalone web page
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_web != 'false'
         run: |
           node packages/link_web_app/build-dist.mjs --skip-cli \
             --wasm-opt "$RUNNER_TEMP/web-tools/binaryen-version_134.a/bin/wasm-opt" \
@@ -239,17 +339,19 @@ jobs:
 
       - name: Restore CJK fonts cache (read-only on PRs)
         id: cjk-cache
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_web != 'false'
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/cjk-fonts
           key: cjk-fonts-${{ hashFiles('scripts/ci-cjk-fonts.sh') }}
 
       - name: Unpack CJK fonts
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_web != 'false'
         timeout-minutes: 2
         run: sh scripts/ci-cjk-fonts.sh "$RUNNER_TEMP/cjk-fonts"
 
       - name: Save CJK fonts cache (main only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cjk-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_web != 'false' && steps.cjk-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/cjk-fonts
@@ -257,10 +359,12 @@ jobs:
 
       - name: Test editing, startup and download size in Chrome
         id: chrome-and-tests
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_web != 'false'
         shell: bash
         env:
           LINK_WEB_DIST: ${{ runner.temp }}/dist
           LINK_UI_CHROME: /opt/link-web-ci/chrome-headless-shell-linux64/chrome-headless-shell
+          PION_TEST_RAN: ${{ steps.start-pion-test.outcome == 'success' && 'true' || 'false' }}
         run: |
           set -uo pipefail
           google-chrome --version
@@ -268,34 +372,65 @@ jobs:
           chrome_rc=0
           time node --test --test-timeout=60000 --test-concurrency=2 packages/link_web_app/tests/browser.mjs packages/link_web_app/tests/entry.mjs || chrome_rc=$?
 
-          pion_rc=1
-          if [[ -f "$RUNNER_TEMP/pion-test.pid" ]]; then
-            pid="$(<"$RUNNER_TEMP/pion-test.pid")"
-            while [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 )) && kill -0 "$pid" 2>/dev/null; do
-              sleep 0.2
-            done
-          fi
-          echo "::group::pionc test --locked"
-          if [[ -f "$RUNNER_TEMP/pion-test.log" ]]; then
-            cat "$RUNNER_TEMP/pion-test.log"
-          else
-            echo "ERROR: $RUNNER_TEMP/pion-test.log not found" >&2
-          fi
-          echo "::endgroup::"
-          if [[ -f "$RUNNER_TEMP/pion-test.status" ]]; then
-            pion_rc="$(<"$RUNNER_TEMP/pion-test.status")"
-          fi
-          if [[ "$pion_rc" == "0" ]]; then
-            echo "pion_test_ok=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "pion_test_ok=false" >> "$GITHUB_OUTPUT"
-            echo "::error title=pionc test failed::pionc test --locked exited with status $pion_rc"
+          pion_rc=0
+          if [[ "$PION_TEST_RAN" == "true" ]]; then
+            pion_rc=1
+            if [[ -f "$RUNNER_TEMP/pion-test.pid" ]]; then
+              pid="$(<"$RUNNER_TEMP/pion-test.pid")"
+              while [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 )) && kill -0 "$pid" 2>/dev/null; do
+                sleep 0.2
+              done
+            fi
+            echo "::group::pionc test --locked"
+            if [[ -f "$RUNNER_TEMP/pion-test.log" ]]; then
+              cat "$RUNNER_TEMP/pion-test.log"
+            else
+              echo "ERROR: $RUNNER_TEMP/pion-test.log not found" >&2
+            fi
+            echo "::endgroup::"
+            if [[ -f "$RUNNER_TEMP/pion-test.status" ]]; then
+              pion_rc="$(<"$RUNNER_TEMP/pion-test.status")"
+            fi
+            if [[ "$pion_rc" == "0" ]]; then
+              echo "pion_test_ok=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "pion_test_ok=false" >> "$GITHUB_OUTPUT"
+              echo "::error title=pionc test failed::pionc test --locked exited with status $pion_rc"
+            fi
           fi
           if (( chrome_rc != 0 )); then
             echo "::error title=Chrome tests failed::Chrome test suite exited with status $chrome_rc"
           fi
-          if (( chrome_rc != 0 )) || [[ "$pion_rc" != "0" ]]; then
+          if (( chrome_rc != 0 )) || (( pion_rc != 0 )); then
             exit 1
+          fi
+
+      - name: Run pionc test
+        id: fg-pion-test
+        if: steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_pion_test != 'false' && steps.plan.outputs.need_web == 'false'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          ALLOW_REACH: ${{ steps.plan.outputs.allow_reach }}
+          REACH_READY: ${{ steps.plan.outputs.reach_ready }}
+          REACH_PATH: ${{ steps.plan.outputs.reach_path }}
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/pion-reach-out.bin"
+          args=(test --locked --jobs 6 --timings)
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == "refs/heads/main" ]]; then
+            args+=(--write-reach "$RUNNER_TEMP/pion-reach-out.bin")
+          elif [[ "$ALLOW_REACH" == "true" && "$REACH_READY" == "true" && -n "$REACH_PATH" && -f "$REACH_PATH" ]]; then
+            args+=(--affected-from "$REACH_PATH")
+          fi
+          rc=0
+          time pionc "${args[@]}" || rc=$?
+          if (( rc == 0 )); then
+            echo "pion_test_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pion_test_ok=false" >> "$GITHUB_OUTPUT"
+            exit "$rc"
           fi
 
       - name: Stop pionc test if still running
@@ -322,8 +457,17 @@ jobs:
             fi
           fi
 
+      - name: Upload Pion reach snapshot (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.artifact_name != '' && (steps.chrome-and-tests.outputs.pion_test_ok == 'true' || steps.fg-pion-test.outputs.pion_test_ok == 'true')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.plan.outputs.artifact_name }}
+          path: ${{ runner.temp }}/pion-reach-out.bin
+          retention-days: 1
+          if-no-files-found: warn
+
       - name: Save Pion cache (main only)
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.start-pion-test.outcome == 'success' && steps.chrome-and-tests.outputs.pion_test_ok == 'true'
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.reuse.outputs.mode != 'skip' && steps.reuse.outputs.mode != 'cache_warm_only' && steps.plan.outputs.need_web == 'true' && steps.plan.outputs.need_pion_test == 'true' && steps.start-pion-test.outcome == 'success' && steps.chrome-and-tests.outputs.pion_test_ok == 'true'
         uses: AFK-surf/pion/.github/actions/setup-pion@b50e85852ecb57100de0e6ab2409bd8c8ebbb797
         with:
           mode: save
@@ -331,4 +475,15 @@ jobs:
           prefix: monoid-link-client
           # Do not keep accumulating artifacts from older builds in every snapshot.
           working-set: "true"
+          job-timeout-s: "480"
+
+      - name: Save warmed Pion cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.reuse.outputs.mode == 'cache_warm_only' && steps.warm-pion-cache.outcome == 'success'
+        uses: AFK-surf/pion/.github/actions/setup-pion@b50e85852ecb57100de0e6ab2409bd8c8ebbb797
+        with:
+          mode: save
+          pion-id: b50e85852ecb57100de0e6ab2409bd8c8ebbb797
+          prefix: monoid-link-client
+          # Keep wasm32 units already in the restored working-set snapshot.
+          working-set: "false"
           job-timeout-s: "480"
