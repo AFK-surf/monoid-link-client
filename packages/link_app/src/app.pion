@@ -50,8 +50,9 @@ pub fn App::ask(self : App, cmd : link_model::Cmd) -> Unit { let _ = self.heard.
 /// Whether somebody looks at it now.
 pub fn App::looked_at(self : App, on : Bool) -> Unit { let _ = self.heard.send(Heard::LookedAt(on)) }
 
-/// The system woke it: it, or all of the device, may have slept.
-pub fn App::woke(self : App) -> Unit { let _ = self.heard.send(Heard::Woke) }
+/// The system woke it: it, or all of the device, may have slept. `by`: a number of the shell's own for that, which it is told once all
+/// is here (`App::run`, `known`).
+pub fn App::woke(self : App, by~ : Int = 0) -> Unit { let _ = self.heard.send(Heard::Woke(by)) }
 
 /// It ends once all is kept, or cannot be (`App::run`, `over`).
 pub fn App::leave(self : App) -> Unit { let _ = self.heard.send(Heard::Leave) }
@@ -68,12 +69,18 @@ pub fn App::leave(self : App) -> Unit { let _ = self.heard.send(Heard::Leave) }
 /// wiped.
 ///
 /// `up`: of which chats something is up outside as this begins, that was put up before, each with its mark (`ChatNews.mark`).
+///
+/// `known` is told once all is here that the server had for their person as this began, or was woken last, saving has been tried,
+/// and it is said outside as far as it is to be: an app that nobody looks at may end then (`over` tells whether every write to
+/// storage succeeded). `false`: something of it is still to be said, or may be over in a moment (they may be seeing it on another
+/// device, or one rings). It is told once more as that is over. With it comes the last number this was woken by (`App::woke`; 0:
+/// by none yet): what is told of the time before that says nothing of what it was woken for.
 pub fn App::run(
   self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, outside : (link_model::Outside) -> link_model::Went,
-  over : (Bool) -> Unit, up~ : ImmArray[(String, String)] = [],
+  over : (Bool) -> Unit, up~ : ImmArray[(String, String)] = [], known~ : (Int, Bool) -> Unit = fn(_by : Int, _all : Bool) -> Unit { () },
 ) -> End {
   if self.runs.fetch_add(1) != 0 { return End::RanBefore }
-  let end = self.runs_at(w, place, show, outside, over, up)
+  let end = self.runs_at(w, place, show, outside, over, up, known)
   // (nobody hears it any more)
   self.heard.close()
   end
@@ -81,7 +88,7 @@ pub fn App::run(
 
 fn App::runs_at(
   self : App, w : World, place : Place, show : (ImmArray[link_model::Ev]) -> Unit, outside : (link_model::Outside) -> link_model::Went,
-  over : (Bool) -> Unit, up : ImmArray[(String, String)],
+  over : (Bool) -> Unit, up : ImmArray[(String, String)], known : (Int, Bool) -> Unit,
 ) -> End {
   let place = match server_of(place.server) { Ok(server) => Place::{ ..place, server: server }; Err(why) => return End::NoPlace(why) }
   let lock = match lock_dir(w, place.dir) {
@@ -93,7 +100,7 @@ fn App::runs_at(
     let (heard, dir, keys) = (self.heard, place.dir, place.keys)
     let jobs : Channel[StoreJob] = Channel::new(0)
     let _ = spawn(s, fn() -> Unit { keep_files(w, heard, dir, keys, jobs) })
-    let core = Core::new(w, place, heard, jobs, show, outside, over)
+    let core = Core::new(w, place, heard, jobs, show, outside, over, known)
     for one in up { core.there.was_there(one.0, one.1) }
     core.goes_on(s)
     core.ends()
@@ -152,6 +159,10 @@ struct Core {
   said : Array[link_model::Ev]
   outside : (link_model::Outside) -> link_model::Went
   over : (Bool) -> Unit
+  known : (Int, Bool) -> Unit
+  /// What that was told since this began, or was woken last. And the last number it was woken by.
+  mut told_known : Option[Bool]
+  mut woken_by : Int
   /// What is up outside: whatever was as this began, and what was put up since.
   mut there : link_web_runtime::OutThere
   todo : Array[Todo]
@@ -223,10 +234,10 @@ let round_ms : Int64 = 1000L
 
 fn Core::new(
   w : World, place : Place, heard : Channel[Heard], jobs : Channel[StoreJob], show : (ImmArray[link_model::Ev]) -> Unit,
-  outside : (link_model::Outside) -> link_model::Went, over : (Bool) -> Unit,
+  outside : (link_model::Outside) -> link_model::Went, over : (Bool) -> Unit, known : (Int, Bool) -> Unit,
 ) -> Core {
   Core::{
-    w: w, place: place, heard: heard, jobs: jobs, show: show, said: [], outside: outside, over: over, there: link_web_runtime::OutThere::new(), todo: [], inputs: [], clocks: Clocks::new(),
+    w: w, place: place, heard: heard, jobs: jobs, show: show, said: [], outside: outside, over: over, known: known, told_known: None, woken_by: 0, there: link_web_runtime::OutThere::new(), todo: [], inputs: [], clocks: Clocks::new(),
     keeper: Keeper::new(), working: 0, reading: false, asked_again: false, open_again: None, opens: link_model::Opens::Open, unread: None,
     wiping: false, unwiped: false, key_left: false, anew: false, looked_at: false, newer: Newer::new(),
     http: http_client::HttpClient::new(http_client::PoolConfig::{
@@ -432,6 +443,17 @@ fn Core::says_outside(self : Core, s : Scope, page : link_web_runtime::WebPage, 
   if says.length() > 0 { self.next_round = ticks() + round_ms }
   // (what came of that is to be kept)
   self.turn(s, page)
+  self.tells_known(page)
+}
+
+/// Tells that all is here, if it is, and was not told yet (`App::run`, `known`). What is still being kept is waited for, as the app may
+/// end with that. (What could not be kept is not: that is tried once more as it ends.)
+fn Core::tells_known(self : Core, page : link_web_runtime::WebPage) -> Unit {
+  if self.told_known is Some(true) || self.keeper.writing || !page.is_up_to_date() { return () }
+  let is_all = !page.is_undecided()
+  if self.told_known == Some(is_all) { return () }
+  self.told_known = Some(is_all)
+  (self.known)(self.woken_by, is_all)
 }
 
 /// Nothing is said of any chat outside any more: they are gone. (No page may know of them: what could not be read is gone unread.)
@@ -507,7 +529,10 @@ fn Core::hears(self : Core, page : link_web_runtime::WebPage, heard : Heard) -> 
       self.tells_looked_at()
       self.wonders()
     }
-    Heard::Woke => self.woke()
+    Heard::Woke(by) => {
+      if by != 0 { self.woken_by = by }
+      self.woke()
+    }
     Heard::Leave => self.leaves = true
     Heard::SoFar => ()
     Heard::Newest(build, version) => { let _ = self.tells_newer(build, version) }
@@ -623,6 +648,7 @@ fn Core::does(self : Core, kind : String, arg : String) -> Unit {
 
 /// What was asked for before may never be answered.
 fn Core::woke(self : Core) -> Unit {
+  self.told_known = None
   self.doubt()
   if self.open_again is Some(_) { self.open_again = Some(ticks()) }
   self.keeper.again()

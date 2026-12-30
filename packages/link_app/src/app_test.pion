@@ -60,7 +60,7 @@ fn talk(w : World, fd : Int, n : Int, seen : Channel[String]) -> Unit {
       break
     }
     if asks == "GET /silent" { continue }
-    let status = if asks == "GET /refused" || asks == "GET /newest/refused" { "403 Forbidden" } else if asks == "GET /elsewhere" { "302 Found\r\nlocation: http://127.0.0.1:9/" } else { "200 OK" }
+    let status = if asks == "GET /refused" || asks == "GET /newest/refused" { "403 Forbidden" } else if asks == "GET /elsewhere" { "302 Found\r\nlocation: http://127.0.0.1:9/" } else if asks == "GET /api/v1/channels/c-1" { "404 Not Found" } else { "200 OK" }
     let answer = if asks.starts_with("GET /newest") { "{\"build\":8,\"version\":\"0.2.0\"}" } else { "{\"by\":\"\{header(head, "user-agent")}\",\"as\":\"\{header(head, "authorization")}\"}" }
     let _ = tcp_write(w, fd, "HTTP/1.1 \{status}\r\ncontent-type: application/json\r\ncontent-length: \{answer.length()}\r\n\r\n\{answer}")
     if asks == "GET /last" { break }
@@ -83,23 +83,29 @@ fn is_taken_line(w : World, fd : Int, key : String) -> Unit {
   closes_line(w, fd, 1000, "replaced")
 }
 
+fn says_on_line(w : World, fd : Int, text : String) -> Unit { let _ = tcp_write(w, fd, websocket::encode_message(websocket::Message::Text(text), None).to_string()) }
+
 /// Whoever it is is known, and another device of theirs rings.
 fn rings_on_line(w : World, fd : Int, key : String) -> Unit {
   takes_line(w, fd, key)
   for one in ["{\"v\":1,\"type\":\"auth_ok\",\"here\":{}}", "{\"v\":1,\"type\":\"account_ring\",\"ring_id\":\"00000000-0000-4000-8000-000000000012\",\"kind\":\"pair\"}"] {
-    let _ = tcp_write(w, fd, websocket::encode_message(websocket::Message::Text(one), None).to_string())
+    says_on_line(w, fd, one)
   }
-  while tcp_read(w, fd, 4096) != "" { () }
+  answers_line(w, fd, fn(told : String) -> Unit { if told.contains("\"ping\"") { says_on_line(w, fd, told.replace("\"ping\"", "\"pong\"")) } })
 }
 
 /// Says what it is told. `bye` closes it.
 fn echo_line(w : World, fd : Int, key : String) -> Unit {
   takes_line(w, fd, key)
+  answers_line(w, fd, fn(told : String) -> Unit { if told == "bye" { closes_line(w, fd, 4001, "over") } else { says_on_line(w, fd, told) } })
+}
+
+/// Gives `takes` each thing that comes on a line, till that is over.
+fn answers_line(w : World, fd : Int, takes : (String) -> Unit) -> Unit {
   let their = websocket::Decoder::new(websocket::Role::Server, 65536)
   while true {
     match their.next_message() {
-      Ok(Some(websocket::Message::Text("bye"))) => return closes_line(w, fd, 4001, "over")
-      Ok(Some(websocket::Message::Text(t))) => { let _ = tcp_write(w, fd, websocket::encode_message(websocket::Message::Text(t), None).to_string()) }
+      Ok(Some(websocket::Message::Text(told))) => takes(told)
       Ok(Some(_)) => ()
       Ok(None) => {
         let more = tcp_read(w, fd, 4096)
@@ -120,8 +126,9 @@ fn bare_core(
   w : World, server~ : String = "http://127.0.0.1:9", release? : Release, heard~ : Channel[Heard] = Channel::new(0), jobs~ : Channel[StoreJob] = Channel::new(0),
   show~ : (ImmArray[link_model::Ev]) -> Unit = fn(_all : ImmArray[link_model::Ev]) -> Unit { () },
   outside~ : (link_model::Outside) -> link_model::Went = fn(_one : link_model::Outside) -> link_model::Went { link_model::Went::Done }, over~ : (Bool) -> Unit = fn(_kept : Bool) -> Unit { () },
+  known~ : (Int, Bool) -> Unit = fn(_by : Int, _all : Bool) -> Unit { () },
 ) -> Core {
-  Core::new(w, Place::{ ..place_at(server, ""), release: release }, heard, jobs, show, outside, over)
+  Core::new(w, Place::{ ..place_at(server, ""), release: release }, heard, jobs, show, outside, over, known)
 }
 
 /// With a server on this machine: where it is, and what it sees.
@@ -360,8 +367,12 @@ fn outside_in_short(one : link_model::Outside) -> String {
   }
 }
 
+/// What an app says of how far it is, in short.
+fn known_in_short(by : Int, all : Bool) -> String { (if by == 0 { "" } else { "\{by}: " }) + (if all { "all is here" } else { "all is here but what waits" }) }
+
 /// An app that runs, and all it tells: `open`, `name Lin`, `unreadable`, `news of c-1: …`, `over`, `left`. `up`: as in `App::run`.
-fn run_app(w : World, app : App, place : Place, tells : Channel[String], up~ : ImmArray[(String, String)] = []) -> Unit {
+/// `known`: how far it is, too.
+fn run_app(w : World, app : App, place : Place, tells : Channel[String], up~ : ImmArray[(String, String)] = [], known~ : Bool = false) -> Unit {
   let mut rang = false
   let end = app.run(w, place, fn(all : ImmArray[link_model::Ev]) -> Unit { for one in in_shorts(all) { let _ = tells.send(one) } }, fn(one : link_model::Outside) -> link_model::Went {
     // (each page says at first that none rings)
@@ -371,20 +382,20 @@ fn run_app(w : World, app : App, place : Place, tells : Channel[String], up~ : I
     }
     let _ = tells.send(outside_in_short(one))
     link_model::Went::Done
-  }, fn(kept : Bool) -> Unit { let _ = tells.send(if kept { "over" } else { "over, and not kept" }) }, up~)
+  }, fn(kept : Bool) -> Unit { let _ = tells.send(if kept { "over" } else { "over, and not kept" }) }, up~, known=fn(by : Int, all : Bool) -> Unit { if known { let _ = tells.send(known_in_short(by, all)) } })
   let _ = tells.send(match end { End::Left => "left"; End::RunsAlready => "runs already"; End::NoPlace(_) => "no place"; End::RanBefore => "ran before" })
 }
 
 /// Runs an app in `dir` while `body` has it.
 fn with_app(
   w : World, dir : String, keys : KeyIn, body : (App, Channel[String]) -> Unit, server~ : String = "http://127.0.0.1:9", release~ : Option[Release] = None,
-  up~ : ImmArray[(String, String)] = [],
+  up~ : ImmArray[(String, String)] = [], known~ : Bool = false,
 ) -> Unit {
   let app = App::new()
   let tells : Channel[String] = Channel::new(0)
   scope(w, fn(s : Scope) -> Unit {
     let place = Place::{ ..place_at(server, dir), keys: keys, release: release }
-    let _ = spawn(s, fn() -> Unit { run_app(w, app, place, tells, up~) })
+    let _ = spawn(s, fn() -> Unit { run_app(w, app, place, tells, up~, known~) })
     debug_assert(next_of(tells) == "reading", "before anything else")
     body(app, tells)
     app.leave()
@@ -559,6 +570,56 @@ test "that they were told of something is kept once it is up, and not before" (w
     core.keeps_all(s, page)
     debug_assert(then.length() == 1 && !then[0].1, "an app that ends there says it anew as it starts")
     debug_assert(core.keeper.asked == then[0].0 + 1 && core.keeper.kept == core.keeper.asked, "and then it is kept that they were told")
+  })
+}
+
+test "an app tells that all is here as it starts, and each time it is woken" (w : World) {
+  in_new_dir(w, fn(dir : String) -> Unit {
+    with_app(w, dir, KeyIn::File, known=true, fn(app : App, tells : Channel[String]) -> Unit {
+      debug_assert(next_of(tells) == "open" && next_of(tells) == "all is here", "the server knows nothing of them")
+      app.woke(by=1)
+      debug_assert(next_of(tells) == "1: all is here", "nor does it now")
+      app.woke()
+      debug_assert(next_of(tells) == "1: all is here", "it is told anew, and was woken by none since")
+      app.woke(by=2)
+      app.woke(by=3)
+      let next = next_of(tells)
+      debug_assert(next == "3: all is here" || (next == "2: all is here" && next_of(tells) == "3: all is here"), "and by these two: " + next)
+    })
+  })
+}
+
+test "that all is here is told behind what is said outside, and once that is kept" (w : World) {
+  with_server(w, fn(s : Scope, server : String, _seen : Channel[String]) -> Unit {
+    let ring = fn(kind : String, n : Int) -> Heard {
+      Heard::LineSaid(1, "{\"v\":1,\"type\":\"\{kind}\",\"ring_id\":\"00000000-0000-4000-8000-00000000001\{n}\",\"kind\":\"pair\",\"left_ms\":60000}", clock_now_ms(w))
+    }
+    let kept = kept_news(w, s)
+    let st = match link_web_runtime::WebState::from_json_str(kept.state, parts=kept.parts.to_array()) { Ok(st) => st; Err(e) => panic(e) }
+    // Another device of theirs rings as the line comes up, and one more in its place. That is over, and a third one rings. They open the
+    // app then.
+    let (said, _, core) = said_of(w, s, [opened_signed_in(st=st)], 0, server~, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
+      let next = match n {
+        4 => {
+          // Wait briefly past `next_round`'s start so ring 3's 1s hold does not tie with `next_round` under scheduler jitter.
+          sleep_ms(w, 150)
+          [ring("account_ring", 3)]
+        }
+        6 => [ring("account_ring_over", 3)]
+        8 => [ring("account_ring", 4)]
+        9 => [ring("account_ring_over", 4), Heard::Asked(link_model::Cmd::ChatUp("c-1")), Heard::LookedAt(true), Heard::Woke(0)]
+        12 => [Heard::Leave]
+        _ => []
+      }
+      for one in next { let _ = heard.send(one) }
+    }, knows=Some(fn(core : Core, _all : Bool) -> Unit {
+      debug_assert(!core.keeper.writing && core.keeper.kept == core.keeper.asked, "an app may end with that")
+    }))
+    debug_assert(said == [
+      "none rings", "news of c-1: " + up_of_maya, "a device rings", "all is here but what waits", "none rings", "a device rings", "none rings",
+      "all is here", "a device rings", "no news of c-1", "none rings", "all is here",
+    ].join(", "), said)
+    debug_assert(core.keeper.asked > 1, "something was to be kept")
   })
 }
 
@@ -747,13 +808,16 @@ fn much_else(many : Int) -> Array[Heard] {
 }
 
 /// A core goes on till it has said `most` things outside, and leaves then. `comes`: what has come by the time it begins. `says` is
-/// told how many it said, each time. What it says, and in how many ms.
+/// told how many it said, each time, and `knows` whether all is here (`App::run`, `known`: then that is one of what it says). What it
+/// says, and in how many ms.
 fn said_of(
   w : World, s : Scope, comes : Array[Heard], most : Int, server~ : String = "http://127.0.0.1:9",
   show~ : (ImmArray[link_model::Ev], Channel[Heard]) -> Unit = fn(_all : ImmArray[link_model::Ev], _heard : Channel[Heard]) -> Unit { () },
   says~ : (Int, Channel[Heard]) -> Unit = fn(_n : Int, _heard : Channel[Heard]) -> Unit { () },
+  knows~ : Option[(Core, Bool) -> Unit] = None,
 ) -> (String, Int64, Core) {
   let told : Array[String] = []
+  let at : Array[Core] = []
   let heard : Channel[Heard] = Channel::new(0)
   let jobs : Channel[StoreJob] = Channel::new(0)
   let _ = spawn(s, fn() -> Unit { while jobs.recv() is Some(job) { if job is StoreJob::Keep(_) { let _ = heard.send(Heard::Wrote(Ok(()))) } } })
@@ -763,19 +827,29 @@ fn said_of(
     says(told.length(), heard)
     if told.length() == most { let _ = heard.send(Heard::Leave) }
     link_model::Went::Done
+  }, known=fn(by : Int, all : Bool) -> Unit {
+    if knows is Some(knows) {
+      told.push(known_in_short(by, all))
+      knows(at[0], all)
+      says(told.length(), heard)
+    }
   })
+  at.push(core)
   for one in comes { let _ = heard.send(one) }
+  // (what never comes is not waited for for ever: then it said too little)
+  let over : Channel[Bool] = Channel::new(0)
+  let _ = spawn(s, fn() -> Unit { if over.recv_timeout(30000L) is Err(_) { let _ = heard.send(Heard::Leave) } })
   let from = ticks()
   core.goes_on(s)
   let ms = ticks() - from
+  over.close()
   core.ends()
   jobs.close()
   (told.join(", "), ms, core)
 }
 
-/// What is kept is read, with that chat, and they are signed in.
-fn opened_signed_in() -> Heard {
-  let st = lin_with_news()
+/// What is kept is read, with that chat, and they are signed in. (This device has no keys, so there is nothing it can ask the server.)
+fn opened_signed_in(st~ : link_web_runtime::WebState = lin_with_news()) -> Heard {
   st.user_id = "00000000-0000-4000-8000-000000000011"
   st.session_token = "session"
   st.keychain_uploaded = true
@@ -1258,7 +1332,7 @@ test "an app that leaves tries once more to keep what could not be kept" (w : Wo
   core.hears(page, Heard::Wrote(Err("full")))
   core.keeps()
   debug_assert(!writes(), "it waits for the next change")
-  core.hears(page, Heard::Woke)
+  core.hears(page, Heard::Woke(0))
   core.keeps()
   debug_assert(writes(), "or till they are back")
   core.hears(page, Heard::Wrote(Err("full")))
@@ -1301,7 +1375,7 @@ test "what they were to sign in with is not kept later, where it could not be ke
         let _ = heard.send(Heard::Wrote(Ok(())))
         core.ends()
       } else {
-        core.turns(s, page, Heard::Woke)
+        core.turns(s, page, Heard::Woke(0))
       }
       debug_assert(!written().contains("begun"), "nor is it in what is tried once more")
       if !leaves {

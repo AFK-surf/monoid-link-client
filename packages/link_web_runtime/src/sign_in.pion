@@ -59,6 +59,10 @@ struct Rung {
   /// Those here it came for, by their user ids. Each of them has a device of its own, which the server lets have what it brings
   /// or not: they ask for that one after the other (`asks`), and it is the turn of this one.
   to : Array[String]
+  /// Monotonic `page.ring_gen` when each user id last saw this ring, so an earlier empty HTTP list never clears a newer arrival.
+  seen : Map[String, Int]
+  /// User id that owns the in-flight `/take` or retry (`""` when none), kept separate from `to` so empty ring lists cannot break it.
+  mut taking : String
   mut turn : Int
   mut asked : Bool
   mut tries : Int
@@ -68,8 +72,16 @@ struct Rung {
   mut said : Bool
   mut known : Bool
   /// When it came to this device, and how long it went on from then.
-  at_ms : Int64
-  lasts_ms : Int64
+  mut at_ms : Int64
+  mut lasts_ms : Int64
+}
+
+/// Read-only check whether any identity from `self.turn` onward is still on `page` (never mutates `turn`/`taking`/`asked`).
+fn Rung::has_target(self : Rung, page : WebPage) -> Bool {
+  for i in self.turn..<self.to.length() {
+    if page.self_of_user(self.to[i]) is Some(_) { return true }
+  }
+  false
 }
 
 /// Whoever asks for what it brings, of those it came for: the next who is still here. (`None`: it may come yet for somebody else
@@ -87,6 +99,7 @@ fn Rung::goes_on(self : Rung) -> Unit {
   self.turn = self.turn + 1
   self.asked = false
   self.tries = 0
+  self.taking = ""
 }
 
 /// So long a ring goes on at most (`RING_MS` of the server).
@@ -563,19 +576,119 @@ fn went_in(page : WebPage, me : SignIn) -> Unit {
 /// Another device of `r` rings, by what the server says (`said`): it does so each time a line comes up while that goes on. A
 /// later one stands in the place of the one before: that device shows another code by now. (Of several, the server tells in any
 /// order, and the word of the one before may come when the later one is over.) `came_ms`: when that came to this device.
-fn is_rung(r : WebRuntime, said : json::Json, came_ms : Int64) -> Unit {
+/// Whether any identity on `page` still has an open-rings check pending (including while reconnecting or refreshing auth).
+fn has_ring_check_pending(page : WebPage) -> Bool {
+  for s in page.selves {
+    if s.rings_pending || (page.in_app && s.state.session_token != "" && !s.ws_authed) { return true }
+  }
+  false
+}
+
+/// Drops `page.rung` (without marking `rang`) once no identity has it left, no `/take` is owned, and no ring check is pending.
+fn maybe_clear_empty_ring(page : WebPage) -> Unit {
+  if page.rung is Some(g) && g.to.is_empty() && !g.asked && g.taking == "" && !has_ring_check_pending(page) {
+    page.rung = None
+  }
+}
+
+/// Remembers that `id` has already rung outside once on `page`, so it is never rung twice even if re-seen later.
+fn has_said_ring(page : WebPage, id : String) -> Unit {
+  if page.ring_said.contains(id) { return () }
+  page.ring_said.push(id)
+  if page.ring_said.length() > rang_most { let _ = page.ring_said.remove(0) }
+}
+
+/// Asks the server for open sign-in rings for this device so a woken app does not finish before an outbox frame lands.
+/// Does not trust local `in_account` cache (another device may have bound or unbound the account while this device was offline).
+fn ask_open_rings(r : WebRuntime) -> Unit {
+  if !r.page.in_app || r.state.session_token == "" {
+    r.rings_due = false
+    r.rings_pending = false
+    cancel_open_rings_reqs(r)
+    maybe_clear_empty_ring(r.page)
+    return ()
+  }
+  r.rings_gen += 1
+  r.rings_pending = true
+  r.rings_due = true
+  cancel_open_rings_reqs(r)
+  rings_go(r)
+}
+
+fn rings_go(r : WebRuntime) -> Unit {
+  if !r.rings_due || r.page.tab_locked || r.page.store_corrupt ||
+    !r.page.in_app || r.state.session_token == "" { return () }
+  r.rings_due = false
+  let my_gen = r.rings_gen
+  let gen = r.state_gen
+  let asked_ms = r.page.now()
+  let (had_id, had_gen) = match r.page.rung {
+    Some(g) => match g.seen.get(r.state.user_id) { Some(v) => (g.id, v); None => ("", 0) }
+    None => ("", 0)
+  }
+  api_request(r, "GET", "/api/v1/me/account/rings", "", true, true, fn(st : Int, body : String) -> Unit {
+    if gen != r.state_gen || my_gen != r.rings_gen { return () }
+    if !parse_http_status_ok(st) {
+      if is_transient_keychain_http_status(st) {
+        r.rings_due = true
+        note_retry_due(r)
+      } else {
+        r.rings_pending = false
+        if !needs_retry_soon(r) { r.failed_sync_tries = 0 }
+        maybe_clear_empty_ring(r.page)
+      }
+      return ()
+    }
+    r.rings_pending = false
+    if !needs_retry_soon(r) { r.failed_sync_tries = 0 }
+    let j = json::parse(body).unwrap_or(json::Json::null())
+    let arr = j.get_array("rings").unwrap_or([])
+    let open : Array[String] = []
+    let came_ms = r.page.now()
+    let delay_ms = (came_ms - asked_ms).max(0L)
+    for one in arr {
+      let id = one.get_str("ring_id").unwrap_or("")
+      if is_user_id(id) { open.push(id) }
+      is_rung(r, one, came_ms, delay_ms~)
+    }
+    if had_id != "" && !open.contains(had_id) && r.page.rung is Some(g) && g.id == had_id && g.seen.get(r.state.user_id) == Some(had_gen) {
+      for i in 0..<g.to.length() {
+        if g.to[i] == r.state.user_id {
+          let _ = g.to.remove(i)
+          if i < g.turn { g.turn -= 1 }
+          break
+        }
+      }
+      g.seen.remove(r.state.user_id)
+    }
+    maybe_clear_empty_ring(r.page)
+  })
+}
+
+fn is_rung(r : WebRuntime, said : json::Json, came_ms : Int64, delay_ms~ : Int64 = 0L) -> Unit {
   let page = r.page
   let id = said.get_str("ring_id").unwrap_or("")
   if is_user_id(id) && !page.rang.contains(id) && said.get_str("kind") == Some(link_core::ring_kind_pair) {
+    let raw_left = if said.get("left_ms") is Some(_) { json_get_i64_any(said, "left_ms") } else { ring_lasts_ms }
+    let lasts_ms = (raw_left - delay_ms).max(0L).min(ring_lasts_ms)
+    if lasts_ms <= 0L { return () }
     let until_ms = json_get_i64_any(said, "until_ms")
     if page.rung is Some(g) && g.id == id {
       if !g.to.contains(r.state.user_id) { g.to.push(r.state.user_id) }
+      if !g.said && came_ms < g.at_ms {
+        g.at_ms = came_ms
+        g.lasts_ms = lasts_ms
+      }
+      page.ring_gen += 1
+      g.seen.set(r.state.user_id, page.ring_gen)
     } else if until_ms >= page.rang_until_ms {
       ring_ends(page)
       page.rang_until_ms = until_ms
+      page.ring_gen += 1
+      let seen : Map[String, Int] = Map::new()
+      seen.set(r.state.user_id, page.ring_gen)
       // (this device may hear of it long after it began)
-      let lasts_ms = if said.get("left_ms") is Some(_) { json_get_i64_any(said, "left_ms").max(0L).min(ring_lasts_ms) } else { ring_lasts_ms }
-      page.rung = Some(Rung::{ id, to: [r.state.user_id], turn: 0, asked: false, tries: 0, over: false, said: false, known: false, at_ms: came_ms, lasts_ms })
+      page.rung = Some(Rung::{ id, to: [r.state.user_id], seen, taking: "", turn: 0, asked: false, tries: 0, over: false, said: page.ring_said.contains(id), known: false, at_ms: came_ms, lasts_ms })
     }
   }
   ring_due(page)
@@ -620,7 +733,17 @@ fn is_hushed(page : WebPage) -> Bool {
 fn take_ring(page : WebPage) -> Unit {
   let g = match page.rung { Some(g) => g; None => return () }
   if page.store_corrupt || page.tab_locked || page.active_clear_in_flight || page.moving_in is Some(_) || !is_free_for(page, g.id) { return () }
-  let by = g.asks(page)
+  let by = if g.taking != "" {
+    match page.self_of_user(g.taking) {
+      Some(r) => Some(r)
+      None => {
+        g.taking = ""
+        g.asked = false
+        g.tries = 0
+        g.asks(page)
+      }
+    }
+  } else { g.asks(page) }
   if g.asked { return () }
   match by {
     None => ()
@@ -629,6 +752,7 @@ fn take_ring(page : WebPage) -> Unit {
       // begun anew by that: `told_pair`)
       if page.pair is Some(p) && is_left(p) { return p.halt() }
       g.asked = true
+      g.taking = r.state.user_id
       api_request(r, "POST", "/api/v1/me/account/rings/" + g.id + "/take", "{}", true, true, fn(st : Int, resp : String) -> Unit { ring_says(page, g, st, resp) })
     }
     _ => ring_ends(page)
@@ -657,12 +781,17 @@ fn ring_says(page : WebPage, g : Rung, st : Int, resp : String) -> Unit {
     if g.tries <= asked_again_most { pair_of(page).after(1500L, fn() -> Unit { ring_due(page) }) }
     return ()
   }
+  let taker = g.taking
   if !parse_http_status_ok(st) && parse_error_code(resp) != "ring_over" {
     // (that was said to one of them. That it is over is so for all)
-    g.goes_on()
+    g.taking = ""
+    g.tries = 0
+    if g.turn < g.to.length() && g.to[g.turn] == taker { g.goes_on() }
+    maybe_clear_empty_ring(page)
     return ring_due(page)
   }
-  let by = g.asks(page)
+  let by = if taker != "" { page.self_of_user(taker) } else { g.asks(page) }
+  g.taking = ""
   ring_ends(page)
   if !parse_http_status_ok(st) || !is_free_for(page, g.id) { return () }
   match by {
