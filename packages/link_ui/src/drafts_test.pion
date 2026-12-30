@@ -10,16 +10,11 @@ struct DraftPage {
   phone : Bool
   /// (chat, text)
   sent : Array[(String, String)]
-  private_sends : Array[(String, String)]
-  /// For which AIs each of those was.
-  private_to : Array[ImmArray[String]]
   tell : (model::Ev) -> Unit
 }
 
 fn draft_page(phone : Bool, snap~ : model::UiSnapshot = demo_snapshot(), kept~ : PageKept = PageKept::new(), who~ : String = "sub_lin_1", phone_platform~ : Int = 1) -> DraftPage {
   let sent : Array[(String, String)] = []
-  let private_sends : Array[(String, String)] = []
-  let private_to : Array[ImmArray[String]] = []
   let tells : Array[(model::Ev) -> Unit] = []
   let host = LinkPluginHost::{
     ..standalone_plugin_host("https://relay.example.com", fn() { () }, fn(_s) { () }, fn(_u) { () }),
@@ -30,10 +25,7 @@ fn draft_page(phone : Bool, snap~ : model::UiSnapshot = demo_snapshot(), kept~ :
     if tells.length() == 0 { tells.push(emit) }
     match cmd {
       model::Cmd::SendMessage(id, _, text) => sent.push((id, text))
-      model::Cmd::TellMyAi(id, _, text, to) => {
-        private_sends.push((id, text))
-        private_to.push(to)
-      }
+      model::Cmd::TellMyAi(_, _, _, _) => panic("only shared messages can be sent")
       _ => handle_cmd_pure(cmd, emit)
     }
   })
@@ -42,7 +34,7 @@ fn draft_page(phone : Bool, snap~ : model::UiSnapshot = demo_snapshot(), kept~ :
   }, w=if phone { 390.0 } else { 1060.0 }, h=if phone { 844.0 } else { 740.0 }, platform=if phone { phone_platform } else { 0 })
   worker.send(model::Cmd::RefreshAll)
   t.run_for(1200.0)
-  DraftPage::{ t, phone, sent, private_sends, private_to, tell: fn(ev : model::Ev) -> Unit { if tells.length() > 0 { (tells[0])(ev) } } }
+  DraftPage::{ t, phone, sent, tell: fn(ev : model::Ev) -> Unit { if tells.length() > 0 { (tells[0])(ev) } } }
 }
 
 fn DraftPage::open(self : DraftPage, title : String) -> Unit {
@@ -221,4 +213,157 @@ test "another account finds nothing of what was written, in no chat" {
   p.open(a.1)
   if p.field() != Some("") { panic("a window for another account") }
   p.t.dispose()
+}
+
+test "the same shared field keeps marked text as a local AI comes and goes" {
+  let id = "ch-billing"
+  let source = demo_snapshot()
+  let ai = source.links[0]
+  for phone in [false, true] {
+    for here in [false, true] {
+      let snap = model::UiSnapshot::{ ..source, links: if here { source.links } else { [] },
+        asides: [(id, [ai.link_id])], statuses: [(id, ts_status(3L))] }
+      let p = draft_page(phone, snap~)
+      for r in room_looks(snap) { if r.id == id { p.open(r.name) } }
+      let t = p.t
+      let field = fn() { t.get(view::Role::TextField, label=say_message()) }
+      let before = field()
+      debug_assert(t.all(view::Role::TextField).length() == 1 && t.find(say_message()) is Some(_))
+      p.write("k")
+      t.ime_state("好", 1, 1, ca=0, cb=1)
+      for state in [model::AgentState::Connected, .DisconnectedBlinded, .Connected] {
+        (p.tell)(.HydrateLink(model::ActiveLink::{ ..ai, state }))
+        (p.tell)(.TakesAsides(id, if state == .Connected { [ai.link_id] } else { [] }))
+        (p.tell)(.StatusSaid(id, ts_status(4L)))
+        t.run_for(420.0)
+        debug_assert(t.all(view::Role::TextField).length() == 1 && field().id == before.id && field().focused)
+        debug_assert(field().rect.3 == before.rect.3 && t.find("keep the old rows?") is None)
+      }
+      t.ime_state("好", 1, 1)
+      t.run_for(300.0)
+      debug_assert(p.field() == Some("好") && p.sent.is_empty() && field().rect.3 == before.rect.3)
+      t.paste("!")
+      (p.tell)(.StatusSaid(id, ts_status(5L)))
+      t.run_for(200.0)
+      debug_assert(p.field() == Some("好!"))
+      t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+      t.run_for(200.0)
+      debug_assert(p.field() == Some("好") && field().focused, "the same draft can still undo the paste")
+      p.send()
+      t.run_for(420.0)
+      debug_assert(p.sent == [(id, "好")] && p.field() == Some("") && field().id == before.id)
+      t.click(view::Role::TextField, label=say_message())
+      t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+      t.run_for(200.0)
+      debug_assert(p.field() == Some(""), "undo must not recover sent words")
+      t.dispose()
+    }
+  }
+}
+
+test "both actions under a failed message fit the small phone as text grows" {
+  set_language("en")
+  let snap = demo_snapshot()
+  let p = draft_page(true, snap~)
+  let room = "ch-billing"
+  for r in room_looks(snap) { if r.id == room { p.open(r.name) } }
+  let t = p.t
+  let old = model::UnsentMessage::{ channel_id: room, req_id: "first", body: "Check the date",
+    at_ms: model::room_latest_ms(snap, room) + 1L, alone: false, state: .NotSent(.Again) }
+  (p.tell)(model::Ev::UnsentMessages([old].to_imm()))
+  t.run_for(820.0)
+  for size in [1.0, 2.0, 1.0] {
+    t.resize(320.0, 568.0)
+    t.set_font_scale(size)
+    t.run_for(520.0)
+    let stop = t.get(view::Role::Button, label=say_do_not_send()).rect
+    let again = t.get(view::Role::Button, label=say_send_again()).rect
+    debug_assert(stop.0 >= 0.0 && again.0 + again.2 <= 320.0, "both visible: \{stop.0}, \{again.0 + again.2}")
+    if size == 1.0 {
+      debug_assert((stop.1 - again.1).abs() < 1.0 && stop.0 + stop.2 <= again.0, "together when they fit")
+    } else {
+      debug_assert(stop.1 + stop.3 <= again.1 + 0.1, "one per line without overlapping hit areas")
+    }
+  }
+  t.dispose()
+  set_language("zh")
+}
+
+fn wrap_over_keyboard(n : Int, zoom : Double) -> Unit {
+  let snap = model::UiSnapshot::{ ..demo_snapshot(), messages: phone_history(n, agents=false).messages }
+  let p = draft_page(true, snap~)
+  for r in room_looks(snap) { if r.id == "ch-billing" { p.open(r.name) } }
+  let t = p.t
+  t.set_font_scale(zoom)
+  t.run_for(440.0)
+  p.write("第一行")
+  let (word, at) = phone_read(t)
+  kb_moves(t, 390.0, 844.0, 270.0)
+  t.run_for(440.0)
+  let field = fn() { t.get(view::Role::TextField, label=say_message()) }
+  let start = field()
+  let check = fn(grew : Bool) {
+    for _ in 0..<36 {
+      t.frame(ms=1000.0 / 60.0)
+      debug_assert(phone_word(t, word).0 == at, "the reader moved")
+      debug_assert(field().id == start.id && field().focused)
+    }
+    if grew { debug_assert(field().rect.3 > start.rect.3, "draft wrapped") }
+    else { debug_assert(field().rect == start.rect, "back to one line") }
+  }
+  t.type_text("\n第二行")
+  check(true)
+  for _ in 0..<4 { t.key(ui::key_code_backspace) }
+  check(false)
+  t.compose(if zoom == 1.0 { " zhe shi lin shi pin yin hai mei ti jiao ne zhe shi" } else { " zhe shi lin shi pin yin" })
+  check(true)
+  t.type_text("时")
+  check(false)
+  debug_assert(p.field() == Some("第一行时"), "the marked text committed")
+  t.click(view::Role::Button, label=say_back_to_latest())
+  t.run_for(1600.0)
+  debug_assert(phone_word(t, "line-\{n}.").0 < field().rect.1, "last message clear of the editor")
+  t.dispose()
+}
+
+test "a wrapping draft above the keyboard does not move the reader" {
+  set_language("zh")
+  for n in [60, 300, 1500] {
+    for zoom in [1.0, 2.0] { wrap_over_keyboard(n, zoom) }
+  }
+}
+
+test "a long draft at large type stays above the phone keyboard" {
+  let snap = demo_snapshot()
+  let p = draft_page(true, snap~)
+  for r in room_looks(snap) { if r.id == "ch-billing" { p.open(r.name) } }
+  let t = p.t
+  ui::set_system_bars(20.0, 0.0, 0.0, 0.0)
+  let zoom = 2.0
+  t.set_font_scale(zoom)
+  kb_moves(t, 320.0, 568.0, 248.0)
+  t.run_for(400.0)
+  let label = say_message()
+  let editor = fn() { t.get(view::Role::TextField, label~).rect }
+  let first = editor()
+  let line = 22.0 * ui::sp_at(zoom, 17.0) / 17.0
+  debug_assert((first.3 - line).abs() < 0.5, "scale the 22 point line once")
+  let words = "一\n二\n三\n四\n五\n六\n七\n八\n九"
+  p.write(words)
+  t.run_for(400.0)
+  kb_moves(t, 320.0, 568.0, 0.0)
+  t.run_for(300.0)
+  kb_moves(t, 320.0, 568.0, 248.0)
+  t.run_for(300.0)
+  let area = editor()
+  let caret = t.ime_rect()
+  debug_assert(caret.3 > 0.0 && caret.1 >= area.1 - 0.5 && caret.1 + caret.3 <= area.1 + area.3 + 0.5, "the last line stays visible when the keyboard returns")
+  let send = t.get(view::Role::Button, label=model::say_send(lang())).rect
+  debug_assert(area.1 + area.3 <= 320.0 && send.1 + send.3 <= 320.0, "the keyboard does not cover the last line or send")
+  debug_assert(area.3 >= first.3 && area.3 <= first.3 * 3.0 && p.field() == Some(words), "scroll within the draft")
+  p.send()
+  debug_assert(p.sent == [("ch-billing", words)], "the whole draft is sent")
+  t.run_for(400.0)
+  debug_assert(p.field() == Some("") && editor() == first, "return to one line")
+  t.dispose()
 }
