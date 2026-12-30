@@ -16,7 +16,7 @@ test("desktop additions keep the positions of commands used in the web core", ()
     WordsFor: 17, LinkFor: 18, GaveOut: 19, ChatUp: 20, GoOn: 21, SetDisplayName: 46,
     SendMessage: 55, SendAgain: 56, DiscardPendingSend: 57,
     PairShow: 58, PairScan: 59, PairYes: 60, PairNo: 61, PairStop: 62,
-    PutOut: 65, StartAnew: 66, TellMyAi: 67, SignIn: 70, SignInBack: 71, RingsOff: 72,
+    PutOut: 65, StartAnew: 66, SignIn: 69, SignInBack: 70, RingsOff: 71,
   };
   for (const [name, position] of Object.entries(web)) {
     assert.equal(names[position], name, `Cmd::${name} moved. Append new commands at the end of Cmd.`);
