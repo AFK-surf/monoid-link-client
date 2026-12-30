@@ -999,3 +999,59 @@ test "mlk2_ invite binds redeem keys and enforces admitted_by_root_id continuous
   dup_entries.push(e_b_after_a)
   debug_assert(why(verify_room(inv_lin, dup_entries, people(w_good), None)).starts_with("refused:"), "A then B duplicate link_id rejected")
 }
+
+test "person_of enforces link_core keychain freshness against rollback, fork, and freeze" {
+  let lin = someone(lin_id, "33333333-3333-4333-8333-333333333340", 700)
+  let root_b64 = link_core::b64url_encode(lin.chain.chain.root_id)
+  let g_b64 = match lin.log.get_array("entries") {
+    Some(a) => a[0]
+    None => panic("missing genesis entry")
+  }
+  let add_entry = fn(prev : link_core::PersonChainState, dev_id : String, tag : Int) -> (json::Json, link_core::PersonChainState) {
+    let pk = match crypto::ed25519_public_key(tseed(tag)) { Ok(k) => k; Err(_) => panic("pk") }
+    let bx = match crypto::x25519_public_key(tseed(tag + 1)) { Ok(k) => k; Err(_) => panic("box") }
+    let p256 = match crypto::p256_public_key(tseed(tag + 2)) { Ok(k) => k; Err(_) => panic("p256") }
+    let at = t0 + (prev.head_seq + 1L) * 1000L
+    let e = must(link_core::sign_person_entry(link_core::PersonKeyChainEntry::{
+      seq: prev.head_seq + 1L, prev_hash: prev.head_hash, kind: link_core::PersonEntryKind::DeviceAdd,
+      device: Some(link_core::PersonDevice::{
+        device_id: dev_id, label: "Phone", platform: link_core::Platform::Web, hw_presence: link_core::HwPresence::None,
+        pk_device_sign: pk, pk_device_box: bx, pk_approval_p256: p256, added_at_ms: at,
+      }),
+      revoked_device_id: None, pk_recovery: None, pk_backup_box: None,
+      signer_kind: link_core::SignerKind::Device, signer_id: lin.device_id, created_at_ms: at, sig: Bytes::new(0),
+    }, lin.sk), "sign add")
+    let raw = must(link_core::person_entry_to_cbor_bytes(e, true), "add bytes")
+    let st = must(link_core::apply_person_entry(prev, e), "apply add")
+    (json::Json::obj([("entry_b64", b64(raw))]), st)
+  }
+  let (e1_j, s1) = add_entry(lin.chain.chain, "33333333-3333-4333-8333-333333333341", 710)
+  let (e2_j, s2) = add_entry(s1, "33333333-3333-4333-8333-333333333342", 720)
+  let (fork_j, _) = add_entry(lin.chain.chain, "33333333-3333-4333-8333-333333333343", 730)
+
+  let log0 = lin.log
+  let log1 = json::Json::obj([("entries", json::Json::arr([g_b64, e1_j]))])
+  let log2 = json::Json::obj([("entries", json::Json::arr([g_b64, e1_j, e2_j]))])
+  let log_fork = json::Json::obj([("entries", json::Json::arr([g_b64, fork_j]))])
+
+  let known : Array[link_core::KnownChainWatermark] = []
+  let _ = good(person_of(lin_id, log1, known=known), "first observation records seq 1")
+  let h1 = link_core::b64url_encode(s1.head_hash)
+  debug_assert(link_core::known_chain(known, root_b64) == Some((1L, h1)), "watermark recorded at seq 1")
+
+  // Rollback to seq 0 is refused and leaves watermark intact.
+  debug_assert(why(person_of(lin_id, log0, known=known)).contains("KEYCHAIN_ALERT: keychain rollback"), "rollback refused")
+  debug_assert(link_core::known_chain(known, root_b64) == Some((1L, h1)), "watermark unchanged after rollback")
+
+  // Fork at seq 1 is refused and leaves watermark intact.
+  debug_assert(why(person_of(lin_id, log_fork, known=known)).contains("KEYCHAIN_ALERT: keychain fork"), "fork refused")
+  debug_assert(link_core::known_chain(known, root_b64) == Some((1L, h1)), "watermark unchanged after fork")
+
+  // Frozen chain behind roster-observed seq 2 is refused.
+  debug_assert(why(person_of(lin_id, log1, known=known, listed=Some(2L))).contains("KEYCHAIN_ALERT: frozen keychain"), "frozen refused")
+
+  // Advancing to seq 2 succeeds and updates watermark.
+  let _ = good(person_of(lin_id, log2, known=known, listed=Some(2L)), "advancing to seq 2 succeeds")
+  let h2 = link_core::b64url_encode(s2.head_hash)
+  debug_assert(link_core::known_chain(known, root_b64) == Some((2L, h2)), "watermark advanced to seq 2")
+}
