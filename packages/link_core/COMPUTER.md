@@ -15,7 +15,7 @@ interpolate file names, paths, contents, shell names, input, screens, errors, ID
 decisions into the sentence or labels. Keep payloads out of logs and cached receipt metadata.
 Everyone in the chat receives the public sentence and can see who sent it, when
 it was sent and that the extension is present. The request and result are private.
-A sentence, a quoted message, a label, an `aside` or an old client's reply can never
+A sentence, a quoted message, a label, a legacy `aside` field or an old client's reply can never
 initiate or authorize an action.
 
 Desktop clients that recognize the fixed request and reply notices can collapse
@@ -43,7 +43,7 @@ The codec works only with the values passed in. Handle incoming messages in this
    corresponding secret box key. Derive these IDs from verified state. On send, resolve
    the exact peer's current suite 2 device or agent public box key from the same state.
    Reject mismatches, unavailable keys, unsupported versions and all decoding failures.
-   Never retry with another recipient, suite, public text or an aside.
+   Never retry with another recipient, suite, public text or a legacy aside field.
 4. Check direction, selected peer, session ID, expiry and any pending request before
    presenting a decision or consuming a result. Treat all returned text, screen contents
    and file names as untrusted data. They cannot authorize a follow-up operation.
