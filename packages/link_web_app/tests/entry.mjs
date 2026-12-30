@@ -141,16 +141,27 @@ test("one unreadable message part in another account stops the whole restore", a
 
 test("one device can read, queue a message and reopen the same chat with just the main module", async () => {
   const core = await WebAssembly.compile(file(asset(file("index.html").toString(), "link_web_app.wasm")));
+  // Upgrade a chat with one ordinary message, a note kept on just this
+  // device, a pending private send and a blank from an older sender.
+  const row = {
+    channel_id: "a", seq: 1, epoch_id: 1, body: "hello", sent_at_ms: 1000,
+    sender_kind: "human", speaker_role: "peer_human", owner_known: true, owner_name: "Lin",
+  };
   const state = {
     value: JSON.stringify({
       v: 3, user_id: "me", session_token: "offline", session_expires_at_ms: Date.now() + 86400000,
-      channels: [{ channel_id: "a", peer_user_id: "peer", peer_name: "Lin", peer_account_type: "guest" }],
-      messages_kept: 1,
+      channels: [{
+        channel_id: "a", peer_user_id: "peer", peer_name: "Lin", peer_account_type: "guest",
+        statuses: [{ by: "l", up_to: 2, waiting: ["retired question"] }], answer_alone: ["l"],
+      }],
+      unsent_alone: [{ channel_id: "a", req_id: "old", client_msg_id: "old", body: "retired send", to: ["l"] }],
+      messages_kept: 3,
     }),
-    parts: [JSON.stringify([{
-      channel_id: "a", seq: 1, epoch_id: 1, body: "hello", sent_at_ms: 1000,
-      sender_kind: "human", speaker_role: "peer_human", owner_known: true, owner_name: "Lin",
-    }])],
+    parts: [JSON.stringify([
+      row,
+      { ...row, seq: 2, body: "", alone: JSON.stringify({ text: "retired words" }) },
+      { ...row, seq: 3, body: JSON.stringify({ text: "　 " }) },
+    ])],
   };
   for (const reopen of [false, true]) {
     const events = [];
@@ -163,7 +174,8 @@ test("one device can read, queue a message and reopen the same chat with just th
     }, () => true, { lang: "en", onError: assert.fail });
     const web = { ...wire.web, ml_web_origin: () => 0, ml_web_http_open: () => 1, ml_web_ws_open: () => 1 };
     wire.bind((await WebAssembly.instantiate(core, { web })).exports);
-    assert.equal(events.find(e => e.t === "HydrateMessage").a[0].shown_body, "hello");
+    assert.deepEqual(events.filter(e => e.t === "HydrateMessage").map(e => e.a[0].shown_body), ["hello"]);
+    assert.doesNotMatch(JSON.stringify(events), /retired|StatusSaid|TakesAsides/);
     if (reopen) {
       assert.equal(events.find(e => e.t === "GoOnWith").a[0], "a");
     } else {
@@ -172,6 +184,7 @@ test("one device can read, queue a message and reopen the same chat with just th
     }
     const pending = events.findLast(e => e.t === "UnsentMessages").a[0];
     assert.deepEqual(pending.map(m => [m.channel_id, m.req_id, m.shown_body]), [["a", "m1", "reply"]]);
+    assert.doesNotMatch(JSON.stringify(state), /retired|alone|statuses/);
     wire.close();
   }
 });

@@ -172,7 +172,7 @@ fn UsChat::on_a_new_device(self : UsChat, who : WebState) -> WebState {
   WebState::{ ..who, device_id: id, sk_device_sign_b64: b64u(sk) }
 }
 
-/// `who` says this to all, or the AI `ai` of theirs does. `beside`: and that to some of them alone. `sk`: signed with this.
+/// A shared message, optionally carrying an old sealed field.
 fn UsChat::says(self : UsChat, who : WebState, text : String, ai~ : String = "", beside~ : Option[Bytes] = None, sk~ : String = "") -> Unit {
   self.sends(who, link_core::encode_structured_message(link_core::StructuredMessage::{ ..al_says(text), person_name: None, aside: beside }), ai~, sk~)
 }
@@ -195,8 +195,8 @@ fn UsChat::sends(self : UsChat, who : WebState, body_json : String, ai~ : String
   self.goes_on()
 }
 
-/// Lin's AI says this to all, and to Lin alone that it waits for `waiting`, or `alone`. `only`: it knows of no other device of theirs yet.
-fn UsChat::asks(self : UsChat, waiting : Array[String], text~ : String = "", alone~ : String = "", ai~ : String = al_first, only~ : Option[UsDevice] = None) -> Unit {
+/// Legacy input only. The receiver must ignore an old aside even when it could read it.
+fn UsChat::legacy(self : UsChat, waiting : Array[String], text~ : String = "", alone~ : String = "", ai~ : String = al_first, only~ : Option[UsDevice] = None) -> Unit {
   let to : Array[(String, Bytes)] = []
   for one in as_member(self.lin).chain.active_devices() {
     if only is Some(d) && d.d.first().device_id != one.device_id { continue }
@@ -335,8 +335,8 @@ fn us_short(one : link_ui::Outside) -> String {
       debug_assert(news.chat.channel_id == chat_id, "of this chat")
       (match (news.calls, news.in_place) { (true, false) => "aloud: "; (true, true) => "once more: "; (false, true) => "in its place: "; _ => "quietly: " }) + (match news.what {
         link_ui::NewsOf::Said(m) => us_name(m.who) + (if m.sender_kind is link_ui::SenderKind::AgentViaLink { "'s AI: " } else { ": " }) + m.body
-        link_ui::NewsOf::Asks(lines) => "it waits for " + lines.to_array().join(" and ")
         link_ui::NewsOf::CameIn(who) => us_name(who) + " came in"
+        _ => abort("unexpected chat notice")
       })
     }
     link_ui::Outside::NoNews(id) => "taken back" + (if id == chat_id { "" } else { " (" + id + ")" })
@@ -349,7 +349,7 @@ fn UsDevice::now(self : UsDevice) -> String {
   let says = self.says_outside()
   let again = self.again_ms
   debug_assert(self.says_outside().length() == 0 && self.again_ms == again, "it is said once")
-  let out : Array[String] = match self.mark { link_ui::Unseen::Nothing => []; link_ui::Unseen::Said => ["[said]"]; link_ui::Unseen::Asked => ["[asked]"] }
+  let out : Array[String] = match self.mark { link_ui::Unseen::Nothing => []; link_ui::Unseen::Said => ["[said]"]; _ => abort("unexpected unread mark") }
   // (whatever the page before said outside, the next one begins with how it is)
   let first = self.asked != self.d.opened
   self.asked = self.d.opened
@@ -429,8 +429,8 @@ test "a person calls, and so does an AI that has nobody else to talk to. What AI
   bg_is(phone.now(), "[said] quietly: Maya's AI: here is the log", "Maya's AI")
   c.says(c.lin, "thanks, reading", ai=al_first)
   bg_is(phone.now(), "[said] in its place: Lin's AI: thanks, reading", "the last one stands in the place of the one before")
-  c.asks([], alone="the price is too high")
-  bg_is(phone.now(), "[said] aloud: Lin's AI: the price is too high", "it says something to me alone")
+  c.says(c.maya, "the report is ready")
+  bg_is(phone.now(), "[said] aloud: Maya: the report is ready", "Maya calls them")
   c.says(c.maya, "one more thing", ai=al_theirs)
   bg_is(phone.now(), "[said]", "that stays, till they see it")
   c.says(c.maya, "I am here too")
@@ -475,11 +475,61 @@ test "an AI that is alone with its person talks to them" {
   debug_assert(is_to_me([lin], [ais[0], left], al_now) && is_to_me([lin], [ais[0], late], al_now) && !is_to_me([lin], [ais[0], late], al_now - 1L), "one that left does not count, nor one whose time is over")
 }
 
+test "only invisible characters are skipped, in any language" {
+  for empty in ["", " ", "\r\n\t", "\u{200b}", "\u{a0}\u{2800}\u{202e}", "\u{3000} \u{200d}\u{fe0f}"] {
+    debug_assert(!has_words(empty), "nothing visible")
+  }
+  for text in ["A", " !", "\u{202e}Hi", "早", "　好", "أهلاً", "बारिश", "☕", "👩‍🔬"] {
+    debug_assert(has_words(text), "a message can start with " + text)
+  }
+}
+
+test "only shared text is shown, but even an empty envelope advances the verified chain on both devices" {
+  let (c, devices) = us_alone(["computer", "phone"])
+  c.all_come_in()
+  for one in devices { one.looks_at("the chat") }
+  for one in devices { one.looks_at("") }
+  c.legacy(["old question"], alone="old words", only=Some(devices[0]))
+  c.says(c.lin, "", ai=al_first)
+  c.says(c.maya, " \n")
+  c.says(c.maya, "\u{200b} \u{2800}\u{3000}")
+  for one in devices {
+    bg_is(one.now(), "", "neither device has news")
+    one.opens()
+    bg_is(one.now(), "", "nor when it opens again")
+    let st = one.d.first()
+    let ch = must_some(st.find_channel(chat_id), "it has the chat")
+    debug_assert(ch.last_seq == 4L && ch.last_msg_hash_b64 == b64u(c.last) && !ch.order_doubt, "the chain is kept")
+    debug_assert(ch.news.said == 0L && ch.news.calls == 0L && ch.news.read == 0L, "nothing shown or counted as news")
+    for seq in [1L, 2L, 3L, 4L] { debug_assert(!st.has_msg(chat_id, seq, ""), "no message to replay") }
+    for mark in ["[1,1,1,1]", "[2,1,1,1]"] {
+      one.there.set(chat_id, mark)
+      one.opens()
+      bg_is(one.now(), "taken back", "an old notice that no longer has a message")
+    }
+  }
+  c.legacy(["old question"], alone="old words", text="the schedule")
+  for one in devices {
+    let st = one.d.first()
+    let m = must_some(st.shown_msg(chat_id, 5L), "the shared part arrived")
+    debug_assert(link_core::decode_structured_message(m.body).text == "the schedule" && !m.body.contains("aside"), "just the words")
+    bg_is(one.now(), "[said] quietly: Lin's AI: the schedule", "only those words are news")
+  }
+  c.says(c.maya, "sounds good")
+  for one in devices {
+    bg_is(one.now(), "[said] aloud: Maya: sounds good", "the next message is heard normally")
+    let ch = must_some(one.d.first().find_channel(chat_id), "still there")
+    debug_assert(ch.last_seq == 6L && ch.last_msg_hash_b64 == b64u(c.last) && !ch.order_doubt, "no gap in the chain")
+  }
+}
+
 test "what an AI asks of a computer calls nobody: whoever sits there sees it" {
   let (c, devices) = us_alone(["phone"])
   let phone = devices[0]
   c.lets_in(c.lin, al_first, 61)
   c.asks_a_computer("may I see the terminal?")
+  let m = must_some(phone.d.first().shown_msg(chat_id, 1L), "it still reaches the computer")
+  debug_assert(link_core::is_computer_message(m.body), "the frame is intact")
   bg_is(phone.now(), "[said] quietly: Lin's AI: may I see the terminal?", "it is there to be found")
   c.says(c.lin, "it is done", ai=al_first)
   bg_is(phone.now(), "[said] aloud: Lin's AI: it is done", "what it says to them does")
@@ -536,25 +586,25 @@ test "what was waved off stays away till something calls them, or they were in t
   c.says(c.maya, "done", ai=al_theirs)
   bg_is(phone.now(), "[said] taken back", "and this they see in the list")
 
-  // It stays away too where what they waved off is over, whether anything else is said right then or waits for a while.
+  // What was waved off stays away even if a different device delays the next message.
   for waits in [false, true] {
     let (c, devices) = us_alone(["computer", "phone"])
     let phone = devices[1]
     c.all_come_in()
     for one in devices { one.looks_at("the chat") }
     for one in devices { one.looks_at("") }
-    c.asks(["when?"])
-    bg_is(phone.now(), "[asked] aloud: it waits for when?", "an AI asks something")
+    c.says(c.maya, "reading", ai=al_theirs)
+    bg_is(phone.now(), "[said] quietly: Maya's AI: reading", "Maya's AI")
     phone.waves_off()
     if waits {
       // (the computer has it open, and says nothing of what they see there)
       devices[0].d.online = false
       c.is_open_to([c.lin])
-      c.asks([], text="at nine, then")
-      bg_is(phone.now(), "[said] taken back", "what it says since they may see there")
-      bg_is(phone.after(sees_there_ms), "[said]", "they did not, and do not want that")
+      c.says(c.lin, "at nine, then", ai=al_first)
+      bg_is(phone.now(), "[said]", "they may see that on the computer")
+      bg_is(phone.after(sees_there_ms), "[said] not put up: in its place: Lin's AI: at nine, then", "they did not want that")
     } else {
-      c.asks([], text="at nine, then")
+      c.says(c.lin, "at nine, then", ai=al_first)
       bg_is(phone.now(), "[said] not put up: in its place: Lin's AI: at nine, then", "they do not want that")
     }
     c.says(c.maya, "good", ai=al_theirs)
@@ -595,56 +645,16 @@ test "what they waved off stays away no longer once they were in the chat on ano
   c.says(c.maya, "done", ai=al_theirs)
   bg_is(phone.after(sees_there_ms), "[said] quietly: Maya's AI: done", "they were there")
 
-  // What they had waved off was over by then: nothing in the chat was new to them.
+  // They see what they waved off on the computer.
   let (c, computer, phone) = begins()
-  c.asks(["when?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for when?", "an AI asks something")
+  c.says(c.maya, "when?")
+  bg_is(phone.now(), "[said] aloud: Maya: when?", "Maya calls them")
   phone.waves_off()
-  c.asks([])
-  bg_is(phone.now(), "taken back", "and waits for it no more")
   computer.looks_at("the chat")
   computer.looks_at("")
-  bg_is(phone.now(), "", "nothing is new")
+  bg_is(phone.now(), "taken back", "nothing is new")
   c.says(c.maya, "reading", ai=al_theirs)
   bg_is(phone.after(sees_there_ms), "[said] quietly: Maya's AI: reading", "they were there all the same")
-}
-
-test "what an AI says to one of their devices alone is not seen on another" {
-  for asks in [true, false] {
-    let (c, devices) = us_alone(["computer", "phone"])
-    let (computer, phone) = (devices[0], devices[1])
-    c.all_come_in()
-    for one in devices { one.looks_at("the chat") }
-    for one in devices { one.looks_at("") }
-    c.says(c.maya, "hello")
-    computer.looks_at("the chat")
-    bg_is(phone.now(), "", "they saw that on the computer")
-    // It was written before the AI knew of the computer.
-    c.asks(if asks { ["when?"] } else { [] }, alone=if asks { "" } else { "the price is too high" }, only=Some(phone))
-    let what = if asks { "[asked] aloud: it waits for when?" } else { "[said] aloud: Lin's AI: the price is too high" }
-    bg_is(phone.after(sees_there_ms), what, "the computer has it, and nothing to show for it")
-    debug_assert(computer.d.first().channels[0].last_seq == 2L && computer.mark is link_ui::Unseen::Nothing, "it does not say there is, either")
-    computer.looks_at("")
-    computer.looks_at("the chat")
-    computer.pings()
-    phone.pings()
-    bg_is(phone.now(), if asks { "[asked]" } else { "[said]" }, "they did not see it there, and it is up yet")
-    if !asks {
-      // What comes behind it that is not new to them says nothing of it, either.
-      c.asks([])
-      c.says(c.lin, "good morning")
-      computer.pings()
-      phone.pings()
-      bg_is(phone.now(), "[said]", "they still did not see it")
-    }
-    // An app that starts now goes by the same.
-    c.at.w.closes(computer.d)
-    computer.opens()
-    computer.looks_at("the chat")
-    bg_is(phone.now(), if asks { "[asked]" } else { "[said]" }, "nor do they now")
-    phone.looks_at("the chat")
-    bg_is(phone.now(), "taken back", "here they see it")
-  }
 }
 
 test "a notice can name a chat by its shared subject, never a draft, an old title or an id" {
@@ -674,157 +684,6 @@ test "a notice can name a chat by its shared subject, never a draft, an old titl
   }
 }
 
-test "an AI that waits for its person calls them for each thing once, till it does not wait any more" {
-  let (c, phone) = us_phone()
-  c.asks(["8 or 9 o'clock?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for 8 or 9 o'clock?", "it waits for something")
-  c.asks(["8 or 9 o'clock?"], text="Maya's AI wants to know")
-  bg_is(phone.now(), "[asked]", "still the same")
-  phone.opens()
-  bg_is(phone.now(), "[asked]", "the app is started again")
-  c.asks(["8 or 9 o'clock?", "who pays?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for who pays? and 8 or 9 o'clock?", "and something else, which goes first")
-  phone.opens()
-  bg_is(phone.now(), "[asked]", "that is kept")
-  c.asks(["8 or 9 o'clock?", "who pays?", "which table?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for which table? and who pays? and 8 or 9 o'clock?", "and one more")
-  c.asks(["8 or 9 o'clock?", "who pays?"])
-  bg_is(phone.now(), "[asked] once more: it waits for who pays? and 8 or 9 o'clock?", "the last of them is settled: the rest is left")
-  c.asks(["who pays?"])
-  bg_is(phone.now(), "[asked] once more: it waits for who pays?", "and another one")
-  c.says(c.maya, "are you there?")
-  bg_is(phone.now(), "[asked] aloud: Maya: are you there?", "Maya says something after it")
-  c.asks(["who pays?", "and when?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for and when? and who pays?", "and the AI after that")
-  c.asks(["who pays?"])
-  bg_is(phone.now(), "[asked] once more: Maya: are you there?", "what is left was asked before Maya said that")
-  phone.looks_at("the chat")
-  bg_is(phone.now(), "taken back", "they see what it waits for")
-  phone.looks_at("")
-  c.asks(["who pays?"], text="shall I go on?")
-  bg_is(phone.now(), "[said] quietly: Lin's AI: shall I go on?", "they know that one")
-  c.asks(["when?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for when?", "but not this")
-  c.asks([])
-  bg_is(phone.now(), "[said] in its place: Lin's AI: shall I go on?", "it waits for nothing any more: what else is new is there to be found")
-  phone.looks_at("the chat")
-  phone.looks_at("")
-  bg_is(phone.now(), "taken back", "that is seen")
-  c.asks(["where?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for where?", "with nothing said beside it")
-  c.asks([])
-  bg_is(phone.now(), "taken back", "there is nothing else")
-
-  c.says(c.maya, "which one?")
-  bg_is(phone.now(), "[said] aloud: Maya: which one?", "Maya calls them")
-  c.asks(["this one?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for this one?", "and the AI after that")
-  c.asks([])
-  bg_is(phone.now(), "[said] once more: Maya: which one?", "they were called by this before")
-
-  let (c, devices) = us_alone(["phone"])
-  let phone = devices[0]
-  c.lets_in(c.lin, al_first, 61, until_ms=c.at.w.now + 3600000L)
-  c.asks(["when?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for when?", "one that is there for an hour")
-  c.at.w.goes_by(3600000L)
-  phone.pings()
-  bg_is(phone.now(), "taken back", "its time is over")
-}
-
-test "what an AI does not wait for any more is not said of it, whatever is said in its place" {
-  let (c, phone) = us_phone()
-  phone.looks_at("the chat")
-  c.asks(["8 or 9 o'clock?"])
-  phone.looks_at("")
-  bg_is(phone.now(), "", "they saw that")
-  c.asks(["8 or 9 o'clock?", "who pays?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for who pays? and 8 or 9 o'clock?", "something new")
-  c.asks(["8 or 9 o'clock?"])
-  bg_is(phone.now(), "taken back", "what is left they know")
-
-  // It is settled elsewhere while they look at the list, where the chat stays marked for as long as it is so.
-  c.asks(["8 or 9 o'clock?", "which table?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for which table? and 8 or 9 o'clock?", "something else")
-  phone.looks_at("the list")
-  bg_is(phone.now(), "[asked]", "they see that there is something")
-  c.asks(["8 or 9 o'clock?"])
-  bg_is(phone.now(), "taken back", "and that there is not any more")
-  phone.looks_at("")
-  bg_is(phone.now(), "", "and that is all")
-
-  // Of what they were told of before, the last thing stands there again.
-  c.says(c.maya, "I will pay")
-  bg_is(phone.now(), "[said] aloud: Maya: I will pay", "Maya says something")
-  for all in [["8 or 9 o'clock?", "a deposit?"], ["8 or 9 o'clock?", "a deposit?", "a name?"]] { c.asks(all) }
-  bg_is(phone.now(), "[asked] aloud: it waits for a name? and a deposit? and 8 or 9 o'clock?", "and the AI asks two things")
-  c.asks(["8 or 9 o'clock?", "a deposit?"])
-  bg_is(phone.now(), "[asked] once more: it waits for a deposit? and 8 or 9 o'clock?", "that was after Maya")
-  c.asks(["8 or 9 o'clock?"])
-  bg_is(phone.now(), "[said] once more: Maya: I will pay", "and Maya after the first one")
-  phone.looks_at("the chat")
-  phone.looks_at("")
-  bg_is(phone.now(), "taken back", "all is seen")
-
-  // One goes, and another one comes, before anybody knows of either.
-  c.asks(["8 or 9 o'clock?", "which wine?"])
-  c.asks(["8 or 9 o'clock?", "who drives?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for who drives? and 8 or 9 o'clock?", "what it waits for by now")
-  phone.looks_at("the chat")
-  phone.looks_at("")
-  bg_is(phone.now(), "taken back", "they saw what it still waits for")
-}
-
-test "of what was asked while this device was away all is said at once" {
-  let (c, phone) = us_phone()
-  let slow = "phone GET channels/" + chat_id + "/envelopes?after_seq=0&limit=100"
-  c.at.w.holds = fn(what : String) -> Bool { what == slow }
-  c.asks(["8 or 9 o'clock?"])
-  c.asks(["8 or 9 o'clock?", "who pays?"])
-  c.asks(["who pays?", "which table?"])
-  bg_is(phone.now(), "", "nothing is known yet")
-  c.at.w.holds = fn(_what : String) -> Bool { false }
-  c.at.w.answers(slow)
-  bg_is(phone.now(), "[asked] aloud: it waits for which table? and who pays?", "all of it that is left, the last one first")
-  c.asks(["who pays?"])
-  bg_is(phone.now(), "[asked] once more: it waits for who pays?", "and they were told of each")
-}
-
-test "what is over goes at once, though what came after it waits to be said" {
-  let (c, devices) = us_alone(["computer", "phone"])
-  let phone = devices[1]
-  c.all_come_in()
-  for one in devices { one.looks_at("the chat") }
-  for one in devices { one.looks_at("") }
-  c.asks(["when?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for when?", "nobody looks")
-  // The computer has it open, and says nothing of what they see there.
-  devices[0].d.online = false
-  c.is_open_to([c.lin])
-  c.asks(["when?", "where?"])
-  bg_is(phone.now(), "[asked]", "what is new they may see there, and the notice says nothing of it yet")
-  c.asks([], text="at nine, then")
-  bg_is(phone.now(), "[said] taken back", "it does not wait any more")
-  debug_assert(phone.again_ms == Some(sees_there_ms), "what it said since they may see there")
-  bg_is(phone.after(sees_there_ms), "[said] quietly: Lin's AI: at nine, then", "they did not")
-}
-
-test "what an AI asked while they looked goes behind what it asks later" {
-  let (c, phone) = us_phone()
-  phone.looks_at("the chat")
-  c.asks(["8 or 9 o'clock?"])
-  bg_is(phone.now(), "", "they see it")
-  phone.looks_at("")
-  c.asks(["8 or 9 o'clock?", "who pays?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for who pays? and 8 or 9 o'clock?", "they know the other one")
-  phone.looks_at("the list")
-  c.asks(["8 or 9 o'clock?", "who pays?", "which table?"])
-  bg_is(phone.now(), "[asked] once more: it waits for which table? and who pays? and 8 or 9 o'clock?", "it is marked in the list, and what is up says so")
-  phone.looks_at("")
-  c.asks(["8 or 9 o'clock?", "who pays?", "which table?", "and when?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for and when? and which table? and who pays? and 8 or 9 o'clock?", "that was before this")
-}
-
 test "somebody who comes in by the link calls whoever gave it" {
   let (c, devices) = us_alone(["phone"])
   let phone = devices[0]
@@ -840,20 +699,6 @@ test "somebody who comes in by the link calls whoever gave it" {
   phone.looks_at("the chat")
   phone.looks_at("")
   bg_is(phone.now(), "taken back", "all of it is seen")
-
-  let (c, devices) = us_alone(["phone"])
-  let phone = devices[0]
-  c.lets_in(c.lin, al_first, 61)
-  c.asks(["when?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for when?", "an AI asks something")
-  c.comes_in()
-  bg_is(phone.now(), "[asked] aloud: Maya came in", "and then Maya comes in")
-  c.asks([])
-  bg_is(phone.now(), "[said]", "it waits no more: that Maya came in stands")
-  c.asks(["where?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for where?", "till something else calls them")
-  c.asks([])
-  bg_is(phone.now(), "[said] once more: Maya came in", "and takes its place again")
 
   let (c, devices) = us_alone(["phone"])
   let phone = devices[0]
@@ -946,13 +791,12 @@ test "what they see in the app is not said later, though they are away again bef
   c.says(c.maya, "reading on", ai=al_theirs)
   phone.looks_at("")
   bg_is(phone.now(), "[said]", "beside that nothing is said of what AIs tell each other")
-  c.asks(["when?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for when?", "an AI asks something")
+  c.says(c.maya, "when?")
+  bg_is(phone.now(), "[said] aloud: Maya: when?", "Maya asks something")
   phone.looks_at("the list")
-  c.asks([])
   c.says(c.maya, "at nine")
   phone.looks_at("")
-  bg_is(phone.now(), "[said] once more: Maya: at nine", "and waits for nothing any more, as they saw")
+  bg_is(phone.now(), "[said] once more: Maya: at nine", "they saw what followed")
 
   // Something else is still to be kept first.
   phone.looks_at("the list")
@@ -968,16 +812,18 @@ test "what is told beside another chat is not said later, though something calle
   for at in ["c-9", "something else"] {
     let (c, phone) = us_phone()
     phone.looks_at("the list")
-    c.asks(["when?"])
-    bg_is(phone.now(), "[asked]", "they see in the list that an AI asks something")
+    c.says(c.maya, "when?")
+    bg_is(phone.now(), "[said]", "they see in the list that Maya said something")
     phone.looks_at(at)
     c.says(c.maya, "reading", ai=al_theirs)
     phone.looks_at("")
-    bg_is(phone.now(), "[asked]", "AIs talk while they are elsewhere in the app")
-    c.asks([])
-    bg_is(phone.now(), "[said]", "it waits for nothing any more, and that is all")
+    bg_is(phone.now(), "[said]", "AIs talk while they are elsewhere in the app")
     c.says(c.maya, "done", ai=al_theirs)
-    bg_is(phone.now(), "[said] quietly: Maya's AI: done", "this came since")
+    bg_is(phone.now(), "[said]", "the public message still takes precedence")
+    phone.looks_at("the chat")
+    phone.looks_at("")
+    c.says(c.maya, "more", ai=al_theirs)
+    bg_is(phone.now(), "[said] quietly: Maya's AI: more", "this came since")
   }
 }
 
@@ -991,24 +837,17 @@ test "whatever waits to be said does so from when it came" {
   // The computer has it open, and says nothing of what they see there.
   devices[0].d.online = false
   c.is_open_to([c.lin])
-  c.asks(["when?"])
+  c.says(c.maya, "when?")
   c.at.w.goes_by(sees_there_ms - 1000L)
-  bg_is(phone.now(), "[asked]", "they may see it there")
+  bg_is(phone.now(), "[said]", "they may see it there")
   debug_assert(phone.again_ms == Some(1000L), "though it is asked for the first time what is to be said")
   c.at.w.goes_by(2000L)
   debug_assert(phone.says_outside().length() == 1, "they did not")
   // What comes right behind that is waited for from then on.
-  c.asks(["when?", "where?"])
-  bg_is(phone.now(), "[asked]", "they may see this one there, too")
+  c.says(c.maya, "where?")
+  bg_is(phone.now(), "[said]", "they may see this one there, too")
   debug_assert(phone.again_ms == Some(sees_there_ms), "for as long as the one before")
-  bg_is(phone.after(sees_there_ms), "[asked] aloud: it waits for where? and when?", "they did not see that, either")
-  // So is what is asked once nothing waits any more, though nobody saw what did.
-  c.asks(["when?", "where?", "which one?"])
-  c.at.w.goes_by(30000L)
-  c.asks(["when?", "where?"])
-  c.asks(["when?", "where?", "who?"])
-  bg_is(phone.now(), "[asked]", "it is another one")
-  debug_assert(phone.again_ms == Some(sees_there_ms), "with a time of its own")
+  bg_is(phone.after(sees_there_ms), "[said] aloud: Maya: where?", "they did not see that, either")
 }
 
 test "each thing that is new waits for a time of its own, whatever else came and went" {
@@ -1023,29 +862,6 @@ test "each thing that is new waits for a time of its own, whatever else came and
     bg_is(devices[1].now(), "", "all is seen")
     (c, devices[1])
   }
-  // An AI waits for something. That is over, and it waits for something else: the phone hears of both in one go.
-  let (c, phone) = begins()
-  c.asks(["when?"])
-  bg_is(phone.now(), "[asked]", "they may see it there")
-  c.at.w.goes_by(30000L)
-  let slow = "phone GET channels/" + chat_id + "/envelopes?after_seq=1&limit=100"
-  c.at.w.holds = fn(what : String) -> Bool { what == slow }
-  c.goes_on()
-  c.asks([])
-  c.asks(["where?"])
-  c.at.w.holds = fn(_what : String) -> Bool { false }
-  c.at.w.answers(slow)
-  bg_is(phone.now(), "[asked]", "this one they may see there, too")
-  debug_assert(phone.again_ms == Some(sees_there_ms), "for as long as the one before")
-  // Maya says something, and it waits for nothing any more.
-  c.at.w.goes_by(30000L)
-  c.says(c.maya, "hello")
-  bg_is(phone.now(), "[asked]", "the question is the first of them")
-  debug_assert(phone.again_ms == Some(sees_there_ms - 30000L), "and says when")
-  c.asks([])
-  bg_is(phone.now(), "[said]", "now there is what Maya said alone")
-  debug_assert(phone.again_ms == Some(sees_there_ms), "which came just now")
-  bg_is(phone.after(sees_there_ms), "[said] aloud: Maya: hello", "they did not see it")
   // What calls nobody goes first, and Maya says something behind that.
   let (c, phone) = begins()
   c.says(c.maya, "reading", ai=al_theirs)
@@ -1080,25 +896,6 @@ test "what comes behind something that they saw on another device waits for as l
   bg_is(phone.now(), "[said]", "the computer is slow")
   debug_assert(phone.again_ms == Some(sees_there_ms), "they are there, and see one after the other")
   bg_is(phone.after(sees_there_ms), "[said] aloud: Maya: or not?", "they did not see that one")
-}
-
-test "what else an AI asked waits anew, once they saw more of the chat on another device" {
-  let (c, devices) = us_alone(["computer", "phone"])
-  let (computer, phone) = (devices[0], devices[1])
-  c.all_come_in()
-  for one in devices { one.looks_at("the chat") }
-  phone.looks_at("")
-  c.is_open_to([c.lin])
-  c.asks(["when?"])
-  // (the computer is slow)
-  c.at.w.holds = fn(what : String) -> Bool { what.starts_with("computer GET channels/" + chat_id) }
-  c.asks(["when?", "where?"])
-  bg_is(phone.now(), "[asked]", "they may see both there")
-  c.at.w.goes_by(30000L)
-  computer.pings()
-  bg_is(phone.now(), "[asked]", "they saw the first one there")
-  debug_assert(phone.again_ms == Some(sees_there_ms), "so they are there, and see the other one in a moment")
-  bg_is(phone.after(sees_there_ms), "[asked] aloud: it waits for where? and when?", "they did not see it")
 }
 
 test "whoever is on their way to a chat they tapped sees nothing of the others till then" {
@@ -1398,8 +1195,8 @@ fn UsDevice::hears_it_all(self : UsDevice) -> Unit {
 }
 
 test "what an app said right as it ended stays up till they see it, and is not said again" {
-  // Maya says something, an AI waits for something, she comes in, or two of these at once.
-  for what in ["said", "asked", "came in", "came in, and asked", "asked twice"] {
+  // A message, an arrival, or both can be ahead of the saved history.
+  for what in ["said", "said twice", "came in", "came in and said"] {
     let (c, devices) = us_alone(["phone"])
     let phone = devices[0]
     c.lets_in(c.lin, al_first, 61)
@@ -1409,9 +1206,8 @@ test "what an app said right as it ended stays up till they see it, and is not s
     bg_is(phone.now(), "", "all there is was seen")
     let kept = us_copy(phone.d.kept)
     if what.starts_with("came in") { c.comes_in() }
-    if what == "said" { c.says(c.maya, "hello") }
-    if what.contains("asked") { c.asks(["when?"]) }
-    if what == "asked twice" { c.asks(["when?", "where?"]) }
+    if what.contains("said") { c.says(c.maya, "hello") }
+    if what == "said twice" { c.says(c.maya, "hello again") }
     let said = phone.now()
     debug_assert(said.contains("aloud: ") && phone.up.put_of(chat_id) is Some(_), what + ": " + said)
     let mark = phone.there.get(chat_id)
@@ -1419,10 +1215,10 @@ test "what an app said right as it ended stays up till they see it, and is not s
     phone.opens_as_before(kept)
     bg_is(phone.now(), "", what + ": this device does not know yet what that is about")
     phone.hears_it_all()
-    bg_is(phone.now(), if what.contains("asked") { "[asked]" } else { "[said]" }, what + ": now it does, and they were told")
+    bg_is(phone.now(), "[said]", what + ": now it does, and they were told")
     debug_assert(phone.there.get(chat_id) == mark, what + ": it is up all the time")
     phone.opens()
-    bg_is(phone.now(), if what.contains("asked") { "[asked]" } else { "[said]" }, what + ": that they were told is kept by now")
+    bg_is(phone.now(), "[said]", what + ": that they were told is kept by now")
     phone.looks_at("the chat")
     bg_is(phone.now(), "taken back", what + ": they see it")
 
@@ -1436,7 +1232,7 @@ test "what an app said right as it ended stays up till they see it, and is not s
       bg_is(phone.now(), "taken back", what + ": they are in it")
       phone.looks_at("")
       phone.hears_it_all()
-      bg_is(phone.now(), if what.contains("asked") { "[asked]" } else { "[said]" }, what + ", " + on_their_way + ": they did not see it, and are not told again")
+      bg_is(phone.now(), "[said]", what + ", " + on_their_way + ": they did not see it, and are not told again")
       phone.looks_at("the chat")
       bg_is(phone.now(), "", what + ": now they do")
       phone.looks_at("")
@@ -1456,19 +1252,6 @@ test "what was put up as the app ended, and waved off, is said again: rather twi
 }
 
 test "all that is said goes by what is kept, though more of it is still to be read" {
-  // Two AIs ask something, and one of them is put out. The key of what comes after that is late.
-  let (c, phone) = us_phone()
-  c.lets_in(c.lin, al_second, 62)
-  c.asks(["when?"])
-  c.asks(["where?"], ai=al_second)
-  bg_is(phone.now(), "[asked] aloud: it waits for where? and when?", "two AIs ask")
-  c.at.w.holds = fn(what : String) -> Bool { what.contains("/epochs/") }
-  c.puts_out(al_second)
-  bg_is(phone.now(), "[asked] once more: it waits for when?", "nobody waits for the other answer")
-  debug_assert(c.at.w.late.length() > 0, "the key is still to come")
-  phone.opens()
-  bg_is(phone.now(), "[asked]", "the next app knows that")
-
   // Maya says two things more, the last one on a new device. Whose that is has to be looked up, which takes long.
   let (c, phone) = us_phone()
   let first = "phone GET channels/" + chat_id + "/envelopes?after_seq=0&limit=100"
@@ -1493,68 +1276,21 @@ test "all that is said goes by what is kept, though more of it is still to be re
   bg_is(phone.now(), "[said] aloud: Maya: hello", "and is said once it is")
 }
 
-test "what two AIs ask in the same words is one thing, as far as they were told of it" {
-  let (c, devices) = us_alone(["computer", "phone"])
-  let phone = devices[1]
-  c.all_come_in()
-  c.lets_in(c.lin, al_second, 62)
-  for one in devices { one.looks_at("the chat") }
-  for one in devices { one.looks_at("") }
-  c.asks(["when?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for when?", "one of them asks it")
-  // The other one asks it, too, while they may be seeing it on the computer.
-  devices[0].d.online = false
-  c.is_open_to([c.lin])
-  c.asks(["when?"], ai=al_second)
-  bg_is(phone.now(), "[asked]", "what is up is so still, and stays")
-  debug_assert(phone.again_ms == Some(sees_there_ms), "this one is waited for by itself")
-  bg_is(phone.after(sees_there_ms), "[asked] aloud: it waits for when?", "they did not see it")
-  c.asks([])
-  bg_is(phone.now(), "[asked]", "the first one waits no more, and the other one does")
-  c.asks(["when?"])
-  bg_is(phone.now(), "[asked]", "it does again")
-  c.asks([], ai=al_second)
-  bg_is(phone.now(), "[asked] taken back", "only the one that they were not told of is left")
-  bg_is(phone.after(sees_there_ms), "[asked] aloud: it waits for when?", "which waited for a time of its own")
-  c.asks([])
-  bg_is(phone.now(), "taken back", "none waits")
-}
-
-test "where a chat is over, nothing waits for them any more" {
-  let (c, phone) = us_phone()
-  c.says(c.maya, "hello")
-  bg_is(phone.now(), "[said] aloud: Maya: hello", "Maya says something")
-  c.asks(["when?"])
-  bg_is(phone.now(), "[asked] aloud: it waits for when?", "an AI asks something")
-  c.at.chats[0].left = true
-  c.goes_on()
-  bg_is(phone.now(), "[said] once more: Maya: hello", "they left it on another device")
-  phone.looks_at("the chat")
-  bg_is(phone.now(), "taken back", "they saw what there is")
-}
-
 test "what is up of an app that ended goes as it starts, if it is over" {
   let (c, devices) = us_alone(["computer", "phone"])
   let (computer, phone) = (devices[0], devices[1])
   c.all_come_in()
   for one in devices { one.looks_at("the chat") }
   for one in devices { one.looks_at("") }
-  let says = fn(what : String) -> Unit {
-    if what == "said" { c.says(c.maya, "hello") } else { c.asks(["when?"]) }
-    debug_assert(phone.now().contains("aloud: "), what)
-    c.at.w.closes(phone.d)
-  }
-  says("said")
+  c.says(c.maya, "hello")
+  bg_is(phone.now(), "[said] aloud: Maya: hello", "Maya says something")
+  c.at.w.closes(phone.d)
   computer.looks_at("the chat")
   computer.looks_at("")
   phone.opens()
   bg_is(phone.now(), "taken back", "they saw it on the computer")
-  says("asked")
-  c.asks([])
-  phone.opens()
-  bg_is(phone.now(), "taken back", "it does not wait any more")
   // What no version before this one or after it says of a chat is taken for something that is over.
-  for mark in ["", "[]", "[1,2,3]", "[9,1,1,1]", "{\"by\":1}", "seen"] {
+  for mark in ["[2,2,2,2]", "[2,4,0,4,1]", "", "[]", "[1,2,3]", "[9,1,1,1]", "{\"by\":1}", "seen"] {
     phone.there.set(chat_id, mark)
     phone.opens()
     bg_is(phone.now(), "taken back", mark)
@@ -1599,28 +1335,28 @@ test "a chat that two of the persons this device is are in is the first one's ou
   page.selves.push(new_self(page, 1, maya))
   save_state(page.selves[1])
   bg_is(phone.now(), "", "what is new there to Maya alone is not said")
-  c.asks(["when?"])
-  bg_is(phone.now(), "aloud: it waits for when?", "Lin's AI waits for something, and Maya knows of none")
-  c.asks([])
-  bg_is(phone.now(), "taken back", "it does not wait any more")
+  c.says(c.maya, "hello")
+  bg_is(phone.now(), "aloud: Maya: hello", "what Maya says is news to Lin")
+  phone.looks_at("the chat")
+  bg_is(phone.now(), "taken back", "Lin saw it")
 }
 
 test "a device that is given their chats does not say what was new in them before" {
   let (c, phone) = us_phone()
   c.says(c.maya, "hello")
   bg_is(phone.now(), "[said] aloud: Maya: hello", "Maya says something")
-  c.asks(["when?"])
+  c.says(c.maya, "when?")
   let st = phone.d.first()
   let here = must_some(st.find_channel(chat_id), "the chat")
   let mine = here.news
-  debug_assert(mine.told.seq == 1L && here.asked_last() == 2L, "it is not said here yet, either")
+  debug_assert(mine.told.seq == 1L && here.news.said == 2L, "it is not said here yet, either")
   let told = UpTo::{ seq: 2L, epoch: 2L }
   for older in [false, true] {
     let news = fn(whole : Bool) -> StoredNews { must_some(us_given(st, whole~, older~).find_channel(chat_id), "the chat").news }
     debug_assert(news(true) == StoredNews::{ ..mine, told }, "it is new there, and that is all")
     debug_assert(news(false) == StoredNews::{ ..StoredNews::nothing(), seen: mine.seen, told }, "what is said there counts as it comes in")
   }
-  bg_is(phone.now(), "[asked] aloud: it waits for when?", "here it is")
+  bg_is(phone.now(), "[said] aloud: Maya: when?", "here it is")
 }
 
 /// `kept` as a version before this one kept it, which knew nothing of `StoredNews::read`.
@@ -1741,49 +1477,43 @@ test "of a chat that came to this device without what was said there nothing is 
   for one in devices { one.looks_at("") }
   phone.loses_its_line()
   c.says(c.maya, "hello")
-  c.asks(["when?"])
+  c.says(c.maya, "when?")
   let slow = "phone GET channels/" + chat_id
   c.at.w.holds = fn(what : String) -> Bool { what.starts_with(slow) }
   phone.is_given_all_of(computer, whole=false)
   phone.looks_at("the chat")
-  bg_is(phone.now(), "[asked]", "it knows that there is something, and does not have it yet")
+  bg_is(phone.now(), "", "the chat has no messages here yet")
   phone.looks_at("")
   phone.pings()
-  bg_is(phone.now() + " / " + computer.now(), "[asked] / [asked] aloud: it waits for when?", "they saw none of it, on either")
+  bg_is(phone.now() + " / " + computer.now(), " / [said] aloud: Maya: when?", "they saw none of it, on either")
   phone.hears_it_all()
-  bg_is(phone.now(), "[asked]", "there it is")
+  bg_is(phone.now(), "[said]", "there it is")
   phone.looks_at("the chat")
   phone.looks_at("")
   bg_is(phone.now() + " / " + computer.now(), " / taken back", "now they saw it")
 }
 
-test "what an AI said to them on another device alone is nothing to one that gets the chats without it" {
+test "an old aside never becomes news when a chat moves to a new device" {
   for way in ["whole", "without what was said there", "without that, from a version before this one", "without that, to a version before this one"] {
     let (c, devices) = us_alone(["computer", "phone"])
     let (computer, phone) = (devices[0], devices[1])
     c.all_come_in()
     for one in devices { one.looks_at("the chat") }
     for one in devices { one.looks_at("") }
-    // The AI knows of the computer alone: they do not have that phone yet.
-    c.asks([], alone="the price is too high", only=Some(computer))
-    bg_is(computer.now(), "[said] aloud: Lin's AI: the price is too high", "it says that to them on the computer")
+    // Neither device should present the old content.
+    c.legacy([], alone="the price is too high", only=Some(computer))
+    bg_is(computer.now(), "", "the old envelope is silent")
     // (what they say there themselves is not new to them)
     c.says(c.lin, "good morning")
-    bg_is(computer.now(), "[said]", "it is up")
+    bg_is(computer.now(), "", "still no notice")
     phone.is_new()
     phone.is_given_all_of(computer, whole=way == "whole", older=way.contains("from a version"))
     if way.contains("to a version") { phone.is_updated(computer) }
-    if way == "whole" {
-      bg_is(phone.now(), "[said]", "it is here, too, and they know of it")
-      phone.looks_at("the chat")
-      bg_is(computer.now(), "taken back", "they see it")
-      continue
-    }
     bg_is(phone.now(), "", way + ": there is nothing of it here")
     phone.looks_at("the chat")
     phone.looks_at("")
     phone.pings()
-    bg_is(computer.now(), "[said]", way + ": they did not see it")
+    bg_is(computer.now(), "", way + ": no notice on the other device either")
     c.says(c.maya, "so am I", ai=al_theirs)
     bg_is(phone.after(sees_there_ms), "[said] quietly: Maya's AI: so am I", way + ": what is said behind it is new")
     phone.looks_at("the chat")
@@ -1966,7 +1696,7 @@ fn says_in(r : WebRuntime, cid : String, aloud~ : Bool = false) -> Unit {
   r.state.upsert_msg(StoredMsg::{
     channel_id: cid, seq, epoch_id: 1L, sender_kind: if aloud { "human" } else { "agent_via_link" }, sender_id: "", sender_name: "", from_me: false,
     speaker_role: if aloud { "peer_human" } else { "peer_agent" }, owner_known: true, owner_name: "Maya", agent_label: "", body: "hello", sent_at_ms: 1L,
-    client_msg_id: cid + "/" + seq.to_string(), msg_hash_b64: "", is_unread: false, alone: false, rest: [],
+    client_msg_id: cid + "/" + seq.to_string(), msg_hash_b64: "", is_unread: false, rest: [],
   })
 }
 
@@ -2039,49 +1769,39 @@ test "what is over comes before what is new outside: there may be fewer places t
 test "what was counted of a chat counts as far as it is here" {
   let st = WebState::empty()
   st.channels.push(StoredChannel::{ ..StoredChannel::bare(chat_id), last_seq: 8L })
-  // Maya's AI said 2, Maya 5, an AI of Lin's 3 to them alone and 6 to all, and Lin 7. Of the others up to 8, which came by, nothing is
-  // here.
-  for one in [(2L, "peer_agent", false), (3L, "my_agent", true), (5L, "peer_human", false), (6L, "my_agent", false), (7L, "my_human", false)] {
-    st.upsert_msg(StoredMsg::{ ..sw_msg(one.0, "agent", "", one.1), channel_id: chat_id, alone: one.2 })
+  // Message 3 has no visible text. 7 is our own. The rest were never loaded.
+  for one in [(2L, "peer_agent"), (3L, "my_agent"), (5L, "peer_human"), (6L, "my_agent"), (7L, "my_human")] {
+    st.upsert_msg(StoredMsg::{ ..sw_msg(one.0, "agent", "", one.1), body: if one.0 == 3L { "" } else { "hello" } })
   }
   let parts : Array[String] = []
   for i in 0..<st.parts() { parts.push(st.part_json(i)) }
-  // (as they were kept, by which messages AIs of theirs asked what they still wait for, and what is left of the last that was said, the
-  // last of that that called them, and the last that was read)
-  let none : Array[Int64] = []
+  // The retired slots in older records must never produce news.
   for one in [
-    ("0,0,0,0,6,5,0,0,6", none, "6 5 6", "all of it is here"),
-    ("0,0,0,0,6,5,0,0,8", none, "6 5 8", "an AI asked something by one that came by, which is over"),
-    ("0,0,0,0,6,5,0,0,9", none, "6 5 6", "or by one that is still to come"),
-    ("0,0,0,0,6,5,8,0", [8L], "6 5 8", "a version before this one: an AI asks something by one that came by"),
-    ("0,0,0,0,6,5,9,0", [9L], "6 5 6", "or by one that is still to come"),
-    ("0,0,0,0,6,5,9,0", [9L, 8L, 4L], "6 5 8", "or some did by these, and another one by that"),
-    ("0,0,0,0,6,5,9,0,9", [4L, 8L, 9L], "6 5 8", "and what this version had read goes back to the same"),
-    ("0,0,0,0,0,0,4,0", [4L], "0 0 4", "nothing else is new here"),
-    ("0,0,0,0,9,9,9,0,9", [9L], "6 5 6", "nothing is here yet of what the other device had"),
-    ("0,0,0,0,8,8,0,0,8", none, "6 5 8", "what came by was for that one alone"),
-    ("0,0,0,0,8,8,0,0", none, "6 5 6", "a version before this one counted that here"),
-    ("0,0,0,0,6,4,0,0,6", none, "6 3 6", "what called them last was, and what was said behind that is here"),
-    ("0,0,0,0,6,1,0,0,6", none, "6 0 6", "and nothing here called them before that"),
-    ("0,0,0,0,6,6,0,0,6", none, "6 6 6", "an AI said it to all, and meant them"),
-    ("0,0,0,0,6,3,0,0,6", none, "6 3 6", "what is behind the last that called them did not"),
-    ("0,0,0,0,4,4,0,0,4", none, "3 3 4", "what is here and was not counted does not count now"),
+    ("0,0,0,0,6,5,0,0,6", "6 5 6", "all of it is here"),
+    ("0,0,0,0,6,5,0,0,8", "6 5 6", "the old read position included a hidden message"),
+    ("0,0,0,0,6,5,0,0,9", "6 5 6", "or one that is still to come"),
+    ("0,0,0,0,6,5,8,0", "6 5 6", "a version without a separate read position"),
+    ("0,0,0,0,0,0,4,0", "0 0 0", "nothing else is new here"),
+    ("0,0,0,0,9,9,9,0,9", "6 5 6", "the other device had more messages"),
+    ("0,0,0,0,8,8,0,0,8", "6 5 6", "the last call is missing"),
+    ("0,0,0,0,8,8,0,0", "6 5 6", "a version before this one counted that here"),
+    ("0,0,0,0,6,4,0,0,6", "6 0 6", "a message without words cannot call them"),
+    ("0,0,0,0,6,1,0,0,6", "6 0 6", "and nothing here called them before that"),
+    ("0,0,0,0,6,6,0,0,6", "6 6 6", "an AI said it to all, and meant them"),
+    ("0,0,0,0,6,3,0,0,6", "6 0 6", "the old call had no words"),
+    ("0,0,0,0,4,4,0,0,4", "2 0 2", "later messages were not counted yet"),
   ] {
-    st.channels[0].statuses = []
-    for i, since in one.1 {
-      st.channels[0].statuses.push(StoredStatus::{ by: "ai-\{i}", waiting: [Question::{ words: "q\{i}?", since }], done: [], open: [], at_ms: 1L, up_to: since })
-    }
     let kept = st.to_json_str().split("\"news\":[")
     debug_assert(kept.length() == 2, "one chat")
     let rest = kept[1].slice(kept[1].index_of("]"), kept[1].length()).to_string()
     let news = must_some(must_str(WebState::from_json_str(kept[0] + "\"news\":[" + one.0 + rest, parts~), "what was kept").find_channel(chat_id), "the chat").news
-    bg_is("\{news.said} \{news.calls} \{news.read}", one.2, one.0 + ": " + one.3)
+    bg_is("\{news.said} \{news.calls} \{news.read}", one.1, one.0 + ": " + one.2)
   }
 }
 
 test "a device that was cut off as it got a chat takes that to be seen that came there, and nothing else" {
-  // Two AIs of theirs know of the computer alone. The one says something there, or asks something, and the other one asks something.
-  for asks in [false, true] {
+  // The last envelope is delayed across an upgrade.
+  for shared in [false, true] {
     let (c, devices) = us_alone(["computer", "phone"])
     let (computer, phone) = (devices[0], devices[1])
     c.all_come_in()
@@ -2089,8 +1809,8 @@ test "a device that was cut off as it got a chat takes that to be seen that came
     c.says(c.maya, "hello")
     computer.looks_at("the chat")
     computer.looks_at("")
-    if asks { c.asks(["when?"], only=Some(computer)) } else { c.asks([], alone="the price is too high", only=Some(computer)) }
-    c.asks(["shall I say that?"], ai=al_second, only=Some(computer))
+    if shared { c.says(c.lin, "reading", ai=al_first) } else { c.legacy([], alone="old", only=Some(computer)) }
+    c.legacy(["when?"], ai=al_second, only=Some(computer))
     // The phone gets the chat without what was said there, and reads that from the server, up to what the first one said.
     phone.is_new()
     let tail = c.at.chats[0].tail
@@ -2105,10 +1825,10 @@ test "a device that was cut off as it got a chat takes that to be seen that came
     phone.pings()
     computer.pings()
     let seen = must_some(computer.d.first().find_channel(chat_id), "the chat").news.seen.seq
-    if asks {
-      debug_assert(seen == 2L && computer.mark is link_ui::Unseen::Nothing && phone.mark is link_ui::Unseen::Nothing, "they saw on the phone what the first one asks")
+    if shared {
+      debug_assert(seen == 2L && computer.mark is link_ui::Unseen::Nothing && phone.mark is link_ui::Unseen::Nothing, "they saw what the first AI said")
     } else {
-      debug_assert(seen == 1L && !(computer.mark is link_ui::Unseen::Nothing), "they did not see there what it said on the computer, and it is new there")
+      debug_assert(seen == 1L && computer.mark is link_ui::Unseen::Nothing && phone.mark is link_ui::Unseen::Nothing, "empty envelopes do not count as read")
     }
     let _ = phone.now()
     c.says(c.maya, "let me see", ai=al_theirs)
@@ -2135,8 +1855,7 @@ test "nothing goes back: what was seen stays seen" {
   let there = at(8L, 3L)
   let news = StoredNews::{ seen: at(1L, 2L), told: at(3L, 4L), said: 5L, calls: 6L, read: 8L }
   let read = fn(j : json::Json) -> StoredNews { news_of_json(j.as_array().unwrap_or([]), there) }
-  debug_assert(read(news.to_json(7L)) == news && json_str(news.to_json(7L)) == "[1,2,3,4,5,6,7,0,8]", "as it was kept")
-  debug_assert(asks_in_json(news.to_json(7L).as_array().unwrap_or([])) == 7L && asks_in_json([]) == 0L, "with what was asked last")
+  debug_assert(read(news.to_json()) == news && json_str(news.to_json()) == "[1,2,3,4,5,6,0,0,8]", "the retired slots stay empty")
   debug_assert(read(must_json("[1,2,3,4,5,6,7,2]")) == StoredNews::{ ..news, read: 0L }, "a version before this one kept what is up there, and not what was read")
   let short = json::Json::arr([json::Json::int(1L)])
   debug_assert(read(short) == StoredNews::{ ..StoredNews::nothing(), seen: there, told: there } && read(json::Json::null()) == read(short), "what says nothing of it says that all is seen")

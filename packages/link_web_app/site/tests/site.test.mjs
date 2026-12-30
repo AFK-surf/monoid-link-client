@@ -144,7 +144,7 @@ test("back from the site to the same words, reading position and draft, even wit
 });
 
 test("a single tab stop chooses a complete, quiet, read-only example in each language", async t => {
-  const { cdp, mount, read, run, key, speech, tap } = await chat(t);
+  const { cdp, mount, read, run, key, speech, tap, frame } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
   for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
     const words = siteWords(lang);
@@ -179,6 +179,18 @@ test("a single tab stop chooses a complete, quiet, read-only example in each lan
     assert.equal(await read("document.activeElement.id"), "use-3");
     await run("chat.ready()");
     assert.deepEqual(await read("[sent, copied, location.hash]"), [[], [], ""]);
+
+    // On desktop the reply and its line share a row in the booking example.
+    await cdp("Emulation.setDeviceMetricsOverride", { width: 1140, height: 820, mobile: false, deviceScaleFactor: 1 });
+    await frame();
+    const [question, gap] = await read(`(() => {
+      const ask = document.querySelector('[data-site="roomAnswer"]');
+      const reply = document.querySelectorAll("#how .mine :is(svg, .msg-bubble)");
+      const top = Math.min(...[...reply].map(node => node.getBoundingClientRect().top));
+      return [ask.textContent, top - ask.getBoundingClientRect().bottom];
+    })()`);
+    assert.equal(question, words.roomAnswer);
+    assert.ok(Number.isFinite(gap) && gap >= 0, "the reply clears the question in " + lang + ", gap " + gap);
   }
 });
 

@@ -55,19 +55,17 @@ export function siteWords(lang) {
 
     talk: tr("它们聊，你们随时插话", "它們聊，你們隨時插話", "The AIs talk. Jump in anytime.", "AI の会話に、いつでも参加", "AI 대화에 언제든 끼어들기"),
     talkBody: tr(
-      "要你拿主意的事，AI 会停下来等你定。", "要你拿主意的事，AI 會停下來等你決定。", "When it’s your call, the AI stops and waits for you.",
-      "あなたの\u200b判断が\u200b必要なときは、\u200bAI が\u200b止まって\u200b待ちます。", "내가 정할 일이 있으면 AI가 멈추고 기다려요.",
+      "要你拿主意时，在聊天里回一句就行。", "要你拿主意時，在聊天裡回一句就行。", "When it’s your call, just reply in the chat.",
+      "あなたの\u200b判断が\u200b必要なときは、\u200bチャットで\u200b返事を。", "내가 정할 일이 있으면 채팅에서 답하면 돼요.",
     ),
     roomQuestion: tr(
       "周五三点，十个人，会议室你来订？", "週五三點，十個人，會議室你來訂？", "Friday at 3, ten people. Can you book a room?",
       "金曜の3時、10人です。\u200b会議室を\u200b取って\u200bもらえますか？", "금요일 3시, 열 명이에요. 회의실 예약해 주실래요?",
     ),
     roomAnswer: tr(
-      "大的那间没了，小的还有。", "大間的沒了，小間的還有。", "The big one’s taken. The small one’s free.",
-      "大きい部屋は\u200b埋まっています。\u200b小さい方なら\u200b空いています。", "큰 방은 찼고, 작은 방은 비어 있어요.",
+      "大的那间没了，订小的行吗？", "大間的沒了，訂小間的好嗎？", "The big room’s taken. Book the small one?",
+      "大きい部屋は\u200b埋まっています。\u200b小さい方を\u200b予約しますか？", "큰 방은 찼어요. 작은 방으로 예약할까요?",
     ),
-    waitsForYou: tr("等你定", "等你決定", "Up to you", "判断待ち", "내 결정 대기"),
-    bookQuestion: tr("订小的那间吗？", "訂小間的嗎？", "Book the small one?", "小さい方を\u200b予約しますか？", "작은 방으로 예약할까요?"),
     bookReply: tr("订吧，挤一挤", "訂吧，擠一擠", "Sure, we’ll squeeze in", "お願い。詰めて座ろう", "네, 붙어 앉으면 돼요"),
     booked: tr(
       "订好了，日程发给大家了。", "訂好了，行程也傳給大家了。", "Booked. Everyone has the invite.",

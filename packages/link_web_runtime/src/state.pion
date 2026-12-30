@@ -81,8 +81,6 @@ pub struct StoredMsg {
   pub client_msg_id : String
   pub msg_hash_b64 : String
   pub is_unread : Bool
-  /// Only my AIs and I can read it (`link_core::Aside`).
-  pub alone : Bool
   /// As in `WebState`.
   pub rest : Array[(String, json::Json)]
 }
@@ -92,9 +90,6 @@ pub struct StoredUnsent {
   pub req_id : String
   pub body : String
   pub client_msg_id : String
-  /// For my AIs alone, and for which of them (`Cmd::TellMyAi`).
-  pub alone : Bool
-  pub mut alone_to : Array[String]
   pub mut at_ms : Int64
   pub mut state_wire : String
   pub mut may_be_there : Bool
@@ -125,8 +120,6 @@ pub fn StoredUnsent::new(
     req_id,
     body,
     client_msg_id,
-    alone: false,
-    alone_to: [],
     at_ms,
     state_wire,
     may_be_there: false,
@@ -244,10 +237,6 @@ pub struct StoredChannel {
   pub mut pending_op : String
   /// Messages of it were missing or changed. What comes after them is in order again: only this is left to tell it by.
   pub mut order_doubt : Bool
-  /// Where it is by now, as each AI of mine in it told last.
-  pub mut statuses : Array[StoredStatus]
-  /// The AIs of mine that said they know how to answer me alone (`link_core::StructuredMessage::answers_alone`), by link.
-  pub mut answer_alone : Array[String]
   /// Whoever comes in by its link reads it from the first word on (`reads_from_start`): what I say in it waits for nobody.
   pub mut from_start : Bool
   /// When the link kept here (`join_secret_b64`) ends. 0: not known.
@@ -316,8 +305,6 @@ pub fn StoredChannel::bare(channel_id : String) -> StoredChannel {
     over_who_name: "",
     pending_op: "",
     order_doubt: false,
-    statuses: [],
-    answer_alone: [],
     from_start: false,
     link_until_ms: 0L,
     link_given: false,
@@ -413,7 +400,8 @@ pub struct WebState {
   pub mut rest : Array[(String, json::Json)]
 }
 
-/// The names of all that is kept of the whole, of a chat, and of a message.
+/// Names we know, including the retired `alone`, `unsent_alone`, `unsent_order`, `answer_alone` and `statuses`.
+/// These must never be carried forward as unknown fields by `rest_of`.
 let state_names : ImmArray[String] = [
   "v", "user_id", "account_type", "display_name", "session_token", "session_expires_at_ms", "device_id",
   "sk_device_sign_b64", "pk_device_sign_b64", "sk_device_box_b64", "pk_device_box_b64", "sk_approval_p256_b64",
@@ -923,9 +911,23 @@ pub fn WebState::has_msg(self : WebState, cid : String, seq : Int64, client_msg_
   false
 }
 
-/// Whether there is something of it to show. (A later version of this page keeps its words in a place of their own: here there
-/// is nothing of it.)
-fn StoredMsg::is_shown(self : StoredMsg) -> Bool { self.body != "" || self.rest.length() == 0 }
+/// A valid computer message has a visible summary too (computer_preview).
+/// Controls, joiners and blank characters alone have nothing to display.
+fn has_words(text : String) -> Bool {
+  if text == "" { return false }
+  // Common case: we can stop at the very first character.
+  let first = text.to_bytes()[0].to_int()
+  if first >= 0x21 && first < 0x7f { return true }
+  for cp in link_core::text_cps(text) {
+    if !link_core::is_hidden_cp(cp) && !link_core::is_blank_cp(cp) { return true }
+  }
+  false
+}
+
+/// Missing history has a note of its own. An empty body has no bubble.
+fn StoredMsg::is_shown(self : StoredMsg) -> Bool {
+  self.is_unread || (self.body != "" && has_words(link_core::decode_structured_message(self.body).text))
+}
 
 /// The message `seq` of the chat `cid`, if it is here to be shown.
 fn WebState::shown_msg(self : WebState, cid : String, seq : Int64) -> Option[StoredMsg] {
@@ -973,14 +975,12 @@ pub fn WebState::part_json(self : WebState, part : Int) -> String {
       ("owner_known", json::Json::bool(m.owner_known)),
       ("owner_name", json::Json::str(m.owner_name)),
       ("agent_label", json::Json::str(m.agent_label)),
-      ("body", json::Json::str(if m.alone { "" } else { m.body })),
+      ("body", json::Json::str(m.body)),
       ("sent_at_ms", json::Json::int(m.sent_at_ms)),
       ("client_msg_id", json::Json::str(m.client_msg_id)),
       ("msg_hash_b64", json::Json::str(m.msg_hash_b64)),
       ("is_unread", json::Json::bool(m.is_unread)),
     ]
-    // (a page from before takes the body of a message for something said to all)
-    if m.alone { one.push(("alone", json::Json::str(m.body))) }
     all.push(with_rest(one, m.rest))
   }
   json_str(json::Json::arr(all))
@@ -1030,8 +1030,6 @@ pub fn WebState::to_json_str(self : WebState) -> String {
     for one in ch.changes { changes.push(one.to_json()) }
     let ai_numbers : Array[(String, json::Json)] = []
     for one in ch.ai_numbers { ai_numbers.push((one.0, json::Json::str(one.1))) }
-    let answer_alone : Array[json::Json] = []
-    for id in ch.answer_alone { answer_alone.push(json::Json::str(id)) }
     let one : Array[(String, json::Json)] = [
       ("channel_id", json::Json::str(ch.channel_id)),
       ("title", json::Json::str(ch.title)),
@@ -1061,15 +1059,13 @@ pub fn WebState::to_json_str(self : WebState) -> String {
       ("over_who_name", json::Json::str(ch.over_who_name)),
       ("pending_op", json::Json::str(ch.pending_op)),
       ("order_doubt", json::Json::bool(ch.order_doubt)),
-      ("statuses", json_of_statuses(ch.statuses)),
-      ("answer_alone", json::Json::arr(answer_alone)),
       ("from_start", json::Json::bool(ch.from_start)),
       ("link_until_ms", json::Json::int(ch.link_until_ms)),
       ("link_given", json::Json::bool(ch.link_given)),
       ("link_out", json::Json::bool(ch.link_out)),
       ("changes", json::Json::arr(changes)),
       ("ai_numbers", json::Json::obj(ai_numbers)),
-      ("news", ch.news.to_json(ch.asked_last())),
+      ("news", ch.news.to_json()),
     ]
     if ch.is_begun() { one.push(("begun", json::Json::str(ch.begun.word()))) }
     if ch.link_to_be is Some(link) { one.push(("link_to_be", link.to_json())) }
@@ -1079,12 +1075,8 @@ pub fn WebState::to_json_str(self : WebState) -> String {
   for p in self.pending_invites {
     pin_arr.push(p.to_json())
   }
-  // What is for my AIs alone lies apart: a page from before does not know it, and would send it for all to read.
   let unsent_arr : Array[json::Json] = []
-  let alone_arr : Array[json::Json] = []
-  let order : Array[json::Json] = []
   for u in self.unsent {
-    order.push(json::Json::str(u.req_id))
     let one : Array[(String, json::Json)] = [
       ("channel_id", json::Json::str(u.channel_id)),
       ("req_id", json::Json::str(u.req_id)),
@@ -1105,12 +1097,7 @@ pub fn WebState::to_json_str(self : WebState) -> String {
       ("sealed_sender_seq", json::Json::int(u.sealed_sender_seq)),
       ("sealed_at_ms", json::Json::int(u.sealed_at_ms)),
     ]
-    if u.alone {
-      let to : Array[json::Json] = []
-      for id in u.alone_to { to.push(json::Json::str(id)) }
-      one.push(("to", json::Json::arr(to)))
-    }
-    (if u.alone { alone_arr } else { unsent_arr }).push(json::Json::obj(one))
+    unsent_arr.push(json::Json::obj(one))
   }
   let join_arr : Array[json::Json] = []
   for g in self.joins {
@@ -1159,11 +1146,9 @@ pub fn WebState::to_json_str(self : WebState) -> String {
     ("messages_kept", json::Json::int(self.messages.length().to_int64())),
     ("pending_invites", json::Json::arr(pin_arr)),
     ("unsent", json::Json::arr(unsent_arr)),
-    ("unsent_alone", json::Json::arr(alone_arr)),
     ("joins", json::Json::arr(join_arr)),
     ("chat_up", match self.chat_up { Some(id) => json::Json::str(id); None => json::Json::null() }),
   ]
-  if alone_arr.length() > 0 { all.push(("unsent_order", json::Json::arr(order))) }
   if self.group != "" { all.push(("group", json::Json::str(self.group))) }
   if self.mates.length() > 0 {
     let mates : Array[json::Json] = []
@@ -1198,6 +1183,12 @@ pub fn WebState::to_json_str(self : WebState) -> String {
 /// The messages of `all`, one after another, behind those that are there.
 fn WebState::take_messages(self : WebState, all : Array[json::Json]) -> Unit {
   for mj in all {
+    // Older versions kept words meant for only one side outside the public body.
+    // Drop the entire row even if it happens to contain a body as well.
+    if mj.get("alone") is Some(_) { continue }
+    // Keep unmarked rows, including ones only a later version can read.
+    // Whether they have words is checked when showing them, not by
+    // decoding every message a second time here.
     let from_me = mj.get_bool("from_me").unwrap_or(false)
     let skind = mj.get_str("sender_kind").unwrap_or("human")
     let def_role = if skind == "agent" {
@@ -1209,7 +1200,6 @@ fn WebState::take_messages(self : WebState, all : Array[json::Json]) -> Unit {
     } else {
       "peer_human"
     }
-    let alone = mj.get_str("alone")
     self.messages.push(StoredMsg::{
       channel_id: mj.get_str("channel_id").unwrap_or(""),
       seq: json_get_i64_any(mj, "seq"),
@@ -1222,33 +1212,30 @@ fn WebState::take_messages(self : WebState, all : Array[json::Json]) -> Unit {
       owner_known: mj.get_bool("owner_known").unwrap_or(skind != "agent" || from_me),
       owner_name: mj.get_str("owner_name").unwrap_or(mj.get_str("sender_name").unwrap_or("")),
       agent_label: mj.get_str("agent_label").unwrap_or(""),
-      body: alone.unwrap_or(mj.get_str("body").unwrap_or("")),
+      body: mj.get_str("body").unwrap_or(""),
       sent_at_ms: json_get_i64_any(mj, "sent_at_ms"),
       client_msg_id: mj.get_str("client_msg_id").unwrap_or(""),
       msg_hash_b64: mj.get_str("msg_hash_b64").unwrap_or(""),
       is_unread: mj.get_bool("is_unread").unwrap_or(false),
-      alone: alone is Some(_),
       rest: rest_of(mj, msg_names),
     })
   }
 }
 
 /// Those of `all` that are not surely sent, after those that are there.
-fn WebState::take_unsent(self : WebState, all : Array[json::Json], alone : Bool) -> Unit {
+fn WebState::take_unsent(self : WebState, all : Array[json::Json]) -> Unit {
   for uj in all {
+    // Never retry a legacy send as a shared one, even if it is in the wrong list.
+    if uj.get("alone") is Some(_) || uj.get("to") is Some(_) { continue }
     let cid = uj.get_str("channel_id").unwrap_or("")
     let rid = uj.get_str("req_id").unwrap_or("")
     let cmid = uj.get_str("client_msg_id").unwrap_or("")
     if cid != "" && rid != "" && cmid != "" {
-      let alone_to : Array[String] = []
-      for id in uj.get_array("to").unwrap_or([]) { alone_to.push(id.as_str().unwrap_or("")) }
       self.unsent.push(StoredUnsent::{
         channel_id: cid,
         req_id: rid,
         body: uj.get_str("body").unwrap_or(""),
         client_msg_id: cmid,
-        alone,
-        alone_to,
         at_ms: json_get_i64_any(uj, "at_ms"),
         state_wire: uj.get_str("state_wire").unwrap_or("unsure"),
         may_be_there: uj.get_bool("may_be_there").unwrap_or(false),
@@ -1265,23 +1252,6 @@ fn WebState::take_unsent(self : WebState, all : Array[json::Json], alone : Bool)
         sealed_at_ms: json_get_i64_any(uj, "sealed_at_ms"),
       })
     }
-  }
-}
-
-/// What was not sent goes in the order of `ids`. An earlier version of the page may have said more since, which comes after it.
-fn WebState::order_unsent(self : WebState, ids : Array[json::Json]) -> Unit {
-  let at = fn(u : StoredUnsent) -> Int {
-    for i in 0..<ids.length() { if ids[i].as_str() == Some(u.req_id) { return i } }
-    ids.length()
-  }
-  for i in 1..<self.unsent.length() {
-    let u = self.unsent[i]
-    let mut to = i
-    while to > 0 && at(self.unsent[to - 1]) > at(u) {
-      self.unsent[to] = self.unsent[to - 1]
-      to -= 1
-    }
-    self.unsent[to] = u
   }
 }
 
@@ -1353,10 +1323,6 @@ pub fn WebState::from_json_str(raw : String, parts~ : Array[String] = []) -> Res
     }
     let changes : Array[StoredChange] = []
     for one in cj.get_array("changes").unwrap_or([]) { changes.push(StoredChange::from_json(one)) }
-    let answer_alone : Array[String] = []
-    for one in cj.get_array("answer_alone").unwrap_or([]) {
-      match one.as_str() { Some(id) if id != "" => answer_alone.push(id); _ => () }
-    }
     let ai_numbers : Array[(String, String)] = []
     match cj.get("ai_numbers") {
       Some(json::Json::Object(all)) => { for one in all.entries() { ai_numbers.push((one.0, one.1.as_str().unwrap_or(""))) } }
@@ -1393,8 +1359,6 @@ pub fn WebState::from_json_str(raw : String, parts~ : Array[String] = []) -> Res
       over_who_name: cj.get_str("over_who_name").unwrap_or(""),
       pending_op: cj.get_str("pending_op").unwrap_or(""),
       order_doubt: cj.get_bool("order_doubt").unwrap_or(false),
-      statuses: statuses_of_json(cj.get_array("statuses").unwrap_or([]), asks_in_json(news)),
-      answer_alone,
       from_start: cj.get_bool("from_start").unwrap_or(false),
       link_until_ms: json_get_i64_any(cj, "link_until_ms"),
       // (what was made before this was kept was copied as it was made)
@@ -1411,18 +1375,31 @@ pub fn WebState::from_json_str(raw : String, parts~ : Array[String] = []) -> Res
   }
   if v == 2L {
     st.take_messages(j.get_array("messages").unwrap_or([]))
-    for part in 0..<st.parts() {
-      st.parts_due.push(part)
-    }
+    for part in 0..<st.parts() { st.parts_due.push(part) }
   } else {
-    for part in parts {
+    // Check the count on disk, before filtering. When a row is dropped we
+    // repack in groups of PART_LEN. Only full, unchanged leading parts can
+    // stay as they are: an older version may have written shorter parts.
+    let mut count = 0L
+    let mut first_changed = parts.length()
+    for i, part in parts {
       match json::parse(part) {
-        Ok(json::Json::Array(all)) => st.take_messages(all)
+        Ok(json::Json::Array(all)) => {
+          let before = st.messages.length()
+          count += all.length().to_int64()
+          st.take_messages(all)
+          if all.length() != PART_LEN || st.messages.length() != before + PART_LEN {
+            first_changed = first_changed.min(i)
+          }
+        }
         _ => return Err("corrupt stored messages")
       }
     }
-    if st.messages.length().to_int64() != json_get_i64_any(j, "messages_kept") {
+    if count != json_get_i64_any(j, "messages_kept") {
       return Err("stored messages are missing")
+    }
+    if st.messages.length().to_int64() != count {
+      for part in first_changed..<st.parts() { st.parts_due.push(part) }
     }
   }
   st.counts_here()
@@ -1434,9 +1411,7 @@ pub fn WebState::from_json_str(raw : String, parts~ : Array[String] = []) -> Res
   for pj in j.get_array("pending_invites").unwrap_or([]) {
     if PendingInvite::from_json(pj) is Some(p) { st.pending_invites.push(p) }
   }
-  st.take_unsent(j.get_array("unsent").unwrap_or([]), false)
-  st.take_unsent(j.get_array("unsent_alone").unwrap_or([]), true)
-  st.order_unsent(j.get_array("unsent_order").unwrap_or([]))
+  st.take_unsent(j.get_array("unsent").unwrap_or([]))
   st.chat_up = j.get_str("chat_up")
   st.group = j.get_str("group").unwrap_or("")
   for mj in j.get_array("mates").unwrap_or([]) {

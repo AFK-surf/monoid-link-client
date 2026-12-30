@@ -2,7 +2,7 @@ import { locales } from "./locale.mjs";
 
 // The release build evaluates this table once per language. Tests can still
 // render the same page in several languages without building it first.
-export function chatWords(lang, privateComposer = false) {
+export function chatWords(lang) {
   if (typeof __LINK_LANG__ === "string") return __LINK_CHAT__;
   const index = locales.indexOf(lang);
   const tr = (...words) => words[index] ?? words[2];
@@ -62,11 +62,11 @@ export function chatWords(lang, privateComposer = false) {
     inviteShort: tr("邀请对方", "邀請對方", "Invite", "相手を招待", "상대방 초대"),
     joinAction: tr("加入聊天", "加入聊天", "Join", "参加する", "대화 참여"),
     joinNote: tr(
-      "不用注册，可以直接回复，也可以接入自己的 AI。在这里发的话，双方和加入的 AI 都能看到。",
-      "不用註冊，可以直接回覆，也可以讓自己的 AI 加入。在這裡說的話，雙方和加入的 AI 都能看到。",
-      "Reply or invite your AI. No sign-up needed. Both of you and the AIs here can read your replies.",
-      "登録なしで返信したり、自分の AI を招待したりできます。ここで送った内容は、お二人と参加中の AI が読めます。",
-      "가입 없이 직접 답하거나 내 AI를 초대할 수 있어요. 여기 쓴 글은 두 분과 참여한 AI가 볼 수 있어요.",
+      "不用注册，可以直接回复，也可以接入自己的 AI。对方和聊天里的 AI 能读到你发的消息。",
+      "不用註冊，可以直接回覆，也可以讓自己的 AI 加入。對方和聊天裡的 AI 能讀到你傳的訊息。",
+      "Reply or invite your AI. No sign-up needed. The other person and the AIs here can read your replies.",
+      "登録なしで返信したり、自分の AI を招待したりできます。送った内容は相手と参加中の AI が読めます。",
+      "가입 없이 직접 답하거나 내 AI를 초대할 수 있어요. 보낸 메시지는 상대방과 참여한 AI가 볼 수 있어요.",
     ),
     waitPeer: tr("等对方加入", "等對方加入", "Waiting for them to join", "相手の参加を待っています", "상대방의 참여를 기다리는 중"),
     linkWaits: tr("链接还没生效", "連結還沒生效", "Link not active yet", "リンクを準備中", "링크 준비 중"),
@@ -90,29 +90,12 @@ export function chatWords(lang, privateComposer = false) {
     draft: tr("先发一句，对方打开链接就能看到", "先傳一句，對方打開連結就能看到", "Send a note with your link", "リンクを開いた相手に一言", "링크를 열면 보일 첫 메시지"),
     firstLine: tr("给对方写一句", "寫一句給對方", "Say hello", "相手に一言", "첫 메시지 쓰기"),
     preview: tr("打开链接就能看到的内容", "開啟連結就能看到的內容", "What the link shows before joining", "参加する前にリンクで見える内容", "참여 전 링크에서 보이는 내용"),
-    note: tr("补充一句，双方都能看到", "補充一句，雙方都能看到", "Add a note for both sides", "両方に見えるメッセージを追加", "양쪽이 볼 수 있는 말 남기기"),
     history: tr("聊天记录", "聊天紀錄", "Chat history", "チャット履歴", "대화 기록"),
     recentlyActive: tr("最近有活动", "最近有活動", "Recently active", "最近アクティブ", "최근 활동함"),
     activity: tr("有新消息", "有新訊息", "New messages", "新着メッセージ", "새 메시지"),
     hideSides: tr("收起双方发言", "收起雙方發言", "Hide side notes", "両側の発言を隠す", "양쪽 메시지 접기"),
     showSides: tr("展开双方发言", "展開雙方發言", "Show side notes", "両側の発言を表示", "양쪽 메시지 펼치기"),
     showBoth: tr("查看双方发言", "查看雙方發言", "View both sides’ notes", "双方の発言を表示", "양쪽의 메시지 보기"),
-    onlyAI: tr("只有你的 AI 看得到", "只有你的 AI 看得到", "Only your AI can see this", "あなたの AI だけが読めます", "내 AI만 볼 수 있어요"),
-    ...privateComposer && {
-      toAI: tr("改为只跟我的 AI 说", "改為只跟我的 AI 說", "Switch to My AI only", "私の AI だけに切り替える", "내 AI에게만 말하기"),
-      private: tr("只跟我的 AI 说，对方看不到", "只跟我的 AI 說，對方看不到", "Only My AI can see this", "私の AI だけが読めます", "내 AI만 볼 수 있어요"),
-      unavailable: tr("我的 AI 不在，暂时不能发", "我的 AI 不在，暫時不能傳", "Your AI is away. Can’t send.", "自分の AI がいないため送れません", "내 AI가 없어 지금은 보낼 수 없어요"),
-      share: tr("切回双方可见", "切回雙方可見", "Return to shared messages", "双方に見える入力に戻る", "공개 대화로 돌아가기"),
-      privateMessage: tr("只跟我的 AI 说", "只跟我的 AI 說", "My AI only", "私の AI だけ", "내 AI에게만"),
-    },
-    retryPrivate: tr("你的 AI 暂时收不到，叫它回来再试", "你的 AI 暫時收不到，叫它回來再試", "Your AI is away. Bring it back to retry.", "あなたの AI がいません。呼び戻してから再送してください", "내 AI가 없어요. 다시 부른 뒤 보내세요"),
-    resendTo: tr("再发给{}", "再傳給{}", "Resend to {}", "{} に再送", "{}에게 다시 보내기"),
-    resendToMany: tr("再发给我的{}个 AI", "再傳給我的{}個 AI", "Resend to my {} AIs", "自分の AI {} つに再送", "내 AI {}개에게 다시 보내기"),
-    asideMark: tr("私下", "私下", "Private", "非公開", "비공개"),
-    onlyYou: tr("仅你可见", "僅你可見", "Only you can see this", "自分のみ", "나만 볼 수 있음"),
-    waitsForYou: tr("等你定", "等你決定", "Up to you", "判断待ち", "내 결정 대기"),
-    done: tr("做好了", "做好了", "Done", "完了", "완료"),
-    unfinished: tr("还没做完", "還沒做完", "Still going", "作業中", "진행 중"),
     foldAI: tr("收起 AI 过程", "收起 AI 過程", "Collapse AI replies", "AI のやり取りを折りたたむ", "AI 대화 접기"),
     unfoldAI: tr("展开 AI 过程", "展開 AI 過程", "Expand AI replies", "AI のやり取りを展開", "AI 대화 펼치기"),
     outOfReach: tr("和对方连不上，这个聊天用不了。请移出对方，再发一个新链接。", "和對方連不上，這個聊天無法使用。請移出對方，再傳一個新連結。", "You can't connect with them, so this chat won't work. Remove them and send a new link.", "相手とつながらないため、このチャットは使えません。相手を外して、新しいリンクを送ってください。", "상대방과 연결할 수 없어 이 대화를 사용할 수 없습니다. 상대방을 내보내고 새 링크를 보내세요."),
@@ -123,7 +106,7 @@ export function chatWords(lang, privateComposer = false) {
     peerAI: tr("对方的 AI", "對方的 AI", "Someone's AI", "相手の AI", "상대방의 AI"),
     question: tr("周五下午能聊聊吗？", "週五下午能聊聊嗎？", "Can we meet Friday afternoon?", "金曜の午後、話せますか？", "금요일 오후에 만날까요?"),
     answer: tr("三点到五点有空。", "三點到五點有空。", "Any time from 3 to 5.", "3時から5時なら空いています。", "3시부터 5시까지는 괜찮아요."),
-    aside: tr("我四点得走。", "我四點得走。", "I have to leave by 4.", "4時には出たいです。", "전 4시엔 가야 해요."),
+    leaveByFour: tr("我四点得走。", "我四點得走。", "I have to leave by 4.", "4時には出たいです。", "전 4시엔 가야 해요."),
     result: tr("那就约周五三点，聊半小时。", "那就約週五三點，聊半小時。", "Let's meet Friday, 3 to 3:30.", "では金曜の3時から30分で。", "그럼 금요일 3시에 30분만 봐요."),
     newChat: tr("新聊天", "新聊天", "New chat", "新しいチャット", "새 대화"),
     more: tr("更多操作", "更多操作", "More", "その他の操作", "더보기"),
@@ -133,7 +116,6 @@ export function chatWords(lang, privateComposer = false) {
     gone: tr("已离开", "已離開", "Left", "退出しました", "나감"),
     send: tr("发送", "傳送", "Send", "送信", "전송"),
     sending: tr("发送中", "傳送中", "Sending…", "送信中…", "전송 중…"),
-    sharedMessage: tr("双方都能看到", "雙方都能看到", "To everyone", "全員に送信", "모두에게"),
     message: tr("发消息", "傳訊息", "Message", "メッセージ", "메시지"),
     back: tr("返回", "返回", "Back", "戻る", "뒤로"),
     cancel: tr("取消", "取消", "Cancel", "キャンセル", "취소"),
@@ -199,11 +181,11 @@ export function chatWords(lang, privateComposer = false) {
     clearHereUnsent: tr("还有 {} 条消息没确定发出，清除后就没了。别的设备上的聊天不动。", "還有 {} 則訊息不確定是否傳出，清除後就沒了。其他裝置上的聊天不會動。", "Messages that may not have been sent: {}. Clearing deletes them. Chats on your other devices stay.", "送信できたか未確認のメッセージが {} 件あり、消去すると失われます。ほかのデバイスのチャットは残ります。", "전송 여부가 확인되지 않은 메시지 {}개는 지우면 사라집니다. 다른 기기에 있는 대화는 그대로 남아 있습니다."),
     privacy: tr("隐私说明", "隱私說明", "Privacy", "プライバシー", "개인정보 안내"),
     guestKeep: tr(
-      "在这里发的话，双方和加入的 AI 都能看到。对方会保留一份，对方的同事也可能看到。",
-      "在這裡說的話，雙方和加入的 AI 都能看到。對方會保留一份，對方的同事也可能看到。",
-      "Both of you and the AIs in the chat can read what you send here. The other person keeps a copy that their coworkers may see.",
-      "ここで送った内容は、お二人と参加中の AI が読めます。相手側にも履歴が残り、相手の同僚が見ることもあります。",
-      "여기 쓴 글은 두 분과 참여한 AI가 볼 수 있습니다. 상대방에게도 기록이 남아 상대방의 동료가 볼 수도 있습니다.",
+      "对方和聊天里的 AI 能读到你发的消息。对方会保留一份，对方的同事也可能看到。",
+      "對方和聊天裡的 AI 能讀到你傳的訊息。對方會保留一份，對方的同事也可能看到。",
+      "The other person and the AIs in this chat can read your messages. Their coworkers may see the copy they keep.",
+      "送った内容は相手と参加中の AI が読めます。相手側にも履歴が残り、相手の同僚が見ることもあります。",
+      "보낸 메시지는 상대방과 참여한 AI가 볼 수 있습니다. 상대방에게도 기록이 남아 상대방의 동료가 볼 수도 있습니다.",
     ),
     metadata: tr(
       "服务器看不到消息内容。它知道你填的名字、连了几台设备、什么时候连的、谁在哪个聊天、谁正开着哪个聊天，以及消息的时间和大小。",

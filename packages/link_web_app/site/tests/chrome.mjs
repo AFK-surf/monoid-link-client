@@ -240,9 +240,7 @@ export function uiBrowser(t) {
 }
 
 async function page(t, serve, ui) {
-  // Only the source fixtures exercise the optional private editor.
-  const html = serve ? null : (await source("app.html"))
-    .replace('<div id="ai-actions">', '<button id="audience" hidden></button>$&');
+  const html = serve ? null : await source("app.html");
   async function serveSource({ url }, res) {
     res.setHeader("Content-Security-Policy", "default-src 'self'");
     // Only successful, static UI assets can be reused. Each navigation,
@@ -256,10 +254,6 @@ async function page(t, serve, ui) {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.end((await source("index.html")).replace('<script src="/wipe-hash.js"></script>', "")
         .replace("<!-- composer -->", () => html));
-    } else if (url === "/chat.css") {
-      res.setHeader("Content-Type", "text/css");
-      if (ui) res.setHeader("Cache-Control", "private, max-age=3600");
-      res.end(await source("chat.css") + await source("tests/audience.css"));
     } else if (url === "/web/store_core.mjs") {
       res.setHeader("Content-Type", "text/javascript");
       res.end(await source("../web/store_core.mjs"));
@@ -363,7 +357,7 @@ async function page(t, serve, ui) {
     await frame();
     // On desktop the editor moves up and widens when a chat opens. Measure
     // its controls after both transitions so the press lands where we aimed.
-    if (ui && ["#ime", "#send", "#audience"].includes(selector)) {
+    if (ui && ["#ime", "#send"].includes(selector)) {
       await read(`Promise.all(document.querySelector("#chat-foot").getAnimations({ subtree: true })
         .filter(a => a.transitionProperty === "width" || a.transitionProperty === "padding-bottom")
         .map(a => a.finished)).then(() => true)`);

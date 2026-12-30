@@ -8,12 +8,6 @@ function el(tag, cls, text) {
   return node;
 }
 
-function privateAuthor(author, visibility) {
-  const line = el("div", "msg-author", author + " ");
-  line.append(el("span", "", visibility));
-  return line;
-}
-
 function button(label, action, cls) {
   const node = el("button", cls, label);
   node.type = "button";
@@ -474,7 +468,7 @@ export function showAgentName(node, name, link) {
 function unchanged(node, row, style) {
   if (!node || node.styleKey !== style || node.time !== row.time) return false;
   const a = node.message, b = row.message;
-  return a.alone === b.alone && a.mine === b.mine && a.agent === b.agent && a.author === b.author &&
+  return a.mine === b.mine && a.agent === b.agent && a.author === b.author &&
     a.shown_body === b.shown_body && a.sent_at_ms === b.sent_at_ms &&
     a.note?.t === b.note?.t && a.note?.text === b.note?.text &&
     a.can_retry === b.can_retry && a.can_discard === b.can_discard && a.placed === b.placed &&
@@ -486,7 +480,6 @@ function slot(row, style, cls) {
   remember(node, row, style);
   const m = row.message;
   if (m.mine || m.req_id != null) node.classList.add("msg-mine");
-  if (m.alone) node.classList.add("msg-private");
   return node;
 }
 
@@ -506,8 +499,7 @@ function remember(node, row, style) {
 // The lane has matched the row by request, never by its contents. Check the
 // visible fields only to decide whether its text and button can stay mounted.
 function sameRemark(a, b) {
-  return a.mine === b.mine && a.author === b.author &&
-    a.alone === b.alone && a.shown_body === b.shown_body;
+  return a.mine === b.mine && a.author === b.author && a.shown_body === b.shown_body;
 }
 
 export function mountMessages({ root, lang, send, copy, unfold, words: w = chatWords(lang) }) {
@@ -527,9 +519,8 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     return b;
   }
 
-  function delivery(node, id, m, { ended, privateRetry }, hideHint) {
+  function delivery(node, id, m, { ended }, hideHint) {
     const state = m.state.t;
-    const blocked = m.alone && !privateRetry;
     const action = (label, t) => button(label, e => send({ t, a: [id, m.req_id] }, e));
     const status = el("div", "msg-status", m.state.text);
     const controls = el("div", "msg-actions");
@@ -548,13 +539,8 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       status.classList.add("msg-sending");
     }
     if (m.can_discard) controls.append(action(forget, "DiscardPendingSend"));
-    if (m.can_retry && !ended) {
-      const again = action(m.alone && privateRetry || retry, "SendAgain");
-      if (blocked) status.textContent = w.retryPrivate;
-      again.disabled = blocked;
-      controls.append(again);
-    }
-    if (status.textContent && (!hideHint || blocked)) node.append(status);
+    if (m.can_retry && !ended) controls.append(action(retry, "SendAgain"));
+    if (status.textContent && !hideHint) node.append(status);
     if (controls.childElementCount) node.append(controls);
   }
 
@@ -621,7 +607,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const top = main.view.scrollTop, end = main.first(top + main.view.clientHeight - 1);
       for (let i = main.first(top + 1); i <= end && i < main.rows.length; i++) {
         const row = main.rows[i];
-        if (row.message.summary || (row.message.agent && !event(row.message))) return row.remark;
+        if (row.message.agent && !event(row.message)) return row.remark;
       }
     }
 
@@ -719,19 +705,6 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
 
     function message(row, old) {
       const { key, message: m } = row;
-      if (m.summary) {
-        if (old?.message.summary === m.summary) return old;
-        const node = slot(row, "", "msg-summary");
-        const { waiting, done, open } = m.summary;
-        node.append(privateAuthor(w.myAI, w.onlyYou));
-        for (const [title, lines] of [[w.waitsForYou, waiting], [w.done, done], [w.unfinished, open]]) {
-          if (!lines.length) continue;
-          const list = el("ul");
-          for (const line of lines) list.append(el("li", "", line));
-          node.append(el("h3", "", title), list);
-        }
-        return node;
-      }
       if (m.working) {
         if (unchanged(old, row, "working")) return old;
         const node = slot(row, "working", "msg-working");
@@ -747,10 +720,8 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       // The waiting hint belongs only under the last outgoing message.
       const waiting = pending && !state.ended && m.state.t === "WaitsForPeer" &&
         (state.hasAgents || m !== state.unsent.at(-1));
-      const privateRetry = pending && m.alone && m.can_retry && !state.ended;
       const inFlight = pending && !state.ended && sending(m);
       const style = mark ? (selected ? "open" : "mark") :
-        privateRetry ? state.privateRetry || "blocked" :
         pending && !inFlight ? (waiting ? "waiting" : state.ended) :
         selected ? "picked" : "";
       if (unchanged(old, row, style)) {
@@ -789,25 +760,23 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       if (author) node.setAttribute("aria-label", author);
       stamp(node, row);
       if (m.agent) {
-        node.append(m.alone ? privateAuthor(author, w.onlyYou) : el("div", "msg-author", author));
+        node.append(el("div", "msg-author", author));
         const text = el("div", "msg-body");
         markdown(text, m.shown_body, copyButton);
         node.append(text);
       } else {
-        if (m.alone && (!mark || selected)) node.append(el("span", "msg-author", w.onlyAI));
         if (mark && !selected) {
           const tag = button("", () => seek(key), "msg-mark");
-          const speaker = m.alone ? w.onlyAI : author;
-          tag.setAttribute("aria-label", speaker + "  " + m.shown_body);
+          tag.setAttribute("aria-label", author + "  " + m.shown_body);
           tag.setAttribute("aria-expanded", "false");
-          tag.append(glyph("minus"), el("span", "", m.alone ? w.me + " " + w.asideMark : author));
+          tag.append(glyph("minus"), el("span", "", author));
           if (pending && !m.placed) {
             tag.setAttribute("aria-description", w.sending);
             tag.append(el("span", "msg-sending", m.state.text || w.sending));
           }
           node.append(tag);
         } else if (mark) {
-          remark(node, m, (m.alone ? w.onlyAI : author) + "  " + m.shown_body, true, () => {
+          remark(node, m, author + "  " + m.shown_body, true, () => {
             picked = null;
             schedule();
           });
@@ -835,9 +804,8 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       }
       const node = slot(row, combined, "msg-human");
       const jump = w.locate;
-      const speaker = m.alone ? w.onlyAI : m.author;
-      if (combined || m.alone) node.append(el("span", "msg-author", speaker));
-      remark(node, m, speaker + "  " + m.shown_body + "  " + jump, active,
+      if (combined) node.append(el("span", "msg-author", m.author));
+      remark(node, m, m.author + "  " + m.shown_body + "  " + jump, active,
         () => seek(row.key), m.mine ? "left" : "right");
       if (m.req_id != null && !m.placed) node.firstChild.setAttribute("aria-description", w.sending);
       return node;
@@ -898,7 +866,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const previous = main.rows.at(-1);
       const prev = previous?.message;
       const continued = !time && prev && !event(prev) && !event(m) && m.agent === prev.agent &&
-        !!m.alone === !!prev.alone && m.mine === prev.mine && m.author === prev.author && ms - Number(prev.sent_at_ms) < 300000;
+        m.mine === prev.mine && m.author === prev.author && ms - Number(prev.sent_at_ms) < 300000;
       main.push(keyOf(m), m, time, continued);
       const row = main.rows.at(-1);
       row.remark = spoken(m) ? row.key : previous?.remark;
@@ -906,12 +874,10 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
 
     // Positions and the input cursor count every row, including suppressed
     // ones. Everything downstream (including folding) uses visible rows only.
-    let consumed = 0, revision, newest, through, tail;
+    let consumed = 0, revision, newest;
     function project(nextWide) {
-      const { messages, unsent = [], status } = state;
+      const { messages, unsent = [] } = state;
       const collapse = !!state.folded;
-      const boundary = status ? BigInt(status.up_to) : undefined;
-      const reveal = status && ((collapse && folded === false) || (!main.reading && !main.index.has("summary")));
       // A replacement can share both the array and a frame with an append.
       const snapshot = messages !== source;
       const reset = snapshot || state.revision !== revision || messages.length < consumed;
@@ -923,20 +889,12 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         lane.index = new Map();
       }
       let from = received.length;
-      // As the report catches up, only the replies after its old position
-      // can change. A folded report with no boundary goes at the end.
-      const forward = through && status && (boundary === 0n || boundary > through);
-      if (reset || folded !== collapse || (boundary !== through && !forward)) {
+      if (reset || folded !== collapse) {
         rebuild(main);
         from = sent = last = told = 0;
         hasAI = joined = false;
-        tail = newest = null;
-      } else if (forward && tail) {
-        ({ from, sent, last, told } = tail);
-        if (main.reading) previous.push([main, main.rows.slice(sent), sent]);
-        tail = newest = null;
+        newest = null;
       }
-      through = boundary;
       // Like the center, the right side has a temporary tail. Replace it
       // before appending confirmed remarks, without revisiting the history.
       sides[1]?.lane.truncate(rightSent);
@@ -970,33 +928,14 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       source = messages;
       revision = state.revision;
       main.truncate(sent);
-      // A snapshot can precede its history. Until we actually pass its
-      // boundary, place it at the end of the received rows, before drafts.
-      if (tail) main.rows[tail.sent].message.summary = status;
-      const addSummary = () => {
-        main.push("summary", { summary: status });
-        main.rows.at(-1).remark = main.rows.at(-2)?.remark;
-      };
-      // Keep the final reply in each run the snapshot doesn't cover.
+      // Keep the final reply in each run when folded.
       for (let i = from; i < received.length; i++) {
         const m = received[i];
-        // A folded report covers what the AI read. In the full transcript
-        // keep its question last until my first reply, including on reload.
-        if (status && !tail && (folded ? boundary !== 0n : m.mine && spoken(m)) && BigInt(m.seq) > boundary) {
-          tail = { from: i, sent: main.rows.length, last, told };
-          addSummary();
-        }
         if (event(m)) {
           if (m.note?.t === "PersonIn") joined = true;
           if (folded && (m.note?.t === "AiIn" || m.note?.t === "AiLeft")) continue;
         } else if (m.agent) {
           hasAI = true;
-          if (m.alone) {
-            newest = null;
-            append(m);
-            continue;
-          }
-          if (folded && status && !tail) continue;
           if (folded && newest) {
             const notices = main.rows.slice(newest.index + 1);
             main.truncate(newest.index);
@@ -1009,7 +948,6 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         append(m);
       }
       sent = main.rows.length;
-      if (status && !tail) addSummary();
       const right = sides[1]?.lane;
       rightSent = right?.rows.length ?? 0;
       // Render its marker and time in the same place as on delivery. A
@@ -1031,12 +969,6 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         main.push("working:" + link.link_id, { working: true, link, author });
       }
       for (const [lane, rows, start] of previous) lane.restore(rows, start);
-      // Start a long report with its first question. Later updates should
-      // respect the reader's scroll position just like ordinary replies.
-      if (reveal) {
-        main.spring = null;
-        main.reading = { key: "summary", i: main.index.get("summary"), offset: 0 };
-      }
       if (picked && !main.index.has(picked)) {
         picked = null;
         cancelSeek();
@@ -1078,16 +1010,13 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       if (split) main.firstY = null;
       // On phones let the notice and replies fill the space the copy
       // receipt and keyboard leave. Desktop keeps the first line still.
-      const opening = joined ? phone && main.firstY != null : state.inviting && !hasAI && !state.status;
+      const opening = joined ? phone && main.firstY != null : state.inviting && !hasAI;
       main.paint({ target, clear: phone ? 16 : 28, opening });
       arrivals.clear();
       if (main.spring) schedule();
       target = null;
       alignLinks(true);
-      // Leave the last report clear while reading it. A later reply (or
-      // an unread part of either side) still offers the jump to the end.
-      const readingLast = main.reading?.key === "summary" && main.rows.at(-1)?.key === "summary";
-      back.hidden = (readingLast || !main.away) && !(split && sides.some(s => s.lane.away));
+      back.hidden = !main.away && !(split && sides.some(s => s.lane.away));
       if (dialog?.open) both.paint();
     }
 
