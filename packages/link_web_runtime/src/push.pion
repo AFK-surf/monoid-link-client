@@ -1,0 +1,188 @@
+// Push subscription registration and cleanup for native phone/desktop apps (`PUT` / `DELETE /api/v1/me/push-subscriptions/{device_id}`).
+//
+// Push tokens stay in memory only, are never persisted into encrypted chat state or own_state, and are never logged.
+
+import "json"
+
+fn valid_push_platform(platform : String) -> Bool {
+  platform == "native_android" || platform == "native_ios" || platform == "native_macos" || platform == "native_linux" || platform == "native_windows"
+}
+
+fn valid_push_token(token : String) -> Bool {
+  let bytes = token.to_bytes()
+  let n = bytes.length()
+  if n < 1 || n > 4096 { return false }
+  for i in 0..<n {
+    let b = bytes[i].to_int()
+    if b < 0x21 || b > 0x7e { return false }
+  }
+  true
+}
+
+/// Sets this device's OS push address (`platform`, `token`), or clears it when `token` is empty.
+/// Returns `false` and leaves state unchanged (without logging the token) if a non-empty input is invalid.
+pub fn WebPage::set_push_address(self : WebPage, platform : String, token : String) -> Bool {
+  self.enters()
+  if token == "" {
+    self.push_platform = ""
+    self.push_token = ""
+    for r in self.selves {
+      r.push_retry_due = false
+      clear_push_refused(r)
+      push_go(r)
+    }
+    self.entered = false
+    return true
+  }
+  if !valid_push_platform(platform) || !valid_push_token(token) {
+    self.entered = false
+    return false
+  }
+  let changed = self.push_platform != platform || self.push_token != token
+  self.push_platform = platform
+  self.push_token = token
+  for r in self.selves {
+    if changed {
+      clear_push_refused(r)
+      r.push_retry_due = false
+    }
+    push_go(r)
+  }
+  self.entered = false
+  true
+}
+
+fn clear_push_sent(r : WebRuntime) -> Unit {
+  r.push_sent_user = ""
+  r.push_sent_device = ""
+  r.push_sent_platform = ""
+  r.push_sent_token = ""
+}
+
+fn clear_push_refused(r : WebRuntime) -> Unit {
+  r.push_refused_user = ""
+  r.push_refused_device = ""
+  r.push_refused_platform = ""
+  r.push_refused_token = ""
+}
+
+fn clear_push_runtime(r : WebRuntime) -> Unit {
+  clear_push_sent(r)
+  clear_push_refused(r)
+  r.push_in_flight = false
+  r.push_retry_due = false
+}
+
+fn push_needs_retry(r : WebRuntime) -> Bool {
+  r.push_retry_due && !r.push_in_flight && r.ws_authed && r.state.session_token != "" && r.state.device_id != "" && !r.page.active_clear_in_flight
+}
+
+fn arm_push_retry(r : WebRuntime) -> Unit {
+  r.push_retry_due = true
+  if r.ws_open && r.ws_authed && !r.ws_ping_awaiting_pong {
+    arm_next_ping(r, next_ping_ms(r))
+  }
+}
+
+/// Converges the server's push subscription for `r` toward `(r.page.push_platform, r.page.push_token)`.
+fn push_go(r : WebRuntime) -> Unit {
+  if r.push_in_flight || r.page.tab_locked || r.page.store_corrupt || r.page.active_clear_in_flight { return () }
+  if !r.ws_authed || r.state.session_token == "" || r.state.user_id == "" || r.state.device_id == "" || r.state.removed_by is Some(_) { return () }
+  let (uid, dev, plat, tok) = (r.state.user_id, r.state.device_id, r.page.push_platform, r.page.push_token)
+  if tok != "" {
+    if r.push_sent_user == uid && r.push_sent_device == dev && r.push_sent_platform == plat && r.push_sent_token == tok {
+      r.push_retry_due = false
+      return ()
+    }
+    if r.push_refused_user == uid && r.push_refused_device == dev && r.push_refused_platform == plat && r.push_refused_token == tok {
+      r.push_retry_due = false
+      return ()
+    }
+    let gen = r.state_gen
+    r.push_in_flight = true
+    r.push_retry_due = false
+    let body_str = json::stringify(json::Json::obj([
+      ("platform", json::Json::str(plat)),
+      ("token", json::Json::str(tok)),
+    ])).unwrap_or("{}")
+    api_request(r, "PUT", "/api/v1/me/push-subscriptions/" + dev, body_str, true, true, fn(st : Int, body : String) -> Unit {
+      if gen != r.state_gen { return () }
+      r.push_in_flight = false
+      if parse_http_status_ok(st) {
+        r.push_sent_user = uid
+        r.push_sent_device = dev
+        r.push_sent_platform = plat
+        r.push_sent_token = tok
+        clear_push_refused(r)
+        r.push_retry_due = false
+        if r.page.push_platform != plat || r.page.push_token != tok || r.state.user_id != uid || r.state.device_id != dev {
+          push_go(r)
+        }
+      } else if st == 400 || st == 403 || st == 404 {
+        r.push_refused_user = uid
+        r.push_refused_device = dev
+        r.push_refused_platform = plat
+        r.push_refused_token = tok
+        r.push_retry_due = false
+        r.page.log("monoid.link push subscription: HTTP " + st.to_string() + " " + parse_error_code(body))
+        if r.page.push_platform != plat || r.page.push_token != tok || r.state.user_id != uid || r.state.device_id != dev {
+          push_go(r)
+        }
+      } else if st == 401 {
+        clear_push_sent(r)
+        r.push_retry_due = false
+        r.page.log("monoid.link push subscription: HTTP 401 " + parse_error_code(body))
+      } else {
+        r.page.log("monoid.link push subscription: HTTP " + st.to_string() + " " + parse_error_code(body))
+        if r.page.push_platform != plat || r.page.push_token != tok || r.state.user_id != uid || r.state.device_id != dev {
+          push_go(r)
+        } else {
+          arm_push_retry(r)
+        }
+      }
+    })
+    return ()
+  }
+  // Token cleared: remove any subscription registered for this (user_id, device_id).
+  if r.push_sent_token == "" {
+    r.push_retry_due = false
+    return ()
+  }
+  if r.push_sent_user != uid || r.push_sent_device != dev {
+    clear_push_sent(r)
+    r.push_retry_due = false
+    return ()
+  }
+  let gen = r.state_gen
+  r.push_in_flight = true
+  r.push_retry_due = false
+  api_request(r, "DELETE", "/api/v1/me/push-subscriptions/" + dev, "", true, true, fn(st : Int, body : String) -> Unit {
+    if gen != r.state_gen { return () }
+    r.push_in_flight = false
+    if parse_http_status_ok(st) || st == 401 || st == 404 {
+      clear_push_sent(r)
+      r.push_retry_due = false
+      if r.page.push_token != "" { push_go(r) }
+    } else {
+      r.page.log("monoid.link push subscription delete: HTTP " + st.to_string() + " " + parse_error_code(body))
+      if r.page.push_token != "" {
+        push_go(r)
+      } else {
+        arm_push_retry(r)
+      }
+    }
+  })
+}
+
+/// Best-effort server-side unsubscribe before signing out the last device of `r`.
+fn drop_push_on_sign_out(r : WebRuntime, then : () -> Unit) -> Unit {
+  if r.state.device_id != "" && (r.push_sent_device != "" || r.page.push_token != "") {
+    let gen = r.state_gen
+    api_request(r, "DELETE", "/api/v1/me/push-subscriptions/" + r.state.device_id, "", true, true, fn(_st : Int, _b : String) -> Unit {
+      if gen == r.state_gen { clear_push_sent(r) }
+      then()
+    })
+  } else {
+    then()
+  }
+}

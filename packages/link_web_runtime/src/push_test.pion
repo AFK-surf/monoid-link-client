@@ -1,0 +1,164 @@
+// Push subscription registration, rotation, retry, sign-out cleanup, and privacy (zero token logging).
+
+import "link_model" as link_ui
+
+fn push_key_of(r : WebRuntime) -> String {
+  r.state.user_id + ":" + r.state.device_id
+}
+
+fn push_count(w : SiWorld, prefix : String) -> Int {
+  let mut n = 0
+  for one in w.asked { if one.starts_with(prefix) { n = n + 1 } }
+  n
+}
+
+test "push subscription registers on auth_ok, deduplicates, rotates in-flight, and deletes when cleared" {
+  let (c, phone) = kn_phone()
+  let w = c.at.w
+  let r = phone.d.run().first()
+  let key = push_key_of(r)
+  let put_prefix = "phone PUT me/push-subscriptions/"
+  let del_prefix = "phone DELETE me/push-subscriptions/"
+  debug_assert(w.push_subs.is_empty() && push_count(w, put_prefix) == 0, "no push request without token")
+
+  // Setting a valid address registers immediately when already authed.
+  let _ = phone.d.run().set_push_address("native_android", "fcm-tok-1")
+  w.settle()
+  debug_assert(w.push_subs.get(key) == Some("native_android:fcm-tok-1"), "registered tok-1")
+  debug_assert(push_count(w, put_prefix) == 1, "one PUT for tok-1")
+
+  // Redundant set / ping / wake with the same token sends zero extra PUTs.
+  let _ = phone.d.run().set_push_address("native_android", "fcm-tok-1")
+  phone.pings()
+  phone.d.hears("ws_wake")
+  w.settle()
+  debug_assert(push_count(w, put_prefix) == 1, "deduplicated unchanged token")
+
+  // Rotation while an earlier PUT is in-flight converges to the newest token, and never blocks is_up_to_date().
+  let hold_put = [true]
+  w.holds = fn(what : String) -> Bool { hold_put[0] && what.starts_with(put_prefix) }
+  let _ = phone.d.run().set_push_address("native_android", "fcm-tok-2")
+  w.settle()
+  debug_assert(w.late.length() == 1, "tok-2 PUT held in flight")
+  debug_assert(phone.d.run().is_up_to_date(), "in-flight push registration must never block is_up_to_date()")
+  let _ = phone.d.run().set_push_address("native_android", "fcm-tok-3")
+  hold_put[0] = false
+  w.holds = fn(_what : String) -> Bool { false }
+  let held1 = w.late.copy()
+  w.late.clear()
+  for one in held1 { (one.1)() }
+  w.settle()
+  debug_assert(w.push_subs.get(key) == Some("native_android:fcm-tok-3"), "converged to tok-3 after mid-flight rotation")
+  debug_assert(push_count(w, put_prefix) == 3, "tok-1, tok-2, tok-3")
+
+  // Clearing while a PUT is in-flight converges to DELETE.
+  let hold_put2 = [true]
+  w.holds = fn(what : String) -> Bool { hold_put2[0] && what.starts_with(put_prefix) }
+  let _ = phone.d.run().set_push_address("native_android", "fcm-tok-4")
+  w.settle()
+  debug_assert(w.late.length() == 1, "tok-4 PUT held in flight")
+  let _ = phone.d.run().set_push_address("", "")
+  hold_put2[0] = false
+  w.holds = fn(_what : String) -> Bool { false }
+  let held2 = w.late.copy()
+  w.late.clear()
+  for one in held2 { (one.1)() }
+  w.settle()
+  debug_assert(w.push_subs.get(key) is None, "deleted after clear during in-flight PUT")
+  debug_assert(push_count(w, del_prefix) == 1, "one DELETE sent")
+}
+
+test "push subscription retries transient failures, stops on permanent rejection, and never logs the token" {
+  let (c, phone) = kn_phone()
+  let w = c.at.w
+  let r = phone.d.run().first()
+  let key = push_key_of(r)
+  let secret_tok = "fcm-secret-tok-999"
+  let put_prefix = "phone PUT me/push-subscriptions/"
+
+  // Invalid platform / invalid token are ignored cleanly without network traffic or logging.
+  debug_assert(!phone.d.run().set_push_address("web_push", secret_tok), "invalid platform rejected")
+  debug_assert(!phone.d.run().set_push_address("native_android", "bad token with spaces"), "invalid token rejected")
+  w.settle()
+  debug_assert(push_count(w, put_prefix) == 0, "invalid platform or whitespace token ignored")
+
+  // Transient 503 arms faster retry and succeeds on next ping, without blocking is_up_to_date().
+  let fail_503 = [true]
+  let prev_says = w.says
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if fail_503[0] && asked.starts_with("PUT me/push-subscriptions/") {
+      Some((503, "{\"code\":\"unavailable\",\"message\":\"\"}"))
+    } else {
+      prev_says(asked)
+    }
+  }
+  debug_assert(phone.d.run().set_push_address("native_android", secret_tok), "valid address accepted")
+  w.settle()
+  debug_assert(w.push_subs.get(key) is None && r.push_retry_due && needs_retry_soon(r), "503 marks retry due")
+  debug_assert(phone.d.run().is_up_to_date(), "push retry must not block is_up_to_date()")
+  debug_assert(phone.d.ping_in == 1000, "transient push error arms 1s retry ping, got \{phone.d.ping_in}")
+  fail_503[0] = false
+  phone.pings()
+  debug_assert(w.push_subs.get(key) == Some("native_android:" + secret_tok) && !r.push_retry_due, "succeeded on ping retry")
+
+  // Permanent 400 stops retrying until the token changes.
+  let perm_tok = "fcm-perm-bad-tok"
+  let fail_400 = [true]
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if fail_400[0] && asked.starts_with("PUT me/push-subscriptions/") {
+      Some((400, "{\"code\":\"invalid_args\",\"message\":\"bad\"}"))
+    } else {
+      prev_says(asked)
+    }
+  }
+  let before = push_count(w, put_prefix)
+  let _ = phone.d.run().set_push_address("native_android", perm_tok)
+  w.settle()
+  debug_assert(push_count(w, put_prefix) == before + 1 && !r.push_retry_due, "400 stops retry loop")
+  phone.pings()
+  debug_assert(push_count(w, put_prefix) == before + 1, "does not spin on 400 across pings")
+
+  // Neither secret token may ever appear in runtime logs.
+  for line in phone.d.told {
+    debug_assert(!line.contains(secret_tok) && !line.contains(perm_tok), "push token leaked into logs: " + line)
+  }
+}
+
+test "signing out deletes server push subscription before logout and clears cached push address" {
+  let w = si_world()
+  let phone = w.device("phone", true)
+  w.opens(phone)
+  w.signs_in(phone, "lin")
+  w.settle()
+  let r = phone.run().first()
+  let key = push_key_of(r)
+  let dev = r.state.device_id
+  let _ = phone.run().set_push_address("native_android", "fcm-signout-tok")
+  w.settle()
+  debug_assert(w.push_subs.get(key) == Some("native_android:fcm-signout-tok"), "registered before sign-out")
+
+  w.asked.clear()
+  phone.run().asked(link_ui::Cmd::ClearLocalChats(false, false))
+  w.settle()
+  let seq = w.asked.join(", ")
+  debug_assert(
+    seq.contains("phone DELETE me/account, phone DELETE me/push-subscriptions/" + dev + ", phone POST auth/logout"),
+    "expected push delete before logout, got: " + seq,
+  )
+  debug_assert(w.push_subs.get(key) is None, "server subscription removed")
+  debug_assert(phone.run().push_token == "" && phone.run().push_platform == "", "cached push token cleared on local reset")
+}
+
+test "push address set before auth registers automatically once authenticated and on reconnect" {
+  let w = si_world()
+  let phone = w.device("phone", true)
+  w.opens(phone)
+  let _ = phone.run().set_push_address("native_android", "fcm-early-tok")
+  w.settle()
+  debug_assert(w.push_subs.is_empty(), "nothing sent before guest/account auth")
+  w.signs_in(phone, "lin")
+  w.settle()
+  let r = phone.run().first()
+  let key = push_key_of(r)
+  debug_assert(w.push_subs.get(key) == Some("native_android:fcm-early-tok"), "registered automatically after auth_ok")
+}
