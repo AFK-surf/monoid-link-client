@@ -7,9 +7,21 @@ import "link_core"
 import "link_model" as model
 import "ui"
 
+/// Local to one request. The file worker rechecks both identities and
+/// the original text before it writes. Neither identity leaves this device.
+pub struct ComputerPreview {
+  pub folder_id : String
+  pub file_id : String
+  pub before : String
+  pub after : String
+  pub line : Int
+}
+
 pub enum ComputerFileCmd {
   Read(Int, String, String, model::ComputerPermit)
   Save(Int, String, String, String, model::ComputerPermit)
+  Inspect(Int, String, String, String, link_core::ComputerFile, model::ComputerPermit, model::ComputerPermit)
+  Apply(Int, String, String, link_core::ComputerFile, ComputerPreview, model::ComputerPermit, model::ComputerPermit)
   /// The request permit is used once. The connection permit is shared
   /// with the visible terminal until the owner closes it or access ends.
   Terminal(Int, String, link_core::ComputerTerminal, model::ComputerPermit, model::ComputerPermit)
@@ -17,17 +29,37 @@ pub enum ComputerFileCmd {
   TerminalInterrupt(Int)
 }
 
+/// Only for the local owner. An inspection is not permission to tell an
+/// agent which files exist or what was in them.
+#derive(Eq)
+pub enum ComputerFileProblem {
+  Missing
+  Exists
+  TooLarge
+  NotText
+  ReadOnly
+  NoUniqueMatch
+  Changed
+  CannotOpen
+}
+
 /// A read returns the exact bytes for review. Neither operation echoes a path.
 pub enum ComputerFileEv {
   Read(Int, String, ImmBytes)
   Saved(Int, String)
+  Inspected(Int, String, ComputerPreview)
+  /// The last argument is the local backup name, if any.
+  Applied(Int, String, String)
+  Unverified(Int, String, String)
+  /// The worker knows this request did not change the file.
+  FileProblem(Int, String, ComputerFileProblem)
   /// The one reply to the approved request. The flags mean ended and truncated.
   Terminal(Int, String, String, Bool, Bool)
   /// Display only. This event must never be forwarded to the chat worker.
   TerminalView(Int, String, Bool, Bool)
   /// No target file was published. The person can choose a new location.
   NotSaved(Int, String)
-  /// For a write the outcome may be unknown. Do not repeat it.
+  /// A legacy save may be uncertain. Apply has a distinct Unverified event.
   Failed(Int, String)
 }
 
@@ -44,6 +76,13 @@ fn computer_leaf(path : String) -> String {
 fn Computer::decide(self : Computer, gen : Int, id : String, what : ComputerReview, yes : Bool) -> Unit {
   guard self.pending(gen, id, .Review(what)) is Some((s, r)) else { return () }
   if !yes { self.finish(s, r, .Declined); return () }
+  if r.action is .File(_) {
+    if what == .Action { self.choose_folder(s, r) }
+    else if what == .Preview && r.inspected is Some(_) && r.permit is Some(permit) {
+      self.begin(s, r, permit)
+    }
+    return ()
+  }
   if what == .Preview {
     if r.action is .ReadText && link_core::valid_computer_text(r.preview) {
       self.finish(s, r, .Text(r.preview))
@@ -51,7 +90,7 @@ fn Computer::decide(self : Computer, gen : Int, id : String, what : ComputerRevi
     return ()
   }
   match r.action {
-    .Terminal(_) => ()
+    .Terminal(_) | .File(_) | .Program(_, _) => ()
     .CopyText(_) => self.allow(s, r, "")
     .ReadText => {
       self.advance(s, ComputerRequest::{ ..r, step: .Choosing(0) })
@@ -134,7 +173,10 @@ fn Computer::dispatch(self : Computer, gen : Int, id : String, operation : Strin
 
 fn Computer::execute(self : Computer, gen : Int, id : String, action : link_core::ComputerAction, path : String, permit : model::ComputerPermit) -> Unit {
   match action {
+    .Program(_, line) => self.send_terminal(gen, id, .Line(line), permit)
+    .Terminal(.Line(_)) => self.stop(reason=.Failed)
     .Terminal(input) => self.send_terminal(gen, id, input, permit)
+    .File(_) => self.execute_file(gen, id)
     .CopyText(text) => ui::clipboard_set_then(text, fn(ok : Bool) {
       guard self.pending(gen, id, .Working) is Some((s, r)) else { return () }
       if ok {
@@ -157,9 +199,11 @@ fn Computer::writing(self : Computer, gen : Int, operation : String) -> Option[(
 
 /// Publication might have won the race with revocation. Say only that
 /// there is a local file, once, in the original account and chat.
-fn Computer::saved_after_stop(self : Computer, gen : Int, operation : String) -> Unit {
+fn Computer::saved_after_stop(self : Computer, gen : Int, operation : ComputerWrite, verified~ : Bool = true) -> Unit {
   guard self.last_write.v is Some((g, op, room, account)) && g == gen && op == operation else { return () }
   self.last_write.v = None
+  // For an uncertain result keep the stop notice asking for a local check.
+  if !verified { return () }
   let cur = self.flow.page.told.v
   if self.root.alive() && self.session.untracked() is None && (self.room)() == room &&
      cur.onboarding.account_signed_in && (cur.onboarding.account_email, cur.onboarding.root_id_short) == account {
@@ -169,6 +213,14 @@ fn Computer::saved_after_stop(self : Computer, gen : Int, operation : String) ->
 
 fn Computer::file_event(self : Computer, ev : ComputerFileEv) -> Unit {
   match ev {
+    .Inspected(gen, id, preview) => self.inspected(gen, id, preview)
+    .Applied(gen, id, backup) => self.applied(gen, id, backup, true)
+    .Unverified(gen, id, backup) => self.applied(gen, id, backup, false)
+    .FileProblem(gen, id, why) => {
+      if self.pending(gen, id, .Working) is Some((s, r)) && r.action is .File(_) {
+        self.finish(s, r, .Failed, problem=why)
+      }
+    }
     .Terminal(gen, id, screen, ended, cut) => self.terminal_screen(gen, Some(id), screen, ended, cut)
     .TerminalView(gen, screen, ended, cut) => self.terminal_screen(gen, None, screen, ended, cut)
     .Read(gen, id, data) => {
@@ -187,13 +239,16 @@ fn Computer::file_event(self : Computer, ev : ComputerFileEv) -> Unit {
     .Saved(gen, op) => {
       if self.writing(gen, op) is Some((s, r)) && r.action is .SaveText(_, text) {
         self.finish(ComputerSession::{ ..s, saved: Some((r.path, text)) }, r, .Saved)
-      } else { self.saved_after_stop(gen, op) }
+      } else { self.saved_after_stop(gen, .Save(op)) }
     }
     .NotSaved(gen, op) => {
       if self.writing(gen, op) is Some((s, r)) { self.reselect(s, r) }
     }
     .Failed(gen, op) => {
-      if self.pending(gen, op, .Working) is Some((s, r)) && s.terminal is Some(t) && r.action is .Terminal(_) {
+      if self.pending(gen, op, .Working) is Some((s, r)) && r.action is .File(_) {
+        self.finish(s, r, .Failed)
+      } else if self.pending(gen, op, .Working) is Some((s, r)) && s.terminal is Some(t) &&
+        (r.action is .Terminal(_) || r.action is .Program(_, _)) {
         self.terminal_failed(s, t, r)
       } else if self.writing(gen, op) is Some((s, r)) { self.fail(s, r, computer_save_unknown()) }
       else if self.pending(gen, op, .Working) is Some((s, r)) && r.action is .ReadText {

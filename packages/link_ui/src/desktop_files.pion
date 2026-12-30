@@ -1,0 +1,169 @@
+// The selected directory belongs to this connection. The worker receives
+// only paths chosen here and verifies the directory again at each use.
+import "hostapi"
+import "link_core"
+import "ui"
+
+fn desktop_file_name(file : link_core::ComputerFile) -> String {
+  match file {
+    .List => ""
+    .Read(name) | .Create(name, _) | .Append(name, _) | .Replace(name, _, _) => name
+  }
+}
+
+fn desktop_file_kind(file : link_core::ComputerFile) -> link_core::ComputerFile {
+  match file {
+    .List => .List
+    .Read(_) => .Read("")
+    .Create(_, _) => .Create("", "")
+    .Append(_, _) => .Append("", "")
+    .Replace(_, _, _) => .Replace("", "", "")
+  }
+}
+
+fn desktop_sends(file : link_core::ComputerFile) -> Bool {
+  file is .Read(_) || file is .List
+}
+
+// The chooser supplies native paths. Do not turn a name or URI into a path.
+fn desktop_absolute(path : String, windows : Bool) -> Bool {
+  if path.contains("\u{0000}") { return false }
+  if !windows { return path.starts_with("/") }
+  if path.length() < 3 { return false }
+  let drive = path.code_unit_at(0).to_int()
+  ((drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)) &&
+    path.code_unit_at(1).to_int() == 58 &&
+    (path.code_unit_at(2).to_int() == 92 || path.code_unit_at(2).to_int() == 47)
+}
+
+fn Computer::choose_folder(self : Computer, s : ComputerSession, r : ComputerRequest) -> Unit {
+  guard s.terminal is Some(t) && t.folder is None else { return () }
+  let gen = s.generation
+  let id = r.id
+  self.advance(s, ComputerRequest::{ ..r, step: .Choosing(0) })
+  if ui::pick(hostapi::PickKind::Folder, by_path=true, on_got=fn(all) { self.folder_picked(gen, id, all) }) is None &&
+    self.pending(gen, id, .Choosing(0)) is Some((current, req)) {
+    self.finish(current, req, .Failed)
+  }
+}
+
+fn Computer::folder_picked(self : Computer, gen : Int, id : String, all : Array[hostapi::Picked]) -> Unit {
+  for file in all { if file.held > 0 { ui::picked_release(file.held) } }
+  guard self.pending(gen, id, .Choosing(0)) is Some((s, r)) && r.action is .File(_) &&
+    s.terminal is Some(t) && t.folder is None else { return () }
+  if all.is_empty() { self.finish(s, r, .Declined); return () }
+  if all.length() != 1 || all[0].size != 0.0 || all[0].bytes.length() != 0 ||
+    !desktop_absolute(all[0].src, ui::platform() == 3) {
+    self.finish(s, r, .Failed)
+    return ()
+  }
+  self.check_folder(s, t, r, all[0].src)
+}
+
+fn Computer::check_folder(self : Computer, s : ComputerSession, t : TerminalSession, r : ComputerRequest, path : String) -> Unit {
+  let folder = if t.folder is None { Some((path, "")) } else { t.folder }
+  let automatic = if t.continuous is Some(_) { Some(r.id) } else { None }
+  let next = TerminalSession::{ ..t, folder, automatic }
+  self.allow(ComputerSession::{ ..s, terminal: Some(next) }, r, path)
+}
+
+// Both phases go through begin/dispatch, including automatic sends. A
+// membership refresh, cancellation, expiry or switch can intervene between
+// the local read and any release of content or publication of a write.
+fn Computer::execute_file(self : Computer, gen : Int, id : String) -> Unit {
+  guard self.pending(gen, id, .Working) is Some((s, r)) && r.action is .File(file) &&
+    r.permit is Some(one) && s.terminal is Some(t) && t.life is Some(life) &&
+    t.folder is Some((path, identity)) && path == r.path else { return () }
+  if t.automatic == Some(id) && t.continuous is None { self.finish(s, r, .Declined); return () }
+  if r.inspected is Some(preview) {
+    if identity == "" || preview.folder_id != identity { self.finish(s, r, .Failed); return () }
+    if desktop_sends(file) {
+      self.finish(s, r, .Text(preview.before))
+    } else if !self.files.send(.Apply(gen, id, path, file, preview, one, life)) { self.finish(s, r, .Failed) }
+  } else if !self.files.send(.Inspect(gen, id, path, identity, file, one, life)) { self.finish(s, r, .Failed) }
+}
+
+fn desktop_matches(file : link_core::ComputerFile, p : ComputerPreview) -> Bool {
+  if p.folder_id == "" || !computer_reviewable(p.before) || !computer_reviewable(p.after) { return false }
+  match file {
+    .List | .Read(_) => p.line == 0 && (p.file_id == "") == (file is .List) && p.before == p.after &&
+      link_core::valid_computer_file(file) && link_core::computer_reply_matches(.File(file), .Text(p.before))
+    .Create(_, _) | .Append(_, _) | .Replace(_, _, _) =>
+      (p.file_id == "") == (file is .Create(_, _)) &&
+      link_core::computer_file_change(file, p.before) == Ok((p.after, p.line))
+  }
+}
+
+fn Computer::inspected(self : Computer, gen : Int, id : String, p : ComputerPreview) -> Unit {
+  guard self.pending(gen, id, .Working) is Some((s, r)) && r.action is .File(file) &&
+    r.inspected is None && r.permit is Some(one) && s.terminal is Some(t) &&
+    t.folder is Some((path, identity)) && path == r.path else { return () }
+  if (identity != "" && identity != p.folder_id) || !desktop_matches(file, p) {
+    self.finish(s, r, .Failed)
+    return ()
+  }
+  let next = TerminalSession::{ ..t, folder: Some((path, p.folder_id)) }
+  let session = ComputerSession::{ ..s, terminal: Some(next) }
+  let req = ComputerRequest::{ ..r, inspected: Some(p), step: .Review(.Preview) }
+  if t.continuous is Some(_) && t.automatic == Some(id) { self.begin(session, req, one) }
+  else { self.advance(session, req) }
+}
+
+fn Computer::applied(self : Computer, gen : Int, id : String, backup : String, verified : Bool) -> Unit {
+  guard self.pending(gen, id, .Working) is Some((s, r)) && r.action is .File(file) &&
+    r.inspected is Some(_) && !desktop_sends(file) else {
+    self.saved_after_stop(gen, .Apply(id), verified~)
+    return ()
+  }
+  self.finish(s, r, if verified { .Saved } else { .Unverified }, backup~)
+}
+
+// The preview has already passed desktop_matches. Keep only the lines
+// shown at approval, distinguishing an empty line from an empty file.
+#derive(Eq)
+enum DesktopEdit {
+  Created(String)
+  Changed(String, String, Bool, Bool)
+}
+
+fn desktop_edit(file : link_core::ComputerFile, p : ComputerPreview) -> Option[DesktopEdit] {
+  match file {
+    .Read(_) | .List => None
+    .Create(_, _) => Some(.Created(p.after))
+    .Append(_, _) | .Replace(_, _, _) => {
+      let (before, after) = desktop_change(file, p)
+      Some(.Changed(before, after, p.before == "", p.after == ""))
+    }
+  }
+}
+
+// One connection-local receipt. No preview, path or worker identifiers.
+// Neither the edit nor the backup name belongs in a notification or reply.
+#derive(Eq)
+struct DesktopFileResult {
+  name : String
+  line : Int
+  backup : String
+  receipt : ComputerReceipt
+  edit : Option[DesktopEdit]
+}
+
+#derive(Eq)
+enum DesktopFileNotice {
+  Writing(String, Bool)
+  Result(DesktopFileResult, Bool)
+}
+
+fn desktop_file_result(file : link_core::ComputerFile, inspected : Option[ComputerPreview],
+  receipt : ComputerReceipt, backup : String) -> DesktopFileResult {
+  let leaf = desktop_file_name(file)
+  let name = if link_core::valid_computer_name(leaf) { leaf } else { "" }
+  let line = match inspected {
+    Some(p) if file is .Append(_, _) || file is .Replace(_, _, _) => p.line
+    _ => 0
+  }
+  let original = if backup != "." && backup != ".." && !backup.contains("/") && !backup.contains("\\") &&
+    !backup.contains(":") && !backup.contains("\n") && !backup.contains("\t") && computer_reviewable(backup) { backup } else { "" }
+  let edit = if receipt == .Saved && inspected is Some(p) { desktop_edit(file, p) } else { None }
+  DesktopFileResult::{ name, line, backup: original, receipt, edit }
+}
