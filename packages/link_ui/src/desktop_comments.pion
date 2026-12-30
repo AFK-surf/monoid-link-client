@@ -27,6 +27,8 @@ fn desk_inset(w : Double) -> Double {
 
 struct DesktopComments {
   links : DesktopConnectors
+  left : signals::Signal[Option[BackToLatest]]
+  right : signals::Signal[Option[BackToLatest]]
   flow : LinkFlow
   items : signals::KeyedList[Int64, model::ChatMessage]
   /// What stands under those of mine that are not surely sent.
@@ -121,7 +123,7 @@ fn desktop_comments(parent : view::View, page : Page, id : () -> String, entry :
     if folded.untracked() { flow.fold(signals::untracked(id), folded) }
     entry.seek_message(key)
   }
-  DesktopComments::{ links: DesktopConnectors::new(entry.scroll), flow, items, feet, mine, theirs, agents, activities, alone, picked: entry.picked, held: entry.held, over, chosen, related, expanded, spread, seek }
+  DesktopComments::{ links: DesktopConnectors::new(entry.scroll), left: signals::signal_ref(None), right: signals::signal_ref(None), flow, items, feet, mine, theirs, agents, activities, alone, picked: entry.picked, held: entry.held, over, chosen, related, expanded, spread, seek }
 }
 
 fn DesktopComments::relate(self : DesktopComments, row : view::View, key : Int64) -> Unit {
@@ -182,7 +184,7 @@ fn comment_press_in(v : view::View) -> Option[(Double, Double)] {
 /// An Invar pressable owns pointer-down, which would steal drags from
 /// words_picked. Leave the text to the selection and link handlers. Only
 /// act on a plain tap after the double-click interval has elapsed.
-fn desktop_comment_click(row : view::View, bubble : view::View, jump : () -> Unit) -> Unit {
+fn desktop_comment_click(row : view::View, bubble : view::View, jump : () -> Unit, tapped~ : () -> Unit = fn() { }) -> Unit {
   let _ = row.takes(fn(w, h, _) {
     if bubble.alive() && ui::pointing() is ui::Pointing::Mouse {
       let (x, y, _, _) = row.placed_window_now()
@@ -196,13 +198,14 @@ fn desktop_comment_click(row : view::View, bubble : view::View, jump : () -> Uni
     guard ui::pointing() is ui::Pointing::Mouse && bubble.pointer_within() && ui::picked_now() is None else { return }
     guard comment_press_in(bubble) is Some((x, y)) && bubble.finger_target_id(x, y) is None else { return }
     let press = bubble.window_downs()
+    tapped()
     let _ = ui::after(bubble, ui::double_click_ms, fn() {
       if press == bubble.window_downs() && ui::picked_now() is None { jump() }
     })
   }, at_start=false)
 }
 
-fn desktop_comment_link(parent : view::View, notes : DesktopComments, key : Int64, m : model::ChatMessage, combined : Bool, close : () -> Unit) -> Unit {
+fn desktop_comment_link(parent : view::View, notes : DesktopComments, key : Int64, m : model::ChatMessage, combined : Bool, close : () -> Unit, act : (Double) -> Unit, commit : () -> Unit) -> Unit {
   let mine = m.speaker_role == model::SpeakerRole::MyHuman
   let _ = parent.box(fn(row : view::View) {
     let chosen = fn() { (notes.chosen)(key) }
@@ -212,7 +215,7 @@ fn desktop_comment_link(parent : view::View, notes : DesktopComments, key : Int6
       .gap(view::Live::Is(desktop_tokens::sp_4))
     let jump = fn() { close(); (notes.seek)(key) }
     let _ = desktop_ui::pressable(row, label=fn() { desk_find(m) }, selected=chosen, feel=desktop_ui::PressFeel::Face, hit=44.0,
-      on_press=jump)
+      on_press=fn() { act(0.0); jump() })
     notes.relate(row, key)
     if combined {
       let _ = row.box(fn(name : view::View) {
@@ -229,7 +232,7 @@ fn desktop_comment_link(parent : view::View, notes : DesktopComments, key : Int6
     })
     if !combined {
       notes.links.watch(bubble, key, mine, true)
-      desktop_comment_click(row, bubble, jump)
+      desktop_comment_click(row, bubble, fn() { commit(); jump() }, tapped=fn() { act(bubble.cause_at() + ui::double_click_ms) })
     }
     let _ = desktop_glyph(row, if mine { invar_icons::chevron_left() } else { invar_icons::chevron_right() }, desktop_tokens::g_16, fn() {
       let t = desktop_tokens::theme(row)
@@ -248,18 +251,89 @@ fn desktop_comment_list(parent : view::View, notes : DesktopComments, mine : Opt
   let _ = parent.box(fn(list : view::View) {
     let _ = list.fill().fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(0.0)))
     let scroll = view::Scroll::new()
+    // Record clicks on this list directly. Clicking an open remark
+    // again leaves picked unchanged, just as cancelling a press would.
+    let acted = signals::ref_new((-1, 0.0))
+    let act = fn(until : Double) { acted.v = (list.window_downs(), until) }
+    let released = signals::ref_new(-1)
+    // A remark can arrive while we wait for a second click. Once a single
+    // text click is confirmed, clear only a placement that could still
+    // pull this row to the new end when the transcript opens.
+    let commit = fn() {
+      if released.v == list.window_downs() && !scroll.at_foot_now() && place.stands() && !scroll.in_hand() && scroll.glides_till() is None {
+        scroll.put(scroll.drawn_now())
+      }
+    }
+    // Pause only a list that was following its foot when pressed.
+    let paused : signals::Signal[Option[Double]] = signals::signal(None)
+    list.reacts(fn() { list.window_held() }, fn(down : Bool) {
+      if down {
+        paused.set(if comment_press_in(list) is Some(_) && scroll.at_foot_now() {
+          Some(scroll.drawn_now())
+        } else { None })
+        return
+      }
+      guard paused.untracked() is Some(y) else { return }
+      let press = list.window_downs()
+      // Read cancellation as window_held turns false. After a resize
+      // even a cancelled press can leave text selected.
+      let cancelled = list.window_called_off()
+      if scroll.at_foot_now() {
+        if !cancelled { released.v = press }
+        paused.set(None)
+        return
+      }
+      let still = fn() { !scroll.in_hand() && scroll.glides_till() is None && (scroll.drawn_now() - y).abs() < 0.5 }
+      // Clear the old placement before layout. The transcript can briefly
+      // reach its foot while opening the remark and pull this side with it.
+      if !cancelled && still() { scroll.put(scroll.drawn_now()) }
+      // A link or cancellation leaves us following the newest remarks.
+      // Let taps and text selection take effect before catching up.
+      let _ = list.after_layout(fn() {
+        if list.window_downs() != press { return }
+        paused.set(None)
+        if still() && (cancelled || (acted.v.0 != press && ui::picked_now() is None)) {
+          place.to_end(glide=false)
+        }
+      })
+    }, at_start=false)
+    let follows = fn() {
+      if paused.untracked() is Some(_) { return false }
+      if released.v != list.window_downs() { return true }
+      // After a text tap, keep the word under the pointer until the
+      // double-click interval ends, even if another remark arrives.
+      let (press, until) = acted.v
+      (press != released.v || list.logic_at() >= until) && ui::picked_now() is None
+    }
     let _ = list.scrolls_window(scroll, keys, fn(row : view::View, key : Int64) {
       let current = fn() { notes.items.get(key) }
       row.switch_by(fn() {
         match current() { Some(m) => Some(drawn_by(m)); None => None }
       }, fn(slot : view::View, _by : Option[model::ChatMessage]) {
         if signals::untracked(current) is Some(m) {
-          desktop_comment_link(slot, notes, key, m, mine is None, close)
+          desktop_comment_link(slot, notes, key, m, mine is None, close, act, commit)
         }
       }, contents=true)
-    }, est=72.0, gap=desktop_tokens::sp_8, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), bar_by_hand=true, at_once=true, place~, follows=fn() { true })
+    }, est=72.0, gap=desktop_tokens::sp_8, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), bar_by_hand=true, at_once=true, place~, follows~)
     place.to_end(glide=false)
-    if mine is Some(side) { notes.links.follow(list, scroll, place, side) }
+    if mine is Some(side) {
+      // A side can stay on an earlier remark while the transcript goes on.
+      // Let the same return button bring back each mounted list.
+      let handle = if side { notes.right } else { notes.left }
+      // Wait until release so a cancelled press never narrows the draft.
+      // Ignore small movements, but show a way back for a single new line.
+      let shown = list.memo(fn() {
+        !scroll.at_foot_now() && paused.get() is None && scroll.reach() - scroll.drawn_now() > 32.0
+      })
+      let back = BackToLatest::{ shown, returning: fn() { scroll.glides_to_foot() }, follow: fn() {
+        if !scroll.in_hand() && !(list.window_held() && comment_press_in(list) is Some(_)) { place.to_end() }
+      } }
+      handle.set(Some(back))
+      let _ = list.owns(fn() {
+        if handle.untracked() is Some(cur) && signals::same_ref(cur, back) { handle.set(None) }
+      })
+      notes.follow(list, scroll, place, side)
+    }
   })
 }
 
