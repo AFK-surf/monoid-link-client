@@ -71,8 +71,11 @@ struct WebRuntime {
   mut here_anew : Array[String]
   /// When I went out of a chat, on whichever of my devices I had it open.
   here_left : Map[String, Int64]
-  /// When this connection was up.
+  /// When this connection was up, the last ping id sent on it, and whether the server said all on it by now (`known.pion`).
   mut line_ms : Int64
+  mut ws_ping_id : Int64
+  mut ws_ping_next_at_ms : Int64
+  mut line_end : LineEnd
   /// They saw something here that their other devices are to be told of, and are told of now (`tell_seen`).
   mut seen_due : Bool
   mut seen_goes : Bool
@@ -112,16 +115,24 @@ struct WebRuntime {
   /// The chats that the server is being told of (`make_chat`), and how often each was told of so far.
   in_flight_creates : Array[String]
   create_tries : Map[String, Int]
+  /// Chats that another device of theirs has, and that could not be had here. And whether it is still to be asked which there are.
   pending_claims : Array[String]
+  mut claims_due : Bool
+  /// Open sign-in rings for this device are still to be read from the server (`ask_open_rings`).
+  mut rings_due : Bool
+  mut rings_pending : Bool
+  mut rings_gen : Int
   /// One of those that are to go is being taken off their chain (`put_out_due`), and these were refused since the line to the
   /// server is up.
   mut put_out_under_way : Bool
   /// What goes on as soon as that is over: something was said in the meantime.
   put_out_waits : Array[() -> Unit]
   put_out_refused : Array[String]
-  /// The devices of theirs are to be in step again (`own_go`), and that is under way. `own_rests`: not as long as this line to
-  /// the server is up.
+  /// The devices of theirs are to be in step again (`own_go`), and that is under way. `own_read_due`: a fresh read after
+  /// connect/wake is still owed. `own_rests`: not as long as this line to the server is up.
   mut own_due : Bool
+  mut own_read_due : Bool
+  mut own_read_gen : Int
   mut own_under_way : Bool
   mut own_rests : Bool
   /// The records that were written over from here, by their signatures: none is written over twice, whatever the server says.
@@ -163,6 +174,23 @@ fn still_asked(r : WebRuntime, req : HttpReq) -> Bool {
 let never_left : String = "{\"error\":\"http_open_failed\"}"
 
 /// `older_ms`: only those that are under way for so long, or longer.
+/// Cancels any superseded `GET /api/v1/me/account/rings` requests still in `r.reqs` or `r.refresh_waiters`
+/// so an earlier wake's hung HTTP fetch cannot hold back the new wake's completion.
+fn cancel_open_rings_reqs(r : WebRuntime) -> Unit {
+  let cancelled : Array[HttpReq] = []
+  for req in r.reqs {
+    if req.method == "GET" && req.path == "/api/v1/me/account/rings" { cancelled.push(req) }
+  }
+  keep_if(r.reqs, fn(req : HttpReq) -> Bool { !(req.method == "GET" && req.path == "/api/v1/me/account/rings") })
+  for req in cancelled {
+    r.page.op("http_timeout_cancel", req.req_id.to_string())
+    let _ = r.page.http_cancel(req.req_id)
+  }
+  keep_if(r.refresh_waiters, fn(w : PendingRefreshWaiter) -> Bool {
+    !(w.req.method == "GET" && w.req.path == "/api/v1/me/account/rings")
+  })
+}
+
 fn cancel_all_in_flight_http(r : WebRuntime, notify : Bool, older_ms~ : Int64 = 0L) -> Unit {
   if r.reqs.length() == 0 {
     return ()
@@ -244,12 +272,18 @@ fn forget_who_was_here(r : WebRuntime) -> Unit {
   r.in_flight_creates.clear()
   r.create_tries.clear()
   r.pending_claims.clear()
+  r.claims_due = false
   r.put_out_under_way = false
   r.put_out_waits.clear()
   r.put_out_refused.clear()
   r.own_due = false
+  r.own_read_due = false
+  r.own_read_gen = 0
   r.own_under_way = false
   r.own_rests = false
+  r.rings_due = false
+  r.rings_pending = false
+  r.rings_gen += 1
   r.own_wrote.clear()
   r.own_mark = ""
   r.own_named_ms = 0L
@@ -497,6 +531,13 @@ fn is_forgotten(r : WebRuntime) -> Unit {
 
 /// As it is kept now, the server has nobody for them. `was_in`: they were signed in as whom it had.
 fn is_nobody_there(r : WebRuntime, was_in : Bool) -> Unit {
+  r.claims_due = false
+  r.rings_due = false
+  r.rings_pending = false
+  r.rings_gen += 1
+  cancel_open_rings_reqs(r)
+  r.own_read_due = false
+  maybe_clear_empty_ring(r.page)
   drop_ws(r)
   save_state(r, named=true)
   if was_in && r.page.sign_in is None { tell_sign_in(r.page) }
@@ -887,10 +928,20 @@ fn ws_channel_ids(r : WebRuntime) -> Array[String] {
   out
 }
 
+fn stop_next_ping(r : WebRuntime) -> Unit {
+  r.ws_ping_next_at_ms = 0L
+  clock_op(r, "ws_ping_stop")
+}
+
+fn arm_next_ping(r : WebRuntime, ms : Int) -> Unit {
+  r.ws_ping_next_at_ms = r.page.now() + ms.to_int64()
+  clock_op(r, "ws_ping_arm_next", ms~)
+}
+
 fn reset_ws_liveness(r : WebRuntime) -> Unit {
   r.ws_authed = false
   r.ws_ping_awaiting_pong = false
-  clock_op(r, "ws_ping_stop")
+  stop_next_ping(r)
   clock_op(r, "ws_pong_cancel")
 }
 
@@ -921,21 +972,24 @@ fn send_ws_ping(r : WebRuntime, pong_timeout_ms : Int) -> Unit {
   if r.page.tab_locked || r.page.store_corrupt || !r.ws_open || !r.ws_authed {
     return ()
   }
-  clock_op(r, "ws_ping_stop")
+  stop_next_ping(r)
   let now_ms = r.page.now()
+  let ping_id = (r.ws_ping_id + 1L).max(now_ms)
+  r.ws_ping_id = ping_id
   let here = here_to_say(looks_at(r), r.here_said, r.here_said_ms, now_ms)
-  let rc = r.page.ws_send(r.ws_id, build_ws_ping_frame(now_ms, here))
+  let rc = r.page.ws_send(r.ws_id, build_ws_ping_frame(ping_id, here))
   if rc != 1 {
     force_ws_reconnect(r)
     return ()
   }
+  asks_for_end(r, ping_id)
   if here != r.here_said {
     r.here_said = here
     r.here_said_ms = now_ms
   }
   // (nobody waits for the answer to this one: the next asks again, should it be lost)
   if pong_timeout_ms <= 0 {
-    clock_op(r, "ws_ping_arm_next", ms=next_ping_ms(r))
+    arm_next_ping(r, next_ping_ms(r))
     return ()
   }
   r.ws_ping_awaiting_pong = true
@@ -959,7 +1013,7 @@ fn say_where(r : WebRuntime) -> Unit {
   match here_due_ms(looks_at(r), r.here_said, r.here_said_ms, r.page.now()) {
     // (a page nobody sees may be stopped before the answer comes: that is no broken connection)
     Some(0L) => send_ws_ping(r, if r.page.looked_at { r.ws_pong_timeout_ms } else { 0 })
-    Some(later) => clock_op(r, "ws_ping_arm_next", ms=later.to_int())
+    Some(later) => arm_next_ping(r, later.to_int())
     None => ()
   }
 }
@@ -997,8 +1051,20 @@ fn forget_here(r : WebRuntime) -> Unit {
 /// the last one.
 fn next_ping_ms(r : WebRuntime) -> Int {
   let again = build_ws_backoff_ms(r.failed_sync_tries)
-  let next = if r.failed_syncs.length() > 0 && again < r.ws_ping_interval_ms { again } else { r.ws_ping_interval_ms }
+  let next = if needs_retry_soon(r) && again < r.ws_ping_interval_ms { again } else { r.ws_ping_interval_ms }
   ping_in_ms(next, here_due_ms(looks_at(r), r.here_said, r.here_said_ms, r.page.now()))
+}
+
+/// Schedules a short retry ping when wake/sync work failed after the last pong was already heard,
+/// without delaying an already-armed earlier timer.
+fn note_retry_due(r : WebRuntime) -> Unit {
+  if r.ws_authed && !r.ws_ping_awaiting_pong {
+    let ms = next_ping_ms(r)
+    let want_at = r.page.now() + ms.to_int64()
+    if r.ws_ping_next_at_ms <= 0L || want_at < r.ws_ping_next_at_ms {
+      arm_next_ping(r, ms)
+    }
+  }
 }
 
 /// Those that fail again come back into `failed_syncs`.
@@ -1011,7 +1077,6 @@ fn sync_failed_again(r : WebRuntime) -> Unit {
     return ()
   }
   r.failed_syncs.clear()
-  r.failed_sync_tries = r.failed_sync_tries + 1
   for cid in cids {
     sync_channel(r, cid, fn(_ok : Bool) { () })
   }
@@ -1096,7 +1161,7 @@ fn ws_opened(page : WebPage, id : Int) -> Unit {
   r.here_said_ms = 0L
   r.here_anew = []
   clock_op(r, "ws_retry_cancel")
-  clock_op(r, "ws_ping_stop")
+  stop_next_ping(r)
   clock_op(r, "ws_pong_cancel")
   let ids = ws_channel_ids(r)
   let frame = link_ui::build_ws_auth_frame(r.state.session_token, ids)
@@ -1123,11 +1188,12 @@ fn ws_text(page : WebPage, id : Int, text : String, came_ms : Int64) -> Unit {
   if kind == "auth_ok" && !r.ws_authed {
     r.ws_authed = true
     r.line_ms = r.page.now()
+    r.line_end = LineEnd::Unasked
     r.ws_ping_awaiting_pong = false
     r.ws_retry_attempt = 0
     r.ws_auth_refresh_attempted = false
     clock_op(r, "ws_pong_cancel")
-    clock_op(r, "ws_ping_arm_next", ms=r.ws_ping_interval_ms)
+    arm_next_ping(r, r.ws_ping_interval_ms)
     tell_time(r.page)
     tell_connection(r)
     // (a chat it does not name has nobody in it now)
@@ -1146,15 +1212,8 @@ fn ws_text(page : WebPage, id : Int, text : String, came_ms : Int64) -> Unit {
         check_pending_redeems(r, ch.channel_id)
       }
     }
-    let retry_claims : Array[String] = []
-    for cid in r.pending_claims {
-      retry_claims.push(cid)
-    }
-    r.pending_claims.clear()
-    for cid in retry_claims {
-      claim_unseen_channel(r, cid, fn(_ok : Bool) { () })
-    }
-    backfill_unseen_channels_if_multi_device(r)
+    r.claims_due = true
+    claims_go(r)
     links_go_now(r)
     // (what another device of theirs changed while this one was not there)
     if has_other_devices(r) {
@@ -1166,12 +1225,18 @@ fn ws_text(page : WebPage, id : Int, text : String, came_ms : Int64) -> Unit {
     tell_devices(r.page)
     r.own_rests = false
     r.own_due = true
+    ask_own_read(r)
     tell_seen(r)
+    ask_open_rings(r)
     put_out_due(r)
+    // (an app may be waiting for that alone. If they look at a chat there, a ping went out with where they are)
+    if r.page.in_app && r.line_end is LineEnd::Unasked { send_ws_ping(r, r.ws_pong_timeout_ms) }
   } else if kind == "pong" && r.ws_authed {
-    r.ws_ping_awaiting_pong = false
-    clock_op(r, "ws_pong_cancel")
-    clock_op(r, "ws_ping_arm_next", ms=next_ping_ms(r))
+    if hears_end(r, json_get_i64_any(j, "ts_ms")) {
+      r.ws_ping_awaiting_pong = false
+      clock_op(r, "ws_pong_cancel")
+      arm_next_ping(r, next_ping_ms(r))
+    }
   } else if kind == "error" || kind == "auth_error" {
     let code = parse_error_code(text)
     if code == "auth_expired" || code == "token_expired" || code == "unauthorized" || code == "invalid_token" {
@@ -3220,10 +3285,8 @@ fn finish_sync(r : WebRuntime, cid : String, ok : Bool, wrong~ : Bool = false) -
   }
   if record_failed_sync(r.failed_syncs, cid, ok, wrong) {
     // (with a ping on its way, its pong does this)
-    if r.ws_authed && !r.ws_ping_awaiting_pong {
-      clock_op(r, "ws_ping_arm_next", ms=next_ping_ms(r))
-    }
-  } else if r.failed_syncs.length() == 0 {
+    note_retry_due(r)
+  } else if !needs_retry_soon(r) {
     r.failed_sync_tries = 0
   }
   let cbs : Array[(Bool) -> Unit] = []
@@ -3614,6 +3677,7 @@ fn backfill_unseen_channels_if_multi_device(r : WebRuntime) -> Unit {
   if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" {
     return ()
   }
+  r.claims_due = false
   match my_person_chain(r.state) {
     Ok(mc) if had_other_devices(mc) => ()
     _ => return ()
@@ -3626,12 +3690,24 @@ fn backfill_unseen_channels_if_multi_device(r : WebRuntime) -> Unit {
     }
     if !parse_http_status_ok(st) {
       r.page.log("monoid.link backfill channels fetch failed (HTTP " + st.to_string() + ")")
+      r.claims_due = is_transient_keychain_http_status(st)
+      if r.claims_due { note_retry_due(r) }
       return ()
     }
+    if !needs_retry_soon(r) { r.failed_sync_tries = 0 }
     for cid in unseen_channel_ids_to_claim(r.state, body) {
       claim_unseen_channel(r, cid, fn(_ok : Bool) { () })
     }
   })
+}
+
+/// Asks for the chats that could not be had, and which there are if that is still to be asked. Whatever fails again comes back: the
+/// next ping has it asked for once more, and so has the next line.
+fn claims_go(r : WebRuntime) -> Unit {
+  let cids = r.pending_claims.copy()
+  r.pending_claims.clear()
+  for cid in cids { claim_unseen_channel(r, cid, fn(_ok : Bool) { () }) }
+  if r.claims_due { backfill_unseen_channels_if_multi_device(r) }
 }
 
 /// Whether the chat `cid` is here, or about to be, whoever of them is in it.
@@ -3656,6 +3732,7 @@ fn claim_unseen_channel(r : WebRuntime, cid : String, on_done : (Bool) -> Unit) 
     if !has_str(r.pending_claims, cid) {
       r.pending_claims.push(cid)
     }
+    note_retry_due(r)
   }
   let gen = r.state_gen
   let req_device_id = r.state.device_id
@@ -4493,7 +4570,7 @@ fn fetch_envelopes_page(
   on_done : (Bool) -> Unit,
 ) -> Unit {
   if pages_done >= 200 {
-    on_done(true)
+    on_done(false)
     return ()
   }
   let ch = match r.state.find_channel(cid) {
@@ -6244,8 +6321,15 @@ fn store_unreadable(page : WebPage, why : String) -> Unit {
 
 /// The page was seen again after it slept: what was asked for then may never be answered.
 fn wake(r : WebRuntime) -> Unit {
+  r.line_end = LineEnd::Unasked
   is_known_again(r)
   if r.page.tab_locked || r.page.store_corrupt || r.state.session_token == "" { return () }
+  if r.page.in_app {
+    r.rings_gen += 1
+    r.rings_due = false
+    r.rings_pending = true
+    cancel_open_rings_reqs(r)
+  }
   // (they may have looked at another window for a second, with a chat being made here)
   cancel_all_in_flight_http(r, true, older_ms=may_have_slept_ms)
   if r.ws_open {
@@ -6254,6 +6338,10 @@ fn wake(r : WebRuntime) -> Unit {
       for ch in r.state.channels {
         sync_channel(r, ch.channel_id, fn(_ok : Bool) { () })
       }
+      r.claims_due = true
+      claims_go(r)
+      ask_own_read(r)
+      ask_open_rings(r)
       send_ws_ping(r, r.ws_wake_pong_timeout_ms)
     } else {
       // Wait at most 3s for pending auth_ok after wake before reconnecting.
@@ -6410,10 +6498,18 @@ fn clock_rang(r : WebRuntime, kind : String) -> Unit {
     if r.state.session_token != "" { connect_ws(r) }
   } else if kind == "ws_ping_tick" {
     if r.ws_open && r.ws_authed {
+      if needs_retry_soon(r) {
+        r.failed_sync_tries = r.failed_sync_tries + 1
+      } else {
+        r.failed_sync_tries = 0
+      }
       send_ws_ping(r, r.ws_pong_timeout_ms)
       sync_failed_again(r)
+      claims_go(r)
       r.mend_tried.clear()
       tell_seen(r)
+      own_go(r)
+      rings_go(r)
       put_out_due(r)
     }
   } else if kind == "ws_pong_timeout" {
@@ -6706,6 +6802,9 @@ fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
     here_anew: [],
     here_left: Map::new(),
     line_ms: 0L,
+    ws_ping_id: 0L,
+    ws_ping_next_at_ms: 0L,
+    line_end: LineEnd::Unasked,
     seen_due: true,
     seen_goes: false,
     unseen_told: Map::new(),
@@ -6737,10 +6836,16 @@ fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {
     in_flight_creates: [],
     create_tries: Map::new(),
     pending_claims: [],
+    claims_due: false,
+    rings_due: false,
+    rings_pending: false,
+    rings_gen: 0,
     put_out_under_way: false,
     put_out_waits: [],
     put_out_refused: [],
     own_due: false,
+    own_read_due: false,
+    own_read_gen: 0,
     own_under_way: false,
     own_rests: false,
     own_wrote: [],

@@ -557,23 +557,39 @@ let own_tries_most : Int = 3
 /// How many records it is known of that they were written over.
 let own_wrote_most : Int = 32
 
+/// Asks for a fresh read of their other devices' state on connect or wake.
+fn ask_own_read(r : WebRuntime) -> Unit {
+  if tells_own(r) is Some(_) {
+    r.own_read_gen += 1
+    r.own_read_due = true
+    r.own_due = true
+    own_go(r)
+  } else {
+    r.own_read_due = false
+  }
+}
+
 /// Asks for their record, and goes on from there. (`own_go` says when.)
 fn own_ask(r : WebRuntime) -> Unit {
   r.own_due = false
   r.own_under_way = true
   let gen = r.state_gen
+  let read_gen = r.own_read_gen
   api_request(r, "GET", "/api/v1/me/own-state", "", true, true, fn(status : Int, body : String) -> Unit {
-    if gen == r.state_gen { own_heard(r, status, body, 0) }
+    if gen == r.state_gen { own_heard(r, status, body, 0, read_gen) }
   })
 }
 
-fn own_heard(r : WebRuntime, status : Int, body : String, tries : Int) -> Unit {
+fn own_heard(r : WebRuntime, status : Int, body : String, tries : Int, read_gen : Int) -> Unit {
   // (one of theirs may be about to be put out by now)
   let chain = match tells_own(r) { Some(c) => c; None => return own_over(r, false) }
   let list_of = fn(cid : String) -> Option[link_core::RosterState] { find_verified_roster(r, cid) }
   let (next, t) = own_step(r.state, chain, r.page.device_name, r.page.on_phone, list_of, r.page.now(), status, body, r.page.randoms(), named_ms=r.own_named_ms, seen=r.seen_goes)
   // (it is kept with what this device says, if it was said at all)
   if next is OwnNext::Done || next is OwnNext::Write(_, _) { r.seen_goes = false }
+  if (next is OwnNext::Done || next is OwnNext::Write(_, _) || next is OwnNext::Rests(_)) && read_gen == r.own_read_gen {
+    r.own_read_due = false
+  }
   // (all that this device has to say was looked at just now)
   r.own_mark = own_mark_of(r)
   own_taken(r, t)
@@ -589,21 +605,21 @@ fn own_heard(r : WebRuntime, status : Int, body : String, tries : Int) -> Unit {
     OwnNext::Write(out, onto) => {
       let gen = r.state_gen
       api_request(r, "PUT", "/api/v1/me/own-state", out, true, true, fn(status : Int, said : String) -> Unit {
-        if gen == r.state_gen { own_put(r, status, said, onto, tries) }
+        if gen == r.state_gen { own_put(r, status, said, onto, tries, read_gen) }
       })
     }
   }
 }
 
 /// The server was given a record to put in the place of the one signed `onto`, and answered.
-fn own_put(r : WebRuntime, status : Int, said : String, onto : String, tries : Int) -> Unit {
+fn own_put(r : WebRuntime, status : Int, said : String, onto : String, tries : Int, read_gen : Int) -> Unit {
   if parse_http_status_ok(status) {
     if r.own_wrote.length() >= own_wrote_most { let _ = r.own_wrote.remove(0) }
     r.own_wrote.push(onto)
     own_over(r, true)
   } else if status == 409 && tries < own_tries_most {
     // (it says what the record is now, or that there is none)
-    own_heard(r, if json_parse(said).unwrap_or(json::Json::null()).get_str("sig_b64") is Some(_) { 200 } else { 404 }, said, tries + 1)
+    own_heard(r, if json_parse(said).unwrap_or(json::Json::null()).get_str("sig_b64") is Some(_) { 200 } else { 404 }, said, tries + 1, read_gen)
   } else if status >= 400 && status < 500 && status != 409 && status != 429 {
     own_rest(r, "HTTP " + status.to_string() + " " + parse_error_code(said))
   } else {
@@ -614,13 +630,20 @@ fn own_put(r : WebRuntime, status : Int, said : String, onto : String, tries : I
 fn own_rest(r : WebRuntime, why : String) -> Unit {
   r.page.log("monoid.link own state: " + why)
   r.own_rests = true
+  r.own_read_due = false
   own_over(r, false)
 }
 
 /// `ok`: all is told that was to be told when it was asked for.
 fn own_over(r : WebRuntime, ok : Bool) -> Unit {
   r.own_under_way = false
-  if ok { own_go(r) } else { r.own_due = true }
+  if ok {
+    if !needs_retry_soon(r) { r.failed_sync_tries = 0 }
+    own_go(r)
+  } else {
+    r.own_due = true
+    if r.own_read_due { note_retry_due(r) }
+  }
 }
 
 /// Keeps what was taken from the others, and goes on with it.

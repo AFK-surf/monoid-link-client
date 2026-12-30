@@ -11,6 +11,8 @@ import "link_model" as link_ui
 struct SiDevice {
   name : String
   phone : Bool
+  /// It is the app there, and no page in a browser.
+  mut app : Bool
   mut page : Option[WebPage]
   /// So many times it was opened: what was asked by a page that is closed is answered to nobody.
   mut opened : Int
@@ -43,6 +45,8 @@ struct SiDevice {
   mut again_in : Int
   /// In so many ms its line to the server is to be tried again.
   mut line_in : Int
+  /// In so many ms its next keep-alive / retry ping is armed (`ws_ping_arm_next`, 0 when stopped).
+  mut ping_in : Int
   mut online : Bool
   /// Nothing it asks for ever leaves it, and that is known at once.
   mut cut_off : Bool
@@ -164,8 +168,8 @@ fn si_word(now : link_ui::SignInNow) -> String {
 
 fn SiWorld::device(self : SiWorld, name : String, phone : Bool) -> SiDevice {
   let d = SiDevice::{
-    name, phone, page: None, opened: 0, kept: Map::new(), keeps: true, wipes: true, told_to_keep: "", puts: 0, sure: 0, told: [], given: [], clears: [], sends: [], code: "", digits: "", goes_to: "", went: 0,
-    wake_at: 0L, links_at: 0L, again_in: 0, line_in: 0, online: true, cut_off: false, hears_of: fn(_ev : link_ui::Ev) -> Unit { () }, takes_note: fn() -> Unit { () }, ahead: 0L, leaves: true, says_offline: false,
+    name, phone, app: false, page: None, opened: 0, kept: Map::new(), keeps: true, wipes: true, told_to_keep: "", puts: 0, sure: 0, told: [], given: [], clears: [], sends: [], code: "", digits: "", goes_to: "", went: 0,
+    wake_at: 0L, links_at: 0L, again_in: 0, line_in: 0, ping_in: 0, online: true, cut_off: false, hears_of: fn(_ev : link_ui::Ev) -> Unit { () }, takes_note: fn() -> Unit { () }, ahead: 0L, leaves: true, says_offline: false,
   }
   self.devices.push(d)
   d
@@ -245,13 +249,17 @@ fn SiWorld::does(self : SiWorld, d : SiDevice, kind : String, arg : String) -> U
     d.again_in = arg.split("@")[0].to_int().unwrap_or(0)
   } else if kind == "ws_retry_after" {
     d.line_in = arg.split("@")[0].to_int().unwrap_or(0)
+  } else if kind == "ws_ping_arm_next" {
+    d.ping_in = arg.split("@")[0].to_int().unwrap_or(0)
+  } else if kind == "ws_ping_stop" {
+    d.ping_in = 0
   } else if kind == "log_error" {
     d.told.push("(" + arg + ")")
   }
 }
 
-/// The page is opened there, with what is kept there.
-fn SiWorld::opens(self : SiWorld, d : SiDevice, looked_at~ : Bool = true) -> Unit {
+/// The page is opened there, with what is kept there. `settles`: and whatever comes of that by itself is over.
+fn SiWorld::opens(self : SiWorld, d : SiDevice, looked_at~ : Bool = true, settles~ : Bool = true) -> Unit {
   self.closes(d)
   let texts : Array[String] = []
   let kept_at = fn(place : String) -> Array[(String, json::Json)] {
@@ -340,9 +348,9 @@ fn SiWorld::opens(self : SiWorld, d : SiDevice, looked_at~ : Bool = true) -> Uni
     }
   }))
   d.hears("store_get_ok", more=first)
-  d.hears("boot_hash", more=[("hash", json::Json::str("")), ("phone", json::Json::bool(d.phone)), ("name", json::Json::str(d.name))])
+  d.hears("boot_hash", more=[("hash", json::Json::str("")), ("phone", json::Json::bool(d.phone)), ("name", json::Json::str(d.name)), ("app", json::Json::bool(d.app))])
   if looked_at { d.is_looked_at(true) }
-  self.settle()
+  if settles { self.settle() }
 }
 
 fn SiWorld::closes(self : SiWorld, d : SiDevice) -> Unit {
@@ -486,7 +494,10 @@ fn SiWorld::line_hears(self : SiWorld, d : SiDevice, id : Int, text : String) ->
     d.run().line_says(id, "{\"v\":1,\"type\":\"auth_ok\",\"here\":{}}")
     for ring in self.rings { if ring.taken_by == "" && ring.to.get(line.device_id) is Some(_) { self.rings_at(line, ring.id) } }
   } else if kind == "ping" {
-    if line.room != "" { d.run().line_says(id, "{\"v\":2,\"type\":\"pong\"}") }
+    if line.room != "" { return d.run().line_says(id, "{\"v\":2,\"type\":\"pong\"}") }
+    let (run, at_ms) = (d.opened, json_get_i64_any(j, "ts_ms"))
+    let hears = fn() -> Unit { if d.opened == run && self.line(d, id) is Some(_) { d.run().line_says(id, "{\"v\":1,\"type\":\"pong\",\"ts_ms\":\{at_ms}}") } }
+    if (self.holds)(d.name + " pong") { self.late.push((d.name + " pong", hears)) } else { hears() }
   } else if kind == "frame" {
     if !(self.passes)(d) {
       self.line_goes(d, id)
@@ -618,6 +629,20 @@ fn SiWorld::serve(self : SiWorld, d : SiDevice, method : String, path : String, 
   if what == "DELETE me/account" {
     self.accounts.remove(me.uid)
     return (200, "{\"signed_in\":false}")
+  }
+  if what == "GET me/account/rings" {
+    let items : Array[json::Json] = []
+    for ring in self.rings {
+      if ring.taken_by == "" && ring.until_ms > self.now && ring.to.get(device_id) is Some(_) && self.accounts.get(me.uid) == Some(ring.account) {
+        items.push(json::Json::obj([
+          ("ring_id", json::Json::str(ring.id)),
+          ("kind", json::Json::str(link_core::ring_kind_pair)),
+          ("until_ms", json::Json::int(ring.until_ms)),
+          ("left_ms", json::Json::int((ring.until_ms - self.now).max(0L))),
+        ]))
+      }
+    }
+    return (200, json_str(json::Json::obj([("rings", json::Json::arr(items))])))
   }
   if what.starts_with("POST me/account/rings/") {
     debug_assert(actor == device_id && what.ends_with("/take"), what)
