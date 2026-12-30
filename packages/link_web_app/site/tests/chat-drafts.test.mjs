@@ -113,7 +113,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert(await visible("#offer #join-note"));
       const note = await read("document.getElementById('join-note').innerText");
       assert.match(note, /AI/);
-      if (lang === "zh") assert.match(note, /不用注册.*直接回复.*在这里发的话，双方和加入的 AI 都能看到/);
+      if (lang === "zh") assert.match(note, /不用注册.*直接回复.*对方和聊天里的 AI 能读到你发的消息/);
       assert.equal((await speech("#dialog-body button.primary"))[1], note);
       assert(await read("document.querySelector('#dialog-body button.primary').getBoundingClientRect().bottom <= innerHeight"));
       assert.deepEqual(await commands("EnterByLink"), []);

@@ -56,22 +56,20 @@ test("a message keeps its side while sending, with failures still available in t
   assert.deepEqual((await side()).map(r => r[0]), ["Tuesday", "at noon"]);
 });
 
-test("a private send keeps its label and opens in place while sending", async t => {
-  const { mount, resume, emit, say, tap, type, enter, commands, run, read, frame, speech } = await chat(t, { privateComposer: true });
+test("a pending remark keeps its label and opens in place while sending", async t => {
+  const { mount, resume, emit, say, tap, type, enter, commands, run, read, frame, speech } = await chat(t);
   await mount();
   await resume();
   await emit("HydrateLink", myAI);
-  await emit("TakesAsides", "old", ["L"]);
   await say("1", 0, true);
-  await tap("#audience");
-  await type("only my AI");
+  await type("Tuesday");
   await enter();
-  const [[channel_id, req_id, shown_body]] = await commands("TellMyAi");
+  const [[channel_id, req_id, shown_body]] = await commands("SendMessage");
   await frame();
-  const side = ".msg-right .msg-private";
-  const mark = ".msg-center .msg-private .msg-mark";
-  assert.match((await speech(side + " .msg-jump"))[0], /只有你的 AI 看得到.*only my AI/);
-  const item = { channel_id, req_id, shown_body, alone: true, at_ms: String(Date.now()),
+  const side = ".msg-right";
+  const mark = ".msg-center .msg-mark";
+  assert.match((await speech(side + " .msg-jump"))[0], /我.*Tuesday/);
+  const item = { channel_id, req_id, shown_body, at_ms: String(Date.now()),
     state: { t: "Sending", a: [], text: "发送中" }, can_retry: false, can_discard: false };
   await run('document.querySelector(".msg-right .msg-jump").focus()');
   await emit("UnsentMessages", [item]);
@@ -79,14 +77,14 @@ test("a private send keeps its label and opens in place while sending", async t 
   assert.equal((await speech(mark))[1], "发送中");
   assert.equal((await speech(side + " .msg-jump"))[1], "发送中");
   await run('document.querySelector(".msg-sending").getAnimations().forEach(a => a.finish())');
-  assert.match(await read('document.querySelector(".msg-mark").innerText'), /我\s+私下[\s\S]*发送中/);
+  assert.match(await read('document.querySelector(".msg-mark").innerText'), /我[\s\S]*发送中/);
   await tap(mark);
   await frame();
   assert.equal(await read('document.querySelector(".msg-center .msg-picked .msg-bubble").innerText'), shown_body);
   await emit("UnsentMessages", [{ ...item, can_retry: true, can_discard: true, state: { t: "NotSent", text: "offline" } }]);
   assert.equal(await read('document.querySelectorAll(".msg-right .msg-bubble").length'), 0);
-  assert.equal(await read('document.querySelector(".msg-center .msg-private .msg-status").innerText'), "offline");
-  assert.deepEqual(await commands("SendMessage"), []);
+  assert.equal(await read('document.querySelector(".msg-center .msg-status").innerText'), "offline");
+  assert.deepEqual(await commands("SendMessage"), [[channel_id, req_id, shown_body]]);
 });
 
 test("the side follows only active sends through a pause, a resize and a delivery", async t => {
@@ -534,10 +532,8 @@ test("the chat list previews AI tables without changing the message", async t =>
   await emit("UnsentMessages", [{ channel_id: "old", req_id: "m", shown_body: "**Friday**",
     state: { t: "Sending", a: [], text: "" } }]);
   assert.deepEqual(await row(), ["Maya", "**Friday**"]);
-  await emit("UnsentMessages", [{ channel_id: "old", req_id: "private", alone: true, shown_body: "private note",
-    state: { t: "Sending", a: [], text: "" } }]);
-  assert.deepEqual(await row(), ["Maya", "Period · Diff"]);
   await emit("UnsentMessages", []);
+  assert.deepEqual(await row(), ["Maya", "Period · Diff"]);
   await emit("HydrateChannel", channel("old"));
   assert.deepEqual(await row(), ["Period · Diff", "等对方加入"]);
   await tap("#rooms button");
@@ -1030,7 +1026,7 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
     assert(copy.every(r => r.x === copy[0].x && r.y === copy[0].y && r.pane === copy[0].pane));
     assert.deepEqual(await selection(), before);
     const frames = await join();
-    assert.equal(await read("editor.placeholder"), "补充一句，双方都能看到");
+    assert.equal(await read("editor.placeholder"), "发消息");
     // A capsule at one line. With sides to ease into, its corners are a quarter longer.
     const shaped = r => r.radius === (r.height < 60 ? "20px" : "25px");
     assert(frames.every(r => r.bottom === 792 && shaped(r) && r.inset === 10));
@@ -1211,27 +1207,25 @@ test("a request goes on as its message in one row, whatever the order and the fr
   }
 });
 
-test("a private message stays open and labelled from its request through a correction", async t => {
-  const { mount, resume, emit, event, say, tap, type, enter, commands, visible, speech } = await chat(t, { privateComposer: true });
+test("a remark stays open and follows its author through delivery and a correction", async t => {
+  const { mount, resume, emit, event, say, tap, type, enter, commands, visible, speech } = await chat(t);
   await mount();
   await resume();
   await emit("HydrateLink", myAI);
-  await emit("TakesAsides", "old", ["L"]);
   await say("1", 0, true);
-  await tap("#audience");
-  await type("only my AI");
+  await type("Tuesday");
   await enter();
-  const [[, id, shown_body]] = await commands("TellMyAi");
-  const open = ".msg-center .msg-private.msg-picked";
-  await tap(".msg-center .msg-private .msg-mark");
+  const [[, id, shown_body]] = await commands("SendMessage");
+  const open = ".msg-center .msg-picked";
+  await tap(".msg-center .msg-mark");
   assert(await visible(open));
   await emit("MessageAt", id, "old", "2");
   assert(await visible(open));
   for (const [author, previous] of [["Lin", -1], ["Lin Q", 1]]) {
-    await event({ ...mine("2", 1, { author, shown_body, alone: true }), previous });
+    await event({ ...mine("2", 1, { author, shown_body }), previous });
     assert(await visible(open + '[data-seq="2"]'), author);
-    const [label, description] = await speech('.msg-right [data-seq="2"].msg-private .msg-jump');
-    assert.match(label, /只有你的 AI 看得到.*only my AI/);
+    const [label, description] = await speech('.msg-right [data-seq="2"] .msg-jump');
+    assert(label.includes(author) && label.includes(shown_body), label);
     assert.equal(description, undefined, "nothing is being sent any more");
   }
   await tap(open + " .msg-jump");

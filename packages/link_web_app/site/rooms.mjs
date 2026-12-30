@@ -30,9 +30,7 @@ export function said(m) {
 }
 
 // The open menu and its button can both refresh during typing or activity.
-// A progress report changes independently of the replies in the history.
 export function canFold(r) {
-  if (r.status) return true;
   if (r.agents < 2) return false;
   if (r.optionsRevision !== r.revision || r.optionsLength !== r.messages.length) {
     r.optionsRevision = r.revision;
@@ -46,28 +44,10 @@ function consecutiveReplies(r) {
   let agent = false;
   for (const m of r.messages) {
     if (!said(m)) continue;
-    const reply = m.agent && !m.alone;
-    if (agent && reply) return true;
-    agent = reply;
+    if (agent && m.agent) return true;
+    agent = m.agent;
   }
   return false;
-}
-
-// Private progress belongs to this room only. It never becomes a message
-// (or a title, preview, notification or suggestion for the public editor).
-export function setStatus(r, report) {
-  // An unavailable chat can come back at the next sync. Keep the report
-  // intact, but only a live chat can ask for a decision, folded or not.
-  r.report = report;
-  const status = report.waiting.length && ended(r) ? { ...report, waiting: [] } : report;
-  r.status = status.waiting.length || status.done.length || status.open.length ? status : null;
-  // Reuse the question, but place it according to what the AI has read now.
-  const { waiting, up_to } = status;
-  if (!waiting.length) r.question = null;
-  else if (waiting.length !== r.question?.waiting.length || waiting.some((text, i) => text !== r.question.waiting[i])) {
-    r.question = { waiting, up_to, done: [], open: [] };
-  } else r.question.up_to = up_to;
-  if (r.folded && !canFold(r)) r.folded = false;
 }
 
 function count(r, m, delta) {
@@ -98,8 +78,8 @@ export function putMessage(r, m, previous = m.previous, position = m.position) {
   if (previous < 0 && position === rows.length) {
     rows.push(m);
     count(r, m, 1);
-    if (!m.alone && visible(m)) r.lastVisible = m;
-    if (!m.alone && !r.firstSaid && said(m)) r.firstSaid = m;
+    if (visible(m)) r.lastVisible = m;
+    if (!r.firstSaid && said(m)) r.firstSaid = m;
     return;
   }
   r.revision++;
@@ -113,14 +93,14 @@ export function putMessage(r, m, previous = m.previous, position = m.position) {
   count(r, m, 1);
   // A correction can split the last remaining run or hide one of its replies.
   if (r.folded && (!old || previous !== position || said(old) !== said(m) ||
-      old.agent !== m.agent || old.alone !== m.alone) && !canFold(r)) r.folded = false;
+      old.agent !== m.agent) && !canFold(r)) r.folded = false;
   // A rename or an unread count update can replace a row in place.
-  if (old && previous === position && old.alone === m.alone && visible(old) === visible(m) && said(old) === said(m)) {
+  if (old && previous === position && visible(old) === visible(m) && said(old) === said(m)) {
     if (r.lastVisible === old) r.lastVisible = m;
     if (r.firstSaid === old) r.firstSaid = m;
   } else {
-    r.lastVisible = rows.findLast(m => !m.alone && visible(m)) ?? null;
-    r.firstSaid = rows.find(m => !m.alone && said(m)) ?? null;
+    r.lastVisible = rows.findLast(visible) ?? null;
+    r.firstSaid = rows.find(said) ?? null;
   }
 }
 
@@ -208,7 +188,7 @@ export function listText(m) {
 export function roomName(r, w) {
   const peer = peerName(r, w);
   if (peer !== w.peer) return peer;
-  return r.task || listText(r.firstSaid) || r.unsent.find(m => !m.alone)?.shown_body || (waiting(r) ? w.newChat : peer);
+  return r.task || listText(r.firstSaid) || r.unsent[0]?.shown_body || (waiting(r) ? w.newChat : peer);
 }
 
 export function agentName(link, w) {

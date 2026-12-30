@@ -228,7 +228,7 @@ function examples(w, [api, issue, handoff]) {
   const mine = body => said(w.me, body, true, false), theirs = body => said(w.peer, body, false, false);
   const exchange = ([a, b, c, d, e]) => [me(a), you(b), mine(c), me(d), you(e)];
   return [
-    [me(w.question), you(w.answer), mine(w.aside), me(w.result), theirs(w.agreed)],
+    [me(w.question), you(w.answer), mine(w.leaveByFour), me(w.result), theirs(w.agreed)],
     exchange(api),
     [you(issue[0]), me(issue[1]), theirs(issue[2]), me(issue[3]), you(issue[4])],
     exchange(handoff),

@@ -16,7 +16,7 @@ export function channel(channel_id, peer_user_id = "") {
 }
 
 // Each group has a fresh tab, loopback server and time limit.
-export async function chat(t, { privateComposer } = {}) {
+export async function chat(t) {
   const { open, back, read, frame, tap, key, type, cdp } = await uiBrowser(t);
   const enter = () => key("Enter", 13);
   const network = offline => cdp("Network.emulateNetworkConditions", {
@@ -68,7 +68,7 @@ export async function chat(t, { privateComposer } = {}) {
         ? [place, "WordsOf", "L", "instructions", "20000"] : [place, "LinkOf", place, link, "20000"] });
       window.chat = mountChat({
         root: document.querySelector("#app"), composer: editor, lang: ${JSON.stringify(lang)}, joining: ${joining}, safari: ${safari},
-        site: document.getElementById("site"), startOnSite: ${home && !joining}, privateComposer: ${privateComposer}, assets: ${JSON.stringify(assets)},
+        site: document.getElementById("site"), startOnSite: ${home && !joining}, assets: ${JSON.stringify(assets)},
         send: cmd => { sent.push(cmd); if (/^(Words|Link)For$/.test(cmd.t)) gives(cmd); return true; },
         copy: async text => { window.activeCopy = navigator.userActivation.isActive; copied.push(text); return true; },
       });

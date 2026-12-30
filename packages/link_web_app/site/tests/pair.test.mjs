@@ -240,13 +240,13 @@ test("tapping Close while connecting never answers the next pairing question", a
   }
 });
 
-async function chatPage(phone, assets, loadPair, lang = "zh", privateComposer = false) {
+async function chatPage(phone, assets, loadPair, lang = "zh") {
   const { mountChat } = await import("/chat.mjs");
   const media = window.matchMedia.bind(window);
   window.matchMedia = q => q === "(pointer: coarse)" ? { matches: phone } : media(q);
   const sent = [];
   const chat = mountChat({
-    root: document.getElementById("app"), composer: document.getElementById("ime"), lang, assets, loadPair, privateComposer,
+    root: document.getElementById("app"), composer: document.getElementById("ime"), lang, assets, loadPair,
     send: cmd => { sent.push(cmd); return true; }, copy() { throw Error("unexpected copy"); },
   });
   const say = (t, ...a) => chat.receive({ t, a });
@@ -413,20 +413,16 @@ test("only the current scan enters pairing after its code is available", async t
   assert.deepEqual(await commands(), [{ t: "PairScan", a: ["second"] }]);
 });
 
-test("a missing pairing core protects a private draft when the shared editor is empty", async t => {
+test("a missing pairing core protects a draft in a different chat", async t => {
   const { open, read, tap, type, frame } = await uiBrowser(t);
   await open(1280);
-  await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); }, "zh", true)`);
-  await read(`say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready();
-    say("TakesAsides", "a", ["L"]);
-    say("HydrateLink", {channel_id: "a", link_id: "L", owner_is_me: true,
-      state: "Connected", agent_label: "Claude", label: "我的 AI"});`);
-  await frame(); // The new recipient becomes selectable in the next draw.
-  await tap("#audience");
+  await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); })`);
+  await read('say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+  await frame();
   await tap("#ime");
-  await type("A private draft");
+  await type("A draft for Maya");
   await read('document.getElementById("ime").setSelectionRange(2, 8, "backward")');
-  await tap("#audience");
+  await tap("#new-chat");
   const editor = () => read("document.getElementById('ime').value");
   assert.equal(await editor(), "");
   await read('chat.beginPair({ t: "PairShow", a: [] }, true)');
@@ -437,10 +433,11 @@ test("a missing pairing core protects a private draft when the shared editor is 
   await tap("#dialog-body button");
   assert.equal(await read("sheet.open"), false);
   assert.equal(await editor(), "");
-  await tap("#audience");
+  await tap("#history");
+  await tap("#rooms button");
   assert.deepEqual(await read(`((e) => [e.value, e.selectionStart, e.selectionEnd, e.selectionDirection])(
-    document.getElementById("ime"))`), ["A private draft", 2, 8, "backward"]);
-  assert.deepEqual(await read('sent.filter(c => c.t.startsWith("Pair") || c.t === "TellMyAi" || c.t === "SendMessage")'), []);
+    document.getElementById("ime"))`), ["A draft for Maya", 2, 8, "backward"]);
+  assert.deepEqual(await read('sent.filter(c => c.t.startsWith("Pair") || c.t === "SendMessage")'), []);
 });
 
 test("a missing pairing core cannot replace the page while an outgoing message is pending", async t => {

@@ -34,21 +34,19 @@ test("a chat named from the first AI reply shows the introduction or the column 
   assert.equal(roomName(r, words), table);
 });
 
-test("private text never becomes a preview, including corrections and unsent messages", () => {
-  const r = room("private");
-  r.unsent = [{ alone: true, shown_body: "private pending" }];
-  assert.equal(roomName(r, words), "Peer");
-  putMessage(r, line(1, "shared"), -1, 0);
-  putMessage(r, line(2, "reply", { agent: true, alone: true }), -1, 1);
-  putMessage(r, line(3, "more", { agent: true, alone: true }), -1, 2);
-  assert(!canFold(r));
-  assert.equal(r.lastVisible.shown_body, "shared");
-  putMessage(r, line(1, "also private", { alone: true }), 0, 0);
-  assert.equal(roomName(r, words), "Peer");
-  assert.equal(r.lastVisible, null);
-  putMessage(r, line(2, "shared again", { agent: true }), 1, 1);
-  assert.equal(roomName(r, words), "shared again");
-  assert.equal(r.lastVisible.shown_body, "shared again");
+test("the list follows the first visible message, corrections and pending sends", () => {
+  const r = room("room");
+  r.unsent = [{ shown_body: "pending" }];
+  assert.equal(roomName(r, words), "pending");
+  putMessage(r, line(1, "hello"), -1, 0);
+  putMessage(r, line(2, "reply", { agent: true }), -1, 1);
+  assert.equal(roomName(r, words), "hello");
+  assert.equal(r.lastVisible.shown_body, "reply");
+  putMessage(r, line(1, "old", { visible: false }), 0, 0);
+  assert.equal(roomName(r, words), "reply");
+  putMessage(r, line(2, "updated", { agent: true }), 1, 1);
+  assert.equal(roomName(r, words), "updated");
+  assert.equal(r.lastVisible.shown_body, "updated");
 });
 
 test("the fold action follows visible replies on both sides, including corrections", () => {

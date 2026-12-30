@@ -239,7 +239,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
       await tap("#history");
       const text = await read('document.querySelector("#rooms small").innerText');
       const [, description] = await speech("#rooms button");
-      assert.equal(description, { [title]: title, ["等你定 " + title]: "等你定" }[text]);
+      assert.equal(description, text === title ? title : undefined);
       await run('document.querySelector("#chat-list").close()');
       return text;
     };
@@ -287,12 +287,6 @@ test("native chat: copying", { timeout: 45000 }, async t => {
       await waits(false);
       assert.equal(await row(), "At noon?");
       await waits(true);
-      assert.equal(await row(), title);
-      // A question that waits for its person comes before it.
-      const asked = waiting => emit("StatusSaid", "first-chat", { waiting, done: [], open: [], up_to: "0" });
-      await asked(["Which day?"]);
-      assert.equal(await row(), "等你定 " + title);
-      await asked([]);
       assert.equal(await row(), title);
       await emit("GivesNot", "first-chat", "LinkOf", "first-chat", "late");
       assert.equal((await seen())[3], "刚才复制的内容不能用。late");
