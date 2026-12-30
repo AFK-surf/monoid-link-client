@@ -10,22 +10,41 @@
 static JavaVM *g_jvm = NULL;
 static jclass g_bridge_cls = NULL;
 static jobject g_app_ctx = NULL;
+/* 0 = unattached, 2 = attaching, 1 = attached (immutable for process lifetime). */
+static int g_attached = 0;
 
 JNIEXPORT void JNICALL
 Java_dev_monoid_link_KeystoreBridge_nativeAttach(JNIEnv *env, jclass cls, jobject ctx) {
-  if ((*env)->GetJavaVM(env, &g_jvm) != JNI_OK) return;
-  if (g_bridge_cls) (*env)->DeleteGlobalRef(env, g_bridge_cls);
-  g_bridge_cls = (jclass)(*env)->NewGlobalRef(env, cls);
-  if (g_app_ctx) (*env)->DeleteGlobalRef(env, g_app_ctx);
-  g_app_ctx = ctx ? (*env)->NewGlobalRef(env, ctx) : NULL;
+  if (__atomic_load_n(&g_attached, __ATOMIC_ACQUIRE) == 1) return;
+  JavaVM *vm = NULL;
+  if ((*env)->GetJavaVM(env, &vm) != JNI_OK) return;
+  jclass bcls = (jclass)(*env)->NewGlobalRef(env, cls);
+  if (!bcls) return;
+  jobject actx = ctx ? (*env)->NewGlobalRef(env, ctx) : NULL;
+  if (ctx && !actx) {
+    (*env)->DeleteGlobalRef(env, bcls);
+    return;
+  }
+  int expected = 0;
+  if (!__atomic_compare_exchange_n(&g_attached, &expected, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    (*env)->DeleteGlobalRef(env, bcls);
+    if (actx) (*env)->DeleteGlobalRef(env, actx);
+    return;
+  }
+  g_jvm = vm;
+  g_bridge_cls = bcls;
+  g_app_ctx = actx;
+  __atomic_store_n(&g_attached, 1, __ATOMIC_RELEASE);
 }
 
 /* The VM `nativeAttach` was told, for secret_android.c. */
-JavaVM *mlk_android_vm(void) { return g_jvm; }
+JavaVM *mlk_android_vm(void) {
+  return __atomic_load_n(&g_attached, __ATOMIC_ACQUIRE) == 1 ? g_jvm : NULL;
+}
 
 static JNIEnv *mlk_jni_env(int *out_detach) {
   *out_detach = 0;
-  if (!g_jvm || !g_bridge_cls) return NULL;
+  if (__atomic_load_n(&g_attached, __ATOMIC_ACQUIRE) != 1 || !g_jvm || !g_bridge_cls) return NULL;
   JNIEnv *env = NULL;
   jint st = (*g_jvm)->GetEnv(g_jvm, (void **)&env, JNI_VERSION_1_6);
   if (st == JNI_EDETACHED) {
