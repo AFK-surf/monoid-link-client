@@ -229,10 +229,19 @@ async function page(t, code = square) {
     res.writeHead(reply.status, Object.fromEntries(reply.headers));
     res.end(Buffer.from(await reply.arrayBuffer()));
   });
-  async function on({ userAgent, platform, touch, width }, lang = "en") {
+  let base = "";
+  async function on({ userAgent, platform, touch, width }, lang = "en", opts = {}) {
     await driver.cdp("Network.setUserAgentOverride", { userAgent, platform, acceptLanguage: lang });
     await driver.cdp("Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: 5 });
+    if (base && opts.height) {
+      await driver.cdp("Emulation.setDeviceMetricsOverride", { width, height: opts.height, mobile: true, deviceScaleFactor: 1 });
+      const loaded = driver.navigation("Page.loadEventFired");
+      await driver.cdp("Page.navigate", { url: base + "/app" });
+      await loaded;
+      return;
+    }
     await driver.open(width, "/app");
+    if (!base) base = await driver.read("location.origin");
   }
   return { ...driver, on, publish(next) { release = next; } };
 }
@@ -305,11 +314,12 @@ test("neither the width nor a browser that hides its name changes what a device 
 
 test("a short or narrow screen shows all of it, even with letters twice as large", { timeout: 60000 }, async t => {
   const { on, read, frame, cdp } = await page(t);
+  const sizes = [[320, 568, 16], [320, 568, 32], [568, 320, 32], [844, 390, 32]];
   for (const [kind, device] of Object.entries({ ...devices, inside })) {
     for (const lang of locales) {
-      await on(device, lang);
-      for (const [width, height, size] of [[320, 568, 16], [320, 568, 32], [568, 320, 32], [844, 390, 32]]) {
-        await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 1 });
+      await on({ ...device, width: sizes[0][0] }, lang, { height: sizes[0][1] });
+      for (const [i, [width, height, size]] of sizes.entries()) {
+        if (i > 0) await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 1 });
         await read(`document.documentElement.style.fontSize = "${size}px"`);
         await frame();
         const [room, wide, tall, boxes] = await read(`(() => {
