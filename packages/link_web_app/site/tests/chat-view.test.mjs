@@ -946,6 +946,53 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
     }
   });
 
+  await t.test("the join notice takes the place of the invitation even during a repaint", async () => {
+    for (const width of [390, 1280]) {
+      await cdp("Emulation.setTouchEmulationEnabled", { enabled: width === 390 });
+      await firstMessage(width, "zh");
+      await emit("RoomTask", "old", "first");
+      await tap("#invite", null, null, width === 390);
+      // The room can change again between the page painting the footer and
+      // the list painting the messages. Keep the notice with its own footer.
+      const frames = await track(`
+        chat.receive({ t: "RoomTask", a: ["old", "first"] });
+        requestAnimationFrame(() => {
+          chat.receive({ t: "HydrateChannel", a: [${JSON.stringify(channel("old", "peer"))}] });
+          chat.receive({ t: "HydrateMessage", previous: -1, position: 1, a: [{
+            channel_id: "old", seq: "1", row: "1", note: { t: "PersonIn", text: "Maya joined" },
+            shown_body: "Maya joined", mine: false, agent: false, sent_at_ms: "700",
+          }] });
+        });
+      `);
+      const first = frames[0].y;
+      if (width === 390) {
+        const gap = `(() => {
+          const box = s => document.querySelector(".msg-center " + s).getBoundingClientRect();
+          return box(".msg-scroll").bottom - box(".msg-last").bottom;
+        })()`;
+        assert(await read('!!document.querySelector(".msg-center .msg-last.msg-note")'));
+        const below = await read(gap);
+        assert(Math.abs(below) <= 1, `leaves ${below}px below the notice`);
+        assert(frames.filter((r, i) => i && r.y !== frames[i - 1].y).length <= 1, "the first line jumps and comes back");
+        // A keyboard can briefly leave less room than the two rows need.
+        const resize = async height => {
+          await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 1 });
+          await frame();
+          assert(Math.abs(await read(gap)) <= 1, `last row displaced at height ${height}`);
+        };
+        await resize(276);
+        await resize(844);
+        // A reply can arrive while the keyboard still takes half the screen.
+        await resize(448);
+        await say("2", 2);
+        await run(`addEventListener("resize", () => { window.onGrowth = ${gap}; }, { once: true })`);
+        await resize(844);
+        assert(Math.abs(await read("window.onGrowth")) <= 1, "the reply jumps after the keyboard closes");
+        assert.equal(await read('document.querySelector(".msg-center .msg-last .msg-words").textContent'), "same");
+      } else assert(frames.every(r => r.y === first), "the first line moves on desktop");
+    }
+  });
+
   await t.test("copying the AI instructions twice keeps the first message in place in all five languages", async () => {
     for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
       await firstMessage(1060, lang);
