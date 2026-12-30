@@ -253,7 +253,7 @@ class Lane {
     }
   }
 
-  paint({ target, clear = 28, follow, inviting } = {}) {
+  paint({ target, clear = 28, follow, opening } = {}) {
     const h = this.view.clientHeight;
     if (!h) {
       this.spring = null;
@@ -297,18 +297,20 @@ class Lane {
     } while (this.height(start) > position() ||
       (end < this.rows.length && this.height(end) < position() + h));
     this.extent = this.height();
-    // Keep an opening sentence next to the invitation. When the controls
-    // leave, use their space for the next replies without moving that sentence.
-    let lead = this.height(start);
-    if ((inviting || this.firstY != null) && this.rows.length && this.extent < h) {
+    // Keep the opening sentence next to the invitation. When the controls
+    // leave, their space can hold replies without moving the first line.
+    let lead = this.height(start) + "px";
+    // A keyboard can hide even a short exchange. Keep its position until
+    // the reader scrolls or the first row leaves the mounted window.
+    if (start || this.reading || !this.rows.length) this.firstY = null;
+    else if (opening || this.firstY != null) {
       const { top, height } = this.view.getBoundingClientRect();
-      const room = height - this.extent;
-      lead = Math.max(0, inviting ? room : Math.min(room, this.firstY - top));
-      this.firstY = top + lead;
-    } else this.firstY = null;
-    this.before.style.height = lead + "px";
-    // The opening sentence must fit even before the next paint measures
-    // the space taken by a keyboard. Never cap a spacer for unmounted rows.
+      if (opening) this.firstY = top + Math.max(0, height - this.extent);
+      lead = opening ? "100%" : Math.max(0, this.firstY - top) + "px";
+    }
+    this.before.style.height = lead;
+    // Let the browser fill or reclaim the space as the keyboard moves,
+    // even before the next paint. Never cap a spacer for unmounted rows.
     this.before.style.maxHeight = this.firstY == null ? "" : `max(0px, 100% - ${this.extent}px)`;
     this.after.style.height = this.extent - this.height(end) + "px";
     this.limit.style.setProperty("--extent", this.extent + "px");
@@ -577,7 +579,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     root.replaceChildren(board);
     let state, source, frame, picked = places.picked, target, dialog, both, folded, split, wide, dirty, tap;
     const arrivals = new Set();
-    let sent = 0, rightSent = 0, hasAI = false, last = 0, told = 0;
+    let sent = 0, rightSent = 0, hasAI = false, joined = false, last = 0, told = 0;
     const opened = Date.now();
     const zone = new Date().getTimezoneOffset() * 60000;
     const day = ms => Math.floor((ms - zone) / 86400000);
@@ -927,7 +929,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       if (reset || folded !== collapse || (boundary !== through && !forward)) {
         rebuild(main);
         from = sent = last = told = 0;
-        hasAI = false;
+        hasAI = joined = false;
         tail = newest = null;
       } else if (forward && tail) {
         ({ from, sent, last, told } = tail);
@@ -985,6 +987,7 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
           addSummary();
         }
         if (event(m)) {
+          if (m.note?.t === "PersonIn") joined = true;
           if (folded && (m.note?.t === "AiIn" || m.note?.t === "AiLeft")) continue;
         } else if (m.agent) {
           hasAI = true;
@@ -1073,7 +1076,10 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       dirty = false;
       // When human messages move to the sides, all lanes start together.
       if (split) main.firstY = null;
-      main.paint({ target, clear: phone ? 16 : 28, inviting: state.inviting && !hasAI && !state.status });
+      // On phones let the notice and replies fill the space the copy
+      // receipt and keyboard leave. Desktop keeps the first line still.
+      const opening = joined ? phone && main.firstY != null : state.inviting && !hasAI && !state.status;
+      main.paint({ target, clear: phone ? 16 : 28, opening });
       arrivals.clear();
       if (main.spring) schedule();
       target = null;
@@ -1090,11 +1096,15 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       show(next, sync) {
         // The real room replaces the provisional one in draw(). Fill the
         // new board in that frame so the first bubble never disappears.
-        const first = !state;
+        // The list reads a live array. Paint with the invitation controls
+        // so a join arriving next frame cannot use the old footer's height.
+        const now = !state || sync || state.inviting || next.inviting;
         state = next;
         dirty = true;
-        if (first || sync) paint();
-        else schedule();
+        if (now) {
+          cancelAnimationFrame(frame);
+          paint();
+        } else schedule();
       },
       close() {
         clearTimeout(tap);
