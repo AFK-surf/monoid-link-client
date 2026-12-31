@@ -309,18 +309,20 @@ export async function completeCommaOAuth({
     return { ok: false, status: 0, error: "state_expired" };
   }
 
+  const pendingRoom = saved.pending_room ?? null;
+
   const oauthError = params.get("error");
   if (oauthError) {
-    return { ok: false, status: 0, error: "oauth_error", detail: oauthError };
+    return { ok: false, status: 0, error: "oauth_error", detail: oauthError, pendingRoom };
   }
 
   const code = params.get("code") ?? "";
   if (!code) {
-    return { ok: false, status: 0, error: "missing_code" };
+    return { ok: false, status: 0, error: "missing_code", pendingRoom };
   }
 
   if (pageOrigin && saved.page_origin && pageOrigin !== saved.page_origin) {
-    return { ok: false, status: 0, error: "origin_mismatch" };
+    return { ok: false, status: 0, error: "origin_mismatch", pendingRoom };
   }
 
   const targetOrigin =
@@ -328,11 +330,11 @@ export async function completeCommaOAuth({
       ? validateHttpsOrLoopbackOrigin(commaOrigin)
       : commaApiOrigin(pageOrigin || saved.page_origin);
   if (!targetOrigin) {
-    return { ok: false, status: 0, error: "invalid_origin" };
+    return { ok: false, status: 0, error: "invalid_origin", pendingRoom };
   }
 
   if (typeof saved.verifier !== "string" || !saved.verifier || typeof saved.nonce !== "string" || !saved.nonce) {
-    return { ok: false, status: 0, error: "invalid_state" };
+    return { ok: false, status: 0, error: "invalid_state", pendingRoom };
   }
 
   let resp;
@@ -355,11 +357,11 @@ export async function completeCommaOAuth({
       }),
     });
   } catch {
-    return { ok: false, status: 0, error: "network_error" };
+    return { ok: false, status: 0, error: "network_error", pendingRoom };
   }
 
   if (isRedirectResponse(resp)) {
-    return { ok: false, status: resp.status || 0, error: "redirect_blocked" };
+    return { ok: false, status: resp.status || 0, error: "redirect_blocked", pendingRoom };
   }
 
   const data = await readJsonSafe(resp);
@@ -368,12 +370,13 @@ export async function completeCommaOAuth({
       ok: false,
       status: resp.status,
       error: mapCommaAuthError(resp.status, extractBodyCode(data)),
+      pendingRoom,
     };
   }
 
   const token = typeof data?.token === "string" ? data.token : "";
   if (!token) {
-    return { ok: false, status: resp.status, error: "missing_token" };
+    return { ok: false, status: resp.status, error: "missing_token", pendingRoom };
   }
 
   return {
@@ -382,7 +385,7 @@ export async function completeCommaOAuth({
     token,
     user: data.user ?? null,
     workspaceBootstrap: data.workspace_bootstrap ?? null,
-    pendingRoom: saved.pending_room ?? null,
+    pendingRoom,
     commaOrigin: targetOrigin,
   };
 }
@@ -853,8 +856,27 @@ export async function handleCommaCallback(queryString, hooks, options = {}) {
     nowMs: options.nowMs,
   });
   if (mySeq !== sheetSeq) return { ok: false, error: "cancelled" };
+  const pendingRoom = typeof res.pendingRoom === "string"
+    ? res.pendingRoom
+    : typeof res.pendingRoom?.channel_id === "string"
+      ? res.pendingRoom.channel_id
+      : "";
+  const makeRetry = (flowOptions) => {
+    if (!pendingRoom) {
+      return () => runJoinFlow(view, hooks, w, mySeq, flowOptions);
+    }
+    const retryForRoom = () => {
+      if (mySeq !== sheetSeq) return { ok: false, error: "cancelled" };
+      if (hooks.selectRoom?.(pendingRoom) === true && hooks.roomId?.() === pendingRoom) {
+        return runJoinFlow(view, hooks, w, mySeq, flowOptions);
+      }
+      renderError(view, hooks, w, "room_not_found", retryForRoom);
+      return { ok: false, error: "room_not_found" };
+    };
+    return retryForRoom;
+  };
   if (!res.ok) {
-    renderError(view, hooks, w, res.error, () => runJoinFlow(view, hooks, w, mySeq, options));
+    renderError(view, hooks, w, res.error, makeRetry(options));
     return res;
   }
   setCommaSession({
@@ -863,20 +885,8 @@ export async function handleCommaCallback(queryString, hooks, options = {}) {
     user: res.user,
     workspaceBootstrap: res.workspaceBootstrap,
   });
-  const pendingRoom = typeof res.pendingRoom === "string"
-    ? res.pendingRoom
-    : typeof res.pendingRoom?.channel_id === "string"
-      ? res.pendingRoom.channel_id
-      : "";
   if (pendingRoom) {
-    const retryMissing = () => {
-      if (mySeq !== sheetSeq) return { ok: false, error: "cancelled" };
-      if (hooks.selectRoom?.(pendingRoom) === true && hooks.roomId?.() === pendingRoom) {
-        return runJoinFlow(view, hooks, w, mySeq, { ...options, commaOrigin: res.commaOrigin });
-      }
-      renderError(view, hooks, w, "room_not_found", retryMissing);
-      return { ok: false, error: "room_not_found" };
-    };
+    const retryMissing = makeRetry({ ...options, commaOrigin: res.commaOrigin });
     if (hooks.selectRoom?.(pendingRoom) !== true || hooks.roomId?.() !== pendingRoom) {
       renderError(view, hooks, w, "room_not_found", retryMissing);
       return { ok: false, error: "room_not_found" };
