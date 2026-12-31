@@ -711,6 +711,44 @@ test("openCommaSheet and handleCommaCallback cover picker, OAuth resume, 401 re-
     const switchRes = await switchSheet.start();
     assert.deepEqual(switchRes, { ok: false, error: "cancelled" });
     assert.equal(switchAttempts, 1);
+
+    // Draft room (roomId starts "") that gains an id ("ch_new") during requestInvite() succeeds
+    currentRoom = "";
+    closed = false;
+    notice = "";
+    let draftJoinAttempts = 0;
+    const draftHooks = {
+      ...hooks,
+      requestInvite: async () => {
+        currentRoom = "ch_new";
+        return { text: "echo mlk3_draft_new_12345 | monoid-link room join" };
+      },
+    };
+    const draftSheet = mod.openCommaSheet(draftHooks, {
+      fetchImpl: async () => {
+        draftJoinAttempts += 1;
+        return jsonResp(200, { session_id: "s_draft", status: "joined" });
+      },
+    });
+    const draftRes = await draftSheet.start();
+    assert.equal(draftRes.ok, true);
+    assert.equal(draftJoinAttempts, 1);
+    assert.equal(closed, true);
+    assert.equal(notice, "Comma 已加入这个聊天。");
+
+    // Draft room latched to "ch_new" still cancels if room switches to "ch_other" during 503 retry wait
+    currentRoom = "";
+    let draftRetryAttempts = 0;
+    const draftRetrySheet = mod.openCommaSheet(draftHooks, {
+      sleepFn: async () => { currentRoom = "ch_other"; },
+      fetchImpl: async () => {
+        draftRetryAttempts += 1;
+        return jsonResp(503, { error: "workspace_provisioning", retry_after_seconds: 2 });
+      },
+    });
+    const draftRetryRes = await draftRetrySheet.start();
+    assert.deepEqual(draftRetryRes, { ok: false, error: "cancelled" });
+    assert.equal(draftRetryAttempts, 1);
     currentRoom = "ch-1";
 
     // Callback with missing pendingRoom shows joinFailed and NEVER calls requestInvite()

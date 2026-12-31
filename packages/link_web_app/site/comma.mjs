@@ -748,9 +748,9 @@ function renderError(view, hooks, w, code, onRetry) {
 
 async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate, sleepFn }) {
   const options = { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate, sleepFn };
-  const targetRoomId = hooks.roomId?.() || "";
+  let targetRoomId = hooks.roomId?.() || "";
   const stale = () => mySeq !== sheetSeq;
-  const aborted = () => stale() || (hooks.roomId?.() || "") !== targetRoomId;
+  const aborted = () => stale() || (targetRoomId !== "" && (hooks.roomId?.() || "") !== targetRoomId);
   const sleep = sleepFn || (ms => new Promise(resolve => setTimeout(resolve, ms)));
   if (!hasCommaSession()) {
     renderBusy(view, w, w.openingLogin);
@@ -777,6 +777,7 @@ async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serv
   renderBusy(view, w, w.joining);
   const inviteData = await hooks.requestInvite();
   if (aborted()) return { ok: false, error: "cancelled" };
+  if (!targetRoomId) targetRoomId = hooks.roomId?.() || "";
   const invite = inviteData ? extractMlk3Invite(inviteData.text) : null;
   if (!invite) {
     renderError(view, hooks, w, "invalid_invite", () => runJoinFlow(view, hooks, w, mySeq, options));
