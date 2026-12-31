@@ -292,8 +292,10 @@ async function page(t, serve, ui) {
   shared.addSession(sessionId, { errors, events });
   const rawCdp = (method, params = {}) => shared.send(method, params, sessionId);
   let painted = false;
+  let lastMetrics = null;
   const cdp = (method, params = {}) => {
     if (/^(Page|Emulation|Input|DOM|Network)\./.test(method)) painted = false;
+    if (method === "Emulation.setDeviceMetricsOverride") lastMetrics = null;
     return rawCdp(method, params);
   };
   t.after(async () => {
@@ -343,16 +345,22 @@ async function page(t, serve, ui) {
   }
   let opened = false;
   async function open(width, path = "/", deviceScaleFactor = 1) {
+    const mobile = width < 768;
+    const metrics = `${width}x${mobile ? 844 : 820}:${mobile}:${deviceScaleFactor}`;
+    const sameViewport = opened && lastMetrics === metrics;
     // A resized previous page can push a mobile history entry while the
-    // next navigation is in flight. A new target is already on about:blank.
-    if (opened) {
+    // next navigation is in flight. A new target is already on about:blank,
+    // and staying on identical viewport metrics emits no resize.
+    if (opened && !sameViewport) {
       const left = navigation("Page.loadEventFired");
       await cdp("Page.navigate", { url: "about:blank" });
       await left;
     }
     opened = true;
-    const mobile = width < 768;
-    await cdp("Emulation.setDeviceMetricsOverride", { width, height: mobile ? 844 : 820, mobile, deviceScaleFactor });
+    if (!sameViewport) {
+      await cdp("Emulation.setDeviceMetricsOverride", { width, height: mobile ? 844 : 820, mobile, deviceScaleFactor });
+      lastMetrics = metrics;
+    }
     const loaded = navigation("Page.loadEventFired");
     await cdp("Page.navigate", { url: origin + path });
     await loaded;
