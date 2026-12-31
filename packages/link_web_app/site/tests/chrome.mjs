@@ -290,7 +290,12 @@ async function page(t, serve, ui) {
 
   const errors = [], events = new EventEmitter();
   shared.addSession(sessionId, { errors, events });
-  const cdp = (method, params = {}) => shared.send(method, params, sessionId);
+  const rawCdp = (method, params = {}) => shared.send(method, params, sessionId);
+  let painted = false;
+  const cdp = (method, params = {}) => {
+    if (/^(Page|Emulation|Input|DOM|Network)\./.test(method)) painted = false;
+    return rawCdp(method, params);
+  };
   t.after(async () => {
     let corners = [];
     try {
@@ -310,17 +315,25 @@ async function page(t, serve, ui) {
     assert.deepEqual(errors, []);
     assert.deepEqual(corners, []);
   });
-  await Promise.all([cdp("Runtime.enable"), cdp("Page.enable")]);
+  await Promise.all([rawCdp("Runtime.enable"), rawCdp("Page.enable")]);
   // Match Linux Chrome's generic fixed-width font in Headless Shell.
-  if (shell) await cdp("Page.setFontFamilies", { fontFamilies: { fixed: "monospace" } });
+  if (shell) await rawCdp("Page.setFontFamilies", { fontFamilies: { fixed: "monospace" } });
 
-  async function read(expression) {
-    const out = await cdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+  async function rawRead(expression) {
+    const out = await rawCdp("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
     if (out.exceptionDetails) throw new Error(out.exceptionDetails.exception?.description || out.exceptionDetails.text);
     return out.result.value;
   }
-  const frame = (update = "") => read(update +
-    "\n;new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(() => ok())))");
+  function read(expression) {
+    painted = false;
+    return rawRead(expression);
+  }
+  const frame = async (update = "") => {
+    const out = await rawRead(update +
+      "\n;new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(() => ok())))");
+    painted = true;
+    return out;
+  };
   async function navigation(method) {
     try {
       await once(events, method, { signal: AbortSignal.timeout(5000) });
@@ -354,7 +367,8 @@ async function page(t, serve, ui) {
   }
   async function pressAndRelease(selector, whilePressed, rightInset, touch) {
     // A key can send a command before the corresponding row is painted.
-    await frame();
+    // Skip the redundant double-rAF when the last step already awaited one.
+    if (!painted) await frame();
     // On desktop the editor moves up and widens when a chat opens. Measure
     // its controls after both transitions so the press lands where we aimed.
     if (ui && ["#ime", "#send"].includes(selector)) {
