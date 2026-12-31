@@ -184,14 +184,12 @@ function headlines() {
   return words && JSON.parse(words)[lang];
 }
 
-// Only a prompt, definite absence can skip the wait for the real,
-// all-account read. An older installation need not have left a marker.
+// Only a definite absence can skip the wait for the real, all-account
+// read. An older installation need not have left a marker.
 async function noDatabase() {
-  const start = performance.now();
   try {
     const list = await indexedDB.databases();
-    return performance.now() - start <= 100 && Array.isArray(list) &&
-      list.every(db => typeof db?.name === "string" && db.name !== __LINK_STORE__);
+    return Array.isArray(list) && list.every(db => typeof db?.name === "string" && db.name !== __LINK_STORE__);
   } catch {
     return false;
   }
@@ -216,6 +214,12 @@ function reserveEditor() {
   if (words) first = placeEditor(words, assets.app, phone, signal);
 }
 
+function revealSite() {
+  if (!attempt && !location.hash && !document.querySelector("#boot:not([hidden])")) {
+    first?.showSite();
+  }
+}
+
 // Give the database list a chance to arrive before laying out the
 // controls. A slow read may hide the title but never delays a frame.
 async function firstVisit() {
@@ -232,8 +236,10 @@ async function firstVisit() {
     const frame = requestAnimationFrame(reserveEditor);
     const show = await empty;
     cancelAnimationFrame(frame);
+    if (attempt || location.hash) return;
     reserveEditor();
-    if (show && !attempt && !location.hash && !document.querySelector("#boot:not([hidden])")) first?.showSite();
+    if (show) revealSite();
+    else listing.then(ok => { if (ok) revealSite(); });
     const editor = document.getElementById("ime");
     if (editor?.autofocus && document.activeElement === document.body &&
         !attempt && !location.hash && !document.querySelector("#boot:not([hidden])")) {

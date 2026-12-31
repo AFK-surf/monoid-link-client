@@ -1059,19 +1059,236 @@ pageTest("pre-edit text begun before the script stays under the input method thr
 for (const [mode, list] of [
   ["missing", "undefined"], ["throws", "() => { throw Error() }"], ["rejected", "async () => { throw Error() }"],
   ["unknown", "async () => [{}]"], ["pending", "() => new Promise(() => {})"],
-  ["late", "() => new Promise(resolve => setTimeout(() => resolve([]), 160))"],
 ]) {
   pageTest("restore decides whether to show the site when listing chat databases fails (" + mode + ")", async t => {
     const { cdp, open, read, mount, ready } = await holdHome(t);
     await watchSite(cdp);
     await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = " + list });
     await open(390);
-    if (mode === "late") await read("new Promise(resolve => setTimeout(resolve, 200))");
     assert.deepEqual(await read("uncovered"), []);
     await mount();
     assert.equal(await read('getComputedStyle(document.getElementById("app")).opacity'), "1");
     await ready();
     assert(await read('document.querySelector("#hero h1").checkVisibility()'));
+  });
+}
+
+async function expireEmptyList(read, frame) {
+  await read(`new Promise(resolve => {
+    const check = () => (document.getElementById("ime") && window.expireEmpty)
+      ? resolve() : setTimeout(check, 2);
+    check();
+  })`);
+  await read("window.expireEmpty()");
+  await read(`new Promise(resolve => {
+    const check = () => !document.documentElement.classList.contains("checking")
+      ? resolve() : setTimeout(check, 2);
+    check();
+  })`);
+  await frame();
+}
+
+async function saveStoredChat(read) {
+  return read(`(async () => {
+    const store = await import("/store.mjs");
+    const db = await store.openStoreDb(indexedDB);
+    await store.claimOwner(db, "sample");
+    const text = JSON.stringify({ v: 3, user_id: "reader", session_token: "offline",
+      session_expires_at_ms: Date.now() + 86400000, channels: [{ channel_id: "a", peer_user_id: "peer",
+        peer_name: "Maya", peer_account_type: "guest" }], messages_kept: 0 });
+    const saved = await store.saveEncryptedState(db, "sample", crypto.subtle, crypto, [[0, { text, count: 0, parts: [] }]]);
+    db.close();
+    if (!saved.ok || localStorage.length) throw Error("expected a stored chat and no marker");
+    return indexedDB.databases();
+  })()`);
+}
+
+pageTest("a late empty database list reveals the headline before mount", async t => {
+  const { cdp, open, read, frame, mount, ready } = await holdHome(t);
+  await watchSite(cdp);
+  await controlEmptyTimeout(cdp);
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    let resolveList;
+    indexedDB.databases = () => new Promise(resolve => { resolveList = resolve; });
+    window.releaseList = list => resolveList?.(list);
+  ` });
+  try {
+    await open(390);
+    await expireEmptyList(read, frame);
+    assert.deepEqual(await read(`[document.documentElement.classList.contains("checking"),
+      document.querySelector("#hero h1").checkVisibility({ visibilityProperty: true }),
+      uncovered, document.activeElement.id]`), [false, false, [], "ime"]);
+    const rect = 'document.getElementById("ime").getBoundingClientRect().toJSON()';
+    const before = await read(rect);
+    await read("window.releaseList([])");
+    await frame();
+    assert.deepEqual(await read(`[performance.getEntriesByName("composer-mounted").length,
+      document.querySelector("#hero h1").checkVisibility({ visibilityProperty: true }),
+      document.getElementById("site-bar").checkVisibility({ visibilityProperty: true })]`), [0, true, true]);
+    assert.deepEqual(await read(rect), before);
+    await mount();
+    assert.deepEqual(await read(`[document.querySelector("#hero h1").checkVisibility({ visibilityProperty: true }),
+      document.getElementById("site-bar").checkVisibility({ visibilityProperty: true })]`), [true, true]);
+    assert.deepEqual(await read(rect), before);
+    await ready();
+    assert.deepEqual(await read(`[document.querySelector("#hero h1").checkVisibility({ visibilityProperty: true }),
+      document.getElementById("site-bar").checkVisibility({ visibilityProperty: true })]`), [true, true]);
+    assert.deepEqual(await read(rect), before);
+  } finally {
+    await read("window.releaseList?.([])").catch(() => {});
+  }
+});
+
+pageTest("a late empty database list preserves typing, scroll position, selection and focus at large text", async t => {
+  const { cdp, open, read, frame, type, mount, ready, navigation } = await holdHome(t);
+  await open(320, "/blank");
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 3 });
+  await controlEmptyTimeout(cdp);
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.focusCalls = 0;
+    const origFocus = HTMLElement.prototype.focus;
+    HTMLElement.prototype.focus = function(...args) {
+      window.focusCalls++;
+      return origFocus.apply(this, args);
+    };
+    let resolveList;
+    indexedDB.databases = () => new Promise(resolve => { resolveList = resolve; });
+    window.releaseList = list => resolveList?.(list);
+    new MutationObserver((_, observer) => {
+      if (!document.documentElement) return;
+      document.documentElement.style.fontSize = "32px";
+      observer.disconnect();
+    }).observe(document, { childList: true });
+  ` });
+  try {
+    const loaded = navigation("Page.loadEventFired");
+    await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+    await loaded;
+    await frame();
+    await expireEmptyList(read, frame);
+    assert.equal(await read('document.querySelector("#hero h1").checkVisibility({ visibilityProperty: true })'), false);
+    assert.equal(await read("document.activeElement.id"), "ime");
+    await type("hello");
+    await read('document.getElementById("ime").setSelectionRange(1, 4, "backward")');
+    await frame();
+    const snap = `(() => {
+      const ime = document.getElementById("ime");
+      return {
+        rect: ime.getBoundingClientRect().toJSON(),
+        scrollTop: document.body.scrollTop,
+        active: document.activeElement?.id,
+        value: ime.value,
+        start: ime.selectionStart,
+        end: ime.selectionEnd,
+        direction: ime.selectionDirection,
+        focusCalls: window.focusCalls,
+      };
+    })()`;
+    const before = await read(snap);
+    assert(before.scrollTop > 0, "expected scrolled editor, got " + before.scrollTop);
+    assert.deepEqual([before.active, before.value, before.start, before.end, before.direction],
+      ["ime", "hello", 1, 4, "backward"]);
+    await read("window.releaseList([])");
+    await frame();
+    assert.equal(await read('document.querySelector("#hero h1").checkVisibility({ visibilityProperty: true })'), true);
+    assert.deepEqual(await read(snap), before);
+    await mount();
+    assert.equal(await read('document.querySelector("#hero h1").checkVisibility({ visibilityProperty: true })'), true);
+    assert.deepEqual(await read(snap), before);
+    await ready();
+    assert.equal(await read('document.querySelector("#hero h1").checkVisibility({ visibilityProperty: true })'), true);
+    assert.deepEqual(await read(snap), before);
+  } finally {
+    await read("window.releaseList?.([])").catch(() => {});
+  }
+});
+
+pageTest("a late empty database list does not reopen the site after touching a phone composer", async t => {
+  const { cdp, open, read, frame, tap, type, mount, ready } = await holdHome(t);
+  await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await watchSite(cdp);
+  await controlEmptyTimeout(cdp);
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    let resolveList;
+    indexedDB.databases = () => new Promise(resolve => { resolveList = resolve; });
+    window.releaseList = list => resolveList?.(list);
+  ` });
+  try {
+    await open(390, "/", 3);
+    await expireEmptyList(read, frame);
+    await tap("#ime", undefined, undefined, true);
+    assert.deepEqual(await read(`(() => {
+      const app = document.getElementById("app"), ime = document.getElementById("ime");
+      return [app.classList.contains("reserve"), app.classList.contains("front"),
+        ime.hasAttribute("data-touched"), document.getElementById("hero").hidden,
+        document.getElementById("site-bar").hidden];
+    })()`), [false, false, true, true, true]);
+    await type("hello");
+    await frame();
+    const snap = `(() => {
+      const ime = document.getElementById("ime");
+      return {
+        rect: ime.getBoundingClientRect().toJSON(),
+        active: document.activeElement?.id,
+        value: ime.value,
+      };
+    })()`;
+    const before = await read(snap);
+    await read("window.releaseList([])");
+    await frame();
+    assert.deepEqual(await read("uncovered"), []);
+    assert.equal(await read('document.getElementById("hero").hidden'), true);
+    assert.deepEqual(await read(snap), before);
+    await mount();
+    await ready();
+    assert.deepEqual(await read("uncovered"), []);
+    assert.deepEqual(await read(snap), before);
+  } finally {
+    await read("window.releaseList?.([])").catch(() => {});
+  }
+});
+
+for (const [label, afterMount] of [
+  ["before mount with existing store", false],
+  ["after mount with late empty list", true],
+]) {
+  pageTest("a late database list never flashes the site for an existing chat (" + label + ")", async t => {
+    const { cdp, open, read, frame, mount, ready } = await holdHome(t);
+    await open(390, "/blank");
+    const list = await saveStoredChat(read);
+    assert.equal(list.length, 1);
+    const reply = afterMount ? "[]" : JSON.stringify(list);
+    await watchSite(cdp);
+    await controlEmptyTimeout(cdp);
+    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+      if (location.pathname === "/") {
+        let resolveList;
+        indexedDB.databases = () => new Promise(resolve => { resolveList = resolve; });
+        window.releaseList = list => resolveList?.(list);
+      }
+    ` });
+    try {
+      await open(390);
+      await expireEmptyList(read, frame);
+      assert.deepEqual(await read("uncovered"), []);
+      if (afterMount) {
+        await mount();
+        assert.deepEqual(await read("uncovered"), []);
+        await read("window.releaseList(" + reply + ")");
+        await frame();
+        assert.deepEqual(await read("uncovered"), []);
+      } else {
+        await read("window.releaseList(" + reply + ")");
+        await frame();
+        assert.deepEqual(await read("uncovered"), []);
+        await mount();
+        assert.deepEqual(await read("uncovered"), []);
+      }
+      await ready();
+      assert.deepEqual(await read("uncovered"), []);
+    } finally {
+      await read("window.releaseList?.(" + reply + ")").catch(() => {});
+    }
   });
 }
 
