@@ -541,22 +541,29 @@ export function createVadController({
   };
 }
 
+function stableAvatarIdx(key) {
+  let n = 0;
+  for (const c of String(key || "guest")) n = (31 * n + c.codePointAt(0)) >>> 0;
+  return n % 12;
+}
+
 function normalizeParticipant(p) {
   if (!p || typeof p !== "object") return null;
   const pid = String(p.pid || p.participant_id || "");
   if (!pid) return null;
   const name = String(p.display_name || p.name || pid);
-  const avatarIdx = Math.abs(pid.split("").reduce((a, c) => a + c.charCodeAt(0), 0)) % 12;
+  const userId = String(p.user_id || p.root_id || "");
   return {
     pid,
     id: pid,
+    user_id: userId,
     name,
     display_name: name,
     audio_muted: !!p.audio_muted,
     muted: !!p.audio_muted,
     video_muted: !!p.video_muted,
     screen_sharing: !!p.screen_sharing,
-    avatarIdx,
+    avatarIdx: stableAvatarIdx(name || userId || pid),
   };
 }
 
@@ -1208,6 +1215,7 @@ export function mountMeeting({
   sendMeetingEvent = () => {},
   meetingRequest = () => Promise.reject(new Error("unavailable")),
   avatarUrl = idx => assets["avatar" + (idx % 12)] || "",
+  resolveAvatarIdx = null,
   initialMeetings = null,
   onInCallChange = () => {},
   myName = () => "",
@@ -1234,6 +1242,16 @@ export function mountMeeting({
   let inCall = false;
   let guestMode = false;
   let canModerate = false;
+  let myParticipantId = "";
+
+  function avatarIdxFor({ fromMe = false, senderId = "", speaker = "", pid = "" } = {}) {
+    const isMe = !!fromMe || (!!myParticipantId && !!pid && pid === myParticipantId);
+    if (typeof resolveAvatarIdx === "function") {
+      const idx = resolveAvatarIdx({ fromMe: isMe, senderId, speaker, pid });
+      if (Number.isInteger(idx) && idx >= 0 && idx < 12) return idx;
+    }
+    return stableAvatarIdx(String(speaker || senderId || pid || "guest"));
+  }
   let startedSent = false;
   let callId = "";
   let callStartMs = 0;
@@ -1455,7 +1473,12 @@ export function mountMeeting({
       tile.append(v);
     } else {
       const img = el("img", "ml-tile-avatar");
-      img.src = avatarUrl(p.avatarIdx || 0);
+      const avIdx = avatarIdxFor({
+        senderId: p.user_id || "",
+        speaker: p.name || p.display_name || "",
+        pid,
+      });
+      img.src = avatarUrl(avIdx);
       img.alt = p.name || "";
       tile.append(img);
     }
@@ -1501,8 +1524,13 @@ export function mountMeeting({
     if (collapsed) {
       const left = el("div", "ml-collapsed-left");
       const face = el("img", "ml-collapsed-face");
-      face.src = avatarUrl(activePeople[0].avatarIdx || 0);
-      face.alt = activePeople[0].name;
+      const firstPerson = activePeople[0];
+      face.src = avatarUrl(avatarIdxFor({
+        senderId: firstPerson.user_id || "",
+        speaker: firstPerson.name || firstPerson.display_name || "",
+        pid: firstPerson.pid || firstPerson.id || "",
+      }));
+      face.alt = firstPerson.name;
       timerEl = el("span", "ml-timer", elapsed);
       left.append(timerEl, face, el("span", "ml-collapsed-name", activePeople[0].name));
       if (aiTranscribing) left.append(el("span", "ml-ai-pill", w.aiListening));
@@ -1821,6 +1849,7 @@ export function mountMeeting({
         return;
       }
       const session = JSON.parse(res.body || "{}");
+      myParticipantId = String(session.participant_id || "");
       callId = session.call_id || `call-${Date.now()}`;
       callStartMs = session.started_at_ms || Date.now();
       // Server response is the source of truth for ai_transcribing and moderation rights.
@@ -1865,6 +1894,7 @@ export function mountMeeting({
     try {
       const session = await redeemMeetingHandoff(token);
       if (myGen !== sessionGen) return;
+      myParticipantId = String(session.participant_id || "");
       callId = session.call_id || `call-${Date.now()}`;
       callStartMs = Date.now();
       aiTranscribing = !!session.ai_transcribing;
@@ -1922,6 +1952,7 @@ export function mountMeeting({
     stopMediaAndTimer();
     activeRoomId = "";
     callId = "";
+    myParticipantId = "";
     canModerate = false;
     guestMode = false;
     guestError = "";
@@ -1987,11 +2018,12 @@ export function mountMeeting({
         // Strictly validate (channel_id, call_id) BEFORE inserting into transcript.
         if (!inCall || !activeRoomId || !callId) return;
         if (channelId !== activeRoomId || ev.call_id !== callId) return;
-        const avatarIdx = Math.abs(String(senderId || speaker || "").split("").reduce((a, c) => a + c.charCodeAt(0), 0)) % 12;
+        const resolvedSpeaker = ev.speaker || speaker || "Member";
+        const avatarIdx = avatarIdxFor({ fromMe: !!fromMe, senderId, speaker: resolvedSpeaker });
         transcript.push({
           seq,
           senderId,
-          speaker: ev.speaker || speaker || "Member",
+          speaker: resolvedSpeaker,
           words: ev.words,
           startMs: ev.start_ms || sentAtMs,
           sentAtMs,

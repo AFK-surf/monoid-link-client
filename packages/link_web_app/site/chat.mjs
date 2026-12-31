@@ -550,6 +550,18 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (list.length > MEETING_BUFFER_LIMIT) list.shift();
   }
 
+  function resolveMeetingAvatarIdx({ fromMe = false, senderId = "", speaker = "", pid = "" } = {}) {
+    const r = state.current;
+    const normSpeaker = String(speaker || "").trim();
+    const myDisp = String(state.name || "").trim();
+    if (fromMe || (myDisp && normSpeaker && normSpeaker === myDisp)) return currentAvatar ?? 0;
+    const peerDisp = r ? String(peerName(r, w) || "").trim() : "";
+    if (r?.channel?.peer_user_id && ((senderId && senderId === r.channel.peer_user_id) || (peerDisp && normSpeaker && normSpeaker === peerDisp))) {
+      return peerAvatar(r);
+    }
+    return avatarFor(normSpeaker || String(senderId || pid || "guest"));
+  }
+
   function ensureMeeting() {
     if (meetingUI) return Promise.resolve(meetingUI);
     if (meetingLoadPromise) return meetingLoadPromise;
@@ -558,6 +570,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         root,
         assets,
         lang,
+        resolveAvatarIdx: resolveMeetingAvatarIdx,
         getRoom: () => {
           const r = state.current;
           return r?.id ? { id: r.id, writable: writable(r), madeByMe: !!r.channel?.made_by_me } : null;

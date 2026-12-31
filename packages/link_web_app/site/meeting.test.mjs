@@ -470,3 +470,16 @@ test("R4: startOnSite skips home flash for #call=, LocalChatsCleared resets meet
   assert.match(chatCss, /#chat-bar:has\(\.ml-call-btn\.is-active\)/);
   assert.match(chatCss, /@media \(max-width: 360px\)/);
 });
+
+test("R5: meeting avatars unify via resolveAvatarIdx across stage, PiP, and transcript", () => {
+  const chatSrc = fs.readFileSync(new URL("./chat.mjs", import.meta.url), "utf8");
+  assert.match(chatSrc, /function resolveMeetingAvatarIdx\(/);
+  assert.match(chatSrc, /resolveAvatarIdx:\s*resolveMeetingAvatarIdx/);
+  assert.match(chatSrc, /return peerAvatar\(r\)/);
+
+  const meetingSrc = fs.readFileSync(new URL("./meeting.mjs", import.meta.url), "utf8");
+  assert.match(meetingSrc, /function stableAvatarIdx\(/);
+  assert.match(meetingSrc, /function avatarIdxFor\(/);
+  assert.doesNotMatch(meetingSrc, /pid\.split\(""\)\.reduce/);
+  assert.doesNotMatch(meetingSrc, /String\(senderId \|\| speaker \|\| ""\)\.split\(""\)\.reduce/);
+});
