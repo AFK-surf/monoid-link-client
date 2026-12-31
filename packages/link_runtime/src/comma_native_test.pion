@@ -1,0 +1,362 @@
+// Loopback stub tests for `comma_native.pion` (zero external network).
+
+import "fetch"
+import "fs"
+import "http"
+import "json"
+import "link_core"
+import "link_keystore"
+import "link_ui"
+import "url"
+
+fn cmn_must(cond : Bool, msg : String) -> Unit {
+  if !cond { panic(msg) }
+}
+
+fn cmn_get(w : World, target_url : String) -> Int {
+  let req = fetch::request("GET", target_url)
+  fetch::allow_http(req)
+  fetch::no_redirects(req)
+  req.timeout_ms = 5000
+  match fetch::send(w, req) {
+    Ok(r) => r.status
+    Err(_) => -1
+  }
+}
+
+fn cmn_auth_header(raw : String) -> String {
+  let hay = "\n" + ascii_lower_str(raw)
+  let at = hay.index_of("\nauthorization: ")
+  if at < 0 { return "" }
+  let start = at + 15
+  let rest = raw.slice(start, raw.length())
+  let end = rest.index_of("\r\n")
+  str_trim(if end >= 0 { rest.slice(0, end) } else { rest })
+}
+
+test "comma_desktop_oauth_login_native omits resource, enforces cm_ state, and maps auth errors" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let comma_url = "http://127.0.0.1:" + port.to_string()
+  let reply_status = AtomicInt::new(200)
+  let reply_body : Mutex[String] = Mutex::new("")
+  let redirect_mode = AtomicInt::new(0)
+  let seen_body : Mutex[String] = Mutex::new("")
+  let opened_url : Mutex[String] = Mutex::new("")
+  let spoof_status = AtomicInt::new(0)
+  let real_status = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "POST" && target == "/v1/comma/auth/afk-id" {
+          seen_body.update(fn(_old : String) -> String { body })
+          if redirect_mode.load() == 1 {
+            let _ = tcp_write(w, cfd, "HTTP/1.1 302 Found\r\nLocation: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+          } else {
+            let mut rb = ""
+            reply_body.with_lock(fn(v : String) -> Unit { rb = v })
+            mock_http_reply(w, cfd, reply_status.load(), rb)
+          }
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let cb_ch : Channel[String] = Channel::new(16)
+    spawn(s, fn() -> Unit {
+      while true {
+        match cb_ch.recv() {
+          Some(msg) => {
+            if msg == "" { break }
+            let parsed = match url::Url::parse(msg) { Ok(p) => p; Err(e) => panic(e.message) }
+            let qp = http::query_params(parsed.query().unwrap_or(""))
+            let redir = qp.get("redirect_uri").unwrap_or("")
+            let st = qp.get("state").unwrap_or("")
+            spoof_status.store(cmn_get(w, redir + "?code=bad&state=cm_forged"))
+            real_status.store(cmn_get(w, redir + "?code=cm_code_ok&state=" + url_encode_query_native(st)))
+          }
+          None => break
+        }
+      }
+    })
+
+    let cancel_gen = AtomicInt::new(1)
+    let emit = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::OpenUrl(u) => {
+          opened_url.update(fn(_old : String) -> String { u })
+          let _ = cb_ch.try_send(u)
+        }
+        _ => ()
+      }
+    }
+
+    reply_status.store(200)
+    reply_body.update(fn(_old : String) -> String {
+      "{\"token\":\"cm_bearer_test\",\"user\":{\"id\":\"u_cm_1\",\"email\":\"lin@example.com\"},\"workspace_bootstrap\":{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_cm_1\"}}}"
+    })
+    let sess = match comma_desktop_oauth_login_native(w, "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, emit) {
+      Ok(v) => v
+      Err(_) => panic("expected comma login ok")
+    }
+    cmn_must(sess.token == "cm_bearer_test", "token")
+    cmn_must(sess.user_id == "u_cm_1", "user_id")
+    cmn_must(sess.workspace_id == "ws_cm_1", "workspace_id")
+    cmn_must(sess.comma_origin == comma_url, "comma_origin")
+    let mut wt = 0
+    while real_status.load() == 0 && wt < 100 { sleep_ms(w, 10); wt = wt + 1 }
+    cmn_must(spoof_status.load() == 400, "spoofed state rejected")
+    cmn_must(real_status.load() == 200, "real state accepted")
+
+    let mut auth_u = ""
+    opened_url.with_lock(fn(v : String) -> Unit { auth_u = v })
+    let parsed = match url::Url::parse(auth_u) { Ok(p) => p; Err(e) => panic(e.message) }
+    let qp = http::query_params(parsed.query().unwrap_or(""))
+    cmn_must(qp.get("client_id").unwrap_or("") == COMMA_CLIENT_ID, "client_id")
+    cmn_must(qp.get("scope").unwrap_or("") == "openid email", "scope")
+    cmn_must(qp.get("resource") is None, "must omit resource")
+    cmn_must(str_starts_with(qp.get("state").unwrap_or(""), COMMA_STATE_PREFIX), "cm_ state prefix")
+
+    let mut req_body = ""
+    seen_body.with_lock(fn(v : String) -> Unit { req_body = v })
+    let bj = match json::parse(req_body) { Ok(j) => j; Err(_) => panic("bad body") }
+    cmn_must(bj.get_str("code").unwrap_or("") == "cm_code_ok", "code")
+    cmn_must(bj.get_str("client_id").unwrap_or("") == COMMA_CLIENT_ID, "body client_id")
+    cmn_must(bj.get_str("redirect_uri").unwrap_or("") == qp.get("redirect_uri").unwrap_or(""), "redirect_uri")
+    cmn_must(bj.get_str("nonce").unwrap_or("") == qp.get("nonce").unwrap_or(""), "nonce")
+    cmn_must(link_core::login_challenge(bj.get_str("code_verifier").unwrap_or("")) == qp.get("code_challenge").unwrap_or(""), "pkce")
+
+    // Auth error code mappings
+    let auth_cases : Array[(Int, String, String)] = [
+      (400, "{\"error\":\"invalid_afk_id_request\"}", "invalid_request"),
+      (401, "{\"error\":\"invalid_afk_id_token\"}", "invalid_token"),
+      (403, "{\"error\":\"email_not_verified\"}", "email_not_verified"),
+      (403, "{\"error\":\"disabled\"}", "disabled"),
+      (503, "{\"error\":\"afk_id_provider_unavailable\"}", "provider_unavailable"),
+      (503, "{\"error\":\"workspace_unavailable\"}", "workspace_unavailable"),
+    ]
+    for c in auth_cases {
+      reply_status.store(c.0)
+      reply_body.update(fn(_old : String) -> String { c.1 })
+      let er = comma_desktop_oauth_login_native(w, "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, emit)
+      let ok = match (er, c.2) {
+        (Err(CommaError::InvalidRequest(_)), "invalid_request") => true
+        (Err(CommaError::InvalidToken(_)), "invalid_token") => true
+        (Err(CommaError::EmailNotVerified(_)), "email_not_verified") => true
+        (Err(CommaError::Disabled(_)), "disabled") => true
+        (Err(CommaError::ProviderUnavailable(_)), "provider_unavailable") => true
+        (Err(CommaError::WorkspaceUnavailable(_)), "workspace_unavailable") => true
+        _ => false
+      }
+      cmn_must(ok, "unexpected auth error mapping for " + c.2)
+    }
+
+    redirect_mode.store(1)
+    let rr = comma_desktop_oauth_login_native(w, "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, emit)
+    cmn_must(rr is Err(CommaError::RedirectBlocked(302)), "redirect blocked")
+
+    let cancel2 = AtomicInt::new(1)
+    let cancel_emit = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::OpenUrl(_) => cancel2.store(2)
+        _ => ()
+      }
+    }
+    let cancelled = comma_desktop_oauth_login_native(w, "https://auth-staging.afk.surf", comma_url, 10L, cancel2, 1, cancel_emit)
+    cmn_must(cancelled is Err(CommaError::Cancelled), "comma login cancel")
+
+    let _ = cb_ch.try_send("")
+    let _ = cmn_get(w, comma_url + "/quit")
+  })
+  tcp_close(w, lfd)
+}
+
+test "comma_session is sealed at rest (0600), refuses signed-out writes, and is erased by logout and clear_local" (w : World) {
+  let root = "/tmp/mlk-comma-seal-" + clock_now_ms(w).to_string()
+  let dir = account_dir_for_service_native(root, link_core::OFFICIAL_SERVICE_ID, "u-comma-1")
+  keep_keys_in_native(root, KeyStore::InFiles)
+  cmn_must(ensure_private_dir(w, dir).is_ok(), "mkdir")
+
+  let sess = CommaSession::{
+    token: "cm_secret_tok_9876",
+    user_id: "u_cm_1",
+    workspace_id: "ws_cm_1",
+    comma_origin: DEFAULT_COMMA_ORIGIN,
+  }
+  // Signed-out guard: without auth.json, sealed KeyKind::Messages refuses persistence.
+  cmn_must(save_comma_session_native(w, dir, sess) is Err(_), "must refuse write when signed out")
+
+  // Seed auth.json (signed in), then save comma_session.
+  cmn_must(save_json_state(w, dir, "auth", json::Json::obj([
+    ("user_id", json::Json::str("u-comma-1")),
+    ("session_token", json::Json::str("relay_tok")),
+  ])).is_ok(), "save auth")
+  cmn_must(save_comma_session_native(w, dir, sess).is_ok(), "save comma_session")
+
+  let path = state_file_path(dir, COMMA_SESSION_FILE)
+  cmn_must(assert_file_mode_0600(w, path).is_ok(), "comma_session must be 0600")
+  let disk_bytes = match fs_read_bytes(w, path) { Ok(b) => b; Err(e) => panic(e) }
+  cmn_must(is_sealed(disk_bytes), "comma_session must be sealed")
+  cmn_must(!str_contains(disk_bytes.to_string(), "cm_secret_tok_9876"), "bearer token must not appear in plaintext on disk")
+
+  let loaded = match load_comma_session_native(w, dir) { Ok(Some(v)) => v; _ => panic("reload failed") }
+  cmn_must(loaded.token == sess.token && loaded.user_id == sess.user_id && loaded.workspace_id == sess.workspace_id && loaded.comma_origin == sess.comma_origin, "roundtrip mismatch")
+
+  // Sign-out (`clear_auth_session_only_native`) erases comma_session.
+  cmn_must(clear_auth_session_only_native(w, dir).is_ok(), "sign out")
+  cmn_must(!fs_exists(w, path), "sign out must erase comma_session")
+
+  // Full wipe (`clear_local_chats_using_native`) also erases comma_session even if dir removal fails.
+  cmn_must(save_json_state(w, dir, "auth", json::Json::obj([
+    ("user_id", json::Json::str("u-comma-1")),
+    ("session_token", json::Json::str("relay_tok")),
+  ])).is_ok(), "re-save auth")
+  cmn_must(save_comma_session_native(w, dir, sess).is_ok(), "re-save comma_session")
+  let cfg = RelayConfig::{
+    base_url: link_core::DEFAULT_SERVER_URL,
+    session_token: "relay_tok",
+    home_dir: dir,
+    root_home_dir: root,
+  }
+  let wipe_partial = clear_local_chats_using_native(
+    w, cfg, true, fn(_ev : link_ui::Ev) -> Unit { () },
+    fn(_w : World, _target : String) -> Result[Unit, String] { Err("simulated busy") },
+    fn(_s : String) -> Result[Unit, link_keystore::KeystoreErr] { Ok(()) },
+  )
+  cmn_must(wipe_partial is Err(link_ui::Notice::ClearChatsNotDeleted), "partial wipe reports ClearChatsNotDeleted")
+  cmn_must(!fs_exists(w, path), "comma_session must be erased before remove_all finishes")
+
+  // Corrupt file fails closed.
+  let _ = fs::remove_all(w, root)
+  cmn_must(ensure_private_dir(w, dir).is_ok(), "mkdir corrupt")
+  let bad_path = state_file_path(dir, COMMA_SESSION_FILE)
+  cmn_must(write_new_file_0600_unlocked(w, bad_path, "not-json".to_bytes(), true).is_ok(), "write corrupt")
+  cmn_must(load_comma_session_native(w, dir) is Err(_), "corrupt comma_session must fail closed")
+
+  let _ = fs::remove_all(w, root)
+}
+
+test "comma bot join/list/leave enforce Bearer, mlk3_ invite, safe session_id, and error mapping" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let comma_url = "http://127.0.0.1:" + port.to_string()
+  let bot_status = AtomicInt::new(200)
+  let bot_body : Mutex[String] = Mutex::new("")
+  let redir_mode = AtomicInt::new(0)
+  let last_auth : Mutex[String] = Mutex::new("")
+  let last_body : Mutex[String] = Mutex::new("")
+  let last_method : Mutex[String] = Mutex::new("")
+  let last_path : Mutex[String] = Mutex::new("")
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        last_method.update(fn(_old : String) -> String { method })
+        last_path.update(fn(_old : String) -> String { target })
+        last_auth.update(fn(_old : String) -> String { cmn_auth_header(raw) })
+        last_body.update(fn(_old : String) -> String { body })
+        if redir_mode.load() == 1 {
+          let _ = tcp_write(w, cfd, "HTTP/1.1 302 Found\r\nLocation: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        } else {
+          let mut rb = ""
+          bot_body.with_lock(fn(v : String) -> Unit { rb = v })
+          mock_http_reply(w, cfd, bot_status.load(), rb)
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let sess = CommaSession::{
+      token: "cm_bot_tok_xyz",
+      user_id: "u_1",
+      workspace_id: "ws_1",
+      comma_origin: comma_url,
+    }
+
+    bot_status.store(200)
+    bot_body.update(fn(_old : String) -> String {
+      "{\"session_id\":\"cs_1\",\"workspace_id\":\"ws_1\",\"agent_name\":\"Comma\",\"room_number\":\"a1234567\",\"status\":\"joined\"}"
+    })
+    let joined = match comma_join_room_native(w, sess, "mlk3_demo", "https://link.monoid.build", "Comma") {
+      Ok(v) => v
+      Err(_) => panic("expected join ok")
+    }
+    cmn_must(joined.session_id == "cs_1" && joined.room_number == "a1234567" && joined.status == "joined", "join fields")
+    let mut auth_h = ""
+    last_auth.with_lock(fn(v : String) -> Unit { auth_h = v })
+    cmn_must(auth_h == "Bearer cm_bot_tok_xyz", "Bearer header")
+    let mut jb = ""
+    last_body.with_lock(fn(v : String) -> Unit { jb = v })
+    let jj = match json::parse(jb) { Ok(v) => v; Err(_) => panic("bad join json") }
+    cmn_must(jj.get_str("invite").unwrap_or("") == "mlk3_demo", "invite")
+    cmn_must(jj.get_str("server_url").unwrap_or("") == "https://link.monoid.build", "server_url")
+    cmn_must(jj.get_str("bot_name").unwrap_or("") == "Comma", "bot_name")
+
+    // List
+    bot_body.update(fn(_old : String) -> String { "{\"sessions\":[{\"session_id\":\"cs_1\"}]}" })
+    let listed = match comma_list_sessions_native(w, sess) { Ok(v) => v; Err(_) => panic("expected list ok") }
+    cmn_must(listed.length() == 1, "list length")
+
+    // Leave
+    bot_body.update(fn(_old : String) -> String { "{\"left\":true}" })
+    let left = match comma_leave_session_native(w, sess, "cs_1") { Ok(v) => v; Err(_) => panic("expected leave ok") }
+    cmn_must(left, "left=true")
+    let mut lm = ""
+    let mut lp = ""
+    last_method.with_lock(fn(v : String) -> Unit { lm = v })
+    last_path.with_lock(fn(v : String) -> Unit { lp = v })
+    cmn_must(lm == "DELETE" && lp == "/v1/comma/monoid-link/sessions/cs_1", "DELETE path")
+
+    // Input validation
+    cmn_must(comma_join_room_native(w, sess, "mlk2_wrong", "https://link.monoid.build", "Comma") is Err(CommaError::InvalidRequest(_)), "bad invite prefix")
+    cmn_must(comma_join_room_native(w, sess, "mlk3_ok", "http://evil.example", "Comma") is Err(CommaError::InvalidOrigin(_)), "bad server_url")
+    cmn_must(comma_leave_session_native(w, sess, "../other") is Err(CommaError::InvalidRequest(_)), "bad session_id")
+
+    // Error mapping
+    let err_cases : Array[(Int, String, String)] = [
+      (400, "{\"error\":\"bad_invite\"}", "invalid_request"),
+      (401, "{\"error\":\"unauthorized\"}", "unauthorized"),
+      (402, "{\"error\":\"insufficient_credits\"}", "insufficient_credits"),
+      (402, "{\"error\":\"billing_refused\"}", "billing_refused"),
+      (403, "{\"error\":\"disabled\"}", "disabled"),
+      (429, "{\"error\":\"too_many_sessions\"}", "too_many_sessions"),
+      (502, "{}", "service_unavailable"),
+      (503, "{}", "service_unavailable"),
+    ]
+    for c in err_cases {
+      bot_status.store(c.0)
+      bot_body.update(fn(_old : String) -> String { c.1 })
+      let er = comma_join_room_native(w, sess, "mlk3_demo", "https://link.monoid.build", "Comma")
+      let ok = match (er, c.2) {
+        (Err(CommaError::InvalidRequest(_)), "invalid_request") => true
+        (Err(CommaError::Unauthorized(_)), "unauthorized") => true
+        (Err(CommaError::InsufficientCredits(_)), "insufficient_credits") => true
+        (Err(CommaError::BillingRefused(_)), "billing_refused") => true
+        (Err(CommaError::Disabled(_)), "disabled") => true
+        (Err(CommaError::TooManySessions(_)), "too_many_sessions") => true
+        (Err(CommaError::ServiceUnavailable(_)), "service_unavailable") => true
+        _ => false
+      }
+      cmn_must(ok, "unexpected bot error mapping for " + c.2)
+    }
+
+    redir_mode.store(1)
+    cmn_must(comma_list_sessions_native(w, sess) is Err(CommaError::RedirectBlocked(302)), "redirect blocked")
+
+    let _ = cmn_get(w, comma_url + "/quit")
+  })
+  tcp_close(w, lfd)
+}

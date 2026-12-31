@@ -81,7 +81,7 @@ const CORE = "link_web_app.wasm";
 const PAIR = "link_web_pair.wasm";
 const UI_FILES = [
   "boot.css", "favicon.svg", "wipe-hash.js", "signed-in.js",
-  "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css",
+  "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css", "comma.mjs",
   ...locales.flatMap(lang => [`boot-${lang}.mjs`, `pair-${lang}.mjs`]),
 ].sort();
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
@@ -398,6 +398,7 @@ try {
   bundle("pair.css", "pair.css");
   bundle("devices.mjs", "devices.mjs", "esm");
   bundle("devices.css", "devices.css");
+  bundle("comma.mjs", "comma.mjs", "esm");
   const early = {}, headlines = {};
   for (const lang of locales) {
     const shell = shellWords[lang];
