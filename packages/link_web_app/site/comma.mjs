@@ -641,31 +641,31 @@ export function commaPrivacyLines(lang) {
   const l = pickCommaLang(lang);
   if (l === "zh") {
     return [
-      "link.monoid.build 保持零信任，不接触你的邮箱和 Comma 凭据。",
-      "拉入 Comma 只开放当前聊天和你手动授权的电脑操作，完全隔离你在 Comma 内的个人邮件、文档和记忆。",
+      "服务器不接触你的邮箱和 Comma 登录信息。",
+      "拉入 Comma 只开放当前聊天和你手动允许的电脑操作，不会读取你在 Comma 里的个人邮件、文档和记忆。",
     ];
   }
   if (l === "zh-TW") {
     return [
-      "link.monoid.build 保持零信任，不接觸你的信箱和 Comma 憑證。",
-      "拉入 Comma 只開放目前聊天和你手動授權的電腦操作，完全隔離你在 Comma 內的個人郵件、文件和記憶。",
+      "伺服器不接觸你的信箱和 Comma 登入資訊。",
+      "拉入 Comma 只開放目前聊天和你手動允許的電腦操作，不會讀取你在 Comma 裡的個人郵件、文件和記憶。",
     ];
   }
   if (l === "ja") {
     return [
-      "link.monoid.build はゼロトラストを保ち、メールアドレスや Comma の認証情報には触れません。",
-      "Comma を追加しても、このチャットと手動で許可した PC 操作だけが対象です。Comma 内の個人メール・文書・記憶は完全に隔離されます。",
+      "サーバーはメールアドレスや Comma のログイン情報に触れません。",
+      "Comma を追加しても、このチャットと手動で許可した PC 操作だけが開き、Comma 内の個人メール・文書・記憶は読み取りません。",
     ];
   }
   if (l === "ko") {
     return [
-      "link.monoid.build는 제로 트러스트를 유지하며 이메일이나 Comma 자격 증명에 접근하지 않아요.",
-      "Comma를 추가해도 이 대화와 직접 승인한 컴퓨터 작업만 열리며, Comma의 개인 이메일·문서·기억은 완전히 격리돼요.",
+      "서버는 이메일이나 Comma 로그인 정보에 접근하지 않습니다.",
+      "Comma를 추가해도 현재 대화와 직접 허용한 컴퓨터 작업만 열리며, Comma의 개인 이메일·문서·기억은 읽지 않습니다.",
     ];
   }
   return [
-    "link.monoid.build stays zero-trust and never touches your email or Comma credentials.",
-    "Adding Comma only grants access to this chat and computer actions you approve manually. Your personal emails, documents, and memory in Comma stay isolated.",
+    "The server never sees your email or Comma sign-in.",
+    "Adding Comma only opens this chat and computer actions you allow manually. It cannot read your personal emails, documents, or memory in Comma.",
   ];
 }
 

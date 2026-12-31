@@ -58,6 +58,7 @@ test("Web #copy-ai opens Comma picker, joins via loopback without overwriting cl
   await c.read("chat.ready()");
   await c.read("new Promise(r => setTimeout(r, 500))");
   assert.equal(await c.read('document.querySelector("#copy-ai span").textContent'), "叫上我的 AI");
+  assert.equal(await c.read('document.querySelector("#copy-ai").classList.contains("pick")'), true);
   assert.equal(await c.read('document.querySelector("#ai-hint").textContent'), "");
   await c.tap("#copy-ai");
   await waitFor('document.querySelector("#chat-dialog").open && document.querySelector("#dialog-title").textContent === "叫上我的 AI"');
@@ -132,8 +133,9 @@ test("Web #copy-ai opens Comma picker, joins via loopback without overwriting cl
     return false;
   })()`);
   assert.equal(openedPriv, true, "privacy button in account dialog");
-  await waitFor('document.querySelector("#dialog-body").textContent.includes("link.monoid.build 保持零信任")');
+  await waitFor('document.querySelector("#dialog-body").textContent.includes("服务器不接触你的邮箱和 Comma 登录信息")');
   const privText = await c.read('document.querySelector("#dialog-body").textContent');
-  assert.match(privText, /link\.monoid\.build 保持零信任/);
-  assert.match(privText, /完全隔离你在 Comma 内的个人邮件、文档和记忆/);
+  assert.doesNotMatch(privText, /link\.monoid\.build/);
+  assert.match(privText, /服务器不接触你的邮箱和 Comma 登录信息/);
+  assert.match(privText, /不会读取你在 Comma 里的个人邮件、文档和记忆/);
 });

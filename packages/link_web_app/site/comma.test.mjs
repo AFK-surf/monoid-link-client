@@ -465,7 +465,7 @@ test("commaWords, commaPrivacyLines, extractMlk3Invite, and in-memory session li
     assert.ok(w.creditsEmpty.includes("Comma") && w.joinFailed.includes("Comma"));
     const p = mod.commaPrivacyLines(lang);
     assert.equal(p.length, 2);
-    assert.ok(p[0].includes("link.monoid.build") && p[0].includes("Comma"));
+    assert.ok(!p[0].includes("link.monoid.build") && p[0].includes("Comma"));
     assert.ok(p[1].includes("Comma"));
   }
   assert.equal(mod.extractMlk3Invite("echo mlk3_abcdef123456 | monoid-link room join"), "mlk3_abcdef123456");
