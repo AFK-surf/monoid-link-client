@@ -14,11 +14,11 @@ describe("Chrome", () => {
   const pages = tests.filter(name => name !== transitions);
   if (!pages.length) throw new Error("No browser tests found");
 
-  // Overlap paint waits in separate contexts. Run long conversations later,
-  // once the built pages have had time to load. Their own steps stay serial.
+  // Overlap paint waits in separate contexts. Start long conversations first
+  // (LPT scheduling) so their serial steps finish before the short pages tail.
   describe("Source pages", { concurrency: 8 }, async () => {
-    const later = name => name.startsWith("chat-");
-    for (const name of pages.sort((a, b) => later(a) - later(b))) await import(new URL(name, source));
+    const longer = name => name.startsWith("chat-");
+    for (const name of pages.sort((a, b) => longer(b) - longer(a))) await import(new URL(name, source));
   });
 
   // Limit concurrent snapshots while these pages run real view transitions.
