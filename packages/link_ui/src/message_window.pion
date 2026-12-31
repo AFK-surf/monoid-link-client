@@ -4,6 +4,7 @@ import "comma_tokens"
 import "link_model" as model
 import "mobile_tokens"
 import "mobile_ui"
+import "motion"
 import "signals"
 import "ui"
 import "view"
@@ -260,17 +261,36 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
   let scroll = entry.scroll
   let layout = signals::signal(0)
   let offer = signals::signal(0L)
+  // Index of the first new row until this layout. A single update
+  // can deliver several replies before the list mounts them.
+  let arrival = signals::ref_new(-1)
   let y = fn() { scroll.drawn_now() - above().unwrap_or(0.0) }
   // Ignore the faded edge on the phone. On desktop a bubble can still show
   // its bottom inset and tail after the last line has gone out of sight.
   let edge = if phone { mobile_tokens::sp_16 + mobile_tokens::sp_4 } else { 10.0 + 7.0 }
-  let anchor = fn() { if scroll.at_foot_now() { None } else { history.rows.anchor(y() + edge) } }
+  // A shrinking row can still straddle the reading edge after the
+  // height index already describes the shorter marker.
+  let folding : signals::Ref[Option[(Int64, () -> Unit)]] = signals::ref_new(None)
+  let stop_fold = fn() {
+    if folding.v is Some((_, stop)) { folding.v = None; stop() }
+  }
+  let anchor = fn() {
+    if scroll.at_foot_now() { None }
+    else if folding.v is Some((id, _)) && history.rows.keys.get(id) is Some(s) { Some((id, history.rows.read_top(s))) }
+    else { history.rows.anchor(y() + edge) }
+  }
   // A reply can land above a send still on its way. Keep the
   // pressed name in place through both the estimate and measurement.
   let reading = fn(arrival : Bool) -> Option[(Int64, Double)] {
     if entry.held.untracked() is Some(press) && (arrival || press.top is Some(_)) &&
       !scroll.in_hand() && scroll.glides_till() is None && history.rows.keys.get(press.key) is Some(s) {
       return Some((s.key, history.rows.read_top(s)))
+    }
+    // A glide can touch the old foot. Even after it lands, the scroll
+    // needs the growth above the reading row. Appends leave its top unchanged.
+    if arrival && !phone && entry.picked.untracked() is Some(_) &&
+      (scroll.goes_by_code() || scroll.at_foot_now()) {
+      return history.rows.anchor(y() + edge)
     }
     anchor()
   }
@@ -304,6 +324,7 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
     MessageInputs::{ revision: page.history_revision(), date: page.day.get(), folded: folded.get(), show_activity: show_activity(), alone, width: w, room: chat() }
   }, fn(now : MessageInputs) -> Unit {
     let old = history.rows
+    let count = old.order.length()
     let changed = history.previous is Some(last) && last.revision != now.revision
     let was = if reached.v is Some(key) && old.keys.get(key) is Some(slot) {
       Some((key, old.read_top(slot)))
@@ -316,11 +337,19 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
     }
     // A resize can move the foot while a name is down. Let it do so.
     // Hold the old rows only when a reply would carry the name away.
-    if changed && entry.held.untracked() is Some(press) && scroll.at_foot_now() &&
-      !scroll.in_hand() && scroll.glides_till() is None {
-      let top = scroll.drawn_now()
-      press.top = Some(top)
-      scroll.put(top)
+    if changed && scroll.at_foot_now() && !scroll.in_hand() && scroll.glides_till() is None {
+      if entry.held.untracked() is Some(press) {
+        let top = scroll.drawn_now()
+        press.top = Some(top)
+        scroll.put(top)
+      } else if notes is Some(n) && entry.picked.untracked() is Some(_) &&
+        entry.pending.untracked() is None && signals::untracked(n.spread) && !ui::reduced_motion() &&
+        page.appended.v.0 == now.revision && count > 0 && count < history.rows.order.length() &&
+        old.order[count - 1].key == history.rows.order[count - 1].key && arrival.v < 0 {
+        // Keep following the foot while a new reply takes its place.
+        arrival.v = count
+        let _ = parent.after_layout(fn() { arrival.v = -1 })
+      }
     }
     if page.notices is Some(_) { offer.set(history.offer_replies(page)) }
     place(history.rows.surviving(old, was, preceding=!phone))
@@ -374,35 +403,97 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
     // empty chat. Keep the position we last saw in the actual conversation.
     if history.rows.order.length() > 0 { entry.reading = at }
   })
+  // The same rows stay mounted when the margins open. Check spread at selection time.
+  let margins = if !phone && notes is Some(n) {
+    let frames : Map[Int64, view::View] = Map::new()
+    Some((n.spread, frames))
+  } else { None }
+  // A cancellation can clear the selection before its scroll request is consumed.
+  let swap : signals::Ref[Option[Int64]] = signals::ref_new(None)
+  let swapping = fn() {
+    swap.v is Some(key) && entry.pending.untracked() == Some(key) && entry.picked.untracked() == Some(key)
+  }
   let sizes : signals::Ref[Array[(Int64, Double)]] = signals::ref_new([])
   let measured = signals::signal(0)
   let crossing : signals::Ref[Option[Int64]] = signals::ref_new(None)
   if notes is Some(n) {
+    let _ = parent.on_leaving(stop_fold)
     parent.reacts(fn() { (mid.window_w(), mid.window_h(), entry.picked.get(), entry.pending.get()) },
-      fn(_) { accept_foot() }, at_start=false)
+      fn(_) { stop_fold(); accept_foot() }, at_start=false)
     // The header changes expanded. A resize alone can also change spread.
     parent.reacts(fn() { n.expanded.get() }, fn(_) {
-      if scroll.in_hand() || scroll.glides_till() is Some(_) || entry.pending.untracked() is Some(_) ||
-        entry.held.untracked() is Some(_) || crossing.v is Some(_) { return }
-      switching.v = true
-      // Equal-height rows may never trigger the measurement batch.
-      let _ = parent.after_layout(fn() { switching.v = false })
+      let at = anchor()
+      stop_fold()
+      if !scroll.in_hand() && scroll.glides_till() is None && entry.pending.untracked() is None &&
+        entry.held.untracked() is None && crossing.v is None {
+        switching.v = true
+        // Equal-height rows may never trigger the measurement batch.
+        let _ = parent.after_layout(fn() { switching.v = false })
+      }
+      guard entry.picked.untracked() is Some(picked) && margins is Some((_, frames)) &&
+        !scroll.in_hand() && entry.held.untracked() is None && !ui::reduced_motion() else { return }
+      // Rows before the reader settle in the measurement batch. Reverse
+      // any that are still moving from their actual height.
+      let reader = if at is Some((key, _)) { history.rows.keys.get(key) } else { None }
+      let first = if scroll.at_foot_now() { 0 } else if reader is Some(s) { s.index } else { history.rows.order.length() }
+      view::transition(fn() {
+        for k in frames.keys() {
+          if frames.get(k) is Some(frame) && history.rows.keys.get(k) is Some(s) &&
+            (s.index >= first || frame.placed_now().3 != s.tall) { let _ = frame.resizes() }
+        }
+      }, within=parent)
+      guard switching.v && reader is Some(s) && picked != s.key && frames.get(s.key) is Some(frame) &&
+        is_human_comment(history.data[s.index].m) && n.items.get(s.key) is Some(_) else { return }
+      let last = signals::ref_new(frame.placed_now().3)
+      let inside = y() + edge - history.rows.read_top(s)
+      guard inside > 0.0 && last.v > s.inset else { return }
+      let part = (inside / (last.v - s.inset)).min(1.0)
+      // Only this row moves the reading edge. Its inner slot already
+      // reports the destination, so follow the outer box until it arrives.
+      let stop = frame.on_layout(fn(_, _, _, h) {
+        guard !scroll.in_hand() && !scroll.goes_on() && !scroll.at_foot_now() &&
+          entry.held.untracked() is None && !ui::reduced_motion() && history.rows.keys.get(s.key) is Some(row) &&
+          (y() + edge - history.rows.read_top(row) - part * (last.v - row.inset)).abs() <= 0.5 else { return stop_fold() }
+        scroll.grew_above(part * (h - last.v))
+        last.v = h
+        if h == row.tall { stop_fold() }
+      })
+      folding.v = Some((s.key, stop))
     }, at_start=false)
   }
   parent.reacts(fn() { measured.get() }, fn(_n : Int) {
-    // Opening another remark may collapse one above it in this same
-    // measurement. Keep the requested marker where the reader saw it.
+    // An instant fold above the destination needs a scroll adjustment.
+    // The resizing frames already carry the marker through that change.
     let at = if !phone && entry.pending.untracked() is Some(key) { Some(key) } else { crossing.v }
-    let was = if at is Some(key) && history.rows.keys.get(key) is Some(slot) {
+    let was = if swapping() { None }
+    else if at is Some(key) && history.rows.keys.get(key) is Some(slot) {
       Some((key, history.rows.read_top(slot)))
     } else { reading(false) }
     let toggle = if switching.v && at is None && entry.held.untracked() is None && notes is Some(n) &&
       signals::untracked(n.spread) == n.expanded.untracked() { Some(n) } else { None }
-    let remark = if toggle is Some(n) && was is Some((id, _)) && history.rows.keys.get(id) is Some(s) &&
+    let remark = if folding.v is None && toggle is Some(n) && was is Some((id, _)) && history.rows.keys.get(id) is Some(s) &&
       s.tall > s.inset && entry.picked.untracked() != Some(id) && is_human_comment(history.data[s.index].m) &&
       n.items.get(id) is Some(_) {
       Some((s, s.tall))
     } else { None }
+    // On reversal the inner slot reports its new destination at once.
+    // A frame above the reader still between its two heights already
+    // carries that change in the flow. Only settle the instant rows here.
+    let mut carried = 0.0
+    if at is None && was is Some((id, _)) && margins is Some((_, frames)) &&
+      entry.picked.untracked() is Some(picked) && entry.held.untracked() is None &&
+      !scroll.in_hand() && (!scroll.goes_on() || scroll.goes_by_code()) &&
+      !ui::reduced_motion() && history.rows.keys.get(id) is Some(reader) {
+      for size in sizes.v {
+        let (key, h) = size
+        // The selected remark stays open. Its measurement must still correct the estimate after a resize.
+        if key != picked && h > 0.0 && history.rows.keys.get(key) is Some(row) && row.index < reader.index &&
+          h != row.tall && frames.get(key) is Some(frame) {
+          let shown = frame.placed_now().3
+          if shown > 0.0 && shown != row.tall && shown != h { carried += h - row.tall }
+        }
+      }
+    }
     if history.rows.measure(sizes.v) {
       // Only a reader clipped by opening still has a position at the foot.
       if toggle is Some(n) && !n.expanded.untracked() && scroll.at_foot_now() && entry.reading is Some(pos) {
@@ -412,8 +503,9 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
       if remark is Some((s, old)) && s.tall != old && was is Some((id, top)) {
         // Keep the reading edge inside the same remark when its mark is shorter.
         let part = ((y() + edge - top) / (old - s.inset)).max(0.0).min(1.0)
-        place(Some((id, top - part * (s.tall - old))))
-      } else { place(was) }
+        carried -= part * (s.tall - old)
+      }
+      if carried != 0.0 && was is Some((id, top)) { place(Some((id, top + carried))) } else { place(was) }
     }
     sizes.v = []
   }, at_start=false)
@@ -427,6 +519,7 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
     if !phone && scroll.at_foot_now() && history.find(page, key) is Some(_) { scroll.put(scroll.drawn_now()) }
     let _ = parent.after_layout(fn() -> Unit {
       if entry.pending.untracked() != request { return () }
+      swap.v = None
       entry.pending.set(None)
       if entry.picked.untracked() != request { return () }
       guard history.find(page, key) is Some(s) else { entry.picked.set(None); return () }
@@ -451,7 +544,11 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
   // At the foot the last reply and its controls use their actual size.
   let reserve = fn(rows : view::View) -> Unit {
     let _ = rows.min_height(.By(fn() {
-      if scroll.at_foot_now() || (!phone && entry.pending.get() is Some(_)) { return None }
+      // While a frame grows, the measured destination may be past the
+      // current foot. Reserve the measured height before choosing the end.
+      if !phone && entry.pending.get() is Some(_) {
+        if !swapping() { return None }
+      } else if scroll.at_foot_now() { return None }
       layout.get()
       Some(history.rows.height())
     }))
@@ -538,7 +635,36 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
       },
       fn(item : (Int64, model::SaidRow)) { item.0 },
       fn(v : view::View, item : signals::Signal[(Int64, model::SaidRow)]) -> Unit {
-        let _ = v.box(fn(slot : view::View) -> Unit {
+        // A remark's slot reports its full height while the enclosing frame
+        // changes how much of that height is in the flow.
+        // The receipt keeps the pending row's key, so its frame must
+        // already be there before the message lands.
+        let (key, initial) = item.untracked()
+        let incoming = arrival.v >= 0 && history.rows.keys.get(key) is Some(added) && added.index >= arrival.v
+        let remark = !phone && (is_human_comment(initial.m) || model::is_unsent(initial.m))
+        let holder = if margins is Some((_, frames)) && (incoming || remark) {
+          let frame = v.box(fn(f : view::View) { let _ = f.fills_across(true).shrink(0.0).cuts_softly(true) })
+          if incoming {
+            // The slot reports its full height from the start. Only the
+            // open part takes space, and the rest stays clipped.
+            let shown = motion::fades_in(frame, ms=message_arrival_ms)
+            let _ = frame.clips(fn() { shown() < 1.0 }).opens(fn() {
+              let k = shown()
+              if k < 1.0 { Some(k) } else { None }
+            })
+          }
+          if remark {
+            frames.set(key, frame)
+            let _ = frame.owns(fn() {
+              if frames.get(key) is Some(cur) && cur.id() == frame.id() {
+                if folding.v is Some((id, _)) && id == key { stop_fold() }
+                frames.remove(key)
+              }
+            })
+          }
+          frame
+        } else { v }
+        let _ = holder.box(fn(slot : view::View) -> Unit {
           let _ = slot.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
           moves.moves(slot, GoesAs::Row, linked=!phone)
           if !phone {
@@ -637,7 +763,7 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
         // Otherwise resizing the board hides the expanded remark's height
         // just when the scroll needs to choose its destination.
         let extra = minimum.untracked().unwrap_or(0.0) - history.rows.height()
-        if entry.held.untracked() is Some(_) || extra <= 0.5 || ui::reduced_motion() { minimum.set(None) }
+        if entry.held.untracked() is Some(_) || extra <= 0.5 || swapping() || ui::reduced_motion() { minimum.set(None) }
         else {
           view::transition(fn() {
             let _ = board.resizes()
@@ -661,15 +787,35 @@ fn Page::messages(page : Page, parent : view::View, mid : view::View, entry : Ro
       scroll.put(top)
     }
     centred(board, board_text_max, fn(col : view::View) { reserve(col); mount(col) })
-    // When one remark replaces another, measure any growth at once
-    // for the new destination. Only animate the space left by a fold.
     let selected = signals::ref_new(entry.picked.untracked())
-    board.reacts(fn() { entry.picked.get() }, fn(next) {
-      if selected.v is Some(_) && next is Some(_) && !ui::reduced_motion() {
+    board.reacts(fn() { entry.picked.get() }, fn(next) -> Unit {
+      let previous = selected.v
+      selected.v = next
+      swap.v = None
+      if ui::reduced_motion() { return () }
+      if margins is Some((spread, frames)) && signals::untracked(spread) &&
+        (next is None || entry.pending.untracked() == next) {
+        let from = match previous { Some(key) => frames.get(key); None => None }
+        let to = match next { Some(key) => frames.get(key); None => None }
+        // Open from a visible marker only. When switching, a mounted
+        // row just outside the viewport can still move a visible reply.
+        let ready = if previous is None {
+          to is Some(frame) &&
+            frame.seen_place() is Some(p) && p.seen is Some(_)
+        } else { from is Some(_) && (next is None || to is Some(_)) }
+        if ready {
+          swap.v = next
+          view::transition(fn() {
+            if from is Some(frame) { let _ = frame.resizes() }
+            if to is Some(frame) { let _ = frame.resizes() }
+          }, within=board)
+          return ()
+        }
+      }
+      if previous is Some(_) && next is Some(_) {
         minimum.set(Some(board.placed_now().3))
         let _ = board.after_layout(fn() { adjust(None) })
       }
-      selected.v = next
     }, at_start=false)
     board.reacts(heights, adjust, at_start=false)
   })
