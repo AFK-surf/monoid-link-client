@@ -178,6 +178,7 @@ test("completeCommaOAuth exchanges code with credentials omit, clears state, and
   assert.equal(seen[0].init.credentials, "omit");
   assert.equal(seen[0].init.redirect, "manual");
   assert.equal(seen[0].init.referrerPolicy, "no-referrer");
+  assert.equal(seen[0].init.headers["X-Comma-Session-Transport"], undefined);
   assert.deepEqual(JSON.parse(seen[0].init.body), {
     code: "code_123",
     code_verifier: savedBefore.verifier,
@@ -301,6 +302,14 @@ test("completeCommaOAuth maps all auth error codes", async () => {
     [403, { error: "disabled" }, "disabled"],
     [503, { error: "afk_id_provider_unavailable" }, "afk_id_provider_unavailable"],
     [503, { error: "workspace_unavailable" }, "workspace_unavailable"],
+    [400, { error: "invalid_session_transport" }, "invalid_session_transport"],
+    [401, { error: "token_expired" }, "token_expired"],
+    [403, { error: "account_locked" }, "account_locked"],
+    [503, { error: "maintenance" }, "maintenance"],
+    [400, {}, "invalid_afk_id_request"],
+    [401, {}, "invalid_afk_id_token"],
+    [403, {}, "disabled"],
+    [503, {}, "afk_id_provider_unavailable"],
   ];
   for (const [status, body, expected] of cases) {
     const storage = makeMemoryStorage();
@@ -449,6 +458,27 @@ test("bot APIs map 400/401/402/403/429/502/503 and redirect errors without leaki
     assert.deepEqual(res, { ok: false, httpStatus: status, error: expected });
     assert.ok(!JSON.stringify(res).includes("super_secret_token"));
   }
+  const provCases = [
+    [{ error: "workspace_provisioning", retry_after_seconds: 3 }, 3],
+    [{ error: "workspace_provisioning" }, 2],
+    [{ error: "workspace_provisioning", retry_after_seconds: 0 }, 1],
+    [{ error: "workspace_provisioning", retry_after_seconds: 99 }, 5],
+    [{ error: "workspace_provisioning", retry_after_seconds: 1.2 }, 2],
+  ];
+  for (const [body, expectedSecs] of provCases) {
+    const res = await joinCommaBot({
+      commaOrigin: COMMA_API_PROD,
+      token: "super_secret_token",
+      invite: "mlk3_demo",
+      fetchImpl: async () => jsonResp(503, body),
+    });
+    assert.deepEqual(res, {
+      ok: false,
+      httpStatus: 503,
+      error: "workspace_provisioning",
+      retryAfterSeconds: expectedSecs,
+    });
+  }
   const redir = await listCommaSessions({
     commaOrigin: COMMA_API_PROD,
     token: "super_secret_token",
@@ -461,14 +491,22 @@ test("commaWords, commaPrivacyLines, extractMlk3Invite, and in-memory session li
   const mod = await import("./comma.mjs");
   for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
     const w = mod.commaWords(lang);
-    assert.ok(w.title && w.addComma && w.signInAddComma && w.copyLocal && w.useLocal && w.topUp && w.retry);
+    assert.ok(w.title && w.addComma && w.signInAddComma && w.copyLocal && w.useLocal && w.topUp && w.retry && w.pendingAdmit);
+    assert.notEqual(w.pendingAdmit, w.joined);
     assert.ok(w.creditsEmpty.includes("Comma") && w.joinFailed.includes("Comma"));
     const p = mod.commaPrivacyLines(lang);
     assert.equal(p.length, 2);
-    assert.ok(!p[0].includes("link.monoid.build") && p[0].includes("Comma"));
+    assert.ok(!p[0].includes("link.monoid.build") && p[0].includes("monoid.link") && p[0].includes("Comma"));
     assert.ok(p[1].includes("Comma"));
   }
   assert.equal(mod.extractMlk3Invite("echo mlk3_abcdef123456 | monoid-link room join"), "mlk3_abcdef123456");
+  const trailingDash53 = "mlk3_" + "a".repeat(47) + "-";
+  assert.equal(trailingDash53.length, 53);
+  assert.equal(mod.extractMlk3Invite(`echo ${trailingDash53} | monoid-link room join`), trailingDash53);
+  assert.equal(mod.extractMlk3Invite(`${trailingDash53}\nnext`), trailingDash53);
+  assert.equal(mod.extractMlk3Invite(`${trailingDash53}.`), trailingDash53);
+  assert.equal(mod.extractMlk3Invite(trailingDash53), trailingDash53);
+  assert.equal(mod.extractMlk3Invite(`x${trailingDash53}`), null);
   assert.equal(mod.extractMlk3Invite("mlk2_wrong"), null);
   assert.equal(mod.extractMlk3Invite(""), null);
 
@@ -510,6 +548,8 @@ test("openCommaSheet and handleCommaCallback cover picker, OAuth resume, 401 re-
     let closed = false;
     let notice = "";
     let selectedRoom = "";
+    let currentRoom = "ch-1";
+    let selectOk = true;
     let localCopies = 0;
     let invites = 0;
     let navigated = "";
@@ -517,8 +557,13 @@ test("openCommaSheet and handleCommaCallback cover picker, OAuth resume, 401 re-
     const hooks = {
       lang: "zh",
       pageOrigin: "https://monoid.link",
-      roomId: () => "ch-1",
-      selectRoom: (id) => { selectedRoom = id; },
+      roomId: () => currentRoom,
+      selectRoom: (id) => {
+        if (!selectOk) return false;
+        selectedRoom = id;
+        currentRoom = id;
+        return true;
+      },
       openPanel: (t) => {
         title = t;
         closed = false;
@@ -581,6 +626,123 @@ test("openCommaSheet and handleCommaCallback cover picker, OAuth resume, 401 re-
     assert.equal(body.children[1].children[0].href, mod.COMMA_HOME_URL);
     assert.equal(body.children[1].children[0].className, "primary");
     assert.equal(body.children[1].children[1].textContent, "改用本地 AI");
+
+    // billing_refused shows generic joinFailed (with Retry), NOT creditsEmpty
+    const billingSheet = mod.openCommaSheet(hooks, {
+      fetchImpl: async () => jsonResp(402, { error: "billing_refused" }),
+    });
+    const billingRes = await billingSheet.start();
+    assert.equal(billingRes.error, "billing_refused");
+    assert.equal(body.children[0].textContent, "Comma 暂时没能加入这个聊天，请重试或改用本地 AI。");
+    assert.equal(body.children[1].children[0].textContent, "重试");
+    assert.equal(body.children[1].children[1].textContent, "改用本地 AI");
+
+    // status === "pending_admit" shows waiting copy instead of joined copy
+    notice = "";
+    const pendingSheet = mod.openCommaSheet(hooks, {
+      fetchImpl: async () => jsonResp(200, { session_id: "s_p", status: "pending_admit" }),
+    });
+    const pendingRes = await pendingSheet.start();
+    assert.equal(pendingRes.ok, true);
+    assert.equal(pendingRes.status, "pending_admit");
+    assert.equal(notice, "正在等待 Comma 加入这个聊天。");
+
+    // 503 workspace_provisioning retries with same unconsumed invite (up to 4 retries)
+    invites = 0;
+    const sleeps = [];
+    const seenInvites = [];
+    let provAttempt = 0;
+    const provSheet = mod.openCommaSheet(hooks, {
+      sleepFn: async (ms) => { sleeps.push(ms); },
+      fetchImpl: async (_url, init) => {
+        provAttempt += 1;
+        seenInvites.push(JSON.parse(init.body).invite);
+        if (provAttempt === 1) return jsonResp(503, { error: "workspace_provisioning", retry_after_seconds: 3 });
+        if (provAttempt === 2) return jsonResp(503, { error: "workspace_provisioning" });
+        return jsonResp(200, { session_id: "s_ok", status: "joined" });
+      },
+    });
+    const provRes = await provSheet.start();
+    assert.equal(provRes.ok, true);
+    assert.equal(invites, 1, "provisioning retry must reuse same invite");
+    assert.deepEqual(seenInvites, ["mlk3_inv_1", "mlk3_inv_1", "mlk3_inv_1"]);
+    assert.deepEqual(sleeps, [3000, 2000]);
+
+    // 503 workspace_provisioning stops after 4 retries (5 total attempts)
+    invites = 0;
+    const exhaustSleeps = [];
+    let exhaustAttempts = 0;
+    const exhaustSheet = mod.openCommaSheet(hooks, {
+      sleepFn: async (ms) => { exhaustSleeps.push(ms); },
+      fetchImpl: async () => {
+        exhaustAttempts += 1;
+        return jsonResp(503, { error: "workspace_provisioning", retry_after_seconds: 99 });
+      },
+    });
+    const exhaustRes = await exhaustSheet.start();
+    assert.equal(exhaustRes.error, "workspace_provisioning");
+    assert.equal(invites, 1);
+    assert.equal(exhaustAttempts, 5);
+    assert.deepEqual(exhaustSleeps, [5000, 5000, 5000, 5000]);
+
+    // Cancel during provisioning backoff aborts immediately without second join
+    let cancelAttempts = 0;
+    const cancelSheet = mod.openCommaSheet(hooks, {
+      sleepFn: async () => { mod.cancelCommaSheet(); },
+      fetchImpl: async () => {
+        cancelAttempts += 1;
+        return jsonResp(503, { error: "workspace_provisioning", retry_after_seconds: 2 });
+      },
+    });
+    const cancelRes = await cancelSheet.start();
+    assert.deepEqual(cancelRes, { ok: false, error: "cancelled" });
+    assert.equal(cancelAttempts, 1);
+
+    // Switching room during provisioning backoff aborts immediately without second join
+    let switchAttempts = 0;
+    currentRoom = "ch-1";
+    const switchSheet = mod.openCommaSheet(hooks, {
+      sleepFn: async () => { currentRoom = "ch-2"; },
+      fetchImpl: async () => {
+        switchAttempts += 1;
+        return jsonResp(503, { error: "workspace_provisioning", retry_after_seconds: 2 });
+      },
+    });
+    const switchRes = await switchSheet.start();
+    assert.deepEqual(switchRes, { ok: false, error: "cancelled" });
+    assert.equal(switchAttempts, 1);
+    currentRoom = "ch-1";
+
+    // Callback with missing pendingRoom shows joinFailed and NEVER calls requestInvite()
+    const missingStart = await beginCommaOAuth({
+      pageOrigin: "https://monoid.link",
+      storage,
+      cryptoObj: webcrypto,
+      pendingRoom: { channel_id: "ch-gone" },
+      nowMs: Date.now(),
+    });
+    selectOk = false;
+    invites = 0;
+    let joinHitMissing = 0;
+    const missingRes = await mod.handleCommaCallback(
+      `?code=ok_code&state=${encodeURIComponent(missingStart.state)}`,
+      hooks,
+      {
+        storage,
+        fetchImpl: async (url) => {
+          if (url.endsWith("/v1/comma/auth/afk-id")) return jsonResp(200, { token: "cm_live_tok_2" });
+          joinHitMissing += 1;
+          return jsonResp(200, { session_id: "bad", status: "joined" });
+        },
+      },
+    );
+    assert.deepEqual(missingRes, { ok: false, error: "room_not_found" });
+    assert.equal(invites, 0, "missing pendingRoom must never call requestInvite");
+    assert.equal(joinHitMissing, 0, "missing pendingRoom must never call join");
+    assert.equal(body.children[0].textContent, "Comma 暂时没能加入这个聊天，请重试或改用本地 AI。");
+    await body.children[1].children[0].onclick();
+    assert.equal(invites, 0, "retrying missing pendingRoom must still never call requestInvite");
+    selectOk = true;
 
     // Signed-in picker encountering 401 clears session and reverts to sign-in picker
     const unauthSheet = mod.openCommaSheet(hooks, {
