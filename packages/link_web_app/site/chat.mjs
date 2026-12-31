@@ -1004,6 +1004,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const first = home || (r === state.fresh && r.firstVisit && !state.hasRooms && !state.enter &&
       !r.unsent.length && !r.given && !r.words?.copied);
     const commaPicker = Boolean(assets.comma && r.id && !coming && !r.words?.copied && !error && !copying);
+    ai.classList.toggle("pick", commaPicker);
     const prompt = commaPicker || first || receipt ? w.bring : short ? w.ai : w.copyAI;
     if (home || mobile.matches) {
       ai.dataset.caption = first ? w.bring : w.ai;
