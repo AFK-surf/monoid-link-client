@@ -26,9 +26,10 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
   const startOnSite = location.pathname === "/" && !pendingHash;
   // `/pair#…` is the code another device of mine shows; `/pair` alone, on a computer, is to show one. Neither is a way into
   // a chat, nor in the address any more.
-  let pairs = back === null ? null : { t: "SignInBack", a: [back] };
+  let pairs = back === null || /(?:^|&)state=cm_/.test(back) ? null : { t: "SignInBack", a: [back] };
+  let commaBack = back !== null && /(?:^|&)state=cm_/.test(back) ? back : null;
   back = null;
-  if (pairs) window.addEventListener("pagehide", () => { pairs = null; }, { once: true });
+  if (pairs || commaBack) window.addEventListener("pagehide", () => { pairs = commaBack = null; }, { once: true });
   if (location.pathname === "/pair") {
     if (pendingHash) pairs = { t: "PairScan", a: [pendingHash] };
     else if (!phone) pairs = { t: "PairShow", a: [] };
@@ -281,6 +282,11 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
         if (syncAfterReady) prepareSync();
         if (pairs) chat.beginPair(pairs);
         pairs = null;
+        if (commaBack && assets.comma) {
+          const query = commaBack;
+          commaBack = null;
+          import(assets.comma).then(m => m.handleCommaCallback(query, chat.comma), () => {});
+        }
         return;
       default: clock.handle(kind, arg);
     }

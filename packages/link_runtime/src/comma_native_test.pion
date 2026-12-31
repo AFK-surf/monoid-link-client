@@ -360,3 +360,162 @@ test "comma bot join/list/leave enforce Bearer, mlk3_ invite, safe session_id, a
   })
   tcp_close(w, lfd)
 }
+
+test "run_bring_comma_ai_with_endpoints_native handles signed-in, OAuth, 401 retry, credits-empty, corrupt fail-closed, cancel, and SwitchAccount cleanup" (w : World) {
+  let root = "/tmp/mlk-comma-flow-" + clock_now_ms(w).to_string()
+  let dir = account_dir_for_service_native(root, link_core::OFFICIAL_SERVICE_ID, "u-comma-flow")
+  keep_keys_in_native(root, KeyStore::InFiles)
+  cmn_must(ensure_private_dir(w, dir).is_ok(), "mkdir")
+  cmn_must(save_json_state(w, dir, "auth", json::Json::obj([
+    ("user_id", json::Json::str("u-comma-flow")),
+    ("session_token", json::Json::str("relay_tok")),
+  ])).is_ok(), "save auth")
+
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let comma_url = "http://127.0.0.1:" + port.to_string()
+  let oauth_hits = AtomicInt::new(0)
+  let join_hits = AtomicInt::new(0)
+  let invite_seq = AtomicInt::new(0)
+  let mode = AtomicInt::new(0)
+  // mode 0: 200 ok; mode 1: first join 401 then 200 ok; mode 2: 402 insufficient_credits; mode 3: 402 billing_refused; mode 4: 429 too_many_sessions
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, _body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "POST" && target == "/v1/comma/auth/afk-id" {
+          let n = oauth_hits.fetch_add(1) + 1
+          mock_http_reply(w, cfd, 200, "{\"token\":\"cm_tok_" + n.to_string() + "\",\"user\":{\"id\":\"u_1\"},\"workspace_bootstrap\":{\"workspace\":{\"id\":\"ws_1\"}}}")
+        } else if method == "POST" && target == "/v1/comma/monoid-link/join" {
+          let j = join_hits.fetch_add(1) + 1
+          let m = mode.load()
+          if m == 1 && j == 1 {
+            mock_http_reply(w, cfd, 401, "{\"error\":\"unauthorized\"}")
+          } else if m == 2 {
+            mock_http_reply(w, cfd, 402, "{\"error\":\"insufficient_credits\"}")
+          } else if m == 3 {
+            mock_http_reply(w, cfd, 402, "{\"error\":\"billing_refused\"}")
+          } else if m == 4 {
+            mock_http_reply(w, cfd, 429, "{\"error\":\"too_many_sessions\"}")
+          } else {
+            mock_http_reply(w, cfd, 200, "{\"session_id\":\"cs_ok\",\"workspace_id\":\"ws_1\",\"agent_name\":\"Comma\",\"room_number\":\"rm1\",\"status\":\"joined\"}")
+          }
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let cb_ch : Channel[String] = Channel::new(16)
+    spawn(s, fn() -> Unit {
+      while true {
+        match cb_ch.recv() {
+          Some(msg) => {
+            if msg == "" { break }
+            let parsed = match url::Url::parse(msg) { Ok(p) => p; Err(e) => panic(e.message) }
+            let qp = http::query_params(parsed.query().unwrap_or(""))
+            let redir = qp.get("redirect_uri").unwrap_or("")
+            let st = qp.get("state").unwrap_or("")
+            let _ = cmn_get(w, redir + "?code=cm_ok&state=" + url_encode_query_native(st))
+          }
+          None => break
+        }
+      }
+    })
+
+    let states : Mutex[Array[link_ui::CommaAiState]] = Mutex::new([])
+    let cancel_gen = AtomicInt::new(1)
+    let emit = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::OpenUrl(u) => { let _ = cb_ch.try_send(u) }
+        link_ui::Ev::CommaAiState(st, _) => states.update(fn(arr : Array[link_ui::CommaAiState]) -> Array[link_ui::CommaAiState] { arr.push(st); arr })
+        _ => ()
+      }
+    }
+    let issue = fn(_alive : () -> Bool) -> Result[String, String] {
+      let n = invite_seq.fetch_add(1) + 1
+      Ok("mlk3_invite_" + n.to_string())
+    }
+
+    // 1. Missing session -> OAuth + save + join
+    let r1 = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, issue, emit)
+    cmn_must(r1 is Ok(_), "missing session should OAuth then join")
+    cmn_must(oauth_hits.load() == 1 && join_hits.load() == 1 && invite_seq.load() == 1, "first flow counts")
+    cmn_must(load_comma_session_native(w, dir) is Ok(Some(_)), "comma_session persisted after OAuth")
+
+    // 2. Signed-in happy path -> skips OAuth
+    states.update(fn(_a : Array[link_ui::CommaAiState]) -> Array[link_ui::CommaAiState] { [] })
+    let r2 = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, issue, emit)
+    cmn_must(r2 is Ok(_), "signed-in join ok")
+    cmn_must(oauth_hits.load() == 1 && join_hits.load() == 2, "signed-in must not re-run OAuth")
+
+    // 3. 401 -> clears session, re-OAuths, issues fresh invite, retries join once
+    join_hits.store(0)
+    invite_seq.store(0)
+    mode.store(1)
+    let r3 = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, issue, emit)
+    cmn_must(r3 is Ok(_), "401 retry should succeed")
+    cmn_must(oauth_hits.load() == 2 && join_hits.load() == 2 && invite_seq.load() == 2, "401 must re-OAuth and issue fresh invite")
+    let reloaded = match load_comma_session_native(w, dir) { Ok(Some(v)) => v; _ => panic("expected refreshed session") }
+    cmn_must(reloaded.token == "cm_tok_2", "saved refreshed token")
+
+    // 4. CreditsEmpty (insufficient_credits & billing_refused)
+    mode.store(2)
+    states.update(fn(_a : Array[link_ui::CommaAiState]) -> Array[link_ui::CommaAiState] { [] })
+    let r4 = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, issue, emit)
+    cmn_must(r4 is Err(CommaError::InsufficientCredits(_)), "insufficient_credits")
+    let mut last_st = link_ui::CommaAiState::Idle
+    states.with_lock(fn(a : Array[link_ui::CommaAiState]) -> Unit { if a.length() > 0 { last_st = a[a.length() - 1] } })
+    cmn_must(last_st == link_ui::CommaAiState::CreditsEmpty, "emitted CreditsEmpty for insufficient_credits")
+
+    mode.store(3)
+    states.update(fn(_a : Array[link_ui::CommaAiState]) -> Array[link_ui::CommaAiState] { [] })
+    let r5 = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, issue, emit)
+    cmn_must(r5 is Err(CommaError::BillingRefused(_)), "billing_refused")
+    states.with_lock(fn(a : Array[link_ui::CommaAiState]) -> Unit { if a.length() > 0 { last_st = a[a.length() - 1] } })
+    cmn_must(last_st == link_ui::CommaAiState::CreditsEmpty, "emitted CreditsEmpty for billing_refused")
+
+    // 5. Generic failure (too_many_sessions) -> Failed
+    mode.store(4)
+    states.update(fn(_a : Array[link_ui::CommaAiState]) -> Array[link_ui::CommaAiState] { [] })
+    let r6 = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, issue, emit)
+    cmn_must(r6 is Err(CommaError::TooManySessions(_)), "too_many_sessions")
+    states.with_lock(fn(a : Array[link_ui::CommaAiState]) -> Unit { if a.length() > 0 { last_st = a[a.length() - 1] } })
+    cmn_must(last_st == link_ui::CommaAiState::Failed, "emitted Failed for too_many_sessions")
+
+    // 6. SwitchAccount clears comma_session
+    let cfg = RelayConfig::{ base_url: "https://link.monoid.build", session_token: "", home_dir: dir, root_home_dir: root }
+    let _ = handle_cmd_native_step(w, cfg, link_ui::Cmd::SwitchAccount(""), fn(_e : link_ui::Ev) -> Unit { () })
+    cmn_must(!fs_exists(w, state_file_path(dir, COMMA_SESSION_FILE)), "SwitchAccount must clear comma_session")
+
+    // 7. Cancelled before OAuth saves nothing
+    let cancel_mid = AtomicInt::new(5)
+    let cancel_emit = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::OpenUrl(_) => cancel_mid.store(6)
+        _ => ()
+      }
+    }
+    let r7 = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_mid, 5, issue, cancel_emit)
+    cmn_must(r7 is Err(CommaError::Cancelled), "cancelled mid-oauth")
+    cmn_must(!fs_exists(w, state_file_path(dir, COMMA_SESSION_FILE)), "cancelled oauth must not save session")
+
+    // 8. Corrupt comma_session fails closed without running OAuth
+    let before_oauth = oauth_hits.load()
+    cmn_must(write_new_file_0600_unlocked(w, state_file_path(dir, COMMA_SESSION_FILE), "corrupt".to_bytes(), true).is_ok(), "write corrupt")
+    let r8 = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, issue, emit)
+    cmn_must(r8 is Err(CommaError::StorageError(_)), "corrupt must fail closed")
+    cmn_must(oauth_hits.load() == before_oauth, "corrupt must not trigger OAuth")
+
+    let _ = cb_ch.try_send("")
+    let _ = cmn_get(w, comma_url + "/quit")
+  })
+  tcp_close(w, lfd)
+  let _ = fs::remove_all(w, root)
+}

@@ -456,3 +456,140 @@ test("bot APIs map 400/401/402/403/429/502/503 and redirect errors without leaki
   });
   assert.deepEqual(redir, { ok: false, httpStatus: 302, error: "redirect_blocked" });
 });
+
+test("commaWords, commaPrivacyLines, extractMlk3Invite, and in-memory session lifecycle", async () => {
+  const mod = await import("./comma.mjs");
+  for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
+    const w = mod.commaWords(lang);
+    assert.ok(w.title && w.addComma && w.signInAddComma && w.copyLocal && w.useLocal && w.topUp && w.retry);
+    assert.ok(w.creditsEmpty.includes("Comma") && w.joinFailed.includes("Comma"));
+    const p = mod.commaPrivacyLines(lang);
+    assert.equal(p.length, 2);
+    assert.ok(p[0].includes("link.monoid.build") && p[0].includes("Comma"));
+    assert.ok(p[1].includes("Comma"));
+  }
+  assert.equal(mod.extractMlk3Invite("echo mlk3_abcdef123456 | monoid-link room join"), "mlk3_abcdef123456");
+  assert.equal(mod.extractMlk3Invite("mlk2_wrong"), null);
+  assert.equal(mod.extractMlk3Invite(""), null);
+
+  mod.clearCommaSession();
+  assert.equal(mod.hasCommaSession(), false);
+  mod.setCommaSession({ token: "cm_mem_tok", commaOrigin: COMMA_API_PROD });
+  assert.equal(mod.hasCommaSession(), true);
+  assert.equal(mod.getCommaSession().token, "cm_mem_tok");
+  mod.setCommaSession({ token: "cm_mem_tok", commaOrigin: "http://evil.example" });
+  assert.equal(mod.hasCommaSession(), false);
+  mod.clearCommaSession();
+});
+
+test("openCommaSheet and handleCommaCallback cover picker, OAuth resume, 401 re-login, credits-empty, and retry", async () => {
+  const mod = await import("./comma.mjs");
+  const prevDoc = globalThis.document;
+  const makeNode = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      textContent: "",
+      className: "",
+      href: "",
+      target: "",
+      rel: "",
+      attrs: {},
+      children: [],
+      onclick: null,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = [...nodes]; },
+    };
+    return el;
+  };
+  globalThis.document = { createElement: makeNode };
+  try {
+    mod.clearCommaSession();
+    const storage = makeMemoryStorage();
+    let title = "";
+    let closed = false;
+    let notice = "";
+    let selectedRoom = "";
+    let localCopies = 0;
+    let invites = 0;
+    let navigated = "";
+    const body = makeNode("div");
+    const hooks = {
+      lang: "zh",
+      pageOrigin: "https://monoid.link",
+      roomId: () => "ch-1",
+      selectRoom: (id) => { selectedRoom = id; },
+      openPanel: (t) => {
+        title = t;
+        closed = false;
+        return { body, setTitle: (nt) => { title = nt; }, close: () => { closed = true; } };
+      },
+      requestInvite: async () => { invites += 1; return { text: `echo mlk3_inv_${invites} | monoid-link room join` }; },
+      copyLocalAi: () => { localCopies += 1; },
+      notice: (m) => { notice = m; },
+    };
+
+    // Signed-out picker shows OAuth button & local AI button
+    const signedOut = mod.openCommaSheet(hooks, {
+      storage,
+      cryptoObj: webcrypto,
+      navigate: (u) => { navigated = u; },
+    });
+    assert.equal(title, "叫上我的 AI");
+    assert.equal(body.children[0].textContent, "登录后拉入 Comma（含免费额度）");
+    assert.equal(body.children[1].textContent, "复制指令给本地 AI");
+    body.children[1].onclick();
+    assert.equal(localCopies, 1);
+
+    // Trigger OAuth redirect
+    await signedOut.start();
+    const authUrl = new URL(navigated);
+    assert.equal(authUrl.searchParams.has("resource"), false);
+    const state = authUrl.searchParams.get("state");
+
+    // Callback resumes and auto-joins without second click
+    const cbRes = await mod.handleCommaCallback(
+      `?code=ok_code&state=${encodeURIComponent(state)}`,
+      hooks,
+      {
+        storage,
+        fetchImpl: async (url) => {
+          if (url.endsWith("/v1/comma/auth/afk-id")) {
+            return jsonResp(200, { token: "cm_live_tok", user: { id: "u1" } });
+          }
+          if (url.endsWith("/v1/comma/monoid-link/join")) {
+            return jsonResp(200, { session_id: "s1", status: "joined" });
+          }
+          return jsonResp(404, {});
+        },
+      },
+    );
+    assert.equal(cbRes.ok, true);
+    assert.equal(selectedRoom, "ch-1");
+    assert.equal(closed, true);
+    assert.equal(notice, "Comma 已加入这个聊天。");
+    assert.equal(mod.hasCommaSession(), true);
+
+    // Signed-in picker encountering insufficient_credits shows fallback + comma.surf link
+    const creditSheet = mod.openCommaSheet(hooks, {
+      fetchImpl: async () => jsonResp(402, { error: "insufficient_credits" }),
+    });
+    assert.equal(body.children[0].textContent, "拉入 Comma");
+    const creditRes = await creditSheet.start();
+    assert.equal(creditRes.error, "insufficient_credits");
+    assert.equal(body.children[0].textContent, "Comma 免费额度已用完。可前往 Comma 补充额度，或改用电脑上的本地 AI。");
+    assert.equal(body.children[1].children[0].textContent, "改用本地 AI");
+    assert.equal(body.children[1].children[1].href, mod.COMMA_HOME_URL);
+
+    // Signed-in picker encountering 401 clears session and reverts to sign-in picker
+    const unauthSheet = mod.openCommaSheet(hooks, {
+      fetchImpl: async () => jsonResp(401, { error: "unauthorized" }),
+    });
+    await unauthSheet.start();
+    assert.equal(mod.hasCommaSession(), false);
+    assert.equal(body.children[0].textContent, "登录后拉入 Comma（含免费额度）");
+  } finally {
+    globalThis.document = prevDoc;
+    mod.clearCommaSession();
+  }
+});

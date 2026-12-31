@@ -1,0 +1,125 @@
+// Chrome browser tests for the lazy-loaded Comma AI picker sheet, OAuth resume,
+// credits-empty fallback, local AI copy, and privacy disclosure additions.
+// node --test packages/link_web_app/site/tests/comma-ui.test.mjs
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { channel, chat } from "./chat-harness.mjs";
+
+test("Web #copy-ai opens Comma picker, joins via loopback without overwriting clipboard, handles credits-empty and local fallback", async t => {
+  const c = await chat(t);
+  await c.mount({ width: 1280, lang: "zh", home: true, assets: { comma: "/comma.mjs" } });
+  await c.read(`document.documentElement.classList.remove("starting")`);
+  await c.read(`
+    window.joinCalls = [];
+    window.joinMode = "ok";
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u === "https://salix.comma.surf/v1/comma/auth/afk-id") {
+        return new Response(JSON.stringify({ token: "cm_browser_tok", user: { id: "u1" }, workspace_bootstrap: { workspace: { id: "ws1" } } }), {
+          status: 200, headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u === "https://salix.comma.surf/v1/comma/monoid-link/join") {
+        joinCalls.push({
+          url: u,
+          method: init.method,
+          credentials: init.credentials,
+          redirect: init.redirect,
+          referrerPolicy: init.referrerPolicy,
+          auth: init.headers?.Authorization || init.headers?.authorization,
+          body: JSON.parse(init.body),
+        });
+        if (joinMode === "credits") {
+          return new Response(JSON.stringify({ error: "insufficient_credits" }), { status: 402, headers: { "Content-Type": "application/json" } });
+        }
+        if (joinMode === "fail") {
+          return new Response(JSON.stringify({ error: "too_many_sessions" }), { status: 429, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response(JSON.stringify({ session_id: "cs_1", status: "joined" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return origFetch(url, init);
+    };
+    window.gives = ({ t, a: [place] }) => chat.receive({
+      t: "Gives",
+      a: t === "WordsFor"
+        ? [place, "WordsOf", "L1", "echo mlk3_live_invite_123456 | monoid-link room join", "20000"]
+        : [place, "LinkOf", place, link, "20000"],
+    });
+  `);
+  await c.resume(channel("old", "peer"));
+  await c.read("chat.ready()");
+  await c.read("new Promise(r => setTimeout(r, 500))");
+  await c.tap("#copy-ai");
+
+  // Signed-out picker shows OAuth button & local AI copy button.
+  assert.equal(await c.read('document.querySelector("#dialog-title").textContent'), "叫上我的 AI");
+  const btnsOut = await c.read('[...document.querySelectorAll("#dialog-body button")].map(b => b.textContent)');
+  assert.deepEqual(btnsOut, ["登录后拉入 Comma（含免费额度）", "复制指令给本地 AI"]);
+  assert.equal(await c.read("copied.length"), 0);
+
+  // Copy local AI path keeps clipboard flow intact.
+  await c.read('document.querySelectorAll("#dialog-body button")[1].click()');
+  await c.frame();
+  assert.equal(await c.read("copied.length"), 1);
+  assert.match(await c.read("copied[0]"), /mlk3_live_invite_123456/);
+
+  // Seed in-memory session & join without touching clipboard.
+  await c.read(`(async () => {
+    const m = await import("/comma.mjs");
+    m.setCommaSession({ token: "cm_browser_tok", commaOrigin: "https://salix.comma.surf" });
+  })()`);
+  await c.read("copied.length = 0");
+  await c.tap("#copy-ai");
+  const btnsIn = await c.read('[...document.querySelectorAll("#dialog-body button")].map(b => b.textContent)');
+  assert.deepEqual(btnsIn, ["拉入 Comma", "复制指令给本地 AI"]);
+  await c.read('document.querySelectorAll("#dialog-body button")[0].click()');
+  await c.read('new Promise(r => setTimeout(r, 150))');
+  const calls = await c.read("joinCalls");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].auth, "Bearer cm_browser_tok");
+  assert.equal(calls[0].credentials, "omit");
+  assert.equal(calls[0].redirect, "manual");
+  assert.equal(calls[0].referrerPolicy, "no-referrer");
+  assert.equal(calls[0].body.invite, "mlk3_live_invite_123456");
+  assert.equal(await c.read("copied.length"), 0, "joining Comma must not overwrite clipboard");
+  assert.equal(await c.read('document.querySelector("#chat-dialog").open'), false);
+  assert.doesNotMatch(await c.read('document.querySelector("#ai-hint").textContent'), /没复制成/);
+
+  // Credits-empty fallback.
+  await c.read('joinMode = "credits"');
+  await c.tap("#copy-ai");
+  await c.read('document.querySelectorAll("#dialog-body button")[0].click()');
+  await c.read('new Promise(r => setTimeout(r, 150))');
+  const creditText = await c.read('document.querySelector("#dialog-body").textContent');
+  assert.match(creditText, /Comma 免费额度已用完/);
+  assert.equal(await c.read('document.querySelector("#dialog-body a").href'), "https://comma.surf/");
+  assert.equal(await c.read('document.querySelector("#dialog-body button").textContent'), "改用本地 AI");
+  assert.doesNotMatch(await c.read('document.querySelector("#ai-hint").textContent'), /没复制成/);
+
+  // Generic error fallback with retry.
+  await c.read('document.querySelector("#chat-dialog").close()');
+  await c.read('joinMode = "fail"');
+  await c.tap("#copy-ai");
+  await c.read('document.querySelectorAll("#dialog-body button")[0].click()');
+  await c.read('new Promise(r => setTimeout(r, 150))');
+  const failText = await c.read('document.querySelector("#dialog-body").textContent');
+  assert.match(failText, /Comma 暂时没能加入这个聊天/);
+  const failBtns = await c.read('[...document.querySelectorAll("#dialog-body button")].map(b => b.textContent)');
+  assert.deepEqual(failBtns, ["重试", "改用本地 AI"]);
+
+  // Privacy dialog appends both Comma boundary lines lazily.
+  await c.read('document.querySelector("#chat-dialog").close()');
+  await c.read('document.querySelector("#profile")?.click() || document.querySelector("#app-me")?.click()');
+  await c.read('new Promise(r => setTimeout(r, 100))');
+  const openedPriv = await c.read(`(() => {
+    const b = [...document.querySelectorAll("#dialog-body button")].find(x => x.textContent.includes("隐私"));
+    if (b) { b.click(); return true; }
+    return false;
+  })()`);
+  assert.equal(openedPriv, true, "privacy button in account dialog");
+  await c.read('new Promise(r => setTimeout(r, 150))');
+  const privText = await c.read('document.querySelector("#dialog-body").textContent');
+  assert.match(privText, /link\.monoid\.build 保持零信任/);
+  assert.match(privText, /完全隔离你在 Comma 内的个人邮件、文档和记忆/);
+});

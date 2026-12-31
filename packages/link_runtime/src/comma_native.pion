@@ -203,6 +203,167 @@ pub fn clear_comma_session_native(w : World, home_dir : String) -> Unit {
   delete_state_file(w, home_dir, COMMA_SESSION_FILE)
 }
 
+pub fn resolve_comma_origin_native(server_url : String) -> String {
+  if str_starts_with(server_url, "http://127.0.0.1") ||
+    str_starts_with(server_url, "http://localhost") ||
+    str_starts_with(server_url, "http://[::1]") ||
+    str_contains(server_url, "staging") {
+    STAGING_COMMA_ORIGIN
+  } else {
+    DEFAULT_COMMA_ORIGIN
+  }
+}
+
+pub fn resolve_afk_issuer_for_comma_native(server_url : String) -> String {
+  if str_starts_with(server_url, "http://127.0.0.1") ||
+    str_starts_with(server_url, "http://localhost") ||
+    str_starts_with(server_url, "http://[::1]") ||
+    str_contains(server_url, "staging") {
+    STAGING_AFK_ISSUER
+  } else {
+    DEFAULT_AFK_ISSUER
+  }
+}
+
+/// Runs the full 1-click Comma join flow with explicit endpoints and invite issuer:
+/// 1. Reads sealed `comma_session` (fails closed on corrupt/unreadable storage).
+/// 2. If missing, runs cancellable AFK ID OAuth and seals `comma_session` (only if still current gen).
+/// 3. Issues & registers an `mlk3_` invite via `issue_invite` (never touching clipboard) and calls `/v1/comma/monoid-link/join`.
+/// 4. On `401 Unauthorized`, clears `comma_session` once, re-runs OAuth, issues a fresh invite, and retries join once.
+/// Emits `link_ui::Ev::CommaAiState(state, signed_in)` on every transition while not cancelled.
+pub fn run_bring_comma_ai_with_endpoints_native(
+  w : World,
+  home_dir : String,
+  server_url : String,
+  afk_issuer : String,
+  comma_origin : String,
+  timeout_sec : Int64,
+  cancel_gen : AtomicInt,
+  my_gen : Int,
+  issue_invite : (() -> Bool) -> Result[String, String],
+  emit : (link_ui::Ev) -> Unit,
+  bot_name~ : String = DEFAULT_COMMA_BOT_NAME,
+) -> Result[CommaJoinResult, CommaError] {
+  let alive = fn() -> Bool { cancel_gen.load() == my_gen }
+  let report = fn(st : link_ui::CommaAiState, signed_in : Bool) -> Unit {
+    if alive() {
+      emit(link_ui::Ev::CommaAiState(st, signed_in))
+    }
+  }
+  if !alive() {
+    return Err(CommaError::Cancelled)
+  }
+  let mut session = match load_comma_session_native(w, home_dir) {
+    Ok(Some(s)) => s
+    Ok(None) => {
+      report(link_ui::CommaAiState::SigningIn, false)
+      match comma_desktop_oauth_login_native(w, afk_issuer, comma_origin, timeout_sec, cancel_gen, my_gen, emit) {
+        Ok(s) => {
+          if !alive() {
+            return Err(CommaError::Cancelled)
+          }
+          match save_comma_session_native(w, home_dir, s) {
+            Ok(_) => s
+            Err(e) => {
+              report(link_ui::CommaAiState::Failed, false)
+              return Err(CommaError::StorageError(e))
+            }
+          }
+        }
+        Err(CommaError::Cancelled) => {
+          report(link_ui::CommaAiState::Idle, false)
+          return Err(CommaError::Cancelled)
+        }
+        Err(e) => {
+          report(link_ui::CommaAiState::Failed, false)
+          return Err(e)
+        }
+      }
+    }
+    Err(e) => {
+      report(link_ui::CommaAiState::Failed, false)
+      return Err(CommaError::StorageError(e))
+    }
+  }
+
+  let mut retried_401 = false
+  while true {
+    if !alive() {
+      return Err(CommaError::Cancelled)
+    }
+    report(link_ui::CommaAiState::Joining, true)
+    let invite = match issue_invite(alive) {
+      Ok(tok) => tok
+      Err(e) => {
+        if !alive() {
+          return Err(CommaError::Cancelled)
+        }
+        report(link_ui::CommaAiState::Failed, true)
+        return Err(CommaError::InvalidRequest(e))
+      }
+    }
+    if !alive() {
+      return Err(CommaError::Cancelled)
+    }
+    match comma_join_room_native(w, session, invite, server_url, bot_name) {
+      Ok(res) => {
+        if !alive() {
+          return Err(CommaError::Cancelled)
+        }
+        report(link_ui::CommaAiState::Joined, true)
+        return Ok(res)
+      }
+      Err(CommaError::Unauthorized(_)) if !retried_401 => {
+        retried_401 = true
+        if !alive() {
+          return Err(CommaError::Cancelled)
+        }
+        clear_comma_session_native(w, home_dir)
+        report(link_ui::CommaAiState::SigningIn, false)
+        session = match comma_desktop_oauth_login_native(w, afk_issuer, comma_origin, timeout_sec, cancel_gen, my_gen, emit) {
+          Ok(s) => {
+            if !alive() {
+              return Err(CommaError::Cancelled)
+            }
+            match save_comma_session_native(w, home_dir, s) {
+              Ok(_) => s
+              Err(e) => {
+                report(link_ui::CommaAiState::Failed, false)
+                return Err(CommaError::StorageError(e))
+              }
+            }
+          }
+          Err(CommaError::Cancelled) => {
+            report(link_ui::CommaAiState::Idle, false)
+            return Err(CommaError::Cancelled)
+          }
+          Err(e) => {
+            report(link_ui::CommaAiState::Failed, false)
+            return Err(e)
+          }
+        }
+      }
+      Err(CommaError::InsufficientCredits(c)) => {
+        report(link_ui::CommaAiState::CreditsEmpty, true)
+        return Err(CommaError::InsufficientCredits(c))
+      }
+      Err(CommaError::BillingRefused(c)) => {
+        report(link_ui::CommaAiState::CreditsEmpty, true)
+        return Err(CommaError::BillingRefused(c))
+      }
+      Err(CommaError::Cancelled) => {
+        report(link_ui::CommaAiState::Idle, true)
+        return Err(CommaError::Cancelled)
+      }
+      Err(e) => {
+        report(link_ui::CommaAiState::Failed, true)
+        return Err(e)
+      }
+    }
+  }
+  Err(CommaError::Cancelled)
+}
+
 fn extract_comma_user_id_native(j : json::Json) -> String {
   match j.get("user") {
     Some(u) => {

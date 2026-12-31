@@ -317,6 +317,8 @@ pub struct LinkRuntimeStop {
   ws_stop : AtomicInt
   account_gen : AtomicInt
   login_cancel_gen : AtomicInt
+  comma_cancel_gen : AtomicInt
+  comma_has_session : AtomicInt
   sync_retry_gen : AtomicInt
   ws_reconnect_now : AtomicInt
   wake_probe_flag : AtomicInt
@@ -326,10 +328,12 @@ pub struct LinkRuntimeStop {
   cmd_wake : Channel[Int]
   prep_box : Mutex[IdentityPrepBox]
   login_queue : Mutex[Array[Int]]
+  comma_queue : Mutex[Array[(Int, Int, String)]]
   by_link_queue : Mutex[Array[(Int, link_ui::Cmd)]]
   cleanup_queue : Mutex[Array[Int]]
   cleanup_wake : Channel[Int]
   login_wake : Channel[Int]
+  comma_wake : Channel[Int]
   by_link_wake : Channel[Int]
   ws_wake : Channel[Int]
   sync_retry_wake : Channel[Int]
@@ -346,7 +350,10 @@ pub fn LinkRuntimeStop::shutdown(self : LinkRuntimeStop) -> Unit {
   })
   let _ = self.account_gen.fetch_add(1)
   let _ = self.login_cancel_gen.fetch_add(1)
+  let _ = self.comma_cancel_gen.fetch_add(1)
+  self.comma_has_session.store(0)
   self.login_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
+  self.comma_queue.update(fn(_q : Array[(Int, Int, String)]) -> Array[(Int, Int, String)] { [] })
   self.cmd_queue.update(fn(_q : Array[CmdTask]) -> Array[CmdTask] { [] })
   self.by_link_queue.update(fn(_q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] { [] })
   self.prep_box.update(fn(_b : IdentityPrepBox) -> IdentityPrepBox {
@@ -358,6 +365,7 @@ pub fn LinkRuntimeStop::shutdown(self : LinkRuntimeStop) -> Unit {
   self.wake_probe_flag.store(0)
   self.cleanup_wake.close()
   self.login_wake.close()
+  self.comma_wake.close()
   self.cmd_wake.close()
   self.by_link_wake.close()
   self.ws_wake.close()
@@ -411,10 +419,12 @@ pub struct LinkRuntimeHandle {
   prep_box : Mutex[IdentityPrepBox]
   root_home_dir : String
   login_queue : Mutex[Array[Int]]
+  comma_queue : Mutex[Array[(Int, Int, String)]]
   by_link_queue : Mutex[Array[(Int, link_ui::Cmd)]]
   cleanup_queue : Mutex[Array[Int]]
   cleanup_wake : Channel[Int]
   login_wake : Channel[Int]
+  comma_wake : Channel[Int]
   by_link_wake : Channel[Int]
   ws_wake : Channel[Int]
   sync_retry_wake : Channel[Int]
@@ -711,9 +721,12 @@ pub fn LinkRuntimeHandle::notify_host_account_changed(
     )
     self.here_state.reset(next_gen)
     let _ = self.login_cancel_gen.fetch_add(1)
+    let _ = self.stop.comma_cancel_gen.fetch_add(1)
+    self.stop.comma_has_session.store(0)
     self.reauth_attempted.store(0)
     self.active_challenge_gen.store(next_gen)
     self.login_queue.update(fn(_q : Array[Int]) -> Array[Int] { [] })
+    self.comma_queue.update(fn(_q : Array[(Int, Int, String)]) -> Array[(Int, Int, String)] { [] })
     clear_non_switch_cmd_queue(self.cmd_queue)
     self.by_link_queue.update(fn(_q : Array[(Int, link_ui::Cmd)]) -> Array[(Int, link_ui::Cmd)] { [] })
     self.cleanup_queue.update(fn(q : Array[Int]) -> Array[Int] {
@@ -1496,10 +1509,14 @@ fn start_link_plugin_runtime_inner(
   let ws_cfg_box : Mutex[(String, String, String, Int)] =
     Mutex::new((cfg.base_url, cfg.session_token, cfg.home_dir, 0))
   let login_cancel_gen = AtomicInt::new(0)
+  let comma_cancel_gen = AtomicInt::new(0)
+  let comma_has_session = AtomicInt::new(0)
   let login_queue : Mutex[Array[Int]] = Mutex::new([])
+  let comma_queue : Mutex[Array[(Int, Int, String)]] = Mutex::new([])
   let cleanup_queue : Mutex[Array[Int]] = Mutex::new([])
   let cleanup_wake : Channel[Int] = Channel::new(1)
   let login_wake : Channel[Int] = Channel::new(1)
+  let comma_wake : Channel[Int] = Channel::new(1)
   // What a station is asked for, each with the account it is for.
   let by_link_queue : Mutex[Array[(Int, link_ui::Cmd)]] = Mutex::new([])
   let by_link_wake : Channel[Int] = Channel::new(1)
@@ -1569,6 +1586,8 @@ fn start_link_plugin_runtime_inner(
     ws_stop: ws_stop,
     account_gen: account_gen,
     login_cancel_gen: login_cancel_gen,
+    comma_cancel_gen: comma_cancel_gen,
+    comma_has_session: comma_has_session,
     sync_retry_gen: sync_retry_gen,
     ws_reconnect_now: ws_reconnect_now,
     wake_probe_flag: wake_probe_flag,
@@ -1578,10 +1597,12 @@ fn start_link_plugin_runtime_inner(
     cmd_wake: cmd_wake,
     prep_box: prep_box,
     login_queue: login_queue,
+    comma_queue: comma_queue,
     by_link_queue: by_link_queue,
     cleanup_queue: cleanup_queue,
     cleanup_wake: cleanup_wake,
     login_wake: login_wake,
+    comma_wake: comma_wake,
     by_link_wake: by_link_wake,
     ws_wake: ws_wake,
     sync_retry_wake: sync_retry_wake,
@@ -1617,10 +1638,12 @@ fn start_link_plugin_runtime_inner(
       prep_box: prep_box,
       root_home_dir: root_home_dir,
       login_queue: login_queue,
+      comma_queue: comma_queue,
       by_link_queue: by_link_queue,
       cleanup_queue: cleanup_queue,
       cleanup_wake: cleanup_wake,
       login_wake: login_wake,
+      comma_wake: comma_wake,
       by_link_wake: by_link_wake,
       ws_wake: ws_wake,
       sync_retry_wake: sync_retry_wake,
@@ -2038,8 +2061,29 @@ fn start_link_plugin_runtime_inner(
           }
           return ()
         }
+        link_ui::Cmd::BringCommaAi(channel_id) => {
+          let cur_gen = account_gen.load()
+          if embedded || str_trim(channel_id).length() == 0 {
+            let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::CommaAiState(link_ui::CommaAiState::Failed, comma_has_session.load() != 0), emit)
+            return ()
+          }
+          let cgen = comma_cancel_gen.fetch_add(1) + 1
+          comma_queue.update(fn(_q : Array[(Int, Int, String)]) -> Array[(Int, Int, String)] { [(cur_gen, cgen, channel_id)] })
+          let _ = comma_wake.try_send(1)
+          return ()
+        }
+        link_ui::Cmd::CancelCommaAi => {
+          let cur_gen = account_gen.load()
+          let _ = comma_cancel_gen.fetch_add(1)
+          comma_queue.update(fn(_q : Array[(Int, Int, String)]) -> Array[(Int, Int, String)] { [] })
+          let _ = emit_if_current_gen(world, gate, cur_gen, link_ui::Ev::CommaAiState(link_ui::CommaAiState::Idle, comma_has_session.load() != 0), emit)
+          return ()
+        }
         link_ui::Cmd::SwitchAccount(_) => {
           forget_asked_again_native(root_home_dir)
+          let _ = comma_cancel_gen.fetch_add(1)
+          comma_has_session.store(0)
+          comma_queue.update(fn(_q : Array[(Int, Int, String)]) -> Array[(Int, Int, String)] { [] })
           let mut old_url = ""
           let mut old_tok = ""
           let mut old_home = ""
@@ -2442,6 +2486,10 @@ fn start_link_plugin_runtime_inner(
               })
             }
             let clear_res = clear_auth_session_only_native(world, sc.home_dir)
+            // Always clear sealed Comma session on explicit account switch / logout.
+            if sc.home_dir.length() > 0 {
+              clear_comma_session_native(world, sc.home_dir)
+            }
             // If another account took over while queued or logging out, never touch `active_account`, `ws_cfg_box`, or emit to the new account.
             if account_gen.load() != task_gen {
               return ()
@@ -2871,6 +2919,107 @@ fn start_link_plugin_runtime_inner(
         }
       }
           }
+      io_body()
+      io_task_done(io_remaining, io_done)
+    })
+
+    // 3b. Standalone Comma OAuth + bot join loop (skipped when embedded in Monoid)
+    let _ = io_remaining.fetch_add(1)
+    spawn(s, fn() -> Unit {
+      let io_body = fn() -> Unit {
+      if cfg.home_dir.length() > 0 {
+        let initial_in = match load_comma_session_native(world, cfg.home_dir) {
+          Ok(Some(_)) => true
+          _ => false
+        }
+        comma_has_session.store(if initial_in { 1 } else { 0 })
+        if initial_in {
+          let _ = emit_if_current_gen(world, gate, account_gen.load(), link_ui::Ev::CommaAiState(link_ui::CommaAiState::Idle, true), fn(ev : link_ui::Ev) -> Unit {
+            ctx.emit(ev)
+          })
+        }
+      }
+      let comma_src = desktop_source_native(world, ws_cfg_box, account_gen, ws_stop, desktop_invites)
+      while ws_stop.load() == 0 {
+        let mut next_item : Option[(Int, Int, String)] = None
+        comma_queue.update(fn(q : Array[(Int, Int, String)]) -> Array[(Int, Int, String)] {
+          if q.length() > 0 {
+            next_item = Some(q[q.length() - 1])
+          }
+          []
+        })
+        match next_item {
+          Some((acc_gen, cgen, channel_id)) => {
+            if cgen == comma_cancel_gen.load() && acc_gen == account_gen.load() && ws_stop.load() == 0 {
+              let mut now_url = ""
+              let mut now_tok = ""
+              let mut now_home = ""
+              let mut now_gen = -1
+              ws_cfg_box.with_lock(fn(v : (String, String, String, Int)) -> Unit {
+                now_url = v.0
+                now_tok = v.1
+                now_home = v.2
+                now_gen = v.3
+              })
+              if now_gen == acc_gen && now_home.length() > 0 && now_tok.length() > 0 {
+                let rcfg = RelayConfig::{ base_url: now_url, session_token: now_tok, home_dir: now_home, root_home_dir: root_home_dir }
+                let comma_origin = resolve_comma_origin_native(now_url)
+                let afk_issuer = resolve_afk_issuer_for_comma_native(now_url)
+                let _ = run_bring_comma_ai_with_endpoints_native(
+                  world,
+                  now_home,
+                  now_url,
+                  afk_issuer,
+                  comma_origin,
+                  180L,
+                  comma_cancel_gen,
+                  cgen,
+                  fn(alive : () -> Bool) -> Result[String, String] {
+                    match (comma_src.issue)() {
+                      Some(inv) => {
+                        match make_ai_invite_native(
+                          world,
+                          rcfg,
+                          channel_id,
+                          link_ui::LinkMode::Persistent,
+                          DEFAULT_COMMA_BOT_NAME,
+                          0L,
+                          desktop=inv,
+                          alive=fn() -> Bool { alive() && ws_stop.load() == 0 && account_gen.load() == acc_gen },
+                        ) {
+                          Ok(made) => Ok(made.token)
+                          Err(e) => Err(e)
+                        }
+                      }
+                      None => Err("failed to issue invite")
+                    }
+                  },
+                  fn(ev : link_ui::Ev) -> Unit {
+                    match ev {
+                      link_ui::Ev::CommaAiState(_, signed_in) => comma_has_session.store(if signed_in { 1 } else { 0 })
+                      _ => ()
+                    }
+                    let _ = emit_if_current_gen(world, gate, acc_gen, ev, fn(e : link_ui::Ev) -> Unit {
+                      ctx.emit(e)
+                    })
+                  },
+                )
+              } else {
+                let _ = emit_if_current_gen(world, gate, acc_gen, link_ui::Ev::CommaAiState(link_ui::CommaAiState::Failed, comma_has_session.load() != 0), fn(e : link_ui::Ev) -> Unit {
+                  ctx.emit(e)
+                })
+              }
+            }
+          }
+          None => {
+            match comma_wake.recv() {
+              Some(_) => ()
+              None => break
+            }
+          }
+        }
+      }
+      }
       io_body()
       io_task_done(io_remaining, io_done)
     })

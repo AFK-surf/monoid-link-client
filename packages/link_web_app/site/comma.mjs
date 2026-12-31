@@ -530,3 +530,299 @@ export async function leaveCommaSession({
     left: Boolean(res.data?.left),
   };
 }
+
+// --- In-memory Comma session & lazy UI (loaded only on demand) ---
+
+export const COMMA_HOME_URL = "https://comma.surf";
+
+let activeSession = null;
+let pagehideBound = false;
+let sheetSeq = 0;
+
+function ensurePagehideCleanup() {
+  if (pagehideBound || typeof globalThis.addEventListener !== "function") return;
+  pagehideBound = true;
+  globalThis.addEventListener("pagehide", () => {
+    activeSession = null;
+  });
+}
+
+export function setCommaSession(session) {
+  if (!session || typeof session.token !== "string" || !validateToken(session.token)) {
+    activeSession = null;
+    return;
+  }
+  const origin = validateHttpsOrLoopbackOrigin(session.commaOrigin);
+  if (!origin) {
+    activeSession = null;
+    return;
+  }
+  ensurePagehideCleanup();
+  activeSession = {
+    token: session.token,
+    commaOrigin: origin,
+    user: session.user ?? null,
+    workspaceBootstrap: session.workspaceBootstrap ?? null,
+  };
+}
+
+export function getCommaSession() {
+  return activeSession;
+}
+
+export function hasCommaSession() {
+  return Boolean(activeSession && validateToken(activeSession.token));
+}
+
+export function clearCommaSession() {
+  activeSession = null;
+}
+
+export function extractMlk3Invite(text) {
+  if (typeof text !== "string" || !text) return null;
+  const match = /\b(mlk3_[A-Za-z0-9_-]{5,})\b/.exec(text);
+  if (!match) return null;
+  return validateInvite(match[1]) ? match[1] : null;
+}
+
+function pickCommaLang(lang) {
+  if (lang === "zh" || lang === "zh-TW" || lang === "en" || lang === "ja" || lang === "ko") {
+    return lang;
+  }
+  return "en";
+}
+
+export function commaWords(lang) {
+  const l = pickCommaLang(lang);
+  const tr = (zh, zhTW, en, ja, ko) =>
+    l === "zh" ? zh : l === "zh-TW" ? zhTW : l === "ja" ? ja : l === "ko" ? ko : en;
+  return {
+    title: tr("叫上我的 AI", "叫上我的 AI", "Invite my AI", "私の AI を招待", "내 AI 초대"),
+    addComma: tr("拉入 Comma", "拉入 Comma", "Add Comma", "Comma を追加", "Comma 추가"),
+    signInAddComma: tr(
+      "登录后拉入 Comma（含免费额度）",
+      "登入後拉入 Comma（含免費額度）",
+      "Sign in and add Comma (free credits)",
+      "ログインして Comma を追加（無料枠あり）",
+      "로그인하고 Comma 추가 (무료 크레딧)",
+    ),
+    copyLocal: tr(
+      "复制指令给本地 AI",
+      "複製指令給本地 AI",
+      "Copy instructions for local AI",
+      "ローカル AI 用の指示をコピー",
+      "로컬 AI용 지침 복사",
+    ),
+    useLocal: tr("改用本地 AI", "改用本機 AI", "Use local AI", "ローカル AI を使う", "로컬 AI 사용"),
+    openingLogin: tr("正在打开登录…", "正在開啟登入…", "Opening sign-in…", "ログイン画面を開いています…", "로그인 여는 중…"),
+    joining: tr("正在拉入 Comma…", "正在拉入 Comma…", "Adding Comma…", "Comma を追加しています…", "Comma 추가 중…"),
+    completing: tr("正在完成登录…", "正在完成登入…", "Completing sign-in…", "ログインを完了しています…", "로그인 완료 중…"),
+    joined: tr("Comma 已加入这个聊天。", "Comma 已加入這個聊天。", "Comma joined this chat.", "Comma がこのチャットに参加しました。", "Comma가 이 대화에 참여했어요."),
+    creditsEmpty: tr(
+      "Comma 免费额度已用完。可前往 Comma 补充额度，或改用电脑上的本地 AI。",
+      "Comma 免費額度已用完。可前往 Comma 補充額度，或改用電腦上的本機 AI。",
+      "Comma free credits are used up. Top up on Comma, or use a local AI on your computer.",
+      "Comma の無料枠を使い切りました。Comma でクレジットを追加するか、パソコン上のローカル AI を使ってください。",
+      "Comma 무료 크레딧을 모두 사용했어요. Comma에서 크레딧을 충전하거나 컴퓨터의 로컬 AI를 사용해 주세요.",
+    ),
+    topUp: tr("前往 Comma 补充额度", "前往 Comma 補充額度", "Top up on Comma", "Comma でクレジットを追加", "Comma에서 크레딧 충전"),
+    joinFailed: tr(
+      "Comma 暂时没能加入这个聊天，请重试或改用本地 AI。",
+      "Comma 暫時沒能加入這個聊天，請重試或改用本機 AI。",
+      "Comma couldn't join this chat right now. Try again, or use a local AI.",
+      "Comma は今このチャットに参加できませんでした。もう一度試すか、ローカル AI を使ってください。",
+      "Comma가 지금은 이 대화에 참여하지 못했어요. 다시 시도하거나 로컬 AI를 사용해 주세요.",
+    ),
+    retry: tr("重试", "重試", "Retry", "再試行", "다시 시도"),
+  };
+}
+
+export function commaPrivacyLines(lang) {
+  const l = pickCommaLang(lang);
+  if (l === "zh") {
+    return [
+      "link.monoid.build 保持零信任，不接触你的邮箱和 Comma 凭据。",
+      "拉入 Comma 只开放当前聊天和你手动授权的电脑操作，完全隔离你在 Comma 内的个人邮件、文档和记忆。",
+    ];
+  }
+  if (l === "zh-TW") {
+    return [
+      "link.monoid.build 保持零信任，不接觸你的信箱和 Comma 憑證。",
+      "拉入 Comma 只開放目前聊天和你手動授權的電腦操作，完全隔離你在 Comma 內的個人郵件、文件和記憶。",
+    ];
+  }
+  if (l === "ja") {
+    return [
+      "link.monoid.build はゼロトラストを保ち、メールアドレスや Comma の認証情報には触れません。",
+      "Comma を追加しても、このチャットと手動で許可した PC 操作だけが対象です。Comma 内の個人メール・文書・記憶は完全に隔離されます。",
+    ];
+  }
+  if (l === "ko") {
+    return [
+      "link.monoid.build는 제로 트러스트를 유지하며 이메일이나 Comma 자격 증명에 접근하지 않아요.",
+      "Comma를 추가해도 이 대화와 직접 승인한 컴퓨터 작업만 열리며, Comma의 개인 이메일·문서·기억은 완전히 격리돼요.",
+    ];
+  }
+  return [
+    "link.monoid.build stays zero-trust and never touches your email or Comma credentials.",
+    "Adding Comma only grants access to this chat and computer actions you approve manually. Your personal emails, documents, and memory in Comma stay isolated.",
+  ];
+}
+
+function makeEl(tag, text, cls) {
+  const el = document.createElement(tag);
+  if (text) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+}
+
+function makeBtn(text, onClick, cls) {
+  const b = makeEl("button", text, cls);
+  b.type = "button";
+  b.onclick = onClick;
+  return b;
+}
+
+function isCreditsError(code) {
+  return code === "insufficient_credits" || code === "billing_refused";
+}
+
+function renderPicker(view, hooks, w, onStartComma) {
+  view.setTitle(w.title);
+  const primaryLabel = hasCommaSession() ? w.addComma : w.signInAddComma;
+  const primary = makeBtn(primaryLabel, onStartComma, "primary");
+  const secondary = makeBtn(w.copyLocal, () => hooks.copyLocalAi());
+  view.body.replaceChildren(primary, secondary);
+}
+
+function renderBusy(view, w, label) {
+  view.setTitle(w.title);
+  const note = makeEl("p", label, "hint");
+  note.setAttribute("role", "status");
+  view.body.replaceChildren(note);
+}
+
+function renderError(view, hooks, w, code, onRetry) {
+  view.setTitle(w.title);
+  const credits = isCreditsError(code);
+  const msg = makeEl("p", credits ? w.creditsEmpty : w.joinFailed);
+  const actions = makeEl("div", "", "choices");
+  if (credits) {
+    const localBtn = makeBtn(w.useLocal, () => hooks.copyLocalAi(), "primary");
+    const link = makeEl("a", w.topUp);
+    link.href = COMMA_HOME_URL;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    actions.append(localBtn, link);
+  } else {
+    const retryBtn = makeBtn(w.retry, onRetry, "primary");
+    const localBtn = makeBtn(w.useLocal, () => hooks.copyLocalAi());
+    actions.append(retryBtn, localBtn);
+  }
+  view.body.replaceChildren(msg, actions);
+}
+
+async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate }) {
+  const stale = () => mySeq !== sheetSeq;
+  if (!hasCommaSession()) {
+    renderBusy(view, w, w.openingLogin);
+    try {
+      const origin = hooks.pageOrigin || globalThis.location?.origin;
+      const roomId = hooks.roomId?.() || "";
+      const began = await beginCommaOAuth({
+        pageOrigin: origin,
+        inApp: false,
+        storage,
+        cryptoObj,
+        pendingRoom: roomId ? { channel_id: roomId } : null,
+      });
+      if (stale()) return { ok: false, error: "cancelled" };
+      const go = navigate || (url => globalThis.location.assign(url));
+      go(began.url);
+      return { ok: true, redirecting: true, url: began.url };
+    } catch {
+      if (!stale()) renderError(view, hooks, w, "oauth_error", () => runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate }));
+      return { ok: false, error: "oauth_error" };
+    }
+  }
+
+  renderBusy(view, w, w.joining);
+  const inviteData = await hooks.requestInvite();
+  if (stale()) return { ok: false, error: "cancelled" };
+  const invite = inviteData ? extractMlk3Invite(inviteData.text) : null;
+  if (!invite) {
+    renderError(view, hooks, w, "invalid_invite", () => runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate }));
+    return { ok: false, error: "invalid_invite" };
+  }
+
+  const sess = getCommaSession();
+  const targetOrigin = commaOrigin || sess.commaOrigin;
+  const joined = await joinCommaBot({
+    commaOrigin: targetOrigin,
+    token: sess.token,
+    invite,
+    serverUrl: serverUrl || DEFAULT_SERVER_URL,
+    botName: DEFAULT_BOT_NAME,
+    fetchImpl,
+  });
+  if (stale()) return { ok: false, error: "cancelled" };
+  if (joined.ok) {
+    view.close();
+    hooks.notice?.(w.joined);
+    return joined;
+  }
+  if (joined.httpStatus === 401 || joined.error === "unauthorized") {
+    clearCommaSession();
+    renderPicker(view, hooks, w, () => runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate }));
+    return joined;
+  }
+  renderError(view, hooks, w, joined.error, () => runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate }));
+  return joined;
+}
+
+export function cancelCommaSheet() {
+  sheetSeq++;
+}
+
+export function openCommaSheet(hooks, options = {}) {
+  const w = commaWords(hooks.lang);
+  const view = hooks.openPanel(w.title);
+  const mySeq = ++sheetSeq;
+  const start = () => runJoinFlow(view, hooks, w, mySeq, options);
+  renderPicker(view, hooks, w, start);
+  return { view, start };
+}
+
+export async function handleCommaCallback(queryString, hooks, options = {}) {
+  const w = commaWords(hooks.lang);
+  const view = hooks.openPanel(w.title);
+  const mySeq = ++sheetSeq;
+  renderBusy(view, w, w.completing);
+  const pageOrigin = hooks.pageOrigin || globalThis.location?.origin;
+  const res = await completeCommaOAuth({
+    queryString,
+    pageOrigin,
+    commaOrigin: options.commaOrigin,
+    storage: options.storage,
+    fetchImpl: options.fetchImpl,
+    nowMs: options.nowMs,
+  });
+  if (mySeq !== sheetSeq) return { ok: false, error: "cancelled" };
+  if (!res.ok) {
+    renderError(view, hooks, w, res.error, () => runJoinFlow(view, hooks, w, mySeq, options));
+    return res;
+  }
+  setCommaSession({
+    token: res.token,
+    commaOrigin: res.commaOrigin,
+    user: res.user,
+    workspaceBootstrap: res.workspaceBootstrap,
+  });
+  const pendingRoom = typeof res.pendingRoom === "string"
+    ? res.pendingRoom
+    : typeof res.pendingRoom?.channel_id === "string"
+      ? res.pendingRoom.channel_id
+      : "";
+  if (pendingRoom) hooks.selectRoom?.(pendingRoom);
+  return runJoinFlow(view, hooks, w, mySeq, { ...options, commaOrigin: res.commaOrigin });
+}
