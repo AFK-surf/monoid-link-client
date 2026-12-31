@@ -22,6 +22,19 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
 
   // A new invitation pasted while loading takes precedence over the first.
   pendingHash = back === null ? consumeLink() || pendingHash : "";
+  // Intercept `#call=<handoff_token>` / `#call-room=<room_id>` into closure memory only.
+  // Never pass call handoff tokens to `boot_hash` or expose them on `window` / query string.
+  let pendingCall = null;
+  if (/^call=/.test(pendingHash)) {
+    const token = pendingHash.slice(5);
+    pendingHash = "";
+    if (token) pendingCall = { kind: "token", value: token };
+  } else if (/^call-room=/.test(pendingHash)) {
+    const roomId = pendingHash.slice(10);
+    pendingHash = "";
+    if (roomId) pendingCall = { kind: "room", value: roomId };
+  }
+  if (pendingCall) window.addEventListener("pagehide", () => { pendingCall = null; }, { once: true });
   // Remember how we arrived before /pair replaces its address with /.
   const startOnSite = location.pathname === "/" && !pendingHash;
   // `/pair#…` is the code another device of mine shows; `/pair` alone, on a computer, is to show one. Neither is a way into
@@ -203,6 +216,22 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
   window.addEventListener("hashchange", () => {
     const hash = consumeLink();
     if (!hash || !allowed() || pairs?.t === "SignInBack") return;
+    if (/^call=/.test(hash)) {
+      const token = hash.slice(5);
+      if (token && assets.meeting) {
+        if (ready) chat.openCallHandoff({ kind: "token", value: token });
+        else pendingCall = { kind: "token", value: token };
+      }
+      return;
+    }
+    if (/^call-room=/.test(hash)) {
+      const roomId = hash.slice(10);
+      if (roomId && assets.meeting) {
+        if (ready) chat.openCallHandoff({ kind: "room", value: roomId });
+        else pendingCall = { kind: "room", value: roomId };
+      }
+      return;
+    }
     pairs = null;
     if (!ready && !joining) {
       joining = true;
@@ -289,6 +318,11 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
           const query = commaBack;
           commaBack = null;
           chat.handleCommaCallback(query);
+        }
+        if (pendingCall && assets.meeting) {
+          const call = pendingCall;
+          pendingCall = null;
+          chat.openCallHandoff(call);
         }
         return;
       default: clock.handle(kind, arg);

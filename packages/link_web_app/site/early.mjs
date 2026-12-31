@@ -14,7 +14,9 @@ const embedded = pairingInApp(route, navigator.userAgent, navigator.maxTouchPoin
 function consumeLink() {
   const hash = location.hash.slice(1);
   if (location.search || location.hash) {
-    try { history.replaceState(null, "", location.pathname); } catch {}
+    // Always wipe `#call=` / `#call-room=` handoff links to root `/` immediately.
+    const next = /^(?:call|call-room)=/.test(hash) ? "/" : location.pathname;
+    try { history.replaceState(null, "", next); } catch {}
   }
   return hash;
 }
@@ -36,7 +38,7 @@ const listing = route === "/" && !pendingHash ? noDatabase() : null;
 // for the first paint, the early fetch and the eventual pairing screen.
 const visitsPair = !embedded && route === "/pair";
 const phone = matchMedia("(pointer: coarse)").matches;
-const joining = back !== null || !!pendingHash || (visitsPair && !phone);
+const joining = back !== null || (!!pendingHash && !/^(?:call|call-room)=/.test(pendingHash)) || (visitsPair && !phone);
 if (embedded || joining) document.documentElement.classList.add("joining");
 
 // Share one fetch with the module. A preload can still cause WebKit to

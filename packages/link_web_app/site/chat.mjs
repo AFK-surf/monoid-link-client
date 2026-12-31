@@ -463,7 +463,46 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   let inviteWait = null, commaMod = null, commaBack = null, privacyMark = null;
+  let meetingMod = null, meetingUI = null, meetingReqSeq = 0;
+  const meetingPending = new Map();
   const loadComma = () => (commaMod ? Promise.resolve(commaMod) : import(assets.comma || new URL("comma.mjs", import.meta.url).href).then(m => (commaMod = m)));
+  const loadMeeting = () => (meetingMod ? Promise.resolve(meetingMod) : import(assets.meeting || new URL("meeting.mjs", import.meta.url).href).then(m => (meetingMod = m)));
+  function ensureMeeting() {
+    if (meetingUI) return Promise.resolve(meetingUI);
+    return loadMeeting().then(m => {
+      meetingUI ||= m.mountMeeting({
+        root,
+        assets,
+        lang,
+        getRoom: () => {
+          const r = state.current;
+          return r?.id ? { id: r.id, writable: writable(r), madeByMe: !!r.channel?.made_by_me } : null;
+        },
+        hasAiInRoom: () => roomAIs(state.current, w).members.size > 0,
+        openAiPicker: () => openAiSheet(),
+        myName: () => state.name || "",
+        sendMeetingEvent: (cid, cmid, bodyJson) => command("SendMeetingEvent", cid, cmid, bodyJson),
+        meetingRequest: (cid, op, payloadJson) => new Promise((resolve, reject) => {
+          const reqId = ++meetingReqSeq;
+          const timer = setTimeout(() => { meetingPending.delete(reqId); reject(new Error("timeout")); }, 20000);
+          meetingPending.set(reqId, { resolve, timer });
+          if (!command("MeetingRequest", reqId, cid, op, payloadJson)) {
+            clearTimeout(timer);
+            meetingPending.delete(reqId);
+            reject(new Error("unavailable"));
+          }
+        }),
+      });
+      return meetingUI;
+    });
+  }
+  function openCallHandoff(call) {
+    if (!call || !assets.meeting) return;
+    ensureMeeting().then(ui => {
+      if (call.kind === "token") ui.redeemAndJoin(call.value);
+      else if (call.kind === "room") ui.joinRoomCall(call.value);
+    }, () => {});
+  }
   function finishInvite(value) {
     const wait = inviteWait;
     if (!wait) return;
@@ -932,6 +971,10 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     label(byId("history"), mobile.matches ? w.back : w.history);
     badge.hidden = !state.activity.size;
     byId("app-me").hidden = byId("more").hidden = !history || !!state.enter;
+    if (assets.meeting && history && !state.enter && state.current?.id) {
+      if (meetingUI) meetingUI.syncRoom();
+      else ensureMeeting().then(ui => ui.syncRoom(), () => {});
+    }
     state.updateOptions?.();
     refreshAvatar();
     const peerSlot = title.firstElementChild;
@@ -2409,6 +2452,24 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         break;
       }
       case "LocalChatsCleared": cleared(); break;
+      case "ChannelMeeting":
+        if (x) {
+          if (y) ensureMeeting().then(ui => ui.setChannelMeeting(x, y), () => {});
+          else meetingUI?.setChannelMeeting(x, null);
+        }
+        break;
+      case "MeetingEvent":
+        if (meetingUI) meetingUI.receiveMeetingEvent(...a);
+        break;
+      case "MeetingResult": {
+        const pending = meetingPending.get(x);
+        if (pending) {
+          clearTimeout(pending.timer);
+          meetingPending.delete(x);
+          pending.resolve({ ok: !!y, status: z, body: last });
+        }
+        break;
+      }
       case "KeptElsewhere": state.elsewhere = x; break;
       case "StatusNotice":
         if (!x || state.mode === "blocked") return;
@@ -2614,5 +2675,5 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     input(true);
     preview(text);
   }
-  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, handleCommaCallback, lock: () => block(true), fail: () => block(false) };
+  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, handleCommaCallback, openCallHandoff, lock: () => block(true), fail: () => block(false) };
 }
