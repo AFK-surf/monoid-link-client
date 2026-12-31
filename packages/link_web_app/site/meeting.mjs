@@ -2111,6 +2111,10 @@ export function mountMeeting({
     if (drawerOpen && transcript.length) {
       appendNewTranscriptIncremental();
     }
+    for (const key of usedVideoKeys) {
+      const v = videoElCache.get(key);
+      if (v?.srcObject && v.paused) v.play?.().catch?.(() => {});
+    }
   }
 
   function toggleMic() {

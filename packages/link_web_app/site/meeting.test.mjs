@@ -1262,6 +1262,15 @@ test("R8: in-place speaker_levels keeps hangup menu & video nodes alive, avatar+
     assert.equal(root.querySelector(".ml-hang-menu"), menuRef);
     assert.equal(bobAfterSpeak.querySelector("video"), bobVideo1);
 
+    // Simulate Chromium auto-pausing a cached <video> when stage.replaceChildren() re-mounts it.
+    bobVideo1.paused = true;
+    let resumePlayCalls = 0;
+    bobVideo1.play = () => {
+      resumePlayCalls++;
+      bobVideo1.paused = false;
+      return Promise.resolve();
+    };
+
     for (let j = 0; j < 2; j++) {
       ws.onmessage({
         data: JSON.stringify({
@@ -1277,6 +1286,8 @@ test("R8: in-place speaker_levels keeps hangup menu & video nodes alive, avatar+
     const bobAfterSnap = root.querySelectorAll(".ml-tile").find(t => t.getAttribute("data-ml-pid") === "p-bob");
     assert.equal(bobAfterSnap.querySelector("video"), bobVideo1, "cached <video> DOM node must be reused (===)");
     assert.equal(bobVideo1.classList.contains("is-ready"), true, ".is-ready must persist on reused video");
+    assert.equal(resumePlayCalls, 1, "re-mounted paused <video> must resume playback via play()");
+    assert.equal(bobVideo1.paused, false, "re-mounted <video> must no longer be paused");
 
     // R8-3: Screen share starts via slot_assign, then stops via (a) slot_assign omit and (b) room_snapshot screen_sharing=false.
     pc.ontrack({ track: { kind: "video" }, transceiver: { mid: "4" }, streams: [bobScrStream] });
