@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { browser } from "./chrome.mjs";
 
-test("the introduction, transcript and history use the same visible rows", async t => {
+test("setup, transcript and history use the same visible rows", async t => {
   const { open, read, frame, tap } = await browser(t);
   await open(390);
   await read(`(async () => {
@@ -30,8 +30,10 @@ test("the introduction, transcript and history use the same visible rows", async
       note: { t: "Said" }, author: "Maya", shown_body: "other room", visible: true, sent_at_ms: "350" });
   })()`);
   await frame();
-  assert.equal(await read("document.querySelector('#setup').innerText.trim()"), "邀请对方加入");
-  assert(await read("document.querySelector('#messages').hidden"));
+  assert.equal(await read("document.querySelector('#setup').innerText.trim()"), "发链接邀请对方\n对方打开即可加入对话\n复制链接");
+  assert(await read("document.querySelector('#step-ai').hidden"));
+  assert.equal(await read("document.querySelectorAll('#messages .msg-window > *').length"), 0);
+  assert(!await read("document.querySelector('#messages').textContent.includes('hidden arrival')"));
   await read('put("hidden opening", false); put("old", true); put("last", true)');
   await frame();
   await read('put("new", true, 2); put("hidden end", false)');

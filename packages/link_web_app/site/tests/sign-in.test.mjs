@@ -5,6 +5,11 @@ import { chat, channel } from "./chat-harness.mjs";
 import { pairWords } from "../pair-words.mjs";
 import { chatWords } from "../chat-words.mjs";
 
+async function account(tap, touch = false) {
+  await tap("#site-profile", null, null, touch);
+  await tap("#account-privacy", null, null, touch);
+}
+
 test("only the core can offer sign-in, on the empty home or in Me", async t => {
   const { mount, run, emit, visible, tap, commands, resume, read } = await chat(t);
   await mount({ home: true });
@@ -22,15 +27,17 @@ test("only the core can offer sign-in, on the empty home or in Me", async t => {
   await emit("SignIn", "In", "", false);
   assert(!await visible("#chat-dialog"));
   assert(!await visible("#site-sign #sign-in"));
+  await account(tap);
   assert.equal(await read('document.querySelector("#first-device").innerText'), "两台设备都用 AFK 登录，就能看到同样的聊天。");
-  await tap("#site-profile");
   assert(!await visible("#sign-in"));
   assert(await read('document.querySelector("#dialog-body").innerText.includes("已登录 AFK")'));
   await emit("SignIn", "In", "", true);
   assert.equal(await read('document.querySelector("#dialog-body #sign-in").innerText'), "取回聊天");
   assert(await read('document.querySelector("#dialog-body").innerText.includes("另一台设备上的聊天还没同步到这里。")'));
   await tap("#dialog-close");
-  assert.equal(await read('document.querySelector("#site-sign #sign-in").innerText'), "取回聊天");
+  assert(!await visible("#site-sign #sign-in"));
+  await account(tap);
+  assert.equal(await read('document.querySelector("#sign-in").innerText'), "取回聊天");
   assert(!await visible("#first-device"));
   await emit("SignIn", "In", "", false);
   await emit("Devices", [{}, {}]);
@@ -72,14 +79,12 @@ test("an incoming request leaves the editor and its selection alone", async t =>
 for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign in"], ["ja", "ログイン"], ["ko", "로그인"]]) {
   test("sign-in labels fit across from the brand and above the invitation in " + lang, { timeout: 30000 }, async t => {
     const { mount, run, emit, read, cdp, tap } = await chat(t);
-    await mount({ home: true, lang });
+    await mount({ home: true, lang, assets: { app: "/app" } });
     await run(`document.documentElement.lang = ${JSON.stringify(lang)}; chat.empty(); chat.ready()`);
     await emit("SignIn", "Out", "", false);
-    // Include the first widths where the guide, brand icon or wider captions return.
     const widths = [1240, 480, 466, 430, 418, 390, 386, 375, 370, 360, 354, 340, 320];
-    for (const [step, flag, label] of [["Out", false, word], ["In", true, chatWords(lang).bringChats],
-      ["Failed", true, chatWords(lang).tryAgain]]) {
-      await emit("SignIn", step, step === "Failed" ? "Offline" : "", flag);
+    for (const [step, label] of [["Out", word], ["In", null], ["Failed", chatWords(lang).tryAgain]]) {
+      await emit("SignIn", step, step === "Failed" ? "Offline" : "", step === "In");
       if (step === "Failed") {
         await waitFor(read, "#dialog-body .primary");
         await tap("#dialog-close");
@@ -87,47 +92,41 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
       for (const width of widths) {
         await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: width < 768, deviceScaleFactor: 1 });
         const snap = await read(`(() => {
-          const signEl = document.getElementById("sign-in");
-          const positions = ["mark", "sign-in", "invite", "how-link"].map(id => {
+          const positions = ["mark", "sign-in", "site-profile", "site-app", "home-invite"].map(id => {
             const node = document.getElementById(id);
+            if (!node) return null;
             const box = node.getBoundingClientRect();
             const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
             return [box.left, box.right, box.height, node.innerText, node.contains(hit), box.top, box.bottom];
           });
           return {
             enabled: !!document.querySelector("#site-sign #sign-in:enabled"),
-            profileHidden: document.getElementById("site-profile").hidden,
             positions,
             markW: document.querySelector("#mark img").offsetWidth,
-            howW: document.querySelector("#how h2").offsetWidth,
           };
         })()`);
-        assert(snap.enabled, lang + " " + step);
-        assert.equal(snap.profileHidden, step !== "Failed", lang + " " + step);
-        const positions = snap.positions;
-        const [brand, sign, invite, guide] = positions;
-        const context = lang + " " + width + " " + JSON.stringify(positions);
-        assert.equal(sign[3], label);
-        assert(brand[0] >= 0 && brand[1] <= sign[0] && sign[1] <= width && invite[1] <= width && sign[6] <= invite[5] &&
-          sign[2] >= 44 && [brand, sign, invite].every(p => p[2] <= 50 && p[4]), context);
-        if (width < 768) assert(invite[2] >= 44 && (!guide[2] || guide[2] >= 44), context);
-        assert.equal(snap.markW, 28, context);
-        // The narrow bar gives its space to sign-in. How immediately follows the window.
-        if (width >= 832) assert(guide[4], context);
-        else assert(snap.howW > 0, context);
-        if (guide[2]) assert(brand[1] <= guide[0] && guide[1] <= sign[0] && guide[2] <= 44 && guide[4], context);
+        const [brand, sign, avatar, app, invite] = snap.positions;
+        const context = lang + " " + width + " " + JSON.stringify(snap.positions);
+        assert.equal(snap.enabled, !!label, context);
+        assert.equal(sign?.[3] ?? null, label, context);
+        const header = [brand, sign, avatar, app].filter(Boolean);
+        assert(header.every((p, i) => p[0] >= (header[i - 1]?.[1] ?? 0) && p[1] <= width &&
+          p[6] <= invite[5] && p[2] <= 50 && p[4]), context);
+        assert(invite[1] <= width && invite[4], context);
+        if (width < 768) assert([invite, ...header].every(p => p[2] >= 44), context);
+        assert.equal(snap.markW, 24, context);
       }
     }
     await emit("SignIn", "In", "", false);
+    await account(tap);
     const first = lang === "zh-TW" ? "兩台裝置都用 AFK 登入，就能看到相同的聊天。" : chatWords(lang).firstDevice;
     assert.equal(await read('document.querySelector("#first-device").innerText'), first);
     assert(await read(`(() => {
       const box = id => document.getElementById(id).getBoundingClientRect();
-      const pair = document.querySelector("[data-pair]");
+      const pair = document.getElementById("account-pair");
       pair.scrollIntoView({ block: "center" });
       const action = pair.getBoundingClientRect();
-      return box("ime").bottom <= action.top && action.bottom <= box("first-device").top &&
-        box("first-device").bottom <= innerHeight + 1;
+      return box("first-device").bottom <= action.top && action.bottom <= innerHeight + 1;
     })()`));
   });
 
@@ -137,8 +136,8 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
     await mount({ home: true, width: 320, lang });
     await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 1 });
     await run(`document.documentElement.lang = ${JSON.stringify(lang)}; chat.empty(); chat.ready()`);
-    for (const [step, label] of [["In", chatWords(lang).bringChats], ["Out", word], ["Failed", chatWords(lang).tryAgain]]) {
-      await emit("SignIn", step, step === "Failed" ? "Offline" : "", step !== "Out");
+    for (const [step, label] of [["Out", word], ["Failed", chatWords(lang).tryAgain]]) {
+      await emit("SignIn", step, step === "Failed" ? "Offline" : "", false);
       if (step === "Failed") {
         await waitFor(read, "#dialog-body .primary");
         await tap("#dialog-close", null, null, true);
@@ -146,8 +145,8 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
       for (const size of [20.8, 32]) {
         const row = await read(`(() => {
           document.documentElement.style.fontSize = "${size}px";
-          document.getElementById("invite").scrollIntoView({ block: "center" });
-          const [brand, sign, invite] = ["mark", "sign-in", "invite"].map(id =>
+          document.getElementById("site-bar").scrollIntoView();
+          const [brand, sign, invite] = ["mark", "sign-in", "site-profile"].map(id =>
             document.getElementById(id).getBoundingClientRect());
           // A centered, non-wrapping label can spill out of a shrinking button.
           const range = document.createRange();
@@ -162,7 +161,7 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
         const context = lang + " " + size + "px " + JSON.stringify(row);
         assert.equal(row.label, label, context);
         assert(row.left <= row.textLeft && row.textRight <= row.right, context);
-        assert.deepEqual(row.hits, ["mark", "sign-in", "sign-in", "invite"], context);
+        assert.deepEqual(row.hits, ["mark", "sign-in", "sign-in", "site-profile"], context);
       }
     }
   });
@@ -501,7 +500,9 @@ for (const first of ["failure", "request"]) {
     assert.deepEqual(await commands("PairStop"), []);
     assert.deepEqual(await commands("SignIn"), []);
     await emit("Pair", "Off");
-    assert.equal(await read('document.querySelector("#site-sign #sign-in:enabled").innerText'), "再试一次");
+    assert(!await visible("#site-sign #sign-in"));
+    await account(tap);
+    assert.equal(await read('document.querySelector("#dialog-body #sign-in:enabled").innerText'), "再试一次");
     await tap("#sign-in");
     assert.deepEqual(await commands("SignIn"), [[]]);
   });
@@ -512,6 +513,7 @@ test("a login request waits for the current departure and takes priority over it
   await mount({ home: true });
   await run("chat.ready()");
   await emit("SignIn", "In", "", true);
+  await account(tap);
   await tap("#sign-in");
   await emit("SignIn", "Going", "", false);
   await emit("Pair", "Rung", "111 222", true);
@@ -601,29 +603,28 @@ test("a second request can follow Done without Off, In, a stale answer or a late
   assert(!await visible("#ring"));
 });
 
-test("a touch held on Get my chats cannot activate a shifted header button", { timeout: 20000 }, async t => {
+test("a touch held on sign-in cannot activate a shifted header button", { timeout: 20000 }, async t => {
   const { mount, run, emit, tap, cdp, read, visible, commands } = await chat(t);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
   for (const width of [390, 375, 430]) {
     await mount({ home: true, width });
-    await emit("SignIn", "In", "", true);
+    await emit("SignIn", "Out", "", false);
     await run("chat.ready()");
     await tap("#sign-in", async () => {
       await emit("Pair", "Rung", "111 000", true);
       await waitFor(read, "#ring #pair-check");
       assert(!await visible("#sign-in"));
     }, null, true);
-    assert.deepEqual(await read(`[document.body.scrollTop, scrollY, document.activeElement.matches("#site-profile, #how-link, #how"),
+    assert.deepEqual(await read(`[document.body.scrollTop, scrollY, document.activeElement.matches("#site-profile, #site-app, #home-invite"),
       copied, sent.map(c => c.t)]`), [0, 0, false, [], []], "width " + width);
     const yes = "#ring .pair-answers button:nth-child(2)";
     await waitFor(read, yes + ":enabled");
     await tap(yes, null, null, true);
     assert.deepEqual(await commands("PairYes"), [["111 000"]]);
-    // How is in the wide bar. Its deliberate press still focuses the section.
-    await cdp("Emulation.setDeviceMetricsOverride", { width: 1240, height: 844, mobile: false, deviceScaleFactor: 1 });
-    await tap("#how-link", null, null, true);
-    assert.deepEqual(await read("[document.body.scrollTop > 0, document.activeElement.id]"), [true, "how"]);
+    await emit("Pair", "Off");
+    await tap("#site-profile", null, null, true);
+    assert(await visible(".avatar-grid"));
   }
 });
 
@@ -646,7 +647,7 @@ for (const [width, touch] of [[390, true], [1240, false]]) {
     }
 
     await mount({ width, home: true });
-    await emit("SignIn", "In", "", true);
+    await emit("SignIn", "Out", "", false);
     await run("chat.ready()");
     await replace("#sign-in", touch ? "pointerup" : "click", "Pair", "Rung", "111 000", true);
     for (const [kind, host] of [["Rung", "#ring"], ["Ask", "#chat-dialog"]]) {
@@ -760,7 +761,7 @@ test("an incoming request for the chats kept here survives the removal notice", 
 });
 
 test("a request waits behind Me and stays reachable from the room list", async t => {
-  const { mount, emit, read, run, tap, visible, commands } = await chat(t);
+  const { mount, emit, read, run, tap, key, visible, commands } = await chat(t);
   await mount({ width: 390 });
   await emit("SignIn", "In", "", false);
   await emit("HydrateChannel", channel("old", "peer"));
@@ -772,7 +773,7 @@ test("a request waits behind Me and stays reachable from the room list", async t
   assert.deepEqual(await read("[nameField.isConnected, document.activeElement === nameField, nameField.value, nameField.selectionStart, nameField.selectionEnd]"),
     [true, true, "Lin", 1, 2]);
   assert(!await visible("#pair-check"));
-  await tap("#dialog-close");
+  await key("Escape", 27);
   await waitFor(read, "#chat-list #ring > button");
   await tap("#chat-list #ring > button");
   await waitFor(read, "#chat-dialog .pair-answers button:enabled");
@@ -812,9 +813,10 @@ for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
     assert.deepEqual(await commands("SignIn"), [[], [], [], []]);
     assert.deepEqual(await commands("PairStop"), []);
     assert(!await visible("#first-device"));
-    assert(await visible("#site-sign #sign-in:enabled"));
+    assert(!await visible("#site-sign #sign-in"));
     assert(await visible("#site-app"));
-    await tap("#site-profile");
+    await account(tap);
+    assert(await visible("#dialog-body #sign-in:enabled"));
     const me = await read('document.querySelector("#dialog-body").innerText');
     assert(me.includes(words.signedIn) && !me.includes(words.missingChats) && !me.includes(words.bringChats));
   });
@@ -850,9 +852,10 @@ test("a draft stays in the editor even when the home offers to get missing chats
   await run("chat.ready()");
   await tap("#ime");
   await type("unsent");
+  await account(tap);
   await tap("#sign-in");
   assert.equal(await read("editor.value"), "unsent");
-  assert.equal(await read('document.getElementById("chat-note").innerText'), chatWords("zh").signDraft);
+  assert.equal(await read('document.getElementById("sign-draft").innerText'), chatWords("zh").signDraft);
   assert.deepEqual(await commands("SignIn"), []);
 });
 
@@ -952,7 +955,7 @@ test("joining hides a pending request and restores only the current one without 
     await emit("LinkOpened", { channel_id: "new", name: "Lin" });
     assert(!await visible("#ring"));
     await tap("#dialog-body button.primary");
-    assert(await visible("#chat-help"));
+    assert(await visible("#notice"));
   };
   await ring("111 000");
   await waitFor(read, "#ring .incoming button:enabled");
@@ -980,13 +983,13 @@ test("joining hides a pending request and restores only the current one without 
     await ring("333 000");
     assert(!await visible("#ring"));
     await emit("Pair", ...result);
-    await tap("#chat-help button");
+    await tap("#notice button");
     assert(!await visible("#ring"));
     assert.equal(await read("editor.value"), "reply");
   }
   await join();
   await ring("444 000");
-  await tap("#chat-help button");
+  await tap("#notice button");
   await waitFor(read, "#ring .incoming button:enabled");
   assert.equal(await read('document.querySelector("#pair-check strong").innerText'), "444 000");
 });
@@ -999,11 +1002,11 @@ test("Me opened during a request keeps the account and name, disabling the pairi
   await run("chat.ready()");
   await emit("Pair", "Rung", "111 000", false);
   await waitFor(read, "#ring .incoming");
-  await tap("#site-profile");
+  await account(tap);
   assert(!await visible("#ring"));
   assert.equal(await read('document.querySelector("#dialog-body .account")?.innerText'), "已登录 AFK");
   await run(`window.field = document.querySelector("#dialog-body input");
-    window.pairButton = [...document.querySelectorAll("#dialog-body button")].find(b => b.innerText === "在手机上接着聊");
+    window.pairButton = document.getElementById("account-pair");
     field.value = "Lin"; field.focus(); field.setSelectionRange(1, 2)`);
   assert(await read("pairButton.disabled"));
   await emit("Pair", "Rung", "222 000", false);
@@ -1022,13 +1025,15 @@ test("closing an interrupted departure restores the original action but never ca
     await mount({ width: 390, home: true });
     await emit("SignIn", step, "", missing);
     await run("chat.ready()");
+    if (missing) await account(tap);
     await tap("#sign-in");
     await emit("SignIn", "Going", "", false);
     await emit("SignIn", "Going", "", false);
     assert(await visible("#chat-dialog"));
     assert(!await visible("#sign-in:enabled"));
     await tap("#dialog-close");
-    assert.equal(await read('document.querySelector("#site-sign #sign-in:enabled")?.innerText'), action);
+    if (missing) await account(tap);
+    assert.equal(await read('document.querySelector("#sign-in:enabled")?.innerText'), action);
     await tap("#sign-in");
     await run('document.querySelector("#sign-in")?.click()');
     assert.deepEqual(await commands("SignIn"), [[], []]);
@@ -1066,7 +1071,7 @@ test("the last confirmed account controls clearing and the sign-out warning, eve
   await run("chat.ready()");
   await emit("SignIn", "In", "", false);
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
-  await tap("#site-profile", null, null, true);
+  await account(tap, true);
   await run(`window.field = document.querySelector("#dialog-body input");
     field.value = "Lin"; field.focus(); field.setSelectionRange(1, 2)`);
   for (const [step, flag, inside] of [["Out", false, false], ["Rings", true, false], ["In", false, true],
@@ -1078,7 +1083,7 @@ test("the last confirmed account controls clearing and the sign-out warning, eve
     assert.deepEqual(await read("[field === document.activeElement, field.value, field.selectionStart, field.selectionEnd]"),
       [true, "Lin", 1, 2]);
   }
-  assert.equal(await read('document.querySelector("#dialog-body .danger").innerText'), "清除这台设备上的聊天");
+  assert.equal(await read('document.querySelector("#dialog-body .danger").innerText'), "退出并清空本机记录");
   await emit("SignIn", "Going", "", false);
   await tap("#dialog-body .danger");
   const detail = () => read('document.querySelector("#dialog-body p").innerText');
@@ -1106,6 +1111,7 @@ test("clearing keeps the core's Out and resets the previous transfer and departu
   await mount({ home: true });
   await emit("SignIn", "In", "", true);
   await run("chat.ready()");
+  await account(tap);
   await tap("#sign-in");
   await emit("SignIn", "Going", "", false);
   await emit("Pair", "Done", false, false);
@@ -1114,6 +1120,7 @@ test("clearing keeps the core's Out and resets the previous transfer and departu
     dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))`);
   assert(await visible("#site-sign #sign-in:enabled"));
   await emit("SignIn", "In", "", false);
+  await account(tap);
   assert(await visible("#first-device"));
 });
 
@@ -1133,7 +1140,7 @@ test("privacy only mentions AFK when supported, with sign-out text in each langu
     assert((await text()).endsWith(words.afkPrivacy), lang);
     await tap("#dialog-close");
     await emit("SignIn", "In", "", false);
-    await tap("#site-profile");
+    await account(tap);
     await tap("#dialog-body .danger");
     assert((await text()).includes(words.afkLeaving), lang);
   }

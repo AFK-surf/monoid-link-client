@@ -1,3 +1,4 @@
+import { saveAvatar } from "./avatar.mjs";
 import { clipboard } from "./clipboard.mjs";
 import { trackClicks } from "./confirmation.mjs";
 import { deviceName } from "./device.mjs";
@@ -140,7 +141,10 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
     if (locked || !stopped || boot.hidden || confirm.hidden || confirm.disabled) return;
     if (clicks.repeated(e)) return cancel.focus();
     confirm.disabled = cancel.disabled = true;
-    if (await session?.clear()) return location.reload();
+    if (await session?.clear()) {
+      saveAvatar(null);
+      return location.reload();
+    }
     confirm.disabled = cancel.disabled = false;
     panel("store-err", __LINK_SHELL__.storeErrTitle, __LINK_SHELL__.clearFailBody);
   });
@@ -276,7 +280,7 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
         panel("");
         ready = true;
         sayNews(news);
-        chat.ready(pairs?.t === "PairScan");
+        chat.ready(pairs?.t === "PairScan", syncAfterReady);
         sayLooking();
         performance.mark("chat-ready");
         if (syncAfterReady) prepareSync();

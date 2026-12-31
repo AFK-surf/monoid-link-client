@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { avatarCount } from "./avatar.mjs";
 import { locales, pickShellLang } from "./locale.mjs";
 import { shellWords } from "./shell-words.mjs";
 import { siteWords } from "./site-words.mjs";
@@ -25,7 +25,7 @@ test("each language has a complete set of page and message labels", () => {
     const { clipboard, ...labels } = shellWords[lang];
     return labels;
   }
-  for (const labels of [chatWords, lang => chatWords(lang, true), pairWords, downloadWords, startup, lang => shellWords[lang].clipboard]) {
+  for (const labels of [siteWords, chatWords, pairWords, downloadWords, startup, lang => shellWords[lang].clipboard]) {
     const keys = Object.keys(labels("en")).sort();
     for (const lang of locales) {
       const row = labels(lang);
@@ -38,20 +38,14 @@ test("each language has a complete set of page and message labels", () => {
   }
 });
 
-test("all four examples and the site around the chat are in each language", () => {
+test("each language names the twelve distinct presets and warns about local sign-out", () => {
   for (const lang of locales) {
-    const row = siteWords(lang);
-    assert.deepEqual(Object.keys(row).sort(), Object.keys(siteWords("en")).sort());
-    assert.equal(row.tabs.length, 4);
-    assert.equal(row.examples.length, 3);
-    for (const example of row.examples) assert.equal(example.length, 5);
-    for (const text of Object.values(row).flat(2)) assert.ok(typeof text === "string" && text.trim(), lang);
+    const w = chatWords(lang);
+    assert.equal(new Set(w.presets.split(" ")).size, avatarCount);
+    assert.notEqual(w.signOutClear, w.clearDevice);
+    assert.notEqual(w.confirmSignOut, w.confirmClear);
+    assert.ok(w.visible && w.accountPrivacy && w.avatar && w.optional);
+    assert.ok(w.bringHint.includes("Comma"));
+    assert.ok(siteWords(lang).title.includes("AI"));
   }
-});
-
-test("the site shows the sentence people really paste, up to the command", async () => {
-  const words = await readFile(new URL("../../link_model/src/words.pion", import.meta.url), "utf8");
-  const spoken = words.split("pub fn say_copy_ai_prompt(")[1].split("\n}")[0];
-  const pasted = [...spoken.matchAll(/^ *"([^`"]+?) ?`/gm)].map(found => found[1].replace(" (it finishes in seconds)", ""));
-  assert.deepEqual(locales.map(lang => siteWords(lang).prompt), pasted);
 });

@@ -8,6 +8,8 @@
 // - Comma bearer tokens are never persisted to Web storage, never logged, and never sent to non-Comma origins.
 // - OAuth `state` uses `cm_` prefix + 256-bit CSPRNG entropy, constant-time comparison, 15m TTL, and single-use deletion.
 
+import { copyLocalLabel } from "./chat-words.mjs";
+
 export const COMMA_CLIENT_ID = "comma-monoid-link";
 export const COMMA_STATE_PREFIX = "cm_";
 export const COMMA_STATE_KEY = "monoid_link_comma_oauth";
@@ -617,22 +619,16 @@ export function commaWords(lang) {
   const tr = (zh, zhTW, en, ja, ko) =>
     l === "zh" ? zh : l === "zh-TW" ? zhTW : l === "ja" ? ja : l === "ko" ? ko : en;
   return {
-    title: tr("叫上我的 AI", "叫上我的 AI", "Invite my AI", "私の AI を招待", "내 AI 초대"),
+    title: tr("拉入我的 AI", "拉入我的 AI", "Add my AI", "自分の AI を追加", "내 AI 추가"),
     addComma: tr("拉入 Comma", "拉入 Comma", "Add Comma", "Comma を追加", "Comma 추가"),
-    signInAddComma: tr(
-      "登录后拉入 Comma（含免费额度）",
-      "登入後拉入 Comma（含免費額度）",
-      "Sign in and add Comma (free credits)",
-      "ログインして Comma を追加（無料枠あり）",
-      "로그인하고 Comma 추가 (무료 크레딧)",
-    ),
-    copyLocal: tr(
-      "复制指令给本地 AI",
-      "複製指令給本地 AI",
-      "Copy instructions for local AI",
-      "ローカル AI 用の指示をコピー",
-      "로컬 AI용 지침 복사",
-    ),
+    signInAddComma: tr("登录后拉入 Comma", "登入後拉入 Comma", "Sign in to add Comma", "ログインして Comma を追加", "로그인하고 Comma 추가"),
+    free: tr("Comma 新账号自带免费额度。", "Comma 新帳號附有免費額度。", "New Comma accounts include free credits. ",
+      "Comma の新規アカウントには無料枠があります。", "Comma 신규 계정에는 무료 크레딧이 제공돼요. "),
+    local: tr("登录信息仅保存在本机，", "登入資訊只保存在本機，", "Sign-in details stay on this device. ",
+      "ログイン情報はこの端末にのみ保存されます。", "로그인 정보는 이 기기에만 저장돼요. "),
+    encrypted: tr("聊天内容端到端加密。", "聊天內容端對端加密。", "Chats are end-to-end encrypted.",
+      "会話はエンドツーエンドで暗号化されます。", "대화는 종단 간 암호화돼요."),
+    copyLocal: copyLocalLabel(tr),
     useLocal: tr("改用本地 AI", "改用本機 AI", "Use local AI", "ローカル AI を使う", "로컬 AI 사용"),
     openingLogin: tr("正在打开登录…", "正在開啟登入…", "Opening sign-in…", "ログイン画面を開いています…", "로그인 여는 중…"),
     joining: tr("正在拉入 Comma…", "正在拉入 Comma…", "Adding Comma…", "Comma を追加しています…", "Comma 추가 중…"),
@@ -719,7 +715,14 @@ function renderPicker(view, hooks, w, onStartComma) {
   const primaryLabel = hasCommaSession() ? w.addComma : w.signInAddComma;
   const primary = makeBtn(primaryLabel, onStartComma, "primary");
   const secondary = makeBtn(w.copyLocal, () => hooks.copyLocalAi());
-  view.body.replaceChildren(primary, secondary);
+  if (hooks.icons) {
+    const [bot, copy] = hooks.icons();
+    primary.prepend(bot);
+    secondary.prepend(copy);
+  }
+  const note = makeEl("p", "", "hint");
+  note.append(hasCommaSession() ? "" : w.free, makeEl("span", w.local), w.encrypted);
+  view.body.replaceChildren(primary, secondary, note);
 }
 
 function renderBusy(view, w, label) {
@@ -756,6 +759,7 @@ async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serv
   const aborted = () => stale() || (targetRoomId !== "" && (hooks.roomId?.() || "") !== targetRoomId);
   const sleep = sleepFn || (ms => new Promise(resolve => setTimeout(resolve, ms)));
   if (!hasCommaSession()) {
+    if (hooks.allowLogin?.() === false) return { ok: false, error: "draft" };
     renderBusy(view, w, w.openingLogin);
     try {
       const origin = hooks.pageOrigin || globalThis.location?.origin;
@@ -885,6 +889,10 @@ export async function handleCommaCallback(queryString, hooks, options = {}) {
     user: res.user,
     workspaceBootstrap: res.workspaceBootstrap,
   });
+  if (!pendingRoom && hooks.selectDraft?.() === false) {
+    view.close();
+    return { ok: false, error: "cancelled" };
+  }
   if (pendingRoom) {
     const retryMissing = makeRetry({ ...options, commaOrigin: res.commaOrigin });
     if (hooks.selectRoom?.(pendingRoom) !== true || hooks.roomId?.() !== pendingRoom) {

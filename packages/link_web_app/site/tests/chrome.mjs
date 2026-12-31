@@ -254,6 +254,10 @@ async function page(t, serve, ui) {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.end((await source("index.html")).replace('<script src="/wipe-hash.js"></script>', "")
         .replace("<!-- composer -->", () => html));
+    } else if (/^\/avatars\/(?:[0-9]|1[01])\.webp$/.test(url)) {
+      res.setHeader("Content-Type", "image/webp");
+      res.setHeader("Cache-Control", "private, max-age=3600");
+      res.end(await readFile(new URL(".." + url, import.meta.url)));
     } else if (url === "/web/store_core.mjs") {
       res.setHeader("Content-Type", "text/javascript");
       res.end(await source("../web/store_core.mjs"));

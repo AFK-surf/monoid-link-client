@@ -8,12 +8,13 @@ import { json } from "node:stream/consumers";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { brotliCompressSync, brotliDecompressSync, constants } from "node:zlib";
-import { browser } from "../site/tests/chrome.mjs";
+import { browser, waitFor } from "../site/tests/chrome.mjs";
 import worker from "../worker/src/index.ts";
 import { appCode } from "../download-page.mjs";
 import { locales } from "../site/locale.mjs";
 import { pairWords } from "../site/pair-words.mjs";
 import { siteWords } from "../site/site-words.mjs";
+import { avatarCount, avatarFor } from "../site/avatar.mjs";
 import { chatWords } from "../site/chat-words.mjs";
 import { downloadWords } from "../site/download-words.mjs";
 import { shellWords } from "../site/shell-words.mjs";
@@ -30,11 +31,11 @@ test("the invitation has its own title and keeps the same chat and hidden site",
   const invite = file("join.html").toString();
   assert.match(home, /<title>monoid\.link<\/title>/);
   const pair = file("pair.html").toString();
-  for (const id of ["site-bar", "hero", "site", "how", "app-get"]) {
+  for (const id of ["site-bar", "hero", "site", "home-actions", "site-profile"]) {
     assert(home.includes('id="' + id + '"'));
     assert(pair.includes('id="' + id + '"'));
   }
-  assert.match(home, /<div id="site" hidden>/);
+  assert.match(home, /<footer id="site" hidden>/);
   assert.equal(pair, home);
   const composer = page => page.slice(page.indexOf('<main id="app"'), page.indexOf("</main>") + 7);
   assert(composer(home).includes('id="ime"'));
@@ -66,6 +67,8 @@ function asset(html, name) {
   assert.equal(url, "/assets/" + hash + "/" + name);
   return url;
 }
+
+const avatarUrls = html => Array.from({ length: avatarCount }, (_, i) => asset(html, "avatar-" + i + ".webp"));
 
 test("restoring chats keeps the order and authors without repeating the desktop list of account types", async t => {
   const channels = ["a", "b"].map((id, i) => ({
@@ -348,10 +351,8 @@ test("the site has the way to the app and its page only while there is an app, a
   for (const page of ["index.html", "join.html", "pair.html"]) {
     const html = file(page).toString();
     assert.equal(html.includes(' data-app="/app"'), !!android, page);
-    const eager = html.replace(/ data-code="[^"]+"/g, "");
-    assert(!assets(eager).some(url => /\/(?:download|app-code)/.test(url)), page + " loads nothing of the download page");
-    assert.equal(html.includes(" data-code="), !!android, page);
-    assert.equal(assets(html).filter(url => url.endsWith(".webp")).length, android ? 20 : 0, page);
+    assert(!assets(html).some(url => /\/(?:download|app-code)/.test(url)), page + " loads nothing of the download page");
+    assert.deepEqual(assets(html).filter(url => url.endsWith(".webp")), avatarUrls(html), page);
   }
   const ASSETS = {
     async fetch(request) {
@@ -422,8 +423,8 @@ pageTest("the first response preloads just the synchronous script", () => {
   }
 });
 
-// Only serve compressed files in this release. The Worker negotiates the
-// encoding and applies the same headers as on a published page.
+// Serve scripts, styles and cores only as precompressed files. The Worker
+// negotiates the encoding and applies the published page's headers.
 async function serveRelease({ url, headers }, res, files) {
   const ASSETS = {
     fetch(request) {
@@ -431,8 +432,7 @@ async function serveRelease({ url, headers }, res, files) {
       if (path.endsWith(".br") && files.has(path.slice(0, -3))) {
         return new Response(file(path), { headers: hints.has(path) ? { Link: hints.get(path) } : {} });
       }
-      // (the pages that are small enough to go as they are)
-      if (path.startsWith("/app/") && files.has(path)) return new Response(file(path));
+      if ((path.startsWith("/app/") || path.endsWith(".webp")) && files.has(path)) return new Response(file(path));
       return new Response(null, { status: 404 });
     },
   };
@@ -550,11 +550,12 @@ async function chatReady(read, frame) {
 
 // Hold both downloads independently. Loading the editor, opening its store
 // and making a chat usable are three different moments on a slow phone.
-async function holdHome(t) {
+async function holdHome(t, home) {
   const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
   const script = Promise.withResolvers(), core = Promise.withResolvers();
   const page = await browser(t, async (req, res) => {
     if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url === "/" && home) return home(res);
     if (req.url === "/store.mjs") {
       return res.writeHead(200, { "Content-Type": "text/javascript" })
         .end(readFileSync(new URL("../web/store_core.mjs", import.meta.url)));
@@ -583,8 +584,105 @@ async function holdHome(t) {
   return { ...page, mount, ready };
 }
 
+pageTest("home loads only the chosen avatar until the picker opens", async t => {
+  const html = file("index.html").toString();
+  const files = new Set(["/index.html", ...assets(html)]);
+  const avatars = avatarUrls(html);
+  for (const [i, url] of avatars.entries()) {
+    assert(file(url).equals(readFileSync(new URL("../site/avatars/" + i + ".webp", import.meta.url))), url);
+  }
+  const requests = [];
+  const { open, cdp, read, frame, tap } = await browser(t, (req, res) => {
+    if (req.url.endsWith(".webp")) requests.push(req.url);
+    return serveRelease(req, res, files);
+  });
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: 'localStorage.setItem("monoid.link.avatar.v1", "11")' });
+  await open(390, "/");
+  await chatReady(read, frame);
+  await read('document.querySelector("#site-profile img.face").decode()');
+  assert.deepEqual(requests, [avatars[11]]);
+  await tap("#site-profile");
+  const images = await read(`Promise.all([...document.querySelectorAll(".avatar-grid img.face")].map(async img => {
+    await img.decode();
+    return [new URL(img.currentSrc).pathname, img.naturalWidth, img.naturalHeight];
+  }))`);
+  assert.deepEqual(images, avatars.map(url => [url, 128, 128]));
+  assert.deepEqual(requests.sort(), avatars.sort());
+});
+
+pageTest("large home actions stay in place when the response pauses after the editor", async t => {
+  const html = file("index.html").toString();
+  const cut = html.indexOf("</textarea>") + "</textarea>".length;
+  assert(cut > html.indexOf('id="ime"') && cut < html.indexOf('id="send"'));
+  const rest = Promise.withResolvers();
+  const { cdp, open, navigation, read, frame, tap, mount, ready } = await holdHome(t, async res => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.write(html.slice(0, cut));
+    await rest.promise;
+    res.end(html.slice(cut));
+  });
+  await open(320, "/blank");
+  await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "zh-CN" });
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 3 });
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
+  try {
+    const moved = navigation("Page.frameNavigated");
+    await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+    await moved;
+    await waitFor(read, "#app.front #ime");
+    await frame('document.documentElement.style.fontSize = "20.8px"');
+    assert.deepEqual(await read('[document.readyState, !!document.getElementById("send")]'), ["loading", false]);
+    const rect = 'document.getElementById("ime").getBoundingClientRect().toJSON()';
+    const first = await read(rect);
+    await tap("#ime", async () => {
+      const loaded = navigation("Page.loadEventFired");
+      rest.resolve();
+      await loaded;
+      await frame();
+      const controls = '[...document.querySelectorAll("#ime, #home-ai, #home-invite, #send")]';
+      const boxes = controls + ".map(n => n.getBoundingClientRect().toJSON())";
+      const before = await read(boxes);
+      const words = chatWords("zh");
+      assert.deepEqual(await read(controls + ".map(n => n.id)"), ["ime", "home-ai", "home-invite", "send"]);
+      assert.deepEqual(await read(controls + ".slice(1, 3).map(n => n.textContent)"), [words.bring, words.inviteShort]);
+      assert.deepEqual(before[0], first);
+      await mount();
+      assert.deepEqual(await read(boxes), before);
+      await ready();
+      assert.deepEqual(await read(boxes), before);
+    });
+    assert.equal(await read("document.activeElement.id"), "ime");
+  } finally { rest.resolve(); }
+});
+
+for (const lang of locales) for (const width of [320, 390, 1280]) {
+  pageTest("home avatar stays under a finger as login arrives " + lang + " " + width, async t => {
+    const { cdp, open, read, tap, frame, mount, ready } = await holdHome(t);
+    const touch = width < 768;
+    if (touch) await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: shellWords[lang].htmlLang });
+    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
+    await open(width, "/", 3);
+    await mount();
+    const words = chatWords(lang);
+    assert.equal(await read('document.getElementById("site-pair").textContent'), touch ? words.fromComputer : words.fromPhone);
+    const box = () => read('document.getElementById("site-profile").getBoundingClientRect().toJSON()');
+    const before = await box();
+    let during;
+    await tap("#site-profile", async () => {
+      await ready();
+      await frame();
+      assert.equal(await read('document.getElementById("sign-in").textContent'), words.login);
+      during = await box();
+    }, undefined, touch);
+    await frame();
+    const choices = await read('document.querySelectorAll("#chat-dialog[open] .avatar-grid button").length');
+    assert.deepEqual({ during, choices }, { during: before, choices: 12 });
+  });
+}
+
 for (const lang of locales) {
-  pageTest("the very first frame speaks " + lang + " and the tabs stay under a finger as the chat loads", async t => {
+  pageTest("the very first frame speaks " + lang + " and the editor stays under a finger as the chat loads", async t => {
     const { cdp, open, read, tap, mount, ready } = await holdHome(t);
     const copy = siteWords(lang), language = shellWords[lang].htmlLang;
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
@@ -605,23 +703,23 @@ for (const lang of locales) {
       }).observe({ type: "element", buffered: true });
     ` });
     await open(lang === "ja" ? 320 : 390, "/", 3);
-    const words = `[document.documentElement.lang, ...[...document.querySelectorAll("#hero h1, #hero p, #use-tabs button")]
+    const words = `[document.documentElement.lang, ...[...document.querySelectorAll("#hero h1, #hero p")]
       .map(e => e.checkVisibility() && e.textContent)]`;
-    assert.deepEqual(await read(words), [language, copy.title, copy.lead, ...copy.tabs]);
+    assert.deepEqual(await read(words), [language, copy.title, copy.lead]);
     assert.equal(await read('performance.getEntriesByName("composer-mounted").length'), 0);
-    const positions = `[...document.querySelectorAll("#mark, #site-app, #use-tabs button, #invite, #copy-ai, #ime, #send")]
+    const positions = `[...document.querySelectorAll("#site-app, #home-invite, #home-ai, #ime, #send")]
       .map(n => [n.id, n.getBoundingClientRect().toJSON()])`;
     const initial = await read(positions);
     assert.equal(await read('document.getElementById("site-app").checkVisibility()'), !!android);
-    await tap("#use-tabs button:last-child", async () => {
+    await tap("#ime", async () => {
       await mount();
       assert.deepEqual(await read(positions), initial);
       await ready();
       assert.deepEqual(await read(positions), initial);
-      assert.deepEqual(await read(words), [language, copy.title, copy.lead, ...copy.tabs]);
+      assert.deepEqual(await read(words), [language, copy.title, copy.lead]);
       assert.deepEqual(await read("first"), [await read('performance.getEntriesByName("first-contentful-paint")[0].startTime')]);
     }, undefined, true);
-    assert.equal(await read('document.querySelector("#use-tabs button:last-child").ariaSelected'), "true");
+    assert.equal(await read("document.activeElement.id"), "ime");
   });
 }
 
@@ -644,10 +742,10 @@ pageTest("an invitation pasted after first paint takes the whole screen when the
     ...["site-bar", "hero", "site"].map(id => document.getElementById(id).hidden)]`), ["", true, true, true, true]);
 });
 
-pageTest("the first screen fits its tabs as soon as the CSS arrives, before the rest of the HTML", async t => {
+pageTest("the first screen fits its editor as soon as the CSS arrives, before the rest of the HTML", async t => {
   const html = file("index.html").toString();
   const files = new Set(assets(html));
-  const split = html.indexOf('<div id="site"');
+  const split = html.indexOf('<footer id="site"');
   assert(split > html.indexOf('</main>'));
   const sheet = Promise.withResolvers(), rest = Promise.withResolvers();
   const { open, read, cdp, tap, frame, navigation } = await browser(t, async (req, res) => {
@@ -666,8 +764,7 @@ pageTest("the first screen fits its tabs as soon as the CSS arrives, before the 
     const moved = navigation("Page.frameNavigated");
     await cdp("Page.navigate", { url: await read("location.origin + '/'") });
     await moved;
-    // Let the language, tabs and empty-store answer precede the sheet.
-    // A measurement of the unstyled buttons must not survive the first paint.
+    // Let the language and empty-store answer precede the sheet.
     await read(`new Promise(resolve => {
       const observer = new MutationObserver(check);
       observer.observe(document, { subtree: true, childList: true, attributes: true });
@@ -687,41 +784,36 @@ pageTest("the first screen fits its tabs as soon as the CSS arrives, before the 
     })`);
     await frame();
     assert(await read(`(() => {
-      const tabs = document.getElementById("use-tabs"), tab = tabs.querySelector("[aria-selected=true]");
-      const indicator = getComputedStyle(tabs, "::before");
-      return indicator.translate === tab.offsetLeft + "px" && indicator.width === tab.offsetWidth + "px";
+      const editor = document.getElementById("ime").getBoundingClientRect();
+      const card = document.getElementById("compose").getBoundingClientRect();
+      return editor.top >= card.top && editor.bottom < card.bottom && card.width === 640 &&
+        Math.abs(card.left + card.right - innerWidth) <= 1;
     })()`));
     assert.deepEqual(await read('[document.readyState, document.querySelector("#hero h1").checkVisibility()]'),
       ["loading", true]);
-    await tap("#how-link");
+    await tap("#mark");
   } finally { sheet.resolve(); rest.resolve(); }
   await chatReady(read, frame);
-  assert.equal(await read("document.activeElement.id"), "how");
+  assert.equal(await read("document.activeElement.id"), "ime");
 });
 
-pageTest("desktop keeps the tab choice and the control being pressed when the scrollbar arrives", async t => {
+pageTest("desktop keeps the editor and its actions still through startup", async t => {
   const { cdp, open, read, tap, mount, ready } = await holdHome(t);
   await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
   await open(1280, "/", 2);
-  await tap("#use-1");
-  await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "End" });
-  await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "End" });
-  assert.equal(await read("document.activeElement.id"), "use-3");
-  const controls = `[...document.querySelectorAll("#mark, #how-link, #site-app, #ime, #invite, #copy-ai, #send, #use-tabs button")]
+  const controls = `[...document.querySelectorAll("#mark, #site-app, #ime, #home-invite, #home-ai, #send")]
     .map(n => [n.id, n.getBoundingClientRect().toJSON()])`;
   const start = await read(controls);
-  await tap("#how-link", async () => {
+  assert.equal(start[0][1].left, 28);
+  await tap("#mark", async () => {
     await mount();
     assert.deepEqual(await read(controls), start);
     await ready();
     assert.deepEqual(await read(controls), start);
-    assert.equal(await read('document.querySelector("#use-3").ariaSelected'), "true");
   });
-  assert.equal(await read("document.activeElement.id"), "how");
+  assert.equal(await read("document.activeElement.id"), "ime");
 });
 
-// The tabs and the sample caption can wrap at different widths. Both
-// the desktop grid and the phone row must keep room for those lines.
 describe("Large text on the first screen", { concurrency: 3 }, () => {
   for (const [width, height, size, lang] of [
     [390, 844, 32, "ja"], [768, 820, 32, "ja"], ...locales.map(lang => [320, 568, 20.8, lang]),
@@ -753,40 +845,30 @@ describe("Large text on the first screen", { concurrency: 3 }, () => {
     await cdp("Page.navigate", { url: await read("location.origin + '/'") });
     await loaded;
     await frame();
-    const actions = '[...document.querySelectorAll("#invite, #copy-ai, #ime, #send")]';
+    const actions = '[...document.querySelectorAll("#home-invite, #home-ai, #ime, #send")]';
     const boxes = actions + ".map(e => e.getBoundingClientRect().toJSON())";
     const before = await read(boxes);
     assert.equal(before.length, 4);
     assert.equal(await read('getComputedStyle(document.documentElement).fontSize'), size + "px");
     assert.equal(await read('document.querySelector("#hero h1").textContent'), siteWords(lang).title);
     assert(before.every(r => r.top >= 0 && r.bottom <= height), JSON.stringify(before));
-    assert(await read('document.getElementById("use-tabs").getBoundingClientRect().bottom <= innerHeight'));
-    assert(await read(`document.getElementById("invite").getBoundingClientRect().left -
-      document.getElementById("example-mark").getBoundingClientRect().right >= 8`));
+    assert(await read(`document.getElementById("home-invite").getBoundingClientRect().right <=
+      document.getElementById("send").getBoundingClientRect().left - 4`));
     // Keep the title in view. The editor may have the keyboard without
     // dragging the whole page down to the end of the card.
     const top = 'document.querySelector("#hero h1").getBoundingClientRect().top';
     const y = await read(top);
     assert(y >= 0 && y < height, "the heading is in the first screen at " + y);
-    // Keep the mouse down while the example and its controls come to life.
+    // Keep the mouse down while the editor and its controls come to life.
     await tap("#ime", async () => {
       await mount();
       assert.deepEqual(await read(boxes), before);
       assert.equal(await read(top), y);
-      await read('document.getElementById("use-1").click()');
       await ready();
-      assert.equal(await read('document.getElementById("use-1").ariaSelected'), "true");
       assert.deepEqual(await read(boxes), before);
       assert.equal(await read(top), y);
     });
     assert.equal(await read("document.activeElement.id"), "ime");
-    // With no animation each tab renders the final turns straight away.
-    // Finish on a conversation that needs more room than the first.
-    for (const i of [0, 1, 2, 3, 0, 3]) {
-      await frame(`document.getElementById("use-tabs").children[${i}].click()`);
-      assert.deepEqual(await read(boxes), before);
-    }
-    // Send appears on a computer only when there is a draft.
     await type("A");
     await frame();
     await checkDraft();
@@ -809,7 +891,7 @@ describe("Large text on the first screen", { concurrency: 3 }, () => {
         }
       }
       if (width === 320) {
-        // Refit the same turns from split view to landscape.
+        // Keep the draft through a change to landscape.
         for (const [w, h] of [[390, 400], [568, 320]]) {
           await cdp("Emulation.setDeviceMetricsOverride", { width: w, height: h, mobile, deviceScaleFactor: 3 });
           await frame();
@@ -821,18 +903,19 @@ describe("Large text on the first screen", { concurrency: 3 }, () => {
     async function checkDraft() {
       assert.deepEqual(await read("pageErrors"), []);
       assert.equal(await read('document.getElementById("ime").value'), "A");
-      // Fitting the last two turns must not cut off the first speaker.
       assert(await read(`(() => {
-        const view = document.querySelector("#example .msg-center .msg-scroll");
-        const rows = view.querySelectorAll(".msg-row"), first = rows[0];
-        return rows.length >= 2 && first.getBoundingClientRect().top + parseFloat(getComputedStyle(first).paddingTop)
-          >= view.getBoundingClientRect().top;
+        const box = selector => document.querySelector(selector).getBoundingClientRect();
+        const card = box("#compose");
+        return ["#ime", "#home-ai", "#home-invite", "#send"].every(id => {
+          const child = box(id);
+          return child.left >= card.left && child.right <= card.right && child.top >= card.top && child.bottom <= card.bottom;
+        });
       })()`));
     }
 
     async function scrollToInvite(limit) {
       // Invite is the last action in the card on a short screen.
-      await read('document.getElementById("invite").scrollIntoView({ block: "end", behavior: "instant" })');
+      await read('document.getElementById("home-invite").scrollIntoView({ block: "end", behavior: "instant" })');
       const bar = await read('document.getElementById("site-bar").getBoundingClientRect().bottom');
       const visible = await read(boxes);
       assert(visible.every(r => r.top >= Math.max(0, bar) - .5 && r.bottom <= limit + .5), JSON.stringify(visible));
@@ -1029,9 +1112,9 @@ for (const listed of [true, false]) {
     await mount();
     await read("opened");
     const view = `[document.getElementById("hero").checkVisibility({ visibilityProperty: true }),
-      !!document.getElementById("how").offsetWidth, document.documentElement.classList.contains("starting")]`;
+      document.getElementById("home-actions").checkVisibility({ visibilityProperty: true }), document.documentElement.classList.contains("starting")]`;
     assert.deepEqual(await read(view), [listed, listed, !listed]);
-    assert.equal(await read('getComputedStyle(document.getElementById("invite")).visibility'), listed ? "visible" : "hidden");
+    assert.equal(await read('getComputedStyle(document.getElementById("home-invite")).visibility'), listed ? "visible" : "hidden");
     await read("release()");
     await ready();
     assert.deepEqual(await read(view), [true, true, false]);
@@ -1193,8 +1276,7 @@ pageTest("the first tap stays in the editor when the buttons arrive under the fi
   });
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
   const rect = 'document.getElementById("ime").getBoundingClientRect().toJSON()';
-  // A partial footer leaves both buttons out. Even the complete footer has
-  // an empty shortcut until its label arrives and wraps at twice the size.
+  // A partial footer may end just before Send. Labels can also wrap at large sizes.
   for (const [width, height, size, acceptLanguage, before] of [
     [390, 844, 16, "ja", '<button id="send"'], [320, 844, 32, "ja", "</footer>"], [320, 320, 32, "zh", "</footer>"],
   ]) {
@@ -1265,16 +1347,27 @@ for (const [page, route, width, retry] of [
       assert(brotliDecompressSync(encoded).equals(file(url)), "Stale compressed file for " + url);
       sizes.set(url, encoded.length);
     }
+    // WebP travels as-is. Allow for any saved choice, including the largest.
+    const avatars = avatarUrls(html);
+    for (const url of avatars) sizes.set(url, file(url).length);
+    const largest = Math.max(...avatars.map(url => sizes.get(url)));
     const shared = [...common, icon].reduce((sum, url) => sum + sizes.get(url), 0);
     for (const [i, script] of modules.entries()) {
       assert(!file(script).includes("__LINK_SHELL__"), "Unresolved startup label in " + script);
       assert(!file(script).includes(core), "Core updates must not invalidate " + script);
       assert(!file(script).includes(".privateDraft"), "Private draft switching must stay out of " + script);
-      const bytes = shared + sizes.get(script);
+      const bytes = shared + sizes.get(script) + largest;
       const idle = sizes.get(dialogs[i]) + sizes.get(pairing[0]) + sizes.get(pairing[1]);
-      t.diagnostic(script + " with page, styles, icon and core: " + bytes + " bytes, plus " + idle +
+      t.diagnostic(script + " with page, styles, icon, largest avatar and core: " + bytes + " bytes, plus " + idle +
         " idle, total " + (bytes + idle) + " bytes (Brotli)");
+      const sync = bytes + sizes.get(pair);
+      t.diagnostic(script + " with uncached sync: " + sync + " bytes (Brotli)");
+      // A device syncing on entry skips the desktop idle downloads. Also
+      // report what happens if a device comes online after that idle turn.
+      t.diagnostic(script + " with sync after idle: " + (sync + idle) + " bytes (Brotli)");
+      assert(bytes <= limit, page + " and " + script + " need " + bytes + " bytes, limit " + limit);
       assert(bytes + idle <= limit, page + " and " + script + " need " + (bytes + idle) + " bytes, limit " + limit);
+      assert(sync <= limit, page + " and " + script + " with sync need " + sync + " bytes, limit " + limit);
     }
 
     const requests = [];
@@ -1300,11 +1393,11 @@ for (const [page, route, width, retry] of [
       assert.equal(await read('document.getElementById("ime").value'), "K");
       assert(requests.includes(core));
       assert.equal(await read('performance.getEntriesByName("chat-ready").length'), 0);
-      // Only a known empty device can see How while the core is on its way.
+      // Only a known empty device can see the home actions while the core is on its way.
       // Take one snapshot. Storage can finish between two round trips.
-      const [how, starting] = await read(`[!!document.getElementById("how")?.offsetWidth,
+      const [home, starting] = await read(`[!!document.getElementById("home-actions")?.offsetWidth,
         document.documentElement.classList.contains("starting")]`);
-      assert.equal(how, route === "/" && !starting);
+      assert.equal(home, route === "/" && !starting);
     } finally {
       hold.resolve();
     }
@@ -1318,12 +1411,13 @@ for (const [page, route, width, retry] of [
     await chatReady(read, frame);
     assert.deepEqual(await read('[document.getElementById("ime").value, document.getElementById("send").disabled]'),
       ["K", false]);
-    assert.equal(await read("!!document.getElementById('how')?.offsetWidth"), route === "/");
+    assert.equal(await read("!!document.getElementById('home-actions')?.offsetWidth"), route === "/");
     const loaded = requests.filter(url => modules.includes(url));
     assert.equal(loaded.length, 1);
     assert(requests.filter(url => url === icon).length <= 1);
     // Headless Chrome may omit the tab icon. Always count it in the budget above.
-    const expected = [...common, ...loaded];
+    await read('document.querySelector("#site-profile img.face").decode()');
+    const expected = [...common, ...loaded, avatars[avatarFor("guest")]];
     if (retry) expected.push(core);
     assert.deepEqual(requests.filter(url => url !== icon).sort(), expected.sort());
 
@@ -1339,11 +1433,13 @@ for (const [page, route, width, retry] of [
       assert(!requests.some(url => devices.includes(url)), "the device list loads only on demand");
       assert.deepEqual(requests.filter(url => files.includes(url)).sort(), files.sort());
       assert(!requests.includes(pair));
+      assert.deepEqual(requests.filter(url => avatars.includes(url)), [avatars[avatarFor("guest")]]);
       await cdp("Network.enable");
       await cdp("Network.setBlockedURLs", { urls: ["*/assets/*"] });
       await tap("#app-me");
+      await tap("#account-privacy");
       assert.equal(await read("!!document.querySelector('#dialog-body a')"), !!android, "Me leads to the app once there is one");
-      await tap("#dialog-body button:nth-of-type(3)");
+      await tap("#account-pair");
       await read(`new Promise(resolve => {
         const check = () => document.querySelector("#dialog-body button.primary") ? resolve() : requestAnimationFrame(check);
         check();
@@ -1442,7 +1538,7 @@ pageTest("the chat starts while a pairing download is pending and retry replaces
     await chatReady(read, frame);
     // The address is already "/" but this visit started on /pair.
     assert.equal(await read("location.pathname"), "/");
-    assert(!await read("!!document.querySelector('#app.front') || document.getElementById('how').checkVisibility()"));
+    assert(!await read("!!document.querySelector('#app.front') || document.getElementById('home-actions').checkVisibility()"));
     // Neither the dialog nor the encoder needs to wait for the pairing core.
     await prepared.promise;
     assert(downloads.includes(style) && downloads.includes(encoder));
@@ -1492,8 +1588,8 @@ pageTest("a missing pairing core protects drafts, reopens a clean page and never
   await chatReady(read, frame);
   await tap("#ime");
   await type("Keep this draft");
-  await read('document.querySelector("[data-pair]").scrollIntoView({ block: "center" })');
-  await tap("[data-pair]");
+  await read('document.querySelector("#site-pair").scrollIntoView({ block: "center" })');
+  await tap("#site-pair");
   await until("document.querySelector('#dialog-body p')");
   assert.equal(await read("document.querySelector('#dialog-body p').innerText"), words.pairDraft);
   await tap("#dialog-body button");
@@ -1504,8 +1600,8 @@ pageTest("a missing pairing core protects drafts, reopens a clean page and never
   // must not enter a reload loop if the asset is still absent.
   await open(1280);
   await chatReady(read, frame);
-  await read('document.querySelector("[data-pair]").scrollIntoView({ block: "center" })');
-  await tapAndLoad("[data-pair]");
+  await read('document.querySelector("#site-pair").scrollIntoView({ block: "center" })');
+  await tapAndLoad("#site-pair");
   await chatReady(read, frame);
   await until("document.querySelector('#dialog-body button.primary')");
   assert.equal(requests.filter(path => path === "/pair").length, 1);
@@ -1748,7 +1844,7 @@ pageTest("the built invitation waits for a tap, then accepts typing before guest
     await chatReady(read, frame);
     assert.equal(await read("location.hash"), "");
     assert.deepEqual(preview, { lookup_key_b64: lookup });
-    assert(!await read("!!document.querySelector('#app.front') || document.getElementById('how').checkVisibility()"));
+    assert(!await read("!!document.querySelector('#app.front') || document.getElementById('home-actions').checkVisibility()"));
     assert.equal(await read("document.querySelector('#offer summary')?.innerText"), "Agree on the API of the billing page");
     assert(await read("document.querySelector('#offer #join-note')?.checkVisibility()"));
     assert.deepEqual(calls, ["POST /api/v1/join-links/lookup"]);
@@ -2152,6 +2248,8 @@ pageTest("a second device waits for the invitation and an idle turn before loadi
   await read("idle.shift()()");
   await written.promise;
   assert.deepEqual(requests, ["core", "GET", "PUT"]);
+  await read("new Promise(resolve => setTimeout(resolve, 2100))");
+  assert.equal(await read("idle.length"), 0, "an uncached sync needs no speculative QR download");
 });
 
 describe("Built pages", { concurrency: 2 }, () => {

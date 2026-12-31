@@ -269,10 +269,12 @@ test("phone instructions fit in both themes without any pairing download", { tim
       window.requestIdleCallback = fn => { window.idlePair = fn; };
       say("Pair", "Off");
       chat.ready();
-      document.getElementById("pair-start").click();
+      document.getElementById("more").click();
     } void 0`);
-    assert.equal(await read("!!window.idlePair"), false);
     const words = chatWords(lang);
+    assert.equal(await read('document.getElementById("menu-pair").textContent'), words.fromComputer);
+    await read('document.getElementById("menu-pair").click()');
+    assert.equal(await read("!!window.idlePair"), false);
     const how = await read('sheet.querySelector("#dialog-body p").textContent');
     assert(how.includes("monoid.link/pair"), lang);
     assert(!how.includes(words.pairToPhone) && !how.includes(words.fromPhone), "no menu step required");
@@ -286,11 +288,13 @@ test("phone instructions fit in both themes without any pairing download", { tim
         assert(await fits(), lang + " " + value + " " + width);
       }
     }
-    // The same instructions have a different title when opened from the profile.
+    // The account reaches the same phone instructions without downloading QR code support.
     await read('document.getElementById("dialog-close").click()');
     await frame();
-    await read('document.getElementById("app-me").click(); sheet.querySelector("#dialog-body button:last-child").click()');
-    assert.equal(await read('document.getElementById("dialog-title").textContent'), words.pairToComputer);
+    await read('document.getElementById("app-me").click(); sheet.querySelector("#account-privacy").click()');
+    assert.equal(await read('sheet.querySelector("#account-pair").textContent'), words.fromComputer);
+    await read('sheet.querySelector("#account-pair").click()');
+    assert.equal(await read('document.getElementById("dialog-title").textContent'), words.pairToPhone);
     assert.equal(await read('sheet.querySelector("#dialog-body p").textContent'), how);
     assert(await fits(), lang);
     assert.deepEqual(await read("performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).filter(n => /pair|link_web_qr/.test(n))"), []);
@@ -359,7 +363,7 @@ test("the refresh warning also covers a draft for a cancelled invitation", async
   await invitation();
   await key("Enter", 13);
   await type("A draft for Lin");
-  await tap("#chat-help button");
+  await tap("#notice button");
   assert.equal(await read('document.getElementById("ime").value'), "");
   await cancelRefresh(read, tap);
   await invitation();
@@ -422,7 +426,8 @@ test("a missing pairing core protects a draft in a different chat", async t => {
   await tap("#ime");
   await type("A draft for Maya");
   await read('document.getElementById("ime").setSelectionRange(2, 8, "backward")');
-  await tap("#new-chat");
+  await tap("#history");
+  await tap("#list-new");
   const editor = () => read("document.getElementById('ime').value");
   assert.equal(await editor(), "");
   await read('chat.beginPair({ t: "PairShow", a: [] }, true)');
@@ -530,7 +535,7 @@ test("opening a device code does not require a menu action", { timeout: 30000 },
 });
 
 test("touch opens the profile without starting to edit the name", async t => {
-  const { open, read, tap, cdp, type, frame } = await uiBrowser(t);
+  const { open, read, tap, cdp, type, frame, key } = await uiBrowser(t);
   const touch = selector => tap(selector, null, null, true);
   for (const [width, height] of [[320, 568], [568, 320], [844, 390]]) {
     await open(width);
@@ -539,18 +544,19 @@ test("touch opens the profile without starting to edit the name", async t => {
     await read(`(${chatPage})(true)`);
     await read('say("Pair", "Off"); chat.ready()');
     await touch("#app-me");
-    assert.equal(await read("document.activeElement.id"), "dialog-close");
-    await touch("#dialog-close");
+    assert.equal(await read("document.activeElement.id"), "dialog-title");
+    await key("Escape", 27);
     await read('addChat("home"); say("GoOnWith", "home")');
     await touch("#history");
     await touch("#profile");
-    assert.equal(await read("document.activeElement.id"), "dialog-close");
-    assert(await read("sheet.scrollHeight <= sheet.clientHeight"));
+    assert.equal(await read("document.activeElement.id"), "dialog-title");
+    assert(await read("sheet.scrollWidth <= sheet.clientWidth && sheet.getBoundingClientRect().bottom <= innerHeight + 1"));
     assert(await read('sheet.querySelector("#dialog-body input").offsetHeight >= 44'));
     await touch("#dialog-body input");
     assert(await read('document.activeElement.matches("#dialog-body input")'));
     await type("Lin");
-    await touch("#dialog-body .primary");
+    await read('document.querySelector("#save-name").scrollIntoView({ block: "center" })');
+    await touch("#save-name");
     assert.deepEqual(await read('sent.filter(c => c.t === "SetDisplayName").map(c => c.a)'), [["Lin"]]);
     await read('say("HydrateProfile", "", "Lin"); say("DisplayNameSaveDone", true)');
     await frame();
@@ -577,17 +583,20 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   await open(1280);
   await run(`(${chatPage})(false)`);
   await run("chat.ready()");
-  assert(await read('document.getElementById("pair-start").disabled'));
+  await tap("#more");
+  assert(await read('document.getElementById("menu-pair").disabled'));
+  await key("Escape", 27);
   const bottom = await read('document.getElementById("ime").getBoundingClientRect().bottom');
   await emit("Off");
   assert.equal(await read('document.getElementById("ime").getBoundingClientRect().bottom'), bottom);
   assert(!await read('performance.getEntriesByType("resource").some(r => /pair|qr/.test(r.name))'));
-  assert.equal(await read('document.getElementById("pair-start").textContent'), "在手机上聊过？");
   await tap("#app-me");
-  assert.equal(await read('sheet.querySelector("#dialog-body button:last-child").textContent'), "在手机上接着聊");
+  await tap("#account-privacy");
+  assert.equal(await read('sheet.querySelector("#account-pair").textContent'), "从手机同步");
   await key("Escape", 27);
   assert(!await active());
-  await tap("#pair-start");
+  await tap("#more");
+  await tap("#menu-pair");
   assert.deepEqual(await sent(), ["PairShow"]);
   await emit("Joining");
   await wait('sheet.querySelector("h2").textContent === "正在连上…"');
@@ -626,14 +635,14 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   assert(!await read('document.getElementById("chat-note").textContent'));
   await run('say("HydrateProfile", "", "Lin"); addChat("home"); say("GoOnWith","home")');
   assert.equal(await read('sent.filter(c => c.t === "ChatUp").at(-1).a[0]'), "home");
-  assert(await read('document.getElementById("pair-start").hidden'));
+  assert(await read('!document.getElementById("pair-start")'));
   await tap("#history");
   assert.deepEqual(await read('[...document.querySelector("#profile").children].map(n => n.innerText)'), ["我", "Lin"]);
   await tap("#profile");
   assert.deepEqual(await read('[document.activeElement.value, document.activeElement.selectionStart, document.activeElement.selectionEnd]'),
     ["Lin", 0, 3]);
-  assert.equal(await read('sheet.querySelector("#dialog-body button:nth-last-of-type(2)").textContent'), "在手机上接着聊");
-  await tap("#dialog-body button:nth-last-of-type(2)");
+  assert.equal(await read('sheet.querySelector("#account-pair").textContent'), "从手机同步");
+  await tap("#account-pair");
   assert.deepEqual(await sent(), ["PairShow", "PairYes 003 456", "PairShow"]);
   await emit("Failed", "TooOld");
   assert.match(await read("sheet.innerText"), /旧的/);
@@ -660,8 +669,8 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   await emit("Off");
   await run('chat.ready()');
   assert.equal(await read('document.getElementById("ime").getBoundingClientRect().bottom'), initial);
-  assert.equal(await read('document.getElementById("pair-start").textContent'), "在电脑上聊过？");
-  await tap("#pair-start");
+  await tap("#more");
+  await tap("#menu-pair");
   await wait('sheet.innerText.includes("monoid.link")');
   assert.equal(await read('document.getElementById("dialog-title").textContent'), "在手机上接着聊");
   assert.equal(await read('sheet.querySelector("#dialog-body p").textContent'),
@@ -670,7 +679,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   assert(!await active());
   assert.deepEqual(await sent(), []);
   await run('say("HydrateProfile", "", "林".repeat(48)); addChat("here"); say("GoOnWith","here")');
-  assert(await read('document.getElementById("pair-start").hidden'));
+  assert(await read('!document.getElementById("pair-start")'));
   await tap("#history");
   assert(await read(`(() => {
     const name = document.querySelector("#profile bdi");
@@ -680,10 +689,10 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   })()`));
   await tap("#profile");
   assert.equal(await read('sheet.querySelector("#dialog-body input").value'), "林".repeat(48));
-  assert.equal(await read('sheet.querySelector("#dialog-body button:nth-last-of-type(2)").textContent'), "在电脑上接着聊");
-  await tap("#dialog-body button:nth-last-of-type(2)");
+  assert.equal(await read('sheet.querySelector("#account-pair").textContent'), "从电脑同步");
+  await tap("#account-pair");
   await wait('sheet.innerText.includes("monoid.link")');
-  assert.equal(await read('document.getElementById("dialog-title").textContent'), "在电脑上接着聊");
+  assert.equal(await read('document.getElementById("dialog-title").textContent'), "在手机上接着聊");
   assert(!await read('sheet.querySelector("canvas, .pair-code, .pair-answers")'));
   await back();
   assert(!await active());

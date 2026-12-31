@@ -15,14 +15,15 @@ test("Me leads to the app only once there is one", { timeout: 30000 }, async t =
   const { mount, emit, run, read, tap } = await chat(t);
   for (const lang of locales) {
     const words = chatWords(lang);
-    const before = [words.save, words.privacy, words.pairToPhone];
+    const before = [words.save, words.fromPhone, words.privacy];
     for (const assets of [{}, { app: "/app" }]) {
       await mount({ lang, assets });
       await emit("Pair", "Off");
       await run("chat.ready()");
       await tap("#app-me");
-      assert.deepEqual(await read('[...document.querySelectorAll("#dialog-body > :is(button, a)")].map(row => row.innerText)'),
-        assets.app ? [...before, words.getApp] : before, lang);
+      await tap("#account-privacy");
+      assert.deepEqual(await read('[...document.querySelectorAll("#dialog-body > :is(button, a):not([hidden])")].map(row => row.innerText)'),
+        assets.app ? [...before, words.download] : before, lang);
     }
   }
 });
@@ -41,6 +42,8 @@ for (const [width, height, touch] of [[390, 844, true], [568, 320, true], [844, 
     await press("#app-me");
     await press("#dialog-body input");
     await type("Lin");
+    await read('document.querySelector("#account-privacy").scrollIntoView({ block: "nearest" })');
+    await press("#account-privacy");
 
     const look = selector => read(`(() => {
       const row = document.querySelector(${JSON.stringify(selector)});
@@ -49,7 +52,7 @@ for (const [width, height, touch] of [[390, 844, true], [568, 320, true], [844, 
         "justifyContent", "textAlign", "textDecorationLine", "cursor", "touchAction"].map(key => style[key])];
     })()`);
     const link = await look("#get-app");
-    assert.deepEqual(link, await look("#dialog-body .primary + button"));
+    assert.deepEqual(link, await look("#account-info"));
     if (touch) assert(link[2] >= 44, "a finger needs 44 pixels, not " + link[2]);
 
     // A real second tab would leave this one without frames. See what the link does, then keep it from opening.
@@ -61,6 +64,7 @@ for (const [width, height, touch] of [[390, 844, true], [568, 320, true], [844, 
         e.preventDefault();
       })`);
     const sent = await read("sent.length");
+    await read('document.querySelector("#get-app").scrollIntoView({ block: "nearest" })');
     await press("#get-app");
     await read('document.querySelector("#get-app").focus()');
     await key("Enter", 13);
@@ -108,6 +112,7 @@ test("Me skips the Android download on an iPhone or iPad, including one asking f
     await emit("Pair", "Off");
     await run("chat.ready()");
     await tap("#app-me");
+    await tap("#account-privacy");
     assert.deepEqual(await read('[document.querySelector("#chat-dialog").open, !!document.getElementById("get-app")]'), [true, show], name);
   }
 });
@@ -118,6 +123,7 @@ for (const [{ userAgent, platform, touch, width }, available, show] of [
   [devices.computer, false, false], [devices.android, false, false], [devices.ios, true, false],
   [{ userAgent: mac, platform: "MacIntel", touch: true, width: 1024 }, true, false],
   [devices.computer, true, true], [{ ...devices.android, width: 320 }, true, true], [{ ...devices.android, width: 360 }, true, true],
+  [devices.android, true, true],
 ]) {
   const device = `${platform} ${width}px${available ? "" : " without an installer"}`;
   test(`app link on the site and in the chat list, never in the conversation (${device})`, { timeout: 30000 }, async t => {
@@ -135,7 +141,7 @@ for (const [{ userAgent, platform, touch, width }, available, show] of [
       assert.deepEqual(await links(), show ? ["site-app"] : []);
       await run("chat.ready()");
       assert.deepEqual(await links(), show ? ["site-app"] : [], userAgent);
-      assert.equal(await read("!!document.querySelector('#app-get:not([hidden])')"), show);
+      assert.equal(await read("!!document.querySelector('#list-app:not([hidden])')"), show);
       if (!show) {
         await mount(options);
         await resume();
@@ -148,15 +154,15 @@ for (const [{ userAgent, platform, touch, width }, available, show] of [
         const a = document.getElementById("site-app");
         return [a.innerText, a.getAttribute("href"), a.target, a.rel];
       })()`), [words.download, "/app", "_blank", "opener"]);
-      const ids = touch ? ["mark", "sign-in", "site-app"] : ["mark", "how-link", "sign-in", "site-app"];
-      const aligned = () => read(`(() => {
+      const ids = ["mark", "sign-in", "site-profile", "site-app"];
+      const aligned = (actions = ids) => read(`(() => {
         let end = 0, middle;
-        for (const id of ${JSON.stringify(ids)}) {
+        for (const id of ${JSON.stringify(actions)}) {
           const el = document.getElementById(id);
           const { left, right, top, bottom, height } = el.getBoundingClientRect();
           const y = (top + bottom) / 2;
           const lines = document.createRange();
-          if (id === "mark") lines.selectNode(el.querySelector("img"));
+          if (id === "mark" || id === "site-profile") lines.selectNode(el.querySelector("img"));
           else lines.selectNodeContents(el);
           if (left < end || right > innerWidth || top < 0 || bottom > innerHeight || el.scrollWidth > el.clientWidth ||
               !el.contains(document.elementFromPoint((left + right) / 2, y)) || lines.getClientRects().length !== 1 ||
@@ -172,7 +178,7 @@ for (const [{ userAgent, platform, touch, width }, available, show] of [
         const top = () => read("document.getElementById('ime').getBoundingClientRect().top");
         const before = await top();
         assert(await read(`(() => {
-          const [end, start] = ["sign-in", "site-app"].map(id => {
+          const [end, start] = ["site-profile", "site-app"].map(id => {
             const text = document.createRange();
             text.selectNodeContents(document.getElementById(id));
             return text.getBoundingClientRect();
@@ -204,6 +210,16 @@ for (const [{ userAgent, platform, touch, width }, available, show] of [
       await tap("#history", null, null, touch);
       assert.deepEqual(await links(), ["list-app"]);
       assert.equal(await read('document.querySelector("#list-app").innerText'), words.download);
+      await emit("SignIn", "Out", "", false);
+      await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+      await tap("#list-brand", null, null, touch);
+      const withChats = ["mark", "sign-in", "site-chats", "site-profile", "site-app"];
+      assert(await aligned(withChats), lang + " with chats at " + width);
+      if (touch) {
+        await run('for (const el of document.querySelectorAll("#site-bar :is(a, button), #site > *")) el.style.letterSpacing = "0.5px"');
+        assert(await aligned(withChats), lang + " with chats and wider letters at " + width);
+        assert(await aligned(["site-privacy", "site-pair", "source"]), lang + " footer at " + width);
+      }
     }
   });
 }
