@@ -511,7 +511,7 @@ try {
     `data-${name}-${lang.toLowerCase()}="${urls[name + "-" + lang + ".mjs"]}"`));
   const pairing = `data-pair-css="${urls["pair.css"]}" data-qr="${urls["link_web_qr.wasm"]}"` +
     (wasmOpt ? ` data-pair-core="${urls[PAIR]}"` : "");
-  const devices = `data-devices="${urls["devices.mjs"]}" data-devices-css="${urls["devices.css"]}"`;
+  const devices = `data-devices="${urls["devices.mjs"]}" data-devices-css="${urls["devices.css"]}" data-comma="${urls["comma.mjs"]}"`;
   // Only this gives the chat its way to the app.
   const getApp = android ? ' data-app="/app"' : "";
   const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${modules.join(" ")}${getApp}>`;

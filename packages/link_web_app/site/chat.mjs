@@ -427,6 +427,50 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     return ok;
   }
 
+  let inviteWait = null, commaMod = null, privacyMark = null;
+  const loadComma = () => (commaMod ? Promise.resolve(commaMod) : import(assets.comma).then(m => (commaMod = m)));
+  function finishInvite(value) {
+    const wait = inviteWait;
+    if (!wait) return;
+    inviteWait = null;
+    clearTimeout(wait.timer);
+    wait.resolve(value);
+  }
+  function requestInvite() {
+    const r = state.current;
+    if (!writable(r) || state.joining || state.mode !== "ready" || state.clearing || state.clip) {
+      return Promise.resolve(null);
+    }
+    finishInvite(null);
+    if (!r.id) r.card ??= request();
+    const place = r.id || r.card;
+    return new Promise(resolve => {
+      inviteWait = { room: r, place, resolve, timer: setTimeout(() => finishInvite(null), 15000) };
+      if (!command("WordsFor", place)) return finishInvite(null);
+      if (!r.id) start();
+    });
+  }
+  function commaHooks(card = null) {
+    return {
+      lang,
+      pageOrigin: location.origin,
+      roomId: () => state.current.id || "",
+      selectRoom: id => { if (id && state.rooms.has(id)) select(get(id)); },
+      openPanel: title => {
+        panel(title);
+        return { body, dialog, setTitle: t => setText(byId("dialog-title"), t), close: () => closePanel() };
+      },
+      requestInvite,
+      copyLocalAi: () => { closePanel(); fromWindow(true, card); },
+      notice: text => tell(text),
+      isOpen: () => dialog.open,
+    };
+  }
+  function openAiSheet(card = null) {
+    if (!assets.comma) return fromWindow(true, card);
+    loadComma().then(m => m.openCommaSheet(commaHooks(card)), () => fromWindow(true, card));
+  }
+
   // `then`: what is to happen once it is copied, and only then.
   function want(ai, then, source) {
     const r = state.current;
@@ -469,6 +513,14 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   async function give(place, kind, id, text, until) {
+    if (kind === "WordsOf" && inviteWait && !state.clip && place === inviteWait.place) {
+      const r = inviteWait.room;
+      r.words = { id, until };
+      r.aiError = r.aiWait = null;
+      command("GaveOut", { t: kind, a: [id] });
+      finishInvite({ id, text, until, roomId: r.id || "" });
+      return;
+    }
     const clip = state.clip, r = clip?.room, ai = kind === "WordsOf";
     if (!clip || clip.writing || clip.ai !== ai || place !== (r.id || r.card)) return;
     clip.writing = true;
@@ -515,6 +567,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const r = state.rooms.get(place) || (place === state.fresh.card && state.fresh);
     const ai = kind === "WordsOf";
     if (!r || (ai && id && id !== r.words?.id)) return;
+    if (ai && inviteWait && inviteWait.room === r) { finishInvite(null); return; }
     const clip = state.clip;
     const mine = clip?.room === r && clip.ai === ai;
     // A press that got nothing copied nothing: only its reason is told.
@@ -1123,6 +1176,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function panel(title, ...children) {
+    privacyMark = null;
+    commaMod?.cancelCommaSheet?.();
     state.devicePage = null;
     cancelCopy();
     state.people?.close();
@@ -1148,6 +1203,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function closePanel(cancel = false) {
+    privacyMark = null;
+    finishInvite(null);
+    commaMod?.cancelCommaSheet?.();
     state.devicePage = null;
     const pair = state.pair;
     if (cancel && pair?.login) cancelDeparture();
@@ -1824,6 +1882,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const account = element("p", w.afkPrivacy);
     state.updateOptions = () => { if (state.sign && !account.isConnected) body.append(account); };
     state.updateOptions();
+    if (assets.comma) {
+      const mark = privacyMark = {};
+      loadComma().then(m => {
+        if (privacyMark !== mark || !dialog.open) return;
+        for (const text of m.commaPrivacyLines(lang)) body.append(element("p", text));
+      }, () => {});
+    }
   }
 
   function profile(restoring = false) {
@@ -1887,6 +1952,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function cleared(removed = false, by = "") {
+    finishInvite(null);
+    commaMod?.clearCommaSession?.();
     stopActivity();
     clearRing();
     state.pairDone = false;
@@ -2415,6 +2482,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     state.devices = null;
     state.activity.clear();
     cancelCopy();
+    finishInvite(null);
+    commaMod?.clearCommaSession?.();
     hold();
     state.clearing = false;
     state.save = null;
@@ -2465,7 +2534,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (samePress(e, r)) compose();
   };
   invite.onclick = () => fromWindow(false);
-  ai.onclick = () => fromWindow(true);
+  ai.onclick = () => openAiSheet();
   split.onclick = () => {
     if (!wide.matches) return showPeople();
     state.current.sides = !state.current.sides;
@@ -2541,5 +2610,5 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     input(true);
     preview(text);
   }
-  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, lock: () => block(true), fail: () => block(false) };
+  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, comma: commaHooks(), lock: () => block(true), fail: () => block(false) };
 }
