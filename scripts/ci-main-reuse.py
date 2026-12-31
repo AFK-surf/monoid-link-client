@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -242,6 +243,252 @@ def installer_blobs_match(head_blobs: Dict[str, str], pr_blobs: Optional[Dict[st
     if not pr_blobs or not head_blobs:
         return False
     return head_blobs == pr_blobs
+
+
+def _strip_yaml_scalar(raw: str) -> str:
+    s = raw.lstrip()
+    if not s:
+        return ""
+    if s[0] in ("'", '"'):
+        quote = s[0]
+        chars: List[str] = []
+        i = 1
+        while i < len(s):
+            ch = s[i]
+            if quote == "'" and ch == "'" and i + 1 < len(s) and s[i + 1] == "'":
+                chars.append("'")
+                i += 2
+                continue
+            if quote == '"' and ch == "\\" and i + 1 < len(s):
+                chars.append(s[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                rest = s[i + 1 :].lstrip()
+                if rest and not rest.startswith("#"):
+                    raise AssertionError(f"unexpected trailing content in YAML scalar: {raw!r}")
+                return "".join(chars)
+            chars.append(ch)
+            i += 1
+        raise AssertionError(f"unterminated YAML quoted scalar: {raw!r}")
+    # Unquoted scalar: strip inline comment preceded by whitespace (or leading '#').
+    if s.startswith("#"):
+        return ""
+    return re.split(r"\s+#", s, maxsplit=1)[0].rstrip()
+
+
+def _parse_step_block(item_lines: Sequence[Tuple[int, str]]) -> Dict[str, object]:
+    normalized: List[Tuple[int, str]] = []
+    for idx, (indent, text) in enumerate(item_lines):
+        if idx == 0:
+            m = re.match(r"^(-\s+)(.*)$", text)
+            if not m:
+                continue
+            rest = m.group(2)
+            if rest.strip():
+                normalized.append((indent + len(m.group(1)), rest))
+        else:
+            normalized.append((indent, text))
+
+    step: Dict[str, object] = {"name": "", "uses": "", "run": "", "with": {}}
+    key_indent: Optional[int] = None
+    i = 0
+    n = len(normalized)
+    while i < n:
+        indent, text = normalized[i]
+        if not text or text.startswith("#"):
+            i += 1
+            continue
+        if key_indent is None:
+            key_indent = indent
+        if indent != key_indent:
+            i += 1
+            continue
+        m = re.match(r"^([A-Za-z0-9_-]+):(?:\s*(.*))?$", text)
+        if not m:
+            i += 1
+            continue
+        key, raw_val = m.group(1), m.group(2) or ""
+        i += 1
+        if key == "with":
+            with_map: Dict[str, str] = {}
+            with_indent: Optional[int] = None
+            while i < n:
+                sub_indent, sub_text = normalized[i]
+                if not sub_text or sub_text.startswith("#"):
+                    i += 1
+                    continue
+                if sub_indent <= key_indent:
+                    break
+                if with_indent is None:
+                    with_indent = sub_indent
+                if sub_indent == with_indent:
+                    sm = re.match(r"^([A-Za-z0-9_-]+):(?:\s*(.*))?$", sub_text)
+                    if sm:
+                        with_map[sm.group(1)] = _strip_yaml_scalar(sm.group(2) or "")
+                i += 1
+            step["with"] = with_map
+        elif key == "run":
+            raw_stripped = raw_val.strip()
+            block_header = re.match(r"^[|>][-+]?[0-9]*(?:\s+#.*)?$", raw_stripped)
+            if block_header:
+                buf: List[str] = []
+                while i < n:
+                    sub_indent, sub_text = normalized[i]
+                    if not sub_text:
+                        buf.append("")
+                        i += 1
+                        continue
+                    if sub_indent <= key_indent:
+                        break
+                    buf.append(sub_text)
+                    i += 1
+                step["run"] = "\n".join(buf)
+            else:
+                step["run"] = _strip_yaml_scalar(raw_val)
+        elif key in ("name", "uses"):
+            step[key] = _strip_yaml_scalar(raw_val)
+        else:
+            # Skip nested lines belonging to other step keys (e.g., env:).
+            while i < n:
+                sub_indent, sub_text = normalized[i]
+                if not sub_text or sub_text.startswith("#"):
+                    i += 1
+                    continue
+                if sub_indent <= key_indent:
+                    break
+                i += 1
+    return step
+
+
+def _parse_workflow_steps(ci_yml_text: str) -> List[Dict[str, object]]:
+    lines = ci_yml_text.splitlines()
+    steps: List[Dict[str, object]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        m_steps = re.match(r"^(\s*)steps:\s*(?:#.*)?$", lines[i])
+        if not m_steps:
+            i += 1
+            continue
+        steps_indent = len(m_steps.group(1))
+        i += 1
+        item_indent: Optional[int] = None
+        raw_items: List[List[Tuple[int, str]]] = []
+        cur_item: Optional[List[Tuple[int, str]]] = None
+        while i < n:
+            line = lines[i]
+            stripped = line.lstrip(" ")
+            if not stripped or stripped.startswith("#"):
+                if cur_item is not None:
+                    cur_item.append((len(line) - len(stripped), stripped))
+                i += 1
+                continue
+            indent = len(line) - len(stripped)
+            if indent <= steps_indent:
+                break
+            if item_indent is None and re.match(r"^-\s+", stripped):
+                item_indent = indent
+            if item_indent is not None and indent == item_indent and re.match(r"^-\s+", stripped):
+                if cur_item is not None:
+                    raw_items.append(cur_item)
+                cur_item = [(indent, stripped)]
+            elif cur_item is not None:
+                cur_item.append((indent, stripped))
+            i += 1
+        if cur_item is not None:
+            raw_items.append(cur_item)
+        for item_lines in raw_items:
+            steps.append(_parse_step_block(item_lines))
+    return steps
+
+
+def _parse_cli_cache_flags(run_text: str, step_name: str) -> Dict[str, str]:
+    joined = re.sub(r"\\\r?\n", " ", run_text)
+    tokens = shlex.split(joined, comments=True)
+    values: Dict[str, str] = {}
+    keys = ("pion-id", "prefix", "refresh-hours")
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        matched = False
+        for key in keys:
+            flag = f"--{key}"
+            if tok == flag:
+                if idx + 1 >= len(tokens) or tokens[idx + 1].startswith("--"):
+                    raise AssertionError(f"step {step_name!r} is missing value for {flag}")
+                values[key] = tokens[idx + 1]
+                idx += 2
+                matched = True
+                break
+            if tok.startswith(flag + "="):
+                values[key] = tok.split("=", 1)[1]
+                idx += 1
+                matched = True
+                break
+        if not matched:
+            idx += 1
+    for key in keys:
+        if not values.get(key):
+            raise AssertionError(f"step {step_name!r} is missing --{key}")
+    return values
+
+
+def validate_ci_workflow_cache_alignment(ci_yml_text: str) -> None:
+    """Assert Check main reuse and all setup-pion cache steps share identical cache keys."""
+    steps = _parse_workflow_steps(ci_yml_text)
+    targets = (
+        ("Check main reuse", "cli"),
+        ("Restore Pion cache", "action"),
+        ("Save Pion cache", "action"),
+        ("Save warmed Pion cache", "action"),
+    )
+    resolved: List[Tuple[str, Dict[str, str]]] = []
+    for label, kind in targets:
+        matches = [
+            s for s in steps
+            if str(s.get("name") or "") == label
+            or str(s.get("name") or "").startswith(f"{label} (")
+        ]
+        if len(matches) != 1:
+            raise AssertionError(f"expected exactly 1 step matching {label!r}, found {len(matches)}")
+        step = matches[0]
+        step_name = str(step.get("name") or label)
+        if kind == "cli":
+            run_text = str(step.get("run") or "")
+            if not run_text:
+                raise AssertionError(f"step {step_name!r} is missing run command")
+            vals = _parse_cli_cache_flags(run_text, step_name)
+        else:
+            uses = str(step.get("uses") or "")
+            if "/setup-pion@" not in uses:
+                raise AssertionError(f"step {step_name!r} must use setup-pion action, got {uses!r}")
+            with_map = step.get("with")
+            if not isinstance(with_map, dict):
+                raise AssertionError(f"step {step_name!r} is missing with block")
+            vals = {}
+            for key in ("pion-id", "prefix", "refresh-hours"):
+                raw = str(with_map.get(key) or "").strip()
+                if not raw:
+                    raise AssertionError(f"step {step_name!r} is missing {key}")
+                vals[key] = raw
+
+        rh = vals["refresh-hours"]
+        if not re.fullmatch(r"[0-9]+", rh):
+            raise AssertionError(f"step {step_name!r} has invalid refresh-hours {rh!r} (must be an integer divisor of 24)")
+        hours = int(rh)
+        if hours < 1 or hours > 24 or 24 % hours != 0:
+            raise AssertionError(f"step {step_name!r} has invalid refresh-hours {rh!r} (must divide 24)")
+        resolved.append((step_name, vals))
+
+    base_name, base_vals = resolved[0]
+    for step_name, vals in resolved[1:]:
+        for key in ("pion-id", "prefix", "refresh-hours"):
+            if vals[key] != base_vals[key]:
+                raise AssertionError(
+                    f"step {step_name!r} {key} mismatch: expected {base_vals[key]!r} "
+                    f"(from {base_name!r}), got {vals[key]!r}"
+                )
 
 
 def _gh_request(api_base: str, path: str, token: str, payload: Optional[Dict[str, object]] = None) -> Dict[str, object]:
@@ -863,6 +1110,77 @@ def _run_self_test() -> int:
                 os.environ["GITHUB_REPOSITORY"] = old_repo
             server.shutdown()
             server.server_close()
+
+    # Validate real .github/workflows/ci.yml cache key alignment and negative mutations.
+    ci_yml_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+    ci_yml_text = ci_yml_path.read_text(encoding="utf-8")
+    validate_ci_workflow_cache_alignment(ci_yml_text)
+
+    def assert_alignment_fails(mutated: str, needles: Sequence[str], label: str) -> None:
+        try:
+            validate_ci_workflow_cache_alignment(mutated)
+        except AssertionError as exc:
+            msg = str(exc)
+            for needle in needles:
+                if needle not in msg:
+                    raise AssertionError(f"{label}: expected error mentioning {needle!r}, got {msg!r}")
+            return
+        raise AssertionError(f"{label}: expected AssertionError mentioning {needles!r}")
+
+    def sub_in_step(text: str, header: str, pattern: str, repl, flags: int = 0) -> str:
+        pos = text.index(header)
+        end = text.find("\n      - ", pos + len(header))
+        if end == -1:
+            end = len(text)
+        section = text[pos:end]
+        updated, count = re.subn(pattern, repl, section, count=1, flags=flags)
+        if count != 1:
+            raise AssertionError(f"pattern {pattern!r} not found in step {header!r}")
+        return text[:pos] + updated + text[end:]
+
+    assert_alignment_fails(
+        sub_in_step(
+            ci_yml_text,
+            "      - name: Save warmed Pion cache (main only)",
+            r"^[ \t]*refresh-hours:[^\n]*\n",
+            "",
+            flags=re.MULTILINE,
+        ),
+        ("Save warmed Pion cache", "refresh-hours"),
+        "missing refresh-hours in Save warmed Pion cache",
+    )
+    assert_alignment_fails(
+        sub_in_step(
+            ci_yml_text,
+            "      - name: Save Pion cache (main only)",
+            r"(refresh-hours:\s*)([^\n]+)",
+            lambda m: f'{m.group(1)}"{"12" if _strip_yaml_scalar(m.group(2)) == "24" else "24"}"',
+        ),
+        ("Save Pion cache", "refresh-hours"),
+        "mismatched refresh-hours in Save Pion cache",
+    )
+    assert_alignment_fails(
+        sub_in_step(
+            ci_yml_text,
+            "      - name: Restore Pion cache (read-only on PRs)",
+            r"(pion-id:\s*)(\S+)",
+            lambda m: f'{m.group(1)}{"2" * 40 if m.group(2) == "1" * 40 else "1" * 40}',
+        ),
+        ("Restore Pion cache", "pion-id"),
+        "mismatched pion-id in Restore Pion cache",
+    )
+    invalid_rh_yml = re.sub(r"(--refresh-hours\s+)\S+", r"\g<1>5", ci_yml_text, count=1)
+    invalid_rh_yml = re.sub(r"(refresh-hours:\s*)[^\n]+", r'\g<1>"5"', invalid_rh_yml)
+    assert_alignment_fails(
+        invalid_rh_yml,
+        ("Check main reuse", "must divide 24"),
+        "invalid refresh-hours not dividing 24",
+    )
+    # Simulated future Pion bump: updating pion-id uniformly keeps validation passing.
+    bumped_sha = "a" * 40
+    bumped_yml = re.sub(r"(--pion-id\s+)\S+", rf"\g<1>{bumped_sha}", ci_yml_text)
+    bumped_yml = re.sub(r"(pion-id:\s*)\S+", rf"\g<1>{bumped_sha}", bumped_yml)
+    validate_ci_workflow_cache_alignment(bumped_yml)
 
     print("ci-main-reuse.py --self-test: OK")
     return 0
