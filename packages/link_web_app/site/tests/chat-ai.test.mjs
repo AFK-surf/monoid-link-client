@@ -147,7 +147,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     await emit("ChatHere", "old", [], [["L", "Works"]]);
     assert(await read(`!document.querySelector("${mine} i").hidden`));
     await tap(mine, () => emit("LinkDisconnected", "old", "L"));
-    assert(await visible("#show-people"));
+    assert(await visible("#chat-title"));
     assert(await read(`document.querySelector("${mine}").disabled`));
     assert.deepEqual(await commands("DisconnectLink"), []);
     await tap("#dialog-close");
@@ -177,10 +177,10 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     assert.deepEqual(await online(), ["Maya", "在线"]);
     await emit("WsConnectionState", false);
     assert.deepEqual(await online(), ["Maya", undefined]);
-    assert(!await visible("#chat-help button"));
+    assert(!await visible("#notice button"));
     await emit("WsConnectionState", true);
     await emit("HydrateLink", { ...link, call_back: "updated" });
-    await tap("#chat-help button");
+    await tap("#notice button");
     assert.deepEqual(await read("copied"), ["updated"]);
     const note = () => read("document.querySelector('#chat-note').innerText");
     assert.equal(await note(), "已复制，粘贴给原来的 AI");
@@ -243,7 +243,9 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     await tap(".choices .danger");
     assert.deepEqual(await commands("LeaveChat"), [["old"]]);
     await emit("HydrateChannel", { ...expired, may_leave: false, over: { t: "ILeft" } });
-    assert(!await visible("#more"), "no empty menu");
+    await tap("#more");
+    assert(!await visible("#dialog-body .exit"));
+    assert(await visible("#menu-me"));
   });
 
   await t.test("web privacy explains who can read messages and copies on other devices", async () => {
@@ -253,7 +255,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       await emit("KeptElsewhere", true);
       await tap("#history");
       await tap("#profile");
-      await tap("#dialog-body button.primary + button");
+      await tap("#account-info");
       assert.equal(await read('document.getElementById("dialog-title").innerText'), "隐私说明");
       const text = await read('document.getElementById("dialog-body").innerText');
       assert.match(text, /清除浏览器数据.*其他设备/);
@@ -319,8 +321,8 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     assert.deepEqual(await commands("ClearLocalChats"), [[false, false], [false, false], [true, false], [true, false]]);
     await emit("LocalChatsCleared");
     assert.equal(await read("editor.value"), "");
-    assert(!await visible("#history"));
-    assert(await visible("#brand"));
+    assert(await visible("#history"));
+    assert(await visible("#step-ai") && await visible("#step-link"));
   });
 
   await t.test("what another device of theirs has as well is not said to be gone", async () => {
@@ -587,7 +589,7 @@ test("same-name AIs in one chat", { timeout: 60000 }, async t => {
     await resume();
     await links({ ...first, agent_label: "" }, { ...second, agent_label: "AI" });
     await emit("ChatHere", "old", [], [["L", "Away"], ["second", "Away"]]);
-    assert.equal(await text("#chat-help button"), "叫我的 AI 回来");
+    assert.equal(await text("#notice button"), "叫我的 AI 回来");
     await tap("#more");
     assert.equal(await text(".member bdi"), "我的 AI");
     assert.equal(await text(row + " bdi"), "我的 AI（2）");
@@ -604,12 +606,13 @@ test("same-name AIs in one chat", { timeout: 60000 }, async t => {
     await resume();
     await links({ ...first, state: "PendingAdmit" }, second);
     await emit("ChatHere", "old", [], [["second", "Away"]]);
-    assert.equal((await speech("#chat-help button"))[0], "叫 Claude（2）回来");
-    await tap("#chat-help button", () => links({ ...second, call_back: "new words for the second" }));
+    assert.equal((await speech("#notice button"))[0], "叫 Claude（2）回来");
+    await tap("#notice button", () => links({ ...second, call_back: "new words for the second" }));
     assert.deepEqual(await read("copied"), ["new words for the second"]);
     await emit("LinkAdmitted", "old", "L");
-    assert.deepEqual(await read('[...document.querySelectorAll("#chat-agents bdi")].map(b => b.textContent)'),
-      ["我的 AI"]);
+    assert(!await visible("#step-ai"));
+    await tap("#more");
+    assert.equal((await speech(row))[0], "我的 AI Claude（2） 没在看聊天");
   });
 
   await t.test("neither a held choice nor a held answer can move to the next AI", async () => {
@@ -659,11 +662,11 @@ test("same-name AIs in one chat", { timeout: 60000 }, async t => {
       await resume();
       await links(first, second);
       await emit("ChatHere", "old", [], [["L", "Away"], ["second", "Away"]]);
-      assert.equal(await text("#chat-help button"), "叫 Claude 回来");
-      await touch("#chat-help button", () => emit("LinkDisconnected", "old", "L"));
+      assert.equal(await text("#notice button"), "叫 Claude 回来");
+      await touch("#notice button", () => emit("LinkDisconnected", "old", "L"));
       assert.deepEqual(await read("copied"), []);
-      assert.equal(await text("#chat-help button"), "叫它回来");
-      await touch("#chat-help button");
+      assert.equal(await text("#notice button"), "叫它回来");
+      await touch("#notice button");
       assert.deepEqual(await read("copied"), ["bring back the second"]);
     } finally {
       await cdp("Emulation.setTouchEmulationEnabled", { enabled: false });
@@ -681,7 +684,7 @@ test("an AI joining or leaving keeps one editor, draft, selection and send actio
     await resume();
     const check = async () => {
       assert.deepEqual(await read("[editor.value, editor.selectionStart, editor.selectionEnd, editor.selectionDirection, editor.placeholder]"),
-        ["Tuesday", 1, 4, "backward", message]);
+        ["Tuesday", 1, 4, "backward", message + "…"]);
       assert.equal((await speech("#ime", "textbox"))[0], message);
     };
     await tap("#ime");

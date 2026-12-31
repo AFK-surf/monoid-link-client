@@ -602,8 +602,8 @@ test("openCommaSheet and handleCommaCallback cover picker, OAuth resume, 401 re-
       cryptoObj: webcrypto,
       navigate: (u) => { navigated = u; },
     });
-    assert.equal(title, "叫上我的 AI");
-    assert.equal(body.children[0].textContent, "登录后拉入 Comma（含免费额度）");
+    assert.equal(title, "拉入我的 AI");
+    assert.equal(body.children[0].textContent, "登录后拉入 Comma");
     assert.equal(body.children[1].textContent, "复制指令给本地 AI");
     body.children[1].onclick();
     assert.equal(localCopies, 1);
@@ -903,7 +903,7 @@ test("openCommaSheet and handleCommaCallback cover picker, OAuth resume, 401 re-
     });
     await unauthSheet.start();
     assert.equal(mod.hasCommaSession(), false);
-    assert.equal(body.children[0].textContent, "登录后拉入 Comma（含免费额度）");
+    assert.equal(body.children[0].textContent, "登录后拉入 Comma");
   } finally {
     globalThis.document = prevDoc;
     mod.clearCommaSession();

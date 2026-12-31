@@ -18,7 +18,7 @@ for (const width of [1280, 390]) test("every corner is smooth at " + width, { ti
   await cdp("Network.setUserAgentOverride", { userAgent: "Mozilla/5.0 (Linux; Android 14) Chrome/141 MicroMessenger/8.0" });
   await start({ assets: { app: "/app" } });
   await run("chat.empty(); chat.ready()");
-  assert(await visible("#how article"));
+  assert(await visible("#home-actions"));
   await check("the site");
   await tap("#site-app");
   assert(await visible("#app-address"));
@@ -46,13 +46,10 @@ for (const width of [1280, 390]) test("every corner is smooth at " + width, { ti
   await tap(".exit");
   await check("a question");
   await close();
-  if (width < 768) {
-    await tap("#more");
-    await run('[...document.querySelectorAll("#dialog-body button")].find(b => b.innerText === "查看双方发言").click()');
-    assert(await visible(".msg-dialog"));
-    await check("what both people said");
-    await close();
-  }
+  await tap("#app-me");
+  assert(await visible(".avatar-grid"));
+  await check("quick avatar selection");
+  await close();
 
   await event({ t: "Devices", a: [["here", "there"].map(id => ({
     id, name: id, this: id === "here", kind: "Phone", state: "In", added_at_ms: "500" }))] });

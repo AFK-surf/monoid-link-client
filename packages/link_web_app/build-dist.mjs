@@ -66,6 +66,7 @@ async function mapLimit(items, limit, fn) {
 }
 import { appCode, downloadPage } from "./download-page.mjs";
 import { checkPairCalls } from "./pair-calls.mjs";
+import { avatarCount } from "./site/avatar.mjs";
 import { locales } from "./site/locale.mjs";
 import { shellWords } from "./site/shell-words.mjs";
 import { chatWords } from "./site/chat-words.mjs";
@@ -79,7 +80,9 @@ const PINNED_BINARYEN_MAJOR = "134";
 const PINNED_ESBUILD_VERSION = "0.25.12";
 const CORE = "link_web_app.wasm";
 const PAIR = "link_web_pair.wasm";
+const AVATARS = Array.from({ length: avatarCount }, (_, i) => `avatar-${i}.webp`);
 const UI_FILES = [
+  ...AVATARS,
   "boot.css", "favicon.svg", "wipe-hash.js", "signed-in.js",
   "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css", "comma.mjs",
   ...locales.flatMap(lang => [`boot-${lang}.mjs`, `pair-${lang}.mjs`]),
@@ -404,13 +407,12 @@ try {
     const shell = shellWords[lang];
     const chat = chatWords(lang), site = siteWords(lang);
     // Send only the words needed above the fold before we have the module.
-    const { how, encryption, source, title, lead, tabs, openInBrowser, addressCopied, ...laterSite } = site;
-    const { download, example, inviteShort, linkAgain, copyAgain, sent, linkOut, bring, aiAgain,
-      bringHint, firstLine, draft, message, send, close, copy, tryAgain, ...laterChat } = chat;
+    const { title, lead, openInBrowser, addressCopied, ...laterSite } = site;
+    const { download, bring, invite, inviteShort, firstLine, draft, message, send, close, copy, tryAgain, ...laterChat } = chat;
     early[lang] = [shell.htmlLang, shell.openingLink, shell.loadErrTitle, shell.reload];
     headlines[lang] = {
-      how, encryption, source, title, lead, tabs, download, example, inviteShort, linkAgain, copyAgain, sent,
-      linkOut, bring, aiAgain, bringHint, firstLine, draft, message, send, openInBrowser, addressCopied, close, copy, tryAgain,
+      title, lead, download, bring, invite, inviteShort, firstLine, draft, message, send,
+      openInBrowser, addressCopied, close, copy, tryAgain,
     };
     bundle("boot.mjs", `boot-${lang}.mjs`, "esm", {
       __LINK_LANG__: lang, __LINK_CHAT__: laterChat, __LINK_SITE__: laterSite,
@@ -445,26 +447,21 @@ try {
   const optQrPromise = optimizeWasm("link_web_qr", rawQr, /^ml_qr_(read|draw)$/);
   await Promise.all([optAppPromise, optQrPromise, bundlesPromise]);
 
-  // Use the very same words as the button to reserve its wrapped height.
-  // The head script selects the page language before the first paint.
-  const labels = key => locales.map(lang =>
-    'html[lang="' + shellWords[lang].htmlLang + '"] #chat-foot{--pair-label:' +
-    JSON.stringify(chatWords(lang)[key]) + '}').join("");
-  fs.appendFileSync(path.join(stageDir, "boot.css"),
-    labels("fromPhone") + "@media(pointer:coarse){" + labels("fromComputer") + "}");
   if (android) {
     fs.writeFileSync(path.join(stageDir, "app-code.svg"), appCode(fs.readFileSync(path.join(stageDir, "link_web_qr.wasm"))));
   }
 
   fs.copyFileSync(path.join(here, "web", "favicon.svg"), path.join(stageDir, "favicon.svg"));
 
+  for (const [i, name] of AVATARS.entries()) {
+    fs.copyFileSync(path.join(here, "site", "avatars", i + ".webp"), path.join(stageDir, name));
+  }
+
   // The page pins one consistent set of assets. A new core, stylesheet
   // or translation must not evict unchanged modules from the browser cache.
   const urls = {};
-  const screens = android ? locales.flatMap(lang =>
-    ["list", "chat"].flatMap(view => ["light", "dark"].map(theme => `${lang}-${view}-${theme}.webp`))) : [];
-  const assets = [CORE, ...(wasmOpt ? [PAIR] : []), ...UI_FILES, ...(android ? DOWNLOAD_FILES : []), ...screens].map(name => {
-    const src = screens.includes(name) ? path.join(here, "site", "screens", name) : path.join(stageDir, name);
+  const assets = [CORE, ...(wasmOpt ? [PAIR] : []), ...UI_FILES, ...(android ? DOWNLOAD_FILES : [])].map(name => {
+    const src = path.join(stageDir, name);
     const hash = shortHash(fs.readFileSync(src));
     const rel = `assets/${hash}/${name}`;
     urls[name] = "/" + rel;
@@ -512,17 +509,15 @@ try {
   const pairing = `data-pair-css="${urls["pair.css"]}" data-qr="${urls["link_web_qr.wasm"]}"` +
     (wasmOpt ? ` data-pair-core="${urls[PAIR]}"` : "");
   const devices = `data-devices="${urls["devices.mjs"]}" data-devices-css="${urls["devices.css"]}" data-comma="${urls["comma.mjs"]}"`;
+  const avatars = AVATARS.map((name, i) => `data-avatar${i}="${urls[name]}"`);
   // Only this gives the chat its way to the app.
   const getApp = android ? ' data-app="/app"' : "";
-  const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${modules.join(" ")}${getApp}>`;
-  const pictures = screens.map(name => `data-${name.slice(0, -5).toLowerCase()}="${urls[name]}"`);
-  if (android) pictures.push(`data-code="${urls["app-code.svg"]}"`);
+  const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${avatars.join(" ")} ${modules.join(" ")}${getApp}>`;
   // Only the head script starts the language module and core. Keep the
   // translated copy off that path, next to the heading it belongs to.
   const words = JSON.stringify(headlines).replaceAll("&", "&amp;").replaceAll("'", "&#39;").replaceAll("<", "&lt;");
   const html = layout
     .replace('id="hero"', () => `id="hero" data-words='${words}'`)
-    .replace('id="app-get"', () => ['id="app-get"', ...pictures].join(" "))
     .replace('<script src="/wipe-hash.js">', first)
     .replaceAll('href="/boot.css"', `href="${urls["boot.css"]}"`)
     .replace("<!-- composer -->", () => app)

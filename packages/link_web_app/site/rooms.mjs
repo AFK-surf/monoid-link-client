@@ -4,8 +4,8 @@ import { replyPreview } from "./markdown.mjs";
 export function room(id = "") {
   return {
     id, messages: [], unsent: [], places: new Map(), sent: new Set(), links: new Map(),
-    revision: 0, visibleCount: 0, lastVisible: null, firstSaid: null,
-    here: [], aiNow: new Map(), sides: false, folded: false, agents: 0, humans: 0,
+    revision: 0, lastVisible: null, firstSaid: null,
+    here: [], aiNow: new Map(), folded: false, agents: 0,
   };
 }
 
@@ -51,11 +51,7 @@ function consecutiveReplies(r) {
 }
 
 function count(r, m, delta) {
-  if (!visible(m)) return;
-  r.visibleCount += delta;
-  if (!said(m)) return;
-  if (m.agent) r.agents += delta;
-  else if (m.seq !== "0") r.humans += delta;
+  if (said(m) && m.agent) r.agents += delta;
 }
 
 // A roster entry can share a sequence number with a message, and an AI of

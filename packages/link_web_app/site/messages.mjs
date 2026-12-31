@@ -1,3 +1,4 @@
+import { avatar as makeAvatar, avatarFor, icon, robot } from "./avatar.mjs";
 import { chatWords } from "./chat-words.mjs";
 import { inline, markdown } from "./markdown.mjs";
 
@@ -15,41 +16,19 @@ function button(label, action, cls) {
   return node;
 }
 
-// Invar icons and Comma's chat_message_tail (MIT, © 2026 AFK-surf contributors).
-const paths = {
-  down: "M12 4.3v15.4m-5.9-6 5.9 6 5.9-6",
-  close: "M6.2 6.2l11.6 11.6M17.8 6.2 6.2 17.8",
-  minus: "M4.8 12h14.4",
-  left: "M15 5.8l-5.65 5.65q-.55.55 0 1.1L15 18.2",
-  right: "M9 5.8l5.65 5.65q.55.55 0 1.1L9 18.2",
-  tail: "M21.8078 0C20.0078 1 19.7594 6.40089 23.4997 12.4998C24.2565 13.7338 23.6023 13.9471 21.4402 13.7338C13.9997 12.9998 9.00268 3.99981 0 3.99981C0.00810194 3.99979 13.0078 0.499757 13.0078 0.499757C15.5075 1.01693 21.8078 0 21.8078 0Z",
-};
-
-const svgNode = tag => document.createElementNS("http://www.w3.org/2000/svg", tag);
-
-function glyph(name) {
-  const svg = svgNode("svg");
-  const path = svgNode("path");
-  svg.setAttribute("aria-hidden", "true");
-  svg.setAttribute("viewBox", name === "tail" ? "0 0 24 14" : "0 0 24 24");
-  if (name === "tail") svg.setAttribute("preserveAspectRatio", "none");
-  path.setAttribute("d", paths[name]);
-  svg.append(path);
-  return svg;
-}
-
-function iconButton(name, label, action) {
+// Invar arrow (MIT, © 2026 AFK-surf contributors).
+function jumpButton(label, action) {
   const b = button("", action, "msg-icon");
   b.setAttribute("aria-label", label);
   b.title = label;
-  b.append(glyph(name));
+  b.append(icon("M12 4.3v15.4m-5.9-6 5.9 6 5.9-6"));
   return b;
 }
 
 // One normal-flow window between two spacers. Each row stores its measured
 // height and the Fenwick sum ending there, so an edit or seek costs O(log n).
-class Lane {
-  constructor(label, draw, schedule) {
+class Transcript {
+  constructor(label, draw, schedule, setup) {
     this.rows = [];
     this.index = new Map();
     this.mounted = new Map();
@@ -58,7 +37,8 @@ class Lane {
     this.body = el("div", "msg-window");
     this.reading = null; // null follows the end. Otherwise pin a key and its offset.
     this.top = 0;
-    this.extent = 0; // Height of the last rendered rows and spacers, excluding animation.
+    this.extent = 0; // Height to follow, excluding animation.
+    this.pastEnd = 0;
     this.draw = draw;
     this.view = el("div", "msg-scroll");
     this.view.setAttribute("role", "region");
@@ -70,6 +50,8 @@ class Lane {
     this.limit = el("div", "msg-scroll-limit");
     this.limit.inert = true;
     this.view.append(this.before, this.body, this.after, this.limit);
+    this.setup = setup;
+    if (setup) this.view.append(setup);
     this.view.onkeydown = e => {
       if ((e.key !== "Home" && e.key !== "End") || e.target !== this.view || e.defaultPrevented ||
           e.isComposing || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !getSelection()?.isCollapsed) return;
@@ -79,16 +61,11 @@ class Lane {
       this.toEdge(e.key);
       schedule();
     };
-    this.view.onscroll = () => {
-      if (this.readScroll()) {
-        this.scrolling = "onscrollend" in this.view;
-        schedule();
-      }
-    };
-    if ("onscrollend" in this.view) this.view.onscrollend = () => { this.scrolling = false; };
+    this.view.onscroll = () => { if (this.readScroll()) schedule(); };
     this.observer = new ResizeObserver(schedule);
     this.observer.observe(this.view);
     this.observer.observe(this.body);
+    if (setup) this.observer.observe(setup);
   }
 
   height(i = this.rows.length) {
@@ -123,11 +100,11 @@ class Lane {
 
   // Folding or a correction can hide the top row. Keep the following
   // surviving turn at its old screen position, unless it was out of view.
-  restore(previous, start = 0) {
+  restore(previous) {
     const at = this.reading;
     if (!at || !previous.length || !this.rows.length || this.index.has(at.key)) return;
     let offset = at.offset;
-    for (let i = Math.max(0, at.i - start); i < previous.length; i++) {
+    for (let i = at.i; i < previous.length; i++) {
       const { key, h } = previous[i];
       if (this.index.has(key)) {
         const visible = -offset < this.view.clientHeight * .8;
@@ -140,24 +117,32 @@ class Lane {
   }
 
   // A wheel or scrollbar move can precede its scroll event. Read it
-  // against the layout the reader saw, before changing the columns.
+  // against the layout the reader saw, before changing the rows.
   readScroll() {
     const top = this.view.scrollTop;
     if (top === this.top || !this.view.clientHeight) return false;
-    this.spring = null;
     if (!this.reading && top < this.top && Math.abs(top - this.limit.scrollTop) <= 1) this.top = top;
     else this.remember();
     return true;
+  }
+
+  // Keep the most recent message visible when large text or a keyboard
+  // leaves too little room for both it and the invitation. The steps stay
+  // in normal flow, reachable by scrolling past the end of the messages.
+  followHeight(h, tail) {
+    const last = this.rows.at(-1);
+    return this.height() + (tail + Math.min(last?.h ?? 0, 120) <= h ? tail : 0);
   }
 
   // The keyboard can take half the window in a single frame. Keep the
   // mounted rows at the end until paint can measure the new window.
   // Leave any reader scroll (even one still awaiting its event) alone.
   followResize() {
-    if (this.reading || this.spring || this.view.scrollTop !== this.top) return;
+    if (this.reading || this.pastEnd || this.view.scrollTop !== this.top) return;
     const h = this.view.clientHeight;
-    if (!h || this.extent - h <= this.top + .5) return;
-    this.view.scrollTop = this.extent - h;
+    const end = this.followHeight(h, this.setup?.offsetHeight ?? 0) - h;
+    if (!h || end <= this.top + .5) return;
+    this.view.scrollTop = end;
     this.top = this.view.scrollTop;
     this.limit.scrollTop = this.top;
   }
@@ -168,14 +153,15 @@ class Lane {
     // Before repaint a resize can also clamp the view to a shorter end.
     const bottom = Math.min(this.extent, scrollHeight);
     this.top = scrollTop;
+    this.pastEnd = Math.max(0, scrollTop - Math.max(0, Math.round(bottom - clientHeight)));
     const i = this.first(scrollTop);
     this.reading = i < this.rows.length && bottom - clientHeight - scrollTop > 2
       ? { key: this.rows[i].key, offset: scrollTop - this.height(i), i } : null;
   }
 
   toEdge(key) {
-    this.spring = null;
     this.top = this.view.scrollTop;
+    this.pastEnd = 0;
     this.reading = key === "Home" && this.rows.length
       ? { key: this.rows[0].key, offset: 0, i: 0 } : null;
   }
@@ -184,19 +170,12 @@ class Lane {
     return this.extent - this.view.clientHeight - this.view.scrollTop > 64;
   }
 
-  hide() {
-    // Keep the logical position. Hiding the side can clamp its scrollTop.
-    this.window(0, 0);
-    this.before.style.height = this.after.style.height = "0px";
-    this.extent = this.top = 0;
-  }
-
   // Reuse nodes in place. In particular, an unrelated arrival must not
   // disturb a native text selection or a focused button.
   window(start, end) {
     const keep = new Map();
     const fit = [];
-    // Reflow at the normal cap when changing columns, font size or orientation.
+    // Reflow at the normal cap when changing width, font size or orientation.
     const board = this.view.closest(".msg-board");
     const shape = this.view.clientWidth + board.className + getComputedStyle(board).fontSize;
     for (let i = start; i < end; i++) {
@@ -247,34 +226,18 @@ class Lane {
     }
   }
 
-  paint({ target, clear = 28, follow, opening } = {}) {
+  paint() {
     const h = this.view.clientHeight;
-    if (!h) {
-      this.spring = null;
-      return;
-    }
-    const seek = this.index.get(target ?? this.spring?.key);
+    if (!h) return;
+    // The two invitation steps follow the virtual rows in normal flow.
+    // Count them once in the scroll range, never in a row or spacer.
+    const tail = this.setup?.offsetHeight ?? 0;
+    if (tail !== this.tail) this.pastEnd = 0;
+    this.tail = tail;
     const anchor = this.reading;
-    let inset = 0;
     const position = () => {
-      const end = Math.max(0, this.height() - h);
-      if (follow) {
-        const first = this.height(follow.first);
-        const i = follow.center;
-        if (i === undefined) return Math.min(first, end);
-        // When centering the last remark, keep the first one if both fit.
-        const y = this.height(i) - Math.max(0, (h - this.rows[i].h) / 2);
-        const limit = this.height(i + 1) - first <= h ? first : end;
-        return Math.max(0, Math.min(end, limit, y));
-      }
-      if (seek !== undefined) {
-        const room = h - this.rows[seek].h + inset;
-        const after = this.rows[seek + 1]?.h;
-        let gap = room * .41;
-        if (after && room >= after + 2 * clear) gap = Math.min(gap, room - after - clear);
-        return Math.max(0, Math.min(end, this.height(seek) + inset - Math.max(clear, gap)));
-      }
-      if (!anchor) return end;
+      const end = Math.max(0, this.followHeight(h, tail) - h);
+      if (!anchor) return end + Math.min(this.pastEnd, Math.max(0, this.height() + tail - h - end));
       const i = this.index.get(anchor.key) ?? Math.min(anchor.i, this.rows.length);
       return Math.max(0, Math.min(end, this.height(i) + Math.min(anchor.offset, this.rows[i]?.h ?? 0)));
     };
@@ -286,50 +249,16 @@ class Lane {
       start = this.first(y - h);
       end = Math.min(this.rows.length, this.first(y + h * 2) + 1);
       this.window(start, end);
-      const node = seek === undefined ? null : this.mounted.get(this.rows[seek].key);
-      if (node) inset = parseFloat(getComputedStyle(node).paddingTop);
     } while (this.height(start) > position() ||
       (end < this.rows.length && this.height(end) < position() + h));
-    this.extent = this.height();
-    // Keep the opening sentence next to the invitation. When the controls
-    // leave, their space can hold replies without moving the first line.
-    let lead = this.height(start) + "px";
-    // A keyboard can hide even a short exchange. Keep its position until
-    // the reader scrolls or the first row leaves the mounted window.
-    if (start || this.reading || !this.rows.length) this.firstY = null;
-    else if (opening || this.firstY != null) {
-      const { top, height } = this.view.getBoundingClientRect();
-      if (opening) this.firstY = top + Math.max(0, height - this.extent);
-      lead = opening ? "100%" : Math.max(0, this.firstY - top) + "px";
-    }
-    this.before.style.height = lead;
-    // Let the browser fill or reclaim the space as the keyboard moves,
-    // even before the next paint. Never cap a spacer for unmounted rows.
-    this.before.style.maxHeight = this.firstY == null ? "" : `max(0px, 100% - ${this.extent}px)`;
-    this.after.style.height = this.extent - this.height(end) + "px";
+    this.extent = this.followHeight(h, tail);
+    this.before.style.height = this.height(start) + "px";
+    this.after.style.height = this.height() - this.height(end) + "px";
     this.limit.style.setProperty("--extent", this.extent + "px");
-    let top = position();
-    // Browser scroll positions can round past the fractional last row.
-    // Only animate inside the mounted buffer, never through a spacer.
-    const from = this.view.scrollTop;
-    if (target && seek !== undefined && Math.abs(top - from) < h &&
-        from >= this.height(start) - 1 && from + h <= this.height(end) + 1 &&
-        !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      this.spring = { key: target, from, start: performance.now() };
-    }
-    if (this.spring) {
-      const t = (performance.now() - this.spring.start) / 38;
-      const delta = (this.spring.from - top) * (1 + t) * Math.exp(-t);
-      if (seek === undefined || Math.abs(delta) < .5 || t > 10) this.spring = null;
-      else top += delta;
-    }
+    const top = position();
     if (Math.abs(this.view.scrollTop - top) > .5) this.view.scrollTop = top;
-    if (!this.rows.length) {
-      this.top = 0;
-      return;
-    }
     const limit = this.extent - h;
-    if (follow || seek !== undefined || !anchor || !this.index.has(anchor.key) || top <= 0 || limit - top <= 2) this.remember();
+    if (!anchor || !this.index.has(anchor.key) || top <= 0 || limit - top <= 2) this.remember();
     else {
       this.top = this.view.scrollTop;
       anchor.i = this.index.get(anchor.key);
@@ -341,7 +270,6 @@ class Lane {
     this.observer.disconnect();
     this.view.onkeydown = null;
     this.view.onscroll = null;
-    this.view.onscrollend = null;
   }
 }
 
@@ -353,90 +281,8 @@ function bubble(body) {
 
 export function speechBubble(words, tag = "span") {
   const b = el(tag, "msg-bubble");
-  const tail = glyph("tail");
-  tail.classList.add("msg-tail");
-  b.append(el("span", "msg-surface"), tail, words);
+  b.append(words);
   return b;
-}
-
-function endpoint(node, clip) {
-  if (!node) return;
-  const { left, right, top, bottom } = node.getBoundingClientRect();
-  const a = Math.max(top, clip.top), b = Math.min(bottom, clip.bottom);
-  if (b - a >= 16) return { left, right, y: (a + b) / 2 };
-}
-
-// Mounted rows are already in transcript order, including local keys.
-function visibleMarks(main, lane, board) {
-  const marks = new Map();
-  for (const [key, row] of main.mounted) {
-    if (!lane.index.has(key)) continue;
-    const mark = endpoint(row.querySelector(".msg-mark svg, .msg-bubble"), board);
-    if (mark) marks.set(key, { row, mark });
-    else row.classList.remove("msg-linked");
-  }
-  return marks;
-}
-
-function bubbleEnd(lane, key, clip) {
-  return endpoint(lane.mounted.get(key)?.querySelector(".msg-bubble"), clip);
-}
-
-// React to the visible keys, not a moving line. A side can be read
-// independently while the transcript follows incoming messages at the foot.
-function followMarks(side, marks, foot, picked, current) {
-  const { lane, group } = side;
-  const keys = lane.index.has(current) ? [current] : [...marks.keys()];
-  const first = keys[0], last = keys.at(-1);
-  const opened = marks.has(picked) ? picked : null;
-  side.group = { first, last, opened, foot };
-  if (!first || (group && first === group.first && last === group.last && opened === group.opened)) return;
-  const clip = lane.view.getBoundingClientRect();
-  if (opened && opened !== group?.opened) {
-    const i = lane.index.get(opened);
-    if (!bubbleEnd(lane, opened, clip)) return { first: i, center: i };
-    return;
-  }
-  if ((foot && (group?.foot ?? true)) || (!group && lane.reading) ||
-      lane.scrolling || lane.view.matches(":active") || lane.view.scrollTop !== lane.top) return;
-  const start = lane.index.get(first);
-  if (!bubbleEnd(lane, first, clip)) return { first: start };
-  if (!bubbleEnd(lane, last, clip)) return { first: start, center: lane.index.get(last) };
-}
-
-// One cubic per pair. The hidden tick still occupies its 20px slot, so
-// the near edge is exactly 8px from the name. Keep both handles in the gap.
-function connect(marks, { lane, mine, path }, board, current) {
-  const clip = lane.view.getBoundingClientRect();
-  const sign = mine ? 1 : -1;
-  const edge = (mine ? clip.left : clip.right) - board.left + sign * 36;
-  let d = "", active = "";
-  for (const [key, { row, mark }] of marks) {
-    const side = bubbleEnd(lane, key, clip);
-    row.classList.toggle("msg-linked", !!side);
-    if (!side) continue;
-    const tick = row.styleKey === "mark";
-    const x = (mine === tick ? mark.left : mark.right) - board.left + (tick ? 0 : sign * 8);
-    const to = (mine ? side.left : side.right) - board.left - sign * 8;
-    const dx = Math.abs(to - x), gap = Math.min(Math.abs(edge - x), dx);
-    const a = x + sign * Math.min(gap * .70, dx * .60);
-    const b = x + sign * gap * .40;
-    const y = mark.y - board.top, bottom = side.y - board.top;
-    const curve = `M${x} ${y}C${a} ${y} ${b} ${bottom} ${to} ${bottom}`;
-    const other = lane.mounted.get(key);
-    if (row.matches(".msg-picked,:hover,:focus-within") || other.matches(":hover,:focus-within")) active += curve;
-    else d += curve;
-  }
-  for (const [key, other] of lane.mounted) {
-    other.classList.toggle("msg-linked", marks.has(key));
-    const jump = other.firstChild;
-    if (jump.hasAttribute("aria-current") !== (key === current)) {
-      if (key === current) jump.setAttribute("aria-current", "true");
-      else jump.removeAttribute("aria-current");
-    }
-  }
-  if (path.getAttribute("d") !== d) path.setAttribute("d", d);
-  return active;
 }
 
 function event(m) {
@@ -455,7 +301,7 @@ function keyOf(m) {
   return request != null ? "pending:" + request : m.seq + ":" + (m.row ?? "0");
 }
 
-// Shorten a long name without losing the AI suffix, in both the header and the chat.
+// Shorten a long name without losing the AI suffix, in the member list and the chat.
 export function showAgentName(node, name, link) {
   if (node.textContent === name) return;
   node.className = "agent-name";
@@ -496,14 +342,14 @@ function remember(node, row, style) {
   }
 }
 
-// The lane has matched the row by request, never by its contents. Check the
+// The transcript has matched the row by request, never by its contents. Check the
 // visible fields only to decide whether its text and button can stay mounted.
 function sameRemark(a, b) {
   return a.mine === b.mine && a.author === b.author && a.shown_body === b.shown_body;
 }
 
-export function mountMessages({ root, lang, send, copy, unfold, words: w = chatWords(lang) }) {
-  const { history: historyLabel, people: peopleLabel, latest: latestLabel, online: onlineLabel,
+export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvatar, myAvatar, words: w = chatWords(lang) }) {
+  const { history: historyLabel, latest: latestLabel,
     copy: copyLabel, notSent, discard, resend: retry } = w;
   const saved = new Map();
   let room;
@@ -519,176 +365,28 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     return b;
   }
 
-  function delivery(node, id, m, { ended }, hideHint) {
-    const state = m.state.t;
-    const action = (label, t) => button(label, e => send({ t, a: [id, m.req_id] }, e));
-    const status = el("div", "msg-status", m.state.text);
-    const controls = el("div", "msg-actions");
-    let forget = discard;
-    if (state === "Unsure") {
-      forget = w.forget;
-    } else if (ended) {
-      status.textContent = notSent;
-      controls.append(copyButton(m.shown_body));
-      forget = w.deleteMsg;
-    } else if (state === "WaitsForPeer") {
-      status.textContent ||= w.later;
-    } else if (state === "NotSent") {
-      status.textContent ||= notSent;
-    } else if (state === "Sending") {
-      status.classList.add("msg-sending");
-    }
-    if (m.can_discard) controls.append(action(forget, "DiscardPendingSend"));
-    if (m.can_retry && !ended) controls.append(action(retry, "SendAgain"));
-    if (status.textContent && !hideHint) node.append(status);
-    if (controls.childElementCount) node.append(controls);
-  }
-
   function open(id) {
     const board = el("div", "msg-board");
-    const links = svgNode("svg");
-    const accent = svgNode("path");
-    accent.classList.add("msg-accent");
-    links.append(accent);
-    links.classList.add("msg-links");
-    links.setAttribute("aria-hidden", "true");
     const center = el("div", "msg-center");
-    const back = iconButton("down", latestLabel, latest);
-    const main = new Lane(historyLabel, message, schedule);
-    main.observer.observe(board);
-    const sides = [];
-    const received = [];
-    const places = saved.get(id) ?? {};
-    main.reading = places.history ?? null;
+    const back = jumpButton(latestLabel, latest);
+    const main = new Transcript(historyLabel, message, schedule, setup);
     center.append(main.view, back);
     board.append(center);
     root.replaceChildren(board);
-    let state, source, frame, picked = places.picked, target, dialog, both, folded, split, wide, dirty, tap;
+    let state, source, frame, folded, dirty;
     const arrivals = new Set();
-    let sent = 0, rightSent = 0, hasAI = false, joined = false, last = 0, told = 0;
+    let sent = 0, last = 0, told = 0;
     const opened = Date.now();
     const zone = new Date().getTimezoneOffset() * 60000;
     const day = ms => Math.floor((ms - zone) / 86400000);
 
     function schedule(resized) {
       frame ??= requestAnimationFrame(paint);
-      // ResizeObserver runs after animation callbacks, but before the frame
-      // is shown. Follow the end and move the links with the reflowed text.
-      if (!resized) return;
-      if (target == null && resized.some(entry => entry.target === main.view)) main.followResize();
-      if (split) alignLinks();
-    }
-
-    function alignLinks(paintSides = false) {
-      if (!split || board.clientWidth < 1000) {
-        links.remove();
-        return;
-      }
-      if (!links.parentNode) board.prepend(links);
-      const bounds = board.getBoundingClientRect();
-      let d = "";
-      const visible = sides.map(side => visibleMarks(main, side.lane, bounds));
-      // When the whole screen is between two remarks, identify the one
-      // preceding these replies. Never draw a curve to an unrelated row.
-      const current = visible.some(m => m.size) ? null : precedingRemark();
-      for (const [i, side] of sides.entries()) {
-        const marks = visible[i];
-        if (paintSides) {
-          const follow = followMarks(side, marks, !main.reading, picked, current);
-          side.lane.readScroll();
-          side.lane.paint({ follow });
-        }
-        d += connect(marks, side, bounds, current);
-      }
-      if (accent.getAttribute("d") !== d) accent.setAttribute("d", d);
-    }
-
-    function precedingRemark() {
-      const top = main.view.scrollTop, end = main.first(top + main.view.clientHeight - 1);
-      for (let i = main.first(top + 1); i <= end && i < main.rows.length; i++) {
-        const row = main.rows[i];
-        if (row.message.agent && !event(row.message)) return row.remark;
-      }
-    }
-
-    for (const type of ["pointerover", "pointerout", "focusin", "focusout"]) {
-      board.addEventListener(type, e => {
-        if (split && e.target.closest(".msg-human")) schedule();
-      });
-    }
-    // Touch can synthesize a click after a long press, even without a
-    // context menu. Implicit pointer capture can also mask a release outside.
-    let press, canceled;
-    board.addEventListener("pointerdown", e => {
-      clearTimeout(tap);
-      const start = e.target.closest(".msg-jump, .msg-jump ~ .msg-bubble");
-      press = start && { start, id: e.pointerId, time: e.timeStamp };
-      canceled = false;
-    });
-    for (const type of ["wheel", "keydown", "pointercancel", "contextmenu"]) {
-      board.addEventListener(type, () => {
-        clearTimeout(tap);
-        if (press) canceled = true;
-        press = null;
-      }, { passive: true });
-    }
-    board.addEventListener("pointerup", e => {
-      if (!press) return;
-      canceled = press.id !== e.pointerId || (e.pointerType !== "mouse" && e.timeStamp - press.time >= 500) ||
-        !press.start.contains(document.elementFromPoint(e.clientX, e.clientY));
-      press = null;
-    });
-
-    // Keep an actual button for keyboard and whitespace taps. Its sibling
-    // bubble owns native links and selection, including double-click to select.
-    function remark(node, m, label, active, action, arrow) {
-      const b = button("", e => { if (!e.detail || !canceled) action(); }, "msg-jump");
-      b.setAttribute("aria-label", label);
-      b.setAttribute("aria-pressed", String(active));
-      const text = bubble(m.shown_body);
-      if (arrow) {
-        const cue = glyph(arrow);
-        cue.classList.add("msg-cue");
-        text.append(cue);
-      }
-      text.onclick = e => {
-        const selection = getSelection();
-        if (e.target.closest("a") || e.detail > 1 || (e.detail && canceled) ||
-            (selection && !selection.isCollapsed && selection.containsNode(text, true))) return;
-        if (e.detail && (e.pointerType || "mouse") === "mouse" && e.target.closest(".msg-words")) {
-          tap = setTimeout(() => {
-            if (text.isConnected && getSelection()?.isCollapsed) action();
-          }, 500);
-        } else action();
-      };
-      node.prepend(b);
-      node.append(text);
-    }
-
-    function cancelSeek() { target = main.spring = null; }
-    for (const type of ["wheel", "touchstart", "pointerdown", "keydown"]) {
-      main.view.addEventListener(type, cancelSeek, { passive: true });
+      if (resized?.some(entry => entry.target === main.view)) main.followResize();
     }
 
     function latest() {
-      clearTimeout(tap);
-      picked = target = null;
       main.toEdge("End");
-      for (const side of sides) {
-        // A screenful of marks may be taller than the margin when expanded.
-        // Explicitly going to the end takes precedence over the first mark.
-        side.group = null;
-        side.lane.toEdge("End");
-      }
-      schedule();
-    }
-
-    function seek(key) {
-      if (!main.index.has(key)) return;
-      main.spring = null;
-      picked = target = key;
-      dialog?.close();
-      if (state.folded) unfold?.(id);
       schedule();
     }
 
@@ -714,16 +412,12 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         node.append(label);
         return node;
       }
-      const selected = picked === key;
       const pending = m.req_id != null;
-      const mark = split && (pending ? sides[1].lane.index.has(key) : spoken(m));
       // The waiting hint belongs only under the last outgoing message.
       const waiting = pending && !state.ended && m.state.t === "WaitsForPeer" &&
-        (state.hasAgents || m !== state.unsent.at(-1));
+        (state.hasAgents || m.req_id !== state.unsent.at(-1)?.req_id);
       const inFlight = pending && !state.ended && sending(m);
-      const style = mark ? (selected ? "open" : "mark") :
-        pending && !inFlight ? (waiting ? "waiting" : state.ended) :
-        selected ? "picked" : "";
+      const style = pending && !inFlight ? (waiting ? "waiting" : state.ended) : "";
       if (unchanged(old, row, style)) {
         if (m.receipt && !old.message.receipt) {
           old.message.receipt = m.receipt;
@@ -739,18 +433,16 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
           old.querySelector("time")?.remove();
           stamp(old, row);
         }
-        const tag = old.querySelector(".msg-mark");
         if (m.placed || m.receipt) {
-          tag?.removeAttribute("aria-description");
           old.querySelector(".msg-sending")?.remove();
-        } else if (!tag && !old.querySelector(".msg-status")) {
-          delivery(old, id, m, state, waiting);
+        } else if (!old.querySelector(".msg-status")) {
+          delivery(old, m, waiting);
         }
         remember(old, row, style);
         return old;
       }
       const node = slot(row, style, event(m) ? "msg-note" : m.agent ? "msg-agent" : "msg-human");
-      if (!mark && arrivals.has(key)) node.classList.add("msg-new");
+      if (arrivals.has(key)) node.classList.add("msg-new");
       if (event(m)) {
         node.textContent = m.note?.text || m.shown_body || "";
         return node;
@@ -760,97 +452,50 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       if (author) node.setAttribute("aria-label", author);
       stamp(node, row);
       if (m.agent) {
-        node.append(el("div", "msg-author", author));
+        const badge = el("span", "ai-avatar");
+        badge.append(robot());
+        const label = el("div", "msg-author", author);
+        label.prepend(badge);
         const text = el("div", "msg-body");
         markdown(text, m.shown_body, copyButton);
-        node.append(text);
+        node.append(label, text);
       } else {
-        if (mark && !selected) {
-          const tag = button("", () => seek(key), "msg-mark");
-          tag.setAttribute("aria-label", author + "  " + m.shown_body);
-          tag.setAttribute("aria-expanded", "false");
-          tag.append(glyph("minus"), el("span", "", author));
-          if (pending && !m.placed) {
-            tag.setAttribute("aria-description", w.sending);
-            tag.append(el("span", "msg-sending", m.state.text || w.sending));
-          }
-          node.append(tag);
-        } else if (mark) {
-          remark(node, m, author + "  " + m.shown_body, true, () => {
-            picked = null;
-            schedule();
-          });
-        } else node.append(bubble(m.shown_body));
-        if (pending && !m.placed && (!mark || selected)) delivery(node, id, m, state, waiting);
-        node.classList.toggle("msg-picked", selected);
+        const line = el("div", "msg-line");
+        const mine = m.mine || pending;
+        const face = mine && myAvatar ? myAvatar() : avatar(mine ? avatarFor("guest") : state.peerAvatar ?? avatarFor(id));
+        if (!mine) face.classList.add("peer-face");
+        line.append(face, bubble(m.shown_body));
+        node.append(line);
+        if (pending && !m.placed) delivery(node, m, waiting);
       }
       return node;
     }
 
-    function comment(row, old, combined) {
-      const active = picked === row.key;
-      // Neither the timestamp nor the delivery hint is drawn on the
-      // side. Keep its selection and focus when the outbox echoes a send.
-      const m = row.message, was = old?.message;
-      if (was && sameRemark(was, m)) {
-        if (was.req_id != null && !was.placed && (m.req_id == null || m.placed)) {
-          old.firstChild.removeAttribute("aria-description");
-        }
-        if (was.req_id !== m.req_id || was.placed !== m.placed) remember(old, row, combined);
-        if (old.firstChild.getAttribute("aria-pressed") !== String(active)) {
-          old.firstChild.setAttribute("aria-pressed", String(active));
-        }
-        return old;
+    // Retry may outlive the provisional room id. Read this board’s current id at click time.
+    function delivery(node, m, hideHint) {
+      const ended = state.ended;
+      const phase = m.state.t;
+      const action = (label, t) => button(label, e => send({ t, a: [id, m.req_id] }, e));
+      const status = el("div", "msg-status", m.state.text);
+      const controls = el("div", "msg-actions");
+      let forget = discard;
+      if (phase === "Unsure") {
+        forget = w.forget;
+      } else if (ended) {
+        status.textContent = notSent;
+        controls.append(copyButton(m.shown_body));
+        forget = w.deleteMsg;
+      } else if (phase === "WaitsForPeer") {
+        status.textContent ||= w.later;
+      } else if (phase === "NotSent") {
+        status.textContent ||= notSent;
+      } else if (phase === "Sending") {
+        status.classList.add("msg-sending");
       }
-      const node = slot(row, combined, "msg-human");
-      const jump = w.locate;
-      if (combined) node.append(el("span", "msg-author", m.author));
-      remark(node, m, m.author + "  " + m.shown_body + "  " + jump, active,
-        () => seek(row.key), m.mine ? "left" : "right");
-      if (m.req_id != null && !m.placed) node.firstChild.setAttribute("aria-description", w.sending);
-      return node;
-    }
-
-    function side(mine) {
-      const panel = el("div", mine ? "msg-right" : "msg-left");
-      const title = el("h2", "msg-title");
-      const lane = new Lane(peopleLabel, comment, schedule);
-      lane.reading = places[mine ? "right" : "left"] ?? null;
-      panel.append(title, lane.view);
-      board.append(panel);
-      const path = svgNode("path");
-      links.insertBefore(path, accent);
-      sides.push({ panel, title, lane, mine, path });
-    }
-
-    function people() {
-      if (dirty) {
-        cancelAnimationFrame(frame);
-        paint();
-      }
-      if (!dialog) {
-        dialog = el("dialog", "msg-dialog");
-        dialog.setAttribute("aria-label", peopleLabel);
-        const head = el("div", "msg-head", peopleLabel);
-        head.append(iconButton("close", w.close, () => dialog.close()));
-        both = new Lane(peopleLabel, (row, old) => comment(row, old, true), schedule);
-        for (const m of received) if (spoken(m)) both.push(keyOf(m), m);
-        dialog.append(head, both.view);
-        dialog.onclick = e => { if (e.target === dialog) dialog.close(); };
-        board.append(dialog);
-      }
-      if (both.rows.length && !dialog.open) {
-        const count = both.rows.length;
-        const short = innerHeight < 700 || parseFloat(getComputedStyle(document.documentElement).fontSize) > 17.6;
-        dialog.classList.toggle("msg-large", count >= (short ? 2 : 3));
-        dialog.style.setProperty("--msg-height", Math.min(500, Math.max(212, 64 + 100 * count)) + "px");
-        dialog.showModal();
-        schedule();
-      }
-    }
-
-    function spoken(m) {
-      return !event(m) && !m.agent && m.seq !== "0";
+      if (m.can_discard) controls.append(action(forget, "DiscardPendingSend"));
+      if (m.can_retry && !ended) controls.append(action(retry, "SendAgain"));
+      if (status.textContent && !hideHint) node.append(status);
+      if (controls.childElementCount) node.append(controls);
     }
 
     function append(m) {
@@ -866,76 +511,39 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       const previous = main.rows.at(-1);
       const prev = previous?.message;
       const continued = !time && prev && !event(prev) && !event(m) && m.agent === prev.agent &&
-        m.mine === prev.mine && m.author === prev.author && ms - Number(prev.sent_at_ms) < 300000;
+        m.mine === prev.mine && (!m.agent || m.author === prev.author) && ms - Number(prev.sent_at_ms) < 300000;
       main.push(keyOf(m), m, time, continued);
-      const row = main.rows.at(-1);
-      row.remark = spoken(m) ? row.key : previous?.remark;
     }
 
     // Positions and the input cursor count every row, including suppressed
     // ones. Everything downstream (including folding) uses visible rows only.
     let consumed = 0, revision, newest;
-    function project(nextWide) {
+    function project() {
       const { messages, unsent = [] } = state;
-      const collapse = !!state.folded;
-      // A replacement can share both the array and a frame with an append.
       const snapshot = messages !== source;
-      const reset = snapshot || state.revision !== revision || messages.length < consumed;
+      const reset = snapshot || state.revision !== revision || messages.length < consumed || folded !== state.folded;
       const known = main.index;
-      const previous = [];
-      function rebuild(lane) {
-        previous.push([lane, lane.rows]);
-        lane.rows = [];
-        lane.index = new Map();
-      }
-      let from = received.length;
-      if (reset || folded !== collapse) {
-        rebuild(main);
-        from = sent = last = told = 0;
-        hasAI = joined = false;
+      let previous;
+      if (reset) {
+        previous = main.rows;
+        main.rows = [];
+        main.index = new Map();
+        sent = last = told = 0;
         newest = null;
       }
-      // Like the center, the right side has a temporary tail. Replace it
-      // before appending confirmed remarks, without revisiting the history.
-      sides[1]?.lane.truncate(rightSent);
-      if (reset) {
-        received.length = 0;
-        if (both) rebuild(both);
-        for (const side of sides) rebuild(side.lane);
-      }
-      folded = collapse;
-      wide = nextWide;
-      if (wide && !sides.length) {
-        side(false);
-        side(true);
-        for (const m of received) if (spoken(m)) sides[m.mine ? 1 : 0].lane.push(keyOf(m), m);
-      }
+      folded = state.folded;
+      main.truncate(sent);
+      // Keep the final reply in each run when folded.
       for (let i = reset ? 0 : consumed; i < messages.length; i++) {
         const m = messages[i];
         if (m.visible === false) continue;
-        received.push(m);
         // Even a hidden insertion can push a known row past the old cursor.
-        if (!snapshot && i >= consumed && Number(m.sent_at_ms) >= opened) {
-          const key = keyOf(m);
-          if (!m.receipt && !known.has(key)) arrivals.add(key);
+        if (!snapshot && i >= consumed && Number(m.sent_at_ms) >= opened && !m.receipt && !known.has(keyOf(m))) {
+          arrivals.add(keyOf(m));
         }
-        if (spoken(m)) {
-          sides[m.mine ? 1 : 0]?.lane.push(keyOf(m), m);
-          both?.push(keyOf(m), m);
-        }
-      }
-      consumed = messages.length;
-      source = messages;
-      revision = state.revision;
-      main.truncate(sent);
-      // Keep the final reply in each run when folded.
-      for (let i = from; i < received.length; i++) {
-        const m = received[i];
         if (event(m)) {
-          if (m.note?.t === "PersonIn") joined = true;
           if (folded && (m.note?.t === "AiIn" || m.note?.t === "AiLeft")) continue;
         } else if (m.agent) {
-          hasAI = true;
           if (folded && newest) {
             const notices = main.rows.slice(newest.index + 1);
             main.truncate(newest.index);
@@ -948,19 +556,15 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         append(m);
       }
       sent = main.rows.length;
-      const right = sides[1]?.lane;
-      rightSent = right?.rows.length ?? 0;
-      // Render its marker and time in the same place as on delivery. A
-      // pending timestamp must not affect the next confirmed message.
+      consumed = messages.length;
+      source = messages;
+      revision = state.revision;
+      // A pending timestamp must not affect the next confirmed message.
       const lastSent = last, lastShown = told;
       for (const u of unsent) {
         // Its message can arrive between the draw that listed it and this paint.
         if (main.index.has(keyOf(u)) || (u.placed && main.index.has(u.placed + ":0"))) continue;
-        if (!state.ended && sending(u)) {
-          const m = { ...u, author: w.me, mine: true, agent: false, sent_at_ms: u.at_ms };
-          append(m);
-          if (wide) right.push(keyOf(m), m);
-        } else main.push(keyOf(u), u);
+        append({ ...u, author: w.me, mine: true, agent: false, sent_at_ms: u.at_ms });
       }
       last = lastSent;
       told = lastShown;
@@ -968,66 +572,39 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       for (const { link, author } of state.working ?? []) {
         main.push("working:" + link.link_id, { working: true, link, author });
       }
-      for (const [lane, rows, start] of previous) lane.restore(rows, start);
-      if (picked && !main.index.has(picked)) {
-        picked = null;
-        cancelSeek();
-      }
-      split = wide && hasAI;
-      board.classList.toggle("msg-solo", !hasAI);
-      for (const { title, lane, mine, panel } of sides) {
-        const name = mine ? state.me : state.peer;
-        const online = !mine && state.online && !state.ended;
-        // The middle header gives way to the AIs. Keep the person's name
-        // visible even before they speak, without an empty tab stop.
-        lane.view.hidden = !lane.rows.length;
-        panel.hidden = !split || (lane.view.hidden && (mine || !state.hasAgents));
-        if ((panel.hidden || lane.view.hidden) && lane.mounted.size) lane.hide();
-        if (title.textContent !== name) title.textContent = name;
-        title.classList.toggle("msg-online", !!online);
-        const label = online ? name + " " + onlineLabel : name;
-        title.setAttribute("aria-label", label);
-        lane.view.setAttribute("aria-label", label);
-      }
-      if (dialog?.open && !both.rows.length) dialog.close();
-      if (reset && both && !dialog.open) both.hide();
+      // A room can reopen with an empty snapshot before its history arrives.
+      // Consume its saved position only once there are rows to anchor it to.
+      if (main.rows.length && saved.has(id)) {
+        main.reading = saved.get(id);
+        saved.delete(id);
+      } else if (previous) main.restore(previous);
     }
 
     function paint() {
       frame = null;
-      const width = board.clientWidth;
-      // The site's example shares the page's layout even inside an inset window.
-      const phone = state.phone ?? (width < 768);
-      // Widening can clamp the scroller to a shorter end. The desktop
-      // margins can then wrap the same text onto more lines again.
       main.readScroll();
-      if (dialog?.open) both.readScroll();
-      board.classList.toggle("msg-phone", phone);
-      const nextWide = !!state.split && width >= 1000 && !phone;
-      if (dirty || nextWide !== wide) project(nextWide);
+      board.classList.toggle("msg-phone", board.clientWidth < 768);
+      if (dirty) project();
       dirty = false;
-      // When human messages move to the sides, all lanes start together.
-      if (split) main.firstY = null;
-      // On phones let the notice and replies fill the space the copy
-      // receipt and keyboard leave. Desktop keeps the first line still.
-      const opening = joined ? phone && main.firstY != null : state.inviting && !hasAI;
-      main.paint({ target, clear: phone ? 16 : 28, opening });
+      main.paint();
       arrivals.clear();
-      if (main.spring) schedule();
-      target = null;
-      alignLinks(true);
-      back.hidden = !main.away && !(split && sides.some(s => s.lane.away));
-      if (dialog?.open) both.paint();
+      back.hidden = !main.away;
     }
 
     return {
-      id, latest, people,
+      get id() { return id; },
+      identify(value) { id = value; },
+      latest,
       show(next, sync) {
-        // The real room replaces the provisional one in draw(). Fill the
-        // new board in that frame so the first bubble never disappears.
-        // The list reads a live array. Paint with the invitation controls
-        // so a join arriving next frame cannot use the old footer's height.
-        const now = !state || sync || state.inviting || next.inviting;
+        // Fill the new board immediately when a provisional room gets its id.
+        const now = !state || sync;
+        if (state && next.peerAvatar !== state.peerAvatar) {
+          for (const face of board.querySelectorAll(".peer-face")) {
+            const replacement = avatar(next.peerAvatar ?? avatarFor(id));
+            replacement.classList.add("peer-face");
+            face.replaceWith(replacement);
+          }
+        }
         state = next;
         dirty = true;
         if (now) {
@@ -1036,17 +613,8 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
         } else schedule();
       },
       close() {
-        clearTimeout(tap);
-        if (dialog?.open) dialog.close();
-        if (main.rows.length) places.history = main.reading;
-        places.picked = picked;
+        if (main.rows.length) saved.set(id, main.reading);
         main.dispose();
-        for (const { lane, mine } of sides) {
-          if (lane.rows.length) places[mine ? "right" : "left"] = lane.reading;
-          lane.dispose();
-        }
-        both?.dispose();
-        saved.set(id, places);
         cancelAnimationFrame(frame);
         board.remove();
       },
@@ -1062,6 +630,9 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
     // Drop private text from the document when the start page takes its
     // place. Keep the reading positions for a return to the same chats.
     hide: clear,
+    // The first send can receive a room id while a finger is holding the
+    // invitation button. Keep its node and pointer capture on the same board.
+    identify(id) { if (room?.id === "new-chat") room.identify(id); },
     show(next, sync = false) {
       if (next.id !== room?.id) {
         clear();
@@ -1070,7 +641,6 @@ export function mountMessages({ root, lang, send, copy, unfold, words: w = chatW
       room.show(next, sync);
     },
     latest() { room?.latest(); },
-    people() { room?.people(); },
     clear() { clear(); saved.clear(); },
   };
 }

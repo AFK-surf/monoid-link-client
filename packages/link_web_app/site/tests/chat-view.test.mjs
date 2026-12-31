@@ -4,99 +4,56 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { myAI, theirAI, channel, chat } from "./chat-harness.mjs";
 
-test("a message keeps its side while sending, with failures still available in the transcript", async t => {
+test("sending, receipt, failure and retry stay in one transcript", async t => {
   const { mount, resume, emit, say, tap, type, enter, commands, run, read, frame } = await chat(t);
   await mount({ width: 1280 });
   await resume();
   await say("1", 0, true);
-  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), null);
+  assert(!await read('document.querySelector("#split")'));
   await type("Tuesday");
   await enter();
   const [[, request]] = await commands("SendMessage");
-  const side = async () => {
+  const outgoing = async () => {
     await frame();
-    return read(`[...document.querySelectorAll(".msg-right .msg-bubble")].map(b => {
+    return read(`[...document.querySelectorAll(".msg-mine .msg-bubble")].map(b => {
       const r = b.getBoundingClientRect();
       return [b.innerText, Math.round(r.x), Math.round(r.y)];
     })`);
   };
-  assert.deepEqual(await side(), []);
-  assert.equal(await read('document.querySelectorAll(".msg-center .msg-bubble").length'), 1);
-  assert.equal(await read('document.querySelector("#split").innerText'), "展开双方发言");
-  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), "false");
-  await tap("#split");
-  assert.equal(await read('document.querySelector("#split").innerText'), "收起双方发言");
-  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), "true");
-  const sending = await side();
+  const sending = await outgoing();
   assert.deepEqual(sending.map(r => r[0]), ["Tuesday"]);
-  assert.equal(await read('document.querySelectorAll(".msg-center .msg-bubble").length'), 0);
-  assert(await read('!!document.querySelector(".msg-center .msg-linked .msg-mark")'));
+  assert.equal(await read('document.querySelectorAll(".msg-center .msg-bubble").length'), 1);
+  assert(await read('!!document.querySelector(".msg-mine button.my-avatar")'));
   const at_ms = await read("String(Date.now())");
   const stamp = () => read('document.querySelector(".msg-center .msg-row:last-child time")?.textContent');
   assert(await stamp(), "reserve the time after a long break");
   await emit("UnsentMessages", [{ channel_id: "old", req_id: request, shown_body: "Tuesday", at_ms,
     state: { t: "Sending", a: [], text: "Sending" }, can_retry: false, can_discard: false }]);
-  assert.deepEqual(await side(), sending);
+  assert.deepEqual(await outgoing(), sending);
   const before = await stamp();
   assert(before);
-  await tap("#split");
-  assert.deepEqual(await side(), []);
-  assert.equal(await read('document.querySelector(".msg-center .msg-bubble").innerText'), "Tuesday");
-  await tap("#split");
-  assert.deepEqual(await side(), sending);
   await run(`
+    chat.receive({ t: "MessageAt", a: [${JSON.stringify(request)}, "old", "2"] });
     chat.receive({ t: "HydrateMessage", previous: -1, position: 1, a: [{
       channel_id: "old", seq: "2", row: "0", note: { t: "Said" }, author: "Lin",
       shown_body: "Tuesday", agent: false, mine: true, sent_at_ms: "${at_ms}",
     }] });
     chat.receive({ t: "MessageSendResult", a: [${JSON.stringify(request)}, "old", true, false, ""] });
   `);
-  assert.deepEqual(await side(), sending);
+  assert.deepEqual(await outgoing(), sending);
   assert.equal(await stamp(), before);
   await type("at noon");
   await enter();
   const [, next] = (await commands("SendMessage")).at(-1);
-  assert.deepEqual((await side()).map(r => r[0]), ["Tuesday", "at noon"]);
+  assert.deepEqual((await outgoing()).map(r => r[0]), ["Tuesday", "at noon"]);
   await emit("MessageSendResult", next, "old", false, false, "offline");
-  assert.deepEqual(await side(), sending);
+  assert.deepEqual((await outgoing()).map(r => r[0]), ["Tuesday", "at noon"]);
   assert.equal(await read('document.querySelector(".msg-center .msg-status").innerText'), "offline");
   await tap(".msg-center .msg-actions button:last-child");
-  assert.deepEqual((await side()).map(r => r[0]), ["Tuesday", "at noon"]);
+  assert.deepEqual((await outgoing()).map(r => r[0]), ["Tuesday", "at noon"]);
 });
 
-test("a pending remark keeps its label and opens in place while sending", async t => {
-  const { mount, resume, emit, say, tap, type, enter, commands, run, read, frame, speech } = await chat(t);
-  await mount();
-  await resume();
-  await emit("HydrateLink", myAI);
-  await say("1", 0, true);
-  await type("Tuesday");
-  await enter();
-  await tap("#split");
-  const [[channel_id, req_id, shown_body]] = await commands("SendMessage");
-  await frame();
-  const side = ".msg-right";
-  const mark = ".msg-center .msg-mark";
-  assert.match((await speech(side + " .msg-jump"))[0], /我.*Tuesday/);
-  const item = { channel_id, req_id, shown_body, at_ms: String(Date.now()),
-    state: { t: "Sending", a: [], text: "发送中" }, can_retry: false, can_discard: false };
-  await run('document.querySelector(".msg-right .msg-jump").focus()');
-  await emit("UnsentMessages", [item]);
-  assert(await read('document.activeElement.matches(".msg-right .msg-jump")'));
-  assert.equal((await speech(mark))[1], "发送中");
-  assert.equal((await speech(side + " .msg-jump"))[1], "发送中");
-  await run('document.querySelector(".msg-sending").getAnimations().forEach(a => a.finish())');
-  assert.match(await read('document.querySelector(".msg-mark").innerText'), /我[\s\S]*发送中/);
-  await tap(mark);
-  await frame();
-  assert.equal(await read('document.querySelector(".msg-center .msg-picked .msg-bubble").innerText'), shown_body);
-  await emit("UnsentMessages", [{ ...item, can_retry: true, can_discard: true, state: { t: "NotSent", text: "offline" } }]);
-  assert.equal(await read('document.querySelectorAll(".msg-right .msg-bubble").length'), 0);
-  assert.equal(await read('document.querySelector(".msg-center .msg-status").innerText'), "offline");
-  assert.deepEqual(await commands("SendMessage"), [[channel_id, req_id, shown_body]]);
-});
-
-test("the side follows only active sends through a pause, a resize and a delivery", async t => {
+test("the timeline keeps paused and active sends through a resize and a delivery", async t => {
   const { mount, resume, emit, say, tap, run, read, frame, cdp } = await chat(t);
   await mount();
   await resume();
@@ -104,24 +61,22 @@ test("the side follows only active sends through a pause, a resize and a deliver
   const a = { channel_id: "old", req_id: "a", shown_body: "Tuesday", at_ms: "600",
     state: { t: "Sending", a: [], text: "Sending" }, can_retry: false, can_discard: false };
   const b = { ...a, req_id: "b", shown_body: "at noon", at_ms: "700" };
-  const side = () => read('[...document.querySelectorAll(".msg-right .msg-words")].map(s => s.innerText)');
+  const outgoing = () => read('[...document.querySelectorAll(".msg-mine .msg-words")].map(s => s.innerText)');
   const resize = async width => {
     await cdp("Emulation.setDeviceMetricsOverride", { width, height: 820, mobile: false, deviceScaleFactor: 2 });
     await frame();
     await frame();
   };
   await emit("UnsentMessages", [a, b]);
-  assert.deepEqual(await side(), []);
+  assert.deepEqual(await outgoing(), ["Tuesday", "at noon"]);
   assert.equal(await read('document.querySelectorAll(".msg-center .msg-bubble").length'), 2);
-  await tap("#split");
-  assert.deepEqual(await side(), ["Tuesday", "at noon"]);
   await resize(960);
-  assert.deepEqual(await side(), []);
+  assert.deepEqual(await outgoing(), ["Tuesday", "at noon"]);
   assert.equal(await read('document.querySelectorAll(".msg-center .msg-bubble").length'), 2);
   await resize(1280);
-  assert.deepEqual(await side(), ["Tuesday", "at noon"]);
+  assert.deepEqual(await outgoing(), ["Tuesday", "at noon"]);
   await emit("UnsentMessages", [{ ...a, state: { t: "WaitsForNet", text: "offline" }, can_discard: true }, b]);
-  assert.deepEqual(await side(), ["at noon"]);
+  assert.deepEqual(await outgoing(), ["Tuesday", "at noon"]);
   assert.equal(await read('document.querySelector(".msg-center .msg-status").innerText'), "offline");
   await emit("UnsentMessages", [a, b]);
   await run(`
@@ -131,9 +86,9 @@ test("the side follows only active sends through a pause, a resize and a deliver
     }] });
     chat.receive({ t: "MessageSendResult", a: ["a", "old", true, false, ""] });
   `);
-  assert.deepEqual(await side(), ["Tuesday", "at noon"]);
+  assert.deepEqual(await outgoing(), ["Tuesday", "at noon"]);
   await emit("UnsentMessages", []);
-  assert.deepEqual(await side(), ["Tuesday"]);
+  assert.deepEqual(await outgoing(), ["Tuesday"]);
 });
 
 test("unfolding a phone keeps following wrapped replies until the reader scrolls up", async t => {
@@ -238,11 +193,15 @@ test("a keyboard can shrink and pan the visible area without resizing the page",
   for (let i = 3; i <= 18; i++) await say(String(i), i - 1, true);
   await frame();
   // Give the list only the frame in which the keyboard appears.
-  const gap = await read(`new Promise(resolve => requestAnimationFrame(() => {
+  const fits = await read(`new Promise(resolve => requestAnimationFrame(() => {
     fit(336, 100);
-    requestAnimationFrame(() => resolve(list.scrollHeight - list.clientHeight - list.scrollTop));
+    requestAnimationFrame(() => {
+      const box = list.getBoundingClientRect();
+      const reply = list.querySelector(".msg-last .msg-body").getBoundingClientRect();
+      resolve(reply.top >= box.top && reply.bottom <= box.bottom + 1);
+    });
   }))`);
-  assert(Math.abs(gap) <= 1, "the last reply must not disappear for a frame");
+  assert(fits, "the last reply must not disappear for a frame");
   await run("fit(innerHeight)");
   // Even a scroll whose event is still pending takes precedence.
   const top = await read(`new Promise(resolve => requestAnimationFrame(() => {
@@ -432,11 +391,11 @@ test("live arrivals follow the bottom through editor and viewport changes until 
     await run("appendRow(82)");
     await atEnd("reply after the animation finishes");
     await tap("#invite");
-    assert(await visible(mobile ? "#chat-note" : "#ai-actions.invited"));
+    assert.equal(await read('document.querySelector("#invite").innerText'), "已复制");
     await atEnd("invitation feedback appears");
     await run("gives = () => {}");
     await tap("#invite");
-    assert(!await visible(mobile ? "#chat-note" : "#ai-actions.invited"));
+    assert.notEqual(await read('document.querySelector("#invite").innerText'), "已复制");
     await atEnd("invitation feedback leaves");
     await emit("Gives", "old", "LinkOf", "old", "new link", "20000");
     await run("appendRow(83, true)");
@@ -506,7 +465,7 @@ test("the chat list previews AI tables without changing the message", async t =>
   await mount({ width: 390 });
   await resume();
   await tap("#history");
-  const row = () => read('[...document.querySelectorAll("#rooms span, #rooms small")].map(n => n.textContent)');
+  const row = () => read('[...document.querySelectorAll("#rooms span:not(.room-avatar), #rooms small")].map(n => n.textContent)');
   assert.deepEqual(await row(), ["Maya", ""]);
   await emit("RoomTask", "old", "October");
   assert.deepEqual(await row(), ["Maya", "October"]);
@@ -556,39 +515,20 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
   const { back, read, frame, tap, commands, visible, run, emit, event, say, mount, resume, newDraft, cdp } = await chat(t);
 
   for (const width of [390, 999]) {
-    await t.test("pick one of two identical remarks by sequence at " + width, async () => {
+    await t.test("two identical human messages keep distinct sequences at " + width, async () => {
       await mount({ width });
       await resume();
-      await say("9007199254740993", 0);
-      assert(!await visible("#split"));
-      await say("9007199254740994", 1, true);
-      await say("9007199254740995", 2);
-      const remarks = async () => {
-        if (width === 999) return tap("#split");
-        assert.deepEqual(await read(`[...document.querySelectorAll(".chat-actions:last-child button")]
-          .filter(b => b.offsetWidth).map(b => b.id)`), ["more"]);
-        await tap("#more");
-        const first = "#dialog-body button:first-child";
-        assert.equal(await read(`document.querySelector("${first}").textContent`), "查看双方发言");
-        await tap(first);
-        assert(!await visible("#chat-dialog"));
-      };
-      await remarks();
-      const sheet = "#messages dialog[open]";
+      const seqs = ["9007199254740993", "9007199254740994", "9007199254740995"];
+      await say(seqs[0], 0);
+      await say(seqs[1], 1, true);
+      await say(seqs[2], 2);
       await emit("ChatHere", "old", ["peer"], []);
-      assert.deepEqual(await read(`(() => {
-        const box = document.querySelector('${sheet}').getBoundingClientRect();
-        return [box.width, box.height];
-      })()`), width === 390 ? [390, 422] : [360, 264]);
-      await tap(sheet + ' [data-seq="9007199254740995"] button');
-      assert(!await visible(sheet));
-      assert(await visible('.msg-center [data-seq="9007199254740995"].msg-picked'));
+      assert.deepEqual(await rowsIn(read), seqs);
+      assert.deepEqual(await read('[...document.querySelectorAll(".msg-words")].map(el => el.textContent)'), ["same", "same"]);
       if (width === 390) {
-        await remarks();
-        assert.equal(await read("history.state.mlChat"), 2);
+        await tap("#more");
         await back();
-        assert(!await visible(sheet));
-        assert(!await visible("#chat-list"));
+        assert(!await visible("#chat-dialog"));
         assert.equal(await read("history.state.mlChat"), 1);
         await back();
         assert(await visible("#chat-list"));
@@ -597,7 +537,7 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
     });
   }
 
-  await t.test("folding keeps each run's final reply and finding a remark opens the conversation", async () => {
+  await t.test("folding keeps each run's final reply and expanding restores the conversation", async () => {
     const seqs = () => read('[...document.querySelectorAll(".msg-center [data-seq]")].map(n => n.dataset.seq)');
     for (const width of [390, 1280]) {
       await mount({ width });
@@ -624,15 +564,7 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
       assert.deepEqual(await seqs(), ["1", "2", "4", "5", "7"]);
       await tap("#more");
       assert.equal(await read("document.querySelector('#fold-ai').textContent"), "展开 AI 过程");
-      if (width === 390) {
-        await tap("#dialog-body button:first-child");
-        await tap('#messages dialog[open] [data-seq="5"] button');
-      } else {
-        await tap("#dialog-close");
-        await tap("#split");
-        await tap('.msg-left [data-seq="5"] button');
-      }
-      assert(await visible('.msg-center [data-seq="5"].msg-picked'));
+      await tap("#fold-ai");
       assert.deepEqual(await seqs(), ["1", "2", "3", "4", "5", "6", "7"]);
     }
   });
@@ -662,7 +594,9 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
     await emit("HydrateChannel", { ...channel("old", "peer"), may_remove: false,
       can_send: false, over: { t: "Over" } });
     await say("1", 0, true);
-    assert(!await visible("#more"));
+    await tap("#more");
+    assert(!await visible("#fold-ai"));
+    await tap("#dialog-close");
     await say("2", 1, true);
     await tap("#more");
     assert(await visible("#fold-ai"));
@@ -806,7 +740,7 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
     await tap("#history");
     const [left, top, w, h] = await rect(row);
     const [dx, dy, dw, dh] = await rect(row + " .activity");
-    assert.deepEqual([dx, dw, dh], [left + w - 17, 7, 7]);
+    assert.deepEqual([dx, dw, dh], [left + w - 19, 7, 7]);
     assert(Math.abs(dy + dh / 2 - top - h / 2) < .02);
     assert(!await visible("#rooms [aria-current] .activity"));
     await tap(row);
@@ -858,7 +792,7 @@ test("a short phone at double text size keeps the first message and the editor i
 });
 
 test("native chat: editor layout", { timeout: 60000 }, async t => {
-  const { read, frame, tap, key, type, cdp, commands, known, firstMessage, emit, say, mount, run, enter, deliverFirst } = await chat(t);
+  const { read, frame, tap, key, type, cdp, commands, localAI, firstMessage, emit, say, mount, run, enter, deliverFirst } = await chat(t);
 
   // Record the rendered surface, native text line and hit areas on each frame.
   async function track(act, duration = 0) {
@@ -871,7 +805,7 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
         const { top, bottom, width, height } = field.getBoundingClientRect();
         const line = box("#ime").top + parseFloat(getComputedStyle(editor).paddingTop);
         const first = box(".msg-center .msg-words");
-        samples.push({ bottom, width, height, inset: line - top, radius: getComputedStyle(field.firstElementChild, "::before").borderRadius,
+        samples.push({ bottom, width, height, inset: line - top, radius: getComputedStyle(field).borderRadius,
           x: first.left, y: first.top, pane: box("#messages").height,
           ai: box("#copy-ai").height, invite: box("#invite").height });
       };
@@ -904,13 +838,13 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
         checks.push({
           text: get(".msg-center .msg-words")?.textContent,
           arrow: !!get(".msg-center > .msg-icon")?.offsetHeight,
-          stacked: !!(get("#chat-note").offsetHeight && get("#chat-help").offsetHeight),
+          stacked: !!(get("#chat-note").offsetHeight && get("#notice").offsetHeight),
           clipped: first?.bottom > get("#messages").getBoundingClientRect().bottom + 1,
         });
       };
       checkFirst();
       window.watcher = new MutationObserver(checkFirst);
-      watcher.observe(document.getElementById("messages"), {childList: true});
+      watcher.observe(document.getElementById("messages"), {childList: true, subtree: true, attributeFilter: ["data-seq"]});
       watcher.observe(document.getElementById("chat-note"), {attributes: true});
     `);
     const [[, request]] = await commands("StartChatLinkOnly");
@@ -920,7 +854,7 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
     const records = await read("(checkFirst(), watcher.disconnect(), checks)");
     assert(records.length >= 4);
     assert.deepEqual(records.filter(r => r.text !== "first" || r.arrow || r.stacked || r.clipped), []);
-    assert(await read('document.getElementById("chat-note").offsetHeight > 0'));
+    assert.equal(await read('document.getElementById("invite").textContent'), "已复制");
   });
 
   await t.test("the first sentence sits just above the next step and stays put as the other person joins", async () => {
@@ -930,7 +864,7 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
       await frame();
       const gap = await read(`(() => {
         const box = s => document.querySelector(s).getBoundingClientRect();
-        return box("#chat-help").top - box(".msg-center .msg-bubble").bottom;
+        return box("#setup").top - box(".msg-center .msg-bubble").bottom;
       })()`);
       assert(gap >= 12 && gap <= 64, `${width} leaves ${gap}px after the first sentence`);
       const top = () => read('document.querySelector(".msg-center .msg-words").getBoundingClientRect().top');
@@ -947,13 +881,8 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
         await say("2", 1, true);
         await frame();
         assert.equal(await read('document.querySelectorAll(".msg-left, .msg-right, .msg-mark").length'), 0);
-        await tap("#split");
-        await frame();
-        const distance = await read(`(() => {
-          const top = s => document.querySelector(s).getBoundingClientRect().top;
-          return Math.abs(top(".msg-center .msg-linked .msg-mark svg") - top(".msg-right .msg-bubble"));
-        })()`);
-        assert(distance < 64, `${width} leaves the marker ${distance}px from its message`);
+        assert(!await read('document.querySelector("#setup").offsetHeight'));
+        assert.equal(await top(), first);
       }
     }
   });
@@ -976,32 +905,23 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
           }] });
         });
       `);
-      const first = frames[0].y;
-      if (width === 390) {
-        const gap = `(() => {
-          const box = s => document.querySelector(".msg-center " + s).getBoundingClientRect();
-          return box(".msg-scroll").bottom - box(".msg-last").bottom;
-        })()`;
-        assert(await read('!!document.querySelector(".msg-center .msg-last.msg-note")'));
-        const below = await read(gap);
-        assert(Math.abs(below) <= 1, `leaves ${below}px below the notice`);
-        assert(frames.filter((r, i) => i && r.y !== frames[i - 1].y).length <= 1, "the first line jumps and comes back");
-        // A keyboard can briefly leave less room than the two rows need.
-        const resize = async height => {
-          await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 1 });
-          await frame();
-          assert(Math.abs(await read(gap)) <= 1, `last row displaced at height ${height}`);
-        };
-        await resize(276);
-        await resize(844);
-        // A reply can arrive while the keyboard still takes half the screen.
-        await resize(448);
-        await say("2", 2);
-        await run(`addEventListener("resize", () => { window.onGrowth = ${gap}; }, { once: true })`);
-        await resize(844);
-        assert(Math.abs(await read("window.onGrowth")) <= 1, "the reply jumps after the keyboard closes");
-        assert.equal(await read('document.querySelector(".msg-center .msg-last .msg-words").textContent'), "same");
-      } else assert(frames.every(r => r.y === first), "the first line moves on desktop");
+      assert(await read('!!document.querySelector(".msg-center .msg-last.msg-note")'));
+      assert(frames.every(r => r.y === frames[0].y), "the change keeps the first message still");
+      assert.equal(await read('document.querySelector("#step-link").offsetHeight'), 0);
+      await say("2", 2);
+      for (const height of [276, 844, 448, 844]) {
+        await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: width < 768, deviceScaleFactor: 1 });
+        await frame();
+        await frame();
+        assert(await read(`(() => {
+          const view = document.querySelector(".msg-scroll");
+          const last = document.querySelector(".msg-last").getBoundingClientRect();
+          const step = document.querySelector("#setup").getBoundingClientRect();
+          const pane = view.getBoundingClientRect();
+          return last.top >= pane.top - 1 && last.bottom <= pane.bottom + 1 && last.bottom <= step.top + 1 &&
+            (last.height + step.height > pane.height || Math.abs(view.scrollHeight - view.clientHeight - view.scrollTop) < 2);
+        })()`), "the last row stays above the remaining step");
+      }
     }
   });
 
@@ -1011,22 +931,20 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
       const positions = () => read(`(() => {
         const box = s => document.querySelector(s).getBoundingClientRect();
         return [box(".msg-center .msg-words").top, box("#messages").height,
-          box("#copy-ai").top, box("#copy-ai").height, box("#compose").top - box("#ai-actions").top];
+          box("#copy-ai").height, box("#compose").top];
       })()`);
       const initial = await positions();
-      const samples = await track("document.querySelector('#copy-ai').click()", 300);
-      await known("old");
-      assert(samples.every(r => r.y === initial[0] && r.pane === initial[1] && r.ai === 36), lang);
-      assert.deepEqual(await positions(), initial);
-      await tap("#copy-ai");
-      assert.deepEqual(await positions(), initial);
+      for (let i = 0; i < 2; i++) {
+        await localAI();
+        await frame();
+        assert.deepEqual(await positions(), initial, lang);
+      }
       assert.deepEqual(await read("copied"), ["instructions", "instructions"]);
       assert.deepEqual(await commands("WordsFor"), [["old"], ["old"]]);
-      assert.deepEqual(initial.slice(-2), [36, 84]);
     }
   });
 
-  await t.test("copying keeps the first message still and joining grows the editor upwards", async () => {
+  await t.test("copying and finishing both steps preserve the editor, selection and first line", async () => {
     await firstMessage(1280);
     await type("draft");
     await key("ArrowLeft", 37, 8);
@@ -1034,63 +952,36 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
     const before = await selection();
     assert.deepEqual(before, [true, "draft", 4, 5]);
     await tap("#invite");
-    const copy = await track("0", 900);
     assert.deepEqual(await read("[copied, activeCopy]"), [["link"], true]);
-    assert.equal(await read("document.querySelector('#ai-hint').innerText"), "邀请链接已复制，发给对方");
-    assert.equal(await read("document.querySelector('#copy-ai span').innerText"), "叫上我的 AI");
-    assert(copy.every(r => r.height === 40 && r.invite === 36 && r.ai === 36));
-    assert(copy.every(r => r.x === copy[0].x && r.y === copy[0].y && r.pane === copy[0].pane));
-    assert.deepEqual(await selection(), before);
-    const frames = await join();
-    assert.equal(await read("editor.placeholder"), "发消息");
-    // A capsule at one line. With sides to ease into, its corners are a quarter longer.
-    const shaped = r => r.radius === (r.height < 60 ? "20px" : "25px");
-    assert(frames.every(r => r.bottom === 792 && shaped(r) && r.inset === 10));
-    assert(frames.every((r, i) => !i || r.height >= frames[i - 1].height));
-    assert(frames.some(r => r.height > 40 && r.height < 74));
-    assert.deepEqual([frames.at(-1).height, frames.at(-1).width], [74, 620]);
-    assert.deepEqual(await selection(), before);
-    const close = await track({ t: "HydrateLink", a: [{ channel_id: "old", link_id: "L", owner_is_me: true,
-      state: "Connected", agent_label: "Codex" }] });
-    assert(close.every(r => r.bottom === 792 && shaped(r) && r.inset === 10));
-    assert(close.every((r, i) => !i || r.height <= close[i - 1].height));
-    assert(close.some(r => r.height > 40 && r.height < 74));
-    assert.equal(close.at(-1).height, 40);
+    assert.equal(await read("document.querySelector('#invite').innerText"), "已复制");
+    assert.equal(await read("document.querySelector('#copy-ai').innerText"), "拉入 AI");
+    const frames = [...await track("0"), ...await join(), ...await track({ t: "HydrateLink", a: [myAI] })];
+    assert.equal(await read("editor.placeholder"), "发消息…");
+    assert(frames.every(r => r.height === 50 && r.width === 640 && r.radius === "25px"));
+    assert(frames.every(r => r.x === frames[0].x && r.y === frames[0].y && r.pane === frames[0].pane));
     assert.deepEqual(await selection(), before);
     await type("!");
     assert.equal(await read("editor.value"), "draf!");
     assert.equal((await commands("SendMessage")).length, 1);
   });
 
-  await t.test("the field stays under the button that lies in it", async () => {
-    for (const width of [768, 1280]) {
-      await firstMessage(width);
-      await join();
-      const inside = await read(`(() => {
-        const [a, b] = ["#copy-ai", "#compose"].map(s => document.querySelector(s).getBoundingClientRect());
-        return a.top > b.top && a.bottom < b.bottom && a.left > b.left && a.right < b.right;
-      })()`);
-      assert(inside, `at ${width} the button is elsewhere`);
-      await tap("#copy-ai");
-      assert.deepEqual(await read("copied"), ["instructions"]);
-    }
-  });
-
   await t.test("reduced motion, the six-line draft and the phone keep their own sizes", async () => {
     await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     await firstMessage(1280);
     const frames = await join();
-    assert(frames.slice(1).every(r => r.height === 74 && r.width === 620));
+    assert(frames.every(r => r.height === 50 && r.width === 640));
     await type("one\ntwo\nthree\nfour\nfive\nsix\nseven");
-    assert.deepEqual(await read("[document.querySelector('#compose').getBoundingClientRect().height, " +
-      "getComputedStyle(document.querySelector('#compose > span'), '::before').borderRadius]"), [174, "25px"]);
+    assert.deepEqual(await read("[document.querySelector('#compose').offsetHeight, editor.offsetHeight]"), [170, 156]);
     await firstMessage(1000);
     await cdp("Emulation.setDeviceMetricsOverride", { width: 1000, height: 540, mobile: false, deviceScaleFactor: 1 });
     await frame();
     const short = await join();
-    assert(short.every(r => r.bottom === 536 && r.x === short[0].x && r.y === short[0].y));
+    assert(short.every(r => r.bottom <= 540 && r.x === short[0].x && r.y === short[0].y));
     await firstMessage(390);
-    assert((await join()).every(r => r.height === 48 && r.width === 358 && r.radius === "24px"));
+    assert((await join()).every(r => r.height === 44 && r.width === 366));
+    assert.deepEqual(await read(`[getComputedStyle(editor).backgroundColor, getComputedStyle(editor).borderWidth,
+      getComputedStyle(editor).boxShadow, document.getElementById("send").offsetHeight]`),
+      ["rgb(242, 243, 245)", "0px", "none", 44]);
   });
 });
 
@@ -1164,14 +1055,9 @@ test("a request goes on as its message in one row, whatever the order and the fr
       new MutationObserver(() => counts.push(document.querySelectorAll(".msg-center .msg-mine").length))
         .observe(document.querySelector("#messages"), { childList: true, subtree: true, attributeFilter: ["data-seq"] })`);
     let n = 1;
-    let split = false;
     const press = async () => {
       await type("Tuesday");
       await enter();
-      if (width === 1280 && !split) {
-        await tap("#split");
-        split = true;
-      }
       await run("counts.length = 0");
       const [, id] = (await commands("SendMessage")).at(-1);
       const seq = String(++n);
@@ -1188,7 +1074,7 @@ test("a request goes on as its message in one row, whatever the order and the fr
     const settled = async label => {
       const all = Array.from({ length: n }, (_, i) => String(i + 1));
       assert.deepEqual(await rowsIn(read), all, label);
-      if (width === 1280) assert.deepEqual(await rowsIn(read, ".msg-right"), all.slice(1), label);
+      assert.equal(await read('document.querySelectorAll(".msg-human.msg-mine").length'), n - 1, label);
       assert.equal(await read('document.querySelectorAll(".msg-center .msg-new").length'), 0, label);
       return read("[Math.min(...counts), Math.max(...counts)]");
     };
@@ -1219,41 +1105,30 @@ test("a request goes on as its message in one row, whatever the order and the fr
       requestAnimationFrame(() => { for (const e of ${JSON.stringify([words, gone, sent])}) chat.receive(e); })`);
     await frame();
     assert.deepEqual(await settled(width + " between a draw and its paint"), [n - 1, n - 1]);
-    if (width === 390) {
-      await tap("#more");
-      await tap("#dialog-body button:first-child");
-    }
-    await tap((width === 390 ? "#messages dialog[open]" : ".msg-right") + ` [data-seq="${n}"] button`);
-    assert(await visible(`.msg-center [data-seq="${n}"].msg-picked`), width + " can still be found from the side");
+    assert(await visible(`.msg-center [data-seq="${n}"] .msg-bubble`));
   }
 });
 
-test("a remark stays open and follows its author through delivery and a correction", async t => {
-  const { mount, resume, emit, event, say, tap, type, enter, commands, visible, speech } = await chat(t);
+test("a human message follows its author through delivery and a correction", async t => {
+  const { mount, resume, emit, event, say, frame, type, enter, commands, visible, speech } = await chat(t);
   await mount();
   await resume();
   await emit("HydrateLink", myAI);
   await say("1", 0, true);
   await type("Tuesday");
   await enter();
-  await tap("#split");
   const [[, id, shown_body]] = await commands("SendMessage");
-  const open = ".msg-center .msg-picked";
-  await tap(".msg-center .msg-mark");
+  await frame();
+  const open = ".msg-center .msg-human";
   assert(await visible(open));
   await emit("MessageAt", id, "old", "2");
   assert(await visible(open));
   for (const [author, previous] of [["Lin", -1], ["Lin Q", 1]]) {
     await event({ ...mine("2", 1, { author, shown_body }), previous });
     assert(await visible(open + '[data-seq="2"]'), author);
-    const [label, description] = await speech('.msg-right [data-seq="2"] .msg-jump');
-    assert(label.includes(author) && label.includes(shown_body), label);
-    assert.equal(description, undefined, "nothing is being sent any more");
+    assert.deepEqual(await speech(open, "group"), [author, undefined]);
+    assert(!await visible(open + " .msg-sending"));
   }
-  await tap(open + " .msg-jump");
-  assert(!await visible(open));
-  await tap('.msg-right [data-seq="2"] .msg-jump');
-  assert(await visible(open + '[data-seq="2"]'));
 });
 
 test("a receipt goes with its chats, and an ended chat does not call a sent message unsent", async t => {
@@ -1308,27 +1183,6 @@ test("an outgoing message keeps the spacing of the same speaker on a phone", asy
   assert.deepEqual([before, placed], [after, after]);
 });
 
-test("a receipt takes sending off the side without losing keyboard focus", async t => {
-  const { mount, resume, emit, say, tap, event, type, enter, commands, read, run, speech, frame } = await chat(t);
-  await mount();
-  await resume();
-  await emit("HydrateProfile", "", "Lin");
-  await say("1", 0, true);
-  await type("Tuesday");
-  await enter();
-  await tap("#split");
-  await frame();
-  const [[, id]] = await commands("SendMessage");
-  const side = ".msg-right .msg-jump";
-  await run('document.querySelector(".msg-right .msg-jump").focus()');
-  assert.equal((await speech(side))[1], "发送中");
-  await emit("MessageAt", id, "old", "2");
-  assert.equal((await speech(side))[1], undefined, "already sent, even if its message is late");
-  await event(mine("2", 1));
-  assert(await read('document.activeElement.matches(\'.msg-right [data-seq="2"] .msg-jump\')'));
-  assert.equal((await speech(side))[1], undefined);
-});
-
 test("a late receipt leaves a selection in the message that arrived first", async t => {
   const { mount, resume, emit, event, say, tap, type, enter, commands, read, run } = await chat(t);
   for (const width of [390, 1280]) {
@@ -1341,10 +1195,6 @@ test("a late receipt leaves a selection in the message that arrived first", asyn
     const [[, id]] = await commands("SendMessage");
     await event(mine("2", 1));
     const at = '.msg-center [data-seq="2"]';
-    if (width === 1280) {
-      await tap("#split");
-      await tap(at + " .msg-mark");
-    }
     await run(`{
       const words = document.querySelector('${at} .msg-words');
       getSelection().selectAllChildren(words);
@@ -1356,26 +1206,24 @@ test("a late receipt leaves a selection in the message that arrived first", asyn
   }
 });
 
-test("a receipt before the words keeps a selection and the focused marker", async t => {
+test("a receipt before the words keeps a selection and the focused avatar", async t => {
   const { mount, resume, emit, event, say, tap, type, enter, commands, read, run, frame } = await chat(t);
-  for (const [width, marker] of [[390, false], [1280, true], [1280, false]]) {
+  for (const [width, focusAvatar] of [[390, false], [1280, true], [1280, false]]) {
     await mount({ width });
     await resume();
     await emit("HydrateProfile", "", "Lin");
     await say("1", 0, true);
     await type("Tuesday");
     await enter();
-    if (width === 1280) await tap("#split");
     await frame();
     const [[, id]] = await commands("SendMessage");
     const at = ".msg-center .msg-mine";
-    if (marker) await run('document.querySelector(".msg-center .msg-mark").focus()');
+    if (focusAvatar) await run('document.querySelector(".msg-center .my-avatar").focus()');
     else {
-      if (width === 1280) await tap(at + " .msg-mark");
       await run(`getSelection().selectAllChildren(document.querySelector('${at} .msg-words'))`);
     }
     const check = async step => {
-      if (marker) assert(await read('document.activeElement.matches(".msg-center .msg-mark")'), step);
+      if (focusAvatar) assert(await read('document.activeElement.matches(".msg-center .my-avatar")'), step);
       else assert.equal(await read("String(getSelection())"), "Tuesday", width + " " + step);
     };
     await check("before the receipt");
@@ -1441,7 +1289,7 @@ test("a fast send leaves the bubble in place while the sending hint is hidden", 
   }
 });
 
-test("a named person keeps the same speaker in the middle and on the right", async t => {
+test("a named person keeps the same speaker in the chat and a name in history", async t => {
   const { mount, resume, emit, event, say, read, speech, tap, visible } = await chat(t);
   for (const [lang, me, start] of [
     ["zh", "我", "新聊天"], ["zh-TW", "我", "新聊天"], ["en", "Me", "New chat"],
@@ -1452,17 +1300,12 @@ test("a named person keeps the same speaker in the middle and on the right", asy
     await emit("HydrateProfile", "", "Lin");
     await say("1", 0, true);
     await event(mine("2", 1, { author: me }));
-    await tap("#split");
-    const labels = () => read(`[".msg-center .msg-mark span", ".msg-right .msg-title", "#new-chat"]
-      .map(s => document.querySelector(s).innerText)`);
-    assert.deepEqual(await labels(), [me, me, start], lang);
-    assert.deepEqual(await speech(".msg-right .msg-title", "heading"), [me, undefined]);
-    assert.deepEqual(await speech("#new-chat"), [start, undefined]);
+    const label = () => speech(".msg-human.msg-mine", "group");
+    assert.deepEqual(await label(), [me, undefined], lang);
     await emit("HydrateProfile", "", "Lin Q");
-    assert.deepEqual(await labels(), [me, me, start]);
-    await tap("#new-chat");
-    assert(!await visible("#new-chat"));
+    assert.deepEqual(await label(), [me, undefined]);
     await tap("#history");
+    assert.deepEqual(await speech("#list-new"), [start, undefined]);
     assert.equal(await read('document.querySelector("#profile bdi").innerText'), "Lin Q");
   }
 });
@@ -1478,18 +1321,15 @@ test("long names leave both actions on the bar with a centered heading at large 
     const check = async selector => {
       const result = await read(`(() => {
         const heading = document.querySelector("${selector}").getBoundingClientRect();
-        const button = document.querySelector("#new-chat");
+        const button = document.querySelector("#app-me");
         const reachable = el => {
           const r = el.getBoundingClientRect();
           return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
         };
-        const word = new Range();
-        word.setStart(button.firstChild, "新しい".length);
-        word.setEnd(button.firstChild, button.textContent.length);
         return [
           Math.abs(heading.x + heading.width / 2 - innerWidth / 2) < 1,
-          [button, ...document.querySelectorAll("#brand, #history, #more")].every(reachable),
-          word.getClientRects().length,
+          [button, ...document.querySelectorAll("#history, #more")].every(reachable),
+          document.querySelector("#chat-title bdi").getClientRects().length,
         ];
       })()`);
       assert.deepEqual(result, [true, true, 1], selector + " at " + width);
@@ -1498,35 +1338,11 @@ test("long names leave both actions on the bar with a centered heading at large 
     await emit("HydrateLink", { ...myAI, label: "私の AI" });
     await emit("HydrateLink", { ...theirAI, owner, label: owner + "さんの AI" });
     await say("2", 1, true);
-    await check("#chat-agents");
+    await check("#chat-title");
   }
 });
 
-test("short names stay whole on both sides of the line in a narrow desktop chat", async t => {
-  const { mount, run, resume, emit, say, read } = await chat(t);
-  for (const [lang, peer, mine] of [
-    ["zh", "Maya 的 AI", "我的 AI"], ["zh-TW", "Maya 的 AI", "我的 AI"],
-    ["en", "Maya's AI", "My AI"], ["ja", "Mayaさんの AI", "私の AI"], ["ko", "Maya님의 AI", "내 AI"],
-  ]) {
-    await mount({ width: 1000, lang, home: true });
-    await run("document.documentElement.lang = " + JSON.stringify(lang));
-    await resume({ ...channel("old", "peer"), peer_display_name: "Maya" });
-    await emit("HydrateLink", { ...myAI, label: mine });
-    await emit("HydrateLink", { ...theirAI, owner: "Maya", label: peer });
-    await say("1", 0);
-    await say("2", 1, true);
-    assert(await read(`(() => {
-      const pair = document.querySelector("#chat-agents");
-      const [left, right] = pair.querySelectorAll(".agent-name");
-      const name = left.querySelector("span");
-      const gap = right.getBoundingClientRect().left - left.getBoundingClientRect().right;
-      return name.textContent === "Maya" && name.clientWidth >= name.scrollWidth &&
-        left.clientWidth >= left.scrollWidth && gap >= parseFloat(getComputedStyle(pair, "::before").width);
-    })()`), lang);
-  }
-});
-
-test("desktop chats open centered in one column and keep reading position when toggling sides", async t => {
+test("desktop chats open centered in one column and keep reading position when opening a profile", async t => {
   const { mount, resume, emit, run, read, tap, frame, speech, visible } = await chat(t);
   await mount({ width: 1280 });
   await resume();
@@ -1549,8 +1365,7 @@ test("desktop chats open centered in one column and keep reading position when t
   })()`);
   await frame();
 
-  assert.equal(await read('document.querySelector("#split").innerText'), "展开双方发言");
-  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), "false");
+  assert(!await visible("#split, #chat-agents, #show-people"));
   assert(await visible("#chat-title"));
   assert.deepEqual(await speech("#chat-title", "heading"), ["Maya", "在线"]);
   assert.equal(await read('document.querySelectorAll(".msg-left, .msg-right, .msg-mark").length'), 0);
@@ -1571,27 +1386,12 @@ test("desktop chats open centered in one column and keep reading position when t
   const before = await anchor();
   assert(before && Number(before[0]) > 1 && Number(before[0]) < 40, String(before));
 
-  await tap("#split");
-  assert.equal(await read('document.querySelector("#split").innerText'), "收起双方发言");
-  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), "true");
-  assert(!await visible("#chat-title"));
-  assert(await visible(".msg-left .msg-human"));
-  assert(await visible(".msg-right .msg-human"));
-  assert(await read('document.querySelectorAll(".msg-center .msg-mark").length > 0'));
-  assert(await read('document.querySelectorAll(".msg-center .msg-bubble").length === 0'));
-
-  await tap("#split");
-  assert.equal(await read('document.querySelector("#split").innerText'), "展开双方发言");
-  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), "false");
-  assert(await visible("#chat-title"));
-  assert.deepEqual(await speech("#chat-title", "heading"), ["Maya", "在线"]);
-  assert(!await visible(".msg-left"));
-  assert(!await visible(".msg-right"));
-  assert.equal(await read('document.querySelectorAll(".msg-mark").length'), 0);
-  assert(await read('document.querySelectorAll(".msg-center .msg-bubble").length > 0'));
-  assert.equal(await read('document.querySelectorAll(".msg-center .msg-human:not(:has(.msg-bubble))").length'), 0);
-  const after = await anchor();
-  assert(after, "reading anchor remains visible");
-  assert.equal(after[0], before[0], "same message stays at the top of the viewport");
-  assert(Math.abs(after[1] - before[1]) <= 1, `offset drifted from ${before[1]} to ${after[1]}`);
+  await tap("#app-me");
+  assert(await visible(".avatar-grid"));
+  await tap(".avatar-grid button:last-child");
+  await tap("#dialog-close");
+  await frame();
+  assert.deepEqual(await anchor(), before);
+  assert.equal(await read('document.querySelector(".msg-window").offsetWidth'), 688);
+  assert.equal(await read('document.querySelectorAll("#messages .msg-scroll").length'), 1);
 });

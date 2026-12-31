@@ -2,14 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { canFold, named, placeMessage, putMessage, room, roomName, updateUnsent } from "./rooms.mjs";
 
+const visible = r => r.messages.filter(m => m.visible !== false);
+const humans = r => visible(r).filter(m => !m.agent && m.note.t === "Said");
 const words = { peer: "Peer", newChat: "New chat" };
 const line = (seq, shown_body, changes) => ({
   seq: String(seq), row: "0", note: { t: "Said" }, shown_body, ...changes,
 });
 
 test("new rooms start in the centered single-column layout", () => {
-  assert.equal(room().sides, false);
-  assert.equal(room("chat").sides, false);
+  assert(!("sides" in room()));
+  assert(!("sides" in room("chat")));
 });
 
 test("Chinese words stand a space off a Latin name, and off nothing else", () => {
@@ -80,12 +82,12 @@ test("suppressed rows keep their positions but never name or count towards a cha
   put(line(3, "Silent", { agent: true, visible: false }));
   assert.equal(r.messages.length, 3);
   assert.equal(roomName(r, words), words.peer);
-  assert.deepEqual([r.visibleCount, r.agents, r.humans, r.lastVisible, r.revision], [0, 0, 0, null, 0]);
+  assert.deepEqual([visible(r).length, r.agents, humans(r).length, r.lastVisible, r.revision], [0, 0, 0, null, 0]);
   put(line(2, "First"), -1, 2);
   put(line(3, "Reply", { agent: true, visible: true }), 3, 3);
   put({ ...join, seq: "3", visible: true }, 0, 3);
   assert.deepEqual(r.messages.map(m => m.shown_body), ["Hidden", "First", "Reply", "Joined"]);
-  assert.deepEqual([r.visibleCount, r.agents, r.humans, r.revision], [3, 1, 1, 3]);
+  assert.deepEqual([visible(r).length, r.agents, humans(r).length, r.revision], [3, 1, 1, 3]);
   assert.equal(r.lastVisible, r.messages[3]);
   assert.equal(roomName(r, words), "First");
   put(join, 3, 0);
@@ -93,7 +95,7 @@ test("suppressed rows keep their positions but never name or count towards a cha
   assert.equal(r.lastVisible, r.messages[3]);
   assert.equal(roomName(r, words), "Reply");
   put(line(3, "Silent", { agent: true, visible: false }), 3, 3);
-  assert.deepEqual([r.visibleCount, r.agents, r.humans, r.lastVisible], [0, 0, 0, null]);
+  assert.deepEqual([visible(r).length, r.agents, humans(r).length, r.lastVisible], [0, 0, 0, null]);
   r.unsent.push({ shown_body: "Pending" });
   assert.equal(roomName(r, words), "Pending");
 });
@@ -116,13 +118,13 @@ test("a corrected unread count precedes a hidden tail and can split around an in
   putMessage(r, unread(1, 1), -1, 0);
   putMessage(r, unread(3, 0), -1, 1);
   putMessage(r, unread(1, 2), 0, 0);
-  assert.equal(r.visibleCount, 1);
+  assert.equal(visible(r).length, 1);
   assert.equal(r.lastVisible.shown_body, "2");
   putMessage(r, line(2, "Middle"), -1, 1);
   putMessage(r, unread(1, 1), 0, 0);
   putMessage(r, unread(3, 1), 2, 2);
   assert.deepEqual(r.messages.map(m => m.seq), ["1", "2", "3"]);
-  assert.deepEqual([r.visibleCount, r.humans, r.agents], [3, 1, 0]);
+  assert.deepEqual([visible(r).length, humans(r).length, r.agents], [3, 1, 0]);
   assert.equal(r.lastVisible, r.messages[2]);
   assert.equal(roomName(r, words), "Middle");
 });

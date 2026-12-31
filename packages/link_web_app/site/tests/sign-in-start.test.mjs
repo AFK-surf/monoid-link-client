@@ -40,6 +40,10 @@ async function start(t, { fail = [], status = 503, hold, expected = reply, navig
       res.setHeader("Referrer-Policy", "no-referrer");
       return res.end(html);
     }
+    if (/^\/avatars\/(?:[0-9]|1[01])\.webp$/.test(path)) {
+      res.setHeader("Content-Type", "image/webp");
+      return res.end(await readFile(new URL(".." + path, import.meta.url)));
+    }
     if (path === first || path === second) {
       if (path === second) await hold;
       res.setHeader("Content-Type", "application/wasm");
@@ -131,7 +135,7 @@ test("a callback wins only once across boot and installation retries", { timeout
   assert(!JSON.stringify(requests.slice(1)).includes("example"));
   const history = await cdp("Page.getNavigationHistory");
   assert(!history.entries.some(e => e.url.includes("example")));
-  assert(!await read(`[document.documentElement.outerHTML, JSON.stringify(history.state),
+  assert(!await read(`[new XMLSerializer().serializeToString(document), JSON.stringify(history.state),
     JSON.stringify(sessionStorage), JSON.stringify(localStorage), ...Object.values(window)]
     .some(s => typeof s === "string" && s.includes("example%2b"))`));
   await read('record.ui("SignIn", "In", "", false); record.handle("ready")');
@@ -386,7 +390,7 @@ for (const list of [true, false]) {
     await tap(list ? "#profile" : "#history");
     if (!list) await tap("#profile");
     assert(await read('!document.querySelector("#ring")'));
-    await tap("#dialog-close");
+    await read('document.getElementById("chat-dialog").requestClose()');
     await wait("#chat-list #ring > button");
     await tap("#chat-list #ring > button");
     await wait('#chat-list #ring[aria-label] > button');
@@ -407,13 +411,16 @@ test("stopping after OpenUrl keeps a failed account retry usable on this page", 
   await wait("#dialog-body .primary");
   await tap("#dialog-close");
   for (let i = 1; i <= 2; i++) {
-    assert.equal(await read('document.querySelector("#site-sign #sign-in:enabled")?.innerText'), "Try again");
+    assert(!await read('document.querySelector("#site-sign #sign-in")'));
+    await tap("#site-profile");
+    await tap("#account-privacy");
+    assert.equal(await read('document.querySelector("#dialog-body #sign-in:enabled")?.innerText'), "Try again");
     await tap("#sign-in");
     await read("record.sent.promise");
     await read(`record.ui("SignIn", "Going", "", false);
       record.ui("OpenUrl", "https://login.example.com/start")`);
     await frame();
-    assert.equal(await read('document.querySelector("#site-sign #sign-in:disabled")?.innerText'), "Try again");
+    assert(!await read('document.querySelector("#sign-in:enabled")'));
     await tap("#dialog-close");
     assert.equal(await read('record.order.filter(t => t === "SignIn").length'), i);
     assert.equal(await read("record.assigned.length"), i);
@@ -435,7 +442,8 @@ test("a request withdrawn during installation cannot return when the sheet close
   await read("record.installed.promise");
   await frame();
   assert(await read('!document.querySelector("#ring") && document.activeElement === field && field.value === "Lin"'));
-  await tap("#dialog-close");
+  await read('document.getElementById("chat-dialog").requestClose()');
+  await frame();
   assert(await read('!document.querySelector("#ring")'));
   assert.deepEqual(await read("record.order"), ["bind", "installed"]);
 });

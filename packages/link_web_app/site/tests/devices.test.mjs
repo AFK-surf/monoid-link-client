@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { uiBrowser } from "./chrome.mjs";
+import { uiBrowser, waitFor } from "./chrome.mjs";
 
 async function setup(lang, ready = true, assets) {
   const { mountChat } = await import("/chat.mjs");
@@ -35,7 +35,13 @@ async function start(t, width = 390, height = 844, ready = true, lang = "zh") {
   const run = async code => { await read(code); await frame(); };
   await run(`(${setup})(${JSON.stringify(lang)}, ${ready})`);
   const click = selector => tap(selector, null, null, touch);
+  const account = async () => {
+    await click("#more");
+    await run('pick("#menu-me").scrollIntoView({ block: "center" })');
+    await click("#menu-me");
+  };
   const show = async () => {
+    await run('pick("#open-devices").scrollIntoView({ block: "center" })');
     await click("#open-devices");
     await read(`new Promise((yes, no) => {
       let n = 0;
@@ -48,7 +54,7 @@ async function start(t, width = 390, height = 844, ready = true, lang = "zh") {
     })`);
     await frame();
   };
-  return { ...driver, run, click, show };
+  return { ...driver, run, click, show, account };
 }
 
 const macButton = ".device-rows li:nth-child(2) button";
@@ -56,12 +62,12 @@ const cancel = ".unlink button:not(.danger):not(.tool)";
 const confirm = ".unlink .danger";
 
 test("the list opens on demand and a pending removal survives closing it", { timeout: 30000 }, async t => {
-  const { click, show, run, read, frame, key } = await start(t);
-  await click("#app-me");
+  const { account, click, show, run, read, frame, key } = await start(t);
+  await account();
   assert.equal(await read('pick("#open-devices")'), null);
   await run("roster(here)");
   assert.equal(await read('pick("#open-devices")'), null);
-  assert.equal(await read('pick("#dialog-body button:last-child").innerText'), "在电脑上接着聊");
+  assert.equal(await read('pick("#account-pair").innerText'), "从电脑同步");
   await run('pick("#dialog-body input").value = "Draft"; roster(here, mac, pc)');
   assert.equal(await read("loaded()"), 0);
   await show();
@@ -118,9 +124,9 @@ test("the invitation warning names the same device as the question", async t => 
     ["ja", "スマートフォン", "パソコン", "端末"],
     ["ko", "휴대폰", "컴퓨터", "기기"],
   ]) {
-    const { click, show, run, read } = await start(t, 390, 844, true, lang);
+    const { account, click, show, run, read } = await start(t, 390, 844, true, lang);
     await run("roster(here, mac)");
-    await click("#app-me");
+    await account();
     await show();
     for (const [kind, name] of [["Computer", computer], ["Phone", phone], ["Unknown", other]]) {
       await run(`roster(here, { ...mac, kind: "${kind}" })`);
@@ -135,9 +141,9 @@ test("the invitation warning names the same device as the question", async t => 
 });
 
 test("a short screen shows which device will be removed before the choice, even with large text", async t => {
-  const { click, show, run, read, key, frame } = await start(t, 320, 320, true, "en");
+  const { account, click, show, run, read, key, frame } = await start(t, 320, 320, true, "en");
   await run('roster(here, mac); document.documentElement.style.fontSize = "32px"; pick("#app-me").scrollIntoView()');
-  await click("#app-me");
+  await account();
   await run('pick("#open-devices").scrollIntoView()');
   await show();
   await run('pick(".device-rows li:nth-child(2) button").scrollIntoView()');
@@ -159,9 +165,9 @@ test("a short screen shows which device will be removed before the choice, even 
 });
 
 test("a finger on Retry cannot remove the device moved into that row", async t => {
-  const { click, show, run, read, tap } = await start(t, 320, 568);
+  const { account, click, show, run, read, tap } = await start(t, 320, 568);
   await run('mac.state = pc.state = "Stays"; roster(here, mac, pc)');
-  await click("#app-me");
+  await account();
   await show();
   const first = ".device-rows li:nth-child(2) .retry";
   await tap(first, () => run("roster(here, pc, mac)"), null, true);
@@ -172,9 +178,9 @@ test("a finger on Retry cannot remove the device moved into that row", async t =
 });
 
 test("a change to the device being removed invalidates a held confirmation", async t => {
-  const { click, show, run, read, tap } = await start(t);
+  const { account, click, show, run, read, tap } = await start(t);
   await run("roster(here, mac, pc)");
-  await click("#app-me");
+  await account();
   await show();
   await click(macButton);
   await tap(confirm, () => run('roster(here, { ...mac, name: "MacBook" }, pc)'), null, true);
@@ -188,9 +194,9 @@ test("a change to the device being removed invalidates a held confirmation", asy
 });
 
 test("dates distinguish duplicate names and a confirmation follows the device, never its position", { timeout: 30000 }, async t => {
-  const { click, show, run, read } = await start(t, 1280, 820);
+  const { account, click, show, run, read } = await start(t, 1280, 820);
   await run("roster(here, mac, { ...same, added_at_ms: joined(23, 18) })");
-  await click("#app-me");
+  await account();
   await show();
   const dates = () => read('Array.from(document.querySelectorAll(".device-rows small"), n => n.innerText)');
   assert.deepEqual(await dates(), ["12 月 24 日加入", "12 月 22 日加入", "12 月 23 日加入"]);
@@ -216,9 +222,9 @@ test("dates distinguish duplicate names and a confirmation follows the device, n
 });
 
 test("the list, confirmation and retry distinguish devices added in the same minute", async t => {
-  const { click, show, run, read } = await start(t, 320, 568);
+  const { account, click, show, run, read } = await start(t, 320, 568);
   await run("window.later = { ...same, added_at_ms: String(+mac.added_at_ms + 12000) }; roster(here, mac, later)");
-  await click("#app-me");
+  await account();
   await show();
   const last = ".device-rows li:last-child";
   const row = () => read(`pick("${last}").innerText`);
@@ -236,9 +242,9 @@ test("the list, confirmation and retry distinguish devices added in the same min
 });
 
 test("matching times keep distinct labels when the roster moves, without inventing a date", async t => {
-  const { click, show, run, read } = await start(t);
+  const { account, click, show, run, read } = await start(t);
   await run("window.tied = { ...same, added_at_ms: mac.added_at_ms }; roster(here, mac, tied)");
-  await click("#app-me");
+  await account();
   await show();
   const labels = () => read('Array.from(document.querySelectorAll(".device-rows bdi"), n => n.innerText).slice(1)');
   const names = await labels();
@@ -258,9 +264,9 @@ test("matching times keep distinct labels when the roster moves, without inventi
 });
 
 test("phone Back goes from confirmation to list to profile without removing a device", { timeout: 30000 }, async t => {
-  const { click, show, run, read, back } = await start(t, 568, 320);
+  const { account, click, show, run, read, back } = await start(t, 568, 320);
   await run("roster(here, mac, pc)");
-  await click("#app-me");
+  await account();
   await show();
   await click(macButton);
   await back();
@@ -268,15 +274,15 @@ test("phone Back goes from confirmation to list to profile without removing a de
   await back();
   assert.equal(await read("document.activeElement.id"), "open-devices");
   assert.deepEqual(await read("calls"), []);
-  await click("#dialog-close");
+  await back();
   assert(!await read('pick("#chat-dialog").open'));
 });
 
 test("the first roster can arrive before ready, including a pending or failed removal", async t => {
-  const { click, show, run, read } = await start(t, 320, 568, false);
+  const { account, click, show, run, read } = await start(t, 320, 568, false);
   await run(`roster({ ...here, name: "" }, { ...mac, state: "Going" }, { ...pc, state: "Stays" }); chat.ready()`);
   assert.equal(await read("loaded()"), 0);
-  await click("#app-me");
+  await account();
   await show();
   assert.equal(await read('pick(".device-rows bdi").innerText'), "手机");
   assert.equal(await read('pick(".device-rows li:nth-child(2) small").innerText'), "正在移出…");
@@ -304,8 +310,10 @@ test("a missing device file preserves unsaved input and the Back button", { time
     await read(`roster(here, mac); window.pops = 0;
       window.addEventListener("popstate", () => { pops++; })`);
     if (draft) { await tap("#ime"); await type(draft); }
-    await tap("#app-me", null, null, touch);
+    await tap("#more", null, null, touch);
+    await tap("#menu-me", null, null, touch);
     if (name) await type(name);
+    await read('pick("#open-devices").scrollIntoView({ block:"center" })');
     await tap("#open-devices", null, null, touch);
     await read(`new Promise(resolve => {
       const check = () => pick("#dialog-body button") ? resolve() : requestAnimationFrame(check);
@@ -327,9 +335,9 @@ test("a missing device file preserves unsaved input and the Back button", { time
 });
 
 test("an empty roster before removal disables the old action without flashing an empty list", async t => {
-  const { click, show, run, read } = await start(t);
+  const { account, click, show, run, read } = await start(t);
   await run("roster(here, mac)");
-  await click("#app-me");
+  await account();
   await show();
   await click(macButton);
   await run('window.old = pick(".unlink .danger"); roster(); say("KeptElsewhere", false)');
@@ -337,7 +345,7 @@ test("an empty roster before removal disables the old action without flashing an
   await run("old.click()");
   assert.deepEqual(await read("calls"), []);
   await run('say("RemovedHere", "Mac"); old.click()');
-  assert(await read('pick("#sample #removed-here").offsetWidth && !pick("dialog[open]")'));
+  assert(await read('pick("#interruption #removed-here").offsetWidth && !pick("dialog[open]")'));
   assert.deepEqual(await read("calls"), []);
 });
 
@@ -372,9 +380,9 @@ test("removal reveals the list of chats only this device has, both at startup an
 });
 
 test("a second tap in the same place cannot approve removing a device", async t => {
-  const { show, click, read, run, key } = await start(t);
+  const { account, show, click, read, run, key } = await start(t);
   await run("roster(here, mac)");
-  await click("#app-me");
+  await account();
   await show();
   await run(`window.hit = selector => {
     const button = pick(selector);
@@ -409,17 +417,18 @@ test("large text leaves the removal notice and saved chats reachable on a short 
 test("the removal notice and the original start controls fit a narrow phone with large text", async t => {
   const { run, read, click } = await start(t, 280, 560);
   await run('document.documentElement.style.fontSize = "32px"; say("RemovedHere", "Mac · Safari")');
-  assert(await read('pick("#sample").scrollWidth <= pick("#sample").clientWidth && innerWidth === 280'));
-  assert(await read('pick("#sample #removed-here").offsetWidth && !pick("#example").offsetWidth'));
+  assert(await read('pick("#interruption").scrollWidth <= pick("#interruption").clientWidth && innerWidth === 280'));
+  assert(await read('pick("#interruption #removed-here").offsetWidth && !pick("#example")'));
   assert(!await read('pick("#removed-here button")'));
   assert(await read(`(() => {
     const box = s => pick(s).getBoundingClientRect();
     const p = box("#removed-here");
-    return p.top >= box("#invite").bottom && p.bottom <= box("#chat-foot").top &&
-      box("#sample").height >= box("#removed-here h1").height;
+    return p.top >= box("#chat-bar").bottom && p.bottom <= box("#setup").top &&
+      box("#interruption").height >= box("#removed-here h1").height;
   })()`));
-  await run('pick("#pair-start").scrollIntoView({ block: "center" })');
-  await click("#pair-start");
+  await click("#more");
+  await run('pick("#menu-pair").scrollIntoView({ block: "center" })');
+  await click("#menu-pair");
   assert.deepEqual(await read('calls.filter(c => c.t === "StartAnew")'), [{ t: "StartAnew", a: [] }]);
   assert(!await read('pick("#removed-here")'));
   assert(await read('pick("#chat-dialog").open'));
@@ -440,8 +449,8 @@ test("removal before ready replaces an early draft but typing alone does not dis
   assert.equal(await read('pick("#removed-detail").innerText.trim().replace(/\\s+/g," ")'),
     "是在 Windows · Chrome 上移出的。 已同步的聊天从这台清除了，其他设备上还在。");
   assert.equal(await read('loaded()'), 0);
-  assert(await read('!pick("#example").offsetWidth && pick("#ime").offsetWidth && !pick("#history").offsetWidth'));
-  assert(await read('pick("#copy-ai").offsetWidth && pick("#pair-start").offsetWidth && !pick("#pair-start").disabled'));
+  assert(await read('!pick("#example") && pick("#ime").offsetWidth && !pick("#history").offsetWidth'));
+  assert(await read('pick("#copy-ai").offsetWidth && pick("#more").offsetWidth && !pick("#more").disabled'));
   await click("#ime");
   await type("a new draft");
   assert(await read('pick("#removed-here").offsetWidth'));
@@ -457,6 +466,10 @@ test("the first copy after removal keeps its own press and starts only once", as
   const { run, read, click } = await start(t);
   await run('say("RemovedHere", "Mac")');
   await click("#copy-ai");
+  const local = ".picker #dialog-body > button:nth-child(2)";
+  await waitFor(read, local);
+  assert.deepEqual(await read("calls"), []);
+  await click(local);
   assert.deepEqual(await read("calls.map(c => c.t)"), ["StartAnew", "WordsFor", "StartChatLinkOnly"]);
   assert(!await read('pick("#removed-here")'));
   await run('pick("#ime").value = "One more"; pick("#ime").dispatchEvent(new Event("input"))');
@@ -465,7 +478,7 @@ test("the first copy after removal keeps its own press and starts only once", as
 });
 
 test("removing this device clears the active chat, history, name and unfinished confirmation", async t => {
-  const { type, show, click, run, read, key } = await start(t, 1280, 820);
+  const { account, type, show, click, run, read, key } = await start(t, 1280, 820);
   await run(`say("HydrateProfile", "me", "Old Name");
     say("HydrateChannel", { channel_id: "a", peer_user_id: "peer", peer_display_name: "Old Peer", people: [],
       over: { t: "GoesOn", a: [] }, can_send: true, waits: false });
@@ -486,22 +499,22 @@ test("removing this device clears the active chat, history, name and unfinished 
   assert(await read('pick("#copy-ai").offsetWidth && !pick("#history").offsetWidth'));
   await key("Enter", 13);
   assert.equal(await read("calls.length"), 1);
-  await click("#app-me");
+  await account();
   assert.equal(await read('pick("#dialog-body input").value'), "");
-  assert(!await read('pick("#open-devices") || pick("#dialog-body .danger")'));
+  assert(!await read('pick("#open-devices") || pick("#dialog-body .danger").offsetWidth'));
 });
 
 test("the phone still allows Back after clearing a stacked dialog", { timeout: 30000 }, async t => {
-  const { click, show, run, read, back } = await start(t);
+  const { account, click, show, run, read, back } = await start(t);
   await run('roster(here, mac)');
-  await click("#app-me");
+  await account();
   await show();
   await click(macButton);
   await run('say("RemovedHere", "Lin <br> · $&")');
   assert.equal(await read('pick("#removed-here bdi").textContent'), "Lin <br> · $&");
   assert(!await read('pick("#removed-here br")'));
   await read('new Promise(ok => { if (!history.state?.mlChat) ok(); else addEventListener("popstate", () => ok(), { once: true }); })');
-  await click("#app-me");
+  await account();
   assert.equal(await read("history.state?.mlChat"), 1);
   await back();
   assert(!await read('pick("dialog[open]")'));

@@ -1,3 +1,4 @@
+import { avatar as makeAvatar, avatarCount, avatarFor, chosenAvatar, icon, robot, saveAvatar } from "./avatar.mjs";
 import { mountMessages, sending, showAgentName, speechBubble } from "./messages.mjs";
 import { mountSite } from "./site.mjs";
 import { siteWords } from "./site-words.mjs";
@@ -45,7 +46,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   const byId = id => root.querySelector("#" + id);
   const mobile = matchMedia("(max-width: 767px)");
   const phone = matchMedia("(pointer: coarse)").matches;
-  const wide = matchMedia("(min-width: 1000px)");
+  const syncLabel = phone ? w.fromComputer : w.fromPhone;
   // Some keyboards change only the visible area and pan it to the caret.
   // Work in page coordinates: the browser can also scroll the document
   // while keeping the layout as tall as it was before the keyboard opened.
@@ -66,19 +67,24 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   const sizesItself = CSS.supports("field-sizing", "content");
   const dialog = byId("chat-dialog"), body = byId("dialog-body"), list = byId("chat-list");
   const clicks = trackClicks(dialog);
-  // A login request can move Invite under a held finger.
   const bar = trackClicks(byId("chat-bar"));
-  // Another AI can take the departing one's place under a held finger.
-  trackClicks(byId("chat-help"));
+  trackClicks(byId("notice"));
   const rows = byId("rooms");
-  const pane = byId("messages"), title = byId("chat-title"), sample = byId("sample");
-  const agents = byId("chat-agents");
-  const setup = byId("setup");
-  const invite = byId("invite"), ai = byId("copy-ai"), split = byId("split"), submit = byId("send");
+  const pane = byId("messages"), title = byId("chat-title"), interruption = byId("interruption");
+  const setup = byId("setup"), stepAI = byId("step-ai"), stepLink = byId("step-link"), status = byId("ai-status");
+  const invite = byId("invite"), ai = byId("copy-ai"), submit = byId("send");
+  const homeAI = byId("home-ai"), homeInvite = byId("home-invite");
+  const chain = () => icon("M10 14a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2m2 5a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2");
+  homeAI.prepend(robot());
+  homeInvite.prepend(chain());
+  stepAI.firstElementChild.append(robot());
+  stepLink.firstElementChild.append(chain());
+  const buttons = [homeAI, homeInvite, ai, invite];
   const badge = activityDot();
   byId("history").append(badge);
   for (const mark of document.querySelectorAll(".brand")) label(mark, "monoid.link");
-  const messages = mountMessages({ root: pane, lang, send: pendingAction, copy, words: w, unfold });
+  const avatar = index => makeAvatar(index, assets["avatar" + index]);
+  const messages = mountMessages({ root: pane, lang, send: pendingAction, copy, words: w, setup, avatar, myAvatar });
   const state = {
     mode: "starting", rooms: new Map(), drafts: new Map(), fresh: room(), hasRooms: false, joining, preview: 0,
     seq: 0, name: "", readyRoom: "", up: "", doubts: new Set(), activity: new Set(), composing: false, receipt: false,
@@ -87,22 +93,43 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   state.opened = composer.hasAttribute("data-touched");
   state.composing = composer.hasAttribute("data-composing");
   composer.removeAttribute("data-composing");
-  const pairStart = byId("pair-start");
-  pairStart.textContent = phone ? w.fromComputer : w.fromPhone;
-  pairStart.onclick = startPair;
+  let chosen = chosenAvatar(), currentAvatar;
+  const peerAvatar = r => avatarFor(r === state.enter ? state.from.inviter_user_id || state.from.channel_id
+    : r.channel?.peer_user_id || r.id);
+  function refreshAvatar() {
+    const next = chosen ?? avatarFor(state.identity || "guest");
+    if (next === currentAvatar) return;
+    currentAvatar = next;
+    for (const slot of document.querySelectorAll(".my-avatar")) slot.replaceChildren(avatar(next));
+    for (const [i, choice] of body.querySelectorAll(".avatar-grid button").entries()) {
+      choice.setAttribute("aria-pressed", String(i === next));
+    }
+  }
+  function myAvatar() {
+    const slot = button("", quickProfile, "my-avatar");
+    label(slot, w.avatar);
+    slot.setAttribute("aria-haspopup", "dialog");
+    slot.append(avatar(currentAvatar));
+    return slot;
+  }
+  function quickProfile() {
+    if (state.enter || state.joining || state.clearing) return;
+    profile(false);
+  }
+
   const sign = button("", startSignIn);
   sign.id = "sign-in";
   const signed = element("p", w.signedIn, "account");
   const firstDevice = element("div", w.firstDevice);
   firstDevice.id = "first-device";
   for (const node of root.querySelectorAll("[data-word]")) node.textContent = w[node.dataset.word];
-  byId("ai-hint").dataset.tip = w.bringHint;
+  for (const slot of document.querySelectorAll("button.my-avatar")) label(slot, w.avatar);
+  refreshAvatar();
   composer.setAttribute("aria-label", w.message);
   label(submit, w.send);
   label(byId("more"), w.more);
   label(byId("dialog-close"), w.close);
   label(byId("list-close"), w.close);
-  title.querySelector("i").setAttribute("aria-hidden", "true");
 
   function activityDot() {
     const dot = element("i", "", "activity");
@@ -140,7 +167,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const note = byId("chat-note");
     state.arrival = arrival;
     setText(note, text);
-    // Show the copy receipt in the same frame that takes down the hint.
+    // Link receipts appear inside the action that made the copy.
     note.hidden = !text || receipt;
     if (receipt !== state.receipt) {
       state.receipt = receipt;
@@ -348,7 +375,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function start() {
     const r = state.fresh;
     if (r.making || state.mode !== "ready" || state.joining) return;
-    r.firstAI = !state.hasRooms && state.clip?.ai;
     r.card ??= request();
     r.making = request();
     // A refused message must not become the preview of a later invitation.
@@ -380,14 +406,14 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function made(key, id) {
     const card = state.fresh;
     if (!key || key !== card.making || !id || state.mode !== "ready") return;
-    const { firstAI, firstVisit, given, linkError, words, aiError } = card;
-    const r = Object.assign(get(id), { firstAI, given, linkError, words, aiError });
+    const { firstVisit, given, linkError, words, aiError } = card;
+    const r = Object.assign(get(id), { given, linkError, words, aiError });
     if (state.clip?.room === card) {
       Object.assign(r, { firstVisit, madeBy: state.clip });
       state.clip.room = r;
     }
     // A held invitation is still for this same chat as it gets its id.
-    if (press?.room === card && (press.button === invite || press.button === ai)) press.room = r;
+    if (press?.room === card && buttons.includes(press.button)) press.room = r;
     state.fresh = room();
     if (state.current !== card) r.draft = card.draft;
     else if (returnTo === card && !state.opened && !state.clip) {
@@ -397,7 +423,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       r.draft = draft();
       state.current = state.fresh;
       restoreDraft(state.fresh);
-    } else state.current = r;
+    } else {
+      messages.identify(id);
+      state.current = r;
+    }
     for (const item of card.unsent) {
       // Failed messages belong to this chat too. Only their own Retry can send them.
       r.unsent.push(item);
@@ -410,7 +439,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function cancelCopy() {
     if (state.clip) {
       // The manual bar can return focus to the button on the next frame.
-      invite.disabled = ai.disabled = false;
+      for (const b of buttons) b.disabled = false;
       schedule();
     }
     state.clip = state.directCopy = null;
@@ -428,8 +457,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     return ok;
   }
 
-  let inviteWait = null, commaMod = null, privacyMark = null;
-  const loadComma = () => (commaMod ? Promise.resolve(commaMod) : import(assets.comma).then(m => (commaMod = m)));
+  let inviteWait = null, commaMod = null, commaBack = null, privacyMark = null;
+  const loadComma = () => (commaMod ? Promise.resolve(commaMod) : import(assets.comma || new URL("comma.mjs", import.meta.url).href).then(m => (commaMod = m)));
   function finishInvite(value) {
     const wait = inviteWait;
     if (!wait) return;
@@ -451,42 +480,81 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       if (!r.id) start();
     });
   }
-  function commaHooks(card = null) {
+  function copyLocalAi() {
+    closePanel();
+    fromWindow(true);
+  }
+  function commaHooks() {
     return {
       lang,
       pageOrigin: location.origin,
       roomId: () => state.current.id || "",
       selectRoom: id => {
-        if (!id || !state.rooms.has(id)) return false;
+        if (!id || !state.rooms.has(id) || !writable(state.rooms.get(id)) || state.joining || state.clearing) return false;
         select(get(id));
         return state.current.id === id;
       },
-      openPanel: title => {
-        panel(title);
-        return { body, dialog, setTitle: t => setText(byId("dialog-title"), t), close: () => closePanel() };
+      selectDraft() {
+        // Returning from a home login must not invite an AI into a restored room.
+        if (state.joining || state.clearing || !writable(state.fresh)) return false;
+        select(state.fresh);
+        return state.current === state.fresh;
       },
+      openPanel(title) {
+        panel(title);
+        sheet("picker");
+        return { body, dialog, setTitle: t => setText(byId("dialog-title"), t), close: () => dismiss() };
+      },
+      allowLogin() {
+        if (!unsent()) return true;
+        if (!byId("sign-draft")) {
+          const warning = element("p", w.signDraft);
+          warning.id = "sign-draft";
+          warning.setAttribute("role", "alert");
+          body.append(warning);
+        }
+        return false;
+      },
+      icons: () => [robot(), icon("M8 11q0-3 3-3h7q3 0 3 3v7q0 3-3 3h-7q-3 0-3-3ZM4 16q-2 0-2-3V5q0-3 3-3h8q3 0 3 2")],
       requestInvite,
-      copyLocalAi: () => { closePanel(); fromWindow(true, card); },
+      copyLocalAi,
       notice: text => tell(text),
-      isOpen: () => dialog.open,
     };
   }
-  function openAiSheet(card = null) {
-    if (!assets.comma) return fromWindow(true, card);
-    loadComma().then(m => m.openCommaSheet(commaHooks(card)), () => fromWindow(true, card));
+  async function openAiSheet() {
+    if (state.clip || state.clearing || state.joining || dialog.open || list.open) return;
+    const r = state.current;
+    const current = () => state.current === r && state.mode !== "blocked" && !state.clip && !state.joining &&
+      !dialog.open && !list.open && writable(r) && !roomAIs(r, w).mine.length;
+    let module;
+    try { module = await loadComma(); }
+    catch {
+      if (current()) panel(w.bad, answer(w.retry, () => { closePanel(); openAiSheet(); }, "primary"),
+        answer(w.copyLocal, copyLocalAi));
+      return;
+    }
+    if (current()) module.openCommaSheet(commaHooks());
   }
   function handleCommaCallback(query) {
     if (!assets.comma) return Promise.resolve(null);
-    return loadComma().then(m => m.handleCommaCallback(query, commaHooks()), () => null);
+    commaBack = query;
+    return loadComma().then(resumeComma, () => commaBack = null);
+  }
+  // Loading the picker can take longer than opening a different sheet.
+  function resumeComma() {
+    if (!commaBack || !commaMod || state.mode !== "ready" || state.joining || state.clearing || dialog.open) return null;
+    const query = commaBack;
+    commaBack = null;
+    return commaMod.handleCommaCallback(query, commaHooks());
   }
 
   // `then`: what is to happen once it is copied, and only then.
-  function want(ai, then, source) {
+  function want(ai, then) {
     const r = state.current;
     if (!writable(r) || state.joining || state.mode === "blocked" || state.clearing || state.clip) return;
     if (state.receipt) tell("");
     if (state.directCopy) cancelCopy();
-    const clip = state.clip = { room: r, ai, then, source };
+    const clip = state.clip = { room: r, ai, then, source: front };
     if (state.mode === "ready") ask();
     else {
       // Only the core can make it. Keep this press until that has loaded.
@@ -555,12 +623,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (!mine) return;
     cancelCopy();
     if (!ok) {
-      if (!ai || byId("ai-actions").hidden) tell(w.copyFailed);
+      if (!ai || stepAI.hidden && !front) tell(w.copyFailed);
     } else if (ai) {
       command("GaveOut", { t: kind, a: [id] });
       clip.words.at = Date.now();
       setTimeout(schedule, 3100);
-      if (byId("ai-actions").hidden) tell(w.copiedWaiting);
+      if (stepAI.hidden && !front) tell(w.copiedWaiting);
       clip.then?.();
     } else {
       // The new chat can have got its id meanwhile.
@@ -586,31 +654,25 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (ai) {
       r.words = r.aiWait = null;
       r.aiError = text;
-      if (r === state.current && byId("ai-actions").hidden) tell(text);
+      if (r === state.current && stepAI.hidden && !front) tell(text);
     } else {
       r.given = false;
       r.linkError = text;
       // It may still say that the link is copied and can be sent.
       if (r === state.current && state.receipt) tell("");
     }
-    // The failed action may have come from How, a screen below the reason.
     if (mine) openFrom(clip);
   }
 
-  const marks = [byId("brand"), byId("list-brand")];
+  const mark = byId("list-brand");
   const actions = typeof __LINK_LANG__ === "string" ? first : siteControls(assets.app, siteWords(lang), w);
   const { download } = actions;
   download?.(byId("list-app"));
-  for (const mark of marks) {
-    const img = mark.firstElementChild;
-    img.src = img.dataset.src;
-  }
-
-  // This is the same editor in both sizes. Remember the old room only for
-  // an explicit trip to the site, never when recovering a chat at launch.
-  const page = site && mountSite({ site, root, mobile, w, lang, actions, back: leaveSite,
-    pair: () => startPair({ currentTarget: pairStart }), privacy: showPrivacy,
-    profile: () => profile(), start: fromWindow });
+  mark.firstElementChild.src = mark.firstElementChild.dataset.src;
+  mark.hidden = !site;
+  // Only an explicit trip from History can return to the previous room.
+  const page = site && mountSite({ site, w, lang, actions, back: leaveSite,
+    pair: startPair, syncLabel, privacy: showPrivacy, profile: quickProfile });
   let front = false, returnTo = null;
   function atHome() {
     const r = state.current;
@@ -633,7 +695,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       if (state.hasRooms) showList();
     }
   }
-  for (const mark of marks) mark.onclick = e => {
+  mark.onclick = e => {
     if (!page || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     if (state.composing || state.joining || state.removed || state.mode !== "ready") return;
@@ -655,25 +717,20 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     root.classList.remove("front", "reserve");
     page?.show(false);
   }
-  function fromWindow(forAI, card) {
+  function fromWindow(forAI) {
     if (state.clip || state.clearing || dialog.open || list.open) return;
     // Ask within the press. The card stays still until there is something
     // to show (a receipt, an error or the manual copy bar), even if the room arrives first.
-    want(forAI, null, front ? card || root : null);
+    want(forAI);
   }
 
   function openFrom(clip) {
     if (!clip.source || !front || state.opened || clip.room !== state.current) return;
-    const card = clip.source === root ? null : clip.source;
-    const follow = card?.contains(document.activeElement);
+    const follow = document.activeElement === (clip.ai ? homeAI : homeInvite);
     state.opened = true;
-    draw(card);
-    // When How disappears, keep Tab on the same path as a press in the
-    // window. Leave any new focus (e.g. a manual copy) where it is.
+    draw();
     if (follow) afterDraw(() => {
-      if (!front && (document.activeElement === document.body || card.contains(document.activeElement))) {
-        (clip.ai ? ai : invite).focus({ preventScroll: true });
-      }
+      if (!front && document.activeElement === document.body) (clip.ai ? ai : invite).focus({ preventScroll: true });
     });
   }
 
@@ -704,7 +761,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }, true);
   }
   const afterPaint = [];
-  function draw(card) {
+  function draw() {
     if (growing) return;
     if (!page || front === !!atHome() || (!front && !returnTo) || state.mode !== "ready" ||
         state.composing) return paint();
@@ -712,10 +769,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     click = null;
     if (!document.startViewTransition || still.matches || document.hidden) return paint();
     growing = true;
-    // The editor can be a whole screen away when the press came from How.
-    if (card?.tagName === "ARTICLE") card.classList.add("expand");
     const turn = document.startViewTransition(() => {
-      card?.classList?.remove("expand");
       growing = false;
       paint();
       for (const finish of afterPaint.splice(0)) finish();
@@ -732,8 +786,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function reachThrough(e, repeated) {
     const at = p => document.elementFromPoint(p.clientX, p.clientY);
     const hit = growing || repeated ? null : at(e)?.closest(
-      "#ime, #brand, #app-me, #history, #new-chat, #split, #more, #invite, #copy-ai, " +
-      "#mark, #site-chats, #site-app, #site-profile, #site-bar nav a, #site-bar [data-to], #use-tabs button");
+      "#ime, #app-me, #history, #more, #invite, #copy-ai, #home-ai, #home-invite, #mark, #site-chats, #site-app, #source, #site-profile");
     const target = hit?.disabled ? null : hit;
     const start = press = pressed(target);
     if (target === composer) {
@@ -760,7 +813,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       if (up.pointerType && up.pointerId !== e.pointerId) return;
       hold.abort();
       // Going to the site and back is still the same action if the chat gets its id.
-      const inChat = target === invite || target === ai || target === split || target === byId("more");
+      const inChat = buttons.includes(target) || target === byId("more");
       if (!target || target.disabled || press !== start || !target.contains(up.target) || !target.contains(at(up)) ||
           (inChat && !unchanged(start, target, state.enter || state.current))) {
         up.preventDefault();
@@ -780,34 +833,16 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     return !!r.making || (!!r.madeBy && r.madeBy === state.clip);
   }
 
-  function showStart(r, mine) {
-    const solo = waiting(r);
-    byId("chat-foot").classList.toggle("solo", solo);
-    const start = solo && !r.folded && !r.unsent.length && !r.visibleCount && (!state.enter || !!state.from.task);
+  function showStart(r) {
     front = !!atHome();
     if (!front) returnTo = null;
     root.classList.toggle("front", front);
     if (front || state.mode !== "starting" || state.opened || state.joining || state.enter) root.classList.remove("reserve");
-    sample.hidden = !front && !start;
-    pane.hidden = start || front;
-    byId("example").hidden = byId("example-mark").hidden = !front;
-    if (front) setup.hidden = true;
-    if (!start) return;
-    if (state.enter) {
-      setup.hidden = true;
-      return;
-    }
-    if (state.removed && r === state.fresh) {
-      setup.hidden = true;
-      if (!list.open && state.removed.parentNode !== sample) sample.append(state.removed);
-      return;
-    }
-    const agent = mine.find(l => r.aiNow.get(l.link_id) !== "Away");
-    setup.hidden = front || state.mode === "starting";
-    if (setup.hidden) return;
-    const [heading, retry] = setup.children;
-    retry.hidden = !early(r);
-    setText(heading, early(r) ? w.linkWaits : r.words?.copied && !agent ? w.pasteShort : r.given ? w.waitPeer : agent ? w.inviteNext : r.id && !beingMade(r) ? w.connect : w.headline);
+    const start = !r.unsent.length && !r.lastVisible;
+    const removed = state.removed && r === state.fresh && start;
+    interruption.hidden = !removed && !(state.enter && state.from.task && start);
+    if (removed && !list.open && state.removed.parentNode !== interruption) interruption.append(state.removed, setup);
+    pane.hidden = !interruption.hidden || front;
   }
 
   function memberName(ai) {
@@ -875,31 +910,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     r.aiNow = next;
   }
 
-  function showAgents(r, mine, theirs) {
-    // Match the app: one name per side. Take its activity from the same
-    // link, the last connected AI on that side. The menu shows all of them.
-    function side(node, link) {
-      node.hidden = !link;
-      let line = node.firstElementChild;
-      if (!link) {
-        line?.remove();
-        return;
-      }
-      if (!line) {
-        line = element("span", "", "agent");
-        line.append(element("bdi"), element("span", w.recentlyActive, "agent-status"));
-        if (state.arrival === link.link_id) line.classList.add("arriving");
-        node.append(line);
-      }
-      const now = disconnected() ? null : r.aiNow.get(link.link_id);
-      showAgentName(line.firstElementChild, agentName(link, w), link);
-      line.lastElementChild.hidden = now !== "Listens" && now !== "Works";
-    }
-    agents.hidden = !mine.length && !theirs.length;
-    side(agents.firstElementChild, theirs.at(-1));
-    side(agents.lastElementChild, mine.at(-1));
-  }
-
   function paint() {
     if (state.mode === "blocked") return;
     const r = state.enter || state.current;
@@ -908,59 +918,39 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (state.arrival && (ended(r) || !members.has(state.arrival) || r.links.get(state.arrival).state !== "Connected" ||
         r.aiNow.get(state.arrival) === "Away" || disconnected())) tell("");
     const peer = state.enter ? state.from.name || w.peer : peerName(r, w);
-    const dual = r.agents > 0 && !waiting(r) && (r.humans > 0 || (wide.matches && !ended(r) && r.unsent.some(sending)));
-    const canSplit = dual && wide.matches;
     const on = online(r);
     const open = writable(r);
-    showStart(r, mine);
-    const history = state.enter ? r.history : state.mode === "ready" && (state.hasRooms || state.opened) && !front;
-    pairStart.hidden = front || !!state.enter || state.hasRooms || sample.hidden;
-    pairStart.disabled = !state.canPair || state.mode !== "ready" || state.joining || !!state.pair || !!state.ring;
-    page?.show(front, showChats(), profileInBar(), !pairStart.disabled);
+    showStart(r);
+    page?.show(front, showChats(), canPair());
     signEntry();
-    const showBrand = !front && !state.enter && state.mode === "ready";
-    byId("brand").hidden = !showBrand || (mobile.matches && !!history);
-    byId("app-me").hidden = !showBrand || !!history;
-    byId("list-brand").hidden = false;
-    byId("history").hidden = !history;
+    const history = state.enter ? r.history : state.mode === "ready" && !front;
+    byId("history").hidden = !history || (!!state.removed && !state.hasRooms);
     label(byId("history"), mobile.matches ? w.back : w.history);
     badge.hidden = !state.activity.size;
-    byId("new-chat").hidden = !history || r === state.fresh || !!state.enter;
-    // A silent first invitation to my AI still has no conversation to manage.
-    const firstAI = r.firstAI && !r.given && !sample.hidden && state.rooms.size === 1 &&
-      (r.words || state.clip?.ai) && !mine.some(l => r.aiNow.get(l.link_id) !== "Away");
-    byId("more").hidden = !history || !!firstAI || !hasOptions(r);
-    if (firstAI) byId("new-chat").hidden = true;
-    split.hidden = mobile.matches || !dual;
-    if (canSplit) split.setAttribute("aria-pressed", String(r.sides));
-    else split.removeAttribute("aria-pressed");
-    setText(split, canSplit ? (r.sides ? w.hideSides : w.showSides) : w.showBoth);
-    const canBrowse = mobile.matches ? r.humans > 0 : dual && !wide.matches;
-    if (!canBrowse) state.people?.close();
-    if (front) showAgents(page.room, page.room.mine, page.room.theirs);
-    else showAgents(r, mine, theirs);
+    byId("app-me").hidden = byId("more").hidden = !history || !!state.enter;
     state.updateOptions?.();
-    // With the sides open, show presence beside the remarks only while
-    // the AIs take the middle. Their old messages can outlast their links.
-    title.hidden = !state.enter && (!r.id || waiting(r) || (canSplit && r.sides && hasAgents));
-    setText(title.firstElementChild, peer);
-    title.querySelector("i").hidden = !on;
+    refreshAvatar();
+    const peerSlot = title.firstElementChild;
+    peerSlot.hidden = !state.enter && waiting(r);
+    setText(title.lastElementChild, peerSlot.hidden ? w.newChat : peer);
+    const face = peerAvatar(r);
+    if (!peerSlot.hidden && peerSlot.index !== face) {
+      peerSlot.index = face;
+      peerSlot.replaceChildren(avatar(face));
+    }
+    peerSlot.classList.toggle("present", on);
     if (on) title.setAttribute("aria-description", w.online);
     else title.removeAttribute("aria-description");
-    showActions(r, open && !state.enter, mine, coming);
+    showActions(r, open && !front && !state.enter && !state.joining, mine, coming);
     byId("compose").hidden = !open;
-    composer.placeholder = !state.enter && !r.id && (front || !r.unsent.length)
-      ? (mobile.matches ? w.firstLine : w.draft) : w.message;
-    composer.setAttribute("aria-label", w.message);
-    label(submit, w.send);
-    if (front) byId("chat-help").hidden = true;
-    else if (!state.enter) showHelp(r, mine, hasAgents || coming);
+    composer.placeholder = front || root.classList.contains("reserve")
+      ? (mobile.matches ? w.firstLine : w.draft) : w.message + "…";
+    if (front) byId("notice").hidden = true;
+    else if (!state.enter) showNotice(r, mine);
     input();
     if (pane.hidden) messages.hide();
     else messages.show({ id: state.enter ? "joining" : r.id || "new-chat", messages: r.messages, revision: r.revision, unsent: r.unsent,
-      me: w.me, peer, online: on && title.hidden, ended: ended(r), split: canSplit && r.sides, folded: r.folded,
-      inviting: open && !state.enter && waiting(r) && !hasAgents && !coming,
-      hasAgents,
+      me: w.me, peer, peerAvatar: face, ended: ended(r), folded: r.folded, hasAgents,
       working: signals.size && !disconnected() ? [...theirs, ...mine].filter(l => signals.has(l.link_id))
         .map(link => ({ link, author: link.label + link.suffix })) : [] });
     if (list.open) fillList();
@@ -971,86 +961,43 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function showActions(r, open, mine, coming) {
-    const actions = byId("ai-actions");
-    const inline = !mobile.matches && !waiting(r);
-    const home = root.classList.contains("front");
-    const receipt = (home || !mobile.matches) && waiting(r) && state.receipt;
-    // Nobody is to be told to send a link that opens nothing yet.
-    const copied = early(r) ? w.copiedLink : w.sent;
-    if (state.receipt) {
-      setText(byId("chat-note"), copied);
-      byId("chat-note").hidden = !waiting(r) || home || !mobile.matches;
-    }
-    invite.hidden = !waiting(r) || !open;
-    // A room can arrive between pointerdown and click. Keep the same text
-    // and the same rightmost button until we actually finish copying.
-    setText(invite.querySelector("span"), home || mobile.matches ? w.inviteShort : w.inviteFirst);
-    const again = mobile.matches ? w.linkAgain : receipt && mine.length ? copied : w.linkOut;
-    // Reserve room for the third caption too, regardless of which is widest.
-    const reserve = mobile.matches ? w.copyAgain : again === w.linkOut ? w.sent : w.linkOut;
-    if (invite.dataset.caption !== reserve) invite.dataset.caption = reserve;
-    setText(invite.lastElementChild, again);
-    invite.classList.toggle("given", !!r.given);
-    // Let the visible caption name each button.
-    if (r.given && again === w.linkOut) invite.removeAttribute("aria-description");
-    else invite.setAttribute("aria-description", w.invite);
     const clip = state.clip?.room === r && state.clip.hint != null && state.clip;
-    invite.disabled = ai.disabled = !!clip;
-    actions.hidden = !open || !!mine.length;
-    actions.classList.toggle("invited", !home && !!receipt);
-    ai.hidden = !!coming;
-    const repeat = mobile.matches ? w.aiAgain : w.copyAgain;
-    const copying = clip && clip.ai;
+    for (const b of buttons) b.disabled = !!clip;
+    setText(homeInvite.lastElementChild, mobile.matches ? w.inviteShort : w.invite);
+    stepAI.hidden = !open || !!mine.length;
+    stepLink.hidden = !open || !waiting(r);
+    setup.hidden = stepAI.hidden && stepLink.hidden;
+    setup.classList.toggle("empty", !r.lastVisible && !r.unsent.length);
+    ai.disabled ||= !!coming;
+    setText(invite.firstElementChild, clip && !clip.ai && clip.hint || (state.receipt ? w.copied : w.inviteShort));
+    invite.dataset.caption = state.receipt ? w.inviteShort : w.copied;
+    if (state.receipt) invite.setAttribute("aria-description", early(r) ? w.copiedLink : w.sent);
+    else invite.removeAttribute("aria-description");
     // An AI can use manually copied words even if the clipboard refused.
     // A late retry for an older invitation must not hide this copy's result.
     const id = coming || r.words?.id;
     const wait = (!id || id === r.aiWait?.id) && r.aiWait?.text;
     const error = r.aiError || (!wait && r.words?.copied === false && w.copyFailed);
+    setText(ai, error && !coming ? w.tryAgain : w.bring);
     const late = r.words?.copied && !r.links.has(id) && Date.now() - r.words.at >= 3000;
-    const action = copying ? w.ai : r.words?.copied ? repeat : error ? w.tryAgain : w.ai;
-    const short = inline || mobile.matches;
-    // Entering the empty editor on a phone still offers the same first action.
-    const first = home || (r === state.fresh && r.firstVisit && !state.hasRooms && !state.enter &&
-      !r.unsent.length && !r.given && !r.words?.copied);
-    const commaPicker = Boolean(assets.comma && r.id && !coming && !r.words?.copied && !error && !copying);
-    ai.classList.toggle("pick", commaPicker);
-    const prompt = commaPicker || first || receipt ? w.bring : short ? w.ai : w.copyAI;
-    if (home || mobile.matches) {
-      ai.dataset.caption = first ? w.bring : w.ai;
-      ai.dataset.again = repeat;
-    } else delete ai.dataset.caption;
-    setText(ai.lastElementChild, action === w.ai ? prompt : action);
-    if (action === repeat || action === w.tryAgain || ((home || receipt || mobile.matches) && action === w.ai)) {
-      ai.setAttribute("aria-description", w.copyAI);
-    } else ai.removeAttribute("aria-description");
-    const hint = commaPicker && !r.words?.before ? "" : r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : first ? w.bringHint : short ? w.pasteShort : w.paste;
-    const status = coming ? wait || w.pending : copying ? clip.hint : error || wait || hint;
-    const help = byId("ai-hint");
-    help.classList.toggle("tip", !receipt && status === w.bringHint);
-    setText(help.firstElementChild, receipt ? early(r) ? copied : w.linkCopied : status);
+    const hint = r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : w.bringHint;
+    setText(status, coming ? wait || w.pending : clip?.ai ? clip.hint : error || wait || hint);
   }
 
-  function showHelp(r, mine, hasAgents) {
-    const area = byId("chat-help");
+  function showNotice(r, mine) {
+    const area = byId("notice");
     const reconnecting = r.id && !beingMade(r) && disconnected();
     const away = mine.length && !reconnecting && mine.every(l => r.aiNow.get(l.link_id) === "Away") && mine[0];
     const warning = r.doubt?.peer || state.doubts.has(r.channel?.peer_user_id)
       ? named(w.peerWarning, peerName(r, w)) : r.doubt?.order ? w.orderWarning : "";
-    // The invitation is made before the first send. Dropping a failed send does not change its preview.
-    const preview = waiting(r) ? r.task : "";
-    // On a phone the copy confirmation takes the place of the hint.
-    const guide = !hasAgents && waiting(r) &&
-      !(state.receipt && mobile.matches) && (r.unsent.length || r.visibleCount)
-      ? r.words?.copied ? w.pasteShort : r.words || preview ? "" : w.later : "";
-    // In an empty chat its title says so, and it says more than that there is no network.
-    const link = waiting(r) && r.linkError || (early(r) ? sample.hidden && w.linkWaits + "\n" + w.linkRetry : reconnecting && w.reconnecting);
+    const link = waiting(r) && r.linkError || (early(r) ? w.linkWaits + "\n" + w.linkRetry : reconnecting && w.reconnecting);
     const text = ended(r) ? r.channel.over.text || w.ended : r.undone?.text || (r.out && w.outOfReach) || warning
-      || link || (away && w.away) || guide;
+      || link || (away && w.away) || "";
     const call = away && canRecall(r, r.links.get(away.link_id)) ? away : null;
-    area.hidden = !text && !ended(r) && !r.undone && !call && !preview;
-    const key = [r.id, text, ended(r), !!r.undone, call?.link_id, call?.short, call?.same, preview];
-    if (key.some((value, i) => value !== state.help?.[i])) {
-      state.help = key;
+    area.hidden = !text && !ended(r) && !r.undone && !call;
+    const key = [r.id, text, ended(r), !!r.undone, call?.link_id, call?.short, call?.same];
+    if (key.some((value, i) => value !== state.noticeKey?.[i])) {
+      state.noticeKey = key;
       area.replaceChildren(text && lines(text));
       if (ended(r)) area.append(button(w.newChat, newChat));
       else if (r.undone) area.append(button(w.retry, () => command("GoOn", r.id)));
@@ -1058,13 +1005,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         const action = button("", () => recall(r, call.link_id));
         showAIAction(action, call, true);
         area.append(action);
-      }
-      if (preview) {
-        const details = element("details");
-        const task = element("p", preview);
-        task.dir = "auto";
-        details.append(element("summary", w.preview), task);
-        area.append(details);
       }
     }
   }
@@ -1088,7 +1028,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     // A phone can turn wider than the chat layout breakpoint while transferring.
     if (!mobile.matches) return Number(state.pair?.t === "Moving" || !!state.devicePage);
     const inRoom = !list.open && !state.enter?.fromList && !byId("history").hidden;
-    return Number(inRoom) + Number(!!state.enter || dialog.open || !!state.people?.open);
+    return Number(inRoom) + Number(!!state.enter || dialog.open);
   }
 
   function historyLevel() {
@@ -1112,35 +1052,13 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (state.traversing) state.traversing = false;
     else if (state.devicePage) { state.devicePage.back(); historyLevel(); return; }
     else if (mobile.matches && !state.clearing && state.pair?.t !== "Moving") {
-      if (state.people?.open) state.people.close();
-      else if (dialog.open && layer === 1 && byId("menu-back")) byId("menu-back").click();
+      if (dialog.open && layer === 1 && byId("menu-back")) byId("menu-back").click();
       else if (dialog.open || state.enter) closePanel(true);
       if (layer === 0 && !byId("history").hidden) backFromRoom();
       else if (layer === 1 && list.open) list.close();
     }
     draw();
   });
-
-  function unfold(id) {
-    if (state.current.id !== id) return;
-    state.current.folded = false;
-    draw();
-  }
-
-  function showPeople() {
-    messages.people();
-    const sheet = pane.querySelector("dialog[open]");
-    if (!sheet) return;
-    cancelCopy();
-    state.people = sheet;
-    sheet.addEventListener("close", () => {
-      if (sheet === state.people && !sheet.open) {
-        state.people = null;
-        historyLevel();
-      }
-    }, { once: true });
-    historyLevel();
-  }
 
   function showList() {
     if (state.enter) dismiss();
@@ -1163,9 +1081,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     for (const [i, r] of all.entries()) {
       if (!r.row) {
         r.row = button("", () => select(r));
-        const dot = element("i", "", "online");
-        dot.setAttribute("aria-label", w.online);
-        r.row.append(element("span"), dot, activityDot(), element("small"));
+        r.row.append(element("span", "", "room-avatar"), element("span"), activityDot(), element("small"));
       }
       const name = roomName(r, w);
       const last = r.unsent.at(-1)?.shown_body || listText(r.lastVisible);
@@ -1173,10 +1089,16 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       const hint = ended(r) ? r.channel.over.text || w.ended : link || (last !== name ? last : "");
       r.row.toggleAttribute("aria-current", state.current === r);
       r.row.setAttribute("aria-label", name);
-      setText(r.row.firstElementChild, name);
-      r.row.children[1].hidden = !online(r);
+      const slot = r.row.firstElementChild;
+      const face = peerAvatar(r);
+      if (slot.index !== face) {
+        slot.index = face;
+        slot.replaceChildren(avatar(face));
+      }
+      slot.classList.toggle("present", online(r));
+      setText(r.row.children[1], name);
       r.row.children[2].hidden = !state.activity.has(r.id);
-      if (link) r.row.setAttribute("aria-description", link);
+      if (link || online(r)) r.row.setAttribute("aria-description", link || w.online);
       else r.row.removeAttribute("aria-description");
       const caption = hint || (waiting(r) ? w.waitPeer : r.task || peerName(r, w));
       const preview = caption === name ? "" : caption;
@@ -1192,7 +1114,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     commaMod?.cancelCommaSheet?.();
     state.devicePage = null;
     cancelCopy();
-    state.people?.close();
     state.updateOptions = null;
     byId("menu-back")?.remove();
     dialog.className = "";
@@ -1237,7 +1158,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       }
       state.enter.offer.remove();
       pane.classList.remove("joining");
-      state.help = null;
+      state.noticeKey = null;
     }
     state.joining = false;
     state.preview = 0;
@@ -1251,8 +1172,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     const heading = byId("dialog-title");
     if (heading.autofocus) {
       heading.autofocus = false;
-      heading.removeAttribute("tabindex");
     }
+    heading.removeAttribute("tabindex");
     if (selection && document.activeElement === composer) composer.setSelectionRange(...selection);
     byId("menu-back")?.remove();
     body.replaceChildren();
@@ -1260,6 +1181,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (cancel && pair?.t === "Rung") incoming(pair);
     // Joining can end without closing a dialog: the editor held the reply.
     state.ring?.place?.();
+    if (commaBack) queueMicrotask(resumeComma);
   }
 
   function dismiss() {
@@ -1268,10 +1190,14 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     draw();
   }
 
-  function startPair(e) {
-    if (!state.canPair || state.mode !== "ready" || state.pair || state.ring || state.clearing || state.joining) return;
+  function canPair() {
+    return state.canPair && state.mode === "ready" && !state.pair && !state.ring && !state.clearing && !state.joining;
+  }
+
+  function startPair() {
+    if (!canPair()) return;
     if (phone) {
-      if (startAnew()) pairPanel({ t: "Phone", fromComputer: e.currentTarget === pairStart });
+      if (startAnew()) pairPanel({ t: "Phone" });
     } else beginPair({ t: "PairShow", a: [] }, true);
   }
 
@@ -1279,47 +1205,31 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     return !!returnTo && (state.hasRooms || !!returnTo.id || !!returnTo.unsent.length || !!returnTo.making);
   }
 
-  function localProfile() {
-    return !!state.name || state.devices?.length > 1;
-  }
-
-  // A failed attempt can leave the previous account intact. Keep Me
-  // accessible alongside Retry. Get my chats has its own place instead.
-  function profileInBar() {
-    const [step, , flag] = state.sign || [];
-    return step === "In" ? !flag : state.signedIn || localProfile();
-  }
-
   function signEntry() {
     const [step, , flag] = state.sign || [];
-    if (!step && !sign.isConnected && !firstDevice.isConnected) return;
     const show = step && state.mode === "ready" && !state.removed && !state.joining && !state.enter;
-    const home = show && !state.hasRooms && !showChats() && !state.ring && state.pair?.t !== "Rung";
     const busy = step === "Going" || step === "Back" || step === "Rings";
     const missing = step === "In" && flag;
     const retry = step === "Failed" || (step === "Going" && state.beforeSign?.[0] === "Failed");
-    if (home && step === "In" && !missing && !state.pairDone && !(state.devices?.length > 1)) {
-      const link = front ? page.retrieve : pairStart;
-      if (firstDevice.previousElementSibling !== link) link.after(firstDevice);
-    } else firstDevice.remove();
-    const me = show && (state.hasRooms || state.signedIn || localProfile()) && body.querySelector("input");
-    sign.disabled = busy || !!state.pair || !!state.ring || state.clearing;
+    const me = show && dialog.open && dialog.classList.contains("account");
+    const before = body.querySelector("#account-pair");
+    sign.disabled = busy || !!state.pair || !!state.ring || !!state.clearing;
     if (me && state.signedIn) {
       setText(signed, missing ? w.signedIn + "\n" + w.missingChats : w.signedIn);
-      if (!body.contains(signed)) body.insertBefore(signed, body.querySelector("#sign-in, #open-devices, .danger"));
+      if (!body.contains(signed)) body.insertBefore(signed, before);
     } else signed.remove();
-    const plainLogin = step === "Out" && !(front && localProfile());
-    if (home && !me && (plainLogin || retry || busy || missing)) {
-      const place = front ? page.sign : invite.parentNode;
-      if (sign.parentNode !== place) front ? place.append(sign) : invite.before(sign);
-      setText(sign, retry ? w.tryAgain : busy ? "…" : missing ? w.bringChats : w.login);
-      sign.classList.toggle("bring", missing || (retry && lang !== "ja"));
-      label(sign, busy ? w.signingIn : retry ? w.tryAgain : missing ? w.bringChats : w.signIn);
-    } else if (me && (step !== "In" || missing)) {
-      if (sign.parentNode !== body) body.insertBefore(sign, body.querySelector("#open-devices, .danger"));
+    if (me && step === "In" && !missing && !state.pairDone && !(state.devices?.length > 1)) {
+      if (firstDevice.previousElementSibling !== signed) signed.after(firstDevice);
+    } else firstDevice.remove();
+    if (me && (step !== "In" || missing)) {
+      if (sign.parentNode !== body) body.insertBefore(sign, before);
       setText(sign, busy ? w.signingIn : retry ? w.tryAgain : missing ? w.bringChats : w.signIn);
       sign.removeAttribute("aria-label");
       sign.removeAttribute("title");
+    } else if (front && show && !me && !state.signedIn && !state.ring && state.pair?.t !== "Rung") {
+      if (sign.parentNode !== page.sign) page.sign.prepend(sign);
+      setText(sign, retry ? w.tryAgain : busy ? "…" : w.login);
+      label(sign, busy ? w.signingIn : retry ? w.tryAgain : w.signIn);
     } else sign.remove();
   }
 
@@ -1596,7 +1506,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     else dialog.removeAttribute("closedby");
     byId("dialog-close").disabled = moving;
     if (now.t === "Phone") {
-      panel(now.fromComputer ? w.pairToPhone : w.pairToComputer, element("p", w.phoneHow));
+      panel(w.pairToPhone, element("p", w.phoneHow));
       dialog.className = "pair";
       return;
     }
@@ -1673,12 +1583,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     return svg;
   }
 
-  function hasOptions(r) {
-    if (!r.channel) return false;
-    if (r.channel.may_remove || r.channel.may_leave || (mobile.matches && r.humans) || r.folded) return true;
-    return !!roomAIs(r, w).members.size || canFold(r);
-  }
-
   function menu(focusId) {
     const r = state.current;
     const buttons = [], updates = [];
@@ -1689,7 +1593,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       const icon = element("span", "", "avatar");
       const dot = element("i", "", "online");
       icon.setAttribute("aria-hidden", "true");
-      icon.append(ai.querySelector(".bot").cloneNode(true), dot);
+      icon.classList.toggle("mine", !!link.owner_is_me);
+      icon.append(robot(), dot);
       const info = element("span", "", "identity");
       const product = element("small");
       const owner = element("bdi");
@@ -1717,17 +1622,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       });
       buttons.push(row);
     }
-    const people = buttons.length;
-    if (mobile.matches && r.humans) {
-      const show = byId("people-action").content.querySelector("button").cloneNode(true);
-      show.append(w.showBoth, menuIcon());
-      show.onclick = () => {
-        // Replace the menu in the same history entry so Back returns to the chat.
-        closePanel();
-        showPeople();
-      };
-      buttons.push(show);
-    }
+    const members = buttons.length;
     if (r.folded || canFold(r)) {
       const collapse = !r.folded;
       const fold = button(collapse ? w.foldAI : w.unfoldAI, () => {
@@ -1740,7 +1635,36 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       fold.prepend(menuIcon(collapse ? "M7.35 4.26L12 8.9L16.65 4.26M7.35 19.74L12 15.1L16.65 19.74" : "M7.35 8.52L12 3.87L16.65 8.52M7.35 15.48L12 20.13L16.65 15.48"));
       buttons.push(fold);
     }
-    if (people && buttons.length > people) buttons[people].classList.add("separate");
+    const account = button(w.account, () => profile(), "next");
+    account.id = "menu-me";
+    account.prepend(avatar(currentAvatar));
+    account.append(menuIcon());
+    const pair = button(syncLabel, startPair);
+    pair.id = "menu-pair";
+    pair.prepend(menuIcon("M8 3h8q2 0 2 2v14q0 2-2 2H8q-2 0-2-2V5q0-2 2-2Zm3 15h2"));
+    updates.push(() => { pair.disabled = !canPair(); });
+    const privacy = button(w.privacy, showPrivacy);
+    privacy.id = "menu-privacy";
+    privacy.prepend(menuIcon("M4 6l8-3 8 3v5q0 7-8 10-8-3-8-10Zm5 6 2 2 4-5"));
+    buttons.push(account, pair, privacy);
+    if (download) {
+      const app = download(Object.assign(element("a", w.download), { id: "menu-app" }));
+      app.prepend(menuIcon("M12 3v12m-5-5 5 5 5-5M4 16v3q0 2 2 2h12q2 0 2-2v-3"));
+      buttons.push(app);
+    }
+    if (members) buttons[members].classList.add("separate");
+    // The invitation can outlive a discarded draft. Its contents remain inspectable.
+    if (waiting(r) && r.task) {
+      const preview = element("details");
+      const task = element("p", r.task);
+      task.dir = "auto";
+      preview.append(element("summary", w.preview), task);
+      updates.push(() => {
+        preview.hidden = !waiting(r) || !r.task;
+        setText(task, r.task);
+      });
+      buttons.push(preview);
+    }
     if (r.channel?.may_remove || r.channel?.may_leave) {
       const id = r.channel.peer_user_id, end = r.channel.may_remove;
       // An expired invitation may still be left, as indicated by the runtime.
@@ -1761,7 +1685,6 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       updates.push(() => { exit.disabled = !allowed(); });
       buttons.push(exit);
     }
-    if (!buttons.length) return dismiss();
     const title = () => {
       const peer = peerName(r, w);
       return peer !== w.peer ? named(w.chatWith, peer) : w.details;
@@ -1850,7 +1773,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     panel(w.devices);
     const back = () => {
       if (state.devicePage !== page) return;
-      profile(true);
+      profile(true, true);
       body.querySelector("input").value = draft;
       (byId("open-devices") || byId("dialog-close")).focus({ preventScroll: true });
     };
@@ -1882,7 +1805,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function deviceEntry() {
     const entry = byId("open-devices");
     if (state.devices?.length > 1) {
-      if (entry || !body.querySelector("input")) return;
+      if (entry || !dialog.classList.contains("account") || !body.querySelector("input")) return;
       const manage = button(w.devices, openDevices);
       manage.id = "open-devices";
       body.insertBefore(manage, body.querySelector(".danger"));
@@ -1903,38 +1826,95 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     }
   }
 
-  function profile(restoring = false) {
+  // Both root sheets dismiss on the backdrop, Escape, Back or a downward drag.
+  const handle = dialog.querySelector("header");
+  let drag;
+  handle.onpointerdown = e => {
+    if (mobile.matches && e.isPrimary && dialog.classList.contains("sheet")) {
+      handle.setPointerCapture(e.pointerId);
+      drag = e.clientY;
+    }
+  };
+  handle.onpointercancel = () => { drag = null; };
+  handle.onpointerup = e => {
+    if (e.isPrimary && drag != null && e.clientY - drag > 36 && dialog.classList.contains("sheet")) dismiss();
+    drag = null;
+  };
+  function sheet(kind) {
+    dialog.className = "sheet " + kind;
+    dialog.scrollTop = 0;
+    const heading = byId("dialog-title");
+    heading.tabIndex = -1;
+    heading.focus({ preventScroll: true });
+  }
+
+  function profile(full = true, restoring = false) {
+    const preview = element("span", "", "my-avatar");
+    preview.append(avatar(currentAvatar));
     const field = element("input");
     field.autocomplete = "off";
     field.value = state.name;
     field.placeholder = w.optional;
     field.setAttribute("aria-label", w.name);
+    const name = element("div", "", "profile-name");
+    name.append(preview, field);
+    const grid = element("div", "", "avatar-grid");
+    grid.setAttribute("role", "group");
+    grid.setAttribute("aria-label", w.avatar);
+    const presets = w.presets.split(" ");
+    for (let i = 0; i < avatarCount; i++) {
+      const choice = button("", () => {
+        chosen = i;
+        saveAvatar(i);
+        refreshAvatar();
+        state.updateOptions?.();
+      });
+      choice.setAttribute("aria-label", presets[i]);
+      choice.setAttribute("aria-pressed", String(i === currentAvatar));
+      choice.append(avatar(i));
+      grid.append(choice);
+    }
     const save = button(w.save, () => {
       if (save.disabled) return;
       save.disabled = true;
       state.save = save;
       if (!command("SetDisplayName", userText(field.value))) save.disabled = false;
     }, "primary");
+    save.id = "save-name";
     field.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) save.click(); };
-    const privacy = button(w.privacy, showPrivacy);
-    panel(w.name, field, element("p", w.visible, "hint"), save, privacy);
-    const pair = button(phone ? w.pairToComputer : w.pairToPhone, startPair);
-    if (download) privacy.after(download(Object.assign(element("a", w.getApp), { id: "get-app" })));
-    const erase = button(w.clearDevice, confirmClear, "danger");
-    // Keep the same input, focus and selection through account and device changes.
-    state.updateOptions = () => {
-      if (state.canPair && !pair.isConnected) privacy.after(pair);
-      pair.disabled = !!state.ring;
-      if (state.rooms.size || state.name || state.signedIn) {
-        if (!erase.isConnected) body.append(erase);
-      } else erase.remove();
-    };
-    state.updateOptions();
-    signEntry();
-    deviceEntry();
-    if (!phone && !restoring) {
+    panel(w.avatar, name, grid, element("p", w.visible, "hint"), save);
+    sheet("profile");
+    const more = button(w.accountPrivacy, account);
+    more.id = "account-privacy";
+    if (full) account();
+    else body.append(more);
+    if (full && !mobile.matches && !phone && !restoring) {
       field.focus();
       field.select();
+    }
+
+    function account() {
+      clicks.shown();
+      more.remove();
+      dialog.classList.add("account");
+      setText(byId("dialog-title"), w.account);
+      const pair = button(syncLabel, startPair);
+      pair.id = "account-pair";
+      const privacy = button(w.privacy, showPrivacy);
+      privacy.id = "account-info";
+      const erase = button("", confirmClear, "danger");
+      body.append(pair, privacy);
+      if (download) body.append(download(Object.assign(element("a", w.download), { id: "get-app" })));
+      body.append(erase);
+      // Keep the input and its selection through account and device changes.
+      state.updateOptions = () => {
+        pair.disabled = !canPair();
+        erase.hidden = !(state.rooms.size || state.name || state.signedIn || chosen != null);
+        setText(erase, state.signedIn ? w.signOutClear : w.clearDevice);
+      };
+      state.updateOptions();
+      signEntry();
+      deviceEntry();
     }
   }
 
@@ -1947,7 +1927,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function confirmClear() {
-    confirm(w.confirmClear, "", clearDetail, w.clear, () => clear(false, !!state.elsewhere));
+    confirm(state.signedIn ? w.confirmSignOut : w.confirmClear, "", clearDetail, w.clear, () => clear(false, !!state.elsewhere));
   }
 
   // What the question said of their other devices holds for every retry.
@@ -1965,6 +1945,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   function cleared(removed = false, by = "") {
     finishInvite(null);
+    commaBack = null;
     commaMod?.clearCommaSession?.();
     stopActivity();
     clearRing();
@@ -1987,7 +1968,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     state.fresh.firstVisit = !removed && !!page;
     // Drawing the empty page tells the core that the chat it was told of
     // is not open any more. It may still be there, in the list.
-    state.name = state.readyRoom = "";
+    state.name = state.readyRoom = state.identity = "";
+    chosen = undefined;
+    saveAvatar(null);
+    refreshAvatar();
     state.ws = undefined;
     state.doubts.clear();
     state.activity.clear();
@@ -2067,7 +2051,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       list.close();
       tell("");
       edit(takeDraft(from.channel_id));
-      sample.append(offer);
+      interruption.append(offer);
       pane.classList.add("joining");
       join();
     }, "primary");
@@ -2098,7 +2082,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   function joinHelp(r) {
-    const area = byId("chat-help");
+    const area = byId("notice");
     const status = lines(r.error || w.joining);
     status.setAttribute("role", "status");
     const actions = element("div", "", "chat-actions");
@@ -2240,7 +2224,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         }
         break;
       }
-      case "HydrateProfile": state.name = y; break;
+      case "HydrateProfile": state.name = y; state.identity = x || state.identity; break;
       case "DisplayNameSaveDone":
         if (body.contains(state.save)) {
           if (x) { dismiss(); tell(w.saved); }
@@ -2253,6 +2237,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         state.hasRooms = true;
         const r = get(x.channel_id);
         r.channel = x;
+        state.identity ||= x.people?.find(p => p.me)?.user_id;
         if (kept) {
           state.removed.querySelector("p").append("\n", w.keptHere);
           if (state.mode === "ready" && !dialog.open && !occupied()) showList();
@@ -2292,8 +2277,11 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
         else if (y) state.activity.add(x);
         else state.activity.delete(x);
         break;
-      case "AccountSwitched": state.activity.clear(); state.drafts.clear(); break;
-      case "ChatPeople": get(x).channel.people = y; break;
+      case "AccountSwitched": state.identity = ""; state.activity.clear(); state.drafts.clear(); break;
+      case "ChatPeople":
+        get(x).channel.people = y;
+        state.identity ||= y.find(p => p.me)?.user_id;
+        break;
       case "ChatOver": {
         const r = get(x);
         r.channel.over = y;
@@ -2444,7 +2432,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     document.documentElement.classList.remove("starting");
   }
 
-  function ready(scanning = false) {
+  function ready(scanning = false, syncing = false) {
     if (state.locked || state.mode === "ready") return;
     const retry = state.mode === "blocked";
     state.mode = "ready";
@@ -2473,7 +2461,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     else if (!scanning && !state.removed && state.current === fresh && composer.hasAttribute("data-send")) compose();
     composer.removeAttribute("data-send");
     draw();
-    if (!phone && !scanning && state.canPair && !navigator.connection?.saveData) {
+    // A returning device already needs the sync module. Leave the QR
+    // encoder and pairing UI on demand for that visit.
+    if (!phone && !scanning && !syncing && state.canPair && !navigator.connection?.saveData) {
       setTimeout(() => {
         if (window.requestIdleCallback) window.requestIdleCallback(warmPair);
         else warmPair();
@@ -2495,12 +2485,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     state.activity.clear();
     cancelCopy();
     finishInvite(null);
+    commaBack = null;
     commaMod?.clearCommaSession?.();
     hold();
     state.clearing = false;
     state.save = null;
     byId("dialog-close").disabled = false;
-    state.people?.close();
     closePanel();
     list.close();
     root.hidden = root.inert = true;
@@ -2538,20 +2528,17 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     preview(text);
   };
   submit.onpointerdown = e => e.preventDefault();
-  invite.onpointerdown = ai.onpointerdown = e => {
+  for (const b of buttons) b.onpointerdown = e => {
     if (!mobile.matches && e.button === 0 && document.activeElement === composer) e.preventDefault();
   };
   submit.onclick = e => {
     const r = state.enter || state.current;
     if (samePress(e, r)) compose();
   };
-  invite.onclick = () => fromWindow(false);
-  ai.onclick = () => openAiSheet();
-  split.onclick = () => {
-    if (!wide.matches) return showPeople();
-    state.current.sides = !state.current.sides;
-    draw();
+  homeInvite.onclick = invite.onclick = e => {
+    if (samePress(e, state.current) && waiting(state.current)) fromWindow(false);
   };
+  homeAI.onclick = ai.onclick = e => { if (samePress(e, state.current)) openAiSheet(); };
   byId("history").onclick = backFromRoom;
 
   let rowClick;
@@ -2577,8 +2564,9 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   };
 
   function newChat() { select(state.fresh); }
-  byId("new-chat").onclick = byId("list-new").onclick = newChat;
-  byId("app-me").onclick = byId("profile").onclick = () => profile();
+  byId("list-new").onclick = newChat;
+  byId("app-me").onclick = quickProfile;
+  byId("profile").onclick = () => profile();
   byId("more").onclick = () => menu();
   byId("list-close").onclick = () => { list.close(); draw(); };
   byId("dialog-close").onclick = dismiss;
@@ -2611,7 +2599,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       }
     }, true);
   }
-  mobile.onchange = wide.onchange = draw;
+  mobile.onchange = draw;
   // If the first paint already has the site, storage has positively
   // reported no chat database. Mount its actions in the same turn.
   if (startOnSite && root.classList.contains("front")) empty();

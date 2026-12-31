@@ -1,7 +1,7 @@
 // Shared browser chat harness for packages/link_web_app/site/tests/chat-*.test.mjs.
 // Node 24 and Chrome. Set CHROME to the browser executable if needed.
 import assert from "node:assert/strict";
-import { uiBrowser } from "./chrome.mjs";
+import { uiBrowser, waitFor } from "./chrome.mjs";
 
 export const myAI = { channel_id: "old", link_id: "L", owner_is_me: true,
   state: "Connected", agent_label: "Claude", label: "我的 AI", call_back: "return" };
@@ -23,7 +23,7 @@ export async function chat(t) {
     offline, downloadThroughput: -1, uploadThroughput: -1, latency: 0,
   });
   const commands = async name => (await read("sent")).filter(c => c.t === name).map(c => c.a);
-  const visible = selector => read(`!!document.querySelector(${JSON.stringify(selector)})?.offsetWidth`);
+  const visible = selector => read(`!!document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect().width`);
   async function run(expression) {
     await read(expression);
     await frame();
@@ -91,14 +91,14 @@ export async function chat(t) {
   async function known(channel_id, link_id = "L") {
     await emit("HydrateLink", { channel_id, link_id, owner_is_me: true, state: "WaitingRedeem" });
   }
-  async function deliverFirst(request, expected) {
+  async function deliverFirst(request, expected, sent_at_ms = "500") {
     await made("old", request);
     const [[channel_id, id, body]] = await commands("SendMessage");
     assert.deepEqual([channel_id, body], ["old", expected]);
     await event(
       { t: "HydrateMessage", previous: -1, position: 0, a: [{
         channel_id, seq: "1", row: "0", note: { t: "Said", a: [] },
-        shown_body: body, author: "Lin", mine: true, agent: false, sent_at_ms: "500",
+        shown_body: body, author: "Lin", mine: true, agent: false, sent_at_ms,
       }] },
       { t: "MessageSendResult", a: [id, channel_id, true, false, ""] },
     );
@@ -121,19 +121,24 @@ export async function chat(t) {
     await deliverFirst(request, "first");
   }
 
-  async function newDraft(fromList) {
-    if (!fromList) {
-      assert(await visible("#new-chat"));
-      return tap("#new-chat");
-    }
+  async function newDraft(touch = false) {
     assert(!await visible("#new-chat"));
-    await tap("#history", null, 8, true);
-    assert.deepEqual(await speech("#list-new"), ["新聊天", undefined]);
-    await tap("#list-new", null, 8, true);
+    await tap("#history", null, 8, touch);
+    const [name, description] = await speech("#list-new");
+    assert(name && !description);
+    assert.equal(name, await read('document.getElementById("list-new").innerText'));
+    await tap("#list-new", null, 8, touch);
+  }
+
+  async function localAI(selector = "#copy-ai", touch = false) {
+    await tap(selector, null, null, touch);
+    const action = ".picker #dialog-body > button:nth-child(2)";
+    await waitFor(read, action);
+    await tap(action, null, null, touch);
   }
 
   return {
-    open, back, read, frame, tap, key, type, cdp, enter, network, commands, visible, run, event, emit, newDraft,
+    localAI, open, back, read, frame, tap, key, type, cdp, enter, network, commands, visible, run, event, emit, newDraft,
     say, mount, resume, made, known, deliverFirst, speech, firstMessage,
   };
 }
@@ -142,7 +147,7 @@ export async function copyChat(t) {
   const page = await chat(t);
   const { open, run, read, resume } = page;
   const copied = "已复制，等你的 AI 进来…", refused = "没复制成，先别贴，再点一次";
-  const hint = () => read('document.querySelector("#ai-hint").textContent');
+  const hint = () => read('document.querySelector("#ai-status").textContent');
   const note = () => read('document.querySelector("#chat-note").textContent');
   const wait = ms => run(`new Promise(r => setTimeout(r, ${ms}))`);
 

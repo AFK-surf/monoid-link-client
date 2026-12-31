@@ -2,6 +2,7 @@
 // Pause the animations, so the result does not depend on the speed of CI.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { waitFor } from "./chrome.mjs";
 import { chat } from "./chat-harness.mjs";
 
 async function during(t) {
@@ -21,10 +22,8 @@ async function during(t) {
         const turn = window.turn = start(draw);
         turn.ready.then(() => {
           if (${back}) {
-            const tabs = document.getElementById("use-tabs");
-            const width = document.getElementById("use-0").offsetWidth;
-            window.siteReady = width > 0 && tabs.style.getPropertyValue("--wide") === width + "px" &&
-              !!document.querySelector("#example .msg-center .msg-row");
+            window.siteReady = editor.offsetWidth > 0 && document.querySelector("#home-actions").offsetWidth > 0 &&
+              !!document.querySelector("#site-profile img.face");
           }
           for (const a of document.getAnimations()) {
             if (a.effect.pseudoElement?.startsWith("::view-transition")) a.pause();
@@ -33,7 +32,8 @@ async function during(t) {
         return turn;
       };`);
     await type("Meet Friday");
-    await tap(back ? "#brand" : "#send");
+    if (back) await tap("#history");
+    await tap(back ? "#list-brand" : "#send");
     await read("turn.ready.then(() => true)");
     if (back) assert(await read("siteReady"));
   }
@@ -56,12 +56,18 @@ async function during(t) {
 }
 
 test("a second press as the chat expands copies once, even if the chat gets its id while held", async t => {
-  const { begin, press, made, read, commands } = await during(t);
+  const { begin, press, tap, made, read, commands } = await during(t);
   for (const touch of [false, true]) {
     for (const ai of [false, true]) {
       await begin(false, touch);
       const [[, request]] = await commands("StartChatLinkOnly");
       await press(ai ? "copy-ai" : "invite", touch, () => made("new", request));
+      if (ai) {
+        const local = ".picker #dialog-body > button:nth-child(2)";
+        await waitFor(read, local);
+        assert.deepEqual(await read("copied"), []);
+        await tap(local, null, null, touch);
+      }
       assert.deepEqual(await read("[copied, window.activeCopy]"), [[ai ? "instructions" : "link"], true]);
       assert.deepEqual(await commands(ai ? "WordsFor" : "LinkFor"), [["new"]]);
       assert.equal((await commands("StartChatLinkOnly")).length, 1);
@@ -80,7 +86,7 @@ test("cancel, drag off, move the button or switch chats while holding an invitat
       if (how === "move") await run("document.getElementById('invite').style.translate='0px 100px'");
       if (how === "other") {
         await made("new", request);
-        await run("document.getElementById('new-chat').click()");
+        await run("document.getElementById('history').click(); document.getElementById('list-new').click()");
       }
       if (how === "clear") await emit("LocalChatsCleared");
     }, touch || how === "away");
@@ -110,8 +116,7 @@ test("a snapshot cannot start sign-in or send another message, but the site link
   for (const touch of [false, true]) {
     for (const id of ["sign-in", "send", "site-app", "source"]) {
       const link = id === "site-app" || id === "source";
-      await begin(link, touch, id === "sign-in");
-      if (id === "source") await run('document.querySelector("#site-bar nav a").id = "source"');
+      await begin(link || id === "sign-in", touch, id === "sign-in");
       if (id === "send") await type("K");
       await run(`
         window.called = [];
@@ -140,13 +145,14 @@ test("typing can continue as soon as the first message expands the chat", async 
   }
 });
 
-test("pressing the logo or Open chats still works when the chat gets its id while held", async t => {
+test("pressing History or Open chats still works when the chat gets its id while held", async t => {
   const { begin, press, made, read, commands } = await during(t);
   for (const home of [true, false]) {
     await begin(false, false);
     const [[, request]] = await commands("StartChatLinkOnly");
     const arrive = () => made("new", request);
-    await press("brand", false, home ? arrive : undefined);
+    await press("history", false, home ? arrive : undefined);
+    await press("list-brand", false);
     await read("turn.ready.then(() => true)");
     assert.equal(await read("document.getElementById('site').hidden"), false);
     await press("site-chats", false, home ? undefined : arrive);
@@ -185,8 +191,8 @@ test("double tapping Open chats does not open More, but a tap elsewhere still wo
     assert.deepEqual(await read(`[document.getElementById("site").hidden,
       document.getElementById("chat-dialog").open, document.getElementById("chat-list").open]`), [true, false, !repeat]);
     if (repeat) {
-      // The button at the same spot must still work on a later tap.
-      await touch(open, first + 1);
+      // The menu must still work on a later tap.
+      await touch(await point("more"), first + 1);
       await frame();
       assert.equal(await read('document.getElementById("chat-dialog").open'), true);
     }
