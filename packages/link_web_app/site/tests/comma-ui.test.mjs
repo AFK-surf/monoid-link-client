@@ -47,10 +47,20 @@ test("Web #copy-ai opens Comma picker, joins via loopback without overwriting cl
         : [place, "LinkOf", place, link, "20000"],
     });
   `);
+  const waitFor = async expr => {
+    for (let i = 0; i < 60; i++) {
+      if (await c.read(expr)) return;
+      await c.read("new Promise(r => setTimeout(r, 50))");
+    }
+    throw new Error(`timed out waiting for: ${expr}`);
+  };
   await c.resume(channel("old", "peer"));
   await c.read("chat.ready()");
   await c.read("new Promise(r => setTimeout(r, 500))");
+  assert.equal(await c.read('document.querySelector("#copy-ai span").textContent'), "叫上我的 AI");
+  assert.equal(await c.read('document.querySelector("#ai-hint").textContent'), "");
   await c.tap("#copy-ai");
+  await waitFor('document.querySelector("#chat-dialog").open && document.querySelector("#dialog-title").textContent === "叫上我的 AI"');
 
   // Signed-out picker shows OAuth button & local AI copy button.
   assert.equal(await c.read('document.querySelector("#dialog-title").textContent'), "叫上我的 AI");
@@ -71,10 +81,11 @@ test("Web #copy-ai opens Comma picker, joins via loopback without overwriting cl
   })()`);
   await c.read("copied.length = 0");
   await c.tap("#copy-ai");
+  await waitFor('document.querySelector("#chat-dialog").open && document.querySelectorAll("#dialog-body button").length === 2');
   const btnsIn = await c.read('[...document.querySelectorAll("#dialog-body button")].map(b => b.textContent)');
   assert.deepEqual(btnsIn, ["拉入 Comma", "复制指令给本地 AI"]);
   await c.read('document.querySelectorAll("#dialog-body button")[0].click()');
-  await c.read('new Promise(r => setTimeout(r, 150))');
+  await waitFor('joinCalls.length === 1 && !document.querySelector("#chat-dialog").open');
   const calls = await c.read("joinCalls");
   assert.equal(calls.length, 1);
   assert.equal(calls[0].auth, "Bearer cm_browser_tok");
@@ -89,11 +100,13 @@ test("Web #copy-ai opens Comma picker, joins via loopback without overwriting cl
   // Credits-empty fallback.
   await c.read('joinMode = "credits"');
   await c.tap("#copy-ai");
+  await waitFor('document.querySelector("#chat-dialog").open && document.querySelectorAll("#dialog-body button").length === 2');
   await c.read('document.querySelectorAll("#dialog-body button")[0].click()');
-  await c.read('new Promise(r => setTimeout(r, 150))');
+  await waitFor('document.querySelector("#dialog-body").textContent.includes("Comma 免费额度已用完")');
   const creditText = await c.read('document.querySelector("#dialog-body").textContent');
   assert.match(creditText, /Comma 免费额度已用完/);
   assert.equal(await c.read('document.querySelector("#dialog-body a").href'), "https://comma.surf/");
+  assert.equal(await c.read('document.querySelector("#dialog-body a").className'), "primary");
   assert.equal(await c.read('document.querySelector("#dialog-body button").textContent'), "改用本地 AI");
   assert.doesNotMatch(await c.read('document.querySelector("#ai-hint").textContent'), /没复制成/);
 
@@ -101,8 +114,9 @@ test("Web #copy-ai opens Comma picker, joins via loopback without overwriting cl
   await c.read('document.querySelector("#chat-dialog").close()');
   await c.read('joinMode = "fail"');
   await c.tap("#copy-ai");
+  await waitFor('document.querySelector("#chat-dialog").open && document.querySelectorAll("#dialog-body button").length === 2');
   await c.read('document.querySelectorAll("#dialog-body button")[0].click()');
-  await c.read('new Promise(r => setTimeout(r, 150))');
+  await waitFor('document.querySelector("#dialog-body").textContent.includes("Comma 暂时没能加入这个聊天")');
   const failText = await c.read('document.querySelector("#dialog-body").textContent');
   assert.match(failText, /Comma 暂时没能加入这个聊天/);
   const failBtns = await c.read('[...document.querySelectorAll("#dialog-body button")].map(b => b.textContent)');
@@ -111,14 +125,14 @@ test("Web #copy-ai opens Comma picker, joins via loopback without overwriting cl
   // Privacy dialog appends both Comma boundary lines lazily.
   await c.read('document.querySelector("#chat-dialog").close()');
   await c.read('document.querySelector("#profile")?.click() || document.querySelector("#app-me")?.click()');
-  await c.read('new Promise(r => setTimeout(r, 100))');
+  await waitFor('document.querySelector("#chat-dialog").open && [...document.querySelectorAll("#dialog-body button")].some(x => x.textContent.includes("隐私"))');
   const openedPriv = await c.read(`(() => {
     const b = [...document.querySelectorAll("#dialog-body button")].find(x => x.textContent.includes("隐私"));
     if (b) { b.click(); return true; }
     return false;
   })()`);
   assert.equal(openedPriv, true, "privacy button in account dialog");
-  await c.read('new Promise(r => setTimeout(r, 150))');
+  await waitFor('document.querySelector("#dialog-body").textContent.includes("link.monoid.build 保持零信任")');
   const privText = await c.read('document.querySelector("#dialog-body").textContent');
   assert.match(privText, /link\.monoid\.build 保持零信任/);
   assert.match(privText, /完全隔离你在 Comma 内的个人邮件、文档和记忆/);

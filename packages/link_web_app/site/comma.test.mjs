@@ -578,8 +578,9 @@ test("openCommaSheet and handleCommaCallback cover picker, OAuth resume, 401 re-
     const creditRes = await creditSheet.start();
     assert.equal(creditRes.error, "insufficient_credits");
     assert.equal(body.children[0].textContent, "Comma 免费额度已用完。可前往 Comma 补充额度，或改用电脑上的本地 AI。");
-    assert.equal(body.children[1].children[0].textContent, "改用本地 AI");
-    assert.equal(body.children[1].children[1].href, mod.COMMA_HOME_URL);
+    assert.equal(body.children[1].children[0].href, mod.COMMA_HOME_URL);
+    assert.equal(body.children[1].children[0].className, "primary");
+    assert.equal(body.children[1].children[1].textContent, "改用本地 AI");
 
     // Signed-in picker encountering 401 clears session and reverts to sign-in picker
     const unauthSheet = mod.openCommaSheet(hooks, {

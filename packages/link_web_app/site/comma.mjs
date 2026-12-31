@@ -708,12 +708,12 @@ function renderError(view, hooks, w, code, onRetry) {
   const msg = makeEl("p", credits ? w.creditsEmpty : w.joinFailed);
   const actions = makeEl("div", "", "choices");
   if (credits) {
-    const localBtn = makeBtn(w.useLocal, () => hooks.copyLocalAi(), "primary");
-    const link = makeEl("a", w.topUp);
+    const link = makeEl("a", w.topUp, "primary");
     link.href = COMMA_HOME_URL;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    actions.append(localBtn, link);
+    const localBtn = makeBtn(w.useLocal, () => hooks.copyLocalAi());
+    actions.append(link, localBtn);
   } else {
     const retryBtn = makeBtn(w.retry, onRetry, "primary");
     const localBtn = makeBtn(w.useLocal, () => hooks.copyLocalAi());
