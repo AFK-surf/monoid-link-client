@@ -577,7 +577,7 @@ test("R6-1: heartbeat ping/pong, immediate teardown on unexpected close, bounded
     const firstIsA = ws0.url.includes("a.pop.monoid.stream");
     ws0.onopen();
     assert.equal(intervals.length, 1);
-    assert.equal(intervals[0].ms, 5000);
+    assert.equal(intervals[0].ms, 500);
     intervals[0].fn();
     assert.deepEqual(ws0.sent.at(-1), { type: "ping", client_ms: 1700000000000 });
     ws0.onmessage({ data: JSON.stringify({ type: "pong", client_ms: 1700000000000 }) });
@@ -623,11 +623,16 @@ test("R6-1: heartbeat ping/pong, immediate teardown on unexpected close, bounded
     assert.equal(states.at(-1).reconnecting, false);
     assert.deepEqual(timeoutDelays, [1000, 2000, 4000]);
 
-    // Manual retryReconnect resets budget and dials again.
+    // Manual retryReconnect resets budget and dials again; disconnect() clears its heartbeat timer.
     await client.retryReconnect();
     assert.equal(sockets.length, 5);
     assert.equal(refreshCount, 4);
+    sockets[4].onopen();
+    const lastInterval = intervals.at(-1);
+    assert.equal(lastInterval.ms, 500);
+    assert.equal(clearedIntervals.includes(lastInterval.id), false);
     client.disconnect(false);
+    assert.equal(clearedIntervals.includes(lastInterval.id), true);
   } finally {
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;

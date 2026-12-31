@@ -661,6 +661,7 @@ export function createMeetingClient({
   onError = () => {},
   refreshTicket = null,
   reconnectBackoffsMs = [1000, 2000, 4000],
+  pingIntervalMs = 500,
 }) {
   const slotsCount = maxVideoSlots === 16 ? 16 : 4;
   let active = null; // { ws, pc, pop, pingTimer, iceQueue, remoteVideoByMid, audioMid, screenMid, camMid, connected }
@@ -1047,7 +1048,7 @@ export function createMeetingClient({
       if (conn.pingTimer) clearInterval(conn.pingTimer);
       conn.pingTimer = setInterval(() => {
         sendSignal(conn.ws, { type: "ping", client_ms: nowMs() });
-      }, 5000);
+      }, pingIntervalMs);
       if (!isMoveCandidate) emitState({ connected: true });
     };
     conn.ws.onmessage = ev => {
