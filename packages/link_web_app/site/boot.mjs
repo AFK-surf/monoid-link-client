@@ -285,7 +285,7 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
         if (commaBack && assets.comma) {
           const query = commaBack;
           commaBack = null;
-          import(assets.comma).then(m => m.handleCommaCallback(query, chat.comma), () => {});
+          chat.handleCommaCallback(query);
         }
         return;
       default: clock.handle(kind, arg);

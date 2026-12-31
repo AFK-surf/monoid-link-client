@@ -160,11 +160,19 @@ function mapCommaAuthError(status, bodyCode) {
     default:
       break;
   }
-  if (status === 400) return "invalid_afk_id_request";
-  if (status === 401) return "invalid_afk_id_token";
-  if (status === 403) return "disabled";
-  if (status === 503) return "afk_id_provider_unavailable";
+  if (status === 400) return bodyCode || "invalid_afk_id_request";
+  if (status === 401) return bodyCode || "invalid_afk_id_token";
+  if (status === 403) return bodyCode || "disabled";
+  if (status === 503) return bodyCode || "afk_id_provider_unavailable";
   return bodyCode || "comma_auth_error";
+}
+
+function parseRetryAfterSeconds(data) {
+  const val = data && typeof data === "object" ? data.retry_after_seconds : undefined;
+  if (val === null || val === undefined || val === "") return 2;
+  const raw = Number(val);
+  if (!Number.isFinite(raw)) return 2;
+  return Math.min(5, Math.max(1, Math.ceil(raw)));
 }
 
 function mapCommaBotError(status, bodyCode) {
@@ -432,12 +440,17 @@ async function commaAuthedFetch({ commaOrigin, token, method, path, body, fetchI
   }
   const data = await readJsonSafe(resp);
   if (!resp.ok) {
-    return {
+    const code = extractBodyCode(data);
+    const out = {
       ok: false,
       status: resp.status,
-      error: mapCommaBotError(resp.status, extractBodyCode(data)),
+      error: mapCommaBotError(resp.status, code),
       data: null,
     };
+    if (resp.status === 503 && code === "workspace_provisioning") {
+      out.retryAfterSeconds = parseRetryAfterSeconds(data);
+    }
+    return out;
   }
   return { ok: true, status: resp.status, error: null, data };
 }
@@ -470,7 +483,11 @@ export async function joinCommaBot({
     fetchImpl,
   });
   if (!res.ok) {
-    return { ok: false, httpStatus: res.status, error: res.error };
+    const out = { ok: false, httpStatus: res.status, error: res.error };
+    if (res.retryAfterSeconds !== undefined) {
+      out.retryAfterSeconds = res.retryAfterSeconds;
+    }
+    return out;
   }
   return {
     ok: true,
@@ -580,7 +597,7 @@ export function clearCommaSession() {
 
 export function extractMlk3Invite(text) {
   if (typeof text !== "string" || !text) return null;
-  const match = /\b(mlk3_[A-Za-z0-9_-]{5,})\b/.exec(text);
+  const match = /(?<![A-Za-z0-9_-])(mlk3_[A-Za-z0-9_-]{5,})(?![A-Za-z0-9_-])/.exec(text);
   if (!match) return null;
   return validateInvite(match[1]) ? match[1] : null;
 }
@@ -618,6 +635,13 @@ export function commaWords(lang) {
     joining: tr("正在拉入 Comma…", "正在拉入 Comma…", "Adding Comma…", "Comma を追加しています…", "Comma 추가 중…"),
     completing: tr("正在完成登录…", "正在完成登入…", "Completing sign-in…", "ログインを完了しています…", "로그인 완료 중…"),
     joined: tr("Comma 已加入这个聊天。", "Comma 已加入這個聊天。", "Comma joined this chat.", "Comma がこのチャットに参加しました。", "Comma가 이 대화에 참여했어요."),
+    pendingAdmit: tr(
+      "正在等待 Comma 加入这个聊天。",
+      "正在等待 Comma 加入這個聊天。",
+      "Waiting for Comma to join this chat.",
+      "Comma がこのチャットに参加するのを待っています。",
+      "Comma가 이 대화에 참여하기를 기다리는 중이에요.",
+    ),
     creditsEmpty: tr(
       "Comma 免费额度已用完。可前往 Comma 补充额度，或改用电脑上的本地 AI。",
       "Comma 免費額度已用完。可前往 Comma 補充額度，或改用電腦上的本機 AI。",
@@ -641,30 +665,30 @@ export function commaPrivacyLines(lang) {
   const l = pickCommaLang(lang);
   if (l === "zh") {
     return [
-      "服务器不接触你的邮箱和 Comma 登录信息。",
+      "monoid.link 中继服务器不接触你的邮箱和 Comma 登录信息。",
       "拉入 Comma 只开放当前聊天和你手动允许的电脑操作，不会读取你在 Comma 里的个人邮件、文档和记忆。",
     ];
   }
   if (l === "zh-TW") {
     return [
-      "伺服器不接觸你的信箱和 Comma 登入資訊。",
+      "monoid.link 中繼伺服器不接觸你的信箱和 Comma 登入資訊。",
       "拉入 Comma 只開放目前聊天和你手動允許的電腦操作，不會讀取你在 Comma 裡的個人郵件、文件和記憶。",
     ];
   }
   if (l === "ja") {
     return [
-      "サーバーはメールアドレスや Comma のログイン情報に触れません。",
+      "monoid.link の中継サーバーはメールアドレスや Comma のログイン情報に触れません。",
       "Comma を追加しても、このチャットと手動で許可した PC 操作だけが開き、Comma 内の個人メール・文書・記憶は読み取りません。",
     ];
   }
   if (l === "ko") {
     return [
-      "서버는 이메일이나 Comma 로그인 정보에 접근하지 않습니다.",
+      "monoid.link 중계 서버는 이메일이나 Comma 로그인 정보에 접근하지 않습니다.",
       "Comma를 추가해도 현재 대화와 직접 허용한 컴퓨터 작업만 열리며, Comma의 개인 이메일·문서·기억은 읽지 않습니다.",
     ];
   }
   return [
-    "The server never sees your email or Comma sign-in.",
+    "The monoid.link relay never sees your email or Comma sign-in.",
     "Adding Comma only opens this chat and computer actions you allow manually. It cannot read your personal emails, documents, or memory in Comma.",
   ];
 }
@@ -684,7 +708,7 @@ function makeBtn(text, onClick, cls) {
 }
 
 function isCreditsError(code) {
-  return code === "insufficient_credits" || code === "billing_refused";
+  return code === "insufficient_credits";
 }
 
 function renderPicker(view, hooks, w, onStartComma) {
@@ -722,8 +746,12 @@ function renderError(view, hooks, w, code, onRetry) {
   view.body.replaceChildren(msg, actions);
 }
 
-async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate }) {
+async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate, sleepFn }) {
+  const options = { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate, sleepFn };
+  const targetRoomId = hooks.roomId?.() || "";
   const stale = () => mySeq !== sheetSeq;
+  const aborted = () => stale() || (hooks.roomId?.() || "") !== targetRoomId;
+  const sleep = sleepFn || (ms => new Promise(resolve => setTimeout(resolve, ms)));
   if (!hasCommaSession()) {
     renderBusy(view, w, w.openingLogin);
     try {
@@ -741,42 +769,58 @@ async function runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serv
       go(began.url);
       return { ok: true, redirecting: true, url: began.url };
     } catch {
-      if (!stale()) renderError(view, hooks, w, "oauth_error", () => runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate }));
+      if (!stale()) renderError(view, hooks, w, "oauth_error", () => runJoinFlow(view, hooks, w, mySeq, options));
       return { ok: false, error: "oauth_error" };
     }
   }
 
   renderBusy(view, w, w.joining);
   const inviteData = await hooks.requestInvite();
-  if (stale()) return { ok: false, error: "cancelled" };
+  if (aborted()) return { ok: false, error: "cancelled" };
   const invite = inviteData ? extractMlk3Invite(inviteData.text) : null;
   if (!invite) {
-    renderError(view, hooks, w, "invalid_invite", () => runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate }));
+    renderError(view, hooks, w, "invalid_invite", () => runJoinFlow(view, hooks, w, mySeq, options));
     return { ok: false, error: "invalid_invite" };
   }
 
   const sess = getCommaSession();
   const targetOrigin = commaOrigin || sess.commaOrigin;
-  const joined = await joinCommaBot({
-    commaOrigin: targetOrigin,
-    token: sess.token,
-    invite,
-    serverUrl: serverUrl || DEFAULT_SERVER_URL,
-    botName: DEFAULT_BOT_NAME,
-    fetchImpl,
-  });
-  if (stale()) return { ok: false, error: "cancelled" };
+  let joined;
+  let provisioningRetries = 0;
+  for (;;) {
+    joined = await joinCommaBot({
+      commaOrigin: targetOrigin,
+      token: sess.token,
+      invite,
+      serverUrl: serverUrl || DEFAULT_SERVER_URL,
+      botName: DEFAULT_BOT_NAME,
+      fetchImpl,
+    });
+    if (aborted()) return { ok: false, error: "cancelled" };
+    if (
+      !joined.ok &&
+      joined.httpStatus === 503 &&
+      joined.error === "workspace_provisioning" &&
+      provisioningRetries < 4
+    ) {
+      provisioningRetries += 1;
+      await sleep((joined.retryAfterSeconds ?? 2) * 1000);
+      if (aborted()) return { ok: false, error: "cancelled" };
+      continue;
+    }
+    break;
+  }
   if (joined.ok) {
     view.close();
-    hooks.notice?.(w.joined);
+    hooks.notice?.(joined.status === "pending_admit" ? w.pendingAdmit : w.joined);
     return joined;
   }
   if (joined.httpStatus === 401 || joined.error === "unauthorized") {
     clearCommaSession();
-    renderPicker(view, hooks, w, () => runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate }));
+    renderPicker(view, hooks, w, () => runJoinFlow(view, hooks, w, mySeq, options));
     return joined;
   }
-  renderError(view, hooks, w, joined.error, () => runJoinFlow(view, hooks, w, mySeq, { fetchImpl, commaOrigin, serverUrl, storage, cryptoObj, navigate }));
+  renderError(view, hooks, w, joined.error, () => runJoinFlow(view, hooks, w, mySeq, options));
   return joined;
 }
 
@@ -823,6 +867,19 @@ export async function handleCommaCallback(queryString, hooks, options = {}) {
     : typeof res.pendingRoom?.channel_id === "string"
       ? res.pendingRoom.channel_id
       : "";
-  if (pendingRoom) hooks.selectRoom?.(pendingRoom);
+  if (pendingRoom) {
+    const retryMissing = () => {
+      if (mySeq !== sheetSeq) return { ok: false, error: "cancelled" };
+      if (hooks.selectRoom?.(pendingRoom) === true && hooks.roomId?.() === pendingRoom) {
+        return runJoinFlow(view, hooks, w, mySeq, { ...options, commaOrigin: res.commaOrigin });
+      }
+      renderError(view, hooks, w, "room_not_found", retryMissing);
+      return { ok: false, error: "room_not_found" };
+    };
+    if (hooks.selectRoom?.(pendingRoom) !== true || hooks.roomId?.() !== pendingRoom) {
+      renderError(view, hooks, w, "room_not_found", retryMissing);
+      return { ok: false, error: "room_not_found" };
+    }
+  }
   return runJoinFlow(view, hooks, w, mySeq, { ...options, commaOrigin: res.commaOrigin });
 }

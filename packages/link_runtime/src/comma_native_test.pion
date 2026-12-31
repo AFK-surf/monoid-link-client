@@ -24,14 +24,19 @@ fn cmn_get(w : World, target_url : String) -> Int {
   }
 }
 
-fn cmn_auth_header(raw : String) -> String {
+fn cmn_header(raw : String, name_lower : String) -> String {
+  let needle = "\n" + name_lower + ":"
   let hay = "\n" + ascii_lower_str(raw)
-  let at = hay.index_of("\nauthorization: ")
+  let at = hay.index_of(needle)
   if at < 0 { return "" }
-  let start = at + 15
+  let start = at - 1 + needle.length()
   let rest = raw.slice(start, raw.length())
   let end = rest.index_of("\r\n")
   str_trim(if end >= 0 { rest.slice(0, end) } else { rest })
+}
+
+fn cmn_auth_header(raw : String) -> String {
+  cmn_header(raw, "authorization")
 }
 
 test "comma_desktop_oauth_login_native omits resource, enforces cm_ state, and maps auth errors" (w : World) {
@@ -42,6 +47,7 @@ test "comma_desktop_oauth_login_native omits resource, enforces cm_ state, and m
   let reply_body : Mutex[String] = Mutex::new("")
   let redirect_mode = AtomicInt::new(0)
   let seen_body : Mutex[String] = Mutex::new("")
+  let seen_transport : Mutex[String] = Mutex::new("")
   let opened_url : Mutex[String] = Mutex::new("")
   let spoof_status = AtomicInt::new(0)
   let real_status = AtomicInt::new(0)
@@ -56,7 +62,11 @@ test "comma_desktop_oauth_login_native omits resource, enforces cm_ state, and m
         if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
         if method == "POST" && target == "/v1/comma/auth/afk-id" {
           seen_body.update(fn(_old : String) -> String { body })
-          if redirect_mode.load() == 1 {
+          let transport = ascii_lower_str(cmn_header(raw, "x-comma-session-transport"))
+          seen_transport.update(fn(_old : String) -> String { transport })
+          if transport != "bearer" {
+            mock_http_reply(w, cfd, 400, "{\"error\":\"invalid_session_transport\"}")
+          } else if redirect_mode.load() == 1 {
             let _ = tcp_write(w, cfd, "HTTP/1.1 302 Found\r\nLocation: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
           } else {
             let mut rb = ""
@@ -127,6 +137,9 @@ test "comma_desktop_oauth_login_native omits resource, enforces cm_ state, and m
 
     let mut req_body = ""
     seen_body.with_lock(fn(v : String) -> Unit { req_body = v })
+    let mut req_transport = ""
+    seen_transport.with_lock(fn(v : String) -> Unit { req_transport = v })
+    cmn_must(req_transport == "bearer", "must send X-Comma-Session-Transport: bearer")
     let bj = match json::parse(req_body) { Ok(j) => j; Err(_) => panic("bad body") }
     cmn_must(bj.get_str("code").unwrap_or("") == "cm_code_ok", "code")
     cmn_must(bj.get_str("client_id").unwrap_or("") == COMMA_CLIENT_ID, "body client_id")
@@ -252,6 +265,7 @@ test "comma bot join/list/leave enforce Bearer, mlk3_ invite, safe session_id, a
   let bot_body : Mutex[String] = Mutex::new("")
   let redir_mode = AtomicInt::new(0)
   let last_auth : Mutex[String] = Mutex::new("")
+  let last_transport : Mutex[String] = Mutex::new("")
   let last_body : Mutex[String] = Mutex::new("")
   let last_method : Mutex[String] = Mutex::new("")
   let last_path : Mutex[String] = Mutex::new("")
@@ -267,6 +281,7 @@ test "comma bot join/list/leave enforce Bearer, mlk3_ invite, safe session_id, a
         last_method.update(fn(_old : String) -> String { method })
         last_path.update(fn(_old : String) -> String { target })
         last_auth.update(fn(_old : String) -> String { cmn_auth_header(raw) })
+        last_transport.update(fn(_old : String) -> String { cmn_header(raw, "x-comma-session-transport") })
         last_body.update(fn(_old : String) -> String { body })
         if redir_mode.load() == 1 {
           let _ = tcp_write(w, cfd, "HTTP/1.1 302 Found\r\nLocation: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -298,6 +313,9 @@ test "comma bot join/list/leave enforce Bearer, mlk3_ invite, safe session_id, a
     let mut auth_h = ""
     last_auth.with_lock(fn(v : String) -> Unit { auth_h = v })
     cmn_must(auth_h == "Bearer cm_bot_tok_xyz", "Bearer header")
+    let mut transport_h = ""
+    last_transport.with_lock(fn(v : String) -> Unit { transport_h = v })
+    cmn_must(transport_h == "", "bot endpoints must not send X-Comma-Session-Transport")
     let mut jb = ""
     last_body.with_lock(fn(v : String) -> Unit { jb = v })
     let jj = match json::parse(jb) { Ok(v) => v; Err(_) => panic("bad join json") }
@@ -353,6 +371,24 @@ test "comma bot join/list/leave enforce Bearer, mlk3_ invite, safe session_id, a
       cmn_must(ok, "unexpected bot error mapping for " + c.2)
     }
 
+    // 503 workspace_provisioning retry_after_seconds parsing & clamping
+    let prov_cases : Array[(String, Int)] = [
+      ("{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":3}", 3),
+      ("{\"error\":\"workspace_provisioning\"}", 2),
+      ("{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":0}", 1),
+      ("{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":99}", 5),
+    ]
+    for pc in prov_cases {
+      bot_status.store(503)
+      bot_body.update(fn(_old : String) -> String { pc.0 })
+      let er = comma_join_room_native(w, sess, "mlk3_demo", "https://link.monoid.build", "Comma")
+      let ok = match er {
+        Err(CommaError::WorkspaceProvisioning(secs)) => secs == pc.1
+        _ => false
+      }
+      cmn_must(ok, "workspace_provisioning retry_after clamp for " + pc.0)
+    }
+
     redir_mode.store(1)
     cmn_must(comma_list_sessions_native(w, sess) is Err(CommaError::RedirectBlocked(302)), "redirect blocked")
 
@@ -378,7 +414,7 @@ test "run_bring_comma_ai_with_endpoints_native handles signed-in, OAuth, 401 ret
   let join_hits = AtomicInt::new(0)
   let invite_seq = AtomicInt::new(0)
   let mode = AtomicInt::new(0)
-  // mode 0: 200 ok; mode 1: first join 401 then 200 ok; mode 2: 402 insufficient_credits; mode 3: 402 billing_refused; mode 4: 429 too_many_sessions
+  // mode 0: 200 ok; mode 1: first join 401 then 200 ok; mode 2: 402 insufficient_credits; mode 3: 402 billing_refused; mode 4: 429 too_many_sessions; mode 5: 2x 503 workspace_provisioning then 200 ok; mode 6: always 503 workspace_provisioning
 
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
@@ -389,8 +425,13 @@ test "run_bring_comma_ai_with_endpoints_native handles signed-in, OAuth, 401 ret
         let (method, target, _body) = mock_http_req_target(raw)
         if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
         if method == "POST" && target == "/v1/comma/auth/afk-id" {
-          let n = oauth_hits.fetch_add(1) + 1
-          mock_http_reply(w, cfd, 200, "{\"token\":\"cm_tok_" + n.to_string() + "\",\"user\":{\"id\":\"u_1\"},\"workspace_bootstrap\":{\"workspace\":{\"id\":\"ws_1\"}}}")
+          let transport = ascii_lower_str(cmn_header(raw, "x-comma-session-transport"))
+          if transport != "bearer" {
+            mock_http_reply(w, cfd, 400, "{\"error\":\"invalid_session_transport\"}")
+          } else {
+            let n = oauth_hits.fetch_add(1) + 1
+            mock_http_reply(w, cfd, 200, "{\"token\":\"cm_tok_" + n.to_string() + "\",\"user\":{\"id\":\"u_1\"},\"workspace_bootstrap\":{\"workspace\":{\"id\":\"ws_1\"}}}")
+          }
         } else if method == "POST" && target == "/v1/comma/monoid-link/join" {
           let j = join_hits.fetch_add(1) + 1
           let m = mode.load()
@@ -402,6 +443,10 @@ test "run_bring_comma_ai_with_endpoints_native handles signed-in, OAuth, 401 ret
             mock_http_reply(w, cfd, 402, "{\"error\":\"billing_refused\"}")
           } else if m == 4 {
             mock_http_reply(w, cfd, 429, "{\"error\":\"too_many_sessions\"}")
+          } else if m == 5 && j <= 2 {
+            mock_http_reply(w, cfd, 503, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}")
+          } else if m == 6 {
+            mock_http_reply(w, cfd, 503, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":2}")
           } else {
             mock_http_reply(w, cfd, 200, "{\"session_id\":\"cs_ok\",\"workspace_id\":\"ws_1\",\"agent_name\":\"Comma\",\"room_number\":\"rm1\",\"status\":\"joined\"}")
           }
@@ -479,7 +524,47 @@ test "run_bring_comma_ai_with_endpoints_native handles signed-in, OAuth, 401 ret
     let r5 = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, issue, emit)
     cmn_must(r5 is Err(CommaError::BillingRefused(_)), "billing_refused")
     states.with_lock(fn(a : Array[link_ui::CommaAiState]) -> Unit { if a.length() > 0 { last_st = a[a.length() - 1] } })
-    cmn_must(last_st == link_ui::CommaAiState::CreditsEmpty, "emitted CreditsEmpty for billing_refused")
+    cmn_must(last_st == link_ui::CommaAiState::Failed, "emitted Failed for billing_refused")
+
+    // 4b. 503 workspace_provisioning retries with same unconsumed invite (up to 4 retries)
+    TEST_RETRY_CAP_MS_BY_HOME.update(fn(m : Map[String, Int]) -> Map[String, Int] { let _ = m.set(dir, 5); m })
+    mode.store(5)
+    join_hits.store(0)
+    invite_seq.store(0)
+    states.update(fn(_a : Array[link_ui::CommaAiState]) -> Array[link_ui::CommaAiState] { [] })
+    let r5b = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, issue, emit)
+    cmn_must(r5b is Ok(_), "workspace_provisioning should succeed on 3rd attempt")
+    cmn_must(join_hits.load() == 3 && invite_seq.load() == 1, "provisioning retry must reuse single invite")
+    states.with_lock(fn(a : Array[link_ui::CommaAiState]) -> Unit { if a.length() > 0 { last_st = a[a.length() - 1] } })
+    cmn_must(last_st == link_ui::CommaAiState::Joined, "emitted Joined after provisioning retries")
+
+    mode.store(6)
+    join_hits.store(0)
+    invite_seq.store(0)
+    states.update(fn(_a : Array[link_ui::CommaAiState]) -> Array[link_ui::CommaAiState] { [] })
+    let r5c = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_gen, 1, issue, emit)
+    cmn_must(r5c is Err(CommaError::WorkspaceProvisioning(_)), "exhausted provisioning retries")
+    cmn_must(join_hits.load() == 5 && invite_seq.load() == 1, "max 4 retries = 5 join attempts with same invite")
+    states.with_lock(fn(a : Array[link_ui::CommaAiState]) -> Unit { if a.length() > 0 { last_st = a[a.length() - 1] } })
+    cmn_must(last_st == link_ui::CommaAiState::Failed, "emitted Failed after exhausting provisioning retries")
+    TEST_RETRY_CAP_MS_BY_HOME.update(fn(m : Map[String, Int]) -> Map[String, Int] { let _ = m.remove(dir); m })
+
+    // 4c. Cancel during workspace_provisioning wait aborts immediately without sending 2nd join
+    mode.store(6)
+    join_hits.store(0)
+    invite_seq.store(0)
+    let cancel_prov = AtomicInt::new(9)
+    let prov_start = clock_now_ms(w)
+    spawn(s, fn() -> Unit {
+      let mut waited = 0
+      while join_hits.load() == 0 && waited < 200 { sleep_ms(w, 10); waited = waited + 1 }
+      cancel_prov.store(10)
+    })
+    let r5d = run_bring_comma_ai_with_endpoints_native(w, dir, "https://link.monoid.build", "https://auth-staging.afk.surf", comma_url, 10L, cancel_prov, 9, issue, emit)
+    let prov_elapsed = clock_now_ms(w) - prov_start
+    cmn_must(r5d is Err(CommaError::Cancelled), "cancel during provisioning backoff")
+    cmn_must(join_hits.load() == 1 && invite_seq.load() == 1, "must not retry join after cancel")
+    cmn_must(prov_elapsed < 1000L, "cancel during provisioning backoff must abort promptly")
 
     // 5. Generic failure (too_many_sessions) -> Failed
     mode.store(4)

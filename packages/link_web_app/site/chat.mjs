@@ -253,6 +253,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       r.draft = draft();
       restoreDraft(next);
       state.current = next;
+      finishInvite(null);
       cancelCopy();
       tell("");
     }
@@ -455,7 +456,11 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
       lang,
       pageOrigin: location.origin,
       roomId: () => state.current.id || "",
-      selectRoom: id => { if (id && state.rooms.has(id)) select(get(id)); },
+      selectRoom: id => {
+        if (!id || !state.rooms.has(id)) return false;
+        select(get(id));
+        return state.current.id === id;
+      },
       openPanel: title => {
         panel(title);
         return { body, dialog, setTitle: t => setText(byId("dialog-title"), t), close: () => closePanel() };
@@ -469,6 +474,10 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   function openAiSheet(card = null) {
     if (!assets.comma) return fromWindow(true, card);
     loadComma().then(m => m.openCommaSheet(commaHooks(card)), () => fromWindow(true, card));
+  }
+  function handleCommaCallback(query) {
+    if (!assets.comma) return Promise.resolve(null);
+    return loadComma().then(m => m.handleCommaCallback(query, commaHooks()), () => null);
   }
 
   // `then`: what is to happen once it is copied, and only then.
@@ -1179,6 +1188,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
 
   function panel(title, ...children) {
     privacyMark = null;
+    finishInvite(null);
     commaMod?.cancelCommaSheet?.();
     state.devicePage = null;
     cancelCopy();
@@ -2612,5 +2622,5 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     input(true);
     preview(text);
   }
-  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, comma: commaHooks(), lock: () => block(true), fail: () => block(false) };
+  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, handleCommaCallback, lock: () => block(true), fail: () => block(false) };
 }

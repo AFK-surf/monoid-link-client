@@ -133,9 +133,83 @@ test("Web #copy-ai opens Comma picker, joins via loopback without overwriting cl
     return false;
   })()`);
   assert.equal(openedPriv, true, "privacy button in account dialog");
-  await waitFor('document.querySelector("#dialog-body").textContent.includes("服务器不接触你的邮箱和 Comma 登录信息")');
+  await waitFor('document.querySelector("#dialog-body").textContent.includes("monoid.link 中继服务器不接触你的邮箱和 Comma 登录信息")');
   const privText = await c.read('document.querySelector("#dialog-body").textContent');
   assert.doesNotMatch(privText, /link\.monoid\.build/);
-  assert.match(privText, /服务器不接触你的邮箱和 Comma 登录信息/);
+  assert.match(privText, /monoid\.link 中继服务器不接触你的邮箱和 Comma 登录信息/);
   assert.match(privText, /不会读取你在 Comma 里的个人邮件、文档和记忆/);
+});
+
+test("chat.handleCommaCallback loads commaMod for cancel on close and blocks missing pendingRoom without issuing invite", async t => {
+  const c = await chat(t);
+  await c.mount({ width: 1280, lang: "zh", home: true, assets: { comma: "/comma.mjs" } });
+  await c.read(`document.documentElement.classList.remove("starting")`);
+  await c.read(`
+    window.joinCalls = [];
+    window.wordsForCalls = 0;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u === "https://salix-staging.comma.surf/v1/comma/auth/afk-id" || u === "https://salix.comma.surf/v1/comma/auth/afk-id") {
+        return new Response(JSON.stringify({ token: "cm_cb_tok", user: { id: "u1" } }), {
+          status: 200, headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (u === "https://salix-staging.comma.surf/v1/comma/monoid-link/join" || u === "https://salix.comma.surf/v1/comma/monoid-link/join") {
+        joinCalls.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ session_id: "cs_cb", status: "joined" }), {
+          status: 200, headers: { "Content-Type": "application/json" },
+        });
+      }
+      return origFetch(url, init);
+    };
+    window.gives = ({ t, a: [place] }) => {
+      if (t === "WordsFor") {
+        window.wordsForCalls += 1;
+        // Deliberately delay WordsOf so we can close/cancel mid-flight.
+        window.deliverPendingWords = () => chat.receive({
+          t: "Gives",
+          a: [place, "WordsOf", "L_cb", "echo mlk3_cb_invite_123456 | monoid-link room join", "20000"],
+        });
+        return;
+      }
+      chat.receive({ t: "Gives", a: [place, "LinkOf", place, link, "20000"] });
+    };
+  `);
+  const waitFor = async expr => {
+    for (let i = 0; i < 60; i++) {
+      if (await c.read(expr)) return;
+      await c.read("new Promise(r => setTimeout(r, 50))");
+    }
+    throw new Error(`timed out waiting for: ${expr}`);
+  };
+  await c.resume(channel("room-a", "peer"));
+  await c.read("chat.ready()");
+
+  // 1. Callback for missing room must show joinFailed and never ask for invite or call join.
+  await c.read(`(async () => {
+    const m = await import("/comma.mjs");
+    const b = await m.beginCommaOAuth({ pageOrigin: location.origin, pendingRoom: { channel_id: "missing-room" } });
+    window.__cbPromise1 = chat.handleCommaCallback("code=ok&state=" + encodeURIComponent(b.state));
+  })()`);
+  await waitFor('document.querySelector("#dialog-body").textContent.includes("Comma 暂时没能加入这个聊天")');
+  const missingRes = await c.read("window.__cbPromise1");
+  assert.deepEqual(missingRes, { ok: false, error: "room_not_found" });
+  assert.equal(await c.read("window.wordsForCalls"), 0);
+  assert.equal(await c.read("window.joinCalls.length"), 0);
+
+  // 2. Fresh callback in valid room: closing dialog while WordsFor is pending cancels inviteWait & prevents join.
+  await c.read('document.querySelector("#dialog-close").click()');
+  await c.read(`(async () => {
+    const m = await import("/comma.mjs");
+    const b = await m.beginCommaOAuth({ pageOrigin: location.origin, pendingRoom: { channel_id: "room-a" } });
+    window.__cbPromise2 = chat.handleCommaCallback("code=ok&state=" + encodeURIComponent(b.state));
+  })()`);
+  await waitFor("window.wordsForCalls === 1 && typeof window.deliverPendingWords === 'function'");
+  await c.read('document.querySelector("#dialog-close").click()');
+  const cancelRes = await c.read("window.__cbPromise2");
+  assert.deepEqual(cancelRes, { ok: false, error: "cancelled" });
+  await c.read("window.deliverPendingWords()");
+  await c.frame();
+  assert.equal(await c.read("window.joinCalls.length"), 0);
 });
