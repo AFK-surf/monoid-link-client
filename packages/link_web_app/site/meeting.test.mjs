@@ -13,6 +13,7 @@ import {
   pickAudioMimeType,
   pickBestPop,
   wordsFor,
+  mountMeeting,
 } from "./meeting.mjs";
 
 test("parseCallHash validates #call= and #call-room= and rejects unsafe tokens", () => {
@@ -290,6 +291,7 @@ test("createMeetingClient aligns with exact monoid-stream ws_protocol and stream
   pc2.onconnectionstatechange();
   assert.equal(ws1.readyState, 3); // closed AFTER atomic switchover
   assert.equal(client.getState().pop.public_signaling_url, "https://b.pop.monoid.stream");
+  client.disconnect(false);
 });
 
 test("ordinary room open and ChannelMeeting never trigger static import of meeting module", () => {
@@ -482,4 +484,504 @@ test("R5: meeting avatars unify via resolveAvatarIdx across stage, PiP, and tran
   assert.match(meetingSrc, /function avatarIdxFor\(/);
   assert.doesNotMatch(meetingSrc, /pid\.split\(""\)\.reduce/);
   assert.doesNotMatch(meetingSrc, /String\(senderId \|\| speaker \|\| ""\)\.split\(""\)\.reduce/);
+});
+
+test("R6-1: heartbeat ping/pong, immediate teardown on unexpected close, bounded 3-step reconnect, and retryReconnect", async () => {
+  const sockets = [];
+  const pcs = [];
+  const errors = [];
+  const states = [];
+  const intervals = [];
+  const clearedIntervals = [];
+  const timeoutDelays = [];
+  let refreshCount = 0;
+
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let fakeIntervalId = 1;
+  let scheduledCallbacks = [];
+
+  globalThis.setInterval = (fn, ms) => {
+    const id = fakeIntervalId++;
+    intervals.push({ id, fn, ms });
+    return id;
+  };
+  globalThis.clearInterval = id => { clearedIntervals.push(id); };
+  globalThis.setTimeout = (fn, ms) => {
+    if (ms === 1000 || ms === 2000 || ms === 4000) {
+      timeoutDelays.push(ms);
+      const token = { fn, ms, cancelled: false };
+      scheduledCallbacks.push(token);
+      return token;
+    }
+    return origSetTimeout(fn, ms);
+  };
+  globalThis.clearTimeout = t => {
+    if (t && typeof t === "object" && "cancelled" in t) {
+      t.cancelled = true;
+      return;
+    }
+    origClearTimeout(t);
+  };
+
+  try {
+    class FakeWS {
+      constructor(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); }
+      send(d) { this.sent.push(JSON.parse(d)); }
+      close() { this.readyState = 3; }
+    }
+    class FakePC {
+      constructor() { this.transceivers = []; this.connectionState = "new"; this.closed = false; pcs.push(this); }
+      addTransceiver(k, o) { const t = { mid: String(this.transceivers.length), kindOrTrack: k, opts: o, sender: { async replaceTrack() {} } }; this.transceivers.push(t); return t; }
+      async createOffer() { return { type: "offer", sdp: "v=0 o" }; }
+      async setLocalDescription(d) { this.localDescription = d; }
+      async setRemoteDescription(d) { this.remoteDesc = d; }
+      async addIceCandidate() {}
+      close() { this.closed = true; this.connectionState = "closed"; }
+    }
+
+    const client = createMeetingClient({
+      WebSocketImpl: FakeWS,
+      RTCPeerConnectionImpl: FakePC,
+      nowMs: () => 1700000000000,
+      fetchImpl: async () => ({ ok: true, status: 200 }),
+      onError: e => errors.push(e),
+      onState: s => states.push(s),
+      refreshTicket: async () => {
+        refreshCount++;
+        return {
+          call_id: "c-r6",
+          ticket: `tok-r-${refreshCount}`,
+          exp_utc_s: 2000000000,
+          candidate_pops: [
+            { public_signaling_url: "https://a.pop.monoid.stream" },
+            { public_signaling_url: "https://b.pop.monoid.stream" },
+          ],
+        };
+      },
+    });
+
+    await client.connect({
+      call_id: "c-r6",
+      ticket: "tok-0",
+      exp_utc_s: 2000000000,
+      candidate_pops: [
+        { public_signaling_url: "https://a.pop.monoid.stream" },
+        { public_signaling_url: "https://b.pop.monoid.stream" },
+      ],
+    });
+
+    const ws0 = sockets[0];
+    const firstIsA = ws0.url.includes("a.pop.monoid.stream");
+    ws0.onopen();
+    assert.equal(intervals.length, 1);
+    assert.equal(intervals[0].ms, 5000);
+    intervals[0].fn();
+    assert.deepEqual(ws0.sent.at(-1), { type: "ping", client_ms: 1700000000000 });
+    ws0.onmessage({ data: JSON.stringify({ type: "pong", client_ms: 1700000000000 }) });
+
+    ws0.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+    await new Promise(r => origSetTimeout(r, 10));
+    const pc0 = pcs[0];
+    assert.equal(pc0.closed, false);
+
+    // Unexpected close #1 -> MUST dispose old pc and clear pingTimer immediately, then backoff 1s.
+    ws0.onclose();
+    assert.equal(pc0.closed, true);
+    assert.equal(clearedIntervals.includes(intervals[0].id), true);
+    assert.deepEqual(timeoutDelays, [1000]);
+    assert.equal(states.at(-1).reconnecting, true);
+
+    // Run attempt 1 (switches to the other PoP, refreshes ticket).
+    scheduledCallbacks.shift().fn();
+    await new Promise(r => origSetTimeout(r, 10));
+    assert.equal(sockets.length, 2);
+    assert.match(sockets[1].url, firstIsA ? /b\.pop\.monoid\.stream/ : /a\.pop\.monoid\.stream/);
+    assert.match(sockets[1].url, /ticket=tok-r-1/);
+
+    // Unexpected close #2 -> backoff 2s (cycles back to first PoP).
+    sockets[1].onclose();
+    assert.deepEqual(timeoutDelays, [1000, 2000]);
+    scheduledCallbacks.shift().fn();
+    await new Promise(r => origSetTimeout(r, 10));
+    assert.equal(sockets.length, 3);
+    assert.match(sockets[2].url, firstIsA ? /a\.pop\.monoid\.stream/ : /b\.pop\.monoid\.stream/);
+
+    // Unexpected close #3 -> backoff 4s.
+    sockets[2].onclose();
+    assert.deepEqual(timeoutDelays, [1000, 2000, 4000]);
+    scheduledCallbacks.shift().fn();
+    await new Promise(r => origSetTimeout(r, 10));
+    assert.equal(sockets.length, 4);
+
+    // Unexpected close #4 -> bounded retry exhausted -> connection_lost!
+    sockets[3].onclose();
+    assert.deepEqual(errors, ["connection_lost"]);
+    assert.equal(states.at(-1).reconnectFailed, true);
+    assert.equal(states.at(-1).reconnecting, false);
+    assert.deepEqual(timeoutDelays, [1000, 2000, 4000]);
+
+    // Manual retryReconnect resets budget and dials again.
+    await client.retryReconnect();
+    assert.equal(sockets.length, 5);
+    assert.equal(refreshCount, 4);
+    client.disconnect(false);
+  } finally {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test("R6-4: pickBestPop uses 4500ms default timeout and settles early after 400ms grace", async () => {
+  const aborted = [];
+  const started = Date.now();
+  const fetchImpl = async (url, { signal }) => new Promise((resolve, reject) => {
+    signal?.addEventListener("abort", () => {
+      aborted.push(url);
+      reject(new Error("aborted"));
+    });
+    const delay = url.includes("near") ? 20 : url.includes("mid") ? 90 : 2000;
+    const t = setTimeout(() => resolve({ ok: true, status: 200 }), delay);
+    signal?.addEventListener("abort", () => clearTimeout(t));
+  });
+
+  const chosen = await pickBestPop([
+    { public_signaling_url: "https://far.pop.monoid.stream" },
+    { public_signaling_url: "https://mid.pop.monoid.stream" },
+    { public_signaling_url: "https://near.pop.monoid.stream" },
+  ], fetchImpl);
+  const elapsed = Date.now() - started;
+
+  assert.equal(chosen.pop.public_signaling_url, "https://near.pop.monoid.stream");
+  assert.equal(elapsed < 1000, true, `expected early grace settlement, took ${elapsed}ms`);
+  assert.deepEqual(aborted, ["https://far.pop.monoid.stream/healthz"]);
+
+  const meetingSrc = fs.readFileSync(new URL("./meeting.mjs", import.meta.url), "utf8");
+  assert.match(meetingSrc, /export async function pickBestPop\(candidatePops,\s*fetchImpl = globalThis\.fetch,\s*timeoutMs = 4500,\s*graceMs = 400\)/);
+});
+
+test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place sync, transcript scroll order, guest class, and hidden DOM audio", async () => {
+  // Minimal DOM harness for behavioral mountMeeting testing.
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add: (...c) => c.forEach(x => x && set.add(x)),
+      remove: (...c) => c.forEach(x => set.delete(x)),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (set.has(c)) { set.delete(c); return false; }
+          set.add(c); return true;
+        }
+        if (force) set.add(c); else set.delete(c);
+        return !!force;
+      },
+      contains: c => set.has(c),
+    };
+  }
+  function makeEl(tag) {
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      parentNode: null,
+      className: "",
+      textContent: "",
+      hidden: false,
+      dataset: {},
+      attrs: {},
+      classList: makeClassList(),
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 120,
+      isConnected: false,
+      append(...items) {
+        for (const it of items) {
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.push(child);
+          if (node.isConnected) markConnected(child, true);
+        }
+      },
+      prepend(...items) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.unshift(child);
+          if (node.isConnected) markConnected(child, true);
+        }
+      },
+      insertBefore(newNode, ref) {
+        newNode.parentNode = node;
+        const idx = node.children.indexOf(ref);
+        if (idx >= 0) node.children.splice(idx, 0, newNode);
+        else node.children.push(newNode);
+        if (node.isConnected) markConnected(newNode, true);
+      },
+      replaceChildren(...items) {
+        for (const c of node.children) markConnected(c, false);
+        node.children = [];
+        node.append(...items);
+      },
+      remove() {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+        markConnected(node, false);
+      },
+      setAttribute(k, v) { node.attrs[k] = String(v); },
+      getAttribute(k) { return node.attrs[k]; },
+      querySelector(sel) {
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) return c;
+          const hit = c.querySelector?.(sel);
+          if (hit) return hit;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) out.push(c);
+          if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+        }
+        return out;
+      },
+      play() { return Promise.resolve(); },
+      pause() {},
+    };
+    return node;
+  }
+  function markConnected(n, val) {
+    if (!n || n.nodeType === 3) return;
+    n.isConnected = val;
+    for (const c of n.children || []) markConnected(c, val);
+  }
+  function matches(n, sel) {
+    if (sel.startsWith("#")) return n.id === sel.slice(1);
+    if (sel.startsWith(".")) return String(n.className || "").split(/\s+/).includes(sel.slice(1));
+    if (sel.startsWith("[")) {
+      const k = sel.slice(1, -1);
+      return k in (n.attrs || {});
+    }
+    return n.tagName === sel.toUpperCase();
+  }
+
+  const origDoc = globalThis.document;
+  const origMatchMedia = globalThis.matchMedia;
+  const origFetch = globalThis.fetch;
+  const origWS = globalThis.WebSocket;
+  const origAudio = globalThis.Audio;
+  const origMediaStream = globalThis.MediaStream;
+  const origMediaDevicesDesc = Object.getOwnPropertyDescriptor(globalThis.navigator, "mediaDevices");
+  const createdSockets = [];
+  const createdPcs = [];
+  const origRTCPC = globalThis.RTCPeerConnection;
+
+  const head = makeEl("head");
+  const root = makeEl("main");
+  root.id = "app";
+  root.isConnected = true;
+  const conversation = makeEl("section");
+  conversation.id = "conversation";
+  const headerBar = makeEl("header");
+  headerBar.id = "chat-bar";
+  const msgs = makeEl("div");
+  msgs.id = "messages";
+  conversation.append(headerBar, msgs);
+  root.append(conversation);
+
+  globalThis.document = {
+    head,
+    createElement: makeEl,
+    createElementNS: (_ns, tag) => makeEl(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: t }),
+    querySelector: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.matchMedia = () => ({ matches: false });
+  globalThis.Audio = function FakeAudio() {};
+  globalThis.MediaStream = class FakeStream {
+    constructor(tracks = []) { this.tracks = tracks; }
+    getTracks() { return this.tracks; }
+    getAudioTracks() { return this.tracks.filter(t => t.kind === "audio"); }
+    getVideoTracks() { return this.tracks.filter(t => t.kind === "video"); }
+  };
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/meeting/handoff/redeem")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          call_id: "call-guest",
+          ticket: "guest-tok",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-guest",
+          ai_transcribing: false,
+          candidate_pops: [{ public_signaling_url: "https://g.pop.monoid.stream" }],
+        }),
+      };
+    }
+    return { ok: true, status: 200 };
+  };
+  globalThis.WebSocket = class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; this.sent = []; createdSockets.push(this); }
+    send(d) { this.sent.push(JSON.parse(d)); }
+    close() { this.readyState = 3; }
+  };
+  globalThis.RTCPeerConnection = class FakePC {
+    constructor() { this.transceivers = []; this.connectionState = "new"; createdPcs.push(this); }
+    addTransceiver(k, o) { const t = { mid: String(this.transceivers.length), kindOrTrack: k, opts: o, sender: { async replaceTrack() {} } }; this.transceivers.push(t); return t; }
+    async createOffer() { return { type: "offer", sdp: "v=0 o" }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    async setRemoteDescription(d) { this.remoteDesc = d; }
+    async addIceCandidate() {}
+    close() { this.connectionState = "closed"; }
+  };
+
+  let aiPresent = false;
+  let ui = null;
+  try {
+    ui = mountMeeting({
+      root,
+      lang: "zh",
+      getRoom: () => ({ id: "ch-1", writable: true, madeByMe: false }),
+      hasAiInRoom: () => aiPresent,
+      myName: () => "Me",
+      meetingRequest: async (_cid, op) => {
+        if (op === "join") {
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              call_id: "call-1",
+              ticket: "tok-1",
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-me",
+              ai_transcribing: true,
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }),
+          };
+        }
+        return { ok: true, status: 200, body: "{}" };
+      },
+    });
+
+    // R6-6: Guest handoff sets is-meeting-guest on root, leaving removes it.
+    await ui.redeemAndJoin("handoff-1");
+    assert.equal(ui.getState().inCall, true);
+    assert.equal(root.classList.contains("is-meeting-guest"), true);
+    await ui.leaveCall(false);
+    assert.equal(root.classList.contains("is-meeting-guest"), false);
+
+    // Join normal room call.
+    await ui.joinRoomCall("ch-1");
+    assert.equal(ui.getState().inCall, true);
+    assert.equal(root.classList.contains("is-meeting-guest"), false);
+
+    // R6-5: Open transcript drawer and verify syncAiPresence toggles .ml-ai-hint in-place without recreating <video>/stage.
+    const stageBefore = root.querySelector(".ml-stage");
+    const trBtn = stageBefore.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "逐字稿");
+    trBtn.onclick();
+    assert.ok(root.querySelector(".ml-ai-hint"));
+    const drawerNode = root.querySelector(".ml-drawer");
+    aiPresent = true;
+    ui.syncAiPresence();
+    assert.equal(root.querySelector(".ml-ai-hint"), null);
+    assert.equal(root.querySelector(".ml-drawer"), drawerNode, "syncAiPresence must NOT rebuild drawer/stage");
+    aiPresent = false;
+    ui.syncAiPresence();
+    assert.ok(root.querySelector(".ml-ai-hint"));
+
+    // R6-3: Behavioral local camera preview & local screen share preview.
+    const fakeVidTrack = { kind: "video", enabled: true, readyState: "live", stop() {} };
+    const fakeScrTrack = { kind: "video", enabled: true, readyState: "live", stop() {} };
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async () => new globalThis.MediaStream([fakeVidTrack]),
+        getDisplayMedia: async () => new globalThis.MediaStream([fakeScrTrack]),
+      },
+    });
+    const camBtn = root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+    await camBtn.onclick();
+    const localVideo = root.querySelector(".ml-tile").querySelector("video");
+    assert.ok(localVideo, "local tile must render <video> preview when cam is enabled");
+    assert.equal(localVideo.autoplay, true);
+    assert.equal(localVideo.playsInline, true);
+    assert.equal(localVideo.muted, true);
+    assert.equal(localVideo.srcObject.getVideoTracks()[0], fakeVidTrack);
+
+    const shareBtn = root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "共享屏幕");
+    await shareBtn.onclick();
+    const shareVideo = root.querySelector(".ml-share-wrap").querySelector("video");
+    assert.ok(shareVideo, "share stage must render local screen preview when screenOn");
+    assert.equal(shareVideo.srcObject.getVideoTracks()[0], fakeScrTrack);
+
+    // R6-7: Remote <audio> is hidden inside root and removed when call ends.
+    const wsActive = createdSockets.at(-1);
+    wsActive.onopen();
+    wsActive.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-me", display_name: "Me" }] }) });
+    await new Promise(r => setTimeout(r, 10));
+    const pcActive = createdPcs.at(-1);
+    pcActive.ontrack({ track: { kind: "audio" }, streams: [{ id: "remote-aud" }] });
+    const hiddenAudio = root.querySelectorAll("audio").find(a => a.dataset.mlRemoteAudio === "1");
+    assert.ok(hiddenAudio, "remote audio element must be attached to root");
+    assert.equal(hiddenAudio.hidden, true);
+    assert.equal(hiddenAudio.getAttribute("aria-hidden"), "true");
+
+    // R6-2: ended for WRONG room or WRONG call_id does NOT exit active call.
+    const endedOtherRoom = buildMeetingLifecycleBody({ kind: "ended", callId: "call-1", aiTranscribing: true });
+    ui.receiveMeetingEvent("ch-other", 1, "u1", "Other", false, Date.now(), endedOtherRoom);
+    assert.equal(ui.getState().inCall, true);
+    const endedOtherCall = buildMeetingLifecycleBody({ kind: "ended", callId: "call-old", aiTranscribing: true });
+    ui.receiveMeetingEvent("ch-1", 2, "u1", "Other", false, Date.now(), endedOtherCall);
+    assert.equal(ui.getState().inCall, true);
+
+    // R6-2: ended for SAME room & SAME call_id MUST force-exit active call (and remove hidden audio)!
+    const endedSame = buildMeetingLifecycleBody({ kind: "ended", callId: "call-1", aiTranscribing: true });
+    ui.receiveMeetingEvent("ch-1", 3, "u1", "Host", false, Date.now(), endedSame);
+    assert.equal(ui.getState().inCall, false);
+    assert.equal(root.querySelector(".ml-stage"), null);
+    assert.equal(root.querySelectorAll("audio").length, 0);
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    globalThis.document = origDoc;
+    globalThis.matchMedia = origMatchMedia;
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWS;
+    globalThis.RTCPeerConnection = origRTCPC;
+    globalThis.Audio = origAudio;
+    globalThis.MediaStream = origMediaStream;
+    if (origMediaDevicesDesc) Object.defineProperty(globalThis.navigator, "mediaDevices", origMediaDevicesDesc);
+    else delete globalThis.navigator.mediaDevices;
+  }
+
+  // Static contract guards for R6-3/5/6/7.
+  const meetingSrc = fs.readFileSync(new URL("./meeting.mjs", import.meta.url), "utf8");
+  assert.match(meetingSrc, /const localVideoTrack = isMe && camOn/);
+  assert.match(meetingSrc, /new MediaStream\(\[localVideoTrack\]\)/);
+  assert.match(meetingSrc, /const activeShare = remoteScreenStream \|\| \(screenOn \? \(screenStream \|\| client\?\.getScreenStream\?\.\(\) \|\| null\) : null\);/);
+  assert.match(meetingSrc, /audio\.hidden = true;/);
+  assert.match(meetingSrc, /root\.append\?\.\(audio\);/);
+  assert.match(meetingSrc, /stage\.append\(body\);\s*if \(drawerOpen && transcript\.length\) \{\s*appendNewTranscriptIncremental\(\);/);
+
+  const meetingCss = fs.readFileSync(new URL("./meeting.css", import.meta.url), "utf8");
+  assert.match(meetingCss, /\.ml-transcript-list\s*\{[^}]*min-height:\s*0;/);
+  assert.match(meetingCss, /\.ml-live-strip\s*\{[^}]*flex:\s*none;/);
+  assert.match(meetingCss, /\.is-meeting-guest #conversation > :not\(\.ml-stage\)\s*\{\s*display:\s*none;\s*\}/);
+
+  const chatSrc = fs.readFileSync(new URL("./chat.mjs", import.meta.url), "utf8");
+  assert.match(chatSrc, /case "HydrateLink":[\s\S]*?meetingUI\?\.syncAiPresence\?\.\(\);/);
+  assert.match(chatSrc, /case "HydrateChannel":[\s\S]*?meetingUI\?\.syncAiPresence\?\.\(\);/);
 });
