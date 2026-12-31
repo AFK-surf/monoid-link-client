@@ -243,7 +243,7 @@ test("completeCommaOAuth rejects forged state, expired TTL, oauth error, missing
     fetchImpl: neverFetch,
     nowMs: 2_001_000,
   });
-  assert.deepEqual(oauthErr, { ok: false, status: 0, error: "oauth_error", detail: "access_denied" });
+  assert.deepEqual(oauthErr, { ok: false, status: 0, error: "oauth_error", detail: "access_denied", pendingRoom: null });
   assert.equal(storage.getItem(COMMA_STATE_KEY), null);
 
   const noCodeStart = await beginCommaOAuth({
@@ -259,7 +259,7 @@ test("completeCommaOAuth rejects forged state, expired TTL, oauth error, missing
     fetchImpl: neverFetch,
     nowMs: 3_001_000,
   });
-  assert.deepEqual(noCode, { ok: false, status: 0, error: "missing_code" });
+  assert.deepEqual(noCode, { ok: false, status: 0, error: "missing_code", pendingRoom: null });
 
   const badOriginStart = await beginCommaOAuth({
     pageOrigin: "https://monoid.link",
@@ -275,7 +275,7 @@ test("completeCommaOAuth rejects forged state, expired TTL, oauth error, missing
     fetchImpl: neverFetch,
     nowMs: 4_001_000,
   });
-  assert.deepEqual(badOrigin, { ok: false, status: 0, error: "invalid_origin" });
+  assert.deepEqual(badOrigin, { ok: false, status: 0, error: "invalid_origin", pendingRoom: null });
   assert.equal(fetchCalls, 0);
 
   const redirStart = await beginCommaOAuth({
@@ -291,7 +291,7 @@ test("completeCommaOAuth rejects forged state, expired TTL, oauth error, missing
     fetchImpl: async () => new Response("", { status: 302, headers: { Location: "https://evil.example" } }),
     nowMs: 5_001_000,
   });
-  assert.deepEqual(redir, { ok: false, status: 302, error: "redirect_blocked" });
+  assert.deepEqual(redir, { ok: false, status: 302, error: "redirect_blocked", pendingRoom: null });
 });
 
 test("completeCommaOAuth maps all auth error codes", async () => {
@@ -326,7 +326,7 @@ test("completeCommaOAuth maps all auth error codes", async () => {
       fetchImpl: async () => jsonResp(status, body),
       nowMs: 2000,
     });
-    assert.deepEqual(res, { ok: false, status, error: expected });
+    assert.deepEqual(res, { ok: false, status, error: expected, pendingRoom: null });
   }
 
   const storage = makeMemoryStorage();
@@ -343,7 +343,29 @@ test("completeCommaOAuth maps all auth error codes", async () => {
     fetchImpl: async () => { throw new TypeError("offline"); },
     nowMs: 2000,
   });
-  assert.deepEqual(netErr, { ok: false, status: 0, error: "network_error" });
+  assert.deepEqual(netErr, { ok: false, status: 0, error: "network_error", pendingRoom: null });
+
+  const badJsonStart = await beginCommaOAuth({
+    pageOrigin: "https://monoid.link",
+    storage,
+    cryptoObj: webcrypto,
+    pendingRoom: { channel_id: "ch-a" },
+    nowMs: 1000,
+  });
+  const badJson = await completeCommaOAuth({
+    queryString: `?code=c&state=${encodeURIComponent(badJsonStart.state)}`,
+    pageOrigin: "https://monoid.link",
+    storage,
+    fetchImpl: async () => new Response("not-json", { status: 200, headers: { "Content-Type": "application/json" } }),
+    nowMs: 2000,
+  });
+  assert.deepEqual(badJson, {
+    ok: false,
+    status: 200,
+    error: "missing_token",
+    pendingRoom: { channel_id: "ch-a" },
+  });
+  assert.equal(storage.getItem(COMMA_STATE_KEY), null);
 });
 
 test("joinCommaBot, listCommaSessions, and leaveCommaSession enforce Bearer, credentials omit, and validation", async () => {
@@ -782,7 +804,100 @@ test("openCommaSheet and handleCommaCallback cover picker, OAuth resume, 401 re-
     assert.equal(invites, 0, "retrying missing pendingRoom must still never call requestInvite");
     selectOk = true;
 
+    // Callback exchange failure (503 / network_error) from Room A while on Room B:
+    // Retry must switch back to Room A before starting a fresh OAuth flow (never Room B).
+    mod.clearCommaSession();
+    for (const [label, failFetch, expectedError] of [
+      ["503", async () => jsonResp(503, { error: "afk_id_provider_unavailable" }), "afk_id_provider_unavailable"],
+      ["network_error", async () => { throw new TypeError("offline"); }, "network_error"],
+    ]) {
+      const startA = await beginCommaOAuth({
+        pageOrigin: "https://monoid.link",
+        storage,
+        cryptoObj: webcrypto,
+        pendingRoom: { channel_id: "ch-a" },
+        nowMs: Date.now(),
+      });
+      currentRoom = "ch-b";
+      selectedRoom = "";
+      navigated = "";
+      invites = 0;
+      const failRes = await mod.handleCommaCallback(
+        `?code=ok_code&state=${encodeURIComponent(startA.state)}`,
+        hooks,
+        {
+          storage,
+          cryptoObj: webcrypto,
+          navigate: (u) => { navigated = u; },
+          fetchImpl: failFetch,
+        },
+      );
+      assert.equal(failRes.ok, false, label);
+      assert.equal(failRes.error, expectedError, label);
+      assert.deepEqual(failRes.pendingRoom, { channel_id: "ch-a" }, label);
+      assert.equal(storage.getItem(COMMA_STATE_KEY), null, `${label} must clear consumed state`);
+      assert.equal(body.children[0].textContent, "Comma 暂时没能加入这个聊天，请重试或改用本地 AI。");
+      const retryRes = await body.children[1].children[0].onclick();
+      assert.equal(retryRes.ok, true, label);
+      assert.equal(retryRes.redirecting, true, label);
+      assert.equal(selectedRoom, "ch-a", `${label} retry must select ch-a`);
+      assert.equal(currentRoom, "ch-a", `${label} retry must switch to ch-a before OAuth`);
+      const freshSaved = JSON.parse(storage.getItem(COMMA_STATE_KEY));
+      assert.deepEqual(freshSaved.pending_room, { channel_id: "ch-a" }, `${label} retry must bind new OAuth to ch-a`);
+      assert.notEqual(freshSaved.state, startA.state, `${label} retry must mint fresh state`);
+      assert.ok(navigated.startsWith(`${AFK_ISSUER_PROD}/oauth2/authorize?`), label);
+      assert.equal(invites, 0, `${label} retry must not call requestInvite while signed out`);
+      storage.removeItem(COMMA_STATE_KEY);
+    }
+
+    // Callback exchange failure (503) when Room A no longer exists while on Room B:
+    // Retry must fail with room_not_found and never start OAuth or invite in Room B.
+    const goneExchangeStart = await beginCommaOAuth({
+      pageOrigin: "https://monoid.link",
+      storage,
+      cryptoObj: webcrypto,
+      pendingRoom: { channel_id: "ch-a-gone" },
+      nowMs: Date.now(),
+    });
+    currentRoom = "ch-b";
+    selectedRoom = "";
+    selectOk = false;
+    navigated = "";
+    invites = 0;
+    let joinHitGoneExchange = 0;
+    const goneExchangeRes = await mod.handleCommaCallback(
+      `?code=ok_code&state=${encodeURIComponent(goneExchangeStart.state)}`,
+      hooks,
+      {
+        storage,
+        cryptoObj: webcrypto,
+        navigate: (u) => { navigated = u; },
+        fetchImpl: async (url) => {
+          if (url.endsWith("/v1/comma/auth/afk-id")) {
+            return jsonResp(503, { error: "afk_id_provider_unavailable" });
+          }
+          joinHitGoneExchange += 1;
+          return jsonResp(200, { session_id: "bad", status: "joined" });
+        },
+      },
+    );
+    assert.equal(goneExchangeRes.ok, false);
+    assert.equal(goneExchangeRes.error, "afk_id_provider_unavailable");
+    assert.deepEqual(goneExchangeRes.pendingRoom, { channel_id: "ch-a-gone" });
+    assert.equal(storage.getItem(COMMA_STATE_KEY), null);
+    assert.equal(body.children[0].textContent, "Comma 暂时没能加入这个聊天，请重试或改用本地 AI。");
+    const goneRetryRes = await body.children[1].children[0].onclick();
+    assert.deepEqual(goneRetryRes, { ok: false, error: "room_not_found" });
+    assert.equal(currentRoom, "ch-b");
+    assert.equal(navigated, "", "retry for deleted Room A must not call beginCommaOAuth");
+    assert.equal(storage.getItem(COMMA_STATE_KEY), null, "retry for deleted Room A must not write OAuth state");
+    assert.equal(invites, 0, "retry for deleted Room A must not call requestInvite");
+    assert.equal(joinHitGoneExchange, 0, "retry for deleted Room A must not call join");
+    selectOk = true;
+    currentRoom = "ch-1";
+
     // Signed-in picker encountering 401 clears session and reverts to sign-in picker
+    mod.setCommaSession({ token: "cm_live_tok_3", commaOrigin: COMMA_API_PROD });
     const unauthSheet = mod.openCommaSheet(hooks, {
       fetchImpl: async () => jsonResp(401, { error: "unauthorized" }),
     });
