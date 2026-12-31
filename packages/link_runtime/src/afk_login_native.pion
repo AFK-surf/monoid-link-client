@@ -1,0 +1,346 @@
+// Desktop AFK ID loopback OAuth PKCE + PoP login helper for `monoid_link_app`.
+// Keeps existing `monoid_login_native.pion` / `StartMonoidLogin` untouched for zero-breaking Slice 3A.
+//
+// Security invariants:
+// - AFK issuer and relay origins must be https:// (or http://127.0.0.1 / http://localhost for local tests).
+// - OAuth `state` comparison is constant-time (`same_bytes`); spoofed states get HTTP 400 and we keep waiting.
+// - Relay `POST /api/v1/account/login` uses `no_redirects`, `via: "desktop"`, `redirect_uri`,
+//   and Ed25519 Account PoP headers bound to `nonce = link_core::login_nonce(pk)`.
+// - Authorization codes, verifiers, and tokens are never logged or written to disk.
+
+import "crypto"
+import "fetch"
+import "http"
+import "json"
+import "link_core"
+import "link_ui"
+import "net"
+
+pub let DEFAULT_AFK_ISSUER : String = "https://auth.afk.surf"
+pub let STAGING_AFK_ISSUER : String = "https://auth-staging.afk.surf"
+pub let AFK_DESKTOP_CLIENT_ID : String = "monoid-link-desktop"
+pub let AFK_DESKTOP_RESOURCE : String = "https://monoid.link"
+pub let OAUTH_LOOPBACK_CALLBACK_PATH : String = "/callback"
+
+pub struct AfkDesktopLoginResult {
+  pub account_token : String
+  pub until_ms : Int64
+  pub pop_pk_b64 : String
+  pub pop_sk_b64 : String
+}
+
+fn is_loopback_with_port_native(origin : String) -> Bool {
+  let prefix_len = 17
+  if !(str_starts_with(origin, "http://127.0.0.1:") || str_starts_with(origin, "http://localhost:")) {
+    return false
+  }
+  if origin.length() <= prefix_len {
+    return false
+  }
+  let b = origin.to_bytes()
+  for i in prefix_len..<b.length() {
+    let c = b[i].to_int() & 255
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+pub fn validate_https_or_loopback_origin_native(raw : String, default_origin : String) -> Result[String, String] {
+  let trimmed = str_trim_trailing_slash(str_trim(raw))
+  let candidate = if trimmed.length() == 0 { default_origin } else { trimmed }
+  validate_cloud_origin_native(candidate)
+}
+
+pub fn resolve_afk_issuer_native(relay_origin : String, override_in : String) -> Result[String, String] {
+  if str_trim(override_in).length() > 0 {
+    return validate_https_or_loopback_origin_native(override_in, DEFAULT_AFK_ISSUER)
+  }
+  let normalized = validate_https_or_loopback_origin_native(relay_origin, link_core::DEFAULT_SERVER_URL)?
+  if normalized == "https://monoid.link" || normalized == link_core::DEFAULT_SERVER_URL {
+    return Ok(DEFAULT_AFK_ISSUER)
+  }
+  if is_loopback_with_port_native(normalized) {
+    return Ok(STAGING_AFK_ISSUER)
+  }
+  Err("unsupported AFK ID issuer for relay origin")
+}
+
+/// Opens a non-blocking loopback listener on `127.0.0.1:0`, returns `(lfd, port)`.
+fn open_loopback_oauth_listener_native(w : World) -> Result[(Int, Int), String] {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 {
+    return Err("无法在本地开启登录回调端口")
+  }
+  let port = tcp_local_port(w, lfd)
+  if port <= 0 {
+    tcp_close(w, lfd)
+    return Err("无法获取本地登录回调端口")
+  }
+  match net::tcp_set_nonblock_result(w, lfd, true) {
+    Ok(_) => Ok((lfd, port))
+    Err(_) => {
+      tcp_close(w, lfd)
+      Err("设置登录回调端口非阻塞失败")
+    }
+  }
+}
+
+/// Waits for a single valid OAuth callback on `lfd` matching `callback_path` and `expected_state`
+/// (constant-time). Always closes `lfd` and its poller before returning.
+fn wait_loopback_oauth_code_native(
+  w : World,
+  lfd : Int,
+  callback_path : String,
+  expected_state : String,
+  timeout_sec : Int64,
+  cancel_gen : AtomicInt,
+  my_gen : Int,
+  success_body : String,
+) -> Result[String, String] {
+  let poller = match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => {
+      tcp_close(w, lfd)
+      return Err(e)
+    }
+  }
+  match net::poller_add_result(w, poller, lfd, net::EV_READ) {
+    Ok(_) => ()
+    Err(_) => {
+      net::poller_close(w, poller)
+      tcp_close(w, lfd)
+      return Err("监听登录回调端口失败")
+    }
+  }
+  let deadline = clock_now_ms(w) + timeout_sec * 1000L
+  let mut got_code = ""
+  let mut err_msg = ""
+  let mut waiting = true
+  while waiting && clock_now_ms(w) <= deadline {
+    if cancel_gen.load() != my_gen {
+      err_msg = SAID_CANCELLED
+      break
+    }
+    let _ = net::poller_wait(w, poller, 200)
+    if cancel_gen.load() != my_gen {
+      err_msg = SAID_CANCELLED
+      break
+    }
+    match net::tcp_accept_nb_result(w, lfd) {
+      net::AcceptResult::Accepted(cfd) => {
+        let _ = net::tcp_set_nonblock_result(w, cfd, true)
+        match read_oauth_http_req_nb(w, cfd, 2000L) {
+          Ok(req) => {
+            if req.path != callback_path {
+              let _ = http::write_http_response(w, cfd, http::HttpResponse::{
+                status: 404,
+                status_text: "Not Found",
+                content_type: "text/plain; charset=utf-8",
+                body: "Not found\n",
+              })
+              tcp_close(w, cfd)
+              continue
+            }
+            let params = http::query_params(req.query)
+            match params.get("error") {
+              Some(oauth_err) => {
+                let _ = http::write_http_response(w, cfd, http::HttpResponse::{
+                  status: 400,
+                  status_text: "Bad Request",
+                  content_type: "text/plain; charset=utf-8",
+                  body: "Sign-in failed: " + oauth_err + "\n",
+                })
+                tcp_close(w, cfd)
+                err_msg = "oauth_error: " + oauth_err
+                waiting = false
+              }
+              None => {
+                let got_state = params.get("state").unwrap_or("")
+                if !same_bytes(got_state.to_bytes(), expected_state.to_bytes()) {
+                  let _ = http::write_http_response(w, cfd, http::HttpResponse::{
+                    status: 400,
+                    status_text: "Bad Request",
+                    content_type: "text/plain; charset=utf-8",
+                    body: "Invalid OAuth state.\n",
+                  })
+                  tcp_close(w, cfd)
+                  continue
+                }
+                let code = params.get("code").unwrap_or("")
+                if code.length() == 0 {
+                  let _ = http::write_http_response(w, cfd, http::HttpResponse::{
+                    status: 400,
+                    status_text: "Bad Request",
+                    content_type: "text/plain; charset=utf-8",
+                    body: "Missing authorization code.\n",
+                  })
+                  tcp_close(w, cfd)
+                  continue
+                }
+                let _ = http::write_http_response(w, cfd, http::HttpResponse::{
+                  status: 200,
+                  status_text: "OK",
+                  content_type: "text/plain; charset=utf-8",
+                  body: success_body,
+                })
+                tcp_close(w, cfd)
+                got_code = code
+                waiting = false
+              }
+            }
+          }
+          Err(_) => tcp_close(w, cfd)
+        }
+      }
+      net::AcceptResult::WouldBlock => ()
+      net::AcceptResult::Error => {
+        err_msg = "本地登录回调监听异常"
+        waiting = false
+      }
+    }
+  }
+  net::poller_close(w, poller)
+  tcp_close(w, lfd)
+  if err_msg.length() > 0 {
+    return Err(err_msg)
+  }
+  if got_code.length() == 0 {
+    return Err(SAID_TOO_LATE)
+  }
+  Ok(got_code)
+}
+
+fn afk_desktop_pkce_login_with_key_native(
+  w : World,
+  relay_origin_in : String,
+  afk_issuer_in : String,
+  sk_seed : Bytes,
+  timeout_sec : Int64,
+  cancel_gen : AtomicInt,
+  my_gen : Int,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[AfkDesktopLoginResult, String] {
+  if sk_seed.length() != 32 {
+    return Err("invalid Ed25519 signing seed length")
+  }
+  let relay_origin = validate_https_or_loopback_origin_native(relay_origin_in, link_core::DEFAULT_SERVER_URL)?
+  let afk_issuer = resolve_afk_issuer_native(relay_origin, afk_issuer_in)?
+  let pk = match crypto::ed25519_public_key(sk_seed) {
+    Ok(p) => p
+    Err(e) => return Err(crypto::crypto_error_message(e))
+  }
+  let pk_b64 = b64url_encode(pk)
+  let nonce = link_core::login_nonce(pk)
+  let state = b64url_encode(random_bytes_or_err(w, 32)?)
+  let (code_verifier, code_challenge) = generate_pkce_pair_native(w)?
+  let (lfd, port) = open_loopback_oauth_listener_native(w)?
+  let redirect_uri = "http://127.0.0.1:" + port.to_string() + OAUTH_LOOPBACK_CALLBACK_PATH
+  let auth_url = afk_issuer +
+    "/oauth2/authorize?response_type=code" +
+    "&client_id=" + url_encode_query_native(AFK_DESKTOP_CLIENT_ID) +
+    "&scope=" + url_encode_query_native("openid") +
+    "&resource=" + url_encode_query_native(AFK_DESKTOP_RESOURCE) +
+    "&redirect_uri=" + url_encode_query_native(redirect_uri) +
+    "&state=" + url_encode_query_native(state) +
+    "&nonce=" + url_encode_query_native(nonce) +
+    "&code_challenge=" + url_encode_query_native(code_challenge) +
+    "&code_challenge_method=S256"
+  emit(link_ui::Ev::OpenUrl(auth_url))
+  emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInInBrowser))
+
+  let got_code = wait_loopback_oauth_code_native(
+    w,
+    lfd,
+    OAUTH_LOOPBACK_CALLBACK_PATH,
+    state,
+    timeout_sec,
+    cancel_gen,
+    my_gen,
+    "monoid.link sign-in complete. You can close this tab.\n",
+  )?
+  if cancel_gen.load() != my_gen {
+    return Err(SAID_CANCELLED)
+  }
+
+  let body_json = json_stringify_or_empty(json::Json::obj([
+    ("via", json::Json::str("desktop")),
+    ("code", json::Json::str(got_code)),
+    ("code_verifier", json::Json::str(code_verifier)),
+    ("redirect_uri", json::Json::str(redirect_uri)),
+  ]))
+  let pop = make_pop_native(w, sk_seed, "account", pk_b64, "POST", "/api/v1/account/login", body_json)?
+  let login_url = relay_origin + "/api/v1/account/login"
+  let req = fetch::request("POST", login_url)
+  fetch::use_system_proxy(req)
+  let (conn_ms, read_ms, total_ms) = http_timeouts_ms(w)
+  req.connect_timeout_ms = conn_ms
+  req.read_timeout_ms = read_ms
+  req.timeout_ms = total_ms
+  if str_starts_with(login_url, "http://") {
+    fetch::allow_http(req)
+  }
+  fetch::no_redirects(req)
+  let _ = fetch::set_header(req, "Accept", "application/json")
+  let _ = fetch::set_header(req, "Content-Type", "application/json")
+  let _ = fetch::set_header(req, "X-Monoid-Actor-Kind", pop.actor_kind)
+  let _ = fetch::set_header(req, "X-Monoid-Actor-Id", pop.actor_id)
+  let _ = fetch::set_header(req, "X-Monoid-Timestamp-Ms", pop.timestamp_ms.to_string())
+  let _ = fetch::set_header(req, "X-Monoid-Nonce", pop.nonce_b64)
+  let _ = fetch::set_header(req, "X-Monoid-Sig", pop.sig_b64)
+  fetch::set_body_string(req, body_json)
+
+  let resp = match fetch::send(w, req) {
+    Ok(r) => r
+    Err(_) => return Err("AFK ID 登录失败：" + SAID_OFFLINE)
+  }
+  if resp.status >= 300 && resp.status < 400 {
+    return Err("redirect_blocked")
+  }
+  let resp_body = fetch::text(resp)
+  if resp.status < 200 || resp.status >= 300 {
+    let code = parse_error_code(resp_body)
+    if code.length() > 0 {
+      return Err("HTTP " + resp.status.to_string() + ": " + code)
+    }
+    return Err("HTTP " + resp.status.to_string())
+  }
+  let j = json_parse_or_err(resp_body)?
+  let account_token = j.get_str("account_token").unwrap_or("")
+  if account_token.length() == 0 {
+    return Err("missing account_token")
+  }
+  let until_ms = j.get_i64("until_ms").unwrap_or(0L)
+  Ok(AfkDesktopLoginResult::{
+    account_token: account_token,
+    until_ms: until_ms,
+    pop_pk_b64: pk_b64,
+    pop_sk_b64: b64url_encode(sk_seed),
+  })
+}
+
+/// Cancellable desktop AFK ID PKCE login with a freshly generated ephemeral Ed25519 keypair.
+pub fn afk_desktop_pkce_login_native(
+  w : World,
+  relay_origin_in : String,
+  afk_issuer_in : String,
+  timeout_sec : Int64,
+  cancel_gen : AtomicInt,
+  my_gen : Int,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[AfkDesktopLoginResult, String] {
+  let sk_seed = random_bytes_or_err(w, 32)?
+  let res = afk_desktop_pkce_login_with_key_native(
+    w,
+    relay_origin_in,
+    afk_issuer_in,
+    sk_seed,
+    timeout_sec,
+    cancel_gen,
+    my_gen,
+    emit,
+  )
+  wipe_bytes(sk_seed)
+  res
+}

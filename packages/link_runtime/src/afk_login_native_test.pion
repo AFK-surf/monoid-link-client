@@ -1,0 +1,195 @@
+// Loopback stub tests for `afk_login_native.pion` (zero external network).
+
+import "crypto"
+import "fetch"
+import "http"
+import "json"
+import "link_core"
+import "link_ui"
+import "url"
+
+fn aln_must(cond : Bool, msg : String) -> Unit {
+  if !cond { panic(msg) }
+}
+
+fn aln_header(raw : String, name : String) -> String {
+  let needle = "\n" + name + ": "
+  let hay = "\n" + ascii_lower_str(raw)
+  let key = ascii_lower_str(needle)
+  let at = hay.index_of(key)
+  if at < 0 { return "" }
+  let start = at + key.length()
+  let rest = raw.slice(start - 1, raw.length())
+  let end = rest.index_of("\r\n")
+  let line = if end >= 0 { rest.slice(0, end) } else { rest }
+  str_trim(line)
+}
+
+fn aln_get(w : World, target_url : String) -> Int {
+  let req = fetch::request("GET", target_url)
+  fetch::allow_http(req)
+  fetch::no_redirects(req)
+  req.timeout_ms = 5000
+  match fetch::send(w, req) {
+    Ok(r) => r.status
+    Err(_) => -1
+  }
+}
+
+test "afk_desktop_pkce_login_native sends PKCE, nonce, via=desktop, PoP, and rejects spoofed state" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let relay_url = "http://127.0.0.1:" + port.to_string()
+  let mode = AtomicInt::new(0)
+  let seen_body : Mutex[String] = Mutex::new("")
+  let seen_raw : Mutex[String] = Mutex::new("")
+  let opened_url : Mutex[String] = Mutex::new("")
+  let spoof_status = AtomicInt::new(0)
+  let real_status = AtomicInt::new(0)
+
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = (i + 11).to_byte() }
+  let pk = match crypto::ed25519_public_key(seed) { Ok(p) => p; Err(e) => panic(crypto::crypto_error_message(e)) }
+  let expected_pk_b64 = b64url_encode(pk)
+  let expected_nonce = link_core::login_nonce(pk)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, target, body) = mock_http_req_target(raw)
+        if target == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        if method == "POST" && target == "/api/v1/account/login" {
+          seen_body.update(fn(_old : String) -> String { body })
+          seen_raw.update(fn(_old : String) -> String { raw })
+          if mode.load() == 1 {
+            let _ = tcp_write(w, cfd, "HTTP/1.1 302 Found\r\nLocation: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+          } else {
+            mock_http_reply(w, cfd, 200, "{\"account_token\":\"acc_tok_test\",\"until_ms\":123456789}")
+          }
+        } else {
+          mock_http_reply(w, cfd, 404, "{}")
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let cb_ch : Channel[String] = Channel::new(8)
+    spawn(s, fn() -> Unit {
+      while true {
+        match cb_ch.recv() {
+          Some(msg) => {
+            if msg == "" { break }
+            if str_starts_with(msg, "ERR:") {
+              let u = msg.slice(4, msg.length())
+              let p = match url::Url::parse(u) { Ok(x) => x; Err(e) => panic(e.message) }
+              let q = http::query_params(p.query().unwrap_or(""))
+              let _ = aln_get(w, q.get("redirect_uri").unwrap_or("") + "?error=access_denied")
+            } else {
+              let parsed = match url::Url::parse(msg) { Ok(p) => p; Err(e) => panic("bad auth url: " + e.message) }
+              let params = http::query_params(parsed.query().unwrap_or(""))
+              let redir = params.get("redirect_uri").unwrap_or("")
+              let st = params.get("state").unwrap_or("")
+              // Spoofed state must return 400 and keep the listener alive.
+              spoof_status.store(aln_get(w, redir + "?code=bad&state=forged_state"))
+              real_status.store(aln_get(w, redir + "?code=good_code_1&state=" + url_encode_query_native(st)))
+            }
+          }
+          None => break
+        }
+      }
+    })
+
+    let cancel_gen = AtomicInt::new(1)
+    let emit = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::OpenUrl(u) => {
+          opened_url.update(fn(_old : String) -> String { u })
+          let _ = cb_ch.try_send(u)
+        }
+        _ => ()
+      }
+    }
+
+    let res = afk_desktop_pkce_login_with_key_native(w, relay_url, "https://auth-staging.afk.surf", seed, 10L, cancel_gen, 1, emit)
+    let ok = match res { Ok(v) => v; Err(e) => panic("login failed: " + e) }
+    aln_must(ok.account_token == "acc_tok_test", "account_token")
+    aln_must(ok.until_ms == 123456789L, "until_ms")
+    aln_must(ok.pop_pk_b64 == expected_pk_b64, "pop_pk_b64")
+    let mut wt = 0
+    while real_status.load() == 0 && wt < 100 { sleep_ms(w, 10); wt = wt + 1 }
+    aln_must(spoof_status.load() == 400, "spoofed state must get 400, got " + spoof_status.load().to_string())
+    aln_must(real_status.load() == 200, "real callback must get 200, got " + real_status.load().to_string())
+
+    let mut auth_u = ""
+    opened_url.with_lock(fn(v : String) -> Unit { auth_u = v })
+    let parsed = match url::Url::parse(auth_u) { Ok(p) => p; Err(e) => panic(e.message) }
+    aln_must(parsed.scheme() + "://" + parsed.host_and_port() == "https://auth-staging.afk.surf", "issuer")
+    aln_must(parsed.path() == "/oauth2/authorize", "authorize path")
+    let qp = http::query_params(parsed.query().unwrap_or(""))
+    aln_must(qp.get("client_id").unwrap_or("") == AFK_DESKTOP_CLIENT_ID, "client_id")
+    aln_must(qp.get("scope").unwrap_or("") == "openid", "scope")
+    aln_must(qp.get("resource").unwrap_or("") == AFK_DESKTOP_RESOURCE, "resource")
+    aln_must(qp.get("code_challenge_method").unwrap_or("") == "S256", "S256")
+    aln_must(qp.get("nonce").unwrap_or("") == expected_nonce, "nonce")
+    let redir_uri = qp.get("redirect_uri").unwrap_or("")
+    aln_must(str_starts_with(redir_uri, "http://127.0.0.1:") && redir_uri.ends_with("/callback"), "redirect_uri")
+
+    let mut req_body = ""
+    seen_body.with_lock(fn(v : String) -> Unit { req_body = v })
+    let bj = match json::parse(req_body) { Ok(j) => j; Err(_) => panic("bad body json") }
+    aln_must(bj.get_str("via").unwrap_or("") == "desktop", "via=desktop")
+    aln_must(bj.get_str("code").unwrap_or("") == "good_code_1", "code")
+    aln_must(bj.get_str("redirect_uri").unwrap_or("") == redir_uri, "body redirect_uri")
+    let verifier = bj.get_str("code_verifier").unwrap_or("")
+    aln_must(link_core::login_challenge(verifier) == qp.get("code_challenge").unwrap_or(""), "pkce challenge")
+
+    let mut raw_req = ""
+    seen_raw.with_lock(fn(v : String) -> Unit { raw_req = v })
+    aln_must(aln_header(raw_req, "x-monoid-actor-kind") == "account", "actor kind header")
+    aln_must(aln_header(raw_req, "x-monoid-actor-id") == expected_pk_b64, "actor id header")
+    aln_must(aln_header(raw_req, "x-monoid-sig").length() > 0, "pop sig header")
+
+    // Verify 302 redirect from relay is blocked.
+    mode.store(1)
+    let redir_res = afk_desktop_pkce_login_with_key_native(w, relay_url, "https://auth-staging.afk.surf", seed, 10L, cancel_gen, 1, emit)
+    aln_must(redir_res is Err("redirect_blocked"), "redirect must be blocked")
+
+    // Verify OAuth error callback returns oauth_error.
+    let err_emit = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::OpenUrl(u) => { let _ = cb_ch.try_send("ERR:" + u) }
+        _ => ()
+      }
+    }
+    let oauth_err = afk_desktop_pkce_login_native(w, relay_url, "https://auth-staging.afk.surf", 10L, cancel_gen, 1, err_emit)
+    match oauth_err {
+      Err(m) => aln_must(str_starts_with(m, "oauth_error: access_denied"), "oauth error: " + m)
+      Ok(_) => panic("expected oauth_error")
+    }
+
+    // Verify cancellation via cancel_gen stops listener cleanly.
+    let cancel2 = AtomicInt::new(1)
+    let cancel_emit = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::OpenUrl(_) => cancel2.store(2)
+        _ => ()
+      }
+    }
+    let cancelled = afk_desktop_pkce_login_native(w, relay_url, "https://auth-staging.afk.surf", 10L, cancel2, 1, cancel_emit)
+    aln_must(cancelled is Err(m) && m == SAID_CANCELLED, "expected SAID_CANCELLED")
+
+    // Verify origin validation.
+    aln_must(resolve_afk_issuer_native("https://monoid.link", "") == Ok(DEFAULT_AFK_ISSUER), "prod issuer")
+    aln_must(resolve_afk_issuer_native("http://127.0.0.1:4173", "") == Ok(STAGING_AFK_ISSUER), "staging issuer")
+    aln_must(resolve_afk_issuer_native("https://evil.example", "") is Err(_), "unknown relay refused")
+    aln_must(validate_https_or_loopback_origin_native("http://evil.example", "") is Err(_), "plain http refused")
+    aln_must(validate_https_or_loopback_origin_native("https://user@monoid.link", "") is Err(_), "userinfo refused")
+
+    let _ = cb_ch.try_send("")
+    let _ = aln_get(w, relay_url + "/quit")
+  })
+  tcp_close(w, lfd)
+}

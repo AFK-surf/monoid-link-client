@@ -1,0 +1,406 @@
+// Desktop Comma OAuth (via AFK ID) + monoid.link bot API client for `link_runtime`.
+//
+// Security invariants:
+// - AFK ID OAuth omits `resource` so AFK ID issues a standard OIDC `id_token` containing email claims.
+// - Comma bearer token is sealed on disk via `sealed_files.pion` (`comma_session`, `KeyKind::Messages`,
+//   atomic 0600 temp-file replacement) and erased on sign-out and full local wipe.
+// - Comma bearer token is never logged and never sent to non-Comma origins or across HTTP redirects.
+
+import "fetch"
+import "json"
+import "link_core"
+import "link_ui"
+
+pub let DEFAULT_COMMA_ORIGIN : String = "https://salix.comma.surf"
+pub let STAGING_COMMA_ORIGIN : String = "https://salix-staging.comma.surf"
+pub let COMMA_CLIENT_ID : String = "comma-monoid-link"
+pub let COMMA_STATE_PREFIX : String = "cm_"
+pub let COMMA_SESSION_FILE : String = "comma_session"
+pub let DEFAULT_COMMA_BOT_NAME : String = "Comma"
+
+pub struct CommaSession {
+  pub token : String
+  pub user_id : String
+  pub workspace_id : String
+  pub comma_origin : String
+}
+
+pub struct CommaJoinResult {
+  pub session_id : String
+  pub workspace_id : String
+  pub agent_name : String
+  pub room_number : String
+  pub status : String
+}
+
+pub enum CommaError {
+  InvalidOrigin(String)
+  InvalidRequest(String)
+  InvalidToken(String)
+  Unauthorized(String)
+  EmailNotVerified(String)
+  Disabled(String)
+  InsufficientCredits(String)
+  BillingRefused(String)
+  TooManySessions(String)
+  ProviderUnavailable(String)
+  WorkspaceUnavailable(String)
+  ServiceUnavailable(String)
+  RedirectBlocked(Int)
+  Offline(String)
+  Cancelled
+  Timeout
+  OAuthError(String)
+  StorageError(String)
+  HttpError(Int, String)
+}
+
+fn has_ctrl_or_ws_native(s : String) -> Bool {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int() & 255
+    if c <= 32 || c == 127 {
+      return true
+    }
+  }
+  false
+}
+
+pub fn validate_comma_origin_native(raw : String) -> Result[String, String] {
+  validate_https_or_loopback_origin_native(raw, DEFAULT_COMMA_ORIGIN)
+}
+
+fn validate_comma_invite_native(invite : String) -> Bool {
+  str_starts_with(invite, "mlk3_") && invite.length() > 5 && !has_ctrl_or_ws_native(invite)
+}
+
+fn validate_comma_session_id_native(session_id : String) -> Bool {
+  if session_id.length() == 0 || session_id == "." || session_id == ".." {
+    return false
+  }
+  if str_contains(session_id, "/") || str_contains(session_id, "\\") || str_contains(session_id, "?") || str_contains(session_id, "#") {
+    return false
+  }
+  !has_ctrl_or_ws_native(session_id)
+}
+
+fn map_comma_auth_error_native(status : Int, body : String) -> CommaError {
+  let code = parse_error_code(body)
+  if code == "invalid_afk_id_request" { return CommaError::InvalidRequest(code) }
+  if code == "invalid_afk_id_token" { return CommaError::InvalidToken(code) }
+  if code == "email_not_verified" { return CommaError::EmailNotVerified(code) }
+  if code == "disabled" { return CommaError::Disabled(code) }
+  if code == "afk_id_provider_unavailable" { return CommaError::ProviderUnavailable(code) }
+  if code == "workspace_unavailable" { return CommaError::WorkspaceUnavailable(code) }
+  if status == 400 { return CommaError::InvalidRequest(if code.length() > 0 { code } else { "invalid_afk_id_request" }) }
+  if status == 401 { return CommaError::InvalidToken(if code.length() > 0 { code } else { "invalid_afk_id_token" }) }
+  if status == 403 { return CommaError::Disabled(if code.length() > 0 { code } else { "disabled" }) }
+  if status == 503 { return CommaError::ProviderUnavailable(if code.length() > 0 { code } else { "afk_id_provider_unavailable" }) }
+  CommaError::HttpError(status, code)
+}
+
+fn map_comma_bot_error_native(status : Int, body : String) -> CommaError {
+  let code = parse_error_code(body)
+  if code == "insufficient_credits" { return CommaError::InsufficientCredits(code) }
+  if code == "billing_refused" { return CommaError::BillingRefused(code) }
+  if code == "disabled" { return CommaError::Disabled(code) }
+  if code == "too_many_sessions" { return CommaError::TooManySessions(code) }
+  if status == 400 { return CommaError::InvalidRequest(if code.length() > 0 { code } else { "invalid_request" }) }
+  if status == 401 { return CommaError::Unauthorized(if code.length() > 0 { code } else { "unauthorized" }) }
+  if status == 402 { return CommaError::InsufficientCredits(if code.length() > 0 { code } else { "insufficient_credits" }) }
+  if status == 403 { return CommaError::Disabled(if code.length() > 0 { code } else { "disabled" }) }
+  if status == 429 { return CommaError::TooManySessions(if code.length() > 0 { code } else { "too_many_sessions" }) }
+  if status == 502 || status == 503 { return CommaError::ServiceUnavailable(if code.length() > 0 { code } else { "service_unavailable" }) }
+  CommaError::HttpError(status, code)
+}
+
+fn comma_http_request_native(
+  w : World,
+  comma_origin_in : String,
+  token : String,
+  method : String,
+  path : String,
+  body_json : String,
+) -> Result[(Int, String), CommaError] {
+  let origin = match validate_comma_origin_native(comma_origin_in) {
+    Ok(o) => o
+    Err(e) => return Err(CommaError::InvalidOrigin(e))
+  }
+  let full_url = build_full_url(origin, path)
+  if full_url.length() == 0 {
+    return Err(CommaError::InvalidOrigin("empty url"))
+  }
+  let req = fetch::request(method, full_url)
+  fetch::use_system_proxy(req)
+  let (conn_ms, read_ms, total_ms) = http_timeouts_ms(w)
+  req.connect_timeout_ms = conn_ms
+  req.read_timeout_ms = read_ms
+  req.timeout_ms = total_ms
+  if str_starts_with(full_url, "http://") {
+    fetch::allow_http(req)
+  }
+  fetch::no_redirects(req)
+  let _ = fetch::set_header(req, "Accept", "application/json")
+  if token.length() > 0 {
+    if has_ctrl_or_ws_native(token) {
+      return Err(CommaError::InvalidToken("invalid bearer token"))
+    }
+    match fetch::set_bearer(req, token) {
+      Ok(_) => ()
+      Err(_) => return Err(CommaError::InvalidToken("invalid bearer token"))
+    }
+  }
+  if method != "GET" && method != "DELETE" && body_json.length() > 0 {
+    let _ = fetch::set_header(req, "Content-Type", "application/json")
+    fetch::set_body_string(req, body_json)
+  }
+  match fetch::send(w, req) {
+    Ok(resp) => {
+      if resp.status >= 300 && resp.status < 400 {
+        return Err(CommaError::RedirectBlocked(resp.status))
+      }
+      Ok((resp.status, fetch::text(resp)))
+    }
+    Err(_) => Err(CommaError::Offline(SAID_OFFLINE))
+  }
+}
+
+/// Persists only `{ token, user_id, workspace_id, comma_origin }` via `sealed_files.pion`.
+pub fn save_comma_session_native(w : World, home_dir : String, session : CommaSession) -> Result[Unit, String] {
+  if session.token.length() == 0 || has_ctrl_or_ws_native(session.token) {
+    return Err("invalid comma bearer token")
+  }
+  let origin = validate_comma_origin_native(session.comma_origin)?
+  save_json_state(w, home_dir, COMMA_SESSION_FILE, json::Json::obj([
+    ("token", json::Json::str(session.token)),
+    ("user_id", json::Json::str(session.user_id)),
+    ("workspace_id", json::Json::str(session.workspace_id)),
+    ("comma_origin", json::Json::str(origin)),
+  ]))
+}
+
+/// Reads and unseals `comma_session`, failing closed on corrupt/locked/wrong-mode files.
+pub fn load_comma_session_native(w : World, home_dir : String) -> Result[Option[CommaSession], String] {
+  match load_json_state_checked(w, home_dir, COMMA_SESSION_FILE)? {
+    None => Ok(None)
+    Some(j) => {
+      let token = j.get_str("token").unwrap_or("")
+      if token.length() == 0 || has_ctrl_or_ws_native(token) {
+        return Err("comma_session missing valid token")
+      }
+      let origin = validate_comma_origin_native(j.get_str("comma_origin").unwrap_or(""))?
+      Ok(Some(CommaSession::{
+        token: token,
+        user_id: j.get_str("user_id").unwrap_or(""),
+        workspace_id: j.get_str("workspace_id").unwrap_or(""),
+        comma_origin: origin,
+      }))
+    }
+  }
+}
+
+pub fn clear_comma_session_native(w : World, home_dir : String) -> Unit {
+  delete_state_file(w, home_dir, COMMA_SESSION_FILE)
+}
+
+fn extract_comma_user_id_native(j : json::Json) -> String {
+  match j.get("user") {
+    Some(u) => {
+      let id = u.get_str("id").unwrap_or("")
+      if id.length() > 0 { id } else { u.get_str("user_id").unwrap_or("") }
+    }
+    None => j.get_str("user_id").unwrap_or("")
+  }
+}
+
+fn extract_comma_workspace_id_native(j : json::Json) -> String {
+  match j.get("workspace_bootstrap") {
+    Some(wb) => match wb.get("workspace") {
+      Some(ws) => {
+        let id = ws.get_str("id").unwrap_or("")
+        if id.length() > 0 { id } else { ws.get_str("workspace_id").unwrap_or("") }
+      }
+      None => wb.get_str("workspace_id").unwrap_or("")
+    }
+    None => j.get_str("workspace_id").unwrap_or("")
+  }
+}
+
+/// Cancellable desktop Comma OAuth loopback flow via AFK ID (omits `resource`).
+pub fn comma_desktop_oauth_login_native(
+  w : World,
+  afk_issuer_in : String,
+  comma_origin_in : String,
+  timeout_sec : Int64,
+  cancel_gen : AtomicInt,
+  my_gen : Int,
+  emit : (link_ui::Ev) -> Unit,
+) -> Result[CommaSession, CommaError] {
+  let afk_issuer = match validate_https_or_loopback_origin_native(afk_issuer_in, DEFAULT_AFK_ISSUER) {
+    Ok(o) => o
+    Err(e) => return Err(CommaError::InvalidOrigin(e))
+  }
+  let comma_origin = match validate_comma_origin_native(comma_origin_in) {
+    Ok(o) => o
+    Err(e) => return Err(CommaError::InvalidOrigin(e))
+  }
+  let state_rand = match random_bytes_or_err(w, 32) {
+    Ok(b) => b
+    Err(e) => return Err(CommaError::OAuthError(e))
+  }
+  let state = COMMA_STATE_PREFIX + b64url_encode(state_rand)
+  let (code_verifier, code_challenge) = match generate_pkce_pair_native(w) {
+    Ok(p) => p
+    Err(e) => return Err(CommaError::OAuthError(e))
+  }
+  let nonce_rand = match random_bytes_or_err(w, 32) {
+    Ok(b) => b
+    Err(e) => return Err(CommaError::OAuthError(e))
+  }
+  let nonce = b64url_encode(nonce_rand)
+  let (lfd, port) = match open_loopback_oauth_listener_native(w) {
+    Ok(p) => p
+    Err(e) => return Err(CommaError::OAuthError(e))
+  }
+  let redirect_uri = "http://127.0.0.1:" + port.to_string() + OAUTH_LOOPBACK_CALLBACK_PATH
+  // Omit `resource` so AFK ID returns a standard OIDC id_token with email claims.
+  let auth_url = afk_issuer +
+    "/oauth2/authorize?response_type=code" +
+    "&client_id=" + url_encode_query_native(COMMA_CLIENT_ID) +
+    "&scope=" + url_encode_query_native("openid email") +
+    "&redirect_uri=" + url_encode_query_native(redirect_uri) +
+    "&state=" + url_encode_query_native(state) +
+    "&nonce=" + url_encode_query_native(nonce) +
+    "&code_challenge=" + url_encode_query_native(code_challenge) +
+    "&code_challenge_method=S256"
+  emit(link_ui::Ev::OpenUrl(auth_url))
+  emit(link_ui::Ev::StatusNotice(link_ui::Notice::SignInInBrowser))
+
+  let got_code = match wait_loopback_oauth_code_native(
+    w,
+    lfd,
+    OAUTH_LOOPBACK_CALLBACK_PATH,
+    state,
+    timeout_sec,
+    cancel_gen,
+    my_gen,
+    "Comma sign-in complete. You can close this tab.\n",
+  ) {
+    Ok(c) => c
+    Err(e) => {
+      if e == SAID_CANCELLED { return Err(CommaError::Cancelled) }
+      if e == SAID_TOO_LATE { return Err(CommaError::Timeout) }
+      return Err(CommaError::OAuthError(e))
+    }
+  }
+  if cancel_gen.load() != my_gen {
+    return Err(CommaError::Cancelled)
+  }
+
+  let body_json = json_stringify_or_empty(json::Json::obj([
+    ("code", json::Json::str(got_code)),
+    ("code_verifier", json::Json::str(code_verifier)),
+    ("redirect_uri", json::Json::str(redirect_uri)),
+    ("client_id", json::Json::str(COMMA_CLIENT_ID)),
+    ("nonce", json::Json::str(nonce)),
+  ]))
+  let (st, resp_body) = comma_http_request_native(w, comma_origin, "", "POST", "/v1/comma/auth/afk-id", body_json)?
+  if st < 200 || st >= 300 {
+    return Err(map_comma_auth_error_native(st, resp_body))
+  }
+  let j = match json_parse_or_err(resp_body) {
+    Ok(v) => v
+    Err(e) => return Err(CommaError::HttpError(st, e))
+  }
+  let token = j.get_str("token").unwrap_or("")
+  if token.length() == 0 || has_ctrl_or_ws_native(token) {
+    return Err(CommaError::InvalidToken("missing token"))
+  }
+  Ok(CommaSession::{
+    token: token,
+    user_id: extract_comma_user_id_native(j),
+    workspace_id: extract_comma_workspace_id_native(j),
+    comma_origin: comma_origin,
+  })
+}
+
+pub fn comma_join_room_native(
+  w : World,
+  session : CommaSession,
+  invite : String,
+  server_url_in : String,
+  bot_name_in : String,
+) -> Result[CommaJoinResult, CommaError] {
+  if !validate_comma_invite_native(invite) {
+    return Err(CommaError::InvalidRequest("invalid_invite"))
+  }
+  let server_url = match validate_https_or_loopback_origin_native(server_url_in, link_core::DEFAULT_SERVER_URL) {
+    Ok(u) => u
+    Err(e) => return Err(CommaError::InvalidOrigin(e))
+  }
+  let bot_name = if str_trim(bot_name_in).length() > 0 { str_trim(bot_name_in) } else { DEFAULT_COMMA_BOT_NAME }
+  if session.token.length() == 0 {
+    return Err(CommaError::Unauthorized("missing_token"))
+  }
+  let body_json = json_stringify_or_empty(json::Json::obj([
+    ("invite", json::Json::str(invite)),
+    ("server_url", json::Json::str(server_url)),
+    ("bot_name", json::Json::str(bot_name)),
+  ]))
+  let (st, resp_body) = comma_http_request_native(w, session.comma_origin, session.token, "POST", "/v1/comma/monoid-link/join", body_json)?
+  if st < 200 || st >= 300 {
+    return Err(map_comma_bot_error_native(st, resp_body))
+  }
+  let j = match json_parse_or_err(resp_body) {
+    Ok(v) => v
+    Err(e) => return Err(CommaError::HttpError(st, e))
+  }
+  Ok(CommaJoinResult::{
+    session_id: j.get_str("session_id").unwrap_or(""),
+    workspace_id: j.get_str("workspace_id").unwrap_or(""),
+    agent_name: j.get_str("agent_name").unwrap_or(""),
+    room_number: j.get_str("room_number").unwrap_or(""),
+    status: j.get_str("status").unwrap_or(""),
+  })
+}
+
+pub fn comma_list_sessions_native(
+  w : World,
+  session : CommaSession,
+) -> Result[Array[json::Json], CommaError] {
+  if session.token.length() == 0 {
+    return Err(CommaError::Unauthorized("missing_token"))
+  }
+  let (st, resp_body) = comma_http_request_native(w, session.comma_origin, session.token, "GET", "/v1/comma/monoid-link/sessions", "")?
+  if st < 200 || st >= 300 {
+    return Err(map_comma_bot_error_native(st, resp_body))
+  }
+  let j = match json_parse_or_err(resp_body) {
+    Ok(v) => v
+    Err(e) => return Err(CommaError::HttpError(st, e))
+  }
+  Ok(j.get_array("sessions").unwrap_or([]))
+}
+
+pub fn comma_leave_session_native(
+  w : World,
+  session : CommaSession,
+  session_id : String,
+) -> Result[Bool, CommaError] {
+  if !validate_comma_session_id_native(session_id) {
+    return Err(CommaError::InvalidRequest("invalid_session_id"))
+  }
+  if session.token.length() == 0 {
+    return Err(CommaError::Unauthorized("missing_token"))
+  }
+  let path = "/v1/comma/monoid-link/sessions/" + url_encode_query_native(session_id)
+  let (st, resp_body) = comma_http_request_native(w, session.comma_origin, session.token, "DELETE", path, "")?
+  if st < 200 || st >= 300 {
+    return Err(map_comma_bot_error_native(st, resp_body))
+  }
+  let j = match json_parse_or_err(resp_body) {
+    Ok(v) => v
+    Err(e) => return Err(CommaError::HttpError(st, e))
+  }
+  Ok(j.get_bool("left").unwrap_or(false))
+}
