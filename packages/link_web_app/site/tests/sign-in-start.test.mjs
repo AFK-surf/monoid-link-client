@@ -18,7 +18,7 @@ async function start(t, { fail = [], status = 503, hold, expected = reply, navig
   const app = await source("app.html");
   const html = (await source("index.html"))
     .replace("<!-- composer -->", () => app)
-    .replace('<script src="/wipe-hash.js"', '<script data-boot-en="/boot.mjs" data-core="' +
+    .replace('<script src="/wipe-hash.js"', '<script data-room="/boot.mjs" data-boot-en="/words.mjs" data-core="' +
       first + '" data-pair-core="' + second + '" src="/early.js"');
   function script(res, js) {
     res.setHeader("Content-Type", "text/javascript");
@@ -63,15 +63,16 @@ async function start(t, { fail = [], status = 503, hold, expected = reply, navig
         (() => {
           const pickShellLang = () => "en";
           const pairingInApp = () => false, detectOpenedInSafari = () => false;
-          const __LINK_EARLY__ = { en: ["en", "Opening", "Error", "Retry"] };
+          document.currentScript.dataset.early = JSON.stringify({ en: ["en", "Opening", "Error", "Retry"] });
           ${early}
         })()`);
     }
+    if (path === "/words.mjs") return script(res, `
+      import { shellWords } from "./shell-words.mjs";
+      export default { lang: "en", shell: shellWords.en };`);
     if (path === "/boot.mjs") {
       const boot = (await source("boot.mjs")).replace("location.assign(", "assign(");
       return script(res, `
-        import { shellWords } from "./shell-words.mjs";
-        const __LINK_LANG__ = "en", __LINK_SHELL__ = shellWords.en;
         function assign(url) {
           record.assigned.push(url);
           if (${!!navigate}) {

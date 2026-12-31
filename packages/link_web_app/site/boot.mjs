@@ -7,14 +7,13 @@ import { openSession } from "./session.mjs";
 import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
-// These constants are supplied by build-dist for the selected language only.
-export function mount(consumeLink, pendingHash, request, assets, pairRequest, download, phone, safari, back = null, first) {
-  const shellLang = __LINK_LANG__;
-  const copies = clipboard(__LINK_SHELL__.clipboard);
+export function mount(locale, consumeLink, pendingHash, request, assets, pairRequest, download, phone, safari, back = null, first) {
+  const { lang: shellLang, shell } = locale;
+  const copies = clipboard(shell.clipboard);
   const get = id => document.getElementById(id);
   const app = get("app");
   const boot = get("boot");
-  const clicks = trackClicks(boot);
+  const clicks = (typeof __LINK_WEB__ === "undefined" ? trackClicks : first.trackClicks)(boot);
   const retry = get("boot-r");
   const clear = get("boot-clear");
   const cancel = get("boot-clear-cancel");
@@ -52,11 +51,11 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
   const post = obj => { if (allowed()) wire?.post(obj); };
   const clock = timers(post);
 
-  get("tab-lock-t").textContent = __LINK_SHELL__.tabLockTitle;
-  take.textContent = __LINK_SHELL__.tabTake;
-  clear.textContent = __LINK_SHELL__.clearBtn;
-  cancel.textContent = __LINK_SHELL__.cancel;
-  confirm.textContent = __LINK_SHELL__.clearConfirmBtn;
+  get("tab-lock-t").textContent = shell.tabLockTitle;
+  take.textContent = shell.tabTake;
+  clear.textContent = shell.clearBtn;
+  cancel.textContent = shell.cancel;
+  confirm.textContent = shell.clearConfirmBtn;
 
   // A network error should leave a draft editable. While opening an invitation
   // or handling an unreadable store, never expose a different room underneath.
@@ -112,7 +111,7 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
     if (!allowed()) return;
     stop(true); // Keep the connection for an explicit, confirmed clear.
     chat?.fail();
-    panel("store-err", __LINK_SHELL__.storeErrTitle, __LINK_SHELL__.storeErrBody);
+    panel("store-err", shell.storeErrTitle, shell.storeErrBody);
   }
 
   function fatal() {
@@ -120,23 +119,23 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
     console.error("monoid.link: chat stopped");
     stop();
     chat?.fail();
-    panel("reload", __LINK_SHELL__.stoppedTitle, __LINK_SHELL__.stoppedBody);
+    panel("reload", shell.stoppedTitle, shell.stoppedBody);
   }
 
   function linkSlow() {
     clearTimeout(linkTimeout);
-    if (allowed() && !ready) panel("link-error", __LINK_SHELL__.linkSlowTitle, __LINK_SHELL__.linkSlowBody);
+    if (allowed() && !ready) panel("link-error", shell.linkSlowTitle, shell.linkSlowBody);
   }
 
   function opening() {
     clearTimeout(linkTimeout);
-    panel("opening", __LINK_SHELL__.openingLink);
+    panel("opening", shell.openingLink);
     linkTimeout = setTimeout(linkSlow, 15000);
   }
 
   take.addEventListener("click", () => location.reload());
-  clear.addEventListener("click", () => panel("confirm-clear", __LINK_SHELL__.clearConfirmTitle, __LINK_SHELL__.clearConfirmBody));
-  cancel.addEventListener("click", () => panel("store-err", __LINK_SHELL__.storeErrTitle, __LINK_SHELL__.storeErrBody));
+  clear.addEventListener("click", () => panel("confirm-clear", shell.clearConfirmTitle, shell.clearConfirmBody));
+  cancel.addEventListener("click", () => panel("store-err", shell.storeErrTitle, shell.storeErrBody));
   confirm.addEventListener("click", async e => {
     if (locked || !stopped || boot.hidden || confirm.hidden || confirm.disabled) return;
     if (clicks.repeated(e)) return cancel.focus();
@@ -146,7 +145,7 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
       return location.reload();
     }
     confirm.disabled = cancel.disabled = false;
-    panel("store-err", __LINK_SHELL__.storeErrTitle, __LINK_SHELL__.clearFailBody);
+    panel("store-err", shell.storeErrTitle, shell.clearFailBody);
   });
   retry.addEventListener("click", () => {
     if (retry.hidden) return;
@@ -336,11 +335,11 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
   }
 
   function showRetry() {
-    if (allowed()) panel("retry", joining ? __LINK_SHELL__.inviteHere : __LINK_SHELL__.waitingTitle);
+    if (allowed()) panel("retry", joining ? shell.inviteHere : shell.waitingTitle);
   }
 
   function waiting() {
-    if (joining || pairs) panel("opening", __LINK_SHELL__.openingLink);
+    if (joining || pairs) panel("opening", shell.openingLink);
     else panel("");
   }
 
@@ -396,7 +395,7 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
       if (!globalThis.WebAssembly || (badModule && error instanceof WebAssembly.CompileError)) {
         stop();
         chat.fail();
-        panel("cannot", __LINK_SHELL__.cannotOpenTitle, __LINK_SHELL__.cannotOpenBody);
+        panel("cannot", shell.cannotOpenTitle, shell.cannotOpenBody);
       } else {
         badModule ||= error instanceof WebAssembly.CompileError;
         retryOnline = error instanceof TypeError;
@@ -428,7 +427,7 @@ export function mount(consumeLink, pendingHash, request, assets, pairRequest, do
 
   try {
     waiting();
-    chat = mountChat({ root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets,
+    chat = mountChat({ locale, root: app, composer: get("ime"), lang: shellLang, safari, send, ...copies, assets,
       loadPair: assets.pairCore ? loadPair : null, joining, site: get("site"), startOnSite, first });
     performance.mark("composer-mounted");
     session = openSession({

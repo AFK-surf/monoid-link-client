@@ -3,7 +3,6 @@ import { locales } from "./locale.mjs";
 // The release build evaluates this table once per language. Tests can still
 // render the same page in several languages without building it first.
 export function chatWords(lang) {
-  if (typeof __LINK_LANG__ === "string") return __LINK_CHAT__;
   const index = locales.indexOf(lang);
   const tr = (...words) => words[index] ?? words[2];
   return {

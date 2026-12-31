@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { json } from "node:stream/consumers";
 import { describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { brotliCompressSync, brotliDecompressSync, constants } from "node:zlib";
 import { browser, waitFor } from "../site/tests/chrome.mjs";
 import worker from "../worker/src/index.ts";
@@ -36,11 +36,38 @@ test("the invitation has its own title and keeps the same chat and hidden site",
     assert(pair.includes('id="' + id + '"'));
   }
   assert.match(home, /<footer id="site" hidden>/);
-  assert.equal(pair, home);
+  const hint = `<link rel="modulepreload" href="${asset(pair, "room.mjs")}">`;
+  assert(!pair.includes('rel="modulepreload"'));
+  assert.equal(home, pair.replace("<script ", hint + "\n  <script "));
   const composer = page => page.slice(page.indexOf('<main id="app"'), page.indexOf("</main>") + 7);
   assert(composer(home).includes('id="ime"'));
   assert.equal(composer(pair), composer(home));
-  assert.equal(invite, pair.replace("<title>monoid.link</title>", "<title>有人邀你聊天</title>"));
+  assert.equal(invite, home.replace("<title>monoid.link</title>", "<title>有人邀你聊天</title>"));
+});
+
+test("the page and one language file supply all the labels to the shared chat", async () => {
+  const html = file("index.html").toString();
+  const decode = data => JSON.parse(data.replaceAll("&#39;", "'").replaceAll("&lt;", "<").replaceAll("&amp;", "&"));
+  const early = decode(html.match(/data-early='([^']+)'/)[1]);
+  const first = decode(html.match(/data-words='([^']+)'/)[1]);
+  const room = asset(html, "room.mjs");
+  const chat = file(room).toString();
+  const { mount } = await import(pathToFileURL(join(dist, room)));
+  assert.equal(typeof mount, "function");
+  for (const lang of locales) {
+    const url = asset(html, "boot-" + lang + ".mjs");
+    const { default: selected } = await import(pathToFileURL(join(dist, url)));
+    assert.equal(selected.lang, lang);
+    const { htmlLang, reload, loadErrTitle, signedIn, notSignedIn, openApp, ...startup } = shellWords[lang];
+    assert.deepEqual(early[lang], [htmlLang, startup.openingLink, loadErrTitle, reload]);
+    assert.deepEqual(selected.shell, startup);
+    for (const [words, labels] of [[chatWords(lang), selected.chat], [siteWords(lang), selected.site]]) {
+      for (const [name, text] of Object.entries(words)) {
+        assert.deepEqual(labels[name] ?? first[lang][name], text, lang + " " + name);
+      }
+    }
+    assert(!chat.includes(siteWords(lang).title));
+  }
 });
 
 test("the published chat core uses the smaller Brotli encoding", () => {
@@ -1083,9 +1110,9 @@ for (const [mode, list] of [["missing", "undefined"], ["pending", "() => new Pro
   });
 }
 
-async function holdStorage(cdp, listed) {
+async function holdStorage(cdp, listing) {
   await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
-    indexedDB.databases = ${listed ? "async () => []" : "undefined"};
+    indexedDB.databases = ${listing};
     const openStore = indexedDB.open.bind(indexedDB);
     const { promise, resolve } = Promise.withResolvers();
     window.opened = promise;
@@ -1101,13 +1128,44 @@ async function holdStorage(cdp, listed) {
   ` });
 }
 
+// On a warm visit the chat can take over before either the first frame
+// or the database list. An ordinary restore still has to fit that frame.
+pageTest("the chat takes over before the first stylesheet without moving the editor", async t => {
+  const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+  const sheet = Promise.withResolvers();
+  const { cdp, open, read, frame, navigation } = await browser(t, async (req, res) => {
+    if (req.url.endsWith("/boot.css")) await sheet.promise;
+    return serveRelease(req, res, files);
+  });
+  t.after(() => sheet.resolve());
+  await holdStorage(cdp, "() => new Promise(() => {})");
+  const parsed = navigation("Page.domContentEventFired");
+  const loaded = open(390, "/", 3);
+  try {
+    await Promise.race([parsed.then(() => read("opened")), loaded]);
+    assert.equal(await read('performance.getEntriesByName("composer-mounted").length'), 1);
+  } finally {
+    sheet.resolve();
+    await loaded;
+  }
+  await frame();
+  const box = 'document.getElementById("ime").getBoundingClientRect().toJSON()';
+  const visible = 'document.querySelector("#hero h1").checkVisibility({ visibilityProperty: true })';
+  const before = await read(box);
+  assert.equal(await read(visible), false);
+  await read("release()");
+  await chatReady(read, frame);
+  assert(await read(visible));
+  assert.deepEqual(await read(box), before);
+});
+
 // The module can arrive between the database list and the actual open.
 // Check what is visible on each side of that boundary, even if a normal
 // local open would finish within a frame.
 for (const listed of [true, false]) {
   pageTest("the site and its actions agree while opening storage " + (listed ? "after an empty list" : "without a list"), async t => {
     const { cdp, open, read, mount, ready } = await holdHome(t);
-    await holdStorage(cdp, listed);
+    await holdStorage(cdp, listed ? "async () => []" : "undefined");
     await open(390);
     await mount();
     await read("opened");
@@ -1334,7 +1392,8 @@ for (const [page, route, width, retry] of [
     const core = asset(html, "link_web_app.wasm");
 
     // An opening loads one language, even though the release includes every translation.
-    const common = ["/" + page, early, asset(html, "boot.css"), core];
+    const room = asset(html, "room.mjs");
+    const common = ["/" + page, early, asset(html, "boot.css"), core, room];
     const icon = asset(html, "favicon.svg");
     const modules = locales.map(lang => asset(html, "boot-" + lang + ".mjs"));
     const dialogs = locales.map(lang => asset(html, "pair-" + lang + ".mjs"));
@@ -1351,6 +1410,9 @@ for (const [page, route, width, retry] of [
     const avatars = avatarUrls(html);
     for (const url of avatars) sizes.set(url, file(url).length);
     const largest = Math.max(...avatars.map(url => sizes.get(url)));
+    assert(!file(room).includes("__LINK_"));
+    assert(!file(room).includes(core));
+    assert(!file(room).includes(".privateDraft"));
     const shared = [...common, icon].reduce((sum, url) => sum + sizes.get(url), 0);
     for (const [i, script] of modules.entries()) {
       assert(!file(script).includes("__LINK_SHELL__"), "Unresolved startup label in " + script);
@@ -2015,23 +2077,39 @@ pageTest("an invitation gives feedback before either chat download finishes", { 
     retrying.resolve();
   }
   assert.equal(requests.filter(path => path.endsWith("/boot-ja.mjs")).length, 1);
+  assert.equal(requests.filter(path => path.endsWith("/room.mjs")).length, 1);
   assert.equal(requests.filter(path => path.endsWith(".wasm")).length, 1);
 });
 
-// Hold just the language module. Its imports cannot report byte progress or
+async function controlStartupTimeout(cdp) {
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    const set = window.setTimeout;
+    window.setTimeout = (fn, delay, ...args) => {
+      if (delay !== 8000 || window.expireScript) return set(fn, delay, ...args);
+      window.expireScript = () => fn(...args);
+    };
+  ` });
+}
+
+// Hold one of the files needed to open the chat. Imports cannot report progress or
 // be cancelled. Both responses may eventually run, in either order.
-for (const [path, scenario, attempts, first, pairing] of [
+for (const [path, scenario, attempts, first, pairing, fileName = "boot-en.mjs"] of [
   ["/", "retry", 2, 1],
   ["/join", "original", 2, 0],
   ["/pair", "no click", 1, 0, "scan"],
   ["/pair", "show a code", 2, 1, "show"],
   ["/pair", "no code on a phone", 1, 0, "phone"],
   ["/join", "after two errors", 3, 2],
+  ["/", "chat retry", 2, 1, null, "room.mjs"],
+  ["/join", "chat after two errors", 3, 2, null, "room.mjs"],
 ]) {
   pageTest(path + " opens once when a slow startup script arrives (" + scenario + ")", { timeout: 30000 }, async t => {
     const html = file("index.html").toString();
     const files = new Set(["/index.html", "/join.html", "/pair.html", ...assets(html)]);
-    const script = asset(html, "boot-en.mjs");
+    const script = asset(html, fileName);
+    const others = ["room.mjs", "boot-en.mjs"].filter(name => name !== fileName)
+      .map(name => asset(html, name));
+    const fetched = [];
     const core = asset(html, "link_web_app.wasm");
     const { s, lookup } = JSON.parse(readFileSync(new URL("../../../vectors/protocol_vectors.json", import.meta.url))).join_link;
     const card = readFileSync(new URL("join-card-v2.b64", import.meta.url), "utf8").trim();
@@ -2039,9 +2117,10 @@ for (const [path, scenario, attempts, first, pairing] of [
     const received = gates.map(() => Promise.withResolvers());
     const scripts = [], calls = [];
     let cores = 0, pages = 0;
-    const { open, read, tap, type, frame, cdp } = await browser(t, async (req, res) => {
+    const { open, read, tap, type, frame, cdp, navigation } = await browser(t, async (req, res) => {
       if (req.url === core) cores++;
       if (req.url === path) pages++;
+      if (others.some(url => req.url.startsWith(url))) fetched.push(req.url);
       if (req.url.startsWith(script)) {
         const n = scripts.push(req.url) - 1;
         if (!gates[n]) return res.writeHead(500).end();
@@ -2055,19 +2134,18 @@ for (const [path, scenario, attempts, first, pairing] of [
       res.end(JSON.stringify({ state: "open", card_b64: card, inviter_account_type: "guest" }));
     });
     await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "en" });
-    await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
-      const set = window.setTimeout;
-      window.setTimeout = (fn, delay, ...args) => {
-        if (delay !== 8000 || window.expireScript) return set(fn, delay, ...args);
-        window.expireScript = () => fn(...args);
-      };
-    ` });
+    await controlStartupTimeout(cdp);
     try {
       if (path !== "/") await watchSite(cdp);
       const writable = path === "/" || pairing === "phone";
       if (pairing === "phone") await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
       const link = path === "/join" ? "/join#" + s : pairing === "scan" ? "/pair#unused" : path;
-      await open(pairing === "show" ? 1280 : 390, link);
+      // A module preload can hold the load event. The editor must work
+      // even while the document is still interactive.
+      const parsed = navigation("Page.domContentEventFired");
+      const loaded = open(pairing === "show" ? 1280 : 390, link);
+      await Promise.race([parsed, loaded]);
+      await frame();
       await received[0].promise;
       const editor = 'document.getElementById("ime")';
       const hidden = 'document.getElementById("boot-r").hidden';
@@ -2081,6 +2159,14 @@ for (const [path, scenario, attempts, first, pairing] of [
         await read(editor + '.setSelectionRange(1, 5, "backward")');
       }
       const bottom = await read(editor + ".getBoundingClientRect().bottom");
+      // Only the file we deliberately stalled should still be pending
+      // when the eight-second clock runs out.
+      await read(`new Promise(resolve => {
+        const check = () => ${JSON.stringify(others)}.every(path =>
+          performance.getEntriesByName(location.origin + path).length) ? resolve(true) : requestAnimationFrame(check);
+        check();
+      })`);
+      await frame();
       await read("window.expireScript?.()");
       assert(!await read(hidden), "offer an in-page retry after eight seconds without the script");
       assert.equal(await read(editor + ".getBoundingClientRect().bottom"), bottom);
@@ -2116,16 +2202,17 @@ for (const [path, scenario, attempts, first, pairing] of [
       await chatReady(read, frame);
       if (scripts.length === 2) {
         gates[1 - first].resolve();
-        // Wait for the losing module too, using this document's module map.
         await read(`import(${JSON.stringify(scripts[1 - first])}).then(() => true)`);
         await frame();
       }
+      await loaded;
       assert.equal(await read('performance.getEntriesByName("composer-mounted").length'), 1);
       assert.equal(await read('performance.getEntriesByName("chat-ready").length'), 1);
       assert.deepEqual(await read('[document.getElementById("boot").hidden, location.hash]'), [true, ""]);
       assert.equal(pages, 1);
       assert.equal(cores, 1);
       assert.equal(scripts.length, attempts);
+      assert.deepEqual(fetched.sort(), others.sort());
       if (path !== "/") assert.deepEqual(await read("uncovered"), []);
       assert.deepEqual(calls, path === "/join" ? [["/api/v1/join-links/lookup", { lookup_key_b64: lookup }]] : []);
       if (writable) {

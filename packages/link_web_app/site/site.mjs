@@ -1,10 +1,8 @@
-import { siteWords } from "./site-words.mjs";
-
 // The first visit and the trip back from History share one live composer.
-export function mountSite({ site, w, lang, actions, back, pair, syncLabel, privacy, profile }) {
+export function mountSite({ site, w, labels, actions, back, pair, syncLabel, privacy, profile }) {
   const get = id => document.getElementById(id);
   const bar = get("site-bar"), hero = get("hero"), chats = get("site-chats"), sync = get("site-pair");
-  const words = { ...actions.words, ...siteWords(lang) };
+  const words = { ...actions.words, ...labels };
   for (const node of document.querySelectorAll("[data-site]")) node.textContent = words[node.dataset.site];
   for (const node of document.querySelectorAll("[data-chat]")) node.textContent = w[node.dataset.chat];
   chats.onclick = back;

@@ -11,6 +11,7 @@ test("one virtual transcript handles 10,000 messages without losing its anchor",
 
 async function transcript() {
   const { avatarFor } = await import("/avatar.mjs");
+  const { chatWords } = await import("/chat-words.mjs");
   const { mountMessages } = await import("/messages.mjs");
   const { putMessage, room: createRoom, roomName } = await import("/rooms.mjs");
   const root = document.createElement("main");
@@ -136,7 +137,7 @@ async function transcript() {
 
   const sent = [], copied = [];
   const page = mountMessages({
-    root, lang: "zh", send: cmd => sent.push(cmd),
+    root, lang: "zh", words: chatWords("zh"), send: cmd => sent.push(cmd),
     copy: async text => { copied.push(text); return true; },
   });
   const say = (seq, shown_body, agent = false, mine = false) => ({

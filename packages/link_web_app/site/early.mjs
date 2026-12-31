@@ -4,7 +4,10 @@ import { pickShellLang } from "./locale.mjs";
 import { detectOpenedInSafari, pairingInApp } from "./language.mjs";
 import { placeEditor, sendOnEnter, siteControls } from "./first.mjs";
 
-const embedded = pairingInApp(location.pathname, navigator.userAgent, navigator.maxTouchPoints, navigator.platform);
+// A sign-in reply becomes "/" when its address is cleared. Only a
+// navigation to the home page can skip waiting for a full restore.
+const route = location.pathname;
+const embedded = pairingInApp(route, navigator.userAgent, navigator.maxTouchPoints, navigator.platform);
 
 // Only this closure retains the fragment and the in-flight response while
 // a module is loading or being retried. Never put either on window.
@@ -18,16 +21,20 @@ function consumeLink() {
 
 // Keep even an empty reply. A fragment on this route is never an invitation.
 // Remove the whole address before any download or retry can use it again.
-let back = location.pathname === "/signed-in" ? location.search.slice(1) : null;
+let back = route === "/signed-in" ? location.search.slice(1) : null;
 if (back !== null) {
   try { history.replaceState(null, "", "/"); } catch { location.replace("/"); }
   window.addEventListener("pagehide", () => { back = null; }, { once: true });
 }
 let pendingHash = embedded || back !== null ? "" : consumeLink();
 
+// Start the storage check just after consuming the address. It can run
+// alongside the first media query, requests and editor setup.
+const listing = route === "/" && !pendingHash ? noDatabase() : null;
+
 // On a computer even a bare /pair opens a code. Use the same input mode
 // for the first paint, the early fetch and the eventual pairing screen.
-const visitsPair = !embedded && location.pathname === "/pair";
+const visitsPair = !embedded && route === "/pair";
 const phone = matchMedia("(pointer: coarse)").matches;
 const joining = back !== null || !!pendingHash || (visitsPair && !phone);
 if (embedded || joining) document.documentElement.classList.add("joining");
@@ -48,10 +55,9 @@ if (assets.pairCore && visitsPair && joining) {
 }
 
 const lang = pickShellLang(navigator);
-const [htmlLang, opening, title, again] = __LINK_EARLY__[lang];
+const [htmlLang, opening, title, again] = JSON.parse(assets.early)[lang];
 document.documentElement.lang = htmlLang;
 const pair = script.getAttribute("data-pair-" + lang);
-const source = embedded ? pair : script.getAttribute("data-boot-" + lang);
 // The text box can be under a finger while the HTML is still arriving.
 // Keep the full-size editor in that case, just as on a tap after mount.
 function intoEditor(e) {
@@ -85,12 +91,21 @@ document.addEventListener("input", intoEditor, { signal });
 // This script runs in the head. All the controls are in place as soon
 // as parsing ends, even if a cached module is already available.
 const parsed = new Promise(resolve => document.addEventListener("readystatechange", resolve, { once: true }));
-let attempt = 0, pending = 0, first;
+// Only the embedded pairing handoff can skip the chat. Each part belongs
+// to this document. Keep it even if a different download needs a retry.
+const page = { url: embedded ? pair : assets.room, pending: 0 };
+const labels = { url: script.getAttribute("data-boot-" + lang), pending: 0 };
+const files = embedded ? [page] : [page, labels];
+
+let attempt = 0, first;
 async function load(id) {
-  // Start loading before the editor exists. An import reports no progress,
-  // so the timer below only offers another try.
-  pending++;
-  const loading = import(id ? source + "?retry=" + id : source).catch(() => null);
+  // Start the requests in the head, before the editor exists.
+  const missing = files.filter(file => !file.loaded);
+  const requests = missing.map(file => {
+    file.pending++;
+    const url = id ? file.url + "?retry=" + id : file.url;
+    return import(url).catch(() => null);
+  });
   const timer = setTimeout(offer, 8000);
   await parsed;
   const panel = document.getElementById("boot");
@@ -104,39 +119,50 @@ async function load(id) {
 
   async function offer() {
     await parsed;
-    // Only the latest attempt can offer a retry while any import is
-    // pending. Report a load error only when all of them have failed.
-    if (attempt < 0 || (pending && id !== attempt)) return;
-    if (!pending) heading.textContent = title;
+    // A slow import cannot be cancelled. A late reply can still help
+    // until some required file has no way to arrive.
+    const failed = files.some(file => !file.loaded && !file.pending);
+    if (attempt < 0 || (!failed && id !== attempt)) return;
+    if (failed) heading.textContent = title;
     panel.className = "err retry";
     panel.hidden = retry.hidden = false;
-    retry.onclick = () => load(++attempt);
+    retry.onclick = () => {
+      retry.onclick = null;
+      load(++attempt);
+    };
   }
 
-  const page = await loading;
+  await Promise.all(requests.map(async (request, index) => {
+    const file = missing[index], part = await request;
+    file.pending--;
+    if (file.loaded) return;
+    if (!part) return offer();
+    file.loaded = part;
+    if (files.every(file => file.loaded)) start(retry);
+  }));
   clearTimeout(timer);
-  pending--;
-  if (!page) return offer();
-  // The first successful download takes the link and the editor.
-  if (attempt < 0) return;
+}
+
+function start(retry) {
+  // Cached modules can beat both the first frame and the database list.
+  // Leave the field where an empty restore will put it, even then.
+  if (document.documentElement.classList.contains("checking")) reserveEditor();
   attempt = -1;
   retry.onclick = null;
   early.abort();
   document.documentElement.classList.remove("checking");
-  if (embedded) return page.openElsewhere(lang, /MicroMessenger/i.test(navigator.userAgent));
+  if (embedded) return page.loaded.openElsewhere(lang, /MicroMessenger/i.test(navigator.userAgent));
   if (!first) {
     const words = headlines();
     if (words) first = siteControls(assets.app, words, words);
   }
-  page.mount(consumeLink, pendingHash, request, { ...assets, pair },
+  page.loaded.mount(labels.loaded.default, consumeLink, pendingHash, request, { ...assets, pair },
     pairing, controller, phone, detectOpenedInSafari(), back, first);
   back = null;
   pendingHash = "";
   request = null;
   pairing = null;
 }
-
-load(0);
 
 function headlines() {
   const words = document.getElementById("hero")?.dataset.words;
@@ -169,26 +195,34 @@ function editorReady() {
   });
 }
 
-// Start the read while the parser is filling in the editor. Its result
-// controls visibility only. A warm module or a slow database must not
-// change the box that a press is aimed at.
+function reserveEditor() {
+  if (first || attempt || location.hash) return;
+  const words = headlines();
+  if (words) first = placeEditor(words, assets.app, phone, signal);
+}
+
+// Give the database list a chance to arrive before laying out the
+// controls. A slow read may hide the title but never delays a frame.
 async function firstVisit() {
   const html = document.documentElement;
   let timer;
   const empty = Promise.race([
-    noDatabase(),
+    listing,
     new Promise(resolve => { timer = setTimeout(resolve, 100, false); }),
   ]);
   html.classList.add("checking");
   try {
     await editorReady();
-    const words = headlines();
-    if (!words || attempt || location.hash) return;
-    first = placeEditor(words, assets.app, phone, signal);
-    if (await empty && !attempt && !location.hash && !document.querySelector("#boot:not([hidden])")) first?.showSite();
+    if (attempt || location.hash) return;
+    const frame = requestAnimationFrame(reserveEditor);
+    const show = await empty;
+    cancelAnimationFrame(frame);
+    reserveEditor();
+    if (show && !attempt && !location.hash && !document.querySelector("#boot:not([hidden])")) first?.showSite();
   } finally {
     clearTimeout(timer);
     html.classList.remove("checking");
   }
 }
-if (!joining && location.pathname === "/") firstVisit();
+if (listing) firstVisit();
+load(0);

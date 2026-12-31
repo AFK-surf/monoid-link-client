@@ -23,7 +23,7 @@ export function siteControls(app, words, w) {
     };
     return clicks;
   }
-  return { words, download, header };
+  return { words, download, header, trackClicks, sendOnEnter };
 }
 
 // The same editor accepts Return before and after the chat takes over.
