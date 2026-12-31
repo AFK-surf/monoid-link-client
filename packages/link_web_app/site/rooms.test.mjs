@@ -7,6 +7,11 @@ const line = (seq, shown_body, changes) => ({
   seq: String(seq), row: "0", note: { t: "Said" }, shown_body, ...changes,
 });
 
+test("new rooms start in the centered single-column layout", () => {
+  assert.equal(room().sides, false);
+  assert.equal(room("chat").sides, false);
+});
+
 test("Chinese words stand a space off a Latin name, and off nothing else", () => {
   assert.deepEqual([
     ["移出{}", "Ada 的 AI"], ["移出{}", "陈远"], ["和{}的聊天", "Lin"], ["和{}的聊天", "𠮷野"], ["{}邀请你加入聊天", "Lin2"],

@@ -5,7 +5,7 @@ export function room(id = "") {
   return {
     id, messages: [], unsent: [], places: new Map(), sent: new Set(), links: new Map(),
     revision: 0, visibleCount: 0, lastVisible: null, firstSaid: null,
-    here: [], aiNow: new Map(), sides: true, folded: false, agents: 0, humans: 0,
+    here: [], aiNow: new Map(), sides: false, folded: false, agents: 0, humans: 0,
   };
 }
 

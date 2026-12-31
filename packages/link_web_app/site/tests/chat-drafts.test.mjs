@@ -956,8 +956,9 @@ test("writing while joining", { timeout: 60000 }, async t => {
 
 test("the desktop header names the available action for human remarks", async t => {
   const { mount, resume, emit, say, tap, enter, run, read, frame, speech, visible } = await chat(t);
-  const check = async text => {
+  const check = async (text, pressed = null) => {
     assert.equal(await read('document.querySelector("#split").innerText'), text);
+    assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), pressed);
     assert.deepEqual(await speech("#split"), [text, undefined]);
   };
   for (const width of [999, 1000]) {
@@ -972,13 +973,22 @@ test("the desktop header names the available action for human remarks", async t 
       await tap("#split");
       assert(await visible("#messages dialog[open]"));
     } else {
-      await check("收起双方发言");
-      await tap("#split");
-      await check("展开双方发言");
+      await check("展开双方发言", "false");
+      assert(await visible("#chat-title"));
       assert(!await visible(".msg-left .msg-human"));
+      assert(!await visible(".msg-right"));
+      assert(!await visible(".msg-mark"));
+      await tap("#split");
+      await check("收起双方发言", "true");
+      assert(!await visible("#chat-title"));
+      assert(await visible(".msg-left .msg-human"));
       await enter();
       await frame(); // The transcript paints on the frame after the header changes.
-      await check("收起双方发言");
+      await check("展开双方发言", "false");
+      assert(!await visible(".msg-left .msg-human"));
+      await enter();
+      await frame();
+      await check("收起双方发言", "true");
       assert(await visible(".msg-left .msg-human"));
       await run('document.documentElement.style.fontSize = "200%"');
       assert(await read(`(() => {
@@ -1112,6 +1122,11 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
     await say("2", 1, true);
     await emit("ChatHere", "old", ["peer"], [["L", "Listens"]]);
     const heading = ".msg-left .msg-title";
+    assert(await visible("#chat-title"));
+    assert(!await light(), "the separate dot stays hidden beside the AI names");
+    assert.deepEqual(await speech("#chat-title", "heading"), ["Maya", "在线"]);
+    assert(!await visible(heading));
+    await tap("#split");
     assert(!await visible("#chat-title"));
     assert(await visible(heading + ".msg-online"));
     assert.deepEqual(await speech(heading, "heading"), ["Maya 在线", undefined]);

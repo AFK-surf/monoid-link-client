@@ -381,7 +381,10 @@ test("opening the site keeps the expanded remark or an unfinished new chat", asy
       await tap("#more");
       await tap("#dialog-body button:first-child");
       await tap('#messages dialog[open] [data-seq="3"] button');
-    } else await tap('#messages .msg-left [data-seq="3"] button');
+    } else {
+      await tap("#split");
+      await tap('#messages .msg-left [data-seq="3"] button');
+    }
     const chosen = '#messages .msg-center [data-seq="3"].msg-picked';
     assert(await visible(chosen));
     await roundTrip();
