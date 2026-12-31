@@ -86,24 +86,35 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
       }
       for (const width of widths) {
         await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, mobile: width < 768, deviceScaleFactor: 1 });
-        assert(await read('!!document.querySelector("#site-sign #sign-in:enabled")'), lang + " " + step);
-        assert.equal(await read('document.getElementById("site-profile").hidden'), step !== "Failed", lang + " " + step);
-        const positions = await read(`["mark", "sign-in", "invite", "how-link"].map(id => {
-          const node = document.getElementById(id);
-          const box = node.getBoundingClientRect();
-          const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-          return [box.left, box.right, box.height, node.innerText, node.contains(hit), box.top, box.bottom];
-        })`);
+        const snap = await read(`(() => {
+          const signEl = document.getElementById("sign-in");
+          const positions = ["mark", "sign-in", "invite", "how-link"].map(id => {
+            const node = document.getElementById(id);
+            const box = node.getBoundingClientRect();
+            const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+            return [box.left, box.right, box.height, node.innerText, node.contains(hit), box.top, box.bottom];
+          });
+          return {
+            enabled: !!document.querySelector("#site-sign #sign-in:enabled"),
+            profileHidden: document.getElementById("site-profile").hidden,
+            positions,
+            markW: document.querySelector("#mark img").offsetWidth,
+            howW: document.querySelector("#how h2").offsetWidth,
+          };
+        })()`);
+        assert(snap.enabled, lang + " " + step);
+        assert.equal(snap.profileHidden, step !== "Failed", lang + " " + step);
+        const positions = snap.positions;
         const [brand, sign, invite, guide] = positions;
         const context = lang + " " + width + " " + JSON.stringify(positions);
         assert.equal(sign[3], label);
         assert(brand[0] >= 0 && brand[1] <= sign[0] && sign[1] <= width && invite[1] <= width && sign[6] <= invite[5] &&
           sign[2] >= 44 && [brand, sign, invite].every(p => p[2] <= 50 && p[4]), context);
         if (width < 768) assert(invite[2] >= 44 && (!guide[2] || guide[2] >= 44), context);
-        assert.equal(await read('document.querySelector("#mark img").offsetWidth'), 28, context);
+        assert.equal(snap.markW, 28, context);
         // The narrow bar gives its space to sign-in. How immediately follows the window.
         if (width >= 832) assert(guide[4], context);
-        else assert(await read('document.querySelector("#how h2").offsetWidth > 0'), context);
+        else assert(snap.howW > 0, context);
         if (guide[2]) assert(brand[1] <= guide[0] && guide[1] <= sign[0] && guide[2] <= 44 && guide[4], context);
       }
     }

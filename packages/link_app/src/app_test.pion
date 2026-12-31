@@ -127,8 +127,10 @@ fn bare_core(
   show~ : (ImmArray[link_model::Ev]) -> Unit = fn(_all : ImmArray[link_model::Ev]) -> Unit { () },
   outside~ : (link_model::Outside) -> link_model::Went = fn(_one : link_model::Outside) -> link_model::Went { link_model::Went::Done }, over~ : (Bool) -> Unit = fn(_kept : Bool) -> Unit { () },
   known~ : (Int, Bool) -> Unit = fn(_by : Int, _all : Bool) -> Unit { () },
+  round_ms~ : Int64 = round_ms,
+  ring_waits_ms~ : Int64 = 1000L,
 ) -> Core {
-  Core::new(w, Place::{ ..place_at(server, ""), release: release }, heard, jobs, show, outside, over, known)
+  Core::new(w, Place::{ ..place_at(server, ""), release: release }, heard, jobs, show, outside, over, known, round_ms~, ring_waits_ms~)
 }
 
 /// With a server on this machine: where it is, and what it sees.
@@ -373,9 +375,10 @@ fn known_in_short(by : Int, all : Bool) -> String { (if by == 0 { "" } else { "\
 
 /// An app that runs, and all it tells: `open`, `name Lin`, `unreadable`, `news of c-1: …`, `over`, `left`. `up`: as in `App::run`.
 /// `known`: how far it is, too.
-fn run_app(w : World, app : App, place : Place, tells : Channel[String], up~ : ImmArray[(String, String)] = [], known~ : Bool = false) -> Unit {
+fn run_app(w : World, app : App, place : Place, tells : Channel[String], up~ : ImmArray[(String, String)] = [], known~ : Bool = false, round_ms~ : Int64 = round_ms) -> Unit {
   let mut rang = false
-  let end = app.run(w, place, fn(all : ImmArray[link_model::Ev]) -> Unit { for one in in_shorts(all) { let _ = tells.send(one) } }, fn(one : link_model::Outside) -> link_model::Went {
+  let show = fn(all : ImmArray[link_model::Ev]) -> Unit { for one in in_shorts(all) { let _ = tells.send(one) } }
+  let outside = fn(one : link_model::Outside) -> link_model::Went {
     // (each page says at first that none rings)
     if one is link_model::Outside::Rings(ms) {
       if rang == (ms > 0L) { return link_model::Went::Done }
@@ -383,20 +386,33 @@ fn run_app(w : World, app : App, place : Place, tells : Channel[String], up~ : I
     }
     let _ = tells.send(outside_in_short(one))
     link_model::Went::Done
-  }, fn(kept : Bool) -> Unit { let _ = tells.send(if kept { "over" } else { "over, and not kept" }) }, up~, known=fn(by : Int, all : Bool) -> Unit { if known { let _ = tells.send(known_in_short(by, all)) } })
+  }
+  let over = fn(kept : Bool) -> Unit { let _ = tells.send(if kept { "over" } else { "over, and not kept" }) }
+  let on_known = fn(by : Int, all : Bool) -> Unit { if known { let _ = tells.send(known_in_short(by, all)) } }
+  let end = if round_ms == app_round_ms_default() {
+    app.run(w, place, show, outside, over, up~, known=on_known)
+  } else if app.runs.fetch_add(1) != 0 {
+    End::RanBefore
+  } else {
+    let e = app.runs_at(w, place, show, outside, over, up, on_known, round_ms~)
+    app.heard.close()
+    e
+  }
   let _ = tells.send(match end { End::Left => "left"; End::RunsAlready => "runs already"; End::NoPlace(_) => "no place"; End::RanBefore => "ran before" })
 }
+
+fn app_round_ms_default() -> Int64 { round_ms }
 
 /// Runs an app in `dir` while `body` has it.
 fn with_app(
   w : World, dir : String, keys : KeyIn, body : (App, Channel[String]) -> Unit, server~ : String = "http://127.0.0.1:9", release~ : Option[Release] = None,
-  up~ : ImmArray[(String, String)] = [], known~ : Bool = false,
+  up~ : ImmArray[(String, String)] = [], known~ : Bool = false, round_ms~ : Int64 = round_ms,
 ) -> Unit {
   let app = App::new()
   let tells : Channel[String] = Channel::new(0)
   scope(w, fn(s : Scope) -> Unit {
     let place = Place::{ ..place_at(server, dir), keys: keys, release: release }
-    let _ = spawn(s, fn() -> Unit { run_app(w, app, place, tells, up~, known~) })
+    let _ = spawn(s, fn() -> Unit { run_app(w, app, place, tells, up~, known~, round_ms~) })
     debug_assert(next_of(tells) == "reading", "before anything else")
     body(app, tells)
     app.leave()
@@ -462,17 +478,17 @@ test "what is new in a chat is said outside behind all that is shown, once, and 
     let safe = Safe::new(Disk::of(w, dir), in_file(), random_of(w))
     let _ = safe.open()
     fine(safe.keep([Write::{ at: 0, count: st.parts(), state: Some(st.to_json_str()), parts: parts_of(st).to_imm() }]), "kept")
-    with_app(w, dir, KeyIn::File, fn(_app : App, tells : Channel[String]) -> Unit {
+    with_app(w, dir, KeyIn::File, round_ms=60L, fn(_app : App, tells : Channel[String]) -> Unit {
       for one in ["name Lin", "open", "news of c-1: " + up_of_maya] { debug_assert(next_of(tells) == one, one) }
     })
     // That is up yet as it starts again, and something of a chat that is not there any more.
-    with_app(w, dir, KeyIn::File, up=[("c-1", up_of_maya), ("c-0", up_of_maya)], fn(app : App, tells : Channel[String]) -> Unit {
+    with_app(w, dir, KeyIn::File, up=[("c-1", up_of_maya), ("c-0", up_of_maya)], round_ms=60L, fn(app : App, tells : Channel[String]) -> Unit {
       for one in ["name Lin", "open", "no news of c-0"] { debug_assert(next_of(tells) == one, one) }
       app.ask(link_model::Cmd::ChatUp("c-1"))
       app.looked_at(true)
       debug_assert(next_of(tells) == "no news of c-1", "nothing more was told till they look")
     })
-    with_app(w, dir, KeyIn::File, fn(_app : App, tells : Channel[String]) -> Unit {
+    with_app(w, dir, KeyIn::File, round_ms=60L, fn(_app : App, tells : Channel[String]) -> Unit {
       debug_assert(next_of(tells) == "name Lin" && next_of(tells) == "open", "and that is all there is to it")
     })
   })
@@ -576,7 +592,7 @@ test "that they were told of something is kept once it is up, and not before" (w
 
 test "an app tells that all is here as it starts, and each time it is woken" (w : World) {
   in_new_dir(w, fn(dir : String) -> Unit {
-    with_app(w, dir, KeyIn::File, known=true, fn(app : App, tells : Channel[String]) -> Unit {
+    with_app(w, dir, KeyIn::File, known=true, round_ms=60L, fn(app : App, tells : Channel[String]) -> Unit {
       debug_assert(next_of(tells) == "open" && next_of(tells) == "all is here", "the server knows nothing of them")
       app.woke(by=1)
       debug_assert(next_of(tells) == "1: all is here", "nor does it now")
@@ -599,11 +615,11 @@ test "that all is here is told behind what is said outside, and once that is kep
     let st = match link_web_runtime::WebState::from_json_str(kept.state, parts=kept.parts.to_array()) { Ok(st) => st; Err(e) => panic(e) }
     // Another device of theirs rings as the line comes up, and one more in its place. That is over, and a third one rings. They open the
     // app then.
-    let (said, _, core) = said_of(w, s, [opened_signed_in(st=st)], 0, server~, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
+    let (said, _, core) = said_of(w, s, [opened_signed_in(st=st)], 0, server~, round_ms=80L, ring_waits_ms=80L, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
       let next = match n {
         4 => {
-          // Wait briefly past `next_round`'s start so ring 3's 1s hold does not tie with `next_round` under scheduler jitter.
-          sleep_ms(w, 150)
+          // Wait briefly past `next_round`'s start so ring 3's hold does not tie with `next_round` under scheduler jitter.
+          sleep_ms(w, 15)
           [ring("account_ring", 3)]
         }
         6 => [ring("account_ring_over", 3)]
@@ -816,6 +832,8 @@ fn said_of(
   show~ : (ImmArray[link_model::Ev], Channel[Heard]) -> Unit = fn(_all : ImmArray[link_model::Ev], _heard : Channel[Heard]) -> Unit { () },
   says~ : (Int, Channel[Heard]) -> Unit = fn(_n : Int, _heard : Channel[Heard]) -> Unit { () },
   knows~ : Option[(Core, Bool) -> Unit] = None,
+  round_ms~ : Int64 = round_ms,
+  ring_waits_ms~ : Int64 = 1000L,
 ) -> (String, Int64, Core) {
   let told : Array[String] = []
   let at : Array[Core] = []
@@ -834,7 +852,7 @@ fn said_of(
       knows(at[0], all)
       says(told.length(), heard)
     }
-  })
+  }, round_ms~, ring_waits_ms~)
   at.push(core)
   for one in comes { let _ = heard.send(one) }
   // (what never comes is not waited for for ever: then it said too little)
@@ -896,22 +914,23 @@ test "what is to be said outside later is asked for again then" (w : World) {
     core.says_now(s, page)
     debug_assert(core.outside_due is None && told.length() == 0, "a page that read nothing yet has nothing to say")
 
+    let fast_round = 80L
     // Another device of theirs rings. That is heard if nobody took it in a moment, and goes by after a while.
     let all = "news of c-1: " + up_of_maya + ", none rings, a device rings"
     let from = ticks()
-    let (said, ms, core) = said_of(w, s, [opened_signed_in()], 3, server~)
-    debug_assert(said == all && ms >= 1000L, "\{said}, \{ms} ms")
+    let (said, ms, core) = said_of(w, s, [opened_signed_in()], 3, server~, round_ms=fast_round, ring_waits_ms=fast_round)
+    debug_assert(said == all && ms >= fast_round, "\{said}, \{ms} ms")
     debug_assert(core.outside_due is Some(at) && at > from + 200000L && at <= ticks() + 270000L && core.next_ms() is Some(next) && next <= at, "it asks again by then")
 
     // One more rings, for 20 s. The core gets to that 15 s later.
     let of_ring = fn(kind : String) -> String { "{\"v\":1,\"type\":\"\{kind}\",\"ring_id\":\"00000000-0000-4000-8000-000000000013\",\"kind\":\"pair\",\"left_ms\":20000}" }
-    let (said, _, core) = said_of(w, s, [opened_signed_in()], 4, server~, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
+    let (said, _, core) = said_of(w, s, [opened_signed_in()], 4, server~, round_ms=fast_round, ring_waits_ms=fast_round, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
       if n == 3 { let _ = heard.send(Heard::LineSaid(1, of_ring("account_ring"), clock_now_ms(w) - 15000L)) }
     })
     debug_assert(said == all + ", a device rings", said)
     debug_assert(core.outside_due is Some(at) && at <= ticks() + 5000L, "what is left of it is not longer for that")
     // Another device took it by then. That came behind much else.
-    let (said, _, _) = said_of(w, s, [opened_signed_in()], 4, server~, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
+    let (said, _, _) = said_of(w, s, [opened_signed_in()], 4, server~, round_ms=fast_round, ring_waits_ms=fast_round, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
       if n == 3 {
         let _ = heard.send(Heard::LineSaid(1, of_ring("account_ring"), clock_now_ms(w) - 15000L))
         for one in much_else(150) { let _ = heard.send(one) }
@@ -920,16 +939,16 @@ test "what is to be said outside later is asked for again then" (w : World) {
     })
     debug_assert(said == all + ", none rings", "it is over, and so is the one before: " + said)
 
-    // One more rings. Its end comes in the second in which it is waited for, and the core is held up with something else till that is
+    // One more rings. Its end comes in the round in which it is waited for, and the core is held up with something else till that is
     // over: it did not hear of the end yet.
     let later = "00000000-0000-4000-8000-000000000014"
     let of_later = fn(kind : String, left_ms : Int64) -> String { "{\"v\":1,\"type\":\"\{kind}\",\"ring_id\":\"\{later}\",\"kind\":\"pair\",\"left_ms\":\{left_ms}}" }
     let mut held_up = 0
-    let (said, _, _) = said_of(w, s, [opened_signed_in()], 4, server~, show=fn(all : ImmArray[link_model::Ev], heard : Channel[Heard]) -> Unit {
+    let (said, _, _) = said_of(w, s, [opened_signed_in()], 4, server~, round_ms=fast_round, ring_waits_ms=fast_round, show=fn(all : ImmArray[link_model::Ev], heard : Channel[Heard]) -> Unit {
       for one in all {
         if held_up == 1 && one is link_model::Ev::NewerApp(_) {
           held_up = 2
-          sleep_ms(w, 1200)
+          sleep_ms(w, 160)
           let _ = heard.send(Heard::LineSaid(1, of_later("account_ring_over", 0L), clock_now_ms(w)))
         }
       }
@@ -941,14 +960,14 @@ test "what is to be said outside later is asked for again then" (w : World) {
       }
     })
     debug_assert(held_up == 2 && said == all + ", none rings", "only the one before is over: " + said)
-    // The second after a round is waited for in the same way. That ring came long before, so it is over with that.
+    // The wait after a round is checked in the same way. That ring came long before, so it is over with that.
     let mut held_up = 0
-    let (said, _, _) = said_of(w, s, [opened_signed_in()], 4, server~, show=fn(all : ImmArray[link_model::Ev], heard : Channel[Heard]) -> Unit {
+    let (said, _, _) = said_of(w, s, [opened_signed_in()], 4, server~, round_ms=fast_round, ring_waits_ms=fast_round, show=fn(all : ImmArray[link_model::Ev], heard : Channel[Heard]) -> Unit {
       for one in all {
         if held_up == 1 && one is link_model::Ev::NewerApp(_) {
           held_up = 2
           let _ = heard.send(Heard::LineSaid(1, of_later("account_ring_over", 0L), clock_now_ms(w)))
-          sleep_ms(w, 1200)
+          sleep_ms(w, 160)
         }
       }
     }, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
@@ -961,25 +980,26 @@ test "what is to be said outside later is asked for again then" (w : World) {
     debug_assert(held_up == 2 && said == all + ", none rings", "nor is this one heard: " + said)
 
     // And one that is over by the time the other things of that round are said.
-    let (said, _, _) = said_of(w, s, [opened_signed_in()], 5, server~, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
+    let (said, _, _) = said_of(w, s, [opened_signed_in()], 5, server~, round_ms=fast_round, ring_waits_ms=fast_round, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
       if n == 3 {
-        for one in [Heard::Asked(link_model::Cmd::ChatUp("c-1")), Heard::LookedAt(true), Heard::LookedAt(false), Heard::LineSaid(1, of_later("account_ring", 1200L), clock_now_ms(w))] {
+        for one in [Heard::Asked(link_model::Cmd::ChatUp("c-1")), Heard::LookedAt(true), Heard::LookedAt(false), Heard::LineSaid(1, of_later("account_ring", 160L), clock_now_ms(w))] {
           let _ = heard.send(one)
         }
       }
-      if n == 4 { sleep_ms(w, 300) }
+      if n == 4 { sleep_ms(w, 220) }
     })
     debug_assert(said == all + ", no news of c-1, none rings", "nobody hears of it any more: " + said)
   })
 }
 
 test "what is new outside is said in rounds" (w : World) {
+  debug_assert(round_ms == 1000L && bare_core(w).round_ms == 1000L && bare_core(w).ring_waits_ms == 1000L, "production defaults must remain 1000ms")
   scope(w, fn(s : Scope) -> Unit {
     let seen = [Heard::Asked(link_model::Cmd::ChatUp("c-1")), Heard::LookedAt(true), Heard::LookedAt(false)]
-    let (said, ms, _) = said_of(w, s, [Heard::Opened(Ok([kept_news(w, s)]))], 3, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
+    let (said, ms, _) = said_of(w, s, [Heard::Opened(Ok([kept_news(w, s)]))], 3, round_ms=80L, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
       if n == 2 { for one in seen { let _ = heard.send(one) } }
     })
-    debug_assert(said == "news of c-1: " + up_of_maya + ", none rings, no news of c-1" && ms >= round_ms, "\{said}, \{ms} ms")
+    debug_assert(said == "news of c-1: " + up_of_maya + ", none rings, no news of c-1" && ms >= 80L, "\{said}, \{ms} ms")
   })
 }
 

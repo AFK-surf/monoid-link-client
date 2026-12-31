@@ -508,9 +508,7 @@ def _run_ci_check(args: argparse.Namespace) -> Dict[str, object]:
                 matched_run_id = str(run_id)
                 break
 
-    reach_fresh = False
-    if matched_run_id:
-        reach_fresh = _check_reach_fresh_18h(args.api_base, repo, token, args.pion_id, now)
+    reach_fresh = _check_reach_fresh_18h(args.api_base, repo, token, args.pion_id, now)
 
     mode, reason = decide_ci_mode(
         has_matching_pr=bool(matched_run_id),
@@ -765,6 +763,106 @@ def _run_self_test() -> int:
     ns.run_attempt = 1
     ns.ref = "refs/heads/feature"
     assert_eq(_run_ci_check(ns)["mode"], "full", "non-main push fails open")
+
+    # Without a matching PR run, push:main attempt=1 must still check reach freshness.
+    import http.server
+    import threading
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "scripts").mkdir()
+        (root / "scripts" / "ci-cjk-fonts.sh").write_bytes(b"echo hi\n")
+        (root / "pion.lock").write_bytes(b"lock\n")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "init"], check=True)
+        lh = compute_locks_hash(root)
+        ck = compute_cjk_fonts_key(root)
+        real_now = dt.datetime.now(dt.timezone.utc)
+        bucket = current_utc_bucket(real_now, 6)
+        fresh_ts = (real_now - dt.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale_ts = (real_now - dt.timedelta(hours=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        reach_state = {"fresh": True}
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *a):
+                pass
+
+            def do_GET(self):
+                if "/actions/caches" in self.path:
+                    if "cjk-fonts-" in self.path:
+                        body = {"actions_caches": [{"key": ck, "created_at": fresh_ts, "size_in_bytes": 1024}]}
+                    else:
+                        body = {
+                            "actions_caches": [
+                                {
+                                    "key": f"{DEFAULT_CACHE_PREFIX}-cas-verify-linux-x64-{pion_id}-abc-{lh}-{bucket}",
+                                    "created_at": fresh_ts,
+                                    "size_in_bytes": 1024,
+                                }
+                            ]
+                        }
+                elif "/actions/workflows/ci.yml/runs" in self.path:
+                    body = {"workflow_runs": []}
+                elif "/actions/artifacts" in self.path:
+                    ts = fresh_ts if reach_state["fresh"] else stale_ts
+                    body = {
+                        "artifacts": [
+                            {
+                                "name": f"pion-reach-linux-x64-{pion_id[:8]}-run777",
+                                "expired": False,
+                                "created_at": ts,
+                                "workflow_run": {"id": 777, "head_branch": "main", "repository_id": 1, "head_repository_id": 1},
+                            }
+                        ]
+                    }
+                elif self.path.endswith("/actions/runs/777"):
+                    body = {"event": "push", "head_branch": "main", "conclusion": "success"}
+                else:
+                    body = {}
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        old_token = os.environ.get("GH_TOKEN")
+        old_repo = os.environ.get("GITHUB_REPOSITORY")
+        try:
+            os.environ["GH_TOKEN"] = "stub"
+            os.environ["GITHUB_REPOSITORY"] = repo_name
+            api_base = f"http://127.0.0.1:{server.server_port}"
+            ns_main = argparse.Namespace(
+                repo_root=str(root), event="push", ref="refs/heads/main", run_attempt=1,
+                pion_id=pion_id, prefix=DEFAULT_CACHE_PREFIX, refresh_hours=6, api_base=api_base,
+            )
+            res_fresh = _run_ci_check(ns_main)
+            assert_eq(res_fresh["mode"], "full", "no matching PR -> mode full")
+            assert_eq(res_fresh["matched_run_id"], "", "no matching PR id")
+            assert_eq(res_fresh["reach_fresh"], True, "no matching PR still detects fresh reach")
+            assert_eq(res_fresh["cas_bucket_fresh"], True, "cas bucket fresh")
+            assert_eq(res_fresh["cjk_fresh"], True, "cjk fresh")
+
+            reach_state["fresh"] = False
+            res_stale = _run_ci_check(ns_main)
+            assert_eq(res_stale["reach_fresh"], False, "no matching PR still detects stale reach")
+        finally:
+            if old_token is None:
+                os.environ.pop("GH_TOKEN", None)
+            else:
+                os.environ["GH_TOKEN"] = old_token
+            if old_repo is None:
+                os.environ.pop("GITHUB_REPOSITORY", None)
+            else:
+                os.environ["GITHUB_REPOSITORY"] = old_repo
+            server.shutdown()
+            server.server_close()
 
     print("ci-main-reuse.py --self-test: OK")
     return 0
