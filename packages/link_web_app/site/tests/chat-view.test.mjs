@@ -9,6 +9,7 @@ test("a message keeps its side while sending, with failures still available in t
   await mount({ width: 1280 });
   await resume();
   await say("1", 0, true);
+  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), null);
   await type("Tuesday");
   await enter();
   const [[, request]] = await commands("SendMessage");
@@ -19,6 +20,13 @@ test("a message keeps its side while sending, with failures still available in t
       return [b.innerText, Math.round(r.x), Math.round(r.y)];
     })`);
   };
+  assert.deepEqual(await side(), []);
+  assert.equal(await read('document.querySelectorAll(".msg-center .msg-bubble").length'), 1);
+  assert.equal(await read('document.querySelector("#split").innerText'), "展开双方发言");
+  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), "false");
+  await tap("#split");
+  assert.equal(await read('document.querySelector("#split").innerText'), "收起双方发言");
+  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), "true");
   const sending = await side();
   assert.deepEqual(sending.map(r => r[0]), ["Tuesday"]);
   assert.equal(await read('document.querySelectorAll(".msg-center .msg-bubble").length'), 0);
@@ -64,6 +72,7 @@ test("a pending remark keeps its label and opens in place while sending", async 
   await say("1", 0, true);
   await type("Tuesday");
   await enter();
+  await tap("#split");
   const [[channel_id, req_id, shown_body]] = await commands("SendMessage");
   await frame();
   const side = ".msg-right";
@@ -88,7 +97,7 @@ test("a pending remark keeps its label and opens in place while sending", async 
 });
 
 test("the side follows only active sends through a pause, a resize and a delivery", async t => {
-  const { mount, resume, emit, say, run, read, frame, cdp } = await chat(t);
+  const { mount, resume, emit, say, tap, run, read, frame, cdp } = await chat(t);
   await mount();
   await resume();
   await say("1", 0, true);
@@ -102,6 +111,9 @@ test("the side follows only active sends through a pause, a resize and a deliver
     await frame();
   };
   await emit("UnsentMessages", [a, b]);
+  assert.deepEqual(await side(), []);
+  assert.equal(await read('document.querySelectorAll(".msg-center .msg-bubble").length'), 2);
+  await tap("#split");
   assert.deepEqual(await side(), ["Tuesday", "at noon"]);
   await resize(960);
   assert.deepEqual(await side(), []);
@@ -617,6 +629,7 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
         await tap('#messages dialog[open] [data-seq="5"] button');
       } else {
         await tap("#dialog-close");
+        await tap("#split");
         await tap('.msg-left [data-seq="5"] button');
       }
       assert(await visible('.msg-center [data-seq="5"].msg-picked'));
@@ -933,6 +946,9 @@ test("native chat: editor layout", { timeout: 60000 }, async t => {
         await emit("HydrateLink", myAI);
         await say("2", 1, true);
         await frame();
+        assert.equal(await read('document.querySelectorAll(".msg-left, .msg-right, .msg-mark").length'), 0);
+        await tap("#split");
+        await frame();
         const distance = await read(`(() => {
           const top = s => document.querySelector(s).getBoundingClientRect().top;
           return Math.abs(top(".msg-center .msg-linked .msg-mark svg") - top(".msg-right .msg-bubble"));
@@ -1148,9 +1164,14 @@ test("a request goes on as its message in one row, whatever the order and the fr
       new MutationObserver(() => counts.push(document.querySelectorAll(".msg-center .msg-mine").length))
         .observe(document.querySelector("#messages"), { childList: true, subtree: true, attributeFilter: ["data-seq"] })`);
     let n = 1;
+    let split = false;
     const press = async () => {
       await type("Tuesday");
       await enter();
+      if (width === 1280 && !split) {
+        await tap("#split");
+        split = true;
+      }
       await run("counts.length = 0");
       const [, id] = (await commands("SendMessage")).at(-1);
       const seq = String(++n);
@@ -1215,6 +1236,7 @@ test("a remark stays open and follows its author through delivery and a correcti
   await say("1", 0, true);
   await type("Tuesday");
   await enter();
+  await tap("#split");
   const [[, id, shown_body]] = await commands("SendMessage");
   const open = ".msg-center .msg-picked";
   await tap(".msg-center .msg-mark");
@@ -1287,13 +1309,14 @@ test("an outgoing message keeps the spacing of the same speaker on a phone", asy
 });
 
 test("a receipt takes sending off the side without losing keyboard focus", async t => {
-  const { mount, resume, emit, say, event, type, enter, commands, read, run, speech, frame } = await chat(t);
+  const { mount, resume, emit, say, tap, event, type, enter, commands, read, run, speech, frame } = await chat(t);
   await mount();
   await resume();
   await emit("HydrateProfile", "", "Lin");
   await say("1", 0, true);
   await type("Tuesday");
   await enter();
+  await tap("#split");
   await frame();
   const [[, id]] = await commands("SendMessage");
   const side = ".msg-right .msg-jump";
@@ -1318,7 +1341,10 @@ test("a late receipt leaves a selection in the message that arrived first", asyn
     const [[, id]] = await commands("SendMessage");
     await event(mine("2", 1));
     const at = '.msg-center [data-seq="2"]';
-    if (width === 1280) await tap(at + " .msg-mark");
+    if (width === 1280) {
+      await tap("#split");
+      await tap(at + " .msg-mark");
+    }
     await run(`{
       const words = document.querySelector('${at} .msg-words');
       getSelection().selectAllChildren(words);
@@ -1339,6 +1365,7 @@ test("a receipt before the words keeps a selection and the focused marker", asyn
     await say("1", 0, true);
     await type("Tuesday");
     await enter();
+    if (width === 1280) await tap("#split");
     await frame();
     const [[, id]] = await commands("SendMessage");
     const at = ".msg-center .msg-mine";
@@ -1425,6 +1452,7 @@ test("a named person keeps the same speaker in the middle and on the right", asy
     await emit("HydrateProfile", "", "Lin");
     await say("1", 0, true);
     await event(mine("2", 1, { author: me }));
+    await tap("#split");
     const labels = () => read(`[".msg-center .msg-mark span", ".msg-right .msg-title", "#new-chat"]
       .map(s => document.querySelector(s).innerText)`);
     assert.deepEqual(await labels(), [me, me, start], lang);
@@ -1496,4 +1524,74 @@ test("short names stay whole on both sides of the line in a narrow desktop chat"
         left.clientWidth >= left.scrollWidth && gap >= parseFloat(getComputedStyle(pair, "::before").width);
     })()`), lang);
   }
+});
+
+test("desktop chats open centered in one column and keep reading position when toggling sides", async t => {
+  const { mount, resume, emit, run, read, tap, frame, speech, visible } = await chat(t);
+  await mount({ width: 1280 });
+  await resume();
+  await emit("HydrateLink", myAI);
+  await emit("HydrateLink", theirAI);
+  await emit("ChatHere", "old", ["peer"], [["L", "Listens"], ["R", "Listens"]]);
+  await run(`(() => {
+    for (let seq = 1; seq <= 40; seq++) {
+      const agent = seq % 2 === 0;
+      const mine = seq % 4 === 0 || seq % 4 === 3;
+      chat.receive({
+        t: "HydrateMessage", previous: -1, position: seq - 1,
+        a: [{
+          channel_id: "old", seq: String(seq), row: "0", note: { t: "Said", a: [] },
+          author: agent ? (mine ? "我的 AI" : "Maya 的 AI") : (mine ? "我" : "Maya"),
+          shown_body: (agent ? "回复 " : "发言 ") + seq, mine, agent, sent_at_ms: "500",
+        }],
+      });
+    }
+  })()`);
+  await frame();
+
+  assert.equal(await read('document.querySelector("#split").innerText'), "展开双方发言");
+  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), "false");
+  assert(await visible("#chat-title"));
+  assert.deepEqual(await speech("#chat-title", "heading"), ["Maya", "在线"]);
+  assert.equal(await read('document.querySelectorAll(".msg-left, .msg-right, .msg-mark").length'), 0);
+  assert(await read('document.querySelectorAll(".msg-center .msg-bubble").length > 0'));
+  assert.equal(await read('document.querySelectorAll(".msg-center .msg-human:not(:has(.msg-bubble))").length'), 0);
+
+  const anchor = () => read(`(() => {
+    const view = document.querySelector(".msg-center .msg-scroll");
+    const top = view.getBoundingClientRect().top;
+    const row = [...view.querySelectorAll(".msg-row[data-seq]")].find(el => {
+      const box = el.getBoundingClientRect();
+      return box.bottom > top + 8 && box.top < top + view.clientHeight;
+    });
+    return row ? [row.dataset.seq, Math.round(row.getBoundingClientRect().top - top)] : null;
+  })()`);
+  await run('document.querySelector(".msg-center .msg-scroll").scrollTop = 900');
+  await frame();
+  const before = await anchor();
+  assert(before && Number(before[0]) > 1 && Number(before[0]) < 40, String(before));
+
+  await tap("#split");
+  assert.equal(await read('document.querySelector("#split").innerText'), "收起双方发言");
+  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), "true");
+  assert(!await visible("#chat-title"));
+  assert(await visible(".msg-left .msg-human"));
+  assert(await visible(".msg-right .msg-human"));
+  assert(await read('document.querySelectorAll(".msg-center .msg-mark").length > 0'));
+  assert(await read('document.querySelectorAll(".msg-center .msg-bubble").length === 0'));
+
+  await tap("#split");
+  assert.equal(await read('document.querySelector("#split").innerText'), "展开双方发言");
+  assert.equal(await read('document.querySelector("#split").getAttribute("aria-pressed")'), "false");
+  assert(await visible("#chat-title"));
+  assert.deepEqual(await speech("#chat-title", "heading"), ["Maya", "在线"]);
+  assert(!await visible(".msg-left"));
+  assert(!await visible(".msg-right"));
+  assert.equal(await read('document.querySelectorAll(".msg-mark").length'), 0);
+  assert(await read('document.querySelectorAll(".msg-center .msg-bubble").length > 0'));
+  assert.equal(await read('document.querySelectorAll(".msg-center .msg-human:not(:has(.msg-bubble))").length'), 0);
+  const after = await anchor();
+  assert(after, "reading anchor remains visible");
+  assert.equal(after[0], before[0], "same message stays at the top of the viewport");
+  assert(Math.abs(after[1] - before[1]) <= 1, `offset drifted from ${before[1]} to ${after[1]}`);
 });
