@@ -6,11 +6,12 @@ test("the fill, avatar and selection follow the longest line after wrapping and 
   const { open, read, frame, cdp } = await uiBrowser(t);
   await open(390, "/", 3);
   await read(`(async () => {
+    const { chatWords } = await import("/chat-words.mjs");
     const { mountMessages } = await import("/messages.mjs");
     const root = document.querySelector("#messages");
     root.hidden = false;
     document.documentElement.lang = "zh";
-    window.historyView = mountMessages({ root, lang: "zh", send: () => true, copy: async () => true });
+    window.historyView = mountMessages({ root, lang: "zh", words: chatWords("zh"), send: () => true, copy: async () => true });
     const text = "先跑上个月的账单。把对不上的行单列出来";
     window.rows = [text, text, "This reply should expand to use the available width on a wider screen."].map((body, i) => ({
       seq: String(i + 1), row: "0", author: i === 1 ? "Lin" : "Maya", sent_at_ms: "10",
@@ -70,11 +71,12 @@ test("a wide AI table keeps dates and amounts together and scrolls inside the me
     "| 2026-11 | 320,040 | 318,440 | 1,600 | 两笔退款跨月，按 UTC 归到 11 月 |",
   ].join("\n");
   await read(`(async () => {
+    const { chatWords } = await import("/chat-words.mjs");
     const { mountMessages } = await import("/messages.mjs");
     const root = document.querySelector("#messages");
     root.hidden = false;
     document.documentElement.lang = "zh";
-    const view = mountMessages({ root, lang: "zh", send: () => true, copy: async () => true });
+    const view = mountMessages({ root, lang: "zh", words: chatWords("zh"), send: () => true, copy: async () => true });
     view.show({ id: "room", me: "Lin", peer: "Maya", messages: [{
       seq: "1", row: "0", author: "Maya", sent_at_ms: "10", mine: false, agent: true,
       note: { t: "Said", text: "" }, shown_body: ${JSON.stringify(body)},
@@ -150,11 +152,12 @@ test("a taller viewport can clamp the end before the bubbles rewrap", async t =>
   const { open, read, frame } = await uiBrowser(t);
   await open(932);
   await read(`(async () => {
+    const { chatWords } = await import("/chat-words.mjs");
     const { mountMessages } = await import("/messages.mjs");
     const root = document.querySelector("#messages");
     root.hidden = false;
     root.style.cssText = "position:fixed;inset:0 auto auto 0;width:932px;height:332px";
-    const page = mountMessages({ root, lang: "zh", send: () => true, copy: async () => true });
+    const page = mountMessages({ root, lang: "zh", words: chatWords("zh"), send: () => true, copy: async () => true });
     const messages = Array.from({ length: 100 }, (_, i) => ({
       seq: String(i + 1), row: "0", author: "Lin", sent_at_ms: "10", mine: false, agent: false,
       shown_body: "先跑上个月的账单。把对不上的行单列出来", note: { t: "Said" },

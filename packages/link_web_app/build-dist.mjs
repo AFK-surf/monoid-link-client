@@ -83,7 +83,7 @@ const PAIR = "link_web_pair.wasm";
 const AVATARS = Array.from({ length: avatarCount }, (_, i) => `avatar-${i}.webp`);
 const UI_FILES = [
   ...AVATARS,
-  "boot.css", "favicon.svg", "wipe-hash.js", "signed-in.js",
+  "boot.css", "room.mjs", "favicon.svg", "wipe-hash.js", "signed-in.js",
   "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css", "comma.mjs",
   ...locales.flatMap(lang => [`boot-${lang}.mjs`, `pair-${lang}.mjs`]),
 ].sort();
@@ -387,8 +387,7 @@ try {
   if (version !== PINNED_ESBUILD_VERSION) throw new Error(`Expected esbuild ${PINNED_ESBUILD_VERSION}, saw ${version}`);
   console.log(`esbuild_version=${version}`);
 
-  // Send exactly one module, including the selected language. No second
-  // request for a dictionary and no other languages in that module.
+  // Only the labels depend on the language.
   const bundleJobs = [];
   function bundle(source, name, format, defines = {}) {
     const flags = ["--bundle", "--target=es2020", "--tsconfig-raw={}", "--log-level=warning", "--charset=utf8"];
@@ -414,17 +413,15 @@ try {
       title, lead, download, bring, invite, inviteShort, firstLine, draft, message, send,
       openInBrowser, addressCopied, close, copy, tryAgain,
     };
-    bundle("boot.mjs", `boot-${lang}.mjs`, "esm", {
-      __LINK_LANG__: lang, __LINK_CHAT__: laterChat, __LINK_SITE__: laterSite,
-      // Inline each startup label where it is used. Only the clipboard needs
-      // its labels as an object, as it also runs outside the boot module.
-      ...Object.fromEntries(Object.entries(shell).map(([key, text]) => ["__LINK_SHELL__." + key, text])),
-    });
+    const { htmlLang, reload, loadErrTitle, signedIn, notSignedIn, openApp, ...startup } = shell;
+    const labels = { lang, shell: startup, chat: laterChat, site: laterSite };
+    fs.writeFileSync(path.join(stageDir, "boot-" + lang + ".mjs"), "export default " + JSON.stringify(labels) + ";\n");
     bundle("pair.mjs", `pair-${lang}.mjs`, "esm", {
       __LINK_LANG__: lang, __LINK_PAIR__: pairWords(lang),
     });
   }
-  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_EARLY__: early, __LINK_STORE__: IDB_NAME });
+  bundle("boot.mjs", "room.mjs", "esm", { __LINK_WEB__: true });
+  bundle("early.mjs", "wipe-hash.js", "iife", { __LINK_STORE__: IDB_NAME });
   bundle("signed-in.mjs", "signed-in.js", "iife", {
     __LINK_SIGNED_IN__: Object.fromEntries(locales.map(lang => {
       const { htmlLang, signedIn, notSignedIn, openApp } = shellWords[lang];
@@ -512,16 +509,20 @@ try {
   const avatars = AVATARS.map((name, i) => `data-avatar${i}="${urls[name]}"`);
   // Only this gives the chat its way to the app.
   const getApp = android ? ' data-app="/app"' : "";
-  const first = `<script src="${urls["wipe-hash.js"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${avatars.join(" ")} ${modules.join(" ")}${getApp}>`;
+  const data = words => JSON.stringify(words).replaceAll("&", "&amp;").replaceAll("'", "&#39;").replaceAll("<", "&lt;");
+  const first = `<script src="${urls["wipe-hash.js"]}" data-early='${data(early)}' data-room="${urls["room.mjs"]}" data-core="${urls[CORE]}" ${pairing} ${devices} ${avatars.join(" ")} ${modules.join(" ")}${getApp}>`;
   // Only the head script starts the language module and core. Keep the
   // translated copy off that path, next to the heading it belongs to.
-  const words = JSON.stringify(headlines).replaceAll("&", "&amp;").replaceAll("'", "&#39;").replaceAll("<", "&lt;");
-  const html = layout
+  const words = data(headlines);
+  const pairingPage = layout
     .replace('id="hero"', () => `id="hero" data-words='${words}'`)
-    .replace('<script src="/wipe-hash.js">', first)
+    .replace('<script src="/wipe-hash.js">', () => first)
     .replaceAll('href="/boot.css"', `href="${urls["boot.css"]}"`)
     .replace("<!-- composer -->", () => app)
     .replaceAll('"/favicon.svg"', `"${urls["favicon.svg"]}"`);
+  // An embedded pairing page may only need to open a different browser.
+  const hint = `<link rel="modulepreload" href="${urls["room.mjs"]}">`;
+  const html = pairingPage.replace(first, () => hint + "\n  " + first);
   const buildHash = shortHash(html);
   console.log(`build_hash=${buildHash}`);
   // The invitation preview has its own title, with the same description and assets.
@@ -531,7 +532,7 @@ try {
   }
   // Visiting the site from a chat must keep the original document and editor.
   const invitation = html.replace(title, "<title>有人邀你聊天</title>");
-  const pages = [["index.html", html], ["join.html", invitation], ["pair.html", html]];
+  const pages = [["index.html", html], ["join.html", invitation], ["pair.html", pairingPage]];
   await Promise.all(pages.map(([page, contents]) => {
     const file = path.join(outDir, page);
     fs.writeFileSync(file, contents);

@@ -3,8 +3,8 @@ import { mountMessages, sending, showAgentName, speechBubble } from "./messages.
 import { mountSite } from "./site.mjs";
 import { siteWords } from "./site-words.mjs";
 import { chatWords } from "./chat-words.mjs";
-import { sendOnEnter, siteControls } from "./first.mjs";
-import { nearTap, trackClicks } from "./confirmation.mjs";
+import { siteControls } from "./first.mjs";
+import { nearTap } from "./confirmation.mjs";
 import { agentName, canFold, ended, listText, named, peerName, placeMessage, putLink, putMessage, room, roomAIs, roomName, updateUnsent, waiting, writable } from "./rooms.mjs";
 
 function element(tag, text, cls) {
@@ -38,11 +38,16 @@ function invitation(text) {
   } catch { return false; }
 }
 
-export function mountChat({ root, composer, lang, send, loadPair, copy: writeClipboard, armClipboardPromise, cancelCopies,
-  assets = {}, site, first, startOnSite = !!site, joining = false, safari = false }) {
-  // The head script already has the words on the first screen. The
-  // language module only carries what is still missing.
-  const w = { ...first?.words, ...chatWords(lang) };
+export function mountChat({ locale, root, composer, lang, send, loadPair, copy: writeClipboard, armClipboardPromise, cancelCopies,
+  assets = {}, site, first: actions, startOnSite = !!site, joining = false, safari = false }) {
+  // The bundle receives its labels and the live controls from the first
+  // script. An unbundled page can construct them here instead.
+  if (typeof __LINK_WEB__ === "undefined") {
+    locale = { chat: chatWords(lang), site: siteWords(lang) };
+    actions = siteControls(assets.app, locale.site, locale.chat);
+  }
+  const { trackClicks, sendOnEnter } = actions;
+  const w = { ...actions.words, ...locale.chat };
   const byId = id => root.querySelector("#" + id);
   const mobile = matchMedia("(max-width: 767px)");
   const phone = matchMedia("(pointer: coarse)").matches;
@@ -665,13 +670,12 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
   }
 
   const mark = byId("list-brand");
-  const actions = typeof __LINK_LANG__ === "string" ? first : siteControls(assets.app, siteWords(lang), w);
   const { download } = actions;
   download?.(byId("list-app"));
   mark.firstElementChild.src = mark.firstElementChild.dataset.src;
   mark.hidden = !site;
   // Only an explicit trip from History can return to the previous room.
-  const page = site && mountSite({ site, w, lang, actions, back: leaveSite,
+  const page = site && mountSite({ site, w, labels: locale.site, actions, back: leaveSite,
     pair: startPair, syncLabel, privacy: showPrivacy, profile: quickProfile });
   let front = false, returnTo = null;
   function atHome() {

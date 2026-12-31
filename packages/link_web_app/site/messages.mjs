@@ -1,5 +1,4 @@
 import { avatar as makeAvatar, avatarFor, icon, robot } from "./avatar.mjs";
-import { chatWords } from "./chat-words.mjs";
 import { inline, markdown } from "./markdown.mjs";
 
 function el(tag, cls, text) {
@@ -348,7 +347,7 @@ function sameRemark(a, b) {
   return a.mine === b.mine && a.author === b.author && a.shown_body === b.shown_body;
 }
 
-export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvatar, myAvatar, words: w = chatWords(lang) }) {
+export function mountMessages({ root, lang, send, copy, setup, avatar = makeAvatar, myAvatar, words: w }) {
   const { history: historyLabel, latest: latestLabel,
     copy: copyLabel, notSent, discard, resend: retry } = w;
   const saved = new Map();

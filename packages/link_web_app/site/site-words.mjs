@@ -1,7 +1,6 @@
 import { locales } from "./locale.mjs";
 
 export function siteWords(lang) {
-  if (typeof __LINK_LANG__ === "string") return __LINK_SITE__;
   const index = locales.indexOf(lang);
   const tr = (...words) => words[index] ?? words[2];
   return {
