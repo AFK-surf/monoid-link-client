@@ -13,7 +13,7 @@ fn header(head : String, name : String) -> String {
 
 /// A server on this machine for a test. It tells `seen` what each connection asks, with the number of the connection, and
 /// answers by the path. It ends once `over` is set and one more has connected.
-fn serve(w : World, s : Scope, lfd : Int, seen : Channel[String], over : AtomicInt) -> Unit {
+fn serve(w : World, s : Scope, lfd : Int, seen : Channel[String], over : AtomicInt, ring_after~ : Option[Channel[Unit]] = None) -> Unit {
   let mut n = 0
   while true {
     let fd = tcp_accept(w, lfd)
@@ -24,12 +24,12 @@ fn serve(w : World, s : Scope, lfd : Int, seen : Channel[String], over : AtomicI
     }
     n = n + 1
     let at = n
-    let _ = spawn(s, fn() -> Unit { talk(w, fd, at, seen) })
+    let _ = spawn(s, fn() -> Unit { talk(w, fd, at, seen, ring_after~) })
   }
   tcp_close(w, lfd)
 }
 
-fn talk(w : World, fd : Int, n : Int, seen : Channel[String]) -> Unit {
+fn talk(w : World, fd : Int, n : Int, seen : Channel[String], ring_after~ : Option[Channel[Unit]] = None) -> Unit {
   let mut buf = ""
   let mut open = true
   while open {
@@ -56,7 +56,7 @@ fn talk(w : World, fd : Int, n : Int, seen : Channel[String]) -> Unit {
       break
     }
     if asks == "GET /v1/ws" {
-      rings_on_line(w, fd, header(head, "sec-websocket-key"))
+      rings_on_line(w, fd, header(head, "sec-websocket-key"), ring_after~)
       break
     }
     if asks == "GET /silent" { continue }
@@ -85,12 +85,12 @@ fn is_taken_line(w : World, fd : Int, key : String) -> Unit {
 
 fn says_on_line(w : World, fd : Int, text : String) -> Unit { let _ = tcp_write(w, fd, websocket::encode_message(websocket::Message::Text(text), None).to_string()) }
 
-/// Whoever it is is known, and another device of theirs rings.
-fn rings_on_line(w : World, fd : Int, key : String) -> Unit {
+/// Whoever it is is known, and another device of theirs rings (after `ring_after`, if given).
+fn rings_on_line(w : World, fd : Int, key : String, ring_after~ : Option[Channel[Unit]] = None) -> Unit {
   takes_line(w, fd, key)
-  for one in ["{\"v\":1,\"type\":\"auth_ok\",\"here\":{}}", "{\"v\":1,\"type\":\"account_ring\",\"ring_id\":\"00000000-0000-4000-8000-000000000012\",\"kind\":\"pair\"}"] {
-    says_on_line(w, fd, one)
-  }
+  says_on_line(w, fd, "{\"v\":1,\"type\":\"auth_ok\",\"here\":{}}")
+  if ring_after is Some(gate) { let _ = gate.recv() }
+  says_on_line(w, fd, "{\"v\":1,\"type\":\"account_ring\",\"ring_id\":\"00000000-0000-4000-8000-000000000012\",\"kind\":\"pair\"}")
   answers_line(w, fd, fn(told : String) -> Unit { if told.contains("\"ping\"") { says_on_line(w, fd, told.replace("\"ping\"", "\"pong\"")) } })
 }
 
@@ -134,14 +134,15 @@ fn bare_core(
 }
 
 /// With a server on this machine: where it is, and what it sees.
-fn with_server(w : World, body : (Scope, String, Channel[String]) -> Unit) -> Unit {
+fn with_server(w : World, body : (Scope, String, Channel[String]) -> Unit, ring_after~ : Option[Channel[Unit]] = None) -> Unit {
   let lfd = tcp_listen(w, "127.0.0.1", 0)
   let port = tcp_local_port(w, lfd)
   let seen : Channel[String] = Channel::new(0)
   let over = AtomicInt::new(0)
   scope(w, fn(s : Scope) -> Unit {
-    let _ = spawn(s, fn() -> Unit { serve(w, s, lfd, seen, over) })
+    let _ = spawn(s, fn() -> Unit { serve(w, s, lfd, seen, over, ring_after~) })
     body(s, "http://127.0.0.1:\{port}", seen)
+    if ring_after is Some(gate) { gate.close() }
     over.store(1)
     let last = tcp_connect(w, "127.0.0.1", port)
     tcp_close(w, last)
@@ -607,19 +608,25 @@ test "an app tells that all is here as it starts, and each time it is woken" (w 
 }
 
 test "that all is here is told behind what is said outside, and once that is kept" (w : World) {
-  with_server(w, fn(s : Scope, server : String, _seen : Channel[String]) -> Unit {
+  let ring_after : Channel[Unit] = Channel::new(1)
+  with_server(w, ring_after=Some(ring_after), fn(s : Scope, server : String, _seen : Channel[String]) -> Unit {
     let ring = fn(kind : String, n : Int) -> Heard {
       Heard::LineSaid(1, "{\"v\":1,\"type\":\"\{kind}\",\"ring_id\":\"00000000-0000-4000-8000-00000000001\{n}\",\"kind\":\"pair\",\"left_ms\":60000}", clock_now_ms(w))
     }
     let kept = kept_news(w, s)
     let st = match link_web_runtime::WebState::from_json_str(kept.state, parts=kept.parts.to_array()) { Ok(st) => st; Err(e) => panic(e) }
-    // Another device of theirs rings as the line comes up, and one more in its place. That is over, and a third one rings. They open the
-    // app then.
-    let (said, _, core) = said_of(w, s, [opened_signed_in(st=st)], 0, server~, round_ms=80L, ring_waits_ms=80L, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
+    // Another device of theirs rings as the line comes up (gated until `c-1` news is out so `GET /api/v1/channels/c-1` cannot lose the race),
+    // and one more in its place. That is over, and a third one rings. They open the app then.
+    // `round_ms` (160ms) leaves 80ms headroom over `ring_waits_ms` (80ms) so the WS ring matures before `next_round` fires `tells_known`.
+    let (said, _, core) = said_of(w, s, [opened_signed_in(st=st)], 0, server~, round_ms=160L, ring_waits_ms=80L, says=fn(n : Int, heard : Channel[Heard]) -> Unit {
       let next = match n {
+        2 => {
+          let _ = ring_after.try_send(())
+          []
+        }
         4 => {
-          // Wait briefly past `next_round`'s start so ring 3's hold does not tie with `next_round` under scheduler jitter.
-          sleep_ms(w, 15)
+          // Hold ring 3 past `next_round` (160ms) with balanced 40ms margin on both sides (120 + 80 = 200 > 160, 120 < 160).
+          sleep_ms(w, 120)
           [ring("account_ring", 3)]
         }
         6 => [ring("account_ring_over", 3)]
