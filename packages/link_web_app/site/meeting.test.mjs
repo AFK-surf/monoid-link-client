@@ -3,14 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
   buildMeetingLifecycleBody,
-  buildMeetingTranscriptBody,
   createMeetingClient,
-  createVadController,
-  MAX_TRANSCRIPT_AUDIO_BYTES,
-  MAX_TRANSCRIPT_JSON_BYTES,
   parseCallHash,
   parseMeetingEventBody,
-  pickAudioMimeType,
   pickBestPop,
   wordsFor,
   mountMeeting,
@@ -27,14 +22,18 @@ test("parseCallHash validates #call= and #call-room= and rejects unsafe tokens",
   assert.equal(parseCallHash("#invite=123"), null);
 });
 
-test("meeting codec allows word 'computer' in transcript while rejecting top-level computer key", () => {
-  const tr = buildMeetingTranscriptBody({
-    callId: "call-1",
-    seq: 1,
-    startMs: 1000,
-    endMs: 2500,
-    speaker: "Lin",
-    words: 'Please check the "computer" status right now',
+test("meeting codec keeps started/ended lifecycle and skips external transcript safely", () => {
+  const tr = JSON.stringify({
+    text: "",
+    meeting: {
+      kind: "transcript",
+      call_id: "call-1",
+      seq: 1,
+      start_ms: 1000,
+      end_ms: 2500,
+      speaker: "Lin",
+      words: 'Please check the "computer" status right now',
+    },
   });
   const parsed = parseMeetingEventBody(tr);
   assert.equal(parsed?.kind, "transcript");
@@ -43,21 +42,28 @@ test("meeting codec allows word 'computer' in transcript while rejecting top-lev
   assert.equal(parseMeetingEventBody('{"text":"","computer":{"kind":"open"},"meeting":{"kind":"transcript","call_id":"c1","words":"hi"}}'), null);
   assert.equal(parseMeetingEventBody('{"text":"not-empty","meeting":{"kind":"transcript","call_id":"c1","words":"hi"}}'), null);
 
-  const started = buildMeetingLifecycleBody({ kind: "started", callId: "call-1", aiTranscribing: true });
+  const started = buildMeetingLifecycleBody({ kind: "started", callId: "call-1" });
   assert.equal(JSON.parse(started).text, "发起了通话");
+  assert.equal(JSON.parse(started).meeting.ai_transcribing, false);
   assert.equal(started.includes("·"), false);
   assert.throws(() => buildMeetingLifecycleBody({ kind: "started", callId: "call-1", text: "A · B" }));
+  assert.throws(() => buildMeetingLifecycleBody({ kind: "minutes_request", callId: "call-1" }));
 });
 
-test("wordsFor maps zh-TW and zh-HK to Traditional Chinese and matches approved disclosure", () => {
+test("wordsFor maps zh-TW and zh-HK to Traditional Chinese and omits AI transcription wording", () => {
   assert.equal(wordsFor("zh-TW").startCall, "發起通話");
   assert.equal(wordsFor("zh-HK").startCall, "發起通話");
   assert.equal(
     wordsFor("zh").callDisclosure,
-    "音视频经会议服务器中转、不自动录像；文字聊天仍端到端加密。开启 AI 听会时，开麦发言片段将用于实时字幕与纪要。",
+    "音视频经会议服务器中转、不自动录像；文字聊天仍端到端加密。",
   );
-  assert.equal(MAX_TRANSCRIPT_AUDIO_BYTES, 512 * 1024);
-  assert.equal(MAX_TRANSCRIPT_JSON_BYTES, 700000);
+  for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
+    const w = wordsFor(lang);
+    assert.equal("aiListenToggle" in w, false);
+    assert.equal("aiListening" in w, false);
+    assert.equal("transcript" in w, false);
+    assert.equal("genMinutes" in w, false);
+  }
 });
 
 test("pickBestPop probes /healthz concurrently with credentials omitted and selects lowest RTT", async () => {
@@ -78,64 +84,49 @@ test("pickBestPop probes /healthz concurrently with credentials omitted and sele
   assert(calls.every(c => c.credentials === "omit" && c.url.endsWith("/healthz")));
 });
 
-test("pickAudioMimeType prefers Chrome webm/opus and falls back to Safari mp4", () => {
-  assert.equal(pickAudioMimeType({ isTypeSupported: t => t === "audio/webm;codecs=opus" }), "audio/webm;codecs=opus");
-  assert.equal(pickAudioMimeType({ isTypeSupported: t => t === "audio/mp4" }), "audio/mp4");
-  assert.equal(pickAudioMimeType({ isTypeSupported: () => false }), "");
-});
+test("browser transcription, captions, transcript drawer, and minutes UI are completely removed", () => {
+  const meetingSrc = fs.readFileSync(new URL("./meeting.mjs", import.meta.url), "utf8");
+  const meetingCss = fs.readFileSync(new URL("./meeting.css", import.meta.url), "utf8");
+  const chatSrc = fs.readFileSync(new URL("./chat.mjs", import.meta.url), "utf8");
+  const runtimeSrc = fs.readFileSync(new URL("../../link_web_runtime/src/runtime.pion", import.meta.url), "utf8");
+  const commandsSrc = fs.readFileSync(new URL("../src/commands.pion", import.meta.url), "utf8");
 
-test("VAD isolates async recorder instances, drops muted chunks, and carries immutable snapshot", () => {
-  let clock = 0;
-  let snap = { channelId: "ch-1", callId: "c-1", sessionGen: 1, micGen: 1 };
-  const emitted = [];
-  const pendingRecs = [];
-  const vad = createVadController({
-    analyser: null,
-    now: () => clock,
-    getSnapshot: () => ({ ...snap }),
-    createRecorder: () => {
-      const rec = {
-        state: "inactive",
-        mimeType: "audio/webm",
-        start() { this.state = "recording"; },
-        stop() { this.state = "inactive"; pendingRecs.push(this); },
-      };
-      return rec;
-    },
-    onChunkReady: c => emitted.push(c),
-  });
-  vad.setEnabled(true);
-
-  // Silence produces nothing.
-  vad.sample(0.001);
-  clock += 2000;
-  vad.sample(0.001);
-  assert.equal(pendingRecs.length, 0);
-
-  // First utterance cut on silence, delayed onstop fires AFTER second starts + mutes.
-  clock = 3000;
-  vad.sample(0.08);
-  clock = 3900;
-  vad.sample(0.001);
-  assert.equal(pendingRecs.length, 1);
-  const firstRec = pendingRecs[0];
-
-  // Start second utterance and mute it; first recorder's delayed data must still deliver cleanly.
-  snap = { channelId: "ch-1", callId: "c-1", sessionGen: 1, micGen: 2 };
-  clock = 4000;
-  vad.sample(0.08);
-  vad.setMuted(true);
-  assert.equal(pendingRecs.length, 2);
-  const mutedRec = pendingRecs[1];
-
-  mutedRec.ondataavailable({ data: new Blob([new Uint8Array(999)], { type: "audio/webm" }) });
-  mutedRec.onstop();
-  firstRec.ondataavailable({ data: new Blob([new Uint8Array(321)], { type: "audio/webm" }) });
-  firstRec.onstop();
-
-  assert.equal(emitted.length, 1);
-  assert.equal(emitted[0].blob.size, 321);
-  assert.equal(emitted[0].snapshot.micGen, 1);
+  for (const banned of [
+    "/meeting/transcribe",
+    '"transcribe"',
+    "createVadController",
+    "computeRms",
+    "pickAudioMimeType",
+    "MAX_TRANSCRIPT_AUDIO_BYTES",
+    "MAX_TRANSCRIPT_JSON_BYTES",
+    "DEFAULT_VAD_",
+    "buildMeetingTranscriptBody",
+    "transcribeChunk",
+    "sendTranscript",
+    "AudioContext",
+    "MediaRecorder",
+    "ml-drawer",
+    "ml-transcript-list",
+    "ml-live-strip",
+    "ml-mobile-caption",
+    "ml-ai-hint",
+    "ml-ai-pill",
+    "ml-switch",
+    "ml-toggle-row",
+    "minutes_request",
+    "genMinutes",
+    "aiListenToggle",
+    "aiListening",
+  ]) {
+    if (banned === "minutes_request") continue; // kept only in parseMeetingEventBody silent skip
+    assert.equal(meetingSrc.includes(banned), false, `meeting.mjs must not contain ${banned}`);
+    assert.equal(meetingCss.includes(banned), false, `meeting.css must not contain ${banned}`);
+  }
+  assert.equal(chatSrc.includes("syncAiPresence"), false);
+  assert.equal(chatSrc.includes("hasAiInRoom"), false);
+  assert.equal(chatSrc.includes("openAiPicker"), false);
+  assert.equal(runtimeSrc.includes('"transcribe"'), false);
+  assert.equal(commandsSrc.includes("768 * 1024"), false);
 });
 
 test("createMeetingClient aligns with exact monoid-stream ws_protocol and stream_bridge contract", async () => {
@@ -473,7 +464,7 @@ test("R4: startOnSite skips home flash for #call=, LocalChatsCleared resets meet
   assert.match(chatCss, /@media \(max-width: 360px\)/);
 });
 
-test("R5: meeting avatars unify via resolveAvatarIdx across stage, PiP, and transcript", () => {
+test("R5: meeting avatars unify via resolveAvatarIdx across stage and PiP", () => {
   const chatSrc = fs.readFileSync(new URL("./chat.mjs", import.meta.url), "utf8");
   assert.match(chatSrc, /function resolveMeetingAvatarIdx\(/);
   assert.match(chatSrc, /resolveAvatarIdx:\s*resolveMeetingAvatarIdx/);
@@ -669,7 +660,7 @@ test("R6-4: pickBestPop uses 4500ms default timeout and settles early after 400m
   assert.match(meetingSrc, /export async function pickBestPop\(candidatePops,\s*fetchImpl = globalThis\.fetch,\s*timeoutMs = 4500,\s*graceMs = 400\)/);
 });
 
-test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place sync, transcript scroll order, guest class, and hidden DOM audio", async () => {
+test("R6-2/3/6/7: ended exits active call, local preview, clean popover/no drawer, guest class, and hidden DOM audio", async () => {
   // Minimal DOM harness for behavioral mountMeeting testing.
   function makeClassList() {
     const set = new Set();
@@ -853,16 +844,16 @@ test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place syn
     close() { this.connectionState = "closed"; }
   };
 
-  let aiPresent = false;
   let ui = null;
+  const reqOps = [];
   try {
     ui = mountMeeting({
       root,
       lang: "zh",
       getRoom: () => ({ id: "ch-1", writable: true, madeByMe: false }),
-      hasAiInRoom: () => aiPresent,
       myName: () => "Me",
-      meetingRequest: async (_cid, op) => {
+      meetingRequest: async (_cid, op, payload) => {
+        reqOps.push({ op, payload });
         if (op === "join") {
           return {
             ok: true,
@@ -872,7 +863,6 @@ test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place syn
               ticket: "tok-1",
               exp_utc_s: Math.floor(Date.now() / 1000) + 300,
               participant_id: "p-me",
-              ai_transcribing: true,
               started_at_ms: Date.now(),
               candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
             }),
@@ -882,32 +872,45 @@ test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place syn
       },
     });
 
+    // Entry popover has clean disclosure and NO AI toggle switch.
+    ui.openEntryPopover();
+    const pop = root.querySelector(".ml-popover");
+    assert.ok(pop);
+    assert.equal(pop.querySelector(".ml-switch"), null);
+    assert.equal(pop.querySelector(".ml-toggle-row"), null);
+    ui.openEntryPopover();
+
     // R6-6: Guest handoff sets is-meeting-guest on root, hides collapse button, leaving removes class.
     await ui.redeemAndJoin("handoff-1");
     assert.equal(ui.getState().inCall, true);
     assert.equal(root.classList.contains("is-meeting-guest"), true);
     assert.equal(root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "收起"), undefined);
+    assert.equal(root.querySelector(".ml-drawer"), null);
     await ui.leaveCall(false);
     assert.equal(root.classList.contains("is-meeting-guest"), false);
 
-    // Join normal room call.
+    // Join normal room call -> zero transcribe requests, zero drawer/caption DOM.
     await ui.joinRoomCall("ch-1");
     assert.equal(ui.getState().inCall, true);
     assert.equal(root.classList.contains("is-meeting-guest"), false);
-
-    // R6-5: Open transcript drawer and verify syncAiPresence toggles .ml-ai-hint in-place without recreating <video>/stage.
-    const stageBefore = root.querySelector(".ml-stage");
-    const trBtn = stageBefore.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "逐字稿");
-    trBtn.onclick();
-    assert.ok(root.querySelector(".ml-ai-hint"));
-    const drawerNode = root.querySelector(".ml-drawer");
-    aiPresent = true;
-    ui.syncAiPresence();
+    assert.equal(root.querySelector(".ml-drawer"), null);
+    assert.equal(root.querySelector(".ml-transcript-list"), null);
+    assert.equal(root.querySelector(".ml-live-strip"), null);
     assert.equal(root.querySelector(".ml-ai-hint"), null);
-    assert.equal(root.querySelector(".ml-drawer"), drawerNode, "syncAiPresence must NOT rebuild drawer/stage");
-    aiPresent = false;
-    ui.syncAiPresence();
-    assert.ok(root.querySelector(".ml-ai-hint"));
+    assert.equal(reqOps.some(r => r.op === "transcribe"), false);
+    assert.equal(reqOps.some(r => r.op === "join" && String(r.payload || "").includes("ai_transcribing")), false);
+
+    // External transcript / minutes_request events are silently ignored.
+    ui.receiveMeetingEvent("ch-1", 10, "u-ai", "Comma", false, Date.now(), JSON.stringify({
+      text: "",
+      meeting: { kind: "transcript", call_id: "call-1", seq: 1, start_ms: 0, end_ms: 500, speaker: "Comma", words: "hello" },
+    }));
+    ui.receiveMeetingEvent("ch-1", 11, "u-ai", "Comma", false, Date.now(), JSON.stringify({
+      text: "请求生成阶段纪要",
+      meeting: { kind: "minutes_request", call_id: "call-1", ai_transcribing: false, duration_sec: 10 },
+    }));
+    assert.equal(root.querySelector(".ml-drawer"), null);
+    assert.equal(root.querySelector(".ml-mobile-caption"), null);
 
     // R6-3: Behavioral local camera preview & local screen share preview.
     const fakeVidTrack = { kind: "video", enabled: true, readyState: "live", stop() {} };
@@ -947,15 +950,15 @@ test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place syn
     assert.equal(hiddenAudio.getAttribute("aria-hidden"), "true");
 
     // R6-2: ended for WRONG room or WRONG call_id does NOT exit active call.
-    const endedOtherRoom = buildMeetingLifecycleBody({ kind: "ended", callId: "call-1", aiTranscribing: true });
+    const endedOtherRoom = buildMeetingLifecycleBody({ kind: "ended", callId: "call-1" });
     ui.receiveMeetingEvent("ch-other", 1, "u1", "Other", false, Date.now(), endedOtherRoom);
     assert.equal(ui.getState().inCall, true);
-    const endedOtherCall = buildMeetingLifecycleBody({ kind: "ended", callId: "call-old", aiTranscribing: true });
+    const endedOtherCall = buildMeetingLifecycleBody({ kind: "ended", callId: "call-old" });
     ui.receiveMeetingEvent("ch-1", 2, "u1", "Other", false, Date.now(), endedOtherCall);
     assert.equal(ui.getState().inCall, true);
 
     // R6-2: ended for SAME room & SAME call_id MUST force-exit active call (and remove hidden audio)!
-    const endedSame = buildMeetingLifecycleBody({ kind: "ended", callId: "call-1", aiTranscribing: true });
+    const endedSame = buildMeetingLifecycleBody({ kind: "ended", callId: "call-1" });
     ui.receiveMeetingEvent("ch-1", 3, "u1", "Host", false, Date.now(), endedSame);
     assert.equal(ui.getState().inCall, false);
     assert.equal(root.querySelector(".ml-stage"), null);
@@ -973,7 +976,7 @@ test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place syn
     else delete globalThis.navigator.mediaDevices;
   }
 
-  // Static contract guards for R6-3/5/6/7.
+  // Static contract guards for R6-3/6/7.
   const meetingSrc = fs.readFileSync(new URL("./meeting.mjs", import.meta.url), "utf8");
   assert.match(meetingSrc, /const localVideoTrack = isMe && camOn/);
   assert.match(meetingSrc, /getLocalPreviewStream\(localVideoTrack\)/);
@@ -981,16 +984,10 @@ test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place syn
   assert.match(meetingSrc, /const activeShare = remoteScreenStream \|\| \(screenOn \? \(screenStream \|\| client\?\.getScreenStream\?\.\(\) \|\| null\) : null\);/);
   assert.match(meetingSrc, /audio\.hidden = true;/);
   assert.match(meetingSrc, /root\.append\?\.\(audio\);/);
-  assert.match(meetingSrc, /stage\.append\(body\);\s*clearVideoCache\(usedVideoKeys\);\s*if \(drawerOpen && transcript\.length\) \{\s*appendNewTranscriptIncremental\(\);/);
+  assert.match(meetingSrc, /stage\.append\(body\);\s*clearVideoCache\(usedVideoKeys\);\s*for \(const key of usedVideoKeys\)/);
 
   const meetingCss = fs.readFileSync(new URL("./meeting.css", import.meta.url), "utf8");
-  assert.match(meetingCss, /\.ml-transcript-list\s*\{[^}]*min-height:\s*0;/);
-  assert.match(meetingCss, /\.ml-live-strip\s*\{[^}]*flex:\s*none;/);
   assert.match(meetingCss, /\.is-meeting-guest #conversation > :not\(\.ml-stage\)\s*\{\s*display:\s*none;\s*\}/);
-
-  const chatSrc = fs.readFileSync(new URL("./chat.mjs", import.meta.url), "utf8");
-  assert.match(chatSrc, /case "HydrateLink":[\s\S]*?meetingUI\?\.syncAiPresence\?\.\(\);/);
-  assert.match(chatSrc, /case "HydrateChannel":[\s\S]*?meetingUI\?\.syncAiPresence\?\.\(\);/);
 });
 
 test("R8: in-place speaker_levels keeps hangup menu & video nodes alive, avatar+video ready gate, and full-snapshot screen share teardown", async () => {
@@ -1374,4 +1371,280 @@ test("R8: in-place speaker_levels keeps hangup menu & video nodes alive, avatar+
   assert.match(meetingCss, /\.ml-tile-video\s*\{[^}]*opacity:\s*0;/);
   assert.match(meetingCss, /\.ml-tile-video\.is-ready\s*\{\s*opacity:\s*1;\s*\}/);
   assert.match(meetingCss, /\.ml-hang-menu\s*\{[^}]*position:\s*fixed;/);
+});
+
+test("Comma recvonly participant renders cleanly with avatar, muted badge, and no focus stealing", async () => {
+  function makeClassList(node) {
+    const getSet = () => new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+    const save = set => { node.className = [...set].join(" "); };
+    return {
+      add: (...c) => { const s = getSet(); c.forEach(x => x && s.add(x)); save(s); },
+      remove: (...c) => { const s = getSet(); c.forEach(x => s.delete(x)); save(s); },
+      toggle: (c, force) => {
+        const s = getSet();
+        const next = force === undefined ? !s.has(c) : !!force;
+        if (next) s.add(c); else s.delete(c);
+        save(s);
+        return next;
+      },
+      contains: c => getSet().has(c),
+    };
+  }
+  function makeEl(tag) {
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      parentNode: null,
+      className: "",
+      textContent: "",
+      hidden: false,
+      dataset: {},
+      attrs: {},
+      append(...items) {
+        for (const it of items) {
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.push(child);
+        }
+      },
+      prepend(...items) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.unshift(child);
+        }
+      },
+      insertBefore(newNode, ref) {
+        newNode.parentNode = node;
+        const idx = node.children.indexOf(ref);
+        if (idx >= 0) node.children.splice(idx, 0, newNode);
+        else node.children.push(newNode);
+      },
+      replaceChildren(...items) { node.children = []; node.append(...items); },
+      remove() {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      },
+      setAttribute(k, v) { node.attrs[k] = String(v); if (k === "class") node.className = String(v); },
+      getAttribute(k) { return node.attrs[k]; },
+      querySelector(sel) {
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) return c;
+          const hit = c.querySelector?.(sel);
+          if (hit) return hit;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) out.push(c);
+          if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+        }
+        return out;
+      },
+      play() { return Promise.resolve(); },
+      pause() {},
+    };
+    node.classList = makeClassList(node);
+    return node;
+  }
+  function matches(n, sel) {
+    if (sel.startsWith("#")) return n.id === sel.slice(1);
+    if (sel.startsWith(".")) return n.classList.contains(sel.slice(1));
+    if (sel.startsWith("[")) return sel.slice(1, -1) in (n.attrs || {});
+    return n.tagName === sel.toUpperCase();
+  }
+
+  const origDoc = globalThis.document;
+  const origMatchMedia = globalThis.matchMedia;
+  const origFetch = globalThis.fetch;
+  const origWS = globalThis.WebSocket;
+  const origRTCPC = globalThis.RTCPeerConnection;
+  const sockets = [];
+  const root = makeEl("main");
+  const conversation = makeEl("section");
+  conversation.id = "conversation";
+  const headerBar = makeEl("header");
+  headerBar.id = "chat-bar";
+  conversation.append(headerBar);
+  root.append(conversation);
+
+  globalThis.document = {
+    head: makeEl("head"),
+    createElement: makeEl,
+    createElementNS: (_ns, tag) => makeEl(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: t }),
+    querySelector: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.matchMedia = () => ({ matches: false });
+  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  globalThis.WebSocket = class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; sockets.push(this); }
+    send() {}
+    close() { this.readyState = 3; }
+  };
+  globalThis.RTCPeerConnection = class FakePC {
+    constructor() { this.transceivers = []; this.connectionState = "new"; }
+    addTransceiver(k, o) { const t = { mid: String(this.transceivers.length), kindOrTrack: k, opts: o, sender: { async replaceTrack() {} } }; this.transceivers.push(t); return t; }
+    async createOffer() { return { type: "offer", sdp: "v=0 o" }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    async setRemoteDescription() {}
+    async addIceCandidate() {}
+    close() {}
+  };
+
+  let ui = null;
+  try {
+    ui = mountMeeting({
+      root,
+      lang: "zh",
+      assets: Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`avatar${i}`, `/avatar-${i}.webp`])),
+      getRoom: () => ({ id: "ch-bot", writable: true, madeByMe: true }),
+      myName: () => "Me",
+      meetingRequest: async () => ({
+        ok: true,
+        status: 200,
+        body: JSON.stringify({
+          call_id: "call-bot",
+          ticket: "tok-bot",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-me",
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }),
+      }),
+    });
+    await ui.joinRoomCall("ch-bot");
+    const ws = sockets[0];
+    ws.onopen();
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "welcome",
+        participants: [
+          { pid: "p-me", display_name: "Me", audio_muted: false, video_muted: true, screen_sharing: false },
+          { pid: "p-lin", display_name: "Lin", audio_muted: false, video_muted: true, screen_sharing: false },
+          { pid: "p-comma", display_name: "Comma", audio_muted: true, video_muted: true, screen_sharing: false },
+        ],
+      }),
+    });
+    await new Promise(r => setTimeout(r, 15));
+    const grid = root.querySelector(".ml-grid");
+    assert.ok(grid.classList.contains("is-trio"));
+    const botTile = grid.querySelectorAll(".ml-tile").find(t => t.getAttribute("data-ml-pid") === "p-comma");
+    assert.ok(botTile, "Comma tile must render in grid");
+    assert.equal(botTile.classList.contains("is-speaking"), false);
+    assert.equal(botTile.querySelector("video"), null);
+    assert.ok(botTile.querySelector(".ml-tile-muted"), "Comma muted badge must render");
+    const botImg = botTile.querySelector(".ml-tile-avatar");
+    assert.match(botImg.src, /^\/avatar-\d+\.webp$/);
+    const botTag = botTile.querySelector(".ml-tile-tag");
+    assert.equal(botTag.children.map(c => c.textContent).join(""), "Comma");
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    globalThis.document = origDoc;
+    globalThis.matchMedia = origMatchMedia;
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWS;
+    globalThis.RTCPeerConnection = origRTCPC;
+  }
+});
+
+test("reconnect reconciles camOn to false when video track ended, and keeps live video track bound", async () => {
+  const sockets = [];
+  const pcs = [];
+  const states = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let retryFn = null;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 1000 || ms === 2000) { retryFn = fn; return { fake: true }; }
+    return origSetTimeout(fn, ms, ...args);
+  };
+  globalThis.clearTimeout = t => { if (t?.fake) return; origClearTimeout(t); };
+
+  try {
+    class FakeWS {
+      constructor(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); }
+      send(d) { this.sent.push(JSON.parse(d)); }
+      close() { this.readyState = 3; }
+    }
+    class FakePC {
+      constructor() { this.transceivers = []; this.connectionState = "new"; pcs.push(this); }
+      addTransceiver(k, o) {
+        const t = { mid: String(this.transceivers.length), kindOrTrack: k, opts: o, sender: { track: typeof k === "object" ? k : null, async replaceTrack(tr) { this.track = tr; } } };
+        this.transceivers.push(t);
+        return t;
+      }
+      async createOffer() { return { type: "offer", sdp: "v=0 o" }; }
+      async setLocalDescription(d) { this.localDescription = d; }
+      async setRemoteDescription() {}
+      async addIceCandidate() {}
+      close() {}
+    }
+
+    const client = createMeetingClient({
+      WebSocketImpl: FakeWS,
+      RTCPeerConnectionImpl: FakePC,
+      fetchImpl: async () => ({ ok: true, status: 200 }),
+      onState: s => states.push(s),
+    });
+
+    await client.connect({
+      call_id: "c-cam-rc",
+      ticket: "tok-1",
+      exp_utc_s: Math.floor(Date.now() / 1000) + 600,
+      candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+    });
+
+    const camTrack = { kind: "video", enabled: true, readyState: "live", stop() { this.readyState = "ended"; } };
+    await client.setLocalStream({
+      getAudioTracks: () => [{ kind: "audio", enabled: true, readyState: "live", stop() {} }],
+      getVideoTracks: () => [camTrack],
+      getTracks: () => [camTrack],
+    });
+    await client.setCamera(true);
+    assert.equal(client.getState().camOn, true);
+
+    // Reconnect #1 while video track is still live -> camOn stays true & cam transceiver carries track.
+    const ws0 = sockets[0];
+    ws0.onopen();
+    ws0.onclose();
+    retryFn();
+    const ws1 = sockets[1];
+    ws1.onopen();
+    ws1.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+    await new Promise(r => origSetTimeout(r, 15));
+    assert.equal(client.getState().camOn, true);
+    assert.equal(pcs[0].transceivers[2].kindOrTrack, camTrack);
+
+    // Reconnect #2 after video track ended -> camOn MUST reset to false & media_state reports video_muted: true!
+    camTrack.readyState = "ended";
+    ws1.onclose();
+    retryFn();
+    const ws2 = sockets[2];
+    ws2.onopen();
+    ws2.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+    await new Promise(r => origSetTimeout(r, 15));
+    ws2.onmessage({ data: JSON.stringify({ type: "sdp_answer", sdp: "v=0 a" }) });
+    await new Promise(r => origSetTimeout(r, 15));
+
+    assert.equal(client.getState().camOn, false);
+    assert.equal(pcs[1].transceivers[2].kindOrTrack, "video");
+    const lastMedia = ws2.sent.filter(m => m.type === "media_state").at(-1);
+    assert.equal(lastMedia.video_muted, true);
+    client.disconnect(false);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
 });

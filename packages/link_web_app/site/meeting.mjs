@@ -1,25 +1,16 @@
-// Lazy-loaded monoid.link Meeting Phase 1 module (WebRTC, VAD, call stage, transcript drawer).
+// Lazy-loaded monoid.link Meeting Phase 1 module (WebRTC audio/video, screen share, call stage).
 // Zero static imports from early.mjs / boot.mjs / chat.mjs / first.mjs.
-// Main-thread VAD uses AudioContext + AnalyserNode + MediaRecorder (strictly compatible with worker-src 'none').
 
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/;
 const CALL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
-
-export const MAX_TRANSCRIPT_AUDIO_BYTES = 512 * 1024;
-export const MAX_TRANSCRIPT_JSON_BYTES = 700000;
-export const DEFAULT_VAD_SILENCE_MS = 800;
-export const DEFAULT_VAD_MAX_SPEECH_MS = 11000;
-export const DEFAULT_VAD_RMS_THRESHOLD = 0.018;
 
 const WORDS = {
   zh: {
     startCall: "发起通话",
     joinCall: "加入通话",
     callTitle: "发起通话",
-    callDisclosure: "音视频经会议服务器中转、不自动录像；文字聊天仍端到端加密。开启 AI 听会时，开麦发言片段将用于实时字幕与纪要。",
-    aiListenToggle: "同时开启 AI 听会纪要",
+    callDisclosure: "音视频经会议服务器中转、不自动录像；文字聊天仍端到端加密。",
     beginCall: "开始通话",
-    aiListening: "AI 听会中",
     peopleInCall: n => `${n} 人在会`,
     weakNet: "弱网",
     migrating: "正在切换节点",
@@ -31,20 +22,12 @@ const WORDS = {
     cam: "摄像头",
     share: "共享屏幕",
     sharing: "共享中",
-    transcript: "逐字稿",
     collapse: "收起",
     expand: "展开",
     hangup: "挂断",
     leaveOnly: "仅自己离开",
     endForAll: "全员结束通话",
     endAll: "结束通话",
-    drawerTitle: "实时字幕与逐字稿",
-    mobileDrawerTitle: "实时逐字稿",
-    onlyMic: "仅开麦",
-    genMinutes: "生成阶段纪要",
-    noTranscript: "发言后会在这里显示实时逐字稿",
-    noAiHint: "房间里还没有 AI",
-    addAi: "拉入 AI",
     guestExpired: "通话链接已失效，请回原应用重新点击「加入通话」",
     callFailed: "暂时无法建立通话",
     endFailed: "结束通话失败，请稍后重试",
@@ -54,10 +37,8 @@ const WORDS = {
     startCall: "發起通話",
     joinCall: "加入通話",
     callTitle: "發起通話",
-    callDisclosure: "音視訊經會議伺服器中轉、不自動錄影；文字聊天仍端對端加密。開啟 AI 聽會時，開麥發言片段將用於即時字幕與紀要。",
-    aiListenToggle: "同時開啟 AI 聽會紀要",
+    callDisclosure: "音視訊經會議伺服器中轉、不自動錄影；文字聊天仍端對端加密。",
     beginCall: "開始通話",
-    aiListening: "AI 聽會中",
     peopleInCall: n => `${n} 人在會`,
     weakNet: "弱網",
     migrating: "正在切換節點",
@@ -69,20 +50,12 @@ const WORDS = {
     cam: "攝影機",
     share: "共享螢幕",
     sharing: "共享中",
-    transcript: "逐字稿",
     collapse: "收起",
     expand: "展開",
     hangup: "掛斷",
     leaveOnly: "僅自己離開",
     endForAll: "全員結束通話",
     endAll: "結束通話",
-    drawerTitle: "即時字幕與逐字稿",
-    mobileDrawerTitle: "即時逐字稿",
-    onlyMic: "僅開麥",
-    genMinutes: "產生階段紀要",
-    noTranscript: "發言後會在這裡顯示即時逐字稿",
-    noAiHint: "房間裡還沒有 AI",
-    addAi: "拉入 AI",
     guestExpired: "通話連結已失效，請回原應用重新點擊「加入通話」",
     callFailed: "暫時無法建立通話",
     endFailed: "結束通話失敗，請稍後重試",
@@ -92,10 +65,8 @@ const WORDS = {
     startCall: "Start call",
     joinCall: "Join call",
     callTitle: "Start call",
-    callDisclosure: "Audio and video relay through the meeting server without automatic recording. Chat text stays end-to-end encrypted. When AI notes are enabled, open-mic speech clips are used for live captions and minutes.",
-    aiListenToggle: "Enable AI meeting notes",
+    callDisclosure: "Audio and video relay through the meeting server without automatic recording. Chat text stays end-to-end encrypted.",
     beginCall: "Start call",
-    aiListening: "AI listening",
     peopleInCall: n => `${n} in call`,
     weakNet: "Poor network",
     migrating: "Switching relay",
@@ -107,20 +78,12 @@ const WORDS = {
     cam: "Camera",
     share: "Share",
     sharing: "Sharing",
-    transcript: "Transcript",
     collapse: "Collapse",
     expand: "Expand",
     hangup: "Leave",
     leaveOnly: "Leave only",
     endForAll: "End for everyone",
     endAll: "End call",
-    drawerTitle: "Live captions and transcript",
-    mobileDrawerTitle: "Live transcript",
-    onlyMic: "Mic only",
-    genMinutes: "Draft minutes",
-    noTranscript: "Transcript entries appear here when someone speaks",
-    noAiHint: "No AI in this room yet",
-    addAi: "Add AI",
     guestExpired: "This call link expired. Re-open Join call in the app.",
     callFailed: "Unable to connect call",
     endFailed: "Failed to end call. Please retry.",
@@ -130,10 +93,8 @@ const WORDS = {
     startCall: "通話を開始",
     joinCall: "通話に参加",
     callTitle: "通話を開始",
-    callDisclosure: "音声・映像は会議サーバー経由で中継され、自動録画されません。テキストチャットは E2E 暗号化されます。AI 議事録を有効にすると、発言音声の一部が字幕と議事録に利用されます。",
-    aiListenToggle: "AI 議事録を有効にする",
+    callDisclosure: "音声・映像は会議サーバー経由で中継され、自動録画されません。テキストチャットは E2E 暗号化されます。",
     beginCall: "開始する",
-    aiListening: "AI 聴取中",
     peopleInCall: n => `${n} 人参加中`,
     weakNet: "回線不安定",
     migrating: "ノード切替中",
@@ -145,20 +106,12 @@ const WORDS = {
     cam: "カメラ",
     share: "画面共有",
     sharing: "共有中",
-    transcript: "文字起こし",
     collapse: "折りたたむ",
     expand: "展開",
     hangup: "退出",
     leaveOnly: "自分だけ退出",
     endForAll: "全員の通話を終了",
     endAll: "通話を終了",
-    drawerTitle: "リアルタイム字幕と文字起こし",
-    mobileDrawerTitle: "文字起こし",
-    onlyMic: "マイクのみ",
-    genMinutes: "中間議事録を作成",
-    noTranscript: "発言するとここに文字起こしが表示されます",
-    noAiHint: "このルームに AI がいません",
-    addAi: "AI を追加",
     guestExpired: "通話リンクの有効期限が切れました。アプリから再度開いてください。",
     callFailed: "通話に接続できません",
     endFailed: "通話を終了できませんでした",
@@ -168,10 +121,8 @@ const WORDS = {
     startCall: "통화 시작",
     joinCall: "통화 참여",
     callTitle: "통화 시작",
-    callDisclosure: "오디오·비디오는 회의 서버를 통해 중계되며 자동 녹화되지 않습니다. 텍스트 채팅은 종단간 암호화됩니다. AI 회의록을 켜면 마이크가 열린 발언 구간이 실시간 자막과 회의록에 사용됩니다.",
-    aiListenToggle: "AI 회의록 함께 켜기",
+    callDisclosure: "오디오·비디오는 회의 서버를 통해 중계되며 자동 녹화되지 않습니다. 텍스트 채팅은 종단간 암호화됩니다.",
     beginCall: "통화 시작",
-    aiListening: "AI 청취 중",
     peopleInCall: n => `${n}명 참여 중`,
     weakNet: "네트워크 약함",
     migrating: "노드 전환 중",
@@ -183,20 +134,12 @@ const WORDS = {
     cam: "카메라",
     share: "화면 공유",
     sharing: "공유 중",
-    transcript: "자막",
     collapse: "접기",
     expand: "펼치기",
     hangup: "나가기",
     leaveOnly: "나만 나가기",
     endForAll: "모두를 위해 종료",
     endAll: "통화 종료",
-    drawerTitle: "실시간 자막 및 스크립트",
-    mobileDrawerTitle: "실시간 자막",
-    onlyMic: "마이크만",
-    genMinutes: "중간 회의록 생성",
-    noTranscript: "말하면 여기에 실시간 자막이 표시됩니다",
-    noAiHint: "이 방에 AI가 없습니다",
-    addAi: "AI 추가",
     guestExpired: "통화 링크가 만료되었습니다. 앱에서 다시 열어 주세요.",
     callFailed: "통화를 연결할 수 없습니다",
     endFailed: "통화를 종료하지 못했습니다",
@@ -215,7 +158,6 @@ const ICONS = {
   micOff: "M1 1l22 22M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23M12 19v4M8 23h8",
   camOff: "M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10M1 1l22 22",
   share: "M13 3H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3M8 21h8M12 17v4M17 8l5-5m0 0h-5m5 0v5",
-  transcript: "M4 6h16M4 12h12M4 18h8",
   chevronDown: "M6 9l6 6 6-6",
   chevronUp: "M18 15l-6-6-6 6",
   phoneOff: "M3 15c2.2-2.2 5.4-3.5 9-3.5s6.8 1.3 9 3.5l-1.9 2.3a1 1 0 0 1-1.4.1l-2.3-1.8a1 1 0 0 1-.4-.8v-1.6a13 13 0 0 0-6 0v1.6a1 1 0 0 1-.4.8l-2.3 1.8a1 1 0 0 1-1.4-.1L3 15Z",
@@ -250,11 +192,6 @@ export function formatDuration(totalSec) {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-export function formatClock(ms) {
-  const d = new Date(Number(ms) || Date.now());
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-}
-
 export function parseCallHash(hash) {
   const raw = String(hash || "").replace(/^#/, "");
   if (!raw) return null;
@@ -271,44 +208,16 @@ export function parseCallHash(hash) {
   return null;
 }
 
-export function buildMeetingTranscriptBody({ callId, seq, startMs, endMs, speaker = "", words }) {
-  const id = String(callId || "");
-  const cleanWords = String(words || "");
-  const cleanSpeaker = String(speaker || "").slice(0, 64);
-  if (!CALL_ID_RE.test(id)) throw new Error("invalid call_id");
-  if (!Number.isInteger(seq) || seq < 1) throw new Error("invalid seq");
-  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs < startMs) {
-    throw new Error("invalid timestamps");
-  }
-  if (!cleanWords.trim() || CONTROL_CHARS_RE.test(cleanWords) || cleanWords.includes("\r")) {
-    throw new Error("invalid words");
-  }
-  if (CONTROL_CHARS_RE.test(cleanSpeaker)) throw new Error("invalid speaker");
-  return JSON.stringify({
-    text: "",
-    meeting: {
-      kind: "transcript",
-      call_id: id,
-      seq,
-      start_ms: Math.floor(startMs),
-      end_ms: Math.floor(endMs),
-      speaker: cleanSpeaker,
-      words: cleanWords,
-    },
-  });
-}
-
-export function buildMeetingLifecycleBody({ kind, callId, aiTranscribing = false, durationSec = 0, text = "" }) {
-  if (!["started", "ended", "minutes_request"].includes(kind)) throw new Error("invalid kind");
+export function buildMeetingLifecycleBody({ kind, callId, durationSec = 0, text = "" }) {
+  if (!["started", "ended"].includes(kind)) throw new Error("invalid kind");
   if (!CALL_ID_RE.test(String(callId || ""))) throw new Error("invalid call_id");
   const dur = Math.max(0, Math.floor(Number(durationSec) || 0));
   const fallback = text || (
     kind === "started" ? "发起了通话" :
-    kind === "ended" ? (dur >= 60 ? `通话已结束，历时 ${Math.floor(dur / 60)} 分钟` : dur > 0 ? `通话已结束，历时 ${dur} 秒` : "通话已结束") :
-    "请求生成阶段纪要"
+    dur >= 60 ? `通话已结束，历时 ${Math.floor(dur / 60)} 分钟` : dur > 0 ? `通话已结束，历时 ${dur} 秒` : "通话已结束"
   );
   if (fallback.includes("·") || CONTROL_CHARS_RE.test(fallback)) throw new Error("invalid fallback text");
-  const meeting = { kind, call_id: callId, ai_transcribing: !!aiTranscribing };
+  const meeting = { kind, call_id: callId, ai_transcribing: false };
   if (dur > 0 || kind !== "started") meeting.duration_sec = dur;
   return JSON.stringify({ text: fallback, meeting });
 }
@@ -340,22 +249,11 @@ export function parseMeetingEventBody(bodyJson) {
     return {
       kind: m.kind,
       call_id: m.call_id,
-      ai_transcribing: !!m.ai_transcribing,
       duration_sec: Math.max(0, Number(m.duration_sec) || 0),
       text: obj.text,
     };
   }
   return null;
-}
-
-export function pickAudioMimeType(mediaRecorderClass = globalThis.MediaRecorder) {
-  if (!mediaRecorderClass || typeof mediaRecorderClass.isTypeSupported !== "function") return "";
-  for (const type of ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"]) {
-    try {
-      if (mediaRecorderClass.isTypeSupported(type)) return type;
-    } catch {}
-  }
-  return "";
 }
 
 function normalizePopBase(pop) {
@@ -454,134 +352,6 @@ export async function redeemMeetingHandoff(token, fetchImpl = globalThis.fetch) 
     throw err;
   }
   return res.json();
-}
-
-export function computeRms(samples) {
-  if (!samples || !samples.length) return 0;
-  let sum = 0;
-  for (let i = 0; i < samples.length; i++) {
-    const v = samples[i];
-    sum += v * v;
-  }
-  return Math.sqrt(sum / samples.length);
-}
-
-// Main-thread VAD controller (AudioContext + AnalyserNode + MediaRecorder; NO AudioWorklet/Worker).
-// Each recorder instance owns its own `chunks`, `discarded`, and `snapshot` so async stops never leak.
-export function createVadController({
-  analyser,
-  createRecorder,
-  onChunkReady,
-  getSnapshot = () => null,
-  now = () => Date.now(),
-  silenceMs = DEFAULT_VAD_SILENCE_MS,
-  maxSpeechMs = DEFAULT_VAD_MAX_SPEECH_MS,
-  rmsThreshold = DEFAULT_VAD_RMS_THRESHOLD,
-  maxBytes = MAX_TRANSCRIPT_AUDIO_BYTES,
-}) {
-  let enabled = false;
-  let muted = false;
-  let speaking = false;
-  let speechStartMs = 0;
-  let lastVoiceMs = 0;
-  let active = null; // { rec, chunks, discarded, startTs, snapshot }
-  const buf = analyser ? new Float32Array(analyser.fftSize || 512) : new Float32Array(0);
-
-  function stopRecorder(discard = false) {
-    if (!active) return;
-    const entry = active;
-    active = null;
-    if (discard) entry.discarded = true;
-    try {
-      if (entry.rec.state !== "inactive") entry.rec.stop();
-    } catch {}
-  }
-
-  function startRecorder(ts) {
-    if (active || typeof createRecorder !== "function") return;
-    const rec = createRecorder();
-    if (!rec) return;
-    const entry = {
-      rec,
-      chunks: [],
-      discarded: false,
-      startTs: ts,
-      snapshot: getSnapshot(),
-    };
-    active = entry;
-    rec.ondataavailable = e => {
-      if (!entry.discarded && e?.data && e.data.size > 0) entry.chunks.push(e.data);
-    };
-    rec.onstop = () => {
-      const captured = entry.chunks;
-      entry.chunks = [];
-      if (entry.discarded || !captured.length || typeof onChunkReady !== "function") return;
-      const mime = rec.mimeType || "audio/webm";
-      const totalSize = captured.reduce((n, c) => n + (c.size || 0), 0);
-      if (totalSize === 0 || totalSize > maxBytes) return;
-      const blob = typeof Blob === "function" ? new Blob(captured, { type: mime }) : { size: totalSize, type: mime, parts: captured };
-      onChunkReady({ blob, mime, startMs: entry.startTs, endMs: now(), snapshot: entry.snapshot });
-    };
-    try { rec.start(); } catch { active = null; }
-  }
-
-  function sample(rmsOverride) {
-    if (!enabled || muted) {
-      if (speaking) {
-        speaking = false;
-        stopRecorder(true);
-      }
-      return { speaking: false, rms: 0 };
-    }
-    let rms = 0;
-    if (typeof rmsOverride === "number") {
-      rms = rmsOverride;
-    } else if (analyser && typeof analyser.getFloatTimeDomainData === "function") {
-      analyser.getFloatTimeDomainData(buf);
-      rms = computeRms(buf);
-    }
-    const ts = now();
-    if (rms >= rmsThreshold) {
-      lastVoiceMs = ts;
-      if (!speaking) {
-        speaking = true;
-        speechStartMs = ts;
-        startRecorder(ts);
-      } else if (ts - speechStartMs >= maxSpeechMs) {
-        stopRecorder(false);
-        speechStartMs = ts;
-        startRecorder(ts);
-      }
-    } else if (speaking && ts - lastVoiceMs >= silenceMs) {
-      speaking = false;
-      stopRecorder(false);
-    }
-    return { speaking, rms };
-  }
-
-  return {
-    setEnabled(next) {
-      enabled = !!next;
-      if (!enabled) {
-        speaking = false;
-        stopRecorder(true);
-      }
-    },
-    setMuted(next) {
-      muted = !!next;
-      if (muted) {
-        speaking = false;
-        stopRecorder(true);
-      }
-    },
-    sample,
-    stop() {
-      enabled = false;
-      speaking = false;
-      stopRecorder(true);
-    },
-    isSpeaking: () => speaking,
-  };
 }
 
 function stableAvatarIdx(key) {
@@ -706,7 +476,6 @@ export function createMeetingClient({
       slots,
       pop: active?.pop || null,
       callId: session?.call_id || "",
-      aiTranscribing: !!session?.ai_transcribing,
       ...extra,
     });
   }
@@ -828,14 +597,29 @@ export function createMeetingClient({
     }
   }
 
+  function firstLiveTrack(tracks) {
+    if (!Array.isArray(tracks)) return null;
+    return tracks.find(t => t && t.readyState !== "ended") || null;
+  }
+
   async function buildOfferAndSend(conn) {
     if (typeof RTCPeerConnectionImpl !== "function") return;
     const { audioPrefs, videoPrefs } = pickCodecCaps(RTCRtpSenderImpl);
     const pc = new RTCPeerConnectionImpl({ bundlePolicy: "max-bundle", iceServers: [] });
     conn.pc = pc;
-    const audioTrack = localStream?.getAudioTracks?.()[0] || null;
-    const camTrack = localStream?.getVideoTracks?.()[0] || null;
-    const scrTrack = screenStream?.getVideoTracks?.()[0] || null;
+    const audioTrack = firstLiveTrack(localStream?.getAudioTracks?.());
+    const rawCamTrack = firstLiveTrack(localStream?.getVideoTracks?.());
+    let camTrack = null;
+    if (camOn) {
+      if (rawCamTrack) {
+        rawCamTrack.enabled = true;
+        camTrack = rawCamTrack;
+      } else {
+        // Reconcile camera state on reconnect when no live video track remains.
+        camOn = false;
+      }
+    }
+    const scrTrack = firstLiveTrack(screenStream?.getVideoTracks?.());
     const cameraEncodings = [{ maxBitrate: 1200000 }];
     const screenEncodings = [{ maxBitrate: 2500000 }];
 
@@ -853,6 +637,9 @@ export function createMeetingClient({
     conn.audioSender = tAudio?.sender || null;
     conn.screenSender = tScreen?.sender || null;
     conn.camSender = tCam?.sender || null;
+    if (camTrack && conn.camSender && "track" in conn.camSender && conn.camSender.track !== camTrack) {
+      try { conn.camSender.replaceTrack?.(camTrack)?.catch?.(() => {}); } catch {}
+    }
     for (let i = 0; i < slotsCount - 1; i++) {
       pc.addTransceiver("video", { direction: "recvonly" });
     }
@@ -1293,7 +1080,7 @@ export function createMeetingClient({
 
   async function setCamera(on, getUserMediaFn = globalThis.navigator?.mediaDevices?.getUserMedia?.bind(globalThis.navigator.mediaDevices)) {
     camOn = !!on;
-    if (camOn && !localStream?.getVideoTracks?.().length && typeof getUserMediaFn === "function") {
+    if (camOn && !firstLiveTrack(localStream?.getVideoTracks?.()) && typeof getUserMediaFn === "function") {
       try {
         const vs = await getUserMediaFn({ video: true, audio: false });
         const vt = vs.getVideoTracks?.()[0];
@@ -1412,8 +1199,6 @@ export function mountMeeting({
   lang = "zh",
   getRoom = () => null,
   getMyRootId = () => "",
-  hasAiInRoom = () => false,
-  openAiPicker = () => {},
   sendMeetingEvent = () => {},
   meetingRequest = () => Promise.reject(new Error("unavailable")),
   avatarUrl = idx => assets["avatar" + (idx % 12)] || "",
@@ -1436,11 +1221,6 @@ export function mountMeeting({
   let noticeTimer = null;
   let stage = null;
   let timerEl = null;
-  let transcriptListEl = null;
-  let liveCaptionEl = null;
-  let drawerFootEl = null;
-  let aiHintEl = null;
-  let renderedTranscriptCount = 0;
   let timerHandle = null;
 
   let activeRoomId = "";
@@ -1461,11 +1241,7 @@ export function mountMeeting({
   let callId = "";
   let callStartMs = 0;
   let sessionGen = 0;
-  let micGen = 0;
-  let aiTranscribing = false;
-  let wantAiOnEntry = true;
   let collapsed = false;
-  let drawerOpen = false;
   let micOn = true;
   let camOn = false;
   let screenOn = false;
@@ -1475,13 +1251,7 @@ export function mountMeeting({
   let connectionLost = false;
   let audioBlocked = false;
   let guestError = "";
-  let transcriptSeq = 0;
-  let transcript = [];
-  let liveCaption = "";
   let client = null;
-  let vad = null;
-  let vadInterval = null;
-  let audioCtx = null;
   let screenStream = null;
   let remoteAudioEls = [];
   let remoteVideoByPid = new Map();
@@ -1601,14 +1371,6 @@ export function mountMeeting({
   function stopMediaAndTimer() {
     clearInterval(timerHandle);
     timerHandle = null;
-    clearInterval(vadInterval);
-    vadInterval = null;
-    vad?.stop();
-    vad = null;
-    if (audioCtx) {
-      try { audioCtx.close(); } catch {}
-      audioCtx = null;
-    }
     client?.disconnect(false);
     client = null;
     screenStream = null;
@@ -1632,75 +1394,6 @@ export function mountMeeting({
     }
   }
 
-  function makeTranscriptRow(item) {
-    const row = el("div", "ml-tr-item");
-    const img = el("img");
-    img.src = avatarUrl(item.avatarIdx || 0);
-    img.alt = item.speaker || "";
-    const b = el("div", "ml-tr-body");
-    const metaRow = el("div", "ml-tr-meta");
-    metaRow.append(el("strong", "", item.speaker || "Member"), el("span", "", formatClock(item.startMs || item.sentAtMs)));
-    b.append(metaRow, el("div", "ml-tr-words", item.words));
-    row.append(img, b);
-    return row;
-  }
-
-  function appendNewTranscriptIncremental() {
-    if (!transcriptListEl) return;
-    if (renderedTranscriptCount === 0 && transcript.length > 0) {
-      transcriptListEl.replaceChildren();
-    }
-    while (renderedTranscriptCount < transcript.length) {
-      transcriptListEl.append(makeTranscriptRow(transcript[renderedTranscriptCount++]));
-    }
-    if (transcriptListEl.scrollHeight > transcriptListEl.clientHeight) {
-      transcriptListEl.scrollTop = transcriptListEl.scrollHeight;
-    }
-    if (liveCaptionEl && liveCaption) {
-      liveCaptionEl.textContent = liveCaption;
-      liveCaptionEl.hidden = false;
-    }
-  }
-
-  async function blobToBase64(blob) {
-    const buf = new Uint8Array(await blob.arrayBuffer());
-    let bin = "";
-    for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
-    return btoa(bin);
-  }
-
-  async function handleVadChunk({ blob, mime, startMs, endMs, snapshot }) {
-    if (!snapshot) return;
-    if (!inCall || guestMode || !aiTranscribing || !micOn) return;
-    if (snapshot.sessionGen !== sessionGen || snapshot.micGen !== micGen) return;
-    if (snapshot.channelId !== activeRoomId || snapshot.callId !== callId) return;
-    if (!blob || blob.size === 0 || blob.size > MAX_TRANSCRIPT_AUDIO_BYTES) return;
-    try {
-      const b64 = await blobToBase64(blob);
-      const format = mime.includes("mp4") ? "mp4" : mime.includes("ogg") ? "ogg" : "webm";
-      const payload = JSON.stringify({ audio_b64: b64, format });
-      if (payload.length > MAX_TRANSCRIPT_JSON_BYTES) return;
-      const res = await meetingRequest(snapshot.channelId, "transcribe", payload);
-      // Re-verify immutable snapshot after await before publishing transcript.
-      if (!inCall || snapshot.sessionGen !== sessionGen || snapshot.micGen !== micGen) return;
-      if (snapshot.channelId !== activeRoomId || snapshot.callId !== callId) return;
-      if (!res?.ok) return;
-      const data = JSON.parse(res.body || "{}");
-      const words = String(data.text || "").trim();
-      if (!words) return;
-      const seq = ++transcriptSeq;
-      const bodyJson = buildMeetingTranscriptBody({
-        callId: snapshot.callId,
-        seq,
-        startMs,
-        endMs,
-        speaker: myName(),
-        words,
-      });
-      sendMeetingEvent(snapshot.channelId, makeClientTag(), bodyJson);
-    } catch {}
-  }
-
   async function startLocalAudio(gen, wantVideo = false) {
     if (!navigator.mediaDevices?.getUserMedia) return null;
     try {
@@ -1711,27 +1404,6 @@ export function mountMeeting({
       }
       for (const t of stream.getAudioTracks?.() || []) t.enabled = micOn;
       await client?.setLocalStream(stream);
-      if (!guestMode && typeof AudioContext === "function") {
-        audioCtx = new AudioContext();
-        const src = audioCtx.createMediaStreamSource(stream);
-        const analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 512;
-        src.connect(analyser);
-        const mime = pickAudioMimeType();
-        vad = createVadController({
-          analyser,
-          getSnapshot: () => ({ channelId: activeRoomId, callId, sessionGen, micGen }),
-          createRecorder: () => {
-            if (typeof MediaRecorder !== "function") return null;
-            const audioOnly = new MediaStream(stream.getAudioTracks());
-            return mime ? new MediaRecorder(audioOnly, { mimeType: mime }) : new MediaRecorder(audioOnly);
-          },
-          onChunkReady: handleVadChunk,
-        });
-        vad.setEnabled(aiTranscribing);
-        vad.setMuted(!micOn);
-        vadInterval = setInterval(() => vad?.sample(), 100);
-      }
       return stream;
     } catch {
       return null;
@@ -1813,34 +1485,13 @@ export function mountMeeting({
     return tile;
   }
 
-  function syncAiPresence() {
-    if (!inCall || !drawerOpen || !drawerFootEl) return;
-    const show = !guestMode && aiTranscribing && !hasAiInRoom();
-    if (show && !aiHintEl) {
-      aiHintEl = el("div", "ml-ai-hint");
-      const addBtn = el("button", "ml-link-btn", w.addAi);
-      addBtn.type = "button";
-      addBtn.onclick = () => openAiPicker();
-      aiHintEl.append(el("span", "", w.noAiHint), addBtn);
-      drawerFootEl.prepend(aiHintEl);
-    } else if (!show && aiHintEl) {
-      aiHintEl.remove();
-      aiHintEl = null;
-    }
-  }
-
   function renderStage() {
     if (!inCall) {
       closeHangMenu();
       stage?.remove();
       stage = null;
       timerEl = null;
-      transcriptListEl = null;
-      liveCaptionEl = null;
-      drawerFootEl = null;
-      aiHintEl = null;
       hangTriggerEl = null;
-      renderedTranscriptCount = 0;
       clearVideoCache();
       return;
     }
@@ -1853,12 +1504,7 @@ export function mountMeeting({
     const isMob = mobile.matches;
     stage.className = "ml-stage" + (collapsed ? " is-collapsed" : isMob ? " is-fullscreen" : "");
     stage.replaceChildren();
-    transcriptListEl = null;
-    liveCaptionEl = null;
-    drawerFootEl = null;
-    aiHintEl = null;
     hangTriggerEl = null;
-    renderedTranscriptCount = 0;
     const usedVideoKeys = new Set();
     const elapsed = formatDuration((Date.now() - callStartMs) / 1000);
     const activePeople = participants.length ? participants : [{ pid: "me", id: "me", name: myName() || "Me", avatarIdx: 0, audio_muted: !micOn, muted: !micOn }];
@@ -1875,7 +1521,7 @@ export function mountMeeting({
       face.alt = firstPerson.name;
       timerEl = el("span", "ml-timer", elapsed);
       left.append(timerEl, face, el("span", "ml-collapsed-name", activePeople[0].name));
-      if (aiTranscribing) left.append(el("span", "ml-ai-pill", w.aiListening));
+      if (migrating) left.append(el("span", "ml-status-pill", w.migrating));
       const right = el("div", "ml-collapsed-right");
       const micBtn = el("button", "ml-ctrl" + (micOn ? "" : " is-muted"));
       micBtn.type = "button";
@@ -1905,8 +1551,7 @@ export function mountMeeting({
     }
     timerEl = el("span", "ml-timer", elapsed);
     mLeft.append(timerEl);
-    if (aiTranscribing) mLeft.append(el("span", "ml-ai-pill", w.aiListening));
-    if (migrating) mLeft.append(el("span", "ml-ai-pill", w.migrating));
+    if (migrating) mLeft.append(el("span", "ml-status-pill", w.migrating));
     if (weakNet) mLeft.append(el("span", "ml-weak-pill", w.weakNet));
     const mRight = el("div", "ml-meta-right");
     mRight.append(el("span", "ml-count", w.peopleInCall(activePeople.length)));
@@ -1971,12 +1616,6 @@ export function mountMeeting({
       main.append(grid);
     }
 
-    if (isMob) {
-      liveCaptionEl = el("div", "ml-mobile-caption", liveCaption);
-      liveCaptionEl.hidden = !liveCaption;
-      main.append(liveCaptionEl);
-    }
-
     const controls = el("div", "ml-controls");
     const addCtrl = (label, iconName, cls, onClick) => {
       const b = el("button", "ml-ctrl" + (cls ? " " + cls : ""));
@@ -1998,10 +1637,6 @@ export function mountMeeting({
       const s = await client?.toggleScreenShare().catch(() => null);
       screenOn = !!s;
       screenStream = s || null;
-      renderStage();
-    });
-    addCtrl(w.transcript, "transcript", drawerOpen ? "is-on" : "", () => {
-      drawerOpen = !drawerOpen;
       renderStage();
     });
     if (!isMob && !guestMode) {
@@ -2065,52 +1700,8 @@ export function mountMeeting({
     }
     main.append(controls);
     body.append(main);
-
-    if (drawerOpen) {
-      const drawer = el("aside", "ml-drawer");
-      if (isMob) drawer.append(el("div", "ml-sheet-grabber"));
-      const dHead = el("div", "ml-drawer-head");
-      dHead.append(el("span", "", isMob ? w.mobileDrawerTitle : w.drawerTitle));
-      if (!isMob) dHead.append(el("span", "ml-drawer-sub", w.onlyMic));
-      drawer.append(dHead);
-
-      transcriptListEl = el("div", "ml-transcript-list");
-      if (!transcript.length) {
-        transcriptListEl.append(el("div", "ml-tr-empty", w.noTranscript));
-      }
-      drawer.append(transcriptListEl);
-
-      if (!isMob) {
-        liveCaptionEl = el("div", "ml-live-strip", liveCaption);
-        liveCaptionEl.hidden = !liveCaption;
-        drawer.append(liveCaptionEl);
-      }
-
-      drawerFootEl = el("div", "ml-drawer-foot");
-      if (!guestMode) {
-        const minBtn = el("button", "ml-primary-pill", w.genMinutes);
-        minBtn.type = "button";
-        minBtn.onclick = () => {
-          const bodyJson = buildMeetingLifecycleBody({
-            kind: "minutes_request",
-            callId,
-            aiTranscribing,
-            durationSec: (Date.now() - callStartMs) / 1000,
-          });
-          sendMeetingEvent(activeRoomId, makeClientTag(), bodyJson);
-        };
-        drawerFootEl.append(minBtn);
-      }
-      syncAiPresence();
-      drawer.append(drawerFootEl);
-      body.append(drawer);
-    }
-
     stage.append(body);
     clearVideoCache(usedVideoKeys);
-    if (drawerOpen && transcript.length) {
-      appendNewTranscriptIncremental();
-    }
     for (const key of usedVideoKeys) {
       const v = videoElCache.get(key);
       if (v?.srcObject && v.paused) v.play?.().catch?.(() => {});
@@ -2119,9 +1710,7 @@ export function mountMeeting({
 
   function toggleMic() {
     micOn = !micOn;
-    if (!micOn) micGen++;
     client?.setMic(micOn);
-    vad?.setMuted(!micOn);
     renderStage();
   }
 
@@ -2134,7 +1723,6 @@ export function mountMeeting({
           const startedBody = buildMeetingLifecycleBody({
             kind: "started",
             callId,
-            aiTranscribing,
           });
           sendMeetingEvent(roomId, makeClientTag(), startedBody);
         }
@@ -2209,7 +1797,6 @@ export function mountMeeting({
       refreshTicket: guestMode ? null : async () => {
         const r2 = await meetingRequest(roomId, "join", JSON.stringify({
           display_name: myName() || "Member",
-          ai_transcribing: aiTranscribing,
         }));
         if (!r2?.ok) throw new Error("refresh_failed");
         return JSON.parse(r2.body || "{}");
@@ -2217,7 +1804,7 @@ export function mountMeeting({
     });
   }
 
-  async function beginCall(roomId, wantAi) {
+  async function beginCall(roomId) {
     closePopover();
     const myGen = ++sessionGen;
     stopMediaAndTimer();
@@ -2231,7 +1818,6 @@ export function mountMeeting({
     try {
       const res = await meetingRequest(roomId, "join", JSON.stringify({
         display_name: myName() || "Member",
-        ai_transcribing: !!wantAi,
       }));
       if (myGen !== sessionGen) return;
       if (!res?.ok) {
@@ -2242,19 +1828,13 @@ export function mountMeeting({
       myParticipantId = String(session.participant_id || "");
       callId = session.call_id || `call-${Date.now()}`;
       callStartMs = session.started_at_ms || Date.now();
-      // Server response is the source of truth for ai_transcribing and moderation rights.
-      aiTranscribing = !!session.ai_transcribing;
       const myRoot = getMyRootId();
       const room = getRoom();
       canModerate = session.can_moderate === true ||
         (!!myRoot && session.host_root_id === myRoot) ||
         (!session.host_root_id && !!room?.madeByMe);
       collapsed = false;
-      drawerOpen = mobile.matches;
-      transcript = [];
-      transcriptSeq = 0;
-      liveCaption = "";
-      roomMeetings.set(roomId, { call_id: callId, started_at_ms: callStartMs, ai_transcribing: aiTranscribing });
+      roomMeetings.set(roomId, { call_id: callId, started_at_ms: callStartMs });
       setInCall(true);
 
       client = wireClientCallbacks(myGen, roomId, !wasAlreadyActive);
@@ -2289,11 +1869,7 @@ export function mountMeeting({
       myParticipantId = String(session.participant_id || "");
       callId = session.call_id || `call-${Date.now()}`;
       callStartMs = Date.now();
-      aiTranscribing = !!session.ai_transcribing;
       collapsed = false;
-      drawerOpen = mobile.matches;
-      transcript = [];
-      liveCaption = "";
       setInCall(true);
       client = wireClientCallbacks(myGen, "", false);
       renderStage();
@@ -2316,7 +1892,6 @@ export function mountMeeting({
     const dur = Math.max(0, Math.floor((Date.now() - callStartMs) / 1000));
     const wasGuest = guestMode;
     const wasModerator = canModerate;
-    const wasAi = aiTranscribing;
 
     if (endForAll && !wasGuest && wasModerator && rid && cid) {
       try {
@@ -2329,7 +1904,6 @@ export function mountMeeting({
         const endedBody = buildMeetingLifecycleBody({
           kind: "ended",
           callId: cid,
-          aiTranscribing: wasAi,
           durationSec: dur,
         });
         sendMeetingEvent(rid, makeClientTag(), endedBody);
@@ -2340,7 +1914,6 @@ export function mountMeeting({
     }
 
     sessionGen++;
-    micGen++;
     stopMediaAndTimer();
     activeRoomId = "";
     callId = "";
@@ -2361,7 +1934,7 @@ export function mountMeeting({
     const r = getRoom();
     if (!r?.id || inCall) return;
     if (roomMeetings.get(r.id)) {
-      beginCall(r.id, !!roomMeetings.get(r.id).ai_transcribing);
+      beginCall(r.id);
       return;
     }
     popover = el("div", "ml-popover");
@@ -2369,21 +1942,9 @@ export function mountMeeting({
     popover.setAttribute("aria-label", w.callTitle);
     popover.append(el("h3", "ml-popover-title", w.callTitle));
     popover.append(el("p", "ml-popover-desc", w.callDisclosure));
-    const toggleRow = el("div", "ml-toggle-row");
-    toggleRow.append(el("span", "", w.aiListenToggle));
-    const sw = el("button", "ml-switch");
-    sw.type = "button";
-    sw.setAttribute("role", "switch");
-    sw.setAttribute("aria-checked", String(wantAiOnEntry));
-    sw.onclick = () => {
-      wantAiOnEntry = !wantAiOnEntry;
-      sw.setAttribute("aria-checked", String(wantAiOnEntry));
-    };
-    toggleRow.append(sw);
-    popover.append(toggleRow);
     const go = el("button", "ml-primary-pill", w.beginCall);
     go.type = "button";
-    go.onclick = () => beginCall(r.id, wantAiOnEntry);
+    go.onclick = () => beginCall(r.id);
     popover.append(go);
     root.append(popover);
   }
@@ -2399,47 +1960,24 @@ export function mountMeeting({
     },
     clearMeetings() {
       roomMeetings.clear();
-      transcript.length = 0;
-      renderedTranscriptCount = 0;
-      liveCaption = "";
-      if (transcriptListEl) transcriptListEl.replaceChildren();
-      if (liveCaptionEl) { liveCaptionEl.textContent = ""; liveCaptionEl.hidden = true; }
     },
-    receiveMeetingEvent(channelId, seq, senderId, speaker, fromMe, sentAtMs, bodyJson) {
+    receiveMeetingEvent(channelId, _seq, _senderId, _speaker, _fromMe, sentAtMs, bodyJson) {
       const ev = parseMeetingEventBody(bodyJson);
       if (!ev) return;
-      if (ev.kind === "transcript") {
-        // Strictly validate (channel_id, call_id) BEFORE inserting into transcript.
-        if (!inCall || !activeRoomId || !callId) return;
-        if (channelId !== activeRoomId || ev.call_id !== callId) return;
-        const resolvedSpeaker = ev.speaker || speaker || "Member";
-        const avatarIdx = avatarIdxFor({ fromMe: !!fromMe, senderId, speaker: resolvedSpeaker });
-        transcript.push({
-          seq,
-          senderId,
-          speaker: resolvedSpeaker,
-          words: ev.words,
-          startMs: ev.start_ms || sentAtMs,
-          sentAtMs,
-          avatarIdx,
-        });
-        liveCaption = `${ev.speaker || speaker || "Member"}: ${ev.words}`;
-        if (transcriptListEl) appendNewTranscriptIncremental();
-        else if (liveCaptionEl) { liveCaptionEl.textContent = liveCaption; liveCaptionEl.hidden = false; }
-      } else if (ev.kind === "started") {
-        roomMeetings.set(channelId, { call_id: ev.call_id, started_at_ms: sentAtMs, ai_transcribing: ev.ai_transcribing });
+      if (ev.kind === "started") {
+        roomMeetings.set(channelId, { call_id: ev.call_id, started_at_ms: sentAtMs });
       } else if (ev.kind === "ended") {
         roomMeetings.delete(channelId);
         if (inCall && channelId === activeRoomId && (!ev.call_id || ev.call_id === callId)) {
           leaveCall(false);
         }
       }
+      // Silently ignore external/historical `transcript` and `minutes_request` events.
     },
-    syncAiPresence,
     openEntryPopover,
     redeemAndJoin,
-    joinRoomCall: roomId => beginCall(roomId, wantAiOnEntry),
+    joinRoomCall: roomId => beginCall(roomId),
     leaveCall,
-    getState: () => ({ inCall, collapsed, drawerOpen, micOn, camOn, screenOn, aiTranscribing, transcriptCount: transcript.length, activeRoomId, callId }),
+    getState: () => ({ inCall, collapsed, micOn, camOn, screenOn, activeRoomId, callId }),
   };
 }

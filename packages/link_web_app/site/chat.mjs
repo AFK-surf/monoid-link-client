@@ -576,8 +576,6 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
           return r?.id ? { id: r.id, writable: writable(r), madeByMe: !!r.channel?.made_by_me } : null;
         },
         getMyRootId: () => state.me?.root_id || "",
-        hasAiInRoom: () => roomAIs(state.current, w).members.size > 0,
-        openAiPicker: () => openAiSheet(),
         myName: () => state.name || "",
         initialMeetings: meetingRooms,
         onInCallChange: active => {
@@ -2401,7 +2399,6 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         }
         if (ended(r) || !writable(r)) forgetAI(r);
         if (state.enter?.selected && x.channel_id === state.from.channel_id) joined(r);
-        if (r === state.current) meetingUI?.syncAiPresence?.();
         break;
       }
       case "RoomTask": get(x).task = y; break;
@@ -2520,7 +2517,6 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         if (x.state === "Connected") admit(r, x);
         if (!x.owner_is_me || x.is_app_link || x.visible === false || x.state !== "WaitingRedeem") forgetAI(r, x.link_id);
         putLink(r, x);
-        if (r === state.current) meetingUI?.syncAiPresence?.();
         break;
       }
       case "LinkAdmitted": {
@@ -2531,7 +2527,6 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
           admit(r, l, true);
         }
         forgetAI(r, y);
-        if (r === state.current) meetingUI?.syncAiPresence?.();
         break;
       }
       case "LinkDisconnected": {
@@ -2539,7 +2534,6 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         if (r === state.current) stopSignal(y);
         if (r.links.delete(y)) r.ais = null;
         forgetAI(r, y);
-        if (r === state.current) meetingUI?.syncAiPresence?.();
         break;
       }
       case "AiIn": {
