@@ -194,6 +194,7 @@ const ICONS = {
   chevronDown: "M6 9l6 6 6-6",
   chevronUp: "M18 15l-6-6-6 6",
   phoneOff: "M3 15c2.2-2.2 5.4-3.5 9-3.5s6.8 1.3 9 3.5l-1.9 2.3a1 1 0 0 1-1.4.1l-2.3-1.8a1 1 0 0 1-.4-.8v-1.6a13 13 0 0 0-6 0v1.6a1 1 0 0 1-.4.8l-2.3 1.8a1 1 0 0 1-1.4-.1L3 15Z",
+  stopCircle: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20ZM9 9h6v6H9Z",
   wave: "M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4",
 };
 
@@ -1544,6 +1545,7 @@ export function mountMeeting({
       const b = el("button", "ml-ctrl" + (cls ? " " + cls : ""));
       b.type = "button";
       b.setAttribute("aria-label", label);
+      b.title = label;
       b.append(svgIcon(iconName), el("span", "", label));
       b.onclick = onClick;
       controls.append(b);
@@ -1570,7 +1572,7 @@ export function mountMeeting({
     }
     addCtrl(w.hangup, "phoneOff", "is-danger", () => leaveCall(false));
     if (!guestMode && canModerate) {
-      addCtrl(w.endAll, "phoneOff", "is-muted", () => leaveCall(true));
+      addCtrl(w.endAll, "stopCircle", "is-muted", () => leaveCall(true));
     }
     main.append(controls);
     body.append(main);
