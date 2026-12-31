@@ -1550,6 +1550,7 @@ fn emit_unsent_messages(r : WebRuntime) -> Unit {
   let out : Array[link_ui::UnsentMessage] = []
   for one in r.page.selves {
     for u in one.state.unsent {
+      if is_meeting_req_id(u.req_id) { continue }
       out.push(link_ui::UnsentMessage::{
         channel_id: u.channel_id,
         req_id: u.req_id,
@@ -5433,6 +5434,19 @@ fn post_sealed_unsent(
         }
         None => ()
       }
+      let is_mtg = is_meeting_req_id(req_id)
+      let mev_opt = if is_mtg {
+        match link_core::parse_meeting_message(body_json) {
+          Ok(m) => Some(m)
+          Err(_) => None
+        }
+      } else {
+        None
+      }
+      let is_tr = match mev_opt {
+        Some(m) => m.kind == link_core::MeetingKind::Transcript
+        None => false
+      }
       let sm = StoredMsg::{
         channel_id: cid,
         seq: eff_seq,
@@ -5441,7 +5455,7 @@ fn post_sealed_unsent(
         sender_id: r.state.device_id,
         sender_name: r.state.display_name,
         from_me: true,
-        speaker_role: "my_human",
+        speaker_role: if is_mtg { "system" } else { "my_human" },
         owner_known: true,
         owner_name: r.state.display_name,
         agent_label: "",
@@ -5457,10 +5471,33 @@ fn post_sealed_unsent(
         say_message_at(r, req_id, cid, seq)
         r.state.remove_unsent(cid, req_id)
       }
-      r.state.upsert_msg(sm)
+      if !is_tr {
+        r.state.upsert_msg(sm)
+      }
       save_state(r)
       if current { emit_unsent_messages(r) }
-      emit_stored_msg(r, sm)
+      if !is_tr {
+        emit_stored_msg(r, sm)
+      }
+      if is_mtg {
+        match mev_opt {
+          Some(mev) => {
+            match mev.kind {
+              link_core::MeetingKind::Started => {
+                (r.emit)(link_ui::Ev::ChannelMeeting(cid, Some(link_ui::ActiveMeeting::{
+                  call_id: mev.call_id,
+                  started_at_ms: sealed_at_ms,
+                  ai_transcribing: mev.ai_transcribing,
+                })))
+              }
+              link_core::MeetingKind::Ended => (r.emit)(link_ui::Ev::ChannelMeeting(cid, None))
+              _ => ()
+            }
+            (r.emit)(link_ui::Ev::MeetingEvent(cid, eff_seq, r.state.device_id, r.state.display_name, true, sealed_at_ms, body_json))
+          }
+          None => ()
+        }
+      }
       if current { (r.emit)(link_ui::Ev::MessageSendResult(req_id, cid, true, false, link_ui::Notice::Nothing)) }
       if need_catchup {
         sync_channel(r, cid, fn(_ok : Bool) { () })
@@ -5974,7 +6011,7 @@ fn seal_and_post_unsent(
   } else {
     zeros(32)
   }
-  let body_json = link_core::encode_structured_message(my_words(r, text))
+  let body_json = if is_meeting_req_id(req_id) { text } else { link_core::encode_structured_message(my_words(r, text)) }
   let next_sender_seq = ch.sender_seq + 1L
   let inner = link_core::EnvelopeInner::{
     proto_v: link_core::proto_version,
@@ -6692,8 +6729,41 @@ fn handle_cmd(page : WebPage, cmd : link_ui::Cmd) -> Unit {
     }
     link_ui::Cmd::SendMeetingEvent(cid, cmid, body_json) => do_send_meeting_event(r, cid, cmid, body_json)
     link_ui::Cmd::MeetingRequest(req_id, cid, op, payload_json) => do_meeting_request(r, req_id, cid, op, payload_json)
+    link_ui::Cmd::OpenMeetingInBrowser(cid) => do_open_meeting_in_browser(r, cid)
     _ => ()
   }
+}
+
+fn is_meeting_req_id(req_id : String) -> Bool {
+  req_id.starts_with("mtg:")
+}
+
+fn valid_handoff_token_web(tok : String) -> Bool {
+  if tok.length() == 0 || tok.length() > 512 { return false }
+  !tok.contains(" ") && !tok.contains("\n") && !tok.contains("\r") && !tok.contains("\t") && !tok.contains("#") && !tok.contains("?") && !tok.contains("&")
+}
+
+fn do_open_meeting_in_browser(r : WebRuntime, cid : String) -> Unit {
+  if !valid_meeting_path_id(cid) {
+    (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("无法加入通话")))
+    return ()
+  }
+  let gen = r.state_gen
+  let path = "/api/v1/channels/" + cid + "/meeting/handoff"
+  api_request(r, "POST", path, "{}", true, true, fn(st : Int, resp : String) -> Unit {
+    if gen != r.state_gen { return () }
+    if !parse_http_status_ok(st) {
+      (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("无法打开浏览器通话，请稍后重试")))
+      return ()
+    }
+    let j = json::parse(resp).unwrap_or(json::Json::null())
+    let tok = j.get_str("handoff_token").unwrap_or("")
+    if !valid_handoff_token_web(tok) {
+      (r.emit)(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("通话链接无效，请稍后重试")))
+      return ()
+    }
+    (r.emit)(link_ui::Ev::OpenUrl("https://monoid.link/#call=" + tok))
+  })
 }
 
 fn valid_meeting_path_id(cid : String) -> Bool {
@@ -6716,7 +6786,7 @@ fn emit_channel_meeting_from_info(r : WebRuntime, cid : String, info : json::Jso
   match info.get("active_meeting") {
     Some(m) if m.as_obj() is Some(_) => (r.emit)(link_ui::Ev::ChannelMeeting(cid, parse_active_meeting_obj(m)))
     Some(_) => (r.emit)(link_ui::Ev::ChannelMeeting(cid, None))
-    None => ()
+    None => (r.emit)(link_ui::Ev::ChannelMeeting(cid, None))
   }
 }
 
@@ -6754,12 +6824,7 @@ fn do_meeting_request(r : WebRuntime, req_id : Int, cid : String, op : String, p
             None => ()
           }
         }
-        "end" => {
-          let req_j = json::parse(body).unwrap_or(json::Json::null())
-          if req_j.get_bool("end_for_all").unwrap_or(false) {
-            (r.emit)(link_ui::Ev::ChannelMeeting(cid, None))
-          }
-        }
+        "end" => (r.emit)(link_ui::Ev::ChannelMeeting(cid, None))
         _ => ()
       }
     }
@@ -6771,145 +6836,30 @@ fn do_send_meeting_event(r : WebRuntime, cid : String, cmid : String, body_json 
   let fail = fn() -> Unit {
     (r.emit)(link_ui::Ev::MessageSendResult(cmid, cid, false, false, link_ui::Notice::Failed(link_ui::Why::Again)))
   }
-  if cid == "" || cmid == "" || is_local_device_revoked(r.state) {
+  if cid == "" || is_local_device_revoked(r.state) {
     return fail()
   }
-  let mev = match link_core::parse_meeting_message(body_json) {
-    Ok(v) => v
+  if link_core::parse_meeting_message(body_json) is Err(_) {
+    return fail()
+  }
+  if r.state.find_channel(cid) is None {
+    return fail()
+  }
+  // Always generate a canonical UUID v4 for client_msg_id and route through the
+  // existing per-channel send queue so concurrent events serialize and retry 409.
+  let uuid = match new_uuid_v4(r.page.randoms()) {
+    Ok(u) => u
     Err(_) => return fail()
   }
-  let ch = match r.state.find_channel(cid) {
-    Some(c) => c
-    None => return fail()
+  let req_id = "mtg:" + uuid
+  let waits_peer = !takes_words_now(r, cid)
+  let init_state = if waits_peer { "waits_for_peer" } else { "sending" }
+  let init_why = if waits_peer { "peer" } else { "" }
+  r.state.upsert_unsent(StoredUnsent::new(cid, req_id, body_json, uuid, r.page.now(), init_state, init_why))
+  save_state(r)
+  if !waits_peer {
+    goes_out(r, cid, req_id)
   }
-  let rs = match find_verified_roster(r, cid) {
-    Some(v) => v
-    None => return fail()
-  }
-  let my_root = b64u_or_empty(r.state.root_id_b64)
-  if !takes_words(rs, my_root, from_start=ch.from_start) {
-    return fail()
-  }
-  let ep = if ch.current_epoch > 0L { ch.current_epoch } else { 1L }
-  let k_ep = match ch.epoch_key(ep) {
-    Some(k) => k
-    None => return fail()
-  }
-  if verify_and_check_epoch_key(cid, ep, k_ep, rs) is Err(_) {
-    return fail()
-  }
-  let now_ms = r.page.now()
-  if core_err(link_core::check_epoch_send_allowed(rs, now_ms)) is Err(_) {
-    return fail()
-  }
-  let sk_sign = b64u_or_empty(r.state.sk_device_sign_b64)
-  let nonce = match r.page.random(24) {
-    Ok(b) => b
-    Err(_) => return fail()
-  }
-  let prev_hash = if ch.last_seq > 0L && ch.last_msg_hash_b64 != "" {
-    b64u_or_empty(ch.last_msg_hash_b64)
-  } else {
-    zeros(32)
-  }
-  let next_sender_seq = ch.sender_seq + 1L
-  let inner = link_core::EnvelopeInner::{
-    proto_v: link_core::proto_version,
-    channel_id: cid,
-    epoch_id: ep,
-    roster_head_hash: rs.head_hash,
-    prev_channel_msg_hash: prev_hash,
-    sender_kind: link_core::SenderKind::Human,
-    sender_root_id: my_root,
-    sender_id: r.state.device_id,
-    via_link_id: None,
-    sender_seq: next_sender_seq,
-    client_msg_id: cmid,
-    msg_type: link_core::MsgType::Text,
-    body_json,
-    created_at_ms: now_ms,
-    sig: zeros(64),
-  }
-  let (env_rec, msg_hash) = match core_err(link_core::sign_and_seal_envelope(k_ep, nonce, inner, sk_sign)) {
-    Ok(p) => p
-    Err(_) => return fail()
-  }
-  let post_body = json_str(json::Json::obj([
-    ("expected_epoch_id", json::Json::int(ep)),
-    ("expected_roster_seq", json::Json::int(rs.roster_seq)),
-    ("expected_tail_seq", json::Json::int(ch.last_seq)),
-    ("sender_tag", json::Json::str(b64u(env_rec.sender_tag))),
-    ("client_msg_id", json::Json::str(cmid)),
-    ("nonce_b64", json::Json::str(b64u(env_rec.nonce))),
-    ("ct_b64", json::Json::str(b64u(env_rec.ct))),
-  ]))
-  let msg_hash_b64 = b64u(msg_hash)
-  let gen = r.state_gen
-  api_request(r, "POST", "/api/v1/channels/" + cid + "/envelopes", post_body, true, true, fn(st : Int, resp : String) -> Unit {
-    if gen != r.state_gen { return () }
-    if !parse_http_status_ok(st) {
-      return fail()
-    }
-    let j = json::parse(resp).unwrap_or(json::Json::null())
-    let seq = json_get_i64_any(j, "seq")
-    let eff_seq = if seq > 0L { seq } else { ch.last_seq + 1L }
-    let mut need_catchup = false
-    match r.state.find_channel(cid) {
-      Some(c) => {
-        if next_sender_seq > c.sender_seq { c.sender_seq = next_sender_seq }
-        if eff_seq == c.last_seq + 1L || (c.last_seq == 0L && eff_seq == 1L) {
-          c.last_seq = eff_seq
-          c.last_msg_hash_b64 = msg_hash_b64
-        } else if eff_seq > c.last_seq + 1L {
-          need_catchup = true
-        }
-        r.state.upsert_channel(c)
-        save_state(r)
-      }
-      None => ()
-    }
-    if mev.kind == link_core::MeetingKind::Transcript {
-      (r.emit)(link_ui::Ev::MeetingEvent(cid, eff_seq, r.state.device_id, r.state.display_name, true, now_ms, body_json))
-    } else {
-      let sm = StoredMsg::{
-        channel_id: cid,
-        seq: eff_seq,
-        epoch_id: ep,
-        sender_kind: "human",
-        sender_id: r.state.device_id,
-        sender_name: r.state.display_name,
-        from_me: true,
-        speaker_role: "system",
-        owner_known: true,
-        owner_name: r.state.display_name,
-        agent_label: "",
-        body: body_json,
-        sent_at_ms: now_ms,
-        client_msg_id: cmid,
-        msg_hash_b64,
-        is_unread: false,
-        rest: [],
-      }
-      r.state.upsert_msg(sm)
-      emit_stored_msg(r, sm)
-      match mev.kind {
-        link_core::MeetingKind::Started => {
-          (r.emit)(link_ui::Ev::ChannelMeeting(cid, Some(link_ui::ActiveMeeting::{
-            call_id: mev.call_id,
-            started_at_ms: now_ms,
-            ai_transcribing: mev.ai_transcribing,
-          })))
-        }
-        link_core::MeetingKind::Ended => (r.emit)(link_ui::Ev::ChannelMeeting(cid, None))
-        _ => ()
-      }
-      (r.emit)(link_ui::Ev::MeetingEvent(cid, eff_seq, r.state.device_id, r.state.display_name, true, now_ms, body_json))
-    }
-    (r.emit)(link_ui::Ev::MessageSendResult(cmid, cid, true, false, link_ui::Notice::Nothing))
-    if need_catchup {
-      sync_channel(r, cid, fn(_ok : Bool) -> Unit { () })
-    }
-  })
 }
 
 fn new_self(page : WebPage, at : Int, state : WebState) -> WebRuntime {

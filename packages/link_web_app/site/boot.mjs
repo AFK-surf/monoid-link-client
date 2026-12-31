@@ -7,6 +7,21 @@ import { openSession } from "./session.mjs";
 import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
+// Validated `#call=` / `#call-room=` parser matching `meeting.mjs` (zero static import).
+function parseCallHash(raw) {
+  const s = String(raw || "").replace(/^#/, "");
+  if (!s) return null;
+  if (s.startsWith("call=")) {
+    const token = s.slice(5);
+    return !token || token.length > 512 || /[\s#?&]/.test(token) ? null : { kind: "token", value: token };
+  }
+  if (s.startsWith("call-room=")) {
+    const roomId = s.slice(10);
+    return !roomId || roomId.length > 128 || /[\s/#?&\\]/.test(roomId) || roomId.includes("..") ? null : { kind: "room", value: roomId };
+  }
+  return null;
+}
+
 export function mount(locale, consumeLink, pendingHash, request, assets, pairRequest, download, phone, safari, back = null, first) {
   const { lang: shellLang, shell } = locale;
   const copies = clipboard(shell.clipboard);
@@ -25,14 +40,9 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
   // Intercept `#call=<handoff_token>` / `#call-room=<room_id>` into closure memory only.
   // Never pass call handoff tokens to `boot_hash` or expose them on `window` / query string.
   let pendingCall = null;
-  if (/^call=/.test(pendingHash)) {
-    const token = pendingHash.slice(5);
+  if (/^(?:call|call-room)=/.test(pendingHash)) {
+    pendingCall = parseCallHash(pendingHash);
     pendingHash = "";
-    if (token) pendingCall = { kind: "token", value: token };
-  } else if (/^call-room=/.test(pendingHash)) {
-    const roomId = pendingHash.slice(10);
-    pendingHash = "";
-    if (roomId) pendingCall = { kind: "room", value: roomId };
   }
   if (pendingCall) window.addEventListener("pagehide", () => { pendingCall = null; }, { once: true });
   // Remember how we arrived before /pair replaces its address with /.
@@ -216,19 +226,11 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
   window.addEventListener("hashchange", () => {
     const hash = consumeLink();
     if (!hash || !allowed() || pairs?.t === "SignInBack") return;
-    if (/^call=/.test(hash)) {
-      const token = hash.slice(5);
-      if (token && assets.meeting) {
-        if (ready) chat.openCallHandoff({ kind: "token", value: token });
-        else pendingCall = { kind: "token", value: token };
-      }
-      return;
-    }
-    if (/^call-room=/.test(hash)) {
-      const roomId = hash.slice(10);
-      if (roomId && assets.meeting) {
-        if (ready) chat.openCallHandoff({ kind: "room", value: roomId });
-        else pendingCall = { kind: "room", value: roomId };
+    if (/^(?:call|call-room)=/.test(hash)) {
+      const parsed = parseCallHash(hash);
+      if (parsed && assets.meeting) {
+        if (ready) chat.openCallHandoff(parsed);
+        else pendingCall = parsed;
       }
       return;
     }

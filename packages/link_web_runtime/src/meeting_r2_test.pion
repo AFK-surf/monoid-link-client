@@ -1,0 +1,124 @@
+import "link_core"
+import "link_model" as link_ui
+import "json"
+
+test "emit_channel_meeting_from_info emits None when active_meeting absent or null" {
+  let it = ta_here()
+  let seen : Array[Option[link_ui::ActiveMeeting]] = []
+  let prev = it.d.hears_of
+  it.d.hears_of = fn(ev : link_ui::Ev) -> Unit {
+    prev(ev)
+    match ev {
+      link_ui::Ev::ChannelMeeting(cid, m) if cid == chat_id => seen.push(m)
+      _ => ()
+    }
+  }
+  let absent = json::parse("{\"roster_seq\":1}").unwrap_or(json::Json::null())
+  emit_channel_meeting_from_info(it.r, chat_id, absent)
+  let nulled = json::parse("{\"active_meeting\":null}").unwrap_or(json::Json::null())
+  emit_channel_meeting_from_info(it.r, chat_id, nulled)
+  let present = json::parse("{\"active_meeting\":{\"call_id\":\"call-r2\",\"started_at_ms\":1700000000000,\"ai_transcribing\":true}}").unwrap_or(json::Json::null())
+  emit_channel_meeting_from_info(it.r, chat_id, present)
+  debug_assert(seen.length() == 3, "expected 3 ChannelMeeting events, got " + seen.length().to_string())
+  debug_assert(seen[0] is None, "absent active_meeting must emit None")
+  debug_assert(seen[1] is None, "null active_meeting must emit None")
+  match seen[2] {
+    Some(m) => {
+      debug_assert(m.call_id == "call-r2", "call_id mismatch")
+      debug_assert(m.ai_transcribing, "ai_transcribing mismatch")
+    }
+    None => debug_assert(false, "present active_meeting must emit Some")
+  }
+}
+
+test "self_for routes meeting commands to the identity owning channel_id" {
+  let w = si_world()
+  let d = w.device("computer", false)
+  let a = sv_person("Lin", ["c-lin"])
+  let b = sv_person("Maya", ["c-maya"])
+  a.account_type = "guest"
+  b.account_type = "guest"
+  d.kept.set("@0", a.to_json_str())
+  d.kept.set("n@0", "0")
+  w.opens(d)
+  let page = d.run()
+  page.selves.push(new_self(page, 1, b))
+  debug_assert(page.selves.length() == 2, "expected two selves")
+  let r_send = self_for(page, link_ui::Cmd::SendMeetingEvent("c-maya", "cm-1", "{}"))
+  let r_req = self_for(page, link_ui::Cmd::MeetingRequest(1, "c-maya", "status", ""))
+  let r_open = self_for(page, link_ui::Cmd::OpenMeetingInBrowser("c-maya"))
+  debug_assert(r_send.state.user_id == "u-Maya", "SendMeetingEvent must route to Maya")
+  debug_assert(r_req.state.user_id == "u-Maya", "MeetingRequest must route to Maya")
+  debug_assert(r_open.state.user_id == "u-Maya", "OpenMeetingInBrowser must route to Maya")
+}
+
+test "do_meeting_request end clears ChannelMeeting unconditionally and OpenMeetingInBrowser uses fragment" {
+  let it = ta_here()
+  let mut cleared = false
+  let mut opened = ""
+  let prev = it.d.hears_of
+  it.d.hears_of = fn(ev : link_ui::Ev) -> Unit {
+    prev(ev)
+    match ev {
+      link_ui::Ev::ChannelMeeting(cid, None) if cid == chat_id => cleared = true
+      link_ui::Ev::OpenUrl(u) => opened = u
+      _ => ()
+    }
+  }
+  it.w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked == "POST channels/" + chat_id + "/meeting/end" {
+      return Some((200, "{\"ended\":true}"))
+    }
+    if asked == "POST channels/" + chat_id + "/meeting/handoff" {
+      return Some((200, "{\"handoff_token\":\"tok_r2_abc\",\"expires_at_ms\":1700000120000}"))
+    }
+    None
+  }
+  do_meeting_request(it.r, 42, chat_id, "end", "{\"call_id\":\"call-r2\"}")
+  it.w.goes_by(100L)
+  debug_assert(cleared, "end 200 OK must emit ChannelMeeting(cid, None)")
+  do_open_meeting_in_browser(it.r, chat_id)
+  it.w.goes_by(100L)
+  debug_assert(opened == "https://monoid.link/#call=tok_r2_abc", "unexpected handoff url: " + opened)
+}
+
+test "do_send_meeting_event queues canonical UUID v4 and skips transcript in chat list" {
+  let it = ta_here()
+  let mut saw_meeting_ev = false
+  let mut saw_chat_msg = false
+  let mut emitted_unsent_len = -1
+  let prev = it.d.hears_of
+  it.d.hears_of = fn(ev : link_ui::Ev) -> Unit {
+    prev(ev)
+    match ev {
+      link_ui::Ev::MeetingEvent(cid, _, _, _, _, _, _) if cid == chat_id => saw_meeting_ev = true
+      link_ui::Ev::HydrateMessage(m) if m.channel_id == chat_id => saw_chat_msg = true
+      link_ui::Ev::UnsentMessages(list) => emitted_unsent_len = list.length()
+      _ => ()
+    }
+  }
+  let body = match link_core::encode_meeting_transcript("call-r2", 1L, 0L, 500L, "Lin", "hello computer") {
+    Ok(s) => s
+    Err(_) => { debug_assert(false, "encode failed"); return }
+  }
+  let msgs_before = it.r.state.messages.length()
+  let mut saw_uuid_body = false
+  let old_says = it.w.says
+  it.w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked == "POST channels/" + chat_id + "/envelopes" {
+      let last_body = it.w.bodies[it.w.bodies.length() - 1]
+      let j = json::parse(last_body).unwrap_or(json::Json::null())
+      let cmid = j.get_str("client_msg_id").unwrap_or("")
+      if link_core::uuid_to_bytes(cmid) is Ok(_) { saw_uuid_body = true }
+    }
+    old_says(asked)
+  }
+  do_send_meeting_event(it.r, chat_id, "mtg-not-uuid", body)
+  emit_unsent_messages(it.r)
+  it.w.goes_by(100L)
+  debug_assert(emitted_unsent_len == 0, "meeting events must not leak into chat unsent list")
+  debug_assert(saw_uuid_body, "envelope POST must carry canonical UUID client_msg_id")
+  debug_assert(saw_meeting_ev, "transcript must emit Ev::MeetingEvent")
+  debug_assert(!saw_chat_msg, "transcript must not emit Ev::HydrateMessage")
+  debug_assert(it.r.state.messages.length() == msgs_before, "transcript must not persist in chat messages list")
+}

@@ -16,7 +16,7 @@ function consumeLink() {
   if (location.search || location.hash) {
     // Always wipe `#call=` / `#call-room=` handoff links to root `/` immediately.
     const next = /^(?:call|call-room)=/.test(hash) ? "/" : location.pathname;
-    try { history.replaceState(null, "", next); } catch {}
+    try { history.replaceState(null, "", next); } catch { try { location.hash = ""; } catch {} }
   }
   return hash;
 }
