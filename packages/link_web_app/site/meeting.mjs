@@ -670,9 +670,15 @@ export function createMeetingClient({
     });
   }
 
-  function sendViewportSubscribe(socket = active?.ws) {
+  function viewportSubKey() {
     const visiblePids = participants.slice(0, slotsCount).map(p => p.pid);
     const screenShareActive = screenOn || participants.some(p => p.screen_sharing);
+    return { visiblePids, screenShareActive, key: JSON.stringify([visiblePids, screenShareActive]) };
+  }
+
+  function sendViewportSubscribe(socket = active?.ws) {
+    const { visiblePids, screenShareActive, key } = viewportSubKey();
+    if (active && socket === active.ws) active.lastSubKey = key;
     return sendSignal(socket, {
       type: "viewport_subscribe",
       sub_version: ++subVer,
@@ -754,6 +760,9 @@ export function createMeetingClient({
       if (!track) return;
       const stream = ev.streams?.[0] || (typeof MediaStreamImpl === "function" ? new MediaStreamImpl([track]) : { tracks: [track] });
       if (track.kind === "audio") {
+        // Always retain remote audio on candidate connections so make-before-break switchover keeps audio.
+        conn.remoteAudioStream = stream;
+        conn.remoteAudioTrack = track;
         if (conn === active) onRemoteAudio(stream, track);
       } else if (track.kind === "video") {
         const mid = String(ev.transceiver?.mid ?? "");
@@ -776,6 +785,9 @@ export function createMeetingClient({
         }
         migrating = false;
         disposeConn(old);
+        if (conn.remoteAudioStream) {
+          onRemoteAudio(conn.remoteAudioStream, conn.remoteAudioTrack, { replace: true });
+        }
         syncRemoteVideoBindings(conn);
         sendMediaState(conn.ws);
         sendViewportSubscribe(conn.ws);
@@ -841,6 +853,10 @@ export function createMeetingClient({
       case "room_snapshot": {
         if (isCurrent && Array.isArray(msg.participants)) {
           participants = msg.participants.map(normalizeParticipant).filter(Boolean);
+          if (conn.remoteReady) {
+            const { key } = viewportSubKey();
+            if (key !== conn.lastSubKey) sendViewportSubscribe(conn.ws);
+          }
           emitState();
         }
         break;
@@ -890,7 +906,7 @@ export function createMeetingClient({
       case "move": {
         if (isCurrent) {
           const cands = Array.isArray(msg.candidate_pops) ? msg.candidate_pops : [];
-          const deadlineMs = Number(msg.deadline_ms) || nowMs() + 10000;
+          const deadlineMs = Number(msg.deadline_ms) || 5000;
           if (cands.length) startMove(cands, msg.ticket || session?.ticket, deadlineMs);
         }
         break;
@@ -918,6 +934,9 @@ export function createMeetingClient({
       pop,
       iceQueue: [],
       remoteReady: false,
+      lastSubKey: "",
+      remoteAudioStream: null,
+      remoteAudioTrack: null,
       remoteVideoByMid: new Map(),
       audioSender: null,
       screenSender: null,
@@ -956,7 +975,12 @@ export function createMeetingClient({
     if (closed || !ticket) return false;
     migrating = true;
     emitState({ migrating: true });
-    const waitMs = Math.max(500, deadlineMs - nowMs());
+    // `move.deadline_ms` is a relative duration in ms per monoid-stream CONTRACTS.md §3
+    // (accept > 1e12 only as a defensive fallback for absolute epoch timestamps).
+    const rawDeadline = Number(deadlineMs);
+    const waitMs = rawDeadline > 1e12
+      ? Math.max(500, Math.min(30000, rawDeadline - nowMs()))
+      : Math.max(500, Math.min(30000, rawDeadline || 5000));
     const candidates = [];
     for (const pop of candidatePops) {
       const c = openConnection(pop, ticket, true);
@@ -1063,7 +1087,8 @@ export function createMeetingClient({
         if (vt && active?.camSender) {
           await active.camSender.replaceTrack(vt);
         }
-        if (vt && localStream?.addTrack) localStream.addTrack(vt);
+        if (!localStream) localStream = vs;
+        else if (vt && localStream.addTrack) localStream.addTrack(vt);
       } catch {
         camOn = false;
       }
@@ -1651,8 +1676,14 @@ export function mountMeeting({
           sendMeetingEvent(roomId, makeClientTag(), startedBody);
         }
       },
-      onRemoteAudio: stream => {
+      onRemoteAudio: (stream, _track, opts) => {
         if (gen !== sessionGen || typeof Audio !== "function") return;
+        if (opts?.replace) {
+          for (const prev of remoteAudioEls) {
+            try { prev.pause?.(); prev.srcObject = null; } catch {}
+          }
+          remoteAudioEls = [];
+        }
         const audio = document.createElement("audio");
         audio.autoplay = true;
         audio.srcObject = stream;

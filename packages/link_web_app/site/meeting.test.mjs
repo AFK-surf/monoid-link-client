@@ -304,3 +304,137 @@ test("ordinary room open and ChannelMeeting never trigger static import of meeti
   assert.equal(channelCase.includes("ensureMeeting"), false);
   assert.equal(chatSrc.includes("ui.syncRoom()"), true);
 });
+
+test("R3: move treats deadline_ms as relative duration, retains candidate remote audio, and room_snapshot resubscribes", async () => {
+  const sockets = [];
+  const pcs = [];
+  const remoteAudios = [];
+  const timeouts = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    timeouts.push(ms);
+    return origSetTimeout(fn, ms, ...args);
+  };
+  globalThis.clearTimeout = t => origClearTimeout(t);
+
+  try {
+    class FakeWS {
+      constructor(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); }
+      send(d) { this.sent.push(JSON.parse(d)); }
+      close() { this.readyState = 3; }
+    }
+    class FakePC {
+      constructor() { this.transceivers = []; this.connectionState = "new"; pcs.push(this); }
+      addTransceiver(k, o) { const t = { mid: String(this.transceivers.length), kindOrTrack: k, opts: o, sender: { async replaceTrack() {} } }; this.transceivers.push(t); return t; }
+      async createOffer() { return { type: "offer", sdp: "v=0 o" }; }
+      async setLocalDescription(d) { this.localDescription = d; }
+      async setRemoteDescription(d) { this.remoteDesc = d; }
+      async addIceCandidate() {}
+      close() { this.connectionState = "closed"; }
+    }
+    const client = createMeetingClient({
+      WebSocketImpl: FakeWS,
+      RTCPeerConnectionImpl: FakePC,
+      nowMs: () => 1767000000000,
+      maxVideoSlots: 4,
+      fetchImpl: async () => ({ ok: true, status: 200 }),
+      onRemoteAudio: (s, _t, opts) => remoteAudios.push({ id: s.id, replace: !!opts?.replace }),
+    });
+    await client.connect({
+      call_id: "c-r3",
+      ticket: "tok-1",
+      exp_utc_s: 2000000000,
+      candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+    });
+    const ws1 = sockets[0];
+    ws1.onopen();
+    ws1.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p1", display_name: "A", screen_sharing: false }] }) });
+    await new Promise(r => origSetTimeout(r, 10));
+    ws1.onmessage({ data: JSON.stringify({ type: "sdp_answer", sdp: "v=0 a" }) });
+    await new Promise(r => origSetTimeout(r, 10));
+
+    // Initial viewport_subscribe sent with sub_version: 1.
+    const subs1 = ws1.sent.filter(m => m.type === "viewport_subscribe");
+    assert.equal(subs1.length, 1);
+    assert.equal(subs1[0].sub_version, 1);
+
+    // room_snapshot with new participant resubscribes (sub_version: 2).
+    ws1.onmessage({
+      data: JSON.stringify({
+        type: "room_snapshot",
+        participants: [
+          { pid: "p1", display_name: "A", screen_sharing: false },
+          { pid: "p2", display_name: "B", screen_sharing: false },
+        ],
+      }),
+    });
+    const subs2 = ws1.sent.filter(m => m.type === "viewport_subscribe");
+    assert.equal(subs2.length, 2);
+    assert.equal(subs2[1].sub_version, 2);
+    assert.deepEqual(subs2[1].visible_pids, ["p1", "p2"]);
+
+    // room_snapshot with unchanged participants does NOT spam resubscribe.
+    ws1.onmessage({
+      data: JSON.stringify({
+        type: "room_snapshot",
+        participants: [
+          { pid: "p1", display_name: "A", screen_sharing: false },
+          { pid: "p2", display_name: "B", screen_sharing: false },
+        ],
+      }),
+    });
+    assert.equal(ws1.sent.filter(m => m.type === "viewport_subscribe").length, 2);
+
+    // room_snapshot turning on screen_sharing resubscribes (sub_version: 3).
+    ws1.onmessage({
+      data: JSON.stringify({
+        type: "room_snapshot",
+        participants: [
+          { pid: "p1", display_name: "A", screen_sharing: true },
+          { pid: "p2", display_name: "B", screen_sharing: false },
+        ],
+      }),
+    });
+    const subs3 = ws1.sent.filter(m => m.type === "viewport_subscribe");
+    assert.equal(subs3.length, 3);
+    assert.equal(subs3[2].sub_version, 3);
+    assert.equal(subs3[2].screen_share_active, true);
+
+    // move with RELATIVE deadline_ms: 5000 must schedule 5000ms (NOT clamp to 500ms!).
+    timeouts.length = 0;
+    ws1.onmessage({
+      data: JSON.stringify({
+        type: "move",
+        candidate_pops: [{ public_signaling_url: "https://b.pop.monoid.stream" }],
+        deadline_ms: 5000,
+      }),
+    });
+    assert.equal(timeouts.includes(5000), true, `expected 5000ms move timeout, got ${JSON.stringify(timeouts)}`);
+    const ws2 = sockets[1];
+    ws2.onopen();
+    ws2.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+    await new Promise(r => origSetTimeout(r, 10));
+    const pc2 = pcs[1];
+
+    // Candidate remote audio arrives BEFORE pc2 becomes connected/active -> must NOT be dropped!
+    pc2.ontrack({ track: { kind: "audio" }, streams: [{ id: "aud-pop-b" }] });
+    assert.equal(remoteAudios.length, 0);
+    pc2.connectionState = "connected";
+    pc2.onconnectionstatechange();
+    assert.equal(remoteAudios.length, 1);
+    assert.deepEqual(remoteAudios[0], { id: "aud-pop-b", replace: true });
+
+    // setCamera(true) when localStream was null must store the camera stream so disconnect() stops its tracks.
+    let stopped = 0;
+    await client.setCamera(true, async () => ({
+      getVideoTracks: () => [{ enabled: true, stop() { stopped++; } }],
+      getTracks: () => [{ enabled: true, stop() { stopped++; } }],
+    }));
+    client.disconnect(false);
+    assert.equal(stopped, 1);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
