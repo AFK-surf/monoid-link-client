@@ -58,8 +58,62 @@ fn ao_uuid(n : Int) -> String {
   "a0000000-0000-4000-8000-" + pad + tail
 }
 
+struct AoPersonImm {
+  uid : String
+  handle : String
+  name : String
+  did : String
+  sk_sign : ImmBytes
+  sk_box : ImmBytes
+  pk_sign : ImmBytes
+  pk_box : ImmBytes
+  pk_sign2 : ImmBytes
+  p256 : ImmBytes
+  root : ImmBytes
+  head : ImmBytes
+  entry_json : String
+  sk_sign2 : ImmBytes
+  did2 : String
+  entry2_json : String
+}
+
+let AO_PERSON_CACHE : Mutex[Map[String, AoPersonImm]] = Mutex::new(Map::new())
+let AO_AI_KEYS_CACHE : Mutex[Map[String, (ImmBytes, ImmBytes)]] = Mutex::new(Map::new())
+
+fn ao_person_from_imm(c : AoPersonImm) -> AoPerson {
+  let pk = c.pk_sign.to_bytes()
+  let pkb = c.pk_box.to_bytes()
+  let dev = PersonDevice::{
+    device_id: c.did,
+    label: "Test Mac",
+    platform: "native_macos",
+    hw_presence: "os_keyring",
+    pk_device_sign: pk,
+    pk_device_box: pkb,
+    pk_approval_p256: c.p256.to_bytes(),
+    added_at_ms: ao_t0,
+  }
+  let entry = match json::parse(c.entry_json) { Ok(j) => j; Err(_) => panic("ao cache entry") }
+  let entry2 = match json::parse(c.entry2_json) { Ok(j) => j; Err(_) => panic("ao cache entry2") }
+  AoPerson::{
+    uid: c.uid, handle: c.handle, name: c.name, did: c.did,
+    sk_sign: c.sk_sign.to_bytes(), sk_box: c.sk_box.to_bytes(),
+    pk_sign: pk, pk_box: pkb, dev: dev,
+    root: c.root.to_bytes(), head: c.head.to_bytes(), entry: entry,
+    sk_sign2: c.sk_sign2.to_bytes(), did2: c.did2, entry2: entry2,
+  }
+}
+
 /// `backup`: the keys of a recovery code this account was made with.
 fn ao_person(n : Int, handle : String, name : String, did : String, backup~ : Option[BackupKeyMaterial] = None) -> AoPerson {
+  let cache_key = n.to_string() + "\u{0}" + handle + "\u{0}" + name + "\u{0}" + did
+  if backup is None {
+    let mut hit : Option[AoPersonImm] = None
+    AO_PERSON_CACHE.with_lock(fn(m : Map[String, AoPersonImm]) -> Unit { hit = m.get(cache_key) })
+    if hit is Some(c) {
+      return ao_person_from_imm(c)
+    }
+  }
   let sk = crypto::sha256(("ao-sign-" + handle).to_bytes())
   let skb = crypto::sha256(("ao-box-" + handle).to_bytes())
   let sk2 = crypto::sha256(("ao-sign2-" + handle).to_bytes())
@@ -87,6 +141,16 @@ fn ao_person(n : Int, handle : String, name : String, did : String, backup~ : Op
     ("entry_b64", json::Json::str(b64url_encode(signed))),
     ("created_at_ms", json::Json::int(ao_t0 + 1L)),
   ])
+  if backup is None {
+    let saved = AoPersonImm::{
+      uid: ao_uuid(n), handle: handle, name: name, did: did,
+      sk_sign: sk.to_imm(), sk_box: skb.to_imm(), pk_sign: pk.to_imm(), pk_box: pkb.to_imm(),
+      pk_sign2: pk2.to_imm(), p256: p256.to_imm(),
+      root: root.to_imm(), head: head.to_imm(), entry_json: json_stringify_or_empty(entry),
+      sk_sign2: sk2.to_imm(), did2: did2, entry2_json: json_stringify_or_empty(entry2),
+    }
+    AO_PERSON_CACHE.with_lock(fn(m : Map[String, AoPersonImm]) -> Unit { m.set(cache_key, saved) })
+  }
   AoPerson::{
     uid: ao_uuid(n), handle: handle, name: name, did: did, sk_sign: sk, sk_box: skb, pk_sign: pk, pk_box: pkb,
     dev: dev, root: root, head: head, entry: entry, sk_sign2: sk2, did2: did2, entry2: entry2,
@@ -150,8 +214,14 @@ fn ao_admit(room : AoRoom, by : AoPerson, lid : String, says_inviter : Option[By
 }
 
 fn ao_ai_keys(lid : String) -> (Bytes, Bytes) {
+  let mut hit : Option[(ImmBytes, ImmBytes)] = None
+  AO_AI_KEYS_CACHE.with_lock(fn(m : Map[String, (ImmBytes, ImmBytes)]) -> Unit { hit = m.get(lid) })
+  if hit is Some((s, b)) {
+    return (s.to_bytes(), b.to_bytes())
+  }
   let pks = match crypto::ed25519_public_key(crypto::sha256(("ao-ai-s-" + lid).to_bytes())) { Ok(p) => p; Err(_) => panic("ai s") }
   let pkb = match link_core::box_public_key(crypto::sha256(("ao-ai-b-" + lid).to_bytes())) { Ok(p) => p; Err(_) => panic("ai b") }
+  AO_AI_KEYS_CACHE.with_lock(fn(m : Map[String, (ImmBytes, ImmBytes)]) -> Unit { m.set(lid, (pks.to_imm(), pkb.to_imm())) })
   (pks, pkb)
 }
 
@@ -551,6 +621,15 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
   let url = "http://127.0.0.1:" + port.to_string()
   let kept = home
   let home = if kept != "" { kept } else { ao_home(w, port) }
+  let had_retry_cap = TEST_RETRY_CAP_MS_BY_HOME.with_lock(fn(m : Map[String, Int]) -> Bool {
+    m.get(home) is Some(_)
+  })
+  if !had_retry_cap {
+    TEST_RETRY_CAP_MS_BY_HOME.update(fn(m : Map[String, Int]) -> Map[String, Int] {
+      let _ = m.set(home, 5)
+      m
+    })
+  }
   seed_local_test_account(w, home, url, me.uid, me.dev, me.root, me.head, me.sk_sign, me.sk_box, me.pk_sign, me.pk_box, ao_t0)
   for r in rooms {
     let _ = record_channel_index(w, home, r.cid)
@@ -743,6 +822,12 @@ fn ao_look(w : World, me : AoPerson, all : Array[AoPerson], rooms : Array[AoRoom
     ao_ask(w, port, "/quit")
   })
   tcp_close(w, lfd)
+  if !had_retry_cap {
+    TEST_RETRY_CAP_MS_BY_HOME.update(fn(m : Map[String, Int]) -> Map[String, Int] {
+      let _ = m.remove(home)
+      m
+    })
+  }
   if kept == "" { let _ = fs::remove_dir(w, home) }
   sent.with_lock(fn(v : String) -> Unit { if v != "" { seen.removals.push(v) } })
   posted.with_lock(fn(v : String) -> Unit {
