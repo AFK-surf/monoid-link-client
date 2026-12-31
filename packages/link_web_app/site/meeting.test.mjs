@@ -882,10 +882,11 @@ test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place syn
       },
     });
 
-    // R6-6: Guest handoff sets is-meeting-guest on root, leaving removes it.
+    // R6-6: Guest handoff sets is-meeting-guest on root, hides collapse button, leaving removes class.
     await ui.redeemAndJoin("handoff-1");
     assert.equal(ui.getState().inCall, true);
     assert.equal(root.classList.contains("is-meeting-guest"), true);
+    assert.equal(root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "收起"), undefined);
     await ui.leaveCall(false);
     assert.equal(root.classList.contains("is-meeting-guest"), false);
 
@@ -975,11 +976,12 @@ test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place syn
   // Static contract guards for R6-3/5/6/7.
   const meetingSrc = fs.readFileSync(new URL("./meeting.mjs", import.meta.url), "utf8");
   assert.match(meetingSrc, /const localVideoTrack = isMe && camOn/);
-  assert.match(meetingSrc, /new MediaStream\(\[localVideoTrack\]\)/);
+  assert.match(meetingSrc, /getLocalPreviewStream\(localVideoTrack\)/);
+  assert.match(meetingSrc, /new MediaStream\(\[track\]\)/);
   assert.match(meetingSrc, /const activeShare = remoteScreenStream \|\| \(screenOn \? \(screenStream \|\| client\?\.getScreenStream\?\.\(\) \|\| null\) : null\);/);
   assert.match(meetingSrc, /audio\.hidden = true;/);
   assert.match(meetingSrc, /root\.append\?\.\(audio\);/);
-  assert.match(meetingSrc, /stage\.append\(body\);\s*if \(drawerOpen && transcript\.length\) \{\s*appendNewTranscriptIncremental\(\);/);
+  assert.match(meetingSrc, /stage\.append\(body\);\s*clearVideoCache\(usedVideoKeys\);\s*if \(drawerOpen && transcript\.length\) \{\s*appendNewTranscriptIncremental\(\);/);
 
   const meetingCss = fs.readFileSync(new URL("./meeting.css", import.meta.url), "utf8");
   assert.match(meetingCss, /\.ml-transcript-list\s*\{[^}]*min-height:\s*0;/);
@@ -989,4 +991,376 @@ test("R6-2/3/5/6/7: ended exits active call, local preview, AI hint in-place syn
   const chatSrc = fs.readFileSync(new URL("./chat.mjs", import.meta.url), "utf8");
   assert.match(chatSrc, /case "HydrateLink":[\s\S]*?meetingUI\?\.syncAiPresence\?\.\(\);/);
   assert.match(chatSrc, /case "HydrateChannel":[\s\S]*?meetingUI\?\.syncAiPresence\?\.\(\);/);
+});
+
+test("R8: in-place speaker_levels keeps hangup menu & video nodes alive, avatar+video ready gate, and full-snapshot screen share teardown", async () => {
+  function makeClassList(node) {
+    const getSet = () => new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+    const save = set => { node.className = [...set].join(" "); };
+    return {
+      add: (...c) => { const s = getSet(); c.forEach(x => x && s.add(x)); save(s); },
+      remove: (...c) => { const s = getSet(); c.forEach(x => s.delete(x)); save(s); },
+      toggle: (c, force) => {
+        const s = getSet();
+        const next = force === undefined ? !s.has(c) : !!force;
+        if (next) s.add(c); else s.delete(c);
+        save(s);
+        return next;
+      },
+      contains: c => getSet().has(c),
+    };
+  }
+  function makeEl(tag) {
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      parentNode: null,
+      className: "",
+      textContent: "",
+      hidden: false,
+      dataset: {},
+      attrs: {},
+      style: { props: {}, setProperty(k, v) { this.props[k] = v; } },
+      readyState: 0,
+      videoWidth: 0,
+      srcObject: null,
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatchEvent(type) {
+        for (const fn of listeners.get(type) || []) fn();
+      },
+      getBoundingClientRect() { return { top: 640, right: 1200, left: 1120, bottom: 676, width: 80, height: 36 }; },
+      append(...items) {
+        for (const it of items) {
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.push(child);
+        }
+      },
+      prepend(...items) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.unshift(child);
+        }
+      },
+      insertBefore(newNode, ref) {
+        newNode.parentNode = node;
+        const idx = node.children.indexOf(ref);
+        if (idx >= 0) node.children.splice(idx, 0, newNode);
+        else node.children.push(newNode);
+      },
+      replaceChildren(...items) {
+        node.children = [];
+        node.append(...items);
+      },
+      remove() {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      },
+      contains(target) {
+        if (target === node) return true;
+        return node.children.some(c => c?.contains?.(target));
+      },
+      setAttribute(k, v) {
+        node.attrs[k] = String(v);
+        if (k === "class") node.className = String(v);
+      },
+      getAttribute(k) { return node.attrs[k]; },
+      querySelector(sel) {
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) return c;
+          const hit = c.querySelector?.(sel);
+          if (hit) return hit;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) out.push(c);
+          if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+        }
+        return out;
+      },
+      play() { return Promise.resolve(); },
+      pause() {},
+    };
+    node.classList = makeClassList(node);
+    return node;
+  }
+  function matches(n, sel) {
+    if (sel.startsWith("#")) return n.id === sel.slice(1);
+    if (sel.startsWith(".")) return n.classList.contains(sel.slice(1));
+    if (sel.startsWith("[")) {
+      const k = sel.slice(1, -1);
+      return k in (n.attrs || {});
+    }
+    return n.tagName === sel.toUpperCase();
+  }
+
+  const origDoc = globalThis.document;
+  const origMatchMedia = globalThis.matchMedia;
+  const origFetch = globalThis.fetch;
+  const origWS = globalThis.WebSocket;
+  const origRTCPC = globalThis.RTCPeerConnection;
+  const origAudio = globalThis.Audio;
+  const origMediaStream = globalThis.MediaStream;
+  const sockets = [];
+  const pcs = [];
+
+  const root = makeEl("main");
+  root.id = "app";
+  const conversation = makeEl("section");
+  conversation.id = "conversation";
+  const headerBar = makeEl("header");
+  headerBar.id = "chat-bar";
+  conversation.append(headerBar);
+  root.append(conversation);
+
+  globalThis.document = {
+    head: makeEl("head"),
+    createElement: makeEl,
+    createElementNS: (_ns, tag) => makeEl(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: t }),
+    querySelector: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.matchMedia = () => ({ matches: false });
+  globalThis.Audio = function FakeAudio() {};
+  globalThis.MediaStream = class FakeStream {
+    constructor(tracks = []) { this.tracks = tracks; }
+    getTracks() { return this.tracks; }
+    getAudioTracks() { return this.tracks.filter(t => t.kind === "audio"); }
+    getVideoTracks() { return this.tracks.filter(t => t.kind === "video"); }
+  };
+  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  globalThis.WebSocket = class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); }
+    send(d) { this.sent.push(JSON.parse(d)); }
+    close() { this.readyState = 3; }
+  };
+  globalThis.RTCPeerConnection = class FakePC {
+    constructor() { this.transceivers = []; this.connectionState = "new"; pcs.push(this); }
+    addTransceiver(k, o) { const t = { mid: String(this.transceivers.length), kindOrTrack: k, opts: o, sender: { async replaceTrack() {} } }; this.transceivers.push(t); return t; }
+    async createOffer() { return { type: "offer", sdp: "v=0 o" }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    async setRemoteDescription(d) { this.remoteDesc = d; }
+    async addIceCandidate() {}
+    close() { this.connectionState = "closed"; }
+  };
+
+  let ui = null;
+  try {
+    ui = mountMeeting({
+      root,
+      lang: "zh",
+      getRoom: () => ({ id: "ch-r8", writable: true, madeByMe: true }),
+      getMyRootId: () => "root-me",
+      myName: () => "Alice",
+      meetingRequest: async (_cid, op) => {
+        if (op === "join") {
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              call_id: "call-r8",
+              ticket: "tok-r8",
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-alice",
+              host_root_id: "root-me",
+              can_moderate: true,
+              ai_transcribing: false,
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }),
+          };
+        }
+        return { ok: true, status: 200, body: "{}" };
+      },
+    });
+
+    await ui.joinRoomCall("ch-r8");
+    const ws = sockets[0];
+    ws.onopen();
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "welcome",
+        participants: [
+          { pid: "p-alice", display_name: "Alice", audio_muted: false, video_muted: true, screen_sharing: false },
+          { pid: "p-bob", display_name: "Bob", audio_muted: false, video_muted: true, screen_sharing: false },
+        ],
+      }),
+    });
+    await new Promise(r => setTimeout(r, 15));
+    const pc = pcs[0];
+    const bobCamStream = new globalThis.MediaStream([{ kind: "video", enabled: true, readyState: "live", stop() {} }]);
+    const bobScrStream = new globalThis.MediaStream([{ kind: "video", enabled: true, readyState: "live", stop() {} }]);
+
+    // R8-2: Remote ontrack arrived while video_muted: true -> avatar visible, NO video overlaying it.
+    pc.ontrack({ track: { kind: "video" }, transceiver: { mid: "3" }, streams: [bobCamStream] });
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "slot_assign",
+        sub_version: 1,
+        slots: [{ mid: "3", pid: "p-bob", kind: "video", layer: 1, pause_reason: null }],
+      }),
+    });
+    const bobTileMuted = root.querySelectorAll(".ml-tile").find(t => t.getAttribute("data-ml-pid") === "p-bob");
+    assert.ok(bobTileMuted.querySelector("img.ml-tile-avatar") || bobTileMuted.querySelector(".ml-tile-avatar"));
+    assert.equal(bobTileMuted.querySelector("video"), null, "video_muted remote tile must not show <video>");
+
+    // Now Bob unmutes video -> <video> mounts with opacity gated until readyState >= 2 && videoWidth > 0.
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "room_snapshot",
+        participants: [
+          { pid: "p-alice", display_name: "Alice", audio_muted: false, video_muted: true, screen_sharing: false },
+          { pid: "p-bob", display_name: "Bob", audio_muted: false, video_muted: false, screen_sharing: false },
+        ],
+      }),
+    });
+    const bobTileLive = root.querySelectorAll(".ml-tile").find(t => t.getAttribute("data-ml-pid") === "p-bob");
+    const bobVideo1 = bobTileLive.querySelector("video");
+    assert.ok(bobVideo1, "unmuted remote tile must mount <video>");
+    assert.equal(bobVideo1.classList.contains("is-ready"), false, "videoWidth === 0 must not add .is-ready");
+    bobVideo1.readyState = 2;
+    bobVideo1.videoWidth = 640;
+    bobVideo1.dispatchEvent("loadeddata");
+    assert.equal(bobVideo1.classList.contains("is-ready"), true, "loadeddata with videoWidth > 0 must add .is-ready");
+
+    // R8-1: Open moderator hangup menu, fire 5x speaker_levels + 2x room_snapshot -> menu & <video> ref stay alive!
+    const hangBtn = root.querySelectorAll("button").find(b => b.getAttribute("aria-haspopup") === "menu");
+    assert.ok(hangBtn);
+    hangBtn.onclick({ stopPropagation() {} });
+    const menuRef = root.querySelector(".ml-hang-menu");
+    assert.ok(menuRef, "hangup menu must be mounted on root");
+    assert.equal(menuRef.parentNode, root, "hangup menu must be detached from stage");
+
+    for (let i = 0; i < 5; i++) {
+      ws.onmessage({
+        data: JSON.stringify({
+          type: "speaker_levels",
+          levels: [{ pid: i % 2 === 0 ? "p-bob" : "p-alice", speaking: true, dbov: -18 }],
+        }),
+      });
+    }
+    const bobAfterSpeak = root.querySelectorAll(".ml-tile").find(t => t.getAttribute("data-ml-pid") === "p-bob");
+    assert.equal(bobAfterSpeak.classList.contains("is-speaking"), true);
+    assert.ok(bobAfterSpeak.querySelector(".ml-wave-icon"));
+    assert.equal(root.querySelector(".ml-hang-menu"), menuRef);
+    assert.equal(bobAfterSpeak.querySelector("video"), bobVideo1);
+
+    for (let j = 0; j < 2; j++) {
+      ws.onmessage({
+        data: JSON.stringify({
+          type: "room_snapshot",
+          participants: [
+            { pid: "p-alice", display_name: "Alice", audio_muted: false, video_muted: true, screen_sharing: false },
+            { pid: "p-bob", display_name: "Bob", audio_muted: false, video_muted: false, screen_sharing: false },
+          ],
+        }),
+      });
+    }
+    assert.equal(root.querySelector(".ml-hang-menu"), menuRef, "hangup menu must survive room_snapshot");
+    const bobAfterSnap = root.querySelectorAll(".ml-tile").find(t => t.getAttribute("data-ml-pid") === "p-bob");
+    assert.equal(bobAfterSnap.querySelector("video"), bobVideo1, "cached <video> DOM node must be reused (===)");
+    assert.equal(bobVideo1.classList.contains("is-ready"), true, ".is-ready must persist on reused video");
+
+    // R8-3: Screen share starts via slot_assign, then stops via (a) slot_assign omit and (b) room_snapshot screen_sharing=false.
+    pc.ontrack({ track: { kind: "video" }, transceiver: { mid: "4" }, streams: [bobScrStream] });
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "room_snapshot",
+        participants: [
+          { pid: "p-alice", display_name: "Alice", audio_muted: false, video_muted: true, screen_sharing: false },
+          { pid: "p-bob", display_name: "Bob", audio_muted: false, video_muted: false, screen_sharing: true },
+        ],
+      }),
+    });
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "slot_assign",
+        sub_version: 2,
+        slots: [
+          { mid: "3", pid: "p-bob", kind: "video", layer: 1, pause_reason: null },
+          { mid: "4", pid: "p-bob", kind: "screen", layer: 1, pause_reason: null },
+        ],
+      }),
+    });
+    assert.ok(root.querySelector(".ml-share-wrap"), "share wrap must render when screen slot active");
+
+    // (a) Stop via slot_assign omitting screen slot -> immediately returns to grid.
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "slot_assign",
+        sub_version: 3,
+        slots: [{ mid: "3", pid: "p-bob", kind: "video", layer: 1, pause_reason: null }],
+      }),
+    });
+    assert.equal(root.querySelector(".ml-share-wrap"), null, "share wrap must disappear when screen slot removed");
+    assert.ok(root.querySelector(".ml-grid"));
+
+    // Start again, then (b) stop via room_snapshot screen_sharing: false (even before new slot_assign arrives).
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "room_snapshot",
+        participants: [
+          { pid: "p-alice", display_name: "Alice", audio_muted: false, video_muted: true, screen_sharing: false },
+          { pid: "p-bob", display_name: "Bob", audio_muted: false, video_muted: false, screen_sharing: true },
+        ],
+      }),
+    });
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "slot_assign",
+        sub_version: 4,
+        slots: [
+          { mid: "3", pid: "p-bob", kind: "video", layer: 1, pause_reason: null },
+          { mid: "4", pid: "p-bob", kind: "screen", layer: 1, pause_reason: null },
+        ],
+      }),
+    });
+    assert.ok(root.querySelector(".ml-share-wrap"));
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "room_snapshot",
+        participants: [
+          { pid: "p-alice", display_name: "Alice", audio_muted: false, video_muted: true, screen_sharing: false },
+          { pid: "p-bob", display_name: "Bob", audio_muted: false, video_muted: false, screen_sharing: false },
+        ],
+      }),
+    });
+    assert.equal(root.querySelector(".ml-share-wrap"), null, "share wrap must disappear immediately on screen_sharing=false snapshot");
+    assert.ok(root.querySelector(".ml-grid"));
+
+    // Close menu by Escape or clicking leave; leaveCall also cleans up menu + video cache.
+    await ui.leaveCall(false);
+    assert.equal(root.querySelector(".ml-hang-menu"), null);
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    globalThis.document = origDoc;
+    globalThis.matchMedia = origMatchMedia;
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWS;
+    globalThis.RTCPeerConnection = origRTCPC;
+    globalThis.Audio = origAudio;
+    globalThis.MediaStream = origMediaStream;
+  }
+
+  const meetingCss = fs.readFileSync(new URL("./meeting.css", import.meta.url), "utf8");
+  assert.match(meetingCss, /\.ml-tile-video\s*\{[^}]*opacity:\s*0;/);
+  assert.match(meetingCss, /\.ml-tile-video\.is-ready\s*\{\s*opacity:\s*1;\s*\}/);
+  assert.match(meetingCss, /\.ml-hang-menu\s*\{[^}]*position:\s*fixed;/);
 });

@@ -657,6 +657,8 @@ export function createMeetingClient({
   onConnected = () => {},
   onRemoteAudio = () => {},
   onRemoteVideo = () => {},
+  onRemoteSlots = null,
+  onSpeakers = null,
   onEnded = () => {},
   onError = () => {},
   refreshTicket = null,
@@ -795,6 +797,30 @@ export function createMeetingClient({
 
   function syncRemoteVideoBindings(conn = active) {
     if (!conn) return;
+    const byPid = new Map();
+    for (const p of participants) {
+      if (p && p.pid) byPid.set(String(p.pid), p);
+    }
+    const videoByPid = new Map();
+    let nextScreenStream = null;
+    for (const slot of slots) {
+      if (!slot || slot.mid == null || slot.pause_reason) continue;
+      const stream = conn.remoteVideoByMid.get(String(slot.mid)) || null;
+      if (!stream) continue;
+      const pid = String(slot.pid || "");
+      const p = byPid.get(pid);
+      if (slot.kind === "screen") {
+        if (p?.screen_sharing === false) continue;
+        nextScreenStream = stream;
+      } else if (pid) {
+        if (p?.video_muted === true) continue;
+        videoByPid.set(pid, stream);
+      }
+    }
+    if (typeof onRemoteSlots === "function") {
+      onRemoteSlots({ videoByPid, screenStream: nextScreenStream });
+      return;
+    }
     for (const slot of slots) {
       if (!slot || slot.mid == null) continue;
       const stream = conn.remoteVideoByMid.get(String(slot.mid)) || null;
@@ -952,6 +978,7 @@ export function createMeetingClient({
       case "room_snapshot": {
         if (isCurrent && Array.isArray(msg.participants)) {
           participants = msg.participants.map(normalizeParticipant).filter(Boolean);
+          syncRemoteVideoBindings(conn);
           if (conn.remoteReady) {
             const { key } = viewportSubKey();
             if (key !== conn.lastSubKey) sendViewportSubscribe(conn.ws);
@@ -977,7 +1004,8 @@ export function createMeetingClient({
             }
           }
           speakers = next;
-          emitState();
+          if (typeof onSpeakers === "function") onSpeakers(new Set(next));
+          else emitState();
         }
         break;
       }
@@ -1402,6 +1430,7 @@ export function mountMeeting({
 
   let popover = null;
   let hangMenu = null;
+  let hangTriggerEl = null;
   let hangOutsideOff = null;
   let noticeEl = null;
   let noticeTimer = null;
@@ -1457,9 +1486,75 @@ export function mountMeeting({
   let remoteAudioEls = [];
   let remoteVideoByPid = new Map();
   let remoteScreenStream = null;
+  const videoElCache = new Map();
+  let localPreviewTrack = null;
+  let localPreviewStream = null;
   const roomMeetings = new Map(initialMeetings || []);
   let participants = [];
   let speakers = new Set();
+
+  function clearVideoCache(keepKeys = null) {
+    for (const [k, v] of videoElCache) {
+      if (keepKeys && keepKeys.has(k)) continue;
+      try { v.srcObject = null; v.remove?.(); } catch {}
+      videoElCache.delete(k);
+    }
+  }
+
+  function getLocalPreviewStream(track) {
+    if (!track) {
+      localPreviewTrack = null;
+      localPreviewStream = null;
+      return null;
+    }
+    if (track === localPreviewTrack && localPreviewStream) return localPreviewStream;
+    localPreviewTrack = track;
+    localPreviewStream = typeof MediaStream === "function" ? new MediaStream([track]) : null;
+    return localPreviewStream;
+  }
+
+  function syncVideoReady(v) {
+    const ready = !!(v.srcObject && v.readyState >= 2 && v.videoWidth > 0);
+    v.classList?.toggle?.("is-ready", ready);
+  }
+
+  function getCachedVideoEl(key, stream, cls) {
+    let v = videoElCache.get(key);
+    if (!v) {
+      v = el("video", cls);
+      v.autoplay = true;
+      v.playsInline = true;
+      v.muted = true;
+      const onCheck = () => syncVideoReady(v);
+      v.addEventListener?.("loadeddata", onCheck);
+      v.addEventListener?.("playing", onCheck);
+      v.addEventListener?.("resize", onCheck);
+      v.addEventListener?.("emptied", () => v.classList?.remove?.("is-ready"));
+      videoElCache.set(key, v);
+    }
+    if (cls) {
+      for (const c of cls.split(/\s+/)) {
+        if (c) v.classList?.add?.(c);
+      }
+    }
+    if (v.srcObject !== stream) {
+      v.classList?.remove?.("is-ready");
+      v.srcObject = stream;
+    }
+    syncVideoReady(v);
+    return v;
+  }
+
+  function positionHangMenu(anchorEl) {
+    if (!hangMenu || !anchorEl?.getBoundingClientRect) return;
+    const r = anchorEl.getBoundingClientRect();
+    const vw = (typeof window !== "undefined" && window.innerWidth) || 1280;
+    const vh = (typeof window !== "undefined" && window.innerHeight) || 720;
+    const right = Math.max(8, vw - r.right);
+    const bottom = Math.max(8, vh - r.top + 8);
+    hangMenu.style?.setProperty?.("--ml-hang-right", `${right}px`);
+    hangMenu.style?.setProperty?.("--ml-hang-bottom", `${bottom}px`);
+  }
 
   function closePopover() {
     popover?.remove();
@@ -1471,6 +1566,7 @@ export function mountMeeting({
     hangMenu = null;
     hangOutsideOff?.();
     hangOutsideOff = null;
+    hangTriggerEl?.setAttribute?.("aria-expanded", "false");
   }
 
   function showNotice(text) {
@@ -1518,6 +1614,9 @@ export function mountMeeting({
     screenStream = null;
     remoteScreenStream = null;
     remoteVideoByPid.clear();
+    localPreviewTrack = null;
+    localPreviewStream = null;
+    clearVideoCache();
     stopRemoteAudio();
   }
 
@@ -1639,34 +1738,63 @@ export function mountMeeting({
     }
   }
 
-  function renderTile(p, compact = false) {
-    const pid = p.pid || p.id;
+  function hasLiveVideoTrack(stream) {
+    if (!stream) return false;
+    const tracks = stream.getVideoTracks?.();
+    if (!Array.isArray(tracks) || tracks.length === 0) return true;
+    return tracks.some(t => !t.readyState || t.readyState === "live");
+  }
+
+  function syncSpeakerRings() {
+    if (!stage) return;
+    const tiles = stage.querySelectorAll?.("[data-ml-pid]") || [];
+    for (const tile of tiles) {
+      const pid = tile.dataset?.mlPid || tile.getAttribute?.("data-ml-pid") || "";
+      const active = speakers.has(pid);
+      tile.classList?.toggle?.("is-speaking", active);
+      const tag = tile.querySelector?.(".ml-tile-tag");
+      if (!tag) continue;
+      const existingWave = tag.querySelector?.(".ml-wave-icon");
+      if (active && !existingWave) {
+        const wIcon = svgIcon("wave");
+        wIcon.setAttribute("class", "ml-wave-icon");
+        wIcon.classList?.add?.("ml-wave-icon");
+        tag.prepend(wIcon);
+      } else if (!active && existingWave) {
+        existingWave.remove();
+      }
+    }
+  }
+
+  function renderTile(p, compact = false, usedVideoKeys = null) {
+    const pid = String(p.pid || p.id || "");
     const isMe = (!!myParticipantId && pid === myParticipantId) || pid === "me";
     const tile = el("div", "ml-tile" + (compact ? " ml-pip" : "") + (speakers.has(pid) ? " is-speaking" : ""));
+    tile.dataset.mlPid = pid;
+    tile.setAttribute("data-ml-pid", pid);
+
+    // Always render avatar underneath so video-off and pre-first-frame never flash white.
+    const img = el("img", "ml-tile-avatar");
+    const avIdx = avatarIdxFor({
+      fromMe: isMe,
+      senderId: p.user_id || "",
+      speaker: p.name || p.display_name || "",
+      pid,
+    });
+    img.src = avatarUrl(avIdx);
+    img.alt = p.name || "";
+    tile.append(img);
+
     const localVideoTrack = isMe && camOn
       ? client?.getLocalStream?.()?.getVideoTracks?.().find(t => t.enabled && t.readyState === "live") || null
       : null;
-    const stream = localVideoTrack
-      ? (typeof MediaStream === "function" ? new MediaStream([localVideoTrack]) : null)
-      : remoteVideoByPid.get(pid);
-    if (stream) {
-      const v = el("video");
-      v.autoplay = true;
-      v.playsInline = true;
-      v.muted = true;
-      v.srcObject = stream;
+    const stream = isMe
+      ? getLocalPreviewStream(localVideoTrack)
+      : (!p.video_muted ? remoteVideoByPid.get(pid) : null);
+    if (stream && (isMe || hasLiveVideoTrack(stream))) {
+      const v = getCachedVideoEl(pid, stream, "ml-tile-video");
+      if (usedVideoKeys) usedVideoKeys.add(pid);
       tile.append(v);
-    } else {
-      const img = el("img", "ml-tile-avatar");
-      const avIdx = avatarIdxFor({
-        fromMe: isMe,
-        senderId: p.user_id || "",
-        speaker: p.name || p.display_name || "",
-        pid,
-      });
-      img.src = avatarUrl(avIdx);
-      img.alt = p.name || "";
-      tile.append(img);
     }
     if (p.audio_muted || p.muted) {
       const badge = el("span", "ml-tile-muted");
@@ -1674,7 +1802,12 @@ export function mountMeeting({
       tile.append(badge);
     }
     const tag = el("span", "ml-tile-tag");
-    if (speakers.has(pid)) tag.append(svgIcon("wave"));
+    if (speakers.has(pid)) {
+      const wIcon = svgIcon("wave");
+      wIcon.setAttribute("class", "ml-wave-icon");
+      wIcon.classList?.add?.("ml-wave-icon");
+      tag.append(wIcon);
+    }
     tag.append(document.createTextNode(p.name || p.display_name || "Member"));
     tile.append(tag);
     return tile;
@@ -1706,10 +1839,11 @@ export function mountMeeting({
       liveCaptionEl = null;
       drawerFootEl = null;
       aiHintEl = null;
+      hangTriggerEl = null;
       renderedTranscriptCount = 0;
+      clearVideoCache();
       return;
     }
-    closeHangMenu();
     if (!stage) {
       stage = el("section", "ml-stage");
       stage.setAttribute("aria-label", w.inCall);
@@ -1723,7 +1857,9 @@ export function mountMeeting({
     liveCaptionEl = null;
     drawerFootEl = null;
     aiHintEl = null;
+    hangTriggerEl = null;
     renderedTranscriptCount = 0;
+    const usedVideoKeys = new Set();
     const elapsed = formatDuration((Date.now() - callStartMs) / 1000);
     const activePeople = participants.length ? participants : [{ pid: "me", id: "me", name: myName() || "Me", avatarIdx: 0, audio_muted: !micOn, muted: !micOn }];
 
@@ -1759,7 +1895,7 @@ export function mountMeeting({
 
     const meta = el("div", "ml-meta");
     const mLeft = el("div", "ml-meta-left");
-    if (isMob) {
+    if (isMob && !guestMode) {
       const down = el("button", "ml-collapse-icon");
       down.type = "button";
       down.setAttribute("aria-label", w.collapse);
@@ -1818,23 +1954,20 @@ export function mountMeeting({
       const sw = el("div", "ml-share-wrap");
       const activeShare = remoteScreenStream || (screenOn ? (screenStream || client?.getScreenStream?.() || null) : null);
       if (activeShare) {
-        const video = el("video");
-        video.autoplay = true;
-        video.playsInline = true;
-        video.muted = true;
-        video.srcObject = activeShare;
+        const video = getCachedVideoEl("screen", activeShare, "ml-share-video");
+        usedVideoKeys.add("screen");
         sw.append(video);
       } else {
         sw.append(el("div", "ml-share-placeholder", w.sharing));
       }
       const pip = el("div", "ml-pip-row");
-      for (const p of activePeople.slice(0, 2)) pip.append(renderTile(p, true));
+      for (const p of activePeople.slice(0, 2)) pip.append(renderTile(p, true, usedVideoKeys));
       sw.append(pip);
       main.append(sw);
     } else {
       const gridCls = activePeople.length === 2 ? " is-pair" : activePeople.length === 3 ? " is-trio" : "";
       const grid = el("div", "ml-grid" + gridCls);
-      for (const p of activePeople) grid.append(renderTile(p, false));
+      for (const p of activePeople) grid.append(renderTile(p, false, usedVideoKeys));
       main.append(grid);
     }
 
@@ -1871,7 +2004,7 @@ export function mountMeeting({
       drawerOpen = !drawerOpen;
       renderStage();
     });
-    if (!isMob) {
+    if (!isMob && !guestMode) {
       addCtrl(w.collapse, "chevronUp", "", () => { collapsed = true; renderStage(); });
     }
     if (!guestMode && canModerate) {
@@ -1880,14 +2013,15 @@ export function mountMeeting({
       hangBtn.type = "button";
       hangBtn.setAttribute("aria-label", w.hangup);
       hangBtn.setAttribute("aria-haspopup", "menu");
-      hangBtn.setAttribute("aria-expanded", "false");
+      hangBtn.setAttribute("aria-expanded", String(!!hangMenu));
       hangBtn.title = w.hangup;
       hangBtn.append(svgIcon("phoneOff"), el("span", "", w.hangup));
+      hangTriggerEl = hangBtn;
+      if (hangMenu) positionHangMenu(hangBtn);
       hangBtn.onclick = ev => {
-        ev.stopPropagation();
+        ev?.stopPropagation?.();
         if (hangMenu) {
           closeHangMenu();
-          hangBtn.setAttribute("aria-expanded", "false");
           return;
         }
         const menu = el("div", "ml-hang-menu");
@@ -1901,19 +2035,20 @@ export function mountMeeting({
         endItem.setAttribute("role", "menuitem");
         endItem.onclick = () => { closeHangMenu(); leaveCall(true); };
         menu.append(leaveItem, endItem);
-        wrap.append(menu);
+        // Mount menu onto root (position: fixed) so stage.replaceChildren() never destroys it.
+        root.append(menu);
         hangMenu = menu;
+        positionHangMenu(hangTriggerEl || hangBtn);
         hangBtn.setAttribute("aria-expanded", "true");
         const onDoc = e => {
-          if (hangMenu && !wrap.contains(e.target)) {
+          const target = e?.target;
+          if (hangMenu && !hangMenu.contains?.(target) && !hangTriggerEl?.contains?.(target)) {
             closeHangMenu();
-            hangBtn.setAttribute("aria-expanded", "false");
           }
         };
         const onKey = e => {
           if (e.key === "Escape") {
             closeHangMenu();
-            hangBtn.setAttribute("aria-expanded", "false");
           }
         };
         document.addEventListener("pointerdown", onDoc, true);
@@ -1972,6 +2107,7 @@ export function mountMeeting({
     }
 
     stage.append(body);
+    clearVideoCache(usedVideoKeys);
     if (drawerOpen && transcript.length) {
       appendNewTranscriptIncremental();
     }
@@ -2020,15 +2156,16 @@ export function mountMeeting({
           renderStage();
         });
       },
-      onRemoteVideo: ({ pid, kind, stream }) => {
+      onRemoteSlots: ({ videoByPid, screenStream: nextScreen }) => {
         if (gen !== sessionGen) return;
-        if (kind === "screen") {
-          remoteScreenStream = stream || null;
-        } else if (pid) {
-          if (stream) remoteVideoByPid.set(pid, stream);
-          else remoteVideoByPid.delete(pid);
-        }
+        remoteVideoByPid = videoByPid instanceof Map ? new Map(videoByPid) : new Map();
+        remoteScreenStream = nextScreen || null;
         renderStage();
+      },
+      onSpeakers: nextSet => {
+        if (gen !== sessionGen) return;
+        speakers = nextSet instanceof Set ? nextSet : new Set(nextSet || []);
+        syncSpeakerRings();
       },
       onState: st => {
         if (gen !== sessionGen) return;
@@ -2041,6 +2178,7 @@ export function mountMeeting({
           stopRemoteAudio();
           remoteVideoByPid.clear();
           remoteScreenStream = null;
+          clearVideoCache();
         } else if (st.connected && !reconnecting) {
           connectionLost = false;
         }
