@@ -1003,7 +1003,8 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     // Entering the empty editor on a phone still offers the same first action.
     const first = home || (r === state.fresh && r.firstVisit && !state.hasRooms && !state.enter &&
       !r.unsent.length && !r.given && !r.words?.copied);
-    const prompt = first || receipt ? w.bring : short ? w.ai : w.copyAI;
+    const commaPicker = Boolean(assets.comma && r.id && !coming && !r.words?.copied && !error && !copying);
+    const prompt = commaPicker || first || receipt ? w.bring : short ? w.ai : w.copyAI;
     if (home || mobile.matches) {
       ai.dataset.caption = first ? w.bring : w.ai;
       ai.dataset.again = repeat;
@@ -1012,7 +1013,7 @@ export function mountChat({ root, composer, lang, send, loadPair, copy: writeCli
     if (action === repeat || action === w.tryAgain || ((home || receipt || mobile.matches) && action === w.ai)) {
       ai.setAttribute("aria-description", w.copyAI);
     } else ai.removeAttribute("aria-description");
-    const hint = r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : first ? w.bringHint : short ? w.pasteShort : w.paste;
+    const hint = commaPicker && !r.words?.before ? "" : r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : first ? w.bringHint : short ? w.pasteShort : w.paste;
     const status = coming ? wait || w.pending : copying ? clip.hint : error || wait || hint;
     const help = byId("ai-hint");
     help.classList.toggle("tip", !receipt && status === w.bringHint);
