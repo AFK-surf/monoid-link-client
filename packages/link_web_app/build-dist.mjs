@@ -493,7 +493,8 @@ try {
   }
   // The Worker forwards these headers from the file it serves, including
   // the compressed copy. Give the tiny script a head start on the CSS.
-  // It alone can decide which module and core to request.
+  // It alone can decide which locale module and core to request
+  // (room.mjs is preloaded on / and /join).
   const preload = `<${urls["wipe-hash.js"]}>; rel=preload; as=script`;
   for (const route of ["/", "/join", "/pair", "/index.html.br", "/join.html.br", "/pair.html.br"]) {
     fs.appendFileSync(path.join(outDir, "_headers"), `\n${route}\n  Link: ${preload}\n`);

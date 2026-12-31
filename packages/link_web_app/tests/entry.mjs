@@ -1110,6 +1110,424 @@ for (const [mode, list] of [["missing", "undefined"], ["pending", "() => new Pro
   });
 }
 
+pageTest("large text leaves the editor in view while waiting for storage (320x568 pending)", async t => {
+  const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+  const script = Promise.withResolvers(), core = Promise.withResolvers();
+  const { cdp, open, read, frame, navigation } = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (/\/boot-.*\.mjs$/.test(req.url)) await script.promise;
+    if (req.url.endsWith("/link_web_app.wasm")) await core.promise;
+    return serveRelease(req, res, files);
+  });
+  t.after(() => { script.resolve(); core.resolve(); });
+  await open(320, "/blank");
+  await cdp("Emulation.setDeviceMetricsOverride", { width: 320, height: 568, mobile: true, deviceScaleFactor: 3 });
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    indexedDB.databases = () => new Promise(() => {});
+    new MutationObserver((_, observer) => {
+      if (!document.documentElement) return;
+      document.documentElement.style.fontSize = "32px";
+      observer.disconnect();
+    }).observe(document, { childList: true });
+  ` });
+  const moved = navigation("Page.frameNavigated");
+  await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+  await moved;
+  await read(`new Promise(resolve => {
+    function check() {
+      if (!document.getElementById("ime") || document.documentElement?.classList.contains("checking")) requestAnimationFrame(check);
+      else resolve();
+    }
+    check();
+  })`);
+  await frame();
+  const box = 'document.getElementById("ime").getBoundingClientRect().toJSON()';
+  const before = await read(box);
+  assert(await read(`["site-bar", "hero"].every(id => {
+    const el = document.getElementById(id);
+    return el.offsetHeight > 0 && !el.checkVisibility({ visibilityProperty: true });
+  })`), "leave room for the header and title without showing them");
+  assert.equal(await read('document.activeElement.id'), "ime");
+  assert(before.top >= 0 && before.bottom <= await read("innerHeight") + 0.5, JSON.stringify(before));
+  script.resolve();
+  await read(`new Promise(resolve => {
+    function check() {
+      if (performance.getEntriesByName("composer-mounted").length) resolve();
+      else requestAnimationFrame(check);
+    }
+    check();
+  })`);
+  await frame();
+  assert.deepEqual(await read(box), before);
+  core.resolve();
+  await chatReady(read, frame);
+  assert.deepEqual(await read(box), before);
+});
+
+async function dispatchChars(cdp, text) {
+  for (const ch of text) {
+    const code = "Key" + ch.toUpperCase();
+    const vk = ch.toUpperCase().charCodeAt(0);
+    await cdp("Input.dispatchKeyEvent", {
+      type: "keyDown", key: ch, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+      text: ch, unmodifiedText: ch.toLowerCase(), modifiers: ch === ch.toUpperCase() && ch !== ch.toLowerCase() ? 8 : 0,
+    });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: ch, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk });
+  }
+}
+
+async function controlEmptyTimeout(cdp) {
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    const setEmpty = window.setTimeout;
+    const clearEmpty = window.clearTimeout;
+    const emptyId = -100;
+    window.emptyExpired = false;
+    window.emptyCleared = false;
+    window.setTimeout = (fn, delay, ...args) => {
+      if (delay !== 100 || window.expireEmpty) return setEmpty(fn, delay, ...args);
+      window.expireEmpty = () => {
+        if (!window.emptyCleared && !window.emptyExpired) {
+          window.emptyExpired = true;
+          fn(...args);
+        }
+      };
+      return emptyId;
+    };
+    window.clearTimeout = id => {
+      if (id === emptyId) window.emptyCleared = true;
+      else clearEmpty(id);
+    };
+  ` });
+}
+
+pageTest("typing before boot.css arrives reaches the editor without flashing the site", async t => {
+  const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+  const sheet = Promise.withResolvers(), script = Promise.withResolvers(), core = Promise.withResolvers();
+  const { cdp, open, read, frame, navigation } = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url === "/store.mjs") {
+      return res.writeHead(200, { "Content-Type": "text/javascript" })
+        .end(readFileSync(new URL("../web/store_core.mjs", import.meta.url)));
+    }
+    if (req.url.endsWith("/boot.css")) await sheet.promise;
+    if (/\/boot-.*\.mjs$/.test(req.url)) await script.promise;
+    if (req.url.endsWith("/link_web_app.wasm")) await core.promise;
+    return serveRelease(req, res, files);
+  });
+  t.after(() => { sheet.resolve(); script.resolve(); core.resolve(); });
+  await open(390, "/blank");
+  await read(`(async () => {
+    const store = await import("/store.mjs");
+    const db = await store.openStoreDb(indexedDB);
+    await store.claimOwner(db, "sample");
+    const text = JSON.stringify({ v: 3, user_id: "reader", session_token: "offline",
+      session_expires_at_ms: Date.now() + 86400000, channels: [{ channel_id: "a", peer_user_id: "peer",
+        peer_name: "Maya", peer_account_type: "guest" }], messages_kept: 0 });
+    const saved = await store.saveEncryptedState(db, "sample", crypto.subtle, crypto, [[0, { text, count: 0, parts: [] }]]);
+    db.close();
+    if (!saved.ok) throw Error("save failed");
+  })()`);
+  await watchSite(cdp);
+  await controlEmptyTimeout(cdp);
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.focusCalls = 0;
+    const origFocus = HTMLElement.prototype.focus;
+    HTMLElement.prototype.focus = function(...args) {
+      if (this.id === "ime") window.focusCalls++;
+      return origFocus.apply(this, args);
+    };
+    let resolveList;
+    indexedDB.databases = () => new Promise(r => { resolveList = r; });
+    window.releaseList = list => resolveList?.(list);
+  ` });
+  const moved = navigation("Page.frameNavigated");
+  await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+  await moved;
+  try {
+    await read(`new Promise(resolve => {
+      const check = () => document.getElementById("ime") ? resolve() : setTimeout(check, 2);
+      check();
+    })`);
+    // Verify idle open does not call focus() before indexedDB.databases() resolves.
+    assert.equal(await read("window.focusCalls"), 0);
+    assert.notEqual(await read("document.activeElement?.id"), "ime");
+    await dispatchChars(cdp, "zQ");
+    assert.equal(await read("window.emptyExpired"), false);
+    assert.equal(await read("document.activeElement.id"), "ime");
+    assert.equal(await read('document.getElementById("ime").value'), "zQ");
+    assert.deepEqual(await read("uncovered"), []);
+  } finally {
+    await read('window.releaseList([{ name: "monoid-link" }])').catch(() => {});
+    sheet.resolve();
+    script.resolve();
+    core.resolve();
+  }
+  await chatReady(read, frame);
+  assert.equal(await read("document.activeElement.id"), "ime");
+  assert.equal(await read('document.getElementById("ime").value'), "zQ");
+  assert.deepEqual(await read("uncovered"), []);
+});
+
+pageTest("IME composition after storage timeout while boot.css is blocked lands in the editor", async t => {
+  const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+  const sheet = Promise.withResolvers(), script = Promise.withResolvers(), core = Promise.withResolvers();
+  const { cdp, open, read, type, frame, navigation } = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url.endsWith("/boot.css")) await sheet.promise;
+    if (/\/boot-.*\.mjs$/.test(req.url)) await script.promise;
+    if (req.url.endsWith("/link_web_app.wasm")) await core.promise;
+    return serveRelease(req, res, files);
+  });
+  t.after(() => { sheet.resolve(); script.resolve(); core.resolve(); });
+  await open(390, "/blank");
+  await watchSite(cdp);
+  await controlEmptyTimeout(cdp);
+  await holdStorage(cdp, "() => new Promise(() => {})");
+  const moved = navigation("Page.frameNavigated");
+  await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+  await moved;
+  try {
+    await read(`new Promise(resolve => {
+      const check = () => (document.getElementById("ime") && window.expireEmpty)
+        ? resolve() : setTimeout(check, 2);
+      check();
+    })`);
+    await read("window.expireEmpty()");
+    await read(`new Promise(resolve => {
+      const check = () => !document.documentElement.classList.contains("checking")
+        ? resolve() : setTimeout(check, 2);
+      check();
+    })`);
+    assert.equal(await read("document.activeElement.id"), "ime");
+    await cdp("Input.imeSetComposition", { text: "ni", selectionStart: 2, selectionEnd: 2 });
+    assert.equal(await read('document.getElementById("ime").value'), "ni");
+    await type("你");
+    assert.equal(await read('document.getElementById("ime").value'), "你");
+    assert.deepEqual(await read("uncovered"), []);
+  } finally {
+    sheet.resolve();
+    script.resolve();
+    core.resolve();
+  }
+  await read("opened.then(() => release())");
+  await chatReady(read, frame);
+  assert.equal(await read("document.activeElement.id"), "ime");
+  assert.equal(await read('document.getElementById("ime").value'), "你");
+});
+
+pageTest("typing when HTML pauses right after textarea while boot.css is blocked is captured", async t => {
+  const html = file("index.html").toString();
+  const files = new Set(assets(html));
+  const cut = html.indexOf("</textarea>") + "</textarea>".length;
+  assert(cut > "</textarea>".length);
+  const sheet = Promise.withResolvers(), rest = Promise.withResolvers();
+  const script = Promise.withResolvers(), core = Promise.withResolvers();
+  const { cdp, open, read, frame, navigation } = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url.endsWith("/boot.css")) await sheet.promise;
+    if (/\/boot-.*\.mjs$/.test(req.url)) await script.promise;
+    if (req.url.endsWith("/link_web_app.wasm")) await core.promise;
+    if (files.has(req.url)) return serveRelease(req, res, files);
+    if (req.url !== "/") return res.writeHead(404).end();
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.write(html.slice(0, cut));
+    await rest.promise;
+    res.end(html.slice(cut));
+  });
+  t.after(() => { sheet.resolve(); rest.resolve(); script.resolve(); core.resolve(); });
+  await open(390, "/blank");
+  await watchSite(cdp);
+  await controlEmptyTimeout(cdp);
+  await holdStorage(cdp, "() => new Promise(() => {})");
+  const moved = navigation("Page.frameNavigated");
+  await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+  await moved;
+  try {
+    await read(`new Promise(resolve => {
+      const check = () => document.getElementById("ime") ? resolve() : setTimeout(check, 2);
+      check();
+    })`);
+    await dispatchChars(cdp, "zQ");
+    assert.equal(await read("window.emptyExpired"), false);
+    assert.equal(await read("document.activeElement.id"), "ime");
+    assert.equal(await read('document.getElementById("ime").value'), "zQ");
+    assert.deepEqual(await read("uncovered"), []);
+  } finally {
+    rest.resolve();
+    sheet.resolve();
+    script.resolve();
+    core.resolve();
+  }
+  await read("opened.then(() => release())");
+  await chatReady(read, frame);
+  assert.equal(await read("document.activeElement.id"), "ime");
+  assert.equal(await read('document.getElementById("ime").value'), "zQ");
+});
+
+pageTest("idle open never calls focus on the editor before indexedDB.databases resolves", async t => {
+  const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+  const sheet = Promise.withResolvers(), script = Promise.withResolvers(), core = Promise.withResolvers();
+  const { cdp, open, read, frame, navigation } = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url.endsWith("/boot.css")) await sheet.promise;
+    if (/\/boot-.*\.mjs$/.test(req.url)) await script.promise;
+    if (req.url.endsWith("/link_web_app.wasm")) await core.promise;
+    return serveRelease(req, res, files);
+  });
+  t.after(() => { sheet.resolve(); script.resolve(); core.resolve(); });
+  await open(390, "/blank");
+  await controlEmptyTimeout(cdp);
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.focusEvents = [];
+    const origFocus = HTMLElement.prototype.focus;
+    HTMLElement.prototype.focus = function(...args) {
+      if (this.id === "ime") window.focusEvents.push({ at: performance.now(), listDone: window.listDone });
+      return origFocus.apply(this, args);
+    };
+    window.listDone = false;
+    let resolveList;
+    indexedDB.databases = () => new Promise(r => { resolveList = r; });
+    window.releaseList = list => { window.listDone = true; resolveList?.(list); };
+  ` });
+  const moved = navigation("Page.frameNavigated");
+  await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+  await moved;
+  try {
+    await read(`new Promise(resolve => {
+      const check = () => (document.getElementById("ime") && window.expireEmpty) ? resolve() : setTimeout(check, 2);
+      check();
+    })`);
+    await read("new Promise(resolve => setTimeout(resolve, 40))");
+    assert.equal(await read("window.emptyExpired"), false);
+    assert.deepEqual(await read("window.focusEvents"), []);
+    assert.notEqual(await read("document.activeElement?.id"), "ime");
+    await read("window.releaseList([])");
+    await read(`new Promise(resolve => {
+      const check = () => !document.documentElement.classList.contains("checking") ? resolve() : setTimeout(check, 2);
+      check();
+    })`);
+    assert.equal(await read("document.activeElement.id"), "ime");
+    assert(await read("window.focusEvents.length > 0 && window.focusEvents.every(e => e.listDone)"));
+  } finally {
+    await read("window.releaseList([])").catch(() => {});
+    sheet.resolve();
+    script.resolve();
+    core.resolve();
+  }
+  await chatReady(read, frame);
+});
+
+pageTest("a cached module mounted before the first frame still captures typing before boot.css arrives", async t => {
+  const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+  const sheet = Promise.withResolvers();
+  const { cdp, open, read, frame, navigation } = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url.endsWith("/boot.css")) await sheet.promise;
+    return serveRelease(req, res, files);
+  });
+  t.after(() => sheet.resolve());
+  await open(390, "/blank");
+  await controlEmptyTimeout(cdp);
+  await holdStorage(cdp, "() => new Promise(() => {})");
+  const moved = navigation("Page.frameNavigated");
+  await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+  await moved;
+  try {
+    await read(`new Promise(resolve => {
+      const check = () => performance.getEntriesByName("composer-mounted").length
+        ? resolve() : setTimeout(check, 2);
+      check();
+    })`);
+    assert.equal(await read("document.styleSheets.length"), 0);
+    assert.notEqual(await read("document.activeElement?.id"), "ime");
+    await dispatchChars(cdp, "zQ");
+    assert.equal(await read("document.activeElement.id"), "ime");
+    assert.equal(await read('document.getElementById("ime").value'), "zQ");
+  } finally {
+    sheet.resolve();
+  }
+  await read("opened.then(() => release())");
+  await chatReady(read, frame);
+  assert.equal(await read("document.activeElement.id"), "ime");
+  assert.equal(await read('document.getElementById("ime").value'), "zQ");
+});
+
+pageTest("Space after the first frame does not steal focus back to the editor", async t => {
+  const { open, read, frame, cdp } = await holdHome(t);
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "indexedDB.databases = async () => []" });
+  await open(1280, "/");
+  await frame();
+  assert.equal(await read('performance.getEntriesByName("composer-mounted").length'), 0);
+  await read("document.activeElement?.blur()");
+  assert.equal(await read("document.activeElement === document.body"), true);
+  await cdp("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " });
+  await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+  assert.equal(await read("document.activeElement === document.body"), true);
+  assert.equal(await read('document.getElementById("ime").value'), "");
+});
+
+pageTest("modifier, navigation keys and tab-lock do not trigger early focus", async t => {
+  const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
+  const sheet = Promise.withResolvers(), script = Promise.withResolvers(), core = Promise.withResolvers();
+  const { cdp, open, read, navigation } = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url.endsWith("/boot.css")) await sheet.promise;
+    if (/\/boot-.*\.mjs$/.test(req.url)) await script.promise;
+    if (req.url.endsWith("/link_web_app.wasm")) await core.promise;
+    return serveRelease(req, res, files);
+  });
+  t.after(() => { sheet.resolve(); script.resolve(); core.resolve(); });
+  await open(390, "/blank");
+  await controlEmptyTimeout(cdp);
+  await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
+    window.focusCalls = 0;
+    const origFocus = HTMLElement.prototype.focus;
+    HTMLElement.prototype.focus = function(...args) {
+      if (this.id === "ime") window.focusCalls++;
+      return origFocus.apply(this, args);
+    };
+    indexedDB.databases = () => new Promise(() => {});
+  ` });
+  const moved = navigation("Page.frameNavigated");
+  await cdp("Page.navigate", { url: await read("location.origin + '/'") });
+  await moved;
+  try {
+    await read(`new Promise(resolve => {
+      const check = () => (document.getElementById("ime") && document.getElementById("tab-lock"))
+        ? resolve() : setTimeout(check, 2);
+      check();
+    })`);
+    for (const ev of [
+      { key: "k", code: "KeyK", windowsVirtualKeyCode: 75, modifiers: 2 },
+      { key: "k", code: "KeyK", windowsVirtualKeyCode: 75, modifiers: 1 },
+      { key: "k", code: "KeyK", windowsVirtualKeyCode: 75, modifiers: 4 },
+      { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 },
+      { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
+    ]) {
+      await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...ev });
+      await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...ev });
+      assert.equal(await read("window.focusCalls"), 0, ev.key);
+      if (ev.key !== "Tab") assert.equal(await read("document.activeElement === document.body"), true, ev.key);
+      else await read("document.activeElement?.blur()");
+    }
+    assert.equal(await read("document.activeElement === document.body"), true);
+    assert.equal(await read('document.getElementById("ime").value'), "");
+    await read('document.getElementById("tab-lock").hidden = false');
+    await dispatchChars(cdp, "z");
+    assert.equal(await read("window.focusCalls"), 0);
+    assert.equal(await read("document.activeElement === document.body"), true);
+    await read('document.getElementById("tab-lock").hidden = true');
+    await dispatchChars(cdp, "Q");
+    assert(await read("window.focusCalls > 0"));
+    assert.equal(await read("document.activeElement.id"), "ime");
+    assert.equal(await read('document.getElementById("ime").value'), "Q");
+  } finally {
+    sheet.resolve();
+    script.resolve();
+    core.resolve();
+  }
+});
+
 async function holdStorage(cdp, listing) {
   await cdp("Page.addScriptToEvaluateOnNewDocument", { source: `
     indexedDB.databases = ${listing};
