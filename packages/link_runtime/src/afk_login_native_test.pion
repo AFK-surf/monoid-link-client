@@ -25,15 +25,20 @@ fn aln_header(raw : String, name : String) -> String {
   str_trim(line)
 }
 
-fn aln_get(w : World, target_url : String) -> Int {
+fn aln_get_resp(w : World, target_url : String) -> (Int, String) {
   let req = fetch::request("GET", target_url)
   fetch::allow_http(req)
   fetch::no_redirects(req)
   req.timeout_ms = 5000
   match fetch::send(w, req) {
-    Ok(r) => r.status
-    Err(_) => -1
+    Ok(r) => (r.status, r.body.to_string())
+    Err(_) => (-1, "")
   }
+}
+
+fn aln_get(w : World, target_url : String) -> Int {
+  let (st, _) = aln_get_resp(w, target_url)
+  st
 }
 
 test "afk_desktop_pkce_login_native sends PKCE, nonce, via=desktop, PoP, and rejects spoofed state" (w : World) {
@@ -44,8 +49,12 @@ test "afk_desktop_pkce_login_native sends PKCE, nonce, via=desktop, PoP, and rej
   let seen_body : Mutex[String] = Mutex::new("")
   let seen_raw : Mutex[String] = Mutex::new("")
   let opened_url : Mutex[String] = Mutex::new("")
+  let spoof_err_no_state_status = AtomicInt::new(0)
+  let spoof_err_wrong_state_status = AtomicInt::new(0)
   let spoof_status = AtomicInt::new(0)
   let real_status = AtomicInt::new(0)
+  let oauth_err_http_status = AtomicInt::new(0)
+  let oauth_err_http_body : Mutex[String] = Mutex::new("")
 
   let seed = Bytes::new(32)
   for i in 0..<32 { seed[i] = (i + 11).to_byte() }
@@ -86,13 +95,18 @@ test "afk_desktop_pkce_login_native sends PKCE, nonce, via=desktop, PoP, and rej
               let u = msg.slice(4, msg.length())
               let p = match url::Url::parse(u) { Ok(x) => x; Err(e) => panic(e.message) }
               let q = http::query_params(p.query().unwrap_or(""))
-              let _ = aln_get(w, q.get("redirect_uri").unwrap_or("") + "?error=access_denied")
+              let st = q.get("state").unwrap_or("")
+              let (code, body) = aln_get_resp(w, q.get("redirect_uri").unwrap_or("") + "?error=access_denied&state=" + url_encode_query_native(st))
+              oauth_err_http_status.store(code)
+              oauth_err_http_body.update(fn(_old : String) -> String { body })
             } else {
               let parsed = match url::Url::parse(msg) { Ok(p) => p; Err(e) => panic("bad auth url: " + e.message) }
               let params = http::query_params(parsed.query().unwrap_or(""))
               let redir = params.get("redirect_uri").unwrap_or("")
               let st = params.get("state").unwrap_or("")
-              // Spoofed state must return 400 and keep the listener alive.
+              // Unauthenticated error callbacks and spoofed state must return 400 and keep the listener alive.
+              spoof_err_no_state_status.store(aln_get(w, redir + "?error=access_denied"))
+              spoof_err_wrong_state_status.store(aln_get(w, redir + "?error=access_denied&state=wrong"))
               spoof_status.store(aln_get(w, redir + "?code=bad&state=forged_state"))
               real_status.store(aln_get(w, redir + "?code=good_code_1&state=" + url_encode_query_native(st)))
             }
@@ -120,6 +134,8 @@ test "afk_desktop_pkce_login_native sends PKCE, nonce, via=desktop, PoP, and rej
     aln_must(ok.pop_pk_b64 == expected_pk_b64, "pop_pk_b64")
     let mut wt = 0
     while real_status.load() == 0 && wt < 100 { sleep_ms(w, 10); wt = wt + 1 }
+    aln_must(spoof_err_no_state_status.load() == 400, "error without state must get 400, got " + spoof_err_no_state_status.load().to_string())
+    aln_must(spoof_err_wrong_state_status.load() == 400, "error with wrong state must get 400, got " + spoof_err_wrong_state_status.load().to_string())
     aln_must(spoof_status.load() == 400, "spoofed state must get 400, got " + spoof_status.load().to_string())
     aln_must(real_status.load() == 200, "real callback must get 200, got " + real_status.load().to_string())
 
@@ -157,7 +173,7 @@ test "afk_desktop_pkce_login_native sends PKCE, nonce, via=desktop, PoP, and rej
     let redir_res = afk_desktop_pkce_login_with_key_native(w, relay_url, "https://auth-staging.afk.surf", seed, 10L, cancel_gen, 1, emit)
     aln_must(redir_res is Err("redirect_blocked"), "redirect must be blocked")
 
-    // Verify OAuth error callback returns oauth_error.
+    // Verify OAuth error callback with matching state returns oauth_error and fixed HTTP body.
     let err_emit = fn(ev : link_ui::Ev) -> Unit {
       match ev {
         link_ui::Ev::OpenUrl(u) => { let _ = cb_ch.try_send("ERR:" + u) }
@@ -169,6 +185,12 @@ test "afk_desktop_pkce_login_native sends PKCE, nonce, via=desktop, PoP, and rej
       Err(m) => aln_must(str_starts_with(m, "oauth_error: access_denied"), "oauth error: " + m)
       Ok(_) => panic("expected oauth_error")
     }
+    let mut ewt = 0
+    while oauth_err_http_status.load() == 0 && ewt < 100 { sleep_ms(w, 10); ewt = ewt + 1 }
+    aln_must(oauth_err_http_status.load() == 400, "oauth error http status must be 400")
+    let mut err_body = ""
+    oauth_err_http_body.with_lock(fn(v : String) -> Unit { err_body = v })
+    aln_must(err_body == "Sign-in failed.\n", "oauth error http body must be fixed text, got: " + err_body)
 
     // Verify cancellation via cancel_gen stops listener cleanly.
     let cancel2 = AtomicInt::new(1)
