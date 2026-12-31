@@ -46,7 +46,7 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
   }
   if (pendingCall) window.addEventListener("pagehide", () => { pendingCall = null; }, { once: true });
   // Remember how we arrived before /pair replaces its address with /.
-  const startOnSite = location.pathname === "/" && !pendingHash;
+  const startOnSite = location.pathname === "/" && !pendingHash && !pendingCall;
   // `/pair#…` is the code another device of mine shows; `/pair` alone, on a computer, is to show one. Neither is a way into
   // a chat, nor in the address any more.
   let pairs = back === null || /(?:^|&)state=cm_/.test(back) ? null : { t: "SignInBack", a: [back] };

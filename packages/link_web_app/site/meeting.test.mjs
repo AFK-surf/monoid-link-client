@@ -438,3 +438,35 @@ test("R3: move treats deadline_ms as relative duration, retains candidate remote
     globalThis.clearTimeout = origClearTimeout;
   }
 });
+
+test("R4: startOnSite skips home flash for #call=, LocalChatsCleared resets meeting state, and single hangup menu works", () => {
+  for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
+    const w = wordsFor(lang);
+    assert.ok(w.leaveOnly && w.endForAll, `missing hangup menu labels for ${lang}`);
+  }
+  const bootSrc = fs.readFileSync(new URL("./boot.mjs", import.meta.url), "utf8");
+  assert.match(bootSrc, /startOnSite\s*=\s*location\.pathname\s*===\s*"\/"\s*&&\s*!pendingHash\s*&&\s*!pendingCall/);
+
+  const chatSrc = fs.readFileSync(new URL("./chat.mjs", import.meta.url), "utf8");
+  assert.match(chatSrc, /function clearMeetingState\(\)/);
+  assert.match(chatSrc, /meetingRooms\.clear\(\)/);
+  assert.match(chatSrc, /meetingEventBuffer\.clear\(\)/);
+  assert.match(chatSrc, /meetingUI\?\.clearMeetings\?\.\(\)/);
+  assert.match(chatSrc, /pending\.reject\?\.\(new Error\("cleared"\)\)/);
+
+  const meetingSrc = fs.readFileSync(new URL("./meeting.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(meetingSrc, /addCtrl\(w\.endAll,\s*"stopCircle"/);
+  assert.match(meetingSrc, /ml-hang-menu/);
+  assert.match(meetingSrc, /leaveItem\.onclick = \(\) => \{ closeHangMenu\(\); leaveCall\(false\); \};/);
+  assert.match(meetingSrc, /endItem\.onclick = \(\) => \{ closeHangMenu\(\); leaveCall\(true\); \};/);
+  assert.match(meetingSrc, /clearMeetings\(\)/);
+
+  const meetingCss = fs.readFileSync(new URL("./meeting.css", import.meta.url), "utf8");
+  assert.match(meetingCss, /\.ml-pip\s*\{[^}]*padding-bottom:\s*20px/);
+  assert.match(meetingCss, /\.ml-controls\s*\{[^}]*border-radius:\s*999px/);
+  assert.match(meetingCss, /\.ml-stage\.is-collapsed\s*\{\s*margin:\s*8px 12px;/);
+
+  const chatCss = fs.readFileSync(new URL("./chat.css", import.meta.url), "utf8");
+  assert.match(chatCss, /#chat-bar:has\(\.ml-call-btn\.is-active\)/);
+  assert.match(chatCss, /@media \(max-width: 360px\)/);
+});

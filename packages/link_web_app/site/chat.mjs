@@ -527,6 +527,20 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     }
   }
 
+  function clearMeetingState() {
+    meetingRooms.clear();
+    meetingEventBuffer.clear();
+    for (const [reqId, pending] of meetingPending) {
+      clearTimeout(pending.timer);
+      meetingPending.delete(reqId);
+      pending.reject?.(new Error("cleared"));
+    }
+    meetingInCall = false;
+    meetingUI?.leaveCall(false);
+    meetingUI?.clearMeetings?.();
+    updateCallButton(false);
+  }
+
   function bufferMeetingEvent(args) {
     const cid = args[0];
     if (!cid) return;
@@ -561,7 +575,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         meetingRequest: (cid, op, payloadJson) => new Promise((resolve, reject) => {
           const reqId = ++meetingReqSeq;
           const timer = setTimeout(() => { meetingPending.delete(reqId); reject(new Error("timeout")); }, 20000);
-          meetingPending.set(reqId, { resolve, timer });
+          meetingPending.set(reqId, { resolve, reject, timer });
           if (!command("MeetingRequest", reqId, cid, op, payloadJson)) {
             clearTimeout(timer);
             meetingPending.delete(reqId);
@@ -2076,6 +2090,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     finishInvite(null);
     commaBack = null;
     commaMod?.clearCommaSession?.();
+    clearMeetingState();
     stopActivity();
     clearRing();
     state.pairDone = false;
@@ -2637,6 +2652,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     finishInvite(null);
     commaBack = null;
     commaMod?.clearCommaSession?.();
+    clearMeetingState();
     hold();
     state.clearing = false;
     state.save = null;

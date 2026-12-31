@@ -32,6 +32,8 @@ const WORDS = {
     collapse: "收起",
     expand: "展开",
     hangup: "挂断",
+    leaveOnly: "仅自己离开",
+    endForAll: "全员结束通话",
     endAll: "结束通话",
     drawerTitle: "实时字幕与逐字稿",
     mobileDrawerTitle: "实时逐字稿",
@@ -65,6 +67,8 @@ const WORDS = {
     collapse: "收起",
     expand: "展開",
     hangup: "掛斷",
+    leaveOnly: "僅自己離開",
+    endForAll: "全員結束通話",
     endAll: "結束通話",
     drawerTitle: "即時字幕與逐字稿",
     mobileDrawerTitle: "即時逐字稿",
@@ -98,6 +102,8 @@ const WORDS = {
     collapse: "Collapse",
     expand: "Expand",
     hangup: "Leave",
+    leaveOnly: "Leave only",
+    endForAll: "End for everyone",
     endAll: "End call",
     drawerTitle: "Live captions and transcript",
     mobileDrawerTitle: "Live transcript",
@@ -131,6 +137,8 @@ const WORDS = {
     collapse: "折りたたむ",
     expand: "展開",
     hangup: "退出",
+    leaveOnly: "自分だけ退出",
+    endForAll: "全員の通話を終了",
     endAll: "通話を終了",
     drawerTitle: "リアルタイム字幕と文字起こし",
     mobileDrawerTitle: "文字起こし",
@@ -164,6 +172,8 @@ const WORDS = {
     collapse: "접기",
     expand: "펼치기",
     hangup: "나가기",
+    leaveOnly: "나만 나가기",
+    endForAll: "모두를 위해 종료",
     endAll: "통화 종료",
     drawerTitle: "실시간 자막 및 스크립트",
     mobileDrawerTitle: "실시간 자막",
@@ -1209,6 +1219,8 @@ export function mountMeeting({
   const conversation = root.querySelector("#conversation");
 
   let popover = null;
+  let hangMenu = null;
+  let hangOutsideOff = null;
   let noticeEl = null;
   let noticeTimer = null;
   let stage = null;
@@ -1256,6 +1268,13 @@ export function mountMeeting({
   function closePopover() {
     popover?.remove();
     popover = null;
+  }
+
+  function closeHangMenu() {
+    hangMenu?.remove();
+    hangMenu = null;
+    hangOutsideOff?.();
+    hangOutsideOff = null;
   }
 
   function showNotice(text) {
@@ -1454,6 +1473,7 @@ export function mountMeeting({
 
   function renderStage() {
     if (!inCall) {
+      closeHangMenu();
       stage?.remove();
       stage = null;
       timerEl = null;
@@ -1462,6 +1482,7 @@ export function mountMeeting({
       renderedTranscriptCount = 0;
       return;
     }
+    closeHangMenu();
     if (!stage) {
       stage = el("section", "ml-stage");
       stage.setAttribute("aria-label", w.inCall);
@@ -1595,9 +1616,59 @@ export function mountMeeting({
     if (!isMob) {
       addCtrl(w.collapse, "chevronUp", "", () => { collapsed = true; renderStage(); });
     }
-    addCtrl(w.hangup, "phoneOff", "is-danger", () => leaveCall(false));
     if (!guestMode && canModerate) {
-      addCtrl(w.endAll, "stopCircle", "is-muted", () => leaveCall(true));
+      const wrap = el("div", "ml-hang-wrap");
+      const hangBtn = el("button", "ml-ctrl is-danger");
+      hangBtn.type = "button";
+      hangBtn.setAttribute("aria-label", w.hangup);
+      hangBtn.setAttribute("aria-haspopup", "menu");
+      hangBtn.setAttribute("aria-expanded", "false");
+      hangBtn.title = w.hangup;
+      hangBtn.append(svgIcon("phoneOff"), el("span", "", w.hangup));
+      hangBtn.onclick = ev => {
+        ev.stopPropagation();
+        if (hangMenu) {
+          closeHangMenu();
+          hangBtn.setAttribute("aria-expanded", "false");
+          return;
+        }
+        const menu = el("div", "ml-hang-menu");
+        menu.setAttribute("role", "menu");
+        const leaveItem = el("button", "ml-hang-item", w.leaveOnly);
+        leaveItem.type = "button";
+        leaveItem.setAttribute("role", "menuitem");
+        leaveItem.onclick = () => { closeHangMenu(); leaveCall(false); };
+        const endItem = el("button", "ml-hang-item is-danger", w.endForAll);
+        endItem.type = "button";
+        endItem.setAttribute("role", "menuitem");
+        endItem.onclick = () => { closeHangMenu(); leaveCall(true); };
+        menu.append(leaveItem, endItem);
+        wrap.append(menu);
+        hangMenu = menu;
+        hangBtn.setAttribute("aria-expanded", "true");
+        const onDoc = e => {
+          if (hangMenu && !wrap.contains(e.target)) {
+            closeHangMenu();
+            hangBtn.setAttribute("aria-expanded", "false");
+          }
+        };
+        const onKey = e => {
+          if (e.key === "Escape") {
+            closeHangMenu();
+            hangBtn.setAttribute("aria-expanded", "false");
+          }
+        };
+        document.addEventListener("pointerdown", onDoc, true);
+        document.addEventListener("keydown", onKey, true);
+        hangOutsideOff = () => {
+          document.removeEventListener("pointerdown", onDoc, true);
+          document.removeEventListener("keydown", onKey, true);
+        };
+      };
+      wrap.append(hangBtn);
+      controls.append(wrap);
+    } else {
+      addCtrl(w.hangup, "phoneOff", "is-danger", () => leaveCall(false));
     }
     main.append(controls);
     body.append(main);
@@ -1900,6 +1971,14 @@ export function mountMeeting({
       if (!channelId) return;
       if (info && info.call_id) roomMeetings.set(channelId, info);
       else roomMeetings.delete(channelId);
+    },
+    clearMeetings() {
+      roomMeetings.clear();
+      transcript.length = 0;
+      renderedTranscriptCount = 0;
+      liveCaption = "";
+      if (transcriptListEl) transcriptListEl.replaceChildren();
+      if (liveCaptionEl) { liveCaptionEl.textContent = ""; liveCaptionEl.hidden = true; }
     },
     receiveMeetingEvent(channelId, seq, senderId, speaker, fromMe, sentAtMs, bodyJson) {
       const ev = parseMeetingEventBody(bodyJson);
