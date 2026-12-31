@@ -84,6 +84,21 @@ function rememberSend(e) {
     field.toggleAttribute("data-send", !!field.value.trim());
   }
 }
+// Before stylesheets arrive, move focus on the first printable or IME key
+// so the browser delivers that keystroke straight into the composer without
+// paying a focus cost on idle opens. Keep it alive if a cached module mounts
+// before the first frame, and remove it once the first frame runs so Space
+// scrolling works normally afterward.
+function focusOnKey(e) {
+  if (joining || embedded || location.hash || document.activeElement !== document.body ||
+      e.ctrlKey || e.metaKey || e.altKey || !(e.key?.length === 1 || e.key === "Process")) return;
+  const editor = document.getElementById("ime");
+  if (editor?.autofocus && !document.querySelector("#boot:not([hidden]), #tab-lock:not([hidden])")) {
+    editor.focus({ preventScroll: true });
+  }
+}
+document.addEventListener("keydown", focusOnKey, true);
+requestAnimationFrame(() => document.removeEventListener("keydown", focusOnKey, true));
 document.addEventListener("keydown", rememberSend, { signal });
 document.addEventListener("beforeinput", rememberSend, { signal });
 document.addEventListener("pointerdown", intoEditor, { signal });
@@ -219,6 +234,11 @@ async function firstVisit() {
     cancelAnimationFrame(frame);
     reserveEditor();
     if (show && !attempt && !location.hash && !document.querySelector("#boot:not([hidden])")) first?.showSite();
+    const editor = document.getElementById("ime");
+    if (editor?.autofocus && document.activeElement === document.body &&
+        !attempt && !location.hash && !document.querySelector("#boot:not([hidden])")) {
+      editor.focus({ preventScroll: true });
+    }
   } finally {
     clearTimeout(timer);
     html.classList.remove("checking");

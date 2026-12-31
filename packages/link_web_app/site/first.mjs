@@ -61,7 +61,8 @@ export function placeEditor(w, app, phone, signal) {
   // before the first paint, even at twice the normal font size.
   const field = new ResizeObserver(() => {
     field.disconnect();
-    if (root.classList.contains("reserve") && !document.body.scrollTop && document.activeElement === document.body) {
+    if (root.classList.contains("reserve") && !editor.hasAttribute("data-touched") && !document.body.scrollTop &&
+        (document.activeElement === document.body || document.activeElement === editor)) {
       editor.scrollIntoView({ block: "nearest", behavior: "instant" });
     }
   });
@@ -83,7 +84,6 @@ export function placeEditor(w, app, phone, signal) {
     // keystroke. If storage needs opening, leave the editor in view.
     if (document.documentElement.classList.contains("checking")) {
       document.body.scrollTop = 0;
-      if (editor.autofocus && document.activeElement === document.body) editor.focus({ preventScroll: true });
     }
   };
   return actions;
