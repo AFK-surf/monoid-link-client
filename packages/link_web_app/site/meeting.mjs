@@ -476,6 +476,17 @@ function stopAllTracks(stream) {
   }
 }
 
+function bindTrackEnded(track, handler) {
+  if (!track || typeof handler !== "function") return;
+  if (typeof track.addEventListener === "function") {
+    track.addEventListener("ended", handler, { once: true });
+  } else {
+    track.onended = handler;
+  }
+}
+
+const STARTED_REJOIN_COOLDOWN_MS = 55_000;
+
 // WebRTC + WS signaling engine aligned strictly with monoid-stream
 // `ws_protocol.gleam` and `stream_bridge.js`.
 export function createMeetingClient({
@@ -505,6 +516,7 @@ export function createMeetingClient({
   let session = null;
   let closed = false;
   let clientGen = 0;
+  let connectSeq = 0;
   let camOpSeq = 0;
   let screenOpSeq = 0;
   let micOn = !!initialMicOn;
@@ -683,6 +695,10 @@ export function createMeetingClient({
       }
     }
     const scrTrack = firstLiveTrack(screenStream?.getVideoTracks?.());
+    if (screenOn && !scrTrack) {
+      screenOn = false;
+      screenStream = null;
+    }
     const cameraEncodings = [{ maxBitrate: 1200000 }];
     const screenEncodings = [{ maxBitrate: 2500000 }];
 
@@ -793,6 +809,7 @@ export function createMeetingClient({
         }
         await buildOfferAndSend(conn);
         if (isCurrent) {
+          sendMediaState(conn.ws);
           if (!connectedOnce) {
             connectedOnce = true;
             const hasParticipants = Array.isArray(msg.participants);
@@ -975,6 +992,18 @@ export function createMeetingClient({
     cancelPendingMove();
     if (closed) return;
     if (reconnectAttempt >= reconnectBackoffsMs.length) {
+      disposeConn(active);
+      active = null;
+      if (localStream) {
+        stopAllTracks(localStream);
+        localStream = null;
+      }
+      if (screenStream) {
+        stopAllTracks(screenStream);
+        screenStream = null;
+      }
+      camOn = false;
+      screenOn = false;
       reconnectFailed = true;
       reconnecting = false;
       onError("connection_lost");
@@ -998,7 +1027,14 @@ export function createMeetingClient({
     if (!err) return false;
     if (err.terminal === true || err.code === "call_mismatch") return true;
     const status = Number(err.status);
-    return status === 404 || status === 409 || status === 410;
+    return status === 401 || status === 403 || status === 404 || status === 409 || status === 410;
+  }
+
+  function terminalReasonForRefreshError(err) {
+    if (err?.code === "call_mismatch") return "call_mismatch";
+    const status = Number(err?.status);
+    if (status === 401 || status === 403) return "auth_expired";
+    return "meeting_ended";
   }
 
   function abortForEndedOrMismatch(reason) {
@@ -1025,9 +1061,11 @@ export function createMeetingClient({
       } catch (err) {
         if (closed || myGen !== clientGen) return false;
         if (isTerminalRefreshError(err)) {
-          abortForEndedOrMismatch(err?.code === "call_mismatch" ? "call_mismatch" : "meeting_ended");
+          abortForEndedOrMismatch(terminalReasonForRefreshError(err));
           return false;
         }
+        scheduleReconnect();
+        return false;
       }
     }
     const cands = (Array.isArray(nextSession?.candidate_pops) ? nextSession.candidate_pops : [])
@@ -1092,6 +1130,7 @@ export function createMeetingClient({
   }
 
   async function handleTicketExpiry() {
+    if (closed) return false;
     const myGen = clientGen;
     const expectedCallId = String(session?.call_id || "");
     if (typeof refreshTicket === "function") {
@@ -1102,22 +1141,41 @@ export function createMeetingClient({
           abortForEndedOrMismatch("call_mismatch");
           return false;
         }
-        session = nextSession;
-        const chosen = await pickBestPop(session.candidate_pops, fetchImpl);
-        if (closed || myGen !== clientGen) return false;
-        const pop = chosen?.pop || session.candidate_pops?.[0] || null;
-        if (pop) {
-          active = openConnection(pop, session.ticket, false);
-          return true;
+        const validPops = (Array.isArray(nextSession.candidate_pops) ? nextSession.candidate_pops : [])
+          .filter(p => normalizePopBase(p));
+        if (!validPops.length) {
+          disconnect(false);
+          onError("no_pop");
+          emitState({ connected: false, reconnecting: false, reconnectFailed: true });
+          return false;
         }
+        session = nextSession;
+        let pop = validPops[0];
+        if (validPops.length > 1) {
+          const chosen = await pickBestPop(validPops, fetchImpl, 2200, 80);
+          if (closed || myGen !== clientGen) return false;
+          pop = chosen?.pop || validPops[0];
+        }
+        const nextConn = openConnection(pop, session.ticket, false);
+        if (!nextConn) {
+          disconnect(false);
+          onError("ws_unavailable");
+          emitState({ connected: false, reconnecting: false, reconnectFailed: true });
+          return false;
+        }
+        active = nextConn;
+        return true;
       } catch (err) {
         if (closed || myGen !== clientGen) return false;
         if (isTerminalRefreshError(err)) {
-          abortForEndedOrMismatch(err?.code === "call_mismatch" ? "call_mismatch" : "meeting_ended");
+          abortForEndedOrMismatch(terminalReasonForRefreshError(err));
           return false;
         }
+        scheduleReconnect();
+        return false;
       }
     }
+    disconnect(false);
     onError("ticket_expired");
     emitState({ connected: false, expired: true });
     return false;
@@ -1125,9 +1183,8 @@ export function createMeetingClient({
 
   async function connect(initialSession) {
     closed = false;
-    const myGen = ++clientGen;
-    camOpSeq++;
-    screenOpSeq++;
+    const myGen = clientGen;
+    const myConnect = ++connectSeq;
     connectedOnce = false;
     clearReconnect();
     reconnectAttempt = 0;
@@ -1138,10 +1195,11 @@ export function createMeetingClient({
     if (validPops.length > 1) {
       // Cap cold PoP probing so a single stalled region never holds join open for 4.5s.
       const chosen = await pickBestPop(validPops, fetchImpl, 2200, 80);
-      if (closed || myGen !== clientGen) return false;
+      if (closed || myGen !== clientGen || myConnect !== connectSeq) return false;
       pop = chosen?.pop || validPops[0] || null;
     }
     if (!pop) {
+      disconnect(false);
       onError("no_pop");
       return false;
     }
@@ -1149,6 +1207,7 @@ export function createMeetingClient({
     popIdx = idx >= 0 ? idx : 0;
     active = openConnection(pop, session.ticket, false);
     if (!active) {
+      disconnect(false);
       onError("ws_unavailable");
       return false;
     }
@@ -1159,6 +1218,7 @@ export function createMeetingClient({
   function disconnect(notify = true) {
     closed = true;
     clientGen++;
+    connectSeq++;
     camOpSeq++;
     screenOpSeq++;
     clearReconnect();
@@ -1222,6 +1282,16 @@ export function createMeetingClient({
           return;
         }
         const vt = vs?.getVideoTracks?.()[0];
+        if (vt) {
+          bindTrackEnded(vt, () => {
+            if (closed || myGen !== clientGen) return;
+            if (firstLiveTrack(localStream?.getVideoTracks?.())) return;
+            camOn = false;
+            active?.camSender?.replaceTrack?.(null)?.catch?.(() => {});
+            sendMediaState();
+            emitState();
+          });
+        }
         if (vt && active?.camSender) {
           await active.camSender.replaceTrack(vt);
           if (closed || myGen !== clientGen || myOp !== camOpSeq || !camOn) {
@@ -1232,6 +1302,10 @@ export function createMeetingClient({
         }
         if (!localStream) localStream = vs;
         else if (vt && localStream.addTrack) localStream.addTrack(vt);
+        if (vt?.readyState === "ended") {
+          camOn = false;
+          active?.camSender?.replaceTrack?.(null)?.catch?.(() => {});
+        }
       } catch {
         if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
         camOn = false;
@@ -1273,15 +1347,15 @@ export function createMeetingClient({
     const vtrack = stream?.getVideoTracks?.()[0];
     if (vtrack) {
       try { vtrack.contentHint = "detail"; } catch {}
-      vtrack.onended = () => {
+      bindTrackEnded(vtrack, () => {
         if (closed || myGen !== clientGen || screenStream !== stream) return;
         screenStream = null;
         screenOn = false;
-        active?.screenSender?.replaceTrack?.(null).catch?.(() => {});
+        active?.screenSender?.replaceTrack?.(null)?.catch?.(() => {});
         sendMediaState();
         sendViewportSubscribe();
         emitState();
-      };
+      });
     }
     if (active?.screenSender && vtrack) {
       try { await active.screenSender.replaceTrack(vtrack); } catch {}
@@ -1290,6 +1364,15 @@ export function createMeetingClient({
         try { active?.screenSender?.replaceTrack?.(null)?.catch?.(() => {}); } catch {}
         return null;
       }
+    }
+    if (vtrack?.readyState === "ended") {
+      screenStream = null;
+      screenOn = false;
+      active?.screenSender?.replaceTrack?.(null)?.catch?.(() => {});
+      sendMediaState();
+      sendViewportSubscribe();
+      emitState();
+      return null;
     }
     screenStream = stream;
     screenOn = true;
@@ -1429,6 +1512,7 @@ export function mountMeeting({
   let clearGen = 0;
   let lastStageKey = "";
   const startedCallIds = new Set();
+  const lastLeftAtByCallId = new Map();
   const MAX_STARTED_CALL_IDS = 64;
   function markStartedCallId(id) {
     const key = String(id || "");
@@ -1440,6 +1524,17 @@ export function mountMeeting({
       startedCallIds.delete(oldest);
     }
     startedCallIds.add(key);
+  }
+  function markLastLeftAt(id, atMs = Date.now()) {
+    const key = String(id || "");
+    if (!key) return;
+    if (lastLeftAtByCallId.has(key)) lastLeftAtByCallId.delete(key);
+    while (lastLeftAtByCallId.size >= MAX_STARTED_CALL_IDS) {
+      const oldest = lastLeftAtByCallId.keys().next().value;
+      if (oldest === undefined) break;
+      lastLeftAtByCallId.delete(oldest);
+    }
+    lastLeftAtByCallId.set(key, atMs);
   }
   let participants = [];
   let speakers = new Set();
@@ -1529,16 +1624,24 @@ export function mountMeeting({
     hangTriggerEl?.setAttribute?.("aria-expanded", "false");
   }
 
-  function showNotice(text) {
+  function clearNotice() {
     clearTimeout(noticeTimer);
+    noticeTimer = null;
     noticeEl?.remove();
+    noticeEl = null;
+  }
+
+  function showNotice(text, persist = false) {
+    clearNotice();
     noticeEl = el("div", "ml-guest-banner ml-float-notice", text);
     noticeEl.setAttribute("role", "alert");
     root.append(noticeEl);
-    noticeTimer = setTimeout(() => {
-      noticeEl?.remove();
-      noticeEl = null;
-    }, 5000);
+    if (!persist) {
+      noticeTimer = setTimeout(() => {
+        noticeEl?.remove();
+        noticeEl = null;
+      }, 5000);
+    }
   }
 
   function stopRemoteAudio() {
@@ -1576,6 +1679,32 @@ export function mountMeeting({
     inCall = !!next;
     root?.classList?.toggle?.("is-meeting-guest", !!(inCall && guestMode));
     onInCallChange(inCall);
+  }
+
+  function failAndTeardownCall(message) {
+    const cid = callId;
+    if (cid) markLastLeftAt(cid, Date.now());
+    sessionGen++;
+    camToggleSeq++;
+    screenToggleSeq++;
+    stopMediaAndTimer();
+    activeRoomId = "";
+    callId = "";
+    myParticipantId = "";
+    canModerate = false;
+    guestMode = false;
+    guestError = "";
+    connecting = false;
+    reconnecting = false;
+    connectionLost = false;
+    camOn = false;
+    screenOn = false;
+    collapsed = false;
+    participants = [];
+    speakers = new Set();
+    setInCall(false);
+    renderStage();
+    if (message) showNotice(message, true);
   }
 
   function updateTimerOnly() {
@@ -1927,8 +2056,9 @@ export function mountMeeting({
           stopAllTracks(s);
           return;
         }
-        screenOn = !!s;
-        screenStream = s || null;
+        const st = targetClient?.getState?.();
+        screenOn = !!(s && st?.screenOn !== false);
+        screenStream = screenOn ? s : null;
         renderStage();
       });
     }
@@ -2040,9 +2170,12 @@ export function mountMeeting({
         connecting = false;
         const remoteCount = info?.remoteParticipantsCount;
         const aloneInRoom = typeof remoteCount === "number" && Number.isFinite(remoteCount) && remoteCount === 0;
-        if (allowSendStarted && !startedSent && !guestMode && roomId && callId && (!startedCallIds.has(callId) || aloneInRoom)) {
+        const lastLeftAt = lastLeftAtByCallId.get(callId);
+        const rejoinedAfterCooldown = typeof lastLeftAt === "number" && (Date.now() - lastLeftAt >= STARTED_REJOIN_COOLDOWN_MS);
+        if (allowSendStarted && !startedSent && !guestMode && roomId && callId && (!startedCallIds.has(callId) || aloneInRoom || rejoinedAfterCooldown)) {
           startedSent = true;
           markStartedCallId(callId);
+          lastLeftAtByCallId.delete(callId);
           const startedBody = buildMeetingLifecycleBody({
             kind: "started",
             callId,
@@ -2125,14 +2258,20 @@ export function mountMeeting({
         speakers = new Set(st.speakers || []);
         renderStageIfChanged();
       },
-      onEnded: () => {
-        if (gen === sessionGen) leaveCall(false);
+      onEnded: reason => {
+        if (gen !== sessionGen) return;
+        if (reason === "auth_expired" || reason === "ticket_expired") {
+          failAndTeardownCall(guestMode ? w.guestExpired : w.connectionLost);
+        } else {
+          leaveCall(false);
+        }
       },
       onError: err => {
         if (gen !== sessionGen) return;
-        if (err === "ticket_expired") guestError = w.guestExpired;
-        else if (err === "connection_lost") connectionLost = true;
-        renderStage();
+        if (err === "ticket_expired") failAndTeardownCall(w.guestExpired);
+        else if (err === "no_pop" || err === "ws_unavailable") failAndTeardownCall(guestMode ? w.guestExpired : w.callFailed);
+        else if (err === "connection_lost") failAndTeardownCall(w.connectionLost);
+        else renderStage();
       },
       refreshTicket: guestMode ? null : async (expectedCallId) => {
         const expected = String(expectedCallId || callId || "");
@@ -2148,7 +2287,7 @@ export function mountMeeting({
         if (!r2?.ok) {
           const err = new Error("refresh_failed");
           err.status = Number(r2?.status) || 0;
-          err.terminal = err.status === 404 || err.status === 409 || err.status === 410;
+          err.terminal = err.status === 401 || err.status === 403 || err.status === 404 || err.status === 409 || err.status === 410;
           throw err;
         }
         let next = null;
@@ -2172,6 +2311,7 @@ export function mountMeeting({
 
   async function beginCall(roomId) {
     closePopover();
+    clearNotice();
     const myGen = ++sessionGen;
     stopMediaAndTimer();
     activeRoomId = roomId;
@@ -2210,12 +2350,7 @@ export function mountMeeting({
       }));
       if (myGen !== sessionGen) return;
       if (!res?.ok) {
-        sessionGen++;
-        connecting = false;
-        setInCall(false);
-        stopMediaAndTimer();
-        renderStage();
-        showNotice(w.callFailed);
+        failAndTeardownCall(w.callFailed);
         return;
       }
       const session = JSON.parse(res.body || "{}");
@@ -2235,20 +2370,18 @@ export function mountMeeting({
       renderStage();
       timerHandle = setInterval(updateTimerOnly, 1000);
       if (myGen !== sessionGen) return;
-      await client.connect(session);
+      const ok = await client.connect(session);
+      if (myGen !== sessionGen) return;
+      if (!ok) failAndTeardownCall(w.callFailed);
     } catch {
       if (myGen !== sessionGen) return;
-      sessionGen++;
-      connecting = false;
-      setInCall(false);
-      stopMediaAndTimer();
-      renderStage();
-      showNotice(w.callFailed);
+      failAndTeardownCall(w.callFailed);
     }
   }
 
   async function redeemAndJoin(token) {
     closePopover();
+    clearNotice();
     const myGen = ++sessionGen;
     stopMediaAndTimer();
     guestMode = true;
@@ -2283,16 +2416,12 @@ export function mountMeeting({
       renderStage();
       timerHandle = setInterval(updateTimerOnly, 1000);
       if (myGen !== sessionGen) return;
-      await client.connect(session);
+      const ok = await client.connect(session);
+      if (myGen !== sessionGen) return;
+      if (!ok) failAndTeardownCall(w.guestExpired);
     } catch {
       if (myGen !== sessionGen) return;
-      sessionGen++;
-      stopMediaAndTimer();
-      connecting = false;
-      callStartMs = Date.now();
-      guestError = w.guestExpired;
-      setInCall(true);
-      renderStage();
+      failAndTeardownCall(w.guestExpired);
     }
   }
 
@@ -2305,6 +2434,7 @@ export function mountMeeting({
     const shouldEndForAll = !!(endForAll && !wasGuest && wasModerator && rid && cid);
 
     // Tear down local media, SFU connection, and UI immediately (< 16ms perceived hangup).
+    if (cid) markLastLeftAt(cid, Date.now());
     sessionGen++;
     camToggleSeq++;
     screenToggleSeq++;
@@ -2414,8 +2544,10 @@ export function mountMeeting({
     clearMeetings() {
       clearGen++;
       closePopover();
+      clearNotice();
       roomMeetings.clear();
       startedCallIds.clear();
+      lastLeftAtByCallId.clear();
     },
     receiveMeetingEvent(channelId, _seq, _senderId, _speaker, _fromMe, sentAtMs, bodyJson) {
       const ev = parseMeetingEventBody(bodyJson);
@@ -2425,6 +2557,7 @@ export function mountMeeting({
         markStartedCallId(ev.call_id);
       } else if (ev.kind === "ended") {
         roomMeetings.delete(channelId);
+        if (ev.call_id) lastLeftAtByCallId.delete(ev.call_id);
         if (inCall && channelId === activeRoomId && (!ev.call_id || ev.call_id === callId)) {
           leaveCall(false);
         }
