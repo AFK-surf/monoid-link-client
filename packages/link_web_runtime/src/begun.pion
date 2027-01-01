@@ -242,12 +242,14 @@ fn post_chat(r : WebRuntime, ch : StoredChannel, my_chain : link_core::PersonCha
   api_request(r, "POST", "/api/v1/channels", made.body, true, true, fn(st : Int, resp : String) -> Unit {
     remove_str(r.in_flight_creates, cid)
     let ch = match r.state.find_channel(cid) { Some(ch) => ch; None => return () }
+    let deletes = ch.pending_op == "delete"
     let leaves = ch.pending_op == "leave"
     // (another try was quicker: what this one says of the chat is old)
     let known = !ch.is_begun()
     if known || parse_http_status_ok(st) || st == 409 {
       // (409: it has the chat since a try whose answer was lost)
       if !known { chat_is_there(r, ch, if st == 409 { None } else { Some(made) }) }
+      if deletes { return delete_chat(r, cid) }
       if !known && leaves { return leave_chat(r, cid) }
       // (they were given another link meanwhile, which has its own tries, or left the chat)
       if p.gone { return () }
@@ -262,7 +264,20 @@ fn post_chat(r : WebRuntime, ch : StoredChannel, my_chain : link_core::PersonCha
       r.state.upsert_channel(ch)
       save_state(r)
     }
-    if leaves { leave_chat(r, cid) } else { told(Some(link_ui::Notice::Failed(link_ui::why_of_status(st, resp)))) }
+    if deletes {
+      if ch.begun == Begun::Here || st == 404 || parse_error_code(resp) == "not_found" {
+        purge_deleted_channel(r, cid)
+      } else {
+        ch.pending_op = ""
+        r.state.upsert_channel(ch)
+        save_state(r)
+        (r.emit)(link_ui::Ev::StatusNotice(notice_for_box_too_old(r.page, resp, link_ui::Notice::NotDeleted)))
+      }
+    } else if leaves {
+      leave_chat(r, cid)
+    } else {
+      told(Some(link_ui::Notice::Failed(link_ui::why_of_status(st, resp))))
+    }
   })
 }
 
@@ -309,6 +324,122 @@ fn leave_chat(r : WebRuntime, cid : String) -> Unit {
     (r.emit)(link_ui::Ev::ChatUndone(cid, link_ui::Undone::Leave(st == 0)))
     (r.emit)(link_ui::Ev::StatusNotice(notice_for_box_too_old(r.page, resp, link_ui::Notice::NotLeft)))
   })
+}
+
+/// Removes every trace of `cid` from memory and persisted state on this device, marks it deleted so
+/// multi-device backfill does not resurrect it, and notifies the page (`Ev::ChatDeleted`).
+fn purge_deleted_channel(r : WebRuntime, cid : String) -> Unit {
+  if cid == "" { return () }
+  let link_ids : Array[String] = []
+  for p in r.state.pending_invites {
+    if p.channel_id == cid { link_ids.push(p.link_id) }
+  }
+  for lid in link_ids {
+    remove_str(r.admitting_links, lid)
+    remove_str(r.withdrawing_links, lid)
+  }
+  let cards : Array[String] = []
+  for pair in r.card_channels {
+    if pair.1 == cid { cards.push(pair.0) }
+  }
+  for p in r.page.promised {
+    if p.place == cid || has_str(cards, p.place) { let_go_of(p) }
+  }
+  forget_gone(r.page)
+  keep_if(r.card_channels, fn(pair : (String, String)) -> Bool { pair.1 != cid })
+  remove_str(r.in_flight_creates, cid)
+  r.create_tries.remove(cid)
+  remove_str(r.pending_claims, cid)
+  remove_str(r.active_syncs, cid)
+  remove_str(r.dirty_syncs, cid)
+  remove_str(r.failed_syncs, cid)
+  remove_str(r.wrong_syncs, cid)
+  remove_str(r.refresh_all_pending, cid)
+  remove_str(r.ws_subscribed, cid)
+  remove_str(r.here_anew, cid)
+  r.here.remove(cid)
+  r.here_left.remove(cid)
+  if r.here_said == cid {
+    r.here_said = ""
+    r.here_said_ms = 0L
+  }
+  r.unseen_told.remove(cid)
+  r.waits.remove(cid)
+  r.told_changes.remove(cid)
+  r.changes_by.remove(cid)
+  remove_str(r.mend_tried, cid)
+  keep_if(r.mending, fn(m : Mending) -> Bool { m.cid != cid })
+  keep_if(r.sync_waiters, fn(w : (String, (Bool) -> Unit)) -> Bool { w.0 != cid })
+  remove_str(r.sending, cid)
+  keep_if(r.send_rests, fn(one : SendRest) -> Bool { one.chat_id != cid })
+  keep_if(r.manual_send_keys, fn(k : (String, String)) -> Bool { k.0 != cid })
+  keep_if(r.verified_rosters, fn(x : (String, link_core::RosterState)) -> Bool { x.0 != cid })
+  keep_if(r.verified_roster_hashes, fn(x : (String, Array[Bytes])) -> Bool { x.0 != cid })
+  r.state.record_deleted_channel(cid)
+  let unsent_changed = r.state.drop_channel(cid)
+  if r.state.user_id == "" && r.state.channels.length() == 0 {
+    if can_save_state(r.page.store_corrupt, r.page.tab_locked, r.page.boot_store_done) && !gives_way(r) {
+      store_state(r.page, r.at, r.state)
+    }
+  } else {
+    save_state(r)
+  }
+  if r.page.up == Up::Chat(cid) {
+    r.page.up = Up::List
+  }
+  if unsent_changed {
+    emit_unsent_messages(r)
+  }
+  (r.emit)(link_ui::Ev::Unseen(cid, link_ui::Unseen::Nothing))
+  (r.emit)(link_ui::Ev::ChatDeleted(cid))
+  tell_kept_elsewhere(r.page)
+}
+
+/// Leaves (if still present on the server) and permanently deletes a single chat from this device.
+fn delete_chat(r : WebRuntime, cid : String) -> Unit {
+  if cid == "" { return () }
+  let ch = match r.state.find_channel(cid) {
+    Some(ch) => ch
+    None => {
+      if has_str(r.state.deleted_channel_ids, cid) {
+        (r.emit)(link_ui::Ev::ChatDeleted(cid))
+      }
+      return ()
+    }
+  }
+  let local_only = ch.begun == Begun::Here || (ch.over && (ch.over_reason == "left" || ch.over_reason == "ended_by"))
+  if local_only {
+    purge_deleted_channel(r, cid)
+    return ()
+  }
+  let prev_op = ch.pending_op
+  if has_str(r.in_flight_creates, cid) {
+    ch.pending_op = "delete"
+    r.state.upsert_channel(ch)
+    save_state(r)
+    return ()
+  }
+  let gen = r.state_gen
+  let req_device_id = r.state.device_id
+  leave_channel_full(r, cid, fn() -> Unit {
+    if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) { return () }
+    purge_deleted_channel(r, cid)
+  }, fn(st : Int, resp : String) -> Unit {
+    if !matches_req_identity(gen, r.state_gen, req_device_id, r.state.device_id) { return () }
+    if st == 404 || parse_error_code(resp) == "not_found" {
+      purge_deleted_channel(r, cid)
+      return ()
+    }
+    match r.state.find_channel(cid) {
+      Some(c) if c.pending_op != prev_op && prev_op != "delete" => {
+        c.pending_op = prev_op
+        r.state.upsert_channel(c)
+        save_state(r)
+      }
+      _ => ()
+    }
+    (r.emit)(link_ui::Ev::StatusNotice(notice_for_box_too_old(r.page, resp, link_ui::Notice::NotDeleted)))
+  }, quiet=true)
 }
 
 // ---- The link into it ----
