@@ -3379,3 +3379,88 @@ test("leaveCall(true) closes stage immediately, sends ended only after 200, seri
     }
   }
 });
+
+test("single-PoP connect skips /healthz probe and pre-welcome close triggers fast PoP failover", async () => {
+  // (a) Single candidate PoP connects directly with 0 /healthz fetches.
+  {
+    const sockets = [];
+    let healthFetches = 0;
+    class FakeWS {
+      constructor(url) { this.url = url; this.readyState = 1; sockets.push(this); }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    const client = createMeetingClient({
+      WebSocketImpl: FakeWS,
+      RTCPeerConnectionImpl: undefined,
+      fetchImpl: async () => { healthFetches++; return { ok: true, status: 200 }; },
+    });
+    await client.connect({
+      call_id: "call-1pop",
+      ticket: "tok-1pop",
+      exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+      candidate_pops: [{ public_signaling_url: "https://only.pop.monoid.stream" }],
+    });
+    assert.equal(healthFetches, 0, "single-PoP session must skip /healthz probe");
+    assert.equal(sockets.length, 1);
+    assert.match(sockets[0].url, /^wss:\/\/only\.pop\.monoid\.stream\/ws\/meeting/);
+    client.disconnect(false);
+  }
+
+  // (b) Pre-welcome WS close on multi-PoP session fails over rapidly (50ms instead of 1000ms).
+  {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const recorded = [];
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms === 50 || ms === 1000 || ms === 2000 || ms === 4000) {
+        recorded.push({ fn, ms });
+        return { fake: true };
+      }
+      return origSetTimeout(fn, ms, ...args);
+    };
+    globalThis.clearTimeout = t => {
+      if (t?.fake) return;
+      origClearTimeout(t);
+    };
+    try {
+      const sockets = [];
+      class FakeWS {
+        constructor(url) { this.url = url; this.readyState = 1; sockets.push(this); }
+        send() {}
+        close() { this.readyState = 3; }
+      }
+      const client = createMeetingClient({
+        WebSocketImpl: FakeWS,
+        RTCPeerConnectionImpl: undefined,
+        fetchImpl: async () => ({ ok: true, status: 200 }),
+      });
+      await client.connect({
+        call_id: "call-ff",
+        ticket: "tok-ff",
+        exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+        candidate_pops: [
+          { public_signaling_url: "https://a.ff.monoid.stream" },
+          { public_signaling_url: "https://b.ff.monoid.stream" },
+        ],
+      });
+      assert.equal(sockets.length, 1);
+      // Unexpected close BEFORE welcome -> fast 50ms failover!
+      sockets[0].onopen();
+      sockets[0].onclose();
+      assert.equal(recorded[0].ms, 50, "first pre-welcome close must fail over in 50ms");
+      recorded[0].fn();
+      await new Promise(r => origSetTimeout(r, 10));
+      assert.equal(sockets.length, 2);
+      assert.notEqual(new URL(sockets[1].url).origin, new URL(sockets[0].url).origin);
+
+      // After a subsequent close (attempt 2), normal backoff resumes.
+      sockets[1].onclose();
+      assert.equal(recorded[1].ms, 2000);
+      client.disconnect(false);
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+    }
+  }
+});
