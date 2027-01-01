@@ -1896,10 +1896,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     pair.id = "menu-pair";
     pair.prepend(menuIcon("M8 3h8q2 0 2 2v14q0 2-2 2H8q-2 0-2-2V5q0-2 2-2Zm3 15h2"));
     updates.push(() => { pair.hidden = !state.signedIn; pair.disabled = !canPair(); });
-    const privacy = button(w.privacy, showPrivacy);
-    privacy.id = "menu-privacy";
-    privacy.prepend(menuIcon("M4 6l8-3 8 3v5q0 7-8 10-8-3-8-10Zm5 6 2 2 4-5"));
-    buttons.push(account, pair, privacy);
+    buttons.push(account, pair);
     if (download) {
       const app = download(Object.assign(element("a", w.download), { id: "menu-app" }));
       app.prepend(menuIcon("M12 3v12m-5-5 5 5 5-5M4 16v3q0 2 2 2h12q2 0 2-2v-3"));
@@ -2068,9 +2065,13 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       const manage = accountRow(button(w.devices, openDevices), "M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 13.5v-7ZM8.5 20h7M12 16v4");
       manage.id = "open-devices";
       const group = body.querySelector(".account-group");
-      if (group) group.insertBefore(manage, byId("account-info"));
+      if (group) group.insertBefore(manage, byId("get-app"));
       else body.insertBefore(manage, body.querySelector(".danger"));
-    } else entry?.remove();
+      state.updateOptions?.();
+    } else if (entry) {
+      entry.remove();
+      state.updateOptions?.();
+    }
   }
 
   function showPrivacy() {
@@ -2162,21 +2163,22 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       const group = element("div", "", "account-group");
       const pair = accountRow(button(syncLabel, startPair), "M7 7h10l-2.5-2.5M17 17H7l2.5 2.5");
       pair.id = "account-pair";
-      const privacy = accountRow(button(w.privacy, showPrivacy), "M12 3.5L5.5 6.2v5.3c0 4.3 2.8 7.9 6.5 9 3.7-1.1 6.5-4.7 6.5-9V6.2L12 3.5Z");
-      privacy.id = "account-info";
-      group.append(pair, privacy);
+      group.append(pair);
       if (download) {
         const appLink = download(Object.assign(element("a", w.download), { id: "get-app" }));
         accountRow(appLink, "M12 4.5v10m0 0l-3.5-3.5M12 14.5l3.5-3.5M5.5 18.5h13");
         group.append(appLink);
       }
       const erase = button("", confirmClear, "danger");
-      body.append(group, erase);
+      const privacy = button(w.privacy, showPrivacy, "account-footnote");
+      privacy.id = "account-info";
+      body.append(group, erase, privacy);
       // Keep the input and its selection through account and device changes.
       state.updateOptions = () => {
         syncDirty();
         pair.hidden = !state.signedIn;
         pair.disabled = !canPair();
+        group.hidden = ![...group.children].some(el => !el.hidden);
         erase.hidden = !(state.rooms.size || state.name || state.signedIn || chosen != null);
         setText(erase, state.signedIn ? w.signOutClear : w.clearDevice);
       };

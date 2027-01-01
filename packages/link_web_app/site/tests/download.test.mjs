@@ -15,7 +15,6 @@ test("Me leads to the app only once there is one", { timeout: 30000 }, async t =
   const { mount, emit, run, read, tap } = await chat(t);
   for (const lang of locales) {
     const words = chatWords(lang);
-    const before = [words.privacy];
     for (const assets of [{}, { app: "/app" }]) {
       await mount({ lang, assets });
       await emit("Pair", "Off");
@@ -23,8 +22,10 @@ test("Me leads to the app only once there is one", { timeout: 30000 }, async t =
       await tap("#app-me");
       await tap("#account-privacy");
       assert.equal(await read('document.querySelector("#save-name").innerText'), words.save, lang);
+      assert.equal(await read('document.querySelector("#dialog-body .account-group").hidden'), !assets.app, lang);
       assert.deepEqual(await read('[...document.querySelectorAll("#dialog-body .account-group > :is(button, a):not([hidden])")].map(row => row.innerText)'),
-        assets.app ? [...before, words.download] : before, lang);
+        assets.app ? [words.download] : [], lang);
+      assert.equal(await read('document.querySelector("#account-info").innerText'), words.privacy, lang);
     }
   }
 });
@@ -36,6 +37,7 @@ for (const [width, height, touch] of [[390, 844, true], [568, 320, true], [844, 
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: touch });
     await mount({ width, lang: "en", assets: { app: "/app" } });
     await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: touch, deviceScaleFactor: 3 });
+    await emit("SignIn", "In", "", false);
     await emit("Pair", "Off");
     await run("chat.ready()");
     await press("#ime");
@@ -54,7 +56,7 @@ for (const [width, height, touch] of [[390, 844, true], [568, 320, true], [844, 
         "justifyContent", "textAlign", "textDecorationLine", "cursor", "touchAction"].map(key => style[key])];
     })()`);
     const link = await look("#get-app");
-    assert.deepEqual(link, await look("#account-info"));
+    assert.deepEqual(link, await look("#account-pair"));
     if (touch) assert(link[2] >= 44, "a finger needs 44 pixels, not " + link[2]);
 
     // A real second tab would leave this one without frames. See what the link does, then keep it from opening.
