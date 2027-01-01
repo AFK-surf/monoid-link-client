@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
   buildMeetingLifecycleBody,
+  clearPopRttCache,
   createMeetingClient,
   parseCallHash,
   parseMeetingEventBody,
@@ -632,7 +633,8 @@ test("R6-1: heartbeat ping/pong, immediate teardown on unexpected close, bounded
   }
 });
 
-test("R6-4: pickBestPop uses 4500ms default timeout and settles early after 400ms grace", async () => {
+test("R6-4: pickBestPop uses 4500ms default timeout, 80ms grace, and fast-settles <= 120ms", async () => {
+  clearPopRttCache();
   const aborted = [];
   const started = Date.now();
   const fetchImpl = async (url, { signal }) => new Promise((resolve, reject) => {
@@ -653,11 +655,14 @@ test("R6-4: pickBestPop uses 4500ms default timeout and settles early after 400m
   const elapsed = Date.now() - started;
 
   assert.equal(chosen.pop.public_signaling_url, "https://near.pop.monoid.stream");
-  assert.equal(elapsed < 1000, true, `expected early grace settlement, took ${elapsed}ms`);
-  assert.deepEqual(aborted, ["https://far.pop.monoid.stream/healthz"]);
+  assert.equal(elapsed < 120, true, `expected fast-path settlement without waiting grace, took ${elapsed}ms`);
+  assert.deepEqual(aborted.sort(), [
+    "https://far.pop.monoid.stream/healthz",
+    "https://mid.pop.monoid.stream/healthz",
+  ]);
 
   const meetingSrc = fs.readFileSync(new URL("./meeting.mjs", import.meta.url), "utf8");
-  assert.match(meetingSrc, /export async function pickBestPop\(candidatePops,\s*fetchImpl = globalThis\.fetch,\s*timeoutMs = 4500,\s*graceMs = 400\)/);
+  assert.match(meetingSrc, /export async function pickBestPop\(candidatePops,\s*fetchImpl = globalThis\.fetch,\s*timeoutMs = 4500,\s*graceMs = 80\)/);
 });
 
 test("R6-2/3/6/7: ended exits active call, local preview, clean popover/no drawer, guest class, and hidden DOM audio", async () => {
@@ -2733,22 +2738,26 @@ test("P1-4/P1-5/P2-1 regression: started lifecycle retry/dedup/empty-room rejoin
         const staleTrack = makeFakeTrack("audio");
         resolveFirstMic(new globalThis.MediaStream([staleTrack]));
         await firstJoin;
+        await new Promise(r => origSetTimeout(r, 0));
         assert.equal(staleTrack.readyState, "ended");
         assert.equal(sentEvents.length, 0);
 
         await ui.joinRoomCall("ch-p14");
-        h.sockets[0].onopen();
-        h.sockets[0].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        const ws1 = h.sockets.at(-1);
+        ws1.onopen();
+        ws1.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
         await new Promise(r => origSetTimeout(r, 15));
         assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
 
         // Same-call reconnect must NOT re-emit started.
         scheduledRetry = null;
-        h.sockets[0].onclose();
+        ws1.onclose();
         await scheduledRetry();
         await new Promise(r => origSetTimeout(r, 15));
-        h.sockets[1].onopen();
-        h.sockets[1].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        const ws2 = h.sockets.at(-1);
+        assert.notEqual(ws2, ws1);
+        ws2.onopen();
+        ws2.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
         await new Promise(r => origSetTimeout(r, 15));
         assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
       } finally {
@@ -2921,5 +2930,452 @@ test("P1-4/P1-5/P2-1 regression: started lifecycle retry/dedup/empty-room rejoin
   } finally {
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test("hangup menu regression: stays anchored across room_snapshot redraws, skips no-op rebuilds, clamps to viewport, handles resize/scroll, and toggles in 1 click", async () => {
+  const h = createMeetingDomHarness();
+  const winListeners = new Map();
+  const origWindow = globalThis.window;
+  let rectMode = "connected";
+  const origCreateEl = globalThis.document.createElement;
+
+  globalThis.window = {
+    innerWidth: 1280,
+    innerHeight: 720,
+    addEventListener(type, fn, opts) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+      void opts;
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  globalThis.document.createElement = tag => {
+    const node = origCreateEl(tag);
+    node.style = { props: {}, setProperty(k, v) { this.props[k] = v; } };
+    node.offsetWidth = 160;
+    node.offsetHeight = 84;
+    node.getBoundingClientRect = () => {
+      if (node.className?.includes("ml-hang-menu")) {
+        return { top: 500, left: 900, right: 1060, bottom: 584, width: 160, height: 84 };
+      }
+      if (!node.isConnected) {
+        return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
+      }
+      if (rectMode === "edge") {
+        return { top: 20, left: 10, right: 80, bottom: 54, width: 70, height: 34 };
+      }
+      return { top: 410, left: 740, right: 824, bottom: 444, width: 84, height: 34 };
+    };
+    const origAppend = node.append.bind(node);
+    const origPrepend = node.prepend.bind(node);
+    const origInsertBefore = node.insertBefore.bind(node);
+    const origReplace = node.replaceChildren.bind(node);
+    const markTree = (el, val) => {
+      if (!el || el.nodeType === 3) return;
+      el.isConnected = val;
+      for (const c of el.children || []) markTree(c, val);
+    };
+    node.append = (...items) => {
+      origAppend(...items);
+      if (node.isConnected) for (const it of items) markTree(it, true);
+    };
+    node.prepend = (...items) => {
+      origPrepend(...items);
+      if (node.isConnected) for (const it of items) markTree(it, true);
+    };
+    node.insertBefore = (newNode, ref) => {
+      origInsertBefore(newNode, ref);
+      if (node.isConnected) markTree(newNode, true);
+    };
+    node.replaceChildren = (...items) => {
+      for (const c of node.children || []) markTree(c, false);
+      origReplace(...items);
+    };
+    return node;
+  };
+  const markConnected = (el, val) => {
+    if (!el || el.nodeType === 3) return;
+    el.isConnected = val;
+    for (const c of el.children || []) markConnected(c, val);
+  };
+  markConnected(h.root, true);
+  {
+    const conv = h.root.querySelector("#conversation");
+    const origPrepend = conv.prepend.bind(conv);
+    conv.prepend = (...items) => {
+      origPrepend(...items);
+      for (const it of items) markConnected(it, true);
+    };
+    const origInsertBefore = conv.insertBefore.bind(conv);
+    conv.insertBefore = (newNode, ref) => {
+      origInsertBefore(newNode, ref);
+      markConnected(newNode, true);
+    };
+    const origAppend = h.root.append.bind(h.root);
+    h.root.append = (...items) => {
+      origAppend(...items);
+      for (const it of items) markConnected(it, true);
+    };
+  }
+
+  let ui = null;
+  try {
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: "ch-hang", writable: true, madeByMe: true }),
+      getMyRootId: () => "root-lin",
+      myName: () => "Lin",
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-hang",
+          ticket: "tok-hang",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-lin",
+          host_root_id: "root-lin",
+          can_moderate: true,
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }) : "{}",
+      }),
+    });
+
+    await ui.joinRoomCall("ch-hang");
+    const ws = h.sockets[0];
+    ws.onopen();
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "welcome",
+        participants: [{ pid: "p-lin", display_name: "Lin", audio_muted: false, video_muted: true, screen_sharing: false }],
+      }),
+    });
+    await new Promise(r => setTimeout(r, 15));
+
+    const stage = h.root.querySelector(".ml-stage");
+    const hangBtn1 = stage.querySelectorAll("button").find(b => b.getAttribute("aria-haspopup") === "menu");
+    assert.ok(hangBtn1, "moderator must have hangup menu button");
+    assert.ok(hangBtn1.querySelector(".ml-hang-chevron"), "moderator hangup button must include chevron indicator");
+
+    // Open menu once -> positioned directly above hangup button, resize/scroll listeners registered.
+    hangBtn1.onclick({ stopPropagation() {} });
+    const menu = h.root.querySelector(".ml-hang-menu");
+    assert.ok(menu);
+    assert.equal(menu.style.props["--ml-hang-right"], `${1280 - 824}px`);
+    assert.equal(menu.style.props["--ml-hang-bottom"], `${720 - 410 + 8}px`);
+    assert.equal(winListeners.get("resize")?.size, 1);
+    assert.equal(winListeners.get("scroll")?.size, 1);
+
+    // Identical room_snapshot must NOT destroy hangBtn1 (preserves :hover/focus!).
+    ws.onmessage({
+      data: JSON.stringify({
+        type: "room_snapshot",
+        participants: [{ pid: "p-lin", display_name: "Lin", audio_muted: false, video_muted: true, screen_sharing: false }],
+      }),
+    });
+    const hangBtnSame = stage.querySelectorAll("button").find(b => b.getAttribute("aria-haspopup") === "menu");
+    assert.equal(hangBtnSame, hangBtn1, "identical room_snapshot must skip stage DOM teardown");
+    assert.equal(h.root.querySelector(".ml-hang-menu"), menu);
+
+    // Structural room_snapshot (new participant) rebuilds stage, MUST keep menu anchored in viewport (never 1280/728!).
+    for (let i = 1; i <= 3; i++) {
+      const plist = [{ pid: "p-lin", display_name: "Lin", audio_muted: false, video_muted: true, screen_sharing: false }];
+      for (let j = 1; j <= i; j++) {
+        plist.push({ pid: `p-g${j}`, display_name: `Guest ${j}`, audio_muted: false, video_muted: true, screen_sharing: false });
+      }
+      ws.onmessage({ data: JSON.stringify({ type: "room_snapshot", participants: plist }) });
+    }
+    assert.equal(h.root.querySelector(".ml-hang-menu"), menu);
+    assert.equal(menu.style.props["--ml-hang-right"], `${1280 - 824}px`, "menu must never jump offscreen to vw");
+    assert.equal(menu.style.props["--ml-hang-bottom"], `${720 - 410 + 8}px`, "menu must never jump offscreen to vh+8");
+
+    // Near-edge anchor clamps menu inside viewport.
+    rectMode = "edge";
+    for (const fn of winListeners.get("resize") || []) fn();
+    assert.equal(menu.style.props["--ml-hang-right"], `${1280 - 160 - 8}px`);
+    assert.equal(menu.style.props["--ml-hang-bottom"], `${720 - 84 - 8}px`);
+
+    // 1 click closes, removes resize/scroll listeners; 1 click reopens!
+    const hangBtnLatest = stage.querySelectorAll("button").find(b => b.getAttribute("aria-haspopup") === "menu");
+    assert.equal(hangBtnLatest.getAttribute("aria-expanded"), "true");
+    hangBtnLatest.onclick({ stopPropagation() {} });
+    assert.equal(h.root.querySelector(".ml-hang-menu"), null, "1 click must close menu");
+    assert.equal(winListeners.get("resize")?.size || 0, 0);
+    assert.equal(winListeners.get("scroll")?.size || 0, 0);
+
+    rectMode = "connected";
+    hangBtnLatest.onclick({ stopPropagation() {} });
+    assert.ok(h.root.querySelector(".ml-hang-menu"), "1 click must reopen menu");
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    globalThis.window = origWindow;
+    globalThis.document.createElement = origCreateEl;
+    h.restore();
+  }
+});
+
+test("optimistic parallel beginCall: enters connecting stage immediately, does not block connect on slow getUserMedia, respects muted mic, and stops late track on hangup", async () => {
+  const h = createMeetingDomHarness();
+  let resolveMic = null;
+  let resolveJoin = null;
+  const lateTracks = [];
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async () => new Promise(resolve => { resolveMic = resolve; }),
+      },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: "ch-fast", writable: true, madeByMe: true }),
+      myName: () => "Lin",
+      meetingRequest: async (_cid, op) => {
+        if (op === "join") {
+          return new Promise(resolve => { resolveJoin = resolve; });
+        }
+        return { ok: true, status: 200, body: "{}" };
+      },
+    });
+
+    // 1. Synchronous optimistic entry (< 16ms) before join or getUserMedia resolves!
+    const t0 = performance.now();
+    const joinPromise = ui.joinRoomCall("ch-fast");
+    const syncMs = performance.now() - t0;
+    assert.equal(syncMs < 16, true, `expected optimistic entry < 16ms, got ${syncMs}ms`);
+    assert.equal(ui.getState().inCall, true);
+    assert.equal(ui.getState().connecting, true);
+    assert.ok(h.root.querySelector(".ml-stage")?.textContent || h.root.querySelector(".ml-status-pill"));
+    assert.equal(typeof resolveMic, "function", "getUserMedia must start immediately in parallel with join");
+
+    // 2. Join resolves while getUserMedia is STILL pending -> connect opens WS without waiting!
+    resolveJoin({
+      ok: true,
+      status: 200,
+      body: JSON.stringify({
+        call_id: "call-fast",
+        ticket: "tok-fast",
+        exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+        participant_id: "p-lin",
+        started_at_ms: Date.now(),
+        candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+      }),
+    });
+    await joinPromise;
+    assert.equal(h.sockets.length, 1, "connect must not wait for slow getUserMedia");
+    const ws = h.sockets[0];
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(ui.getState().connecting, false);
+
+    // Mute BEFORE slow getUserMedia resolves -> late audio track MUST stay disabled (no hot-mic!) and send media_state.
+    const micBtn = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风");
+    micBtn.onclick();
+    assert.equal(ui.getState().micOn, false);
+    const mediaStatesBefore = ws.sent.filter(m => m.type === "media_state").length;
+
+    const lateAudio = makeFakeTrack("audio");
+    lateTracks.push(lateAudio);
+    resolveMic(new globalThis.MediaStream([lateAudio]));
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(lateAudio.enabled, false, "late audio track must obey micOn=false");
+    assert.equal(lateAudio.readyState, "live");
+    assert.equal(h.replacedTracks.some(r => r.track === lateAudio), true, "late audio track must attach via replaceTrack");
+    assert.equal(ws.sent.filter(m => m.type === "media_state").length > mediaStatesBefore, true);
+
+    // 3. Hanging up while a second slow getUserMedia is pending stops the late track immediately.
+    await ui.leaveCall(false);
+    let resolveMic2 = null;
+    globalThis.navigator.mediaDevices.getUserMedia = async () => new Promise(resolve => { resolveMic2 = resolve; });
+    const p2 = ui.joinRoomCall("ch-fast");
+    await ui.leaveCall(false);
+    const leaked = makeFakeTrack("audio");
+    resolveMic2(new globalThis.MediaStream([leaked]));
+    resolveJoin({ ok: false, status: 500, body: "{}" });
+    await p2;
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(leaked.readyState, "ended", "late track after hangup must be stopped");
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("pickBestPop caches winning PoP for 0ms warm rejoin, skips cache on failures, and waits 80ms grace when first PoP > 120ms", async () => {
+  clearPopRttCache();
+  let calls = 0;
+  const fetchFast = async url => {
+    calls++;
+    await new Promise(r => setTimeout(r, url.includes("b.") ? 50 : 8));
+    return { ok: true, status: 200 };
+  };
+  const pops = [
+    { public_signaling_url: "https://a.cache.monoid.stream" },
+    { public_signaling_url: "https://b.cache.monoid.stream" },
+  ];
+  const r1 = await pickBestPop(pops, fetchFast);
+  assert.equal(r1.pop.public_signaling_url, "https://a.cache.monoid.stream");
+  const callsAfterCold = calls;
+  assert.ok(callsAfterCold >= 1);
+
+  const t0 = performance.now();
+  const r2 = await pickBestPop(pops, fetchFast);
+  const warmMs = performance.now() - t0;
+  assert.equal(r2.pop.public_signaling_url, "https://a.cache.monoid.stream");
+  assert.equal(r2.cached, true);
+  assert.equal(calls, callsAfterCold, "warm pickBestPop must issue 0 fetches");
+  assert.equal(warmMs < 5, true, `expected ~0ms cache hit, got ${warmMs}ms`);
+
+  // Failing probes must NOT populate cache.
+  const fetchFail = async () => ({ ok: false, status: 503 });
+  let failCalls = 0;
+  const countingFail = async url => { failCalls++; return fetchFail(url); };
+  const failPops = [{ public_signaling_url: "https://dead.cache.monoid.stream" }];
+  await pickBestPop(failPops, countingFail);
+  await pickBestPop(failPops, countingFail);
+  assert.equal(failCalls, 2, "failed probes must not be cached");
+
+  // Slow healthy first responder (> 120ms) waits 80ms grace and lets a faster second responder win.
+  const fetchSlow = async url => {
+    const delay = url.includes("s1.") ? 140 : 155;
+    await new Promise(r => setTimeout(r, delay));
+    return { ok: true, status: 200 };
+  };
+  const slowPops = [
+    { public_signaling_url: "https://s1.slow.monoid.stream" },
+    { public_signaling_url: "https://s2.slow.monoid.stream" },
+  ];
+  const sBest = await pickBestPop(slowPops, fetchSlow);
+  assert.equal(sBest.pop.public_signaling_url, "https://s1.slow.monoid.stream");
+  clearPopRttCache();
+});
+
+test("leaveCall(true) closes stage immediately, sends ended only after 200, serializes rejoin behind pending end, and shows endFailed on failure", async () => {
+  // (a) Happy path: instant close + background end + rejoin waits for pending end.
+  {
+    const h = createMeetingDomHarness();
+    const ops = [];
+    const sentEvents = [];
+    const notices = [];
+    let resolveEnd = null;
+    const track = makeFakeTrack("audio");
+    let ui = null;
+    try {
+      Object.defineProperty(globalThis.navigator, "mediaDevices", {
+        configurable: true,
+        value: { getUserMedia: async () => new globalThis.MediaStream([track]) },
+      });
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => ({ id: "ch-end", writable: true, madeByMe: true }),
+        getMyRootId: () => "root-lin",
+        myName: () => "Lin",
+        sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+        meetingRequest: async (_cid, op) => {
+          ops.push(op);
+          if (op === "end") {
+            return new Promise(resolve => { resolveEnd = resolve; });
+          }
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              call_id: `call-end-${ops.filter(x => x === "join").length}`,
+              ticket: `tok-end-${ops.length}`,
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-lin",
+              host_root_id: "root-lin",
+              can_moderate: true,
+              started_at_ms: Date.now() - 12000,
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }),
+          };
+        },
+      });
+
+      await ui.joinRoomCall("ch-end");
+      assert.equal(ui.getState().inCall, true);
+
+      const t0 = performance.now();
+      const leaveRes = await ui.leaveCall(true);
+      const leaveMs = performance.now() - t0;
+      assert.equal(leaveRes, true);
+      assert.equal(leaveMs < 16, true, `expected optimistic end-for-all < 16ms, got ${leaveMs}ms`);
+      assert.equal(ui.getState().inCall, false);
+      assert.equal(track.readyState, "ended", "local tracks must stop immediately");
+      assert.equal(h.root.querySelector(".ml-stage"), null);
+      assert.equal(sentEvents.length, 0, "ended event must NOT emit before /meeting/end returns 200");
+      assert.equal(ops.at(-1), "end");
+
+      // Reopening immediately MUST wait for pending /meeting/end before sending /meeting/join.
+      const rejoinPromise = ui.joinRoomCall("ch-end");
+      await new Promise(r => setTimeout(r, 15));
+      assert.deepEqual(ops, ["join", "end"], "rejoin must wait for pending end before issuing join");
+
+      resolveEnd({ ok: true, status: 200, body: "{}" });
+      await rejoinPromise;
+      assert.deepEqual(ops, ["join", "end", "join"]);
+      assert.equal(sentEvents.length, 1);
+      assert.equal(sentEvents[0].body.meeting.kind, "ended");
+      assert.equal(sentEvents[0].body.meeting.call_id, "call-end-1");
+      assert.ok(sentEvents[0].body.meeting.duration_sec >= 10);
+      assert.equal(notices.length, 0);
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      h.restore();
+    }
+  }
+
+  // (b) Failure path: /meeting/end fails -> still closed locally, shows endFailed notice, NEVER emits ended.
+  {
+    const h = createMeetingDomHarness();
+    const sentEvents = [];
+    let ui = null;
+    try {
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => ({ id: "ch-end-fail", writable: true, madeByMe: true }),
+        getMyRootId: () => "root-lin",
+        myName: () => "Lin",
+        sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+        meetingRequest: async (_cid, op) => {
+          if (op === "end") return { ok: false, status: 500, body: "{}" };
+          return {
+            ok: true,
+            status: 200,
+            body: JSON.stringify({
+              call_id: "call-end-fail",
+              ticket: "tok-ef",
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-lin",
+              host_root_id: "root-lin",
+              can_moderate: true,
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }),
+          };
+        },
+      });
+      await ui.joinRoomCall("ch-end-fail");
+      await ui.leaveCall(true);
+      await new Promise(r => setTimeout(r, 15));
+      assert.equal(ui.getState().inCall, false);
+      assert.equal(sentEvents.length, 0, "failed /meeting/end must NOT emit ended");
+      const notice = h.root.querySelector(".ml-float-notice");
+      assert.ok(notice);
+      assert.equal(notice.textContent, "结束通话失败，请稍后重试");
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      h.restore();
+    }
   }
 });
