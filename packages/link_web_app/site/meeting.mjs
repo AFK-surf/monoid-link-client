@@ -620,8 +620,121 @@ export function createMeetingClient({
     reconnecting = false;
   }
 
+  function desiredTracksForSenders() {
+    const audioTrack = firstLiveTrack(localStream?.getAudioTracks?.());
+    if (audioTrack) audioTrack.enabled = micOn;
+
+    const rawCamTrack = firstLiveTrack(localStream?.getVideoTracks?.());
+    let camTrack = null;
+    if (camOn) {
+      if (rawCamTrack) {
+        rawCamTrack.enabled = true;
+        camTrack = rawCamTrack;
+      } else if (!camAcquiring) {
+        // Reconcile camera state when no live video track remains and no acquire is in flight.
+        camOn = false;
+      }
+    } else if (localStream) {
+      for (const t of localStream.getVideoTracks?.() || []) t.enabled = false;
+    }
+
+    const rawScreenTrack = firstLiveTrack(screenStream?.getVideoTracks?.());
+    let scrTrack = null;
+    if (screenOn) {
+      if (rawScreenTrack) {
+        scrTrack = rawScreenTrack;
+      } else {
+        screenOn = false;
+        screenStream = null;
+      }
+    }
+
+    return { audioTrack, screenTrack: scrTrack, camTrack };
+  }
+
+  function senderNeedsReplace(sender, desiredTrack) {
+    if (!sender || typeof sender.replaceTrack !== "function") return false;
+    if (!("track" in sender)) return desiredTrack !== null;
+    return sender.track !== desiredTrack;
+  }
+
+  function rollbackSenderFailure(kind) {
+    if (kind === "audio") {
+      micOn = false;
+      if (localStream) {
+        for (const t of localStream.getAudioTracks?.() || []) {
+          t.enabled = false;
+          try { t.stop?.(); } catch {}
+        }
+      }
+    } else if (kind === "screen") {
+      if (screenStream) {
+        stopAllTracks(screenStream);
+        screenStream = null;
+      }
+      screenOn = false;
+    } else if (kind === "cam") {
+      camOn = false;
+      if (localStream) {
+        for (const t of localStream.getVideoTracks?.() || []) {
+          t.enabled = false;
+          try { t.stop?.(); } catch {}
+        }
+      }
+    }
+    emitState();
+  }
+
+  const MAX_SENDER_SYNC_PASSES = 4;
+
+  // Single source of truth reconciling audio/screen/cam senders on `conn` to current local state.
+  async function syncSendersToConn(conn = active, myGen = clientGen) {
+    if (!conn || closed || conn.disposed || myGen !== clientGen || conn !== active) return false;
+    let rolledBack = false;
+    for (let pass = 0; pass < MAX_SENDER_SYNC_PASSES; pass++) {
+      if (closed || conn.disposed || myGen !== clientGen || conn !== active) return false;
+      const beforeMic = micOn;
+      const beforeCam = camOn;
+      const beforeScreen = screenOn;
+      const desired = desiredTracksForSenders();
+      const stateReconciled = (beforeMic !== micOn || beforeCam !== camOn || beforeScreen !== screenOn);
+      const entries = [
+        { kind: "audio", sender: conn.audioSender, track: desired.audioTrack },
+        { kind: "screen", sender: conn.screenSender, track: desired.screenTrack },
+        { kind: "cam", sender: conn.camSender, track: desired.camTrack },
+      ];
+      let didReplace = false;
+      let shouldRecheck = false;
+      for (const { kind, sender, track } of entries) {
+        if (!senderNeedsReplace(sender, track)) continue;
+        didReplace = true;
+        try {
+          await sender.replaceTrack(track);
+        } catch {
+          if (closed || conn.disposed || myGen !== clientGen || conn !== active) return false;
+          if (track !== null) {
+            rollbackSenderFailure(kind);
+            rolledBack = true;
+            shouldRecheck = true;
+          }
+          continue;
+        }
+        if (closed || conn.disposed || myGen !== clientGen || conn !== active) {
+          if (!conn.disposed && track !== null && !("track" in sender && sender.track === null)) {
+            try { sender.replaceTrack?.(null)?.catch?.(() => {}); } catch {}
+          }
+          return false;
+        }
+      }
+      if (stateReconciled) emitState();
+      if (!didReplace && !shouldRecheck) break;
+    }
+    return !rolledBack;
+  }
+
   function disposeConn(conn) {
     if (!conn) return;
+    conn.disposed = true;
     if (conn.pingTimer) {
       clearInterval(conn.pingTimer);
       conn.pingTimer = null;
@@ -681,27 +794,11 @@ export function createMeetingClient({
 
   async function buildOfferAndSend(conn) {
     if (typeof RTCPeerConnectionImpl !== "function") return;
+    const myGen = clientGen;
     const { audioPrefs, videoPrefs } = pickCodecCaps(RTCRtpSenderImpl);
     const pc = new RTCPeerConnectionImpl({ bundlePolicy: "max-bundle", iceServers: [] });
     conn.pc = pc;
-    const audioTrack = firstLiveTrack(localStream?.getAudioTracks?.());
-    if (audioTrack) audioTrack.enabled = micOn;
-    const rawCamTrack = firstLiveTrack(localStream?.getVideoTracks?.());
-    let camTrack = null;
-    if (camOn) {
-      if (rawCamTrack) {
-        rawCamTrack.enabled = true;
-        camTrack = rawCamTrack;
-      } else if (!camAcquiring) {
-        // Reconcile camera state on reconnect when no live video track remains.
-        camOn = false;
-      }
-    }
-    const scrTrack = firstLiveTrack(screenStream?.getVideoTracks?.());
-    if (screenOn && !scrTrack) {
-      screenOn = false;
-      screenStream = null;
-    }
+    const { audioTrack, screenTrack: scrTrack, camTrack } = desiredTracksForSenders();
     const cameraEncodings = [{ maxBitrate: 1200000 }];
     const screenEncodings = [{ maxBitrate: 2500000 }];
 
@@ -719,8 +816,14 @@ export function createMeetingClient({
     conn.audioSender = tAudio?.sender || null;
     conn.screenSender = tScreen?.sender || null;
     conn.camSender = tCam?.sender || null;
-    if (camTrack && conn.camSender && "track" in conn.camSender && conn.camSender.track !== camTrack) {
-      try { conn.camSender.replaceTrack?.(camTrack)?.catch?.(() => {}); } catch {}
+    if (
+      conn === active &&
+      (senderNeedsReplace(conn.audioSender, audioTrack) ||
+        senderNeedsReplace(conn.screenSender, scrTrack) ||
+        senderNeedsReplace(conn.camSender, camTrack))
+    ) {
+      await syncSendersToConn(conn, myGen);
+      if (closed || conn.disposed || myGen !== clientGen) return;
     }
     for (let i = 0; i < slotsCount - 1; i++) {
       pc.addTransceiver("video", { direction: "recvonly" });
@@ -748,7 +851,7 @@ export function createMeetingClient({
       }
     };
     pc.onconnectionstatechange = () => {
-      if (closed) return;
+      if (closed || conn.disposed || myGen !== clientGen) return;
       if (conn === active && pc.connectionState === "connected") {
         clearReconnect();
         reconnectAttempt = 0;
@@ -776,9 +879,12 @@ export function createMeetingClient({
           onRemoteAudio(conn.remoteAudioStream, conn.remoteAudioTrack, { replace: true });
         }
         syncRemoteVideoBindings(conn);
-        sendMediaState(conn.ws);
-        sendViewportSubscribe(conn.ws);
-        emitState({ connected: true, migrating: false, reconnecting: false, reconnectFailed: false });
+        syncSendersToConn(conn, myGen).then(() => {
+          if (active !== conn || closed || myGen !== clientGen) return;
+          sendMediaState(conn.ws);
+          sendViewportSubscribe(conn.ws);
+          emitState({ connected: true, migrating: false, reconnecting: false, reconnectFailed: false });
+        });
       }
     };
 
@@ -1250,18 +1356,17 @@ export function createMeetingClient({
       stopAllTracks(stream);
       return;
     }
+    const myGen = clientGen;
     localStream = stream;
     if (stream) {
       for (const t of stream.getAudioTracks?.() || []) t.enabled = micOn;
       for (const t of stream.getVideoTracks?.() || []) t.enabled = camOn;
     }
-    const liveAudio = firstLiveTrack(stream?.getAudioTracks?.());
-    if (active?.audioSender && liveAudio) {
-      try { await active.audioSender.replaceTrack(liveAudio); } catch {}
-    }
-    const liveVideo = firstLiveTrack(stream?.getVideoTracks?.());
-    if (active?.camSender && liveVideo) {
-      try { await active.camSender.replaceTrack(liveVideo); } catch {}
+    const targetConn = active;
+    await syncSendersToConn(targetConn, myGen);
+    if (closed || myGen !== clientGen) return;
+    if (targetConn && active && active !== targetConn) {
+      await syncSendersToConn(active, myGen);
     }
   }
 
@@ -1284,6 +1389,8 @@ export function createMeetingClient({
       if (localStream) {
         for (const t of localStream.getVideoTracks?.() || []) t.enabled = false;
       }
+      await syncSendersToConn(active, myGen);
+      if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
       sendMediaState();
       emitState();
       return;
@@ -1291,35 +1398,20 @@ export function createMeetingClient({
 
     const existingTrack = firstLiveTrack(localStream?.getVideoTracks?.());
     if (existingTrack) {
-      try {
-        while (true) {
-          const sender = active?.camSender;
-          if (!sender || sender.track === existingTrack || typeof sender.replaceTrack !== "function") break;
-          await sender.replaceTrack(existingTrack);
-          if (closed || myGen !== clientGen || myOp !== camOpSeq) {
-            try { sender.replaceTrack(null)?.catch?.(() => {}); } catch {}
-            return;
-          }
-          if (active?.camSender === sender) break;
-        }
-      } catch {
-        if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
-        camOn = false;
-        if (localStream) {
-          for (const t of localStream.getVideoTracks?.() || []) t.enabled = false;
-        }
-        emitState();
-        return;
-      }
+      camOn = true;
+      existingTrack.enabled = true;
+      const targetConn = active;
+      const synced = await syncSendersToConn(targetConn, myGen);
       if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
+      if (targetConn && active && active !== targetConn) {
+        await syncSendersToConn(active, myGen);
+        if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
+      }
+      if (!synced && !camOn) return;
       if (existingTrack.readyState === "ended") {
         camOn = false;
-        active?.camSender?.replaceTrack?.(null)?.catch?.(() => {});
-      } else {
-        camOn = true;
-      }
-      if (localStream) {
-        for (const t of localStream.getVideoTracks?.() || []) t.enabled = camOn;
+        await syncSendersToConn(active, myGen);
+        if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
       }
       sendMediaState();
       emitState();
@@ -1338,33 +1430,38 @@ export function createMeetingClient({
           return;
         }
         const vt = vs?.getVideoTracks?.()[0];
-        if (vt) {
-          bindTrackEnded(vt, () => {
-            if (closed || myGen !== clientGen) return;
-            if (firstLiveTrack(localStream?.getVideoTracks?.())) return;
-            camOn = false;
-            active?.camSender?.replaceTrack?.(null)?.catch?.(() => {});
-            sendMediaState();
-            emitState();
-          });
-        }
-        while (vt) {
-          const sender = active?.camSender;
-          if (!sender || sender.track === vt || typeof sender.replaceTrack !== "function") break;
-          await sender.replaceTrack(vt);
-          if (closed || myGen !== clientGen || myOp !== camOpSeq || !camOn) {
-            stopAllTracks(vs);
-            try { sender.replaceTrack(null)?.catch?.(() => {}); } catch {}
-            return;
-          }
-          if (active?.camSender === sender) break;
-        }
-        if (!localStream) localStream = vs;
-        else if (vt && localStream.addTrack) localStream.addTrack(vt);
-        adopted = true;
-        if (vt?.readyState === "ended") {
+        if (!vt || vt.readyState === "ended") {
+          stopAllTracks(vs);
           camOn = false;
-          active?.camSender?.replaceTrack?.(null)?.catch?.(() => {});
+          await syncSendersToConn(active, myGen);
+          if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
+          sendMediaState();
+          emitState();
+          return;
+        }
+        bindTrackEnded(vt, () => {
+          if (closed || myGen !== clientGen) return;
+          if (firstLiveTrack(localStream?.getVideoTracks?.())) return;
+          camOn = false;
+          syncSendersToConn(active, myGen).catch?.(() => {});
+          sendMediaState();
+          emitState();
+        });
+        if (!localStream) localStream = vs;
+        else if (typeof localStream.addTrack === "function") localStream.addTrack(vt);
+        adopted = true;
+        const targetConn = active;
+        const synced = await syncSendersToConn(targetConn, myGen);
+        if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
+        if (targetConn && active && active !== targetConn) {
+          await syncSendersToConn(active, myGen);
+          if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
+        }
+        if (!synced && !camOn) return;
+        if (vt.readyState === "ended") {
+          camOn = false;
+          await syncSendersToConn(active, myGen);
+          if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
         }
       } catch {
         if (!adopted && vs) stopAllTracks(vs);
@@ -1394,10 +1491,8 @@ export function createMeetingClient({
         screenStream = null;
       }
       screenOn = false;
-      if (active?.screenSender) {
-        try { await active.screenSender.replaceTrack(null); } catch {}
-        if (closed || myGen !== clientGen || myOp !== screenOpSeq) return null;
-      }
+      await syncSendersToConn(active, myGen);
+      if (closed || myGen !== clientGen || myOp !== screenOpSeq) return null;
       sendMediaState();
       sendViewportSubscribe();
       emitState();
@@ -1410,57 +1505,48 @@ export function createMeetingClient({
       return null;
     }
     const vtrack = stream?.getVideoTracks?.()[0];
-    if (vtrack) {
-      try { vtrack.contentHint = "detail"; } catch {}
-      bindTrackEnded(vtrack, () => {
-        if (closed || myGen !== clientGen || screenStream !== stream) return;
-        screenStream = null;
-        screenOn = false;
-        active?.screenSender?.replaceTrack?.(null)?.catch?.(() => {});
-        sendMediaState();
-        sendViewportSubscribe();
-        emitState();
-      });
-    }
-    if (active?.screenSender && vtrack) {
-      try {
-        while (true) {
-          const sender = active?.screenSender;
-          if (!sender || sender.track === vtrack || typeof sender.replaceTrack !== "function") break;
-          await sender.replaceTrack(vtrack);
-          if (closed || myGen !== clientGen || myOp !== screenOpSeq) {
-            stopAllTracks(stream);
-            try { sender.replaceTrack(null)?.catch?.(() => {}); } catch {}
-            return null;
-          }
-          if (active?.screenSender === sender) break;
-        }
-      } catch {
-        stopAllTracks(stream);
-        if (closed || myGen !== clientGen || myOp !== screenOpSeq) return null;
-        screenStream = null;
-        screenOn = false;
-        emitState();
-        return null;
-      }
-      if (closed || myGen !== clientGen || myOp !== screenOpSeq) {
-        stopAllTracks(stream);
-        try { active?.screenSender?.replaceTrack?.(null)?.catch?.(() => {}); } catch {}
-        return null;
-      }
-    }
-    if (vtrack?.readyState === "ended") {
+    if (!vtrack || vtrack.readyState === "ended") {
       stopAllTracks(stream);
       screenStream = null;
       screenOn = false;
-      active?.screenSender?.replaceTrack?.(null)?.catch?.(() => {});
+      await syncSendersToConn(active, myGen);
+      if (closed || myGen !== clientGen || myOp !== screenOpSeq) return null;
       sendMediaState();
       sendViewportSubscribe();
       emitState();
       return null;
     }
+    try { vtrack.contentHint = "detail"; } catch {}
+    bindTrackEnded(vtrack, () => {
+      if (closed || myGen !== clientGen || screenStream !== stream) return;
+      screenStream = null;
+      screenOn = false;
+      syncSendersToConn(active, myGen).catch?.(() => {});
+      sendMediaState();
+      sendViewportSubscribe();
+      emitState();
+    });
     screenStream = stream;
     screenOn = true;
+    const targetConn = active;
+    await syncSendersToConn(targetConn, myGen);
+    if (closed || myGen !== clientGen || myOp !== screenOpSeq) return null;
+    if (targetConn && active && active !== targetConn) {
+      await syncSendersToConn(active, myGen);
+      if (closed || myGen !== clientGen || myOp !== screenOpSeq) return null;
+    }
+    if (!screenOn || screenStream !== stream) return null;
+    if (vtrack.readyState === "ended") {
+      stopAllTracks(stream);
+      screenStream = null;
+      screenOn = false;
+      await syncSendersToConn(active, myGen);
+      if (closed || myGen !== clientGen || myOp !== screenOpSeq) return null;
+      sendMediaState();
+      sendViewportSubscribe();
+      emitState();
+      return null;
+    }
     sendMediaState();
     sendViewportSubscribe();
     emitState();
