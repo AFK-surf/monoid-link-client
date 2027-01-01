@@ -17,7 +17,22 @@ export function channel(channel_id, peer_user_id = "") {
 
 // Each group has a fresh tab, loopback server and time limit.
 export async function chat(t) {
-  const { open, back, read, frame, tap, key, type, cdp } = await uiBrowser(t);
+  const { open, back, read, frame, tap, key, type: rawType, cdp } = await uiBrowser(t);
+  async function type(text) {
+    // Under heavy CI contention, Chrome's HTML autofocus on #ime can settle
+    // after navigation or closing a modal list. Ensure an editable field holds
+    // focus (without stealing focus from an open dialog) before typing.
+    const focused = await read(`(() => {
+      const a = document.activeElement;
+      if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable)) return true;
+      const ime = document.getElementById("ime");
+      if (!ime || ime.disabled || document.querySelector("dialog[open]:not(#chat-list)")) return true;
+      ime.focus({ preventScroll: true });
+      return document.activeElement === ime;
+    })()`);
+    if (!focused) await waitFor(read, "#ime:focus");
+    return rawType(text);
+  }
   const enter = () => key("Enter", 13);
   const network = offline => cdp("Network.emulateNetworkConditions", {
     offline, downloadThroughput: -1, uploadThroughput: -1, latency: 0,
@@ -86,12 +101,11 @@ export async function chat(t) {
       chat.ready();
       const ime = document.getElementById("ime");
       if (!ime.value && !document.querySelector("#messages .msg-bubble") && !document.getElementById("chat-dialog").open && !document.getElementById("removed-here")) {
-        const focused = document.activeElement === ime;
         if (!document.getElementById("chat-list").open) document.getElementById("history").click();
         const label = ${JSON.stringify(room.peer_display_name || "")};
-        const btn = (label && document.querySelector('#rooms button[aria-label=' + JSON.stringify(label) + ']')) || document.querySelector("#rooms button");
+        const btn = (label && document.querySelector('#rooms .room-row[aria-label=' + JSON.stringify(label) + ']')) || document.querySelector("#rooms .room-row");
         btn?.click();
-        if (focused) ime.focus({ preventScroll: true });
+        if (!ime.disabled && !document.getElementById("chat-dialog").open) ime.focus({ preventScroll: true });
       }
     }`);
   }

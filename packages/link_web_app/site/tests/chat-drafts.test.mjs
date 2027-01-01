@@ -748,7 +748,7 @@ test("writing while joining", { timeout: 60000 }, async t => {
     await enter();
     assert.deepEqual(await messages(), [["new", restored.trim()]]);
     await openHistory();
-    await tap("#rooms button:not([aria-current])");
+    await tap("#rooms .room-row:not([aria-current])");
     assert.equal(await read("editor.value"), "old draft");
   });
 
@@ -873,7 +873,7 @@ test("writing while joining", { timeout: 60000 }, async t => {
     assert.equal(await read("editor.value"), "queued\ntail");
     await tap("#notice button");
     await openHistory();
-    await tap("#rooms button:not([aria-current])");
+    await tap("#rooms .room-row:not([aria-current])");
     assert.equal(await read("editor.value"), "private");
   });
 

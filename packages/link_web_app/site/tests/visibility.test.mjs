@@ -47,7 +47,7 @@ test("setup, transcript and history use the same visible rows", async t => {
   await frame();
   assert.deepEqual(await read(`[...document.querySelectorAll(".msg-words")].map(e => e.textContent)`), ["new", "last"]);
   await tap("#history");
-  assert.deepEqual(await read(`[...document.querySelectorAll("#rooms button")].map(b =>
+  assert.deepEqual(await read(`[...document.querySelectorAll("#rooms .room-row")].map(b =>
     [b.getAttribute("aria-label"), b.lastElementChild.textContent])`).then(a => [a[0][0], ...a[1]]),
     ["other room", "new", "last"]);
   assert(!await read("document.querySelector('#rooms').textContent.includes('hidden')"));
