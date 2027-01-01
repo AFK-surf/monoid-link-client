@@ -91,7 +91,7 @@ test("account actions use the last confirmed login and erase the choice only aft
   const clear = "#dialog-body .danger";
   assert.equal(await read('document.querySelector("#dialog-body .danger").innerText'), chatWords("zh").signOutClear);
   await tap(clear);
-  assert(await read('document.querySelector("#dialog-body p").innerText.includes("这台设备也会退出 AFK。")'));
+  assert(await read('document.querySelector("#dialog-body p").innerText.includes("这台设备也会退出登录。")'));
   assert.equal(await read(saved), "2");
   assert.deepEqual(await commands("ClearLocalChats"), []);
   await tap(".choices .danger");

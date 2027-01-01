@@ -28,9 +28,9 @@ test("only the core can offer sign-in, on the empty home or in Me", async t => {
   assert(!await visible("#chat-dialog"));
   assert(!await visible("#site-sign #sign-in"));
   await account(tap);
-  assert.equal(await read('document.querySelector("#first-device").innerText'), "两台设备都用 AFK 登录，就能看到同样的聊天。");
+  assert.equal(await read('document.querySelector("#first-device").innerText'), "在另一台设备登录同一个账号，就能看到同样的聊天。");
   assert(!await visible("#sign-in"));
-  assert(await read('document.querySelector("#dialog-body").innerText.includes("已登录 AFK")'));
+  assert(await read('document.querySelector("#dialog-body").innerText.includes("已登录")'));
   await emit("SignIn", "In", "", true);
   assert.equal(await read('document.querySelector("#dialog-body #sign-in").innerText'), "取回聊天");
   assert(await read('document.querySelector("#dialog-body").innerText.includes("另一台设备上的聊天还没同步到这里。")'));
@@ -119,7 +119,7 @@ for (const [lang, word] of [["zh", "登录"], ["zh-TW", "登入"], ["en", "Sign 
     }
     await emit("SignIn", "In", "", false);
     await account(tap);
-    const first = lang === "zh-TW" ? "兩台裝置都用 AFK 登入，就能看到相同的聊天。" : chatWords(lang).firstDevice;
+    const first = lang === "zh-TW" ? "在另一台裝置登入同一個帳號，就能看到相同的聊天。" : chatWords(lang).firstDevice;
     assert.equal(await read('document.querySelector("#first-device").innerText'), first);
     assert(await read(`(() => {
       const box = id => document.getElementById(id).getBoundingClientRect();
@@ -673,7 +673,7 @@ for (const [width, touch] of [[390, true], [1240, false]]) {
     await press("#history");
     await press("#profile");
     await press("#dialog-body .danger");
-    const leaving = () => read('document.querySelector("#dialog-body p").innerText.includes("这台设备也会退出 AFK。")');
+    const leaving = () => read('document.querySelector("#dialog-body p").innerText.includes("这台设备也会退出登录。")');
     assert(await leaving());
     // Give each press its own double-click window.
     const pause = () => read("new Promise(resolve => setTimeout(resolve, 550))");
@@ -1004,7 +1004,7 @@ test("Me opened during a request keeps the account and name, disabling the pairi
   await waitFor(read, "#ring .incoming");
   await account(tap);
   assert(!await visible("#ring"));
-  assert.equal(await read('document.querySelector("#dialog-body .account")?.innerText'), "已登录 AFK");
+  assert.equal(await read('document.querySelector("#dialog-body .account")?.innerText'), "已登录");
   await run(`window.field = document.querySelector("#dialog-body input");
     window.pairButton = document.getElementById("account-pair");
     field.value = "Lin"; field.focus(); field.setSelectionRange(1, 2)`);
@@ -1087,7 +1087,7 @@ test("the last confirmed account controls clearing and the sign-out warning, eve
   await emit("SignIn", "Going", "", false);
   await tap("#dialog-body .danger");
   const detail = () => read('document.querySelector("#dialog-body p").innerText');
-  const leaving = "这台设备也会退出 AFK。";
+  const leaving = "这台设备也会退出登录。";
   assert((await detail()).endsWith(leaving));
   await emit("SignIn", "Rings", "", false);
   await emit("KeptElsewhere", true);
@@ -1097,6 +1097,7 @@ test("the last confirmed account controls clearing and the sign-out warning, eve
     if (touch) await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
     await tap(".choices .danger", () => emit("SignIn", "Out", "", false), null, touch);
     assert.deepEqual(await commands("ClearLocalChats"), []);
+    assert(!(await detail()).includes(leaving));
     assert(!(await detail()).includes("AFK"));
     await tap(".choices .danger", () => emit("SignIn", "Failed", "Full", true), null, touch);
     assert.deepEqual(await commands("ClearLocalChats"), []);
@@ -1124,10 +1125,12 @@ test("clearing keeps the core's Out and resets the previous transfer and departu
   assert(await visible("#first-device"));
 });
 
-test("privacy only mentions AFK when supported, with sign-out text in each language", async t => {
+test("privacy only mentions sign-in when supported, with sign-out text in each language and no AFK jargon", async t => {
   const { mount, emit, run, read, tap } = await chat(t);
   for (const lang of ["zh", "zh-TW", "en", "ja", "ko"]) {
     const words = chatWords(lang);
+    assert(!words.signIn.includes("AFK") && !words.signedIn.includes("AFK") &&
+      !words.afkLeaving.includes("AFK") && !words.firstDevice.includes("AFK"), lang);
     await mount({ width: 390, home: true, lang });
     await run("chat.ready()");
     await run(`document.getElementById("site-privacy").scrollIntoView()`);
@@ -1138,11 +1141,13 @@ test("privacy only mentions AFK when supported, with sign-out text in each langu
     await emit("SignIn", "Out", "", false);
     assert((await text()).length > before.length);
     assert((await text()).endsWith(words.afkPrivacy), lang);
+    assert(!(await text()).includes("AFK"), lang);
     await tap("#dialog-close");
     await emit("SignIn", "In", "", false);
     await account(tap);
     await tap("#dialog-body .danger");
     assert((await text()).includes(words.afkLeaving), lang);
+    assert(!(await text()).includes("AFK"), lang);
   }
 });
 
@@ -1196,7 +1201,7 @@ test("a late failure sheet never reads a ring result as account status", async t
       chat.receive({ t: "SignIn", a: ["Failed", "Later", ${already}] });
       chat.receive({ t: "SignIn", a: ["Rings", "", ${!already}] })`);
     await waitFor(read, "#dialog-body .primary");
-    assert.equal(await read('document.querySelector("#dialog-body").innerText.includes("已登录 AFK")'), already);
+    assert.equal(await read('document.querySelector("#dialog-body").innerText.includes("已登录")'), already);
     await run('document.querySelector("#dialog-body .primary").click()');
     assert.deepEqual(await commands("SignIn"), []);
   }
