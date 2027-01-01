@@ -1900,3 +1900,462 @@ test("popover dismisses on outside click, Escape, room switch, and clearMeetings
   assert.match(css, /\.ml-stage:not\(\.is-collapsed\),\s*\.ml-stage\.is-fullscreen\s*\{\s*background:\s*#161618;\s*\}/);
   assert.match(css, /@media \(prefers-color-scheme: dark\)[\s\S]*@media \(max-width: 767px\)\s*\{\s*\.ml-stage\.is-collapsed\s*\{\s*background:\s*#242427;\s*\}/);
 });
+
+function createMeetingDomHarness() {
+  function makeClassList(node) {
+    const getSet = () => new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+    const save = set => { node.className = [...set].join(" "); };
+    return {
+      add: (...c) => { const s = getSet(); c.forEach(x => x && s.add(x)); save(s); },
+      remove: (...c) => { const s = getSet(); c.forEach(x => s.delete(x)); save(s); },
+      toggle: (c, force) => {
+        const s = getSet();
+        const next = force === undefined ? !s.has(c) : !!force;
+        if (next) s.add(c); else s.delete(c);
+        save(s);
+        return next;
+      },
+      contains: c => getSet().has(c),
+    };
+  }
+  function matches(n, sel) {
+    if (sel.startsWith("#")) return n.id === sel.slice(1);
+    if (sel.startsWith(".")) return n.classList.contains(sel.slice(1));
+    if (sel.startsWith("[")) {
+      const k = sel.slice(1, -1);
+      return k in (n.attrs || {});
+    }
+    return n.tagName === sel.toUpperCase();
+  }
+  function makeEl(tag) {
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      parentNode: null,
+      className: "",
+      textContent: "",
+      hidden: false,
+      dataset: {},
+      attrs: {},
+      style: { setProperty() {} },
+      getBoundingClientRect() { return { top: 640, right: 1200, left: 1120, bottom: 676, width: 80, height: 36 }; },
+      append(...items) {
+        for (const it of items) {
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.push(child);
+        }
+      },
+      prepend(...items) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.unshift(child);
+        }
+      },
+      insertBefore(newNode, ref) {
+        newNode.parentNode = node;
+        const idx = node.children.indexOf(ref);
+        if (idx >= 0) node.children.splice(idx, 0, newNode);
+        else node.children.push(newNode);
+      },
+      replaceChildren(...items) { node.children = []; node.append(...items); },
+      remove() {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      },
+      contains(target) { return target === node || node.children.some(c => c?.contains?.(target)); },
+      setAttribute(k, v) { node.attrs[k] = String(v); if (k === "class") node.className = String(v); },
+      getAttribute(k) { return node.attrs[k]; },
+      addEventListener() {},
+      querySelector(sel) {
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) return c;
+          const hit = c.querySelector?.(sel);
+          if (hit) return hit;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) out.push(c);
+          if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+        }
+        return out;
+      },
+      play() { return Promise.resolve(); },
+      pause() {},
+    };
+    node.classList = makeClassList(node);
+    return node;
+  }
+
+  const root = makeEl("main");
+  root.id = "app";
+  const conversation = makeEl("section");
+  conversation.id = "conversation";
+  const headerBar = makeEl("header");
+  headerBar.id = "chat-bar";
+  conversation.append(headerBar);
+  root.append(conversation);
+
+  const orig = {
+    document: globalThis.document,
+    matchMedia: globalThis.matchMedia,
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    RTCPeerConnection: globalThis.RTCPeerConnection,
+    Audio: globalThis.Audio,
+    MediaStream: globalThis.MediaStream,
+    mediaDevicesDesc: Object.getOwnPropertyDescriptor(globalThis.navigator, "mediaDevices"),
+  };
+  const sockets = [];
+  const pcs = [];
+  const replacedTracks = [];
+
+  globalThis.document = {
+    head: makeEl("head"),
+    createElement: makeEl,
+    createElementNS: (_ns, tag) => makeEl(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: t }),
+    querySelector: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.matchMedia = () => ({ matches: false });
+  globalThis.Audio = function FakeAudio() {};
+  globalThis.MediaStream = class FakeStream {
+    constructor(tracks = []) { this.tracks = [...tracks]; }
+    getTracks() { return this.tracks; }
+    getAudioTracks() { return this.tracks.filter(t => t.kind === "audio"); }
+    getVideoTracks() { return this.tracks.filter(t => t.kind === "video"); }
+    addTrack(t) { this.tracks.push(t); }
+  };
+  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  globalThis.WebSocket = class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); }
+    send(d) { this.sent.push(JSON.parse(d)); }
+    close() { this.readyState = 3; }
+  };
+  globalThis.RTCPeerConnection = class FakePC {
+    constructor() { this.transceivers = []; this.connectionState = "new"; pcs.push(this); }
+    addTransceiver(k, o) {
+      const mid = String(this.transceivers.length);
+      const t = {
+        mid,
+        kindOrTrack: k,
+        opts: o,
+        sender: {
+          track: typeof k === "object" ? k : null,
+          async replaceTrack(tr) {
+            replacedTracks.push({ mid, track: tr });
+            this.track = tr;
+          },
+        },
+      };
+      this.transceivers.push(t);
+      return t;
+    }
+    async createOffer() { return { type: "offer", sdp: "v=0 o" }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    async setRemoteDescription() {}
+    async addIceCandidate() {}
+    close() { this.connectionState = "closed"; }
+  };
+
+  return {
+    root,
+    sockets,
+    pcs,
+    replacedTracks,
+    restore() {
+      globalThis.document = orig.document;
+      globalThis.matchMedia = orig.matchMedia;
+      globalThis.fetch = orig.fetch;
+      globalThis.WebSocket = orig.WebSocket;
+      globalThis.RTCPeerConnection = orig.RTCPeerConnection;
+      globalThis.Audio = orig.Audio;
+      globalThis.MediaStream = orig.MediaStream;
+      if (orig.mediaDevicesDesc) Object.defineProperty(globalThis.navigator, "mediaDevices", orig.mediaDevicesDesc);
+      else delete globalThis.navigator.mediaDevices;
+    },
+  };
+}
+
+function makeFakeTrack(kind) {
+  return {
+    kind,
+    enabled: true,
+    readyState: "live",
+    stopped: 0,
+    stop() {
+      this.stopped += 1;
+      this.readyState = "ended";
+    },
+  };
+}
+
+test("P0 regression: mute -> leave only -> rejoin keeps track.enabled, hello.audio_muted, micOn, and button is-muted strictly aligned", async () => {
+  const h = createMeetingDomHarness();
+  const audioTracks = [];
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
+          const track = makeFakeTrack("audio");
+          audioTracks.push(track);
+          return new globalThis.MediaStream([track]);
+        },
+      },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: "ch-p0", writable: true, madeByMe: false }),
+      myName: () => "Lin",
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-p0",
+          ticket: `tok-${h.sockets.length + 1}`,
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-lin",
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }) : "{}",
+      }),
+    });
+
+    // Call 1: starts unmuted everywhere.
+    await ui.joinRoomCall("ch-p0");
+    h.sockets[0].onopen();
+    const hello1 = h.sockets[0].sent.find(m => m.type === "hello");
+    const micBtn1 = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风");
+    assert.equal(ui.getState().micOn, true);
+    assert.equal(audioTracks[0].enabled, true);
+    assert.equal(hello1.device_state.audio_muted, false);
+    assert.equal(micBtn1.classList.contains("is-muted"), false);
+
+    // Mute during Call 1.
+    micBtn1.onclick();
+    assert.equal(ui.getState().micOn, false);
+    assert.equal(audioTracks[0].enabled, false);
+    assert.equal(h.sockets[0].sent.at(-1).type, "media_state");
+    assert.equal(h.sockets[0].sent.at(-1).audio_muted, true);
+    assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").classList.contains("is-muted"), true);
+
+    // Leave only, then rejoin on the same page.
+    await ui.leaveCall(false);
+    assert.equal(ui.getState().inCall, false);
+    assert.equal(audioTracks[0].readyState, "ended");
+
+    await ui.joinRoomCall("ch-p0");
+    h.sockets[1].onopen();
+    const hello2 = h.sockets[1].sent.find(m => m.type === "hello");
+    const micBtn2 = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风");
+    assert.equal(ui.getState().micOn, false);
+    assert.equal(audioTracks[1].enabled, false, "rejoined audio track must remain disabled when muted");
+    assert.equal(hello2.device_state.audio_muted, true, "rejoined hello must report audio_muted: true");
+    assert.equal(micBtn2.classList.contains("is-muted"), true, "rejoined mic button must show is-muted");
+
+    // Unmuting after rejoin flips all four surfaces back to unmuted together.
+    micBtn2.onclick();
+    assert.equal(ui.getState().micOn, true);
+    assert.equal(audioTracks[1].enabled, true);
+    assert.equal(h.sockets[1].sent.at(-1).audio_muted, false);
+    assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").classList.contains("is-muted"), false);
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("P1 regression: delayed camera and screen-share permission grants after hangup stop all tracks and never publish", async () => {
+  const h = createMeetingDomHarness();
+  let resolveCam = null;
+  let resolveScreen = null;
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async (constraints) => {
+          if (constraints?.video) {
+            return new Promise(resolve => { resolveCam = resolve; });
+          }
+          return new globalThis.MediaStream([makeFakeTrack("audio")]);
+        },
+        getDisplayMedia: async () => new Promise(resolve => { resolveScreen = resolve; }),
+      },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: "ch-p1-perm", writable: true, madeByMe: false }),
+      myName: () => "Maya",
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-p1-perm",
+          ticket: "tok-p1-perm",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-maya",
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }) : "{}",
+      }),
+    });
+
+    await ui.joinRoomCall("ch-p1-perm");
+    const ws = h.sockets[0];
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-maya", display_name: "Maya" }] }) });
+    await new Promise(r => setTimeout(r, 15));
+
+    const stage = h.root.querySelector(".ml-stage");
+    const camBtn = stage.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+    const shareBtn = stage.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "共享屏幕");
+
+    // Start both permission prompts, then hang up before either resolves.
+    const camPromise = camBtn.onclick();
+    const sharePromise = shareBtn.onclick();
+    assert.equal(typeof resolveCam, "function");
+    assert.equal(typeof resolveScreen, "function");
+    h.replacedTracks.length = 0;
+
+    await ui.leaveCall(false);
+    assert.equal(ui.getState().inCall, false);
+
+    // Late permission grants resolve after hangup -> every returned track must be stopped immediately.
+    const lateCamTrack = makeFakeTrack("video");
+    const lateCamAudioTrack = makeFakeTrack("audio");
+    const lateScrTrack = makeFakeTrack("video");
+    const lateScrAudioTrack = makeFakeTrack("audio");
+    resolveCam(new globalThis.MediaStream([lateCamTrack, lateCamAudioTrack]));
+    resolveScreen(new globalThis.MediaStream([lateScrTrack, lateScrAudioTrack]));
+    await Promise.all([camPromise, sharePromise]);
+
+    assert.equal(ui.getState().inCall, false);
+    assert.equal(ui.getState().camOn, false);
+    assert.equal(ui.getState().screenOn, false);
+    assert.equal(lateCamTrack.readyState, "ended");
+    assert.equal(lateCamAudioTrack.readyState, "ended");
+    assert.equal(lateScrTrack.readyState, "ended");
+    assert.equal(lateScrAudioTrack.readyState, "ended");
+    assert.equal(h.replacedTracks.some(r => r.track === lateCamTrack || r.track === lateScrTrack), false);
+    assert.equal(h.root.querySelector(".ml-stage"), null);
+
+    // Superseded camera request inside an active call also stops the stale stream.
+    let resolveStaleCam = null;
+    const origGetUserMedia = globalThis.navigator.mediaDevices.getUserMedia;
+    globalThis.navigator.mediaDevices.getUserMedia = async (constraints) => {
+      if (constraints?.video) return new Promise(resolve => { resolveStaleCam = resolve; });
+      return new globalThis.MediaStream([makeFakeTrack("audio")]);
+    };
+    const client = createMeetingClient({
+      WebSocketImpl: globalThis.WebSocket,
+      RTCPeerConnectionImpl: globalThis.RTCPeerConnection,
+      fetchImpl: async () => ({ ok: true, status: 200 }),
+    });
+    await client.connect({
+      call_id: "call-sup",
+      ticket: "tok-sup",
+      exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+      candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+    });
+    h.sockets.at(-1).onopen();
+    h.sockets.at(-1).onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+    await new Promise(r => setTimeout(r, 10));
+    h.replacedTracks.length = 0;
+
+    const pOn = client.setCamera(true, globalThis.navigator.mediaDevices.getUserMedia);
+    const pOff = client.setCamera(false, globalThis.navigator.mediaDevices.getUserMedia);
+    const staleTrack = makeFakeTrack("video");
+    resolveStaleCam(new globalThis.MediaStream([staleTrack]));
+    await Promise.all([pOn, pOff]);
+    assert.equal(staleTrack.readyState, "ended");
+    assert.equal(client.getState().camOn, false);
+    assert.equal(h.replacedTracks.some(r => r.track === staleTrack), false);
+    client.disconnect(false);
+    globalThis.navigator.mediaDevices.getUserMedia = origGetUserMedia;
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("P1 regression: join response can_moderate boolean controls end-for-everyone menu with legacy fallback", async () => {
+  const h = createMeetingDomHarness();
+  let joinPayload = {};
+  let room = { id: "ch-mod", writable: true, madeByMe: false };
+  let ui = null;
+  try {
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => room,
+      getMyRootId: () => "root-member",
+      myName: () => "Lin",
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-mod",
+          ticket: "tok-mod",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-lin",
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+          ...joinPayload,
+        }) : "{}",
+      }),
+    });
+
+    // 1. Non-owner member (madeByMe=false) with server can_moderate=true -> shows menu with 全员结束通话.
+    room = { id: "ch-mod", writable: true, madeByMe: false };
+    joinPayload = { host_root_id: "root-owner", can_moderate: true };
+    await ui.joinRoomCall("ch-mod");
+    const hangMenuBtn = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-haspopup") === "menu");
+    assert.ok(hangMenuBtn, "can_moderate=true must render hangup menu even when madeByMe=false");
+    hangMenuBtn.onclick({ stopPropagation() {} });
+    const items = h.root.querySelector(".ml-hang-menu").querySelectorAll("button");
+    assert.equal(items.some(b => b.textContent === "仅自己离开"), true);
+    assert.equal(items.some(b => b.textContent === "全员结束通话"), true);
+    await ui.leaveCall(false);
+
+    // 2. Explicit can_moderate=false overrides room owner / host_root_id fallback -> leave only button.
+    room = { id: "ch-mod", writable: true, madeByMe: true };
+    joinPayload = { host_root_id: "root-member", can_moderate: false };
+    await ui.joinRoomCall("ch-mod");
+    assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").some(b => b.getAttribute("aria-haspopup") === "menu"), false);
+    await ui.leaveCall(false);
+
+    // 3. Legacy response omitting can_moderate falls back to host_root_id / madeByMe.
+    room = { id: "ch-mod", writable: true, madeByMe: false };
+    joinPayload = { host_root_id: "root-owner" };
+    await ui.joinRoomCall("ch-mod");
+    assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").some(b => b.getAttribute("aria-haspopup") === "menu"), false);
+    await ui.leaveCall(false);
+
+    room = { id: "ch-mod", writable: true, madeByMe: true };
+    joinPayload = {};
+    await ui.joinRoomCall("ch-mod");
+    assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").some(b => b.getAttribute("aria-haspopup") === "menu"), true);
+    await ui.leaveCall(false);
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
