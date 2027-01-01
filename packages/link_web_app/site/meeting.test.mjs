@@ -104,7 +104,7 @@ test("browser transcription, captions, transcript drawer, and minutes UI are com
     "buildMeetingTranscriptBody",
     "transcribeChunk",
     "sendTranscript",
-    "AudioContext",
+    // AudioContext is intentionally allowed for local real-time mic level metering only (no recording/upload).
     "MediaRecorder",
     "ml-drawer",
     "ml-transcript-list",
@@ -4626,5 +4626,541 @@ test("R4 P1-1: move switchover waits for syncSendersToConn before media_state, h
       client.disconnect(false);
       h.restore();
     }
+  }
+});
+
+function createMicMeterHarness({ AudioContextImpl, trackFactory, joinParticipants = null } = {}) {
+  function makeClassList(node) {
+    const getSet = () => new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+    const save = set => { node.className = [...set].join(" "); };
+    return {
+      add: (...c) => { const s = getSet(); c.forEach(x => x && s.add(x)); save(s); },
+      remove: (...c) => { const s = getSet(); c.forEach(x => s.delete(x)); save(s); },
+      toggle: (c, force) => {
+        const s = getSet();
+        const next = force === undefined ? !s.has(c) : !!force;
+        if (next) s.add(c); else s.delete(c);
+        save(s);
+        return next;
+      },
+      contains: c => getSet().has(c),
+    };
+  }
+  function matches(n, sel) {
+    if (sel.startsWith("#")) return n.id === sel.slice(1);
+    if (sel.startsWith(".")) return n.classList.contains(sel.slice(1));
+    if (sel.startsWith("[")) {
+      const k = sel.slice(1, -1);
+      return k in (n.attrs || {});
+    }
+    return n.tagName === sel.toUpperCase();
+  }
+  function makeEl(tag) {
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      parentNode: null,
+      className: "",
+      textContent: "",
+      hidden: false,
+      dataset: {},
+      attrs: {},
+      style: {
+        props: {},
+        setProperty(k, v) { this.props[k] = String(v); },
+        getPropertyValue(k) { return this.props[k] || ""; },
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatchEvent(type) {
+        for (const fn of listeners.get(type) || []) fn();
+      },
+      getBoundingClientRect() { return { top: 640, right: 1200, left: 1120, bottom: 676, width: 80, height: 36 }; },
+      append(...items) {
+        for (const it of items) {
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.push(child);
+        }
+      },
+      prepend(...items) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.unshift(child);
+        }
+      },
+      insertBefore(newNode, ref) {
+        newNode.parentNode = node;
+        const idx = node.children.indexOf(ref);
+        if (idx >= 0) node.children.splice(idx, 0, newNode);
+        else node.children.push(newNode);
+      },
+      replaceChildren(...items) {
+        node.children = [];
+        node.append(...items);
+      },
+      remove() {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      },
+      contains(target) {
+        if (target === node) return true;
+        return node.children.some(c => c?.contains?.(target));
+      },
+      setAttribute(k, v) {
+        node.attrs[k] = String(v);
+        if (k === "class") node.className = String(v);
+      },
+      getAttribute(k) { return node.attrs[k]; },
+      querySelector(sel) {
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) return c;
+          const hit = c.querySelector?.(sel);
+          if (hit) return hit;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) out.push(c);
+          if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+        }
+        return out;
+      },
+    };
+    node.classList = makeClassList(node);
+    return node;
+  }
+
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origMatchMedia = globalThis.matchMedia;
+  const origWS = globalThis.WebSocket;
+  const origRTCPC = globalThis.RTCPeerConnection;
+  const origMediaStream = globalThis.MediaStream;
+  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const origAudioCtx = globalThis.AudioContext;
+  const origWebkitAudioCtx = globalThis.webkitAudioContext;
+
+  const root = makeEl("main");
+  root.id = "app";
+  const conversation = makeEl("section");
+  conversation.id = "conversation";
+  const headerBar = makeEl("header");
+  headerBar.id = "chat-bar";
+  conversation.append(headerBar);
+  root.append(conversation);
+
+  const sockets = [];
+  const winListeners = new Map();
+  const fakeWindow = {
+    innerWidth: 1280,
+    innerHeight: 720,
+    AudioContext: AudioContextImpl,
+    webkitAudioContext: undefined,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(type) {
+      for (const fn of [...(winListeners.get(type) || [])]) fn();
+    },
+  };
+
+  const tracks = [];
+  const defaultTrackFactory = () => {
+    const listeners = new Map();
+    const tr = {
+      kind: "audio",
+      enabled: true,
+      readyState: "live",
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      emitEnded() {
+        tr.readyState = "ended";
+        for (const fn of [...(listeners.get("ended") || [])]) fn();
+        if (typeof tr.onended === "function") tr.onended();
+      },
+      stop() { tr.readyState = "ended"; },
+      getListenerCount(type) { return listeners.get(type)?.size || 0; },
+    };
+    tracks.push(tr);
+    return tr;
+  };
+  const makeTrack = trackFactory || defaultTrackFactory;
+
+  globalThis.document = {
+    head: makeEl("head"),
+    createElement: makeEl,
+    createElementNS: (_ns, tag) => makeEl(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: t }),
+    querySelector: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = fakeWindow;
+  globalThis.matchMedia = () => ({ matches: false });
+  globalThis.AudioContext = AudioContextImpl;
+  globalThis.webkitAudioContext = undefined;
+  globalThis.MediaStream = class FakeStream {
+    constructor(ts = []) { this.tracks = ts; }
+    getTracks() { return this.tracks; }
+    getAudioTracks() { return this.tracks.filter(t => t.kind === "audio"); }
+    getVideoTracks() { return this.tracks.filter(t => t.kind === "video"); }
+  };
+  globalThis.WebSocket = class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); }
+    send(d) { this.sent.push(JSON.parse(d)); }
+    close() { this.readyState = 3; }
+  };
+  globalThis.RTCPeerConnection = class FakePC {
+    constructor() { this.transceivers = []; this.connectionState = "connected"; }
+    addTransceiver() {
+      const t = { mid: String(this.transceivers.length), sender: { async replaceTrack() {} } };
+      this.transceivers.push(t);
+      return t;
+    }
+    async createOffer() { return { type: "offer", sdp: "v=0 offer" }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    async setRemoteDescription() {}
+    async addIceCandidate() {}
+    close() { this.connectionState = "closed"; }
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: async () => new globalThis.MediaStream([makeTrack()]),
+      },
+    },
+  });
+
+  const ui = mountMeeting({
+    root,
+    lang: "zh",
+    getRoom: () => ({ id: "room-mic", madeByMe: true }),
+    getMyRootId: () => "u-me",
+    myName: () => "Lin",
+    sendMeetingEvent: () => {},
+    meetingRequest: async (_roomId, action) => {
+      if (action === "join") {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            call_id: "call-mic-1",
+            participant_id: "p-me",
+            host_root_id: "u-me",
+            can_moderate: true,
+            ticket: "tok-mic",
+            exp_utc_s: Math.floor(Date.now() / 1000) + 3600,
+            started_at_ms: Date.now(),
+            candidate_pops: [{ public_signaling_url: "https://pop1.monoid.stream" }],
+          }),
+        };
+      }
+      return { ok: true, status: 200, body: "{}" };
+    },
+  });
+
+  function sendWelcome() {
+    const ws = sockets.at(-1);
+    ws?.onopen?.();
+    ws?.onmessage?.({
+      data: JSON.stringify({
+        type: "welcome",
+        participants: joinParticipants ?? [{ pid: "p-me", user_id: "u-me", display_name: "Lin", audio_muted: false, video_muted: true }],
+      }),
+    });
+  }
+
+  function restore() {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.matchMedia = origMatchMedia;
+    globalThis.WebSocket = origWS;
+    globalThis.RTCPeerConnection = origRTCPC;
+    globalThis.MediaStream = origMediaStream;
+    globalThis.AudioContext = origAudioCtx;
+    globalThis.webkitAudioContext = origWebkitAudioCtx;
+    if (origNavDesc) Object.defineProperty(globalThis, "navigator", origNavDesc);
+    else delete globalThis.navigator;
+  }
+
+  return { root, ui, sockets, tracks, fakeWindow, winListeners, sendWelcome, restore };
+}
+
+function makeFakeAudioContextFactory() {
+  const instances = [];
+  let sampleFill = 128; // 128 = silence
+  let customSamples = null;
+  let initialState = "running";
+  class FakeAudioContext {
+    constructor() {
+      this.state = initialState;
+      this.resumeCalls = 0;
+      this.closeCalls = 0;
+      this.sourceDisconnected = 0;
+      this.analyserDisconnected = 0;
+      this.sampleCalls = 0;
+      this.source = {
+        connectedTo: null,
+        connect: target => { this.source.connectedTo = target; },
+        disconnect: () => { this.sourceDisconnected++; },
+      };
+      this.analyser = {
+        fftSize: 0,
+        smoothingTimeConstant: 0,
+        get frequencyBinCount() { return Math.max(1, this.fftSize >> 1); },
+        disconnect: () => { this.analyserDisconnected++; },
+        getByteTimeDomainData: arr => {
+          this.sampleCalls++;
+          for (let i = 0; i < arr.length; i++) {
+            arr[i] = customSamples ? customSamples(i) : sampleFill;
+          }
+        },
+      };
+      instances.push(this);
+    }
+    resume() {
+      this.resumeCalls++;
+      this.state = "running";
+      return Promise.resolve();
+    }
+    close() {
+      this.closeCalls++;
+      this.state = "closed";
+      return Promise.resolve();
+    }
+    createMediaStreamSource(stream) {
+      this.sourceStream = stream;
+      return this.source;
+    }
+    createAnalyser() {
+      return this.analyser;
+    }
+  }
+  return {
+    FakeAudioContext,
+    instances,
+    setWaveform(fn) { customSamples = fn; },
+    setFlat(val) { customSamples = null; sampleFill = val; },
+    setInitialState(s) { initialState = s; },
+  };
+}
+
+test("local mic meter lights up own tile alone in room, respects noise floor, and clears after speaking hold", async () => {
+  const audio = makeFakeAudioContextFactory();
+  audio.setInitialState("suspended");
+  audio.setFlat(128);
+  const h = createMicMeterHarness({ AudioContextImpl: audio.FakeAudioContext });
+  try {
+    await h.ui.joinRoomCall("room-mic");
+    h.sendWelcome();
+    await new Promise(r => setTimeout(r, 20));
+
+    assert.equal(audio.instances.length, 1);
+    const ctx = audio.instances[0];
+    assert.equal(ctx.resumeCalls, 1, "suspended AudioContext must call resume()");
+    assert.equal(ctx.analyser.fftSize, 256);
+    assert.equal(ctx.analyser.smoothingTimeConstant, 0.5);
+    assert.equal(ctx.source.connectedTo, ctx.analyser);
+
+    const tile = () => h.root.querySelector(".ml-stage")?.querySelector("[data-ml-pid]");
+    const micBtn = () => h.root.querySelector(".ml-stage")?.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风");
+    const bars = () => tile()?.querySelector(".ml-mic-bars");
+
+    // Silence -> not speaking, level 0, 3 bars present.
+    assert.ok(bars(), "local unmuted tile must render 3-bar level meter");
+    assert.equal(bars().children.length, 3);
+    assert.equal(tile().classList.contains("is-speaking"), false);
+    assert.equal(Number(micBtn().style.props["--ml-mic-level"]), 0);
+
+    // Faint noise floor (128 ± 1 -> scaled ~0.043 < 0.06) -> stays silent.
+    audio.setWaveform(i => (i % 2 === 0 ? 129 : 127));
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(tile().classList.contains("is-speaking"), false);
+    assert.equal(Number(micBtn().style.props["--ml-mic-level"]), 0);
+
+    // Active speech waveform (128 ± 20 -> rms ~0.156, scaled ~0.86) -> tile lights up, level > 0.
+    audio.setWaveform(i => (i % 2 === 0 ? 148 : 108));
+    await new Promise(r => setTimeout(r, 90));
+    assert.equal(tile().classList.contains("is-speaking"), true, "local tile must get .is-speaking when speaking alone");
+    assert.equal(micBtn().classList.contains("is-live-voice"), true);
+    assert.ok(Number(micBtn().style.props["--ml-mic-level"]) > 0.25);
+    assert.equal(bars().classList.contains("is-live-voice"), true);
+    assert.ok(Number(bars().style.props["--ml-mic-level"]) > 0.25);
+
+    // Silence -> still held briefly (< 220ms), then clears after hold expires.
+    audio.setFlat(128);
+    await new Promise(r => setTimeout(r, 70));
+    assert.equal(tile().classList.contains("is-speaking"), true, "speaking hold should prevent flicker");
+    await new Promise(r => setTimeout(r, 260));
+    assert.equal(tile().classList.contains("is-speaking"), false, "local tile must clear .is-speaking after hold timeout");
+    assert.equal(micBtn().classList.contains("is-live-voice"), false);
+    assert.equal(Number(micBtn().style.props["--ml-mic-level"]), 0);
+    assert.equal(Number(bars().style.props["--ml-mic-level"]), 0);
+  } finally {
+    await h.ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("local mic meter stops and closes AudioContext on mute, then restarts on unmute", async () => {
+  const audio = makeFakeAudioContextFactory();
+  audio.setWaveform(i => (i % 2 === 0 ? 146 : 110));
+  const h = createMicMeterHarness({ AudioContextImpl: audio.FakeAudioContext });
+  try {
+    await h.ui.joinRoomCall("room-mic");
+    h.sendWelcome();
+    await new Promise(r => setTimeout(r, 80));
+
+    const getTile = () => h.root.querySelector(".ml-stage")?.querySelector("[data-ml-pid]");
+    const getMicBtn = () => h.root.querySelector(".ml-stage")?.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风");
+    const ctx1 = audio.instances[0];
+    assert.equal(getTile().classList.contains("is-speaking"), true);
+    assert.ok(Number(getMicBtn().style.props["--ml-mic-level"]) > 0);
+
+    // Click mute -> immediate teardown of AudioContext, disconnect, level reset, no .is-speaking.
+    getMicBtn().onclick();
+    const samplesAtMute = ctx1.sampleCalls;
+    assert.equal(ctx1.closeCalls, 1);
+    assert.equal(ctx1.sourceDisconnected, 1);
+    assert.equal(ctx1.analyserDisconnected, 1);
+    assert.equal(getTile().classList.contains("is-speaking"), false);
+    assert.equal(Number(getMicBtn().style.props["--ml-mic-level"]), 0);
+    assert.equal(getMicBtn().classList.contains("is-live-voice"), false);
+    assert.equal(getTile().querySelector(".ml-mic-bars"), null);
+    assert.ok(getTile().querySelector(".ml-tag-mic-off"), "muted local tile tag should show mic-off icon");
+
+    // Ensure no residual polling after mute.
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(ctx1.sampleCalls, samplesAtMute, "muted meter must not keep polling");
+
+    // Click unmute -> new AudioContext created, resumes level feedback.
+    getMicBtn().onclick();
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(audio.instances.length, 2);
+    assert.equal(getTile().classList.contains("is-speaking"), true);
+    assert.ok(Number(getMicBtn().style.props["--ml-mic-level"]) > 0);
+    assert.ok(getTile().querySelector(".ml-mic-bars"));
+  } finally {
+    await h.ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("local mic meter cleans up on hangup, terminal disconnect, track ended, and pagehide with zero residual callbacks", async () => {
+  const audio = makeFakeAudioContextFactory();
+  audio.setWaveform(i => (i % 2 === 0 ? 150 : 106));
+  const h = createMicMeterHarness({ AudioContextImpl: audio.FakeAudioContext });
+  try {
+    // 1. Hangup (leaveCall -> stopMediaAndTimer).
+    await h.ui.joinRoomCall("room-mic");
+    h.sendWelcome();
+    await new Promise(r => setTimeout(r, 30));
+    const ctx1 = audio.instances[0];
+    const track1 = h.tracks[0];
+    assert.equal(h.winListeners.get("pagehide")?.size, 1);
+    assert.equal(track1.getListenerCount("ended"), 1);
+
+    await h.ui.leaveCall(false);
+    const s1 = ctx1.sampleCalls;
+    assert.equal(ctx1.closeCalls, 1);
+    assert.equal(ctx1.sourceDisconnected, 1);
+    assert.equal(ctx1.analyserDisconnected, 1);
+    assert.equal(h.winListeners.get("pagehide")?.size || 0, 0);
+    assert.equal(track1.getListenerCount("ended"), 0);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(ctx1.sampleCalls, s1, "no residual timer callbacks after hangup");
+
+    // 2. Track ended event cleans up immediately.
+    await h.ui.joinRoomCall("room-mic");
+    h.sendWelcome();
+    await new Promise(r => setTimeout(r, 30));
+    const ctx2 = audio.instances[1];
+    const track2 = h.tracks[1];
+    track2.emitEnded();
+    const s2 = ctx2.sampleCalls;
+    assert.equal(ctx2.closeCalls, 1);
+    assert.equal(h.root.querySelector(".ml-stage")?.querySelector("[data-ml-pid]")?.classList.contains("is-speaking"), false);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(ctx2.sampleCalls, s2);
+
+    // 3. pagehide unload cleans up immediately.
+    await h.ui.leaveCall(false);
+    await h.ui.joinRoomCall("room-mic");
+    h.sendWelcome();
+    await new Promise(r => setTimeout(r, 30));
+    const ctx3 = audio.instances[2];
+    h.fakeWindow.dispatchEvent("pagehide");
+    const s3 = ctx3.sampleCalls;
+    assert.equal(ctx3.closeCalls, 1);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(ctx3.sampleCalls, s3);
+
+    // 4. Remote meeting_ended signal triggers teardown and closes AudioContext.
+    await h.ui.leaveCall(false);
+    await h.ui.joinRoomCall("room-mic");
+    h.sendWelcome();
+    await new Promise(r => setTimeout(r, 30));
+    const ctx4 = audio.instances[3];
+    h.sockets.at(-1).onmessage({ data: JSON.stringify({ type: "meeting_ended" }) });
+    const s4 = ctx4.sampleCalls;
+    assert.equal(ctx4.closeCalls, 1);
+    assert.equal(h.ui.getState().inCall, false);
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(ctx4.sampleCalls, s4);
+  } finally {
+    await h.ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("join, mute, unmute, and leave succeed cleanly when AudioContext is unavailable", async () => {
+  const h = createMicMeterHarness({ AudioContextImpl: undefined });
+  try {
+    await h.ui.joinRoomCall("room-mic");
+    h.sendWelcome();
+    await new Promise(r => setTimeout(r, 30));
+
+    const getMicBtn = () => h.root.querySelector(".ml-stage")?.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风");
+    assert.equal(h.ui.getState().inCall, true);
+    assert.equal(h.ui.getState().micOn, true);
+    assert.equal(Number(getMicBtn().style.props["--ml-mic-level"]), 0);
+
+    getMicBtn().onclick();
+    assert.equal(h.ui.getState().micOn, false);
+    assert.equal(getMicBtn().classList.contains("is-muted"), true);
+
+    getMicBtn().onclick();
+    assert.equal(h.ui.getState().micOn, true);
+    assert.equal(getMicBtn().classList.contains("is-muted"), false);
+
+    await h.ui.leaveCall(false);
+    assert.equal(h.ui.getState().inCall, false);
+  } finally {
+    await h.ui.leaveCall(false);
+    h.restore();
   }
 });
