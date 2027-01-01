@@ -932,18 +932,41 @@ export function createMeetingClient({
     }, delayMs);
   }
 
+  function isTerminalRefreshError(err) {
+    if (!err) return false;
+    if (err.terminal === true || err.code === "call_mismatch") return true;
+    const status = Number(err.status);
+    return status === 404 || status === 409 || status === 410;
+  }
+
+  function abortForEndedOrMismatch(reason) {
+    if (closed) return;
+    disconnect(false);
+    onEnded(reason);
+  }
+
   async function attemptReconnect() {
     if (closed) return false;
+    const myGen = clientGen;
+    const expectedCallId = String(session?.call_id || "");
     let nextSession = session;
     if (typeof refreshTicket === "function") {
       try {
-        const refreshed = await refreshTicket();
-        if (closed) return false;
-        if (refreshed && refreshed.ticket) {
-          nextSession = refreshed;
-          session = refreshed;
+        const refreshed = await refreshTicket(expectedCallId);
+        if (closed || myGen !== clientGen) return false;
+        if (!refreshed || !refreshed.ticket || !expectedCallId || !refreshed.call_id || refreshed.call_id !== expectedCallId) {
+          abortForEndedOrMismatch("call_mismatch");
+          return false;
         }
-      } catch {}
+        nextSession = refreshed;
+        session = refreshed;
+      } catch (err) {
+        if (closed || myGen !== clientGen) return false;
+        if (isTerminalRefreshError(err)) {
+          abortForEndedOrMismatch(err?.code === "call_mismatch" ? "call_mismatch" : "meeting_ended");
+          return false;
+        }
+      }
     }
     const cands = (Array.isArray(nextSession?.candidate_pops) ? nextSession.candidate_pops : [])
       .filter(p => normalizePopBase(p));
@@ -1007,19 +1030,31 @@ export function createMeetingClient({
   }
 
   async function handleTicketExpiry() {
+    const myGen = clientGen;
+    const expectedCallId = String(session?.call_id || "");
     if (typeof refreshTicket === "function") {
       try {
-        const nextSession = await refreshTicket();
-        if (nextSession && !closed) {
-          session = nextSession;
-          const chosen = await pickBestPop(session.candidate_pops, fetchImpl);
-          const pop = chosen?.pop || session.candidate_pops?.[0] || null;
-          if (pop) {
-            active = openConnection(pop, session.ticket, false);
-            return true;
-          }
+        const nextSession = await refreshTicket(expectedCallId);
+        if (closed || myGen !== clientGen) return false;
+        if (!nextSession || !nextSession.ticket || !expectedCallId || !nextSession.call_id || nextSession.call_id !== expectedCallId) {
+          abortForEndedOrMismatch("call_mismatch");
+          return false;
         }
-      } catch {}
+        session = nextSession;
+        const chosen = await pickBestPop(session.candidate_pops, fetchImpl);
+        if (closed || myGen !== clientGen) return false;
+        const pop = chosen?.pop || session.candidate_pops?.[0] || null;
+        if (pop) {
+          active = openConnection(pop, session.ticket, false);
+          return true;
+        }
+      } catch (err) {
+        if (closed || myGen !== clientGen) return false;
+        if (isTerminalRefreshError(err)) {
+          abortForEndedOrMismatch(err?.code === "call_mismatch" ? "call_mismatch" : "meeting_ended");
+          return false;
+        }
+      }
     }
     onError("ticket_expired");
     emitState({ connected: false, expired: true });
@@ -1873,12 +1908,38 @@ export function mountMeeting({
         else if (err === "connection_lost") connectionLost = true;
         renderStage();
       },
-      refreshTicket: guestMode ? null : async () => {
+      refreshTicket: guestMode ? null : async (expectedCallId) => {
+        const expected = String(expectedCallId || callId || "");
+        if (!expected) {
+          const err = new Error("missing_call_id");
+          err.terminal = true;
+          throw err;
+        }
         const r2 = await meetingRequest(roomId, "join", JSON.stringify({
           display_name: myName() || "Member",
+          expected_call_id: expected,
         }));
-        if (!r2?.ok) throw new Error("refresh_failed");
-        return JSON.parse(r2.body || "{}");
+        if (!r2?.ok) {
+          const err = new Error("refresh_failed");
+          err.status = Number(r2?.status) || 0;
+          err.terminal = err.status === 404 || err.status === 409 || err.status === 410;
+          throw err;
+        }
+        let next = null;
+        try {
+          next = JSON.parse(r2.body || "{}");
+        } catch {
+          const err = new Error("invalid_refresh_body");
+          err.terminal = true;
+          throw err;
+        }
+        if (!next || typeof next !== "object" || !next.call_id || next.call_id !== expected) {
+          const err = new Error("call_mismatch");
+          err.code = "call_mismatch";
+          err.terminal = true;
+          throw err;
+        }
+        return next;
       },
     });
   }
