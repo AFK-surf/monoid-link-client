@@ -91,7 +91,7 @@ test("each control of the site has room for a finger", async t => {
       }
       return [count, small];
     })()`);
-    assert.equal(count, 9);
+    assert.equal(count, 8);
     assert.deepEqual(small, [], String(width));
   }
   // The icon stands alone in the narrow bar. A press beside it, above or below, is still its own.

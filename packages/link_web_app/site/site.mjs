@@ -13,10 +13,11 @@ export function mountSite({ site, w, labels, actions, back, pair, syncLabel, pri
   return {
     sign: get("site-sign"),
     startPress: target => actions.header().start(target),
-    show(front, hasChats, canPair) {
+    show(front, hasChats, canPair, showPair) {
       if (front) {
         actions.header();
         chats.hidden = !hasChats;
+        sync.hidden = !showPair;
         sync.disabled = !canPair;
       } else if (!hero.hidden) document.body.scrollTop = 0;
       bar.hidden = hero.hidden = site.hidden = !front;

@@ -296,7 +296,7 @@ test("on narrow phones the site's controls fit, and a first copy moves nothing u
     for (const width of [360, 375]) {
       await mount({ home: true, width, lang });
       await cdp("Emulation.setDeviceMetricsOverride", { width, height: 740, mobile: true, deviceScaleFactor: 2 });
-      await run('chat.receive({ t: "Pair", a: ["Off"] }); chat.empty(); chat.ready()');
+      await run('chat.receive({ t: "SignIn", a: ["In", "", false] }); chat.receive({ t: "Pair", a: ["Off"] }); chat.empty(); chat.ready()');
       // What shares a line, from left to right. A heading is as wide as its words.
       assert.deepEqual(await read(`(() => {
         const wrong = [];
@@ -398,6 +398,7 @@ test("an incoming invitation replaces the phone instructions before its preview 
   // They open from the foot of the site, and from More once a finger has opened the app.
   for (const [finger, start, shown] of [[false, "#site-pair", all], [true, "#menu-pair", none]]) {
     await mount({ home: true, width: 390 });
+    await emit("SignIn", "In", "", false);
     await emit("Pair", "Off");
     await run("chat.empty(); chat.ready()");
     await tap("#ime", null, null, finger);

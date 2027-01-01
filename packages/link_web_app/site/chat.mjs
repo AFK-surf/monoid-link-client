@@ -1113,7 +1113,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const on = online(r);
     const open = writable(r);
     showStart(r);
-    page?.show(front, showChats(), canPair());
+    page?.show(front, showChats(), canPair(), !!state.signedIn);
     signEntry();
     const history = state.enter ? r.history : state.mode === "ready" && !front;
     byId("history").hidden = !history || (!!state.removed && !state.hasRooms) || (list.open && !modalList());
@@ -1415,7 +1415,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (selection && document.activeElement === composer) composer.setSelectionRange(...selection);
     byId("menu-back")?.remove();
     body.replaceChildren();
-    if (stop && installed) command("PairStop");
+    if (stop && installed && pair?.t !== "NeedSignIn") command("PairStop");
     if (cancel && pair?.t === "Rung") incoming(pair);
     // Joining can end without closing a dialog: the editor held the reply.
     state.ring?.place?.();
@@ -1429,7 +1429,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   function canPair() {
-    return state.canPair && state.mode === "ready" && !state.pair && !state.ring && !state.clearing && !state.joining;
+    return !!state.signedIn && state.canPair && state.mode === "ready" && !state.pair && !state.ring && !state.clearing && !state.joining;
   }
 
   function startPair() {
@@ -1565,6 +1565,19 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (cmd.t === "SignInBack" && !state.sign) return;
     state.pairEntry = clicked ? "menu" : cmd.t;
     const login = cmd.t === "SignIn" || cmd.t === "SignInBack";
+    if (!login && !state.signedIn) {
+      const now = state.pair = { t: "NeedSignIn", login: false };
+      showStart(state.current);
+      const items = [element("p", w.pairSignInBody, "hint")];
+      if (state.sign) items.push(answer(w.signIn, () => {
+        if (state.pair !== now) return;
+        closePanel(false);
+        startSignIn(false);
+      }, "primary"));
+      panel(w.pairSignInTitle, ...items);
+      sheet("pair-signin");
+      return;
+    }
     if (!loadPair && !login) return command(cmd.t, ...cmd.a);
     // The scan stays in this call, never in the dialog or the browser's
     // history. A closed or replaced dialog must not enter pairing later.
@@ -1882,7 +1895,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const pair = button(syncLabel, startPair);
     pair.id = "menu-pair";
     pair.prepend(menuIcon("M8 3h8q2 0 2 2v14q0 2-2 2H8q-2 0-2-2V5q0-2 2-2Zm3 15h2"));
-    updates.push(() => { pair.disabled = !canPair(); });
+    updates.push(() => { pair.hidden = !state.signedIn; pair.disabled = !canPair(); });
     const privacy = button(w.privacy, showPrivacy);
     privacy.id = "menu-privacy";
     privacy.prepend(menuIcon("M4 6l8-3 8 3v5q0 7-8 10-8-3-8-10Zm5 6 2 2 4-5"));
@@ -2162,6 +2175,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       // Keep the input and its selection through account and device changes.
       state.updateOptions = () => {
         syncDirty();
+        pair.hidden = !state.signedIn;
         pair.disabled = !canPair();
         erase.hidden = !(state.rooms.size || state.name || state.signedIn || chosen != null);
         setText(erase, state.signedIn ? w.signOutClear : w.clearDevice);

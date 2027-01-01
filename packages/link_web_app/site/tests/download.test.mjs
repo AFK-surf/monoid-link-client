@@ -15,7 +15,7 @@ test("Me leads to the app only once there is one", { timeout: 30000 }, async t =
   const { mount, emit, run, read, tap } = await chat(t);
   for (const lang of locales) {
     const words = chatWords(lang);
-    const before = [words.fromPhone, words.privacy];
+    const before = [words.privacy];
     for (const assets of [{}, { app: "/app" }]) {
       await mount({ lang, assets });
       await emit("Pair", "Off");
@@ -220,7 +220,8 @@ for (const [{ userAgent, platform, touch, width }, available, show] of [
       if (touch) {
         await run('for (const el of document.querySelectorAll("#site-bar :is(a, button), #site > *")) el.style.letterSpacing = "0.5px"');
         assert(await aligned(withChats), lang + " with chats and wider letters at " + width);
-        assert(await aligned(["site-privacy", "site-pair", "source"]), lang + " footer at " + width);
+        assert(await read('document.getElementById("site-pair").hidden'), lang + " unsigned-in footer hides sync");
+        assert(await aligned(["site-privacy", "source"]), lang + " footer at " + width);
       }
     }
   });

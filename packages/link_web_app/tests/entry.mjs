@@ -410,6 +410,11 @@ pageTest("retrying a damaged QR encoder loads a new copy for the current code", 
   const files = new Set(["/pair.html", ...assets(html)]);
   let attempts = 0;
   const { open, read } = await browser(t, (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url === "/store.mjs") {
+      return res.writeHead(200, { "Content-Type": "text/javascript" })
+        .end(readFileSync(new URL("../web/store_core.mjs", import.meta.url)));
+    }
     if (req.url === encoder && ++attempts <= 2) {
       // The second response compiles, but has no encoder.
       const bad = attempts === 1 ? "bad copy" : Buffer.from("0061736d01000000", "hex");
@@ -420,6 +425,7 @@ pageTest("retrying a damaged QR encoder loads a new copy for the current code", 
     if (req.url !== "/pair" && !files.has(req.url)) return res.writeHead(503).end();
     return serveRelease(req, res, files);
   });
+  await seedSignedIn(open, read);
   await open(1280, "/pair");
   const shown = () => read(`new Promise(resolve => {
     const check = () => {
@@ -692,6 +698,7 @@ for (const lang of locales) for (const width of [320, 390, 1280]) {
     await open(width, "/", 3);
     await mount();
     const words = chatWords(lang);
+    assert.equal(await read('document.getElementById("site-pair").hidden'), true);
     assert.equal(await read('document.getElementById("site-pair").textContent'), touch ? words.fromComputer : words.fromPhone);
     const box = () => read('document.getElementById("site-profile").getBoundingClientRect().toJSON()');
     const before = await box();
@@ -2136,21 +2143,9 @@ for (const [page, route, width, retry] of [
       await tap("#app-me");
       await tap("#account-privacy");
       assert.equal(await read("!!document.querySelector('#dialog-body a')"), !!android, "Me leads to the app once there is one");
-      await tap("#account-pair");
-      await read(`new Promise(resolve => {
-        const check = () => document.querySelector("#dialog-body button.primary") ? resolve() : requestAnimationFrame(check);
-        check();
-      })`);
-      assert.equal(await read("document.getElementById('ime').value"), "K");
-      await cdp("Network.setBlockedURLs", { urls: [] });
-      await read("document.querySelector('#dialog-body button.primary').click()");
-      await read(`new Promise(resolve => {
-        const check = () => document.querySelector(".pair-code canvas") ? resolve() : requestAnimationFrame(check);
-        check();
-      })`);
-      assert.deepEqual(requests.filter(url => files.includes(url)).sort(), files);
-      assert.equal(requests.filter(url => url === pair).length, 1);
-      assert(!requests.some(url => devices.includes(url)), "showing a code does not open the device list");
+      assert(!await read("document.querySelector('#account-pair').checkVisibility()"), "unsigned-in guests do not see device sync");
+      assert(!requests.includes(pair), "unsigned-in guests never download the pairing core");
+      assert(!requests.some(url => devices.includes(url)), "opening Me does not load the device list");
       await tap("#dialog-close");
       assert.equal(await read("document.getElementById('ime').value"), "K");
     }
@@ -2184,23 +2179,33 @@ for (const scan of [false, true]) {
     await cdp("Network.enable");
     await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "en" });
     if (scan) await cdp("Emulation.setTouchEmulationEnabled", { enabled: true });
-    // The scanner must process even an invalid code and show its own error.
+    // A removed (signed-out) device opening /pair is asked to sign in instead of pairing as a guest.
     await open(scan ? 390 : 1280, scan ? "/pair#invalid" : "/pair");
     await chatReady(read, frame);
-    const shown = await read(`new Promise(resolve => {
-      const end = performance.now() + 5000;
-      const check = () => {
-        if (performance.now() > end) return resolve(false);
-        if (${scan ? 'document.getElementById("dialog-title").innerText === ' + JSON.stringify(pairWords("en").why_taken) :
-          'document.querySelector(".pair-code canvas")'}) return resolve(true);
-        requestAnimationFrame(check);
-      };
-      check();
-    })`);
-    assert(shown);
-    assert(!await read("document.querySelector('#removed-here') !== null"));
+    const words = chatWords("en");
+    assert.equal(await read('document.getElementById("dialog-title").innerText'), words.pairSignInTitle);
+    assert.equal(await read('document.querySelector("#dialog-body button.primary")?.innerText'), words.signIn);
+    assert(!await read("!!document.querySelector('.pair-code canvas')"));
     assert.equal(await read("location.hash"), "");
   });
+}
+
+async function seedSignedIn(open, read) {
+  await open(1280, "/blank");
+  await read(`(async () => {
+    const s = await import("/store.mjs");
+    const db = await s.openStoreDb(indexedDB);
+    try {
+      await s.claimOwner(db, "sample");
+      const text = JSON.stringify({
+        v: 3, user_id: "00000000-0000-4000-8000-000000000011",
+        session_token: "offline", session_expires_at_ms: Date.now() + 86400000,
+        keychain_uploaded: true, in_account: true,
+      });
+      const saved = await s.saveEncryptedState(db, "sample", crypto.subtle, crypto, [[0, { text, count: 0, parts: [] }]]);
+      if (!saved.ok) throw Error("Could not save signed-in state");
+    } finally { db.close(); }
+  })()`);
 }
 
 pageTest("the chat starts while a pairing download is pending and retry replaces a bad cached copy", { timeout: 30000 }, async t => {
@@ -2215,6 +2220,11 @@ pageTest("the chat starts while a pairing download is pending and retry replaces
   const downloads = [];
   let attempts = 0;
   const { open, read, frame } = await browser(t, async (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url === "/store.mjs") {
+      return res.writeHead(200, { "Content-Type": "text/javascript" })
+        .end(readFileSync(new URL("../web/store_core.mjs", import.meta.url)));
+    }
     if (req.url === style || req.url === encoder || dialogs.includes(req.url)) {
       downloads.push(req.url);
       if (downloads.length === 3) prepared.resolve();
@@ -2231,6 +2241,7 @@ pageTest("the chat starts while a pairing download is pending and retry replaces
     return serveRelease(req, res, files);
   });
   try {
+    await seedSignedIn(open, read);
     await open(1280, "/pair");
     await chatReady(read, frame);
     // The address is already "/" but this visit started on /pair.
@@ -2271,8 +2282,14 @@ pageTest("a missing pairing core protects drafts, reopens a clean page and never
   const files = new Set(["/index.html", "/pair.html", ...assets(html)]);
   const requests = [];
   const { open, read, cdp, tap, tapAndLoad, type, frame } = await browser(t, (req, res) => {
+    if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
+    if (req.url === "/store.mjs") {
+      return res.writeHead(200, { "Content-Type": "text/javascript" })
+        .end(readFileSync(new URL("../web/store_core.mjs", import.meta.url)));
+    }
     requests.push(req.url);
     if (req.url === pair) return res.writeHead(404, { "Cache-Control": "no-store" }).end();
+    if (req.url !== "/" && req.url !== "/pair" && !files.has(req.url)) return res.writeHead(503).end();
     return serveRelease(req, res, files);
   });
   const until = condition => read(`new Promise(resolve => {
@@ -2281,6 +2298,7 @@ pageTest("a missing pairing core protects drafts, reopens a clean page and never
   })`);
   const words = chatWords("en");
   await cdp("Network.setUserAgentOverride", { userAgent: "Chrome", acceptLanguage: "en" });
+  await seedSignedIn(open, read);
   await open(1280);
   await chatReady(read, frame);
   await tap("#ime");

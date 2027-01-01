@@ -267,6 +267,7 @@ test("phone instructions fit in both themes without any pairing download", { tim
       const later = window.setTimeout;
       window.setTimeout = (fn, ms, ...args) => ms === 2000 ? fn() : later(fn, ms, ...args);
       window.requestIdleCallback = fn => { window.idlePair = fn; };
+      say("SignIn", "In", "", false);
       say("Pair", "Off");
       chat.ready();
       document.getElementById("more").click();
@@ -390,7 +391,7 @@ test("removal cancels a download's intent and only a fresh scan dismisses the no
   const { open, read, frame } = await uiBrowser(t);
   await open(390);
   await read(`window.loading = Promise.withResolvers(); (${chatPage})(true, {}, () => loading.promise)`);
-  await read('say("Pair", "Off"); chat.ready(true); void chat.beginPair({ t: "PairScan", a: ["first"] })');
+  await read('say("SignIn", "In", "", false); say("Pair", "Off"); chat.ready(true); void chat.beginPair({ t: "PairScan", a: ["first"] })');
   await read('say("RemovedHere", "Computer"); loading.resolve()');
   await frame();
   const sent = () => read('sent.filter(c => c.t === "StartAnew" || c.t.startsWith("Pair"))');
@@ -405,7 +406,7 @@ test("only the current scan enters pairing after its code is available", async t
   const { open, read, frame } = await uiBrowser(t);
   await open(390);
   await read(`window.loading = Promise.withResolvers(); (${chatPage})(true, {}, () => loading.promise)`);
-  await read('say("Pair", "Off"); chat.ready(true)');
+  await read('say("SignIn", "In", "", false); say("Pair", "Off"); chat.ready(true)');
   for (const scan of ["first", "second"]) {
     await read(`void chat.beginPair({ t: "PairScan", a: ["${scan}"] })`);
   }
@@ -421,7 +422,7 @@ test("a missing pairing core protects a draft in a different chat", async t => {
   const { open, read, tap, type, frame } = await uiBrowser(t);
   await open(1280);
   await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); })`);
-  await read('say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+  await read('say("SignIn", "In", "", false); say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
   await frame();
   await tap("#rooms button");
   await tap("#ime");
@@ -448,7 +449,7 @@ test("a missing pairing core cannot replace the page while an outgoing message i
   const { open, read, tap, type, frame } = await uiBrowser(t);
   await open(1280);
   await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); })`);
-  await read('say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+  await read('say("SignIn", "In", "", false); say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
   await frame();
   await tap("#rooms button");
   await tap("#ime");
@@ -583,7 +584,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   })`);
   await open(1280);
   await run(`(${chatPage})(false)`);
-  await run("chat.ready()");
+  await run('say("SignIn", "In", "", false); chat.ready()');
   await tap("#more");
   assert(await read('document.getElementById("menu-pair").disabled'));
   await key("Escape", 27);
@@ -664,6 +665,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   await open(390);
   const initial = await read('document.getElementById("ime").getBoundingClientRect().bottom');
   await run(`(${chatPage})(true)`);
+  await run('say("SignIn", "In", "", false)');
   await emit("Off");
   await run('chat.ready()');
   assert.equal(await read('document.getElementById("ime").getBoundingClientRect().bottom'), initial);
@@ -726,4 +728,28 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   await emit("Off");
   await wait("!history.state?.mlChat");
   assert(!await active());
+});
+
+test("unsigned-in guests never see sync entries and /pair asks them to sign in", async t => {
+  const { open, read, tap, key } = await uiBrowser(t);
+  await open(1280);
+  await read(`(${chatPage})(false)`);
+  await read('say("SignIn", "Out", "", false); say("Pair", "Off"); chat.ready()');
+  await tap("#more");
+  assert(await read('document.getElementById("menu-pair").hidden'));
+  await tap("#menu-me");
+  assert(await read('document.getElementById("account-pair").hidden'));
+  await key("Escape", 27);
+  const words = chatWords("zh");
+  for (const cmd of [{ t: "PairShow", a: [] }, { t: "PairScan", a: ["guest-scan"] }]) {
+    await read(`chat.beginPair(${JSON.stringify(cmd)})`);
+    assert(await read('sheet.open && sheet.classList.contains("pair-signin")'));
+    assert.equal(await read('document.getElementById("dialog-title").textContent'), words.pairSignInTitle);
+    assert.equal(await read('sheet.querySelector("#dialog-body button.primary").textContent'), words.signIn);
+    assert.deepEqual(await read('sent.filter(c => c.t === "PairShow" || c.t === "PairScan")'), []);
+    await key("Escape", 27);
+  }
+  await read('chat.beginPair({ t: "PairShow", a: [] })');
+  await tap("#dialog-body button.primary");
+  assert.deepEqual(await read('sent.filter(c => c.t === "SignIn").map(c => c.t)'), ["SignIn"]);
 });

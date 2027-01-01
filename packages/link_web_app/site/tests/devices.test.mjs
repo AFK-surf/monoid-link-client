@@ -22,6 +22,7 @@ async function setup(lang, ready = true, assets) {
     .filter(e => /\/devices\.(mjs|css)/.test(e.name)).length;
   Object.assign(window, { pick, calls, here, mac, pc, same, joined, say, roster, loaded, chat });
   if (ready) chat.ready();
+  say("SignIn", "In", "", false);
   say("Pair", "Off");
 }
 
@@ -488,7 +489,7 @@ test("removing this device clears the active chat, history, name and unfinished 
   await click("#profile");
   await show();
   await click(macButton);
-  await run('window.stale = pick(".unlink .danger"); calls.length = 0; say("RemovedHere", ""); stale.click()');
+  await run('window.stale = pick(".unlink .danger"); calls.length = 0; say("RemovedHere", ""); say("SignIn", "Out", "", false); stale.click()');
   assert(!await read('pick("dialog[open]") || pick("#rooms").childElementCount || pick("#messages").childElementCount'));
   assert.equal(await read('pick("#removed-here p").textContent'), "已同步的聊天从这台清除了，其他设备上还在。");
   assert.equal(await read('pick("#ime").value'), "");
