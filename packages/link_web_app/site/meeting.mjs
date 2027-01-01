@@ -165,7 +165,7 @@ const ICONS = {
   share: "M13 3H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3M8 21h8M12 17v4M17 8l5-5m0 0h-5m5 0v5",
   chevronDown: "M6 9l6 6 6-6",
   chevronUp: "M18 15l-6-6-6 6",
-  phoneOff: "M12 8c-3.9 0-7.2 1.2-9.2 3.3-.6.6-.7 1.6-.2 2.3l1.3 1.9c.5.7 1.4.9 2.2.5l2.2-1.1c.6-.3 1-.9 1-1.6v-1.2c.9-.2 1.8-.3 2.7-.3s1.8.1 2.7.3v1.2c0 .7.4 1.3 1 1.6l2.2 1.1c.8.4 1.7.2 2.2-.5l1.3-1.9c.5-.7.4-1.7-.2-2.3-2-2.1-5.3-3.3-9.2-3.3Z",
+  phoneOff: "M12 7.2c-4.1 0-7.5 1.3-9.5 3.6-.6.7-.7 1.7-.1 2.5l1.3 1.9c.5.8 1.5 1 2.3.5l2.3-1.2c.6-.3 1-.9 1-1.6v-1.2c.9-.2 1.8-.3 2.7-.3s1.8.1 2.7.3v1.2c0 .7.4 1.3 1 1.6l2.3 1.2c.8.5 1.8.3 2.3-.5l1.3-1.9c.6-.8.5-1.8-.1-2.5-2-2.3-5.4-3.6-9.5-3.6Z",
   stopCircle: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20ZM9 9h6v6H9Z",
   wave: "M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4",
 };
@@ -177,6 +177,7 @@ function svgIcon(name, extraClass = "") {
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("data-ml-icon", name);
   const cls = [FILLED_ICONS.has(name) ? "ml-icon-fill" : "", extraClass].filter(Boolean).join(" ");
   if (cls) svg.setAttribute("class", cls);
   const p = document.createElementNS(ns, "path");
@@ -960,14 +961,16 @@ export function createMeetingClient({
           clearReconnect();
           handleTicketExpiry();
         } else {
-          scheduleReconnect();
+          const validCount = (Array.isArray(session?.candidate_pops) ? session.candidate_pops : [])
+            .filter(p => normalizePopBase(p)).length;
+          scheduleReconnect(!conn.welcomed && validCount > 1 && reconnectAttempt === 0);
         }
       }
     };
     return conn;
   }
 
-  function scheduleReconnect() {
+  function scheduleReconnect(fastFailover = false) {
     clearReconnect();
     cancelPendingMove();
     if (closed) return;
@@ -978,7 +981,8 @@ export function createMeetingClient({
       emitState({ connected: false, reconnecting: false, reconnectFailed: true });
       return;
     }
-    const delayMs = reconnectBackoffsMs[reconnectAttempt];
+    const baseDelayMs = reconnectBackoffsMs[reconnectAttempt];
+    const delayMs = fastFailover ? Math.min(50, baseDelayMs) : baseDelayMs;
     reconnectAttempt += 1;
     reconnecting = true;
     reconnectFailed = false;
@@ -1129,9 +1133,14 @@ export function createMeetingClient({
     reconnectAttempt = 0;
     reconnectFailed = false;
     session = initialSession;
-    const chosen = await pickBestPop(session.candidate_pops, fetchImpl);
-    if (closed || myGen !== clientGen) return false;
-    const pop = chosen?.pop || session.candidate_pops?.[0] || null;
+    const validPops = (Array.isArray(session.candidate_pops) ? session.candidate_pops : []).filter(p => normalizePopBase(p));
+    let pop = validPops[0] || null;
+    if (validPops.length > 1) {
+      // Cap cold PoP probing so a single stalled region never holds join open for 4.5s.
+      const chosen = await pickBestPop(validPops, fetchImpl, 2200, 80);
+      if (closed || myGen !== clientGen) return false;
+      pop = chosen?.pop || validPops[0] || null;
+    }
     if (!pop) {
       onError("no_pop");
       return false;
