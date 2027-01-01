@@ -382,11 +382,12 @@ for (const list of [true, false]) {
     const slot = list ? "#chat-list #ring" : "#conversation #ring";
     assert.equal(await read('document.querySelector("' + slot + ' > button")?.innerText'), "Retry");
     if (!list) {
-      const [bar, retry, messages] = await read(`["#chat-bar", "#ring button", "#messages"].map(s => {
-        const b = document.querySelector(s).getBoundingClientRect();
+      const [bar, retry, content] = await read(`[document.querySelector("#chat-bar"), document.querySelector("#ring button"),
+        document.querySelector("#conversation.blank #chat-foot") || document.querySelector("#messages")].map(el => {
+        const b = el.getBoundingClientRect();
         return [b.top, b.bottom];
       })`);
-      assert(bar[1] <= retry[0] && retry[1] <= messages[0], JSON.stringify({ bar, retry, messages }));
+      assert(bar[1] <= retry[0] && retry[1] <= content[0], JSON.stringify({ bar, retry, content }));
     }
     await tap("#profile");
     assert(await read('!document.querySelector("#ring")'));

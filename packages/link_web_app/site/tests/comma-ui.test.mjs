@@ -255,8 +255,8 @@ test("home asks which AI to bring before making a chat, writing the clipboard or
   assert.deepEqual(await commands("WordsFor"), [[place]]);
   assert.deepEqual(await read("calls"), [["https://salix-staging.comma.surf/v1/comma/monoid-link/join", "mlk3_home_example"]]);
   await made("new", request);
-  assert(!await visible("#home-ai"));
-  assert(await visible("#step-link"));
+  assert(!await visible("#site"));
+  assert(await visible("#home-invite"));
   assert.equal(await read("editor.value"), "Friday afternoon");
   assert.deepEqual(await commands("SendMessage"), []);
   assert.deepEqual(await read("copied"), []);

@@ -144,8 +144,9 @@ export async function chat(t) {
     await tap("#list-new", null, 8, touch);
   }
 
-  async function localAI(selector = "#copy-ai", touch = false) {
-    await tap(selector, null, null, touch);
+  async function localAI(selector = null, touch = false) {
+    const target = selector || (await read('document.getElementById("conversation")?.classList.contains("blank") ? "#home-ai" : "#copy-ai"'));
+    await tap(target, null, null, touch);
     const action = ".picker #dialog-body > button:nth-child(2)";
     await waitFor(read, action);
     await tap(action, null, null, touch);
@@ -161,7 +162,7 @@ export async function copyChat(t) {
   const page = await chat(t);
   const { open, run, read, resume } = page;
   const copied = "已复制，等你的 AI 进来…", refused = "没复制成，先别贴，再点一次";
-  const hint = () => read('document.querySelector("#ai-status").textContent');
+  const hint = () => read('document.querySelector(document.getElementById("conversation")?.classList.contains("blank") ? "#blank-status" : "#ai-status").textContent');
   const note = () => read('document.querySelector("#chat-note").textContent');
   const wait = ms => run(`new Promise(r => setTimeout(r, ${ms}))`);
 

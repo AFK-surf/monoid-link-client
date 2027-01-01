@@ -76,11 +76,11 @@ test("the editor is ready before the site, and a returning chat skips it", async
       const el = document.getElementById(id);
       return !!el?.offsetWidth && getComputedStyle(el).visibility === "visible";
     };
-    window.around = ["site-bar", "hero", "site", "home-actions", "site-profile"];
+    window.around = ["site-bar", "hero", "site", "site-profile"];
     window.place = () => Object.values(document.getElementById("app").getBoundingClientRect().toJSON()).slice(0, 4);
   })()`);
   assert.deepEqual(await read('["ime", "invite", "copy-ai", ...around].map(shown)'),
-    [true, false, false, false, false, false, false, false]);
+    [true, false, false, false, false, false, false]);
   await read('document.getElementById("ime").focus()');
   await type("K");
   await read('document.documentElement.classList.add("joining")');
@@ -104,9 +104,9 @@ test("the editor is ready before the site, and a returning chat skips it", async
     chat.receive({t:"GoOnWith",a:["a"]});
     chat.ready()`);
   await frame();
-  assert.deepEqual(await read('["more", "ime", ...around].map(shown)'), [true, true, false, false, false, false, false]);
+  assert.deepEqual(await read('["more", "ime", ...around].map(shown)'), [true, true, false, false, false, false]);
   assert.deepEqual(await read("[glimpses, place()]"), [[], [0, 0, 390, 844]]);
-  assert.equal(await read('document.querySelector("#chat-title").innerText'), "新聊天");
+  assert.equal(await read('document.querySelector("#blank-title").innerText'), "新聊天");
   await read('document.getElementById("history").click()');
   await frame();
   await read('document.querySelector("#rooms button").click()');
@@ -365,7 +365,7 @@ test("both AI entry points open the same picker without creating a chat", async 
       labels.push(await read('[...document.querySelectorAll("#dialog-title, #dialog-body > button")].map(n => n.innerText)'));
       await key("Escape", 27);
       assert.deepEqual(await read("[editor.value, location.hash, copied]"), ["draft", "", []]);
-      if (id === "#home-ai") await run('editor.dispatchEvent(new PointerEvent("click", { pointerType: "touch" }))');
+      if (labels.length === 1) await run('editor.dispatchEvent(new PointerEvent("click", { pointerType: "touch" }))');
     }
     assert.deepEqual(labels[0], ["拉入我的 AI", "登录后拉入 Comma", "复制指令给本地 AI"]);
     assert.deepEqual(labels[0], labels[1]);
@@ -461,8 +461,8 @@ test("at double size a small phone still shows the AI action and retains its rec
     await copy(page, "#home-ai");
     assert.equal((await commands("WordsFor")).length, 1);
     await grown(page);
-    assert(await visible("#ai-status"), lang);
-    assert.deepEqual(await missed(read, ["#ai-status"]), [], lang);
+    assert(await visible("#blank-status"), lang);
+    assert.deepEqual(await missed(read, ["#blank-status"]), [], lang);
     assert(!await visible("#site"));
   }
 });

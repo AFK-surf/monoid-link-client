@@ -6,7 +6,7 @@ test("controls share the smooth capsule, while each bubble has a shorter corner 
   const css = file => readFileSync(new URL(file, import.meta.url), "utf8");
   const shape = css("chat.css").match(/--capsule: shape\((.*?)close/s)[1];
   assert.equal(shape.match(/curve by/g).length, 8);
-  assert.match(css("site.css"), /#home-actions button \{[^}]*border-shape: var\(--capsule\)/);
+  assert.match(css("chat.css"), /#home-actions button \{[^}]*border-shape: var\(--capsule\)/);
   const bubbles = css("messages.css");
   for (const side of ["left", "right"]) {
     assert.ok(bubbles.includes("border-bottom-" + side + "-radius: calc(6px * var(--smooth))"));

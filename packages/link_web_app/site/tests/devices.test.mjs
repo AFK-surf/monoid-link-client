@@ -312,7 +312,7 @@ test("a missing device file preserves unsaved input and the Back button", { time
     if (draft) { await tap("#ime"); await type(draft); }
     await tap("#more", null, null, touch);
     await tap("#menu-me", null, null, touch);
-    if (name) await type(name);
+    if (name) { await tap("#dialog-body input", null, null, touch); await type(name); }
     await read('pick("#open-devices").scrollIntoView({ block:"center" })');
     await tap("#open-devices", null, null, touch);
     await read(`new Promise(resolve => {
