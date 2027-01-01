@@ -373,7 +373,7 @@ test("removal reveals the list of chats only this device has, both at startup an
     assert(await read('pick("#chat-list").open && pick("#rooms #removed-here").offsetWidth'));
     assert.match(await read('pick("#removed-detail").textContent'), /只在这台/);
     assert(!await read('pick("#rooms").innerText.includes("Old Peer")'));
-    assert.deepEqual(await read('Array.from(document.querySelectorAll("#rooms button"), n => n.getAttribute("aria-label"))'), ["Maya"]);
+    assert.deepEqual(await read('Array.from(document.querySelectorAll("#rooms .room-row"), n => n.getAttribute("aria-label"))'), ["Maya"]);
     assert.match(await read('pick("#rooms").innerText'), /Only on this device/);
     await click("#rooms button");
     assert.match(await read('pick("#messages").innerText'), /Only on this device/);

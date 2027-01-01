@@ -82,8 +82,8 @@ test("opening / with existing chats defaults to New Chat on both desktop and mob
   assert(!await visible("#app-me"));
   assert.equal(await read('getComputedStyle(document.getElementById("chat-title")).visibility'), "hidden");
   assert.deepEqual(await commands("StartChatLinkOnly"), []);
-  assert.equal(await read('document.querySelectorAll("#rooms > button").length'), 2);
-  assert.equal(await read('document.querySelectorAll("#rooms > button[aria-current]").length'), 0);
+  assert.equal(await read('document.querySelectorAll("#rooms .room-row").length'), 2);
+  assert.equal(await read('document.querySelectorAll("#rooms .room-row[aria-current]").length'), 0);
   assert(await read('document.getElementById("chat-list").open && !document.getElementById("chat-list").matches(":modal")'));
   assert(!await visible("#history"));
 
@@ -110,7 +110,7 @@ test("opening / with existing chats defaults to New Chat on both desktop and mob
   assert.equal(await read('document.getElementById("blank-title").innerText'), "新聊天");
   assert(await read('document.getElementById("conversation").classList.contains("blank")'));
   assert(await read('document.getElementById("chat-list").open && !document.getElementById("chat-list").matches(":modal")'));
-  assert.equal(await read('document.querySelectorAll("#rooms > button[aria-current]").length'), 0);
+  assert.equal(await read('document.querySelectorAll("#rooms .room-row[aria-current]").length'), 0);
 
   // Manual collapse hides sidebar and reveals #history + #app-me; clicking #history re-expands non-modally.
   await tap("#list-close");
@@ -196,10 +196,10 @@ test("sidebar keeps outer card edges, icon centers, and text starts aligned on d
       newBtn: r("#list-new"),
       newSvg: r("#list-new svg"),
       newTxt: r("#list-new span"),
-      roomSel: r("#rooms > button[aria-current]"),
-      roomIdle: r("#rooms > button:not([aria-current])"),
-      roomAv: r("#rooms > button[aria-current] .room-avatar"),
-      roomTxt: r("#rooms > button[aria-current] > span:nth-child(2)"),
+      roomSel: r("#rooms .room-row[aria-current]"),
+      roomIdle: r("#rooms .room-row:not([aria-current])"),
+      roomAv: r("#rooms .room-row[aria-current] .room-avatar"),
+      roomTxt: r("#rooms .room-row[aria-current] > span:nth-child(2)"),
       profile: r("#profile"),
       profAv: r("#profile .my-avatar"),
       profTxt: r("#profile span"),
@@ -250,4 +250,74 @@ test("sidebar keeps outer card edges, icon centers, and text starts aligned on d
   eq(m.profAv.cx, m.roomAv.cx, "mobile icon cx (profile vs room avatar)");
   eq(m.title.left, m.roomTxt.left, "mobile text left (title vs room)");
   eq(m.profTxt.left, m.roomTxt.left, "mobile text left (profile vs room)");
+});
+
+test("single-chat delete works from desktop sidebar hover and chat menu, resets current room, and hides sidebar when empty", { timeout: 30000 }, async t => {
+  const { mount, run, read, tap, type, emit, commands, visible, frame, cdp } = await chat(t);
+  await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  await mount({ home: true, width: 1280, assets: { app: "/app" } });
+  const endedRoom = { ...channel("r2", "p2"), peer_display_name: "Lin", over: { t: "Closed", a: [], text: "已结束" }, can_send: false, may_remove: false, may_leave: false };
+  await emit("HydrateChannel", { ...channel("r1", "p1"), peer_display_name: "Maya" });
+  await emit("HydrateChannel", endedRoom);
+  await emit("GoOnWith", "r1");
+  await run("chat.ready()");
+  await tap('#rooms .room-row[aria-label="Maya"]');
+  await type("keep maya draft");
+  await frame();
+
+  // Desktop hover on non-current ended row reveals .room-del; clicking it does NOT switch room.
+  const linBox = await read(`(() => { const b = document.querySelector('#rooms .room-row[aria-label="Lin"]').getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; })()`);
+  await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: linBox.x, y: linBox.y });
+  await frame();
+  assert.equal(await read(`getComputedStyle(document.querySelector('#rooms .room-row[aria-label="Lin"] + .room-del')).opacity`), "1");
+  await tap('#rooms .room-row[aria-label="Lin"] + .room-del');
+  await frame();
+  assert.equal(await read('document.getElementById("chat-title").innerText'), "Maya");
+  assert.match(await read('document.querySelector("#dialog-body p").innerText'), /将从本机删除此对话记录/);
+  await tap(".choices .danger");
+  assert.deepEqual(await commands("DeleteChat"), [["r2"]]);
+
+  // Receiving ChatDeleted("r2") removes only r2 while keeping Maya and her draft intact.
+  await emit("ChatDeleted", "r2");
+  assert.equal(await read('document.querySelectorAll("#rooms .room-row").length'), 1);
+  assert.equal(await read('document.getElementById("chat-title").innerText'), "Maya");
+  assert.equal(await read("editor.value"), "keep maya draft");
+  assert(await read('document.getElementById("chat-list").open && !document.getElementById("chat-list").matches(":modal")'));
+
+  // Deleting the current active room from the chat ... menu uses active detail copy and closes sidebar once empty.
+  await tap("#more");
+  await frame();
+  assert(await visible("#menu-delete"));
+  await tap("#menu-delete");
+  await frame();
+  assert.match(await read('document.querySelector("#dialog-body p").innerText'), /删除后将退出此对话并从本机移除记录/);
+  await tap(".choices .danger");
+  assert.deepEqual(await commands("DeleteChat"), [["r2"], ["r1"]]);
+
+  await emit("ChatDeleted", "r1");
+  assert.equal(await read('document.querySelectorAll("#rooms .room-row").length'), 0);
+  assert(!await read('document.getElementById("chat-list").open'));
+  assert(!await visible("#chat-list"));
+  assert(await visible("#site"));
+  assert.equal(await read("editor.value"), "");
+
+  // Mobile 390px: sidebar hides .room-del; chat ... menu shows #menu-delete on ended room too.
+  await mount({ home: true, width: 390, joining: true, assets: { app: "/app" } });
+  await emit("HydrateChannel", endedRoom);
+  await emit("SelectChannel", "r2");
+  await run("chat.ready()");
+  await tap("#history");
+  await frame();
+  assert(!await visible("#rooms .room-del"));
+  await tap('#rooms .room-row[aria-label="Lin"]');
+  await tap("#more");
+  await frame();
+  assert(await visible("#menu-delete"));
+  assert(await read('document.getElementById("menu-delete").classList.contains("separate")'));
+  await tap("#menu-delete");
+  await tap(".choices .danger");
+  assert.deepEqual(await commands("DeleteChat"), [["r2"]]);
+  await emit("ChatDeleted", "r2");
+  assert.equal(await read('document.querySelectorAll("#rooms .room-row").length'), 0);
+  assert(await visible("#site"));
 });

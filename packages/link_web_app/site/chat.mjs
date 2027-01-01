@@ -1314,9 +1314,14 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const when = r => Number(r.unsent.at(-1)?.at_ms || r.lastVisible?.sent_at_ms || 0) || Infinity;
     all.sort((a, b) => Number(ended(a)) - Number(ended(b)) || when(b) - when(a));
     for (const [i, r] of all.entries()) {
-      if (!r.row) {
-        r.row = button("", () => select(r));
+      if (!r.item) {
+        r.item = element("div", "", "room-item");
+        r.row = button("", () => select(r), "room-row");
         r.row.append(element("span", "", "room-avatar"), element("span"), activityDot(), element("small"));
+        const del = button("", () => askDelete(r), "room-del");
+        del.append(menuIcon("M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"));
+        label(del, w.deleteChat);
+        r.item.append(r.row, del);
       }
       const name = roomName(r, w);
       const last = r.unsent.at(-1)?.shown_body || listText(r.lastVisible);
@@ -1339,12 +1344,13 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       const preview = caption === name ? "" : caption;
       setText(r.row.lastElementChild, preview);
       const at = rows.children[state.removed ? i + 1 : i];
-      if (at !== r.row) rows.insertBefore(r.row, at || null);
+      if (at !== r.item) rows.insertBefore(r.item, at || null);
     }
   }
 
   function panel(title, ...children) {
     privacyMark = null;
+    state.deleteRoom = null;
     finishInvite(null);
     commaMod?.cancelCommaSheet?.();
     state.devicePage = null;
@@ -1915,7 +1921,8 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       });
       buttons.push(preview);
     }
-    if (r.channel?.may_remove || r.channel?.may_leave) {
+    const hasExit = !!(r.channel?.may_remove || r.channel?.may_leave);
+    if (hasExit) {
       const id = r.channel.peer_user_id, end = r.channel.may_remove;
       // An expired invitation may still be left, as indicated by the runtime.
       const allowed = () => state.current === r && !state.clearing &&
@@ -1934,6 +1941,17 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       exit.prepend(menuIcon("M9.32 2.42H5.87A3.443 3.443 0 0 0 2.42 5.87V18.13A3.443 3.443 0 0 0 5.87 21.58H9.32M7.78 12H20.2M16.98 7.4L21.58 12L16.98 16.6"));
       updates.push(() => { exit.disabled = !allowed(); });
       buttons.push(exit);
+    }
+    if (r.id && r.channel) {
+      const allowed = () => state.current === r && !state.clearing && state.rooms.get(r.id) === r && !!r.channel;
+      const del = button(w.deleteChat, () => {
+        if (!allowed()) return dismiss();
+        askDelete(r);
+      }, hasExit ? "" : "separate");
+      del.id = "menu-delete";
+      del.prepend(menuIcon("M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"));
+      updates.push(() => { del.disabled = !allowed(); });
+      buttons.push(del);
     }
     const title = () => {
       const peer = peerName(r, w);
@@ -2211,6 +2229,58 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       byId("dialog-close").disabled = false;
       dismiss();
     }
+  }
+
+  function askDelete(r) {
+    const allowed = () => !state.clearing && state.rooms.get(r.id) === r && !!r.channel;
+    if (!allowed()) return;
+    confirm(w.confirmDelete, () => roomName(r, w), () => ended(r) ? w.deleteEndedDetail : w.deleteActiveDetail,
+      w.deleteWord, () => {
+        if (allowed()) command("DeleteChat", r.id);
+        dismiss();
+      });
+    state.deleteRoom = r;
+  }
+
+  function deleted(cid) {
+    if (!cid) return;
+    meetingRooms.delete(cid);
+    meetingEventBuffer.delete(cid);
+    meetingUI?.setChannelMeeting(cid, null);
+    const ms = meetingUI?.getState?.();
+    if (ms && (ms.inCall || ms.connecting) && ms.activeRoomId === cid) meetingUI.leaveCall(false);
+    const r = state.rooms.get(cid);
+    if (r) {
+      forgetAI(r);
+      r.item?.remove();
+      state.rooms.delete(cid);
+    }
+    state.drafts.delete(cid);
+    state.activity.delete(cid);
+    state.hasRooms = [...state.rooms.values()].some(it => it.channel);
+    if (returnTo === r) returnTo = null;
+    if (state.into === cid) state.into = "";
+    if (state.readyRoom === cid) state.readyRoom = "";
+    const wasCurrent = r && state.current === r;
+    if (dialog.open && (state.deleteRoom === r || (wasCurrent && dialog.classList.contains("options")))) closePanel();
+    if (wasCurrent) {
+      cancelCopy();
+      finishInvite(null);
+      stopActivity();
+      messages.clear();
+      press = space = null;
+      composer.value = "";
+      state.width = 0;
+      state.current = state.fresh = room();
+      state.fresh.firstVisit = !state.hasRooms && !!page;
+      state.opened = state.touched = false;
+    }
+    if (!state.hasRooms) {
+      sidebarCollapsed = false;
+      list.close();
+      if (state.current === state.fresh && !state.touched) state.fresh.firstVisit = !!page;
+    }
+    meetingUI?.syncRoom?.();
   }
 
   function cleared(removed = false, by = "") {
@@ -2677,6 +2747,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         break;
       }
       case "LocalChatsCleared": cleared(); break;
+      case "ChatDeleted": deleted(x); break;
       case "ChannelMeeting":
         if (x) {
           if (y && y.call_id) meetingRooms.set(x, y);
