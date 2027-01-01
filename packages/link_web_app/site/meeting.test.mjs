@@ -2671,3 +2671,255 @@ test("P0 regression: reconnect and ticket-expiry refresh send expected_call_id, 
     globalThis.clearTimeout = origClearTimeout;
   }
 });
+
+test("P1-4/P1-5/P2-1 regression: started lifecycle retry/dedup/empty-room rejoin and mic denial retry", async () => {
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let scheduledRetry = null;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 1000 || ms === 2000 || ms === 4000) {
+      scheduledRetry = fn;
+      return { fakeRetry: true };
+    }
+    return origSetTimeout(fn, ms, ...args);
+  };
+  globalThis.clearTimeout = t => {
+    if (t?.fakeRetry) return;
+    origClearTimeout(t);
+  };
+
+  try {
+    // (a) P1-4: Leave while first join awaits getUserMedia -> second join connects and sends started exactly once; reconnect does not duplicate.
+    {
+      const h = createMeetingDomHarness();
+      const sentEvents = [];
+      let resolveFirstMic = null;
+      let micCalls = 0;
+      let ui = null;
+      try {
+        Object.defineProperty(globalThis.navigator, "mediaDevices", {
+          configurable: true,
+          value: {
+            getUserMedia: async () => {
+              micCalls += 1;
+              if (micCalls === 1) return new Promise(resolve => { resolveFirstMic = resolve; });
+              return new globalThis.MediaStream([makeFakeTrack("audio")]);
+            },
+          },
+        });
+        ui = mountMeeting({
+          root: h.root,
+          lang: "zh",
+          getRoom: () => ({ id: "ch-p14", writable: true, madeByMe: true }),
+          myName: () => "Lin",
+          sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+          meetingRequest: async (_cid, op) => ({
+            ok: true,
+            status: 200,
+            body: op === "join" ? JSON.stringify({
+              call_id: "call-p14",
+              ticket: `tok-${h.sockets.length + 1}`,
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-lin",
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }) : "{}",
+          }),
+        });
+
+        const firstJoin = ui.joinRoomCall("ch-p14");
+        await new Promise(r => origSetTimeout(r, 10));
+        await ui.leaveCall(false);
+        const staleTrack = makeFakeTrack("audio");
+        resolveFirstMic(new globalThis.MediaStream([staleTrack]));
+        await firstJoin;
+        assert.equal(staleTrack.readyState, "ended");
+        assert.equal(sentEvents.length, 0);
+
+        await ui.joinRoomCall("ch-p14");
+        h.sockets[0].onopen();
+        h.sockets[0].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        await new Promise(r => origSetTimeout(r, 15));
+        assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
+
+        // Same-call reconnect must NOT re-emit started.
+        scheduledRetry = null;
+        h.sockets[0].onclose();
+        await scheduledRetry();
+        await new Promise(r => origSetTimeout(r, 15));
+        h.sockets[1].onopen();
+        h.sockets[1].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        await new Promise(r => origSetTimeout(r, 15));
+        assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
+      } finally {
+        if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+        h.restore();
+      }
+    }
+
+    // (b) P1-4 dedup: Already saw started for call-id AND welcome has another participant -> do NOT duplicate started.
+    {
+      const h = createMeetingDomHarness();
+      const sentEvents = [];
+      let ui = null;
+      try {
+        Object.defineProperty(globalThis.navigator, "mediaDevices", {
+          configurable: true,
+          value: { getUserMedia: async () => new globalThis.MediaStream([makeFakeTrack("audio")]) },
+        });
+        ui = mountMeeting({
+          root: h.root,
+          lang: "zh",
+          getRoom: () => ({ id: "ch-dedup", writable: true, madeByMe: false }),
+          myName: () => "Maya",
+          sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+          meetingRequest: async (_cid, op) => ({
+            ok: true,
+            status: 200,
+            body: op === "join" ? JSON.stringify({
+              call_id: "call-dedup",
+              ticket: "tok-d1",
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-maya",
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }) : "{}",
+          }),
+        });
+        ui.receiveMeetingEvent("ch-dedup", 1, "u-lin", "Lin", false, Date.now(), buildMeetingLifecycleBody({ kind: "started", callId: "call-dedup" }));
+        await ui.joinRoomCall("ch-dedup");
+        h.sockets[0].onopen();
+        h.sockets[0].onmessage({
+          data: JSON.stringify({
+            type: "welcome",
+            participants: [
+              { pid: "p-lin", display_name: "Lin" },
+              { pid: "p-maya", display_name: "Maya" },
+            ],
+          }),
+        });
+        await new Promise(r => origSetTimeout(r, 15));
+        assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 0);
+      } finally {
+        if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+        h.restore();
+      }
+    }
+
+    // (c) P1-5 empty-room rejoin: Same call-id already had started, but fresh beginCall sees zero other participants -> re-emit started once; reconnect does not.
+    {
+      const h = createMeetingDomHarness();
+      const sentEvents = [];
+      let ui = null;
+      try {
+        Object.defineProperty(globalThis.navigator, "mediaDevices", {
+          configurable: true,
+          value: { getUserMedia: async () => new globalThis.MediaStream([makeFakeTrack("audio")]) },
+        });
+        ui = mountMeeting({
+          root: h.root,
+          lang: "zh",
+          getRoom: () => ({ id: "ch-empty", writable: true, madeByMe: true }),
+          myName: () => "Lin",
+          sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+          meetingRequest: async (_cid, op) => ({
+            ok: true,
+            status: 200,
+            body: op === "join" ? JSON.stringify({
+              call_id: "call-empty",
+              ticket: `tok-e-${h.sockets.length + 1}`,
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-lin",
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }) : "{}",
+          }),
+        });
+        ui.receiveMeetingEvent("ch-empty", 1, "u-lin", "Lin", true, Date.now(), buildMeetingLifecycleBody({ kind: "started", callId: "call-empty" }));
+        await ui.joinRoomCall("ch-empty");
+        h.sockets[0].onopen();
+        h.sockets[0].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        await new Promise(r => origSetTimeout(r, 15));
+        assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
+
+        // Reconnect inside the same beginCall must NOT emit started a second time even while alone.
+        scheduledRetry = null;
+        h.sockets[0].onclose();
+        await scheduledRetry();
+        await new Promise(r => origSetTimeout(r, 15));
+        h.sockets[1].onopen();
+        h.sockets[1].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        await new Promise(r => origSetTimeout(r, 15));
+        assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
+      } finally {
+        if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+        h.restore();
+      }
+    }
+
+    // (d) P2-1: Mic permission denial sets micOn=false and is-muted; clicking mic retries getUserMedia and recovers on grant.
+    {
+      const h = createMeetingDomHarness();
+      let mode = "deny";
+      const grantedTracks = [];
+      let ui = null;
+      try {
+        Object.defineProperty(globalThis.navigator, "mediaDevices", {
+          configurable: true,
+          value: {
+            getUserMedia: async () => {
+              if (mode === "deny") throw new Error("NotAllowedError");
+              const t = makeFakeTrack("audio");
+              grantedTracks.push(t);
+              return new globalThis.MediaStream([t]);
+            },
+          },
+        });
+        ui = mountMeeting({
+          root: h.root,
+          lang: "zh",
+          getRoom: () => ({ id: "ch-mic-deny", writable: true, madeByMe: false }),
+          myName: () => "Lin",
+          meetingRequest: async (_cid, op) => ({
+            ok: true,
+            status: 200,
+            body: op === "join" ? JSON.stringify({
+              call_id: "call-mic-deny",
+              ticket: "tok-md",
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-lin",
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }) : "{}",
+          }),
+        });
+
+        await ui.joinRoomCall("ch-mic-deny");
+        h.sockets[0].onopen();
+        const hello = h.sockets[0].sent.find(m => m.type === "hello");
+        assert.equal(ui.getState().micOn, false);
+        assert.equal(hello.device_state.audio_muted, true);
+        assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").classList.contains("is-muted"), true);
+
+        // Retry still denied -> falls back to muted.
+        await h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").onclick();
+        assert.equal(ui.getState().micOn, false);
+        assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").classList.contains("is-muted"), true);
+
+        // Retry granted -> micOn=true, track attached & enabled, is-muted cleared.
+        mode = "allow";
+        await h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").onclick();
+        assert.equal(ui.getState().micOn, true);
+        assert.equal(grantedTracks.length, 1);
+        assert.equal(grantedTracks[0].enabled, true);
+        assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").classList.contains("is-muted"), false);
+      } finally {
+        if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+        h.restore();
+      }
+    }
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
