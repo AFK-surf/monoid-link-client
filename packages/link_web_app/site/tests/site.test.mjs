@@ -106,7 +106,7 @@ test("each control of the site has room for a finger", async t => {
 });
 
 test("back from the site to the same words, reading position and draft, even with a new arrival", async t => {
-  const { cdp, mount, resume, emit, run, read, tap, frame, type, visible } = await chat(t);
+  const { cdp, mount, resume, emit, run, read, tap, frame, type, visible, openHistory } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
   for (const width of [390, 1280]) {
     await mount({ width, home: true, assets });
@@ -129,7 +129,7 @@ test("back from the site to the same words, reading position and draft, even wit
     })()`);
     const before = await position();
     assert.match(before[0], /^reply [1-9]\d$/);
-    await tap("#history");
+    await openHistory();
     await tap("#list-brand");
     assert(await visible("#site-chats"));
     assert(await visible("#site-app"));
@@ -188,18 +188,18 @@ test("without scripting the fallback is readable and the chat cannot accept inpu
 });
 
 test("opening the site keeps the AI fold, human messages and an unfinished new chat", async t => {
-  const { cdp, mount, resume, say, tap, newDraft, visible, run, frame, read, type } = await chat(t);
+  const { cdp, mount, resume, say, tap, newDraft, visible, run, frame, read, type, openHistory } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
   for (const width of [390, 1280]) {
     const phone = width === 390;
     const roundTrip = async () => {
-      await tap("#history");
+      await openHistory();
       await tap("#list-brand");
       assert(await visible("#site-chats"));
       assert(!await visible("#messages [data-seq]"));
       await tap("#site-chats");
       await frame();
-      assert(!await visible("#chat-list"));
+      assert.equal(await visible("#chat-list"), !phone);
     };
     await mount({ home: true, width, assets });
     await resume();
@@ -319,7 +319,7 @@ test("on a device with a name or paired devices but no chats, Me still offers si
 });
 
 test("the person joining can visit the site and return to the same draft", async t => {
-  const { cdp, mount, emit, run, tap, type, commands, visible, read, frame } = await chat(t);
+  const { cdp, mount, emit, run, tap, type, commands, visible, read, frame, openHistory } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
   for (const width of [390, 1280]) {
     const phone = width === 390;
@@ -337,7 +337,7 @@ test("the person joining can visit the site and return to the same draft", async
     await tap("#ime");
     await type("Friday afternoon");
     await run('editor.setSelectionRange(2, 9, "backward")');
-    await tap("#history");
+    await openHistory();
     await tap("#list-brand");
     assert(await visible("#site-chats"));
     await tap("#site-chats");
@@ -459,7 +459,7 @@ test("a failed first message with no reason says what happened above the retry",
 });
 
 test("a refused first message needs its own retry, even after returning to the site", async t => {
-  const { cdp, mount, emit, run, read, visible, tap, type, commands, made, localAI } = await chat(t);
+  const { cdp, mount, emit, run, read, visible, tap, type, commands, made, localAI, openHistory } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", { features: [reduce] });
   for (const next of ["send", "invite", "home-ai", "retry", "discard"]) {
     const phone = next === "discard";
@@ -513,7 +513,7 @@ test("a refused first message needs its own retry, even after returning to the s
       }
       assert.equal((await commands("StartChatLinkOnly")).length, 2, next);
     }
-    await tap("#history", null, null, phone);
+    await openHistory(phone);
     await tap("#list-new", null, null, phone);
     assert(!(await messages()).includes("Friday afternoon"), next);
     assert(!await visible(retry), next);

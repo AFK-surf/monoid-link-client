@@ -30,6 +30,9 @@ test("setup, transcript and history use the same visible rows", async t => {
       note: { t: "Said" }, author: "Maya", shown_body: "other room", visible: true, sent_at_ms: "350" });
   })()`);
   await frame();
+  await tap("#history");
+  await tap('#rooms button[aria-label="新聊天"]');
+  await frame();
   assert.equal(await read("document.querySelector('#setup').innerText.trim()"), "发链接邀请对方\n对方打开即可加入对话\n复制链接");
   assert(await read("document.querySelector('#step-ai').hidden"));
   assert.equal(await read("document.querySelectorAll('#messages .msg-window > *').length"), 0);

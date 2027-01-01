@@ -206,7 +206,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   function reportChat() {
-    const id = state.joining || (list.open && mobile.matches) ? "" : state.current.id;
+    const id = state.joining || modalList() ? "" : state.current.id;
     if (id !== state.up && command("ChatUp", id)) {
       if (!id) stopActivity();
       state.up = id;
@@ -289,10 +289,10 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       cancelCopy();
       tell("");
     }
-    list.close();
+    if (modalList()) list.close();
     draw();
     afterDraw(() => {
-      if (!mobile.matches && writable(next) && !dialog.open && !list.open && state.current === next) composer.focus({ preventScroll: true });
+      if (!mobile.matches && writable(next) && !dialog.open && !modalList() && state.current === next) composer.focus({ preventScroll: true });
     });
   }
 
@@ -318,7 +318,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function compose() {
     const r = state.enter || state.current;
     const text = userText(composer.value.trim());
-    if (!text || !writable(r) || state.enter?.error || state.composing || state.clearing || dialog.open || list.open || state.mode === "blocked") return;
+    if (!text || !writable(r) || state.enter?.error || state.composing || state.clearing || dialog.open || modalList() || state.mode === "blocked") return;
     if (invitation(text)) {
       composer.value = "";
       input(true);
@@ -342,7 +342,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     }
     draw();
     afterDraw(() => {
-      if (dialog.open || list.open || state.mode === "blocked") return;
+      if (dialog.open || modalList() || state.mode === "blocked") return;
       messages.latest();
       composer.focus({ preventScroll: true });
     });
@@ -675,10 +675,10 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     };
   }
   async function openAiSheet() {
-    if (state.clip || state.clearing || state.joining || dialog.open || list.open) return;
+    if (state.clip || state.clearing || state.joining || dialog.open || modalList()) return;
     const r = state.current;
     const current = () => state.current === r && state.mode !== "blocked" && !state.clip && !state.joining &&
-      !dialog.open && !list.open && writable(r) && !roomAIs(r, w).mine.length;
+      !dialog.open && !modalList() && writable(r) && !roomAIs(r, w).mine.length;
     let module;
     try { module = await loadComma(); }
     catch {
@@ -763,7 +763,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       // An earlier knock or refusal says nothing about these.
       r.aiError = r.aiWait = null;
     }
-    const allowed = state.mode === "ready" && !state.joining && !dialog.open && !list.open
+    const allowed = state.mode === "ready" && !state.joining && !dialog.open && !modalList()
       && r === state.current && writable(r) && (ai || waiting(r));
     const ok = allowed && await writeClipboard(text, clip.armed && clip, () => {
       // The manual bar now tells the user what to do, even on a fast refusal.
@@ -825,7 +825,38 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   // Only an explicit trip from History can return to the previous room.
   const page = site && mountSite({ site, w, labels: locale.site, actions, back: leaveSite,
     pair: startPair, syncLabel, privacy: showPrivacy, profile: quickProfile });
-  let front = false, returnTo = null;
+  let front = false, returnTo = null, sidebarCollapsed = false, pointerDown = false;
+  const tallEnough = () => {
+    const h = root.clientHeight || window.innerHeight;
+    const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+    return h >= 10 * rem;
+  };
+  const canDock = () => !mobile.matches && tallEnough() && state.mode === "ready" && state.hasRooms && !front && !state.enter;
+  const docked = () => canDock() && !sidebarCollapsed;
+  const modalList = () => list.open && list.matches(":modal");
+  new ResizeObserver(() => {
+    if (state.mode === "ready" && !mobile.matches && state.hasRooms && !front && !state.enter) draw();
+  }).observe(root);
+  document.addEventListener("pointerdown", e => { if (e.isPrimary) pointerDown = true; }, true);
+  const releasePointer = e => {
+    if (!e.isPrimary || !pointerDown) return;
+    pointerDown = false;
+    if (docked() && !list.open) schedule();
+  };
+  document.addEventListener("pointerup", releasePointer, true);
+  document.addEventListener("pointercancel", releasePointer, true);
+  function syncSidebar() {
+    const wasOpen = list.open;
+    const wasModal = modalList();
+    if (docked()) {
+      if (!wasOpen && pointerDown) return;
+      if (wasModal) list.close();
+      if (!list.open) list.open = true;
+    } else if (wasOpen && (!wasModal || !state.hasRooms || front || state.enter)) {
+      list.close();
+    }
+    if (list.open !== wasOpen || modalList() !== wasModal) state.ring?.place?.();
+  }
   function atHome() {
     const r = state.current;
     if (!page || state.opened || state.enter || state.joining || state.removed) return false;
@@ -870,7 +901,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     page?.show(false);
   }
   function fromWindow(forAI) {
-    if (state.clip || state.clearing || dialog.open || list.open) return;
+    if (state.clip || state.clearing || dialog.open || modalList()) return;
     // Ask within the press. The card stays still until there is something
     // to show (a receipt, an error or the manual copy bar), even if the room arrives first.
     want(forAI);
@@ -990,10 +1021,11 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (!front) returnTo = null;
     root.classList.toggle("front", front);
     if (front || state.mode !== "starting" || state.opened || state.joining || state.enter) root.classList.remove("reserve");
+    syncSidebar();
     const start = !r.unsent.length && !r.lastVisible;
-    const removed = state.removed && r === state.fresh && start;
+    const removed = state.removed && r === state.fresh && start && !list.open;
     interruption.hidden = !removed && !(state.enter && state.from.task && start);
-    if (removed && !list.open && state.removed.parentNode !== interruption) interruption.append(state.removed, setup);
+    if (removed && state.removed.parentNode !== interruption) interruption.append(state.removed, setup);
     pane.hidden = !interruption.hidden || front;
   }
 
@@ -1076,7 +1108,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     page?.show(front, showChats(), canPair());
     signEntry();
     const history = state.enter ? r.history : state.mode === "ready" && !front;
-    byId("history").hidden = !history || (!!state.removed && !state.hasRooms);
+    byId("history").hidden = !history || (!!state.removed && !state.hasRooms) || (list.open && !modalList());
     label(byId("history"), mobile.matches ? w.back : w.history);
     badge.hidden = !state.activity.size;
     byId("app-me").hidden = byId("more").hidden = !history || !!state.enter;
@@ -1217,7 +1249,14 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function showList() {
     if (state.enter) dismiss();
     cancelCopy();
+    if (!mobile.matches) sidebarCollapsed = false;
     fillList();
+    if (canDock()) {
+      if (modalList()) list.close();
+      if (!list.open) list.open = true;
+      draw();
+      return;
+    }
     if (!list.open) list.showModal();
     historyLevel();
     reportChat();
@@ -1308,7 +1347,10 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         const saved = recover(state.enter);
         if (saved[0]) state.drafts.set(state.from.channel_id, saved);
         edit(state.enter.before);
-        if (state.enter.fromList && state.mode === "ready") list.showModal();
+        if (state.enter.fromList && state.mode === "ready") {
+          if (canDock()) list.open = true;
+          else list.showModal();
+        }
       }
       state.enter.offer.remove();
       pane.classList.remove("joining");
@@ -1608,7 +1650,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (state.ring !== ring) return;
     const conversation = byId("conversation");
     const target = () => state.joining || state.clearing || root.querySelector("dialog[open]:not(#chat-list)")
-      ? null : list.open ? list : conversation;
+      ? null : modalList() ? list : conversation;
     let host, hide;
     function place() {
       const next = target();
@@ -1631,7 +1673,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       };
       if (show) hide = show({
         slot, now, lang, review, inList: host === list,
-        send: (t, ...a) => current() && !list.open && command(t, ...a),
+        send: (t, ...a) => current() && !modalList() && command(t, ...a),
       });
       else {
         slot.append(button(w.retry, review));
@@ -2110,6 +2152,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.save = null;
     byId("dialog-close").disabled = false;
     closePanel();
+    sidebarCollapsed = false;
     list.close();
     messages.clear();
     press = space = null;
@@ -2201,7 +2244,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       if (from !== state.from || state.enter || !from.channel_id) return;
       // Borrow only the editor. Neither the open room nor the new-chat
       // card owns anything typed while this invitation is pending.
-      state.enter = { ...room(), before: draft(), history: !byId("history").hidden, fromList: list.open, offer, lines: [] };
+      state.enter = { ...room(), before: draft(), history: !byId("history").hidden, fromList: modalList(), offer, lines: [] };
       dialog.close();
       list.close();
       tell("");
@@ -2303,7 +2346,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (r === state.current && !state.joining && state.mode === "ready" && !ended(r) &&
         !link.is_app_link && link.visible !== false && !disconnected() &&
         (confirmed || before?.state === "PendingAdmit" || r.words?.id === link.link_id) &&
-        !list.open && !dialog.open && (state.receipt || !byId("chat-note").textContent)) {
+        !modalList() && !dialog.open && (state.receipt || !byId("chat-note").textContent)) {
       tell(named(w.joined, agentName(link, w)), false, link.link_id);
     }
     link.state = "Connected";
@@ -2370,7 +2413,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
           if (state.pair && !state.pair.login && state.pair.t !== "SignIn") {
             closePanel();
             if (x === "Done") {
-              list.close();
+              if (modalList()) list.close();
               if (y) tell(z ? w.alsoOnPhone : w.alsoOnComputer);
             }
           }
@@ -2418,7 +2461,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         // A join recovered from the server can arrive after the initial
         // local snapshot. Leave a new draft, invitation or choice alone.
         if (state.mode === "ready" && state.current === state.fresh && state.rooms.has(x) && !state.drafts.has(x) &&
-            !returnTo && !state.joining && !list.open && !dialog.open && !occupied()) select(get(x));
+            !returnTo && !state.joining && !modalList() && !dialog.open && !occupied()) select(get(x));
         break;
       case "SelectChannel":
         if (!x || !state.joining || state.from || state.preview || state.linkError || state.mode === "blocked") return;
@@ -2629,8 +2672,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       else if (state.linkError) badLink();
       else if (state.joining) opening();
       else if (busy && hasRooms && state.current === fresh) tell(w.blocked);
-      else if (!retry && state.rooms.has(state.readyRoom)) select(get(state.readyRoom));
-      else if (!retry && hasRooms && (mobile.matches || state.removed)) showList();
+      else if (!retry && hasRooms && state.removed) showList();
     } else if (state.clip) ask();
     else if (fresh.unsent.length) start();
     // Enter pressed before mount belongs to the new chat only.
@@ -2669,6 +2711,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.save = null;
     byId("dialog-close").disabled = false;
     closePanel();
+    sidebarCollapsed = false;
     list.close();
     root.hidden = root.inert = true;
     for (const r of state.rooms.values()) r.words = null;
@@ -2745,7 +2788,11 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   byId("app-me").onclick = quickProfile;
   byId("profile").onclick = () => profile();
   byId("more").onclick = () => menu();
-  byId("list-close").onclick = () => { list.close(); draw(); };
+  byId("list-close").onclick = () => {
+    if (!mobile.matches) sidebarCollapsed = true;
+    list.close();
+    draw();
+  };
   byId("dialog-close").onclick = dismiss;
   // Escape can target the body and fire a non-cancelable dialog cancel
   // before keyup. Only a fresh press after the digits appear can dismiss.
@@ -2760,11 +2807,11 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     else if (byId("menu-back")) byId("menu-back").click();
     else dismiss();
   };
-  list.oncancel = e => { e.preventDefault(); select(state.current); };
+  list.oncancel = e => { e.preventDefault(); if (modalList()) select(state.current); };
   for (const node of [dialog, list]) {
     // Check the previous click before trackClicks records this one on bubble.
     node.addEventListener("click", e => {
-      if (e.target !== node) return;
+      if (e.target !== node || (node === list && !modalList())) return;
       const rect = node.getBoundingClientRect();
       if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
         if ((node.className === "confirm" || node.className === "unlink") && clicks.repeated(e)) {

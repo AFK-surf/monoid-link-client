@@ -106,6 +106,11 @@ test("the editor is ready before the site, and a returning chat skips it", async
   await frame();
   assert.deepEqual(await read('["more", "ime", ...around].map(shown)'), [true, true, false, false, false, false, false]);
   assert.deepEqual(await read("[glimpses, place()]"), [[], [0, 0, 390, 844]]);
+  assert.equal(await read('document.querySelector("#chat-title").innerText'), "新聊天");
+  await read('document.getElementById("history").click()');
+  await frame();
+  await read('document.querySelector("#rooms button").click()');
+  await frame();
   await read(`editor.value = "first 🏡" + String.fromCharCode(0xd83d) + "last";
     editor.dispatchEvent(new Event("input"));
     document.getElementById("send").click()`);
@@ -185,7 +190,7 @@ test("inviting either participant from home never shares unsent words", async t 
       await made("new", visits[0][1]);
       await grown(page);
       assert.deepEqual(await site(read), none);
-      assert(await visible("#history"));
+      assert(await visible(width < 768 ? "#history" : "#chat-list"));
       assert.deepEqual(await read(`[editor === document.getElementById("ime"), editor.value,
         editor.selectionStart, editor.selectionEnd, editor.selectionDirection]`), [true, "Still editing", 2, 8, "backward"]);
       // In the narrow layout the press itself puts the keyboard away.

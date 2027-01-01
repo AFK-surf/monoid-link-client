@@ -670,7 +670,7 @@ for (const [width, touch] of [[390, true], [1240, false]]) {
     await mount({ width, home: true });
     await emit("SignIn", "In", "", false);
     await resume();
-    await press("#history");
+    if (width < 768) await press("#history");
     await press("#profile");
     await press("#dialog-body .danger");
     const leaving = () => read('document.querySelector("#dialog-body p").innerText.includes("这台设备也会退出登录。")');
@@ -766,6 +766,7 @@ test("a request waits behind Me and stays reachable from the room list", async t
   await emit("SignIn", "In", "", false);
   await emit("HydrateChannel", channel("old", "peer"));
   await run("chat.ready()");
+  await tap("#history");
   await tap("#profile");
   await run(`const nameField = document.querySelector("#dialog-body input");
     nameField.value = "Lin"; nameField.focus(); nameField.setSelectionRange(1, 2)`);
@@ -827,7 +828,6 @@ test("Get my chats comes only from In(true) and does not discard an edit", async
   await mount();
   await emit("SignIn", "In", "", false);
   await resume();
-  await tap("#history");
   await tap("#profile");
   assert(!await visible("#sign-in"));
   await emit("SignIn", "In", "", true);

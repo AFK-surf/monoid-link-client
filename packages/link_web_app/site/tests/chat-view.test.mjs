@@ -92,7 +92,7 @@ test("the timeline keeps paused and active sends through a resize and a delivery
 });
 
 test("unfolding a phone keeps following wrapped replies until the reader scrolls up", async t => {
-  const { mount, run, emit, read, frame, cdp } = await chat(t);
+  const { mount, run, emit, read, frame, cdp, tap, openHistory } = await chat(t);
   const resize = async (width, height) => {
     await cdp("Emulation.setDeviceMetricsOverride", { width, height, mobile: true, deviceScaleFactor: 2 });
     await frame();
@@ -115,6 +115,9 @@ test("unfolding a phone keeps following wrapped replies until the reader scrolls
     chat.receive({ t: "GoOnWith", a: ["old"] });
     chat.ready();
   `);
+  await openHistory();
+  await tap("#rooms button");
+  await frame();
   await emit("ChatHere", "old", ["peer"], [["L", "Listens"], ["R", "Listens"]]);
   await run(`window.list = document.querySelector(".msg-center .msg-scroll");
     // Fit one line at 884px in the wider mobile layout and two in the desktop column.
@@ -294,7 +297,7 @@ test("a short landscape chat still shows a failed send above a multiline draft",
 });
 
 test("live arrivals follow the bottom through editor and viewport changes until the reader scrolls up", { timeout: 60000 }, async t => {
-  const { mount, run, type, cdp, read, frame, emit, visible, tap } = await chat(t);
+  const { mount, run, type, cdp, read, frame, emit, visible, tap, openHistory } = await chat(t);
   await cdp("Emulation.setEmulatedMedia", {
     features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
   });
@@ -316,6 +319,8 @@ test("live arrivals follow the bottom through editor and viewport changes until 
       chat.receive({ t: "GoOnWith", a: ["old"] });
       chat.ready();
     `);
+    await openHistory();
+    await tap("#rooms button");
     await frame();
     await run(`
       window.list = document.querySelector(".msg-center .msg-scroll");
@@ -512,7 +517,7 @@ test("the chat list previews AI tables without changing the message", async t =>
 });
 
 test("native chat: navigation and reading position", { timeout: 60000 }, async t => {
-  const { back, read, frame, tap, commands, visible, run, emit, event, say, mount, resume, newDraft, cdp } = await chat(t);
+  const { back, read, frame, tap, commands, visible, run, emit, event, say, mount, resume, newDraft, openHistory, cdp } = await chat(t);
 
   for (const width of [390, 999]) {
     await t.test("two identical human messages keep distinct sequences at " + width, async () => {
@@ -532,7 +537,7 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
         assert.equal(await read("history.state.mlChat"), 1);
         await back();
         assert(await visible("#chat-list"));
-        assert.deepEqual(await commands("ChatUp"), [["old"], [""]]);
+        assert.deepEqual((await commands("ChatUp")).slice(-2), [["old"], [""]]);
       }
     });
   }
@@ -559,7 +564,7 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
       await say("7", 6, true);
       assert.deepEqual(await seqs(), ["1", "2", "4", "5", "7"]);
       await newDraft(width === 390);
-      await tap("#history");
+      await openHistory();
       await tap("#rooms button");
       assert.deepEqual(await seqs(), ["1", "2", "4", "5", "7"]);
       await tap("#more");
@@ -618,10 +623,11 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
       await emit("GoOnWith", "Maya");
       await run("chat.ready()");
       const choose = async name => {
-        await tap("#history");
+        await openHistory();
         await tap('#rooms button[aria-label="' + name + '"]');
         await frame();
       };
+      await choose("Maya");
       const at = label => read(`(() => {
         const view = document.querySelector(".msg-center .msg-scroll");
         const item = [...view.querySelectorAll(".msg-words")].find(node => node.textContent === "${label}");
@@ -721,6 +727,7 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
     const other = { ...channel("other", "peer2"), peer_display_name: "Lin" };
     await emit("HydrateChannel", other);
     await resume();
+    await tap("#list-close");
     const badge = "#history .activity";
     const row = '#rooms button[aria-label="Lin"]';
     const rect = selector => read(`(() => {
@@ -744,16 +751,16 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
     assert(Math.abs(dy + dh / 2 - top - h / 2) < .02);
     assert(!await visible("#rooms [aria-current] .activity"));
     await tap(row);
-    assert(await visible(badge));
+    assert(await visible(row + " .activity"));
     await emit("DesktopActivity", "old", true);
     await emit("DesktopActivity", "other", false);
-    assert(await visible(badge));
+    assert(await visible('#rooms button[aria-label="Maya"] .activity'));
     await emit("DesktopActivity", "old", false);
-    assert(!await visible(badge));
+    assert(!await visible("#rooms .activity"));
     await emit("DesktopActivity", "old", true);
     await emit("LocalChatsCleared");
     await resume();
-    assert(!await visible(badge));
+    assert(!await visible("#rooms .activity"));
   });
 });
 
@@ -996,11 +1003,11 @@ const rowsIn = (read, lane = ".msg-center") =>
   read(`[...document.querySelectorAll("${lane} .msg-row")].map(n => n.dataset.seq || "pending")`);
 
 test("the same words sent from another device or twice from here only end with their own receipt", async t => {
-  const { mount, resume, emit, event, say, tap, type, enter, commands, read } = await chat(t);
+  const { mount, resume, emit, event, say, tap, type, enter, commands, read, openHistory } = await chat(t);
   const detail = () => read('document.querySelector("#dialog-body p").innerText');
   const buttons = () => read('document.querySelectorAll(".msg-center .msg-actions button").length');
   const leave = async () => {
-    await tap("#history");
+    await openHistory();
     await tap("#profile");
     await tap("#dialog-body .danger");
     return detail();
@@ -1304,7 +1311,6 @@ test("a named person keeps the same speaker in the chat and a name in history", 
     assert.deepEqual(await label(), [me, undefined], lang);
     await emit("HydrateProfile", "", "Lin Q");
     assert.deepEqual(await label(), [me, undefined]);
-    await tap("#history");
     assert.deepEqual(await speech("#list-new"), [start, undefined]);
     assert.equal(await read('document.querySelector("#profile bdi").innerText'), "Lin Q");
   }
@@ -1321,14 +1327,15 @@ test("long names leave both actions on the bar with a centered heading at large 
     const check = async selector => {
       const result = await read(`(() => {
         const heading = document.querySelector("${selector}").getBoundingClientRect();
+        const bar = document.querySelector("#chat-bar").getBoundingClientRect();
         const button = document.querySelector("#app-me");
         const reachable = el => {
           const r = el.getBoundingClientRect();
           return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
         };
         return [
-          Math.abs(heading.x + heading.width / 2 - innerWidth / 2) < 1,
-          [button, ...document.querySelectorAll("#history, #more")].every(reachable),
+          Math.abs((heading.x + heading.width / 2) - (bar.x + bar.width / 2)) < 1,
+          [button, ...document.querySelectorAll("#list-close, #more")].every(reachable),
           document.querySelector("#chat-title bdi").getClientRects().length,
         ];
       })()`);

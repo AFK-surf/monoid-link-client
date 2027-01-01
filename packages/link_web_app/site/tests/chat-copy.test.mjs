@@ -7,7 +7,7 @@ import { locales } from "../locale.mjs";
 import { myAI, channel, chat, copyChat } from "./chat-harness.mjs";
 
 test("native chat: copying", { timeout: 45000 }, async t => {
-  const { localAI, newDraft, mount, run, read, tap, emit, commands, made, known, copied, refused, hint, note, wait, speech } = await copyChat(t);
+  const { localAI, newDraft, openHistory, mount, run, read, tap, emit, commands, made, known, copied, refused, hint, note, wait, speech } = await copyChat(t);
 
   await t.test("a press copies in its own gesture, before the server knows of the new chat", async () => {
     for (const [button, kind, text] of [["#copy-ai", "WordsFor", "words for "], ["#invite", "LinkFor", "link into "]]) {
@@ -62,13 +62,14 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     await run("old.resolve()");
     assert.deepEqual(await commands("GaveOut"), receipt);
     assert.deepEqual(await read("writes"), ["words for first-chat", "words for " + card]);
-    await tap("#history");
+    await openHistory();
     await tap("#rooms button");
     assert.equal(await hint(), refused);
 
     // Opening the list must be enough, even if there is no subsequent copy.
     await run("old = Promise.withResolvers()");
     await localAI();
+    await tap("#list-close");
     await tap("#history");
     await run('old.reject(Error("left the chat"))');
     assert.deepEqual(await read("writes"), ["words for first-chat", "words for " + card, "words for first-chat"]);
@@ -266,11 +267,11 @@ test("native chat: copying", { timeout: 45000 }, async t => {
       return node.offsetWidth ? node.innerText : "";
     })`);
     const row = async () => {
-      await tap("#history");
+      await openHistory();
       const text = await read('document.querySelector("#rooms small").innerText');
       const [, description] = await speech("#rooms button");
       assert.equal(description, text === title ? title : undefined);
-      await run('document.querySelector("#chat-list").close()');
+      await run('if (document.querySelector("#chat-list").matches(":modal")) document.querySelector("#chat-list").close()');
       return text;
     };
     const waits = yes => emit("LinkWaits", "first-chat", yes);
@@ -340,7 +341,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
 });
 
 test("native chat: copying by hand and retrying", { timeout: 45000 }, async t => {
-  const { localAI, newDraft, mount, run, read, tap, key, type, frame, emit, commands, made, copied, refused, hint, note, wait, cdp } = await copyChat(t);
+  const { localAI, newDraft, openHistory, mount, run, read, tap, key, type, frame, emit, commands, made, copied, refused, hint, note, wait, cdp } = await copyChat(t);
 
   await t.test("large Japanese copy labels fit a narrow phone before and after a refusal", async () => {
     await mount(true, 280, "ja");
@@ -511,7 +512,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     const manual = await hint();
     await close();
     const closed = await hint();
-    await tap("#history");
+    await openHistory();
     await tap("#rooms button");
     assert.deepEqual(await commands("GaveOut"), []);
     assert.deepEqual([closed, await hint()], [refused, refused]);
@@ -523,7 +524,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     await refuseAI();
     await close();
     await run("old = Promise.withResolvers()");
-    await tap("#history");
+    await openHistory();
     await tap("#rooms button");
     await localAI();
     assert.deepEqual(await read("writes"), ["words for first-chat", "words for first-chat"]);
@@ -646,7 +647,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     await offer();
     await newDraft();
     assert.deepEqual(await manual(), [true, ""]);
-    await tap("#history");
+    await openHistory();
     await tap("#rooms button");
     await offer();
     await run("chat.opening()");
@@ -685,7 +686,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
 });
 
 test("native chat: AI invitation replies", { timeout: 30000 }, async t => {
-  const { localAI, newDraft, mount, emit, run, read, tap, commands, made, known } = await chat(t);
+  const { localAI, newDraft, openHistory, mount, emit, run, read, tap, commands, made, known } = await chat(t);
   const copied = "已复制，等你的 AI 进来…";
   const hint = () => read('document.querySelector("#ai-status").textContent');
   async function start() {
@@ -694,6 +695,7 @@ test("native chat: AI invitation replies", { timeout: 30000 }, async t => {
     await emit("GoOnWith", "first-chat");
     await run(`gives = ({ a: [place] }) => chat.receive({ t: "Gives", a: [place, "WordsOf", place, "words for " + place, "20000"] });
       chat.ready()`);
+    await tap("#rooms button");
     await localAI();
   }
   // Words for an AI went out of both chats.
@@ -707,7 +709,7 @@ test("native chat: AI invitation replies", { timeout: 30000 }, async t => {
     return card;
   }
   async function backToFirst() {
-    await tap("#history");
+    await openHistory();
     await tap("#rooms button");
     assert.equal((await commands("ChatUp")).at(-1)[0], "first-chat");
   }

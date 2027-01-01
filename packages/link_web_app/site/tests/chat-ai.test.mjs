@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { myAI, theirAI, channel, chat } from "./chat-harness.mjs";
 
 test("native chat: confirmations", { timeout: 60000 }, async t => {
-  const { read, frame, tap, type, cdp, enter, key, commands, visible, run, event, emit, say, mount, resume, speech } = await chat(t);
+  const { read, frame, tap, type, cdp, enter, key, commands, visible, run, event, emit, say, mount, resume, speech, openHistory } = await chat(t);
 
   await t.test("ending a chat requires confirming the name now shown, even before the next paint", async () => {
     await mount({ width: 1280 });
@@ -301,7 +301,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     await mount();
     await resume();
     await type("kept until cleared");
-    await tap("#history");
+    await openHistory();
     await tap("#profile");
     await tap("#dialog-body .danger");
     await tap(".choices .danger");
@@ -330,7 +330,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       await mount();
       await resume();
       if (elsewhere) await emit("KeptElsewhere", true);
-      await tap("#history");
+      await openHistory();
       await tap("#profile");
       await tap("#dialog-body .danger");
       const said = await read("document.querySelector('#dialog-body p').textContent");
@@ -346,7 +346,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     await type("in flight");
     await enter();
     const [[id, request]] = await commands("SendMessage");
-    await tap("#history");
+    await openHistory();
     await tap("#profile");
     await tap("#dialog-body .danger");
     const detail = () => read("document.querySelector('#dialog-body p').innerText");

@@ -485,7 +485,6 @@ test("removing this device clears the active chat, history, name and unfinished 
     say("GoOnWith", "a"); roster(here, mac); say("KeptElsewhere", true);`);
   await click("#ime");
   await type("old draft");
-  await click("#history");
   await click("#profile");
   await show();
   await click(macButton);

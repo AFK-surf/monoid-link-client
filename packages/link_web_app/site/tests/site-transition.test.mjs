@@ -7,7 +7,7 @@ import { chat } from "./chat-harness.mjs";
 
 async function during(t) {
   const page = await chat(t);
-  const { cdp, mount, read, run, tap, type, resume } = page;
+  const { cdp, mount, read, run, tap, type, resume, openHistory } = page;
   await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "no-preference" }] });
   async function begin(back, touch, sign = false) {
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: touch });
@@ -32,7 +32,7 @@ async function during(t) {
         return turn;
       };`);
     await type("Meet Friday");
-    if (back) await tap("#history");
+    if (back) await openHistory();
     await tap(back ? "#list-brand" : "#send");
     await read("turn.ready.then(() => true)");
     if (back) assert(await read("siteReady"));
@@ -86,7 +86,7 @@ test("cancel, drag off, move the button or switch chats while holding an invitat
       if (how === "move") await run("document.getElementById('invite').style.translate='0px 100px'");
       if (how === "other") {
         await made("new", request);
-        await run("document.getElementById('history').click(); document.getElementById('list-new').click()");
+        await run("if (!document.getElementById('chat-list').open) document.getElementById('history').click(); document.getElementById('list-new').click()");
       }
       if (how === "clear") await emit("LocalChatsCleared");
     }, touch || how === "away");

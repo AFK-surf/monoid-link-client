@@ -375,8 +375,8 @@ for (const list of [true, false]) {
     await open(list ? 390 : 1280);
     await read("record.mounted.promise");
     await read('record.ui("HydrateChannel", ' + JSON.stringify(channel("old", "peer")) + ')');
-    if (!list) await read('record.ui("GoOnWith", "old")');
     await ready(false);
+    if (list) await tap("#history");
     await read(`record.ui("SignIn", "In", "", false); record.ui("Pair", "Rung", "111 000", true)`);
     await wait("#ring > button");
     const slot = list ? "#chat-list #ring" : "#conversation #ring";
@@ -388,16 +388,20 @@ for (const list of [true, false]) {
       })`);
       assert(bar[1] <= retry[0] && retry[1] <= messages[0], JSON.stringify({ bar, retry, messages }));
     }
-    await tap(list ? "#profile" : "#history");
-    if (!list) await tap("#profile");
+    await tap("#profile");
     assert(await read('!document.querySelector("#ring")'));
     await read('document.getElementById("chat-dialog").requestClose()');
-    await wait("#chat-list #ring > button");
-    await tap("#chat-list #ring > button");
-    await wait('#chat-list #ring[aria-label] > button');
-    await tap("#chat-list #ring > button");
-    await wait("#chat-dialog .incoming button:enabled");
-    await tap("#chat-dialog .incoming button:first-child");
+    await wait(slot + " > button");
+    await tap(slot + " > button");
+    if (list) {
+      await wait(slot + '[aria-label] > button');
+      await tap(slot + " > button");
+      await wait("#chat-dialog .incoming button:enabled");
+      await tap("#chat-dialog .incoming button:first-child");
+    } else {
+      await wait("#conversation #ring .incoming button:enabled");
+      await tap("#conversation #ring .incoming button:first-child");
+    }
     await frame();
     assert.equal(await read('record.order.filter(t => t === "PairNo").length'), 1);
     assert.equal(requests.filter(([path]) => path === "/pair.css").length, 2);

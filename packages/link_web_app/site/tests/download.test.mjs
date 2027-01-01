@@ -127,7 +127,7 @@ for (const [{ userAgent, platform, touch, width }, available, show] of [
 ]) {
   const device = `${platform} ${width}px${available ? "" : " without an installer"}`;
   test(`app link on the site and in the chat list, never in the conversation (${device})`, { timeout: 30000 }, async t => {
-    const { cdp, mount, emit, run, read, tap, resume } = await chat(t);
+    const { cdp, mount, emit, run, read, tap, resume, openHistory } = await chat(t);
     const links = () => read(`[...document.querySelectorAll('#site-bar a[href="/app"], #app a[href="/app"]')].filter(a => a.offsetWidth).map(a => a.id)`);
     await cdp("Network.setUserAgentOverride", { userAgent, platform });
     await cdp("Emulation.setTouchEmulationEnabled", { enabled: touch, maxTouchPoints: 5 });
@@ -145,7 +145,7 @@ for (const [{ userAgent, platform, touch, width }, available, show] of [
       if (!show) {
         await mount(options);
         await resume();
-        await tap("#history", null, null, touch);
+        await openHistory(touch);
         assert.deepEqual(await links(), []);
         continue;
       }
@@ -206,8 +206,8 @@ for (const [{ userAgent, platform, touch, width }, available, show] of [
       assert.deepEqual(await links(), []);
       await mount(options);
       await resume();
-      assert.deepEqual(await links(), []);
-      await tap("#history", null, null, touch);
+      assert.deepEqual(await links(), width >= 768 ? ["list-app"] : []);
+      await openHistory(touch);
       assert.deepEqual(await links(), ["list-app"]);
       assert.equal(await read('document.querySelector("#list-app").innerText'), words.download);
       await emit("SignIn", "Out", "", false);

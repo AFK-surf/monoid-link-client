@@ -2864,7 +2864,7 @@ for (const [path, scenario, attempts, first, pairing, fileName = "boot-en.mjs"] 
 
 pageTest("a chat kept only under a second account never shows the site on the way in", { timeout: 30000 }, async t => {
   const files = new Set(["/index.html", ...assets(file("index.html").toString())]);
-  const { open, cdp, read, frame } = await browser(t, (req, res) => {
+  const { open, cdp, read, frame, tap } = await browser(t, (req, res) => {
     if (req.url === "/blank") return res.writeHead(200, { "Content-Type": "text/html" }).end("<!doctype html>");
     if (req.url === "/store.mjs") {
       return res.writeHead(200, { "Content-Type": "text/javascript" })
@@ -2891,6 +2891,8 @@ pageTest("a chat kept only under a second account never shows the site on the wa
   await watchSite(cdp);
   await open(390);
   await chatReady(read, frame);
+  assert(!await read('document.getElementById("chat-list").open'));
+  await tap("#history");
   assert(await read('document.querySelector("#chat-list[open] #rooms").innerText.includes("From the second account")'));
   assert.deepEqual(await read("uncovered"), []);
 });
