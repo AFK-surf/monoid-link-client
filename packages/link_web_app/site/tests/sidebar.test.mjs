@@ -181,3 +181,73 @@ test("deep links (SelectChannel / LinkOpened) still bypass New Chat directly", {
   assert.equal(await read('document.getElementById("chat-title").innerText'), "Maya");
   assert(await read('document.getElementById("chat-list").open && !document.getElementById("chat-list").matches(":modal")'));
 });
+
+test("sidebar keeps outer card edges, icon centers, and text starts aligned on desktop and mobile", { timeout: 30000 }, async t => {
+  const { mount, run, read, tap, emit, frame } = await chat(t);
+  const measure = `(() => {
+    const r = sel => {
+      const b = document.querySelector(sel).getBoundingClientRect();
+      return { left: b.left, right: b.right, cx: (b.left + b.right) / 2 };
+    };
+    return {
+      brand: r("#list-brand"),
+      title: r("#list-title"),
+      close: r("#list-close"),
+      newBtn: r("#list-new"),
+      newSvg: r("#list-new svg"),
+      newTxt: r("#list-new span"),
+      roomSel: r("#rooms > button[aria-current]"),
+      roomIdle: r("#rooms > button:not([aria-current])"),
+      roomAv: r("#rooms > button[aria-current] .room-avatar"),
+      roomTxt: r("#rooms > button[aria-current] > span:nth-child(2)"),
+      profile: r("#profile"),
+      profAv: r("#profile .my-avatar"),
+      profTxt: r("#profile span"),
+      listApp: r("#list-app"),
+    };
+  })()`;
+  const eq = (a, b, label) => assert(Math.abs(a - b) < 0.5, `${label}: ${a} vs ${b}`);
+
+  // Desktop 280px docked sidebar (with selected + idle rows and download link).
+  await mount({ home: true, width: 1280, assets: { app: "/app" } });
+  await emit("HydrateChannel", { ...channel("r1", "p1"), peer_display_name: "Maya" });
+  await emit("HydrateChannel", { ...channel("r2", "p2"), peer_display_name: "Lin" });
+  await emit("GoOnWith", "r1");
+  await run("chat.ready()");
+  await tap('#rooms button[aria-label="Maya"]');
+  await frame();
+  const d = await read(measure);
+  eq(d.newBtn.left, d.roomSel.left, "desktop outer left (new vs selected room)");
+  eq(d.newBtn.left, d.roomIdle.left, "desktop outer left (new vs idle room)");
+  eq(d.newBtn.left, d.profile.left, "desktop outer left (new vs profile)");
+  eq(d.newBtn.right, d.roomSel.right, "desktop outer right (new vs selected room)");
+  eq(d.newBtn.right, d.roomIdle.right, "desktop outer right (new vs idle room)");
+  eq(d.newBtn.right, d.close.right, "desktop outer right (new vs close)");
+  eq(d.newBtn.right, d.listApp.right, "desktop outer right (new vs app link)");
+  eq(d.brand.cx, d.roomAv.cx, "desktop icon cx (brand vs room avatar)");
+  eq(d.newSvg.cx, d.roomAv.cx, "desktop icon cx (+ vs room avatar)");
+  eq(d.profAv.cx, d.roomAv.cx, "desktop icon cx (profile vs room avatar)");
+  eq(d.title.left, d.roomTxt.left, "desktop text left (title vs room)");
+  eq(d.newTxt.left, d.roomTxt.left, "desktop text left (new vs room)");
+  eq(d.profTxt.left, d.roomTxt.left, "desktop text left (profile vs room)");
+
+  // Mobile 390px full-screen list (with selected + idle rows and download link).
+  await mount({ home: true, width: 390, joining: true, assets: { app: "/app" } });
+  await emit("HydrateChannel", { ...channel("r1", "p1"), peer_display_name: "Maya" });
+  await emit("HydrateChannel", { ...channel("r2", "p2"), peer_display_name: "Lin" });
+  await emit("SelectChannel", "r1");
+  await run("chat.ready()");
+  await tap("#history");
+  await frame();
+  const m = await read(measure);
+  eq(m.newBtn.left, m.roomSel.left, "mobile outer left (new vs selected room)");
+  eq(m.newBtn.left, m.roomIdle.left, "mobile outer left (new vs idle room)");
+  eq(m.newBtn.left, m.profile.left, "mobile outer left (new vs profile)");
+  eq(m.newBtn.right, m.roomSel.right, "mobile outer right (new vs selected room)");
+  eq(m.newBtn.right, m.roomIdle.right, "mobile outer right (new vs idle room)");
+  eq(m.newBtn.right, m.listApp.right, "mobile outer right (new vs app link)");
+  eq(m.brand.cx, m.roomAv.cx, "mobile icon cx (brand vs room avatar)");
+  eq(m.profAv.cx, m.roomAv.cx, "mobile icon cx (profile vs room avatar)");
+  eq(m.title.left, m.roomTxt.left, "mobile text left (title vs room)");
+  eq(m.profTxt.left, m.roomTxt.left, "mobile text left (profile vs room)");
+});
