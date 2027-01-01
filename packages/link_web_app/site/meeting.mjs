@@ -518,6 +518,7 @@ export function createMeetingClient({
   let clientGen = 0;
   let connectSeq = 0;
   let camOpSeq = 0;
+  let camAcquiring = 0;
   let screenOpSeq = 0;
   let micOn = !!initialMicOn;
   let camOn = false;
@@ -571,20 +572,22 @@ export function createMeetingClient({
 
   function sendHello(socket, ticket) {
     const { hasRed } = pickCodecCaps(RTCRtpSenderImpl);
+    const hasLiveCam = !!firstLiveTrack(localStream?.getVideoTracks?.());
     return sendSignal(socket, {
       type: "hello",
       ticket,
       client_caps: { red: hasRed, h264: true, max_video_slots: slotsCount },
-      device_state: { audio_muted: !micOn, video_muted: !camOn },
+      device_state: { audio_muted: !micOn, video_muted: !(camOn && (!camAcquiring || hasLiveCam)) },
       last_chat_hlc: null,
     });
   }
 
   function sendMediaState(socket = active?.ws) {
+    const hasLiveCam = !!firstLiveTrack(localStream?.getVideoTracks?.());
     return sendSignal(socket, {
       type: "media_state",
       audio_muted: !micOn,
-      video_muted: !camOn,
+      video_muted: !(camOn && (!camAcquiring || hasLiveCam)),
       screen_sharing: screenOn,
       hand_raised: false,
     });
@@ -689,7 +692,7 @@ export function createMeetingClient({
       if (rawCamTrack) {
         rawCamTrack.enabled = true;
         camTrack = rawCamTrack;
-      } else {
+      } else if (!camAcquiring) {
         // Reconcile camera state on reconnect when no live video track remains.
         camOn = false;
       }
@@ -1003,6 +1006,7 @@ export function createMeetingClient({
         screenStream = null;
       }
       camOn = false;
+      camAcquiring = 0;
       screenOn = false;
       reconnectFailed = true;
       reconnecting = false;
@@ -1236,6 +1240,7 @@ export function createMeetingClient({
       screenStream = null;
     }
     camOn = false;
+    camAcquiring = 0;
     screenOn = false;
     if (notify) emitState({ connected: false });
   }
@@ -1273,10 +1278,61 @@ export function createMeetingClient({
     if (closed) return;
     const myGen = clientGen;
     const myOp = ++camOpSeq;
-    camOn = !!on;
-    if (camOn && !firstLiveTrack(localStream?.getVideoTracks?.()) && typeof getUserMediaFn === "function") {
+    const wantOn = !!on;
+    if (!wantOn) {
+      camOn = false;
+      if (localStream) {
+        for (const t of localStream.getVideoTracks?.() || []) t.enabled = false;
+      }
+      sendMediaState();
+      emitState();
+      return;
+    }
+
+    const existingTrack = firstLiveTrack(localStream?.getVideoTracks?.());
+    if (existingTrack) {
       try {
-        const vs = await getUserMediaFn({ video: true, audio: false });
+        while (true) {
+          const sender = active?.camSender;
+          if (!sender || sender.track === existingTrack || typeof sender.replaceTrack !== "function") break;
+          await sender.replaceTrack(existingTrack);
+          if (closed || myGen !== clientGen || myOp !== camOpSeq) {
+            try { sender.replaceTrack(null)?.catch?.(() => {}); } catch {}
+            return;
+          }
+          if (active?.camSender === sender) break;
+        }
+      } catch {
+        if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
+        camOn = false;
+        if (localStream) {
+          for (const t of localStream.getVideoTracks?.() || []) t.enabled = false;
+        }
+        emitState();
+        return;
+      }
+      if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
+      if (existingTrack.readyState === "ended") {
+        camOn = false;
+        active?.camSender?.replaceTrack?.(null)?.catch?.(() => {});
+      } else {
+        camOn = true;
+      }
+      if (localStream) {
+        for (const t of localStream.getVideoTracks?.() || []) t.enabled = camOn;
+      }
+      sendMediaState();
+      emitState();
+      return;
+    }
+
+    camOn = true;
+    if (typeof getUserMediaFn === "function") {
+      camAcquiring += 1;
+      let vs = null;
+      let adopted = false;
+      try {
+        vs = await getUserMediaFn({ video: true, audio: false });
         if (closed || myGen !== clientGen || myOp !== camOpSeq || !camOn) {
           stopAllTracks(vs);
           return;
@@ -1292,23 +1348,32 @@ export function createMeetingClient({
             emitState();
           });
         }
-        if (vt && active?.camSender) {
-          await active.camSender.replaceTrack(vt);
+        while (vt) {
+          const sender = active?.camSender;
+          if (!sender || sender.track === vt || typeof sender.replaceTrack !== "function") break;
+          await sender.replaceTrack(vt);
           if (closed || myGen !== clientGen || myOp !== camOpSeq || !camOn) {
             stopAllTracks(vs);
-            try { active?.camSender?.replaceTrack?.(null)?.catch?.(() => {}); } catch {}
+            try { sender.replaceTrack(null)?.catch?.(() => {}); } catch {}
             return;
           }
+          if (active?.camSender === sender) break;
         }
         if (!localStream) localStream = vs;
         else if (vt && localStream.addTrack) localStream.addTrack(vt);
+        adopted = true;
         if (vt?.readyState === "ended") {
           camOn = false;
           active?.camSender?.replaceTrack?.(null)?.catch?.(() => {});
         }
       } catch {
+        if (!adopted && vs) stopAllTracks(vs);
         if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
         camOn = false;
+        emitState();
+        return;
+      } finally {
+        if (myGen === clientGen) camAcquiring = Math.max(0, camAcquiring - 1);
       }
     }
     if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
@@ -1358,7 +1423,26 @@ export function createMeetingClient({
       });
     }
     if (active?.screenSender && vtrack) {
-      try { await active.screenSender.replaceTrack(vtrack); } catch {}
+      try {
+        while (true) {
+          const sender = active?.screenSender;
+          if (!sender || sender.track === vtrack || typeof sender.replaceTrack !== "function") break;
+          await sender.replaceTrack(vtrack);
+          if (closed || myGen !== clientGen || myOp !== screenOpSeq) {
+            stopAllTracks(stream);
+            try { sender.replaceTrack(null)?.catch?.(() => {}); } catch {}
+            return null;
+          }
+          if (active?.screenSender === sender) break;
+        }
+      } catch {
+        stopAllTracks(stream);
+        if (closed || myGen !== clientGen || myOp !== screenOpSeq) return null;
+        screenStream = null;
+        screenOn = false;
+        emitState();
+        return null;
+      }
       if (closed || myGen !== clientGen || myOp !== screenOpSeq) {
         stopAllTracks(stream);
         try { active?.screenSender?.replaceTrack?.(null)?.catch?.(() => {}); } catch {}
@@ -1366,6 +1450,7 @@ export function createMeetingClient({
       }
     }
     if (vtrack?.readyState === "ended") {
+      stopAllTracks(stream);
       screenStream = null;
       screenOn = false;
       active?.screenSender?.replaceTrack?.(null)?.catch?.(() => {});
