@@ -7,9 +7,9 @@ export function chatWords(lang) {
   const tr = (...words) => words[index] ?? words[2];
   return {
     login: tr("登录", "登入", "Sign in", "ログイン", "로그인"),
-    signIn: tr("用 AFK 登录", "用 AFK 登入", "Sign in with AFK", "AFK でログイン", "AFK로 로그인"),
-    signedIn: tr("已登录 AFK", "已登入 AFK", "Signed in to AFK", "AFK にログイン済み", "AFK에 로그인됨"),
-    afkLeaving: tr("这台设备也会退出 AFK。", "這台裝置也會登出 AFK。", "This will also sign you out of AFK on this device.", "この端末では AFK からもログアウトします。", "이 기기에서 AFK도 로그아웃돼요."),
+    signIn: tr("登录", "登入", "Sign in", "ログイン", "로그인"),
+    signedIn: tr("已登录", "已登入", "Signed in", "ログイン済み", "로그인됨"),
+    afkLeaving: tr("这台设备也会退出登录。", "這台裝置也會登出。", "This will also sign you out on this device.", "この端末からもログアウトします。", "이 기기에서도 로그아웃돼요."),
     afkPrivacy: tr(
       "登录后，服务器知道哪些设备用了同一个账号，仍然看不到聊天内容。",
       "登入後，伺服器知道哪些裝置用了同一個帳號，仍然看不到聊天內容。",
@@ -18,7 +18,7 @@ export function chatWords(lang) {
       "로그인하면 서버는 어떤 기기가 같은 계정을 쓰는지 알 수 있지만 대화 내용은 여전히 볼 수 없어요.",
     ),
     bringChats: tr("取回聊天", "取回聊天", "Get my chats", "チャットを取得", "대화 가져오기"),
-    firstDevice: tr("两台设备都用 AFK 登录，就能看到同样的聊天。", "兩台裝置都用 AFK 登入，就能看到相同的聊天。", "Sign in with AFK on another device to see the same chats on both.", "ほかの端末でも AFK でログインすると、両方で同じチャットを見られます。", "다른 기기에서도 AFK로 로그인하면 두 기기에서 같은 대화를 볼 수 있어요."),
+    firstDevice: tr("在另一台设备登录同一个账号，就能看到同样的聊天。", "在另一台裝置登入同一個帳號，就能看到相同的聊天。", "Sign in on another device with the same account to see the same chats on both.", "ほかの端末でも同じアカウントでログインすると、両方で同じチャットを見られます。", "다른 기기에서도 같은 계정으로 로그인하면 두 기기에서 같은 대화를 볼 수 있어요."),
     missingChats: tr("另一台设备上的聊天还没同步到这里。", "另一台裝置上的聊天還沒同步到這裡。", "Chats from another device haven’t synced here yet.", "ほかの端末のチャットがまだこの端末に同期されていません。", "다른 기기의 대화가 아직 이 기기에 동기화되지 않았어요."),
     signingIn: tr("正在登录…", "正在登入…", "Signing in…", "サインインしています…", "로그인하는 중…"),
     signDraft: tr("登录会离开此页，请先处理没发的消息和没保存的修改。", "登入會離開此頁，請先處理沒送出的訊息和沒儲存的修改。", "Signing in leaves this page. Finish any unsent messages and unsaved changes first.", "ログインするとこのページを離れます。未送信のメッセージや未保存の変更を先に確認してください。", "로그인하면 이 페이지를 벗어나요. 보내지 않은 메시지와 저장하지 않은 변경 사항을 먼저 확인해 주세요."),
