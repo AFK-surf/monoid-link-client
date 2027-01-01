@@ -413,6 +413,21 @@ function toFlatIceCandidate(cand) {
   };
 }
 
+function firstLiveTrack(tracks) {
+  if (!Array.isArray(tracks)) return null;
+  return tracks.find(t => t && t.readyState !== "ended") || null;
+}
+
+function stopAllTracks(stream) {
+  if (!stream) return;
+  const tracks = typeof stream.getTracks === "function"
+    ? stream.getTracks()
+    : [...(stream.getAudioTracks?.() || []), ...(stream.getVideoTracks?.() || [])];
+  for (const t of tracks || []) {
+    try { t?.stop?.(); } catch {}
+  }
+}
+
 // WebRTC + WS signaling engine aligned strictly with monoid-stream
 // `ws_protocol.gleam` and `stream_bridge.js`.
 export function createMeetingClient({
@@ -423,6 +438,7 @@ export function createMeetingClient({
   MediaStreamImpl = globalThis.MediaStream,
   nowMs = () => Date.now(),
   maxVideoSlots = 4,
+  initialMicOn = true,
   onState = () => {},
   onConnected = () => {},
   onRemoteAudio = () => {},
@@ -440,7 +456,10 @@ export function createMeetingClient({
   let pendingMove = null; // { timer, candidates: [{ ws, pc, pop, ... }] }
   let session = null;
   let closed = false;
-  let micOn = true;
+  let clientGen = 0;
+  let camOpSeq = 0;
+  let screenOpSeq = 0;
+  let micOn = !!initialMicOn;
   let camOn = false;
   let screenOn = false;
   let migrating = false;
@@ -597,17 +616,13 @@ export function createMeetingClient({
     }
   }
 
-  function firstLiveTrack(tracks) {
-    if (!Array.isArray(tracks)) return null;
-    return tracks.find(t => t && t.readyState !== "ended") || null;
-  }
-
   async function buildOfferAndSend(conn) {
     if (typeof RTCPeerConnectionImpl !== "function") return;
     const { audioPrefs, videoPrefs } = pickCodecCaps(RTCRtpSenderImpl);
     const pc = new RTCPeerConnectionImpl({ bundlePolicy: "max-bundle", iceServers: [] });
     conn.pc = pc;
     const audioTrack = firstLiveTrack(localStream?.getAudioTracks?.());
+    if (audioTrack) audioTrack.enabled = micOn;
     const rawCamTrack = firstLiveTrack(localStream?.getVideoTracks?.());
     let camTrack = null;
     if (camOn) {
@@ -731,7 +746,15 @@ export function createMeetingClient({
         if (isCurrent) {
           if (!connectedOnce) {
             connectedOnce = true;
-            onConnected();
+            const hasParticipants = Array.isArray(msg.participants);
+            const myPid = String(session?.participant_id || "");
+            const remoteParticipantsCount = hasParticipants
+              ? participants.filter(p => p?.pid && (!myPid || p.pid !== myPid)).length
+              : null;
+            onConnected({
+              remoteParticipantsCount,
+              participantsCount: participants.length,
+            });
           }
           emitState();
         }
@@ -917,18 +940,41 @@ export function createMeetingClient({
     }, delayMs);
   }
 
+  function isTerminalRefreshError(err) {
+    if (!err) return false;
+    if (err.terminal === true || err.code === "call_mismatch") return true;
+    const status = Number(err.status);
+    return status === 404 || status === 409 || status === 410;
+  }
+
+  function abortForEndedOrMismatch(reason) {
+    if (closed) return;
+    disconnect(false);
+    onEnded(reason);
+  }
+
   async function attemptReconnect() {
     if (closed) return false;
+    const myGen = clientGen;
+    const expectedCallId = String(session?.call_id || "");
     let nextSession = session;
     if (typeof refreshTicket === "function") {
       try {
-        const refreshed = await refreshTicket();
-        if (closed) return false;
-        if (refreshed && refreshed.ticket) {
-          nextSession = refreshed;
-          session = refreshed;
+        const refreshed = await refreshTicket(expectedCallId);
+        if (closed || myGen !== clientGen) return false;
+        if (!refreshed || !refreshed.ticket || !expectedCallId || !refreshed.call_id || refreshed.call_id !== expectedCallId) {
+          abortForEndedOrMismatch("call_mismatch");
+          return false;
         }
-      } catch {}
+        nextSession = refreshed;
+        session = refreshed;
+      } catch (err) {
+        if (closed || myGen !== clientGen) return false;
+        if (isTerminalRefreshError(err)) {
+          abortForEndedOrMismatch(err?.code === "call_mismatch" ? "call_mismatch" : "meeting_ended");
+          return false;
+        }
+      }
     }
     const cands = (Array.isArray(nextSession?.candidate_pops) ? nextSession.candidate_pops : [])
       .filter(p => normalizePopBase(p));
@@ -992,19 +1038,31 @@ export function createMeetingClient({
   }
 
   async function handleTicketExpiry() {
+    const myGen = clientGen;
+    const expectedCallId = String(session?.call_id || "");
     if (typeof refreshTicket === "function") {
       try {
-        const nextSession = await refreshTicket();
-        if (nextSession && !closed) {
-          session = nextSession;
-          const chosen = await pickBestPop(session.candidate_pops, fetchImpl);
-          const pop = chosen?.pop || session.candidate_pops?.[0] || null;
-          if (pop) {
-            active = openConnection(pop, session.ticket, false);
-            return true;
-          }
+        const nextSession = await refreshTicket(expectedCallId);
+        if (closed || myGen !== clientGen) return false;
+        if (!nextSession || !nextSession.ticket || !expectedCallId || !nextSession.call_id || nextSession.call_id !== expectedCallId) {
+          abortForEndedOrMismatch("call_mismatch");
+          return false;
         }
-      } catch {}
+        session = nextSession;
+        const chosen = await pickBestPop(session.candidate_pops, fetchImpl);
+        if (closed || myGen !== clientGen) return false;
+        const pop = chosen?.pop || session.candidate_pops?.[0] || null;
+        if (pop) {
+          active = openConnection(pop, session.ticket, false);
+          return true;
+        }
+      } catch (err) {
+        if (closed || myGen !== clientGen) return false;
+        if (isTerminalRefreshError(err)) {
+          abortForEndedOrMismatch(err?.code === "call_mismatch" ? "call_mismatch" : "meeting_ended");
+          return false;
+        }
+      }
     }
     onError("ticket_expired");
     emitState({ connected: false, expired: true });
@@ -1013,6 +1071,9 @@ export function createMeetingClient({
 
   async function connect(initialSession) {
     closed = false;
+    clientGen++;
+    camOpSeq++;
+    screenOpSeq++;
     connectedOnce = false;
     clearReconnect();
     reconnectAttempt = 0;
@@ -1037,6 +1098,9 @@ export function createMeetingClient({
 
   function disconnect(notify = true) {
     closed = true;
+    clientGen++;
+    camOpSeq++;
+    screenOpSeq++;
     clearReconnect();
     reconnectAttempt = 0;
     reconnectFailed = false;
@@ -1044,28 +1108,35 @@ export function createMeetingClient({
     disposeConn(active);
     active = null;
     if (localStream) {
-      for (const t of localStream.getTracks?.() || []) { try { t.stop(); } catch {} }
+      stopAllTracks(localStream);
       localStream = null;
     }
     if (screenStream) {
-      for (const t of screenStream.getTracks?.() || []) { try { t.stop(); } catch {} }
+      stopAllTracks(screenStream);
       screenStream = null;
     }
+    camOn = false;
     screenOn = false;
     if (notify) emitState({ connected: false });
   }
 
   async function setLocalStream(stream) {
+    if (closed) {
+      stopAllTracks(stream);
+      return;
+    }
     localStream = stream;
     if (stream) {
       for (const t of stream.getAudioTracks?.() || []) t.enabled = micOn;
       for (const t of stream.getVideoTracks?.() || []) t.enabled = camOn;
     }
-    if (active?.audioSender && stream?.getAudioTracks?.()[0]) {
-      try { await active.audioSender.replaceTrack(stream.getAudioTracks()[0]); } catch {}
+    const liveAudio = firstLiveTrack(stream?.getAudioTracks?.());
+    if (active?.audioSender && liveAudio) {
+      try { await active.audioSender.replaceTrack(liveAudio); } catch {}
     }
-    if (active?.camSender && stream?.getVideoTracks?.()[0]) {
-      try { await active.camSender.replaceTrack(stream.getVideoTracks()[0]); } catch {}
+    const liveVideo = firstLiveTrack(stream?.getVideoTracks?.());
+    if (active?.camSender && liveVideo) {
+      try { await active.camSender.replaceTrack(liveVideo); } catch {}
     }
   }
 
@@ -1079,20 +1150,34 @@ export function createMeetingClient({
   }
 
   async function setCamera(on, getUserMediaFn = globalThis.navigator?.mediaDevices?.getUserMedia?.bind(globalThis.navigator.mediaDevices)) {
+    if (closed) return;
+    const myGen = clientGen;
+    const myOp = ++camOpSeq;
     camOn = !!on;
     if (camOn && !firstLiveTrack(localStream?.getVideoTracks?.()) && typeof getUserMediaFn === "function") {
       try {
         const vs = await getUserMediaFn({ video: true, audio: false });
-        const vt = vs.getVideoTracks?.()[0];
+        if (closed || myGen !== clientGen || myOp !== camOpSeq || !camOn) {
+          stopAllTracks(vs);
+          return;
+        }
+        const vt = vs?.getVideoTracks?.()[0];
         if (vt && active?.camSender) {
           await active.camSender.replaceTrack(vt);
+          if (closed || myGen !== clientGen || myOp !== camOpSeq || !camOn) {
+            stopAllTracks(vs);
+            try { active?.camSender?.replaceTrack?.(null)?.catch?.(() => {}); } catch {}
+            return;
+          }
         }
         if (!localStream) localStream = vs;
         else if (vt && localStream.addTrack) localStream.addTrack(vt);
       } catch {
+        if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
         camOn = false;
       }
     }
+    if (closed || myGen !== clientGen || myOp !== camOpSeq) return;
     if (localStream) {
       for (const t of localStream.getVideoTracks?.() || []) t.enabled = camOn;
     }
@@ -1101,15 +1186,19 @@ export function createMeetingClient({
   }
 
   async function toggleScreenShare(getDisplayMediaFn = globalThis.navigator?.mediaDevices?.getDisplayMedia?.bind(globalThis.navigator.mediaDevices)) {
+    if (closed) return null;
+    const myGen = clientGen;
+    const myOp = ++screenOpSeq;
     if (screenOn) {
       if (screenStream) {
-        for (const t of screenStream.getTracks?.() || []) { try { t.stop(); } catch {} }
+        stopAllTracks(screenStream);
         screenStream = null;
       }
+      screenOn = false;
       if (active?.screenSender) {
         try { await active.screenSender.replaceTrack(null); } catch {}
+        if (closed || myGen !== clientGen || myOp !== screenOpSeq) return null;
       }
-      screenOn = false;
       sendMediaState();
       sendViewportSubscribe();
       emitState();
@@ -1117,10 +1206,15 @@ export function createMeetingClient({
     }
     if (typeof getDisplayMediaFn !== "function") return null;
     const stream = await getDisplayMediaFn({ video: true, audio: false });
-    const vtrack = stream.getVideoTracks?.()[0];
+    if (closed || myGen !== clientGen || myOp !== screenOpSeq) {
+      stopAllTracks(stream);
+      return null;
+    }
+    const vtrack = stream?.getVideoTracks?.()[0];
     if (vtrack) {
       try { vtrack.contentHint = "detail"; } catch {}
       vtrack.onended = () => {
+        if (closed || myGen !== clientGen || screenStream !== stream) return;
         screenStream = null;
         screenOn = false;
         active?.screenSender?.replaceTrack?.(null).catch?.(() => {});
@@ -1129,11 +1223,16 @@ export function createMeetingClient({
         emitState();
       };
     }
-    screenStream = stream;
-    screenOn = true;
     if (active?.screenSender && vtrack) {
       try { await active.screenSender.replaceTrack(vtrack); } catch {}
+      if (closed || myGen !== clientGen || myOp !== screenOpSeq) {
+        stopAllTracks(stream);
+        try { active?.screenSender?.replaceTrack?.(null)?.catch?.(() => {}); } catch {}
+        return null;
+      }
     }
+    screenStream = stream;
+    screenOn = true;
     sendMediaState();
     sendViewportSubscribe();
     emitState();
@@ -1243,6 +1342,8 @@ export function mountMeeting({
   let callId = "";
   let callStartMs = 0;
   let sessionGen = 0;
+  let camToggleSeq = 0;
+  let screenToggleSeq = 0;
   let collapsed = false;
   let micOn = true;
   let camOn = false;
@@ -1262,6 +1363,19 @@ export function mountMeeting({
   let localPreviewTrack = null;
   let localPreviewStream = null;
   const roomMeetings = new Map(initialMeetings || []);
+  const startedCallIds = new Set();
+  const MAX_STARTED_CALL_IDS = 64;
+  function markStartedCallId(id) {
+    const key = String(id || "");
+    if (!key) return;
+    if (startedCallIds.has(key)) startedCallIds.delete(key);
+    while (startedCallIds.size >= MAX_STARTED_CALL_IDS) {
+      const oldest = startedCallIds.values().next().value;
+      if (oldest === undefined) break;
+      startedCallIds.delete(oldest);
+    }
+    startedCallIds.add(key);
+  }
   let participants = [];
   let speakers = new Set();
 
@@ -1400,17 +1514,36 @@ export function mountMeeting({
   }
 
   async function startLocalAudio(gen, wantVideo = false) {
-    if (!navigator.mediaDevices?.getUserMedia) return null;
+    const targetClient = client;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      if (gen === sessionGen && inCall && client === targetClient) {
+        micOn = false;
+        targetClient?.setMic(false);
+        renderStage();
+      }
+      return null;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: wantVideo });
-      if (gen !== sessionGen || !inCall) {
-        for (const t of stream.getTracks?.() || []) { try { t.stop(); } catch {} }
+      if (gen !== sessionGen || !inCall || client !== targetClient) {
+        stopAllTracks(stream);
         return null;
       }
       for (const t of stream.getAudioTracks?.() || []) t.enabled = micOn;
-      await client?.setLocalStream(stream);
+      const existing = targetClient?.getLocalStream?.();
+      if (existing && existing !== stream && typeof existing.addTrack === "function") {
+        for (const t of stream.getAudioTracks?.() || []) existing.addTrack(t);
+        await targetClient?.setLocalStream(existing);
+      } else {
+        await targetClient?.setLocalStream(stream);
+      }
       return stream;
     } catch {
+      if (gen === sessionGen && inCall && client === targetClient) {
+        micOn = false;
+        targetClient?.setMic(false);
+        renderStage();
+      }
       return null;
     }
   }
@@ -1634,13 +1767,24 @@ export function mountMeeting({
     };
     addCtrl(w.mic, micOn ? "mic" : "micOff", micOn ? "" : "is-muted", toggleMic);
     addCtrl(w.cam, camOn ? "video" : "camOff", camOn ? "is-on" : "", async () => {
-      await client?.setCamera(!camOn);
-      camOn = !!client?.getState?.()?.camOn;
+      const gen = sessionGen;
+      const op = ++camToggleSeq;
+      const targetClient = client;
+      await targetClient?.setCamera(!camOn);
+      if (gen !== sessionGen || !inCall || client !== targetClient || op !== camToggleSeq) return;
+      camOn = !!targetClient?.getState?.()?.camOn;
       renderStage();
     });
     if (typeof globalThis.navigator?.mediaDevices?.getDisplayMedia === "function" || screenOn) {
       addCtrl(screenOn ? w.sharing : w.share, "share", screenOn ? "is-on" : "", async () => {
-        const s = await client?.toggleScreenShare().catch(() => null);
+        const gen = sessionGen;
+        const op = ++screenToggleSeq;
+        const targetClient = client;
+        const s = await targetClient?.toggleScreenShare().catch(() => null);
+        if (gen !== sessionGen || !inCall || client !== targetClient || op !== screenToggleSeq) {
+          stopAllTracks(s);
+          return;
+        }
         screenOn = !!s;
         screenStream = s || null;
         renderStage();
@@ -1715,18 +1859,35 @@ export function mountMeeting({
     }
   }
 
-  function toggleMic() {
+  function hasLiveLocalAudioTrack() {
+    const tracks = client?.getLocalStream?.()?.getAudioTracks?.();
+    if (!Array.isArray(tracks) || tracks.length === 0) return false;
+    return tracks.some(t => t && t.readyState !== "ended");
+  }
+
+  async function toggleMic() {
+    if (!micOn && !hasLiveLocalAudioTrack()) {
+      micOn = true;
+      client?.setMic(true);
+      renderStage();
+      await startLocalAudio(sessionGen, false);
+      return;
+    }
     micOn = !micOn;
     client?.setMic(micOn);
     renderStage();
   }
 
-  function wireClientCallbacks(gen, roomId, sendStartedOnConnect) {
+  function wireClientCallbacks(gen, roomId, allowSendStarted = true) {
     return createMeetingClient({
-      onConnected: () => {
+      initialMicOn: micOn,
+      onConnected: (info = {}) => {
         if (gen !== sessionGen) return;
-        if (sendStartedOnConnect && !startedSent && !guestMode && roomId && callId) {
+        const remoteCount = info?.remoteParticipantsCount;
+        const aloneInRoom = typeof remoteCount === "number" && Number.isFinite(remoteCount) && remoteCount === 0;
+        if (allowSendStarted && !startedSent && !guestMode && roomId && callId && (!startedCallIds.has(callId) || aloneInRoom)) {
           startedSent = true;
+          markStartedCallId(callId);
           const startedBody = buildMeetingLifecycleBody({
             kind: "started",
             callId,
@@ -1785,6 +1946,9 @@ export function mountMeeting({
           screenOn = st.screenOn;
           if (!screenOn) screenStream = null;
         }
+        if (typeof st.micOn === "boolean") {
+          micOn = st.micOn;
+        }
         if (typeof st.camOn === "boolean") {
           camOn = st.camOn;
         }
@@ -1801,12 +1965,38 @@ export function mountMeeting({
         else if (err === "connection_lost") connectionLost = true;
         renderStage();
       },
-      refreshTicket: guestMode ? null : async () => {
+      refreshTicket: guestMode ? null : async (expectedCallId) => {
+        const expected = String(expectedCallId || callId || "");
+        if (!expected) {
+          const err = new Error("missing_call_id");
+          err.terminal = true;
+          throw err;
+        }
         const r2 = await meetingRequest(roomId, "join", JSON.stringify({
           display_name: myName() || "Member",
+          expected_call_id: expected,
         }));
-        if (!r2?.ok) throw new Error("refresh_failed");
-        return JSON.parse(r2.body || "{}");
+        if (!r2?.ok) {
+          const err = new Error("refresh_failed");
+          err.status = Number(r2?.status) || 0;
+          err.terminal = err.status === 404 || err.status === 409 || err.status === 410;
+          throw err;
+        }
+        let next = null;
+        try {
+          next = JSON.parse(r2.body || "{}");
+        } catch {
+          const err = new Error("invalid_refresh_body");
+          err.terminal = true;
+          throw err;
+        }
+        if (!next || typeof next !== "object" || !next.call_id || next.call_id !== expected) {
+          const err = new Error("call_mismatch");
+          err.code = "call_mismatch";
+          err.terminal = true;
+          throw err;
+        }
+        return next;
       },
     });
   }
@@ -1815,7 +2005,6 @@ export function mountMeeting({
     closePopover();
     const myGen = ++sessionGen;
     stopMediaAndTimer();
-    const wasAlreadyActive = !!roomMeetings.get(roomId);
     activeRoomId = roomId;
     guestMode = false;
     guestError = "";
@@ -1837,14 +2026,21 @@ export function mountMeeting({
       callStartMs = session.started_at_ms || Date.now();
       const myRoot = getMyRootId();
       const room = getRoom();
-      canModerate = session.can_moderate === true ||
+      const fallbackCanModerate =
         (!!myRoot && session.host_root_id === myRoot) ||
         (!session.host_root_id && !!room?.madeByMe);
+      canModerate = typeof session?.can_moderate === "boolean"
+        ? session.can_moderate
+        : fallbackCanModerate;
+      camOn = false;
+      screenOn = false;
+      camToggleSeq++;
+      screenToggleSeq++;
       collapsed = false;
       roomMeetings.set(roomId, { call_id: callId, started_at_ms: callStartMs });
       setInCall(true);
 
-      client = wireClientCallbacks(myGen, roomId, !wasAlreadyActive);
+      client = wireClientCallbacks(myGen, roomId, true);
       renderStage();
       timerHandle = setInterval(updateTimerOnly, 1000);
       await startLocalAudio(myGen, false);
@@ -1876,6 +2072,10 @@ export function mountMeeting({
       myParticipantId = String(session.participant_id || "");
       callId = session.call_id || `call-${Date.now()}`;
       callStartMs = Date.now();
+      camOn = false;
+      screenOn = false;
+      camToggleSeq++;
+      screenToggleSeq++;
       collapsed = false;
       setInCall(true);
       client = wireClientCallbacks(myGen, "", false);
@@ -1921,6 +2121,8 @@ export function mountMeeting({
     }
 
     sessionGen++;
+    camToggleSeq++;
+    screenToggleSeq++;
     stopMediaAndTimer();
     activeRoomId = "";
     callId = "";
@@ -1930,6 +2132,8 @@ export function mountMeeting({
     guestError = "";
     reconnecting = false;
     connectionLost = false;
+    camOn = false;
+    screenOn = false;
     collapsed = false;
     setInCall(false);
     renderStage();
@@ -1986,12 +2190,14 @@ export function mountMeeting({
     clearMeetings() {
       closePopover();
       roomMeetings.clear();
+      startedCallIds.clear();
     },
     receiveMeetingEvent(channelId, _seq, _senderId, _speaker, _fromMe, sentAtMs, bodyJson) {
       const ev = parseMeetingEventBody(bodyJson);
       if (!ev) return;
       if (ev.kind === "started") {
         roomMeetings.set(channelId, { call_id: ev.call_id, started_at_ms: sentAtMs });
+        markStartedCallId(ev.call_id);
       } else if (ev.kind === "ended") {
         roomMeetings.delete(channelId);
         if (inCall && channelId === activeRoomId && (!ev.call_id || ev.call_id === callId)) {

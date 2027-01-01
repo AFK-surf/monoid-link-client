@@ -1900,3 +1900,1026 @@ test("popover dismisses on outside click, Escape, room switch, and clearMeetings
   assert.match(css, /\.ml-stage:not\(\.is-collapsed\),\s*\.ml-stage\.is-fullscreen\s*\{\s*background:\s*#161618;\s*\}/);
   assert.match(css, /@media \(prefers-color-scheme: dark\)[\s\S]*@media \(max-width: 767px\)\s*\{\s*\.ml-stage\.is-collapsed\s*\{\s*background:\s*#242427;\s*\}/);
 });
+
+function createMeetingDomHarness() {
+  function makeClassList(node) {
+    const getSet = () => new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+    const save = set => { node.className = [...set].join(" "); };
+    return {
+      add: (...c) => { const s = getSet(); c.forEach(x => x && s.add(x)); save(s); },
+      remove: (...c) => { const s = getSet(); c.forEach(x => s.delete(x)); save(s); },
+      toggle: (c, force) => {
+        const s = getSet();
+        const next = force === undefined ? !s.has(c) : !!force;
+        if (next) s.add(c); else s.delete(c);
+        save(s);
+        return next;
+      },
+      contains: c => getSet().has(c),
+    };
+  }
+  function matches(n, sel) {
+    if (sel.startsWith("#")) return n.id === sel.slice(1);
+    if (sel.startsWith(".")) return n.classList.contains(sel.slice(1));
+    if (sel.startsWith("[")) {
+      const k = sel.slice(1, -1);
+      return k in (n.attrs || {});
+    }
+    return n.tagName === sel.toUpperCase();
+  }
+  function makeEl(tag) {
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      parentNode: null,
+      className: "",
+      textContent: "",
+      hidden: false,
+      dataset: {},
+      attrs: {},
+      style: { setProperty() {} },
+      getBoundingClientRect() { return { top: 640, right: 1200, left: 1120, bottom: 676, width: 80, height: 36 }; },
+      append(...items) {
+        for (const it of items) {
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.push(child);
+        }
+      },
+      prepend(...items) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.unshift(child);
+        }
+      },
+      insertBefore(newNode, ref) {
+        newNode.parentNode = node;
+        const idx = node.children.indexOf(ref);
+        if (idx >= 0) node.children.splice(idx, 0, newNode);
+        else node.children.push(newNode);
+      },
+      replaceChildren(...items) { node.children = []; node.append(...items); },
+      remove() {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      },
+      contains(target) { return target === node || node.children.some(c => c?.contains?.(target)); },
+      setAttribute(k, v) { node.attrs[k] = String(v); if (k === "class") node.className = String(v); },
+      getAttribute(k) { return node.attrs[k]; },
+      addEventListener() {},
+      querySelector(sel) {
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) return c;
+          const hit = c.querySelector?.(sel);
+          if (hit) return hit;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) out.push(c);
+          if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+        }
+        return out;
+      },
+      play() { return Promise.resolve(); },
+      pause() {},
+    };
+    node.classList = makeClassList(node);
+    return node;
+  }
+
+  const root = makeEl("main");
+  root.id = "app";
+  const conversation = makeEl("section");
+  conversation.id = "conversation";
+  const headerBar = makeEl("header");
+  headerBar.id = "chat-bar";
+  conversation.append(headerBar);
+  root.append(conversation);
+
+  const orig = {
+    document: globalThis.document,
+    matchMedia: globalThis.matchMedia,
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    RTCPeerConnection: globalThis.RTCPeerConnection,
+    Audio: globalThis.Audio,
+    MediaStream: globalThis.MediaStream,
+    mediaDevicesDesc: Object.getOwnPropertyDescriptor(globalThis.navigator, "mediaDevices"),
+  };
+  const sockets = [];
+  const pcs = [];
+  const replacedTracks = [];
+
+  globalThis.document = {
+    head: makeEl("head"),
+    createElement: makeEl,
+    createElementNS: (_ns, tag) => makeEl(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: t }),
+    querySelector: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.matchMedia = () => ({ matches: false });
+  globalThis.Audio = function FakeAudio() {};
+  globalThis.MediaStream = class FakeStream {
+    constructor(tracks = []) { this.tracks = [...tracks]; }
+    getTracks() { return this.tracks; }
+    getAudioTracks() { return this.tracks.filter(t => t.kind === "audio"); }
+    getVideoTracks() { return this.tracks.filter(t => t.kind === "video"); }
+    addTrack(t) { this.tracks.push(t); }
+  };
+  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  globalThis.WebSocket = class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; this.sent = []; sockets.push(this); }
+    send(d) { this.sent.push(JSON.parse(d)); }
+    close() { this.readyState = 3; }
+  };
+  globalThis.RTCPeerConnection = class FakePC {
+    constructor() { this.transceivers = []; this.connectionState = "new"; pcs.push(this); }
+    addTransceiver(k, o) {
+      const mid = String(this.transceivers.length);
+      const t = {
+        mid,
+        kindOrTrack: k,
+        opts: o,
+        sender: {
+          track: typeof k === "object" ? k : null,
+          async replaceTrack(tr) {
+            replacedTracks.push({ mid, track: tr });
+            this.track = tr;
+          },
+        },
+      };
+      this.transceivers.push(t);
+      return t;
+    }
+    async createOffer() { return { type: "offer", sdp: "v=0 o" }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    async setRemoteDescription() {}
+    async addIceCandidate() {}
+    close() { this.connectionState = "closed"; }
+  };
+
+  return {
+    root,
+    sockets,
+    pcs,
+    replacedTracks,
+    restore() {
+      globalThis.document = orig.document;
+      globalThis.matchMedia = orig.matchMedia;
+      globalThis.fetch = orig.fetch;
+      globalThis.WebSocket = orig.WebSocket;
+      globalThis.RTCPeerConnection = orig.RTCPeerConnection;
+      globalThis.Audio = orig.Audio;
+      globalThis.MediaStream = orig.MediaStream;
+      if (orig.mediaDevicesDesc) Object.defineProperty(globalThis.navigator, "mediaDevices", orig.mediaDevicesDesc);
+      else delete globalThis.navigator.mediaDevices;
+    },
+  };
+}
+
+function makeFakeTrack(kind) {
+  return {
+    kind,
+    enabled: true,
+    readyState: "live",
+    stopped: 0,
+    stop() {
+      this.stopped += 1;
+      this.readyState = "ended";
+    },
+  };
+}
+
+test("P0 regression: mute -> leave only -> rejoin keeps track.enabled, hello.audio_muted, micOn, and button is-muted strictly aligned", async () => {
+  const h = createMeetingDomHarness();
+  const audioTracks = [];
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async () => {
+          const track = makeFakeTrack("audio");
+          audioTracks.push(track);
+          return new globalThis.MediaStream([track]);
+        },
+      },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: "ch-p0", writable: true, madeByMe: false }),
+      myName: () => "Lin",
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-p0",
+          ticket: `tok-${h.sockets.length + 1}`,
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-lin",
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }) : "{}",
+      }),
+    });
+
+    // Call 1: starts unmuted everywhere.
+    await ui.joinRoomCall("ch-p0");
+    h.sockets[0].onopen();
+    const hello1 = h.sockets[0].sent.find(m => m.type === "hello");
+    const micBtn1 = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风");
+    assert.equal(ui.getState().micOn, true);
+    assert.equal(audioTracks[0].enabled, true);
+    assert.equal(hello1.device_state.audio_muted, false);
+    assert.equal(micBtn1.classList.contains("is-muted"), false);
+
+    // Mute during Call 1.
+    micBtn1.onclick();
+    assert.equal(ui.getState().micOn, false);
+    assert.equal(audioTracks[0].enabled, false);
+    assert.equal(h.sockets[0].sent.at(-1).type, "media_state");
+    assert.equal(h.sockets[0].sent.at(-1).audio_muted, true);
+    assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").classList.contains("is-muted"), true);
+
+    // Leave only, then rejoin on the same page.
+    await ui.leaveCall(false);
+    assert.equal(ui.getState().inCall, false);
+    assert.equal(audioTracks[0].readyState, "ended");
+
+    await ui.joinRoomCall("ch-p0");
+    h.sockets[1].onopen();
+    const hello2 = h.sockets[1].sent.find(m => m.type === "hello");
+    const micBtn2 = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风");
+    assert.equal(ui.getState().micOn, false);
+    assert.equal(audioTracks[1].enabled, false, "rejoined audio track must remain disabled when muted");
+    assert.equal(hello2.device_state.audio_muted, true, "rejoined hello must report audio_muted: true");
+    assert.equal(micBtn2.classList.contains("is-muted"), true, "rejoined mic button must show is-muted");
+
+    // Unmuting after rejoin flips all four surfaces back to unmuted together.
+    micBtn2.onclick();
+    assert.equal(ui.getState().micOn, true);
+    assert.equal(audioTracks[1].enabled, true);
+    assert.equal(h.sockets[1].sent.at(-1).audio_muted, false);
+    assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").classList.contains("is-muted"), false);
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("P1 regression: delayed camera and screen-share permission grants after hangup stop all tracks and never publish", async () => {
+  const h = createMeetingDomHarness();
+  let resolveCam = null;
+  let resolveScreen = null;
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: async (constraints) => {
+          if (constraints?.video) {
+            return new Promise(resolve => { resolveCam = resolve; });
+          }
+          return new globalThis.MediaStream([makeFakeTrack("audio")]);
+        },
+        getDisplayMedia: async () => new Promise(resolve => { resolveScreen = resolve; }),
+      },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: "ch-p1-perm", writable: true, madeByMe: false }),
+      myName: () => "Maya",
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-p1-perm",
+          ticket: "tok-p1-perm",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-maya",
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }) : "{}",
+      }),
+    });
+
+    await ui.joinRoomCall("ch-p1-perm");
+    const ws = h.sockets[0];
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-maya", display_name: "Maya" }] }) });
+    await new Promise(r => setTimeout(r, 15));
+
+    const stage = h.root.querySelector(".ml-stage");
+    const camBtn = stage.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+    const shareBtn = stage.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "共享屏幕");
+
+    // Start both permission prompts, then hang up before either resolves.
+    const camPromise = camBtn.onclick();
+    const sharePromise = shareBtn.onclick();
+    assert.equal(typeof resolveCam, "function");
+    assert.equal(typeof resolveScreen, "function");
+    h.replacedTracks.length = 0;
+
+    await ui.leaveCall(false);
+    assert.equal(ui.getState().inCall, false);
+
+    // Late permission grants resolve after hangup -> every returned track must be stopped immediately.
+    const lateCamTrack = makeFakeTrack("video");
+    const lateCamAudioTrack = makeFakeTrack("audio");
+    const lateScrTrack = makeFakeTrack("video");
+    const lateScrAudioTrack = makeFakeTrack("audio");
+    resolveCam(new globalThis.MediaStream([lateCamTrack, lateCamAudioTrack]));
+    resolveScreen(new globalThis.MediaStream([lateScrTrack, lateScrAudioTrack]));
+    await Promise.all([camPromise, sharePromise]);
+
+    assert.equal(ui.getState().inCall, false);
+    assert.equal(ui.getState().camOn, false);
+    assert.equal(ui.getState().screenOn, false);
+    assert.equal(lateCamTrack.readyState, "ended");
+    assert.equal(lateCamAudioTrack.readyState, "ended");
+    assert.equal(lateScrTrack.readyState, "ended");
+    assert.equal(lateScrAudioTrack.readyState, "ended");
+    assert.equal(h.replacedTracks.some(r => r.track === lateCamTrack || r.track === lateScrTrack), false);
+    assert.equal(h.root.querySelector(".ml-stage"), null);
+
+    // Superseded camera request inside an active call also stops the stale stream.
+    let resolveStaleCam = null;
+    const origGetUserMedia = globalThis.navigator.mediaDevices.getUserMedia;
+    globalThis.navigator.mediaDevices.getUserMedia = async (constraints) => {
+      if (constraints?.video) return new Promise(resolve => { resolveStaleCam = resolve; });
+      return new globalThis.MediaStream([makeFakeTrack("audio")]);
+    };
+    const client = createMeetingClient({
+      WebSocketImpl: globalThis.WebSocket,
+      RTCPeerConnectionImpl: globalThis.RTCPeerConnection,
+      fetchImpl: async () => ({ ok: true, status: 200 }),
+    });
+    await client.connect({
+      call_id: "call-sup",
+      ticket: "tok-sup",
+      exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+      candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+    });
+    h.sockets.at(-1).onopen();
+    h.sockets.at(-1).onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+    await new Promise(r => setTimeout(r, 10));
+    h.replacedTracks.length = 0;
+
+    const pOn = client.setCamera(true, globalThis.navigator.mediaDevices.getUserMedia);
+    const pOff = client.setCamera(false, globalThis.navigator.mediaDevices.getUserMedia);
+    const staleTrack = makeFakeTrack("video");
+    resolveStaleCam(new globalThis.MediaStream([staleTrack]));
+    await Promise.all([pOn, pOff]);
+    assert.equal(staleTrack.readyState, "ended");
+    assert.equal(client.getState().camOn, false);
+    assert.equal(h.replacedTracks.some(r => r.track === staleTrack), false);
+    client.disconnect(false);
+    globalThis.navigator.mediaDevices.getUserMedia = origGetUserMedia;
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("P1 regression: join response can_moderate boolean controls end-for-everyone menu with legacy fallback", async () => {
+  const h = createMeetingDomHarness();
+  let joinPayload = {};
+  let room = { id: "ch-mod", writable: true, madeByMe: false };
+  let ui = null;
+  try {
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => room,
+      getMyRootId: () => "root-member",
+      myName: () => "Lin",
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-mod",
+          ticket: "tok-mod",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-lin",
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+          ...joinPayload,
+        }) : "{}",
+      }),
+    });
+
+    // 1. Non-owner member (madeByMe=false) with server can_moderate=true -> shows menu with 全员结束通话.
+    room = { id: "ch-mod", writable: true, madeByMe: false };
+    joinPayload = { host_root_id: "root-owner", can_moderate: true };
+    await ui.joinRoomCall("ch-mod");
+    const hangMenuBtn = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-haspopup") === "menu");
+    assert.ok(hangMenuBtn, "can_moderate=true must render hangup menu even when madeByMe=false");
+    hangMenuBtn.onclick({ stopPropagation() {} });
+    const items = h.root.querySelector(".ml-hang-menu").querySelectorAll("button");
+    assert.equal(items.some(b => b.textContent === "仅自己离开"), true);
+    assert.equal(items.some(b => b.textContent === "全员结束通话"), true);
+    await ui.leaveCall(false);
+
+    // 2. Explicit can_moderate=false overrides room owner / host_root_id fallback -> leave only button.
+    room = { id: "ch-mod", writable: true, madeByMe: true };
+    joinPayload = { host_root_id: "root-member", can_moderate: false };
+    await ui.joinRoomCall("ch-mod");
+    assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").some(b => b.getAttribute("aria-haspopup") === "menu"), false);
+    await ui.leaveCall(false);
+
+    // 3. Legacy response omitting can_moderate falls back to host_root_id / madeByMe.
+    room = { id: "ch-mod", writable: true, madeByMe: false };
+    joinPayload = { host_root_id: "root-owner" };
+    await ui.joinRoomCall("ch-mod");
+    assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").some(b => b.getAttribute("aria-haspopup") === "menu"), false);
+    await ui.leaveCall(false);
+
+    room = { id: "ch-mod", writable: true, madeByMe: true };
+    joinPayload = {};
+    await ui.joinRoomCall("ch-mod");
+    assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").some(b => b.getAttribute("aria-haspopup") === "menu"), true);
+    await ui.leaveCall(false);
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+  }
+});
+
+test("P0 regression: reconnect and ticket-expiry refresh send expected_call_id, abort on 409/404/410 or mismatched/missing call_id, and preserve media state on same-call reconnect", async () => {
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let scheduledRetry = null;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 1000 || ms === 2000 || ms === 4000) {
+      scheduledRetry = fn;
+      return { fakeRetry: true };
+    }
+    return origSetTimeout(fn, ms, ...args);
+  };
+  globalThis.clearTimeout = t => {
+    if (t?.fakeRetry) return;
+    origClearTimeout(t);
+  };
+
+  async function runScenario({ initialExpOffsetS, refreshResponse, muteBeforeDrop = false, camBeforeDrop = false, shareBeforeDrop = false, triggerExpiry = false }) {
+    const h = createMeetingDomHarness();
+    const joinBodies = [];
+    const audioTracks = [];
+    const videoTracks = [];
+    const screenTracks = [];
+    let ui = null;
+    let joinCount = 0;
+
+    try {
+      Object.defineProperty(globalThis.navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: async constraints => {
+            if (constraints?.video) {
+              const vt = makeFakeTrack("video");
+              videoTracks.push(vt);
+              return new globalThis.MediaStream([vt]);
+            }
+            const at = makeFakeTrack("audio");
+            audioTracks.push(at);
+            return new globalThis.MediaStream([at]);
+          },
+          getDisplayMedia: async () => {
+            const st = makeFakeTrack("video");
+            screenTracks.push(st);
+            return new globalThis.MediaStream([st]);
+          },
+        },
+      });
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => ({ id: "ch-rc", writable: true, madeByMe: false }),
+        myName: () => "Lin",
+        meetingRequest: async (_cid, op, payloadJson) => {
+          if (op !== "join") return { ok: true, status: 200, body: "{}" };
+          const body = JSON.parse(payloadJson || "{}");
+          joinBodies.push(body);
+          joinCount += 1;
+          if (joinCount === 1) {
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                call_id: "call-A",
+                ticket: "tok-A1",
+                exp_utc_s: Math.floor(Date.now() / 1000) + initialExpOffsetS,
+                participant_id: "p-lin",
+                started_at_ms: Date.now(),
+                candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+              }),
+            };
+          }
+          return refreshResponse(body, joinCount);
+        },
+      });
+
+      scheduledRetry = null;
+      await ui.joinRoomCall("ch-rc");
+      const ws0 = h.sockets[0];
+      ws0.onopen();
+      ws0.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+      await new Promise(r => origSetTimeout(r, 15));
+
+      if (muteBeforeDrop) {
+        const micBtn = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风");
+        micBtn.onclick();
+      }
+      if (camBeforeDrop) {
+        const camBtn = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+        await camBtn.onclick();
+      }
+      if (shareBeforeDrop) {
+        const shareBtn = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "共享屏幕");
+        await shareBtn.onclick();
+      }
+
+      ws0.onclose();
+      if (!triggerExpiry) {
+        assert.equal(typeof scheduledRetry, "function", "non-expired drop should schedule reconnect");
+        await scheduledRetry();
+      }
+      await new Promise(r => origSetTimeout(r, 25));
+
+      return { ui, h, joinBodies, audioTracks, videoTracks, screenTracks };
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      h.restore();
+    }
+  }
+
+  try {
+    // 1. WS reconnect path: 409 aborts cleanly, stops all tracks, never opens another WS, never falls back to tok-A1.
+    for (const status of [409, 404, 410]) {
+      const res = await runScenario({
+        initialExpOffsetS: 300,
+        camBeforeDrop: true,
+        shareBeforeDrop: true,
+        refreshResponse: () => ({ ok: false, status, body: JSON.stringify({ error: status === 409 ? "meeting_call_mismatch" : "not_found" }) }),
+      });
+      assert.equal("expected_call_id" in res.joinBodies[0], false, "initial join must omit expected_call_id");
+      assert.equal(res.joinBodies[1].expected_call_id, "call-A");
+      assert.equal(res.h.sockets.length, 1, `status ${status} must not dial a second WS`);
+      assert.equal(res.ui.getState().inCall, false);
+      assert.equal(res.audioTracks[0].readyState, "ended");
+      assert.equal(res.videoTracks[0].readyState, "ended");
+      assert.equal(res.screenTracks[0].readyState, "ended");
+    }
+
+    // 2. WS reconnect path: legacy server returning call_id=call-B (or missing call_id) fails closed.
+    for (const badBody of [
+      { call_id: "call-B", ticket: "tok-B", exp_utc_s: Math.floor(Date.now() / 1000) + 300, candidate_pops: [{ public_signaling_url: "https://b.pop.monoid.stream" }] },
+      { ticket: "tok-no-id", exp_utc_s: Math.floor(Date.now() / 1000) + 300, candidate_pops: [{ public_signaling_url: "https://b.pop.monoid.stream" }] },
+    ]) {
+      const res = await runScenario({
+        initialExpOffsetS: 300,
+        camBeforeDrop: true,
+        shareBeforeDrop: true,
+        refreshResponse: () => ({ ok: true, status: 200, body: JSON.stringify(badBody) }),
+      });
+      assert.equal(res.joinBodies[1].expected_call_id, "call-A");
+      assert.equal(res.h.sockets.length, 1, "mismatched/missing call_id must never open WS to call-B");
+      assert.equal(res.ui.getState().inCall, false);
+      assert.equal(res.audioTracks[0].readyState, "ended");
+      assert.equal(res.videoTracks[0].readyState, "ended");
+      assert.equal(res.screenTracks[0].readyState, "ended");
+    }
+
+    // 3. Ticket-expiry path: 409 and call_id=call-B both abort cleanly and stop all tracks.
+    {
+      const res409 = await runScenario({
+        initialExpOffsetS: -5,
+        camBeforeDrop: true,
+        shareBeforeDrop: true,
+        triggerExpiry: true,
+        refreshResponse: () => ({ ok: false, status: 409, body: JSON.stringify({ error: "no_active_meeting" }) }),
+      });
+      assert.equal(res409.joinBodies[1].expected_call_id, "call-A");
+      assert.equal(res409.h.sockets.length, 1);
+      assert.equal(res409.ui.getState().inCall, false);
+      assert.equal(res409.audioTracks[0].readyState, "ended");
+      assert.equal(res409.videoTracks[0].readyState, "ended");
+      assert.equal(res409.screenTracks[0].readyState, "ended");
+
+      const resB = await runScenario({
+        initialExpOffsetS: -5,
+        camBeforeDrop: true,
+        shareBeforeDrop: true,
+        triggerExpiry: true,
+        refreshResponse: () => ({
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            call_id: "call-B",
+            ticket: "tok-B",
+            exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+            candidate_pops: [{ public_signaling_url: "https://b.pop.monoid.stream" }],
+          }),
+        }),
+      });
+      assert.equal(resB.joinBodies[1].expected_call_id, "call-A");
+      assert.equal(resB.h.sockets.length, 1);
+      assert.equal(resB.ui.getState().inCall, false);
+      assert.equal(resB.audioTracks[0].readyState, "ended");
+      assert.equal(resB.videoTracks[0].readyState, "ended");
+      assert.equal(resB.screenTracks[0].readyState, "ended");
+    }
+
+    // 4. Normal same-call reconnect: sends expected_call_id=call-A, gets call-A, reconnects keeping mute/cam state.
+    {
+      const h = createMeetingDomHarness();
+      const audioTracks = [];
+      const videoTracks = [];
+      const joinBodies = [];
+      let ui = null;
+      let joinCount = 0;
+      try {
+        Object.defineProperty(globalThis.navigator, "mediaDevices", {
+          configurable: true,
+          value: {
+            getUserMedia: async constraints => {
+              if (constraints?.video) {
+                const vt = makeFakeTrack("video");
+                videoTracks.push(vt);
+                return new globalThis.MediaStream([vt]);
+              }
+              const at = makeFakeTrack("audio");
+              audioTracks.push(at);
+              return new globalThis.MediaStream([at]);
+            },
+          },
+        });
+        ui = mountMeeting({
+          root: h.root,
+          lang: "zh",
+          getRoom: () => ({ id: "ch-rc-ok", writable: true, madeByMe: false }),
+          myName: () => "Lin",
+          meetingRequest: async (_cid, op, payloadJson) => {
+            if (op !== "join") return { ok: true, status: 200, body: "{}" };
+            const body = JSON.parse(payloadJson || "{}");
+            joinBodies.push(body);
+            joinCount += 1;
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                call_id: "call-A",
+                ticket: `tok-A${joinCount}`,
+                exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+                participant_id: "p-lin",
+                started_at_ms: Date.now(),
+                candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+              }),
+            };
+          },
+        });
+        scheduledRetry = null;
+        await ui.joinRoomCall("ch-rc-ok");
+        const ws0 = h.sockets[0];
+        ws0.onopen();
+        ws0.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+        await new Promise(r => origSetTimeout(r, 15));
+
+        const micBtn = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风");
+        micBtn.onclick(); // mute
+        const camBtn = h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+        await camBtn.onclick(); // cam on
+
+        ws0.onclose();
+        await scheduledRetry();
+        await new Promise(r => origSetTimeout(r, 20));
+        assert.equal(joinBodies[0].expected_call_id, undefined);
+        assert.equal(joinBodies[1].expected_call_id, "call-A");
+        assert.equal(h.sockets.length, 2);
+        assert.match(h.sockets[1].url, /ticket=tok-A2/);
+        h.sockets[1].onopen();
+        const hello2 = h.sockets[1].sent.find(m => m.type === "hello");
+        assert.equal(ui.getState().inCall, true);
+        assert.equal(ui.getState().micOn, false);
+        assert.equal(ui.getState().camOn, true);
+        assert.equal(audioTracks[0].enabled, false);
+        assert.equal(videoTracks[0].enabled, true);
+        assert.deepEqual(hello2.device_state, { audio_muted: true, video_muted: false });
+      } finally {
+        if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+        h.restore();
+      }
+    }
+
+    // 5. Direct createMeetingClient guard rejects mismatched call_id returned from custom refreshTicket on both paths.
+    for (const expOffsetS of [300, -5]) {
+      const h = createMeetingDomHarness();
+      let endedReason = null;
+      const track = makeFakeTrack("audio");
+      const client = createMeetingClient({
+        WebSocketImpl: globalThis.WebSocket,
+        RTCPeerConnectionImpl: globalThis.RTCPeerConnection,
+        fetchImpl: async () => ({ ok: true, status: 200 }),
+        onEnded: r => { endedReason = r; },
+        refreshTicket: async expected => {
+          assert.equal(expected, "call-A");
+          return {
+            call_id: "call-B",
+            ticket: "tok-B",
+            exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+            candidate_pops: [{ public_signaling_url: "https://b.pop.monoid.stream" }],
+          };
+        },
+      });
+      try {
+        await client.connect({
+          call_id: "call-A",
+          ticket: "tok-A",
+          exp_utc_s: Math.floor(Date.now() / 1000) + expOffsetS,
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        });
+        await client.setLocalStream(new globalThis.MediaStream([track]));
+        scheduledRetry = null;
+        h.sockets[0].onclose();
+        if (expOffsetS > 0) await scheduledRetry();
+        await new Promise(r => origSetTimeout(r, 20));
+        assert.equal(h.sockets.length, 1);
+        assert.equal(endedReason, "call_mismatch");
+        assert.equal(track.readyState, "ended");
+      } finally {
+        client.disconnect(false);
+        h.restore();
+      }
+    }
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test("P1-4/P1-5/P2-1 regression: started lifecycle retry/dedup/empty-room rejoin and mic denial retry", async () => {
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let scheduledRetry = null;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 1000 || ms === 2000 || ms === 4000) {
+      scheduledRetry = fn;
+      return { fakeRetry: true };
+    }
+    return origSetTimeout(fn, ms, ...args);
+  };
+  globalThis.clearTimeout = t => {
+    if (t?.fakeRetry) return;
+    origClearTimeout(t);
+  };
+
+  try {
+    // (a) P1-4: Leave while first join awaits getUserMedia -> second join connects and sends started exactly once; reconnect does not duplicate.
+    {
+      const h = createMeetingDomHarness();
+      const sentEvents = [];
+      let resolveFirstMic = null;
+      let micCalls = 0;
+      let ui = null;
+      try {
+        Object.defineProperty(globalThis.navigator, "mediaDevices", {
+          configurable: true,
+          value: {
+            getUserMedia: async () => {
+              micCalls += 1;
+              if (micCalls === 1) return new Promise(resolve => { resolveFirstMic = resolve; });
+              return new globalThis.MediaStream([makeFakeTrack("audio")]);
+            },
+          },
+        });
+        ui = mountMeeting({
+          root: h.root,
+          lang: "zh",
+          getRoom: () => ({ id: "ch-p14", writable: true, madeByMe: true }),
+          myName: () => "Lin",
+          sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+          meetingRequest: async (_cid, op) => ({
+            ok: true,
+            status: 200,
+            body: op === "join" ? JSON.stringify({
+              call_id: "call-p14",
+              ticket: `tok-${h.sockets.length + 1}`,
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-lin",
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }) : "{}",
+          }),
+        });
+
+        const firstJoin = ui.joinRoomCall("ch-p14");
+        await new Promise(r => origSetTimeout(r, 10));
+        await ui.leaveCall(false);
+        const staleTrack = makeFakeTrack("audio");
+        resolveFirstMic(new globalThis.MediaStream([staleTrack]));
+        await firstJoin;
+        assert.equal(staleTrack.readyState, "ended");
+        assert.equal(sentEvents.length, 0);
+
+        await ui.joinRoomCall("ch-p14");
+        h.sockets[0].onopen();
+        h.sockets[0].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        await new Promise(r => origSetTimeout(r, 15));
+        assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
+
+        // Same-call reconnect must NOT re-emit started.
+        scheduledRetry = null;
+        h.sockets[0].onclose();
+        await scheduledRetry();
+        await new Promise(r => origSetTimeout(r, 15));
+        h.sockets[1].onopen();
+        h.sockets[1].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        await new Promise(r => origSetTimeout(r, 15));
+        assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
+      } finally {
+        if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+        h.restore();
+      }
+    }
+
+    // (b) P1-4 dedup: Already saw started for call-id AND welcome has another participant -> do NOT duplicate started.
+    {
+      const h = createMeetingDomHarness();
+      const sentEvents = [];
+      let ui = null;
+      try {
+        Object.defineProperty(globalThis.navigator, "mediaDevices", {
+          configurable: true,
+          value: { getUserMedia: async () => new globalThis.MediaStream([makeFakeTrack("audio")]) },
+        });
+        ui = mountMeeting({
+          root: h.root,
+          lang: "zh",
+          getRoom: () => ({ id: "ch-dedup", writable: true, madeByMe: false }),
+          myName: () => "Maya",
+          sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+          meetingRequest: async (_cid, op) => ({
+            ok: true,
+            status: 200,
+            body: op === "join" ? JSON.stringify({
+              call_id: "call-dedup",
+              ticket: "tok-d1",
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-maya",
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }) : "{}",
+          }),
+        });
+        ui.receiveMeetingEvent("ch-dedup", 1, "u-lin", "Lin", false, Date.now(), buildMeetingLifecycleBody({ kind: "started", callId: "call-dedup" }));
+        await ui.joinRoomCall("ch-dedup");
+        h.sockets[0].onopen();
+        h.sockets[0].onmessage({
+          data: JSON.stringify({
+            type: "welcome",
+            participants: [
+              { pid: "p-lin", display_name: "Lin" },
+              { pid: "p-maya", display_name: "Maya" },
+            ],
+          }),
+        });
+        await new Promise(r => origSetTimeout(r, 15));
+        assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 0);
+      } finally {
+        if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+        h.restore();
+      }
+    }
+
+    // (c) P1-5 empty-room rejoin: Same call-id already had started, but fresh beginCall sees zero other participants -> re-emit started once; reconnect does not.
+    {
+      const h = createMeetingDomHarness();
+      const sentEvents = [];
+      let ui = null;
+      try {
+        Object.defineProperty(globalThis.navigator, "mediaDevices", {
+          configurable: true,
+          value: { getUserMedia: async () => new globalThis.MediaStream([makeFakeTrack("audio")]) },
+        });
+        ui = mountMeeting({
+          root: h.root,
+          lang: "zh",
+          getRoom: () => ({ id: "ch-empty", writable: true, madeByMe: true }),
+          myName: () => "Lin",
+          sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+          meetingRequest: async (_cid, op) => ({
+            ok: true,
+            status: 200,
+            body: op === "join" ? JSON.stringify({
+              call_id: "call-empty",
+              ticket: `tok-e-${h.sockets.length + 1}`,
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-lin",
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }) : "{}",
+          }),
+        });
+        ui.receiveMeetingEvent("ch-empty", 1, "u-lin", "Lin", true, Date.now(), buildMeetingLifecycleBody({ kind: "started", callId: "call-empty" }));
+        await ui.joinRoomCall("ch-empty");
+        h.sockets[0].onopen();
+        h.sockets[0].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        await new Promise(r => origSetTimeout(r, 15));
+        assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
+
+        // Reconnect inside the same beginCall must NOT emit started a second time even while alone.
+        scheduledRetry = null;
+        h.sockets[0].onclose();
+        await scheduledRetry();
+        await new Promise(r => origSetTimeout(r, 15));
+        h.sockets[1].onopen();
+        h.sockets[1].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        await new Promise(r => origSetTimeout(r, 15));
+        assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
+      } finally {
+        if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+        h.restore();
+      }
+    }
+
+    // (d) P2-1: Mic permission denial sets micOn=false and is-muted; clicking mic retries getUserMedia and recovers on grant.
+    {
+      const h = createMeetingDomHarness();
+      let mode = "deny";
+      const grantedTracks = [];
+      let ui = null;
+      try {
+        Object.defineProperty(globalThis.navigator, "mediaDevices", {
+          configurable: true,
+          value: {
+            getUserMedia: async () => {
+              if (mode === "deny") throw new Error("NotAllowedError");
+              const t = makeFakeTrack("audio");
+              grantedTracks.push(t);
+              return new globalThis.MediaStream([t]);
+            },
+          },
+        });
+        ui = mountMeeting({
+          root: h.root,
+          lang: "zh",
+          getRoom: () => ({ id: "ch-mic-deny", writable: true, madeByMe: false }),
+          myName: () => "Lin",
+          meetingRequest: async (_cid, op) => ({
+            ok: true,
+            status: 200,
+            body: op === "join" ? JSON.stringify({
+              call_id: "call-mic-deny",
+              ticket: "tok-md",
+              exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+              participant_id: "p-lin",
+              started_at_ms: Date.now(),
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }) : "{}",
+          }),
+        });
+
+        await ui.joinRoomCall("ch-mic-deny");
+        h.sockets[0].onopen();
+        const hello = h.sockets[0].sent.find(m => m.type === "hello");
+        assert.equal(ui.getState().micOn, false);
+        assert.equal(hello.device_state.audio_muted, true);
+        assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").classList.contains("is-muted"), true);
+
+        // Retry still denied -> falls back to muted.
+        await h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").onclick();
+        assert.equal(ui.getState().micOn, false);
+        assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").classList.contains("is-muted"), true);
+
+        // Retry granted -> micOn=true, track attached & enabled, is-muted cleared.
+        mode = "allow";
+        await h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").onclick();
+        assert.equal(ui.getState().micOn, true);
+        assert.equal(grantedTracks.length, 1);
+        assert.equal(grantedTracks[0].enabled, true);
+        assert.equal(h.root.querySelector(".ml-stage").querySelectorAll("button").find(b => b.getAttribute("aria-label") === "麦克风").classList.contains("is-muted"), false);
+      } finally {
+        if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+        h.restore();
+      }
+    }
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
