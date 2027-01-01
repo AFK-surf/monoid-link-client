@@ -637,7 +637,7 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   assert.equal(await read('sent.filter(c => c.t === "ChatUp").at(-1).a[0]'), "home");
   assert(await read('!document.getElementById("pair-start")'));
   await tap("#history");
-  assert.deepEqual(await read('[...document.querySelector("#profile").children].map(n => n.innerText)'), ["我", "Lin"]);
+  assert.deepEqual(await read('[...document.querySelectorAll("#profile > :is(span, bdi)")].map(n => n.innerText)'), ["我", "Lin"]);
   await tap("#profile");
   assert.deepEqual(await read('[document.activeElement.value, document.activeElement.selectionStart, document.activeElement.selectionEnd]'),
     ["Lin", 0, 3]);
