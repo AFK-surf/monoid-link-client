@@ -17,10 +17,21 @@ pub struct Release {
   pub newest_at : String
 }
 
+/// Parsed release metadata from `/app/android.json` or the local `newest` file.
+#derive(Eq)
+struct NewestRelease {
+  build : Int
+  version : String
+  /// Download size in bytes (`0L` when omitted or invalid).
+  bytes : Int64
+  /// Lowercase 64-hex SHA-256 (`""` when omitted or invalid).
+  sha256 : String
+}
+
 /// What is known of newer ones.
 struct Newer {
-  /// The version the screens were told of last. (`""`: there is none.)
-  mut told : String
+  /// The version, size and SHA-256 the screens were told of last. (`("", 0L, "")`: there is none.)
+  mut told : (String, Int64, String)
   /// When the server answered last, by the clock on the wall. `None`: not since this app started.
   mut said_ms : Option[Int64]
   /// When it is asked next.
@@ -29,7 +40,7 @@ struct Newer {
   mut out : Option[Int]
 }
 
-fn Newer::new() -> Newer { Newer::{ told: "", said_ms: None, due: None, out: None } }
+fn Newer::new() -> Newer { Newer::{ told: ("", 0L, ""), said_ms: None, due: None, out: None } }
 
 /// So long what the server said holds.
 let newest_holds_ms : Int64 = 43200000L
@@ -38,23 +49,17 @@ let newest_waits_ms : Int64 = 4000L
 
 let newest_file : String = "newest"
 
-/// The newest one, as the server says it, or as that was kept: its number, and its version. `None`: it says nothing of it.
-fn newest_of(text : String) -> Option[(Int, String)] {
+/// The newest one, as the server says it, or as that was kept. `None`: it says nothing valid of build/version.
+/// Invalid or incomplete `bytes`/`sha256` degrade to `0L`/`""` so bad hashes are never passed to the host.
+fn newest_of(text : String) -> Option[NewestRelease] {
   let said = match json::parse(text) { Ok(j) => j; Err(_) => return None }
   let build = said.get_i64("build").unwrap_or(0L)
   let version = said.get_str("version").unwrap_or("")
-  if build <= 0L || build > 2147483647L || !is_version(version) { return None }
-  Some((build.to_int(), version))
-}
-
-/// `0.1.1`, `1.0.0-beta.2`: what may be shown of it, whoever wrote that.
-fn is_version(text : String) -> Bool {
-  if text == "" || text.length() > 20 { return false }
-  for i in 0..<text.length() {
-    let c = text.code_unit_at(i).to_int()
-    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46) { return false }
-  }
-  true
+  if build <= 0L || build > 2147483647L || !link_model::is_valid_update_version(version) { return None }
+  let raw_bytes = said.get_i64("bytes").unwrap_or(0L)
+  let raw_sha = link_model::normalize_update_sha256(said.get_str("sha256").unwrap_or(""))
+  let (bytes, sha256) = if raw_bytes > 0L && raw_sha != "" { (raw_bytes, raw_sha) } else { (0L, "") }
+  Some(NewestRelease::{ build: build.to_int(), version, bytes, sha256 })
 }
 
 // ---- On the core's thread ----
@@ -80,27 +85,46 @@ fn Core::asks_newest(self : Core) -> Unit {
 fn Core::newest_said(self : Core, status : Int, body : String) -> Unit {
   self.newer.out = None
   if status > 0 { self.newer.said_ms = Some(clock_now_ms(self.w)) }
-  if status == 200 && newest_of(body) is Some(one) && self.tells_newer(one.0, one.1) { let _ = self.jobs.send(StoreJob::Newest(one.0, one.1)) }
+  if status == 200 && newest_of(body) is Some(one) && self.tells_newer(one) {
+    let job = if one.bytes > 0L && one.sha256 != "" {
+      StoreJob::NewestPackage(one.build, one.version, one.bytes, one.sha256)
+    } else {
+      StoreJob::Newest(one.build, one.version)
+    }
+    let _ = self.jobs.send(job)
+  }
 }
 
 /// Tells the screens, if they do not know it. Whether that is so.
-fn Core::tells_newer(self : Core, build : Int, version : String) -> Bool {
+fn Core::tells_newer(self : Core, one : NewestRelease) -> Bool {
   guard self.place.release is Some(mine) else { return false }
-  let newer = if build > mine.build { version } else { "" }
+  let norm_sha = link_model::normalize_update_sha256(one.sha256)
+  let (bytes, sha256) = if one.bytes > 0L && norm_sha != "" { (one.bytes, norm_sha) } else { (0L, "") }
+  let newer = if one.build > mine.build { (one.version, bytes, sha256) } else { ("", 0L, "") }
   if newer == self.newer.told { return false }
   self.newer.told = newer
-  self.said.push(link_model::Ev::NewerApp(newer))
+  if newer.1 > 0L && newer.2 != "" {
+    self.said.push(link_model::Ev::NewerAppPackage(newer.0, newer.1, newer.2))
+  } else {
+    self.said.push(link_model::Ev::NewerApp(newer.0))
+  }
   true
 }
 
 // ---- On the thread that has the files ----
 
-fn keep_newest(disk : Disk, build : Int, version : String) -> Unit {
+fn keep_newest(disk : Disk, one : NewestRelease) -> Unit {
   let fresh = newest_file + ".new"
+  let norm_sha = link_model::normalize_update_sha256(one.sha256)
+  let body = if one.bytes > 0L && norm_sha != "" {
+    "{\"build\":\{one.build},\"version\":\"\{one.version}\",\"bytes\":\{one.bytes},\"sha256\":\"\{norm_sha}\"}"
+  } else {
+    "{\"build\":\{one.build},\"version\":\"\{one.version}\"}"
+  }
   // (if it is not kept, the server says it again)
-  if (disk.write)(fresh, "{\"build\":\{build},\"version\":\"\{version}\"}".to_bytes()).is_ok() { let _ = (disk.put)(fresh, newest_file) }
+  if (disk.write)(fresh, body.to_bytes()).is_ok() { let _ = (disk.put)(fresh, newest_file) }
 }
 
-fn kept_newest(disk : Disk) -> Option[(Int, String)] {
-  match (disk.head)(newest_file, 200) { Ok(Some(text)) => newest_of(text.to_string()); _ => None }
+fn kept_newest(disk : Disk) -> Option[NewestRelease] {
+  match (disk.head)(newest_file, 512) { Ok(Some(text)) => newest_of(text.to_string()); _ => None }
 }

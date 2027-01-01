@@ -1,6 +1,8 @@
 // The local reading state comes before the chat list. These screens have no
 // routes into the old chats or account actions.
 import "desktop_ui"
+import "hostapi"
+import "json"
 import "link_model" as model
 import "mobile_ui"
 import "signals"
@@ -83,6 +85,195 @@ fn LinkPluginHost::open_download(self : LinkPluginHost) -> Unit {
   (self.on_open_url)(base + if base.ends_with("/") { "app" } else { "/app" })
 }
 
+#derive(Eq)
+struct UpdateTarget {
+  version : String
+  bytes : Int64
+  sha256 : String
+  file : String
+  url : String
+}
+
+#derive(Eq)
+struct UpdateState {
+  phase : String
+  percent : Int
+  error : String
+  file : String
+}
+
+fn UpdateState::idle() -> UpdateState {
+  UpdateState::{ phase: "idle", percent: -1, error: "", file: "" }
+}
+
+/// Validates and builds the in-app Android update package URL strictly from `host.relay_origin`.
+/// Requires HTTPS, a whitelisted version string, positive byte size, and a 64-hex SHA-256 digest.
+fn update_target_of(host : LinkPluginHost, version : String, bytes : Int64, sha256 : String) -> Option[UpdateTarget] {
+  if !model::is_valid_update_version(version) || bytes <= 0L { return None }
+  let norm_sha = model::normalize_update_sha256(sha256)
+  if norm_sha == "" { return None }
+  let raw_origin = host.relay_origin.trim().to_string()
+  let origin = if raw_origin.ends_with("/") { raw_origin.slice(0, raw_origin.length() - 1).to_string() } else { raw_origin }
+  if !origin.starts_with("https://") || origin.length() <= 8 || origin.contains("?") || origin.contains("#") || origin.contains(" ") { return None }
+  let file = "monoid-link-" + version + ".apk"
+  Some(UpdateTarget::{ version, bytes, sha256: norm_sha, file, url: origin + "/app/" + file })
+}
+
+/// Reads reactive update state from `ui::update_state()` first, falling back to synchronous
+/// `hostapi::update_state()` before the host emits its first `OUTSIDE_UPDATE` event
+/// (e.g., fresh Android install where `UpdatesQueue.restoreIfNeeded` does not emit `changed()`).
+fn current_update_state_raw() -> String {
+  match ui::update_state() {
+    "" => hostapi::update_state()
+    s => s
+  }
+}
+
+/// Parses `ui::update_state()` JSON. Returns `None` when the host does not support self-update (`""`)
+/// or sends unparseable JSON so callers fall back to `open_download()`.
+/// Tasks targeting another package filename are ignored and treated as `idle`.
+fn parse_update_state_for(raw : String, expected_file : String) -> Option[UpdateState] {
+  if raw == "" { return None }
+  let j = match json::parse(raw) { Ok(v) => v; Err(_) => return None }
+  let file = j.get_str("file").unwrap_or("")
+  if file != "" && file != expected_file { return Some(UpdateState::idle()) }
+  let raw_phase = j.get_str("phase").unwrap_or("idle")
+  let phase = match raw_phase {
+    "idle" | "waiting" | "downloading" | "retrying" | "ready" | "allow" | "installing" | "failed" => raw_phase
+    _ => "idle"
+  }
+  let percent = match j.get_i64("percent") {
+    Some(p) if p >= 0L && p <= 100L => p.to_int()
+    _ => -1
+  }
+  let error = j.get_str("error").unwrap_or("")
+  Some(UpdateState::{ phase, percent, error, file })
+}
+
+fn update_installed_notice(version : String) -> String {
+  tr(
+    "monoid.link 已更新到 \{version}，点击打开",
+    "monoid.link 已更新到 \{version}，點選開啟",
+    "monoid.link updated to \{version}. Tap to open.",
+    "monoid.link が \{version} に更新されました。タップして開く",
+    "monoid.link가 \{version}(으)로 업데이트되었어요. 눌러서 열기",
+  )
+}
+
+/// `(note, action, disabled)` for the mobile list update banner.
+fn update_row_copy(target : UpdateTarget, state : UpdateState) -> (String, String, Bool) {
+  let v = target.version
+  match state.phase {
+    "downloading" => {
+      let base = tr("下载新版本", "下載新版本", "Downloading", "ダウンロード中", "새 버전 다운로드 중") + " " + v + "…"
+      let note = if state.percent >= 0 { base + " \{state.percent}%" } else { base }
+      (note, tr("下载中…", "下載中…", "Downloading…", "ダウンロード中…", "다운로드 중…"), true)
+    }
+    "retrying" => (
+      tr("正在重试下载", "正在重試下載", "Retrying download", "ダウンロードを再試行中", "다운로드 다시 시도 중") + " " + v + "…",
+      tr("重试中…", "重試中…", "Retrying…", "再試行中…", "재시도 중…"),
+      true,
+    )
+    "ready" => (
+      tr("新版本 \{v} 已就绪", "新版本 \{v} 已就緒", "Version \{v} is ready", "バージョン \{v} の準備ができました", "새 버전 \{v} 준비 완료"),
+      tr("立即安装", "立即安裝", "Install now", "今すぐインストール", "지금 설치"),
+      false,
+    )
+    "allow" => (
+      tr("请允许安装更新", "請允許安裝更新", "Allow installs to update", "更新のインストールを許可してください", "업데이트 설치 권한이 필요해요"),
+      tr("前往授权", "前往授權", "Allow", "許可する", "권한 허용"),
+      false,
+    )
+    "installing" => (
+      tr("正在安装 \{v}…", "正在安裝 \{v}…", "Installing \{v}…", "\{v} をインストール中…", "\{v} 설치 중…"),
+      tr("安装中…", "安裝中…", "Installing…", "インストール中…", "설치 중…"),
+      true,
+    )
+    "failed" => {
+      let note = if state.error == "mismatch" {
+        tr("安装包校验未通过", "安裝包校驗未通過", "Update verification failed", "更新パッケージの検証に失敗しました", "업데이트 파일 확인에 실패했어요")
+      } else {
+        tr("更新失败，请重试", "更新失敗，請重試", "Update failed. Try again.", "更新に失敗しました。再試行してください", "업데이트에 실패했어요. 다시 시도해 주세요")
+      }
+      (note, tr("重试", "重試", "Retry", "再試行", "다시 시도"), false)
+    }
+    _ => (
+      tr("有新版本", "有新版本", "New version", "新しいバージョン", "새 버전") + " " + v,
+      tr("更新", "更新", "Update", "更新", "업데이트"),
+      false,
+    )
+  }
+}
+
+/// Concise single-line `(label, disabled)` for the account sheet update button so its height stays fixed.
+fn update_sheet_copy(target : UpdateTarget, state : UpdateState) -> (String, Bool) {
+  match state.phase {
+    "downloading" => {
+      let base = tr("下载中…", "下載中…", "Downloading…", "ダウンロード中…", "다운로드 중…")
+      (if state.percent >= 0 { base + " \{state.percent}%" } else { base }, true)
+    }
+    "retrying" => (tr("重试中…", "重試中…", "Retrying…", "再試行中…", "재시도 중…"), true)
+    "ready" => (tr("立即安装", "立即安裝", "Install now", "今すぐインストール", "지금 설치"), false)
+    "allow" => (tr("前往授权", "前往授權", "Allow", "許可する", "권한 허용"), false)
+    "installing" => (tr("安装中…", "安裝中…", "Installing…", "インストール中…", "설치 중…"), true)
+    "failed" => {
+      let label = if state.error == "mismatch" {
+        tr("校验未通过 · 重试", "校驗未通過 · 重試", "Check failed · Retry", "検証失敗 · 再試行", "확인 실패 · 다시 시도")
+      } else {
+        tr("更新失败 · 重试", "更新失敗 · 重試", "Update failed · Retry", "更新失敗 · 再試行", "업데이트 실패 · 다시 시도")
+      }
+      (label, false)
+    }
+    _ => (update_app(), false)
+  }
+}
+
+fn run_update_action(target : UpdateTarget, state : UpdateState) -> Unit {
+  match state.phase {
+    "ready" | "allow" => ui::update_apply(update_installed_notice(target.version))
+    "downloading" | "retrying" | "installing" => ()
+    _ => ui::update_fetch(target.url, target.sha256, target.bytes.to_double(), target.file, true, "")
+  }
+}
+
+fn opening_update_button(
+  act : view::View,
+  desk : Bool,
+  main : Bool,
+  page : Page,
+  host : Option[LinkPluginHost],
+  android : Bool,
+  min_hit : Double,
+  on_fallback : () -> Unit,
+) -> Unit {
+  if android && host is Some(h) && !h.embedded_in_monoid {
+    act.switch_by(fn() {
+      let cur = page.about([.Me])
+      let target = update_target_of(h, cur.newer_app, cur.newer_app_bytes, cur.newer_app_sha256)
+      let state = match target {
+        Some(tg) => parse_update_state_for(current_update_state_raw(), tg.file)
+        None => None
+      }
+      (target, state)
+    }, fn(holder : view::View, st : (Option[UpdateTarget], Option[UpdateState])) {
+      let (target, state) = st
+      let (label, off) = match (target, state) {
+        (Some(tg), Some(us)) => update_sheet_copy(tg, us)
+        _ => (update_app(), false)
+      }
+      way_button(holder, desk, fn() { label }, main, off, fn() {
+        if !holder.alive() || off { return () }
+        match (target, state) {
+          (Some(tg), Some(us)) => run_update_action(tg, us)
+          _ => on_fallback()
+        }
+      }, min_hit)
+    }, contents=true)
+  } else {
+    way_button(act, desk, update_app, main, false, on_fallback, min_hit)
+  }
+}
+
 fn BeforeChats::show(self : BeforeChats, parent : view::View, desk : Bool, flow : LinkFlow, wipe : signals::Signal[WipeState], min_hit~ : Double = 0.0, android~ : Bool = false) -> Unit {
   let page = flow.page
   let here = fn() { parent.alive() && before_chats(page.told.v) == Some(self) }
@@ -94,21 +285,27 @@ fn BeforeChats::show(self : BeforeChats, parent : view::View, desk : Bool, flow 
       page.say()
       flow.worker.send(model::Cmd::StartAnew)
     }, min_hit~)
-    .Cannot(why) => opening_card(parent, desk, why,
-      fn() { if here() { flow.worker.send(model::Cmd::OpenAgain) } },
-      fn() {
+    .Cannot(why) => {
+      let fallback_update = fn() {
         guard here() && flow.host is Some(h) else { return () }
         if android && !h.embedded_in_monoid {
           if why == model::IdentityFaultKind::NeedsUpdate || page.told.v.newer_app != "" { h.open_download() }
         } else { (h.on_open_url)(model::app_page) }
-      },
-      fn() {
-        if !here() || !why.needs_registering() || wipe.untracked() == WipeState::Busy { return () }
-        wipe.set(WipeState::Busy)
-        flow.worker.send(model::Cmd::WipeUnread)
-      }, wipe, min_hit~, newer=fn() {
-        android && flow.host is Some(h) && !h.embedded_in_monoid && page.now().newer_app != ""
-      })
+      }
+      opening_card(parent, desk, why,
+        fn() { if here() { flow.worker.send(model::Cmd::OpenAgain) } },
+        fallback_update,
+        fn() {
+          if !here() || !why.needs_registering() || wipe.untracked() == WipeState::Busy { return () }
+          wipe.set(WipeState::Busy)
+          flow.worker.send(model::Cmd::WipeUnread)
+        }, wipe, min_hit~, newer=fn() {
+          android && flow.host is Some(h) && !h.embedded_in_monoid && page.now().newer_app != ""
+        },
+        update_button=fn(act : view::View, main : Bool) {
+          opening_update_button(act, desk, main, page, flow.host, android, min_hit, fallback_update)
+        })
+    }
   }
 }
 
@@ -169,7 +366,14 @@ fn opening_card(
   parent : view::View, desk : Bool, fault : model::IdentityFaultKind,
   retry : () -> Unit, update : () -> Unit, wipe : () -> Unit, state : signals::Signal[WipeState],
   min_hit~ : Double = 0.0, newer~ : () -> Bool = fn() { false },
+  update_button? : (view::View, Bool) -> Unit,
 ) -> Unit {
+  let draw_update = fn(act : view::View, main : Bool) {
+    match update_button {
+      Some(draw) => draw(act, main)
+      None => way_button(act, desk, update_app, main, false, update, min_hit)
+    }
+  }
   let asking = signals::signal(false)
   parent.switch_by(fn() { (asking.get(), state.get()) }, fn(slot : view::View, at : (Bool, WipeState)) -> Unit {
     let (confirm, status) = at
@@ -195,7 +399,7 @@ fn opening_card(
               .min_height(view::Live::Is(Some(min_hit)))
           }
         } else if fault == model::IdentityFaultKind::NeedsUpdate {
-          way_button(act, desk, update_app, true, false, update, min_hit)
+          draw_update(act, true)
         } else if fault.needs_registering() {
           if fault == model::IdentityFaultKind::LocalFile { way_button(act, desk, say_try_again, true, false, retry, min_hit) }
           way_button(act, desk, start_again, fault != model::IdentityFaultKind::LocalFile, false, fn() { state.set(WipeState::Idle); asking.set(true) }, min_hit)
@@ -204,7 +408,7 @@ fn opening_card(
         }
         if !confirm && status != WipeState::Busy && fault != model::IdentityFaultKind::NeedsUpdate {
           act.show(newer, fn(at : view::View) {
-            way_button(at, desk, update_app, false, false, update, min_hit)
+            draw_update(at, false)
           }, contents=true, at_once=true)
         }
       })

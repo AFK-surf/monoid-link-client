@@ -4,7 +4,13 @@
 fn release_core(w : World, server : String, jobs : Channel[StoreJob], told : Array[String], at~ : String = "/newest") -> Core {
   let release = if at == "" { None } else { Some(Release::{ build: 7, newest_at: at }) }
   let core = bare_core(w, server~, release?=release, jobs~, show=fn(all : ImmArray[link_model::Ev]) -> Unit {
-    for ev in all { if ev is link_model::Ev::NewerApp(version) { told.push(version) } }
+    for ev in all {
+      match ev {
+        link_model::Ev::NewerApp(version) => told.push(version)
+        link_model::Ev::NewerAppPackage(version, bytes, sha) => told.push("\{version} \{bytes} \{sha}")
+        _ => ()
+      }
+    }
   })
   core.looked_at = true
   core
@@ -29,15 +35,32 @@ fn Core::asks_and_hears(self : Core, s : Scope, page : link_web_runtime::WebPage
 }
 
 fn next_job(jobs : Channel[StoreJob]) -> String {
-  match jobs.try_recv() { Ok(Some(StoreJob::Newest(build, version))) => "\{build} \{version}"; Ok(Some(_)) => "something else"; _ => "" }
+  match jobs.try_recv() {
+    Ok(Some(StoreJob::Newest(build, version))) => "\{build} \{version}"
+    Ok(Some(StoreJob::NewestPackage(build, version, bytes, sha))) => "\{build} \{version} \{bytes} \{sha}"
+    Ok(Some(_)) => "something else"
+    _ => ""
+  }
 }
 
 test "only what can be a version is taken for one" {
+  let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let sha_up = "0123456789ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef"
   for one in [
-    ("{\"build\":8,\"version\":\"0.2.0\"}", Some((8, "0.2.0"))), ("{\"version\":\"1.0.0-beta.2\",\"build\":2147483647,\"more\":[1]}", Some((2147483647, "1.0.0-beta.2"))),
+    ("{\"build\":8,\"version\":\"0.2.0\"}", Some(NewestRelease::{ build: 8, version: "0.2.0", bytes: 0L, sha256: "" })),
+    ("{\"version\":\"1.0.0-beta.2\",\"build\":2147483647,\"more\":[1]}", Some(NewestRelease::{ build: 2147483647, version: "1.0.0-beta.2", bytes: 0L, sha256: "" })),
+    ("{\"build\":8,\"version\":\"0.2.0\",\"bytes\":12345,\"sha256\":\"\{sha_up}\"}", Some(NewestRelease::{ build: 8, version: "0.2.0", bytes: 12345L, sha256: sha })),
+    // Invalid sha256 or non-positive bytes degrade to 0L / "" instead of poisoning the host.
+    ("{\"build\":8,\"version\":\"0.2.0\",\"bytes\":12345,\"sha256\":\"bad\"}", Some(NewestRelease::{ build: 8, version: "0.2.0", bytes: 0L, sha256: "" })),
+    ("{\"build\":8,\"version\":\"0.2.0\",\"bytes\":0,\"sha256\":\"\{sha}\"}", Some(NewestRelease::{ build: 8, version: "0.2.0", bytes: 0L, sha256: "" })),
+    ("{\"build\":8,\"version\":\"0.2.0\",\"bytes\":-5,\"sha256\":\"\{sha}\"}", Some(NewestRelease::{ build: 8, version: "0.2.0", bytes: 0L, sha256: "" })),
+    ("{\"build\":8,\"version\":\"0.2.0\",\"bytes\":\"12345\",\"sha256\":\"\{sha}\"}", Some(NewestRelease::{ build: 8, version: "0.2.0", bytes: 0L, sha256: "" })),
+    ("{\"build\":8,\"version\":\"0.2.0\",\"bytes\":12345}", Some(NewestRelease::{ build: 8, version: "0.2.0", bytes: 0L, sha256: "" })),
+    ("{\"build\":8,\"version\":\"0.2.0\",\"sha256\":\"\{sha}\"}", Some(NewestRelease::{ build: 8, version: "0.2.0", bytes: 0L, sha256: "" })),
     ("{\"build\":0,\"version\":\"0.2.0\"}", None), ("{\"build\":-8,\"version\":\"0.2.0\"}", None), ("{\"build\":2147483648,\"version\":\"0.2.0\"}", None),
     ("{\"build\":\"8\",\"version\":\"0.2.0\"}", None), ("{\"build\":8}", None), ("{\"build\":8,\"version\":\"\"}", None), ("{\"build\":8,\"version\":2}", None),
     ("{\"build\":8,\"version\":\"0.2.0 press here\"}", None), ("{\"build\":8,\"version\":\"0.2.0\\n\"}", None), ("{\"build\":8,\"version\":\"０\"}", None),
+    ("{\"build\":8,\"version\":\"0.2.0..1\"}", None),
     ("{\"build\":8,\"version\":\"0.2.0.0.0.0.0.0.0.0.0\"}", None), ("[8]", None), ("<!doctype html>", None), ("", None),
   ] { debug_assert(newest_of(one.0) == one.1, one.0) }
 }
@@ -153,7 +176,7 @@ test "an app knows of a newer one as it starts, whether or not it can open its c
     for one in [StoreJob::Newest(9, "0.3.0"), StoreJob::Newest(8, "0.2.0")] { let _ = jobs.send(one) }
     jobs.close()
     keep_files(w, Channel::new(0), dir, KeyIn::File, jobs)
-    debug_assert(kept_newest(Disk::of(w, dir)) == Some((8, "0.2.0")), "the last one")
+    debug_assert(kept_newest(Disk::of(w, dir)) == Some(NewestRelease::{ build: 8, version: "0.2.0", bytes: 0L, sha256: "" }), "the last one")
     for one in [(7, KeyIn::File, ["newer 0.2.0", "name Lin", "open"]), (7, KeyIn::Locked, ["newer 0.2.0", "locked"]), (8, KeyIn::File, ["name Lin", "open"]), (9, KeyIn::File, ["name Lin", "open"])] {
       let release = Some(Release::{ build: one.0, newest_at: "/newest" })
       with_app(w, dir, one.1, release=release, fn(_app : App, tells : Channel[String]) -> Unit {
@@ -163,6 +186,27 @@ test "an app knows of a newer one as it starts, whether or not it can open its c
         }
       })
     }
+    // Package metadata round-trips through the file store with >100 bytes JSON.
+    let sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let jobs2 : Channel[StoreJob] = Channel::new(0)
+    let _ = jobs2.send(StoreJob::NewestPackage(10, "0.4.0", 9876543L, sha))
+    jobs2.close()
+    keep_files(w, Channel::new(0), dir, KeyIn::File, jobs2)
+    debug_assert(kept_newest(Disk::of(w, dir)) == Some(NewestRelease::{ build: 10, version: "0.4.0", bytes: 9876543L, sha256: sha }), "package metadata kept")
+    // A newer release with the same version/build but upgraded package metadata still emits, and downgrade clears all fields.
+    with_server(w, fn(s : Scope, server : String, _seen : Channel[String]) -> Unit {
+      let jobs3 : Channel[StoreJob] = Channel::new(0)
+      let told3 : Array[String] = []
+      let core3 = release_core(w, server, jobs3, told3)
+      let page3 = quiet_page(core3)
+      core3.hears(page3, Heard::NewestPackage(10, "0.4.0", 9876543L, sha))
+      core3.turn(s, page3)
+      debug_assert(told3 == ["0.4.0 9876543 \{sha}"], "emitted package event")
+      core3.hears(page3, Heard::Newest(7, "0.1.1"))
+      core3.turn(s, page3)
+      debug_assert(told3 == ["0.4.0 9876543 \{sha}", ""], "downgrade cleared package metadata")
+      core3.ends()
+    })
     // Somebody else's words in its place, or half of them, are none.
     for text in ["{\"build\":9,", "", "newest"] {
       fine((Disk::of(w, dir).write)(newest_file, text.to_bytes()), "written")
