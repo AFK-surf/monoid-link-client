@@ -4221,3 +4221,410 @@ test("R3 P2-2: replaceTrack rejections on camera and screen share stop unadopted
     }
   }
 });
+
+test("R4 P1-1: move sender reconciliation aligns mic/screen/cam across before, mid-move window, and after move", async () => {
+  const flush = () => new Promise(r => setTimeout(r, 15));
+
+  async function runScenario({ timing, media, reopenCam = false }) {
+    const h = createMeetingDomHarness();
+    const audioTrack = makeFakeTrack("audio");
+    const camTrack = makeFakeTrack("video");
+    const screenTrack = makeFakeTrack("video");
+    let allowMic = (media !== "mic");
+    let ui = null;
+    try {
+      Object.defineProperty(globalThis.navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: async opts => {
+            if (opts?.video) return new globalThis.MediaStream([camTrack]);
+            if (!allowMic) throw new Error("NotAllowedError");
+            return new globalThis.MediaStream([audioTrack]);
+          },
+          getDisplayMedia: async () => new globalThis.MediaStream([screenTrack]),
+        },
+      });
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => ({ id: `ch-r4-${timing}-${media}-${reopenCam ? "re" : "new"}`, writable: true, madeByMe: true }),
+        myName: () => "Lin",
+        meetingRequest: async (_cid, op) => ({
+          ok: true,
+          status: 200,
+          body: op === "join" ? JSON.stringify({
+            call_id: `call-r4-${timing}-${media}-${reopenCam ? "re" : "new"}`,
+            ticket: "tok-a",
+            exp_utc_s: Math.floor(Date.now() / 1000) + 600,
+            participant_id: "p-lin",
+            started_at_ms: Date.now(),
+            candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+          }) : "{}",
+        }),
+      });
+
+      const findBtn = label => h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === label);
+      const triggerMedia = async () => {
+        if (media === "cam") {
+          const camBtn = findBtn("摄像头");
+          await camBtn.onclick();
+        } else if (media === "screen") {
+          const shareBtn = findBtn("共享屏幕");
+          await shareBtn.onclick();
+        } else if (media === "mic") {
+          allowMic = true;
+          const micBtn = findBtn("麦克风");
+          await micBtn.onclick();
+        }
+      };
+
+      await ui.joinRoomCall(`ch-r4-${timing}-${media}-${reopenCam ? "re" : "new"}`);
+      const wsA = h.sockets[0];
+      wsA.onopen();
+      wsA.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+      await flush();
+      wsA.onmessage({ data: JSON.stringify({ type: "sdp_answer", sdp: "v=0 a-answer" }) });
+      await flush();
+
+      if (media === "mic") {
+        assert.equal(ui.getState().micOn, false, "initial mic denial must leave micOn=false");
+      }
+      if (reopenCam) {
+        await findBtn("摄像头").onclick();
+        assert.equal(ui.getState().camOn, true);
+        await findBtn("摄像头").onclick();
+        assert.equal(ui.getState().camOn, false);
+        assert.equal(camTrack.readyState, "live");
+        assert.equal(camTrack.enabled, false);
+      }
+
+      if (timing === "before") {
+        await triggerMedia();
+        await flush();
+      }
+
+      // Server initiates node draining move to B.
+      wsA.onmessage({
+        data: JSON.stringify({
+          type: "move",
+          reason: "draining",
+          candidate_pops: [{ public_signaling_url: "https://b.pop.monoid.stream" }],
+          deadline_ms: 5000,
+        }),
+      });
+      assert.equal(h.sockets.length, 2);
+      const wsB = h.sockets[1];
+      wsB.onopen();
+      wsB.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+      await flush();
+      wsB.onmessage({ data: JSON.stringify({ type: "sdp_answer", sdp: "v=0 b-answer" }) });
+      await flush();
+      const pcB = h.pcs[1];
+
+      if (timing === "window") {
+        // Trigger media AFTER B has welcome + sdp_answer, BEFORE B transitions to connected.
+        await triggerMedia();
+        await flush();
+        // Verify B has NOT yet taken over (A is still open).
+        assert.equal(wsA.readyState, 1);
+        const midIdx = media === "mic" ? 0 : media === "screen" ? 1 : 2;
+        assert.equal(pcB.transceivers[midIdx].sender.track, null, `expected B sender[${midIdx}] to still be null before connected`);
+      }
+
+      // Now B completes ICE/DTLS and takes over.
+      pcB.connectionState = "connected";
+      pcB.onconnectionstatechange();
+      await flush();
+      assert.equal(wsA.readyState, 3, "old connection A must be closed after B takeover");
+
+      if (timing === "after") {
+        await triggerMedia();
+        await flush();
+      }
+
+      const lastMediaB = wsB.sent.filter(m => m.type === "media_state").at(-1);
+      assert.ok(lastMediaB, "B must have sent media_state");
+      if (media === "cam") {
+        assert.equal(pcB.transceivers[2].sender.track, camTrack, `[${timing}/cam/reopen=${reopenCam}] B camSender must bind camTrack`);
+        assert.equal(camTrack.enabled, true, `[${timing}/cam/reopen=${reopenCam}] camTrack must be enabled`);
+        assert.equal(lastMediaB.video_muted, false, `[${timing}/cam/reopen=${reopenCam}] media_state.video_muted must be false`);
+        assert.equal(ui.getState().camOn, true);
+      } else if (media === "screen") {
+        assert.equal(pcB.transceivers[1].sender.track, screenTrack, `[${timing}/screen] B screenSender must bind screenTrack`);
+        assert.equal(lastMediaB.screen_sharing, true, `[${timing}/screen] media_state.screen_sharing must be true`);
+        assert.equal(ui.getState().screenOn, true);
+      } else if (media === "mic") {
+        assert.equal(pcB.transceivers[0].sender.track, audioTrack, `[${timing}/mic] B audioSender must bind micTrack`);
+        assert.equal(audioTrack.enabled, true, `[${timing}/mic] micTrack must be enabled`);
+        assert.equal(lastMediaB.audio_muted, false, `[${timing}/mic] media_state.audio_muted must be false`);
+        assert.equal(ui.getState().micOn, true);
+
+        // Verify subsequent mute and unmute operate cleanly on B's bound micTrack.
+        const micBtn = findBtn("麦克风");
+        await micBtn.onclick();
+        assert.equal(pcB.transceivers[0].sender.track, audioTrack);
+        assert.equal(audioTrack.enabled, false);
+        assert.equal(wsB.sent.filter(m => m.type === "media_state").at(-1).audio_muted, true);
+        await micBtn.onclick();
+        assert.equal(pcB.transceivers[0].sender.track, audioTrack);
+        assert.equal(audioTrack.enabled, true);
+        assert.equal(wsB.sent.filter(m => m.type === "media_state").at(-1).audio_muted, false);
+      }
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      h.restore();
+    }
+  }
+
+  // Full 3x3 matrix + camera reopen after off in move window.
+  for (const timing of ["before", "window", "after"]) {
+    for (const media of ["mic", "screen", "cam"]) {
+      await runScenario({ timing, media, reopenCam: false });
+    }
+  }
+  await runScenario({ timing: "window", media: "cam", reopenCam: true });
+});
+
+test("R4 P1-1: move switchover waits for syncSendersToConn before media_state, handles replaceTrack rejections cleanly, and converges concurrent state changes", async () => {
+  const flush = () => new Promise(r => setTimeout(r, 15));
+
+  // (a) Per-sender replaceTrack reject during B takeover rolls back only the failing sender, stops its track, and reports true media_state.
+  for (const failKind of ["audio", "screen", "cam"]) {
+    const h = createMeetingDomHarness();
+    const audioTrack = makeFakeTrack("audio");
+    const camTrack = makeFakeTrack("video");
+    const screenTrack = makeFakeTrack("video");
+    const failMid = failKind === "audio" ? "0" : failKind === "screen" ? "1" : "2";
+    let ui = null;
+    try {
+      const OrigPC = globalThis.RTCPeerConnection;
+      globalThis.RTCPeerConnection = class MoveRejectPC extends OrigPC {
+        addTransceiver(k, o) {
+          const t = super.addTransceiver(k, o);
+          if (h.pcs.length === 2 && t.mid === failMid) {
+            const origReplace = t.sender.replaceTrack.bind(t.sender);
+            t.sender.replaceTrack = async tr => {
+              if (tr) throw new Error(`${failKind} replaceTrack failed on B`);
+              return origReplace(tr);
+            };
+          }
+          return t;
+        }
+      };
+      Object.defineProperty(globalThis.navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: async opts => new globalThis.MediaStream([opts?.video ? camTrack : audioTrack]),
+          getDisplayMedia: async () => new globalThis.MediaStream([screenTrack]),
+        },
+      });
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => ({ id: `ch-r4-rej-${failKind}`, writable: true, madeByMe: true }),
+        myName: () => "Lin",
+        meetingRequest: async (_cid, op) => ({
+          ok: true,
+          status: 200,
+          body: op === "join" ? JSON.stringify({
+            call_id: `call-r4-rej-${failKind}`,
+            ticket: "tok-a",
+            exp_utc_s: Math.floor(Date.now() / 1000) + 600,
+            participant_id: "p-lin",
+            started_at_ms: Date.now(),
+            candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+          }) : "{}",
+        }),
+      });
+      const findBtn = label => h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === label);
+
+      await ui.joinRoomCall(`ch-r4-rej-${failKind}`);
+      const wsA = h.sockets[0];
+      wsA.onopen();
+      wsA.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+      await flush();
+      wsA.onmessage({ data: JSON.stringify({ type: "sdp_answer", sdp: "v=0 a-answer" }) });
+      await flush();
+
+      // Start move to B BEFORE turning on cam/screen (and before retrying mic if failKind === "audio").
+      wsA.onmessage({
+        data: JSON.stringify({
+          type: "move",
+          reason: "draining",
+          candidate_pops: [{ public_signaling_url: "https://b.pop.monoid.stream" }],
+          deadline_ms: 5000,
+        }),
+      });
+      const wsB = h.sockets[1];
+      wsB.onopen();
+      if (failKind === "audio") {
+        // Simulate B having started with null audio track while a new mic track is added during move window.
+        audioTrack.stop();
+        const freshAudio = makeFakeTrack("audio");
+        Object.defineProperty(globalThis.navigator, "mediaDevices", {
+          configurable: true,
+          value: {
+            getUserMedia: async opts => new globalThis.MediaStream([opts?.video ? camTrack : freshAudio]),
+            getDisplayMedia: async () => new globalThis.MediaStream([screenTrack]),
+          },
+        });
+        wsB.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        await flush();
+        wsB.onmessage({ data: JSON.stringify({ type: "sdp_answer", sdp: "v=0 b-answer" }) });
+        await flush();
+        // Trigger fresh audio capture via mute + unmute (now has no live track, so re-acquires freshAudio!).
+        await findBtn("麦克风").onclick();
+        await findBtn("麦克风").onclick();
+        await findBtn("摄像头").onclick();
+        await findBtn("共享屏幕").onclick();
+        await flush();
+
+        const pcB = h.pcs[1];
+        pcB.connectionState = "connected";
+        pcB.onconnectionstatechange();
+        await flush();
+
+        const lastMediaB = wsB.sent.filter(m => m.type === "media_state").at(-1);
+        assert.equal(freshAudio.readyState, "ended", "rejected mic track on B must stop");
+        assert.equal(pcB.transceivers[0].sender.track, null);
+        assert.equal(ui.getState().micOn, false);
+        assert.equal(lastMediaB.audio_muted, true);
+        assert.equal(pcB.transceivers[1].sender.track, screenTrack, "unaffected screen sender must still bind");
+        assert.equal(lastMediaB.screen_sharing, true);
+        assert.equal(pcB.transceivers[2].sender.track, camTrack, "unaffected cam sender must still bind");
+        assert.equal(lastMediaB.video_muted, false);
+      } else {
+        wsB.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+        await flush();
+        wsB.onmessage({ data: JSON.stringify({ type: "sdp_answer", sdp: "v=0 b-answer" }) });
+        await flush();
+
+        await findBtn("摄像头").onclick();
+        await findBtn("共享屏幕").onclick();
+        await flush();
+
+        const pcB = h.pcs[1];
+        pcB.connectionState = "connected";
+        pcB.onconnectionstatechange();
+        await flush();
+
+        const lastMediaB = wsB.sent.filter(m => m.type === "media_state").at(-1);
+        if (failKind === "screen") {
+          assert.equal(screenTrack.readyState, "ended", "rejected screen track on B must stop");
+          assert.equal(pcB.transceivers[1].sender.track, null);
+          assert.equal(ui.getState().screenOn, false);
+          assert.equal(lastMediaB.screen_sharing, false);
+          assert.equal(pcB.transceivers[2].sender.track, camTrack, "unaffected cam sender must still bind");
+          assert.equal(lastMediaB.video_muted, false);
+        } else {
+          assert.equal(camTrack.readyState, "ended", "rejected cam track on B must stop");
+          assert.equal(pcB.transceivers[2].sender.track, null);
+          assert.equal(ui.getState().camOn, false);
+          assert.equal(lastMediaB.video_muted, true);
+          assert.equal(pcB.transceivers[1].sender.track, screenTrack, "unaffected screen sender must still bind");
+          assert.equal(lastMediaB.screen_sharing, true);
+        }
+        assert.equal(pcB.transceivers[0].sender.track, audioTrack, "unaffected audio sender must stay bound");
+        assert.equal(lastMediaB.audio_muted, false);
+      }
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      h.restore();
+    }
+  }
+
+  // (b) Concurrent setCamera(false) while B's initial syncSendersToConn replaceTrack is in-flight converges to null and orders media_state after sync.
+  {
+    const h = createMeetingDomHarness();
+    const audioTrack = makeFakeTrack("audio");
+    const camTrack = makeFakeTrack("video");
+    let resolveSlowCamReplace = null;
+    let slowTriggered = false;
+    const events = [];
+    const OrigPC = globalThis.RTCPeerConnection;
+    globalThis.RTCPeerConnection = class DeferredCamPC extends OrigPC {
+      addTransceiver(k, o) {
+        const t = super.addTransceiver(k, o);
+        if (h.pcs.length === 2 && t.mid === "2") {
+          const origReplace = t.sender.replaceTrack.bind(t.sender);
+          t.sender.replaceTrack = async tr => {
+            events.push({ kind: "replace_start", tr: tr === camTrack ? "cam" : tr });
+            if (!slowTriggered && tr === camTrack) {
+              slowTriggered = true;
+              await new Promise(resolve => { resolveSlowCamReplace = resolve; });
+              t.sender.track = tr;
+              events.push({ kind: "replace_end", tr: "cam" });
+              return;
+            }
+            await origReplace(tr);
+            events.push({ kind: "replace_end", tr: tr === camTrack ? "cam" : tr });
+          };
+        }
+        return t;
+      }
+    };
+    const client = createMeetingClient({
+      WebSocketImpl: globalThis.WebSocket,
+      RTCPeerConnectionImpl: globalThis.RTCPeerConnection,
+      fetchImpl: async () => ({ ok: true, status: 200 }),
+    });
+    try {
+
+      await client.connect({
+        call_id: "c-r4-race",
+        ticket: "tok-1",
+        exp_utc_s: Math.floor(Date.now() / 1000) + 600,
+        candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+      });
+      await client.setLocalStream(new globalThis.MediaStream([audioTrack]));
+      const wsA = h.sockets[0];
+      wsA.onopen();
+      wsA.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+      await flush();
+
+      wsA.onmessage({
+        data: JSON.stringify({
+          type: "move",
+          reason: "draining",
+          candidate_pops: [{ public_signaling_url: "https://b.pop.monoid.stream" }],
+          deadline_ms: 5000,
+        }),
+      });
+      const wsB = h.sockets[1];
+      wsB.onopen();
+      wsB.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+      await flush();
+      wsB.onmessage({ data: JSON.stringify({ type: "sdp_answer", sdp: "v=0 b" }) });
+      await flush();
+      const origSendB = wsB.send.bind(wsB);
+      wsB.send = d => {
+        const msg = JSON.parse(d);
+        if (msg.type === "media_state") events.push({ kind: "media_state", video_muted: msg.video_muted });
+        origSendB(d);
+      };
+
+      await client.setCamera(true, async () => new globalThis.MediaStream([camTrack]));
+      const pcB = h.pcs[1];
+      pcB.connectionState = "connected";
+      pcB.onconnectionstatechange();
+      await flush();
+
+      // Sync replaceTrack is in-flight -> B must NOT have sent media_state yet!
+      assert.equal(slowTriggered, true);
+      assert.equal(events.some(e => e.kind === "media_state"), false, "media_state must wait for syncSendersToConn");
+
+      // User turns camera off mid-sync.
+      await client.setCamera(false);
+      // Now the earlier slow replaceTrack(camTrack) finally completes.
+      resolveSlowCamReplace();
+      await flush();
+
+      assert.equal(client.getState().camOn, false);
+      assert.equal(pcB.transceivers[2].sender.track, null, "syncSendersToConn must re-align camSender back to null");
+      assert.equal(wsB.sent.filter(m => m.type === "media_state").at(-1).video_muted, true);
+    } finally {
+      client.disconnect(false);
+      h.restore();
+    }
+  }
+});
