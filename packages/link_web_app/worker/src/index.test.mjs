@@ -18,7 +18,7 @@ const site = new Map([
   // (a file with no ending: the host of the files does not know what it is)
   ["/app/signed-in", ["application/octet-stream", "<!doctype html><title>signed in</title>"]],
   [APK, [null, "PK\x03\x04"]],
-  ["/app/android.json", [null, '{"build":7,"version":"0.1.0"}\n']],
+  ["/app/android.json", [null, '{"build":7,"version":"0.1.0","bytes":1234,"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}\n']],
 ]);
 
 // The runtime of the Workers has this one. It breaks off where a body is not as long as was said.
@@ -426,7 +426,12 @@ test("the page that gives out the app is there once there is an app, and like th
 test("the app is told which one is the newest, and asks again each time", async () => {
   const { resp, asked } = await ask("/app/android.json");
   assert.equal(resp.status, 200);
-  assert.deepEqual(await resp.json(), { build: 7, version: "0.1.0" });
+  assert.deepEqual(await resp.json(), {
+    build: 7,
+    version: "0.1.0",
+    bytes: 1234,
+    sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  });
   assert.equal(resp.headers.get("content-type"), "application/json");
   assert.equal(resp.headers.get("cache-control"), "public, max-age=0, must-revalidate, no-transform");
   assert.deepEqual(asked, { assets: ["/app/android.json"], server: [] });

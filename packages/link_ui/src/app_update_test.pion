@@ -1,3 +1,4 @@
+import "hostapi"
 import "link_model" as model
 import "signals"
 import "ui"
@@ -243,4 +244,313 @@ test "a second tap at the same spot cannot confirm clearing this phone" {
     worker.close()
     t.dispose()
   }
+}
+
+test "android in-app auto-update drives full state machine and enforces HTTPS and sha256" {
+  set_language("zh")
+  let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let size = 12345678L
+  let file = "monoid-link-0.1.5.apk"
+  let build_phone = fn(origin : String, initial : String) -> (ui::Tester, Array[String], (model::Ev) -> Unit, ui::Worker[model::Cmd, model::Ev]) {
+    let urls : Array[String] = []
+    let host = LinkPluginHost::{ ..sa_host(app_version=Some("0.1.4")), relay_origin: origin, on_open_url: fn(url) { urls.push(url) } }
+    let none : Option[(model::Ev) -> Unit] = None
+    let to = signals::ref_new(none)
+    let worker = ui::Worker::inline(fn(_cmd : model::Cmd, emit : (model::Ev) -> Unit) -> Unit { to.v = Some(emit) })
+    let snap = model::UiSnapshot::{ ..demo_mobile_snapshot(), is_guest: true }
+    let t = ui::Tester::tree(fn(root : view::View) {
+      if initial != "" { ui::update_told_as(initial) }
+      build_mobile_view(root, worker, initial_snapshot=snap, room_list_only=true, plugin_host=host, android=true)
+    }, w=390.0, h=844.0, platform=2, theme=ui::Theme::light)
+    worker.send(model::Cmd::RefreshAll)
+    t.run_for(440.0)
+    let emit = match to.v { Some(f) => f; None => panic("no phone") }
+    (t, urls, emit, worker)
+  }
+
+  // 1. Valid HTTPS + sha256 + bytes triggers silent auto prefetch (now=false) and full state machine.
+  let (t, urls, emit, worker) = build_phone("https://example.test", "{\"phase\":\"idle\",\"percent\":-1,\"error\":\"\",\"file\":\"\"}")
+  emit(.NewerAppPackage("0.1.5", size, sha))
+  t.run_for(440.0)
+  let asked = t.update_asked().join(", ")
+  debug_assert(t.update_asked() == ["fetch \{file} false"], "auto prefetch once: " + asked)
+  debug_assert(urls.is_empty(), "did not open browser")
+
+  // waiting -> user press triggers now=true.
+  t.tells_update("{\"phase\":\"waiting\",\"percent\":-1,\"error\":\"\",\"file\":\"\{file}\"}")
+  t.run_for(120.0)
+  t.click(view::Role::Button, label="更新")
+  t.run_for(120.0)
+  debug_assert(t.update_asked() == ["fetch \{file} false", "fetch \{file} true"], "waiting tap forces now=true")
+
+  // downloading with percent disables button and displays progress.
+  t.tells_update("{\"phase\":\"downloading\",\"percent\":42,\"error\":\"\",\"file\":\"\{file}\"}")
+  t.run_for(120.0)
+  let dl = t.get(view::Role::Button, label="下载中…")
+  debug_assert(dl.disabled && dl.value.contains("42%"), "downloading percent and disabled")
+  t.click(view::Role::Button, label="下载中…")
+  debug_assert(t.update_asked().length() == 2, "disabled download ignores click")
+
+  // downloading without percent hides number.
+  t.tells_update("{\"phase\":\"downloading\",\"percent\":-1,\"error\":\"\",\"file\":\"\{file}\"}")
+  t.run_for(120.0)
+  let dl2 = t.get(view::Role::Button, label="下载中…")
+  debug_assert(dl2.disabled && !dl2.value.contains("%"), "no percent when negative")
+
+  // retrying disables button.
+  t.tells_update("{\"phase\":\"retrying\",\"percent\":-1,\"error\":\"\",\"file\":\"\{file}\"}")
+  t.run_for(120.0)
+  debug_assert(t.get(view::Role::Button, label="重试中…").disabled, "retrying disabled")
+
+  // ready -> clicking calls update_apply.
+  t.tells_update("{\"phase\":\"ready\",\"percent\":100,\"error\":\"\",\"file\":\"\{file}\"}")
+  t.run_for(120.0)
+  t.click(view::Role::Button, label="立即安装")
+  t.run_for(120.0)
+  debug_assert(t.update_asked().length() == 3 && t.update_asked()[2] == "apply", "ready calls apply")
+
+  // allow -> clicking calls update_apply.
+  t.tells_update("{\"phase\":\"allow\",\"percent\":100,\"error\":\"\",\"file\":\"\{file}\"}")
+  t.run_for(120.0)
+  t.click(view::Role::Button, label="前往授权")
+  t.run_for(120.0)
+  debug_assert(t.update_asked().length() == 4 && t.update_asked()[3] == "apply", "allow calls apply")
+
+  // installing disables button.
+  t.tells_update("{\"phase\":\"installing\",\"percent\":100,\"error\":\"\",\"file\":\"\{file}\"}")
+  t.run_for(120.0)
+  debug_assert(t.get(view::Role::Button, label="安装中…").disabled, "installing disabled")
+
+  // failed mismatch & generic error allow retry with now=true.
+  t.tells_update("{\"phase\":\"failed\",\"percent\":0,\"error\":\"mismatch\",\"file\":\"\{file}\"}")
+  t.run_for(120.0)
+  debug_assert(t.get(view::Role::Button, label="重试").value.contains("校验未通过"), "mismatch message")
+  t.click(view::Role::Button, label="重试")
+  t.run_for(120.0)
+  debug_assert(t.update_asked().length() == 5 && t.update_asked()[4] == "fetch \{file} true", "mismatch retry now=true")
+
+  t.tells_update("{\"phase\":\"failed\",\"percent\":0,\"error\":\"timeout\",\"file\":\"\{file}\"}")
+  t.run_for(120.0)
+  debug_assert(t.get(view::Role::Button, label="重试").value.contains("更新失败"), "generic failure message")
+
+  // AccountPopover button reflects current state as well.
+  t.click(view::Role::Button, label=say_me())
+  t.run_for(440.0)
+  debug_assert(t.all(view::Role::Button, label="更新失败 · 重试").length() == 1, "account button shows failure state")
+  t.tells_update("{\"phase\":\"ready\",\"percent\":100,\"error\":\"\",\"file\":\"\{file}\"}")
+  t.run_for(120.0)
+  t.click(view::Role::Button, label="立即安装")
+  t.run_for(120.0)
+  debug_assert(t.update_asked().length() == 6 && t.update_asked()[5] == "apply", "account ready calls apply")
+  debug_assert(urls.is_empty(), "never opened browser for valid self-update")
+  worker.close()
+  t.dispose()
+
+  // 2. Non-HTTPS origin refuses update_fetch and falls back to open_download.
+  let (t2, urls2, emit2, worker2) = build_phone("http://example.test", "{\"phase\":\"idle\",\"percent\":-1,\"error\":\"\",\"file\":\"\"}")
+  emit2(.NewerAppPackage("0.1.5", size, sha))
+  t2.run_for(440.0)
+  debug_assert(t2.update_asked().is_empty(), "non-HTTPS never calls update_fetch")
+  t2.click(view::Role::Button, label="更新")
+  t2.run_for(120.0)
+  debug_assert(t2.update_asked().is_empty() && urls2 == ["http://example.test/app"], "non-HTTPS falls back to browser")
+  worker2.close()
+  t2.dispose()
+
+  // 3. Stale task for a different package filename is treated as idle and triggers auto-fetch for current target.
+  let (t3, _, emit3, worker3) = build_phone("https://example.test", "{\"phase\":\"ready\",\"percent\":100,\"error\":\"\",\"file\":\"monoid-link-0.1.0.apk\"}")
+  emit3(.NewerAppPackage("0.1.5", size, sha))
+  t3.run_for(440.0)
+  debug_assert(t3.update_asked() == ["fetch \{file} false"], "stale task ignored as idle")
+  debug_assert(t3.all(view::Role::Button, label="更新").length() == 1, "does not offer install for stale apk")
+  worker3.close()
+  t3.dispose()
+
+  // 4. Legacy feed without sha256 falls back to open_download without calling update_fetch.
+  let (t4, urls4, emit4, worker4) = build_phone("https://example.test", "{\"phase\":\"idle\",\"percent\":-1,\"error\":\"\",\"file\":\"\"}")
+  emit4(.NewerApp("0.1.5"))
+  t4.run_for(440.0)
+  debug_assert(t4.update_asked().is_empty(), "legacy feed skips update_fetch")
+  t4.click(view::Role::Button, label="更新")
+  t4.run_for(120.0)
+  debug_assert(urls4 == ["https://example.test/app"], "legacy feed falls back to browser")
+  worker4.close()
+  t4.dispose()
+
+  // 5. All five languages produce clean non-empty copy without internal brand strings.
+  let target = UpdateTarget::{ version: "0.1.5", bytes: size, sha256: sha, file, url: "https://example.test/app/\{file}" }
+  for code in ["zh", "zh-TW", "en", "ja", "ko"] {
+    set_language(code)
+    for us in [
+      UpdateState::{ phase: "idle", percent: -1, error: "", file },
+      UpdateState::{ phase: "downloading", percent: 50, error: "", file },
+      UpdateState::{ phase: "retrying", percent: -1, error: "", file },
+      UpdateState::{ phase: "ready", percent: 100, error: "", file },
+      UpdateState::{ phase: "allow", percent: 100, error: "", file },
+      UpdateState::{ phase: "installing", percent: 100, error: "", file },
+      UpdateState::{ phase: "failed", percent: 0, error: "mismatch", file },
+      UpdateState::{ phase: "failed", percent: 0, error: "net", file },
+    ] {
+      let (note, act, _) = update_row_copy(target, us)
+      let (btn, _) = update_sheet_copy(target, us)
+      let notice = update_installed_notice(target.version)
+      debug_assert(note != "" && act != "" && btn != "" && notice != "", "non-empty copy for \{code} \{us.phase}")
+      debug_assert(!note.contains("AFK") && !act.contains("AFK") && !btn.contains("AFK") && !notice.contains("AFK"), "no AFK in \{code} \{us.phase}")
+    }
+  }
+  set_language("zh")
+}
+
+test "android cold-start auto-update reads hostapi::update_state before first host event" {
+  set_language("zh")
+  let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let size = 12345678L
+  let file = "monoid-link-0.1.8.apk"
+  let urls : Array[String] = []
+  let fetched : Array[String] = []
+  let host = LinkPluginHost::{ ..sa_host(app_version=Some("0.1.7")), relay_origin: "https://example.test", on_open_url: fn(url) { urls.push(url) } }
+  let none : Option[(model::Ev) -> Unit] = None
+  let to = signals::ref_new(none)
+  let worker = ui::Worker::inline(fn(_cmd : model::Cmd, emit : (model::Ev) -> Unit) -> Unit { to.v = Some(emit) })
+  let snap = model::UiSnapshot::{ ..demo_mobile_snapshot(), is_guest: true }
+  let none_host : Option[hostapi::Host] = None
+  let saved = signals::ref_new(none_host)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    // Exact fresh-install Android condition: ui::update_state() is still "" because
+    // UpdatesQueue.restoreIfNeeded emits no OUTSIDE_UPDATE event, while hostapi::update_state()
+    // synchronously reports idle with away=true.
+    let prev = hostapi::host()
+    saved.v = Some(prev)
+    let prev_fetch = prev.update_fetch
+    hostapi::set_host(hostapi::Host::{
+      ..prev,
+      update_state: fn() { "{\"phase\":\"idle\",\"percent\":-1,\"error\":\"\",\"file\":\"\",\"away\":true}" },
+      update_fetch: fn(u, h, s, name, now, delta) {
+        fetched.push("fetch \{name} \{now}")
+        (prev_fetch)(u, h, s, name, now, delta)
+      },
+    })
+    build_mobile_view(root, worker, initial_snapshot=snap, room_list_only=true, plugin_host=host, android=true)
+  }, w=390.0, h=844.0, platform=2, theme=ui::Theme::light)
+  debug_assert(ui::update_state() == "", "precondition: no host event yet")
+  worker.send(model::Cmd::RefreshAll)
+  t.run_for(440.0)
+  let emit = match to.v { Some(f) => f; None => panic("no phone") }
+  emit(.NewerAppPackage("0.1.8", size, sha))
+  t.run_for(440.0)
+  debug_assert(fetched == ["fetch \{file} false"], "cold-start auto-prefetch triggered: " + fetched.join(", "))
+  debug_assert(urls.is_empty(), "did not fall back to browser on cold start")
+  t.click(view::Role::Button, label="更新")
+  t.run_for(120.0)
+  debug_assert(fetched == ["fetch \{file} false", "fetch \{file} true"], "tapping banner triggers now=true on cold start")
+  debug_assert(urls.is_empty(), "banner click did not fall back to browser")
+  if saved.v is Some(prev) { hostapi::set_host(prev) }
+  worker.close()
+  t.dispose()
+}
+
+test "android cold-start waiting update auto-resumes once without duplicating" {
+  set_language("zh")
+  let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let size = 12345678L
+  let file = "monoid-link-0.1.9.apk"
+  let urls : Array[String] = []
+  let fetched : Array[String] = []
+  let host = LinkPluginHost::{ ..sa_host(app_version=Some("0.1.8")), relay_origin: "https://example.test", on_open_url: fn(url) { urls.push(url) } }
+  let none : Option[(model::Ev) -> Unit] = None
+  let to = signals::ref_new(none)
+  let worker = ui::Worker::inline(fn(_cmd : model::Cmd, emit : (model::Ev) -> Unit) -> Unit { to.v = Some(emit) })
+  let snap = model::UiSnapshot::{ ..demo_mobile_snapshot(), is_guest: true }
+  let none_host : Option[hostapi::Host] = None
+  let saved = signals::ref_new(none_host)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let prev = hostapi::host()
+    saved.v = Some(prev)
+    let prev_fetch = prev.update_fetch
+    hostapi::set_host(hostapi::Host::{
+      ..prev,
+      update_state: fn() { "{\"phase\":\"waiting\",\"percent\":35,\"error\":\"\",\"file\":\"\{file}\",\"away\":true}" },
+      update_fetch: fn(u, h, s, name, now, delta) {
+        fetched.push("fetch \{name} \{now}")
+        (prev_fetch)(u, h, s, name, now, delta)
+      },
+    })
+    build_mobile_view(root, worker, initial_snapshot=snap, room_list_only=true, plugin_host=host, android=true)
+  }, w=390.0, h=844.0, platform=2, theme=ui::Theme::light)
+  worker.send(model::Cmd::RefreshAll)
+  t.run_for(440.0)
+  let emit = match to.v { Some(f) => f; None => panic("no phone") }
+  emit(.NewerAppPackage("0.1.9", size, sha))
+  t.run_for(320.0)
+  debug_assert(fetched == ["fetch \{file} false"], "waiting update resumes automatically once: " + fetched.join(", "))
+  // Re-emitting the same package metadata or state update must not trigger another fetch.
+  emit(.NewerAppPackage("0.1.9", size, sha))
+  t.tells_update("{\"phase\":\"waiting\",\"percent\":35,\"error\":\"\",\"file\":\"\{file}\",\"away\":true}")
+  t.run_for(320.0)
+  debug_assert(fetched == ["fetch \{file} false"] && urls.is_empty(), "no duplicate auto-fetch for waiting update")
+  if saved.v is Some(prev) { hostapi::set_host(prev) }
+  worker.close()
+  t.dispose()
+}
+
+test "android NeedsUpdate blocking card drives in-app update without opening browser or wiping" {
+  set_language("zh")
+  let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let size = 12345678L
+  let file = "monoid-link-0.1.9.apk"
+  let calls : Array[String] = []
+  let host = LinkPluginHost::{ ..sa_host(app_version=Some("0.1.8")), relay_origin: "https://example.test", on_open_url: fn(url) { calls.push(url) } }
+  let worker = ui::Worker::inline(fn(cmd : model::Cmd, _emit : (model::Ev) -> Unit) -> Unit {
+    if cmd is model::Cmd::WipeUnread { calls.push("wipe") }
+  })
+  let snap = model::UiSnapshot::{
+    ..ko_none(),
+    opens: model::Opens::Cannot(.NeedsUpdate),
+    is_guest: true,
+    newer_app: "0.1.9",
+    newer_app_bytes: size,
+    newer_app_sha256: sha,
+  }
+  let none_host : Option[hostapi::Host] = None
+  let saved = signals::ref_new(none_host)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let prev = hostapi::host()
+    saved.v = Some(prev)
+    hostapi::set_host(hostapi::Host::{
+      ..prev,
+      update_state: fn() { "{\"phase\":\"ready\",\"percent\":100,\"error\":\"\",\"file\":\"\{file}\",\"away\":true}" },
+    })
+    build_mobile_view(root, worker, initial_snapshot=snap, plugin_host=host, android=true)
+  }, w=320.0, h=568.0, platform=2, theme=ui::Theme::light)
+  worker.send(model::Cmd::RefreshAll)
+  t.run_for(300.0)
+  // ready -> clicking calls update_apply without opening browser or wiping.
+  t.click(view::Role::Button, label="立即安装")
+  t.run_for(200.0)
+  debug_assert(t.update_asked() == ["apply"] && calls.is_empty(), "NeedsUpdate ready calls apply")
+
+  // allow -> clicking calls update_apply.
+  t.tells_update("{\"phase\":\"allow\",\"percent\":100,\"error\":\"\",\"file\":\"\{file}\"}")
+  t.run_for(200.0)
+  t.click(view::Role::Button, label="前往授权")
+  t.run_for(200.0)
+  debug_assert(t.update_asked() == ["apply", "apply"] && calls.is_empty(), "NeedsUpdate allow calls apply")
+
+  // downloading -> button disabled with percent.
+  t.tells_update("{\"phase\":\"downloading\",\"percent\":55,\"error\":\"\",\"file\":\"\{file}\"}")
+  t.run_for(200.0)
+  let dl = t.get(view::Role::Button, label="下载中… 55%")
+  debug_assert(dl.disabled, "NeedsUpdate downloading disabled")
+  t.click(view::Role::Button, label="下载中… 55%")
+  debug_assert(t.update_asked().length() == 2 && calls.is_empty(), "NeedsUpdate downloading ignores tap")
+
+  // failed -> shows update failed and retry triggers now=true.
+  t.tells_update("{\"phase\":\"failed\",\"percent\":0,\"error\":\"install failed\",\"file\":\"\{file}\"}")
+  t.run_for(200.0)
+  t.click(view::Role::Button, label="更新失败 · 重试")
+  t.run_for(200.0)
+  debug_assert(t.update_asked() == ["apply", "apply", "fetch \{file} true"] && calls.is_empty(), "NeedsUpdate failed retries now=true")
+  if saved.v is Some(prev) { hostapi::set_host(prev) }
+  worker.close()
+  t.dispose()
 }

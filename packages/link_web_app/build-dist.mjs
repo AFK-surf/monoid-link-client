@@ -556,7 +556,7 @@ try {
   // how large the app is, to give out a part of it.
   if (android) {
     const bytes = fs.statSync(path.join(outDir, android.file), { throwIfNoEntry: false })?.size;
-    fs.writeFileSync(path.join(outDir, "app/android.json"), JSON.stringify({ build: android.build, version: android.version, bytes }) + "\n");
+    fs.writeFileSync(path.join(outDir, "app/android.json"), JSON.stringify({ build: android.build, version: android.version, bytes, sha256: android.sha256 }) + "\n");
     fs.writeFileSync(path.join(outDir, DOWNLOAD),
       downloadPage(fs.readFileSync(path.join(here, "site", "download.html"), "utf8"), { ...android, bytes }, urls));
   }
