@@ -32,6 +32,7 @@ const WORDS = {
     callFailed: "暂时无法建立通话",
     endFailed: "结束通话失败，请稍后重试",
     inCall: "正在通话",
+    connecting: "正在连接…",
   },
   "zh-Hant": {
     startCall: "發起通話",
@@ -60,6 +61,7 @@ const WORDS = {
     callFailed: "暫時無法建立通話",
     endFailed: "結束通話失敗，請稍後重試",
     inCall: "正在通話",
+    connecting: "正在連線…",
   },
   en: {
     startCall: "Start call",
@@ -88,6 +90,7 @@ const WORDS = {
     callFailed: "Unable to connect call",
     endFailed: "Failed to end call. Please retry.",
     inCall: "In call",
+    connecting: "Connecting…",
   },
   ja: {
     startCall: "通話を開始",
@@ -116,6 +119,7 @@ const WORDS = {
     callFailed: "通話に接続できません",
     endFailed: "通話を終了できませんでした",
     inCall: "通話中",
+    connecting: "接続中…",
   },
   ko: {
     startCall: "통화 시작",
@@ -144,6 +148,7 @@ const WORDS = {
     callFailed: "통화를 연결할 수 없습니다",
     endFailed: "통화를 종료하지 못했습니다",
     inCall: "통화 중",
+    connecting: "연결 중…",
   },
 };
 
@@ -160,16 +165,20 @@ const ICONS = {
   share: "M13 3H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3M8 21h8M12 17v4M17 8l5-5m0 0h-5m5 0v5",
   chevronDown: "M6 9l6 6 6-6",
   chevronUp: "M18 15l-6-6-6 6",
-  phoneOff: "M3 15c2.2-2.2 5.4-3.5 9-3.5s6.8 1.3 9 3.5l-1.9 2.3a1 1 0 0 1-1.4.1l-2.3-1.8a1 1 0 0 1-.4-.8v-1.6a13 13 0 0 0-6 0v1.6a1 1 0 0 1-.4.8l-2.3 1.8a1 1 0 0 1-1.4-.1L3 15Z",
+  phoneOff: "M12 8c-3.9 0-7.2 1.2-9.2 3.3-.6.6-.7 1.6-.2 2.3l1.3 1.9c.5.7 1.4.9 2.2.5l2.2-1.1c.6-.3 1-.9 1-1.6v-1.2c.9-.2 1.8-.3 2.7-.3s1.8.1 2.7.3v1.2c0 .7.4 1.3 1 1.6l2.2 1.1c.8.4 1.7.2 2.2-.5l1.3-1.9c.5-.7.4-1.7-.2-2.3-2-2.1-5.3-3.3-9.2-3.3Z",
   stopCircle: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20ZM9 9h6v6H9Z",
   wave: "M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4",
 };
 
-function svgIcon(name) {
+const FILLED_ICONS = new Set(["phoneOff"]);
+
+function svgIcon(name, extraClass = "") {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("aria-hidden", "true");
+  const cls = [FILLED_ICONS.has(name) ? "ml-icon-fill" : "", extraClass].filter(Boolean).join(" ");
+  if (cls) svg.setAttribute("class", cls);
   const p = document.createElementNS(ns, "path");
   p.setAttribute("d", ICONS[name] || ICONS.video);
   svg.append(p);
@@ -280,10 +289,31 @@ export function toSignalingWsUrl(pop, ticket) {
   return u.toString();
 }
 
-export async function pickBestPop(candidatePops, fetchImpl = globalThis.fetch, timeoutMs = 4500, graceMs = 400) {
+const POP_RTT_CACHE_TTL_MS = 5 * 60 * 1000;
+const FAST_POP_RTT_MS = 120;
+const popRttCache = new Map();
+
+export function clearPopRttCache() {
+  popRttCache.clear();
+}
+
+function invalidatePopOrigin(origin) {
+  if (!origin) return;
+  for (const [key, entry] of popRttCache) {
+    if (entry.origin === origin) popRttCache.delete(key);
+  }
+}
+
+export async function pickBestPop(candidatePops, fetchImpl = globalThis.fetch, timeoutMs = 4500, graceMs = 80) {
   const list = (Array.isArray(candidatePops) ? candidatePops : []).filter(p => normalizePopBase(p));
   if (!list.length) return null;
   if (typeof fetchImpl !== "function") return { pop: list[0], rttMs: 0 };
+  const cacheKey = list.map(p => normalizePopBase(p)).sort().join("|");
+  const cached = popRttCache.get(cacheKey);
+  if (cached && cached.fetchImpl === fetchImpl && Date.now() < cached.expiresAt) {
+    const hit = list.find(p => normalizePopBase(p) === cached.origin);
+    if (hit) return { pop: hit, rttMs: cached.rttMs, cached: true };
+  }
   return new Promise(resolve => {
     const results = [];
     const controllers = [];
@@ -303,7 +333,17 @@ export async function pickBestPop(candidatePops, fetchImpl = globalThis.fetch, t
         return;
       }
       results.sort((a, b) => a.rttMs - b.rttMs);
-      resolve(results[0]);
+      const best = results[0];
+      const bestOrigin = normalizePopBase(best.pop);
+      if (bestOrigin) {
+        popRttCache.set(cacheKey, {
+          origin: bestOrigin,
+          rttMs: best.rttMs,
+          expiresAt: Date.now() + POP_RTT_CACHE_TTL_MS,
+          fetchImpl,
+        });
+      }
+      resolve(best);
     }
 
     list.forEach((pop, idx) => {
@@ -322,7 +362,14 @@ export async function pickBestPop(candidatePops, fetchImpl = globalThis.fetch, t
         }))
         .then(res => {
           if (settled || !res?.ok) return;
-          results.push({ pop, rttMs: Math.max(0, performance.now() - t0) });
+          const rttMs = Math.max(0, performance.now() - t0);
+          results.push({ pop, rttMs });
+          if (rttMs <= FAST_POP_RTT_MS) {
+            if (timers[idx]) { clearTimeout(timers[idx]); timers[idx] = null; }
+            controllers[idx] = null;
+            finish();
+            return;
+          }
           if (!graceTimer && pending > 1) {
             graceTimer = setTimeout(finish, graceMs);
           }
@@ -734,6 +781,7 @@ export function createMeetingClient({
     const isCurrent = conn === active;
     switch (msg.type) {
       case "welcome": {
+        conn.welcomed = true;
         if (Array.isArray(msg.participants)) {
           participants = msg.participants.map(normalizeParticipant).filter(Boolean);
         }
@@ -895,9 +943,11 @@ export function createMeetingClient({
       handleSignal(conn, data);
     };
     conn.ws.onerror = () => {
+      if (!conn.welcomed) invalidatePopOrigin(normalizePopBase(conn.pop));
       if (isMoveCandidate && conn !== active) disposeConn(conn);
     };
     conn.ws.onclose = () => {
+      if (!conn.welcomed) invalidatePopOrigin(normalizePopBase(conn.pop));
       if (isMoveCandidate && conn !== active) {
         disposeConn(conn);
         return;
@@ -1071,7 +1121,7 @@ export function createMeetingClient({
 
   async function connect(initialSession) {
     closed = false;
-    clientGen++;
+    const myGen = ++clientGen;
     camOpSeq++;
     screenOpSeq++;
     connectedOnce = false;
@@ -1080,6 +1130,7 @@ export function createMeetingClient({
     reconnectFailed = false;
     session = initialSession;
     const chosen = await pickBestPop(session.candidate_pops, fetchImpl);
+    if (closed || myGen !== clientGen) return false;
     const pop = chosen?.pop || session.candidate_pops?.[0] || null;
     if (!pop) {
       onError("no_pop");
@@ -1247,6 +1298,7 @@ export function createMeetingClient({
     setMic,
     setCamera,
     toggleScreenShare,
+    sendMediaState,
     sendViewportSubscribe,
     handleSignal: msg => handleSignal(active, msg),
     startMove,
@@ -1345,6 +1397,7 @@ export function mountMeeting({
   let camToggleSeq = 0;
   let screenToggleSeq = 0;
   let collapsed = false;
+  let connecting = false;
   let micOn = true;
   let camOn = false;
   let screenOn = false;
@@ -1363,6 +1416,9 @@ export function mountMeeting({
   let localPreviewTrack = null;
   let localPreviewStream = null;
   const roomMeetings = new Map(initialMeetings || []);
+  const pendingEndPromises = new Map();
+  let clearGen = 0;
+  let lastStageKey = "";
   const startedCallIds = new Set();
   const MAX_STARTED_CALL_IDS = 64;
   function markStartedCallId(id) {
@@ -1432,12 +1488,18 @@ export function mountMeeting({
   }
 
   function positionHangMenu(anchorEl) {
-    if (!hangMenu || !anchorEl?.getBoundingClientRect) return;
+    if (!hangMenu || !anchorEl || anchorEl.isConnected === false || typeof anchorEl.getBoundingClientRect !== "function") return;
     const r = anchorEl.getBoundingClientRect();
+    if (!r || !(r.width > 0 && r.height > 0)) return;
     const vw = (typeof window !== "undefined" && window.innerWidth) || 1280;
     const vh = (typeof window !== "undefined" && window.innerHeight) || 720;
-    const right = Math.max(8, vw - r.right);
-    const bottom = Math.max(8, vh - r.top + 8);
+    const mr = typeof hangMenu.getBoundingClientRect === "function" ? hangMenu.getBoundingClientRect() : null;
+    const mw = mr && mr.width > 0 ? mr.width : (hangMenu.offsetWidth || 168);
+    const mh = mr && mr.height > 0 ? mr.height : (hangMenu.offsetHeight || 88);
+    const maxRight = Math.max(8, vw - mw - 8);
+    const maxBottom = Math.max(8, vh - mh - 8);
+    const right = Math.min(maxRight, Math.max(8, vw - r.right));
+    const bottom = Math.min(maxBottom, Math.max(8, vh - r.top + 8));
     hangMenu.style?.setProperty?.("--ml-hang-right", `${right}px`);
     hangMenu.style?.setProperty?.("--ml-hang-bottom", `${bottom}px`);
   }
@@ -1537,6 +1599,9 @@ export function mountMeeting({
       } else {
         await targetClient?.setLocalStream(stream);
       }
+      if (gen === sessionGen && inCall && client === targetClient) {
+        targetClient?.sendMediaState?.();
+      }
       return stream;
     } catch {
       if (gen === sessionGen && inCall && client === targetClient) {
@@ -1623,8 +1688,64 @@ export function mountMeeting({
     return tile;
   }
 
+  function stageStructKey() {
+    const isMob = !!mobile.matches;
+    const partsKey = participants.map(p => {
+      const pid = String(p.pid || p.id || "");
+      return [
+        pid,
+        p.name || p.display_name || "",
+        p.user_id || "",
+        p.audio_muted || p.muted ? 1 : 0,
+        p.video_muted ? 1 : 0,
+        p.screen_sharing ? 1 : 0,
+        remoteVideoByPid.has(pid) ? 1 : 0,
+      ].join(":");
+    }).join("|");
+    return [
+      inCall ? 1 : 0,
+      collapsed ? 1 : 0,
+      isMob ? 1 : 0,
+      guestMode ? 1 : 0,
+      canModerate ? 1 : 0,
+      connecting ? 1 : 0,
+      myParticipantId,
+      micOn ? 1 : 0,
+      camOn ? 1 : 0,
+      screenOn ? 1 : 0,
+      remoteScreenStream ? 1 : 0,
+      weakNet ? 1 : 0,
+      migrating ? 1 : 0,
+      reconnecting ? 1 : 0,
+      connectionLost ? 1 : 0,
+      audioBlocked ? 1 : 0,
+      guestError,
+      partsKey,
+    ].join("\n");
+  }
+
+  function resumePausedVideos() {
+    for (const v of videoElCache.values()) {
+      if (v?.srcObject && v.paused) v.play?.().catch?.(() => {});
+    }
+  }
+
+  function renderStageIfChanged() {
+    if (!inCall || !stage) {
+      renderStage();
+      return;
+    }
+    if (stageStructKey() === lastStageKey) {
+      syncSpeakerRings();
+      resumePausedVideos();
+      return;
+    }
+    renderStage();
+  }
+
   function renderStage() {
     if (!inCall) {
+      lastStageKey = "";
       closeHangMenu();
       stage?.remove();
       stage = null;
@@ -1633,6 +1754,7 @@ export function mountMeeting({
       clearVideoCache();
       return;
     }
+    lastStageKey = stageStructKey();
     if (!stage) {
       stage = el("section", "ml-stage");
       stage.setAttribute("aria-label", w.inCall);
@@ -1648,6 +1770,7 @@ export function mountMeeting({
     const activePeople = participants.length ? participants : [{ pid: "me", id: "me", name: myName() || "Me", avatarIdx: 0, audio_muted: !micOn, muted: !micOn }];
 
     if (collapsed) {
+      closeHangMenu();
       const left = el("div", "ml-collapsed-left");
       const face = el("img", "ml-collapsed-face");
       const firstPerson = activePeople[0];
@@ -1657,8 +1780,13 @@ export function mountMeeting({
         pid: firstPerson.pid || firstPerson.id || "",
       }));
       face.alt = firstPerson.name;
-      timerEl = el("span", "ml-timer", elapsed);
-      left.append(timerEl, face, el("span", "ml-collapsed-name", activePeople[0].name));
+      if (connecting) {
+        timerEl = null;
+        left.append(el("span", "ml-status-pill", w.connecting), face, el("span", "ml-collapsed-name", activePeople[0].name));
+      } else {
+        timerEl = el("span", "ml-timer", elapsed);
+        left.append(timerEl, face, el("span", "ml-collapsed-name", activePeople[0].name));
+      }
       if (migrating) left.append(el("span", "ml-status-pill", w.migrating));
       const right = el("div", "ml-collapsed-right");
       const micBtn = el("button", "ml-ctrl" + (micOn ? "" : " is-muted"));
@@ -1687,12 +1815,17 @@ export function mountMeeting({
       down.onclick = () => { collapsed = true; renderStage(); };
       mLeft.append(down);
     }
-    timerEl = el("span", "ml-timer", elapsed);
-    mLeft.append(timerEl);
+    if (connecting) {
+      timerEl = null;
+      mLeft.append(el("span", "ml-status-pill", w.connecting));
+    } else {
+      timerEl = el("span", "ml-timer", elapsed);
+      mLeft.append(timerEl);
+    }
     if (migrating) mLeft.append(el("span", "ml-status-pill", w.migrating));
     if (weakNet) mLeft.append(el("span", "ml-weak-pill", w.weakNet));
     const mRight = el("div", "ml-meta-right");
-    mRight.append(el("span", "ml-count", w.peopleInCall(activePeople.length)));
+    if (!connecting) mRight.append(el("span", "ml-count", w.peopleInCall(activePeople.length)));
     meta.append(mLeft, mRight);
     stage.append(meta);
 
@@ -1795,15 +1928,14 @@ export function mountMeeting({
     }
     if (!guestMode && canModerate) {
       const wrap = el("div", "ml-hang-wrap");
-      const hangBtn = el("button", "ml-ctrl is-danger");
+      const hangBtn = el("button", "ml-ctrl is-danger ml-hang-trigger");
       hangBtn.type = "button";
       hangBtn.setAttribute("aria-label", w.hangup);
       hangBtn.setAttribute("aria-haspopup", "menu");
       hangBtn.setAttribute("aria-expanded", String(!!hangMenu));
       hangBtn.title = w.hangup;
-      hangBtn.append(svgIcon("phoneOff"), el("span", "", w.hangup));
+      hangBtn.append(svgIcon("phoneOff"), el("span", "", w.hangup), svgIcon("chevronUp", "ml-hang-chevron"));
       hangTriggerEl = hangBtn;
-      if (hangMenu) positionHangMenu(hangBtn);
       hangBtn.onclick = ev => {
         ev?.stopPropagation?.();
         if (hangMenu) {
@@ -1837,16 +1969,28 @@ export function mountMeeting({
             closeHangMenu();
           }
         };
+        const onReposition = () => {
+          if (hangMenu && hangTriggerEl) positionHangMenu(hangTriggerEl);
+        };
         document.addEventListener("pointerdown", onDoc, true);
         document.addEventListener("keydown", onKey, true);
+        if (typeof window !== "undefined" && window.addEventListener) {
+          window.addEventListener("resize", onReposition);
+          window.addEventListener("scroll", onReposition, true);
+        }
         hangOutsideOff = () => {
           document.removeEventListener("pointerdown", onDoc, true);
           document.removeEventListener("keydown", onKey, true);
+          if (typeof window !== "undefined" && window.removeEventListener) {
+            window.removeEventListener("resize", onReposition);
+            window.removeEventListener("scroll", onReposition, true);
+          }
         };
       };
       wrap.append(hangBtn);
       controls.append(wrap);
     } else {
+      closeHangMenu();
       addCtrl(w.hangup, "phoneOff", "is-danger", () => leaveCall(false));
     }
     main.append(controls);
@@ -1857,6 +2001,7 @@ export function mountMeeting({
       const v = videoElCache.get(key);
       if (v?.srcObject && v.paused) v.play?.().catch?.(() => {});
     }
+    if (hangMenu && hangTriggerEl) positionHangMenu(hangTriggerEl);
   }
 
   function hasLiveLocalAudioTrack() {
@@ -1883,6 +2028,7 @@ export function mountMeeting({
       initialMicOn: micOn,
       onConnected: (info = {}) => {
         if (gen !== sessionGen) return;
+        connecting = false;
         const remoteCount = info?.remoteParticipantsCount;
         const aloneInRoom = typeof remoteCount === "number" && Number.isFinite(remoteCount) && remoteCount === 0;
         if (allowSendStarted && !startedSent && !guestMode && roomId && callId && (!startedCallIds.has(callId) || aloneInRoom)) {
@@ -1918,8 +2064,20 @@ export function mountMeeting({
       },
       onRemoteSlots: ({ videoByPid, screenStream: nextScreen }) => {
         if (gen !== sessionGen) return;
-        remoteVideoByPid = videoByPid instanceof Map ? new Map(videoByPid) : new Map();
-        remoteScreenStream = nextScreen || null;
+        const nextMap = videoByPid instanceof Map ? videoByPid : new Map();
+        const nextScr = nextScreen || null;
+        let changed = nextScr !== remoteScreenStream || nextMap.size !== remoteVideoByPid.size;
+        if (!changed) {
+          for (const [k, v] of nextMap) {
+            if (remoteVideoByPid.get(k) !== v) { changed = true; break; }
+          }
+        }
+        if (!changed) {
+          resumePausedVideos();
+          return;
+        }
+        remoteVideoByPid = new Map(nextMap);
+        remoteScreenStream = nextScr;
         renderStage();
       },
       onSpeakers: nextSet => {
@@ -1933,6 +2091,7 @@ export function mountMeeting({
         migrating = !!st.migrating;
         reconnecting = !!st.reconnecting;
         if (st.reconnectFailed) {
+          connecting = false;
           connectionLost = true;
           reconnecting = false;
           stopRemoteAudio();
@@ -1940,6 +2099,7 @@ export function mountMeeting({
           remoteScreenStream = null;
           clearVideoCache();
         } else if (st.connected && !reconnecting) {
+          connecting = false;
           connectionLost = false;
         }
         if (typeof st.screenOn === "boolean") {
@@ -1954,7 +2114,7 @@ export function mountMeeting({
         }
         if (Array.isArray(st.participants)) participants = st.participants;
         speakers = new Set(st.speakers || []);
-        renderStage();
+        renderStageIfChanged();
       },
       onEnded: () => {
         if (gen === sessionGen) leaveCall(false);
@@ -2007,16 +2167,45 @@ export function mountMeeting({
     stopMediaAndTimer();
     activeRoomId = roomId;
     guestMode = false;
+    canModerate = false;
     guestError = "";
+    connecting = true;
     reconnecting = false;
     connectionLost = false;
     startedSent = false;
+    myParticipantId = "";
+    callId = "";
+    callStartMs = Date.now();
+    camOn = false;
+    screenOn = false;
+    camToggleSeq++;
+    screenToggleSeq++;
+    collapsed = false;
+    participants = [];
+    speakers = new Set();
+    setInCall(true);
+    client = wireClientCallbacks(myGen, roomId, true);
+    renderStage();
+
+    // Start mic capture in parallel with any pending /meeting/end and POST /meeting/join.
+    startLocalAudio(myGen, false);
+
     try {
+      const pendingEnd = pendingEndPromises.get(roomId);
+      if (pendingEnd) {
+        try { await pendingEnd; } catch {}
+        if (myGen !== sessionGen) return;
+      }
       const res = await meetingRequest(roomId, "join", JSON.stringify({
         display_name: myName() || "Member",
       }));
       if (myGen !== sessionGen) return;
       if (!res?.ok) {
+        sessionGen++;
+        connecting = false;
+        setInCall(false);
+        stopMediaAndTimer();
+        renderStage();
         showNotice(w.callFailed);
         return;
       }
@@ -2032,22 +2221,16 @@ export function mountMeeting({
       canModerate = typeof session?.can_moderate === "boolean"
         ? session.can_moderate
         : fallbackCanModerate;
-      camOn = false;
-      screenOn = false;
-      camToggleSeq++;
-      screenToggleSeq++;
-      collapsed = false;
       roomMeetings.set(roomId, { call_id: callId, started_at_ms: callStartMs });
-      setInCall(true);
-
-      client = wireClientCallbacks(myGen, roomId, true);
+      connecting = false;
       renderStage();
       timerHandle = setInterval(updateTimerOnly, 1000);
-      await startLocalAudio(myGen, false);
       if (myGen !== sessionGen) return;
       await client.connect(session);
     } catch {
       if (myGen !== sessionGen) return;
+      sessionGen++;
+      connecting = false;
       setInCall(false);
       stopMediaAndTimer();
       renderStage();
@@ -2062,30 +2245,41 @@ export function mountMeeting({
     guestMode = true;
     canModerate = false;
     guestError = "";
+    connecting = true;
     reconnecting = false;
     connectionLost = false;
     activeRoomId = "";
     startedSent = false;
+    myParticipantId = "";
+    callId = "";
+    callStartMs = Date.now();
+    camOn = false;
+    screenOn = false;
+    camToggleSeq++;
+    screenToggleSeq++;
+    collapsed = false;
+    participants = [];
+    speakers = new Set();
+    setInCall(true);
+    client = wireClientCallbacks(myGen, "", false);
+    renderStage();
+    startLocalAudio(myGen, false);
     try {
       const session = await redeemMeetingHandoff(token);
       if (myGen !== sessionGen) return;
       myParticipantId = String(session.participant_id || "");
       callId = session.call_id || `call-${Date.now()}`;
       callStartMs = Date.now();
-      camOn = false;
-      screenOn = false;
-      camToggleSeq++;
-      screenToggleSeq++;
-      collapsed = false;
-      setInCall(true);
-      client = wireClientCallbacks(myGen, "", false);
+      connecting = false;
       renderStage();
       timerHandle = setInterval(updateTimerOnly, 1000);
-      await startLocalAudio(myGen, false);
       if (myGen !== sessionGen) return;
       await client.connect(session);
     } catch {
       if (myGen !== sessionGen) return;
+      sessionGen++;
+      stopMediaAndTimer();
+      connecting = false;
       callStartMs = Date.now();
       guestError = w.guestExpired;
       setInCall(true);
@@ -2099,27 +2293,9 @@ export function mountMeeting({
     const dur = Math.max(0, Math.floor((Date.now() - callStartMs) / 1000));
     const wasGuest = guestMode;
     const wasModerator = canModerate;
+    const shouldEndForAll = !!(endForAll && !wasGuest && wasModerator && rid && cid);
 
-    if (endForAll && !wasGuest && wasModerator && rid && cid) {
-      try {
-        const res = await meetingRequest(rid, "end", JSON.stringify({ call_id: cid }));
-        if (!res?.ok) {
-          showNotice(w.endFailed);
-          return false;
-        }
-        roomMeetings.delete(rid);
-        const endedBody = buildMeetingLifecycleBody({
-          kind: "ended",
-          callId: cid,
-          durationSec: dur,
-        });
-        sendMeetingEvent(rid, makeClientTag(), endedBody);
-      } catch {
-        showNotice(w.endFailed);
-        return false;
-      }
-    }
-
+    // Tear down local media, SFU connection, and UI immediately (< 16ms perceived hangup).
     sessionGen++;
     camToggleSeq++;
     screenToggleSeq++;
@@ -2130,13 +2306,52 @@ export function mountMeeting({
     canModerate = false;
     guestMode = false;
     guestError = "";
+    connecting = false;
     reconnecting = false;
     connectionLost = false;
     camOn = false;
     screenOn = false;
     collapsed = false;
+    participants = [];
+    speakers = new Set();
+    if (shouldEndForAll) roomMeetings.delete(rid);
     setInCall(false);
     renderStage();
+
+    if (shouldEndForAll) {
+      const myClearGen = clearGen;
+      const prevEnd = pendingEndPromises.get(rid);
+      const endPromise = (async () => {
+        if (prevEnd) {
+          try { await prevEnd; } catch {}
+        }
+        try {
+          const res = await meetingRequest(rid, "end", JSON.stringify({ call_id: cid }));
+          if (!res?.ok) {
+            if (myClearGen === clearGen) showNotice(w.endFailed);
+            return false;
+          }
+          if (myClearGen === clearGen) {
+            const endedBody = buildMeetingLifecycleBody({
+              kind: "ended",
+              callId: cid,
+              durationSec: dur,
+            });
+            sendMeetingEvent(rid, makeClientTag(), endedBody);
+          }
+          return true;
+        } catch {
+          if (myClearGen === clearGen) showNotice(w.endFailed);
+          return false;
+        }
+      })();
+      pendingEndPromises.set(rid, endPromise);
+      endPromise.finally(() => {
+        if (pendingEndPromises.get(rid) === endPromise) {
+          pendingEndPromises.delete(rid);
+        }
+      });
+    }
     return true;
   }
 
@@ -2188,6 +2403,7 @@ export function mountMeeting({
       else roomMeetings.delete(channelId);
     },
     clearMeetings() {
+      clearGen++;
       closePopover();
       roomMeetings.clear();
       startedCallIds.clear();
@@ -2210,6 +2426,6 @@ export function mountMeeting({
     redeemAndJoin,
     joinRoomCall: roomId => beginCall(roomId),
     leaveCall,
-    getState: () => ({ inCall, collapsed, micOn, camOn, screenOn, activeRoomId, callId }),
+    getState: () => ({ inCall, collapsed, connecting, micOn, camOn, screenOn, activeRoomId, callId }),
   };
 }
