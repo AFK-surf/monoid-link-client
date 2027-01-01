@@ -1026,7 +1026,7 @@ test("the same words sent from another device or twice from here only end with t
     assert.deepEqual(await rowsIn(read), ["1", "2", "pending", "pending"], "nobody said which one it is");
     assert.equal(await buttons(), 4);
     assert.match(await leave(), /^2 条消息/);
-    await tap(".choices button:last-child");
+    await tap(".choices button:first-child");
     await tap("#rooms button");
     await tap(".msg-center .msg-row:last-child .msg-actions button:last-child");
     assert.deepEqual(await commands("SendAgain"), [["old", second]]);

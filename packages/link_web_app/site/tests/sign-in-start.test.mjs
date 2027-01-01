@@ -468,7 +468,7 @@ test("a new draft while loading sign-in is protected before reloading", { timeou
   assert.equal(await read('document.querySelector("#dialog-body p")?.innerText'),
     "Refreshing discards unsent messages and unsaved changes.");
   assert.equal(await read("document.activeElement.innerText"), "Cancel");
-  await tap("#dialog-body .choices button:last-child");
+  await tap("#dialog-body .choices button:first-child");
   assert.equal(await read('document.querySelector("#ime").value'), "not sent");
   assert.deepEqual(await read("record.order"), ["bind"]);
   assert(!requests.some(([p]) => p === "/pair"));

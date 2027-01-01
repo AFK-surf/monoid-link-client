@@ -1674,10 +1674,11 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         body.replaceChildren(element("p", w.refreshDraft));
         const cancel = button(w.cancel, now.back || dismiss);
         const choices = element("div", "", "choices");
-        choices.append(answer(w.refresh, refresh, "danger", cancel), cancel);
+        choices.append(cancel, answer(w.refresh, refresh, "danger", cancel));
         body.append(choices);
+        dialog.className = "confirm";
         clicks.shown();
-        cancel.focus();
+        quietFocus(cancel);
       } else body.replaceChildren(button(w.refresh, refresh, "primary"));
       return;
     }
@@ -1817,6 +1818,14 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     }, cls);
   }
 
+  function quietFocus(el) {
+    dialog.classList.add("quiet-focus");
+    el.focus();
+    const wake = () => dialog.classList.remove("quiet-focus");
+    el.addEventListener("keydown", wake, { once: true });
+    el.addEventListener("blur", wake, { once: true });
+  }
+
   function confirm(title, name, detail, yes, action) {
     const value = item => typeof item === "function" ? item() : item;
     const who = value(name), warning = value(detail);
@@ -1828,11 +1837,12 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     };
     const choices = element("div", "", "choices");
     const cancel = button(w.cancel, dismiss);
-    choices.append(answer(yes, () => { if (current()) action(); }, "danger", cancel), cancel);
-    panel(title, element("strong", who), element("p", warning), choices);
-    if (name) dialog.className = "confirm";
+    choices.append(cancel, answer(yes, () => { if (current()) action(); }, "danger", cancel));
+    const items = who ? [element("strong", who), element("p", warning), choices] : [element("p", warning), choices];
+    panel(title, ...items);
+    dialog.className = "confirm";
     state.updateOptions = current;
-    cancel.focus();
+    quietFocus(cancel);
   }
 
   // Reuse the header's Invar chevron and the icon next to the AI invitation.
@@ -2959,9 +2969,9 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       if (e.target !== node || (node === list && !modalList())) return;
       const rect = node.getBoundingClientRect();
       if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
-        if ((node.className === "confirm" || node.className === "unlink") && clicks.repeated(e)) {
+        if ((node.classList.contains("confirm") || node.classList.contains("unlink")) && clicks.repeated(e)) {
           // A real pointer press moves focus off Cancel before click.
-          return body.querySelector(".choices").lastElementChild.focus();
+          return body.querySelector(".choices button:not(.danger)")?.focus();
         }
         if (node === dialog) dismiss();
         else select(state.current);

@@ -376,7 +376,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
       retry_force: false, can_force: false };
     await event(lastCopy);
     assert.match(await detail(), /找不回来/);
-    assert.deepEqual(await read('[...document.querySelectorAll(".choices button")].map(b => b.innerText)'), ["清除", "取消"]);
+    assert.deepEqual(await read('[...document.querySelectorAll(".choices button")].map(b => b.innerText)'), ["取消", "清除"]);
     assert.equal(await read("document.activeElement.textContent"), "取消");
     assert.deepEqual(await commands("ClearLocalChats"), [[false, true]]);
     await emit("KeptElsewhere", true);
@@ -386,7 +386,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     await run(`pressAndClick(document.querySelector(".choices .danger"), again)`);
     assert.deepEqual(await commands("ClearLocalChats"), [[false, true]]);
     assert.equal(await read("document.activeElement.textContent"), "取消");
-    await key("Tab", 9, 8);
+    await key("Tab", 9);
     assert.equal(await read("document.activeElement.textContent"), "清除");
     await enter();
     assert.deepEqual(await commands("ClearLocalChats"), [[false, true], [false, false]]);
