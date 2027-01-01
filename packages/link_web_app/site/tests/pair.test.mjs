@@ -423,10 +423,10 @@ test("a missing pairing core protects a draft in a different chat", async t => {
   await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); })`);
   await read('say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
   await frame();
+  await tap("#rooms button");
   await tap("#ime");
   await type("A draft for Maya");
   await read('document.getElementById("ime").setSelectionRange(2, 8, "backward")');
-  await tap("#history");
   await tap("#list-new");
   const editor = () => read("document.getElementById('ime').value");
   assert.equal(await editor(), "");
@@ -438,7 +438,6 @@ test("a missing pairing core protects a draft in a different chat", async t => {
   await tap("#dialog-body button");
   assert.equal(await read("sheet.open"), false);
   assert.equal(await editor(), "");
-  await tap("#history");
   await tap("#rooms button");
   assert.deepEqual(await read(`((e) => [e.value, e.selectionStart, e.selectionEnd, e.selectionDirection])(
     document.getElementById("ime"))`), ["A draft for Maya", 2, 8, "backward"]);
@@ -450,6 +449,8 @@ test("a missing pairing core cannot replace the page while an outgoing message i
   await open(1280);
   await read(`(${chatPage})(false, {}, async () => { throw new Response(null, {status: 404}); })`);
   await read('say("Pair", "Off"); addChat("a"); say("GoOnWith", "a"); chat.ready()');
+  await frame();
+  await tap("#rooms button");
   await tap("#ime");
   await type("A message in flight");
   await tap("#send");
@@ -547,7 +548,7 @@ test("touch opens the profile without starting to edit the name", async t => {
     assert.equal(await read("document.activeElement.id"), "dialog-title");
     await key("Escape", 27);
     await read('addChat("home"); say("GoOnWith", "home")');
-    await touch("#history");
+    if (width < 768) await touch("#history");
     await touch("#profile");
     assert.equal(await read("document.activeElement.id"), "dialog-title");
     assert(await read("sheet.scrollWidth <= sheet.clientWidth && sheet.getBoundingClientRect().bottom <= innerHeight + 1"));
@@ -636,7 +637,6 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   await run('say("HydrateProfile", "", "Lin"); addChat("home"); say("GoOnWith","home")');
   assert.equal(await read('sent.filter(c => c.t === "ChatUp").at(-1).a[0]'), "home");
   assert(await read('!document.getElementById("pair-start")'));
-  await tap("#history");
   assert.deepEqual(await read('[...document.querySelectorAll("#profile > :is(span, bdi)")].map(n => n.innerText)'), ["我", "Lin"]);
   await tap("#profile");
   assert.deepEqual(await read('[document.activeElement.value, document.activeElement.selectionStart, document.activeElement.selectionEnd]'),
@@ -655,9 +655,8 @@ test("chat controls and device pairing events share one modal", { timeout: 30000
   assert.equal(await read('document.getElementById("chat-note").innerText'), "手机上也有了");
   await run("delays.shift()()");
   assert(!await active(), "short transfers never reopen the sheet");
-  assert(!await read('document.getElementById("chat-list").open'), "both devices return to chat");
+  assert(await read('document.getElementById("chat-list").open && !document.getElementById("chat-list").matches(":modal")'), "desktop sidebar stays docked open");
 
-  await tap("#history");
   await tap("#profile");
   await key("Escape", 27);
   await frame();

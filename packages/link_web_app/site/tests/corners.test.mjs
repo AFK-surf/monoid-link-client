@@ -6,7 +6,7 @@ import { chat, myAI, theirAI } from "./chat-harness.mjs";
 import { uiBrowser, waitFor, wrongCorners } from "./chrome.mjs";
 
 for (const width of [1280, 390]) test("every corner is smooth at " + width, { timeout: 60000 }, async t => {
-  const { cdp, mount, resume, run, read, emit, event, tap, type, frame, visible } = await chat(t);
+  const { cdp, mount, resume, run, read, emit, event, tap, type, frame, visible, openHistory } = await chat(t);
   const check = async where => assert.deepEqual(await read(`(${wrongCorners})()`), [], where);
   const start = async options => {
     await mount({ width, home: true, ...options });
@@ -53,7 +53,7 @@ for (const width of [1280, 390]) test("every corner is smooth at " + width, { ti
 
   await event({ t: "Devices", a: [["here", "there"].map(id => ({
     id, name: id, this: id === "here", kind: "Phone", state: "In", added_at_ms: "500" }))] });
-  await tap("#history");
+  await openHistory();
   await check("the list");
   await tap("#profile");
   await check("my name");

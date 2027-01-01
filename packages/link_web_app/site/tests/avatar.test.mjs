@@ -10,7 +10,7 @@ const source = selector => 'document.querySelector("' + selector + ' img.face").
 const selected = source(".avatar-grid button[aria-pressed=true]");
 
 test("a preset changes my home, preview and message avatars immediately and survives a new page", async t => {
-  const { mount, run, resume, emit, tap, read, type, enter, frame, commands, visible } = await chat(t);
+  const { mount, run, resume, emit, tap, read, type, enter, frame, commands, visible, openHistory } = await chat(t);
   await mount({ home: true, assets: { app: "/app" } });
   await run("chat.empty(); chat.ready()");
   assert.equal(await read(saved), null);
@@ -70,7 +70,7 @@ test("a preset changes my home, preview and message avatars immediately and surv
   await tap("#app-me");
   assert.equal(await read(selected), choices[8]);
   await tap("#dialog-close");
-  await tap("#history");
+  await openHistory();
   assert.equal(await read(source("#rooms .room-avatar")), choices[avatarFor("peer")]);
   assert.equal(await read('document.querySelector("#rooms .face").getBoundingClientRect().width'), 32);
 });
@@ -144,7 +144,7 @@ test("all five languages keep twelve named targets in two rows on desktop and ph
 });
 
 test("either step can finish first without leaving an empty line or a stale online dot", async t => {
-  const { mount, resume, emit, tap, visible, read } = await chat(t);
+  const { mount, resume, emit, tap, visible, read, openHistory } = await chat(t);
   for (const aiFirst of [false, true]) {
     await mount({ width: aiFirst ? 390 : 1280 });
     await resume(channel("old"));
@@ -167,7 +167,7 @@ test("either step can finish first without leaving an empty line or a stale onli
     assert.equal(await read('getComputedStyle(document.querySelector("#peer-avatar"), "::after").width'), "8px");
     await emit("ChatHere", "old", [], []);
     assert(!await visible("#peer-avatar.present"));
-    await tap("#history");
+    await openHistory();
     assert.equal(await read(source("#rooms .room-avatar")), await read(source("#peer-avatar")));
   }
 });

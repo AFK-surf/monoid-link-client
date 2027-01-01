@@ -75,11 +75,25 @@ export async function chat(t) {
     })()`);
   }
 
-  function resume(room = channel("old", "peer")) {
-    return frame(receive(
+  async function openHistory(touch = false) {
+    if (!await visible("#chat-list")) await tap("#history", null, 8, touch);
+  }
+  async function resume(room = channel("old", "peer")) {
+    await frame(receive(
       { t: "HydrateChannel", a: [room] },
       { t: "GoOnWith", a: [room.channel_id] },
-    ) + "chat.ready()");
+    ) + `{
+      chat.ready();
+      const ime = document.getElementById("ime");
+      if (!ime.value && !document.querySelector("#messages .msg-bubble") && !document.getElementById("chat-dialog").open && !document.getElementById("removed-here")) {
+        const focused = document.activeElement === ime;
+        if (!document.getElementById("chat-list").open) document.getElementById("history").click();
+        const label = ${JSON.stringify(room.peer_display_name || "")};
+        const btn = (label && document.querySelector('#rooms button[aria-label=' + JSON.stringify(label) + ']')) || document.querySelector("#rooms button");
+        btn?.click();
+        if (focused) ime.focus({ preventScroll: true });
+      }
+    }`);
   }
   function made(id, request) {
     return event(
@@ -123,7 +137,7 @@ export async function chat(t) {
 
   async function newDraft(touch = false) {
     assert(!await visible("#new-chat"));
-    await tap("#history", null, 8, touch);
+    await openHistory(touch);
     const [name, description] = await speech("#list-new");
     assert(name && !description);
     assert.equal(name, await read('document.getElementById("list-new").innerText'));
@@ -138,7 +152,7 @@ export async function chat(t) {
   }
 
   return {
-    localAI, open, back, read, frame, tap, key, type, cdp, enter, network, commands, visible, run, event, emit, newDraft,
+    localAI, open, back, read, frame, tap, key, type, cdp, enter, network, commands, visible, run, event, emit, newDraft, openHistory,
     say, mount, resume, made, known, deliverFirst, speech, firstMessage,
   };
 }

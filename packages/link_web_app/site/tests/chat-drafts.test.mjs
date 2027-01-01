@@ -7,7 +7,7 @@ import { myAI, theirAI, channel, chat } from "./chat-harness.mjs";
 
 test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
   const { open, back, read, frame, tap, key, type, cdp, enter, commands, visible, run,
-    event, emit, mount, resume, made, known, localAI, deliverFirst, firstMessage, speech, newDraft } = await chat(t);
+    event, emit, mount, resume, made, known, localAI, deliverFirst, firstMessage, speech, newDraft, openHistory } = await chat(t);
 
   await t.test("a first join confirmed after startup resumes only on an empty page", async () => {
     for (const width of [390, 1280]) {
@@ -62,12 +62,12 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     await type("draft");
     await resume();
     assert.deepEqual(await commands("StartChatLinkOnly"), []);
-    await tap("#history");
+    await openHistory();
     await tap("#rooms button");
     assert.equal(await read("editor.value"), "");
     await newDraft();
     assert.equal(await read("editor.value"), "draft");
-    assert(await visible("#history"));
+    assert(await visible("#chat-list"));
     assert(!await visible("#new-chat"));
     await tap("#invite");
     const [[task, request]] = await commands("StartChatLinkOnly");
@@ -95,7 +95,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       await type("old draft");
       await newDraft(true);
       assert.equal(await read("editor.value"), "");
-      await tap("#history", null, 8, true);
+      await openHistory(true);
       await tap("#rooms button", null, 8, true);
       assert.equal(await read("editor.value"), "old draft");
       assert.deepEqual(await commands("SendMessage"), []);
@@ -499,6 +499,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     await emit("HydrateChannel", channel("old"));
     await emit("GoOnWith", "old");
     await run("gives = () => {}; chat.ready()");
+    await tap("#rooms button");
     await localAI();
     await newDraft();
     assert(!await visible("#new-chat"));
@@ -520,7 +521,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     await back();
     assert(await visible("#chat-list"));
     assert.equal(await read("document.getElementById('list-title').innerText"), "聊天记录");
-    assert.deepEqual(await commands("ChatUp"), [["old"], [""]]);
+    assert.deepEqual((await commands("ChatUp")).slice(-2), [["old"], [""]]);
     await tap("#rooms button");
     assert.equal(await read("editor.value"), "draft");
     assert.deepEqual(await read("history.state"), { mlChat: 1 });
@@ -557,7 +558,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert.deepEqual(await commands("LinkFor"), [["old"]]);
       assert.deepEqual(await read("copied"), ["link"]);
       assert.deepEqual(await speech("#invite"), ["已复制", "已复制，发给对方"]);
-      assert.deepEqual((await rect()).slice(0, 5), initial.slice(0, 5));
+      assert.deepEqual((await rect()).slice(0, 5), [initial[0] + (width >= 768 ? 140 : 0), ...initial.slice(1, 5)]);
       const more = await read('document.querySelector("#more").getBoundingClientRect().x');
       await localAI("#copy-ai", width === 390);
       await known("old");
@@ -569,7 +570,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       assert.deepEqual(await commands("LinkFor"), [["old"], ["old"]]);
       assert.deepEqual(await read("copied"), ["link", "instructions", "instructions", "new link"]);
       assert.equal(await read('document.querySelector("#more").getBoundingClientRect().x'), more);
-      assert.deepEqual((await rect()).slice(0, 5), initial.slice(0, 5));
+      assert.deepEqual((await rect()).slice(0, 5), [initial[0] + (width >= 768 ? 140 : 0), ...initial.slice(1, 5)]);
     });
   }
 
@@ -607,7 +608,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
 });
 
 test("writing while joining", { timeout: 60000 }, async t => {
-  const { newDraft, mount, resume, run, read, emit, type, enter, key, tap, back, cdp, frame, network, commands, visible } = await chat(t);
+  const { newDraft, openHistory, mount, resume, run, read, emit, type, enter, key, tap, back, cdp, frame, network, commands, visible } = await chat(t);
   const reply = (request, t, ...a) => emit("LinkPreview", request, { t, a });
   const attempt = async () => (await commands("EnterByLink")).at(-1)[0];
   const open = async (id = "new") => {
@@ -743,7 +744,7 @@ test("writing while joining", { timeout: 60000 }, async t => {
     assert.deepEqual(await editor(), [true, true, restored, restored.length]);
     await enter();
     assert.deepEqual(await messages(), [["new", restored.trim()]]);
-    await tap("#history");
+    await openHistory();
     await tap("#rooms button:not([aria-current])");
     assert.equal(await read("editor.value"), "old draft");
   });
@@ -868,7 +869,7 @@ test("writing while joining", { timeout: 60000 }, async t => {
     await enter();
     assert.equal(await read("editor.value"), "queued\ntail");
     await tap("#notice button");
-    await tap("#history");
+    await openHistory();
     await tap("#rooms button:not([aria-current])");
     assert.equal(await read("editor.value"), "private");
   });
@@ -883,7 +884,7 @@ test("writing while joining", { timeout: 60000 }, async t => {
     await type("new draft");
     await reply(await attempt(), "SelectChannel", "old");
     await newDraft();
-    await tap("#history");
+    await openHistory();
     await tap("#rooms button");
     assert.equal(await read("editor.value"), "new draft");
     await enter();
@@ -912,7 +913,8 @@ test("native chat: AI activity and permissions", { timeout: 60000 }, async t => 
   await t.test("the person's name stays centered when the first AI arrives and leaves", async () => {
     const center = () => read(`(() => {
       const r = document.querySelector("#chat-title").getBoundingClientRect();
-      return r.left + r.width / 2 - innerWidth / 2;
+      const b = document.querySelector("#chat-bar").getBoundingClientRect();
+      return r.left + r.width / 2 - (b.left + b.width / 2);
     })()`);
     for (const width of [320, 390, 1280]) {
       await mount({ width });
