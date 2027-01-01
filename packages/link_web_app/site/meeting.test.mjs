@@ -3921,3 +3921,303 @@ test("R2 P2-1: toggling camera/share before join resolves preserves tracks, late
     }
   }
 });
+
+test("R3 P1-1: camera off -> reconnect welcome -> camera on rebinds reused live track to new PC camSender", async () => {
+  const h = createMeetingDomHarness();
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  let retryFn = null;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 1000 || ms === 2000) { retryFn = fn; return { fake: true }; }
+    return origSetTimeout(fn, ms, ...args);
+  };
+  globalThis.clearTimeout = t => { if (t?.fake) return; origClearTimeout(t); };
+
+  try {
+    const camTrack = makeFakeTrack("video");
+    const audioTrack = makeFakeTrack("audio");
+    const client = createMeetingClient({
+      WebSocketImpl: globalThis.WebSocket,
+      RTCPeerConnectionImpl: globalThis.RTCPeerConnection,
+      fetchImpl: async () => ({ ok: true, status: 200 }),
+    });
+    await client.connect({
+      call_id: "c-r3-p11",
+      ticket: "tok-1",
+      exp_utc_s: Math.floor(Date.now() / 1000) + 600,
+      candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+    });
+    await client.setLocalStream(new globalThis.MediaStream([audioTrack, camTrack]));
+
+    const ws0 = h.sockets[0];
+    ws0.onopen();
+    ws0.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+    await new Promise(r => origSetTimeout(r, 15));
+
+    // Mute mic, turn camera on, then turn camera off (track stays live with enabled=false).
+    client.setMic(false);
+    await client.setCamera(true);
+    assert.equal(client.getState().camOn, true);
+    assert.equal(h.pcs[0].transceivers[2].sender.track, camTrack);
+
+    await client.setCamera(false);
+    assert.equal(client.getState().camOn, false);
+    assert.equal(camTrack.readyState, "live");
+    assert.equal(camTrack.enabled, false);
+
+    // Disconnect and reconnect -> welcome builds a new PC whose cam transceiver starts with "video" / track=null.
+    ws0.onclose();
+    retryFn();
+    const ws1 = h.sockets[1];
+    ws1.onopen();
+    ws1.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+    await new Promise(r => origSetTimeout(r, 15));
+
+    assert.equal(h.pcs.length, 2);
+    assert.equal(h.pcs[1].transceivers[2].kindOrTrack, "video");
+    assert.equal(h.pcs[1].transceivers[2].sender.track, null);
+
+    // Re-enable camera -> MUST rebind reused live camTrack onto new PC's transceivers[2].sender!
+    await client.setCamera(true);
+    assert.equal(client.getState().camOn, true);
+    assert.equal(h.pcs[1].transceivers[2].sender.track, camTrack, "new PC camSender must receive reused live camTrack");
+    assert.equal(camTrack.enabled, true, "reused camTrack must be enabled");
+    const lastMedia = ws1.sent.filter(m => m.type === "media_state").at(-1);
+    assert.equal(lastMedia.video_muted, false, "media_state must report video_muted=false");
+    assert.equal(lastMedia.audio_muted, true, "audio_muted state must stay consistent");
+
+    client.disconnect(false);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    h.restore();
+  }
+});
+
+test("R3 P2-1: welcome arriving while setCamera(true) getUserMedia is pending preserves camOn and binds track when approved; post-hangup late track still stops", async () => {
+  // (a) Pending getUserMedia -> welcome builds offer -> resolveCam succeeds -> camOn=true, sender bound, video_muted=false.
+  {
+    const h = createMeetingDomHarness();
+    let resolveCam = null;
+    const camTrack = makeFakeTrack("video");
+    const client = createMeetingClient({
+      WebSocketImpl: globalThis.WebSocket,
+      RTCPeerConnectionImpl: globalThis.RTCPeerConnection,
+      fetchImpl: async () => ({ ok: true, status: 200 }),
+    });
+    try {
+      await client.connect({
+        call_id: "c-r3-p21",
+        ticket: "tok-1",
+        exp_utc_s: Math.floor(Date.now() / 1000) + 600,
+        candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+      });
+      const ws = h.sockets[0];
+      ws.onopen();
+
+      const camP = client.setCamera(true, () => new Promise(resolve => { resolveCam = resolve; }));
+      assert.equal(client.getState().camOn, true);
+
+      // Welcome arrives before getUserMedia resolves!
+      ws.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+      await new Promise(r => setTimeout(r, 15));
+      assert.equal(client.getState().camOn, true, "buildOfferAndSend must not clear camOn while getUserMedia is pending");
+      const midMedia = ws.sent.filter(m => m.type === "media_state").at(-1);
+      assert.equal(midMedia.video_muted, true, "media_state must not report video_muted=false before camera track exists");
+
+      // Now camera permission resolves.
+      resolveCam(new globalThis.MediaStream([camTrack]));
+      await camP;
+
+      assert.equal(camTrack.readyState, "live", "approved camera track must stay live");
+      assert.equal(camTrack.enabled, true);
+      assert.equal(client.getState().camOn, true);
+      assert.equal(h.pcs[0].transceivers[2].sender.track, camTrack, "camSender must bind newly approved track");
+      const lastMedia = ws.sent.filter(m => m.type === "media_state").at(-1);
+      assert.equal(lastMedia.video_muted, false, "media_state must report video_muted=false after track binds");
+    } finally {
+      client.disconnect(false);
+      h.restore();
+    }
+  }
+
+  // (b) Disconnect while getUserMedia is pending -> late track stops immediately.
+  {
+    const h = createMeetingDomHarness();
+    let resolveLate = null;
+    const lateTrack = makeFakeTrack("video");
+    const client = createMeetingClient({
+      WebSocketImpl: globalThis.WebSocket,
+      RTCPeerConnectionImpl: globalThis.RTCPeerConnection,
+      fetchImpl: async () => ({ ok: true, status: 200 }),
+    });
+    try {
+      await client.connect({
+        call_id: "c-r3-p21-late",
+        ticket: "tok-1",
+        exp_utc_s: Math.floor(Date.now() / 1000) + 600,
+        candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+      });
+      const ws = h.sockets[0];
+      ws.onopen();
+      const camP = client.setCamera(true, () => new Promise(resolve => { resolveLate = resolve; }));
+      ws.onmessage({ data: JSON.stringify({ type: "welcome", participants: [] }) });
+      await new Promise(r => setTimeout(r, 15));
+
+      client.disconnect(false);
+      resolveLate(new globalThis.MediaStream([lateTrack]));
+      await camP;
+
+      assert.equal(lateTrack.readyState, "ended", "late post-disconnect camera track must be stopped immediately");
+      assert.equal(client.getState().camOn, false);
+    } finally {
+      client.disconnect(false);
+      h.restore();
+    }
+  }
+});
+
+test("R3 P2-2: replaceTrack rejections on camera and screen share stop unadopted tracks, revert UI/state, and never report unmuted/sharing", async () => {
+  // (a) Camera replaceTrack reject (both newly acquired track and reused live track).
+  {
+    const h = createMeetingDomHarness();
+    const newCamTrack = makeFakeTrack("video");
+    const audioTrack = makeFakeTrack("audio");
+    const rejectErr = new Error("cam replaceTrack failed");
+    let failCamReplace = true;
+    let ui = null;
+    try {
+      const OrigPC = globalThis.RTCPeerConnection;
+      globalThis.RTCPeerConnection = class RejectCamPC extends OrigPC {
+        addTransceiver(k, o) {
+          const t = super.addTransceiver(k, o);
+          if (t.mid === "2") {
+            const origReplace = t.sender.replaceTrack.bind(t.sender);
+            t.sender.replaceTrack = async tr => {
+              if (failCamReplace && tr) throw rejectErr;
+              return origReplace(tr);
+            };
+          }
+          return t;
+        }
+      };
+      Object.defineProperty(globalThis.navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: async opts => opts?.video
+            ? new globalThis.MediaStream([newCamTrack])
+            : new globalThis.MediaStream([audioTrack]),
+          getDisplayMedia: async () => new globalThis.MediaStream([]),
+        },
+      });
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => ({ id: "ch-r3-p22-cam", writable: true, madeByMe: true }),
+        myName: () => "Lin",
+        meetingRequest: async (_cid, op) => ({
+          ok: true,
+          status: 200,
+          body: op === "join" ? JSON.stringify({
+            call_id: "call-p22-cam",
+            ticket: "tok-p22-cam",
+            exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+            participant_id: "p-lin",
+            started_at_ms: Date.now(),
+            candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+          }) : "{}",
+        }),
+      });
+
+      await ui.joinRoomCall("ch-r3-p22-cam");
+      const ws = h.sockets[0];
+      ws.onopen();
+      ws.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+      await new Promise(r => setTimeout(r, 15));
+      const beforeCount = ws.sent.length;
+
+      const camBtn = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+      await camBtn.onclick();
+
+      assert.equal(newCamTrack.readyState, "ended", "unadopted camera track must stop when replaceTrack rejects");
+      assert.equal(ui.getState().camOn, false, "UI camOn must roll back to false");
+      const afterCamBtn = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+      assert.equal(afterCamBtn.classList.contains("is-on"), false, "camera button must not stay active");
+      const newMedia = ws.sent.slice(beforeCount).filter(m => m.type === "media_state");
+      assert.equal(newMedia.some(m => m.video_muted === false), false, "must never report video_muted=false when replaceTrack rejects");
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      h.restore();
+    }
+  }
+
+  // (b) Screen share replaceTrack reject.
+  {
+    const h = createMeetingDomHarness();
+    const scrTrack = makeFakeTrack("video");
+    const audioTrack = makeFakeTrack("audio");
+    let ui = null;
+    try {
+      const OrigPC = globalThis.RTCPeerConnection;
+      globalThis.RTCPeerConnection = class RejectScreenPC extends OrigPC {
+        addTransceiver(k, o) {
+          const t = super.addTransceiver(k, o);
+          if (t.mid === "1") {
+            const origReplace = t.sender.replaceTrack.bind(t.sender);
+            t.sender.replaceTrack = async tr => {
+              if (tr) throw new Error("screen replaceTrack failed");
+              return origReplace(tr);
+            };
+          }
+          return t;
+        }
+      };
+      Object.defineProperty(globalThis.navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: async () => new globalThis.MediaStream([audioTrack]),
+          getDisplayMedia: async () => new globalThis.MediaStream([scrTrack]),
+        },
+      });
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => ({ id: "ch-r3-p22-scr", writable: true, madeByMe: true }),
+        myName: () => "Lin",
+        meetingRequest: async (_cid, op) => ({
+          ok: true,
+          status: 200,
+          body: op === "join" ? JSON.stringify({
+            call_id: "call-p22-scr",
+            ticket: "tok-p22-scr",
+            exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+            participant_id: "p-lin",
+            started_at_ms: Date.now(),
+            candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+          }) : "{}",
+        }),
+      });
+
+      await ui.joinRoomCall("ch-r3-p22-scr");
+      const ws = h.sockets[0];
+      ws.onopen();
+      ws.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+      await new Promise(r => setTimeout(r, 15));
+      const beforeCount = ws.sent.length;
+
+      const shareBtn = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "共享屏幕");
+      await shareBtn.onclick();
+
+      assert.equal(scrTrack.readyState, "ended", "unadopted screen track must stop when replaceTrack rejects");
+      assert.equal(ui.getState().screenOn, false, "UI screenOn must stay false");
+      const afterShareBtn = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "共享屏幕");
+      assert.ok(afterShareBtn, "share button must stay in unshared state");
+      assert.equal(afterShareBtn.classList.contains("is-on"), false, "share button must not stay active");
+      const newMedia = ws.sent.slice(beforeCount).filter(m => m.type === "media_state");
+      assert.equal(newMedia.some(m => m.screen_sharing === true), false, "must never report screen_sharing=true when replaceTrack rejects");
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      h.restore();
+    }
+  }
+});
