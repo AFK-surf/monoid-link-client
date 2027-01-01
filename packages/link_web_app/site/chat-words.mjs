@@ -148,7 +148,7 @@ export function chatWords(lang) {
     shareHint: tr("对方打开即可加入对话", "對方打開即可加入對話", "They can join by opening the link", "相手が開くと参加できます", "링크를 열면 참여할 수 있어요"),
     avatar: tr("头像与名字", "頭像與名字", "Avatar and name", "アイコンと名前", "프로필 사진과 이름"),
     account: tr("账号与头像", "帳號與頭像", "Account and avatar", "アカウントとアイコン", "계정 및 프로필 사진"),
-    accountPrivacy: tr("账号与隐私", "帳號與隱私", "Account and privacy", "アカウントとプライバシー", "계정 및 개인정보"),
+    accountPrivacy: tr("账号设置", "帳號設定", "Account settings", "アカウント設定", "계정 설정"),
     presets: tr(
       "白猫 卡皮巴拉 青蛙 黑猫 小熊 兔子 小鸭 小幽灵 柴犬 熊猫 狐狸 眼镜小人",
       "白貓 水豚 青蛙 黑貓 小熊 兔子 小鴨 小幽靈 柴犬 熊貓 狐狸 眼鏡小人",

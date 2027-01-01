@@ -163,7 +163,8 @@ test("account sheet keeps focus off name input, highlights Sign in, and groups s
   assert.equal(await read('document.activeElement?.id'), "dialog-title");
   assert(!await read('document.getElementById("save-name").classList.contains("dirty")'));
   assert(await visible("#dialog-body #sign-in"));
-  assert.equal(await read('document.querySelectorAll(".account-group > :is(button, a)").length'), 3);
+  assert.equal(await read('document.querySelectorAll(".account-group > :is(button, a):not([hidden])").length'), 1);
+  assert(await read('!document.querySelector(".account-group #account-info") && document.getElementById("account-info").getBoundingClientRect().top >= document.querySelector("#dialog-body .danger").getBoundingClientRect().bottom'));
   await tap("#dialog-body input");
   await type("Lin");
   await frame();

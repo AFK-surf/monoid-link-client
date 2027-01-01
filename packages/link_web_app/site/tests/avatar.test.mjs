@@ -82,7 +82,8 @@ test("account actions use the last confirmed login and erase the choice only aft
   await emit("SignIn", "In", "", false);
   await emit("Pair", "Off");
   await tap("#more");
-  for (const entry of ["#menu-me", "#menu-pair", "#menu-privacy", "#menu-app"]) assert(await visible(entry), entry);
+  for (const entry of ["#menu-me", "#menu-pair", "#menu-app"]) assert(await visible(entry), entry);
+  assert(!await visible("#menu-privacy"));
   await tap("#menu-me");
   assert(await visible(".account .avatar-grid"));
   assert(await visible("#account-pair:enabled"));
