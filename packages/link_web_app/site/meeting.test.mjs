@@ -1648,3 +1648,255 @@ test("reconnect reconciles camOn to false when video track ended, and keeps live
     globalThis.clearTimeout = origClearTimeout;
   }
 });
+
+test("popover dismisses on outside click, Escape, room switch, and clearMeetings; share button follows getDisplayMedia; dark mobile collapsed bar keeps card surface", async () => {
+  function makeClassList(node) {
+    const getSet = () => new Set(String(node.className || "").split(/\s+/).filter(Boolean));
+    const save = set => { node.className = [...set].join(" "); };
+    return {
+      add: (...c) => { const s = getSet(); c.forEach(x => x && s.add(x)); save(s); },
+      remove: (...c) => { const s = getSet(); c.forEach(x => s.delete(x)); save(s); },
+      toggle: (c, force) => {
+        const s = getSet();
+        const next = force === undefined ? !s.has(c) : !!force;
+        if (next) s.add(c); else s.delete(c);
+        save(s);
+        return next;
+      },
+      contains: c => getSet().has(c),
+    };
+  }
+  function matches(n, sel) {
+    if (sel.startsWith("#")) return n.id === sel.slice(1);
+    if (sel.startsWith(".")) return n.classList.contains(sel.slice(1));
+    return n.tagName === sel.toUpperCase();
+  }
+  function makeEl(tag) {
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      children: [],
+      parentNode: null,
+      className: "",
+      textContent: "",
+      hidden: false,
+      dataset: {},
+      attrs: {},
+      style: { setProperty() {} },
+      append(...items) {
+        for (const it of items) {
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.push(child);
+        }
+      },
+      prepend(...items) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it == null) continue;
+          const child = typeof it === "string" ? { nodeType: 3, textContent: it, parentNode: node } : it;
+          child.parentNode = node;
+          node.children.unshift(child);
+        }
+      },
+      insertBefore(newNode, ref) {
+        newNode.parentNode = node;
+        const idx = node.children.indexOf(ref);
+        if (idx >= 0) node.children.splice(idx, 0, newNode);
+        else node.children.push(newNode);
+      },
+      replaceChildren(...items) { node.children = []; node.append(...items); },
+      remove() {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      },
+      contains(target) { return target === node || node.children.some(c => c?.contains?.(target)); },
+      setAttribute(k, v) { node.attrs[k] = String(v); if (k === "class") node.className = String(v); },
+      getAttribute(k) { return node.attrs[k]; },
+      addEventListener() {},
+      querySelector(sel) {
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) return c;
+          const hit = c.querySelector?.(sel);
+          if (hit) return hit;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        for (const c of node.children) {
+          if (!c || c.nodeType === 3) continue;
+          if (matches(c, sel)) out.push(c);
+          if (c.querySelectorAll) out.push(...c.querySelectorAll(sel));
+        }
+        return out;
+      },
+      play() { return Promise.resolve(); },
+      pause() {},
+    };
+    node.classList = makeClassList(node);
+    return node;
+  }
+
+  const origDoc = globalThis.document;
+  const origMatchMedia = globalThis.matchMedia;
+  const origFetch = globalThis.fetch;
+  const origWS = globalThis.WebSocket;
+  const origRTCPC = globalThis.RTCPeerConnection;
+  const origAudio = globalThis.Audio;
+  const origMediaStream = globalThis.MediaStream;
+  const origMediaDevicesDesc = Object.getOwnPropertyDescriptor(globalThis.navigator, "mediaDevices");
+  const docListeners = new Map();
+  let currentRoom = { id: "ch-a", writable: true, madeByMe: true };
+
+  const root = makeEl("main");
+  root.id = "app";
+  const conversation = makeEl("section");
+  conversation.id = "conversation";
+  const headerBar = makeEl("header");
+  headerBar.id = "chat-bar";
+  const callBtn = makeEl("button");
+  callBtn.id = "ml-call-btn";
+  const callSvg = makeEl("svg");
+  callBtn.append(callSvg);
+  headerBar.append(callBtn);
+  conversation.append(headerBar);
+  root.append(conversation);
+
+  globalThis.document = {
+    head: makeEl("head"),
+    createElement: makeEl,
+    createElementNS: (_ns, tag) => makeEl(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: t }),
+    getElementById: id => id === "ml-call-btn" ? callBtn : null,
+    querySelector: () => null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  globalThis.matchMedia = () => ({ matches: false });
+  globalThis.Audio = function FakeAudio() {};
+  globalThis.MediaStream = class FakeStream {
+    constructor(tracks = []) { this.tracks = tracks; }
+    getTracks() { return this.tracks; }
+    getAudioTracks() { return this.tracks.filter(t => t.kind === "audio"); }
+    getVideoTracks() { return this.tracks.filter(t => t.kind === "video"); }
+  };
+  globalThis.fetch = async () => ({ ok: true, status: 200 });
+  globalThis.WebSocket = class FakeWS {
+    constructor() { this.readyState = 1; }
+    send() {}
+    close() { this.readyState = 3; }
+  };
+  globalThis.RTCPeerConnection = class FakePC {
+    constructor() { this.transceivers = []; this.connectionState = "new"; }
+    addTransceiver(k, o) { const t = { mid: String(this.transceivers.length), kindOrTrack: k, opts: o, sender: { async replaceTrack() {} } }; this.transceivers.push(t); return t; }
+    async createOffer() { return { type: "offer", sdp: "v=0 o" }; }
+    async setLocalDescription(d) { this.localDescription = d; }
+    async setRemoteDescription() {}
+    async addIceCandidate() {}
+    close() {}
+  };
+
+  let ui = null;
+  try {
+    ui = mountMeeting({
+      root,
+      lang: "zh",
+      getRoom: () => currentRoom,
+      getMyRootId: () => "root-me",
+      myName: () => "Me",
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-pop",
+          ticket: "tok-pop",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-me",
+          host_root_id: "root-me",
+          can_moderate: true,
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }) : "{}",
+      }),
+    });
+
+    const fire = (type, ev) => { for (const fn of [...(docListeners.get(type) || [])]) fn(ev); };
+
+    // 1. Inside popover and #ml-call-btn do NOT dismiss; outside click dismisses & cleans up listeners.
+    ui.openEntryPopover();
+    const pop1 = root.querySelector(".ml-popover");
+    assert.ok(pop1);
+    assert.equal(docListeners.get("pointerdown")?.size, 1);
+    assert.equal(docListeners.get("keydown")?.size, 1);
+    fire("pointerdown", { target: pop1 });
+    assert.ok(root.querySelector(".ml-popover"));
+    fire("pointerdown", { target: callSvg });
+    assert.ok(root.querySelector(".ml-popover"));
+    fire("pointerdown", { target: conversation });
+    assert.equal(root.querySelector(".ml-popover"), null);
+    assert.equal(docListeners.get("pointerdown")?.size, 0);
+    assert.equal(docListeners.get("keydown")?.size, 0);
+
+    // 2. Escape dismisses & cleans up listeners.
+    ui.openEntryPopover();
+    assert.ok(root.querySelector(".ml-popover"));
+    fire("keydown", { key: "Enter" });
+    assert.ok(root.querySelector(".ml-popover"));
+    fire("keydown", { key: "Escape" });
+    assert.equal(root.querySelector(".ml-popover"), null);
+    assert.equal(docListeners.get("pointerdown")?.size, 0);
+    assert.equal(docListeners.get("keydown")?.size, 0);
+
+    // 3. syncRoom() keeps popover open in same room, closes when room switches.
+    ui.openEntryPopover();
+    ui.syncRoom();
+    assert.ok(root.querySelector(".ml-popover"));
+    currentRoom = { id: "ch-b", writable: true, madeByMe: true };
+    ui.syncRoom();
+    assert.equal(root.querySelector(".ml-popover"), null);
+    assert.equal(docListeners.get("pointerdown")?.size, 0);
+
+    // 4. clearMeetings() closes popover & cleans up listeners.
+    ui.openEntryPopover();
+    assert.ok(root.querySelector(".ml-popover"));
+    ui.clearMeetings();
+    assert.equal(root.querySelector(".ml-popover"), null);
+    assert.equal(docListeners.get("keydown")?.size, 0);
+
+    // 5. Screen share button hidden when getDisplayMedia is unavailable, shown when available.
+    Object.defineProperty(globalThis.navigator, "mediaDevices", { configurable: true, value: { getUserMedia: async () => new globalThis.MediaStream() } });
+    await ui.joinRoomCall("ch-b");
+    assert.equal(root.querySelector(".ml-stage").querySelectorAll("button").some(b => b.getAttribute("aria-label") === "共享屏幕"), false);
+    await ui.leaveCall(false);
+
+    Object.defineProperty(globalThis.navigator, "mediaDevices", { configurable: true, value: { getUserMedia: async () => new globalThis.MediaStream(), getDisplayMedia: async () => new globalThis.MediaStream() } });
+    await ui.joinRoomCall("ch-b");
+    assert.equal(root.querySelector(".ml-stage").querySelectorAll("button").some(b => b.getAttribute("aria-label") === "共享屏幕"), true);
+    await ui.leaveCall(false);
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    globalThis.document = origDoc;
+    globalThis.matchMedia = origMatchMedia;
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWS;
+    globalThis.RTCPeerConnection = origRTCPC;
+    globalThis.Audio = origAudio;
+    globalThis.MediaStream = origMediaStream;
+    if (origMediaDevicesDesc) Object.defineProperty(globalThis.navigator, "mediaDevices", origMediaDevicesDesc);
+    else delete globalThis.navigator.mediaDevices;
+  }
+
+  // 6. Dark mode mobile collapsed bar keeps elevated card surface #242427.
+  const css = fs.readFileSync(new URL("./meeting.css", import.meta.url), "utf8");
+  assert.match(css, /\.ml-stage:not\(\.is-collapsed\),\s*\.ml-stage\.is-fullscreen\s*\{\s*background:\s*#161618;\s*\}/);
+  assert.match(css, /@media \(prefers-color-scheme: dark\)[\s\S]*@media \(max-width: 767px\)\s*\{\s*\.ml-stage\.is-collapsed\s*\{\s*background:\s*#242427;\s*\}/);
+});

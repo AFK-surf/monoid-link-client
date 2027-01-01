@@ -1214,6 +1214,8 @@ export function mountMeeting({
   const conversation = root.querySelector("#conversation");
 
   let popover = null;
+  let popoverRoomId = "";
+  let popoverOutsideOff = null;
   let hangMenu = null;
   let hangTriggerEl = null;
   let hangOutsideOff = null;
@@ -1329,6 +1331,9 @@ export function mountMeeting({
   function closePopover() {
     popover?.remove();
     popover = null;
+    popoverRoomId = "";
+    popoverOutsideOff?.();
+    popoverOutsideOff = null;
   }
 
   function closeHangMenu() {
@@ -1633,12 +1638,14 @@ export function mountMeeting({
       camOn = !!client?.getState?.()?.camOn;
       renderStage();
     });
-    addCtrl(screenOn ? w.sharing : w.share, "share", screenOn ? "is-on" : "", async () => {
-      const s = await client?.toggleScreenShare().catch(() => null);
-      screenOn = !!s;
-      screenStream = s || null;
-      renderStage();
-    });
+    if (typeof globalThis.navigator?.mediaDevices?.getDisplayMedia === "function" || screenOn) {
+      addCtrl(screenOn ? w.sharing : w.share, "share", screenOn ? "is-on" : "", async () => {
+        const s = await client?.toggleScreenShare().catch(() => null);
+        screenOn = !!s;
+        screenStream = s || null;
+        renderStage();
+      });
+    }
     if (!isMob && !guestMode) {
       addCtrl(w.collapse, "chevronUp", "", () => { collapsed = true; renderStage(); });
     }
@@ -1947,10 +1954,28 @@ export function mountMeeting({
     go.onclick = () => beginCall(r.id);
     popover.append(go);
     root.append(popover);
+    popoverRoomId = r.id;
+    const onDoc = e => {
+      const target = e?.target;
+      const callBtn = document.getElementById?.("ml-call-btn") || root?.querySelector?.("#ml-call-btn");
+      if (popover && !popover.contains?.(target) && !callBtn?.contains?.(target)) {
+        closePopover();
+      }
+    };
+    const onKey = e => {
+      if (e.key === "Escape") closePopover();
+    };
+    document.addEventListener?.("pointerdown", onDoc, true);
+    document.addEventListener?.("keydown", onKey, true);
+    popoverOutsideOff = () => {
+      document.removeEventListener?.("pointerdown", onDoc, true);
+      document.removeEventListener?.("keydown", onKey, true);
+    };
   }
 
   return {
     syncRoom() {
+      if (popover && getRoom()?.id !== popoverRoomId) closePopover();
       onInCallChange(inCall);
     },
     setChannelMeeting(channelId, info) {
@@ -1959,6 +1984,7 @@ export function mountMeeting({
       else roomMeetings.delete(channelId);
     },
     clearMeetings() {
+      closePopover();
       roomMeetings.clear();
     },
     receiveMeetingEvent(channelId, _seq, _senderId, _speaker, _fromMe, sentAtMs, bodyJson) {
