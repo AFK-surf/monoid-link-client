@@ -3464,3 +3464,460 @@ test("single-PoP connect skips /healthz probe and pre-welcome close triggers fas
     }
   }
 });
+
+test("R2 P1-1(b): web rejoin after >= 55s re-emits meeting.started once even with legacy guest present, while < 55s stays deduped", async () => {
+  const origDateNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+  const h = createMeetingDomHarness();
+  const sentEvents = [];
+  let ui = null;
+  try {
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: async () => new globalThis.MediaStream([makeFakeTrack("audio")]) },
+    });
+    ui = mountMeeting({
+      root: h.root,
+      lang: "zh",
+      getRoom: () => ({ id: "ch-r2-p11", writable: true, madeByMe: true }),
+      myName: () => "Lin",
+      sendMeetingEvent: (rid, cmid, bodyJson) => sentEvents.push({ rid, cmid, body: JSON.parse(bodyJson) }),
+      meetingRequest: async (_cid, op) => ({
+        ok: true,
+        status: 200,
+        body: op === "join" ? JSON.stringify({
+          call_id: "call-r2-65",
+          ticket: `tok-r2-${h.sockets.length + 1}`,
+          exp_utc_s: Math.floor(fakeNow / 1000) + 300,
+          participant_id: "p-lin",
+          started_at_ms: fakeNow,
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }) : "{}",
+      }),
+    });
+
+    // Initial join emits started #1.
+    await ui.joinRoomCall("ch-r2-p11");
+    h.sockets[0].onopen();
+    h.sockets[0].onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1);
+
+    // Leave, wait only 10s, rejoin with a legacy guest present -> must NOT re-emit started.
+    await ui.leaveCall(false);
+    fakeNow += 10_000;
+    await ui.joinRoomCall("ch-r2-p11");
+    h.sockets[1].onopen();
+    h.sockets[1].onmessage({
+      data: JSON.stringify({
+        type: "welcome",
+        participants: [
+          { pid: "p-lin", display_name: "Lin" },
+          { pid: "p-guest", display_name: "Guest" },
+        ],
+      }),
+    });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 1, "rejoin after 10s with guest present must not re-emit");
+
+    // Leave, wait 65s (past alone_timeout), rejoin with guest still present -> must re-emit started ONCE.
+    await ui.leaveCall(false);
+    fakeNow += 65_000;
+    await ui.joinRoomCall("ch-r2-p11");
+    h.sockets[2].onopen();
+    h.sockets[2].onmessage({
+      data: JSON.stringify({
+        type: "welcome",
+        participants: [
+          { pid: "p-lin", display_name: "Lin" },
+          { pid: "p-guest", display_name: "Guest" },
+        ],
+      }),
+    });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 2, "rejoin after 65s must re-emit started once");
+
+    // Duplicate welcome on same join must NOT emit a third time.
+    h.sockets[2].onmessage({
+      data: JSON.stringify({
+        type: "welcome",
+        participants: [
+          { pid: "p-lin", display_name: "Lin" },
+          { pid: "p-guest", display_name: "Guest" },
+        ],
+      }),
+    });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(sentEvents.filter(e => e.body.meeting?.kind === "started").length, 2, "same join must only emit started once");
+  } finally {
+    if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+    h.restore();
+    Date.now = origDateNow;
+  }
+});
+
+test("R2 P1-2(a/b/c): terminal expiry, 503 retry exhaustion, and empty candidate_pops stop all tracks, clear timers, set inCall=false, and retain error notice", async () => {
+  // (a) Guest handoff with mic + camera + screen share -> ticket expires and closes -> all 3 tracks ended, timer cleared, inCall=false, notice retained.
+  {
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const origFetch = globalThis.fetch;
+    const activeIntervals = new Set();
+    let nextIv = 100;
+    globalThis.setInterval = (fn, ms) => { const id = nextIv++; if (ms === 1000) activeIntervals.add(id); return id; };
+    globalThis.clearInterval = id => { activeIntervals.delete(id); };
+    const h = createMeetingDomHarness();
+    const audioTrack = makeFakeTrack("audio");
+    const camTrack = makeFakeTrack("video");
+    const screenTrack = makeFakeTrack("video");
+    let ui = null;
+    try {
+      globalThis.fetch = async url => {
+        if (String(url).includes("/meeting/handoff/redeem")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              call_id: "call-g-exp",
+              ticket: "tok-g-exp",
+              exp_utc_s: Math.floor(Date.now() / 1000) - 1,
+              participant_id: "p-guest",
+              candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+            }),
+          };
+        }
+        return { ok: true, status: 200 };
+      };
+      Object.defineProperty(globalThis.navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: async opts => new globalThis.MediaStream([opts?.video ? camTrack : audioTrack]),
+          getDisplayMedia: async () => new globalThis.MediaStream([screenTrack]),
+        },
+      });
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => null,
+        myName: () => "Guest",
+      });
+      await ui.redeemAndJoin("tok-handoff-exp");
+      assert.equal(ui.getState().inCall, true);
+      assert.equal(activeIntervals.size, 1);
+
+      const camBtn = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+      const shareBtn = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "共享屏幕");
+      await camBtn.onclick();
+      await shareBtn.onclick();
+      assert.equal(audioTrack.readyState, "live");
+      assert.equal(camTrack.readyState, "live");
+      assert.equal(screenTrack.readyState, "live");
+
+      // WS closes after ticket expired -> guest teardown stops all 3 tracks and retains notice.
+      h.sockets[0].onclose();
+      await new Promise(r => setTimeout(r, 15));
+      assert.equal(audioTrack.readyState, "ended", "mic track must stop on guest expiry");
+      assert.equal(camTrack.readyState, "ended", "cam track must stop on guest expiry");
+      assert.equal(screenTrack.readyState, "ended", "screen track must stop on guest expiry");
+      assert.equal(ui.getState().inCall, false, "inCall must be false after guest expiry");
+      assert.equal(activeIntervals.size, 0, "timer interval must be cleared on guest expiry");
+      const notice = h.root.querySelector(".ml-float-notice");
+      assert.ok(notice, "error notice must remain visible");
+      assert.equal(notice.textContent, "通话链接已失效，请回原应用重新点击「加入通话」");
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      globalThis.fetch = origFetch;
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+      h.restore();
+    }
+  }
+
+  // (b) Regular web member ticket expiry with repeated 503 -> bounded retry (1s, 2s, 4s) -> teardown stops tracks, clears timer, retains error notice.
+  {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const activeIntervals = new Set();
+    let nextIv = 200;
+    const retries = [];
+    globalThis.setInterval = (fn, ms) => { const id = nextIv++; if (ms === 1000) activeIntervals.add(id); return id; };
+    globalThis.clearInterval = id => { activeIntervals.delete(id); };
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms === 1000 || ms === 2000 || ms === 4000) {
+        retries.push({ fn, ms });
+        return { fakeRetry: true };
+      }
+      return origSetTimeout(fn, ms, ...args);
+    };
+    globalThis.clearTimeout = t => { if (t?.fakeRetry) return; origClearTimeout(t); };
+
+    const h = createMeetingDomHarness();
+    const audioTrack = makeFakeTrack("audio");
+    const camTrack = makeFakeTrack("video");
+    const screenTrack = makeFakeTrack("video");
+    let joinCalls = 0;
+    let ui = null;
+    try {
+      Object.defineProperty(globalThis.navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: async opts => new globalThis.MediaStream([opts?.video ? camTrack : audioTrack]),
+          getDisplayMedia: async () => new globalThis.MediaStream([screenTrack]),
+        },
+      });
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => ({ id: "ch-503", writable: true, madeByMe: true }),
+        myName: () => "Lin",
+        meetingRequest: async (_cid, op) => {
+          if (op !== "join") return { ok: true, status: 200, body: "{}" };
+          joinCalls += 1;
+          if (joinCalls === 1) {
+            return {
+              ok: true,
+              status: 200,
+              body: JSON.stringify({
+                call_id: "call-503",
+                ticket: "tok-503-1",
+                exp_utc_s: Math.floor(Date.now() / 1000) - 1,
+                participant_id: "p-lin",
+                started_at_ms: Date.now(),
+                candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+              }),
+            };
+          }
+          return { ok: false, status: 503, body: "{\"error\":\"unavailable\"}" };
+        },
+      });
+      await ui.joinRoomCall("ch-503");
+      const camBtn = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+      const shareBtn = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "共享屏幕");
+      await camBtn.onclick();
+      await shareBtn.onclick();
+      assert.equal(activeIntervals.size, 1);
+
+      // WS close triggers handleTicketExpiry -> 503 -> bounded retries 1s, 2s, 4s.
+      h.sockets[0].onclose();
+      await new Promise(r => origSetTimeout(r, 15));
+      assert.equal(ui.getState().inCall, true, "must stay inCall while bounded retries remain");
+      assert.deepEqual(retries.map(r => r.ms), [1000]);
+      retries.shift().fn();
+      await new Promise(r => origSetTimeout(r, 15));
+      assert.deepEqual(retries.map(r => r.ms), [2000]);
+      retries.shift().fn();
+      await new Promise(r => origSetTimeout(r, 15));
+      assert.deepEqual(retries.map(r => r.ms), [4000]);
+      retries.shift().fn();
+      await new Promise(r => origSetTimeout(r, 15));
+
+      assert.equal(joinCalls, 5, "initial join + 1 expiry refresh + 3 retry refreshes");
+      assert.equal(audioTrack.readyState, "ended", "mic track must stop when 503 retries exhaust");
+      assert.equal(camTrack.readyState, "ended", "cam track must stop when 503 retries exhaust");
+      assert.equal(screenTrack.readyState, "ended", "screen track must stop when 503 retries exhaust");
+      assert.equal(ui.getState().inCall, false, "inCall must be false after retry exhaustion");
+      assert.equal(activeIntervals.size, 0, "timer interval must be cleared after retry exhaustion");
+      const notice = h.root.querySelector(".ml-float-notice");
+      assert.ok(notice, "error notice must remain visible after retry exhaustion");
+      assert.equal(notice.textContent, "通话连接已断开");
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+      h.restore();
+    }
+  }
+
+  // (c) Empty candidate_pops (connect() returns false) -> mic track ended, inCall=false, timer cleared, error notice displayed.
+  {
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    const activeIntervals = new Set();
+    let nextIv = 300;
+    globalThis.setInterval = (fn, ms) => { const id = nextIv++; if (ms === 1000) activeIntervals.add(id); return id; };
+    globalThis.clearInterval = id => { activeIntervals.delete(id); };
+    const h = createMeetingDomHarness();
+    const audioTrack = makeFakeTrack("audio");
+    let ui = null;
+    try {
+      Object.defineProperty(globalThis.navigator, "mediaDevices", {
+        configurable: true,
+        value: { getUserMedia: async () => new globalThis.MediaStream([audioTrack]) },
+      });
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => ({ id: "ch-nopop", writable: true, madeByMe: true }),
+        myName: () => "Lin",
+        meetingRequest: async (_cid, op) => ({
+          ok: true,
+          status: 200,
+          body: op === "join" ? JSON.stringify({
+            call_id: "call-nopop",
+            ticket: "tok-nopop",
+            exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+            participant_id: "p-lin",
+            started_at_ms: Date.now(),
+            candidate_pops: [],
+          }) : "{}",
+        }),
+      });
+      await ui.joinRoomCall("ch-nopop");
+      assert.equal(audioTrack.readyState, "ended", "mic track must stop when candidate_pops is empty");
+      assert.equal(ui.getState().inCall, false, "inCall must be false when connect() returns false");
+      assert.equal(activeIntervals.size, 0, "timer interval must stop when connect() returns false");
+      const notice = h.root.querySelector(".ml-float-notice");
+      assert.ok(notice, "error notice must be displayed on no_pop");
+      assert.equal(notice.textContent, "暂时无法建立通话");
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+      h.restore();
+    }
+  }
+});
+
+test("R2 P2-1: toggling camera/share before join resolves preserves tracks, late post-hangup grants still stop, and track ended after welcome syncs UI & media_state", async () => {
+  function makeEventTrack(kind) {
+    const listeners = new Map();
+    return {
+      kind,
+      enabled: true,
+      readyState: "live",
+      stopped: 0,
+      addEventListener(type, fn, opts) {
+        let list = listeners.get(type);
+        if (!list) { list = []; listeners.set(type, list); }
+        list.push({ fn, once: !!opts?.once });
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type);
+        if (!list) return;
+        listeners.set(type, list.filter(x => x.fn !== fn));
+      },
+      dispatchEnded() {
+        this.readyState = "ended";
+        const list = [...(listeners.get("ended") || [])];
+        for (const item of list) {
+          if (item.once) this.removeEventListener("ended", item.fn);
+          item.fn();
+        }
+      },
+      stop() {
+        this.stopped += 1;
+        this.readyState = "ended";
+      },
+    };
+  }
+
+  // (a) Click camera & share BEFORE /meeting/join returns -> join returns (connect runs) -> permission resolves -> tracks stay live & on.
+  {
+    const h = createMeetingDomHarness();
+    let resolveJoin = null;
+    let resolveCam = null;
+    let resolveShare = null;
+    let resolveLateCam = null;
+    const camTrack = makeEventTrack("video");
+    const shareTrack = makeEventTrack("video");
+    const lateCamTrack = makeEventTrack("video");
+    let camReq = 0;
+    let ui = null;
+    try {
+      Object.defineProperty(globalThis.navigator, "mediaDevices", {
+        configurable: true,
+        value: {
+          getUserMedia: async opts => {
+            if (opts?.video) {
+              camReq += 1;
+              if (camReq === 1) return new Promise(resolve => { resolveCam = resolve; });
+              return new Promise(resolve => { resolveLateCam = resolve; });
+            }
+            return new globalThis.MediaStream([makeEventTrack("audio")]);
+          },
+          getDisplayMedia: async () => new Promise(resolve => { resolveShare = resolve; }),
+        },
+      });
+      ui = mountMeeting({
+        root: h.root,
+        lang: "zh",
+        getRoom: () => ({ id: "ch-p21", writable: true, madeByMe: true }),
+        myName: () => "Lin",
+        meetingRequest: async (_cid, op) => {
+          if (op === "join") return new Promise(resolve => { resolveJoin = resolve; });
+          return { ok: true, status: 200, body: "{}" };
+        },
+      });
+
+      const joinP = ui.joinRoomCall("ch-p21");
+      const camBtn = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+      const shareBtn = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "共享屏幕");
+      const camP = camBtn.onclick();
+      const shareP = shareBtn.onclick();
+
+      // Join resolves and calls connect() BEFORE camera/share permissions resolve!
+      resolveJoin({
+        ok: true,
+        status: 200,
+        body: JSON.stringify({
+          call_id: "call-p21",
+          ticket: "tok-p21",
+          exp_utc_s: Math.floor(Date.now() / 1000) + 300,
+          participant_id: "p-lin",
+          started_at_ms: Date.now(),
+          candidate_pops: [{ public_signaling_url: "https://a.pop.monoid.stream" }],
+        }),
+      });
+      await joinP;
+
+      resolveCam(new globalThis.MediaStream([camTrack]));
+      resolveShare(new globalThis.MediaStream([shareTrack]));
+      await Promise.all([camP, shareP]);
+
+      assert.equal(camTrack.readyState, "live", "camera track acquired across connect() must NOT be killed");
+      assert.equal(shareTrack.readyState, "live", "screen track acquired across connect() must NOT be killed");
+      assert.equal(ui.getState().camOn, true);
+      assert.equal(ui.getState().screenOn, true);
+
+      // (b) After welcome arrives, OS ends the screen share track -> UI & media_state revert to unshared.
+      const ws = h.sockets[0];
+      ws.onopen();
+      ws.onmessage({ data: JSON.stringify({ type: "welcome", participants: [{ pid: "p-lin", display_name: "Lin" }] }) });
+      await new Promise(r => setTimeout(r, 15));
+      const mediaOn = ws.sent.filter(m => m.type === "media_state").at(-1);
+      assert.equal(mediaOn.screen_sharing, true, "welcome must sync active screen_sharing=true");
+
+      shareTrack.dispatchEnded();
+      await new Promise(r => setTimeout(r, 10));
+      assert.equal(ui.getState().screenOn, false, "screenOn must revert to false after track ended");
+      const mediaOff = ws.sent.filter(m => m.type === "media_state").at(-1);
+      assert.equal(mediaOff.screen_sharing, false, "media_state must sync screen_sharing=false after track ended");
+      assert.ok(h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "共享屏幕"), "share button label must revert to 共享屏幕");
+
+      // Late permission grant after leaveCall MUST still stop immediately.
+      const camBtn2 = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+      camOnOff: {
+        // Turn off first so next click requests getUserMedia again.
+        await camBtn2.onclick();
+        await new Promise(r => setTimeout(r, 5));
+        break camOnOff;
+      }
+      // Request cam after stopping previous track.
+      camTrack.stop();
+      const camBtn3 = h.root.querySelectorAll("button").find(b => b.getAttribute("aria-label") === "摄像头");
+      const lateCamP = camBtn3.onclick();
+      await ui.leaveCall(false);
+      resolveLateCam(new globalThis.MediaStream([lateCamTrack]));
+      await lateCamP;
+      assert.equal(lateCamTrack.readyState, "ended", "late post-hangup camera track must be stopped immediately");
+    } finally {
+      if (ui?.getState?.()?.inCall) await ui.leaveCall(false);
+      h.restore();
+    }
+  }
+});

@@ -2508,39 +2508,54 @@ fn sync_channel_from_seq_native(
                       }
                     }
 
-                    // Nobody is named, and nothing is mine, on a signature that does not hold.
-                    let (sp_role, sp_who, sp_ai) = match inner.sender_kind {
-                      link_core::SenderKind::Agent => {
-                        match find_room_ai_native(ais, channel_id, inner.sender_id) {
-                          Some(a) if sig_verified => {
-                            if msg_agent_label.length() > 0 {
-                              ai_labels.push((a.link_id, msg_agent_label))
-                            }
-                            let said = if msg_agent_label.length() > 0 {
-                              msg_agent_label
-                            } else {
-                              match my_invite_native(world, cfg.home_dir, channel_id, a.link_id) {
-                                Some((lbl, _)) => if a.mine { lbl } else { "" }
-                                None => ""
-                              }
-                            }
-                            (
-                              if a.mine { link_ui::SpeakerRole::MyAgent } else { link_ui::SpeakerRole::PeerAgent },
-                              a.owner,
-                              ai_name_native(said, chat_people_native(people)),
-                            )
-                          }
-                          _ => (link_ui::SpeakerRole::PeerAgent, link_ui::Who::nobody(), "")
-                        }
+                    let meeting_lifecycle_opt = if sig_verified && inner.msg_type.as_str() == "text" &&
+                      !link_core::has_computer_message(inner.body_json) &&
+                      link_core::has_meeting_message(inner.body_json) {
+                      match link_core::parse_meeting_message(inner.body_json) {
+                        Ok(ev) if ev.kind != link_core::MeetingKind::Transcript => Some(ev)
+                        _ => None
                       }
-                      link_core::SenderKind::App => (link_ui::SpeakerRole::SystemNote, link_ui::Who::nobody(), "")
-                      link_core::SenderKind::Human => {
-                        if !sig_verified {
-                          (link_ui::SpeakerRole::PeerHuman, link_ui::Who::nobody(), "")
-                        } else if my_root_cached.length() == 32 && bytes_eq(inner.sender_root_id, my_root_cached) {
-                          (link_ui::SpeakerRole::MyHuman, who_native(people, inner.sender_root_id), "")
-                        } else {
-                          (link_ui::SpeakerRole::PeerHuman, who_native(people, inner.sender_root_id), "")
+                    } else {
+                      None
+                    }
+                    // Nobody is named, and nothing is mine, on a signature that does not hold.
+                    let (sp_role, sp_who, sp_ai) = if meeting_lifecycle_opt is Some(mev) {
+                      display_body = mev.text
+                      (link_ui::SpeakerRole::SystemNote, link_ui::Who::nobody(), "")
+                    } else {
+                      match inner.sender_kind {
+                        link_core::SenderKind::Agent => {
+                          match find_room_ai_native(ais, channel_id, inner.sender_id) {
+                            Some(a) if sig_verified => {
+                              if msg_agent_label.length() > 0 {
+                                ai_labels.push((a.link_id, msg_agent_label))
+                              }
+                              let said = if msg_agent_label.length() > 0 {
+                                msg_agent_label
+                              } else {
+                                match my_invite_native(world, cfg.home_dir, channel_id, a.link_id) {
+                                  Some((lbl, _)) => if a.mine { lbl } else { "" }
+                                  None => ""
+                                }
+                              }
+                              (
+                                if a.mine { link_ui::SpeakerRole::MyAgent } else { link_ui::SpeakerRole::PeerAgent },
+                                a.owner,
+                                ai_name_native(said, chat_people_native(people)),
+                              )
+                            }
+                            _ => (link_ui::SpeakerRole::PeerAgent, link_ui::Who::nobody(), "")
+                          }
+                        }
+                        link_core::SenderKind::App => (link_ui::SpeakerRole::SystemNote, link_ui::Who::nobody(), "")
+                        link_core::SenderKind::Human => {
+                          if !sig_verified {
+                            (link_ui::SpeakerRole::PeerHuman, link_ui::Who::nobody(), "")
+                          } else if my_root_cached.length() == 32 && bytes_eq(inner.sender_root_id, my_root_cached) {
+                            (link_ui::SpeakerRole::MyHuman, who_native(people, inner.sender_root_id), "")
+                          } else {
+                            (link_ui::SpeakerRole::PeerHuman, who_native(people, inner.sender_root_id), "")
+                          }
                         }
                       }
                     }
@@ -3122,7 +3137,7 @@ fn read_and_tell_all_native(
           "disconnected"
         }
         ch_statuses.push(if status_srv.length() > 0 { status_srv } else { "active" })
-        emit_channel_meeting_native(cid, item, emit)
+        emit_channel_meeting_native(cfg.home_dir, cid, item, emit)
         ch_recs.push(link_ui::ChannelRecoverability::{
           channel_id: cid,
           channel_name: ch_label,
@@ -10376,22 +10391,174 @@ fn dispatch_cmd_native(
   }
 }
 
-fn emit_channel_meeting_native(cid : String, item : json::Json, emit : (link_ui::Ev) -> Unit) -> Unit {
+let MEETING_STARTED_COOLDOWN_MS : Int64 = 55000L
+let NATIVE_ACTIVE_MEETING_CALL_ID : Mutex[Map[String, String]] = Mutex::new(Map::new())
+let NATIVE_HANDOFF_STARTED_AT_MS : Mutex[Map[String, Int64]] = Mutex::new(Map::new())
+
+fn remember_active_meeting_call_id_native(home_dir : String, cid : String, call_id_opt : Option[String]) -> Unit {
+  if cid.length() == 0 { return () }
+  let key = home_dir + "\n" + cid
+  NATIVE_ACTIVE_MEETING_CALL_ID.with_lock(fn(m : Map[String, String]) -> Unit {
+    match call_id_opt {
+      Some(call_id) if call_id != "" && link_core::valid_meeting_call_id(call_id) => m.set(key, call_id)
+      _ => m.remove(key)
+    }
+  })
+}
+
+fn lookup_active_meeting_call_id_native(home_dir : String, cid : String) -> String {
+  if cid.length() == 0 { return "" }
+  let key = home_dir + "\n" + cid
+  NATIVE_ACTIVE_MEETING_CALL_ID.with_lock(fn(m : Map[String, String]) -> String {
+    m.get(key).unwrap_or("")
+  })
+}
+
+fn claim_meeting_started_cooldown_native(home_dir : String, cid : String, call_id : String, now_ms : Int64) -> (Bool, Option[Int64]) {
+  let key = home_dir + "\n" + cid + "\n" + call_id
+  NATIVE_HANDOFF_STARTED_AT_MS.with_lock(fn(m : Map[String, Int64]) -> (Bool, Option[Int64]) {
+    let prev = m.get(key)
+    match prev {
+      Some(last_ms) if now_ms >= last_ms && now_ms - last_ms < MEETING_STARTED_COOLDOWN_MS => return (false, prev)
+      _ => ()
+    }
+    if m.length() >= 64 {
+      let stale : Array[String] = []
+      for k in m.keys() {
+        match m.get(k) {
+          Some(v) if now_ms >= v && now_ms - v >= 600000L => stale.push(k)
+          _ => ()
+        }
+      }
+      for k in stale { m.remove(k) }
+    }
+    m.set(key, now_ms)
+    (true, prev)
+  })
+}
+
+fn rollback_meeting_started_cooldown_native(home_dir : String, cid : String, call_id : String, claimed_ms : Int64, prev : Option[Int64]) -> Unit {
+  let key = home_dir + "\n" + cid + "\n" + call_id
+  NATIVE_HANDOFF_STARTED_AT_MS.with_lock(fn(m : Map[String, Int64]) -> Unit {
+    if m.get(key) == Some(claimed_ms) {
+      match prev {
+        Some(p) => m.set(key, p)
+        None => m.remove(key)
+      }
+    }
+  })
+}
+
+fn send_meeting_started_on_handoff_at_native(
+  world : World,
+  cfg : RelayConfig,
+  auth_uid : String,
+  channel_id : String,
+  call_id : String,
+  now_ms : Int64,
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  if call_id.length() == 0 || !link_core::valid_meeting_call_id(call_id) {
+    return ()
+  }
+  let (claimed, prev) = claim_meeting_started_cooldown_native(cfg.home_dir, channel_id, call_id, now_ms)
+  if !claimed {
+    return ()
+  }
+  let rollback = fn() -> Unit {
+    rollback_meeting_started_cooldown_native(cfg.home_dir, channel_id, call_id, now_ms, prev)
+  }
+  let body_json = match link_core::encode_meeting_lifecycle(link_core::MeetingKind::Started, call_id, false, 0L, "") {
+    Ok(s) => s
+    Err(_) => {
+      rollback()
+      return ()
+    }
+  }
+  let shown_text = link_core::meeting_default_text(link_core::MeetingKind::Started, 0L)
+  SENDING.with_lock(fn(_u : Int) -> Unit {
+    let with = match ready_to_send_native(world, cfg, auth_uid, channel_id, emit) {
+      Ok(v) => v
+      Err(e) => {
+        rollback()
+        log_fault_native(world, "failed to prepare meeting started on handoff", e)
+        return ()
+      }
+    }
+    let msg_id = match new_uuid_v4(world) {
+      Ok(u) => u
+      Err(e) => {
+        wipe_bytes(with.sk_sign)
+        rollback()
+        log_fault_native(world, "failed to generate meeting started msg id", e)
+        return ()
+      }
+    }
+    let send_res = send_channel_envelope_with_id_native(
+      world, cfg, auth_uid, channel_id, msg_id, "text", body_json,
+      with.dev_id, with.root_id, with.sender_seq, with.sk_sign, with.key,
+      with.epoch, with.roster_seq, with.roster_head, with.tail_seq, with.tail_hash,
+    )
+    wipe_bytes(with.sk_sign)
+    match send_res {
+      Ok(sent) => {
+        remember_active_meeting_call_id_native(cfg.home_dir, channel_id, Some(call_id))
+        let shown_seq = match load_json_state_checked(world, cfg.home_dir, "channel_" + channel_id) {
+          Ok(Some(ch)) => ch.get_i64("last_seq").unwrap_or(0L)
+          _ => 0L
+        }
+        let _ = advance_channel_chain_tail_native(
+          world, cfg.home_dir, channel_id, sent.epoch_id, sent.k_epoch, sent.roster_seq,
+          sent.roster_head, sent.seq, sent.msg_hash, with.sender_seq,
+        )
+        let ev_msg = link_ui::ChatMessage::{
+          channel_id: channel_id,
+          seq: sent.seq,
+          epoch_id: sent.epoch_id,
+          sender_kind: link_ui::SenderKind::HumanDevice,
+          who: link_ui::Who::nobody(),
+          ai: "",
+          note: link_ui::ChatNote::Said,
+          body: shown_text,
+          sent_at_ms: now_ms,
+          row: 0L,
+          speaker_role: link_ui::SpeakerRole::SystemNote,
+        }
+        tell_native(cfg.home_dir, link_ui::Ev::HydrateMessage(ev_msg), emit)
+        keep_messages_native(world, cfg.home_dir, channel_id, [ev_msg], false)
+        if sent.seq > shown_seq + 1L {
+          let _ = catch_up_channel_from_last_seq_native(world, cfg, channel_id, emit)
+        }
+      }
+      Err(e) => {
+        rollback()
+        log_fault_native(world, "failed to send meeting started on handoff", e)
+      }
+    }
+  })
+}
+
+fn emit_channel_meeting_native(home_dir : String, cid : String, item : json::Json, emit : (link_ui::Ev) -> Unit) -> Unit {
   if cid.length() == 0 { return () }
   match item.get("active_meeting") {
     Some(m) => {
       let call_id = m.get_str("call_id").unwrap_or("")
       if call_id != "" && link_core::valid_meeting_call_id(call_id) {
+        remember_active_meeting_call_id_native(home_dir, cid, Some(call_id))
         emit(link_ui::Ev::ChannelMeeting(cid, Some(link_ui::ActiveMeeting::{
           call_id,
           started_at_ms: m.get_i64("started_at_ms").unwrap_or(0L),
           ai_transcribing: m.get_bool("ai_transcribing").unwrap_or(false),
         })))
       } else {
+        remember_active_meeting_call_id_native(home_dir, cid, None)
         emit(link_ui::Ev::ChannelMeeting(cid, None))
       }
     }
-    None => emit(link_ui::Ev::ChannelMeeting(cid, None))
+    None => {
+      remember_active_meeting_call_id_native(home_dir, cid, None)
+      emit(link_ui::Ev::ChannelMeeting(cid, None))
+    }
   }
 }
 
@@ -10403,10 +10570,11 @@ fn valid_handoff_token_native(tok : String) -> Bool {
   true
 }
 
-fn open_meeting_in_browser_native(
+fn open_meeting_in_browser_native_at(
   world : World,
   cfg : RelayConfig,
   channel_id : String,
+  now_ms : Int64,
   emit : (link_ui::Ev) -> Unit,
 ) -> Unit {
   if channel_id.length() == 0 || channel_id.contains("/") || channel_id.contains("..") || channel_id.contains("?") || channel_id.contains("#") {
@@ -10433,7 +10601,25 @@ fn open_meeting_in_browser_native(
     emit(link_ui::Ev::StatusNotice(link_ui::Notice::Unlisted("通话链接无效，请稍后重试")))
     return ()
   }
+  let resp_call_id = j.get_str("call_id").unwrap_or("")
+  let call_id = if resp_call_id != "" && link_core::valid_meeting_call_id(resp_call_id) {
+    resp_call_id
+  } else {
+    lookup_active_meeting_call_id_native(cfg.home_dir, channel_id)
+  }
+  if call_id != "" {
+    send_meeting_started_on_handoff_at_native(world, cfg, user_id, channel_id, call_id, now_ms, emit)
+  }
   emit(link_ui::Ev::OpenUrl("https://monoid.link/#call=" + tok))
+}
+
+fn open_meeting_in_browser_native(
+  world : World,
+  cfg : RelayConfig,
+  channel_id : String,
+  emit : (link_ui::Ev) -> Unit,
+) -> Unit {
+  open_meeting_in_browser_native_at(world, cfg, channel_id, clock_now_ms(world), emit)
 }
 
 /// Dispatch real REST & v1.1 protocol calls from the worker thread without retaining

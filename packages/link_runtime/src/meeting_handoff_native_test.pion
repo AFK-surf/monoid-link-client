@@ -1,0 +1,220 @@
+// Native meeting handoff recovery tests (P1-1):
+// - `open_meeting_in_browser_native_at` sends E2EE `meeting.started` on handoff success
+// - 55s cooldown dedups rapid clicks and resends after >= 55s
+// - legacy handoff response omitting `call_id` falls back to active_meeting from channel sync
+// - incoming `meeting.started` decrypts to concise SystemNote, never raw JSON.
+
+import "json"
+import "link_core"
+import "link_ui"
+
+test "open_meeting_in_browser_native sends E2EE meeting.started with 55s cooldown and legacy call_id fallback" (w : World) {
+  let (lin, maya, _) = ao_people()
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let url = "http://127.0.0.1:" + port.to_string()
+  let home_lin = ao_home(w, port) + "-mh-lin"
+  let home_maya = ao_home(w, port) + "-mh-maya"
+  TEST_RETRY_CAP_MS_BY_HOME.update(fn(m : Map[String, Int]) -> Map[String, Int] {
+    let _ = m.set(home_lin, 5)
+    let _ = m.set(home_maya, 5)
+    m
+  })
+  seed_local_test_account(w, home_lin, url, lin.uid, lin.dev, lin.root, lin.head, lin.sk_sign, lin.sk_box, lin.pk_sign, lin.pk_box, ao_t0)
+  seed_local_test_account(w, home_maya, url, maya.uid, maya.dev, maya.root, maya.head, maya.sk_sign, maya.sk_box, maya.pk_sign, maya.pk_box, ao_t0)
+  keep_keys_in_native(home_lin, KeyStore::InFiles)
+  keep_keys_in_native(home_maya, KeyStore::InFiles)
+
+  let cfg_lin = RelayConfig::{ base_url: url, session_token: "tok-lin", home_dir: home_lin, root_home_dir: home_lin }
+  let cfg_maya = RelayConfig::{ base_url: url, session_token: "tok-maya", home_dir: home_maya, root_home_dir: home_maya }
+  let mut start = AoAnswers::{ rows: [] }
+  for p in [lin, maya] {
+    start = bl_set(start, "me " + p.uid, json::Json::obj([("user_id", bl_text(p.uid)), ("handle", bl_text(p.handle)), ("display_name", bl_text(p.name))]))
+    start = bl_set(start, "/api/v1/users/" + p.uid + "/keychain", json::Json::obj([("entries", json::Json::arr([p.entry, p.entry2]))]))
+  }
+  for s in [("/api/v1/links", "{\"links\":[]}"), ("/api/v1/friends", "{\"friends\":[]}"), ("/api/v1/friends/requests", "{\"incoming\":[],\"outgoing\":[]}"), ("rooms", "{\"rooms\":[]}")] {
+    start = ao_put(start, s.0, s.1)
+  }
+
+  let lin_uid = lin.uid
+  let maya_uid = maya.uid
+  let answers = Mutex::new(start)
+  let handoff_resp = Mutex::new("{\"handoff_token\":\"tok_h_1\",\"call_id\":\"call-mh-1\"}")
+  let env_posts : Mutex[Array[String]] = Mutex::new([])
+  let handoff_count = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        let raw = mock_http_read_full(w, cfd)
+        let (method, path, body) = mock_http_req_target(raw)
+        if path == "/quit" { mock_http_reply(w, cfd, 200, "{}"); tcp_close(w, cfd); break }
+        let uid = if str_contains(raw, "tok-maya") { maya_uid } else { lin_uid }
+        if method == "POST" && path.ends_with("/meeting/handoff") {
+          let _ = handoff_count.fetch_add(1)
+          let mut reply = ""
+          handoff_resp.with_lock(fn(v) { reply = v })
+          mock_http_reply(w, cfd, 200, reply)
+        } else if method == "POST" {
+          if path.ends_with("/envelopes") {
+            env_posts.with_lock(fn(v) { v.push(body) })
+          }
+          let mut st = 200
+          let mut said = "{}"
+          answers.update(fn(old : AoAnswers) -> AoAnswers {
+            let (rs, ra, next) = bl_take(old, uid, path, body, clock_now_ms(w))
+            st = rs
+            said = ra
+            next
+          })
+          mock_http_reply(w, cfd, st, said)
+        } else {
+          let mut out = ""
+          answers.with_lock(fn(v : AoAnswers) -> Unit { out = bl_get(v, uid, path) })
+          mock_http_reply(w, cfd, if out == "" { 404 } else { 200 }, if out == "" { ao_error(404) } else { out })
+        }
+        tcp_close(w, cfd)
+      }
+    })
+
+    let cid = match make_chat_native(w, cfg_lin, "", "persistent", 0L, for_join_link=true) {
+      Ok(id) => id
+      Err(e) => panic("make_chat_native failed: " + e)
+    }
+    let ch_key_json_init = ao_ok(load_json_state_checked(w, home_lin, "channel_" + cid)).unwrap_or(json::Json::null())
+    debug_assert(b64_decode_or_empty(ch_key_json_init.get_str("k_epoch").unwrap_or("")).length() == 32, "expected 32-byte epoch key")
+
+    // Also add Maya to the room so we can verify incoming decryption path renders SystemNote, not raw JSON.
+    let link_ev : Array[link_ui::Ev] = []
+    debug_assert(give_link_native(w, cfg_lin, cid, fn(ev : link_ui::Ev) -> Unit { link_ev.push(ev) }, fallback_task=BL_TASK), "give_link_native failed")
+    let mut join_url = ""
+    for ev in link_ev {
+      match ev {
+        link_ui::Ev::LinkReady(_, u) | link_ui::Ev::LinkReadyFor(_, _, u) => join_url = u
+        _ => ()
+      }
+    }
+    handle_cmd_native(w, cfg_maya, link_ui::Cmd::OpenLink(join_url), fn(_ev : link_ui::Ev) -> Unit {})
+    handle_cmd_native(w, cfg_maya, link_ui::Cmd::EnterByLink, fn(_ev : link_ui::Ev) -> Unit {})
+
+    let opened_urls : Array[String] = []
+    let hydrated_msgs : Array[link_ui::ChatMessage] = []
+    let emit = fn(ev : link_ui::Ev) -> Unit {
+      match ev {
+        link_ui::Ev::OpenUrl(u) => opened_urls.push(u)
+        link_ui::Ev::HydrateMessage(m) => hydrated_msgs.push(m)
+        _ => ()
+      }
+    }
+
+    // 1. First handoff at t0 -> sends 1 E2EE meeting.started + emits OpenUrl.
+    let t0 = 1700000000000L
+    open_meeting_in_browser_native_at(w, cfg_lin, cid, t0, emit)
+    debug_assert(opened_urls.length() == 1 && opened_urls[0] == "https://monoid.link/#call=tok_h_1", "first OpenUrl mismatch")
+    let mut n_posts = 0
+    let mut first_post = ""
+    env_posts.with_lock(fn(v) { n_posts = v.length(); if v.length() > 0 { first_post = v[0] } })
+    debug_assert(n_posts == 1, "expected 1 envelope POST on first handoff, got " + n_posts.to_string())
+    debug_assert(hydrated_msgs.length() == 1, "expected 1 hydrated message")
+    debug_assert(hydrated_msgs[0].body == "发起了通话", "hydrated body must not be raw JSON: " + hydrated_msgs[0].body)
+    debug_assert(hydrated_msgs[0].speaker_role == link_ui::SpeakerRole::SystemNote, "hydrated role must be SystemNote")
+
+    // Verify encrypted envelope matches web `meeting.started` JSON strictly.
+    let pj = json::parse(first_post).unwrap_or(json::Json::null())
+    let nonce = b64_decode_or_empty(pj.get_str("nonce_b64").unwrap_or(""))
+    let ct = b64_decode_or_empty(pj.get_str("ct_b64").unwrap_or(""))
+    let cmid = pj.get_str("client_msg_id").unwrap_or("")
+    let ep_id = pj.get_i64("expected_epoch_id").unwrap_or(1L)
+    let ch_now = ao_ok(load_json_state_checked(w, home_lin, "channel_" + cid)).unwrap_or(json::Json::null())
+    let k_epoch = lookup_cached_epoch_key_native(ch_now, ep_id).unwrap_or(b64_decode_or_empty(ch_now.get_str("k_epoch").unwrap_or("")))
+    let pt = match open_envelope_native(k_epoch, nonce, cid, ep_id, cmid, ct) {
+      Ok(b) => b
+      Err(e) => panic("open_envelope_native failed: " + e)
+    }
+    let inner = match link_core::envelope_inner_from_cbor_bytes(pt) {
+      Ok(i) => i
+      Err(e) => panic("envelope_inner decode failed: " + link_core::core_error_message(e))
+    }
+    let mev = match link_core::parse_meeting_message(inner.body_json) {
+      Ok(ev) => ev
+      Err(e) => panic("parse_meeting_message failed: " + link_core::core_error_message(e))
+    }
+    debug_assert(mev.kind == link_core::MeetingKind::Started, "must be started kind")
+    debug_assert(mev.call_id == "call-mh-1", "call_id mismatch: " + mev.call_id)
+    debug_assert(!mev.ai_transcribing, "ai_transcribing must be false")
+    debug_assert(mev.text == "发起了通话", "text mismatch: " + mev.text)
+
+    // 2. Rapid repeat within 55s (+54_000ms) -> deduped (still opens URL, no new envelope POST).
+    handoff_resp.update(fn(_old : String) -> String { "{\"handoff_token\":\"tok_h_2\",\"call_id\":\"call-mh-1\"}" })
+    open_meeting_in_browser_native_at(w, cfg_lin, cid, t0 + 54000L, emit)
+    env_posts.with_lock(fn(v) { n_posts = v.length() })
+    debug_assert(n_posts == 1, "click within 55s must be deduped, got " + n_posts.to_string())
+    debug_assert(opened_urls.length() == 2, "second click must still emit OpenUrl")
+
+    // 3. After >= 55s (+55_000ms) -> resends a fresh meeting.started with higher seq!
+    let msgs_before_resend = hydrated_msgs.length()
+    open_meeting_in_browser_native_at(w, cfg_lin, cid, t0 + 55000L, emit)
+    env_posts.with_lock(fn(v) { n_posts = v.length() })
+    debug_assert(n_posts == 2, "click after 55s must resend meeting.started, got " + n_posts.to_string())
+    let mut max_seq_after = 0L
+    for m in hydrated_msgs {
+      debug_assert(!m.body.contains("\"meeting\""), "hydrated body must never expose raw meeting JSON: " + m.body)
+      if m.seq > max_seq_after { max_seq_after = m.seq }
+    }
+    debug_assert(hydrated_msgs.length() > msgs_before_resend && max_seq_after > hydrated_msgs[0].seq, "second started must have higher seq")
+
+    // 4. Legacy handoff response WITHOUT call_id falls back to active_meeting remembered by emit_channel_meeting_native.
+    let active_item = json::parse("{\"active_meeting\":{\"call_id\":\"call-legacy-99\",\"started_at_ms\":1700000000000,\"ai_transcribing\":false}}").unwrap_or(json::Json::null())
+    emit_channel_meeting_native(home_lin, cid, active_item, fn(_ev : link_ui::Ev) -> Unit {})
+    handoff_resp.update(fn(_old : String) -> String { "{\"handoff_token\":\"tok_h_legacy\"}" })
+    open_meeting_in_browser_native_at(w, cfg_lin, cid, t0 + 56000L, emit)
+    let mut third_post = ""
+    env_posts.with_lock(fn(v) { n_posts = v.length(); if v.length() >= 3 { third_post = v[2] } })
+    debug_assert(n_posts == 3, "legacy handoff without call_id must fall back to active_meeting, got " + n_posts.to_string())
+    let p3 = json::parse(third_post).unwrap_or(json::Json::null())
+    let ep3 = p3.get_i64("expected_epoch_id").unwrap_or(1L)
+    let ch_now3 = ao_ok(load_json_state_checked(w, home_lin, "channel_" + cid)).unwrap_or(json::Json::null())
+    let k_epoch3 = lookup_cached_epoch_key_native(ch_now3, ep3).unwrap_or(b64_decode_or_empty(ch_now3.get_str("k_epoch").unwrap_or("")))
+    let pt3 = match open_envelope_native(
+      k_epoch3,
+      b64_decode_or_empty(p3.get_str("nonce_b64").unwrap_or("")),
+      cid,
+      ep3,
+      p3.get_str("client_msg_id").unwrap_or(""),
+      b64_decode_or_empty(p3.get_str("ct_b64").unwrap_or("")),
+    ) {
+      Ok(b) => b
+      Err(e) => panic("open_envelope_native 3 failed: " + e)
+    }
+    let in3 = match link_core::envelope_inner_from_cbor_bytes(pt3) {
+      Ok(i) => i
+      Err(e) => panic("inner 3 failed: " + link_core::core_error_message(e))
+    }
+    let mev3 = match link_core::parse_meeting_message(in3.body_json) {
+      Ok(ev) => ev
+      Err(e) => panic("parse 3 failed: " + link_core::core_error_message(e))
+    }
+    debug_assert(mev3.call_id == "call-legacy-99", "fallback call_id mismatch: " + mev3.call_id)
+
+    // 5. Verify Maya syncing incoming meeting.started sees SystemNote with concise text, never raw JSON.
+    let maya_sout = sync_channel_from_seq_native(w, cfg_maya, cid, maya.uid, "os_keyring", 0L)
+    let mut saw_started_note = false
+    for m in maya_sout.messages {
+      debug_assert(!m.body.contains("\"meeting\""), "incoming message body must never expose raw meeting JSON: " + m.body)
+      if m.body == "发起了通话" && m.speaker_role == link_ui::SpeakerRole::SystemNote {
+        saw_started_note = true
+      }
+    }
+    debug_assert(saw_started_note, "Maya must see incoming meeting.started as SystemNote")
+
+    ao_ask(w, port, "/quit")
+  })
+  tcp_close(w, lfd)
+  TEST_RETRY_CAP_MS_BY_HOME.update(fn(m : Map[String, Int]) -> Map[String, Int] {
+    let _ = m.remove(home_lin)
+    let _ = m.remove(home_maya)
+    m
+  })
+}
