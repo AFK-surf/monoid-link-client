@@ -1,0 +1,263 @@
+// Tests for single-chat deletion (`Cmd::DeleteChat` / `Ev::ChatDeleted`).
+
+import "json"
+import "link_core"
+import "link_model" as link_ui
+
+fn dc_has_ev_deleted(evs : Array[link_ui::Ev], cid : String) -> Bool {
+  for ev in evs {
+    if ev is link_ui::Ev::ChatDeleted(id) && id == cid { return true }
+  }
+  false
+}
+
+fn dc_has_not_deleted(evs : Array[link_ui::Ev]) -> Bool {
+  for ev in evs {
+    if ev is link_ui::Ev::StatusNotice(link_ui::Notice::NotDeleted) { return true }
+  }
+  false
+}
+
+fn dc_has_unseen_none(evs : Array[link_ui::Ev], cid : String) -> Bool {
+  for ev in evs {
+    if ev is link_ui::Ev::Unseen(id, link_ui::Unseen::Nothing) && id == cid { return true }
+  }
+  false
+}
+
+fn dc_setup_local_state(cid : String, begun : Begun, over : Bool, over_reason : String) -> (SiWorld, SiDevice, WebRuntime, Array[link_ui::Ev]) {
+  let w = si_world()
+  let d = w.device("phone", true)
+  let evs : Array[link_ui::Ev] = []
+  d.hears_of = fn(ev : link_ui::Ev) -> Unit { evs.push(ev) }
+  w.opens(d)
+  let r = d.run().first()
+  let ch = StoredChannel::{
+    ..StoredChannel::bare(cid),
+    begun,
+    over,
+    over_reason,
+    current_epoch: 1L,
+    last_seq: 1L,
+  }
+  r.state.upsert_channel(ch)
+  r.state.upsert_msg(StoredMsg::{
+    channel_id: cid, seq: 1L, epoch_id: 1L, sender_kind: "human", sender_id: "u-1", sender_name: "Lin",
+    from_me: true, speaker_role: "my_human", owner_known: true, owner_name: "Lin", agent_label: "",
+    body: "hello", sent_at_ms: 1700000000001L, client_msg_id: "cm-1", msg_hash_b64: "", is_unread: false, rest: [],
+  })
+  r.state.upsert_unsent(StoredUnsent::new(cid, "req-1", "draft", "cm-u1", 1700000000002L, "not_sent", "offline"))
+  r.state.upsert_pending_invite(PendingInvite::{
+    link_id: "lnk-1", channel_id: cid, pk_invite_b64: b64u(mk_seed(7)), link_mode: "persistent",
+    agent_label: "AI", expires_at_ms: 1700000099000L, local_deadline_ms: 1700000099000L,
+    wait_stopped: false, words_out: false, made_by: "",
+  })
+  r.state.chat_up = Some(cid)
+  r.waits.set(cid, [])
+  r.unseen_told.set(cid, link_ui::Unseen::Said)
+  save_state(r)
+  evs.clear()
+  (w, d, r, evs)
+}
+
+test "deleting a local-only chat purges immediately even offline" {
+  let cid = "ch-local-only"
+  let (w, d, r, evs) = dc_setup_local_state(cid, Begun::Here, false, "")
+  d.online = false
+  w.asked.clear()
+  d.run().asked(link_ui::Cmd::DeleteChat(cid))
+  debug_assert(w.asked.length() == 0, "local-only delete must not call server")
+  debug_assert(r.state.find_channel(cid) is None, "channel removed")
+  debug_assert(r.state.messages.length() == 0, "messages removed")
+  debug_assert(r.state.unsent.length() == 0, "unsent removed")
+  debug_assert(r.state.pending_invites.length() == 0, "pending invites removed")
+  debug_assert(r.state.chat_up == Some(""), "chat_up cleared")
+  debug_assert(r.unseen_told.get(cid) is None && r.waits.get(cid) is None, "unseen maps cleaned")
+  debug_assert(has_str(r.state.deleted_channel_ids, cid), "deleted_channel_ids recorded")
+  debug_assert(dc_has_ev_deleted(evs, cid), "ChatDeleted emitted")
+  debug_assert(dc_has_unseen_none(evs, cid), "Unseen::Nothing emitted")
+  // Reloading persisted state preserves deletion and does not resurrect channel.
+  let raw = d.kept.get("@0").unwrap_or("")
+  let reloaded = match WebState::from_json_str(raw) { Ok(st) => st; Err(e) => panic(e) }
+  debug_assert(reloaded.find_channel(cid) is None && has_str(reloaded.deleted_channel_ids, cid), "persisted deletion")
+}
+
+test "deleting an already-left or ended-by chat purges locally even offline" {
+  for reason in ["left", "ended_by"] {
+    let cid = "ch-ended-" + reason
+    let (w, d, r, evs) = dc_setup_local_state(cid, Begun::There, true, reason)
+    d.online = false
+    w.asked.clear()
+    d.run().asked(link_ui::Cmd::DeleteChat(cid))
+    debug_assert(w.asked.length() == 0, reason + ": must not hit server")
+    debug_assert(r.state.find_channel(cid) is None, reason + ": channel removed")
+    debug_assert(has_str(r.state.deleted_channel_ids, cid), reason + ": recorded deleted")
+    debug_assert(dc_has_ev_deleted(evs, cid), reason + ": ChatDeleted emitted")
+  }
+}
+
+test "deleting an active server chat with my AI kicks the AI before removing self" {
+  let (me, _, rs0) = al_chat()
+  let w = si_world()
+  w.now = al_now
+  let d = w.device("computer", false)
+  let evs : Array[link_ui::Ev] = []
+  d.hears_of = fn(ev : link_ui::Ev) -> Unit { evs.push(ev) }
+  me.account_type = "guest"
+  me.keychain_uploaded = true
+  me.session_token = "session of " + me.device_id
+  let entries = [must_core(link_core::person_entry_from_cbor_bytes(b64u_or_empty(me.keychain_entries_b64[0])), "chain")]
+  w.people.push(PtPerson::{ uid: me.user_id, entries })
+  w.sessions.set(me.device_id, me.user_id)
+  let ch = StoredChannel::{
+    ..StoredChannel::bare(chat_id),
+    begun: Begun::There,
+    current_epoch: rs0.current_epoch,
+    roster_seq: rs0.roster_seq,
+    roster_head_b64: b64u(rs0.head_hash),
+  }
+  for ep in 1L..=rs0.current_epoch { ch.set_epoch_key(ep, b64u(key_of(ep))) }
+  me.channels.push(ch)
+  d.kept.set("@0", me.to_json_str())
+  d.kept.set("n@0", "0")
+  w.opens(d)
+  let r = d.run().first()
+
+  // Build initial roster entries JSON matching rs0 (create + join-link + join + 3 agent admits).
+  let (me2, them, _) = al_chat()
+  let them_entries = [must_core(link_core::person_entry_from_cbor_bytes(b64u_or_empty(them.keychain_entries_b64[0])), "them chain")]
+  w.people.push(PtPerson::{ uid: them.user_id, entries: them_entries })
+  let start = new_chat(me2)
+  let e_create = first_entry(me2)
+  let link = must_str(make_link(me2, mk_seed(501), start, "look at the logs", [(1L, key_of(1L))], made_ms, told_random(1)), "link")
+  let e_link_j = must_some(must_json(link.body).get("entry"), "join link entry")
+  let e_join = coming_in(them, link.roster, secret_of(link))
+  let rs_joined = must_core(link_core::apply_roster_entry(link.roster, e_join, [as_member(me2), as_member(them)]), "joined")
+  let (e_ai1, rs_ai1) = al_lets_in(me2, rs_joined, [me2, them], al_first, 61)
+  let (e_ai_them, rs_ai2) = al_lets_in(them, rs_ai1, [me2, them], al_theirs, 63)
+  let (e_ai2, rs_ai3) = al_lets_in(me2, rs_ai2, [me2, them], al_second, 62)
+  let entries_json : Array[json::Json] = [
+    must_str(roster_entry_json_obj(e_create, start.head_hash), "create json"),
+    e_link_j,
+    must_str(roster_entry_json_obj(e_join, rs_joined.head_hash), "join json"),
+    must_str(roster_entry_json_obj(e_ai1, rs_ai1.head_hash), "ai1 json"),
+    must_str(roster_entry_json_obj(e_ai_them, rs_ai2.head_hash), "ai_them json"),
+    must_str(roster_entry_json_obj(e_ai2, rs_ai3.head_hash), "ai2 json"),
+  ]
+  let mut cur_rs = rs_ai3
+  let mut roster_posts : Array[String] = []
+  w.says = fn(asked : String) -> Option[(Int, String)] {
+    if asked == "GET channels/" + chat_id {
+      return Some((200, "{\"roster_seq\":\{cur_rs.roster_seq},\"roster_head\":\"" + b64u(cur_rs.head_hash) + "\"}"))
+    }
+    if asked == "GET channels/" + chat_id + "/roster" {
+      return Some((200, json_str(json::Json::obj([("roster_entries", json::Json::arr(entries_json))]))))
+    }
+    if asked == "POST channels/" + chat_id + "/roster" || (asked.starts_with("POST channels/" + chat_id + "/links/") && asked.ends_with("/disconnect")) {
+      let body = w.bodies[w.bodies.length() - 1]
+      let j = must_json(body)
+      let entry_j = must_some(match j.get("entry") {
+        Some(e) => Some(e)
+        None => match j.get_array("roster_entries") { Some(arr) if arr.length() > 0 => Some(arr[0]); _ => None }
+      }, "entry")
+      let parsed = must_core(link_core::roster_entry_from_cbor_bytes(b64u_or_empty(entry_j.get_str("entry_b64").unwrap_or(""))), "parsed entry")
+      let kind = parsed.kind.as_str()
+      let target = parsed.payload.link_id.unwrap_or(parsed.payload.member_user_id.unwrap_or(""))
+      roster_posts.push(kind + ":" + target)
+      entries_json.push(entry_j)
+      cur_rs = must_str(replay_roster_json_verified(chat_id, entries_json, [as_member(me2), as_member(them)]), "replay").roster
+      return Some((201, "{\"roster_seq\":\{cur_rs.roster_seq},\"roster_head\":\"" + b64u(cur_rs.head_hash) + "\"}"))
+    }
+    None
+  }
+  evs.clear()
+  d.run().asked(link_ui::Cmd::DeleteChat(chat_id))
+  w.settle()
+  // Both of my AIs must be kicked BEFORE member.remove(self), and peer's AI must NOT be touched.
+  let dbg = "asked=" + w.asked.join(" | ") + " evs=" + evs.length().to_string() + " deleted=" + dc_has_ev_deleted(evs, chat_id).to_string() + " not_del=" + dc_has_not_deleted(evs).to_string()
+  debug_assert(roster_posts.length() == 3, "expected 2 AI kicks + 1 self remove, got " + roster_posts.join(", ") + " :: " + dbg)
+  debug_assert(roster_posts[0] == "agent.kick:" + al_first, "first kick my first AI: " + roster_posts[0])
+  debug_assert(roster_posts[1] == "agent.kick:" + al_second, "second kick my second AI: " + roster_posts[1])
+  debug_assert(roster_posts[2] == "member.remove:" + me.user_id, "last remove self: " + roster_posts[2])
+  debug_assert(r.state.find_channel(chat_id) is None, "purged locally")
+  debug_assert(has_str(r.state.deleted_channel_ids, chat_id), "recorded deleted")
+  debug_assert(dc_has_ev_deleted(evs, chat_id), "ChatDeleted emitted")
+}
+
+test "deleting a peer_left chat removes self on server and prevents backfill resurrection" {
+  let w = bg_world()
+  let d = w.device("computer", phone=false)
+  let evs : Array[link_ui::Ev] = []
+  d.d.hears_of = fn(ev : link_ui::Ev) -> Unit { evs.push(ev) }
+  w.w.opens(d.d)
+  let _ = d.asks([link_ui::Cmd::StartChatLinkOnly("plan", "r-1", "c-1")])
+  let r = d.d.run().first()
+  debug_assert(r.state.channels.length() == 1, "one chat created")
+  let cid = r.state.channels[0].channel_id
+  // Mark peer_left locally (self is STILL in the server roster!).
+  let ch = must_some(r.state.find_channel(cid), "chat")
+  ch.over = true
+  ch.over_reason = "peer_left"
+  r.state.upsert_channel(ch)
+  save_state(r)
+  evs.clear()
+  d.d.run().asked(link_ui::Cmd::DeleteChat(cid))
+  w.w.settle()
+  let bg = must_some(w.chat(cid), "server chat")
+  debug_assert(bg.left, "peer_left delete must still remove self on server")
+  debug_assert(r.state.find_channel(cid) is None, "purged locally")
+  debug_assert(has_str(r.state.deleted_channel_ids, cid), "deleted_channel_ids recorded")
+  debug_assert(dc_has_ev_deleted(evs, cid), "ChatDeleted emitted")
+  // Backfill must never resurrect the deleted channel.
+  let body = "{\"channels\":[{\"channel_id\":\"" + cid + "\"},{\"channel_id\":\"ch-other\"}]}"
+  let claim = unseen_channel_ids_to_claim(r.state, body)
+  debug_assert(claim == ["ch-other"], "deleted channel skipped by backfill")
+  let mut claimed_cb = true
+  claim_unseen_channel(r, cid, fn(ok : Bool) -> Unit { claimed_cb = ok })
+  debug_assert(!claimed_cb, "claim_unseen_channel refuses deleted channel")
+}
+
+test "deleting a server chat while offline keeps local state and reports NotDeleted" {
+  let w = bg_world()
+  let d = w.device("computer", phone=false)
+  let evs : Array[link_ui::Ev] = []
+  d.d.hears_of = fn(ev : link_ui::Ev) -> Unit { evs.push(ev) }
+  w.w.opens(d.d)
+  let _ = d.asks([link_ui::Cmd::StartChatLinkOnly("offline test", "r-1", "c-1")])
+  let r = d.d.run().first()
+  let cid = r.state.channels[0].channel_id
+  d.d.online = false
+  evs.clear()
+  d.d.run().asked(link_ui::Cmd::DeleteChat(cid))
+  w.w.settle()
+  debug_assert(r.state.find_channel(cid) is Some(_), "must NOT delete locally while offline")
+  debug_assert(!has_str(r.state.deleted_channel_ids, cid), "must NOT record deleted on failure")
+  debug_assert(!dc_has_ev_deleted(evs, cid), "must NOT emit ChatDeleted on failure")
+  debug_assert(dc_has_not_deleted(evs), "must emit NotDeleted notice")
+  // Retrying when back online succeeds.
+  d.d.online = true
+  evs.clear()
+  d.d.run().asked(link_ui::Cmd::DeleteChat(cid))
+  w.w.settle()
+  debug_assert(r.state.find_channel(cid) is None && dc_has_ev_deleted(evs, cid), "retry succeeds")
+}
+
+test "deleting a server chat that returns 404 purges locally" {
+  let w = bg_world()
+  let d = w.device("computer", phone=false)
+  let evs : Array[link_ui::Ev] = []
+  d.d.hears_of = fn(ev : link_ui::Ev) -> Unit { evs.push(ev) }
+  w.w.opens(d.d)
+  let _ = d.asks([link_ui::Cmd::StartChatLinkOnly("gone test", "r-1", "c-1")])
+  let r = d.d.run().first()
+  let cid = r.state.channels[0].channel_id
+  w.refuses = fn(asked : String) -> Option[(Int, String)] {
+    if asked.contains("channels/" + cid) { Some((404, "{\"error\":\"not_found\"}")) } else { None }
+  }
+  evs.clear()
+  d.d.run().asked(link_ui::Cmd::DeleteChat(cid))
+  w.w.settle()
+  debug_assert(r.state.find_channel(cid) is None, "purged on 404")
+  debug_assert(has_str(r.state.deleted_channel_ids, cid), "recorded deleted on 404")
+  debug_assert(dc_has_ev_deleted(evs, cid), "ChatDeleted emitted on 404")
+}
