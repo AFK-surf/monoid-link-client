@@ -91,7 +91,7 @@ test("each control of the site has room for a finger", async t => {
       }
       return [count, small];
     })()`);
-    assert.equal(count, 9);
+    assert.equal(count, 8);
     assert.deepEqual(small, [], String(width));
   }
   // The icon stands alone in the narrow bar. A press beside it, above or below, is still its own.
@@ -220,7 +220,7 @@ test("opening the site keeps the AI fold, human messages and an unfinished new c
     await run('editor.setSelectionRange(0, 3)');
     await roundTrip();
     assert.deepEqual(await read("[editor.value, editor.selectionStart, editor.selectionEnd]"), ["The next chat", 0, 3]);
-    assert(await visible("#setup"));
+    assert(await visible("#home-ai") && await visible("#home-invite"));
   }
 });
 
@@ -268,7 +268,7 @@ test("Back from the first edit returns to the site without losing a selection or
     const initial = await copy();
     await tap("#ime", null, null, true);
     assert(!await visible("#site-bar"));
-    const full = await read('document.querySelector("#copy-ai").innerText');
+    const full = await read('document.querySelector("#home-ai").innerText');
     await type("Friday afternoon");
     await run('editor.setSelectionRange(2, 9, "backward")');
     if (system) await back();

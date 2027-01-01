@@ -33,12 +33,16 @@ test("setup, transcript and history use the same visible rows", async t => {
   await tap("#history");
   await tap('#rooms button[aria-label="新聊天"]');
   await frame();
-  assert.equal(await read("document.querySelector('#setup').innerText.trim()"), "发链接邀请对方\n对方打开即可加入对话\n复制链接");
-  assert(await read("document.querySelector('#step-ai').hidden"));
+  assert(await read("document.getElementById('conversation').classList.contains('blank')"));
+  assert(await read("document.querySelector('#home-ai').hidden"));
+  assert(!await read("document.querySelector('#home-invite').hidden"));
+  assert.equal(await read("document.querySelector('#blank-status').innerText.trim()"), "我的 AI 已加入");
   assert.equal(await read("document.querySelectorAll('#messages .msg-window > *').length"), 0);
   assert(!await read("document.querySelector('#messages').textContent.includes('hidden arrival')"));
   await read('put("hidden opening", false); put("old", true); put("last", true)');
   await frame();
+  assert.equal(await read("document.querySelector('#setup').innerText.trim()"), "发链接邀请对方\n对方打开即可加入对话\n复制链接");
+  assert(await read("document.querySelector('#step-ai').hidden"));
   await read('put("new", true, 2); put("hidden end", false)');
   await frame();
   assert.deepEqual(await read(`[...document.querySelectorAll(".msg-words")].map(e => e.textContent)`), ["new", "last"]);

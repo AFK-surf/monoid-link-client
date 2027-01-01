@@ -10,11 +10,11 @@ test("native chat: copying", { timeout: 45000 }, async t => {
   const { localAI, newDraft, openHistory, mount, run, read, tap, emit, commands, made, known, copied, refused, hint, note, wait, speech } = await copyChat(t);
 
   await t.test("a press copies in its own gesture, before the server knows of the new chat", async () => {
-    for (const [button, kind, text] of [["#copy-ai", "WordsFor", "words for "], ["#invite", "LinkFor", "link into "]]) {
+    for (const [button, kind, text] of [["#home-ai", "WordsFor", "words for "], ["#home-invite", "LinkFor", "link into "]]) {
       await mount();
-      await (button === "#copy-ai" ? localAI() : tap(button));
+      await (button === "#home-ai" ? localAI() : tap(button));
       await newDraft();
-      await (button === "#copy-ai" ? localAI() : tap(button));
+      await (button === "#home-ai" ? localAI() : tap(button));
       const [[, request, card]] = await commands("StartChatLinkOnly");
       const order = (await read("sent")).map(c => c.t);
       assert(order.lastIndexOf(kind) < order.indexOf("StartChatLinkOnly"));
@@ -29,7 +29,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
         assert.equal(await hint(), copied);
         assert.deepEqual((await commands("GaveOut")).at(-1), [{ t: "WordsOf", a: ["id of " + card] }]);
       } else assert.equal(await note(), "已复制，发给对方");
-      await (button === "#copy-ai" ? localAI() : tap(button));
+      await (button === "#home-ai" ? localAI() : tap(button));
       assert.deepEqual((await commands(kind)).at(-1), ["new-chat"], "the next one is for the chat itself");
     }
   });
@@ -40,7 +40,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     await wait(250);
     assert.deepEqual(await read("[gestures, writes, sent]"), [[true], [], []]);
     assert.equal(await hint(), "正在准备…");
-    assert(await read('document.querySelector("#copy-ai").disabled'));
+    assert(await read('document.querySelector("#home-ai").disabled'));
     await run("chat.ready()");
     const [[, request, card]] = await commands("StartChatLinkOnly");
     assert.deepEqual(await read("[gestures, writes]"), [[true], ["words for " + card]]);
@@ -83,7 +83,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     await emit("ChatHere", "first-chat", [], [["L", "Away"]]);
     await tap("#notice button");
     assert.deepEqual(await read("writes"), ["return"]);
-    await tap("#invite");
+    await tap("#home-invite");
     assert.equal(await note(), "已复制，发给对方");
     await run('old.reject(Error("late"))');
     assert.deepEqual(await read("writes"), ["return", "link into first-chat"]);
@@ -124,7 +124,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
   await t.test("a late invitation write leaves the unsent message's copy receipt alone", async () => {
     await mount();
     await run('delayed = "link into first-chat"');
-    await tap("#invite");
+    await tap("#home-invite");
     await emit("HydrateChannel", { ...channel("first-chat"), can_send: false, over: { t: "Over", text: "ended" } });
     await emit("UnsentMessages", [{ channel_id: "first-chat", req_id: "new-chat", at_ms: "500",
       shown_body: "not sent", state: { t: "NotSent", text: "" } }]);
@@ -160,7 +160,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     await localAI();
     await emit("HydrateProfile", "me", "Lin");
     assert.notEqual(await hint(), refused);
-    assert.notEqual(await read('document.querySelector("#copy-ai").innerText'), "再试一次");
+    assert.notEqual(await read('document.querySelector("#home-ai").innerText'), "再试一次");
     assert.deepEqual(await commands("GaveOut"), []);
     await run("old.resolve()");
     assert.equal(await hint(), copied);
@@ -176,7 +176,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     await emit("GivesNot", card, "WordsOf", "id of " + card, "offline");
     await emit("LinkAgainFailed", request, "offline");
     assert.equal(await hint(), "刚才复制的内容不能用。offline");
-    assert.equal(await read('document.querySelector("#copy-ai").textContent'), "再试一次");
+    assert.equal(await read('document.querySelector("#home-ai").textContent'), "再试一次");
     await run('nth = "2nd "');
     await localAI();
     assert.equal((await commands("StartChatLinkOnly")).length, 2);
@@ -186,35 +186,35 @@ test("native chat: copying", { timeout: 45000 }, async t => {
 
     // A link can be on its way to somebody by then: this stays till another one is copied.
     await mount();
-    await tap("#invite");
+    await tap("#home-invite");
     const help = () => read('document.querySelector("#notice").innerText');
     assert.equal(await note(), "已复制，发给对方");
     await emit("GivesNot", "first-chat", "LinkOf", "first-chat", "offline");
     assert.equal(await help(), "刚才复制的内容不能用。offline");
     assert.equal(await note(), "", "it isn't said to be copied as well");
-    assert.equal(await read('document.querySelector("#invite").textContent'), "复制链接");
-    await tap("#invite");
+    assert.equal(await read('document.querySelector("#home-invite").textContent'), "复制邀请链接");
+    await tap("#home-invite");
     assert.equal(await help(), "");
     assert.equal(await note(), "已复制，发给对方");
 
     await mount(true, 1280);
-    await tap("#invite");
-    assert.equal(await read('document.querySelector("#invite").textContent'), "已复制");
+    await tap("#home-invite");
+    assert.equal(await read('document.querySelector("#home-invite").textContent'), "已复制");
     await emit("GivesNot", "first-chat", "LinkOf", "first-chat", "offline");
     assert.equal(await help(), "刚才复制的内容不能用。offline");
-    assert.equal(await read('document.querySelector("#invite").textContent'), "复制链接");
+    assert.equal(await read('document.querySelector("#home-invite").textContent'), "复制邀请链接");
   });
 
   await t.test("the copy receipt stays in the same pill in every language", async () => {
-    const box = () => read('document.querySelector("#invite").getBoundingClientRect().toJSON()');
-    const text = () => read('document.querySelector("#invite span").textContent');
+    const box = () => read('document.querySelector("#home-invite").getBoundingClientRect().toJSON()');
+    const text = () => read('document.querySelector("#home-invite span").textContent');
     for (const width of [390, 1280]) {
       for (const lang of locales) {
         const words = chatWords(lang);
         await mount(true, width, lang);
-        assert.equal(await text(), words.inviteShort);
+        assert.equal(await text(), width < 768 ? words.inviteShort : words.invite);
         const before = await box();
-        await tap("#invite");
+        await tap("#home-invite");
         assert.equal(await text(), words.copied);
         assert.deepEqual(await box(), before, lang);
       }
@@ -223,7 +223,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
 
   await t.test("a link counts as out once it is copied and its chat has a name, whichever comes first", async () => {
     const out = [[{ t: "LinkOf", a: ["new-chat"] }]];
-    const title = () => read('document.querySelector("#invite").textContent');
+    const title = () => read('document.querySelector("#home-invite").textContent');
     for (const first of ["copied", "made", "refused"]) {
       await mount();
       await run('gives = ({ a: [place] }) => chat.receive({ t: "Gives", a: [place, "LinkOf", place, "the link", "20000"] })');
@@ -240,7 +240,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
           window.prepare = fn;
           window.setTimeout = later;
         };`);
-      await tap("#invite");
+      await tap("#home-invite");
       const [[, request]] = await commands("StartChatLinkOnly");
       assert.deepEqual(await commands("GaveOut"), []);
       if (first === "copied") assert.equal(await title(), "已复制");
@@ -257,12 +257,12 @@ test("native chat: copying", { timeout: 45000 }, async t => {
         }
       }
       assert.deepEqual(await commands("GaveOut"), first === "refused" ? [] : out);
-      assert.equal(await title(), first === "refused" ? "复制链接" : "已复制");
+      assert.equal(await title(), first === "refused" ? "复制邀请链接" : "已复制");
     }
   });
 
   await t.test("a link that is out and lets nobody in yet says so in its chat and on the list, till it does", async () => {
-    const seen = () => read(`["#step-ai strong", "#invite", "#chat-note", "#notice", "#ai-status"].map(s => {
+    const seen = () => read(`["#home-ai", "#home-invite", "#chat-note", "#notice", "#blank-status"].map(s => {
       const node = document.querySelector(s);
       return node.offsetWidth ? node.innerText : "";
     })`);
@@ -276,20 +276,21 @@ test("native chat: copying", { timeout: 45000 }, async t => {
     };
     const waits = yes => emit("LinkWaits", "first-chat", yes);
     const [title, more] = ["链接还没生效", "联网后回到这里，会自动重试。"];
-    const steps = (warning = "", link = "复制链接") => ["拉入你的 AI", link, "", warning, "选 Comma 或本地 AI"];
     for (const width of [390, 1280]) {
+      const linkDefault = width < 768 ? "复制链接" : "复制邀请链接";
+      const steps = (warning = "", link = linkDefault) => ["拉入 AI", link, "", warning, ""];
       await mount(true, width);
       // Nobody has it: there is nothing to wait for.
       await waits(true);
       assert.deepEqual(await seen(), steps());
       assert.equal(await row(), "等对方加入");
       await run('delayed = "link into first-chat"; document.execCommand = () => false');
-      await tap("#invite");
+      await tap("#home-invite");
       await run('old.reject(Error("denied"))');
       await run('document.querySelector("#copy-close").click()');
-      assert.equal((await seen())[0], "拉入你的 AI", "a refused copy is not out");
+      assert.equal((await seen())[0], "拉入 AI", "a refused copy is not out");
       await run('delayed = ""');
-      await tap("#invite");
+      await tap("#home-invite");
       assert.deepEqual(await seen(), steps(title + "\n" + more, "已复制"));
       await waits(false);
       assert.deepEqual(await seen(), steps("", "已复制"));
@@ -309,7 +310,7 @@ test("native chat: copying", { timeout: 45000 }, async t => {
         state: { t: "WaitsForNet", text: "", a: [] }, can_discard: true };
       await emit("UnsentMessages", [first]);
       await emit("WsConnectionState", false);
-      assert.deepEqual((await seen()).slice(0, 4), steps(title + "\n" + more).slice(0, 4));
+      assert.equal(await read('document.querySelector("#notice").innerText'), title + "\n" + more);
       assert.equal(await row(), title);
       // The first line names the chat. A second one is not what the list has to say of it as long as the link waits.
       await emit("UnsentMessages", [first, { ...first, req_id: "n", at_ms: "501", shown_body: "At noon?" }]);
@@ -319,12 +320,12 @@ test("native chat: copying", { timeout: 45000 }, async t => {
       await waits(true);
       assert.equal(await row(), title);
       await emit("GivesNot", "first-chat", "LinkOf", "first-chat", "late");
-      assert.equal((await seen())[3], "刚才复制的内容不能用。late");
+      assert.equal(await read('document.querySelector("#notice").innerText'), "刚才复制的内容不能用。late");
       // Whoever came in by it says that it works, whatever is told of it after that.
       await emit("GivenBefore", "first-chat", true, "", "0");
       await emit("HydrateChannel", channel("first-chat", "peer"));
       await waits(true);
-      assert.equal((await seen())[3], "正在重连");
+      assert.equal(await read('document.querySelector("#notice").innerText'), "正在重连");
       assert.notEqual(await row(), title);
     }
   });
@@ -349,7 +350,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
       document.execCommand = () => false;
       delayed = "words for first-chat";
       window.box = id => document.getElementById(id).getBoundingClientRect()`);
-    const fits = () => read('box("copy-ai").right <= box("chat-foot").right + 1');
+    const fits = () => read('box("home-ai").right <= box("chat-foot").right + 1');
     const fitsOnOneLine = () => read(`["copy-btn", "copy-close"].every(id => {
       const label = document.createRange();
       label.selectNodeContents(document.getElementById(id));
@@ -429,23 +430,23 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
 
   await t.test("Escape returns to the button that opened manual copy", async () => {
     await mount();
-    await run('delayed = "link into first-chat"; document.execCommand = () => false; document.querySelector("#invite").focus()');
+    await run('delayed = "link into first-chat"; document.execCommand = () => false; document.querySelector("#home-invite").focus()');
     await key("Enter", 13);
     await run('old.reject(Error("denied"))');
     assert.equal(await read("document.activeElement.id"), "copy-btn");
     await key("Escape", 27);
     await frame();
     assert(await read('document.querySelector("#copy-bar").hidden'));
-    assert.equal(await read("document.activeElement.id"), "invite");
+    assert.equal(await read("document.activeElement.id"), "home-invite");
   });
 
   await t.test("neither a late refusal nor a failed retry interrupts a new edit", async () => {
     await mount();
     await run('delayed = "words for first-chat"; document.execCommand = () => false');
     let draft = "";
-    for (const [button, addition] of [["#copy-ai", "still"], ["#copy-btn", " typing"]]) {
+    for (const [button, addition] of [["#home-ai", "still"], ["#copy-btn", " typing"]]) {
       await run("old = Promise.withResolvers()");
-      await (button === "#copy-ai" ? localAI() : tap(button));
+      await (button === "#home-ai" ? localAI() : tap(button));
       await run('document.querySelector("#ime").focus()');
       await type(addition);
       draft += addition;
@@ -489,9 +490,9 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
       window.events = [];
       for (const event of ["compositionstart", "blur", "compositionend"]) editor.addEventListener(event, () => events.push(event));
       delayed = "words for first-chat"; document.execCommand = () => false`);
-    for (const button of ["#copy-ai", "#copy-btn"]) {
+    for (const button of ["#home-ai", "#copy-btn"]) {
       await run("old = Promise.withResolvers()");
-      await (button === "#copy-ai" ? localAI() : tap(button));
+      await (button === "#home-ai" ? localAI() : tap(button));
       await tap("#ime");
       await run("events.length = 0");
       assert.deepEqual(await read("[document.activeElement.id, events]"), ["ime", []], button);
@@ -559,7 +560,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     await emit("AiWaits", "first-chat", "id of first-chat", { t: "Stopped", text: "expired" });
     assert.equal(await hint(), "expired");
     await emit("HydrateLink", { channel_id: "first-chat", link_id: "fresh", owner_is_me: true, state: "PendingAdmit" });
-    assert(await read('document.querySelector("#copy-ai").disabled'));
+    assert(await read('document.querySelector("#home-ai").disabled'));
     assert.equal(await hint(), "等你的 AI 进来…");
     await emit("AiWaits", "first-chat", "fresh", { t: "Trying", text: "trying to join" });
     assert.equal(await hint(), "trying to join");
@@ -586,7 +587,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
         await run('old.reject(Error("denied"))');
         await close();
       }
-      assert(await read('document.querySelector("#step-ai").hidden'));
+      assert(await read('document.querySelector("#home-ai").hidden'));
       assert.equal(await note(), ok ? "已复制，粘贴给原来的 AI" : refused);
     }
   });
@@ -594,7 +595,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
   await t.test("removing this device cancels an old copy before a fresh invitation", async () => {
     await mount();
     await run('delete navigator.clipboard.write; delayed = "link into first-chat"');
-    await tap("#invite");
+    await tap("#home-invite");
     assert.deepEqual(await read("writes"), ["link into first-chat"]);
     await emit("RemovedHere", "Mac · Safari");
     await tap("#invite");
@@ -605,7 +606,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     assert.deepEqual(await commands("LinkFor"), [["first-chat"], [card]]);
     assert.deepEqual(await read("writes"), ["link into first-chat", "link into " + card]);
     assert.deepEqual(await commands("GaveOut"), [[{ t: "LinkOf", a: ["new-chat"] }]]);
-    assert.equal(await read('document.querySelector("#invite").textContent'), "已复制");
+    assert.equal(await read('document.querySelector("#home-invite").textContent'), "已复制");
     assert(await read('document.querySelector("#copy-bar").hidden'));
   });
 
@@ -614,7 +615,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
     await run(`document.documentElement.style.fontSize = "130%";
       navigator.clipboard.writeText = async () => { throw Error("denied"); };
       document.execCommand = () => false`);
-    await tap("#invite");
+    await tap("#home-invite");
     const clear = () => read(`(() => {
       const offer = document.querySelector("#copy-bar").getBoundingClientRect();
       return offer.height > 0 && offer.top >= document.querySelector("#chat-bar").getBoundingClientRect().bottom
@@ -639,7 +640,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
       document.execCommand = () => false`);
     const manual = () => read('[document.querySelector("#copy-bar").hidden, document.querySelector("#copy-input").value]');
     async function offer() {
-      await tap("#invite");
+      await tap("#home-invite");
       assert.deepEqual(await manual(), [false, "link into first-chat"]);
       assert(await read(`document.querySelector("#copy-bar").getBoundingClientRect().top >=
         document.querySelector("#chat-bar").getBoundingClientRect().bottom`));
@@ -688,7 +689,7 @@ test("native chat: copying by hand and retrying", { timeout: 45000 }, async t =>
 test("native chat: AI invitation replies", { timeout: 30000 }, async t => {
   const { localAI, newDraft, openHistory, mount, emit, run, read, tap, commands, made, known } = await chat(t);
   const copied = "已复制，等你的 AI 进来…";
-  const hint = () => read('document.querySelector("#ai-status").textContent');
+  const hint = () => read('document.querySelector(document.getElementById("conversation")?.classList.contains("blank") ? "#blank-status" : "#ai-status").textContent');
   async function start() {
     await mount();
     await emit("HydrateChannel", channel("first-chat"));
@@ -738,7 +739,7 @@ test("native chat: AI invitation replies", { timeout: 30000 }, async t => {
     await localAI();
     assert.deepEqual(await read("copied"), ["words for first-chat"]);
     assert.equal(await hint(), "try later");
-    assert(!await read('document.querySelector("#copy-ai").disabled'));
+    assert(!await read('document.querySelector("#home-ai").disabled'));
   });
 
   await t.test("nothing can be given for a new chat: none is made, and the next press makes one", async () => {
@@ -767,7 +768,7 @@ test("native chat: AI invitation replies", { timeout: 30000 }, async t => {
     await known("first-chat", "first-chat");
     assert.equal(await hint(), copied);
     await emit("LinkDisconnected", "first-chat", "first-chat");
-    assert.equal(await hint(), "选 Comma 或本地 AI");
+    assert.equal(await hint(), "");
     await localAI();
     assert.equal((await read("copied")).length, 2);
     assert.equal(await hint(), copied);

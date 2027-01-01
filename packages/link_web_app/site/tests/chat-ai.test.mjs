@@ -322,7 +322,7 @@ test("native chat: confirmations", { timeout: 60000 }, async t => {
     await emit("LocalChatsCleared");
     assert.equal(await read("editor.value"), "");
     assert(await visible("#history"));
-    assert(await visible("#step-ai") && await visible("#step-link"));
+    assert(await visible("#copy-ai") && await visible("#invite"));
   });
 
   await t.test("what another device of theirs has as well is not said to be gone", async () => {

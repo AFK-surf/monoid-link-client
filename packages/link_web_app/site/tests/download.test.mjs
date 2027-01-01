@@ -15,14 +15,15 @@ test("Me leads to the app only once there is one", { timeout: 30000 }, async t =
   const { mount, emit, run, read, tap } = await chat(t);
   for (const lang of locales) {
     const words = chatWords(lang);
-    const before = [words.save, words.fromPhone, words.privacy];
+    const before = [words.privacy];
     for (const assets of [{}, { app: "/app" }]) {
       await mount({ lang, assets });
       await emit("Pair", "Off");
       await run("chat.ready()");
       await tap("#app-me");
       await tap("#account-privacy");
-      assert.deepEqual(await read('[...document.querySelectorAll("#dialog-body > :is(button, a):not([hidden])")].map(row => row.innerText)'),
+      assert.equal(await read('document.querySelector("#save-name").innerText'), words.save, lang);
+      assert.deepEqual(await read('[...document.querySelectorAll("#dialog-body .account-group > :is(button, a):not([hidden])")].map(row => row.innerText)'),
         assets.app ? [...before, words.download] : before, lang);
     }
   }
@@ -44,6 +45,7 @@ for (const [width, height, touch] of [[390, 844, true], [568, 320, true], [844, 
     await type("Lin");
     await read('document.querySelector("#account-privacy").scrollIntoView({ block: "nearest" })');
     await press("#account-privacy");
+    if (!touch) await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
 
     const look = selector => read(`(() => {
       const row = document.querySelector(${JSON.stringify(selector)});
@@ -218,7 +220,8 @@ for (const [{ userAgent, platform, touch, width }, available, show] of [
       if (touch) {
         await run('for (const el of document.querySelectorAll("#site-bar :is(a, button), #site > *")) el.style.letterSpacing = "0.5px"');
         assert(await aligned(withChats), lang + " with chats and wider letters at " + width);
-        assert(await aligned(["site-privacy", "site-pair", "source"]), lang + " footer at " + width);
+        assert(await read('document.getElementById("site-pair").hidden'), lang + " unsigned-in footer hides sync");
+        assert(await aligned(["site-privacy", "source"]), lang + " footer at " + width);
       }
     }
   });

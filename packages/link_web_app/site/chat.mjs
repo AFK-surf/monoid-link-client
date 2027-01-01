@@ -76,6 +76,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   trackClicks(byId("notice"));
   const rows = byId("rooms");
   const pane = byId("messages"), title = byId("chat-title"), interruption = byId("interruption");
+  const conversation = byId("conversation"), blankTitle = byId("blank-title"), blankStatus = byId("blank-status");
   const setup = byId("setup"), stepAI = byId("step-ai"), stepLink = byId("step-link"), status = byId("ai-status");
   const invite = byId("invite"), ai = byId("copy-ai"), submit = byId("send");
   const homeAI = byId("home-ai"), homeInvite = byId("home-invite");
@@ -95,7 +96,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     seq: 0, name: "", readyRoom: "", up: "", doubts: new Set(), activity: new Set(), composing: false, receipt: false,
   };
   state.current = state.fresh;
-  state.opened = composer.hasAttribute("data-touched");
+  state.opened = state.touched = composer.hasAttribute("data-touched");
   state.composing = composer.hasAttribute("data-composing");
   composer.removeAttribute("data-composing");
   let chosen = chosenAvatar(), currentAvatar;
@@ -776,12 +777,12 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (!mine) return;
     cancelCopy();
     if (!ok) {
-      if (!ai || stepAI.hidden && !front) tell(w.copyFailed);
+      if (!ai || (blank ? homeAI.hidden : stepAI.hidden) && !front) tell(w.copyFailed);
     } else if (ai) {
       command("GaveOut", { t: kind, a: [id] });
       clip.words.at = Date.now();
       setTimeout(schedule, 3100);
-      if (stepAI.hidden && !front) tell(w.copiedWaiting);
+      if ((blank ? homeAI.hidden : stepAI.hidden) && !front) tell(w.copiedWaiting);
       clip.then?.();
     } else {
       // The new chat can have got its id meanwhile.
@@ -807,7 +808,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (ai) {
       r.words = r.aiWait = null;
       r.aiError = text;
-      if (r === state.current && stepAI.hidden && !front) tell(text);
+      if (r === state.current && (blank ? homeAI.hidden : stepAI.hidden) && !front) tell(text);
     } else {
       r.given = false;
       r.linkError = text;
@@ -825,7 +826,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   // Only an explicit trip from History can return to the previous room.
   const page = site && mountSite({ site, w, labels: locale.site, actions, back: leaveSite,
     pair: startPair, syncLabel, privacy: showPrivacy, profile: quickProfile });
-  let front = false, returnTo = null, sidebarCollapsed = false, pointerDown = false;
+  let front = false, blank = false, returnTo = null, sidebarCollapsed = false, pointerDown = false;
   const tallEnough = () => {
     const h = root.clientHeight || window.innerHeight;
     const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
@@ -887,7 +888,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function visitSite() {
     returnTo = state.current;
     state.fresh.firstVisit = !state.hasRooms;
-    state.opened = false;
+    state.opened = state.touched = false;
     select(state.fresh);
   }
   function backFromRoom() {
@@ -913,7 +914,9 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.opened = true;
     draw();
     if (follow) afterDraw(() => {
-      if (!front && document.activeElement === document.body) (clip.ai ? ai : invite).focus({ preventScroll: true });
+      if (!front && document.activeElement === document.body) {
+        (blank ? (clip.ai ? homeAI : homeInvite) : (clip.ai ? ai : invite)).focus({ preventScroll: true });
+      }
     });
   }
 
@@ -1026,7 +1029,12 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const removed = state.removed && r === state.fresh && start && !list.open;
     interruption.hidden = !removed && !(state.enter && state.from.task && start);
     if (removed && state.removed.parentNode !== interruption) interruption.append(state.removed, setup);
-    pane.hidden = !interruption.hidden || front;
+    blank = state.mode === "ready" && !front && !root.classList.contains("reserve") && !state.touched &&
+      (state.hasRooms || startOnSite) && !state.enter && !state.joining && !state.pair &&
+      !meetingInCall && writable(r) && interruption.hidden && start && waiting(r);
+    conversation.classList.toggle("blank", blank);
+    blankTitle.hidden = !blank;
+    pane.hidden = !interruption.hidden || front || blank;
   }
 
   function memberName(ai) {
@@ -1105,13 +1113,14 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const on = online(r);
     const open = writable(r);
     showStart(r);
-    page?.show(front, showChats(), canPair());
+    page?.show(front, showChats(), canPair(), !!state.signedIn);
     signEntry();
     const history = state.enter ? r.history : state.mode === "ready" && !front;
     byId("history").hidden = !history || (!!state.removed && !state.hasRooms) || (list.open && !modalList());
     label(byId("history"), mobile.matches ? w.back : w.history);
     badge.hidden = !state.activity.size;
-    byId("app-me").hidden = byId("more").hidden = !history || !!state.enter;
+    byId("more").hidden = !history || !!state.enter;
+    byId("app-me").hidden = !history || !!state.enter || (blank && list.open && !modalList());
     updateCallButton(history && !state.enter);
     if (meetingUI) meetingUI.syncRoom();
     state.updateOptions?.();
@@ -1129,7 +1138,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     else title.removeAttribute("aria-description");
     showActions(r, open && !front && !state.enter && !state.joining, mine, coming);
     byId("compose").hidden = !open;
-    composer.placeholder = front || root.classList.contains("reserve")
+    composer.placeholder = front || blank || root.classList.contains("reserve")
       ? (mobile.matches ? w.firstLine : w.draft) : w.message + "…";
     if (front) byId("notice").hidden = true;
     else if (!state.enter) showNotice(r, mine);
@@ -1149,12 +1158,20 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   function showActions(r, open, mine, coming) {
     const clip = state.clip?.room === r && state.clip.hint != null && state.clip;
     for (const b of buttons) b.disabled = !!clip;
-    setText(homeInvite.lastElementChild, mobile.matches ? w.inviteShort : w.invite);
+    const inviteDefault = mobile.matches ? w.inviteShort : w.invite;
+    const inviteLabel = blank && (clip && !clip.ai && clip.hint || (state.receipt && w.copied)) || inviteDefault;
+    homeInvite.lastElementChild.dataset.caption = blank ? (state.receipt ? inviteDefault : w.copied) : "";
+    setText(homeInvite.lastElementChild, inviteLabel);
+    if (blank && state.receipt) homeInvite.setAttribute("aria-description", early(r) ? w.copiedLink : w.sent);
+    else homeInvite.removeAttribute("aria-description");
     stepAI.hidden = !open || !!mine.length;
     stepLink.hidden = !open || !waiting(r);
     setup.hidden = stepAI.hidden && stepLink.hidden;
     setup.classList.toggle("empty", !r.lastVisible && !r.unsent.length);
+    homeAI.hidden = blank && (!open || !!mine.length);
+    homeInvite.hidden = blank && (!open || !waiting(r));
     ai.disabled ||= !!coming;
+    homeAI.disabled ||= !!coming;
     setText(invite.firstElementChild, clip && !clip.ai && clip.hint || (state.receipt ? w.copied : w.inviteShort));
     invite.dataset.caption = state.receipt ? w.inviteShort : w.copied;
     if (state.receipt) invite.setAttribute("aria-description", early(r) ? w.copiedLink : w.sent);
@@ -1164,10 +1181,35 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const id = coming || r.words?.id;
     const wait = (!id || id === r.aiWait?.id) && r.aiWait?.text;
     const error = r.aiError || (!wait && r.words?.copied === false && w.copyFailed);
-    setText(ai, error && !coming ? w.tryAgain : w.bring);
+    const aiLabel = error && !coming ? w.tryAgain : w.bring;
+    setText(ai, aiLabel);
+    homeAI.lastElementChild.dataset.caption = blank && error && !coming ? w.bring : "";
+    setText(homeAI.lastElementChild, blank ? aiLabel : w.bring);
     const late = r.words?.copied && !r.links.has(id) && Date.now() - r.words.at >= 3000;
     const hint = r.words?.before ? w.pending : late ? w.copiedLate : r.words?.copied ? w.copiedWaiting : w.bringHint;
-    setText(status, coming ? wait || w.pending : clip?.ai ? clip.hint : error || wait || hint);
+    const aiStatus = coming ? wait || w.pending : clip?.ai ? clip.hint : error || wait || hint;
+    setText(status, aiStatus);
+    if (blank && mine.length) {
+      const joined = named(w.joined, mine[0].label);
+      if (blankStatus.dataset.joined !== joined) {
+        blankStatus.dataset.joined = joined;
+        const dot = element("i", "", "online");
+        dot.setAttribute("aria-hidden", "true");
+        blankStatus.replaceChildren(dot, document.createTextNode(joined));
+      }
+      blankStatus.classList.add("joined");
+      blankStatus.hidden = false;
+    } else if (blank && (coming || clip?.ai || error || wait || r.words?.copied || r.words?.before)) {
+      delete blankStatus.dataset.joined;
+      blankStatus.classList.remove("joined");
+      setText(blankStatus, aiStatus);
+      blankStatus.hidden = false;
+    } else {
+      delete blankStatus.dataset.joined;
+      blankStatus.classList.remove("joined");
+      setText(blankStatus, "");
+      blankStatus.hidden = true;
+    }
   }
 
   function showNotice(r, mine) {
@@ -1373,7 +1415,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (selection && document.activeElement === composer) composer.setSelectionRange(...selection);
     byId("menu-back")?.remove();
     body.replaceChildren();
-    if (stop && installed) command("PairStop");
+    if (stop && installed && pair?.t !== "NeedSignIn") command("PairStop");
     if (cancel && pair?.t === "Rung") incoming(pair);
     // Joining can end without closing a dialog: the editor held the reply.
     state.ring?.place?.();
@@ -1387,7 +1429,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   function canPair() {
-    return state.canPair && state.mode === "ready" && !state.pair && !state.ring && !state.clearing && !state.joining;
+    return !!state.signedIn && state.canPair && state.mode === "ready" && !state.pair && !state.ring && !state.clearing && !state.joining;
   }
 
   function startPair() {
@@ -1408,7 +1450,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const missing = step === "In" && flag;
     const retry = step === "Failed" || (step === "Going" && state.beforeSign?.[0] === "Failed");
     const me = show && dialog.open && dialog.classList.contains("account");
-    const before = body.querySelector("#account-pair");
+    const before = body.querySelector(".account-group") || body.querySelector("#account-pair");
     sign.disabled = busy || !!state.pair || !!state.ring || !!state.clearing;
     if (me && state.signedIn) {
       setText(signed, missing ? w.signedIn + "\n" + w.missingChats : w.signedIn);
@@ -1523,10 +1565,24 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     if (cmd.t === "SignInBack" && !state.sign) return;
     state.pairEntry = clicked ? "menu" : cmd.t;
     const login = cmd.t === "SignIn" || cmd.t === "SignInBack";
+    if (!login && !state.signedIn) {
+      const now = state.pair = { t: "NeedSignIn", login: false };
+      showStart(state.current);
+      const items = [element("p", w.pairSignInBody, "hint")];
+      if (state.sign) items.push(answer(w.signIn, () => {
+        if (state.pair !== now) return;
+        closePanel(false);
+        startSignIn(false);
+      }, "primary"));
+      panel(w.pairSignInTitle, ...items);
+      sheet("pair-signin");
+      return;
+    }
     if (!loadPair && !login) return command(cmd.t, ...cmd.a);
     // The scan stays in this call, never in the dialog or the browser's
     // history. A closed or replaced dialog must not enter pairing later.
     const now = state.pair = { t: "Loading", login };
+    showStart(state.current);
     // On a fresh redirect there was no press in this document. Announce
     // the status first, then let Tab reach Close normally.
     if (cmd.t === "SignInBack") {
@@ -1695,6 +1751,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const question = now.t === "Ask" || now.t === "Rung" ? { shown: false } : null;
     now.question = question;
     state.pair = now;
+    showStart(state.current);
     // Revoke the old answers and pixels at once. The modal blocks interaction
     // even for a short transfer that needs no visible progress message.
     // Escape can dispatch a non-cancelable close request without user activation.
@@ -1838,7 +1895,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     const pair = button(syncLabel, startPair);
     pair.id = "menu-pair";
     pair.prepend(menuIcon("M8 3h8q2 0 2 2v14q0 2-2 2H8q-2 0-2-2V5q0-2 2-2Zm3 15h2"));
-    updates.push(() => { pair.disabled = !canPair(); });
+    updates.push(() => { pair.hidden = !state.signedIn; pair.disabled = !canPair(); });
     const privacy = button(w.privacy, showPrivacy);
     privacy.id = "menu-privacy";
     privacy.prepend(menuIcon("M4 6l8-3 8 3v5q0 7-8 10-8-3-8-10Zm5 6 2 2 4-5"));
@@ -1998,13 +2055,21 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     await show();
   }
 
+  function accountRow(node, iconPath) {
+    const labelSpan = element("span", node.textContent);
+    node.replaceChildren(menuIcon(iconPath), labelSpan, menuIcon());
+    return node;
+  }
+
   function deviceEntry() {
     const entry = byId("open-devices");
     if (state.devices?.length > 1) {
       if (entry || !dialog.classList.contains("account") || !body.querySelector("input")) return;
-      const manage = button(w.devices, openDevices);
+      const manage = accountRow(button(w.devices, openDevices), "M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 13.5v-7ZM8.5 20h7M12 16v4");
       manage.id = "open-devices";
-      body.insertBefore(manage, body.querySelector(".danger"));
+      const group = body.querySelector(".account-group");
+      if (group) group.insertBefore(manage, byId("account-info"));
+      else body.insertBefore(manage, body.querySelector(".danger"));
     } else entry?.remove();
   }
 
@@ -2075,35 +2140,42 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
       save.disabled = true;
       state.save = save;
       if (!command("SetDisplayName", userText(field.value))) save.disabled = false;
-    }, "primary");
+    });
     save.id = "save-name";
+    const syncDirty = () => save.classList.toggle("dirty", field.value !== state.name);
+    field.oninput = syncDirty;
     field.onkeydown = e => { if (e.key === "Enter" && !e.isComposing) save.click(); };
-    panel(w.avatar, name, grid, element("p", w.visible, "hint"), save);
+    name.append(save);
+    panel(w.avatar, name, grid, element("p", w.visible, "hint"));
     sheet("profile");
-    const more = button(w.accountPrivacy, account);
+    const more = button("", account);
     more.id = "account-privacy";
+    more.append(element("span", w.accountPrivacy), menuIcon());
     if (full) account();
     else body.append(more);
-    if (full && !mobile.matches && !phone && !restoring) {
-      field.focus();
-      field.select();
-    }
 
     function account() {
       clicks.shown();
       more.remove();
       dialog.classList.add("account");
       setText(byId("dialog-title"), w.account);
-      const pair = button(syncLabel, startPair);
+      const group = element("div", "", "account-group");
+      const pair = accountRow(button(syncLabel, startPair), "M7 7h10l-2.5-2.5M17 17H7l2.5 2.5");
       pair.id = "account-pair";
-      const privacy = button(w.privacy, showPrivacy);
+      const privacy = accountRow(button(w.privacy, showPrivacy), "M12 3.5L5.5 6.2v5.3c0 4.3 2.8 7.9 6.5 9 3.7-1.1 6.5-4.7 6.5-9V6.2L12 3.5Z");
       privacy.id = "account-info";
+      group.append(pair, privacy);
+      if (download) {
+        const appLink = download(Object.assign(element("a", w.download), { id: "get-app" }));
+        accountRow(appLink, "M12 4.5v10m0 0l-3.5-3.5M12 14.5l3.5-3.5M5.5 18.5h13");
+        group.append(appLink);
+      }
       const erase = button("", confirmClear, "danger");
-      body.append(pair, privacy);
-      if (download) body.append(download(Object.assign(element("a", w.download), { id: "get-app" })));
-      body.append(erase);
+      body.append(group, erase);
       // Keep the input and its selection through account and device changes.
       state.updateOptions = () => {
+        syncDirty();
+        pair.hidden = !state.signedIn;
         pair.disabled = !canPair();
         erase.hidden = !(state.rooms.size || state.name || state.signedIn || chosen != null);
         setText(erase, state.signedIn ? w.signOutClear : w.clearDevice);
@@ -2160,7 +2232,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     state.drafts.clear();
     state.devices = null;
     state.hasRooms = false;
-    state.opened = false;
+    state.opened = state.touched = false;
     returnTo = null;
     state.current = state.fresh = room();
     state.fresh.firstVisit = !removed && !!page;
@@ -2720,13 +2792,13 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   composer.oninput = input;
   composer.addEventListener("pointerdown", e => {
     if (!front && !root.classList.contains("reserve") && state.mode === "starting" &&
-        (e.pointerType === "touch" || e.pointerType === "pen")) state.opened = true;
+        (e.pointerType === "touch" || e.pointerType === "pen")) state.opened = state.touched = true;
   });
   // The keyboard would leave the window no room between the site and itself.
   // So the app takes the whole page as a finger goes into its editor.
   composer.addEventListener("click", e => {
     if ((!front && !root.classList.contains("reserve")) || e.pointerType === "mouse" || (!e.pointerType && !phone)) return;
-    state.opened = true;
+    state.opened = state.touched = true;
     paint();
   });
   if (!sizesItself) new ResizeObserver(() => input()).observe(composer);
@@ -2783,7 +2855,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     rowClick = setTimeout(releaseRows, 500);
   };
 
-  function newChat() { select(state.fresh); }
+  function newChat() { state.touched = false; select(state.fresh); }
   byId("list-new").onclick = newChat;
   byId("app-me").onclick = quickProfile;
   byId("profile").onclick = () => profile();

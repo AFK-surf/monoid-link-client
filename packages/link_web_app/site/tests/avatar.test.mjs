@@ -144,10 +144,11 @@ test("all five languages keep twelve named targets in two rows on desktop and ph
 });
 
 test("either step can finish first without leaving an empty line or a stale online dot", async t => {
-  const { mount, resume, emit, tap, visible, read, openHistory } = await chat(t);
+  const { mount, resume, emit, say, tap, visible, read, openHistory } = await chat(t);
   for (const aiFirst of [false, true]) {
     await mount({ width: aiFirst ? 390 : 1280 });
     await resume(channel("old"));
+    await say("1", 0);
     const divider = () => read('getComputedStyle(document.querySelector("#step-link"), "::before").content !== "none"');
     assert(await divider());
     assert(!await visible("#peer-avatar"));

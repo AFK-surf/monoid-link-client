@@ -53,6 +53,14 @@ export function chatWords(lang) {
     alsoOnComputer: tr("电脑上也有了", "電腦上也有了", "Chats are on your computer too", "パソコンでも開けます", "컴퓨터에서도 볼 수 있어요"),
     fromComputer: tr("从电脑同步", "從電腦同步", "Sync from computer", "パソコンから同期", "컴퓨터에서 동기화"),
     fromPhone: tr("从手机同步", "從手機同步", "Sync from phone", "スマホから同期", "휴대폰에서 동기화"),
+    pairSignInTitle: tr("登录后才能同步设备", "登入後才能同步裝置", "Sign in to sync devices", "端末を同期するにはログイン", "로그인 후 기기 동기화"),
+    pairSignInBody: tr(
+      "免注册只在这台设备本地聊天；登录后可将聊天加密同步到其他设备。",
+      "免註冊只在這台裝置本機聊天；登入後可將聊天加密同步到其他裝置。",
+      "Without an account, chats stay on this device only. Sign in to sync them end-to-end across your devices.",
+      "アカウントなしではこの端末のみに保存されます。ログインすると他の端末とエンドツーエンド暗号化で同期できます。",
+      "계정 없이는 이 기기에만 저장돼요. 로그인하면 다른 기기와 종단간 암호화로 동기화할 수 있어요.",
+    ),
     inviteShort: tr("复制链接", "複製連結", "Copy link", "リンクをコピー", "링크 복사"),
     joinAction: tr("加入聊天", "加入聊天", "Join", "参加する", "대화 참여"),
     joinNote: tr(

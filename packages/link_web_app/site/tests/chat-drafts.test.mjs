@@ -24,7 +24,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       await type("kept here");
       await emit("HydrateChannel", channel("old", "peer"));
       await emit("GoOnWith", "old");
-      assert.equal(await read('document.querySelector("#chat-title").innerText'), "新聊天");
+      assert.equal(await read('document.querySelector("#blank-title").innerText'), "新聊天");
       assert.equal(await read("editor.value"), "kept here");
       assert.deepEqual((await commands("ChatUp")).at(-1), [""]);
     }
@@ -159,7 +159,7 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       await emit("HydrateChannel", { ...channel("old", "peer"), can_send: false, over: { t: "Over" } });
       assert.equal(await read("document.querySelector('#notice button').innerText"), "新聊天");
       await tap("#notice button");
-      assert(await visible("#invite"));
+      assert(await visible("#home-invite"));
       assert.deepEqual(await read("[editor.value, copied]"), ["", []]);
       assert.deepEqual(await commands("StartChatLinkOnly"), []);
       assert.deepEqual(await commands("SendMessage"), []);
@@ -488,8 +488,8 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
     await localAI();
     assert.deepEqual(await commands("WordsFor"), [[card], ["a"]]);
     assert.deepEqual(await read("copied"), ["instructions", "instructions"]);
-    assert.deepEqual(await speech("#copy-ai"), ["拉入 AI", undefined]);
-    assert(await visible("#setup"));
+    assert.deepEqual(await speech("#home-ai"), ["拉入 AI", undefined]);
+    assert(await visible("#home-ai") && await visible("#home-invite"));
     assert(await visible("#more"));
     assert(!await visible("#new-chat"));
   });
@@ -548,6 +548,9 @@ test("native chat: drafts and invitations", { timeout: 60000 }, async t => {
       await type("one");
       await enter();
       await frame();
+      assert.equal(await read("editor.placeholder"), "发消息…");
+      assert.deepEqual(await speech("#invite"), ["复制链接", undefined]);
+      assert.deepEqual(await speech("#copy-ai"), ["拉入 AI", undefined]);
       const initial = await rect();
       const [[, request]] = await commands("StartChatLinkOnly");
       await tap("#invite", async () => {
