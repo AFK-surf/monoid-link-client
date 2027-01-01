@@ -1,0 +1,2009 @@
+// Lazy-loaded monoid.link Meeting Phase 1 module (WebRTC audio/video, screen share, call stage).
+// Zero static imports from early.mjs / boot.mjs / chat.mjs / first.mjs.
+
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/;
+const CALL_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+const WORDS = {
+  zh: {
+    startCall: "发起通话",
+    joinCall: "加入通话",
+    callTitle: "发起通话",
+    callDisclosure: "音视频经会议服务器中转、不自动录像；文字聊天仍端到端加密。",
+    beginCall: "开始通话",
+    peopleInCall: n => `${n} 人在会`,
+    weakNet: "弱网",
+    migrating: "正在切换节点",
+    reconnecting: "正在重新连接通话…",
+    connectionLost: "通话连接已断开",
+    retry: "重试",
+    audioBlocked: "点击开启通话声音",
+    mic: "麦克风",
+    cam: "摄像头",
+    share: "共享屏幕",
+    sharing: "共享中",
+    collapse: "收起",
+    expand: "展开",
+    hangup: "挂断",
+    leaveOnly: "仅自己离开",
+    endForAll: "全员结束通话",
+    endAll: "结束通话",
+    guestExpired: "通话链接已失效，请回原应用重新点击「加入通话」",
+    callFailed: "暂时无法建立通话",
+    endFailed: "结束通话失败，请稍后重试",
+    inCall: "正在通话",
+  },
+  "zh-Hant": {
+    startCall: "發起通話",
+    joinCall: "加入通話",
+    callTitle: "發起通話",
+    callDisclosure: "音視訊經會議伺服器中轉、不自動錄影；文字聊天仍端對端加密。",
+    beginCall: "開始通話",
+    peopleInCall: n => `${n} 人在會`,
+    weakNet: "弱網",
+    migrating: "正在切換節點",
+    reconnecting: "正在重新連線通話…",
+    connectionLost: "通話連線已中斷",
+    retry: "重試",
+    audioBlocked: "點擊開啟通話聲音",
+    mic: "麥克風",
+    cam: "攝影機",
+    share: "共享螢幕",
+    sharing: "共享中",
+    collapse: "收起",
+    expand: "展開",
+    hangup: "掛斷",
+    leaveOnly: "僅自己離開",
+    endForAll: "全員結束通話",
+    endAll: "結束通話",
+    guestExpired: "通話連結已失效，請回原應用重新點擊「加入通話」",
+    callFailed: "暫時無法建立通話",
+    endFailed: "結束通話失敗，請稍後重試",
+    inCall: "正在通話",
+  },
+  en: {
+    startCall: "Start call",
+    joinCall: "Join call",
+    callTitle: "Start call",
+    callDisclosure: "Audio and video relay through the meeting server without automatic recording. Chat text stays end-to-end encrypted.",
+    beginCall: "Start call",
+    peopleInCall: n => `${n} in call`,
+    weakNet: "Poor network",
+    migrating: "Switching relay",
+    reconnecting: "Reconnecting call…",
+    connectionLost: "Call connection lost",
+    retry: "Retry",
+    audioBlocked: "Tap to enable call audio",
+    mic: "Mic",
+    cam: "Camera",
+    share: "Share",
+    sharing: "Sharing",
+    collapse: "Collapse",
+    expand: "Expand",
+    hangup: "Leave",
+    leaveOnly: "Leave only",
+    endForAll: "End for everyone",
+    endAll: "End call",
+    guestExpired: "This call link expired. Re-open Join call in the app.",
+    callFailed: "Unable to connect call",
+    endFailed: "Failed to end call. Please retry.",
+    inCall: "In call",
+  },
+  ja: {
+    startCall: "通話を開始",
+    joinCall: "通話に参加",
+    callTitle: "通話を開始",
+    callDisclosure: "音声・映像は会議サーバー経由で中継され、自動録画されません。テキストチャットは E2E 暗号化されます。",
+    beginCall: "開始する",
+    peopleInCall: n => `${n} 人参加中`,
+    weakNet: "回線不安定",
+    migrating: "ノード切替中",
+    reconnecting: "通話に再接続しています…",
+    connectionLost: "通話接続が切断されました",
+    retry: "再試行",
+    audioBlocked: "タップして通話音声を有効化",
+    mic: "マイク",
+    cam: "カメラ",
+    share: "画面共有",
+    sharing: "共有中",
+    collapse: "折りたたむ",
+    expand: "展開",
+    hangup: "退出",
+    leaveOnly: "自分だけ退出",
+    endForAll: "全員の通話を終了",
+    endAll: "通話を終了",
+    guestExpired: "通話リンクの有効期限が切れました。アプリから再度開いてください。",
+    callFailed: "通話に接続できません",
+    endFailed: "通話を終了できませんでした",
+    inCall: "通話中",
+  },
+  ko: {
+    startCall: "통화 시작",
+    joinCall: "통화 참여",
+    callTitle: "통화 시작",
+    callDisclosure: "오디오·비디오는 회의 서버를 통해 중계되며 자동 녹화되지 않습니다. 텍스트 채팅은 종단간 암호화됩니다.",
+    beginCall: "통화 시작",
+    peopleInCall: n => `${n}명 참여 중`,
+    weakNet: "네트워크 약함",
+    migrating: "노드 전환 중",
+    reconnecting: "통화에 다시 연결하는 중…",
+    connectionLost: "통화 연결이 끊겼습니다",
+    retry: "다시 시도",
+    audioBlocked: "탭하여 통화 오디오 켜기",
+    mic: "마이크",
+    cam: "카메라",
+    share: "화면 공유",
+    sharing: "공유 중",
+    collapse: "접기",
+    expand: "펼치기",
+    hangup: "나가기",
+    leaveOnly: "나만 나가기",
+    endForAll: "모두를 위해 종료",
+    endAll: "통화 종료",
+    guestExpired: "통화 링크가 만료되었습니다. 앱에서 다시 열어 주세요.",
+    callFailed: "통화를 연결할 수 없습니다",
+    endFailed: "통화를 종료하지 못했습니다",
+    inCall: "통화 중",
+  },
+};
+
+export function wordsFor(lang) {
+  if (lang === "zh-TW" || lang === "zh-HK" || lang === "zh-Hant") return WORDS["zh-Hant"];
+  return WORDS[lang] || WORDS.zh;
+}
+
+const ICONS = {
+  video: "M15 10l4.55-2.28A1 1 0 0 1 21 8.62v6.76a1 1 0 0 1-1.45.9L15 14v-4ZM5 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z",
+  mic: "M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3ZM19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8",
+  micOff: "M1 1l22 22M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23M12 19v4M8 23h8",
+  camOff: "M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10M1 1l22 22",
+  share: "M13 3H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3M8 21h8M12 17v4M17 8l5-5m0 0h-5m5 0v5",
+  chevronDown: "M6 9l6 6 6-6",
+  chevronUp: "M18 15l-6-6-6 6",
+  phoneOff: "M3 15c2.2-2.2 5.4-3.5 9-3.5s6.8 1.3 9 3.5l-1.9 2.3a1 1 0 0 1-1.4.1l-2.3-1.8a1 1 0 0 1-.4-.8v-1.6a13 13 0 0 0-6 0v1.6a1 1 0 0 1-.4.8l-2.3 1.8a1 1 0 0 1-1.4-.1L3 15Z",
+  stopCircle: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20ZM9 9h6v6H9Z",
+  wave: "M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4",
+};
+
+function svgIcon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS(ns, "path");
+  p.setAttribute("d", ICONS[name] || ICONS.video);
+  svg.append(p);
+  return svg;
+}
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+export function formatDuration(totalSec) {
+  const sec = Math.max(0, Math.floor(Number(totalSec) || 0));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = n => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+export function parseCallHash(hash) {
+  const raw = String(hash || "").replace(/^#/, "");
+  if (!raw) return null;
+  if (raw.startsWith("call=")) {
+    const token = raw.slice(5);
+    if (!token || token.length > 512 || /[\s#?&]/.test(token)) return null;
+    return { kind: "token", value: token };
+  }
+  if (raw.startsWith("call-room=")) {
+    const roomId = raw.slice(10);
+    if (!roomId || roomId.length > 128 || /[\s/#?&\\]/.test(roomId) || roomId.includes("..")) return null;
+    return { kind: "room", value: roomId };
+  }
+  return null;
+}
+
+export function buildMeetingLifecycleBody({ kind, callId, durationSec = 0, text = "" }) {
+  if (!["started", "ended"].includes(kind)) throw new Error("invalid kind");
+  if (!CALL_ID_RE.test(String(callId || ""))) throw new Error("invalid call_id");
+  const dur = Math.max(0, Math.floor(Number(durationSec) || 0));
+  const fallback = text || (
+    kind === "started" ? "发起了通话" :
+    dur >= 60 ? `通话已结束，历时 ${Math.floor(dur / 60)} 分钟` : dur > 0 ? `通话已结束，历时 ${dur} 秒` : "通话已结束"
+  );
+  if (fallback.includes("·") || CONTROL_CHARS_RE.test(fallback)) throw new Error("invalid fallback text");
+  const meeting = { kind, call_id: callId, ai_transcribing: false };
+  if (dur > 0 || kind !== "started") meeting.duration_sec = dur;
+  return JSON.stringify({ text: fallback, meeting });
+}
+
+export function parseMeetingEventBody(bodyJson) {
+  if (typeof bodyJson !== "string" || !bodyJson || bodyJson.length > 8192) return null;
+  if (!bodyJson.includes('"meeting"')) return null;
+  let obj;
+  try { obj = JSON.parse(bodyJson); } catch { return null; }
+  // Reject only when "computer" is a parsed top-level JSON key, never substring match.
+  if (!obj || typeof obj !== "object" || Object.prototype.hasOwnProperty.call(obj, "computer")) return null;
+  const m = obj.meeting;
+  if (!m || typeof m !== "object" || !CALL_ID_RE.test(String(m.call_id || ""))) return null;
+  if (m.kind === "transcript") {
+    if (obj.text !== "") return null;
+    if (typeof m.words !== "string" || !m.words.trim() || CONTROL_CHARS_RE.test(m.words)) return null;
+    return {
+      kind: "transcript",
+      call_id: m.call_id,
+      seq: Number(m.seq) || 0,
+      start_ms: Number(m.start_ms) || 0,
+      end_ms: Number(m.end_ms) || 0,
+      speaker: typeof m.speaker === "string" ? m.speaker : "",
+      words: m.words,
+    };
+  }
+  if (["started", "ended", "minutes_request"].includes(m.kind)) {
+    if (typeof obj.text !== "string" || !obj.text.trim() || obj.text.includes("·")) return null;
+    return {
+      kind: m.kind,
+      call_id: m.call_id,
+      duration_sec: Math.max(0, Number(m.duration_sec) || 0),
+      text: obj.text,
+    };
+  }
+  return null;
+}
+
+function normalizePopBase(pop) {
+  const raw = typeof pop === "string" ? pop : pop?.public_signaling_url || pop?.url || "";
+  if (!raw) return "";
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "wss:") u.protocol = "https:";
+    else if (u.protocol === "ws:") u.protocol = "http:";
+    if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+    return u.origin;
+  } catch {
+    return "";
+  }
+}
+
+export function toSignalingWsUrl(pop, ticket) {
+  const base = normalizePopBase(pop);
+  if (!base || !ticket) return "";
+  const u = new URL(base);
+  u.protocol = u.protocol === "http:" ? "ws:" : "wss:";
+  u.pathname = "/ws/meeting";
+  u.searchParams.set("ticket", ticket);
+  return u.toString();
+}
+
+export async function pickBestPop(candidatePops, fetchImpl = globalThis.fetch, timeoutMs = 4500, graceMs = 400) {
+  const list = (Array.isArray(candidatePops) ? candidatePops : []).filter(p => normalizePopBase(p));
+  if (!list.length) return null;
+  if (typeof fetchImpl !== "function") return { pop: list[0], rttMs: 0 };
+  return new Promise(resolve => {
+    const results = [];
+    const controllers = [];
+    const timers = [];
+    let pending = list.length;
+    let settled = false;
+    let graceTimer = null;
+
+    function finish() {
+      if (settled) return;
+      settled = true;
+      if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+      for (const t of timers) { if (t) clearTimeout(t); }
+      for (const ac of controllers) { try { ac?.abort(); } catch {} }
+      if (!results.length) {
+        resolve({ pop: list[0], rttMs: Infinity });
+        return;
+      }
+      results.sort((a, b) => a.rttMs - b.rttMs);
+      resolve(results[0]);
+    }
+
+    list.forEach((pop, idx) => {
+      const base = normalizePopBase(pop);
+      const ac = typeof AbortController === "function" ? new AbortController() : null;
+      controllers[idx] = ac;
+      const timer = ac ? setTimeout(() => { try { ac.abort(); } catch {} }, timeoutMs) : null;
+      timers[idx] = timer;
+      const t0 = performance.now();
+      Promise.resolve()
+        .then(() => fetchImpl(`${base}/healthz`, {
+          method: "GET",
+          credentials: "omit",
+          cache: "no-store",
+          signal: ac?.signal,
+        }))
+        .then(res => {
+          if (settled || !res?.ok) return;
+          results.push({ pop, rttMs: Math.max(0, performance.now() - t0) });
+          if (!graceTimer && pending > 1) {
+            graceTimer = setTimeout(finish, graceMs);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (timers[idx]) { clearTimeout(timers[idx]); timers[idx] = null; }
+          controllers[idx] = null;
+          pending -= 1;
+          if (pending <= 0) finish();
+        });
+    });
+  });
+}
+
+export async function redeemMeetingHandoff(token, fetchImpl = globalThis.fetch) {
+  const res = await fetchImpl("/api/v1/meeting/handoff/redeem", {
+    method: "POST",
+    credentials: "omit",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ handoff_token: token }),
+  });
+  if (!res.ok) {
+    const err = new Error("handoff_redeem_failed");
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+function stableAvatarIdx(key) {
+  let n = 0;
+  for (const c of String(key || "guest")) n = (31 * n + c.codePointAt(0)) >>> 0;
+  return n % 12;
+}
+
+function normalizeParticipant(p) {
+  if (!p || typeof p !== "object") return null;
+  const pid = String(p.pid || p.participant_id || "");
+  if (!pid) return null;
+  const name = String(p.display_name || p.name || pid);
+  const userId = String(p.user_id || p.root_id || "");
+  return {
+    pid,
+    id: pid,
+    user_id: userId,
+    name,
+    display_name: name,
+    audio_muted: !!p.audio_muted,
+    muted: !!p.audio_muted,
+    video_muted: !!p.video_muted,
+    screen_sharing: !!p.screen_sharing,
+    avatarIdx: stableAvatarIdx(name || userId || pid),
+  };
+}
+
+function pickCodecCaps(RTCRtpSenderImpl) {
+  let hasRed = false;
+  let audioPrefs = [];
+  let videoPrefs = [];
+  try {
+    const aCaps = RTCRtpSenderImpl?.getCapabilities?.("audio")?.codecs || [];
+    const opus = aCaps.filter(c => /audio\/opus/i.test(c.mimeType));
+    const red = aCaps.filter(c => /audio\/red/i.test(c.mimeType));
+    hasRed = red.length > 0;
+    audioPrefs = [...opus, ...red, ...aCaps.filter(c => !/audio\/(opus|red)/i.test(c.mimeType))];
+  } catch {}
+  try {
+    const vCaps = RTCRtpSenderImpl?.getCapabilities?.("video")?.codecs || [];
+    const h264 = vCaps.filter(c => /video\/h264/i.test(c.mimeType) && /profile-level-id=(42|4d)/i.test(c.sdpFmtpLine || ""));
+    videoPrefs = h264.length ? [...h264, ...vCaps.filter(c => !h264.includes(c))] : vCaps;
+  } catch {}
+  return { hasRed, audioPrefs, videoPrefs };
+}
+
+function toFlatIceCandidate(cand) {
+  if (!cand) return null;
+  if (typeof cand.toJSON === "function") {
+    const j = cand.toJSON();
+    return { type: "ice_candidate", candidate: j.candidate, sdpMid: j.sdpMid ?? null, sdpMLineIndex: j.sdpMLineIndex ?? null };
+  }
+  return {
+    type: "ice_candidate",
+    candidate: cand.candidate,
+    sdpMid: cand.sdpMid ?? null,
+    sdpMLineIndex: cand.sdpMLineIndex ?? null,
+  };
+}
+
+// WebRTC + WS signaling engine aligned strictly with monoid-stream
+// `ws_protocol.gleam` and `stream_bridge.js`.
+export function createMeetingClient({
+  fetchImpl = globalThis.fetch,
+  WebSocketImpl = globalThis.WebSocket,
+  RTCPeerConnectionImpl = globalThis.RTCPeerConnection,
+  RTCRtpSenderImpl = globalThis.RTCRtpSender,
+  MediaStreamImpl = globalThis.MediaStream,
+  nowMs = () => Date.now(),
+  maxVideoSlots = 4,
+  onState = () => {},
+  onConnected = () => {},
+  onRemoteAudio = () => {},
+  onRemoteVideo = () => {},
+  onRemoteSlots = null,
+  onSpeakers = null,
+  onEnded = () => {},
+  onError = () => {},
+  refreshTicket = null,
+  reconnectBackoffsMs = [1000, 2000, 4000],
+  pingIntervalMs = 500,
+}) {
+  const slotsCount = maxVideoSlots === 16 ? 16 : 4;
+  let active = null; // { ws, pc, pop, pingTimer, iceQueue, remoteVideoByMid, audioMid, screenMid, camMid, connected }
+  let pendingMove = null; // { timer, candidates: [{ ws, pc, pop, ... }] }
+  let session = null;
+  let closed = false;
+  let micOn = true;
+  let camOn = false;
+  let screenOn = false;
+  let migrating = false;
+  let reconnecting = false;
+  let reconnectAttempt = 0;
+  let reconnectFailed = false;
+  let reconnectTimer = null;
+  let popIdx = 0;
+  let subVer = 0;
+  let localStream = null;
+  let screenStream = null;
+  let participants = [];
+  let speakers = new Set();
+  let slots = [];
+  let netQuality = null;
+  let weakNet = false;
+  let connectedOnce = false;
+
+  function emitState(extra = {}) {
+    onState({
+      connected: !!active?.ws && active.ws.readyState === 1,
+      migrating,
+      reconnecting,
+      reconnectAttempt,
+      reconnectFailed,
+      micOn,
+      camOn,
+      screenOn,
+      weakNet,
+      netQuality,
+      participants,
+      speakers: [...speakers],
+      slots,
+      pop: active?.pop || null,
+      callId: session?.call_id || "",
+      ...extra,
+    });
+  }
+
+  function sendSignal(socket, msg) {
+    if (!socket || socket.readyState !== 1) return false;
+    try {
+      socket.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function sendHello(socket, ticket) {
+    const { hasRed } = pickCodecCaps(RTCRtpSenderImpl);
+    return sendSignal(socket, {
+      type: "hello",
+      ticket,
+      client_caps: { red: hasRed, h264: true, max_video_slots: slotsCount },
+      device_state: { audio_muted: !micOn, video_muted: !camOn },
+      last_chat_hlc: null,
+    });
+  }
+
+  function sendMediaState(socket = active?.ws) {
+    return sendSignal(socket, {
+      type: "media_state",
+      audio_muted: !micOn,
+      video_muted: !camOn,
+      screen_sharing: screenOn,
+      hand_raised: false,
+    });
+  }
+
+  function viewportSubKey() {
+    const visiblePids = participants.slice(0, slotsCount).map(p => p.pid);
+    const screenShareActive = screenOn || participants.some(p => p.screen_sharing);
+    return { visiblePids, screenShareActive, key: JSON.stringify([visiblePids, screenShareActive]) };
+  }
+
+  function sendViewportSubscribe(socket = active?.ws) {
+    const { visiblePids, screenShareActive, key } = viewportSubKey();
+    if (active && socket === active.ws) active.lastSubKey = key;
+    return sendSignal(socket, {
+      type: "viewport_subscribe",
+      sub_version: ++subVer,
+      pinned_pid: null,
+      visible_pids: visiblePids,
+      screen_share_active: screenShareActive,
+      quality_cap: "auto",
+    });
+  }
+
+  function clearReconnect() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    reconnecting = false;
+  }
+
+  function disposeConn(conn) {
+    if (!conn) return;
+    if (conn.pingTimer) {
+      clearInterval(conn.pingTimer);
+      conn.pingTimer = null;
+    }
+    if (conn.ws) {
+      conn.ws.onopen = conn.ws.onmessage = conn.ws.onerror = conn.ws.onclose = null;
+      try { conn.ws.close(1000); } catch {}
+    }
+    if (conn.pc) {
+      conn.pc.onicecandidate = conn.pc.ontrack = conn.pc.onconnectionstatechange = null;
+      try { conn.pc.close(); } catch {}
+    }
+  }
+
+  function cancelPendingMove() {
+    if (!pendingMove) return;
+    clearTimeout(pendingMove.timer);
+    for (const cand of pendingMove.candidates) {
+      disposeConn(cand);
+    }
+    pendingMove = null;
+    migrating = false;
+  }
+
+  function syncRemoteVideoBindings(conn = active) {
+    if (!conn) return;
+    const byPid = new Map();
+    for (const p of participants) {
+      if (p && p.pid) byPid.set(String(p.pid), p);
+    }
+    const videoByPid = new Map();
+    let nextScreenStream = null;
+    for (const slot of slots) {
+      if (!slot || slot.mid == null || slot.pause_reason) continue;
+      const stream = conn.remoteVideoByMid.get(String(slot.mid)) || null;
+      if (!stream) continue;
+      const pid = String(slot.pid || "");
+      const p = byPid.get(pid);
+      if (slot.kind === "screen") {
+        if (p?.screen_sharing === false) continue;
+        nextScreenStream = stream;
+      } else if (pid) {
+        if (p?.video_muted === true) continue;
+        videoByPid.set(pid, stream);
+      }
+    }
+    if (typeof onRemoteSlots === "function") {
+      onRemoteSlots({ videoByPid, screenStream: nextScreenStream });
+      return;
+    }
+    for (const slot of slots) {
+      if (!slot || slot.mid == null) continue;
+      const stream = conn.remoteVideoByMid.get(String(slot.mid)) || null;
+      onRemoteVideo({ mid: String(slot.mid), pid: slot.pid || "", kind: slot.kind || "video", layer: slot.layer, pause_reason: slot.pause_reason, stream });
+    }
+  }
+
+  function firstLiveTrack(tracks) {
+    if (!Array.isArray(tracks)) return null;
+    return tracks.find(t => t && t.readyState !== "ended") || null;
+  }
+
+  async function buildOfferAndSend(conn) {
+    if (typeof RTCPeerConnectionImpl !== "function") return;
+    const { audioPrefs, videoPrefs } = pickCodecCaps(RTCRtpSenderImpl);
+    const pc = new RTCPeerConnectionImpl({ bundlePolicy: "max-bundle", iceServers: [] });
+    conn.pc = pc;
+    const audioTrack = firstLiveTrack(localStream?.getAudioTracks?.());
+    const rawCamTrack = firstLiveTrack(localStream?.getVideoTracks?.());
+    let camTrack = null;
+    if (camOn) {
+      if (rawCamTrack) {
+        rawCamTrack.enabled = true;
+        camTrack = rawCamTrack;
+      } else {
+        // Reconcile camera state on reconnect when no live video track remains.
+        camOn = false;
+      }
+    }
+    const scrTrack = firstLiveTrack(screenStream?.getVideoTracks?.());
+    const cameraEncodings = [{ maxBitrate: 1200000 }];
+    const screenEncodings = [{ maxBitrate: 2500000 }];
+
+    // Exact fixed MID order matching stream_bridge.js:41-55.
+    const tAudio = pc.addTransceiver(audioTrack || "audio", { direction: "sendrecv" });
+    const tScreen = pc.addTransceiver(scrTrack || "video", { direction: "sendrecv", sendEncodings: screenEncodings });
+    const tCam = pc.addTransceiver(camTrack || "video", { direction: "sendrecv", sendEncodings: cameraEncodings });
+    if (audioPrefs.length && typeof tAudio?.setCodecPreferences === "function") {
+      try { tAudio.setCodecPreferences(audioPrefs); } catch {}
+    }
+    if (videoPrefs.length) {
+      try { tScreen?.setCodecPreferences?.(videoPrefs); } catch {}
+      try { tCam?.setCodecPreferences?.(videoPrefs); } catch {}
+    }
+    conn.audioSender = tAudio?.sender || null;
+    conn.screenSender = tScreen?.sender || null;
+    conn.camSender = tCam?.sender || null;
+    if (camTrack && conn.camSender && "track" in conn.camSender && conn.camSender.track !== camTrack) {
+      try { conn.camSender.replaceTrack?.(camTrack)?.catch?.(() => {}); } catch {}
+    }
+    for (let i = 0; i < slotsCount - 1; i++) {
+      pc.addTransceiver("video", { direction: "recvonly" });
+    }
+
+    pc.onicecandidate = ev => {
+      if (ev?.candidate && conn.ws) {
+        const flat = toFlatIceCandidate(ev.candidate);
+        if (flat) sendSignal(conn.ws, flat);
+      }
+    };
+    pc.ontrack = ev => {
+      const track = ev?.track;
+      if (!track) return;
+      const stream = ev.streams?.[0] || (typeof MediaStreamImpl === "function" ? new MediaStreamImpl([track]) : { tracks: [track] });
+      if (track.kind === "audio") {
+        // Always retain remote audio on candidate connections so make-before-break switchover keeps audio.
+        conn.remoteAudioStream = stream;
+        conn.remoteAudioTrack = track;
+        if (conn === active) onRemoteAudio(stream, track);
+      } else if (track.kind === "video") {
+        const mid = String(ev.transceiver?.mid ?? "");
+        conn.remoteVideoByMid.set(mid, stream);
+        if (conn === active) syncRemoteVideoBindings(conn);
+      }
+    };
+    pc.onconnectionstatechange = () => {
+      if (closed) return;
+      if (conn === active && pc.connectionState === "connected") {
+        clearReconnect();
+        reconnectAttempt = 0;
+        reconnectFailed = false;
+        emitState({ connected: true, reconnecting: false, reconnectFailed: false });
+        return;
+      }
+      if (conn !== active && pc.connectionState === "connected") {
+        // Atomic make-before-break switchover.
+        const old = active;
+        active = conn;
+        if (pendingMove) {
+          clearTimeout(pendingMove.timer);
+          for (const other of pendingMove.candidates) {
+            if (other !== conn) disposeConn(other);
+          }
+          pendingMove = null;
+        }
+        migrating = false;
+        clearReconnect();
+        reconnectAttempt = 0;
+        reconnectFailed = false;
+        disposeConn(old);
+        if (conn.remoteAudioStream) {
+          onRemoteAudio(conn.remoteAudioStream, conn.remoteAudioTrack, { replace: true });
+        }
+        syncRemoteVideoBindings(conn);
+        sendMediaState(conn.ws);
+        sendViewportSubscribe(conn.ws);
+        emitState({ connected: true, migrating: false, reconnecting: false, reconnectFailed: false });
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    const sdpText = pc.localDescription?.sdp || offer?.sdp || "";
+    sendSignal(conn.ws, { type: "sdp_offer", sdp: sdpText });
+  }
+
+  async function drainIceQueue(conn) {
+    if (!conn.pc || !conn.remoteReady) return;
+    while (conn.iceQueue.length) {
+      const c = conn.iceQueue.shift();
+      try { await conn.pc.addIceCandidate(c); } catch {}
+    }
+  }
+
+  async function handleSignal(conn, msg) {
+    if (!msg || typeof msg !== "object" || closed) return;
+    const isCurrent = conn === active;
+    switch (msg.type) {
+      case "welcome": {
+        if (Array.isArray(msg.participants)) {
+          participants = msg.participants.map(normalizeParticipant).filter(Boolean);
+        }
+        if (isCurrent && typeof RTCPeerConnectionImpl !== "function") {
+          clearReconnect();
+          reconnectAttempt = 0;
+          reconnectFailed = false;
+        }
+        await buildOfferAndSend(conn);
+        if (isCurrent) {
+          if (!connectedOnce) {
+            connectedOnce = true;
+            onConnected();
+          }
+          emitState();
+        }
+        break;
+      }
+      case "pong":
+        break;
+      case "sdp_answer": {
+        if (conn.pc && typeof msg.sdp === "string") {
+          await conn.pc.setRemoteDescription({ type: "answer", sdp: msg.sdp });
+          conn.remoteReady = true;
+          await drainIceQueue(conn);
+          if (isCurrent) {
+            sendMediaState(conn.ws);
+            sendViewportSubscribe(conn.ws);
+          }
+        }
+        break;
+      }
+      case "ice_candidate": {
+        if (msg.candidate != null) {
+          const flat = { candidate: msg.candidate, sdpMid: msg.sdpMid ?? null, sdpMLineIndex: msg.sdpMLineIndex ?? null };
+          if (conn.pc && conn.remoteReady) {
+            try { await conn.pc.addIceCandidate(flat); } catch {}
+          } else {
+            conn.iceQueue.push(flat);
+          }
+        }
+        break;
+      }
+      case "room_snapshot": {
+        if (isCurrent && Array.isArray(msg.participants)) {
+          participants = msg.participants.map(normalizeParticipant).filter(Boolean);
+          syncRemoteVideoBindings(conn);
+          if (conn.remoteReady) {
+            const { key } = viewportSubKey();
+            if (key !== conn.lastSubKey) sendViewportSubscribe(conn.ws);
+          }
+          emitState();
+        }
+        break;
+      }
+      case "slot_assign": {
+        if (isCurrent) {
+          slots = Array.isArray(msg.slots) ? msg.slots : [];
+          syncRemoteVideoBindings(conn);
+          emitState({ slots });
+        }
+        break;
+      }
+      case "speaker_levels": {
+        if (isCurrent) {
+          const next = new Set();
+          for (const item of msg.levels || []) {
+            if (item && item.pid && (item.speaking === true || (typeof item.dbov === "number" && item.dbov > -45))) {
+              next.add(String(item.pid));
+            }
+          }
+          speakers = next;
+          if (typeof onSpeakers === "function") onSpeakers(new Set(next));
+          else emitState();
+        }
+        break;
+      }
+      case "net_quality": {
+        if (isCurrent) {
+          const mode = String(msg.mode || "").toLowerCase();
+          const lossPct = Number(msg.loss_pct) || 0;
+          const rttMs = Number(msg.rtt_ms) || 0;
+          netQuality = { mode, loss_pct: lossPct, rtt_ms: rttMs };
+          weakNet = mode === "poor" || mode === "audio_only" || lossPct >= 8 || rttMs >= 450;
+          emitState();
+        }
+        break;
+      }
+      case "ticket_refresh": {
+        if (session && typeof msg.ticket === "string" && msg.ticket) {
+          session = {
+            ...session,
+            ticket: msg.ticket,
+            exp_utc_s: Number(msg.exp_utc_s) || session.exp_utc_s,
+          };
+        }
+        break;
+      }
+      case "move": {
+        if (isCurrent) {
+          const cands = Array.isArray(msg.candidate_pops) ? msg.candidate_pops : [];
+          const deadlineMs = Number(msg.deadline_ms) || 5000;
+          if (cands.length) startMove(cands, msg.ticket || session?.ticket, deadlineMs);
+        }
+        break;
+      }
+      case "kicked":
+      case "meeting_ended": {
+        if (isCurrent) {
+          const reason = msg.type;
+          disconnect(false);
+          onEnded(reason);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  function openConnection(pop, ticket, isMoveCandidate = false) {
+    const url = toSignalingWsUrl(pop, ticket);
+    if (!url || typeof WebSocketImpl !== "function") return null;
+    const conn = {
+      ws: new WebSocketImpl(url),
+      pc: null,
+      pop,
+      pingTimer: null,
+      iceQueue: [],
+      remoteReady: false,
+      lastSubKey: "",
+      remoteAudioStream: null,
+      remoteAudioTrack: null,
+      remoteVideoByMid: new Map(),
+      audioSender: null,
+      screenSender: null,
+      camSender: null,
+    };
+    conn.ws.onopen = () => {
+      if (closed) { disposeConn(conn); return; }
+      sendHello(conn.ws, ticket);
+      if (conn.pingTimer) clearInterval(conn.pingTimer);
+      conn.pingTimer = setInterval(() => {
+        sendSignal(conn.ws, { type: "ping", client_ms: nowMs() });
+      }, pingIntervalMs);
+      if (!isMoveCandidate) emitState({ connected: true });
+    };
+    conn.ws.onmessage = ev => {
+      let data;
+      try { data = JSON.parse(ev.data); } catch { return; }
+      handleSignal(conn, data);
+    };
+    conn.ws.onerror = () => {
+      if (isMoveCandidate && conn !== active) disposeConn(conn);
+    };
+    conn.ws.onclose = () => {
+      if (isMoveCandidate && conn !== active) {
+        disposeConn(conn);
+        return;
+      }
+      if (conn === active && !closed) {
+        disposeConn(conn);
+        active = null;
+        const expired = !!(session?.exp_utc_s && nowMs() >= session.exp_utc_s * 1000);
+        if (expired) {
+          clearReconnect();
+          handleTicketExpiry();
+        } else {
+          scheduleReconnect();
+        }
+      }
+    };
+    return conn;
+  }
+
+  function scheduleReconnect() {
+    clearReconnect();
+    cancelPendingMove();
+    if (closed) return;
+    if (reconnectAttempt >= reconnectBackoffsMs.length) {
+      reconnectFailed = true;
+      reconnecting = false;
+      onError("connection_lost");
+      emitState({ connected: false, reconnecting: false, reconnectFailed: true });
+      return;
+    }
+    const delayMs = reconnectBackoffsMs[reconnectAttempt];
+    reconnectAttempt += 1;
+    reconnecting = true;
+    reconnectFailed = false;
+    emitState({ connected: false, reconnecting: true, reconnectAttempt, reconnectFailed: false });
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (closed) return;
+      attemptReconnect();
+    }, delayMs);
+  }
+
+  async function attemptReconnect() {
+    if (closed) return false;
+    let nextSession = session;
+    if (typeof refreshTicket === "function") {
+      try {
+        const refreshed = await refreshTicket();
+        if (closed) return false;
+        if (refreshed && refreshed.ticket) {
+          nextSession = refreshed;
+          session = refreshed;
+        }
+      } catch {}
+    }
+    const cands = (Array.isArray(nextSession?.candidate_pops) ? nextSession.candidate_pops : [])
+      .filter(p => normalizePopBase(p));
+    if (!cands.length || !nextSession?.ticket) {
+      scheduleReconnect();
+      return false;
+    }
+    popIdx = (popIdx + 1) % cands.length;
+    const pop = cands[popIdx];
+    const nextConn = openConnection(pop, nextSession.ticket, false);
+    if (!nextConn) {
+      scheduleReconnect();
+      return false;
+    }
+    active = nextConn;
+    return true;
+  }
+
+  function retryReconnect() {
+    if (closed) return false;
+    clearReconnect();
+    cancelPendingMove();
+    if (active) {
+      disposeConn(active);
+      active = null;
+    }
+    reconnectAttempt = 0;
+    reconnectFailed = false;
+    reconnecting = true;
+    emitState({ connected: false, reconnecting: true, reconnectAttempt: 0, reconnectFailed: false });
+    return attemptReconnect();
+  }
+
+  function startMove(candidatePops, ticket, deadlineMs) {
+    cancelPendingMove();
+    if (closed || !ticket) return false;
+    migrating = true;
+    emitState({ migrating: true });
+    // `move.deadline_ms` is a relative duration in ms per monoid-stream CONTRACTS.md §3
+    // (accept > 1e12 only as a defensive fallback for absolute epoch timestamps).
+    const rawDeadline = Number(deadlineMs);
+    const waitMs = rawDeadline > 1e12
+      ? Math.max(500, Math.min(30000, rawDeadline - nowMs()))
+      : Math.max(500, Math.min(30000, rawDeadline || 5000));
+    const candidates = [];
+    for (const pop of candidatePops) {
+      const c = openConnection(pop, ticket, true);
+      if (c) candidates.push(c);
+    }
+    if (!candidates.length) {
+      migrating = false;
+      emitState({ migrating: false });
+      return false;
+    }
+    const timer = setTimeout(() => {
+      cancelPendingMove();
+      emitState({ migrating: false });
+    }, waitMs);
+    pendingMove = { timer, candidates };
+    return true;
+  }
+
+  async function handleTicketExpiry() {
+    if (typeof refreshTicket === "function") {
+      try {
+        const nextSession = await refreshTicket();
+        if (nextSession && !closed) {
+          session = nextSession;
+          const chosen = await pickBestPop(session.candidate_pops, fetchImpl);
+          const pop = chosen?.pop || session.candidate_pops?.[0] || null;
+          if (pop) {
+            active = openConnection(pop, session.ticket, false);
+            return true;
+          }
+        }
+      } catch {}
+    }
+    onError("ticket_expired");
+    emitState({ connected: false, expired: true });
+    return false;
+  }
+
+  async function connect(initialSession) {
+    closed = false;
+    connectedOnce = false;
+    clearReconnect();
+    reconnectAttempt = 0;
+    reconnectFailed = false;
+    session = initialSession;
+    const chosen = await pickBestPop(session.candidate_pops, fetchImpl);
+    const pop = chosen?.pop || session.candidate_pops?.[0] || null;
+    if (!pop) {
+      onError("no_pop");
+      return false;
+    }
+    const idx = Array.isArray(session.candidate_pops) ? session.candidate_pops.indexOf(pop) : 0;
+    popIdx = idx >= 0 ? idx : 0;
+    active = openConnection(pop, session.ticket, false);
+    if (!active) {
+      onError("ws_unavailable");
+      return false;
+    }
+    emitState();
+    return true;
+  }
+
+  function disconnect(notify = true) {
+    closed = true;
+    clearReconnect();
+    reconnectAttempt = 0;
+    reconnectFailed = false;
+    cancelPendingMove();
+    disposeConn(active);
+    active = null;
+    if (localStream) {
+      for (const t of localStream.getTracks?.() || []) { try { t.stop(); } catch {} }
+      localStream = null;
+    }
+    if (screenStream) {
+      for (const t of screenStream.getTracks?.() || []) { try { t.stop(); } catch {} }
+      screenStream = null;
+    }
+    screenOn = false;
+    if (notify) emitState({ connected: false });
+  }
+
+  async function setLocalStream(stream) {
+    localStream = stream;
+    if (stream) {
+      for (const t of stream.getAudioTracks?.() || []) t.enabled = micOn;
+      for (const t of stream.getVideoTracks?.() || []) t.enabled = camOn;
+    }
+    if (active?.audioSender && stream?.getAudioTracks?.()[0]) {
+      try { await active.audioSender.replaceTrack(stream.getAudioTracks()[0]); } catch {}
+    }
+    if (active?.camSender && stream?.getVideoTracks?.()[0]) {
+      try { await active.camSender.replaceTrack(stream.getVideoTracks()[0]); } catch {}
+    }
+  }
+
+  function setMic(on) {
+    micOn = !!on;
+    if (localStream) {
+      for (const t of localStream.getAudioTracks?.() || []) t.enabled = micOn;
+    }
+    sendMediaState();
+    emitState();
+  }
+
+  async function setCamera(on, getUserMediaFn = globalThis.navigator?.mediaDevices?.getUserMedia?.bind(globalThis.navigator.mediaDevices)) {
+    camOn = !!on;
+    if (camOn && !firstLiveTrack(localStream?.getVideoTracks?.()) && typeof getUserMediaFn === "function") {
+      try {
+        const vs = await getUserMediaFn({ video: true, audio: false });
+        const vt = vs.getVideoTracks?.()[0];
+        if (vt && active?.camSender) {
+          await active.camSender.replaceTrack(vt);
+        }
+        if (!localStream) localStream = vs;
+        else if (vt && localStream.addTrack) localStream.addTrack(vt);
+      } catch {
+        camOn = false;
+      }
+    }
+    if (localStream) {
+      for (const t of localStream.getVideoTracks?.() || []) t.enabled = camOn;
+    }
+    sendMediaState();
+    emitState();
+  }
+
+  async function toggleScreenShare(getDisplayMediaFn = globalThis.navigator?.mediaDevices?.getDisplayMedia?.bind(globalThis.navigator.mediaDevices)) {
+    if (screenOn) {
+      if (screenStream) {
+        for (const t of screenStream.getTracks?.() || []) { try { t.stop(); } catch {} }
+        screenStream = null;
+      }
+      if (active?.screenSender) {
+        try { await active.screenSender.replaceTrack(null); } catch {}
+      }
+      screenOn = false;
+      sendMediaState();
+      sendViewportSubscribe();
+      emitState();
+      return null;
+    }
+    if (typeof getDisplayMediaFn !== "function") return null;
+    const stream = await getDisplayMediaFn({ video: true, audio: false });
+    const vtrack = stream.getVideoTracks?.()[0];
+    if (vtrack) {
+      try { vtrack.contentHint = "detail"; } catch {}
+      vtrack.onended = () => {
+        screenStream = null;
+        screenOn = false;
+        active?.screenSender?.replaceTrack?.(null).catch?.(() => {});
+        sendMediaState();
+        sendViewportSubscribe();
+        emitState();
+      };
+    }
+    screenStream = stream;
+    screenOn = true;
+    if (active?.screenSender && vtrack) {
+      try { await active.screenSender.replaceTrack(vtrack); } catch {}
+    }
+    sendMediaState();
+    sendViewportSubscribe();
+    emitState();
+    return stream;
+  }
+
+  return {
+    connect,
+    disconnect,
+    retryReconnect,
+    setLocalStream,
+    setMic,
+    setCamera,
+    toggleScreenShare,
+    sendViewportSubscribe,
+    handleSignal: msg => handleSignal(active, msg),
+    startMove,
+    getLocalStream: () => localStream,
+    getScreenStream: () => screenStream,
+    isConnected: () => !!active?.ws && active.ws.readyState === 1,
+    getState: () => ({
+      connected: !!active?.ws && active.ws.readyState === 1,
+      migrating,
+      reconnecting,
+      reconnectAttempt,
+      reconnectFailed,
+      micOn,
+      camOn,
+      screenOn,
+      weakNet,
+      netQuality,
+      participants,
+      speakers: [...speakers],
+      slots,
+      pop: active?.pop || null,
+    }),
+  };
+}
+
+let cssLoaded = false;
+function ensureCss(href) {
+  if (cssLoaded || !href || typeof document === "undefined") return;
+  cssLoaded = true;
+  if (document.querySelector(`link[data-ml-meeting-css]`)) return;
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = href;
+  link.dataset.mlMeetingCss = "1";
+  document.head.append(link);
+}
+
+function makeClientTag() {
+  try {
+    if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  } catch {}
+  return `req-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+}
+
+// Mounts meeting UI lazily onto an active chat page.
+export function mountMeeting({
+  root,
+  assets = {},
+  lang = "zh",
+  getRoom = () => null,
+  getMyRootId = () => "",
+  sendMeetingEvent = () => {},
+  meetingRequest = () => Promise.reject(new Error("unavailable")),
+  avatarUrl = idx => assets["avatar" + (idx % 12)] || "",
+  resolveAvatarIdx = null,
+  initialMeetings = null,
+  onInCallChange = () => {},
+  myName = () => "",
+}) {
+  ensureCss(assets.meetingCss);
+  const w = wordsFor(lang);
+  const mobile = matchMedia("(max-width: 767px)");
+  const headerBar = root.querySelector("#chat-bar");
+  const conversation = root.querySelector("#conversation");
+
+  let popover = null;
+  let popoverRoomId = "";
+  let popoverOutsideOff = null;
+  let hangMenu = null;
+  let hangTriggerEl = null;
+  let hangOutsideOff = null;
+  let noticeEl = null;
+  let noticeTimer = null;
+  let stage = null;
+  let timerEl = null;
+  let timerHandle = null;
+
+  let activeRoomId = "";
+  let inCall = false;
+  let guestMode = false;
+  let canModerate = false;
+  let myParticipantId = "";
+
+  function avatarIdxFor({ fromMe = false, senderId = "", speaker = "", pid = "" } = {}) {
+    const isMe = !!fromMe || (!!myParticipantId && !!pid && pid === myParticipantId);
+    if (typeof resolveAvatarIdx === "function") {
+      const idx = resolveAvatarIdx({ fromMe: isMe, senderId, speaker, pid });
+      if (Number.isInteger(idx) && idx >= 0 && idx < 12) return idx;
+    }
+    return stableAvatarIdx(String(speaker || senderId || pid || "guest"));
+  }
+  let startedSent = false;
+  let callId = "";
+  let callStartMs = 0;
+  let sessionGen = 0;
+  let collapsed = false;
+  let micOn = true;
+  let camOn = false;
+  let screenOn = false;
+  let weakNet = false;
+  let migrating = false;
+  let reconnecting = false;
+  let connectionLost = false;
+  let audioBlocked = false;
+  let guestError = "";
+  let client = null;
+  let screenStream = null;
+  let remoteAudioEls = [];
+  let remoteVideoByPid = new Map();
+  let remoteScreenStream = null;
+  const videoElCache = new Map();
+  let localPreviewTrack = null;
+  let localPreviewStream = null;
+  const roomMeetings = new Map(initialMeetings || []);
+  let participants = [];
+  let speakers = new Set();
+
+  function clearVideoCache(keepKeys = null) {
+    for (const [k, v] of videoElCache) {
+      if (keepKeys && keepKeys.has(k)) continue;
+      try { v.srcObject = null; v.remove?.(); } catch {}
+      videoElCache.delete(k);
+    }
+  }
+
+  function getLocalPreviewStream(track) {
+    if (!track) {
+      localPreviewTrack = null;
+      localPreviewStream = null;
+      return null;
+    }
+    if (track === localPreviewTrack && localPreviewStream) return localPreviewStream;
+    localPreviewTrack = track;
+    localPreviewStream = typeof MediaStream === "function" ? new MediaStream([track]) : null;
+    return localPreviewStream;
+  }
+
+  function syncVideoReady(v) {
+    const ready = !!(v.srcObject && v.readyState >= 2 && v.videoWidth > 0);
+    v.classList?.toggle?.("is-ready", ready);
+  }
+
+  function getCachedVideoEl(key, stream, cls) {
+    let v = videoElCache.get(key);
+    if (!v) {
+      v = el("video", cls);
+      v.autoplay = true;
+      v.playsInline = true;
+      v.muted = true;
+      const onCheck = () => syncVideoReady(v);
+      v.addEventListener?.("loadeddata", onCheck);
+      v.addEventListener?.("playing", onCheck);
+      v.addEventListener?.("resize", onCheck);
+      v.addEventListener?.("emptied", () => v.classList?.remove?.("is-ready"));
+      videoElCache.set(key, v);
+    }
+    if (cls) {
+      for (const c of cls.split(/\s+/)) {
+        if (c) v.classList?.add?.(c);
+      }
+    }
+    if (v.srcObject !== stream) {
+      v.classList?.remove?.("is-ready");
+      v.srcObject = stream;
+    }
+    syncVideoReady(v);
+    return v;
+  }
+
+  function positionHangMenu(anchorEl) {
+    if (!hangMenu || !anchorEl?.getBoundingClientRect) return;
+    const r = anchorEl.getBoundingClientRect();
+    const vw = (typeof window !== "undefined" && window.innerWidth) || 1280;
+    const vh = (typeof window !== "undefined" && window.innerHeight) || 720;
+    const right = Math.max(8, vw - r.right);
+    const bottom = Math.max(8, vh - r.top + 8);
+    hangMenu.style?.setProperty?.("--ml-hang-right", `${right}px`);
+    hangMenu.style?.setProperty?.("--ml-hang-bottom", `${bottom}px`);
+  }
+
+  function closePopover() {
+    popover?.remove();
+    popover = null;
+    popoverRoomId = "";
+    popoverOutsideOff?.();
+    popoverOutsideOff = null;
+  }
+
+  function closeHangMenu() {
+    hangMenu?.remove();
+    hangMenu = null;
+    hangOutsideOff?.();
+    hangOutsideOff = null;
+    hangTriggerEl?.setAttribute?.("aria-expanded", "false");
+  }
+
+  function showNotice(text) {
+    clearTimeout(noticeTimer);
+    noticeEl?.remove();
+    noticeEl = el("div", "ml-guest-banner ml-float-notice", text);
+    noticeEl.setAttribute("role", "alert");
+    root.append(noticeEl);
+    noticeTimer = setTimeout(() => {
+      noticeEl?.remove();
+      noticeEl = null;
+    }, 5000);
+  }
+
+  function stopRemoteAudio() {
+    for (const a of remoteAudioEls) {
+      try { a.pause(); a.srcObject = null; a.remove(); } catch {}
+    }
+    remoteAudioEls = [];
+    audioBlocked = false;
+  }
+
+  function resumeRemoteAudio() {
+    let anyBlocked = false;
+    for (const a of remoteAudioEls) {
+      a.play?.().catch?.(() => { anyBlocked = true; });
+    }
+    audioBlocked = anyBlocked;
+    if (!anyBlocked) renderStage();
+  }
+
+  function stopMediaAndTimer() {
+    clearInterval(timerHandle);
+    timerHandle = null;
+    client?.disconnect(false);
+    client = null;
+    screenStream = null;
+    remoteScreenStream = null;
+    remoteVideoByPid.clear();
+    localPreviewTrack = null;
+    localPreviewStream = null;
+    clearVideoCache();
+    stopRemoteAudio();
+  }
+
+  function setInCall(next) {
+    inCall = !!next;
+    root?.classList?.toggle?.("is-meeting-guest", !!(inCall && guestMode));
+    onInCallChange(inCall);
+  }
+
+  function updateTimerOnly() {
+    if (timerEl && inCall) {
+      timerEl.textContent = formatDuration((Date.now() - callStartMs) / 1000);
+    }
+  }
+
+  async function startLocalAudio(gen, wantVideo = false) {
+    if (!navigator.mediaDevices?.getUserMedia) return null;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: wantVideo });
+      if (gen !== sessionGen || !inCall) {
+        for (const t of stream.getTracks?.() || []) { try { t.stop(); } catch {} }
+        return null;
+      }
+      for (const t of stream.getAudioTracks?.() || []) t.enabled = micOn;
+      await client?.setLocalStream(stream);
+      return stream;
+    } catch {
+      return null;
+    }
+  }
+
+  function hasLiveVideoTrack(stream) {
+    if (!stream) return false;
+    const tracks = stream.getVideoTracks?.();
+    if (!Array.isArray(tracks) || tracks.length === 0) return true;
+    return tracks.some(t => !t.readyState || t.readyState === "live");
+  }
+
+  function syncSpeakerRings() {
+    if (!stage) return;
+    const tiles = stage.querySelectorAll?.("[data-ml-pid]") || [];
+    for (const tile of tiles) {
+      const pid = tile.dataset?.mlPid || tile.getAttribute?.("data-ml-pid") || "";
+      const active = speakers.has(pid);
+      tile.classList?.toggle?.("is-speaking", active);
+      const tag = tile.querySelector?.(".ml-tile-tag");
+      if (!tag) continue;
+      const existingWave = tag.querySelector?.(".ml-wave-icon");
+      if (active && !existingWave) {
+        const wIcon = svgIcon("wave");
+        wIcon.setAttribute("class", "ml-wave-icon");
+        wIcon.classList?.add?.("ml-wave-icon");
+        tag.prepend(wIcon);
+      } else if (!active && existingWave) {
+        existingWave.remove();
+      }
+    }
+  }
+
+  function renderTile(p, compact = false, usedVideoKeys = null) {
+    const pid = String(p.pid || p.id || "");
+    const isMe = (!!myParticipantId && pid === myParticipantId) || pid === "me";
+    const tile = el("div", "ml-tile" + (compact ? " ml-pip" : "") + (speakers.has(pid) ? " is-speaking" : ""));
+    tile.dataset.mlPid = pid;
+    tile.setAttribute("data-ml-pid", pid);
+
+    // Always render avatar underneath so video-off and pre-first-frame never flash white.
+    const img = el("img", "ml-tile-avatar");
+    const avIdx = avatarIdxFor({
+      fromMe: isMe,
+      senderId: p.user_id || "",
+      speaker: p.name || p.display_name || "",
+      pid,
+    });
+    img.src = avatarUrl(avIdx);
+    img.alt = p.name || "";
+    tile.append(img);
+
+    const localVideoTrack = isMe && camOn
+      ? client?.getLocalStream?.()?.getVideoTracks?.().find(t => t.enabled && t.readyState === "live") || null
+      : null;
+    const stream = isMe
+      ? getLocalPreviewStream(localVideoTrack)
+      : (!p.video_muted ? remoteVideoByPid.get(pid) : null);
+    if (stream && (isMe || hasLiveVideoTrack(stream))) {
+      const v = getCachedVideoEl(pid, stream, "ml-tile-video");
+      if (usedVideoKeys) usedVideoKeys.add(pid);
+      tile.append(v);
+    }
+    if (p.audio_muted || p.muted) {
+      const badge = el("span", "ml-tile-muted");
+      badge.append(svgIcon("micOff"));
+      tile.append(badge);
+    }
+    const tag = el("span", "ml-tile-tag");
+    if (speakers.has(pid)) {
+      const wIcon = svgIcon("wave");
+      wIcon.setAttribute("class", "ml-wave-icon");
+      wIcon.classList?.add?.("ml-wave-icon");
+      tag.append(wIcon);
+    }
+    tag.append(document.createTextNode(p.name || p.display_name || "Member"));
+    tile.append(tag);
+    return tile;
+  }
+
+  function renderStage() {
+    if (!inCall) {
+      closeHangMenu();
+      stage?.remove();
+      stage = null;
+      timerEl = null;
+      hangTriggerEl = null;
+      clearVideoCache();
+      return;
+    }
+    if (!stage) {
+      stage = el("section", "ml-stage");
+      stage.setAttribute("aria-label", w.inCall);
+      if (headerBar && headerBar.nextSibling) headerBar.parentNode.insertBefore(stage, headerBar.nextSibling);
+      else conversation?.prepend(stage);
+    }
+    const isMob = mobile.matches;
+    stage.className = "ml-stage" + (collapsed ? " is-collapsed" : isMob ? " is-fullscreen" : "");
+    stage.replaceChildren();
+    hangTriggerEl = null;
+    const usedVideoKeys = new Set();
+    const elapsed = formatDuration((Date.now() - callStartMs) / 1000);
+    const activePeople = participants.length ? participants : [{ pid: "me", id: "me", name: myName() || "Me", avatarIdx: 0, audio_muted: !micOn, muted: !micOn }];
+
+    if (collapsed) {
+      const left = el("div", "ml-collapsed-left");
+      const face = el("img", "ml-collapsed-face");
+      const firstPerson = activePeople[0];
+      face.src = avatarUrl(avatarIdxFor({
+        senderId: firstPerson.user_id || "",
+        speaker: firstPerson.name || firstPerson.display_name || "",
+        pid: firstPerson.pid || firstPerson.id || "",
+      }));
+      face.alt = firstPerson.name;
+      timerEl = el("span", "ml-timer", elapsed);
+      left.append(timerEl, face, el("span", "ml-collapsed-name", activePeople[0].name));
+      if (migrating) left.append(el("span", "ml-status-pill", w.migrating));
+      const right = el("div", "ml-collapsed-right");
+      const micBtn = el("button", "ml-ctrl" + (micOn ? "" : " is-muted"));
+      micBtn.type = "button";
+      micBtn.setAttribute("aria-label", w.mic);
+      micBtn.append(svgIcon(micOn ? "mic" : "micOff"));
+      micBtn.onclick = () => toggleMic();
+      const expBtn = el("button", "ml-ctrl", w.expand);
+      expBtn.type = "button";
+      expBtn.onclick = () => { collapsed = false; renderStage(); };
+      const hangBtn = el("button", "ml-ctrl is-danger", w.hangup);
+      hangBtn.type = "button";
+      hangBtn.onclick = () => leaveCall(false);
+      right.append(micBtn, expBtn, hangBtn);
+      stage.append(left, right);
+      return;
+    }
+
+    const meta = el("div", "ml-meta");
+    const mLeft = el("div", "ml-meta-left");
+    if (isMob && !guestMode) {
+      const down = el("button", "ml-collapse-icon");
+      down.type = "button";
+      down.setAttribute("aria-label", w.collapse);
+      down.append(svgIcon("chevronDown"));
+      down.onclick = () => { collapsed = true; renderStage(); };
+      mLeft.append(down);
+    }
+    timerEl = el("span", "ml-timer", elapsed);
+    mLeft.append(timerEl);
+    if (migrating) mLeft.append(el("span", "ml-status-pill", w.migrating));
+    if (weakNet) mLeft.append(el("span", "ml-weak-pill", w.weakNet));
+    const mRight = el("div", "ml-meta-right");
+    mRight.append(el("span", "ml-count", w.peopleInCall(activePeople.length)));
+    meta.append(mLeft, mRight);
+    stage.append(meta);
+
+    if (audioBlocked) {
+      const ab = el("button", "ml-audio-resume", w.audioBlocked);
+      ab.type = "button";
+      ab.onclick = resumeRemoteAudio;
+      stage.append(ab);
+    }
+    if (reconnecting) {
+      const rb = el("div", "ml-reconnect-banner", w.reconnecting);
+      rb.setAttribute("role", "status");
+      stage.append(rb);
+    }
+    if (connectionLost) {
+      const lost = el("div", "ml-guest-banner ml-lost-banner");
+      lost.setAttribute("role", "alert");
+      const actions = el("div", "ml-lost-actions");
+      const retryBtn = el("button", "ml-ctrl is-on", w.retry);
+      retryBtn.type = "button";
+      retryBtn.onclick = () => {
+        connectionLost = false;
+        reconnecting = true;
+        renderStage();
+        client?.retryReconnect?.();
+      };
+      const leaveBtn = el("button", "ml-ctrl is-danger", w.hangup);
+      leaveBtn.type = "button";
+      leaveBtn.onclick = () => leaveCall(false);
+      actions.append(retryBtn, leaveBtn);
+      lost.append(el("span", "", w.connectionLost), actions);
+      stage.append(lost);
+    }
+    if (guestError) {
+      stage.append(el("div", "ml-guest-banner", guestError));
+    }
+
+    const body = el("div", "ml-body");
+    const main = el("div", "ml-main-area");
+    const showShare = screenOn || !!remoteScreenStream;
+    if (showShare) {
+      const sw = el("div", "ml-share-wrap");
+      const activeShare = remoteScreenStream || (screenOn ? (screenStream || client?.getScreenStream?.() || null) : null);
+      if (activeShare) {
+        const video = getCachedVideoEl("screen", activeShare, "ml-share-video");
+        usedVideoKeys.add("screen");
+        sw.append(video);
+      } else {
+        sw.append(el("div", "ml-share-placeholder", w.sharing));
+      }
+      const pip = el("div", "ml-pip-row");
+      for (const p of activePeople.slice(0, 2)) pip.append(renderTile(p, true, usedVideoKeys));
+      sw.append(pip);
+      main.append(sw);
+    } else {
+      const gridCls = activePeople.length === 2 ? " is-pair" : activePeople.length === 3 ? " is-trio" : "";
+      const grid = el("div", "ml-grid" + gridCls);
+      for (const p of activePeople) grid.append(renderTile(p, false, usedVideoKeys));
+      main.append(grid);
+    }
+
+    const controls = el("div", "ml-controls");
+    const addCtrl = (label, iconName, cls, onClick) => {
+      const b = el("button", "ml-ctrl" + (cls ? " " + cls : ""));
+      b.type = "button";
+      b.setAttribute("aria-label", label);
+      b.title = label;
+      b.append(svgIcon(iconName), el("span", "", label));
+      b.onclick = onClick;
+      controls.append(b);
+      return b;
+    };
+    addCtrl(w.mic, micOn ? "mic" : "micOff", micOn ? "" : "is-muted", toggleMic);
+    addCtrl(w.cam, camOn ? "video" : "camOff", camOn ? "is-on" : "", async () => {
+      await client?.setCamera(!camOn);
+      camOn = !!client?.getState?.()?.camOn;
+      renderStage();
+    });
+    if (typeof globalThis.navigator?.mediaDevices?.getDisplayMedia === "function" || screenOn) {
+      addCtrl(screenOn ? w.sharing : w.share, "share", screenOn ? "is-on" : "", async () => {
+        const s = await client?.toggleScreenShare().catch(() => null);
+        screenOn = !!s;
+        screenStream = s || null;
+        renderStage();
+      });
+    }
+    if (!isMob && !guestMode) {
+      addCtrl(w.collapse, "chevronUp", "", () => { collapsed = true; renderStage(); });
+    }
+    if (!guestMode && canModerate) {
+      const wrap = el("div", "ml-hang-wrap");
+      const hangBtn = el("button", "ml-ctrl is-danger");
+      hangBtn.type = "button";
+      hangBtn.setAttribute("aria-label", w.hangup);
+      hangBtn.setAttribute("aria-haspopup", "menu");
+      hangBtn.setAttribute("aria-expanded", String(!!hangMenu));
+      hangBtn.title = w.hangup;
+      hangBtn.append(svgIcon("phoneOff"), el("span", "", w.hangup));
+      hangTriggerEl = hangBtn;
+      if (hangMenu) positionHangMenu(hangBtn);
+      hangBtn.onclick = ev => {
+        ev?.stopPropagation?.();
+        if (hangMenu) {
+          closeHangMenu();
+          return;
+        }
+        const menu = el("div", "ml-hang-menu");
+        menu.setAttribute("role", "menu");
+        const leaveItem = el("button", "ml-hang-item", w.leaveOnly);
+        leaveItem.type = "button";
+        leaveItem.setAttribute("role", "menuitem");
+        leaveItem.onclick = () => { closeHangMenu(); leaveCall(false); };
+        const endItem = el("button", "ml-hang-item is-danger", w.endForAll);
+        endItem.type = "button";
+        endItem.setAttribute("role", "menuitem");
+        endItem.onclick = () => { closeHangMenu(); leaveCall(true); };
+        menu.append(leaveItem, endItem);
+        // Mount menu onto root (position: fixed) so stage.replaceChildren() never destroys it.
+        root.append(menu);
+        hangMenu = menu;
+        positionHangMenu(hangTriggerEl || hangBtn);
+        hangBtn.setAttribute("aria-expanded", "true");
+        const onDoc = e => {
+          const target = e?.target;
+          if (hangMenu && !hangMenu.contains?.(target) && !hangTriggerEl?.contains?.(target)) {
+            closeHangMenu();
+          }
+        };
+        const onKey = e => {
+          if (e.key === "Escape") {
+            closeHangMenu();
+          }
+        };
+        document.addEventListener("pointerdown", onDoc, true);
+        document.addEventListener("keydown", onKey, true);
+        hangOutsideOff = () => {
+          document.removeEventListener("pointerdown", onDoc, true);
+          document.removeEventListener("keydown", onKey, true);
+        };
+      };
+      wrap.append(hangBtn);
+      controls.append(wrap);
+    } else {
+      addCtrl(w.hangup, "phoneOff", "is-danger", () => leaveCall(false));
+    }
+    main.append(controls);
+    body.append(main);
+    stage.append(body);
+    clearVideoCache(usedVideoKeys);
+    for (const key of usedVideoKeys) {
+      const v = videoElCache.get(key);
+      if (v?.srcObject && v.paused) v.play?.().catch?.(() => {});
+    }
+  }
+
+  function toggleMic() {
+    micOn = !micOn;
+    client?.setMic(micOn);
+    renderStage();
+  }
+
+  function wireClientCallbacks(gen, roomId, sendStartedOnConnect) {
+    return createMeetingClient({
+      onConnected: () => {
+        if (gen !== sessionGen) return;
+        if (sendStartedOnConnect && !startedSent && !guestMode && roomId && callId) {
+          startedSent = true;
+          const startedBody = buildMeetingLifecycleBody({
+            kind: "started",
+            callId,
+          });
+          sendMeetingEvent(roomId, makeClientTag(), startedBody);
+        }
+      },
+      onRemoteAudio: (stream, _track, opts) => {
+        if (gen !== sessionGen || typeof Audio !== "function") return;
+        if (opts?.replace) {
+          for (const prev of remoteAudioEls) {
+            try { prev.pause?.(); prev.srcObject = null; prev.remove?.(); } catch {}
+          }
+          remoteAudioEls = [];
+        }
+        const audio = document.createElement("audio");
+        audio.autoplay = true;
+        audio.hidden = true;
+        audio.setAttribute("aria-hidden", "true");
+        audio.dataset.mlRemoteAudio = "1";
+        audio.srcObject = stream;
+        root.append?.(audio);
+        remoteAudioEls.push(audio);
+        audio.play?.().catch?.(() => {
+          audioBlocked = true;
+          renderStage();
+        });
+      },
+      onRemoteSlots: ({ videoByPid, screenStream: nextScreen }) => {
+        if (gen !== sessionGen) return;
+        remoteVideoByPid = videoByPid instanceof Map ? new Map(videoByPid) : new Map();
+        remoteScreenStream = nextScreen || null;
+        renderStage();
+      },
+      onSpeakers: nextSet => {
+        if (gen !== sessionGen) return;
+        speakers = nextSet instanceof Set ? nextSet : new Set(nextSet || []);
+        syncSpeakerRings();
+      },
+      onState: st => {
+        if (gen !== sessionGen) return;
+        weakNet = !!st.weakNet;
+        migrating = !!st.migrating;
+        reconnecting = !!st.reconnecting;
+        if (st.reconnectFailed) {
+          connectionLost = true;
+          reconnecting = false;
+          stopRemoteAudio();
+          remoteVideoByPid.clear();
+          remoteScreenStream = null;
+          clearVideoCache();
+        } else if (st.connected && !reconnecting) {
+          connectionLost = false;
+        }
+        if (typeof st.screenOn === "boolean") {
+          screenOn = st.screenOn;
+          if (!screenOn) screenStream = null;
+        }
+        if (typeof st.camOn === "boolean") {
+          camOn = st.camOn;
+        }
+        if (Array.isArray(st.participants)) participants = st.participants;
+        speakers = new Set(st.speakers || []);
+        renderStage();
+      },
+      onEnded: () => {
+        if (gen === sessionGen) leaveCall(false);
+      },
+      onError: err => {
+        if (gen !== sessionGen) return;
+        if (err === "ticket_expired") guestError = w.guestExpired;
+        else if (err === "connection_lost") connectionLost = true;
+        renderStage();
+      },
+      refreshTicket: guestMode ? null : async () => {
+        const r2 = await meetingRequest(roomId, "join", JSON.stringify({
+          display_name: myName() || "Member",
+        }));
+        if (!r2?.ok) throw new Error("refresh_failed");
+        return JSON.parse(r2.body || "{}");
+      },
+    });
+  }
+
+  async function beginCall(roomId) {
+    closePopover();
+    const myGen = ++sessionGen;
+    stopMediaAndTimer();
+    const wasAlreadyActive = !!roomMeetings.get(roomId);
+    activeRoomId = roomId;
+    guestMode = false;
+    guestError = "";
+    reconnecting = false;
+    connectionLost = false;
+    startedSent = false;
+    try {
+      const res = await meetingRequest(roomId, "join", JSON.stringify({
+        display_name: myName() || "Member",
+      }));
+      if (myGen !== sessionGen) return;
+      if (!res?.ok) {
+        showNotice(w.callFailed);
+        return;
+      }
+      const session = JSON.parse(res.body || "{}");
+      myParticipantId = String(session.participant_id || "");
+      callId = session.call_id || `call-${Date.now()}`;
+      callStartMs = session.started_at_ms || Date.now();
+      const myRoot = getMyRootId();
+      const room = getRoom();
+      canModerate = session.can_moderate === true ||
+        (!!myRoot && session.host_root_id === myRoot) ||
+        (!session.host_root_id && !!room?.madeByMe);
+      collapsed = false;
+      roomMeetings.set(roomId, { call_id: callId, started_at_ms: callStartMs });
+      setInCall(true);
+
+      client = wireClientCallbacks(myGen, roomId, !wasAlreadyActive);
+      renderStage();
+      timerHandle = setInterval(updateTimerOnly, 1000);
+      await startLocalAudio(myGen, false);
+      if (myGen !== sessionGen) return;
+      await client.connect(session);
+    } catch {
+      if (myGen !== sessionGen) return;
+      setInCall(false);
+      stopMediaAndTimer();
+      renderStage();
+      showNotice(w.callFailed);
+    }
+  }
+
+  async function redeemAndJoin(token) {
+    closePopover();
+    const myGen = ++sessionGen;
+    stopMediaAndTimer();
+    guestMode = true;
+    canModerate = false;
+    guestError = "";
+    reconnecting = false;
+    connectionLost = false;
+    activeRoomId = "";
+    startedSent = false;
+    try {
+      const session = await redeemMeetingHandoff(token);
+      if (myGen !== sessionGen) return;
+      myParticipantId = String(session.participant_id || "");
+      callId = session.call_id || `call-${Date.now()}`;
+      callStartMs = Date.now();
+      collapsed = false;
+      setInCall(true);
+      client = wireClientCallbacks(myGen, "", false);
+      renderStage();
+      timerHandle = setInterval(updateTimerOnly, 1000);
+      await startLocalAudio(myGen, false);
+      if (myGen !== sessionGen) return;
+      await client.connect(session);
+    } catch {
+      if (myGen !== sessionGen) return;
+      callStartMs = Date.now();
+      guestError = w.guestExpired;
+      setInCall(true);
+      renderStage();
+    }
+  }
+
+  async function leaveCall(endForAll = false) {
+    const rid = activeRoomId;
+    const cid = callId;
+    const dur = Math.max(0, Math.floor((Date.now() - callStartMs) / 1000));
+    const wasGuest = guestMode;
+    const wasModerator = canModerate;
+
+    if (endForAll && !wasGuest && wasModerator && rid && cid) {
+      try {
+        const res = await meetingRequest(rid, "end", JSON.stringify({ call_id: cid }));
+        if (!res?.ok) {
+          showNotice(w.endFailed);
+          return false;
+        }
+        roomMeetings.delete(rid);
+        const endedBody = buildMeetingLifecycleBody({
+          kind: "ended",
+          callId: cid,
+          durationSec: dur,
+        });
+        sendMeetingEvent(rid, makeClientTag(), endedBody);
+      } catch {
+        showNotice(w.endFailed);
+        return false;
+      }
+    }
+
+    sessionGen++;
+    stopMediaAndTimer();
+    activeRoomId = "";
+    callId = "";
+    myParticipantId = "";
+    canModerate = false;
+    guestMode = false;
+    guestError = "";
+    reconnecting = false;
+    connectionLost = false;
+    collapsed = false;
+    setInCall(false);
+    renderStage();
+    return true;
+  }
+
+  function openEntryPopover() {
+    if (popover) { closePopover(); return; }
+    const r = getRoom();
+    if (!r?.id || inCall) return;
+    if (roomMeetings.get(r.id)) {
+      beginCall(r.id);
+      return;
+    }
+    popover = el("div", "ml-popover");
+    popover.setAttribute("role", "dialog");
+    popover.setAttribute("aria-label", w.callTitle);
+    popover.append(el("h3", "ml-popover-title", w.callTitle));
+    popover.append(el("p", "ml-popover-desc", w.callDisclosure));
+    const go = el("button", "ml-primary-pill", w.beginCall);
+    go.type = "button";
+    go.onclick = () => beginCall(r.id);
+    popover.append(go);
+    root.append(popover);
+    popoverRoomId = r.id;
+    const onDoc = e => {
+      const target = e?.target;
+      const callBtn = document.getElementById?.("ml-call-btn") || root?.querySelector?.("#ml-call-btn");
+      if (popover && !popover.contains?.(target) && !callBtn?.contains?.(target)) {
+        closePopover();
+      }
+    };
+    const onKey = e => {
+      if (e.key === "Escape") closePopover();
+    };
+    document.addEventListener?.("pointerdown", onDoc, true);
+    document.addEventListener?.("keydown", onKey, true);
+    popoverOutsideOff = () => {
+      document.removeEventListener?.("pointerdown", onDoc, true);
+      document.removeEventListener?.("keydown", onKey, true);
+    };
+  }
+
+  return {
+    syncRoom() {
+      if (popover && getRoom()?.id !== popoverRoomId) closePopover();
+      onInCallChange(inCall);
+    },
+    setChannelMeeting(channelId, info) {
+      if (!channelId) return;
+      if (info && info.call_id) roomMeetings.set(channelId, info);
+      else roomMeetings.delete(channelId);
+    },
+    clearMeetings() {
+      closePopover();
+      roomMeetings.clear();
+    },
+    receiveMeetingEvent(channelId, _seq, _senderId, _speaker, _fromMe, sentAtMs, bodyJson) {
+      const ev = parseMeetingEventBody(bodyJson);
+      if (!ev) return;
+      if (ev.kind === "started") {
+        roomMeetings.set(channelId, { call_id: ev.call_id, started_at_ms: sentAtMs });
+      } else if (ev.kind === "ended") {
+        roomMeetings.delete(channelId);
+        if (inCall && channelId === activeRoomId && (!ev.call_id || ev.call_id === callId)) {
+          leaveCall(false);
+        }
+      }
+      // Silently ignore external/historical `transcript` and `minutes_request` events.
+    },
+    openEntryPopover,
+    redeemAndJoin,
+    joinRoomCall: roomId => beginCall(roomId),
+    leaveCall,
+    getState: () => ({ inCall, collapsed, micOn, camOn, screenOn, activeRoomId, callId }),
+  };
+}

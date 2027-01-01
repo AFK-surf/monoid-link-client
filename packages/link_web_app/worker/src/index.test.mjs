@@ -97,7 +97,7 @@ test("both entry pages use the standalone policy in the Worker and the static ho
   const [policy] = policies;
   assert.deepEqual(policy.split("; ").sort(), [
     "default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "style-src 'self'", "object-src 'none'",
-    "connect-src 'self' wss://monoid.link https://salix.comma.surf", "worker-src 'none'", "font-src 'none'", "base-uri 'none'",
+    "connect-src 'self' wss://monoid.link https://salix.comma.surf https://monoid.stream wss://monoid.stream https://*.pop.monoid.stream wss://*.pop.monoid.stream", "worker-src 'none'", "font-src 'none'", "base-uri 'none'",
     "form-action 'none'", "frame-ancestors 'none'",
     "img-src 'self' data:", "require-trusted-types-for 'script'", "trusted-types 'none'",
   ].sort());
@@ -474,7 +474,7 @@ test("a code for another device opens the pairing page, and only its own line go
   assert.equal(page.resp.status, 200);
   assert.equal(await page.resp.text(), site.get("/pair")[1]);
   assert.equal(page.resp.headers.get("cache-control"), "public, max-age=0, must-revalidate, no-transform");
-  assert.match(page.resp.headers.get("content-security-policy") ?? "", /connect-src 'self' wss:\/\/monoid\.link https:\/\/salix\.comma\.surf;/);
+  assert.match(page.resp.headers.get("content-security-policy") ?? "", /connect-src 'self' wss:\/\/monoid\.link https:\/\/salix\.comma\.surf https:\/\/monoid\.stream wss:\/\/monoid\.stream https:\/\/\*\.pop\.monoid\.stream wss:\/\/\*\.pop\.monoid\.stream;/);
   assert.deepEqual(page.asked, { assets: ["/pair"], server: [] });
   site.set("/pair.html.br", ["application/octet-stream", brotliCompressSync(site.get("/pair")[1])]);
   const packed = await ask("/pair", { headers: { "Accept-Encoding": "br" } }).finally(() => site.delete("/pair.html.br"));

@@ -1,0 +1,208 @@
+test "meeting transcript encode/parse round-trip and empty text" {
+  let body = match encode_meeting_transcript(
+    "call_01HQXYZ-123:abc",
+    1L,
+    1200L,
+    4800L,
+    "林溪",
+    "今天我们把会议方案定下来。",
+  ) {
+    Ok(s) => s
+    Err(_) => {
+      assert(false, "encode transcript failed")
+      return
+    }
+  }
+  assert(body.contains("\"text\":\"\""), "transcript text must be empty")
+  assert(has_meeting_message(body), "has_meeting_message must detect transcript")
+  assert(!has_computer_message(body), "must not look like computer message")
+  assert(is_meeting_transcript(body), "is_meeting_transcript must be true")
+
+  let ev = match parse_meeting_message(body) {
+    Ok(v) => v
+    Err(_) => {
+      assert(false, "parse transcript failed")
+      return
+    }
+  }
+  assert(ev.kind == MeetingKind::Transcript, "kind mismatch")
+  assert(ev.call_id == "call_01HQXYZ-123:abc", "call_id mismatch")
+  assert(ev.seq == 1L, "seq mismatch")
+  assert(ev.start_ms == 1200L, "start_ms mismatch")
+  assert(ev.end_ms == 4800L, "end_ms mismatch")
+  assert(ev.speaker == "林溪", "speaker mismatch")
+  assert(ev.words == "今天我们把会议方案定下来。", "words mismatch")
+  assert(ev.text == "", "text must be empty")
+}
+
+test "meeting lifecycle encode/parse started, ended, minutes_request" {
+  let started = match encode_meeting_lifecycle(
+    MeetingKind::Started,
+    "call-abc-1",
+    true,
+    0L,
+    "",
+  ) {
+    Ok(s) => s
+    Err(_) => {
+      assert(false, "started encode failed")
+      return
+    }
+  }
+  assert(has_meeting_message(started), "detect started")
+  assert(!is_meeting_transcript(started), "started is not transcript")
+  let ev_s = match parse_meeting_message(started) {
+    Ok(v) => v
+    Err(_) => { assert(false, "parse started failed"); return }
+  }
+  assert(ev_s.kind == MeetingKind::Started, "started kind")
+  assert(ev_s.call_id == "call-abc-1", "started call_id")
+  assert(ev_s.ai_transcribing, "ai_transcribing should be true")
+  assert(ev_s.text == "发起了通话", "started default text")
+  assert(!ev_s.text.contains("·"), "no middot")
+
+  let ended = match encode_meeting_lifecycle(
+    MeetingKind::Ended,
+    "call-abc-1",
+    true,
+    1440L,
+    "",
+  ) {
+    Ok(s) => s
+    Err(_) => { assert(false, "ended encode failed"); return }
+  }
+  let ev_e = match parse_meeting_message(ended) {
+    Ok(v) => v
+    Err(_) => { assert(false, "parse ended failed"); return }
+  }
+  assert(ev_e.kind == MeetingKind::Ended, "ended kind")
+  assert(ev_e.duration_sec == 1440L, "ended duration")
+  assert(ev_e.text == "通话已结束，历时 24 分钟", "ended default text")
+  assert(!ev_e.text.contains("·"), "no middot")
+
+  let req = match encode_meeting_lifecycle(
+    MeetingKind::MinutesRequest,
+    "call-abc-1",
+    true,
+    600L,
+    "",
+  ) {
+    Ok(s) => s
+    Err(_) => { assert(false, "minutes_request encode failed"); return }
+  }
+  let ev_r = match parse_meeting_message(req) {
+    Ok(v) => v
+    Err(_) => { assert(false, "parse minutes_request failed"); return }
+  }
+  assert(ev_r.kind == MeetingKind::MinutesRequest, "minutes_request kind")
+  assert(ev_r.duration_sec == 600L, "minutes_request duration")
+  assert(ev_r.text == "请求生成阶段纪要", "minutes_request text")
+}
+
+test "meeting rejects non-empty transcript text, middots, hidden controls, and computer confusion" {
+  // Non-empty text on transcript must fail
+  let bad_text = "{\"text\":\"hello\",\"meeting\":{\"kind\":\"transcript\",\"call_id\":\"c1\",\"seq\":1,\"start_ms\":0,\"end_ms\":10,\"speaker\":\"A\",\"words\":\"hi\"}}"
+  assert(parse_meeting_message(bad_text) is Err(_), "non-empty transcript text rejected")
+
+  // Computer key confusion must fail strict parsing (has_meeting_message is only a cheap candidate check)
+  let with_comp = "{\"text\":\"\",\"meeting\":{\"kind\":\"transcript\",\"call_id\":\"c1\",\"seq\":1,\"start_ms\":0,\"end_ms\":10,\"speaker\":\"A\",\"words\":\"hi\"},\"computer\":\"abc\"}"
+  assert(parse_meeting_message(with_comp) is Err(_), "parse rejects computer")
+
+  // Duplicate keys rejected
+  let dup = "{\"text\":\"\",\"meeting\":{\"kind\":\"transcript\",\"call_id\":\"c1\",\"call_id\":\"c2\",\"seq\":1,\"start_ms\":0,\"end_ms\":10,\"speaker\":\"A\",\"words\":\"hi\"}}"
+  assert(parse_meeting_message(dup) is Err(_), "duplicate key rejected")
+
+  // Unknown fields rejected
+  let extra = "{\"text\":\"发起了通话\",\"meeting\":{\"kind\":\"started\",\"call_id\":\"c1\",\"ai_transcribing\":false,\"extra\":1}}"
+  assert(parse_meeting_message(extra) is Err(_), "unknown field rejected")
+
+  // Middot rejected in lifecycle text
+  assert(
+    encode_meeting_lifecycle(MeetingKind::Ended, "c1", false, 60L, "已结束 · 1 分钟") is Err(_),
+    "middot text rejected",
+  )
+
+  // Hidden control and bidi chars rejected
+  assert(
+    encode_meeting_transcript("c1", 1L, 0L, 100L, "林\u{202E}溪", "你好") is Err(_),
+    "bidi speaker rejected",
+  )
+  assert(
+    encode_meeting_transcript("c1", 1L, 0L, 100L, "林溪", "你好\u{0000}世界") is Err(_),
+    "nul words rejected",
+  )
+  assert(
+    encode_meeting_transcript("c1", 1L, 0L, 100L, "林溪", "hi\u{200B}there") is Err(_),
+    "zero-width space rejected",
+  )
+  assert(
+    encode_meeting_transcript("c1", 1L, 0L, 100L, "林溪", "line1\rline2") is Err(_),
+    "bare CR rejected",
+  )
+
+  // Blank words rejected
+  assert(
+    encode_meeting_transcript("c1", 1L, 0L, 100L, "林溪", "   ") is Err(_),
+    "blank words rejected",
+  )
+
+  // Bad timestamps / seq / call_id
+  assert(encode_meeting_transcript("bad id", 1L, 0L, 10L, "A", "hi") is Err(_), "space in call_id")
+  assert(encode_meeting_transcript("c1", 0L, 0L, 10L, "A", "hi") is Err(_), "seq 0 rejected")
+  assert(encode_meeting_transcript("c1", 1L, 100L, 50L, "A", "hi") is Err(_), "end < start rejected")
+  assert(encode_meeting_transcript("c1", 1L, -1L, 50L, "A", "hi") is Err(_), "negative start rejected")
+
+  // Oversize speaker and words rejected
+  let long_buf = StringBuilder::new()
+  for _ in 0..<130 { long_buf.write_string("a") }
+  assert(
+    encode_meeting_transcript("c1", 1L, 0L, 10L, long_buf.to_string(), "hi") is Err(_),
+    "oversize speaker rejected",
+  )
+  let long_words = StringBuilder::new()
+  for _ in 0..<4100 { long_words.write_string("w") }
+  assert(
+    encode_meeting_transcript("c1", 1L, 0L, 10L, "A", long_words.to_string()) is Err(_),
+    "oversize words rejected",
+  )
+
+  // Lifecycle transcript kind rejected
+  assert(
+    encode_meeting_lifecycle(MeetingKind::Transcript, "c1", false, 0L, "hi") is Err(_),
+    "lifecycle rejects transcript kind",
+  )
+
+  // Plain chat message mentioning meeting word does not parse
+  assert(
+    parse_meeting_message("{\"text\":\"let us have a meeting\"}") is Err(_),
+    "ordinary message rejected",
+  )
+}
+
+test "meeting transcript allows word computer inside words while rejecting top-level computer key" {
+  let body = match encode_meeting_transcript(
+    "call-comp-1",
+    2L,
+    100L,
+    900L,
+    "Lin",
+    "Please check the \"computer\" status now",
+  ) {
+    Ok(s) => s
+    Err(_) => {
+      assert(false, "encode transcript with word computer failed")
+      return
+    }
+  }
+  assert(has_meeting_message(body), "has_meeting_message must accept word computer")
+  let ev = match parse_meeting_message(body) {
+    Ok(v) => v
+    Err(_) => {
+      assert(false, "parse transcript with word computer failed")
+      return
+    }
+  }
+  assert(ev.words == "Please check the \"computer\" status now", "words mismatch")
+  let top_comp = "{\"text\":\"\",\"meeting\":{\"kind\":\"transcript\",\"call_id\":\"c1\",\"seq\":1,\"start_ms\":0,\"end_ms\":10,\"speaker\":\"A\",\"words\":\"hi\"},\"computer\":{}}"
+  assert(parse_meeting_message(top_comp) is Err(_), "top-level computer key must be rejected")
+}

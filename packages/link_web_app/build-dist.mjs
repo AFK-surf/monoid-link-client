@@ -84,7 +84,7 @@ const AVATARS = Array.from({ length: avatarCount }, (_, i) => `avatar-${i}.webp`
 const UI_FILES = [
   ...AVATARS,
   "boot.css", "room.mjs", "favicon.svg", "wipe-hash.js", "signed-in.js",
-  "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css", "comma.mjs",
+  "pair.css", "link_web_qr.wasm", "devices.mjs", "devices.css", "comma.mjs", "meeting.mjs", "meeting.css",
   ...locales.flatMap(lang => [`boot-${lang}.mjs`, `pair-${lang}.mjs`]),
 ].sort();
 const PRECOMPRESS_EXTS = new Set([".wasm", ".js", ".mjs", ".css", ".svg"]);
@@ -401,6 +401,8 @@ try {
   bundle("devices.mjs", "devices.mjs", "esm");
   bundle("devices.css", "devices.css");
   bundle("comma.mjs", "comma.mjs", "esm");
+  bundle("meeting.mjs", "meeting.mjs", "esm");
+  bundle("meeting.css", "meeting.css");
   const early = {}, headlines = {};
   for (const lang of locales) {
     const shell = shellWords[lang];
@@ -506,7 +508,7 @@ try {
     `data-${name}-${lang.toLowerCase()}="${urls[name + "-" + lang + ".mjs"]}"`));
   const pairing = `data-pair-css="${urls["pair.css"]}" data-qr="${urls["link_web_qr.wasm"]}"` +
     (wasmOpt ? ` data-pair-core="${urls[PAIR]}"` : "");
-  const devices = `data-devices="${urls["devices.mjs"]}" data-devices-css="${urls["devices.css"]}" data-comma="${urls["comma.mjs"]}"`;
+  const devices = `data-devices="${urls["devices.mjs"]}" data-devices-css="${urls["devices.css"]}" data-comma="${urls["comma.mjs"]}" data-meeting="${urls["meeting.mjs"]}" data-meeting-css="${urls["meeting.css"]}"`;
   const avatars = AVATARS.map((name, i) => `data-avatar${i}="${urls[name]}"`);
   // Only this gives the chat its way to the app.
   const getApp = android ? ' data-app="/app"' : "";

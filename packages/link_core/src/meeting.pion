@@ -1,0 +1,384 @@
+///| Backward-compatible structured meeting events over existing `MsgType::Text` + `body_json`.
+///| - `transcript`: `{"text":"","meeting":{"kind":"transcript","call_id":"...","seq":1,"start_ms":...,"end_ms":...,"speaker":"...","words":"..."}}`
+///|   `"text"` is always `""` so legacy desktop, Android, and CLI clients verify the signature,
+///|   advance the hash chain, and silently skip the envelope with zero chat spam.
+///| - `started` / `ended` / `minutes_request`:
+///|   `{"text":"发起了通话","meeting":{"kind":"started"|"ended"|"minutes_request","call_id":"...","ai_transcribing":true,"duration_sec":1440}}`
+///|   Concise plain-text fallback without middot concatenation.
+
+import "json"
+
+pub let meeting_call_id_max_bytes : Int = 128
+pub let meeting_speaker_max_bytes : Int = 128
+pub let meeting_words_max_bytes : Int = 4096
+pub let meeting_text_max_bytes : Int = 256
+pub let meeting_body_max_bytes : Int = 8192
+pub let meeting_max_duration_sec : Int64 = 604800L
+
+#derive(Eq)
+pub enum MeetingKind {
+  Transcript
+  Started
+  Ended
+  MinutesRequest
+}
+
+pub fn MeetingKind::as_str(self : MeetingKind) -> String {
+  match self {
+    MeetingKind::Transcript => "transcript"
+    MeetingKind::Started => "started"
+    MeetingKind::Ended => "ended"
+    MeetingKind::MinutesRequest => "minutes_request"
+  }
+}
+
+pub fn MeetingKind::parse(s : String) -> Result[MeetingKind, CoreError] {
+  match s {
+    "transcript" => Ok(MeetingKind::Transcript)
+    "started" => Ok(MeetingKind::Started)
+    "ended" => Ok(MeetingKind::Ended)
+    "minutes_request" => Ok(MeetingKind::MinutesRequest)
+    _ => Err(CoreError::UnknownKind("unknown meeting kind"))
+  }
+}
+
+#derive(Eq)
+pub struct MeetingEvent {
+  pub kind : MeetingKind
+  pub call_id : String
+  pub seq : Int64
+  pub start_ms : Int64
+  pub end_ms : Int64
+  pub speaker : String
+  pub words : String
+  pub ai_transcribing : Bool
+  pub duration_sec : Int64
+  pub text : String
+}
+
+///| Validate a meeting call identifier: 1..128 safe printable ASCII bytes without whitespace.
+pub fn valid_meeting_call_id(id : String) -> Bool {
+  let b = id.to_bytes()
+  if b.length() == 0 || b.length() > meeting_call_id_max_bytes {
+    return false
+  }
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    let ok = (c >= 0x30 && c <= 0x39) ||
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x61 && c <= 0x7a) ||
+      c == 0x2d || c == 0x5f || c == 0x2e || c == 0x3a
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///| Validate valid UTF-8 text without hidden controls, direction marks, or CR alone.
+fn valid_meeting_utf8(s : String, max_bytes : Int, allow_empty : Bool) -> Bool {
+  let b = s.to_bytes()
+  if b.length() > max_bytes {
+    return false
+  }
+  if !allow_empty && b.length() == 0 {
+    return false
+  }
+  let mut i = 0
+  while i < b.length() {
+    let (cp, n) = utf8_at(b, i)
+    if cp < 0 {
+      return false
+    }
+    i = i + n
+  }
+  clean_message_text(s) == s
+}
+
+///| Single-line speaker or lifecycle fallback text: valid UTF-8, no hidden controls, no line breaks.
+fn valid_meeting_line(s : String, max_bytes : Int, allow_empty : Bool) -> Bool {
+  if !valid_meeting_utf8(s, max_bytes, allow_empty) {
+    return false
+  }
+  if s.contains("\n") || s.contains("\r") || s.contains("\t") {
+    return false
+  }
+  true
+}
+
+///| Default concise plain-text fallback for lifecycle meeting events (zero middots).
+pub fn meeting_default_text(kind : MeetingKind, duration_sec : Int64) -> String {
+  match kind {
+    MeetingKind::Transcript => ""
+    MeetingKind::Started => "发起了通话"
+    MeetingKind::Ended => {
+      if duration_sec >= 60L {
+        "通话已结束，历时 " + (duration_sec / 60L).to_string() + " 分钟"
+      } else if duration_sec > 0L {
+        "通话已结束，历时 " + duration_sec.to_string() + " 秒"
+      } else {
+        "通话已结束"
+      }
+    }
+    MeetingKind::MinutesRequest => "请求生成阶段纪要"
+  }
+}
+
+///| Cheap candidate check only. Callers must still verify the envelope signature
+///| and call `parse_meeting_message`, which rejects any top-level `"computer"` key.
+pub fn has_meeting_message(body : String) -> Bool {
+  body.length() > 0 &&
+    body.length() <= meeting_body_max_bytes &&
+    body.contains("\"meeting\"")
+}
+
+///| Cheap check for transcript events (`kind: "transcript"` and empty `text`).
+pub fn is_meeting_transcript(body : String) -> Bool {
+  match parse_meeting_message(body) {
+    Ok(ev) => ev.kind == MeetingKind::Transcript
+    Err(_) => false
+  }
+}
+
+///| Encode a `transcript` event with mandatory empty `"text": ""`.
+pub fn encode_meeting_transcript(
+  call_id : String,
+  seq : Int64,
+  start_ms : Int64,
+  end_ms : Int64,
+  speaker : String,
+  words : String,
+) -> Result[String, CoreError] {
+  if !valid_meeting_call_id(call_id) {
+    return Err(CoreError::InvalidInput("invalid meeting call_id"))
+  }
+  if seq < 1L {
+    return Err(CoreError::InvalidInput("meeting transcript seq must be >= 1"))
+  }
+  if start_ms < 0L || end_ms < start_ms {
+    return Err(CoreError::InvalidInput("invalid meeting transcript timestamps"))
+  }
+  if !valid_meeting_line(speaker, meeting_speaker_max_bytes, true) {
+    return Err(CoreError::InvalidEncoding("invalid meeting speaker"))
+  }
+  if !valid_meeting_utf8(words, meeting_words_max_bytes, false) {
+    return Err(CoreError::InvalidEncoding("invalid meeting transcript words"))
+  }
+  if words.trim().length() == 0 {
+    return Err(CoreError::InvalidInput("meeting transcript words must not be blank"))
+  }
+  let meeting_obj = json::Json::obj([
+    ("kind", json::Json::str("transcript")),
+    ("call_id", json::Json::str(call_id)),
+    ("seq", json::Json::int(seq)),
+    ("start_ms", json::Json::int(start_ms)),
+    ("end_ms", json::Json::int(end_ms)),
+    ("speaker", json::Json::str(speaker)),
+    ("words", json::Json::str(words)),
+  ])
+  let root = json::Json::obj([
+    ("text", json::Json::str("")),
+    ("meeting", meeting_obj),
+  ])
+  match json::stringify(root) {
+    Ok(s) => {
+      if s.to_bytes().length() > meeting_body_max_bytes {
+        Err(CoreError::InvalidLength("meeting transcript exceeds size limit"))
+      } else {
+        Ok(s)
+      }
+    }
+    Err(_) => Err(CoreError::InvalidEncoding("cannot encode meeting transcript"))
+  }
+}
+
+///| Encode a lifecycle event (`started`, `ended`, or `minutes_request`).
+pub fn encode_meeting_lifecycle(
+  kind : MeetingKind,
+  call_id : String,
+  ai_transcribing : Bool,
+  duration_sec : Int64,
+  text : String,
+) -> Result[String, CoreError] {
+  if kind == MeetingKind::Transcript {
+    return Err(CoreError::InvalidInput("use encode_meeting_transcript for transcript events"))
+  }
+  if !valid_meeting_call_id(call_id) {
+    return Err(CoreError::InvalidInput("invalid meeting call_id"))
+  }
+  if duration_sec < 0L || duration_sec > meeting_max_duration_sec {
+    return Err(CoreError::InvalidInput("invalid meeting duration_sec"))
+  }
+  let shown = if text == "" { meeting_default_text(kind, duration_sec) } else { text }
+  if !valid_meeting_line(shown, meeting_text_max_bytes, false) || shown.trim().length() == 0 {
+    return Err(CoreError::InvalidEncoding("invalid meeting fallback text"))
+  }
+  if shown.contains("·") {
+    return Err(CoreError::InvalidInput("meeting fallback text must not use middot"))
+  }
+  let fields : Array[(String, json::Json)] = [
+    ("kind", json::Json::str(kind.as_str())),
+    ("call_id", json::Json::str(call_id)),
+    ("ai_transcribing", json::Json::bool(ai_transcribing)),
+  ]
+  if duration_sec > 0L || kind == MeetingKind::Ended || kind == MeetingKind::MinutesRequest {
+    fields.push(("duration_sec", json::Json::int(duration_sec)))
+  }
+  let root = json::Json::obj([
+    ("text", json::Json::str(shown)),
+    ("meeting", json::Json::obj(fields)),
+  ])
+  match json::stringify(root) {
+    Ok(s) => {
+      if s.to_bytes().length() > meeting_body_max_bytes {
+        Err(CoreError::InvalidLength("meeting lifecycle event exceeds size limit"))
+      } else {
+        Ok(s)
+      }
+    }
+    Err(_) => Err(CoreError::InvalidEncoding("cannot encode meeting lifecycle event"))
+  }
+}
+
+fn check_allowed_keys(obj : json::JsonObject, allowed : Array[String]) -> Bool {
+  for k in obj.keys() {
+    if !allowed.contains(k) {
+      return false
+    }
+  }
+  true
+}
+
+///| Parse and strictly validate a structured meeting event JSON body.
+///| Rejects `computer` envelopes, duplicate keys, unknown fields, non-empty `text`
+///| on `transcript`, invalid UTF-8, hidden control characters, and out-of-range fields.
+pub fn parse_meeting_message(body : String) -> Result[MeetingEvent, CoreError] {
+  let invalid = CoreError::InvalidEncoding("invalid meeting message")
+  if !has_meeting_message(body) {
+    return Err(invalid)
+  }
+  let limits = json::JsonLimits::{
+    max_depth: 2,
+    max_bytes: meeting_body_max_bytes,
+    max_elements: 16,
+    max_string_bytes: meeting_words_max_bytes,
+    duplicate_keys: json::DuplicateKeyPolicy::Reject,
+  }
+  let root = match json::parse_with_limits(body, limits) {
+    Ok(v) => v
+    Err(_) => return Err(invalid)
+  }
+  let root_obj = match root.as_obj() {
+    Some(o) => o
+    None => return Err(invalid)
+  }
+  if root_obj.contains_key("computer") {
+    return Err(invalid)
+  }
+  if !check_allowed_keys(root_obj, ["text", "meeting"]) {
+    return Err(invalid)
+  }
+  let text = match root.get_str("text") {
+    Some(s) => s
+    None => return Err(invalid)
+  }
+  let meeting = match root.get("meeting") {
+    Some(m) => m
+    None => return Err(invalid)
+  }
+  let mobj = match meeting.as_obj() {
+    Some(o) => o
+    None => return Err(invalid)
+  }
+  let kind_str = match meeting.get_str("kind") {
+    Some(s) => s
+    None => return Err(invalid)
+  }
+  let kind = MeetingKind::parse(kind_str)?
+  let call_id = match meeting.get_str("call_id") {
+    Some(s) => s
+    None => return Err(invalid)
+  }
+  if !valid_meeting_call_id(call_id) {
+    return Err(CoreError::InvalidInput("invalid meeting call_id"))
+  }
+  match kind {
+    MeetingKind::Transcript => {
+      if text != "" {
+        return Err(CoreError::InvalidInput("meeting transcript text must be empty"))
+      }
+      if !check_allowed_keys(mobj, ["kind", "call_id", "seq", "start_ms", "end_ms", "speaker", "words"]) {
+        return Err(invalid)
+      }
+      let seq = match meeting.get_i64("seq") {
+        Some(n) if n >= 1L => n
+        _ => return Err(CoreError::InvalidInput("invalid meeting transcript seq"))
+      }
+      let start_ms = match meeting.get_i64("start_ms") {
+        Some(n) if n >= 0L => n
+        _ => return Err(CoreError::InvalidInput("invalid meeting transcript start_ms"))
+      }
+      let end_ms = match meeting.get_i64("end_ms") {
+        Some(n) if n >= start_ms => n
+        _ => return Err(CoreError::InvalidInput("invalid meeting transcript end_ms"))
+      }
+      let speaker = match meeting.get_str("speaker") {
+        Some(s) if valid_meeting_line(s, meeting_speaker_max_bytes, true) => s
+        _ => return Err(CoreError::InvalidEncoding("invalid meeting speaker"))
+      }
+      let words = match meeting.get_str("words") {
+        Some(s) if valid_meeting_utf8(s, meeting_words_max_bytes, false) && s.trim().length() > 0 => s
+        _ => return Err(CoreError::InvalidEncoding("invalid meeting transcript words"))
+      }
+      Ok(MeetingEvent::{
+        kind,
+        call_id,
+        seq,
+        start_ms,
+        end_ms,
+        speaker,
+        words,
+        ai_transcribing: false,
+        duration_sec: 0L,
+        text: "",
+      })
+    }
+    MeetingKind::Started | MeetingKind::Ended | MeetingKind::MinutesRequest => {
+      if !valid_meeting_line(text, meeting_text_max_bytes, false) || text.trim().length() == 0 {
+        return Err(CoreError::InvalidEncoding("invalid meeting fallback text"))
+      }
+      if text.contains("·") {
+        return Err(CoreError::InvalidInput("meeting fallback text must not use middot"))
+      }
+      if !check_allowed_keys(mobj, ["kind", "call_id", "ai_transcribing", "duration_sec"]) {
+        return Err(invalid)
+      }
+      let ai_transcribing = match mobj.get("ai_transcribing") {
+        None => false
+        Some(v) => match v.as_bool() {
+          Some(b) => b
+          None => return Err(invalid)
+        }
+      }
+      let duration_sec = match mobj.get("duration_sec") {
+        None => 0L
+        Some(v) => match v.as_i64() {
+          Some(n) if n >= 0L && n <= meeting_max_duration_sec => n
+          _ => return Err(CoreError::InvalidInput("invalid meeting duration_sec"))
+        }
+      }
+      Ok(MeetingEvent::{
+        kind,
+        call_id,
+        seq: 0L,
+        start_ms: 0L,
+        end_ms: 0L,
+        speaker: "",
+        words: "",
+        ai_transcribing,
+        duration_sec,
+        text,
+      })
+    }
+  }
+}

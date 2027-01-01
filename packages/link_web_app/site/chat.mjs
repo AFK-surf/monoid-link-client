@@ -463,7 +463,155 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
   }
 
   let inviteWait = null, commaMod = null, commaBack = null, privacyMark = null;
+  let meetingMod = null, meetingUI = null, meetingLoadPromise = null, meetingReqSeq = 0, meetingInCall = false;
+  const meetingPending = new Map();
+  const meetingRooms = new Map();
+  const meetingEventBuffer = new Map();
+  const MEETING_BUFFER_LIMIT = 200;
+  const callLabels = ({
+    zh: ["发起通话", "加入通话"],
+    "zh-TW": ["發起通話", "加入通話"],
+    "zh-HK": ["發起通話", "加入通話"],
+    "zh-Hant": ["發起通話", "加入通話"],
+    en: ["Start call", "Join call"],
+    ja: ["通話を開始", "通話に参加"],
+    ko: ["통화 시작", "통화 참여"],
+  })[lang] || ["发起通话", "加入通话"];
   const loadComma = () => (commaMod ? Promise.resolve(commaMod) : import(assets.comma || new URL("comma.mjs", import.meta.url).href).then(m => (commaMod = m)));
+  const loadMeeting = () => (meetingMod ? Promise.resolve(meetingMod) : import(assets.meeting || new URL("meeting.mjs", import.meta.url).href).then(m => (meetingMod = m)));
+
+  function makeCallSvg() {
+    const ns = "http://www.w3.org/2000/svg";
+    const s = document.createElementNS(ns, "svg");
+    s.setAttribute("viewBox", "0 0 24 24");
+    s.setAttribute("aria-hidden", "true");
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", "M15 10l4.55-2.28A1 1 0 0 1 21 8.62v6.76a1 1 0 0 1-1.45.9L15 14v-4ZM5 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z");
+    s.append(p);
+    return s;
+  }
+
+  let callBtn = null;
+  function updateCallButton(showInRoom = false) {
+    if (!assets.meeting) return;
+    if (!callBtn) {
+      const actions = byId("chat-bar")?.querySelector(".chat-actions");
+      if (!actions) return;
+      callBtn = element("button", "", "ml-call-btn tool");
+      callBtn.id = "ml-call-btn";
+      callBtn.type = "button";
+      callBtn.onclick = () => {
+        const r = state.current;
+        if (!r?.id || meetingInCall) return;
+        ensureMeeting().then(ui => {
+          ui.syncRoom();
+          ui.openEntryPopover();
+        }, () => {});
+      };
+      const me = byId("app-me");
+      if (me) actions.insertBefore(callBtn, me);
+      else actions.prepend(callBtn);
+    }
+    const r = state.current;
+    const canShow = showInRoom && !meetingInCall && !!r?.id && writable(r);
+    callBtn.hidden = !canShow;
+    const active = !!(r?.id && meetingRooms.get(r.id));
+    callBtn.classList.toggle("is-active", active);
+    callBtn.classList.toggle("tool", !active);
+    callBtn.replaceChildren(makeCallSvg());
+    if (active) {
+      callBtn.append(element("span", callLabels[1]));
+      label(callBtn, callLabels[1]);
+    } else {
+      label(callBtn, callLabels[0]);
+    }
+  }
+
+  function clearMeetingState() {
+    meetingRooms.clear();
+    meetingEventBuffer.clear();
+    for (const [reqId, pending] of meetingPending) {
+      clearTimeout(pending.timer);
+      meetingPending.delete(reqId);
+      pending.reject?.(new Error("cleared"));
+    }
+    meetingInCall = false;
+    meetingUI?.leaveCall(false);
+    meetingUI?.clearMeetings?.();
+    updateCallButton(false);
+  }
+
+  function bufferMeetingEvent(args) {
+    const cid = args[0];
+    if (!cid) return;
+    let list = meetingEventBuffer.get(cid);
+    if (!list) { list = []; meetingEventBuffer.set(cid, list); }
+    list.push(args);
+    if (list.length > MEETING_BUFFER_LIMIT) list.shift();
+  }
+
+  function resolveMeetingAvatarIdx({ fromMe = false, senderId = "", speaker = "", pid = "" } = {}) {
+    const r = state.current;
+    const normSpeaker = String(speaker || "").trim();
+    const myDisp = String(state.name || "").trim();
+    if (fromMe || (myDisp && normSpeaker && normSpeaker === myDisp)) return currentAvatar ?? 0;
+    const peerDisp = r ? String(peerName(r, w) || "").trim() : "";
+    if (r?.channel?.peer_user_id && ((senderId && senderId === r.channel.peer_user_id) || (peerDisp && normSpeaker && normSpeaker === peerDisp))) {
+      return peerAvatar(r);
+    }
+    return avatarFor(normSpeaker || String(senderId || pid || "guest"));
+  }
+
+  function ensureMeeting() {
+    if (meetingUI) return Promise.resolve(meetingUI);
+    if (meetingLoadPromise) return meetingLoadPromise;
+    meetingLoadPromise = loadMeeting().then(m => {
+      meetingUI ||= m.mountMeeting({
+        root,
+        assets,
+        lang,
+        resolveAvatarIdx: resolveMeetingAvatarIdx,
+        getRoom: () => {
+          const r = state.current;
+          return r?.id ? { id: r.id, writable: writable(r), madeByMe: !!r.channel?.made_by_me } : null;
+        },
+        getMyRootId: () => state.me?.root_id || "",
+        myName: () => state.name || "",
+        initialMeetings: meetingRooms,
+        onInCallChange: active => {
+          meetingInCall = !!active;
+          updateCallButton(state.mode === "ready" && !front && !state.enter);
+        },
+        sendMeetingEvent: (cid, cmid, bodyJson) => command("SendMeetingEvent", cid, cmid, bodyJson),
+        meetingRequest: (cid, op, payloadJson) => new Promise((resolve, reject) => {
+          const reqId = ++meetingReqSeq;
+          const timer = setTimeout(() => { meetingPending.delete(reqId); reject(new Error("timeout")); }, 20000);
+          meetingPending.set(reqId, { resolve, reject, timer });
+          if (!command("MeetingRequest", reqId, cid, op, payloadJson)) {
+            clearTimeout(timer);
+            meetingPending.delete(reqId);
+            reject(new Error("unavailable"));
+          }
+        }),
+      });
+      for (const [, list] of meetingEventBuffer) {
+        for (const args of list) meetingUI.receiveMeetingEvent(...args);
+      }
+      meetingEventBuffer.clear();
+      return meetingUI;
+    }, err => {
+      meetingLoadPromise = null;
+      throw err;
+    });
+    return meetingLoadPromise;
+  }
+  function openCallHandoff(call) {
+    if (!call || !assets.meeting) return;
+    ensureMeeting().then(ui => {
+      if (call.kind === "token") ui.redeemAndJoin(call.value);
+      else if (call.kind === "room") ui.joinRoomCall(call.value);
+    }, () => {});
+  }
   function finishInvite(value) {
     const wait = inviteWait;
     if (!wait) return;
@@ -932,6 +1080,8 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     label(byId("history"), mobile.matches ? w.back : w.history);
     badge.hidden = !state.activity.size;
     byId("app-me").hidden = byId("more").hidden = !history || !!state.enter;
+    updateCallButton(history && !state.enter);
+    if (meetingUI) meetingUI.syncRoom();
     state.updateOptions?.();
     refreshAvatar();
     const peerSlot = title.firstElementChild;
@@ -1951,6 +2101,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     finishInvite(null);
     commaBack = null;
     commaMod?.clearCommaSession?.();
+    clearMeetingState();
     stopActivity();
     clearRing();
     state.pairDone = false;
@@ -2409,6 +2560,27 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
         break;
       }
       case "LocalChatsCleared": cleared(); break;
+      case "ChannelMeeting":
+        if (x) {
+          if (y && y.call_id) meetingRooms.set(x, y);
+          else meetingRooms.delete(x);
+          updateCallButton(state.mode === "ready" && !front && !state.enter);
+          meetingUI?.setChannelMeeting(x, y || null);
+        }
+        break;
+      case "MeetingEvent":
+        if (meetingUI) meetingUI.receiveMeetingEvent(...a);
+        else bufferMeetingEvent(a);
+        break;
+      case "MeetingResult": {
+        const pending = meetingPending.get(x);
+        if (pending) {
+          clearTimeout(pending.timer);
+          meetingPending.delete(x);
+          pending.resolve({ ok: !!y, status: z, body: last });
+        }
+        break;
+      }
       case "KeptElsewhere": state.elsewhere = x; break;
       case "StatusNotice":
         if (!x || state.mode === "blocked") return;
@@ -2491,6 +2663,7 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     finishInvite(null);
     commaBack = null;
     commaMod?.clearCommaSession?.();
+    clearMeetingState();
     hold();
     state.clearing = false;
     state.save = null;
@@ -2614,5 +2787,5 @@ export function mountChat({ locale, root, composer, lang, send, loadPair, copy: 
     input(true);
     preview(text);
   }
-  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, handleCommaCallback, lock: () => block(true), fail: () => block(false) };
+  return { receive, empty, ready, beginPair, awaitingSignIn, opening, cancelCopy, handleCommaCallback, openCallHandoff, lock: () => block(true), fail: () => block(false) };
 }

@@ -7,6 +7,21 @@ import { openSession } from "./session.mjs";
 import { timers } from "./timers.mjs";
 import { makeTransport } from "./transport.mjs";
 
+// Validated `#call=` / `#call-room=` parser matching `meeting.mjs` (zero static import).
+function parseCallHash(raw) {
+  const s = String(raw || "").replace(/^#/, "");
+  if (!s) return null;
+  if (s.startsWith("call=")) {
+    const token = s.slice(5);
+    return !token || token.length > 512 || /[\s#?&]/.test(token) ? null : { kind: "token", value: token };
+  }
+  if (s.startsWith("call-room=")) {
+    const roomId = s.slice(10);
+    return !roomId || roomId.length > 128 || /[\s/#?&\\]/.test(roomId) || roomId.includes("..") ? null : { kind: "room", value: roomId };
+  }
+  return null;
+}
+
 export function mount(locale, consumeLink, pendingHash, request, assets, pairRequest, download, phone, safari, back = null, first) {
   const { lang: shellLang, shell } = locale;
   const copies = clipboard(shell.clipboard);
@@ -22,8 +37,16 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
 
   // A new invitation pasted while loading takes precedence over the first.
   pendingHash = back === null ? consumeLink() || pendingHash : "";
+  // Intercept `#call=<handoff_token>` / `#call-room=<room_id>` into closure memory only.
+  // Never pass call handoff tokens to `boot_hash` or expose them on `window` / query string.
+  let pendingCall = null;
+  if (/^(?:call|call-room)=/.test(pendingHash)) {
+    pendingCall = parseCallHash(pendingHash);
+    pendingHash = "";
+  }
+  if (pendingCall) window.addEventListener("pagehide", () => { pendingCall = null; }, { once: true });
   // Remember how we arrived before /pair replaces its address with /.
-  const startOnSite = location.pathname === "/" && !pendingHash;
+  const startOnSite = location.pathname === "/" && !pendingHash && !pendingCall;
   // `/pair#…` is the code another device of mine shows; `/pair` alone, on a computer, is to show one. Neither is a way into
   // a chat, nor in the address any more.
   let pairs = back === null || /(?:^|&)state=cm_/.test(back) ? null : { t: "SignInBack", a: [back] };
@@ -203,6 +226,14 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
   window.addEventListener("hashchange", () => {
     const hash = consumeLink();
     if (!hash || !allowed() || pairs?.t === "SignInBack") return;
+    if (/^(?:call|call-room)=/.test(hash)) {
+      const parsed = parseCallHash(hash);
+      if (parsed && assets.meeting) {
+        if (ready) chat.openCallHandoff(parsed);
+        else pendingCall = parsed;
+      }
+      return;
+    }
     pairs = null;
     if (!ready && !joining) {
       joining = true;
@@ -289,6 +320,11 @@ export function mount(locale, consumeLink, pendingHash, request, assets, pairReq
           const query = commaBack;
           commaBack = null;
           chat.handleCommaCallback(query);
+        }
+        if (pendingCall && assets.meeting) {
+          const call = pendingCall;
+          pendingCall = null;
+          chat.openCallHandoff(call);
         }
         return;
       default: clock.handle(kind, arg);
