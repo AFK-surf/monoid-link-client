@@ -747,7 +747,7 @@ test("native chat: navigation and reading position", { timeout: 60000 }, async t
     await tap("#history");
     const [left, top, w, h] = await rect(row);
     const [dx, dy, dw, dh] = await rect(row + " .activity");
-    assert.deepEqual([dx, dw, dh], [left + w - 19, 7, 7]);
+    assert.deepEqual([dx, dw, dh], [left + w - 17, 7, 7]);
     assert(Math.abs(dy + dh / 2 - top - h / 2) < .02);
     assert(!await visible("#rooms [aria-current] .activity"));
     await tap(row);
