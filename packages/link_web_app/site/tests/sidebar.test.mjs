@@ -274,6 +274,42 @@ test("single-chat delete works from desktop sidebar hover and chat menu, resets 
   await frame();
   assert.equal(await read('document.getElementById("chat-title").innerText'), "Maya");
   assert.match(await read('document.querySelector("#dialog-body p").innerText'), /将从本机删除此对话记录/);
+  // Confirm dialog: Cancel on left (neutral fill, focused silently without blue ring), Danger on right (solid red), equal height/radius, Tab restores focus ring.
+  const confirmDesk = await read(`(() => {
+    const dlg = document.getElementById("chat-dialog");
+    const [cancel, danger] = [...dlg.querySelectorAll(".choices button")];
+    const cr = cancel.getBoundingClientRect(), dr = danger.getBoundingClientRect(), box = dlg.querySelector(".choices").getBoundingClientRect();
+    const cs = getComputedStyle(cancel), ds = getComputedStyle(danger);
+    return {
+      isConfirm: dlg.classList.contains("confirm"),
+      activeText: document.activeElement.textContent,
+      initialOutline: cs.outlineStyle,
+      cancelLeftOfDanger: cr.right < dr.left,
+      rightAligned: Math.abs(box.right - dr.right) < 1,
+      heightDelta: Math.abs(cr.height - dr.height),
+      height: Math.round(cr.height),
+      sameRadius: cs.borderTopLeftRadius === ds.borderTopLeftRadius,
+      cancelFilled: cs.backgroundColor !== "rgba(0, 0, 0, 0)",
+      dangerText: ds.color,
+    };
+  })()`);
+  assert.deepEqual(confirmDesk, {
+    isConfirm: true,
+    activeText: "取消",
+    initialOutline: "none",
+    cancelLeftOfDanger: true,
+    rightAligned: true,
+    heightDelta: 0,
+    height: 36,
+    sameRadius: true,
+    cancelFilled: true,
+    dangerText: "rgb(255, 255, 255)",
+  });
+  await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  await cdp("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
+  await frame();
+  assert.equal(await read("document.activeElement.textContent"), "删除");
+  assert.equal(await read('getComputedStyle(document.activeElement).outlineStyle'), "solid");
   await tap(".choices .danger");
   assert.deepEqual(await commands("DeleteChat"), [["r2"]]);
 
@@ -315,6 +351,28 @@ test("single-chat delete works from desktop sidebar hover and chat menu, resets 
   assert(await visible("#menu-delete"));
   assert(await read('document.getElementById("menu-delete").classList.contains("separate")'));
   await tap("#menu-delete");
+  await frame();
+  const confirmMob = await read(`(() => {
+    const dlg = document.getElementById("chat-dialog");
+    const [cancel, danger] = [...dlg.querySelectorAll(".choices button")];
+    const cr = cancel.getBoundingClientRect(), dr = danger.getBoundingClientRect(), box = dlg.querySelector(".choices").getBoundingClientRect();
+    return {
+      activeText: document.activeElement.textContent,
+      initialOutline: getComputedStyle(cancel).outlineStyle,
+      cancelLeftOfDanger: cr.right < dr.left,
+      rightAligned: Math.abs(box.right - dr.right) < 1,
+      heightDelta: Math.abs(cr.height - dr.height),
+      height: Math.round(cr.height),
+    };
+  })()`);
+  assert.deepEqual(confirmMob, {
+    activeText: "取消",
+    initialOutline: "none",
+    cancelLeftOfDanger: true,
+    rightAligned: true,
+    heightDelta: 0,
+    height: 36,
+  });
   await tap(".choices .danger");
   assert.deepEqual(await commands("DeleteChat"), [["r2"]]);
   await emit("ChatDeleted", "r2");
