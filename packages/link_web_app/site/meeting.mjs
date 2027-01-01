@@ -486,6 +486,29 @@ function bindTrackEnded(track, handler) {
 }
 
 const STARTED_REJOIN_COOLDOWN_MS = 55_000;
+const MIC_LEVEL_POLL_MS = 60;
+const MIC_LEVEL_GAIN = 5.5;
+const MIC_LEVEL_FLOOR = 0.06;
+const MIC_SPEAKING_HOLD_MS = 220;
+
+function resolveAudioContextCtor() {
+  return (typeof window !== "undefined" && (window.AudioContext || window.webkitAudioContext))
+    || globalThis.AudioContext
+    || globalThis.webkitAudioContext
+    || null;
+}
+
+function measureNormalizedMicLevel(samples) {
+  if (!samples || !samples.length) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const centered = (samples[i] - 128) / 128;
+    sumSq += centered * centered;
+  }
+  const rms = Math.sqrt(sumSq / samples.length);
+  const scaled = Math.min(1, rms * MIC_LEVEL_GAIN);
+  return scaled < MIC_LEVEL_FLOOR ? 0 : scaled;
+}
 
 // WebRTC + WS signaling engine aligned strictly with monoid-stream
 // `ws_protocol.gleam` and `stream_bridge.js`.
@@ -1709,6 +1732,190 @@ export function mountMeeting({
   }
   let participants = [];
   let speakers = new Set();
+  let micMeter = null; // { track, ctx, source, analyser, timer, onEnded, prevEnded, usedListener, onUnload }
+  let localMicLevel = 0;
+  let localMicSpeaking = false;
+  let lastLocalVoiceMs = 0;
+
+  function isLocalParticipantPid(pid) {
+    const key = String(pid || "");
+    return (!!myParticipantId && key === myParticipantId) || key === "me";
+  }
+
+  function getLiveLocalAudioTrack() {
+    const tracks = client?.getLocalStream?.()?.getAudioTracks?.();
+    if (!Array.isArray(tracks) || tracks.length === 0) return null;
+    return tracks.find(t => t && t.readyState === "live") || null;
+  }
+
+  function createMicBarsEl(level = 0) {
+    const active = micOn && level > 0;
+    const wrap = el("span", "ml-mic-bars" + (active ? " is-live-voice" : ""));
+    wrap.setAttribute("aria-hidden", "true");
+    wrap.style?.setProperty?.("--ml-mic-level", active ? level.toFixed(3) : "0");
+    wrap.append(el("i"), el("i"), el("i"));
+    return wrap;
+  }
+
+  function applyMicButtonLevel(btn, level, active) {
+    if (!btn) return;
+    const live = !!(active && level > 0);
+    btn.style?.setProperty?.("--ml-mic-level", live ? level.toFixed(3) : "0");
+    btn.classList?.toggle?.("is-live-voice", live);
+  }
+
+  function syncLocalMicUi() {
+    if (!stage) return;
+    const activeLevel = micOn ? localMicLevel : 0;
+    const micBtns = stage.querySelectorAll?.(".ml-mic-ctrl") || [];
+    for (const btn of micBtns) {
+      applyMicButtonLevel(btn, activeLevel, micOn);
+    }
+    const barsList = stage.querySelectorAll?.(".ml-mic-bars") || [];
+    const barLevel = activeLevel > 0 ? activeLevel.toFixed(3) : "0";
+    for (const bars of barsList) {
+      bars.style?.setProperty?.("--ml-mic-level", barLevel);
+      bars.classList?.toggle?.("is-live-voice", activeLevel > 0);
+    }
+    syncSpeakerRings();
+  }
+
+  function stopLocalMicMeter({ resetUi = true } = {}) {
+    const m = micMeter;
+    micMeter = null;
+    if (m) {
+      if (m.timer != null) clearInterval(m.timer);
+      if (m.track && m.onEnded) {
+        if (m.usedListener && typeof m.track.removeEventListener === "function") {
+          try { m.track.removeEventListener("ended", m.onEnded); } catch {}
+        } else if (!m.usedListener && m.track.onended === m.onEnded) {
+          m.track.onended = m.prevEnded ?? null;
+        }
+      }
+      if (m.onUnload && typeof window !== "undefined" && window.removeEventListener) {
+        try { window.removeEventListener("pagehide", m.onUnload); } catch {}
+        try { window.removeEventListener("beforeunload", m.onUnload); } catch {}
+      }
+      try { m.source?.disconnect?.(); } catch {}
+      try { m.analyser?.disconnect?.(); } catch {}
+      try { Promise.resolve(m.ctx?.close?.()).catch?.(() => {}); } catch {}
+    }
+    localMicLevel = 0;
+    localMicSpeaking = false;
+    lastLocalVoiceMs = 0;
+    if (resetUi) syncLocalMicUi();
+  }
+
+  function syncLocalMicMeter() {
+    if (!inCall || !micOn || reconnecting || connectionLost) {
+      stopLocalMicMeter();
+      return;
+    }
+    const track = getLiveLocalAudioTrack();
+    if (!track) {
+      stopLocalMicMeter();
+      return;
+    }
+    if (micMeter && micMeter.track === track) {
+      if (micMeter.ctx?.state === "suspended") {
+        try { Promise.resolve(micMeter.ctx.resume?.()).catch?.(() => {}); } catch {}
+      }
+      return;
+    }
+    stopLocalMicMeter({ resetUi: false });
+    const AudioCtx = resolveAudioContextCtor();
+    if (typeof AudioCtx !== "function") {
+      localMicLevel = 0;
+      localMicSpeaking = false;
+      lastLocalVoiceMs = 0;
+      syncLocalMicUi();
+      return;
+    }
+    let ctx = null;
+    let source = null;
+    let analyser = null;
+    try {
+      ctx = new AudioCtx();
+      if (ctx.state === "suspended") {
+        try { Promise.resolve(ctx.resume?.()).catch?.(() => {}); } catch {}
+      }
+      const stream = typeof MediaStream === "function"
+        ? new MediaStream([track])
+        : { getTracks: () => [track], getAudioTracks: () => [track] };
+      source = ctx.createMediaStreamSource(stream);
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.5;
+      source.connect(analyser);
+    } catch {
+      try { source?.disconnect?.(); } catch {}
+      try { analyser?.disconnect?.(); } catch {}
+      try { Promise.resolve(ctx?.close?.()).catch?.(() => {}); } catch {}
+      localMicLevel = 0;
+      localMicSpeaking = false;
+      lastLocalVoiceMs = 0;
+      syncLocalMicUi();
+      return;
+    }
+    const bufSize = analyser.frequencyBinCount || Math.max(1, (analyser.fftSize || 256) >> 1);
+    const samples = new Uint8Array(bufSize);
+    const usedListener = typeof track.addEventListener === "function";
+    const prevEnded = usedListener ? null : track.onended;
+    const onEnded = usedListener
+      ? () => { if (micMeter?.track === track) stopLocalMicMeter(); }
+      : () => {
+        try {
+          if (micMeter?.track === track) stopLocalMicMeter();
+        } finally {
+          prevEnded?.();
+        }
+      };
+    const onUnload = () => {
+      stopLocalMicMeter();
+    };
+    if (usedListener) {
+      track.addEventListener("ended", onEnded, { once: true });
+    } else {
+      track.onended = onEnded;
+    }
+    if (typeof window !== "undefined" && window.addEventListener) {
+      window.addEventListener("pagehide", onUnload);
+      window.addEventListener("beforeunload", onUnload);
+    }
+    const poll = () => {
+      if (!micMeter || micMeter.track !== track || !inCall || !micOn || reconnecting || connectionLost) {
+        stopLocalMicMeter();
+        return;
+      }
+      if (track.readyState !== "live") {
+        stopLocalMicMeter();
+        return;
+      }
+      if (ctx.state === "suspended") return;
+      try {
+        analyser.getByteTimeDomainData(samples);
+      } catch {
+        stopLocalMicMeter();
+        return;
+      }
+      const rawLevel = measureNormalizedMicLevel(samples);
+      const now = Date.now();
+      if (rawLevel > 0) {
+        lastLocalVoiceMs = now;
+        localMicSpeaking = true;
+        localMicLevel = rawLevel;
+      } else if (localMicSpeaking && (now - lastLocalVoiceMs < MIC_SPEAKING_HOLD_MS)) {
+        localMicLevel = Math.max(0, localMicLevel * 0.65);
+      } else {
+        localMicSpeaking = false;
+        localMicLevel = 0;
+      }
+      syncLocalMicUi();
+    };
+    const timer = setInterval(poll, MIC_LEVEL_POLL_MS);
+    micMeter = { track, ctx, source, analyser, timer, onEnded, prevEnded, usedListener, onUnload };
+    poll();
+  }
 
   function clearVideoCache(keepKeys = null) {
     for (const [k, v] of videoElCache) {
@@ -1833,6 +2040,7 @@ export function mountMeeting({
   }
 
   function stopMediaAndTimer() {
+    stopLocalMicMeter();
     clearInterval(timerHandle);
     timerHandle = null;
     client?.disconnect(false);
@@ -1910,6 +2118,7 @@ export function mountMeeting({
       }
       if (gen === sessionGen && inCall && client === targetClient) {
         targetClient?.sendMediaState?.();
+        syncLocalMicMeter();
       }
       return stream;
     } catch {
@@ -1934,11 +2143,38 @@ export function mountMeeting({
     const tiles = stage.querySelectorAll?.("[data-ml-pid]") || [];
     for (const tile of tiles) {
       const pid = tile.dataset?.mlPid || tile.getAttribute?.("data-ml-pid") || "";
-      const active = speakers.has(pid);
+      const isMe = isLocalParticipantPid(pid);
+      const active = isMe ? (micOn && (localMicSpeaking || speakers.has(pid))) : speakers.has(pid);
       tile.classList?.toggle?.("is-speaking", active);
       const tag = tile.querySelector?.(".ml-tile-tag");
       if (!tag) continue;
       const existingWave = tag.querySelector?.(".ml-wave-icon");
+      const existingBars = tag.querySelector?.(".ml-mic-bars");
+      const existingOff = tag.querySelector?.(".ml-tag-mic-off");
+      if (isMe) {
+        existingWave?.remove?.();
+        if (micOn) {
+          existingOff?.remove?.();
+          if (!existingBars) {
+            tag.prepend(createMicBarsEl(localMicLevel));
+          } else {
+            const live = localMicLevel > 0;
+            existingBars.style?.setProperty?.("--ml-mic-level", live ? localMicLevel.toFixed(3) : "0");
+            existingBars.classList?.toggle?.("is-live-voice", live);
+          }
+        } else {
+          existingBars?.remove?.();
+          if (!existingOff) {
+            const offIcon = svgIcon("micOff");
+            offIcon.setAttribute("class", "ml-tag-mic-off");
+            offIcon.classList?.add?.("ml-tag-mic-off");
+            tag.prepend(offIcon);
+          }
+        }
+        continue;
+      }
+      existingBars?.remove?.();
+      existingOff?.remove?.();
       if (active && !existingWave) {
         const wIcon = svgIcon("wave");
         wIcon.setAttribute("class", "ml-wave-icon");
@@ -1952,8 +2188,9 @@ export function mountMeeting({
 
   function renderTile(p, compact = false, usedVideoKeys = null) {
     const pid = String(p.pid || p.id || "");
-    const isMe = (!!myParticipantId && pid === myParticipantId) || pid === "me";
-    const tile = el("div", "ml-tile" + (compact ? " ml-pip" : "") + (speakers.has(pid) ? " is-speaking" : ""));
+    const isMe = isLocalParticipantPid(pid);
+    const isSpeakingNow = isMe ? (micOn && (localMicSpeaking || speakers.has(pid))) : speakers.has(pid);
+    const tile = el("div", "ml-tile" + (compact ? " ml-pip" : "") + (isSpeakingNow ? " is-speaking" : ""));
     tile.dataset.mlPid = pid;
     tile.setAttribute("data-ml-pid", pid);
 
@@ -1986,7 +2223,16 @@ export function mountMeeting({
       tile.append(badge);
     }
     const tag = el("span", "ml-tile-tag");
-    if (speakers.has(pid)) {
+    if (isMe) {
+      if (micOn) {
+        tag.append(createMicBarsEl(localMicLevel));
+      } else {
+        const offIcon = svgIcon("micOff");
+        offIcon.setAttribute("class", "ml-tag-mic-off");
+        offIcon.classList?.add?.("ml-tag-mic-off");
+        tag.append(offIcon);
+      }
+    } else if (speakers.has(pid)) {
       const wIcon = svgIcon("wave");
       wIcon.setAttribute("class", "ml-wave-icon");
       wIcon.classList?.add?.("ml-wave-icon");
@@ -2098,10 +2344,11 @@ export function mountMeeting({
       }
       if (migrating) left.append(el("span", "ml-status-pill", w.migrating));
       const right = el("div", "ml-collapsed-right");
-      const micBtn = el("button", "ml-ctrl" + (micOn ? "" : " is-muted"));
+      const micBtn = el("button", "ml-ctrl ml-mic-ctrl" + (micOn ? "" : " is-muted"));
       micBtn.type = "button";
       micBtn.setAttribute("aria-label", w.mic);
       micBtn.append(svgIcon(micOn ? "mic" : "micOff"));
+      applyMicButtonLevel(micBtn, micOn ? localMicLevel : 0, micOn);
       micBtn.onclick = () => toggleMic();
       const expBtn = el("button", "ml-ctrl", w.expand);
       expBtn.type = "button";
@@ -2207,7 +2454,8 @@ export function mountMeeting({
       controls.append(b);
       return b;
     };
-    addCtrl(w.mic, micOn ? "mic" : "micOff", micOn ? "" : "is-muted", toggleMic);
+    const micBtn = addCtrl(w.mic, micOn ? "mic" : "micOff", "ml-mic-ctrl" + (micOn ? "" : " is-muted"), toggleMic);
+    applyMicButtonLevel(micBtn, micOn ? localMicLevel : 0, micOn);
     addCtrl(w.cam, camOn ? "video" : "camOff", camOn ? "is-on" : "", async () => {
       const gen = sessionGen;
       const op = ++camToggleSeq;
@@ -2325,12 +2573,14 @@ export function mountMeeting({
       micOn = true;
       client?.setMic(true);
       renderStage();
+      syncLocalMicMeter();
       await startLocalAudio(sessionGen, false);
       return;
     }
     micOn = !micOn;
     client?.setMic(micOn);
     renderStage();
+    syncLocalMicMeter();
   }
 
   function wireClientCallbacks(gen, roomId, allowSendStarted = true) {
@@ -2428,6 +2678,7 @@ export function mountMeeting({
         if (Array.isArray(st.participants)) participants = st.participants;
         speakers = new Set(st.speakers || []);
         renderStageIfChanged();
+        syncLocalMicMeter();
       },
       onEnded: reason => {
         if (gen !== sessionGen) return;
